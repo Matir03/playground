@@ -693,7 +693,7 @@ impl MinionsModel {
             let Some((_, unit)) = state.piece_at(c) else {
                 continue;
             };
-            let st = unit.stats();
+            let st = state.stats(unit);
             let pass = if st.flying { FULL } else { ground };
             // Empty *or* friendly-occupied: a hex whose occupant is itself
             // declared to move away is a legal destination, and the realizer's
@@ -721,7 +721,7 @@ impl MinionsModel {
                 continue;
             };
             let mut m = 0b011; // stay, kill
-            if !unit.stats().persistent {
+            if !state.stats(unit).persistent {
                 m |= 1 << TARGET_UNSUMMON;
             }
             out[c as usize] = m;
@@ -737,9 +737,14 @@ impl MinionsModel {
         let me = state.side as usize;
         let mut m = 1u8; // "nothing"
         for u in BUYABLE {
+            if (u.0 as usize) >= N_SPAWNS {
+                break;
+            }
             let slot = u.reinforcement_slot().expect("buyable");
-            if state.reinforcements[me][slot] > 0 || u.stats().cost <= state.money[me] {
-                m |= 1 << (u as u8);
+            if state.reinforcements[me][slot] > 0
+                || (state.can_buy(state.side, u) && state.stats(u).cost <= state.money[me])
+            {
+                m |= 1 << u.0;
             }
         }
         m
@@ -2409,8 +2414,10 @@ impl MinionsModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::encode_cell;
+    use crate::map::{dist, idx};
     use crate::turn::TARGET_KILL;
-    use crate::units::Unit;
+    use crate::units::{Unit, CLASSIC_BUYABLE};
     use playground_core::SampledGame;
 
     /// `consider` draws each legal class with its tempered softmax probability,
@@ -2945,7 +2952,7 @@ mod tests {
                     "offered an enemy-held destination"
                 );
                 assert!(
-                    crate::map::dist(c, d) <= unit.stats().speed as u32,
+                    dist(c, d) <= s.stats(unit).speed as u32,
                     "offered a destination beyond the unit's speed"
                 );
             }
@@ -2956,15 +2963,15 @@ mod tests {
     fn unsummon_is_only_offered_against_non_persistent_units() {
         let mut s = Minions::initial_state();
         // Second player's zombies are non-persistent; give them a skeleton too.
-        let ghost = crate::map::idx(5, 5);
-        s.cells[ghost as usize] = 1 + Unit::Ghost as u8 + 6; // persistent
+        let ghost = idx(5, 5);
+        s.cells[ghost as usize] = encode_cell(1, Unit::GHOST); // persistent
         let live = LiveMask::of(&s);
         let opts = MinionsModel::target_options(&s, &live);
         assert_eq!(opts[ghost as usize] & (1 << TARGET_UNSUMMON), 0);
         for c in bitboard::cells(live.targets) {
             let (_, u) = s.piece_at(c).unwrap();
             let offered = opts[c as usize] & (1 << TARGET_UNSUMMON) != 0;
-            assert_eq!(offered, !u.stats().persistent, "cell {c}");
+            assert_eq!(offered, !s.stats(u).persistent, "cell {c}");
             assert!(
                 opts[c as usize] & (1 << TARGET_KILL) != 0,
                 "kill is always offered"
@@ -2978,7 +2985,7 @@ mod tests {
         s.money[0] = 0;
         assert_eq!(
             MinionsModel::spawn_options(&s),
-            1 | (1 << Unit::Zombie as u8),
+            1 | (1 << Unit::ZOMBIE.0),
             "starting +1 Zombie reinforcement is spawnable even with 0 gold"
         );
         s.reinforcements[0] = [0; BUYABLE.len()];
@@ -2989,15 +2996,15 @@ mod tests {
         );
         s.money[0] = 2; // a zombie costs 2
         let m = MinionsModel::spawn_options(&s);
-        assert!(m & (1 << Unit::Zombie as u8) != 0);
-        assert_eq!(m & (1 << Unit::Skeleton as u8), 0, "skeleton costs 4");
+        assert!(m & (1 << Unit::ZOMBIE.0) != 0);
+        assert_eq!(m & (1 << Unit::SKELETON.0), 0, "skeleton costs 4");
         s.money[0] = 99;
         let m = MinionsModel::spawn_options(&s);
-        for u in BUYABLE {
+        for u in CLASSIC_BUYABLE {
             assert!(
-                m & (1 << u as u8) != 0,
+                m & (1 << u.0) != 0,
                 "{} should be affordable",
-                u.stats().name
+                s.stats(u).name
             );
         }
     }
@@ -3105,7 +3112,7 @@ mod tests {
                     continue;
                 };
                 assert!(
-                    d != NO_CELL && crate::map::dist(c as u8, d) <= unit.stats().speed as u32,
+                    d != NO_CELL && dist(c as u8, d) <= s.stats(unit).speed as u32,
                     "declared a destination beyond the unit's speed"
                 );
             }

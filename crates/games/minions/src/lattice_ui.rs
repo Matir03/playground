@@ -70,7 +70,7 @@ use serde_json::{json, to_vec, Value};
 use crate::bitboard::bit;
 use crate::bitboard::cells;
 #[cfg(test)]
-use crate::game::{ADJ_WINDOW, PHASE_SPAWN};
+use crate::game::{encode_cell, ADJ_WINDOW, PHASE_SPAWN};
 use crate::game::{Minions, MinionsMove, MinionsState, BID_MAX, BID_MIN, MAX_TURNS, PHASE_ATTACK};
 #[cfg(test)]
 use crate::lattice::{necro_kill, ExpandOut, ExpandReq, Pending, ValueOut};
@@ -685,7 +685,7 @@ pub(crate) fn post_position_node(from: &StepState, ch: &T1Node) -> Option<Minion
 }
 
 fn format_actions_label(real: &MinionsState, actions: &[MinionsMove]) -> String {
-    let letter = |u: Unit| u.stats().ch.to_ascii_uppercase();
+    let letter = |u: Unit| real.stats(u).ch.to_ascii_uppercase();
     let mut s = real.clone();
     let mut out = Vec::new();
     for m in actions {
@@ -1094,15 +1094,15 @@ fn lat_node(s: &mut Search, tn: u32, n: u32) -> Result<Value> {
     }))
 }
 
-fn unit_letter(u: Unit) -> String {
-    u.stats().ch.to_ascii_uppercase().to_string()
+fn unit_letter(state: &MinionsState, u: Unit) -> String {
+    state.stats(u).ch.to_ascii_uppercase().to_string()
 }
 
 fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
     let mv_hex = hex(&Minions::encode_move(mv));
     match *mv {
         MinionsMove::Move { from, to } => {
-            let unit = state.piece_at(from).map(|(_, u)| unit_letter(u));
+            let unit = state.piece_at(from).map(|(_, u)| unit_letter(state, u));
             json!({
                 "type": "move",
                 "from": cell_name(from),
@@ -1128,7 +1128,7 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
             })
         }
         MinionsMove::Attack { from, to } => {
-            let unit = state.piece_at(from).map(|(_, u)| unit_letter(u));
+            let unit = state.piece_at(from).map(|(_, u)| unit_letter(state, u));
             json!({
                 "type": "attack",
                 "from": cell_name(from),
@@ -1141,12 +1141,12 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
         }
         MinionsMove::Buy(u) => json!({
             "type": "buy",
-            "unit": unit_letter(u),
+            "unit": unit_letter(state, u),
             "mv_hex": mv_hex,
         }),
         MinionsMove::Spawn { unit, at } => json!({
             "type": "spawn",
-            "unit": unit_letter(unit),
+            "unit": unit_letter(state, unit),
             "at": cell_name(at),
             "at_xy": [cell_x(at), cell_y(at)],
             "mv_hex": mv_hex,
@@ -1160,7 +1160,7 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
             "mv_hex": mv_hex,
         }),
         MinionsMove::Exile { at } => {
-            let unit = state.piece_at(at).map(|(_, u)| unit_letter(u));
+            let unit = state.piece_at(at).map(|(_, u)| unit_letter(state, u));
             json!({
                 "type": "exile",
                 "at": cell_name(at),
@@ -2609,11 +2609,11 @@ mod tests {
         let b_necro = idx(2, 2);
         let y_skel1 = idx(1, 2);
         let y_skel2 = idx(2, 1);
-        // Unit::Necromancer = 0, Unit::Skeleton = 2; cell = 1 + unit + 6*side
-        kill_state.cells[y_necro as usize] = 1;
-        kill_state.cells[b_necro as usize] = 7;
-        kill_state.cells[y_skel1 as usize] = 3;
-        kill_state.cells[y_skel2 as usize] = 3;
+        // Unit::NECROMANCER = 0, Unit::SKELETON = 2; cell = 1 + unit + NUM_UNITS*side
+        kill_state.cells[y_necro as usize] = encode_cell(0, Unit::NECROMANCER);
+        kill_state.cells[b_necro as usize] = encode_cell(1, Unit::NECROMANCER);
+        kill_state.cells[y_skel1 as usize] = encode_cell(0, Unit::SKELETON);
+        kill_state.cells[y_skel2 as usize] = encode_cell(0, Unit::SKELETON);
         let kill_start = StepState::begin(&kill_state, 1);
         let kill_end = necro_kill(&kill_start).expect("expected lethal skeleton kill");
         let kill_search = Search {
@@ -2811,11 +2811,10 @@ mod tests {
         real.turn = 2;
         real.spawn_locked = false;
         real.money = [6, 6];
-        let enc = |sd: u8, u: Unit| 1 + u as u8 + 6 * sd;
-        real.cells[idx(0, 0) as usize] = enc(0, Unit::Necromancer);
-        real.cells[idx(3, 3) as usize] = enc(1, Unit::Necromancer);
-        real.cells[idx(3, 2) as usize] = enc(0, Unit::Skeleton);
-        real.cells[idx(2, 3) as usize] = enc(0, Unit::Serpent);
+        real.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        real.cells[idx(3, 3) as usize] = encode_cell(1, Unit::NECROMANCER);
+        real.cells[idx(3, 2) as usize] = encode_cell(0, Unit::SKELETON);
+        real.cells[idx(2, 3) as usize] = encode_cell(0, Unit::SERPENT);
 
         let st = StepState::begin(&real, 0);
         let mut p = T1Params::default();
@@ -2903,7 +2902,7 @@ mod exile_tests {
     use crate::units::{Unit, NUM_UNITS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
-        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+        s.cells[c as usize] = 1 + u.0 + NUM_UNITS as u8 * side;
     }
 
     #[test]
@@ -2920,11 +2919,11 @@ mod exile_tests {
         let c_r0 = idx(2, 0);
         let c_n1 = idx((N - 1) as u8, (N - 1) as u8);
         let c_z1 = idx((N - 2) as u8, (N - 1) as u8);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_z0, 0, Unit::Zombie);
-        put(&mut s, c_r0, 0, Unit::Serpent);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_z1, 1, Unit::Zombie);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_z0, 0, Unit::ZOMBIE);
+        put(&mut s, c_r0, 0, Unit::SERPENT);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_z1, 1, Unit::ZOMBIE);
 
         let mv = MinionsMove::Exile { at: c_r0 };
         let mj = move_json(&s, &mv);

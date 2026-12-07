@@ -16392,29 +16392,26 @@ mod mp_tier1_tests {
         edge_v, SpecialTurn, T1Params, Tier1, ORIGIN_RESIGN, ORIGIN_RESET_LETHAL,
     };
     use crate::game::{MinionsMove, MinionsState};
+    use crate::game::{encode_cell, START_REINFORCEMENTS};
     use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut, NONE};
     use crate::map::{idx, NUM_CELLS};
     use crate::steps::StepState;
-    use crate::units::{Unit, NUM_UNITS};
-
-    fn cell_code(side: u8, u: Unit) -> u8 {
-        1 + u as u8 + NUM_UNITS as u8 * side
-    }
+    use crate::units::Unit;
 
     fn mp_necro_kill_board() -> MinionsState {
         let mut s = MinionsState::default().with_points_to_win(2);
         s.cells = [0; NUM_CELLS];
         s.pstate = [0; NUM_CELLS];
-        s.reinforcements = [[1, 0, 0, 0, 0], [1, 0, 0, 0, 0]];
+        s.reinforcements = [START_REINFORCEMENTS; 2];
         s.turn = 2;
         s.spawn_locked = false;
         s.post_reset_same_turn = false;
         s.money = [6, 6];
-        s.cells[idx(0, 0) as usize] = cell_code(0, Unit::Necromancer);
-        s.cells[idx(3, 3) as usize] = cell_code(1, Unit::Necromancer);
-        s.cells[idx(3, 2) as usize] = cell_code(0, Unit::Skeleton);
-        s.cells[idx(2, 3) as usize] = cell_code(0, Unit::Serpent);
+        s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(3, 3) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[idx(3, 2) as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[idx(2, 3) as usize] = encode_cell(0, Unit::SERPENT);
         s
     }
 

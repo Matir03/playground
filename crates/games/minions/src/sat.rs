@@ -38,7 +38,7 @@ use crate::turn::{
     move_dest_opt, offset_index, TurnSpec, MOVE_DEST, MOVE_EXILE, N_OFFSETS, TARGET_KILL,
     TARGET_STAY, TARGET_UNSUMMON,
 };
-use crate::units::{Attack, Unit};
+use crate::units::{Attack, Unit, NUM_BUYABLE};
 use cadical::Solver;
 use playground_core::Game;
 
@@ -318,7 +318,7 @@ impl TurnSat {
         let mut next_ev = 2 * nf + ne;
         if allow_exile {
             for f in t.friends.iter_mut() {
-                if !f.unit.stats().necromancer {
+                if !base.stats(f.unit).necromancer {
                     f.ev_exile = next_ev;
                     next_ev += 1;
                 }
@@ -353,7 +353,7 @@ impl TurnSat {
         // Fates.
         for i in 0..ne {
             let unit = t.enemies[i].unit;
-            let st = unit.stats();
+            let st = base.stats(unit);
             let stay = t.var();
             // The enemy necromancer is never killed in a lattice: a turn that
             // can kill it is terminal and has none.
@@ -368,7 +368,7 @@ impl TurnSat {
         let enemies_bb = base.side_bb(1);
         for fi in 0..nf {
             let (o, unit) = (t.friends[fi].cell, t.friends[fi].unit);
-            let st = unit.stats();
+            let st = base.stats(unit);
             let stay = t.var();
             let exiled = if allow_exile && !st.necromancer {
                 t.var()
@@ -588,8 +588,9 @@ impl TurnSat {
         }
         // Damage and fates.
         for ei in 0..ne {
-            let def = t.enemies[ei].unit.stats().defense as usize;
-            let persistent = t.enemies[ei].unit.stats().persistent;
+            let est = base.stats(t.enemies[ei].unit);
+            let def = est.defense as usize;
+            let persistent = est.persistent;
             let [stay, kill, uns] = t.enemies[ei].fate;
             let mut dmg: Vec<(i32, usize)> = Vec::new();
             let mut bounce: Vec<(i32, usize)> = Vec::new();
@@ -598,7 +599,7 @@ impl TurnSat {
                     if e != ei {
                         continue;
                     }
-                    match t.friends[fi].unit.stats().attack {
+                    match base.stats(t.friends[fi].unit).attack {
                         Attack::Damage(d) => dmg.push((a, d as usize)),
                         Attack::Unsummon if persistent => dmg.push((a, 1)),
                         Attack::Unsummon => bounce.push((a, fi)),
@@ -1139,7 +1140,7 @@ fn blocker_sets(
 /// units already gone) and check it realizes `spec`'s moves and fates.
 pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Result<(), String> {
     let mut s = base.clone();
-    let mut bounced = [0u8; 5];
+    let mut bounced = [0u8; NUM_BUYABLE];
     let mut origin = [NO_CELL; NUM_CELLS];
     let mut exiled: Bb = 0;
     for c in 0..NUM_CELLS as u8 {
@@ -1210,7 +1211,7 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
         }
     }
     // Unsummons, per unit type, exactly as declared.
-    for k in 0..5 {
+    for k in 0..NUM_BUYABLE {
         let got = s.reinforcements[1][k] - base.reinforcements[1][k];
         if got != bounced[k] {
             return Err(format!(
@@ -1280,7 +1281,7 @@ mod tests {
             if fill > 0.0 {
                 let base = &mut std::sync::Arc::make_mut(&mut base).state;
                 let pieces: Vec<u8> = (0..NUM_CELLS)
-                    .filter(|&c| base.cells[c] != 0 && !base.piece_at(c as u8).unwrap().1.stats().necromancer)
+                    .filter(|&c| base.cells[c] != 0 && !base.stats(base.piece_at(c as u8).unwrap().1).necromancer)
                     .map(|c| base.cells[c])
                     .collect();
                 for c in 0..NUM_CELLS {
@@ -1302,7 +1303,7 @@ mod tests {
                         break;
                     }
                     // among the enemies killable on their own, a random subset of size frac (i+1)/6 x kills x |K|
-                    let cand: Vec<u8> = ts.enemies.iter().filter(|e| !e.unit.stats().necromancer).map(|e| e.cell).collect();
+                    let cand: Vec<u8> = ts.enemies.iter().filter(|e| !base.stats(e.unit).necromancer).map(|e| e.cell).collect();
                     let killable: Vec<u8> = cand
                         .into_iter()
                         .filter(|&c| matches!(ts.complete(&[Fix::Fate { cell: c, t: TARGET_KILL }]), SatResult::Witness(..)))
@@ -1341,7 +1342,7 @@ mod tests {
                             match base.piece_at(c) {
                                 Some((0, _)) => q.moves[c as usize] = rng.gen_range(0..N_OFFSETS as u8),
                                 Some((_, u)) => {
-                                    let st = u.stats();
+                                    let st = base.stats(u);
                                     let ok: Vec<u8> = [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON]
                                         .into_iter()
                                         .filter(|&t| !(t == TARGET_UNSUMMON && st.persistent) && !(t == TARGET_KILL && st.necromancer))
@@ -1489,7 +1490,7 @@ mod tests {
             if let MinionsMove::Attack { from, to } = m {
                 let (_, au) = s.piece_at(from).unwrap();
                 let (_, tu) = s.piece_at(to).unwrap();
-                fate = Some((to, au == Unit::Necromancer && !tu.stats().persistent));
+                fate = Some((to, matches!(s.stats(au).attack, Attack::Unsummon) && !s.stats(tu).persistent));
             }
             s = Minions::apply(&s, &m);
             if let Some((to, bounce)) = fate {
@@ -1605,12 +1606,12 @@ mod tests {
     /// still not enter the cell of a friend who stays.
     #[test]
     fn sat_completes_cyclic_moves() {
-        let units = [Unit::Zombie, Unit::Warg, Unit::Serpent, Unit::Ghost];
+        let units = [Unit::ZOMBIE, Unit::WARG, Unit::SERPENT, Unit::GHOST];
         for n in [2, 3, 4] {
             let (mut base, ring) = crate::turn::tests::bare_with_ring(n);
             let mut fixes = Vec::new();
             for i in 0..n {
-                base.cells[ring[i] as usize] = 1 + units[i] as u8;
+                base.cells[ring[i] as usize] = 1 + units[i].0;
                 let k = offset_index(ring[i], ring[(i + 1) % n]).unwrap();
                 fixes.push(Fix::Move { cell: ring[i], k });
             }
@@ -1682,7 +1683,7 @@ mod tests {
                             // Only fates a lattice offers: no unsummon of a
                             // persistent unit, no necromancer kill.
                             Some((_, u)) => {
-                                let st = u.stats();
+                                let st = base.stats(u);
                                 let ok: Vec<u8> = [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON]
                                     .into_iter()
                                     .filter(|&t| {
@@ -1812,7 +1813,7 @@ mod tests {
         );
 
         let friend = cells(base.side_bb(0))
-            .find(|&c| base.piece_at(c).is_some_and(|(_, u)| !u.stats().necromancer))
+            .find(|&c| base.piece_at(c).is_some_and(|(_, u)| !base.stats(u).necromancer))
             .expect("non-necromancer friend");
         let exile_fix = [Fix::Move {
             cell: friend,

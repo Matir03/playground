@@ -13598,12 +13598,12 @@ mod tests {
         nk.side = 0;
         let my_necro = idx(0, 0);
         let opp_necro = idx(3, 3);
-        nk.cells[my_necro as usize] = 1 + Unit::Necromancer as u8;
-        nk.cells[opp_necro as usize] = 1 + Unit::Necromancer as u8 + NUM_UNITS as u8;
+        nk.cells[my_necro as usize] = 1 + Unit::NECROMANCER.0;
+        nk.cells[opp_necro as usize] = 1 + Unit::NECROMANCER.0 + NUM_UNITS as u8;
         let mut placed = 0;
         for &nb in &NEIGHBORS[opp_necro as usize] {
             if nb != NO_CELL && nb != my_necro && placed < 3 {
-                nk.cells[nb as usize] = 1 + Unit::Serpent as u8;
+                nk.cells[nb as usize] = 1 + Unit::SERPENT.0;
                 placed += 1;
             }
         }

@@ -58,12 +58,23 @@
 //! train on.
 
 use std::cmp::Reverse;
+use std::fmt::{Debug, Formatter, Result as FmtResult};
 
-use crate::assign;
-use crate::bitboard::{self, bit, cells, has, reachable, Bb, FULL};
-use crate::game::{Minions, MinionsMove, MinionsState, ATTACKED, MOVED, PHASE_ATTACK, PHASE_SPAWN};
+use rand::Rng;
+
+use crate::assign::{
+    greedy as assign_greedy, hall_violated as assign_hall_violated, solve as assign_solve,
+    Assignment, Attacker, Target,
+};
+use crate::bitboard::{bit, cells, has, reachable, Bb, FULL};
+#[cfg(test)]
+use crate::game::encode_cell;
+use crate::game::{
+    byte_mask, Minions, MinionsMove, MinionsState, ATTACKED, MAX_CYCLE, MOVED, PHASE_ATTACK,
+    PHASE_SPAWN,
+};
 use crate::map::{cell_name, dist, NO_CELL, NUM_CELLS};
-use crate::units::{Attack, Unit, BUYABLE};
+use crate::units::{Attack, RosterRef, Unit, BUYABLE};
 use playground_core::{Game, Outcome};
 
 /// No declared move for this cell.
@@ -440,21 +451,24 @@ impl TurnSpec {
                     // must stay `TARGET_STAY`.
                     let before = cur.piece_at(to);
                     let after = Minions::apply(&cur, &mv);
-                    if before.is_some() && after.piece_at(to) != before {
-                        let unsummon = cur
-                            .piece_at(from)
-                            .is_some_and(|(_, u)| matches!(u.stats().attack, Attack::Unsummon));
-                        spec.targets[to as usize] = if unsummon {
-                            TARGET_UNSUMMON
-                        } else {
-                            TARGET_KILL
-                        };
+                    if let Some((_, def_u)) = before {
+                        if after.piece_at(to) != before {
+                            let unsummon = !cur.stats(def_u).persistent
+                                && cur.piece_at(from).is_some_and(|(_, u)| {
+                                    matches!(cur.stats(u).attack, Attack::Unsummon)
+                                });
+                            spec.targets[to as usize] = if unsummon {
+                                TARGET_UNSUMMON
+                            } else {
+                                TARGET_KILL
+                            };
+                        }
                     }
                     cur = after;
                     continue;
                 }
                 MinionsMove::Spawn { unit, at } => {
-                    spec.spawns[at as usize] = unit as u8;
+                    spec.spawns[at as usize] = unit.0;
                 }
                 MinionsMove::Exile { at } => {
                     let o = origin[at as usize];
@@ -472,7 +486,7 @@ impl TurnSpec {
         spec
     }
 
-    pub fn random_plausible<R: rand::Rng + ?Sized>(state: &MinionsState, rng: &mut R) -> Self {
+    pub fn random_plausible<R: Rng + ?Sized>(state: &MinionsState, rng: &mut R) -> Self {
         let mut s = Self::empty();
         let me = state.side;
         let enemy = side_bb(state, 1 - me);
@@ -485,7 +499,7 @@ impl TurnSpec {
             if side != me {
                 continue;
             }
-            let st = unit.stats();
+            let st = state.stats(unit);
             let pass = if st.flying {
                 FULL
             } else {
@@ -493,11 +507,11 @@ impl TurnSpec {
             };
             // Destination must be empty and unclaimed, so declarations don't
             // collide — the same masking the diffusion sampler will do.
-            let open = bitboard::reachable(bit(c), st.speed, pass) & empty_bb(state) & !claimed;
+            let open = reachable(bit(c), st.speed, pass) & empty_bb(state) & !claimed;
             let choices: Vec<u8> = (0..N_OFFSETS as u8)
                 .filter(|&k| {
                     let d = MOVE_DEST[c as usize][k as usize];
-                    k == 0 || (d != NO_CELL && bitboard::has(open, d))
+                    k == 0 || (d != NO_CELL && has(open, d))
                 })
                 .collect();
             let k = choices[rng.gen_range(0..choices.len())];
@@ -508,11 +522,9 @@ impl TurnSpec {
             }
         }
 
-        for c in bitboard::cells(enemy) {
+        for c in cells(enemy) {
             let (_, unit) = state.piece_at(c).expect("enemy bitboard is in sync");
-            // Unsummon only removes non-persistent units, and only the
-            // necromancer can do it at all.
-            let can_unsummon = !unit.stats().persistent;
+            let can_unsummon = !state.stats(unit).persistent;
             s.targets[c as usize] = match rng.gen_range(0..3u8) {
                 0 => TARGET_STAY,
                 1 => TARGET_KILL,
@@ -527,27 +539,32 @@ impl TurnSpec {
             let affordable: Vec<Unit> = BUYABLE
                 .iter()
                 .copied()
-                .filter(|u| {
-                    if is_water && !u.stats().flying {
+                .filter(|&u| {
+                    if !state.roster.is_occupied(u) {
+                        return false;
+                    }
+                    let st = state.stats(u);
+                    if is_water && !st.flying {
                         return false;
                     }
                     let slot = u.reinforcement_slot().expect("buyable");
-                    state.reinforcements[me as usize][slot] > 0 || u.stats().cost <= purse
+                    state.reinforcements[me as usize][slot] > 0
+                        || (state.can_buy(me, u) && st.cost <= purse)
                 })
                 .collect();
             if affordable.is_empty() || rng.gen_bool(0.5) {
                 continue;
             }
             let u = affordable[rng.gen_range(0..affordable.len())];
-            s.spawns[at as usize] = u as u8;
-            purse = purse.saturating_sub(u.stats().cost);
+            s.spawns[at as usize] = u.0;
+            purse = purse.saturating_sub(state.stats(u).cost);
         }
         s
     }
 }
 
-impl std::fmt::Debug for TurnSpec {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for TurnSpec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         writeln!(f, "TurnSpec {{")?;
         for (c, &m) in self.moves.iter().enumerate() {
             let (t, sp) = (self.targets[c], self.spawns[c]);
@@ -569,7 +586,7 @@ impl std::fmt::Debug for TurnSpec {
             }
             if sp != 0 {
                 if let Some(u) = Unit::from_index(sp) {
-                    write!(f, " spawn {}", u.stats().name)?;
+                    write!(f, " spawn {}", u.fallback_name())?;
                 }
             }
             writeln!(f)?;
@@ -785,10 +802,22 @@ fn empty_bb(s: &MinionsState) -> Bb {
 /// *persistent* unit it deals 1, which can be the finishing blow: a ghost
 /// (defense 4) dies to a serpent's 3 plus a necromancer's 1.
 #[inline]
-pub(crate) fn kill_damage_against(attacker: Unit, target: Unit) -> u8 {
-    match attacker.stats().attack {
+pub(crate) fn kill_damage_against(roster: RosterRef, attacker: Unit, target: Unit) -> u8 {
+    match roster.stats(attacker).attack {
         Attack::Damage(d) => d,
-        Attack::Unsummon => u8::from(target.stats().persistent),
+        Attack::Unsummon => u8::from(roster.stats(target).persistent),
+    }
+}
+
+#[inline]
+fn can_exile_hit(roster: RosterRef, attacker: Unit, target: Unit, want_target: u8) -> bool {
+    match want_target {
+        TARGET_KILL => kill_damage_against(roster, attacker, target) > 0,
+        TARGET_UNSUMMON => {
+            !roster.stats(target).persistent
+                && matches!(roster.stats(attacker).attack, Attack::Unsummon)
+        }
+        _ => false,
     }
 }
 
@@ -1045,16 +1074,22 @@ fn realize_canonical_into(
             }
             if exile_pending != 0 && fid.done_kills < fid.declared_kills {
                 let enemies = side_bb(&s, 1 - me);
-                let mut kill_bb: Bb = 0;
+                let mut tgt_bb: Bb = 0;
                 for e in cells(enemies) {
-                    if spec.targets[e as usize] == TARGET_KILL {
-                        kill_bb |= bit(e);
+                    let want_t = spec.targets[e as usize];
+                    if want_t == TARGET_KILL
+                        || (want_t == TARGET_UNSUMMON
+                            && s.piece_at(e)
+                                .is_some_and(|(_, tu)| !s.stats(tu).persistent))
+                    {
+                        tgt_bb |= bit(e);
                     }
                 }
-                if kill_bb != 0 {
+                if tgt_bb != 0 {
                     // Prefer targets no non-exiled friendly unit can hit from its declared final cell,
-                    // so exiled relay attackers do not steal kills already covered by regular units.
-                    let mut non_exile_cover: Bb = 0;
+                    // so exiled relay attackers do not steal kills/unsummons already covered by regular units.
+                    let mut non_exile_kill_cover: Bb = 0;
+                    let mut non_exile_unsummon_cover: Bb = 0;
                     for f in cells(side_bb(&s, me)) {
                         if has(exile_pending, f) {
                             continue;
@@ -1065,7 +1100,7 @@ fn realize_canonical_into(
                         if !s.can_attack_piece(f, fu) {
                             continue;
                         }
-                        let fst = fu.stats();
+                        let fst = s.stats(fu);
                         let dest = if want[f as usize] != NO_CELL {
                             want[f as usize]
                         } else {
@@ -1074,9 +1109,23 @@ fn realize_canonical_into(
                         if dest != f && (fst.lumbering || !s.can_move_piece(f)) {
                             continue;
                         }
-                        non_exile_cover |= reachable(bit(dest), fst.range, FULL) & !bit(dest);
+                        let cover = reachable(bit(dest), fst.range, FULL) & !bit(dest);
+                        non_exile_kill_cover |= cover;
+                        if matches!(fst.attack, Attack::Unsummon) {
+                            non_exile_unsummon_cover |= cover;
+                        }
                     }
-                    let prio_kill_bb = kill_bb & !non_exile_cover;
+                    let mut prio_tgt_bb: Bb = 0;
+                    for e in cells(tgt_bb) {
+                        let covered = if spec.targets[e as usize] == TARGET_UNSUMMON {
+                            has(non_exile_unsummon_cover, e)
+                        } else {
+                            has(non_exile_kill_cover, e)
+                        };
+                        if !covered {
+                            prio_tgt_bb |= bit(e);
+                        }
+                    }
                     // First try in-place attack + exile (handles lumbering units).
                     for o in cells(exile_pending) {
                         let cur = exile_at[o as usize];
@@ -1086,12 +1135,12 @@ fn realize_canonical_into(
                         if !s.can_attack_piece(cur, u) {
                             continue;
                         }
-                        let adj = kill_bb & reachable(bit(cur), u.stats().range, FULL);
+                        let adj = tgt_bb & reachable(bit(cur), s.stats(u).range, FULL);
                         let mut best_e = NO_CELL;
-                        for cand_bb in [adj & prio_kill_bb, adj] {
+                        for cand_bb in [adj & prio_tgt_bb, adj] {
                             for e in cells(cand_bb) {
                                 if let Some((_, tgt)) = s.piece_at(e) {
-                                    if kill_damage_against(u, tgt) > 0 {
+                                    if can_exile_hit(s.roster, u, tgt, spec.targets[e as usize]) {
                                         best_e = e;
                                         break;
                                     }
@@ -1106,9 +1155,10 @@ fn realize_canonical_into(
                             s = Minions::apply(&s, &atk);
                             actions.push(atk);
                             if s.piece_at(best_e).is_none() {
-                                out.targets[best_e as usize] = TARGET_KILL;
+                                out.targets[best_e as usize] = spec.targets[best_e as usize];
                                 fid.done_kills += 1;
-                                kill_bb &= !bit(best_e);
+                                tgt_bb &= !bit(best_e);
+                                prio_tgt_bb &= !bit(best_e);
                             }
                             if s.winner == 0 && s.can_exile_piece(cur) {
                                 let ex = MinionsMove::Exile { at: cur };
@@ -1127,33 +1177,37 @@ fn realize_canonical_into(
                             }
                         }
                     }
-                    if s.winner == 0 && exile_pending != 0 && kill_bb != 0 {
+                    if s.winner == 0 && exile_pending != 0 && tgt_bb != 0 {
                         // Next try move -> attack -> exile relays onto empty attack-ring hexes.
                         let enemy = side_bb(&s, 1 - me);
                         let ground_pass = FULL & !(enemy | s.water);
                         let empty = empty_bb(&s);
-                        let prio_kill_bb = kill_bb & !non_exile_cover;
                         for o in cells(exile_pending) {
                             let cur = exile_at[o as usize];
                             let Some((_, u)) = s.piece_at(cur) else {
                                 continue;
                             };
-                            let st = u.stats();
+                            let st = s.stats(u);
                             if st.lumbering || !s.can_move_piece(cur) || !s.can_attack_piece(cur, u) {
                                 continue;
                             }
                             let pass = if st.flying { FULL } else { ground_pass };
                             let reach_base = reachable(bit(cur), st.speed, pass) & empty;
                             let mut relay: Option<(u8, u8)> = None;
-                            'find_relay: for tgt_bb in [prio_kill_bb, kill_bb] {
-                                if tgt_bb == 0 {
+                            'find_relay: for cand_tgt_bb in [prio_tgt_bb, tgt_bb] {
+                                if cand_tgt_bb == 0 {
                                     continue;
                                 }
-                                let kill_ring = reachable(tgt_bb, st.range, FULL);
-                                for m in cells(reach_base & kill_ring) {
-                                    for e in cells(tgt_bb & reachable(bit(m), st.range, FULL)) {
+                                let hit_ring = reachable(cand_tgt_bb, st.range, FULL);
+                                for m in cells(reach_base & hit_ring) {
+                                    for e in cells(cand_tgt_bb & reachable(bit(m), st.range, FULL)) {
                                         if let Some((_, tgt)) = s.piece_at(e) {
-                                            if kill_damage_against(u, tgt) > 0 {
+                                            if can_exile_hit(
+                                                s.roster,
+                                                u,
+                                                tgt,
+                                                spec.targets[e as usize],
+                                            ) {
                                                 relay = Some((m, e));
                                                 break 'find_relay;
                                             }
@@ -1173,9 +1227,10 @@ fn realize_canonical_into(
                                 s = Minions::apply(&s, &atk);
                                 actions.push(atk);
                                 if s.piece_at(e).is_none() {
-                                    out.targets[e as usize] = TARGET_KILL;
+                                    out.targets[e as usize] = spec.targets[e as usize];
                                     fid.done_kills += 1;
-                                    kill_bb &= !bit(e);
+                                    tgt_bb &= !bit(e);
+                                    prio_tgt_bb &= !bit(e);
                                 }
                                 if s.winner == 0 && s.can_exile_piece(m) {
                                     let ex = MinionsMove::Exile { at: m };
@@ -1219,7 +1274,7 @@ fn realize_canonical_into(
                 if !has(empty, d) {
                     continue; // occupied for now; a later iteration may free it
                 }
-                let st = unit.stats();
+                let st = s.stats(unit);
                 let pass = if st.flying { FULL } else { ground_pass };
                 if !has(reachable(bit(o), st.speed, pass), d) {
                     continue; // blocked; killing the blocker may open it later
@@ -1346,14 +1401,14 @@ fn realize_canonical_into(
             let Some(unit) = Unit::from_index(code) else {
                 continue;
             };
-            if has(s.water, at) && !unit.stats().flying {
+            if has(s.water, at) && !s.stats(unit).flying {
                 continue;
             }
             let Some(slot) = unit.reinforcement_slot() else {
                 continue;
             };
             if s.reinforcements[me as usize][slot] == 0 {
-                if s.money[me as usize] < unit.stats().cost {
+                if !s.can_buy(me, unit) || s.money[me as usize] < s.stats(unit).cost {
                     continue;
                 }
                 let buy = MinionsMove::Buy(unit);
@@ -1387,17 +1442,17 @@ pub(crate) fn declared_cycles(
         return out;
     }
     let mut done: Bb = 0;
-    let pending = !crate::game::byte_mask(want, NO_CELL, NO_CELL) & crate::bitboard::FULL;
-    for o in crate::bitboard::cells(pending) {
+    let pending = !byte_mask(want, NO_CELL, NO_CELL) & FULL;
+    for o in cells(pending) {
         if has(done, o) {
             continue;
         }
         // On the stack: this runs for every pending move.
-        let mut buf = [0u8; crate::game::MAX_CYCLE + 1];
+        let mut buf = [0u8; MAX_CYCLE + 1];
         buf[0] = o;
         let mut len = 1;
         let mut x = want[o as usize];
-        while x != o && len <= crate::game::MAX_CYCLE {
+        while x != o && len <= MAX_CYCLE {
             if want[x as usize] == NO_CELL || has(done, x) || buf[..len].contains(&x) {
                 break;
             }
@@ -1440,59 +1495,35 @@ fn attack_pass(
     me: u8,
 ) -> bool {
     let mut fired = false;
-    let mut used: Bb = 0;
 
-    // Unsummon first: only the necromancer can do it, so it competes with
-    // nothing, and spending it early never costs a kill.
+    // Solve `TARGET_UNSUMMON` and `TARGET_KILL` jointly in one assignment pass
+    // (unsummon targets ordered first so classic single-necromancer execution order
+    // is preserved, while multiple `*` units and `*` vs persistent-kill competition
+    // are solved jointly and soundly).
     let enemies = side_bb(s, 1 - me);
+    let (mut tgt_buf, mut nt) = ([0u8; NUM_CELLS], 0usize);
     for e in cells(enemies) {
-        if spec.targets[e as usize] != TARGET_UNSUMMON {
-            continue;
+        if spec.targets[e as usize] == TARGET_UNSUMMON
+            && s.piece_at(e)
+                .is_some_and(|(sd, tu)| sd != me && !s.stats(tu).persistent)
+        {
+            tgt_buf[nt] = e;
+            nt += 1;
         }
-        let (_, target) = s.piece_at(e).expect("checked");
-        if target.stats().persistent {
-            continue; // would be 1 wasted damage, not a removal
-        }
-        let Some(n) = find_necromancer(s, me) else {
-            break;
-        };
-        if has(used, n) || !s.can_attack_piece(n, Unit::Necromancer) {
-            break;
-        }
-        if dist(n, e) > Unit::Necromancer.stats().range as u32 {
-            continue;
-        }
-        let mv = MinionsMove::Attack { from: n, to: e };
-        *s = Minions::apply(s, &mv);
-        actions.push(mv);
-        used |= bit(n);
-        out.targets[e as usize] = TARGET_UNSUMMON;
-        fid.done_kills += 1;
-        fired = true;
-        if s.winner != 0 {
-            return true;
-        }
-        break; // necromancer attacks at most once
     }
-
-    // Kills: plan first, then execute. Greedy handles essentially everything;
-    // the complete search only runs on the residual, and only ever *adds*
-    // certainty — it either improves on greedy or proves the declaration was
-    // unrealizable in the first place.
-    // (stack buffers: this runs every pass of every realization)
-    let (mut kill_buf, mut nk) = ([0u8; NUM_CELLS], 0usize);
     for e in cells(enemies) {
         if spec.targets[e as usize] == TARGET_KILL && is_enemy(s, e, me) {
-            kill_buf[nk] = e;
-            nk += 1;
+            tgt_buf[nt] = e;
+            nt += 1;
         }
     }
-    let kill_cells = &kill_buf[..nk];
-    if kill_cells.is_empty() {
-        return fired;
+    let target_cells = &tgt_buf[..nt];
+    if target_cells.is_empty() {
+        return false;
     }
+
     let (mut atk_buf, mut na) = ([0u8; NUM_CELLS], 0usize);
-    for a in cells(side_bb(s, me) & !used) {
+    for a in cells(side_bb(s, me)) {
         if s.piece_at(a)
             .is_some_and(|(_, u)| s.can_attack_piece(a, u))
         {
@@ -1502,64 +1533,82 @@ fn attack_pass(
     }
     let atk_cells = &atk_buf[..na];
 
-    let attackers: Vec<assign::Attacker> = atk_cells
+    let attackers: Vec<Attacker> = atk_cells
         .iter()
-        .map(|&c| assign::Attacker {
+        .map(|&c| Attacker {
             cell: c,
             attacks: 1,
         })
         .collect();
-    let targets: Vec<assign::Target> = kill_cells
+    let targets: Vec<Target> = target_cells
         .iter()
         .map(|&e| {
             let (_, tgt) = s.piece_at(e).expect("live target");
-            let mut reach: Vec<(usize, u32)> = atk_cells
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &a)| {
-                    let (_, u) = s.piece_at(a)?;
-                    let d = kill_damage_against(u, tgt) as u32;
-                    (d > 0 && dist(a, e) <= u.stats().range as u32).then_some((i, d))
-                })
-                .collect();
+            let want_t = spec.targets[e as usize];
+            let (need, mut reach): (u32, Vec<(usize, u32)>) = if want_t == TARGET_UNSUMMON {
+                let r = atk_cells
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &a)| {
+                        let (_, u) = s.piece_at(a)?;
+                        let st = s.stats(u);
+                        (matches!(st.attack, Attack::Unsummon)
+                            && dist(a, e) <= u32::from(st.range))
+                        .then_some((i, 1u32))
+                    })
+                    .collect();
+                (1, r)
+            } else {
+                let r = atk_cells
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &a)| {
+                        let (_, u) = s.piece_at(a)?;
+                        let d = kill_damage_against(s.roster, u, tgt) as u32;
+                        (d > 0 && dist(a, e) <= u32::from(s.stats(u).range)).then_some((i, d))
+                    })
+                    .collect();
+                (s.stats(tgt).defense.saturating_sub(s.damage_on(e)) as u32, r)
+            };
             // Preference order, honoured by the greedy tier: units with no
             // pending move first, since spending their attack costs nothing.
             reach.sort_by_key(|&(i, d)| (want[atk_cells[i] as usize] != NO_CELL, Reverse(d), i));
-            assign::Target {
+            Target {
                 cell: e,
-                need: tgt.stats().defense.saturating_sub(s.damage_on(e)) as u32,
+                need,
                 reach,
             }
         })
         .collect();
 
-    let mut plan = assign::greedy(&targets, &attackers);
+    let mut plan = assign_greedy(&targets, &attackers);
     if plan.iter().any(|p| p.is_none()) {
         // Cheap certificate first. Most unrealized declarations are wildly
         // impossible — a kill declared with nothing in range — and the
         // deficiency bound settles those in O(targets x reach) without paying
         // for a search. Counting them separately keeps `solver_calls` an honest
         // measure of how often the expensive path actually runs.
-        if assign::hall_violated(&targets, &attackers) {
+        if assign_hall_violated(&targets, &attackers) {
             fid.certified_infeasible += 1;
         } else {
             fid.solver_calls += 1;
-            match assign::solve(&targets, &attackers, SOLVER_BUDGET) {
-                assign::Assignment::Found(full) => {
+            match assign_solve(&targets, &attackers, SOLVER_BUDGET) {
+                Assignment::Found(full) => {
                     plan = full.into_iter().map(Some).collect();
                     fid.solver_rescued += 1;
                 }
                 // Proven impossible: greedy's partial result stands, and
                 // dropping the rest is correct rather than a fallback.
-                assign::Assignment::Infeasible => fid.certified_infeasible += 1,
-                assign::Assignment::Unknown => fid.unresolved += 1,
+                Assignment::Infeasible => fid.certified_infeasible += 1,
+                Assignment::Unknown => fid.unresolved += 1,
             }
         }
     }
 
     for (ti, slot) in plan.iter().enumerate() {
         let Some(chosen) = slot else { continue };
-        let e = kill_cells[ti];
+        let e = target_cells[ti];
+        let want_t = spec.targets[e as usize];
         for &ai in chosen {
             let mv = MinionsMove::Attack {
                 from: atk_cells[ai],
@@ -1568,21 +1617,16 @@ fn attack_pass(
             *s = Minions::apply(s, &mv);
             actions.push(mv);
             if s.winner != 0 {
-                out.targets[e as usize] = TARGET_KILL;
+                out.targets[e as usize] = want_t;
                 fid.done_kills += 1;
                 return true;
             }
         }
-        out.targets[e as usize] = TARGET_KILL;
+        out.targets[e as usize] = want_t;
         fid.done_kills += 1;
         fired = true;
     }
     fired
-}
-
-fn find_necromancer(s: &MinionsState, side: u8) -> Option<u8> {
-    cells(side_bb(s, side))
-        .find(|&c| s.piece_at(c).is_some_and(|(_, u)| u.stats().necromancer))
 }
 
 #[cfg(test)]
@@ -1620,7 +1664,7 @@ pub(crate) mod tests {
         let mut s = Minions::initial_state();
         for i in 0..NUM_CELLS {
             if s.piece_at(i as u8)
-                .is_some_and(|(_, u)| u != Unit::Necromancer)
+                .is_some_and(|(_, u)| u != Unit::NECROMANCER)
             {
                 s.cells[i] = 0;
             }
@@ -1655,12 +1699,12 @@ pub(crate) mod tests {
     /// as one cyclic move, whatever its length.
     #[test]
     fn declared_cycles_realize() {
-        let units = [Unit::Zombie, Unit::Warg, Unit::Serpent, Unit::Ghost];
+        let units = [Unit::ZOMBIE, Unit::WARG, Unit::SERPENT, Unit::GHOST];
         for n in [2, 3, 4] {
             let (mut s, ring) = bare_with_ring(n);
             let mut spec = TurnSpec::empty();
             for i in 0..n {
-                s.cells[ring[i] as usize] = 1 + units[i] as u8;
+                s.cells[ring[i] as usize] = encode_cell(0, units[i]);
                 spec.moves[ring[i] as usize] = offset_index(ring[i], ring[(i + 1) % n]).unwrap();
             }
             let r = realize(&s, &spec);
@@ -1757,7 +1801,7 @@ pub(crate) mod tests {
         spec.moves[from as usize] = offset_of(0, 1);
         let r = realize(&s, &spec);
         assert_all_legal(&s, &r);
-        assert_eq!(r.next.piece_at(idx(1, 3)), Some((0, Unit::Zombie)));
+        assert_eq!(r.next.piece_at(idx(1, 3)), Some((0, Unit::ZOMBIE)));
         assert_eq!(r.next.cells[from as usize], 0);
         assert_eq!(r.fidelity.done_moves, 1);
         assert_eq!(r.spec.moves[from as usize], offset_of(0, 1));
@@ -1771,9 +1815,9 @@ pub(crate) mod tests {
         let target = idx(5, 5);
         let a = idx(5, 4);
         let b = idx(4, 5);
-        s.cells[target as usize] = 1 + Unit::Ghost as u8 + 6; // second player's
-        s.cells[a as usize] = 1 + Unit::Serpent as u8; // 3 damage
-        s.cells[b as usize] = 1 + Unit::Serpent as u8; // 3 damage
+        s.cells[target as usize] = encode_cell(1, Unit::GHOST); // second player's
+        s.cells[a as usize] = encode_cell(0, Unit::SERPENT); // 3 damage
+        s.cells[b as usize] = encode_cell(0, Unit::SERPENT); // 3 damage
         let mut spec = TurnSpec::empty();
         spec.targets[target as usize] = TARGET_KILL;
 
@@ -1794,17 +1838,17 @@ pub(crate) mod tests {
         let g1 = idx(5, 5);
         let g2 = idx(5, 3);
         let skel = idx(5, 4); // adjacent to both
-        s.cells[g1 as usize] = 1 + Unit::Ghost as u8 + 6;
-        s.cells[g2 as usize] = 1 + Unit::Ghost as u8 + 6;
-        s.cells[skel as usize] = 1 + Unit::Skeleton as u8;
+        s.cells[g1 as usize] = encode_cell(1, Unit::GHOST);
+        s.cells[g2 as usize] = encode_cell(1, Unit::GHOST);
+        s.cells[skel as usize] = encode_cell(0, Unit::SKELETON);
         // Serpent + zombie adjacent to g2 only.
         for (n, u) in NEIGHBORS[g2 as usize]
             .iter()
             .filter(|&&n| n != NO_CELL && n != skel && dist(n, g1) > 1)
             .take(2)
-            .zip([Unit::Serpent, Unit::Zombie])
+            .zip([Unit::SERPENT, Unit::ZOMBIE])
         {
-            s.cells[*n as usize] = 1 + u as u8;
+            s.cells[*n as usize] = encode_cell(0, u);
         }
         let mut spec = TurnSpec::empty();
         spec.targets[g1 as usize] = TARGET_KILL;
@@ -1828,8 +1872,8 @@ pub(crate) mod tests {
         let mut s = Minions::initial_state();
         s.cells = [0; NUM_CELLS];
         let ghost = idx(5, 5);
-        s.cells[ghost as usize] = 1 + Unit::Ghost as u8 + 6;
-        s.cells[idx(5, 4) as usize] = 1 + Unit::Serpent as u8;
+        s.cells[ghost as usize] = encode_cell(1, Unit::GHOST);
+        s.cells[idx(5, 4) as usize] = encode_cell(0, Unit::SERPENT);
         let mut spec = TurnSpec::empty();
         spec.targets[ghost as usize] = TARGET_KILL;
 
@@ -1849,8 +1893,8 @@ pub(crate) mod tests {
         let mut s = Minions::initial_state();
         let target = idx(5, 5);
         let a = idx(5, 4);
-        s.cells[target as usize] = 1 + Unit::Ghost as u8 + 6;
-        s.cells[a as usize] = 1 + Unit::Serpent as u8;
+        s.cells[target as usize] = encode_cell(1, Unit::GHOST);
+        s.cells[a as usize] = encode_cell(0, Unit::SERPENT);
         let mut spec = TurnSpec::empty();
         spec.targets[target as usize] = TARGET_KILL;
 
@@ -1858,7 +1902,7 @@ pub(crate) mod tests {
         assert_all_legal(&s, &r);
         assert_eq!(
             r.next.piece_at(target),
-            Some((1, Unit::Ghost)),
+            Some((1, Unit::GHOST)),
             "still alive"
         );
         assert_eq!(r.fidelity.done_kills, 0);
@@ -1880,9 +1924,9 @@ pub(crate) mod tests {
         let blocker = idx(5, 3);
         let killer = idx(5, 2);
         let mover = idx(4, 2);
-        s.cells[blocker as usize] = 1 + Unit::Warg as u8 + 6; // defense 1
-        s.cells[killer as usize] = 1 + Unit::Serpent as u8; // 3 damage, adjacent
-        s.cells[mover as usize] = 1 + Unit::Serpent as u8; // speed 2
+        s.cells[blocker as usize] = encode_cell(1, Unit::WARG); // defense 1
+        s.cells[killer as usize] = encode_cell(0, Unit::SERPENT); // 3 damage, adjacent
+        s.cells[mover as usize] = encode_cell(0, Unit::SERPENT); // speed 2
 
         let mut spec = TurnSpec::empty();
         spec.targets[blocker as usize] = TARGET_KILL;
@@ -1893,7 +1937,7 @@ pub(crate) mod tests {
         assert_eq!(r.fidelity.done_kills, 1);
         assert_eq!(
             r.next.piece_at(blocker),
-            Some((0, Unit::Serpent)),
+            Some((0, Unit::SERPENT)),
             "mover took the hex"
         );
         assert!(
@@ -1909,8 +1953,8 @@ pub(crate) mod tests {
         // Pick a clear column: the follower steps into the hex the leader leaves.
         let a = idx(3, 3);
         let b = idx(3, 2);
-        s.cells[a as usize] = 1 + Unit::Serpent as u8;
-        s.cells[b as usize] = 1 + Unit::Serpent as u8;
+        s.cells[a as usize] = encode_cell(0, Unit::SERPENT);
+        s.cells[b as usize] = encode_cell(0, Unit::SERPENT);
         let mut spec = TurnSpec::empty();
         spec.moves[a as usize] = offset_of(0, 1); // d3 -> d4, vacating
         spec.moves[b as usize] = offset_of(0, 1); // d2 -> d3, into the vacated hex
@@ -1918,7 +1962,7 @@ pub(crate) mod tests {
         let r = realize(&s, &spec);
         assert_all_legal(&s, &r);
         assert_eq!(r.fidelity.done_moves, 2, "both moves should land");
-        assert_eq!(r.next.piece_at(a), Some((0, Unit::Serpent)));
+        assert_eq!(r.next.piece_at(a), Some((0, Unit::SERPENT)));
     }
 
     #[test]
@@ -1926,8 +1970,8 @@ pub(crate) mod tests {
         let mut s = Minions::initial_state();
         let z = idx(3, 3);
         let target = idx(3, 5);
-        s.cells[z as usize] = 1 + Unit::Zombie as u8;
-        s.cells[target as usize] = 1 + Unit::Warg as u8 + 6; // defense 1
+        s.cells[z as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[target as usize] = encode_cell(1, Unit::WARG); // defense 1
         let mut spec = TurnSpec::empty();
         spec.moves[z as usize] = offset_of(0, 1); // move adjacent
         spec.targets[target as usize] = TARGET_KILL;
@@ -1948,11 +1992,11 @@ pub(crate) mod tests {
             .first()
             .expect("second player has spawn cells");
         let mut spec = TurnSpec::empty();
-        spec.spawns[at as usize] = Unit::Skeleton as u8;
+        spec.spawns[at as usize] = Unit::SKELETON.0;
 
         let r = realize(&s, &spec);
         assert_all_legal(&s, &r);
-        assert_eq!(r.next.piece_at(at), Some((1, Unit::Skeleton)));
+        assert_eq!(r.next.piece_at(at), Some((1, Unit::SKELETON)));
         assert_eq!(r.fidelity.done_spawns, 1);
     }
 
@@ -1968,7 +2012,7 @@ pub(crate) mod tests {
             .enumerate()
         {
             let _ = i;
-            s.cells[n as usize] = 1 + Unit::Skeleton as u8;
+            s.cells[n as usize] = encode_cell(0, Unit::SKELETON);
         }
         spec.targets[target as usize] = TARGET_KILL;
 
@@ -2364,9 +2408,9 @@ mod coverage_tests {
         let serpent = idx(4, 5);
         // Clear the default setup so only these three matter.
         s.cells = [0; NUM_CELLS];
-        s.cells[ghost as usize] = 1 + Unit::Ghost as u8 + 6; // enemy, def 4, persistent
-        s.cells[necro as usize] = 1 + Unit::Necromancer as u8;
-        s.cells[serpent as usize] = 1 + Unit::Serpent as u8; // 3 damage
+        s.cells[ghost as usize] = encode_cell(1, Unit::GHOST); // enemy, def 4, persistent
+        s.cells[necro as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[serpent as usize] = encode_cell(0, Unit::SERPENT); // 3 damage
         assert_eq!(dist(necro, ghost), 1);
         assert_eq!(dist(serpent, ghost), 1);
 
@@ -2430,10 +2474,10 @@ mod coverage_tests {
         let (high, low) = found.expect("setup should offer a would-be chained spawn");
 
         let mut spec = TurnSpec::empty();
-        spec.spawns[high as usize] = Unit::Zombie as u8;
-        spec.spawns[low as usize] = Unit::Zombie as u8;
+        spec.spawns[high as usize] = Unit::ZOMBIE.0;
+        spec.spawns[low as usize] = Unit::ZOMBIE.0;
         let r = realize(&s, &spec);
-        assert_eq!(r.next.piece_at(high), Some((1, Unit::Zombie)));
+        assert_eq!(r.next.piece_at(high), Some((1, Unit::ZOMBIE)));
         assert_eq!(
             r.next.piece_at(low),
             None,
@@ -2441,11 +2485,11 @@ mod coverage_tests {
         );
         // And the rules agree: the freshly spawned unit is not a spawn source.
         let mid = Minions::apply(&s, &MinionsMove::EndPhase);
-        let mid = Minions::apply(&mid, &MinionsMove::Buy(Unit::Zombie));
+        let mid = Minions::apply(&mid, &MinionsMove::Buy(Unit::ZOMBIE));
         let mid = Minions::apply(
             &mid,
             &MinionsMove::Spawn {
-                unit: Unit::Zombie,
+                unit: Unit::ZOMBIE,
                 at: high,
             },
         );
@@ -2960,5 +3004,183 @@ mod canonical_tests {
             );
             st = direct.next;
         }
+    }
+}
+
+#[cfg(test)]
+mod arb_turn_tests {
+    use playground_core::Game;
+
+    use super::{offset_index, realize, TurnSpec, MOVE_EXILE, TARGET_KILL, TARGET_UNSUMMON};
+    use crate::bitboard::bit;
+    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NEIGHBORS, NO_CELL};
+    use crate::units::{
+        asym4_kw_vs_rg_roster, Unit, UnitDef, UnitTable, CLASSIC_GHOST, CLASSIC_SERPENT,
+        CLASSIC_WARG, MAX_ROSTER_SLOTS,
+    };
+
+    #[test]
+    fn exilable_unsummon_relay_and_multi_unsummon_joint_assign() {
+        // Custom roster: slot 0 = exilable `*` unsummoner (speed 2, range 1), slot 1 = Serpent (3 dmg),
+        // slot 2 = Ghost (def 4, persistent), slot 3 = Warg (def 1, non-persistent).
+        let mut slots = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+        slots[0] = UnitDef::new_unsummon(5, 2, 2, 2, 1, false, false, false, false);
+        slots[1] = CLASSIC_SERPENT;
+        slots[2] = CLASSIC_GHOST;
+        slots[3] = CLASSIC_WARG;
+        let roster = UnitTable::intern(&slots);
+        let avail = [roster.all_buyable_mask(); 2];
+        let u_star = Unit::slot(0);
+        let u_serp = Unit::slot(1);
+        let u_ghost = Unit::slot(2);
+        let u_warg = Unit::slot(3);
+
+        // 1. Step E1: exilable `*` unit moves adjacent to enemy Warg, unsummons it, then exiles!
+        let mut s1 = MinionsState::with_bid(0).with_roster(roster, avail);
+        s1.cells.fill(0);
+        s1.pstate.fill(0);
+        s1.turn = 2;
+        s1.side = 0;
+        s1.phase = PHASE_ATTACK;
+
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(6, 6);
+        let c_star = idx(2, 2);
+        let c_warg = idx(4, 2); // dist 2 from c_star -> c_star must move to (3,2) to unsummon, then exile
+        s1.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s1.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s1.cells[c_star as usize] = encode_cell(0, u_star);
+        s1.cells[c_warg as usize] = encode_cell(1, u_warg);
+
+        let mut spec1 = TurnSpec::empty();
+        spec1.targets[c_warg as usize] = TARGET_UNSUMMON;
+        spec1.moves[c_star as usize] = MOVE_EXILE;
+        let r1 = realize(&s1, &spec1);
+        assert_eq!(r1.fidelity.done_kills, 1);
+        assert_eq!(r1.spec.targets[c_warg as usize], TARGET_UNSUMMON);
+        assert_eq!(r1.spec.moves[c_star as usize], MOVE_EXILE);
+        assert!(r1.actions.iter().any(|m| matches!(m, MinionsMove::Exile { .. })));
+        let mut cur = s1.clone();
+        for mv in &r1.actions {
+            assert!(Minions::is_legal(&cur, mv), "illegal E1 unsummon relay move {mv:?}");
+            cur = Minions::apply(&cur, mv);
+        }
+        assert_eq!(cur.cells[c_warg as usize], 0);
+        assert_eq!(cur.reinforcements[1][u_warg.reinforcement_slot().unwrap()], 1);
+
+        // 2. Multi-`*` joint assign in `attack_pass`:
+        //    - Star A at (3,3) is adjacent to BOTH enemy Ghost (3,4, def 4, persistent) AND enemy Warg (3,2, non-persistent).
+        //    - Star B at (2,3) is adjacent ONLY to enemy Ghost (3,4) (and not Warg (3,2), wait dist((2,3),(3,2))=1 on hex! Use (2,4) which is adj to (3,4) only, dist((2,4),(3,2))=2).
+        //    - Serpent at (4,4) (3 dmg) is adjacent ONLY to enemy Ghost (3,4).
+        //    Jointly: Star A MUST unsummon Warg (3,2) while Star B (1 dmg) + Serpent (3 dmg) kill Ghost (3,4)!
+        //    A naive greedy unsummon-first pass that picked Star A for Ghost or didn't solve jointly would fail
+        //    if we instead reverse the asymmetry:
+        //    - Star A at (3,3) reaches BOTH Warg1 (3,2) AND Warg2 (4,3) (both TARGET_UNSUMMON).
+        //    - Star B at (2,2) reaches ONLY Warg1 (3,2).
+        //    AND also test `*` competing between TARGET_UNSUMMON (Warg) and TARGET_KILL (Ghost):
+        //    - Star A at (3,3) reaches Ghost (3,4, def 4) AND Warg (3,2).
+        //    - Star B at (2,4) reaches ONLY Ghost (3,4).
+        //    - Serpent at (4,4) reaches ONLY Ghost (3,4).
+        //    Both Ghost (KILL) and Warg (UNSUMMON) MUST be realized!
+        let mut s2 = MinionsState::with_bid(0).with_roster(roster, avail);
+        s2.cells.fill(0);
+        s2.pstate.fill(0);
+        s2.turn = 2;
+        s2.side = 0;
+        s2.phase = PHASE_ATTACK;
+        // Block movement with water on all empty hexes around (3,3)/(2,4)/(4,4) so positioning is fixed.
+        let c_star_a = idx(3, 3);
+        let c_star_b = idx(2, 4);
+        let c_serp = idx(4, 4);
+        let c_ghost = idx(3, 4);
+        let c_warg2 = idx(3, 2);
+        let occupied = bit(c_n0)
+            | bit(c_n1)
+            | bit(c_star_a)
+            | bit(c_star_b)
+            | bit(c_serp)
+            | bit(c_ghost)
+            | bit(c_warg2);
+        for &anchor in &[c_star_a, c_star_b, c_serp] {
+            for &nb in &NEIGHBORS[anchor as usize] {
+                if nb != NO_CELL && (occupied & bit(nb)) == 0 {
+                    s2.water |= bit(nb);
+                }
+            }
+        }
+        s2.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s2.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s2.cells[c_star_a as usize] = encode_cell(0, u_star);
+        s2.cells[c_star_b as usize] = encode_cell(0, u_star);
+        s2.cells[c_serp as usize] = encode_cell(0, u_serp);
+        s2.cells[c_ghost as usize] = encode_cell(1, u_ghost);
+        s2.cells[c_warg2 as usize] = encode_cell(1, u_warg);
+
+        let mut spec2 = TurnSpec::empty();
+        spec2.targets[c_ghost as usize] = TARGET_KILL;
+        spec2.targets[c_warg2 as usize] = TARGET_UNSUMMON;
+        let r2 = realize(&s2, &spec2);
+        assert_eq!(r2.fidelity.done_kills, 2, "Ghost must be killed and Warg must be unsummoned");
+        assert_eq!(r2.spec.targets[c_ghost as usize], TARGET_KILL);
+        assert_eq!(r2.spec.targets[c_warg2 as usize], TARGET_UNSUMMON);
+        assert_eq!(r2.next.cells[c_ghost as usize], 0);
+        assert_eq!(r2.next.cells[c_warg2 as usize], 0);
+        assert_eq!(r2.next.reinforcements[1][u_warg.reinforcement_slot().unwrap()], 1);
+
+        // 3. `TurnSpec::from_play`: a `*` killing blow on a persistent enemy records `TARGET_KILL`, not `TARGET_UNSUMMON`.
+        let mut iter = [
+            MinionsMove::Attack {
+                from: c_serp,
+                to: c_ghost,
+            },
+            MinionsMove::Attack {
+                from: c_star_b,
+                to: c_ghost,
+            },
+            MinionsMove::Attack {
+                from: c_star_a,
+                to: c_warg2,
+            },
+            MinionsMove::EndPhase,
+            MinionsMove::EndPhase,
+        ]
+        .into_iter();
+        let recovered = TurnSpec::from_play(&s2, |_| iter.next());
+        assert_eq!(recovered.targets[c_ghost as usize], TARGET_KILL);
+        assert_eq!(recovered.targets[c_warg2 as usize], TARGET_UNSUMMON);
+        assert_eq!(offset_index(c_star_a, c_star_a), Some(0));
+    }
+
+    #[test]
+    fn realize_spawns_gate_buy_by_avail_but_allow_existing_reinforcements() {
+        let (roster, avail) = asym4_kw_vs_rg_roster();
+        let mut s = MinionsState::with_bid(0).with_roster(roster, avail);
+        s.turn = 2;
+        s.spawn_locked = false;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.money = [20, 20];
+        // Side 0 cannot buy Serpent or Ghost, but already has 1 Serpent in reinforcements.
+        s.reinforcements[0][Unit::SERPENT.reinforcement_slot().unwrap()] = 1;
+
+        let open = s.spawn_cells(0);
+        assert!(open.len() >= 2);
+        let c_serp = open[0];
+        let c_ghost = open[1];
+
+        let mut spec = TurnSpec::empty();
+        spec.spawns[c_serp as usize] = Unit::SERPENT.0; // legal via reinforcement
+        spec.spawns[c_ghost as usize] = Unit::GHOST.0; // illegal: !can_buy and 0 in hand
+
+        let r = realize(&s, &spec);
+        let mut cur = s.clone();
+        for mv in &r.actions {
+            assert!(Minions::is_legal(&cur, mv), "illegal spawn-gate move {mv:?}");
+            cur = Minions::apply(&cur, mv);
+        }
+        assert_eq!(r.next.piece_at(c_serp), Some((0, Unit::SERPENT)));
+        assert_eq!(r.next.cells[c_ghost as usize], 0);
+        assert_eq!(r.fidelity.done_spawns, 1);
     }
 }

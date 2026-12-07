@@ -66,7 +66,9 @@ use crate::turn::{
     realize_attack_quiet, TurnSpec, MOVE_DEST, MOVE_EXILE, MOVE_OFF, NO_MOVE, N_MOVE_CHOICES,
     N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
-use crate::units::{Attack, Unit, BUYABLE};
+use crate::units::{
+    Attack, RosterRef, Unit, BUYABLE, LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, NUM_UNITS,
+};
 use playground_core::Game;
 
 mod plan;
@@ -240,7 +242,7 @@ pub struct View {
     /// per unit type the hexes such a unit was removed from.
     pub killed: Bb,
     pub unsummoned: Bb,
-    pub gone_units: [Bb; 6],
+    pub gone_units: [Bb; NUM_UNITS],
 }
 
 impl View {
@@ -248,9 +250,13 @@ impl View {
     pub fn features(&self, active: &mut Vec<u16>, scalars: &mut [f32; N_SCALARS]) {
         active.clear();
         let b = &self.board;
+        assert!(
+            b.is_canonical_classic(),
+            "legacy sparse View::features requires canonical classic roster"
+        );
         for c in 0..NUM_CELLS as u8 {
             if let Some((side, u)) = b.piece_at(c) {
-                let p = P_UNITS + side as usize * 6 + u as usize;
+                let p = P_UNITS + side as usize * LEGACY_NUM_UNITS + u.index();
                 active.push((p * NUM_CELLS + c as usize) as u16);
             }
             if has(b.graveyards, c) {
@@ -272,7 +278,7 @@ impl View {
                 active.push((p * NUM_CELLS + c as usize) as u16);
             }
         }
-        for (u, &bb) in self.gone_units.iter().enumerate() {
+        for (u, &bb) in self.gone_units[..LEGACY_NUM_UNITS].iter().enumerate() {
             for c in bitboard::cells(bb) {
                 active.push(((P_GONE_UNIT + u) * NUM_CELLS + c as usize) as u16);
             }
@@ -281,7 +287,7 @@ impl View {
         scalars[0] = b.money[0] as f32 / 10.0;
         scalars[1] = b.money[1] as f32 / 10.0;
         for side in 0..2 {
-            for slot in 0..BUYABLE.len() {
+            for slot in 0..LEGACY_NUM_BUYABLE {
                 scalars[2 + side * 5 + slot] = b.reinforcements[side][slot] as f32;
             }
         }
@@ -293,9 +299,9 @@ impl View {
     }
 }
 
-/// Precomputed hex balls `REACH_BALL[c][r]`: every cell within hex distance `r` of `c`.
-const REACH_BALL: [[Bb; 5]; NUM_CELLS] = {
-    let mut t = [[0u128; 5]; NUM_CELLS];
+/// Precomputed hex balls `REACH_BALL[c][r]`: every cell within hex distance `r` of `c` (`r <= 6`).
+const REACH_BALL: [[Bb; 7]; NUM_CELLS] = {
+    let mut t = [[0u128; 7]; NUM_CELLS];
     let n = N as i32;
     let mut c = 0;
     while c < NUM_CELLS {
@@ -316,9 +322,9 @@ const REACH_BALL: [[Bb; 5]; NUM_CELLS] = {
             if asum > d {
                 d = asum;
             }
-            if d <= 4 {
+            if d <= 6 {
                 let mut r = d as usize;
-                while r <= 4 {
+                while r <= 6 {
                     t[c][r] |= 1u128 << x;
                     r += 1;
                 }
@@ -340,7 +346,7 @@ fn could_attack(base: &MinionsState, c: u8, enemies: Bb) -> bool {
     if !base.can_attack_piece(c, u) {
         return false;
     }
-    let st = u.stats();
+    let st = base.stats(u);
     if st.range == 0 {
         return false;
     }
@@ -433,7 +439,7 @@ impl StepState {
         if let Some(i) = en.iter().position(|&e| {
             s.base
                 .piece_at(e)
-                .is_some_and(|(_, u)| u.stats().necromancer)
+                .is_some_and(|(_, u)| s.base.stats(u).necromancer)
         }) {
             let n = en.remove(i);
             en.insert(0, n);
@@ -640,7 +646,7 @@ impl StepState {
         let unit = |c: u8| {
             self.base
                 .piece_at(c)
-                .map_or("?".to_string(), |(_, u)| u.stats().name.to_string())
+                .map_or("?".to_string(), |(_, u)| self.base.stats(u).name.to_string())
         };
         match self.stage {
             Stage::Fates => {
@@ -669,7 +675,7 @@ impl StepState {
                 let at = self.spawn_cells[self.idx];
                 match Unit::from_index(v) {
                     Some(u) if v != 0 => {
-                        format!("{}@{}", u.stats().ch.to_ascii_uppercase(), cell(at))
+                        format!("{}@{}", self.base.stats(u).ch.to_ascii_uppercase(), cell(at))
                     }
                     _ => format!("no spawn {}", cell(at)),
                 }
@@ -1363,7 +1369,7 @@ impl StepState {
                     && self
                         .base
                         .piece_at(e)
-                        .is_some_and(|(_, u)| u.stats().necromancer)
+                        .is_some_and(|(_, u)| self.base.stats(u).necromancer)
                 {
                     if let Some(post) = attack_part(&self.base, &self.witness) {
                         if post.winner != 0 {
@@ -1479,12 +1485,13 @@ impl StepState {
         }
         lg.mark();
         lg.add(own, cand_log::OWN);
+        let t_st = self.base.stats(t);
         for v in [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON] {
-            if v == own || v == TARGET_UNSUMMON && t.stats().persistent {
+            if v == own || v == TARGET_UNSUMMON && t_st.persistent {
                 continue;
             }
             if v == TARGET_KILL
-                && t.stats().necromancer
+                && t_st.necromancer
                 && self.base.scores[0] + 1 < self.base.points_to_win
             {
                 continue;
@@ -1516,13 +1523,13 @@ impl StepState {
             }
             let mut spec = self.spec;
             spec.targets[e as usize] = v;
-            if defer_level() >= 2 && !t.stats().necromancer {
+            if defer_level() >= 2 && !t_st.necromancer {
                 out.push(v);
                 ws.push(pending(spec));
                 lg.add(v, cand_log::PENDING);
                 continue;
             }
-            if fate_disprove_on() && !t.stats().necromancer {
+            if fate_disprove_on() && !t_st.necromancer {
                 if disprove_spec_exile(
                     &self.base,
                     &spec,
@@ -1563,7 +1570,7 @@ impl StepState {
             // (2026-11-12) the polynomial three-verdict decision (`STEPS_LEGAL=1`) in place of the searches below;
             // undecided falls through to them. Always consult `legal_check_exile` for necromancer kills when
             // `legal_on()` so winning turns are resolved directly instead of hitting `Exact::Unknown`.
-            if legal_eager() || (legal_on() && t.stats().necromancer && v == TARGET_KILL) {
+            if legal_eager() || (legal_on() && t_st.necromancer && v == TARGET_KILL) {
                 match legal_check_exile(
                     &self.base,
                     &spec,
@@ -1585,13 +1592,13 @@ impl StepState {
                     None => {}
                 }
             }
-            if defer_level() > 0 && !t.stats().necromancer {
+            if defer_level() > 0 && !t_st.necromancer {
                 out.push(v);
                 ws.push(pending(spec));
                 lg.add(v, CL_PENDING);
                 continue;
             }
-            if !(skip_build() && lazy_witness() && !t.stats().necromancer)
+            if !(skip_build() && lazy_witness() && !t_st.necromancer)
                 && relaxed_feasible_exile(&self.base, &spec, &[], 0, self.allow_exile)
             {
                 if let Some(w) = build_witness_exile(&self.base, &spec, &[], self.allow_exile) {
@@ -1603,7 +1610,7 @@ impl StepState {
             }
             // Deferred to the child's first expansion, except the
             // necromancer's fate (a kill must realize on the spot).
-            if lazy_witness() && !t.stats().necromancer {
+            if lazy_witness() && !t_st.necromancer {
                 out.push(v);
                 ws.push(pending(spec));
                 lg.add(v, CL_PENDING);
@@ -1629,7 +1636,7 @@ impl StepState {
                 Exact::Impossible => lg.add(v, CL_EXACT_NO),
                 Exact::Unknown => {
                     let mut handled = false;
-                    if !legal_eager() && !(legal_on() && t.stats().necromancer && v == TARGET_KILL)
+                    if !legal_eager() && !(legal_on() && t_st.necromancer && v == TARGET_KILL)
                     {
                         match legal_check_exile(
                             &self.base,
@@ -1683,7 +1690,7 @@ impl StepState {
             for &c in &self.friends {
                 all_friends |= bit(c);
                 let (_, u) = self.base.piece_at(c).expect("friend");
-                let st = u.stats();
+                let st = self.base.stats(u);
                 let atk_from = if st.lumbering || !self.base.can_move_piece(c) {
                     bit(c)
                 } else {
@@ -1759,14 +1766,14 @@ pub(crate) fn combat_core_masks(base: &MinionsState, spec: &TurnSpec) -> (Bb, Bb
     let staying_enemies = byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY) & enemies;
     let removal = byte_mask(&spec.targets, TARGET_KILL, TARGET_UNSUMMON) & enemies;
     let has_necro_kill = cells(removal)
-        .any(|e| base.piece_at(e).is_some_and(|(_, u)| u.stats().necromancer));
+        .any(|e| base.piece_at(e).is_some_and(|(_, u)| base.stats(u).necromancer));
     let all_friends = side_bb(base, 0);
     let mut combat: Bb = 0;
     if removal != 0 {
         let dil1 = dilate(removal);
         for c in cells(all_friends) {
             let (_, u) = base.piece_at(c).expect("friend");
-            let st = u.stats();
+            let st = base.stats(u);
             let atk_from = if st.lumbering || !base.can_move_piece(c) {
                 bit(c)
             } else {
@@ -1885,7 +1892,7 @@ pub(crate) fn apply_noncombat_moves_on_fc_post(
                 return None;
             }
             let (_, u) = base.piece_at(f)?;
-            let st = u.stats();
+            let st = base.stats(u);
             let pass = if st.flying { FULL } else { ground_pass };
             if !has(reachable(bit(f), st.speed, pass), d) {
                 return None;
@@ -1969,12 +1976,12 @@ impl StepState {
         // On necromancer-kill turns, post-win declarations can include unreachable/colliding
         // witness moves; fall back to standard `options_of` to preserve exact option parity.
         for e in cells(removal) {
-            if matches!(self.base.piece_at(e), Some((_, Unit::Necromancer))) {
+            if matches!(self.base.piece_at(e), Some((_, Unit::NECROMANCER))) {
                 return None;
             }
         }
         let (_, u) = self.base.piece_at(c).expect("friend");
-        let st = u.stats();
+        let st = self.base.stats(u);
         let pass = if st.flying {
             FULL
         } else {
@@ -2051,7 +2058,7 @@ impl StepState {
                 // Rare: `c` lands on `orig(w)` of uncommitted non-combat unit `w = d`.
                 // Try 2-cycle swap (`c <-> w`) or 1-step escape (`w -> free hex`); else fallback.
                 let (_, uw) = self.base.piece_at(d).expect("uncommitted friend");
-                let stw = uw.stats();
+                let stw = self.base.stats(uw);
                 if !self.base.can_move_piece(d) {
                     if self.allow_exile && !stw.necromancer {
                         let mut w2 = get_wit_null(&mut wit_null_cache);
@@ -2137,7 +2144,7 @@ impl StepState {
         let mut lg = cand_log::Local::begin();
         let c = self.friends[self.idx];
         let (_, u) = self.base.piece_at(c).expect("friend");
-        let st = u.stats();
+        let st = self.base.stats(u);
         let enemies = side_bb(&self.base, 1);
         // (2026-11-15) by SIMD byte compares over the target array (a loop over the enemies before)
         let staying_enemies: Bb = crate::game::byte_mask(&self.spec.targets, TARGET_STAY, TARGET_STAY) & enemies;
@@ -2170,7 +2177,7 @@ impl StepState {
         // enemy committed to removal; not our necromancer) takes any candidate hex no other unit or spawn of the
         // witness ends on, provided nobody ends on its own hex: drop its actions from the witness's realization and
         // move it last, when exactly the staying enemies remain (all fates are decided here), so `reach` is exact.
-        let nc_finals: Option<Bb> = (nc_on() && combat == 1 && !is_pending(wit) && u != Unit::Necromancer)
+        let nc_finals: Option<Bb> = (nc_on() && combat == 1 && !is_pending(wit) && u != Unit::NECROMANCER)
             .then(|| {
                 let mut f: Bb = 0;
                 for &x in &self.friends {
@@ -2518,7 +2525,7 @@ impl StepState {
                                 .find(|&f| {
                                     self.base
                                         .piece_at(f)
-                                        .is_some_and(|(_, u)| u.stats().necromancer)
+                                        .is_some_and(|(_, u)| self.base.stats(u).necromancer)
                                 })
                                 .unwrap_or(NO_CELL)
                         });
@@ -2586,7 +2593,7 @@ impl StepState {
                         let base = &self.base;
                         let necro_fated = cells(side_bb(base, 1)).any(|e| {
                             self.spec.targets[e as usize] != TARGET_STAY
-                                && base.piece_at(e).is_some_and(|(_, u)| u.stats().necromancer)
+                                && base.piece_at(e).is_some_and(|(_, u)| base.stats(u).necromancer)
                         });
                         if necro_fated {
                             return 0;
@@ -2817,7 +2824,7 @@ impl StepState {
                 must += 1;
             }
             let (_, unit) = self.base.piece_at(u).expect("friend");
-            let st = unit.stats();
+            let st = self.base.stats(unit);
             if !st.necromancer {
                 // Any non-necromancer minion can always vacate its hex by exiling.
                 g.add(uout(i), 1, 1);
@@ -2857,7 +2864,7 @@ impl StepState {
         // [unreachable/blocked, flow, relaxed, lookahead, last-realize, ok]
         let c = self.friends[self.idx];
         let (_, u) = self.base.piece_at(c).expect("friend");
-        let st = u.stats();
+        let st = self.base.stats(u);
         let mut staying_enemies: Bb = 0;
         for e in bitboard::cells(side_bb(&self.base, 1)) {
             if self.spec.targets[e as usize] == TARGET_STAY {
@@ -2920,11 +2927,15 @@ impl StepState {
     pub(crate) fn can_afford_flying_spawn(&self) -> bool {
         let post = self.post.as_ref().expect("spawn phase state");
         BUYABLE.iter().any(|&u| {
-            if !u.stats().flying {
+            if !post.roster.is_occupied(u) {
+                return false;
+            }
+            let st = post.stats(u);
+            if !st.flying {
                 return false;
             }
             let slot = u.reinforcement_slot().expect("buyable");
-            post.reinforcements[0][slot] > 0 || post.money[0] >= u.stats().cost
+            post.reinforcements[0][slot] > 0 || (post.can_buy(0, u) && post.money[0] >= st.cost)
         })
     }
 
@@ -2942,8 +2953,12 @@ impl StepState {
             return self.can_afford_flying_spawn();
         }
         BUYABLE.iter().any(|&u| {
+            if !post.roster.is_occupied(u) {
+                return false;
+            }
             let slot = u.reinforcement_slot().expect("buyable");
-            post.reinforcements[0][slot] > 0 || post.money[0] >= u.stats().cost
+            post.reinforcements[0][slot] > 0
+                || (post.can_buy(0, u) && post.money[0] >= post.stats(u).cost)
         })
     }
 
@@ -2963,9 +2978,14 @@ impl StepState {
         let mut out = Vec::with_capacity(1 + BUYABLE.len());
         out.push(0u8);
         for &u in BUYABLE.iter() {
+            if !post.roster.is_occupied(u) {
+                continue;
+            }
             let slot = u.reinforcement_slot().expect("buyable");
-            if post.reinforcements[0][slot] > 0 || post.money[0] >= u.stats().cost {
-                out.push(u as u8);
+            if post.reinforcements[0][slot] > 0
+                || (post.can_buy(0, u) && post.money[0] >= post.stats(u).cost)
+            {
+                out.push(u.0);
             }
         }
         out
@@ -2978,12 +2998,16 @@ impl StepState {
         let mut out = Vec::with_capacity(1 + BUYABLE.len());
         out.push(0u8);
         for &u in BUYABLE.iter() {
-            if is_water && !u.stats().flying {
+            if !post.roster.is_occupied(u) {
+                continue;
+            }
+            let st = post.stats(u);
+            if is_water && !st.flying {
                 continue;
             }
             let slot = u.reinforcement_slot().expect("buyable");
-            if post.reinforcements[0][slot] > 0 || post.money[0] >= u.stats().cost {
-                out.push(u as u8);
+            if post.reinforcements[0][slot] > 0 || (post.can_buy(0, u) && post.money[0] >= st.cost) {
+                out.push(u.0);
             }
         }
         out
@@ -3050,15 +3074,16 @@ impl StepState {
             Stage::Fates => {
                 let e = self.enemies[self.idx];
                 let (_, t) = self.base.piece_at(e).expect("enemy");
+                let t_st = self.base.stats(t);
                 let mut o = vec![TARGET_STAY];
-                if t.stats().necromancer {
+                if t_st.necromancer {
                     return o;
                 }
                 if bitboard::cells(side_bb(&self.base, 0))
                     .any(|f| could_attack(&self.base, f, bit(e)))
                 {
                     o.push(TARGET_KILL);
-                    if !t.stats().persistent {
+                    if !t_st.persistent {
                         o.push(TARGET_UNSUMMON);
                     }
                 }
@@ -3067,7 +3092,7 @@ impl StepState {
             Stage::Moves => {
                 let c = self.friends[self.idx];
                 let (_, u) = self.base.piece_at(c).expect("friend");
-                let st = u.stats();
+                let st = self.base.stats(u);
                 let mut staying_enemies: Bb = 0;
                 for e in bitboard::cells(side_bb(&self.base, 1)) {
                     if self.spec.targets[e as usize] == TARGET_STAY {
@@ -3195,7 +3220,7 @@ impl StepState {
                             && self
                                 .base
                                 .piece_at(e)
-                                .is_some_and(|(_, u)| u.stats().necromancer)
+                                .is_some_and(|(_, u)| self.base.stats(u).necromancer)
                     });
                     let post = if necro || self.base.spawn_locked {
                         let Some(post) = attack_part(&self.base, &self.spec) else {
@@ -3312,7 +3337,7 @@ impl StepState {
             stage: self.stage,
             killed: 0,
             unsummoned: 0,
-            gone_units: [0; 6],
+            gone_units: [0; NUM_UNITS],
         };
         // Fated enemies, from the start-of-turn position (the spawn stage's
         // board has already removed them).
@@ -3327,7 +3352,7 @@ impl StepState {
                 continue;
             }
             if let Some((_, unit)) = self.base.piece_at(e) {
-                v.gone_units[unit as usize] |= bit(e);
+                v.gone_units[unit.index()] |= bit(e);
             }
             if t == TARGET_UNSUMMON {
                 v.unsummoned |= bit(e);
@@ -3359,7 +3384,7 @@ impl StepState {
                                 b.reinforcements[side as usize][slot].saturating_add(1);
                         }
                     } else {
-                        b.money[side as usize] += unit.stats().rebate;
+                        b.money[side as usize] += b.stats(unit).rebate;
                     }
                 }
                 if self.stage == Stage::Moves {
@@ -3817,7 +3842,7 @@ fn try_move_only_fast(base: &MinionsState, spec: &TurnSpec) -> Option<Option<Min
             let Some((_, u)) = base.piece_at(f) else {
                 return Some(None);
             };
-            let st = u.stats();
+            let st = base.stats(u);
             let pass = if st.flying { FULL } else { ground_pass };
             if !has(reachable(bit(f), st.speed, pass), d) {
                 return Some(None);
@@ -4990,7 +5015,7 @@ pub fn exact_diag(path: &std::path::Path, labels: &std::path::Path) -> anyhow::R
                 if sd != 0 || has(decided, a) || !base.can_attack_piece(a, u) {
                     return false;
                 }
-                let st = u.stats();
+                let st = base.stats(u);
                 let ends = if base.can_move_piece(a) && !st.lumbering {
                     let pass = if st.flying { FULL } else { FULL & !base.water };
                     reachable(bit(a), st.speed, pass)
@@ -5046,7 +5071,7 @@ pub fn exact_diag(path: &std::path::Path, labels: &std::path::Path) -> anyhow::R
                 q.1.targets[e as usize] == TARGET_KILL
                     && q.0
                         .piece_at(e)
-                        .is_some_and(|(sd, u)| sd != 0 && u.stats().necromancer)
+                        .is_some_and(|(sd, u)| sd != 0 && q.0.stats(u).necromancer)
             });
             rows[l.min(2) as usize][usize::from(necro_kill)] += 1;
             let enemies = (0..NUM_CELLS as u8)
@@ -5520,7 +5545,7 @@ fn exact_realize_inner(
             .fold(0, |b, e| b | bit(e));
         let necro_open = bitboard::cells(st.s.side_bb(1)).any(|e| {
             !has(spared, e)
-                && st.s.piece_at(e).is_some_and(|(_, u)| u.stats().necromancer)
+                && st.s.piece_at(e).is_some_and(|(_, u)| st.s.stats(u).necromancer)
                 && if necro_bound() {
                     lethal(c, st, e, spared)
                 } else {
@@ -5541,7 +5566,7 @@ fn exact_realize_inner(
         let s = &st.s;
         let friends = s.side_bb(0);
         // On the stack: this runs at every node of the search.
-        let mut atk_buf = [(Unit::Necromancer, 0 as Bb); NUM_CELLS];
+        let mut atk_buf = [(Unit::NECROMANCER, 0 as Bb); NUM_CELLS];
         let mut n_atk = 0;
         for a in bitboard::cells(friends) {
             let Some((_, u)) = s.piece_at(a) else {
@@ -5550,7 +5575,7 @@ fn exact_realize_inner(
             if !s.can_attack_piece(a, u) {
                 continue;
             }
-            let st_ = u.stats();
+            let st_ = s.stats(u);
             let o = st.origin_at[a as usize];
             let ends = if has(c.decided, o) && c.spec.moves[o as usize] != MOVE_EXILE {
                 let d = dest_of(c.spec, o);
@@ -5608,7 +5633,7 @@ fn exact_realize_inner(
             // Range 1 (every unit today): the six neighbours.
             let ring1 = bitboard::dilate(bit(t));
             for (i, &(u, ends)) in atk.iter().enumerate() {
-                let range = u.stats().range;
+                let range = s.stats(u).range;
                 let ring = if range == 1 {
                     ring1
                 } else {
@@ -5618,9 +5643,9 @@ fn exact_realize_inner(
                     continue;
                 }
                 let dmg = if unsummon {
-                    u32::from(matches!(u.stats().attack, Attack::Unsummon))
+                    u32::from(matches!(s.stats(u).attack, Attack::Unsummon))
                 } else {
-                    kill_damage_against(u, tu) as u32
+                    kill_damage_against(s.roster, u, tu) as u32
                 };
                 if dmg == 0 {
                     continue;
@@ -5643,7 +5668,7 @@ fn exact_realize_inner(
             let need = if unsummon {
                 1
             } else {
-                tu.stats().defense.saturating_sub(s.damage_on(t)) as u32
+                s.stats(tu).defense.saturating_sub(s.damage_on(t)) as u32
             };
             if supply < need {
                 return true;
@@ -5670,7 +5695,7 @@ fn exact_realize_inner(
         let Some((_, tu)) = s.piece_at(t) else {
             return false;
         };
-        let need = u32::from(tu.stats().defense.saturating_sub(s.damage_on(t)));
+        let need = u32::from(s.stats(tu).defense.saturating_sub(s.damage_on(t)));
         let mut supply = 0u32;
         for a in 0..NUM_CELLS as u8 {
             let Some((sd, u)) = s.piece_at(a) else {
@@ -5679,7 +5704,7 @@ fn exact_realize_inner(
             if sd != 0 || !s.can_attack_piece(a, u) {
                 continue;
             }
-            let st_ = u.stats();
+            let st_ = s.stats(u);
             let ring = bitboard::reachable(bit(t), st_.range, FULL) & !bit(t);
             let o = st.origin_at[a as usize];
             let ends = if has(c.decided, o) && c.spec.moves[o as usize] != MOVE_EXILE {
@@ -5702,7 +5727,7 @@ fn exact_realize_inner(
                 bit(a)
             };
             if ends & ring != 0 {
-                supply += u32::from(kill_damage_against(u, tu));
+                supply += u32::from(kill_damage_against(s.roster, u, tu));
                 if supply >= need {
                     return true;
                 }
@@ -5722,7 +5747,7 @@ fn exact_realize_inner(
                 if sd != 0 || !s.can_attack_piece(a, u) {
                     continue;
                 }
-                let st_ = u.stats();
+                let st_ = s.stats(u);
                 let ring = bitboard::reachable(bit(t), st_.range, FULL) & !bit(t);
                 let o = st.origin_at[a as usize];
                 let ends = if has(c.decided, o) && c.spec.moves[o as usize] != MOVE_EXILE {
@@ -5822,11 +5847,7 @@ fn exact_realize_inner(
                     && (!c.only_fated || has(c.fated, e))
             })
             .fold(0, |b, e| b | bit(e));
-        let rmax = (0..6u8)
-            .filter_map(Unit::from_index)
-            .map(|u| u.stats().range)
-            .max()
-            .unwrap_or(1);
+        let rmax = st.s.roster.max_range;
         let mut rings: Bb = 0;
         for t in bitboard::cells(open_targets) {
             rings |= bitboard::reachable(bit(t), rmax, FULL) & !bit(t);
@@ -5847,10 +5868,11 @@ fn exact_realize_inner(
                                 let Some((_, u)) = st.s.piece_at(from) else {
                                     return false;
                                 };
-                                if u.stats().lumbering {
+                                let ust = st.s.stats(u);
+                                if ust.lumbering {
                                     return false;
                                 }
-                                let range = u.stats().range;
+                                let range = ust.range;
                                 return cells(open_targets)
                                     .any(|t| dist(to, t) <= range as u32 && to != t);
                             }
@@ -5859,7 +5881,7 @@ fn exact_realize_inner(
                         if has(wr, from) {
                             return true;
                         }
-                        let range = st.s.piece_at(from).map_or(0, |(_, u)| u.stats().range);
+                        let range = st.s.piece_at(from).map_or(0, |(_, u)| st.s.stats(u).range);
                         cells(open_targets).any(|t| dist(to, t) <= range as u32 && to != t)
                     },
                     |to| has(open_targets, to),
@@ -5905,10 +5927,11 @@ fn exact_realize_inner(
                                     ok = false;
                                     break;
                                 };
-                                let range = u.stats().range;
+                                let ust = st.s.stats(u);
+                                let range = ust.range;
                                 let can_hit = cells(open_targets)
                                     .any(|t| dist(to, t) <= range as u32 && to != t);
-                                ok &= !u.stats().lumbering && can_hit;
+                                ok &= !ust.lumbering && can_hit;
                             } else {
                                 ok &= dest_of(c.spec, o) == to;
                             }
@@ -5934,8 +5957,8 @@ fn exact_realize_inner(
                     }
                     let (_, au) = st.s.piece_at(from).expect("attacker");
                     let (_, tu) = st.s.piece_at(to).expect("target");
-                    let unsummons =
-                        matches!(au.stats().attack, Attack::Unsummon) && !tu.stats().persistent;
+                    let unsummons = matches!(st.s.stats(au).attack, Attack::Unsummon)
+                        && !st.s.stats(tu).persistent;
                     if has(c.fated, to) {
                         let fate = c.spec.targets[to as usize];
                         if (fate == TARGET_UNSUMMON) != unsummons {
@@ -5947,11 +5970,12 @@ fn exact_realize_inner(
                 MinionsMove::Move { from, to } => {
                     let o = st.origin_at[from as usize];
                     let (_, u) = st.s.piece_at(from).expect("mover");
-                    let range = u.stats().range;
+                    let ust = st.s.stats(u);
+                    let range = ust.range;
                     let can_hit = cells(open_targets).any(|t| dist(to, t) <= range as u32 && to != t);
                     if has(c.decided, o) {
                         if c.spec.moves[o as usize] == MOVE_EXILE {
-                            if !u.stats().lumbering && can_hit {
+                            if !ust.lumbering && can_hit {
                                 moves.push((1, mv));
                             }
                         } else if dest_of(c.spec, o) == to && to != o {
@@ -6016,8 +6040,8 @@ fn exact_realize_inner(
                     if nx.s.piece_at(to).is_none() {
                         let (_, au) = st.s.piece_at(from).expect("attacker");
                         let (_, tu) = st.s.piece_at(to).expect("target");
-                        let unsummoned =
-                            matches!(au.stats().attack, Attack::Unsummon) && !tu.stats().persistent;
+                        let unsummoned = matches!(st.s.stats(au).attack, Attack::Unsummon)
+                            && !st.s.stats(tu).persistent;
                         nx.gone[to as usize] = if unsummoned {
                             TARGET_UNSUMMON
                         } else {
@@ -6268,7 +6292,7 @@ pub fn dp_realize(base: &MinionsState, spec: &TurnSpec) -> Option<MinionsState> 
 pub fn necro_declared(base: &MinionsState, spec: &TurnSpec) -> bool {
     bitboard::cells(side_bb(base, 1)).any(|e| {
         spec.targets[e as usize] != TARGET_STAY
-            && base.piece_at(e).is_some_and(|(_, u)| u.stats().necromancer)
+            && base.piece_at(e).is_some_and(|(_, u)| base.stats(u).necromancer)
     })
 }
 
@@ -6350,7 +6374,7 @@ pub fn dp_realize_log_bounded(
             if targets_bb_init != 0 {
                 if let Some((_, u)) = base.piece_at(c) {
                     if base.can_attack_piece(c, u) {
-                        let st = u.stats();
+                        let st = base.stats(u);
                         let target_ring = reachable(targets_bb_init, st.range, FULL);
                         let atk_from = if st.lumbering || !base.can_move_piece(c) {
                             bit(c)
@@ -6405,14 +6429,15 @@ pub fn dp_realize_log_bounded(
                 return None;
             }
             let (_, tu) = base.piece_at(e).expect("target");
-            if tu.stats().necromancer {
+            let tu_st = base.stats(tu);
+            if tu_st.necromancer {
                 has_necro_target = true;
             }
             if spec.targets[e as usize] == TARGET_UNSUMMON {
                 unsummon_mask |= 1u32 << nt;
             }
             tg[nt] = e;
-            t_def[nt] = tu.stats().defense;
+            t_def[nt] = tu_st.defense;
             targets_bb |= bit(e);
             nt += 1;
         } else {
@@ -6425,7 +6450,7 @@ pub fn dp_realize_log_bounded(
     // non-attackers only participate in movement via `want`/`pending`, so boards with >63 friends never overflow.
     let mut fo = [0u8; 64];
     let mut fd = [0u8; 64];
-    let mut fu = [Unit::Zombie; 64];
+    let mut fu = [Unit::ZOMBIE; 64];
     let mut fu_dmg = [0u8; 64];
     let mut combat_exile_mask: u64 = 0;
     let mut nf = 0;
@@ -6447,14 +6472,14 @@ pub fn dp_realize_log_bounded(
         }
         seen_dest |= bit(d);
         let (_, unit) = base.piece_at(c).expect("friend");
+        let st = base.stats(unit);
         if d != c {
-            if !base.can_move_piece(c) || (!unit.stats().flying && has(base.water, d)) {
+            if !base.can_move_piece(c) || (!st.flying && has(base.water, d)) {
                 bad_mover = true;
             }
             want[c as usize] = d;
             pending |= bit(c);
         }
-        let st = unit.stats();
         let can_atk = base.can_attack_piece(c, unit) && !(st.lumbering && d != c);
         let in_target_range = targets_bb != 0
             && if (st.range as usize) < REACH_BALL[0].len() {
@@ -6482,7 +6507,7 @@ pub fn dp_realize_log_bounded(
             return None;
         }
         let (_, unit) = base.piece_at(c).expect("combat exile");
-        let st = unit.stats();
+        let st = base.stats(unit);
         let atk_from = if st.lumbering || !base.can_move_piece(c) {
             bit(c)
         } else {
@@ -6514,9 +6539,10 @@ pub fn dp_realize_log_bounded(
     for ti in 0..nt {
         let t = tg[ti];
         let (_, tu) = base.piece_at(t).expect("target");
+        let tu_st = base.stats(tu);
         let unsummon = unsummon_mask & (1u32 << ti) != 0;
         let need = if unsummon {
-            if tu.stats().persistent {
+            if tu_st.persistent {
                 if !has_necro_target {
                     return Some(None);
                 }
@@ -6525,25 +6551,26 @@ pub fn dp_realize_log_bounded(
                 1
             }
         } else {
-            u32::from(tu.stats().defense.saturating_sub(base.damage_on(t)))
+            u32::from(tu_st.defense.saturating_sub(base.damage_on(t)))
         };
         need_t[ti] = need;
         let mut mask = 0u64;
         let mut total = 0u32;
         for i in 0..nf {
             let u = fu[i];
+            let ust = base.stats(u);
             let can_hit = if combat_exile_mask & (1u64 << i) != 0 {
-                (ex_reach_relaxed[i] & attack_ring(t, u.stats().range)) != 0
+                (ex_reach_relaxed[i] & attack_ring(t, ust.range)) != 0
             } else {
-                dist(fd[i], t) <= u32::from(u.stats().range)
+                dist(fd[i], t) <= u32::from(ust.range)
             };
             if !can_hit {
                 continue;
             }
             let d = if unsummon {
-                u8::from(matches!(u.stats().attack, Attack::Unsummon))
+                u8::from(matches!(ust.attack, Attack::Unsummon))
             } else {
-                kill_damage_against(u, tu)
+                kill_damage_against(base.roster, u, tu)
             };
             if d > 0 {
                 mask |= 1u64 << i;
@@ -6576,7 +6603,7 @@ pub fn dp_realize_log_bounded(
         out: bool,
     }
     fn exile_strike_hex(s: &MinionsState, orig: u8, u: Unit, target: u8) -> Option<u8> {
-        let st = u.stats();
+        let st = s.stats(u);
         if dist(orig, target) <= u32::from(st.range) && s.can_attack_piece(orig, u) {
             return Some(orig);
         }
@@ -6622,7 +6649,7 @@ pub fn dp_realize_log_bounded(
                 if sd != 0 || !s.can_move_piece(o) || s.piece_at(d).is_some() {
                     continue;
                 }
-                let st = u.stats();
+                let st = s.stats(u);
                 let pass = if st.flying {
                     FULL
                 } else {
@@ -7041,7 +7068,7 @@ pub fn dp_win_log(
 ) -> Option<Option<MinionsState>> {
     let mut fo = [0u8; 64];
     let mut fd = [0u8; 64];
-    let mut fu = [Unit::Zombie; 64];
+    let mut fu = [Unit::ZOMBIE; 64];
     let mut exile_mask: u64 = 0;
     let mut nf = 0;
     for c in cells(side_bb(base, 0)) {
@@ -7122,7 +7149,7 @@ pub fn dp_win_log(
         }
     }
     fn win_exile_strike_hex(s: &MinionsState, orig: u8, u: Unit, target: u8) -> Option<u8> {
-        let st = u.stats();
+        let st = s.stats(u);
         if dist(orig, target) <= u32::from(st.range) && s.can_attack_piece(orig, u) {
             return Some(orig);
         }
@@ -7200,7 +7227,7 @@ pub fn dp_win_log(
             if sd != 0 || !s.can_move_piece(o) || s.piece_at(d).is_some() {
                 continue;
             }
-            let st = u.stats();
+            let st = s.stats(u);
             let pass = if st.flying {
                 FULL
             } else {
@@ -7272,7 +7299,7 @@ pub fn dp_win_log(
             let need = if unsummon {
                 1
             } else {
-                u32::from(tu.stats().defense.saturating_sub(s.damage_on(t)))
+                u32::from(s.stats(tu).defense.saturating_sub(s.damage_on(t)))
             };
             let mut av = [(0usize, 0u8, 0u32); 64];
             let mut na = 0;
@@ -7295,15 +7322,15 @@ pub fn dp_win_log(
                     let Some((sd, u)) = s.piece_at(a) else {
                         continue;
                     };
-                    if sd != 0 || !s.can_attack_piece(a, u) || dist(a, t) > u32::from(u.stats().range) {
+                    if sd != 0 || !s.can_attack_piece(a, u) || dist(a, t) > u32::from(s.stats(u).range) {
                         continue;
                     }
                     (a, u)
                 };
                 let d = if unsummon {
-                    u32::from(matches!(u.stats().attack, Attack::Unsummon))
+                    u32::from(matches!(s.stats(u).attack, Attack::Unsummon))
                 } else {
-                    u32::from(kill_damage_against(u, tu))
+                    u32::from(kill_damage_against(s.roster, u, tu))
                 };
                 if d > 0 {
                     av[na] = (i, a, d);
@@ -7426,8 +7453,8 @@ pub fn dp_win_log(
                 if tsd == 0 {
                     continue;
                 }
-                let need = u32::from(tu.stats().defense.saturating_sub(s.damage_on(t)));
-                let dmg = u32::from(kill_damage_against(u, tu));
+                let need = u32::from(s.stats(tu).defense.saturating_sub(s.damage_on(t)));
+                let dmg = u32::from(kill_damage_against(s.roster, u, tu));
                 if dmg == 0 || dmg >= need {
                     continue;
                 }
@@ -7546,7 +7573,7 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
         need[nt] = if t == TARGET_UNSUMMON {
             1
         } else {
-            u32::from(tu.stats().defense.saturating_sub(base.damage_on(e)))
+            u32::from(base.stats(tu).defense.saturating_sub(base.damage_on(e)))
         };
         nt += 1;
     }
@@ -7567,7 +7594,7 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
             return None;
         }
         tg[nt] = e;
-        need[nt] = u32::from(tu.stats().defense.saturating_sub(base.damage_on(e)));
+        need[nt] = u32::from(base.stats(tu).defense.saturating_sub(base.damage_on(e)));
         nt += 1;
     }
     // decided friends: origin, destination
@@ -7595,7 +7622,7 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
         let Some((_, u)) = base.piece_at(c) else {
             continue;
         };
-        let st = u.stats();
+        let st = base.stats(u);
         if !st.necromancer {
             continue;
         }
@@ -7624,7 +7651,7 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
         if na == 32 {
             return None;
         }
-        let st = u.stats();
+        let st = base.stats(u);
         let can_atk = base.can_attack_piece(c, u);
         let dec = has(decided, c);
         let k = spec.moves[c as usize];
@@ -7682,12 +7709,12 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
                 if matches!(st.attack, Attack::Unsummon) {
                     need[ti].max(1)
                 } else {
-                    kill_damage_against(u, tu) as u32
+                    kill_damage_against(base.roster, u, tu) as u32
                 }
             } else if spec.targets[t as usize] == TARGET_UNSUMMON {
                 u32::from(matches!(st.attack, Attack::Unsummon))
             } else {
-                kill_damage_against(u, tu) as u32
+                kill_damage_against(base.roster, u, tu) as u32
             };
         }
     }
@@ -7737,7 +7764,7 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
                 if !r.base.can_move_piece(o) {
                     continue;
                 }
-                let st = u.stats();
+                let st = r.base.stats(u);
                 let pass = if st.flying {
                     FULL
                 } else {
@@ -7765,7 +7792,7 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
                         let Some((_, u)) = r.base.piece_at(r.ao[j]) else {
                             break false;
                         };
-                        let st = u.stats();
+                        let st = r.base.stats(u);
                         let pass = if st.flying {
                             FULL
                         } else {
@@ -8049,7 +8076,7 @@ fn realize_sequential(
                 if sd != me || !s.can_move_piece(o) || s.piece_at(d).is_some() {
                     continue;
                 }
-                let st = u.stats();
+                let st = s.stats(u);
                 let pass = if st.flying {
                     FULL
                 } else {
@@ -8104,13 +8131,13 @@ fn realize_sequential(
                 let Some((_, u)) = s.piece_at(a) else {
                     continue;
                 };
-                if !s.can_attack_piece(a, u) || crate::map::dist(a, t) > u.stats().range as u32 {
+                if !s.can_attack_piece(a, u) || dist(a, t) > s.stats(u).range as u32 {
                     continue;
                 }
                 let dmg = if unsummon {
-                    u32::from(matches!(u.stats().attack, Attack::Unsummon))
+                    u32::from(matches!(s.stats(u).attack, Attack::Unsummon))
                 } else {
-                    kill_damage_against(u, tu) as u32
+                    kill_damage_against(s.roster, u, tu) as u32
                 };
                 if dmg > 0 {
                     atk_buf[n_atk] = (a, dmg);
@@ -8122,7 +8149,7 @@ fn realize_sequential(
             let need = if unsummon {
                 1
             } else {
-                tu.stats().defense.saturating_sub(s.damage_on(t)) as u32
+                s.stats(tu).defense.saturating_sub(s.damage_on(t)) as u32
             };
             let mut got = 0;
             let mut n_use = 0;
@@ -8226,14 +8253,15 @@ fn kill_targets(
         }
         let mut reach = Vec::new();
         for (i, &(_, u, ends)) in atk.iter().enumerate() {
-            let ring = attack_ring(e, u.stats().range);
+            let ust = base.stats(u);
+            let ring = attack_ring(e, ust.range);
             if ends & ring == 0 {
                 continue;
             }
             let dmg = if t == TARGET_UNSUMMON {
-                u32::from(matches!(u.stats().attack, Attack::Unsummon))
+                u32::from(matches!(ust.attack, Attack::Unsummon))
             } else {
-                kill_damage_against(u, tu) as u32
+                kill_damage_against(base.roster, u, tu) as u32
             };
             if dmg > 0 {
                 reach.push((i, dmg));
@@ -8245,7 +8273,7 @@ fn kill_targets(
         let need = if t == TARGET_UNSUMMON {
             1
         } else {
-            tu.stats().defense.saturating_sub(base.damage_on(e)) as u32
+            base.stats(tu).defense.saturating_sub(base.damage_on(e)) as u32
         };
         targets.push(Target {
             cell: e,
@@ -8296,20 +8324,21 @@ impl RelaxedScratch {
             let need = if t == TARGET_UNSUMMON {
                 1
             } else {
-                tu.stats().defense.saturating_sub(base.damage_on(e)) as u32
+                base.stats(tu).defense.saturating_sub(base.damage_on(e)) as u32
             };
             let mut reach = self.reach_pool.pop().unwrap_or_default();
             reach.clear();
             let mut sum_dmg = 0u32;
             for (i, &(_, u, ends)) in self.atk.iter().enumerate() {
-                let ring = attack_ring(e, u.stats().range);
+                let ust = base.stats(u);
+                let ring = attack_ring(e, ust.range);
                 if ends & ring == 0 {
                     continue;
                 }
                 let dmg = if t == TARGET_UNSUMMON {
-                    u32::from(matches!(u.stats().attack, Attack::Unsummon))
+                    u32::from(matches!(ust.attack, Attack::Unsummon))
                 } else {
-                    kill_damage_against(u, tu) as u32
+                    kill_damage_against(base.roster, u, tu) as u32
                 };
                 if dmg > 0 {
                     reach.push((i, dmg));
@@ -8340,7 +8369,7 @@ impl RelaxedScratch {
             return false;
         }
         let mut budget = POSITION_BUDGET;
-        positions_exists(&self.targets, &self.atk, can_exile, &mut budget) != Some(false)
+        positions_exists(base.roster, &self.targets, &self.atk, can_exile, &mut budget) != Some(false)
     }
 }
 
@@ -8393,7 +8422,7 @@ impl MoveRelaxedCtx {
                 }
             }
         }
-        let mut base_atk = [(0u8, Unit::Zombie, 0u128, false, false); NUM_CELLS];
+        let mut base_atk = [(0u8, Unit::ZOMBIE, 0u128, false, false); NUM_CELLS];
         let mut n_atk = 0usize;
         let mut c_unit = None;
         for f in cells(side_bb(base, 0)) {
@@ -8401,7 +8430,7 @@ impl MoveRelaxedCtx {
             if !base.can_attack_piece(f, u) {
                 continue;
             }
-            let st = u.stats();
+            let st = base.stats(u);
             if f == c {
                 c_unit = Some((u, st.lumbering));
                 continue;
@@ -8584,7 +8613,7 @@ fn fill_attackers(
         if !base.can_attack_piece(c, u) {
             continue;
         }
-        let st = u.stats();
+        let st = base.stats(u);
         let is_dec = has(decided_bb, c);
         let k = spec.moves[c as usize];
         let is_exilable = allow_exile && !st.necromancer && (!is_dec || k == MOVE_EXILE);
@@ -8701,7 +8730,7 @@ fn build_witness_inner(
                 continue;
             }
             if has(taken, h) {
-                if !allow_exile || u.stats().necromancer {
+                if !allow_exile || base.stats(u).necromancer {
                     return false;
                 }
                 w.moves[a as usize] = MOVE_EXILE;
@@ -8725,7 +8754,7 @@ fn build_witness_inner(
                 continue;
             }
             let (_, unit) = base.piece_at(u).expect("friend");
-            let st = unit.stats();
+            let st = base.stats(unit);
             if base.can_move_piece(u) {
                 let pass = if st.flying {
                     FULL
@@ -8777,6 +8806,7 @@ const WITNESS_ATTEMPTS: u32 = 24;
 /// Enumerate assignments of attackers to hexes covering every target.
 /// Zero-allocation existence check matching [`positions`] with `&mut |_| true`.
 fn positions_exists(
+    roster: RosterRef,
     targets: &[Target],
     atk: &[(u8, Unit, Bb)],
     can_exile: u128,
@@ -8788,11 +8818,12 @@ fn positions_exists(
         *slot = i as u8;
     }
     order[..n].sort_by_key(|&i| targets[i as usize].reach.len());
-    positions_exists_dfs(targets, &order[..n], 0, 0, atk, can_exile, 0, 0, budget)
+    positions_exists_dfs(roster, targets, &order[..n], 0, 0, atk, can_exile, 0, 0, budget)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn positions_exists_dfs(
+    roster: RosterRef,
     targets: &[Target],
     order: &[u8],
     ti: usize,
@@ -8817,7 +8848,7 @@ fn positions_exists_dfs(
         if used & (1u128 << ai) != 0 {
             continue;
         }
-        let ring = attack_ring(t.cell, atk[ai].1.stats().range);
+        let ring = attack_ring(t.cell, roster.stats(atk[ai].1).range);
         if ai < 128 && can_exile & (1u128 << ai) != 0 {
             // Exilable attacker can relay through any hex in `atk[ai].2 & ring` without occupying `hexes`.
             if atk[ai].2 & ring != 0 {
@@ -8827,6 +8858,7 @@ fn positions_exists_dfs(
                     (ti, owed - dmg)
                 };
                 match positions_exists_dfs(
+                    roster,
                     targets,
                     order,
                     nti,
@@ -8854,6 +8886,7 @@ fn positions_exists_dfs(
                     (ti, owed - dmg)
                 };
                 match positions_exists_dfs(
+                    roster,
                     targets,
                     order,
                     nti,
@@ -8884,7 +8917,7 @@ fn positions_exists_dfs(
 /// Enumerate disjoint-attacker placements covering `targets` (non-exilable on distinct hexes;
 /// exilable attackers may share hexes), calling `found` on each; stops when it returns true.
 fn positions(
-    _base: &MinionsState,
+    base: &MinionsState,
     targets: &[Target],
     atk: &[(u8, Unit, Bb)],
     can_exile: u128,
@@ -8899,6 +8932,7 @@ fn positions(
     order[..n].sort_by_key(|&i| targets[i as usize].reach.len());
     let mut chosen = Vec::new();
     positions_dfs(
+        base.roster,
         targets,
         &order[..n],
         0,
@@ -8915,6 +8949,7 @@ fn positions(
 
 #[allow(clippy::too_many_arguments)]
 fn positions_dfs(
+    roster: RosterRef,
     targets: &[Target],
     order: &[u8],
     ti: usize,
@@ -8945,7 +8980,7 @@ fn positions_dfs(
         if used & (1u128 << ai) != 0 {
             continue;
         }
-        let ring = attack_ring(t.cell, atk[ai].1.stats().range);
+        let ring = attack_ring(t.cell, roster.stats(atk[ai].1).range);
         let is_ex = ai < 128 && can_exile & (1u128 << ai) != 0;
         let free = if is_ex {
             atk[ai].2 & ring
@@ -8961,6 +8996,7 @@ fn positions_dfs(
             let next_hexes = if is_ex { hexes } else { hexes | bit(h) };
             chosen.push((ai, h));
             let r = positions_dfs(
+                roster,
                 targets,
                 order,
                 nti,
@@ -9138,7 +9174,7 @@ mod tests {
                                 if v == TARGET_UNSUMMON
                                     && s.base
                                         .piece_at(e)
-                                        .is_some_and(|(_, u)| u.stats().persistent)
+                                        .is_some_and(|(_, u)| s.base.stats(u).persistent)
                                 {
                                     continue;
                                 }
@@ -9554,7 +9590,7 @@ mod tests {
             }
             let necro_declared = bitboard::cells(fated).any(|e| {
                 spec.targets[e as usize] != TARGET_STAY
-                    && base.piece_at(e).is_some_and(|(_, u)| u.stats().necromancer)
+                    && base.piece_at(e).is_some_and(|(_, u)| base.stats(u).necromancer)
             });
             if !necro_declared {
                 no_necro[0] += 1;
@@ -9900,7 +9936,7 @@ mod tests {
                             if !targets.is_empty() {
                                 let mut b1 = POSITION_BUDGET;
                                 let mut b2 = POSITION_BUDGET;
-                                let p1 = positions_exists(&targets, &atk, can_exile, &mut b1);
+                                let p1 = positions_exists(s.base.roster, &targets, &atk, can_exile, &mut b1);
                                 let p2 = positions(&s.base, &targets, &atk, can_exile, &mut b2, &mut |_| true);
                                 assert_eq!(p1, p2);
                                 if can_exile == 0 {
@@ -10162,7 +10198,7 @@ mod water_tests {
     use crate::units::{Unit, NUM_UNITS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
-        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+        s.cells[c as usize] = 1 + u.0 + NUM_UNITS as u8 * side;
     }
 
     #[test]
@@ -10188,10 +10224,10 @@ mod water_tests {
             }
         }
         s.water = ring;
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_warg, 0, Unit::Warg);
-        put(&mut s, c_beyond_target, 1, Unit::Zombie);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_warg, 0, Unit::WARG);
+        put(&mut s, c_beyond_target, 1, Unit::ZOMBIE);
 
         // 1. Water moat prevents Warg from reaching dist-2 enemy in could_attack, relaxed_feasible, exact_realize, dp_realize_log!
         assert!(!could_attack(&s, c_warg, bit(c_beyond_target)));
@@ -10222,12 +10258,12 @@ mod water_tests {
 
         // 2. Flyer (Skeleton) on c_warg CAN fly onto water and kill c_beyond_target!
         let mut fly_s = s.clone();
-        put(&mut fly_s, c_warg, 0, Unit::Skeleton);
+        put(&mut fly_s, c_warg, 0, Unit::SKELETON);
         assert!(could_attack(&fly_s, c_warg, bit(c_beyond_target)));
         let mut fly_kill = TurnSpec::empty();
         fly_kill.targets[c_beyond_target as usize] = TARGET_KILL;
         // Put 1-HP Ghost on c_beyond_target so single Skeleton kills it.
-        put(&mut fly_s, c_beyond_target, 1, Unit::Ghost);
+        put(&mut fly_s, c_beyond_target, 1, Unit::GHOST);
         assert!(relaxed_feasible(&fly_s, &fly_kill, &[], 0));
         assert!(matches!(
             exact_realize(&fly_s, &fly_kill, 0, bit(c_beyond_target), 500),
@@ -10252,8 +10288,8 @@ mod water_tests {
         sp_s.spawn_locked = false;
         sp_s.side = 0;
         sp_s.money = [2, 0];
-        put(&mut sp_s, c_n0, 0, Unit::Necromancer);
-        put(&mut sp_s, c_n1, 1, Unit::Necromancer);
+        put(&mut sp_s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut sp_s, c_n1, 1, Unit::NECROMANCER);
         let mut n0_ring = 0u128;
         for &nb in &NEIGHBORS[c_n0 as usize] {
             if nb != NO_CELL {
@@ -10267,7 +10303,7 @@ mod water_tests {
         }
         assert!(!st_sp.can_afford_flying_spawn());
         assert!(!st_sp.can_afford_any_spawn());
-        assert_eq!(st_sp.spawn_options_all(), vec![0, Unit::Zombie as u8]);
+        assert_eq!(st_sp.spawn_options_all(), vec![0, Unit::ZOMBIE.0]);
         assert_eq!(st_sp.spawn_options_at(st_sp.spawn_cells[0]), vec![0]);
 
         // 5. QUERY_BYTES v2 encode/decode round-trip + legacy decode backward compat.
@@ -10421,11 +10457,11 @@ mod dp_stall_fix_tests {
     use crate::game::{Minions, MinionsState, MOVED, PHASE_ATTACK};
     use crate::map::{idx, N, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::turn::{offset_index, TurnSpec, TARGET_KILL};
-    use crate::units::Unit;
+    use crate::units::{Unit, NUM_UNITS};
     use playground_core::Game;
 
     fn put(s: &mut MinionsState, cell: u8, side: u8, u: Unit) {
-        s.cells[cell as usize] = side * 6 + u as u8 + 1;
+        s.cells[cell as usize] = side * NUM_UNITS as u8 + u.0 + 1;
     }
 
     fn clear_board() -> MinionsState {
@@ -10446,8 +10482,8 @@ mod dp_stall_fix_tests {
     /// damage needed, far fewer attackers available).
     fn crowded_ghost_cluster(make_realizable: bool) -> (MinionsState, TurnSpec) {
         let mut s = clear_board();
-        put(&mut s, idx(0, 0), 0, Unit::Necromancer);
-        put(&mut s, idx(6, 6), 1, Unit::Necromancer);
+        put(&mut s, idx(0, 0), 0, Unit::NECROMANCER);
+        put(&mut s, idx(6, 6), 1, Unit::NECROMANCER);
 
         // Enemy Ghosts placed in a dense central cluster (each def=4, all within 7x7 and board10).
         let targets: &[(u8, u8)] = if make_realizable {
@@ -10467,14 +10503,14 @@ mod dp_stall_fix_tests {
         let mut spec = TurnSpec::empty();
         for &(x, y) in targets {
             let c = idx(x, y);
-            put(&mut s, c, 1, Unit::Ghost);
+            put(&mut s, c, 1, Unit::GHOST);
             spec.targets[c as usize] = TARGET_KILL;
         }
         // Surround every target with friendly 1-damage Zombies (or 3-damage Serpents when realizable).
         let atk_unit = if make_realizable {
-            Unit::Serpent
+            Unit::SERPENT
         } else {
-            Unit::Zombie
+            Unit::ZOMBIE
         };
         for &(x, y) in targets {
             let c = idx(x, y);
@@ -10567,7 +10603,7 @@ mod dp_stall_fix_tests {
         let mover_from = idx(1, 2);
         let k = offset_index(mover_from, mover_dest).expect("adjacent offset");
         spec_pend.moves[mover_from as usize] = k;
-        put(&mut s_pend, mover_from, 0, Unit::Warg);
+        put(&mut s_pend, mover_from, 0, Unit::WARG);
 
         // Partial plan query under expired deadline must return Plan::Unknown (never Plan::Impossible).
         let fated = side_bb(&s_pend, 1);
@@ -10596,15 +10632,15 @@ mod dp_stall_fix_tests {
         // With candidate-attacker filtering and u64 attacker masks, a stay-all declaration realizes directly
         // (`Some(Some(_))`) and never returns a false `Some(None)` (impossible).
         let mut s = clear_board();
-        put(&mut s, idx(0, 0), 0, Unit::Necromancer);
-        put(&mut s, idx(6, 6), 1, Unit::Necromancer);
+        put(&mut s, idx(0, 0), 0, Unit::NECROMANCER);
+        put(&mut s, idx(6, 6), 1, Unit::NECROMANCER);
         let mut placed = 1usize;
         for c in 0..NUM_CELLS as u8 {
             if placed == 32 {
                 break;
             }
             if s.cells[c as usize] == 0 {
-                put(&mut s, c, 0, Unit::Zombie);
+                put(&mut s, c, 0, Unit::ZOMBIE);
                 placed += 1;
             }
         }
@@ -10629,20 +10665,20 @@ mod dp_stall_fix_tests {
         // plus one immobile friend (already moved) blocking escape, so a displaced unit triggers
         // deep relocation chains that must stay bounded by `Budget::nodes` and never stall.
         let mut s = clear_board();
-        put(&mut s, idx(0, 0), 0, Unit::Necromancer);
-        put(&mut s, idx(6, 6), 1, Unit::Necromancer);
+        put(&mut s, idx(0, 0), 0, Unit::NECROMANCER);
+        put(&mut s, idx(6, 6), 1, Unit::NECROMANCER);
         let target = idx(5, 5);
-        put(&mut s, target, 1, Unit::Zombie);
+        put(&mut s, target, 1, Unit::ZOMBIE);
 
         // Place an attacker at (3, 4) that can move to (4, 5) to hit (5, 5), where (4, 5) is
         // occupied by a friendly stayer surrounded by many friendly stayers.
         let attacker = idx(3, 4);
-        put(&mut s, attacker, 0, Unit::Serpent);
+        put(&mut s, attacker, 0, Unit::SERPENT);
         for y in 1..=5u8 {
             for x in 1..=5u8 {
                 let c = idx(x, y);
                 if s.cells[c as usize] == 0 {
-                    put(&mut s, c, 0, Unit::Warg);
+                    put(&mut s, c, 0, Unit::WARG);
                 }
             }
         }
@@ -10694,7 +10730,7 @@ mod exile_tests {
     use crate::units::{Unit, NUM_UNITS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
-        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+        s.cells[c as usize] = 1 + u.0 + NUM_UNITS as u8 * side;
     }
 
     #[test]
@@ -10719,11 +10755,11 @@ mod exile_tests {
         let c_h = idx(n - 1, n - 2);
         let c_serp = idx(n - 1, n - 4);
 
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_tgt, 1, Unit::Ghost);
-        put(&mut s, c_h, 0, Unit::Zombie);
-        put(&mut s, c_serp, 0, Unit::Serpent);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_tgt, 1, Unit::GHOST);
+        put(&mut s, c_h, 0, Unit::ZOMBIE);
+        put(&mut s, c_serp, 0, Unit::SERPENT);
 
         // Flood all other neighbors of c_tgt with water so non-flying Serpent can ONLY hit c_tgt from c_h.
         for &nb in &NEIGHBORS[c_tgt as usize] {
@@ -10820,13 +10856,13 @@ mod exile_tests {
         let c_n0 = idx(0, 0);
         let c_z0 = idx(0, 1);
         let c_n1 = idx(n - 1, n - 1);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_z0, 0, Unit::Zombie);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_z0, 0, Unit::ZOMBIE);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
 
         let mut spec = TurnSpec::empty();
         spec.moves[c_z0 as usize] = MOVE_EXILE;
-        spec.spawns[c_z0 as usize] = Unit::Serpent as u8;
+        spec.spawns[c_z0 as usize] = Unit::SERPENT.0;
 
         // 1. turn::realize flushes Exile before EndPhase and spawns Serpent onto c_z0.
         let r = realize(&s, &spec);
@@ -10835,13 +10871,13 @@ mod exile_tests {
         assert!(r.actions.contains(&MinionsMove::Exile { at: c_z0 }));
         assert!(r
             .actions
-            .contains(&MinionsMove::Spawn { unit: Unit::Serpent, at: c_z0 }));
+            .contains(&MinionsMove::Spawn { unit: Unit::SERPENT, at: c_z0 }));
         let mut cur = s.clone();
         for mv in &r.actions {
             assert!(Minions::is_legal(&cur, mv), "illegal spawn-replacement move {mv:?}");
             cur = Minions::apply(&cur, mv);
         }
-        assert_eq!(cur.piece_at(c_z0), Some((0, Unit::Serpent)));
+        assert_eq!(cur.piece_at(c_z0), Some((0, Unit::SERPENT)));
 
         // 2. dp_realize_log_bounded realizes attack phase and opens c_z0 in post.spawn_bb(0).
         let mut log = Vec::new();
@@ -10873,7 +10909,7 @@ mod exile_tests {
         while st.stage == Stage::Spawns {
             let cur_sp = st.spawn_cells[st.idx];
             if cur_sp == c_z0 {
-                st = st.child(Unit::Serpent as u8);
+                st = st.child(Unit::SERPENT.0);
             } else {
                 st = st.child(0);
             }
@@ -10885,7 +10921,7 @@ mod exile_tests {
             rep = Minions::apply(&rep, mv);
         }
         assert_eq!(Minions::encode_state(&rep), Minions::encode_state(&st.real_base()));
-        assert_eq!(rep.piece_at(c_z0), Some((0, Unit::Serpent)));
+        assert_eq!(rep.piece_at(c_z0), Some((0, Unit::SERPENT)));
     }
 
     #[test]
@@ -10902,9 +10938,9 @@ mod exile_tests {
         let c_n0 = idx(1, 1);
         let c_n1 = idx(N as u8 - 2, N as u8 - 2);
         let c_z0 = idx(1, 2);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_z0, 0, Unit::Zombie);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_z0, 0, Unit::ZOMBIE);
 
         let mut st = StepState::begin(&s, 77);
         while st.stage == Stage::Fates || st.stage == Stage::Moves {
@@ -10926,7 +10962,7 @@ mod exile_tests {
 
         // Differing cells, money, reinforcements, or scores must change both spawn_phase_key() and digest().
         let mut post_cells = base_post.clone();
-        put(&mut post_cells, idx(2, 2), 0, Unit::Zombie);
+        put(&mut post_cells, idx(2, 2), 0, Unit::ZOMBIE);
         assert_ne!(post_cells.spawn_phase_key(), base_post.spawn_phase_key());
         let mut st_cells = st.clone();
         st_cells.post = Some(Arc::new(post_cells));
@@ -10969,8 +11005,8 @@ mod exile_tests {
         s.spawn_locked = false;
         let c_n0 = idx(0, 0);
         let c_n1 = idx(N as u8 - 1, N as u8 - 1);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
         let mut placed = 1usize;
         for y in 0..N as u8 {
             for x in 0..N as u8 {
@@ -10979,15 +11015,15 @@ mod exile_tests {
                 }
                 let c = idx(x, y);
                 if s.piece_at(c).is_none() && y < N as u8 - 2 {
-                    put(&mut s, c, 0, Unit::Zombie);
+                    put(&mut s, c, 0, Unit::ZOMBIE);
                     placed += 1;
                 }
             }
         }
         let c_atk = idx(1, N as u8 - 3);
         let c_en = idx(1, N as u8 - 2);
-        put(&mut s, c_atk, 0, Unit::Skeleton);
-        put(&mut s, c_en, 1, Unit::Zombie);
+        put(&mut s, c_atk, 0, Unit::SKELETON);
+        put(&mut s, c_en, 1, Unit::ZOMBIE);
         assert!(placed >= 35);
 
         let mut spec = TurnSpec::empty();
@@ -11027,10 +11063,10 @@ mod exile_tests {
         let c_skel = idx(3, 2);
         let c_skel_dst = idx(3, 1);
         let c_serp = idx(2, 3);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_skel, 0, Unit::Skeleton);
-        put(&mut s, c_serp, 0, Unit::Serpent);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_skel, 0, Unit::SKELETON);
+        put(&mut s, c_serp, 0, Unit::SERPENT);
 
         let mut spec = TurnSpec::empty();
         spec.targets[c_n1 as usize] = TARGET_KILL;
@@ -11067,11 +11103,11 @@ mod exile_tests {
         let c_n0 = idx(0, 0);
         let c_n1 = idx(3, 3);
         let c_h = idx(2, 3);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_h, 0, Unit::Serpent);
-        put(&mut s, idx(1, 3), 0, Unit::Serpent);
-        put(&mut s, idx(2, 2), 0, Unit::Skeleton);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_h, 0, Unit::SERPENT);
+        put(&mut s, idx(1, 3), 0, Unit::SERPENT);
+        put(&mut s, idx(2, 2), 0, Unit::SKELETON);
         for &nb in &NEIGHBORS[c_n1 as usize] {
             if nb != NO_CELL && nb != c_h {
                 s.water |= bit(nb);
@@ -11113,11 +11149,11 @@ mod exile_tests {
         let c_tgt = idx(n - 1, n - 1);
         let c_h = idx(n - 1, n - 2);
         let c_serp = idx(n - 1, n - 4);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_tgt, 1, Unit::Ghost);
-        put(&mut s, c_h, 0, Unit::Zombie);
-        put(&mut s, c_serp, 0, Unit::Serpent);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_tgt, 1, Unit::GHOST);
+        put(&mut s, c_h, 0, Unit::ZOMBIE);
+        put(&mut s, c_serp, 0, Unit::SERPENT);
         for &nb in &NEIGHBORS[c_tgt as usize] {
             if nb != NO_CELL && nb != c_h {
                 s.water |= bit(nb);
@@ -11156,11 +11192,11 @@ mod exile_tests {
         let w_h = idx(2, 3);
         let w_s1 = idx(1, 3);
         let w_s2 = idx(2, 2);
-        put(&mut sw, w_n0, 0, Unit::Necromancer);
-        put(&mut sw, w_n1, 1, Unit::Necromancer);
-        put(&mut sw, w_h, 0, Unit::Serpent);
-        put(&mut sw, w_s1, 0, Unit::Serpent);
-        put(&mut sw, w_s2, 0, Unit::Skeleton);
+        put(&mut sw, w_n0, 0, Unit::NECROMANCER);
+        put(&mut sw, w_n1, 1, Unit::NECROMANCER);
+        put(&mut sw, w_h, 0, Unit::SERPENT);
+        put(&mut sw, w_s1, 0, Unit::SERPENT);
+        put(&mut sw, w_s2, 0, Unit::SKELETON);
         for &nb in &NEIGHBORS[w_n1 as usize] {
             if nb != NO_CELL && nb != w_h {
                 sw.water |= bit(nb);
@@ -11224,12 +11260,12 @@ mod exile_tests {
         let c_n0 = idx(3, 3);
         let c_m2 = idx(4, 3);
         let c_m1 = idx(5, 3);
-        put(&mut s, c_e, 1, Unit::Zombie);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_a, 0, Unit::Serpent);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_m2, 0, Unit::Zombie);
-        put(&mut s, c_m1, 0, Unit::Serpent);
+        put(&mut s, c_e, 1, Unit::ZOMBIE);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_a, 0, Unit::SERPENT);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_m2, 0, Unit::ZOMBIE);
+        put(&mut s, c_m1, 0, Unit::SERPENT);
         for &nb in &NEIGHBORS[c_e as usize] {
             if nb != NO_CELL && nb != c_a {
                 s.water |= bit(nb);
@@ -11302,12 +11338,12 @@ mod exile_tests {
         let c_h2 = idx(1, 4);
         let c_m = idx(3, 3);
         let c_x = idx(3, 2);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_t, 1, Unit::Ghost);
-        put(&mut s, c_h2, 0, Unit::Zombie);
-        put(&mut s, c_m, 0, Unit::Zombie);
-        put(&mut s, c_x, 0, Unit::Serpent);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_t, 1, Unit::GHOST);
+        put(&mut s, c_h2, 0, Unit::ZOMBIE);
+        put(&mut s, c_m, 0, Unit::ZOMBIE);
+        put(&mut s, c_x, 0, Unit::SERPENT);
         for &nb in &NEIGHBORS[c_t as usize] {
             if nb != NO_CELL && nb != c_h1 && nb != c_h2 {
                 s.water |= bit(nb);

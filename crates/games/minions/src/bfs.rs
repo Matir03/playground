@@ -1676,8 +1676,8 @@ impl Evaluator for MaterialEval {
                 let mut d = 0f32;
                 for c in 0..crate::map::NUM_CELLS as u8 {
                     if let Some((s, u)) = v.board.piece_at(c) {
-                        let w = u.stats().cost.max(1) as f32
-                            + if u.stats().necromancer { 20.0 } else { 0.0 };
+                        let st = v.board.stats(u);
+                        let w = st.cost.max(1) as f32 + if st.necromancer { 20.0 } else { 0.0 };
                         d += if s == 0 { w } else { -w };
                     }
                 }

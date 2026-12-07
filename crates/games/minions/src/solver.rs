@@ -20,14 +20,23 @@ use crate::units::{Attack, Unit, BUYABLE};
 
 /// Rough worth of a unit, used both for choosing targets and for the value the
 /// solver reports back to the UI.
-fn unit_value(u: Unit) -> i32 {
-    match u {
-        Unit::Necromancer => 1000,
-        Unit::Skeleton => 40,
-        Unit::Serpent => 30,
-        Unit::Ghost => 30,
-        Unit::Warg => 25,
-        Unit::Zombie => 10,
+fn unit_value(state: &MinionsState, u: Unit) -> i32 {
+    if state.is_canonical_classic() {
+        match u {
+            Unit::NECROMANCER => return 1000,
+            Unit::SKELETON => return 40,
+            Unit::SERPENT => return 30,
+            Unit::GHOST => return 30,
+            Unit::WARG => return 25,
+            Unit::ZOMBIE => return 10,
+            _ => {}
+        }
+    }
+    let st = state.stats(u);
+    if st.necromancer {
+        1000
+    } else {
+        i32::from(st.cost) * 10
     }
 }
 
@@ -41,7 +50,7 @@ fn objective_distance(state: &MinionsState, side: u8, cell: u8) -> u32 {
         } else {
             state
                 .piece_at(i)
-                .is_some_and(|(s, u)| s != side && u.stats().necromancer)
+                .is_some_and(|(s, u)| s != side && state.stats(u).necromancer)
         };
         if is_target {
             best = best.min(dist(cell, i));
@@ -54,8 +63,8 @@ fn objective_distance(state: &MinionsState, side: u8, cell: u8) -> u32 {
 fn attack_effect(state: &MinionsState, from: u8, to: u8) -> (u8, bool, bool) {
     let (_, att) = state.piece_at(from).expect("attacker exists");
     let (_, def) = state.piece_at(to).expect("target exists");
-    let def_stats = def.stats();
-    let (damage, bounce) = match att.stats().attack {
+    let def_stats = state.stats(def);
+    let (damage, bounce) = match state.stats(att).attack {
         Attack::Damage(d) => (d, false),
         Attack::Unsummon => {
             if def_stats.persistent {
@@ -84,17 +93,17 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
             let (_, att) = state.piece_at(from).expect("attacker exists");
             let (_, def) = state.piece_at(to).expect("target exists");
             let (damage, bounce, kills) = attack_effect(state, from, to);
-            if def.stats().necromancer && kills {
+            if state.stats(def).necromancer && kills {
                 return 100_000;
             }
             if kills {
-                return 200 + unit_value(def);
+                return 200 + unit_value(state, def);
             }
             if bounce {
-                return 150 + unit_value(def);
+                return 150 + unit_value(state, def);
             }
             // Chip damage only, and never worth exposing the necromancer for.
-            if att.stats().necromancer {
+            if state.stats(att).necromancer {
                 -1
             } else {
                 30 + damage as i32 * 10
@@ -103,7 +112,7 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
 
         MinionsMove::Move { from, to } => {
             let (_, unit) = state.piece_at(from).expect("mover exists");
-            if unit.stats().necromancer {
+            if state.stats(unit).necromancer {
                 return -1; // the necromancer stays home
             }
             let gain = objective_distance(state, side, from) as i32
@@ -120,10 +129,10 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
             s
         }
 
-        MinionsMove::Buy(unit) => 40 + unit_value(unit) / 5,
+        MinionsMove::Buy(unit) => 40 + unit_value(state, unit) / 5,
 
         MinionsMove::Spawn { unit, at } => {
-            let mut s = 60 + unit_value(unit) / 10;
+            let mut s = 60 + unit_value(state, unit) / 10;
             if has(state.graveyards, at) {
                 s += 10;
             }
@@ -142,13 +151,13 @@ fn evaluate(state: &MinionsState) -> f64 {
     let mut material = 0i32;
     for i in 0..NUM_CELLS as u8 {
         if let Some((s, u)) = state.piece_at(i) {
-            if u.stats().necromancer {
+            if state.stats(u).necromancer {
                 continue; // both are alive, or the game is already over
             }
             material += if s == side {
-                unit_value(u)
+                unit_value(state, u)
             } else {
-                -unit_value(u)
+                -unit_value(state, u)
             };
         }
     }
@@ -174,7 +183,7 @@ pub fn greedy_move(state: &MinionsState) -> SearchOutcome<MinionsMove> {
         let held_total: u32 = reinf.iter().map(|&n| n as u32).sum();
         let held_ground: u32 = BUYABLE
             .iter()
-            .filter(|u| !u.stats().flying)
+            .filter(|&&u| !state.stats(u).flying)
             .map(|u| reinf[u.reinforcement_slot().expect("buyable")] as u32)
             .sum();
         let all_spawn = state.spawn_bb(state.side);
@@ -189,7 +198,7 @@ pub fn greedy_move(state: &MinionsState) -> SearchOutcome<MinionsMove> {
     let mut best_score = i32::MIN;
     for mv in &legal {
         if let MinionsMove::Buy(unit) = mv {
-            if total_room == 0 || (!unit.stats().flying && ground_room == 0) {
+            if total_room == 0 || (!state.stats(*unit).flying && ground_room == 0) {
                 continue;
             }
         }
@@ -211,9 +220,9 @@ pub fn greedy_move(state: &MinionsState) -> SearchOutcome<MinionsMove> {
 mod tests {
     use super::greedy_move;
     use crate::bitboard::{bit, has};
-    use crate::game::{MinionsMove, MinionsState};
+    use crate::game::{encode_cell, MinionsMove, MinionsState};
     use crate::map::{idx, DEFAULT_GRAVEYARD_BB, NECRO_START, NEIGHBORS, NO_CELL};
-    use crate::units::{Unit, NUM_UNITS};
+    use crate::units::Unit;
 
     #[test]
     fn greedy_move_targets_dynamic_graveyard_not_default() {
@@ -221,11 +230,11 @@ mod tests {
         // and ensure greedy_move steps onto it (and scores it higher than default-only cells).
         let mut s = MinionsState::with_bid(0);
         s.cells.fill(0);
-        s.cells[NECRO_START[0] as usize] = 1 + Unit::Necromancer as u8;
-        s.cells[NECRO_START[1] as usize] = 1 + Unit::Necromancer as u8 + NUM_UNITS as u8;
+        s.cells[NECRO_START[0] as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[NECRO_START[1] as usize] = encode_cell(1, Unit::NECROMANCER);
 
         let zombie_cell = idx(3, 3);
-        s.cells[zombie_cell as usize] = 1 + Unit::Zombie as u8;
+        s.cells[zombie_cell as usize] = encode_cell(0, Unit::ZOMBIE);
         // Pick a neighbor of (3,3) that is NOT a default graveyard.
         let custom_gy = NEIGHBORS[zombie_cell as usize]
             .iter()

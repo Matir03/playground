@@ -50,18 +50,27 @@
 //! forever, and self-play needs a bound.
 
 use std::cmp::Ordering;
+use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::ptr::eq as ptr_eq;
 use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Result};
-use playground_core::{Game, Outcome, Player, SearchOutcome, Solver};
+use playground_core::{Game, Outcome, Player, SearchOutcome, Solver, SolverBudget};
 
 use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::map::{
-    self, cell_name, dist, rot, rot_bb, start_zombies, DEFAULT_GRAVEYARD_BB, NECRO_START, NUM_CELLS,
+    cell_name, dist, rot, rot_bb, start_zombies, DEFAULT_GRAVEYARD_BB, N as MAP_N, NECRO_START,
+    NUM_CELLS,
 };
 #[cfg(test)]
-use crate::map::{NEIGHBORS, NO_CELL};
-use crate::units::{Attack, Unit, BUYABLE, NUM_UNITS};
+use crate::map::{GRAVEYARD_XY, NEIGHBORS, NO_CELL};
+use crate::net_seat::choose as net_seat_choose;
+use crate::solver::greedy_move;
+use crate::units::{
+    Attack, RosterRef, Unit, UnitDef, UnitStats, UnitTable, BUYABLE, CLASSIC_AVAIL,
+    CLASSIC_UNIT_TABLE, LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, MAX_ROSTER_SLOTS, NUM_BUYABLE,
+    NUM_UNITS,
+};
 
 pub use crate::map::GRAVEYARDS_TO_WIN;
 
@@ -79,7 +88,11 @@ pub const START_MONEY_SECOND: u16 = 3;
 ///
 /// Indexed by [`BUYABLE`] slot (`0 = Zombie`). Both sides receive the same
 /// starting reinforcement, so initial net-worth balance is unchanged.
-pub const START_REINFORCEMENTS: [u8; BUYABLE.len()] = [1, 0, 0, 0, 0];
+pub const START_REINFORCEMENTS: [u8; NUM_BUYABLE] = {
+    let mut r = [0u8; NUM_BUYABLE];
+    r[0] = 1;
+    r
+};
 
 /// Range of starting-money handicaps drawn during self-play, as *blue's*
 /// (second player's) advantage in gold. Negative gives the money to yellow.
@@ -131,11 +144,13 @@ pub fn net_worth(state: &MinionsState, side: u8) -> u32 {
     let mut total = state.money[side as usize] as u32;
     for &c in state.cells.iter() {
         if c != 0 && cell_side(c) == side {
-            total += cell_unit(c).stats().cost as u32;
+            total += state.stats(cell_unit(c)).cost as u32;
         }
     }
     for (slot, &n) in state.reinforcements[side as usize].iter().enumerate() {
-        total += n as u32 * BUYABLE[slot].stats().cost as u32;
+        if n > 0 {
+            total += n as u32 * state.stats(BUYABLE[slot]).cost as u32;
+        }
     }
     total
 }
@@ -319,28 +334,33 @@ pub const PHASE_SPAWN: u8 = 1;
 
 // ── Cell / piece-state packing ────────────────────────────────────────────────
 //
-// cells[i]: 0 = empty, otherwise 1 + unit_index + 6*side.
-// pstate[i]: bit0 moved, bit1 attacked, bit2 exhausted, bits3..5 damage taken.
+// cells[i]: 0 = empty, 1..=26 = side 0 (1 + unit), 27..=52 = side 1 (27 + unit).
+// pstate[i]: bit0 moved, bit1 attacked, bit2 exhausted, bits3..7 damage taken (0..=31).
 
 pub(crate) const MOVED: u8 = 1 << 0;
 pub(crate) const ATTACKED: u8 = 1 << 1;
 pub(crate) const EXHAUSTED: u8 = 1 << 2;
 const DAMAGE_SHIFT: u8 = 3;
-const DAMAGE_MASK: u8 = 0b111 << DAMAGE_SHIFT;
+const DAMAGE_MASK: u8 = 0b1_1111 << DAMAGE_SHIFT;
 
 #[inline]
-fn encode_cell(side: u8, unit: Unit) -> u8 {
-    1 + unit as u8 + NUM_UNITS as u8 * side
+pub fn encode_cell(side: u8, unit: Unit) -> u8 {
+    1 + unit.0 + NUM_UNITS as u8 * side
 }
 
 #[inline]
-fn cell_side(c: u8) -> u8 {
-    (c - 1) / NUM_UNITS as u8
+pub fn cell_side(c: u8) -> u8 {
+    u8::from(c > NUM_UNITS as u8)
 }
 
 #[inline]
-fn cell_unit(c: u8) -> Unit {
-    Unit::from_index((c - 1) % NUM_UNITS as u8).expect("cell holds a valid unit")
+pub fn cell_unit(c: u8) -> Unit {
+    debug_assert!(c > 0 && (c as usize) <= 2 * NUM_UNITS);
+    Unit(if c > NUM_UNITS as u8 {
+        c - (NUM_UNITS as u8 + 1)
+    } else {
+        c - 1
+    })
 }
 
 /// Bit `i` set where `lo <= cells[i] <= hi`. Three SSE2 compares on x86_64
@@ -399,7 +419,7 @@ fn damage_of(p: u8) -> u8 {
 
 #[inline]
 fn with_damage(p: u8, d: u8) -> u8 {
-    (p & !DAMAGE_MASK) | ((d & 0b111) << DAMAGE_SHIFT)
+    (p & !DAMAGE_MASK) | ((d & 0b1_1111) << DAMAGE_SHIFT)
 }
 
 // ── State ─────────────────────────────────────────────────────────────────────
@@ -413,7 +433,7 @@ pub struct MinionsState {
     /// Money per side, indexed by side (0 = first).
     pub money: [u16; 2],
     /// Reinforcements per side, indexed by [`Unit::reinforcement_slot`].
-    pub reinforcements: [[u8; BUYABLE.len()]; 2],
+    pub reinforcements: [[u8; NUM_BUYABLE]; 2],
     /// 0 = first player to move, 1 = second.
     pub side: u8,
     /// [`PHASE_ATTACK`] or [`PHASE_SPAWN`].
@@ -444,9 +464,66 @@ pub struct MinionsState {
     pub spawn_locked: bool,
     /// True during Phase B of a mid-turn Necromancer-kill board reset (blocks `Resign` until `end_turn`).
     pub post_reset_same_turn: bool,
+    /// Per-side buy availability bitmask (`bit u` set iff `side` may buy `Unit(u)`).
+    /// Bit `0` (Necromancer) is always `0`; bit `1` (Zombie) is `1` in all standard rosters.
+    pub avail: [u32; 2],
+    /// Interned 26-unit roster table (`Copy`, 8 bytes, zero atomic refcount overhead).
+    pub roster: RosterRef,
 }
 
 impl MinionsState {
+    /// Look up full [`UnitStats`] for `u` under this state's roster.
+    #[inline]
+    pub fn stats(&self, u: Unit) -> UnitStats {
+        self.roster.stats(u)
+    }
+
+    /// Look up compact 8-byte [`UnitDef`] for `u` under this state's roster.
+    #[inline]
+    pub fn unit_def(&self, u: Unit) -> UnitDef {
+        self.roster.def(u)
+    }
+
+    /// Whether `side` is allowed to buy `u` into reinforcements under `self.avail`.
+    #[inline]
+    pub fn can_buy(&self, side: u8, u: Unit) -> bool {
+        u.0 > 0 && (u.0 as usize) < NUM_UNITS && (self.avail[side as usize] & (1u32 << u.0)) != 0
+    }
+
+    /// O(1) check whether this state uses the canonical classic-4 table and symmetric classic availability.
+    #[inline]
+    pub fn is_canonical_classic(&self) -> bool {
+        ptr_eq(self.roster, &CLASSIC_UNIT_TABLE)
+            && self.avail == [CLASSIC_AVAIL, CLASSIC_AVAIL]
+    }
+
+    /// Whether this state can be losslessly represented in the legacy 273B v4 wire format.
+    #[inline]
+    fn can_encode_v4(&self) -> bool {
+        if !self.is_canonical_classic() {
+            return false;
+        }
+        if self.reinforcements[0][LEGACY_NUM_BUYABLE..]
+            .iter()
+            .any(|&n| n != 0)
+            || self.reinforcements[1][LEGACY_NUM_BUYABLE..]
+                .iter()
+                .any(|&n| n != 0)
+        {
+            return false;
+        }
+        self.cells
+            .iter()
+            .all(|&c| c == 0 || (cell_unit(c).0 as usize) < LEGACY_NUM_UNITS)
+    }
+
+    /// Return a copy of `self` using an explicit `(roster, avail)` pair.
+    #[inline]
+    pub fn with_roster(mut self, roster: RosterRef, avail: [u32; 2]) -> Self {
+        self.roster = roster;
+        self.avail = avail;
+        self
+    }
     /// Remaining half-turns before adjudication (`MAX_TURNS` when `turn_cap == 0`).
     #[inline]
     pub fn turns_left(&self) -> u16 {
@@ -478,13 +555,13 @@ impl MinionsState {
     }
 
     /// Reset the board to the fresh opening piece layout and starting reinforcements,
-    /// preserving money, terrain, turn cap, scores, and `points_to_win`.
+    /// preserving money, terrain, turn cap, scores, `points_to_win`, `roster`, and `avail`.
     pub fn reset_board(&mut self, opener: u8, same_turn: bool) {
         self.cells = [0; NUM_CELLS];
         for side in 0..2usize {
-            self.cells[NECRO_START[side] as usize] = encode_cell(side as u8, Unit::Necromancer);
+            self.cells[NECRO_START[side] as usize] = encode_cell(side as u8, Unit::NECROMANCER);
             for z in start_zombies(side) {
-                self.cells[z as usize] = encode_cell(side as u8, Unit::Zombie);
+                self.cells[z as usize] = encode_cell(side as u8, Unit::ZOMBIE);
             }
         }
         self.pstate = [0; NUM_CELLS];
@@ -520,13 +597,23 @@ impl MinionsState {
             out[at..at + b.len()].copy_from_slice(b);
             at += b.len();
         };
-        put(&self.cells);
+        let mut legacy_cells = [0u8; NUM_CELLS];
+        for (dst, &c) in legacy_cells.iter_mut().zip(self.cells.iter()) {
+            *dst = if c == 0 {
+                0
+            } else {
+                let sd = cell_side(c);
+                let u = cell_unit(c).0;
+                1 + u + LEGACY_NUM_UNITS as u8 * sd
+            };
+        }
+        put(&legacy_cells);
         put(&self.pstate);
         for m in self.money {
             put(&m.to_le_bytes());
         }
-        for side in self.reinforcements {
-            put(&side);
+        for side in &self.reinforcements {
+            put(&side[..LEGACY_NUM_BUYABLE]);
         }
         // Adjudication history travels with the state: priming it from the
         // position instead would fabricate a past the game did not have, and a
@@ -541,8 +628,7 @@ impl MinionsState {
         debug_assert_eq!(at, LEGACY_STATE_BYTES);
     }
 
-    /// [`Game::encode_state`]'s bytes, into a buffer padded to whole words
-    /// (the padding stays zero).
+    /// Legacy v4 encoding (273B on board10 / 171B on 7x7) into a word-padded buffer.
     pub fn encode_into(&self, out: &mut [u8; STATE_WORDS * 8]) {
         let mut legacy = [0u8; LEGACY_STATE_WORDS * 8];
         self.encode_legacy_into(&mut legacy);
@@ -566,6 +652,108 @@ impl MinionsState {
             self.points_to_win,
             flags,
         ]);
+    }
+
+    /// Fixed-size append-only v5 encoding (513B on board10 / 411B on 7x7):
+    /// v4 header with raw `0..=52` cells, followed by the extra 20×2 reinforcement
+    /// slots, `avail: [u32; 2]`, and `24 × 8B UnitDef` roster slots.
+    pub fn encode_v5_into(&self, out: &mut [u8; STATE_BYTES_V5]) {
+        let mut at = 0;
+        let mut put = |b: &[u8]| -> usize {
+            out[at..at + b.len()].copy_from_slice(b);
+            at += b.len();
+            at
+        };
+        put(&self.cells);
+        put(&self.pstate);
+        for m in self.money {
+            put(&m.to_le_bytes());
+        }
+        for side in &self.reinforcements {
+            put(&side[..LEGACY_NUM_BUYABLE]);
+        }
+        for v in self.nw_hist {
+            put(&v.to_le_bytes());
+        }
+        put(&[self.side, self.phase]);
+        put(&self.turn.to_le_bytes());
+        put(&self.ply.to_le_bytes());
+        let off_legacy = put(&[self.winner]);
+        debug_assert_eq!(off_legacy, LEGACY_STATE_BYTES);
+        put(&self.graveyards.to_le_bytes());
+        put(&self.water.to_le_bytes());
+        put(&self.turn_cap.to_le_bytes());
+        let flags = (if self.spawn_locked {
+            FLAG_SPAWN_LOCKED
+        } else {
+            0
+        }) | (if self.post_reset_same_turn {
+            FLAG_POST_RESET_SAME_TURN
+        } else {
+            0
+        });
+        let off_v4 = put(&[self.scores[0], self.scores[1], self.points_to_win, flags]);
+        debug_assert_eq!(off_v4, STATE_BYTES);
+        for side in &self.reinforcements {
+            put(&side[LEGACY_NUM_BUYABLE..]);
+        }
+        for a in self.avail {
+            put(&a.to_le_bytes());
+        }
+        for def in self.roster.slots() {
+            put(&def.to_bytes());
+        }
+        debug_assert_eq!(at, STATE_BYTES_V5);
+    }
+
+    /// Fixed-size v5 encoded state bytes (uniform stride across classic & arbitrary rosters).
+    pub fn encode_state_v5(&self) -> Vec<u8> {
+        let mut buf = [0u8; STATE_BYTES_V5];
+        self.encode_v5_into(&mut buf);
+        buf.to_vec()
+    }
+
+    fn hash_v5(&self, zero_pstate: bool, zero_ply: bool) -> u128 {
+        let fmix = |mut k: u64| {
+            k ^= k >> 33;
+            k = k.wrapping_mul(0xff51afd7ed558ccd);
+            k ^= k >> 33;
+            k = k.wrapping_mul(0xc4ceb9fe1a85ec53);
+            k ^ (k >> 33)
+        };
+        let mut buf = [0u8; STATE_V5_WORDS * 8];
+        let mut raw = [0u8; STATE_BYTES_V5];
+        self.encode_v5_into(&mut raw);
+        if zero_pstate {
+            raw[NUM_CELLS..2 * NUM_CELLS].fill(0);
+        }
+        if zero_ply {
+            raw[PLY_OFFSET..PLY_OFFSET + 4].fill(0);
+        }
+        // Hash fixed fields up through avail (excluding the 192B UnitDef tail;
+        // mix the precomputed `roster.hash64` instead for O(1) roster hashing).
+        let prefix_len = STATE_BYTES_V5 - MAX_ROSTER_SLOTS * 8;
+        buf[..prefix_len].copy_from_slice(&raw[..prefix_len]);
+        let (mut a, mut b) = (0x9e3779b97f4a7c15u64, 0x6a09e667f3bcc909u64);
+        let prefix_words = prefix_len.div_ceil(8);
+        for w in buf[..prefix_words * 8].chunks_exact(8) {
+            let w = u64::from_le_bytes(w.try_into().unwrap());
+            a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
+            b = (b ^ w.rotate_left(29))
+                .wrapping_mul(0x4cf5ad432745937f)
+                .rotate_left(27);
+        }
+        for w in [self.roster.hash64, STATE_BYTES_V5 as u64] {
+            a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
+            b = (b ^ w.rotate_left(29))
+                .wrapping_mul(0x4cf5ad432745937f)
+                .rotate_left(27);
+        }
+        let (a, b) = (
+            fmix(a ^ b.rotate_left(17)),
+            fmix(b ^ STATE_BYTES_V5 as u64),
+        );
+        ((a as u128) << 64) | b as u128
     }
 
     fn hash_legacy(
@@ -647,6 +835,9 @@ impl MinionsState {
     /// A 128-bit hash of the encoded state: two independent multiply-mix lanes
     /// over its words, each finished with murmur3's `fmix64`.
     pub fn key(&self) -> u128 {
+        if !self.can_encode_v4() {
+            return self.hash_v5(false, false);
+        }
         let mut buf = [0u8; LEGACY_STATE_WORDS * 8];
         self.encode_legacy_into(&mut buf);
         Self::hash_legacy(
@@ -665,6 +856,9 @@ impl MinionsState {
     /// Position-only 128-bit hash ignoring `ply` (atomic action count within a turn),
     /// so identical post-turn states reached via different action counts deduplicate cleanly.
     pub fn pos_key(&self) -> u128 {
+        if !self.can_encode_v4() {
+            return self.hash_v5(false, true);
+        }
         let mut buf = [0u8; LEGACY_STATE_WORDS * 8];
         self.encode_legacy_into(&mut buf);
         buf[PLY_OFFSET..PLY_OFFSET + 4].fill(0);
@@ -683,10 +877,14 @@ impl MinionsState {
 
     /// Spawn-phase 64-bit hash of all canonical spawn-relevant state (`cells`, `money`,
     /// `reinforcements`, `graveyards`, `water`, `side`, `phase`, `winner`, `turn`, `turn_cap`,
-    /// `nw_hist`, `scores`, `points_to_win`, `spawn_locked`, `post_reset_same_turn`), explicitly
-    /// zeroing `ply` and `pstate` (attack-phase `MOVED`/`ATTACKED`/damage flags irrelevant in
-    /// `PHASE_SPAWN` and wiped at `EndPhase`).
+    /// `nw_hist`, `scores`, `points_to_win`, `spawn_locked`, `post_reset_same_turn`, `avail`,
+    /// `roster`), explicitly zeroing `ply` and `pstate` (attack-phase `MOVED`/`ATTACKED`/damage
+    /// flags irrelevant in `PHASE_SPAWN` and wiped at `EndPhase`).
     pub fn spawn_phase_key(&self) -> u64 {
+        if !self.can_encode_v4() {
+            let h = self.hash_v5(true, true);
+            return ((h >> 64) as u64) ^ (h as u64);
+        }
         let mut buf = [0u8; LEGACY_STATE_WORDS * 8];
         self.encode_legacy_into(&mut buf);
         buf[NUM_CELLS..2 * NUM_CELLS].fill(0);
@@ -723,6 +921,8 @@ impl MinionsState {
             && self.points_to_win == other.points_to_win
             && self.spawn_locked == other.spawn_locked
             && self.post_reset_same_turn == other.post_reset_same_turn
+            && self.avail == other.avail
+            && self.roster == other.roster
     }
 
     pub fn canonical(&self) -> Self {
@@ -766,6 +966,7 @@ impl MinionsState {
         out.graveyards = rot_bb(self.graveyards);
         out.water = rot_bb(self.water);
         out.scores.swap(0, 1);
+        out.avail.swap(0, 1);
         out
     }
 
@@ -824,9 +1025,9 @@ impl Default for MinionsState {
     fn default() -> Self {
         let mut cells = [0u8; NUM_CELLS];
         for side in 0..2usize {
-            cells[NECRO_START[side] as usize] = encode_cell(side as u8, Unit::Necromancer);
+            cells[NECRO_START[side] as usize] = encode_cell(side as u8, Unit::NECROMANCER);
             for z in start_zombies(side) {
-                cells[z as usize] = encode_cell(side as u8, Unit::Zombie);
+                cells[z as usize] = encode_cell(side as u8, Unit::ZOMBIE);
             }
         }
         let mut me = Self {
@@ -847,6 +1048,8 @@ impl Default for MinionsState {
             points_to_win: 1,
             spawn_locked: true,
             post_reset_same_turn: false,
+            avail: [CLASSIC_AVAIL, CLASSIC_AVAIL],
+            roster: &CLASSIC_UNIT_TABLE,
         };
         me.prime_nw_hist();
         me
@@ -868,15 +1071,15 @@ impl MinionsState {
     /// The cells holding a `side` unit: [`Self::piece_at`]'s side test on the
     /// cell bytes, without decoding the unit.
     #[inline]
-    pub fn side_bb(&self, side: u8) -> crate::bitboard::Bb {
+    pub fn side_bb(&self, side: u8) -> Bb {
         let lo = 1 + NUM_UNITS as u8 * side;
-        crate::bitboard::Bb::from(byte_mask(&self.cells, lo, lo + NUM_UNITS as u8 - 1))
+        Bb::from(byte_mask(&self.cells, lo, lo + NUM_UNITS as u8 - 1))
     }
 
     /// The empty cells.
     #[inline]
-    pub fn empty_bb(&self) -> crate::bitboard::Bb {
-        crate::bitboard::Bb::from(byte_mask(&self.cells, 0, 0))
+    pub fn empty_bb(&self) -> Bb {
+        Bb::from(byte_mask(&self.cells, 0, 0))
     }
 
     #[inline]
@@ -901,7 +1104,7 @@ impl MinionsState {
     /// illegal, so a freshly placed zombie cannot open further cells until next
     /// turn. Spawned units carry `EXHAUSTED`, which is exactly that predicate.
     pub fn spawn_cells(&self, side: u8) -> Vec<u8> {
-        crate::bitboard::cells(self.spawn_bb(side)).collect()
+        cells(self.spawn_bb(side)).collect()
     }
 
     /// [`Self::spawn_cells`] as a bitboard: the empty neighbours of `side`'s
@@ -912,7 +1115,7 @@ impl MinionsState {
             if c == 0 {
                 empty |= bit(i as u8);
             } else if cell_side(c) == side
-                && cell_unit(c).stats().spawn
+                && self.stats(cell_unit(c)).spawn
                 && self.pstate[i] & EXHAUSTED == 0
             {
                 from |= bit(i as u8);
@@ -925,14 +1128,14 @@ impl MinionsState {
     /// non-flying units cannot spawn on water).
     #[inline]
     pub fn can_spawn_at(&self, unit: Unit, at: u8) -> bool {
-        !has(self.water, at) || unit.stats().flying
+        !has(self.water, at) || self.stats(unit).flying
     }
 
     /// Spawnable empty cells for `side` filtered by `unit`'s terrain legality.
     #[inline]
     pub fn spawn_bb_for(&self, side: u8, unit: Unit) -> Bb {
         let bb = self.spawn_bb(side);
-        if unit.stats().flying {
+        if self.stats(unit).flying {
             bb
         } else {
             bb & !self.water
@@ -960,7 +1163,7 @@ impl MinionsState {
         let Some((side, unit)) = self.piece_at(from) else {
             return 0;
         };
-        let stats = unit.stats();
+        let stats = self.stats(unit);
         let pass = if stats.flying {
             FULL
         } else {
@@ -978,7 +1181,7 @@ impl MinionsState {
         let Some((_, unit)) = self.piece_at(from) else {
             return 0;
         };
-        let stats = unit.stats();
+        let stats = self.stats(unit);
         let pass = if stats.flying {
             FULL
         } else {
@@ -996,7 +1199,7 @@ impl MinionsState {
             .fold(0, |b, i| b | bit(i));
         cells(movable)
             .map(|i| {
-                let st = self.piece_at(i).expect("own unit").1.stats();
+                let st = self.stats(self.piece_at(i).expect("own unit").1);
                 let pass = if st.flying {
                     FULL
                 } else {
@@ -1011,9 +1214,8 @@ impl MinionsState {
     /// Append the cyclic moves of two and three units, each cycle once
     /// (starting from its lowest cell; a 3-cycle in both directions).
     pub(crate) fn push_short_cycles(&self, out: &mut Vec<MinionsMove>) {
-        use crate::bitboard::{cells, has};
         let edges = self.cycle_edges(self.side);
-        let mut reach = [0 as crate::bitboard::Bb; NUM_CELLS];
+        let mut reach = [0 as Bb; NUM_CELLS];
         for &(i, r) in &edges {
             reach[i as usize] = r;
         }
@@ -1054,7 +1256,7 @@ impl MinionsState {
             if sd != self.side || !self.can_move_piece(c) {
                 return false;
             }
-            let st = unit.stats();
+            let st = self.stats(unit);
             let pass = if st.flying {
                 FULL
             } else {
@@ -1087,19 +1289,19 @@ impl MinionsState {
     ) {
         let side = self.side;
         let (enemies, empty) = (self.side_bb(1 - side), self.empty_bb());
-        for i in crate::bitboard::cells(self.side_bb(side)) {
+        for i in cells(self.side_bb(side)) {
             if self.can_move_piece(i) {
-                for to in crate::bitboard::cells(self.move_target_bb_in(i, enemies, empty)) {
+                for to in cells(self.move_target_bb_in(i, enemies, empty)) {
                     if keep_move(i, to) {
                         out.push(MinionsMove::Move { from: i, to });
                     }
                 }
             }
             let (_, unit) = self.piece_at(i).expect("own unit");
-            if unit.stats().range == 1 {
+            if self.stats(unit).range == 1 {
                 if self.can_attack_piece(i, unit) {
-                    let near = enemies & crate::bitboard::dilate(crate::bitboard::bit(i));
-                    for to in crate::bitboard::cells(near) {
+                    let near = enemies & dilate(bit(i));
+                    for to in cells(near) {
                         if keep_attack(to) {
                             out.push(MinionsMove::Attack { from: i, to });
                         }
@@ -1128,7 +1330,7 @@ impl MinionsState {
         (i as usize) < NUM_CELLS
             && matches!(
                 self.piece_at(i),
-                Some((s, u)) if s == self.side && !u.stats().necromancer
+                Some((s, u)) if s == self.side && !self.stats(u).necromancer
             )
     }
 
@@ -1141,7 +1343,7 @@ impl MinionsState {
             return false;
         }
         // Lumbering units cannot move and attack in the same turn.
-        !(unit.stats().lumbering && p & MOVED != 0)
+        !(self.stats(unit).lumbering && p & MOVED != 0)
     }
 
     /// Enemy pieces a piece at `from` may attack right now.
@@ -1152,14 +1354,14 @@ impl MinionsState {
         if !self.can_attack_piece(from, unit) {
             return Vec::new();
         }
-        let range = unit.stats().range as u32;
+        let range = self.stats(unit).range as u32;
         if range == 1 {
             // Every unit today: the enemies among the six neighbours, lowest
             // cell first like the scan below (the exact search's move
             // generation spent ~20% of its time in that scan).
-            let near = self.side_bb(1 - side) & crate::bitboard::dilate(crate::bitboard::bit(from));
+            let near = self.side_bb(1 - side) & dilate(bit(from));
             let mut out = Vec::with_capacity(near.count_ones() as usize);
-            out.extend(crate::bitboard::cells(near));
+            out.extend(cells(near));
             return out;
         }
         // `collect` from a filter has no useful size hint, so it reallocated as
@@ -1179,13 +1381,13 @@ impl MinionsState {
     /// Uppercase = first player, `$` = an empty graveyard.
     pub fn render(&self) -> String {
         let mut s = String::new();
-        for y in (0..map::N).rev() {
+        for y in (0..MAP_N).rev() {
             s.push_str(&format!("{y} "));
             for _ in 0..y {
                 s.push(' ');
             }
-            for x in 0..map::N {
-                let i = map::idx(x as u8, y as u8) as usize;
+            for x in 0..MAP_N {
+                let i = (y * MAP_N + x) as usize;
                 let c = self.cells[i];
                 let ch = if c == 0 {
                     if has(self.graveyards, i as u8) {
@@ -1196,7 +1398,7 @@ impl MinionsState {
                         '.'
                     }
                 } else {
-                    let u = cell_unit(c).stats().ch;
+                    let u = self.stats(cell_unit(c)).ch;
                     if cell_side(c) == 0 {
                         u
                     } else {
@@ -1300,7 +1502,7 @@ impl MinionsMove {
 
     /// The same action on the board rotated 180° ([`MinionsState::rotated`]).
     pub fn rotated(&self) -> Self {
-        let r = |c: u8| crate::map::rot(c as usize) as u8;
+        let r = |c: u8| rot(c as usize) as u8;
         match *self {
             MinionsMove::Cycle { mut cells, len } => {
                 for c in &mut cells[..len as usize] {
@@ -1325,8 +1527,8 @@ impl MinionsMove {
     }
 }
 
-impl std::fmt::Display for MinionsMove {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for MinionsMove {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
             MinionsMove::Move { from, to } => {
                 write!(f, "move {}{}", cell_name(*from), cell_name(*to))
@@ -1341,9 +1543,9 @@ impl std::fmt::Display for MinionsMove {
             MinionsMove::Attack { from, to } => {
                 write!(f, "attack {}{}", cell_name(*from), cell_name(*to))
             }
-            MinionsMove::Buy(u) => write!(f, "buy {}", u.stats().name),
+            MinionsMove::Buy(u) => write!(f, "buy {}", u.fallback_name()),
             MinionsMove::Spawn { unit, at } => {
-                write!(f, "spawn {} {}", unit.stats().name, cell_name(*at))
+                write!(f, "spawn {} {}", unit.fallback_name(), cell_name(*at))
             }
             MinionsMove::EndPhase => write!(f, "end"),
             MinionsMove::Resign => write!(f, "resign"),
@@ -1361,11 +1563,11 @@ impl Minions {
     fn resolve_attack(state: &mut MinionsState, from: u8, to: u8) {
         let (att_side, att_unit) = state.piece_at(from).expect("attacker exists");
         let (def_side, def_unit) = state.piece_at(to).expect("target exists");
-        let def_stats = def_unit.stats();
+        let def_stats = state.stats(def_unit);
 
         state.pstate[from as usize] |= ATTACKED;
 
-        let (damage, bounce) = match att_unit.stats().attack {
+        let (damage, bounce) = match state.stats(att_unit).attack {
             Attack::Damage(d) => (d, false),
             // Persistent units shrug off unsummon for 1 damage instead.
             Attack::Unsummon => {
@@ -1514,17 +1716,17 @@ impl Game for Minions {
             // cells, without two vectors per unit (this runs at every node of
             // the exact witness search).
             let (enemies, empty) = (state.side_bb(1 - side), state.empty_bb());
-            for i in crate::bitboard::cells(state.side_bb(side)) {
+            for i in cells(state.side_bb(side)) {
                 if state.can_move_piece(i) {
-                    for to in crate::bitboard::cells(state.move_target_bb_in(i, enemies, empty)) {
+                    for to in cells(state.move_target_bb_in(i, enemies, empty)) {
                         out.push(MinionsMove::Move { from: i, to });
                     }
                 }
                 let (_, unit) = state.piece_at(i).expect("own unit");
-                if unit.stats().range == 1 {
+                if state.stats(unit).range == 1 {
                     if state.can_attack_piece(i, unit) {
-                        let near = enemies & crate::bitboard::dilate(crate::bitboard::bit(i));
-                        for to in crate::bitboard::cells(near) {
+                        let near = enemies & dilate(bit(i));
+                        for to in cells(near) {
                             out.push(MinionsMove::Attack { from: i, to });
                         }
                     }
@@ -1542,10 +1744,12 @@ impl Game for Minions {
                     let slot = unit
                         .reinforcement_slot()
                         .expect("buyable units have a slot");
-                    if state.reinforcements[side as usize][slot] == 0 {
+                    if !state.roster.is_occupied(unit)
+                        || state.reinforcements[side as usize][slot] == 0
+                    {
                         continue;
                     }
-                    let allowed = if unit.stats().flying {
+                    let allowed = if state.stats(unit).flying {
                         all_spawn
                     } else {
                         all_spawn & !state.water
@@ -1558,10 +1762,10 @@ impl Game for Minions {
         }
 
         // Buying into reinforcements is legal on every turn and in either phase
-        // whenever the mover can afford the unit (spawning still requires
-        // PHASE_SPAWN on turn >= 1).
+        // whenever the mover has the unit available and can afford it (spawning
+        // existing reinforcements still works regardless of `avail`).
         for unit in BUYABLE {
-            if state.money[side as usize] >= unit.stats().cost {
+            if state.can_buy(side, unit) && state.money[side as usize] >= state.stats(unit).cost {
                 out.push(MinionsMove::Buy(unit));
             }
         }
@@ -1613,7 +1817,7 @@ impl Game for Minions {
             MinionsMove::Attack { from, to } => Self::resolve_attack(&mut next, from, to),
             MinionsMove::Buy(unit) => {
                 let side = next.side as usize;
-                next.money[side] -= unit.stats().cost;
+                next.money[side] -= next.stats(unit).cost;
                 next.reinforcements[side][unit.reinforcement_slot().unwrap()] += 1;
             }
             MinionsMove::Spawn { unit, at } => {
@@ -1646,6 +1850,10 @@ impl Game for Minions {
     }
 
     fn to_features(state: &Self::State) -> Vec<u8> {
+        assert!(
+            state.is_canonical_classic(),
+            "legacy 26-plane Minions::to_features requires canonical classic roster"
+        );
         // Canonical frame: own units first, so the net sees one point of view.
         let me = state.side;
         let mut out = Vec::with_capacity(PLANES * NUM_CELLS);
@@ -1656,8 +1864,8 @@ impl Game for Minions {
         }
 
         for side in [me, 1 - me] {
-            for u in 0..NUM_UNITS as u8 {
-                let want = encode_cell(side, Unit::from_index(u).unwrap());
+            for u in 0..LEGACY_NUM_UNITS as u8 {
+                let want = encode_cell(side, Unit(u));
                 plane(&mut |i| (state.cells[i] == want) as u8, &mut out);
             }
         }
@@ -1681,7 +1889,7 @@ impl Game for Minions {
             plane(&mut |_| m, &mut out);
         }
         for side in [me, 1 - me] {
-            for slot in 0..BUYABLE.len() {
+            for slot in 0..LEGACY_NUM_BUYABLE {
                 let n = state.reinforcements[side as usize][slot];
                 plane(&mut |_| n, &mut out);
             }
@@ -1699,26 +1907,31 @@ impl Game for Minions {
     }
 
     fn encode_state(state: &Self::State) -> Vec<u8> {
-        let mut buf = [0u8; STATE_WORDS * 8];
-        state.encode_into(&mut buf);
-        buf[..STATE_BYTES].to_vec()
+        if state.can_encode_v4() {
+            let mut buf = [0u8; STATE_WORDS * 8];
+            state.encode_into(&mut buf);
+            buf[..STATE_BYTES].to_vec()
+        } else {
+            state.encode_state_v5()
+        }
     }
 
     fn decode_state(bytes: &[u8]) -> Result<Self::State> {
-        let (has_map, has_turn_cap, has_mp) = match bytes.len() {
-            LEGACY_STATE_BYTES => (false, false, false),
-            STATE_BYTES_V2 => (true, false, false),
-            STATE_BYTES_V3 => (true, true, false),
-            STATE_BYTES => (true, true, true),
+        let (has_map, has_turn_cap, has_mp, has_v5) = match bytes.len() {
+            LEGACY_STATE_BYTES => (false, false, false, false),
+            STATE_BYTES_V2 => (true, false, false, false),
+            STATE_BYTES_V3 => (true, true, false, false),
+            STATE_BYTES => (true, true, true, false),
+            STATE_BYTES_V5 => (true, true, true, true),
             got => bail!(
-                "minions state: expected {STATE_BYTES} (or v3 {STATE_BYTES_V3} / v2 {STATE_BYTES_V2} / legacy {LEGACY_STATE_BYTES}) bytes, got {got}"
+                "minions state: expected {STATE_BYTES_V5} (v5) / {STATE_BYTES} (v4) / {STATE_BYTES_V3} (v3) / {STATE_BYTES_V2} (v2) / {LEGACY_STATE_BYTES} (legacy) bytes, got {got}"
             ),
         };
         let mut s = MinionsState {
             cells: [0; NUM_CELLS],
             pstate: [0; NUM_CELLS],
             money: [0; 2],
-            reinforcements: [[0; BUYABLE.len()]; 2],
+            reinforcements: [[0; NUM_BUYABLE]; 2],
             nw_hist: [0; ADJ_WINDOW],
             side: 0,
             phase: PHASE_ATTACK,
@@ -1732,6 +1945,8 @@ impl Game for Minions {
             points_to_win: 1,
             spawn_locked: false,
             post_reset_same_turn: false,
+            avail: [CLASSIC_AVAIL, CLASSIC_AVAIL],
+            roster: &CLASSIC_UNIT_TABLE,
         };
         let mut o = 0;
         s.cells.copy_from_slice(&bytes[o..o + NUM_CELLS]);
@@ -1743,8 +1958,8 @@ impl Game for Minions {
             o += 2;
         }
         for side in s.reinforcements.iter_mut() {
-            side.copy_from_slice(&bytes[o..o + BUYABLE.len()]);
-            o += BUYABLE.len();
+            side[..LEGACY_NUM_BUYABLE].copy_from_slice(&bytes[o..o + LEGACY_NUM_BUYABLE]);
+            o += LEGACY_NUM_BUYABLE;
         }
         for v in s.nw_hist.iter_mut() {
             *v = i16::from_le_bytes([bytes[o], bytes[o + 1]]);
@@ -1793,16 +2008,68 @@ impl Game for Minions {
             s.spawn_locked = s.turn == 0;
         }
 
+        if has_v5 {
+            let mut v5_off = STATE_BYTES;
+            let extra = NUM_BUYABLE - LEGACY_NUM_BUYABLE;
+            for side in s.reinforcements.iter_mut() {
+                side[LEGACY_NUM_BUYABLE..].copy_from_slice(&bytes[v5_off..v5_off + extra]);
+                v5_off += extra;
+            }
+            s.avail[0] = u32::from_le_bytes(bytes[v5_off..v5_off + 4].try_into().unwrap());
+            s.avail[1] = u32::from_le_bytes(bytes[v5_off + 4..v5_off + 8].try_into().unwrap());
+            v5_off += 8;
+            let mut slots = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+            for (si, slot) in slots.iter_mut().enumerate() {
+                let raw: [u8; 8] = bytes[v5_off..v5_off + 8].try_into().unwrap();
+                let def = UnitDef::from_bytes(raw);
+                if !def.is_valid_slot() {
+                    bail!("minions state: invalid UnitDef in v5 roster slot {si}: {def:?}");
+                }
+                *slot = def;
+                v5_off += 8;
+            }
+            debug_assert_eq!(v5_off, STATE_BYTES_V5);
+            s.roster = UnitTable::intern(&slots);
+            for (side, &mask) in s.avail.iter().enumerate() {
+                if mask & 1 != 0 || (mask & !s.roster.occupied_mask) != 0 {
+                    bail!(
+                        "minions state: invalid avail[{side}]={mask:#010x} for occupied_mask={:#010x}",
+                        s.roster.occupied_mask
+                    );
+                }
+            }
+        } else {
+            // Remap legacy v1..v4 side-1 cell bytes `7..=12` -> `27..=32`.
+            for (i, c) in s.cells.iter_mut().enumerate() {
+                if *c as usize > 2 * LEGACY_NUM_UNITS {
+                    bail!("minions state: bad legacy cell byte {} at {}", *c, cell_name(i as u8));
+                }
+                if *c > LEGACY_NUM_UNITS as u8 {
+                    *c = (*c - LEGACY_NUM_UNITS as u8) + NUM_UNITS as u8;
+                }
+            }
+        }
+
         for (i, &c) in s.cells.iter().enumerate() {
             if c as usize > 2 * NUM_UNITS {
                 bail!("minions state: bad cell byte {c} at {}", cell_name(i as u8));
             }
-            if c != 0 && has(s.water, i as u8) && !cell_unit(c).stats().flying {
-                bail!(
-                    "minions state: non-flying unit {:?} on water cell {}",
-                    cell_unit(c),
-                    cell_name(i as u8)
-                );
+            if c != 0 {
+                let u = cell_unit(c);
+                if !s.roster.is_occupied(u) {
+                    bail!(
+                        "minions state: unoccupied unit {:?} at {}",
+                        u,
+                        cell_name(i as u8)
+                    );
+                }
+                if has(s.water, i as u8) && !s.stats(u).flying {
+                    bail!(
+                        "minions state: non-flying unit {:?} on water cell {}",
+                        u,
+                        cell_name(i as u8)
+                    );
+                }
             }
         }
         if s.side > 1 || s.phase > PHASE_SPAWN || s.winner > 3 {
@@ -1821,8 +2088,8 @@ impl Game for Minions {
                 v
             }
             MinionsMove::Attack { from, to } => vec![1, from, to],
-            MinionsMove::Buy(u) => vec![2, u as u8],
-            MinionsMove::Spawn { unit, at } => vec![3, unit as u8, at],
+            MinionsMove::Buy(u) => vec![2, u.0],
+            MinionsMove::Spawn { unit, at } => vec![3, unit.0, at],
             MinionsMove::EndPhase => vec![4],
             MinionsMove::Resign => vec![6],
             MinionsMove::Exile { at } => vec![7, at],
@@ -1851,11 +2118,11 @@ impl Game for Minions {
 pub const LEGACY_STATE_BYTES: usize = NUM_CELLS // cells
     + NUM_CELLS                                 // pstate
     + 4                                         // money
-    + 2 * BUYABLE.len()                         // reinforcements
+    + 2 * LEGACY_NUM_BUYABLE                    // legacy 5 reinforcements/side
     + 2 * ADJ_WINDOW                            // nw_hist
     + 1 + 1 + 2 + 4 + 1;                        // side, phase, turn, ply, winner
 
-/// Byte offset of `ply` (`u32 LE`) in both legacy and v2 encoded states.
+/// Byte offset of `ply` (`u32 LE`) in legacy through v5 encoded states.
 pub const PLY_OFFSET: usize = LEGACY_STATE_BYTES - 5;
 
 /// [`LEGACY_STATE_BYTES`] in whole 8-byte words, for [`MinionsState::key`].
@@ -1878,9 +2145,18 @@ pub const STATE_BYTES: usize = STATE_BYTES_V3 + 4;
 /// [`STATE_BYTES`] in whole 8-byte words.
 pub const STATE_WORDS: usize = STATE_BYTES.div_ceil(8);
 
+/// Wire size of a v5 encoded state (append-only over v4):
+/// v4 layout (with raw `0..=52` cells) plus extra `2 * 20` reinforcements, `avail: [u32; 2]` (8B),
+/// and `24 * 8B UnitDef` roster slots (`513 B` on board10 / `411 B` on 7x7).
+pub const STATE_BYTES_V5: usize =
+    STATE_BYTES + 2 * (NUM_BUYABLE - LEGACY_NUM_BUYABLE) + 8 + MAX_ROSTER_SLOTS * 8;
+
+/// [`STATE_BYTES_V5`] in whole 8-byte words.
+pub const STATE_V5_WORDS: usize = STATE_BYTES_V5.div_ceil(8);
+
 impl Solver for Minions {
     fn choose_move(state: &Self::State) -> SearchOutcome<Self::Move> {
-        crate::solver::greedy_move(state)
+        greedy_move(state)
     }
 
     /// The trained net, playing a whole turn per search — see
@@ -1889,9 +2165,9 @@ impl Solver for Minions {
     /// than a silent fallback to the greedy heuristic.
     fn choose_move_external(
         state: &Self::State,
-        budget: playground_core::SolverBudget,
-    ) -> Option<anyhow::Result<SearchOutcome<Self::Move>>> {
-        crate::net_seat::choose(state, budget)
+        budget: SolverBudget,
+    ) -> Option<Result<SearchOutcome<Self::Move>>> {
+        net_seat_choose(state, budget)
     }
 }
 
@@ -1947,11 +2223,11 @@ mod tests {
     fn initial_position_matches_the_reference_setup() {
         let s = Minions::initial_state();
         assert_eq!(Minions::outcome(&s), Outcome::InProgress);
-        assert_eq!(s.piece_at(NECRO_START[0]), Some((0, Unit::Necromancer)));
-        assert_eq!(s.piece_at(NECRO_START[1]), Some((1, Unit::Necromancer)));
+        assert_eq!(s.piece_at(NECRO_START[0]), Some((0, Unit::NECROMANCER)));
+        assert_eq!(s.piece_at(NECRO_START[1]), Some((1, Unit::NECROMANCER)));
         for side in 0..2u8 {
             let zombies = (0..NUM_CELLS as u8)
-                .filter(|&i| s.piece_at(i) == Some((side, Unit::Zombie)))
+                .filter(|&i| s.piece_at(i) == Some((side, Unit::ZOMBIE)))
                 .count();
             assert_eq!(zombies, 6, "side {side} should open with six zombies");
         }
@@ -1966,7 +2242,7 @@ mod tests {
 
     #[test]
     fn starting_zombie_reinforcement_and_free_turn1_spawn() {
-        let z_slot = Unit::Zombie.reinforcement_slot().unwrap();
+        let z_slot = Unit::ZOMBIE.reinforcement_slot().unwrap();
         let expected_reinf = [START_REINFORCEMENTS; 2];
 
         for s in [
@@ -1984,7 +2260,7 @@ mod tests {
 
         // Balanced starting net worth with bid 0 includes the starting Zombie reinforcement.
         let even = MinionsState::with_bid(0);
-        let board_and_reinf = (6 + 1) * Unit::Zombie.stats().cost as u32;
+        let board_and_reinf = (6 + 1) * even.stats(Unit::ZOMBIE).cost as u32;
         assert_eq!(net_worth(&even, 0), board_and_reinf);
         assert_eq!(net_worth(&even, 1), board_and_reinf);
         assert_eq!(even.nw_hist, [0; ADJ_WINDOW]);
@@ -1999,33 +2275,33 @@ mod tests {
             .first()
             .expect("second player has spawn cells");
         let spawn_mv = MinionsMove::Spawn {
-            unit: Unit::Zombie,
+            unit: Unit::ZOMBIE,
             at,
         };
         assert!(Minions::is_legal(&s, &spawn_mv));
         let s = play(&s, &[spawn_mv]);
         assert_eq!(s.money[1], money_before, "spawning a reinforcement costs 0 gold");
         assert_eq!(s.reinforcements[1][z_slot], 0);
-        assert_eq!(s.piece_at(at), Some((1, Unit::Zombie)));
+        assert_eq!(s.piece_at(at), Some((1, Unit::ZOMBIE)));
     }
 
     #[test]
     fn buy_allowed_all_turns_and_phases_while_spawn_stays_restricted() {
-        let z_slot = Unit::Zombie.reinforcement_slot().unwrap();
+        let z_slot = Unit::ZOMBIE.reinforcement_slot().unwrap();
 
         // Turn 0 with negative bid: side 0 has 3 gold in PHASE_ATTACK.
         let t0 = MinionsState::with_bid(-3);
         assert_eq!((t0.turn, t0.side, t0.phase), (0, 0, PHASE_ATTACK));
         let legal_t0 = Minions::legal_moves(&t0);
-        assert!(legal_t0.contains(&MinionsMove::Buy(Unit::Zombie)));
-        assert!(legal_t0.contains(&MinionsMove::Buy(Unit::Warg)));
-        assert!(legal_t0.contains(&MinionsMove::Buy(Unit::Ghost)));
+        assert!(legal_t0.contains(&MinionsMove::Buy(Unit::ZOMBIE)));
+        assert!(legal_t0.contains(&MinionsMove::Buy(Unit::WARG)));
+        assert!(legal_t0.contains(&MinionsMove::Buy(Unit::GHOST)));
         assert!(
-            !legal_t0.contains(&MinionsMove::Buy(Unit::Skeleton)),
+            !legal_t0.contains(&MinionsMove::Buy(Unit::SKELETON)),
             "Skeleton costs 4, unaffordable with 3 gold"
         );
         assert!(
-            !legal_t0.contains(&MinionsMove::Buy(Unit::Serpent)),
+            !legal_t0.contains(&MinionsMove::Buy(Unit::SERPENT)),
             "Serpent costs 4, unaffordable with 3 gold"
         );
         assert!(
@@ -2034,7 +2310,7 @@ mod tests {
         );
 
         // Buying on Turn 0 spends gold, increments reinforcements, and stays in PHASE_ATTACK on Turn 0.
-        let t0_after_buy = play(&t0, &[MinionsMove::Buy(Unit::Zombie)]);
+        let t0_after_buy = play(&t0, &[MinionsMove::Buy(Unit::ZOMBIE)]);
         assert_eq!((t0_after_buy.turn, t0_after_buy.side, t0_after_buy.phase), (0, 0, PHASE_ATTACK));
         assert_eq!(t0_after_buy.money[0], 1);
         assert_eq!(t0_after_buy.reinforcements[0][z_slot], 2);
@@ -2043,16 +2319,16 @@ mod tests {
         let mut t0_syn_spawn = t0.clone();
         t0_syn_spawn.phase = PHASE_SPAWN;
         let legal_t0_syn = Minions::legal_moves(&t0_syn_spawn);
-        assert!(legal_t0_syn.contains(&MinionsMove::Buy(Unit::Zombie)));
+        assert!(legal_t0_syn.contains(&MinionsMove::Buy(Unit::ZOMBIE)));
         assert!(!legal_t0_syn.iter().any(|m| matches!(m, MinionsMove::Spawn { .. })));
 
         // Turn 1 PHASE_ATTACK: side 1 has START_MONEY_SECOND (3 gold).
         let t1_atk = after_opening();
         assert_eq!((t1_atk.turn, t1_atk.side, t1_atk.phase), (1, 1, PHASE_ATTACK));
         let legal_t1_atk = Minions::legal_moves(&t1_atk);
-        assert!(legal_t1_atk.contains(&MinionsMove::Buy(Unit::Zombie)));
-        assert!(legal_t1_atk.contains(&MinionsMove::Buy(Unit::Warg)));
-        assert!(!legal_t1_atk.contains(&MinionsMove::Buy(Unit::Skeleton)));
+        assert!(legal_t1_atk.contains(&MinionsMove::Buy(Unit::ZOMBIE)));
+        assert!(legal_t1_atk.contains(&MinionsMove::Buy(Unit::WARG)));
+        assert!(!legal_t1_atk.contains(&MinionsMove::Buy(Unit::SKELETON)));
         assert!(!legal_t1_atk.iter().any(|m| matches!(m, MinionsMove::Spawn { .. })));
 
         // Greedy solver still refrains from buying during PHASE_ATTACK.
@@ -2061,7 +2337,7 @@ mod tests {
         assert!(!matches!(greedy_move(&rich_atk).best_move, MinionsMove::Buy(_)));
 
         // Buying during Turn 1 PHASE_ATTACK stays in PHASE_ATTACK; EndPhase enters PHASE_SPAWN where both Buy & Spawn work.
-        let t1_atk_bought = play(&t1_atk, &[MinionsMove::Buy(Unit::Zombie)]);
+        let t1_atk_bought = play(&t1_atk, &[MinionsMove::Buy(Unit::ZOMBIE)]);
         assert_eq!(t1_atk_bought.phase, PHASE_ATTACK);
         assert_eq!(t1_atk_bought.money[1], 1);
         assert_eq!(t1_atk_bought.reinforcements[1][z_slot], 2);
@@ -2070,8 +2346,8 @@ mod tests {
         t1_sp.money[1] = 4;
         assert_eq!(t1_sp.phase, PHASE_SPAWN);
         let legal_t1_sp = Minions::legal_moves(&t1_sp);
-        assert!(legal_t1_sp.contains(&MinionsMove::Buy(Unit::Skeleton)));
-        assert!(legal_t1_sp.iter().any(|m| matches!(m, MinionsMove::Spawn { unit: Unit::Zombie, .. })));
+        assert!(legal_t1_sp.contains(&MinionsMove::Buy(Unit::SKELETON)));
+        assert!(legal_t1_sp.iter().any(|m| matches!(m, MinionsMove::Spawn { unit: Unit::ZOMBIE, .. })));
     }
 
     #[test]
@@ -2107,8 +2383,8 @@ mod tests {
         // Put an enemy zombie next to one of ours, then move ours and try to attack.
         let from = idx(0, 4);
         let target = idx(0, 6);
-        s.cells[from as usize] = encode_cell(0, Unit::Zombie);
-        s.cells[target as usize] = encode_cell(1, Unit::Zombie);
+        s.cells[from as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[target as usize] = encode_cell(1, Unit::ZOMBIE);
         let dest = idx(0, 5);
         assert!(s.move_targets(from).contains(&dest));
         let moved = Minions::apply(&s, &MinionsMove::Move { from, to: dest });
@@ -2117,7 +2393,7 @@ mod tests {
             "a lumbering zombie must not move and attack in the same turn"
         );
         // Without moving first, the attack is on.
-        s.cells[dest as usize] = encode_cell(0, Unit::Zombie);
+        s.cells[dest as usize] = encode_cell(0, Unit::ZOMBIE);
         assert!(s.attack_targets(dest).contains(&target));
     }
 
@@ -2130,11 +2406,11 @@ mod tests {
         let from = idx(3, 0);
         let corridor = idx(3, 1);
         let behind = idx(3, 2);
-        s.cells[from as usize] = encode_cell(0, Unit::Serpent); // speed 2, grounded
+        s.cells[from as usize] = encode_cell(0, Unit::SERPENT); // speed 2, grounded
         assert!(s.move_targets(from).contains(&behind));
 
         let mut blocked = s.clone();
-        blocked.cells[corridor as usize] = encode_cell(1, Unit::Zombie);
+        blocked.cells[corridor as usize] = encode_cell(1, Unit::ZOMBIE);
         assert!(
             !blocked.move_targets(from).contains(&behind),
             "an enemy blocks the path"
@@ -2145,7 +2421,7 @@ mod tests {
         );
 
         let mut friendly = s.clone();
-        friendly.cells[corridor as usize] = encode_cell(0, Unit::Zombie);
+        friendly.cells[corridor as usize] = encode_cell(0, Unit::ZOMBIE);
         assert!(
             friendly.move_targets(from).contains(&behind),
             "a friend does not block"
@@ -2162,18 +2438,18 @@ mod tests {
         // changes a legal move here — the rule is implemented against the day a
         // faster flier or water is added, and this pins the mechanic itself.
         let mut s = Minions::initial_state();
-        for u in [Unit::Skeleton, Unit::Ghost] {
+        for u in [Unit::SKELETON, Unit::GHOST] {
             assert_eq!(
-                u.stats().speed,
+                s.stats(u).speed,
                 1,
                 "{} is no longer speed 1",
-                u.stats().name
+                s.stats(u).name
             );
         }
         let from = idx(5, 2);
         let occupied = idx(5, 3);
-        s.cells[from as usize] = encode_cell(0, Unit::Ghost);
-        s.cells[occupied as usize] = encode_cell(1, Unit::Zombie);
+        s.cells[from as usize] = encode_cell(0, Unit::GHOST);
+        s.cells[occupied as usize] = encode_cell(1, Unit::ZOMBIE);
         let targets = s.move_targets(from);
         assert!(
             !targets.contains(&occupied),
@@ -2190,8 +2466,8 @@ mod tests {
         let ghost = idx(5, 5);
         let warg = idx(5, 6);
         s.side = 1;
-        s.cells[ghost as usize] = encode_cell(0, Unit::Ghost);
-        s.cells[warg as usize] = encode_cell(1, Unit::Warg); // 1 damage per hit
+        s.cells[ghost as usize] = encode_cell(0, Unit::GHOST);
+        s.cells[warg as usize] = encode_cell(1, Unit::WARG); // 1 damage per hit
 
         let s1 = Minions::apply(
             &s,
@@ -2218,8 +2494,8 @@ mod tests {
         let skeleton = idx(5, 5); // 5 damage
         let serpent = idx(5, 6); // defense 1, rebate 2
         s.side = 0;
-        s.cells[skeleton as usize] = encode_cell(0, Unit::Skeleton);
-        s.cells[serpent as usize] = encode_cell(1, Unit::Serpent);
+        s.cells[skeleton as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[serpent as usize] = encode_cell(1, Unit::SERPENT);
         let before = s.money[1];
 
         let s = Minions::apply(
@@ -2246,7 +2522,7 @@ mod tests {
 
         // Non-persistent target: back to its owner's reinforcements.
         let mut a = s.clone();
-        a.cells[victim as usize] = encode_cell(1, Unit::Warg);
+        a.cells[victim as usize] = encode_cell(1, Unit::WARG);
         let a = Minions::apply(
             &a,
             &MinionsMove::Attack {
@@ -2256,14 +2532,14 @@ mod tests {
         );
         assert_eq!(a.cells[victim as usize], 0);
         assert_eq!(
-            a.reinforcements[1][Unit::Warg.reinforcement_slot().unwrap()],
+            a.reinforcements[1][Unit::WARG.reinforcement_slot().unwrap()],
             1
         );
         assert_eq!(a.money[1], s.money[1], "an unsummon pays no rebate");
 
         // Persistent target: 1 damage, stays put.
         let mut b = s.clone();
-        b.cells[victim as usize] = encode_cell(1, Unit::Ghost); // persistent, defense 4
+        b.cells[victim as usize] = encode_cell(1, Unit::GHOST); // persistent, defense 4
         let b = Minions::apply(
             &b,
             &MinionsMove::Attack {
@@ -2271,7 +2547,7 @@ mod tests {
                 to: victim,
             },
         );
-        assert_eq!(b.piece_at(victim), Some((1, Unit::Ghost)));
+        assert_eq!(b.piece_at(victim), Some((1, Unit::GHOST)));
         assert_eq!(damage_of(b.pstate[victim as usize]), 1);
     }
 
@@ -2283,8 +2559,8 @@ mod tests {
         // Two skeletons (5 damage each) beat defense 7 in one turn.
         let a = NEIGHBORS[target as usize][0];
         let b = NEIGHBORS[target as usize][3];
-        s.cells[a as usize] = encode_cell(0, Unit::Skeleton);
-        s.cells[b as usize] = encode_cell(0, Unit::Skeleton);
+        s.cells[a as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[b as usize] = encode_cell(0, Unit::SKELETON);
 
         let s1 = Minions::apply(
             &s,
@@ -2322,9 +2598,9 @@ mod tests {
         let mut s = after_opening();
         s.side = 0; // first player is about to end its turn
         s.phase = PHASE_SPAWN;
-        for (n, &(x, y)) in map::GRAVEYARD_XY.iter().enumerate() {
+        for (n, &(x, y)) in GRAVEYARD_XY.iter().enumerate() {
             if n < GRAVEYARDS_TO_WIN as usize {
-                s.cells[idx(x, y) as usize] = encode_cell(1, Unit::Zombie);
+                s.cells[idx(x, y) as usize] = encode_cell(1, Unit::ZOMBIE);
             }
         }
         let s = Minions::apply(&s, &MinionsMove::EndPhase);
@@ -2337,11 +2613,11 @@ mod tests {
         s.money[1] = 10;
         let s = play(
             &s,
-            &[MinionsMove::EndPhase, MinionsMove::Buy(Unit::Skeleton)],
+            &[MinionsMove::EndPhase, MinionsMove::Buy(Unit::SKELETON)],
         );
         assert_eq!(s.money[1], 6);
         assert_eq!(
-            s.reinforcements[1][Unit::Skeleton.reinforcement_slot().unwrap()],
+            s.reinforcements[1][Unit::SKELETON.reinforcement_slot().unwrap()],
             1
         );
 
@@ -2352,11 +2628,11 @@ mod tests {
         let s = play(
             &s,
             &[MinionsMove::Spawn {
-                unit: Unit::Skeleton,
+                unit: Unit::SKELETON,
                 at,
             }],
         );
-        assert_eq!(s.piece_at(at), Some((1, Unit::Skeleton)));
+        assert_eq!(s.piece_at(at), Some((1, Unit::SKELETON)));
         assert_eq!(
             s.pstate[at as usize] & EXHAUSTED,
             EXHAUSTED,
@@ -2374,7 +2650,7 @@ mod tests {
         let mut s = Minions::initial_state();
         for i in 0..NUM_CELLS {
             if s.piece_at(i as u8)
-                .is_some_and(|(_, u)| u != Unit::Necromancer)
+                .is_some_and(|(_, u)| u != Unit::NECROMANCER)
             {
                 s.cells[i] = 0;
             }
@@ -2414,9 +2690,9 @@ mod tests {
         let mut s = bare();
         let r = empty_ring(&s, 3);
         let (a, b, c) = (r[0], r[1], r[2]);
-        s.cells[a as usize] = encode_cell(0, Unit::Zombie);
-        s.cells[b as usize] = encode_cell(0, Unit::Warg);
-        s.cells[c as usize] = encode_cell(0, Unit::Serpent);
+        s.cells[a as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[b as usize] = encode_cell(0, Unit::WARG);
+        s.cells[c as usize] = encode_cell(0, Unit::SERPENT);
         let legal = Minions::legal_moves(&s);
         let (lo, hi) = (a.min(b), a.max(b));
         let swap = MinionsMove::cycle(&[lo, hi]);
@@ -2430,9 +2706,9 @@ mod tests {
             "the ring's 3-cycle, listed once in each direction"
         );
         let t = Minions::apply(&s, &MinionsMove::cycle(&[a, b, c]));
-        assert_eq!(t.piece_at(b), Some((0, Unit::Zombie)));
-        assert_eq!(t.piece_at(c), Some((0, Unit::Warg)));
-        assert_eq!(t.piece_at(a), Some((0, Unit::Serpent)));
+        assert_eq!(t.piece_at(b), Some((0, Unit::ZOMBIE)));
+        assert_eq!(t.piece_at(c), Some((0, Unit::WARG)));
+        assert_eq!(t.piece_at(a), Some((0, Unit::SERPENT)));
         for x in [a, b, c] {
             assert!(!t.can_move_piece(x), "every member has moved");
         }
@@ -2449,7 +2725,7 @@ mod tests {
         u.pstate[a as usize] |= ATTACKED;
         assert!(!Minions::is_legal(&u, &m));
         let mut u = s.clone();
-        u.cells[c as usize] = encode_cell(1, Unit::Serpent);
+        u.cells[c as usize] = encode_cell(1, Unit::SERPENT);
         assert!(!Minions::is_legal(&u, &m));
         // The spawn phase has none.
         let mut u = s.clone();
@@ -2462,7 +2738,7 @@ mod tests {
         let mut s = bare();
         let r = empty_ring(&s, 4);
         for &c in &r {
-            s.cells[c as usize] = encode_cell(0, Unit::Ghost);
+            s.cells[c as usize] = encode_cell(0, Unit::GHOST);
         }
         let m = MinionsMove::cycle(&r);
         assert!(Minions::is_legal(&s, &m));
@@ -2470,7 +2746,7 @@ mod tests {
         let t = Minions::apply(&s, &m);
         assert!(r
             .iter()
-            .all(|&c| t.piece_at(c) == Some((0, Unit::Ghost)) && !t.can_move_piece(c)));
+            .all(|&c| t.piece_at(c) == Some((0, Unit::GHOST)) && !t.can_move_piece(c)));
     }
 
     /// Spawn chaining is illegal: a zombie spawned this turn opens no new
@@ -2479,7 +2755,7 @@ mod tests {
     fn spawned_units_do_not_chain_spawn() {
         let mut s = after_opening();
         s.phase = PHASE_SPAWN;
-        s.reinforcements[1][Unit::Zombie.reinforcement_slot().unwrap()] = 2;
+        s.reinforcements[1][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 2;
         let before = s.spawn_bb(1);
         // A spawn cell with an empty neighbour outside the current spawn zone.
         let (at, beyond) = s
@@ -2499,7 +2775,7 @@ mod tests {
         let s = play(
             &s,
             &[MinionsMove::Spawn {
-                unit: Unit::Zombie,
+                unit: Unit::ZOMBIE,
                 at,
             }],
         );
@@ -2511,7 +2787,7 @@ mod tests {
             !Minions::is_legal(
                 &s,
                 &MinionsMove::Spawn {
-                    unit: Unit::Zombie,
+                    unit: Unit::ZOMBIE,
                     at: beyond
                 }
             ),
@@ -2523,7 +2799,7 @@ mod tests {
     fn spawning_needs_a_spawner_and_an_empty_neighbour() {
         let mut s = after_opening();
         s.phase = PHASE_SPAWN;
-        s.reinforcements[1][Unit::Warg.reinforcement_slot().unwrap()] = 1;
+        s.reinforcements[1][Unit::WARG.reinforcement_slot().unwrap()] = 1;
         let cells = s.spawn_cells(1);
         assert!(!cells.is_empty());
         for &c in &cells {
@@ -2531,7 +2807,7 @@ mod tests {
             let touches_spawner = NEIGHBORS[c as usize].iter().any(|&n| {
                 n != NO_CELL
                     && s.piece_at(n)
-                        .is_some_and(|(sd, u)| sd == 1 && u.stats().spawn)
+                        .is_some_and(|(sd, u)| sd == 1 && s.stats(u).spawn)
             });
             assert!(touches_spawner);
         }
@@ -2566,10 +2842,10 @@ mod tests {
         s.money[0] = 20; // the opening bank is under a skeleton's price
         let before = net_worth(&s, 0);
 
-        let bought = Minions::apply(&s, &MinionsMove::Buy(Unit::Skeleton));
+        let bought = Minions::apply(&s, &MinionsMove::Buy(Unit::SKELETON));
         assert_eq!(
             bought.money[0],
-            s.money[0] - Unit::Skeleton.stats().cost,
+            s.money[0] - s.stats(Unit::SKELETON).cost,
             "buying must actually cost gold"
         );
         assert_eq!(
@@ -2585,7 +2861,7 @@ mod tests {
         let spawned = Minions::apply(
             &bought,
             &MinionsMove::Spawn {
-                unit: Unit::Skeleton,
+                unit: Unit::SKELETON,
                 at,
             },
         );
@@ -2614,7 +2890,7 @@ mod tests {
         let cell = (0..NUM_CELLS)
             .find(|&i| s.cells[i] == 0)
             .expect("an empty cell");
-        s.cells[cell] = encode_cell(0, Unit::Skeleton);
+        s.cells[cell] = encode_cell(0, Unit::SKELETON);
         s.prime_nw_hist();
         assert!(
             s.money[1] > s.money[0],
@@ -2626,7 +2902,7 @@ mod tests {
         let cell2 = (0..NUM_CELLS)
             .find(|&i| s.cells[i] == 0)
             .expect("another empty cell");
-        s.cells[cell2] = encode_cell(0, Unit::Zombie);
+        s.cells[cell2] = encode_cell(0, Unit::ZOMBIE);
         s.prime_nw_hist();
         assert_eq!(adjudicate(&s), 1);
     }
@@ -2640,13 +2916,13 @@ mod tests {
         let cell = (0..NUM_CELLS)
             .find(|&i| s.cells[i] == 0)
             .expect("an empty cell");
-        s.cells[cell] = encode_cell(0, Unit::Skeleton);
+        s.cells[cell] = encode_cell(0, Unit::SKELETON);
         let with_unit = net_worth(&s, 0);
 
         // Unsummon: board -> reinforcements.
         let mut unsummoned = s.clone();
         unsummoned.cells[cell] = 0;
-        let slot = BUYABLE.iter().position(|u| *u == Unit::Skeleton).unwrap();
+        let slot = BUYABLE.iter().position(|u| *u == Unit::SKELETON).unwrap();
         unsummoned.reinforcements[0][slot] += 1;
         assert_eq!(
             net_worth(&unsummoned, 0),
@@ -2659,7 +2935,7 @@ mod tests {
         killed.cells[cell] = 0;
         assert_eq!(
             net_worth(&killed, 0),
-            with_unit - Unit::Skeleton.stats().cost as u32,
+            with_unit - s.stats(Unit::SKELETON).cost as u32,
             "a kill must cost the unit's full value"
         );
     }
@@ -2782,9 +3058,9 @@ mod tests {
         let mvs = [
             MinionsMove::Move { from: 4, to: 14 },
             MinionsMove::Attack { from: 22, to: 23 },
-            MinionsMove::Buy(Unit::Ghost),
+            MinionsMove::Buy(Unit::GHOST),
             MinionsMove::Spawn {
-                unit: Unit::Zombie,
+                unit: Unit::ZOMBIE,
                 at: 77,
             },
             MinionsMove::EndPhase,
@@ -2838,7 +3114,7 @@ mod move_targets_bench {
         let Some((side, unit)) = st.piece_at(from) else {
             return Vec::new();
         };
-        let stats = unit.stats();
+        let stats = st.stats(unit);
         let flying = stats.flying;
         let mut steps = [u8::MAX; NUM_CELLS];
         steps[from as usize] = 0;
@@ -2910,7 +3186,7 @@ mod move_targets_bench {
         let mut seen = [false; NUM_CELLS];
         let mut out = Vec::new();
         for (i, &c) in s.cells.iter().enumerate() {
-            if c == 0 || cell_side(c) != side || !cell_unit(c).stats().spawn {
+            if c == 0 || cell_side(c) != side || !s.stats(cell_unit(c)).spawn {
                 continue;
             }
             if s.pstate[i] & EXHAUSTED != 0 {
@@ -3083,8 +3359,8 @@ mod rmap_state_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        Minions, MinionsMove, MinionsState, LEGACY_STATE_BYTES, MAX_TURNS, PHASE_SPAWN, PLY_OFFSET,
-        STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3, STATE_WORDS,
+        encode_cell, Minions, MinionsMove, MinionsState, LEGACY_STATE_BYTES, MAX_TURNS,
+        PHASE_SPAWN, PLY_OFFSET, STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3, STATE_WORDS,
     };
     use crate::bitboard::{bit, cells, has, Bb, FULL};
     use crate::map::{
@@ -3282,18 +3558,18 @@ mod rmap_state_tests {
         assert_eq!(dec_water, water_state);
 
         // Flying unit (Skeleton, Ghost) on water decodes cleanly.
-        for flyer in [Unit::Skeleton, Unit::Ghost] {
+        for flyer in [Unit::SKELETON, Unit::GHOST] {
             let mut flying_water = water_state.clone();
-            flying_water.cells[free as usize] = 1 + flyer as u8;
+            flying_water.cells[free as usize] = 1 + flyer.0;
             let enc = Minions::encode_state(&flying_water);
             let dec = Minions::decode_state(&enc).expect("flyer on water should decode");
             assert_eq!(dec, flying_water);
         }
 
         // Non-flying unit (Zombie, Serpent, Warg, Necromancer) on water is rejected.
-        for ground in [Unit::Necromancer, Unit::Zombie, Unit::Serpent, Unit::Warg] {
+        for ground in [Unit::NECROMANCER, Unit::ZOMBIE, Unit::SERPENT, Unit::WARG] {
             let mut bad_ground = water_state.clone();
-            bad_ground.cells[free as usize] = 1 + ground as u8;
+            bad_ground.cells[free as usize] = 1 + ground.0;
             let enc = Minions::encode_state(&bad_ground);
             let err = Minions::decode_state(&enc).unwrap_err();
             assert!(
@@ -3365,8 +3641,8 @@ mod rmap_state_tests {
             let g_list: Vec<u8> = cells(gy).collect();
             let g0 = g_list[0];
             let g1 = g_list[1];
-            s.cells[g0 as usize] = 1 + Unit::Zombie as u8;
-            s.cells[g1 as usize] = 1 + Unit::Zombie as u8 + 6;
+            s.cells[g0 as usize] = encode_cell(0, Unit::ZOMBIE);
+            s.cells[g1 as usize] = encode_cell(1, Unit::ZOMBIE);
             s.prime_nw_hist();
 
             let r = s.rotated();
@@ -3400,10 +3676,10 @@ mod water_tests {
     use crate::bitboard::{bit, has};
     use crate::map::{idx, NEIGHBORS, NO_CELL};
     use crate::solver::greedy_move;
-    use crate::units::{Unit, BUYABLE, NUM_UNITS};
+    use crate::units::{Unit, CLASSIC_BUYABLE, NUM_BUYABLE, NUM_UNITS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
-        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+        s.cells[c as usize] = 1 + u.0 + NUM_UNITS as u8 * side;
     }
 
     #[test]
@@ -3431,11 +3707,11 @@ mod water_tests {
             }
         }
         s.water = water;
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
 
         // 1. Ground units (Z, R, W) surrounded by water cannot move anywhere; flyers (K, G) can enter & traverse water.
-        for ground in [Unit::Zombie, Unit::Serpent, Unit::Warg] {
+        for ground in [Unit::ZOMBIE, Unit::SERPENT, Unit::WARG] {
             let mut st = s.clone();
             put(&mut st, c_land, 0, ground);
             assert!(
@@ -3444,7 +3720,7 @@ mod water_tests {
             );
             assert_eq!(st.move_reach_raw(c_land), bit(c_land));
         }
-        for flyer in [Unit::Skeleton, Unit::Ghost] {
+        for flyer in [Unit::SKELETON, Unit::GHOST] {
             let mut st = s.clone();
             put(&mut st, c_land, 0, flyer);
             let tgts = st.move_targets(c_land);
@@ -3454,7 +3730,7 @@ mod water_tests {
         // 2. Speed-3 Warg detours around a single water hex (cannot step onto or straight through it).
         let mut detour = s.clone();
         detour.water = bit(c_water);
-        put(&mut detour, c_land, 0, Unit::Warg);
+        put(&mut detour, c_land, 0, Unit::WARG);
         let warg_tgts = detour.move_targets(c_land);
         assert!(!warg_tgts.contains(&c_water));
         assert!(warg_tgts.contains(&c_beyond));
@@ -3462,8 +3738,8 @@ mod water_tests {
         // 3. Cyclic swap: ground CANNOT swap with flyer on water; two flyers CAN swap across water.
         let mut swap_bad = s.clone();
         swap_bad.water = bit(c_water);
-        put(&mut swap_bad, c_land, 0, Unit::Zombie);
-        put(&mut swap_bad, c_water, 0, Unit::Ghost);
+        put(&mut swap_bad, c_land, 0, Unit::ZOMBIE);
+        put(&mut swap_bad, c_water, 0, Unit::GHOST);
         assert!(!swap_bad.cycle_ok(&[c_land, c_water]));
         let mut cycs = Vec::new();
         swap_bad.push_short_cycles(&mut cycs);
@@ -3471,8 +3747,8 @@ mod water_tests {
 
         let mut swap_ok = s.clone();
         swap_ok.water = bit(c_water);
-        put(&mut swap_ok, c_land, 0, Unit::Skeleton);
-        put(&mut swap_ok, c_water, 0, Unit::Ghost);
+        put(&mut swap_ok, c_land, 0, Unit::SKELETON);
+        put(&mut swap_ok, c_water, 0, Unit::GHOST);
         assert!(swap_ok.cycle_ok(&[c_land, c_water]));
         let mut cycs_ok = Vec::new();
         swap_ok.push_short_cycles(&mut cycs_ok);
@@ -3481,8 +3757,8 @@ mod water_tests {
         // 4. Attacks completely ignore water: ground on land CAN attack enemy flyer on water, and vice versa.
         let mut atk = s.clone();
         atk.water = bit(c_water);
-        put(&mut atk, c_land, 0, Unit::Serpent);
-        put(&mut atk, c_water, 1, Unit::Skeleton);
+        put(&mut atk, c_land, 0, Unit::SERPENT);
+        put(&mut atk, c_water, 1, Unit::SKELETON);
         assert!(atk.attack_targets(c_land).contains(&c_water));
         assert!(Minions::is_legal(
             &atk,
@@ -3512,22 +3788,25 @@ mod water_tests {
             }
         }
         sp.water = sp_water;
-        sp.reinforcements[0] = [1; BUYABLE.len()];
+        sp.reinforcements[0] = [0; NUM_BUYABLE];
+        for u in CLASSIC_BUYABLE {
+            sp.reinforcements[0][u.reinforcement_slot().unwrap()] = 1;
+        }
         let legal = Minions::legal_moves(&sp);
-        for &u in &BUYABLE {
+        for &u in &CLASSIC_BUYABLE {
             let has_spawn = legal
                 .iter()
                 .any(|m| matches!(m, MinionsMove::Spawn { unit, at } if *unit == u && has(sp_water, *at)));
             assert_eq!(
                 has_spawn,
-                u.stats().flying,
+                sp.stats(u).flying,
                 "water spawn legality mismatch for {u:?}"
             );
         }
 
         // Greedy bot with $2 (only Zombie affordable) and water-only spawn hexes must NOT buy Zombie!
         let mut greedy_st = sp.clone();
-        greedy_st.reinforcements[0] = [0; BUYABLE.len()];
+        greedy_st.reinforcements[0] = [0; NUM_BUYABLE];
         greedy_st.money = [2, 0];
         let mv = greedy_move(&greedy_st).best_move;
         assert_eq!(
@@ -3554,7 +3833,8 @@ mod starting_bid_tests {
             let mut base = MinionsState::with_map(custom_gy, custom_water).with_turn_cap(turn_cap);
             // Non-zero pre-existing money must be replaced, never added.
             base.money = [4, 7];
-            base.reinforcements = [[2, 1, 0, 0, 0], [1, 0, 1, 0, 0]];
+            base.reinforcements[0][..5].copy_from_slice(&[2, 1, 0, 0, 0]);
+            base.reinforcements[1][..5].copy_from_slice(&[1, 0, 1, 0, 0]);
             base.prime_nw_hist();
             let base_nw_units_diff = net_worth(&base, 0) as i32
                 - base.money[0] as i32
@@ -3719,16 +3999,17 @@ mod mp_tests {
         let mut s = empty_state(2);
         let att = idx(2, 2);
         let def = idx(3, 2);
-        s.cells[NECRO_START[0] as usize] = encode_cell(0, Unit::Necromancer);
-        s.cells[att as usize] = encode_cell(0, Unit::Skeleton);
-        s.cells[def as usize] = encode_cell(1, Unit::Necromancer);
-        s.reinforcements = [[0, 2, 0, 0, 0], [0, 0, 1, 0, 0]];
+        s.cells[NECRO_START[0] as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[att as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[def as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.reinforcements[0][..5].copy_from_slice(&[0, 2, 0, 0, 0]);
+        s.reinforcements[1][..5].copy_from_slice(&[0, 0, 1, 0, 0]);
         let turn_before = s.turn;
         let money_before = s.money;
 
         // First Skeleton attack deals 5 damage (Necro has 7 defense), second Serpent (3) finishes it.
         let att2 = idx(3, 1);
-        s.cells[att2 as usize] = encode_cell(0, Unit::Serpent);
+        s.cells[att2 as usize] = encode_cell(0, Unit::SERPENT);
         let s1 = Minions::apply(&s, &MinionsMove::Attack { from: att, to: def });
         assert_eq!(s1.scores, [0, 0]);
         assert_eq!(s1.winner, 0);
@@ -3745,11 +4026,11 @@ mod mp_tests {
         assert_eq!(s2.reinforcements, [START_REINFORCEMENTS; 2]);
         assert_eq!(
             s2.piece_at(NECRO_START[0]),
-            Some((0, Unit::Necromancer))
+            Some((0, Unit::NECROMANCER))
         );
         assert_eq!(
             s2.piece_at(NECRO_START[1]),
-            Some((1, Unit::Necromancer))
+            Some((1, Unit::NECROMANCER))
         );
         // Resign is blocked during Phase B!
         assert!(!Minions::is_legal(&s2, &MinionsMove::Resign));
@@ -3768,7 +4049,7 @@ mod mp_tests {
         let fin = Minions::apply(&mp_end, &MinionsMove::Attack { from: att2, to: def });
         assert_eq!(fin.winner, 1);
         assert_eq!(fin.scores, [2, 0]);
-        assert_eq!(fin.piece_at(att), Some((0, Unit::Skeleton)));
+        assert_eq!(fin.piece_at(att), Some((0, Unit::SKELETON)));
         assert_eq!(fin.piece_at(def), None);
     }
 
@@ -3777,12 +4058,12 @@ mod mp_tests {
         let mut s = empty_state(2);
         s.side = 0;
         s.phase = PHASE_SPAWN;
-        s.cells[NECRO_START[0] as usize] = encode_cell(0, Unit::Necromancer);
-        s.cells[NECRO_START[1] as usize] = encode_cell(1, Unit::Necromancer);
+        s.cells[NECRO_START[0] as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[NECRO_START[1] as usize] = encode_cell(1, Unit::NECROMANCER);
         // Place side 1 units on GRAVEYARDS_TO_WIN graveyards.
         let gys: Vec<u8> = cells(s.graveyards).take(GRAVEYARDS_TO_WIN as usize).collect();
         for &g in &gys {
-            s.cells[g as usize] = encode_cell(1, Unit::Zombie);
+            s.cells[g as usize] = encode_cell(1, Unit::ZOMBIE);
         }
         let m0 = s.money[0];
         let turn0 = s.turn;
@@ -3809,7 +4090,7 @@ mod mp_tests {
         let fin = Minions::apply(&s_match, &MinionsMove::EndPhase);
         assert_eq!(fin.winner, 2);
         assert_eq!(fin.scores, [0, 2]);
-        assert_eq!(fin.piece_at(gys[0]), Some((1, Unit::Zombie)));
+        assert_eq!(fin.piece_at(gys[0]), Some((1, Unit::ZOMBIE)));
     }
 
     #[test]
@@ -3823,11 +4104,11 @@ mod mp_tests {
 
         // Resign must NOT appear in legal_moves(), but IS legal via is_legal().
         let mut s = empty_state(2);
-        s.cells[NECRO_START[0] as usize] = encode_cell(0, Unit::Necromancer);
-        s.cells[NECRO_START[1] as usize] = encode_cell(1, Unit::Necromancer);
+        s.cells[NECRO_START[0] as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[NECRO_START[1] as usize] = encode_cell(1, Unit::NECROMANCER);
         let gys: Vec<u8> = cells(s.graveyards).take(2).collect();
-        s.cells[gys[0] as usize] = encode_cell(0, Unit::Zombie);
-        s.cells[gys[1] as usize] = encode_cell(0, Unit::Zombie);
+        s.cells[gys[0] as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[gys[1] as usize] = encode_cell(0, Unit::ZOMBIE);
 
         assert!(!Minions::legal_moves(&s).contains(&MinionsMove::Resign));
         assert!(Minions::is_legal(&s, &MinionsMove::Resign));
@@ -3861,7 +4142,7 @@ mod mp_tests {
         assert_eq!(fin.winner, 2);
         assert_eq!(Minions::outcome(&fin), Outcome::SecondWins);
         assert_eq!(fin.scores, [0, 2]);
-        assert_eq!(fin.piece_at(gys[0]), Some((0, Unit::Zombie)));
+        assert_eq!(fin.piece_at(gys[0]), Some((0, Unit::ZOMBIE)));
         assert!(!Minions::is_legal(&fin, &MinionsMove::Resign));
     }
 
@@ -4011,7 +4292,7 @@ mod exile_tests {
     use crate::units::{Unit, NUM_UNITS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
-        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+        s.cells[c as usize] = 1 + u.0 + NUM_UNITS as u8 * side;
     }
 
     #[test]
@@ -4031,11 +4312,11 @@ mod exile_tests {
         let c_n1 = idx((N - 1) as u8, (N - 1) as u8);
         let c_z1 = idx((N - 2) as u8, (N - 1) as u8);
 
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_z0, 0, Unit::Zombie);
-        put(&mut s, c_k0, 0, Unit::Skeleton);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_z1, 1, Unit::Zombie);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_z0, 0, Unit::ZOMBIE);
+        put(&mut s, c_k0, 0, Unit::SKELETON);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_z1, 1, Unit::ZOMBIE);
 
         // Wire tag 7 encode/decode, rotated(), and Display.
         let mv = MinionsMove::Exile { at: c_k0 };
@@ -4112,7 +4393,7 @@ mod exile_tests {
 
         let base = a.spawn_phase_key();
         let mut diff_cells = a.clone();
-        diff_cells.cells[idx(2, 2) as usize] = encode_cell(0, Unit::Zombie);
+        diff_cells.cells[idx(2, 2) as usize] = encode_cell(0, Unit::ZOMBIE);
         assert_ne!(diff_cells.spawn_phase_key(), base);
 
         let mut diff_money = a.clone();
@@ -4134,5 +4415,201 @@ mod exile_tests {
         let mut diff_flags = a.clone();
         diff_flags.post_reset_same_turn = true;
         assert_ne!(diff_flags.spawn_phase_key(), base);
+    }
+}
+
+#[cfg(test)]
+mod arb_roster_tests {
+    use playground_core::Game;
+
+    use super::{
+        damage_of, encode_cell, with_damage, Minions, MinionsMove, MinionsState, ATTACKED,
+        EXHAUSTED, MOVED, PHASE_ATTACK, PHASE_SPAWN, STATE_BYTES, STATE_BYTES_V5,
+    };
+    use crate::map::{idx, NECRO_START, NUM_CELLS};
+    use crate::units::{
+        asym4_kw_vs_rg_roster, Unit, UnitDef, UnitTable, CLASSIC_AVAIL, CLASSIC_SKELETON,
+        CLASSIC_UNIT_TABLE, CLASSIC_WARG, LEGACY_NUM_BUYABLE, MAX_ROSTER_SLOTS, NUM_BUYABLE,
+    };
+
+    #[test]
+    fn five_bit_damage_accumulates_up_to_31_and_preserves_flags() {
+        let mut p = MOVED | ATTACKED | EXHAUSTED;
+        for d in 0..=31u8 {
+            p = with_damage(p, d);
+            assert_eq!(damage_of(p), d);
+            assert_eq!(p & (MOVED | ATTACKED | EXHAUSTED), MOVED | ATTACKED | EXHAUSTED);
+        }
+
+        // Unit with defense 20 takes 19 damage and survives; 20th damage kills it.
+        let tank = UnitDef::new(9, 4, 2, 20, 1, 1, false, false, false, false);
+        let hitter = UnitDef::new(7, 3, 10, 4, 1, 1, false, false, false, false);
+        let mut slots = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+        slots[0] = tank;
+        slots[1] = hitter;
+        let roster = UnitTable::intern(&slots);
+        let avail = [roster.all_buyable_mask(); 2];
+
+        let mut s = MinionsState::with_bid(0).with_roster(roster, avail);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(6, 6);
+        let c_tank = idx(3, 3);
+        let c_h1 = idx(3, 2);
+        let c_h2 = idx(2, 3);
+        s.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[c_tank as usize] = encode_cell(1, Unit::slot(0));
+        s.cells[c_h1 as usize] = encode_cell(0, Unit::slot(1));
+        s.cells[c_h2 as usize] = encode_cell(0, Unit::slot(1));
+        s.pstate[c_tank as usize] = with_damage(0, 9);
+
+        let s1 = Minions::apply(&s, &MinionsMove::Attack { from: c_h1, to: c_tank });
+        assert_eq!(s1.piece_at(c_tank), Some((1, Unit::slot(0))));
+        assert_eq!(damage_of(s1.pstate[c_tank as usize]), 19);
+
+        let s2 = Minions::apply(&s1, &MinionsMove::Attack { from: c_h2, to: c_tank });
+        assert_eq!(s2.cells[c_tank as usize], 0, "20+ total damage must kill def-20 tank");
+    }
+
+    #[test]
+    fn avail_gates_buy_only_not_existing_reinforcement_spawn() {
+        let (roster, avail) = asym4_kw_vs_rg_roster();
+        let mut s = MinionsState::with_bid(0).with_roster(roster, avail);
+        s.turn = 2;
+        s.spawn_locked = false;
+        s.side = 0;
+        s.phase = PHASE_SPAWN;
+        s.money = [20, 20];
+        // Side 0 can buy Z, K, W (NOT R or G), but already holds a Serpent reinforcement in hand.
+        s.reinforcements[0][Unit::SERPENT.reinforcement_slot().unwrap()] = 1;
+
+        assert!(s.can_buy(0, Unit::ZOMBIE));
+        assert!(s.can_buy(0, Unit::SKELETON));
+        assert!(s.can_buy(0, Unit::WARG));
+        assert!(!s.can_buy(0, Unit::SERPENT));
+        assert!(!s.can_buy(0, Unit::GHOST));
+
+        let legal = Minions::legal_moves(&s);
+        assert!(legal.contains(&MinionsMove::Buy(Unit::SKELETON)));
+        assert!(legal.contains(&MinionsMove::Buy(Unit::WARG)));
+        assert!(!legal.contains(&MinionsMove::Buy(Unit::SERPENT)));
+        assert!(!legal.contains(&MinionsMove::Buy(Unit::GHOST)));
+        assert!(
+            legal
+                .iter()
+                .any(|m| matches!(m, MinionsMove::Spawn { unit, .. } if *unit == Unit::SERPENT)),
+            "existing reinforcement must remain spawnable even when !can_buy"
+        );
+
+        // rotated() swaps avail and preserves roster.
+        let r = s.rotated();
+        assert_eq!(r.avail, [avail[1], avail[0]]);
+        assert_eq!(r.roster, s.roster);
+        assert_eq!(r.rotated(), s);
+
+        // reset_board preserves roster and avail.
+        let mut mp = s.clone().with_points_to_win(2);
+        mp.reset_board(1, false);
+        assert_eq!(mp.roster, s.roster);
+        assert_eq!(mp.avail, s.avail);
+    }
+
+    #[test]
+    fn v4_canonical_classic_and_v5_custom_roster_wire_roundtrip_and_keys() {
+        // Canonical classic emits exact STATE_BYTES v4 (273B at board10, 171B at 7x7).
+        let classic = MinionsState::with_bid(3);
+        assert!(classic.is_canonical_classic());
+        let enc_v4 = Minions::encode_state(&classic);
+        assert_eq!(enc_v4.len(), STATE_BYTES);
+        let dec_v4 = Minions::decode_state(&enc_v4).expect("decode v4");
+        assert_eq!(dec_v4, classic);
+        assert_eq!(dec_v4.avail, [CLASSIC_AVAIL, CLASSIC_AVAIL]);
+
+        // encode_state_v5 emits exact STATE_BYTES_V5 even for canonical classic, and decodes back equal.
+        let enc_classic_v5 = classic.encode_state_v5();
+        assert_eq!(enc_classic_v5.len(), STATE_BYTES_V5);
+        #[cfg(feature = "board10")]
+        assert_eq!(STATE_BYTES_V5, 513);
+        #[cfg(not(feature = "board10"))]
+        assert_eq!(STATE_BYTES_V5, 411);
+        let dec_classic_v5 = Minions::decode_state(&enc_classic_v5).expect("decode classic v5");
+        assert_eq!(dec_classic_v5, classic);
+
+        // Non-classic roster in high slots (slot 15 & slot 23) + asymmetric avail + high-slot board & reinf.
+        let mut slots = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+        slots[15] = UnitDef::new_unsummon(7, 2, 5, 2, 3, false, true, false, true);
+        slots[23] = UnitDef::new(5, 2, 4, 12, 2, 2, false, false, true, false);
+        let roster = UnitTable::intern(&slots);
+        let avail = [
+            (1u32 << Unit::ZOMBIE.0) | (1u32 << Unit::slot(15).0),
+            (1u32 << Unit::ZOMBIE.0) | (1u32 << Unit::slot(23).0),
+        ];
+
+        let mut custom = MinionsState::with_bid(-2).with_roster(roster, avail);
+        custom.turn = 5;
+        custom.spawn_locked = false;
+        custom.cells[idx(2, 2) as usize] = encode_cell(0, Unit::slot(15));
+        custom.cells[idx(4, 4) as usize] = encode_cell(1, Unit::slot(23));
+        custom.pstate[idx(4, 4) as usize] = with_damage(MOVED, 11);
+        custom.reinforcements[0][Unit::slot(15).reinforcement_slot().unwrap()] = 2;
+        custom.reinforcements[1][Unit::slot(23).reinforcement_slot().unwrap()] = 3;
+
+        assert!(!custom.is_canonical_classic());
+        let enc_v5 = Minions::encode_state(&custom);
+        assert_eq!(enc_v5.len(), STATE_BYTES_V5);
+        let dec_v5 = Minions::decode_state(&enc_v5).expect("decode custom v5");
+        assert_eq!(dec_v5, custom);
+        assert_eq!(dec_v5.piece_at(idx(2, 2)), Some((0, Unit::slot(15))));
+        assert_eq!(dec_v5.piece_at(idx(4, 4)), Some((1, Unit::slot(23))));
+        assert_eq!(damage_of(dec_v5.pstate[idx(4, 4) as usize]), 11);
+
+        // Keys & same_position distinguish avail and roster changes.
+        let mut diff_avail = custom.clone();
+        diff_avail.avail[0] |= 1u32 << Unit::slot(23).0;
+        assert_ne!(custom.key(), diff_avail.key());
+        assert_ne!(custom.pos_key(), diff_avail.pos_key());
+        assert_ne!(custom.spawn_phase_key(), diff_avail.spawn_phase_key());
+        assert!(!custom.same_position(&diff_avail));
+
+        // Canonical-classic table with asymmetric avail must emit v5 (NOT v4) and round-trip.
+        let (_, asym_avail) = asym4_kw_vs_rg_roster();
+        let asym = MinionsState::with_bid(0).with_roster(&CLASSIC_UNIT_TABLE, asym_avail);
+        assert!(!asym.is_canonical_classic());
+        let enc_asym = Minions::encode_state(&asym);
+        assert_eq!(enc_asym.len(), STATE_BYTES_V5);
+        assert_eq!(Minions::decode_state(&enc_asym).unwrap(), asym);
+
+        // Validation: v5 rejects invalid avail bit (pointing to unoccupied slot) and occupied cell on unoccupied slot.
+        let mut bad_avail = enc_v5.clone();
+        let avail_off = STATE_BYTES + 2 * (NUM_BUYABLE - LEGACY_NUM_BUYABLE);
+        let bad_mask = custom.avail[0] | (1u32 << Unit::slot(0).0);
+        bad_avail[avail_off..avail_off + 4].copy_from_slice(&bad_mask.to_le_bytes());
+        assert!(Minions::decode_state(&bad_avail).is_err());
+
+        let mut bad_cell = enc_v5;
+        bad_cell[idx(3, 3) as usize] = encode_cell(0, Unit::slot(0));
+        assert!(Minions::decode_state(&bad_cell).is_err());
+
+        // Different roster with same board cells (only Necromancers) still has distinct keys.
+        let mut slots2 = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+        slots2[0] = CLASSIC_SKELETON;
+        slots2[1] = CLASSIC_WARG;
+        let r2 = UnitTable::intern(&slots2);
+        let mut s_a = MinionsState::with_bid(0);
+        s_a.cells.fill(0);
+        s_a.cells[NECRO_START[0] as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_a.cells[NECRO_START[1] as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut s_b = s_a.clone().with_roster(r2, [r2.all_buyable_mask(); 2]);
+        s_b.cells = s_a.cells;
+        assert_eq!(s_a.cells.len(), NUM_CELLS);
+        assert_ne!(s_a.key(), s_b.key());
+        assert_ne!(s_a.pos_key(), s_b.pos_key());
+        assert!(!s_a.same_position(&s_b));
     }
 }

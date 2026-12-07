@@ -186,7 +186,7 @@ pub(super) fn plan_realize_scaled_exile(
         }
         let (_, u) = base.piece_at(f).expect("friend");
         if base.can_move_piece(f) {
-            let st = u.stats();
+            let st = base.stats(u);
             let pass = if st.flying { FULL } else { FULL & !base.water };
             reach_area |= reachable(bit(f), st.speed, pass);
         }
@@ -222,7 +222,7 @@ pub(super) fn plan_realize_scaled_exile(
     // Branch B: kill the enemy necromancer (the game ends; other declared
     // fates are moot), unless it is declared to stay.
     let necro = enemies.iter().copied().find(|&e| {
-        base.piece_at(e).is_some_and(|(_, u)| u.stats().necromancer)
+        base.piece_at(e).is_some_and(|(_, u)| base.stats(u).necromancer)
             && !(has(fated, e) && spec.targets[e as usize] == TARGET_STAY)
     });
     if let Some(n) = necro {
@@ -289,11 +289,11 @@ fn kill_sets(
     let atk_all = attackers_exile(base, spec, decided, 0, open, b.allow_exile);
     let unsummoner = atk_all
         .iter()
-        .any(|&(_, u, _)| matches!(u.stats().attack, Attack::Unsummon));
+        .any(|&(_, u, _)| matches!(base.stats(u).attack, Attack::Unsummon));
     let mut filt_extras = CellList::new();
     for &e in extras {
         if atk_all.iter().any(|&(_, u, ends)| {
-            ends & reachable(bit(e), u.stats().range, FULL) & !bit(e) != 0
+            ends & reachable(bit(e), base.stats(u).range, FULL) & !bit(e) != 0
         }) {
             filt_extras.push(e);
         }
@@ -314,7 +314,7 @@ fn kill_sets(
             for (j, &i) in idx.iter().enumerate() {
                 let e = filt_extras[i];
                 let (_, u) = base.piece_at(e).expect("enemy");
-                let uns = !u.stats().persistent && unsummoner;
+                let uns = !base.stats(u).persistent && unsummoner;
                 can_unsummon[j] = uns;
                 if uns {
                     combos = combos.saturating_mul(2);
@@ -393,7 +393,7 @@ fn placements(
     if b.allow_exile {
         for (ai, &(f, u, _)) in atk.iter().enumerate() {
             if ai < 128
-                && !u.stats().necromancer
+                && !base.stats(u).necromancer
                 && (!decided.contains(&f) || spec.moves[f as usize] == MOVE_EXILE)
             {
                 can_exile |= 1u128 << ai;
@@ -466,7 +466,7 @@ fn placements(
         .iter()
         .map(|t| {
             atk.iter()
-                .map(|&(_, u, _)| reachable(bit(t.cell), u.stats().range, FULL) & !bit(t.cell))
+                .map(|&(_, u, _)| reachable(bit(t.cell), base.stats(u).range, FULL) & !bit(t.cell))
                 .collect()
         })
         .collect();
@@ -526,7 +526,7 @@ fn lethal_capacity(
     atk: &[(u8, Unit, Bb)],
     can_exile: u128,
 ) -> bool {
-    let _ = (base, spec);
+    let _ = spec;
     for t in targets {
         let mut ring_ends: Bb = 0;
         let mut dmg = [0u32; NUM_CELLS];
@@ -534,7 +534,7 @@ fn lethal_capacity(
         let mut exile_sum = 0u32;
         for &(ai, d) in &t.reach {
             let (_, u, ends) = atk[ai];
-            let ring = reachable(bit(t.cell), u.stats().range, FULL) & !bit(t.cell);
+            let ring = reachable(bit(t.cell), base.stats(u).range, FULL) & !bit(t.cell);
             if ends & ring == 0 {
                 continue;
             }
@@ -812,7 +812,7 @@ fn complete(
         }
         let has_displaced_non_ex = displaced2.iter().any(|&f| {
             base.piece_at(f)
-                .is_some_and(|(_, u)| u.stats().necromancer || !b.allow_exile)
+                .is_some_and(|(_, u)| base.stats(u).necromancer || !b.allow_exile)
         });
         if has_displaced_non_ex {
             b.incomplete = true;
@@ -854,7 +854,7 @@ fn relocate(
     b.nodes -= 1;
     let f = displaced[pos];
     let (_, u) = base.piece_at(f).expect("friend");
-    let st = u.stats();
+    let st = base.stats(u);
     if base.can_move_piece(f) {
         let pass = if st.flying {
             FULL
@@ -1086,7 +1086,7 @@ pub(super) fn explain_miss(
     let mut can_exile: u128 = 0;
     for (ai, &(f, u, _)) in atk.iter().enumerate() {
         if ai < 128
-            && !u.stats().necromancer
+            && !base.stats(u).necromancer
             && (!decided_list.contains(&f) || sp.moves[f as usize] == MOVE_EXILE)
         {
             can_exile |= 1u128 << ai;

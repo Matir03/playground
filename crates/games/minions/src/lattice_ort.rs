@@ -8202,7 +8202,7 @@ mod exile_tests {
     use crate::units::{Unit, NUM_UNITS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
-        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+        s.cells[c as usize] = 1 + u.0 + NUM_UNITS as u8 * side;
     }
 
     fn tmp_dir(tag: &str) -> PathBuf {
@@ -8321,9 +8321,9 @@ mod exile_tests {
         let c_n0 = idx(0, 0);
         let c_z0 = idx(1, 0);
         let c_n1 = idx((N - 1) as u8, (N - 1) as u8);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_z0, 0, Unit::Zombie);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_z0, 0, Unit::ZOMBIE);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
 
         let root = StepState::begin(&s, 7);
         let mut node = root.clone();

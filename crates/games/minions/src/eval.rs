@@ -43,7 +43,7 @@ pub(crate) fn classify_ending(state: &MinionsState) -> EndingKind {
         !(0..NUM_CELLS as u8).any(|c| {
             state
                 .piece_at(c)
-                .is_some_and(|(s2, u)| s2 == sd && matches!(u, Unit::Necromancer))
+                .is_some_and(|(s2, u)| s2 == sd && u == Unit::NECROMANCER)
         })
     });
     if missing_necro {
@@ -1169,7 +1169,7 @@ mod tests {
         s_gy.turn = 30;
         s_gy.winner = 1;
         for c in cells(s_gy.graveyards).take(GRAVEYARDS_TO_WIN as usize) {
-            s_gy.cells[c as usize] = 1 + Unit::Zombie as u8;
+            s_gy.cells[c as usize] = 1 + Unit::ZOMBIE.0;
         }
         assert_eq!(classify_ending(&s_gy), EndingKind::Graveyards);
 
@@ -1178,7 +1178,7 @@ mod tests {
         s_necro.turn = 40;
         s_necro.winner = 1;
         for c in s_necro.cells.iter_mut() {
-            if *c == 1 + Unit::Necromancer as u8 + NUM_UNITS as u8 {
+            if *c == 1 + Unit::NECROMANCER.0 + NUM_UNITS as u8 {
                 *c = 0;
             }
         }

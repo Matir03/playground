@@ -327,7 +327,7 @@ impl TurnTrace {
         for c in 0..NUM_CELLS {
             if let Some((s, unit)) = state.piece_at(c as u8) {
                 owner[c] = s + 1;
-                if matches!(unit, crate::units::Unit::Necromancer) {
+                if unit.0 == 0 {
                     necro_alive[s as usize] = true;
                 }
             }

@@ -1,20 +1,49 @@
-//! The six unit types of the simplified game.
+//! Variable 24-slot unit definitions, interned rosters, adopted named catalog,
+//! and faithful port of `minions-python`'s random unit generator.
 //!
-//! Stats are copied verbatim from the reference implementation
-//! (`minions/core/src/main/scala/Units.scala`, mirrored in
-//! `spooky/src/core/units.rs`): the basic necromancer, the always-acquired
-//! `zombie`, and the first four techline cards — `skeleton`, `serpent`, `warg`,
-//! `ghost`. Everything past `ghost` is out of scope, and so is the techline
-//! itself: all five buyable units are unlocked from move one.
-//!
-//! Two deliberate changes from the reference: the warg costs 3 and rebates 1,
-//! not 4 and 2 (2026-09-13), and the ghost rebates nothing, not 1
-//! (2026-10-08).
-//!
-//! Two stats from the full game are omitted because no unit here uses them:
-//! `num_attacks` (every unit below attacks once) and `blink`. `Deathtouch`
-//! likewise never appears — the only non-damage attack in the roster is the
-//! necromancer's `Unsummon`.
+//! Layout (`NUM_UNITS = 26`, `NUM_BUYABLE = 25`):
+//! - `Unit(0)` (`Unit::NECROMANCER`): fixed necromancer (`def = 7`, `*`, `s1 r1`, `pers`, `spawn`)
+//! - `Unit(1)` (`Unit::ZOMBIE`): fixed zombie (`2/0`, `1/1`, `s1 r1`, `lumb`, `spawn`), always buyable
+//! - `Unit(2..26)` (`Unit::slot(0..24)`): 24 variable roster slots
+
+use std::collections::HashMap;
+use std::f64::consts::PI;
+use std::ptr::eq as ptr_eq;
+use std::sync::{Mutex, OnceLock};
+
+use rand::Rng;
+
+/// Maximum number of variable roster slots beyond fixed Necromancer and Zombie.
+pub const MAX_ROSTER_SLOTS: usize = 24;
+
+/// Total unit indices: `0 = Necromancer`, `1 = Zombie`, `2..26 = slots 0..23`.
+pub const NUM_UNITS: usize = 2 + MAX_ROSTER_SLOTS;
+
+/// Buyable unit indices: `0 = Zombie`, `1..25 = slots 0..23`.
+pub const NUM_BUYABLE: usize = 1 + MAX_ROSTER_SLOTS;
+
+/// Legacy classic unit count (`Necro`, `Zombie`, `Skeleton`, `Serpent`, `Warg`, `Ghost`).
+pub const LEGACY_NUM_UNITS: usize = 6;
+
+/// Legacy classic buyable unit count (`Zombie`, `Skeleton`, `Serpent`, `Warg`, `Ghost`).
+pub const LEGACY_NUM_BUYABLE: usize = 5;
+
+/// Dimensionality of a unit's neural stat vector (`UnitDef::to_stat_vec`).
+pub const D_UNIT: usize = 13;
+
+/// Availability bitmask for canonical classic-4 (`Zombie` + slots `0..4`, bits `1..=5`).
+pub const CLASSIC_AVAIL: u32 = 0b0011_1110;
+
+// ── UnitDef flag bits (exact parity with `MLRS` binary format) ────────────────
+
+pub const FLAG_NECRO: u8 = 1 << 0;
+pub const FLAG_LUMBERING: u8 = 1 << 1;
+pub const FLAG_FLYING: u8 = 1 << 2;
+pub const FLAG_PERSISTENT: u8 = 1 << 3;
+pub const FLAG_SPAWN: u8 = 1 << 4;
+pub const FLAG_UNSUMMON: u8 = 1 << 5;
+pub const FLAG_OCCUPIED: u8 = 1 << 6;
+const FLAG_VALID_MASK: u8 = 0x7F;
 
 /// What an attack does when it lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,12 +70,11 @@ pub struct UnitStats {
     pub cost: u16,
     /// Refunded to the *owner* when the unit dies (not when it is unsummoned).
     pub rebate: u16,
-    /// Losing this unit loses the board, and the board is the whole game here.
+    /// Losing this unit loses the board.
     pub necromancer: bool,
     /// Cannot move and attack in the same turn.
     pub lumbering: bool,
-    /// Moves through enemy units (there is no water on this map, so that is all
-    /// flying does).
+    /// Moves through enemy units and over water.
     pub flying: bool,
     /// Immune to `Unsummon`; takes 1 damage from it instead.
     pub persistent: bool,
@@ -54,147 +82,1384 @@ pub struct UnitStats {
     pub spawn: bool,
 }
 
+/// Unit index within a roster table (`0 = Necromancer`, `1 = Zombie`, `2..26 = slots 0..23`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum Unit {
-    Necromancer = 0,
-    Zombie = 1,
-    Skeleton = 2,
-    Serpent = 3,
-    Warg = 4,
-    Ghost = 5,
-}
-
-pub const NUM_UNITS: usize = 6;
-
-/// The units a player may buy — everything except the necromancer, which is
-/// never purchasable and never leaves the board except by dying.
-pub const BUYABLE: [Unit; 5] = [
-    Unit::Zombie,
-    Unit::Skeleton,
-    Unit::Serpent,
-    Unit::Warg,
-    Unit::Ghost,
-];
-
-pub const UNIT_STATS: [UnitStats; NUM_UNITS] = [
-    UnitStats {
-        name: "necromancer",
-        ch: 'N',
-        attack: Attack::Unsummon,
-        defense: 7,
-        speed: 1,
-        range: 1,
-        cost: 0,
-        rebate: 0,
-        necromancer: true,
-        lumbering: false,
-        flying: false,
-        persistent: true,
-        spawn: true,
-    },
-    UnitStats {
-        name: "zombie",
-        ch: 'Z',
-        attack: Attack::Damage(1),
-        defense: 1,
-        speed: 1,
-        range: 1,
-        cost: 2,
-        rebate: 0,
-        necromancer: false,
-        lumbering: true,
-        flying: false,
-        persistent: false,
-        spawn: true,
-    },
-    UnitStats {
-        name: "skeleton",
-        ch: 'K',
-        attack: Attack::Damage(5),
-        defense: 2,
-        speed: 1,
-        range: 1,
-        cost: 4,
-        rebate: 2,
-        necromancer: false,
-        lumbering: false,
-        flying: true,
-        persistent: true,
-        spawn: false,
-    },
-    UnitStats {
-        name: "serpent",
-        ch: 'R',
-        attack: Attack::Damage(3),
-        defense: 1,
-        speed: 2,
-        range: 1,
-        cost: 4,
-        rebate: 2,
-        necromancer: false,
-        lumbering: false,
-        flying: false,
-        persistent: false,
-        spawn: false,
-    },
-    UnitStats {
-        name: "warg",
-        ch: 'W',
-        attack: Attack::Damage(1),
-        defense: 1,
-        speed: 3,
-        range: 1,
-        cost: 3,
-        rebate: 1,
-        necromancer: false,
-        lumbering: false,
-        flying: false,
-        persistent: false,
-        spawn: false,
-    },
-    UnitStats {
-        name: "ghost",
-        ch: 'G',
-        attack: Attack::Damage(1),
-        defense: 4,
-        speed: 1,
-        range: 1,
-        cost: 3,
-        rebate: 0,
-        necromancer: false,
-        lumbering: false,
-        flying: true,
-        persistent: true,
-        spawn: false,
-    },
-];
+#[repr(transparent)]
+pub struct Unit(pub u8);
 
 impl Unit {
+    pub const NECROMANCER: Unit = Unit(0);
+    pub const ZOMBIE: Unit = Unit(1);
+    /// Canonical classic-4 slot aliases (for tests & classic-4 constants).
+    pub const SKELETON: Unit = Unit(2);
+    pub const SERPENT: Unit = Unit(3);
+    pub const WARG: Unit = Unit(4);
+    pub const GHOST: Unit = Unit(5);
+
     #[inline]
-    pub fn stats(self) -> &'static UnitStats {
-        &UNIT_STATS[self as usize]
+    pub const fn slot(s: u8) -> Unit {
+        debug_assert!((s as usize) < MAX_ROSTER_SLOTS);
+        Unit(2 + s)
     }
 
     #[inline]
-    pub fn from_index(i: u8) -> Option<Unit> {
-        Some(match i {
-            0 => Unit::Necromancer,
-            1 => Unit::Zombie,
-            2 => Unit::Skeleton,
-            3 => Unit::Serpent,
-            4 => Unit::Warg,
-            5 => Unit::Ghost,
-            _ => return None,
-        })
+    pub const fn index(self) -> usize {
+        self.0 as usize
     }
 
-    /// Index into a side's reinforcement bag (necromancers are never in one).
     #[inline]
-    pub fn reinforcement_slot(self) -> Option<usize> {
-        match self {
-            Unit::Necromancer => None,
-            u => Some(u as usize - 1),
+    pub const fn from_index(i: u8) -> Option<Unit> {
+        if (i as usize) < NUM_UNITS {
+            Some(Unit(i))
+        } else {
+            None
+        }
+    }
+
+    /// Index into a side's reinforcement bag (`0..NUM_BUYABLE`); necromancers are never in one.
+    #[inline]
+    pub const fn reinforcement_slot(self) -> Option<usize> {
+        if self.0 == 0 || (self.0 as usize) >= NUM_UNITS {
+            None
+        } else {
+            Some(self.0 as usize - 1)
+        }
+    }
+
+    /// Index into the 24 variable roster slots (`0..MAX_ROSTER_SLOTS`), or `None` for fixed units.
+    #[inline]
+    pub const fn roster_slot(self) -> Option<usize> {
+        if self.0 >= 2 && (self.0 as usize) < NUM_UNITS {
+            Some(self.0 as usize - 2)
+        } else {
+            None
+        }
+    }
+
+    /// Fallback display name when no `UnitTable` is available.
+    pub const fn fallback_name(self) -> &'static str {
+        const NAMES: [&str; NUM_UNITS] = [
+            "necromancer",
+            "zombie",
+            "skeleton",
+            "serpent",
+            "warg",
+            "ghost",
+            "slot4",
+            "slot5",
+            "slot6",
+            "slot7",
+            "slot8",
+            "slot9",
+            "slot10",
+            "slot11",
+            "slot12",
+            "slot13",
+            "slot14",
+            "slot15",
+            "slot16",
+            "slot17",
+            "slot18",
+            "slot19",
+            "slot20",
+            "slot21",
+            "slot22",
+            "slot23",
+        ];
+        if (self.0 as usize) < NUM_UNITS {
+            NAMES[self.0 as usize]
+        } else {
+            "unknown"
+        }
+    }
+
+    /// Fallback FEN letter for slots when no catalog name matches.
+    pub const fn fallback_ch(self) -> char {
+        const CHARS: [char; NUM_UNITS] = [
+            'N', 'Z', 'K', 'R', 'W', 'G', 'A', 'B', 'C', 'D', 'E', 'F', 'H', 'I', 'J', 'L', 'M',
+            'O', 'P', 'Q', 'S', 'T', 'U', 'V', 'X', 'Y',
+        ];
+        if (self.0 as usize) < NUM_UNITS {
+            CHARS[self.0 as usize]
+        } else {
+            '?'
+        }
+    }
+}
+
+/// All 25 buyable unit indices (`Zombie` + slots `0..23`).
+pub const BUYABLE: [Unit; NUM_BUYABLE] = {
+    let mut arr = [Unit(1); NUM_BUYABLE];
+    let mut i = 0;
+    while i < NUM_BUYABLE {
+        arr[i] = Unit((i + 1) as u8);
+        i += 1;
+    }
+    arr
+};
+
+/// Canonical classic-4 buyable units (`Zombie`, `Skeleton`, `Serpent`, `Warg`, `Ghost`).
+pub const CLASSIC_BUYABLE: [Unit; LEGACY_NUM_BUYABLE] = [
+    Unit::ZOMBIE,
+    Unit::SKELETON,
+    Unit::SERPENT,
+    Unit::WARG,
+    Unit::GHOST,
+];
+
+/// Compact 8-byte wire/table representation of a unit definition (exact `MLRS` layout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct UnitDef {
+    /// Damage per attack (`0` when `FLAG_UNSUMMON` is set, else `1..=31`).
+    pub attack_dmg: u8,
+    /// Defense (`1..=31`).
+    pub defense: u8,
+    /// Movement speed (`1..=3`).
+    pub speed: u8,
+    /// Attack range (`1..=3`).
+    pub range: u8,
+    /// Gold cost (`0..=255`; `0` only for Necromancer or empty slot).
+    pub cost: u8,
+    /// Kill rebate (`0..cost` for occupied non-necro units).
+    pub rebate: u8,
+    /// Bitmask: `b0=necro, b1=lumb, b2=fly, b3=pers, b4=spawn, b5=unsummon, b6=occupied, b7=0`.
+    pub flags: u8,
+    /// Padding byte (always `0`).
+    pub _pad: u8,
+}
+
+const _: () = assert!(size_of::<UnitDef>() == 8);
+
+impl UnitDef {
+    /// Unoccupied roster slot (all zeros).
+    pub const EMPTY: UnitDef = UnitDef {
+        attack_dmg: 0,
+        defense: 0,
+        speed: 0,
+        range: 0,
+        cost: 0,
+        rebate: 0,
+        flags: 0,
+        _pad: 0,
+    };
+
+    /// Build an occupied non-necromancer damage unit definition.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        cost: u8,
+        rebate: u8,
+        attack_dmg: u8,
+        defense: u8,
+        speed: u8,
+        range: u8,
+        lumbering: bool,
+        flying: bool,
+        persistent: bool,
+        spawn: bool,
+    ) -> Self {
+        let mut flags = FLAG_OCCUPIED;
+        if lumbering {
+            flags |= FLAG_LUMBERING;
+        }
+        if flying {
+            flags |= FLAG_FLYING;
+        }
+        if persistent {
+            flags |= FLAG_PERSISTENT;
+        }
+        if spawn {
+            flags |= FLAG_SPAWN;
+        }
+        Self {
+            attack_dmg,
+            defense,
+            speed,
+            range,
+            cost,
+            rebate,
+            flags,
+            _pad: 0,
+        }
+    }
+
+    /// Build an occupied non-necromancer `*` (unsummon) unit definition.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new_unsummon(
+        cost: u8,
+        rebate: u8,
+        defense: u8,
+        speed: u8,
+        range: u8,
+        lumbering: bool,
+        flying: bool,
+        persistent: bool,
+        spawn: bool,
+    ) -> Self {
+        let mut flags = FLAG_OCCUPIED | FLAG_UNSUMMON;
+        if lumbering {
+            flags |= FLAG_LUMBERING;
+        }
+        if flying {
+            flags |= FLAG_FLYING;
+        }
+        if persistent {
+            flags |= FLAG_PERSISTENT;
+        }
+        if spawn {
+            flags |= FLAG_SPAWN;
+        }
+        Self {
+            attack_dmg: 0,
+            defense,
+            speed,
+            range,
+            cost,
+            rebate,
+            flags,
+            _pad: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn is_occupied(self) -> bool {
+        self.flags & FLAG_OCCUPIED != 0
+    }
+
+    #[inline]
+    pub const fn is_necro(self) -> bool {
+        self.flags & FLAG_NECRO != 0
+    }
+
+    #[inline]
+    pub const fn is_lumbering(self) -> bool {
+        self.flags & FLAG_LUMBERING != 0
+    }
+
+    #[inline]
+    pub const fn is_flying(self) -> bool {
+        self.flags & FLAG_FLYING != 0
+    }
+
+    #[inline]
+    pub const fn is_persistent(self) -> bool {
+        self.flags & FLAG_PERSISTENT != 0
+    }
+
+    #[inline]
+    pub const fn is_spawn(self) -> bool {
+        self.flags & FLAG_SPAWN != 0
+    }
+
+    #[inline]
+    pub const fn is_unsummon(self) -> bool {
+        self.flags & FLAG_UNSUMMON != 0
+    }
+
+    #[inline]
+    pub const fn attack(self) -> Attack {
+        if self.is_unsummon() {
+            Attack::Unsummon
+        } else {
+            Attack::Damage(self.attack_dmg)
+        }
+    }
+
+    #[inline]
+    pub const fn to_bytes(self) -> [u8; 8] {
+        [
+            self.attack_dmg,
+            self.defense,
+            self.speed,
+            self.range,
+            self.cost,
+            self.rebate,
+            self.flags,
+            self._pad,
+        ]
+    }
+
+    #[inline]
+    pub const fn from_bytes(b: [u8; 8]) -> Self {
+        Self {
+            attack_dmg: b[0],
+            defense: b[1],
+            speed: b[2],
+            range: b[3],
+            cost: b[4],
+            rebate: b[5],
+            flags: b[6],
+            _pad: b[7],
+        }
+    }
+
+    /// Validate a variable roster slot definition (`slots[0..24]`).
+    pub const fn is_valid_slot(self) -> bool {
+        if !self.is_occupied() {
+            return self.attack_dmg == 0
+                && self.defense == 0
+                && self.speed == 0
+                && self.range == 0
+                && self.cost == 0
+                && self.rebate == 0
+                && self.flags == 0
+                && self._pad == 0;
+        }
+        if self._pad != 0 || (self.flags & !FLAG_VALID_MASK) != 0 || self.is_necro() {
+            return false;
+        }
+        if self.defense == 0 || self.defense > 31 {
+            return false;
+        }
+        if self.speed == 0 || self.speed > 3 {
+            return false;
+        }
+        if self.range == 0 || self.range > 3 {
+            return false;
+        }
+        if self.cost == 0 || self.rebate >= self.cost {
+            return false;
+        }
+        if self.is_unsummon() {
+            self.attack_dmg == 0
+        } else {
+            self.attack_dmg > 0 && self.attack_dmg <= 31
+        }
+    }
+
+    /// Convert to [`UnitStats`] with generic presentation metadata.
+    #[inline]
+    pub const fn to_unit_stats(self) -> UnitStats {
+        self.to_unit_stats_named("custom", 'U')
+    }
+
+    /// Convert to [`UnitStats`] with explicit display name and FEN character.
+    #[inline]
+    pub const fn to_unit_stats_named(self, name: &'static str, ch: char) -> UnitStats {
+        UnitStats {
+            name,
+            ch,
+            attack: self.attack(),
+            defense: self.defense,
+            speed: self.speed,
+            range: self.range,
+            cost: self.cost as u16,
+            rebate: self.rebate as u16,
+            necromancer: self.is_necro(),
+            lumbering: self.is_lumbering(),
+            flying: self.is_flying(),
+            persistent: self.is_persistent(),
+            spawn: self.is_spawn(),
+        }
+    }
+
+    /// Neural stat vector (`D_UNIT = 13`), exact match to #1228 / #1239:
+    /// `[present, is_necro, attack_dmg/10, is_unsummon, defense/10, speed/3, range/3, cost/10, rebate/10, lumbering, flying, persistent, spawn]`
+    #[inline]
+    pub fn to_stat_vec(self) -> [f32; D_UNIT] {
+        if !self.is_occupied() {
+            return [0.0; D_UNIT];
+        }
+        [
+            1.0,
+            if self.is_necro() { 1.0 } else { 0.0 },
+            if self.is_unsummon() {
+                0.0
+            } else {
+                f32::from(self.attack_dmg) / 10.0
+            },
+            if self.is_unsummon() { 1.0 } else { 0.0 },
+            f32::from(self.defense) / 10.0,
+            f32::from(self.speed) / 3.0,
+            f32::from(self.range) / 3.0,
+            f32::from(self.cost) / 10.0,
+            f32::from(self.rebate) / 10.0,
+            if self.is_lumbering() { 1.0 } else { 0.0 },
+            if self.is_flying() { 1.0 } else { 0.0 },
+            if self.is_persistent() { 1.0 } else { 0.0 },
+            if self.is_spawn() { 1.0 } else { 0.0 },
+        ]
+    }
+}
+
+// ── Fixed units ───────────────────────────────────────────────────────────────
+
+/// Fixed basic Necromancer (`def = 7`, `*`, `s1 r1`, `pers`, `spawn`).
+pub const DEF_NECROMANCER: UnitDef = UnitDef {
+    attack_dmg: 0,
+    defense: 7,
+    speed: 1,
+    range: 1,
+    cost: 0,
+    rebate: 0,
+    flags: FLAG_NECRO | FLAG_PERSISTENT | FLAG_SPAWN | FLAG_UNSUMMON | FLAG_OCCUPIED,
+    _pad: 0,
+};
+
+/// Fixed Zombie (`2/0`, `1/1`, `s1 r1`, `lumb`, `spawn`).
+pub const DEF_ZOMBIE: UnitDef = UnitDef::new(2, 0, 1, 1, 1, 1, true, false, false, true);
+
+// ── Classic Playground 4 units ────────────────────────────────────────────────
+
+pub const CLASSIC_SKELETON: UnitDef = UnitDef::new(4, 2, 5, 2, 1, 1, false, true, true, false);
+pub const CLASSIC_SERPENT: UnitDef = UnitDef::new(4, 2, 3, 1, 2, 1, false, false, false, false);
+pub const CLASSIC_WARG: UnitDef = UnitDef::new(3, 1, 1, 1, 3, 1, false, false, false, false);
+pub const CLASSIC_GHOST: UnitDef = UnitDef::new(3, 0, 1, 4, 1, 1, false, true, true, false);
+
+// ── Adopted named catalog (14 exact-parity minions-python units + classic Ghost) ─
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogEntry {
+    pub name: &'static str,
+    pub ch: char,
+    pub def: UnitDef,
+}
+
+pub const CAT_HARPY: UnitDef = UnitDef::new(8, 5, 2, 5, 2, 2, false, true, false, false);
+pub const CAT_GOBLIN: UnitDef = UnitDef::new(3, 0, 1, 2, 1, 2, false, false, false, false);
+pub const CAT_BAT: UnitDef = UnitDef::new(4, 2, 1, 1, 3, 1, false, true, false, false);
+pub const CAT_SKELETON: UnitDef = CLASSIC_SKELETON;
+pub const CAT_SERPENT: UnitDef = UnitDef::new(4, 2, 3, 1, 2, 1, false, false, false, true);
+pub const CAT_WARG: UnitDef = CLASSIC_WARG;
+pub const CAT_SHRIEKER: UnitDef = UnitDef::new(5, 2, 3, 1, 3, 1, false, false, false, false);
+pub const CAT_SPECTER: UnitDef = UnitDef::new(4, 2, 1, 5, 2, 1, false, true, false, false);
+pub const CAT_RAT: UnitDef = UnitDef::new(2, 1, 5, 1, 1, 1, false, false, false, true);
+pub const CAT_WITCH: UnitDef = UnitDef::new(3, 0, 1, 2, 2, 2, false, true, false, false);
+pub const CAT_VAMPIRE: UnitDef = UnitDef::new(4, 2, 3, 5, 1, 1, false, true, true, false);
+pub const CAT_LICH: UnitDef = UnitDef::new(5, 2, 7, 2, 1, 2, false, false, false, false);
+pub const CAT_WRAITH: UnitDef = UnitDef::new(5, 2, 4, 7, 2, 2, true, true, true, true);
+pub const CAT_BANSHEE: UnitDef = UnitDef::new(5, 3, 9, 2, 2, 1, false, true, true, false);
+
+/// 15 named units: 14 exact-parity `minions-python` units plus Playground's classic `Ghost`.
+pub const ADOPTED_CATALOG: [CatalogEntry; 15] = [
+    CatalogEntry { name: "harpy", ch: 'H', def: CAT_HARPY },
+    CatalogEntry { name: "goblin", ch: 'O', def: CAT_GOBLIN },
+    CatalogEntry { name: "bat", ch: 'A', def: CAT_BAT },
+    CatalogEntry { name: "skeleton", ch: 'K', def: CAT_SKELETON },
+    CatalogEntry { name: "serpent", ch: 'R', def: CAT_SERPENT },
+    CatalogEntry { name: "warg", ch: 'W', def: CAT_WARG },
+    CatalogEntry { name: "shrieker", ch: 'S', def: CAT_SHRIEKER },
+    CatalogEntry { name: "specter", ch: 'P', def: CAT_SPECTER },
+    CatalogEntry { name: "rat", ch: 'T', def: CAT_RAT },
+    CatalogEntry { name: "witch", ch: 'C', def: CAT_WITCH },
+    CatalogEntry { name: "vampire", ch: 'V', def: CAT_VAMPIRE },
+    CatalogEntry { name: "lich", ch: 'L', def: CAT_LICH },
+    CatalogEntry { name: "wraith", ch: 'I', def: CAT_WRAITH },
+    CatalogEntry { name: "banshee", ch: 'B', def: CAT_BANSHEE },
+    CatalogEntry { name: "ghost", ch: 'G', def: CLASSIC_GHOST },
+];
+
+/// Canonical classic-4 variable slots (`[K, R, W, G, EMPTY...]`).
+pub const CLASSIC_SLOTS: [UnitDef; MAX_ROSTER_SLOTS] = {
+    let mut s = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+    s[0] = CLASSIC_SKELETON;
+    s[1] = CLASSIC_SERPENT;
+    s[2] = CLASSIC_WARG;
+    s[3] = CLASSIC_GHOST;
+    s
+};
+
+const fn defs_eq(a: UnitDef, b: UnitDef) -> bool {
+    a.attack_dmg == b.attack_dmg
+        && a.defense == b.defense
+        && a.speed == b.speed
+        && a.range == b.range
+        && a.cost == b.cost
+        && a.rebate == b.rebate
+        && a.flags == b.flags
+        && a._pad == b._pad
+}
+
+const fn slots_are_classic(slots: &[UnitDef; MAX_ROSTER_SLOTS]) -> bool {
+    let mut i = 0;
+    while i < MAX_ROSTER_SLOTS {
+        if !defs_eq(slots[i], CLASSIC_SLOTS[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn fmix64(mut k: u64) -> u64 {
+    k ^= k >> 33;
+    k = k.wrapping_mul(0xff51afd7ed558ccd);
+    k ^= k >> 33;
+    k = k.wrapping_mul(0xc4ceb9fe1a85ec53);
+    k ^ (k >> 33)
+}
+
+const fn hash_slots(slots: &[UnitDef; MAX_ROSTER_SLOTS]) -> u64 {
+    let mut h = 0x9e3779b97f4a7c15u64;
+    let mut i = 0;
+    while i < MAX_ROSTER_SLOTS {
+        let b = slots[i].to_bytes();
+        let w = u64::from_le_bytes(b);
+        h = (h ^ w.wrapping_add((i as u64).wrapping_mul(0x517cc1b727220a95)))
+            .wrapping_mul(0x87c37b91114253d5)
+            .rotate_left(31);
+        i += 1;
+    }
+    fmix64(h ^ 0x6a09e667f3bcc909u64)
+}
+
+const fn lookup_display(def: UnitDef, u: Unit) -> (&'static str, char) {
+    if defs_eq(def, CLASSIC_SERPENT) {
+        return ("serpent", 'R');
+    }
+    let mut i = 0;
+    while i < ADOPTED_CATALOG.len() {
+        if defs_eq(def, ADOPTED_CATALOG[i].def) {
+            return (ADOPTED_CATALOG[i].name, ADOPTED_CATALOG[i].ch);
+        }
+        i += 1;
+    }
+    (u.fallback_name(), u.fallback_ch())
+}
+
+// ── UnitTable & global append-only interner ───────────────────────────────────
+
+/// Borrowed reference to an interned, immutable 26-unit roster table (`Copy`, 8 bytes).
+pub type RosterRef = &'static UnitTable;
+
+#[derive(Debug)]
+pub struct UnitTable {
+    pub stats: [UnitDef; NUM_UNITS],
+    pub unit_stats: [UnitStats; NUM_UNITS],
+    pub occupied_mask: u32,
+    pub max_range: u8,
+    pub has_non_necro_unsummon: bool,
+    pub hash64: u64,
+    pub is_canonical_classic: bool,
+}
+
+impl PartialEq for UnitTable {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        ptr_eq(self, other) || (self.hash64 == other.hash64 && self.stats == other.stats)
+    }
+}
+
+impl Eq for UnitTable {}
+
+impl UnitTable {
+    const fn build_from_slots(slots: [UnitDef; MAX_ROSTER_SLOTS]) -> Self {
+        let mut stats = [UnitDef::EMPTY; NUM_UNITS];
+        stats[0] = DEF_NECROMANCER;
+        stats[1] = DEF_ZOMBIE;
+
+        let mut unit_stats = [DEF_NECROMANCER.to_unit_stats_named("empty", '.'); NUM_UNITS];
+        unit_stats[0] = DEF_NECROMANCER.to_unit_stats_named("necromancer", 'N');
+        unit_stats[1] = DEF_ZOMBIE.to_unit_stats_named("zombie", 'Z');
+
+        let mut occupied_mask: u32 = 0b11;
+        let mut max_range: u8 = 1;
+        let mut has_non_necro_unsummon = false;
+
+        let mut s = 0;
+        while s < MAX_ROSTER_SLOTS {
+            let d = slots[s];
+            let idx = 2 + s;
+            stats[idx] = d;
+            if d.is_occupied() {
+                occupied_mask |= 1u32 << idx;
+                if d.range > max_range {
+                    max_range = d.range;
+                }
+                if d.is_unsummon() {
+                    has_non_necro_unsummon = true;
+                }
+                let (name, ch) = lookup_display(d, Unit(idx as u8));
+                unit_stats[idx] = d.to_unit_stats_named(name, ch);
+            } else {
+                unit_stats[idx] = UnitDef::EMPTY.to_unit_stats_named("empty", '.');
+            }
+            s += 1;
+        }
+
+        let is_canonical_classic = slots_are_classic(&slots);
+        let hash64 = hash_slots(&slots);
+
+        Self {
+            stats,
+            unit_stats,
+            occupied_mask,
+            max_range,
+            has_non_necro_unsummon,
+            hash64,
+            is_canonical_classic,
+        }
+    }
+
+    /// Intern a 24-slot roster into a `'static` [`RosterRef`].
+    ///
+    /// Canonical classic rosters return `&CLASSIC_UNIT_TABLE` immediately with zero locking.
+    pub fn intern(slots: &[UnitDef; MAX_ROSTER_SLOTS]) -> RosterRef {
+        if *slots == CLASSIC_SLOTS {
+            return &CLASSIC_UNIT_TABLE;
+        }
+        static INTERNER: OnceLock<Mutex<HashMap<[UnitDef; MAX_ROSTER_SLOTS], RosterRef>>> =
+            OnceLock::new();
+        let map = INTERNER.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().expect("roster interner lock poisoned");
+        if let Some(&existing) = guard.get(slots) {
+            return existing;
+        }
+        let leaked: RosterRef = Box::leak(Box::new(Self::build_from_slots(*slots)));
+        guard.insert(*slots, leaked);
+        leaked
+    }
+
+    /// Build and intern a roster from up to 24 unit definitions placed in slots `0..units.len()`.
+    pub fn from_slice(units: &[UnitDef]) -> RosterRef {
+        assert!(
+            units.len() <= MAX_ROSTER_SLOTS,
+            "roster has {} units, max is {MAX_ROSTER_SLOTS}",
+            units.len()
+        );
+        let mut slots = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+        slots[..units.len()].copy_from_slice(units);
+        Self::intern(&slots)
+    }
+
+    #[inline]
+    pub const fn stats(&self, u: Unit) -> UnitStats {
+        self.unit_stats[u.0 as usize]
+    }
+
+    #[inline]
+    pub const fn def(&self, u: Unit) -> UnitDef {
+        self.stats[u.0 as usize]
+    }
+
+    #[inline]
+    pub fn slots(&self) -> &[UnitDef; MAX_ROSTER_SLOTS] {
+        self.stats[2..NUM_UNITS]
+            .try_into()
+            .expect("24 roster slots")
+    }
+
+    #[inline]
+    pub const fn is_occupied(&self, u: Unit) -> bool {
+        (u.0 as usize) < NUM_UNITS && (self.occupied_mask & (1u32 << u.0)) != 0
+    }
+
+    /// Availability bitmask granting Zombie plus every occupied roster slot.
+    #[inline]
+    pub const fn all_buyable_mask(&self) -> u32 {
+        self.occupied_mask & !1u32
+    }
+}
+
+/// Pre-interned canonical classic-4 unit table (`Necro`, `Zombie`, `Skeleton`, `Serpent`, `Warg`, `Ghost`).
+pub static CLASSIC_UNIT_TABLE: UnitTable = UnitTable::build_from_slots(CLASSIC_SLOTS);
+
+// ── Random unit generator (faithful port of minions-python/minions/rules/units.py) ──
+
+/// Exact `fit_alpha(EXISTING_UNITS)` from `minions-python`.
+pub const GEN_ALPHA: f64 = 0.065064337731;
+pub const MAX_RANDOM_UNIT_REROLLS: usize = 50;
+pub const NOVELTY_CANDIDATE_COUNT: usize = 10;
+const UNIT_SIMILARITY_DISTANCE_FLOOR: f64 = 0.01;
+
+#[inline]
+pub fn unit_strike_range(u: UnitDef) -> i32 {
+    i32::from(u.range) + if u.is_lumbering() { 0 } else { i32::from(u.speed) }
+}
+
+/// Exact port of `minions-python`'s `unit_power` (with `blink=0, flurry=0, ward=0, terrain_spawn=0`).
+pub fn unit_power(u: UnitDef) -> f64 {
+    let a = if u.is_unsummon() {
+        2.0
+    } else {
+        f64::from(u.attack_dmg)
+    };
+    let d = f64::from(u.defense);
+    let s = f64::from(u.speed);
+    let r = i32::from(u.range);
+    let spawn = if u.is_spawn() { 1.0 } else { 0.0 };
+    let persistent = if u.is_persistent() { 1.0 } else { 0.0 };
+    let flying = if u.is_flying() { 1.0 } else { 0.0 };
+    let lumbering = if u.is_lumbering() { 1.0 } else { 0.0 };
+    let core = (1.5 * a + (1.0 + spawn * 0.5) * (s + d + (d - 2.0) * persistent * 0.75)).max(0.1);
+    core * 3.0_f64.powi(r) * 2.0_f64.powf(s * (1.0 - lumbering) + 0.5 * flying)
+}
+
+#[inline]
+fn price_expression(cost: i32, rebate: i32) -> i32 {
+    cost * cost - rebate * rebate
+}
+
+#[inline]
+fn unit_generation_turn(turn_number: u32) -> f64 {
+    1.0 + f64::from(turn_number.saturating_sub(1)) / 2.0
+}
+
+#[inline]
+fn unit_generation_power_multiplier(turn_number: u32) -> f64 {
+    (2.0 - 0.05 * (unit_generation_turn(turn_number) - 1.0)).max(0.5)
+}
+
+#[inline]
+fn unit_generation_progress(turn_number: u32) -> f64 {
+    ((unit_generation_turn(turn_number) - 1.0) / 30.0).min(1.0)
+}
+
+#[inline]
+fn random_unit_cost_reference(turn_number: u32) -> f64 {
+    (8.0 + 0.8 * (unit_generation_turn(turn_number) - 1.0)).min(32.0)
+}
+
+#[inline]
+fn lerp(start: f64, end: f64, progress: f64) -> f64 {
+    start + (end - start) * progress
+}
+
+fn sample_stat<R: Rng + ?Sized>(
+    rng: &mut R,
+    progress: f64,
+    early_lambda: f64,
+    late_lambda: f64,
+) -> u8 {
+    let lambda = lerp(early_lambda, late_lambda, progress);
+    // Avoid ln(0) when gen::<f64>() == 1.0 (gen is in [0, 1)).
+    let u = (1.0 - rng.gen::<f64>()).max(f64::MIN_POSITIVE);
+    let exp_val = -u.ln() / lambda;
+    let raw = (1.0 + exp_val).floor() as i32;
+    raw.clamp(1, 20) as u8
+}
+
+fn sample_weighted_1_to_3<R: Rng + ?Sized>(
+    rng: &mut R,
+    start: [f64; 3],
+    end: [f64; 3],
+    progress: f64,
+) -> u8 {
+    let roll: f64 = rng.gen();
+    let mut total = 0.0;
+    for i in 0..3 {
+        total += lerp(start[i], end[i], progress);
+        if roll <= total {
+            return (i + 1) as u8;
+        }
+    }
+    3
+}
+
+fn sample_normal<R: Rng + ?Sized>(rng: &mut R, mean: f64, std_dev: f64) -> f64 {
+    let u1 = (1.0 - rng.gen::<f64>()).max(f64::MIN_POSITIVE);
+    let u2: f64 = rng.gen();
+    let z = (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos();
+    mean + std_dev * z
+}
+
+fn greedy_refine_cost_rebate(cost: i32, rebate: i32, target: f64) -> (i32, i32) {
+    let dist = |c: i32, r: i32| (f64::from(price_expression(c, r)) - target).abs();
+    let mut cur = (cost, rebate);
+    loop {
+        let mut best = cur;
+        let mut best_d = dist(cur.0, cur.1);
+        for (nc, nr) in [
+            (cur.0 + 1, cur.1),
+            (cur.0 - 1, cur.1),
+            (cur.0, cur.1 + 1),
+            (cur.0, cur.1 - 1),
+        ] {
+            if (1..=255).contains(&nc) && nr >= 0 && nr < nc {
+                let d = dist(nc, nr);
+                if d < best_d {
+                    best = (nc, nr);
+                    best_d = d;
+                }
+            }
+        }
+        if best == cur {
+            return cur;
+        }
+        cur = best;
+    }
+}
+
+fn sample_cost_rebate<R: Rng + ?Sized>(target: f64, rng: &mut R) -> (u8, u8) {
+    let ratio = sample_normal(rng, 2.0, 0.25).clamp(1.15, 2.8);
+    let denom = (1.0 - 1.0 / (ratio * ratio)).max(0.05);
+    let cost_float = (target.max(1.0) / denom).sqrt();
+    let mut cost = (cost_float.round() as i32).clamp(1, 255);
+    let mut rebate = (f64::from(cost) / ratio).round() as i32;
+    rebate = rebate.clamp(0, cost - 1);
+    if f64::from(price_expression(cost, rebate)) < target * 0.7 && cost < 255 {
+        cost += 1;
+    }
+    let (c, r) = greedy_refine_cost_rebate(cost, rebate, target);
+    (c.clamp(1, 255) as u8, r.clamp(0, c - 1) as u8)
+}
+
+/// Exact port of `random_unit_reroll_probability`.
+pub fn random_unit_reroll_probability(cost: u8, rebate: u8, turn_number: u32) -> f64 {
+    let pe = f64::from(price_expression(i32::from(cost), i32::from(rebate)));
+    let reference = random_unit_cost_reference(turn_number);
+    let ratio = (pe / reference).max(reference / pe);
+    1.0 - (-0.5 * (ratio - 1.0) * (ratio - 1.0)).exp()
+}
+
+/// Exact port of `unit_design_similarity` (with `blink=false, flurry=false, ward=0, terrain_spawn=()`).
+pub fn unit_design_similarity(left: UnitDef, right: UnitDef) -> f64 {
+    let strike_delta = f64::from(unit_strike_range(left) - unit_strike_range(right));
+    let attack_delta = if left.is_unsummon() && right.is_unsummon() {
+        0.0
+    } else if !left.is_unsummon() && !right.is_unsummon() {
+        let la = f64::from(left.attack_dmg).max(0.25).log2();
+        let ra = f64::from(right.attack_dmg).max(0.25).log2();
+        (la - ra).abs()
+    } else {
+        3.0
+    };
+    let ld = f64::from(left.defense).max(0.25);
+    let rd = f64::from(right.defense).max(0.25);
+    let defense_delta = (ld.log2() - rd.log2()).abs();
+
+    let mut distance = 3.0 * strike_delta * strike_delta
+        + 2.0 * attack_delta * attack_delta
+        + 2.0 * defense_delta * defense_delta;
+
+    let speed_delta = f64::from(i32::from(left.speed) - i32::from(right.speed));
+    let range_delta = f64::from(i32::from(left.range) - i32::from(right.range));
+    distance += 0.08 * (speed_delta * speed_delta + range_delta * range_delta);
+
+    let kw_mask = |u: UnitDef| -> u8 {
+        (u8::from(u.is_spawn()))
+            | (u8::from(u.is_flying()) << 1)
+            | (u8::from(u.is_lumbering()) << 2)
+    };
+    let keyword_mismatches = f64::from((kw_mask(left) ^ kw_mask(right)).count_ones());
+    distance += 0.08 * keyword_mismatches;
+
+    if left.is_persistent() != right.is_persistent() {
+        let gmean = (ld * rd).sqrt();
+        let pscale = (1.0 + gmean).log2();
+        distance += 0.16 * pscale * pscale;
+    }
+
+    let denom = UNIT_SIMILARITY_DISTANCE_FLOOR + distance;
+    1.0 / (denom * denom)
+}
+
+/// Choose the lowest-similarity candidate against `existing`, preserving order on exact ties.
+pub fn select_least_similar_unit_design(candidates: &[UnitDef], existing: &[UnitDef]) -> UnitDef {
+    assert!(
+        !candidates.is_empty(),
+        "at least one generated unit candidate is required"
+    );
+    if existing.is_empty() {
+        return candidates[0];
+    }
+    let mut best = candidates[0];
+    let mut best_sim = f64::INFINITY;
+    let inv_n = 1.0 / (existing.len() as f64);
+    for &cand in candidates {
+        let sim: f64 = existing
+            .iter()
+            .map(|&ex| unit_design_similarity(cand, ex))
+            .sum::<f64>()
+            * inv_n;
+        if sim < best_sim {
+            best_sim = sim;
+            best = cand;
+        }
+    }
+    best
+}
+
+fn generate_random_unit_candidate<R: Rng + ?Sized>(rng: &mut R, turn_number: u32) -> UnitDef {
+    let progress = unit_generation_progress(turn_number);
+    let raw_attack = sample_stat(rng, progress, 0.75, 0.35);
+    let defense = sample_stat(rng, progress, 0.70, 0.33);
+    let speed = sample_weighted_1_to_3(rng, [0.72, 0.23, 0.05], [0.28, 0.42, 0.30], progress);
+    let range = sample_weighted_1_to_3(rng, [0.82, 0.15, 0.03], [0.45, 0.35, 0.20], progress);
+
+    let keyword_chance = lerp(0.08, 0.30, progress);
+    let spawn = rng.gen::<f64>() < keyword_chance;
+    let persistent = rng.gen::<f64>() < keyword_chance;
+    let flying = rng.gen::<f64>() < keyword_chance;
+
+    let mut lumbering_chance = lerp(0.30, 0.08, progress);
+    if speed == 1 && range == 1 {
+        lumbering_chance /= 2.0;
+    }
+    let lumbering = rng.gen::<f64>() < lumbering_chance;
+
+    let special_attack_chance = lerp(0.10, 0.30, progress);
+    let is_unsummon = raw_attack >= 3 && rng.gen::<f64>() < special_attack_chance;
+
+    let draft = if is_unsummon {
+        UnitDef::new_unsummon(1, 0, defense, speed, range, lumbering, flying, persistent, spawn)
+    } else {
+        UnitDef::new(
+            1,
+            0,
+            raw_attack,
+            defense,
+            speed,
+            range,
+            lumbering,
+            flying,
+            persistent,
+            spawn,
+        )
+    };
+    let target = GEN_ALPHA * unit_power(draft) * unit_generation_power_multiplier(turn_number);
+    let (cost, rebate) = sample_cost_rebate(target, rng);
+    if is_unsummon {
+        UnitDef::new_unsummon(
+            cost, rebate, defense, speed, range, lumbering, flying, persistent, spawn,
+        )
+    } else {
+        UnitDef::new(
+            cost, rebate, raw_attack, defense, speed, range, lumbering, flying, persistent, spawn,
+        )
+    }
+}
+
+fn generate_accepted_random_unit_candidate<R: Rng + ?Sized>(
+    rng: &mut R,
+    turn_number: u32,
+) -> UnitDef {
+    let mut best_fallback: Option<(f64, UnitDef)> = None;
+    for _ in 0..=MAX_RANDOM_UNIT_REROLLS {
+        let candidate = generate_random_unit_candidate(rng, turn_number);
+        let reroll_prob =
+            random_unit_reroll_probability(candidate.cost, candidate.rebate, turn_number);
+        if rng.gen::<f64>() >= reroll_prob {
+            return candidate;
+        }
+        match best_fallback {
+            Some((best_p, _)) if reroll_prob >= best_p => {}
+            _ => best_fallback = Some((reroll_prob, candidate)),
+        }
+    }
+    best_fallback.expect("at least one candidate tried").1
+}
+
+/// Generate one accepted random unit, applying `NOVELTY_CANDIDATE_COUNT` novelty
+/// filtering against `existing` when `existing` is non-empty.
+pub fn generate_random_unit<R: Rng + ?Sized>(
+    rng: &mut R,
+    turn_number: u32,
+    existing: &[UnitDef],
+) -> UnitDef {
+    if existing.is_empty() {
+        return generate_accepted_random_unit_candidate(rng, turn_number);
+    }
+    let mut candidates = [UnitDef::EMPTY; NOVELTY_CANDIDATE_COUNT];
+    for c in candidates.iter_mut() {
+        *c = generate_accepted_random_unit_candidate(rng, turn_number);
+    }
+    select_least_similar_unit_design(&candidates, existing)
+}
+
+// ── Roster sampling (#1228 §5) ────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RosterKind {
+    Classic,
+    Asym4,
+    Catalog,
+    Random,
+}
+
+/// Canonical classic-4 roster (`K, R, W, G` in slots `0..4`, symmetric `CLASSIC_AVAIL`).
+#[inline]
+pub fn classic_roster() -> (RosterRef, [u32; 2]) {
+    (&CLASSIC_UNIT_TABLE, [CLASSIC_AVAIL, CLASSIC_AVAIL])
+}
+
+/// Canonical asymmetric classic-4 eval roster: P0 gets `Z + K + W`, P1 gets `Z + R + G`.
+#[inline]
+pub fn asym4_kw_vs_rg_roster() -> (RosterRef, [u32; 2]) {
+    let p0 = (1u32 << Unit::ZOMBIE.0) | (1u32 << Unit::SKELETON.0) | (1u32 << Unit::WARG.0);
+    let p1 = (1u32 << Unit::ZOMBIE.0) | (1u32 << Unit::SERPENT.0) | (1u32 << Unit::GHOST.0);
+    (&CLASSIC_UNIT_TABLE, [p0, p1])
+}
+
+fn shuffle_slice<T, R: Rng + ?Sized>(rng: &mut R, slice: &mut [T]) {
+    let n = slice.len();
+    for i in (1..n).rev() {
+        let j = rng.gen_range(0..=i);
+        slice.swap(i, j);
+    }
+}
+
+/// Place `units` into `units.len()` uniformly shuffled slots in `0..MAX_ROSTER_SLOTS`,
+/// returning `(interned_roster, slot_unit_ids)` where `slot_unit_ids[i]` is the `Unit`
+/// assigned to `units[i]`.
+fn place_shuffled<R: Rng + ?Sized>(
+    rng: &mut R,
+    units: &[UnitDef],
+) -> (RosterRef, Vec<Unit>) {
+    let mut perm = [0u8; MAX_ROSTER_SLOTS];
+    for (i, p) in perm.iter_mut().enumerate() {
+        *p = i as u8;
+    }
+    shuffle_slice(rng, &mut perm);
+
+    let mut slots = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+    let mut assigned = Vec::with_capacity(units.len());
+    for (i, &def) in units.iter().enumerate() {
+        let s = perm[i];
+        slots[s as usize] = def;
+        assigned.push(Unit::slot(s));
+    }
+    (UnitTable::intern(&slots), assigned)
+}
+
+/// Assign symmetric or asymmetric (`both:0.45, P0:0.225, P1:0.225, neither:0.10`)
+/// availability across `assigned` units, guaranteeing `>= 2` buyable units per side
+/// (including Zombie).
+fn sample_avail<R: Rng + ?Sized>(
+    rng: &mut R,
+    assigned: &[Unit],
+    symmetric: bool,
+) -> [u32; 2] {
+    let mut avail = [1u32 << Unit::ZOMBIE.0; 2];
+    if symmetric {
+        for &u in assigned {
+            avail[0] |= 1u32 << u.0;
+            avail[1] |= 1u32 << u.0;
+        }
+        return avail;
+    }
+
+    for &u in assigned {
+        let roll: f64 = rng.gen();
+        let bit = 1u32 << u.0;
+        if roll < 0.45 {
+            avail[0] |= bit;
+            avail[1] |= bit;
+        } else if roll < 0.675 {
+            avail[0] |= bit;
+        } else if roll < 0.90 {
+            avail[1] |= bit;
+        }
+    }
+
+    // Enforce >= 2 buyable units per side (Zombie + at least 1 roster slot).
+    for side in 0..2 {
+        while avail[side].count_ones() < 2 && !assigned.is_empty() {
+            let pick = assigned[rng.gen_range(0..assigned.len())];
+            avail[side] |= 1u32 << pick.0;
+        }
+    }
+    avail
+}
+
+/// Sample a `(RosterRef, [u32; 2])` according to `#1228 §5`.
+pub fn sample_roster<R: Rng + ?Sized>(rng: &mut R, kind: RosterKind) -> (RosterRef, [u32; 2]) {
+    match kind {
+        RosterKind::Classic => {
+            if rng.gen_bool(0.5) {
+                return classic_roster();
+            }
+            let units = [
+                CLASSIC_SKELETON,
+                CLASSIC_SERPENT,
+                CLASSIC_WARG,
+                CLASSIC_GHOST,
+            ];
+            let (roster, assigned) = place_shuffled(rng, &units);
+            let avail = sample_avail(rng, &assigned, true);
+            (roster, avail)
+        }
+        RosterKind::Asym4 => {
+            let mut units = [
+                CLASSIC_SKELETON,
+                CLASSIC_SERPENT,
+                CLASSIC_WARG,
+                CLASSIC_GHOST,
+            ];
+            // 50% canonical K+W vs R+G split (random side order), 50% random 2v2 split.
+            if rng.gen_bool(0.5) {
+                if rng.gen_bool(0.5) {
+                    units = [CLASSIC_SKELETON, CLASSIC_WARG, CLASSIC_SERPENT, CLASSIC_GHOST];
+                } else {
+                    units = [CLASSIC_SERPENT, CLASSIC_GHOST, CLASSIC_SKELETON, CLASSIC_WARG];
+                }
+            } else {
+                shuffle_slice(rng, &mut units);
+            }
+            let (roster, assigned) = place_shuffled(rng, &units);
+            let p0 = (1u32 << Unit::ZOMBIE.0) | (1u32 << assigned[0].0) | (1u32 << assigned[1].0);
+            let p1 = (1u32 << Unit::ZOMBIE.0) | (1u32 << assigned[2].0) | (1u32 << assigned[3].0);
+            (roster, [p0, p1])
+        }
+        RosterKind::Catalog => {
+            let k = rng.gen_range(4..=12usize);
+            let mut pool: Vec<UnitDef> = ADOPTED_CATALOG.iter().map(|e| e.def).collect();
+            shuffle_slice(rng, &mut pool);
+            pool.truncate(k);
+            let (roster, assigned) = place_shuffled(rng, &pool);
+            let symmetric = rng.gen_bool(0.5);
+            let avail = sample_avail(rng, &assigned, symmetric);
+            (roster, avail)
+        }
+        RosterKind::Random => {
+            // k in 2..=16: 80% 4..=12, 10% 2..=3, 10% 13..=16.
+            let r: f64 = rng.gen();
+            let k = if r < 0.80 {
+                rng.gen_range(4..=12usize)
+            } else if r < 0.90 {
+                rng.gen_range(2..=3usize)
+            } else {
+                rng.gen_range(13..=16usize)
+            };
+
+            let mut cat_pool: Vec<UnitDef> = ADOPTED_CATALOG.iter().map(|e| e.def).collect();
+            shuffle_slice(rng, &mut cat_pool);
+            let mut cat_idx = 0usize;
+
+            let mut chosen = Vec::with_capacity(k);
+            for _ in 0..k {
+                let use_catalog = rng.gen_bool(0.25) && cat_idx < cat_pool.len();
+                let u = if use_catalog {
+                    let c = cat_pool[cat_idx];
+                    cat_idx += 1;
+                    c
+                } else {
+                    let turn_number = rng.gen_range(1..=60u32);
+                    generate_random_unit(rng, turn_number, &chosen)
+                };
+                chosen.push(u);
+            }
+
+            let (roster, assigned) = place_shuffled(rng, &chosen);
+            let symmetric = rng.gen_bool(0.5);
+            let avail = sample_avail(rng, &assigned, symmetric);
+            (roster, avail)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::size_of;
+    use std::ptr::eq as ptr_eq;
+
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        asym4_kw_vs_rg_roster, classic_roster, generate_random_unit, sample_roster,
+        select_least_similar_unit_design, unit_power, Attack, RosterKind, Unit, UnitDef,
+        UnitTable, ADOPTED_CATALOG, CLASSIC_AVAIL, CLASSIC_GHOST, CLASSIC_SERPENT,
+        CLASSIC_SKELETON, CLASSIC_UNIT_TABLE, CLASSIC_WARG, DEF_NECROMANCER, DEF_ZOMBIE, D_UNIT,
+        FLAG_FLYING, FLAG_LUMBERING, FLAG_NECRO, FLAG_OCCUPIED, FLAG_PERSISTENT, FLAG_SPAWN,
+        FLAG_UNSUMMON, MAX_ROSTER_SLOTS, NUM_BUYABLE, NUM_UNITS,
+    };
+
+    #[test]
+    fn unit_def_layout_flags_bytes_and_stat_vec() {
+        assert_eq!(size_of::<UnitDef>(), 8);
+        assert_eq!(MAX_ROSTER_SLOTS, 24);
+        assert_eq!(NUM_UNITS, 26);
+        assert_eq!(NUM_BUYABLE, 25);
+        assert_eq!(D_UNIT, 13);
+
+        // Verify exact MLRS flag bits (b0..b6, b7=0).
+        assert_eq!(
+            DEF_NECROMANCER.flags,
+            FLAG_NECRO | FLAG_PERSISTENT | FLAG_SPAWN | FLAG_UNSUMMON | FLAG_OCCUPIED
+        );
+        assert_eq!(DEF_NECROMANCER.defense, 7);
+        assert_eq!(
+            DEF_ZOMBIE.flags,
+            FLAG_LUMBERING | FLAG_SPAWN | FLAG_OCCUPIED
+        );
+        assert_eq!(
+            CLASSIC_SKELETON.flags,
+            FLAG_FLYING | FLAG_PERSISTENT | FLAG_OCCUPIED
+        );
+        assert_eq!(CLASSIC_SERPENT.flags, FLAG_OCCUPIED);
+        assert_eq!(CLASSIC_WARG.flags, FLAG_OCCUPIED);
+        assert_eq!(CLASSIC_GHOST.flags, FLAG_FLYING | FLAG_PERSISTENT | FLAG_OCCUPIED);
+        assert_eq!(UnitDef::EMPTY.flags, 0);
+
+        // Bytes round-trip for every adopted catalog unit + fixed + classic + empty.
+        for def in [
+            UnitDef::EMPTY,
+            DEF_NECROMANCER,
+            DEF_ZOMBIE,
+            CLASSIC_SKELETON,
+            CLASSIC_SERPENT,
+            CLASSIC_WARG,
+            CLASSIC_GHOST,
+        ]
+        .into_iter()
+        .chain(ADOPTED_CATALOG.iter().map(|e| e.def))
+        {
+            let bytes = def.to_bytes();
+            assert_eq!(UnitDef::from_bytes(bytes), def);
+            assert_eq!(def.flags & 0x80, 0, "reserved flag bit b7 must stay 0");
+        }
+
+        // Exact D_UNIT = 13 stat vector order (#1228/#1239):
+        // [present, is_necro, dmg/10, is_unsummon, def/10, spd/3, rng/3, cost/10, reb/10, lumb, fly, pers, spawn]
+        let empty_v = UnitDef::EMPTY.to_stat_vec();
+        assert_eq!(empty_v, [0.0; D_UNIT]);
+
+        let necro_v = DEF_NECROMANCER.to_stat_vec();
+        assert_eq!(
+            necro_v,
+            [1.0, 1.0, 0.0, 1.0, 0.7, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0]
+        );
+
+        let skel_v = CLASSIC_SKELETON.to_stat_vec();
+        assert_eq!(
+            skel_v,
+            [1.0, 0.0, 0.5, 0.0, 0.2, 1.0 / 3.0, 1.0 / 3.0, 0.4, 0.2, 0.0, 1.0, 1.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn unit_table_intern_dedup_and_classic_ptr_fast_path() {
+        let mut classic_slots = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+        classic_slots[0] = CLASSIC_SKELETON;
+        classic_slots[1] = CLASSIC_SERPENT;
+        classic_slots[2] = CLASSIC_WARG;
+        classic_slots[3] = CLASSIC_GHOST;
+
+        let interned_classic = UnitTable::intern(&classic_slots);
+        assert!(ptr_eq(interned_classic, &CLASSIC_UNIT_TABLE));
+        assert!(interned_classic.is_canonical_classic);
+        assert_eq!(interned_classic.occupied_mask, CLASSIC_AVAIL | 1);
+        assert_eq!(interned_classic.max_range, 1);
+        assert!(!interned_classic.has_non_necro_unsummon);
+
+        // Custom table with a range-3 non-necro unsummon unit.
+        let ranged_unsummon = UnitDef::new_unsummon(8, 3, 4, 2, 3, false, true, false, false);
+        assert!(ranged_unsummon.is_valid_slot());
+        let mut custom_slots = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+        custom_slots[7] = ranged_unsummon;
+        custom_slots[23] = CLASSIC_WARG;
+
+        let r1 = UnitTable::intern(&custom_slots);
+        let r2 = UnitTable::intern(&custom_slots);
+        assert!(ptr_eq(r1, r2), "identical rosters must share one &'static UnitTable");
+        assert!(!r1.is_canonical_classic);
+        assert_eq!(r1.max_range, 3);
+        assert!(r1.has_non_necro_unsummon);
+        assert!(r1.is_occupied(Unit::NECROMANCER));
+        assert!(r1.is_occupied(Unit::ZOMBIE));
+        assert!(r1.is_occupied(Unit::slot(7)));
+        assert!(r1.is_occupied(Unit::slot(23)));
+        assert!(!r1.is_occupied(Unit::slot(0)));
+        assert_eq!(r1.stats(Unit::slot(7)).attack, Attack::Unsummon);
+        assert_eq!(r1.stats(Unit::slot(7)).range, 3);
+        assert_ne!(r1.hash64, CLASSIC_UNIT_TABLE.hash64);
+    }
+
+    #[test]
+    fn adopted_catalog_parity_and_classic_serpent_difference() {
+        assert_eq!(ADOPTED_CATALOG.len(), 15);
+        for entry in &ADOPTED_CATALOG {
+            assert!(
+                entry.def.is_valid_slot(),
+                "catalog entry {} must be valid",
+                entry.name
+            );
+            assert!(unit_power(entry.def) > 0.0);
+        }
+        // Catalog serpent has spawn=true (`minions-python`), while CLASSIC_SERPENT has spawn=false.
+        let cat_serpent = ADOPTED_CATALOG
+            .iter()
+            .find(|e| e.name == "serpent")
+            .expect("serpent in catalog");
+        assert!(cat_serpent.def.is_spawn());
+        assert!(!CLASSIC_SERPENT.is_spawn());
+
+        // Banshee (minions-python exact parity): 5/3, 9/2, s2 r1, fly, pers.
+        let banshee = ADOPTED_CATALOG
+            .iter()
+            .find(|e| e.name == "banshee")
+            .expect("banshee in catalog");
+        assert_eq!(banshee.def.attack_dmg, 9);
+        assert_eq!(banshee.def.defense, 2);
+        assert_eq!(banshee.def.speed, 2);
+        assert_eq!(banshee.def.range, 1);
+        assert!(banshee.def.is_flying());
+        assert!(banshee.def.is_persistent());
+
+        // Harpy: range 2, speed 2, flying.
+        let harpy = ADOPTED_CATALOG
+            .iter()
+            .find(|e| e.name == "harpy")
+            .expect("harpy in catalog");
+        assert_eq!(harpy.def.range, 2);
+        assert_eq!(harpy.def.speed, 2);
+        assert!(harpy.def.is_flying());
+    }
+
+    #[test]
+    fn generate_random_unit_and_sample_roster_invariants() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x5EED_CAFE);
+        let mut existing = Vec::new();
+        for i in 0..40 {
+            let turn = (i % 60) as u32 + 1;
+            let u = generate_random_unit(&mut rng, turn, &existing);
+            assert!(u.is_valid_slot(), "generated unit must be valid: {u:?}");
+            assert!((1..=20).contains(&u.defense));
+            if u.is_unsummon() {
+                assert_eq!(u.attack_dmg, 0);
+            } else {
+                assert!((1..=20).contains(&u.attack_dmg));
+            }
+            assert!((1..=3).contains(&u.speed));
+            assert!((1..=3).contains(&u.range));
+            assert!(u.cost >= 1 && u.rebate < u.cost);
+            existing.push(u);
+        }
+
+        // Novelty selection picks the candidate least similar to `existing`.
+        let cands = [CLASSIC_SKELETON, CLASSIC_WARG];
+        let picked = select_least_similar_unit_design(&cands, &[CLASSIC_SKELETON]);
+        assert_eq!(picked, CLASSIC_WARG);
+
+        // Classic & Asym4 deterministic helpers.
+        let (cr, ca) = classic_roster();
+        assert!(cr.is_canonical_classic);
+        assert_eq!(ca, [CLASSIC_AVAIL, CLASSIC_AVAIL]);
+        let (ar, aa) = asym4_kw_vs_rg_roster();
+        assert!(ptr_eq(ar, &CLASSIC_UNIT_TABLE));
+        assert_eq!(aa[0] & aa[1], 1u32 << Unit::ZOMBIE.0);
+        assert_eq!(aa[0] | aa[1], CLASSIC_AVAIL);
+
+        // All four `RosterKind` variants obey slot, avail, and >=2-buyable invariants.
+        for kind in [
+            RosterKind::Classic,
+            RosterKind::Asym4,
+            RosterKind::Catalog,
+            RosterKind::Random,
+        ] {
+            for _ in 0..30 {
+                let (roster, avail) = sample_roster(&mut rng, kind);
+                let occ_slots = (roster.occupied_mask >> 2).count_ones();
+                match kind {
+                    RosterKind::Classic | RosterKind::Asym4 => assert_eq!(occ_slots, 4),
+                    RosterKind::Catalog => assert!((4..=12).contains(&occ_slots)),
+                    RosterKind::Random => assert!((2..=16).contains(&occ_slots)),
+                }
+                for side in 0..2 {
+                    assert_eq!(avail[side] & 1, 0, "necromancer bit 0 must be 0");
+                    assert_ne!(avail[side] & (1 << 1), 0, "zombie bit 1 must be 1");
+                    assert_eq!(
+                        avail[side] & !roster.occupied_mask,
+                        0,
+                        "avail bits must be subset of occupied slots"
+                    );
+                    assert!(
+                        avail[side].count_ones() >= 2,
+                        "each side must have >= 2 buyable units"
+                    );
+                }
+            }
         }
     }
 }

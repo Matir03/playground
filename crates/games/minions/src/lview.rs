@@ -34,14 +34,14 @@
 //! [`net_slot`] maps a variable's choice to its slot.
 
 use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
-use crate::game::{byte_mask, MinionsState, MAX_TURNS};
+use crate::game::{byte_mask, cell_side, cell_unit, MinionsState, MAX_TURNS};
 use crate::map::{NO_CELL, NUM_CELLS};
 use crate::steps::{write_mp_scalars, Stage, StepState, MAX_ACTIVE, N_SCALARS};
 use crate::turn::{
     move_dest_opt, TurnSpec, MOVE_EXILE, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY,
     TARGET_UNSUMMON,
 };
-use crate::units::{BUYABLE, NUM_UNITS, UNIT_STATS};
+use crate::units::{Unit, BUYABLE, LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, NUM_BUYABLE, NUM_UNITS};
 
 pub const LV_UNITS: usize = 0;
 pub const LV_GRAVE: usize = 12;
@@ -56,64 +56,23 @@ pub const LV_SCALARS: usize = 13;
 pub const LV_PLANES_V2: usize = 26;
 pub const LV_SCALARS_V2: usize = 16;
 
-/// Unit cost indexed by `MinionsState::cells[c]` (`0` = empty, `1..=6` = side 0, `7..=12` = side 1).
-const CELL_COST: [i32; 1 + 2 * NUM_UNITS] = {
-    let mut t = [0i32; 1 + 2 * NUM_UNITS];
-    let mut u = 0;
-    while u < NUM_UNITS {
-        let cost = UNIT_STATS[u].cost as i32;
-        t[1 + u] = cost;
-        t[1 + NUM_UNITS + u] = cost;
-        u += 1;
-    }
-    t
-};
+#[inline]
+fn legacy_unit_plane(cell: u8) -> usize {
+    let side = usize::from(cell_side(cell));
+    let u = cell_unit(cell).index();
+    debug_assert!(u < LEGACY_NUM_UNITS);
+    LV_UNITS + side * LEGACY_NUM_UNITS + u
+}
 
-/// Unit kill rebate indexed by `MinionsState::cells[c]`.
-const CELL_REBATE: [u16; 1 + 2 * NUM_UNITS] = {
-    let mut t = [0u16; 1 + 2 * NUM_UNITS];
-    let mut u = 0;
-    while u < NUM_UNITS {
-        let rebate = UNIT_STATS[u].rebate;
-        t[1 + u] = rebate;
-        t[1 + NUM_UNITS + u] = rebate;
-        u += 1;
-    }
-    t
-};
+#[inline]
+fn cell_cost(base: &MinionsState, cell: u8) -> i32 {
+    base.stats(cell_unit(cell)).cost as i32
+}
 
-/// Buyable unit cost indexed by reinforcement slot (`0..BUYABLE.len()`).
-const BUYABLE_COST: [i32; BUYABLE.len()] = {
-    let mut t = [0i32; BUYABLE.len()];
-    let mut s = 0;
-    while s < BUYABLE.len() {
-        t[s] = UNIT_STATS[BUYABLE[s] as usize].cost as i32;
-        s += 1;
-    }
-    t
-};
-
-/// Whether each reinforcement slot is persistent (its V1 reinforcement scalar is
-/// replaced by a tactical scalar in `lview_v2`).
-const BUYABLE_PERSISTENT: [bool; BUYABLE.len()] = {
-    let mut t = [false; BUYABLE.len()];
-    let mut s = 0;
-    while s < BUYABLE.len() {
-        t[s] = UNIT_STATS[BUYABLE[s] as usize].persistent;
-        s += 1;
-    }
-    t
-};
-
-// `post_only_scalars` overwrites sc[3], sc[6], sc[8], sc[11], which are the exact
-// 4 persistent reinforcement slots (side 0/1 x slots 1 and 4).
-const _: () = assert!(
-    !BUYABLE_PERSISTENT[0]
-        && BUYABLE_PERSISTENT[1]
-        && !BUYABLE_PERSISTENT[2]
-        && !BUYABLE_PERSISTENT[3]
-        && BUYABLE_PERSISTENT[4]
-);
+#[inline]
+fn cell_rebate(base: &MinionsState, cell: u8) -> u16 {
+    base.stats(cell_unit(cell)).rebate
+}
 
 pub const FATE_SLOTS: usize = 3;
 pub const MOVE_SLOTS: usize = N_OFFSETS;
@@ -204,12 +163,12 @@ pub(crate) fn precompute_base(base: &MinionsState, v2: bool) -> BasePrecomp {
         let cell = base.cells[c as usize];
         if cell != 0 {
             if len < MAX_ACTIVE {
-                base_act[len] = ((LV_UNITS + (cell - 1) as usize) * NUM_CELLS + c as usize) as u16;
+                base_act[len] = (legacy_unit_plane(cell) * NUM_CELLS + c as usize) as u16;
                 len += 1;
             }
             if v2 {
                 if cell <= NUM_UNITS as u8 {
-                    board_nw[0] += CELL_COST[cell as usize];
+                    board_nw[0] += cell_cost(base, cell);
                     my_bb |= bit(c);
                     if cell == 1 {
                         if my_necro.is_some() {
@@ -218,7 +177,7 @@ pub(crate) fn precompute_base(base: &MinionsState, v2: bool) -> BasePrecomp {
                         my_necro = Some(c);
                     }
                 } else {
-                    board_nw[1] += CELL_COST[cell as usize];
+                    board_nw[1] += cell_cost(base, cell);
                     opp_bb |= bit(c);
                     if cell == 1 + NUM_UNITS as u8 {
                         if opp_necro.is_some() {
@@ -325,10 +284,10 @@ fn encode_impl<const V2: bool>(
     for c in cells(occ | gy | water) {
         let cell = base.cells[c as usize];
         if cell != 0 {
-            act.push(((LV_UNITS + (cell - 1) as usize) * NUM_CELLS + c as usize) as u16);
+            act.push((legacy_unit_plane(cell) * NUM_CELLS + c as usize) as u16);
             if V2 {
                 if cell <= NUM_UNITS as u8 {
-                    board_nw[0] += CELL_COST[cell as usize];
+                    board_nw[0] += cell_cost(base, cell);
                     my_bb |= bit(c);
                     if cell == 1 {
                         if my_necro.is_some() {
@@ -337,7 +296,7 @@ fn encode_impl<const V2: bool>(
                         my_necro = Some(c);
                     }
                 } else {
-                    board_nw[1] += CELL_COST[cell as usize];
+                    board_nw[1] += cell_cost(base, cell);
                     opp_bb |= bit(c);
                     if cell == 1 + NUM_UNITS as u8 {
                         if opp_necro.is_some() {
@@ -378,7 +337,7 @@ fn base_planes_only(base: &MinionsState, act: &mut Vec<u16>) {
     for c in cells(occ | gy | water) {
         let cell = base.cells[c as usize];
         if cell != 0 {
-            act.push(((LV_UNITS + (cell - 1) as usize) * NUM_CELLS + c as usize) as u16);
+            act.push((legacy_unit_plane(cell) * NUM_CELLS + c as usize) as u16);
         }
         if has(gy, c) {
             act.push((LV_GRAVE * NUM_CELLS + c as usize) as u16);
@@ -425,8 +384,10 @@ fn decided_planes_impl<const V2: bool>(
         };
         let cell = base.cells[f as usize];
         if cell != 0 && (dest as usize) < NUM_CELLS {
-            let u = ((cell - 1) % NUM_UNITS as u8) as usize;
-            push(LV_FINAL + u, dest);
+            let u = cell_unit(cell).index();
+            if u < LEGACY_NUM_UNITS {
+                push(LV_FINAL + u, dest);
+            }
         }
     }
     for c in cells(spawns) {
@@ -437,7 +398,7 @@ fn decided_planes_impl<const V2: bool>(
             }
             continue;
         }
-        if (code as usize) >= NUM_UNITS {
+        if (code as usize) >= LEGACY_NUM_UNITS {
             continue;
         }
         push(LV_FINAL + code as usize, c);
@@ -472,11 +433,11 @@ fn scalars_with_board<const V2: bool>(
         let t = d.spec.targets[e as usize];
         let cell = base.cells[e as usize];
         if cell != 0 {
-            let side = usize::from(cell > NUM_UNITS as u8);
+            let side = usize::from(cell_side(cell));
             if t == TARGET_KILL {
-                money[side] = money[side].saturating_add(CELL_REBATE[cell as usize]);
+                money[side] = money[side].saturating_add(cell_rebate(base, cell));
             } else if t == TARGET_UNSUMMON {
-                let u_idx = ((cell - 1) % NUM_UNITS as u8) as usize;
+                let u_idx = cell_unit(cell).index();
                 if u_idx > 0 {
                     reinf[side][u_idx - 1] = reinf[side][u_idx - 1].saturating_add(1);
                 }
@@ -493,14 +454,14 @@ fn scalars_with_board<const V2: bool>(
         if reinf[0][slot] > 0 {
             reinf[0][slot] -= 1;
         } else {
-            money[0] = money[0].saturating_sub(UNIT_STATS[code as usize].cost);
+            money[0] = money[0].saturating_sub(base.stats(Unit(code)).cost);
         }
     }
     sc.fill(0.0);
     sc[0] = f32::from(money[0]) / 10.0;
     sc[1] = f32::from(money[1]) / 10.0;
     for (side, r) in reinf.iter().enumerate() {
-        for (slot, &n) in r.iter().enumerate() {
+        for (slot, &n) in r[..LEGACY_NUM_BUYABLE].iter().enumerate() {
             sc[2 + side * 5 + slot] = f32::from(n);
         }
     }
@@ -532,7 +493,7 @@ fn v2_board_scalars_from_summary(
     base: &MinionsState,
     d: &Decided,
     money: &[u16; 2],
-    reinf: &[[u8; BUYABLE.len()]; 2],
+    reinf: &[[u8; NUM_BUYABLE]; 2],
     board_nw: [i32; 2],
     base_my_bb: Bb,
     base_opp_bb: Bb,
@@ -546,7 +507,9 @@ fn v2_board_scalars_from_summary(
     ];
     for side in 0..2 {
         for (slot, &n) in reinf[side].iter().enumerate() {
-            nw[side] += i32::from(n) * BUYABLE_COST[slot];
+            if n > 0 {
+                nw[side] += i32::from(n) * base.stats(BUYABLE[slot]).cost as i32;
+            }
         }
     }
 
@@ -556,7 +519,7 @@ fn v2_board_scalars_from_summary(
     for c in cells(moved_my) {
         let k = d.spec.moves[c as usize];
         if k == MOVE_EXILE {
-            nw[0] -= CELL_COST[base.cells[c as usize] as usize];
+            nw[0] -= cell_cost(base, base.cells[c as usize]);
             if base_my_necro == Some(c) {
                 my_necro = None;
             }
@@ -584,7 +547,7 @@ fn v2_board_scalars_from_summary(
             d.spec.targets[c as usize],
             TARGET_KILL | TARGET_UNSUMMON
         ) {
-            nw[1] -= CELL_COST[base.cells[c as usize] as usize];
+            nw[1] -= cell_cost(base, base.cells[c as usize]);
             opp_bb &= !bit(c);
             if base_opp_necro == Some(c) {
                 opp_necro = None;
@@ -595,7 +558,7 @@ fn v2_board_scalars_from_summary(
     for c in cells(d.spawns) {
         let code = d.spec.spawns[c as usize];
         if code != 0 && (code as usize) < NUM_UNITS {
-            nw[0] += UNIT_STATS[code as usize].cost as i32;
+            nw[0] += base.stats(Unit(code)).cost as i32;
             my_bb |= bit(c);
         }
     }
@@ -616,13 +579,15 @@ fn v2_board_scalars(
     base: &MinionsState,
     d: &Decided,
     money: &[u16; 2],
-    reinf: &[[u8; BUYABLE.len()]; 2],
+    reinf: &[[u8; NUM_BUYABLE]; 2],
     sc: &mut [f32; N_SCALARS],
 ) {
     let mut nw = [i32::from(money[0]), i32::from(money[1])];
     for side in 0..2 {
         for (slot, &n) in reinf[side].iter().enumerate() {
-            nw[side] += i32::from(n) * BUYABLE_COST[slot];
+            if n > 0 {
+                nw[side] += i32::from(n) * base.stats(BUYABLE[slot]).cost as i32;
+            }
         }
     }
     let mut my_bb: Bb = 0;
@@ -637,7 +602,7 @@ fn v2_board_scalars(
                 if k == MOVE_EXILE {
                     continue;
                 }
-                nw[0] += CELL_COST[cell as usize];
+                nw[0] += cell_cost(base, cell);
                 let dest = if k == NO_MOVE {
                     c
                 } else {
@@ -650,7 +615,7 @@ fn v2_board_scalars(
                     }
                 }
             } else {
-                nw[0] += CELL_COST[cell as usize];
+                nw[0] += cell_cost(base, cell);
                 my_bb |= bit(c);
                 if cell == 1 {
                     my_necro = Some(c);
@@ -663,7 +628,7 @@ fn v2_board_scalars(
                     TARGET_KILL | TARGET_UNSUMMON
                 );
             if !removed {
-                nw[1] += CELL_COST[cell as usize];
+                nw[1] += cell_cost(base, cell);
                 opp_bb |= bit(c);
                 if cell == 1 + NUM_UNITS as u8 {
                     opp_necro = Some(c);
@@ -674,7 +639,7 @@ fn v2_board_scalars(
     for c in cells(d.spawns) {
         let code = d.spec.spawns[c as usize];
         if code != 0 && (code as usize) < NUM_UNITS {
-            nw[0] += UNIT_STATS[code as usize].cost as i32;
+            nw[0] += base.stats(Unit(code)).cost as i32;
             my_bb |= bit(c);
         }
     }
@@ -892,8 +857,8 @@ fn post_only_scalars<const V2: bool>(
     sc[0] = f32::from(p.money[0]) / 10.0;
     sc[1] = f32::from(p.money[1]) / 10.0;
     for (side, r) in p.reinforcements.iter().enumerate() {
-        for (slot, &n) in r.iter().enumerate() {
-            if V2 && BUYABLE_PERSISTENT[slot] {
+        for (slot, &n) in r[..LEGACY_NUM_BUYABLE].iter().enumerate() {
+            if V2 && p.stats(BUYABLE[slot]).persistent {
                 continue;
             }
             sc[2 + side * 5 + slot] = f32::from(n);
@@ -905,7 +870,9 @@ fn post_only_scalars<const V2: bool>(
         let mut nw = [i32::from(p.money[0]), i32::from(p.money[1])];
         for side in 0..2 {
             for (slot, &n) in p.reinforcements[side].iter().enumerate() {
-                nw[side] += i32::from(n) * BUYABLE_COST[slot];
+                if n > 0 {
+                    nw[side] += i32::from(n) * p.stats(BUYABLE[slot]).cost as i32;
+                }
             }
         }
         let mut my_bb: Bb = 0;
@@ -915,13 +882,13 @@ fn post_only_scalars<const V2: bool>(
         for c in cells(byte_mask(&p.cells, 1, 2 * NUM_UNITS as u8)) {
             let cell = p.cells[c as usize];
             if cell <= NUM_UNITS as u8 {
-                nw[0] += CELL_COST[cell as usize];
+                nw[0] += cell_cost(p, cell);
                 my_bb |= bit(c);
                 if cell == 1 && my_necro.is_none() {
                     my_necro = Some(c);
                 }
             } else {
-                nw[1] += CELL_COST[cell as usize];
+                nw[1] += cell_cost(p, cell);
                 opp_bb |= bit(c);
                 if cell == 1 + NUM_UNITS as u8 && opp_necro.is_none() {
                     opp_necro = Some(c);
@@ -1034,10 +1001,10 @@ mod tests {
         generate_random_map, idx, DEFAULT_GRAVEYARD_BB, GRAVEYARD_XY, NECRO_START, NEIGHBORS,
         NO_CELL,
     };
-    use crate::units::{Unit, NUM_UNITS};
+    use crate::units::{Unit, LEGACY_NUM_BUYABLE, NUM_UNITS};
 
     fn put_piece(s: &mut MinionsState, cell: u8, side: u8, u: Unit) {
-        s.cells[cell as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+        s.cells[cell as usize] = 1 + u.0 + NUM_UNITS as u8 * side;
     }
 
     fn v1_ref(s: &StepState) -> (Vec<u16>, [f32; N_SCALARS]) {
@@ -1046,7 +1013,7 @@ mod tests {
         let mut push = |p: usize, c: u8| act.push((p * NUM_CELLS + c as usize) as u16);
         for c in 0..NUM_CELLS as u8 {
             if let Some((side, u)) = s.base.piece_at(c) {
-                push(LV_UNITS + side as usize * 6 + u as usize, c);
+                push(LV_UNITS + side as usize * 6 + u.index(), c);
             }
             if has(s.base.graveyards, c) {
                 push(LV_GRAVE, c);
@@ -1076,7 +1043,7 @@ mod tests {
                 move_dest_opt(f as usize, k).map_or(NO_CELL, |x| x as u8)
             };
             if let (Some((_, u)), true) = (s.base.piece_at(f), (dest as usize) < NUM_CELLS) {
-                push(LV_FINAL + u as usize, dest);
+                push(LV_FINAL + u.index(), dest);
             }
         }
         for c in cells(d.spawns) {
@@ -1084,7 +1051,7 @@ mod tests {
             let Some(u) = (code != 0).then(|| Unit::from_index(code)).flatten() else {
                 continue;
             };
-            push(LV_FINAL + u as usize, c);
+            push(LV_FINAL + u.index(), c);
             push(LV_SPAWNED, c);
         }
         act.truncate(MAX_ACTIVE);
@@ -1094,7 +1061,7 @@ mod tests {
             let t = d.spec.targets[e as usize];
             if let Some((side, u)) = s.base.piece_at(e) {
                 if t == TARGET_KILL {
-                    money[side as usize] = money[side as usize].saturating_add(u.stats().rebate);
+                    money[side as usize] = money[side as usize].saturating_add(s.base.stats(u).rebate);
                 } else if t == TARGET_UNSUMMON {
                     if let Some(slot) = u.reinforcement_slot() {
                         reinf[side as usize][slot] = reinf[side as usize][slot].saturating_add(1);
@@ -1111,7 +1078,7 @@ mod tests {
                 if reinf[0][slot] > 0 {
                     reinf[0][slot] -= 1;
                 } else {
-                    money[0] = money[0].saturating_sub(u.stats().cost);
+                    money[0] = money[0].saturating_sub(s.base.stats(u).cost);
                 }
             }
         }
@@ -1119,7 +1086,7 @@ mod tests {
         sc[0] = f32::from(money[0]) / 10.0;
         sc[1] = f32::from(money[1]) / 10.0;
         for (side, r) in reinf.iter().enumerate() {
-            for (slot, &n) in r.iter().enumerate() {
+            for (slot, &n) in r[..LEGACY_NUM_BUYABLE].iter().enumerate() {
                 sc[2 + side * 5 + slot] = f32::from(n);
             }
         }
@@ -1129,7 +1096,7 @@ mod tests {
             sc[0] = f32::from(p.money[0]) / 10.0;
             sc[1] = f32::from(p.money[1]) / 10.0;
             for (side, r) in p.reinforcements.iter().enumerate() {
-                for (slot, &n) in r.iter().enumerate() {
+                for (slot, &n) in r[..LEGACY_NUM_BUYABLE].iter().enumerate() {
                     sc[2 + side * 5 + slot] = f32::from(n);
                 }
             }
@@ -1207,8 +1174,8 @@ mod tests {
         real.cells.fill(0);
         let my_necro = NECRO_START[0];
         let opp_necro = NECRO_START[1];
-        put_piece(&mut real, my_necro, 0, Unit::Necromancer);
-        put_piece(&mut real, opp_necro, 1, Unit::Necromancer);
+        put_piece(&mut real, my_necro, 0, Unit::NECROMANCER);
+        put_piece(&mut real, opp_necro, 1, Unit::NECROMANCER);
 
         let my_nbs: Vec<u8> = NEIGHBORS[my_necro as usize]
             .iter()
@@ -1221,12 +1188,12 @@ mod tests {
             .filter(|&c| c != NO_CELL)
             .collect();
         // Put 1 friendly Skeleton adjacent to our Necro, and 1 enemy Zombie adjacent to our Necro (so 4 of 6 nbs empty!).
-        put_piece(&mut real, my_nbs[0], 0, Unit::Skeleton);
+        put_piece(&mut real, my_nbs[0], 0, Unit::SKELETON);
         let adj_enemy = my_nbs[1];
-        put_piece(&mut real, adj_enemy, 1, Unit::Skeleton);
+        put_piece(&mut real, adj_enemy, 1, Unit::SKELETON);
         // Surround opp_necro with 5 enemy Zombies (1 empty escape hex!).
         for &c in opp_nbs.iter().take(5) {
-            put_piece(&mut real, c, 1, Unit::Zombie);
+            put_piece(&mut real, c, 1, Unit::ZOMBIE);
         }
         // Put a friendly Warg on graveyard 0, and an enemy Warg on graveyard 1 & 2 (choosing ones that don't collide).
         let gys: Vec<u8> = GRAVEYARD_XY.iter().map(|&(x, y)| idx(x, y)).collect();
@@ -1237,10 +1204,10 @@ mod tests {
                 continue;
             }
             if placed_my_gy == 0 {
-                put_piece(&mut real, g, 0, Unit::Warg);
+                put_piece(&mut real, g, 0, Unit::WARG);
                 placed_my_gy += 1;
             } else if placed_opp_gy < 2 {
-                put_piece(&mut real, g, 1, Unit::Warg);
+                put_piece(&mut real, g, 1, Unit::WARG);
                 placed_opp_gy += 1;
             }
         }
@@ -1418,7 +1385,7 @@ mod tests {
         let mut push = |p: usize, c: u8| act.push((p * NUM_CELLS + c as usize) as u16);
         for c in 0..NUM_CELLS as u8 {
             if let Some((side, u)) = base.piece_at(c) {
-                push(LV_UNITS + side as usize * 6 + u as usize, c);
+                push(LV_UNITS + side as usize * 6 + u.index(), c);
             }
             if has(base.graveyards, c) {
                 push(LV_GRAVE, c);
@@ -1448,7 +1415,7 @@ mod tests {
                 move_dest_opt(f as usize, k).map_or(NO_CELL, |x| x as u8)
             };
             if let (Some((_, u)), true) = (base.piece_at(f), (dest as usize) < NUM_CELLS) {
-                push(LV_FINAL + u as usize, dest);
+                push(LV_FINAL + u.index(), dest);
             }
         }
         for c in cells(d.spawns) {
@@ -1462,7 +1429,7 @@ mod tests {
             let Some(u) = Unit::from_index(code) else {
                 continue;
             };
-            push(LV_FINAL + u as usize, c);
+            push(LV_FINAL + u.index(), c);
             push(LV_SPAWNED, c);
         }
         act.truncate(MAX_ACTIVE);
@@ -1476,7 +1443,7 @@ mod tests {
             let t = d.spec.targets[e as usize];
             if let Some((side, u)) = base.piece_at(e) {
                 if t == TARGET_KILL {
-                    money[side as usize] = money[side as usize].saturating_add(u.stats().rebate);
+                    money[side as usize] = money[side as usize].saturating_add(base.stats(u).rebate);
                 } else if t == TARGET_UNSUMMON {
                     if let Some(slot) = u.reinforcement_slot() {
                         reinf[side as usize][slot] = reinf[side as usize][slot].saturating_add(1);
@@ -1493,7 +1460,7 @@ mod tests {
                 if reinf[0][slot] > 0 {
                     reinf[0][slot] -= 1;
                 } else {
-                    money[0] = money[0].saturating_sub(u.stats().cost);
+                    money[0] = money[0].saturating_sub(base.stats(u).cost);
                 }
             }
         }
@@ -1501,7 +1468,7 @@ mod tests {
         sc[0] = f32::from(money[0]) / 10.0;
         sc[1] = f32::from(money[1]) / 10.0;
         for (side, r) in reinf.iter().enumerate() {
-            for (slot, &n) in r.iter().enumerate() {
+            for (slot, &n) in r[..LEGACY_NUM_BUYABLE].iter().enumerate() {
                 sc[2 + side * 5 + slot] = f32::from(n);
             }
         }
@@ -1511,7 +1478,7 @@ mod tests {
             let mut nw = [i32::from(money[0]), i32::from(money[1])];
             for side in 0..2 {
                 for (slot, &n) in reinf[side].iter().enumerate() {
-                    nw[side] += i32::from(n) * i32::from(BUYABLE[slot].stats().cost);
+                    nw[side] += i32::from(n) * i32::from(base.stats(BUYABLE[slot]).cost);
                 }
             }
             let mut my_bb: Bb = 0;
@@ -1528,7 +1495,7 @@ mod tests {
                         if k == MOVE_EXILE {
                             continue;
                         }
-                        nw[0] += i32::from(u.stats().cost);
+                        nw[0] += i32::from(base.stats(u).cost);
                         let dest = if k == NO_MOVE {
                             c
                         } else {
@@ -1536,14 +1503,14 @@ mod tests {
                         };
                         if (dest as usize) < NUM_CELLS {
                             my_bb |= bit(dest);
-                            if u == Unit::Necromancer {
+                            if u == Unit::NECROMANCER {
                                 my_necro = Some(dest);
                             }
                         }
                     } else {
-                        nw[0] += i32::from(u.stats().cost);
+                        nw[0] += i32::from(base.stats(u).cost);
                         my_bb |= bit(c);
-                        if u == Unit::Necromancer {
+                        if u == Unit::NECROMANCER {
                             my_necro = Some(c);
                         }
                     }
@@ -1554,9 +1521,9 @@ mod tests {
                             TARGET_KILL | TARGET_UNSUMMON
                         );
                     if !removed {
-                        nw[1] += i32::from(u.stats().cost);
+                        nw[1] += i32::from(base.stats(u).cost);
                         opp_bb |= bit(c);
-                        if u == Unit::Necromancer {
+                        if u == Unit::NECROMANCER {
                             opp_necro = Some(c);
                         }
                     }
@@ -1565,7 +1532,7 @@ mod tests {
             for c in cells(d.spawns) {
                 let code = d.spec.spawns[c as usize];
                 if let Some(u) = (code != 0).then(|| Unit::from_index(code)).flatten() {
-                    nw[0] += i32::from(u.stats().cost);
+                    nw[0] += i32::from(base.stats(u).cost);
                     my_bb |= bit(c);
                 }
             }
@@ -1586,8 +1553,8 @@ mod tests {
             sc[0] = f32::from(p.money[0]) / 10.0;
             sc[1] = f32::from(p.money[1]) / 10.0;
             for (side, r) in p.reinforcements.iter().enumerate() {
-                for (slot, &n) in r.iter().enumerate() {
-                    if v2 && BUYABLE[slot].stats().persistent {
+                for (slot, &n) in r[..LEGACY_NUM_BUYABLE].iter().enumerate() {
+                    if v2 && p.stats(BUYABLE[slot]).persistent {
                         continue;
                     }
                     sc[2 + side * 5 + slot] = f32::from(n);
@@ -1599,7 +1566,7 @@ mod tests {
                 let empty = FULL & !(my_bb | opp_bb | p.water);
                 let necro_esc = |side: u8, bb: Bb| -> u32 {
                     for c in cells(bb) {
-                        if p.piece_at(c) == Some((side, Unit::Necromancer)) {
+                        if p.piece_at(c) == Some((side, Unit::NECROMANCER)) {
                             return (dilate(bit(c)) & empty).count_ones();
                         }
                     }
@@ -1724,7 +1691,7 @@ mod tests {
             .copied()
             .find(|&c| c != NO_CELL && edge.cells[c as usize] != 0)
             .unwrap_or(0);
-        put_piece(&mut edge, nb0, 0, Unit::Necromancer);
+        put_piece(&mut edge, nb0, 0, Unit::NECROMANCER);
         let mut edge_st = StepState::begin(&edge, 999);
         while edge_st.stage == Stage::Fates {
             let opts = edge_st.options();
@@ -1944,9 +1911,9 @@ mod tests {
             real.money = [7, 4];
             // Occupy 2 graveyards for side 0 and 1 for side 1 on the RANDOM map.
             let g_cells: Vec<u8> = cells(gy).collect();
-            put_piece(&mut real, g_cells[0], 0, Unit::Warg);
-            put_piece(&mut real, g_cells[1], 0, Unit::Serpent);
-            put_piece(&mut real, g_cells[2], 1, Unit::Warg);
+            put_piece(&mut real, g_cells[0], 0, Unit::WARG);
+            put_piece(&mut real, g_cells[1], 0, Unit::SERPENT);
+            put_piece(&mut real, g_cells[2], 1, Unit::WARG);
             real.prime_nw_hist();
 
             let mut s = StepState::begin(&real, 100 + trial);
@@ -2029,8 +1996,8 @@ mod tests {
         real.money = [6, 4];
         let my_necro = NECRO_START[0];
         let opp_necro = NECRO_START[1];
-        put_piece(&mut real, my_necro, 0, Unit::Necromancer);
-        put_piece(&mut real, opp_necro, 1, Unit::Necromancer);
+        put_piece(&mut real, my_necro, 0, Unit::NECROMANCER);
+        put_piece(&mut real, opp_necro, 1, Unit::NECROMANCER);
 
         let my_nbs: Vec<u8> = NEIGHBORS[my_necro as usize]
             .iter()
@@ -2047,7 +2014,7 @@ mod tests {
         let mut water = bit(my_nbs[0]) | bit(my_nbs[1]) | bit(opp_nbs[0]) | bit(opp_nbs[1]) | bit(opp_nbs[2]);
         real.graveyards &= !water;
         real.water = water;
-        put_piece(&mut real, my_nbs[0], 0, Unit::Skeleton);
+        put_piece(&mut real, my_nbs[0], 0, Unit::SKELETON);
         real.prime_nw_hist();
 
         let expected_my_esc = (my_nbs.len() - 2) as f32 / 6.0;
@@ -2259,7 +2226,7 @@ mod exile_tests {
     use crate::units::{Unit, NUM_UNITS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
-        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+        s.cells[c as usize] = 1 + u.0 + NUM_UNITS as u8 * side;
     }
 
     #[test]
@@ -2286,11 +2253,11 @@ mod exile_tests {
         let c_z0 = idx(2, 0);
         let c_n1 = idx((N - 1) as u8, (N - 1) as u8);
         s.graveyards = bit(c_k0) | bit(c_k1);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_k0, 0, Unit::Skeleton);
-        put(&mut s, c_k1, 0, Unit::Skeleton);
-        put(&mut s, c_z0, 0, Unit::Zombie);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_k0, 0, Unit::SKELETON);
+        put(&mut s, c_k1, 0, Unit::SKELETON);
+        put(&mut s, c_z0, 0, Unit::ZOMBIE);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
 
         let mut st = StepState::begin(&s, 1);
         while st.stage == Stage::Fates {

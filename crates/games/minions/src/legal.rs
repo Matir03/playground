@@ -48,7 +48,7 @@ use crate::turn::{
     kill_damage_against, move_dest_opt, TurnSpec, MOVE_DEST, MOVE_EXILE, NO_MOVE, N_OFFSETS,
     TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
-use crate::units::{Attack, Unit};
+use crate::units::{Attack, RosterRef, Unit};
 use playground_core::Game;
 
 /// A commitment on one enemy.
@@ -147,7 +147,7 @@ impl Root {
         let mut reach = Vec::with_capacity(friends.len());
         let mut at_cell: Vec<Vec<(u16, u16)>> = vec![Vec::new(); NUM_CELLS];
         for (fi, f) in friends.iter().enumerate() {
-            let st = f.unit.stats();
+            let st = base.stats(f.unit);
             // dests[c] = minimal blocker sets for ending on c
             let mut sets: Vec<Option<Vec<Bb>>> = vec![None; NUM_CELLS];
             sets[f.cell as usize] = Some(vec![0]);
@@ -187,12 +187,12 @@ impl Root {
             }
             reach.push(ds);
         }
-        let enemy_necro = enemies.iter().position(|e| e.unit.stats().necromancer);
-        let own_necro = friends.iter().position(|f| f.unit.stats().necromancer);
+        let enemy_necro = enemies.iter().position(|e| base.stats(e.unit).necromancer);
+        let own_necro = friends.iter().position(|f| base.stats(f.unit).necromancer);
         let non_necro_mask = friends
             .iter()
             .enumerate()
-            .filter(|(_, f)| !f.unit.stats().necromancer)
+            .filter(|(_, f)| !base.stats(f.unit).necromancer)
             .fold(0u128, |m, (fi, _)| m | bit(fi as u8));
         let mut di_of = vec![[u8::MAX; NUM_CELLS]; friends.len()];
         let mut free_bb = vec![0 as Bb; friends.len()];
@@ -218,10 +218,13 @@ impl Root {
                     }
                     for &(f, di) in &at_cell[h as usize] {
                         let fr = friends[f as usize];
-                        if fr.unit.stats().lumbering && h != fr.cell {
+                        if base.stats(fr.unit).lumbering && h != fr.cell {
                             continue;
                         }
-                        let (kd, un) = (kill_dmg(fr.unit, en.unit), can_unsummon(fr.unit, en.unit));
+                        let (kd, un) = (
+                            kill_dmg(base.roster, fr.unit, en.unit),
+                            can_unsummon(base.roster, fr.unit, en.unit),
+                        );
                         if kd > 0 || un {
                             v.push((h, f, di, kd, un));
                         }
@@ -344,23 +347,23 @@ enum Mode {
 }
 
 /// Damage `f` contributes toward killing `e` (0: none; an unsummon on a non-persistent unit is not a kill).
-fn kill_dmg(f: Unit, e: Unit) -> u32 {
-    u32::from(kill_damage_against(f, e))
+fn kill_dmg(roster: RosterRef, f: Unit, e: Unit) -> u32 {
+    u32::from(kill_damage_against(roster, f, e))
 }
 
-fn can_unsummon(f: Unit, e: Unit) -> bool {
-    matches!(f.stats().attack, Attack::Unsummon) && !e.stats().persistent
+fn can_unsummon(roster: RosterRef, f: Unit, e: Unit) -> bool {
+    matches!(roster.stats(f).attack, Attack::Unsummon) && !roster.stats(e).persistent
 }
 
-fn need(e: Unit) -> u32 {
-    u32::from(e.stats().defense)
+fn need(roster: RosterRef, e: Unit) -> u32 {
+    u32::from(roster.stats(e).defense)
 }
 
 /// True if friend `f` can be exiled under `q` (`allow_exile`, non-necromancer, not committed to end on a hex).
 #[inline]
 fn can_exile_f(root: &Root, q: &Query, f: usize) -> bool {
     q.allow_exile
-        && !root.friends[f].unit.stats().necromancer
+        && !root.base.stats(root.friends[f].unit).necromancer
         && !matches!(q.dest[f], DestCommit::At(_))
 }
 
@@ -425,7 +428,7 @@ fn committed_all_bb(q: &Query) -> Bb {
 /// ends the game before later moves execute).
 fn attacks_from_in(root: &Root, q: &Query, f: usize, cell: u8, win_only: bool) -> bool {
     let fr = root.friends[f];
-    if fr.unit.stats().lumbering && cell != fr.cell {
+    if root.base.stats(fr.unit).lumbering && cell != fr.cell {
         return false;
     }
     match q.dest[f] {
@@ -469,11 +472,11 @@ fn removable_in(root: &Root, q: &Query, e: usize, dead: Bb, kill: bool, unsummon
                 continue;
             }
             let u = root.friends[f].unit;
-            if unsummon && can_unsummon(u, en.unit) {
+            if unsummon && can_unsummon(root.base.roster, u, en.unit) {
                 return true;
             }
             if kill {
-                let d = kill_dmg(u, en.unit);
+                let d = kill_dmg(root.base.roster, u, en.unit);
                 if can_exile_f(root, q, f) {
                     if !has(exile_seen, f as u8) {
                         exile_seen |= bit(f as u8);
@@ -486,18 +489,18 @@ fn removable_in(root: &Root, q: &Query, e: usize, dead: Bb, kill: bool, unsummon
         }
         total_non_exile += best_stay;
     }
-    kill && (total_non_exile + total_exile) >= need(en.unit)
+    kill && (total_non_exile + total_exile) >= need(root.base.roster, en.unit)
 }
 
 fn removable(root: &Root, q: &Query, e: usize, dead: Bb, kill: bool, unsummon: bool) -> bool {
     removable_in(root, q, e, dead, kill, unsummon, false)
 }
 
-fn modes(f: Fate, u: Unit) -> (bool, bool) {
+fn modes(roster: RosterRef, f: Fate, u: Unit) -> (bool, bool) {
     match f {
         Fate::Kill => (true, false),
         Fate::Unsummon => (false, true),
-        Fate::Open => (true, !u.stats().persistent),
+        Fate::Open => (true, !roster.stats(u).persistent),
         Fate::Stay => (false, false),
     }
 }
@@ -572,7 +575,7 @@ fn occ_view(root: &Root, q: &Query) -> OccView {
 
 fn occupancy_reject(root: &Root, q: &Query, targets: &[(usize, Mode)], o: &OccView) -> Option<Reason> {
     for (f, dst) in q.dest.iter().enumerate() {
-        if *dst == DestCommit::Exiled && (!q.allow_exile || root.friends[f].unit.stats().necromancer) {
+        if *dst == DestCommit::Exiled && (!q.allow_exile || root.base.stats(root.friends[f].unit).necromancer) {
             return Some(Reason::MoverUnreachable(f));
         }
     }
@@ -695,13 +698,13 @@ fn occupancy_fix_in(
             let e = t.trailing_zeros() as usize;
             t &= t - 1;
             let en = root.enemies[e];
-            let (kl, un) = modes(q.fate[e], en.unit);
+            let (kl, un) = modes(root.base.roster, q.fate[e], en.unit);
             let (mut total, mut exile_total, mut uns) = (0u32, 0u32, false);
             let mut exile_seen: u128 = 0;
             // (2026-11-15) the enemy's precomputed slots ([`Root::eslots`]: neighbour hexes in order, the lumbering
             // test and the zero-damage slots done) in runs per hex; stops once removable (the verdict is the same)
             let sl = &root.eslots[e];
-            let nd = need(en.unit);
+            let nd = need(root.base.roster, en.unit);
             let mut i = 0;
             while i < sl.len() && (kl || un) {
                 let h = sl[i].0;
@@ -783,7 +786,7 @@ fn layers_in(root: &Root, q: &Query, win_only: bool) -> (Vec<u8>, Bb) {
             if layer[e] != u8::MAX || q.fate[e] == Fate::Stay {
                 continue;
             }
-            let (kl, un) = modes(q.fate[e], root.enemies[e].unit);
+            let (kl, un) = modes(root.base.roster, q.fate[e], root.enemies[e].unit);
             if removable_in(root, q, e, dead, kl, un, win_only) {
                 layer[e] = k;
                 fresh |= bit(root.enemies[e].cell);
@@ -931,10 +934,10 @@ fn relaxed_slots_in(
             }
             let u = root.friends[f].unit;
             let d = match mode {
-                Mode::Kill => kill_dmg(u, en.unit),
-                Mode::Unsummon => u32::from(can_unsummon(u, en.unit)),
-                Mode::Either if can_unsummon(u, en.unit) => need(en.unit),
-                Mode::Either => kill_dmg(u, en.unit),
+                Mode::Kill => kill_dmg(root.base.roster, u, en.unit),
+                Mode::Unsummon => u32::from(can_unsummon(root.base.roster, u, en.unit)),
+                Mode::Either if can_unsummon(root.base.roster, u, en.unit) => need(root.base.roster, en.unit),
+                Mode::Either => kill_dmg(root.base.roster, u, en.unit),
             };
             if d > 0 {
                 out.push((f, h, d));
@@ -987,7 +990,7 @@ fn deficiency_in(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb,
         let hexes: Bb = slots.iter().fold(0, |b, s| b | bit(s.1));
         let any_exile = slots.iter().any(|&(f, _, _)| can_ex[f]);
         let need_e = match mode {
-            Mode::Kill | Mode::Either => need(root.enemies[e].unit),
+            Mode::Kill | Mode::Either => need(root.base.roster, root.enemies[e].unit),
             Mode::Unsummon => 1,
         };
         let mut m = 0u32;
@@ -1131,7 +1134,7 @@ fn deficiency_in(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb,
         let needed: u32 = members
             .iter()
             .map(|&ti| match targets[ti].1 {
-                Mode::Kill | Mode::Either => need(root.enemies[targets[ti].0].unit),
+                Mode::Kill | Mode::Either => need(root.base.roster, root.enemies[targets[ti].0].unit),
                 Mode::Unsummon => 1,
             })
             .sum();
@@ -1259,7 +1262,7 @@ fn mode_for(root: &Root, q: &Query, e: usize, layer_dead: Bb) -> Option<Mode> {
         Fate::Open => {
             if removable(root, q, e, layer_dead, true, false) {
                 Some(Mode::Kill)
-            } else if !u.stats().persistent {
+            } else if !root.base.stats(u).persistent {
                 Some(Mode::Unsummon)
             } else {
                 Some(Mode::Kill)
@@ -1273,7 +1276,7 @@ type Slot = (usize, u8, u32, Bb);
 
 fn need_of(root: &Root, e: usize, mode: Mode) -> u32 {
     match mode {
-        Mode::Kill | Mode::Either => need(root.enemies[e].unit),
+        Mode::Kill | Mode::Either => need(root.base.roster, root.enemies[e].unit),
         Mode::Unsummon => 1,
     }
 }
@@ -1352,8 +1355,8 @@ fn slots_for(root: &Root, q: &Query, d: &Draft, stays: Bb, layer: &[u8], e: usiz
             }
             let u = root.friends[f].unit;
             let dmg = match mode {
-                Mode::Kill | Mode::Either => kill_dmg(u, en.unit),
-                Mode::Unsummon => u32::from(can_unsummon(u, en.unit)),
+                Mode::Kill | Mode::Either => kill_dmg(root.base.roster, u, en.unit),
+                Mode::Unsummon => u32::from(can_unsummon(root.base.roster, u, en.unit)),
             };
             if dmg == 0 {
                 continue;
@@ -1780,7 +1783,7 @@ fn construct_in(
                     base_d.perm_taken |= bit(c);
                 }
                 DestCommit::Exiled => {
-                    if root.friends[f].unit.stats().necromancer {
+                    if root.base.stats(root.friends[f].unit).necromancer {
                         return Err("cannot exile necromancer");
                     }
                     base_d.exiled[f] = true;
@@ -1824,7 +1827,7 @@ fn construct_in(
             if q.fate[e] == Fate::Stay {
                 continue;
             }
-            let (kl, un) = modes(q.fate[e], en.unit);
+            let (kl, un) = modes(root.base.roster, q.fate[e], en.unit);
             for &(h, f, di, kd, cu) in &root.eslots[e] {
                 let (f, di) = (f as usize, di as usize);
                 if !attacks_from(root, q, f, h) {
@@ -1899,7 +1902,7 @@ fn construct_in(
         }
     }
     let has_open_ex = q.allow_exile
-        && (0..nf).any(|f| q.dest[f] == DestCommit::Open && !root.friends[f].unit.stats().necromancer);
+        && (0..nf).any(|f| q.dest[f] == DestCommit::Open && !root.base.stats(root.friends[f].unit).necromancer);
     let mut last_err = "no attacking group";
     for combo in &combos {
         if *total_budget == 0 {
@@ -2035,7 +2038,7 @@ fn finish_draft(
     disp.sort_unstable_by_key(|&f| {
         (
             can_exile_f(root, q, f),
-            !root.friends[f].unit.stats().necromancer,
+            !root.base.stats(root.friends[f].unit).necromancer,
             root.reach[f].len(),
         )
     });
@@ -2195,7 +2198,7 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
             let tc = root.enemies[e].cell;
             if !attacked[f] && s.piece_at(tc).is_some() {
                 let (_, u) = s.piece_at(at[f]).ok_or("attacker missing")?;
-                if !s.can_attack_piece(at[f], u) || dist(at[f], tc) > u32::from(u.stats().range) {
+                if !s.can_attack_piece(at[f], u) || dist(at[f], tc) > u32::from(s.stats(u).range) {
                     return Err("attack not possible");
                 }
                 let mv = MinionsMove::Attack { from: at[f], to: tc };
@@ -2345,7 +2348,7 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
                     break;
                 }
                 let (_, u) = s.piece_at(at[f]).ok_or("attacker missing")?;
-                if !s.can_attack_piece(at[f], u) || dist(at[f], tc) > u32::from(u.stats().range) {
+                if !s.can_attack_piece(at[f], u) || dist(at[f], tc) > u32::from(s.stats(u).range) {
                     return Err("attack not possible");
                 }
                 let mv = MinionsMove::Attack { from: at[f], to: tc };
@@ -2461,7 +2464,7 @@ fn implied_targets(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: 
         all.sort_unstable_by_key(|t| t.0);
         return (all, 0);
     }
-    let open_mode = |x: usize| if root.enemies[x].unit.stats().persistent { Mode::Kill } else { Mode::Either };
+    let open_mode = |x: usize| if root.base.stats(root.enemies[x].unit).persistent { Mode::Kill } else { Mode::Either };
     let mut forced: Vec<Option<Mode>> = vec![None; ne];
     let mut work: Vec<usize> = Vec::new();
     for &(e, m) in targets {
@@ -2857,7 +2860,7 @@ fn blocker_assignment_in(
             let d = match m {
                 Mode::Kill => kd,
                 Mode::Unsummon => u32::from(un),
-                Mode::Either if un => need(en.unit),
+                Mode::Either if un => need(root.base.roster, en.unit),
                 Mode::Either => kd,
             };
             // attacks_from's query part: committed non-exiling friend only from its committed hex (or origin on win);
@@ -2961,7 +2964,7 @@ fn blocker_assignment_in(
         match cx.q.fate[x] {
             Fate::Kill => Mode::Kill,
             Fate::Unsummon => Mode::Unsummon,
-            _ if cx.root.enemies[x].unit.stats().persistent => Mode::Kill,
+            _ if cx.root.base.stats(cx.root.enemies[x].unit).persistent => Mode::Kill,
             _ => Mode::Either,
         }
     }
@@ -3553,7 +3556,7 @@ pub fn disprove(root: &Root, q: &Query) -> Option<Reason> {
         // Fast path: no enemy targets and no committed destinations (e.g. idle fate queries).
         if targets.is_empty() && !has_at {
             for (f, dst) in q.dest.iter().enumerate() {
-                if *dst == DestCommit::Exiled && (!q.allow_exile || root.friends[f].unit.stats().necromancer) {
+                if *dst == DestCommit::Exiled && (!q.allow_exile || root.base.stats(root.friends[f].unit).necromancer) {
                     return Some(Reason::MoverUnreachable(f));
                 }
             }
@@ -3630,7 +3633,7 @@ fn disprove_layered(root: &Root, q: &Query) -> Option<Reason> {
         }
     }
     for (f, dst) in q.dest.iter().enumerate() {
-        if *dst == DestCommit::Exiled && (!q.allow_exile || root.friends[f].unit.stats().necromancer) {
+        if *dst == DestCommit::Exiled && (!q.allow_exile || root.base.stats(root.friends[f].unit).necromancer) {
             return Some(Reason::MoverUnreachable(f));
         }
         let Some(c) = dst.at() else { continue };
@@ -3712,7 +3715,7 @@ pub fn decide(root: &Root, q: &Query) -> Verdict {
             }
         }
         for (f, dst) in q.dest.iter().enumerate() {
-            if *dst == DestCommit::Exiled && (!q.allow_exile || root.friends[f].unit.stats().necromancer) {
+            if *dst == DestCommit::Exiled && (!q.allow_exile || root.base.stats(root.friends[f].unit).necromancer) {
                 return Verdict::Reject(Reason::MoverUnreachable(f));
             }
             let Some(c) = dst.at() else { continue };
@@ -4012,7 +4015,7 @@ pub(crate) fn construct_only_exile(
             return None;
         }
         for (f, dst) in q.dest.iter().enumerate() {
-            if *dst == DestCommit::Exiled && (!q.allow_exile || root.friends[f].unit.stats().necromancer) {
+            if *dst == DestCommit::Exiled && (!q.allow_exile || root.base.stats(root.friends[f].unit).necromancer) {
                 return None;
             }
             let Some(c) = dst.at() else { continue };
@@ -4164,7 +4167,7 @@ impl MoveDisproveCtx {
             }
             match commit {
                 DestCommit::Exiled => {
-                    if !self.q.allow_exile || self.root.friends[self.f_c].unit.stats().necromancer {
+                    if !self.q.allow_exile || self.root.base.stats(self.root.friends[self.f_c].unit).necromancer {
                         return Some(Reason::MoverUnreachable(self.f_c));
                     }
                     let necro_ok = self.root.own_necro.is_none_or(|nf_idx| {
@@ -4220,7 +4223,7 @@ impl MoveDisproveCtx {
         if let Some(cert) = self.cert {
             match commit {
                 DestCommit::Exiled => {
-                    if !self.q.allow_exile || self.root.friends[self.f_c].unit.stats().necromancer {
+                    if !self.q.allow_exile || self.root.base.stats(self.root.friends[self.f_c].unit).necromancer {
                         return Some(Reason::MoverUnreachable(self.f_c));
                     }
                     return None;
@@ -4392,7 +4395,7 @@ const CTX_CAP: usize = 1 << 15;
 fn ctx_key(base: &MinionsState, wit: &TurnSpec) -> u64 {
     use std::hash::{BuildHasher, Hash, Hasher};
     thread_local! {
-        static BASE: RefCell<Option<Box<(u128, [u8; NUM_CELLS], [u8; NUM_CELLS], Bb, Bb)>>> =
+        static BASE: RefCell<Option<Box<(u128, [u8; NUM_CELLS], [u8; NUM_CELLS], Bb, Bb, u64, [u32; 2])>>> =
             const { RefCell::new(None) };
     }
     let bk = BASE.with(|b| {
@@ -4402,7 +4405,9 @@ fn ctx_key(base: &MinionsState, wit: &TurnSpec) -> u64 {
                 if x.1 == base.cells
                     && x.2 == base.pstate
                     && x.3 == base.graveyards
-                    && x.4 == base.water =>
+                    && x.4 == base.water
+                    && x.5 == base.roster.hash64
+                    && x.6 == base.avail =>
             {
                 x.0
             }
@@ -4414,6 +4419,8 @@ fn ctx_key(base: &MinionsState, wit: &TurnSpec) -> u64 {
                     base.pstate,
                     base.graveyards,
                     base.water,
+                    base.roster.hash64,
+                    base.avail,
                 )));
                 k
             }
@@ -4507,10 +4514,11 @@ pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(Tur
         return Some((w, end.clone()));
     }
     let unsummon = v == TARGET_UNSUMMON;
-    if eu.stats().necromancer || (unsummon && eu.stats().persistent) {
+    if end.stats(eu).necromancer || (unsummon && end.stats(eu).persistent) {
         return None;
     }
-    let useful = |u: Unit| if unsummon { can_unsummon(u, eu) } else { kill_dmg(u, eu) > 0 };
+    let roster = end.roster;
+    let useful = |u: Unit| if unsummon { can_unsummon(roster, u, eu) } else { kill_dmg(roster, u, eu) > 0 };
     let mut s = end.clone();
     let gone = |s: &MinionsState| s.piece_at(c).is_none();
     // friends already next to it, strongest first
@@ -4521,7 +4529,7 @@ pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(Tur
         }
         if let Some((sd, u)) = s.piece_at(h) {
             if sd == s.side && s.can_attack_piece(h, u) && useful(u) {
-                here.push((if unsummon { 1 } else { kill_dmg(u, eu) }, h));
+                here.push((if unsummon { 1 } else { kill_dmg(roster, u, eu) }, h));
             }
         }
     }
@@ -4541,7 +4549,7 @@ pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(Tur
             }
             for p in cells(mine) {
                 let Some((_, u)) = s.piece_at(p) else { continue };
-                if u.stats().lumbering || !useful(u) || !s.can_move_piece(p) || !s.can_attack_piece(p, u) {
+                if s.stats(u).lumbering || !useful(u) || !s.can_move_piece(p) || !s.can_attack_piece(p, u) {
                     continue;
                 }
                 if !has(s.move_target_bb(p), h) {
@@ -4590,7 +4598,7 @@ fn exile_reach_bb(base: &MinionsState, wit: &TurnSpec) -> Bb {
     for c in cells(ex) {
         if let Some((_, u)) = base.piece_at(c) {
             if base.can_move_piece(c) {
-                let st = u.stats();
+                let st = base.stats(u);
                 let pass = if st.flying { FULL } else { FULL & !base.water };
                 area |= reachable(bit(c), st.speed, pass);
             }
@@ -5161,7 +5169,7 @@ mod tests {
                         let e = root.enemy_at[c as usize] as usize;
                         let u = root.enemies[e].unit;
                         let mut v = vec![Fate::Stay, Fate::Kill];
-                        if !u.stats().persistent {
+                        if !root.base.stats(u).persistent {
                             v.push(Fate::Unsummon);
                         }
                         v.into_iter()
@@ -5184,7 +5192,7 @@ mod tests {
                                 k
                             })
                             .collect();
-                        if !root.friends[f].unit.stats().necromancer {
+                        if !root.base.stats(root.friends[f].unit).necromancer {
                             let mut k = q.clone();
                             k.dest[f] = DestCommit::Exiled;
                             vs.push(k);
@@ -5350,7 +5358,7 @@ mod water_tests {
     use crate::units::{Unit, NUM_UNITS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
-        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+        s.cells[c as usize] = 1 + u.0 + NUM_UNITS as u8 * side;
     }
 
     #[test]
@@ -5370,9 +5378,9 @@ mod water_tests {
         let c_wall = idx(4, 3);
         let c_enemy_on_water = idx(4, 3);
 
-        put(&mut map_water, c_n0, 0, Unit::Necromancer);
-        put(&mut map_water, c_n1, 1, Unit::Necromancer);
-        put(&mut map_water, c_warg, 0, Unit::Warg);
+        put(&mut map_water, c_n0, 0, Unit::NECROMANCER);
+        put(&mut map_water, c_n1, 1, Unit::NECROMANCER);
+        put(&mut map_water, c_warg, 0, Unit::WARG);
         // Surround Warg with water on all neighbors.
         let mut ring = 0u128;
         for &nb in &NEIGHBORS[c_warg as usize] {
@@ -5439,8 +5447,8 @@ mod water_tests {
 
         // Ground unit on land CAN kill an adjacent enemy flyer standing on water across legal, SAT, and realize!
         let mut atk_state = map_water.clone();
-        put(&mut atk_state, c_warg, 0, Unit::Serpent);
-        put(&mut atk_state, c_enemy_on_water, 1, Unit::Skeleton);
+        put(&mut atk_state, c_warg, 0, Unit::SERPENT);
+        put(&mut atk_state, c_enemy_on_water, 1, Unit::SKELETON);
         let root_a = Root::new(&atk_state);
         let ei = root_a
             .enemies
@@ -5467,7 +5475,7 @@ mod budget_tests {
     use crate::units::{Unit, NUM_UNITS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
-        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+        s.cells[c as usize] = 1 + u.0 + NUM_UNITS as u8 * side;
     }
 
     #[test]
@@ -5490,17 +5498,17 @@ mod budget_tests {
         let c_eb = idx(1, 0);
         let c_fa = idx(2, 0);
         let c_fb = idx(0, 1);
-        put(&mut s, c_ea, 1, Unit::Zombie);
-        put(&mut s, c_eb, 1, Unit::Zombie);
-        put(&mut s, c_fa, 0, Unit::Warg);
-        put(&mut s, c_fb, 0, Unit::Warg);
+        put(&mut s, c_ea, 1, Unit::ZOMBIE);
+        put(&mut s, c_eb, 1, Unit::ZOMBIE);
+        put(&mut s, c_fa, 0, Unit::WARG);
+        put(&mut s, c_fb, 0, Unit::WARG);
 
         // Center target E_t surrounded by a Ring-2 water moat with 4 enemy Zombie bridges.
         let c_et = idx(3, 3);
-        put(&mut s, c_et, 1, Unit::Necromancer);
+        put(&mut s, c_et, 1, Unit::NECROMANCER);
         let bridges = [idx(1, 5), idx(2, 5), idx(3, 5), idx(4, 4)];
         for &b in &bridges {
-            put(&mut s, b, 1, Unit::Zombie);
+            put(&mut s, b, 1, Unit::ZOMBIE);
         }
         let mut water = 0u128;
         for c in 0..NUM_CELLS as u8 {
@@ -5514,13 +5522,13 @@ mod budget_tests {
         // Wargs/Serpents cannot unsummon, so `group()` barely branches on the bridge targets.
         let killers = [idx(1, 4), idx(2, 6), idx(3, 6), idx(5, 3)];
         for &k in &killers {
-            put(&mut s, k, 0, Unit::Necromancer);
+            put(&mut s, k, 0, Unit::NECROMANCER);
         }
 
         // Committed Serpent on Ring 1 (deals 3 of 7 damage to E_t); Wargs on Ring 3 cross the bridges
         // with multiple minimal blocker sets each to supply the remaining 4 damage.
         let c_serp = idx(3, 2);
-        put(&mut s, c_serp, 0, Unit::Serpent);
+        put(&mut s, c_serp, 0, Unit::SERPENT);
         let wargs = [
             idx(0, 4),
             idx(0, 5),
@@ -5533,7 +5541,7 @@ mod budget_tests {
             idx(6, 3),
         ];
         for &w in &wargs {
-            put(&mut s, w, 0, Unit::Warg);
+            put(&mut s, w, 0, Unit::WARG);
         }
 
         let root = Root::new(&s);
@@ -5590,7 +5598,7 @@ mod exile_tests {
     use crate::units::{Unit, NUM_UNITS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
-        s.cells[c as usize] = 1 + u as u8 + NUM_UNITS as u8 * side;
+        s.cells[c as usize] = 1 + u.0 + NUM_UNITS as u8 * side;
     }
 
     #[test]
@@ -5616,7 +5624,7 @@ mod exile_tests {
                 let mut fixes = Vec::new();
                 for (ei, en) in root.enemies.iter().enumerate() {
                     if rng.gen_bool(0.30) {
-                        let st = en.unit.stats();
+                        let st = base.stats(en.unit);
                         let choices: Vec<(Fate, u8)> = if st.necromancer {
                             vec![(Fate::Stay, TARGET_STAY)]
                         } else if st.persistent {
@@ -5635,7 +5643,7 @@ mod exile_tests {
                 }
                 for (fi, fr) in root.friends.iter().enumerate() {
                     if rng.gen_bool(0.30) {
-                        let can_ex = !fr.unit.stats().necromancer;
+                        let can_ex = !base.stats(fr.unit).necromancer;
                         if can_ex && rng.gen_bool(0.45) {
                             q.dest[fi] = DestCommit::Exiled;
                             fixes.push(Fix::Move {
@@ -5712,12 +5720,12 @@ mod exile_tests {
         let c_zom = idx(3, 3);
         let c_vac = idx(4, 4);
         let c_en = idx(5, 3);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_warg, 0, Unit::Warg);
-        put(&mut s, c_skel, 0, Unit::Skeleton);
-        put(&mut s, c_zom, 0, Unit::Zombie);
-        put(&mut s, c_en, 1, Unit::Zombie);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_warg, 0, Unit::WARG);
+        put(&mut s, c_skel, 0, Unit::SKELETON);
+        put(&mut s, c_zom, 0, Unit::ZOMBIE);
+        put(&mut s, c_en, 1, Unit::ZOMBIE);
         // Box surrounding neighbors of c_en with water so (4,3) is the ONLY attack hex.
         for &(x, y) in &[(5, 2), (6, 2), (6, 3), (5, 4), (4, 4)] {
             if idx(x, y) != c_vac {
@@ -5745,11 +5753,11 @@ mod exile_tests {
         let c_hex = idx(3, 3);
         let c_warg = idx(2, 3);
         let c_en = idx(4, 3);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_hex, 0, Unit::Zombie);
-        put(&mut s, c_warg, 0, Unit::Warg);
-        put(&mut s, c_en, 1, Unit::Skeleton);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_hex, 0, Unit::ZOMBIE);
+        put(&mut s, c_warg, 0, Unit::WARG);
+        put(&mut s, c_en, 1, Unit::SKELETON);
         for &(x, y) in &[(4, 2), (5, 2), (5, 3), (4, 4), (3, 4)] {
             s.water |= 1u128 << idx(x, y);
         }
@@ -5770,11 +5778,11 @@ mod exile_tests {
         let c_a = idx(3, 3);
         let c_b = idx(4, 3);
         let c_en = idx(5, 3);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_a, 0, Unit::Skeleton);
-        put(&mut s, c_b, 0, Unit::Zombie);
-        put(&mut s, c_en, 1, Unit::Zombie);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_a, 0, Unit::SKELETON);
+        put(&mut s, c_b, 0, Unit::ZOMBIE);
+        put(&mut s, c_en, 1, Unit::ZOMBIE);
         for &(x, y) in &[(5, 2), (6, 2), (6, 3), (5, 4), (4, 4)] {
             s.water |= 1u128 << idx(x, y);
         }
@@ -5798,12 +5806,12 @@ mod exile_tests {
         let c_b = idx(4, 4);
         let c_warg = idx(3, 2);
         let c_en = idx(5, 3);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_a, 0, Unit::Zombie);
-        put(&mut s, c_b, 0, Unit::Zombie);
-        put(&mut s, c_warg, 0, Unit::Warg);
-        put(&mut s, c_en, 1, Unit::Zombie);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_a, 0, Unit::ZOMBIE);
+        put(&mut s, c_b, 0, Unit::ZOMBIE);
+        put(&mut s, c_warg, 0, Unit::WARG);
+        put(&mut s, c_en, 1, Unit::ZOMBIE);
         let root = Root::new(&s);
         let mut q = Query::open(&root);
         q.fate[root.enemy_at[c_en as usize] as usize] = Fate::Kill;
@@ -5828,13 +5836,13 @@ mod exile_tests {
         let c_e1 = idx(3, 3);
         let c_e2 = idx(3, 2);
         let c_c = idx(3, 1);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_a, 0, Unit::Warg);
-        put(&mut s, c_b, 0, Unit::Skeleton);
-        put(&mut s, c_c, 0, Unit::Skeleton);
-        put(&mut s, c_e1, 1, Unit::Zombie);
-        put(&mut s, c_e2, 1, Unit::Zombie);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_a, 0, Unit::WARG);
+        put(&mut s, c_b, 0, Unit::SKELETON);
+        put(&mut s, c_c, 0, Unit::SKELETON);
+        put(&mut s, c_e1, 1, Unit::ZOMBIE);
+        put(&mut s, c_e2, 1, Unit::ZOMBIE);
         // Flood detours around (3,3)/(3,2) so A only passes through E1@(3,3) or E2@(3,2),
         // and only B@(2,3) can attack E1@(3,3) (B cannot reach (4,3) or (2,4)).
         for &(x, y) in &[(2, 4), (3, 4), (4, 3), (2, 2)] {
@@ -5862,15 +5870,15 @@ mod exile_tests {
         let c_tgt = idx(3, 3);
         let c_h = idx(2, 3);
         let c_blk = idx(4, 3);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_tgt, 1, Unit::Ghost);
-        put(&mut s, c_blk, 1, Unit::Skeleton);
-        put(&mut s, idx(1, 3), 0, Unit::Serpent);
-        put(&mut s, idx(2, 2), 0, Unit::Serpent);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_tgt, 1, Unit::GHOST);
+        put(&mut s, c_blk, 1, Unit::SKELETON);
+        put(&mut s, idx(1, 3), 0, Unit::SERPENT);
+        put(&mut s, idx(2, 2), 0, Unit::SERPENT);
         // Blocker-pulling attackers on the far side of c_blk.
-        put(&mut s, idx(5, 3), 0, Unit::Warg);
-        put(&mut s, idx(5, 2), 0, Unit::Warg);
+        put(&mut s, idx(5, 3), 0, Unit::WARG);
+        put(&mut s, idx(5, 2), 0, Unit::WARG);
         for &nb in &NEIGHBORS[c_tgt as usize] {
             if nb != NO_CELL && nb != c_h && nb != c_blk {
                 s.water |= bit(nb);
@@ -5895,11 +5903,11 @@ mod exile_tests {
         let c_e1 = idx(4, 2);
         let c_e2 = idx(4, 3);
         let c_skel = idx(2, 3);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_skel, 0, Unit::Skeleton);
-        put(&mut s, c_e1, 1, Unit::Zombie);
-        put(&mut s, c_e2, 1, Unit::Zombie);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_skel, 0, Unit::SKELETON);
+        put(&mut s, c_e1, 1, Unit::ZOMBIE);
+        put(&mut s, c_e2, 1, Unit::ZOMBIE);
         for &e in &[c_e1, c_e2] {
             for &nb in &NEIGHBORS[e as usize] {
                 if nb != NO_CELL && nb != c_h && nb != c_e1 && nb != c_e2 {
@@ -5927,11 +5935,11 @@ mod exile_tests {
         let c_skel = idx(2, 3);
         let c_esc = idx(3, 2);
         let c_en = idx(4, 3);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_skel, 0, Unit::Skeleton);
-        put(&mut s, c_esc, 0, Unit::Zombie);
-        put(&mut s, c_en, 1, Unit::Zombie);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_skel, 0, Unit::SKELETON);
+        put(&mut s, c_esc, 0, Unit::ZOMBIE);
+        put(&mut s, c_en, 1, Unit::ZOMBIE);
         for &nb in &NEIGHBORS[c_en as usize] {
             if nb != NO_CELL && nb != c_n0 {
                 s.water |= bit(nb);
@@ -5967,12 +5975,12 @@ mod exile_tests {
         let c_b = idx(3, 4);
         let c_en = idx(4, 3);
         let c_warg = idx(2, 3);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_a, 0, Unit::Zombie);
-        put(&mut s, c_b, 0, Unit::Zombie);
-        put(&mut s, c_warg, 0, Unit::Warg);
-        put(&mut s, c_en, 1, Unit::Zombie);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_a, 0, Unit::ZOMBIE);
+        put(&mut s, c_b, 0, Unit::ZOMBIE);
+        put(&mut s, c_warg, 0, Unit::WARG);
+        put(&mut s, c_en, 1, Unit::ZOMBIE);
         for &nb in &NEIGHBORS[c_en as usize] {
             if nb != NO_CELL && nb != c_a && nb != c_b {
                 s.water |= bit(nb);
@@ -6001,11 +6009,11 @@ mod exile_tests {
         let c_e1 = idx(4, 2);
         let c_e2 = idx(3, 4);
         let c_warg = idx(2, 3);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_warg, 0, Unit::Warg);
-        put(&mut s, c_e1, 1, Unit::Zombie);
-        put(&mut s, c_e2, 1, Unit::Zombie);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_warg, 0, Unit::WARG);
+        put(&mut s, c_e1, 1, Unit::ZOMBIE);
+        put(&mut s, c_e2, 1, Unit::ZOMBIE);
         for &e in &[c_e1, c_e2] {
             for &nb in &NEIGHBORS[e as usize] {
                 if nb != NO_CELL && nb != c_n0 && nb != c_e1 && nb != c_e2 {
@@ -6047,22 +6055,22 @@ mod exile_tests {
         let c_e1 = idx(3, 2);
         let c_e2 = idx(4, 3);
         let c_r = idx(3, 1);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_a, 0, Unit::Skeleton);
-        put(&mut s, c_b, 0, Unit::Skeleton);
-        put(&mut s, c_r, 0, Unit::Warg);
-        put(&mut s, c_e1, 1, Unit::Zombie);
-        put(&mut s, c_e2, 1, Unit::Zombie);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_a, 0, Unit::SKELETON);
+        put(&mut s, c_b, 0, Unit::SKELETON);
+        put(&mut s, c_r, 0, Unit::WARG);
+        put(&mut s, c_e1, 1, Unit::ZOMBIE);
+        put(&mut s, c_e2, 1, Unit::ZOMBIE);
         // Flood all other neighbors of E1, E2, and R so:
         // - E1 is only adjacent to (2,3), (3,3), (3,1) (R is on (3,1) and must kill E2 from (3,3)!).
         // - E2 is only adjacent to (3,3).
         // - B at (2,3) is committed to (3,3) (cannot kill E1 because B is needed for E2? Wait: B could hit E1
         //   from (3,3) if E1 is adjacent to (3,3); make B a Zombie (lumbering) so B cannot attack after moving!).
-        put(&mut s, c_b, 0, Unit::Zombie);
+        put(&mut s, c_b, 0, Unit::ZOMBIE);
         // Also ensure R cannot reach (3,3) except through E1@(3,2), and only A@(2,3) can kill E1:
         // make E1 a Skeleton (def 2) so Warg R (dmg 1) cannot solo E1, and A (Skeleton, dmg 3) kills E1!
-        put(&mut s, c_e1, 1, Unit::Skeleton);
+        put(&mut s, c_e1, 1, Unit::SKELETON);
         for &nb in &NEIGHBORS[c_e2 as usize] {
             if nb != NO_CELL && nb != c_h {
                 s.water |= bit(nb);
@@ -6108,10 +6116,10 @@ mod exile_tests {
         let c_skel = idx(3, 2);
         let c_skel_dst = idx(3, 1);
         let c_serp = idx(2, 3);
-        put(&mut s, c_n0, 0, Unit::Necromancer);
-        put(&mut s, c_n1, 1, Unit::Necromancer);
-        put(&mut s, c_skel, 0, Unit::Skeleton);
-        put(&mut s, c_serp, 0, Unit::Serpent);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_skel, 0, Unit::SKELETON);
+        put(&mut s, c_serp, 0, Unit::SERPENT);
         let mut spec = TurnSpec::empty();
         spec.targets[c_n1 as usize] = TARGET_KILL;
         spec.moves[c_skel as usize] = offset_index(c_skel, c_skel_dst).unwrap();
