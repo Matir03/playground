@@ -60,8 +60,8 @@ STD_MAP_FLAG=""
 if awk -v f="$STD_MAP_FRAC" 'BEGIN { exit !(f + 0 > 0) }'; then
   STD_MAP_FLAG="--std-map-frac $STD_MAP_FRAC"
 fi
-# Arbitrary 24-slot variable rosters (opt-in: ARB_ROSTER=0 by default so live pre-switch training is unaffected).
-export ARB_ROSTER=${ARB_ROSTER:-0}
+# Arbitrary 24-slot variable rosters (enabled by default from gen545 warm-start).
+export ARB_ROSTER=${ARB_ROSTER:-1}
 export ROSTER_MIX="${ROSTER_MIX:-random:0.70,catalog:0.15,classic:0.10,asym4:0.05}"
 ARB_GEN_FLAG=""
 if [ "$ARB_ROSTER" = 1 ]; then
@@ -456,11 +456,9 @@ fi
 export SEARCH_FLAGS SEARCH_SPEC SEARCH_T1X GATE_T1X
 
 WORKERS=${WORKERS:-16}
-# 16x6 (96 concurrent games, symmetric 3+3 pipeline groups) with T2_CACHE_MB=1536:
-# At 16x4 (gen532/533), peak VmHWM was 13.15-14.26 GiB (accounted lattices peak 3.09 GiB).
-# Scaling 64->96 games (+50%) adds ~1.55 GiB lattices + ~1.1-1.6 GiB mimalloc/carryover slack,
-# while T2_CACHE_MB 2048->1536 reclaims 0.50 GiB -> projected peak ~16.0-17.0 GiB (3.5+ GiB under 20.5 GiB ceiling).
-GAMES=${GAMES:-6}
+# Safe initial concurrency for ARB_ROSTER=1 (16x4 = 64 concurrent games until we observe real arb24 peak VmHWM);
+# legacy remains 16x6 (96 concurrent games) with T2_CACHE_MB=1536.
+if [ "$ARB_ROSTER" = 1 ]; then GAMES=${GAMES:-4}; else GAMES=${GAMES:-6}; fi
 INFLIGHT=${INFLIGHT:-16}
 LATTICE_SESSIONS=${LATTICE_SESSIONS:-3}
 T2_CACHE_MB=${T2_CACHE_MB:-1536}
