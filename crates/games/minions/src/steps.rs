@@ -60,7 +60,7 @@ use crate::steps::cand_log::{
     LAST_NO as CL_LAST_NO, LAST_OK as CL_LAST_OK, PENDING as CL_PENDING, RELAXED as CL_RELAXED,
 };
 use crate::map::{cell_name, dist, N, NO_CELL, NUM_CELLS};
-use crate::tally::{add as tally_add, INC as TALLY_INC, LAZY as TALLY_LAZY};
+use crate::tally::{add as tally_add, COMBAT as TALLY_COMBAT, INC as TALLY_INC, LAZY as TALLY_LAZY};
 use crate::turn::{
     declared_cycles, kill_damage_against, move_dest_opt, offset_index, realize, realize_attack,
     realize_attack_quiet, TurnSpec, MOVE_DEST, MOVE_EXILE, MOVE_OFF, NO_MOVE, N_MOVE_CHOICES,
@@ -1701,10 +1701,11 @@ impl StepState {
                     };
                     reachable(bit(c), st.speed, pass)
                 };
-                let mut zone = dil1;
-                for _ in 1..st.range {
-                    zone = dilate(zone);
-                }
+                let zone = if st.range <= 1 {
+                    dil1
+                } else {
+                    reachable(removal, st.range, FULL)
+                };
                 if atk_from & zone != 0 {
                     combat |= bit(c);
                 }
@@ -1784,10 +1785,11 @@ pub(crate) fn combat_core_masks(base: &MinionsState, spec: &TurnSpec) -> (Bb, Bb
                 };
                 reachable(bit(c), st.speed, pass)
             };
-            let mut zone = dil1;
-            for _ in 1..st.range {
-                zone = dilate(zone);
-            }
+            let zone = if st.range <= 1 {
+                dil1
+            } else {
+                reachable(removal, st.range, FULL)
+            };
             if atk_from & zone != 0 {
                 combat |= bit(c);
             }
@@ -2170,9 +2172,14 @@ impl StepState {
         // Combat relevance (2026-11-15 measurement for the user's move-ordering split): the unit can reach a hex next
         // to an enemy committed to removal (then it may attack, or hold a hex an attacker needs).
         const _: () = assert!(TARGET_UNSUMMON == TARGET_KILL + 1);
-        let removal: Bb = crate::game::byte_mask(&self.spec.targets, TARGET_KILL, TARGET_UNSUMMON) & enemies;
-        let combat = usize::from(reach & bitboard::dilate(removal) == 0);
-        crate::tally::add(crate::tally::COMBAT + combat, 1);
+        let removal: Bb = byte_mask(&self.spec.targets, TARGET_KILL, TARGET_UNSUMMON) & enemies;
+        let atk_zone = if st.range <= 1 {
+            dilate(removal)
+        } else {
+            reachable(removal, st.range, FULL)
+        };
+        let combat = usize::from(reach & atk_zone == 0);
+        tally_add(TALLY_COMBAT + combat, 1);
         // STEPS_NC=1 (2026-11-15, the user's move-ordering split): a non-combat unit (it cannot reach a hex next to an
         // enemy committed to removal; not our necromancer) takes any candidate hex no other unit or spawn of the
         // witness ends on, provided nobody ends on its own hex: drop its actions from the witness's realization and
@@ -6562,7 +6569,7 @@ pub fn dp_realize_log_bounded(
             let can_hit = if combat_exile_mask & (1u64 << i) != 0 {
                 (ex_reach_relaxed[i] & attack_ring(t, ust.range)) != 0
             } else {
-                dist(fd[i], t) <= u32::from(ust.range)
+                fd[i] != t && dist(fd[i], t) <= u32::from(ust.range)
             };
             if !can_hit {
                 continue;
@@ -11392,5 +11399,239 @@ mod exile_tests {
             !matches!(pr, Plan::Impossible),
             "plan_realize_exile must never return Plan::Impossible on B2 combat-exile relay"
         );
+    }
+}
+
+#[cfg(test)]
+mod arb_tests {
+    use super::{
+        combat_core_masks, turn_actions, Stage, StepState, N_SCALARS,
+    };
+    use crate::bitboard::{bit, has};
+    use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, N, NEIGHBORS, NO_CELL};
+    use crate::turn::{offset_index, TurnSpec, MOVE_EXILE, TARGET_KILL, TARGET_STAY};
+    use crate::units::{
+        Unit, UnitDef, UnitTable, ADOPTED_CATALOG, CAT_RAT, CAT_SERPENT, CAT_WRAITH,
+    };
+    use playground_core::Game;
+
+    fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
+        s.cells[c as usize] = encode_cell(side, u);
+    }
+
+    #[test]
+    fn arb_combat_split_range2_and_range3_soundness() {
+        let archer_r3 = UnitDef::new(5, 2, 3, 2, 1, 3, true, false, false, false);
+        let roster = UnitTable::from_slice(&[archer_r3]);
+        let mask = roster.all_buyable_mask();
+        let mut s = MinionsState::with_bid(0).with_roster(roster, [mask, mask]);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.water = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        let c_arch = idx(1, 2); // lumbering range-3 archer (cannot reach dist 1!)
+        let c_tgt = idx(4, 2); // dist = 3 from c_arch
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_arch, 0, Unit::slot(0));
+        put(&mut s, c_tgt, 1, Unit::ZOMBIE);
+        // Flood all neighbors of c_tgt so no melee unit can stand adjacent to c_tgt.
+        for &nb in &NEIGHBORS[c_tgt as usize] {
+            if nb != NO_CELL {
+                s.water |= bit(nb);
+            }
+        }
+
+        let mut st = StepState::begin(&s, 7);
+        assert_eq!(st.stage, Stage::Fates);
+        let mut killed = false;
+        while st.stage == Stage::Fates {
+            let e = st.enemies[st.idx];
+            let opts = st.options();
+            if e == c_tgt {
+                assert!(
+                    opts.contains(&TARGET_KILL),
+                    "range-3 archer must make TARGET_KILL legal on dist-3 enemy, got {opts:?}"
+                );
+                st.apply(TARGET_KILL);
+                killed = true;
+            } else {
+                st.apply(TARGET_STAY);
+            }
+        }
+        assert!(killed);
+        assert_eq!(st.stage, Stage::Moves);
+
+        let (combat_mask, open_combat, _, _) = st.combat_move_masks();
+        assert!(
+            has(combat_mask, c_arch),
+            "CombatSplit must classify dist-3 lumbering archer as COMBAT"
+        );
+        assert!(has(open_combat, c_arch));
+
+        let mut sp = TurnSpec::empty();
+        sp.targets[c_tgt as usize] = TARGET_KILL;
+        sp.targets[c_n1 as usize] = TARGET_STAY;
+        let (core_combat, _, _, _) = combat_core_masks(&s, &sp);
+        assert!(has(core_combat, c_arch));
+
+        // Moving the lumbering archer away from c_arch must NOT be legal (it's the sole killer).
+        while st.stage == Stage::Moves {
+            let f = st.friends[st.idx];
+            let opts = st.options();
+            if f == c_arch {
+                assert_eq!(
+                    opts,
+                    vec![0, MOVE_EXILE],
+                    "lumbering sole killer must only stay (0) or shoot-then-exile (MOVE_EXILE)"
+                );
+            }
+            st.apply(opts[0]);
+        }
+        assert_eq!(st.stage, Stage::Spawns);
+        while st.stage == Stage::Spawns {
+            st.apply(0);
+        }
+        let acts = turn_actions(&s, st.done()).expect("turn_actions must succeed for range-3 kill");
+        let mut cur = s.clone();
+        for mv in &acts {
+            assert!(Minions::is_legal(&cur, mv), "illegal move {mv:?}");
+            cur = Minions::apply(&cur, mv);
+        }
+        assert!(cur.piece_at(c_tgt).is_none());
+    }
+
+    #[test]
+    fn arb_fast_spawners_and_asymmetric_25_buyable_spawns() {
+        let mut defs = Vec::with_capacity(16);
+        for entry in ADOPTED_CATALOG.iter() {
+            defs.push(entry.def);
+        }
+        // 16th slot (slot 15 = Unit(17)): flying cheap unit so water-spawn filtering is tested too.
+        defs.push(UnitDef::new(3, 1, 2, 2, 2, 1, false, true, false, false));
+        let roster = UnitTable::from_slice(&defs);
+
+        // P0 can buy Zombie + slots 0..10 + slot 15 (12 buyables, NOT slot 14!).
+        // P1 can buy Zombie + slots 10..15.
+        let mut avail0: u32 = 1 << Unit::ZOMBIE.0;
+        for s_idx in 0..10u8 {
+            avail0 |= 1 << Unit::slot(s_idx).0;
+        }
+        avail0 |= 1 << Unit::slot(15).0;
+        let mut avail1: u32 = 1 << Unit::ZOMBIE.0;
+        for s_idx in 10..15u8 {
+            avail1 |= 1 << Unit::slot(s_idx).0;
+        }
+
+        let mut s = MinionsState::with_bid(0).with_roster(roster, [avail0, avail1]);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.water = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.money = [20, 20];
+        // Give P0 a reinforcement of slot 14 (NOT in avail0!) -> must still be spawnable!
+        let reinf_only = Unit::slot(14);
+        assert!(!s.can_buy(0, reinf_only));
+        s.reinforcements[0][reinf_only.reinforcement_slot().unwrap()] = 1;
+
+        // Place fast/flying spawners: CAT_SERPENT (slot 4, s2, spawn), CAT_RAT (slot 8, spawn),
+        // CAT_WRAITH (slot 12, s2, fly, spawn).
+        assert_eq!(roster.def(Unit::slot(4)), CAT_SERPENT);
+        assert_eq!(roster.def(Unit::slot(8)), CAT_RAT);
+        assert_eq!(roster.def(Unit::slot(12)), CAT_WRAITH);
+
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        let c_serp = idx(2, 2);
+        let c_serp_dst = idx(4, 2); // speed 2 move!
+        let c_wraith = idx(2, 4);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_serp, 0, Unit::slot(4));
+        put(&mut s, c_wraith, 0, Unit::slot(12));
+        let water_hex = idx(3, 4);
+        s.water |= bit(water_hex);
+
+        let mut st = StepState::begin(&s, 19);
+        while st.stage == Stage::Fates {
+            st.apply(TARGET_STAY);
+        }
+        while st.stage == Stage::Moves {
+            let f = st.friends[st.idx];
+            if f == c_serp {
+                let k = offset_index(c_serp, c_serp_dst).unwrap();
+                st.apply(k);
+            } else {
+                st.apply(0);
+            }
+        }
+        assert_eq!(st.stage, Stage::Spawns);
+        // Moving Serpent (spawn=true) to (4,2) must open spawn hexes around (4,2)!
+        let new_sp_hex = idx(5, 2);
+        assert!(
+            st.spawn_cells.contains(&new_sp_hex),
+            "moving spawn=true Serpent must open spawn hex around destination"
+        );
+        // All-options check: >= 12 buyables + 1 reinforcement-only unit (slot 14), excluding slot 11/12/13.
+        let all_opts = st.spawn_options_all();
+        assert!(all_opts.len() >= 13, "expected >=13 spawn options (0 + 12 buy + 1 reinf), got {all_opts:?}");
+        assert!(all_opts.contains(&reinf_only.0), "existing reinforcement outside avail[0] must be spawnable");
+        assert!(all_opts.contains(&Unit::slot(15).0), "high buyable slot 15 must be offered");
+        assert!(!all_opts.contains(&Unit::slot(11).0), "unavailable slot 11 without reinf must NOT be offered");
+
+        // Water hex next to flying Wraith must offer ONLY flying units (plus 0).
+        assert!(st.spawn_cells.contains(&water_hex));
+        let water_opts = st.spawn_options_at(water_hex);
+        assert!(water_opts.contains(&Unit::slot(15).0), "flying slot 15 must be spawnable on water");
+        assert!(!water_opts.contains(&Unit::ZOMBIE.0), "ground Zombie must NOT spawn on water");
+
+        // Spawn slot 14 (reinf-only) on land and slot 15 (high-index buy) on water, then verify turn_actions!
+        let mut did_14 = false;
+        let mut did_15 = false;
+        while st.stage == Stage::Spawns {
+            let at = st.spawn_cells[st.idx];
+            let opts = st.options();
+            if !did_14 && at == new_sp_hex && opts.contains(&reinf_only.0) {
+                st.apply(reinf_only.0);
+                did_14 = true;
+            } else if !did_15 && at == water_hex && opts.contains(&Unit::slot(15).0) {
+                st.apply(Unit::slot(15).0);
+                did_15 = true;
+            } else {
+                st.apply(0);
+            }
+        }
+        assert!(did_14 && did_15);
+        let acts = turn_actions(&s, st.done()).expect("turn_actions must replay arb high-slot spawns");
+        let mut cur = s.clone();
+        for mv in &acts {
+            assert!(Minions::is_legal(&cur, mv), "illegal spawn-turn move {mv:?}");
+            cur = Minions::apply(&cur, mv);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "legacy sparse View::features requires canonical classic roster")]
+    fn arb_legacy_view_features_panics_on_non_canonical_roster() {
+        let roster = UnitTable::from_slice(&[CAT_SERPENT, CAT_RAT]);
+        let mask = roster.all_buyable_mask();
+        let s = MinionsState::with_bid(0).with_roster(roster, [mask, mask]);
+        let st = StepState::begin(&s, 3);
+        let v = st.view();
+        let mut active = Vec::new();
+        let mut scalars = [0.0f32; N_SCALARS];
+        v.features(&mut active, &mut scalars);
     }
 }

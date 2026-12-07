@@ -33,7 +33,7 @@ use std::mem::take;
 
 use crate::bitboard::{bit, cells, dilate, has, Bb};
 use crate::game::{Minions, MinionsMove, MinionsState};
-use crate::map::{NO_CELL, NUM_CELLS};
+use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::turn::{
     move_dest_opt, offset_index, TurnSpec, MOVE_DEST, MOVE_EXILE, N_OFFSETS, TARGET_KILL,
     TARGET_STAY, TARGET_UNSUMMON,
@@ -456,17 +456,17 @@ impl TurnSat {
                 };
                 t.friends[fi].final_at.push((d, fv));
             }
-            // Attacks: an enemy adjacent to the operating cell.
+            // Attacks: an enemy within `st.range` of the operating cell.
             let mut avars = Vec::new();
             for ei in 0..ne {
                 let ec = t.enemies[ei].cell;
                 let near: Vec<i32> = t.friends[fi]
                     .dest
                     .iter()
-                    .filter(|&&(d, _)| has(dilate(bit(d)), ec))
+                    .filter(|&&(d, _)| d != ec && dist(d, ec) <= u32::from(st.range))
                     .map(|&(_, v)| v)
                     .collect();
-                if near.is_empty() || st.range != 1 {
+                if near.is_empty() {
                     continue;
                 }
                 let a = t.var();

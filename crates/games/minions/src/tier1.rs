@@ -35,7 +35,7 @@ use crate::lattice::{
     keep_sink_trunks, necro_kill_min_rebate, resign_pareto_frontier, set_nnue_walk_tl,
     set_spawn_inherit_tl, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut, NONE,
 };
-use crate::lview::{decl_state, NET_SLOTS};
+use crate::lview::{decl_state, NET_SLOTS_V46};
 use crate::steps::{set_dp_tl, set_no_handoff_tl, Stage, StepState};
 use crate::turn::TurnSpec;
 
@@ -1728,7 +1728,7 @@ pub struct Tier1 {
     /// nets, `false` for native 22-scalar multi-point nets).
     pub use_match_equity: bool,
     /// Whether child lattices include `MOVE_EXILE` in `Stage::Moves` kids and
-    /// followups (`eval.lv_slots() >= NET_SLOTS`; `false` for 46-slot legacy nets).
+    /// followups (`eval.lv_slots() > NET_SLOTS_V46`; `false` for 46-slot legacy nets, `true` for 47/67-slot nets).
     pub allow_exile: bool,
     /// New lattices hand prepares back ([`Lattice::async_prep`]).
     async_lat: bool,
@@ -8214,7 +8214,7 @@ impl Tier1 {
     /// `visits` tier-1 visits, calling `eval` for every net request.
     pub fn run(&mut self, eval: &dyn LatticeEval, visits: u32) -> Result<()> {
         self.set_use_match_equity(eval.use_match_equity_wrapper());
-        self.set_allow_exile(eval.lv_slots() >= NET_SLOTS);
+        self.set_allow_exile(eval.lv_slots() > NET_SLOTS_V46);
         for _ in 0..visits {
             if self.params.core_pool && self.params.core_pool_burst > 0 {
                 self.maybe_queue_core_pool_burst();
@@ -8365,7 +8365,7 @@ impl Tier1 {
         cb: &mut dyn FnMut(&Tier1, u32),
     ) -> Result<u32> {
         self.set_use_match_equity(eval.use_match_equity_wrapper());
-        self.set_allow_exile(eval.lv_slots() >= NET_SLOTS);
+        self.set_allow_exile(eval.lv_slots() > NET_SLOTS_V46);
         if self.params.cb_rows > 0 && cb_alt_on() {
             self.stats.cb_used += 1;
             return self.run_stream(eval, visits, inflight, deadline, cb);

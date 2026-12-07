@@ -97,14 +97,17 @@ pub struct Root {
     pub own_necro: Option<usize>,
     /// Bitmask of non-necromancer friend indices (exilable when `allow_exile` and not `DestCommit::At`).
     non_necro_mask: u128,
+    /// Maximum attack range among friendly units (`1` for classic rosters -> `NEIGHBORS` fast path).
+    max_friend_range: u8,
     /// (2026-11-15) Per friend: `reach` index of each hex (`u8::MAX`: none), and the hexes it reaches with no enemy
     /// removed (a blocker set is empty).
     di_of: Vec<[u8; NUM_CELLS]>,
     free_bb: Vec<Bb>,
     /// Per friend: `reach` indices of the hexes it reaches only with enemies removed.
     blocked_di: Vec<Vec<u8>>,
-    /// (2026-11-15) Per enemy, the hexes next to it with the friends able to reach them, in [`NEIGHBORS`] then
-    /// `at_cell` order: (hex, friend, dest index, kill damage, can unsummon); lumbering friends only on their own hex,
+    /// (2026-11-15) Per enemy, the hexes within attack range of it with the friends able to reach them, in
+    /// [`NEIGHBORS`] (when `max_friend_range == 1`) or ascending bitboard order then `at_cell` order:
+    /// (hex, friend, dest index, kill damage, can unsummon); lumbering friends only on their own hex,
     /// and no friend that can neither damage nor unsummon it (the query-independent part of the blocker assignment's
     /// slots).
     eslots: Vec<Vec<(u8, u16, u16, u32, bool)>>,
@@ -114,6 +117,54 @@ pub struct Root {
     /// (2026-11-16) [`blocker_assignment`]'s order check: per (friend, hex) the enemies every open blocker set of that
     /// move shares (as events) under `.0` = all_dead, valid while an entry's stamp is `.1`
     ord_memo: std::cell::RefCell<(Bb, u32, Vec<(u32, bool, u128)>)>,
+}
+
+/// Candidate attacker hexes within `max_range` of a target cell (excluding the target cell itself).
+/// Preserves exact [`NEIGHBORS`] order on the `max_range <= 1` fast path.
+enum AttackHexes {
+    Adj { nb: [u8; 6], idx: usize },
+    Ball(Bb),
+}
+
+impl Iterator for AttackHexes {
+    type Item = u8;
+
+    #[inline]
+    fn next(&mut self) -> Option<u8> {
+        match self {
+            AttackHexes::Adj { nb, idx } => {
+                while *idx < 6 {
+                    let h = nb[*idx];
+                    *idx += 1;
+                    if h != NO_CELL {
+                        return Some(h);
+                    }
+                }
+                None
+            }
+            AttackHexes::Ball(bb) => {
+                if *bb == 0 {
+                    None
+                } else {
+                    let c = bb.trailing_zeros() as u8;
+                    *bb &= *bb - 1;
+                    Some(c)
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn attack_hexes(cell: u8, max_range: u8) -> AttackHexes {
+    if max_range <= 1 {
+        AttackHexes::Adj {
+            nb: NEIGHBORS[cell as usize],
+            idx: 0,
+        }
+    } else {
+        AttackHexes::Ball(reachable(bit(cell), max_range, FULL) & !bit(cell))
+    }
 }
 
 fn insert_minimal(sets: &mut Vec<Bb>, b: Bb) {
@@ -208,17 +259,23 @@ impl Root {
                 }
             }
         }
+        let max_friend_range = friends
+            .iter()
+            .map(|f| base.stats(f.unit).range)
+            .max()
+            .unwrap_or(1);
         let eslots = enemies
             .iter()
             .map(|en| {
                 let mut v = Vec::new();
-                for &h in &NEIGHBORS[en.cell as usize] {
-                    if h == NO_CELL {
-                        continue;
-                    }
+                for h in attack_hexes(en.cell, max_friend_range) {
                     for &(f, di) in &at_cell[h as usize] {
                         let fr = friends[f as usize];
-                        if base.stats(fr.unit).lumbering && h != fr.cell {
+                        let fst = base.stats(fr.unit);
+                        if max_friend_range > 1 && dist(h, en.cell) > u32::from(fst.range) {
+                            continue;
+                        }
+                        if fst.lumbering && h != fr.cell {
                             continue;
                         }
                         let (kd, un) = (
@@ -233,7 +290,7 @@ impl Root {
                 v
             })
             .collect();
-        Root { base: base.clone(), friends, enemies, enemy_at, friend_at, reach, at_cell, enemy_necro, own_necro, non_necro_mask, di_of, free_bb, blocked_di, eslots, homes_memo: RefCell::new(None), ord_memo: RefCell::new((0, 0, Vec::new())) }
+        Root { base: base.clone(), friends, enemies, enemy_at, friend_at, reach, at_cell, enemy_necro, own_necro, non_necro_mask, max_friend_range, di_of, free_bb, blocked_di, eslots, homes_memo: RefCell::new(None), ord_memo: RefCell::new((0, 0, Vec::new())) }
     }
 
     #[inline]
@@ -455,13 +512,17 @@ fn removable_in(root: &Root, q: &Query, e: usize, dead: Bb, kill: bool, unsummon
     let mut total_non_exile = 0u32;
     let mut total_exile = 0u32;
     let mut exile_seen: u128 = 0;
-    for &h in &NEIGHBORS[en.cell as usize] {
-        if h == NO_CELL || has(root.base.side_bb(1 - root.base.side) & !dead, h) {
+    for h in attack_hexes(en.cell, root.max_friend_range) {
+        if has(root.base.side_bb(1 - root.base.side) & !dead, h) {
             continue;
         }
         let mut best_stay = 0u32;
         for &(f, di) in &root.at_cell[h as usize] {
             let (f, di) = (f as usize, di as usize);
+            let u = root.friends[f].unit;
+            if root.max_friend_range > 1 && dist(h, en.cell) > u32::from(root.base.stats(u).range) {
+                continue;
+            }
             if !attacks_from_in(root, q, f, h, win_only) {
                 continue;
             }
@@ -471,7 +532,6 @@ fn removable_in(root: &Root, q: &Query, e: usize, dead: Bb, kill: bool, unsummon
             if !root.reach[f][di].blockers.iter().any(|&b| b & !dead == 0) {
                 continue;
             }
-            let u = root.friends[f].unit;
             if unsummon && can_unsummon(root.base.roster, u, en.unit) {
                 return true;
             }
@@ -903,12 +963,16 @@ fn relaxed_slots_in(
     let en = root.enemies[e];
     let committed = committed_all_bb(q);
     let committed_stay = committed_stay_bb(root, q);
-    for &h in &NEIGHBORS[en.cell as usize] {
-        if h == NO_CELL || has(stays, h) {
+    for h in attack_hexes(en.cell, root.max_friend_range) {
+        if has(stays, h) {
             continue;
         }
         for &(f, di) in &root.at_cell[h as usize] {
             let (f, di) = (f as usize, di as usize);
+            let u = root.friends[f].unit;
+            if root.max_friend_range > 1 && dist(h, en.cell) > u32::from(root.base.stats(u).range) {
+                continue;
+            }
             if !attacks_from_in(root, q, f, h, win_only) || !root.reach[f][di].blockers.iter().any(|&b| b & !open_bb == 0) {
                 continue;
             }
@@ -932,7 +996,6 @@ fn relaxed_slots_in(
                     continue;
                 }
             }
-            let u = root.friends[f].unit;
             let d = match mode {
                 Mode::Kill => kill_dmg(root.base.roster, u, en.unit),
                 Mode::Unsummon => u32::from(can_unsummon(root.base.roster, u, en.unit)),
@@ -1327,12 +1390,16 @@ fn slots_for(root: &Root, q: &Query, d: &Draft, stays: Bb, layer: &[u8], e: usiz
     }
     let mut need = Vec::new();
     let mut good_b: Vec<Bb> = Vec::new();
-    for &h in &NEIGHBORS[en.cell as usize] {
-        if h == NO_CELL || has(stays, h) {
+    for h in attack_hexes(en.cell, root.max_friend_range) {
+        if has(stays, h) {
             continue;
         }
         for &(f, di) in &root.at_cell[h as usize] {
             let (f, di) = (f as usize, di as usize);
+            let u = root.friends[f].unit;
+            if root.max_friend_range > 1 && dist(h, en.cell) > u32::from(root.base.stats(u).range) {
+                continue;
+            }
             if d.attack[f].is_some() || !attacks_from_in(root, q, f, h, win_only) {
                 continue;
             }
@@ -1353,7 +1420,6 @@ fn slots_for(root: &Root, q: &Query, d: &Draft, stays: Bb, layer: &[u8], e: usiz
             if d.fin[f].is_some_and(|c| c != h) {
                 continue;
             }
-            let u = root.friends[f].unit;
             let dmg = match mode {
                 Mode::Kill | Mode::Either => kill_dmg(root.base.roster, u, en.unit),
                 Mode::Unsummon => u32::from(can_unsummon(root.base.roster, u, en.unit)),
@@ -2494,11 +2560,13 @@ fn implied_targets(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: 
     while let Some(e) = work.pop() {
         let en = root.enemies[e];
         let mut cand: Bb = 0;
-        for &h in &NEIGHBORS[en.cell as usize] {
-            if h == NO_CELL {
-                continue;
-            }
+        for h in attack_hexes(en.cell, root.max_friend_range) {
             for &(f, di) in &root.at_cell[h as usize] {
+                if root.max_friend_range > 1
+                    && dist(h, en.cell) > u32::from(root.base.stats(root.friends[f as usize].unit).range)
+                {
+                    continue;
+                }
                 if !attacks_from(root, q, f as usize, h) {
                     continue;
                 }
@@ -4521,14 +4589,16 @@ pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(Tur
     let useful = |u: Unit| if unsummon { can_unsummon(roster, u, eu) } else { kill_dmg(roster, u, eu) > 0 };
     let mut s = end.clone();
     let gone = |s: &MinionsState| s.piece_at(c).is_none();
-    // friends already next to it, strongest first
+    let max_r = roster.max_range;
+    // friends already in range, strongest first
     let mut here: Vec<(u32, u8)> = Vec::new();
-    for &h in &NEIGHBORS[c as usize] {
-        if h == NO_CELL {
-            continue;
-        }
+    for h in attack_hexes(c, max_r) {
         if let Some((sd, u)) = s.piece_at(h) {
-            if sd == s.side && s.can_attack_piece(h, u) && useful(u) {
+            if sd == s.side
+                && s.can_attack_piece(h, u)
+                && useful(u)
+                && (max_r <= 1 || dist(h, c) <= u32::from(s.stats(u).range))
+            {
                 here.push((if unsummon { 1 } else { kill_dmg(roster, u, eu) }, h));
             }
         }
@@ -4540,16 +4610,22 @@ pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(Tur
             break;
         }
     }
-    // then friends that have not acted, moving onto an empty hex next to it
+    // then friends that have not acted, moving onto an empty hex in range
     if !gone(&s) {
         let mine = s.side_bb(s.side);
-        'hexes: for &h in &NEIGHBORS[c as usize] {
-            if h == NO_CELL || s.piece_at(h).is_some() {
+        'hexes: for h in attack_hexes(c, max_r) {
+            if s.piece_at(h).is_some() {
                 continue;
             }
             for p in cells(mine) {
                 let Some((_, u)) = s.piece_at(p) else { continue };
-                if s.stats(u).lumbering || !useful(u) || !s.can_move_piece(p) || !s.can_attack_piece(p, u) {
+                let ust = s.stats(u);
+                if ust.lumbering
+                    || !useful(u)
+                    || (max_r > 1 && dist(h, c) > u32::from(ust.range))
+                    || !s.can_move_piece(p)
+                    || !s.can_attack_piece(p, u)
+                {
                     continue;
                 }
                 if !has(s.move_target_bb(p), h) {
@@ -6133,5 +6209,544 @@ mod exile_tests {
             cur = Minions::apply(&cur, mv);
         }
         assert_eq!(cur.winner, 1, "winning actions must end the game with winner=1");
+    }
+}
+
+#[cfg(test)]
+mod arb_tests {
+    use super::{
+        check_exile, ctx_of, decide, disprove, disprove_spec_exile, fate_try, DestCommit, Fate,
+        MoveDisproveCtx, Plan, Query, Root, Verdict,
+    };
+    use crate::bitboard::{bit, has};
+    use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, N, NEIGHBORS, NO_CELL, NUM_CELLS};
+    use crate::sat::{verify as sat_verify, Fix, SatResult, TurnSat};
+    use crate::steps::{attack_part_exile, dp_realize_log};
+    use crate::turn::{
+        move_dest_opt, offset_index, realize_attack, TurnSpec, MOVE_EXILE, TARGET_KILL,
+        TARGET_STAY, TARGET_UNSUMMON,
+    };
+    use crate::units::{
+        RosterRef, Unit, UnitDef, UnitTable, CAT_GOBLIN, CAT_HARPY, CAT_LICH, CAT_WITCH,
+        CAT_WRAITH,
+    };
+    use playground_core::Game;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    fn blank_with_roster(roster: RosterRef) -> MinionsState {
+        let mask = roster.all_buyable_mask();
+        let mut s = MinionsState::with_bid(0).with_roster(roster, [mask, mask]);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.water = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s
+    }
+
+    fn put(s: &mut MinionsState, cell: u8, side: u8, unit: Unit) {
+        s.cells[cell as usize] = encode_cell(side, unit);
+    }
+
+    fn fixes_of(root: &Root, q: &Query) -> Vec<Fix> {
+        let mut fx = Vec::new();
+        for (ei, &f) in q.fate.iter().enumerate() {
+            let t = match f {
+                Fate::Open => continue,
+                Fate::Stay => TARGET_STAY,
+                Fate::Kill => TARGET_KILL,
+                Fate::Unsummon => TARGET_UNSUMMON,
+            };
+            fx.push(Fix::Fate {
+                cell: root.enemies[ei].cell,
+                t,
+            });
+        }
+        for (fi, &d) in q.dest.iter().enumerate() {
+            let o = root.friends[fi].cell;
+            let k = match d {
+                DestCommit::Open => continue,
+                DestCommit::Exiled => MOVE_EXILE,
+                DestCommit::At(c) => match offset_index(o, c) {
+                    Some(k) => k,
+                    None => continue,
+                },
+            };
+            fx.push(Fix::Move { cell: o, k });
+        }
+        fx
+    }
+
+    fn verify_accept_matches_query(root: &Root, q: &Query, plan: &Plan) {
+        let mut cur = root.base.clone();
+        for mv in &plan.actions {
+            assert!(
+                Minions::is_legal(&cur, mv),
+                "illegal action {mv:?} in accepted arb plan"
+            );
+            cur = Minions::apply(&cur, mv);
+        }
+        if !plan.won {
+            assert_eq!(cur.winner, 0);
+            sat_verify(&root.base, &plan.spec, &plan.actions)
+                .unwrap_or_else(|e| panic!("plan replay verification failed: {e}"));
+            for (ei, &f) in q.fate.iter().enumerate() {
+                let c = root.enemies[ei].cell;
+                match f {
+                    Fate::Open => {}
+                    Fate::Stay => assert_eq!(plan.spec.targets[c as usize], TARGET_STAY),
+                    Fate::Kill => assert_eq!(plan.spec.targets[c as usize], TARGET_KILL),
+                    Fate::Unsummon => assert_eq!(plan.spec.targets[c as usize], TARGET_UNSUMMON),
+                }
+            }
+            for (fi, &d) in q.dest.iter().enumerate() {
+                let o = root.friends[fi].cell;
+                match d {
+                    DestCommit::Open => {}
+                    DestCommit::Exiled => assert_eq!(plan.spec.moves[o as usize], MOVE_EXILE),
+                    DestCommit::At(dst) => {
+                        let k = plan.spec.moves[o as usize];
+                        let got = move_dest_opt(o as usize, k).map(|x| x as u8);
+                        assert_eq!(got, Some(dst), "friend {o} committed to {dst}, got {got:?}");
+                    }
+                }
+            }
+        } else {
+            assert_eq!(cur.winner, 1);
+        }
+    }
+
+    #[test]
+    fn arb_range2_and_range3_sat_parity_fuzz() {
+        let s3_r3 = UnitDef::new(6, 2, 3, 3, 3, 3, false, false, false, false);
+        let lumb_r3 = UnitDef::new(5, 2, 5, 4, 1, 3, true, false, false, false);
+        let fly_r3 = UnitDef::new(6, 2, 2, 3, 2, 3, false, true, false, false);
+        let roster = UnitTable::from_slice(&[
+            CAT_HARPY,
+            CAT_GOBLIN,
+            CAT_WITCH,
+            CAT_LICH,
+            CAT_WRAITH,
+            s3_r3,
+            lumb_r3,
+            fly_r3,
+        ]);
+        let pool = [
+            Unit::ZOMBIE,
+            Unit::slot(0),
+            Unit::slot(1),
+            Unit::slot(2),
+            Unit::slot(3),
+            Unit::slot(4),
+            Unit::slot(5),
+            Unit::slot(6),
+            Unit::slot(7),
+        ];
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0xA4B2_0001);
+        let mut checked = 0usize;
+        let mut accepted = 0usize;
+        let mut rejected = 0usize;
+        let mut mdc_checked = 0usize;
+
+        for board_i in 0..32usize {
+            let mut s = blank_with_roster(roster);
+            let n = N as u8;
+            let c_n0 = idx(0, 0);
+            let c_n1 = idx(n - 1, n - 1);
+            put(&mut s, c_n0, 0, Unit::NECROMANCER);
+            put(&mut s, c_n1, 1, Unit::NECROMANCER);
+
+            // Sprinkle water hexes on half the boards.
+            if board_i % 2 == 1 {
+                for _ in 0..6 {
+                    let wc = rng.gen_range(0..NUM_CELLS as u8);
+                    if wc != c_n0 && wc != c_n1 {
+                        s.water |= bit(wc);
+                    }
+                }
+            }
+
+            // Cluster 3..=5 friends and 2..=4 enemies in a 5x5 central patch so range 2/3 overlaps.
+            let x_lo = 1u8;
+            let x_hi = (n - 2).min(5);
+            let nf = rng.gen_range(3..=5usize);
+            let ne = rng.gen_range(2..=4usize);
+            for _ in 0..nf {
+                for _ in 0..16 {
+                    let c = idx(rng.gen_range(x_lo..=x_hi), rng.gen_range(x_lo..=x_hi));
+                    if s.cells[c as usize] == 0 {
+                        let u = pool[rng.gen_range(0..pool.len())];
+                        if !has(s.water, c) || s.stats(u).flying {
+                            put(&mut s, c, 0, u);
+                            break;
+                        }
+                    }
+                }
+            }
+            for _ in 0..ne {
+                for _ in 0..16 {
+                    let c = idx(rng.gen_range(x_lo..=x_hi), rng.gen_range(x_lo..=x_hi));
+                    if s.cells[c as usize] == 0 {
+                        let u = pool[rng.gen_range(0..pool.len())];
+                        if !has(s.water, c) || s.stats(u).flying {
+                            put(&mut s, c, 1, u);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let root = Root::new(&s);
+            assert!(root.max_friend_range >= 1);
+            for &allow_exile in &[true, false] {
+                let mut ts = TurnSat::new_with_exile(&s, allow_exile);
+                for qi in 0..6usize {
+                    let mut q = Query::open(&root);
+                    q.allow_exile = allow_exile;
+                    let all_fates_decided = qi >= 3;
+                    for ei in 0..root.enemies.len() {
+                        let eu = root.enemies[ei].unit;
+                        if root.base.stats(eu).necromancer {
+                            q.fate[ei] = Fate::Stay;
+                            continue;
+                        }
+                        if all_fates_decided {
+                            q.fate[ei] = match rng.gen_range(0..4) {
+                                0 => Fate::Kill,
+                                1 if !root.base.stats(eu).persistent => Fate::Unsummon,
+                                _ => Fate::Stay,
+                            };
+                        } else {
+                            q.fate[ei] = match rng.gen_range(0..5) {
+                                0 => Fate::Kill,
+                                1 if !root.base.stats(eu).persistent => Fate::Unsummon,
+                                2 => Fate::Stay,
+                                _ => Fate::Open,
+                            };
+                        }
+                    }
+                    // Commit 0..=2 friend destinations.
+                    let n_comm = rng.gen_range(0..=2.min(root.friends.len()));
+                    for _ in 0..n_comm {
+                        let fi = rng.gen_range(0..root.friends.len());
+                        if rng.gen_bool(0.2) && allow_exile && !root.base.stats(root.friends[fi].unit).necromancer {
+                            q.dest[fi] = DestCommit::Exiled;
+                        } else {
+                            let di = rng.gen_range(0..root.reach[fi].len());
+                            q.dest[fi] = DestCommit::At(root.reach[fi][di].cell);
+                        }
+                    }
+
+                    let fixes = fixes_of(&root, &q);
+                    let sat = ts.complete(&fixes);
+                    let dis = disprove(&root, &q);
+                    let dec = decide(&root, &q);
+                    checked += 1;
+
+                    if let Some(reason) = dis {
+                        assert!(
+                            !matches!(sat, SatResult::Witness(..)),
+                            "WRONG DISPROOF ({reason:?}) on board {board_i} q={qi} allow_exile={allow_exile}"
+                        );
+                    }
+                    match dec {
+                        Verdict::Accept(ref plan) => {
+                            verify_accept_matches_query(&root, &q, plan);
+                            assert!(
+                                !matches!(sat, SatResult::Refuted(_)),
+                                "UNSOUND ACCEPT on board {board_i} q={qi} allow_exile={allow_exile}"
+                            );
+                            accepted += 1;
+                        }
+                        Verdict::Reject(ref reason) => {
+                            assert!(
+                                !matches!(sat, SatResult::Witness(..)),
+                                "WRONG REJECT ({reason:?}) on board {board_i} q={qi} allow_exile={allow_exile}"
+                            );
+                            rejected += 1;
+                        }
+                        Verdict::Undecided(_) => {}
+                    }
+
+                    // Exercise MoveDisproveCtx on all-fates-decided queries!
+                    if all_fates_decided {
+                        let fated: Vec<u8> = root.enemies.iter().map(|e| e.cell).collect();
+                        let mut spec = TurnSpec::empty();
+                        for (ei, &f) in q.fate.iter().enumerate() {
+                            spec.targets[root.enemies[ei].cell as usize] = match f {
+                                Fate::Kill => TARGET_KILL,
+                                Fate::Unsummon => TARGET_UNSUMMON,
+                                _ => TARGET_STAY,
+                            };
+                        }
+                        let mut decided_before = Vec::new();
+                        let mut target_f = None;
+                        for (fi, &d) in q.dest.iter().enumerate() {
+                            let fc = root.friends[fi].cell;
+                            match d {
+                                DestCommit::Open => {
+                                    if target_f.is_none() {
+                                        target_f = Some(fi);
+                                    }
+                                }
+                                DestCommit::Exiled => {
+                                    spec.moves[fc as usize] = MOVE_EXILE;
+                                    decided_before.push(fc);
+                                }
+                                DestCommit::At(dst) => {
+                                    if let Some(k) = offset_index(fc, dst) {
+                                        spec.moves[fc as usize] = k;
+                                        decided_before.push(fc);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(fi) = target_f {
+                            let fc = root.friends[fi].cell;
+                            let mut ctx = MoveDisproveCtx::new(
+                                &s,
+                                &spec,
+                                &fated,
+                                &decided_before,
+                                fc,
+                                allow_exile,
+                            );
+                            let mut cands: Vec<u8> = root.reach[fi]
+                                .iter()
+                                .filter_map(|d| offset_index(fc, d.cell))
+                                .collect();
+                            if allow_exile && !s.stats(root.friends[fi].unit).necromancer {
+                                cands.push(MOVE_EXILE);
+                            }
+                            for (ci, &k) in cands.iter().enumerate() {
+                                let more = ci + 1 < cands.len();
+                                if let Some(r) = ctx.disprove_move(k, more) {
+                                    let mut fx2 = fixes.clone();
+                                    fx2.push(Fix::Move { cell: fc, k });
+                                    let sat2 = ts.complete(&fx2);
+                                    assert!(
+                                        !matches!(sat2, SatResult::Witness(..)),
+                                        "MoveDisproveCtx WRONG REJECT ({r:?}) for cell {fc} k={k}"
+                                    );
+                                }
+                                mdc_checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked >= 300);
+        assert!(accepted > 20, "expected >=20 accepted ranged queries, got {accepted}");
+        assert!(rejected > 20, "expected >=20 rejected ranged queries, got {rejected}");
+        assert!(mdc_checked > 100);
+
+        // Also test `fate_try` directly for a range-3 unit killing from distance 3 without moving
+        // and moving into distance 3.
+        let mut s = blank_with_roster(roster);
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        let c_arch = idx(1, 2);
+        let c_tgt = idx(4, 2); // dist = 3 from (1,2)
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_arch, 0, Unit::slot(5)); // s3_r3 (atk=3, range=3)
+        put(&mut s, c_tgt, 1, Unit::ZOMBIE); // def=1
+        let idle = TurnSpec::empty();
+        let (w2, end2) = fate_try(&idle, &s, c_tgt, TARGET_KILL)
+            .expect("fate_try must kill dist-3 enemy with range-3 archer");
+        assert_eq!(w2.targets[c_tgt as usize], TARGET_KILL);
+        assert!(end2.piece_at(c_tgt).is_none());
+    }
+
+    #[test]
+    fn arb_multi_unsummon_exilable_and_persistent_parity() {
+        let ex_uns = UnitDef::new_unsummon(4, 1, 2, 2, 1, false, false, false, false);
+        let rng_uns = UnitDef::new_unsummon(5, 1, 2, 2, 2, false, true, false, false);
+        let pers_tank = UnitDef::new(5, 2, 2, 3, 1, 1, false, false, true, false);
+        let roster = UnitTable::from_slice(&[ex_uns, rng_uns, pers_tank]);
+
+        // Case 1: Exilable `*` unit moves onto the ONLY dry neighbor of enemy Zombie,
+        // unsummons it, and exiles so our Necromancer can claim that exact hex!
+        let mut s = blank_with_roster(roster);
+        let c_n0 = idx(2, 3);
+        let c_h = idx(3, 3);
+        let c_en = idx(4, 3);
+        let c_u = idx(2, 4); // ex_uns (s2, r1, *) can reach c_h=(3,3) in 2 steps (via (2,3)->(3,3) or (3,4)->(3,3))
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_u, 0, Unit::slot(0));
+        put(&mut s, c_en, 1, Unit::ZOMBIE);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        for &nb in &NEIGHBORS[c_en as usize] {
+            if nb != NO_CELL && nb != c_h {
+                s.water |= bit(nb);
+            }
+        }
+        let root = Root::new(&s);
+        let mut q = Query::open(&root);
+        q.fate[root.enemy_at[c_en as usize] as usize] = Fate::Unsummon;
+        q.fate[root.enemy_at[c_n1 as usize] as usize] = Fate::Stay;
+        q.dest[root.friend_at[c_n0 as usize] as usize] = DestCommit::At(c_h);
+        q.dest[root.friend_at[c_u as usize] as usize] = DestCommit::Exiled;
+
+        let mut ts = TurnSat::new_with_exile(&s, true);
+        let sat = ts.complete(&fixes_of(&root, &q));
+        assert!(matches!(sat, SatResult::Witness(..)), "SAT must accept exilable * relay unsummon");
+        let dec = decide(&root, &q);
+        let Verdict::Accept(plan) = dec else {
+            panic!("legal::decide must accept exilable * relay unsummon, got {dec:?}");
+        };
+        verify_accept_matches_query(&root, &q, &plan);
+        assert!(
+            attack_part_exile(&s, &plan.spec, true).is_some(),
+            "steps::attack_part_exile must realize exilable * relay unsummon"
+        );
+        let r = realize_attack(&s, &plan.spec);
+        assert_eq!(r.spec.targets[c_en as usize], TARGET_UNSUMMON);
+        assert_eq!(r.next.reinforcements[1][0], s.reinforcements[1][0] + 1);
+
+        // Case 2: 3 `*` units (Necro + ex_uns + rng_uns) vs persistent tank (def=3, needs 3x 1-dmg)
+        // plus non-persistent Zombie (needs 1 `*` unsummon):
+        // - Killing persistent tank alone (3 `*` units -> 1+1+1 = 3 dmg): ACCEPT!
+        // - Killing persistent tank AND unsummoning Zombie simultaneously (needs 4 attacks, only 3 units): REJECT!
+        let mut s2 = blank_with_roster(roster);
+        let c_tank = idx(3, 3);
+        let c_z = idx(3, 4);
+        let c_f0 = idx(2, 3); // Necromancer adj to c_tank
+        let c_f1 = idx(4, 3); // ex_uns adj to c_tank & c_z
+        let c_f2 = idx(2, 5); // rng_uns (range 2, fly) within dist 2 of c_tank & c_z
+        put(&mut s2, c_f0, 0, Unit::NECROMANCER);
+        put(&mut s2, c_f1, 0, Unit::slot(0));
+        put(&mut s2, c_f2, 0, Unit::slot(1));
+        put(&mut s2, c_tank, 1, Unit::slot(2));
+        put(&mut s2, c_z, 1, Unit::ZOMBIE);
+        put(&mut s2, c_n1, 1, Unit::NECROMANCER);
+
+        let root2 = Root::new(&s2);
+        let mut ts2 = TurnSat::new_with_exile(&s2, true);
+
+        let mut q_ok = Query::open(&root2);
+        q_ok.fate[root2.enemy_at[c_tank as usize] as usize] = Fate::Kill;
+        q_ok.fate[root2.enemy_at[c_z as usize] as usize] = Fate::Stay;
+        q_ok.fate[root2.enemy_at[c_n1 as usize] as usize] = Fate::Stay;
+        assert!(matches!(ts2.complete(&fixes_of(&root2, &q_ok)), SatResult::Witness(..)));
+        let Verdict::Accept(plan_ok) = decide(&root2, &q_ok) else {
+            panic!("3 `*` units must kill def-3 persistent tank");
+        };
+        verify_accept_matches_query(&root2, &q_ok, &plan_ok);
+        let mut dp_log = Vec::new();
+        assert!(
+            dp_realize_log(&s2, &plan_ok.spec, &mut dp_log).is_some(),
+            "dp_realize_log must realize 3x `*` kill on persistent def-3 tank"
+        );
+
+        let mut q_bad = q_ok.clone();
+        q_bad.fate[root2.enemy_at[c_z as usize] as usize] = Fate::Unsummon;
+        assert!(matches!(ts2.complete(&fixes_of(&root2, &q_bad)), SatResult::Refuted(_)));
+        assert!(disprove(&root2, &q_bad).is_some(), "3 `*` units cannot both deal 3 dmg and unsummon");
+        assert!(matches!(decide(&root2, &q_bad), Verdict::Reject(_)));
+    }
+
+    #[test]
+    fn arb_high_defense_five_bit_damage_parity() {
+        let boss = UnitDef::new(12, 6, 2, 20, 1, 1, false, false, true, false);
+        let hitter7 = UnitDef::new(6, 2, 7, 3, 2, 2, false, true, false, false);
+        let hitter5 = UnitDef::new(5, 2, 5, 3, 2, 2, false, false, false, false);
+        let hitter4 = UnitDef::new(4, 2, 4, 3, 2, 3, false, false, false, false);
+        let roster = UnitTable::from_slice(&[boss, hitter7, hitter5, hitter4]);
+
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        let c_boss = idx(3, 3);
+
+        // 19 damage (7 + 5 + 4 + 3 = impossible when only 7 + 5 + 4 + 1(necro? keep necro far)) -> 7 + 5 + 4 = 16 < 20 -> REJECT!
+        // With 7 + 5 + 4 + 4 = 20 damage -> ACCEPT!
+        let mut s_16 = blank_with_roster(roster);
+        put(&mut s_16, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s_16, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s_16, c_boss, 1, Unit::slot(0));
+        put(&mut s_16, idx(1, 3), 0, Unit::slot(1)); // 7 dmg, r2
+        put(&mut s_16, idx(2, 4), 0, Unit::slot(2)); // 5 dmg, r2
+        put(&mut s_16, idx(5, 2), 0, Unit::slot(3)); // 4 dmg, r3
+
+        let root_16 = Root::new(&s_16);
+        let mut q_16 = Query::open(&root_16);
+        q_16.fate[root_16.enemy_at[c_boss as usize] as usize] = Fate::Kill;
+        q_16.fate[root_16.enemy_at[c_n1 as usize] as usize] = Fate::Stay;
+        let mut ts_16 = TurnSat::new(&s_16);
+        assert!(matches!(ts_16.complete(&fixes_of(&root_16, &q_16)), SatResult::Refuted(_)));
+        assert!(disprove(&root_16, &q_16).is_some());
+        assert!(matches!(decide(&root_16, &q_16), Verdict::Reject(_)));
+
+        // Add one more 4-dmg r3 unit -> 7 + 5 + 4 + 4 = 20 >= 20 -> ACCEPT!
+        let mut s_20 = s_16.clone();
+        put(&mut s_20, idx(5, 3), 0, Unit::slot(3)); // 4 dmg, r3
+        let root_20 = Root::new(&s_20);
+        let mut q_20 = Query::open(&root_20);
+        q_20.fate[root_20.enemy_at[c_boss as usize] as usize] = Fate::Kill;
+        q_20.fate[root_20.enemy_at[c_n1 as usize] as usize] = Fate::Stay;
+        let mut ts_20 = TurnSat::new(&s_20);
+        assert!(matches!(ts_20.complete(&fixes_of(&root_20, &q_20)), SatResult::Witness(..)));
+        let Verdict::Accept(plan_20) = decide(&root_20, &q_20) else {
+            panic!("20 damage must kill def-20 boss");
+        };
+        verify_accept_matches_query(&root_20, &q_20, &plan_20);
+        let mut dp_log = Vec::new();
+        assert!(
+            dp_realize_log(&s_20, &plan_20.spec, &mut dp_log).is_some(),
+            "dp_realize_log must kill def-20 boss via 5-bit damage"
+        );
+    }
+
+    #[test]
+    fn arb_cross_roster_cache_soundness() {
+        let weak_r1 = UnitDef::new(3, 1, 1, 2, 1, 1, true, false, false, false);
+        let strong_r3 = UnitDef::new(5, 2, 5, 2, 1, 3, true, false, false, false);
+        let roster_a = UnitTable::from_slice(&[weak_r1]);
+        let roster_b = UnitTable::from_slice(&[strong_r3]);
+
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        let c_f = idx(1, 2);
+        let c_e = idx(4, 2); // dist = 3 from c_f
+
+        let mut sa = blank_with_roster(roster_a);
+        put(&mut sa, c_n0, 0, Unit::NECROMANCER);
+        put(&mut sa, c_n1, 1, Unit::NECROMANCER);
+        put(&mut sa, c_f, 0, Unit::slot(0));
+        put(&mut sa, c_e, 1, Unit::ZOMBIE);
+
+        let mut sb = sa.clone();
+        sb.roster = roster_b;
+        sb.avail = [roster_b.all_buyable_mask(); 2];
+        assert_eq!(sa.cells, sb.cells);
+        assert_eq!(sa.pstate, sb.pstate);
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[c_e as usize] = TARGET_KILL;
+        spec.targets[c_n1 as usize] = TARGET_STAY;
+
+        // Query A (must reject), then B (must accept!), then A again (must reject!).
+        assert!(disprove_spec_exile(&sa, &spec, &[c_e, c_n1], &[], true).is_some());
+        assert!(matches!(check_exile(&sa, &spec, &[c_e, c_n1], &[], true), Some(Err(_))));
+
+        assert!(disprove_spec_exile(&sb, &spec, &[c_e, c_n1], &[], true).is_none());
+        let Some(Ok((wit_b, _))) = check_exile(&sb, &spec, &[c_e, c_n1], &[], true) else {
+            panic!("roster B (range 3) must accept dist-3 kill even after roster A cached root");
+        };
+        let end_b = ctx_of(&sb, &wit_b).expect("ctx_of must succeed for roster B");
+        assert!(end_b.piece_at(c_e).is_none());
+        // `ctx_of` on roster A with the exact same `wit_b` must NOT return roster B's cached end state!
+        assert!(
+            ctx_of(&sa, &wit_b).is_none(),
+            "ctx_of must not leak roster B's cached MinionsState into roster A"
+        );
+        assert!(matches!(check_exile(&sa, &spec, &[c_e, c_n1], &[], true), Some(Err(_))));
     }
 }

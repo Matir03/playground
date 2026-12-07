@@ -43,7 +43,7 @@ use crate::game::{
     BASE_INCOME, EXHAUSTED, MAX_CYCLE, MAX_TURNS, PHASE_ATTACK, PHASE_SPAWN,
 };
 use crate::legal::{check_exile as legal_check_exile, Edits};
-use crate::lview::NET_SLOTS;
+use crate::lview::{NET_SLOTS, NET_SLOTS_V46};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::steps::cand_log::on as cand_log_on;
 use crate::steps::{
@@ -1799,7 +1799,7 @@ fn min_buy_cost(state: &MinionsState) -> u16 {
     BUYABLE
         .iter()
         .copied()
-        .filter(|&u| state.can_buy(0, u))
+        .filter(|&u| state.roster.is_occupied(u) && state.can_buy(0, u))
         .map(|u| state.stats(u).cost)
         .min()
         .unwrap_or(u16::MAX)
@@ -3465,17 +3465,26 @@ pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
     if canon.phase == PHASE_ATTACK {
         let enemies_bb = canon.side_bb(1);
         let gy_zone = canon.graveyards | dilate(canon.graveyards);
-        let our_necro = cells(canon.side_bb(0))
-            .find(|&c| canon.piece_at(c).is_some_and(|(_, u)| canon.stats(u).necromancer));
-        let necro_reach = our_necro.map_or(0, |nc| {
-            let st = canon.stats(Unit::NECROMANCER);
-            let mv_r = if canon.can_move_piece(nc) && !st.lumbering {
-                canon.move_reach_raw(nc)
-            } else {
-                bit(nc)
+        let mut unsummon_reach: Bb = 0;
+        for c in cells(canon.side_bb(0)) {
+            let Some((_, u)) = canon.piece_at(c) else {
+                continue;
             };
-            dilate(mv_r)
-        });
+            let st = canon.stats(u);
+            if !matches!(st.attack, Attack::Unsummon) || !canon.can_attack_piece(c, u) {
+                continue;
+            }
+            let mv_r = if canon.can_move_piece(c) && !st.lumbering {
+                canon.move_reach_raw(c)
+            } else {
+                bit(c)
+            };
+            unsummon_reach |= if st.range <= 1 {
+                dilate(mv_r)
+            } else {
+                reachable(mv_r, st.range, FULL)
+            };
+        }
 
         let mut zero_rem: Vec<(u8, u8)> = Vec::new();
         let mut pos_rem: Vec<(u8, u16, bool)> = Vec::new();
@@ -3495,7 +3504,7 @@ pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
             if st.rebate == 0 {
                 zero_rem.push((e, TARGET_KILL));
             } else {
-                if !st.persistent && has(necro_reach, e) {
+                if !st.persistent && has(unsummon_reach, e) {
                     zero_rem.push((e, TARGET_UNSUMMON));
                 }
                 pos_rem.push((e, st.rebate, on_gy));
@@ -8976,7 +8985,7 @@ impl Lattice {
         c_puct: f32,
     ) -> Result<(u32, f32, bool)> {
         self.use_match_equity = eval.use_match_equity_wrapper();
-        self.allow_exile = eval.lv_slots() >= NET_SLOTS;
+        self.allow_exile = eval.lv_slots() > NET_SLOTS_V46;
         loop {
             match self.advance(&mut cur, c_puct)? {
                 Need::Expand(n) => {
@@ -20297,5 +20306,254 @@ mod stall_fix_tests {
             l.ensure_state(cid);
             assert!(l.nodes[cid as usize].st.is_some());
         }
+    }
+}
+
+#[cfg(test)]
+mod arb_tests {
+    use super::{
+        affordable_spawn_codes, necro_kill, resign_pareto_frontier, Cursor, ExpandOut, ExpandReq,
+        Kind, Lattice, LatticeEval, ValueOut,
+    };
+    use crate::bitboard::bit;
+    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SPAWN};
+    use crate::lview::{NET_SLOTS, NET_SLOTS_V46};
+    use crate::map::{idx, N, NEIGHBORS, NO_CELL};
+    use crate::steps::{turn_actions, Stage, StepState};
+    use crate::tier1::{T1Params, Tier1};
+    use crate::turn::TARGET_STAY;
+    use crate::units::{Unit, UnitDef, UnitTable, ADOPTED_CATALOG, NUM_BUYABLE};
+    use anyhow::Result;
+    use playground_core::Game;
+
+    struct SlotEval {
+        slots: usize,
+    }
+
+    impl LatticeEval for SlotEval {
+        fn lv_slots(&self) -> usize {
+            self.slots
+        }
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let ex = reqs
+                .iter()
+                .map(|r| ExpandOut {
+                    value: 0.5,
+                    logits: vec![0.0; r.slots.len()],
+                    values: vec![0.5; r.slots.len()],
+                    energy: f32::NAN,
+                    trunk: None,
+                })
+                .collect();
+            let va = states
+                .iter()
+                .map(|_| ValueOut {
+                    v: 0.5,
+                    trunk: None,
+                })
+                .collect();
+            Ok((ex, va))
+        }
+    }
+
+    fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
+        s.cells[c as usize] = encode_cell(side, u);
+    }
+
+    #[test]
+    fn arb_wide_16_unit_spawn_kids_over_512_and_allow_exile_67() {
+        // 16 occupied variable slots (all affordable) + many spawners -> > 512 spawn kids!
+        let mut defs = Vec::with_capacity(16);
+        for entry in ADOPTED_CATALOG.iter() {
+            defs.push(entry.def);
+        }
+        defs.push(UnitDef::new(3, 1, 2, 2, 2, 1, false, true, false, true));
+        let roster = UnitTable::from_slice(&defs);
+        let mask = roster.all_buyable_mask();
+
+        let mut s = MinionsState::with_bid(0).with_roster(roster, [mask, mask]);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.water = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.money = [30, 10];
+        let n = N as u8;
+        put(&mut s, idx(0, 0), 0, Unit::NECROMANCER);
+        put(&mut s, idx(n - 1, n - 1), 1, Unit::NECROMANCER);
+        // Place spawners spaced out to open >= 32 empty spawn cells (> 32 * 17 = 544 kids!).
+        let spawner_u = Unit::slot(15); // spawn=true
+        let sp_coords = [
+            (1, 2),
+            (4, 1),
+            (1, 5),
+            (4, 4),
+            (2, 3),
+            (5, 3),
+            (3, 5),
+            (5, 5),
+        ];
+        for &(x, y) in &sp_coords {
+            if x < n && y < n && s.cells[idx(x, y) as usize] == 0 {
+                put(&mut s, idx(x, y), 0, spawner_u);
+            }
+        }
+
+        // 1. `affordable_spawn_codes` handles all 17 affordable buyables (>= 8) without panicking.
+        let mut sp_state = s.clone();
+        sp_state.phase = PHASE_SPAWN;
+        let (cands, nc) = affordable_spawn_codes(&sp_state, 0, 30, &[0u8; NUM_BUYABLE], false);
+        assert_eq!(nc, 17, "Zombie + 16 variable buyables must all appear in affordable_spawn_codes");
+        assert!(cands[..nc].contains(&Unit::slot(15).0));
+
+        // 2. Advance a StepState to Stage::Spawns with >= 25 open cells and verify > 512 kids in Lattice!
+        let mut st = StepState::begin(&s, 42);
+        while st.stage == Stage::Fates {
+            st.apply(TARGET_STAY);
+        }
+        while st.stage == Stage::Moves {
+            st.apply(0);
+        }
+        assert_eq!(st.stage, Stage::Spawns);
+        assert!(
+            st.spawn_cells.len() * 17 > 512 || n < 10,
+            "expected > 512 spawn kids on 10x10 (open_cells={})",
+            st.spawn_cells.len()
+        );
+
+        for &canon_spawns in &[true, false] {
+            let mut lat = Lattice::new(st.clone()).unwrap();
+            lat.canon_spawns = canon_spawns;
+            lat.mutant_guide_temp = 1.0;
+            let eval67 = SlotEval { slots: 67 };
+            let (sink, _, _) = lat.descend(&eval67, Cursor::at(0, 0.0), 1.5).unwrap();
+            assert!(lat.allow_exile, "lv_slots=67 must keep allow_exile=true");
+            assert_eq!(lat.nodes[sink as usize].kind, Kind::Sink);
+            if canon_spawns {
+                let nk = lat.nodes[0].kids.len();
+                assert!(nk > 200, "expected wide canonical spawn fanout, got {nk}");
+                if n >= 10 {
+                    assert!(nk > 512, "expected > 512 spawn kids at 10x10 with 16 buyables, got {nk}");
+                }
+            }
+            let vp = lat.var_priors.as_ref().expect("VarPriors must be populated");
+            let c0 = st.spawn_cells[0] as usize;
+            if canon_spawns {
+                assert_ne!(
+                    vp.sp_lp[c0][Unit::slot(15).index()],
+                    i16::MIN,
+                    "VarPriors::sp_lp must store high buyable slot 15"
+                );
+            }
+            let acts = turn_actions(&s, lat.nodes[sink as usize].state().done())
+                .expect("wide-spawn sink must replay cleanly");
+            let mut cur = s.clone();
+            for mv in &acts {
+                assert!(Minions::is_legal(&cur, mv), "illegal wide-spawn action {mv:?}");
+                cur = Minions::apply(&cur, mv);
+            }
+        }
+
+        // 3. Verify `allow_exile` across lv_slots = 46 (false), 47 (true), 67 (true) in Lattice & Tier1.
+        for &(slots, want_exile) in &[(NET_SLOTS_V46, false), (NET_SLOTS, true), (67, true)] {
+            let ev = SlotEval { slots };
+            let mut lat = Lattice::new(StepState::begin(&s, 7)).unwrap();
+            lat.descend(&ev, Cursor::at(0, 0.0), 1.5).unwrap();
+            assert_eq!(lat.allow_exile, want_exile, "Lattice allow_exile mismatch for lv_slots={slots}");
+
+            let mut t1 = Tier1::new(StepState::begin(&s, 7), T1Params::default());
+            t1.run(&ev, 1).unwrap();
+            assert_eq!(t1.allow_exile, want_exile, "Tier1 allow_exile mismatch for lv_slots={slots}");
+            assert_eq!(t1.nodes[0].lattice.as_ref().unwrap().allow_exile, want_exile);
+        }
+    }
+
+    #[test]
+    fn arb_resign_pareto_non_necro_unsummon_and_necro_key_cross_roster() {
+        // Part A: non-Necromancer range-2 `*` unit unsummons a positive-rebate enemy on a graveyard
+        // when our Necromancer is far away -> `resign_pareto_frontier` must find the $0-rebate point!
+        let rng2_uns = UnitDef::new_unsummon(4, 1, 2, 1, 2, false, false, false, false);
+        let rich_enemy = UnitDef::new(6, 4, 2, 5, 1, 1, false, false, false, false);
+        let roster = UnitTable::from_slice(&[rng2_uns, rich_enemy]);
+        let mask = roster.all_buyable_mask();
+
+        let mut s = MinionsState::with_bid(0).with_roster(roster, [mask, mask]);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.water = 0;
+        s.turn = 4;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.points_to_win = 3;
+        s.scores = [0, 0];
+        s.money = [5, 5];
+
+        let gy = idx(3, 3);
+        s.graveyards = bit(gy);
+        let c_n0 = idx(0, 0); // far from gy
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        let c_uns = idx(1, 3); // dist 2 from gy -> can unsummon enemy on gy!
+        let c_claim = NEIGHBORS[gy as usize]
+            .iter()
+            .copied()
+            .find(|&h| h != NO_CELL && h != c_uns)
+            .unwrap();
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_uns, 0, Unit::slot(0));
+        put(&mut s, c_claim, 0, Unit::ZOMBIE);
+        put(&mut s, gy, 1, Unit::slot(1)); // non-persistent, rebate=4, def=5 (cannot be killed!)
+
+        let pts = resign_pareto_frontier(&s);
+        let used_non_necro_unsummon = pts.iter().any(|p| {
+            p.opp_money == 5
+                && p.my_money >= 9
+                && p.actions
+                    .iter()
+                    .any(|m| matches!(*m, MinionsMove::Attack { to, .. } if to == gy))
+        });
+        assert!(
+            used_non_necro_unsummon,
+            "resign_pareto_frontier must use non-necro range-2 `*` unit to unsummon gy enemy for $0 rebate: pts={:?}",
+            pts.iter().map(|p| (p.my_money, p.opp_money, &p.actions)).collect::<Vec<_>>()
+        );
+
+        // Part B: Cross-roster `NecroKey` soundness (`NO_NECRO_KILL` negative memo).
+        let weak_r1 = UnitDef::new(3, 1, 1, 2, 1, 1, true, false, false, false);
+        let lethal_r3 = UnitDef::new(8, 3, 8, 3, 1, 3, true, false, false, false);
+        let roster_a = UnitTable::from_slice(&[weak_r1]);
+        let roster_b = UnitTable::from_slice(&[lethal_r3]);
+
+        let mut sa = MinionsState::with_bid(0).with_roster(roster_a, [roster_a.all_buyable_mask(); 2]);
+        sa.cells.fill(0);
+        sa.pstate.fill(0);
+        sa.graveyards = 0;
+        sa.water = 0;
+        sa.turn = 2;
+        sa.side = 0;
+        sa.phase = PHASE_ATTACK;
+        sa.points_to_win = 1;
+        put(&mut sa, idx(0, 0), 0, Unit::NECROMANCER);
+        put(&mut sa, idx(1, 2), 0, Unit::slot(0));
+        put(&mut sa, idx(4, 2), 1, Unit::NECROMANCER); // dist 3 from slot(0)
+
+        let mut sb = sa.clone();
+        sb.roster = roster_b;
+        sb.avail = [roster_b.all_buyable_mask(); 2];
+
+        // Roster A cannot kill enemy Necromancer -> populates NO_NECRO_KILL.
+        assert!(necro_kill(&StepState::begin(&sa, 1)).is_err());
+        // Roster B has identical cells/pstate/water/gy, MUST still find the range-3 necro kill!
+        assert!(
+            necro_kill(&StepState::begin(&sb, 1)).is_ok(),
+            "NO_NECRO_KILL must not leak across different rosters with identical board bytes"
+        );
     }
 }

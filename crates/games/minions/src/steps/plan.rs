@@ -1066,7 +1066,7 @@ pub(super) fn explain_miss(
         "extras {:?}; ",
         extras
             .iter()
-            .map(|&e| crate::map::cell_name(e))
+            .map(|&e| cell_name(e))
             .collect::<Vec<_>>()
     );
     for &f in &friends {
@@ -1124,7 +1124,7 @@ pub(super) fn explain_miss(
         NODE_CAP - b.nodes,
         targets
             .iter()
-            .map(|t| (crate::map::cell_name(t.cell), t.need, t.reach.len()))
+            .map(|t| (cell_name(t.cell), t.need, t.reach.len()))
             .collect::<Vec<_>>()
     );
     for &f in &friends {
@@ -1153,7 +1153,7 @@ pub(super) fn explain_miss(
             if sd != 0 {
                 notes += &format!(
                     "   E {} {:?} dmg {} {} {}\n",
-                    crate::map::cell_name(e),
+                    cell_name(e),
                     u,
                     base.damage_on(e),
                     if has(fated, e) { "fated" } else { "unfated" },
