@@ -443,10 +443,14 @@ fi
 export SEARCH_FLAGS SEARCH_SPEC SEARCH_T1X GATE_T1X
 
 WORKERS=${WORKERS:-16}
-GAMES=${GAMES:-4}
+# 16x6 (96 concurrent games, symmetric 3+3 pipeline groups) with T2_CACHE_MB=1536:
+# At 16x4 (gen532/533), peak VmHWM was 13.15-14.26 GiB (accounted lattices peak 3.09 GiB).
+# Scaling 64->96 games (+50%) adds ~1.55 GiB lattices + ~1.1-1.6 GiB mimalloc/carryover slack,
+# while T2_CACHE_MB 2048->1536 reclaims 0.50 GiB -> projected peak ~16.0-17.0 GiB (3.5+ GiB under 20.5 GiB ceiling).
+GAMES=${GAMES:-6}
 INFLIGHT=${INFLIGHT:-16}
 LATTICE_SESSIONS=${LATTICE_SESSIONS:-3}
-T2_CACHE_MB=${T2_CACHE_MB:-2048}
+T2_CACHE_MB=${T2_CACHE_MB:-1536}
 T1_MIN_VISITS=${T1_MIN_VISITS:-0}
 # Principled provably-convergent exploration (Lean 4 Convergence.lean §§5-7 + Fix A/B empirical validation):
 # - Smooth exponential visit-power decay (temp1_early 0.9 -> temp1 0.15, decay 6.0; no min_frac truncation, no greedy cliff, no dir1 hack)
@@ -507,12 +511,12 @@ export STEPS_FATE_DISPROVE=${STEPS_FATE_DISPROVE:-1}
 export STEPS_LEGAL=${STEPS_LEGAL:-1}
 export STEPS_EXACT_MEMO=${STEPS_EXACT_MEMO:-1}
 export MIMALLOC_PURGE_DELAY=${MIMALLOC_PURGE_DELAY:-10}
-export LATTICE_PIPE_MIN=${LATTICE_PIPE_MIN:-96}
+export LATTICE_PIPE_MIN=${LATTICE_PIPE_MIN:-128}
 export LATTICE_T1_TRUNKS=${LATTICE_T1_TRUNKS:-1}
 export LATTICE_ONE_STREAM=${LATTICE_ONE_STREAM:-1}
 export LATTICE_FOLLOW_SPAWN_MRV=${LATTICE_FOLLOW_SPAWN_MRV:-1}
 export LATGEN_MEM=${LATGEN_MEM:-1}
-export BIN=${BIN:-$D/bin/minions-engine.cycle} STEPS_INC=1 LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=${LATTICE_EVICT:-1} LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=${LATTICE_T1_EPOCH_US:-30000} LATTICE_T1_HOLD_IDLE=1
+export BIN=${BIN:-$D/bin/minions-engine.cycle} STEPS_INC=1 LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=${LATTICE_EVICT:-1} LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_EPOCH_US=${LATTICE_T1_EPOCH_US:-25000} LATTICE_T1_HOLD_IDLE=1
 FROM_START_FLAG=$([ "$FROM_START" = 1 ] && echo "--from-start")
 HANDICAP_FLAG=$([ -n "${HANDICAP:-}" ] && [ "$HANDICAP" != "random" ] && echo "--handicap $HANDICAP" || echo "--random-handicap")
 HANDICAP_RANGE_FLAG=""

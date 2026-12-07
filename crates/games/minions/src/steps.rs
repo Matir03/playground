@@ -50,9 +50,10 @@ use crate::game::{
 };
 use crate::lattice::{flip_applies, flip_arm};
 use crate::legal::{
-    self, check_exile as legal_check_exile, ctx_record, dis_on as legal_dis_on,
-    disprove_spec_exile, eager as legal_eager, inc_on, inc_verify, inc_verify_on,
-    move_try_edits_exile, move_try_exile, move_try_into_exile, on as legal_on, plan_pos, Edits,
+    self, check_exile as legal_check_exile, construct_only_exile, ctx_record,
+    dis_on as legal_dis_on, disprove_spec_exile, eager as legal_eager, inc_on, inc_verify,
+    inc_verify_on, move_try_edits_exile, move_try_exile, move_try_into_exile, on as legal_on,
+    plan_pos, Edits, MoveDisproveCtx,
 };
 use crate::steps::cand_log::{
     BUILT as CL_BUILT, EXACT_NO as CL_EXACT_NO, EXACT_OK as CL_EXACT_OK, FAST as CL_FAST,
@@ -70,6 +71,7 @@ use playground_core::Game;
 
 mod plan;
 use plan::{plan_realize_exile, plan_realize_scaled_exile, Plan};
+use prof::add as prof_add;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -2220,6 +2222,7 @@ impl StepState {
         // - `wit_other_dests`: bitboard of every other friendly unit's destination in `wit`
         //   (if `d` collides with it and no enemy necromancer is fated to die, `cand` cannot realize).
         let mut move_rctx: Option<Option<MoveRelaxedCtx>> = None;
+        let mut move_dctx: Option<MoveDisproveCtx> = None;
         let mut wit_other_dests: Option<Bb> = None;
         let mut own_necro_opt: Option<u8> = None;
         // (2026-11-15) the candidate offsets as a mask from the reachable hexes (and the witness's own choice, which
@@ -2300,14 +2303,19 @@ impl StepState {
                         out.push(MOVE_EXILE);
                         ws.push(pending(spec));
                         lg.add(k, CL_PENDING);
-                    } else if disprove_spec_exile(
-                        &self.base,
-                        &spec,
-                        &self.enemies,
-                        &self.friends[..=self.idx],
-                        self.allow_exile,
-                    )
-                    .is_some()
+                    } else if move_dctx
+                        .get_or_insert_with(|| {
+                            MoveDisproveCtx::new(
+                                &self.base,
+                                &self.spec,
+                                &self.enemies,
+                                &self.friends[..self.idx],
+                                c,
+                                self.allow_exile,
+                            )
+                        })
+                        .disprove_move(MOVE_EXILE, km != 0)
+                        .is_some()
                     {
                         lg.add(k, CL_RELAXED);
                     } else {
@@ -2529,14 +2537,19 @@ impl StepState {
                         }
                     };
                 if !skip_disprove
-                    && disprove_spec_exile(
-                        &self.base,
-                        &spec,
-                        &self.enemies,
-                        &self.friends[..=self.idx],
-                        self.allow_exile,
-                    )
-                    .is_some()
+                    && move_dctx
+                        .get_or_insert_with(|| {
+                            MoveDisproveCtx::new(
+                                &self.base,
+                                &self.spec,
+                                &self.enemies,
+                                &self.friends[..self.idx],
+                                c,
+                                self.allow_exile,
+                            )
+                        })
+                        .disprove_move(k, km != 0)
+                        .is_some()
                 {
                     lg.add(k, CL_RELAXED);
                 } else {
@@ -3720,6 +3733,26 @@ pub(super) fn known_realizable_status(base: &MinionsState, spec: &TurnSpec) -> F
     status
 }
 
+/// Like [`known_realizable_status`], capping `dp_decide_log_bounded` to `dp_cap` nodes when
+/// `dp_cap < dp_max_nodes()` (used by shallow `plan::verify` calls so tail queries cannot burn
+/// `256 * 4096` DP nodes). Capped `Unknown` verdicts are never written into the shared memo.
+pub(super) fn known_realizable_status_bounded(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    dp_cap: u32,
+) -> FastCheck {
+    if dp_cap >= dp_max_nodes() {
+        return known_realizable_status(base, spec);
+    }
+    if exact_cache_has(base, spec) {
+        return FastCheck::Realized;
+    }
+    let t0 = Tick::now();
+    let (_, status) = attack_part_fast_status_bounded(base, spec, dp_cap);
+    prof_add(3, t0);
+    status
+}
+
 /// The fast realizers, then the exact-path cache: never searches.
 fn known_realizable(base: &MinionsState, spec: &TurnSpec) -> bool {
     known_realizable_status(base, spec) == FastCheck::Realized
@@ -3839,6 +3872,14 @@ fn try_move_only_fast(base: &MinionsState, spec: &TurnSpec) -> Option<Option<Min
 }
 
 fn attack_part_fast_status(base: &MinionsState, spec: &TurnSpec) -> (Option<MinionsState>, FastCheck) {
+    attack_part_fast_status_bounded(base, spec, dp_max_nodes())
+}
+
+fn attack_part_fast_status_bounded(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    dp_cap: u32,
+) -> (Option<MinionsState>, FastCheck) {
     if let Some(res) = try_move_only_fast(base, spec) {
         let status = if res.is_some() {
             FastCheck::Realized
@@ -3856,7 +3897,7 @@ fn attack_part_fast_status(base: &MinionsState, spec: &TurnSpec) -> (Option<Mini
         let decided = DP_BUF.with(|b| {
             let mut log = b.borrow_mut();
             log.clear();
-            dp_decide_log(base, &sp, &mut log)
+            dp_decide_log_bounded(base, &sp, dp_cap, &mut log)
         });
         if let Some(r) = decided {
             let status = if r.is_some() {
@@ -3866,7 +3907,7 @@ fn attack_part_fast_status(base: &MinionsState, spec: &TurnSpec) -> (Option<Mini
             };
             return (r, status); // exact either way
         }
-        if past_deadline() {
+        if past_deadline() || dp_cap < dp_max_nodes() {
             return (None, FastCheck::Unknown);
         }
     }
@@ -6144,7 +6185,7 @@ fn exact_realize_inner(
         dfs(&mut c, &root)
     };
     let ns = t0.elapsed().as_nanos() as u64;
-    EXACT_STATS[3].fetch_add(ns, Relaxed);
+    EXACT_STATS[3].fetch_add(plan_ns + ns, Relaxed);
     let o = if ok {
         0
     } else if c.out_of_budget {
@@ -7890,7 +7931,15 @@ pub fn dp_decide_log(
     spec: &TurnSpec,
     log: &mut Vec<MinionsMove>,
 ) -> Option<Option<MinionsState>> {
-    let max_nodes = dp_max_nodes();
+    dp_decide_log_bounded(base, spec, dp_max_nodes(), log)
+}
+
+fn dp_decide_log_bounded(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    max_nodes: u32,
+    log: &mut Vec<MinionsMove>,
+) -> Option<Option<MinionsState>> {
     match dp_realize_log_bounded(base, spec, max_nodes, log) {
         Some(Some(s)) => return Some(Some(s)),
         None => return None,

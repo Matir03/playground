@@ -43,7 +43,7 @@ pub(super) enum Plan {
 /// verifies x 20k nodes x 2048 sets, self-play lost 10% for 190 unknowns
 /// per 25k queries instead of 428.
 const NODE_CAP: u32 = 20_000;
-const VERIFY_CAP: u32 = 256;
+const VERIFY_CAP: u32 = 64;
 /// Exact-search nodes for verifying one complete declaration: the first
 /// `VERIFY_DEEP` get `VERIFY_BUDGET`, the rest `VERIFY_SHALLOW`. Big late-game
 /// positions have hundreds of placements that each verify in a few nodes, so
@@ -109,6 +109,12 @@ fn why(i: usize) {
     INCOMPLETE[i].fetch_add(1, Ordering::Relaxed);
 }
 
+/// DP node cap for shallow `verify` calls after the first `VERIFY_DP_DEEP` verifications.
+const VERIFY_DP_DEEP: u32 = 4;
+const VERIFY_DP_SHALLOW: u32 = 256;
+/// Max `construct_only_exile` fallbacks per `plan_realize` query (caps exile-verify outlier tail).
+const VERIFY_LEGAL_CAP: u32 = 8;
+
 struct Budget {
     nodes: u32,
     verifies: u32,
@@ -116,8 +122,12 @@ struct Budget {
     sets: u32,
     /// Some branch was cut short: "nothing found" proves nothing.
     incomplete: bool,
-    /// Complete declarations verified so far.
+    /// Complete declarations verified with the exact atomic fallback so far.
     verified: u32,
+    /// Total `verify` calls made so far in this query.
+    verify_calls: u32,
+    /// Number of `construct_only_exile` fallbacks used so far in this query.
+    legal_verifies: u32,
     /// Whether non-necromancer friends may exile.
     allow_exile: bool,
 }
@@ -194,6 +204,8 @@ pub(super) fn plan_realize_scaled_exile(
         sets: caps.sets_cap.saturating_mul(scale),
         incomplete: false,
         verified: 0,
+        verify_calls: 0,
+        legal_verifies: 0,
         allow_exile,
     };
 
@@ -924,32 +936,72 @@ fn verify(base: &MinionsState, w: &TurnSpec, b: &mut Budget) -> bool {
         b.incomplete = true;
         return false;
     }
-    let known = known_realizable_status(base, w);
+    let dp_cap = if b.verify_calls < VERIFY_DP_DEEP {
+        dp_max_nodes()
+    } else {
+        VERIFY_DP_SHALLOW
+    };
+    b.verify_calls += 1;
+    let known = known_realizable_status_bounded(base, w, dp_cap);
     match known {
         FastCheck::Realized => return true,
-        FastCheck::Impossible if !legal_on() => return false,
-        FastCheck::Impossible | FastCheck::Unknown => {}
+        FastCheck::Impossible => {
+            let has_exile = b.allow_exile
+                && byte_mask(&w.moves, MOVE_EXILE, MOVE_EXILE) & side_bb(base, 0) != 0;
+            if !has_exile || !legal_on() {
+                return false;
+            }
+            if b.legal_verifies >= VERIFY_LEGAL_CAP {
+                b.incomplete = true;
+                return false;
+            }
+            b.legal_verifies += 1;
+            let mut all_e = CellList::new();
+            let mut all_f = CellList::new();
+            for c in 0..NUM_CELLS as u8 {
+                if let Some((sd, _)) = base.piece_at(c) {
+                    if sd == 0 {
+                        all_f.push(c);
+                    } else {
+                        all_e.push(c);
+                    }
+                }
+            }
+            if let Some((_, path)) = construct_only_exile(base, w, &all_e, &all_f, b.allow_exile) {
+                exact_cache_put(base, w, &path);
+                return true;
+            }
+            return false;
+        }
+        FastCheck::Unknown => {}
     }
-    let mut all_e = CellList::new();
-    let mut all_f = CellList::new();
-    for c in 0..NUM_CELLS as u8 {
-        if let Some((sd, _)) = base.piece_at(c) {
-            if sd == 0 {
-                all_f.push(c);
-            } else {
-                all_e.push(c);
+    let caps = plan_caps();
+    if legal_on() {
+        let mut all_e = CellList::new();
+        let mut all_f = CellList::new();
+        for c in 0..NUM_CELLS as u8 {
+            if let Some((sd, _)) = base.piece_at(c) {
+                if sd == 0 {
+                    all_f.push(c);
+                } else {
+                    all_e.push(c);
+                }
             }
         }
-    }
-    match legal_check_exile(base, w, &all_e, &all_f, b.allow_exile) {
-        Some(Ok((_, path))) => {
-            exact_cache_put(base, w, &path);
-            return true;
-        }
-        Some(Err(_)) => return false,
-        None => {
-            if matches!(known, FastCheck::Impossible) {
-                return false;
+        if b.verified < caps.verify_deep {
+            match legal_check_exile(base, w, &all_e, &all_f, b.allow_exile) {
+                Some(Ok((_, path))) => {
+                    exact_cache_put(base, w, &path);
+                    return true;
+                }
+                Some(Err(_)) => return false,
+                None => {}
+            }
+        } else if b.legal_verifies < VERIFY_LEGAL_CAP {
+            b.legal_verifies += 1;
+            if let Some((_, path)) = construct_only_exile(base, w, &all_e, &all_f, b.allow_exile) {
+                exact_cache_put(base, w, &path);
+                return true;
             }
         }
     }
@@ -958,7 +1010,6 @@ fn verify(base: &MinionsState, w: &TurnSpec, b: &mut Budget) -> bool {
         b.incomplete = true;
         return false;
     }
-    let caps = plan_caps();
     let budget = if b.verified < caps.verify_deep {
         caps.verify_budget
     } else {
@@ -1060,6 +1111,8 @@ pub(super) fn explain_miss(
         sets: SETS_CAP,
         incomplete: false,
         verified: 0,
+        verify_calls: 0,
+        legal_verifies: 0,
         allow_exile: true,
     };
     let r = placements(base, &sp, &decided_list, &friends, &mut b);
