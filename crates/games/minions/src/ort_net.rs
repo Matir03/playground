@@ -12,10 +12,12 @@
 //! runtime via `ORT_DYLIB_PATH`, and TensorRT caches built engines under
 //! `<live>/trt_cache` — the first run pays the build, later ones do not.
 
-use std::env;
-use std::fs;
+use std::env::{self, var as env_var};
+use std::fs::{self, create_dir_all};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+use anyhow::{anyhow, Result as AnyResult};
 
 use ort::ep::cuda::ConvAlgorithmSearch;
 use ort::execution_providers::{TensorRT, CUDA};
@@ -505,6 +507,7 @@ fn env_flag(name: &str, def: bool) -> bool {
 /// A TensorRT session with one explicit optimization profile (`min`, `opt`,
 /// `max` in TensorRT's `name:dxd,...` form) instead of one engine per input
 /// shape: for graphs fed many shapes, like `lattice.onnx` (rows x children).
+#[cfg(test)]
 pub(crate) fn build_trt_profile(
     path: &Path,
     fp16: bool,
@@ -512,13 +515,29 @@ pub(crate) fn build_trt_profile(
     min: &str,
     opt: &str,
     max: &str,
-) -> anyhow::Result<Session> {
+) -> AnyResult<Session> {
     build_trt_profile_graph(path, fp16, cache_dir, min, opt, max, false)
+}
+
+/// [`build_trt_profile`] with optional Q/DQ INT8 enabled (`int8 = true` sets
+/// `trt_int8_enable=1` without a calibration table so ORT compiles Q/DQ ONNX
+/// directly to INT8 TensorRT engines).
+pub(crate) fn build_trt_profile_int8(
+    path: &Path,
+    fp16: bool,
+    int8: bool,
+    cache_dir: &str,
+    min: &str,
+    opt: &str,
+    max: &str,
+) -> AnyResult<Session> {
+    build_trt_profile_stream_with_int8(path, fp16, int8, cache_dir, min, opt, max, false, None)
 }
 
 /// `build_trt_profile` with TensorRT's CUDA-graph capture on or off. With it
 /// on, the session needs fixed shapes and inputs/outputs bound at fixed
 /// device addresses (`IoBinding`); see `lattice_ort::tests::cuda_graph_tier1`.
+#[cfg(test)]
 pub(crate) fn build_trt_profile_graph(
     path: &Path,
     fp16: bool,
@@ -582,18 +601,40 @@ pub(crate) fn build_trt_profile_stream(
     max: &str,
     cuda_graph: bool,
     stream: Option<usize>,
-) -> anyhow::Result<Session> {
-    fs::create_dir_all(cache_dir).ok();
+) -> AnyResult<Session> {
+    build_trt_profile_stream_with_int8(
+        path, fp16, false, cache_dir, min, opt, max, cuda_graph, stream,
+    )
+}
+
+/// [`build_trt_profile_stream`] with explicit Q/DQ INT8 support (`int8 = true`
+/// enables TensorRT INT8 without a calibration table, keeping the legacy
+/// `LATTICE_T2_INT8=1` calibration-table branch for `tier2.onnx` separate).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_trt_profile_stream_with_int8(
+    path: &Path,
+    fp16: bool,
+    int8: bool,
+    cache_dir: &str,
+    min: &str,
+    opt: &str,
+    max: &str,
+    cuda_graph: bool,
+    stream: Option<usize>,
+) -> AnyResult<Session> {
+    create_dir_all(cache_dir).ok();
     // LATTICE_T2_INT8=1 (an experiment): tier2.onnx in INT8 with the ranges
     // in `cache_dir`/calibration.flatbuffers (onnxruntime.quantization's
     // write_calibration_table).
-    let int8 = env::var("LATTICE_T2_INT8").is_ok_and(|v| v == "1")
+    let t2_cal_int8 = env_var("LATTICE_T2_INT8").is_ok_and(|v| v == "1")
         && path.file_name().is_some_and(|f| f == "tier2.onnx");
     let mut trt = TensorRT::default();
-    if int8 {
+    if t2_cal_int8 {
         trt = trt
             .with_int8(true)
             .with_int8_calibration_table_name("calibration.flatbuffers");
+    } else if int8 {
+        trt = trt.with_int8(true);
     }
     let trt = apply_trt_timing_cache(
         trt.with_device_id(0)
@@ -616,15 +657,15 @@ pub(crate) fn build_trt_profile_stream(
     // One intra-op thread, not spinning: TensorRT runs the graph, and the
     // default pool (a spinning thread per core) competes with the callers.
     Session::builder()
-        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .map_err(|e| anyhow!("{e}"))?
         .with_intra_threads(1)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .map_err(|e| anyhow!("{e}"))?
         .with_intra_op_spinning(false)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .map_err(|e| anyhow!("{e}"))?
         .with_execution_providers([trt, cuda])
-        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .map_err(|e| anyhow!("{e}"))?
         .commit_from_file(path)
-        .map_err(|e| anyhow::anyhow!("{e}"))
+        .map_err(|e| anyhow!("{e}"))
 }
 
 pub(crate) fn build(path: &Path, ep: &str, fp16: bool, cache_dir: &str) -> anyhow::Result<Session> {

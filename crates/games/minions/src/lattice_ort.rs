@@ -16,12 +16,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::env::{self, var as env_var};
+use std::ffi::c_void;
+use std::fmt::Debug;
 use std::fs::{self, read_dir, read_to_string};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem::{align_of, forget, size_of, size_of_val, swap};
 use std::path::{Path, PathBuf};
-use std::ptr::{copy_nonoverlapping, eq as ptr_eq, null_mut};
-use std::slice::from_raw_parts;
+use std::ptr::{copy_nonoverlapping, eq as ptr_eq, null_mut, write_bytes, NonNull};
+use std::slice::{from_raw_parts, from_raw_parts_mut};
 use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed,
     Ordering::Release,
@@ -35,11 +37,15 @@ use foldhash::fast::FixedState as FastFixedState;
 use foldhash::quality::FixedState as QualityFixedState;
 use half::f16;
 use libloading::Library;
+use ort::api as ort_api;
 use ort::inputs as ort_inputs;
 use ort::memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType};
 use ort::session::{IoBinding, Session};
-use ort::value::{DynValue, Tensor, TensorRef, ValueType};
-use ort::Error as OrtError;
+use ort::sys::OrtValue;
+use ort::value::{
+    DynValue, PrimitiveTensorElementType, Shape, Tensor, TensorRef, TensorRefMut, ValueType,
+};
+use ort::{AsPointer, Error as OrtError};
 use serde_json::{from_str, Value};
 
 use crate::latgen::t2_view;
@@ -52,7 +58,10 @@ use crate::lview::{
     SPAWN_OFF, T0_CTX_DIM, T0_SLOT_DIM,
 };
 use crate::map::{N as MAPN, NO_CELL, NUM_CELLS as CELLS};
-use crate::ort_net::{build as build_ort, build_trt_profile, build_trt_profile_stream};
+use crate::ort_net::{
+    build as build_ort, build_trt_profile_int8, build_trt_profile_stream,
+    build_trt_profile_stream_with_int8,
+};
 use crate::steps::{
     StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16, SPARSE_DIM, SPARSE_PLANES,
 };
@@ -1428,6 +1437,7 @@ struct PlainSessionCfg {
     dir: PathBuf,
     ep: String,
     fp16: bool,
+    t1_int8: bool,
     c: usize,
     gather: bool,
     arb_roster: bool,
@@ -1461,11 +1471,17 @@ fn build_plain_session(
 ) -> Result<Session> {
     let p = cfg.dir.join(name);
     ensure!(p.is_file(), "missing ONNX model: {}", p.display());
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let use_int8 = cfg.t1_int8 && name == "tier1.onnx";
+    let raw_stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let stem = if use_int8 {
+        format!("{raw_stem}_i8")
+    } else {
+        raw_stem.to_string()
+    };
     let cache = cfg
         .dir
         .join(trt_cache_name_with_folded(
-            stem,
+            &stem,
             cfg.sparse_planes,
             cfg.n_scalars,
             lv_slots,
@@ -1479,7 +1495,7 @@ fn build_plain_session(
         // One engine for every shape. The CUDA EP returned wrong
         // values (NaN, or another row's) for some shapes of the
         // one-graph export whose inputs were fine on the CPU EP.
-        build_trt_profile(&p, cfg.fp16, &cache, &min, &opt, &max)
+        build_trt_profile_int8(&p, cfg.fp16, use_int8, &cache, &min, &opt, &max)
     } else {
         build_ort(&p, &cfg.ep, cfg.fp16, &cache)
     }
@@ -2866,6 +2882,69 @@ fn dump_t2(u: usize, c: usize, hs: &[f16], hidx: &[i32], nidx: &[i32], nscal: &[
     );
 }
 
+/// CUDA device scheduling flags (`driver_types.h`) for `cudaSetDeviceFlags`.
+const CUDA_DEVICE_SCHEDULE_YIELD: u32 = 0x02;
+const CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC: u32 = 0x04;
+/// `cudaErrorSetOnActiveProcess` in CUDA 10.1–13.x runtime API.
+const CUDA_ERROR_SET_ON_ACTIVE_PROCESS: i32 = 708;
+
+/// Parse `LATTICE_CUDA_SYNC=blocking|yield|spin` (default `spin` -> `None`,
+/// leaving CUDA's default spin behavior untouched until explicitly overridden).
+fn parse_cuda_sync_flags(env_val: Option<&str>) -> Option<u32> {
+    let raw = env_val?.trim();
+    if raw.eq_ignore_ascii_case("blocking") {
+        Some(CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC)
+    } else if raw.eq_ignore_ascii_case("yield") {
+        Some(CUDA_DEVICE_SCHEDULE_YIELD)
+    } else {
+        None
+    }
+}
+
+fn cuda_sync_flags_from_env() -> Option<u32> {
+    let val = env_var("LATTICE_CUDA_SYNC").ok();
+    parse_cuda_sync_flags(val.as_deref())
+}
+
+/// Apply `LATTICE_CUDA_SYNC` via `cudaSetDeviceFlags` at most once per process,
+/// before CUDA primary context creation. Ignores `cudaErrorSetOnActiveProcess`
+/// cleanly if a context is already active.
+unsafe fn apply_cuda_sync_flags_once(lib: &Library) {
+    static APPLIED: OnceLock<()> = OnceLock::new();
+    let Some(flags) = cuda_sync_flags_from_env() else {
+        return;
+    };
+    APPLIED.get_or_init(|| {
+        let Ok(set_flags) = lib.get::<unsafe extern "C" fn(u32) -> i32>(b"cudaSetDeviceFlags\0")
+        else {
+            return;
+        };
+        let rc = set_flags(flags);
+        if rc != 0 {
+            if let Ok(get_last) = lib.get::<unsafe extern "C" fn() -> i32>(b"cudaGetLastError\0") {
+                let _ = get_last();
+            }
+            if rc != CUDA_ERROR_SET_ON_ACTIVE_PROCESS {
+                eprintln!("warning: cudaSetDeviceFlags(0x{flags:x}) returned {rc}");
+            }
+        }
+    });
+}
+
+/// Best-effort early `cudaSetDeviceFlags` call before ORT creates a CUDA context.
+fn maybe_apply_cuda_sync_flags_early() {
+    if cuda_sync_flags_from_env().is_none() {
+        return;
+    }
+    // SAFETY: loading `libcudart` and resolving documented symbols.
+    unsafe {
+        if let Ok(lib) = Library::new("libcudart.so.12").or_else(|_| Library::new("libcudart.so.13"))
+        {
+            apply_cuda_sync_flags_once(&lib);
+        }
+    }
+}
+
 /// The CUDA runtime entry points the graph path needs, from the `libcudart`
 /// ORT already loaded.
 struct Cuda {
@@ -2898,6 +2977,7 @@ impl Cuda {
         unsafe {
             let lib = Library::new("libcudart.so.12")
                 .or_else(|_| Library::new("libcudart.so.13"))?;
+            apply_cuda_sync_flags_once(&lib);
             let memcpy_async =
                 *lib.get::<unsafe extern "C" fn(*mut u8, *const u8, usize, i32, *mut u8) -> i32>(
                     b"cudaMemcpyAsync\0",
@@ -3040,6 +3120,96 @@ impl Cuda {
         out_h.extend(slice.chunks(hw).map(Trunk::from));
     }
 
+    /// Reserve a 256-byte-aligned region of `bytes` bytes inside `pin_in` and
+    /// return `(pin_off, ptr)` for packing multiple input tensors into a single
+    /// slab transfer, committed with [`Self::h2d_commit_pin`]. Returns `None`
+    /// if pinned staging is disabled or lacks room (caller falls back to
+    /// per-tensor `h2d`).
+    fn pin_in_reserve(&self, bytes: usize) -> Option<(usize, *mut u8)> {
+        if bytes == 0 {
+            return Some((self.in_off.get(), null_mut()));
+        }
+        let off = self.in_off.get();
+        if self.pin_cap == 0 || off + bytes > self.pin_cap {
+            return None;
+        }
+        // SAFETY: `pin_in` holds `pin_cap` bytes; `[off, off + bytes)` is
+        // disjoint from earlier staged transfers until `sync` resets `in_off`.
+        let ptr = unsafe { self.pin_in.add(off) };
+        Some((off, ptr))
+    }
+
+    /// Queue ONE host -> device `cudaMemcpyAsync` of `bytes` bytes packed into
+    /// `pin_in` at `pin_off` (from [`Self::pin_in_reserve`]) into device slab
+    /// address `dst`.
+    fn h2d_commit_pin(&self, dst: usize, pin_off: usize, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        debug_assert_eq!(pin_off, self.in_off.get());
+        debug_assert!(pin_off + bytes <= self.pin_cap);
+        self.in_off.set(align_up(pin_off + bytes, SLAB_ALIGN));
+        // SAFETY: `[pin_off, pin_off + bytes)` in `pin_in` is initialized by
+        // the caller and stays valid until `sync`; `dst` is a live device slab
+        // of at least `bytes` bytes.
+        let rc = unsafe {
+            (self.memcpy_async)(
+                dst as *mut u8,
+                self.pin_in.add(pin_off),
+                bytes,
+                1,
+                self.stream,
+            )
+        };
+        ensure!(rc == 0, "cudaMemcpyAsync (slab to device) failed: {rc}");
+        Ok(())
+    }
+
+    /// Queue ONE device -> host `cudaMemcpyAsync` of `bytes` bytes from device
+    /// slab `src` directly into `pin_out`, returning `Ok(Some(pin_off))` so the
+    /// caller can read all outputs from `pin_out` right after [`Self::sync`],
+    /// or `Ok(None)` if pinned staging is disabled or full.
+    fn d2h_pin_bytes(&self, src: usize, bytes: usize) -> Result<Option<usize>> {
+        if bytes == 0 {
+            return Ok(Some(0));
+        }
+        let off = self.out_off.get();
+        if self.pin_cap == 0 || off + bytes > self.pin_cap {
+            return Ok(None);
+        }
+        self.out_off.set(align_up(off + bytes, SLAB_ALIGN));
+        // SAFETY: `pin_out` holds `pin_cap` bytes, `off` is 256B-aligned, and
+        // `[off, off + bytes)` is untouched until the next `d2h` after `sync`.
+        let rc = unsafe {
+            (self.memcpy_async)(
+                self.pin_out.add(off),
+                src as *const u8,
+                bytes,
+                2,
+                self.stream,
+            )
+        };
+        ensure!(rc == 0, "cudaMemcpyAsync (slab to pinned host) failed: {rc}");
+        Ok(Some(off))
+    }
+
+    /// Copy `dst.len()` elements of `T` out of `pin_out` at `pin_off + byte_off`
+    /// immediately after [`Self::sync`] and before any subsequent `d2h`.
+    fn read_from_pin<T: Copy>(&self, pin_off: usize, byte_off: usize, dst: &mut [T]) {
+        if dst.is_empty() {
+            return;
+        }
+        let n_bytes = size_of_val(dst);
+        let start = pin_off + byte_off;
+        debug_assert!(start + n_bytes <= self.pin_cap);
+        debug_assert_eq!(start % align_of::<T>(), 0);
+        // SAFETY: `sync()` completed the D2H DMA into `pin_out`, `start` is
+        // aligned for `T`, and `dst` is disjoint from `pin_out`.
+        unsafe {
+            copy_nonoverlapping(self.pin_out.add(start), dst.as_mut_ptr() as *mut u8, n_bytes);
+        }
+    }
+
     /// Queue a device -> host copy into `dst` from device address `src`.
     fn d2h<T>(&self, dst: &mut [T], src: usize) -> Result<()> {
         if dst.is_empty() {
@@ -3088,6 +3258,332 @@ impl Cuda {
     }
 }
 
+/// Required byte alignment for sub-tensors packed inside a CUDA device slab
+/// (matches CUDA `cudaMalloc` / TensorRT alignment and `pin_in`/`pin_out` alignment).
+const SLAB_ALIGN: usize = 256;
+
+#[inline]
+const fn align_up(n: usize, align: usize) -> usize {
+    (n + align - 1) & !(align - 1)
+}
+
+/// Plans 256-byte-aligned sub-tensor offsets inside a contiguous CUDA device slab.
+#[derive(Default)]
+struct SlabPlan {
+    bytes: usize,
+}
+
+impl SlabPlan {
+    fn reserve<T>(&mut self, elems: usize) -> usize {
+        let off = align_up(self.bytes, SLAB_ALIGN);
+        let byte_len = elems
+            .checked_mul(size_of::<T>())
+            .expect("slab tensor byte size overflow");
+        self.bytes = off
+            .checked_add(byte_len)
+            .expect("slab total byte size overflow");
+        off
+    }
+
+    fn total_bytes(&self) -> usize {
+        align_up(self.bytes, SLAB_ALIGN)
+    }
+}
+
+/// Device slab backing allocation (`Tensor<u8>`) with a guaranteed
+/// `SLAB_ALIGN`-aligned base pointer.
+struct DeviceSlab {
+    tensor: Tensor<u8>,
+    base_ptr: usize,
+    bytes: usize,
+}
+
+impl DeviceSlab {
+    fn new(alloc: &Allocator, bytes: usize) -> Result<Self> {
+        let e = |e: OrtError| anyhow!("{e}");
+        let total = align_up(bytes.max(1), SLAB_ALIGN);
+        let mut tensor = Tensor::<u8>::new(alloc, [total + SLAB_ALIGN]).map_err(e)?;
+        let raw_ptr = tensor.data_ptr_mut() as usize;
+        let base_ptr = align_up(raw_ptr, SLAB_ALIGN);
+        debug_assert!(base_ptr + total <= raw_ptr + total + SLAB_ALIGN);
+        Ok(DeviceSlab {
+            tensor,
+            base_ptr,
+            bytes: total,
+        })
+    }
+
+    fn desc(&self) -> SlabDesc {
+        SlabDesc {
+            dev_ptr: self.base_ptr,
+            bytes: self.bytes,
+        }
+    }
+}
+
+/// Device address and usable byte length of a [`Graph`]'s input or output slab.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct SlabDesc {
+    dev_ptr: usize,
+    bytes: usize,
+}
+
+/// 256-byte-aligned byte offsets of each dynamic sub-tensor inside a [`Graph`]'s
+/// `in_slab` and `out_slab`.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct GraphSlabOffs {
+    // Tier-1 inputs (inside `in_slab`)
+    ridx: usize,
+    rscal: usize,
+    rboard: usize,
+    rterr: usize,
+    rreinf: usize,
+    rtbl: usize,
+    rt0_ctx: usize,
+    // Tier-1 outputs (inside `out_slab`)
+    v1: usize,
+    h: usize,
+    // Tier-2 dynamic inputs (inside `in_slab`)
+    hidx: usize,
+    nidx: usize,
+    nfinal: usize,
+    nflags: usize,
+    nreinf: usize,
+    nscal: usize,
+    kid: usize,
+    k_slot: usize,
+    k_src: usize,
+    k_dst: usize,
+    k_mv_scale: usize,
+    k_sp_idx: usize,
+    k_sp_mask: usize,
+    // Tier-2 outputs (inside `out_slab`)
+    v2: usize,
+    energy: Option<usize>,
+    logit: usize,
+    value: usize,
+}
+
+fn t1_slab_layout(
+    b: usize,
+    c: usize,
+    n_scalars: usize,
+    arb_roster: bool,
+) -> (GraphSlabOffs, usize, usize) {
+    let mut in_plan = SlabPlan::default();
+    let mut out_plan = SlabPlan::default();
+    let mut offs = GraphSlabOffs::default();
+    if arb_roster {
+        offs.rboard = in_plan.reserve::<i32>(b * CELLS);
+        offs.rterr = in_plan.reserve::<i32>(b * CELLS);
+        offs.rscal = in_plan.reserve::<f32>(b * N_GLOBAL_SCALARS);
+        offs.rreinf = in_plan.reserve::<f32>(b * MAX_ROSTER_SLOTS * 2);
+        offs.rtbl = in_plan.reserve::<f32>(b * MAX_ROSTER_SLOTS * D_UNIT);
+        offs.rt0_ctx = in_plan.reserve::<f32>(b * T0_CTX_DIM);
+    } else {
+        offs.ridx = in_plan.reserve::<i32>(b * MAX_ACTIVE);
+        offs.rscal = in_plan.reserve::<f32>(b * n_scalars);
+    }
+    offs.v1 = out_plan.reserve::<f32>(b);
+    offs.h = out_plan.reserve::<f16>(b * c * CELLS);
+    (offs, in_plan.total_bytes(), out_plan.total_bytes())
+}
+
+fn t2_slab_layout(
+    b: usize,
+    t: usize,
+    n_scalars: usize,
+    arb_roster: bool,
+    arb_folded: bool,
+    has_energy: bool,
+) -> (GraphSlabOffs, usize, usize) {
+    let mut in_plan = SlabPlan::default();
+    let mut out_plan = SlabPlan::default();
+    let mut offs = GraphSlabOffs::default();
+    offs.hidx = in_plan.reserve::<i32>(b);
+    if arb_roster {
+        offs.nfinal = in_plan.reserve::<i32>(b * CELLS);
+        offs.nflags = in_plan.reserve::<i32>(b * CELLS);
+        offs.nreinf = in_plan.reserve::<f32>(b * MAX_ROSTER_SLOTS * 2);
+        offs.nscal = in_plan.reserve::<f32>(b * N_GLOBAL_SCALARS);
+    } else {
+        offs.nidx = in_plan.reserve::<i32>(b * MAX_ACTIVE);
+        offs.nscal = in_plan.reserve::<f32>(b * n_scalars);
+    }
+    if arb_roster && arb_folded {
+        offs.k_slot = in_plan.reserve::<i32>(t);
+        offs.k_src = in_plan.reserve::<i32>(t);
+        offs.k_dst = in_plan.reserve::<i32>(t);
+        offs.k_mv_scale = in_plan.reserve::<f32>(t);
+        offs.k_sp_idx = in_plan.reserve::<i32>(t);
+        offs.k_sp_mask = in_plan.reserve::<f32>(t);
+    } else {
+        offs.kid = in_plan.reserve::<i32>(t);
+    }
+    // Order `v2` (+ optional `energy`) before `logit`/`value` so zero-kid calls
+    // skip kid D2H and partial-kid calls avoid copying the unused tail of `value`.
+    offs.v2 = out_plan.reserve::<f32>(b);
+    offs.energy = has_energy.then(|| out_plan.reserve::<f32>(b));
+    offs.logit = out_plan.reserve::<f32>(t);
+    offs.value = out_plan.reserve::<f32>(t);
+    (offs, in_plan.total_bytes(), out_plan.total_bytes())
+}
+
+/// Bind a sub-tensor at `slab.dev_ptr + off` as a CUDA input on `bind`.
+///
+/// # Safety
+/// - The backing `Tensor<u8>` for `slab` must outlive `bind` (guaranteed by
+///   `Graph` field drop order: `bind` drops before `_keep`).
+/// - `[off .. off + shape.iter().product() * size_of::<T>())` must lie within
+///   `slab.bytes` and be aligned for `T`.
+unsafe fn bind_slab_input<T: PrimitiveTensorElementType + Debug>(
+    bind: &mut IoBinding,
+    name: &str,
+    slab: SlabDesc,
+    off: usize,
+    shape: &[usize],
+) -> Result<usize> {
+    let e = |e: OrtError| anyhow!("{e}");
+    let elems: usize = shape.iter().copied().product();
+    let byte_len = elems * size_of::<T>();
+    ensure!(
+        off + byte_len <= slab.bytes,
+        "slab input {name} [{off}..{}) exceeds slab ({})",
+        off + byte_len,
+        slab.bytes
+    );
+    let dev_ptr = slab.dev_ptr + off;
+    debug_assert_eq!(dev_ptr % align_of::<T>(), 0);
+    let cuda_mem = MemoryInfo::new(
+        AllocationDevice::CUDA,
+        0,
+        AllocatorType::Device,
+        MemoryType::Default,
+    )
+    .map_err(e)?;
+    let dims: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
+    let view = TensorRefMut::<T>::from_raw(cuda_mem, dev_ptr as *mut c_void, Shape::new(dims))
+        .map_err(e)?;
+    bind.bind_input(name, &view).map_err(e)?;
+    Ok(dev_ptr)
+}
+
+/// Bind a sub-tensor at `slab.dev_ptr + off` as a CUDA output on `bind`.
+///
+/// Wraps a non-owning CUDA `OrtValue` created via
+/// `CreateTensorWithDataAsOrtValue` in [`DynValue::from_ptr`] so `bind` owns
+/// and releases only the `OrtValue` header while `Graph._keep` owns the backing
+/// CUDA slab allocation.
+///
+/// # Safety
+/// - The backing `Tensor<u8>` for `slab` must outlive `bind` (guaranteed by
+///   `Graph` field drop order: `bind` drops before `_keep`).
+/// - `[off .. off + shape.iter().product() * size_of::<T>())` must lie within
+///   `slab.bytes` and be aligned for `T`.
+unsafe fn bind_slab_output<T: PrimitiveTensorElementType>(
+    bind: &mut IoBinding,
+    name: &str,
+    slab: SlabDesc,
+    off: usize,
+    shape: &[usize],
+) -> Result<usize> {
+    let e = |e: OrtError| anyhow!("{e}");
+    let elems: usize = shape.iter().copied().product();
+    let byte_len = elems * size_of::<T>();
+    ensure!(
+        off + byte_len <= slab.bytes,
+        "slab output {name} [{off}..{}) exceeds slab ({})",
+        off + byte_len,
+        slab.bytes
+    );
+    let dev_ptr = slab.dev_ptr + off;
+    debug_assert_eq!(dev_ptr % align_of::<T>(), 0);
+    let cuda_mem = MemoryInfo::new(
+        AllocationDevice::CUDA,
+        0,
+        AllocatorType::Device,
+        MemoryType::Default,
+    )
+    .map_err(e)?;
+    let dims: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
+    let mut val_ptr: *mut OrtValue = null_mut();
+    let api = ort_api();
+    let status = (api.CreateTensorWithDataAsOrtValue)(
+        cuda_mem.ptr(),
+        dev_ptr as *mut c_void,
+        byte_len,
+        dims.as_ptr(),
+        dims.len(),
+        T::into_tensor_element_type().into(),
+        &mut val_ptr,
+    );
+    OrtError::result_from_status(status).map_err(e)?;
+    let nn = NonNull::new(val_ptr)
+        .ok_or_else(|| anyhow!("CreateTensorWithDataAsOrtValue returned null for {name}"))?;
+    let val = DynValue::from_ptr(nn, None);
+    bind.bind_output(name, val).map_err(e)?;
+    Ok(dev_ptr)
+}
+
+/// Copy `src` into `base + byte_off` and zero-fill the tail `[src.len()..cap_elems)`.
+///
+/// # Safety
+/// `base` must point to at least `byte_off + cap_elems * size_of::<T>()`
+/// writable bytes disjoint from `src`, and `base + byte_off` must be aligned
+/// for `T`.
+unsafe fn pack_slab_zero_tail<T: Copy>(
+    base: *mut u8,
+    byte_off: usize,
+    src: &[T],
+    cap_elems: usize,
+) {
+    debug_assert!(
+        src.len() <= cap_elems,
+        "slab pack overflow: {} > {cap_elems}",
+        src.len()
+    );
+    let dst = base.add(byte_off);
+    debug_assert_eq!((dst as usize) % align_of::<T>(), 0);
+    let copy_bytes = size_of_val(src);
+    if copy_bytes > 0 {
+        copy_nonoverlapping(src.as_ptr() as *const u8, dst, copy_bytes);
+    }
+    let tail_bytes = (cap_elems - src.len()) * size_of::<T>();
+    if tail_bytes > 0 {
+        write_bytes(dst.add(copy_bytes), 0, tail_bytes);
+    }
+}
+
+/// Copy `src` (`i32`) into `base + byte_off` and fill the tail
+/// `[src.len()..cap_elems)` with `pad`.
+///
+/// # Safety
+/// `base` must point to at least `byte_off + cap_elems * size_of::<i32>()`
+/// writable bytes disjoint from `src`, and `base + byte_off` must be aligned
+/// for `i32`.
+unsafe fn pack_slab_i32_tail(
+    base: *mut u8,
+    byte_off: usize,
+    src: &[i32],
+    cap_elems: usize,
+    pad: i32,
+) {
+    debug_assert!(
+        src.len() <= cap_elems,
+        "slab pack overflow: {} > {cap_elems}",
+        src.len()
+    );
+    let dst = base.add(byte_off) as *mut i32;
+    debug_assert_eq!((dst as usize) % align_of::<i32>(), 0);
+    if !src.is_empty() {
+        copy_nonoverlapping(src.as_ptr(), dst, src.len());
+    }
+    let tail = cap_elems - src.len();
+    if tail > 0 {
+        from_raw_parts_mut(dst.add(src.len()), tail).fill(pad);
+    }
+}
+
 /// Fixed device addresses of a captured graph's bound tensors (avoids per-call
 /// string hash lookups).
 #[derive(Default)]
@@ -3133,16 +3629,23 @@ struct GraphDev {
 
 /// One captured CUDA graph: a session (TensorRT keeps one graph per
 /// session) replaying a fixed shape, its inputs and outputs bound at fixed
-/// device addresses (`dev`).
+/// device addresses (`dev`) inside single input/output slabs (`in_slab`,
+/// `out_slab`).
 struct Graph {
     /// Tier 1: rows. Tier 2: rows, kids (flattened), distinct trunks.
     rows: usize,
     kids: usize,
     trunks: usize,
     sess: Session,
+    /// Bound input/output `OrtValue` views referencing `_keep`'s backing slabs.
+    /// MUST be declared BEFORE `_keep` so `IoBinding` releases all views before
+    /// `_keep` frees the backing CUDA allocations.
     bind: IoBinding,
     dev: GraphDev,
-    /// The input tensors (the binding only refers to them).
+    in_slab: SlabDesc,
+    out_slab: SlabDesc,
+    offs: GraphSlabOffs,
+    /// Backing CUDA tensors (input/output slabs and any per-bucket `hs` buffers).
     _keep: Vec<DynValue>,
 }
 
@@ -3494,6 +3997,7 @@ struct Graphs {
     hs_batch: HsBatch,
     c: usize,
     n_scalars: usize,
+    pad: i32,
     arb_folded: bool,
     /// Shared `hs` device tensor bound by all `g2` buckets across runners when
     /// `hs_cache` is enabled (kept alive after `g2` and before `_alloc` in drop order).
@@ -3961,6 +4465,7 @@ impl Graphs {
         let (gr, _) = Self::build_shared(
             dir,
             fp16,
+            false,
             c,
             SPARSE_PLANES,
             N_SCALARS,
@@ -3985,6 +4490,7 @@ impl Graphs {
     fn build_shared(
         dir: &Path,
         fp16: bool,
+        t1_int8: bool,
         c: usize,
         sparse_planes: usize,
         n_scalars: usize,
@@ -4039,10 +4545,15 @@ impl Graphs {
         let st = one.then_some(cuda.stream as usize);
         let t1_lv = if arb_roster { lv_slots } else { NET_SLOTS_V46 };
         let t1_cache_path = |b: usize| -> PathBuf {
-            let stem = if static_trt {
+            let base = if static_trt {
                 format!("tier1_st_b{b}")
             } else {
                 "tier1_cg".to_string()
+            };
+            let stem = if t1_int8 {
+                format!("{base}_i8")
+            } else {
+                base
             };
             dir.join(trt_cache_name_with_folded(
                 &stem,
@@ -4082,11 +4593,12 @@ impl Graphs {
             let cache = t1_cache_path(b).to_string_lossy().into_owned();
             if static_trt {
                 let s = p1(b);
-                build_trt_profile_stream(&p, fp16, &cache, &s, &s, &s, true, st)
+                build_trt_profile_stream_with_int8(&p, fp16, t1_int8, &cache, &s, &s, &s, true, st)
             } else {
-                build_trt_profile_stream(
+                build_trt_profile_stream_with_int8(
                     &p,
                     fp16,
+                    t1_int8,
                     &cache,
                     &p1(1),
                     &p1(m1.min(128)),
@@ -4343,72 +4855,88 @@ impl Graphs {
         let mut g1 = Vec::new();
         for &b in &b1 {
             let sess = s1_iter.next().expect("tier-1 bucket session");
-            let mut v1 = Tensor::<f32>::new(&alloc, [b]).map_err(e)?;
-            let mut h = Tensor::<f16>::new(&alloc, [b, c, MAPN, MAPN]).map_err(e)?;
+            let (offs, in_bytes, out_bytes) = t1_slab_layout(b, c, n_scalars, arb_roster);
+            let in_slab_alloc = DeviceSlab::new(&alloc, in_bytes)?;
+            let out_slab_alloc = DeviceSlab::new(&alloc, out_bytes)?;
+            let in_slab = in_slab_alloc.desc();
+            let out_slab = out_slab_alloc.desc();
+            // Declare `keep` BEFORE `bind` so early `?` returns drop `bind`
+            // (all sub-tensor `OrtValue` views) before freeing the backing slabs.
+            let keep = vec![
+                in_slab_alloc.tensor.into_dyn(),
+                out_slab_alloc.tensor.into_dyn(),
+            ];
             let mut bind = sess.create_binding().map_err(e)?;
-            let (dev, keep) = if arb_roster {
-                let mut rboard = Tensor::<i32>::new(&alloc, [b, CELLS]).map_err(e)?;
-                let mut rterr = Tensor::<i32>::new(&alloc, [b, CELLS]).map_err(e)?;
-                let mut rscal = Tensor::<f32>::new(&alloc, [b, N_GLOBAL_SCALARS]).map_err(e)?;
-                let mut rreinf =
-                    Tensor::<f32>::new(&alloc, [b, MAX_ROSTER_SLOTS, 2]).map_err(e)?;
-                let mut rtbl =
-                    Tensor::<f32>::new(&alloc, [b, MAX_ROSTER_SLOTS, D_UNIT]).map_err(e)?;
-                let mut rt0_ctx = Tensor::<f32>::new(&alloc, [b, T0_CTX_DIM]).map_err(e)?;
-                let dev = GraphDev {
-                    rboard: rboard.data_ptr_mut() as usize,
-                    rterr: rterr.data_ptr_mut() as usize,
-                    rscal: rscal.data_ptr_mut() as usize,
-                    rreinf: rreinf.data_ptr_mut() as usize,
-                    rtbl: rtbl.data_ptr_mut() as usize,
-                    rt0_ctx: rt0_ctx.data_ptr_mut() as usize,
-                    v1: v1.data_ptr_mut() as usize,
-                    h: h.data_ptr_mut() as usize,
-                    ..Default::default()
-                };
-                cuda.h2d(dev.rboard, &vec![0i32; b * CELLS])?;
-                cuda.h2d(dev.rterr, &vec![0i32; b * CELLS])?;
-                cuda.h2d(dev.rscal, &vec![0f32; b * N_GLOBAL_SCALARS])?;
-                cuda.h2d(dev.rreinf, &vec![0f32; b * MAX_ROSTER_SLOTS * 2])?;
-                cuda.h2d(dev.rtbl, &vec![0f32; b * MAX_ROSTER_SLOTS * D_UNIT])?;
-                cuda.h2d(dev.rt0_ctx, &vec![0f32; b * T0_CTX_DIM])?;
-                cuda.sync()?;
-                bind.bind_input("rboard", &rboard).map_err(e)?;
-                bind.bind_input("rterr", &rterr).map_err(e)?;
-                bind.bind_input("rscal", &rscal).map_err(e)?;
-                bind.bind_input("rreinf", &rreinf).map_err(e)?;
-                bind.bind_input("rtbl", &rtbl).map_err(e)?;
-                bind.bind_input("rt0_ctx", &rt0_ctx).map_err(e)?;
-                (
-                    dev,
-                    vec![
-                        rboard.into_dyn(),
-                        rterr.into_dyn(),
-                        rscal.into_dyn(),
-                        rreinf.into_dyn(),
-                        rtbl.into_dyn(),
-                        rt0_ctx.into_dyn(),
-                    ],
-                )
-            } else {
-                let mut ridx = Tensor::<i32>::new(&alloc, [b, MAX_ACTIVE]).map_err(e)?;
-                let mut rscal = Tensor::<f32>::new(&alloc, [b, n_scalars]).map_err(e)?;
-                let dev = GraphDev {
-                    ridx: ridx.data_ptr_mut() as usize,
-                    rscal: rscal.data_ptr_mut() as usize,
-                    v1: v1.data_ptr_mut() as usize,
-                    h: h.data_ptr_mut() as usize,
-                    ..Default::default()
-                };
-                cuda.h2d(dev.ridx, &vec![pad; b * MAX_ACTIVE])?;
-                cuda.h2d(dev.rscal, &vec![0f32; b * n_scalars])?;
-                cuda.sync()?;
-                bind.bind_input("ridx", &ridx).map_err(e)?;
-                bind.bind_input("rscal", &rscal).map_err(e)?;
-                (dev, vec![ridx.into_dyn(), rscal.into_dyn()])
-            };
-            bind.bind_output("v1", v1).map_err(e)?;
-            bind.bind_output("h", h).map_err(e)?;
+            let mut dev = GraphDev::default();
+            // SAFETY: `keep` owns `in_slab_alloc` and `out_slab_alloc`, and
+            // outlives `bind` both on early error return and in `Graph` field drop order.
+            unsafe {
+                if arb_roster {
+                    let init = vec![0u8; in_slab.bytes];
+                    cuda.h2d(in_slab.dev_ptr, &init)?;
+                    cuda.sync()?;
+                    dev.rboard =
+                        bind_slab_input::<i32>(&mut bind, "rboard", in_slab, offs.rboard, &[b, CELLS])?;
+                    dev.rterr =
+                        bind_slab_input::<i32>(&mut bind, "rterr", in_slab, offs.rterr, &[b, CELLS])?;
+                    dev.rscal = bind_slab_input::<f32>(
+                        &mut bind,
+                        "rscal",
+                        in_slab,
+                        offs.rscal,
+                        &[b, N_GLOBAL_SCALARS],
+                    )?;
+                    dev.rreinf = bind_slab_input::<f32>(
+                        &mut bind,
+                        "rreinf",
+                        in_slab,
+                        offs.rreinf,
+                        &[b, MAX_ROSTER_SLOTS, 2],
+                    )?;
+                    dev.rtbl = bind_slab_input::<f32>(
+                        &mut bind,
+                        "rtbl",
+                        in_slab,
+                        offs.rtbl,
+                        &[b, MAX_ROSTER_SLOTS, D_UNIT],
+                    )?;
+                    dev.rt0_ctx = bind_slab_input::<f32>(
+                        &mut bind,
+                        "rt0_ctx",
+                        in_slab,
+                        offs.rt0_ctx,
+                        &[b, T0_CTX_DIM],
+                    )?;
+                } else {
+                    let mut init = vec![0i32; in_slab.bytes / size_of::<i32>()];
+                    let ridx_start = offs.ridx / size_of::<i32>();
+                    init[ridx_start..ridx_start + b * MAX_ACTIVE].fill(pad);
+                    cuda.h2d(in_slab.dev_ptr, &init)?;
+                    cuda.sync()?;
+                    dev.ridx = bind_slab_input::<i32>(
+                        &mut bind,
+                        "ridx",
+                        in_slab,
+                        offs.ridx,
+                        &[b, MAX_ACTIVE],
+                    )?;
+                    dev.rscal = bind_slab_input::<f32>(
+                        &mut bind,
+                        "rscal",
+                        in_slab,
+                        offs.rscal,
+                        &[b, n_scalars],
+                    )?;
+                }
+                dev.v1 = bind_slab_output::<f32>(&mut bind, "v1", out_slab, offs.v1, &[b])?;
+                dev.h = bind_slab_output::<f16>(
+                    &mut bind,
+                    "h",
+                    out_slab,
+                    offs.h,
+                    &[b, c, MAPN, MAPN],
+                )?;
+            }
             let mut g = Graph {
                 rows: b,
                 kids: 0,
@@ -4416,6 +4944,9 @@ impl Graphs {
                 sess,
                 bind,
                 dev,
+                in_slab,
+                out_slab,
+                offs,
                 _keep: keep,
             };
             // The first runs are regular; capture happens on a later one.
@@ -4429,19 +4960,19 @@ impl Graphs {
             let sess = s2_iter.next().expect("tier-2 bucket session");
             let t = b * kpr;
             let has_energy = sess.outputs().iter().any(|o| o.name() == "energy");
-            let mut hidx = Tensor::<i32>::new(&alloc, [b]).map_err(e)?;
-            let mut logit = Tensor::<f32>::new(&alloc, [t]).map_err(e)?;
-            let mut value = Tensor::<f32>::new(&alloc, [t]).map_err(e)?;
-            let mut v2 = Tensor::<f32>::new(&alloc, [b]).map_err(e)?;
+            let (offs, in_bytes, out_bytes) =
+                t2_slab_layout(b, t, n_scalars, arb_roster, arb_folded, has_energy);
+            let in_slab_alloc = DeviceSlab::new(&alloc, in_bytes)?;
+            let out_slab_alloc = DeviceSlab::new(&alloc, out_bytes)?;
+            let in_slab = in_slab_alloc.desc();
+            let out_slab = out_slab_alloc.desc();
+            // Declare `keep` BEFORE `bind` so early `?` returns drop `bind`
+            // before freeing the backing slabs and any per-bucket `hs` tensors.
+            let mut keep = Vec::with_capacity(8);
+            keep.push(in_slab_alloc.tensor.into_dyn());
+            keep.push(out_slab_alloc.tensor.into_dyn());
             let mut bind = sess.create_binding().map_err(e)?;
-            let mut keep = Vec::with_capacity(18);
-            let mut dev = GraphDev {
-                hidx: hidx.data_ptr_mut() as usize,
-                logit: logit.data_ptr_mut() as usize,
-                value: value.data_ptr_mut() as usize,
-                v2: v2.data_ptr_mut() as usize,
-                ..Default::default()
-            };
+            let mut dev = GraphDev::default();
             let hs_input_name = if arb_roster && arb_folded {
                 "yh_base"
             } else {
@@ -4574,93 +5105,113 @@ impl Graphs {
                 }
                 b
             };
-            cuda.h2d(dev.hidx, &vec![0i32; b])?;
-            bind.bind_input("hidx", &hidx).map_err(e)?;
+            // Initialize the entire dynamic input slab once on device.
             if arb_roster {
-                let mut nfinal = Tensor::<i32>::new(&alloc, [b, CELLS]).map_err(e)?;
-                let mut nflags = Tensor::<i32>::new(&alloc, [b, CELLS]).map_err(e)?;
-                let mut nreinf =
-                    Tensor::<f32>::new(&alloc, [b, MAX_ROSTER_SLOTS, 2]).map_err(e)?;
-                let mut nscal = Tensor::<f32>::new(&alloc, [b, N_GLOBAL_SCALARS]).map_err(e)?;
-                dev.nfinal = nfinal.data_ptr_mut() as usize;
-                dev.nflags = nflags.data_ptr_mut() as usize;
-                dev.nreinf = nreinf.data_ptr_mut() as usize;
-                dev.nscal = nscal.data_ptr_mut() as usize;
-                cuda.h2d(dev.nfinal, &vec![0i32; b * CELLS])?;
-                cuda.h2d(dev.nflags, &vec![0i32; b * CELLS])?;
-                cuda.h2d(dev.nreinf, &vec![0f32; b * MAX_ROSTER_SLOTS * 2])?;
-                cuda.h2d(dev.nscal, &vec![0f32; b * N_GLOBAL_SCALARS])?;
-                bind.bind_input("nfinal", &nfinal).map_err(e)?;
-                bind.bind_input("nflags", &nflags).map_err(e)?;
-                bind.bind_input("nreinf", &nreinf).map_err(e)?;
-                bind.bind_input("nscal", &nscal).map_err(e)?;
-                keep.push(nfinal.into_dyn());
-                keep.push(nflags.into_dyn());
-                keep.push(nreinf.into_dyn());
-                keep.push(nscal.into_dyn());
+                let init = vec![0u8; in_slab.bytes];
+                cuda.h2d(in_slab.dev_ptr, &init)?;
             } else {
-                let mut nidx = Tensor::<i32>::new(&alloc, [b, MAX_ACTIVE]).map_err(e)?;
-                let mut nscal = Tensor::<f32>::new(&alloc, [b, n_scalars]).map_err(e)?;
-                dev.nidx = nidx.data_ptr_mut() as usize;
-                dev.nscal = nscal.data_ptr_mut() as usize;
-                cuda.h2d(dev.nidx, &vec![pad; b * MAX_ACTIVE])?;
-                cuda.h2d(dev.nscal, &vec![0f32; b * n_scalars])?;
-                bind.bind_input("nidx", &nidx).map_err(e)?;
-                bind.bind_input("nscal", &nscal).map_err(e)?;
-                keep.push(nidx.into_dyn());
-                keep.push(nscal.into_dyn());
+                let mut init = vec![0i32; in_slab.bytes / size_of::<i32>()];
+                let nidx_start = offs.nidx / size_of::<i32>();
+                init[nidx_start..nidx_start + b * MAX_ACTIVE].fill(pad);
+                cuda.h2d(in_slab.dev_ptr, &init)?;
             }
-            if arb_roster && arb_folded {
-                let mut k_slot = Tensor::<i32>::new(&alloc, [t]).map_err(e)?;
-                let mut k_src = Tensor::<i32>::new(&alloc, [t]).map_err(e)?;
-                let mut k_dst = Tensor::<i32>::new(&alloc, [t]).map_err(e)?;
-                let mut k_mv_scale = Tensor::<f32>::new(&alloc, [t]).map_err(e)?;
-                let mut k_sp_idx = Tensor::<i32>::new(&alloc, [t]).map_err(e)?;
-                let mut k_sp_mask = Tensor::<f32>::new(&alloc, [t]).map_err(e)?;
-                dev.k_slot = k_slot.data_ptr_mut() as usize;
-                dev.k_src = k_src.data_ptr_mut() as usize;
-                dev.k_dst = k_dst.data_ptr_mut() as usize;
-                dev.k_mv_scale = k_mv_scale.data_ptr_mut() as usize;
-                dev.k_sp_idx = k_sp_idx.data_ptr_mut() as usize;
-                dev.k_sp_mask = k_sp_mask.data_ptr_mut() as usize;
-                let z_i = vec![0i32; t];
-                let z_f = vec![0.0f32; t];
-                cuda.h2d(dev.k_slot, &z_i)?;
-                cuda.h2d(dev.k_src, &z_i)?;
-                cuda.h2d(dev.k_dst, &z_i)?;
-                cuda.h2d(dev.k_mv_scale, &z_f)?;
-                cuda.h2d(dev.k_sp_idx, &z_i)?;
-                cuda.h2d(dev.k_sp_mask, &z_f)?;
-                cuda.sync()?;
-                bind.bind_input("k_slot", &k_slot).map_err(e)?;
-                bind.bind_input("k_src", &k_src).map_err(e)?;
-                bind.bind_input("k_dst", &k_dst).map_err(e)?;
-                bind.bind_input("k_mv_scale", &k_mv_scale).map_err(e)?;
-                bind.bind_input("k_sp_idx", &k_sp_idx).map_err(e)?;
-                bind.bind_input("k_sp_mask", &k_sp_mask).map_err(e)?;
-                keep.push(k_slot.into_dyn());
-                keep.push(k_src.into_dyn());
-                keep.push(k_dst.into_dyn());
-                keep.push(k_mv_scale.into_dyn());
-                keep.push(k_sp_idx.into_dyn());
-                keep.push(k_sp_mask.into_dyn());
-            } else {
-                let mut kid = Tensor::<i32>::new(&alloc, [t]).map_err(e)?;
-                dev.kid = kid.data_ptr_mut() as usize;
-                cuda.h2d(dev.kid, &vec![0i32; t])?;
-                cuda.sync()?;
-                bind.bind_input("kid", &kid).map_err(e)?;
-                keep.push(kid.into_dyn());
+            cuda.sync()?;
+            // SAFETY: `keep` owns `in_slab_alloc` and `out_slab_alloc`, and
+            // outlives `bind` both on early error return and in `Graph` field drop order.
+            unsafe {
+                dev.hidx = bind_slab_input::<i32>(&mut bind, "hidx", in_slab, offs.hidx, &[b])?;
+                if arb_roster {
+                    dev.nfinal = bind_slab_input::<i32>(
+                        &mut bind,
+                        "nfinal",
+                        in_slab,
+                        offs.nfinal,
+                        &[b, CELLS],
+                    )?;
+                    dev.nflags = bind_slab_input::<i32>(
+                        &mut bind,
+                        "nflags",
+                        in_slab,
+                        offs.nflags,
+                        &[b, CELLS],
+                    )?;
+                    dev.nreinf = bind_slab_input::<f32>(
+                        &mut bind,
+                        "nreinf",
+                        in_slab,
+                        offs.nreinf,
+                        &[b, MAX_ROSTER_SLOTS, 2],
+                    )?;
+                    dev.nscal = bind_slab_input::<f32>(
+                        &mut bind,
+                        "nscal",
+                        in_slab,
+                        offs.nscal,
+                        &[b, N_GLOBAL_SCALARS],
+                    )?;
+                } else {
+                    dev.nidx = bind_slab_input::<i32>(
+                        &mut bind,
+                        "nidx",
+                        in_slab,
+                        offs.nidx,
+                        &[b, MAX_ACTIVE],
+                    )?;
+                    dev.nscal = bind_slab_input::<f32>(
+                        &mut bind,
+                        "nscal",
+                        in_slab,
+                        offs.nscal,
+                        &[b, n_scalars],
+                    )?;
+                }
+                if arb_roster && arb_folded {
+                    dev.k_slot =
+                        bind_slab_input::<i32>(&mut bind, "k_slot", in_slab, offs.k_slot, &[t])?;
+                    dev.k_src =
+                        bind_slab_input::<i32>(&mut bind, "k_src", in_slab, offs.k_src, &[t])?;
+                    dev.k_dst =
+                        bind_slab_input::<i32>(&mut bind, "k_dst", in_slab, offs.k_dst, &[t])?;
+                    dev.k_mv_scale = bind_slab_input::<f32>(
+                        &mut bind,
+                        "k_mv_scale",
+                        in_slab,
+                        offs.k_mv_scale,
+                        &[t],
+                    )?;
+                    dev.k_sp_idx = bind_slab_input::<i32>(
+                        &mut bind,
+                        "k_sp_idx",
+                        in_slab,
+                        offs.k_sp_idx,
+                        &[t],
+                    )?;
+                    dev.k_sp_mask = bind_slab_input::<f32>(
+                        &mut bind,
+                        "k_sp_mask",
+                        in_slab,
+                        offs.k_sp_mask,
+                        &[t],
+                    )?;
+                } else {
+                    dev.kid = bind_slab_input::<i32>(&mut bind, "kid", in_slab, offs.kid, &[t])?;
+                }
+                dev.v2 = bind_slab_output::<f32>(&mut bind, "v2", out_slab, offs.v2, &[b])?;
+                dev.energy = match offs.energy {
+                    Some(en_off) => Some(bind_slab_output::<f32>(
+                        &mut bind,
+                        "energy",
+                        out_slab,
+                        en_off,
+                        &[b],
+                    )?),
+                    None => None,
+                };
+                dev.logit =
+                    bind_slab_output::<f32>(&mut bind, "logit", out_slab, offs.logit, &[t])?;
+                dev.value =
+                    bind_slab_output::<f32>(&mut bind, "value", out_slab, offs.value, &[t])?;
             }
-            bind.bind_output("logit", logit).map_err(e)?;
-            bind.bind_output("value", value).map_err(e)?;
-            bind.bind_output("v2", v2).map_err(e)?;
-            if has_energy {
-                let mut en = Tensor::<f32>::new(&alloc, [b]).map_err(e)?;
-                dev.energy = Some(en.data_ptr_mut() as usize);
-                bind.bind_output("energy", en).map_err(e)?;
-            }
-            keep.push(hidx.into_dyn());
             let mut g = Graph {
                 rows: b,
                 kids: t,
@@ -4668,6 +5219,9 @@ impl Graphs {
                 sess,
                 bind,
                 dev,
+                in_slab,
+                out_slab,
+                offs,
                 _keep: keep,
             };
             for _ in 0..3 {
@@ -4692,6 +5246,7 @@ impl Graphs {
                 hs_batch: HsBatch::default(),
                 c,
                 n_scalars,
+                pad,
                 arb_folded,
                 _shared_hs: shared_hs,
                 _alloc: alloc,
@@ -4713,6 +5268,101 @@ impl Graphs {
     #[inline]
     fn has_hs_cache(&self) -> bool {
         self.hs_cache.is_some()
+    }
+
+    /// Copy `v1[0..take]` and (when `h_take > 0`) `h[0..h_take]` from `g`'s
+    /// output slab in ONE `cudaMemcpyAsync` + `sync`, falling back to per-tensor
+    /// copies if `pin_out` is disabled or full.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_tier1_outputs(
+        cu: &Cuda,
+        g: &Graph,
+        take: usize,
+        h_take: usize,
+        hw: usize,
+        out_v1: &mut [f32],
+        out_h: &mut Vec<Trunk>,
+        t1_h: &mut Vec<f16>,
+    ) -> Result<()> {
+        debug_assert_eq!(out_v1.len(), take);
+        let d2h_bytes = if h_take > 0 {
+            g.offs.h + h_take * hw * size_of::<f16>()
+        } else {
+            g.offs.v1 + take * size_of::<f32>()
+        };
+        if let Some(pin_off) = cu.d2h_pin_bytes(g.out_slab.dev_ptr, d2h_bytes)? {
+            cu.sync()?;
+            cu.read_from_pin(pin_off, g.offs.v1, out_v1);
+            if h_take > 0 {
+                cu.read_trunks_from_pin(pin_off + g.offs.h, h_take, hw, out_h);
+            }
+            return Ok(());
+        }
+        cu.d2h(out_v1, g.dev.v1)?;
+        let h_pin_off = if h_take > 0 {
+            let p = cu.d2h_pin_f16(g.dev.h, h_take * hw)?;
+            if p.is_none() {
+                ensure_len(t1_h, h_take * hw, f16::ZERO);
+                cu.d2h(&mut t1_h[..h_take * hw], g.dev.h)?;
+            }
+            p
+        } else {
+            None
+        };
+        cu.sync()?;
+        if h_take > 0 {
+            if let Some(pin_off) = h_pin_off {
+                cu.read_trunks_from_pin(pin_off, h_take, hw, out_h);
+            } else {
+                out_h.extend(t1_h[..h_take * hw].chunks(hw).map(Trunk::from));
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy `out_v2`, optional `out_energy`, `out_logit`, and `out_value` from
+    /// `g`'s output slab in ONE `cudaMemcpyAsync` + `sync`, falling back to
+    /// per-tensor copies if `pin_out` is disabled or full.
+    fn copy_tier2_outputs(
+        cu: &Cuda,
+        g: &Graph,
+        out_logit: &mut [f32],
+        out_value: &mut [f32],
+        out_v2: &mut [f32],
+        out_energy: &mut [f32],
+    ) -> Result<()> {
+        debug_assert_eq!(out_logit.len(), out_value.len());
+        debug_assert_eq!(out_v2.len(), out_energy.len());
+        let d2h_bytes = if !out_value.is_empty() {
+            g.offs.value + size_of_val(out_value)
+        } else if let Some(en_off) = g.offs.energy {
+            en_off + size_of_val(out_energy)
+        } else {
+            g.offs.v2 + size_of_val(out_v2)
+        };
+        if let Some(pin_off) = cu.d2h_pin_bytes(g.out_slab.dev_ptr, d2h_bytes)? {
+            cu.sync()?;
+            cu.read_from_pin(pin_off, g.offs.v2, out_v2);
+            match g.offs.energy {
+                Some(en_off) => cu.read_from_pin(pin_off, en_off, out_energy),
+                None => out_energy.fill(f32::NAN),
+            }
+            cu.read_from_pin(pin_off, g.offs.logit, out_logit);
+            cu.read_from_pin(pin_off, g.offs.value, out_value);
+            return Ok(());
+        }
+        cu.d2h(out_logit, g.dev.logit)?;
+        cu.d2h(out_value, g.dev.value)?;
+        cu.d2h(out_v2, g.dev.v2)?;
+        match g.dev.energy {
+            Some(p) => {
+                cu.d2h(out_energy, p)?;
+            }
+            None => {
+                out_energy.fill(f32::NAN);
+            }
+        }
+        cu.sync()
     }
 
     /// Tier 1 over CUDA graphs: replays the smallest fitting bucket, or chunks
@@ -4748,37 +5398,39 @@ impl Graphs {
         while let Some((idx, take)) = pick_tier1_chunk(n1 - off, &self.g1_rows) {
             let g = &mut self.g1[idx];
             let ta = Instant::now();
+            let b = g.rows;
             let ns = self.n_scalars;
-            self.cuda
-                .h2d(g.dev.ridx, &ridx[off * MAX_ACTIVE..(off + take) * MAX_ACTIVE])?;
-            self.cuda
-                .h2d(g.dev.rscal, &rscal[off * ns..(off + take) * ns])?;
+            let ridx_s = &ridx[off * MAX_ACTIVE..(off + take) * MAX_ACTIVE];
+            let rscal_s = &rscal[off * ns..(off + take) * ns];
+            if let Some((pin_off, base)) = self.cuda.pin_in_reserve(g.in_slab.bytes) {
+                // SAFETY: `base` points to `g.in_slab.bytes` writable 256B-aligned bytes in `pin_in`.
+                unsafe {
+                    pack_slab_i32_tail(base, g.offs.ridx, ridx_s, b * MAX_ACTIVE, self.pad);
+                    pack_slab_zero_tail(base, g.offs.rscal, rscal_s, b * ns);
+                }
+                self.cuda
+                    .h2d_commit_pin(g.in_slab.dev_ptr, pin_off, g.in_slab.bytes)?;
+            } else {
+                self.cuda.h2d(g.dev.ridx, ridx_s)?;
+                self.cuda.h2d(g.dev.rscal, rscal_s)?;
+            }
             if !one {
                 self.cuda.sync()?;
             }
             let tb = Instant::now();
             g.run(!one)?;
             let tc = Instant::now();
-            self.cuda.d2h(&mut out_v1[off..off + take], g.dev.v1)?;
             let h_take = tier1_chunk_h_take(n1_tr, off, take);
-            let h_pin_off = if h_take > 0 {
-                let p = self.cuda.d2h_pin_f16(g.dev.h, h_take * hw)?;
-                if p.is_none() {
-                    ensure_len(t1_h, h_take * hw, f16::ZERO);
-                    self.cuda.d2h(&mut t1_h[..h_take * hw], g.dev.h)?;
-                }
-                p
-            } else {
-                None
-            };
-            self.cuda.sync()?;
-            if h_take > 0 {
-                if let Some(pin_off) = h_pin_off {
-                    self.cuda.read_trunks_from_pin(pin_off, h_take, hw, out_h);
-                } else {
-                    out_h.extend(t1_h[..h_take * hw].chunks(hw).map(Trunk::from));
-                }
-            }
+            Self::copy_tier1_outputs(
+                &self.cuda,
+                g,
+                take,
+                h_take,
+                hw,
+                &mut out_v1[off..off + take],
+                out_h,
+                t1_h,
+            )?;
             GRAPH_PROF[0].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
             GRAPH_PROF[1].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
             GRAPH_PROF[2].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
@@ -4794,6 +5446,49 @@ impl Graphs {
         self.g2.iter().any(|g| g.rows >= n2 && g.kids >= t)
     }
 
+    /// End index of the maximal contiguous-slot run in sorted `ups` starting at `start`.
+    #[inline]
+    fn slot_run_end(ups: &[(u32, u32)], start: usize) -> usize {
+        let s0 = ups[start].0 as usize;
+        let mut j = start + 1;
+        while j < ups.len() && ups[j].0 as usize == s0 + (j - start) {
+            j += 1;
+        }
+        j
+    }
+
+    /// Upload `f16` slices for sorted `(slot, pos)` cache misses into `dev_base`,
+    /// coalescing contiguous GPU slots into single `h2d_gather_f16` transfers
+    /// (zero DMA when `ups` is empty, falling back to per-slot `h2d` if `pin_in`
+    /// is disabled or full).
+    fn upload_f16_runs<'a, F>(
+        cu: &Cuda,
+        ups: &[(u32, u32)],
+        dev_base: usize,
+        elems: usize,
+        get: F,
+    ) -> Result<()>
+    where
+        F: Fn(usize) -> &'a [f16],
+    {
+        let slot_bytes = elems * size_of::<f16>();
+        let mut i = 0usize;
+        while i < ups.len() {
+            let s0 = ups[i].0 as usize;
+            let j = Self::slot_run_end(ups, i);
+            let run_len = j - i;
+            let dst = dev_base + s0 * slot_bytes;
+            let slices = ups[i..j].iter().map(|&(_, pos)| get(pos as usize));
+            if !cu.h2d_gather_f16(dst, run_len, elems, slices)? {
+                for &(slot, pos) in &ups[i..j] {
+                    cu.h2d(dev_base + (slot as usize) * slot_bytes, get(pos as usize))?;
+                }
+            }
+            i = j;
+        }
+        Ok(())
+    }
+
     /// Upload only the cache-miss trunk slices recorded in `ups` into `dev_hs`,
     /// coalescing contiguous GPU slots into single `h2d_gather_f16` transfers
     /// (zero DMA when all trunks hit). Runs completely outside the `HsCache` lock.
@@ -4805,34 +5500,10 @@ impl Graphs {
         b: &Batch,
         t1_h: &[Trunk],
     ) -> Result<()> {
-        let trunk_bytes = hw * size_of::<f16>();
-        let mut i = 0usize;
-        while i < ups.len() {
-            let s0 = ups[i].0 as usize;
-            let mut j = i + 1;
-            while j < ups.len() && ups[j].0 as usize == s0 + (j - i) {
-                j += 1;
-            }
-            let run_len = j - i;
-            let dst = dev_hs + s0 * trunk_bytes;
-            let imgs = ups[i..j].iter().map(|&(_, pos)| -> &[f16] {
-                match &b.trunk[pos as usize] {
-                    TrunkSrc::Given(x) => x,
-                    TrunkSrc::Row(r) => &t1_h[*r],
-                }
-            });
-            if !cu.h2d_gather_f16(dst, run_len, hw, imgs)? {
-                for &(slot, pos) in &ups[i..j] {
-                    let img: &[f16] = match &b.trunk[pos as usize] {
-                        TrunkSrc::Given(x) => x,
-                        TrunkSrc::Row(r) => &t1_h[*r],
-                    };
-                    cu.h2d(dev_hs + (slot as usize) * trunk_bytes, img)?;
-                }
-            }
-            i = j;
-        }
-        Ok(())
+        Self::upload_f16_runs(cu, ups, dev_hs, hw, |pos| match &b.trunk[pos] {
+            TrunkSrc::Given(x) => x,
+            TrunkSrc::Row(r) => &t1_h[*r],
+        })
     }
 
     /// Tier 2 on the smallest fitting bucket using the shared GPU `hs` cache,
@@ -4875,10 +5546,13 @@ impl Graphs {
                 Self::upload_hs_misses(cu, &hb.uploads, g.dev.hs, hw, b, &scratch.out_h)?;
             }
             let ns = self.n_scalars;
+            let pad = self.pad;
             Self::finish_tier2(
                 cu,
                 g,
                 ta,
+                ns,
+                pad,
                 &scratch.hidx,
                 &b.nidx[r0 * MAX_ACTIVE..r1 * MAX_ACTIVE],
                 &b.nscal[r0 * ns..r1 * ns],
@@ -4990,6 +5664,8 @@ impl Graphs {
             cu,
             g,
             ta,
+            self.n_scalars,
+            self.pad,
             hidx,
             nidx,
             nscal,
@@ -5040,6 +5716,8 @@ impl Graphs {
             cu,
             g,
             ta,
+            self.n_scalars,
+            self.pad,
             hidx,
             nidx,
             nscal,
@@ -5103,10 +5781,13 @@ impl Graphs {
                 cu.h2d(g.dev.hs, &scratch.h)?;
             }
             let ns = self.n_scalars;
+            let pad = self.pad;
             Self::finish_tier2(
                 cu,
                 g,
                 ta,
+                ns,
+                pad,
                 &scratch.hidx,
                 &b.nidx[r0 * MAX_ACTIVE..r1 * MAX_ACTIVE],
                 &b.nscal[r0 * ns..r1 * ns],
@@ -5126,6 +5807,8 @@ impl Graphs {
         cu: &Cuda,
         g: &mut Graph,
         ta: Instant,
+        n_scalars: usize,
+        pad: i32,
         hidx: &[i32],
         nidx: &[i32],
         nscal: &[f32],
@@ -5135,10 +5818,23 @@ impl Graphs {
         out_v2: &mut [f32],
         out_energy: &mut [f32],
     ) -> Result<()> {
-        cu.h2d(g.dev.hidx, hidx)?;
-        cu.h2d(g.dev.nidx, nidx)?;
-        cu.h2d(g.dev.nscal, nscal)?;
-        cu.h2d(g.dev.kid, kid)?;
+        let (b, t) = (g.rows, g.kids);
+        if let Some((pin_off, base)) = cu.pin_in_reserve(g.in_slab.bytes) {
+            let hidx_pad = hidx.first().copied().unwrap_or(0);
+            // SAFETY: `base` points to `g.in_slab.bytes` writable 256B-aligned bytes in `pin_in`.
+            unsafe {
+                pack_slab_i32_tail(base, g.offs.hidx, hidx, b, hidx_pad);
+                pack_slab_i32_tail(base, g.offs.nidx, nidx, b * MAX_ACTIVE, pad);
+                pack_slab_zero_tail(base, g.offs.nscal, nscal, b * n_scalars);
+                pack_slab_zero_tail(base, g.offs.kid, kid, t);
+            }
+            cu.h2d_commit_pin(g.in_slab.dev_ptr, pin_off, g.in_slab.bytes)?;
+        } else {
+            cu.h2d(g.dev.hidx, hidx)?;
+            cu.h2d(g.dev.nidx, nidx)?;
+            cu.h2d(g.dev.nscal, nscal)?;
+            cu.h2d(g.dev.kid, kid)?;
+        }
         let one = one_stream();
         if !one {
             cu.sync()?;
@@ -5146,18 +5842,7 @@ impl Graphs {
         let tb = Instant::now();
         g.run(!one)?;
         let tc = Instant::now();
-        cu.d2h(out_logit, g.dev.logit)?;
-        cu.d2h(out_value, g.dev.value)?;
-        cu.d2h(out_v2, g.dev.v2)?;
-        match g.dev.energy {
-            Some(p) => {
-                cu.d2h(out_energy, p)?;
-            }
-            None => {
-                out_energy.fill(f32::NAN);
-            }
-        }
-        cu.sync()?;
+        Self::copy_tier2_outputs(cu, g, out_logit, out_value, out_v2, out_energy)?;
         GRAPH_PROF[3].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
         GRAPH_PROF[4].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
         GRAPH_PROF[5].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
@@ -5191,53 +5876,51 @@ impl Graphs {
         while let Some((idx, take)) = pick_tier1_chunk(n1 - off, &self.g1_rows) {
             let g = &mut self.g1[idx];
             let ta = Instant::now();
+            let b = g.rows;
             let end = off + take;
-            self.cuda
-                .h2d(g.dev.rboard, &arb.rboard[off * CELLS..end * CELLS])?;
-            self.cuda
-                .h2d(g.dev.rterr, &arb.rterr[off * CELLS..end * CELLS])?;
-            self.cuda.h2d(
-                g.dev.rscal,
-                &rscal[off * N_GLOBAL_SCALARS..end * N_GLOBAL_SCALARS],
-            )?;
-            self.cuda.h2d(
-                g.dev.rreinf,
-                &arb.rreinf[off * MAX_ROSTER_SLOTS * 2..end * MAX_ROSTER_SLOTS * 2],
-            )?;
-            self.cuda.h2d(
-                g.dev.rtbl,
-                &arb.rtbl[off * MAX_ROSTER_SLOTS * D_UNIT..end * MAX_ROSTER_SLOTS * D_UNIT],
-            )?;
-            self.cuda.h2d(
-                g.dev.rt0_ctx,
-                &arb.rt0_ctx[off * T0_CTX_DIM..end * T0_CTX_DIM],
-            )?;
+            let rboard_s = &arb.rboard[off * CELLS..end * CELLS];
+            let rterr_s = &arb.rterr[off * CELLS..end * CELLS];
+            let rscal_s = &rscal[off * N_GLOBAL_SCALARS..end * N_GLOBAL_SCALARS];
+            let rreinf_s = &arb.rreinf[off * MAX_ROSTER_SLOTS * 2..end * MAX_ROSTER_SLOTS * 2];
+            let rtbl_s = &arb.rtbl[off * MAX_ROSTER_SLOTS * D_UNIT..end * MAX_ROSTER_SLOTS * D_UNIT];
+            let rt0_ctx_s = &arb.rt0_ctx[off * T0_CTX_DIM..end * T0_CTX_DIM];
+            if let Some((pin_off, base)) = self.cuda.pin_in_reserve(g.in_slab.bytes) {
+                // SAFETY: `base` points to `g.in_slab.bytes` writable 256B-aligned bytes in `pin_in`.
+                unsafe {
+                    pack_slab_zero_tail(base, g.offs.rboard, rboard_s, b * CELLS);
+                    pack_slab_zero_tail(base, g.offs.rterr, rterr_s, b * CELLS);
+                    pack_slab_zero_tail(base, g.offs.rscal, rscal_s, b * N_GLOBAL_SCALARS);
+                    pack_slab_zero_tail(base, g.offs.rreinf, rreinf_s, b * MAX_ROSTER_SLOTS * 2);
+                    pack_slab_zero_tail(base, g.offs.rtbl, rtbl_s, b * MAX_ROSTER_SLOTS * D_UNIT);
+                    pack_slab_zero_tail(base, g.offs.rt0_ctx, rt0_ctx_s, b * T0_CTX_DIM);
+                }
+                self.cuda
+                    .h2d_commit_pin(g.in_slab.dev_ptr, pin_off, g.in_slab.bytes)?;
+            } else {
+                self.cuda.h2d(g.dev.rboard, rboard_s)?;
+                self.cuda.h2d(g.dev.rterr, rterr_s)?;
+                self.cuda.h2d(g.dev.rscal, rscal_s)?;
+                self.cuda.h2d(g.dev.rreinf, rreinf_s)?;
+                self.cuda.h2d(g.dev.rtbl, rtbl_s)?;
+                self.cuda.h2d(g.dev.rt0_ctx, rt0_ctx_s)?;
+            }
             if !one {
                 self.cuda.sync()?;
             }
             let tb = Instant::now();
             g.run(!one)?;
             let tc = Instant::now();
-            self.cuda.d2h(&mut out_v1[off..end], g.dev.v1)?;
             let h_take = tier1_chunk_h_take(n1_tr, off, take);
-            let h_pin_off = if h_take > 0 {
-                let p = self.cuda.d2h_pin_f16(g.dev.h, h_take * hw)?;
-                if p.is_none() {
-                    ensure_len(t1_h, h_take * hw, f16::ZERO);
-                    self.cuda.d2h(&mut t1_h[..h_take * hw], g.dev.h)?;
-                }
-                p
-            } else {
-                None
-            };
-            self.cuda.sync()?;
-            if h_take > 0 {
-                if let Some(pin_off) = h_pin_off {
-                    self.cuda.read_trunks_from_pin(pin_off, h_take, hw, out_h);
-                } else {
-                    out_h.extend(t1_h[..h_take * hw].chunks(hw).map(Trunk::from));
-                }
-            }
+            Self::copy_tier1_outputs(
+                &self.cuda,
+                g,
+                take,
+                h_take,
+                hw,
+                &mut out_v1[off..end],
+                out_h,
+                t1_h,
+            )?;
             GRAPH_PROF[0].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
             GRAPH_PROF[1].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
             GRAPH_PROF[2].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
@@ -5284,7 +5967,8 @@ impl Graphs {
     }
 
     /// Upload `arb_folded` (`V3b`) miss turn tensors (`yh_base`, `ufinal48`, `ureinf48`,
-    /// `utbl16`, `uslot_fc`, `ustat_b`) into [`SharedHsBuf`] ONLY for `HsCache` miss slots.
+    /// `utbl16`, `uslot_fc`, `ustat_b`) into [`SharedHsBuf`] ONLY for `HsCache` miss slots,
+    /// coalescing contiguous GPU slot runs into single `h2d_gather_f16` transfers per tensor.
     #[allow(clippy::too_many_arguments)]
     fn upload_hs_misses_arb_folded(
         cu: &Cuda,
@@ -5296,25 +5980,43 @@ impl Graphs {
         arb: &ArbBatch,
         t1_h: &[Trunk],
     ) -> Result<()> {
+        for &(_, pos) in ups {
+            ensure!(
+                arb.turn_meta[pos as usize].t0.folded.is_some(),
+                "missing T0Folded buffers in arb_folded mode"
+            );
+        }
         Self::upload_hs_misses(cu, ups, dev.hs, hw, b, t1_h)?;
-        let final48_bytes = ARB_FINAL_LUT_ROWS * c_hs * size_of::<f16>();
-        let reinf48_bytes = ARB_REINF_LUT_ROWS * c_hs * size_of::<f16>();
-        let tbl16_bytes = MAX_ROSTER_SLOTS * D_UNIT_PAD * size_of::<f16>();
-        let slot_fc_bytes = MAX_ROSTER_SLOTS * T0_SLOT_DIM * size_of::<f16>();
-        let stat_b_bytes = MAX_ROSTER_SLOTS * 2 * size_of::<f16>();
-        for &(slot, pos) in ups {
-            let s = slot as usize;
-            let f = arb.turn_meta[pos as usize]
+        let folded_of = |pos: usize| -> &T0Folded {
+            arb.turn_meta[pos]
                 .t0
                 .folded
                 .as_ref()
-                .ok_or_else(|| anyhow!("missing T0Folded buffers in arb_folded mode"))?;
-            cu.h2d(dev.ufinal48 + s * final48_bytes, &f.final48)?;
-            cu.h2d(dev.ureinf48 + s * reinf48_bytes, &f.reinf48)?;
-            cu.h2d(dev.utbl16 + s * tbl16_bytes, &f.tbl16)?;
-            cu.h2d(dev.uslot_fc + s * slot_fc_bytes, &f.slot_fc)?;
-            cu.h2d(dev.ustat_b + s * stat_b_bytes, &f.stat_b)?;
-        }
+                .expect("validated T0Folded buffers")
+        };
+        Self::upload_f16_runs(cu, ups, dev.ufinal48, ARB_FINAL_LUT_ROWS * c_hs, |pos| {
+            folded_of(pos).final48.as_slice()
+        })?;
+        Self::upload_f16_runs(cu, ups, dev.ureinf48, ARB_REINF_LUT_ROWS * c_hs, |pos| {
+            folded_of(pos).reinf48.as_slice()
+        })?;
+        Self::upload_f16_runs(
+            cu,
+            ups,
+            dev.utbl16,
+            MAX_ROSTER_SLOTS * D_UNIT_PAD,
+            |pos| folded_of(pos).tbl16.as_slice(),
+        )?;
+        Self::upload_f16_runs(
+            cu,
+            ups,
+            dev.uslot_fc,
+            MAX_ROSTER_SLOTS * T0_SLOT_DIM,
+            |pos| folded_of(pos).slot_fc.as_slice(),
+        )?;
+        Self::upload_f16_runs(cu, ups, dev.ustat_b, MAX_ROSTER_SLOTS * 2, |pos| {
+            folded_of(pos).stat_b.as_slice()
+        })?;
         Ok(())
     }
 
@@ -5334,12 +6036,27 @@ impl Graphs {
         out_v2: &mut [f32],
         out_energy: &mut [f32],
     ) -> Result<()> {
-        cu.h2d(g.dev.hidx, hidx)?;
-        cu.h2d(g.dev.nfinal, nfinal)?;
-        cu.h2d(g.dev.nflags, nflags)?;
-        cu.h2d(g.dev.nreinf, nreinf)?;
-        cu.h2d(g.dev.nscal, nscal)?;
-        cu.h2d(g.dev.kid, kid)?;
+        let (b, t) = (g.rows, g.kids);
+        if let Some((pin_off, base)) = cu.pin_in_reserve(g.in_slab.bytes) {
+            let hidx_pad = hidx.first().copied().unwrap_or(0);
+            // SAFETY: `base` points to `g.in_slab.bytes` writable 256B-aligned bytes in `pin_in`.
+            unsafe {
+                pack_slab_i32_tail(base, g.offs.hidx, hidx, b, hidx_pad);
+                pack_slab_zero_tail(base, g.offs.nfinal, nfinal, b * CELLS);
+                pack_slab_zero_tail(base, g.offs.nflags, nflags, b * CELLS);
+                pack_slab_zero_tail(base, g.offs.nreinf, nreinf, b * MAX_ROSTER_SLOTS * 2);
+                pack_slab_zero_tail(base, g.offs.nscal, nscal, b * N_GLOBAL_SCALARS);
+                pack_slab_zero_tail(base, g.offs.kid, kid, t);
+            }
+            cu.h2d_commit_pin(g.in_slab.dev_ptr, pin_off, g.in_slab.bytes)?;
+        } else {
+            cu.h2d(g.dev.hidx, hidx)?;
+            cu.h2d(g.dev.nfinal, nfinal)?;
+            cu.h2d(g.dev.nflags, nflags)?;
+            cu.h2d(g.dev.nreinf, nreinf)?;
+            cu.h2d(g.dev.nscal, nscal)?;
+            cu.h2d(g.dev.kid, kid)?;
+        }
         let one = one_stream();
         if !one {
             cu.sync()?;
@@ -5347,18 +6064,7 @@ impl Graphs {
         let tb = Instant::now();
         g.run(!one)?;
         let tc = Instant::now();
-        cu.d2h(out_logit, g.dev.logit)?;
-        cu.d2h(out_value, g.dev.value)?;
-        cu.d2h(out_v2, g.dev.v2)?;
-        match g.dev.energy {
-            Some(p) => {
-                cu.d2h(out_energy, p)?;
-            }
-            None => {
-                out_energy.fill(f32::NAN);
-            }
-        }
-        cu.sync()?;
+        Self::copy_tier2_outputs(cu, g, out_logit, out_value, out_v2, out_energy)?;
         GRAPH_PROF[3].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
         GRAPH_PROF[4].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
         GRAPH_PROF[5].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
@@ -5386,17 +6092,37 @@ impl Graphs {
         out_v2: &mut [f32],
         out_energy: &mut [f32],
     ) -> Result<()> {
-        cu.h2d(g.dev.hidx, hidx)?;
-        cu.h2d(g.dev.nfinal, nfinal)?;
-        cu.h2d(g.dev.nflags, nflags)?;
-        cu.h2d(g.dev.nreinf, nreinf)?;
-        cu.h2d(g.dev.nscal, nscal)?;
-        cu.h2d(g.dev.k_slot, k_slot)?;
-        cu.h2d(g.dev.k_src, k_src)?;
-        cu.h2d(g.dev.k_dst, k_dst)?;
-        cu.h2d(g.dev.k_mv_scale, k_mv_scale)?;
-        cu.h2d(g.dev.k_sp_idx, k_sp_idx)?;
-        cu.h2d(g.dev.k_sp_mask, k_sp_mask)?;
+        let (b, t) = (g.rows, g.kids);
+        if let Some((pin_off, base)) = cu.pin_in_reserve(g.in_slab.bytes) {
+            let hidx_pad = hidx.first().copied().unwrap_or(0);
+            // SAFETY: `base` points to `g.in_slab.bytes` writable 256B-aligned bytes in `pin_in`.
+            unsafe {
+                pack_slab_i32_tail(base, g.offs.hidx, hidx, b, hidx_pad);
+                pack_slab_zero_tail(base, g.offs.nfinal, nfinal, b * CELLS);
+                pack_slab_zero_tail(base, g.offs.nflags, nflags, b * CELLS);
+                pack_slab_zero_tail(base, g.offs.nreinf, nreinf, b * MAX_ROSTER_SLOTS * 2);
+                pack_slab_zero_tail(base, g.offs.nscal, nscal, b * N_GLOBAL_SCALARS);
+                pack_slab_zero_tail(base, g.offs.k_slot, k_slot, t);
+                pack_slab_zero_tail(base, g.offs.k_src, k_src, t);
+                pack_slab_zero_tail(base, g.offs.k_dst, k_dst, t);
+                pack_slab_zero_tail(base, g.offs.k_mv_scale, k_mv_scale, t);
+                pack_slab_zero_tail(base, g.offs.k_sp_idx, k_sp_idx, t);
+                pack_slab_zero_tail(base, g.offs.k_sp_mask, k_sp_mask, t);
+            }
+            cu.h2d_commit_pin(g.in_slab.dev_ptr, pin_off, g.in_slab.bytes)?;
+        } else {
+            cu.h2d(g.dev.hidx, hidx)?;
+            cu.h2d(g.dev.nfinal, nfinal)?;
+            cu.h2d(g.dev.nflags, nflags)?;
+            cu.h2d(g.dev.nreinf, nreinf)?;
+            cu.h2d(g.dev.nscal, nscal)?;
+            cu.h2d(g.dev.k_slot, k_slot)?;
+            cu.h2d(g.dev.k_src, k_src)?;
+            cu.h2d(g.dev.k_dst, k_dst)?;
+            cu.h2d(g.dev.k_mv_scale, k_mv_scale)?;
+            cu.h2d(g.dev.k_sp_idx, k_sp_idx)?;
+            cu.h2d(g.dev.k_sp_mask, k_sp_mask)?;
+        }
         let one = one_stream();
         if !one {
             cu.sync()?;
@@ -5404,18 +6130,7 @@ impl Graphs {
         let tb = Instant::now();
         g.run(!one)?;
         let tc = Instant::now();
-        cu.d2h(out_logit, g.dev.logit)?;
-        cu.d2h(out_value, g.dev.value)?;
-        cu.d2h(out_v2, g.dev.v2)?;
-        match g.dev.energy {
-            Some(p) => {
-                cu.d2h(out_energy, p)?;
-            }
-            None => {
-                out_energy.fill(f32::NAN);
-            }
-        }
-        cu.sync()?;
+        Self::copy_tier2_outputs(cu, g, out_logit, out_value, out_v2, out_energy)?;
         GRAPH_PROF[3].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
         GRAPH_PROF[4].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
         GRAPH_PROF[5].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
@@ -6193,10 +6908,25 @@ struct ModelMeta {
     lview_v2: bool,
     arb_roster: bool,
     arb_folded: bool,
+    t1_int8: bool,
     sparse_planes: usize,
     n_scalars: usize,
     lv_slots: usize,
     bootstrap_match_equity: bool,
+}
+
+/// Apply the `LATTICE_T1_INT8=0` runtime kill-switch to `meta_t1_int8`.
+fn t1_int8_enabled_with_env(meta_t1_int8: bool, env_val: Option<&str>) -> bool {
+    if !meta_t1_int8 {
+        return false;
+    }
+    if let Some(raw) = env_val {
+        let v = raw.trim();
+        if v == "0" || v.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    true
 }
 
 fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
@@ -6314,6 +7044,12 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
                 .and_then(|m| m["bootstrap_match_equity"].as_bool())
         })
         .unwrap_or(false);
+    let meta_t1_int8 = meta["t1_int8"]
+        .as_bool()
+        .or_else(|| full_meta.as_ref().and_then(|m| m["t1_int8"].as_bool()))
+        .unwrap_or(false);
+    let t1_int8_env = env_var("LATTICE_T1_INT8").ok();
+    let t1_int8 = t1_int8_enabled_with_env(meta_t1_int8, t1_int8_env.as_deref());
     Ok(ModelMeta {
         c_trunk,
         c_hs,
@@ -6324,6 +7060,7 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         lview_v2,
         arb_roster,
         arb_folded,
+        t1_int8,
         sparse_planes,
         n_scalars,
         lv_slots,
@@ -6926,6 +7663,9 @@ impl OrtLatticeEval {
     /// `dir` holds `tier1.onnx`, `tier2.onnx` and `lattice.json` (plus `t0.onnx` when `arb_roster`,
     /// and optional `meta.json`).
     pub fn load(dir: &Path, ep: &str, fp16: bool, runners: usize) -> Result<Self> {
+        if ep == "trt" || ep == "cuda" {
+            maybe_apply_cuda_sync_flags_early();
+        }
         let ModelMeta {
             c_trunk: _c_trunk,
             mut c_hs,
@@ -6936,6 +7676,7 @@ impl OrtLatticeEval {
             lview_v2,
             arb_roster,
             mut arb_folded,
+            t1_int8,
             sparse_planes,
             n_scalars,
             lv_slots,
@@ -6955,6 +7696,7 @@ impl OrtLatticeEval {
             dir: dir.to_path_buf(),
             ep: ep.to_string(),
             fp16,
+            t1_int8,
             c,
             gather,
             arb_roster,
@@ -6979,6 +7721,7 @@ impl OrtLatticeEval {
                 let (gr, sh) = Graphs::build_shared(
                     dir,
                     fp16,
+                    t1_int8,
                     c,
                     sparse_planes,
                     n_scalars,
@@ -10158,6 +10901,7 @@ mod tests {
             dir: PathBuf::from("/nonexistent_lattice_ort_test_dir"),
             ep: "cpu".to_string(),
             fp16: false,
+            t1_int8: false,
             c: 96,
             gather: true,
             sparse_planes: SPARSE_PLANES,
@@ -11751,6 +12495,220 @@ mod tests {
         );
 
         let _ = remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t1_int8_meta_cache_and_cuda_sync_flags() {
+        // 1. parse_cuda_sync_flags: default spin (None), blocking (0x04), yield (0x02).
+        assert_eq!(parse_cuda_sync_flags(None), None);
+        assert_eq!(parse_cuda_sync_flags(Some("")), None);
+        assert_eq!(parse_cuda_sync_flags(Some("spin")), None);
+        assert_eq!(parse_cuda_sync_flags(Some("SPIN")), None);
+        assert_eq!(
+            parse_cuda_sync_flags(Some("blocking")),
+            Some(CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC)
+        );
+        assert_eq!(
+            parse_cuda_sync_flags(Some(" Blocking ")),
+            Some(CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC)
+        );
+        assert_eq!(
+            parse_cuda_sync_flags(Some("yield")),
+            Some(CUDA_DEVICE_SCHEDULE_YIELD)
+        );
+        assert_eq!(
+            parse_cuda_sync_flags(Some(" YIELD ")),
+            Some(CUDA_DEVICE_SCHEDULE_YIELD)
+        );
+        assert_eq!(parse_cuda_sync_flags(Some("unknown")), None);
+
+        // 2. t1_int8_enabled_with_env kill-switch behavior.
+        assert!(!t1_int8_enabled_with_env(false, None));
+        assert!(!t1_int8_enabled_with_env(false, Some("1")));
+        assert!(t1_int8_enabled_with_env(true, None));
+        assert!(t1_int8_enabled_with_env(true, Some("1")));
+        assert!(!t1_int8_enabled_with_env(true, Some("0")));
+        assert!(!t1_int8_enabled_with_env(true, Some(" 0 ")));
+        assert!(!t1_int8_enabled_with_env(true, Some("false")));
+        assert!(!t1_int8_enabled_with_env(true, Some("FALSE")));
+
+        // 3. parse_model_meta reads t1_int8 from lattice.json with meta.json fallback.
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = temp_dir().join(format!("lattice_ort_t1_int8_{}_{stamp}", process_id()));
+        let d_def = root.join("def");
+        let d_lat = root.join("lat");
+        let d_meta = root.join("meta");
+        for d in [&d_def, &d_lat, &d_meta] {
+            create_dir_all(d).unwrap();
+        }
+        write_file(
+            d_def.join("lattice.json"),
+            r#"{"c_trunk": 96, "trunk_gather": true, "arb_roster": true, "arb_folded": true, "c_hs": 48}"#,
+        )
+        .unwrap();
+        write_file(
+            d_lat.join("lattice.json"),
+            r#"{"c_trunk": 96, "trunk_gather": true, "arb_roster": true, "arb_folded": true, "c_hs": 48, "t1_int8": true}"#,
+        )
+        .unwrap();
+        write_file(
+            d_meta.join("lattice.json"),
+            r#"{"c_trunk": 96, "trunk_gather": true, "arb_roster": true, "arb_folded": true, "c_hs": 48}"#,
+        )
+        .unwrap();
+        write_file(d_meta.join("meta.json"), r#"{"t1_int8": true}"#).unwrap();
+
+        assert!(!parse_model_meta(&d_def).unwrap().t1_int8);
+        assert!(parse_model_meta(&d_lat).unwrap().t1_int8);
+        assert!(parse_model_meta(&d_meta).unwrap().t1_int8);
+
+        // 4. _i8 cache name isolates tier1 INT8 from FP16 and keeps `.trt_cache` suffix.
+        let i8_name = trt_cache_name_with_folded(
+            "tier1_st_b256_i8",
+            SPARSE_PLANES,
+            N_GLOBAL_SCALARS,
+            NET_SLOTS_ARB,
+            true,
+            true,
+            48,
+        );
+        assert_eq!(i8_name, "tier1_st_b256_i8_arbf48_s18_k67.trt_cache");
+        assert!(i8_name.ends_with(".trt_cache"));
+
+        let _ = remove_dir_all(&root);
+    }
+
+    #[test]
+    fn slot_run_end_and_slab_layouts_and_packing() {
+        // 1. Contiguous-slot run coalescing for HsCache miss uploads.
+        let ups = [(2, 10), (3, 11), (4, 12), (9, 13), (15, 14), (16, 15)];
+        assert_eq!(Graphs::slot_run_end(&ups, 0), 3);
+        assert_eq!(Graphs::slot_run_end(&ups, 3), 4);
+        assert_eq!(Graphs::slot_run_end(&ups, 4), 6);
+
+        let check_non_overlapping = |mut ranges: Vec<(usize, usize)>, total: usize| {
+            assert_eq!(total % SLAB_ALIGN, 0);
+            ranges.sort_by_key(|&(start, _)| start);
+            let mut prev_end = 0usize;
+            for (start, len) in ranges {
+                assert_eq!(start % SLAB_ALIGN, 0, "offset {start} not 256B aligned");
+                assert!(
+                    start >= prev_end,
+                    "overlap: start {start} < prev_end {prev_end}"
+                );
+                assert!(
+                    start + len <= total,
+                    "range [{start}..{}) exceeds total {total}",
+                    start + len
+                );
+                prev_end = start + len;
+            }
+        };
+
+        // 2. T1 arb + legacy slab layouts.
+        let (b1, c) = (256usize, 48usize);
+        let (o1_arb, in1_arb, out1_arb) = t1_slab_layout(b1, c, N_GLOBAL_SCALARS, true);
+        check_non_overlapping(
+            vec![
+                (o1_arb.rboard, b1 * CELLS * size_of::<i32>()),
+                (o1_arb.rterr, b1 * CELLS * size_of::<i32>()),
+                (o1_arb.rscal, b1 * N_GLOBAL_SCALARS * size_of::<f32>()),
+                (o1_arb.rreinf, b1 * MAX_ROSTER_SLOTS * 2 * size_of::<f32>()),
+                (
+                    o1_arb.rtbl,
+                    b1 * MAX_ROSTER_SLOTS * D_UNIT * size_of::<f32>(),
+                ),
+                (o1_arb.rt0_ctx, b1 * T0_CTX_DIM * size_of::<f32>()),
+            ],
+            in1_arb,
+        );
+        assert_eq!(o1_arb.v1, 0);
+        check_non_overlapping(
+            vec![
+                (o1_arb.v1, b1 * size_of::<f32>()),
+                (o1_arb.h, b1 * c * CELLS * size_of::<f16>()),
+            ],
+            out1_arb,
+        );
+
+        let (o1_leg, in1_leg, out1_leg) = t1_slab_layout(b1, c, N_SCALARS, false);
+        check_non_overlapping(
+            vec![
+                (o1_leg.ridx, b1 * MAX_ACTIVE * size_of::<i32>()),
+                (o1_leg.rscal, b1 * N_SCALARS * size_of::<f32>()),
+            ],
+            in1_leg,
+        );
+        check_non_overlapping(
+            vec![
+                (o1_leg.v1, b1 * size_of::<f32>()),
+                (o1_leg.h, b1 * c * CELLS * size_of::<f16>()),
+            ],
+            out1_leg,
+        );
+
+        // 3. T2 arb_folded slab layout (with and without energy) + exact tail zeroing/padding.
+        let (b2, t2) = (64usize, 64 * 64);
+        for has_energy in [true, false] {
+            let (o2, in2, out2) = t2_slab_layout(b2, t2, N_GLOBAL_SCALARS, true, true, has_energy);
+            check_non_overlapping(
+                vec![
+                    (o2.hidx, b2 * size_of::<i32>()),
+                    (o2.nfinal, b2 * CELLS * size_of::<i32>()),
+                    (o2.nflags, b2 * CELLS * size_of::<i32>()),
+                    (o2.nreinf, b2 * MAX_ROSTER_SLOTS * 2 * size_of::<f32>()),
+                    (o2.nscal, b2 * N_GLOBAL_SCALARS * size_of::<f32>()),
+                    (o2.k_slot, t2 * size_of::<i32>()),
+                    (o2.k_src, t2 * size_of::<i32>()),
+                    (o2.k_dst, t2 * size_of::<i32>()),
+                    (o2.k_mv_scale, t2 * size_of::<f32>()),
+                    (o2.k_sp_idx, t2 * size_of::<i32>()),
+                    (o2.k_sp_mask, t2 * size_of::<f32>()),
+                ],
+                in2,
+            );
+            assert_eq!(o2.v2, 0);
+            let mut out_ranges = vec![
+                (o2.v2, b2 * size_of::<f32>()),
+                (o2.logit, t2 * size_of::<f32>()),
+                (o2.value, t2 * size_of::<f32>()),
+            ];
+            if has_energy {
+                let en_off = o2.energy.expect("energy offset present");
+                assert!(en_off < o2.logit);
+                out_ranges.push((en_off, b2 * size_of::<f32>()));
+            } else {
+                assert!(o2.energy.is_none());
+            }
+            assert!(o2.logit < o2.value);
+            check_non_overlapping(out_ranges, out2);
+
+            // Pack partial batch into dirty slab buffer and verify live data + tail padding.
+            let mut raw = vec![0xABAB_ABABu32; (in2 + SLAB_ALIGN) / size_of::<u32>()];
+            let base_raw = raw.as_mut_ptr() as usize;
+            let base = align_up(base_raw, SLAB_ALIGN) as *mut u8;
+            let hidx = [7i32, 11, 13];
+            let k_slot = [1i32, 2, 3, 4, 5];
+            let k_mv = [0.25f32, 0.0, 0.25, 0.0, 0.25];
+            // SAFETY: `base` is 256B-aligned with at least `in2` writable bytes.
+            unsafe {
+                pack_slab_i32_tail(base, o2.hidx, &hidx, b2, hidx[0]);
+                pack_slab_zero_tail(base, o2.k_slot, &k_slot, t2);
+                pack_slab_zero_tail(base, o2.k_mv_scale, &k_mv, t2);
+                let got_hidx = from_raw_parts(base.add(o2.hidx) as *const i32, b2);
+                assert_eq!(&got_hidx[..3], &hidx);
+                assert!(got_hidx[3..].iter().all(|&x| x == 7));
+                let got_kslot = from_raw_parts(base.add(o2.k_slot) as *const i32, t2);
+                assert_eq!(&got_kslot[..5], &k_slot);
+                assert!(got_kslot[5..].iter().all(|&x| x == 0));
+                let got_kmv = from_raw_parts(base.add(o2.k_mv_scale) as *const f32, t2);
+                assert_eq!(&got_kmv[..5], &k_mv);
+                assert!(got_kmv[5..].iter().all(|&x| x.to_bits() == 0));
+            }
+        }
     }
 }
 
