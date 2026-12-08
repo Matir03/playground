@@ -37,7 +37,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::env;
+use std::env::{self, var as env_var};
 use std::fs::{self, write as fs_write, OpenOptions};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::{ErrorKind, Write};
@@ -89,6 +89,16 @@ use crate::tier1::{edge_v, Need1, T1Params, Tier1, Visit};
 use crate::units::{sample_roster, RosterKind, RosterRef, MAX_ROSTER_SLOTS};
 
 pub const T2_VERSION: u32 = 1;
+
+fn latgen_mem_enabled(v: &str) -> bool {
+    let s = v.trim();
+    s == "1" || s.eq_ignore_ascii_case("true")
+}
+
+fn latgen_mem_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_var("LATGEN_MEM").is_ok_and(|v| latgen_mem_enabled(&v)))
+}
 /// Random handicaps (`GenConfig::random_handicap`): centred on the even
 /// point of equal-net matches (~3).
 pub const HANDICAP_MEAN: f64 = 3.5;
@@ -6824,7 +6834,7 @@ impl Worker<'_> {
                 groups[gi].idle = false;
                 started += 1;
             }
-            if std::env::var_os("LATGEN_MEM").is_some() && scanned.elapsed().as_secs_f64() > 10.0 {
+            if latgen_mem_on() && scanned.elapsed().as_secs_f64() > 10.0 {
                 // Memory accounting: this worker's live searches, by category.
                 scanned = Instant::now();
                 let mut m = [0f64; 28];
@@ -8546,7 +8556,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     crate::lattice::LIVE[2].load(Relaxed),
                     crate::lattice::LIVE[3].load(Relaxed),
                 );
-                if std::env::var_os("LATGEN_MEM").is_some() {
+                if latgen_mem_on() {
                     let m: Vec<String> = crate::lattice::MEM
                         .iter()
                         .zip(crate::lattice::MEM_NAMES)
@@ -9471,7 +9481,7 @@ mod tests {
         atomic_tmp_path, boltzmann_q_tau, build_var_pool, canonical_roster_entry,
         clamp_reset_turn_cap, decided_turn_ok, effective_temp1_dir1, encode_mla2_record,
         encode_mlae_record, encode_msta_record, encode_turn_lv, generate, is_decided_turn,
-        load_carryover, load_mvar, load_pool, make_worker, outcome_z, parse_mp_probs,
+        latgen_mem_enabled, load_carryover, load_mvar, load_pool, make_worker, outcome_z, parse_mp_probs,
         parse_roster_mix, pick_boltzmann_q, pick_root_child, played_turns, req_is_t1, rooted_phase,
         save_carryover, save_mvar, save_pool, select_stage_balanced, t1_batch_should_send,
         t1_quota_progress, terminal_winner_turn, var_early_mult_at, var_pool_quotas, CarriedGame,
@@ -15408,5 +15418,15 @@ mod tests {
         let gen_rs = fs_read(out_dir.join("t1/chunk_0_00000.rosters")).unwrap();
         assert_eq!(&gen_t1[0..4], MSTA_MAGIC);
         assert_eq!(&gen_rs[0..4], MLRS_MAGIC);
+    }
+
+    #[test]
+    fn latgen_mem_flag_parsing() {
+        for off in ["", " ", "0", "false", "FALSE", "no", "NO", "off", "2"] {
+            assert!(!latgen_mem_enabled(off), "expected OFF for {off:?}");
+        }
+        for on in ["1", " 1 ", "true", "TRUE", "True"] {
+            assert!(latgen_mem_enabled(on), "expected ON for {on:?}");
+        }
     }
 }

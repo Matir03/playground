@@ -35,7 +35,6 @@ use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashSet, VecDeque};
 use std::env::{self, var as env_var};
-use std::mem::take;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -2838,6 +2837,49 @@ struct BlkCert {
 /// attackers and the blockers each attacker's path actually had removed form one); `None`: out of budget.
 /// Relaxed: the order of events (beyond a blocker before its attacker's move), final hexes of non-attackers only by
 /// the matching of [`relaxed_assignment`].
+#[derive(Clone, Copy)]
+struct BlkSlot {
+    f: u8,
+    h: u8,
+    d: u32,
+    a0: u32,
+    an: u32,
+}
+
+/// a target: enemy, its need, its slots `slots[s0..s0 + sn]` (by damage, best first)
+#[derive(Clone, Copy)]
+struct BlkTg {
+    e: usize,
+    need: u32,
+    s0: u32,
+    sn: u32,
+}
+
+#[derive(Default)]
+struct BlkBufs {
+    homes: Vec<Bb>,
+    tl: Vec<BlkTg>,
+    slots: Vec<BlkSlot>,
+    alts: Vec<Bb>,
+    chosen: Vec<(usize, u8, usize, Bb)>,
+    cstack: Vec<usize>,
+    graph: Vec<(u128, u128)>,
+}
+
+thread_local! {
+    static BLK_SCRATCH: RefCell<BlkBufs> = const {
+        RefCell::new(BlkBufs {
+            homes: Vec::new(),
+            tl: Vec::new(),
+            slots: Vec::new(),
+            alts: Vec::new(),
+            chosen: Vec::new(),
+            cstack: Vec::new(),
+            graph: Vec::new(),
+        })
+    };
+}
+
 #[allow(clippy::too_many_arguments)]
 fn blocker_assignment_in(
     root: &Root,
@@ -2850,31 +2892,59 @@ fn blocker_assignment_in(
     seed_used_f: u128,
     cert_out: Option<&mut BlkCert>,
 ) -> Option<bool> {
+    BLK_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut b) => blocker_assignment_with_bufs(
+            root,
+            q,
+            targets,
+            all_dead,
+            occ,
+            win,
+            budget,
+            seed_used_f,
+            cert_out,
+            &mut b,
+        ),
+        Err(_) => {
+            let mut b = BlkBufs::default();
+            blocker_assignment_with_bufs(
+                root,
+                q,
+                targets,
+                all_dead,
+                occ,
+                win,
+                budget,
+                seed_used_f,
+                cert_out,
+                &mut b,
+            )
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blocker_assignment_with_bufs(
+    root: &Root,
+    q: &Query,
+    targets: &[(usize, Mode)],
+    all_dead: Bb,
+    occ: Option<&OccView>,
+    win: bool,
+    budget: u32,
+    seed_used_f: u128,
+    cert_out: Option<&mut BlkCert>,
+    bufs: &mut BlkBufs,
+) -> Option<bool> {
     // (2026-11-15) flat arenas, no per-slot allocations: the search usually succeeds on its first path, so its setup
     // was most of its cost
-    #[derive(Clone, Copy)]
-    struct Slot {
-        f: u8,
-        h: u8,
-        d: u32,
-        a0: u32,
-        an: u32,
-    }
-    /// a target: enemy, its need, its slots `slots[s0..s0 + sn]` (by damage, best first)
-    #[derive(Clone, Copy)]
-    struct Tg {
-        e: usize,
-        need: u32,
-        s0: u32,
-        sn: u32,
-    }
     struct Cx<'a> {
         root: &'a Root,
         q: &'a Query,
         all_dead: Bb,
         stays: Bb,
         occ: Option<&'a OccView>,
-        homes: Vec<Bb>,
+        homes: &'a [Bb],
         win: bool,
         has_at: u128,
         committed: Bb,
@@ -2884,11 +2954,10 @@ fn blocker_assignment_in(
         non_ex_move_hexes: Bb,
         budget: u32,
     }
-    struct St {
-        tl: Vec<Tg>,
-        slots: Vec<Slot>,
-        alts: Vec<Bb>,
-        scratch: Vec<(usize, u8, u32)>,
+    struct St<'a> {
+        tl: &'a mut Vec<BlkTg>,
+        slots: &'a mut Vec<BlkSlot>,
+        alts: &'a mut Vec<Bb>,
         inlist: Bb,
         used_f: u128,
         used_h: Bb,
@@ -2898,13 +2967,13 @@ fn blocker_assignment_in(
         out: bool,
         homes_owned: Bb,
         /// (friend, attack hex, target, chosen blocker set) of every chosen slot
-        chosen: Vec<(usize, u8, usize, Bb)>,
+        chosen: &'a mut Vec<(usize, u8, usize, Bb)>,
         /// (2026-11-15) the chosen slots of every target level, one stack (each level's from its base): a fresh Vec
         /// per level before
-        cstack: Vec<usize>,
+        cstack: &'a mut Vec<usize>,
         /// (2026-11-16) [`ordered`]'s event graph, (hard, soft) per event: sized to the events each call (two
         /// zeroed 128-entry arrays before)
-        graph: Vec<(u128, u128)>,
+        graph: &'a mut Vec<(u128, u128)>,
     }
     fn push_target(cx: &Cx, s: &mut St, e: usize, m: Mode) {
         let (root, en) = (cx.root, cx.root.enemies[e]);
@@ -2999,7 +3068,7 @@ fn blocker_assignment_in(
                             k += 1;
                         }
                     }
-                    s.slots.push(Slot { f: f as u8, h, d, a0: a0 as u32, an: an as u32 });
+                    s.slots.push(BlkSlot { f: f as u8, h, d, a0: a0 as u32, an: an as u32 });
                     continue;
                 }
                 // Free-hex dedup for exilable `f`: two hexes with identical blocker alternatives where
@@ -3023,10 +3092,10 @@ fn blocker_assignment_in(
                     }
                 }
             }
-            s.slots.push(Slot { f: f as u8, h, d, a0: a0 as u32, an: an as u32 });
+            s.slots.push(BlkSlot { f: f as u8, h, d, a0: a0 as u32, an: an as u32 });
         }
         s.slots[s0..].sort_unstable_by_key(|x| Reverse(x.d));
-        s.tl.push(Tg { e, need: need_of(root, e, m), s0: s0 as u32, sn: (s.slots.len() - s0) as u32 });
+        s.tl.push(BlkTg { e, need: need_of(root, e, m), s0: s0 as u32, sn: (s.slots.len() - s0) as u32 });
     }
     fn mode_of(cx: &Cx, x: usize) -> Mode {
         match cx.q.fate[x] {
@@ -3043,9 +3112,7 @@ fn blocker_assignment_in(
                 s.out = true;
                 return false;
             }
-            let mut g = take(&mut s.graph);
-            let ok = ordered(cx, s, &mut g);
-            s.graph = g;
+            let ok = ordered(cx, s.chosen, s.graph);
             return ok && (cx.win || homes_ok(cx, s));
         }
         // Forward damage check: if any remaining target lacks enough damage from unused non-conflicting
@@ -3083,7 +3150,7 @@ fn blocker_assignment_in(
     // move onto a friend's hex after that friend's move (soft: a rotation moves together), and a non-exilable
     // mover to `h` strictly after any exilable relay mover using `h` (hard: relay must move, attack, and exile
     // before the permanent occupant enters `h`). A cycle through a hard edge has no order.
-    fn ordered(cx: &Cx, s: &St, g: &mut Vec<(u128, u128)>) -> bool {
+    fn ordered(cx: &Cx, chosen: &[(usize, u8, usize, Bb)], g: &mut Vec<(u128, u128)>) -> bool {
         // (2026-11-15) the event graph as bitmasks (events = enemies then friends, < 128): `g[v].0` / `g[v].1` (hard
         // / soft) are the events v needs first. Some cycle has a hard edge iff some hard edge v -> u has u reaching v.
         let (root, q) = (cx.root, cx.q);
@@ -3103,7 +3170,7 @@ fn blocker_assignment_in(
             }
         }
         let ev = |b: Bb| cells(b).fold(0u128, |m, c| m | bit(root.enemy_at[c as usize] as u8));
-        for &(f, h, e, b) in &s.chosen {
+        for &(f, h, e, b) in chosen {
             chosen_f |= bit(f as u8);
             if h != root.friends[f].cell {
                 dest[f] = h;
@@ -3168,7 +3235,7 @@ fn blocker_assignment_in(
                 g[ne + f].1 |= bit((ne + gi as usize) as u8);
             }
         }
-        for &(r, h, _, _) in &s.chosen {
+        for &(r, h, _, _) in chosen {
             if has(cx.can_exile, r as u8) && h != root.friends[r].cell {
                 let p = perm_dest_of[h as usize];
                 if p != u8::MAX && p as usize != r {
@@ -3365,19 +3432,18 @@ fn blocker_assignment_in(
         }
         false
     }
-    // (2026-11-15) the work vectors come from a per-thread pool (taken, so a nested call gets its own): ~5
-    // allocations per call before
-    type Bufs = (Vec<Bb>, Vec<Tg>, Vec<Slot>, Vec<Bb>, Vec<(usize, u8, u32)>, Vec<(usize, u8, usize, Bb)>, Vec<usize>, Vec<(u128, u128)>);
-    thread_local! {
-        static POOL: RefCell<Vec<Bufs>> = const { RefCell::new(Vec::new()) };
-    }
-    let (mut homes, mut tl, mut slots, mut alts, mut scratch, mut chosen, mut cstack, graph) = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+    let homes = &mut bufs.homes;
+    let tl = &mut bufs.tl;
+    let slots = &mut bufs.slots;
+    let alts = &mut bufs.alts;
+    let chosen = &mut bufs.chosen;
+    let cstack = &mut bufs.cstack;
+    let graph = &mut bufs.graph;
     cstack.clear();
     homes.clear();
     tl.clear();
     slots.clear();
     alts.clear();
-    scratch.clear();
     chosen.clear();
     let stays = stay_bb(root, q);
     let nf = root.friends.len();
@@ -3467,7 +3533,7 @@ fn blocker_assignment_in(
         all_dead,
         stays,
         occ,
-        homes,
+        homes: homes.as_slice(),
         win,
         has_at,
         committed,
@@ -3481,7 +3547,6 @@ fn blocker_assignment_in(
         tl,
         slots,
         alts,
-        scratch,
         inlist: targets.iter().fold(0, |b, &(e, _)| b | bit(root.enemies[e].cell)),
         used_f: seed_used_f,
         used_h: 0,
@@ -3499,10 +3564,10 @@ fn blocker_assignment_in(
     }
     // most constrained first (the targets added for blockers are searched in the order they arrive)
     st.tl.sort_unstable_by_key(|x| (x.sn, Reverse(x.need)));
-    let r = if target(&cx, &mut st, 0) {
+    if target(&cx, &mut st, 0) {
         if let Some(cert) = cert_out {
             let (mut used_f, mut used_h, mut ex_h): (u128, Bb, Bb) = (0, 0, 0);
-            for &(f, h, _, _) in &st.chosen {
+            for &(f, h, _, _) in st.chosen.iter() {
                 used_f |= bit(f as u8);
                 if has(cx.can_exile, f as u8) {
                     ex_h |= bit(h);
@@ -3522,10 +3587,7 @@ fn blocker_assignment_in(
         None
     } else {
         Some(false)
-    };
-    let bufs: Bufs = (cx.homes, st.tl, st.slots, st.alts, st.scratch, st.chosen, st.cstack, st.graph);
-    POOL.with(|p| p.borrow_mut().push(bufs));
-    r
+    }
 }
 
 fn blocker_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: Bb, occ: Option<&OccView>, win: bool) -> Option<bool> {
@@ -3618,7 +3680,22 @@ pub fn disprove(root: &Root, q: &Query) -> Option<Reason> {
     // layers: its removable set is a subset of theirs (the same removal rule with friends' hexes counted), so its
     // rejections cover Unremovable and MoverUnreachable, and the later stages may count only its enemies as gone
     if occ_on() && root.enemy_necro.is_none_or(|n| q.fate[n] == Fate::Stay) {
-        let targets = targets_of(root, q);
+        let mut tbuf = [(0usize, Mode::Kill); NUM_CELLS];
+        let mut nt = 0usize;
+        for e in 0..root.enemies.len() {
+            match q.fate[e] {
+                Fate::Kill => {
+                    tbuf[nt] = (e, Mode::Kill);
+                    nt += 1;
+                }
+                Fate::Unsummon => {
+                    tbuf[nt] = (e, Mode::Unsummon);
+                    nt += 1;
+                }
+                _ => {}
+            }
+        }
+        let targets = &tbuf[..nt];
         let has_open = q.fate.contains(&Fate::Open);
         let has_at = q.dest.iter().any(|d| matches!(d, DestCommit::At(_)));
         // Fast path: no enemy targets and no committed destinations (e.g. idle fate queries).
@@ -3631,7 +3708,7 @@ pub fn disprove(root: &Root, q: &Query) -> Option<Reason> {
             return None;
         }
         let o = occ_view(root, q);
-        if let Some(r) = occupancy_reject(root, q, &targets, &o) {
+        if let Some(r) = occupancy_reject(root, q, targets, &o) {
             return Some(r);
         }
         let all_dead = o.dead;
@@ -3646,11 +3723,11 @@ pub fn disprove(root: &Root, q: &Query) -> Option<Reason> {
         // so skip the expensive O(|blockers| * layers) `implied_targets` pre-pass unless `blk` hits budget.
         let implied;
         let all: &[(usize, Mode)] = if has_open && has_at {
-            implied = implied_targets(root, q, &targets, all_dead).0;
+            implied = implied_targets(root, q, targets, all_dead).0;
             &implied
         } else {
             debug_assert!(targets.windows(2).all(|w| w[0].0 < w[1].0));
-            &targets
+            targets
         };
         if blk_on() {
             match blocker_assignment_in(root, q, all, all_dead, Some(&o), false, DISPROVE_BLK_BUDGET, 0, None) {
@@ -3659,10 +3736,10 @@ pub fn disprove(root: &Root, q: &Query) -> Option<Reason> {
                 None => {}
             }
         }
-        if let Some(r) = deficiency(root, q, &targets, all_dead, Some(&o)) {
+        if let Some(r) = deficiency(root, q, targets, all_dead, Some(&o)) {
             return Some(r);
         }
-        return implied_reject(root, q, &targets, all_dead, Some(&o));
+        return implied_reject(root, q, targets, all_dead, Some(&o));
     }
     disprove_layered(root, q)
 }
