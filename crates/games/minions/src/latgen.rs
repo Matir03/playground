@@ -9592,8 +9592,9 @@ mod tests {
     use crate::tier1::{T1Params, Tier1};
     use crate::turn::MOVE_EXILE;
     use crate::units::{
-        RosterKind, Unit, UnitDef, UnitTable, CLASSIC_AVAIL, FLAG_OCCUPIED, MAX_ROSTER_SLOTS,
-        NUM_UNITS,
+        sample_roster, Attack, RosterKind, Unit, UnitDef, UnitTable, ADOPTED_CATALOG, CAT_CERBERUS,
+        CAT_HAUNT, CAT_HORROR, CAT_SORCERER, CAT_VOID, CAT_WIGHT, CLASSIC_AVAIL, FLAG2_BLINK,
+        FLAG2_FLURRY, FLAG_OCCUPIED, FLAG_PERSISTENT, FLAG_UNSUMMON, MAX_ROSTER_SLOTS, NUM_UNITS,
     };
 
     struct TempDir(PathBuf);
@@ -15159,7 +15160,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(mlrs0[0..4].try_into().unwrap()), avail_p0);
         assert_eq!(u32::from_le_bytes(mlrs0[4..8].try_into().unwrap()), avail_p1);
         // Slot 23 UnitDef sits at byte 8 + 23 * 8 = 192..200:
-        // [attack_dmg, defense, speed, range, cost, rebate, flags, _pad].
+        // [attack_dmg, defense, speed, range, cost, rebate, flags, flags2].
         assert_eq!(mlrs0[192], 5); // attack_dmg
         assert_eq!(mlrs0[193], 6); // defense
         assert_eq!(mlrs0[194], 1); // speed
@@ -15167,7 +15168,7 @@ mod tests {
         assert_eq!(mlrs0[196], 9); // cost
         assert_eq!(mlrs0[197], 4); // rebate
         assert_eq!(mlrs0[198], FLAG_OCCUPIED); // flags
-        assert_eq!(mlrs0[199], 0); // _pad
+        assert_eq!(mlrs0[199], 0); // flags2
 
         let dir = tempdir().unwrap();
         let d_t1 = dir.path().join("t1");
@@ -15495,5 +15496,164 @@ mod tests {
         for on in ["1", " 1 ", "true", "TRUE", "True"] {
             assert!(latgen_mem_enabled(on), "expected ON for {on:?}");
         }
+    }
+
+    #[test]
+    fn track_b_keywords_catalog_random_and_wire_roundtrip() {
+        // 1. 22-unit ADOPTED_CATALOG coverage under RosterKind::Catalog sampling.
+        assert_eq!(ADOPTED_CATALOG.len(), 22);
+        let mut rng = ChaCha8Rng::seed_from_u64(0xB11D_F100_2026_1208);
+        let mut seen_cat = [false; 22];
+        let mut cat_blink = 0usize;
+        let mut cat_flurry = 0usize;
+        let mut cat_double_star = 0usize;
+        for _ in 0..200 {
+            let (roster, avail) = sample_roster(&mut rng, RosterKind::Catalog);
+            assert_ne!(avail[0] & !3, 0);
+            assert_ne!(avail[1] & !3, 0);
+            for def in roster.slots() {
+                if !def.is_occupied() {
+                    continue;
+                }
+                assert!(def.is_valid_slot(), "invalid catalog slot {def:?}");
+                if def.is_blink() {
+                    cat_blink += 1;
+                }
+                if def.is_flurry() {
+                    cat_flurry += 1;
+                }
+                if def.to_unit_stats().attack == Attack::Unsummon(2) {
+                    cat_double_star += 1;
+                }
+                if let Some(pos) = ADOPTED_CATALOG.iter().position(|e| e.def == *def) {
+                    seen_cat[pos] = true;
+                }
+            }
+        }
+        assert!(
+            seen_cat.iter().all(|&x| x),
+            "Catalog sampling must cover all 22 ADOPTED_CATALOG units; missing: {:?}",
+            seen_cat
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &ok)| (!ok).then_some(ADOPTED_CATALOG[i].name))
+                .collect::<Vec<_>>()
+        );
+        assert!(cat_blink > 0 && cat_flurry > 0 && cat_double_star > 0);
+
+        // 2. RosterKind::Random generates valid blink, flurry, and ** units cleanly.
+        let mut rnd_blink = 0usize;
+        let mut rnd_flurry = 0usize;
+        let mut rnd_double_star = 0usize;
+        for _ in 0..200 {
+            let (roster, avail) = sample_roster(&mut rng, RosterKind::Random);
+            assert_ne!(avail[0] & !3, 0);
+            assert_ne!(avail[1] & !3, 0);
+            for def in roster.slots() {
+                if !def.is_occupied() {
+                    continue;
+                }
+                assert!(def.is_valid_slot(), "invalid random slot {def:?}");
+                if def.is_blink() {
+                    rnd_blink += 1;
+                }
+                if def.is_flurry() {
+                    rnd_flurry += 1;
+                }
+                if def.unsummon_count() >= 2 {
+                    rnd_double_star += 1;
+                }
+            }
+        }
+        assert!(rnd_blink > 0, "random rosters must include blink units");
+        assert!(rnd_flurry > 0, "random rosters must include flurry units");
+        assert!(rnd_double_star > 0, "random rosters must include ** units");
+
+        // 3. MLRS / MCAR v2 / MVAR / MOPN bit-exact round-trip with blink / flurry / ** units.
+        let mut defs = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+        defs[0] = CAT_SORCERER; // **, flurry, blink, pers
+        defs[1] = CAT_WIGHT; // flurry, lumb
+        defs[2] = CAT_HORROR; // flurry, blink
+        defs[3] = CAT_HAUNT; // blink, lumb
+        defs[4] = CAT_VOID; // *, blink
+        defs[5] = CAT_CERBERUS; // flurry, pers
+        let kw_roster = UnitTable::intern(&defs);
+        let avail_p0 = (1u32 << 2) | (1u32 << 3) | (1u32 << 4) | (1u32 << 5);
+        let avail_p1 = (1u32 << 2) | (1u32 << 6) | (1u32 << 7);
+        let mut kw_state = MinionsState::with_bid(2).with_roster(kw_roster, [avail_p0, avail_p1]);
+        kw_state.turn = 9;
+        kw_state.reinforcements[0][1 + 0] = 1;
+        kw_state.reinforcements[1][1 + 4] = 2;
+        let kw_step = StepState::begin(&kw_state, 777);
+
+        // MLRS exact 8-byte layout for slot 0 (Sorcerer: attack_dmg=2, flags2=FLURRY|BLINK).
+        let (mlrs, side) = canonical_roster_entry(&kw_step);
+        assert_eq!(side, 0);
+        assert_eq!(mlrs.len(), MLRS_REC_BYTES);
+        let sorc_bytes = &mlrs[8..16];
+        assert_eq!(sorc_bytes[0], 2); // ** -> attack_dmg == 2
+        assert_eq!(sorc_bytes[1], 3); // defense == 3
+        assert_eq!(
+            sorc_bytes[6],
+            FLAG_OCCUPIED | FLAG_PERSISTENT | FLAG_UNSUMMON
+        );
+        assert_eq!(sorc_bytes[7], FLAG2_FLURRY | FLAG2_BLINK);
+        assert_eq!(UnitDef::from_bytes(sorc_bytes.try_into().unwrap()), CAT_SORCERER);
+        let void_bytes = &mlrs[8 + 4 * 8..8 + 5 * 8];
+        assert_eq!(void_bytes[0], 0); // * -> canonical attack_dmg == 0
+        assert_eq!(void_bytes[7], FLAG2_BLINK);
+        assert_eq!(UnitDef::from_bytes(void_bytes.try_into().unwrap()), CAT_VOID);
+
+        // MCAR v2, MVAR, and MOPN round-trip preserving flags2 & multi-unsummon bit-exact.
+        let dir = tempdir().unwrap();
+        let kw_bytes = Minions::encode_state(&kw_state);
+        assert_eq!(kw_bytes.len(), STATE_BYTES_V5);
+        assert_eq!(Minions::decode_state(&kw_bytes).unwrap(), kw_state);
+
+        let meta_arb = CarryoverMeta {
+            lview: true,
+            lview_v2: true,
+            t1_final: false,
+            arb_roster: true,
+        };
+        let co_path = dir.path().join("kw_mcar.bin");
+        save_carryover(
+            &co_path,
+            meta_arb,
+            &[CarriedGame {
+                salt: 888,
+                gens_carried: 1,
+                board_start_turn: 4,
+                state: kw_bytes.clone(),
+                lv_pending: Vec::new(),
+                final_pending: Vec::new(),
+                glog_turns: Vec::new(),
+            }],
+        )
+        .unwrap();
+        let co_loaded = load_carryover(&co_path, meta_arb).unwrap();
+        assert_eq!(co_loaded.games.len(), 1);
+        assert_eq!(Minions::decode_state(&co_loaded.games[0].state).unwrap(), kw_state);
+
+        let mvar_path = dir.path().join("kw_mvar.bin");
+        save_mvar(
+            &mvar_path,
+            &[VarRec {
+                state: kw_bytes,
+                turn: 9,
+                source: VAR_SRC_T1,
+                value: 0.52,
+            }],
+        )
+        .unwrap();
+        let mvar_loaded = load_mvar(&mvar_path).unwrap();
+        assert_eq!(mvar_loaded.len(), 1);
+        assert_eq!(Minions::decode_state(&mvar_loaded[0].state).unwrap(), kw_state);
+
+        let pool_path = dir.path().join("kw_mopn.bin");
+        save_pool(&pool_path, &[kw_step]).unwrap();
+        let pool_loaded = load_pool(&pool_path).unwrap();
+        assert_eq!(pool_loaded.len(), 1);
+        assert_eq!(pool_loaded[0].real_base(), kw_state);
     }
 }

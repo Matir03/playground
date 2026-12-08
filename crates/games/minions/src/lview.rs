@@ -34,7 +34,7 @@
 //! [`net_slot`] maps a variable's choice to its slot.
 
 use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
-use crate::game::{byte_mask, cell_side, cell_unit, MinionsState, MAX_TURNS};
+use crate::game::{byte_mask, cell_side, cell_unit, MinionsState, EXHAUSTED, MAX_TURNS};
 use crate::map::{NO_CELL, NUM_CELLS};
 use crate::steps::{write_mp_scalars, Stage, StepState, MAX_ACTIVE, N_SCALARS};
 use crate::turn::{
@@ -77,6 +77,23 @@ fn cell_rebate(base: &MinionsState, cell: u8) -> u16 {
     base.stats(cell_unit(cell)).rebate
 }
 
+/// If `c` holds a non-exhausted friendly `blink` unit in `base`, return its
+/// reinforcement slot so decided `MOVE_EXILE` adds `+1` to `reinf[0][slot]`
+/// (exact parity with `MinionsState::exile_cell_in_place`).
+#[inline]
+fn blink_exile_slot(base: &MinionsState, c: u8) -> Option<usize> {
+    let cell = base.cells[c as usize];
+    if cell == 0 || cell > NUM_UNITS as u8 || (base.pstate[c as usize] & EXHAUSTED != 0) {
+        return None;
+    }
+    let u = cell_unit(cell);
+    if base.stats(u).blink {
+        u.reinforcement_slot()
+    } else {
+        None
+    }
+}
+
 pub const FATE_SLOTS: usize = 3;
 pub const MOVE_SLOTS: usize = N_OFFSETS;
 pub const SPAWN_SLOTS: usize = 6;
@@ -98,8 +115,22 @@ pub const EXILE_SLOT_ARB: usize = FATE_SLOTS + MOVE_SLOTS + SPAWN_SLOTS_ARB;
 pub const NET_SLOTS_ARB: usize = EXILE_SLOT_ARB + 1;
 /// Arbitrary-roster global scalar vector width (`rscal` / `nscal`).
 pub const N_GLOBAL_SCALARS: usize = 18;
-/// Static per-slot input width for `RosterT0Net` (`[stat_vec(13), can_buy_me, can_buy_opp]`).
+/// Static per-slot input width for `RosterT0Net` (`[stat_vec(15), can_buy_me, can_buy_opp]`).
 pub const ROSTER_STATIC_DIM: usize = D_UNIT + 2;
+/// Arbitrary-roster (`arb24`) turn-start board planes (`2 * D_UNIT + 2 = 32`).
+pub const ARB_BOARD_PLANES: usize = 2 * D_UNIT + 2;
+/// Arbitrary-roster (`arb24`) T2 node board planes (`3 * D_UNIT + 8 = 53`).
+pub const T2_ARB_PLANES: usize = 3 * D_UNIT + 8;
+/// Arbitrary-roster (`arb24`) T2 plane index for enemy fates (`32..35`).
+pub const LV_FATE_ARB: usize = ARB_BOARD_PLANES;
+/// Arbitrary-roster (`arb24`) T2 plane index for decided movers (`35`).
+pub const LV_DECIDED_ARB: usize = LV_FATE_ARB + 3;
+/// Arbitrary-roster (`arb24`) T2 plane index for final friendly unit stats (`36..51`).
+pub const LV_FINAL_ARB: usize = LV_DECIDED_ARB + 1;
+/// Arbitrary-roster (`arb24`) T2 plane index for spawned flag (`51`).
+pub const LV_SPAWNED_ARB: usize = LV_FINAL_ARB + D_UNIT;
+/// Arbitrary-roster (`arb24`) T2 plane index for spawn-skip flag (`52`).
+pub const LV_SPAWN_SKIP_ARB: usize = LV_SPAWNED_ARB + 1;
 /// Cached `RosterT0Net` global matchup context dimension (`t0_ctx`).
 pub const T0_CTX_DIM: usize = 32;
 /// Cached `RosterT0Net` per-slot contextual embedding dimension (`t0_slot`).
@@ -479,6 +510,13 @@ fn scalars_with_board<const V2: bool>(
                 if u_idx > 0 {
                     reinf[side][u_idx - 1] = reinf[side][u_idx - 1].saturating_add(1);
                 }
+            }
+        }
+    }
+    for f in cells(d.movers) {
+        if d.spec.moves[f as usize] == MOVE_EXILE {
+            if let Some(slot) = blink_exile_slot(base, f) {
+                reinf[0][slot] = reinf[0][slot].saturating_add(1);
             }
         }
     }
@@ -1071,7 +1109,7 @@ pub(crate) struct ArbBasePrecomp {
     multi_necro: bool,
 }
 
-/// Build `rtbl: [[f32; 13]; 24]` raw unit stat vectors for a [`RosterRef`].
+/// Build `rtbl: [[f32; D_UNIT]; 24]` raw unit stat vectors for a [`RosterRef`].
 pub fn roster_tbl_of(roster: RosterRef) -> [[f32; D_UNIT]; MAX_ROSTER_SLOTS] {
     let mut out = [[0.0f32; D_UNIT]; MAX_ROSTER_SLOTS];
     for (s, row) in out.iter_mut().enumerate() {
@@ -1080,8 +1118,8 @@ pub fn roster_tbl_of(roster: RosterRef) -> [[f32; D_UNIT]; MAX_ROSTER_SLOTS] {
     out
 }
 
-/// Build `roster_static: [[f32; 15]; 24]` for `RosterT0Net` (`t0.onnx`) in mover-relative
-/// perspective (`avail_me = base.avail[0]`, `avail_opp = base.avail[1]`).
+/// Build `roster_static: [[f32; ROSTER_STATIC_DIM]; 24]` for `RosterT0Net` (`t0.onnx`) in
+/// mover-relative perspective (`avail_me = base.avail[0]`, `avail_opp = base.avail[1]`).
 pub fn roster_static_of(
     roster: RosterRef,
     avail_me: u32,
@@ -1350,6 +1388,9 @@ fn arb_decided_and_scalars_with_board(
                 if k == MOVE_EXILE {
                     if is_my {
                         nw[0] -= cell_cost(base, base.cells[f as usize]);
+                        if let Some(slot) = blink_exile_slot(base, f) {
+                            reinf[0][slot] = reinf[0][slot].saturating_add(1);
+                        }
                         if base_my_necro == Some(f) {
                             my_necro = None;
                         }
@@ -1445,6 +1486,9 @@ fn arb_decided_and_scalars_with_board(
                         nflags[c as usize] |= NFLAG_DECIDED;
                         let k = d.spec.moves[c as usize];
                         if k == MOVE_EXILE {
+                            if let Some(slot) = blink_exile_slot(base, c) {
+                                reinf[0][slot] = reinf[0][slot].saturating_add(1);
+                            }
                             continue;
                         }
                         nw[0] += cell_cost(base, cell);
@@ -1577,6 +1621,13 @@ fn arb_scalars_with_board(
                 if u_idx > 0 {
                     reinf[side][u_idx - 1] = reinf[side][u_idx - 1].saturating_add(1);
                 }
+            }
+        }
+    }
+    for f in cells(d.movers) {
+        if d.spec.moves[f as usize] == MOVE_EXILE {
+            if let Some(slot) = blink_exile_slot(base, f) {
+                reinf[0][slot] = reinf[0][slot].saturating_add(1);
             }
         }
     }
@@ -1903,17 +1954,24 @@ pub fn arb_decl_inputs(start: &StepState, spec: &TurnSpec) -> ArbNodeInputs {
 mod tests {
     use super::*;
     use std::hint::black_box;
+    use std::sync::Arc;
     use std::time::Instant;
 
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
+    use playground_core::Game;
 
-    use crate::game::{net_worth, PHASE_ATTACK};
+    use crate::game::{net_worth, Minions, MinionsMove, EXHAUSTED, PHASE_ATTACK};
     use crate::map::{
         generate_random_map, idx, DEFAULT_GRAVEYARD_BB, GRAVEYARD_XY, N, NECRO_START, NEIGHBORS,
         NO_CELL,
     };
-    use crate::units::{Unit, UnitDef, UnitTable, LEGACY_NUM_BUYABLE, NUM_UNITS};
+    use crate::steps::attack_part;
+    use crate::units::{
+        Unit, UnitDef, UnitTable, CAT_CERBERUS, CAT_HAUNT, CAT_HORROR, CAT_SORCERER, CAT_VOID,
+        CAT_WIGHT, CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON, CLASSIC_WARG, DEF_NECROMANCER,
+        DEF_ZOMBIE, LEGACY_NUM_BUYABLE, NUM_UNITS,
+    };
 
     fn put_piece(s: &mut MinionsState, cell: u8, side: u8, u: Unit) {
         s.cells[cell as usize] = 1 + u.0 + NUM_UNITS as u8 * side;
@@ -1978,6 +2036,13 @@ mod tests {
                     if let Some(slot) = u.reinforcement_slot() {
                         reinf[side as usize][slot] = reinf[side as usize][slot].saturating_add(1);
                     }
+                }
+            }
+        }
+        for f in cells(d.movers) {
+            if d.spec.moves[f as usize] == MOVE_EXILE {
+                if let Some(slot) = blink_exile_slot(&s.base, f) {
+                    reinf[0][slot] = reinf[0][slot].saturating_add(1);
                 }
             }
         }
@@ -2360,6 +2425,13 @@ mod tests {
                     if let Some(slot) = u.reinforcement_slot() {
                         reinf[side as usize][slot] = reinf[side as usize][slot].saturating_add(1);
                     }
+                }
+            }
+        }
+        for f in cells(d.movers) {
+            if d.spec.moves[f as usize] == MOVE_EXILE {
+                if let Some(slot) = blink_exile_slot(base, f) {
+                    reinf[0][slot] = reinf[0][slot].saturating_add(1);
                 }
             }
         }
@@ -3275,6 +3347,286 @@ mod tests {
         assert_eq!(rstat[23][D_UNIT + 1], 1.0);
         assert_eq!(rstat[0][D_UNIT], 0.0);
         assert_eq!(rstat[0][D_UNIT + 1], 0.0);
+    }
+
+    #[test]
+    fn arb_d_unit_15_constants_and_keyword_stat_vecs() {
+        // Exact M8 parity with `python/minions_lattice_learner.py` (`1028533`).
+        assert_eq!(D_UNIT, 15);
+        assert_eq!(ROSTER_STATIC_DIM, 17);
+        assert_eq!(ARB_BOARD_PLANES, 32);
+        assert_eq!(T2_ARB_PLANES, 53);
+        assert_eq!(LV_FATE_ARB, 32);
+        assert_eq!(LV_DECIDED_ARB, 35);
+        assert_eq!(LV_FINAL_ARB, 36);
+        assert_eq!(LV_SPAWNED_ARB, 51);
+        assert_eq!(LV_SPAWN_SKIP_ARB, 52);
+
+        // Legacy units keep stat[0..13] identical and stat[13..15] == [0.0, 0.0].
+        for def in [
+            DEF_NECROMANCER,
+            DEF_ZOMBIE,
+            CLASSIC_SKELETON,
+            CLASSIC_SERPENT,
+            CLASSIC_WARG,
+            CLASSIC_GHOST,
+        ] {
+            let sv = def.to_stat_vec();
+            assert_eq!(sv[13], 0.0);
+            assert_eq!(sv[14], 0.0);
+        }
+        assert_eq!(UnitDef::EMPTY.to_stat_vec(), [0.0f32; D_UNIT]);
+
+        let mut defs = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+        defs[0] = CAT_WIGHT; // flurry, lumb
+        defs[1] = CAT_SORCERER; // **, flurry, blink, pers
+        defs[2] = CAT_HORROR; // flurry, blink
+        defs[3] = CAT_HAUNT; // blink, lumb
+        defs[4] = CAT_VOID; // *, blink
+        defs[5] = CAT_CERBERUS; // flurry, pers
+        let roster = UnitTable::intern(&defs);
+        let avail_me = (1u32 << 2) | (1u32 << 3) | (1u32 << 6);
+        let avail_opp = (1u32 << 3) | (1u32 << 4);
+        let tbl = roster_tbl_of(roster);
+        let rstat = roster_static_of(roster, avail_me, avail_opp);
+
+        // Wight: dmg=5 -> 0.5, unsummon=0.0, flurry=1.0, blink=0.0.
+        assert!((tbl[0][2] - 0.5).abs() < 1e-6);
+        assert_eq!(tbl[0][3], 0.0);
+        assert_eq!(tbl[0][13], 1.0);
+        assert_eq!(tbl[0][14], 0.0);
+
+        // Sorcerer: ** -> atk=0.0, unsummon=2.0, pers=1.0, flurry=1.0, blink=1.0.
+        assert_eq!(tbl[1][2], 0.0);
+        assert_eq!(tbl[1][3], 2.0);
+        assert_eq!(tbl[1][11], 1.0);
+        assert_eq!(tbl[1][13], 1.0);
+        assert_eq!(tbl[1][14], 1.0);
+
+        // Horror: dmg=10 -> 1.0, flurry=1.0, blink=1.0.
+        assert!((tbl[2][2] - 1.0).abs() < 1e-6);
+        assert_eq!(tbl[2][3], 0.0);
+        assert_eq!(tbl[2][13], 1.0);
+        assert_eq!(tbl[2][14], 1.0);
+
+        // Haunt: flurry=0.0, blink=1.0.
+        assert_eq!(tbl[3][13], 0.0);
+        assert_eq!(tbl[3][14], 1.0);
+
+        // Void: * -> atk=0.0, unsummon=1.0, flurry=0.0, blink=1.0.
+        assert_eq!(tbl[4][2], 0.0);
+        assert_eq!(tbl[4][3], 1.0);
+        assert_eq!(tbl[4][13], 0.0);
+        assert_eq!(tbl[4][14], 1.0);
+
+        // Cerberus: flurry=1.0, blink=0.0, pers=1.0.
+        assert_eq!(tbl[5][11], 1.0);
+        assert_eq!(tbl[5][13], 1.0);
+        assert_eq!(tbl[5][14], 0.0);
+
+        // can_buy_me / can_buy_opp sit at indices 15 and 16 (and 0 on empty slots).
+        assert_eq!(rstat[0][15], 1.0);
+        assert_eq!(rstat[0][16], 0.0);
+        assert_eq!(rstat[1][15], 1.0);
+        assert_eq!(rstat[1][16], 1.0);
+        assert_eq!(rstat[2][15], 0.0);
+        assert_eq!(rstat[2][16], 1.0);
+        assert_eq!(rstat[4][15], 1.0);
+        assert_eq!(rstat[4][16], 0.0);
+        assert_eq!(rstat[6], [0.0f32; ROSTER_STATIC_DIM]);
+    }
+
+    #[test]
+    fn blink_exile_and_same_turn_respawn_parity() {
+        // Roster: slot 0 = Sorcerer (cost 5, blink + flurry + pers + **),
+        //         slot 1 = Haunt (cost 5, blink + lumb),
+        //         slot 2 = Skeleton (cost 4, non-blink).
+        let mut defs = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+        defs[0] = CAT_SORCERER;
+        defs[1] = CAT_HAUNT;
+        defs[2] = CLASSIC_SKELETON;
+        let roster = UnitTable::intern(&defs);
+        let avail = (1u32 << 1) | (1u32 << 2) | (1u32 << 3) | (1u32 << 4);
+        let u_sorc = Unit::slot(0);
+        let u_haunt = Unit::slot(1);
+        let u_skel = Unit::slot(2);
+
+        let mut base = MinionsState::with_bid(0).with_roster(roster, [avail, avail]);
+        base.cells.fill(0);
+        base.pstate.fill(0);
+        base.turn = 4;
+        base.side = 0;
+        base.phase = PHASE_ATTACK;
+        base.spawn_locked = false;
+        // Money = 2 (< Sorcerer cost 5!), reinf = 0: same-turn respawn MUST use blinked reinforcement!
+        base.money = [2, 6];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.graveyards = bit(idx(1, 0));
+        base.water = 0;
+
+        let c_n0 = idx(0, 0);
+        let c_sorc = idx(1, 0);
+        let c_haunt_exh = idx(0, 1);
+        let c_skel = idx(2, 0);
+        let c_enemy_z = idx(3, 0); // adjacent to Skeleton (atk 5 vs def 1) -> TARGET_KILL
+        let c_respawn = idx(1, 1); // adjacent to c_n0 (Necromancer spawner)
+        let c_n1 = idx((N - 1) as u8, (N - 1) as u8);
+        put_piece(&mut base, c_n0, 0, Unit::NECROMANCER);
+        put_piece(&mut base, c_sorc, 0, u_sorc);
+        put_piece(&mut base, c_haunt_exh, 0, u_haunt);
+        put_piece(&mut base, c_skel, 0, u_skel);
+        put_piece(&mut base, c_enemy_z, 1, Unit::ZOMBIE);
+        put_piece(&mut base, c_n1, 1, Unit::NECROMANCER);
+        // Mark the Haunt EXHAUSTED so exiling it must NOT grant a reinforcement.
+        base.pstate[c_haunt_exh as usize] = EXHAUSTED;
+        base.prime_nw_hist();
+
+        let pre_arb = precompute_arb_base(&base);
+        let pre_v2 = precompute_base(&base, true);
+        let nw_start_diff = (net_worth(&base, 0) as i32 - net_worth(&base, 1) as i32) as f32 / 20.0;
+
+        // Build a complete declaration:
+        // - Enemy Zombie (cost 2, rebate 0) -> TARGET_KILL (opp NW -= 2)
+        // - Sorcerer (non-exhausted blink) -> MOVE_EXILE -> reinf[0][slot 0] += 1, NW invariant!
+        // - Haunt (EXHAUSTED blink) -> MOVE_EXILE -> reinf unchanged, NW -= 5!
+        // - Skeleton (non-blink) -> kills enemy Zombie then MOVE_EXILE -> reinf unchanged, NW -= 4!
+        // - Necromancer -> NO_MOVE
+        // - Spawn Sorcerer at c_respawn -> consumes blinked reinf (reinf -> 0, money stays 2, NW invariant)!
+        let mut spec_exile_only = TurnSpec::default();
+        spec_exile_only.targets[c_n1 as usize] = TARGET_STAY;
+        spec_exile_only.targets[c_enemy_z as usize] = TARGET_KILL;
+        spec_exile_only.moves[c_n0 as usize] = NO_MOVE;
+        spec_exile_only.moves[c_sorc as usize] = MOVE_EXILE;
+        spec_exile_only.moves[c_haunt_exh as usize] = MOVE_EXILE;
+        spec_exile_only.moves[c_skel as usize] = MOVE_EXILE;
+
+        let mut spec_respawn = spec_exile_only;
+        spec_respawn.spawns[c_respawn as usize] = u_sorc.0;
+
+        // Ground-truth post-attack state via steps::attack_part (realized via turn.rs) AND Minions::apply!
+        let post_attack = attack_part(&base, &spec_exile_only).expect("attack_part must realize");
+        let after_exiles = {
+            let s0 = Minions::apply(
+                &base,
+                &MinionsMove::Attack {
+                    from: c_skel,
+                    to: c_enemy_z,
+                },
+            );
+            let s1 = Minions::apply(&s0, &MinionsMove::Exile { at: c_sorc });
+            let s2 = Minions::apply(&s1, &MinionsMove::Exile { at: c_haunt_exh });
+            let s3 = Minions::apply(&s2, &MinionsMove::Exile { at: c_skel });
+            Minions::apply(&s3, &MinionsMove::EndPhase)
+        };
+        assert_eq!(post_attack.reinforcements, after_exiles.reinforcements);
+        assert_eq!(post_attack.money, after_exiles.money);
+        assert_eq!(post_attack.reinforcements[0][1 + 0], 1, "non-exhausted blink grants +1 reinf");
+        assert_eq!(post_attack.reinforcements[0][1 + 1], 0, "exhausted blink grants 0 reinf");
+        assert_eq!(post_attack.reinforcements[0][1 + 2], 0, "non-blink grants 0 reinf");
+
+        // Same-turn respawn via Minions::apply: uses blinked reinf, money stays 2!
+        let post_respawn = Minions::apply(
+            &after_exiles,
+            &MinionsMove::Spawn {
+                at: c_respawn,
+                unit: u_sorc,
+            },
+        );
+        assert_eq!(post_respawn.money[0], 2, "respawning blinked unit must spend 0 money");
+        assert_eq!(post_respawn.reinforcements[0][1 + 0], 0);
+        assert_eq!(post_respawn.piece_at(c_respawn), Some((0, u_sorc)));
+
+        // 1. Check Decided encoding right after exiles (Stage::Spawns idx=0) vs post_attack!
+        let mut st_sp0 = StepState::begin(&base, 7);
+        st_sp0.ensure_turn_lists();
+        st_sp0.spec = spec_exile_only;
+        st_sp0.stage = Stage::Spawns;
+        st_sp0.spawn_cells = vec![c_respawn].into();
+        st_sp0.idx = 0;
+        st_sp0.post = Some(Arc::new(post_attack.clone()));
+
+        let ni_sp0_post = arb_node_inputs(&st_sp0);
+        let ni_sp0_pre = arb_node_inputs_with_base(&st_sp0, &pre_arb);
+        assert_eq!(ni_sp0_post, ni_sp0_pre);
+        assert_eq!(ni_sp0_post.nreinf[0], [1, 0]);
+        assert_eq!(ni_sp0_post.nreinf[1], [0, 0]);
+        assert_eq!(ni_sp0_post.nreinf[2], [0, 0]);
+
+        // Compare against Decided-only encoding (s.post = None) for BOTH arb24 AND legacy lview_v2!
+        let mut st_sp0_nopost = st_sp0.clone();
+        st_sp0_nopost.post = None;
+        let ni_sp0_dec = arb_node_inputs(&st_sp0_nopost);
+        let ni_sp0_dec_pre = arb_node_inputs_with_base(&st_sp0_nopost, &pre_arb);
+        assert_eq!(ni_sp0_dec, ni_sp0_post);
+        assert_eq!(ni_sp0_dec_pre, ni_sp0_post);
+        // Our NW dropped by 5 (exhausted Haunt) + 4 (Skeleton) = 9 (Sorcerer blink is NW-neutral!),
+        // opp NW dropped by 2 (killed Zombie, rebate 0) -> net nw_diff changes by (-9 - (-2)) / 20 = -7 / 20!
+        let expected_nw_diff = nw_start_diff - 7.0 / 20.0;
+        assert!((ni_sp0_dec.nscal[5] - expected_nw_diff).abs() < 1e-6);
+
+        let (mut act_post, mut sc_post) = (Vec::new(), [0.0f32; N_SCALARS]);
+        let (mut act_dec, mut sc_dec) = (Vec::new(), [0.0f32; N_SCALARS]);
+        let (mut act_dec_pre, mut sc_dec_pre) = (Vec::new(), [0.0f32; N_SCALARS]);
+        node_features_v2(&st_sp0, &mut act_post, &mut sc_post);
+        node_features_v2(&st_sp0_nopost, &mut act_dec, &mut sc_dec);
+        node_features_with_base(&st_sp0_nopost, &pre_v2, true, &mut act_dec_pre, &mut sc_dec_pre);
+        assert_eq!(act_dec, act_post);
+        assert_eq!(sc_dec.map(f32::to_bits), sc_post.map(f32::to_bits));
+        assert_eq!(sc_dec_pre.map(f32::to_bits), sc_post.map(f32::to_bits));
+        // Also check StepState::view() in Stage::Spawns matches post_attack board & reinforcements!
+        let sp0_view = st_sp0.view();
+        assert_eq!(sp0_view.board.reinforcements, post_attack.reinforcements);
+        assert_eq!(sp0_view.board.money, post_attack.money);
+
+        // 2. Check Decided encoding AFTER same-turn respawn (Stage::Spawns idx=1 / Terminal / arb_decl_inputs)!
+        let mut st_sp1 = st_sp0.clone();
+        st_sp1.spec = spec_respawn;
+        st_sp1.spawn_cells = vec![c_respawn, idx(0, 2)].into();
+        st_sp1.idx = 1;
+        st_sp1.post = Some(Arc::new(post_respawn.clone()));
+
+        let ni_sp1_post = arb_node_inputs(&st_sp1);
+        let mut st_sp1_nopost = st_sp1.clone();
+        st_sp1_nopost.post = None;
+        let ni_sp1_dec = arb_node_inputs(&st_sp1_nopost);
+        let ni_sp1_dec_pre = arb_node_inputs_with_base(&st_sp1_nopost, &pre_arb);
+        assert_eq!(ni_sp1_dec, ni_sp1_post);
+        assert_eq!(ni_sp1_dec_pre, ni_sp1_post);
+        assert_eq!(ni_sp1_dec.nreinf[0], [0, 0]);
+        assert!((ni_sp1_dec.nscal[0] - 0.2).abs() < 1e-6, "money[0] must stay 2 (0.2)");
+        assert!(
+            (ni_sp1_dec.nscal[5] - expected_nw_diff).abs() < 1e-6,
+            "same-turn respawn of blinked unit is NW-neutral"
+        );
+
+        // Complete declaration `arb_decl_inputs` (MLAE) & `decl_state` must match `post_respawn`!
+        let start = StepState::begin(&base, 7);
+        let decl_ni = arb_decl_inputs(&start, &spec_respawn);
+        let term_ni = arb_node_inputs(&decl_state(&start, &spec_respawn));
+        let term_pre = arb_node_inputs_with_base(&decl_state(&start, &spec_respawn), &pre_arb);
+        assert_eq!(decl_ni, term_ni);
+        assert_eq!(decl_ni, term_pre);
+        assert_eq!(decl_ni.nreinf, ni_sp1_post.nreinf);
+        assert_eq!(decl_ni.nscal[0].to_bits(), ni_sp1_post.nscal[0].to_bits());
+        assert_eq!(decl_ni.nscal[5].to_bits(), ni_sp1_post.nscal[5].to_bits());
+        assert_eq!(decl_ni.nscal[6].to_bits(), ni_sp1_post.nscal[6].to_bits());
+        assert_eq!(decl_ni.nscal[8].to_bits(), ni_sp1_post.nscal[8].to_bits());
+
+        // Legacy scalars_with_board / node_features_v2 parity after same-turn respawn!
+        node_features_v2(&st_sp1, &mut act_post, &mut sc_post);
+        node_features_v2(&st_sp1_nopost, &mut act_dec, &mut sc_dec);
+        node_features_with_base(&st_sp1_nopost, &pre_v2, true, &mut act_dec_pre, &mut sc_dec_pre);
+        assert_eq!(sc_dec.map(f32::to_bits), sc_post.map(f32::to_bits));
+        assert_eq!(sc_dec_pre.map(f32::to_bits), sc_post.map(f32::to_bits));
+        let (mut act_ref, mut sc_ref) = (Vec::new(), [0.0f32; N_SCALARS]);
+        ref_node_features_ver(&st_sp1_nopost, true, &mut act_ref, &mut sc_ref);
+        assert_eq!(sc_ref.map(f32::to_bits), sc_post.map(f32::to_bits));
+        let mut sc_v1_got = [0.0f32; N_SCALARS];
+        let mut act_v1_got = Vec::new();
+        node_features(&st_sp1_nopost, &mut act_v1_got, &mut sc_v1_got);
+        let (act_v1_ref, sc_v1_ref) = v1_ref(&st_sp1_nopost);
+        assert_eq!(act_v1_got, act_v1_ref);
+        assert_eq!(sc_v1_got.map(f32::to_bits), sc_v1_ref.map(f32::to_bits));
     }
 
     #[test]

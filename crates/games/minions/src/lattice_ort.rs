@@ -67,7 +67,9 @@ use crate::turn::MOVE_DEST;
 use crate::units::{RosterRef, D_UNIT, MAX_ROSTER_SLOTS};
 
 const DEFAULT_SPARSE_PLANES: usize = 25;
-/// Padded per-slot unit stat vector width (`13 -> 16`) for 16-aligned FP16 TRT in `V3b`.
+/// Legacy `arb24` unit stat vector width (`gen569` checkpoints before Track B).
+const D_UNIT_LEGACY: usize = 13;
+/// Padded per-slot unit stat vector width (`13|15 -> 16`) for 16-aligned FP16 TRT in `V3b`.
 const D_UNIT_PAD: usize = 16;
 /// Number of rows in `V3b`'s folded `ufinal48` lookup table (`0=empty, 1=Necro, 2=Zombie, 3..26=slots 0..23`).
 const ARB_FINAL_LUT_ROWS: usize = 27;
@@ -112,11 +114,17 @@ fn trt_cache_name_with_folded(
     arb_roster: bool,
     arb_folded: bool,
     c_hs: usize,
+    d_unit: usize,
 ) -> String {
+    let d_part = if d_unit == D_UNIT_LEGACY {
+        String::new()
+    } else {
+        format!("_d{d_unit}")
+    };
     if arb_roster && arb_folded {
-        format!("{stem}_arbf{c_hs}_s{n_scalars}_k{lv_slots}.trt_cache")
+        format!("{stem}_arbf{c_hs}_s{n_scalars}_k{lv_slots}{d_part}.trt_cache")
     } else if arb_roster {
-        format!("{stem}_arb_s{n_scalars}_k{lv_slots}.trt_cache")
+        format!("{stem}_arb_s{n_scalars}_k{lv_slots}{d_part}.trt_cache")
     } else {
         trt_cache_name(stem, sparse_planes, n_scalars, lv_slots)
     }
@@ -130,17 +138,26 @@ fn trt_cache_name_with(
     lv_slots: usize,
     arb_roster: bool,
 ) -> String {
-    trt_cache_name_with_folded(stem, sparse_planes, n_scalars, lv_slots, arb_roster, false, 0)
+    trt_cache_name_with_folded(
+        stem,
+        sparse_planes,
+        n_scalars,
+        lv_slots,
+        arb_roster,
+        false,
+        0,
+        D_UNIT_LEGACY,
+    )
 }
 
 fn tier1_profile_str(b: usize, n_scalars: usize) -> String {
     format!("ridx:{b}x{MAX_ACTIVE},rscal:{b}x{n_scalars}")
 }
 
-fn tier1_profile_str_arb(b: usize) -> String {
+fn tier1_profile_str_arb(b: usize, d_unit: usize) -> String {
     format!(
         "rboard:{b}x{CELLS},rterr:{b}x{CELLS},rscal:{b}x{N_GLOBAL_SCALARS},\
-         rreinf:{b}x{MAX_ROSTER_SLOTS}x2,rtbl:{b}x{MAX_ROSTER_SLOTS}x{D_UNIT},\
+         rreinf:{b}x{MAX_ROSTER_SLOTS}x2,rtbl:{b}x{MAX_ROSTER_SLOTS}x{d_unit},\
          rt0_ctx:{b}x{T0_CTX_DIM}"
     )
 }
@@ -161,10 +178,10 @@ fn tier2_profile_str(
     format!("{h},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{n_scalars},kid:{t}")
 }
 
-fn tier2_profile_str_arb(b: usize, t: usize, u: usize, c: usize) -> String {
+fn tier2_profile_str_arb(b: usize, t: usize, u: usize, c: usize, d_unit: usize) -> String {
     format!(
         "hs:{u}x{c}x{MAPN}x{MAPN},hidx:{b},\
-         uboard:{u}x{CELLS},uterr:{u}x{CELLS},utbl:{u}x{MAX_ROSTER_SLOTS}x{D_UNIT},\
+         uboard:{u}x{CELLS},uterr:{u}x{CELLS},utbl:{u}x{MAX_ROSTER_SLOTS}x{d_unit},\
          ut0_ctx:{u}x{T0_CTX_DIM},ut0_slot:{u}x{MAX_ROSTER_SLOTS}x{T0_SLOT_DIM},\
          nfinal:{b}x{CELLS},nflags:{b}x{CELLS},nreinf:{b}x{MAX_ROSTER_SLOTS}x2,\
          nscal:{b}x{N_GLOBAL_SCALARS},kid:{t}"
@@ -398,9 +415,44 @@ struct T0Folded {
 struct T0Out {
     ctx: [f32; T0_CTX_DIM],
     slot: [[f32; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
-    /// Flattened `roster_tbl_of(roster)` (`[MAX_ROSTER_SLOTS * D_UNIT]`), computed once per roster.
-    rtbl_flat: [f32; MAX_ROSTER_SLOTS * D_UNIT],
+    /// Flattened `roster_tbl_of(roster)` sliced to `model_d_unit` (`[MAX_ROSTER_SLOTS * d_unit]`).
+    rtbl_flat: Box<[f32]>,
     folded: Option<T0Folded>,
+}
+
+/// Pack `roster_static_of` (`[[f32; ROSTER_STATIC_DIM]; 24]`) into `MAX_ROSTER_SLOTS * (d_unit + 2)`
+/// floats for `t0.onnx`.
+///
+/// For legacy `d_unit == 13`, extracts `[row[0..13], row[15], row[16]]` (preserving `can_buy_me/opp`
+/// at `D_UNIT..D_UNIT+2`, NOT prefix `row[0..15]`). For `d_unit == 15`, copies the full `row[0..17]`.
+fn pack_roster_static_for_d_unit(
+    src: &[[f32; ROSTER_STATIC_DIM]; MAX_ROSTER_SLOTS],
+    d_unit: usize,
+    dst: &mut [f32],
+) {
+    let width = d_unit + 2;
+    debug_assert!(d_unit == D_UNIT_LEGACY || d_unit == D_UNIT);
+    debug_assert_eq!(dst.len(), MAX_ROSTER_SLOTS * width);
+    for (s, row) in src.iter().enumerate() {
+        let off = s * width;
+        dst[off..off + d_unit].copy_from_slice(&row[..d_unit]);
+        dst[off + d_unit] = row[D_UNIT];
+        dst[off + d_unit + 1] = row[D_UNIT + 1];
+    }
+}
+
+/// Pack `roster_tbl_of` (`[[f32; D_UNIT]; 24]`) into `MAX_ROSTER_SLOTS * d_unit` floats
+/// (`&row[..d_unit]` per slot).
+fn pack_rtbl_for_d_unit(
+    src: &[[f32; D_UNIT]; MAX_ROSTER_SLOTS],
+    d_unit: usize,
+) -> Box<[f32]> {
+    debug_assert!(d_unit == D_UNIT_LEGACY || d_unit == D_UNIT);
+    let mut out = vec![0.0f32; MAX_ROSTER_SLOTS * d_unit];
+    for (s, row) in src.iter().enumerate() {
+        out[s * d_unit..(s + 1) * d_unit].copy_from_slice(&row[..d_unit]);
+    }
+    out.into_boxed_slice()
 }
 
 /// Monotonic per-`T0Cache` ID so worker-local [`T0_TLS_CACHE`] entries are ABA-proof
@@ -498,11 +550,16 @@ struct T0Cache {
     cap: usize,
     arb_folded: bool,
     c_hs: usize,
+    d_unit: usize,
 }
 
 impl T0Cache {
-    fn load(path: &Path, arb_folded: bool, c_hs: usize) -> Result<Self> {
+    fn load(path: &Path, arb_folded: bool, c_hs: usize, d_unit: usize) -> Result<Self> {
         ensure!(path.is_file(), "missing T0 ONNX model: {}", path.display());
+        ensure!(
+            d_unit == D_UNIT_LEGACY || d_unit == D_UNIT,
+            "unsupported T0 d_unit {d_unit} (supported: {D_UNIT_LEGACY} or {D_UNIT})"
+        );
         let session = Session::builder()
             .map_err(|err| anyhow!("{err}"))?
             .with_intra_threads(1)
@@ -511,6 +568,35 @@ impl T0Cache {
             .map_err(|err| anyhow!("{err}"))?
             .commit_from_file(path)
             .map_err(|err| anyhow!("{err}"))?;
+        let rs_in = session
+            .inputs()
+            .iter()
+            .find(|i| i.name() == "roster_static")
+            .ok_or_else(|| anyhow!("t0.onnx missing required input 'roster_static'"))?;
+        match rs_in.dtype() {
+            ValueType::Tensor { shape, .. } if shape.len() == 3 => {
+                if shape[1] > 0 {
+                    ensure!(
+                        shape[1] as usize == MAX_ROSTER_SLOTS,
+                        "t0.onnx roster_static slots dim {} != {MAX_ROSTER_SLOTS}",
+                        shape[1]
+                    );
+                }
+                if shape[2] > 0 {
+                    ensure!(
+                        shape[2] as usize == d_unit + 2,
+                        "t0.onnx roster_static feature dim {} != expected d_unit+2 ({}) for d_unit={d_unit}",
+                        shape[2],
+                        d_unit + 2
+                    );
+                }
+            }
+            other => {
+                return Err(anyhow!(
+                    "t0.onnx roster_static has unexpected dtype/shape: {other:?}"
+                ));
+            }
+        }
         let final48_out = session.outputs().iter().find(|o| o.name() == "r_final48");
         let (eff_folded, eff_c_hs) = if let Some(outlet) = final48_out {
             for req in ["r_reinf48", "r_tbl16", "r_slot_fc", "r_stat_b"] {
@@ -556,6 +642,7 @@ impl T0Cache {
             cap: T0_CACHE_CAP,
             arb_folded: eff_folded,
             c_hs: eff_c_hs,
+            d_unit,
         })
     }
 
@@ -590,27 +677,19 @@ impl T0Cache {
             }
         }
         let rtbl = roster_tbl_of(roster);
-        let mut rtbl_flat = [0.0f32; MAX_ROSTER_SLOTS * D_UNIT];
-        for (s, row) in rtbl.iter().enumerate() {
-            rtbl_flat[s * D_UNIT..(s + 1) * D_UNIT].copy_from_slice(row);
-        }
+        let rtbl_flat = pack_rtbl_for_d_unit(&rtbl, self.d_unit);
         let rs0 = roster_static_of(roster, avail_me, avail_opp);
         let rs1 = roster_static_of(roster, avail_opp, avail_me);
-        let mut flat = [0.0f32; 2 * MAX_ROSTER_SLOTS * ROSTER_STATIC_DIM];
-        let row_stride = MAX_ROSTER_SLOTS * ROSTER_STATIC_DIM;
-        for (s, row) in rs0.iter().enumerate() {
-            let off = s * ROSTER_STATIC_DIM;
-            flat[off..off + ROSTER_STATIC_DIM].copy_from_slice(row);
-        }
-        for (s, row) in rs1.iter().enumerate() {
-            let off = row_stride + s * ROSTER_STATIC_DIM;
-            flat[off..off + ROSTER_STATIC_DIM].copy_from_slice(row);
-        }
+        let rs_width = self.d_unit + 2;
+        let row_stride = MAX_ROSTER_SLOTS * rs_width;
+        let mut flat = vec![0.0f32; 2 * row_stride];
+        pack_roster_static_for_d_unit(&rs0, self.d_unit, &mut flat[..row_stride]);
+        pack_roster_static_for_d_unit(&rs1, self.d_unit, &mut flat[row_stride..]);
         let e = |err: OrtError| anyhow!("{err}");
         let (out0, out1) = {
             let mut sess = self.session.lock().unwrap_or_else(|p| p.into_inner());
             let inp = TensorRef::from_array_view((
-                [2i64, MAX_ROSTER_SLOTS as i64, ROSTER_STATIC_DIM as i64],
+                [2i64, MAX_ROSTER_SLOTS as i64, rs_width as i64],
                 flat.as_slice(),
             ))
             .map_err(e)?;
@@ -705,7 +784,7 @@ impl T0Cache {
                 Arc::new(T0Out {
                     ctx,
                     slot,
-                    rtbl_flat,
+                    rtbl_flat: rtbl_flat.clone(),
                     folded,
                 })
             };
@@ -1577,6 +1656,8 @@ pub struct OrtLatticeEval {
     /// `lattice.json` / `meta.json` `arb_folded` (default `false`): `V3b` pre-folded
     /// `T0 -> T1 -> T2` export with `c_hs` trunk channels and UltraSparse kid heads.
     arb_folded: bool,
+    /// `lattice.json` / `meta.json` `d_unit` (`13` legacy `arb24`, `15` Track B keywords).
+    d_unit: usize,
     /// Per-instance CPU ORT `t0.onnx` session and cache (populated iff `arb_roster`).
     t0_cache: Option<Arc<T0Cache>>,
     /// `lattice.json` / `meta.json` `sparse_planes` (default `25` for Step-1
@@ -1756,8 +1837,14 @@ fn widen_u8_to_f32(src: &[u8], dst: &mut Vec<f32>) {
 }
 
 #[inline]
-fn flatten_t1_t0(t0s: &[Arc<T0Out>], rtbl_dst: &mut Vec<f32>, ctx_dst: &mut Vec<f32>) {
-    let need_tbl = t0s.len() * MAX_ROSTER_SLOTS * D_UNIT;
+fn flatten_t1_t0(
+    t0s: &[Arc<T0Out>],
+    d_unit: usize,
+    rtbl_dst: &mut Vec<f32>,
+    ctx_dst: &mut Vec<f32>,
+) {
+    let stride = MAX_ROSTER_SLOTS * d_unit;
+    let need_tbl = t0s.len() * stride;
     let need_ctx = t0s.len() * T0_CTX_DIM;
     rtbl_dst.clear();
     if rtbl_dst.capacity() < need_tbl {
@@ -1768,6 +1855,7 @@ fn flatten_t1_t0(t0s: &[Arc<T0Out>], rtbl_dst: &mut Vec<f32>, ctx_dst: &mut Vec<
         ctx_dst.reserve(need_ctx - ctx_dst.len());
     }
     for t0 in t0s {
+        debug_assert_eq!(t0.rtbl_flat.len(), stride);
         rtbl_dst.extend_from_slice(&t0.rtbl_flat);
         ctx_dst.extend_from_slice(&t0.ctx);
     }
@@ -1785,6 +1873,7 @@ struct PlainSessionCfg {
     gather: bool,
     arb_roster: bool,
     arb_folded: bool,
+    d_unit: usize,
     sparse_planes: usize,
     n_scalars: usize,
     lv_slots: usize,
@@ -1792,7 +1881,47 @@ struct PlainSessionCfg {
     build_mu: Arc<Mutex<()>>,
 }
 
-fn ensure_tier2_folded_matches(sess: &Session, arb_roster: bool, arb_folded: bool) -> Result<()> {
+fn ensure_tier1_d_unit_matches(sess: &Session, arb_roster: bool, d_unit: usize) -> Result<()> {
+    if !arb_roster {
+        return Ok(());
+    }
+    let rtbl_in = sess
+        .inputs()
+        .iter()
+        .find(|i| i.name() == "rtbl")
+        .ok_or_else(|| anyhow!("tier1.onnx missing required arb_roster input 'rtbl'"))?;
+    match rtbl_in.dtype() {
+        ValueType::Tensor { shape, .. } if shape.len() == 3 => {
+            if shape[1] > 0 {
+                ensure!(
+                    shape[1] as usize == MAX_ROSTER_SLOTS,
+                    "tier1.onnx rtbl slots dim {} != {MAX_ROSTER_SLOTS}",
+                    shape[1]
+                );
+            }
+            if shape[2] > 0 {
+                ensure!(
+                    shape[2] as usize == d_unit,
+                    "tier1.onnx rtbl feature dim {} != model d_unit {d_unit}",
+                    shape[2]
+                );
+            }
+        }
+        other => {
+            return Err(anyhow!(
+                "tier1.onnx rtbl has unexpected dtype/shape: {other:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_tier2_folded_matches(
+    sess: &Session,
+    arb_roster: bool,
+    arb_folded: bool,
+    d_unit: usize,
+) -> Result<()> {
     if !arb_roster {
         return Ok(());
     }
@@ -1801,6 +1930,29 @@ fn ensure_tier2_folded_matches(sess: &Session, arb_roster: bool, arb_folded: boo
         has_yh_base == arb_folded,
         "tier2.onnx input mismatch: has yh_base={has_yh_base} but arb_folded={arb_folded}"
     );
+    if arb_folded {
+        if let Some(utbl16_in) = sess.inputs().iter().find(|i| i.name() == "utbl16") {
+            if let ValueType::Tensor { shape, .. } = utbl16_in.dtype() {
+                if shape.len() == 3 && shape[2] > 0 {
+                    ensure!(
+                        shape[2] as usize == D_UNIT_PAD,
+                        "tier2.onnx utbl16 feature dim {} != D_UNIT_PAD ({D_UNIT_PAD})",
+                        shape[2]
+                    );
+                }
+            }
+        }
+    } else if let Some(utbl_in) = sess.inputs().iter().find(|i| i.name() == "utbl") {
+        if let ValueType::Tensor { shape, .. } = utbl_in.dtype() {
+            if shape.len() == 3 && shape[2] > 0 {
+                ensure!(
+                    shape[2] as usize == d_unit,
+                    "tier2.onnx utbl feature dim {} != model d_unit {d_unit}",
+                    shape[2]
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1831,6 +1983,7 @@ fn build_plain_session(
             cfg.arb_roster,
             cfg.arb_folded,
             cfg.c,
+            cfg.d_unit,
         ))
         .to_string_lossy()
         .into_owned();
@@ -1845,8 +1998,9 @@ fn build_plain_session(
 }
 
 fn build_plain_s1(cfg: &PlainSessionCfg) -> Result<Session> {
-    if cfg.arb_roster {
-        let p1 = tier1_profile_str_arb;
+    let sess = if cfg.arb_roster {
+        let d_unit = cfg.d_unit;
+        let p1 = |b: usize| tier1_profile_str_arb(b, d_unit);
         build_plain_session(
             cfg,
             "tier1.onnx",
@@ -1854,15 +2008,25 @@ fn build_plain_s1(cfg: &PlainSessionCfg) -> Result<Session> {
             p1(1),
             p1(128),
             p1(MAX_ROWS),
-        )
+        )?
     } else {
         let p1 = |b: usize| tier1_profile_str(b, cfg.n_scalars);
-        build_plain_session(cfg, "tier1.onnx", NET_SLOTS_V46, p1(1), p1(128), p1(MAX_ROWS))
-    }
+        build_plain_session(
+            cfg,
+            "tier1.onnx",
+            NET_SLOTS_V46,
+            p1(1),
+            p1(128),
+            p1(MAX_ROWS),
+        )?
+    };
+    ensure_tier1_d_unit_matches(&sess, cfg.arb_roster, cfg.d_unit)?;
+    Ok(sess)
 }
 
 fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
     let c = cfg.c;
+    let d_unit = cfg.d_unit;
     let sess = if cfg.arb_roster && cfg.arb_folded {
         let p2 = |b: usize, t: usize, u: usize| tier2_profile_str_arb_folded(b, t, u, c);
         build_plain_session(
@@ -1874,7 +2038,7 @@ fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
             p2(MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS),
         )?
     } else if cfg.arb_roster {
-        let p2 = |b: usize, t: usize, u: usize| tier2_profile_str_arb(b, t, u, c);
+        let p2 = |b: usize, t: usize, u: usize| tier2_profile_str_arb(b, t, u, c, d_unit);
         build_plain_session(
             cfg,
             "tier2.onnx",
@@ -1896,7 +2060,7 @@ fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
             p2(MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS),
         )?
     };
-    ensure_tier2_folded_matches(&sess, cfg.arb_roster, cfg.arb_folded)?;
+    ensure_tier2_folded_matches(&sess, cfg.arb_roster, cfg.arb_folded, cfg.d_unit)?;
     Ok(sess)
 }
 
@@ -2465,8 +2629,9 @@ fn prepare_t2_range_indices_arb(
 
 /// Materialize gathered unique-turn metadata (`uboard`, `uterr`, `utbl`, `ut0_ctx`,
 /// `ut0_slot`) for `scratch.uniq_pos` when running `arb24` without `HsCache`.
-fn materialize_t2_arb_meta(arb: &ArbBatch, scratch: &mut RunScratch) {
+fn materialize_t2_arb_meta(arb: &ArbBatch, d_unit: usize, scratch: &mut RunScratch) {
     let nh = scratch.uniq_pos.len();
+    let tbl_stride = MAX_ROSTER_SLOTS * d_unit;
     scratch.arb_uboard.clear();
     scratch.arb_uterr.clear();
     scratch.arb_utbl.clear();
@@ -2484,7 +2649,7 @@ fn materialize_t2_arb_meta(arb: &ArbBatch, scratch: &mut RunScratch) {
     };
     reserve_i(&mut scratch.arb_uboard, nh * CELLS);
     reserve_i(&mut scratch.arb_uterr, nh * CELLS);
-    reserve_f(&mut scratch.arb_utbl, nh * MAX_ROSTER_SLOTS * D_UNIT);
+    reserve_f(&mut scratch.arb_utbl, nh * tbl_stride);
     reserve_f(&mut scratch.arb_ut0_ctx, nh * T0_CTX_DIM);
     reserve_f(&mut scratch.arb_ut0_slot, nh * MAX_ROSTER_SLOTS * T0_SLOT_DIM);
     for &pos in &scratch.uniq_pos {
@@ -2495,6 +2660,7 @@ fn materialize_t2_arb_meta(arb: &ArbBatch, scratch: &mut RunScratch) {
             .expect("unfolded ArbTurnMeta required for non-folded arb24");
         scratch.arb_uboard.extend_from_slice(&u.rboard);
         scratch.arb_uterr.extend_from_slice(&u.rterr);
+        debug_assert_eq!(m.t0.rtbl_flat.len(), tbl_stride);
         scratch.arb_utbl.extend_from_slice(&m.t0.rtbl_flat);
         scratch.arb_ut0_ctx.extend_from_slice(&m.t0.ctx);
         for row in &m.t0.slot {
@@ -2544,6 +2710,7 @@ fn run_plain_s2_arb_range(
     s2: &mut Session,
     c: usize,
     arb_folded: bool,
+    d_unit: usize,
     b: &Batch,
     arb: &ArbBatch,
     r0: usize,
@@ -2559,7 +2726,7 @@ fn run_plain_s2_arb_range(
     if arb_folded {
         materialize_t2_arb_folded_meta(arb, c, scratch)?;
     } else {
-        materialize_t2_arb_meta(arb, scratch);
+        materialize_t2_arb_meta(arb, d_unit, scratch);
     }
     let n = cn as i64;
     let u = nh as i64;
@@ -2660,7 +2827,7 @@ fn run_plain_s2_arb_range(
             TensorRef::from_array_view(([u, CELLS as i64], scratch.arb_uterr.as_slice()))
                 .map_err(e)?;
         let utbl = TensorRef::from_array_view((
-            [u, MAX_ROSTER_SLOTS as i64, D_UNIT as i64],
+            [u, MAX_ROSTER_SLOTS as i64, d_unit as i64],
             scratch.arb_utbl.as_slice(),
         ))
         .map_err(e)?;
@@ -2712,6 +2879,7 @@ fn run_plain_s2_arb_split_row(
     s2: &mut Session,
     c: usize,
     arb_folded: bool,
+    d_unit: usize,
     b: &Batch,
     arb: &ArbBatch,
     r: usize,
@@ -2728,7 +2896,7 @@ fn run_plain_s2_arb_split_row(
     if arb_folded {
         materialize_t2_arb_folded_meta(arb, c, scratch)?;
     } else {
-        materialize_t2_arb_meta(arb, scratch);
+        materialize_t2_arb_meta(arb, d_unit, scratch);
     }
     let mut off = k0;
     let mut wrote_row = false;
@@ -2856,7 +3024,7 @@ fn run_plain_s2_arb_split_row(
                 TensorRef::from_array_view(([1i64, CELLS as i64], scratch.arb_uterr.as_slice()))
                     .map_err(e)?;
             let utbl = TensorRef::from_array_view((
-                [1i64, MAX_ROSTER_SLOTS as i64, D_UNIT as i64],
+                [1i64, MAX_ROSTER_SLOTS as i64, d_unit as i64],
                 scratch.arb_utbl.as_slice(),
             ))
             .map_err(e)?;
@@ -2915,12 +3083,14 @@ fn run_plain_s2_arb_split_row(
 /// `gather`: `tier2.onnx` takes the call's distinct trunk images (`hs`) and
 /// each row's index into them (`hidx`) rather than an image per row (`h`;
 /// nets exported before 2026-10-05).
+#[allow(clippy::too_many_arguments)]
 fn run_batch(
     plain: &mut PlainSessions,
     mut g: Option<&mut Graphs>,
     c: usize,
     gather: bool,
     arb_folded: bool,
+    d_unit: usize,
     b: &Batch,
     scratch: &mut RunScratch,
 ) -> Result<()> {
@@ -2968,6 +3138,7 @@ fn run_batch(
                     );
                     flatten_t1_t0(
                         &arb.t1_t0[off..end],
+                        d_unit,
                         &mut scratch.widen_f32_b,
                         &mut scratch.widen_f32_c,
                     );
@@ -2992,7 +3163,7 @@ fn run_batch(
                     ))
                     .map_err(e)?;
                     let rtbl = TensorRef::from_array_view((
-                        [n1, MAX_ROSTER_SLOTS as i64, D_UNIT as i64],
+                        [n1, MAX_ROSTER_SLOTS as i64, d_unit as i64],
                         scratch.widen_f32_b.as_slice(),
                     ))
                     .map_err(e)?;
@@ -3124,7 +3295,7 @@ fn run_batch(
                 if arb_folded {
                     materialize_t2_arb_folded_meta(arb, c, scratch)?;
                 } else {
-                    materialize_t2_arb_meta(arb, scratch);
+                    materialize_t2_arb_meta(arb, d_unit, scratch);
                 }
                 usize::from(
                     g.as_mut()
@@ -3151,7 +3322,9 @@ fn run_batch(
                 let s2 = plain.s2()?;
                 if let Some(chunks) = plan_t2_chunks(b, MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS) {
                     for (r0, r1, k0, k1) in chunks {
-                        run_plain_s2_arb_range(s2, c, arb_folded, b, arb, r0, r1, k0, k1, scratch)?;
+                        run_plain_s2_arb_range(
+                            s2, c, arb_folded, d_unit, b, arb, r0, r1, k0, k1, scratch,
+                        )?;
                     }
                 } else {
                     // Graceful split when any single row exceeds `MAX_TOTAL_KIDS`.
@@ -3159,7 +3332,7 @@ fn run_batch(
                     for r in 0..n2 {
                         let k1 = k0 + b.kids_len[r] as usize;
                         run_plain_s2_arb_split_row(
-                            s2, c, arb_folded, b, arb, r, k0, k1, scratch,
+                            s2, c, arb_folded, d_unit, b, arb, r, k0, k1, scratch,
                         )?;
                         k0 = k1;
                     }
@@ -3876,6 +4049,7 @@ fn t1_slab_layout(
     c: usize,
     n_scalars: usize,
     arb_roster: bool,
+    d_unit: usize,
 ) -> (GraphSlabOffs, usize, usize) {
     let mut in_plan = SlabPlan::default();
     let mut out_plan = SlabPlan::default();
@@ -3885,7 +4059,7 @@ fn t1_slab_layout(
         offs.rterr = in_plan.reserve::<i32>(b * CELLS);
         offs.rscal = in_plan.reserve::<f32>(b * N_GLOBAL_SCALARS);
         offs.rreinf = in_plan.reserve::<f32>(b * MAX_ROSTER_SLOTS * 2);
-        offs.rtbl = in_plan.reserve::<f32>(b * MAX_ROSTER_SLOTS * D_UNIT);
+        offs.rtbl = in_plan.reserve::<f32>(b * MAX_ROSTER_SLOTS * d_unit);
         offs.rt0_ctx = in_plan.reserve::<f32>(b * T0_CTX_DIM);
     } else {
         offs.ridx = in_plan.reserve::<i32>(b * MAX_ACTIVE);
@@ -4166,25 +4340,27 @@ unsafe fn pack_slab_u8_to_f32_tail(
 /// Pack `t0s[..].rtbl_flat` directly into `base + byte_off` and zero-fill trailing rows up to `cap_rows`.
 ///
 /// # Safety
-/// `base` must point to at least `byte_off + cap_rows * MAX_ROSTER_SLOTS * D_UNIT * size_of::<f32>()`
+/// `base` must point to at least `byte_off + cap_rows * MAX_ROSTER_SLOTS * d_unit * size_of::<f32>()`
 /// writable bytes aligned for `f32`.
 unsafe fn pack_slab_t1_rtbl_tail(
     base: *mut u8,
     byte_off: usize,
     t0s: &[Arc<T0Out>],
     cap_rows: usize,
+    d_unit: usize,
 ) {
-    const STRIDE: usize = MAX_ROSTER_SLOTS * D_UNIT;
+    let stride = MAX_ROSTER_SLOTS * d_unit;
     debug_assert!(t0s.len() <= cap_rows);
     let dst = base.add(byte_off) as *mut f32;
     debug_assert_eq!((dst as usize) % align_of::<f32>(), 0);
     for (i, t0) in t0s.iter().enumerate() {
-        copy_nonoverlapping(t0.rtbl_flat.as_ptr(), dst.add(i * STRIDE), STRIDE);
+        debug_assert_eq!(t0.rtbl_flat.len(), stride);
+        copy_nonoverlapping(t0.rtbl_flat.as_ptr(), dst.add(i * stride), stride);
     }
-    let tail = (cap_rows - t0s.len()) * STRIDE;
+    let tail = (cap_rows - t0s.len()) * stride;
     if tail > 0 {
         write_bytes(
-            dst.add(t0s.len() * STRIDE) as *mut u8,
+            dst.add(t0s.len() * stride) as *mut u8,
             0,
             tail * size_of::<f32>(),
         );
@@ -4739,6 +4915,7 @@ struct Graphs {
     n_scalars: usize,
     pad: i32,
     arb_folded: bool,
+    d_unit: usize,
     /// Shared `hs` device tensor bound by all `g2` buckets across runners when
     /// `hs_cache` is enabled (kept alive after `g2` and before `_alloc` in drop order).
     _shared_hs: Option<Arc<SharedHsBuf>>,
@@ -5212,6 +5389,7 @@ impl Graphs {
             NET_SLOTS_V46,
             false,
             false,
+            D_UNIT_LEGACY,
             false,
             1,
             false,
@@ -5237,6 +5415,7 @@ impl Graphs {
         lv_slots: usize,
         arb_roster: bool,
         arb_folded: bool,
+        d_unit: usize,
         static_trt: bool,
         n_runners: usize,
         caches_warm: bool,
@@ -5266,7 +5445,7 @@ impl Graphs {
         };
         let p1 = |b: usize| {
             if arb_roster {
-                tier1_profile_str_arb(b)
+                tier1_profile_str_arb(b, d_unit)
             } else {
                 tier1_profile_str(b, n_scalars)
             }
@@ -5275,7 +5454,7 @@ impl Graphs {
             if arb_roster && arb_folded {
                 tier2_profile_str_arb_folded(b, t, u, c)
             } else if arb_roster {
-                tier2_profile_str_arb(b, t, u, c)
+                tier2_profile_str_arb(b, t, u, c, d_unit)
             } else {
                 tier2_profile_str(b, t, u, c, true, n_scalars)
             }
@@ -5303,6 +5482,7 @@ impl Graphs {
                 arb_roster,
                 arb_folded,
                 c,
+                d_unit,
             ))
         };
         let t2_cache_path = |b: usize| -> PathBuf {
@@ -5325,15 +5505,16 @@ impl Graphs {
                 arb_roster,
                 arb_folded,
                 c,
+                d_unit,
             ))
         };
         let mk1_idx = |idx: usize| -> Result<Session> {
             let b = b1[idx];
             let p = dir.join("tier1.onnx");
             let cache = t1_cache_path(b).to_string_lossy().into_owned();
-            if static_trt {
+            let sess = if static_trt {
                 let s = p1(b);
-                build_trt_profile_stream_with_int8(&p, fp16, t1_int8, &cache, &s, &s, &s, true, st)
+                build_trt_profile_stream_with_int8(&p, fp16, t1_int8, &cache, &s, &s, &s, true, st)?
             } else {
                 build_trt_profile_stream_with_int8(
                     &p,
@@ -5345,8 +5526,10 @@ impl Graphs {
                     &p1(m1),
                     true,
                     st,
-                )
-            }
+                )?
+            };
+            ensure_tier1_d_unit_matches(&sess, arb_roster, d_unit)?;
+            Ok(sess)
         };
         let mk2_idx = |idx: usize| -> Result<Session> {
             let b = b2[idx];
@@ -5374,7 +5557,7 @@ impl Graphs {
                     st,
                 )?
             };
-            ensure_tier2_folded_matches(&sess, arb_roster, arb_folded)?;
+            ensure_tier2_folded_matches(&sess, arb_roster, arb_folded, d_unit)?;
             Ok(sess)
         };
         let static_cold = static_trt
@@ -5521,7 +5704,7 @@ impl Graphs {
                 let mut uboard = Tensor::<i32>::new(&sh_alloc, [hs_slots, CELLS]).map_err(e)?;
                 let mut uterr = Tensor::<i32>::new(&sh_alloc, [hs_slots, CELLS]).map_err(e)?;
                 let mut utbl =
-                    Tensor::<f32>::new(&sh_alloc, [hs_slots, MAX_ROSTER_SLOTS, D_UNIT])
+                    Tensor::<f32>::new(&sh_alloc, [hs_slots, MAX_ROSTER_SLOTS, d_unit])
                         .map_err(e)?;
                 let mut ut0_ctx =
                     Tensor::<f32>::new(&sh_alloc, [hs_slots, T0_CTX_DIM]).map_err(e)?;
@@ -5534,7 +5717,7 @@ impl Graphs {
                 let ut0_ctx_ptr = ut0_ctx.data_ptr_mut() as usize;
                 let ut0_slot_ptr = ut0_slot.data_ptr_mut() as usize;
                 let z_i32 = vec![0i32; chunk_slots * CELLS];
-                let z_tbl = vec![0.0f32; chunk_slots * MAX_ROSTER_SLOTS * D_UNIT];
+                let z_tbl = vec![0.0f32; chunk_slots * MAX_ROSTER_SLOTS * d_unit];
                 let z_ctx = vec![0.0f32; chunk_slots * T0_CTX_DIM];
                 let z_slot = vec![0.0f32; chunk_slots * MAX_ROSTER_SLOTS * T0_SLOT_DIM];
                 let mut off = 0usize;
@@ -5549,8 +5732,8 @@ impl Graphs {
                         &z_i32[..take * CELLS],
                     )?;
                     cuda.h2d(
-                        utbl_ptr + off * MAX_ROSTER_SLOTS * D_UNIT * size_of::<f32>(),
-                        &z_tbl[..take * MAX_ROSTER_SLOTS * D_UNIT],
+                        utbl_ptr + off * MAX_ROSTER_SLOTS * d_unit * size_of::<f32>(),
+                        &z_tbl[..take * MAX_ROSTER_SLOTS * d_unit],
                     )?;
                     cuda.h2d(
                         ut0_ctx_ptr + off * T0_CTX_DIM * size_of::<f32>(),
@@ -5595,7 +5778,8 @@ impl Graphs {
         let mut g1 = Vec::new();
         for &b in &b1 {
             let sess = s1_iter.next().expect("tier-1 bucket session");
-            let (offs, in_bytes, out_bytes) = t1_slab_layout(b, c, n_scalars, arb_roster);
+            let (offs, in_bytes, out_bytes) =
+                t1_slab_layout(b, c, n_scalars, arb_roster, d_unit);
             let in_slab_alloc = DeviceSlab::new(&alloc, in_bytes)?;
             let out_slab_alloc = DeviceSlab::new(&alloc, out_bytes)?;
             let in_slab = in_slab_alloc.desc();
@@ -5638,7 +5822,7 @@ impl Graphs {
                         "rtbl",
                         in_slab,
                         offs.rtbl,
-                        &[b, MAX_ROSTER_SLOTS, D_UNIT],
+                        &[b, MAX_ROSTER_SLOTS, d_unit],
                     )?;
                     dev.rt0_ctx = bind_slab_input::<f32>(
                         &mut bind,
@@ -5817,7 +6001,7 @@ impl Graphs {
                     let mut uboard = Tensor::<i32>::new(&alloc, [b, CELLS]).map_err(e)?;
                     let mut uterr = Tensor::<i32>::new(&alloc, [b, CELLS]).map_err(e)?;
                     let mut utbl =
-                        Tensor::<f32>::new(&alloc, [b, MAX_ROSTER_SLOTS, D_UNIT]).map_err(e)?;
+                        Tensor::<f32>::new(&alloc, [b, MAX_ROSTER_SLOTS, d_unit]).map_err(e)?;
                     let mut ut0_ctx = Tensor::<f32>::new(&alloc, [b, T0_CTX_DIM]).map_err(e)?;
                     let mut ut0_slot =
                         Tensor::<f32>::new(&alloc, [b, MAX_ROSTER_SLOTS, T0_SLOT_DIM])
@@ -5829,7 +6013,7 @@ impl Graphs {
                     dev.ut0_slot = ut0_slot.data_ptr_mut() as usize;
                     cuda.h2d(dev.uboard, &vec![0i32; b * CELLS])?;
                     cuda.h2d(dev.uterr, &vec![0i32; b * CELLS])?;
-                    cuda.h2d(dev.utbl, &vec![0f32; b * MAX_ROSTER_SLOTS * D_UNIT])?;
+                    cuda.h2d(dev.utbl, &vec![0f32; b * MAX_ROSTER_SLOTS * d_unit])?;
                     cuda.h2d(dev.ut0_ctx, &vec![0f32; b * T0_CTX_DIM])?;
                     cuda.h2d(dev.ut0_slot, &vec![0f32; b * MAX_ROSTER_SLOTS * T0_SLOT_DIM])?;
                     bind.bind_input("uboard", &uboard).map_err(e)?;
@@ -5988,6 +6172,7 @@ impl Graphs {
                 n_scalars,
                 pad,
                 arb_folded,
+                d_unit,
                 _shared_hs: shared_hs,
                 _alloc: alloc,
             },
@@ -6628,7 +6813,7 @@ impl Graphs {
                     pack_slab_u8_to_i32_tail(base, g.offs.rterr, rterr_s, b * CELLS);
                     pack_slab_zero_tail(base, g.offs.rscal, rscal_s, b * N_GLOBAL_SCALARS);
                     pack_slab_u8_to_f32_tail(base, g.offs.rreinf, rreinf_s, b * MAX_ROSTER_SLOTS * 2);
-                    pack_slab_t1_rtbl_tail(base, g.offs.rtbl, t0_s, b);
+                    pack_slab_t1_rtbl_tail(base, g.offs.rtbl, t0_s, b, self.d_unit);
                     pack_slab_t1_ctx_tail(base, g.offs.rt0_ctx, t0_s, b);
                 }
                 self.cuda
@@ -6637,7 +6822,12 @@ impl Graphs {
                 widen_u8_to_i32(rboard_s, &mut scratch.widen_i32_a);
                 widen_u8_to_i32(rterr_s, &mut scratch.widen_i32_b);
                 widen_u8_to_f32(rreinf_s, &mut scratch.widen_f32_a);
-                flatten_t1_t0(t0_s, &mut scratch.widen_f32_b, &mut scratch.widen_f32_c);
+                flatten_t1_t0(
+                    t0_s,
+                    self.d_unit,
+                    &mut scratch.widen_f32_b,
+                    &mut scratch.widen_f32_c,
+                );
                 self.cuda.h2d(g.dev.rboard, &scratch.widen_i32_a)?;
                 self.cuda.h2d(g.dev.rterr, &scratch.widen_i32_b)?;
                 self.cuda.h2d(g.dev.rscal, rscal_s)?;
@@ -6673,18 +6863,21 @@ impl Graphs {
 
     /// Upload `arb24` miss turn tensors (`uboard`, `uterr`, `utbl`, `ut0_ctx`, `ut0_slot`)
     /// into [`SharedHsBuf`] alongside `hs` ONLY for `HsCache` miss slots.
+    #[allow(clippy::too_many_arguments)]
     fn upload_hs_misses_arb(
         cu: &Cuda,
         ups: &[(u32, u32)],
         dev: &GraphDev,
         hw: usize,
+        d_unit: usize,
         b: &Batch,
         arb: &ArbBatch,
         t1_h: &[Trunk],
     ) -> Result<()> {
         Self::upload_hs_misses(cu, ups, dev.hs, hw, b, t1_h)?;
         let cell_bytes = CELLS * size_of::<i32>();
-        let tbl_bytes = MAX_ROSTER_SLOTS * D_UNIT * size_of::<f32>();
+        let tbl_stride = MAX_ROSTER_SLOTS * d_unit;
+        let tbl_bytes = tbl_stride * size_of::<f32>();
         let ctx_bytes = T0_CTX_DIM * size_of::<f32>();
         let slot_bytes = MAX_ROSTER_SLOTS * T0_SLOT_DIM * size_of::<f32>();
         let mut slot_flat = [0.0f32; MAX_ROSTER_SLOTS * T0_SLOT_DIM];
@@ -6695,6 +6888,7 @@ impl Graphs {
                 .unfolded
                 .as_ref()
                 .ok_or_else(|| anyhow!("missing unfolded ArbTurnMeta in non-folded arb24 mode"))?;
+            debug_assert_eq!(m.t0.rtbl_flat.len(), tbl_stride);
             cu.h2d(dev.uboard + s * cell_bytes, &u.rboard)?;
             cu.h2d(dev.uterr + s * cell_bytes, &u.rterr)?;
             cu.h2d(dev.utbl + s * tbl_bytes, &m.t0.rtbl_flat)?;
@@ -6915,6 +7109,7 @@ impl Graphs {
         let c_hs = self.c;
         let hw = c_hs * CELLS;
         let folded = self.arb_folded;
+        let d_unit = self.d_unit;
         let ta = Instant::now();
         let (hits, n_up) = {
             let mut hc = hc_arc.lock().unwrap_or_else(|p| p.into_inner());
@@ -6956,6 +7151,7 @@ impl Graphs {
                         &hb.uploads,
                         &g.dev,
                         hw,
+                        d_unit,
                         b,
                         arb,
                         &scratch.out_h,
@@ -7177,7 +7373,7 @@ impl Graphs {
                 if self.arb_folded {
                     materialize_t2_arb_folded_meta(arb, self.c, scratch)?;
                 } else {
-                    materialize_t2_arb_meta(arb, scratch);
+                    materialize_t2_arb_meta(arb, self.d_unit, scratch);
                 }
                 let ok = self.tier2_arb(b, arb, r0, r1, k0, k1, false, scratch)?;
                 debug_assert!(ok, "arb chunk must fit max g2 bucket");
@@ -7196,7 +7392,7 @@ impl Graphs {
             if self.arb_folded {
                 materialize_t2_arb_folded_meta(arb, self.c, scratch)?;
             } else {
-                materialize_t2_arb_meta(arb, scratch);
+                materialize_t2_arb_meta(arb, self.d_unit, scratch);
             }
             let mut off = k0;
             let mut ran_row = false;
@@ -7640,6 +7836,7 @@ fn runner(
     c: usize,
     gather: bool,
     arb_folded: bool,
+    d_unit: usize,
     q: &Queue,
 ) {
     let mut jobs: Vec<Job> = Vec::new();
@@ -7674,6 +7871,7 @@ fn runner(
                 c,
                 gather,
                 arb_folded,
+                d_unit,
                 &j.batch,
                 &mut scratch,
             );
@@ -7710,6 +7908,7 @@ fn runner(
             c,
             gather,
             arb_folded,
+            d_unit,
             &all,
             &mut scratch,
         );
@@ -7752,6 +7951,7 @@ struct ModelMeta {
     lview_v2: bool,
     arb_roster: bool,
     arb_folded: bool,
+    d_unit: usize,
     t1_int8: bool,
     sparse_planes: usize,
     n_scalars: usize,
@@ -7805,6 +8005,16 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
     ensure!(
         c_hs > 0,
         "unsupported c_hs {c_hs} in {} (must be > 0)",
+        dir.display()
+    );
+    let d_unit = meta["d_unit"]
+        .as_u64()
+        .or_else(|| full_meta.as_ref().and_then(|m| m["d_unit"].as_u64()))
+        .map(|v| v as usize)
+        .unwrap_or(D_UNIT_LEGACY);
+    ensure!(
+        d_unit == D_UNIT_LEGACY || d_unit == D_UNIT,
+        "unsupported d_unit {d_unit} in {} (supported: {D_UNIT_LEGACY} or {D_UNIT})",
         dir.display()
     );
     let lview_v2 = arb_roster
@@ -7904,6 +8114,7 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         lview_v2,
         arb_roster,
         arb_folded,
+        d_unit,
         t1_int8,
         sparse_planes,
         n_scalars,
@@ -8598,6 +8809,7 @@ impl OrtLatticeEval {
             lview_v2,
             arb_roster,
             mut arb_folded,
+            d_unit,
             t1_int8,
             sparse_planes,
             n_scalars,
@@ -8605,7 +8817,7 @@ impl OrtLatticeEval {
             bootstrap_match_equity,
         } = parse_model_meta(dir)?;
         let t0_cache = if arb_roster {
-            let t0 = T0Cache::load(&dir.join("t0.onnx"), arb_folded, c_hs)?;
+            let t0 = T0Cache::load(&dir.join("t0.onnx"), arb_folded, c_hs, d_unit)?;
             arb_folded = t0.arb_folded();
             c_hs = t0.c_hs();
             Some(Arc::new(t0))
@@ -8623,6 +8835,7 @@ impl OrtLatticeEval {
             gather,
             arb_roster,
             arb_folded,
+            d_unit,
             sparse_planes,
             n_scalars,
             lv_slots,
@@ -8650,6 +8863,7 @@ impl OrtLatticeEval {
                     lv_slots,
                     arb_roster,
                     arb_folded,
+                    d_unit,
                     static_trt,
                     n_runners,
                     runner_idx > 0,
@@ -8665,7 +8879,9 @@ impl OrtLatticeEval {
                 (PlainSessions::eager(s1, s2), None)
             };
             let q = queue.clone();
-            hs.push(spawn(move || runner(plain, graphs, c, gather, arb_folded, &q)));
+            hs.push(spawn(move || {
+                runner(plain, graphs, c, gather, arb_folded, d_unit, &q)
+            }));
         }
         Ok(OrtLatticeEval {
             queue,
@@ -8676,6 +8892,7 @@ impl OrtLatticeEval {
             lview_v2,
             arb_roster,
             arb_folded,
+            d_unit,
             t0_cache,
             sparse_planes,
             n_scalars,
@@ -8683,6 +8900,11 @@ impl OrtLatticeEval {
             bootstrap_match_equity,
             cache: T2Cache::from_env(),
         })
+    }
+
+    /// Model `d_unit` feature width (`13` for legacy `arb24`, `15` for Track B keywords).
+    pub fn d_unit(&self) -> usize {
+        self.d_unit
     }
 
     /// Queue `(batch, out)` for a runner; its results arrive on the reply slot.
@@ -8928,7 +9150,9 @@ mod tests {
     use crate::map::generate_random_map;
     use crate::steps::Stage;
     use crate::turn::{move_dest_opt, MOVE_EXILE, N_OFFSETS, OFFSETS};
-    use crate::units::{UnitDef, UnitTable, CLASSIC_AVAIL, CLASSIC_UNIT_TABLE};
+    use crate::units::{
+        UnitDef, UnitTable, CAT_HORROR, CAT_SORCERER, CAT_WIGHT, CLASSIC_AVAIL, CLASSIC_UNIT_TABLE,
+    };
 
     fn run_batch_owned(
         plain: &mut PlainSessions,
@@ -8938,7 +9162,7 @@ mod tests {
         b: &Batch,
         scratch: &mut RunScratch,
     ) -> Result<Outs> {
-        run_batch(plain, g, c, gather, false, b, scratch)?;
+        run_batch(plain, g, c, gather, false, D_UNIT_LEGACY, b, scratch)?;
         let n1 = b.n1;
         let n2 = b.n2();
         let nk = b.kids_flat.len();
@@ -9035,7 +9259,17 @@ mod tests {
                     arb: None,
                 };
                 let t0 = Instant::now();
-                run_batch(&mut plain, None, c, gather, false, &b, &mut scratch).unwrap();
+                run_batch(
+                    &mut plain,
+                    None,
+                    c,
+                    gather,
+                    false,
+                    D_UNIT_LEGACY,
+                    &b,
+                    &mut scratch,
+                )
+                .unwrap();
                 if round >= 2 {
                     t.push(t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -9059,7 +9293,17 @@ mod tests {
             for round in 0..32 {
                 let b = batch(n2, k);
                 let t0 = Instant::now();
-                run_batch(&mut plain, None, c, gather, false, &b, &mut scratch).unwrap();
+                run_batch(
+                    &mut plain,
+                    None,
+                    c,
+                    gather,
+                    false,
+                    D_UNIT_LEGACY,
+                    &b,
+                    &mut scratch,
+                )
+                .unwrap();
                 if round >= 2 {
                     t.push(t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -9159,7 +9403,17 @@ mod tests {
             for (i, &(n1, n2, k)) in shapes.iter().enumerate() {
                 let b = batch(n1, n2, k);
                 let t0 = Instant::now();
-                run_batch(&mut plain, None, c, gather, false, &b, &mut scratch).unwrap();
+                run_batch(
+                    &mut plain,
+                    None,
+                    c,
+                    gather,
+                    false,
+                    D_UNIT_LEGACY,
+                    &b,
+                    &mut scratch,
+                )
+                .unwrap();
                 if round >= 2 {
                     times[i].push(t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -10524,6 +10778,7 @@ mod tests {
             lview_v2: false,
             arb_roster: false,
             arb_folded: false,
+            d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: DEFAULT_SPARSE_PLANES,
             n_scalars: N_SCALARS_S16,
@@ -10543,6 +10798,7 @@ mod tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
@@ -11847,6 +12103,7 @@ mod tests {
             lv_slots: NET_SLOTS_V46,
             arb_roster: false,
             arb_folded: false,
+            d_unit: D_UNIT_LEGACY,
             build_mu: Arc::new(Mutex::new(())),
         };
         let mut plain = PlainSessions::lazy(cfg);
@@ -12793,6 +13050,7 @@ mod tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS_S16,
@@ -12809,6 +13067,7 @@ mod tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
@@ -12825,6 +13084,7 @@ mod tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
@@ -12989,10 +13249,7 @@ mod tests {
         let shared_tr: Trunk = Arc::from(vec![f16::ZERO; 4]);
         let make_meta = |r: RosterRef, av: [u32; 2], t: &ArbTurnInputs| -> Arc<ArbTurnMeta> {
             let rtbl = roster_tbl_of(r);
-            let mut rtbl_flat = [0.0f32; MAX_ROSTER_SLOTS * D_UNIT];
-            for (s, row) in rtbl.iter().enumerate() {
-                rtbl_flat[s * D_UNIT..(s + 1) * D_UNIT].copy_from_slice(row);
-            }
+            let rtbl_flat = pack_rtbl_for_d_unit(&rtbl, D_UNIT);
             Arc::new(ArbTurnMeta {
                 unfolded: Some(Box::new(ArbTurnUnfolded {
                     rboard: t.rboard.map(i32::from),
@@ -13031,6 +13288,7 @@ mod tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
@@ -13311,11 +13569,46 @@ mod tests {
         assert_eq!(parse_bucket_list("256, 64, 64, 128, 0", true), vec![64, 128, 256]);
 
         // TRT cache filename isolation and `.trt_cache` suffix for prune_trt_caches.
-        let c_v1 = trt_cache_name_with_folded("tier2_cg_u4096", 25, 18, 67, true, false, 128);
-        let c_f = trt_cache_name_with_folded("tier2_cg_u4096", 25, 18, 67, true, true, 48);
-        let c_st1 = trt_cache_name_with_folded("tier1_st_b256", 25, 18, 67, true, true, 48);
-        let c_st2 =
-            trt_cache_name_with_folded("tier2_st_u4096_b256_k64", 25, 18, 67, true, true, 48);
+        let c_v1 = trt_cache_name_with_folded(
+            "tier2_cg_u4096",
+            25,
+            18,
+            67,
+            true,
+            false,
+            128,
+            D_UNIT_LEGACY,
+        );
+        let c_f = trt_cache_name_with_folded(
+            "tier2_cg_u4096",
+            25,
+            18,
+            67,
+            true,
+            true,
+            48,
+            D_UNIT_LEGACY,
+        );
+        let c_st1 = trt_cache_name_with_folded(
+            "tier1_st_b256",
+            25,
+            18,
+            67,
+            true,
+            true,
+            48,
+            D_UNIT_LEGACY,
+        );
+        let c_st2 = trt_cache_name_with_folded(
+            "tier2_st_u4096_b256_k64",
+            25,
+            18,
+            67,
+            true,
+            true,
+            48,
+            D_UNIT_LEGACY,
+        );
         assert_eq!(c_v1, "tier2_cg_u4096_arb_s18_k67.trt_cache");
         assert_eq!(c_f, "tier2_cg_u4096_arbf48_s18_k67.trt_cache");
         assert_eq!(c_st1, "tier1_st_b256_arbf48_s18_k67.trt_cache");
@@ -13376,7 +13669,7 @@ mod tests {
                 t0: Arc::new(T0Out {
                     ctx: [0.0; T0_CTX_DIM],
                     slot: [[0.0; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
-                    rtbl_flat: [0.0; MAX_ROSTER_SLOTS * D_UNIT],
+                    rtbl_flat: vec![0.0; MAX_ROSTER_SLOTS * D_UNIT].into_boxed_slice(),
                     folded: Some(T0Folded {
                         final48: vec![f16::from_f32(tag); ARB_FINAL_LUT_ROWS * c_hs],
                         reinf48: vec![f16::from_f32(tag + 1.0); ARB_REINF_LUT_ROWS * c_hs],
@@ -13520,6 +13813,7 @@ mod tests {
             true,
             true,
             48,
+            D_UNIT_LEGACY,
         );
         assert_eq!(i8_name, "tier1_st_b256_i8_arbf48_s18_k67.trt_cache");
         assert!(i8_name.ends_with(".trt_cache"));
@@ -13556,7 +13850,7 @@ mod tests {
 
         // 2. T1 arb + legacy slab layouts.
         let (b1, c) = (256usize, 48usize);
-        let (o1_arb, in1_arb, out1_arb) = t1_slab_layout(b1, c, N_GLOBAL_SCALARS, true);
+        let (o1_arb, in1_arb, out1_arb) = t1_slab_layout(b1, c, N_GLOBAL_SCALARS, true, D_UNIT);
         check_non_overlapping(
             vec![
                 (o1_arb.rboard, b1 * CELLS * size_of::<i32>()),
@@ -13580,7 +13874,8 @@ mod tests {
             out1_arb,
         );
 
-        let (o1_leg, in1_leg, out1_leg) = t1_slab_layout(b1, c, N_SCALARS, false);
+        let (o1_leg, in1_leg, out1_leg) =
+            t1_slab_layout(b1, c, N_SCALARS, false, D_UNIT_LEGACY);
         check_non_overlapping(
             vec![
                 (o1_leg.ridx, b1 * MAX_ACTIVE * size_of::<i32>()),
@@ -13874,7 +14169,7 @@ mod tests {
     fn shared_batch_out_arb_merge_split_and_single_job_zero_copy() {
         BATCH_POOL.with(|p| p.borrow_mut().clear());
         let mk_t0 = |tag: f32| -> Arc<T0Out> {
-            let mut rtbl_flat = [0.0f32; MAX_ROSTER_SLOTS * D_UNIT];
+            let mut rtbl_flat = vec![0.0f32; MAX_ROSTER_SLOTS * D_UNIT];
             for (i, x) in rtbl_flat.iter_mut().enumerate() {
                 *x = tag + (i as f32) * 0.01;
             }
@@ -13885,7 +14180,7 @@ mod tests {
             Arc::new(T0Out {
                 ctx,
                 slot: [[tag; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
-                rtbl_flat,
+                rtbl_flat: rtbl_flat.into_boxed_slice(),
                 folded: None,
             })
         };
@@ -13957,18 +14252,19 @@ mod tests {
         assert!(all.kids_flat.is_empty());
 
         // Verify `pack_slab_t1_rtbl_tail` + `pack_slab_t1_ctx_tail` match `flatten_t1_t0`.
-        let (o1, b1_bytes, _) = t1_slab_layout(6, 48, N_GLOBAL_SCALARS, true);
+        let (o1, b1_bytes, _) = t1_slab_layout(6, 48, N_GLOBAL_SCALARS, true, D_UNIT);
         let mut t1_slab = vec![0xCCu8; b1_bytes + 256];
         let a1 = (256 - (t1_slab.as_ptr() as usize % 256)) % 256;
         let p1 = unsafe { t1_slab.as_mut_ptr().add(a1) };
         let mut scratch = RunScratch::default();
         flatten_t1_t0(
             &arb_all.t1_t0,
+            D_UNIT,
             &mut scratch.widen_f32_b,
             &mut scratch.widen_f32_c,
         );
         unsafe {
-            pack_slab_t1_rtbl_tail(p1, o1.rtbl, &arb_all.t1_t0, 6);
+            pack_slab_t1_rtbl_tail(p1, o1.rtbl, &arb_all.t1_t0, 6, D_UNIT);
             pack_slab_t1_ctx_tail(p1, o1.rt0_ctx, &arb_all.t1_t0, 6);
             let got_rtbl = from_raw_parts(
                 p1.add(o1.rtbl) as *const f32,
@@ -14034,6 +14330,276 @@ mod tests {
         assert_eq!(v_s[1].v, 31.0);
         assert_eq!(scratch.out_pool.lock().unwrap().len(), 1);
     }
+
+    #[test]
+    fn dual_width_d_unit_meta_trt_cache_and_packing() {
+        // 1. parse_model_meta: absent -> 13, 13 -> 13, 15 -> 15 (lattice.json & meta.json), invalid -> Err.
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = temp_dir().join(format!("lattice_ort_dunit_{}_{stamp}", process_id()));
+        let d_abs = root.join("abs");
+        let d_13 = root.join("d13");
+        let d_15 = root.join("d15");
+        let d_meta15 = root.join("meta15");
+        let d_bad14 = root.join("bad14");
+        let d_bad16 = root.join("bad16");
+        for d in [&d_abs, &d_13, &d_15, &d_meta15, &d_bad14, &d_bad16] {
+            create_dir_all(d).unwrap();
+        }
+        write_file(
+            d_abs.join("lattice.json"),
+            r#"{"c_trunk":96,"trunk_gather":true,"arb_roster":true,"arb_folded":true,"c_hs":48}"#,
+        )
+        .unwrap();
+        write_file(
+            d_13.join("lattice.json"),
+            r#"{"c_trunk":96,"trunk_gather":true,"arb_roster":true,"arb_folded":true,"c_hs":48,"d_unit":13}"#,
+        )
+        .unwrap();
+        write_file(
+            d_15.join("lattice.json"),
+            r#"{"c_trunk":96,"trunk_gather":true,"arb_roster":true,"arb_folded":true,"c_hs":48,"d_unit":15,"d_unit_pad":16}"#,
+        )
+        .unwrap();
+        write_file(
+            d_meta15.join("lattice.json"),
+            r#"{"c_trunk":96,"trunk_gather":true,"arb_roster":true,"arb_folded":true,"c_hs":48}"#,
+        )
+        .unwrap();
+        write_file(d_meta15.join("meta.json"), r#"{"d_unit":15}"#).unwrap();
+        write_file(
+            d_bad14.join("lattice.json"),
+            r#"{"c_trunk":96,"trunk_gather":true,"arb_roster":true,"d_unit":14}"#,
+        )
+        .unwrap();
+        write_file(
+            d_bad16.join("lattice.json"),
+            r#"{"c_trunk":96,"trunk_gather":true,"arb_roster":true,"d_unit":16}"#,
+        )
+        .unwrap();
+
+        assert_eq!(parse_model_meta(&d_abs).unwrap().d_unit, D_UNIT_LEGACY);
+        assert_eq!(parse_model_meta(&d_13).unwrap().d_unit, 13);
+        assert_eq!(parse_model_meta(&d_15).unwrap().d_unit, 15);
+        assert_eq!(parse_model_meta(&d_meta15).unwrap().d_unit, 15);
+        assert!(parse_model_meta(&d_bad14).is_err());
+        assert!(parse_model_meta(&d_bad16).is_err());
+        let _ = remove_dir_all(&root);
+
+        // 2. trt_cache_name_with_folded keeps legacy names for d_unit=13 and appends _d15 for d_unit=15.
+        let c13_f = trt_cache_name_with_folded(
+            "tier2_cg_u4096",
+            SPARSE_PLANES,
+            N_GLOBAL_SCALARS,
+            NET_SLOTS_ARB,
+            true,
+            true,
+            48,
+            13,
+        );
+        let c15_f = trt_cache_name_with_folded(
+            "tier2_cg_u4096",
+            SPARSE_PLANES,
+            N_GLOBAL_SCALARS,
+            NET_SLOTS_ARB,
+            true,
+            true,
+            48,
+            15,
+        );
+        let c13_u = trt_cache_name_with_folded(
+            "tier2",
+            SPARSE_PLANES,
+            N_GLOBAL_SCALARS,
+            NET_SLOTS_ARB,
+            true,
+            false,
+            128,
+            13,
+        );
+        let c15_u = trt_cache_name_with_folded(
+            "tier2",
+            SPARSE_PLANES,
+            N_GLOBAL_SCALARS,
+            NET_SLOTS_ARB,
+            true,
+            false,
+            128,
+            15,
+        );
+        let c15_t1_i8 = trt_cache_name_with_folded(
+            "tier1_st_b256_i8",
+            SPARSE_PLANES,
+            N_GLOBAL_SCALARS,
+            NET_SLOTS_ARB,
+            true,
+            true,
+            48,
+            15,
+        );
+        assert_eq!(c13_f, "tier2_cg_u4096_arbf48_s18_k67.trt_cache");
+        assert_eq!(c15_f, "tier2_cg_u4096_arbf48_s18_k67_d15.trt_cache");
+        assert_eq!(c13_u, "tier2_arb_s18_k67.trt_cache");
+        assert_eq!(c15_u, "tier2_arb_s18_k67_d15.trt_cache");
+        assert_eq!(c15_t1_i8, "tier1_st_b256_i8_arbf48_s18_k67_d15.trt_cache");
+        assert_ne!(c13_f, c15_f);
+        assert_ne!(c13_u, c15_u);
+
+        // Profile strings size rtbl/utbl dynamically while folded utbl16 stays D_UNIT_PAD=16.
+        assert!(tier1_profile_str_arb(64, 13).contains("rtbl:64x24x13"));
+        assert!(tier1_profile_str_arb(64, 15).contains("rtbl:64x24x15"));
+        assert!(tier2_profile_str_arb(64, 1024, 32, 96, 13).contains("utbl:32x24x13"));
+        assert!(tier2_profile_str_arb(64, 1024, 32, 96, 15).contains("utbl:32x24x15"));
+        assert!(tier2_profile_str_arb_folded(64, 1024, 32, 48).contains("utbl16:32x24x16"));
+
+        // 3. M10 critical packing: d_unit=13 MUST extract [row[0..13], row[15], row[16]],
+        //    preserving can_buy_me/opp instead of picking up flurry/blink at [13..15]!
+        let mut defs = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+        defs[0] = CAT_SORCERER; // flurry=1, blink=1, **
+        defs[1] = CAT_WIGHT; // flurry=1, blink=0
+        defs[2] = CAT_HORROR; // flurry=1, blink=1
+        let roster = UnitTable::intern(&defs);
+        // Slot 0: buyable by opp ONLY (can_buy_me=0, can_buy_opp=1) while flurry=1, blink=1!
+        // Slot 1: buyable by me ONLY (can_buy_me=1, can_buy_opp=0) while flurry=1, blink=0!
+        // Slot 2: buyable by NEITHER (can_buy_me=0, can_buy_opp=0) while flurry=1, blink=1!
+        let avail_me = 1u32 << (2 + 1);
+        let avail_opp = 1u32 << (2 + 0);
+        let rs = roster_static_of(roster, avail_me, avail_opp);
+        let rtbl = roster_tbl_of(roster);
+
+        let mut flat13 = vec![-1.0f32; MAX_ROSTER_SLOTS * (13 + 2)];
+        pack_roster_static_for_d_unit(&rs, 13, &mut flat13);
+        let mut flat15 = vec![-1.0f32; MAX_ROSTER_SLOTS * (15 + 2)];
+        pack_roster_static_for_d_unit(&rs, 15, &mut flat15);
+
+        // Slot 0: d_unit=13 must have can_buy_me=0, can_buy_opp=1 at indices 13, 14 (NOT flurry=1, blink=1!).
+        assert_eq!(&flat13[0..13], &rs[0][0..13]);
+        assert_eq!(flat13[13], 0.0, "d_unit=13 slot 0 must preserve can_buy_me=0");
+        assert_eq!(flat13[14], 1.0, "d_unit=13 slot 0 must preserve can_buy_opp=1");
+        // Slot 1: can_buy_me=1, can_buy_opp=0.
+        assert_eq!(&flat13[15..28], &rs[1][0..13]);
+        assert_eq!(flat13[28], 1.0);
+        assert_eq!(flat13[29], 0.0);
+        // Slot 2: can_buy_me=0, can_buy_opp=0 (despite flurry=1, blink=1!).
+        assert_eq!(&flat13[30..43], &rs[2][0..13]);
+        assert_eq!(flat13[43], 0.0, "d_unit=13 must NOT leak flurry=1 into can_buy_me");
+        assert_eq!(flat13[44], 0.0, "d_unit=13 must NOT leak blink=1 into can_buy_opp");
+
+        // d_unit=15 packs full row[0..17] verbatim.
+        for s in 0..MAX_ROSTER_SLOTS {
+            assert_eq!(&flat15[s * 17..(s + 1) * 17], &rs[s]);
+        }
+
+        // 4. Dynamic rtbl / slab / flatten / materialize_t2_arb_meta for BOTH d_unit=13 and d_unit=15.
+        for d_unit in [13usize, 15usize] {
+            let rtbl_flat = pack_rtbl_for_d_unit(&rtbl, d_unit);
+            assert_eq!(rtbl_flat.len(), MAX_ROSTER_SLOTS * d_unit);
+            for s in 0..MAX_ROSTER_SLOTS {
+                assert_eq!(&rtbl_flat[s * d_unit..(s + 1) * d_unit], &rtbl[s][..d_unit]);
+            }
+            let t0 = Arc::new(T0Out {
+                ctx: [0.5; T0_CTX_DIM],
+                slot: [[0.25; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
+                rtbl_flat: rtbl_flat.clone(),
+                folded: None,
+            });
+            let t0s = vec![Arc::clone(&t0), Arc::clone(&t0)];
+            let (o1, in1_bytes, _) = t1_slab_layout(4, 48, N_GLOBAL_SCALARS, true, d_unit);
+            let mut slab = vec![0xAAu8; in1_bytes + 256];
+            let align_off = (256 - (slab.as_ptr() as usize % 256)) % 256;
+            let base = unsafe { slab.as_mut_ptr().add(align_off) };
+            let mut scratch = RunScratch::default();
+            flatten_t1_t0(
+                &t0s,
+                d_unit,
+                &mut scratch.widen_f32_b,
+                &mut scratch.widen_f32_c,
+            );
+            assert_eq!(scratch.widen_f32_b.len(), 2 * MAX_ROSTER_SLOTS * d_unit);
+            unsafe {
+                pack_slab_t1_rtbl_tail(base, o1.rtbl, &t0s, 4, d_unit);
+                let got = from_raw_parts(
+                    base.add(o1.rtbl) as *const f32,
+                    4 * MAX_ROSTER_SLOTS * d_unit,
+                );
+                assert_eq!(&got[..scratch.widen_f32_b.len()], &scratch.widen_f32_b);
+                assert!(got[scratch.widen_f32_b.len()..].iter().all(|&x| x == 0.0));
+            }
+            let arb = ArbBatch {
+                turn_meta: vec![Arc::new(ArbTurnMeta {
+                    unfolded: Some(Box::new(ArbTurnUnfolded {
+                        rboard: [0; CELLS],
+                        rterr: [0; CELLS],
+                    })),
+                    t0: Arc::clone(&t0),
+                    roster_hash64: roster.hash64,
+                    avail: [avail_me, avail_opp],
+                })],
+                ..Default::default()
+            };
+            scratch.uniq_pos = vec![0];
+            materialize_t2_arb_meta(&arb, d_unit, &mut scratch);
+            assert_eq!(scratch.arb_utbl.as_slice(), &*rtbl_flat);
+        }
+    }
+
+    #[test]
+    fn dual_width_cpu_ort_d13_vs_d15_parity() {
+        // Optional live CPU ORT parity test when LATTICE_TEST_D13_DIR and LATTICE_TEST_D15_DIR
+        // point to a matched (d_unit=13, upgraded d_unit=15) ONNX checkpoint pair.
+        let (Ok(d13_dir), Ok(d15_dir)) = (
+            env_var("LATTICE_TEST_D13_DIR"),
+            env_var("LATTICE_TEST_D15_DIR"),
+        ) else {
+            return;
+        };
+        let e13 = OrtLatticeEval::load(Path::new(&d13_dir), "cpu", false, 1).unwrap();
+        let e15 = OrtLatticeEval::load(Path::new(&d15_dir), "cpu", false, 1).unwrap();
+        assert_eq!(e13.d_unit(), 13);
+        assert_eq!(e15.d_unit(), 15);
+
+        let base = MinionsState::with_bid(0);
+        let mut root = StepState::begin(&base, 17);
+        root.ensure_turn_lists();
+        let (_, v13) = e13.both(&[], &[&root]).unwrap();
+        let (_, v15) = e15.both(&[], &[&root]).unwrap();
+        assert!(
+            (v13[0].v - v15[0].v).abs() < 1e-3,
+            "v1 mismatch d13={} vs d15={}",
+            v13[0].v,
+            v15[0].v
+        );
+        let cell = root.enemies[root.idx];
+        let slots: Vec<(u8, u8)> = root
+            .children()
+            .into_iter()
+            .map(|ch| (cell, net_slot_for(NET_SLOTS_ARB, root.stage, ch)))
+            .collect();
+        let req = ExpandReq {
+            root: &root,
+            node: &root,
+            slots: &slots,
+            trunk: v13[0].trunk.clone(),
+        };
+        let req15 = ExpandReq {
+            root: &root,
+            node: &root,
+            slots: &slots,
+            trunk: v15[0].trunk.clone(),
+        };
+        let (ex13, _) = e13.both(&[req], &[]).unwrap();
+        let (ex15, _) = e15.both(&[req15], &[]).unwrap();
+        assert!((ex13[0].value - ex15[0].value).abs() < 1e-3);
+        assert_eq!(ex13[0].logits.len(), ex15[0].logits.len());
+        for (a, b) in ex13[0].logits.iter().zip(&ex15[0].logits) {
+            assert!((a - b).abs() < 2e-3, "logit mismatch d13={a} vs d15={b}");
+        }
+        for (a, b) in ex13[0].values.iter().zip(&ex15[0].values) {
+            assert!((a - b).abs() < 2e-3, "value mismatch d13={a} vs d15={b}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -14046,7 +14612,7 @@ mod exile_tests {
 
     use super::{
         parse_model_meta, prepare_batch_with_planes, trt_cache_name, OrtLatticeEval, Queue,
-        SPARSE_PLANES,
+        D_UNIT_LEGACY, SPARSE_PLANES,
     };
     use crate::game::{MinionsState, PHASE_ATTACK};
     use crate::lattice::{ExpandReq, LatticeEval};
@@ -14144,6 +14710,7 @@ mod exile_tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS_S16,
@@ -14160,6 +14727,7 @@ mod exile_tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: SPARSE_PLANES,
             n_scalars: N_SCALARS,
