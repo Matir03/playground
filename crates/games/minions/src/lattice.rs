@@ -24109,20 +24109,32 @@ mod stall_fix_tests {
 
 #[cfg(test)]
 mod arb_tests {
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
     use super::{
         affordable_spawn_codes, necro_kill, resign_pareto_frontier, Cursor, ExpandOut, ExpandReq,
         Kind, Lattice, LatticeEval, ValueOut,
     };
     use crate::bitboard::{bit, has};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SPAWN};
+    use crate::legal::LEGAL_STATS;
     use crate::lview::{NET_SLOTS, NET_SLOTS_V46};
     use crate::map::{idx, N, NEIGHBORS, NO_CELL};
-    use crate::steps::{attack_part_fast, turn_actions, Stage, StepState};
+    use crate::steps::{
+        attack_part_fast, turn_actions, Stage, StepState, DP_STATS, EXACT_STATS, LAZY_WITNESS,
+        PLAN_STATS, SAT_HANDOFF,
+    };
     use crate::tier1::{T1Params, Tier1};
     use crate::turn::{TurnSpec, MOVE_EXILE, TARGET_STAY};
-    use crate::units::{Unit, UnitDef, UnitTable, ADOPTED_CATALOG, NUM_BUYABLE};
+    use crate::units::{
+        sample_roster, RosterKind, RosterRef, Unit, UnitDef, UnitTable, ADOPTED_CATALOG,
+        NUM_BUYABLE,
+    };
     use anyhow::Result;
     use playground_core::Game;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
 
     struct SlotEval {
         slots: usize,
@@ -24445,5 +24457,251 @@ mod arb_tests {
             !fctx.can_spawn_edit,
             "1-var spawn edit without blinking should stay false when base_post has 0 money & 0 reinf"
         );
+    }
+
+    /// M11d `<10%` CPU overhead perf gate comparing 15-unit legacy rosters vs 22-unit full catalog
+    /// and random keyword (`blink`, `flurry`, `**`) rosters across real `STEPS_LEGAL=1` lattice search.
+    ///
+    /// Run single-threaded in release:
+    /// `STEPS_LEGAL=1 STEPS_DP_REALIZE=1 cargo test --release --features board10 --lib -- lattice::arb_tests::kw_perf_gate_15_vs_22_and_random_rosters --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn kw_perf_gate_15_vs_22_and_random_rosters() {
+        LAZY_WITNESS.store(true, Ordering::Relaxed);
+
+        fn sample_legacy15(rng: &mut ChaCha8Rng) -> (RosterRef, [u32; 2]) {
+            let k = rng.gen_range(4..=12usize);
+            let mut idxs: Vec<usize> = (0..15).collect();
+            for i in (1..idxs.len()).rev() {
+                let j = rng.gen_range(0..=i);
+                idxs.swap(i, j);
+            }
+            idxs.truncate(k);
+            let defs: Vec<UnitDef> = idxs.into_iter().map(|i| ADOPTED_CATALOG[i].def).collect();
+            let roster = UnitTable::from_slice(&defs);
+            let mask = roster.all_buyable_mask();
+            (roster, [mask, mask])
+        }
+
+        fn build_organic_positions(
+            cohort: u8,
+            eval: &SlotEval,
+            n_games: usize,
+            max_turns: usize,
+        ) -> Vec<StepState> {
+            let mut rng = ChaCha8Rng::seed_from_u64(0x0A6A_2026);
+            let mut positions = Vec::with_capacity(n_games * max_turns);
+            for g in 0..n_games {
+                let (roster, avail) = match cohort {
+                    0 => sample_legacy15(&mut rng),
+                    1 => sample_roster(&mut rng, RosterKind::Catalog),
+                    _ => sample_roster(&mut rng, RosterKind::Random),
+                };
+                let init = MinionsState::with_bid(3).with_roster(roster, avail);
+                let mut cur = StepState::begin(&init, (g * 31 + 1) as u64);
+                for t in 0..max_turns {
+                    let mut lat = Lattice::new(cur.clone()).unwrap();
+                    lat.allow_exile = true;
+                    if lat.terminal.is_some() {
+                        break;
+                    }
+                    if t >= 2 {
+                        positions.push(cur.clone());
+                    }
+                    let mut sinks = Vec::new();
+                    for _ in 0..8 {
+                        let (sink, _, _) = lat.descend(eval, Cursor::at(0, 0.0), 1.5).unwrap();
+                        if lat.nodes[sink as usize].kind == Kind::Sink {
+                            sinks.push(sink);
+                        }
+                    }
+                    if sinks.is_empty() {
+                        break;
+                    }
+                    let pick = sinks[rng.gen_range(0..sinks.len())];
+                    let next = lat.nodes[pick as usize].state().clone();
+                    if next.is_terminal() {
+                        break;
+                    }
+                    cur = next;
+                }
+            }
+            positions
+        }
+
+        fn build_combat_boards(cohort: u8, count: usize) -> Vec<StepState> {
+            let mut rng = ChaCha8Rng::seed_from_u64(0xB34C_2026);
+            let n = N as u8;
+            let mut out = Vec::with_capacity(count);
+            for b in 0..count {
+                let (roster, avail) = match cohort {
+                    0 => sample_legacy15(&mut rng),
+                    1 => sample_roster(&mut rng, RosterKind::Catalog),
+                    _ => sample_roster(&mut rng, RosterKind::Random),
+                };
+                let mut occ_slots: Vec<u8> = (0..24u8)
+                    .filter(|&i| roster.slots()[i as usize].is_occupied())
+                    .collect();
+                if occ_slots.is_empty() {
+                    occ_slots.push(0);
+                }
+                let mut s = MinionsState::with_bid(0).with_roster(roster, avail);
+                s.cells.fill(0);
+                s.pstate.fill(0);
+                s.turn = rng.gen_range(3..=16);
+                s.side = (b & 1) as u8;
+                s.phase = PHASE_ATTACK;
+                s.spawn_locked = false;
+                s.money = [rng.gen_range(4..=12), rng.gen_range(4..=12)];
+                put(&mut s, idx(0, 0), 0, Unit::NECROMANCER);
+                put(&mut s, idx(n - 1, n - 1), 1, Unit::NECROMANCER);
+                let f_coords = [(3, 3), (3, 4), (4, 3), (2, 4)];
+                let e_coords = [(4, 4), (5, 3), (4, 5), (5, 4)];
+                let side = s.side;
+                for &(x, y) in &f_coords {
+                    if x < n && y < n {
+                        let sl = occ_slots[rng.gen_range(0..occ_slots.len())];
+                        put(&mut s, idx(x, y), side, Unit::slot(sl));
+                    }
+                }
+                for &(x, y) in &e_coords {
+                    if x < n && y < n {
+                        let sl = occ_slots[rng.gen_range(0..occ_slots.len())];
+                        put(&mut s, idx(x, y), 1 - side, Unit::slot(sl));
+                    }
+                }
+                out.push(StepState::begin(&s, 100 + b as u64));
+            }
+            out
+        }
+
+        let eval = SlotEval { slots: 67 };
+
+        let run_suite = |label: &str, cohorts: &[(&str, Vec<StepState>); 3], descents_per_board: usize| {
+            // Warmup pass (not timed).
+            for (_, boards) in cohorts {
+                for s in boards.iter().take(4) {
+                    let mut lat = Lattice::new(s.clone()).unwrap();
+                    lat.allow_exile = true;
+                    for _ in 0..4 {
+                        let _ = lat.descend(&eval, Cursor::at(0, 0.0), 1.5);
+                    }
+                }
+            }
+
+            let mut secs = [0.0f64; 3];
+            let mut descents = [0u64; 3];
+            let mut nodes = [0u64; 3];
+            let mut sat_handoffs = [0u64; 3];
+            let mut sat_follow = [0u64; 3];
+            let mut exact_cnt = [[0u64; 3]; 3];
+            let mut legal_cnt = [[0u64; 4]; 3];
+            let mut plan_cnt = [[0u64; 3]; 3];
+            let mut dp_cnt = [[0u64; 5]; 3];
+
+            for &ci in &[0usize, 1, 2, 2, 1, 0] {
+                let boards = &cohorts[ci].1;
+                let sh0 = SAT_HANDOFF[0].load(Ordering::Relaxed);
+                let ex0 = [
+                    EXACT_STATS[0].load(Ordering::Relaxed),
+                    EXACT_STATS[1].load(Ordering::Relaxed),
+                    EXACT_STATS[2].load(Ordering::Relaxed),
+                ];
+                let lg0 = [
+                    LEGAL_STATS[0].load(Ordering::Relaxed),
+                    LEGAL_STATS[1].load(Ordering::Relaxed),
+                    LEGAL_STATS[2].load(Ordering::Relaxed),
+                    LEGAL_STATS[3].load(Ordering::Relaxed),
+                ];
+                let pl0 = [
+                    PLAN_STATS[0].load(Ordering::Relaxed),
+                    PLAN_STATS[1].load(Ordering::Relaxed),
+                    PLAN_STATS[2].load(Ordering::Relaxed),
+                ];
+                let dp0 = [
+                    DP_STATS[0].load(Ordering::Relaxed),
+                    DP_STATS[1].load(Ordering::Relaxed),
+                    DP_STATS[2].load(Ordering::Relaxed),
+                    DP_STATS[3].load(Ordering::Relaxed),
+                    DP_STATS[4].load(Ordering::Relaxed),
+                ];
+                let t0 = Instant::now();
+                let mut d_cnt = 0u64;
+                let mut n_cnt = 0u64;
+                let mut sf_cnt = 0u64;
+                for s in boards {
+                    let mut lat = Lattice::new(s.clone()).unwrap();
+                    lat.allow_exile = true;
+                    if lat.terminal.is_some() {
+                        continue;
+                    }
+                    for _ in 0..descents_per_board {
+                        let _ = lat.descend(&eval, Cursor::at(0, 0.0), 1.5).unwrap();
+                        d_cnt += 1;
+                    }
+                    n_cnt += lat.nodes.len() as u64;
+                    sf_cnt += lat.stats.sat_calls;
+                }
+                secs[ci] += t0.elapsed().as_secs_f64();
+                descents[ci] += d_cnt;
+                nodes[ci] += n_cnt;
+                sat_handoffs[ci] += SAT_HANDOFF[0].load(Ordering::Relaxed) - sh0;
+                sat_follow[ci] += sf_cnt;
+                for j in 0..3 {
+                    exact_cnt[ci][j] += EXACT_STATS[j].load(Ordering::Relaxed) - ex0[j];
+                    plan_cnt[ci][j] += PLAN_STATS[j].load(Ordering::Relaxed) - pl0[j];
+                }
+                for j in 0..4 {
+                    legal_cnt[ci][j] += LEGAL_STATS[j].load(Ordering::Relaxed) - lg0[j];
+                }
+                for j in 0..5 {
+                    dp_cnt[ci][j] += DP_STATS[j].load(Ordering::Relaxed) - dp0[j];
+                }
+            }
+
+            let base_us_d = secs[0] * 1e6 / descents[0].max(1) as f64;
+            let base_us_n = secs[0] * 1e6 / nodes[0].max(1) as f64;
+            eprintln!("=== M11d PERF SUITE: {label} (LAZY_WITNESS=1, STEPS_LEGAL=1) ===");
+            for ci in 0..3 {
+                let us_d = secs[ci] * 1e6 / descents[ci].max(1) as f64;
+                let us_n = secs[ci] * 1e6 / nodes[ci].max(1) as f64;
+                let ov_d = (us_d / base_us_d - 1.0) * 100.0;
+                let ov_n = (us_n / base_us_n - 1.0) * 100.0;
+                eprintln!(
+                    "  {:10}: {:.3}s | {} pos, {} desc ({:.1} us/desc, {:+.2}%) | {} nodes ({:.2} us/node, {:+.2}%) | SAT_HANDOFF={} follow_sat={} | legal={:?} exact={:?} plan={:?} dp={:?}",
+                    cohorts[ci].0,
+                    secs[ci],
+                    cohorts[ci].1.len(),
+                    descents[ci],
+                    us_d,
+                    ov_d,
+                    nodes[ci],
+                    us_n,
+                    ov_n,
+                    sat_handoffs[ci],
+                    sat_follow[ci],
+                    legal_cnt[ci],
+                    exact_cnt[ci],
+                    plan_cnt[ci],
+                    dp_cnt[ci],
+                );
+                assert_eq!(sat_handoffs[ci], 0, "{label}/{}: had SAT handoffs!", cohorts[ci].0);
+                assert_eq!(sat_follow[ci], 0, "{label}/{}: had follow SAT calls!", cohorts[ci].0);
+            }
+        };
+
+        let organic = [
+            ("legacy15", build_organic_positions(0, &eval, 40, 14)),
+            ("catalog22", build_organic_positions(1, &eval, 40, 14)),
+            ("random_kw", build_organic_positions(2, &eval, 40, 14)),
+        ];
+        run_suite("organic_14turn_games", &organic, 12);
+
+        let skirmish = [
+            ("legacy15", build_combat_boards(0, 80)),
+            ("catalog22", build_combat_boards(1, 80)),
+            ("random_kw", build_combat_boards(2, 80)),
+        ];
+        run_suite("dense_4v4_skirmish", &skirmish, 16);
     }
 }

@@ -9142,16 +9142,17 @@ mod tests {
     use std::thread::sleep;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use rand::SeedableRng;
+    use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
-    use crate::game::MinionsState;
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::lview::{arb_node_inputs, net_slot, EXILE_SLOT_ARB, LV_SPAWN_SKIP};
-    use crate::map::generate_random_map;
+    use crate::map::{generate_random_map, idx, N};
     use crate::steps::Stage;
-    use crate::turn::{move_dest_opt, MOVE_EXILE, N_OFFSETS, OFFSETS};
+    use crate::turn::{move_dest_opt, MOVE_EXILE, N_OFFSETS, OFFSETS, TARGET_STAY};
     use crate::units::{
-        UnitDef, UnitTable, CAT_HORROR, CAT_SORCERER, CAT_WIGHT, CLASSIC_AVAIL, CLASSIC_UNIT_TABLE,
+        Unit, UnitDef, UnitTable, ADOPTED_CATALOG, CAT_HORROR, CAT_SORCERER, CAT_WIGHT,
+        CLASSIC_AVAIL, CLASSIC_UNIT_TABLE,
     };
 
     fn run_batch_owned(
@@ -14560,45 +14561,145 @@ mod tests {
         assert_eq!(e13.d_unit(), 13);
         assert_eq!(e15.d_unit(), 15);
 
+        let mut max_v1 = 0.0f32;
+        let mut max_v2 = 0.0f32;
+        let mut max_logit = 0.0f32;
+        let mut max_val = 0.0f32;
+
+        let mut check_state = |tag: &str, root: &StepState| {
+            let (_, v13) = e13.both(&[], &[root]).unwrap();
+            let (_, v15) = e15.both(&[], &[root]).unwrap();
+            let dv1 = (v13[0].v - v15[0].v).abs();
+            max_v1 = max_v1.max(dv1);
+            assert!(
+                dv1 < 1e-3,
+                "{tag}: v1 mismatch d13={} vs d15={} (diff={dv1})",
+                v13[0].v,
+                v15[0].v
+            );
+
+            // Check expand at the current stage and walk forward through Fates -> Moves -> Spawns.
+            let mut cur = root.clone();
+            let mut stages_checked = 0usize;
+            for _ in 0..24 {
+                if cur.stage == Stage::Terminal {
+                    break;
+                }
+                let kids = cur.children();
+                if kids.is_empty() {
+                    break;
+                }
+                let cell = match cur.stage {
+                    Stage::Fates => cur.enemies[cur.idx],
+                    Stage::Moves => cur.friends[cur.idx],
+                    Stage::Spawns => cur.spawn_cells[cur.idx],
+                    Stage::Terminal => break,
+                };
+                let slots: Vec<(u8, u8)> = kids.iter().map(|&ch| (cell, ch)).collect();
+                let req13 = ExpandReq {
+                    root,
+                    node: &cur,
+                    slots: &slots,
+                    trunk: v13[0].trunk.clone(),
+                };
+                let req15 = ExpandReq {
+                    root,
+                    node: &cur,
+                    slots: &slots,
+                    trunk: v15[0].trunk.clone(),
+                };
+                let (ex13, _) = e13.both(&[req13], &[]).unwrap();
+                let (ex15, _) = e15.both(&[req15], &[]).unwrap();
+                let dv2 = (ex13[0].value - ex15[0].value).abs();
+                max_v2 = max_v2.max(dv2);
+                assert!(
+                    dv2 < 1e-3,
+                    "{tag} stage {:?}: v2 mismatch d13={} vs d15={}",
+                    cur.stage,
+                    ex13[0].value,
+                    ex15[0].value
+                );
+                assert_eq!(ex13[0].logits.len(), ex15[0].logits.len());
+                for (a, b) in ex13[0].logits.iter().zip(&ex15[0].logits) {
+                    let dl = (a - b).abs();
+                    max_logit = max_logit.max(dl);
+                    assert!(dl < 2e-3, "{tag} stage {:?}: logit mismatch d13={a} vs d15={b}", cur.stage);
+                }
+                for (a, b) in ex13[0].values.iter().zip(&ex15[0].values) {
+                    let dv = (a - b).abs();
+                    max_val = max_val.max(dv);
+                    assert!(dv < 2e-3, "{tag} stage {:?}: value mismatch d13={a} vs d15={b}", cur.stage);
+                }
+                stages_checked += 1;
+                // Advance to next stage quickly: stay on Fates, stay on Moves, then stop after Spawns.
+                if cur.stage == Stage::Spawns {
+                    break;
+                }
+                let pick = if cur.stage == Stage::Fates && kids.contains(&TARGET_STAY) {
+                    TARGET_STAY
+                } else {
+                    kids[0]
+                };
+                cur.apply(pick);
+            }
+            assert!(stages_checked > 0, "{tag}: no stages expanded");
+        };
+
+        // 1. Classic 4-unit roster.
         let base = MinionsState::with_bid(0);
         let mut root = StepState::begin(&base, 17);
         root.ensure_turn_lists();
-        let (_, v13) = e13.both(&[], &[&root]).unwrap();
-        let (_, v15) = e15.both(&[], &[&root]).unwrap();
-        assert!(
-            (v13[0].v - v15[0].v).abs() < 1e-3,
-            "v1 mismatch d13={} vs d15={}",
-            v13[0].v,
-            v15[0].v
+        check_state("classic", &root);
+
+        // 2. Six random 24-slot permutations of the 15-unit legacy catalog (flurry=false, blink=false),
+        //    covering T0 non-prefix packing across all 24 slots, Tier1 stem, and Tier2 Fates/Moves/Spawns.
+        let mut rng = ChaCha8Rng::seed_from_u64(0xD13_D15_2026);
+        let n = N as u8;
+        for case in 0..6usize {
+            let mut slot_idxs: Vec<usize> = (0..MAX_ROSTER_SLOTS).collect();
+            for i in (1..slot_idxs.len()).rev() {
+                let j = rng.gen_range(0..=i);
+                slot_idxs.swap(i, j);
+            }
+            let mut slots = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+            let k = rng.gen_range(6..=15);
+            let mut chosen_slots = Vec::with_capacity(k);
+            for (ci, &si) in slot_idxs.iter().take(k).enumerate() {
+                let cat = ADOPTED_CATALOG[ci].def;
+                debug_assert!(!cat.is_flurry() && !cat.is_blink());
+                slots[si] = cat;
+                chosen_slots.push(si as u8);
+            }
+            let roster = UnitTable::from_slice(&slots);
+            let full = roster.all_buyable_mask();
+            let avail_me = full & (rng.gen::<u32>() | (1u32 << chosen_slots[0]));
+            let avail_opp = full & (rng.gen::<u32>() | (1u32 << chosen_slots[1]));
+            let mut st = MinionsState::with_bid(0).with_roster(roster, [avail_me, avail_opp]);
+            st.cells.fill(0);
+            st.pstate.fill(0);
+            st.turn = rng.gen_range(2..=12);
+            st.side = (case & 1) as u8;
+            st.phase = PHASE_ATTACK;
+            st.spawn_locked = false;
+            st.money = [rng.gen_range(5..=14), rng.gen_range(5..=14)];
+            st.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+            st.cells[idx(n - 1, n - 1) as usize] = encode_cell(1, Unit::NECROMANCER);
+            // Place 2 friendly and 2 enemy units from the permuted 24-slot roster.
+            let coords = [(2, 2), (2, 3), (3, 2), (3, 3)];
+            for (pi, &(x, y)) in coords.iter().enumerate() {
+                let sd = if pi < 2 { st.side } else { 1 - st.side };
+                let u = Unit::slot(chosen_slots[pi % chosen_slots.len()]);
+                st.cells[idx(x, y) as usize] = encode_cell(sd, u);
+            }
+            // Add a reinforcement in a high slot to exercise reinforcement & spawn paths.
+            st.reinforcements[st.side as usize][Unit::slot(chosen_slots[0]).reinforcement_slot().unwrap()] = 1;
+            let mut sroot = StepState::begin(&st, 100 + case as u64);
+            sroot.ensure_turn_lists();
+            check_state(&format!("rand24_{case}"), &sroot);
+        }
+        eprintln!(
+            "dual_width_cpu_ort_d13_vs_d15_parity: 7 rosters (classic + 6 random 24-slot) max_abs: v1={max_v1:.2e}, v2={max_v2:.2e}, logit={max_logit:.2e}, val={max_val:.2e}"
         );
-        let cell = root.enemies[root.idx];
-        let slots: Vec<(u8, u8)> = root
-            .children()
-            .into_iter()
-            .map(|ch| (cell, net_slot_for(NET_SLOTS_ARB, root.stage, ch)))
-            .collect();
-        let req = ExpandReq {
-            root: &root,
-            node: &root,
-            slots: &slots,
-            trunk: v13[0].trunk.clone(),
-        };
-        let req15 = ExpandReq {
-            root: &root,
-            node: &root,
-            slots: &slots,
-            trunk: v15[0].trunk.clone(),
-        };
-        let (ex13, _) = e13.both(&[req], &[]).unwrap();
-        let (ex15, _) = e15.both(&[req15], &[]).unwrap();
-        assert!((ex13[0].value - ex15[0].value).abs() < 1e-3);
-        assert_eq!(ex13[0].logits.len(), ex15[0].logits.len());
-        for (a, b) in ex13[0].logits.iter().zip(&ex15[0].logits) {
-            assert!((a - b).abs() < 2e-3, "logit mismatch d13={a} vs d15={b}");
-        }
-        for (a, b) in ex13[0].values.iter().zip(&ex15[0].values) {
-            assert!((a - b).abs() < 2e-3, "value mismatch d13={a} vs d15={b}");
-        }
     }
 }
 
