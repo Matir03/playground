@@ -763,6 +763,296 @@ class TestArb24(unittest.TestCase):
                 for k in ("kid_logit", "energy"):
                     self.assertLess(sc["ort"][k], 3e-3, f"{sc_name}.ort.{k}={sc['ort'][k]}")
 
+    def test_lever_c_fused_resblock_export_parity_and_non_mutation(self):
+        """Verify Lever C `FusedResBlockExport` / `fuse_resblocks_for_export`:
+        - Exact FP32 parity (< 1e-5) across BatchNorm2d and Affine2d, and all (gp, se) combinations
+          (gp+se, gp-only, se-only, neither).
+        - NEVER mutates live training ResBlocks or `.pt` state_dict keys.
+        - Emits 4D AveragePool + MaxPool + fused 1x1 Conv2d with ZERO forbidden TRT-10 ops and ZERO ReduceMax.
+        - Applied inside BOTH Tier1ExportArbFolded (PosNetArb + T2 root) and Tier2ExportArbFolded."""
+        orig_norm, orig_gp, orig_se = SL.NORM, SL.GPOOL, SL.GPOOL_SE
+        try:
+            for norm in ("bn", "affine"):
+                SL.NORM = norm
+                for gp, se in ((True, True), (True, False), (False, True), (False, False)):
+                    SL.GPOOL, SL.GPOOL_SE = gp, se
+                    torch.manual_seed(1200 + (10 if norm == "affine" else 0) + (2 if gp else 0) + (1 if se else 0))
+                    ch = 16
+                    blk = SL.ResBlock(ch, gpool=gp, gpool_se=se)
+                    with torch.no_grad():
+                        if blk.gp is not None:
+                            blk.gp.weight.normal_(0.0, 0.2)
+                            blk.gp.bias.normal_(0.0, 0.2)
+                        if blk.se is not None:
+                            blk.se.weight.normal_(0.0, 0.2)
+                            blk.se.bias.normal_(0.0, 0.2)
+                        if norm == "bn":
+                            for bn in (blk.b1, blk.b2):
+                                bn.running_mean.normal_(0.0, 0.3)
+                                bn.running_var.uniform_(0.5, 2.0)
+                                bn.weight.uniform_(0.6, 1.4)
+                                bn.bias.normal_(0.0, 0.2)
+                        else:
+                            for af in (blk.n1, blk.n2):
+                                af.gamma.uniform_(0.6, 1.4)
+                                af.beta.normal_(0.0, 0.2)
+                                af.scale.fill_(0.7)
+                    blk.eval()
+                    orig_keys = list(blk.state_dict().keys())
+                    orig_sd = {k: v.clone() for k, v in blk.state_dict().items()}
+
+                    seq = torch.nn.Sequential(blk).eval()
+                    fused_seq = L.fuse_resblocks_for_export(seq).eval()
+
+                    # Original module MUST be 100% untouched
+                    self.assertIsInstance(seq[0], SL.ResBlock)
+                    self.assertEqual(list(blk.state_dict().keys()), orig_keys)
+                    for k, v in blk.state_dict().items():
+                        torch.testing.assert_close(v, orig_sd[k], rtol=0.0, atol=0.0)
+
+                    if gp or se:
+                        self.assertIsInstance(fused_seq[0], L.FusedResBlockExport)
+                        exp_out = 2 * ch if (gp and se) else ch
+                        self.assertEqual(tuple(fused_seq[0].gp_se_conv.weight.shape), (exp_out, 2 * ch, 1, 1))
+                    else:
+                        self.assertIsInstance(fused_seq[0], SL.ResBlock)
+                        self.assertIsNot(fused_seq[0], seq[0])
+
+                    x = torch.randn(4, ch, SL.N, SL.N)
+                    with torch.no_grad():
+                        y_ref = seq(x)
+                        y_new = fused_seq(x)
+                    max_diff = float((y_ref - y_new).abs().max())
+                    self.assertLess(max_diff, 1e-5, f"Lever C parity failed for norm={norm} gp={gp} se={se}: {max_diff}")
+
+                    if gp or se:
+                        with tempfile.TemporaryDirectory() as td:
+                            p = os.path.join(td, "blk.onnx")
+                            torch.onnx.export(
+                                fused_seq, (x,), p,
+                                input_names=["x"], output_names=["y"],
+                                dynamic_axes={"x": {0: "b"}, "y": {0: "b"}},
+                                opset_version=17, dynamo=False,
+                            )
+                            om = onnx.load(p)
+                            onnx.checker.check_model(om)
+                            ops = {n.op_type for n in om.graph.node}
+                            for fop in R.FORBIDDEN_TRT10_OPS:
+                                self.assertNotIn(fop, ops)
+                            self.assertIn("AveragePool", ops)
+                            self.assertIn("MaxPool", ops)
+                            self.assertNotIn("ReduceMax", ops)
+                            self.assertNotIn("ReduceMean", ops)
+
+            # Verify full Tier1ExportArbFolded + Tier2ExportArbFolded fuse BOTH PosNetArb & T2 blocks
+            # without mutating live trunk / t2 weights or state_dict keys!
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = "bn", True, True
+            torch.manual_seed(1337)
+            t0 = L.RosterT0Net().eval()
+            n1 = L.PosNetArb(32, 2).eval()
+            tr = L.TrunkArb(n1).eval()
+            t2 = L.T2NetArb(32, 24, 2, lview=True, energy_arch="conv3x3_pool", kid_move_gather=True).eval()
+            with torch.no_grad():
+                for mod in (n1, t2):
+                    for m in mod.modules():
+                        if isinstance(m, SL.ResBlock):
+                            m.gp.weight.normal_(0.0, 0.1)
+                            m.gp.bias.normal_(0.0, 0.1)
+                            m.se.weight.normal_(0.0, 0.1)
+                            m.se.bias.normal_(0.0, 0.1)
+            n1_keys_before = list(n1.state_dict().keys())
+            t2_keys_before = list(t2.state_dict().keys())
+
+            f_w = L.fold_t2_arb_weights(t2)
+            m1_fused = L.Tier1ExportArbFolded(tr, t2, use_t2_value=True, pos_value=False, folded=f_w, fp16_out=False).eval()
+            m2_fused = L.Tier2ExportArbFolded(t2, folded=f_w).eval()
+
+            # Both PosNetArb blocks AND T2 root blocks in T1, and T2 blocks in T2, are FusedResBlockExport
+            self.assertTrue(all(isinstance(b, L.FusedResBlockExport) for b in m1_fused.trunk.net.blocks))
+            self.assertTrue(all(isinstance(b, L.FusedResBlockExport) for b in m1_fused.blocks))
+            self.assertTrue(all(isinstance(b, L.FusedResBlockExport) for b in m2_fused.blocks))
+            # Live training modules are untouched!
+            self.assertTrue(all(isinstance(b, SL.ResBlock) for b in tr.net.blocks))
+            self.assertTrue(all(isinstance(b, SL.ResBlock) for b in t2.blocks))
+            self.assertEqual(list(n1.state_dict().keys()), n1_keys_before)
+            self.assertEqual(list(t2.state_dict().keys()), t2_keys_before)
+
+            with tempfile.TemporaryDirectory() as td:
+                L.export_onnx_arb(t0, tr, t2, td, dev="cpu", t1_node=True, t1_trunk=False, folded=True)
+                for fn, exp_blocks in (("tier1.onnx", 4), ("tier2.onnx", 2)):
+                    om = onnx.load(os.path.join(td, fn))
+                    ops = {n.op_type for n in om.graph.node}
+                    self.assertIn("AveragePool", ops, f"{fn} missing AveragePool (Lever C)")
+                    self.assertIn("MaxPool", ops, f"{fn} missing MaxPool (Lever C)")
+                    blk_avg = [n for n in om.graph.node if n.op_type == "AveragePool" and "/blocks/" in n.name]
+                    blk_max = [n for n in om.graph.node if n.op_type == "MaxPool" and "/blocks/" in n.name]
+                    self.assertEqual(len(blk_avg), exp_blocks, f"{fn} expected {exp_blocks} block AveragePool nodes")
+                    self.assertEqual(len(blk_max), exp_blocks, f"{fn} expected {exp_blocks} block MaxPool nodes")
+                    blk_red = [
+                        n.name for n in om.graph.node
+                        if n.op_type in ("ReduceMax", "ReduceMean") and "/blocks/" in n.name
+                    ]
+                    self.assertEqual(blk_red, [], f"{fn} still has Reduce ops inside ResBlocks: {blk_red}")
+                    if fn == "tier1.onnx":
+                        self.assertNotIn("ReduceMax", ops, "tier1.onnx should contain zero ReduceMax")
+                    for fop in R.FORBIDDEN_TRT10_OPS:
+                        self.assertNotIn(fop, ops)
+                res = R.verify_folded_parity(t0, tr, t2, td, t1_node=True, t1_trunk=False, batch=6, seed=1337)
+                for k, v in res["pt"].items():
+                    self.assertLess(v, 1e-5, f"Lever C full parity failed on {k}: {v:.3e}")
+        finally:
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = orig_norm, orig_gp, orig_se
+
+    def test_lever_a_t1_int8_qdq_export_and_cli(self):
+        """Verify Lever A (`--t1-int8`):
+        - Produces valid opset-17 `QuantizeLinear`/`DequantizeLinear` (INT8) on ONLY `PosNetArb`
+          `128->128` 3x3 convs (excluding stem, gpool-se 1x1, yh_base 1x1, T2 root 48->48, vhead, and all of tier2.onnx).
+        - Loads cleanly in ORT CPU and matches FP32 closely.
+        - Writes `"t1_int8": true` to `lattice.json` when enabled (and omits it when disabled).
+        - Works via both `reexport_arb24_fast.py --t1-int8 --cal-data` and `minions_lattice_learner.py --t1-int8`."""
+        orig_norm, orig_gp, orig_se = SL.NORM, SL.GPOOL, SL.GPOOL_SE
+        try:
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = "bn", True, True
+            torch.manual_seed(2026)
+            t0 = L.RosterT0Net().eval()
+            n1 = L.PosNetArb(128, 2).eval()
+            tr = L.TrunkArb(n1).eval()
+            t2 = L.T2NetArb(128, 48, 2, lview=True, energy_arch="conv3x3_pool", kid_move_gather=True).eval()
+
+            with tempfile.TemporaryDirectory() as td:
+                data_dir = os.path.join(td, "data")
+                _make_synthetic_arb_dir(data_dir, seed=77, n_rosters=4, n_t1=32, n_t2=16, n_e_groups=4)
+
+                # 1. Default FP16 export omits "t1_int8" and has ZERO Q/DQ nodes
+                out_fp16 = os.path.join(td, "out_fp16")
+                os.makedirs(out_fp16)
+                L.export_onnx_arb(t0, tr, t2, out_fp16, dev="cpu", t1_node=True, t1_trunk=False, folded=True)
+                with open(os.path.join(out_fp16, "lattice.json")) as f:
+                    lat_fp16 = json.load(f)
+                self.assertNotIn("t1_int8", lat_fp16)
+                m1_fp16 = onnx.load(os.path.join(out_fp16, "tier1.onnx"))
+                ops_fp16 = {n.op_type for n in m1_fp16.graph.node}
+                self.assertNotIn("QuantizeLinear", ops_fp16)
+                self.assertNotIn("DequantizeLinear", ops_fp16)
+
+                # 2. Direct Lever A export with calibration data
+                out_i8 = os.path.join(td, "out_i8")
+                os.makedirs(out_i8)
+                cal_in, eval_in, is_disj = L.load_t1_cal_inputs(t0, data_dir, n_samples=24, n_eval=8, seed=123, dev="cpu")
+                self.assertTrue(is_disj)
+                self.assertEqual(len(cal_in["rboard"]), 24)
+                self.assertEqual(len(eval_in["rboard"]), 8)
+
+                L.export_onnx_arb(
+                    t0, tr, t2, out_i8, dev="cpu",
+                    t1_node=True, t1_trunk=False, folded=True,
+                    t1_int8=True, t1_cal_inputs=cal_in,
+                )
+                with open(os.path.join(out_i8, "lattice.json")) as f:
+                    lat_i8 = json.load(f)
+                self.assertTrue(lat_i8.get("t1_int8"))
+                self.assertTrue(lat_i8.get("arb_folded"))
+
+                # Validate ONNX opset 17, checker, ZERO forbidden ops, and exact 4 quantized 128->128 convs
+                m1 = onnx.load(os.path.join(out_i8, "tier1.onnx"))
+                onnx.checker.check_model(m1)
+                opset = max((op.version for op in m1.opset_import if op.domain in ("", "ai.onnx")), default=0)
+                self.assertEqual(opset, 17)
+                inits = {t.name: t for t in m1.graph.initializer}
+                q_nodes = [n for n in m1.graph.node if n.op_type == "QuantizeLinear"]
+                dq_nodes = [n for n in m1.graph.node if n.op_type == "DequantizeLinear"]
+                dq_by_out = {n.output[0]: n for n in dq_nodes}
+                q_by_out = {n.output[0]: n for n in q_nodes}
+                q_convs = []
+                non_q_3x3_shapes = []
+                for n in m1.graph.node:
+                    if n.op_type != "Conv":
+                        continue
+                    if n.input[1] in dq_by_out:
+                        self.assertIn(n.input[0], dq_by_out)
+                        wq = q_by_out[dq_by_out[n.input[1]].input[0]]
+                        w_dims = list(inits[wq.input[0]].dims)
+                        self.assertEqual(w_dims, [128, 128, 3, 3], f"non-128->128 conv quantized: {n.name} {w_dims}")
+                        q_convs.append(n.name)
+                    else:
+                        self.assertNotIn(n.input[0], dq_by_out)
+                        w_t = inits.get(n.input[1])
+                        if w_t is not None and list(w_t.dims)[2:] == [3, 3]:
+                            non_q_3x3_shapes.append(list(w_t.dims))
+                # Exactly 4 quantized convs (2 PosNetArb ResBlocks x 2 convs), while stem (128,118,3,3)
+                # and all 4 T2 root 48->48 convs remain unquantized!
+                self.assertEqual(len(q_convs), 4)
+                self.assertEqual(len(q_nodes), 8)
+                self.assertEqual(len(dq_nodes), 8)
+                self.assertIn([48, 48, 3, 3], non_q_3x3_shapes)
+                self.assertEqual(non_q_3x3_shapes.count([48, 48, 3, 3]), 4)
+                self.assertTrue(any(s[0] == 128 and s[1] != 128 for s in non_q_3x3_shapes), "stem conv missing")
+                # All zero-points are INT8
+                for qn in q_nodes:
+                    self.assertEqual(inits[qn.input[2]].data_type, onnx.TensorProto.INT8)
+                # tier2.onnx and t0.onnx MUST have ZERO Q/DQ nodes
+                for fn in ("t0.onnx", "tier2.onnx"):
+                    ops_other = {n.op_type for n in onnx.load(os.path.join(out_i8, fn)).graph.node}
+                    self.assertNotIn("QuantizeLinear", ops_other)
+                    self.assertNotIn("DequantizeLinear", ops_other)
+
+                # Verify ORT CPU loads & runs cleanly with good accuracy vs FP32
+                vres = R.verify_t1_int8_export(
+                    t0, tr, t2, out_i8, eval_in, eval_is_disjoint=True, t1_node=True, t1_trunk=False
+                )
+                self.assertEqual(vres["t1_int8_acc"]["n_qdq_convs"], 4)
+                self.assertLess(vres["t1_int8_acc"]["v1_mae"], 0.05)
+
+                # 3. Verify reexport_arb24_fast.py --t1-int8 --cal-data end-to-end
+                ckpt_dir = os.path.join(td, "ckpt")
+                os.makedirs(ckpt_dir)
+                torch.save(t0.state_dict(), os.path.join(ckpt_dir, "t0.pt"))
+                torch.save(n1.state_dict(), os.path.join(ckpt_dir, "net.pt"))
+                torch.save(t2.state_dict(), os.path.join(ckpt_dir, "t2.pt"))
+                with open(os.path.join(ckpt_dir, "meta.json"), "w") as f:
+                    json.dump({
+                        "arb_roster": True, "t1_arch": "pos:128x2", "arch": "48x2",
+                        "norm": "bn", "gpool": True, "gpool_se": True,
+                        "energy_arch": "conv3x3_pool", "kid_move_gather": True, "t1_node": True,
+                    }, f)
+                reexp_out = os.path.join(td, "reexp_i8")
+                rres = R.reexport_dir(ckpt_dir, dst_dir=reexp_out, verify=True, t1_int8=True, cal_data=data_dir, cal_samples=24)
+                self.assertEqual(rres["t1_int8_acc"]["n_qdq_convs"], 4)
+                with open(os.path.join(reexp_out, "lattice.json")) as f:
+                    self.assertTrue(json.load(f).get("t1_int8"))
+
+                # 4. Verify minions_lattice_learner.py --t1-int8 --export-only CLI end-to-end
+                cli_out = os.path.join(td, "cli_i8")
+                os.makedirs(cli_out)
+                script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "minions_lattice_learner.py")
+                env = dict(os.environ)
+                env["CUDA_VISIBLE_DEVICES"] = ""
+                env["MINIONS_N"] = "10"
+                proc = subprocess.run(
+                    [
+                        sys.executable, script,
+                        "--arb-roster", "--export-only", "--t1-int8",
+                        "--t0", os.path.join(ckpt_dir, "t0.pt"),
+                        "--t1", os.path.join(ckpt_dir, "net.pt"),
+                        "--init", os.path.join(ckpt_dir, "t2.pt"),
+                        "--data", data_dir,
+                        "--t1-arch", "pos:128x2", "--arch", "48x2",
+                        "--lview", "--t1-node", "--gpool", "--gpool-se", "--kid-move-gather",
+                        "--energy-arch", "conv3x3_pool",
+                        "--out", cli_out,
+                    ],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 0, f"CLI --t1-int8 failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+                with open(os.path.join(cli_out, "lattice.json")) as f:
+                    self.assertTrue(json.load(f).get("t1_int8"))
+                with open(os.path.join(cli_out, "meta.json")) as f:
+                    self.assertTrue(json.load(f).get("t1_int8"))
+                m1_cli = onnx.load(os.path.join(cli_out, "tier1.onnx"))
+                self.assertEqual(sum(1 for n in m1_cli.graph.node if n.op_type == "QuantizeLinear"), 8)
+        finally:
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = orig_norm, orig_gp, orig_se
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

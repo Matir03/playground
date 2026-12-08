@@ -2994,6 +2994,103 @@ class T0ExportFolded(nn.Module):
         return t0_ctx, t0_slot, r_final48, r_reinf48, r_tbl16, r_slot_fc, r_stat_b
 
 
+class FusedResBlockExport(nn.Module):
+    """Export-only lossless replacement for `ResBlock` using 4D `avg_pool2d` + `max_pool2d`
+    and a single fused `Conv2d(2C -> 2C or C, 1x1)` (Lever C).
+
+    Algebraically identical to `ResBlock`:
+      - `gp + se`: `gate = 1.0 + tanh(s); y = y * gate + g * gate` (exact FMA form)
+      - `gp` only: `y = y + g`
+      - `se` only: `y = y * (1.0 + tanh(s))`
+    Never mutates `orig` (deep-copies submodules and clones fused weights).
+    """
+
+    def __init__(self, orig: ResBlock, board_n: int = N):
+        super().__init__()
+        self.board_n = int(board_n)
+        self.pre = bool(orig.pre)
+        self.c1 = copy.deepcopy(orig.c1)
+        self.c2 = copy.deepcopy(orig.c2)
+        if self.pre:
+            self.n1 = copy.deepcopy(orig.n1)
+            self.n2 = copy.deepcopy(orig.n2)
+        else:
+            self.b1 = copy.deepcopy(orig.b1)
+            self.b2 = copy.deepcopy(orig.b2)
+
+        self.ch = int(orig.c1.out_channels)
+        self.has_gp = orig.gp is not None
+        self.has_se = orig.se is not None
+        dev = orig.c1.weight.device
+        dtype = orig.c1.weight.dtype
+        if self.has_gp and self.has_se:
+            self.gp_se_conv = nn.Conv2d(2 * self.ch, 2 * self.ch, kernel_size=1, bias=True, device=dev, dtype=dtype)
+            with torch.no_grad():
+                w = torch.cat([orig.gp.weight.detach(), orig.se.weight.detach()], dim=0)
+                b = torch.cat([orig.gp.bias.detach(), orig.se.bias.detach()], dim=0)
+                self.gp_se_conv.weight.copy_(w[:, :, None, None])
+                self.gp_se_conv.bias.copy_(b)
+        elif self.has_gp:
+            self.gp_se_conv = nn.Conv2d(2 * self.ch, self.ch, kernel_size=1, bias=True, device=dev, dtype=dtype)
+            with torch.no_grad():
+                self.gp_se_conv.weight.copy_(orig.gp.weight.detach()[:, :, None, None])
+                self.gp_se_conv.bias.copy_(orig.gp.bias.detach())
+        elif self.has_se:
+            self.gp_se_conv = nn.Conv2d(2 * self.ch, self.ch, kernel_size=1, bias=True, device=dev, dtype=dtype)
+            with torch.no_grad():
+                self.gp_se_conv.weight.copy_(orig.se.weight.detach()[:, :, None, None])
+                self.gp_se_conv.bias.copy_(orig.se.bias.detach())
+        else:
+            self.gp_se_conv = None
+
+    def _apply_pool(self, y):
+        if self.gp_se_conv is None:
+            return y
+        k = (self.board_n, self.board_n)
+        pool = torch.cat([F.avg_pool2d(y, k), F.max_pool2d(y, k)], dim=1)
+        gs = self.gp_se_conv(pool)
+        if self.has_gp and self.has_se:
+            g, s = torch.split(gs, self.ch, dim=1)
+            gate = 1.0 + torch.tanh(s)
+            return y * gate + g * gate
+        if self.has_gp:
+            return y + gs
+        return y * (1.0 + torch.tanh(gs))
+
+    def forward(self, x):
+        if self.pre:
+            y = self._apply_pool(F.relu(self.n2(self.c1(F.relu(self.n1(x))))))
+            return x + self.c2(y)
+        y = self._apply_pool(F.relu(self.b1(self.c1(x))))
+        y = self.b2(self.c2(y))
+        return F.relu(x + y)
+
+
+def fuse_resblocks_for_export(module, board_n=N):
+    """Return an export-only deep copy of `module` with every `ResBlock` that has `gp` or `se`
+    replaced by `FusedResBlockExport` (Lever C). NEVER mutates `module` in-place!"""
+    if isinstance(module, ResBlock):
+        if module.gp is not None or module.se is not None:
+            return FusedResBlockExport(module, board_n=board_n)
+        return copy.deepcopy(module)
+
+    cloned = copy.deepcopy(module)
+
+    def _replace(mod):
+        for name, child in list(mod.named_children()):
+            if isinstance(child, ResBlock) and (child.gp is not None or child.se is not None):
+                fused = FusedResBlockExport(child, board_n=board_n)
+                if isinstance(mod, nn.ModuleList):
+                    mod[int(name)] = fused
+                else:
+                    setattr(mod, name, fused)
+            else:
+                _replace(child)
+
+    _replace(cloned)
+    return cloned
+
+
 class Tier1ExportArbFolded(nn.Module):
     """Folded `tier1.onnx` export wrapper for `arb24` `V3b` (GPU TRT EP).
 
@@ -3004,9 +3101,9 @@ class Tier1ExportArbFolded(nn.Module):
       `v1: f32[B]` (sigmoid), `h: f16[B, ch, N, N]` (pre-ReLU folded `yh_base`).
     """
 
-    def __init__(self, trunk, t2=None, use_t2_value=True, pos_value=True, folded=None, fp16_out=True):
+    def __init__(self, trunk, t2=None, use_t2_value=True, pos_value=True, folded=None, fp16_out=True, fuse_gpool_se=True):
         super().__init__()
-        self.trunk = trunk
+        self.trunk = fuse_resblocks_for_export(trunk) if fuse_gpool_se else trunk
         self.pos_value = bool(pos_value)
         self.fp16_out = bool(fp16_out)
         self.has_folded = t2 is not None or folded is not None
@@ -3019,7 +3116,7 @@ class Tier1ExportArbFolded(nn.Module):
             self.register_buffer("w_t0_ctx", f["w_t0_ctx"].clone(), persistent=False)
             self.register_buffer("bn_bias", f["bn_bias"].clone(), persistent=False)
             if self.use_t2_value:
-                self.blocks = t2.blocks
+                self.blocks = fuse_resblocks_for_export(t2.blocks) if fuse_gpool_se else t2.blocks
                 self.vconv = t2.vconv
                 self.vfc = t2.vfc
                 self.vhead_res = t2.vhead_res
@@ -3068,7 +3165,7 @@ class Tier2ExportArbFolded(nn.Module):
     and computes ALL kid heads purely on the `K` sparse kids, with 16-aligned `utbl16: f16[U, 24, 16]`.
     """
 
-    def __init__(self, t2, folded=None):
+    def __init__(self, t2, folded=None, fuse_gpool_se=True):
         super().__init__()
         self.ch = int(t2.ch)
         self.kid_adv = bool(t2.kid_adv)
@@ -3082,7 +3179,7 @@ class Tier2ExportArbFolded(nn.Module):
         self.register_buffer("flags_48_lut", f["flags_48_lut"].clone(), persistent=False)  # [64, ch]
         self.register_buffer("w_scal_t", f["w_scal"].T.clone(), persistent=False)  # [18, ch]
 
-        self.blocks = t2.blocks
+        self.blocks = fuse_resblocks_for_export(t2.blocks) if fuse_gpool_se else t2.blocks
 
         # Kid weights stored as [67, 2, ch] and bias [67, 2]
         w_k = t2.kid.weight.detach().float().to(dev)[:, :, 0, 0]  # [134, ch]
@@ -3371,9 +3468,263 @@ def export_tier2_onnx_arb_folded(t2, out_path, dev, folded=None):
     )
 
 
-def export_onnx_arb(t0_net, trunk, t2, out, dev, value_prior_tau=0.0, t1_node=False, t1_trunk=False, folded=True):
+T1_INT8_CAL_SAMPLES = 512
+T1_INT8_PERCENTILE = 99.99
+T1_INT8_TARGET_CH = 128
+
+
+def find_t1_int8_target_convs(model, target_ch=T1_INT8_TARGET_CH):
+    """Return `[(node_idx, node), ...]` for ONLY the `target_ch -> target_ch` 3x3 ResBlock convs
+    inside `PosNetArb` (excluding stem, gpool-se 1x1 convs, yh_base 1x1 convs, T2 root 6x48 blocks,
+    vhead/vhead_res, and ehead)."""
+    from onnx import numpy_helper
+
+    inits = {t.name: numpy_helper.to_array(t) for t in model.graph.initializer}
+    ch = int(target_ch)
+    targets = []
+    for idx, n in enumerate(model.graph.node):
+        if n.op_type != "Conv" or len(n.input) < 2:
+            continue
+        w = inits.get(n.input[1])
+        if w is None or w.ndim != 4 or w.shape != (ch, ch, 3, 3):
+            continue
+        nm = n.name or ""
+        if any(skip in nm for skip in ("/stem/", "/ehead/", "/vhead_res/", "/head/", "/c1_1/", "/c2_1/")):
+            continue
+        targets.append((idx, n))
+    return targets
+
+
+def sample_t1_cal_inputs_from_set(t0_net, xs1, n_samples=T1_INT8_CAL_SAMPLES, seed=20261208):
+    """Sample up to `n_samples` real `arb24` T1 positions from an `ArbT1Set` and run `t0_net`
+    in eval FP32 to build the exact `tier1.onnx` input dict of CPU numpy arrays."""
+    n_avail = len(xs1)
+    if n_avail == 0:
+        raise ValueError("--t1-int8 requires at least 1 T1 calibration record")
+    k = min(n_avail, int(n_samples))
+    rng = np.random.default_rng(seed)
+    sel = rng.choice(n_avail, size=k, replace=False)
+    sel_t = torch.from_numpy(sel.astype(np.int64)).to(xs1.rids.device)
+    was_train = t0_net.training
+    t0_net.eval()
+    cols = {name: [] for name in ("rboard", "rterr", "rscal", "rreinf", "rtbl", "rt0_ctx")}
+    try:
+        with torch.no_grad(), _fp32():
+            for s in range(0, k, 256):
+                rb, rt, rs, rr, rtbl, rt0_ctx = xs1.batch_inputs(t0_net, sel_t[s : s + 256])
+                cols["rboard"].append(rb.cpu().numpy().astype(np.int32, copy=False))
+                cols["rterr"].append(rt.cpu().numpy().astype(np.int32, copy=False))
+                cols["rscal"].append(rs.cpu().numpy().astype(np.float32, copy=False))
+                cols["rreinf"].append(rr.cpu().numpy().astype(np.float32, copy=False))
+                cols["rtbl"].append(rtbl.cpu().numpy().astype(np.float32, copy=False))
+                cols["rt0_ctx"].append(rt0_ctx.cpu().numpy().astype(np.float32, copy=False))
+    finally:
+        t0_net.train(was_train)
+    return {name: np.ascontiguousarray(np.concatenate(parts, axis=0)) for name, parts in cols.items()}
+
+
+def load_t1_cal_inputs(t0_net, data_dirs, n_samples=T1_INT8_CAL_SAMPLES, n_eval=0, seed=20261208, dev="cpu"):
+    """Load real `arb24` T1 (`MSTA`, `stage == 0`) records from `data_dirs`, run `t0_net` in eval FP32,
+    and return `cal_inputs` (or `(cal_inputs, eval_inputs, eval_is_disjoint)` when `n_eval > 0`)."""
+    dirs = [data_dirs] if isinstance(data_dirs, str) else list(data_dirs)
+    bank = RosterBank()
+    recs, rids, _ = load_t1_arb(dirs, bank)
+    if len(recs):
+        keep = recs["stage"] == 0
+        recs = recs[keep]
+        rids = rids[keep]
+    n_avail = len(recs)
+    if n_avail == 0:
+        raise ValueError(f"--t1-int8 calibration found 0 stage-0 T1 records in {dirs}")
+
+    rng = np.random.default_rng(seed)
+    n_cal = min(n_avail, int(n_samples))
+    perm = rng.permutation(n_avail)
+    cal_idx = perm[:n_cal]
+    stat_np = bank.static_numpy()
+
+    def _pack(idxs):
+        sub = recs[idxs]
+        rs = stat_np[rids[idxs]]  # [M, 24, 15] float32
+        was_train = t0_net.training
+        t0_net.eval()
+        ctx_parts = []
+        try:
+            with torch.no_grad(), _fp32():
+                for s in range(0, len(idxs), 256):
+                    rs_t = torch.from_numpy(np.ascontiguousarray(rs[s : s + 256], dtype=np.float32)).to(dev)
+                    t0_ctx, _ = t0_net(rs_t)
+                    ctx_parts.append(t0_ctx.cpu().numpy().astype(np.float32, copy=False))
+        finally:
+            t0_net.train(was_train)
+        return {
+            "rboard": np.ascontiguousarray(sub["rboard"], dtype=np.int32),
+            "rterr": np.ascontiguousarray(sub["rterr"], dtype=np.int32),
+            "rscal": np.ascontiguousarray(sub["rscal"], dtype=np.float32),
+            "rreinf": np.ascontiguousarray(sub["rreinf"], dtype=np.float32),
+            "rtbl": np.ascontiguousarray(rs[:, :, :D_UNIT], dtype=np.float32),
+            "rt0_ctx": np.ascontiguousarray(np.concatenate(ctx_parts, axis=0), dtype=np.float32),
+        }
+
+    cal_inputs = _pack(cal_idx)
+    if int(n_eval) <= 0:
+        return cal_inputs
+    if n_avail > n_cal:
+        ev_idx = perm[n_cal : n_cal + min(int(n_eval), n_avail - n_cal)]
+        return cal_inputs, _pack(ev_idx), True
+    ev_idx = cal_idx[: min(int(n_eval), n_cal)]
+    return cal_inputs, _pack(ev_idx), False
+
+
+def quantize_t1_onnx_int8_qdq(
+    src_onnx,
+    dst_onnx,
+    cal_inputs,
+    target_ch=T1_INT8_TARGET_CH,
+    percentile=T1_INT8_PERCENTILE,
+    batch_size=256,
+    ort_threads=0,
+):
+    """Insert opset-17 symmetric INT8 Q/DQ (`QuantizeLinear` + `DequantizeLinear`) ONLY on
+    `PosNetArb`'s `target_ch -> target_ch` 3x3 ResBlock convs (`t1_lc_int8_128only` recipe).
+
+    - Per-channel (axis=0) symmetric INT8 weights
+    - Per-tensor symmetric INT8 activations calibrated at `percentile` (default 99.99%) on `cal_inputs`
+    - Keeps stem, gpool-se, yh_base, T2 root 6x48 blocks, and vhead untouched in pure FP16/FP32.
+    - Runs ORT calibration on CPU EP so live GPU memory is never touched.
+    """
+    import tempfile
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+    import onnxruntime as ort
+
+    m = onnx.load(src_onnx)
+    targets = find_t1_int8_target_convs(m, target_ch=target_ch)
+    if not targets:
+        raise ValueError(
+            f"--t1-int8 found 0 target {target_ch}->{target_ch} 3x3 PosNetArb Conv nodes in {src_onnx}"
+        )
+    target_idx_set = {idx for idx, _ in targets}
+    tap_names = sorted({n.input[0] for _, n in targets})
+
+    # Calibrate exact activation percentile scales on CPU ORT
+    m_tap = copy.deepcopy(m)
+    orig_outs = {o.name for o in m_tap.graph.output}
+    for tn in tap_names:
+        if tn not in orig_outs:
+            m_tap.graph.output.append(helper.make_tensor_value_info(tn, TensorProto.FLOAT, None))
+
+    n_cal = int(len(cal_inputs["rboard"]))
+    if n_cal == 0:
+        raise ValueError("--t1-int8 calibration requires non-empty cal_inputs")
+
+    pcts = {tn: [] for tn in tap_names}
+    with tempfile.TemporaryDirectory() as td:
+        tap_path = os.path.join(td, "_t1_cal_tap.onnx")
+        onnx.save(m_tap, tap_path)
+        so = ort.SessionOptions()
+        if ort_threads > 0:
+            so.intra_op_num_threads = int(ort_threads)
+            so.inter_op_num_threads = 1
+        sess = ort.InferenceSession(tap_path, so, providers=["CPUExecutionProvider"])
+        in_names = [i.name for i in sess.get_inputs()]
+        bs = max(1, int(batch_size))
+        for s in range(0, n_cal, bs):
+            feed = {k: cal_inputs[k][s : s + bs] for k in in_names}
+            outs = sess.run(tap_names, feed)
+            for tn, arr in zip(tap_names, outs):
+                a = np.abs(arr.astype(np.float32, copy=False)).ravel()
+                pcts[tn].append(float(np.percentile(a, percentile)))
+        del sess
+
+    act_scales = {tn: max(max(vals), 1e-6) for tn, vals in pcts.items()}
+
+    # Insert opset-17 INT8 Q/DQ nodes ONLY on target_idx_set Conv nodes
+    inits = {t.name: numpy_helper.to_array(t) for t in m.graph.initializer}
+    qmax = 127.0
+    new_nodes = []
+    new_inits = []
+    q_idx = 0
+    for idx, n in enumerate(m.graph.node):
+        if idx not in target_idx_set:
+            new_nodes.append(n)
+            continue
+        x_name = n.input[0]
+        w_name = n.input[1]
+        w = inits[w_name].astype(np.float32, copy=False)
+        c_out = int(w.shape[0])
+        tag = f"t1_i8_qdq_{q_idx}"
+        q_idx += 1
+
+        # Per-tensor symmetric INT8 activation Q -> DQ
+        x_scale = np.array(max(act_scales[x_name] / qmax, 1e-6), dtype=np.float32)
+        xs_n, xz_n, xq_n, xdq_n = f"{tag}_xs", f"{tag}_xz", f"{tag}_xq", f"{tag}_xdq"
+        new_inits.append(numpy_helper.from_array(x_scale, name=xs_n))
+        new_inits.append(numpy_helper.from_array(np.zeros((), dtype=np.int8), name=xz_n))
+        new_nodes.append(helper.make_node("QuantizeLinear", [x_name, xs_n, xz_n], [xq_n], name=f"{tag}_x_q"))
+        new_nodes.append(helper.make_node("DequantizeLinear", [xq_n, xs_n, xz_n], [xdq_n], name=f"{tag}_x_dq"))
+
+        # Per-channel (axis=0) symmetric INT8 weight Q -> DQ
+        w_max = np.maximum(np.abs(w).reshape(c_out, -1).max(axis=1), 1e-7)
+        w_scale = (w_max / qmax).astype(np.float32)
+        ws_n, wz_n, wq_n, wdq_n = f"{tag}_ws", f"{tag}_wz", f"{tag}_wq", f"{tag}_wdq"
+        new_inits.append(numpy_helper.from_array(w_scale, name=ws_n))
+        new_inits.append(numpy_helper.from_array(np.zeros((c_out,), dtype=np.int8), name=wz_n))
+        new_nodes.append(helper.make_node("QuantizeLinear", [w_name, ws_n, wz_n], [wq_n], name=f"{tag}_w_q", axis=0))
+        new_nodes.append(helper.make_node("DequantizeLinear", [wq_n, ws_n, wz_n], [wdq_n], name=f"{tag}_w_dq", axis=0))
+
+        n_copy = copy.deepcopy(n)
+        n_copy.input[0] = xdq_n
+        n_copy.input[1] = wdq_n
+        new_nodes.append(n_copy)
+
+    del m.graph.node[:]
+    m.graph.node.extend(new_nodes)
+    m.graph.initializer.extend(new_inits)
+
+    dst_abs = os.path.abspath(dst_onnx)
+    dst_dir = os.path.dirname(dst_abs)
+    os.makedirs(dst_dir, exist_ok=True)
+    fd, tmp_out = tempfile.mkstemp(prefix=".t1_int8_", suffix=".onnx", dir=dst_dir)
+    os.close(fd)
+    try:
+        onnx.save(m, tmp_out)
+        os.replace(tmp_out, dst_abs)
+    except Exception:
+        if os.path.exists(tmp_out):
+            os.remove(tmp_out)
+        raise
+
+    return {
+        "n_convs": len(targets),
+        "n_cal": n_cal,
+        "target_ch": int(target_ch),
+        "percentile": float(percentile),
+    }
+
+
+def export_onnx_arb(
+    t0_net,
+    trunk,
+    t2,
+    out,
+    dev,
+    value_prior_tau=0.0,
+    t1_node=False,
+    t1_trunk=False,
+    folded=True,
+    t1_int8=False,
+    t1_cal_inputs=None,
+):
     """Export `t0.onnx`, `tier1.onnx`, `tier2.onnx`, and `lattice.json` for `arb24`.
-    Defaults to lossless `V3b` Folded + UltraSparse (`folded=True`, `arb_folded: true`)."""
+    Defaults to lossless `V3b` Folded + UltraSparse + Lever C fused 4D gpool-se (`folded=True`, `arb_folded: true`).
+    When `t1_int8=True`, quantizes ONLY `PosNetArb`'s `128->128` 3x3 convs in `tier1.onnx` via opset-17 INT8 Q/DQ
+    calibrated on `t1_cal_inputs` and writes `"t1_int8": true` into `lattice.json`."""
+    if t1_int8:
+        if not folded:
+            raise ValueError("--t1-int8 requires folded=True")
+        if t1_cal_inputs is None:
+            raise ValueError("--t1-int8 requires t1_cal_inputs (real arb24 T1 calibration positions)")
     t0_net.eval()
     trunk.eval()
     t2.eval()
@@ -3397,6 +3748,7 @@ def export_onnx_arb(t0_net, trunk, t2, out, dev, value_prior_tau=0.0, t1_node=Fa
         "v1": {0: "b"},
         "h": {0: "b"},
     }
+    t1_path = os.path.join(out, "tier1.onnx")
     if folded:
         f_w = fold_t2_arb_weights(t2)
         export_t0_onnx_folded(t0_net, t2, os.path.join(out, "t0.onnx"), dev, folded=f_w)
@@ -3406,20 +3758,26 @@ def export_onnx_arb(t0_net, trunk, t2, out, dev, value_prior_tau=0.0, t1_node=Fa
         torch.onnx.export(
             t1_mod,
             t1_inputs,
-            os.path.join(out, "tier1.onnx"),
+            t1_path,
             input_names=["rboard", "rterr", "rscal", "rreinf", "rtbl", "rt0_ctx"],
             output_names=["v1", "h"],
             dynamic_axes=t1_dyn,
             opset_version=17,
             dynamo=False,
         )
+        if t1_int8:
+            qinfo = quantize_t1_onnx_int8_qdq(t1_path, t1_path, t1_cal_inputs)
+            print(
+                f"t1_int8: quantized {qinfo['n_convs']} PosNetArb {qinfo['target_ch']}->{qinfo['target_ch']} 3x3 convs "
+                f"(opset 17 INT8 Q/DQ, {qinfo['n_cal']} cal samples @ p{qinfo['percentile']})"
+            )
         export_tier2_onnx_arb_folded(t2, os.path.join(out, "tier2.onnx"), dev, folded=f_w)
     else:
         export_t0_onnx(t0_net, os.path.join(out, "t0.onnx"), dev)
         torch.onnx.export(
             Tier1ExportArb(trunk, None if t1_trunk else t2, pos_value=not t1_node).to(dev).eval(),
             t1_inputs,
-            os.path.join(out, "tier1.onnx"),
+            t1_path,
             input_names=["rboard", "rterr", "rscal", "rreinf", "rtbl", "rt0_ctx"],
             output_names=["v1", "h"],
             dynamic_axes=t1_dyn,
@@ -3445,6 +3803,8 @@ def export_onnx_arb(t0_net, trunk, t2, out, dev, value_prior_tau=0.0, t1_node=Fa
         meta["arb_folded"] = True
         meta["c_hs"] = int(t2.ch)
         meta["d_unit_pad"] = D_UNIT_PAD
+    if t1_int8:
+        meta["t1_int8"] = True
     if value_prior_tau > 0:
         meta["value_prior_tau"] = value_prior_tau
     with open(os.path.join(out, "lattice.json"), "w") as f:
@@ -6666,6 +7026,7 @@ def _run_arb_roster_main(
     opt_save_info = None
     opt_warm_loaded = False
     opt_sched_name = ""
+    t1_cal_source = [None]
 
     def save(meta):
         torch.save(t0_net.state_dict(), os.path.join(args.out, "t0.pt"))
@@ -6676,11 +7037,25 @@ def _run_arb_roster_main(
             compat_out = dict(compat_)
             compat_out["bn_stats_crc"] = _bn_stats_crc(net1, t2, t0_net)
             torch.save({"compat": compat_out, "state_dict": opt_.state_dict()}, os.path.join(args.out, "opt.pt"))
+        t1_cal_inputs = None
+        if args.t1_int8:
+            if t1_cal_source[0] is not None:
+                t1_cal_inputs = sample_t1_cal_inputs_from_set(
+                    t0_net, t1_cal_source[0], n_samples=T1_INT8_CAL_SAMPLES, seed=args.seed or 20261208
+                )
+            elif args.data:
+                t1_cal_inputs = load_t1_cal_inputs(
+                    t0_net, args.data, n_samples=T1_INT8_CAL_SAMPLES, seed=args.seed or 20261208, dev=dev
+                )
+            else:
+                sys.exit("--t1-int8 requires --data <gen_dir> with T1 records for calibration")
         export_onnx_arb(
             t0_net, trunk, t2, args.out, dev,
             value_prior_tau=args.value_prior_tau,
             t1_node=args.t1_node,
             t1_trunk=args.t1_trunk,
+            t1_int8=args.t1_int8,
+            t1_cal_inputs=t1_cal_inputs,
         )
         extra_meta = {
             "arb_roster": True,
@@ -6702,6 +7077,8 @@ def _run_arb_roster_main(
             extra_meta["t1_trunk"] = True
         if args.t1_node:
             extra_meta["t1_node"] = True
+        if args.t1_int8:
+            extra_meta["t1_int8"] = True
         if _sl.GPOOL:
             extra_meta["gpool"] = True
         if _sl.GPOOL_SE:
@@ -6817,6 +7194,7 @@ def _run_arb_roster_main(
     ds.per_record_norm = args.t2_per_record_norm
     ds.stage_weights = t2_stage_weights
     xs1 = ArbT1Set(r1, t1_rids, bank, dev)
+    t1_cal_source[0] = xs1
     ys1 = torch.from_numpy(r1["target"].astype(np.float32)).to(dev)
     out1_np, has_out1_np = outcome_value_discounted(r1) if args.outcome_discount else _sl.outcome_value(r1)
     has_out1 = torch.from_numpy(has_out1_np).to(dev)
@@ -7524,6 +7902,7 @@ def main():
     ap.add_argument("--outcome-discount", action="store_true", help="discount --outcome-weight targets to exact steps.rs terminal_value scale (DEPTH_LAMBDA=0.5, MAX_TURNS=30) using rec['turn'] + (outcome >> 2); default False keeps raw {0, 0.5, 1} parity")
     ap.add_argument("--t1-trunk", action="store_true", help="tier 1 is the trunk's own value head, trained on the tier-1 targets alone (not the tier-2 node value, whose rooted records carry best-completion targets); overrides --t1-node / --lview's position value for export")
     ap.add_argument("--t1-node", action="store_true", help="--lview: export tier 1 as the node value at the root (as --t1-from-t2) instead of the position-value output")
+    ap.add_argument("--t1-int8", action="store_true", help="opt-in INT8 Q/DQ (opset 17) on PosNetArb 128->128 3x3 ResBlock convs in tier1.onnx (calibrated at 99.99%% percentile on 512 real arb24 T1 positions; writes t1_int8: true to lattice.json; default off)")
     ap.add_argument("--teacher", help="an old-view lattice net dir (net.pt, t2.pt, meta.json): tier-2 targets are its outputs on the same nodes (records need --teacher-view .old files); the position value learns its tier-1 value")
     ap.add_argument("--energy-weight", type=float, default=1.0)
     ap.add_argument("--energy-arch", choices=("orig", "conv3x3_pool"), default=None,
@@ -7750,6 +8129,8 @@ def main():
             hex_planes, t1_rich_head, pos_tf, vhead_res, kid_move_gather, kid_adv,
             t2_stage_weights, use_ow_ramp,
         )
+    if args.t1_int8:
+        sys.exit("--t1-int8 requires --arb-roster")
     if args.n_scalars is not None:
         n_scalars = int(args.n_scalars)
     else:

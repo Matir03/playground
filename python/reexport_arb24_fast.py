@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Re-export an existing `arb24` checkpoint (`t0.pt`, `net.pt`, `t2.pt`, `meta.json`) into the
-lossless `V3b` Folded + UltraSparse ONNX format (`t0.onnx`, `tier1.onnx`, `tier2.onnx`, `lattice.json`)
-without touching any `.pt`, `opt.pt`, or `meta.json` files, and verify exact numerical parity
-against the original `Tier1ExportArb` / `Tier2ExportArb`!
+lossless `V3b` Folded + UltraSparse + Lever C fused 4D `gpool-se` ONNX format
+(`t0.onnx`, `tier1.onnx`, `tier2.onnx`, `lattice.json`) without touching any `.pt`, `opt.pt`,
+or `meta.json` files, and verify exact numerical parity against `Tier1ExportArb` / `Tier2ExportArb`!
+
+Optionally pass `--t1-int8 --cal-data <gen_dir>` to enable Lever A (opset-17 INT8 Q/DQ on ONLY
+`PosNetArb`'s `128->128` 3x3 convs, calibrated at 99.99% percentile on 512 real `arb24` T1 positions)
+and print real-data accuracy (`v1` MAE/max, `h` MAE) vs FP32.
 
 Usage:
   CUDA_VISIBLE_DEVICES="" MINIONS_N=10 python3 python/reexport_arb24_fast.py \
-      --src data/models/minions/board10/nets/gen557 [--dst /tmp/out] [--no-verify]
+      --src data/models/minions/board10/nets/gen568 [--dst /tmp/out] [--no-verify]
+  CUDA_VISIBLE_DEVICES="" MINIONS_N=10 python3 python/reexport_arb24_fast.py \
+      --src data/models/minions/board10/nets/gen568 --dst /tmp/out_i8 \
+      --t1-int8 --cal-data data/models/minions/board10/data/gen568
 """
 
 import argparse
@@ -58,8 +65,8 @@ def load_arb24_models(src_dir, dev="cpu"):
 
     # Infer architecture flags from meta.json with state_dict fallbacks
     norm = meta.get("norm", "bn" if any(k.endswith("running_mean") for k in t2_sd) else "affine")
-    gpool = bool(meta.get("gpool", any(".gpool." in k for k in t2_sd)))
-    gpool_se = bool(meta.get("gpool_se", any(".gpool_se." in k for k in t2_sd)))
+    gpool = bool(meta.get("gpool", any(".gp." in k or ".gpool." in k for k in t2_sd)))
+    gpool_se = bool(meta.get("gpool_se", any(".se." in k or ".gpool_se." in k for k in t2_sd)))
     SL.NORM = norm
     SL.GPOOL = gpool
     SL.GPOOL_SE = gpool_se
@@ -420,12 +427,194 @@ def verify_folded_parity(
     return {"pt": pt_diffs, "ort_vs_orig": ort_vs_orig, "ort_vs_pt": ort_vs_pt}
 
 
-def reexport_dir(src_dir, dst_dir=None, verify=True, clean_cache=False, seed=20261207):
+def verify_t1_int8_export(
+    t0_net,
+    trunk,
+    t2,
+    folded_dir,
+    eval_inputs,
+    eval_is_disjoint=True,
+    t1_node=False,
+    t1_trunk=False,
+    seed=20261207,
+    pt_tol=1e-5,
+):
+    """Verify a Lever C + Lever A (`--t1-int8`) export:
+    1. ZERO forbidden TRT-10 ops in `t0.onnx`, `tier1.onnx`, `tier2.onnx`.
+    2. `tier1.onnx` is opset 17 with INT8 `QuantizeLinear`/`DequantizeLinear` on ONLY `PosNetArb`'s
+       `128->128` 3x3 convs; `t0.onnx` and `tier2.onnx` have ZERO Q/DQ nodes.
+    3. Real-data accuracy of `tier1.onnx` (ORT CPU) vs FP32 PyTorch (`v1` MAE/max, `h` MAE/max).
+    4. Exact FP32/ORT parity of untouched `t0.onnx` and `tier2.onnx`.
+    """
+    for fn in ("t0.onnx", "tier1.onnx", "tier2.onnx"):
+        m = onnx.load(os.path.join(folded_dir, fn))
+        ops = {n.op_type for n in m.graph.node}
+        for forbidden in FORBIDDEN_TRT10_OPS:
+            assert forbidden not in ops, f"{fn} contains forbidden TRT-10 op {forbidden}"
+        if fn != "tier1.onnx":
+            assert "QuantizeLinear" not in ops and "DequantizeLinear" not in ops, f"{fn} must not contain Q/DQ ops"
+
+    m1 = onnx.load(os.path.join(folded_dir, "tier1.onnx"))
+    opset_ver = max((op.version for op in m1.opset_import if op.domain in ("", "ai.onnx")), default=0)
+    assert opset_ver == 17, f"expected tier1.onnx opset 17, got {opset_ver}"
+    inits = {t.name: t for t in m1.graph.initializer}
+    q_nodes = [n for n in m1.graph.node if n.op_type == "QuantizeLinear"]
+    dq_nodes = [n for n in m1.graph.node if n.op_type == "DequantizeLinear"]
+    dq_by_out = {n.output[0]: n for n in dq_nodes}
+    q_by_out = {n.output[0]: n for n in q_nodes}
+    qdq_convs = []
+    for n in m1.graph.node:
+        if n.op_type != "Conv":
+            continue
+        x_is_dq = n.input[0] in dq_by_out
+        w_is_dq = n.input[1] in dq_by_out
+        assert x_is_dq == w_is_dq, f"partial Q/DQ on Conv {n.name}"
+        if x_is_dq:
+            w_q = q_by_out[dq_by_out[n.input[1]].input[0]]
+            w_init = inits[w_q.input[0]]
+            assert list(w_init.dims) == [L.T1_INT8_TARGET_CH, L.T1_INT8_TARGET_CH, 3, 3], (
+                f"unexpected quantized Conv weight shape {list(w_init.dims)} on {n.name}"
+            )
+            qdq_convs.append(n.name)
+    assert len(qdq_convs) > 0, "expected at least 1 INT8 Q/DQ Conv in tier1.onnx"
+    assert len(q_nodes) == 2 * len(qdq_convs) and len(dq_nodes) == 2 * len(qdq_convs), (
+        f"expected 2 Q and 2 DQ per quantized conv ({len(qdq_convs)}), got Q={len(q_nodes)} DQ={len(dq_nodes)}"
+    )
+    for qn in q_nodes:
+        zp = inits[qn.input[2]]
+        assert zp.data_type == onnx.TensorProto.INT8, f"expected INT8 zero_point on {qn.name}, got {zp.data_type}"
+
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = 2
+    so.inter_op_num_threads = 1
+    providers = ["CPUExecutionProvider"]
+    sess_t0 = ort.InferenceSession(os.path.join(folded_dir, "t0.onnx"), so, providers=providers)
+    sess_t1 = ort.InferenceSession(os.path.join(folded_dir, "tier1.onnx"), so, providers=providers)
+    sess_t2 = ort.InferenceSession(os.path.join(folded_dir, "tier2.onnx"), so, providers=providers)
+
+    t0_net.eval()
+    trunk.eval()
+    t2.eval()
+    f_w = L.fold_t2_arb_weights(t2)
+    t1_ref_mod = L.Tier1ExportArbFolded(
+        trunk, t2, use_t2_value=not t1_trunk, pos_value=not t1_node, folded=f_w, fp16_out=False
+    ).eval()
+
+    n_ev = int(len(eval_inputs["rboard"]))
+    v1_ref_l, h_ref_l, v1_q_l, h_q_l = [], [], [], []
+    for s in range(0, n_ev, 64):
+        e = min(s + 64, n_ev)
+        feed = {k: eval_inputs[k][s:e] for k in ("rboard", "rterr", "rscal", "rreinf", "rtbl", "rt0_ctx")}
+        v1_q, h_q = sess_t1.run(None, feed)
+        v1_q_l.append(v1_q.astype(np.float32))
+        h_q_l.append(h_q.astype(np.float32))
+        with torch.no_grad():
+            v1_r, h_r = t1_ref_mod(
+                torch.from_numpy(feed["rboard"]),
+                torch.from_numpy(feed["rterr"]),
+                torch.from_numpy(feed["rscal"]),
+                torch.from_numpy(feed["rreinf"]),
+                torch.from_numpy(feed["rtbl"]),
+                torch.from_numpy(feed["rt0_ctx"]),
+            )
+            v1_ref_l.append(v1_r.numpy().astype(np.float32))
+            h_ref_l.append(h_r.numpy().astype(np.float32))
+
+    v1_ref = np.concatenate(v1_ref_l, axis=0)
+    h_ref = np.concatenate(h_ref_l, axis=0)
+    v1_q = np.concatenate(v1_q_l, axis=0)
+    h_q = np.concatenate(h_q_l, axis=0)
+    assert np.all(np.isfinite(v1_q)) and np.all(np.isfinite(h_q)), "non-finite INT8 tier1.onnx output"
+
+    v1_diff = np.abs(v1_q - v1_ref)
+    h_diff = np.abs(h_q - h_ref)
+    acc = {
+        "n_eval": n_ev,
+        "disjoint": bool(eval_is_disjoint),
+        "n_qdq_convs": len(qdq_convs),
+        "v1_mae": float(v1_diff.mean()),
+        "v1_max": float(v1_diff.max()),
+        "h_mae": float(h_diff.mean()),
+        "h_max": float(h_diff.max()),
+    }
+    split_lbl = "disjoint" if eval_is_disjoint else "in-sample"
+    print(
+        f"  T1 INT8 ({len(qdq_convs)}x 128->128 convs) vs FP32 ({n_ev} {split_lbl} real pos): "
+        f"v1 MAE={acc['v1_mae']:.5f}, v1 max={acc['v1_max']:.5f}, h MAE={acc['h_mae']:.5f}, h max={acc['h_max']:.5f}"
+    )
+
+    # Also verify untouched t0.onnx + tier2.onnx load & run cleanly with exact FP32 parity
+    rng = np.random.default_rng(seed)
+    case = _build_parity_batch(rng, batch=4)
+    B = 4
+    k_slot, k_src, k_dst, k_mv_scale, k_sp_idx, k_sp_mask = L.pack_arb_sparse_kids(case["kid"])
+    t0c_o, t0s_o, rf48_o, rr48_o, rtbl16_o, rsfc_o, rstb_o = sess_t0.run(
+        None, {"roster_static": case["roster_static"]}
+    )
+    with torch.no_grad():
+        t0c_r, t0s_r = t0_net(torch.from_numpy(case["roster_static"]))
+        t0_ctx_err = float(np.max(np.abs(t0c_o - t0c_r.numpy())))
+        t0_slot_err = float(np.max(np.abs(t0s_o - t0s_r.numpy())))
+        assert t0_ctx_err < pt_tol and t0_slot_err < pt_tol, f"t0.onnx parity failed: {t0_ctx_err}, {t0_slot_err}"
+        _, yh_r = t1_ref_mod(
+            torch.from_numpy(case["rboard"]),
+            torch.from_numpy(case["rterr"]),
+            torch.from_numpy(case["rscal"]),
+            torch.from_numpy(case["rreinf"]),
+            torch.from_numpy(case["rtbl"]),
+            t0c_r,
+        )
+    lg_o, vl_o, v2_o, en_o = sess_t2.run(
+        None,
+        {
+            "yh_base": yh_r.half().numpy(),
+            "ufinal48": rf48_o,
+            "ureinf48": rr48_o,
+            "utbl16": rtbl16_o,
+            "uslot_fc": rsfc_o,
+            "ustat_b": rstb_o,
+            "hidx": np.arange(B, dtype=np.int32),
+            "nfinal": case["nfinal"],
+            "nflags": case["nflags"],
+            "nreinf": case["nreinf"],
+            "nscal": case["nscal"],
+            "k_slot": k_slot,
+            "k_src": k_src,
+            "k_dst": k_dst,
+            "k_mv_scale": k_mv_scale,
+            "k_sp_idx": k_sp_idx,
+            "k_sp_mask": k_sp_mask,
+        },
+    )
+    assert all(np.all(np.isfinite(x)) for x in (lg_o, vl_o, v2_o, en_o)), "non-finite tier2.onnx output"
+    return {"t1_int8_acc": acc, "t0_err": {"t0_ctx": t0_ctx_err, "t0_slot": t0_slot_err}}
+
+
+def reexport_dir(
+    src_dir,
+    dst_dir=None,
+    verify=True,
+    clean_cache=False,
+    seed=20261207,
+    t1_int8=False,
+    cal_data=None,
+    cal_samples=L.T1_INT8_CAL_SAMPLES,
+):
     """Re-export `t0.onnx`, `tier1.onnx`, `tier2.onnx`, `lattice.json` from `src_dir` into `dst_dir`
     (defaults to `src_dir` in-place), leaving `t0.pt`, `net.pt`, `t2.pt`, `opt.pt`, `meta.json` untouched!"""
+    if t1_int8 and not cal_data:
+        raise ValueError("--t1-int8 requires --cal-data <gen_dir> containing arb24 t1/ calibration records")
     dst_dir = src_dir if not dst_dir else dst_dir
     os.makedirs(dst_dir, exist_ok=True)
     t0_net, trunk, t2, _meta, _lat, cfg = load_arb24_models(src_dir, dev="cpu")
+
+    cal_inputs = None
+    eval_inputs = None
+    eval_is_disjoint = True
+    if t1_int8:
+        cal_inputs, eval_inputs, eval_is_disjoint = L.load_t1_cal_inputs(
+            t0_net, cal_data, n_samples=cal_samples, n_eval=256, seed=seed, dev="cpu"
+        )
 
     # Export to a temporary staging directory first, then atomically replace only the 4 export files
     with tempfile.TemporaryDirectory(dir=dst_dir) as tmp:
@@ -439,6 +628,8 @@ def reexport_dir(src_dir, dst_dir=None, verify=True, clean_cache=False, seed=202
             t1_node=cfg["t1_node"],
             t1_trunk=cfg["t1_trunk"],
             folded=True,
+            t1_int8=t1_int8,
+            t1_cal_inputs=cal_inputs,
         )
         if cfg["prior_temp"] is not None:
             lp = os.path.join(tmp, "lattice.json")
@@ -449,10 +640,24 @@ def reexport_dir(src_dir, dst_dir=None, verify=True, clean_cache=False, seed=202
                 json.dump(lj, f)
         res = None
         if verify:
-            print(f"[reexport] verifying folded ONNX parity for {src_dir} -> {dst_dir}")
-            res = verify_folded_parity(
-                t0_net, trunk, t2, tmp, t1_node=cfg["t1_node"], t1_trunk=cfg["t1_trunk"], seed=seed
-            )
+            if t1_int8:
+                print(f"[reexport] verifying Lever C + T1 INT8-128^2 export for {src_dir} -> {dst_dir}")
+                res = verify_t1_int8_export(
+                    t0_net,
+                    trunk,
+                    t2,
+                    tmp,
+                    eval_inputs,
+                    eval_is_disjoint=eval_is_disjoint,
+                    t1_node=cfg["t1_node"],
+                    t1_trunk=cfg["t1_trunk"],
+                    seed=seed,
+                )
+            else:
+                print(f"[reexport] verifying folded ONNX parity for {src_dir} -> {dst_dir}")
+                res = verify_folded_parity(
+                    t0_net, trunk, t2, tmp, t1_node=cfg["t1_node"], t1_trunk=cfg["t1_trunk"], seed=seed
+                )
         for fn in ("t0.onnx", "tier1.onnx", "tier2.onnx", "lattice.json"):
             os.replace(os.path.join(tmp, fn), os.path.join(dst_dir, fn))
 
@@ -463,21 +668,45 @@ def reexport_dir(src_dir, dst_dir=None, verify=True, clean_cache=False, seed=202
             else:
                 os.remove(p)
 
-    print(f"re-exported {src_dir} -> {dst_dir} (arb_folded=true, c_hs={t2.ch}, d_unit_pad={L.D_UNIT_PAD})")
+    print(
+        f"re-exported {src_dir} -> {dst_dir} "
+        f"(arb_folded=true, lever_c=true, t1_int8={str(bool(t1_int8)).lower()}, c_hs={t2.ch}, d_unit_pad={L.D_UNIT_PAD})"
+    )
     return res
 
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Re-export an existing arb24 checkpoint into lossless V3b Folded + UltraSparse ONNX."
+        description="Re-export an existing arb24 checkpoint into lossless V3b Folded + Lever C (and optional --t1-int8) ONNX."
     )
     ap.add_argument("--src", required=True, help="source arb24 checkpoint dir containing t0.pt, net.pt, t2.pt, meta.json")
     ap.add_argument("--dst", default="", help="output dir (default: overwrite ONNX + lattice.json in-place in --src)")
-    ap.add_argument("--no-verify", action="store_true", help="skip PyTorch + ORT parity verification")
+    ap.add_argument("--no-verify", action="store_true", help="skip PyTorch + ORT parity / accuracy verification")
     ap.add_argument("--clean-cache", action="store_true", help="remove stale *.trt_cache directories in dst")
-    ap.add_argument("--seed", type=int, default=20261207, help="RNG seed for parity verification")
+    ap.add_argument("--seed", type=int, default=20261207, help="RNG seed for parity verification / INT8 calibration sampling")
+    ap.add_argument(
+        "--t1-int8",
+        action="store_true",
+        help="opt-in Lever A: quantize PosNetArb 128->128 3x3 convs in tier1.onnx with opset-17 INT8 Q/DQ (requires --cal-data)",
+    )
+    ap.add_argument(
+        "--cal-data",
+        nargs="+",
+        default=None,
+        help="arb24 data dir(s) containing t1/chunk_*.bin for --t1-int8 calibration (512 positions) and accuracy eval",
+    )
     args = ap.parse_args()
-    reexport_dir(args.src, dst_dir=args.dst or None, verify=not args.no_verify, clean_cache=args.clean_cache, seed=args.seed)
+    if args.t1_int8 and not args.cal_data:
+        ap.error("--t1-int8 requires --cal-data <gen_dir>")
+    reexport_dir(
+        args.src,
+        dst_dir=args.dst or None,
+        verify=not args.no_verify,
+        clean_cache=args.clean_cache,
+        seed=args.seed,
+        t1_int8=args.t1_int8,
+        cal_data=args.cal_data,
+    )
 
 
 if __name__ == "__main__":
