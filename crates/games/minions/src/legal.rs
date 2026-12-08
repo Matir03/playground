@@ -38,15 +38,20 @@ use std::env::{self, var as env_var};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use crate::bitboard::{bit, cells, has, reachable, Bb, FULL};
-use crate::game::{byte_mask, Minions, MinionsMove, MinionsState, ATTACKED, MAX_CYCLE, MOVED};
+use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
+use crate::game::{
+    attack_ring, byte_mask, flying_reach_ball, Minions, MinionsMove, MinionsState, ATTACKED,
+    MAX_CYCLE, MOVED,
+};
 use crate::map::{dist, NEIGHBORS, NO_CELL, NUM_CELLS};
 use crate::steps::{Stage, StepState};
 use crate::tally::{add, DIS, INC, LEGAL, MOVE_PASS as TALLY_MOVE_PASS};
 use crate::turn::{
-    kill_damage_against, move_dest_opt, TurnSpec, MOVE_DEST, MOVE_EXILE, NO_MOVE, N_OFFSETS,
-    TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+    kill_damage_against, move_dest_opt, offset_index, TurnSpec, MOVE_EXILE, NO_MOVE, TARGET_KILL,
+    TARGET_STAY, TARGET_UNSUMMON,
 };
+#[cfg(test)]
+use crate::turn::{MOVE_DEST, N_OFFSETS};
 use crate::units::{Attack, RosterRef, Unit};
 use playground_core::Game;
 
@@ -79,6 +84,49 @@ pub struct Dest {
     pub blockers: Vec<Bb>,
 }
 
+/// Packed 4-byte enemy attacker slot (`4×` denser than the old 16B tuple):
+/// `flags_kd`: bits `0..5` = `kill_dmg` (`<= 31`), bit 5 = `can_unsummon`,
+/// bit 6 = `is_free` (`has(free_bb[f], h)`), bit 7 = `is_orig` (`h == friends[f].cell`).
+#[derive(Clone, Copy, Debug)]
+struct ESlot {
+    h: u8,
+    f: u8,
+    di: u8,
+    flags_kd: u8,
+}
+
+impl ESlot {
+    #[inline]
+    fn new(h: u8, f: u8, di: u8, kd: u32, un: bool, is_free: bool, is_orig: bool) -> Self {
+        debug_assert!(kd <= 31);
+        let flags_kd = (kd as u8 & 0x1F)
+            | if un { 0x20 } else { 0 }
+            | if is_free { 0x40 } else { 0 }
+            | if is_orig { 0x80 } else { 0 };
+        Self { h, f, di, flags_kd }
+    }
+
+    #[inline]
+    fn kd(self) -> u32 {
+        u32::from(self.flags_kd & 0x1F)
+    }
+
+    #[inline]
+    fn un(self) -> bool {
+        (self.flags_kd & 0x20) != 0
+    }
+
+    #[inline]
+    fn is_free(self) -> bool {
+        (self.flags_kd & 0x40) != 0
+    }
+
+    #[inline]
+    fn is_orig(self) -> bool {
+        (self.flags_kd & 0x80) != 0
+    }
+}
+
 /// The turn start, precomputed once and shared by every node of a turn.
 pub struct Root {
     pub base: MinionsState,
@@ -97,6 +145,7 @@ pub struct Root {
     /// Bitmask of non-necromancer friend indices (exilable when `allow_exile` and not `DestCommit::At`).
     non_necro_mask: u128,
     /// Maximum attack range among friendly units (`1` for classic rosters -> `NEIGHBORS` fast path).
+    #[allow(dead_code)]
     max_friend_range: u8,
     /// (2026-11-15) Per friend: `reach` index of each hex (`u8::MAX`: none), and the hexes it reaches with no enemy
     /// removed (a blocker set is empty).
@@ -104,18 +153,23 @@ pub struct Root {
     free_bb: Vec<Bb>,
     /// Per friend: `reach` indices of the hexes it reaches only with enemies removed.
     blocked_di: Vec<Vec<u8>>,
+    /// Prefix sums of `blocked_di[f].len()` (`len = nf + 1`) indexing compact `ord_memo`.
+    blocked_ord_off: Vec<u16>,
     /// (2026-11-15) Per enemy, the hexes within attack range of it with the friends able to reach them, in
     /// [`NEIGHBORS`] (when `max_friend_range == 1`) or ascending bitboard order then `at_cell` order:
-    /// (hex, friend, dest index, kill damage, can unsummon); lumbering friends only on their own hex,
-    /// and no friend that can neither damage nor unsummon it (the query-independent part of the blocker assignment's
-    /// slots).
-    eslots: Vec<Vec<(u8, u16, u16, u32, bool)>>,
+    /// packed 4-byte [`ESlot`]; lumbering friends only on their own hex, and no friend that can neither damage
+    /// nor unsummon it.
+    eslots: Vec<Vec<ESlot>>,
+    /// Per enemy: union of all blocker bitboards across non-free slots in `eslots[e]` (for `occupancy_fix_in` delta skip).
+    eslot_blk_bb: Vec<Bb>,
+    /// Per enemy: bitmask of distinct starting friends standing on hexes in `eslots[e]` (for `occupancy_fix_in` delta skip).
+    eslot_friend_mask: Vec<u128>,
     /// (2026-11-16) [`blocker_assignment`]'s per-friend hexes before the query's masks for the last `all_dead` it
     /// saw: the free hexes and those whose some blocker set is all dead (consecutive queries usually share it)
-    homes_memo: std::cell::RefCell<Option<(Bb, Vec<Bb>)>>,
-    /// (2026-11-16) [`blocker_assignment`]'s order check: per (friend, hex) the enemies every open blocker set of that
-    /// move shares (as events) under `.0` = all_dead, valid while an entry's stamp is `.1`
-    ord_memo: std::cell::RefCell<(Bb, u32, Vec<(u32, bool, u128)>)>,
+    homes_memo: RefCell<Option<(Bb, Vec<Bb>)>>,
+    /// (2026-11-16) [`blocker_assignment`]'s order check: lazily allocated and compactly indexed by `blocked_ord_off`,
+    /// storing `(stamp, common_enemy_events)` under `.0` = `all_dead` (`0` = no common blocker edge).
+    ord_memo: RefCell<(Bb, u32, Vec<(u32, u128)>)>,
 }
 
 /// Candidate attacker hexes within `max_range` of a target cell (excluding the target cell itself).
@@ -162,7 +216,7 @@ fn attack_hexes(cell: u8, max_range: u8) -> AttackHexes {
             idx: 0,
         }
     } else {
-        AttackHexes::Ball(reachable(bit(cell), max_range, FULL) & !bit(cell))
+        AttackHexes::Ball(attack_ring(cell, max_range))
     }
 }
 
@@ -258,16 +312,28 @@ impl Root {
                 }
             }
         }
+        let mut blocked_ord_off = Vec::with_capacity(friends.len() + 1);
+        let mut ord_acc = 0u16;
+        blocked_ord_off.push(0);
+        for bd in &blocked_di {
+            ord_acc += bd.len() as u16;
+            blocked_ord_off.push(ord_acc);
+        }
         let max_friend_range = friends
             .iter()
             .map(|f| base.stats(f.unit).range)
             .max()
             .unwrap_or(1);
+        let mut eslot_blk_bb = Vec::with_capacity(enemies.len());
+        let mut eslot_friend_mask = Vec::with_capacity(enemies.len());
         let eslots = enemies
             .iter()
             .map(|en| {
                 let mut v = Vec::new();
+                let mut blk_bb: Bb = 0;
+                let mut fr_mask: u128 = 0;
                 for h in attack_hexes(en.cell, max_friend_range) {
+                    let g = friend_at[h as usize];
                     for &(f, di) in &at_cell[h as usize] {
                         let fr = friends[f as usize];
                         let fst = base.stats(fr.unit);
@@ -282,14 +348,47 @@ impl Root {
                             can_unsummon(base.roster, fr.unit, en.unit),
                         );
                         if kd > 0 || un {
-                            v.push((h, f, di, kd, un));
+                            let is_free = has(free_bb[f as usize], h);
+                            let is_orig = h == fr.cell;
+                            if !is_free {
+                                for &b in &reach[f as usize][di as usize].blockers {
+                                    blk_bb |= b;
+                                }
+                            }
+                            if g != u8::MAX && g as u16 != f {
+                                fr_mask |= bit(g);
+                            }
+                            v.push(ESlot::new(h, f as u8, di as u8, kd, un, is_free, is_orig));
                         }
                     }
                 }
+                eslot_blk_bb.push(blk_bb);
+                eslot_friend_mask.push(fr_mask);
                 v
             })
             .collect();
-        Root { base: base.clone(), friends, enemies, enemy_at, friend_at, reach, at_cell, enemy_necro, own_necro, non_necro_mask, max_friend_range, di_of, free_bb, blocked_di, eslots, homes_memo: RefCell::new(None), ord_memo: RefCell::new((0, 0, Vec::new())) }
+        Root {
+            base: base.clone(),
+            friends,
+            enemies,
+            enemy_at,
+            friend_at,
+            reach,
+            at_cell,
+            enemy_necro,
+            own_necro,
+            non_necro_mask,
+            max_friend_range,
+            di_of,
+            free_bb,
+            blocked_di,
+            blocked_ord_off,
+            eslots,
+            eslot_blk_bb,
+            eslot_friend_mask,
+            homes_memo: RefCell::new(None),
+            ord_memo: RefCell::new((0, 0, Vec::new())),
+        }
     }
 
     #[inline]
@@ -479,24 +578,6 @@ fn committed_all_bb(q: &Query) -> Bb {
     b
 }
 
-/// Whether friend `f` may attack from `cell` under `q`: a lumbering unit only from where it stands, a committed
-/// non-exiling one only from its committed hex (or also from its origin when `win_only`, since a necromancer kill
-/// ends the game before later moves execute).
-fn attacks_from_in(root: &Root, q: &Query, f: usize, cell: u8, win_only: bool) -> bool {
-    let fr = root.friends[f];
-    if root.base.stats(fr.unit).lumbering && cell != fr.cell {
-        return false;
-    }
-    match q.dest[f] {
-        DestCommit::At(d) => d == cell || (win_only && cell == fr.cell),
-        DestCommit::Open | DestCommit::Exiled => true,
-    }
-}
-
-fn attacks_from(root: &Root, q: &Query, f: usize, cell: u8) -> bool {
-    attacks_from_in(root, q, f, cell, false)
-}
-
 /// The cells of the enemies committed to stay.
 fn stay_bb(root: &Root, q: &Query) -> Bb {
     root.enemies.iter().zip(&q.fate).filter(|(_, f)| **f == Fate::Stay).fold(0, |b, (e, _)| b | bit(e.cell))
@@ -505,54 +586,83 @@ fn stay_bb(root: &Root, q: &Query) -> Bb {
 /// Whether enemy `e` could be removed (in `modes`) once the enemies on `dead` are gone: non-exilable friends
 /// stand on distinct hexes next to it, while exilable friends may relay through shared non-stayer hexes (each
 /// counted at most once across `e`'s neighbors).
-fn removable_in(root: &Root, q: &Query, e: usize, dead: Bb, kill: bool, unsummon: bool, win_only: bool) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn removable_in(
+    root: &Root,
+    q: &Query,
+    e: usize,
+    dead: Bb,
+    stay_occ: Bb,
+    kill: bool,
+    unsummon: bool,
+    win_only: bool,
+) -> bool {
     let en = root.enemies[e];
-    let stay_occ = committed_stay_bb(root, q);
+    let alive_enemies = root.base.side_bb(1 - root.base.side) & !dead;
+    let en_need = need(root.base.roster, en.unit);
     let mut total_non_exile = 0u32;
     let mut total_exile = 0u32;
     let mut exile_seen: u128 = 0;
-    for h in attack_hexes(en.cell, root.max_friend_range) {
-        if has(root.base.side_bb(1 - root.base.side) & !dead, h) {
+    let sl = &root.eslots[e];
+    let mut i = 0;
+    while i < sl.len() {
+        let h = sl[i].h;
+        if has(alive_enemies, h) {
+            while i < sl.len() && sl[i].h == h {
+                i += 1;
+            }
             continue;
         }
         let mut best_stay = 0u32;
-        for &(f, di) in &root.at_cell[h as usize] {
-            let (f, di) = (f as usize, di as usize);
-            let u = root.friends[f].unit;
-            if root.max_friend_range > 1 && dist(h, en.cell) > u32::from(root.base.stats(u).range) {
+        while i < sl.len() && sl[i].h == h {
+            let slot = sl[i];
+            i += 1;
+            let f = slot.f as usize;
+            if let DestCommit::At(d) = q.dest[f] {
+                if d != h && !(win_only && slot.is_orig()) {
+                    continue;
+                }
+            }
+            let f_ex = can_exile_f(root, q, f);
+            if f_ex && has(stay_occ, h) {
                 continue;
             }
-            if !attacks_from_in(root, q, f, h, win_only) {
+            if !slot.is_free()
+                && (dead == 0
+                    || !root.reach[f][slot.di as usize]
+                        .blockers
+                        .iter()
+                        .any(|&b| b & !dead == 0))
+            {
                 continue;
             }
-            if can_exile_f(root, q, f) && has(stay_occ, h) {
-                continue;
-            }
-            if !root.reach[f][di].blockers.iter().any(|&b| b & !dead == 0) {
-                continue;
-            }
-            if unsummon && can_unsummon(root.base.roster, u, en.unit) {
+            if unsummon && slot.un() {
                 return true;
             }
             if kill {
-                let d = kill_dmg(root.base.roster, u, en.unit);
-                if can_exile_f(root, q, f) {
-                    if !has(exile_seen, f as u8) {
-                        exile_seen |= bit(f as u8);
-                        total_exile += d;
+                let d = slot.kd();
+                if d > 0 {
+                    if f_ex {
+                        if !has(exile_seen, f as u8) {
+                            exile_seen |= bit(f as u8);
+                            total_exile += d;
+                        }
+                    } else {
+                        best_stay = best_stay.max(d);
                     }
-                } else {
-                    best_stay = best_stay.max(d);
                 }
             }
         }
         total_non_exile += best_stay;
+        if kill && (total_non_exile + total_exile) >= en_need {
+            return true;
+        }
     }
-    kill && (total_non_exile + total_exile) >= need(root.base.roster, en.unit)
+    kill && (total_non_exile + total_exile) >= en_need
 }
 
 fn removable(root: &Root, q: &Query, e: usize, dead: Bb, kill: bool, unsummon: bool) -> bool {
-    removable_in(root, q, e, dead, kill, unsummon, false)
+    removable_in(root, q, e, dead, committed_stay_bb(root, q), kill, unsummon, false)
 }
 
 fn modes(roster: RosterRef, f: Fate, u: Unit) -> (bool, bool) {
@@ -671,17 +781,26 @@ fn occupancy_fix_in(
     let mut has_at: u128 = 0;
     let mut movers: u128 = 0;
     let mut left: u128 = 0;
-    let mut dest_at = [u8::MAX; 128];
-    let mut fin_of = [u8::MAX; NUM_CELLS];
     for f in 0..nf {
         match q.dest[f] {
             DestCommit::Open | DestCommit::Exiled => left |= bit(f as u8),
             DestCommit::At(c) => {
                 has_at |= bit(f as u8);
-                dest_at[f] = c;
                 if c != root.friends[f].cell {
                     movers |= bit(f as u8);
                 }
+            }
+        }
+    }
+    let mut dest_at = [u8::MAX; 128];
+    let mut fin_of = [u8::MAX; NUM_CELLS];
+    if has_at != 0 {
+        let mut m = has_at;
+        while m != 0 {
+            let f = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if let DestCommit::At(c) = q.dest[f] {
+                dest_at[f] = c;
                 if (c as usize) < NUM_CELLS && (!win_only || c == root.friends[f].cell) {
                     fin_of[c as usize] = f as u8;
                 }
@@ -703,6 +822,9 @@ fn occupancy_fix_in(
             todo |= bit(e as u8);
         }
     }
+    let mut first_iter = true;
+    let mut prev_dead_start: Bb = 0;
+    let mut prev_left: u128 = 0;
     loop {
         let mut changed = false;
         let pending_movers = movers & !left;
@@ -717,9 +839,10 @@ fn occupancy_fix_in(
                 // (2026-11-16) a hex with an empty blocker set (free_bb) passes whatever is open
                 if (c as usize) < NUM_CELLS
                     && (has(root.free_bb[f], c)
-                        || root
-                            .dest_index(f, c)
-                            .is_some_and(|di| root.reach[f][di].blockers.iter().any(|&b| b & !open == 0)))
+                        || (open != 0
+                            && root
+                                .dest_index(f, c)
+                                .is_some_and(|di| root.reach[f][di].blockers.iter().any(|&b| b & !open == 0))))
                 {
                     ready |= bit(f as u8);
                 }
@@ -752,10 +875,19 @@ fn occupancy_fix_in(
                 }
             }
         }
+        let cur_dead_start = dead;
+        let cur_left = left;
+        let new_left = cur_left & !prev_left;
         let mut t = todo & !removed;
         while t != 0 {
             let e = t.trailing_zeros() as usize;
             t &= t - 1;
+            if !first_iter {
+                let new_dead = dead & !prev_dead_start;
+                if (root.eslot_blk_bb[e] & new_dead) == 0 && (root.eslot_friend_mask[e] & new_left) == 0 {
+                    continue;
+                }
+            }
             let en = root.enemies[e];
             let (kl, un) = modes(root.base.roster, q.fate[e], en.unit);
             let (mut total, mut exile_total, mut uns) = (0u32, 0u32, false);
@@ -766,21 +898,21 @@ fn occupancy_fix_in(
             let nd = need(root.base.roster, en.unit);
             let mut i = 0;
             while i < sl.len() && (kl || un) {
-                let h = sl[i].0;
+                let h = sl[i].h;
                 let fh = if has_at != 0 { fin_of[h as usize] } else { u8::MAX };
                 let g = if all_left { u8::MAX } else { root.friend_at[h as usize] };
                 let mut best = 0u32;
-                while i < sl.len() && sl[i].0 == h {
-                    let (_, f, di, kd, cu) = sl[i];
+                while i < sl.len() && sl[i].h == h {
+                    let slot = sl[i];
                     i += 1;
-                    let (f, di) = (f as usize, di as usize);
-                    if has(atk_excl, f as u8) {
+                    let f = slot.f as usize;
+                    if has(atk_excl, slot.f) {
                         continue;
                     }
-                    let f_ex = has(can_exile, f as u8);
+                    let f_ex = has(can_exile, slot.f);
                     if has_at != 0 {
                         let d_at = dest_at[f];
-                        if (d_at != u8::MAX && d_at != h && !(win_only && h == root.friends[f].cell))
+                        if (d_at != u8::MAX && d_at != h && !(win_only && slot.is_orig()))
                             || if f_ex {
                                 has(committed_stay, h)
                             } else {
@@ -790,26 +922,39 @@ fn occupancy_fix_in(
                             continue;
                         }
                     }
-                    if g != u8::MAX && g as usize != f && !has(left, g as u8) {
+                    if g != u8::MAX && g as usize != f && !has(left, g) {
                         continue;
                     }
-                    let open = if h == root.friends[f].cell { dead } else { before.map_or(dead, |b| dead & b[f]) };
-                    debug_assert_eq!(root.reach[f][di].cell, h);
-                    if !has(root.free_bb[f], h) && !root.reach[f][di].blockers.iter().any(|&b| b & !open == 0) {
-                        continue;
+                    if !slot.is_free() {
+                        let open = if slot.is_orig() {
+                            dead
+                        } else {
+                            before.map_or(dead, |b| dead & b[f])
+                        };
+                        if open == 0
+                            || !root.reach[f][slot.di as usize]
+                                .blockers
+                                .iter()
+                                .any(|&b| b & !open == 0)
+                        {
+                            continue;
+                        }
                     }
-                    if un && cu {
+                    if un && slot.un() {
                         uns = true;
                         break;
                     }
                     if kl {
-                        if f_ex {
-                            if !has(exile_seen, f as u8) {
-                                exile_seen |= bit(f as u8);
-                                exile_total += kd;
+                        let kd = slot.kd();
+                        if kd > 0 {
+                            if f_ex {
+                                if !has(exile_seen, slot.f) {
+                                    exile_seen |= bit(slot.f);
+                                    exile_total += kd;
+                                }
+                            } else {
+                                best = best.max(kd);
                             }
-                        } else {
-                            best = best.max(kd);
                         }
                     }
                 }
@@ -827,6 +972,9 @@ fn occupancy_fix_in(
                 changed = true;
             }
         }
+        prev_dead_start = cur_dead_start;
+        prev_left = cur_left;
+        first_iter = false;
         if !changed {
             break;
         }
@@ -837,6 +985,7 @@ fn occupancy_fix_in(
 /// Per enemy its layer (`u8::MAX`: in none), and the hexes of all enemies in some layer.
 fn layers_in(root: &Root, q: &Query, win_only: bool) -> (Vec<u8>, Bb) {
     let n = root.enemies.len();
+    let stay_occ = committed_stay_bb(root, q);
     let mut layer = vec![u8::MAX; n];
     let mut dead: Bb = 0;
     for k in 0..n as u8 {
@@ -846,7 +995,7 @@ fn layers_in(root: &Root, q: &Query, win_only: bool) -> (Vec<u8>, Bb) {
                 continue;
             }
             let (kl, un) = modes(root.base.roster, q.fate[e], root.enemies[e].unit);
-            if removable_in(root, q, e, dead, kl, un, win_only) {
+            if removable_in(root, q, e, dead, stay_occ, kl, un, win_only) {
                 layer[e] = k;
                 fresh |= bit(root.enemies[e].cell);
             }
@@ -960,51 +1109,67 @@ fn relaxed_slots_in(
 ) {
     out.clear();
     let en = root.enemies[e];
+    let en_need = need(root.base.roster, en.unit);
     let committed = committed_all_bb(q);
     let committed_stay = committed_stay_bb(root, q);
-    for h in attack_hexes(en.cell, root.max_friend_range) {
+    let blk_h = if win_only { committed_stay } else { committed };
+    for &slot in &root.eslots[e] {
+        let h = slot.h;
         if has(stays, h) {
             continue;
         }
-        for &(f, di) in &root.at_cell[h as usize] {
-            let (f, di) = (f as usize, di as usize);
-            let u = root.friends[f].unit;
-            if root.max_friend_range > 1 && dist(h, en.cell) > u32::from(root.base.stats(u).range) {
+        let d = match mode {
+            Mode::Kill => slot.kd(),
+            Mode::Unsummon => u32::from(slot.un()),
+            Mode::Either if slot.un() => en_need,
+            Mode::Either => slot.kd(),
+        };
+        if d == 0 {
+            continue;
+        }
+        let f = slot.f as usize;
+        if let DestCommit::At(dst) = q.dest[f] {
+            if dst != h && !(win_only && slot.is_orig()) {
                 continue;
-            }
-            if !attacks_from_in(root, q, f, h, win_only) || !root.reach[f][di].blockers.iter().any(|&b| b & !open_bb == 0) {
-                continue;
-            }
-            // (2026-11-15) with the occupancy fixpoint: the path opened by removals possible before `f` moves, and the
-            // friend on `h` (not `f`) able to leave
-            if let Some(o) = occ {
-                let open = o.open(root, f, h);
-                let g = root.friend_at[h as usize];
-                if !root.reach[f][di].blockers.iter().any(|&b| b & !open == 0) || (g != u8::MAX && g as usize != f && !o.has_left(g as usize)) {
-                    continue;
-                }
-            }
-            // committed stayers permanently block `h`; committed movers only block non-exilable friends (when !win_only)
-            if can_exile_f(root, q, f) {
-                if has(committed_stay, h) {
-                    continue;
-                }
-            } else {
-                let blk_h = if win_only { committed_stay } else { committed };
-                if has(blk_h, h) && q.dest[f] != DestCommit::At(h) && !(win_only && h == root.friends[f].cell) {
-                    continue;
-                }
-            }
-            let d = match mode {
-                Mode::Kill => kill_dmg(root.base.roster, u, en.unit),
-                Mode::Unsummon => u32::from(can_unsummon(root.base.roster, u, en.unit)),
-                Mode::Either if can_unsummon(root.base.roster, u, en.unit) => need(root.base.roster, en.unit),
-                Mode::Either => kill_dmg(root.base.roster, u, en.unit),
-            };
-            if d > 0 {
-                out.push((f, h, d));
             }
         }
+        if !slot.is_free()
+            && (open_bb == 0
+                || !root.reach[f][slot.di as usize]
+                    .blockers
+                    .iter()
+                    .any(|&b| b & !open_bb == 0))
+        {
+            continue;
+        }
+        // (2026-11-15) with the occupancy fixpoint: the path opened by removals possible before `f` moves, and the
+        // friend on `h` (not `f`) able to leave
+        if let Some(o) = occ {
+            let g = root.friend_at[h as usize];
+            if g != u8::MAX && g as usize != f && !o.has_left(g as usize) {
+                continue;
+            }
+            if !slot.is_free() {
+                let open = o.open(root, f, h);
+                if open == 0
+                    || !root.reach[f][slot.di as usize]
+                        .blockers
+                        .iter()
+                        .any(|&b| b & !open == 0)
+                {
+                    continue;
+                }
+            }
+        }
+        // committed stayers permanently block `h`; committed movers only block non-exilable friends (when !win_only)
+        if can_exile_f(root, q, f) {
+            if has(committed_stay, h) {
+                continue;
+            }
+        } else if has(blk_h, h) && q.dest[f] != DestCommit::At(h) && !(win_only && slot.is_orig()) {
+            continue;
+        }
+        out.push((f, h, d));
     }
 }
 
@@ -1223,58 +1388,142 @@ fn deficiency(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb, oc
 
 // ── Construction ─────────────────────────────────────────────────────────────
 
-/// The back-deduced plan before scheduling.
+/// The back-deduced plan before scheduling (flat zero-nested-Vec representation).
 #[derive(Clone)]
 struct Draft {
-    /// Per friend: its operating/final hex (None: not placed yet).
-    fin: Vec<Option<u8>>,
-    /// Per friend: whether this friend is exiled after its attack (or immediately if non-attacker).
-    exiled: Vec<bool>,
-    /// Per friend: the target it attacks.
-    attack: Vec<Option<usize>>,
-    /// Per enemy: removed in this mode.
-    removed: Vec<Option<Mode>>,
+    /// Per friend: its operating/final hex (`NO_CELL`: not placed yet).
+    fin: [u8; NUM_CELLS],
+    /// Bitmask of friends exiled after their attack (or immediately if non-attacker).
+    exiled: u128,
+    /// Per friend: the target enemy index it attacks (`u8::MAX`: none).
+    attack: [u8; NUM_CELLS],
+    /// Per enemy: removed mode (`0`: none, `1`: Kill, `2`: Unsummon, `3`: Either).
+    removed: [u8; NUM_CELLS],
     /// Hexes some non-exiled friend ends on.
     taken: Bb,
     /// Hexes some non-exilable (`!can_exile_f`) friend ends on.
     perm_taken: Bb,
     /// Currently non-exiled exilable occupant of each hex (`u8::MAX`: none), promotable to exiled.
     ex_occupant: [u8; NUM_CELLS],
-    /// Hexes transiently visited by an exiled relay mover (`d.exiled[r] && d.fin[r] == Some(h) && h != orig(r)`).
+    /// Hexes transiently visited by an exiled relay mover (`is_exiled(r) && fin_of(r) == Some(h) && h != orig(r)`).
     relay_hexes: Bb,
     /// The dependency graph over events: node `e < ne` is enemy `e`'s removal, node `ne + f` friend `f`'s move;
-    /// `deps[v]` lists the events that must happen before `v`. Every choice keeps it acyclic.
-    deps: Vec<Vec<u16>>,
+    /// `deps[v]` is `(hard_mask, soft_mask)` of events that must happen before `v`. Every choice keeps it acyclic.
+    deps: Vec<(u128, u128)>,
 }
 
-/// Marks a soft edge in `Draft::deps`: a move waiting for the friend on its hex to leave. A cycle of soft edges
-/// only is a rotation (one cycle move); a cycle through a removal or a path's blocker is a deadlock.
-const SOFT: u16 = 0x8000;
+impl Draft {
+    #[inline]
+    fn new(ne: usize, nf: usize) -> Self {
+        Self {
+            fin: [NO_CELL; NUM_CELLS],
+            exiled: 0,
+            attack: [u8::MAX; NUM_CELLS],
+            removed: [0; NUM_CELLS],
+            taken: 0,
+            perm_taken: 0,
+            ex_occupant: [u8::MAX; NUM_CELLS],
+            relay_hexes: 0,
+            deps: vec![(0, 0); ne + nf],
+        }
+    }
+
+    #[inline]
+    fn fin_of(&self, f: usize) -> Option<u8> {
+        let c = self.fin[f];
+        (c != NO_CELL).then_some(c)
+    }
+
+    #[inline]
+    fn is_exiled(&self, f: usize) -> bool {
+        has(self.exiled, f as u8)
+    }
+
+    #[inline]
+    fn set_exiled(&mut self, f: usize) {
+        self.exiled |= bit(f as u8);
+    }
+
+    #[inline]
+    fn attack_of(&self, f: usize) -> Option<usize> {
+        let e = self.attack[f];
+        (e != u8::MAX).then_some(e as usize)
+    }
+
+    #[inline]
+    fn removed_of(&self, e: usize) -> Option<Mode> {
+        match self.removed[e] {
+            1 => Some(Mode::Kill),
+            2 => Some(Mode::Unsummon),
+            3 => Some(Mode::Either),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn set_removed(&mut self, e: usize, m: Mode) {
+        self.removed[e] = match m {
+            Mode::Kill => 1,
+            Mode::Unsummon => 2,
+            Mode::Either => 3,
+        };
+    }
+}
 
 /// Whether event `from` (transitively) needs event `to` first; with `hard`, along a path with a non-soft edge.
 fn reach_impl(d: &Draft, from: usize, to: usize, hard: bool) -> bool {
     if from == to && !hard {
         return true;
     }
-    // states: (node, whether a hard edge was crossed)
-    let n = d.deps.len();
-    let mut seen = vec![false; 2 * n];
-    let start = usize::from(!hard);
-    let mut stack = vec![(from, start == 1)];
-    seen[2 * from + start] = true;
-    while let Some((y, h)) = stack.pop() {
-        for &z in &d.deps[y] {
-            let h2 = h || z & SOFT == 0;
-            let z = (z & !SOFT) as usize;
-            if z == to && h2 {
+    if !hard {
+        let mut seen: u128 = bit(from as u8);
+        let mut front: u128 = seen;
+        while front != 0 {
+            let mut next: u128 = 0;
+            let mut fr = front;
+            while fr != 0 {
+                let y = fr.trailing_zeros() as usize;
+                fr &= fr - 1;
+                let (hd, sf) = d.deps[y];
+                next |= hd | sf;
+            }
+            if has(next, to as u8) {
                 return true;
             }
-            let k = 2 * z + usize::from(h2);
-            if !seen[k] {
-                seen[k] = true;
-                stack.push((z, h2));
-            }
+            front = next & !seen;
+            seen |= next;
         }
+        return false;
+    }
+    let mut seen0: u128 = bit(from as u8);
+    let mut seen1: u128 = 0;
+    let mut front0: u128 = seen0;
+    let mut front1: u128 = 0;
+    while (front0 | front1) != 0 {
+        let mut next0: u128 = 0;
+        let mut next1: u128 = 0;
+        let mut f0 = front0;
+        while f0 != 0 {
+            let y = f0.trailing_zeros() as usize;
+            f0 &= f0 - 1;
+            let (hd, sf) = d.deps[y];
+            next1 |= hd;
+            next0 |= sf;
+        }
+        let mut f1 = front1;
+        while f1 != 0 {
+            let y = f1.trailing_zeros() as usize;
+            f1 &= f1 - 1;
+            let (hd, sf) = d.deps[y];
+            next1 |= hd | sf;
+        }
+        if has(next1, to as u8) {
+            return true;
+        }
+        front0 = next0 & !seen0;
+        front1 = next1 & !seen1;
+        seen0 |= next0;
+        seen1 |= next1;
     }
     false
 }
@@ -1287,32 +1536,45 @@ fn reaches_hard(d: &Draft, from: usize, to: usize) -> bool {
     reach_impl(d, from, to, true)
 }
 
-/// Whether giving friend `f`'s move the needs `need` (and, with `for_e`, making removal `for_e` wait for the move)
-/// keeps every cycle soft.
-fn acyclic_with(d: &Draft, ne: usize, f: usize, need: &[u16], for_e: Option<usize>) -> bool {
+/// Whether giving friend `f`'s move the needs `(need_hard, need_soft)` (and, with `for_e`, making removal `for_e`
+/// wait for the move) keeps every cycle soft.
+fn acyclic_with(d: &Draft, ne: usize, f: usize, need: (u128, u128), for_e: Option<usize>) -> bool {
     let mf = ne + f;
-    need.iter().all(|&x| {
-        let soft = x & SOFT != 0;
-        let x = (x & !SOFT) as usize;
-        let via_e = for_e.is_some_and(|e| reaches(d, x, e));
-        if soft {
-            !via_e && !reaches_hard(d, x, mf)
-        } else {
-            !via_e && !reaches(d, x, mf)
+    let mut hd = need.0;
+    while hd != 0 {
+        let x = hd.trailing_zeros() as usize;
+        hd &= hd - 1;
+        if for_e.is_some_and(|e| reaches(d, x, e)) || reaches(d, x, mf) {
+            return false;
         }
-    })
+    }
+    let mut sf = need.1 & !need.0;
+    while sf != 0 {
+        let x = sf.trailing_zeros() as usize;
+        sf &= sf - 1;
+        if for_e.is_some_and(|e| reaches(d, x, e)) || reaches_hard(d, x, mf) {
+            return false;
+        }
+    }
+    true
 }
 
-/// The events a move of friend `f` to `h` along a path with blockers `b` waits for: those removals, and the
-/// departure of a different friend standing on `h`.
-fn move_needs(root: &Root, f: usize, h: u8, b: Bb, out: &mut Vec<u16>) {
+/// The events a move of friend `f` to `h` along a path with blockers `b` waits for as `(hard_mask, soft_mask)`:
+/// those removals (hard), and the departure of a different friend standing on `h` (soft).
+#[inline]
+fn move_needs_mask(root: &Root, f: usize, h: u8, b: Bb) -> (u128, u128) {
     let ne = root.enemies.len();
-    out.clear();
-    out.extend(cells(b).map(|c| u16::from(root.enemy_at[c as usize])));
-    let g = root.friend_at[h as usize];
-    if g != u8::MAX && g as usize != f {
-        out.push((ne + g as usize) as u16 | SOFT);
+    let mut hard: u128 = 0;
+    for c in cells(b) {
+        hard |= bit(root.enemy_at[c as usize]);
     }
+    let g = root.friend_at[h as usize];
+    let soft = if g != u8::MAX && g as usize != f {
+        bit((ne + g as usize) as u8)
+    } else {
+        0
+    };
+    (hard, soft)
 }
 
 fn mode_for(root: &Root, q: &Query, e: usize, layer_dead: Bb) -> Option<Mode> {
@@ -1343,29 +1605,23 @@ fn need_of(root: &Root, e: usize, mode: Mode) -> u32 {
     }
 }
 
-/// The ways a free friend could attack target `e` from a free hex next to it, through paths whose blockers are all
-/// in strictly lower layers (so removable before) and none must stay.
-#[allow(clippy::too_many_arguments)]
-fn slots_for(root: &Root, q: &Query, d: &Draft, stays: Bb, layer: &[u8], e: usize, win_only: bool, out: &mut Vec<Slot>) {
-    out.clear();
-    let mode = d.removed[e].unwrap();
-    let en = root.enemies[e];
-    let ne = root.enemies.len();
+/// Hexes permanently occupied by non-exilable stayers or non-exilable mover cycles in `d`
+/// (hoisted out of [`slots_for`] into [`assign`]).
+fn draft_perm_staying_taken(root: &Root, d: &Draft, can_ex: u128) -> Bb {
     let nf = root.friends.len();
-    let rb: Bb = (0..ne).filter(|&x| d.removed[x].is_some()).fold(0, |b, x| b | bit(root.enemies[x].cell));
     let mut perm_staying_taken: Bb = 0;
     for (g, fr) in root.friends.iter().enumerate() {
-        if !d.exiled[g] && !can_exile_f(root, q, g) && d.fin[g] == Some(fr.cell) {
+        if !d.is_exiled(g) && !has(can_ex, g as u8) && d.fin[g] == fr.cell {
             perm_staying_taken |= bit(fr.cell);
         }
     }
     // Hexes belonging to a cycle of non-exilable movers are never empty during the turn
     // (a cycle swaps atomically), so an exilable relay cannot transiently occupy them either.
     for (g, fr) in root.friends.iter().enumerate() {
-        if d.exiled[g] || can_exile_f(root, q, g) {
+        if d.is_exiled(g) || has(can_ex, g as u8) {
             continue;
         }
-        let Some(mut cur) = d.fin[g] else { continue };
+        let Some(mut cur) = d.fin_of(g) else { continue };
         if cur == fr.cell || has(perm_staying_taken, fr.cell) {
             continue;
         }
@@ -1379,101 +1635,163 @@ fn slots_for(root: &Root, q: &Query, d: &Draft, stays: Bb, layer: &[u8], e: usiz
                 break;
             }
             let next_f = root.friend_at[cur as usize];
-            if next_f == u8::MAX || d.exiled[next_f as usize] || can_exile_f(root, q, next_f as usize) {
+            if next_f == u8::MAX || d.is_exiled(next_f as usize) || has(can_ex, next_f) {
                 break;
             }
-            let Some(next_c) = d.fin[next_f as usize] else { break };
+            let Some(next_c) = d.fin_of(next_f as usize) else { break };
             cyc |= bit(cur);
             cur = next_c;
         }
     }
-    let mut need = Vec::new();
+    perm_staying_taken
+}
+
+/// The ways a free friend could attack target `e` from a free hex next to it, through paths whose blockers are all
+/// in strictly lower layers (so removable before) and none must stay.
+#[allow(clippy::too_many_arguments)]
+fn slots_for(
+    root: &Root,
+    q: &Query,
+    d: &Draft,
+    stays: Bb,
+    layer: &[u8],
+    e: usize,
+    win_only: bool,
+    rb: Bb,
+    can_ex: u128,
+    perm_staying_taken: Bb,
+    out: &mut Vec<Slot>,
+) {
+    out.clear();
+    let mode = d.removed_of(e).unwrap();
+    let ne = root.enemies.len();
+    let nf = root.friends.len();
     let mut good_b: Vec<Bb> = Vec::new();
-    for h in attack_hexes(en.cell, root.max_friend_range) {
+    for &slot in &root.eslots[e] {
+        let h = slot.h;
         if has(stays, h) {
             continue;
         }
-        for &(f, di) in &root.at_cell[h as usize] {
-            let (f, di) = (f as usize, di as usize);
-            let u = root.friends[f].unit;
-            if root.max_friend_range > 1 && dist(h, en.cell) > u32::from(root.base.stats(u).range) {
+        let f = slot.f as usize;
+        if d.attack[f] != u8::MAX {
+            continue;
+        }
+        let is_orig = slot.is_orig();
+        if let DestCommit::At(dst) = q.dest[f] {
+            if dst != h && !(win_only && is_orig) {
                 continue;
             }
-            if d.attack[f].is_some() || !attacks_from_in(root, q, f, h, win_only) {
+        }
+        let f_ex = has(can_ex, slot.f);
+        let moving = !is_orig;
+        if f_ex {
+            if has(perm_staying_taken, h) {
                 continue;
             }
-            let f_ex = can_exile_f(root, q, f);
-            let moving = root.friends[f].cell != h;
-            if f_ex {
-                if has(perm_staying_taken, h) {
-                    continue;
-                }
-            } else {
-                if has(d.perm_taken, h) && d.fin[f] != Some(h) {
-                    continue;
-                }
-                if !moving && (has(d.relay_hexes, h) || (d.ex_occupant[h as usize] != u8::MAX && d.ex_occupant[h as usize] as usize != f)) {
-                    continue;
-                }
-            }
-            if d.fin[f].is_some_and(|c| c != h) {
+        } else {
+            if has(d.perm_taken, h) && d.fin[f] != h {
                 continue;
             }
-            let dmg = match mode {
-                Mode::Kill | Mode::Either => kill_dmg(root.base.roster, u, en.unit),
-                Mode::Unsummon => u32::from(can_unsummon(root.base.roster, u, en.unit)),
-            };
-            if dmg == 0 {
+            if !moving && (has(d.relay_hexes, h) || (d.ex_occupant[h as usize] != u8::MAX && d.ex_occupant[h as usize] as usize != f)) {
                 continue;
             }
-            // Non-exilable permanent mover already placed on `h` (if `f_ex` will relay before it).
-            let perm_occ: Option<usize> = if f_ex && has(d.perm_taken, h) {
-                (0..nf).find(|&p| !d.exiled[p] && !can_exile_f(root, q, p) && d.fin[p] == Some(h) && root.friends[p].cell != h)
-            } else {
-                None
-            };
-            // Every blocker removable, and nothing the move waits for needing `e` gone first (acyclic).
-            good_b.clear();
-            for &b in &root.reach[f][di].blockers {
-                if b & stays != 0 || cells(b).any(|c| layer[root.enemy_at[c as usize] as usize] == u8::MAX) {
+        }
+        if d.fin[f] != NO_CELL && d.fin[f] != h {
+            continue;
+        }
+        let dmg = match mode {
+            Mode::Kill | Mode::Either => slot.kd(),
+            Mode::Unsummon => u32::from(slot.un()),
+        };
+        if dmg == 0 {
+            continue;
+        }
+        // Non-exilable permanent mover already placed on `h` (if `f_ex` will relay before it).
+        let perm_occ: Option<usize> = if f_ex && has(d.perm_taken, h) {
+            (0..nf).find(|&p| !d.is_exiled(p) && !has(can_ex, p as u8) && d.fin[p] == h && root.friends[p].cell != h)
+        } else {
+            None
+        };
+        // Precompute extra non-exilable relay hard dependencies on `h` once per slot.
+        let mut extra_hard: u128 = 0;
+        if moving && !f_ex {
+            let g = d.ex_occupant[h as usize];
+            if g != u8::MAX && g as usize != f && root.friends[g as usize].cell != h {
+                extra_hard |= bit((ne + g as usize) as u8);
+            }
+            if has(d.relay_hexes, h) {
+                for r in 0..nf {
+                    if d.is_exiled(r) && d.fin[r] == h && root.friends[r].cell != h {
+                        extra_hard |= bit((ne + r) as u8);
+                    }
+                }
+            }
+        }
+        // Every blocker removable, and nothing the move waits for needing `e` gone first (acyclic).
+        if slot.is_free() {
+            if moving {
+                let (nh, ns) = move_needs_mask(root, f, h, 0);
+                let need_mask = (nh | extra_hard, ns);
+                if !acyclic_with(d, ne, f, need_mask, Some(e)) {
                     continue;
                 }
-                if moving {
-                    move_needs(root, f, h, b, &mut need);
-                    if !f_ex {
-                        let g = d.ex_occupant[h as usize];
-                        if g != u8::MAX && g as usize != f && root.friends[g as usize].cell != h {
-                            need.push((ne + g as usize) as u16);
-                        }
-                        if has(d.relay_hexes, h) {
-                            for r in 0..nf {
-                                if d.exiled[r] && d.fin[r] == Some(h) && root.friends[r].cell != h {
-                                    need.push((ne + r) as u16);
-                                }
-                            }
+                if let Some(p) = perm_occ {
+                    let mut all_n = need_mask.0 | need_mask.1;
+                    let mut hit = false;
+                    while all_n != 0 {
+                        let x = all_n.trailing_zeros() as usize;
+                        all_n &= all_n - 1;
+                        if reaches(d, x, ne + p) {
+                            hit = true;
+                            break;
                         }
                     }
-                    if !acyclic_with(d, ne, f, &need, Some(e)) {
+                    if hit {
                         continue;
                     }
-                    if let Some(p) = perm_occ {
-                        if need.iter().any(|&x| reaches(d, (x & !SOFT) as usize, ne + p)) {
-                            continue;
-                        }
-                    }
                 }
-                good_b.push(b);
             }
-            if good_b.is_empty() {
+            out.push((f, h, dmg, 0));
+            continue;
+        }
+        good_b.clear();
+        for &b in &root.reach[f][slot.di as usize].blockers {
+            if b & stays != 0 || cells(b).any(|c| layer[root.enemy_at[c as usize] as usize] == u8::MAX) {
                 continue;
             }
-            good_b.sort_unstable_by_key(|&b| ((b & !rb).count_ones(), b.count_ones()));
-            if good_b[0] == 0 {
-                out.push((f, h, dmg, 0));
-            } else {
-                for &b in good_b.iter().take(2) {
-                    out.push((f, h, dmg, b));
+            if moving {
+                let (nh, ns) = move_needs_mask(root, f, h, b);
+                let need_mask = (nh | extra_hard, ns);
+                if !acyclic_with(d, ne, f, need_mask, Some(e)) {
+                    continue;
                 }
+                if let Some(p) = perm_occ {
+                    let mut all_n = need_mask.0 | need_mask.1;
+                    let mut hit = false;
+                    while all_n != 0 {
+                        let x = all_n.trailing_zeros() as usize;
+                        all_n &= all_n - 1;
+                        if reaches(d, x, ne + p) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if hit {
+                        continue;
+                    }
+                }
+            }
+            good_b.push(b);
+        }
+        if good_b.is_empty() {
+            continue;
+        }
+        good_b.sort_unstable_by_key(|&b| ((b & !rb).count_ones(), b.count_ones()));
+        if good_b[0] == 0 {
+            out.push((f, h, dmg, 0));
+        } else {
+            for &b in good_b.iter().take(2) {
+                out.push((f, h, dmg, b));
             }
         }
     }
@@ -1494,13 +1812,14 @@ fn groups(slots: &[Slot], need_e: u32, rb: Bb, can_exile: u128, uses: &dyn Fn(us
     singles.sort_by_key(|s| ((s.3 & !rb).count_ones(), uses(s.0), s.2));
     // Fast path: enough distinct zero-blocker singles already exist.
     let mut zero_out: Vec<Vec<Slot>> = Vec::new();
-    let mut zero_seen: HashSet<(u128, Bb)> = HashSet::new();
+    let mut zero_seen: u128 = 0;
     for s in &singles {
         let blk = s.3 & !rb;
         if blk != 0 {
             break;
         }
-        if zero_seen.insert((bit(s.0 as u8), 0)) {
+        if !has(zero_seen, s.0 as u8) {
+            zero_seen |= bit(s.0 as u8);
             zero_out.push(vec![**s]);
             if zero_out.len() >= GROUPS_PER_TARGET {
                 return zero_out;
@@ -1600,25 +1919,33 @@ fn assign(
             can_ex |= bit(f as u8);
         }
     }
-    let rb: Bb = (0..ne).filter(|&e| d.removed[e].is_some()).fold(0, |b, e| b | bit(root.enemies[e].cell));
+    let rb: Bb = (0..ne).filter(|&e| d.removed[e] != 0).fold(0, |b, e| b | bit(root.enemies[e].cell));
+    let perm_staying_taken = draft_perm_staying_taken(root, &d, can_ex);
     let mut all: Vec<(usize, Vec<Slot>)> = Vec::with_capacity(work.len());
     for &e in &work {
         if layer[e] == u8::MAX {
             return Err("target in no layer");
         }
         let mut v = Vec::new();
-        slots_for(root, q, &d, stays, layer, e, win_only, &mut v);
+        slots_for(root, q, &d, stays, layer, e, win_only, rb, can_ex, perm_staying_taken, &mut v);
         all.push((e, v));
     }
     let slack = |e: usize, v: &[Slot]| -> i64 {
-        let mut per: Vec<(usize, u32)> = Vec::new();
+        let mut per = [0u32; NUM_CELLS];
+        let mut seen: u128 = 0;
+        let mut sum = 0i64;
         for s in v {
-            match per.iter_mut().find(|x| x.0 == s.0) {
-                Some(x) => x.1 = x.1.max(s.2),
-                None => per.push((s.0, s.2)),
+            let fi = s.0;
+            if !has(seen, fi as u8) {
+                seen |= bit(fi as u8);
+                per[fi] = s.2;
+                sum += i64::from(s.2);
+            } else if s.2 > per[fi] {
+                sum += i64::from(s.2 - per[fi]);
+                per[fi] = s.2;
             }
         }
-        per.iter().map(|x| i64::from(x.1)).sum::<i64>() - i64::from(need_of(root, e, d.removed[e].unwrap()))
+        sum - i64::from(need_of(root, e, d.removed_of(e).unwrap()))
     };
     let wi = if layer_order {
         (0..all.len()).max_by_key(|&i| layer[all[i].0]).unwrap()
@@ -1628,7 +1955,7 @@ fn assign(
     let (e, slots) = all.swap_remove(wi);
     work.retain(|&x| x != e);
     let uses = |f: usize| all.iter().filter(|(_, v)| v.iter().any(|s| s.0 == f)).count();
-    let need_e = need_of(root, e, d.removed[e].unwrap());
+    let need_e = need_of(root, e, d.removed_of(e).unwrap());
     let mut why = "no attacking group";
     for group in groups(&slots, need_e, rb, can_ex, &uses) {
         if *budget == 0 {
@@ -1646,12 +1973,13 @@ fn assign(
         for &(f, h, _, b) in &ordered_group {
             let f_ex = has(can_ex, f as u8);
             let moving = root.friends[f].cell != h;
-            let mut v = Vec::new();
-            if moving {
-                move_needs(root, f, h, b, &mut v);
-            }
+            let mut v = if moving {
+                move_needs_mask(root, f, h, b)
+            } else {
+                (0, 0)
+            };
             if !f_ex {
-                if (has(d2.perm_taken, h) && d2.fin[f] != Some(h))
+                if (has(d2.perm_taken, h) && d2.fin[f] != h)
                     || (!moving && (has(d2.relay_hexes, h) || (d2.ex_occupant[h as usize] != u8::MAX && d2.ex_occupant[h as usize] as usize != f)))
                 {
                     bad = true;
@@ -1660,7 +1988,7 @@ fn assign(
                 let prev_ex = d2.ex_occupant[h as usize];
                 if prev_ex != u8::MAX && prev_ex as usize != f {
                     let g = prev_ex as usize;
-                    d2.exiled[g] = true;
+                    d2.set_exiled(g);
                     d2.ex_occupant[h as usize] = u8::MAX;
                     if root.friends[g].cell != h {
                         d2.relay_hexes |= bit(h);
@@ -1669,23 +1997,23 @@ fn assign(
                 if moving {
                     if has(d2.relay_hexes, h) {
                         for r in 0..nf {
-                            if d2.exiled[r] && d2.fin[r] == Some(h) && root.friends[r].cell != h {
-                                v.push((ne + r) as u16);
+                            if d2.is_exiled(r) && d2.fin[r] == h && root.friends[r].cell != h {
+                                v.0 |= bit((ne + r) as u8);
                             }
                         }
                     }
-                    if !acyclic_with(&d2, ne, f, &v, Some(e)) {
+                    if !acyclic_with(&d2, ne, f, v, Some(e)) {
                         bad = true;
                         break;
                     }
                     d2.deps[ne + f] = v;
-                    d2.deps[e].push((ne + f) as u16);
+                    d2.deps[e].0 |= bit((ne + f) as u8);
                 }
                 d2.perm_taken |= bit(h);
                 d2.taken |= bit(h);
             } else {
                 if has(d2.perm_taken, h) {
-                    let Some(p) = (0..nf).find(|&p| !d2.exiled[p] && !has(can_ex, p as u8) && d2.fin[p] == Some(h)) else {
+                    let Some(p) = (0..nf).find(|&p| !d2.is_exiled(p) && !has(can_ex, p as u8) && d2.fin[p] == h) else {
                         bad = true;
                         break;
                     };
@@ -1693,67 +2021,77 @@ fn assign(
                         bad = true;
                         break;
                     }
-                    d2.exiled[f] = true;
+                    d2.set_exiled(f);
                     if moving {
-                        if !acyclic_with(&d2, ne, f, &v, Some(e)) || v.iter().any(|&x| reaches(&d2, (x & !SOFT) as usize, ne + p)) {
+                        let mut hit = false;
+                        let mut all_n = v.0 | v.1;
+                        while all_n != 0 {
+                            let x = all_n.trailing_zeros() as usize;
+                            all_n &= all_n - 1;
+                            if reaches(&d2, x, ne + p) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if !acyclic_with(&d2, ne, f, v, Some(e)) || hit {
                             bad = true;
                             break;
                         }
                         d2.deps[ne + f] = v;
-                        d2.deps[e].push((ne + f) as u16);
-                        d2.deps[ne + p].push((ne + f) as u16);
+                        d2.deps[e].0 |= bit((ne + f) as u8);
+                        d2.deps[ne + p].0 |= bit((ne + f) as u8);
                         d2.relay_hexes |= bit(h);
                     }
                 } else if d2.ex_occupant[h as usize] != u8::MAX && d2.ex_occupant[h as usize] as usize != f {
                     let g = d2.ex_occupant[h as usize] as usize;
-                    d2.exiled[g] = true;
+                    d2.set_exiled(g);
                     d2.ex_occupant[h as usize] = u8::MAX;
                     d2.taken &= !bit(h);
                     if root.friends[g].cell != h {
                         d2.relay_hexes |= bit(h);
                     }
-                    d2.exiled[f] = true;
+                    d2.set_exiled(f);
                     if moving {
-                        if !acyclic_with(&d2, ne, f, &v, Some(e)) {
+                        if !acyclic_with(&d2, ne, f, v, Some(e)) {
                             bad = true;
                             break;
                         }
                         d2.deps[ne + f] = v;
-                        d2.deps[e].push((ne + f) as u16);
+                        d2.deps[e].0 |= bit((ne + f) as u8);
                         d2.relay_hexes |= bit(h);
                     }
-                } else if has(d2.relay_hexes, h) || d2.exiled[f] {
-                    d2.exiled[f] = true;
+                } else if has(d2.relay_hexes, h) || d2.is_exiled(f) {
+                    d2.set_exiled(f);
                     if moving {
-                        if !acyclic_with(&d2, ne, f, &v, Some(e)) {
+                        if !acyclic_with(&d2, ne, f, v, Some(e)) {
                             bad = true;
                             break;
                         }
                         d2.deps[ne + f] = v;
-                        d2.deps[e].push((ne + f) as u16);
+                        d2.deps[e].0 |= bit((ne + f) as u8);
                         d2.relay_hexes |= bit(h);
                     }
                 } else {
                     if moving {
-                        if !acyclic_with(&d2, ne, f, &v, Some(e)) {
+                        if !acyclic_with(&d2, ne, f, v, Some(e)) {
                             bad = true;
                             break;
                         }
                         d2.deps[ne + f] = v;
-                        d2.deps[e].push((ne + f) as u16);
+                        d2.deps[e].0 |= bit((ne + f) as u8);
                     }
                     d2.taken |= bit(h);
                     d2.ex_occupant[h as usize] = f as u8;
                 }
             }
-            d2.attack[f] = Some(e);
-            d2.fin[f] = Some(h);
+            d2.attack[f] = e as u8;
+            d2.fin[f] = h;
             for c in cells(b) {
                 let x = root.enemy_at[c as usize] as usize;
-                if d2.removed[x].is_none() {
+                if d2.removed[x] == 0 {
                     match mode_for(root, q, x, all_dead) {
                         Some(m) => {
-                            d2.removed[x] = Some(m);
+                            d2.set_removed(x, m);
                             w2.push(x);
                         }
                         None => bad = true,
@@ -1813,22 +2151,12 @@ fn construct_in(
     let nf = root.friends.len();
     let ne = root.enemies.len();
     let stays = stay_bb(root, q);
-    let mut base_d = Draft {
-        fin: vec![None; nf],
-        exiled: vec![false; nf],
-        attack: vec![None; nf],
-        removed: vec![None; ne],
-        taken: 0,
-        perm_taken: 0,
-        ex_occupant: [u8::MAX; NUM_CELLS],
-        relay_hexes: 0,
-        deps: vec![Vec::new(); ne + nf],
-    };
+    let mut base_d = Draft::new(ne, nf);
     let mut base_work: Vec<usize> = Vec::new();
-    let removed_bb = |d: &Draft| -> Bb { (0..ne).filter(|&e| d.removed[e].is_some()).fold(0, |b, e| b | bit(root.enemies[e].cell)) };
+    let removed_bb = |d: &Draft| -> Bb { (0..ne).filter(|&e| d.removed[e] != 0).fold(0, |b, e| b | bit(root.enemies[e].cell)) };
     let push = |d: &mut Draft, work: &mut Vec<usize>, e: usize, m: Mode| {
-        if d.removed[e].is_none() {
-            d.removed[e] = Some(m);
+        if d.removed[e] == 0 {
+            d.set_removed(e, m);
             work.push(e);
         }
     };
@@ -1843,7 +2171,7 @@ fn construct_in(
         for f in 0..nf {
             match q.dest[f] {
                 DestCommit::At(c) => {
-                    base_d.fin[f] = Some(c);
+                    base_d.fin[f] = c;
                     base_d.taken |= bit(c);
                     base_d.perm_taken |= bit(c);
                 }
@@ -1851,14 +2179,14 @@ fn construct_in(
                     if root.base.stats(root.friends[f].unit).necromancer {
                         return Err("cannot exile necromancer");
                     }
-                    base_d.exiled[f] = true;
+                    base_d.set_exiled(f);
                 }
                 DestCommit::Open => {}
             }
         }
         // Soft-dependency reachability among committed movers: `dep_on[f]` = friends `g` that
         // transitively soft-depend on `f` moving first (including `f` itself).
-        let mut soft_next = vec![u8::MAX; nf];
+        let mut soft_next = [u8::MAX; NUM_CELLS];
         for f in 0..nf {
             if let Some(c) = q.dest[f].at() {
                 if c != root.friends[f].cell && (c as usize) < NUM_CELLS {
@@ -1869,7 +2197,7 @@ fn construct_in(
                 }
             }
         }
-        let mut dep_on = vec![0u128; nf];
+        let mut dep_on = [0u128; NUM_CELLS];
         for g in 0..nf {
             let mut cur = g;
             let mut seen = 0u128;
@@ -1887,22 +2215,31 @@ fn construct_in(
             }
         }
         // Per enemy: bitmask of friends that can validly attack it under `(q, all_dead)`.
-        let mut enemy_atkers = vec![0u128; ne];
+        let mut enemy_atkers = [0u128; NUM_CELLS];
         for (e, en) in root.enemies.iter().enumerate() {
             if q.fate[e] == Fate::Stay {
                 continue;
             }
             let (kl, un) = modes(root.base.roster, q.fate[e], en.unit);
-            for &(h, f, di, kd, cu) in &root.eslots[e] {
-                let (f, di) = (f as usize, di as usize);
-                if !attacks_from(root, q, f, h) {
+            for &slot in &root.eslots[e] {
+                let f = slot.f as usize;
+                let h = slot.h;
+                if let DestCommit::At(dst) = q.dest[f] {
+                    if dst != h {
+                        continue;
+                    }
+                }
+                if !((kl && slot.kd() > 0) || (un && slot.un())) {
                     continue;
                 }
-                if !((kl && kd > 0) || (un && cu)) {
-                    continue;
-                }
-                if root.reach[f][di].blockers.iter().any(|&b| b & stays == 0 && b & !all_dead == 0) {
-                    enemy_atkers[e] |= bit(f as u8);
+                if slot.is_free()
+                    || (all_dead != 0
+                        && root.reach[f][slot.di as usize]
+                            .blockers
+                            .iter()
+                            .any(|&b| b & stays == 0 && b & !all_dead == 0))
+                {
+                    enemy_atkers[e] |= bit(slot.f);
                 }
             }
         }
@@ -1993,9 +2330,7 @@ fn construct_in(
             if !setup_ok {
                 break;
             }
-            let mut v = Vec::new();
-            move_needs(root, f, c, b, &mut v);
-            d.deps[ne + f] = v;
+            d.deps[ne + f] = move_needs_mask(root, f, c, b);
         }
         if !setup_ok {
             continue;
@@ -2046,8 +2381,8 @@ fn finish_draft(
     // Fix 4a: hexes an exiled relay moves onto must be vacated by any uncommitted occupant.
     let mut must_vacate: Bb = 0;
     for f in 0..nf {
-        if d.exiled[f] {
-            if let Some(h) = d.fin[f] {
+        if d.is_exiled(f) {
+            if let Some(h) = d.fin_of(f) {
                 if h != root.friends[f].cell {
                     must_vacate |= bit(h);
                 }
@@ -2057,49 +2392,47 @@ fn finish_draft(
     // Fix 4b: edges from non-exiled movers into any `must_vacate` hex are HARD (cannot form a cycle
     // through `relay_reserved`), and non-exiled movers landing on `must_vacate` wait for its relays.
     if must_vacate != 0 {
+        let mut mv_friend_ev: u128 = 0;
+        for g in 0..nf {
+            if has(must_vacate, root.friends[g].cell) {
+                mv_friend_ev |= bit((ne + g) as u8);
+            }
+        }
         for f in 0..nf {
-            if d.exiled[f] {
+            if d.is_exiled(f) {
                 continue;
             }
-            for dep in &mut d.deps[ne + f] {
-                if *dep & SOFT != 0 {
-                    let g = (*dep & !SOFT) as usize;
-                    if g >= ne && g - ne < nf && has(must_vacate, root.friends[g - ne].cell) {
-                        *dep &= !SOFT;
-                    }
-                }
-            }
-            if let Some(h) = d.fin[f] {
+            let promote = d.deps[ne + f].1 & mv_friend_ev;
+            d.deps[ne + f].1 &= !promote;
+            d.deps[ne + f].0 |= promote;
+            if let Some(h) = d.fin_of(f) {
                 if h != root.friends[f].cell && has(must_vacate, h) {
                     for r in 0..nf {
-                        if d.exiled[r] && d.fin[r] == Some(h) && root.friends[r].cell != h {
-                            let ev = (ne + r) as u16;
-                            if !d.deps[ne + f].contains(&ev) {
-                                d.deps[ne + f].push(ev);
-                            }
+                        if d.is_exiled(r) && d.fin[r] == h && root.friends[r].cell != h {
+                            d.deps[ne + f].0 |= bit((ne + r) as u8);
                         }
                     }
                 }
             }
         }
     }
-    let rb: Bb = (0..ne).filter(|&e| d.removed[e].is_some()).fold(0, |b, e| b | bit(root.enemies[e].cell));
+    let rb: Bb = (0..ne).filter(|&e| d.removed[e] != 0).fold(0, |b, e| b | bit(root.enemies[e].cell));
     let alive_enemy = root.base.side_bb(1 - root.base.side) & !rb;
-    let mut flexible = vec![false; nf];
+    let mut flexible: u128 = 0;
     for f in 0..nf {
-        if d.fin[f].is_none() {
-            if d.exiled[f] || (exile_bystanders && can_exile_f(root, q, f)) {
-                d.exiled[f] = true;
-                d.fin[f] = Some(root.friends[f].cell);
+        if d.fin[f] == NO_CELL {
+            if d.is_exiled(f) || (exile_bystanders && can_exile_f(root, q, f)) {
+                d.set_exiled(f);
+                d.fin[f] = root.friends[f].cell;
             } else if !has(d.taken | must_vacate, root.friends[f].cell) {
-                d.fin[f] = Some(root.friends[f].cell);
+                d.fin[f] = root.friends[f].cell;
                 d.taken |= bit(root.friends[f].cell);
-                flexible[f] = true;
+                flexible |= bit(f as u8);
             }
         }
     }
     // Fix 4c: process displaced friends non-exilable first (Necromancer first, fewest reach hexes first).
-    let mut disp: Vec<usize> = (0..nf).filter(|&f| d.fin[f].is_none()).collect();
+    let mut disp: Vec<usize> = (0..nf).filter(|&f| d.fin[f] == NO_CELL).collect();
     disp.sort_unstable_by_key(|&f| {
         (
             can_exile_f(root, q, f),
@@ -2107,33 +2440,26 @@ fn finish_draft(
             root.reach[f].len(),
         )
     });
-    let step_needs = |x: usize, dest: u8, bb: Bb, d: &Draft, out: &mut Vec<u16>| {
-        move_needs(root, x, dest, bb, out);
+    let step_needs = |x: usize, dest: u8, bb: Bb, d: &Draft| -> (u128, u128) {
+        let (mut hd, mut sf) = move_needs_mask(root, x, dest, bb);
         if has(must_vacate, dest) {
-            for dep in out.iter_mut() {
-                if *dep & SOFT != 0 {
-                    *dep &= !SOFT;
-                }
-            }
+            hd |= sf;
+            sf = 0;
             for r in 0..nf {
-                if d.exiled[r] && d.fin[r] == Some(dest) && root.friends[r].cell != dest {
-                    let ev = (ne + r) as u16;
-                    if !out.contains(&ev) {
-                        out.push(ev);
-                    }
+                if d.is_exiled(r) && d.fin[r] == dest && root.friends[r].cell != dest {
+                    hd |= bit((ne + r) as u8);
                 }
             }
         }
+        (hd, sf)
     };
-    let mut need = Vec::new();
     for f in disp {
-        if d.fin[f].is_some() {
+        if d.fin[f] != NO_CELL {
             continue;
         }
         // BFS over friends: parent[y] = (x, hex of y that x takes, blockers of x's path)
-        let mut parent: Vec<Option<(usize, u8, Bb)>> = vec![None; nf];
-        let mut seen = vec![false; nf];
-        seen[f] = true;
+        let mut parent: [Option<(usize, u8, Bb)>; NUM_CELLS] = [None; NUM_CELLS];
+        let mut seen: u128 = bit(f as u8);
         let mut queue = VecDeque::from([f]);
         let mut end: Option<(usize, u8, Bb)> = None;
         let mut fallback_mv: Option<(usize, u8, Bb)> = None;
@@ -2149,8 +2475,8 @@ fn finish_draft(
                     }
                 }
                 let Some(&bb) = ds.blockers.iter().filter(|&&bb| bb & !rb == 0).min_by_key(|bb| bb.count_ones()) else { continue };
-                step_needs(x, ds.cell, bb, d, &mut need);
-                if !acyclic_with(d, ne, x, &need, None) {
+                let need_mask = step_needs(x, ds.cell, bb, d);
+                if !acyclic_with(d, ne, x, need_mask, None) {
                     continue;
                 }
                 if !has(d.taken | must_vacate, ds.cell) {
@@ -2161,12 +2487,12 @@ fn finish_draft(
                     fallback_mv = Some((x, ds.cell, bb));
                 }
                 let y = root.friend_at[ds.cell as usize];
-                if y != u8::MAX && flexible[y as usize] && !seen[y as usize] && d.fin[y as usize] == Some(ds.cell) {
+                if y != u8::MAX && has(flexible, y) && !has(seen, y) && d.fin[y as usize] == ds.cell {
                     let yi = y as usize;
                     if q.allow_exile && fallback_ex.is_none() && can_exile_f(root, q, yi) {
                         fallback_ex = Some((x, ds.cell, bb, yi));
                     }
-                    seen[yi] = true;
+                    seen |= bit(y);
                     parent[yi] = Some((x, ds.cell, bb));
                     queue.push_back(yi);
                 }
@@ -2178,23 +2504,23 @@ fn finish_draft(
             Some(e)
         } else if let Some((x, c, bb, yi)) = fallback_ex {
             // Displace by exiling the flexible exilable stayer `yi` at `c`.
-            d.exiled[yi] = true;
+            d.set_exiled(yi);
             d.taken &= !bit(c);
-            flexible[yi] = false;
+            flexible &= !bit(yi as u8);
             Some((x, c, bb))
         } else {
             None
         };
         let Some((mut x, mut c, mut bb)) = chosen else {
             if can_exile_f(root, q, f) {
-                d.exiled[f] = true;
-                d.fin[f] = Some(root.friends[f].cell);
+                d.set_exiled(f);
+                d.fin[f] = root.friends[f].cell;
                 continue;
             }
             if legal_trace_on() {
                 let plan: Vec<String> = (0..nf)
-                    .filter(|&g| d.fin[g].is_some_and(|c| c != root.friends[g].cell) || d.attack[g].is_some())
-                    .map(|g| format!("{}{:?}->{}{}", root.friends[g].cell, root.friends[g].unit, d.fin[g].unwrap(), d.attack[g].map_or(String::new(), |e| format!(" x{}", root.enemies[e].cell))))
+                    .filter(|&g| d.fin_of(g).is_some_and(|c| c != root.friends[g].cell) || d.attack_of(g).is_some())
+                    .map(|g| format!("{}{:?}->{}{}", root.friends[g].cell, root.friends[g].unit, d.fin[g], d.attack_of(g).map_or(String::new(), |e| format!(" x{}", root.enemies[e].cell))))
                     .collect();
                 eprintln!("TRACE step-aside of {}{:?}: draft {plan:?}", root.friends[f].cell, root.friends[f].unit);
             }
@@ -2203,10 +2529,9 @@ fn finish_draft(
         d.taken |= bit(c);
         // the chain back to `f` along the search tree: each friend at most once
         for _ in 0..nf {
-            step_needs(x, c, bb, d, &mut need);
-            d.deps[ne + x] = need.clone();
-            d.fin[x] = Some(c);
-            flexible[x] = false;
+            d.deps[ne + x] = step_needs(x, c, bb, d);
+            d.fin[x] = c;
+            flexible &= !bit(x as u8);
             match parent[x] {
                 Some((px, pc, pb)) => {
                     (x, c, bb) = (px, pc, pb);
@@ -2225,13 +2550,16 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
     let ne = root.enemies.len();
     let mut s = root.base.clone();
     let mut actions = Vec::new();
-    let mut at: Vec<u8> = root.friends.iter().map(|f| f.cell).collect();
-    let mut moved = vec![false; nf];
-    let mut attacked = vec![false; nf];
-    let mut exiled_done = vec![false; nf];
-    let mut gone = vec![false; ne];
+    let mut at = [0u8; NUM_CELLS];
+    for (f, fr) in root.friends.iter().enumerate() {
+        at[f] = fr.cell;
+    }
+    let mut moved: u128 = 0;
+    let mut attacked: u128 = 0;
+    let mut exiled_done: u128 = 0;
+    let mut gone: u128 = 0;
     let me = root.base.side;
-    let group = |e: usize| (0..nf).filter(move |&f| d.attack[f] == Some(e));
+    let group = |e: usize| (0..nf).filter(move |&f| d.attack_of(f) == Some(e));
     // every round makes progress (move, attack, or exile)
     for _round in 0..=4 * nf + ne + 2 {
         if s.winner != 0 {
@@ -2240,11 +2568,11 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
         let mut progress = false;
         // 1. Exiled non-attackers exile immediately (freeing their origins).
         for f in 0..nf {
-            if d.exiled[f] && d.attack[f].is_none() && !exiled_done[f] && s.can_exile_piece(at[f]) {
+            if d.is_exiled(f) && d.attack[f] == u8::MAX && !has(exiled_done, f as u8) && s.can_exile_piece(at[f]) {
                 let mv = MinionsMove::Exile { at: at[f] };
                 s = Minions::apply(&s, &mv);
                 actions.push(mv);
-                exiled_done[f] = true;
+                exiled_done |= bit(f as u8);
                 progress = true;
             }
         }
@@ -2253,15 +2581,15 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
             if s.winner != 0 {
                 break;
             }
-            if !d.exiled[f] || exiled_done[f] {
+            if !d.is_exiled(f) || has(exiled_done, f as u8) {
                 continue;
             }
-            let Some(e) = d.attack[f] else { continue };
-            if at[f] != d.fin[f].unwrap() {
+            let Some(e) = d.attack_of(f) else { continue };
+            if at[f] != d.fin[f] {
                 continue;
             }
             let tc = root.enemies[e].cell;
-            if !attacked[f] && s.piece_at(tc).is_some() {
+            if !has(attacked, f as u8) && s.piece_at(tc).is_some() {
                 let (_, u) = s.piece_at(at[f]).ok_or("attacker missing")?;
                 if !s.can_attack_piece(at[f], u) || dist(at[f], tc) > u32::from(s.stats(u).range) {
                     return Err("attack not possible");
@@ -2269,9 +2597,9 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
                 let mv = MinionsMove::Attack { from: at[f], to: tc };
                 s = Minions::apply(&s, &mv);
                 actions.push(mv);
-                attacked[f] = true;
+                attacked |= bit(f as u8);
                 if s.piece_at(tc).is_none() {
-                    gone[e] = true;
+                    gone |= bit(e as u8);
                 }
                 progress = true;
                 if s.winner != 0 {
@@ -2282,7 +2610,7 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
                 let mv = MinionsMove::Exile { at: at[f] };
                 s = Minions::apply(&s, &mv);
                 actions.push(mv);
-                exiled_done[f] = true;
+                exiled_done |= bit(f as u8);
                 progress = true;
             }
         }
@@ -2294,8 +2622,8 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
         //    unexiled relay unit (which must visit, attack, and exile before the permanent occupant arrives).
         let mut relay_reserved: Bb = 0;
         for g in 0..nf {
-            if d.exiled[g] && !exiled_done[g] {
-                if let Some(h) = d.fin[g] {
+            if d.is_exiled(g) && !has(exiled_done, g as u8) {
+                if let Some(h) = d.fin_of(g) {
                     relay_reserved |= bit(h);
                 }
             }
@@ -2306,22 +2634,22 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
                 let enemies = s.side_bb(1 - me);
                 let empty = s.empty_bb();
                 for f in 0..nf {
-                    if d.exiled[f] != pass_exile || exiled_done[f] {
+                    if d.is_exiled(f) != pass_exile || has(exiled_done, f as u8) {
                         continue;
                     }
-                    let to = d.fin[f].unwrap();
-                    if moved[f] || attacked[f] || at[f] == to {
+                    let to = d.fin[f];
+                    if has(moved, f as u8) || has(attacked, f as u8) || at[f] == to {
                         continue;
                     }
                     if !pass_exile && has(relay_reserved, to) {
                         continue;
                     }
-                    if has(s.move_target_bb_in(at[f], enemies, empty), to) && s.can_move_piece(at[f]) {
+                    if s.can_move_piece(at[f]) && has(s.move_target_bb_in(at[f], enemies, empty), to) {
                         let mv = MinionsMove::Move { from: at[f], to };
                         s = Minions::apply(&s, &mv);
                         actions.push(mv);
                         at[f] = to;
-                        moved[f] = true;
+                        moved |= bit(f as u8);
                         any = true;
                         break;
                     }
@@ -2340,27 +2668,27 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
                 break;
             }
         }
-        if progress && (relay_reserved != 0 || (0..nf).any(|f| d.exiled[f] && !exiled_done[f] && at[f] == d.fin[f].unwrap())) {
+        if progress && (relay_reserved != 0 || (0..nf).any(|f| d.is_exiled(f) && !has(exiled_done, f as u8) && at[f] == d.fin[f])) {
             continue;
         }
         // 4. Cycles: pending movers whose destinations hold each other. Allow exiled relay movers to
         //    participate in a cycle (e.g. swapping into their operating hex to attack and exile),
         //    while still preventing a non-exiled mover from sealing a hex reserved by an unexiled relay.
         let pending: Vec<usize> = (0..nf)
-            .filter(|&f| !exiled_done[f] && !moved[f] && at[f] != d.fin[f].unwrap())
+            .filter(|&f| !has(exiled_done, f as u8) && !has(moved, f as u8) && at[f] != d.fin[f])
             .collect();
         for &f0 in &pending {
-            if moved[f0] {
+            if has(moved, f0 as u8) {
                 continue;
             }
             let mut ring = vec![f0];
             let mut x = f0;
             let ok = loop {
-                let to = d.fin[x].unwrap();
-                if !d.exiled[x] && has(relay_reserved, to) {
+                let to = d.fin[x];
+                if !d.is_exiled(x) && has(relay_reserved, to) {
                     break false;
                 }
-                let Some(&y) = pending.iter().find(|&&y| at[y] == to && !moved[y]) else { break false };
+                let Some(&y) = pending.iter().find(|&&y| at[y] == to && !has(moved, y as u8)) else { break false };
                 if y == f0 {
                     break true;
                 }
@@ -2379,15 +2707,15 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
                 s = Minions::apply(&s, &mv);
                 actions.push(mv);
                 for &f in &ring {
-                    at[f] = d.fin[f].unwrap();
-                    moved[f] = true;
+                    at[f] = d.fin[f];
+                    moved |= bit(f as u8);
                 }
                 progress = true;
             }
         }
         // 5. Attacks: a target whose exiled attackers have already struck and whose remaining group stands ready.
         for e in 0..ne {
-            if gone[e] || d.removed[e].is_none() {
+            if has(gone, e as u8) || d.removed[e] == 0 {
                 continue;
             }
             let g: Vec<usize> = group(e).collect();
@@ -2395,10 +2723,10 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
                 continue;
             }
             let ready = g.iter().all(|&f| {
-                if d.exiled[f] {
-                    exiled_done[f]
+                if d.is_exiled(f) {
+                    has(exiled_done, f as u8)
                 } else {
-                    at[f] == d.fin[f].unwrap() && !attacked[f]
+                    at[f] == d.fin[f] && !has(attacked, f as u8)
                 }
             });
             if !ready {
@@ -2406,7 +2734,7 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
             }
             let tc = root.enemies[e].cell;
             for &f in &g {
-                if attacked[f] || exiled_done[f] {
+                if has(attacked, f as u8) || has(exiled_done, f as u8) {
                     continue;
                 }
                 if s.piece_at(tc).is_none() {
@@ -2419,7 +2747,7 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
                 let mv = MinionsMove::Attack { from: at[f], to: tc };
                 s = Minions::apply(&s, &mv);
                 actions.push(mv);
-                attacked[f] = true;
+                attacked |= bit(f as u8);
                 if s.winner != 0 {
                     break;
                 }
@@ -2427,7 +2755,7 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
             if s.winner == 0 && s.piece_at(tc).is_some() {
                 return Err("group fell short");
             }
-            gone[e] = true;
+            gone |= bit(e as u8);
             progress = true;
             if s.winner != 0 {
                 break;
@@ -2442,40 +2770,44 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
         if win_only {
             return Err("necromancer not reached");
         }
-        if (0..ne).any(|e| d.removed[e].is_some() && !gone[e]) {
+        if (0..ne).any(|e| d.removed[e] != 0 && !has(gone, e as u8)) {
             if legal_trace_on() {
                 let plan: Vec<String> = (0..nf)
-                    .filter(|&f| d.fin[f] != Some(root.friends[f].cell) || d.attack[f].is_some() || d.exiled[f])
-                    .map(|f| format!("{}{:?}->{}{}{}", root.friends[f].cell, root.friends[f].unit, d.fin[f].unwrap(), if d.exiled[f] { "!" } else { "" }, d.attack[f].map_or(String::new(), |e| format!(" x{}", root.enemies[e].cell))))
+                    .filter(|&f| d.fin[f] != root.friends[f].cell || d.attack_of(f).is_some() || d.is_exiled(f))
+                    .map(|f| format!("{}{:?}->{}{}{}", root.friends[f].cell, root.friends[f].unit, d.fin[f], if d.is_exiled(f) { "!" } else { "" }, d.attack_of(f).map_or(String::new(), |e| format!(" x{}", root.enemies[e].cell))))
                     .collect();
-                let left: Vec<u8> = (0..ne).filter(|&e| d.removed[e].is_some() && !gone[e]).map(|e| root.enemies[e].cell).collect();
+                let left: Vec<u8> = (0..ne).filter(|&e| d.removed[e] != 0 && !has(gone, e as u8)).map(|e| root.enemies[e].cell).collect();
                 eprintln!("TRACE draft {plan:?}\n  done {actions:?}\n  not removed {left:?}");
             }
             return Err("a removal never happened");
         }
-        if (0..nf).any(|f| if d.exiled[f] { !exiled_done[f] } else { at[f] != d.fin[f].unwrap() }) {
+        if (0..nf).any(|f| if d.is_exiled(f) { !has(exiled_done, f as u8) } else { at[f] != d.fin[f] }) {
             return Err("a move never happened");
         }
     }
     // the completion this realizes
     let mut spec = TurnSpec::empty();
     for (f, fr) in root.friends.iter().enumerate() {
-        spec.moves[fr.cell as usize] = if exiled_done[f] || (!won && d.exiled[f]) || q.dest[f] == DestCommit::Exiled {
+        spec.moves[fr.cell as usize] = if has(exiled_done, f as u8) || (!won && d.is_exiled(f)) || q.dest[f] == DestCommit::Exiled {
             MOVE_EXILE
         } else {
-            let to = if won && !moved[f] { fr.cell } else { at[f] };
-            let k = (0..N_OFFSETS as u8).find(|&k| MOVE_DEST[fr.cell as usize][k as usize] == to).ok_or("offset")?;
+            let to = if won && !has(moved, f as u8) { fr.cell } else { at[f] };
+            let k = offset_index(fr.cell, to).ok_or("offset")?;
             if let Some(c) = q.dest[f].at() {
-                (0..N_OFFSETS as u8).find(|&k| MOVE_DEST[fr.cell as usize][k as usize] == c).unwrap_or(k)
+                if (c as usize) < NUM_CELLS {
+                    offset_index(fr.cell, c).unwrap_or(k)
+                } else {
+                    k
+                }
             } else {
                 k
             }
         };
     }
     for (e, en) in root.enemies.iter().enumerate() {
-        spec.targets[en.cell as usize] = match d.removed[e] {
-            Some(Mode::Kill) if gone[e] => TARGET_KILL,
-            Some(Mode::Unsummon) if gone[e] => TARGET_UNSUMMON,
+        spec.targets[en.cell as usize] = match d.removed_of(e) {
+            Some(Mode::Kill) if has(gone, e as u8) => TARGET_KILL,
+            Some(Mode::Unsummon) if has(gone, e as u8) => TARGET_UNSUMMON,
             _ => match q.fate[e] {
                 Fate::Kill => TARGET_KILL,
                 Fate::Unsummon => TARGET_UNSUMMON,
@@ -2557,22 +2889,20 @@ fn implied_targets(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: 
         }
     }
     while let Some(e) = work.pop() {
-        let en = root.enemies[e];
         let mut cand: Bb = 0;
-        for h in attack_hexes(en.cell, root.max_friend_range) {
-            for &(f, di) in &root.at_cell[h as usize] {
-                if root.max_friend_range > 1
-                    && dist(h, en.cell) > u32::from(root.base.stats(root.friends[f as usize].unit).range)
-                {
+        for &slot in &root.eslots[e] {
+            if slot.is_free() {
+                continue;
+            }
+            let f = slot.f as usize;
+            if let DestCommit::At(dst) = q.dest[f] {
+                if dst != slot.h {
                     continue;
                 }
-                if !attacks_from(root, q, f as usize, h) {
-                    continue;
-                }
-                for &b in &root.reach[f as usize][di as usize].blockers {
-                    if b & !all_dead == 0 {
-                        cand |= b;
-                    }
+            }
+            for &b in &root.reach[f][slot.di as usize].blockers {
+                if b & !all_dead == 0 {
+                    cand |= b;
                 }
             }
         }
@@ -2819,14 +3149,15 @@ fn blk_on() -> bool {
 /// degrade soundly to `None` (pending) rather than stalling option enumeration.
 const DISPROVE_BLK_BUDGET: u32 = 2048;
 
-/// Summary of a successful [`blocker_assignment`] solution, used by [`MoveDisproveCtx`] to certify
-/// other non-conflicting free destinations of an unused friend in O(1).
+/// Summary of a successful [`blocker_assignment`] solution, used by [`MoveDisproveCtx`] /
+/// [`NodeMoveDisproveCtx`] to certify other non-conflicting destinations in O(1).
 #[derive(Clone, Copy, Debug)]
 struct BlkCert {
     used_f: u128,
     used_h: Bb,
     ex_h: Bb,
     homes_h: Bb,
+    dead_bb: Bb,
 }
 
 /// (2026-11-15) [`relaxed_assignment`] with path blockers paying their way: choosing an attacker's slot also chooses
@@ -2841,6 +3172,7 @@ struct BlkCert {
 struct BlkSlot {
     f: u8,
     h: u8,
+    is_orig: bool,
     d: u32,
     a0: u32,
     an: u32,
@@ -2855,7 +3187,6 @@ struct BlkTg {
     sn: u32,
 }
 
-#[derive(Default)]
 struct BlkBufs {
     homes: Vec<Bb>,
     tl: Vec<BlkTg>,
@@ -2864,6 +3195,22 @@ struct BlkBufs {
     chosen: Vec<(usize, u8, usize, Bb)>,
     cstack: Vec<usize>,
     graph: Vec<(u128, u128)>,
+    ex_h_cnt: [u8; NUM_CELLS],
+}
+
+impl Default for BlkBufs {
+    fn default() -> Self {
+        Self {
+            homes: Vec::new(),
+            tl: Vec::new(),
+            slots: Vec::new(),
+            alts: Vec::new(),
+            chosen: Vec::new(),
+            cstack: Vec::new(),
+            graph: Vec::new(),
+            ex_h_cnt: [0; NUM_CELLS],
+        }
+    }
 }
 
 thread_local! {
@@ -2876,6 +3223,7 @@ thread_local! {
             chosen: Vec::new(),
             cstack: Vec::new(),
             graph: Vec::new(),
+            ex_h_cnt: [0; NUM_CELLS],
         })
     };
 }
@@ -2892,6 +3240,22 @@ fn blocker_assignment_in(
     seed_used_f: u128,
     cert_out: Option<&mut BlkCert>,
 ) -> Option<bool> {
+    blocker_assignment_cert(root, q, targets, all_dead, occ, win, budget, seed_used_f, cert_out, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blocker_assignment_cert(
+    root: &Root,
+    q: &Query,
+    targets: &[(usize, Mode)],
+    all_dead: Bb,
+    occ: Option<&OccView>,
+    win: bool,
+    budget: u32,
+    seed_used_f: u128,
+    cert_out: Option<&mut BlkCert>,
+    chosen_out: Option<&mut Vec<(u8, u8, u8, bool)>>,
+) -> Option<bool> {
     BLK_SCRATCH.with(|cell| match cell.try_borrow_mut() {
         Ok(mut b) => blocker_assignment_with_bufs(
             root,
@@ -2903,6 +3267,7 @@ fn blocker_assignment_in(
             budget,
             seed_used_f,
             cert_out,
+            chosen_out,
             &mut b,
         ),
         Err(_) => {
@@ -2917,6 +3282,7 @@ fn blocker_assignment_in(
                 budget,
                 seed_used_f,
                 cert_out,
+                chosen_out,
                 &mut b,
             )
         }
@@ -2934,6 +3300,7 @@ fn blocker_assignment_with_bufs(
     budget: u32,
     seed_used_f: u128,
     cert_out: Option<&mut BlkCert>,
+    chosen_out: Option<&mut Vec<(u8, u8, u8, bool)>>,
     bufs: &mut BlkBufs,
 ) -> Option<bool> {
     // (2026-11-15) flat arenas, no per-slot allocations: the search usually succeeds on its first path, so its setup
@@ -2950,6 +3317,9 @@ fn blocker_assignment_with_bufs(
         committed: Bb,
         committed_stay: Bb,
         can_exile: u128,
+        open_non_ex: u128,
+        has_dup_commit: bool,
+        seed_used_f: u128,
         fin_of: [u8; NUM_CELLS],
         non_ex_move_hexes: Bb,
         budget: u32,
@@ -2962,7 +3332,8 @@ fn blocker_assignment_with_bufs(
         used_f: u128,
         used_h: Bb,
         stay_h: Bb,
-        ex_h_cnt: [u8; NUM_CELLS],
+        ex_h_cnt: &'a mut [u8; NUM_CELLS],
+        ex_h_dirty: Bb,
         nodes: u32,
         out: bool,
         homes_owned: Bb,
@@ -2977,6 +3348,7 @@ fn blocker_assignment_with_bufs(
     }
     fn push_target(cx: &Cx, s: &mut St, e: usize, m: Mode) {
         let (root, en) = (cx.root, cx.root.enemies[e]);
+        let en_need = need(root.base.roster, en.unit);
         let s0 = s.slots.len();
         // (2026-11-15) [`relaxed_slots`] fused in: one pass over each slot's blocker sets (every alternative kept
         // here passes its "some set open" tests, so a slot it drops would have no alternative here either; the
@@ -2985,114 +3357,132 @@ fn blocker_assignment_with_bufs(
         // Track exilable friends that already have a dominating blocker-free non-friend-origin slot.
         let mut ex_dom: u128 = 0;
         // (2026-11-15) the enemy's precomputed slots ([`Root::eslots`]): only the query's filters here
-        for &(h, f, di, kd, un) in &root.eslots[e] {
+        let sls = &root.eslots[e];
+        let mut idx = 0;
+        while idx < sls.len() {
+            let h = sls[idx].h;
             if has(cx.stays, h) {
-                continue;
-            }
-            let (f, di) = (f as usize, di as usize);
-            let f_ex = has(cx.can_exile, f as u8);
-            if f_ex && has(ex_dom, f as u8) {
-                continue;
-            }
-            let d = match m {
-                Mode::Kill => kd,
-                Mode::Unsummon => u32::from(un),
-                Mode::Either if un => need(root.base.roster, en.unit),
-                Mode::Either => kd,
-            };
-            // attacks_from's query part: committed non-exiling friend only from its committed hex (or origin on win);
-            // committed stayers permanently block `h`; committed movers only block non-exilable friends when `!cx.win`.
-            if d == 0
-                || cx.q.dest[f].at().is_some_and(|x| x != h && !(cx.win && h == root.friends[f].cell))
-                || if f_ex {
-                    has(cx.committed_stay, h)
-                } else {
-                    has(blk_h, h) && cx.q.dest[f] != DestCommit::At(h) && !(cx.win && h == root.friends[f].cell)
+                while idx < sls.len() && sls[idx].h == h {
+                    idx += 1;
                 }
-            {
                 continue;
             }
-            let open = match cx.occ {
-                Some(o) => {
-                    let g = root.friend_at[h as usize];
-                    if g != u8::MAX && g as usize != f && !o.has_left(g as usize) {
+            let g_at_h = root.friend_at[h as usize];
+            while idx < sls.len() && sls[idx].h == h {
+                let slot = sls[idx];
+                idx += 1;
+                let f = slot.f as usize;
+                let f_ex = has(cx.can_exile, slot.f);
+                if f_ex && has(ex_dom, slot.f) {
+                    continue;
+                }
+                let d = match m {
+                    Mode::Kill => slot.kd(),
+                    Mode::Unsummon => u32::from(slot.un()),
+                    Mode::Either if slot.un() => en_need,
+                    Mode::Either => slot.kd(),
+                };
+                // attacks_from's query part: committed non-exiling friend only from its committed hex (or origin on win);
+                // committed stayers permanently block `h`; committed movers only block non-exilable friends when `!cx.win`.
+                let is_orig = slot.is_orig();
+                if d == 0
+                    || cx.q.dest[f].at().is_some_and(|x| x != h && !(cx.win && is_orig))
+                    || if f_ex {
+                        has(cx.committed_stay, h)
+                    } else {
+                        has(blk_h, h) && cx.q.dest[f] != DestCommit::At(h) && !(cx.win && is_orig)
+                    }
+                {
+                    continue;
+                }
+                let open = match cx.occ {
+                    Some(o) => {
+                        if g_at_h != u8::MAX && g_at_h as usize != f && !o.has_left(g_at_h as usize) {
+                            continue;
+                        }
+                        o.open(root, f, h)
+                    }
+                    None => cx.all_dead,
+                };
+                let a0 = s.alts.len();
+                let mut zero = false;
+                if slot.is_free() {
+                    zero = true;
+                } else {
+                    if open == 0 || cx.all_dead == 0 {
                         continue;
                     }
-                    o.open(root, f, h)
-                }
-                None => cx.all_dead,
-            };
-            let a0 = s.alts.len();
-            let mut zero = false;
-            for &b in &root.reach[f][di].blockers {
-                if b & !open == 0 && b & !cx.all_dead == 0 && b & cx.stays == 0 && !has(b, en.cell) {
-                    if b == 0 {
-                        zero = true;
-                        break;
-                    }
-                    s.alts.push(b);
-                }
-            }
-            if zero {
-                // an open path dominates every blocker set
-                s.alts.truncate(a0);
-                s.alts.push(0);
-            } else if s.alts.len() - a0 > 1 {
-                // a superset of another alternative never helps (more targets, more order constraints)
-                let mut k = a0;
-                while k < s.alts.len() {
-                    let b = s.alts[k];
-                    if s.alts[a0..].iter().enumerate().any(|(x, &c)| a0 + x != k && c != b && c & !b == 0) {
-                        s.alts.remove(k);
-                    } else {
-                        k += 1;
+                    for &b in &root.reach[f][slot.di as usize].blockers {
+                        if b & !open == 0 && b & !cx.all_dead == 0 && b & cx.stays == 0 && !has(b, en.cell) {
+                            if b == 0 {
+                                zero = true;
+                                break;
+                            }
+                            s.alts.push(b);
+                        }
                     }
                 }
-                s.alts[a0..].sort_unstable();
-            }
-            let an = s.alts.len() - a0;
-            if an == 0 {
-                continue;
-            }
-            if f_ex {
-                let is_free_b0 = zero && (h == root.friends[f].cell || root.friend_at[h as usize] == u8::MAX);
-                if is_free_b0 {
-                    // Strictly dominates every other slot of exilable `f` on target `e` (out-degree 0 in
-                    // `ordered`, zero blockers, never collides with `stay_h` / `ex_h_cnt`).
-                    ex_dom |= bit(f as u8);
-                    let mut k = s0;
-                    while k < s.slots.len() {
-                        if s.slots[k].f == f as u8 {
-                            s.slots.swap_remove(k);
+                if zero {
+                    // an open path dominates every blocker set
+                    s.alts.truncate(a0);
+                    s.alts.push(0);
+                } else if s.alts.len() - a0 > 1 {
+                    // a superset of another alternative never helps (more targets, more order constraints)
+                    let mut k = a0;
+                    while k < s.alts.len() {
+                        let b = s.alts[k];
+                        if s.alts[a0..].iter().enumerate().any(|(x, &c)| a0 + x != k && c != b && c & !b == 0) {
+                            s.alts.remove(k);
                         } else {
                             k += 1;
                         }
                     }
-                    s.slots.push(BlkSlot { f: f as u8, h, d, a0: a0 as u32, an: an as u32 });
+                    s.alts[a0..].sort_unstable();
+                }
+                let an = s.alts.len() - a0;
+                if an == 0 {
                     continue;
                 }
-                // Free-hex dedup for exilable `f`: two hexes with identical blocker alternatives where
-                // neither holds a starting friend, committed dest, or non-exilable move candidate are
-                // 100% isomorphic across `group`/`alts`/`ordered`/`homes_ok`/`stay_h`.
-                if root.friend_at[h as usize] == u8::MAX
-                    && cx.fin_of[h as usize] == u8::MAX
-                    && !has(cx.non_ex_move_hexes, h)
-                {
-                    let new_alts = &s.alts[a0..a0 + an];
-                    let dup = s.slots[s0..].iter().any(|prev| {
-                        prev.f == f as u8
-                            && root.friend_at[prev.h as usize] == u8::MAX
-                            && cx.fin_of[prev.h as usize] == u8::MAX
-                            && !has(cx.non_ex_move_hexes, prev.h)
-                            && &s.alts[prev.a0 as usize..(prev.a0 + prev.an) as usize] == new_alts
-                    });
-                    if dup {
-                        s.alts.truncate(a0);
+                if f_ex {
+                    let is_free_b0 = zero && (is_orig || g_at_h == u8::MAX);
+                    if is_free_b0 {
+                        // Strictly dominates every other slot of exilable `f` on target `e` (out-degree 0 in
+                        // `ordered`, zero blockers, never collides with `stay_h` / `ex_h_cnt`).
+                        ex_dom |= bit(slot.f);
+                        let mut k = s0;
+                        while k < s.slots.len() {
+                            if s.slots[k].f == slot.f {
+                                s.slots.swap_remove(k);
+                            } else {
+                                k += 1;
+                            }
+                        }
+                        s.slots.push(BlkSlot { f: slot.f, h, is_orig, d, a0: a0 as u32, an: an as u32 });
                         continue;
                     }
+                    // Free-hex dedup for exilable `f`: two hexes with identical blocker alternatives where
+                    // neither holds a starting friend, committed dest, or non-exilable move candidate are
+                    // 100% isomorphic across `group`/`alts`/`ordered`/`homes_ok`/`stay_h`.
+                    if g_at_h == u8::MAX
+                        && cx.fin_of[h as usize] == u8::MAX
+                        && !has(cx.non_ex_move_hexes, h)
+                    {
+                        let new_alts = &s.alts[a0..a0 + an];
+                        let dup = s.slots[s0..].iter().any(|prev| {
+                            prev.f == slot.f
+                                && root.friend_at[prev.h as usize] == u8::MAX
+                                && cx.fin_of[prev.h as usize] == u8::MAX
+                                && !has(cx.non_ex_move_hexes, prev.h)
+                                && &s.alts[prev.a0 as usize..(prev.a0 + prev.an) as usize] == new_alts
+                        });
+                        if dup {
+                            s.alts.truncate(a0);
+                            continue;
+                        }
+                    }
                 }
+                s.slots.push(BlkSlot { f: slot.f, h, is_orig, d, a0: a0 as u32, an: an as u32 });
             }
-            s.slots.push(BlkSlot { f: f as u8, h, d, a0: a0 as u32, an: an as u32 });
         }
         s.slots[s0..].sort_unstable_by_key(|x| Reverse(x.d));
         s.tl.push(BlkTg { e, need: need_of(root, e, m), s0: s0 as u32, sn: (s.slots.len() - s0) as u32 });
@@ -3115,9 +3505,8 @@ fn blocker_assignment_with_bufs(
             let ok = ordered(cx, s.chosen, s.graph);
             return ok && (cx.win || homes_ok(cx, s));
         }
-        // Forward damage check: if any remaining target lacks enough damage from unused non-conflicting
-        // friends, prune immediately before branching.
-        for t2 in t..s.tl.len() {
+        // Forward damage check on strictly later targets `(t + 1)..s.tl.len()` (`group` checks `t` immediately).
+        for t2 in (t + 1)..s.tl.len() {
             let tg = s.tl[t2];
             let (lo, hi) = (tg.s0 as usize, (tg.s0 + tg.sn) as usize);
             let mut seen_f: u128 = 0;
@@ -3127,8 +3516,7 @@ fn blocker_assignment_with_bufs(
                     continue;
                 }
                 if !has(cx.can_exile, sl.f)
-                    && (has(s.used_h, sl.h)
-                        || (sl.h == cx.root.friends[sl.f as usize].cell && s.ex_h_cnt[sl.h as usize] > 0))
+                    && (has(s.used_h, sl.h) || (sl.is_orig && s.ex_h_cnt[sl.h as usize] > 0))
                 {
                     continue;
                 }
@@ -3161,7 +3549,9 @@ fn blocker_assignment_with_bufs(
         let mut hm: u128 = 0;
         let mut dest = [u8::MAX; 128];
         let mut chosen_f: u128 = 0;
-        let mut any = false;
+        // If no friend vertex has a hard outgoing edge, every hard edge is `enemy -> friend` and no path
+        // from a friend can reach an enemy, so no cycle can contain a hard edge.
+        let mut any_friend_hard = false;
         if !cx.win {
             for f in 0..nf {
                 if let Some(c) = q.dest[f].at().filter(|&c| c != root.friends[f].cell) {
@@ -3175,28 +3565,19 @@ fn blocker_assignment_with_bufs(
             if h != root.friends[f].cell {
                 dest[f] = h;
                 g[e].0 |= bit((ne + f) as u8);
-                g[ne + f].0 |= ev(b);
-                hm |= bit(e as u8) | bit((ne + f) as u8);
-                any = true;
+                hm |= bit(e as u8);
+                if b != 0 {
+                    g[ne + f].0 |= ev(b);
+                    hm |= bit((ne + f) as u8);
+                    any_friend_hard = true;
+                }
             }
         }
         // Record non-exilable movers by their destination hex so exilable relays on the same hex add
         // the necessary hard ordering edge `move(p) depends on move(r)`.
         let mut perm_dest_of = [u8::MAX; NUM_CELLS];
-        let need_om = !cx.win && cx.has_at != 0 && cx.all_dead != 0;
-        let mut om_opt = need_om.then(|| {
-            let mut om = root.ord_memo.borrow_mut();
-            if om.2.len() != nf * NUM_CELLS || om.0 != cx.all_dead || om.1 == u32::MAX {
-                if om.2.len() != nf * NUM_CELLS || om.1 == u32::MAX {
-                    om.2.clear();
-                    om.2.resize(nf * NUM_CELLS, (0, false, 0));
-                    om.1 = 0;
-                }
-                om.0 = cx.all_dead;
-                om.1 += 1;
-            }
-            om
-        });
+        let can_use_om = !cx.win && cx.has_at != 0 && cx.all_dead != 0;
+        let mut om_opt = None;
         for f in 0..nf {
             let c = dest[f];
             if c == u8::MAX {
@@ -3205,28 +3586,43 @@ fn blocker_assignment_with_bufs(
             if !has(cx.can_exile, f as u8) && (c as usize) < NUM_CELLS {
                 perm_dest_of[c as usize] = f as u8;
             }
-            if !has(chosen_f, f as u8) && !has(root.free_bb[f], c) {
-                if let Some(om) = om_opt.as_deref_mut() {
-                    let om_stamp = om.1;
-                    // (2026-11-16) memoized per turn start and all_dead (a leaf per call; the same movers recur across calls)
-                    let slot = &mut om.2[f * NUM_CELLS + c as usize];
-                    let (edge, e) = if slot.0 == om_stamp {
-                        (slot.1, slot.2)
-                    } else {
-                        let r = match root.dest_index(f, c) {
-                            Some(di) => {
-                                let common = root.reach[f][di].blockers.iter().filter(|&&b| b & !cx.all_dead == 0).fold(!0 as Bb, |a, &b| a & b);
-                                if common != !0 && common != 0 { (true, ev(common)) } else { (false, 0) }
+            if can_use_om && !has(chosen_f, f as u8) && !has(root.free_bb[f], c) {
+                if let Some(di) = root.dest_index(f, c) {
+                    if let Ok(pos) = root.blocked_di[f].binary_search(&(di as u8)) {
+                        let om = om_opt.get_or_insert_with(|| {
+                            let mut om = root.ord_memo.borrow_mut();
+                            let ord_len = root.blocked_ord_off[nf] as usize;
+                            if om.2.len() != ord_len || om.0 != cx.all_dead || om.1 == u32::MAX {
+                                if om.2.len() != ord_len || om.1 == u32::MAX {
+                                    om.2.clear();
+                                    om.2.resize(ord_len, (0, 0));
+                                    om.1 = 0;
+                                }
+                                om.0 = cx.all_dead;
+                                om.1 += 1;
                             }
-                            None => (false, 0),
+                            om
+                        });
+                        let om_stamp = om.1;
+                        let slot_idx = root.blocked_ord_off[f] as usize + pos;
+                        let slot = &mut om.2[slot_idx];
+                        let e = if slot.0 == om_stamp {
+                            slot.1
+                        } else {
+                            let common = root.reach[f][di]
+                                .blockers
+                                .iter()
+                                .filter(|&&b| b & !cx.all_dead == 0)
+                                .fold(!0 as Bb, |a, &b| a & b);
+                            let res = if common != !0 && common != 0 { ev(common) } else { 0 };
+                            *slot = (om_stamp, res);
+                            res
                         };
-                        *slot = (om_stamp, r.0, r.1);
-                        r
-                    };
-                    if edge {
-                        g[ne + f].0 |= e;
-                        hm |= bit((ne + f) as u8);
-                        any = true;
+                        if e != 0 {
+                            g[ne + f].0 |= e;
+                            hm |= bit((ne + f) as u8);
+                            any_friend_hard = true;
+                        }
                     }
                 }
             }
@@ -3241,46 +3637,69 @@ fn blocker_assignment_with_bufs(
                 if p != u8::MAX && p as usize != r {
                     g[ne + p as usize].0 |= bit((ne + r) as u8);
                     hm |= bit((ne + p as usize) as u8);
-                    any = true;
+                    any_friend_hard = true;
                 }
             }
         }
-        // only soft edges (moves onto movers' hexes): every cycle is a rotation
-        if !any {
+        if !any_friend_hard {
             return true;
         }
         while hm != 0 {
             let v = hm.trailing_zeros() as usize;
             hm &= hm - 1;
-            let mut hv = g[v].0;
-            while hv != 0 {
-                let u = hv.trailing_zeros() as usize;
-                hv &= hv - 1;
-                if u == v {
+            let hv = g[v].0;
+            if has(hv, v as u8) {
+                return false;
+            }
+            // Multi-source BFS: does any hard-neighbor `u ∈ g[v].0` transitively reach `v`?
+            let mut seen: u128 = hv;
+            let mut front: u128 = hv;
+            while front != 0 {
+                let mut next: u128 = 0;
+                let mut fr = front;
+                while fr != 0 {
+                    let x = fr.trailing_zeros() as usize;
+                    fr &= fr - 1;
+                    next |= g[x].0 | g[x].1;
+                }
+                if has(next, v as u8) {
                     return false;
                 }
-                // does u (transitively) need v?
-                let mut seen: u128 = bit(u as u8);
-                let mut front: u128 = bit(u as u8);
-                while front != 0 {
-                    let mut next: u128 = 0;
-                    let mut fr = front;
-                    while fr != 0 {
-                        let x = fr.trailing_zeros() as usize;
-                        fr &= fr - 1;
-                        next |= g[x].0 | g[x].1;
-                    }
-                    if has(next, v as u8) {
-                        return false;
-                    }
-                    front = next & !seen;
-                    seen |= next;
-                }
+                front = next & !seen;
+                seen |= next;
             }
         }
         true
     }
     fn homes_ok(cx: &Cx, s: &mut St) -> bool {
+        if !cx.has_dup_commit
+            && (cx.has_at & cx.seed_used_f) == 0
+            && cx.open_non_ex.count_ones() <= 1
+        {
+            let comm_owned = cx.committed & !s.used_h;
+            if cx.open_non_ex == 0 {
+                s.homes_owned = comm_owned;
+                return true;
+            }
+            let uf = cx.open_non_ex.trailing_zeros() as usize;
+            if has(s.used_f, uf as u8) {
+                s.homes_owned = comm_owned;
+                return true;
+            }
+            let avail = cx.homes[uf] & !s.used_h;
+            if avail == 0 {
+                return false;
+            }
+            let c = cx.root.friends[uf].cell;
+            let uh = if has(avail, c) {
+                bit(c)
+            } else {
+                s.nodes += 1;
+                bit(avail.trailing_zeros() as u8)
+            };
+            s.homes_owned = comm_owned | uh;
+            return true;
+        }
         let mut owner = [u16::MAX; NUM_CELLS];
         let mut owned_bb: Bb = 0;
         fn aug(cx: &Cx, s: &St, f: usize, seen: &mut Bb, owner: &mut [u16; NUM_CELLS], owned_bb: &mut Bb) -> bool {
@@ -3345,8 +3764,7 @@ fn blocker_assignment_with_bufs(
                 continue;
             }
             if !has(cx.can_exile, x.f)
-                && (has(s.used_h, x.h)
-                    || (x.h == cx.root.friends[x.f as usize].cell && s.ex_h_cnt[x.h as usize] > 0))
+                && (has(s.used_h, x.h) || (x.is_orig && s.ex_h_cnt[x.h as usize] > 0))
             {
                 continue;
             }
@@ -3359,7 +3777,7 @@ fn blocker_assignment_with_bufs(
         for j in lo..hi {
             let sl = s.slots[j];
             let f_ex = has(cx.can_exile, sl.f);
-            let is_stay = !f_ex && sl.h == cx.root.friends[sl.f as usize].cell;
+            let is_stay = !f_ex && sl.is_orig;
             if has(s.used_f, sl.f)
                 || has(s.stay_h, sl.h)
                 || (!f_ex && (has(s.used_h, sl.h) || (is_stay && s.ex_h_cnt[sl.h as usize] > 0)))
@@ -3369,6 +3787,7 @@ fn blocker_assignment_with_bufs(
             s.used_f |= bit(sl.f);
             if f_ex {
                 s.ex_h_cnt[sl.h as usize] += 1;
+                s.ex_h_dirty |= bit(sl.h);
             } else {
                 s.used_h |= bit(sl.h);
                 if is_stay {
@@ -3439,6 +3858,7 @@ fn blocker_assignment_with_bufs(
     let chosen = &mut bufs.chosen;
     let cstack = &mut bufs.cstack;
     let graph = &mut bufs.graph;
+    let ex_h_cnt = &mut bufs.ex_h_cnt;
     cstack.clear();
     homes.clear();
     tl.clear();
@@ -3451,13 +3871,19 @@ fn blocker_assignment_with_bufs(
     let mut committed: Bb = 0;
     let mut fin_of = [u8::MAX; NUM_CELLS];
     let mut open_non_ex: u128 = 0;
+    let mut has_dup_commit = false;
     for f in 0..nf {
         match q.dest[f] {
             DestCommit::At(c) => {
                 has_at |= bit(f as u8);
                 if (c as usize) < NUM_CELLS {
+                    if has(committed, c) {
+                        has_dup_commit = true;
+                    }
                     committed |= bit(c);
                     fin_of[c as usize] = f as u8;
+                } else {
+                    has_dup_commit = true;
                 }
             }
             DestCommit::Exiled => {}
@@ -3539,6 +3965,9 @@ fn blocker_assignment_with_bufs(
         committed,
         committed_stay,
         can_exile,
+        open_non_ex,
+        has_dup_commit,
+        seed_used_f,
         fin_of,
         non_ex_move_hexes,
         budget,
@@ -3551,7 +3980,8 @@ fn blocker_assignment_with_bufs(
         used_f: seed_used_f,
         used_h: 0,
         stay_h: 0,
-        ex_h_cnt: [0; NUM_CELLS],
+        ex_h_cnt,
+        ex_h_dirty: 0,
         nodes: 0,
         out: false,
         homes_owned: 0,
@@ -3564,7 +3994,13 @@ fn blocker_assignment_with_bufs(
     }
     // most constrained first (the targets added for blockers are searched in the order they arrive)
     st.tl.sort_unstable_by_key(|x| (x.sn, Reverse(x.need)));
-    if target(&cx, &mut st, 0) {
+    let found = target(&cx, &mut st, 0);
+    if st.ex_h_dirty != 0 {
+        for c in cells(st.ex_h_dirty) {
+            st.ex_h_cnt[c as usize] = 0;
+        }
+    }
+    if found {
         if let Some(cert) = cert_out {
             let (mut used_f, mut used_h, mut ex_h): (u128, Bb, Bb) = (0, 0, 0);
             for &(f, h, _, _) in st.chosen.iter() {
@@ -3580,7 +4016,14 @@ fn blocker_assignment_with_bufs(
                 used_h,
                 ex_h,
                 homes_h: st.homes_owned,
+                dead_bb: all_dead,
             };
+        }
+        if let Some(co) = chosen_out {
+            co.clear();
+            for &(f, h, e, _) in st.chosen.iter() {
+                co.push((f as u8, h, e as u8, has(cx.can_exile, f as u8)));
+            }
         }
         Some(true)
     } else if st.out {
@@ -3797,9 +4240,10 @@ fn disprove_layered(root: &Root, q: &Query) -> Option<Reason> {
     let eff_dead = occ.as_ref().map_or(all_dead, |o| o.dead);
     // (2026-11-15) within its budget the blocker-aware assignment on the implied targets is stronger than the flow
     // bounds and the plain assignment on either target set, so those only run when it gives up
-    // (2026-11-16) no copy with every fate decided (as in disprove)
+    // (2026-11-16) no copy with every fate decided (as in disprove); skip `implied_targets` when `!has_at` (Stage::Fates)
+    let has_at = q.dest.iter().any(|d| matches!(d, DestCommit::At(_)));
     let implied;
-    let all: &[(usize, Mode)] = if q.fate.contains(&Fate::Open) {
+    let all: &[(usize, Mode)] = if q.fate.contains(&Fate::Open) && has_at {
         implied = implied_targets(root, q, &targets, eff_dead).0;
         &implied
     } else {
@@ -3891,11 +4335,9 @@ pub fn decide(root: &Root, q: &Query) -> Verdict {
                     return Verdict::Reject(r);
                 }
                 let eff_dead = occ.as_ref().map_or(all_dead, |o| o.dead);
-                if let Some(r) = deficiency(root, q, &targets, eff_dead, occ.as_ref()) {
-                    return Verdict::Reject(r);
-                }
+                let has_at = q.dest.iter().any(|d| matches!(d, DestCommit::At(_)));
                 let implied;
-                let all: &[(usize, Mode)] = if q.fate.contains(&Fate::Open) {
+                let all: &[(usize, Mode)] = if q.fate.contains(&Fate::Open) && has_at {
                     implied = implied_targets(root, q, &targets, eff_dead).0;
                     &implied
                 } else {
@@ -3911,6 +4353,9 @@ pub fn decide(root: &Root, q: &Query) -> Verdict {
                         }
                         None => {}
                     }
+                }
+                if let Some(r) = deficiency(root, q, &targets, eff_dead, occ.as_ref()) {
+                    return Verdict::Reject(r);
                 }
                 if let Some(r) = implied_reject(root, q, &targets, eff_dead, occ.as_ref()) {
                     return Verdict::Reject(r);
@@ -4077,6 +4522,20 @@ pub fn check_exile(
     moved: &[u8],
     allow_exile: bool,
 ) -> Option<Result<(TurnSpec, Vec<MinionsMove>), Reason>> {
+    check_exile_with_end(base, spec, fated, moved, allow_exile)
+        .map(|res| res.map(|(w, actions, _)| (w, actions)))
+}
+
+/// [`check_exile`] also returning the pre-`EndPhase` end state (`Some(p.end)` when `!p.won`) so
+/// callers can store `ictx` directly without re-running [`decide`] inside [`ctx_of`].
+#[allow(dead_code)]
+pub(crate) fn check_exile_with_end(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    fated: &[u8],
+    moved: &[u8],
+    allow_exile: bool,
+) -> Option<Result<(TurnSpec, Vec<MinionsMove>, Option<MinionsState>), Reason>> {
     let root = root_of(base);
     let q = query_from_exile(&root, spec, fated, moved, allow_exile);
     match decide(&root, &q) {
@@ -4084,13 +4543,15 @@ pub fn check_exile(
             let mut w = p.spec;
             w.spawns = spec.spawns;
             let mut actions = p.actions;
-            if p.won {
+            let end_opt = if p.won {
                 add(LEGAL + 3, 1);
+                None
             } else {
                 add(LEGAL + 0, 1);
                 // the attack-phase path as the exact cache holds them: closed by the `EndPhase` into the spawn phase
                 actions.push(MinionsMove::EndPhase);
-            }
+                Some(p.end)
+            };
             debug_assert!({
                 let mut s = base.clone();
                 actions.iter().all(|mv| {
@@ -4099,7 +4560,7 @@ pub fn check_exile(
                     ok
                 })
             });
-            Some(Ok((w, actions)))
+            Some(Ok((w, actions, end_opt)))
         }
         Verdict::Reject(r) => {
             add(LEGAL + 1, 1);
@@ -4186,10 +4647,568 @@ pub(crate) fn construct_only_exile(
     None
 }
 
+/// Summary of a successful `blocker_assignment` where `f_c` attacked some target `e_c`:
+/// certifies alternative attack hexes `d` of `f_c` on `e_c` in O(1).
+#[derive(Clone, Copy, Debug)]
+struct AtkCert {
+    other_used_h: Bb,
+    other_ex_h: Bb,
+    homes_h: Bb,
+    used_f: u128,
+    fc_ec_ring: Bb,
+}
+
+impl AtkCert {
+    fn from_chosen(
+        root: &Root,
+        q_fate: &[Fate],
+        cert: BlkCert,
+        chosen: &[(u8, u8, u8, bool)],
+        f_c: usize,
+    ) -> Option<Self> {
+        if occ_before_on() {
+            return None;
+        }
+        let mut e_c: Option<usize> = None;
+        let mut other_used_h: Bb = 0;
+        let mut other_ex_h: Bb = 0;
+        for &(f, h, e, is_ex) in chosen {
+            if f as usize == f_c {
+                e_c = Some(e as usize);
+            } else if is_ex {
+                other_ex_h |= bit(h);
+            } else {
+                other_used_h |= bit(h);
+            }
+        }
+        let e_c = e_c?;
+        let m_c = match q_fate[e_c] {
+            Fate::Kill => Mode::Kill,
+            Fate::Unsummon => Mode::Unsummon,
+            _ => return None,
+        };
+        let mut fc_ec_ring: Bb = 0;
+        for &sl in &root.eslots[e_c] {
+            if sl.f as usize == f_c {
+                let ok = match m_c {
+                    Mode::Kill => sl.kd() > 0,
+                    Mode::Unsummon => sl.un(),
+                    Mode::Either => sl.kd() > 0 || sl.un(),
+                };
+                if ok {
+                    fc_ec_ring |= bit(sl.h);
+                }
+            }
+        }
+        Some(Self {
+            other_used_h,
+            other_ex_h,
+            homes_h: cert.homes_h,
+            used_f: cert.used_f,
+            fc_ec_ring,
+        })
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn accepts(
+        &self,
+        root: &Root,
+        q_dest: &[DestCommit],
+        stays: Bb,
+        committed_base: Bb,
+        f_c: usize,
+        c: u8,
+        d: u8,
+    ) -> bool {
+        if (d as usize) >= NUM_CELLS || !has(self.fc_ec_ring, d) {
+            return false;
+        }
+        let other_occ = self.other_used_h | self.other_ex_h | self.homes_h | committed_base;
+        if d == c {
+            return !has(other_occ, c);
+        }
+        if has(other_occ | stays, d) || !has(root.free_bb[f_c], d) {
+            return false;
+        }
+        let g = root.friend_at[d as usize];
+        g == u8::MAX
+            || g as usize == f_c
+            || (matches!(q_dest[g as usize], DestCommit::Open | DestCommit::Exiled)
+                && !has(self.used_f, g))
+    }
+}
+
+/// Bitboard of hexes from which `f_c` can contribute to at least one committed target in `targets`
+/// (exact under `fast_occ`, filtering each target by its committed `Mode`).
+fn compute_fc_atk_hexes(root: &Root, targets: &[(usize, Mode)], f_c: usize) -> Bb {
+    let mut bb: Bb = 0;
+    for &(e, m) in targets {
+        for &sl in &root.eslots[e] {
+            if sl.f as usize == f_c {
+                let ok = match m {
+                    Mode::Kill => sl.kd() > 0,
+                    Mode::Unsummon => sl.un(),
+                    Mode::Either => sl.kd() > 0 || sl.un(),
+                };
+                if ok {
+                    bb |= bit(sl.h);
+                }
+            }
+        }
+    }
+    bb
+}
+
+/// Check if `DestCommit::At(d)` for an unused friend `f_c ∉ cert.used_f` is certified in O(1) by `cert`.
+/// Covers `d == c`, free destinations, and post-kill destinations (`move(f_c)` in-degree 0 in `ordered`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn blk_cert_accepts(
+    root: &Root,
+    q_dest: &[DestCommit],
+    stays: Bb,
+    committed_base: Bb,
+    cert: BlkCert,
+    f_c: usize,
+    c: u8,
+    d: u8,
+) -> bool {
+    if (d as usize) >= NUM_CELLS {
+        return false;
+    }
+    let occ_h = cert.used_h | cert.ex_h | committed_base;
+    if d == c {
+        return !has(occ_h | cert.homes_h, c);
+    }
+    if has(occ_h | cert.homes_h | stays, d) {
+        return false;
+    }
+    let g = root.friend_at[d as usize];
+    let g_open = g == u8::MAX
+        || g as usize == f_c
+        || matches!(q_dest[g as usize], DestCommit::Open | DestCommit::Exiled);
+    if !g_open {
+        return false;
+    }
+    let orig_untouched = !has(occ_h, c);
+    if has(root.free_bb[f_c], d) {
+        return orig_untouched || g == u8::MAX || g as usize == f_c || !has(cert.used_f, g);
+    }
+    if !orig_untouched || cert.dead_bb == 0 || occ_before_on() {
+        return false;
+    }
+    root.dest_index(f_c, d)
+        .is_some_and(|di| root.reach[f_c][di].blockers.iter().any(|&b| b & !cert.dead_bb == 0))
+}
+
+/// Parent-level blocker certificate shared across all undecided friends at a `Stage::Moves` node.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+struct ParentCert {
+    cert: BlkCert,
+    chosen: Vec<(u8, u8, u8, bool)>,
+}
+
+/// Node-level amortized `disprove` context for `Stage::Moves` option enumeration (`prep_compute_inner` ->
+/// `move_options_sparse`). Builds `Root`, `Query`, `targets`, `stays`, `committed_base`, and one lazily-computed
+/// parent `cert_base` once per node and shares them across every undecided friend `c` via [`Self::for_cell`].
+#[allow(dead_code)]
+pub(crate) struct NodeMoveDisproveCtx {
+    root: Rc<Root>,
+    q: Query,
+    fast_occ: bool,
+    targets: Vec<(usize, Mode)>,
+    stays: Bb,
+    committed_base: Bb,
+    parent_cert: Option<ParentCert>,
+    parent_rejected: Option<Reason>,
+    parent_tried: bool,
+    empty_base_checked: bool,
+    empty_base_rejected: bool,
+}
+
+#[allow(dead_code)]
+impl NodeMoveDisproveCtx {
+    pub(crate) fn new(
+        base: &MinionsState,
+        spec: &TurnSpec,
+        fated: &[u8],
+        decided_before: &[u8],
+        allow_exile: bool,
+    ) -> Self {
+        let root = root_of(base);
+        let q = query_from_exile(&root, spec, fated, decided_before, allow_exile);
+        let fast_occ = occ_on()
+            && !q.fate.contains(&Fate::Open)
+            && root.enemy_necro.is_none_or(|n| q.fate[n] == Fate::Stay);
+        let targets = if fast_occ { targets_of(&root, &q) } else { Vec::new() };
+        let stays = if fast_occ { stay_bb(&root, &q) } else { 0 };
+        let committed_base = if fast_occ { committed_all_bb(&q) } else { 0 };
+        Self {
+            root,
+            q,
+            fast_occ,
+            targets,
+            stays,
+            committed_base,
+            parent_cert: None,
+            parent_rejected: None,
+            parent_tried: false,
+            empty_base_checked: false,
+            empty_base_rejected: false,
+        }
+    }
+
+    fn ensure_parent_cert(&mut self) {
+        if self.parent_tried || !self.fast_occ || self.targets.is_empty() {
+            return;
+        }
+        self.parent_tried = true;
+        let o = occ_view(&self.root, &self.q);
+        if let Some(r) = occupancy_reject(&self.root, &self.q, &self.targets, &o) {
+            self.parent_rejected = Some(r);
+            return;
+        }
+        if blk_on() {
+            let mut cert = BlkCert { used_f: 0, used_h: 0, ex_h: 0, homes_h: 0, dead_bb: 0 };
+            let mut chosen = Vec::new();
+            match blocker_assignment_cert(
+                &self.root,
+                &self.q,
+                &self.targets,
+                o.dead,
+                Some(&o),
+                false,
+                DISPROVE_BLK_BUDGET,
+                0,
+                Some(&mut cert),
+                Some(&mut chosen),
+            ) {
+                Some(true) => self.parent_cert = Some(ParentCert { cert, chosen }),
+                Some(false) => {
+                    self.parent_rejected = Some(Reason::NoBlockerAssignment(
+                        self.targets.iter().map(|t| t.0).collect(),
+                    ));
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Borrow a per-friend disprove cursor for undecided friend on cell `c`. Restores `q.dest[f_c]` on drop.
+    pub(crate) fn for_cell(&mut self, c: u8) -> NodeMoveCellCtx<'_> {
+        let f_c = self.root.friend_at[c as usize] as usize;
+        let saved_dest = self.q.dest[f_c];
+        NodeMoveCellCtx {
+            node: self,
+            f_c,
+            c,
+            saved_dest,
+            fc_atk_hexes: None,
+            cert: None,
+            atk_cert: None,
+            parent_loaded: false,
+            must_attack: None,
+            no_fc_tried: false,
+        }
+    }
+}
+
+/// Per-friend cursor borrowing [`NodeMoveDisproveCtx`] for one undecided friend `c`.
+#[allow(dead_code)]
+pub(crate) struct NodeMoveCellCtx<'a> {
+    node: &'a mut NodeMoveDisproveCtx,
+    f_c: usize,
+    c: u8,
+    saved_dest: DestCommit,
+    fc_atk_hexes: Option<Bb>,
+    cert: Option<BlkCert>,
+    atk_cert: Option<AtkCert>,
+    parent_loaded: bool,
+    must_attack: Option<Reason>,
+    no_fc_tried: bool,
+}
+
+impl Drop for NodeMoveCellCtx<'_> {
+    fn drop(&mut self) {
+        self.node.q.dest[self.f_c] = self.saved_dest;
+    }
+}
+
+#[allow(dead_code)]
+impl NodeMoveCellCtx<'_> {
+    fn fc_atk_hexes(&mut self) -> Bb {
+        if let Some(bb) = self.fc_atk_hexes {
+            return bb;
+        }
+        let bb = compute_fc_atk_hexes(&self.node.root, &self.node.targets, self.f_c);
+        self.fc_atk_hexes = Some(bb);
+        bb
+    }
+
+    fn load_parent_cert(&mut self) {
+        if self.parent_loaded {
+            return;
+        }
+        self.parent_loaded = true;
+        if self.saved_dest != DestCommit::Open {
+            return;
+        }
+        self.node.q.dest[self.f_c] = DestCommit::Open;
+        self.node.ensure_parent_cert();
+        if let Some(ref p) = self.node.parent_cert {
+            if !has(p.cert.used_f, self.f_c as u8) {
+                self.cert = Some(p.cert);
+            } else {
+                self.atk_cert = AtkCert::from_chosen(
+                    &self.node.root,
+                    &self.node.q.fate,
+                    p.cert,
+                    &p.chosen,
+                    self.f_c,
+                );
+            }
+        }
+    }
+
+    fn probe_without_fc(&mut self, saved_commit: DestCommit) {
+        self.no_fc_tried = true;
+        self.node.q.dest[self.f_c] = DestCommit::Open;
+        let o_no = occ_view_excl_atk(&self.node.root, &self.node.q, bit(self.f_c as u8));
+        if let Some(r) = occupancy_reject(&self.node.root, &self.node.q, &self.node.targets, &o_no) {
+            self.must_attack = Some(r);
+        } else if blk_on() {
+            let mut c2 = BlkCert { used_f: 0, used_h: 0, ex_h: 0, homes_h: 0, dead_bb: 0 };
+            match blocker_assignment_in(
+                &self.node.root,
+                &self.node.q,
+                &self.node.targets,
+                o_no.dead,
+                Some(&o_no),
+                false,
+                DISPROVE_BLK_BUDGET,
+                bit(self.f_c as u8),
+                Some(&mut c2),
+            ) {
+                Some(true) => self.cert = Some(c2),
+                Some(false) => {
+                    self.must_attack = Some(Reason::NoBlockerAssignment(
+                        self.node.targets.iter().map(|t| t.0).collect(),
+                    ));
+                }
+                None => {}
+            }
+        }
+        self.node.q.dest[self.f_c] = saved_commit;
+    }
+
+    pub(crate) fn disprove_move(&mut self, k: u8, has_more_cands: bool) -> Option<Reason> {
+        let r = self.disprove_move_inner(k, has_more_cands);
+        add(DIS + 0, 1);
+        add(DIS + 1, u64::from(r.is_some()));
+        r
+    }
+
+    fn disprove_move_inner(&mut self, k: u8, has_more_cands: bool) -> Option<Reason> {
+        let commit = move_commit(self.c, k);
+        if !self.node.fast_occ {
+            self.node.q.dest[self.f_c] = commit;
+            return disprove_layered(&self.node.root, &self.node.q);
+        }
+        if self.node.targets.is_empty() {
+            if !self.node.empty_base_checked {
+                self.node.empty_base_checked = true;
+                self.node.q.dest[self.f_c] = DestCommit::Open;
+                let o0 = occ_view(&self.node.root, &self.node.q);
+                self.node.empty_base_rejected =
+                    occupancy_reject(&self.node.root, &self.node.q, &[], &o0).is_some();
+            }
+            if self.node.empty_base_rejected {
+                return Some(Reason::OccupiedMover(self.f_c));
+            }
+            match commit {
+                DestCommit::Exiled => {
+                    if !self.node.q.allow_exile
+                        || self.node.root.base.stats(self.node.root.friends[self.f_c].unit).necromancer
+                    {
+                        return Some(Reason::MoverUnreachable(self.f_c));
+                    }
+                    let necro_ok = self.node.root.own_necro.is_none_or(|nf_idx| {
+                        nf_idx == self.f_c
+                            || self.node.q.dest[nf_idx] != DestCommit::Open
+                            || (self.node.root.free_bb[nf_idx]
+                                & !(self.node.stays | self.node.committed_base))
+                                != 0
+                    });
+                    if necro_ok {
+                        return None;
+                    }
+                }
+                DestCommit::At(d) if (d as usize) < NUM_CELLS => {
+                    let g = self.node.root.friend_at[d as usize];
+                    if has(self.node.root.free_bb[self.f_c], d)
+                        && !has(self.node.stays | self.node.committed_base, d)
+                        && (g == u8::MAX
+                            || g as usize == self.f_c
+                            || matches!(
+                                self.node.q.dest[g as usize],
+                                DestCommit::Open | DestCommit::Exiled
+                            ))
+                        && self.node.q.allow_exile
+                    {
+                        let necro_ok = self.node.root.own_necro.is_none_or(|nf_idx| {
+                            nf_idx == self.f_c
+                                || self.node.q.dest[nf_idx] != DestCommit::Open
+                                || (self.node.root.free_bb[nf_idx]
+                                    & !(self.node.stays | self.node.committed_base | bit(d)))
+                                    != 0
+                        });
+                        if necro_ok {
+                            return None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.node.q.dest[self.f_c] = commit;
+            let o = occ_view(&self.node.root, &self.node.q);
+            if let Some(r) = occupancy_reject(&self.node.root, &self.node.q, &[], &o) {
+                return Some(r);
+            }
+            return if blk_on()
+                && !empty_targets_homes_ok(&self.node.root, &self.node.q, self.node.stays)
+            {
+                Some(Reason::NoBlockerAssignment(Vec::new()))
+            } else {
+                None
+            };
+        }
+        // Non-empty targets: ensure parent base certificate once per node.
+        self.load_parent_cert();
+        if let Some(ref r) = self.node.parent_rejected {
+            return Some(r.clone());
+        }
+        // Check cached monotonicity rejection (`f_c` must attack some target).
+        if self.must_attack.is_some() {
+            if let DestCommit::At(d) = commit {
+                let atk_bb = self.fc_atk_hexes();
+                if (d as usize) >= NUM_CELLS || !has(atk_bb, d) {
+                    return self.must_attack.clone();
+                }
+            }
+        }
+        // Check O(1) certificates (Exiled, BlkCert for unused `f_c`, AtkCert for attacking `f_c`).
+        match commit {
+            DestCommit::Exiled => {
+                if !self.node.q.allow_exile
+                    || self.node.root.base.stats(self.node.root.friends[self.f_c].unit).necromancer
+                {
+                    return Some(Reason::MoverUnreachable(self.f_c));
+                }
+                if self.cert.is_some() || self.atk_cert.is_some() {
+                    return None;
+                }
+            }
+            DestCommit::At(d) => {
+                if let Some(cert) = self.cert {
+                    if blk_cert_accepts(
+                        &self.node.root,
+                        &self.node.q.dest,
+                        self.node.stays,
+                        self.node.committed_base,
+                        cert,
+                        self.f_c,
+                        self.c,
+                        d,
+                    ) {
+                        return None;
+                    }
+                }
+                if let Some(ac) = self.atk_cert {
+                    if ac.accepts(
+                        &self.node.root,
+                        &self.node.q.dest,
+                        self.node.stays,
+                        self.node.committed_base,
+                        self.f_c,
+                        self.c,
+                        d,
+                    ) {
+                        return None;
+                    }
+                }
+            }
+            DestCommit::Open => {}
+        }
+        self.node.q.dest[self.f_c] = commit;
+        let o = occ_view(&self.node.root, &self.node.q);
+        if let Some(r) = occupancy_reject(&self.node.root, &self.node.q, &self.node.targets, &o) {
+            if has_more_cands && !self.no_fc_tried && self.cert.is_none() {
+                self.probe_without_fc(commit);
+            }
+            return Some(r);
+        }
+        let all_dead = o.dead;
+        if blk_on() {
+            let mut cert_tmp = BlkCert { used_f: 0, used_h: 0, ex_h: 0, homes_h: 0, dead_bb: 0 };
+            let want_cert = self.cert.is_none();
+            let want_atk = self.atk_cert.is_none();
+            let mut chosen_tmp = Vec::new();
+            match blocker_assignment_cert(
+                &self.node.root,
+                &self.node.q,
+                &self.node.targets,
+                all_dead,
+                Some(&o),
+                false,
+                DISPROVE_BLK_BUDGET,
+                0,
+                (want_cert || want_atk).then_some(&mut cert_tmp),
+                want_atk.then_some(&mut chosen_tmp),
+            ) {
+                Some(false) => {
+                    if has_more_cands && !self.no_fc_tried && self.cert.is_none() {
+                        self.probe_without_fc(commit);
+                    }
+                    return Some(Reason::NoBlockerAssignment(
+                        self.node.targets.iter().map(|t| t.0).collect(),
+                    ));
+                }
+                Some(true) => {
+                    if want_cert && !has(cert_tmp.used_f, self.f_c as u8) {
+                        self.cert = Some(cert_tmp);
+                    } else {
+                        if want_atk && has(cert_tmp.used_f, self.f_c as u8) {
+                            self.atk_cert = AtkCert::from_chosen(
+                                &self.node.root,
+                                &self.node.q.fate,
+                                cert_tmp,
+                                &chosen_tmp,
+                                self.f_c,
+                            );
+                        }
+                        if want_cert && has_more_cands && !self.no_fc_tried {
+                            self.probe_without_fc(commit);
+                        }
+                    }
+                    return None;
+                }
+                None => {}
+            }
+        }
+        if let Some(r) = deficiency(&self.node.root, &self.node.q, &self.node.targets, all_dead, Some(&o)) {
+            return Some(r);
+        }
+        implied_reject(&self.node.root, &self.node.q, &self.node.targets, all_dead, Some(&o))
+    }
+}
+
 /// Per-unit amortized `disprove` context for `Stage::Moves` option enumeration (`move_options_sparse`).
 /// Reuses `Root`, `Query`, `targets`, `stays`, and `committed_base` across all candidate offsets `k` of
-/// one friend `c`, and caches either:
-/// - `cert`: a `BlkCert` solution not using `f_c` (certifying non-conflicting free destinations in O(1)), or
+/// one friend `c`, and caches:
+/// - `cert`: an expanded `BlkCert` solution not using `f_c` (certifying `d == c`, free, and post-kill destinations in O(1)),
+/// - `atk_cert`: an `AtkCert` solution using `f_c` on `e_c` (certifying alternative attack hexes of `f_c` on `e_c` in O(1)),
 /// - `must_attack`: a monotonicity proof (same Lean-proved `occLfp_sound` / `infeasible_of_no_assign`)
 ///   that `f_c` must attack some target, rejecting non-attack destinations `d ∉ fc_atk_hexes` in O(1).
 pub(crate) struct MoveDisproveCtx {
@@ -4203,6 +5222,7 @@ pub(crate) struct MoveDisproveCtx {
     committed_base: Bb,
     fc_atk_hexes: Bb,
     cert: Option<BlkCert>,
+    atk_cert: Option<AtkCert>,
     must_attack: Option<Reason>,
     no_fc_tried: bool,
     empty_base_checked: bool,
@@ -4227,17 +5247,11 @@ impl MoveDisproveCtx {
         let targets = if fast_occ { targets_of(&root, &q) } else { Vec::new() };
         let stays = if fast_occ { stay_bb(&root, &q) } else { 0 };
         let committed_base = if fast_occ { committed_all_bb(&q) } else { 0 };
-        let mut fc_atk_hexes: Bb = 0;
-        if fast_occ && !targets.is_empty() {
-            let f_u16 = f_c as u16;
-            for &(e, _) in &targets {
-                for &(h, f, _, _, _) in &root.eslots[e] {
-                    if f == f_u16 {
-                        fc_atk_hexes |= bit(h);
-                    }
-                }
-            }
-        }
+        let fc_atk_hexes = if fast_occ && !targets.is_empty() {
+            compute_fc_atk_hexes(&root, &targets, f_c)
+        } else {
+            0
+        };
         Self {
             root,
             q,
@@ -4249,6 +5263,7 @@ impl MoveDisproveCtx {
             committed_base,
             fc_atk_hexes,
             cert: None,
+            atk_cert: None,
             must_attack: None,
             no_fc_tried: false,
             empty_base_checked: false,
@@ -4263,7 +5278,7 @@ impl MoveDisproveCtx {
         if let Some(r) = occupancy_reject(&self.root, &self.q, &self.targets, &o_no) {
             self.must_attack = Some(r);
         } else if blk_on() {
-            let mut c2 = BlkCert { used_f: 0, used_h: 0, ex_h: 0, homes_h: 0 };
+            let mut c2 = BlkCert { used_f: 0, used_h: 0, ex_h: 0, homes_h: 0, dead_bb: 0 };
             match blocker_assignment_in(
                 &self.root,
                 &self.q,
@@ -4324,7 +5339,7 @@ impl MoveDisproveCtx {
                         return None;
                     }
                 }
-                DestCommit::At(d) if d != self.c && (d as usize) < NUM_CELLS => {
+                DestCommit::At(d) if (d as usize) < NUM_CELLS => {
                     let g = self.root.friend_at[d as usize];
                     if has(self.root.free_bb[self.f_c], d)
                         && !has(self.stays | self.committed_base, d)
@@ -4364,28 +5379,46 @@ impl MoveDisproveCtx {
                 }
             }
         }
-        // Non-empty targets: check cached certificate (valid blocker assignment that did not use `f_c`).
-        if let Some(cert) = self.cert {
-            match commit {
-                DestCommit::Exiled => {
-                    if !self.q.allow_exile || self.root.base.stats(self.root.friends[self.f_c].unit).necromancer {
-                        return Some(Reason::MoverUnreachable(self.f_c));
-                    }
+        // Non-empty targets: check cached certificates (Exiled, BlkCert for unused `f_c`, AtkCert for attacking `f_c`).
+        match commit {
+            DestCommit::Exiled => {
+                if !self.q.allow_exile || self.root.base.stats(self.root.friends[self.f_c].unit).necromancer {
+                    return Some(Reason::MoverUnreachable(self.f_c));
+                }
+                if self.cert.is_some() || self.atk_cert.is_some() {
                     return None;
                 }
-                DestCommit::At(d) if d != self.c && (d as usize) < NUM_CELLS => {
-                    let g = self.root.friend_at[d as usize];
-                    if has(self.root.free_bb[self.f_c], d)
-                        && !has(cert.used_h | cert.ex_h | cert.homes_h | self.committed_base | self.stays, d)
-                        && (g == u8::MAX
-                            || g as usize == self.f_c
-                            || matches!(self.q.dest[g as usize], DestCommit::Open | DestCommit::Exiled))
-                    {
+            }
+            DestCommit::At(d) => {
+                if let Some(cert) = self.cert {
+                    if blk_cert_accepts(
+                        &self.root,
+                        &self.q.dest,
+                        self.stays,
+                        self.committed_base,
+                        cert,
+                        self.f_c,
+                        self.c,
+                        d,
+                    ) {
                         return None;
                     }
                 }
-                _ => {}
+                if let Some(ac) = self.atk_cert {
+                    if ac.accepts(
+                        &self.root,
+                        &self.q.dest,
+                        self.stays,
+                        self.committed_base,
+                        self.f_c,
+                        self.c,
+                        d,
+                    ) {
+                        return None;
+                    }
+                }
             }
+            DestCommit::Open => {}
         }
         self.q.dest[self.f_c] = commit;
         let o = occ_view(&self.root, &self.q);
@@ -4397,9 +5430,11 @@ impl MoveDisproveCtx {
         }
         let all_dead = o.dead;
         if blk_on() {
-            let mut cert_tmp = BlkCert { used_f: 0, used_h: 0, ex_h: 0, homes_h: 0 };
+            let mut cert_tmp = BlkCert { used_f: 0, used_h: 0, ex_h: 0, homes_h: 0, dead_bb: 0 };
             let want_cert = self.cert.is_none();
-            match blocker_assignment_in(
+            let want_atk = self.atk_cert.is_none();
+            let mut chosen_tmp = Vec::new();
+            match blocker_assignment_cert(
                 &self.root,
                 &self.q,
                 &self.targets,
@@ -4408,7 +5443,8 @@ impl MoveDisproveCtx {
                 false,
                 DISPROVE_BLK_BUDGET,
                 0,
-                want_cert.then_some(&mut cert_tmp),
+                (want_cert || want_atk).then_some(&mut cert_tmp),
+                want_atk.then_some(&mut chosen_tmp),
             ) {
                 Some(false) => {
                     if has_more_cands && !self.no_fc_tried && self.cert.is_none() {
@@ -4417,10 +5453,19 @@ impl MoveDisproveCtx {
                     return Some(Reason::NoBlockerAssignment(self.targets.iter().map(|t| t.0).collect()));
                 }
                 Some(true) => {
-                    if want_cert {
-                        if !has(cert_tmp.used_f, self.f_c as u8) {
-                            self.cert = Some(cert_tmp);
-                        } else if has_more_cands && !self.no_fc_tried {
+                    if want_cert && !has(cert_tmp.used_f, self.f_c as u8) {
+                        self.cert = Some(cert_tmp);
+                    } else {
+                        if want_atk && has(cert_tmp.used_f, self.f_c as u8) {
+                            self.atk_cert = AtkCert::from_chosen(
+                                &self.root,
+                                &self.q.fate,
+                                cert_tmp,
+                                &chosen_tmp,
+                                self.f_c,
+                            );
+                        }
+                        if want_cert && has_more_cands && !self.no_fc_tried {
                             self.probe_without_fc(commit);
                         }
                     }
@@ -4627,21 +5672,273 @@ pub fn ctx_of(base: &MinionsState, wit: &TurnSpec) -> Option<MinionsState> {
 }
 
 /// The move offset from `from` to `to` (`NO_MOVE` beyond reach).
+#[inline]
 fn offset_to(from: u8, to: u8) -> u8 {
-    static T: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    let t = T.get_or_init(|| {
-        let mut t = vec![NO_MOVE; NUM_CELLS * NUM_CELLS];
-        for a in 0..NUM_CELLS {
-            for k in 0..N_OFFSETS {
-                let d = MOVE_DEST[a][k];
-                if d != NO_CELL {
-                    t[a * NUM_CELLS + d as usize] = k as u8;
-                }
+    offset_index(from, to).unwrap_or(NO_MOVE)
+}
+
+#[derive(Clone, Copy)]
+struct FateMover {
+    cell: u8,
+    unit: Unit,
+    range: u8,
+    raw_reach: Bb,
+}
+
+#[inline]
+fn move_reach_raw_fast(end: &MinionsState, p: u8, enemies: Bb, flying: bool, speed: u8) -> Bb {
+    if flying {
+        flying_reach_ball(p, speed)
+    } else {
+        let pass = !(enemies | end.water);
+        if speed == 1 {
+            bit(p) | (attack_ring(p, 1) & pass)
+        } else {
+            reachable(bit(p), speed, pass)
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[inline]
+fn dilate_range(area: Bb, range: u8) -> Bb {
+    if area == 0 || range == 0 {
+        return 0;
+    }
+    let d1 = dilate(area);
+    match range {
+        1 => d1,
+        2 => d1 | dilate(d1),
+        3 => {
+            let d2 = d1 | dilate(d1);
+            d2 | dilate(d2)
+        }
+        r => reachable(area, r, FULL),
+    }
+}
+
+/// Per-node amortized context for [`fate_try`] at `Stage::Fates` nodes (`prep_compute_inner` -> `fate_options`).
+/// Precomputes `empty`, `can_atk_here`, actual live `max_friend_range`, per-mover `raw_reach` (invariant across
+/// friendly moves), and `any_threat_bb` (1-bit O(1) rejection for unthreatened enemies).
+#[allow(dead_code)]
+pub(crate) struct FateTryCtx {
+    empty: Bb,
+    can_atk_here: Bb,
+    any_threat_bb: Bb,
+    max_friend_range: u8,
+    movers: Vec<FateMover>,
+}
+
+#[allow(dead_code)]
+impl FateTryCtx {
+    pub(crate) fn new(wit: &TurnSpec, end: &MinionsState) -> Self {
+        let mine = end.side_bb(end.side);
+        let enemies = end.side_bb(1 - end.side);
+        let empty = end.empty_bb();
+        let mut can_atk_here: Bb = 0;
+        let mut any_threat_bb: Bb = 0;
+        let mut max_friend_range: u8 = 0;
+        let mut movers = Vec::new();
+        for p in cells(mine) {
+            let Some((_, u)) = end.piece_at(p) else { continue };
+            if !end.can_attack_piece(p, u) {
+                continue;
+            }
+            can_atk_here |= bit(p);
+            let ust = end.stats(u);
+            let r = ust.range;
+            if r > max_friend_range {
+                max_friend_range = r;
+            }
+            any_threat_bb |= attack_ring(p, r);
+            if !ust.lumbering && end.can_move_piece(p) && wit.moves[p as usize] != NO_MOVE {
+                let raw_reach = move_reach_raw_fast(end, p, enemies, ust.flying, ust.speed);
+                any_threat_bb |= dilate_range(raw_reach & !enemies, r);
+                movers.push(FateMover { cell: p, unit: u, range: r, raw_reach });
             }
         }
-        t
-    });
-    t[from as usize * NUM_CELLS + to as usize]
+        Self {
+            empty,
+            can_atk_here,
+            any_threat_bb,
+            max_friend_range,
+            movers,
+        }
+    }
+
+    pub(crate) fn fate_try(
+        &self,
+        wit: &TurnSpec,
+        end: &MinionsState,
+        c: u8,
+        v: u8,
+    ) -> Option<(TurnSpec, MinionsState)> {
+        let (side, eu) = end.piece_at(c)?;
+        if side == end.side {
+            return None;
+        }
+        if v == TARGET_STAY {
+            let mut w = *wit;
+            w.targets[c as usize] = v;
+            add(INC + 3, 1);
+            return Some((w, end.clone()));
+        }
+        let unsummon = v == TARGET_UNSUMMON;
+        let est = end.stats(eu);
+        if est.necromancer || (unsummon && est.persistent) {
+            return None;
+        }
+        if !has(self.any_threat_bb, c) || self.max_friend_range == 0 {
+            return None;
+        }
+        fate_try_exec(
+            wit,
+            end,
+            c,
+            v,
+            eu,
+            unsummon,
+            self.empty,
+            self.can_atk_here,
+            self.max_friend_range,
+            &self.movers,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fate_try_exec(
+    wit: &TurnSpec,
+    end: &MinionsState,
+    c: u8,
+    v: u8,
+    eu: Unit,
+    unsummon: bool,
+    empty: Bb,
+    can_atk_here: Bb,
+    max_r: u8,
+    movers: &[FateMover],
+) -> Option<(TurnSpec, MinionsState)> {
+    let roster = end.roster;
+    let est = end.stats(eu);
+    let need_dmg = if unsummon {
+        1u32
+    } else {
+        u32::from(est.defense).saturating_sub(u32::from(end.damage_on(c)))
+    };
+    let ring_max = attack_ring(c, max_r);
+    let ring_by_r: [Bb; 4] = [
+        0,
+        attack_ring(c, 1),
+        if max_r >= 2 { attack_ring(c, 2) } else { 0 },
+        if max_r >= 3 { attack_ring(c, 3) } else { 0 },
+    ];
+    // Friends already in range, strongest first (stack buffer, zero heap allocs).
+    let mut here = [(0u32, 0u8); NUM_CELLS];
+    let mut n_here = 0usize;
+    let mut here_dmg = 0u32;
+    let mut here_mask: Bb = 0;
+    for h in cells(can_atk_here & ring_max) {
+        let Some((_, u)) = end.piece_at(h) else { continue };
+        let dmg = if unsummon {
+            u32::from(can_unsummon(roster, u, eu))
+        } else {
+            kill_dmg(roster, u, eu)
+        };
+        if dmg == 0 {
+            continue;
+        }
+        let r = end.stats(u).range;
+        let in_r = if (r as usize) < 4 {
+            has(ring_by_r[r as usize], h)
+        } else {
+            dist(h, c) <= u32::from(r)
+        };
+        if in_r {
+            here[n_here] = (dmg, h);
+            n_here += 1;
+            here_dmg += dmg;
+            here_mask |= bit(h);
+        }
+    }
+    if n_here > 1 {
+        here[..n_here].sort_unstable_by(|a, b| b.cmp(a));
+    }
+    // Simulate movable attackers BEFORE cloning `end` or mutating `MinionsState`.
+    let mut chosen = [(0u8, 0u8, 0u8); NUM_CELLS];
+    let mut n_chosen = 0usize;
+    if here_dmg < need_dmg {
+        let mut rem = need_dmg - here_dmg;
+        let mut sim_empty = empty;
+        let mut used_movers = here_mask;
+        'hexes: for h in attack_hexes(c, max_r) {
+            if !has(sim_empty, h) {
+                continue;
+            }
+            for m in movers {
+                if has(used_movers, m.cell) || !has(m.raw_reach, h) {
+                    continue;
+                }
+                let in_r = if (m.range as usize) < 4 {
+                    has(ring_by_r[m.range as usize], h)
+                } else {
+                    dist(h, c) <= u32::from(m.range)
+                };
+                if !in_r {
+                    continue;
+                }
+                let dmg = if unsummon {
+                    u32::from(can_unsummon(roster, m.unit, eu))
+                } else {
+                    kill_dmg(roster, m.unit, eu)
+                };
+                if dmg == 0 {
+                    continue;
+                }
+                let k = offset_to(m.cell, h);
+                if k == NO_MOVE {
+                    continue;
+                }
+                chosen[n_chosen] = (m.cell, h, k);
+                n_chosen += 1;
+                used_movers |= bit(m.cell);
+                sim_empty = (sim_empty & !bit(h)) | bit(m.cell);
+                rem = rem.saturating_sub(dmg);
+                if rem == 0 {
+                    break 'hexes;
+                }
+                continue 'hexes;
+            }
+        }
+        if rem > 0 {
+            return None;
+        }
+    }
+    // Verified feasible: clone `end` once and replay via `Minions::apply` (sound by construction).
+    let mut w = *wit;
+    w.targets[c as usize] = v;
+    let mut s = end.clone();
+    for &(_, h) in &here[..n_here] {
+        s = Minions::apply(&s, &MinionsMove::Attack { from: h, to: c });
+        if s.piece_at(c).is_none() {
+            break;
+        }
+    }
+    if s.piece_at(c).is_some() {
+        for &(p, h, k) in &chosen[..n_chosen] {
+            s = Minions::apply(&s, &MinionsMove::Move { from: p, to: h });
+            s = Minions::apply(&s, &MinionsMove::Attack { from: h, to: c });
+            w.moves[p as usize] = k; // it had not moved, so `p` is its origin
+            if s.piece_at(c).is_none() {
+                break;
+            }
+        }
+    }
+    if s.piece_at(c).is_some() || s.winner != 0 {
+        return None;
+    }
+    add(INC + 3, 1);
+    Some((w, s))
 }
 
 /// The child of `wit` with enemy `c`'s fate `v`, by appending to the plan ending at `end`: a stay if `c` still stands;
@@ -4652,81 +5949,72 @@ pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(Tur
     if side == end.side {
         return None;
     }
-    let mut w = *wit;
-    w.targets[c as usize] = v;
     if v == TARGET_STAY {
-        crate::tally::add(crate::tally::INC + 3, 1);
+        let mut w = *wit;
+        w.targets[c as usize] = v;
+        add(INC + 3, 1);
         return Some((w, end.clone()));
     }
     let unsummon = v == TARGET_UNSUMMON;
-    if end.stats(eu).necromancer || (unsummon && end.stats(eu).persistent) {
+    let est = end.stats(eu);
+    if est.necromancer || (unsummon && est.persistent) {
         return None;
     }
     let roster = end.roster;
-    let useful = |u: Unit| if unsummon { can_unsummon(roster, u, eu) } else { kill_dmg(roster, u, eu) > 0 };
-    let mut s = end.clone();
-    let gone = |s: &MinionsState| s.piece_at(c).is_none();
-    let max_r = roster.max_range;
-    // friends already in range, strongest first
-    let mut here: Vec<(u32, u8)> = Vec::new();
-    for h in attack_hexes(c, max_r) {
-        if let Some((sd, u)) = s.piece_at(h) {
-            if sd == s.side
-                && s.can_attack_piece(h, u)
-                && useful(u)
-                && (max_r <= 1 || dist(h, c) <= u32::from(s.stats(u).range))
-            {
-                here.push((if unsummon { 1 } else { kill_dmg(roster, u, eu) }, h));
-            }
+    let mine = end.side_bb(end.side);
+    let mut can_atk_here: Bb = 0;
+    let mut max_r: u8 = 0;
+    let mut cand_movers: Bb = 0;
+    for p in cells(mine) {
+        let Some((_, u)) = end.piece_at(p) else { continue };
+        if !end.can_attack_piece(p, u) {
+            continue;
+        }
+        can_atk_here |= bit(p);
+        let ust = end.stats(u);
+        if ust.range > max_r {
+            max_r = ust.range;
+        }
+        if !ust.lumbering
+            && end.can_move_piece(p)
+            && wit.moves[p as usize] != NO_MOVE
+            && (if unsummon {
+                can_unsummon(roster, u, eu)
+            } else {
+                kill_dmg(roster, u, eu) > 0
+            })
+        {
+            cand_movers |= bit(p);
         }
     }
-    here.sort_unstable_by(|a, b| b.cmp(a));
-    for &(_, h) in &here {
-        s = Minions::apply(&s, &MinionsMove::Attack { from: h, to: c });
-        if gone(&s) {
-            break;
-        }
-    }
-    // then friends that have not acted, moving onto an empty hex in range
-    if !gone(&s) {
-        let mine = s.side_bb(s.side);
-        'hexes: for h in attack_hexes(c, max_r) {
-            if s.piece_at(h).is_some() {
-                continue;
-            }
-            for p in cells(mine) {
-                let Some((_, u)) = s.piece_at(p) else { continue };
-                let ust = s.stats(u);
-                if ust.lumbering
-                    || !useful(u)
-                    || (max_r > 1 && dist(h, c) > u32::from(ust.range))
-                    || !s.can_move_piece(p)
-                    || !s.can_attack_piece(p, u)
-                {
-                    continue;
-                }
-                if !has(s.move_target_bb(p), h) {
-                    continue;
-                }
-                let k = offset_to(p, h);
-                if k == NO_MOVE || wit.moves[p as usize] == NO_MOVE {
-                    continue;
-                }
-                s = Minions::apply(&s, &MinionsMove::Move { from: p, to: h });
-                s = Minions::apply(&s, &MinionsMove::Attack { from: h, to: c });
-                w.moves[p as usize] = k; // it had not moved, so `p` is its origin
-                if gone(&s) {
-                    break 'hexes;
-                }
-                continue 'hexes;
-            }
-        }
-    }
-    if !gone(&s) || s.winner != 0 {
+    if max_r == 0 {
         return None;
     }
-    crate::tally::add(crate::tally::INC + 3, 1);
-    Some((w, s))
+    let empty = end.empty_bb();
+    let mut movers_buf = [FateMover { cell: 0, unit: Unit::ZOMBIE, range: 0, raw_reach: 0 }; NUM_CELLS];
+    let mut n_movers = 0usize;
+    if cand_movers != 0 {
+        let enemies = end.side_bb(1 - end.side);
+        for p in cells(cand_movers) {
+            let (_, u) = end.piece_at(p).expect("friendly mover");
+            let ust = end.stats(u);
+            let raw_reach = move_reach_raw_fast(end, p, enemies, ust.flying, ust.speed);
+            movers_buf[n_movers] = FateMover { cell: p, unit: u, range: ust.range, raw_reach };
+            n_movers += 1;
+        }
+    }
+    fate_try_exec(
+        wit,
+        end,
+        c,
+        v,
+        eu,
+        unsummon,
+        empty,
+        can_atk_here,
+        max_r,
+        &movers_buf[..n_movers],
+    )
 }
 
 /// Where the friend from origin `x` stands at the end of `wit`'s plan, or [`NO_CELL`] if exiled.
@@ -4752,8 +6040,16 @@ fn exile_reach_bb(base: &MinionsState, wit: &TurnSpec) -> Bb {
         if let Some((_, u)) = base.piece_at(c) {
             if base.can_move_piece(c) {
                 let st = base.stats(u);
-                let pass = if st.flying { FULL } else { FULL & !base.water };
-                area |= reachable(bit(c), st.speed, pass);
+                if st.flying {
+                    area |= flying_reach_ball(c, st.speed);
+                } else {
+                    let pass = FULL & !base.water;
+                    area |= if st.speed == 1 {
+                        bit(c) | (attack_ring(c, 1) & pass)
+                    } else {
+                        reachable(bit(c), st.speed, pass)
+                    };
+                }
             }
         }
     }
@@ -6292,8 +7588,9 @@ mod exile_tests {
 #[cfg(test)]
 mod arb_tests {
     use super::{
-        check_exile, ctx_of, decide, disprove, disprove_spec_exile, fate_try, DestCommit, Fate,
-        MoveDisproveCtx, Plan, Query, Root, Verdict,
+        check_exile, check_exile_with_end, ctx_of, decide, disprove, disprove_spec_exile,
+        fate_try, DestCommit, Fate, FateTryCtx, MoveDisproveCtx, NodeMoveDisproveCtx, Plan, Query,
+        Root, Verdict,
     };
     use crate::bitboard::{bit, has};
     use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
@@ -6825,5 +8122,337 @@ mod arb_tests {
             "ctx_of must not leak roster B's cached MinionsState into roster A"
         );
         assert!(matches!(check_exile(&sa, &spec, &[c_e, c_n1], &[], true), Some(Err(_))));
+    }
+
+    #[test]
+    fn node_move_disprove_ctx_and_atk_blk_cert_soundness_parity() {
+        // Diverse arb24 roster exercising range 1..=3, flying, lumbering, unsummon, persistent, and water.
+        let s3_r3 = UnitDef::new(6, 2, 3, 2, 3, 3, false, false, false, false);
+        let fly_r2 = UnitDef::new(5, 2, 2, 2, 3, 2, false, true, false, false);
+        let lumb_r2 = UnitDef::new(4, 1, 3, 3, 1, 2, true, false, false, false);
+        let uns_fly = UnitDef::new_unsummon(5, 1, 2, 2, 2, false, true, false, false);
+        let pers_tank = UnitDef::new(6, 2, 2, 4, 1, 1, false, false, true, false);
+        let roster = UnitTable::from_slice(&[s3_r3, fly_r2, lumb_r2, uns_fly, pers_tank]);
+        let unit_pool = [
+            Unit::ZOMBIE,
+            Unit::slot(0),
+            Unit::slot(1),
+            Unit::slot(2),
+            Unit::slot(3),
+            Unit::slot(4),
+        ];
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0xC303_D15B_A11Eu64);
+        let mut node_checked = 0usize;
+        let mut node_rejected = 0usize;
+        let mut atk_cert_hits = 0usize;
+        let mut blk_cert_hits = 0usize;
+        let mut exile_checked = 0usize;
+        let mut end_checked = 0usize;
+
+        for pos_idx in 0..32usize {
+            let mut s = blank_with_roster(roster);
+            let mut used = [false; NUM_CELLS];
+            let n0 = idx(0, 0);
+            let n1 = idx(N as u8 - 1, N as u8 - 1);
+            put(&mut s, n0, 0, Unit::NECROMANCER);
+            put(&mut s, n1, 1, Unit::NECROMANCER);
+            used[n0 as usize] = true;
+            used[n1 as usize] = true;
+
+            // Scatter 2..=4 water cells in the center.
+            let mut w_cnt = 0;
+            while w_cnt < 2 + (pos_idx % 3) {
+                let c = rng.gen_range(0..NUM_CELLS) as u8;
+                if !used[c as usize] {
+                    s.water |= bit(c);
+                    used[c as usize] = true;
+                    w_cnt += 1;
+                }
+            }
+
+            // Place 3..=5 friendly units and 2..=4 enemy units in a tight central cluster so combat/blockers occur.
+            let mid = (N / 2) as u8;
+            let pick_near = |rng: &mut ChaCha8Rng, used: &mut [bool; NUM_CELLS]| -> u8 {
+                for _ in 0..200 {
+                    let dx = rng.gen_range(0..5u8);
+                    let dy = rng.gen_range(0..5u8);
+                    let x = mid.saturating_sub(2).saturating_add(dx).min(N as u8 - 1);
+                    let y = mid.saturating_sub(2).saturating_add(dy).min(N as u8 - 1);
+                    let c = idx(x, y);
+                    if !used[c as usize] {
+                        used[c as usize] = true;
+                        return c;
+                    }
+                }
+                panic!("failed to pick free cluster cell");
+            };
+
+            let nf_extra = 3 + (pos_idx % 3);
+            for _ in 0..nf_extra {
+                let c = pick_near(&mut rng, &mut used);
+                let u = unit_pool[rng.gen_range(0..unit_pool.len())];
+                put(&mut s, c, 0, u);
+            }
+            let ne_extra = 2 + (pos_idx % 3);
+            for _ in 0..ne_extra {
+                let c = pick_near(&mut rng, &mut used);
+                let u = unit_pool[rng.gen_range(0..unit_pool.len())];
+                put(&mut s, c, 1, u);
+            }
+
+            let root = Root::new(&s);
+            let fated: Vec<u8> = root.enemies.iter().map(|e| e.cell).collect();
+
+            for &allow_exile in &[true, false] {
+                let mut ts = TurnSat::new_with_exile(&s, allow_exile);
+                for q_idx in 0..4usize {
+                    let mut q = Query::open(&root);
+                    q.allow_exile = allow_exile;
+                    let mut spec = TurnSpec::empty();
+                    for (ei, en) in root.enemies.iter().enumerate() {
+                        let fate = if en.cell == n1 {
+                            Fate::Stay
+                        } else if q_idx == 0 {
+                            // Exercise targets.is_empty() fast path including d == c!
+                            Fate::Stay
+                        } else {
+                            match rng.gen_range(0..4u8) {
+                                0 => Fate::Kill,
+                                1 if !s.stats(en.unit).persistent => Fate::Unsummon,
+                                _ => Fate::Stay,
+                            }
+                        };
+                        q.fate[ei] = fate;
+                        spec.targets[en.cell as usize] = match fate {
+                            Fate::Kill => TARGET_KILL,
+                            Fate::Unsummon => TARGET_UNSUMMON,
+                            _ => TARGET_STAY,
+                        };
+                    }
+                    // Commit 0..=2 friends before running NodeMoveDisproveCtx on all remaining undecided friends.
+                    let mut decided_before = Vec::new();
+                    let mut taken_dst = [false; NUM_CELLS];
+                    let n_pre = rng.gen_range(0..=2usize).min(root.friends.len().saturating_sub(1));
+                    for fi in 0..n_pre {
+                        let fc = root.friends[fi].cell;
+                        let di = rng.gen_range(0..root.reach[fi].len());
+                        let dst = root.reach[fi][di].cell;
+                        if !taken_dst[dst as usize] {
+                            if let Some(k) = offset_index(fc, dst) {
+                                taken_dst[dst as usize] = true;
+                                q.dest[fi] = DestCommit::At(dst);
+                                spec.moves[fc as usize] = k;
+                                decided_before.push(fc);
+                            }
+                        }
+                    }
+
+                    // Also verify check_exile_with_end matches decide().
+                    if let Some(Ok((w_end, acts_end, end_opt))) =
+                        check_exile_with_end(&s, &spec, &fated, &decided_before, allow_exile)
+                    {
+                        if let Some(end_st) = end_opt {
+                            let mut rep = s.clone();
+                            for mv in &acts_end[..acts_end.len() - 1] {
+                                assert!(Minions::is_legal(&rep, mv));
+                                rep = Minions::apply(&rep, mv);
+                            }
+                            assert_eq!(rep, end_st);
+                            let _ = w_end;
+                            end_checked += 1;
+                        }
+                    }
+
+                    let base_fixes = fixes_of(&root, &q);
+                    let mut node_ctx = NodeMoveDisproveCtx::new(
+                        &s,
+                        &spec,
+                        &fated,
+                        &decided_before,
+                        allow_exile,
+                    );
+                    for fi in 0..root.friends.len() {
+                        if q.dest[fi] != DestCommit::Open {
+                            continue;
+                        }
+                        let fc = root.friends[fi].cell;
+                        let mut cands: Vec<u8> = root.reach[fi]
+                            .iter()
+                            .filter_map(|d| offset_index(fc, d.cell))
+                            .collect();
+                        if allow_exile && !s.stats(root.friends[fi].unit).necromancer {
+                            cands.push(MOVE_EXILE);
+                        }
+                        let mut cell_ctx = node_ctx.for_cell(fc);
+                        let mut single_ctx = MoveDisproveCtx::new(
+                            &s,
+                            &spec,
+                            &fated,
+                            &decided_before,
+                            fc,
+                            allow_exile,
+                        );
+                        for (ci, &k) in cands.iter().enumerate() {
+                            let more = ci + 1 < cands.len();
+                            if k == MOVE_EXILE {
+                                exile_checked += 1;
+                            }
+                            let r_node = cell_ctx.disprove_move(k, more);
+                            let r_single = single_ctx.disprove_move(k, more);
+                            if cell_ctx.atk_cert.is_some() {
+                                atk_cert_hits += 1;
+                            }
+                            if cell_ctx.cert.is_some() {
+                                blk_cert_hits += 1;
+                            }
+                            node_checked += 1;
+                            if r_node.is_some() || r_single.is_some() {
+                                let mut fx2 = base_fixes.clone();
+                                fx2.push(Fix::Move { cell: fc, k });
+                                let sat2 = ts.complete(&fx2);
+                                if let Some(ref r) = r_node {
+                                    node_rejected += 1;
+                                    assert!(
+                                        !matches!(sat2, SatResult::Witness(..)),
+                                        "NodeMoveDisproveCtx WRONG REJECT ({r:?}) allow_exile={allow_exile} cell={fc} k={k}"
+                                    );
+                                }
+                                if let Some(ref r) = r_single {
+                                    assert!(
+                                        !matches!(sat2, SatResult::Witness(..)),
+                                        "MoveDisproveCtx WRONG REJECT ({r:?}) allow_exile={allow_exile} cell={fc} k={k}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(node_checked >= 500, "checked={node_checked}");
+        assert!(node_rejected >= 30, "rejected={node_rejected}");
+        assert!(atk_cert_hits > 0, "expected AtkCert hits > 0");
+        assert!(blk_cert_hits > 0, "expected BlkCert hits > 0");
+        assert!(exile_checked > 50, "expected exile checks > 50");
+        assert!(end_checked > 20, "expected check_exile_with_end hits > 20");
+    }
+
+    #[test]
+    fn fate_try_and_fate_try_ctx_parity_and_soundness() {
+        let s3_r3 = UnitDef::new(6, 2, 3, 2, 3, 3, false, false, false, false);
+        let fly_r2 = UnitDef::new(5, 2, 2, 2, 3, 2, false, true, false, false);
+        let lumb_r2 = UnitDef::new(4, 1, 3, 3, 1, 2, true, false, false, false);
+        let uns_r2 = UnitDef::new_unsummon(5, 1, 2, 2, 2, false, true, false, false);
+        let pers_tank = UnitDef::new(6, 2, 2, 4, 1, 1, false, false, true, false);
+        let roster = UnitTable::from_slice(&[s3_r3, fly_r2, lumb_r2, uns_r2, pers_tank]);
+        let unit_pool = [
+            Unit::ZOMBIE,
+            Unit::slot(0),
+            Unit::slot(1),
+            Unit::slot(2),
+            Unit::slot(3),
+            Unit::slot(4),
+        ];
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0xFA7E_7841_C701u64);
+        let mut total_calls = 0usize;
+        let mut total_hits = 0usize;
+        let mut kill_hits = 0usize;
+        let mut uns_hits = 0usize;
+
+        for pos_idx in 0..48usize {
+            let mut s = blank_with_roster(roster);
+            let mut used = [false; NUM_CELLS];
+            let n0 = idx(0, 0);
+            let n1 = idx(N as u8 - 1, N as u8 - 1);
+            put(&mut s, n0, 0, Unit::NECROMANCER);
+            put(&mut s, n1, 1, Unit::NECROMANCER);
+            used[n0 as usize] = true;
+            used[n1 as usize] = true;
+
+            for _ in 0..3 {
+                let c = rng.gen_range(0..NUM_CELLS) as u8;
+                if !used[c as usize] {
+                    s.water |= bit(c);
+                    used[c as usize] = true;
+                }
+            }
+            let mid = (N / 2) as u8;
+            let pick = |rng: &mut ChaCha8Rng, used: &mut [bool; NUM_CELLS]| -> u8 {
+                for _ in 0..200 {
+                    let x = mid.saturating_sub(3).saturating_add(rng.gen_range(0..7u8)).min(N as u8 - 1);
+                    let y = mid.saturating_sub(3).saturating_add(rng.gen_range(0..7u8)).min(N as u8 - 1);
+                    let c = idx(x, y);
+                    if !used[c as usize] {
+                        used[c as usize] = true;
+                        return c;
+                    }
+                }
+                panic!("failed to pick free cell");
+            };
+            let mut friends = Vec::new();
+            for _ in 0..(3 + (pos_idx % 4)) {
+                let c = pick(&mut rng, &mut used);
+                let u = unit_pool[rng.gen_range(0..unit_pool.len())];
+                put(&mut s, c, 0, u);
+                friends.push(c);
+            }
+            let mut enemies = Vec::new();
+            for _ in 0..(2 + (pos_idx % 4)) {
+                let c = pick(&mut rng, &mut used);
+                let u = unit_pool[rng.gen_range(0..unit_pool.len())];
+                put(&mut s, c, 1, u);
+                enemies.push(c);
+            }
+            let mut wit = TurnSpec::empty();
+            for &fc in &friends {
+                wit.moves[fc as usize] = 0;
+            }
+            wit.moves[n0 as usize] = 0;
+            for &ec in &enemies {
+                wit.targets[ec as usize] = TARGET_STAY;
+            }
+            wit.targets[n1 as usize] = TARGET_STAY;
+
+            let ctx = FateTryCtx::new(&wit, &s);
+            let mut ts = TurnSat::new_with_exile(&s, true);
+
+            for &ec in &enemies {
+                for &v in &[TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON] {
+                    total_calls += 1;
+                    let r_standalone = fate_try(&wit, &s, ec, v);
+                    let r_ctx = ctx.fate_try(&wit, &s, ec, v);
+                    assert_eq!(
+                        r_standalone, r_ctx,
+                        "fate_try vs FateTryCtx mismatch at pos={pos_idx} ec={ec} v={v}"
+                    );
+                    if let Some((w2, s2)) = r_ctx {
+                        total_hits += 1;
+                        assert_eq!(w2.targets[ec as usize], v);
+                        assert_eq!(s2.winner, 0);
+                        if v == TARGET_STAY {
+                            assert!(s2.piece_at(ec).is_some());
+                        } else {
+                            assert!(s2.piece_at(ec).is_none());
+                            if v == TARGET_KILL {
+                                kill_hits += 1;
+                            } else {
+                                uns_hits += 1;
+                            }
+                            let sat = ts.complete(&[Fix::Fate { cell: ec, t: v }]);
+                            assert!(
+                                matches!(sat, SatResult::Witness(..)),
+                                "fate_try accepted infeasible fate at pos={pos_idx} ec={ec} v={v}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(total_calls >= 300);
+        assert!(total_hits >= 100);
+        assert!(kill_hits >= 25, "kill_hits={kill_hits}");
+        assert!(uns_hits >= 5, "uns_hits={uns_hits}");
     }
 }

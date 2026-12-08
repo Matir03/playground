@@ -59,11 +59,11 @@ use playground_core::{Game, Outcome, Player, SearchOutcome, Solver, SolverBudget
 
 use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::map::{
-    cell_name, dist, rot, rot_bb, start_zombies, DEFAULT_GRAVEYARD_BB, N as MAP_N, NECRO_START,
+    cell_name, rot, rot_bb, start_zombies, DEFAULT_GRAVEYARD_BB, N as MAP_N, NECRO_START,
     NUM_CELLS,
 };
 #[cfg(test)]
-use crate::map::{GRAVEYARD_XY, NEIGHBORS, NO_CELL};
+use crate::map::{dist, GRAVEYARD_XY, NEIGHBORS, NO_CELL};
 use crate::net_seat::choose as net_seat_choose;
 use crate::solver::greedy_move;
 use crate::units::{
@@ -73,6 +73,46 @@ use crate::units::{
 };
 
 pub use crate::map::GRAVEYARDS_TO_WIN;
+
+/// Precomputed ball of cells within `r` hex steps of `from` (`r ∈ 0..=6`, including `from`).
+pub(crate) static REACH_BALL: [[Bb; 7]; NUM_CELLS] = {
+    let mut t = [[0 as Bb; 7]; NUM_CELLS];
+    let mut i = 0;
+    while i < NUM_CELLS {
+        let mut b: Bb = 1u128 << i;
+        t[i][0] = b;
+        let mut r = 1;
+        while r < 7 {
+            b |= dilate(b);
+            t[i][r] = b;
+            r += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
+/// Cells within `r` hex steps of `from`, excluding `from` itself (`O(1)` table lookup for `r <= 6`).
+#[inline]
+pub(crate) fn attack_ring(from: u8, r: u8) -> Bb {
+    let idx = r as usize;
+    if idx < 7 {
+        REACH_BALL[from as usize][idx] & !bit(from)
+    } else {
+        reachable(bit(from), r, FULL) & !bit(from)
+    }
+}
+
+/// Reachable ball for a flying unit at `from` with movement `speed` (`O(1)` table lookup for `speed <= 6`).
+#[inline]
+pub(crate) fn flying_reach_ball(from: u8, speed: u8) -> Bb {
+    let idx = speed as usize;
+    if idx < 7 {
+        REACH_BALL[from as usize][idx]
+    } else {
+        reachable(bit(from), speed, FULL)
+    }
+}
 
 /// Money the second player starts with, compensating for moving second.
 ///
@@ -1151,9 +1191,13 @@ impl MinionsState {
     /// [`Self::move_targets`] as a bitboard (no allocation; read it lowest
     /// cell first for the same order).
     pub fn move_target_bb(&self, from: u8) -> Bb {
-        let Some((side, _)) = self.piece_at(from) else {
+        let Some((side, unit)) = self.piece_at(from) else {
             return 0;
         };
+        let stats = self.stats(unit);
+        if stats.flying {
+            return flying_reach_ball(from, stats.speed) & self.empty_bb();
+        }
         self.move_target_bb_in(from, self.side_bb(1 - side), self.empty_bb())
     }
 
@@ -1164,11 +1208,13 @@ impl MinionsState {
             return 0;
         };
         let stats = self.stats(unit);
-        let pass = if stats.flying {
-            FULL
-        } else {
-            !(self.side_bb(1 - side) | self.water)
-        };
+        if stats.flying {
+            return flying_reach_ball(from, stats.speed);
+        }
+        let pass = !(self.side_bb(1 - side) | self.water);
+        if stats.speed == 1 {
+            return bit(from) | (REACH_BALL[from as usize][1] & pass);
+        }
         reachable(bit(from), stats.speed, pass)
     }
 
@@ -1182,11 +1228,13 @@ impl MinionsState {
             return 0;
         };
         let stats = self.stats(unit);
-        let pass = if stats.flying {
-            FULL
-        } else {
-            !(enemies | self.water)
-        };
+        if stats.flying {
+            return flying_reach_ball(from, stats.speed) & empty;
+        }
+        let pass = !(enemies | self.water);
+        if stats.speed == 1 {
+            return (bit(from) | (REACH_BALL[from as usize][1] & pass)) & empty;
+        }
         reachable(bit(from), stats.speed, pass) & empty
     }
 
@@ -1200,12 +1248,16 @@ impl MinionsState {
         cells(movable)
             .map(|i| {
                 let st = self.stats(self.piece_at(i).expect("own unit").1);
-                let pass = if st.flying {
-                    FULL
+                let r = if st.flying {
+                    flying_reach_ball(i, st.speed)
                 } else {
-                    !(enemies | self.water)
+                    let pass = !(enemies | self.water);
+                    if st.speed == 1 {
+                        bit(i) | (REACH_BALL[i as usize][1] & pass)
+                    } else {
+                        reachable(bit(i), st.speed, pass)
+                    }
                 };
-                let r = reachable(bit(i), st.speed, pass);
                 (i, r & movable & !bit(i))
             })
             .collect()
@@ -1257,12 +1309,17 @@ impl MinionsState {
                 return false;
             }
             let st = self.stats(unit);
-            let pass = if st.flying {
-                FULL
+            let r = if st.flying {
+                flying_reach_ball(c, st.speed)
             } else {
-                !(enemies | self.water)
+                let pass = !(enemies | self.water);
+                if st.speed == 1 {
+                    bit(c) | (REACH_BALL[c as usize][1] & pass)
+                } else {
+                    reachable(bit(c), st.speed, pass)
+                }
             };
-            if !has(reachable(bit(c), st.speed, pass), to) {
+            if !has(r, to) {
                 return false;
             }
         }
@@ -1298,17 +1355,9 @@ impl MinionsState {
                 }
             }
             let (_, unit) = self.piece_at(i).expect("own unit");
-            if self.stats(unit).range == 1 {
-                if self.can_attack_piece(i, unit) {
-                    let near = enemies & dilate(bit(i));
-                    for to in cells(near) {
-                        if keep_attack(to) {
-                            out.push(MinionsMove::Attack { from: i, to });
-                        }
-                    }
-                }
-            } else {
-                for to in self.attack_targets(i) {
+            if self.can_attack_piece(i, unit) {
+                let near = enemies & attack_ring(i, self.stats(unit).range);
+                for to in cells(near) {
                     if keep_attack(to) {
                         out.push(MinionsMove::Attack { from: i, to });
                     }
@@ -1354,25 +1403,9 @@ impl MinionsState {
         if !self.can_attack_piece(from, unit) {
             return Vec::new();
         }
-        let range = self.stats(unit).range as u32;
-        if range == 1 {
-            // Every unit today: the enemies among the six neighbours, lowest
-            // cell first like the scan below (the exact search's move
-            // generation spent ~20% of its time in that scan).
-            let near = self.side_bb(1 - side) & dilate(bit(from));
-            let mut out = Vec::with_capacity(near.count_ones() as usize);
-            out.extend(cells(near));
-            return out;
-        }
-        // `collect` from a filter has no useful size hint, so it reallocated as
-        // it grew; a unit rarely has more than a handful of targets in range.
-        let mut out = Vec::with_capacity(8);
-        for i in 0..NUM_CELLS as u8 {
-            let c = self.cells[i as usize];
-            if c != 0 && cell_side(c) != side && dist(from, i) <= range {
-                out.push(i);
-            }
-        }
+        let near = self.side_bb(1 - side) & attack_ring(from, self.stats(unit).range);
+        let mut out = Vec::with_capacity(near.count_ones() as usize);
+        out.extend(cells(near));
         out
     }
 
@@ -1723,15 +1756,9 @@ impl Game for Minions {
                     }
                 }
                 let (_, unit) = state.piece_at(i).expect("own unit");
-                if state.stats(unit).range == 1 {
-                    if state.can_attack_piece(i, unit) {
-                        let near = enemies & dilate(bit(i));
-                        for to in cells(near) {
-                            out.push(MinionsMove::Attack { from: i, to });
-                        }
-                    }
-                } else {
-                    for to in state.attack_targets(i) {
+                if state.can_attack_piece(i, unit) {
+                    let near = enemies & attack_ring(i, state.stats(unit).range);
+                    for to in cells(near) {
                         out.push(MinionsMove::Attack { from: i, to });
                     }
                 }
@@ -4423,10 +4450,12 @@ mod arb_roster_tests {
     use playground_core::Game;
 
     use super::{
-        damage_of, encode_cell, with_damage, Minions, MinionsMove, MinionsState, ATTACKED,
-        EXHAUSTED, MOVED, PHASE_ATTACK, PHASE_SPAWN, STATE_BYTES, STATE_BYTES_V5,
+        attack_ring, damage_of, encode_cell, flying_reach_ball, with_damage, Minions, MinionsMove,
+        MinionsState, ATTACKED, EXHAUSTED, MOVED, PHASE_ATTACK, PHASE_SPAWN, REACH_BALL,
+        STATE_BYTES, STATE_BYTES_V5,
     };
-    use crate::map::{idx, NECRO_START, NUM_CELLS};
+    use crate::bitboard::{bit, has, reachable, FULL};
+    use crate::map::{dist, idx, NECRO_START, NUM_CELLS};
     use crate::units::{
         asym4_kw_vs_rg_roster, Unit, UnitDef, UnitTable, CLASSIC_AVAIL, CLASSIC_SKELETON,
         CLASSIC_UNIT_TABLE, CLASSIC_WARG, LEGACY_NUM_BUYABLE, MAX_ROSTER_SLOTS, NUM_BUYABLE,
@@ -4611,5 +4640,78 @@ mod arb_roster_tests {
         assert_ne!(s_a.key(), s_b.key());
         assert_ne!(s_a.pos_key(), s_b.pos_key());
         assert!(!s_a.same_position(&s_b));
+    }
+
+    #[test]
+    fn reach_ball_and_attack_ring_exact_parity() {
+        for a in 0..NUM_CELLS as u8 {
+            for r in 0u8..=6 {
+                let ref_ball = reachable(bit(a), r, FULL);
+                assert_eq!(REACH_BALL[a as usize][r as usize], ref_ball);
+                assert_eq!(flying_reach_ball(a, r), ref_ball);
+                assert_eq!(attack_ring(a, r), ref_ball & !bit(a));
+                for b in 0..NUM_CELLS as u8 {
+                    assert_eq!(
+                        has(REACH_BALL[a as usize][r as usize], b),
+                        dist(a, b) <= u32::from(r)
+                    );
+                }
+            }
+        }
+        // Verify move_target_bb, move_reach_raw, move_target_bb_in, attack_targets, and attack_moves_filtered
+        // match reference flood-fill & dist() scan on flying, speed-1, speed-3, and range-1..=3 units.
+        let r3_fly = UnitDef::new(5, 2, 3, 2, 3, 3, false, true, false, false);
+        let r2_walk1 = UnitDef::new(4, 1, 2, 2, 1, 2, false, false, false, false);
+        let r1_walk3 = UnitDef::new(4, 1, 2, 2, 3, 1, false, false, false, false);
+        let roster = UnitTable::from_slice(&[r3_fly, r2_walk1, r1_walk3]);
+        let mask = roster.all_buyable_mask();
+        let mut s = MinionsState::with_bid(0).with_roster(roster, [mask, mask]);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.water = bit(idx(2, 2)) | bit(idx(3, 2)) | bit(idx(2, 3));
+        let f0 = idx(1, 2);
+        let f1 = idx(2, 1);
+        let f2 = idx(3, 3);
+        let e0 = idx(4, 2);
+        let e1 = idx(3, 1);
+        let e2 = idx(1, 4);
+        s.cells[f0 as usize] = encode_cell(0, Unit::slot(0));
+        s.cells[f1 as usize] = encode_cell(0, Unit::slot(1));
+        s.cells[f2 as usize] = encode_cell(0, Unit::slot(2));
+        s.cells[e0 as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[e1 as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[e2 as usize] = encode_cell(1, Unit::NECROMANCER);
+        let enemies = s.side_bb(1);
+        let empty = s.empty_bb();
+        for &p in &[f0, f1, f2] {
+            let (_, u) = s.piece_at(p).unwrap();
+            let st = s.stats(u);
+            let pass = if st.flying { FULL } else { !(enemies | s.water) };
+            let ref_raw = reachable(bit(p), st.speed, pass);
+            assert_eq!(s.move_reach_raw(p), ref_raw);
+            assert_eq!(s.move_target_bb(p), ref_raw & empty);
+            assert_eq!(s.move_target_bb_in(p, enemies, empty), ref_raw & empty);
+            let ref_atk: Vec<u8> = (0..NUM_CELLS as u8)
+                .filter(|&c| {
+                    s.piece_at(c).is_some_and(|(sd, _)| sd == 1)
+                        && dist(p, c) <= u32::from(st.range)
+                })
+                .collect();
+            assert_eq!(s.attack_targets(p), ref_atk);
+        }
+        let mut filt = Vec::new();
+        s.attack_moves_filtered(|_, _| true, |_| true, &mut filt);
+        let all_legal = Minions::legal_moves(&s);
+        let mut ref_atks: Vec<MinionsMove> = all_legal
+            .into_iter()
+            .filter(|m| matches!(m, MinionsMove::Attack { .. }))
+            .collect();
+        let mut got_atks: Vec<MinionsMove> = filt
+            .into_iter()
+            .filter(|m| matches!(m, MinionsMove::Attack { .. }))
+            .collect();
+        ref_atks.sort_by_key(|m| format!("{m:?}"));
+        got_atks.sort_by_key(|m| format!("{m:?}"));
+        assert_eq!(got_atks, ref_atks);
     }
 }
