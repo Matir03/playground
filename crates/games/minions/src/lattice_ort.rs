@@ -398,7 +398,60 @@ struct T0Folded {
 struct T0Out {
     ctx: [f32; T0_CTX_DIM],
     slot: [[f32; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
+    /// Flattened `roster_tbl_of(roster)` (`[MAX_ROSTER_SLOTS * D_UNIT]`), computed once per roster.
+    rtbl_flat: [f32; MAX_ROSTER_SLOTS * D_UNIT],
     folded: Option<T0Folded>,
+}
+
+/// Monotonic per-`T0Cache` ID so worker-local [`T0_TLS_CACHE`] entries are ABA-proof
+/// across distinct evaluators (e.g. gate matches or tests).
+static T0_CACHE_NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+const T0_TLS_CAP: usize = 16;
+
+struct T0TlsCache {
+    entries: Vec<(u64, T0Key, Arc<T0Out>)>,
+    next_evict: usize,
+}
+
+impl T0TlsCache {
+    #[inline]
+    fn get(&self, cache_id: u64, key: &T0Key) -> Option<Arc<T0Out>> {
+        for (id, k, v) in &self.entries {
+            if *id == cache_id && k == key {
+                return Some(Arc::clone(v));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, cache_id: u64, key: T0Key, val: Arc<T0Out>) {
+        for (id, k, v) in &mut self.entries {
+            if *id == cache_id && *k == key {
+                *v = val;
+                return;
+            }
+        }
+        if self.entries.len() < T0_TLS_CAP {
+            self.entries.push((cache_id, key, val));
+        } else {
+            let idx = self.next_evict;
+            self.entries[idx] = (cache_id, key, val);
+            self.next_evict = (idx + 1) % T0_TLS_CAP;
+        }
+    }
+}
+
+thread_local! {
+    /// Per-worker lock-free front-cache in front of [`T0Cache::inner`] (each worker
+    /// plays ~6 games, giving >99% hit rate with zero Mutex traffic).
+    static T0_TLS_CACHE: RefCell<T0TlsCache> = const {
+        RefCell::new(T0TlsCache {
+            entries: Vec::new(),
+            next_evict: 0,
+        })
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -439,6 +492,7 @@ struct T0CacheInner {
 /// evaluators never spin up OpenMP thread pools. On cache miss, evaluates both
 /// perspectives (`B = 2`) in a single CPU ORT call and caches both.
 struct T0Cache {
+    id: u64,
     session: Mutex<Session>,
     inner: Mutex<T0CacheInner>,
     cap: usize,
@@ -490,6 +544,7 @@ impl T0Cache {
             (false, c_hs)
         };
         Ok(T0Cache {
+            id: T0_CACHE_NEXT_ID.fetch_add(1, Relaxed),
             session: Mutex::new(session),
             inner: Mutex::new(T0CacheInner {
                 map: HashMap::with_capacity_and_hasher(
@@ -523,11 +578,21 @@ impl T0Cache {
             avail_me,
             avail_opp,
         };
+        if let Some(hit) = T0_TLS_CACHE.with(|c| c.borrow().get(self.id, &key0)) {
+            return Ok(hit);
+        }
         {
             let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(hit) = g.map.get(&key0) {
-                return Ok(Arc::clone(hit));
+                let cloned = Arc::clone(hit);
+                T0_TLS_CACHE.with(|c| c.borrow_mut().insert(self.id, key0, Arc::clone(&cloned)));
+                return Ok(cloned);
             }
+        }
+        let rtbl = roster_tbl_of(roster);
+        let mut rtbl_flat = [0.0f32; MAX_ROSTER_SLOTS * D_UNIT];
+        for (s, row) in rtbl.iter().enumerate() {
+            rtbl_flat[s * D_UNIT..(s + 1) * D_UNIT].copy_from_slice(row);
         }
         let rs0 = roster_static_of(roster, avail_me, avail_opp);
         let rs1 = roster_static_of(roster, avail_opp, avail_me);
@@ -637,7 +702,12 @@ impl T0Cache {
                         }
                     },
                 );
-                Arc::new(T0Out { ctx, slot, folded })
+                Arc::new(T0Out {
+                    ctx,
+                    slot,
+                    rtbl_flat,
+                    folded,
+                })
             };
             (build_out(0), build_out(1))
         };
@@ -665,34 +735,119 @@ impl T0Cache {
         if key1 != key0 {
             insert_one(&mut g, self.cap, key1, out1);
         }
+        drop(g);
+        T0_TLS_CACHE.with(|c| c.borrow_mut().insert(self.id, key0, Arc::clone(&out0)));
         Ok(out0)
     }
 }
 
-/// Shared turn-start metadata attached to each `arb24` tier-2 row (`Arc`-shared across siblings).
-struct ArbTurnMeta {
+const _: () = assert!(CELLS <= 128);
+const _: () = assert!(NET_SLOTS_ARB <= 128);
+const _: () = assert!(MAX_ROSTER_SLOTS <= 32);
+
+/// Worker-precomputed compact `V3b` UltraSparse kid descriptor (4 bytes/kid):
+/// `cell:7 | slot:7 | dst:7 | sp_off:5 | is_mv:1 | is_sp:1`.
+/// Eliminates `/ 67`, `% 67`, and `MOVE_DEST` lookups on the single-threaded runner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+#[repr(transparent)]
+struct PackedKid(u32);
+
+impl PackedKid {
+    #[inline]
+    fn pack(cell: usize, slot: usize) -> Self {
+        debug_assert!(cell < CELLS);
+        debug_assert!(slot < NET_SLOTS_ARB);
+        let (dst, is_mv) = if (MOVE_OFF..MOVE_OFF + MOVE_SLOTS).contains(&slot) {
+            let d = MOVE_DEST[cell][slot - MOVE_OFF];
+            if d != NO_CELL {
+                (usize::from(d), 1u32)
+            } else {
+                (cell, 0u32)
+            }
+        } else if slot == EXILE_SLOT_ARB {
+            (cell, 1u32)
+        } else {
+            (cell, 0u32)
+        };
+        let (sp_off, is_sp) = if (ARB_SPAWN_SLOT_START..ARB_SPAWN_SLOT_END).contains(&slot) {
+            (slot - ARB_SPAWN_SLOT_START, 1u32)
+        } else {
+            (0usize, 0u32)
+        };
+        PackedKid(
+            (cell as u32)
+                | ((slot as u32) << 7)
+                | ((dst as u32) << 14)
+                | ((sp_off as u32) << 21)
+                | (is_mv << 26)
+                | (is_sp << 27),
+        )
+    }
+
+    #[inline]
+    fn from_flat(cs: i32) -> Self {
+        let cs = cs as usize;
+        Self::pack(cs / NET_SLOTS_ARB, cs % NET_SLOTS_ARB)
+    }
+
+    /// Branchlessly unpack into the 6 `V3b` UltraSparse inputs
+    /// `(k_slot, k_src, k_dst, k_mv_scale, k_sp_idx, k_sp_mask)` for `local_r`.
+    #[inline]
+    fn unpack(self, local_r: usize) -> (i32, i32, i32, f32, i32, f32) {
+        let v = self.0;
+        let row_cell = (local_r * CELLS) as i32;
+        let row_sp = (local_r * MAX_ROSTER_SLOTS) as i32;
+        let cell = (v & 0x7F) as i32;
+        let slot = ((v >> 7) & 0x7F) as i32;
+        let dst = ((v >> 14) & 0x7F) as i32;
+        let sp_off = ((v >> 21) & 0x1F) as i32;
+        let mv_mask = 0u32.wrapping_sub((v >> 26) & 1);
+        let sp_mask = 0u32.wrapping_sub((v >> 27) & 1);
+        let k_mv_scale = f32::from_bits(mv_mask & ARB_MV_SCALE.to_bits());
+        let k_sp_mask = f32::from_bits(sp_mask & 1.0f32.to_bits());
+        (
+            slot,
+            row_cell + cell,
+            row_cell + dst,
+            k_mv_scale,
+            row_sp + sp_off,
+            k_sp_mask,
+        )
+    }
+}
+
+/// Legacy v1 (`arb_folded = false`) unfolded turn-start board/terrain arrays.
+struct ArbTurnUnfolded {
     rboard: [i32; CELLS],
     rterr: [i32; CELLS],
-    rtbl: [[f32; D_UNIT]; MAX_ROSTER_SLOTS],
+}
+
+/// Shared turn-start metadata attached to each `arb24` tier-2 row (`Arc`-shared across siblings).
+/// In `V3b` (`arb_folded = true`), `unfolded` is `None` (32B instead of ~2.1 KB).
+struct ArbTurnMeta {
+    unfolded: Option<Box<ArbTurnUnfolded>>,
     t0: Arc<T0Out>,
     roster_hash64: u64,
     avail: [u32; 2],
 }
 
 /// Arbitrary-roster (`arb24`) compact inputs carried alongside [`Batch`].
+/// Stores `u8` arrays (`4x` smaller than `i32`/`f32`) and `Arc<T0Out>` for T1 rows,
+/// widening straight into 256B-aligned `pin_in` on the runner.
 #[derive(Default)]
 struct ArbBatch {
     /// Tier-1 inputs (`n1` rows: `[0..n1_trunks)` then `[n1_trunks..n1)`).
-    rboard: Vec<i32>,
-    rterr: Vec<i32>,
-    rreinf: Vec<f32>,
-    rtbl: Vec<f32>,
-    rt0_ctx: Vec<f32>,
+    rboard: Vec<u8>,
+    rterr: Vec<u8>,
+    rreinf: Vec<u8>,
+    t1_t0: Vec<Arc<T0Out>>,
     /// Tier-2 inputs (`n2` rows).
     turn_meta: Vec<Arc<ArbTurnMeta>>,
-    nfinal: Vec<i32>,
-    nflags: Vec<i32>,
-    nreinf: Vec<f32>,
+    nfinal: Vec<u8>,
+    nflags: Vec<u8>,
+    nreinf: Vec<u8>,
+    /// Worker-packed `V3b` UltraSparse kids (populated when `arb_folded = true`).
+    packed_kids: Vec<PackedKid>,
 }
 
 impl ArbBatch {
@@ -700,55 +855,46 @@ impl ArbBatch {
         self.rboard.clear();
         self.rterr.clear();
         self.rreinf.clear();
-        self.rtbl.clear();
-        self.rt0_ctx.clear();
+        self.t1_t0.clear();
         self.turn_meta.clear();
         self.nfinal.clear();
         self.nflags.clear();
         self.nreinf.clear();
+        self.packed_kids.clear();
     }
 
-    fn reserve_totals(&mut self, tot_n1: usize, tot_n2: usize) {
-        let reserve_to = |v: &mut Vec<i32>, need: usize| {
+    fn reserve_totals(&mut self, tot_n1: usize, tot_n2: usize, tot_packed_kids: usize) {
+        let reserve_u8 = |v: &mut Vec<u8>, need: usize| {
             if v.capacity() < need {
                 v.reserve(need - v.len());
             }
         };
-        let reserve_to_f = |v: &mut Vec<f32>, need: usize| {
-            if v.capacity() < need {
-                v.reserve(need - v.len());
-            }
-        };
-        reserve_to(&mut self.rboard, tot_n1 * CELLS);
-        reserve_to(&mut self.rterr, tot_n1 * CELLS);
-        reserve_to_f(&mut self.rreinf, tot_n1 * MAX_ROSTER_SLOTS * 2);
-        reserve_to_f(&mut self.rtbl, tot_n1 * MAX_ROSTER_SLOTS * D_UNIT);
-        reserve_to_f(&mut self.rt0_ctx, tot_n1 * T0_CTX_DIM);
+        reserve_u8(&mut self.rboard, tot_n1 * CELLS);
+        reserve_u8(&mut self.rterr, tot_n1 * CELLS);
+        reserve_u8(&mut self.rreinf, tot_n1 * MAX_ROSTER_SLOTS * 2);
+        if self.t1_t0.capacity() < tot_n1 {
+            self.t1_t0.reserve(tot_n1 - self.t1_t0.len());
+        }
         if self.turn_meta.capacity() < tot_n2 {
             self.turn_meta.reserve(tot_n2 - self.turn_meta.len());
         }
-        reserve_to(&mut self.nfinal, tot_n2 * CELLS);
-        reserve_to(&mut self.nflags, tot_n2 * CELLS);
-        reserve_to_f(&mut self.nreinf, tot_n2 * MAX_ROSTER_SLOTS * 2);
+        reserve_u8(&mut self.nfinal, tot_n2 * CELLS);
+        reserve_u8(&mut self.nflags, tot_n2 * CELLS);
+        reserve_u8(&mut self.nreinf, tot_n2 * MAX_ROSTER_SLOTS * 2);
+        if self.packed_kids.capacity() < tot_packed_kids {
+            self.packed_kids
+                .reserve(tot_packed_kids - self.packed_kids.len());
+        }
     }
 
-    fn push_t1_row(
-        &mut self,
-        turn: &ArbTurnInputs,
-        rtbl: &[[f32; D_UNIT]; MAX_ROSTER_SLOTS],
-        t0: &T0Out,
-        rscal: &mut Vec<f32>,
-    ) {
-        self.rboard.extend(turn.rboard.iter().map(|&x| i32::from(x)));
-        self.rterr.extend(turn.rterr.iter().map(|&x| i32::from(x)));
+    fn push_t1_row(&mut self, turn: &ArbTurnInputs, t0: Arc<T0Out>, rscal: &mut Vec<f32>) {
+        self.rboard.extend_from_slice(&turn.rboard);
+        self.rterr.extend_from_slice(&turn.rterr);
         for pair in &turn.rreinf {
-            self.rreinf.push(f32::from(pair[0]));
-            self.rreinf.push(f32::from(pair[1]));
+            self.rreinf.push(pair[0]);
+            self.rreinf.push(pair[1]);
         }
-        for row in rtbl {
-            self.rtbl.extend_from_slice(row);
-        }
-        self.rt0_ctx.extend_from_slice(&t0.ctx);
+        self.t1_t0.push(t0);
         rscal.extend_from_slice(&turn.rscal);
     }
 
@@ -759,11 +905,11 @@ impl ArbBatch {
         nscal: &mut Vec<f32>,
     ) {
         self.turn_meta.push(meta);
-        self.nfinal.extend(node.nfinal.iter().map(|&x| i32::from(x)));
-        self.nflags.extend(node.nflags.iter().map(|&x| i32::from(x)));
+        self.nfinal.extend_from_slice(&node.nfinal);
+        self.nflags.extend_from_slice(&node.nflags);
         for pair in &node.nreinf {
-            self.nreinf.push(f32::from(pair[0]));
-            self.nreinf.push(f32::from(pair[1]));
+            self.nreinf.push(pair[0]);
+            self.nreinf.push(pair[1]);
         }
         nscal.extend_from_slice(&node.nscal);
     }
@@ -826,6 +972,14 @@ impl Batch {
     #[inline]
     fn rows(&self) -> usize {
         self.n1 + self.kids_len.len()
+    }
+
+    #[inline]
+    fn total_kids(&self) -> usize {
+        match &self.arb {
+            Some(a) if !a.packed_kids.is_empty() => a.packed_kids.len(),
+            _ => self.kids_flat.len(),
+        }
     }
 
     fn clear(&mut self) {
@@ -897,7 +1051,9 @@ fn recycle_bundle(mut b: Batch, mut o: Outs) {
     if b.ridx.capacity() > 512 * MAX_ACTIVE
         || b.nidx.capacity() > 512 * MAX_ACTIVE
         || b.arb.as_ref().is_some_and(|a| {
-            a.rboard.capacity() > 512 * CELLS || a.nfinal.capacity() > 512 * CELLS
+            a.rboard.capacity() > 512 * CELLS
+                || a.nfinal.capacity() > 512 * CELLS
+                || a.packed_kids.capacity() > 65_536
         })
         || b.kids_flat.capacity() > 65_536
         || o.logit.capacity() > 65_536
@@ -918,6 +1074,78 @@ fn recycle_bundle(mut b: Batch, mut o: Outs) {
     });
 }
 
+/// Runner-owned output buffer shared across all jobs in a merged batch via `Arc`
+/// (`split_outputs` hands out slice descriptors with zero float `memcpy`s).
+#[derive(Default)]
+struct SharedBatchOut {
+    v1: Vec<f32>,
+    logit: Vec<f32>,
+    value: Vec<f32>,
+    kids_len: Vec<u32>,
+    v2: Vec<f32>,
+    energy: Vec<f32>,
+}
+
+impl SharedBatchOut {
+    fn clear(&mut self) {
+        self.v1.clear();
+        self.logit.clear();
+        self.value.clear();
+        self.kids_len.clear();
+        self.v2.clear();
+        self.energy.clear();
+    }
+}
+
+type SharedOutPool = Arc<Mutex<Vec<SharedBatchOut>>>;
+
+/// RAII lease that returns its [`SharedBatchOut`] to the runner's pool once the
+/// last worker drops its [`Arc`].
+struct SharedOutLease {
+    buf: Option<SharedBatchOut>,
+    pool: SharedOutPool,
+}
+
+impl SharedOutLease {
+    #[inline]
+    fn get(&self) -> &SharedBatchOut {
+        self.buf.as_ref().expect("SharedOutLease live")
+    }
+}
+
+impl Drop for SharedOutLease {
+    fn drop(&mut self) {
+        if let Some(mut buf) = self.buf.take() {
+            buf.clear();
+            if buf.logit.capacity() <= 131_072
+                && buf.value.capacity() <= 131_072
+                && buf.v1.capacity() <= 4096
+                && buf.v2.capacity() <= 4096
+                && buf.energy.capacity() <= 4096
+                && buf.kids_len.capacity() <= 4096
+            {
+                let mut g = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+                if g.len() < 8 {
+                    g.push(buf);
+                }
+            }
+        }
+    }
+}
+
+/// Slice window into a runner-produced [`SharedBatchOut`] for one job.
+struct SharedOutSlice {
+    shared: Arc<SharedOutLease>,
+    o1_tr: usize,
+    m1_tr: usize,
+    o1_vo: usize,
+    m1_vo: usize,
+    o2: usize,
+    m2: usize,
+    ok: usize,
+    mk: usize,
+}
+
 /// Per tier-1 row (value, trunk image); per tier-2 row (flattened logits/values,
 /// per-row kid counts, node value, energy), plus an optional empty `Batch`
 /// returned to its originating worker thread for buffer reuse.
@@ -931,6 +1159,8 @@ struct Outs {
     v2: Vec<f32>,
     /// Per tier-2 row (NaN when the net has no energy output).
     energy: Vec<f32>,
+    /// Zero-copy slice into the runner's pooled [`SharedBatchOut`] when populated by `split_outputs`.
+    shared: Option<SharedOutSlice>,
     recycle: Option<Batch>,
 }
 
@@ -943,7 +1173,72 @@ impl Outs {
         self.kids_len.clear();
         self.v2.clear();
         self.energy.clear();
+        self.shared = None;
         self.recycle = None;
+    }
+
+    #[inline]
+    fn v1_slices(&self, n1_tr: usize) -> (&[f32], &[f32]) {
+        match &self.shared {
+            Some(sh) => {
+                let b = sh.shared.get();
+                (
+                    &b.v1[sh.o1_tr..sh.o1_tr + sh.m1_tr],
+                    &b.v1[sh.o1_vo..sh.o1_vo + sh.m1_vo],
+                )
+            }
+            None => {
+                let split = n1_tr.min(self.v1.len());
+                (&self.v1[..split], &self.v1[split..])
+            }
+        }
+    }
+
+    #[inline]
+    fn logit_slice(&self) -> &[f32] {
+        match &self.shared {
+            Some(sh) => &sh.shared.get().logit[sh.ok..sh.ok + sh.mk],
+            None => &self.logit,
+        }
+    }
+
+    #[inline]
+    fn value_slice(&self) -> &[f32] {
+        match &self.shared {
+            Some(sh) => &sh.shared.get().value[sh.ok..sh.ok + sh.mk],
+            None => &self.value,
+        }
+    }
+
+    #[inline]
+    fn kids_len_slice(&self) -> &[u32] {
+        match &self.shared {
+            Some(sh) => &sh.shared.get().kids_len[sh.o2..sh.o2 + sh.m2],
+            None => &self.kids_len,
+        }
+    }
+
+    #[inline]
+    fn v2_slice(&self) -> &[f32] {
+        match &self.shared {
+            Some(sh) => &sh.shared.get().v2[sh.o2..sh.o2 + sh.m2],
+            None => &self.v2,
+        }
+    }
+
+    #[inline]
+    fn energy_slice(&self) -> &[f32] {
+        match &self.shared {
+            Some(sh) => {
+                let b = sh.shared.get();
+                if sh.o2 + sh.m2 <= b.energy.len() {
+                    &b.energy[sh.o2..sh.o2 + sh.m2]
+                } else {
+                    &[]
+                }
+            }
+            None => &self.energy,
+        }
     }
 }
 
@@ -1389,6 +1684,14 @@ struct RunScratch {
     out_value: Vec<f32>,
     out_v2: Vec<f32>,
     out_energy: Vec<f32>,
+    /// Pool of reusable [`SharedBatchOut`]s recycled from workers after unpack.
+    out_pool: SharedOutPool,
+    /// Fallback widening buffers for non-pinned `h2d` / plain ORT sessions (untouched on `pin_in`).
+    widen_i32_a: Vec<i32>,
+    widen_i32_b: Vec<i32>,
+    widen_f32_a: Vec<f32>,
+    widen_f32_b: Vec<f32>,
+    widen_f32_c: Vec<f32>,
     /// Reusable tier-1 host staging buffer for `Graphs::tier1` (`d2h`).
     t1_h: Vec<f16>,
 }
@@ -1423,8 +1726,50 @@ impl Default for RunScratch {
             out_value: Vec::new(),
             out_v2: Vec::new(),
             out_energy: Vec::new(),
+            out_pool: Arc::new(Mutex::new(Vec::with_capacity(8))),
+            widen_i32_a: Vec::new(),
+            widen_i32_b: Vec::new(),
+            widen_f32_a: Vec::new(),
+            widen_f32_b: Vec::new(),
+            widen_f32_c: Vec::new(),
             t1_h: Vec::new(),
         }
+    }
+}
+
+#[inline]
+fn widen_u8_to_i32(src: &[u8], dst: &mut Vec<i32>) {
+    dst.clear();
+    if dst.capacity() < src.len() {
+        dst.reserve(src.len() - dst.len());
+    }
+    dst.extend(src.iter().map(|&x| i32::from(x)));
+}
+
+#[inline]
+fn widen_u8_to_f32(src: &[u8], dst: &mut Vec<f32>) {
+    dst.clear();
+    if dst.capacity() < src.len() {
+        dst.reserve(src.len() - dst.len());
+    }
+    dst.extend(src.iter().map(|&x| f32::from(x)));
+}
+
+#[inline]
+fn flatten_t1_t0(t0s: &[Arc<T0Out>], rtbl_dst: &mut Vec<f32>, ctx_dst: &mut Vec<f32>) {
+    let need_tbl = t0s.len() * MAX_ROSTER_SLOTS * D_UNIT;
+    let need_ctx = t0s.len() * T0_CTX_DIM;
+    rtbl_dst.clear();
+    if rtbl_dst.capacity() < need_tbl {
+        rtbl_dst.reserve(need_tbl - rtbl_dst.len());
+    }
+    ctx_dst.clear();
+    if ctx_dst.capacity() < need_ctx {
+        ctx_dst.reserve(need_ctx - ctx_dst.len());
+    }
+    for t0 in t0s {
+        rtbl_dst.extend_from_slice(&t0.rtbl_flat);
+        ctx_dst.extend_from_slice(&t0.ctx);
     }
 }
 
@@ -1831,6 +2176,7 @@ fn materialize_t2_h(b: &Batch, c: usize, gather: bool, scratch: &mut RunScratch)
 
 /// Pack one `arb24` kid `(row, cell, slot)` into the 6 `V3b` UltraSparse
 /// inputs `(k_slot, k_src, k_dst, k_mv_scale, k_sp_idx, k_sp_mask)`.
+#[cfg(test)]
 #[inline]
 fn pack_arb_folded_kid(row: usize, cell: usize, slot: usize) -> (i32, i32, i32, f32, i32, f32) {
     debug_assert!(cell < CELLS);
@@ -1891,8 +2237,144 @@ fn pad_folded_kids_tail(scratch: &mut RunScratch, out_len: usize) {
     }
 }
 
-/// Pack `V3b` UltraSparse kid tensors for rows `[r0..r1)` starting at kid offset `k0`
-/// in `b.kids_flat`, padding dummy kids with zeros up to `pad_to.max(real_kids.max(1))`.
+/// Source slice of `V3b` UltraSparse kids for either direct-to-`pin_in` packing or
+/// scratch fallback packing. Prefers worker-packed [`PackedKid`] when present and
+/// falls back seamlessly to `kids_flat` for synthetic/legacy callers.
+#[derive(Clone, Copy)]
+enum FoldedKidsSrc<'a> {
+    Rows {
+        kids_len: &'a [u32],
+        packed: &'a [PackedKid],
+        flat: &'a [i32],
+        k0: usize,
+    },
+    SingleRow {
+        packed: &'a [PackedKid],
+        flat: &'a [i32],
+    },
+}
+
+impl<'a> FoldedKidsSrc<'a> {
+    #[inline]
+    fn from_batch_rows(b: &'a Batch, r0: usize, r1: usize, k0: usize) -> Self {
+        let packed = b
+            .arb
+            .as_ref()
+            .map_or(&[][..], |a| a.packed_kids.as_slice());
+        FoldedKidsSrc::Rows {
+            kids_len: &b.kids_len[r0..r1],
+            packed,
+            flat: &b.kids_flat,
+            k0,
+        }
+    }
+
+    #[inline]
+    fn from_batch_single_row(b: &'a Batch, off: usize, end: usize) -> Self {
+        match b.arb.as_ref() {
+            Some(a) if !a.packed_kids.is_empty() => FoldedKidsSrc::SingleRow {
+                packed: &a.packed_kids[off..end],
+                flat: &[],
+            },
+            _ => FoldedKidsSrc::SingleRow {
+                packed: &[],
+                flat: &b.kids_flat[off..end],
+            },
+        }
+    }
+
+    #[inline]
+    fn total_kids(&self) -> usize {
+        match self {
+            FoldedKidsSrc::Rows { kids_len, .. } => kids_len.iter().map(|&l| l as usize).sum(),
+            FoldedKidsSrc::SingleRow { packed, flat } => {
+                if !packed.is_empty() {
+                    packed.len()
+                } else {
+                    flat.len()
+                }
+            }
+        }
+    }
+}
+
+fn prepare_t2_folded_kids_from_src(
+    src: FoldedKidsSrc<'_>,
+    pad_to: usize,
+    scratch: &mut RunScratch,
+) -> usize {
+    let total_kids = src.total_kids();
+    let out_len = total_kids.max(1).max(pad_to);
+    clear_and_reserve_folded_kids(scratch, out_len);
+    match src {
+        FoldedKidsSrc::Rows {
+            kids_len,
+            packed,
+            flat,
+            k0,
+        } => {
+            let mut src_off = k0;
+            if !packed.is_empty() {
+                for (local_r, &len_u32) in kids_len.iter().enumerate() {
+                    let len = len_u32 as usize;
+                    for &pk in &packed[src_off..src_off + len] {
+                        let (ks, ksrc, kdst, kmv, kspi, kspm) = pk.unpack(local_r);
+                        scratch.k_slot.push(ks);
+                        scratch.k_src.push(ksrc);
+                        scratch.k_dst.push(kdst);
+                        scratch.k_mv_scale.push(kmv);
+                        scratch.k_sp_idx.push(kspi);
+                        scratch.k_sp_mask.push(kspm);
+                    }
+                    src_off += len;
+                }
+            } else {
+                for (local_r, &len_u32) in kids_len.iter().enumerate() {
+                    let len = len_u32 as usize;
+                    for &cs_i32 in &flat[src_off..src_off + len] {
+                        let (ks, ksrc, kdst, kmv, kspi, kspm) =
+                            PackedKid::from_flat(cs_i32).unpack(local_r);
+                        scratch.k_slot.push(ks);
+                        scratch.k_src.push(ksrc);
+                        scratch.k_dst.push(kdst);
+                        scratch.k_mv_scale.push(kmv);
+                        scratch.k_sp_idx.push(kspi);
+                        scratch.k_sp_mask.push(kspm);
+                    }
+                    src_off += len;
+                }
+            }
+        }
+        FoldedKidsSrc::SingleRow { packed, flat } => {
+            if !packed.is_empty() {
+                for &pk in packed {
+                    let (ks, ksrc, kdst, kmv, kspi, kspm) = pk.unpack(0);
+                    scratch.k_slot.push(ks);
+                    scratch.k_src.push(ksrc);
+                    scratch.k_dst.push(kdst);
+                    scratch.k_mv_scale.push(kmv);
+                    scratch.k_sp_idx.push(kspi);
+                    scratch.k_sp_mask.push(kspm);
+                }
+            } else {
+                for &cs_i32 in flat {
+                    let (ks, ksrc, kdst, kmv, kspi, kspm) = PackedKid::from_flat(cs_i32).unpack(0);
+                    scratch.k_slot.push(ks);
+                    scratch.k_src.push(ksrc);
+                    scratch.k_dst.push(kdst);
+                    scratch.k_mv_scale.push(kmv);
+                    scratch.k_sp_idx.push(kspi);
+                    scratch.k_sp_mask.push(kspm);
+                }
+            }
+        }
+    }
+    pad_folded_kids_tail(scratch, out_len);
+    out_len
+}
+
+/// Pack `V3b` UltraSparse kid tensors for rows `[r0..r1)` starting at kid offset `k0`,
+/// padding dummy kids with zeros up to `pad_to.max(real_kids.max(1))`.
 /// Returns `(out_len, k1)`.
 fn prepare_t2_folded_kids(
     b: &Batch,
@@ -1902,71 +2384,43 @@ fn prepare_t2_folded_kids(
     pad_to: usize,
     scratch: &mut RunScratch,
 ) -> (usize, usize) {
-    let total_kids: usize = b.kids_len[r0..r1].iter().map(|&l| l as usize).sum();
-    let k1 = k0 + total_kids;
-    let out_len = total_kids.max(1).max(pad_to);
-    clear_and_reserve_folded_kids(scratch, out_len);
-    let mut src_off = k0;
-    for (local_r, &len_u32) in b.kids_len[r0..r1].iter().enumerate() {
-        let len = len_u32 as usize;
-        for &cs_i32 in &b.kids_flat[src_off..src_off + len] {
-            let cs = cs_i32 as usize;
-            let cell = cs / NET_SLOTS_ARB;
-            let slot = cs % NET_SLOTS_ARB;
-            let (ks, ksrc, kdst, kmv, kspi, kspm) = pack_arb_folded_kid(local_r, cell, slot);
-            scratch.k_slot.push(ks);
-            scratch.k_src.push(ksrc);
-            scratch.k_dst.push(kdst);
-            scratch.k_mv_scale.push(kmv);
-            scratch.k_sp_idx.push(kspi);
-            scratch.k_sp_mask.push(kspm);
-        }
-        src_off += len;
-    }
-    pad_folded_kids_tail(scratch, out_len);
-    (out_len, k1)
+    let src = FoldedKidsSrc::from_batch_rows(b, r0, r1, k0);
+    let total_kids = src.total_kids();
+    let out_len = prepare_t2_folded_kids_from_src(src, pad_to, scratch);
+    (out_len, k0 + total_kids)
 }
 
 /// Pack `V3b` UltraSparse kid tensors for a single-row (`row = 0`) kid slice,
 /// padding dummy kids with zeros up to `pad_to.max(kids_slice.len().max(1))`.
+#[cfg(test)]
 fn prepare_t2_folded_kids_slice(
     kids_slice: &[i32],
     pad_to: usize,
     scratch: &mut RunScratch,
 ) -> usize {
-    let out_len = kids_slice.len().max(1).max(pad_to);
-    clear_and_reserve_folded_kids(scratch, out_len);
-    for &cs_i32 in kids_slice {
-        let cs = cs_i32 as usize;
-        let cell = cs / NET_SLOTS_ARB;
-        let slot = cs % NET_SLOTS_ARB;
-        let (ks, ksrc, kdst, kmv, kspi, kspm) = pack_arb_folded_kid(0, cell, slot);
-        scratch.k_slot.push(ks);
-        scratch.k_src.push(ksrc);
-        scratch.k_dst.push(kdst);
-        scratch.k_mv_scale.push(kmv);
-        scratch.k_sp_idx.push(kspi);
-        scratch.k_sp_mask.push(kspm);
-    }
-    pad_folded_kids_tail(scratch, out_len);
-    out_len
+    prepare_t2_folded_kids_from_src(
+        FoldedKidsSrc::SingleRow {
+            packed: &[],
+            flat: kids_slice,
+        },
+        pad_to,
+        scratch,
+    )
 }
 
-/// Build `scratch.hidx`, `scratch.uniq_pos`, and either legacy `scratch.kid` or
-/// `V3b` sparse kid tensors for an `arb24` range `[r0..r1)`, returning `(nh, t, k1)`.
-fn prepare_t2_range_indices_arb(
+/// Build only `scratch.hidx` and `scratch.uniq_pos` for an `arb24` range `[r0..r1)`
+/// (without populating `scratch.k_*`, since `V3b` graphs pack kids straight into `pin_in`).
+/// Returns `(nh, t, k1)`.
+fn prepare_t2_range_trunks_only(
     b: &Batch,
     r0: usize,
     r1: usize,
     k0: usize,
-    arb_folded: bool,
     scratch: &mut RunScratch,
 ) -> (usize, usize, usize) {
-    if !arb_folded {
-        return prepare_t2_range_indices(b, r0, r1, k0, true, scratch);
-    }
     let n2 = r1 - r0;
-    let (t, k1) = prepare_t2_folded_kids(b, r0, r1, k0, 0, scratch);
+    let total_kids: usize = b.kids_len[r0..r1].iter().map(|&l| l as usize).sum();
+    let k1 = k0 + total_kids;
     scratch.hidx.clear();
     if scratch.hidx.capacity() < n2 {
         scratch.hidx.reserve(n2 - scratch.hidx.len());
@@ -1988,7 +2442,25 @@ fn prepare_t2_range_indices_arb(
         });
         scratch.hidx.push(u);
     }
-    (scratch.uniq_pos.len(), t, k1)
+    (scratch.uniq_pos.len(), total_kids.max(1), k1)
+}
+
+/// Build `scratch.hidx`, `scratch.uniq_pos`, and either legacy `scratch.kid` or
+/// `V3b` sparse kid tensors for an `arb24` range `[r0..r1)`, returning `(nh, t, k1)`.
+fn prepare_t2_range_indices_arb(
+    b: &Batch,
+    r0: usize,
+    r1: usize,
+    k0: usize,
+    arb_folded: bool,
+    scratch: &mut RunScratch,
+) -> (usize, usize, usize) {
+    if !arb_folded {
+        return prepare_t2_range_indices(b, r0, r1, k0, true, scratch);
+    }
+    let (nh, _, _) = prepare_t2_range_trunks_only(b, r0, r1, k0, scratch);
+    let (t, k1) = prepare_t2_folded_kids(b, r0, r1, k0, 0, scratch);
+    (nh, t, k1)
 }
 
 /// Materialize gathered unique-turn metadata (`uboard`, `uterr`, `utbl`, `ut0_ctx`,
@@ -2017,11 +2489,13 @@ fn materialize_t2_arb_meta(arb: &ArbBatch, scratch: &mut RunScratch) {
     reserve_f(&mut scratch.arb_ut0_slot, nh * MAX_ROSTER_SLOTS * T0_SLOT_DIM);
     for &pos in &scratch.uniq_pos {
         let m = &arb.turn_meta[pos as usize];
-        scratch.arb_uboard.extend_from_slice(&m.rboard);
-        scratch.arb_uterr.extend_from_slice(&m.rterr);
-        for row in &m.rtbl {
-            scratch.arb_utbl.extend_from_slice(row);
-        }
+        let u = m
+            .unfolded
+            .as_ref()
+            .expect("unfolded ArbTurnMeta required for non-folded arb24");
+        scratch.arb_uboard.extend_from_slice(&u.rboard);
+        scratch.arb_uterr.extend_from_slice(&u.rterr);
+        scratch.arb_utbl.extend_from_slice(&m.t0.rtbl_flat);
         scratch.arb_ut0_ctx.extend_from_slice(&m.t0.ctx);
         for row in &m.t0.slot {
             scratch.arb_ut0_slot.extend_from_slice(row);
@@ -2089,20 +2563,22 @@ fn run_plain_s2_arb_range(
     }
     let n = cn as i64;
     let u = nh as i64;
+    widen_u8_to_i32(&arb.nfinal[r0 * CELLS..r1 * CELLS], &mut scratch.widen_i32_a);
+    widen_u8_to_i32(&arb.nflags[r0 * CELLS..r1 * CELLS], &mut scratch.widen_i32_b);
+    widen_u8_to_f32(
+        &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
+        &mut scratch.widen_f32_a,
+    );
     let hidx = TensorRef::from_array_view(([n], scratch.hidx.as_slice())).map_err(e)?;
-    let nfinal = TensorRef::from_array_view((
-        [n, CELLS as i64],
-        &arb.nfinal[r0 * CELLS..r1 * CELLS],
-    ))
-    .map_err(e)?;
-    let nflags = TensorRef::from_array_view((
-        [n, CELLS as i64],
-        &arb.nflags[r0 * CELLS..r1 * CELLS],
-    ))
-    .map_err(e)?;
+    let nfinal =
+        TensorRef::from_array_view(([n, CELLS as i64], scratch.widen_i32_a.as_slice()))
+            .map_err(e)?;
+    let nflags =
+        TensorRef::from_array_view(([n, CELLS as i64], scratch.widen_i32_b.as_slice()))
+            .map_err(e)?;
     let nreinf = TensorRef::from_array_view((
         [n, MAX_ROSTER_SLOTS as i64, 2i64],
-        &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
+        scratch.widen_f32_a.as_slice(),
     ))
     .map_err(e)?;
     let nscal = TensorRef::from_array_view((
@@ -2260,7 +2736,11 @@ fn run_plain_s2_arb_split_row(
         let end = (off + MAX_TOTAL_KIDS).min(k1);
         let len = end - off;
         let t = if arb_folded {
-            prepare_t2_folded_kids_slice(&b.kids_flat[off..end], 0, scratch)
+            prepare_t2_folded_kids_from_src(
+                FoldedKidsSrc::from_batch_single_row(b, off, end),
+                0,
+                scratch,
+            )
         } else {
             scratch.kid.clear();
             if len == 0 {
@@ -2270,20 +2750,28 @@ fn run_plain_s2_arb_split_row(
             }
             scratch.kid.len()
         };
-        let hidx = TensorRef::from_array_view(([1i64], scratch.hidx.as_slice())).map_err(e)?;
-        let nfinal = TensorRef::from_array_view((
-            [1i64, CELLS as i64],
+        widen_u8_to_i32(
             &arb.nfinal[r * CELLS..(r + 1) * CELLS],
-        ))
-        .map_err(e)?;
-        let nflags = TensorRef::from_array_view((
-            [1i64, CELLS as i64],
+            &mut scratch.widen_i32_a,
+        );
+        widen_u8_to_i32(
             &arb.nflags[r * CELLS..(r + 1) * CELLS],
-        ))
-        .map_err(e)?;
+            &mut scratch.widen_i32_b,
+        );
+        widen_u8_to_f32(
+            &arb.nreinf[r * MAX_ROSTER_SLOTS * 2..(r + 1) * MAX_ROSTER_SLOTS * 2],
+            &mut scratch.widen_f32_a,
+        );
+        let hidx = TensorRef::from_array_view(([1i64], scratch.hidx.as_slice())).map_err(e)?;
+        let nfinal =
+            TensorRef::from_array_view(([1i64, CELLS as i64], scratch.widen_i32_a.as_slice()))
+                .map_err(e)?;
+        let nflags =
+            TensorRef::from_array_view(([1i64, CELLS as i64], scratch.widen_i32_b.as_slice()))
+                .map_err(e)?;
         let nreinf = TensorRef::from_array_view((
             [1i64, MAX_ROSTER_SLOTS as i64, 2i64],
-            &arb.nreinf[r * MAX_ROSTER_SLOTS * 2..(r + 1) * MAX_ROSTER_SLOTS * 2],
+            scratch.widen_f32_a.as_slice(),
         ))
         .map_err(e)?;
         let nscal = TensorRef::from_array_view((
@@ -2450,9 +2938,7 @@ fn run_batch(
                     n1_tr,
                     arb,
                     &b.rscal,
-                    &mut scratch.out_v1,
-                    &mut scratch.out_h,
-                    &mut scratch.t1_h,
+                    scratch,
                 )?,
                 None => 0,
             };
@@ -2468,14 +2954,31 @@ fn run_batch(
                     let take = (b.n1 - off).min(MAX_ROWS);
                     let end = off + take;
                     let n1 = take as i64;
+                    widen_u8_to_i32(
+                        &arb.rboard[off * CELLS..end * CELLS],
+                        &mut scratch.widen_i32_a,
+                    );
+                    widen_u8_to_i32(
+                        &arb.rterr[off * CELLS..end * CELLS],
+                        &mut scratch.widen_i32_b,
+                    );
+                    widen_u8_to_f32(
+                        &arb.rreinf[off * MAX_ROSTER_SLOTS * 2..end * MAX_ROSTER_SLOTS * 2],
+                        &mut scratch.widen_f32_a,
+                    );
+                    flatten_t1_t0(
+                        &arb.t1_t0[off..end],
+                        &mut scratch.widen_f32_b,
+                        &mut scratch.widen_f32_c,
+                    );
                     let rboard = TensorRef::from_array_view((
                         [n1, CELLS as i64],
-                        &arb.rboard[off * CELLS..end * CELLS],
+                        scratch.widen_i32_a.as_slice(),
                     ))
                     .map_err(e)?;
                     let rterr = TensorRef::from_array_view((
                         [n1, CELLS as i64],
-                        &arb.rterr[off * CELLS..end * CELLS],
+                        scratch.widen_i32_b.as_slice(),
                     ))
                     .map_err(e)?;
                     let rscal = TensorRef::from_array_view((
@@ -2485,17 +2988,17 @@ fn run_batch(
                     .map_err(e)?;
                     let rreinf = TensorRef::from_array_view((
                         [n1, MAX_ROSTER_SLOTS as i64, 2i64],
-                        &arb.rreinf[off * MAX_ROSTER_SLOTS * 2..end * MAX_ROSTER_SLOTS * 2],
+                        scratch.widen_f32_a.as_slice(),
                     ))
                     .map_err(e)?;
                     let rtbl = TensorRef::from_array_view((
                         [n1, MAX_ROSTER_SLOTS as i64, D_UNIT as i64],
-                        &arb.rtbl[off * MAX_ROSTER_SLOTS * D_UNIT..end * MAX_ROSTER_SLOTS * D_UNIT],
+                        scratch.widen_f32_b.as_slice(),
                     ))
                     .map_err(e)?;
                     let rt0_ctx = TensorRef::from_array_view((
                         [n1, T0_CTX_DIM as i64],
-                        &arb.rt0_ctx[off * T0_CTX_DIM..end * T0_CTX_DIM],
+                        scratch.widen_f32_c.as_slice(),
                     ))
                     .map_err(e)?;
                     let outs = s1
@@ -2577,20 +3080,26 @@ fn run_batch(
     let n2 = b.n2();
     if n2 > 0 {
         let t_prep = Instant::now();
-        let real_kids = b.kids_flat.len();
+        let real_kids = b.total_kids();
         if let Some(arb) = &b.arb {
             let use_hs_cache = gather && g.as_ref().is_some_and(|gr| gr.has_hs_cache());
             let (t, single_fits, try_chunked) = if use_hs_cache {
-                let (t, _) = if arb_folded {
-                    prepare_t2_folded_kids(b, 0, n2, 0, 0, scratch)
+                let t = if arb_folded {
+                    // O(1): `finish_tier2_arb_folded` unpacks `PackedKid` directly into `pin_in`.
+                    real_kids.max(1)
                 } else {
-                    prepare_t2_kid(b, 0, n2, 0, scratch)
+                    let (t, _) = prepare_t2_kid(b, 0, n2, 0, scratch);
+                    t
                 };
                 let single = g.as_ref().is_some_and(|gr| gr.fits_single_tier2_cached(n2, t));
                 let chunked = !single && g.as_ref().is_some_and(|gr| gr.max_tier2_limits().is_some());
                 (t, single, chunked)
             } else if g.is_some() && gather {
-                let (nh, t, _) = prepare_t2_range_indices_arb(b, 0, n2, 0, arb_folded, scratch);
+                let (nh, t, _) = if arb_folded {
+                    prepare_t2_range_trunks_only(b, 0, n2, 0, scratch)
+                } else {
+                    prepare_t2_range_indices_arb(b, 0, n2, 0, false, scratch)
+                };
                 let single = g.as_ref().is_some_and(|gr| gr.fits_single_tier2(n2, t, nh));
                 let chunked = !single && g.as_ref().is_some_and(|gr| gr.max_tier2_limits().is_some());
                 (t, single, chunked)
@@ -2604,7 +3113,7 @@ fn run_batch(
                 usize::from(
                     g.as_mut()
                         .expect("cached arb graph")
-                        .tier2_cached_arb(b, arb, 0, n2, 0, real_kids, scratch)?,
+                        .tier2_cached_arb(b, arb, 0, n2, 0, real_kids, false, scratch)?,
                 )
             } else if use_hs_cache && try_chunked {
                 g.as_mut()
@@ -2620,7 +3129,7 @@ fn run_batch(
                 usize::from(
                     g.as_mut()
                         .expect("arb graph")
-                        .tier2_arb(b, arb, 0, n2, 0, real_kids, scratch)?,
+                        .tier2_arb(b, arb, 0, n2, 0, real_kids, false, scratch)?,
                 )
             } else if try_chunked {
                 g.as_mut()
@@ -3594,6 +4103,227 @@ unsafe fn pack_slab_i32_tail(
     }
 }
 
+/// Widen `src` (`u8`) to `i32` directly into `base + byte_off` and zero-fill `[src.len()..cap_elems)`.
+///
+/// # Safety
+/// `base` must point to at least `byte_off + cap_elems * size_of::<i32>()` writable
+/// bytes disjoint from `src`, and `base + byte_off` must be aligned for `i32`.
+unsafe fn pack_slab_u8_to_i32_tail(
+    base: *mut u8,
+    byte_off: usize,
+    src: &[u8],
+    cap_elems: usize,
+) {
+    debug_assert!(
+        src.len() <= cap_elems,
+        "slab pack overflow: {} > {cap_elems}",
+        src.len()
+    );
+    let dst = base.add(byte_off) as *mut i32;
+    debug_assert_eq!((dst as usize) % align_of::<i32>(), 0);
+    if !src.is_empty() {
+        let out = from_raw_parts_mut(dst, src.len());
+        for (d, &s) in out.iter_mut().zip(src.iter()) {
+            *d = i32::from(s);
+        }
+    }
+    let tail = cap_elems - src.len();
+    if tail > 0 {
+        write_bytes(dst.add(src.len()) as *mut u8, 0, tail * size_of::<i32>());
+    }
+}
+
+/// Widen `src` (`u8`) to `f32` directly into `base + byte_off` and zero-fill `[src.len()..cap_elems)`.
+///
+/// # Safety
+/// `base` must point to at least `byte_off + cap_elems * size_of::<f32>()` writable
+/// bytes disjoint from `src`, and `base + byte_off` must be aligned for `f32`.
+unsafe fn pack_slab_u8_to_f32_tail(
+    base: *mut u8,
+    byte_off: usize,
+    src: &[u8],
+    cap_elems: usize,
+) {
+    debug_assert!(
+        src.len() <= cap_elems,
+        "slab pack overflow: {} > {cap_elems}",
+        src.len()
+    );
+    let dst = base.add(byte_off) as *mut f32;
+    debug_assert_eq!((dst as usize) % align_of::<f32>(), 0);
+    if !src.is_empty() {
+        let out = from_raw_parts_mut(dst, src.len());
+        for (d, &s) in out.iter_mut().zip(src.iter()) {
+            *d = f32::from(s);
+        }
+    }
+    let tail = cap_elems - src.len();
+    if tail > 0 {
+        write_bytes(dst.add(src.len()) as *mut u8, 0, tail * size_of::<f32>());
+    }
+}
+
+/// Pack `t0s[..].rtbl_flat` directly into `base + byte_off` and zero-fill trailing rows up to `cap_rows`.
+///
+/// # Safety
+/// `base` must point to at least `byte_off + cap_rows * MAX_ROSTER_SLOTS * D_UNIT * size_of::<f32>()`
+/// writable bytes aligned for `f32`.
+unsafe fn pack_slab_t1_rtbl_tail(
+    base: *mut u8,
+    byte_off: usize,
+    t0s: &[Arc<T0Out>],
+    cap_rows: usize,
+) {
+    const STRIDE: usize = MAX_ROSTER_SLOTS * D_UNIT;
+    debug_assert!(t0s.len() <= cap_rows);
+    let dst = base.add(byte_off) as *mut f32;
+    debug_assert_eq!((dst as usize) % align_of::<f32>(), 0);
+    for (i, t0) in t0s.iter().enumerate() {
+        copy_nonoverlapping(t0.rtbl_flat.as_ptr(), dst.add(i * STRIDE), STRIDE);
+    }
+    let tail = (cap_rows - t0s.len()) * STRIDE;
+    if tail > 0 {
+        write_bytes(
+            dst.add(t0s.len() * STRIDE) as *mut u8,
+            0,
+            tail * size_of::<f32>(),
+        );
+    }
+}
+
+/// Pack `t0s[..].ctx` directly into `base + byte_off` and zero-fill trailing rows up to `cap_rows`.
+///
+/// # Safety
+/// `base` must point to at least `byte_off + cap_rows * T0_CTX_DIM * size_of::<f32>()`
+/// writable bytes aligned for `f32`.
+unsafe fn pack_slab_t1_ctx_tail(
+    base: *mut u8,
+    byte_off: usize,
+    t0s: &[Arc<T0Out>],
+    cap_rows: usize,
+) {
+    debug_assert!(t0s.len() <= cap_rows);
+    let dst = base.add(byte_off) as *mut f32;
+    debug_assert_eq!((dst as usize) % align_of::<f32>(), 0);
+    for (i, t0) in t0s.iter().enumerate() {
+        copy_nonoverlapping(t0.ctx.as_ptr(), dst.add(i * T0_CTX_DIM), T0_CTX_DIM);
+    }
+    let tail = (cap_rows - t0s.len()) * T0_CTX_DIM;
+    if tail > 0 {
+        write_bytes(
+            dst.add(t0s.len() * T0_CTX_DIM) as *mut u8,
+            0,
+            tail * size_of::<f32>(),
+        );
+    }
+}
+
+/// Unpack `V3b` UltraSparse kids directly into the 6 256B-aligned `pin_in` slab buffers
+/// (`k_slot`, `k_src`, `k_dst`, `k_mv_scale`, `k_sp_idx`, `k_sp_mask`) and zero-fill `[n..cap_t)`,
+/// eliminating the 393 KB intermediate `scratch.k_*` round-trip.
+///
+/// # Safety
+/// `base` must point to a writable slab laid out by `t2_slab_layout(..., arb_folded=true, ...)`
+/// with capacity for at least `cap_t` kids in each of the 6 buffers.
+unsafe fn pack_folded_kids_to_slab(
+    base: *mut u8,
+    offs: &GraphSlabOffs,
+    cap_t: usize,
+    src: FoldedKidsSrc<'_>,
+) {
+    let p_slot = base.add(offs.k_slot) as *mut i32;
+    let p_src = base.add(offs.k_src) as *mut i32;
+    let p_dst = base.add(offs.k_dst) as *mut i32;
+    let p_mv = base.add(offs.k_mv_scale) as *mut f32;
+    let p_spi = base.add(offs.k_sp_idx) as *mut i32;
+    let p_spm = base.add(offs.k_sp_mask) as *mut f32;
+    debug_assert_eq!((p_slot as usize) % align_of::<i32>(), 0);
+    debug_assert_eq!((p_src as usize) % align_of::<i32>(), 0);
+    debug_assert_eq!((p_dst as usize) % align_of::<i32>(), 0);
+    debug_assert_eq!((p_mv as usize) % align_of::<f32>(), 0);
+    debug_assert_eq!((p_spi as usize) % align_of::<i32>(), 0);
+    debug_assert_eq!((p_spm as usize) % align_of::<f32>(), 0);
+
+    let mut out_i = 0usize;
+    match src {
+        FoldedKidsSrc::Rows {
+            kids_len,
+            packed,
+            flat,
+            k0,
+        } => {
+            let mut src_off = k0;
+            if !packed.is_empty() {
+                for (local_r, &len_u32) in kids_len.iter().enumerate() {
+                    let len = len_u32 as usize;
+                    for &pk in &packed[src_off..src_off + len] {
+                        let (ks, ksrc, kdst, kmv, kspi, kspm) = pk.unpack(local_r);
+                        *p_slot.add(out_i) = ks;
+                        *p_src.add(out_i) = ksrc;
+                        *p_dst.add(out_i) = kdst;
+                        *p_mv.add(out_i) = kmv;
+                        *p_spi.add(out_i) = kspi;
+                        *p_spm.add(out_i) = kspm;
+                        out_i += 1;
+                    }
+                    src_off += len;
+                }
+            } else {
+                for (local_r, &len_u32) in kids_len.iter().enumerate() {
+                    let len = len_u32 as usize;
+                    for &cs_i32 in &flat[src_off..src_off + len] {
+                        let (ks, ksrc, kdst, kmv, kspi, kspm) =
+                            PackedKid::from_flat(cs_i32).unpack(local_r);
+                        *p_slot.add(out_i) = ks;
+                        *p_src.add(out_i) = ksrc;
+                        *p_dst.add(out_i) = kdst;
+                        *p_mv.add(out_i) = kmv;
+                        *p_spi.add(out_i) = kspi;
+                        *p_spm.add(out_i) = kspm;
+                        out_i += 1;
+                    }
+                    src_off += len;
+                }
+            }
+        }
+        FoldedKidsSrc::SingleRow { packed, flat } => {
+            if !packed.is_empty() {
+                for &pk in packed {
+                    let (ks, ksrc, kdst, kmv, kspi, kspm) = pk.unpack(0);
+                    *p_slot.add(out_i) = ks;
+                    *p_src.add(out_i) = ksrc;
+                    *p_dst.add(out_i) = kdst;
+                    *p_mv.add(out_i) = kmv;
+                    *p_spi.add(out_i) = kspi;
+                    *p_spm.add(out_i) = kspm;
+                    out_i += 1;
+                }
+            } else {
+                for &cs_i32 in flat {
+                    let (ks, ksrc, kdst, kmv, kspi, kspm) = PackedKid::from_flat(cs_i32).unpack(0);
+                    *p_slot.add(out_i) = ks;
+                    *p_src.add(out_i) = ksrc;
+                    *p_dst.add(out_i) = kdst;
+                    *p_mv.add(out_i) = kmv;
+                    *p_spi.add(out_i) = kspi;
+                    *p_spm.add(out_i) = kspm;
+                    out_i += 1;
+                }
+            }
+        }
+    }
+    debug_assert!(out_i <= cap_t, "folded slab pack overflow: {out_i} > {cap_t}");
+    let tail = cap_t - out_i;
+    if tail > 0 {
+        write_bytes(p_slot.add(out_i) as *mut u8, 0, tail * size_of::<i32>());
+        write_bytes(p_src.add(out_i) as *mut u8, 0, tail * size_of::<i32>());
+        write_bytes(p_dst.add(out_i) as *mut u8, 0, tail * size_of::<i32>());
+        write_bytes(p_mv.add(out_i) as *mut u8, 0, tail * size_of::<f32>());
+        write_bytes(p_spi.add(out_i) as *mut u8, 0, tail * size_of::<i32>());
+        write_bytes(p_spm.add(out_i) as *mut u8, 0, tail * size_of::<f32>());
+    }
+}
+
 /// Fixed device addresses of a captured graph's bound tensors (avoids per-call
 /// string hash lookups).
 #[derive(Default)]
@@ -4303,7 +5033,7 @@ fn arb_root_fp(roster_hash64: u64, avail: [u32; 2], turn: &ArbTurnInputs) -> u12
 
 /// Tier-2 cache key for `arb24`: combines [`arb_root_fp`] with node decisions,
 /// projected reinforcements, global scalars, and child slot list.
-fn arb_t2_key(fp: u128, node: &ArbNodeInputs, kids: &[i32]) -> u128 {
+fn arb_t2_key<K: Hash>(fp: u128, node: &ArbNodeInputs, kids: &[K]) -> u128 {
     let mut lo = QualityFixedState::with_seed(0x6172_625f_7432_6b31).build_hasher();
     let mut hi = QualityFixedState::with_seed(0x6172_625f_7432_6b32).build_hasher();
     for h in [&mut lo, &mut hi] {
@@ -5867,18 +6597,16 @@ impl Graphs {
         n1_trunks: usize,
         arb: &ArbBatch,
         rscal: &[f32],
-        out_v1: &mut Vec<f32>,
-        out_h: &mut Vec<Trunk>,
-        t1_h: &mut Vec<f16>,
+        scratch: &mut RunScratch,
     ) -> Result<usize> {
         if pick_tier1_chunk(n1, &self.g1_rows).is_none() {
             return Ok(0);
         }
         let hw = self.c * CELLS;
         let n1_tr = n1_trunks.min(n1);
-        out_v1.resize(n1, 0.0);
-        if n1_tr > 0 && out_h.capacity() < n1_tr {
-            out_h.reserve(n1_tr - out_h.len());
+        scratch.out_v1.resize(n1, 0.0);
+        if n1_tr > 0 && scratch.out_h.capacity() < n1_tr {
+            scratch.out_h.reserve(n1_tr - scratch.out_h.len());
         }
         let one = one_stream();
         let mut off = 0usize;
@@ -5892,27 +6620,30 @@ impl Graphs {
             let rterr_s = &arb.rterr[off * CELLS..end * CELLS];
             let rscal_s = &rscal[off * N_GLOBAL_SCALARS..end * N_GLOBAL_SCALARS];
             let rreinf_s = &arb.rreinf[off * MAX_ROSTER_SLOTS * 2..end * MAX_ROSTER_SLOTS * 2];
-            let rtbl_s = &arb.rtbl[off * MAX_ROSTER_SLOTS * D_UNIT..end * MAX_ROSTER_SLOTS * D_UNIT];
-            let rt0_ctx_s = &arb.rt0_ctx[off * T0_CTX_DIM..end * T0_CTX_DIM];
+            let t0_s = &arb.t1_t0[off..end];
             if let Some((pin_off, base)) = self.cuda.pin_in_reserve(g.in_slab.bytes) {
                 // SAFETY: `base` points to `g.in_slab.bytes` writable 256B-aligned bytes in `pin_in`.
                 unsafe {
-                    pack_slab_zero_tail(base, g.offs.rboard, rboard_s, b * CELLS);
-                    pack_slab_zero_tail(base, g.offs.rterr, rterr_s, b * CELLS);
+                    pack_slab_u8_to_i32_tail(base, g.offs.rboard, rboard_s, b * CELLS);
+                    pack_slab_u8_to_i32_tail(base, g.offs.rterr, rterr_s, b * CELLS);
                     pack_slab_zero_tail(base, g.offs.rscal, rscal_s, b * N_GLOBAL_SCALARS);
-                    pack_slab_zero_tail(base, g.offs.rreinf, rreinf_s, b * MAX_ROSTER_SLOTS * 2);
-                    pack_slab_zero_tail(base, g.offs.rtbl, rtbl_s, b * MAX_ROSTER_SLOTS * D_UNIT);
-                    pack_slab_zero_tail(base, g.offs.rt0_ctx, rt0_ctx_s, b * T0_CTX_DIM);
+                    pack_slab_u8_to_f32_tail(base, g.offs.rreinf, rreinf_s, b * MAX_ROSTER_SLOTS * 2);
+                    pack_slab_t1_rtbl_tail(base, g.offs.rtbl, t0_s, b);
+                    pack_slab_t1_ctx_tail(base, g.offs.rt0_ctx, t0_s, b);
                 }
                 self.cuda
                     .h2d_commit_pin(g.in_slab.dev_ptr, pin_off, g.in_slab.bytes)?;
             } else {
-                self.cuda.h2d(g.dev.rboard, rboard_s)?;
-                self.cuda.h2d(g.dev.rterr, rterr_s)?;
+                widen_u8_to_i32(rboard_s, &mut scratch.widen_i32_a);
+                widen_u8_to_i32(rterr_s, &mut scratch.widen_i32_b);
+                widen_u8_to_f32(rreinf_s, &mut scratch.widen_f32_a);
+                flatten_t1_t0(t0_s, &mut scratch.widen_f32_b, &mut scratch.widen_f32_c);
+                self.cuda.h2d(g.dev.rboard, &scratch.widen_i32_a)?;
+                self.cuda.h2d(g.dev.rterr, &scratch.widen_i32_b)?;
                 self.cuda.h2d(g.dev.rscal, rscal_s)?;
-                self.cuda.h2d(g.dev.rreinf, rreinf_s)?;
-                self.cuda.h2d(g.dev.rtbl, rtbl_s)?;
-                self.cuda.h2d(g.dev.rt0_ctx, rt0_ctx_s)?;
+                self.cuda.h2d(g.dev.rreinf, &scratch.widen_f32_a)?;
+                self.cuda.h2d(g.dev.rtbl, &scratch.widen_f32_b)?;
+                self.cuda.h2d(g.dev.rt0_ctx, &scratch.widen_f32_c)?;
             }
             if !one {
                 self.cuda.sync()?;
@@ -5927,9 +6658,9 @@ impl Graphs {
                 take,
                 h_take,
                 hw,
-                &mut out_v1[off..end],
-                out_h,
-                t1_h,
+                &mut scratch.out_v1[off..end],
+                &mut scratch.out_h,
+                &mut scratch.t1_h,
             )?;
             GRAPH_PROF[0].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
             GRAPH_PROF[1].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
@@ -5956,17 +6687,17 @@ impl Graphs {
         let tbl_bytes = MAX_ROSTER_SLOTS * D_UNIT * size_of::<f32>();
         let ctx_bytes = T0_CTX_DIM * size_of::<f32>();
         let slot_bytes = MAX_ROSTER_SLOTS * T0_SLOT_DIM * size_of::<f32>();
-        let mut tbl_flat = [0.0f32; MAX_ROSTER_SLOTS * D_UNIT];
         let mut slot_flat = [0.0f32; MAX_ROSTER_SLOTS * T0_SLOT_DIM];
         for &(slot, pos) in ups {
             let s = slot as usize;
             let m = &arb.turn_meta[pos as usize];
-            cu.h2d(dev.uboard + s * cell_bytes, &m.rboard)?;
-            cu.h2d(dev.uterr + s * cell_bytes, &m.rterr)?;
-            for (i, row) in m.rtbl.iter().enumerate() {
-                tbl_flat[i * D_UNIT..(i + 1) * D_UNIT].copy_from_slice(row);
-            }
-            cu.h2d(dev.utbl + s * tbl_bytes, &tbl_flat)?;
+            let u = m
+                .unfolded
+                .as_ref()
+                .ok_or_else(|| anyhow!("missing unfolded ArbTurnMeta in non-folded arb24 mode"))?;
+            cu.h2d(dev.uboard + s * cell_bytes, &u.rboard)?;
+            cu.h2d(dev.uterr + s * cell_bytes, &u.rterr)?;
+            cu.h2d(dev.utbl + s * tbl_bytes, &m.t0.rtbl_flat)?;
             cu.h2d(dev.ut0_ctx + s * ctx_bytes, &m.t0.ctx)?;
             for (i, row) in m.t0.slot.iter().enumerate() {
                 slot_flat[i * T0_SLOT_DIM..(i + 1) * T0_SLOT_DIM].copy_from_slice(row);
@@ -6035,37 +6766,39 @@ impl Graphs {
         cu: &Cuda,
         g: &mut Graph,
         ta: Instant,
-        hidx: &[i32],
-        nfinal: &[i32],
-        nflags: &[i32],
-        nreinf: &[f32],
+        nfinal: &[u8],
+        nflags: &[u8],
+        nreinf: &[u8],
         nscal: &[f32],
-        kid: &[i32],
-        out_logit: &mut [f32],
-        out_value: &mut [f32],
-        out_v2: &mut [f32],
-        out_energy: &mut [f32],
+        r0: usize,
+        r1: usize,
+        k0: usize,
+        k1: usize,
+        scratch: &mut RunScratch,
     ) -> Result<()> {
         let (b, t) = (g.rows, g.kids);
         if let Some((pin_off, base)) = cu.pin_in_reserve(g.in_slab.bytes) {
-            let hidx_pad = hidx.first().copied().unwrap_or(0);
+            let hidx_pad = scratch.hidx.first().copied().unwrap_or(0);
             // SAFETY: `base` points to `g.in_slab.bytes` writable 256B-aligned bytes in `pin_in`.
             unsafe {
-                pack_slab_i32_tail(base, g.offs.hidx, hidx, b, hidx_pad);
-                pack_slab_zero_tail(base, g.offs.nfinal, nfinal, b * CELLS);
-                pack_slab_zero_tail(base, g.offs.nflags, nflags, b * CELLS);
-                pack_slab_zero_tail(base, g.offs.nreinf, nreinf, b * MAX_ROSTER_SLOTS * 2);
+                pack_slab_i32_tail(base, g.offs.hidx, &scratch.hidx, b, hidx_pad);
+                pack_slab_u8_to_i32_tail(base, g.offs.nfinal, nfinal, b * CELLS);
+                pack_slab_u8_to_i32_tail(base, g.offs.nflags, nflags, b * CELLS);
+                pack_slab_u8_to_f32_tail(base, g.offs.nreinf, nreinf, b * MAX_ROSTER_SLOTS * 2);
                 pack_slab_zero_tail(base, g.offs.nscal, nscal, b * N_GLOBAL_SCALARS);
-                pack_slab_zero_tail(base, g.offs.kid, kid, t);
+                pack_slab_zero_tail(base, g.offs.kid, &scratch.kid, t);
             }
             cu.h2d_commit_pin(g.in_slab.dev_ptr, pin_off, g.in_slab.bytes)?;
         } else {
-            cu.h2d(g.dev.hidx, hidx)?;
-            cu.h2d(g.dev.nfinal, nfinal)?;
-            cu.h2d(g.dev.nflags, nflags)?;
-            cu.h2d(g.dev.nreinf, nreinf)?;
+            widen_u8_to_i32(nfinal, &mut scratch.widen_i32_a);
+            widen_u8_to_i32(nflags, &mut scratch.widen_i32_b);
+            widen_u8_to_f32(nreinf, &mut scratch.widen_f32_a);
+            cu.h2d(g.dev.hidx, &scratch.hidx)?;
+            cu.h2d(g.dev.nfinal, &scratch.widen_i32_a)?;
+            cu.h2d(g.dev.nflags, &scratch.widen_i32_b)?;
+            cu.h2d(g.dev.nreinf, &scratch.widen_f32_a)?;
             cu.h2d(g.dev.nscal, nscal)?;
-            cu.h2d(g.dev.kid, kid)?;
+            cu.h2d(g.dev.kid, &scratch.kid)?;
         }
         let one = one_stream();
         if !one {
@@ -6074,7 +6807,14 @@ impl Graphs {
         let tb = Instant::now();
         g.run(!one)?;
         let tc = Instant::now();
-        Self::copy_tier2_outputs(cu, g, out_logit, out_value, out_v2, out_energy)?;
+        Self::copy_tier2_outputs(
+            cu,
+            g,
+            &mut scratch.out_logit[k0..k1],
+            &mut scratch.out_value[k0..k1],
+            &mut scratch.out_v2[r0..r1],
+            &mut scratch.out_energy[r0..r1],
+        )?;
         GRAPH_PROF[3].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
         GRAPH_PROF[4].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
         GRAPH_PROF[5].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
@@ -6086,52 +6826,46 @@ impl Graphs {
         cu: &Cuda,
         g: &mut Graph,
         ta: Instant,
-        hidx: &[i32],
-        nfinal: &[i32],
-        nflags: &[i32],
-        nreinf: &[f32],
+        nfinal: &[u8],
+        nflags: &[u8],
+        nreinf: &[u8],
         nscal: &[f32],
-        k_slot: &[i32],
-        k_src: &[i32],
-        k_dst: &[i32],
-        k_mv_scale: &[f32],
-        k_sp_idx: &[i32],
-        k_sp_mask: &[f32],
-        out_logit: &mut [f32],
-        out_value: &mut [f32],
-        out_v2: &mut [f32],
-        out_energy: &mut [f32],
+        kids_src: FoldedKidsSrc<'_>,
+        r0: usize,
+        r1: usize,
+        k0: usize,
+        k1: usize,
+        scratch: &mut RunScratch,
     ) -> Result<()> {
         let (b, t) = (g.rows, g.kids);
         if let Some((pin_off, base)) = cu.pin_in_reserve(g.in_slab.bytes) {
-            let hidx_pad = hidx.first().copied().unwrap_or(0);
+            let hidx_pad = scratch.hidx.first().copied().unwrap_or(0);
             // SAFETY: `base` points to `g.in_slab.bytes` writable 256B-aligned bytes in `pin_in`.
             unsafe {
-                pack_slab_i32_tail(base, g.offs.hidx, hidx, b, hidx_pad);
-                pack_slab_zero_tail(base, g.offs.nfinal, nfinal, b * CELLS);
-                pack_slab_zero_tail(base, g.offs.nflags, nflags, b * CELLS);
-                pack_slab_zero_tail(base, g.offs.nreinf, nreinf, b * MAX_ROSTER_SLOTS * 2);
+                pack_slab_i32_tail(base, g.offs.hidx, &scratch.hidx, b, hidx_pad);
+                pack_slab_u8_to_i32_tail(base, g.offs.nfinal, nfinal, b * CELLS);
+                pack_slab_u8_to_i32_tail(base, g.offs.nflags, nflags, b * CELLS);
+                pack_slab_u8_to_f32_tail(base, g.offs.nreinf, nreinf, b * MAX_ROSTER_SLOTS * 2);
                 pack_slab_zero_tail(base, g.offs.nscal, nscal, b * N_GLOBAL_SCALARS);
-                pack_slab_zero_tail(base, g.offs.k_slot, k_slot, t);
-                pack_slab_zero_tail(base, g.offs.k_src, k_src, t);
-                pack_slab_zero_tail(base, g.offs.k_dst, k_dst, t);
-                pack_slab_zero_tail(base, g.offs.k_mv_scale, k_mv_scale, t);
-                pack_slab_zero_tail(base, g.offs.k_sp_idx, k_sp_idx, t);
-                pack_slab_zero_tail(base, g.offs.k_sp_mask, k_sp_mask, t);
+                pack_folded_kids_to_slab(base, &g.offs, t, kids_src);
             }
             cu.h2d_commit_pin(g.in_slab.dev_ptr, pin_off, g.in_slab.bytes)?;
         } else {
-            cu.h2d(g.dev.hidx, hidx)?;
-            cu.h2d(g.dev.nfinal, nfinal)?;
-            cu.h2d(g.dev.nflags, nflags)?;
-            cu.h2d(g.dev.nreinf, nreinf)?;
+            widen_u8_to_i32(nfinal, &mut scratch.widen_i32_a);
+            widen_u8_to_i32(nflags, &mut scratch.widen_i32_b);
+            widen_u8_to_f32(nreinf, &mut scratch.widen_f32_a);
+            let _ = prepare_t2_folded_kids_from_src(kids_src, 0, scratch);
+            cu.h2d(g.dev.hidx, &scratch.hidx)?;
+            cu.h2d(g.dev.nfinal, &scratch.widen_i32_a)?;
+            cu.h2d(g.dev.nflags, &scratch.widen_i32_b)?;
+            cu.h2d(g.dev.nreinf, &scratch.widen_f32_a)?;
             cu.h2d(g.dev.nscal, nscal)?;
-            cu.h2d(g.dev.k_slot, k_slot)?;
-            cu.h2d(g.dev.k_src, k_src)?;
-            cu.h2d(g.dev.k_dst, k_dst)?;
-            cu.h2d(g.dev.k_mv_scale, k_mv_scale)?;
-            cu.h2d(g.dev.k_sp_idx, k_sp_idx)?;
-            cu.h2d(g.dev.k_sp_mask, k_sp_mask)?;
+            cu.h2d(g.dev.k_slot, &scratch.k_slot)?;
+            cu.h2d(g.dev.k_src, &scratch.k_src)?;
+            cu.h2d(g.dev.k_dst, &scratch.k_dst)?;
+            cu.h2d(g.dev.k_mv_scale, &scratch.k_mv_scale)?;
+            cu.h2d(g.dev.k_sp_idx, &scratch.k_sp_idx)?;
+            cu.h2d(g.dev.k_sp_mask, &scratch.k_sp_mask)?;
         }
         let one = one_stream();
         if !one {
@@ -6140,7 +6874,14 @@ impl Graphs {
         let tb = Instant::now();
         g.run(!one)?;
         let tc = Instant::now();
-        Self::copy_tier2_outputs(cu, g, out_logit, out_value, out_v2, out_energy)?;
+        Self::copy_tier2_outputs(
+            cu,
+            g,
+            &mut scratch.out_logit[k0..k1],
+            &mut scratch.out_value[k0..k1],
+            &mut scratch.out_v2[r0..r1],
+            &mut scratch.out_energy[r0..r1],
+        )?;
         GRAPH_PROF[3].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
         GRAPH_PROF[4].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
         GRAPH_PROF[5].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
@@ -6156,11 +6897,12 @@ impl Graphs {
         r1: usize,
         k0: usize,
         k1: usize,
+        single_row_split: bool,
         scratch: &mut RunScratch,
     ) -> Result<bool> {
         let cn = r1 - r0;
         let t = if self.arb_folded {
-            scratch.k_slot.len()
+            (k1 - k0).max(1)
         } else {
             scratch.kid.len()
         };
@@ -6190,7 +6932,7 @@ impl Graphs {
         HS_CACHE_STATS[1].fetch_add(hits as u64, Relaxed);
         HS_CACHE_STATS[2].fetch_add(n_up as u64, Relaxed);
         let n2 = b.n2();
-        let real_kids = b.kids_flat.len();
+        let real_kids = b.total_kids();
         ensure_len(&mut scratch.out_logit, real_kids, 0.0);
         ensure_len(&mut scratch.out_value, real_kids, 0.0);
         ensure_len(&mut scratch.out_v2, n2, 0.0);
@@ -6221,41 +6963,40 @@ impl Graphs {
                 }
             }
             if folded {
+                let kids_src = if single_row_split {
+                    FoldedKidsSrc::from_batch_single_row(b, k0, k1)
+                } else {
+                    FoldedKidsSrc::from_batch_rows(b, r0, r1, k0)
+                };
                 Self::finish_tier2_arb_folded(
                     cu,
                     g,
                     ta,
-                    &scratch.hidx,
                     &arb.nfinal[r0 * CELLS..r1 * CELLS],
                     &arb.nflags[r0 * CELLS..r1 * CELLS],
                     &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
                     &b.nscal[r0 * N_GLOBAL_SCALARS..r1 * N_GLOBAL_SCALARS],
-                    &scratch.k_slot,
-                    &scratch.k_src,
-                    &scratch.k_dst,
-                    &scratch.k_mv_scale,
-                    &scratch.k_sp_idx,
-                    &scratch.k_sp_mask,
-                    &mut scratch.out_logit[k0..k1],
-                    &mut scratch.out_value[k0..k1],
-                    &mut scratch.out_v2[r0..r1],
-                    &mut scratch.out_energy[r0..r1],
+                    kids_src,
+                    r0,
+                    r1,
+                    k0,
+                    k1,
+                    scratch,
                 )
             } else {
                 Self::finish_tier2_arb(
                     cu,
                     g,
                     ta,
-                    &scratch.hidx,
                     &arb.nfinal[r0 * CELLS..r1 * CELLS],
                     &arb.nflags[r0 * CELLS..r1 * CELLS],
                     &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
                     &b.nscal[r0 * N_GLOBAL_SCALARS..r1 * N_GLOBAL_SCALARS],
-                    &scratch.kid,
-                    &mut scratch.out_logit[k0..k1],
-                    &mut scratch.out_value[k0..k1],
-                    &mut scratch.out_v2[r0..r1],
-                    &mut scratch.out_energy[r0..r1],
+                    r0,
+                    r1,
+                    k0,
+                    k1,
+                    scratch,
                 )
             }
         })();
@@ -6282,12 +7023,10 @@ impl Graphs {
                 return Ok(0);
             }
             for (r0, r1, k0, k1) in chunks {
-                if self.arb_folded {
-                    let _ = prepare_t2_folded_kids(b, r0, r1, k0, 0, scratch);
-                } else {
+                if !self.arb_folded {
                     let _ = prepare_t2_kid(b, r0, r1, k0, scratch);
                 }
-                let ok = self.tier2_cached_arb(b, arb, r0, r1, k0, k1, scratch)?;
+                let ok = self.tier2_cached_arb(b, arb, r0, r1, k0, k1, false, scratch)?;
                 debug_assert!(ok, "arb chunk must fit max g2 bucket");
                 replays += usize::from(ok);
             }
@@ -6302,9 +7041,7 @@ impl Graphs {
             let mut ran_row = false;
             while off < k1 || !ran_row {
                 let end = (off + max_kids).min(k1);
-                if self.arb_folded {
-                    let _ = prepare_t2_folded_kids_slice(&b.kids_flat[off..end], 0, scratch);
-                } else {
+                if !self.arb_folded {
                     scratch.kid.clear();
                     if off == end {
                         scratch.kid.push(0);
@@ -6312,7 +7049,7 @@ impl Graphs {
                         scratch.kid.extend_from_slice(&b.kids_flat[off..end]);
                     }
                 }
-                let ok = self.tier2_cached_arb(b, arb, r, r + 1, off, end, scratch)?;
+                let ok = self.tier2_cached_arb(b, arb, r, r + 1, off, end, true, scratch)?;
                 debug_assert!(ok, "single-row split chunk must fit max g2 bucket");
                 replays += usize::from(ok);
                 ran_row = true;
@@ -6335,6 +7072,7 @@ impl Graphs {
         r1: usize,
         k0: usize,
         k1: usize,
+        single_row_split: bool,
         scratch: &mut RunScratch,
     ) -> Result<bool> {
         let cn = r1 - r0;
@@ -6342,7 +7080,7 @@ impl Graphs {
         let nh = scratch.h.len() / hw;
         let folded = self.arb_folded;
         let t = if folded {
-            scratch.k_slot.len()
+            (k1 - k0).max(1)
         } else {
             scratch.kid.len()
         };
@@ -6370,47 +7108,46 @@ impl Graphs {
             cu.h2d(g.dev.ut0_slot, &scratch.arb_ut0_slot)?;
         }
         let n2 = b.n2();
-        let real_kids = b.kids_flat.len();
+        let real_kids = b.total_kids();
         ensure_len(&mut scratch.out_logit, real_kids, 0.0);
         ensure_len(&mut scratch.out_value, real_kids, 0.0);
         ensure_len(&mut scratch.out_v2, n2, 0.0);
         ensure_len(&mut scratch.out_energy, n2, 0.0);
         if folded {
+            let kids_src = if single_row_split {
+                FoldedKidsSrc::from_batch_single_row(b, k0, k1)
+            } else {
+                FoldedKidsSrc::from_batch_rows(b, r0, r1, k0)
+            };
             Self::finish_tier2_arb_folded(
                 cu,
                 g,
                 ta,
-                &scratch.hidx,
                 &arb.nfinal[r0 * CELLS..r1 * CELLS],
                 &arb.nflags[r0 * CELLS..r1 * CELLS],
                 &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
                 &b.nscal[r0 * N_GLOBAL_SCALARS..r1 * N_GLOBAL_SCALARS],
-                &scratch.k_slot,
-                &scratch.k_src,
-                &scratch.k_dst,
-                &scratch.k_mv_scale,
-                &scratch.k_sp_idx,
-                &scratch.k_sp_mask,
-                &mut scratch.out_logit[k0..k1],
-                &mut scratch.out_value[k0..k1],
-                &mut scratch.out_v2[r0..r1],
-                &mut scratch.out_energy[r0..r1],
+                kids_src,
+                r0,
+                r1,
+                k0,
+                k1,
+                scratch,
             )?;
         } else {
             Self::finish_tier2_arb(
                 cu,
                 g,
                 ta,
-                &scratch.hidx,
                 &arb.nfinal[r0 * CELLS..r1 * CELLS],
                 &arb.nflags[r0 * CELLS..r1 * CELLS],
                 &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
                 &b.nscal[r0 * N_GLOBAL_SCALARS..r1 * N_GLOBAL_SCALARS],
-                &scratch.kid,
-                &mut scratch.out_logit[k0..k1],
-                &mut scratch.out_value[k0..k1],
-                &mut scratch.out_v2[r0..r1],
-                &mut scratch.out_energy[r0..r1],
+                r0,
+                r1,
+                k0,
+                k1,
+                scratch,
             )?;
         }
         Ok(true)
@@ -6431,14 +7168,18 @@ impl Graphs {
                 return Ok(0);
             }
             for (r0, r1, k0, k1) in chunks {
-                let _ = prepare_t2_range_indices_arb(b, r0, r1, k0, self.arb_folded, scratch);
+                if self.arb_folded {
+                    let _ = prepare_t2_range_trunks_only(b, r0, r1, k0, scratch);
+                } else {
+                    let _ = prepare_t2_range_indices_arb(b, r0, r1, k0, false, scratch);
+                }
                 materialize_t2_h(b, self.c, true, scratch);
                 if self.arb_folded {
                     materialize_t2_arb_folded_meta(arb, self.c, scratch)?;
                 } else {
                     materialize_t2_arb_meta(arb, scratch);
                 }
-                let ok = self.tier2_arb(b, arb, r0, r1, k0, k1, scratch)?;
+                let ok = self.tier2_arb(b, arb, r0, r1, k0, k1, false, scratch)?;
                 debug_assert!(ok, "arb chunk must fit max g2 bucket");
                 replays += usize::from(ok);
             }
@@ -6461,9 +7202,7 @@ impl Graphs {
             let mut ran_row = false;
             while off < k1 || !ran_row {
                 let end = (off + max_kids).min(k1);
-                if self.arb_folded {
-                    let _ = prepare_t2_folded_kids_slice(&b.kids_flat[off..end], 0, scratch);
-                } else {
+                if !self.arb_folded {
                     scratch.kid.clear();
                     if off == end {
                         scratch.kid.push(0);
@@ -6471,7 +7210,7 @@ impl Graphs {
                         scratch.kid.extend_from_slice(&b.kids_flat[off..end]);
                     }
                 }
-                let ok = self.tier2_arb(b, arb, r, r + 1, off, end, scratch)?;
+                let ok = self.tier2_arb(b, arb, r, r + 1, off, end, true, scratch)?;
                 debug_assert!(ok, "single-row split chunk must fit max g2 bucket");
                 replays += usize::from(ok);
                 ran_row = true;
@@ -6541,16 +7280,20 @@ fn merge_jobs(
     sizes.clear();
     txs.clear();
     recycled.clear();
-    let (mut tot_n1_tr, mut tot_n1_vo, mut tot_n2, mut tot_kids) = (0usize, 0usize, 0usize, 0usize);
+    let (mut tot_n1_tr, mut tot_n1_vo, mut tot_n2, mut tot_kids, mut tot_packed) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
     for j in jobs.iter() {
         let m1_tr = j.batch.n1_trunks();
         let m1_vo = j.batch.n1 - m1_tr;
-        let (m2, mk) = (j.batch.n2(), j.batch.kids_flat.len());
+        let (m2, mk) = (j.batch.n2(), j.batch.total_kids());
         sizes.push((m1_tr, m1_vo, m2, mk));
         tot_n1_tr += m1_tr;
         tot_n1_vo += m1_vo;
         tot_n2 += m2;
-        tot_kids += mk;
+        tot_kids += j.batch.kids_flat.len();
+        if let Some(a) = &j.batch.arb {
+            tot_packed += a.packed_kids.len();
+        }
     }
     let ns = jobs.first().map_or(N_SCALARS, |j| j.batch.stride_scalars());
     let is_arb = jobs.first().is_some_and(|j| j.batch.arb.is_some());
@@ -6559,7 +7302,7 @@ fn merge_jobs(
     if is_arb {
         let mut arb = all.arb.take().unwrap_or_default();
         arb.clear();
-        arb.reserve_totals(tot_n1_tr + tot_n1_vo, tot_n2);
+        arb.reserve_totals(tot_n1_tr + tot_n1_vo, tot_n2, tot_packed);
         all.arb = Some(arb);
         let need_rscal = (tot_n1_tr + tot_n1_vo) * ns;
         if all.rscal.capacity() < need_rscal {
@@ -6598,18 +7341,16 @@ fn merge_jobs(
                 dst_a
                     .rreinf
                     .extend_from_slice(&src_a.rreinf[..m1_tr * MAX_ROSTER_SLOTS * 2]);
-                dst_a
-                    .rtbl
-                    .extend_from_slice(&src_a.rtbl[..m1_tr * MAX_ROSTER_SLOTS * D_UNIT]);
-                dst_a
-                    .rt0_ctx
-                    .extend_from_slice(&src_a.rt0_ctx[..m1_tr * T0_CTX_DIM]);
+                dst_a.t1_t0.extend(src_a.t1_t0[..m1_tr].iter().cloned());
                 all.rscal.extend_from_slice(&j.batch.rscal[..m1_tr * ns]);
             }
             dst_a.turn_meta.extend(src_a.turn_meta.drain(..));
             dst_a.nfinal.extend_from_slice(&src_a.nfinal);
             dst_a.nflags.extend_from_slice(&src_a.nflags);
             dst_a.nreinf.extend_from_slice(&src_a.nreinf);
+            if !src_a.packed_kids.is_empty() {
+                dst_a.packed_kids.extend_from_slice(&src_a.packed_kids);
+            }
         } else {
             if m1_tr > 0 {
                 all.ridx
@@ -6629,7 +7370,9 @@ fn merge_jobs(
             g => g,
         }));
         all.nscal.extend_from_slice(&j.batch.nscal);
-        all.kids_flat.extend_from_slice(&j.batch.kids_flat);
+        if !j.batch.kids_flat.is_empty() {
+            all.kids_flat.extend_from_slice(&j.batch.kids_flat);
+        }
         all.kids_len.extend_from_slice(&j.batch.kids_len);
         if all.slots == 0 {
             all.slots = j.batch.slots;
@@ -6641,7 +7384,7 @@ fn merge_jobs(
         if m1_tr < j.batch.n1 {
             if is_arb {
                 let dst_a = all.arb.as_mut().expect("arb batch");
-                let src_a = j.batch.arb.as_ref().expect("arb job batch");
+                let src_a = j.batch.arb.as_mut().expect("arb job batch");
                 dst_a
                     .rboard
                     .extend_from_slice(&src_a.rboard[m1_tr * CELLS..]);
@@ -6651,12 +7394,7 @@ fn merge_jobs(
                 dst_a
                     .rreinf
                     .extend_from_slice(&src_a.rreinf[m1_tr * MAX_ROSTER_SLOTS * 2..]);
-                dst_a
-                    .rtbl
-                    .extend_from_slice(&src_a.rtbl[m1_tr * MAX_ROSTER_SLOTS * D_UNIT..]);
-                dst_a
-                    .rt0_ctx
-                    .extend_from_slice(&src_a.rt0_ctx[m1_tr * T0_CTX_DIM..]);
+                dst_a.t1_t0.extend(src_a.t1_t0.drain(m1_tr..));
             } else {
                 all.ridx
                     .extend_from_slice(&j.batch.ridx[m1_tr * MAX_ACTIVE..]);
@@ -6670,8 +7408,8 @@ fn merge_jobs(
     }
 }
 
-/// Slice merged runner outputs directly into each job's recycled `Outs`
-/// buffers and deliver them via `ReplySender` without per-job `Vec` allocs.
+/// Swap runner's `scratch.out_*` into a pooled `Arc<SharedOutLease>` and deliver
+/// lightweight [`SharedOutSlice`] descriptors to each job (**zero** float `memcpy`s on runner).
 fn split_outputs(
     all: &Batch,
     scratch: &mut RunScratch,
@@ -6679,6 +7417,22 @@ fn split_outputs(
     txs: &mut Vec<ReplySender>,
     recycled: &mut Vec<(Batch, Outs)>,
 ) {
+    let mut next = {
+        let mut g = scratch.out_pool.lock().unwrap_or_else(|p| p.into_inner());
+        g.pop().unwrap_or_default()
+    };
+    next.clear();
+    swap(&mut scratch.out_v1, &mut next.v1);
+    swap(&mut scratch.out_logit, &mut next.logit);
+    swap(&mut scratch.out_value, &mut next.value);
+    swap(&mut scratch.out_v2, &mut next.v2);
+    swap(&mut scratch.out_energy, &mut next.energy);
+    next.kids_len.extend_from_slice(&all.kids_len);
+    let shared = Arc::new(SharedOutLease {
+        buf: Some(next),
+        pool: Arc::clone(&scratch.out_pool),
+    });
+
     let mut o1_tr = 0usize;
     let mut o1_vo = all.n1_trunks();
     let mut o2 = 0usize;
@@ -6688,20 +7442,18 @@ fn split_outputs(
         txs.drain(..).zip(recycled.drain(..)).zip(sizes.iter())
     {
         part.clear();
-        part.v1
-            .extend_from_slice(&scratch.out_v1[o1_tr..o1_tr + m1_tr]);
-        part.v1
-            .extend_from_slice(&scratch.out_v1[o1_vo..o1_vo + m1_vo]);
         part.h.extend(h_iter.by_ref().take(m1_tr));
-        part.logit
-            .extend_from_slice(&scratch.out_logit[ok..ok + mk]);
-        part.value
-            .extend_from_slice(&scratch.out_value[ok..ok + mk]);
-        part.kids_len
-            .extend_from_slice(&all.kids_len[o2..o2 + m2]);
-        part.v2.extend_from_slice(&scratch.out_v2[o2..o2 + m2]);
-        part.energy
-            .extend_from_slice(&scratch.out_energy[o2..o2 + m2]);
+        part.shared = Some(SharedOutSlice {
+            shared: Arc::clone(&shared),
+            o1_tr,
+            m1_tr,
+            o1_vo,
+            m1_vo,
+            o2,
+            m2,
+            ok,
+            mk,
+        });
         part.recycle = Some(b);
         o1_tr += m1_tr;
         o1_vo += m1_vo;
@@ -6709,6 +7461,47 @@ fn split_outputs(
         ok += mk;
         tx.send(Ok(part));
     }
+}
+
+/// Zero-copy single-job output handoff: avoids `merge_jobs` input copies AND
+/// `split_outputs` float copies while returning the worker's own `Batch` buffer.
+fn split_outputs_single(mut j: Job, scratch: &mut RunScratch) {
+    let m1_tr = j.batch.n1_trunks();
+    let m1_vo = j.batch.n1 - m1_tr;
+    let m2 = j.batch.n2();
+    let mk = j.batch.total_kids();
+    let mut next = {
+        let mut g = scratch.out_pool.lock().unwrap_or_else(|p| p.into_inner());
+        g.pop().unwrap_or_default()
+    };
+    next.clear();
+    swap(&mut scratch.out_v1, &mut next.v1);
+    swap(&mut scratch.out_logit, &mut next.logit);
+    swap(&mut scratch.out_value, &mut next.value);
+    swap(&mut scratch.out_v2, &mut next.v2);
+    swap(&mut scratch.out_energy, &mut next.energy);
+    next.kids_len.extend_from_slice(&j.batch.kids_len);
+    let shared = Arc::new(SharedOutLease {
+        buf: Some(next),
+        pool: Arc::clone(&scratch.out_pool),
+    });
+
+    j.batch.clear();
+    j.out.clear();
+    j.out.h.extend(scratch.out_h.drain(..));
+    j.out.shared = Some(SharedOutSlice {
+        shared,
+        o1_tr: 0,
+        m1_tr,
+        o1_vo: m1_tr,
+        m1_vo,
+        o2: 0,
+        m2,
+        ok: 0,
+        mk,
+    });
+    j.out.recycle = Some(j.batch);
+    j.tx.send(Ok(j.out));
 }
 
 /// Wait for and pop a non-empty batch of jobs from `q`, incrementing `q.busy`.
@@ -6868,11 +7661,48 @@ fn runner(
         }
         let enq0 = q.enq_rows.load(Relaxed);
         let t0 = Instant::now();
+        if jobs.len() == 1 {
+            let mut j = jobs.pop().expect("single job");
+            let rows = j.batch.rows();
+            hist_add(0, j.batch.n1);
+            hist_add(1, j.batch.n2());
+            hist_add(2, j.batch.total_kids());
+            RUN_PROF[0].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            let res = run_batch(
+                &mut plain,
+                graphs.as_mut(),
+                c,
+                gather,
+                arb_folded,
+                &j.batch,
+                &mut scratch,
+            );
+            j.batch.trunk.clear();
+            if let Some(a) = &mut j.batch.arb {
+                a.turn_meta.clear();
+                a.t1_t0.clear();
+            }
+            finish_batch_on_queue(q, enq0);
+            match res {
+                Ok(()) => {
+                    let t2 = Instant::now();
+                    RUN_PROF[4].fetch_add(1, Relaxed);
+                    RUN_PROF[5].fetch_add(rows as u64, Relaxed);
+                    split_outputs_single(j, &mut scratch);
+                    RUN_PROF[2].fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
+                }
+                Err(err) => {
+                    scratch.out_h.clear();
+                    j.tx.send(Err(anyhow!("{err}")));
+                }
+            }
+            continue;
+        }
         merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
         let rows = all.rows();
         hist_add(0, all.n1);
         hist_add(1, all.n2());
-        hist_add(2, all.kids_flat.len());
+        hist_add(2, all.total_kids());
         RUN_PROF[0].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         let res = run_batch(
             &mut plain,
@@ -6883,8 +7713,12 @@ fn runner(
             &all,
             &mut scratch,
         );
-        // Release `Trunk` Arcs immediately so runner never pins old trunks while idle.
+        // Release `Trunk` / `ArbTurnMeta` / `T0Out` Arcs immediately so runner never pins them while idle.
         all.trunk.clear();
+        if let Some(a) = &mut all.arb {
+            a.turn_meta.clear();
+            a.t1_t0.clear();
+        }
         // GPU work is done: release `q.busy` and wake any waiting runner BEFORE
         // `split_outputs` (`all`/`scratch` are runner-local).
         finish_batch_on_queue(q, enq0);
@@ -7389,6 +8223,31 @@ fn prepare_batch_with_planes(
     }
 }
 
+type ArbTurnKey = (usize, u64, [u32; 2]);
+
+struct ArbPrepScratch {
+    base_pre: HashMap<ArbTurnKey, ArbBasePrecomp, FastFixedState>,
+    root_fp_map: HashMap<ArbTurnKey, u128, FastFixedState>,
+    root_meta_map: HashMap<ArbTurnKey, Arc<ArbTurnMeta>, FastFixedState>,
+    root_row_map: HashMap<ArbTurnKey, usize, FastFixedState>,
+}
+
+impl Default for ArbPrepScratch {
+    fn default() -> Self {
+        ArbPrepScratch {
+            base_pre: HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_7072_6531)),
+            root_fp_map: HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_6670_3232)),
+            root_meta_map: HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_6d65_7433)),
+            root_row_map: HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_726f_7734)),
+        }
+    }
+}
+
+thread_local! {
+    /// Per-worker reusable scratch maps for [`prepare_batch_arb`] (zero per-submit `HashMap` allocs).
+    static ARB_PREP_SCRATCH: RefCell<ArbPrepScratch> = RefCell::new(ArbPrepScratch::default());
+}
+
 /// Prepare a `T0 -> T1 -> T2` batch for an `arb24` evaluator (`arb_roster = true`).
 #[allow(clippy::too_many_arguments)]
 fn prepare_batch_arb(
@@ -7396,6 +8255,7 @@ fn prepare_batch_arb(
     states: &[&StepState],
     state_trunks: &[bool],
     lv_slots: usize,
+    arb_folded: bool,
     value_prior_tau: f32,
     t0_cache: &T0Cache,
     cache: Option<&T2Cache>,
@@ -7423,7 +8283,7 @@ fn prepare_batch_arb(
     }
     let tot_slots: usize = reqs.iter().map(|r| r.slots.len()).sum();
     let n1_est = live_trunk.len() + live_val_only.len();
-    arb.reserve_totals(n1_est, reqs.len());
+    arb.reserve_totals(n1_est, reqs.len(), if arb_folded { tot_slots } else { 0 });
     if b.rscal.capacity() < n1_est * N_GLOBAL_SCALARS {
         b.rscal.reserve(n1_est * N_GLOBAL_SCALARS - b.rscal.len());
     }
@@ -7433,7 +8293,7 @@ fn prepare_batch_arb(
     if b.nscal.capacity() < reqs.len() * N_GLOBAL_SCALARS {
         b.nscal.reserve(reqs.len() * N_GLOBAL_SCALARS - b.nscal.len());
     }
-    if b.kids_flat.capacity() < tot_slots {
+    if !arb_folded && b.kids_flat.capacity() < tot_slots {
         b.kids_flat.reserve(tot_slots - b.kids_flat.len());
     }
     if b.kids_len.capacity() < reqs.len() {
@@ -7444,139 +8304,191 @@ fn prepare_batch_arb(
     let mut keys: Vec<Option<u128>> = Vec::with_capacity(reqs.len());
     let mut computed = Vec::with_capacity(reqs.len());
 
-    // Local dedup maps for this batch, keyed by `(Arc::as_ptr(base), roster.hash64, avail)`
-    // so distinct rosters can never collide even under synthetic reuse.
-    type TurnKey = (usize, u64, [u32; 2]);
-    let turn_key_of = |s: &StepState| -> TurnKey {
+    let turn_key_of = |s: &StepState| -> ArbTurnKey {
         (
             Arc::as_ptr(&s.base) as usize,
             s.base.roster.hash64,
             s.base.avail,
         )
     };
-    let mut base_pre: HashMap<TurnKey, ArbBasePrecomp, FastFixedState> =
-        HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_7072_6531));
-    let mut root_fp_map: HashMap<TurnKey, u128, FastFixedState> =
-        HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_6670_3232));
-    let mut root_meta_map: HashMap<TurnKey, Arc<ArbTurnMeta>, FastFixedState> =
-        HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_6d65_7433));
-    let mut root_row_map: HashMap<TurnKey, usize, FastFixedState> =
-        HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_726f_7734));
 
     for &i in &live_trunk {
         let s = states[i];
         let turn = arb_turn_inputs(&s.base);
-        let rtbl = roster_tbl_of(s.base.roster);
         let t0 = t0_cache.get_or_eval(s.base.roster, s.base.avail[0], s.base.avail[1])?;
-        arb.push_t1_row(&turn, &rtbl, &t0, &mut b.rscal);
+        arb.push_t1_row(&turn, t0, &mut b.rscal);
         b.n1 += 1;
     }
     T1_SRC[0].fetch_add((live_trunk.len() + live_val_only.len()) as u64, Relaxed);
     T1_SRC[3].fetch_add(1, Relaxed);
 
-    for r in reqs {
-        let rk = turn_key_of(r.root);
-        let nk = turn_key_of(r.node);
-        let node_in = {
-            let pre = base_pre
-                .entry(nk)
-                .or_insert_with(|| precompute_arb_base(&r.node.base));
-            arb_node_inputs_with_base(r.node, pre)
-        };
-        let kid_start = b.kids_flat.len();
-        let st = r.node.stage;
-        let ns = lv_slots as i32;
-        b.kids_flat.extend(r.slots.iter().map(|&(c, s)| {
-            let sl = net_slot_for(lv_slots, st, s) as usize;
-            assert!(
-                sl < lv_slots,
-                "net_slot_for({lv_slots}, {st:?}, {s}) = {sl} >= lv_slots ({lv_slots})"
-            );
-            c as i32 * ns + sl as i32
-        }));
-        let key = match (cache, &r.trunk) {
-            (Some(c), Some(_)) => {
-                let fp = *root_fp_map.entry(rk).or_insert_with(|| {
-                    let pre = base_pre
-                        .entry(rk)
-                        .or_insert_with(|| precompute_arb_base(&r.root.base));
-                    arb_root_fp(r.root.base.roster.hash64, r.root.base.avail, &pre.turn)
-                });
-                let k = arb_t2_key(fp, &node_in, &b.kids_flat[kid_start..]);
-                if let Some(h) = c.get(k, value_prior_tau) {
-                    b.kids_flat.truncate(kid_start);
-                    hits.push(Some(h));
-                    continue;
-                }
-                Some(k)
-            }
-            _ => None,
-        };
-        hits.push(None);
-        keys.push(key);
-        let meta = if let Some(m) = root_meta_map.get(&rk) {
-            Arc::clone(m)
-        } else {
-            let pre = base_pre
-                .entry(rk)
-                .or_insert_with(|| precompute_arb_base(&r.root.base));
-            let t0 = t0_cache.get_or_eval(
-                r.root.base.roster,
-                r.root.base.avail[0],
-                r.root.base.avail[1],
-            )?;
-            let mut rboard_i32 = [0i32; CELLS];
-            let mut rterr_i32 = [0i32; CELLS];
-            for ci in 0..CELLS {
-                rboard_i32[ci] = i32::from(pre.turn.rboard[ci]);
-                rterr_i32[ci] = i32::from(pre.turn.rterr[ci]);
-            }
-            let m = Arc::new(ArbTurnMeta {
-                rboard: rboard_i32,
-                rterr: rterr_i32,
-                rtbl: roster_tbl_of(r.root.base.roster),
-                t0,
-                roster_hash64: r.root.base.roster.hash64,
-                avail: r.root.base.avail,
-            });
-            root_meta_map.insert(rk, Arc::clone(&m));
-            m
-        };
-        let src = match &r.trunk {
-            Some(t) => {
-                computed.push(None);
-                TrunkSrc::Given(t.clone())
-            }
-            None => {
-                T1_SRC[2].fetch_add(1, Relaxed);
-                let row = if let Some(&row) = root_row_map.get(&rk) {
-                    row
-                } else {
-                    T1_SRC[1].fetch_add(1, Relaxed);
-                    let pre = base_pre
-                        .entry(rk)
-                        .or_insert_with(|| precompute_arb_base(&r.root.base));
-                    arb.push_t1_row(&pre.turn, &meta.rtbl, &meta.t0, &mut b.rscal);
-                    let row = b.n1;
-                    b.n1 += 1;
-                    root_row_map.insert(rk, row);
-                    row
+    ARB_PREP_SCRATCH.with(|cell| -> Result<()> {
+        let mut ps = cell.borrow_mut();
+        let ps = &mut *ps;
+        ps.base_pre.clear();
+        ps.root_fp_map.clear();
+        ps.root_meta_map.clear();
+        ps.root_row_map.clear();
+
+        let res = (|| -> Result<()> {
+            for r in reqs {
+                let rk = turn_key_of(r.root);
+                let nk = turn_key_of(r.node);
+                let node_in = {
+                    let pre = ps
+                        .base_pre
+                        .entry(nk)
+                        .or_insert_with(|| precompute_arb_base(&r.node.base));
+                    arb_node_inputs_with_base(r.node, pre)
                 };
-                computed.push(Some(row));
-                TrunkSrc::Row(row)
+                let st = r.node.stage;
+                let kid_count = if arb_folded {
+                    let kid_start = arb.packed_kids.len();
+                    arb.packed_kids.extend(r.slots.iter().map(|&(c, s)| {
+                        let sl = net_slot_for(lv_slots, st, s) as usize;
+                        assert!(
+                            sl < lv_slots,
+                            "net_slot_for({lv_slots}, {st:?}, {s}) = {sl} >= lv_slots ({lv_slots})"
+                        );
+                        PackedKid::pack(c as usize, sl)
+                    }));
+                    let key = match (cache, &r.trunk) {
+                        (Some(c), Some(_)) => {
+                            let fp = *ps.root_fp_map.entry(rk).or_insert_with(|| {
+                                let pre = ps
+                                    .base_pre
+                                    .entry(rk)
+                                    .or_insert_with(|| precompute_arb_base(&r.root.base));
+                                arb_root_fp(
+                                    r.root.base.roster.hash64,
+                                    r.root.base.avail,
+                                    &pre.turn,
+                                )
+                            });
+                            let k = arb_t2_key(fp, &node_in, &arb.packed_kids[kid_start..]);
+                            if let Some(h) = c.get(k, value_prior_tau) {
+                                arb.packed_kids.truncate(kid_start);
+                                hits.push(Some(h));
+                                continue;
+                            }
+                            Some(k)
+                        }
+                        _ => None,
+                    };
+                    hits.push(None);
+                    keys.push(key);
+                    arb.packed_kids.len() - kid_start
+                } else {
+                    let kid_start = b.kids_flat.len();
+                    let ns = lv_slots as i32;
+                    b.kids_flat.extend(r.slots.iter().map(|&(c, s)| {
+                        let sl = net_slot_for(lv_slots, st, s) as usize;
+                        assert!(
+                            sl < lv_slots,
+                            "net_slot_for({lv_slots}, {st:?}, {s}) = {sl} >= lv_slots ({lv_slots})"
+                        );
+                        c as i32 * ns + sl as i32
+                    }));
+                    let key = match (cache, &r.trunk) {
+                        (Some(c), Some(_)) => {
+                            let fp = *ps.root_fp_map.entry(rk).or_insert_with(|| {
+                                let pre = ps
+                                    .base_pre
+                                    .entry(rk)
+                                    .or_insert_with(|| precompute_arb_base(&r.root.base));
+                                arb_root_fp(
+                                    r.root.base.roster.hash64,
+                                    r.root.base.avail,
+                                    &pre.turn,
+                                )
+                            });
+                            let k = arb_t2_key(fp, &node_in, &b.kids_flat[kid_start..]);
+                            if let Some(h) = c.get(k, value_prior_tau) {
+                                b.kids_flat.truncate(kid_start);
+                                hits.push(Some(h));
+                                continue;
+                            }
+                            Some(k)
+                        }
+                        _ => None,
+                    };
+                    hits.push(None);
+                    keys.push(key);
+                    b.kids_flat.len() - kid_start
+                };
+                let meta = if let Some(m) = ps.root_meta_map.get(&rk) {
+                    Arc::clone(m)
+                } else {
+                    let t0 = t0_cache.get_or_eval(
+                        r.root.base.roster,
+                        r.root.base.avail[0],
+                        r.root.base.avail[1],
+                    )?;
+                    let unfolded = if arb_folded {
+                        None
+                    } else {
+                        let pre = ps
+                            .base_pre
+                            .entry(rk)
+                            .or_insert_with(|| precompute_arb_base(&r.root.base));
+                        Some(Box::new(ArbTurnUnfolded {
+                            rboard: pre.turn.rboard.map(i32::from),
+                            rterr: pre.turn.rterr.map(i32::from),
+                        }))
+                    };
+                    let m = Arc::new(ArbTurnMeta {
+                        unfolded,
+                        t0,
+                        roster_hash64: r.root.base.roster.hash64,
+                        avail: r.root.base.avail,
+                    });
+                    ps.root_meta_map.insert(rk, Arc::clone(&m));
+                    m
+                };
+                let src = match &r.trunk {
+                    Some(t) => {
+                        computed.push(None);
+                        TrunkSrc::Given(t.clone())
+                    }
+                    None => {
+                        T1_SRC[2].fetch_add(1, Relaxed);
+                        let row = if let Some(&row) = ps.root_row_map.get(&rk) {
+                            row
+                        } else {
+                            T1_SRC[1].fetch_add(1, Relaxed);
+                            let pre = ps
+                                .base_pre
+                                .entry(rk)
+                                .or_insert_with(|| precompute_arb_base(&r.root.base));
+                            arb.push_t1_row(&pre.turn, Arc::clone(&meta.t0), &mut b.rscal);
+                            let row = b.n1;
+                            b.n1 += 1;
+                            ps.root_row_map.insert(rk, row);
+                            row
+                        };
+                        computed.push(Some(row));
+                        TrunkSrc::Row(row)
+                    }
+                };
+                b.trunk.push(src);
+                arb.push_t2_row(meta, &node_in, &mut b.nscal);
+                b.kids_len.push(kid_count as u32);
             }
-        };
-        b.trunk.push(src);
-        arb.push_t2_row(meta, &node_in, &mut b.nscal);
-        b.kids_len.push((b.kids_flat.len() - kid_start) as u32);
-    }
+            Ok(())
+        })();
+
+        ps.base_pre.clear();
+        ps.root_fp_map.clear();
+        ps.root_meta_map.clear();
+        ps.root_row_map.clear();
+        res
+    })?;
 
     for &i in &live_val_only {
         let s = states[i];
         let turn = arb_turn_inputs(&s.base);
-        let rtbl = roster_tbl_of(s.base.roster);
         let t0 = t0_cache.get_or_eval(s.base.roster, s.base.avail[0], s.base.avail[1])?;
-        arb.push_t1_row(&turn, &rtbl, &t0, &mut b.rscal);
+        arb.push_t1_row(&turn, t0, &mut b.rscal);
         b.n1 += 1;
     }
     b.n1_val_only = live_val_only.len();
@@ -7858,6 +8770,7 @@ impl LatticeEval for OrtLatticeEval {
                 states,
                 state_trunks,
                 self.lv_slots,
+                self.arb_folded,
                 self.value_prior_tau,
                 t0,
                 cache.as_deref(),
@@ -7941,23 +8854,29 @@ fn unpack(
     debug_assert_eq!(o.h.len(), n1_tr);
     let mut at = 0usize;
     let mut out = Vec::with_capacity(n_reqs);
+    let (v1_tr, v1_vo) = o.v1_slices(n1_tr);
+    let o_kids_len = o.kids_len_slice();
+    let o_value = o.value_slice();
+    let o_logit = o.logit_slice();
+    let o_v2 = o.v2_slice();
+    let o_energy = o.energy_slice();
     for i in 0..n_reqs {
-        let k = o.kids_len[i] as usize;
-        let val_slice = &o.value[at..at + k];
+        let k = o_kids_len[i] as usize;
+        let val_slice = &o_value[at..at + k];
         let values = val_slice.to_vec();
         let logits = if value_prior_tau > 0.0 {
             val_slice.iter().map(|v| v / value_prior_tau).collect()
         } else if prior_temp != 1.0 {
-            o.logit[at..at + k].iter().map(|l| l / prior_temp).collect()
+            o_logit[at..at + k].iter().map(|l| l / prior_temp).collect()
         } else {
-            o.logit[at..at + k].to_vec()
+            o_logit[at..at + k].to_vec()
         };
         at += k;
         out.push(ExpandOut {
             logits,
             values,
-            value: o.v2[i],
-            energy: o.energy.get(i).copied().unwrap_or(f32::NAN),
+            value: o_v2[i],
+            energy: o_energy.get(i).copied().unwrap_or(f32::NAN),
             trunk: computed[i].map(|r| o.h[r].clone()),
         });
     }
@@ -7967,13 +8886,13 @@ fn unpack(
         .collect();
     for (j, &i) in live_trunk.iter().enumerate() {
         vals[i] = ValueOut {
-            v: o.v1[j],
+            v: v1_tr[j],
             trunk: Some(o.h[j].clone()),
         };
     }
     for (j, &i) in live_val_only.iter().enumerate() {
         vals[i] = ValueOut {
-            v: o.v1[n1_tr + j],
+            v: v1_vo[j],
             trunk: None,
         };
     }
@@ -8031,6 +8950,7 @@ mod tests {
             kids_len: b.kids_len.clone(),
             v2: scratch.out_v2[..n2].to_vec(),
             energy: scratch.out_energy[..n2].to_vec(),
+            shared: None,
             recycle: None,
         })
     }
@@ -10142,6 +11062,7 @@ mod tests {
                         kids_len: opt_all.kids_len.clone(),
                         v2: raw_v2.clone(),
                         energy: raw_en.clone(),
+                        shared: None,
                         recycle: recycled.pop().map(|(b, _)| b),
                     };
                     let (outs, vals) =
@@ -10275,13 +11196,19 @@ mod tests {
         // `unpack` recycled `(batch, out)` and cleared `out.h` -> zero Trunk Arc leaks!
         assert_eq!(Arc::strong_count(&tr), 1);
 
-        // Next take_bundle() reuses the pooled capacities without re-allocating.
+        // Next take_bundle() reuses the pooled Batch capacities without re-allocating,
+        // and the runner's `out_pool` reclaimed the `SharedBatchOut` once `unpack` dropped `o`.
         let reused = take_bundle();
         assert!(reused.batch.ridx.capacity() >= 3);
-        assert!(reused.out.logit.capacity() >= 3);
-        assert!(reused.out.value.capacity() >= 3);
+        assert!(reused.out.shared.is_none());
         assert!(reused.out.h.is_empty());
         assert!(reused.out.recycle.is_none());
+        {
+            let pool = scratch.out_pool.lock().unwrap();
+            assert_eq!(pool.len(), 1);
+            assert!(pool[0].logit.capacity() >= 3);
+            assert!(pool[0].value.capacity() >= 3);
+        }
 
         // Oversized Outs are NOT retained in TLS, and trunks inside are still cleared.
         let mut big_out = Outs::default();
@@ -10868,9 +11795,10 @@ mod tests {
                     }
                     let sl = enqueue_on_with(&qc, batch, out, single_us);
                     let o = sl.recv().expect("recv ok");
-                    assert_eq!(o.v2.len(), 4);
+                    let v2 = o.v2_slice();
+                    assert_eq!(v2.len(), 4);
                     for r in 0..4 {
-                        assert_eq!(o.v2[r].to_bits(), ((wid * 100 + it * 10 + r) as f32).to_bits());
+                        assert_eq!(v2[r].to_bits(), ((wid * 100 + it * 10 + r) as f32).to_bits());
                     }
                 }
             }));
@@ -10890,7 +11818,7 @@ mod tests {
         batch.kids_len.push(1);
         let sl = enqueue_on_with(&q, batch, out, single_us);
         let o = sl.recv().expect("lone submit ok");
-        assert_eq!(o.v2, [999.0]);
+        assert_eq!(o.v2_slice(), [999.0]);
 
         {
             let _g = q.q.lock().unwrap();
@@ -11297,6 +12225,7 @@ mod tests {
                             kids_len: all.kids_len[o2..o2 + m2].to_vec(),
                             v2: scratch.out_v2[o2..o2 + m2].to_vec(),
                             energy: scratch.out_energy[o2..o2 + m2].to_vec(),
+                            shared: None,
                             recycle: None,
                         };
                         o2 += m2;
@@ -11359,7 +12288,7 @@ mod tests {
                     for sl in opt_slots {
                         debug_assert!(sl.is_ready());
                         let mut o = sl.recv().unwrap();
-                        sink = sink.wrapping_add(o.logit.len() as u64);
+                        sink = sink.wrapping_add(o.logit_slice().len() as u64);
                         let b = o.recycle.take().unwrap();
                         o.clear();
                         pool.push((b, o));
@@ -11465,6 +12394,7 @@ mod tests {
                             kids_len: all.kids_len[o2..o2 + m2].to_vec(),
                             v2: scratch.out_v2[o2..o2 + m2].to_vec(),
                             energy: scratch.out_energy[o2..o2 + m2].to_vec(),
+                            shared: None,
                             recycle: None,
                         };
                         o2 += m2;
@@ -11510,7 +12440,7 @@ mod tests {
                     for sl in opt_slots {
                         debug_assert!(sl.is_ready());
                         let mut o = sl.recv().unwrap();
-                        sink = sink.wrapping_add(o.logit.len() as u64);
+                        sink = sink.wrapping_add(o.logit_slice().len() as u64);
                         let b = o.recycle.take().unwrap();
                         o.clear();
                         pool.push((b, o));
@@ -12058,17 +12988,24 @@ mod tests {
         let mut hs_cache = HsCache::new(16);
         let shared_tr: Trunk = Arc::from(vec![f16::ZERO; 4]);
         let make_meta = |r: RosterRef, av: [u32; 2], t: &ArbTurnInputs| -> Arc<ArbTurnMeta> {
+            let rtbl = roster_tbl_of(r);
+            let mut rtbl_flat = [0.0f32; MAX_ROSTER_SLOTS * D_UNIT];
+            for (s, row) in rtbl.iter().enumerate() {
+                rtbl_flat[s * D_UNIT..(s + 1) * D_UNIT].copy_from_slice(row);
+            }
             Arc::new(ArbTurnMeta {
-                roster_hash64: r.hash64,
-                avail: av,
-                rboard: t.rboard.map(i32::from),
-                rterr: t.rterr.map(i32::from),
-                rtbl: roster_tbl_of(r),
+                unfolded: Some(Box::new(ArbTurnUnfolded {
+                    rboard: t.rboard.map(i32::from),
+                    rterr: t.rterr.map(i32::from),
+                })),
                 t0: Arc::new(T0Out {
                     ctx: [0.0; T0_CTX_DIM],
                     slot: [[0.0; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
+                    rtbl_flat,
                     folded: None,
                 }),
+                roster_hash64: r.hash64,
+                avail: av,
             })
         };
         let trunks = [TrunkSrc::Given(Arc::clone(&shared_tr)), TrunkSrc::Given(Arc::clone(&shared_tr))];
@@ -12435,12 +13372,11 @@ mod tests {
         let tr1: Trunk = Arc::from(vec![f16::from_f32(2.0); c_hs * CELLS]);
         let mk_meta = |tag: f32, hash: u64| -> Arc<ArbTurnMeta> {
             Arc::new(ArbTurnMeta {
-                rboard: [0; CELLS],
-                rterr: [0; CELLS],
-                rtbl: [[0.0; D_UNIT]; MAX_ROSTER_SLOTS],
+                unfolded: None,
                 t0: Arc::new(T0Out {
                     ctx: [0.0; T0_CTX_DIM],
                     slot: [[0.0; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
+                    rtbl_flat: [0.0; MAX_ROSTER_SLOTS * D_UNIT],
                     folded: Some(T0Folded {
                         final48: vec![f16::from_f32(tag); ARB_FINAL_LUT_ROWS * c_hs],
                         reinf48: vec![f16::from_f32(tag + 1.0); ARB_REINF_LUT_ROWS * c_hs],
@@ -12719,6 +13655,384 @@ mod tests {
                 assert!(got_kmv[5..].iter().all(|&x| x.to_bits() == 0));
             }
         }
+    }
+
+    #[test]
+    fn packed_kid_direct_to_slab_bit_exact_all_slots() {
+        // 1. Exhaustive bit-exact verification across ALL `CELLS * NET_SLOTS_ARB` slots and multiple rows.
+        for row in [0usize, 1, 7, 255] {
+            for cell in 0..CELLS {
+                for slot in 0..NET_SLOTS_ARB {
+                    let want = pack_arb_folded_kid(row, cell, slot);
+                    let pk = PackedKid::pack(cell, slot);
+                    let got = pk.unpack(row);
+                    assert_eq!(got.0, want.0, "k_slot mismatch row={row} cell={cell} slot={slot}");
+                    assert_eq!(got.1, want.1, "k_src mismatch row={row} cell={cell} slot={slot}");
+                    assert_eq!(got.2, want.2, "k_dst mismatch row={row} cell={cell} slot={slot}");
+                    assert_eq!(
+                        got.3.to_bits(),
+                        want.3.to_bits(),
+                        "k_mv_scale mismatch row={row} cell={cell} slot={slot}"
+                    );
+                    assert_eq!(got.4, want.4, "k_sp_idx mismatch row={row} cell={cell} slot={slot}");
+                    assert_eq!(
+                        got.5.to_bits(),
+                        want.5.to_bits(),
+                        "k_sp_mask mismatch row={row} cell={cell} slot={slot}"
+                    );
+                    // Also check `from_flat` round-trip.
+                    assert_eq!(
+                        PackedKid::from_flat((cell * NET_SLOTS_ARB + slot) as i32),
+                        pk
+                    );
+                }
+            }
+        }
+
+        // 2. Direct-to-slab packing (`pack_folded_kids_to_slab` + `pack_slab_u8_to_*_tail`)
+        //    produces 100% bit-exact bytes in a 256B-aligned slab vs `prepare_t2_folded_kids`
+        //    + `pack_slab_zero_tail` across multi-row batches, 0-kid rows, single-row split, and tails.
+        let mut all_packed = Vec::with_capacity(CELLS * NET_SLOTS_ARB);
+        let mut all_flat = Vec::with_capacity(CELLS * NET_SLOTS_ARB);
+        for cell in 0..CELLS {
+            for slot in 0..NET_SLOTS_ARB {
+                all_packed.push(PackedKid::pack(cell, slot));
+                all_flat.push((cell * NET_SLOTS_ARB + slot) as i32);
+            }
+        }
+        // Distribute all `CELLS * NET_SLOTS_ARB` kids across rows (including an empty 0-kid row).
+        let mut kids_len = Vec::new();
+        let mut rem = all_packed.len();
+        let mut r_idx = 0usize;
+        while rem > 0 {
+            if r_idx == 2 {
+                kids_len.push(0u32);
+            } else {
+                let take = rem.min(137);
+                kids_len.push(take as u32);
+                rem -= take;
+            }
+            r_idx += 1;
+        }
+        let n_rows = kids_len.len();
+        let cap_rows = n_rows + 3;
+        let cap_t = all_packed.len() + 19;
+        let (offs, in_bytes, _) =
+            t2_slab_layout(cap_rows, cap_t, N_GLOBAL_SCALARS, true, true, true);
+
+        let nfinal_u8: Vec<u8> = (0..n_rows * CELLS).map(|i| (i % 27) as u8).collect();
+        let nflags_u8: Vec<u8> = (0..n_rows * CELLS).map(|i| (i % 32) as u8).collect();
+        let nreinf_u8: Vec<u8> = (0..n_rows * MAX_ROSTER_SLOTS * 2)
+            .map(|i| (i % 9) as u8)
+            .collect();
+        let nfinal_i32: Vec<i32> = nfinal_u8.iter().map(|&x| i32::from(x)).collect();
+        let nflags_i32: Vec<i32> = nflags_u8.iter().map(|&x| i32::from(x)).collect();
+        let nreinf_f32: Vec<f32> = nreinf_u8.iter().map(|&x| f32::from(x)).collect();
+        let hidx: Vec<i32> = (0..n_rows as i32).collect();
+        let nscal: Vec<f32> = (0..n_rows * N_GLOBAL_SCALARS)
+            .map(|i| (i as f32) * 0.125)
+            .collect();
+
+        let b_packed = Batch {
+            kids_len: kids_len.clone(),
+            slots: NET_SLOTS_ARB,
+            arb: Some(ArbBatch {
+                packed_kids: all_packed.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let b_flat = Batch {
+            kids_flat: all_flat.clone(),
+            kids_len: kids_len.clone(),
+            slots: NET_SLOTS_ARB,
+            ..Default::default()
+        };
+
+        // Reference slab packed via `prepare_t2_folded_kids` (from `kids_flat`) + `pack_slab_zero_tail`.
+        let mut scratch = RunScratch::default();
+        let (out_len, k1) = prepare_t2_folded_kids(&b_flat, 0, n_rows, 0, 0, &mut scratch);
+        assert_eq!(out_len, all_flat.len());
+        assert_eq!(k1, all_flat.len());
+
+        // Allocate 256B-aligned buffers (sentinel-filled with 0xA5 so every tail zero is verified!).
+        let mut ref_backing = vec![0xA5u8; in_bytes + 256];
+        let mut got_backing = vec![0xA5u8; in_bytes + 256];
+        let ref_align = (256 - (ref_backing.as_ptr() as usize % 256)) % 256;
+        let got_align = (256 - (got_backing.as_ptr() as usize % 256)) % 256;
+        let ref_base = unsafe { ref_backing.as_mut_ptr().add(ref_align) };
+        let got_base = unsafe { got_backing.as_mut_ptr().add(got_align) };
+
+        // SAFETY: both pointers are 256B-aligned with `in_bytes` writable bytes.
+        unsafe {
+            pack_slab_i32_tail(ref_base, offs.hidx, &hidx, cap_rows, hidx[0]);
+            pack_slab_zero_tail(ref_base, offs.nfinal, &nfinal_i32, cap_rows * CELLS);
+            pack_slab_zero_tail(ref_base, offs.nflags, &nflags_i32, cap_rows * CELLS);
+            pack_slab_zero_tail(
+                ref_base,
+                offs.nreinf,
+                &nreinf_f32,
+                cap_rows * MAX_ROSTER_SLOTS * 2,
+            );
+            pack_slab_zero_tail(ref_base, offs.nscal, &nscal, cap_rows * N_GLOBAL_SCALARS);
+            pack_slab_zero_tail(ref_base, offs.k_slot, &scratch.k_slot, cap_t);
+            pack_slab_zero_tail(ref_base, offs.k_src, &scratch.k_src, cap_t);
+            pack_slab_zero_tail(ref_base, offs.k_dst, &scratch.k_dst, cap_t);
+            pack_slab_zero_tail(ref_base, offs.k_mv_scale, &scratch.k_mv_scale, cap_t);
+            pack_slab_zero_tail(ref_base, offs.k_sp_idx, &scratch.k_sp_idx, cap_t);
+            pack_slab_zero_tail(ref_base, offs.k_sp_mask, &scratch.k_sp_mask, cap_t);
+
+            pack_slab_i32_tail(got_base, offs.hidx, &hidx, cap_rows, hidx[0]);
+            pack_slab_u8_to_i32_tail(got_base, offs.nfinal, &nfinal_u8, cap_rows * CELLS);
+            pack_slab_u8_to_i32_tail(got_base, offs.nflags, &nflags_u8, cap_rows * CELLS);
+            pack_slab_u8_to_f32_tail(
+                got_base,
+                offs.nreinf,
+                &nreinf_u8,
+                cap_rows * MAX_ROSTER_SLOTS * 2,
+            );
+            pack_slab_zero_tail(got_base, offs.nscal, &nscal, cap_rows * N_GLOBAL_SCALARS);
+            pack_folded_kids_to_slab(
+                got_base,
+                &offs,
+                cap_t,
+                FoldedKidsSrc::from_batch_rows(&b_packed, 0, n_rows, 0),
+            );
+        }
+        assert_eq!(
+            &got_backing[got_align..got_align + in_bytes],
+            &ref_backing[ref_align..ref_align + in_bytes],
+            "direct-to-slab PackedKid + u8-widen bytes must be 100% bit-exact"
+        );
+
+        // 3. Single-row split slice and 0-kid chunk direct-to-slab parity.
+        let (offs_sr, sr_bytes, _) = t2_slab_layout(1, 32, N_GLOBAL_SCALARS, true, true, true);
+        let mut sr_ref = vec![0x5Au8; sr_bytes + 256];
+        let mut sr_got = vec![0x5Au8; sr_bytes + 256];
+        let sr_ra = (256 - (sr_ref.as_ptr() as usize % 256)) % 256;
+        let sr_ga = (256 - (sr_got.as_ptr() as usize % 256)) % 256;
+        let sr_rb = unsafe { sr_ref.as_mut_ptr().add(sr_ra) };
+        let sr_gb = unsafe { sr_got.as_mut_ptr().add(sr_ga) };
+
+        let _ = prepare_t2_folded_kids_slice(&all_flat[100..121], 0, &mut scratch);
+        unsafe {
+            pack_slab_zero_tail(sr_rb, offs_sr.k_slot, &scratch.k_slot, 32);
+            pack_slab_zero_tail(sr_rb, offs_sr.k_src, &scratch.k_src, 32);
+            pack_slab_zero_tail(sr_rb, offs_sr.k_dst, &scratch.k_dst, 32);
+            pack_slab_zero_tail(sr_rb, offs_sr.k_mv_scale, &scratch.k_mv_scale, 32);
+            pack_slab_zero_tail(sr_rb, offs_sr.k_sp_idx, &scratch.k_sp_idx, 32);
+            pack_slab_zero_tail(sr_rb, offs_sr.k_sp_mask, &scratch.k_sp_mask, 32);
+
+            pack_folded_kids_to_slab(
+                sr_gb,
+                &offs_sr,
+                32,
+                FoldedKidsSrc::from_batch_single_row(&b_packed, 100, 121),
+            );
+        }
+        for (off, bytes) in [
+            (offs_sr.k_slot, 32 * size_of::<i32>()),
+            (offs_sr.k_src, 32 * size_of::<i32>()),
+            (offs_sr.k_dst, 32 * size_of::<i32>()),
+            (offs_sr.k_mv_scale, 32 * size_of::<f32>()),
+            (offs_sr.k_sp_idx, 32 * size_of::<i32>()),
+            (offs_sr.k_sp_mask, 32 * size_of::<f32>()),
+        ] {
+            assert_eq!(
+                &sr_got[sr_ga + off..sr_ga + off + bytes],
+                &sr_ref[sr_ra + off..sr_ra + off + bytes]
+            );
+        }
+
+        // Empty 0-kid row fills all `cap_t` kid slots with zero.
+        unsafe {
+            pack_folded_kids_to_slab(
+                sr_gb,
+                &offs_sr,
+                32,
+                FoldedKidsSrc::from_batch_rows(&b_packed, 2, 3, 274),
+            );
+        }
+        for (off, bytes) in [
+            (offs_sr.k_slot, 32 * size_of::<i32>()),
+            (offs_sr.k_src, 32 * size_of::<i32>()),
+            (offs_sr.k_dst, 32 * size_of::<i32>()),
+            (offs_sr.k_mv_scale, 32 * size_of::<f32>()),
+            (offs_sr.k_sp_idx, 32 * size_of::<i32>()),
+            (offs_sr.k_sp_mask, 32 * size_of::<f32>()),
+        ] {
+            assert!(
+                sr_got[sr_ga + off..sr_ga + off + bytes]
+                    .iter()
+                    .all(|&b| b == 0),
+                "0-kid chunk must zero-fill all kid buffers"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_batch_out_arb_merge_split_and_single_job_zero_copy() {
+        BATCH_POOL.with(|p| p.borrow_mut().clear());
+        let mk_t0 = |tag: f32| -> Arc<T0Out> {
+            let mut rtbl_flat = [0.0f32; MAX_ROSTER_SLOTS * D_UNIT];
+            for (i, x) in rtbl_flat.iter_mut().enumerate() {
+                *x = tag + (i as f32) * 0.01;
+            }
+            let mut ctx = [0.0f32; T0_CTX_DIM];
+            for (i, x) in ctx.iter_mut().enumerate() {
+                *x = tag - (i as f32) * 0.1;
+            }
+            Arc::new(T0Out {
+                ctx,
+                slot: [[tag; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
+                rtbl_flat,
+                folded: None,
+            })
+        };
+        let t0_a = mk_t0(1.0);
+        let t0_b = mk_t0(2.0);
+        let tr0: Trunk = vec![f16::from_f32(1.5); 8].into();
+        let tr1: Trunk = vec![f16::from_f32(2.5); 8].into();
+
+        // Build 2 arb_folded jobs (with both trunk-needed and value-only T1 rows + packed_kids T2 rows).
+        let mk_arb_job = |t0: &Arc<T0Out>, base_val: u8, pk_start: usize| -> (Job, Arc<ReplySlot>) {
+            let mut b = Batch::default();
+            b.n1 = 2;
+            b.n1_val_only = 1;
+            b.n_scalars = N_GLOBAL_SCALARS;
+            b.slots = NET_SLOTS_ARB;
+            b.rscal.extend(repeat_n(base_val as f32, 2 * N_GLOBAL_SCALARS));
+            b.nscal.extend(repeat_n((base_val + 10) as f32, N_GLOBAL_SCALARS));
+            b.trunk.push(TrunkSrc::Row(0));
+            b.kids_len.push(3);
+            let mut arb = ArbBatch::default();
+            arb.rboard.extend(repeat_n(base_val, 2 * CELLS));
+            arb.rterr.extend(repeat_n(base_val + 1, 2 * CELLS));
+            arb.rreinf
+                .extend(repeat_n(base_val + 2, 2 * MAX_ROSTER_SLOTS * 2));
+            arb.t1_t0.push(Arc::clone(t0));
+            arb.t1_t0.push(Arc::clone(t0));
+            arb.turn_meta.push(Arc::new(ArbTurnMeta {
+                unfolded: None,
+                t0: Arc::clone(t0),
+                roster_hash64: u64::from(base_val),
+                avail: [CLASSIC_AVAIL; 2],
+            }));
+            arb.nfinal.extend(repeat_n(base_val + 3, CELLS));
+            arb.nflags.extend(repeat_n(base_val + 4, CELLS));
+            arb.nreinf
+                .extend(repeat_n(base_val + 5, MAX_ROSTER_SLOTS * 2));
+            for i in 0..3 {
+                arb.packed_kids
+                    .push(PackedKid::pack(pk_start + i, MOVE_OFF + i));
+            }
+            b.arb = Some(arb);
+            let (tx, sl) = ReplySlot::new();
+            (
+                Job {
+                    batch: b,
+                    out: Outs::default(),
+                    tx,
+                },
+                sl,
+            )
+        };
+
+        let (j0, sl0) = mk_arb_job(&t0_a, 1, 0);
+        let (j1, sl1) = mk_arb_job(&t0_b, 2, 5);
+        let mut jobs = vec![j0, j1];
+        let mut sizes = Vec::new();
+        let mut txs = Vec::new();
+        let mut recycled = Vec::new();
+        let mut all = Batch::default();
+        merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
+
+        assert_eq!(all.n1, 4);
+        assert_eq!(all.n1_trunks(), 2);
+        assert_eq!(all.n1_val_only, 2);
+        assert_eq!(all.total_kids(), 6);
+        let arb_all = all.arb.as_ref().unwrap();
+        assert_eq!(arb_all.packed_kids.len(), 6);
+        assert_eq!(arb_all.t1_t0.len(), 4);
+        assert!(all.kids_flat.is_empty());
+
+        // Verify `pack_slab_t1_rtbl_tail` + `pack_slab_t1_ctx_tail` match `flatten_t1_t0`.
+        let (o1, b1_bytes, _) = t1_slab_layout(6, 48, N_GLOBAL_SCALARS, true);
+        let mut t1_slab = vec![0xCCu8; b1_bytes + 256];
+        let a1 = (256 - (t1_slab.as_ptr() as usize % 256)) % 256;
+        let p1 = unsafe { t1_slab.as_mut_ptr().add(a1) };
+        let mut scratch = RunScratch::default();
+        flatten_t1_t0(
+            &arb_all.t1_t0,
+            &mut scratch.widen_f32_b,
+            &mut scratch.widen_f32_c,
+        );
+        unsafe {
+            pack_slab_t1_rtbl_tail(p1, o1.rtbl, &arb_all.t1_t0, 6);
+            pack_slab_t1_ctx_tail(p1, o1.rt0_ctx, &arb_all.t1_t0, 6);
+            let got_rtbl = from_raw_parts(
+                p1.add(o1.rtbl) as *const f32,
+                6 * MAX_ROSTER_SLOTS * D_UNIT,
+            );
+            let got_ctx = from_raw_parts(p1.add(o1.rt0_ctx) as *const f32, 6 * T0_CTX_DIM);
+            assert_eq!(&got_rtbl[..scratch.widen_f32_b.len()], &scratch.widen_f32_b);
+            assert!(got_rtbl[scratch.widen_f32_b.len()..].iter().all(|&x| x == 0.0));
+            assert_eq!(&got_ctx[..scratch.widen_f32_c.len()], &scratch.widen_f32_c);
+            assert!(got_ctx[scratch.widen_f32_c.len()..].iter().all(|&x| x == 0.0));
+        }
+
+        // Populate synthetic runner outputs and run zero-copy `split_outputs`.
+        scratch.out_v1 = vec![10.0, 20.0, 11.0, 21.0];
+        scratch.out_h = vec![tr0.clone(), tr1.clone()];
+        scratch.out_logit = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+        scratch.out_value = vec![1.1, 1.2, 1.3, 2.1, 2.2, 2.3];
+        scratch.out_v2 = vec![-0.5, 0.75];
+        scratch.out_energy = vec![3.0, 4.0];
+
+        split_outputs(&all, &mut scratch, &sizes, &mut txs, &mut recycled);
+        assert!(scratch.out_pool.lock().unwrap().is_empty());
+
+        let o0 = sl0.recv().unwrap();
+        let o1_out = sl1.recv().unwrap();
+        let (e0, v0) = unpack(o0, 1, 1, &[Some(0)], &[0.0, 0.0], &[0], &[1], 0.0, 1.0);
+        // Pool still empty because `o1_out` still holds the second Arc to `SharedOutLease`.
+        assert!(scratch.out_pool.lock().unwrap().is_empty());
+        let (e1, v1) = unpack(o1_out, 1, 1, &[Some(0)], &[0.0, 0.0], &[0], &[1], 0.0, 1.0);
+        // Once both workers unpack and drop `SharedOutSlice`, buffer returns to `out_pool`!
+        assert_eq!(scratch.out_pool.lock().unwrap().len(), 1);
+
+        assert_eq!(e0[0].logits, [0.1, 0.2, 0.3]);
+        assert_eq!(e0[0].values, [1.1, 1.2, 1.3]);
+        assert_eq!(e0[0].value, -0.5);
+        assert_eq!(e0[0].energy, 3.0);
+        assert_eq!(v0[0].v, 10.0);
+        assert_eq!(v0[1].v, 11.0);
+
+        assert_eq!(e1[0].logits, [0.4, 0.5, 0.6]);
+        assert_eq!(e1[0].values, [2.1, 2.2, 2.3]);
+        assert_eq!(e1[0].value, 0.75);
+        assert_eq!(e1[0].energy, 4.0);
+        assert_eq!(v1[0].v, 20.0);
+        assert_eq!(v1[1].v, 21.0);
+
+        // Single-job zero-copy `split_outputs_single` path.
+        let (j_single, sl_single) = mk_arb_job(&t0_a, 3, 2);
+        scratch.out_v1 = vec![30.0, 31.0];
+        scratch.out_h = vec![tr0.clone()];
+        scratch.out_logit = vec![9.1, 9.2, 9.3];
+        scratch.out_value = vec![8.1, 8.2, 8.3];
+        scratch.out_v2 = vec![0.25];
+        scratch.out_energy = vec![-1.5];
+        split_outputs_single(j_single, &mut scratch);
+        let o_s = sl_single.recv().unwrap();
+        let (e_s, v_s) = unpack(o_s, 1, 1, &[Some(0)], &[0.0, 0.0], &[0], &[1], 0.0, 1.0);
+        assert_eq!(e_s[0].logits, [9.1, 9.2, 9.3]);
+        assert_eq!(e_s[0].values, [8.1, 8.2, 8.3]);
+        assert_eq!(e_s[0].value, 0.25);
+        assert_eq!(e_s[0].energy, -1.5);
+        assert_eq!(v_s[0].v, 30.0);
+        assert_eq!(v_s[1].v, 31.0);
+        assert_eq!(scratch.out_pool.lock().unwrap().len(), 1);
     }
 }
 

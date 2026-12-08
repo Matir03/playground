@@ -1268,6 +1268,288 @@ fn arb_decided_arrays(
     }
 }
 
+/// Single-pass fused computation of `nfinal`, `nflags`, `nreinf`, and `sc` for `arb24`.
+/// Scans each of `d.fated`, `d.movers`, and `d.spawns` at most once (eliminating
+/// duplicate bitboard scans and `move_dest_opt` calls) while staying bit-exact with
+/// separate [`arb_decided_arrays`] + `arb_scalars_with_board`.
+fn arb_decided_and_scalars_with_board(
+    base: &MinionsState,
+    d: &Decided,
+    board: Option<BoardSummary>,
+    nfinal: &mut [u8; NUM_CELLS],
+    nflags: &mut [u8; NUM_CELLS],
+    nreinf: &mut [[u8; 2]; MAX_ROSTER_SLOTS],
+    sc: &mut [f32; N_GLOBAL_SCALARS],
+) {
+    nfinal.fill(0);
+    nflags.fill(0);
+    let mut money = base.money;
+    let mut reinf = base.reinforcements;
+
+    let (mut nw, my_bb, opp_bb, my_necro, opp_necro) = match board {
+        Some((board_nw, base_my_bb, base_opp_bb, base_my_necro, base_opp_necro, false)) => {
+            let mut nw = board_nw;
+            let mut opp_bb = base_opp_bb;
+            let mut opp_necro = base_opp_necro;
+            for e in cells(d.fated) {
+                let t = d.spec.targets[e as usize];
+                let cell = base.cells[e as usize];
+                match t {
+                    TARGET_STAY => {
+                        nflags[e as usize] |= NFLAG_STAY;
+                    }
+                    TARGET_KILL => {
+                        nflags[e as usize] |= NFLAG_KILL;
+                        if cell != 0 {
+                            let side = usize::from(cell_side(cell));
+                            money[side] = money[side].saturating_add(cell_rebate(base, cell));
+                            if has(base_opp_bb, e) {
+                                nw[1] -= cell_cost(base, cell);
+                                opp_bb &= !bit(e);
+                                if base_opp_necro == Some(e) {
+                                    opp_necro = None;
+                                }
+                            }
+                        }
+                    }
+                    TARGET_UNSUMMON => {
+                        nflags[e as usize] |= NFLAG_UNSUMMON;
+                        if cell != 0 {
+                            let side = usize::from(cell_side(cell));
+                            let u_idx = cell_unit(cell).index();
+                            if u_idx > 0 {
+                                reinf[side][u_idx - 1] =
+                                    reinf[side][u_idx - 1].saturating_add(1);
+                            }
+                            if has(base_opp_bb, e) {
+                                nw[1] -= cell_cost(base, cell);
+                                opp_bb &= !bit(e);
+                                if base_opp_necro == Some(e) {
+                                    opp_necro = None;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let moved_my = base_my_bb & d.movers;
+            let mut my_bb = base_my_bb & !moved_my;
+            let mut my_necro = base_my_necro;
+            for f in cells(d.movers) {
+                nflags[f as usize] |= NFLAG_DECIDED;
+                let k = d.spec.moves[f as usize];
+                let is_my = has(base_my_bb, f);
+                if k == MOVE_EXILE {
+                    if is_my {
+                        nw[0] -= cell_cost(base, base.cells[f as usize]);
+                        if base_my_necro == Some(f) {
+                            my_necro = None;
+                        }
+                    }
+                    continue;
+                }
+                let dest = if k == NO_MOVE {
+                    f
+                } else {
+                    move_dest_opt(f as usize, k).map_or(NO_CELL, |x| x as u8)
+                };
+                if (dest as usize) < NUM_CELLS {
+                    let cell = base.cells[f as usize];
+                    if cell != 0 {
+                        nfinal[dest as usize] = 1 + cell_unit(cell).0;
+                    }
+                    if is_my {
+                        my_bb |= bit(dest);
+                        if base_my_necro == Some(f) {
+                            my_necro = Some(dest);
+                        }
+                    }
+                } else if is_my && base_my_necro == Some(f) {
+                    my_necro = None;
+                }
+            }
+
+            for c in cells(d.spawns) {
+                let code = d.spec.spawns[c as usize];
+                if code == 0 {
+                    nflags[c as usize] |= NFLAG_SPAWN_SKIP;
+                    continue;
+                }
+                if (code as usize) >= NUM_UNITS {
+                    continue;
+                }
+                nfinal[c as usize] = 1 + code;
+                nflags[c as usize] |= NFLAG_SPAWNED;
+                let slot = code as usize - 1;
+                let cost = base.stats(Unit(code)).cost;
+                if reinf[0][slot] > 0 {
+                    reinf[0][slot] -= 1;
+                } else {
+                    money[0] = money[0].saturating_sub(cost);
+                }
+                nw[0] += cost as i32;
+                my_bb |= bit(c);
+            }
+
+            (nw, my_bb, opp_bb, my_necro, opp_necro)
+        }
+        _ => {
+            for e in cells(d.fated) {
+                let t = d.spec.targets[e as usize];
+                let cell = base.cells[e as usize];
+                match t {
+                    TARGET_STAY => {
+                        nflags[e as usize] |= NFLAG_STAY;
+                    }
+                    TARGET_KILL => {
+                        nflags[e as usize] |= NFLAG_KILL;
+                        if cell != 0 {
+                            let side = usize::from(cell_side(cell));
+                            money[side] = money[side].saturating_add(cell_rebate(base, cell));
+                        }
+                    }
+                    TARGET_UNSUMMON => {
+                        nflags[e as usize] |= NFLAG_UNSUMMON;
+                        if cell != 0 {
+                            let side = usize::from(cell_side(cell));
+                            let u_idx = cell_unit(cell).index();
+                            if u_idx > 0 {
+                                reinf[side][u_idx - 1] =
+                                    reinf[side][u_idx - 1].saturating_add(1);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut nw = [0i32; 2];
+            let mut my_bb: Bb = 0;
+            let mut opp_bb: Bb = 0;
+            let mut my_necro: Option<u8> = None;
+            let mut opp_necro: Option<u8> = None;
+            let mut handled_movers: Bb = 0;
+            for c in cells(byte_mask(&base.cells, 1, 2 * NUM_UNITS as u8)) {
+                let cell = base.cells[c as usize];
+                if cell <= NUM_UNITS as u8 {
+                    if has(d.movers, c) {
+                        handled_movers |= bit(c);
+                        nflags[c as usize] |= NFLAG_DECIDED;
+                        let k = d.spec.moves[c as usize];
+                        if k == MOVE_EXILE {
+                            continue;
+                        }
+                        nw[0] += cell_cost(base, cell);
+                        let dest = if k == NO_MOVE {
+                            c
+                        } else {
+                            move_dest_opt(c as usize, k).map_or(NO_CELL, |x| x as u8)
+                        };
+                        if (dest as usize) < NUM_CELLS {
+                            nfinal[dest as usize] = 1 + cell_unit(cell).0;
+                            my_bb |= bit(dest);
+                            if cell == 1 {
+                                my_necro = Some(dest);
+                            }
+                        }
+                    } else {
+                        nw[0] += cell_cost(base, cell);
+                        my_bb |= bit(c);
+                        if cell == 1 {
+                            my_necro = Some(c);
+                        }
+                    }
+                } else {
+                    let removed = has(d.fated, c)
+                        && matches!(
+                            d.spec.targets[c as usize],
+                            TARGET_KILL | TARGET_UNSUMMON
+                        );
+                    if !removed {
+                        nw[1] += cell_cost(base, cell);
+                        opp_bb |= bit(c);
+                        if cell == 1 + NUM_UNITS as u8 {
+                            opp_necro = Some(c);
+                        }
+                    }
+                }
+            }
+            for f in cells(d.movers & !handled_movers) {
+                nflags[f as usize] |= NFLAG_DECIDED;
+                let k = d.spec.moves[f as usize];
+                if k == MOVE_EXILE {
+                    continue;
+                }
+                let dest = if k == NO_MOVE {
+                    f
+                } else {
+                    move_dest_opt(f as usize, k).map_or(NO_CELL, |x| x as u8)
+                };
+                let cell = base.cells[f as usize];
+                if cell != 0 && (dest as usize) < NUM_CELLS {
+                    nfinal[dest as usize] = 1 + cell_unit(cell).0;
+                }
+            }
+
+            for c in cells(d.spawns) {
+                let code = d.spec.spawns[c as usize];
+                if code == 0 {
+                    nflags[c as usize] |= NFLAG_SPAWN_SKIP;
+                    continue;
+                }
+                if (code as usize) >= NUM_UNITS {
+                    continue;
+                }
+                nfinal[c as usize] = 1 + code;
+                nflags[c as usize] |= NFLAG_SPAWNED;
+                let slot = code as usize - 1;
+                let cost = base.stats(Unit(code)).cost;
+                if reinf[0][slot] > 0 {
+                    reinf[0][slot] -= 1;
+                } else {
+                    money[0] = money[0].saturating_sub(cost);
+                }
+                nw[0] += cost as i32;
+                my_bb |= bit(c);
+            }
+
+            (nw, my_bb, opp_bb, my_necro, opp_necro)
+        }
+    };
+
+    nw[0] += i32::from(money[0]);
+    nw[1] += i32::from(money[1]);
+    for side in 0..2 {
+        for (slot, &n) in reinf[side].iter().enumerate() {
+            if n > 0 {
+                nw[side] += i32::from(n) * base.stats(BUYABLE[slot]).cost as i32;
+            }
+        }
+    }
+
+    *nreinf = pack_slot_reinf(&reinf);
+    sc.fill(0.0);
+    sc[0] = f32::from(money[0]) / 10.0;
+    sc[1] = f32::from(money[1]) / 10.0;
+    sc[2] = f32::from(reinf[0][0]);
+    sc[3] = f32::from(reinf[1][0]);
+    sc[4] = f32::from(base.turns_left().min(MAX_TURNS)) / f32::from(MAX_TURNS);
+    write_arb_mp_scalars(base, sc);
+
+    let empty = FULL & !(my_bb | opp_bb | base.water);
+    let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
+    let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
+    let my_gy = (my_bb & base.graveyards).count_ones() as i32;
+    let opp_gy = (opp_bb & base.graveyards).count_ones() as i32;
+    sc[5] = (nw[0] - nw[1]) as f32 / 20.0;
+    sc[6] = my_esc as f32 / 6.0;
+    sc[7] = opp_esc as f32 / 6.0;
+    sc[8] = (my_gy - opp_gy) as f32 / 4.0;
+}
+
+#[cfg(test)]
 fn arb_scalars_with_board(
     base: &MinionsState,
     d: &Decided,
@@ -1514,13 +1796,13 @@ pub(crate) fn arb_node_inputs_with_base(s: &StepState, pre: &ArbBasePrecomp) -> 
     let d = decided_of(s);
     let mut nfinal = [0u8; NUM_CELLS];
     let mut nflags = [0u8; NUM_CELLS];
-    arb_decided_arrays(&s.base, &d, &mut nfinal, &mut nflags);
     let mut nreinf = [[0u8; 2]; MAX_ROSTER_SLOTS];
     let mut nscal = [0.0f32; N_GLOBAL_SCALARS];
     if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
+        arb_decided_arrays(&s.base, &d, &mut nfinal, &mut nflags);
         arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
     } else {
-        arb_scalars_with_board(
+        arb_decided_and_scalars_with_board(
             &s.base,
             &d,
             Some((
@@ -1531,6 +1813,8 @@ pub(crate) fn arb_node_inputs_with_base(s: &StepState, pre: &ArbBasePrecomp) -> 
                 pre.opp_necro,
                 pre.multi_necro,
             )),
+            &mut nfinal,
+            &mut nflags,
             &mut nreinf,
             &mut nscal,
         );
@@ -1549,13 +1833,21 @@ pub fn arb_node_inputs(s: &StepState) -> ArbNodeInputs {
     let d = decided_of(s);
     let mut nfinal = [0u8; NUM_CELLS];
     let mut nflags = [0u8; NUM_CELLS];
-    arb_decided_arrays(&s.base, &d, &mut nfinal, &mut nflags);
     let mut nreinf = [[0u8; 2]; MAX_ROSTER_SLOTS];
     let mut nscal = [0.0f32; N_GLOBAL_SCALARS];
     if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
+        arb_decided_arrays(&s.base, &d, &mut nfinal, &mut nflags);
         arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
     } else {
-        arb_scalars_with_board(&s.base, &d, None, &mut nreinf, &mut nscal);
+        arb_decided_and_scalars_with_board(
+            &s.base,
+            &d,
+            None,
+            &mut nfinal,
+            &mut nflags,
+            &mut nreinf,
+            &mut nscal,
+        );
         arb_stage_scalars(s, &mut nscal);
     }
     ArbNodeInputs {
@@ -1577,10 +1869,17 @@ pub fn arb_decl_inputs(start: &StepState, spec: &TurnSpec) -> ArbNodeInputs {
     };
     let mut nfinal = [0u8; NUM_CELLS];
     let mut nflags = [0u8; NUM_CELLS];
-    arb_decided_arrays(&start.base, &d, &mut nfinal, &mut nflags);
     let mut nreinf = [[0u8; 2]; MAX_ROSTER_SLOTS];
     let mut nscal = [0.0f32; N_GLOBAL_SCALARS];
-    arb_scalars_with_board(&start.base, &d, None, &mut nreinf, &mut nscal);
+    arb_decided_and_scalars_with_board(
+        &start.base,
+        &d,
+        None,
+        &mut nfinal,
+        &mut nflags,
+        &mut nreinf,
+        &mut nscal,
+    );
     ArbNodeInputs {
         nfinal,
         nflags,
@@ -1598,7 +1897,7 @@ mod tests {
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
-    use crate::game::net_worth;
+    use crate::game::{net_worth, PHASE_ATTACK};
     use crate::map::{
         generate_random_map, idx, DEFAULT_GRAVEYARD_BB, GRAVEYARD_XY, N, NECRO_START, NEIGHBORS,
         NO_CELL,
@@ -2965,6 +3264,134 @@ mod tests {
         assert_eq!(rstat[23][D_UNIT + 1], 1.0);
         assert_eq!(rstat[0][D_UNIT], 0.0);
         assert_eq!(rstat[0][D_UNIT + 1], 0.0);
+    }
+
+    #[test]
+    fn fused_arb_decided_and_scalars_bit_exact() {
+        let check_decided = |base: &MinionsState, d: &Decided| {
+            let pre = precompute_arb_base(base);
+            let board_summary: Option<BoardSummary> = Some((
+                pre.board_nw,
+                pre.my_bb,
+                pre.opp_bb,
+                pre.my_necro,
+                pre.opp_necro,
+                pre.multi_necro,
+            ));
+            for board in [board_summary, None] {
+                let mut ref_nfinal = [0u8; NUM_CELLS];
+                let mut ref_nflags = [0u8; NUM_CELLS];
+                let mut ref_nreinf = [[0u8; 2]; MAX_ROSTER_SLOTS];
+                let mut ref_sc = [0.0f32; N_GLOBAL_SCALARS];
+                arb_decided_arrays(base, d, &mut ref_nfinal, &mut ref_nflags);
+                arb_scalars_with_board(base, d, board, &mut ref_nreinf, &mut ref_sc);
+
+                let mut got_nfinal = [0u8; NUM_CELLS];
+                let mut got_nflags = [0u8; NUM_CELLS];
+                let mut got_nreinf = [[0u8; 2]; MAX_ROSTER_SLOTS];
+                let mut got_sc = [0.0f32; N_GLOBAL_SCALARS];
+                arb_decided_and_scalars_with_board(
+                    base,
+                    d,
+                    board,
+                    &mut got_nfinal,
+                    &mut got_nflags,
+                    &mut got_nreinf,
+                    &mut got_sc,
+                );
+
+                assert_eq!(got_nfinal, ref_nfinal, "nfinal mismatch (board={})", board.is_some());
+                assert_eq!(got_nflags, ref_nflags, "nflags mismatch (board={})", board.is_some());
+                assert_eq!(got_nreinf, ref_nreinf, "nreinf mismatch (board={})", board.is_some());
+                assert_eq!(
+                    got_sc.map(f32::to_bits),
+                    ref_sc.map(f32::to_bits),
+                    "nscal bits mismatch (board={})",
+                    board.is_some()
+                );
+            }
+        };
+
+        // 1. Edge-case synthetic position exercising stay/kill/unsummon, stay/move/exile/off-board,
+        //    spawn skip + spawn from reinforcements + spawn from money + graveyard + water.
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.turn = 6;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.money = [15, 7];
+        s.reinforcements[0][1] = 1;
+        s.graveyards = bit(idx(0, 0)) | bit(idx(1, 0)) | bit(idx(3, 3));
+        s.water = bit(idx(2, 2));
+        put_piece(&mut s, idx(0, 0), 0, Unit::NECROMANCER);
+        put_piece(&mut s, idx(1, 0), 0, Unit::SKELETON);
+        put_piece(&mut s, idx(2, 0), 0, Unit::ZOMBIE);
+        put_piece(&mut s, idx(0, 1), 0, Unit::SKELETON);
+        put_piece(&mut s, idx(3, 3), 1, Unit::NECROMANCER);
+        put_piece(&mut s, idx(3, 2), 1, Unit::SKELETON);
+        put_piece(&mut s, idx(2, 3), 1, Unit::ZOMBIE);
+
+        let mut spec = TurnSpec::default();
+        spec.targets[idx(3, 3) as usize] = TARGET_STAY;
+        spec.targets[idx(3, 2) as usize] = TARGET_KILL;
+        spec.targets[idx(2, 3) as usize] = TARGET_UNSUMMON;
+        spec.moves[idx(0, 0) as usize] = 1; // move Necromancer
+        spec.moves[idx(1, 0) as usize] = MOVE_EXILE;
+        spec.moves[idx(2, 0) as usize] = NO_MOVE;
+        spec.moves[idx(0, 1) as usize] = 36; // synthetic offset (may be off-board)
+        spec.spawns[idx(4, 0) as usize] = 0; // skip
+        spec.spawns[idx(4, 1) as usize] = Unit::SKELETON.0; // from reinforcements
+        spec.spawns[idx(4, 2) as usize] = Unit::ZOMBIE.0; // from money
+        let d = Decided {
+            spec: &spec,
+            fated: bit(idx(3, 3)) | bit(idx(3, 2)) | bit(idx(2, 3)),
+            movers: bit(idx(0, 0)) | bit(idx(1, 0)) | bit(idx(2, 0)) | bit(idx(0, 1)),
+            spawns: bit(idx(4, 0)) | bit(idx(4, 1)) | bit(idx(4, 2)),
+        };
+        check_decided(&s, &d);
+
+        // 2. Exiled Necromancer + killed opponent Necromancer + multi-necro fallback path.
+        let mut spec2 = spec;
+        spec2.moves[idx(0, 0) as usize] = MOVE_EXILE;
+        spec2.targets[idx(3, 3) as usize] = TARGET_KILL;
+        let d2 = Decided {
+            spec: &spec2,
+            ..d
+        };
+        check_decided(&s, &d2);
+
+        let mut s_multi = s.clone();
+        put_piece(&mut s_multi, idx(1, 1), 0, Unit::NECROMANCER);
+        check_decided(&s_multi, &d);
+        check_decided(&s_multi, &d2);
+
+        // 3. Multi-turn random StepState walk checking arb_node_inputs_with_base vs arb_node_inputs.
+        for seed in 1u64..=5 {
+            let mut st = StepState::begin(&MinionsState::with_bid(0), seed);
+            let mut steps = 0usize;
+            while !st.is_terminal() && steps < 40 {
+                let pre = precompute_arb_base(&st.base);
+                let with_b = arb_node_inputs_with_base(&st, &pre);
+                let plain = arb_node_inputs(&st);
+                assert_eq!(with_b.nfinal, plain.nfinal);
+                assert_eq!(with_b.nflags, plain.nflags);
+                assert_eq!(with_b.nreinf, plain.nreinf);
+                assert_eq!(
+                    with_b.nscal.map(f32::to_bits),
+                    plain.nscal.map(f32::to_bits)
+                );
+                let d_cur = decided_of(&st);
+                check_decided(&st.base, &d_cur);
+                let ch = st.children();
+                if ch.is_empty() {
+                    break;
+                }
+                let pick = ch[(steps + seed as usize) % ch.len()];
+                st.apply(pick);
+                steps += 1;
+            }
+        }
     }
 }
 
