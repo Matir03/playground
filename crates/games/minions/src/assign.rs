@@ -22,7 +22,11 @@
 //!
 //! Deliberately independent of hex geometry and of one-attack-per-unit:
 //! adjacency is an arbitrary relation and attackers carry an attack count, so
-//! range > 1 and multi-attack units need no change here.
+//! range > 1 and multi-attack units (`flurry`, `k*`) are solved cleanly via a
+//! hybrid discrete + exact polynomial max-flow solver.
+
+use std::cmp::Reverse;
+use std::collections::VecDeque;
 
 /// One enemy declared dead.
 #[derive(Clone, Debug)]
@@ -274,7 +278,7 @@ pub fn greedy(targets: &[Target], attackers: &[Attacker]) -> Vec<Option<Vec<usiz
             for &(a, d) in &t.reach {
                 if capacity[a] > 0 && d > 0 {
                     n += 1;
-                    sum += d;
+                    sum += d * u32::from(capacity[a]);
                 }
             }
             if sum < t.need {
@@ -286,50 +290,53 @@ pub fn greedy(targets: &[Target], attackers: &[Attacker]) -> Vec<Option<Vec<usiz
         }
         let Some((_, i)) = best else { break };
         let t = &targets[i];
-        let order: Vec<usize> = t
+        let mut order: Vec<(usize, u32)> = t
             .reach
             .iter()
-            .filter(|&&(a, d)| capacity[a] > 0 && d > 0)
-            .map(|&(a, _)| a)
+            .copied()
+            .filter(|&(a, d)| capacity[a] > 0 && d > 0)
             .collect();
-        let dmg = |a: usize| {
-            t.reach
-                .iter()
-                .find(|&&(x, _)| x == a)
-                .map(|&(_, d)| d)
-                .unwrap_or(0)
-        };
-        // Biggest hitters first to reach the threshold, then drop any member the
-        // remainder no longer needs — fewest units spent, least overkill.
-        let mut order = order;
-        order.sort_by_key(|&a| (std::cmp::Reverse(dmg(a)), a));
-        let mut chosen: Vec<usize> = Vec::new();
+        // Biggest hitters first (tie-breaking deterministically by attacker index so
+        // `realize(s, realize(s, spec).spec)` is idempotent), then drop any
+        // redundant hits so fewest units / least overkill are spent.
+        order.sort_by_key(|&(a, d)| (Reverse(d), a));
+        let mut chosen: Vec<(usize, u32)> = Vec::new();
         let mut acc = 0u32;
-        for a in order {
+        for (a, d) in order {
             if acc >= t.need {
                 break;
             }
-            acc += dmg(a);
-            chosen.push(a);
+            let rem = t.need - acc;
+            let take = rem.div_ceil(d).min(u32::from(capacity[a])) as usize;
+            acc += d * take as u32;
+            for _ in 0..take {
+                chosen.push((a, d));
+            }
         }
         let mut k = 0;
         while k < chosen.len() {
-            if acc - dmg(chosen[k]) >= t.need {
-                acc -= dmg(chosen[k]);
+            if acc - chosen[k].1 >= t.need {
+                acc -= chosen[k].1;
                 chosen.remove(k);
             } else {
                 k += 1;
             }
         }
-        for &a in &chosen {
+        let mut out = Vec::with_capacity(chosen.len());
+        for (a, _) in chosen {
             capacity[a] -= 1;
+            out.push(a);
         }
-        plan[i] = Some(chosen);
+        plan[i] = Some(out);
     }
     plan
 }
 
 /// Complete search: an assignment, or a proof there is none.
+///
+/// Uses the fast discrete subset search when every attacker has `attacks <= 1`,
+/// and a hybrid discrete + exact polynomial max-flow (Dinic) solver when
+/// multi-attackers (`flurry` / `k*` with `d == 1`, `attacks > 1`) are present.
 pub fn solve(targets: &[Target], attackers: &[Attacker], budget: u64) -> Assignment {
     if targets.is_empty() {
         return Assignment::Found(Vec::new());
@@ -337,27 +344,365 @@ pub fn solve(targets: &[Target], attackers: &[Attacker], budget: u64) -> Assignm
     if hall_violation(targets, attackers).is_some() {
         return Assignment::Infeasible;
     }
-    // Completeness precondition: every target's option set must be enumerable,
-    // or an exhausted search would be a *false* proof of infeasibility.
-    if targets.iter().any(|t| t.reach.len() > MAX_ENUMERABLE_REACH) {
-        return Assignment::Unknown;
+    let has_multi = attackers.iter().any(|a| a.attacks > 1);
+    if !has_multi {
+        // Completeness precondition: every target's option set must be enumerable,
+        // or an exhausted search would be a *false* proof of infeasibility.
+        if targets.iter().any(|t| t.reach.len() > MAX_ENUMERABLE_REACH) {
+            return Assignment::Unknown;
+        }
+        let mut capacity: Vec<u8> = attackers.iter().map(|a| a.attacks).collect();
+        let mut chosen: Vec<Vec<usize>> = vec![Vec::new(); targets.len()];
+        let mut done = vec![false; targets.len()];
+        let mut nodes = 0u64;
+        return match search(
+            targets,
+            &mut capacity,
+            &mut chosen,
+            &mut done,
+            &mut nodes,
+            budget,
+        ) {
+            Some(true) => Assignment::Found(chosen),
+            Some(false) => Assignment::Infeasible,
+            None => Assignment::Unknown,
+        };
     }
-    let mut capacity: Vec<u8> = attackers.iter().map(|a| a.attacks).collect();
-    let mut chosen: Vec<Vec<usize>> = vec![Vec::new(); targets.len()];
-    let mut done = vec![false; targets.len()];
+
+    // Solve each connected component independently with the hybrid discrete + max-flow solver.
+    let mut full_chosen: Vec<Vec<usize>> = vec![Vec::new(); targets.len()];
     let mut nodes = 0u64;
-    match search(
-        targets,
-        &mut capacity,
-        &mut chosen,
-        &mut done,
-        &mut nodes,
-        budget,
-    ) {
-        Some(true) => Assignment::Found(chosen),
-        Some(false) => Assignment::Infeasible,
-        None => Assignment::Unknown,
+    let mut any_unknown = false;
+    for comp in components(targets, attackers) {
+        match solve_component_hybrid(&comp, targets, attackers, &mut nodes, budget) {
+            Some(Some(comp_plan)) => {
+                for (local_ti, &global_ti) in comp.targets.iter().enumerate() {
+                    full_chosen[global_ti] = comp_plan[local_ti].clone();
+                }
+            }
+            Some(None) => return Assignment::Infeasible,
+            None => any_unknown = true,
+        }
     }
+    if any_unknown {
+        Assignment::Unknown
+    } else {
+        Assignment::Found(full_chosen)
+    }
+}
+
+/// Residual edge for Dinic max-flow.
+#[derive(Clone, Copy)]
+struct FlowEdge {
+    to: usize,
+    rev: usize,
+    cap: u32,
+}
+
+struct Dinic {
+    adj: Vec<Vec<FlowEdge>>,
+}
+
+impl Dinic {
+    fn new(n: usize) -> Self {
+        Self {
+            adj: vec![Vec::new(); n],
+        }
+    }
+
+    fn add_edge(&mut self, from: usize, to: usize, cap: u32) -> (usize, usize) {
+        let idx = self.adj[from].len();
+        let rev = self.adj[to].len();
+        self.adj[from].push(FlowEdge { to, rev, cap });
+        self.adj[to].push(FlowEdge {
+            to: from,
+            rev: idx,
+            cap: 0,
+        });
+        (from, idx)
+    }
+
+    fn max_flow(&mut self, src: usize, sink: usize) -> u32 {
+        let n = self.adj.len();
+        let mut level = vec![usize::MAX; n];
+        let mut queue = VecDeque::with_capacity(n);
+        let mut total = 0u32;
+        loop {
+            level.fill(usize::MAX);
+            level[src] = 0;
+            queue.clear();
+            queue.push_back(src);
+            while let Some(u) = queue.pop_front() {
+                for e in &self.adj[u] {
+                    if e.cap > 0 && level[e.to] == usize::MAX {
+                        level[e.to] = level[u] + 1;
+                        queue.push_back(e.to);
+                    }
+                }
+            }
+            if level[sink] == usize::MAX {
+                break;
+            }
+            let mut it = vec![0usize; n];
+            loop {
+                let pushed = self.dfs(src, sink, u32::MAX, &level, &mut it);
+                if pushed == 0 {
+                    break;
+                }
+                total += pushed;
+            }
+        }
+        total
+    }
+
+    fn dfs(
+        &mut self,
+        u: usize,
+        sink: usize,
+        pushed: u32,
+        level: &[usize],
+        it: &mut [usize],
+    ) -> u32 {
+        if u == sink || pushed == 0 {
+            return pushed;
+        }
+        while it[u] < self.adj[u].len() {
+            let idx = it[u];
+            let e = self.adj[u][idx];
+            if e.cap > 0 && level[e.to] == level[u] + 1 {
+                let tr = self.dfs(e.to, sink, pushed.min(e.cap), level, it);
+                if tr > 0 {
+                    self.adj[u][idx].cap -= tr;
+                    let rev = self.adj[u][idx].rev;
+                    self.adj[e.to][rev].cap += tr;
+                    return tr;
+                }
+            }
+            it[u] += 1;
+        }
+        0
+    }
+}
+
+struct HybridCtx {
+    nt: usize,
+    /// Unit-divisible attackers (`d == 1`, `attacks > 1`): `(global_a, cap, reachable_local_targets)`.
+    unit_atk: Vec<(usize, u32, Vec<usize>)>,
+    /// Per-target total unit-divisible supply.
+    unit_supply_to: Vec<u32>,
+    total_unit_cap: u32,
+    /// Discrete attackers: `(global_a, attacks, max_d, Vec<(local_ti, d)>)`.
+    disc_atk: Vec<(usize, u8, u32, Vec<(usize, u32)>)>,
+}
+
+impl HybridCtx {
+    /// Solve residual `rem_need` using only `unit_atk` via exact polynomial max-flow.
+    /// Returns `Some(Vec<(global_a, local_ti, flow)>)` iff every `rem_need[ti]` is met.
+    fn solve_unit_flow(&self, rem_need: &[u32]) -> Option<Vec<(usize, usize, u32)>> {
+        let total_demand: u32 = rem_need.iter().sum();
+        if total_demand == 0 {
+            return Some(Vec::new());
+        }
+        if total_demand > self.total_unit_cap {
+            return None;
+        }
+        for ti in 0..self.nt {
+            if rem_need[ti] > self.unit_supply_to[ti] {
+                return None;
+            }
+        }
+        let nu = self.unit_atk.len();
+        let src = 0usize;
+        let sink = 1 + nu + self.nt;
+        let mut dinic = Dinic::new(sink + 1);
+        let mut edge_handles: Vec<(usize, usize, usize, usize, u32)> = Vec::new();
+        for (ui, &(global_a, cap, ref tgts)) in self.unit_atk.iter().enumerate() {
+            let u_node = 1 + ui;
+            dinic.add_edge(src, u_node, cap);
+            for &ti in tgts {
+                let need = rem_need[ti];
+                if need > 0 {
+                    let edge_cap = cap.min(need);
+                    let (from_n, idx) = dinic.add_edge(u_node, 1 + nu + ti, edge_cap);
+                    edge_handles.push((global_a, ti, from_n, idx, edge_cap));
+                }
+            }
+        }
+        for (ti, &need) in rem_need.iter().enumerate() {
+            if need > 0 {
+                dinic.add_edge(1 + nu + ti, sink, need);
+            }
+        }
+        if dinic.max_flow(src, sink) < total_demand {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (global_a, ti, from_n, idx, orig_cap) in edge_handles {
+            let used = orig_cap - dinic.adj[from_n][idx].cap;
+            if used > 0 {
+                out.push((global_a, ti, used));
+            }
+        }
+        Some(out)
+    }
+
+    /// Branch on discrete attackers; check exact max-flow over `unit_atk` for residual demand.
+    /// Returns `Some(Some(plan))` if solved, `Some(None)` if proven infeasible, `None` if budget hit.
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        &self,
+        di: usize,
+        rem_cap_di: u8,
+        min_edge: usize,
+        rem_need: &mut [u32],
+        disc_chosen: &mut [Vec<usize>],
+        nodes: &mut u64,
+        budget: u64,
+    ) -> Option<Option<Vec<Vec<usize>>>> {
+        *nodes += 1;
+        if *nodes > budget {
+            return None;
+        }
+        if let Some(flow_edges) = self.solve_unit_flow(rem_need) {
+            let mut plan = disc_chosen.to_vec();
+            for (global_a, ti, used) in flow_edges {
+                for _ in 0..used {
+                    plan[ti].push(global_a);
+                }
+            }
+            return Some(Some(plan));
+        }
+        if di >= self.disc_atk.len() {
+            return Some(None);
+        }
+
+        // Upper-bound feasibility pruning over remaining discrete + unit supply.
+        let mut rem_disc_to = vec![0u32; self.nt];
+        let mut rem_disc_total = 0u32;
+        for (k, &(_, cap_k, max_d, ref edges)) in self.disc_atk.iter().enumerate().skip(di) {
+            let eff_cap = u32::from(if k == di { rem_cap_di } else { cap_k });
+            if eff_cap == 0 {
+                continue;
+            }
+            rem_disc_total += max_d * eff_cap;
+            let start_e = if k == di { min_edge } else { 0 };
+            for &(ti, d) in &edges[start_e..] {
+                rem_disc_to[ti] += d * eff_cap;
+            }
+        }
+        let total_rem: u32 = rem_need.iter().sum();
+        if total_rem > rem_disc_total + self.total_unit_cap {
+            return Some(None);
+        }
+        for ti in 0..self.nt {
+            if rem_need[ti] > rem_disc_to[ti] + self.unit_supply_to[ti] {
+                return Some(None);
+            }
+        }
+
+        let (global_a, _, _, ref edges) = self.disc_atk[di];
+        let mut active: Vec<(usize, usize, u32)> = edges
+            .iter()
+            .enumerate()
+            .skip(min_edge)
+            .filter(|&(_, &(ti, _))| rem_need[ti] > 0)
+            .map(|(ei, &(ti, d))| (ei, ti, d))
+            .collect();
+        if active.is_empty() {
+            let next_cap = self.disc_atk.get(di + 1).map_or(0, |x| x.1);
+            return self.dfs(di + 1, next_cap, 0, rem_need, disc_chosen, nodes, budget);
+        }
+        // Serve targets with largest unmet need first.
+        active.sort_by_key(|&(_, ti, d)| (Reverse(rem_need[ti]), Reverse(d)));
+
+        let mut exhausted = true;
+        for (ei, ti, d) in active {
+            let prev = rem_need[ti];
+            rem_need[ti] = prev.saturating_sub(d);
+            disc_chosen[ti].push(global_a);
+            let res = if rem_cap_di > 1 {
+                self.dfs(di, rem_cap_di - 1, ei, rem_need, disc_chosen, nodes, budget)
+            } else {
+                let next_cap = self.disc_atk.get(di + 1).map_or(0, |x| x.1);
+                self.dfs(di + 1, next_cap, 0, rem_need, disc_chosen, nodes, budget)
+            };
+            disc_chosen[ti].pop();
+            rem_need[ti] = prev;
+            match res {
+                Some(Some(plan)) => return Some(Some(plan)),
+                Some(None) => {}
+                None => exhausted = false,
+            }
+        }
+        if exhausted {
+            Some(None)
+        } else {
+            None
+        }
+    }
+}
+
+/// Solve one connected component using exact hybrid discrete + max-flow search.
+/// Returns `Some(Some(plan))` (found), `Some(None)` (infeasible), or `None` (budget hit).
+fn solve_component_hybrid(
+    comp: &Component,
+    targets: &[Target],
+    attackers: &[Attacker],
+    nodes: &mut u64,
+    budget: u64,
+) -> Option<Option<Vec<Vec<usize>>>> {
+    let nt = comp.targets.len();
+    let mut unit_atk: Vec<(usize, u32, Vec<usize>)> = Vec::new();
+    let mut unit_supply_to = vec![0u32; nt];
+    let mut total_unit_cap = 0u32;
+    let mut disc_atk: Vec<(usize, u8, u32, Vec<(usize, u32)>)> = Vec::new();
+
+    for &global_a in &comp.attackers {
+        let cap = attackers[global_a].attacks;
+        if cap == 0 {
+            continue;
+        }
+        let mut edges: Vec<(usize, u32)> = Vec::new();
+        let mut max_d = 0u32;
+        for (local_ti, &global_ti) in comp.targets.iter().enumerate() {
+            for &(a, d) in &targets[global_ti].reach {
+                if a == global_a && d > 0 {
+                    edges.push((local_ti, d));
+                    max_d = max_d.max(d);
+                }
+            }
+        }
+        if edges.is_empty() {
+            continue;
+        }
+        if cap > 1 && max_d == 1 {
+            let cap_u32 = u32::from(cap);
+            total_unit_cap += cap_u32;
+            let mut tgts = Vec::with_capacity(edges.len());
+            for (local_ti, _) in edges {
+                unit_supply_to[local_ti] += cap_u32;
+                tgts.push(local_ti);
+            }
+            unit_atk.push((global_a, cap_u32, tgts));
+        } else {
+            disc_atk.push((global_a, cap, max_d, edges));
+        }
+    }
+
+    // Most-constrained discrete attackers first (fewest target choices, then biggest hit).
+    disc_atk.sort_by_key(|x| (x.3.len(), Reverse(x.2)));
+
+    let ctx = HybridCtx {
+        nt,
+        unit_atk,
+        unit_supply_to,
+        total_unit_cap,
+        disc_atk,
+    };
+    let mut rem_need: Vec<u32> = comp.targets.iter().map(|&ti| targets[ti].need).collect();
+    let mut disc_chosen: Vec<Vec<usize>> = vec![Vec::new(); nt];
+    let first_cap = ctx.disc_atk.first().map_or(0, |x| x.1);
+    ctx.dfs(0, first_cap, 0, &mut rem_need, &mut disc_chosen, nodes, budget)
 }
 
 /// `Some(true)` solved, `Some(false)` proven impossible, `None` out of budget.
@@ -612,6 +957,76 @@ mod tests {
         assert!(
             !subs.iter().any(|s| s.len() == 3),
             "using all three is never minimal: {subs:?}"
+        );
+    }
+
+    #[test]
+    fn hybrid_max_flow_flurry_and_multi_unsummon_splits() {
+        // 1. Pure multi-attacker max-flow contention:
+        //    a0 (cap 4) reaches t0(3) and t1(2); a1 (cap 4) reaches t1(2) and t2(3).
+        //    Exact split: a0 -> 3 on t0 + 1 on t1; a1 -> 1 on t1 + 3 on t2.
+        let targets = vec![
+            t(10, 3, &[(0, 1)]),
+            t(11, 2, &[(0, 1), (1, 1)]),
+            t(12, 3, &[(1, 1)]),
+        ];
+        let atk = vec![
+            Attacker { cell: 0, attacks: 4 },
+            Attacker { cell: 1, attacks: 4 },
+        ];
+        match solve(&targets, &atk, 10_000) {
+            Assignment::Found(plan) => {
+                assert_eq!(plan[0].len(), 3);
+                assert_eq!(plan[1].len(), 2);
+                assert_eq!(plan[2].len(), 3);
+                let u0 = plan.iter().flatten().filter(|&&x| x == 0).count();
+                let u1 = plan.iter().flatten().filter(|&&x| x == 1).count();
+                assert_eq!(u0, 4);
+                assert_eq!(u1, 4);
+            }
+            other => panic!("expected hybrid max-flow solution, got {other:?}"),
+        }
+        // Increasing t1's need to 3 makes demand 9 > supply 8 -> provably Infeasible.
+        let targets_bad = vec![
+            t(10, 3, &[(0, 1)]),
+            t(11, 3, &[(0, 1), (1, 1)]),
+            t(12, 3, &[(1, 1)]),
+        ];
+        assert_eq!(solve(&targets_bad, &atk, 10_000), Assignment::Infeasible);
+
+        // 2. Hybrid discrete + flurry:
+        //    a0 (discrete 3) reaches t0(5) and t1(3);
+        //    a1 (flurry 5, d=1) reaches t0(5) and t2(3);
+        //    a2 (discrete 3) reaches t1(3).
+        //    a0 MUST hit t0 so a1 can split 2->t0 and 3->t2, while a2 hits t1!
+        let h_targets = vec![
+            t(20, 5, &[(0, 3), (1, 1)]),
+            t(21, 3, &[(0, 3), (2, 3)]),
+            t(22, 3, &[(1, 1)]),
+        ];
+        let h_atk = vec![
+            Attacker { cell: 0, attacks: 1 },
+            Attacker { cell: 1, attacks: 5 },
+            Attacker { cell: 2, attacks: 1 },
+        ];
+        match solve(&h_targets, &h_atk, 10_000) {
+            Assignment::Found(plan) => {
+                assert!(plan[0].contains(&0));
+                assert_eq!(plan[0].iter().filter(|&&x| x == 1).count(), 2);
+                assert_eq!(plan[1], vec![2]);
+                assert_eq!(plan[2], vec![1, 1, 1]);
+            }
+            other => panic!("expected hybrid discrete+flurry solution, got {other:?}"),
+        }
+
+        // 3. Multi-unsummon (**) hitting a 2-HP persistent target twice in both greedy and solve.
+        let p_targets = vec![t(30, 2, &[(0, 1)])];
+        let p_atk = vec![Attacker { cell: 0, attacks: 2 }];
+        let g = greedy(&p_targets, &p_atk);
+        assert_eq!(g, vec![Some(vec![0, 0])]);
+        assert_eq!(
+            solve(&p_targets, &p_atk, 1000),
+            Assignment::Found(vec![vec![0, 0]])
         );
     }
 }

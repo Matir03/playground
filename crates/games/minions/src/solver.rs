@@ -60,13 +60,24 @@ fn objective_distance(state: &MinionsState, side: u8, cell: u8) -> u32 {
 }
 
 /// What an attack from `from` onto `to` would do: `(damage, bounces, kills)`.
-fn attack_effect(state: &MinionsState, from: u8, to: u8) -> (u8, bool, bool) {
+fn attack_effect(
+    state: &MinionsState,
+    from: u8,
+    to: u8,
+    explicit_dmg: Option<u8>,
+) -> (u8, bool, bool) {
     let (_, att) = state.piece_at(from).expect("attacker exists");
     let (_, def) = state.piece_at(to).expect("target exists");
+    let att_stats = state.stats(att);
     let def_stats = state.stats(def);
-    let (damage, bounce) = match state.stats(att).attack {
+    let (damage, bounce) = match att_stats.attack {
+        Attack::Damage(_) if att_stats.flurry => {
+            let rem = state.remaining_attack_capacity(from, att);
+            let tgt_rem = def_stats.defense.saturating_sub(state.damage_on(to));
+            (explicit_dmg.unwrap_or_else(|| rem.min(tgt_rem)), false)
+        }
         Attack::Damage(d) => (d, false),
-        Attack::Unsummon => {
+        Attack::Unsummon(_) => {
             if def_stats.persistent {
                 (1, false)
             } else {
@@ -92,7 +103,7 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
         MinionsMove::Attack { from, to } => {
             let (_, att) = state.piece_at(from).expect("attacker exists");
             let (_, def) = state.piece_at(to).expect("target exists");
-            let (damage, bounce, kills) = attack_effect(state, from, to);
+            let (damage, bounce, kills) = attack_effect(state, from, to, None);
             if state.stats(def).necromancer && kills {
                 return 100_000;
             }
@@ -103,6 +114,26 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
                 return 150 + unit_value(state, def);
             }
             // Chip damage only, and never worth exposing the necromancer for.
+            if state.stats(att).necromancer {
+                -1
+            } else {
+                30 + damage as i32 * 10
+            }
+        }
+
+        MinionsMove::AttackSplit { from, to, dmg } => {
+            let (_, att) = state.piece_at(from).expect("attacker exists");
+            let (_, def) = state.piece_at(to).expect("target exists");
+            let (damage, bounce, kills) = attack_effect(state, from, to, Some(dmg));
+            if state.stats(def).necromancer && kills {
+                return 100_000;
+            }
+            if kills {
+                return 200 + unit_value(state, def);
+            }
+            if bounce {
+                return 150 + unit_value(state, def);
+            }
             if state.stats(att).necromancer {
                 -1
             } else {

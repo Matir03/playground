@@ -703,6 +703,9 @@ fn format_actions_label(real: &MinionsState, actions: &[MinionsMove]) -> String 
                 .collect::<Vec<_>>()
                 .join(" "),
             MinionsMove::Attack { from, to } => format!("{}✕{}", cell_name(from), cell_name(to)),
+            MinionsMove::AttackSplit { from, to, dmg } => {
+                format!("{}✕{}({dmg})", cell_name(from), cell_name(to))
+            }
             MinionsMove::Buy(u) => format!("+{}", letter(u)),
             MinionsMove::Spawn { unit, at } => format!("{}@{}", letter(unit), cell_name(at)),
             MinionsMove::EndPhase => String::new(),
@@ -1135,6 +1138,19 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
                 "to": cell_name(to),
                 "from_xy": [cell_x(from), cell_y(from)],
                 "to_xy": [cell_x(to), cell_y(to)],
+                "unit": unit,
+                "mv_hex": mv_hex,
+            })
+        }
+        MinionsMove::AttackSplit { from, to, dmg } => {
+            let unit = state.piece_at(from).map(|(_, u)| unit_letter(state, u));
+            json!({
+                "type": "attack_split",
+                "from": cell_name(from),
+                "to": cell_name(to),
+                "from_xy": [cell_x(from), cell_y(from)],
+                "to_xy": [cell_x(to), cell_y(to)],
+                "dmg": dmg,
                 "unit": unit,
                 "mv_hex": mv_hex,
             })

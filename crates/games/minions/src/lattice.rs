@@ -4578,7 +4578,7 @@ pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
                 continue;
             };
             let st = canon.stats(u);
-            if !matches!(st.attack, Attack::Unsummon) || !canon.can_attack_piece(c, u) {
+            if !matches!(st.attack, Attack::Unsummon(_)) || !canon.can_attack_piece(c, u) {
                 continue;
             }
             let mv_r = if canon.can_move_piece(c) && !st.lumbering {
@@ -4660,7 +4660,7 @@ pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
                         if let Some(k) = offset_index(f, e) {
                             let dmg_rank = match st.attack {
                                 Attack::Damage(d) => d,
-                                Attack::Unsummon => 1,
+                                Attack::Unsummon(k) => k,
                             };
                             if best_mover.is_none_or(|b| (dmg_rank, f) < (b.0, b.1)) {
                                 best_mover = Some((dmg_rank, f, k));
@@ -14524,7 +14524,7 @@ impl Lattice {
                         } else if f == TARGET_UNSUMMON {
                             let can_unsummon = ctx.friends[..ctx.nf].iter().any(|&(fo, fd, fu)| {
                                 let fst = base.stats(fu);
-                                matches!(fst.attack, Attack::Unsummon)
+                                matches!(fst.attack, Attack::Unsummon(_))
                                     && base.can_attack_piece(fo, fu)
                                     && (dist(fo, e) <= u32::from(fst.range)
                                         || dist(fd, e) <= u32::from(fst.range))

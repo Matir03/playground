@@ -5957,11 +5957,16 @@ pub fn describe_query(q: &Query) -> String {
             "unfated".to_string()
         };
         out += &format!(
-            "  {} {} {:?} dmg {} {}\n",
+            "  {} {} {:?} {} {} {}\n",
             if sd == 0 { "F" } else { "E" },
             crate::map::cell_name(c),
             u,
-            base.damage_on(c),
+            if sd == 0 { "spent" } else { "dmg" },
+            if sd == 0 {
+                base.attack_spent(c)
+            } else {
+                base.damage_on(c)
+            },
             what
         );
     }
@@ -6431,7 +6436,7 @@ fn exact_realize_inner(
                     continue;
                 }
                 let dmg = if unsummon {
-                    u32::from(matches!(s.stats(u).attack, Attack::Unsummon))
+                    u32::from(matches!(s.stats(u).attack, Attack::Unsummon(_)))
                 } else {
                     kill_damage_against(s.roster, u, tu) as u32
                 };
@@ -6767,7 +6772,7 @@ fn exact_realize_inner(
                     }
                     let (_, au) = st.s.piece_at(from).expect("attacker");
                     let (_, tu) = st.s.piece_at(to).expect("target");
-                    let unsummons = matches!(st.s.stats(au).attack, Attack::Unsummon)
+                    let unsummons = matches!(st.s.stats(au).attack, Attack::Unsummon(_))
                         && !st.s.stats(tu).persistent;
                     if has(c.fated, to) {
                         let fate = c.spec.targets[to as usize];
@@ -6845,11 +6850,11 @@ fn exact_realize_inner(
                         nx.origin_at[to as usize] = st.origin_at[from as usize];
                     }
                 }
-                MinionsMove::Attack { from, to } => {
+                MinionsMove::Attack { from, to } | MinionsMove::AttackSplit { from, to, .. } => {
                     if nx.s.piece_at(to).is_none() {
                         let (_, au) = st.s.piece_at(from).expect("attacker");
                         let (_, tu) = st.s.piece_at(to).expect("target");
-                        let unsummoned = matches!(st.s.stats(au).attack, Attack::Unsummon)
+                        let unsummoned = matches!(st.s.stats(au).attack, Attack::Unsummon(_))
                             && !st.s.stats(tu).persistent;
                         nx.gone[to as usize] = if unsummoned {
                             TARGET_UNSUMMON
@@ -7316,7 +7321,7 @@ pub fn dp_realize_log_bounded(
             fu[nf] = unit;
             fu_dmg[nf] = match st.attack {
                 Attack::Damage(dmg) => dmg,
-                Attack::Unsummon => 1,
+                Attack::Unsummon(k) => k,
             };
             nf += 1;
         }
@@ -7343,7 +7348,7 @@ pub fn dp_realize_log_bounded(
         fu[nf] = unit;
         fu_dmg[nf] = match st.attack {
             Attack::Damage(dmg) => dmg,
-            Attack::Unsummon => 1,
+            Attack::Unsummon(k) => k,
         };
         ex_reach_relaxed[nf] = atk_from;
         combat_exile_mask |= 1u64 << nf;
@@ -7388,7 +7393,7 @@ pub fn dp_realize_log_bounded(
                 continue;
             }
             let d = if unsummon {
-                u8::from(matches!(ust.attack, Attack::Unsummon))
+                u8::from(matches!(ust.attack, Attack::Unsummon(_)))
             } else {
                 kill_damage_against(base.roster, u, tu)
             };
@@ -8179,7 +8184,7 @@ pub fn dp_win_log(
                     (a, u)
                 };
                 let d = if unsummon {
-                    u32::from(matches!(s.stats(u).attack, Attack::Unsummon))
+                    u32::from(matches!(s.stats(u).attack, Attack::Unsummon(_)))
                 } else {
                     u32::from(kill_damage_against(s.roster, u, tu))
                 };
@@ -8557,13 +8562,13 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
             let (_, tu) = base.piece_at(t).expect("target");
             dm[i][ti] = if ti >= declared_n {
                 // unfated: removable by a kill or (generously) by any unsummoning attack
-                if matches!(st.attack, Attack::Unsummon) {
+                if matches!(st.attack, Attack::Unsummon(_)) {
                     need[ti].max(1)
                 } else {
                     kill_damage_against(base.roster, u, tu) as u32
                 }
             } else if spec.targets[t as usize] == TARGET_UNSUMMON {
-                u32::from(matches!(st.attack, Attack::Unsummon))
+                u32::from(matches!(st.attack, Attack::Unsummon(_)))
             } else {
                 kill_damage_against(base.roster, u, tu) as u32
             };
@@ -8986,7 +8991,7 @@ fn realize_sequential(
                     continue;
                 }
                 let dmg = if unsummon {
-                    u32::from(matches!(s.stats(u).attack, Attack::Unsummon))
+                    u32::from(matches!(s.stats(u).attack, Attack::Unsummon(_)))
                 } else {
                     kill_damage_against(s.roster, u, tu) as u32
                 };
@@ -9099,7 +9104,7 @@ fn kill_targets(
                 continue;
             }
             let dmg = if t == TARGET_UNSUMMON {
-                u32::from(matches!(ust.attack, Attack::Unsummon))
+                u32::from(matches!(ust.attack, Attack::Unsummon(_)))
             } else {
                 kill_damage_against(base.roster, u, tu) as u32
             };
@@ -9176,7 +9181,7 @@ impl RelaxedScratch {
                     continue;
                 }
                 let dmg = if t == TARGET_UNSUMMON {
-                    u32::from(matches!(ust.attack, Attack::Unsummon))
+                    u32::from(matches!(ust.attack, Attack::Unsummon(_)))
                 } else {
                     kill_damage_against(base.roster, u, tu) as u32
                 };

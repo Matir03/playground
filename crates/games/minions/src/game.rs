@@ -59,11 +59,11 @@ use playground_core::{Game, Outcome, Player, SearchOutcome, Solver, SolverBudget
 
 use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::map::{
-    cell_name, rot, rot_bb, start_zombies, DEFAULT_GRAVEYARD_BB, N as MAP_N, NECRO_START,
+    cell_name, dist, rot, rot_bb, start_zombies, DEFAULT_GRAVEYARD_BB, N as MAP_N, NECRO_START,
     NUM_CELLS,
 };
 #[cfg(test)]
-use crate::map::{dist, GRAVEYARD_XY, NEIGHBORS, NO_CELL};
+use crate::map::{GRAVEYARD_XY, NEIGHBORS, NO_CELL};
 use crate::net_seat::choose as net_seat_choose;
 use crate::solver::greedy_move;
 use crate::units::{
@@ -375,7 +375,9 @@ pub const PHASE_SPAWN: u8 = 1;
 // ── Cell / piece-state packing ────────────────────────────────────────────────
 //
 // cells[i]: 0 = empty, 1..=26 = side 0 (1 + unit), 27..=52 = side 1 (27 + unit).
-// pstate[i]: bit0 moved, bit1 attacked, bit2 exhausted, bits3..7 damage taken (0..=31).
+// pstate[i]: bit0 moved, bit1 attacked, bit2 exhausted,
+//            bits3..7 = damage taken (0..=31) on enemy cells (`side != state.side`),
+//                     = attack_spent (0..=31) on active-side multi-attackers (`side == state.side`).
 
 pub(crate) const MOVED: u8 = 1 << 0;
 pub(crate) const ATTACKED: u8 = 1 << 1;
@@ -1326,10 +1328,94 @@ impl MinionsState {
         true
     }
 
-    /// Damage a piece has taken so far this turn.
+    /// Damage an enemy piece has taken so far this turn.
     #[inline]
     pub fn damage_on(&self, i: u8) -> u8 {
+        debug_assert!(
+            self.piece_at(i).is_none_or(|(s, _)| s != self.side),
+            "damage_on({i}) called on active-side piece (bits 3..=7 store attack_spent)"
+        );
         damage_of(self.pstate[i as usize])
+    }
+
+    /// Attack budget spent so far this turn by an active-side multi-attacker
+    /// (`flurry` damage spent or `Unsummon(k >= 2)` stars spent).
+    #[inline]
+    pub fn attack_spent(&self, i: u8) -> u8 {
+        debug_assert!(
+            self.piece_at(i).is_none_or(|(s, _)| s == self.side),
+            "attack_spent({i}) called on enemy piece (bits 3..=7 store damage_on)"
+        );
+        damage_of(self.pstate[i as usize])
+    }
+
+    /// Exile the piece on `at` in place, clearing its cell and turn state.
+    /// If the piece has `blink` and is not `EXHAUSTED`, return it to its owner's
+    /// reinforcements (`minions-python`'s `blink_unit` semantics).
+    #[inline]
+    pub fn exile_cell_in_place(&mut self, at: u8) {
+        let idx = at as usize;
+        let old_pstate = self.pstate[idx];
+        if let Some((sd, u)) = self.piece_at(at) {
+            if self.stats(u).blink && (old_pstate & EXHAUSTED == 0) {
+                if let Some(slot) = u.reinforcement_slot() {
+                    self.reinforcements[sd as usize][slot] =
+                        self.reinforcements[sd as usize][slot].saturating_add(1);
+                }
+            }
+        }
+        self.cells[idx] = 0;
+        self.pstate[idx] = 0;
+    }
+
+    /// Remaining attack capacity for active-side piece `unit` at `at`:
+    /// - `flurry` `Damage(d)`: `d - attack_spent`
+    /// - `Unsummon(k)` (`k >= 2`): `k - attack_spent`
+    /// - single-attack (`Damage(d)` or `Unsummon(1)`): `1` if `!ATTACKED`, else `0`
+    /// Returns `0` if `EXHAUSTED` or (`lumbering` and `MOVED`).
+    #[inline]
+    pub fn remaining_attack_capacity(&self, at: u8, unit: Unit) -> u8 {
+        let p = self.pstate[at as usize];
+        if p & EXHAUSTED != 0 {
+            return 0;
+        }
+        let st = self.stats(unit);
+        if st.lumbering && p & MOVED != 0 {
+            return 0;
+        }
+        match st.attack {
+            Attack::Damage(d) if st.flurry => d.saturating_sub(damage_of(p)),
+            Attack::Damage(_) => u8::from(p & ATTACKED == 0),
+            Attack::Unsummon(k) => {
+                if k > 1 {
+                    k.saturating_sub(damage_of(p))
+                } else {
+                    u8::from(p & ATTACKED == 0)
+                }
+            }
+        }
+    }
+
+    /// Remaining kill-damage active-side `unit` at `at` can deal to enemy `target_unit`
+    /// across its remaining attack capacity this turn (0 for unsummon vs non-persistent).
+    #[inline]
+    pub fn remaining_kill_damage_against(&self, at: u8, unit: Unit, target_unit: Unit) -> u8 {
+        let cap = self.remaining_attack_capacity(at, unit);
+        if cap == 0 {
+            return 0;
+        }
+        let st = self.stats(unit);
+        match st.attack {
+            Attack::Damage(_) if st.flurry => cap,
+            Attack::Damage(d) => d,
+            Attack::Unsummon(_) => {
+                if self.stats(target_unit).persistent {
+                    cap
+                } else {
+                    0
+                }
+            }
+        }
     }
 
     /// True if the piece on `i` may still move this turn.
@@ -1384,15 +1470,11 @@ impl MinionsState {
     }
 
     /// True if the piece on `i` may still attack this turn. `lumbering` units
-    /// that have already moved cannot.
+    /// that have already moved cannot; `flurry` / `Unsummon(k >= 2)` units remain
+    /// able to attack while `remaining_attack_capacity(i, unit) > 0`.
     #[inline]
     pub fn can_attack_piece(&self, i: u8, unit: Unit) -> bool {
-        let p = self.pstate[i as usize];
-        if p & (EXHAUSTED | ATTACKED) != 0 {
-            return false;
-        }
-        // Lumbering units cannot move and attack in the same turn.
-        !(self.stats(unit).lumbering && p & MOVED != 0)
+        self.remaining_attack_capacity(i, unit) > 0
     }
 
     /// Enemy pieces a piece at `from` may attack right now.
@@ -1479,8 +1561,12 @@ pub enum MinionsMove {
     /// number of longer ones grows exponentially); [`Minions::is_legal`] and
     /// `apply` take any length up to [`MAX_CYCLE`].
     Cycle { cells: [u8; MAX_CYCLE], len: u8 },
-    /// Attack phase: strike an enemy within range.
+    /// Attack phase: strike an enemy within range (for `flurry`, deals
+    /// `min(remaining_dmg, target_remaining_hp)`; for `k*`, spends 1 star).
     Attack { from: u8, to: u8 },
+    /// Attack phase: deal an explicit damage amount (`1..=remaining_dmg`) from
+    /// a `flurry` damage attacker to an enemy within range.
+    AttackSplit { from: u8, to: u8, dmg: u8 },
     /// Any phase / turn: pay a unit's cost to put it in reinforcements.
     Buy(Unit),
     /// Spawn phase: place a reinforcement next to one of your spawners.
@@ -1551,6 +1637,11 @@ impl MinionsMove {
                 from: r(from),
                 to: r(to),
             },
+            MinionsMove::AttackSplit { from, to, dmg } => MinionsMove::AttackSplit {
+                from: r(from),
+                to: r(to),
+                dmg,
+            },
             MinionsMove::Spawn { unit, at } => MinionsMove::Spawn { unit, at: r(at) },
             MinionsMove::Buy(u) => MinionsMove::Buy(u),
             MinionsMove::EndPhase => MinionsMove::EndPhase,
@@ -1576,6 +1667,9 @@ impl Display for MinionsMove {
             MinionsMove::Attack { from, to } => {
                 write!(f, "attack {}{}", cell_name(*from), cell_name(*to))
             }
+            MinionsMove::AttackSplit { from, to, dmg } => {
+                write!(f, "attack {}{} ({dmg})", cell_name(*from), cell_name(*to))
+            }
             MinionsMove::Buy(u) => write!(f, "buy {}", u.fallback_name()),
             MinionsMove::Spawn { unit, at } => {
                 write!(f, "spawn {} {}", unit.fallback_name(), cell_name(*at))
@@ -1592,25 +1686,48 @@ impl Display for MinionsMove {
 pub struct Minions;
 
 impl Minions {
-    /// Resolve one attack. Mirrors `Board::try_attack` / `Board::attack_piece`.
-    fn resolve_attack(state: &mut MinionsState, from: u8, to: u8) {
+    /// Resolve one attack. Mirrors `minions-python`'s `attack_unit` (handling normal,
+    /// `flurry` with default or explicit split damage, and `Unsummon(k)` stars).
+    fn resolve_attack(state: &mut MinionsState, from: u8, to: u8, explicit_dmg: Option<u8>) {
         let (att_side, att_unit) = state.piece_at(from).expect("attacker exists");
         let (def_side, def_unit) = state.piece_at(to).expect("target exists");
+        let att_stats = state.stats(att_unit);
         let def_stats = state.stats(def_unit);
 
-        state.pstate[from as usize] |= ATTACKED;
-
-        let (damage, bounce) = match state.stats(att_unit).attack {
-            Attack::Damage(d) => (d, false),
-            // Persistent units shrug off unsummon for 1 damage instead.
-            Attack::Unsummon => {
-                if def_stats.persistent {
-                    (1, false)
+        let prev_p = state.pstate[from as usize];
+        let (damage, bounce, next_att_p) = match att_stats.attack {
+            Attack::Damage(d) if att_stats.flurry => {
+                let spent = damage_of(prev_p);
+                let rem = d.saturating_sub(spent);
+                let tgt_rem_hp = def_stats
+                    .defense
+                    .saturating_sub(damage_of(state.pstate[to as usize]));
+                let deal = explicit_dmg.unwrap_or_else(|| rem.min(tgt_rem_hp));
+                debug_assert!(deal >= 1 && deal <= rem);
+                (deal, false, with_damage(prev_p | ATTACKED, spent + deal))
+            }
+            Attack::Damage(d) => {
+                debug_assert!(explicit_dmg.is_none());
+                (d, false, prev_p | ATTACKED)
+            }
+            // Persistent units shrug off unsummon for 1 damage per star instead.
+            Attack::Unsummon(k) => {
+                debug_assert!(explicit_dmg.is_none());
+                let next_p = if k > 1 {
+                    let spent = damage_of(prev_p);
+                    debug_assert!(spent < k);
+                    with_damage(prev_p | ATTACKED, spent + 1)
                 } else {
-                    (0, true)
+                    prev_p | ATTACKED
+                };
+                if def_stats.persistent {
+                    (1, false, next_p)
+                } else {
+                    (0, true, next_p)
                 }
             }
         };
+        state.pstate[from as usize] = next_att_p;
 
         let total = damage_of(state.pstate[to as usize]) + damage;
         if !bounce && total < def_stats.defense {
@@ -1762,6 +1879,10 @@ impl Game for Minions {
                         out.push(MinionsMove::Attack { from: i, to });
                     }
                 }
+                let st = state.stats(unit);
+                if st.blink && !st.necromancer && (state.pstate[i as usize] & EXHAUSTED == 0) {
+                    out.push(MinionsMove::Exile { at: i });
+                }
             }
             state.push_short_cycles(&mut out);
         } else if !state.spawn_locked {
@@ -1815,6 +1936,21 @@ impl Game for Minions {
             MinionsMove::Exile { at } => {
                 !Self::outcome(state).is_terminal() && state.can_exile_piece(*at)
             }
+            MinionsMove::AttackSplit { from, to, dmg } => {
+                !Self::outcome(state).is_terminal()
+                    && state.phase == PHASE_ATTACK
+                    && (*from as usize) < NUM_CELLS
+                    && (*to as usize) < NUM_CELLS
+                    && *dmg >= 1
+                    && matches!(state.piece_at(*from), Some((s, u)) if s == state.side && {
+                        let st = state.stats(u);
+                        st.flurry
+                            && matches!(st.attack, Attack::Damage(_))
+                            && *dmg <= state.remaining_attack_capacity(*from, u)
+                            && matches!(state.piece_at(*to), Some((es, _)) if es != state.side)
+                            && dist(*from, *to) <= u32::from(st.range)
+                    })
+            }
             _ => Self::legal_moves(state).contains(mv),
         }
     }
@@ -1841,7 +1977,10 @@ impl Game for Minions {
                 next.cells[from as usize] = 0;
                 next.pstate[from as usize] = 0;
             }
-            MinionsMove::Attack { from, to } => Self::resolve_attack(&mut next, from, to),
+            MinionsMove::Attack { from, to } => Self::resolve_attack(&mut next, from, to, None),
+            MinionsMove::AttackSplit { from, to, dmg } => {
+                Self::resolve_attack(&mut next, from, to, Some(dmg))
+            }
             MinionsMove::Buy(unit) => {
                 let side = next.side as usize;
                 next.money[side] -= next.stats(unit).cost;
@@ -1864,8 +2003,7 @@ impl Game for Minions {
             }
             MinionsMove::Resign => Self::resign_board(&mut next),
             MinionsMove::Exile { at } => {
-                next.cells[at as usize] = 0;
-                next.pstate[at as usize] = 0;
+                next.exile_cell_in_place(at);
             }
         }
         next.ply += 1;
@@ -2120,6 +2258,7 @@ impl Game for Minions {
             MinionsMove::EndPhase => vec![4],
             MinionsMove::Resign => vec![6],
             MinionsMove::Exile { at } => vec![7, at],
+            MinionsMove::AttackSplit { from, to, dmg } => vec![8, from, to, dmg],
         }
     }
 
@@ -2136,6 +2275,7 @@ impl Game for Minions {
             }
             [6] => MinionsMove::Resign,
             [7, at] => MinionsMove::Exile { at },
+            [8, from, to, dmg] => MinionsMove::AttackSplit { from, to, dmg },
             _ => bail!("invalid minions move bytes (len={})", bytes.len()),
         })
     }
@@ -4450,15 +4590,16 @@ mod arb_roster_tests {
     use playground_core::Game;
 
     use super::{
-        attack_ring, damage_of, encode_cell, flying_reach_ball, with_damage, Minions, MinionsMove,
-        MinionsState, ATTACKED, EXHAUSTED, MOVED, PHASE_ATTACK, PHASE_SPAWN, REACH_BALL,
-        STATE_BYTES, STATE_BYTES_V5,
+        attack_ring, damage_of, encode_cell, flying_reach_ball, net_worth, with_damage, Minions,
+        MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MOVED, PHASE_ATTACK, PHASE_SPAWN,
+        REACH_BALL, STATE_BYTES, STATE_BYTES_V5,
     };
     use crate::bitboard::{bit, has, reachable, FULL};
-    use crate::map::{dist, idx, NECRO_START, NUM_CELLS};
+    use crate::map::{dist, idx, rot, NECRO_START, NUM_CELLS};
     use crate::units::{
-        asym4_kw_vs_rg_roster, Unit, UnitDef, UnitTable, CLASSIC_AVAIL, CLASSIC_SKELETON,
-        CLASSIC_UNIT_TABLE, CLASSIC_WARG, LEGACY_NUM_BUYABLE, MAX_ROSTER_SLOTS, NUM_BUYABLE,
+        asym4_kw_vs_rg_roster, Unit, UnitDef, UnitTable, CAT_SORCERER, CAT_VOID, CAT_WIGHT,
+        CLASSIC_AVAIL, CLASSIC_SKELETON, CLASSIC_UNIT_TABLE, CLASSIC_WARG, LEGACY_NUM_BUYABLE,
+        MAX_ROSTER_SLOTS, NUM_BUYABLE,
     };
 
     #[test]
@@ -4713,5 +4854,214 @@ mod arb_roster_tests {
         ref_atks.sort_by_key(|m| format!("{m:?}"));
         got_atks.sort_by_key(|m| format!("{m:?}"));
         assert_eq!(got_atks, ref_atks);
+    }
+
+    #[test]
+    fn blink_exile_returns_non_exhausted_only_and_allows_same_turn_respawn() {
+        let roster = UnitTable::from_slice(&[CAT_VOID, CAT_WIGHT]);
+        let u_void = Unit::slot(0);
+        let u_wight = Unit::slot(1);
+        // Side 0 cannot buy Void (`avail` only has Zombie + Wight), testing unbuyable same-turn respawn!
+        let avail0 = (1u32 << Unit::ZOMBIE.0) | (1u32 << u_wight.0);
+        let avail1 = roster.all_buyable_mask();
+        let mut s = MinionsState::with_bid(0).with_roster(roster, [avail0, avail1]);
+        s.turn = 2;
+        s.spawn_locked = false;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        let c_n0 = idx(1, 1);
+        let c_n1 = idx(5, 5);
+        let c_void = idx(3, 3);
+        let c_wight = idx(2, 3);
+        s.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[c_void as usize] = encode_cell(0, u_void);
+        s.cells[c_wight as usize] = encode_cell(0, u_wight);
+
+        // Non-exhausted blink unit appears as Exile in legal_moves; non-blink Wight does not.
+        let legal = Minions::legal_moves(&s);
+        assert!(legal.contains(&MinionsMove::Exile { at: c_void }));
+        assert!(!legal.contains(&MinionsMove::Exile { at: c_wight }));
+
+        // Blinking Void returns +1 to reinforcements[0] and keeps net_worth invariant.
+        let nw_before = net_worth(&s, 0);
+        let void_slot = u_void.reinforcement_slot().unwrap();
+        let s1 = Minions::apply(&s, &MinionsMove::Exile { at: c_void });
+        assert_eq!(s1.cells[c_void as usize], 0);
+        assert_eq!(s1.reinforcements[0][void_slot], 1);
+        assert_eq!(net_worth(&s1, 0), nw_before);
+
+        // Non-blink Wight exile destroys with +0 reinforcements.
+        let wight_slot = u_wight.reinforcement_slot().unwrap();
+        let s_w = Minions::apply(&s1, &MinionsMove::Exile { at: c_wight });
+        assert_eq!(s_w.reinforcements[0][wight_slot], 0);
+
+        // Same-turn respawn of blinked Void in PHASE_SPAWN (even though !can_buy).
+        let s2 = Minions::apply(&s1, &MinionsMove::EndPhase);
+        assert_eq!(s2.phase, PHASE_SPAWN);
+        let spawn_cell = s2.spawn_cells(0)[0];
+        let sp = MinionsMove::Spawn {
+            unit: u_void,
+            at: spawn_cell,
+        };
+        assert!(Minions::is_legal(&s2, &sp));
+        let s3 = Minions::apply(&s2, &sp);
+        assert_eq!(s3.piece_at(spawn_cell), Some((0, u_void)));
+        assert_ne!(s3.pstate[spawn_cell as usize] & EXHAUSTED, 0);
+        assert_eq!(s3.reinforcements[0][void_slot], 0);
+
+        // Exiling an EXHAUSTED blink unit must NOT return it to reinforcements (prevents loops).
+        assert!(!Minions::legal_moves(&s3).contains(&MinionsMove::Exile { at: spawn_cell }));
+        let s4 = Minions::apply(&s3, &MinionsMove::Exile { at: spawn_cell });
+        assert_eq!(s4.cells[spawn_cell as usize], 0);
+        assert_eq!(s4.reinforcements[0][void_slot], 0);
+    }
+
+    #[test]
+    fn flurry_attack_split_and_multi_unsummon_semantics() {
+        let roster =
+            UnitTable::from_slice(&[CAT_WIGHT, CAT_SORCERER, CLASSIC_SKELETON, CLASSIC_WARG]);
+        let u_wight = Unit::slot(0);
+        let u_sorc = Unit::slot(1);
+        let u_skel = Unit::slot(2);
+        let u_warg = Unit::slot(3);
+        let mask = roster.all_buyable_mask();
+        let mut s = MinionsState::with_bid(0).with_roster(roster, [mask, mask]);
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.cells.fill(0);
+        s.pstate.fill(0);
+
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(6, 6);
+        let c_wight = idx(3, 3);
+        let c_e1 = idx(3, 4); // Skel (def 2, pers)
+        let c_e2 = idx(4, 3); // Wight (def 3)
+        s.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[c_wight as usize] = encode_cell(0, u_wight);
+        s.cells[c_e1 as usize] = encode_cell(1, u_skel);
+        s.cells[c_e2 as usize] = encode_cell(1, u_wight);
+
+        // Encode/decode/rotate round-trip for AttackSplit (tag 8, 4 bytes).
+        let split1 = MinionsMove::AttackSplit {
+            from: c_wight,
+            to: c_e2,
+            dmg: 2,
+        };
+        let enc = Minions::encode_move(&split1);
+        assert_eq!(enc, vec![8, c_wight, c_e2, 2]);
+        assert_eq!(Minions::decode_move(&enc).unwrap(), split1);
+        assert_eq!(
+            split1.rotated(),
+            MinionsMove::AttackSplit {
+                from: rot(c_wight as usize) as u8,
+                to: rot(c_e2 as usize) as u8,
+                dmg: 2,
+            }
+        );
+
+        // Invalid AttackSplit amounts rejected.
+        assert!(!Minions::is_legal(
+            &s,
+            &MinionsMove::AttackSplit {
+                from: c_wight,
+                to: c_e2,
+                dmg: 0
+            }
+        ));
+        assert!(!Minions::is_legal(
+            &s,
+            &MinionsMove::AttackSplit {
+                from: c_wight,
+                to: c_e2,
+                dmg: 6
+            }
+        ));
+
+        // Wight splits 2 dmg onto c_e2 (def 3 -> 1 HP left), then kills c_e1 (def 2), then finishes c_e2 (1 HP).
+        assert!(Minions::is_legal(&s, &split1));
+        let s1 = Minions::apply(&s, &split1);
+        assert_eq!(s1.attack_spent(c_wight), 2);
+        assert_eq!(s1.remaining_attack_capacity(c_wight, u_wight), 3);
+        assert!(!s1.can_move_piece(c_wight));
+        assert!(s1.can_attack_piece(c_wight, u_wight));
+        assert_eq!(s1.damage_on(c_e2), 2);
+
+        // Default Attack on c_e1 (def 2) spends min(3, 2) = 2 damage -> kills c_e1, leaving 1 flurry dmg.
+        let s2 = Minions::apply(
+            &s1,
+            &MinionsMove::Attack {
+                from: c_wight,
+                to: c_e1,
+            },
+        );
+        assert_eq!(s2.piece_at(c_e1), None);
+        assert_eq!(s2.attack_spent(c_wight), 4);
+        assert_eq!(s2.remaining_attack_capacity(c_wight, u_wight), 1);
+
+        // Final 1 damage finishes c_e2 and exhausts Wight's flurry budget.
+        let s3 = Minions::apply(
+            &s2,
+            &MinionsMove::Attack {
+                from: c_wight,
+                to: c_e2,
+            },
+        );
+        assert_eq!(s3.piece_at(c_e2), None);
+        assert_eq!(s3.remaining_attack_capacity(c_wight, u_wight), 0);
+        assert!(!s3.can_attack_piece(c_wight, u_wight));
+
+        // Sorcerer (`**`) bounces 2 non-persistent Wargs in one turn OR kills 2-HP persistent Skeleton.
+        let mut s_sorc = s.clone();
+        s_sorc.cells[c_wight as usize] = encode_cell(0, u_sorc);
+        s_sorc.cells[c_e1 as usize] = encode_cell(1, u_warg);
+        s_sorc.cells[c_e2 as usize] = encode_cell(1, u_warg);
+        let warg_slot = u_warg.reinforcement_slot().unwrap();
+        let b1 = Minions::apply(
+            &s_sorc,
+            &MinionsMove::Attack {
+                from: c_wight,
+                to: c_e1,
+            },
+        );
+        assert_eq!(b1.remaining_attack_capacity(c_wight, u_sorc), 1);
+        assert_eq!(b1.reinforcements[1][warg_slot], 1);
+        let b2 = Minions::apply(
+            &b1,
+            &MinionsMove::Attack {
+                from: c_wight,
+                to: c_e2,
+            },
+        );
+        assert_eq!(b2.remaining_attack_capacity(c_wight, u_sorc), 0);
+        assert_eq!(b2.reinforcements[1][warg_slot], 2);
+
+        // Persistent 2-HP Skeleton killed by 2 stars from Sorcerer.
+        let mut s_pers = s.clone();
+        s_pers.cells[c_wight as usize] = encode_cell(0, u_sorc);
+        s_pers.cells[c_e1 as usize] = encode_cell(1, u_skel);
+        s_pers.cells[c_e2 as usize] = 0;
+        let p1 = Minions::apply(
+            &s_pers,
+            &MinionsMove::Attack {
+                from: c_wight,
+                to: c_e1,
+            },
+        );
+        assert_eq!(p1.damage_on(c_e1), 1);
+        assert_eq!(p1.remaining_attack_capacity(c_wight, u_sorc), 1);
+        let p2 = Minions::apply(
+            &p1,
+            &MinionsMove::Attack {
+                from: c_wight,
+                to: c_e1,
+            },
+        );
+        assert_eq!(p2.piece_at(c_e1), None);
+        assert_eq!(p2.remaining_attack_capacity(c_wight, u_sorc), 0);
     }
 }

@@ -310,7 +310,7 @@ fn kill_sets(
     let atk_all = attackers_exile(base, spec, decided, 0, open, b.allow_exile);
     let unsummoner = atk_all
         .iter()
-        .any(|&(_, u, _)| matches!(base.stats(u).attack, Attack::Unsummon));
+        .any(|&(_, u, _)| matches!(base.stats(u).attack, Attack::Unsummon(_)));
     let mut filt_extras = CellList::new();
     for &e in extras {
         if atk_all

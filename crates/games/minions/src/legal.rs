@@ -507,7 +507,7 @@ fn kill_dmg(roster: RosterRef, f: Unit, e: Unit) -> u32 {
 }
 
 fn can_unsummon(roster: RosterRef, f: Unit, e: Unit) -> bool {
-    matches!(roster.stats(f).attack, Attack::Unsummon) && !roster.stats(e).persistent
+    matches!(roster.stats(f).attack, Attack::Unsummon(_)) && !roster.stats(e).persistent
 }
 
 fn need(roster: RosterRef, e: Unit) -> u32 {

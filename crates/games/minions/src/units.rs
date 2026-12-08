@@ -29,7 +29,7 @@ pub const LEGACY_NUM_UNITS: usize = 6;
 pub const LEGACY_NUM_BUYABLE: usize = 5;
 
 /// Dimensionality of a unit's neural stat vector (`UnitDef::to_stat_vec`).
-pub const D_UNIT: usize = 13;
+pub const D_UNIT: usize = 15;
 
 /// Availability bitmask for canonical classic-4 (`Zombie` + slots `0..4`, bits `1..=5`).
 pub const CLASSIC_AVAIL: u32 = 0b0011_1110;
@@ -45,15 +45,19 @@ pub const FLAG_UNSUMMON: u8 = 1 << 5;
 pub const FLAG_OCCUPIED: u8 = 1 << 6;
 const FLAG_VALID_MASK: u8 = 0x7F;
 
+pub const FLAG2_FLURRY: u8 = 1 << 0;
+pub const FLAG2_BLINK: u8 = 1 << 1;
+const FLAG2_VALID_MASK: u8 = FLAG2_FLURRY | FLAG2_BLINK;
+
 /// What an attack does when it lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Attack {
     /// Deal this much damage. Damage accumulates within a turn and is wiped at
     /// end of turn; a piece dies the moment it reaches its defense.
     Damage(u8),
-    /// Send the target back to its owner's reinforcements. `persistent` targets
-    /// take 1 damage instead.
-    Unsummon,
+    /// Send the target back to its owner's reinforcements `k` times (`1` = `*`,
+    /// `2` = `**`, `k` = `k*`). `persistent` targets take `1` damage per star instead.
+    Unsummon(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +84,10 @@ pub struct UnitStats {
     pub persistent: bool,
     /// New units may be spawned on this unit's empty neighbours.
     pub spawn: bool,
+    /// Numeric damage may be split across multiple attacks/targets; also set on `k*` (`k >= 2`).
+    pub flurry: bool,
+    /// Exiling while non-exhausted returns this minion to its owner's reinforcements.
+    pub blink: bool,
 }
 
 /// Unit index within a roster table (`0 = Necromancer`, `1 = Zombie`, `2..26 = slots 0..23`).
@@ -211,7 +219,7 @@ pub const CLASSIC_BUYABLE: [Unit; LEGACY_NUM_BUYABLE] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct UnitDef {
-    /// Damage per attack (`0` when `FLAG_UNSUMMON` is set, else `1..=31`).
+    /// Damage per attack (`1..=31` if `!unsummon`; if `unsummon`: `0` => `*`, `2..=31` => `k*`, `1` rejected).
     pub attack_dmg: u8,
     /// Defense (`1..=31`).
     pub defense: u8,
@@ -225,8 +233,8 @@ pub struct UnitDef {
     pub rebate: u8,
     /// Bitmask: `b0=necro, b1=lumb, b2=fly, b3=pers, b4=spawn, b5=unsummon, b6=occupied, b7=0`.
     pub flags: u8,
-    /// Padding byte (always `0`).
-    pub _pad: u8,
+    /// Keyword bitmask: `b0=flurry, b1=blink, b2..b7=0` (0 in all legacy files).
+    pub flags2: u8,
 }
 
 const _: () = assert!(size_of::<UnitDef>() == 8);
@@ -241,7 +249,7 @@ impl UnitDef {
         cost: 0,
         rebate: 0,
         flags: 0,
-        _pad: 0,
+        flags2: 0,
     };
 
     /// Build an occupied non-necromancer damage unit definition.
@@ -279,11 +287,11 @@ impl UnitDef {
             cost,
             rebate,
             flags,
-            _pad: 0,
+            flags2: 0,
         }
     }
 
-    /// Build an occupied non-necromancer `*` (unsummon) unit definition.
+    /// Build an occupied non-necromancer `*` (single-star unsummon) unit definition.
     #[allow(clippy::too_many_arguments)]
     pub const fn new_unsummon(
         cost: u8,
@@ -317,8 +325,72 @@ impl UnitDef {
             cost,
             rebate,
             flags,
-            _pad: 0,
+            flags2: 0,
         }
+    }
+
+    /// Build an occupied non-necromancer `k*` unsummon unit definition (`stars == 1` encodes
+    /// canonical `attack_dmg = 0`; `stars >= 2` encodes `attack_dmg = stars` with `FLAG2_FLURRY`).
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new_unsummon_k(
+        cost: u8,
+        rebate: u8,
+        stars: u8,
+        defense: u8,
+        speed: u8,
+        range: u8,
+        lumbering: bool,
+        flying: bool,
+        persistent: bool,
+        spawn: bool,
+        blink: bool,
+    ) -> Self {
+        let mut flags = FLAG_OCCUPIED | FLAG_UNSUMMON;
+        if lumbering {
+            flags |= FLAG_LUMBERING;
+        }
+        if flying {
+            flags |= FLAG_FLYING;
+        }
+        if persistent {
+            flags |= FLAG_PERSISTENT;
+        }
+        if spawn {
+            flags |= FLAG_SPAWN;
+        }
+        let mut flags2 = 0u8;
+        if stars >= 2 {
+            flags2 |= FLAG2_FLURRY;
+        }
+        if blink {
+            flags2 |= FLAG2_BLINK;
+        }
+        Self {
+            attack_dmg: if stars <= 1 { 0 } else { stars },
+            defense,
+            speed,
+            range,
+            cost,
+            rebate,
+            flags,
+            flags2,
+        }
+    }
+
+    /// Return a copy with `flurry` / `blink` keywords set in `flags2`.
+    #[inline]
+    pub const fn with_keywords(mut self, flurry: bool, blink: bool) -> Self {
+        if flurry {
+            self.flags2 |= FLAG2_FLURRY;
+        } else {
+            self.flags2 &= !FLAG2_FLURRY;
+        }
+        if blink {
+            self.flags2 |= FLAG2_BLINK;
+        } else {
+            self.flags2 &= !FLAG2_BLINK;
+        }
+        self
     }
 
     #[inline]
@@ -357,9 +429,39 @@ impl UnitDef {
     }
 
     #[inline]
+    pub const fn is_flurry(self) -> bool {
+        self.flags2 & FLAG2_FLURRY != 0
+    }
+
+    #[inline]
+    pub const fn is_blink(self) -> bool {
+        self.flags2 & FLAG2_BLINK != 0
+    }
+
+    /// Number of unsummon stars (`0` for damage units, `1` for `*`, `k` for `k*`).
+    #[inline]
+    pub const fn unsummon_count(self) -> u8 {
+        if self.is_unsummon() {
+            if self.attack_dmg == 0 {
+                1
+            } else {
+                self.attack_dmg
+            }
+        } else {
+            0
+        }
+    }
+
+    /// True if this unit can make multiple attacks in one turn (`flurry` or `k*` with `k >= 2`).
+    #[inline]
+    pub const fn is_multi_attack(self) -> bool {
+        self.is_flurry() || self.unsummon_count() > 1
+    }
+
+    #[inline]
     pub const fn attack(self) -> Attack {
         if self.is_unsummon() {
-            Attack::Unsummon
+            Attack::Unsummon(self.unsummon_count())
         } else {
             Attack::Damage(self.attack_dmg)
         }
@@ -375,7 +477,7 @@ impl UnitDef {
             self.cost,
             self.rebate,
             self.flags,
-            self._pad,
+            self.flags2,
         ]
     }
 
@@ -389,7 +491,7 @@ impl UnitDef {
             cost: b[4],
             rebate: b[5],
             flags: b[6],
-            _pad: b[7],
+            flags2: b[7],
         }
     }
 
@@ -403,9 +505,15 @@ impl UnitDef {
                 && self.cost == 0
                 && self.rebate == 0
                 && self.flags == 0
-                && self._pad == 0;
+                && self.flags2 == 0;
         }
-        if self._pad != 0 || (self.flags & !FLAG_VALID_MASK) != 0 || self.is_necro() {
+        if (self.flags2 & !FLAG2_VALID_MASK) != 0
+            || (self.flags & !FLAG_VALID_MASK) != 0
+            || self.is_necro()
+        {
+            return false;
+        }
+        if self.is_spawn() && self.is_blink() {
             return false;
         }
         if self.defense == 0 || self.defense > 31 {
@@ -421,9 +529,18 @@ impl UnitDef {
             return false;
         }
         if self.is_unsummon() {
-            self.attack_dmg == 0
+            // Canonical encoding: `*` uses attack_dmg == 0 without flurry;
+            // `k*` (k in 2..=31, e.g. Sorcerer `**`) uses attack_dmg == k with flurry.
+            // `attack_dmg == 1` is rejected so every unsummon unit has one canonical encoding.
+            if self.attack_dmg == 0 {
+                !self.is_flurry()
+            } else {
+                self.attack_dmg >= 2 && self.attack_dmg <= 31 && self.is_flurry()
+            }
         } else {
-            self.attack_dmg > 0 && self.attack_dmg <= 31
+            self.attack_dmg > 0
+                && self.attack_dmg <= 31
+                && (!self.is_flurry() || self.attack_dmg >= 2)
         }
     }
 
@@ -450,11 +567,13 @@ impl UnitDef {
             flying: self.is_flying(),
             persistent: self.is_persistent(),
             spawn: self.is_spawn(),
+            flurry: self.is_flurry(),
+            blink: self.is_blink(),
         }
     }
 
-    /// Neural stat vector (`D_UNIT = 13`), exact match to #1228 / #1239:
-    /// `[present, is_necro, attack_dmg/10, is_unsummon, defense/10, speed/3, range/3, cost/10, rebate/10, lumbering, flying, persistent, spawn]`
+    /// Neural stat vector (`D_UNIT = 15`), exact parity with `python/minions_lattice_learner.py`:
+    /// `[present, is_necro, attack_dmg/10, unsummon_count, defense/10, speed/3, range/3, cost/10, rebate/10, lumbering, flying, persistent, spawn, flurry, blink]`
     #[inline]
     pub fn to_stat_vec(self) -> [f32; D_UNIT] {
         if !self.is_occupied() {
@@ -468,7 +587,7 @@ impl UnitDef {
             } else {
                 f32::from(self.attack_dmg) / 10.0
             },
-            if self.is_unsummon() { 1.0 } else { 0.0 },
+            f32::from(self.unsummon_count()),
             f32::from(self.defense) / 10.0,
             f32::from(self.speed) / 3.0,
             f32::from(self.range) / 3.0,
@@ -478,6 +597,8 @@ impl UnitDef {
             if self.is_flying() { 1.0 } else { 0.0 },
             if self.is_persistent() { 1.0 } else { 0.0 },
             if self.is_spawn() { 1.0 } else { 0.0 },
+            if self.is_flurry() { 1.0 } else { 0.0 },
+            if self.is_blink() { 1.0 } else { 0.0 },
         ]
     }
 }
@@ -493,7 +614,7 @@ pub const DEF_NECROMANCER: UnitDef = UnitDef {
     cost: 0,
     rebate: 0,
     flags: FLAG_NECRO | FLAG_PERSISTENT | FLAG_SPAWN | FLAG_UNSUMMON | FLAG_OCCUPIED,
-    _pad: 0,
+    flags2: 0,
 };
 
 /// Fixed Zombie (`2/0`, `1/1`, `s1 r1`, `lumb`, `spawn`).
@@ -529,9 +650,28 @@ pub const CAT_VAMPIRE: UnitDef = UnitDef::new(4, 2, 3, 5, 1, 1, false, true, tru
 pub const CAT_LICH: UnitDef = UnitDef::new(5, 2, 7, 2, 1, 2, false, false, false, false);
 pub const CAT_WRAITH: UnitDef = UnitDef::new(5, 2, 4, 7, 2, 2, true, true, true, true);
 pub const CAT_BANSHEE: UnitDef = UnitDef::new(5, 3, 9, 2, 2, 1, false, true, true, false);
+/// Remaining 7 ordinary-techline units (`minions-python/minions/rules/units.py`):
+/// - `wight`, `sorcerer`: 100% exact parity
+/// - `gargoyle`, `horror`: exact in spell-free PG (`ward=1` is a no-op without spells)
+/// - `haunt`, `void`, `cerberus`: `terrain_spawn` omitted (same convention as `CLASSIC_GHOST`)
+pub const CAT_WIGHT: UnitDef =
+    UnitDef::new(4, 1, 5, 3, 2, 2, true, false, false, false).with_keywords(true, false);
+pub const CAT_SORCERER: UnitDef =
+    UnitDef::new_unsummon_k(5, 2, 2, 3, 2, 1, false, false, true, false, true);
+pub const CAT_GARGOYLE: UnitDef = UnitDef::new(4, 1, 5, 7, 1, 1, false, true, false, false);
+pub const CAT_HORROR: UnitDef =
+    UnitDef::new(3, 0, 10, 6, 1, 1, false, false, false, false).with_keywords(true, true);
+pub const CAT_HAUNT: UnitDef =
+    UnitDef::new(5, 1, 2, 2, 2, 3, true, false, false, false).with_keywords(false, true);
+pub const CAT_VOID: UnitDef =
+    UnitDef::new_unsummon_k(4, 0, 1, 2, 3, 1, false, false, false, false, true);
+pub const CAT_CERBERUS: UnitDef =
+    UnitDef::new(5, 3, 2, 3, 3, 1, false, false, true, false).with_keywords(true, false);
 
-/// 15 named units: 14 exact-parity `minions-python` units plus Playground's classic `Ghost`.
-pub const ADOPTED_CATALOG: [CatalogEntry; 15] = [
+/// 22 named units: all ordinary-techline `minions-python` buyable units plus Playground's classic `Ghost`.
+/// Indices `[0..15]` are kept 100% identical to the pre-Track-B catalog; `[15..22]` append the
+/// remaining 7 ordinary-techline units (`wight`, `sorcerer`, `gargoyle`, `horror`, `haunt`, `void`, `cerberus`).
+pub const ADOPTED_CATALOG: [CatalogEntry; 22] = [
     CatalogEntry { name: "harpy", ch: 'H', def: CAT_HARPY },
     CatalogEntry { name: "goblin", ch: 'O', def: CAT_GOBLIN },
     CatalogEntry { name: "bat", ch: 'A', def: CAT_BAT },
@@ -547,6 +687,13 @@ pub const ADOPTED_CATALOG: [CatalogEntry; 15] = [
     CatalogEntry { name: "wraith", ch: 'I', def: CAT_WRAITH },
     CatalogEntry { name: "banshee", ch: 'B', def: CAT_BANSHEE },
     CatalogEntry { name: "ghost", ch: 'G', def: CLASSIC_GHOST },
+    CatalogEntry { name: "wight", ch: 'F', def: CAT_WIGHT },
+    CatalogEntry { name: "sorcerer", ch: 'Q', def: CAT_SORCERER },
+    CatalogEntry { name: "gargoyle", ch: 'Y', def: CAT_GARGOYLE },
+    CatalogEntry { name: "horror", ch: 'X', def: CAT_HORROR },
+    CatalogEntry { name: "haunt", ch: 'U', def: CAT_HAUNT },
+    CatalogEntry { name: "void", ch: 'D', def: CAT_VOID },
+    CatalogEntry { name: "cerberus", ch: 'E', def: CAT_CERBERUS },
 ];
 
 /// Canonical classic-4 variable slots (`[K, R, W, G, EMPTY...]`).
@@ -567,7 +714,7 @@ const fn defs_eq(a: UnitDef, b: UnitDef) -> bool {
         && a.cost == b.cost
         && a.rebate == b.rebate
         && a.flags == b.flags
-        && a._pad == b._pad
+        && a.flags2 == b.flags2
 }
 
 const fn slots_are_classic(slots: &[UnitDef; MAX_ROSTER_SLOTS]) -> bool {
@@ -629,6 +776,8 @@ pub struct UnitTable {
     pub occupied_mask: u32,
     pub max_range: u8,
     pub has_non_necro_unsummon: bool,
+    pub has_multi_attack: bool,
+    pub has_blink: bool,
     pub hash64: u64,
     pub is_canonical_classic: bool,
 }
@@ -655,6 +804,8 @@ impl UnitTable {
         let mut occupied_mask: u32 = 0b11;
         let mut max_range: u8 = 1;
         let mut has_non_necro_unsummon = false;
+        let mut has_multi_attack = false;
+        let mut has_blink = false;
 
         let mut s = 0;
         while s < MAX_ROSTER_SLOTS {
@@ -668,6 +819,12 @@ impl UnitTable {
                 }
                 if d.is_unsummon() {
                     has_non_necro_unsummon = true;
+                }
+                if d.is_multi_attack() {
+                    has_multi_attack = true;
+                }
+                if d.is_blink() {
+                    has_blink = true;
                 }
                 let (name, ch) = lookup_display(d, Unit(idx as u8));
                 unit_stats[idx] = d.to_unit_stats_named(name, ch);
@@ -686,6 +843,8 @@ impl UnitTable {
             occupied_mask,
             max_range,
             has_non_necro_unsummon,
+            has_multi_attack,
+            has_blink,
             hash64,
             is_canonical_classic,
         }
@@ -767,22 +926,27 @@ pub fn unit_strike_range(u: UnitDef) -> i32 {
     i32::from(u.range) + if u.is_lumbering() { 0 } else { i32::from(u.speed) }
 }
 
-/// Exact port of `minions-python`'s `unit_power` (with `blink=0, flurry=0, ward=0, terrain_spawn=0`).
+/// Exact port of `minions-python`'s `unit_power` (with `ward=0, terrain_spawn=0`).
 pub fn unit_power(u: UnitDef) -> f64 {
     let a = if u.is_unsummon() {
-        2.0
+        f64::from(u.unsummon_count()) * 2.0
     } else {
         f64::from(u.attack_dmg)
     };
     let d = f64::from(u.defense);
     let s = f64::from(u.speed);
     let r = i32::from(u.range);
+    let flurry = if u.is_flurry() { 1.0 } else { 0.0 };
     let spawn = if u.is_spawn() { 1.0 } else { 0.0 };
     let persistent = if u.is_persistent() { 1.0 } else { 0.0 };
+    let blink = if u.is_blink() { 1.0 } else { 0.0 };
     let flying = if u.is_flying() { 1.0 } else { 0.0 };
     let lumbering = if u.is_lumbering() { 1.0 } else { 0.0 };
-    let core = (1.5 * a + (1.0 + spawn * 0.5) * (s + d + (d - 2.0) * persistent * 0.75)).max(0.1);
-    core * 3.0_f64.powi(r) * 2.0_f64.powf(s * (1.0 - lumbering) + 0.5 * flying)
+    let core = (1.5 * a
+        + (a - 1.0) * flurry
+        + (1.0 + spawn * 0.5) * (s + d + (d - 2.0) * persistent * 0.75))
+        .max(0.1);
+    core * 3.0_f64.powi(r) * (2.0_f64 + 0.5 * blink).powf(s * (1.0 - lumbering) + 0.5 * flying)
 }
 
 #[inline]
@@ -902,11 +1066,15 @@ pub fn random_unit_reroll_probability(cost: u8, rebate: u8, turn_number: u32) ->
     1.0 - (-0.5 * (ratio - 1.0) * (ratio - 1.0)).exp()
 }
 
-/// Exact port of `unit_design_similarity` (with `blink=false, flurry=false, ward=0, terrain_spawn=()`).
+/// Exact port of `unit_design_similarity` (with `ward=0, terrain_spawn=()`).
 pub fn unit_design_similarity(left: UnitDef, right: UnitDef) -> f64 {
     let strike_delta = f64::from(unit_strike_range(left) - unit_strike_range(right));
     let attack_delta = if left.is_unsummon() && right.is_unsummon() {
-        0.0
+        if left.unsummon_count() == right.unsummon_count() {
+            0.0
+        } else {
+            3.0
+        }
     } else if !left.is_unsummon() && !right.is_unsummon() {
         let la = f64::from(left.attack_dmg).max(0.25).log2();
         let ra = f64::from(right.attack_dmg).max(0.25).log2();
@@ -927,9 +1095,11 @@ pub fn unit_design_similarity(left: UnitDef, right: UnitDef) -> f64 {
     distance += 0.08 * (speed_delta * speed_delta + range_delta * range_delta);
 
     let kw_mask = |u: UnitDef| -> u8 {
-        (u8::from(u.is_spawn()))
-            | (u8::from(u.is_flying()) << 1)
-            | (u8::from(u.is_lumbering()) << 2)
+        u8::from(u.is_spawn())
+            | (u8::from(u.is_blink()) << 1)
+            | (u8::from(u.is_flurry()) << 2)
+            | (u8::from(u.is_flying()) << 3)
+            | (u8::from(u.is_lumbering()) << 4)
     };
     let keyword_mismatches = f64::from((kw_mask(left) ^ kw_mask(right)).count_ones());
     distance += 0.08 * keyword_mismatches;
@@ -978,8 +1148,17 @@ fn generate_random_unit_candidate<R: Rng + ?Sized>(rng: &mut R, turn_number: u32
     let range = sample_weighted_1_to_3(rng, [0.82, 0.15, 0.03], [0.45, 0.35, 0.20], progress);
 
     let keyword_chance = lerp(0.08, 0.30, progress);
-    let spawn = rng.gen::<f64>() < keyword_chance;
+    let mut spawn = rng.gen::<f64>() < keyword_chance;
     let persistent = rng.gen::<f64>() < keyword_chance;
+    let mut blink = rng.gen::<f64>() < keyword_chance;
+    if spawn && blink {
+        if rng.gen::<f64>() < 0.5 {
+            blink = false;
+        } else {
+            spawn = false;
+        }
+    }
+    let mut flurry = rng.gen::<f64>() < keyword_chance;
     let flying = rng.gen::<f64>() < keyword_chance;
 
     let mut lumbering_chance = lerp(0.30, 0.08, progress);
@@ -989,35 +1168,38 @@ fn generate_random_unit_candidate<R: Rng + ?Sized>(rng: &mut R, turn_number: u32
     let lumbering = rng.gen::<f64>() < lumbering_chance;
 
     let special_attack_chance = lerp(0.10, 0.30, progress);
-    let is_unsummon = raw_attack >= 3 && rng.gen::<f64>() < special_attack_chance;
-
-    let draft = if is_unsummon {
-        UnitDef::new_unsummon(1, 0, defense, speed, range, lumbering, flying, persistent, spawn)
+    // Exact `minions-python/minions/rules/units.py:1218-1223` logic: draw a fresh RNG
+    // roll in the `else if` branch for `**` (never reuse the first roll).
+    let stars: u8 = if raw_attack >= 3 && rng.gen::<f64>() < special_attack_chance {
+        1
+    } else if raw_attack >= 6 && flurry && rng.gen::<f64>() < special_attack_chance {
+        2
     } else {
-        UnitDef::new(
-            1,
-            0,
-            raw_attack,
-            defense,
-            speed,
-            range,
-            lumbering,
-            flying,
-            persistent,
-            spawn,
-        )
+        0
     };
+    if stars == 1 || (stars == 0 && raw_attack == 1) {
+        flurry = false;
+    }
+
+    let make = |cost: u8, rebate: u8| {
+        if stars > 0 {
+            UnitDef::new_unsummon_k(
+                cost, rebate, stars, defense, speed, range, lumbering, flying, persistent, spawn,
+                blink,
+            )
+        } else {
+            UnitDef::new(
+                cost, rebate, raw_attack, defense, speed, range, lumbering, flying, persistent,
+                spawn,
+            )
+            .with_keywords(flurry, blink)
+        }
+    };
+
+    let draft = make(1, 0);
     let target = GEN_ALPHA * unit_power(draft) * unit_generation_power_multiplier(turn_number);
     let (cost, rebate) = sample_cost_rebate(target, rng);
-    if is_unsummon {
-        UnitDef::new_unsummon(
-            cost, rebate, defense, speed, range, lumbering, flying, persistent, spawn,
-        )
-    } else {
-        UnitDef::new(
-            cost, rebate, raw_attack, defense, speed, range, lumbering, flying, persistent, spawn,
-        )
-    }
+    make(cost, rebate)
 }
 
 fn generate_accepted_random_unit_candidate<R: Rng + ?Sized>(
@@ -1249,10 +1431,11 @@ mod tests {
     use super::{
         asym4_kw_vs_rg_roster, classic_roster, generate_random_unit, sample_roster,
         select_least_similar_unit_design, unit_power, Attack, RosterKind, Unit, UnitDef,
-        UnitTable, ADOPTED_CATALOG, CLASSIC_AVAIL, CLASSIC_GHOST, CLASSIC_SERPENT,
+        UnitTable, ADOPTED_CATALOG, CAT_CERBERUS, CAT_GARGOYLE, CAT_HAUNT, CAT_HORROR,
+        CAT_SORCERER, CAT_VOID, CAT_WIGHT, CLASSIC_AVAIL, CLASSIC_GHOST, CLASSIC_SERPENT,
         CLASSIC_SKELETON, CLASSIC_UNIT_TABLE, CLASSIC_WARG, DEF_NECROMANCER, DEF_ZOMBIE, D_UNIT,
-        FLAG_FLYING, FLAG_LUMBERING, FLAG_NECRO, FLAG_OCCUPIED, FLAG_PERSISTENT, FLAG_SPAWN,
-        FLAG_UNSUMMON, MAX_ROSTER_SLOTS, NUM_BUYABLE, NUM_UNITS,
+        FLAG2_BLINK, FLAG2_FLURRY, FLAG_FLYING, FLAG_LUMBERING, FLAG_NECRO, FLAG_OCCUPIED,
+        FLAG_PERSISTENT, FLAG_SPAWN, FLAG_UNSUMMON, MAX_ROSTER_SLOTS, NUM_BUYABLE, NUM_UNITS,
     };
 
     #[test]
@@ -1261,7 +1444,7 @@ mod tests {
         assert_eq!(MAX_ROSTER_SLOTS, 24);
         assert_eq!(NUM_UNITS, 26);
         assert_eq!(NUM_BUYABLE, 25);
-        assert_eq!(D_UNIT, 13);
+        assert_eq!(D_UNIT, 15);
 
         // Verify exact MLRS flag bits (b0..b6, b7=0).
         assert_eq!(
@@ -1300,21 +1483,42 @@ mod tests {
             assert_eq!(def.flags & 0x80, 0, "reserved flag bit b7 must stay 0");
         }
 
-        // Exact D_UNIT = 13 stat vector order (#1228/#1239):
-        // [present, is_necro, dmg/10, is_unsummon, def/10, spd/3, rng/3, cost/10, reb/10, lumb, fly, pers, spawn]
+        // Exact D_UNIT = 15 stat vector order (M8, exact parity with minions_lattice_learner.py):
+        // [present, is_necro, dmg/10, unsummon_count, def/10, spd/3, rng/3, cost/10, reb/10, lumb, fly, pers, spawn, flurry, blink]
         let empty_v = UnitDef::EMPTY.to_stat_vec();
         assert_eq!(empty_v, [0.0; D_UNIT]);
 
         let necro_v = DEF_NECROMANCER.to_stat_vec();
         assert_eq!(
             necro_v,
-            [1.0, 1.0, 0.0, 1.0, 0.7, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0]
+            [1.0, 1.0, 0.0, 1.0, 0.7, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
         );
 
         let skel_v = CLASSIC_SKELETON.to_stat_vec();
         assert_eq!(
             skel_v,
-            [1.0, 0.0, 0.5, 0.0, 0.2, 1.0 / 3.0, 1.0 / 3.0, 0.4, 0.2, 0.0, 1.0, 1.0, 0.0]
+            [1.0, 0.0, 0.5, 0.0, 0.2, 1.0 / 3.0, 1.0 / 3.0, 0.4, 0.2, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+        );
+
+        // Sorcerer (`**`, 5/2, def 3, spd 2, rng 1, pers, flurry, blink)
+        let sorc_v = CAT_SORCERER.to_stat_vec();
+        assert_eq!(
+            sorc_v,
+            [1.0, 0.0, 0.0, 2.0, 0.3, 2.0 / 3.0, 1.0 / 3.0, 0.5, 0.2, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0]
+        );
+
+        // Void (`*`, 4/0, def 2, spd 3, rng 1, blink)
+        let void_v = CAT_VOID.to_stat_vec();
+        assert_eq!(
+            void_v,
+            [1.0, 0.0, 0.0, 1.0, 0.2, 1.0, 1.0 / 3.0, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+        );
+
+        // Wight (4/1, 5/3, s2 r2, lumb, flurry)
+        let wight_v = CAT_WIGHT.to_stat_vec();
+        assert_eq!(
+            wight_v,
+            [1.0, 0.0, 0.5, 0.0, 0.3, 2.0 / 3.0, 2.0 / 3.0, 0.4, 0.1, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
         );
     }
 
@@ -1351,14 +1555,15 @@ mod tests {
         assert!(r1.is_occupied(Unit::slot(7)));
         assert!(r1.is_occupied(Unit::slot(23)));
         assert!(!r1.is_occupied(Unit::slot(0)));
-        assert_eq!(r1.stats(Unit::slot(7)).attack, Attack::Unsummon);
+        assert_eq!(r1.stats(Unit::slot(7)).attack, Attack::Unsummon(1));
         assert_eq!(r1.stats(Unit::slot(7)).range, 3);
         assert_ne!(r1.hash64, CLASSIC_UNIT_TABLE.hash64);
     }
 
     #[test]
     fn adopted_catalog_parity_and_classic_serpent_difference() {
-        assert_eq!(ADOPTED_CATALOG.len(), 15);
+        assert_eq!(ADOPTED_CATALOG.len(), 22);
+        let mut seen_chars = vec!['N', 'Z'];
         for entry in &ADOPTED_CATALOG {
             assert!(
                 entry.def.is_valid_slot(),
@@ -1366,6 +1571,18 @@ mod tests {
                 entry.name
             );
             assert!(unit_power(entry.def) > 0.0);
+            assert!(
+                entry.ch.is_ascii_uppercase(),
+                "catalog entry {} FEN char must be uppercase ASCII",
+                entry.name
+            );
+            assert!(
+                !seen_chars.contains(&entry.ch),
+                "duplicate FEN char '{}' on {}",
+                entry.ch,
+                entry.name
+            );
+            seen_chars.push(entry.ch);
         }
         // Catalog serpent has spawn=true (`minions-python`), while CLASSIC_SERPENT has spawn=false.
         let cat_serpent = ADOPTED_CATALOG
@@ -1395,27 +1612,121 @@ mod tests {
         assert_eq!(harpy.def.range, 2);
         assert_eq!(harpy.def.speed, 2);
         assert!(harpy.def.is_flying());
+
+        // Verify all 7 new ordinary-techline units (`[15..22]`) match `minions-python/minions/rules/units.py`.
+        assert_eq!(ADOPTED_CATALOG[15].name, "wight");
+        assert_eq!(ADOPTED_CATALOG[15].def, CAT_WIGHT);
+        assert_eq!(CAT_WIGHT.attack(), Attack::Damage(5));
+        assert!(CAT_WIGHT.is_flurry() && CAT_WIGHT.is_lumbering() && !CAT_WIGHT.is_blink());
+
+        assert_eq!(ADOPTED_CATALOG[16].name, "sorcerer");
+        assert_eq!(ADOPTED_CATALOG[16].def, CAT_SORCERER);
+        assert_eq!(CAT_SORCERER.attack(), Attack::Unsummon(2));
+        assert_eq!(CAT_SORCERER.flags2, FLAG2_FLURRY | FLAG2_BLINK);
+        assert!(CAT_SORCERER.is_persistent() && CAT_SORCERER.is_flurry() && CAT_SORCERER.is_blink());
+
+        assert_eq!(ADOPTED_CATALOG[17].name, "gargoyle");
+        assert_eq!(ADOPTED_CATALOG[17].def, CAT_GARGOYLE);
+        assert_eq!(CAT_GARGOYLE.attack(), Attack::Damage(5));
+        assert_eq!(CAT_GARGOYLE.defense, 7);
+        assert!(CAT_GARGOYLE.is_flying());
+
+        assert_eq!(ADOPTED_CATALOG[18].name, "horror");
+        assert_eq!(ADOPTED_CATALOG[18].def, CAT_HORROR);
+        assert_eq!(CAT_HORROR.attack(), Attack::Damage(10));
+        assert_eq!(CAT_HORROR.defense, 6);
+        assert_eq!(CAT_HORROR.cost, 3);
+        assert!(CAT_HORROR.is_flurry() && CAT_HORROR.is_blink());
+
+        assert_eq!(ADOPTED_CATALOG[19].name, "haunt");
+        assert_eq!(ADOPTED_CATALOG[19].def, CAT_HAUNT);
+        assert_eq!(CAT_HAUNT.range, 3);
+        assert!(CAT_HAUNT.is_blink() && CAT_HAUNT.is_lumbering());
+
+        assert_eq!(ADOPTED_CATALOG[20].name, "void");
+        assert_eq!(ADOPTED_CATALOG[20].def, CAT_VOID);
+        assert_eq!(CAT_VOID.attack(), Attack::Unsummon(1));
+        assert_eq!(CAT_VOID.attack_dmg, 0);
+        assert_eq!(CAT_VOID.speed, 3);
+        assert!(CAT_VOID.is_blink() && !CAT_VOID.is_flurry());
+
+        assert_eq!(ADOPTED_CATALOG[21].name, "cerberus");
+        assert_eq!(ADOPTED_CATALOG[21].def, CAT_CERBERUS);
+        assert_eq!(CAT_CERBERUS.attack(), Attack::Damage(2));
+        assert_eq!(CAT_CERBERUS.speed, 3);
+        assert!(CAT_CERBERUS.is_flurry() && CAT_CERBERUS.is_persistent());
+
+        // M6 canonical validation rejections.
+        let mut bad_uns1 = CAT_VOID;
+        bad_uns1.attack_dmg = 1;
+        assert!(!bad_uns1.is_valid_slot(), "attack_dmg==1 with FLAG_UNSUMMON must be rejected");
+
+        let bad_star_flurry = CAT_VOID.with_keywords(true, true);
+        assert!(!bad_star_flurry.is_valid_slot(), "`*` with flurry must be rejected");
+
+        let mut bad_dbl_no_flurry = CAT_SORCERER;
+        bad_dbl_no_flurry.flags2 &= !FLAG2_FLURRY;
+        assert!(!bad_dbl_no_flurry.is_valid_slot(), "`**` without flurry must be rejected");
+
+        let bad_dmg1_flurry = UnitDef::new(3, 0, 1, 2, 1, 1, false, false, false, false)
+            .with_keywords(true, false);
+        assert!(!bad_dmg1_flurry.is_valid_slot(), "damage 1 with flurry must be rejected");
+
+        let bad_spawn_blink = UnitDef::new(4, 1, 2, 2, 1, 1, false, false, false, true)
+            .with_keywords(false, true);
+        assert!(!bad_spawn_blink.is_valid_slot(), "spawn + blink must be rejected");
+
+        let mut bad_flags2 = CAT_WIGHT;
+        bad_flags2.flags2 |= 1 << 7;
+        assert!(!bad_flags2.is_valid_slot(), "reserved flags2 bits must be rejected");
     }
 
     #[test]
     fn generate_random_unit_and_sample_roster_invariants() {
         let mut rng = ChaCha8Rng::seed_from_u64(0x5EED_CAFE);
         let mut existing = Vec::new();
-        for i in 0..40 {
+        let mut n_blink = 0usize;
+        let mut n_flurry = 0usize;
+        let mut n_star1 = 0usize;
+        let mut n_star2 = 0usize;
+        for i in 0..400 {
             let turn = (i % 60) as u32 + 1;
-            let u = generate_random_unit(&mut rng, turn, &existing);
+            let u = generate_random_unit(&mut rng, turn, if existing.len() < 12 { &existing } else { &[] });
             assert!(u.is_valid_slot(), "generated unit must be valid: {u:?}");
             assert!((1..=20).contains(&u.defense));
-            if u.is_unsummon() {
-                assert_eq!(u.attack_dmg, 0);
-            } else {
-                assert!((1..=20).contains(&u.attack_dmg));
+            match u.attack() {
+                Attack::Unsummon(1) => {
+                    assert_eq!(u.attack_dmg, 0);
+                    assert!(!u.is_flurry());
+                    n_star1 += 1;
+                }
+                Attack::Unsummon(2) => {
+                    assert_eq!(u.attack_dmg, 2);
+                    assert!(u.is_flurry());
+                    n_star2 += 1;
+                }
+                Attack::Unsummon(k) => panic!("unexpected star count {k}"),
+                Attack::Damage(d) => assert!((1..=20).contains(&d)),
+            }
+            if u.is_blink() {
+                assert!(!u.is_spawn());
+                n_blink += 1;
+            }
+            if u.is_flurry() {
+                n_flurry += 1;
             }
             assert!((1..=3).contains(&u.speed));
             assert!((1..=3).contains(&u.range));
             assert!(u.cost >= 1 && u.rebate < u.cost);
-            existing.push(u);
+            if existing.len() < 12 {
+                existing.push(u);
+            }
         }
+        // M7 RNG bug fix check: all 3 keyword archetypes must appear at non-zero rates.
+        assert!(n_blink > 0, "expected blink units in random generation");
+        assert!(n_flurry > 0, "expected flurry units in random generation");
+        assert!(n_star1 > 0, "expected `*` units in random generation");
+        assert!(n_star2 > 0, "expected `**` units in random generation (M7 RNG fix)");
 
         // Novelty selection picks the candidate least similar to `existing`.
         let cands = [CLASSIC_SKELETON, CLASSIC_WARG];

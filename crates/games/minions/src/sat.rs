@@ -32,7 +32,7 @@
 use std::mem::take;
 
 use crate::bitboard::{bit, cells, dilate, has, Bb};
-use crate::game::{Minions, MinionsMove, MinionsState};
+use crate::game::{Minions, MinionsMove, MinionsState, EXHAUSTED};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::turn::{
     move_dest_opt, offset_index, TurnSpec, MOVE_DEST, MOVE_EXILE, N_OFFSETS, TARGET_KILL,
@@ -95,8 +95,10 @@ struct Friend {
     dest: Vec<(u8, i32)>,
     /// Final-cell literals `(!exiled && dest == d)` for single-literal `Fix::Move` / `NotMove`.
     final_at: Vec<(u8, i32)>,
-    /// Attack candidates: (enemy index, variable).
-    att: Vec<(usize, i32)>,
+    /// Attack candidates: `(enemy index, thermometer variables)`.
+    /// Single-attackers and non-persistent unsummon targets have `vars.len() == 1`;
+    /// `flurry` damage and `Unsummon(k >= 2)` vs persistent use unary thermometer vars.
+    att: Vec<(usize, Vec<i32>)>,
     /// Exile variable (0 for necromancer, which cannot be exiled).
     exiled: i32,
     ev_move: usize,
@@ -457,7 +459,27 @@ impl TurnSat {
                 t.friends[fi].final_at.push((d, fv));
             }
             // Attacks: an enemy within `st.range` of the operating cell.
-            let mut avars = Vec::new();
+            // Single-attackers use 1 var per reachable enemy + pairwise AMO.
+            // Flurry damage (`d >= 2`) and multi-unsummon (`k*`, `k >= 2`) use unary
+            // thermometer vars per reachable enemy capped by `-counter(&att_terms, budget + 1)`.
+            let is_flurry_dmg = st.flurry && matches!(st.attack, Attack::Damage(_));
+            let multi_stars = match st.attack {
+                Attack::Unsummon(k) if k > 1 => k as usize,
+                _ => 0,
+            };
+            let is_multi = is_flurry_dmg || multi_stars > 0;
+            let budget = if is_flurry_dmg {
+                match st.attack {
+                    Attack::Damage(d) => d as usize,
+                    _ => 0,
+                }
+            } else if multi_stars > 0 {
+                multi_stars
+            } else {
+                1
+            };
+            let mut first_avars = Vec::new();
+            let mut att_terms: Vec<(i32, usize)> = Vec::new();
             for ei in 0..ne {
                 let ec = t.enemies[ei].cell;
                 let near: Vec<i32> = t.friends[fi]
@@ -469,10 +491,30 @@ impl TurnSat {
                 if near.is_empty() {
                     continue;
                 }
-                let a = t.var();
-                avars.push(a);
-                t.friends[fi].att.push((ei, a));
-                let mut c = vec![-a];
+                let est = base.stats(t.enemies[ei].unit);
+                let count = if is_flurry_dmg {
+                    budget.min(est.defense as usize)
+                } else if multi_stars > 0 && est.persistent {
+                    multi_stars.min(est.defense as usize)
+                } else {
+                    1
+                };
+                let mut vars = Vec::with_capacity(count);
+                for _ in 0..count {
+                    vars.push(t.var());
+                }
+                for r in 1..count {
+                    t.clause(&[-vars[r], vars[r - 1]]);
+                }
+                let a0 = vars[0];
+                first_avars.push(a0);
+                if is_multi {
+                    for &v in &vars {
+                        att_terms.push((v, 1));
+                    }
+                }
+                t.friends[fi].att.push((ei, vars));
+                let mut c = vec![-a0];
                 c.extend(near);
                 t.clause(&c);
                 let (ev_m, ev_a, ev_r) = (
@@ -481,16 +523,21 @@ impl TurnSat {
                     t.enemies[ei].ev_rem,
                 );
                 if st.lumbering {
-                    t.clause(&[-a, stay]);
+                    t.clause(&[-a0, stay]);
                 } else {
                     let bb = t.b(ev_m, ev_a);
-                    t.clause(&[-a, stay, bb]);
+                    t.clause(&[-a0, stay, bb]);
                 }
                 let st_e = t.enemies[ei].fate[0];
                 let bb = t.b(ev_a, ev_r);
-                t.clause(&[-a, st_e, bb]);
+                t.clause(&[-a0, st_e, bb]);
             }
-            t.amo(&avars);
+            if !is_multi {
+                t.amo(&first_avars);
+            } else if att_terms.len() > budget {
+                let over = t.counter(&att_terms, budget + 1);
+                t.clause(&[-over]);
+            }
             // Exile timing and dominance: move before exile, attack before exile,
             // and never move-without-attack just to exile elsewhere.
             if exiled != 0 {
@@ -502,13 +549,13 @@ impl TurnSat {
                 let b_me = t.b(ev_m, ev_e);
                 t.clause(&[-exiled, stay, b_me]);
                 let b_ae = t.b(ev_a, ev_e);
-                for &a in &avars {
+                for &a in &first_avars {
                     t.clause(&[-exiled, -a, b_ae]);
                 }
-                let mut dom = Vec::with_capacity(2 + avars.len());
+                let mut dom = Vec::with_capacity(2 + first_avars.len());
                 dom.push(-exiled);
                 dom.push(stay);
-                dom.extend_from_slice(&avars);
+                dom.extend_from_slice(&first_avars);
                 t.clause(&dom);
             }
         }
@@ -593,32 +640,45 @@ impl TurnSat {
             let persistent = est.persistent;
             let [stay, kill, uns] = t.enemies[ei].fate;
             let mut dmg: Vec<(i32, usize)> = Vec::new();
+            let mut dmg_first: Vec<i32> = Vec::new();
             let mut bounce: Vec<(i32, usize)> = Vec::new();
             for fi in 0..nf {
-                for &(e, a) in &t.friends[fi].att {
-                    if e != ei {
+                let fst = base.stats(t.friends[fi].unit);
+                for (e, vars) in &t.friends[fi].att {
+                    if *e != ei {
                         continue;
                     }
-                    match base.stats(t.friends[fi].unit).attack {
-                        Attack::Damage(d) => dmg.push((a, d as usize)),
-                        Attack::Unsummon if persistent => dmg.push((a, 1)),
-                        Attack::Unsummon => bounce.push((a, fi)),
+                    match fst.attack {
+                        Attack::Damage(_) if fst.flurry => {
+                            dmg_first.push(vars[0]);
+                            for &v in vars {
+                                dmg.push((v, 1));
+                            }
+                        }
+                        Attack::Damage(d) => {
+                            dmg_first.push(vars[0]);
+                            dmg.push((vars[0], d as usize));
+                        }
+                        Attack::Unsummon(_) if persistent => {
+                            dmg_first.push(vars[0]);
+                            for &v in vars {
+                                dmg.push((v, 1));
+                            }
+                        }
+                        Attack::Unsummon(_) => bounce.push((vars[0], fi)),
                     }
                 }
             }
             // A spared enemy is untouched (the declarations' convention:
             // damage-only attacks never help, damage is wiped at turn end).
-            for &(a, _) in dmg
-                .iter()
-                .chain(&bounce.iter().map(|&(a, _)| (a, 0)).collect::<Vec<_>>())
-            {
-                t.clause(&[-stay, -a]);
+            for &a0 in &dmg_first {
+                t.clause(&[-stay, -a0]);
             }
             let ge = t.counter(&dmg, def);
-            for &(a, _) in &bounce {
-                t.clause(&[-stay, -a]);
+            for &(b, _) in &bounce {
+                t.clause(&[-stay, -b]);
                 if kill != 0 {
-                    t.clause(&[-kill, -a]);
+                    t.clause(&[-kill, -b]);
                 }
             }
             t.clause(&[-stay, -ge]);
@@ -627,22 +687,18 @@ impl TurnSat {
             }
             if uns != 0 {
                 let mut c = vec![-uns];
-                c.extend(bounce.iter().map(|&(a, _)| a));
+                c.extend(bounce.iter().map(|&(b, _)| b));
                 t.clause(&c);
                 t.clause(&[-uns, -ge]);
-                // Its other attackers strike before the unsummon.
-                for &(b, nfi) in &bounce {
-                    let ev_n = t.friends[nfi].ev_att;
-                    for fi in 0..nf {
-                        if fi == nfi {
-                            continue;
-                        }
-                        for &(e, a) in &t.friends[fi].att.clone() {
-                            if e == ei {
-                                let bb = t.b(t.friends[fi].ev_att, ev_n);
-                                t.clause(&[-uns, -b, -a, bb]);
-                            }
-                        }
+                // Forbid damage-only attackers from striking an unsummoned enemy
+                // (avoids spurious event-order cycles and wasted flurry budget).
+                for &a0 in &dmg_first {
+                    t.clause(&[-uns, -a0]);
+                }
+                // At most one unsummon strike lands on a non-persistent `TARGET_UNSUMMON` enemy.
+                for i in 0..bounce.len() {
+                    for j in i + 1..bounce.len() {
+                        t.clause(&[-uns, -bounce[i].0, -bounce[j].0]);
                     }
                 }
             }
@@ -967,14 +1023,28 @@ impl TurnSat {
                     evs.push((f.ev_move, m));
                 }
             }
-            if let Some(&(e, _)) = f.att.iter().find(|&&(_, a)| self.val(a)) {
-                evs.push((
-                    f.ev_att,
-                    MinionsMove::Attack {
-                        from: fdest[i],
-                        to: self.enemies[e].cell,
-                    },
-                ));
+            let fst = self.base.stats(f.unit);
+            let is_flurry_dmg = fst.flurry && matches!(fst.attack, Attack::Damage(_));
+            for &(e, ref vars) in &f.att {
+                let count = vars.iter().filter(|&&v| self.val(v)).count();
+                if count == 0 {
+                    continue;
+                }
+                let to = self.enemies[e].cell;
+                if is_flurry_dmg {
+                    evs.push((
+                        f.ev_att,
+                        MinionsMove::AttackSplit {
+                            from: fdest[i],
+                            to,
+                            dmg: count as u8,
+                        },
+                    ));
+                } else {
+                    for _ in 0..count {
+                        evs.push((f.ev_att, MinionsMove::Attack { from: fdest[i], to }));
+                    }
+                }
             }
             if f.exiled != 0 && self.val(f.exiled) {
                 evs.push((f.ev_exile, MinionsMove::Exile { at: fdest[i] }));
@@ -1141,6 +1211,7 @@ fn blocker_sets(
 pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Result<(), String> {
     let mut s = base.clone();
     let mut bounced = [0u8; NUM_BUYABLE];
+    let mut blinked = [0u8; NUM_BUYABLE];
     let mut origin = [NO_CELL; NUM_CELLS];
     let mut exiled: Bb = 0;
     for c in 0..NUM_CELLS as u8 {
@@ -1149,7 +1220,7 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
         }
     }
     for &m in order {
-        if let MinionsMove::Attack { to, .. } = m {
+        if let MinionsMove::Attack { to, .. } | MinionsMove::AttackSplit { to, .. } = m {
             if s.piece_at(to).is_none_or(|(side, _)| side == 0) {
                 continue;
             }
@@ -1189,6 +1260,11 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
                 if !has(exiled, c) {
                     return Err(format!("friend from {c} not exiled"));
                 }
+                if base.stats(u).blink && (base.pstate[c as usize] & EXHAUSTED == 0) {
+                    if let Some(slot) = u.reinforcement_slot() {
+                        blinked[slot] += 1;
+                    }
+                }
             } else {
                 let d = move_dest_opt(c as usize, k)
                     .ok_or_else(|| format!("bad move {k} from {c}"))? as u8;
@@ -1210,13 +1286,20 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
             }
         }
     }
-    // Unsummons, per unit type, exactly as declared.
+    // Unsummons and blinked friendly reinforcements, per unit type, exactly as declared.
     for k in 0..NUM_BUYABLE {
-        let got = s.reinforcements[1][k] - base.reinforcements[1][k];
-        if got != bounced[k] {
+        let got_uns = s.reinforcements[1][k] - base.reinforcements[1][k];
+        if got_uns != bounced[k] {
             return Err(format!(
-                "slot {k}: {got} unsummoned, {} declared",
+                "slot {k}: {got_uns} unsummoned, {} declared",
                 bounced[k]
+            ));
+        }
+        let got_blk = s.reinforcements[0][k] - base.reinforcements[0][k];
+        if got_blk != blinked[k] {
+            return Err(format!(
+                "slot {k}: {got_blk} blinked to reinforcements, {} declared",
+                blinked[k]
             ));
         }
     }
@@ -1226,6 +1309,11 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::encode_cell;
+    use crate::map::idx;
+    use crate::units::{
+        UnitDef, UnitTable, CAT_SORCERER, CAT_WIGHT, CLASSIC_SKELETON, CLASSIC_WARG,
+    };
 
     /// (2026-11-11) Hunts slow SAT calls on random openings (CPU only): `SAT_HUNT_POS` positions after `SAT_HUNT_TURNS`
     /// random turns (default 40 / 22), each encoded once and asked 6 played declarations and 6 perturbed ones; prints the
@@ -1487,10 +1575,14 @@ mod tests {
             }
             played.push(m);
             let mut fate = None;
-            if let MinionsMove::Attack { from, to } = m {
+            if let MinionsMove::Attack { from, to } | MinionsMove::AttackSplit { from, to, .. } = m
+            {
                 let (_, au) = s.piece_at(from).unwrap();
                 let (_, tu) = s.piece_at(to).unwrap();
-                fate = Some((to, matches!(s.stats(au).attack, Attack::Unsummon) && !s.stats(tu).persistent));
+                fate = Some((
+                    to,
+                    matches!(s.stats(au).attack, Attack::Unsummon(_)) && !s.stats(tu).persistent,
+                ));
             }
             s = Minions::apply(&s, &m);
             if let Some((to, bounce)) = fate {
@@ -1851,5 +1943,177 @@ mod tests {
             lazy.no_exile.is_none(),
             "upgrading to exile TurnSat drops redundant no_exile copy"
         );
+    }
+
+    #[test]
+    fn turn_sat_solves_and_verifies_flurry_multi_unsummon_and_blink() {
+        // 1. Flurry+blink split+blocker-clear counterexample (#1310 §2.B):
+        //    F (flurry 4, blink, range 1) on X=(3,3) adjacent to E1=(3,4) (hp 5) and E2=(4,3) (hp 5).
+        //    U1 (atk 3, spd 1, range 1) on Y=(2,3) needs X=(3,3) to hit E1=(3,4) (dist((2,3),(3,4))=2, dist((3,3),(3,4))=1).
+        //    U2 (atk 3, spd 1, range 1) on Z=(2,2) — wait: let's place U2 on Z=(3,2) (adj to X=(3,3) and E2=(4,3) is dist 2:
+        //    actually place E2=(4,2) or U2=(4,4)! Let's check hex neighbors of X=(3,3):
+        //    neighbors of (3,3) are (2,3), (4,3), (3,2), (3,4), (4,2), (2,4).
+        //    Put E1=(3,4) (def 5), E2=(4,3) (def 5).
+        //    Put U1=(2,3) (atk 3, spd 1, r1) -> moves to X=(3,3) to hit E1=(3,4) (dist((2,3),(3,4))=2 > 1).
+        //    Put U2=(4,4) (atk 3, spd 1, r1) -> already adjacent to E2=(4,3) (dist 1) AND E1=(3,4) (dist 1).
+        //    Even sharper: put U2=(5,3) (atk 3, spd 1, r1) adjacent to E2=(4,3) only!
+        //    Then F MUST split 2 onto E1 and 2 onto E2, then blink from X=(3,3) so U1 steps into X=(3,3) and finishes E1!
+        let f_def = UnitDef::new(4, 1, 4, 2, 1, 1, false, false, false, false)
+            .with_keywords(true, true);
+        let u_def = UnitDef::new(3, 1, 3, 2, 1, 1, false, false, false, false);
+        let tank_def = UnitDef::new(5, 2, 1, 5, 1, 1, false, false, false, false);
+        let roster = UnitTable::from_slice(&[
+            f_def,
+            u_def,
+            tank_def,
+            CAT_WIGHT,
+            CAT_SORCERER,
+            CLASSIC_SKELETON,
+            CLASSIC_WARG,
+        ]);
+        let u_f = Unit::slot(0);
+        let u_u = Unit::slot(1);
+        let u_tank = Unit::slot(2);
+        let u_sorc = Unit::slot(4);
+        let u_skel = Unit::slot(5);
+        let u_warg = Unit::slot(6);
+        let mask = roster.all_buyable_mask();
+
+        let mut base = MinionsState::with_bid(0).with_roster(roster, [mask, mask]);
+        base.turn = 2;
+        base.side = 0;
+        base.cells.fill(0);
+        base.pstate.fill(0);
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(6, 6);
+        let c_x = idx(3, 3);
+        let c_e1 = idx(3, 4);
+        let c_e2 = idx(4, 3);
+        let c_u1 = idx(2, 3);
+        let c_u2 = idx(5, 3);
+        base.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[c_x as usize] = encode_cell(0, u_f);
+        base.cells[c_u1 as usize] = encode_cell(0, u_u);
+        base.cells[c_u2 as usize] = encode_cell(0, u_u);
+        base.cells[c_e1 as usize] = encode_cell(1, u_tank);
+        base.cells[c_e2 as usize] = encode_cell(1, u_tank);
+        // Block (2,4) with water so X=(3,3) is the ONLY hex within 1 step of U1=(2,3)
+        // adjacent to E1=(3,4): F must split 2+2 from X and blink so U1 steps into X!
+        base.water = bit(idx(2, 4));
+
+        let mut sat = TurnSat::new_with_exile(&base, true);
+        let fixes = [
+            Fix::Fate {
+                cell: c_e1,
+                t: TARGET_KILL,
+            },
+            Fix::Fate {
+                cell: c_e2,
+                t: TARGET_KILL,
+            },
+            Fix::Move {
+                cell: c_x,
+                k: MOVE_EXILE,
+            },
+        ];
+        match sat.complete(&fixes) {
+            SatResult::Witness(spec, order) => {
+                verify(&base, &spec, &order).expect("flurry+blink split witness must verify");
+                assert!(order
+                    .iter()
+                    .any(|m| matches!(m, MinionsMove::AttackSplit { .. })));
+                assert!(order.iter().any(|m| matches!(m, MinionsMove::Exile { .. })));
+            }
+            SatResult::Refuted(r) => panic!("expected SAT flurry+blink witness, refuted: {r:?}"),
+            SatResult::Unknown => panic!("unexpected Unknown"),
+        }
+
+        // Without exile, U1 cannot reach E1 (dist 2, X blocked by F), so killing both is UNSAT!
+        let mut sat_no_ex = TurnSat::new_with_exile(&base, false);
+        assert!(matches!(
+            sat_no_ex.complete(&[
+                Fix::Fate {
+                    cell: c_e1,
+                    t: TARGET_KILL
+                },
+                Fix::Fate {
+                    cell: c_e2,
+                    t: TARGET_KILL
+                },
+            ]),
+            SatResult::Refuted(_)
+        ));
+
+        // 2. Sorcerer (`**`, blink): bounces 2 Wargs (SAT + verified), cannot bounce 3 Wargs (UNSAT).
+        let mut b_sorc = base.clone();
+        b_sorc.cells.fill(0);
+        b_sorc.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        b_sorc.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        b_sorc.cells[c_x as usize] = encode_cell(0, u_sorc);
+        b_sorc.cells[c_e1 as usize] = encode_cell(1, u_warg);
+        b_sorc.cells[c_e2 as usize] = encode_cell(1, u_warg);
+        let c_e3 = idx(3, 2);
+        b_sorc.cells[c_e3 as usize] = encode_cell(1, u_warg);
+
+        let mut sat_sorc = TurnSat::new_with_exile(&b_sorc, true);
+        match sat_sorc.complete(&[
+            Fix::Fate {
+                cell: c_e1,
+                t: TARGET_UNSUMMON,
+            },
+            Fix::Fate {
+                cell: c_e2,
+                t: TARGET_UNSUMMON,
+            },
+            Fix::Move {
+                cell: c_x,
+                k: MOVE_EXILE,
+            },
+        ]) {
+            SatResult::Witness(spec, order) => {
+                verify(&b_sorc, &spec, &order)
+                    .expect("sorcerer double-unsummon + blink witness must verify");
+            }
+            SatResult::Refuted(r) => panic!("expected SAT sorcerer double-unsummon, refuted: {r:?}"),
+            SatResult::Unknown => panic!("unexpected Unknown on sorcerer double-unsummon"),
+        }
+        assert!(matches!(
+            sat_sorc.complete(&[
+                Fix::Fate {
+                    cell: c_e1,
+                    t: TARGET_UNSUMMON
+                },
+                Fix::Fate {
+                    cell: c_e2,
+                    t: TARGET_UNSUMMON
+                },
+                Fix::Fate {
+                    cell: c_e3,
+                    t: TARGET_UNSUMMON
+                },
+            ]),
+            SatResult::Refuted(_)
+        ));
+
+        // 3. Sorcerer (`**`) kills 2-HP persistent Skeleton (SAT + verified), cannot kill 3-HP persistent.
+        let mut b_pers = base.clone();
+        b_pers.cells.fill(0);
+        b_pers.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        b_pers.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        b_pers.cells[c_x as usize] = encode_cell(0, u_sorc);
+        b_pers.cells[c_e1 as usize] = encode_cell(1, u_skel);
+        let mut sat_pers = TurnSat::new_with_exile(&b_pers, true);
+        match sat_pers.complete(&[Fix::Fate {
+            cell: c_e1,
+            t: TARGET_KILL,
+        }]) {
+            SatResult::Witness(spec, order) => {
+                verify(&b_pers, &spec, &order)
+                    .expect("sorcerer 2-star persistent kill must verify");
+            }
+            SatResult::Refuted(r) => panic!("expected SAT sorcerer persistent kill, refuted: {r:?}"),
+            SatResult::Unknown => panic!("unexpected Unknown on sorcerer persistent kill"),
+        }
     }
 }
