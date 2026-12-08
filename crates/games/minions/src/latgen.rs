@@ -41,7 +41,7 @@ use std::env::{self, var as env_var};
 use std::fs::{self, write as fs_write, OpenOptions};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::{ErrorKind, Write};
-use std::mem::{self, replace};
+use std::mem::{self, replace, swap, take};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -2817,6 +2817,14 @@ struct Worker<'a> {
     slot_ranges: Vec<Range<usize>>,
     /// Reusable declaration `StepState` scratch buffer for energy requests in `submit_round`.
     decls_buf: Vec<StepState>,
+    /// Recycled `InFlight` request/index buffers across `submit_round` / `feed` rounds.
+    inflight_pool: Vec<InFlightBufs>,
+    /// Reusable per-task request filter buffer inside `submit_round`'s CPU-inherit loop.
+    kept_buf: Vec<Req>,
+    /// Reusable split buffer for `t1_batch` deferral in `submit_round`.
+    t1_keep_buf: Vec<(usize, Req)>,
+    /// Reusable `state_trunks` flag buffer in `submit_round`.
+    state_trunks_buf: Vec<bool>,
 }
 
 /// A worker's explorer logs ([`GenConfig::game_log`]): the games in play,
@@ -3649,7 +3657,7 @@ impl Worker<'_> {
         }
     }
 
-    fn search(&self, mut s: StepState, mut lat: Option<Lattice>) -> Task {
+    fn search(&self, mut s: StepState, mut lat: Option<Box<Lattice>>) -> Task {
         let new_root_turn = s.base.turn;
         s.root_turn = new_root_turn;
         if let Some(l) = lat.as_mut() {
@@ -4283,7 +4291,7 @@ impl Worker<'_> {
                             }
                         }
                         let mut t1 = Tier1::new(start, self.cfg.t1.clone());
-                        t1.nodes[0].lattice = Some(lat);
+                        t1.nodes[0].lattice = Some(Box::new(lat));
                         t1.set_use_match_equity(self.use_match_equity);
                         t1.set_allow_exile(self.allow_exile);
                         t1.seed_root(&turns);
@@ -6583,7 +6591,7 @@ impl Worker<'_> {
                         nodes.retain(|_| self.rng.gen::<f64>() < f);
                         if !nodes.is_empty() {
                             out.push(Task::Walk {
-                                lat,
+                                lat: *lat,
                                 walk: Walk::self_distill(&self.cfg.walk, nodes),
                             });
                         }
@@ -6603,7 +6611,7 @@ impl Worker<'_> {
                 }
             } else if let Some(lat) = t1.nodes[0].lattice.take() {
                 out.push(Task::Walk {
-                    lat,
+                    lat: *lat,
                     walk: Walk::new(&self.cfg.walk),
                 });
             }
@@ -6981,6 +6989,29 @@ impl Worker<'_> {
         t1_all()
     }
 
+    /// Recycle `InFlight`'s per-round buffers into `self.inflight_pool` for reuse.
+    #[inline]
+    fn recycle_inflight(
+        &mut self,
+        mut reqs: Vec<(usize, Req)>,
+        mut ex_idx: Vec<usize>,
+        mut val_idx: Vec<usize>,
+        mut en_idx: Vec<usize>,
+    ) {
+        if self.inflight_pool.len() < 8 {
+            reqs.clear();
+            ex_idx.clear();
+            val_idx.clear();
+            en_idx.clear();
+            self.inflight_pool.push(InFlightBufs {
+                reqs,
+                ex_idx,
+                val_idx,
+                en_idx,
+            });
+        }
+    }
+
     /// Advance `tasks` until each waits on the net, and submit their
     /// requests as one call.
     fn submit_round(
@@ -6991,7 +7022,12 @@ impl Worker<'_> {
     ) -> Result<InFlight> {
         let t0 = Instant::now();
         let router = t2route::global();
-        let mut reqs: Vec<(usize, Req)> = Vec::with_capacity(tasks.len());
+        let mut bufs = self.inflight_pool.pop().unwrap_or_default();
+        bufs.reqs.clear();
+        bufs.ex_idx.clear();
+        bufs.val_idx.clear();
+        bufs.en_idx.clear();
+        let mut reqs = bufs.reqs;
         let mut i = 0;
         while i < tasks.len() {
             match self.advance(&mut tasks[i])? {
@@ -6999,10 +7035,11 @@ impl Worker<'_> {
                     // Resolve CPU-satisfied expansions (`LATTICE_SPAWN_INHERIT=1` / NNUE router)
                     // immediately in an inner loop before calling `eval.submit`: collapses
                     // multi-step spawn chains to 0 GPU rounds and eliminates empty submits.
+                    let mut kept = take(&mut self.kept_buf);
                     loop {
                         let mut cpu_fed = false;
-                        let mut kept = Vec::with_capacity(r.len());
-                        for req in r {
+                        kept.clear();
+                        for req in r.drain(..) {
                             if let Req::Expand { t1, n } = req {
                                 let inherited = match &mut tasks[i] {
                                     Task::Search { t1: s, .. } => s.inherit_expand(t1, n),
@@ -7041,16 +7078,19 @@ impl Worker<'_> {
                             kept.push(req);
                         }
                         if !cpu_fed {
-                            reqs.extend(kept.into_iter().map(|req| (i, req)));
+                            reqs.extend(kept.drain(..).map(|req| (i, req)));
+                            self.kept_buf = kept;
                             i += 1;
                             break;
                         }
                         match self.advance(&mut tasks[i])? {
                             Next::Wait(more) => {
                                 kept.extend(more);
-                                r = kept;
+                                swap(&mut r, &mut kept);
                             }
                             Next::Replace(v) => {
+                                kept.clear();
+                                self.kept_buf = kept;
                                 let last = tasks.len() - 1;
                                 deferred.retain(|d| d.0 != i);
                                 for d in deferred.iter_mut() {
@@ -7122,22 +7162,23 @@ impl Worker<'_> {
             } else if fresh > 0 {
                 T1_BATCH[0].fetch_add(1, Relaxed);
                 let now = Instant::now();
-                let mut keep = Vec::with_capacity(reqs.len());
+                self.t1_keep_buf.clear();
                 for (ti, r) in reqs.drain(..) {
                     if is_t1(ti, &r) {
                         deferred.push((ti, r, now));
                     } else {
-                        keep.push((ti, r));
+                        self.t1_keep_buf.push((ti, r));
                     }
                 }
-                reqs = keep;
+                swap(&mut reqs, &mut self.t1_keep_buf);
             }
         }
-        // Expansions and values, one call (reusing flat `slots_buf` / `slot_ranges` / `decls_buf`).
+        // Expansions and values, one call (reusing flat `slots_buf` / `slot_ranges` / `decls_buf`
+        // and recycled `InFlight` index buffers).
         self.slots_buf.clear();
         self.slot_ranges.clear();
-        let mut ex_idx = Vec::with_capacity(reqs.len());
-        let mut val_idx = Vec::with_capacity(reqs.len());
+        let mut ex_idx = bufs.ex_idx;
+        let mut val_idx = bufs.val_idx;
         for (k, &(ti, r)) in reqs.iter().enumerate() {
             match r {
                 Req::Expand { t1, n } => {
@@ -7154,7 +7195,7 @@ impl Worker<'_> {
         // declaration's energy (a kid-less tier-2 row); so does each rooted
         // search's sink value request for energy-weighted targets, plus any
         // Stage-1 `CorePool` burst screening `Req::T1Energy` requests.
-        let mut en_idx = Vec::new();
+        let mut en_idx = bufs.en_idx;
         self.decls_buf.clear();
         for (k, &(ti, r)) in reqs.iter().enumerate() {
             if let (Req::T1Energy { t1, n }, Task::Search { t1: s, .. }) = (r, &tasks[ti]) {
@@ -7220,13 +7261,13 @@ impl Worker<'_> {
         }
         let keep_st = keep_sink_trunks();
         let mut states: Vec<&StepState> = Vec::with_capacity(val_idx.len());
-        let mut state_trunks: Vec<bool> = Vec::with_capacity(val_idx.len());
+        self.state_trunks_buf.clear();
         for &k in &val_idx {
             let (ti, r) = reqs[k];
             let (s, need_tr) = match (r, &tasks[ti]) {
                 (Req::T1Value { t1, n }, Task::Search { t1: s, .. }) => {
                     if n == NONE {
-                        (&s.nodes[t1 as usize].state, true)
+                        (s.nodes[t1 as usize].state(), true)
                     } else {
                         (s.lattice(t1).nodes[n as usize].state(), keep_st)
                     }
@@ -7239,7 +7280,7 @@ impl Worker<'_> {
                 _ => unreachable!("request and task disagree"),
             };
             states.push(s);
-            state_trunks.push(need_tr);
+            self.state_trunks_buf.push(need_tr);
         }
         // Skip empty `eval.submit(&[], &[])` (either all work is held in `deferred`, or all
         // tasks completed on CPU/drain). Signal `idle` when work is waiting in `deferred`.
@@ -7257,7 +7298,7 @@ impl Worker<'_> {
                 idle: !deferred.is_empty(),
             });
         }
-        let pending = eval.submit_with_trunks(&ex_reqs, &states, &state_trunks)?;
+        let pending = eval.submit_with_trunks(&ex_reqs, &states, &self.state_trunks_buf)?;
         drop(ex_reqs);
         drop(states);
         let kids = self.slots_buf.len();
@@ -7277,14 +7318,23 @@ impl Worker<'_> {
 
     /// Wait for a submitted call and hand its results to the tasks.
     fn feed(&mut self, tasks: &mut [Task], f: InFlight) -> Result<()> {
-        if f.idle || (f.ex_idx.is_empty() && f.val_idx.is_empty() && f.en_idx.is_empty()) {
+        let InFlight {
+            pending,
+            reqs,
+            ex_idx,
+            val_idx,
+            en_idx,
+            kids,
+            idle,
+        } = f;
+        if idle || (ex_idx.is_empty() && val_idx.is_empty() && en_idx.is_empty()) {
+            self.recycle_inflight(reqs, ex_idx, val_idx, en_idx);
             return Ok(());
         }
         let t1 = Instant::now();
-        let (outs, vals) = f.pending.wait()?;
+        let (outs, vals) = pending.wait()?;
         let t2 = Instant::now();
-        let reqs = &f.reqs;
-        for (j, &k) in f.ex_idx.iter().enumerate() {
+        for (j, &k) in ex_idx.iter().enumerate() {
             let (ti, Req::Expand { t1, n }) = reqs[k] else {
                 unreachable!()
             };
@@ -7325,8 +7375,8 @@ impl Worker<'_> {
                 Task::EvenBid { .. } => unreachable!("EvenBid does not request Expand"),
             }
         }
-        for (j, &k) in f.en_idx.iter().enumerate() {
-            let e = outs[f.ex_idx.len() + j].energy;
+        for (j, &k) in en_idx.iter().enumerate() {
+            let e = outs[ex_idx.len() + j].energy;
             let (ti, r) = reqs[k];
             match (r, &mut tasks[ti]) {
                 (Req::T1Value { t1, n }, Task::Search { t1: s, .. }) => {
@@ -7341,7 +7391,7 @@ impl Worker<'_> {
                 _ => unreachable!("energy request and task disagree"),
             }
         }
-        for (j, &k) in f.val_idx.iter().enumerate() {
+        for (j, &k) in val_idx.iter().enumerate() {
             let (ti, r) = reqs[k];
             match (r, &mut tasks[ti]) {
                 (Req::T1Value { t1, n }, Task::Search { t1: s, .. }) => {
@@ -7368,11 +7418,14 @@ impl Worker<'_> {
                 }
             }
         }
+        let ex_len = ex_idx.len() as u64;
+        let val_len = val_idx.len() as u64;
+        self.recycle_inflight(reqs, ex_idx, val_idx, en_idx);
         let c = self.c;
         c.rounds.fetch_add(1, Relaxed);
-        c.expansions.fetch_add(f.ex_idx.len() as u64, Relaxed);
-        c.kids.fetch_add(f.kids as u64, Relaxed);
-        c.values.fetch_add(f.val_idx.len() as u64, Relaxed);
+        c.expansions.fetch_add(ex_len, Relaxed);
+        c.kids.fetch_add(kids as u64, Relaxed);
+        c.values.fetch_add(val_len, Relaxed);
         c.eval_ns.fetch_add((t2 - t1).as_nanos() as u64, Relaxed);
         c.cpu_ns.fetch_add(t2.elapsed().as_nanos() as u64, Relaxed);
         Ok(())
@@ -7756,6 +7809,15 @@ fn epoch_of(t: Instant, period_us: u64) -> u64 {
 /// Tier-1 batching: rounds that held their sink values back, and that sent them.
 pub static T1_BATCH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Reusable `InFlight` request/index buffers pooled on [`Worker`].
+#[derive(Default)]
+struct InFlightBufs {
+    reqs: Vec<(usize, Req)>,
+    ex_idx: Vec<usize>,
+    val_idx: Vec<usize>,
+    en_idx: Vec<usize>,
+}
+
 /// A submitted round: the call, and which task asked for each result.
 struct InFlight {
     pending: crate::lattice::Pending,
@@ -8059,6 +8121,10 @@ fn make_worker_with<'a>(
         slots_buf: Vec::new(),
         slot_ranges: Vec::new(),
         decls_buf: Vec::new(),
+        inflight_pool: Vec::new(),
+        kept_buf: Vec::new(),
+        t1_keep_buf: Vec::new(),
+        state_trunks_buf: Vec::new(),
     }
 }
 

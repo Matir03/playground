@@ -16,15 +16,17 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::env;
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
-use std::mem::{self, take};
-use std::ops::Range;
+use std::mem::{self, size_of, take};
+use std::ops::{Deref, DerefMut, Index, IndexMut, Range};
+use std::ptr::{drop_in_place, eq as ptr_eq, read as ptr_read};
 use std::result::Result as StdResult;
-use std::sync::OnceLock;
+use std::slice::Iter as SliceIter;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use anyhow::{bail, Result};
 use foldhash::fast::FixedState;
-use rand::{Error as RngError, Rng, RngCore};
+use rand::{Error as RngError, Rng, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, StandardNormal};
 
@@ -869,12 +871,276 @@ impl Default for T1Params {
     }
 }
 
+/// Heap-boxed [`StepState`] stored inside [`T1Node`] (`8 B` inline).
+///
+/// Deliberately omits [`Clone`] so `.state.clone()` auto-derefs to
+/// `<StepState as Clone>::clone` and returns `StepState`.
+#[repr(transparent)]
+pub struct BoxedState(Box<StepState>);
+
+impl BoxedState {
+    #[inline]
+    pub fn new(state: StepState) -> Self {
+        Self(Box::new(state))
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> StepState {
+        *self.0
+    }
+}
+
+impl Deref for BoxedState {
+    type Target = StepState;
+
+    #[inline]
+    fn deref(&self) -> &StepState {
+        &self.0
+    }
+}
+
+impl DerefMut for BoxedState {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut StepState {
+        &mut self.0
+    }
+}
+
+impl From<StepState> for BoxedState {
+    #[inline]
+    fn from(state: StepState) -> Self {
+        Self::new(state)
+    }
+}
+
+impl AsRef<StepState> for BoxedState {
+    #[inline]
+    fn as_ref(&self) -> &StepState {
+        &self.0
+    }
+}
+
+impl AsMut<StepState> for BoxedState {
+    #[inline]
+    fn as_mut(&mut self) -> &mut StepState {
+        &mut self.0
+    }
+}
+
+/// Compact visit log for [`T1Node::log`]: stores the first `(visit, value)`
+/// entry inline (zero heap allocation for the ~90% of nodes with `len <= 1`)
+/// and spills entries `1..` into `rest`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SmallLog {
+    first: (u32, f32),
+    len: u32,
+    rest: Vec<(u32, f32)>,
+}
+
+pub struct SmallLogIter<'a> {
+    first: Option<&'a (u32, f32)>,
+    rest: SliceIter<'a, (u32, f32)>,
+}
+
+impl<'a> Iterator for SmallLogIter<'a> {
+    type Item = &'a (u32, f32);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(f) = self.first.take() {
+            Some(f)
+        } else {
+            self.rest.next()
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = usize::from(self.first.is_some()) + self.rest.len();
+        (n, Some(n))
+    }
+}
+
+impl DoubleEndedIterator for SmallLogIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if let Some(b) = self.rest.next_back() {
+            Some(b)
+        } else {
+            self.first.take()
+        }
+    }
+}
+
+impl ExactSizeIterator for SmallLogIter<'_> {}
+
+impl SmallLog {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn single(entry: (u32, f32)) -> Self {
+        Self {
+            first: entry,
+            len: 1,
+            rest: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn rest_capacity(&self) -> usize {
+        self.rest.capacity()
+    }
+
+    #[inline]
+    pub fn first(&self) -> Option<&(u32, f32)> {
+        (self.len > 0).then_some(&self.first)
+    }
+
+    #[inline]
+    pub fn first_mut(&mut self) -> Option<&mut (u32, f32)> {
+        (self.len > 0).then_some(&mut self.first)
+    }
+
+    #[inline]
+    pub fn last(&self) -> Option<&(u32, f32)> {
+        match self.len {
+            0 => None,
+            1 => Some(&self.first),
+            _ => self.rest.last(),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&(u32, f32)> {
+        if idx >= self.len as usize {
+            None
+        } else if idx == 0 {
+            Some(&self.first)
+        } else {
+            self.rest.get(idx - 1)
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, entry: (u32, f32)) {
+        if self.len == 0 {
+            self.first = entry;
+        } else {
+            self.rest.push(entry);
+        }
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.rest.clear();
+    }
+
+    #[inline]
+    pub fn truncate(&mut self, new_len: usize) {
+        let n = new_len.min(self.len as usize);
+        self.len = n as u32;
+        self.rest.truncate(n.saturating_sub(1));
+    }
+
+    #[inline]
+    pub fn iter(&self) -> SmallLogIter<'_> {
+        SmallLogIter {
+            first: (self.len > 0).then_some(&self.first),
+            rest: self.rest.iter(),
+        }
+    }
+
+    #[inline]
+    pub fn partition_point<P>(&self, mut pred: P) -> usize
+    where
+        P: FnMut(&(u32, f32)) -> bool,
+    {
+        if self.len == 0 || !pred(&self.first) {
+            return 0;
+        }
+        1 + self.rest.partition_point(pred)
+    }
+}
+
+impl Index<usize> for SmallLog {
+    type Output = (u32, f32);
+
+    #[inline]
+    fn index(&self, idx: usize) -> &(u32, f32) {
+        assert!(
+            idx < self.len as usize,
+            "SmallLog index {idx} out of bounds (len {})",
+            self.len
+        );
+        if idx == 0 {
+            &self.first
+        } else {
+            &self.rest[idx - 1]
+        }
+    }
+}
+
+impl IndexMut<usize> for SmallLog {
+    #[inline]
+    fn index_mut(&mut self, idx: usize) -> &mut (u32, f32) {
+        assert!(
+            idx < self.len as usize,
+            "SmallLog index {idx} out of bounds (len {})",
+            self.len
+        );
+        if idx == 0 {
+            &mut self.first
+        } else {
+            &mut self.rest[idx - 1]
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a SmallLog {
+    type Item = &'a (u32, f32);
+    type IntoIter = SmallLogIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl From<Vec<(u32, f32)>> for SmallLog {
+    fn from(v: Vec<(u32, f32)>) -> Self {
+        let mut it = v.into_iter();
+        match it.next() {
+            None => Self::new(),
+            Some(first) => {
+                let rest: Vec<(u32, f32)> = it.collect();
+                let len = (1 + rest.len()) as u32;
+                Self { first, len, rest }
+            }
+        }
+    }
+}
+
 pub struct T1Node {
-    pub state: StepState,
+    pub state: BoxedState,
     pub parent: u32,
     /// The sink in the parent's lattice this turn is.
     pub sink: u32,
-    pub lattice: Option<Lattice>,
+    pub lattice: Option<Box<Lattice>>,
     /// Known value for this node's mover: the end of the game, or a turn
     /// whose mover kills the enemy necromancer.
     pub terminal: Option<f32>,
@@ -902,7 +1168,7 @@ pub struct T1Node {
     /// root's own value) and its value for this node's mover, in order. Lets
     /// the UI show the tree as it stood after any number of visits.
     /// Restrictions do not edit it.
-    pub log: Vec<(u32, f32)>,
+    pub log: SmallLog,
     /// Widenings in flight.
     widening: u32,
     /// The trunk image of this turn start (from its sink's value), handed
@@ -1185,6 +1451,16 @@ impl RngCore for FastRng {
 }
 
 impl T1Node {
+    #[inline]
+    pub fn state(&self) -> &StepState {
+        &self.state
+    }
+
+    #[inline]
+    pub fn state_mut(&mut self) -> &mut StepState {
+        &mut self.state
+    }
+
     pub fn q(&self) -> f64 {
         self.pm.unwrap_or(if self.short > 0.0 {
             self.w / self.ne().max(1e-9)
@@ -1765,6 +2041,17 @@ pub struct Tier1 {
     core_ts_buf: Vec<CoreThompsonEntry>,
     /// Reusable per-Core stats map for `try_promote_core_pool_at`.
     core_promote_stats: HashMap<u64, (usize, u32, u32), FixedState>,
+    /// Last `(nodes[0].n, nodes[0].children.len())` at which `maybe_queue_core_pool_burst` ran
+    /// (`(u32::MAX, u32::MAX)` forces a re-check).
+    last_burst_check: (u32, u32),
+    /// Reusable per-Core scratch map for `maybe_queue_core_pool_burst`.
+    burst_cores: HashMap<u64, (u32, u32, f64, u32), FixedState>,
+    /// Reusable candidate burst list for `maybe_queue_core_pool_burst`.
+    burst_to_burst: Vec<(u64, u32, u32)>,
+    /// Reusable sink dedup scratch set for `core_energy_z_stats_at` and `core_v0_std_at`.
+    core_stat_seen: HashSet<u32, FixedState>,
+    /// Reusable value scratch buffer for `core_energy_z_stats_at` and `core_v0_std_at`.
+    core_stat_vals: Vec<f64>,
 }
 
 /// Fast lock-free check for whether `LATTICE_DUMP_WIDEN` is enabled.
@@ -1938,61 +2225,62 @@ impl Tier1 {
     /// A search from turn start `root` (a fresh [`StepState::begin`]); the
     /// root's value comes through the first [`Need1::NodeValue`].
     pub fn new(root: StepState, params: T1Params) -> Self {
-        use rand::SeedableRng;
-        let rng = rand_chacha::ChaCha8Rng::seed_from_u64(root.salt ^ 0x7473_5f73_6565_64);
+        let rng = ChaCha8Rng::seed_from_u64(root.salt ^ 0x7473_5f73_6565_64);
         let (ta, tb) = (f64::from(params.ts_a), f64::from(params.ts_b));
         let mut sd_lut = [0.0f64; 65];
         for (i, slot) in sd_lut.iter_mut().enumerate() {
             *slot = (ta / f64::from(i.max(1) as u32) + tb).sqrt();
         }
+        let mut nodes = Vec::with_capacity(64);
+        nodes.push(T1Node {
+            state: BoxedState::new(root),
+            parent: NONE,
+            sink: NONE,
+            lattice: None,
+            terminal: None,
+            n: 0,
+            w: 0.0,
+            short: 0.0,
+            frac: 1.0,
+            children: Vec::new(),
+            widen_done: false,
+            found: 0,
+            found_visit: 0,
+            turns_found: 0,
+            log: SmallLog::new(),
+            widening: 0,
+            trunk: None,
+            option: false,
+            pending: 0,
+            inflight: 0,
+            chose: 0,
+            value_pending: false,
+            fresh_v: None,
+            prefix: [NONE; 3],
+            core_key: 0,
+            fates_key: 0,
+            core_v2: None,
+            trace: Vec::new(),
+            pm: None,
+            cdf: None,
+            bs: None,
+            child_idx: NONE,
+            pm_contrib: (0.0, 0.0),
+            lazy_p: 0.0,
+            lazy_pow: 0.0,
+            cache: None,
+            last_visit: 0,
+            compacted: false,
+            origin: ORIGIN_LATTICE,
+            burst_promoted: 0,
+            same_side: false,
+            special_turn: None,
+            synth_necro_checked: false,
+            synth_resign_checked: false,
+            pending_synth: Vec::new(),
+        });
         Tier1 {
-            nodes: vec![T1Node {
-                state: root,
-                parent: NONE,
-                sink: NONE,
-                lattice: None,
-                terminal: None,
-                n: 0,
-                w: 0.0,
-                short: 0.0,
-                frac: 1.0,
-                children: Vec::new(),
-                widen_done: false,
-                found: 0,
-                found_visit: 0,
-                turns_found: 0,
-                log: Vec::new(),
-                widening: 0,
-                trunk: None,
-                option: false,
-                pending: 0,
-                inflight: 0,
-                chose: 0,
-                value_pending: false,
-                fresh_v: None,
-                prefix: [NONE; 3],
-                core_key: 0,
-                fates_key: 0,
-                core_v2: None,
-                trace: Vec::new(),
-                pm: None,
-                cdf: None,
-                bs: None,
-                child_idx: NONE,
-                pm_contrib: (0.0, 0.0),
-                lazy_p: 0.0,
-                lazy_pow: 0.0,
-                cache: None,
-                last_visit: 0,
-                compacted: false,
-                origin: ORIGIN_LATTICE,
-                burst_promoted: 0,
-                same_side: false,
-                special_turn: None,
-                synth_necro_checked: false,
-                synth_resign_checked: false,
-                pending_synth: Vec::new(),
-            }],
+            nodes,
             params,
             stats: T1Stats::default(),
             root_pending: false,
@@ -2028,6 +2316,11 @@ impl Tier1 {
             core_ts_idx: HashMap::with_hasher(FixedState::with_seed(0x6374_686d_7574_3131)),
             core_ts_buf: Vec::new(),
             core_promote_stats: HashMap::with_hasher(FixedState::with_seed(0x6370_726f_6d6f_7465)),
+            last_burst_check: (u32::MAX, u32::MAX),
+            burst_cores: HashMap::with_hasher(FixedState::with_seed(0x6362_7572_7374_3131)),
+            burst_to_burst: Vec::new(),
+            core_stat_seen: HashSet::with_hasher(FixedState::with_seed(0x636f_7265_7a73_7431)),
+            core_stat_vals: Vec::new(),
         }
     }
 
@@ -2133,43 +2426,57 @@ impl Tier1 {
     pub fn reroot(&mut self, x: u32) {
         self.flush_all_lazy();
         self.clear_core_pool();
-        let old_deep = mem::take(&mut self.deep_core_pools);
-        let mut old: Vec<Option<T1Node>> = mem::take(&mut self.nodes)
-            .into_iter()
-            .map(Some)
-            .collect();
-        let mut map = vec![NONE; old.len()];
-        let mut order = vec![x];
+        let old_deep = take(&mut self.deep_core_pools);
+        let old_len = self.nodes.len();
+        let mut map = vec![NONE; old_len];
+        let mut order = Vec::with_capacity(old_len.min(64));
+        order.push(x);
         map[x as usize] = 0;
         let mut i = 0;
         while i < order.len() {
             let y = order[i] as usize;
-            for &c in &old[y].as_ref().expect("a tree").children {
+            for &c in &self.nodes[y].children {
+                assert_eq!(map[c as usize], NONE, "a tree");
                 map[c as usize] = order.len() as u32;
                 order.push(c);
             }
             i += 1;
         }
+        let mut old = take(&mut self.nodes);
         let mut nodes = Vec::with_capacity(order.len());
-        for &y in &order {
-            let mut nd = old[y as usize].take().expect("a tree");
-            nd.parent = if y == x {
-                NONE
-            } else {
-                map[nd.parent as usize]
-            };
-            for c in nd.children.iter_mut() {
-                *c = map[*c as usize];
+        // Safety: `map` partitions `0..old_len` into unique surviving indices in
+        // `order` (`map[idx] != NONE`) and non-survivors (`map[idx] == NONE`).
+        // Setting `old.set_len(0)` before reading survivors / dropping non-survivors
+        // guarantees each slot is moved or dropped exactly once with zero double-drop.
+        unsafe {
+            let base = old.as_mut_ptr();
+            old.set_len(0);
+            for &y in &order {
+                let mut nd = ptr_read(base.add(y as usize));
+                nd.parent = if y == x {
+                    NONE
+                } else {
+                    map[nd.parent as usize]
+                };
+                for c in nd.children.iter_mut() {
+                    *c = map[*c as usize];
+                }
+                nd.cache = None;
+                nd.pm_contrib = (0.0, 0.0);
+                if !nd.pending_synth.is_empty() {
+                    nd.pending_synth.clear();
+                    nd.synth_necro_checked = false;
+                    nd.synth_resign_checked = false;
+                }
+                nodes.push(nd);
             }
-            nd.cache = None;
-            nd.pm_contrib = (0.0, 0.0);
-            if !nd.pending_synth.is_empty() {
-                nd.pending_synth.clear();
-                nd.synth_necro_checked = false;
-                nd.synth_resign_checked = false;
+            for idx in 0..old_len {
+                if map[idx] == NONE {
+                    drop_in_place(base.add(idx));
+                }
             }
-            nodes.push(nd);
         }
+        drop(old);
         for p in 0..nodes.len() {
             let len = nodes[p].children.len();
             let mut has_necro = false;
@@ -2436,7 +2743,7 @@ impl Tier1 {
         if groups.len() < 2 {
             return;
         }
-        let mut jobs: Vec<(u32, Lattice, Vec<&mut Visit>)> = groups
+        let mut jobs: Vec<(u32, Box<Lattice>, Vec<&mut Visit>)> = groups
             .into_iter()
             .map(|(wt, vs)| {
                 let l = self.nodes[wt as usize].lattice.take().expect("lattice");
@@ -2445,7 +2752,7 @@ impl Tier1 {
             .collect();
         // biggest groups first, dealt round robin
         jobs.sort_by_key(|j| std::cmp::Reverse(j.2.len()));
-        let mut chunks: Vec<Vec<(u32, Lattice, Vec<&mut Visit>)>> =
+        let mut chunks: Vec<Vec<(u32, Box<Lattice>, Vec<&mut Visit>)>> =
             (0..w.min(jobs.len())).map(|_| Vec::new()).collect();
         let nc = chunks.len();
         for (i, j) in jobs.into_iter().enumerate() {
@@ -2453,9 +2760,9 @@ impl Tier1 {
         }
         let c2 = self.params.c2;
         let p0 = self.params.clone();
-        let back: Vec<(u32, Lattice)> = lat_pool(w).install(|| {
+        let back: Vec<(u32, Box<Lattice>)> = lat_pool(w).install(|| {
             use rayon::prelude::*;
-            let hs: Vec<Vec<(u32, Lattice)>> = chunks
+            let hs: Vec<Vec<(u32, Box<Lattice>)>> = chunks
                 .into_par_iter()
                 .map(|mut chunk| {
                     let p = &p0;
@@ -2499,11 +2806,15 @@ impl Tier1 {
         };
         if t != 0 {
             // An option's or pending synthetic child's own value.
+            let parent = self.nodes[t as usize].parent;
             let nd = &mut self.nodes[t as usize];
             nd.value_pending = false;
             nd.fresh_v = Some(mapped_v);
             if nd.trunk.is_none() && nd.lattice.is_none() {
                 nd.trunk.clone_from(&out.trunk);
+            }
+            if parent == 0 {
+                self.last_burst_check = (u32::MAX, u32::MAX);
             }
             return;
         }
@@ -2522,22 +2833,25 @@ impl Tier1 {
     /// Bytes this search holds (see [`crate::lattice::MEM_NAMES`]); tier-1
     /// node structs count as "nodes".
     pub fn mem(&self, out: &mut [f64; 28]) {
-        out[0] += (self.nodes.capacity() * std::mem::size_of::<T1Node>()) as f64;
+        out[0] += (self.nodes.capacity() * size_of::<T1Node>()) as f64;
         for n in &self.nodes {
-            out[0] += (n.children.capacity() * 4 + n.log.capacity() * 8) as f64;
+            out[0] += (size_of::<StepState>()
+                + n.children.capacity() * 4
+                + n.log.rest_capacity() * 8) as f64;
             let (v, o) = n.state.heap_bytes();
             out[1] += v as f64;
             out[2] += o as f64;
             if let Some(l) = &n.lattice {
                 let before = out[0];
+                out[0] += size_of::<Lattice>() as f64;
                 l.mem(out);
                 // (2026-11-04) the root's lattice nodes, a subset of "nodes" (in place of the lattice-structs slot)
-                if std::ptr::eq(n, &self.nodes[0]) {
+                if ptr_eq(n, &self.nodes[0]) {
                     out[15] += out[0] - before;
                 }
             }
             out[7] += n.trunk.as_ref().map_or(0.0, |a| {
-                (a.len() * 2) as f64 / std::sync::Arc::strong_count(a) as f64
+                (a.len() * 2) as f64 / Arc::strong_count(a) as f64
             });
         }
     }
@@ -2592,11 +2906,14 @@ impl Tier1 {
     }
 
     pub fn lattice(&self, t: u32) -> &Lattice {
-        self.nodes[t as usize].lattice.as_ref().expect("lattice")
+        self.nodes[t as usize].lattice.as_deref().expect("lattice")
     }
 
     pub fn lattice_mut(&mut self, t: u32) -> &mut Lattice {
-        self.nodes[t as usize].lattice.as_mut().expect("lattice")
+        self.nodes[t as usize]
+            .lattice
+            .as_deref_mut()
+            .expect("lattice")
     }
 
     #[inline]
@@ -3328,7 +3645,7 @@ impl Tier1 {
         }
         let cur_focus = if focused { self.focus } else { NONE };
         let kids_len = self.nodes[0].children.len();
-        let (lat_ptr, energy_gen) = match self.nodes[0].lattice.as_ref() {
+        let (lat_ptr, energy_gen) = match self.nodes[0].lattice.as_deref() {
             Some(l) => (l as *const Lattice as usize, l.energy_gen),
             None => (0, 0),
         };
@@ -5377,7 +5694,7 @@ impl Tier1 {
     pub fn visits_upto(&self, t: u32, k: u32) -> (u32, f64) {
         let log = &self.nodes[t as usize].log;
         let m = log.partition_point(|e| e.0 <= k);
-        (m as u32, log[..m].iter().map(|e| f64::from(e.1)).sum())
+        (m as u32, log.iter().take(m).map(|e| f64::from(e.1)).sum())
     }
 
     /// Which of node `t`'s parent's visits the search's visit `g` (one
@@ -5693,6 +6010,7 @@ impl Tier1 {
         self.root_sib = None;
         self.root_sib_dirty = true;
         self.root_e1n.invalidate();
+        self.last_burst_check = (u32::MAX, u32::MAX);
         if let Some(pool) = self.core_pool.take() {
             if let Some(l) = self.nodes[0].lattice.as_mut() {
                 for (_, items) in pool.burst_to_screen {
@@ -5979,14 +6297,16 @@ impl Tier1 {
     /// of active children in `core_key` and candidates parked in `CorePool(t)[core_key]`
     /// (deduplicated by `sink` so no sink is double-counted), returning `Some` whenever
     /// `cnt >= min_cnt` and `std >= 1e-6 && std.is_finite()`.
-    fn core_energy_z_stats_at(&self, t: u32, core_key: u64, min_cnt: usize) -> Option<(f64, f64)> {
-        let l = self.nodes[t as usize].lattice.as_ref();
-        let mut seen: HashSet<u32, FixedState> =
-            HashSet::with_hasher(FixedState::with_seed(0x636f_7265_7a73_7431));
-        let mut vals: Vec<f64> = Vec::new();
+    fn core_energy_z_stats_at(&mut self, t: u32, core_key: u64, min_cnt: usize) -> Option<(f64, f64)> {
+        self.core_stat_seen.clear();
+        self.core_stat_vals.clear();
+        let l = self.nodes[t as usize].lattice.as_deref();
         for &c in &self.nodes[t as usize].children {
             let cn = &self.nodes[c as usize];
-            if cn.core_key != core_key || cn.sink == NONE || !seen.insert(cn.sink) {
+            if cn.core_key != core_key
+                || cn.sink == NONE
+                || !self.core_stat_seen.insert(cn.sink)
+            {
                 continue;
             }
             if let Some(e) = l
@@ -5994,15 +6314,18 @@ impl Tier1 {
                 .and_then(|nd| nd.energy)
                 .filter(|e| e.is_finite())
             {
-                vals.push(f64::from(e));
+                self.core_stat_vals.push(f64::from(e));
             }
         }
-        if let Some(cands) = self
-            .core_pool_ref(t)
-            .and_then(|p| p.by_core.get(&core_key))
+        if let Some(cands) = if t == 0 {
+            self.core_pool.as_ref()
+        } else {
+            self.deep_core_pools.get(&t)
+        }
+        .and_then(|p| p.by_core.get(&core_key))
         {
             for cand in cands {
-                if cand.sink == NONE || !seen.insert(cand.sink) {
+                if cand.sink == NONE || !self.core_stat_seen.insert(cand.sink) {
                     continue;
                 }
                 let en = l
@@ -6010,16 +6333,20 @@ impl Tier1 {
                     .and_then(|nd| nd.energy)
                     .or(cand.energy);
                 if let Some(e) = en.filter(|e| e.is_finite()) {
-                    vals.push(f64::from(e));
+                    self.core_stat_vals.push(f64::from(e));
                 }
             }
         }
-        if vals.len() < min_cnt {
+        if self.core_stat_vals.len() < min_cnt {
             return None;
         }
-        let n = vals.len() as f64;
-        let mean = vals.iter().sum::<f64>() / n;
-        let var_sum: f64 = vals.iter().map(|&x| (x - mean) * (x - mean)).sum();
+        let n = self.core_stat_vals.len() as f64;
+        let mean = self.core_stat_vals.iter().sum::<f64>() / n;
+        let var_sum: f64 = self
+            .core_stat_vals
+            .iter()
+            .map(|&x| (x - mean) * (x - mean))
+            .sum();
         let std = (var_sum / n).sqrt();
         (std >= 1e-6 && std.is_finite()).then_some((mean, 1.0 / std))
     }
@@ -6029,17 +6356,16 @@ impl Tier1 {
     /// (deduplicated by `sink` when `sink != NONE`). Returns `None` if fewer than 2
     /// finite `v0` values exist; applies [`CORE_V0_STD_FLOOR`] when `std_C(v0) == 0.0`
     /// so `core_pool_ew_rel` safely breaks exact `v0` ties using `z_C(E)`.
-    fn core_v0_std_at(&self, t: u32, core_key: u64) -> Option<f64> {
-        let l = self.nodes[t as usize].lattice.as_ref();
-        let mut seen: HashSet<u32, FixedState> =
-            HashSet::with_hasher(FixedState::with_seed(0x636f_7265_7630_7331));
-        let mut vals: Vec<f64> = Vec::new();
+    fn core_v0_std_at(&mut self, t: u32, core_key: u64) -> Option<f64> {
+        self.core_stat_seen.clear();
+        self.core_stat_vals.clear();
+        let l = self.nodes[t as usize].lattice.as_deref();
         for &c in &self.nodes[t as usize].children {
             let cn = &self.nodes[c as usize];
             if cn.core_key != core_key {
                 continue;
             }
-            if cn.sink != NONE && !seen.insert(cn.sink) {
+            if cn.sink != NONE && !self.core_stat_seen.insert(cn.sink) {
                 continue;
             }
             let v0 = cn
@@ -6056,29 +6382,36 @@ impl Tier1 {
                         .flatten()
                 });
             if let Some(v) = v0.filter(|v| v.is_finite()) {
-                vals.push(v);
+                self.core_stat_vals.push(v);
             }
         }
-        if let Some(cands) = self
-            .core_pool_ref(t)
-            .and_then(|p| p.by_core.get(&core_key))
+        if let Some(cands) = if t == 0 {
+            self.core_pool.as_ref()
+        } else {
+            self.deep_core_pools.get(&t)
+        }
+        .and_then(|p| p.by_core.get(&core_key))
         {
             for cand in cands {
-                if cand.sink != NONE && !seen.insert(cand.sink) {
+                if cand.sink != NONE && !self.core_stat_seen.insert(cand.sink) {
                     continue;
                 }
                 let v = f64::from(cand.v0);
                 if v.is_finite() {
-                    vals.push(v);
+                    self.core_stat_vals.push(v);
                 }
             }
         }
-        if vals.len() < 2 {
+        if self.core_stat_vals.len() < 2 {
             return None;
         }
-        let n = vals.len() as f64;
-        let mean = vals.iter().sum::<f64>() / n;
-        let var_sum: f64 = vals.iter().map(|&x| (x - mean) * (x - mean)).sum();
+        let n = self.core_stat_vals.len() as f64;
+        let mean = self.core_stat_vals.iter().sum::<f64>() / n;
+        let var_sum: f64 = self
+            .core_stat_vals
+            .iter()
+            .map(|&x| (x - mean) * (x - mean))
+            .sum();
         let std = (var_sum / n).sqrt();
         Some(if std.is_finite() {
             std.max(CORE_V0_STD_FLOOR)
@@ -6123,9 +6456,13 @@ impl Tier1 {
                 0.0
             };
             let zs = if w != 0.0 {
-                self.core_energy_z_stats_at(t, core_key, 3)
-                    .or_else(|| self.node_energy_z_stats(t, false))
-                    .or_else(|| self.core_energy_z_stats_at(t, core_key, 2))
+                if let Some(zs) = self.core_energy_z_stats_at(t, core_key, 3) {
+                    Some(zs)
+                } else if let Some(zs) = self.node_energy_z_stats(t, false) {
+                    Some(zs)
+                } else {
+                    self.core_energy_z_stats_at(t, core_key, 2)
+                }
             } else {
                 None
             };
@@ -6181,7 +6518,8 @@ impl Tier1 {
         }
         let best_idx = best_idx?;
         let cand = cands.swap_remove(best_idx);
-        if cands.is_empty() {
+        let core_emptied = cands.is_empty();
+        if core_emptied {
             pool.by_core.remove(&core_key);
         }
         pool.sinks.remove(&cand.sink);
@@ -6190,6 +6528,9 @@ impl Tier1 {
         }
         if cand.from_widen {
             pool.widen_parked = pool.widen_parked.saturating_sub(1);
+        }
+        if t == 0 && core_emptied {
+            self.last_burst_check = (u32::MAX, u32::MAX);
         }
         Some(cand)
     }
@@ -6273,6 +6614,17 @@ impl Tier1 {
         Some(cand)
     }
 
+    /// Fast-path gated wrapper around [`Self::maybe_queue_core_pool_burst`]: skips
+    /// scanning root children when neither `nodes[0].n` nor `nodes[0].children.len()`
+    /// has changed since the last check (and no CorePool burst/drain invalidated it).
+    #[inline]
+    fn maybe_queue_core_pool_burst_gated(&mut self) {
+        let key = (self.nodes[0].n, self.nodes[0].children.len() as u32);
+        if key != self.last_burst_check {
+            self.maybe_queue_core_pool_burst();
+        }
+    }
+
     /// Queue a check-free followup burst into `CorePool[C]` when `core_pool_burst > 0`
     /// and a root Core reaches a visit (or revisit, under `core_pool_burst_min_revisits > 0`)
     /// milestone.
@@ -6287,9 +6639,9 @@ impl Tier1 {
         {
             return;
         }
-        // Track (n_c, r_c, best_q, best_sink) per Core.
-        let mut cores: HashMap<u64, (u32, u32, f64, u32), FixedState> =
-            HashMap::with_hasher(FixedState::with_seed(0x6362_7572_7374_3131));
+        self.last_burst_check = (self.nodes[0].n, self.nodes[0].children.len() as u32);
+        // Track (n_c, r_c, best_q, best_sink) per Core in persistent scratch map.
+        self.burst_cores.clear();
         for &c in &self.nodes[0].children {
             let cn = &self.nodes[c as usize];
             if cn.terminal.is_some() || cn.sink == NONE {
@@ -6297,7 +6649,8 @@ impl Tier1 {
             }
             let done_n = cn.n.saturating_sub(cn.inflight);
             let q_root = cn.q_for_parent();
-            let e = cores
+            let e = self
+                .burst_cores
                 .entry(cn.core_key)
                 .or_insert((0, 0, f64::NEG_INFINITY, NONE));
             e.0 += done_n;
@@ -6309,8 +6662,8 @@ impl Tier1 {
         }
         let min_r = self.params.core_pool_burst_min_revisits;
         let max_park = self.params.core_pool_max_park as usize;
-        let mut to_burst: Vec<(u64, u32, u32)> = Vec::new();
-        for (&ck, &(n_c, r_c, _, src_sink)) in &cores {
+        self.burst_to_burst.clear();
+        for (&ck, &(n_c, r_c, _, src_sink)) in &self.burst_cores {
             let metric = if min_r > 0 { r_c } else { n_c };
             let thresh = if min_r > 0 { min_r } else { 4 };
             if src_sink == NONE || metric < thresh {
@@ -6334,15 +6687,16 @@ impl Tier1 {
             let due = !has_inflight_burst
                 && (prev_m == 0 || (pool_empty && metric >= prev_m.saturating_mul(4)));
             if due {
-                to_burst.push((ck, metric, src_sink));
+                self.burst_to_burst.push((ck, metric, src_sink));
             }
         }
-        if to_burst.is_empty() {
+        if self.burst_to_burst.is_empty() {
             return;
         }
+        let mut to_burst = take(&mut self.burst_to_burst);
         to_burst.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let screen_k = self.params.core_pool_burst_screen as usize;
-        for (ck, n_c, src_sink) in to_burst {
+        for &(ck, n_c, src_sink) in &to_burst {
             let sinks = {
                 let l = self.nodes[0].lattice.as_mut().expect("lattice");
                 l.generate_followup_burst(src_sink, count, &mut self.rng)
@@ -6411,6 +6765,8 @@ impl Tier1 {
                 pool.burst_to_screen.push((ck, stage1_items));
             }
         }
+        to_burst.clear();
+        self.burst_to_burst = to_burst;
     }
 
     /// Append any pending `CorePool` burst sinks onto `reqs`:
@@ -6589,6 +6945,9 @@ impl Tier1 {
                 }
             }
             self.stats.core_pool_burst_kept += keep_n as u64;
+            if keep_n == 0 {
+                self.last_burst_check = (u32::MAX, u32::MAX);
+            }
         }
         if !still_inflight.is_empty() {
             if let Some(pool) = self.core_pool.as_mut() {
@@ -6608,9 +6967,10 @@ impl Tier1 {
             if pool.burst_inflight.is_empty() {
                 return;
             }
-            mem::take(&mut pool.burst_inflight)
+            take(&mut pool.burst_inflight)
         };
         let mut still_inflight = Vec::new();
+        let mut completed_any = false;
         for (sink, ck, pk) in pending {
             let info = self.nodes[0].lattice.as_ref().and_then(|l| {
                 let nd = &l.nodes[sink as usize];
@@ -6627,6 +6987,7 @@ impl Tier1 {
                 still_inflight.push((sink, ck, pk));
                 continue;
             };
+            completed_any = true;
             if self.root_children_contains(sink, &st, pk) {
                 if let Some(pool) = self.core_pool.as_mut() {
                     pool.sinks.remove(&sink);
@@ -6661,6 +7022,9 @@ impl Tier1 {
                 }
             }
         }
+        if completed_any {
+            self.last_burst_check = (u32::MAX, u32::MAX);
+        }
         if !still_inflight.is_empty() {
             if let Some(pool) = self.core_pool.as_mut() {
                 pool.burst_inflight.extend(still_inflight);
@@ -6676,7 +7040,7 @@ impl Tier1 {
             return (Vec::new(), Vec::new());
         }
         if self.budget_left > 0 {
-            self.maybe_queue_core_pool_burst();
+            self.maybe_queue_core_pool_burst_gated();
         }
         let mut reqs = Vec::new();
         self.take_core_pool_burst_reqs(&mut reqs);
@@ -6850,7 +7214,7 @@ impl Tier1 {
         let v = 1.0 - value;
         let id = self.nodes.len() as u32;
         let node = T1Node {
-            state: sn.state().clone(),
+            state: BoxedState::new(sn.state().clone()),
             parent: t,
             sink,
             lattice: None,
@@ -6865,7 +7229,7 @@ impl Tier1 {
             found_visit,
             turns_found: 0,
             // Its creation is part of the visit backed up next.
-            log: vec![(self.visits_done + 1, v)],
+            log: SmallLog::single((self.visits_done + 1, v)),
             widening: 0,
             trunk: sn_trunk,
             option: false,
@@ -7092,7 +7456,7 @@ impl Tier1 {
         let terminal = state.is_terminal().then(|| state.terminal_value());
         let id = self.nodes.len() as u32;
         self.nodes.push(T1Node {
-            state,
+            state: BoxedState::new(state),
             parent: t,
             sink: NONE,
             lattice: None,
@@ -7106,7 +7470,7 @@ impl Tier1 {
             found: 0,
             found_visit: 0,
             turns_found: 0,
-            log: Vec::new(),
+            log: SmallLog::new(),
             widening: 0,
             trunk: None,
             option: false,
@@ -7361,7 +7725,7 @@ impl Tier1 {
                 root.w = f64::from(v);
                 root.log.push((0, v));
             }
-            root.lattice = Some(l);
+            root.lattice = Some(Box::new(l));
         }
         if self.nodes[0].n == 0 {
             if self.root_pending {
@@ -8014,7 +8378,7 @@ impl Tier1 {
                     bail!("tier-1 node {t} turned out terminal");
                 }
                 l.trunk = self.nodes[t as usize].trunk.take();
-                self.nodes[t as usize].lattice = Some(l);
+                self.nodes[t as usize].lattice = Some(Box::new(l));
                 self.nodes[t as usize].last_visit = self.visits_done;
                 self.nodes[t as usize].compacted = false;
             }
@@ -8217,7 +8581,7 @@ impl Tier1 {
         self.set_allow_exile(eval.lv_slots() > NET_SLOTS_V46);
         for _ in 0..visits {
             if self.params.core_pool && self.params.core_pool_burst > 0 {
-                self.maybe_queue_core_pool_burst();
+                self.maybe_queue_core_pool_burst_gated();
                 let mut burst_reqs = Vec::new();
                 self.take_core_pool_burst_reqs(&mut burst_reqs);
                 let energy_sinks: Vec<u32> = burst_reqs
@@ -8510,7 +8874,7 @@ impl Tier1 {
             }
             self.stats.advance_ns += ta.elapsed().as_nanos() as u64;
             if self.params.core_pool && self.params.core_pool_burst > 0 {
-                self.maybe_queue_core_pool_burst();
+                self.maybe_queue_core_pool_burst_gated();
                 self.take_core_pool_burst_reqs(&mut reqs);
             }
             if reqs.is_empty() {
@@ -8909,7 +9273,7 @@ impl Tier1 {
                 }
             }
             if self.params.core_pool && self.params.core_pool_burst > 0 {
-                self.maybe_queue_core_pool_burst();
+                self.maybe_queue_core_pool_burst_gated();
                 self.take_core_pool_burst_reqs(&mut reqs);
             }
             if !reqs.is_empty() {
@@ -9080,7 +9444,7 @@ impl Tier1 {
                 }
             }
             let w = self.params.par_lattice as usize;
-            let mut jobs: Vec<(u32, Lattice, Vec<F>)> = by_lat
+            let mut jobs: Vec<(u32, Box<Lattice>, Vec<F>)> = by_lat
                 .into_iter()
                 .map(|(t, fs)| {
                     (
@@ -9092,12 +9456,12 @@ impl Tier1 {
                 .collect();
             jobs.sort_by_key(|j| std::cmp::Reverse(j.2.len()));
             let nc = w.min(jobs.len()).max(1);
-            let mut chunks: Vec<Vec<(u32, Lattice, Vec<F>)>> =
+            let mut chunks: Vec<Vec<(u32, Box<Lattice>, Vec<F>)>> =
                 (0..nc).map(|_| Vec::new()).collect();
             for (i, j) in jobs.into_iter().enumerate() {
                 chunks[i % nc].push(j);
             }
-            let back: Vec<(u32, Lattice)> = if nc == 1 {
+            let back: Vec<(u32, Box<Lattice>)> = if nc == 1 {
                 let mut out = Vec::new();
                 for (t, mut l, fs) in chunks.pop().unwrap() {
                     for f in fs {
@@ -9113,7 +9477,7 @@ impl Tier1 {
                 let p0 = self.params.clone();
                 lat_pool(w).install(|| {
                     use rayon::prelude::*;
-                    let hs: Vec<Vec<(u32, Lattice)>> = chunks
+                    let hs: Vec<Vec<(u32, Box<Lattice>)>> = chunks
                         .into_par_iter()
                         .map(|chunk| {
                             let p = &p0;
@@ -11181,7 +11545,10 @@ mod tests {
             let w: f64 = nd.log.iter().map(|e| f64::from(e.1)).sum();
             assert!((w - nd.w).abs() < 1e-3, "node {i} log w {w} vs {}", nd.w);
             assert!(
-                nd.log.windows(2).all(|x| x[0].0 < x[1].0),
+                nd.log
+                    .iter()
+                    .zip(nd.log.iter().skip(1))
+                    .all(|(a, b)| a.0 < b.0),
                 "node {i} log order"
             );
             if i > 0 {
@@ -12111,7 +12478,7 @@ mod tests {
         // 1 child in Core A, 40 children in Core B, all equal v0 = 0.50, n = 1.
         for idx in 0..41usize {
             let mut nd = T1Node {
-                state: t.nodes[template as usize].state.clone(),
+                state: BoxedState::new(t.nodes[template as usize].state.clone()),
                 parent: 0,
                 sink: t.nodes[template as usize].sink,
                 lattice: None,
@@ -12125,7 +12492,7 @@ mod tests {
                 found: (idx + 1) as u32,
                 found_visit: (idx + 1) as u32,
                 turns_found: 0,
-                log: vec![(1, 0.5)],
+                log: SmallLog::single((1, 0.5)),
                 widening: 0,
                 trunk: None,
                 option: false,
@@ -14241,7 +14608,7 @@ mod tests {
                 let v0_c = 1.0 - v0_p;
                 let q_c = 1.0 - q_p;
                 t.nodes.push(T1Node {
-                    state: st.clone(),
+                    state: BoxedState::new(st.clone()),
                     parent: 0,
                     sink: NONE,
                     lattice: None,
@@ -14255,7 +14622,7 @@ mod tests {
                     found: (idx + 1) as u32,
                     found_visit: (idx + 1) as u32,
                     turns_found: 0,
-                    log: vec![(1, v0_c)],
+                    log: SmallLog::single((1, v0_c)),
                     widening: 0,
                     trunk: None,
                     option: false,
@@ -14432,7 +14799,7 @@ mod tests {
             cn.w = (1.0 - q_p) * f64::from(n);
             cn.short = 0.0;
             cn.pm = (n >= 2).then_some(1.0 - q_p);
-            cn.log = vec![(1, 1.0 - v0_p)];
+            cn.log = SmallLog::single((1, 1.0 - v0_p));
             cn.core_key = ck;
             cn.prefix = [NONE, NONE, NONE];
         }
@@ -14713,7 +15080,7 @@ mod tests {
                 let v0_c = 1.0 - v0_p;
                 let q_c = 1.0 - q_p;
                 t.nodes.push(T1Node {
-                    state: st.clone(),
+                    state: BoxedState::new(st.clone()),
                     parent: 0,
                     sink: NONE,
                     lattice: None,
@@ -14727,7 +15094,7 @@ mod tests {
                     found: (idx + 1) as u32,
                     found_visit: (idx + 1) as u32,
                     turns_found: 0,
-                    log: vec![(1, v0_c)],
+                    log: SmallLog::single((1, v0_c)),
                     widening: 0,
                     trunk: None,
                     option: false,
@@ -15000,7 +15367,7 @@ mod tests {
             cn.w = q_root * f64::from(n);
             cn.short = 0.0;
             cn.pm = (n >= 2).then_some(q_root);
-            cn.log = vec![(1, v0_root)];
+            cn.log = SmallLog::single((1, v0_root));
             cn.core_key = ck;
             cn.fates_key = fk;
         }
@@ -15058,7 +15425,7 @@ mod tests {
                 cn.n = 16;
                 cn.w = 0.35 * 16.0; // uniform +0.15 for opponent
                 cn.pm = Some(0.35);
-                cn.log = vec![(1, 0.50)];
+                cn.log = SmallLog::single((1, 0.50));
                 cn.core_key = if i < 3 { 101 } else { 202 };
                 cn.fates_key = if i < 3 { 11 } else { 22 };
             }
@@ -15154,14 +15521,14 @@ mod tests {
                     cn.n = 16;
                     cn.w = (1.0 - 0.62) * 16.0;
                     cn.pm = Some(1.0 - 0.62);
-                    cn.log = vec![(1, 1.0 - 0.52)];
+                    cn.log = SmallLog::single((1, 1.0 - 0.52));
                     cn.core_key = 101;
                     cn.fates_key = 11;
                 } else if i < 6 {
                     cn.n = 16;
                     cn.w = (1.0 - 0.30) * 16.0;
                     cn.pm = Some(1.0 - 0.30);
-                    cn.log = vec![(1, 1.0 - 0.55)];
+                    cn.log = SmallLog::single((1, 1.0 - 0.55));
                     cn.core_key = 202;
                     cn.fates_key = 22;
                     dead_sinks.insert(cn.sink);
@@ -15169,7 +15536,7 @@ mod tests {
                     cn.n = 1;
                     cn.w = 1.0 - 0.55;
                     cn.pm = None;
-                    cn.log = vec![(1, 1.0 - 0.55)];
+                    cn.log = SmallLog::single((1, 1.0 - 0.55));
                     cn.core_key = 202;
                     cn.fates_key = 22;
                     dead_sinks.insert(cn.sink);
@@ -15229,7 +15596,7 @@ mod tests {
                 let v0_c = 1.0 - v0_p;
                 let q_c = 1.0 - q_p;
                 t.nodes.push(T1Node {
-                    state: st.clone(),
+                    state: BoxedState::new(st.clone()),
                     parent: 0,
                     sink: NONE,
                     lattice: None,
@@ -15243,7 +15610,7 @@ mod tests {
                     found: (idx + 1) as u32,
                     found_visit: (idx + 1) as u32,
                     turns_found: 0,
-                    log: vec![(1, v0_c)],
+                    log: SmallLog::single((1, v0_c)),
                     widening: 0,
                     trunk: None,
                     option: false,
@@ -16690,7 +17057,9 @@ mod mp_tier1_tests {
 
 #[cfg(test)]
 mod stall_fix_tests {
-    use super::{Need1, T1Params, Tier1};
+    use std::mem::size_of;
+
+    use super::{Need1, SmallLog, T1Node, T1Params, Tier1};
     use crate::game::MinionsState;
     use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{Cursor, Lattice, LatticeEval, Need, NONFOLLOW_TAKEN_BURST, NONE};
@@ -16776,7 +17145,7 @@ mod stall_fix_tests {
             .expect("expected an empty interior node");
         if t.nodes[wt_empty as usize].lattice.is_none() {
             let lat = Lattice::new_unpooled(t.nodes[wt_empty as usize].state.clone()).unwrap();
-            t.nodes[wt_empty as usize].lattice = Some(lat);
+            t.nodes[wt_empty as usize].lattice = Some(Box::new(lat));
         }
         t.nodes[wt_empty as usize].widen_done = false;
         let followed1 = t.stats.widen_followed;
@@ -16873,5 +17242,89 @@ mod stall_fix_tests {
             !t.nodes[0].widen_done,
             "empty root with live lattice must not lock widen_done=true on follow give-up"
         );
+    }
+
+    #[test]
+    fn t1node_compact_layout_small_log_and_zero_temp_reroot() {
+        let node_sz = size_of::<T1Node>();
+        assert!(
+            node_sz <= 512,
+            "expected boxed T1Node <= 512 bytes, got {node_sz}"
+        );
+        eprintln!("size_of::<T1Node>() = {node_sz} bytes");
+
+        // SmallLog: zero heap allocation for len <= 1, lossless history for len >= 2.
+        let mut log = SmallLog::new();
+        assert!(log.is_empty());
+        assert_eq!(log.len(), 0);
+        assert_eq!(log.rest_capacity(), 0);
+        assert_eq!(log.first(), None);
+        assert_eq!(log.last(), None);
+        assert_eq!(log.partition_point(|e| e.0 <= 5), 0);
+
+        log.push((3, 0.25));
+        assert_eq!(log.len(), 1);
+        assert_eq!(log.rest_capacity(), 0);
+        assert_eq!(log.first(), Some(&(3, 0.25)));
+        assert_eq!(log.last(), Some(&(3, 0.25)));
+        assert_eq!(log[0], (3, 0.25));
+        assert_eq!(log.partition_point(|e| e.0 <= 2), 0);
+        assert_eq!(log.partition_point(|e| e.0 <= 3), 1);
+
+        if let Some(e) = log.first_mut() {
+            e.1 = 0.5;
+        }
+        assert_eq!(log[0], (3, 0.5));
+
+        log.push((7, 0.75));
+        log.push((11, 0.9));
+        assert_eq!(log.len(), 3);
+        assert_eq!(log.first(), Some(&(3, 0.5)));
+        assert_eq!(log.last(), Some(&(11, 0.9)));
+        assert_eq!(log[1], (7, 0.75));
+        assert_eq!(log[2], (11, 0.9));
+        assert_eq!(
+            log.iter().copied().collect::<Vec<_>>(),
+            vec![(3, 0.5), (7, 0.75), (11, 0.9)]
+        );
+        assert_eq!(
+            log.iter().rev().copied().collect::<Vec<_>>(),
+            vec![(11, 0.9), (7, 0.75), (3, 0.5)]
+        );
+        assert_eq!(log.partition_point(|e| e.0 <= 7), 2);
+        assert_eq!(log.partition_point(|e| e.0 < 7), 1);
+        assert_eq!(log.partition_point(|e| e.0 <= 100), 3);
+
+        log.truncate(1);
+        assert_eq!(log.len(), 1);
+        assert_eq!(log.last(), Some(&(3, 0.5)));
+        log.clear();
+        assert!(log.is_empty());
+
+        // Tier1::new reserves >= 64 slots; zero-temp-vec reroot preserves subtree exactly.
+        let s = StepState::begin(&MinionsState::with_bid(0), 77);
+        let mut t = Tier1::new(s, T1Params::default());
+        assert!(t.nodes.capacity() >= 64);
+        t.run(&HashLatticeEval, 60).unwrap();
+        let best = t.best_child().expect("best child");
+        let expected_n = t.nodes[best as usize].n;
+        let expected_w = t.nodes[best as usize].w;
+        let expected_kids = t.nodes[best as usize].children.len();
+        let expected_log: Vec<(u32, f32)> = t.nodes[best as usize].log.iter().copied().collect();
+        t.reroot(best);
+        assert_eq!(t.nodes[0].parent, NONE);
+        assert_eq!(t.nodes[0].n, expected_n);
+        assert_eq!(t.nodes[0].w.to_bits(), expected_w.to_bits());
+        assert_eq!(t.nodes[0].children.len(), expected_kids);
+        assert_eq!(
+            t.nodes[0].log.iter().copied().collect::<Vec<_>>(),
+            expected_log
+        );
+        for (i, nd) in t.nodes.iter().enumerate() {
+            for (ci, &c) in nd.children.iter().enumerate() {
+                assert_eq!(t.nodes[c as usize].parent, i as u32);
+                assert_eq!(t.nodes[c as usize].child_idx, ci as u32);
+            }
+        }
     }
 }
