@@ -31,7 +31,7 @@ use std::env;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::hash::{Hash, Hasher};
 use std::iter::once;
-use std::mem::{size_of, take, ManuallyDrop, MaybeUninit};
+use std::mem::{replace, size_of, take, ManuallyDrop, MaybeUninit};
 use std::ops::{Deref, DerefMut};
 use std::ptr::{addr_of_mut, drop_in_place, eq as ptr_eq};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,15 +48,16 @@ use crate::assign::{self, hall_violated, Attacker, Target};
 use crate::bitboard::{self, bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::clock::Tick;
 use crate::game::{
-    byte_mask, encode_cell, Minions, MinionsMove, MinionsState, ADJ_WINDOW, ATTACKED, EXHAUSTED,
-    MAX_CYCLE, MAX_TURNS, MOVED, PHASE_ATTACK, PHASE_SPAWN,
+    attack_ring, byte_mask, encode_cell, Minions, MinionsMove, MinionsState, ADJ_WINDOW, ATTACKED,
+    EXHAUSTED, MAX_CYCLE, MAX_TURNS, MOVED, PHASE_ATTACK, PHASE_SPAWN, REACH_BALL,
 };
 use crate::lattice::{flip_applies, flip_arm};
 use crate::legal::{
-    check_exile as legal_check_exile, construct_only_exile, ctx_of, ctx_record,
-    dis_on as legal_dis_on, disprove_spec_exile, eager as legal_eager, fate_try, inc_on,
-    inc_verify, inc_verify_on, move_fast_raw, move_try, move_try_edits_exile, move_try_exile,
-    move_try_into_exile, on as legal_on, plan_pos, Edits, MoveDisproveCtx,
+    check_exile as legal_check_exile, check_exile_with_end, construct_only_exile, ctx_of,
+    ctx_record, dis_on as legal_dis_on, disprove_spec_exile, eager as legal_eager, fate_try,
+    inc_on, inc_verify, inc_verify_on, move_fast_raw, move_try, move_try_edits_exile,
+    move_try_exile, move_try_into_exile, on as legal_on, plan_pos, Edits, FateTryCtx,
+    MoveDisproveCtx, NodeMoveCellCtx, NodeMoveDisproveCtx, Reason,
 };
 use crate::steps::cand_log::{
     Local as CandLogLocal, BUILT as CL_BUILT, CHEAP as CL_CHEAP, EXACT_NO as CL_EXACT_NO,
@@ -64,7 +65,7 @@ use crate::steps::cand_log::{
     NOGOOD as CL_NOGOOD, OWN as CL_OWN, PENDING as CL_PENDING, POOL as CL_POOL,
     RELAXED as CL_RELAXED,
 };
-use crate::map::{cell_name, dist, N, NO_CELL, NUM_CELLS};
+use crate::map::{cell_name, dist, NO_CELL, NUM_CELLS};
 use crate::tally::{
     add as tally_add, COMBAT as TALLY_COMBAT, INC as TALLY_INC, LAZY as TALLY_LAZY,
     NC as TALLY_NC, NODECTX as TALLY_NODECTX,
@@ -199,7 +200,6 @@ impl OptList {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -233,6 +233,75 @@ impl Deref for OptList {
 impl Debug for OptList {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_list().entries(self.as_slice().iter()).finish()
+    }
+}
+
+/// Per-node amortized legality context shared across all undecided variables at a
+/// `Stage::Fates` or `Stage::Moves` node during `prepare_inner` / `prep_compute_inner`:
+/// - `Stage::Moves`: shares [`NodeMoveDisproveCtx`] (`Root`, `Query`, `targets`, `stays`,
+///   `committed_base`, and lazily-computed parent `cert_base`) across all undecided friends.
+/// - `Stage::Fates`: shares [`FateTryCtx`] (precomputed `empty`, `can_atk_here`, `any_threat_bb`,
+///   and per-mover `raw_reach`) across all undecided enemies.
+/// - Also caches `ctx_of(&base, &witness)` once per node when `StepState::ictx` is absent on `&self`.
+#[derive(Default)]
+pub(crate) struct NodeOptCtx {
+    move_dctx: Option<NodeMoveDisproveCtx>,
+    fate_ctx: Option<FateTryCtx>,
+    ictx_loaded: bool,
+    ictx: Option<MinionsState>,
+}
+
+enum MoveDisprover<'a> {
+    LazyNode(&'a mut Option<NodeMoveDisproveCtx>),
+    ActiveNode(NodeMoveCellCtx<'a>),
+    LazyLocal,
+    ActiveLocal(MoveDisproveCtx),
+}
+
+impl<'a> MoveDisprover<'a> {
+    #[inline]
+    fn new(slot: Option<&'a mut Option<NodeMoveDisproveCtx>>) -> Self {
+        match slot {
+            Some(s) => Self::LazyNode(s),
+            None => Self::LazyLocal,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn disprove_move(
+        &mut self,
+        base: &MinionsState,
+        spec: &TurnSpec,
+        enemies: &[u8],
+        decided_before: &[u8],
+        c: u8,
+        allow_exile: bool,
+        k: u8,
+        has_more_cands: bool,
+    ) -> Option<Reason> {
+        match self {
+            Self::ActiveNode(ctx) => ctx.disprove_move(k, has_more_cands),
+            Self::ActiveLocal(ctx) => ctx.disprove_move(k, has_more_cands),
+            Self::LazyNode(_) => {
+                let Self::LazyNode(slot) = replace(self, Self::LazyLocal) else {
+                    unreachable!()
+                };
+                let node = slot.get_or_insert_with(|| {
+                    NodeMoveDisproveCtx::new(base, spec, enemies, decided_before, allow_exile)
+                });
+                let mut cell = node.for_cell(c);
+                let r = cell.disprove_move(k, has_more_cands);
+                *self = Self::ActiveNode(cell);
+                r
+            }
+            Self::LazyLocal => {
+                let mut ctx =
+                    MoveDisproveCtx::new(base, spec, enemies, decided_before, c, allow_exile);
+                let r = ctx.disprove_move(k, has_more_cands);
+                *self = Self::ActiveLocal(ctx);
+                r
+            }
+        }
     }
 }
 
@@ -289,7 +358,6 @@ thread_local! {
 }
 
 #[inline]
-#[allow(dead_code)]
 fn alloc_step_uninit() -> Box<MaybeUninit<StepState>> {
     STEP_POOL
         .try_with(|p| p.borrow_mut().pop())
@@ -302,7 +370,6 @@ fn alloc_step_uninit() -> Box<MaybeUninit<StepState>> {
 /// Drops owning fields (`base`/`post`/`opts`/`ictx`) in place on recycle and returns excess slots
 /// to the global allocator so `compact_cold` still releases bulk RAM.
 #[repr(transparent)]
-#[allow(dead_code)]
 pub(crate) struct PooledState(ManuallyDrop<Box<StepState>>);
 
 const _: () = {
@@ -310,7 +377,6 @@ const _: () = {
     let _ = assert_send_sync::<PooledState>;
 };
 
-#[allow(dead_code)]
 impl PooledState {
     #[inline]
     pub(crate) fn new(st: StepState) -> Self {
@@ -318,11 +384,6 @@ impl PooledState {
         b.write(st);
         // SAFETY: `b` was just initialized by `write`.
         PooledState(ManuallyDrop::new(unsafe { b.assume_init() }))
-    }
-
-    #[inline]
-    pub(crate) fn from_box(b: Box<StepState>) -> Self {
-        PooledState(ManuallyDrop::new(b))
     }
 
     #[inline]
@@ -547,43 +608,6 @@ impl View {
     }
 }
 
-/// Precomputed hex balls `REACH_BALL[c][r]`: every cell within hex distance `r` of `c` (`r <= 6`).
-const REACH_BALL: [[Bb; 7]; NUM_CELLS] = {
-    let mut t = [[0u128; 7]; NUM_CELLS];
-    let n = N as i32;
-    let mut c = 0;
-    while c < NUM_CELLS {
-        let cx = (c as i32) % n;
-        let cy = (c as i32) / n;
-        let mut x = 0;
-        while x < NUM_CELLS {
-            let dx = (x as i32) % n - cx;
-            let dy = (x as i32) / n - cy;
-            let s = dx + dy;
-            let ax = if dx < 0 { -dx } else { dx };
-            let ay = if dy < 0 { -dy } else { dy };
-            let asum = if s < 0 { -s } else { s };
-            let mut d = ax;
-            if ay > d {
-                d = ay;
-            }
-            if asum > d {
-                d = asum;
-            }
-            if d <= 6 {
-                let mut r = d as usize;
-                while r <= 6 {
-                    t[c][r] |= 1u128 << x;
-                    r += 1;
-                }
-            }
-            x += 1;
-        }
-        c += 1;
-    }
-    t
-};
-
 /// Whether the friendly unit on `c` could attack some enemy in `enemies` this
 /// turn, optimistically: from any hex within its speed ignoring blockers
 /// (from `c` only if lumbering or unable to move).
@@ -673,7 +697,8 @@ impl StepState {
         root_turn: u16,
     ) -> Self {
         let terminal = Minions::outcome(&base).is_terminal();
-        Self {
+        let has_enemies = !terminal && side_bb(&base, 1) != 0;
+        let mut s = Self {
             base: Arc::new(TurnBase::new(base, done, base_key)),
             flipped,
             allow_exile: true,
@@ -695,12 +720,16 @@ impl StepState {
             opts: None,
             witness: TurnSpec::empty(),
             ictx: None,
+        };
+        if !terminal && !has_enemies {
+            // Synthetic board with 0 enemies: `settle()` advances past `Stage::Fates`.
+            s.ensure_turn_lists();
         }
+        s
     }
 
     /// Whether this turn-start state still has deferred `enemies`/`friends` lists.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn is_lazy_turn(&self) -> bool {
         !self.lists_ready
     }
@@ -780,7 +809,19 @@ impl StepState {
     /// Advance past empty stages and auto-apply single-option steps. May move
     /// on to the next turn (a new `StepState` in place), or to `Terminal`.
     pub(crate) fn settle(&mut self) {
+        self.settle_inner(false);
+    }
+
+    /// Like [`Self::settle`], creating next-turn sinks lazily via [`Self::begin_canonical_lazy`].
+    pub(crate) fn settle_lazy(&mut self) {
+        self.settle_inner(true);
+    }
+
+    fn settle_inner(&mut self, lazy_next: bool) {
         loop {
+            if !self.lists_ready {
+                return;
+            }
             match self.stage {
                 Stage::Terminal => return,
                 Stage::Fates if self.idx >= self.enemies.len() => {
@@ -788,7 +829,7 @@ impl StepState {
                     self.idx = 0;
                 }
                 Stage::Moves if self.idx >= self.friends.len() => {
-                    if !self.finish_moves() {
+                    if !self.finish_moves(lazy_next) {
                         // Only reachable if the caller applied an unchecked
                         // step; `children` never offers one.
                         debug_assert!(false, "settled into an unrealizable declaration");
@@ -799,7 +840,7 @@ impl StepState {
                 Stage::Spawns if self.idx >= self.spawn_cells.len() => {
                     let post = self.post.take().expect("spawn phase state");
                     let next = Minions::apply(&*post, &MinionsMove::EndPhase);
-                    self.next_turn(next);
+                    self.next_turn(next, lazy_next);
                 }
                 _ => return,
             }
@@ -807,19 +848,25 @@ impl StepState {
     }
 
     /// Start the next turn from `next` (in this turn's canonical frame).
-    fn next_turn(&mut self, next: MinionsState) {
-        let flipped = (next.side == 1) ^ self.flipped;
+    fn next_turn(&mut self, next: MinionsState, lazy: bool) {
+        let side_flipped = next.side == 1;
+        let flipped = side_flipped ^ self.flipped;
         let allow_exile = self.allow_exile;
-        let base = if next.side == 1 { next.rotated() } else { next };
+        let base = if side_flipped { next.rotated() } else { next };
         let done = self.spec;
         let root_turn = self.root_turn;
-        *self = StepState::begin_canonical(base, flipped, None, self.salt, done, root_turn);
+        let use_lazy = lazy && side_flipped;
+        *self = if use_lazy {
+            StepState::begin_canonical_lazy(base, flipped, None, self.salt, done, root_turn)
+        } else {
+            StepState::begin_canonical(base, flipped, None, self.salt, done, root_turn)
+        };
         self.allow_exile = allow_exile;
     }
 
     /// Realize the fates and moves. On success moves to `Spawns` (or on to the
     /// next turn / `Terminal`); on failure returns false and leaves `self` as is.
-    fn finish_moves(&mut self) -> bool {
+    fn finish_moves(&mut self, lazy_next: bool) -> bool {
         let mut post_opt = None;
         if self.base.winner == 0 && !self.base.spawn_locked {
             let (combat_mask, ccd, staying_enemies, has_necro_kill) =
@@ -910,7 +957,7 @@ impl StepState {
         };
         if post.winner != 0 || post.phase != PHASE_SPAWN {
             // Game over, or turn 0 (no spawn phase): `post` is already the next turn.
-            self.next_turn(post);
+            self.next_turn(post, lazy_next);
             return true;
         }
         let mut sc: CellList = cells(post.spawn_bb(0)).collect();
@@ -1149,6 +1196,7 @@ impl StepState {
             oracle,
             same,
             cell_independent_spawns,
+            None,
         );
         (o.to_vec(), w)
     }
@@ -1160,6 +1208,7 @@ impl StepState {
         oracle: Option<Oracle>,
         mut same: Option<&mut SparseOut>,
         cell_independent_spawns: bool,
+        node_ctx: Option<&mut NodeOptCtx>,
     ) -> (OptList, Vec<TurnSpec>) {
         if let Some(m) = same.as_deref_mut() {
             m.same = 0;
@@ -1186,11 +1235,11 @@ impl StepState {
             Stage::Terminal => (OptList::new(), Vec::new()),
             Stage::Fates => {
                 let e = cur_cell.unwrap_or_else(|| self.enemies[self.idx]);
-                self.fate_options_at(e, allow_exile, wit, oracle, same)
+                self.fate_options_at(e, allow_exile, wit, oracle, same, node_ctx)
             }
             Stage::Moves => {
                 let c = cur_cell.unwrap_or_else(|| self.friends[self.idx]);
-                self.move_options_sparse_at(c, allow_exile, wit, oracle, same)
+                self.move_options_sparse_at(c, allow_exile, wit, oracle, same, node_ctx)
             }
             Stage::Spawns => {
                 let o = if cell_independent_spawns {
@@ -1251,13 +1300,14 @@ impl StepState {
     }
 
     /// (2026-11-15) A working copy for [`Self::options_of`] (one per prepare instead of one per variable).
+    #[cfg(test)]
     pub(crate) fn scratch(&self) -> StepState {
         self.bare_clone()
     }
 
     /// `self.with_next(h).compute_options_sparse(oracle, same)` directly on `&self` without cloning
     /// or swapping `enemies`/`friends`/`spawn_cells`, returning stack-allocated [`OptList`].
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn options_of_in_place(
         &self,
         h: u8,
@@ -1275,6 +1325,19 @@ impl StepState {
         allow_exile: bool,
         oracle: Option<Oracle>,
         same: Option<&mut SparseOut>,
+    ) -> (OptList, Vec<TurnSpec>) {
+        self.options_of_in_place_ctx(h, allow_exile, oracle, same, None)
+    }
+
+    /// Like [`Self::options_of_in_place_exile`], sharing a per-node [`NodeOptCtx`] across all
+    /// undecided variables at the node (`NodeMoveDisproveCtx` / `FateTryCtx` / cached `ictx`).
+    pub(crate) fn options_of_in_place_ctx(
+        &self,
+        h: u8,
+        allow_exile: bool,
+        oracle: Option<Oracle>,
+        same: Option<&mut SparseOut>,
+        node_ctx: Option<&mut NodeOptCtx>,
     ) -> (OptList, Vec<TurnSpec>) {
         let cur = match self.stage {
             Stage::Fates => Some(if self.enemies[self.idx..].contains(&h) {
@@ -1294,11 +1357,12 @@ impl StepState {
             }),
             Stage::Terminal => None,
         };
-        self.compute_options_sparse_at(cur, allow_exile, oracle, same, false)
+        self.compute_options_sparse_at(cur, allow_exile, oracle, same, false, node_ctx)
     }
 
     /// `self.with_next(h).compute_options_with(oracle)` in place without swapping lists;
     /// populates `self.ictx` lazily once per prepare when missing.
+    #[cfg(test)]
     pub(crate) fn options_of(
         &mut self,
         h: u8,
@@ -1311,6 +1375,7 @@ impl StepState {
         (o.to_vec(), w)
     }
 
+    #[cfg(test)]
     #[inline]
     fn ensure_ictx_cached(&mut self) {
         if self.ictx.is_none()
@@ -1329,7 +1394,6 @@ impl StepState {
     /// Called by prepare paths right before `options_of` / `options_of_in_place` so non-same
     /// children that are never prepared avoid eager `fate_try`/`move_try` and `Arc<MinionsState>`
     /// allocation.
-    #[allow(dead_code)]
     pub(crate) fn derive_ictx_from_parent(&mut self, parent: Option<(&StepState, Option<u8>, u8)>) {
         if self.ictx.is_some()
             || !nodectx_on()
@@ -1409,13 +1473,8 @@ impl StepState {
         c
     }
 
-    /// (2026-11-16) [`Self::lattice_child_at`] built directly in a box (for lattice nodes, which keep their states boxed).
-    pub(crate) fn lattice_child_at_box(&self, h: Option<u8>, v: u8, w: &TurnSpec) -> Box<StepState> {
-        self.lattice_child_at_box_same(h, v, w, None)
-    }
-
-    /// Like [`Self::lattice_child_at_box`], accepting an optional precomputed `same_wit` flag
-    /// to skip the 300-byte `*w == self.witness` comparison.
+    /// Like [`Self::lattice_child_at_pooled_same`] in a plain `Box<StepState>` (for parity tests).
+    #[cfg(test)]
     pub(crate) fn lattice_child_at_box_same(
         &self,
         h: Option<u8>,
@@ -1433,19 +1492,8 @@ impl StepState {
         c
     }
 
-    /// [`Self::lattice_child_at_box`] backed by the thread-local [`PooledState`] slab pool.
-    #[allow(dead_code)]
-    pub(crate) fn lattice_child_at_pooled(
-        &self,
-        h: Option<u8>,
-        v: u8,
-        w: &TurnSpec,
-    ) -> PooledState {
-        self.lattice_child_at_pooled_same(h, v, w, None)
-    }
-
-    /// Like [`Self::lattice_child_at_pooled`], accepting an optional precomputed `same_wit` flag.
-    #[allow(dead_code)]
+    /// [`Self::lattice_child_at`] built directly in a thread-local [`PooledState`] slab slot,
+    /// accepting an optional precomputed `same_wit` flag to skip the 300-byte witness comparison.
     pub(crate) fn lattice_child_at_pooled_same(
         &self,
         h: Option<u8>,
@@ -1459,7 +1507,7 @@ impl StepState {
             None
         };
         let mut c = self.child_raw_pooled(w);
-        c.finish_child(h, v);
+        c.finish_child_inner(h, v, true);
         self.keep_ictx(&mut c, ictx, w);
         c
     }
@@ -1525,6 +1573,17 @@ impl StepState {
         self.witness = w;
     }
 
+    /// Like [`Self::set_witness`], also populating `self.ictx` from an already-computed
+    /// pre-`EndPhase` end state (e.g. from [`check_exile_with_end`]) without re-running `decide`.
+    pub(crate) fn set_witness_with_ictx(&mut self, w: TurnSpec, end: Option<MinionsState>) {
+        self.witness = w;
+        self.ictx = if nodectx_on() && inc_on() {
+            end.map(Arc::new)
+        } else {
+            None
+        };
+    }
+
     /// (2026-11-09 lattice state eviction) A digest of everything but the cached options: equal digests mean a
     /// rebuilt state is the evicted one.
     pub(crate) fn digest(&self) -> u64 {
@@ -1564,10 +1623,9 @@ impl StepState {
         if !is_pending(&self.witness) || defer_level() > 0 {
             return true;
         }
-        match self.resolve_witness() {
-            Some(w) => {
-                self.witness = w;
-                self.ictx = None;
+        match self.resolve_witness_with_end() {
+            Some((w, end_opt)) => {
+                self.set_witness_with_ictx(w, end_opt);
                 true
             }
             None => false,
@@ -1616,6 +1674,10 @@ impl StepState {
     /// The exact search for this node's decisions so far (the query its
     /// parent deferred under [`LAZY_WITNESS`]).
     fn resolve_witness(&self) -> Option<TurnSpec> {
+        self.resolve_witness_with_end().map(|(w, _)| w)
+    }
+
+    fn resolve_witness_with_end(&self) -> Option<(TurnSpec, Option<MinionsState>)> {
         let n_fated = if self.stage == Stage::Fates {
             self.idx
         } else {
@@ -1633,17 +1695,17 @@ impl StepState {
             } else {
                 &[]
             };
-            match legal_check_exile(
+            match check_exile_with_end(
                 &self.base,
                 &self.spec,
                 &self.enemies[..n_fated],
                 moved,
                 self.allow_exile,
             ) {
-                Some(Ok((w, path))) => {
+                Some(Ok((w, path, end_opt))) => {
                     exact_cache_put(&self.base, &w, &path);
                     tally_add(TALLY_LAZY + 1, 1);
-                    return Some(w);
+                    return Some((w, end_opt));
                 }
                 Some(Err(_)) => {
                     tally_add(TALLY_LAZY + 2, 1);
@@ -1665,7 +1727,7 @@ impl StepState {
         match r {
             Exact::Found(w, _) => {
                 tally_add(TALLY_LAZY + 1, 1);
-                Some(w)
+                Some((w, None))
             }
             Exact::Unknown => {
                 if !legal_on() {
@@ -1674,7 +1736,7 @@ impl StepState {
                     } else {
                         &[]
                     };
-                    if let Some(Ok((w, path))) = legal_check_exile(
+                    if let Some(Ok((w, path, end_opt))) = check_exile_with_end(
                         &self.base,
                         &self.spec,
                         &self.enemies[..n_fated],
@@ -1683,7 +1745,7 @@ impl StepState {
                     ) {
                         exact_cache_put(&self.base, &w, &path);
                         tally_add(TALLY_LAZY + 1, 1);
-                        return Some(w);
+                        return Some((w, end_opt));
                     }
                 }
                 UNDECIDED.with(|u| u.set(true));
@@ -1793,6 +1855,7 @@ impl StepState {
 
     /// (2026-11-16) [`Self::child_with_at`] constructed directly in heap memory (avoids an
     /// intermediate ~1 KB stack copy + 300-byte witness copy on `board10`).
+    #[cfg(test)]
     fn child_box(&self, h: Option<u8>, v: u8, witness: &TurnSpec) -> Box<StepState> {
         let mut c = self.child_raw_box(witness);
         c.finish_child(h, v);
@@ -1851,6 +1914,7 @@ impl StepState {
     }
 
     /// Construct [`Self::child_raw`] directly in a freshly allocated `Box<StepState>`.
+    #[cfg(test)]
     #[inline]
     fn child_raw_box(&self, witness: &TurnSpec) -> Box<StepState> {
         let mut boxed = Box::<StepState>::new_uninit();
@@ -1863,7 +1927,6 @@ impl StepState {
 
     /// Construct [`Self::child_raw`] directly in a thread-local [`PooledState`] slot.
     #[inline]
-    #[allow(dead_code)]
     fn child_raw_pooled(&self, witness: &TurnSpec) -> PooledState {
         let mut boxed = alloc_step_uninit();
         // SAFETY: `write_child_raw` initializes every field before `assume_init`.
@@ -1899,6 +1962,10 @@ impl StepState {
 
     /// The child's decision `v` (with `h` swapped into the current slot first) and settling.
     fn finish_child(&mut self, h: Option<u8>, v: u8) {
+        self.finish_child_inner(h, v, false);
+    }
+
+    fn finish_child_inner(&mut self, h: Option<u8>, v: u8, lazy_next: bool) {
         if let Some(h) = h {
             let i = self.idx;
             let list = match self.stage {
@@ -1914,7 +1981,7 @@ impl StepState {
             }
         }
         self.apply_step(v);
-        self.settle();
+        self.settle_inner(lazy_next);
     }
 
     /// Record decision `v` for the current variable (no witness bookkeeping).
@@ -2041,6 +2108,7 @@ impl StepState {
             wit,
             oracle,
             None,
+            None,
         );
         (o.to_vec(), w)
     }
@@ -2052,6 +2120,7 @@ impl StepState {
         wit: &TurnSpec,
         oracle: Option<Oracle>,
         same: Option<&mut SparseOut>,
+        mut node_ctx: Option<&mut NodeOptCtx>,
     ) -> (OptList, Vec<TurnSpec>) {
         let mut lg = CandLogLocal::begin();
         let (_, t) = self.base.piece_at(e).expect("enemy");
@@ -2068,8 +2137,28 @@ impl StepState {
             ws.push(*wit);
         }
         // (2026-11-12) the witness's cached end position: options answered by appending actions (`STEPS_INC=1`)
-        let ictx = self.ictx_for(wit);
-        if inc_on() && ictx.is_none() {
+        let same_wit_ptr = ptr_eq(wit, &self.witness);
+        let ictx_fallback: Option<Cow<'_, MinionsState>> = if !inc_on() || is_pending(wit) {
+            None
+        } else if nodectx_on() && same_wit_ptr && self.ictx.is_some() {
+            tally_add(TALLY_NODECTX + 3, 1);
+            self.ictx.as_deref().map(Cow::Borrowed)
+        } else if same_wit_ptr {
+            if let Some(nc) = node_ctx.as_deref_mut() {
+                if !nc.ictx_loaded {
+                    nc.ictx_loaded = true;
+                    nc.ictx = ctx_of(&self.base, wit);
+                }
+                None
+            } else {
+                ctx_of(&self.base, wit).map(Cow::Owned)
+            }
+        } else {
+            ctx_of(&self.base, wit).map(Cow::Owned)
+        };
+        let has_ictx = ictx_fallback.is_some()
+            || (same_wit_ptr && node_ctx.as_deref().is_some_and(|nc| nc.ictx.is_some()));
+        if inc_on() && !has_ictx {
             tally_add(TALLY_INC + 7, 1);
         }
         lg.mark();
@@ -2106,8 +2195,30 @@ impl StepState {
                 }
                 Known::Nothing => {}
             }
-            if let Some(end) = &ictx {
-                if let Some((w2, e2)) = fate_try(wit, end, e, v) {
+            if has_ictx {
+                let tried = if let Some(end) = ictx_fallback.as_deref() {
+                    if same_wit_ptr {
+                        if let Some(nc) = node_ctx.as_deref_mut() {
+                            let fctx =
+                                nc.fate_ctx.get_or_insert_with(|| FateTryCtx::new(wit, end));
+                            fctx.fate_try(wit, end, e, v)
+                        } else {
+                            fate_try(wit, end, e, v)
+                        }
+                    } else {
+                        fate_try(wit, end, e, v)
+                    }
+                } else if let Some(nc) = node_ctx.as_deref_mut() {
+                    if let Some(end) = nc.ictx.as_ref() {
+                        let fctx = nc.fate_ctx.get_or_insert_with(|| FateTryCtx::new(wit, end));
+                        fctx.fate_try(wit, end, e, v)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((w2, e2)) = tried {
                     if !nodectx_on() {
                         ctx_record(&self.base, &w2, e2);
                     }
@@ -2541,6 +2652,7 @@ impl StepState {
     /// requires `open_combat == 0`, `committed_dests & undecided_bb == 0`, and a resolved witness.
     /// Returns `None` only on the rare case where a candidate lands on an uncommitted friend `w`
     /// that needs a >=3-unit displacement chain (caller falls back to `options_of`).
+    #[cfg(test)]
     pub(crate) fn noncombat_move_options(
         &self,
         c: u8,
@@ -2737,6 +2849,7 @@ impl StepState {
             wit,
             oracle,
             None,
+            None,
         );
         (o.to_vec(), w)
     }
@@ -2748,6 +2861,7 @@ impl StepState {
         wit: &TurnSpec,
         oracle: Option<Oracle>,
         same: Option<&mut SparseOut>,
+        node_ctx: Option<&mut NodeOptCtx>,
     ) -> (OptList, Vec<TurnSpec>) {
         let mut lg = CandLogLocal::begin();
         let (_, u) = self.base.piece_at(c).expect("friend");
@@ -2834,7 +2948,27 @@ impl StepState {
             NO_MOVE => 0,
             k => k,
         };
-        let ictx = self.ictx_for(wit);
+        let same_wit_ptr = ptr_eq(wit, &self.witness);
+        let (ictx, mut move_dctx): (Option<Cow<'_, MinionsState>>, MoveDisprover<'_>) =
+            if let Some(nc) = node_ctx {
+                let end = if !inc_on() || is_pending(wit) {
+                    None
+                } else if nodectx_on() && same_wit_ptr && self.ictx.is_some() {
+                    tally_add(TALLY_NODECTX + 3, 1);
+                    self.ictx.as_deref().map(Cow::Borrowed)
+                } else if same_wit_ptr {
+                    if !nc.ictx_loaded {
+                        nc.ictx_loaded = true;
+                        nc.ictx = ctx_of(&self.base, wit);
+                    }
+                    nc.ictx.as_ref().map(Cow::Borrowed)
+                } else {
+                    ctx_of(&self.base, wit).map(Cow::Owned)
+                };
+                (end, MoveDisprover::new(Some(&mut nc.move_dctx)))
+            } else {
+                (self.ictx_for(wit), MoveDisprover::new(None))
+            };
         if inc_on() && ictx.is_none() {
             tally_add(TALLY_INC + 8, 1);
         }
@@ -2847,7 +2981,6 @@ impl StepState {
         // - `wit_other_dests`: bitboard of every other friendly unit's destination in `wit`
         //   (if `d` collides with it and no enemy necromancer is fated to die, `cand` cannot realize).
         let mut move_rctx: Option<Option<MoveRelaxedCtx>> = None;
-        let mut move_dctx: Option<MoveDisproveCtx> = None;
         let mut wit_other_dests: Option<Bb> = None;
         let mut own_necro_opt: Option<u8> = None;
         // (2026-11-15) the candidate offsets as a mask from the reachable hexes (and the witness's own choice, which
@@ -2929,17 +3062,16 @@ impl StepState {
                         ws.push(pending(spec));
                         lg.add(k, CL_PENDING);
                     } else if move_dctx
-                        .get_or_insert_with(|| {
-                            MoveDisproveCtx::new(
-                                &self.base,
-                                &self.spec,
-                                &self.enemies,
-                                &self.friends[..self.idx],
-                                c,
-                                allow_exile,
-                            )
-                        })
-                        .disprove_move(MOVE_EXILE, km != 0)
+                        .disprove_move(
+                            &self.base,
+                            &self.spec,
+                            &self.enemies,
+                            &self.friends[..self.idx],
+                            c,
+                            allow_exile,
+                            MOVE_EXILE,
+                            km != 0,
+                        )
                         .is_some()
                     {
                         lg.add(k, CL_RELAXED);
@@ -3166,17 +3298,16 @@ impl StepState {
                     };
                 if !skip_disprove
                     && move_dctx
-                        .get_or_insert_with(|| {
-                            MoveDisproveCtx::new(
-                                &self.base,
-                                &self.spec,
-                                &self.enemies,
-                                &self.friends[..self.idx],
-                                c,
-                                allow_exile,
-                            )
-                        })
-                        .disprove_move(k, km != 0)
+                        .disprove_move(
+                            &self.base,
+                            &self.spec,
+                            &self.enemies,
+                            &self.friends[..self.idx],
+                            c,
+                            allow_exile,
+                            k,
+                            km != 0,
+                        )
                         .is_some()
                 {
                     lg.add(k, CL_RELAXED);
@@ -3589,11 +3720,12 @@ impl StepState {
     pub(crate) fn skip_remaining_spawns(&mut self) {
         debug_assert_eq!(self.stage, Stage::Spawns);
         self.idx = self.spawn_cells.len();
-        self.settle();
+        self.settle_lazy();
     }
 
     /// Cell-independent spawn options: `0` (empty) plus every buyable unit that is reinforced or affordable.
     /// Callers expanding per-cell kids (e.g. `lattice.rs`) filter nonzero choices by terrain (`!water || flying`).
+    #[cfg(test)]
     pub(crate) fn spawn_options_all(&self) -> Vec<u8> {
         self.spawn_options_all_opt().to_vec()
     }
@@ -3647,16 +3779,7 @@ impl StepState {
         out
     }
 
-    /// (Item 3b, canonical spawns) The units a spawn could place now: the nonzero [`Self::spawn_options_all`]
-    /// (cell-independent; per-cell water filtering happens when expanding each cell).
-    #[allow(dead_code)]
-    pub(crate) fn canon_spawn_units(&self) -> Vec<u8> {
-        let mut o = self.spawn_options_all();
-        o.retain(|&u| u != 0);
-        o
-    }
-
-    fn finish_canon_spawn(&self, c: &mut StepState, cell: Option<u8>, unit: u8) {
+    fn finish_canon_spawn(&self, c: &mut StepState, cell: Option<u8>, unit: u8, lazy_next: bool) {
         let mut skip: CellList = c.spawn_cells[c.idx..]
             .iter()
             .copied()
@@ -3669,27 +3792,12 @@ impl StepState {
         if let Some(h) = cell {
             c.decide_spawn(h, unit);
         }
-        c.settle();
+        c.settle_inner(lazy_next);
     }
 
     /// (Item 3b) The canonical spawn step from this spawn-stage state, certified by `w`: `Some(cell)` decides every
     /// undecided spawn cell below `cell` empty (ascending), then buys `unit` at `cell`; None (stop) decides every
-    /// undecided spawn cell empty, completing the turn. Settled, in a box (for lattice nodes).
-    pub(crate) fn canon_spawn_child_box(
-        &self,
-        cell: Option<u8>,
-        unit: u8,
-        w: &TurnSpec,
-    ) -> Box<StepState> {
-        debug_assert_eq!(self.stage, Stage::Spawns);
-        debug_assert!(cell.map_or(true, |h| self.undecided().contains(&h) && unit != 0));
-        let mut c = self.child_raw_box(w);
-        self.finish_canon_spawn(&mut c, cell, unit);
-        c
-    }
-
-    /// [`Self::canon_spawn_child_box`] backed by the thread-local [`PooledState`] slab pool.
-    #[allow(dead_code)]
+    /// undecided spawn cell empty, completing the turn. Backed by the thread-local [`PooledState`] slab pool.
     pub(crate) fn canon_spawn_child_pooled(
         &self,
         cell: Option<u8>,
@@ -3699,7 +3807,7 @@ impl StepState {
         debug_assert_eq!(self.stage, Stage::Spawns);
         debug_assert!(cell.map_or(true, |h| self.undecided().contains(&h) && unit != 0));
         let mut c = self.child_raw_pooled(w);
-        self.finish_canon_spawn(&mut c, cell, unit);
+        self.finish_canon_spawn(&mut c, cell, unit, true);
         c
     }
 
@@ -3824,7 +3932,10 @@ impl StepState {
     /// After [`Self::raw_step`] returned `Leaf` (with `realize`): the next
     /// turn's start (or the terminal position) the complete turn leads to.
     pub fn raw_finish(mut self) -> StepState {
-        if self.stage == Stage::Moves && self.idx >= self.friends.len() && !self.finish_moves() {
+        if self.stage == Stage::Moves
+            && self.idx >= self.friends.len()
+            && !self.finish_moves(false)
+        {
             self.stage = Stage::Terminal;
             return self;
         }
@@ -4067,6 +4178,20 @@ impl StepState {
                     // (all moves decided: the declaration's projected board,
                     // raw_step_assumed)
                     v.next = self.friends.get(self.idx).map_or(0, |&f| bit(f));
+                } else if !self.lists_ready {
+                    // Lazy turn-start sink (`Stage::Fates`, `idx == 0`): `enemies[0]` is always the
+                    // enemy necromancer when present (same as `populate_turn_lists`), avoiding RNG/shuffle.
+                    if let Some(e) = cells(side_bb(&self.base, 1)).find(|&e| {
+                        self.base
+                            .piece_at(e)
+                            .is_some_and(|(_, u)| self.base.stats(u).necromancer)
+                    }) {
+                        v.next = bit(e);
+                    } else {
+                        let mut tmp = self.bare_clone();
+                        tmp.ensure_turn_lists();
+                        return tmp.view();
+                    }
                 } else {
                     v.next = self.enemies.get(self.idx).map_or(0, |&e| bit(e));
                 }
@@ -8907,17 +9032,6 @@ fn realize_sequential(
         l.push(MinionsMove::EndPhase);
     }
     Some(s)
-}
-
-/// Attack ring around `e` at `range`, using precomputed `REACH_BALL` when in bounds.
-#[inline]
-fn attack_ring(e: u8, range: u8) -> Bb {
-    let r = range as usize;
-    if r < REACH_BALL[0].len() {
-        REACH_BALL[e as usize][r] & !bit(e)
-    } else {
-        reachable(bit(e), range, FULL) & !bit(e)
-    }
 }
 
 /// Friendly units that can still attack, with the hexes each could end on:

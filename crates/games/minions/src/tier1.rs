@@ -38,7 +38,7 @@ use crate::lattice::{
     set_spawn_inherit_tl, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut, NONE,
 };
 use crate::lview::{decl_state, NET_SLOTS_V46};
-use crate::steps::{set_dp_tl, set_no_handoff_tl, Stage, StepState};
+use crate::steps::{set_dp_tl, set_no_handoff_tl, PooledState, Stage, StepState};
 use crate::turn::TurnSpec;
 
 /// Child node origin tags (`T1Node::origin`), always populated for UI diagnostics.
@@ -876,17 +876,17 @@ impl Default for T1Params {
 /// Deliberately omits [`Clone`] so `.state.clone()` auto-derefs to
 /// `<StepState as Clone>::clone` and returns `StepState`.
 #[repr(transparent)]
-pub struct BoxedState(Box<StepState>);
+pub struct BoxedState(PooledState);
 
 impl BoxedState {
     #[inline]
     pub fn new(state: StepState) -> Self {
-        Self(Box::new(state))
+        Self(PooledState::new(state))
     }
 
     #[inline]
     pub fn into_inner(self) -> StepState {
-        *self.0
+        *self.0.into_box()
     }
 }
 
@@ -7591,7 +7591,7 @@ impl Tier1 {
             self.nodes[t as usize].synth_necro_checked = true;
             let base = self.nodes[t as usize].state.base.state.clone();
             if let Some(pt) = necro_kill_min_rebate(&base) {
-                let child_st = StepState::begin_canonical(
+                let child_st = StepState::begin_canonical_lazy(
                     pt.post_state,
                     flipped,
                     None,
@@ -7614,7 +7614,7 @@ impl Tier1 {
             let base = self.nodes[t as usize].state.base.state.clone();
             let frontier = resign_pareto_frontier(&base);
             for pt in frontier {
-                let child_st = StepState::begin_canonical(
+                let child_st = StepState::begin_canonical_lazy(
                     pt.post_state.rotated(),
                     !flipped,
                     None,

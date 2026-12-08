@@ -47,7 +47,7 @@ use crate::game::{
     match_equity, match_equity_slope, match_equity_state, Minions, MinionsMove, MinionsState,
     BASE_INCOME, EXHAUSTED, MAX_CYCLE, MAX_TURNS, PHASE_ATTACK, PHASE_SPAWN,
 };
-use crate::legal::{check_exile as legal_check_exile, Edits};
+use crate::legal::{check_exile_with_end, Edits};
 use crate::lview::{NET_SLOTS, NET_SLOTS_V46};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::steps::cand_log::{
@@ -58,7 +58,8 @@ use crate::steps::cand_log::{
 use crate::steps::{
     apply_noncombat_moves_on_fc_post, attack_part_fast, cand_log, combat_core_masks, defer_level,
     exact_budget, exact_realize, exact_realize_exile, recycle_wits, take_undecided, turn_actions,
-    witness_is_pending, Exact, Known, SparseOut, Stage, StepState,
+    witness_is_pending, Exact, Known, NodeOptCtx, OptList, PooledState, SparseOut, Stage,
+    StepState,
 };
 use crate::tally::{
     self, add as tally_add, add_signed as tally_add_signed, BRANCH as TALLY_BRANCH,
@@ -1109,7 +1110,7 @@ pub struct LNode {
     pub key: Key,
     /// (2026-11-09 state eviction) The node's step state, or `None` once evicted: [`Lattice::ensure_state`] rebuilds
     /// it exactly from the creating parent (the first of `parents`), which eviction checks first (`st_hash`).
-    st: Option<Box<StepState>>,
+    st: Option<PooledState>,
     /// The state's hash when it was evicted (0: never evicted), checked on rebuild in debug builds.
     #[cfg(debug_assertions)]
     st_hash: u64,
@@ -1472,19 +1473,38 @@ impl LNode {
     }
 
     fn kid_witness(&self, k: usize) -> TurnSpec {
-        let mut w = self.kid_base(k);
+        self.kid_witness_and_same(k).0
+    }
+
+    fn kid_witness_and_same(&self, k: usize) -> (TurnSpec, Option<bool>) {
+        let own = self.state().witness();
+        let kid = &self.kids[k];
+        let mut w = swapped(own, self.stage, kid.cell, kid.choice);
+        let mut patched = false;
         if !self.wit_tbl.is_null() {
             // SAFETY: non-null `wit_tbl` points into the owning lattice arena.
             let tbl = unsafe { &*self.wit_tbl };
             if let Ok(i) = tbl.ex().binary_search_by_key(&(k as u16), |x| x.0) {
                 let (_, len, at) = tbl.ex()[i];
-                spec_patch(
-                    &mut w,
-                    &tbl.diff()[at as usize..at as usize + len as usize],
-                );
+                if len > 0 {
+                    spec_patch(
+                        &mut w,
+                        &tbl.diff()[at as usize..at as usize + len as usize],
+                    );
+                    patched = true;
+                }
             }
         }
-        w
+        let same = if patched {
+            None
+        } else {
+            Some(match self.stage {
+                Stage::Fates => own.targets[kid.cell as usize] == kid.choice,
+                Stage::Moves => own.moves[kid.cell as usize] == kid.choice,
+                _ => true,
+            })
+        };
+        (w, same)
     }
 
     /// Kid `k`'s witness is `w`.
@@ -1507,7 +1527,7 @@ impl LNode {
         }
     }
 
-    fn new(key: Key, state: Box<StepState>, kind: Kind) -> Self {
+    fn new(key: Key, state: PooledState, kind: Kind) -> Self {
         LNode {
             key,
             sig: 0xff,
@@ -3537,7 +3557,7 @@ fn collapse_unbuyable_spawns(
                     key = key.with(v, 0);
                     st.decide_spawn(c, 0);
                 }
-                st.settle();
+                st.settle_lazy();
             }
         }
     }
@@ -3553,21 +3573,22 @@ fn canon_child_state(
     pkey: Key,
     kid: &Kid,
     wit: &TurnSpec,
+    same_wit: Option<bool>,
     start_flipped: bool,
     n_fm: usize,
-) -> Result<(Key, Box<StepState>)> {
+) -> Result<(Key, PooledState)> {
     let (mut key, mut st) = if pst.stage == Stage::Spawns {
         if canon_is_stop(kid) {
             let key = canon_zero_keys(pkey, pst, n_fm, None)?;
-            (key, pst.canon_spawn_child_box(None, 0, wit))
+            (key, pst.canon_spawn_child_pooled(None, 0, wit))
         } else {
             let key = canon_zero_keys(pkey, pst, n_fm, Some(kid.cell))?.with(kid.var as usize, kid.choice);
-            (key, pst.canon_spawn_child_box(Some(kid.cell), kid.choice, wit))
+            (key, pst.canon_spawn_child_pooled(Some(kid.cell), kid.choice, wit))
         }
     } else {
         (
             pkey.with(kid.var as usize, kid.choice),
-            pst.lattice_child_at_box(Some(kid.cell), kid.choice, wit),
+            pst.lattice_child_at_pooled_same(Some(kid.cell), kid.choice, wit, same_wit),
         )
     };
     key = collapse_unbuyable_spawns(key, &mut st, start_flipped, n_fm)?;
@@ -3926,14 +3947,24 @@ fn necro_kill_only(start: &StepState) -> Option<StepState> {
     if start.stage != Stage::Fates || start.idx != 0 {
         return None;
     }
-    let &e = start.enemies.first()?;
-    if !start
-        .base
-        .piece_at(e)
-        .is_some_and(|(_, u)| start.base.stats(u).necromancer)
-    {
-        return None;
-    }
+    let e = if !start.is_lazy_turn() {
+        let &e = start.enemies.first()?;
+        if !start
+            .base
+            .piece_at(e)
+            .is_some_and(|(_, u)| start.base.stats(u).necromancer)
+        {
+            return None;
+        }
+        e
+    } else {
+        cells(start.base.side_bb(1)).find(|&c| {
+            start
+                .base
+                .piece_at(c)
+                .is_some_and(|(_, u)| start.base.stats(u).necromancer)
+        })?
+    };
     if !can_possibly_kill_necro(&start.base, e) {
         return None;
     }
@@ -3944,7 +3975,15 @@ fn necro_kill_only(start: &StepState) -> Option<StepState> {
 }
 
 fn necro_kill_inner(start: &StepState) -> StdResult<StepState, StepState> {
-    let s = start;
+    let owned;
+    let s = if start.is_lazy_turn() {
+        let mut tmp = start.clone();
+        tmp.ensure_turn_lists();
+        owned = tmp;
+        &owned
+    } else {
+        start
+    };
     if s.stage != Stage::Fates
         || s.idx != 0
         || !s.enemies.first().is_some_and(|&e| {
@@ -4852,8 +4891,12 @@ impl Drop for Lattice {
                 }
                 v
             }
+            let nodes = take(&mut self.nodes).keep(NODE_POOL_BYTES);
+            let mut arena = take(&mut self.arena);
+            arena.keep(ARENA_POOL_BYTES);
             let b = LatBufs {
-                nodes: take(&mut self.nodes).keep(NODE_POOL_BYTES),
+                nodes,
+                arena,
                 touched: keep(take(&mut self.touched), LAT_POOL_BYTES),
                 tmasks: keep(take(&mut self.tmasks), LAT_POOL_BYTES),
                 tpacked: keep(take(&mut self.tpacked), LAT_POOL_BYTES),
@@ -4874,6 +4917,8 @@ impl Drop for Lattice {
 
 /// The largest node slab [`LAT_POOL`] keeps.
 const NODE_POOL_BYTES: usize = 32 << 20;
+/// The largest bump arena [`LAT_POOL`] keeps (retains warm chunks without hoarding RSS).
+const ARENA_POOL_BYTES: usize = 4 << 20;
 /// (2026-11-17) The largest of each other vector [`LAT_POOL`] keeps.
 const LAT_POOL_BYTES: usize = 8 << 20;
 
@@ -4881,6 +4926,7 @@ const LAT_POOL_BYTES: usize = 8 << 20;
 #[derive(Default)]
 struct LatBufs {
     nodes: NodeSlab<LNode>,
+    arena: Arena,
     touched: Vec<u32>,
     tmasks: Vec<KMask>,
     tpacked: Vec<[u64; WORDS]>,
@@ -5072,13 +5118,14 @@ impl Lattice {
         Self::new_with_bufs(start, LatBufs::default())
     }
 
-    fn new_with_bufs(start: StepState, bufs: LatBufs) -> Result<Self> {
+    fn new_with_bufs(mut start: StepState, bufs: LatBufs) -> Result<Self> {
+        start.ensure_turn_lists();
         tally::add_signed(tally::LIVE + 0, 1);
         debug_assert!(bufs.nodes.is_empty() && bufs.touched.is_empty() && bufs.dlog.is_empty());
         let mut l = Lattice {
             start: start.clone(),
             nodes: bufs.nodes,
-            arena: Arena::new(),
+            arena: bufs.arena,
             index: KeyIndex::default(),
             touched: bufs.touched,
             tmasks: bufs.tmasks,
@@ -5220,7 +5267,7 @@ impl Lattice {
         l.idx_root_mask = root_key.mask;
         l.idx_root_key = root_key;
         let kind = l.classify(&root);
-        let mut node = LNode::new(root_key, Box::new(root), kind);
+        let mut node = LNode::new(root_key, PooledState::new(root), kind);
         if kind == Kind::Sink {
             l.sink_value(&mut node);
         }
@@ -5502,16 +5549,26 @@ impl Lattice {
 
     /// Kid `k` of `p`'s key and state as created (before the child's own `prepare`): the kid's commitment, then
     /// any forced empty spawns. `p`'s state must be present.
-    fn child_state(&self, p: u32, k: usize) -> Result<(Key, Box<StepState>)> {
+    fn child_state(&self, p: u32, k: usize) -> Result<(Key, PooledState)> {
         let pn = &self.nodes[p as usize];
         let kid = pn.kids[k];
-        let wit = pn.kid_witness(k);
+        let (wit, same_wit) = pn.kid_witness_and_same(k);
         if self.canon_spawns {
-            return canon_child_state(pn.state(), pn.key, &kid, &wit, self.start.flipped, self.n_fm);
+            return canon_child_state(
+                pn.state(),
+                pn.key,
+                &kid,
+                &wit,
+                same_wit,
+                self.start.flipped,
+                self.n_fm,
+            );
         }
         let mut key = pn.key.with(kid.var as usize, kid.choice);
         // (2026-11-15) the cell swapped into the child's own lists (no intermediate copy of the parent's state)
-        let mut st = pn.state().lattice_child_at_box(Some(kid.cell), kid.choice, &wit);
+        let mut st = pn
+            .state()
+            .lattice_child_at_pooled_same(Some(kid.cell), kid.choice, &wit, same_wit);
         // Collapse unbuyable spawn cells (all remaining when broke, or buyless water cells when no flyer is affordable).
         if st.stage == Stage::Spawns
             && st.flipped == self.start.flipped
@@ -5534,14 +5591,15 @@ impl Lattice {
                 if o != [0] {
                     break;
                 }
-                let w0: &TurnSpec = if same.same & 1 != 0 { st.witness() } else { &w[0] };
+                let is_same = same.same & 1 != 0;
+                let w0: &TurnSpec = if is_same { st.witness() } else { &w[0] };
                 let c = st.undecided()[0];
                 let v = self.var(&st, c);
                 if v >= MAX_VARS {
                     bail!("spawn variable {v}");
                 }
                 key = key.with(v, 0);
-                st = st.lattice_child_at_box(Some(c), 0, w0);
+                st = st.lattice_child_at_pooled_same(Some(c), 0, w0, Some(is_same));
             }
         }
         Ok((key, st))
@@ -5902,12 +5960,21 @@ impl Lattice {
 
         match stage {
             Stage::Fates | Stage::Moves => {
+                let parent = self.nodes[n as usize].parents.first().copied().and_then(|(p, k)| {
+                    let pn = &self.nodes[p as usize];
+                    let pst = pn.st.as_deref()?;
+                    let kid = pn.kids[k as usize];
+                    Some((pst, Some(kid.cell), kid.choice))
+                });
+                st.ensure_turn_lists();
+                st.derive_ictx_from_parent(parent);
+                let mut node_ctx = NodeOptCtx::default();
                 let ng_cap = nogood_cap();
                 let want_log = diag || self.nogoods.len() < ng_cap;
                 if want_log {
                     cand_log_on(true);
                 }
-                let mut parts: Vec<(usize, u8, Vec<u8>, Vec<TurnSpec>, u64, u64, u32)> =
+                let mut parts: Vec<(usize, u8, OptList, Vec<TurnSpec>, u64, u64, u32)> =
                     Vec::with_capacity(st.undecided().len());
                 let mut edits: Vec<Edits> = Vec::new();
                 let mut new_nogoods: Vec<Key> = Vec::new();
@@ -5927,9 +5994,13 @@ impl Lattice {
                     }
                     let v = self.var_of[c as usize] as usize;
                     if nc_fast_ok {
-                        if let Some((o, w)) =
-                            st.noncombat_move_options(c, committed_dests, undecided_bb, Some(&mut sp))
-                        {
+                        if let Some((o, w)) = st.noncombat_move_options_opt(
+                            c,
+                            allow_exile,
+                            committed_dests,
+                            undecided_bb,
+                            Some(&mut sp),
+                        ) {
                             if diag {
                                 logs.push((v, Vec::new()));
                             }
@@ -5958,9 +6029,21 @@ impl Lattice {
                         }
                     };
                     let (o, w) = if hits.is_empty() && rm == 0 {
-                        st.options_of(c, None, Some(&mut sp))
+                        st.options_of_in_place_ctx(
+                            c,
+                            allow_exile,
+                            None,
+                            Some(&mut sp),
+                            Some(&mut node_ctx),
+                        )
                     } else {
-                        st.options_of(c, Some(&oracle), Some(&mut sp))
+                        st.options_of_in_place_ctx(
+                            c,
+                            allow_exile,
+                            Some(&oracle),
+                            Some(&mut sp),
+                            Some(&mut node_ctx),
+                        )
                     };
                     let e0 = edits.len() as u32;
                     edits.extend_from_slice(&sp.edits);
@@ -6041,7 +6124,7 @@ impl Lattice {
                     let mut perm_len = 0usize;
                     let mut w_off = [0u32; 64];
                     let mut kid_i = 0usize;
-                    let load_part = |p: &(usize, u8, Vec<u8>, Vec<TurnSpec>, u64, u64, u32),
+                    let load_part = |p: &(usize, u8, OptList, Vec<TurnSpec>, u64, u64, u32),
                                      perm: &mut [u8; 64],
                                      perm_len: &mut usize,
                                      w_off: &mut [u32; 64]| {
@@ -6915,6 +6998,19 @@ impl Lattice {
             Ok(local) => local,
             Err(alive) => return Ok(Err(alive)),
         };
+        if local.fm {
+            if let Some(mut st) = self.nodes[n as usize].st.take() {
+                let parent = self.nodes[n as usize].parents.first().copied().and_then(|(p, k)| {
+                    let pn = &self.nodes[p as usize];
+                    let pst = pn.st.as_deref()?;
+                    let kid = pn.kids[k as usize];
+                    Some((pst, Some(kid.cell), kid.choice))
+                });
+                st.ensure_turn_lists();
+                st.derive_ictx_from_parent(parent);
+                self.nodes[n as usize].st = Some(st);
+            }
+        }
         Ok(Ok(PrepCtx {
             local,
             var_of: self.var_of,
@@ -7234,11 +7330,13 @@ impl Lattice {
         }
         self.ensure_state(p);
         let pn = &self.nodes[p as usize];
+        let (wit, same_wit) = pn.kid_witness_and_same(k as usize);
         Ok(Some(ChildJob {
             pst: pn.state().clone(),
             pkey: pn.key,
             kid,
-            wit: pn.kid_witness(k as usize),
+            wit,
+            same_wit,
             start_flipped: self.start.flipped,
             var_of: self.var_of,
             n_fm: self.n_fm,
@@ -10916,10 +11014,12 @@ impl Lattice {
                         .st
                         .take()
                         .expect("quick_step_single state");
+                    let allow_exile = self.allow_exile;
                     let mut sp = SparseOut::default();
                     let nc_res = if nc_fast_ok {
-                        st.noncombat_move_options(
+                        st.noncombat_move_options_opt(
                             cell,
+                            allow_exile,
                             committed_dests,
                             undecided_bb,
                             Some(&mut sp),
@@ -10955,6 +11055,18 @@ impl Lattice {
                         }
                         found = Some(w_ov);
                     } else {
+                        let parent = self.nodes[x as usize]
+                            .parents
+                            .first()
+                            .copied()
+                            .and_then(|(p, k)| {
+                                let pn = &self.nodes[p as usize];
+                                let pst = pn.st.as_deref()?;
+                                let kid = pn.kids[k as usize];
+                                Some((pst, Some(kid.cell), kid.choice))
+                            });
+                        st.ensure_turn_lists();
+                        st.derive_ictx_from_parent(parent);
                         if !hits_loaded && !self.pool.is_empty() {
                             hits = self.pool_including(&xk);
                         }
@@ -10965,7 +11077,7 @@ impl Lattice {
                         }
                         let v = usize::from(var);
                         let (o, w) = if hits.is_empty() && rm == 0 {
-                            st.options_of(cell, None, Some(&mut sp))
+                            st.options_of_in_place_exile(cell, allow_exile, None, Some(&mut sp))
                         } else {
                             let oracle = |ch: u8| -> Known {
                                 if ch < 64 && (rm >> ch) & 1 != 0 {
@@ -10982,7 +11094,12 @@ impl Lattice {
                                     Known::Nothing
                                 }
                             };
-                            st.options_of(cell, Some(&oracle), Some(&mut sp))
+                            st.options_of_in_place_exile(
+                                cell,
+                                allow_exile,
+                                Some(&oracle),
+                                Some(&mut sp),
+                            )
                         };
                         self.nodes[x as usize].st = Some(st);
                         if want_log {
@@ -11974,22 +12091,25 @@ impl Lattice {
                 moved.push(kid.cell);
                 (base_fated_bb, base_moved_bb | bit(kid.cell))
             };
-            let verdict = match legal_check_exile(
+            let (verdict, end_opt) = match check_exile_with_end(
                 &self.start.base,
                 &child_spec,
                 &fated,
                 &moved,
                 allow_exile,
             ) {
-                Some(Ok((w, _))) => Exact::Found(w, Vec::new()),
-                Some(Err(_)) => Exact::Impossible,
-                None => exact_realize_exile(
-                    &self.start.base,
-                    &child_spec,
-                    decided_bb,
-                    fated_bb,
-                    budget,
-                    allow_exile,
+                Some(Ok((w, _, end_opt))) => (Exact::Found(w, Vec::new()), end_opt),
+                Some(Err(_)) => (Exact::Impossible, None),
+                None => (
+                    exact_realize_exile(
+                        &self.start.base,
+                        &child_spec,
+                        decided_bb,
+                        fated_bb,
+                        budget,
+                        allow_exile,
+                    ),
+                    None,
                 ),
             };
             if stage == Stage::Fates {
@@ -12007,7 +12127,9 @@ impl Lattice {
                         if !self.nodes[c as usize].prepared
                             && witness_is_pending(self.nodes[c as usize].state().witness())
                         {
-                            self.nodes[c as usize].state_mut().set_witness(w);
+                            self.nodes[c as usize]
+                                .state_mut()
+                                .set_witness_with_ictx(w, end_opt);
                             self.nodes[c as usize].set_wit_set(true);
                         }
                     }
@@ -13989,7 +14111,7 @@ impl Lattice {
                 return None;
             }
         }
-        let st = StepState::begin_canonical(
+        let st = StepState::begin_canonical_lazy(
             base,
             flipped,
             Some(base_key),
@@ -13997,7 +14119,7 @@ impl Lattice {
             done,
             self.start.root_turn,
         );
-        let mut node = LNode::new(key, Box::new(st), Kind::Sink);
+        let mut node = LNode::new(key, PooledState::new(st), Kind::Sink);
         self.sink_value(&mut node);
         self.stats.sinks += 1;
         let id = self.nodes.len() as u32;
@@ -15996,6 +16118,7 @@ pub struct ChildJob {
     pkey: Key,
     kid: Kid,
     wit: TurnSpec,
+    same_wit: Option<bool>,
     start_flipped: bool,
     var_of: [u8; NUM_CELLS],
     n_fm: usize,
@@ -16007,7 +16130,7 @@ pub type ChildOut = Result<ChildNode>;
 
 pub struct ChildNode {
     key: Key,
-    st: Box<StepState>,
+    st: PooledState,
     kind: Kind,
     value: Option<f32>,
     terminal: bool,
@@ -16019,10 +16142,20 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
     tally::tick();
     let kid = j.kid;
     let (key, st) = if j.canon_spawns {
-        canon_child_state(&j.pst, j.pkey, &kid, &j.wit, j.start_flipped, j.n_fm)?
+        canon_child_state(
+            &j.pst,
+            j.pkey,
+            &kid,
+            &j.wit,
+            j.same_wit,
+            j.start_flipped,
+            j.n_fm,
+        )?
     } else {
         let mut key = j.pkey.with(kid.var as usize, kid.choice);
-        let mut st = j.pst.lattice_child_at_box(Some(kid.cell), kid.choice, &j.wit);
+        let mut st = j
+            .pst
+            .lattice_child_at_pooled_same(Some(kid.cell), kid.choice, &j.wit, j.same_wit);
         if st.stage == Stage::Spawns
             && st.flipped == j.start_flipped
             && st.resolve_pending_is_noop()
@@ -16045,14 +16178,15 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
                 if o != [0] {
                     break;
                 }
-                let w0: &TurnSpec = if same.same & 1 != 0 { st.witness() } else { &w[0] };
+                let is_same = same.same & 1 != 0;
+                let w0: &TurnSpec = if is_same { st.witness() } else { &w[0] };
                 let c = st.undecided()[0];
                 let v = var_index(&j.var_of, j.n_fm, &st, c);
                 if v >= MAX_VARS {
                     bail!("spawn variable {v}");
                 }
                 key = key.with(v, 0);
-                st = st.lattice_child_at_box(Some(c), 0, w0);
+                st = st.lattice_child_at_pooled_same(Some(c), 0, w0, Some(is_same));
             }
         }
         (key, st)
@@ -16265,14 +16399,13 @@ fn prep_compute_inner(
         Stage::Fates | Stage::Moves => {
             let diag = cand_diag_on();
             cand_log_on(true);
-            let mut parts: Vec<(usize, u8, Vec<u8>, Vec<TurnSpec>, u64, u64, u32)> =
+            let mut parts: Vec<(usize, u8, OptList, Vec<TurnSpec>, u64, u64, u32)> =
                 Vec::with_capacity(st.undecided().len());
             let mut sp = SparseOut::default();
             if diag {
                 logs.reserve_exact(st.undecided().len());
             }
-            let mut work = st.scratch();
-            work.allow_exile = allow_exile;
+            let mut node_ctx = NodeOptCtx::default();
             let (open_combat, committed_dests, undecided_bb, nc_fast_ok) = if combat_split {
                 local.combat_masks
             } else {
@@ -16286,9 +16419,13 @@ fn prep_compute_inner(
             {
                 let v = var_of[c as usize] as usize;
                 if nc_fast_ok {
-                    if let Some((o, w)) =
-                        work.noncombat_move_options(c, committed_dests, undecided_bb, Some(&mut sp))
-                    {
+                    if let Some((o, w)) = st.noncombat_move_options_opt(
+                        c,
+                        allow_exile,
+                        committed_dests,
+                        undecided_bb,
+                        Some(&mut sp),
+                    ) {
                         if diag {
                             logs.push((v, Vec::new()));
                         }
@@ -16311,9 +16448,21 @@ fn prep_compute_inner(
                     }
                 };
                 let (o, w) = if hits.is_empty() && rm == 0 {
-                    work.options_of(c, None, Some(&mut sp))
+                    st.options_of_in_place_ctx(
+                        c,
+                        allow_exile,
+                        None,
+                        Some(&mut sp),
+                        Some(&mut node_ctx),
+                    )
                 } else {
-                    work.options_of(c, Some(&oracle), Some(&mut sp))
+                    st.options_of_in_place_ctx(
+                        c,
+                        allow_exile,
+                        Some(&oracle),
+                        Some(&mut sp),
+                        Some(&mut node_ctx),
+                    )
                 };
                 let e0 = edits.len() as u32;
                 edits.extend_from_slice(&sp.edits);

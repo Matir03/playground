@@ -4528,7 +4528,6 @@ pub fn check_exile(
 
 /// [`check_exile`] also returning the pre-`EndPhase` end state (`Some(p.end)` when `!p.won`) so
 /// callers can store `ictx` directly without re-running [`decide`] inside [`ctx_of`].
-#[allow(dead_code)]
 pub(crate) fn check_exile_with_end(
     base: &MinionsState,
     spec: &TurnSpec,
@@ -4803,7 +4802,6 @@ fn blk_cert_accepts(
 }
 
 /// Parent-level blocker certificate shared across all undecided friends at a `Stage::Moves` node.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct ParentCert {
     cert: BlkCert,
@@ -4813,7 +4811,6 @@ struct ParentCert {
 /// Node-level amortized `disprove` context for `Stage::Moves` option enumeration (`prep_compute_inner` ->
 /// `move_options_sparse`). Builds `Root`, `Query`, `targets`, `stays`, `committed_base`, and one lazily-computed
 /// parent `cert_base` once per node and shares them across every undecided friend `c` via [`Self::for_cell`].
-#[allow(dead_code)]
 pub(crate) struct NodeMoveDisproveCtx {
     root: Rc<Root>,
     q: Query,
@@ -4828,7 +4825,6 @@ pub(crate) struct NodeMoveDisproveCtx {
     empty_base_rejected: bool,
 }
 
-#[allow(dead_code)]
 impl NodeMoveDisproveCtx {
     pub(crate) fn new(
         base: &MinionsState,
@@ -4916,7 +4912,6 @@ impl NodeMoveDisproveCtx {
 }
 
 /// Per-friend cursor borrowing [`NodeMoveDisproveCtx`] for one undecided friend `c`.
-#[allow(dead_code)]
 pub(crate) struct NodeMoveCellCtx<'a> {
     node: &'a mut NodeMoveDisproveCtx,
     f_c: usize,
@@ -4936,7 +4931,6 @@ impl Drop for NodeMoveCellCtx<'_> {
     }
 }
 
-#[allow(dead_code)]
 impl NodeMoveCellCtx<'_> {
     fn fc_atk_hexes(&mut self) -> Bb {
         if let Some(bb) = self.fc_atk_hexes {
@@ -5699,7 +5693,6 @@ fn move_reach_raw_fast(end: &MinionsState, p: u8, enemies: Bb, flying: bool, spe
     }
 }
 
-#[allow(dead_code)]
 #[inline]
 fn dilate_range(area: Bb, range: u8) -> Bb {
     if area == 0 || range == 0 {
@@ -5720,7 +5713,6 @@ fn dilate_range(area: Bb, range: u8) -> Bb {
 /// Per-node amortized context for [`fate_try`] at `Stage::Fates` nodes (`prep_compute_inner` -> `fate_options`).
 /// Precomputes `empty`, `can_atk_here`, actual live `max_friend_range`, per-mover `raw_reach` (invariant across
 /// friendly moves), and `any_threat_bb` (1-bit O(1) rejection for unthreatened enemies).
-#[allow(dead_code)]
 pub(crate) struct FateTryCtx {
     empty: Bb,
     can_atk_here: Bb,
@@ -5729,7 +5721,6 @@ pub(crate) struct FateTryCtx {
     movers: Vec<FateMover>,
 }
 
-#[allow(dead_code)]
 impl FateTryCtx {
     pub(crate) fn new(wit: &TurnSpec, end: &MinionsState) -> Self {
         let mine = end.side_bb(end.side);
