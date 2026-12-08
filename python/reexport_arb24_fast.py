@@ -94,11 +94,17 @@ def load_arb24_models(src_dir, dev="cpu"):
     t1_node = bool(meta.get("t1_node", False))
     t1_trunk = bool(meta.get("t1_trunk", False))
 
-    t0_net = L.RosterT0Net().to(dev)
+    d_unit = int(t0_sd["in_proj.weight"].shape[1]) - 2
+    assert 1 <= d_unit <= L.D_UNIT_PAD, f"invalid inferred d_unit={d_unit} from t0.in_proj.weight"
+    meta_d = lat.get("d_unit", meta.get("d_unit"))
+    if meta_d is not None:
+        assert int(meta_d) == d_unit, f"d_unit mismatch: meta/lattice={meta_d} vs t0.in_proj.weight={d_unit}"
+
+    t0_net = L.RosterT0Net(d_unit=d_unit).to(dev)
     t0_net.load_state_dict(t0_sd, strict=True)
     t0_net.eval()
 
-    net1 = L.build_t1_arb(t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf).to(dev)
+    net1 = L.build_t1_arb(t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf, d_unit=d_unit).to(dev)
     net1.load_state_dict(n1_sd, strict=True)
     net1.eval()
     trunk = L.TrunkArb(net1, update_unused_head_bn=not t1_trunk).to(dev).eval()
@@ -115,11 +121,13 @@ def load_arb24_models(src_dir, dev="cpu"):
         vhead_res=vhead_res,
         kid_move_gather=kid_move_gather,
         kid_adv=kid_adv,
+        d_unit=d_unit,
     ).to(dev)
     t2.load_state_dict(t2_sd, strict=True)
     t2.eval()
 
     cfg = {
+        "d_unit": d_unit,
         "t1_node": t1_node,
         "t1_trunk": t1_trunk,
         "value_prior_tau": float(lat.get("value_prior_tau", meta.get("value_prior_tau", 0.0))),
@@ -128,19 +136,20 @@ def load_arb24_models(src_dir, dev="cpu"):
     return t0_net, trunk, t2, meta, lat, cfg
 
 
-def _build_parity_batch(rng, batch=8):
+def _build_parity_batch(rng, batch=8, d_unit=None):
     """Build a realistic arb24 batch covering ALL kid slot families:
     Fates (0..2), Moves (3..39, both in-bounds and out-of-bounds from corner/edge cells),
     Spawn-skip/Zombie (40..41), Spawns (42..65), Exile (66), plus padded dummy kids."""
     B = int(batch)
-    rs = np.zeros((B, L.MAX_ROSTER_SLOTS, L.ROSTER_STATIC_DIM), dtype=np.float32)
+    d = L.D_UNIT if d_unit is None else int(d_unit)
+    rs = np.zeros((B, L.MAX_ROSTER_SLOTS, d + 2), dtype=np.float32)
     for b in range(B):
         n_occ = int(rng.integers(6, 14))
         occ = rng.choice(L.MAX_ROSTER_SLOTS, size=n_occ, replace=False)
         rs[b, occ, 0] = 1.0
-        rs[b, occ, 1:L.D_UNIT] = rng.uniform(0.0, 0.8, size=(n_occ, L.D_UNIT - 1)).astype(np.float32)
-        rs[b, occ, L.D_UNIT:] = rng.integers(0, 2, size=(n_occ, 2)).astype(np.float32)
-    rtbl = rs[:, :, :L.D_UNIT].copy()
+        rs[b, occ, 1:d] = rng.uniform(0.0, 0.8, size=(n_occ, d - 1)).astype(np.float32)
+        rs[b, occ, d:] = rng.integers(0, 2, size=(n_occ, 2)).astype(np.float32)
+    rtbl = rs[:, :, :d].copy()
 
     # Realistic board occupancy (~15% occupied cells, plus Necros)
     rboard = np.zeros((B, SL.CELLS), dtype=np.int32)
@@ -220,7 +229,7 @@ def verify_folded_parity(
             assert forbidden not in ops, f"{fn} contains forbidden TRT-10 op {forbidden}"
 
     rng = np.random.default_rng(seed)
-    case = _build_parity_batch(rng, batch=batch)
+    case = _build_parity_batch(rng, batch=batch, d_unit=int(t0_net.d_unit))
     B = batch
     K_real = len(case["kid"])
     K_pad = 16
@@ -545,7 +554,7 @@ def verify_t1_int8_export(
 
     # Also verify untouched t0.onnx + tier2.onnx load & run cleanly with exact FP32 parity
     rng = np.random.default_rng(seed)
-    case = _build_parity_batch(rng, batch=4)
+    case = _build_parity_batch(rng, batch=4, d_unit=int(t0_net.d_unit))
     B = 4
     k_slot, k_src, k_dst, k_mv_scale, k_sp_idx, k_sp_mask = L.pack_arb_sparse_kids(case["kid"])
     t0c_o, t0s_o, rf48_o, rr48_o, rtbl16_o, rsfc_o, rstb_o = sess_t0.run(
@@ -670,7 +679,7 @@ def reexport_dir(
 
     print(
         f"re-exported {src_dir} -> {dst_dir} "
-        f"(arb_folded=true, lever_c=true, t1_int8={str(bool(t1_int8)).lower()}, c_hs={t2.ch}, d_unit_pad={L.D_UNIT_PAD})"
+        f"(arb_folded=true, lever_c=true, t1_int8={str(bool(t1_int8)).lower()}, c_hs={t2.ch}, d_unit={t0_net.d_unit}, d_unit_pad={L.D_UNIT_PAD})"
     )
     return res
 

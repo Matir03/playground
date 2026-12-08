@@ -258,12 +258,13 @@ def upgrade_models(legacy_net1, legacy_t2, cfg, seed=0):
 
         w1_old = sd1_old["stem.0.weight"]  # [ch, 34 or 37, 3, 3]
         w1_new = torch.zeros_like(sd1_new["stem.0.weight"])
-        # Board unit stats: 0..13 my, 13..26 opp
-        w1_new[:, 0:13] = _project_conv_block(w1_old[:, 0:6], p6)
-        w1_new[:, 13:26] = _project_conv_block(w1_old[:, 6:12], p6)
+        d = L.D_UNIT
+        # Board unit stats: 0..d my, d..2d opp
+        w1_new[:, 0:d] = _project_conv_block(w1_old[:, 0:6], p6)
+        w1_new[:, d : 2 * d] = _project_conv_block(w1_old[:, 6:12], p6)
         # Graveyard & water
-        w1_new[:, 26] = w1_old[:, 12]
-        w1_new[:, 27] = w1_old[:, 13]
+        w1_new[:, 2 * d] = w1_old[:, 12]
+        w1_new[:, 2 * d + 1] = w1_old[:, 13]
         # 15 global pos scalars (rscal[0..9] + rscal[12..18])
         # Legacy PosNet stem has sc[0..13] at 14..27 and sc[16..22] at 27..33
         pos_src_cols = [
@@ -271,19 +272,22 @@ def upgrade_models(legacy_net1, legacy_t2, cfg, seed=0):
             14 + 3, 14 + 6, 14 + 8, 14 + 11,
             27, 28, 29, 30, 31, 32,
         ]
+        sc_pos_off = L.POS_ARB_BOARD_PLANES
         for dst_i, src_c in enumerate(pos_src_cols):
-            w1_new[:, 28 + dst_i] = w1_old[:, src_c]
-        # 26 reinf_stat channels (13 my + 13 opp) via pinv(S_KRWG_no_range)
+            w1_new[:, sc_pos_off + dst_i] = w1_old[:, src_c]
+        # 2*d reinf_stat channels (d my + d opp) via pinv(S_KRWG_no_range)
         z_col = torch.zeros_like(w1_old[:, 0:1])
         w_my_krwg = torch.cat([z_col, w1_old[:, 14 + 4 : 14 + 5], w1_old[:, 14 + 5 : 14 + 6], z_col], dim=1)
         w_opp_krwg = torch.cat([z_col, w1_old[:, 14 + 9 : 14 + 10], w1_old[:, 14 + 10 : 14 + 11], z_col], dim=1)
-        w1_new[:, 43:56] = _project_conv_block(w_my_krwg, p4)
-        w1_new[:, 56:69] = _project_conv_block(w_opp_krwg, p4)
+        rstat1_off = sc_pos_off + L.ARB_POS_SCALARS
+        w1_new[:, rstat1_off : rstat1_off + d] = _project_conv_block(w_my_krwg, p4)
+        w1_new[:, rstat1_off + d : rstat1_off + 2 * d] = _project_conv_block(w_opp_krwg, p4)
         # Constant ones plane
-        w1_new[:, 69] = w1_old[:, 33]
+        ones_off = rstat1_off + 2 * d
+        w1_new[:, ones_off] = w1_old[:, 33]
         # Optional hex planes
         if cfg["hex_planes"]:
-            w1_new[:, 70:73] = w1_old[:, 34:37]
+            w1_new[:, ones_off + 1 : ones_off + 1 + L.HEX_PLANES_COUNT] = w1_old[:, 34:37]
         # Receiving cols base_in_ch..end (rt0_ctx + rreinf_ord) stay exact 0.0; t0_film stays exact 0.0;
         # rreinf_proj keeps its Kaiming init (no double-zero saddle!).
         sd1_new["stem.0.weight"] = w1_new
@@ -303,27 +307,27 @@ def upgrade_models(legacy_net1, legacy_t2, cfg, seed=0):
         w2_new = torch.zeros_like(sd2_new["inp.0.weight"])
         c = c_trunk
         w2_new[:, :c] = w2_old[:, :c]
-        w2_new[:, c + 0 : c + 13] = _project_conv_block(w2_old[:, c + 0 : c + 6], p6)
-        w2_new[:, c + 13 : c + 26] = _project_conv_block(w2_old[:, c + 6 : c + 12], p6)
-        w2_new[:, c + 26] = w2_old[:, c + 12]   # graveyards
-        w2_new[:, c + 27] = w2_old[:, c + 25]   # water
-        w2_new[:, c + 28 : c + 31] = w2_old[:, c + 13 : c + 16]  # fates
-        w2_new[:, c + 31] = w2_old[:, c + 16]   # decided
-        w2_new[:, c + 32 : c + 45] = _project_conv_block(w2_old[:, c + 17 : c + 23], p6)  # final friendly
-        w2_new[:, c + 45] = w2_old[:, c + 23]   # spawned
-        w2_new[:, c + 46] = w2_old[:, c + 24]   # spawn_skip
+        w2_new[:, c + 0 : c + d] = _project_conv_block(w2_old[:, c + 0 : c + 6], p6)
+        w2_new[:, c + d : c + 2 * d] = _project_conv_block(w2_old[:, c + 6 : c + 12], p6)
+        w2_new[:, c + 2 * d] = w2_old[:, c + 12]       # graveyards
+        w2_new[:, c + 2 * d + 1] = w2_old[:, c + 25]   # water
+        w2_new[:, c + L.LV_FATE_ARB : c + L.LV_FATE_ARB + 3] = w2_old[:, c + 13 : c + 16]  # fates
+        w2_new[:, c + L.LV_DECIDED_ARB] = w2_old[:, c + 16]   # decided
+        w2_new[:, c + L.LV_FINAL_ARB : c + L.LV_FINAL_ARB + d] = _project_conv_block(w2_old[:, c + 17 : c + 23], p6)  # final friendly
+        w2_new[:, c + L.LV_SPAWNED_ARB] = w2_old[:, c + 23]   # spawned
+        w2_new[:, c + L.LV_SPAWN_SKIP_ARB] = w2_old[:, c + 24]   # spawn_skip
         # 18 global scalars
         sc_old_off = c + SL.SPARSE_PLANES
         sc_new_off = c + L.T2_ARB_PLANES
         for dst_i, old_si in enumerate(L.LEGACY_TO_ARB_SCALAR_IDX):
             w2_new[:, sc_new_off + dst_i] = w2_old[:, sc_old_off + old_si]
-        # 26 reinf_stat channels via pinv(S_KRWG_no_range)
+        # 2*d reinf_stat channels via pinv(S_KRWG_no_range)
         z2 = torch.zeros_like(w2_old[:, 0:1])
         w2_my_krwg = torch.cat([z2, w2_old[:, sc_old_off + 4 : sc_old_off + 5], w2_old[:, sc_old_off + 5 : sc_old_off + 6], z2], dim=1)
         w2_opp_krwg = torch.cat([z2, w2_old[:, sc_old_off + 9 : sc_old_off + 10], w2_old[:, sc_old_off + 10 : sc_old_off + 11], z2], dim=1)
         rstat_off = sc_new_off + L.N_GLOBAL_SCALARS
-        w2_new[:, rstat_off : rstat_off + 13] = _project_conv_block(w2_my_krwg, p4)
-        w2_new[:, rstat_off + 13 : rstat_off + 26] = _project_conv_block(w2_opp_krwg, p4)
+        w2_new[:, rstat_off : rstat_off + d] = _project_conv_block(w2_my_krwg, p4)
+        w2_new[:, rstat_off + d : rstat_off + 2 * d] = _project_conv_block(w2_opp_krwg, p4)
         sd2_new["inp.0.weight"] = w2_new
 
         # kid head (47 -> 67) + SpawnGather stat-linear skip via pinv(S_buyable_no_range)
@@ -865,7 +869,8 @@ def upgrade_dir(src_dir, dst_dir, seed=0, verify=False, tol=1e-5):
             "t0_slot_dim": L.T0_SLOT_DIM,
             "lv_slots": L.LV_SLOTS_ARB,
             "n_global_scalars": L.N_GLOBAL_SCALARS,
-            "d_unit": L.D_UNIT,
+            "d_unit": int(L.D_UNIT),
+            "d_unit_pad": int(L.D_UNIT_PAD),
             "max_roster_slots": L.MAX_ROSTER_SLOTS,
             "max_kids": L.ARB_MAX_KIDS,
             "lview": True,

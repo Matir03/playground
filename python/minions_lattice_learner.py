@@ -99,11 +99,11 @@ LEGACY_SPARSE_PLANES = 25
 # =============================================================================
 # Authoritative frozen contracts matching Rust `arb-rules` / `arb-search` / `arb-ort-gen`:
 #
-# 1. Per-Unit Stat Vector (`D_UNIT = 13`, all O(1) float32; empty cell/slot = all 0s):
+# 1. Per-Unit Stat Vector (`D_UNIT = 15`, all O(1) float32; empty cell/slot = all 0s):
 #      [0]  present        (1.0 if occupied, else 0.0)
 #      [1]  is_necro       (flags b0)
 #      [2]  attack_dmg/10  (0.0 if unsummon, else attack_dmg / 10.0)
-#      [3]  is_unsummon    (flags b5)
+#      [3]  unsummon_count (0.0 if damage, else max(attack_dmg, 1): 1.0 for *, 2.0 for **, etc.)
 #      [4]  defense/10     (defense / 10.0)
 #      [5]  speed/3        (speed / 3.0)
 #      [6]  range/3        (range / 3.0)
@@ -113,6 +113,8 @@ LEGACY_SPARSE_PLANES = 25
 #      [10] flying         (flags b2)
 #      [11] persistent     (flags b3)
 #      [12] spawn          (flags b4)
+#      [13] flurry         (flags2 b0)
+#      [14] blink          (flags2 b1)
 #
 # 2. Unit & Cell Codes (mover-relative):
 #      Unit id: 0 = Necromancer, 1 = Zombie, 2..26 = roster slots 0..23.
@@ -125,12 +127,12 @@ LEGACY_SPARSE_PLANES = 25
 #      nfinal (`u8` on disk, `i32[B, CELLS]` in ONNX, values 0..26):
 #        0 = none, 1..26 = final friendly unit `u = code - 1`
 #      nflags (`u8` on disk, `i32[B, CELLS]` in ONNX, 6-bit bitmask 0..63):
-#        bit 0 (1)  = TARGET_STAY    (T2 plane 28)
-#        bit 1 (2)  = TARGET_KILL    (T2 plane 29)
-#        bit 2 (4)  = TARGET_UNSUMMON(T2 plane 30)
-#        bit 3 (8)  = LV_DECIDED     (T2 plane 31)
-#        bit 4 (16) = LV_SPAWNED     (T2 plane 45)
-#        bit 5 (32) = LV_SPAWN_SKIP  (T2 plane 46)
+#        bit 0 (1)  = TARGET_STAY    (T2 plane LV_FATE_ARB + 0 = 32)
+#        bit 1 (2)  = TARGET_KILL    (T2 plane LV_FATE_ARB + 1 = 33)
+#        bit 2 (4)  = TARGET_UNSUMMON(T2 plane LV_FATE_ARB + 2 = 34)
+#        bit 3 (8)  = LV_DECIDED     (T2 plane LV_DECIDED_ARB  = 35)
+#        bit 4 (16) = LV_SPAWNED     (T2 plane LV_SPAWNED_ARB  = 51)
+#        bit 5 (32) = LV_SPAWN_SKIP  (T2 plane LV_SPAWN_SKIP_ARB = 52)
 #
 # 3. Global Scalars (`N_GLOBAL_SCALARS = 18`, mover-relative):
 #      0..9   : my_money/10, opp_money/10, my_zombie_reinf, opp_zombie_reinf,
@@ -163,8 +165,9 @@ LEGACY_SPARSE_PLANES = 25
 #
 #    (a) `MLRS` (`.rosters`, version=1, rec_bytes=200):
 #          0..8   : avail: <u4[2]    (bit `2+s` set iff side can buy slot `s`, bit 1=Zombie)
-#          8..200 : slots: 24 x 8B UnitDef (attack_dmg, defense, speed, range, cost, rebate, flags, pad)
-#                   flags: b0=necro, b1=lumb, b2=fly, b3=pers, b4=spawn, b5=unsummon, b6=occupied, b7=0
+#          8..200 : slots: 24 x 8B UnitDef (attack_dmg, defense, speed, range, cost, rebate, flags, flags2)
+#                   flags : b0=necro, b1=lumb, b2=fly, b3=pers, b4=spawn, b5=unsummon, b6=occupied, b7=0
+#                   flags2: b0=flurry, b1=blink, b2..b7=0
 #
 #    (b) `MSTA` (`t1/chunk_*.bin`, version=1, rec_bytes=340 at N=10 / 240 at N=7):
 #          0..2   : roster_idx: <u2  (local index into companion .rosters)
@@ -221,9 +224,10 @@ LEGACY_SPARSE_PLANES = 25
 MAX_ROSTER_SLOTS = 24
 ARB_NUM_UNITS = 26
 ARB_NUM_BUYABLE = 25
-D_UNIT = 13
+D_UNIT = 15
+D_UNIT_LEGACY = 13
 D_UNIT_PAD = 16
-ROSTER_STATIC_DIM = D_UNIT + 2  # 15: [stat_vec(13), can_buy_me, can_buy_opp]
+ROSTER_STATIC_DIM = D_UNIT + 2  # 17: [stat_vec(15), can_buy_me, can_buy_opp]
 T0_DIM = 64
 T0_HEADS = 4
 T0_FFN = 128
@@ -234,13 +238,13 @@ N_GLOBAL_SCALARS = 18
 ARB_POS_SCALARS = 15  # global scalars 0..9 + 12..18 (skips T2-only 9..12)
 ARB_REINF_ORD_DIM = 16
 ARB_MAX_KIDS = 2048
-POS_ARB_BOARD_PLANES = 28  # 0..13 my, 13..26 opp, 26 grave, 27 water
-T2_ARB_PLANES = 47         # 0..28 base, 28..31 fates, 31 decided, 32..45 final, 45 spawned, 46 spawn_skip
-LV_FATE_ARB = 28
-LV_DECIDED_ARB = 31
-LV_FINAL_ARB = 32
-LV_SPAWNED_ARB = 45
-LV_SPAWN_SKIP_ARB = 46
+POS_ARB_BOARD_PLANES = 2 * D_UNIT + 2   # 32: 0..15 my, 15..30 opp, 30 grave, 31 water
+T2_ARB_PLANES = 3 * D_UNIT + 8          # 53: 0..32 base, 32..35 fates, 35 decided, 36..51 final, 51 spawned, 52 spawn_skip
+LV_FATE_ARB = POS_ARB_BOARD_PLANES      # 32
+LV_DECIDED_ARB = LV_FATE_ARB + 3        # 35
+LV_FINAL_ARB = LV_DECIDED_ARB + 1       # 36
+LV_SPAWNED_ARB = LV_FINAL_ARB + D_UNIT  # 51
+LV_SPAWN_SKIP_ARB = LV_SPAWNED_ARB + 1  # 52
 LV_SPAWN_SLOT0_ARB = 42
 LV_EXILE_SLOT_ARB = 66
 LV_SLOTS_ARB = 67
@@ -257,6 +261,9 @@ UNIT_FLAG_SPAWN = 1 << 4
 UNIT_FLAG_UNSUMMON = 1 << 5
 UNIT_FLAG_OCCUPIED = 1 << 6
 
+FLAG2_FLURRY = 1 << 0
+FLAG2_BLINK = 1 << 1
+
 NFLAG_STAY = 1 << 0
 NFLAG_KILL = 1 << 1
 NFLAG_UNSUMMON = 1 << 2
@@ -264,19 +271,20 @@ NFLAG_DECIDED = 1 << 3
 NFLAG_SPAWNED = 1 << 4
 NFLAG_SPAWN_SKIP = 1 << 5
 
-NECRO_STAT_VEC = (1.0, 1.0, 0.0, 1.0, 0.7, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0)
-ZOMBIE_STAT_VEC = (1.0, 0.0, 0.1, 0.0, 0.1, 1.0 / 3.0, 1.0 / 3.0, 0.2, 0.0, 1.0, 0.0, 0.0, 1.0)
+NECRO_STAT_VEC = (1.0, 1.0, 0.0, 1.0, 0.7, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+ZOMBIE_STAT_VEC = (1.0, 0.0, 0.1, 0.0, 0.1, 1.0 / 3.0, 1.0 / 3.0, 0.2, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 CLASSIC_SLOT_STAT_VECS = (
     # Skeleton (K): atk=5, def=2, spd=1, rng=1, cost=4, reb=2, fly, pers
-    (1.0, 0.0, 0.5, 0.0, 0.2, 1.0 / 3.0, 1.0 / 3.0, 0.4, 0.2, 0.0, 1.0, 1.0, 0.0),
+    (1.0, 0.0, 0.5, 0.0, 0.2, 1.0 / 3.0, 1.0 / 3.0, 0.4, 0.2, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0),
     # Classic Serpent (R): atk=3, def=1, spd=2, rng=1, cost=4, reb=2 (classic spawn=false)
-    (1.0, 0.0, 0.3, 0.0, 0.1, 2.0 / 3.0, 1.0 / 3.0, 0.4, 0.2, 0.0, 0.0, 0.0, 0.0),
+    (1.0, 0.0, 0.3, 0.0, 0.1, 2.0 / 3.0, 1.0 / 3.0, 0.4, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
     # Warg (W): atk=1, def=1, spd=3, rng=1, cost=3, reb=1
-    (1.0, 0.0, 0.1, 0.0, 0.1, 3.0 / 3.0, 1.0 / 3.0, 0.3, 0.1, 0.0, 0.0, 0.0, 0.0),
+    (1.0, 0.0, 0.1, 0.0, 0.1, 3.0 / 3.0, 1.0 / 3.0, 0.3, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
     # Classic Ghost (G): atk=1, def=4, spd=1, rng=1, cost=3, reb=0, fly, pers
-    (1.0, 0.0, 0.1, 0.0, 0.4, 1.0 / 3.0, 1.0 / 3.0, 0.3, 0.0, 0.0, 1.0, 1.0, 0.0),
+    (1.0, 0.0, 0.1, 0.0, 0.4, 1.0 / 3.0, 1.0 / 3.0, 0.3, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0),
 )
 CLASSIC_ALL_STAT_VECS = (NECRO_STAT_VEC, ZOMBIE_STAT_VEC) + CLASSIC_SLOT_STAT_VECS
+assert all(len(v) == D_UNIT for v in CLASSIC_ALL_STAT_VECS)
 CLASSIC_BUYABLE_STAT_VECS = (ZOMBIE_STAT_VEC,) + CLASSIC_SLOT_STAT_VECS
 CLASSIC_KRWG_STAT_VECS = CLASSIC_SLOT_STAT_VECS
 
@@ -296,7 +304,7 @@ UNIT_DEF_DTYPE = np.dtype(
         ("cost", "u1"),
         ("rebate", "u1"),
         ("flags", "u1"),
-        ("pad", "u1"),
+        ("flags2", "u1"),
     ]
 )
 assert UNIT_DEF_DTYPE.itemsize == 8
@@ -415,9 +423,15 @@ def parse_stage_weights(spec):
 def _lview_fates_key(planes):
     """Exact per-cell enemy-fate bitmask [M, CELLS] uint8 from lview decision planes:
       - legacy 26-plane lview: planes 13..16 (`LV_FATE = 13`)
-      - arb24  47-plane lview: planes 28..31 (`LV_FATE_ARB = 28`)
+      - arb24 d_unit=13 47-plane lview: planes 28..31
+      - arb24 d_unit=15 53-plane lview: planes 32..35 (`LV_FATE_ARB = 32`)
     Bits: b0=TARGET_STAY, b1=TARGET_KILL, b2=TARGET_UNSUMMON."""
-    fate_off = LV_FATE_ARB if planes.shape[1] == T2_ARB_PLANES else LV_FATE
+    if planes.shape[1] == T2_ARB_PLANES:
+        fate_off = LV_FATE_ARB
+    elif planes.shape[1] == 3 * D_UNIT_LEGACY + 8:
+        fate_off = 2 * D_UNIT_LEGACY + 2
+    else:
+        fate_off = LV_FATE
     p = planes[:, fate_off : fate_off + LV_FATE_PLANES] > 0.5
     return (
         p[:, 0].to(torch.uint8)
@@ -2243,41 +2257,43 @@ def _make_terr_lut():
 
 
 def _arb_build_u26(tbl, necro_vec, zombie_vec):
-    """Build [B, 26, D_UNIT] unit stat table (0=Necro, 1=Zombie, 2..26=slots 0..23) without dynamic Shape ops."""
+    """Build [B, 26, d_unit] unit stat table (0=Necro, 1=Zombie, 2..26=slots 0..23) without dynamic Shape ops."""
     z1 = tbl[:, :1, :] * 0.0
     necro_b = z1 + necro_vec.to(dtype=tbl.dtype)
     zombie_b = z1 + zombie_vec.to(dtype=tbl.dtype)
     return torch.cat([necro_b, zombie_b, tbl], dim=1), z1
 
 
-def _arb_expand_base_planes(rboard, rterr, rtbl, eye53, terr_lut, necro_vec, zombie_vec):
-    """Static TRT-10-safe expansion of turn-start `(rboard[B,CELLS], rterr[B,CELLS], rtbl[B,24,13])`
-    into `[B, 28, N, N]` (`0..13` my stats, `13..26` opp stats, `26` grave, `27` water)
+def _arb_expand_base_planes(rboard, rterr, rtbl, eye53, terr_lut, necro_vec, zombie_vec, d_unit=D_UNIT):
+    """Static TRT-10-safe expansion of turn-start `(rboard[B,CELLS], rterr[B,CELLS], rtbl[B,24,d_unit])`
+    into `[B, 2*d_unit+2, N, N]` (`0..d` my stats, `d..2d` opp stats, `2d` grave, `2d+1` water)
     using `Gather(axis=0)` on static `EYE53` + `torch.bmm` (ZERO GatherElements, ZERO dynamic arange)."""
+    d = int(d_unit)
     u26, z1 = _arb_build_u26(rtbl, necro_vec, zombie_vec)
     z26 = u26 * 0.0
     z1_26 = torch.cat([z1, z1], dim=2)
-    cell_lut = torch.cat([z1_26, torch.cat([u26, z26], dim=2), torch.cat([z26, u26], dim=2)], dim=1)  # [B, 53, 26]
+    cell_lut = torch.cat([z1_26, torch.cat([u26, z26], dim=2), torch.cat([z26, u26], dim=2)], dim=1)  # [B, 53, 2*d]
     oh = eye53.to(dtype=rtbl.dtype).index_select(0, rboard.reshape(-1).long()).reshape(-1, CELLS, 53)
-    board_stats = torch.bmm(oh, cell_lut).transpose(1, 2).reshape(-1, 2 * D_UNIT, N, N)
+    board_stats = torch.bmm(oh, cell_lut).transpose(1, 2).reshape(-1, 2 * d, N, N)
     terr = terr_lut.to(dtype=rtbl.dtype).index_select(0, rterr.reshape(-1).long()).reshape(-1, CELLS, 2).transpose(1, 2).reshape(-1, 2, N, N)
     return torch.cat([board_stats, terr], dim=1), u26, z1
 
 
-def _arb_expand_t2_planes(rboard, rterr, rtbl, nfinal, nflags, eye53, eye27, terr_lut, flags_lut, necro_vec, zombie_vec):
-    """Static TRT-10-safe expansion of T2 arb node into `[B, 47, N, N]`:
-    `0..28` base, `28..31` fates, `31` decided, `32..45` final friendly stats, `45` spawned, `46` spawn_skip."""
-    base28, u26, z1 = _arb_expand_base_planes(rboard, rterr, rtbl, eye53, terr_lut, necro_vec, zombie_vec)
-    final_lut = torch.cat([z1, u26], dim=1)  # [B, 27, 13]
+def _arb_expand_t2_planes(rboard, rterr, rtbl, nfinal, nflags, eye53, eye27, terr_lut, flags_lut, necro_vec, zombie_vec, d_unit=D_UNIT):
+    """Static TRT-10-safe expansion of T2 arb node into `[B, 3*d_unit+8, N, N]`:
+    `0..2d+2` base, `2d+2..2d+5` fates, `2d+5` decided, `2d+6..3d+6` final friendly stats, `3d+6` spawned, `3d+7` spawn_skip."""
+    d = int(d_unit)
+    base_p, u26, z1 = _arb_expand_base_planes(rboard, rterr, rtbl, eye53, terr_lut, necro_vec, zombie_vec, d_unit=d)
+    final_lut = torch.cat([z1, u26], dim=1)  # [B, 27, d]
     oh_f = eye27.to(dtype=rtbl.dtype).index_select(0, nfinal.reshape(-1).long()).reshape(-1, CELLS, 27)
-    final_stats = torch.bmm(oh_f, final_lut).transpose(1, 2).reshape(-1, D_UNIT, N, N)
+    final_stats = torch.bmm(oh_f, final_lut).transpose(1, 2).reshape(-1, d, N, N)
     fl = flags_lut.to(dtype=rtbl.dtype).index_select(0, nflags.reshape(-1).long()).reshape(-1, CELLS, 6).transpose(1, 2).reshape(-1, 6, N, N)
-    return torch.cat([base28, fl[:, :4], final_stats, fl[:, 4:]], dim=1)
+    return torch.cat([base_p, fl[:, :4], final_stats, fl[:, 4:]], dim=1)
 
 
-def _arb_reinf_stat(reinf, tbl):
-    """Stat-weighted reinforcement sums `[B, 26]` (13 my + 13 opp) = `einsum('bsr,bsd->brd', reinf, tbl).flatten(1)`."""
-    return torch.bmm(reinf.to(dtype=tbl.dtype).transpose(1, 2), tbl).reshape(-1, 2 * D_UNIT)
+def _arb_reinf_stat(reinf, tbl, d_unit=D_UNIT):
+    """Stat-weighted reinforcement sums `[B, 2*d_unit]` (`d` my + `d` opp) = `einsum('bsr,bsd->brd', reinf, tbl).flatten(1)`."""
+    return torch.bmm(reinf.to(dtype=tbl.dtype).transpose(1, 2), tbl).reshape(-1, 2 * int(d_unit))
 
 
 class RosterT0Block(nn.Module):
@@ -2324,7 +2340,7 @@ class RosterT0Net(nn.Module):
     O(1) init so step-1 updates into zero-init T1/T2 receiving projections immediately unlock T0 gradients.
     """
 
-    def __init__(self, dim=T0_DIM, heads=T0_HEADS, ffn_dim=T0_FFN, layers=T0_LAYERS, ctx_dim=T0_CTX_DIM, slot_dim=T0_SLOT_DIM):
+    def __init__(self, dim=T0_DIM, heads=T0_HEADS, ffn_dim=T0_FFN, layers=T0_LAYERS, ctx_dim=T0_CTX_DIM, slot_dim=T0_SLOT_DIM, d_unit=D_UNIT):
         super().__init__()
         self.dim = int(dim)
         self.heads = int(heads)
@@ -2332,7 +2348,9 @@ class RosterT0Net(nn.Module):
         self.layers = int(layers)
         self.ctx_dim = int(ctx_dim)
         self.slot_dim = int(slot_dim)
-        self.in_proj = nn.Linear(ROSTER_STATIC_DIM, self.dim)
+        self.d_unit = int(d_unit)
+        self.roster_static_dim = self.d_unit + 2
+        self.in_proj = nn.Linear(self.roster_static_dim, self.dim)
         self.slot_pos = nn.Parameter(torch.zeros(1, MAX_ROSTER_SLOTS, self.dim))
         self.blocks = nn.ModuleList([RosterT0Block(self.dim, self.heads, self.ffn_dim) for _ in range(self.layers)])
         self.ctx_slot = nn.Linear(self.dim, 16)
@@ -2372,7 +2390,7 @@ class PosNetArb(nn.Module):
     with static TRT-10 on-GPU stat expansion (`EYE53 + bmm`), `reinf_stat` border-exact stem channels,
     and zero-init receiving projections for `t0_ctx` and ordered `rreinf`."""
 
-    def __init__(self, ch, blocks, hex_planes=False, rich_head=False, pos_tf=0, heads=0):
+    def __init__(self, ch, blocks, hex_planes=False, rich_head=False, pos_tf=0, heads=0, d_unit=D_UNIT):
         super().__init__()
         self.ch = int(ch)
         self.n_blocks = int(blocks)
@@ -2380,17 +2398,19 @@ class PosNetArb(nn.Module):
         self.hex_planes = bool(hex_planes)
         self.rich_head = bool(rich_head)
         self.pos_tf = int(pos_tf)
+        self.d_unit = int(d_unit)
+        self.board_planes = 2 * self.d_unit + 2
         self.n_scalars = N_GLOBAL_SCALARS
         self.pos_scalars = ARB_POS_SCALARS
-        # Stem input channel layout:
-        #   0..28  : board planes (13 my, 13 opp, grave, water)
-        #   28..43 : 15 pos global scalars (rscal[0..9] + rscal[12..18])
-        #   43..69 : 26 stat-weighted reinforcement sums (13 my + 13 opp)
-        #   69     : constant ones plane
-        #   [70..73: optional 3 hex geometry planes]
-        #   off..off+32   : rt0_ctx (32, zero-init in stem[0].weight)
-        #   off+32..off+48: rreinf_proj(rreinf) (16, Kaiming-init proj -> zero-init in stem[0].weight)
-        self.base_in_ch = POS_ARB_BOARD_PLANES + ARB_POS_SCALARS + 2 * D_UNIT + 1 + (HEX_PLANES_COUNT if self.hex_planes else 0)
+        # Stem input channel layout (d = self.d_unit; default 15 -> 126+H, legacy 13 -> 118+H):
+        #   0..2d+2        : board planes (d my, d opp, grave, water)
+        #   2d+2..2d+17    : 15 pos global scalars (rscal[0..9] + rscal[12..18])
+        #   2d+17..4d+17   : 2d stat-weighted reinforcement sums (d my + d opp)
+        #   4d+17          : constant ones plane
+        #   [4d+18..4d+21  : optional 3 hex geometry planes]
+        #   off..off+32    : rt0_ctx (32, zero-init in stem[0].weight)
+        #   off+32..off+48 : rreinf_proj(rreinf) (16, Kaiming-init proj -> zero-init in stem[0].weight)
+        self.base_in_ch = self.board_planes + ARB_POS_SCALARS + 2 * self.d_unit + 1 + (HEX_PLANES_COUNT if self.hex_planes else 0)
         in_ch = self.base_in_ch + T0_CTX_DIM + ARB_REINF_ORD_DIM
         self.stem = nn.Sequential(
             nn.Conv2d(in_ch, self.ch, 3, padding=1, bias=False), norm2d(self.ch), nn.ReLU()
@@ -2413,8 +2433,8 @@ class PosNetArb(nn.Module):
 
         self.register_buffer("eye53", torch.eye(53, dtype=torch.float32), persistent=False)
         self.register_buffer("terr_lut", _make_terr_lut(), persistent=False)
-        self.register_buffer("necro_vec", torch.tensor(NECRO_STAT_VEC, dtype=torch.float32).view(1, 1, D_UNIT), persistent=False)
-        self.register_buffer("zombie_vec", torch.tensor(ZOMBIE_STAT_VEC, dtype=torch.float32).view(1, 1, D_UNIT), persistent=False)
+        self.register_buffer("necro_vec", torch.tensor(NECRO_STAT_VEC[: self.d_unit], dtype=torch.float32).view(1, 1, self.d_unit), persistent=False)
+        self.register_buffer("zombie_vec", torch.tensor(ZOMBIE_STAT_VEC[: self.d_unit], dtype=torch.float32).view(1, 1, self.d_unit), persistent=False)
         if self.hex_planes:
             self.register_buffer("hex_geom", make_hex_planes(N), persistent=False)
 
@@ -2423,21 +2443,24 @@ class PosNetArb(nn.Module):
         rtbl_d = rtbl.to(dtype=dtype)
         rreinf_d = rreinf.to(dtype=dtype)
         rt0_d = rt0_ctx.to(dtype=dtype)
-        base28, _, _ = _arb_expand_base_planes(rboard, rterr, rtbl_d, self.eye53, self.terr_lut, self.necro_vec, self.zombie_vec)
-        reinf_stat = _arb_reinf_stat(rreinf_d, rtbl_d)  # [B, 26]
+        base_p, _, _ = _arb_expand_base_planes(
+            rboard, rterr, rtbl_d, self.eye53, self.terr_lut, self.necro_vec, self.zombie_vec, d_unit=self.d_unit
+        )
+        reinf_stat = _arb_reinf_stat(rreinf_d, rtbl_d, d_unit=self.d_unit)  # [B, 2*d_unit]
         sc_pos = torch.cat([rscal[:, :9], rscal[:, 12:18]], dim=1)  # [B, 15]
         reinf_ord = self.rreinf_proj(rreinf_d.reshape(-1, MAX_ROSTER_SLOTS * 2))  # [B, 16]
         ones = (rscal[:, :1] * 0.0 + 1.0)
-        sc_vec = torch.cat([sc_pos, reinf_stat, ones], dim=1)  # [B, 42]
-        sc_planes = sc_vec.reshape(-1, ARB_POS_SCALARS + 2 * D_UNIT + 1, 1, 1).expand(-1, ARB_POS_SCALARS + 2 * D_UNIT + 1, N, N)
+        sc_vec = torch.cat([sc_pos, reinf_stat, ones], dim=1)  # [B, 15 + 2*d_unit + 1]
+        sc_ch = ARB_POS_SCALARS + 2 * self.d_unit + 1
+        sc_planes = sc_vec.reshape(-1, sc_ch, 1, 1).expand(-1, sc_ch, N, N)
         ctx_vec = torch.cat([rt0_d, reinf_ord], dim=1)  # [B, 48]
         ctx_planes = ctx_vec.reshape(-1, T0_CTX_DIM + ARB_REINF_ORD_DIM, 1, 1).expand(-1, T0_CTX_DIM + ARB_REINF_ORD_DIM, N, N)
         if self.hex_planes:
             hex_p = self.hex_geom.to(dtype=dtype) + (rscal[:, :1] * 0.0).reshape(-1, 1, 1, 1)
-            inp = torch.cat([base28, sc_planes, hex_p, ctx_planes], dim=1)
+            inp = torch.cat([base_p, sc_planes, hex_p, ctx_planes], dim=1)
         else:
-            inp = torch.cat([base28, sc_planes, ctx_planes], dim=1)
-        return inp, base28, reinf_stat
+            inp = torch.cat([base_p, sc_planes, ctx_planes], dim=1)
+        return inp, base_p, reinf_stat
 
     def forward_trunk_with_base(self, rboard, rterr, rscal, rreinf, rtbl, rt0_ctx):
         inp, base28, reinf_stat = self.inputs_with_base(rboard, rterr, rscal, rreinf, rtbl, rt0_ctx)
@@ -2495,12 +2518,13 @@ class SpawnGather(nn.Module):
          and zero-init `b_sp`), exact `0.0` at step 0 with O(1) step-1 gradients (no dead saddle).
     """
 
-    def __init__(self, ch, slot_dim=T0_SLOT_DIM, dim=16):
+    def __init__(self, ch, slot_dim=T0_SLOT_DIM, dim=16, d_unit=D_UNIT):
         super().__init__()
         self.dim = int(dim)
+        self.d_unit = int(d_unit)
         # 1. Stat-linear skip (zero-init from scratch; filled by pinv in upgrade_to_arb24.py)
-        self.stat_q = nn.Conv2d(ch, 2 * D_UNIT, 1, bias=False)
-        self.stat_b = nn.Linear(D_UNIT, 2, bias=False)
+        self.stat_q = nn.Conv2d(ch, 2 * self.d_unit, 1, bias=False)
+        self.stat_b = nn.Linear(self.d_unit, 2, bias=False)
         nn.init.zeros_(self.stat_q.weight)
         nn.init.zeros_(self.stat_b.weight)
         # 2. Contextual [t0_slot(32), nreinf(2)] branch
@@ -2515,7 +2539,7 @@ class SpawnGather(nn.Module):
         d = self.dim
         dt = y.dtype
         tbl_d = tbl.to(dtype=dt)
-        sq = self.stat_q(y).reshape(-1, 2, D_UNIT, CELLS).transpose(2, 3)  # [B, 2, CELLS, 13]
+        sq = self.stat_q(y).reshape(-1, 2, self.d_unit, CELLS).transpose(2, 3)  # [B, 2, CELLS, d_unit]
         sb = self.stat_b(tbl_d).transpose(1, 2).unsqueeze(2)  # [B, 2, 1, 24]
         d_stat = torch.matmul(sq, tbl_d.transpose(1, 2).unsqueeze(1)) + sb  # [B, 2, CELLS, 24]
 
@@ -2546,11 +2570,15 @@ class T2NetArb(nn.Module):
         vhead_res=False,
         kid_move_gather=False,
         kid_adv=False,
+        d_unit=D_UNIT,
     ):
         super().__init__()
         assert lview, "T2NetArb requires lview=True"
         self.c_trunk = int(c_trunk)
         self.ch = int(ch)
+        self.d_unit = int(d_unit)
+        self.board_planes = 2 * self.d_unit + 2
+        self.t2_planes = 3 * self.d_unit + 8
         self.n_scalars = N_GLOBAL_SCALARS
         self.lview = True
         self.energy_arch = energy_arch
@@ -2559,8 +2587,8 @@ class T2NetArb(nn.Module):
         self.slots = LV_SLOTS_ARB
         self.n_scalar = 3
 
-        # inp[0] channels: h(c_trunk) + planes(47) + nscal(18) + reinf_stat(26)
-        in_ch = self.c_trunk + T2_ARB_PLANES + N_GLOBAL_SCALARS + 2 * D_UNIT
+        # inp[0] channels: h(c_trunk) + planes(3*d_unit+8) + nscal(18) + reinf_stat(2*d_unit)
+        in_ch = self.c_trunk + self.t2_planes + N_GLOBAL_SCALARS + 2 * self.d_unit
         self.inp = nn.Sequential(
             nn.Conv2d(in_ch, self.ch, 1, bias=False), norm2d(self.ch), nn.ReLU()
         )
@@ -2575,7 +2603,7 @@ class T2NetArb(nn.Module):
         )
         self.kid = nn.Conv2d(self.ch, 2 * LV_SLOTS_ARB, 1)
         self.move_gather = MoveGather(self.ch, dim=16) if kid_move_gather else None
-        self.spawn_gather = SpawnGather(self.ch, slot_dim=T0_SLOT_DIM, dim=16)
+        self.spawn_gather = SpawnGather(self.ch, slot_dim=T0_SLOT_DIM, dim=16, d_unit=self.d_unit)
         self.vconv = nn.Sequential(nn.Conv2d(self.ch, 4, 1, bias=False), norm2d(4), nn.ReLU())
         self.vfc = nn.Sequential(nn.Linear(4 * CELLS, 64), nn.ReLU(), nn.Linear(64, self.n_scalar))
         self.vhead_res = Conv3x3PoolHead(self.ch, out_dim=self.n_scalar, zero_init=True) if vhead_res else None
@@ -2601,8 +2629,8 @@ class T2NetArb(nn.Module):
         self.register_buffer("eye27", torch.eye(27, dtype=torch.float32), persistent=False)
         self.register_buffer("terr_lut", _make_terr_lut(), persistent=False)
         self.register_buffer("flags_lut", _make_flags_lut(), persistent=False)
-        self.register_buffer("necro_vec", torch.tensor(NECRO_STAT_VEC, dtype=torch.float32).view(1, 1, D_UNIT), persistent=False)
-        self.register_buffer("zombie_vec", torch.tensor(ZOMBIE_STAT_VEC, dtype=torch.float32).view(1, 1, D_UNIT), persistent=False)
+        self.register_buffer("necro_vec", torch.tensor(NECRO_STAT_VEC[: self.d_unit], dtype=torch.float32).view(1, 1, self.d_unit), persistent=False)
+        self.register_buffer("zombie_vec", torch.tensor(ZOMBIE_STAT_VEC[: self.d_unit], dtype=torch.float32).view(1, 1, self.d_unit), persistent=False)
         root_mask = torch.ones(1, N_GLOBAL_SCALARS, dtype=torch.float32)
         root_mask[0, 9:12] = 0.0  # T2-only stage scalars zeroed at turn start
         self.register_buffer("root_scal_mask", root_mask, persistent=False)
@@ -2631,12 +2659,14 @@ class T2NetArb(nn.Module):
         return _arb_expand_t2_planes(
             rboard, rterr, rtbl, nfinal, nflags,
             self.eye53, self.eye27, self.terr_lut, self.flags_lut, self.necro_vec, self.zombie_vec,
+            d_unit=self.d_unit,
         )
 
     def forward_features_from_planes(self, h, planes47, nscal, reinf_stat, nreinf, t0_ctx):
         dt = h.dtype
-        sc_all = torch.cat([nscal.to(dtype=dt), reinf_stat.to(dtype=dt)], dim=1)  # [B, 44]
-        sc_planes = sc_all.reshape(-1, N_GLOBAL_SCALARS + 2 * D_UNIT, 1, 1).expand(-1, N_GLOBAL_SCALARS + 2 * D_UNIT, N, N)
+        sc_all = torch.cat([nscal.to(dtype=dt), reinf_stat.to(dtype=dt)], dim=1)  # [B, 18 + 2*d_unit]
+        sc_ch = N_GLOBAL_SCALARS + 2 * self.d_unit
+        sc_planes = sc_all.reshape(-1, sc_ch, 1, 1).expand(-1, sc_ch, N, N)
         pre_bn = self.inp[0](torch.cat([h, planes47.to(dtype=dt), sc_planes], dim=1)) + self._ctx_bias(t0_ctx, nreinf, dt)
         return self.blocks(self.inp[2](self.inp[1](pre_bn)))
 
@@ -2644,13 +2674,13 @@ class T2NetArb(nn.Module):
         dt = h.dtype
         rtbl_d = rtbl.to(dtype=dt)
         planes47 = self.expand_planes(rboard, rterr, rtbl_d, nfinal, nflags)
-        reinf_stat = _arb_reinf_stat(nreinf.to(dtype=dt), rtbl_d)
+        reinf_stat = _arb_reinf_stat(nreinf.to(dtype=dt), rtbl_d, d_unit=self.d_unit)
         return self.forward_features_from_planes(h, planes47, nscal, reinf_stat, nreinf, t0_ctx)
 
     def forward_root_from_base(self, h, base28, reinf_stat, rscal, rreinf, rt0_ctx):
-        """Turn-start root value (`v_node, v_pos`) reusing already-expanded `base28` and `reinf_stat`."""
+        """Turn-start root value (`v_node, v_pos`) reusing already-expanded `base_p` and `reinf_stat`."""
         dt = h.dtype
-        z_dec = (rscal[:, :1].to(dtype=dt) * 0.0).reshape(-1, 1, 1, 1).expand(-1, T2_ARB_PLANES - POS_ARB_BOARD_PLANES, N, N)
+        z_dec = (rscal[:, :1].to(dtype=dt) * 0.0).reshape(-1, 1, 1, 1).expand(-1, self.t2_planes - self.board_planes, N, N)
         planes47 = torch.cat([base28.to(dtype=dt), z_dec], dim=1)
         rscal_root = rscal.to(dtype=dt) * self.root_scal_mask.to(dtype=dt)
         y = self.forward_features_from_planes(h, planes47, rscal_root, reinf_stat, rreinf, rt0_ctx)
@@ -2663,11 +2693,13 @@ class T2NetArb(nn.Module):
         return sv[:, 0], sv[:, 1]
 
     def forward_root(self, h, rboard, rterr, rtbl, rt0_ctx, rreinf, rscal):
-        """Turn-start root value (`v_node, v_pos`): zeroed T2 decision planes `28..47` and stage scalars `9..12`."""
+        """Turn-start root value (`v_node, v_pos`): zeroed T2 decision planes and stage scalars `9..12`."""
         dt = h.dtype
         rtbl_d = rtbl.to(dtype=dt)
-        base28, _, _ = _arb_expand_base_planes(rboard, rterr, rtbl_d, self.eye53, self.terr_lut, self.necro_vec, self.zombie_vec)
-        reinf_stat = _arb_reinf_stat(rreinf.to(dtype=dt), rtbl_d)
+        base28, _, _ = _arb_expand_base_planes(
+            rboard, rterr, rtbl_d, self.eye53, self.terr_lut, self.necro_vec, self.zombie_vec, d_unit=self.d_unit
+        )
+        reinf_stat = _arb_reinf_stat(rreinf.to(dtype=dt), rtbl_d, d_unit=self.d_unit)
         return self.forward_root_from_base(h, base28, reinf_stat, rscal, rreinf, rt0_ctx)
 
     def forward_energy(self, h_roots, grp, planes47, nscal, nreinf, tbl, t0_ctx, detach=False):
@@ -2678,10 +2710,10 @@ class T2NetArb(nn.Module):
             c = h_roots.shape[1]
             dt = h_roots.dtype
             yh = F.conv2d(h_roots, w[:, :c])
-            yp = F.conv2d(planes47.to(dtype=dt), w[:, c : c + T2_ARB_PLANES])
-            reinf_stat = _arb_reinf_stat(nreinf.to(dtype=dt), tbl.to(dtype=dt))
+            yp = F.conv2d(planes47.to(dtype=dt), w[:, c : c + self.t2_planes])
+            reinf_stat = _arb_reinf_stat(nreinf.to(dtype=dt), tbl.to(dtype=dt), d_unit=self.d_unit)
             sc_all = torch.cat([nscal.to(dtype=dt), reinf_stat], dim=1)
-            ys = F.linear(sc_all, w[:, c + T2_ARB_PLANES :, 0, 0]).reshape(-1, self.ch, 1, 1)
+            ys = F.linear(sc_all, w[:, c + self.t2_planes :, 0, 0]).reshape(-1, self.ch, 1, 1)
             yc = self._ctx_bias(t0_ctx, nreinf, dt)
             y = self.blocks(self.inp[2](self.inp[1](yh[grp] + yp + ys + yc)))
         if detach:
@@ -2751,7 +2783,8 @@ class T2NetArb(nn.Module):
             sv = self._scalar_values(y)
             sv = torch.cat([sv[:, :2], self.ehead(y)], 1)
         if self.kid_adv:
-            vlog = vlog.float() + sv[:, 0].detach().float()[:, None]
+            out_dt = torch.float64 if vlog.dtype == torch.float64 else torch.float32
+            vlog = vlog.to(out_dt) + sv[:, 0].detach().to(out_dt)[:, None]
         return logit, vlog, sv[:, 0], sv[:, 1:]
 
 
@@ -2841,17 +2874,20 @@ def fold_t2_arb_weights(t2):
     if t2.inp[0].bias is not None:
         shift = shift + t2.inp[0].bias.detach().float() * scale
 
-    w_eff = w * scale[:, None]  # [ch, c_trunk + 91]
+    w_eff = w * scale[:, None]  # [ch, c_trunk + 5*d_unit + 26]
     c = int(t2.c_trunk)
+    d = int(t2.d_unit)
+    pos_board = 2 * d + 2
+    t2_planes = 3 * d + 8
     w_h = w_eff[:, 0:c]
-    w_base = w_eff[:, c : c + POS_ARB_BOARD_PLANES]  # 28
-    off = c + POS_ARB_BOARD_PLANES
+    w_base = w_eff[:, c : c + pos_board]
+    off = c + pos_board
     w_fl0 = w_eff[:, off : off + 4]
-    w_final = w_eff[:, off + 4 : off + 4 + D_UNIT]
-    w_fl1 = w_eff[:, off + 4 + D_UNIT : off + 6 + D_UNIT]
-    off2 = c + T2_ARB_PLANES
+    w_final = w_eff[:, off + 4 : off + 4 + d]
+    w_fl1 = w_eff[:, off + 4 + d : off + 6 + d]
+    off2 = c + t2_planes
     w_scal = w_eff[:, off2 : off2 + N_GLOBAL_SCALARS]
-    w_reinf_stat = w_eff[:, off2 + N_GLOBAL_SCALARS : off2 + N_GLOBAL_SCALARS + 2 * D_UNIT]
+    w_reinf_stat = w_eff[:, off2 + N_GLOBAL_SCALARS : off2 + N_GLOBAL_SCALARS + 2 * d]
 
     w_flags = torch.cat([w_fl0, w_fl1], dim=1)  # [ch, 6]
     flags_48_lut = t2.flags_lut.detach().float().to(w.device) @ w_flags.T  # [64, ch]
@@ -2939,14 +2975,17 @@ class T0ExportFolded(nn.Module):
         super().__init__()
         self.t0_net = t0_net
         self.ch = int(t2.ch)
+        self.d_unit = int(t0_net.d_unit)
+        assert self.d_unit == int(t2.d_unit), (self.d_unit, t2.d_unit)
+        assert self.d_unit <= D_UNIT_PAD, (self.d_unit, D_UNIT_PAD)
         self.fp16_out = bool(fp16_out)
         f = fold_t2_arb_weights(t2) if folded is None else folded
         dev = f["w_final"].device
         self.register_buffer("necro_vec", t2.necro_vec.detach().float().to(dev).clone(), persistent=False)
         self.register_buffer("zombie_vec", t2.zombie_vec.detach().float().to(dev).clone(), persistent=False)
-        self.register_buffer("w_final_t", f["w_final"].T.clone(), persistent=False)  # [13, ch]
-        self.register_buffer("w_reinf_my_t", f["w_reinf_stat"][:, :D_UNIT].T.clone(), persistent=False)  # [13, ch]
-        self.register_buffer("w_reinf_opp_t", f["w_reinf_stat"][:, D_UNIT:].T.clone(), persistent=False)  # [13, ch]
+        self.register_buffer("w_final_t", f["w_final"].T.clone(), persistent=False)  # [d_unit, ch]
+        self.register_buffer("w_reinf_my_t", f["w_reinf_stat"][:, : self.d_unit].T.clone(), persistent=False)  # [d_unit, ch]
+        self.register_buffer("w_reinf_opp_t", f["w_reinf_stat"][:, self.d_unit :].T.clone(), persistent=False)  # [d_unit, ch]
         self.register_buffer("w_reinf_ord_t", f["w_reinf_ord"].T.unsqueeze(0).clone(), persistent=False)  # [1, 48, ch]
         fc = t2.spawn_gather.slot_fc
         self.register_buffer("slot_fc_w", fc.weight.detach().float().to(dev)[:, :T0_SLOT_DIM].clone(), persistent=False)
@@ -2964,10 +3003,10 @@ class T0ExportFolded(nn.Module):
         t0_ctx, t0_slot = self.t0_net(rs)
         t0_ctx = t0_ctx.float()
         t0_slot = t0_slot.float()
-        tbl = rs[:, :, :D_UNIT]  # [B, 24, 13]
+        tbl = rs[:, :, : self.d_unit]  # [B, 24, d_unit]
 
         u26, z1 = _arb_build_u26(tbl, self.necro_vec, self.zombie_vec)
-        final_lut = torch.cat([z1, u26], dim=1)  # [B, 27, 13]
+        final_lut = torch.cat([z1, u26], dim=1)  # [B, 27, d_unit]
         r_final48 = torch.matmul(final_lut, self.w_final_t)  # [B, 27, ch]
 
         m_my = torch.matmul(tbl, self.w_reinf_my_t)  # [B, 24, ch]
@@ -2975,8 +3014,12 @@ class T0ExportFolded(nn.Module):
         m_stat = torch.stack([m_my, m_opp], dim=2).reshape(-1, MAX_ROSTER_SLOTS * 2, self.ch)
         r_reinf48 = m_stat + self.w_reinf_ord_t  # [B, 48, ch]
 
-        pad3 = tbl[:, :, : (D_UNIT_PAD - D_UNIT)] * 0.0  # [B, 24, 3]
-        r_tbl16 = torch.cat([tbl, pad3], dim=2)  # [B, 24, 16]
+        pad_w = D_UNIT_PAD - self.d_unit
+        if pad_w > 0:
+            pad_z = tbl[:, :, :pad_w] * 0.0  # [B, 24, D_UNIT_PAD - d_unit]
+            r_tbl16 = torch.cat([tbl, pad_z], dim=2)  # [B, 24, 16]
+        else:
+            r_tbl16 = tbl
 
         r_slot_fc = F.linear(t0_slot, self.slot_fc_w, self.slot_fc_b)  # [B, 24, 32]
         r_stat_b = F.linear(tbl, self.stat_b_w, self.stat_b_b)  # [B, 24, 2]
@@ -3187,10 +3230,15 @@ class Tier2ExportArbFolded(nn.Module):
         self.register_buffer("w_kid", torch.stack([w_k[:LV_SLOTS_ARB], w_k[LV_SLOTS_ARB:]], dim=1), persistent=False)
         self.register_buffer("b_kid", torch.stack([b_k[:LV_SLOTS_ARB], b_k[LV_SLOTS_ARB:]], dim=1), persistent=False)
 
-        # Pad SpawnGather.stat_q from 13 -> 16 (3 trailing zeros matching utbl16)
-        sq_w = t2.spawn_gather.stat_q.weight.detach().float().to(dev)[:, :, 0, 0].reshape(2, D_UNIT, self.ch)
-        sq_pad = torch.zeros(2, D_UNIT_PAD - D_UNIT, self.ch, dtype=torch.float32, device=dev)
-        sq_w16 = torch.cat([sq_w, sq_pad], dim=1).reshape(2 * D_UNIT_PAD, self.ch)  # [32, ch]
+        # Pad SpawnGather.stat_q from d_unit -> D_UNIT_PAD=16 (trailing zeros matching utbl16)
+        d = int(t2.d_unit)
+        assert d <= D_UNIT_PAD, (d, D_UNIT_PAD)
+        sq_w = t2.spawn_gather.stat_q.weight.detach().float().to(dev)[:, :, 0, 0].reshape(2, d, self.ch)
+        if D_UNIT_PAD > d:
+            sq_pad = torch.zeros(2, D_UNIT_PAD - d, self.ch, dtype=torch.float32, device=dev)
+            sq_w16 = torch.cat([sq_w, sq_pad], dim=1).reshape(2 * D_UNIT_PAD, self.ch)  # [32, ch]
+        else:
+            sq_w16 = sq_w.reshape(2 * D_UNIT_PAD, self.ch)
 
         if t2.move_gather is not None:
             mv_q_w = t2.move_gather.q.weight.detach().float().to(dev)[:, :, 0, 0]  # [32, ch]
@@ -3316,7 +3364,8 @@ def export_t0_onnx(t0_net, out_path, dev):
     """Export legacy (unfolded) `t0.onnx` in fp32 (CPU EP at inference)."""
     t0_net.eval()
     b = 2
-    rs = torch.zeros(b, MAX_ROSTER_SLOTS, ROSTER_STATIC_DIM, dtype=torch.float32, device=dev)
+    rs_dim = int(t0_net.roster_static_dim)
+    rs = torch.zeros(b, MAX_ROSTER_SLOTS, rs_dim, dtype=torch.float32, device=dev)
     torch.onnx.export(
         T0Export(t0_net).to(dev).eval(),
         (rs,),
@@ -3334,7 +3383,8 @@ def export_t0_onnx_folded(t0_net, t2, out_path, dev, folded=None):
     t0_net.eval()
     t2.eval()
     b = 2
-    rs = torch.zeros(b, MAX_ROSTER_SLOTS, ROSTER_STATIC_DIM, dtype=torch.float32, device=dev)
+    rs_dim = int(t0_net.roster_static_dim)
+    rs = torch.zeros(b, MAX_ROSTER_SLOTS, rs_dim, dtype=torch.float32, device=dev)
     torch.onnx.export(
         T0ExportFolded(t0_net, t2, folded=folded).to(dev).eval(),
         (rs,),
@@ -3361,6 +3411,7 @@ def export_tier2_onnx_arb(t2, c_trunk, out_path, dev):
     t2.eval()
     u, b, k = 8, 16, 24
     c = int(c_trunk)
+    d = int(t2.d_unit)
     torch.onnx.export(
         Tier2ExportArb(t2).to(dev).eval(),
         (
@@ -3368,7 +3419,7 @@ def export_tier2_onnx_arb(t2, c_trunk, out_path, dev):
             torch.zeros(b, dtype=torch.int32, device=dev),
             torch.zeros(u, CELLS, dtype=torch.int32, device=dev),
             torch.zeros(u, CELLS, dtype=torch.int32, device=dev),
-            torch.zeros(u, MAX_ROSTER_SLOTS, D_UNIT, dtype=torch.float32, device=dev),
+            torch.zeros(u, MAX_ROSTER_SLOTS, d, dtype=torch.float32, device=dev),
             torch.zeros(u, T0_CTX_DIM, dtype=torch.float32, device=dev),
             torch.zeros(u, MAX_ROSTER_SLOTS, T0_SLOT_DIM, dtype=torch.float32, device=dev),
             torch.zeros(b, CELLS, dtype=torch.int32, device=dev),
@@ -3527,7 +3578,8 @@ def load_t1_cal_inputs(t0_net, data_dirs, n_samples=T1_INT8_CAL_SAMPLES, n_eval=
     """Load real `arb24` T1 (`MSTA`, `stage == 0`) records from `data_dirs`, run `t0_net` in eval FP32,
     and return `cal_inputs` (or `(cal_inputs, eval_inputs, eval_is_disjoint)` when `n_eval > 0`)."""
     dirs = [data_dirs] if isinstance(data_dirs, str) else list(data_dirs)
-    bank = RosterBank()
+    d_unit = int(t0_net.d_unit)
+    bank = RosterBank(d_unit=d_unit)
     recs, rids, _ = load_t1_arb(dirs, bank)
     if len(recs):
         keep = recs["stage"] == 0
@@ -3545,7 +3597,7 @@ def load_t1_cal_inputs(t0_net, data_dirs, n_samples=T1_INT8_CAL_SAMPLES, n_eval=
 
     def _pack(idxs):
         sub = recs[idxs]
-        rs = stat_np[rids[idxs]]  # [M, 24, 15] float32
+        rs = stat_np[rids[idxs]]  # [M, 24, d_unit + 2] float32
         was_train = t0_net.training
         t0_net.eval()
         ctx_parts = []
@@ -3562,7 +3614,7 @@ def load_t1_cal_inputs(t0_net, data_dirs, n_samples=T1_INT8_CAL_SAMPLES, n_eval=
             "rterr": np.ascontiguousarray(sub["rterr"], dtype=np.int32),
             "rscal": np.ascontiguousarray(sub["rscal"], dtype=np.float32),
             "rreinf": np.ascontiguousarray(sub["rreinf"], dtype=np.float32),
-            "rtbl": np.ascontiguousarray(rs[:, :, :D_UNIT], dtype=np.float32),
+            "rtbl": np.ascontiguousarray(rs[:, :, :d_unit], dtype=np.float32),
             "rt0_ctx": np.ascontiguousarray(np.concatenate(ctx_parts, axis=0), dtype=np.float32),
         }
 
@@ -3728,6 +3780,10 @@ def export_onnx_arb(
     t0_net.eval()
     trunk.eval()
     t2.eval()
+    d_unit = int(t0_net.d_unit)
+    assert int(trunk.net.d_unit) == d_unit and int(t2.d_unit) == d_unit, (
+        d_unit, trunk.net.d_unit, t2.d_unit
+    )
     c = trunk.net.stem[0].out_channels
     b = 16
     t1_inputs = (
@@ -3735,7 +3791,7 @@ def export_onnx_arb(
         torch.zeros(b, CELLS, dtype=torch.int32, device=dev),
         torch.zeros(b, N_GLOBAL_SCALARS, dtype=torch.float32, device=dev),
         torch.zeros(b, MAX_ROSTER_SLOTS, 2, dtype=torch.float32, device=dev),
-        torch.zeros(b, MAX_ROSTER_SLOTS, D_UNIT, dtype=torch.float32, device=dev),
+        torch.zeros(b, MAX_ROSTER_SLOTS, d_unit, dtype=torch.float32, device=dev),
         torch.zeros(b, T0_CTX_DIM, dtype=torch.float32, device=dev),
     )
     t1_dyn = {
@@ -3793,7 +3849,8 @@ def export_onnx_arb(
         "t0_slot_dim": T0_SLOT_DIM,
         "lv_slots": LV_SLOTS_ARB,
         "n_global_scalars": N_GLOBAL_SCALARS,
-        "d_unit": D_UNIT,
+        "d_unit": int(d_unit),
+        "d_unit_pad": int(D_UNIT_PAD),
         "max_roster_slots": MAX_ROSTER_SLOTS,
         "max_kids": ARB_MAX_KIDS,
         "lview": True,
@@ -3802,7 +3859,7 @@ def export_onnx_arb(
     if folded:
         meta["arb_folded"] = True
         meta["c_hs"] = int(t2.ch)
-        meta["d_unit_pad"] = D_UNIT_PAD
+        meta["d_unit_pad"] = int(D_UNIT_PAD)
     if t1_int8:
         meta["t1_int8"] = True
     if value_prior_tau > 0:
@@ -3844,10 +3901,10 @@ def resolve_t0_path(t0_arg="", init_arg="", t1_arg=""):
     return ""
 
 
-def build_t1_arb(arch, hex_planes=False, rich_head=False, pos_tf=0):
+def build_t1_arb(arch, hex_planes=False, rich_head=False, pos_tf=0, d_unit=D_UNIT):
     body = arch[4:] if arch.startswith("pos:") else arch[4:] if arch.startswith("res:") else arch
     ch, blocks, heads = parse_arch(body)
-    return PosNetArb(ch, blocks, hex_planes=hex_planes, rich_head=rich_head, pos_tf=pos_tf, heads=heads)
+    return PosNetArb(ch, blocks, hex_planes=hex_planes, rich_head=rich_head, pos_tf=pos_tf, heads=heads, d_unit=d_unit)
 
 
 def _fp32():
@@ -5613,18 +5670,22 @@ def _resolve_rosters_path(chunk_path):
     raise FileNotFoundError(f"missing MLRS roster sidecar for {chunk_path} (tried {cand} and {fallback})")
 
 
-def unit_defs_to_stat_vecs(slots_arr):
-    """Convert structured `UNIT_DEF_DTYPE` array `[..., 24]` -> `float32[..., 24, 13]`."""
+def unit_defs_to_stat_vecs(slots_arr, d_unit=None):
+    """Convert structured `UNIT_DEF_DTYPE` array `[..., 24]` -> `float32[..., 24, d_unit]` (default `D_UNIT = 15`)."""
+    d = D_UNIT if d_unit is None else int(d_unit)
     slots = np.asarray(slots_arr, dtype=UNIT_DEF_DTYPE)
-    out = np.zeros(slots.shape + (D_UNIT,), dtype=np.float32)
+    out = np.zeros(slots.shape + (d,), dtype=np.float32)
     flags = slots["flags"]
+    flags2 = slots["flags2"]
     occ = (flags & UNIT_FLAG_OCCUPIED) != 0
     occ_f = occ.astype(np.float32)
-    is_unsummon = ((flags & UNIT_FLAG_UNSUMMON) != 0).astype(np.float32)
+    is_unsummon = (flags & UNIT_FLAG_UNSUMMON) != 0
+    is_unsummon_f = is_unsummon.astype(np.float32)
+    atk_raw = slots["attack_dmg"]
     out[..., 0] = occ_f
     out[..., 1] = ((flags & UNIT_FLAG_NECRO) != 0).astype(np.float32) * occ_f
-    out[..., 2] = (slots["attack_dmg"].astype(np.float32) / 10.0) * (1.0 - is_unsummon) * occ_f
-    out[..., 3] = is_unsummon * occ_f
+    out[..., 2] = (atk_raw.astype(np.float32) / 10.0) * (1.0 - is_unsummon_f) * occ_f
+    out[..., 3] = np.where(is_unsummon, np.maximum(atk_raw, 1).astype(np.float32), 0.0) * occ_f
     out[..., 4] = (slots["defense"].astype(np.float32) / 10.0) * occ_f
     out[..., 5] = (slots["speed"].astype(np.float32) / 3.0) * occ_f
     out[..., 6] = (slots["range"].astype(np.float32) / 3.0) * occ_f
@@ -5634,22 +5695,26 @@ def unit_defs_to_stat_vecs(slots_arr):
     out[..., 10] = ((flags & UNIT_FLAG_FLYING) != 0).astype(np.float32) * occ_f
     out[..., 11] = ((flags & UNIT_FLAG_PERSISTENT) != 0).astype(np.float32) * occ_f
     out[..., 12] = ((flags & UNIT_FLAG_SPAWN) != 0).astype(np.float32) * occ_f
+    if d >= 15:
+        out[..., 13] = ((flags2 & FLAG2_FLURRY) != 0).astype(np.float32) * occ_f
+        out[..., 14] = ((flags2 & FLAG2_BLINK) != 0).astype(np.float32) * occ_f
     return out
 
 
-def mlrs_entry_to_roster_static(entry, side):
-    """Convert one `MLRS_DTYPE` entry + mover perspective `side in (0, 1)` -> `float32[24, 15]`."""
-    out = np.zeros((MAX_ROSTER_SLOTS, ROSTER_STATIC_DIM), dtype=np.float32)
-    stats = unit_defs_to_stat_vecs(entry["slots"])
-    out[:, :D_UNIT] = stats
+def mlrs_entry_to_roster_static(entry, side, d_unit=None):
+    """Convert one `MLRS_DTYPE` entry + mover perspective `side in (0, 1)` -> `float32[24, d_unit + 2]`."""
+    d = D_UNIT if d_unit is None else int(d_unit)
+    out = np.zeros((MAX_ROSTER_SLOTS, d + 2), dtype=np.float32)
+    stats = unit_defs_to_stat_vecs(entry["slots"], d_unit=d)
+    out[:, :d] = stats
     occ = stats[:, 0] > 0.5
     av_me = int(entry["avail"][int(side)])
     av_opp = int(entry["avail"][int(side) ^ 1])
     for s in range(MAX_ROSTER_SLOTS):
         if occ[s]:
             bit_i = 2 + s
-            out[s, D_UNIT] = 1.0 if ((av_me >> bit_i) & 1) else 0.0
-            out[s, D_UNIT + 1] = 1.0 if ((av_opp >> bit_i) & 1) else 0.0
+            out[s, d] = 1.0 if ((av_me >> bit_i) & 1) else 0.0
+            out[s, d + 1] = 1.0 if ((av_opp >> bit_i) & 1) else 0.0
     return out
 
 
@@ -5681,7 +5746,9 @@ class RosterBank:
     preventing `u16` overflow when replay windows span >65k unique rosters across generations.
     """
 
-    def __init__(self):
+    def __init__(self, d_unit=None):
+        self.d_unit = D_UNIT if d_unit is None else int(d_unit)
+        self.roster_static_dim = self.d_unit + 2
         self._key_to_id = {}
         self._static_list = []
         self._crc_list = []
@@ -5709,7 +5776,7 @@ class RosterBank:
                 if gid is None:
                     gid = len(self._static_list)
                     self._key_to_id[key] = gid
-                    self._static_list.append(mlrs_entry_to_roster_static(entry, side))
+                    self._static_list.append(mlrs_entry_to_roster_static(entry, side, d_unit=self.d_unit))
                     self._crc_list.append(zlib.crc32(key) & 0xFFFFFFFF)
                     self._static_np = None
                     self._static_t = None
@@ -5735,7 +5802,7 @@ class RosterBank:
             if self._static_list:
                 self._static_np = np.stack(self._static_list, axis=0).astype(np.float32, copy=False)
             else:
-                self._static_np = np.zeros((0, MAX_ROSTER_SLOTS, ROSTER_STATIC_DIM), dtype=np.float32)
+                self._static_np = np.zeros((0, MAX_ROSTER_SLOTS, self.roster_static_dim), dtype=np.float32)
         return self._static_np
 
     def crc_numpy(self):
@@ -5746,7 +5813,7 @@ class RosterBank:
         if self._static_t is None or self._dev != dev_str:
             arr = self.static_numpy()
             self._static_t = torch.from_numpy(np.ascontiguousarray(arr)).to(dev)
-            self._tbl_t = self._static_t[:, :, :D_UNIT]
+            self._tbl_t = self._static_t[:, :, : self.d_unit]
             self._dev = dev_str
         return self
 
@@ -7064,7 +7131,8 @@ def _run_arb_roster_main(
             "t0_slot_dim": T0_SLOT_DIM,
             "lv_slots": LV_SLOTS_ARB,
             "n_global_scalars": N_GLOBAL_SCALARS,
-            "d_unit": D_UNIT,
+            "d_unit": int(D_UNIT),
+            "d_unit_pad": int(D_UNIT_PAD),
             "max_roster_slots": MAX_ROSTER_SLOTS,
             "max_kids": ARB_MAX_KIDS,
             "lview_v2": True,

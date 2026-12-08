@@ -29,6 +29,7 @@ import torch  # noqa: E402
 import minions_lattice_learner as L  # noqa: E402
 import minions_steps_learner as SL  # noqa: E402
 import reexport_arb24_fast as R  # noqa: E402
+import upgrade_arb24_to_kw as UKW  # noqa: E402
 import upgrade_to_arb24 as U  # noqa: E402
 
 
@@ -49,6 +50,13 @@ def _find_gen532_dir():
 
 def _find_gen557_dir():
     d = _find_net_dir("gen557")
+    if d and os.path.exists(os.path.join(d, "t0.pt")):
+        return d
+    return None
+
+
+def _find_gen569_dir():
+    d = _find_net_dir("gen569")
     if d and os.path.exists(os.path.join(d, "t0.pt")):
         return d
     return None
@@ -363,9 +371,13 @@ class TestArb24(unittest.TestCase):
             self.assertEqual(lat1["d_unit_pad"], 16)
             self.assertEqual(lat1["lv_slots"], 67)
             self.assertEqual(lat1["n_global_scalars"], 18)
-            self.assertEqual(lat1["d_unit"], 13)
+            self.assertEqual(lat1["d_unit"], 15)
             self.assertEqual(lat1["max_roster_slots"], 24)
             self.assertEqual(lat1["max_kids"], 2048)
+            with open(os.path.join(out1, "meta.json")) as f:
+                meta1 = json.load(f)
+            self.assertEqual(meta1["d_unit"], 15)
+            self.assertEqual(meta1["d_unit_pad"], 16)
 
             # gen2: omit --t0 and --arb-roster; verify auto-detection, auto-discovery of t0.pt, and warm opt.pt load!
             cmd2 = [
@@ -431,9 +443,9 @@ class TestArb24(unittest.TestCase):
             for idx in range(1, len(r0)):
                 s0 = stat_np[pair_d0[idx, 0]]
                 s1 = stat_np[pair_d0[idx, 1]]
-                np.testing.assert_array_equal(s0[:, :13], s1[:, :13])
-                np.testing.assert_array_equal(s0[:, 13], s1[:, 14])
-                np.testing.assert_array_equal(s0[:, 14], s1[:, 13])
+                np.testing.assert_array_equal(s0[:, :L.D_UNIT], s1[:, :L.D_UNIT])
+                np.testing.assert_array_equal(s0[:, L.D_UNIT], s1[:, L.D_UNIT + 1])
+                np.testing.assert_array_equal(s0[:, L.D_UNIT + 1], s1[:, L.D_UNIT])
 
             # Verify hash holdout invariance to directory order (d0, d1) vs (d1, d0)
             m_01 = L.arb_board_state_holdout_mask(t1_rids, t1_recs["rboard"], t1_recs["rterr"], t1_recs["rreinf"], t1_recs["rscal"], 5, bank.crc_numpy())
@@ -445,7 +457,7 @@ class TestArb24(unittest.TestCase):
 
             # Verify int32 global roster IDs handle >65,535 (>u16 max) without overflow!
             big_bank = L.RosterBank()
-            big_bank._static_list = [np.zeros((24, 15), dtype=np.float32)] * 70000
+            big_bank._static_list = [np.zeros((L.MAX_ROSTER_SLOTS, L.ROSTER_STATIC_DIM), dtype=np.float32)] * 70000
             big_bank._crc_list = [0] * 70000
             pids = big_bank.add_mlrs_array(r1[:2])
             self.assertEqual(pids.dtype, np.int32)
@@ -462,16 +474,28 @@ class TestArb24(unittest.TestCase):
         self.assertEqual(int(fk26[0, 1]), 2)
         self.assertEqual(int(fk26[1, 23]), 4)
 
-        # Arb24 47-plane tensor: planes 13..16 are OPPONENT STATS (must be IGNORED!), fates live at 28..31!
-        p47 = torch.zeros(2, L.T2_ARB_PLANES, SL.N, SL.N)
-        p47[:, 13:16] = 1.0  # poison legacy fate slice with opp unit stats!
-        p47[0, 28, 0, 0] = 1.0  # stay -> 1
-        p47[0, 29, 0, 1] = 1.0  # kill -> 2
-        p47[1, 30, 2, 3] = 1.0  # unsummon -> 4
+        # Arb24 d_unit=15 (53-plane) tensor: planes 13..16 are STATS (must be IGNORED!), fates live at 32..35!
+        p53 = torch.zeros(2, L.T2_ARB_PLANES, SL.N, SL.N)
+        p53[:, 13:16] = 1.0  # poison legacy fate slice with unit stats!
+        p53[0, L.LV_FATE_ARB + 0, 0, 0] = 1.0  # stay -> 1
+        p53[0, L.LV_FATE_ARB + 1, 0, 1] = 1.0  # kill -> 2
+        p53[1, L.LV_FATE_ARB + 2, 2, 3] = 1.0  # unsummon -> 4
+        fk53 = L._lview_fates_key(p53)
+        self.assertEqual(int(fk53[0, 0]), 1)
+        self.assertEqual(int(fk53[0, 1]), 2)
+        self.assertEqual(int(fk53[0, 50]), 0)  # must NOT read plane 13..16!
+        self.assertEqual(int(fk53[1, 23]), 4)
+
+        # Legacy arb24 d_unit=13 (47-plane) tensor: fates live at 28..31!
+        p47 = torch.zeros(2, 3 * L.D_UNIT_LEGACY + 8, SL.N, SL.N)
+        p47[:, 13:16] = 1.0
+        p47[0, 28, 0, 0] = 1.0
+        p47[0, 29, 0, 1] = 1.0
+        p47[1, 30, 2, 3] = 1.0
         fk47 = L._lview_fates_key(p47)
         self.assertEqual(int(fk47[0, 0]), 1)
         self.assertEqual(int(fk47[0, 1]), 2)
-        self.assertEqual(int(fk47[0, 50]), 0)  # must NOT read plane 13..16!
+        self.assertEqual(int(fk47[0, 50]), 0)
         self.assertEqual(int(fk47[1, 23]), 4)
 
         # Bit-exact match between _lview_fates_key(expand_planes(...)) and _lview_fates_key_from_nflags(nflags)
@@ -1052,6 +1076,266 @@ class TestArb24(unittest.TestCase):
                 self.assertEqual(sum(1 for n in m1_cli.graph.node if n.op_type == "QuantizeLinear"), 8)
         finally:
             SL.NORM, SL.GPOOL, SL.GPOOL_SE = orig_norm, orig_gp, orig_se
+
+    def test_m6_m8_unit_def_flags2_and_d_unit_15_encoding(self):
+        """Verify M6 (`UNIT_DEF_DTYPE.flags2`, `FLAG2_FLURRY`, `FLAG2_BLINK`) and M8
+        (`D_UNIT=15`, `D_UNIT_PAD=16`, `stat[3]` multi-unsummon, `stat[13]=flurry`, `stat[14]=blink`)."""
+        self.assertEqual(L.D_UNIT, 15)
+        self.assertEqual(L.D_UNIT_PAD, 16)
+        self.assertEqual(L.ROSTER_STATIC_DIM, 17)
+        self.assertEqual(L.POS_ARB_BOARD_PLANES, 32)
+        self.assertEqual(L.T2_ARB_PLANES, 53)
+        self.assertEqual(L.LV_FATE_ARB, 32)
+        self.assertEqual(L.LV_DECIDED_ARB, 35)
+        self.assertEqual(L.LV_FINAL_ARB, 36)
+        self.assertEqual(L.LV_SPAWNED_ARB, 51)
+        self.assertEqual(L.LV_SPAWN_SKIP_ARB, 52)
+        self.assertEqual(L.FLAG2_FLURRY, 1 << 0)
+        self.assertEqual(L.FLAG2_BLINK, 1 << 1)
+        self.assertEqual(L.UNIT_DEF_DTYPE.itemsize, 8)
+        self.assertIn("flags2", L.UNIT_DEF_DTYPE.names)
+        self.assertNotIn("pad", L.UNIT_DEF_DTYPE.names)
+        for vec in (L.NECRO_STAT_VEC, L.ZOMBIE_STAT_VEC, *L.CLASSIC_SLOT_STAT_VECS):
+            self.assertEqual(len(vec), 15)
+            self.assertEqual(vec[13], 0.0)
+            self.assertEqual(vec[14], 0.0)
+
+        entry = np.zeros(1, dtype=L.MLRS_DTYPE)[0]
+        # Slot 0: Wight (atk=5, def=3, spd=2, rng=2, cost=4, reb=1, lumb, flurry)
+        entry["slots"][0] = (5, 3, 2, 2, 4, 1, L.UNIT_FLAG_OCCUPIED | L.UNIT_FLAG_LUMBERING, L.FLAG2_FLURRY)
+        # Slot 1: Void (atk=*, def=2, spd=3, rng=1, cost=4, reb=0, blink)
+        entry["slots"][1] = (0, 2, 3, 1, 4, 0, L.UNIT_FLAG_OCCUPIED | L.UNIT_FLAG_UNSUMMON, L.FLAG2_BLINK)
+        # Slot 2: Sorcerer (atk=**, def=3, spd=2, rng=1, cost=5, reb=2, pers, flurry+blink)
+        entry["slots"][2] = (
+            2, 3, 2, 1, 5, 2,
+            L.UNIT_FLAG_OCCUPIED | L.UNIT_FLAG_UNSUMMON | L.UNIT_FLAG_PERSISTENT,
+            L.FLAG2_FLURRY | L.FLAG2_BLINK,
+        )
+        # Slot 3: Triple-unsummon (***) + flurry
+        entry["slots"][3] = (3, 4, 1, 2, 6, 1, L.UNIT_FLAG_OCCUPIED | L.UNIT_FLAG_UNSUMMON, L.FLAG2_FLURRY)
+        # Slot 4: Unoccupied with non-zero junk fields + flags2 -> MUST zero all 15 dims!
+        entry["slots"][4] = (9, 9, 3, 3, 9, 5, L.UNIT_FLAG_UNSUMMON | L.UNIT_FLAG_FLYING, L.FLAG2_FLURRY | L.FLAG2_BLINK)
+
+        entry["avail"][0] = (1 << 1) | (1 << 2) | (1 << 4) | (1 << 6)  # slots 0, 2, 4 (4 unoccupied -> 0!)
+        entry["avail"][1] = (1 << 1) | (1 << 3) | (1 << 4)             # slots 1, 2
+
+        sv15 = L.unit_defs_to_stat_vecs(entry["slots"])
+        self.assertEqual(sv15.shape, (24, 15))
+        # Wight
+        self.assertAlmostEqual(float(sv15[0, 0]), 1.0)
+        self.assertAlmostEqual(float(sv15[0, 2]), 0.5)
+        self.assertAlmostEqual(float(sv15[0, 3]), 0.0)
+        self.assertAlmostEqual(float(sv15[0, 9]), 1.0)
+        self.assertAlmostEqual(float(sv15[0, 13]), 1.0)
+        self.assertAlmostEqual(float(sv15[0, 14]), 0.0)
+        # Void (*)
+        self.assertAlmostEqual(float(sv15[1, 2]), 0.0)
+        self.assertAlmostEqual(float(sv15[1, 3]), 1.0)
+        self.assertAlmostEqual(float(sv15[1, 13]), 0.0)
+        self.assertAlmostEqual(float(sv15[1, 14]), 1.0)
+        # Sorcerer (**)
+        self.assertAlmostEqual(float(sv15[2, 2]), 0.0)
+        self.assertAlmostEqual(float(sv15[2, 3]), 2.0)
+        self.assertAlmostEqual(float(sv15[2, 11]), 1.0)
+        self.assertAlmostEqual(float(sv15[2, 13]), 1.0)
+        self.assertAlmostEqual(float(sv15[2, 14]), 1.0)
+        # Triple-unsummon (***)
+        self.assertAlmostEqual(float(sv15[3, 2]), 0.0)
+        self.assertAlmostEqual(float(sv15[3, 3]), 3.0)
+        self.assertAlmostEqual(float(sv15[3, 13]), 1.0)
+        self.assertAlmostEqual(float(sv15[3, 14]), 0.0)
+        # Unoccupied -> exact all zeros
+        np.testing.assert_array_equal(sv15[4], np.zeros(15, dtype=np.float32))
+
+        # Roster static layout: [stat(15), can_buy_me, can_buy_opp]
+        rs0 = L.mlrs_entry_to_roster_static(entry, 0)
+        rs1 = L.mlrs_entry_to_roster_static(entry, 1)
+        self.assertEqual(rs0.shape, (24, 17))
+        np.testing.assert_array_equal(rs0[:, :15], sv15)
+        self.assertEqual((float(rs0[0, 15]), float(rs0[0, 16])), (1.0, 0.0))
+        self.assertEqual((float(rs0[1, 15]), float(rs0[1, 16])), (0.0, 1.0))
+        self.assertEqual((float(rs0[2, 15]), float(rs0[2, 16])), (1.0, 1.0))
+        self.assertEqual((float(rs0[4, 15]), float(rs0[4, 16])), (0.0, 0.0))
+        np.testing.assert_array_equal(rs0[:, 15], rs1[:, 16])
+        np.testing.assert_array_equal(rs0[:, 16], rs1[:, 15])
+
+    def test_upgrade_arb24_to_kw_synthetic_and_opt_widening(self):
+        """Verify `upgrade_arb24_to_kw.py` (M9) across both BN and Affine+hex_planes+kid_adv configs:
+        - Widens exact 5 weights + AdamW `opt.pt` moments (`exp_avg`, `exp_avg_sq`), preserving `step` & BN CRC
+        - Preserves `--src` untouched and refuses existing `--dst` unless `--overwrite`
+        - Fails loudly on unexpected non-widened tensor shape mismatch
+        - Passes FP64 (<1e-12), FP32 (<1e-5), ORT FP32 (<1e-5), ORT FP16 folded (<1e-3), and 1 dummy AdamW step!"""
+        import hashlib
+
+        orig_norm, orig_gp, orig_se = SL.NORM, SL.GPOOL, SL.GPOOL_SE
+        try:
+            configs = [
+                dict(
+                    norm="bn", gpool=True, gpool_se=True, hex_planes=False,
+                    kid_move_gather=True, vhead_res=False, kid_adv=False, t1_node=True, t1_trunk=False,
+                ),
+                dict(
+                    norm="affine", gpool=True, gpool_se=False, hex_planes=True,
+                    kid_move_gather=False, vhead_res=True, kid_adv=True, t1_node=False, t1_trunk=True,
+                ),
+            ]
+            for ci, cfg in enumerate(configs):
+                torch.manual_seed(900 + ci)
+                SL.NORM, SL.GPOOL, SL.GPOOL_SE = cfg["norm"], cfg["gpool"], cfg["gpool_se"]
+                t0 = L.RosterT0Net(d_unit=13)
+                n1 = L.PosNetArb(32, 2, hex_planes=cfg["hex_planes"], d_unit=13)
+                tr = L.TrunkArb(n1)
+                t2 = L.T2NetArb(
+                    32, 24, 2, lview=True, energy_arch="conv3x3_pool",
+                    vhead_res=cfg["vhead_res"], kid_move_gather=cfg["kid_move_gather"],
+                    kid_adv=cfg["kid_adv"], d_unit=13,
+                )
+                # Populate all zero-init receivers so every single branch is active
+                with torch.no_grad():
+                    n1.t0_film.weight.normal_(0.0, 0.05)
+                    n1.t0_film.bias.normal_(0.0, 0.05)
+                    t2.ctx_to_inp.weight.normal_(0.0, 0.05)
+                    t2.spawn_gather.stat_q.weight.normal_(0.0, 0.05)
+                    t2.spawn_gather.stat_b.weight.normal_(0.0, 0.05)
+                    t2.spawn_gather.q_proj.weight.normal_(0.0, 0.05)
+                    t2.spawn_gather.b_proj.weight.normal_(0.0, 0.05)
+                    t2.kid.weight.normal_(0.0, 0.05)
+                    t2.kid.bias.normal_(0.0, 0.05)
+                    if t2.move_gather is not None:
+                        t2.move_gather.q.weight.normal_(0.0, 0.05)
+
+                # Run 2 AdamW steps to produce realistic non-zero opt.pt moments
+                main_named = (
+                    [(f"t0.{n}", p) for n, p in t0.named_parameters()]
+                    + [(f"t2.{n}", p) for n, p in t2.named_parameters()]
+                    + [(f"net1.{n}", p) for n, p in n1.named_parameters()]
+                )
+                groups, gnames, gshapes, _ = L._build_opt_groups([("main", main_named, 1e-3)], 1e-4, True)
+                opt = torch.optim.AdamW(groups, lr=1e-3, weight_decay=1e-4)
+                rng = np.random.default_rng(700 + ci)
+                case = UKW._build_legacy_parity_batch(rng, batch=2)
+                for _ in range(2):
+                    opt.zero_grad()
+                    ctx, slot = t0(torch.from_numpy(case["rs13"]))
+                    h, b_p, rstat = tr.forward_trunk_with_base(
+                        torch.from_numpy(case["rboard"]), torch.from_numpy(case["rterr"]),
+                        torch.from_numpy(case["rscal"]), torch.from_numpy(case["rreinf"]),
+                        torch.from_numpy(case["rtbl13"]), ctx,
+                    )
+                    v_n, v_p = t2.forward_root_from_base(
+                        h, b_p, rstat, torch.from_numpy(case["rscal"]), torch.from_numpy(case["rreinf"]), ctx
+                    )
+                    lg, vl, v2, ex = t2(
+                        h, torch.from_numpy(case["rboard"]), torch.from_numpy(case["rterr"]),
+                        torch.from_numpy(case["rtbl13"]), ctx, slot,
+                        torch.from_numpy(case["nfinal"]), torch.from_numpy(case["nflags"]),
+                        torch.from_numpy(case["nreinf"]), torch.from_numpy(case["nscal"]),
+                    )
+                    (v_n.pow(2).mean() + v_p.pow(2).mean() + lg.pow(2).mean() + vl.pow(2).mean() + v2.pow(2).mean() + ex.pow(2).mean()).backward()
+                    opt.step()
+
+                t0.eval()
+                n1.eval()
+                t2.eval()
+                opt_compat = L._opt_compat_dict(
+                    gnames, gshapes, 1e-3, 1e-4, True, True, [1.0, 1.0, 1.0], False, False,
+                    L._bn_stats_crc(n1, t2, t0),
+                )
+
+                with tempfile.TemporaryDirectory() as td:
+                    src = os.path.join(td, "src13")
+                    dst = os.path.join(td, "dst15")
+                    os.makedirs(src)
+                    torch.save(t0.state_dict(), os.path.join(src, "t0.pt"))
+                    torch.save(n1.state_dict(), os.path.join(src, "net.pt"))
+                    torch.save(t2.state_dict(), os.path.join(src, "t2.pt"))
+                    torch.save({"compat": opt_compat, "state_dict": opt.state_dict()}, os.path.join(src, "opt.pt"))
+                    L.export_onnx_arb(
+                        t0, tr, t2, src, dev="cpu", t1_node=cfg["t1_node"], t1_trunk=cfg["t1_trunk"], folded=True
+                    )
+                    with open(os.path.join(src, "meta.json"), "w") as f:
+                        json.dump({
+                            "arb_roster": True, "d_unit": 13, "d_unit_pad": 16,
+                            "t1_arch": "pos:32x2", "arch": "24x2",
+                            "norm": cfg["norm"], "gpool": cfg["gpool"], "gpool_se": cfg["gpool_se"],
+                            "hex_planes": cfg["hex_planes"], "kid_move_gather": cfg["kid_move_gather"],
+                            "vhead_res": cfg["vhead_res"], "kid_adv": cfg["kid_adv"],
+                            "energy_arch": "conv3x3_pool", "t1_node": cfg["t1_node"], "t1_trunk": cfg["t1_trunk"],
+                        }, f)
+
+                    def _sha(path):
+                        with open(path, "rb") as fh:
+                            return hashlib.sha256(fh.read()).hexdigest()
+
+                    src_hashes = {
+                        fn: _sha(os.path.join(src, fn))
+                        for fn in ("t0.pt", "net.pt", "t2.pt", "opt.pt", "meta.json", "lattice.json")
+                    }
+
+                    res = UKW.upgrade_dir(src, dst, overwrite=False, verify=True, seed=100 + ci, batch=4)
+                    self.assertEqual(len(res["widened_weights"]), 5)
+                    self.assertEqual(len(res["widened_opt"]), 5)
+                    self.assertTrue(res["verify"]["opt_check"]["loaded"])
+                    for k, v in res["verify"]["fp64"].items():
+                        self.assertLess(v, 1e-12, f"cfg[{ci}].fp64.{k}={v}")
+                    for k, v in res["verify"]["fp32"].items():
+                        lim = 1e-4 if k == "h" else 1e-5
+                        self.assertLess(v, lim, f"cfg[{ci}].fp32.{k}={v}")
+                    for k, v in res["verify"]["ort_fp32"].items():
+                        self.assertLess(v, 1e-5, f"cfg[{ci}].ort_fp32.{k}={v}")
+                    for k, v in res["verify"]["ort_fp16"].items():
+                        self.assertLess(v, 1e-3, f"cfg[{ci}].ort_fp16.{k}={v}")
+
+                    # Verify src was never modified
+                    for fn, h0 in src_hashes.items():
+                        self.assertEqual(h0, _sha(os.path.join(src, fn)))
+
+                    # Verify metadata in dst
+                    with open(os.path.join(dst, "meta.json")) as f:
+                        dm = json.load(f)
+                    with open(os.path.join(dst, "lattice.json")) as f:
+                        dl = json.load(f)
+                    self.assertEqual(dm["d_unit"], 15)
+                    self.assertEqual(dm["d_unit_pad"], 16)
+                    self.assertEqual(dl["d_unit"], 15)
+                    self.assertEqual(dl["d_unit_pad"], 16)
+                    self.assertTrue(dl["arb_folded"])
+
+                    # Refuse existing dst without --overwrite
+                    with self.assertRaises(FileExistsError):
+                        UKW.upgrade_dir(src, dst, overwrite=False, verify=False)
+                    # Refuse src == dst
+                    with self.assertRaises(ValueError):
+                        UKW.upgrade_dir(src, src, overwrite=True, verify=False)
+
+                    # Loudly reject unexpected non-widened tensor shape mismatch
+                    bad_sd = dict(n1.state_dict())
+                    bad_sd["t0_film.bias"] = torch.zeros(1)
+                    with self.assertRaises(ValueError):
+                        specs = UKW.build_widen_specs(13, 15, 32, cfg["hex_planes"])
+                        UKW._copy_and_widen_sd(bad_sd, L.PosNetArb(32, 2, hex_planes=cfg["hex_planes"], d_unit=15).state_dict(), "net1", specs)
+        finally:
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = orig_norm, orig_gp, orig_se
+
+    def test_upgrade_arb24_to_kw_against_real_gen569(self):
+        src569 = _find_gen569_dir()
+        if src569 is None:
+            self.skipTest("gen569 checkpoint not found on disk")
+        with tempfile.TemporaryDirectory() as td:
+            dst = os.path.join(td, "gen569_kw15")
+            res = UKW.upgrade_dir(src569, dst, overwrite=False, verify=True, seed=20261208, batch=6)
+            self.assertEqual(len(res["widened_weights"]), 5)
+            self.assertEqual(len(res["widened_opt"]), 5)
+            self.assertTrue(res["verify"]["opt_check"]["loaded"])
+            for k, v in res["verify"]["fp64"].items():
+                self.assertLess(v, 1e-12, f"gen569.fp64.{k}={v}")
+            for k, v in res["verify"]["fp32"].items():
+                lim = 5e-5 if k in ("h", "energy", "forward_energy", "logit") else 1e-5
+                self.assertLess(v, lim, f"gen569.fp32.{k}={v}")
+            for k, v in res["verify"]["ort_fp32"].items():
+                self.assertLess(v, 1e-5, f"gen569.ort_fp32.{k}={v}")
+            for k, v in res["verify"]["ort_fp16"].items():
+                self.assertLess(v, 1e-3, f"gen569.ort_fp16.{k}={v}")
 
 
 if __name__ == "__main__":
