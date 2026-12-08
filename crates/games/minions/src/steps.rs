@@ -7017,6 +7017,8 @@ fn exact_realize_inner(
                         exact_cache_put(base, &w, &ra.actions);
                         return ra.actions;
                     }
+                    // Empty path is safe here: the plan handoff only runs on partial declarations
+                    // (existence queries); callers needing a replayable path pass full declarations.
                     Vec::new()
                 });
                 Some((0, Exact::Found(w, path)))

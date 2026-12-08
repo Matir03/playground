@@ -1167,15 +1167,43 @@ pub(super) fn explain_miss(
     if !lethal_capacity(base, &sp, &targets, &atk, can_exile) {
         return notes + "lethal_capacity rejects";
     }
-    let a_: Vec<Attacker> = atk
-        .iter()
-        .map(|&(c, _, _)| Attacker {
-            cell: c,
-            attacks: 1,
-        })
-        .collect();
-    if hall_violated(&targets, &a_) {
-        return notes + "hall rejects";
+    if has_overlapping_multi_on_targets(base, &atk, &targets) {
+        let mut is_multi_idx = vec![false; atk.len()];
+        let a_: Vec<Attacker> = atk
+            .iter()
+            .enumerate()
+            .map(|(i, &(c, u, _))| {
+                let attacks = if let Some(cap) = is_multi_unit_at(base, c, u) {
+                    is_multi_idx[i] = true;
+                    cap
+                } else {
+                    1
+                };
+                Attacker { cell: c, attacks }
+            })
+            .collect();
+        let mut hall_targets = targets.clone();
+        for tgt in &mut hall_targets {
+            for &mut (ai, ref mut dmg) in &mut tgt.reach {
+                if ai < is_multi_idx.len() && is_multi_idx[ai] {
+                    *dmg = 1;
+                }
+            }
+        }
+        if hall_violated(&hall_targets, &a_) {
+            return notes + "hall rejects";
+        }
+    } else {
+        let a_: Vec<Attacker> = atk
+            .iter()
+            .map(|&(c, _, _)| Attacker {
+                cell: c,
+                attacks: 1,
+            })
+            .collect();
+        if hall_violated(&targets, &a_) {
+            return notes + "hall rejects";
+        }
     }
     let mut b = Budget {
         nodes: NODE_CAP,

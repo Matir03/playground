@@ -4369,7 +4369,7 @@ fn blocker_assignment_with_bufs(
     }
     let mut overlap_multi: u128 = 0;
     let live_multi = root.multi_mask & !seed_used_f;
-    if live_multi != 0 && (targets.len() >= 2 || q.fate.contains(&Fate::Open)) {
+    if live_multi != 0 && (targets.len() >= 2 || (all_dead & !stays).count_ones() >= 2) {
         let blk_h = if win { committed_stay } else { committed };
         let mut once_h = [0 as Bb; 128];
         let mut seen_e: u128 = 0;
@@ -4448,14 +4448,13 @@ fn blocker_assignment_with_bufs(
         if overlap_multi != live_multi && all_dead != 0 {
             for c in cells(all_dead & !stays) {
                 let e = root.enemy_at[c as usize] as usize;
-                if q.fate[e] == Fate::Open {
-                    let m = if root.base.stats(root.enemies[e].unit).persistent {
-                        Mode::Kill
-                    } else {
-                        Mode::Either
-                    };
-                    check_enemy(e, m, &mut once_h, &mut overlap_multi);
-                }
+                let m = match q.fate[e] {
+                    Fate::Kill => Mode::Kill,
+                    Fate::Unsummon => Mode::Unsummon,
+                    _ if root.base.stats(root.enemies[e].unit).persistent => Mode::Kill,
+                    _ => Mode::Either,
+                };
+                check_enemy(e, m, &mut once_h, &mut overlap_multi);
             }
         }
     }
@@ -8126,7 +8125,7 @@ mod arb_tests {
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, N, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::sat::{verify as sat_verify, Fix, SatResult, TurnSat};
-    use crate::steps::{attack_part_exile, dp_realize_log};
+    use crate::steps::{attack_part_exile, dp_realize_log, exact_realize_exile, Exact};
     use crate::turn::{
         move_dest_opt, offset_index, realize_attack, TurnSpec, MOVE_EXILE, TARGET_KILL,
         TARGET_STAY, TARGET_UNSUMMON,
@@ -9339,5 +9338,166 @@ mod arb_tests {
         assert!(rejected >= 100, "rejected={rejected}");
         assert!(node_checked >= 1500, "node_checked={node_checked}");
         assert!(node_rejected >= 100, "node_rejected={node_rejected}");
+    }
+
+    #[test]
+    fn kw_necro_win_flurry_blocker_clear_stage_moves_and_fates() {
+        // Reproduces `(s3, sp3)` from `steps::kw_tests::kw_flurry_split_relay_and_shallow_dp_fallthrough`:
+        // enemy Necromancer at (4,3) (def 7), enemy Zombie blocker at (3,3) (def 1),
+        // friendly Sorcerer `**` at (2,3) -> (3,3) (+2 dmg on Necro),
+        // friendly Wight (flurry 5, rng 2) at (4,2) (1 dmg on blocker + 4 dmg on Necro),
+        // friendly Zombie at (5,3) (+1 dmg on Necro => 4 + 2 + 1 = 7).
+        let sorcerer = UnitDef::new_unsummon_k(5, 2, 2, 3, 2, 1, false, false, true, false, true);
+        let wight = UnitDef::new(4, 1, 5, 3, 2, 2, true, false, false, false).with_keywords(true, false);
+        let roster = UnitTable::from_slice(&[sorcerer, wight]);
+
+        let c_n0 = idx(0, 0);
+        let ne_c = idx(4, 3);
+        let blk_c = idx(3, 3);
+        let sorc_c = idx(2, 3);
+        let hit5_c = idx(4, 2);
+        let z_c = idx(5, 3);
+
+        let mut s = blank_with_roster(roster);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, ne_c, 1, Unit::NECROMANCER);
+        put(&mut s, blk_c, 1, Unit::ZOMBIE);
+        put(&mut s, sorc_c, 0, Unit::slot(0));
+        put(&mut s, hit5_c, 0, Unit::slot(1));
+        put(&mut s, z_c, 0, Unit::ZOMBIE);
+
+        // (a) Stage::Moves: all enemy fates decided (`fated = [ne_c, blk_c]`), `sorc_c -> blk_c` decided.
+        let mut sp = TurnSpec::empty();
+        sp.targets[ne_c as usize] = TARGET_KILL;
+        sp.targets[blk_c as usize] = TARGET_KILL;
+        let sorc_k = offset_index(sorc_c, blk_c).unwrap();
+        sp.moves[sorc_c as usize] = sorc_k;
+
+        assert_eq!(
+            disprove_spec_exile(&s, &sp, &[ne_c, blk_c], &[sorc_c], true),
+            None,
+            "Stage::Moves Necro-win with flurry blocker-clear must NOT be disproved"
+        );
+        let mut node_ctx = NodeMoveDisproveCtx::new(&s, &sp, &[ne_c, blk_c], &[], true);
+        let mut cell_ctx = node_ctx.for_cell(sorc_c);
+        assert_eq!(
+            cell_ctx.disprove_move(sorc_k, false),
+            None,
+            "Stage::Moves NodeMoveDisproveCtx must NOT reject sorc_c -> blk_c"
+        );
+        let chk = check_exile(&s, &sp, &[ne_c, blk_c], &[sorc_c], true);
+        assert!(
+            !matches!(chk, Some(Err(_))),
+            "Stage::Moves check_exile must not reject legal Necro-win, got {chk:?}"
+        );
+        let root_m = Root::new(&s);
+        let mut q_m = Query::open(&root_m);
+        q_m.allow_exile = true;
+        q_m.fate[root_m.enemy_at[ne_c as usize] as usize] = Fate::Kill;
+        q_m.fate[root_m.enemy_at[blk_c as usize] as usize] = Fate::Kill;
+        q_m.dest[root_m.friend_at[sorc_c as usize] as usize] = DestCommit::At(blk_c);
+        match decide(&root_m, &q_m) {
+            Verdict::Accept(plan) => {
+                assert!(plan.won, "Stage::Moves plan must win");
+                verify_accept_matches_query(&root_m, &q_m, &plan);
+            }
+            Verdict::Undecided(_) => {
+                // `construct` does not split multi-attackers across targets, so it falls back
+                // to `exact_realize_exile`, which must realize the winning path.
+                let Exact::Found(_, path) =
+                    exact_realize_exile(&s, &sp, bit(sorc_c), bit(ne_c) | bit(blk_c), 4000, true)
+                else {
+                    panic!("Stage::Moves exact_realize_exile must realize legal Necro-win");
+                };
+                let mut cur = s.clone();
+                for mv in &path {
+                    assert!(Minions::is_legal(&cur, mv), "illegal move {mv:?}");
+                    cur = Minions::apply(&cur, mv);
+                }
+                assert_eq!(cur.winner, 1, "Stage::Moves realized path must win");
+            }
+            Verdict::Reject(r) => panic!("Stage::Moves decide falsely rejected legal Necro-win: {r:?}"),
+        }
+
+        // (b) Stage::Fates: `ne_c` Open, `blk_c` Kill + unreachable `far_c` Kill so ONLY the
+        // Necro-win branch is legal; water on (3,4) & (3,2) forces `sorc_c` through `blk_c`.
+        let far_c = idx(N as u8 - 1, N as u8 - 1);
+        let mut s_f = s.clone();
+        s_f.water = bit(idx(3, 4)) | bit(idx(3, 2));
+        put(&mut s_f, far_c, 1, Unit::ZOMBIE);
+        let root_f = Root::new(&s_f);
+        let mut q_f = Query::open(&root_f);
+        q_f.allow_exile = true;
+        q_f.fate[root_f.enemy_at[ne_c as usize] as usize] = Fate::Open;
+        q_f.fate[root_f.enemy_at[blk_c as usize] as usize] = Fate::Kill;
+        q_f.fate[root_f.enemy_at[far_c as usize] as usize] = Fate::Kill;
+        assert_eq!(
+            disprove(&root_f, &q_f),
+            None,
+            "Stage::Fates Necro-win with decided Kill blocker must NOT be disproved"
+        );
+        match decide(&root_f, &q_f) {
+            Verdict::Accept(plan) => {
+                assert!(plan.won, "Stage::Fates plan must win");
+                verify_accept_matches_query(&root_f, &q_f, &plan);
+            }
+            Verdict::Undecided(_) => {
+                let mut sp_f = TurnSpec::empty();
+                sp_f.targets[blk_c as usize] = TARGET_KILL;
+                sp_f.targets[far_c as usize] = TARGET_KILL;
+                let Exact::Found(_, path) =
+                    exact_realize_exile(&s_f, &sp_f, 0, bit(blk_c) | bit(far_c), 4000, true)
+                else {
+                    panic!("Stage::Fates exact_realize_exile must realize legal Necro-win");
+                };
+                let mut cur = s_f.clone();
+                for mv in &path {
+                    assert!(Minions::is_legal(&cur, mv), "illegal move {mv:?}");
+                    cur = Minions::apply(&cur, mv);
+                }
+                assert_eq!(cur.winner, 1, "Stage::Fates realized path must win");
+            }
+            Verdict::Reject(r) => panic!("Stage::Fates decide falsely rejected legal Necro-win: {r:?}"),
+        }
+
+        // (c) Actually-impossible Necro-win (remove friendly Zombie at (5,3) => max 4 + 2 = 6 < 7)
+        // must still be cleanly rejected in both Stage::Moves and Stage::Fates.
+        let mut s_imp = s.clone();
+        s_imp.cells[z_c as usize] = 0;
+        assert!(
+            disprove_spec_exile(&s_imp, &sp, &[ne_c, blk_c], &[sorc_c], true).is_some(),
+            "impossible Stage::Moves Necro-win must be disproved"
+        );
+        assert!(
+            matches!(check_exile(&s_imp, &sp, &[ne_c, blk_c], &[sorc_c], true), Some(Err(_))),
+            "impossible Stage::Moves check_exile must reject"
+        );
+        let root_imp_m = Root::new(&s_imp);
+        let mut q_imp_m = Query::open(&root_imp_m);
+        q_imp_m.allow_exile = true;
+        q_imp_m.fate[root_imp_m.enemy_at[ne_c as usize] as usize] = Fate::Kill;
+        q_imp_m.fate[root_imp_m.enemy_at[blk_c as usize] as usize] = Fate::Kill;
+        q_imp_m.dest[root_imp_m.friend_at[sorc_c as usize] as usize] = DestCommit::At(blk_c);
+        assert!(
+            matches!(decide(&root_imp_m, &q_imp_m), Verdict::Reject(_)),
+            "impossible Stage::Moves Necro-win must be rejected by decide"
+        );
+
+        let mut s_imp_f = s_f.clone();
+        s_imp_f.cells[z_c as usize] = 0;
+        let root_imp_f = Root::new(&s_imp_f);
+        let mut q_imp_f = Query::open(&root_imp_f);
+        q_imp_f.allow_exile = true;
+        q_imp_f.fate[root_imp_f.enemy_at[ne_c as usize] as usize] = Fate::Open;
+        q_imp_f.fate[root_imp_f.enemy_at[blk_c as usize] as usize] = Fate::Kill;
+        q_imp_f.fate[root_imp_f.enemy_at[far_c as usize] as usize] = Fate::Kill;
+        assert!(
+            disprove(&root_imp_f, &q_imp_f).is_some(),
+            "impossible Stage::Fates Necro-win must be disproved"
+        );
+        assert!(
+            matches!(decide(&root_imp_f, &q_imp_f), Verdict::Reject(_)),
+            "impossible Stage::Fates Necro-win must be rejected by decide"
+        );
     }
 }
