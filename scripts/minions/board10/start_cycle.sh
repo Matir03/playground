@@ -115,9 +115,11 @@ SWA_START=${SWA_START:-0.5}
 ADAM_NO_DECAY_1D=${ADAM_NO_DECAY_1D:-1}
 OPT_WARM_SCHEDULE=${OPT_WARM_SCHEDULE:-cosine}
 export OPT_PERSIST=${OPT_PERSIST:-1}
+T1_INT8=${T1_INT8:-0}
 if [ -z "${LEARN_FLAGS+x}" ]; then
   LEARN_FLAGS="--lview"
   if [ "$ARB_ROSTER" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --arb-roster"; fi
+  if [ "$ARB_ROSTER" = 1 ] && [ "$T1_INT8" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --t1-int8"; fi
   if [ "$LVIEW_V2" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --lview-v2"; fi
   if [ "$GPOOL" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --gpool"; fi
   if [ "$GPOOL_SE" = 1 ]; then LEARN_FLAGS="$LEARN_FLAGS --gpool-se"; fi
@@ -550,7 +552,8 @@ fi
 export LATTICE_T1_TRUNKS=${LATTICE_T1_TRUNKS:-1}
 export LATTICE_ONE_STREAM=${LATTICE_ONE_STREAM:-1}
 export LATTICE_FOLLOW_SPAWN_MRV=${LATTICE_FOLLOW_SPAWN_MRV:-1}
-export LATGEN_MEM=${LATGEN_MEM:-1}
+export LATTICE_CUDA_SYNC=${LATTICE_CUDA_SYNC:-yield}
+export LATGEN_MEM=${LATGEN_MEM:-0}
 export BIN=${BIN:-$D/bin/minions-engine.cycle} STEPS_INC=1 LATTICE_SPAWN_INHERIT=1 STEPS_DP_REALIZE=1 LATTICE_SINK_TRUNKS=0 LATTICE_EVICT=${LATTICE_EVICT:-1} LATTICE_T1_ALL=1 LATTICE_T1_MIN=100000 LATTICE_T1_WAIT_US=150000 LATTICE_T1_HOLD_IDLE=1
 FROM_START_FLAG=$([ "$FROM_START" = 1 ] && echo "--from-start")
 HANDICAP_FLAG=$([ -n "${HANDICAP:-}" ] && [ "$HANDICAP" != "random" ] && echo "--handicap $HANDICAP" || echo "--random-handicap")
