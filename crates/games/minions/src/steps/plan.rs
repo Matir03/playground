@@ -434,15 +434,45 @@ fn placements(
     }; NUM_CELLS];
     let n_atk = atk.len().min(NUM_CELLS);
     let mut atk_range = [0u8; NUM_CELLS];
-    for (i, &(c, u, _)) in atk.iter().take(n_atk).enumerate() {
-        attackers_buf[i] = Attacker {
-            cell: c,
-            attacks: 1,
-        };
-        atk_range[i] = base.stats(u).range;
-    }
-    if hall_violated(&targets, &attackers_buf[..n_atk]) {
-        return None;
+    let has_overlap_multi = has_overlapping_multi_on_targets(base, &atk, &targets);
+    if has_overlap_multi {
+        // `place_dfs` models single-target attackers only: never claim `Plan::Impossible`
+        // when an overlapping multi-attacker is present (M1/M3), and normalize multi-attackers
+        // to `(attacks = rem_cap, d = 1)` for the `hall_violated` check.
+        b.incomplete = true;
+        let mut is_multi_idx = [false; NUM_CELLS];
+        for (i, &(c, u, _)) in atk.iter().take(n_atk).enumerate() {
+            let attacks = if let Some(cap) = is_multi_unit_at(base, c, u) {
+                is_multi_idx[i] = true;
+                cap
+            } else {
+                1
+            };
+            attackers_buf[i] = Attacker { cell: c, attacks };
+            atk_range[i] = base.stats(u).range;
+        }
+        let mut hall_targets = targets.clone();
+        for tgt in &mut hall_targets {
+            for &mut (ai, ref mut dmg) in &mut tgt.reach {
+                if ai < NUM_CELLS && is_multi_idx[ai] {
+                    *dmg = 1;
+                }
+            }
+        }
+        if hall_violated(&hall_targets, &attackers_buf[..n_atk]) {
+            return None;
+        }
+    } else {
+        for (i, &(c, u, _)) in atk.iter().take(n_atk).enumerate() {
+            attackers_buf[i] = Attacker {
+                cell: c,
+                attacks: 1,
+            };
+            atk_range[i] = base.stats(u).range;
+        }
+        if hall_violated(&targets, &attackers_buf[..n_atk]) {
+            return None;
+        }
     }
     let mut claimed: Bb = 0;
     let mut committed_stay: Bb = 0;

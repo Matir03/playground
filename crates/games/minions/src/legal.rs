@@ -144,6 +144,12 @@ pub struct Root {
     pub own_necro: Option<usize>,
     /// Bitmask of non-necromancer friend indices (exilable when `allow_exile` and not `DestCommit::At`).
     non_necro_mask: u128,
+    /// Per friend: total attack capacity (`d` for flurry `Damage(d)`, `k` for `Unsummon(k >= 2)`, else `1`).
+    friend_multi_cap: Vec<u8>,
+    /// Bitmask of friend indices with `Attack::Unsummon(_)`.
+    friend_is_unsummon: u128,
+    /// Bitmask of friend indices with `friend_multi_cap[f] > 1` (`flurry` or `Unsummon(k >= 2)`).
+    multi_mask: u128,
     /// Maximum attack range among friendly units (`1` for classic rosters -> `NEIGHBORS` fast path).
     #[allow(dead_code)]
     max_friend_range: u8,
@@ -298,6 +304,24 @@ impl Root {
             .enumerate()
             .filter(|(_, f)| !base.stats(f.unit).necromancer)
             .fold(0u128, |m, (fi, _)| m | bit(fi as u8));
+        let mut friend_multi_cap = Vec::with_capacity(friends.len());
+        let mut friend_is_unsummon: u128 = 0;
+        let mut multi_mask: u128 = 0;
+        for (fi, f) in friends.iter().enumerate() {
+            let st = base.stats(f.unit);
+            let cap = match st.attack {
+                Attack::Damage(d) if st.flurry => d.max(1),
+                Attack::Unsummon(k) => {
+                    friend_is_unsummon |= bit(fi as u8);
+                    k.max(1)
+                }
+                Attack::Damage(_) => 1,
+            };
+            if cap > 1 {
+                multi_mask |= bit(fi as u8);
+            }
+            friend_multi_cap.push(cap);
+        }
         let mut di_of = vec![[u8::MAX; NUM_CELLS]; friends.len()];
         let mut free_bb = vec![0 as Bb; friends.len()];
         let mut blocked_di = vec![Vec::new(); friends.len()];
@@ -378,6 +402,9 @@ impl Root {
             enemy_necro,
             own_necro,
             non_necro_mask,
+            friend_multi_cap,
+            friend_is_unsummon,
+            multi_mask,
             max_friend_range,
             di_of,
             free_bb,
@@ -1177,8 +1204,11 @@ fn relaxed_slots(root: &Root, q: &Query, e: usize, mode: Mode, open_bb: Bb, stay
     relaxed_slots_in(root, q, e, mode, open_bb, stays, occ, false, out);
 }
 
-/// Necessary conditions for removing all of `targets`: non-exilable attackers go through `hex -> gate(1) -> target`,
-/// while exilable attackers bypass the hex gate (`friend -> target`) because they can relay through shared hexes.
+/// Necessary conditions for removing all of `targets`: non-exilable attackers go through
+/// `hex_in -> hex_out(cap) -> target`, while exilable attackers bypass the hex gate
+/// (`friend -> target`) because they can relay through shared hexes. For multi-attackers
+/// (`flurry`, `k*`), single-hex capacities `c_{f,h} = min(cap_f, targets_in_range(f, h))`
+/// and `c_f = max_h c_{f,h}` preserve the single-hex-per-attacker rule cleanly.
 fn deficiency_in(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb, occ: Option<&OccView>, win_only: bool) -> Option<Reason> {
     if targets.is_empty() {
         return None;
@@ -1187,26 +1217,20 @@ fn deficiency_in(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb,
     let nf = root.friends.len();
     let nt = targets.len();
     let can_ex: Vec<bool> = (0..nf).map(|f| can_exile_f(root, q, f)).collect();
-    // node ids: 0 source, 1 sink, friends 2.., hexes, targets
-    let hex_base = 2 + nf;
-    let tgt_base = hex_base + NUM_CELLS;
-    let mut g = Flow::new(tgt_base + nt);
-    let mut friend_edge: Vec<bool> = vec![false; nf];
-    let mut hex_edge: Vec<bool> = vec![false; NUM_CELLS];
-    let mut fh_seen: HashSet<(usize, u8)> = HashSet::new();
-    let mut ft_seen: HashSet<(usize, usize)> = HashSet::new();
     let mut demand = 0u32;
     let mut slots = Vec::new();
     // damage bound bookkeeping: per target, per friend its best damage
     let mut best: Vec<Vec<(usize, u32)>> = Vec::with_capacity(nt);
-    // per target: its fewest attackers and its slots (for the cover certificate)
+    // per target: its fewest attackers and its slots (for flow graph & cover certificate)
     let mut ms: Vec<u32> = Vec::with_capacity(nt);
     let mut tslots: Vec<Vec<(usize, u8)>> = Vec::with_capacity(nt);
-    for (ti, &(e, mode)) in targets.iter().enumerate() {
+    let mut friend_seen = vec![false; nf];
+    for &(e, mode) in targets {
         relaxed_slots_in(root, q, e, mode, open_bb, stays, occ, win_only, &mut slots);
         // the fewest attackers: best damage per distinct friend, largest first
         let mut per_friend: Vec<(usize, u32)> = Vec::new();
         for &(f, _, d) in &slots {
+            friend_seen[f] = true;
             match per_friend.iter_mut().find(|(g, _)| *g == f) {
                 Some(x) => x.1 = x.1.max(d),
                 None => per_friend.push((f, d)),
@@ -1235,101 +1259,149 @@ fn deficiency_in(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb,
         demand += m;
         ms.push(m);
         tslots.push(slots.iter().map(|s| (s.0, s.1)).collect());
-        g.add(tgt_base + ti, 1, m);
-        let mut non_ex_hexes: Bb = 0;
-        for &(f, h, _) in &slots {
-            if !friend_edge[f] {
-                friend_edge[f] = true;
-                g.add(0, 2 + f, 1);
+        best.push(per_friend);
+    }
+    // Per-friend and per-(friend, hex) capacities under the single-hex multi-target rule.
+    let mut c_f: Vec<u32> = vec![0; nf];
+    let mut multi_fh_cnt: Vec<[u8; NUM_CELLS]> = Vec::new();
+    let mut multi_slot_idx: Vec<usize> = Vec::new();
+    let has_multi_here = root.multi_mask != 0
+        && (0..nf).any(|f| friend_seen[f] && has(root.multi_mask, f as u8));
+    if has_multi_here {
+        multi_slot_idx.resize(nf, usize::MAX);
+        for f in 0..nf {
+            if friend_seen[f] && has(root.multi_mask, f as u8) {
+                multi_slot_idx[f] = multi_fh_cnt.len();
+                multi_fh_cnt.push([0u8; NUM_CELLS]);
             }
+        }
+        for ts in &tslots {
+            for &(f, h) in ts {
+                let mi = multi_slot_idx[f];
+                if mi != usize::MAX {
+                    multi_fh_cnt[mi][h as usize] = multi_fh_cnt[mi][h as usize].saturating_add(1);
+                }
+            }
+        }
+        for f in 0..nf {
+            if !friend_seen[f] {
+                continue;
+            }
+            let mi = multi_slot_idx[f];
+            if mi != usize::MAX {
+                let cap_f = u32::from(root.friend_multi_cap[f]);
+                let mut best_c = 0u32;
+                for &cnt in &multi_fh_cnt[mi] {
+                    if cnt > 0 {
+                        best_c = best_c.max(cap_f.min(u32::from(cnt)));
+                    }
+                }
+                c_f[f] = best_c;
+            } else {
+                c_f[f] = 1;
+            }
+        }
+    } else {
+        for f in 0..nf {
+            if friend_seen[f] {
+                c_f[f] = 1;
+            }
+        }
+    }
+    let any_multi_cap_gt1 = has_multi_here && c_f.iter().any(|&c| c > 1);
+    // node ids: 0 source, 1 sink, friends 2.., hex_in, targets, hex_out (gate)
+    let hex_base = 2 + nf;
+    let tgt_base = hex_base + NUM_CELLS;
+    let gate_base = tgt_base + nt;
+    let mut h2 = Flow::new(gate_base + NUM_CELLS);
+    let mut hex_gate_cap = [0u32; NUM_CELLS];
+    let mut fh_seen: HashSet<(usize, u8)> = HashSet::new();
+    let mut ft_seen: HashSet<(usize, usize)> = HashSet::new();
+    for f in 0..nf {
+        if c_f[f] > 0 {
+            h2.add(0, 2 + f, c_f[f]);
+        }
+    }
+    for (ti, ts) in tslots.iter().enumerate() {
+        h2.add(tgt_base + ti, 1, ms[ti]);
+        let mut non_ex_hexes: Bb = 0;
+        for &(f, h) in ts {
             if can_ex[f] {
                 if ft_seen.insert((f, ti)) {
-                    g.add(2 + f, tgt_base + ti, 1);
+                    h2.add(2 + f, tgt_base + ti, 1);
                 }
             } else {
                 non_ex_hexes |= bit(h);
-                if !hex_edge[h as usize] {
-                    hex_edge[h as usize] = true;
+                let cfh = if has_multi_here && multi_slot_idx[f] != usize::MAX {
+                    let cnt = u32::from(multi_fh_cnt[multi_slot_idx[f]][h as usize]);
+                    u32::from(root.friend_multi_cap[f]).min(cnt)
+                } else {
+                    1
+                };
+                if cfh > hex_gate_cap[h as usize] {
+                    hex_gate_cap[h as usize] = cfh;
                 }
                 if fh_seen.insert((f, h)) {
-                    g.add(2 + f, hex_base + h as usize, 1);
+                    h2.add(2 + f, hex_base + h as usize, cfh);
                 }
             }
         }
         for h in cells(non_ex_hexes) {
-            g.add(hex_base + h as usize, tgt_base + ti, 1);
+            h2.add(gate_base + h as usize, tgt_base + ti, 1);
         }
-        best.push(per_friend);
     }
-    let flow = {
-        // gate: hex -> gate(1) -> targets (non-exilable attackers only).
-        let gate_base = tgt_base + nt;
-        let mut h2 = Flow::new(gate_base + NUM_CELLS);
-        for (a, list) in g.head.iter().enumerate() {
-            for &ei in list {
-                if ei % 2 == 1 {
-                    continue;
-                }
-                let b = g.to[ei];
-                let c0 = g.cap[ei];
-                if (hex_base..tgt_base).contains(&a) && b >= tgt_base {
-                    h2.add(gate_base + (a - hex_base), b, c0);
-                } else {
-                    h2.add(a, b, c0);
-                }
+    for h in 0..NUM_CELLS {
+        if hex_gate_cap[h] > 0 {
+            h2.add(hex_base + h, gate_base + h, hex_gate_cap[h]);
+        }
+    }
+    let v = h2.run(0, 1);
+    if v < demand {
+        let side = h2.reach_from(0);
+        let tset: Vec<usize> = (0..nt).filter(|&ti| !side[tgt_base + ti]).collect();
+        if any_multi_cap_gt1 {
+            debug_assert!(!tset.is_empty(), "min-cut with v < demand must leave a target on sink side");
+            return Some(Reason::Deficient(tset.iter().map(|&ti| targets[ti].0).collect()));
+        }
+        let mut a = vec![false; nf];
+        for f in 0..nf {
+            if friend_seen[f] && !side[2 + f] {
+                a[f] = true;
             }
         }
+        for &(f, h) in &fh_seen {
+            if side[2 + f] && !side[hex_base + h as usize] {
+                a[f] = true;
+            }
+        }
+        for &(f, ti) in &ft_seen {
+            if side[2 + f] && !side[tgt_base + ti] {
+                a[f] = true;
+            }
+        }
+        let mut b: Bb = 0;
         for h in 0..NUM_CELLS {
-            if hex_edge[h] {
-                h2.add(hex_base + h, gate_base + h, 1);
+            if hex_gate_cap[h] > 0 && side[hex_base + h] && !side[gate_base + h] {
+                b |= bit(h as u8);
             }
         }
-        let v = h2.run(0, 1);
-        if v < demand {
-            let side = h2.reach_from(0);
-            let tset: Vec<usize> = (0..nt).filter(|&ti| !side[tgt_base + ti]).collect();
-            let mut a = vec![false; nf];
-            for f in 0..nf {
-                if friend_edge[f] && !side[2 + f] {
-                    a[f] = true;
+        for &ti in &tset {
+            for &(f, h) in &tslots[ti] {
+                if !can_ex[f] && side[gate_base + h as usize] {
+                    b |= bit(h);
                 }
             }
-            for &(f, h) in &fh_seen {
-                if side[2 + f] && !side[hex_base + h as usize] {
-                    a[f] = true;
-                }
-            }
-            for &(f, ti) in &ft_seen {
-                if side[2 + f] && !side[tgt_base + ti] {
-                    a[f] = true;
-                }
-            }
-            let mut b: Bb = 0;
-            for h in 0..NUM_CELLS {
-                if hex_edge[h] && side[hex_base + h] && !side[gate_base + h] {
-                    b |= bit(h as u8);
-                }
-            }
-            for &ti in &tset {
-                for &(f, h) in &tslots[ti] {
-                    if !can_ex[f] && side[gate_base + h as usize] {
-                        b |= bit(h);
-                    }
-                }
-            }
-            let covered = tset
-                .iter()
-                .all(|&ti| tslots[ti].iter().all(|&(f, h)| a[f] || (!can_ex[f] && has(b, h))));
-            let lhs: u32 = tset.iter().map(|&ti| ms[ti]).sum();
-            let rhs = a.iter().filter(|&&x| x).count() as u32 + b.count_ones();
-            if covered && lhs > rhs {
-                return Some(Reason::Deficient(tset.iter().map(|&ti| targets[ti].0).collect()));
-            }
-            debug_assert!(false, "a minimum cut without a cover certificate");
         }
-        v
-    };
-    let _ = flow;
+        let covered = tset
+            .iter()
+            .all(|&ti| tslots[ti].iter().all(|&(f, h)| a[f] || (!can_ex[f] && has(b, h))));
+        let lhs: u32 = tset.iter().map(|&ti| ms[ti]).sum();
+        let rhs = a.iter().filter(|&&x| x).count() as u32 + b.count_ones();
+        if covered && lhs > rhs {
+            return Some(Reason::Deficient(tset.iter().map(|&ti| targets[ti].0).collect()));
+        }
+        debug_assert!(false, "a minimum cut without a cover certificate");
+    }
     // damage bound over connected groups (targets sharing a possible attacker)
     let mut comp: Vec<usize> = (0..nt).collect();
     fn find(c: &mut Vec<usize>, x: usize) -> usize {
@@ -1374,7 +1446,64 @@ fn deficiency_in(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb,
                 }
             }
         }
-        let supply: u32 = fb.iter().map(|x| x.1).sum();
+        let supply: u32 = if !any_multi_cap_gt1 || members.len() <= 1 {
+            fb.iter().map(|x| x.1).sum()
+        } else {
+            fb.iter()
+                .map(|&(f, max_d)| {
+                    if !has(root.multi_mask, f as u8) || c_f[f] <= 1 {
+                        return max_d;
+                    }
+                    // Check whether `f` can actually hit >= 2 targets in `members` from a single hex.
+                    let mut once_h: Bb = 0;
+                    let mut overlaps_in_comp = false;
+                    for &ti in &members {
+                        let mut cur_h: Bb = 0;
+                        for &(sf, h) in &tslots[ti] {
+                            if sf == f {
+                                cur_h |= bit(h);
+                            }
+                        }
+                        if once_h & cur_h != 0 {
+                            overlaps_in_comp = true;
+                            break;
+                        }
+                        once_h |= cur_h;
+                    }
+                    if !overlaps_in_comp {
+                        return max_d;
+                    }
+                    let cap_f = u32::from(root.friend_multi_cap[f]);
+                    if !has(root.friend_is_unsummon, f as u8) {
+                        // Flurry numeric attacker: total damage across the entire component is `rem_dmg`.
+                        cap_f
+                    } else {
+                        // Unsummon(k): `k * max_{e in comp hit by f} single_star_val(e)`.
+                        let mut max_star = 0u32;
+                        for &ti in &members {
+                            if !best[ti].iter().any(|&(g, _)| g == f) {
+                                continue;
+                            }
+                            let (e, mode) = targets[ti];
+                            let pers = root.base.stats(root.enemies[e].unit).persistent;
+                            let sv = match mode {
+                                Mode::Unsummon => 1,
+                                Mode::Kill => u32::from(pers),
+                                Mode::Either => {
+                                    if pers {
+                                        1
+                                    } else {
+                                        need(root.base.roster, root.enemies[e].unit)
+                                    }
+                                }
+                            };
+                            max_star = max_star.max(sv);
+                        }
+                        cap_f * max_star
+                    }
+                })
+                .sum()
+        };
         if supply < needed {
             return Some(Reason::Hall(members.iter().map(|&ti| targets[ti].0).collect()));
         }
@@ -2594,9 +2723,11 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
                 if !s.can_attack_piece(at[f], u) || dist(at[f], tc) > u32::from(s.stats(u).range) {
                     return Err("attack not possible");
                 }
-                let mv = MinionsMove::Attack { from: at[f], to: tc };
-                s = Minions::apply(&s, &mv);
-                actions.push(mv);
+                while s.winner == 0 && s.piece_at(tc).is_some() && s.can_attack_piece(at[f], u) {
+                    let mv = MinionsMove::Attack { from: at[f], to: tc };
+                    s = Minions::apply(&s, &mv);
+                    actions.push(mv);
+                }
                 attacked |= bit(f as u8);
                 if s.piece_at(tc).is_none() {
                     gone |= bit(e as u8);
@@ -2744,9 +2875,11 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
                 if !s.can_attack_piece(at[f], u) || dist(at[f], tc) > u32::from(s.stats(u).range) {
                     return Err("attack not possible");
                 }
-                let mv = MinionsMove::Attack { from: at[f], to: tc };
-                s = Minions::apply(&s, &mv);
-                actions.push(mv);
+                while s.winner == 0 && s.piece_at(tc).is_some() && s.can_attack_piece(at[f], u) {
+                    let mv = MinionsMove::Attack { from: at[f], to: tc };
+                    s = Minions::apply(&s, &mv);
+                    actions.push(mv);
+                }
                 attacked |= bit(f as u8);
                 if s.winner != 0 {
                     break;
@@ -2928,10 +3061,11 @@ fn implied_targets(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: 
 /// Nodes the exact relaxed-assignment search may visit (a constant, so it is polynomial; past it: undecided).
 const RELAXED_BUDGET: u32 = 16384;
 
-/// Exact search of the relaxed assignment problem for `targets`: every friend attacks at most one target, from a hex
-/// next to it that no other attacker uses, with every non-staying enemy counted as removed (paths, order and
-/// occupancy ignored), and each target receives enough (`relaxed_slots`). `Some(false)`: no assignment exists, so
-/// no realization does; `Some(true)`: one exists; `None`: out of budget.
+/// Exact search of the relaxed assignment problem for `targets`: every non-overlapping friend attacks at most one
+/// target, while overlapping multi-attackers (`flurry`, `k*`) lock onto one attack hex `h` and spend from `rem_cap`,
+/// with every non-staying enemy counted as removed (paths, order and occupancy ignored), and each target receives
+/// enough (`relaxed_slots`). `Some(false)`: no assignment exists, so no realization does; `Some(true)`: one exists;
+/// `None`: out of budget or requires splitting one target across >=2 overlapping multi-attackers.
 fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: Bb, occ: Option<&OccView>) -> Option<bool> {
     let stays = stay_bb(root, q);
     let nf = root.friends.len();
@@ -2944,36 +3078,65 @@ fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         }
     }
     let committed = committed_all_bb(q);
-    let mut per: Vec<(u32, Vec<(usize, u8, u32)>)> = Vec::with_capacity(targets.len());
-    let mut sl = Vec::new();
+    let mut raw_per: Vec<(usize, Mode, Vec<(usize, u8, u32)>)> = Vec::with_capacity(targets.len());
     for &(e, m) in targets {
+        let mut sl = Vec::new();
         relaxed_slots(root, q, e, m, all_dead, stays, occ, &mut sl);
-        // For exilable friends: any hex not in `non_ex_orig` can never conflict with `stay_h` and
-        // dominates all other hexes of that friend on this target (encoded with `NO_CELL`); if all
-        // hexes of an exilable friend are in `non_ex_orig`, keep each distinct hex so `stay_h` binds.
+        raw_per.push((e, m, sl));
+    }
+    let mut overlap_multi: u128 = 0;
+    if root.multi_mask != 0 && targets.len() >= 2 {
+        let mut once_h = [0 as Bb; 128];
+        for (_, _, sl) in &raw_per {
+            let mut cur_h = [0 as Bb; 128];
+            let mut cur_f: u128 = 0;
+            for &(f, h, _) in sl {
+                if has(root.multi_mask, f as u8) {
+                    cur_h[f] |= bit(h);
+                    cur_f |= bit(f as u8);
+                }
+            }
+            let mut m = cur_f;
+            while m != 0 {
+                let f = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if once_h[f] & cur_h[f] != 0 {
+                    overlap_multi |= bit(f as u8);
+                }
+                once_h[f] |= cur_h[f];
+            }
+        }
+    }
+    let mut per: Vec<(u32, Vec<(usize, u8, u32, bool)>)> = Vec::with_capacity(targets.len());
+    for (e, m, sl) in raw_per {
+        let e_pers = root.base.stats(root.enemies[e].unit).persistent;
+        // For non-overlapping exilable friends: any hex not in `non_ex_orig` can never conflict with
+        // `stay_h` and dominates all other hexes of that friend on this target (encoded with `NO_CELL`).
+        // Overlapping multi-attackers keep all distinct hexes so the single-hex lock stays exact.
         let mut ex_safe_best = vec![0u32; nf];
         for &(f, h, d) in &sl {
-            if can_ex[f] && !has(non_ex_orig, h) && d > ex_safe_best[f] {
+            if can_ex[f] && !has(overlap_multi, f as u8) && !has(non_ex_orig, h) && d > ex_safe_best[f] {
                 ex_safe_best[f] = d;
             }
         }
         let mut ex_safe_added = vec![false; nf];
-        let mut v: Vec<(usize, u8, u32)> = Vec::with_capacity(sl.len());
+        let mut v: Vec<(usize, u8, u32, bool)> = Vec::with_capacity(sl.len());
         for &(f, h, d) in &sl {
-            if can_ex[f] {
+            let is_1star_un = has(root.friend_is_unsummon, f as u8) && !e_pers;
+            if can_ex[f] && !has(overlap_multi, f as u8) {
                 if ex_safe_best[f] > 0 {
                     if !ex_safe_added[f] {
                         ex_safe_added[f] = true;
-                        v.push((f, NO_CELL, ex_safe_best[f]));
+                        v.push((f, NO_CELL, ex_safe_best[f], is_1star_un));
                     }
                 } else {
-                    v.push((f, h, d));
+                    v.push((f, h, d, is_1star_un));
                 }
             } else {
-                v.push((f, h, d));
+                v.push((f, h, d, is_1star_un));
             }
         }
-        v.sort_by_key(|s| Reverse(s.2));
+        v.sort_by_key(|s| (has(overlap_multi, s.0 as u8), Reverse(s.2)));
         per.push((need_of(root, e, m), v));
     }
     // most constrained first
@@ -2995,22 +3158,29 @@ fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         })
         .collect();
     struct S<'a> {
-        per: &'a [(u32, Vec<(usize, u8, u32)>)],
+        per: &'a [(u32, Vec<(usize, u8, u32, bool)>)],
         homes: &'a [Vec<u8>],
         can_ex: &'a [bool],
         orig: &'a [u8],
+        overlap_multi: u128,
         used_f: Vec<bool>,
+        participated_f: u128,
+        locked_h: [u8; 128],
+        rem_cap: [u8; 128],
         used_h: Bb,
         stay_h: Bb,
         ex_h_cnt: [u8; NUM_CELLS],
+        cstack: Vec<(usize, u32, bool)>,
         nodes: u32,
         out: bool,
+        saw_multi_pair: bool,
     }
     fn target(s: &mut S, t: usize) -> bool {
         if t == s.per.len() {
             return homes_match(s);
         }
-        group(s, t, 0, 0)
+        let base = s.cstack.len();
+        group(s, t, 0, 0, 0, base)
     }
     // Kuhn's augmenting paths: each non-exilable non-attacking friend needs a distinct home outside non-exilable attackers' hexes
     fn homes_match(s: &mut S) -> bool {
@@ -3031,7 +3201,7 @@ fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
             false
         }
         for f in 0..nf {
-            if s.used_f[f] || s.can_ex[f] {
+            if has(s.participated_f, f as u8) || s.can_ex[f] {
                 continue;
             }
             s.nodes += 1;
@@ -3043,7 +3213,7 @@ fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         true
     }
     // choose attackers for target t among its slots from index i on, with `acc` so far
-    fn group(s: &mut S, t: usize, i: usize, acc: u32) -> bool {
+    fn group(s: &mut S, t: usize, i: usize, acc: u32, group_f: u128, base: usize) -> bool {
         s.nodes += 1;
         if s.nodes > RELAXED_BUDGET {
             s.out = true;
@@ -3051,15 +3221,66 @@ fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         }
         let (need, slots) = (&s.per[t].0, &s.per[t].1);
         if acc >= *need {
-            return target(s, t + 1);
+            if s.overlap_multi == 0 {
+                return target(s, t + 1);
+            }
+            let mut other_dmg = 0u32;
+            let mut split_multi = [0usize; NUM_CELLS];
+            let mut n_split = 0usize;
+            let mut saved = [(0usize, 0u8, false); NUM_CELLS];
+            let mut n_saved = 0usize;
+            for &(f, eff_d, is_1star_un) in &s.cstack[base..] {
+                if !has(s.overlap_multi, f as u8) {
+                    other_dmg += eff_d;
+                } else if is_1star_un {
+                    other_dmg += eff_d;
+                    saved[n_saved] = (f, s.rem_cap[f], s.used_f[f]);
+                    n_saved += 1;
+                    s.rem_cap[f] -= 1;
+                    if s.rem_cap[f] == 0 {
+                        s.used_f[f] = true;
+                    }
+                } else {
+                    split_multi[n_split] = f;
+                    n_split += 1;
+                }
+            }
+            if n_split > 0 {
+                if n_split >= 2 {
+                    s.saw_multi_pair = true;
+                }
+                let mut rem_need = (*need).saturating_sub(other_dmg);
+                for &f in &split_multi[..n_split] {
+                    let spend = rem_need.min(u32::from(s.rem_cap[f])) as u8;
+                    rem_need = rem_need.saturating_sub(u32::from(spend));
+                    saved[n_saved] = (f, s.rem_cap[f], s.used_f[f]);
+                    n_saved += 1;
+                    s.rem_cap[f] -= spend;
+                    if s.rem_cap[f] == 0 {
+                        s.used_f[f] = true;
+                    }
+                }
+            }
+            let ok = target(s, t + 1);
+            for &(f, prev_cap, prev_used) in &saved[..n_saved] {
+                s.rem_cap[f] = prev_cap;
+                s.used_f[f] = prev_used;
+            }
+            return ok;
         }
         let mut seen_f: u128 = 0;
         let mut rest = 0u32;
-        for &(f, h, d) in &slots[i..] {
-            if s.used_f[f] || has(seen_f, f as u8) {
+        let mut avail_split_multi = 0u32;
+        for &(f, h, d, is_1star_un) in &slots[i..] {
+            if s.used_f[f] || has(group_f, f as u8) || has(seen_f, f as u8) {
                 continue;
             }
-            if s.can_ex[f] {
+            let is_ov = has(s.overlap_multi, f as u8);
+            if is_ov && s.locked_h[f] != NO_CELL {
+                if h != s.locked_h[f] {
+                    continue;
+                }
+            } else if s.can_ex[f] {
                 if h != NO_CELL && has(s.stay_h, h) {
                     continue;
                 }
@@ -3067,45 +3288,84 @@ fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
                 continue;
             }
             seen_f |= bit(f as u8);
-            rest += d;
+            let eff_d = if is_ov && !is_1star_un {
+                avail_split_multi += 1;
+                u32::from(s.rem_cap[f])
+            } else {
+                d
+            };
+            rest += eff_d;
         }
         if acc + rest < *need {
             return false;
         }
+        if i == 0 && avail_split_multi >= 2 {
+            s.saw_multi_pair = true;
+        }
         for j in i..slots.len() {
-            let (f, h, dmg) = s.per[t].1[j];
+            let (f, h, dmg, is_1star_un) = s.per[t].1[j];
             let f_ex = s.can_ex[f];
-            if s.used_f[f] {
+            if s.used_f[f] || has(group_f, f as u8) {
                 continue;
             }
-            if f_ex {
-                if h != NO_CELL && has(s.stay_h, h) {
+            let is_ov = has(s.overlap_multi, f as u8);
+            let newly_locked = if is_ov && s.locked_h[f] != NO_CELL {
+                if h != s.locked_h[f] {
                     continue;
                 }
-            } else if has(s.used_h, h) || (h == s.orig[f] && s.ex_h_cnt[h as usize] > 0) {
-                continue;
-            }
-            s.used_f[f] = true;
-            if f_ex {
-                if h != NO_CELL {
-                    s.ex_h_cnt[h as usize] += 1;
-                }
+                false
             } else {
-                s.used_h |= bit(h);
-                if h == s.orig[f] {
-                    s.stay_h |= bit(h);
+                if f_ex {
+                    if h != NO_CELL && has(s.stay_h, h) {
+                        continue;
+                    }
+                } else if has(s.used_h, h) || (h == s.orig[f] && s.ex_h_cnt[h as usize] > 0) {
+                    continue;
+                }
+                true
+            };
+            let eff_d = if is_ov && !is_1star_un {
+                u32::from(s.rem_cap[f])
+            } else {
+                dmg
+            };
+            if newly_locked {
+                if is_ov {
+                    s.locked_h[f] = h;
+                } else {
+                    s.used_f[f] = true;
+                }
+                s.participated_f |= bit(f as u8);
+                if f_ex {
+                    if h != NO_CELL {
+                        s.ex_h_cnt[h as usize] += 1;
+                    }
+                } else {
+                    s.used_h |= bit(h);
+                    if h == s.orig[f] {
+                        s.stay_h |= bit(h);
+                    }
                 }
             }
-            let ok = group(s, t, j + 1, acc + dmg);
-            s.used_f[f] = false;
-            if f_ex {
-                if h != NO_CELL {
-                    s.ex_h_cnt[h as usize] -= 1;
+            s.cstack.push((f, eff_d, is_1star_un));
+            let ok = group(s, t, j + 1, acc + eff_d, group_f | bit(f as u8), base);
+            s.cstack.pop();
+            if newly_locked {
+                if is_ov {
+                    s.locked_h[f] = NO_CELL;
+                } else {
+                    s.used_f[f] = false;
                 }
-            } else {
-                s.used_h &= !bit(h);
-                if h == s.orig[f] {
-                    s.stay_h &= !bit(h);
+                s.participated_f &= !bit(f as u8);
+                if f_ex {
+                    if h != NO_CELL {
+                        s.ex_h_cnt[h as usize] -= 1;
+                    }
+                } else {
+                    s.used_h &= !bit(h);
+                    if h == s.orig[f] {
+                        s.stay_h &= !bit(h);
+                    }
                 }
             }
             if ok {
@@ -3117,22 +3377,32 @@ fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
         }
         false
     }
+    let mut rem_cap = [1u8; 128];
+    for f in 0..nf {
+        rem_cap[f] = root.friend_multi_cap[f];
+    }
     let mut st = S {
         per: &per,
         homes: &homes,
         can_ex: &can_ex,
         orig: &orig,
+        overlap_multi,
         used_f: vec![false; nf],
+        participated_f: 0,
+        locked_h: [NO_CELL; 128],
+        rem_cap,
         used_h: 0,
         stay_h: 0,
         ex_h_cnt: [0; NUM_CELLS],
+        cstack: Vec::with_capacity(16),
         nodes: 0,
         out: false,
+        saw_multi_pair: false,
     };
     let found = target(&mut st, 0);
     if found {
         Some(true)
-    } else if st.out {
+    } else if st.out || st.saw_multi_pair {
         None
     } else {
         Some(false)
@@ -3173,6 +3443,7 @@ struct BlkSlot {
     f: u8,
     h: u8,
     is_orig: bool,
+    is_1star_un: bool,
     d: u32,
     a0: u32,
     an: u32,
@@ -3193,7 +3464,7 @@ struct BlkBufs {
     slots: Vec<BlkSlot>,
     alts: Vec<Bb>,
     chosen: Vec<(usize, u8, usize, Bb)>,
-    cstack: Vec<usize>,
+    cstack: Vec<(usize, bool)>,
     graph: Vec<(u128, u128)>,
     ex_h_cnt: [u8; NUM_CELLS],
 }
@@ -3322,6 +3593,7 @@ fn blocker_assignment_with_bufs(
         seed_used_f: u128,
         fin_of: [u8; NUM_CELLS],
         non_ex_move_hexes: Bb,
+        overlap_multi: u128,
         budget: u32,
     }
     struct St<'a> {
@@ -3330,18 +3602,22 @@ fn blocker_assignment_with_bufs(
         alts: &'a mut Vec<Bb>,
         inlist: Bb,
         used_f: u128,
+        participated_f: u128,
+        locked_h: [u8; 128],
+        locked_b: [Bb; 128],
+        rem_cap: [u8; 128],
         used_h: Bb,
         stay_h: Bb,
         ex_h_cnt: &'a mut [u8; NUM_CELLS],
         ex_h_dirty: Bb,
         nodes: u32,
         out: bool,
+        saw_multi_pair: bool,
         homes_owned: Bb,
         /// (friend, attack hex, target, chosen blocker set) of every chosen slot
         chosen: &'a mut Vec<(usize, u8, usize, Bb)>,
-        /// (2026-11-15) the chosen slots of every target level, one stack (each level's from its base): a fresh Vec
-        /// per level before
-        cstack: &'a mut Vec<usize>,
+        /// (2026-11-15) the chosen slots of every target level, one stack `(slot_idx, newly_locked)`
+        cstack: &'a mut Vec<(usize, bool)>,
         /// (2026-11-16) [`ordered`]'s event graph, (hard, soft) per event: sized to the events each call (two
         /// zeroed 128-entry arrays before)
         graph: &'a mut Vec<(u128, u128)>,
@@ -3349,12 +3625,13 @@ fn blocker_assignment_with_bufs(
     fn push_target(cx: &Cx, s: &mut St, e: usize, m: Mode) {
         let (root, en) = (cx.root, cx.root.enemies[e]);
         let en_need = need(root.base.roster, en.unit);
+        let en_pers = root.base.stats(en.unit).persistent;
         let s0 = s.slots.len();
         // (2026-11-15) [`relaxed_slots`] fused in: one pass over each slot's blocker sets (every alternative kept
         // here passes its "some set open" tests, so a slot it drops would have no alternative here either; the
         // same slots in the same order)
         let blk_h = if cx.win { cx.committed_stay } else { cx.committed };
-        // Track exilable friends that already have a dominating blocker-free non-friend-origin slot.
+        // Track non-overlapping exilable friends that already have a dominating blocker-free non-friend-origin slot.
         let mut ex_dom: u128 = 0;
         // (2026-11-15) the enemy's precomputed slots ([`Root::eslots`]): only the query's filters here
         let sls = &root.eslots[e];
@@ -3373,7 +3650,8 @@ fn blocker_assignment_with_bufs(
                 idx += 1;
                 let f = slot.f as usize;
                 let f_ex = has(cx.can_exile, slot.f);
-                if f_ex && has(ex_dom, slot.f) {
+                let is_ov = has(cx.overlap_multi, slot.f);
+                if f_ex && !is_ov && has(ex_dom, slot.f) {
                     continue;
                 }
                 let d = match m {
@@ -3443,7 +3721,8 @@ fn blocker_assignment_with_bufs(
                 if an == 0 {
                     continue;
                 }
-                if f_ex {
+                let is_1star_un = has(root.friend_is_unsummon, slot.f) && !en_pers;
+                if f_ex && !is_ov {
                     let is_free_b0 = zero && (is_orig || g_at_h == u8::MAX);
                     if is_free_b0 {
                         // Strictly dominates every other slot of exilable `f` on target `e` (out-degree 0 in
@@ -3457,7 +3736,7 @@ fn blocker_assignment_with_bufs(
                                 k += 1;
                             }
                         }
-                        s.slots.push(BlkSlot { f: slot.f, h, is_orig, d, a0: a0 as u32, an: an as u32 });
+                        s.slots.push(BlkSlot { f: slot.f, h, is_orig, is_1star_un, d, a0: a0 as u32, an: an as u32 });
                         continue;
                     }
                     // Free-hex dedup for exilable `f`: two hexes with identical blocker alternatives where
@@ -3481,10 +3760,14 @@ fn blocker_assignment_with_bufs(
                         }
                     }
                 }
-                s.slots.push(BlkSlot { f: slot.f, h, is_orig, d, a0: a0 as u32, an: an as u32 });
+                s.slots.push(BlkSlot { f: slot.f, h, is_orig, is_1star_un, d, a0: a0 as u32, an: an as u32 });
             }
         }
-        s.slots[s0..].sort_unstable_by_key(|x| Reverse(x.d));
+        if cx.overlap_multi != 0 {
+            s.slots[s0..].sort_unstable_by_key(|x| (has(cx.overlap_multi, x.f), Reverse(x.d)));
+        } else {
+            s.slots[s0..].sort_unstable_by_key(|x| Reverse(x.d));
+        }
         s.tl.push(BlkTg { e, need: need_of(root, e, m), s0: s0 as u32, sn: (s.slots.len() - s0) as u32 });
     }
     fn mode_of(cx: &Cx, x: usize) -> Mode {
@@ -3512,16 +3795,30 @@ fn blocker_assignment_with_bufs(
             let mut seen_f: u128 = 0;
             let mut avail = 0u32;
             for &sl in &s.slots[lo..hi] {
-                if has(s.used_f, sl.f) || has(seen_f, sl.f) || has(s.stay_h, sl.h) {
+                if has(s.used_f, sl.f) || has(seen_f, sl.f) {
                     continue;
                 }
-                if !has(cx.can_exile, sl.f)
-                    && (has(s.used_h, sl.h) || (sl.is_orig && s.ex_h_cnt[sl.h as usize] > 0))
-                {
-                    continue;
+                let is_ov = has(cx.overlap_multi, sl.f);
+                if is_ov && s.locked_h[sl.f as usize] != NO_CELL {
+                    if sl.h != s.locked_h[sl.f as usize] {
+                        continue;
+                    }
+                } else {
+                    if has(s.stay_h, sl.h) {
+                        continue;
+                    }
+                    if !has(cx.can_exile, sl.f)
+                        && (has(s.used_h, sl.h) || (sl.is_orig && s.ex_h_cnt[sl.h as usize] > 0))
+                    {
+                        continue;
+                    }
                 }
                 seen_f |= bit(sl.f);
-                avail += sl.d;
+                avail += if is_ov && !sl.is_1star_un {
+                    u32::from(s.rem_cap[sl.f as usize])
+                } else {
+                    sl.d
+                };
                 if avail >= tg.need {
                     break;
                 }
@@ -3531,7 +3828,7 @@ fn blocker_assignment_with_bufs(
             }
         }
         let base = s.cstack.len();
-        group(cx, s, t, 0, 0, base)
+        group(cx, s, t, 0, 0, 0, base)
     }
     // The chosen events can be put in an order: a removal after its moving attackers' moves, a move after its
     // chosen (an attacker) or certain (a committed mover: every blocker set's common enemies) blockers' removals, a
@@ -3672,6 +3969,7 @@ fn blocker_assignment_with_bufs(
         true
     }
     fn homes_ok(cx: &Cx, s: &mut St) -> bool {
+        let busy_f = s.participated_f | cx.seed_used_f;
         if !cx.has_dup_commit
             && (cx.has_at & cx.seed_used_f) == 0
             && cx.open_non_ex.count_ones() <= 1
@@ -3682,7 +3980,7 @@ fn blocker_assignment_with_bufs(
                 return true;
             }
             let uf = cx.open_non_ex.trailing_zeros() as usize;
-            if has(s.used_f, uf as u8) {
+            if has(busy_f, uf as u8) {
                 s.homes_owned = comm_owned;
                 return true;
             }
@@ -3722,7 +4020,7 @@ fn blocker_assignment_with_bufs(
         let mut rest: u128 = 0;
         let nf = cx.homes.len();
         let mut fm: u128 = if nf >= 128 { !0 } else { (1u128 << nf) - 1 };
-        fm &= !(s.used_f | cx.can_exile);
+        fm &= !(busy_f | cx.can_exile);
         while fm != 0 {
             let f = fm.trailing_zeros() as usize;
             fm &= fm - 1;
@@ -3746,7 +4044,7 @@ fn blocker_assignment_with_bufs(
         s.homes_owned = owned_bb;
         true
     }
-    fn group(cx: &Cx, s: &mut St, t: usize, i: usize, acc: u32, base: usize) -> bool {
+    fn group(cx: &Cx, s: &mut St, t: usize, i: usize, acc: u32, group_f: u128, base: usize) -> bool {
         s.nodes += 1;
         if s.nodes > cx.budget {
             s.out = true;
@@ -3754,56 +4052,154 @@ fn blocker_assignment_with_bufs(
         }
         let tg = s.tl[t];
         if acc >= tg.need {
-            return alts(cx, s, t, base, 0);
+            if cx.overlap_multi == 0 {
+                return alts(cx, s, t, base, 0);
+            }
+            let mut other_dmg = 0u32;
+            let mut split_multi = [0u8; NUM_CELLS];
+            let mut n_split = 0usize;
+            let mut saved = [(0u8, 0u8); NUM_CELLS];
+            let mut n_saved = 0usize;
+            let prev_used_f = s.used_f;
+            for &(slot_idx, _) in &s.cstack[base..] {
+                let sl = s.slots[slot_idx];
+                if !has(cx.overlap_multi, sl.f) {
+                    other_dmg += sl.d;
+                } else if sl.is_1star_un {
+                    other_dmg += sl.d;
+                    let fi = sl.f as usize;
+                    saved[n_saved] = (sl.f, s.rem_cap[fi]);
+                    n_saved += 1;
+                    s.rem_cap[fi] -= 1;
+                    if s.rem_cap[fi] == 0 {
+                        s.used_f |= bit(sl.f);
+                    }
+                } else {
+                    split_multi[n_split] = sl.f;
+                    n_split += 1;
+                }
+            }
+            if n_split > 0 {
+                if n_split >= 2 {
+                    s.saw_multi_pair = true;
+                }
+                let mut rem_need = tg.need.saturating_sub(other_dmg);
+                for &f in &split_multi[..n_split] {
+                    let fi = f as usize;
+                    let spend = rem_need.min(u32::from(s.rem_cap[fi])) as u8;
+                    rem_need = rem_need.saturating_sub(u32::from(spend));
+                    saved[n_saved] = (f, s.rem_cap[fi]);
+                    n_saved += 1;
+                    s.rem_cap[fi] -= spend;
+                    if s.rem_cap[fi] == 0 {
+                        s.used_f |= bit(f);
+                    }
+                }
+            }
+            let ok = alts(cx, s, t, base, 0);
+            for &(f, prev_cap) in &saved[..n_saved] {
+                s.rem_cap[f as usize] = prev_cap;
+            }
+            s.used_f = prev_used_f;
+            return ok;
         }
         let (lo, hi) = ((tg.s0 as usize) + i, (tg.s0 + tg.sn) as usize);
         let mut seen_f: u128 = 0;
         let mut rest = 0u32;
+        let mut avail_split_multi = 0u32;
         for x in &s.slots[lo..hi] {
-            if has(s.used_f, x.f) || has(seen_f, x.f) || has(s.stay_h, x.h) {
+            if has(s.used_f, x.f) || has(group_f, x.f) || has(seen_f, x.f) {
                 continue;
             }
-            if !has(cx.can_exile, x.f)
-                && (has(s.used_h, x.h) || (x.is_orig && s.ex_h_cnt[x.h as usize] > 0))
-            {
-                continue;
+            let is_ov = has(cx.overlap_multi, x.f);
+            if is_ov && s.locked_h[x.f as usize] != NO_CELL {
+                if x.h != s.locked_h[x.f as usize] {
+                    continue;
+                }
+            } else {
+                if has(s.stay_h, x.h) {
+                    continue;
+                }
+                if !has(cx.can_exile, x.f)
+                    && (has(s.used_h, x.h) || (x.is_orig && s.ex_h_cnt[x.h as usize] > 0))
+                {
+                    continue;
+                }
             }
             seen_f |= bit(x.f);
-            rest += x.d;
+            rest += if is_ov && !x.is_1star_un {
+                avail_split_multi += 1;
+                u32::from(s.rem_cap[x.f as usize])
+            } else {
+                x.d
+            };
         }
         if acc + rest < tg.need {
             return false;
         }
+        if i == 0 && avail_split_multi >= 2 {
+            s.saw_multi_pair = true;
+        }
         for j in lo..hi {
             let sl = s.slots[j];
-            let f_ex = has(cx.can_exile, sl.f);
-            let is_stay = !f_ex && sl.is_orig;
-            if has(s.used_f, sl.f)
-                || has(s.stay_h, sl.h)
-                || (!f_ex && (has(s.used_h, sl.h) || (is_stay && s.ex_h_cnt[sl.h as usize] > 0)))
-            {
+            if has(s.used_f, sl.f) || has(group_f, sl.f) {
                 continue;
             }
-            s.used_f |= bit(sl.f);
-            if f_ex {
-                s.ex_h_cnt[sl.h as usize] += 1;
-                s.ex_h_dirty |= bit(sl.h);
+            let f_ex = has(cx.can_exile, sl.f);
+            let is_stay = !f_ex && sl.is_orig;
+            let is_ov = has(cx.overlap_multi, sl.f);
+            let newly_locked = if is_ov && s.locked_h[sl.f as usize] != NO_CELL {
+                if sl.h != s.locked_h[sl.f as usize] {
+                    continue;
+                }
+                false
             } else {
-                s.used_h |= bit(sl.h);
-                if is_stay {
-                    s.stay_h |= bit(sl.h);
+                if has(s.stay_h, sl.h)
+                    || (!f_ex && (has(s.used_h, sl.h) || (is_stay && s.ex_h_cnt[sl.h as usize] > 0)))
+                {
+                    continue;
+                }
+                true
+            };
+            let eff_d = if is_ov && !sl.is_1star_un {
+                u32::from(s.rem_cap[sl.f as usize])
+            } else {
+                sl.d
+            };
+            if newly_locked {
+                if is_ov {
+                    s.locked_h[sl.f as usize] = sl.h;
+                } else {
+                    s.used_f |= bit(sl.f);
+                }
+                s.participated_f |= bit(sl.f);
+                if f_ex {
+                    s.ex_h_cnt[sl.h as usize] += 1;
+                    s.ex_h_dirty |= bit(sl.h);
+                } else {
+                    s.used_h |= bit(sl.h);
+                    if is_stay {
+                        s.stay_h |= bit(sl.h);
+                    }
                 }
             }
-            s.cstack.push(j);
-            let ok = group(cx, s, t, j + 1 - tg.s0 as usize, acc + sl.d, base);
+            s.cstack.push((j, newly_locked));
+            let ok = group(cx, s, t, j + 1 - tg.s0 as usize, acc + eff_d, group_f | bit(sl.f), base);
             s.cstack.pop();
-            s.used_f &= !(bit(sl.f));
-            if f_ex {
-                s.ex_h_cnt[sl.h as usize] -= 1;
-            } else {
-                s.used_h &= !bit(sl.h);
-                if is_stay {
-                    s.stay_h &= !bit(sl.h);
+            if newly_locked {
+                if is_ov {
+                    s.locked_h[sl.f as usize] = NO_CELL;
+                } else {
+                    s.used_f &= !bit(sl.f);
+                }
+                s.participated_f &= !bit(sl.f);
+                if f_ex {
+                    s.ex_h_cnt[sl.h as usize] -= 1;
+                } else {
+                    s.used_h &= !bit(sl.h);
+                    if is_stay {
+                        s.stay_h &= !bit(sl.h);
+                    }
                 }
             }
             if ok {
@@ -3825,12 +4221,27 @@ fn blocker_assignment_with_bufs(
             s.out = true;
             return false;
         }
-        let sl = s.slots[s.cstack[base + k]];
+        let (slot_idx, newly_locked) = s.cstack[base + k];
+        let sl = s.slots[slot_idx];
         let e = s.tl[t].e;
+        if !newly_locked {
+            // `sl.f` already moved to `sl.h` with blocker set `s.locked_b[sl.f]`; `e` cannot be on its path.
+            if has(s.locked_b[sl.f as usize], cx.root.enemies[e].cell) {
+                return false;
+            }
+            s.chosen.push((sl.f as usize, sl.h, e, 0));
+            let ok = alts(cx, s, t, base, k + 1);
+            s.chosen.pop();
+            return ok;
+        }
+        let is_ov = has(cx.overlap_multi, sl.f);
         for ai in sl.a0..sl.a0 + sl.an {
             let b = s.alts[ai as usize];
             let new = b & !s.inlist;
             let (tl0, sl0, al0) = (s.tl.len(), s.slots.len(), s.alts.len());
+            if is_ov {
+                s.locked_b[sl.f as usize] = b;
+            }
             s.chosen.push((sl.f as usize, sl.h, e, b));
             for c in cells(new) {
                 let x = cx.root.enemy_at[c as usize] as usize;
@@ -3848,6 +4259,9 @@ fn blocker_assignment_with_bufs(
             if s.out {
                 return false;
             }
+        }
+        if is_ov {
+            s.locked_b[sl.f as usize] = 0;
         }
         false
     }
@@ -3953,6 +4367,102 @@ fn blocker_assignment_with_bufs(
             DestCommit::Open => raw[f] & !(stays | committed),
         }));
     }
+    let mut overlap_multi: u128 = 0;
+    let live_multi = root.multi_mask & !seed_used_f;
+    if live_multi != 0 && (targets.len() >= 2 || q.fate.contains(&Fate::Open)) {
+        let blk_h = if win { committed_stay } else { committed };
+        let mut once_h = [0 as Bb; 128];
+        let mut seen_e: u128 = 0;
+        let mut check_enemy = |e: usize, m: Mode, once_h: &mut [Bb; 128], overlap_multi: &mut u128| {
+            if has(seen_e, e as u8) {
+                return;
+            }
+            seen_e |= bit(e as u8);
+            let en = root.enemies[e];
+            let mut cur_h = [0 as Bb; 128];
+            let mut cur_f: u128 = 0;
+            for &slot in &root.eslots[e] {
+                if !has(live_multi, slot.f) || has(*overlap_multi, slot.f) {
+                    continue;
+                }
+                let h = slot.h;
+                if has(stays, h) {
+                    continue;
+                }
+                let ok_mode = match m {
+                    Mode::Kill => slot.kd() > 0,
+                    Mode::Unsummon => slot.un(),
+                    Mode::Either => slot.kd() > 0 || slot.un(),
+                };
+                if !ok_mode {
+                    continue;
+                }
+                let f = slot.f as usize;
+                let f_ex = has(can_exile, slot.f);
+                let is_orig = slot.is_orig();
+                if q.dest[f].at().is_some_and(|x| x != h && !(win && is_orig)) {
+                    continue;
+                }
+                if if f_ex {
+                    has(committed_stay, h)
+                } else {
+                    has(blk_h, h) && q.dest[f] != DestCommit::At(h) && !(win && is_orig)
+                } {
+                    continue;
+                }
+                let open = match occ {
+                    Some(o) => {
+                        let g_at_h = root.friend_at[h as usize];
+                        if g_at_h != u8::MAX && g_at_h as usize != f && !o.has_left(g_at_h as usize) {
+                            continue;
+                        }
+                        o.open(root, f, h)
+                    }
+                    None => all_dead,
+                };
+                let reachable = slot.is_free()
+                    || (open != 0
+                        && all_dead != 0
+                        && root.reach[f][slot.di as usize]
+                            .blockers
+                            .iter()
+                            .any(|&b| b & !open == 0 && b & !all_dead == 0 && b & stays == 0 && !has(b, en.cell)));
+                if reachable {
+                    cur_h[f] |= bit(h);
+                    cur_f |= bit(slot.f);
+                }
+            }
+            let mut fm = cur_f;
+            while fm != 0 {
+                let f = fm.trailing_zeros() as usize;
+                fm &= fm - 1;
+                if once_h[f] & cur_h[f] != 0 {
+                    *overlap_multi |= bit(f as u8);
+                }
+                once_h[f] |= cur_h[f];
+            }
+        };
+        for &(e, m) in targets {
+            check_enemy(e, m, &mut once_h, &mut overlap_multi);
+        }
+        if overlap_multi != live_multi && all_dead != 0 {
+            for c in cells(all_dead & !stays) {
+                let e = root.enemy_at[c as usize] as usize;
+                if q.fate[e] == Fate::Open {
+                    let m = if root.base.stats(root.enemies[e].unit).persistent {
+                        Mode::Kill
+                    } else {
+                        Mode::Either
+                    };
+                    check_enemy(e, m, &mut once_h, &mut overlap_multi);
+                }
+            }
+        }
+    }
+    let mut rem_cap = [1u8; 128];
+    for f in 0..nf {
+        rem_cap[f] = root.friend_multi_cap[f];
+    }
     let cx = Cx {
         root,
         q,
@@ -3970,6 +4480,7 @@ fn blocker_assignment_with_bufs(
         seed_used_f,
         fin_of,
         non_ex_move_hexes,
+        overlap_multi,
         budget,
     };
     let mut st = St {
@@ -3978,12 +4489,17 @@ fn blocker_assignment_with_bufs(
         alts,
         inlist: targets.iter().fold(0, |b, &(e, _)| b | bit(root.enemies[e].cell)),
         used_f: seed_used_f,
+        participated_f: 0,
+        locked_h: [NO_CELL; 128],
+        locked_b: [0; 128],
+        rem_cap,
         used_h: 0,
         stay_h: 0,
         ex_h_cnt,
         ex_h_dirty: 0,
         nodes: 0,
         out: false,
+        saw_multi_pair: false,
         homes_owned: 0,
         chosen,
         cstack,
@@ -4026,7 +4542,7 @@ fn blocker_assignment_with_bufs(
             }
         }
         Some(true)
-    } else if st.out {
+    } else if st.out || st.saw_multi_pair {
         None
     } else {
         Some(false)
@@ -4668,35 +5184,46 @@ impl AtkCert {
         if occ_before_on() {
             return None;
         }
-        let mut e_c: Option<usize> = None;
+        let mut fc_targets: Vec<usize> = Vec::new();
         let mut other_used_h: Bb = 0;
         let mut other_ex_h: Bb = 0;
         for &(f, h, e, is_ex) in chosen {
             if f as usize == f_c {
-                e_c = Some(e as usize);
+                if !fc_targets.contains(&(e as usize)) {
+                    fc_targets.push(e as usize);
+                }
             } else if is_ex {
                 other_ex_h |= bit(h);
             } else {
                 other_used_h |= bit(h);
             }
         }
-        let e_c = e_c?;
-        let m_c = match q_fate[e_c] {
-            Fate::Kill => Mode::Kill,
-            Fate::Unsummon => Mode::Unsummon,
-            _ => return None,
-        };
-        let mut fc_ec_ring: Bb = 0;
-        for &sl in &root.eslots[e_c] {
-            if sl.f as usize == f_c {
-                let ok = match m_c {
-                    Mode::Kill => sl.kd() > 0,
-                    Mode::Unsummon => sl.un(),
-                    Mode::Either => sl.kd() > 0 || sl.un(),
-                };
-                if ok {
-                    fc_ec_ring |= bit(sl.h);
+        if fc_targets.is_empty() {
+            return None;
+        }
+        let mut fc_ec_ring: Bb = !0;
+        for e_c in fc_targets {
+            let m_c = match q_fate[e_c] {
+                Fate::Kill => Mode::Kill,
+                Fate::Unsummon => Mode::Unsummon,
+                _ => return None,
+            };
+            let mut ring_e: Bb = 0;
+            for &sl in &root.eslots[e_c] {
+                if sl.f as usize == f_c {
+                    let ok = match m_c {
+                        Mode::Kill => sl.kd() > 0,
+                        Mode::Unsummon => sl.un(),
+                        Mode::Either => sl.kd() > 0 || sl.un(),
+                    };
+                    if ok {
+                        ring_e |= bit(sl.h);
+                    }
                 }
+            }
+            fc_ec_ring &= ring_e;
+            if fc_ec_ring == 0 {
+                return None;
             }
         }
         Some(Self {
@@ -5834,7 +6361,7 @@ fn fate_try_exec(
         let dmg = if unsummon {
             u32::from(can_unsummon(roster, u, eu))
         } else {
-            kill_dmg(roster, u, eu)
+            u32::from(end.remaining_kill_damage_against(h, u, eu))
         };
         if dmg == 0 {
             continue;
@@ -5881,7 +6408,7 @@ fn fate_try_exec(
                 let dmg = if unsummon {
                     u32::from(can_unsummon(roster, m.unit, eu))
                 } else {
-                    kill_dmg(roster, m.unit, eu)
+                    u32::from(end.remaining_kill_damage_against(m.cell, m.unit, eu))
                 };
                 if dmg == 0 {
                     continue;
@@ -5910,17 +6437,29 @@ fn fate_try_exec(
     w.targets[c as usize] = v;
     let mut s = end.clone();
     for &(_, h) in &here[..n_here] {
-        s = Minions::apply(&s, &MinionsMove::Attack { from: h, to: c });
-        if s.piece_at(c).is_none() {
+        while s.winner == 0 && s.piece_at(c).is_some() {
+            let Some((_, u)) = s.piece_at(h) else { break };
+            if !s.can_attack_piece(h, u) {
+                break;
+            }
+            s = Minions::apply(&s, &MinionsMove::Attack { from: h, to: c });
+        }
+        if s.piece_at(c).is_none() || s.winner != 0 {
             break;
         }
     }
-    if s.piece_at(c).is_some() {
+    if s.winner == 0 && s.piece_at(c).is_some() {
         for &(p, h, k) in &chosen[..n_chosen] {
             s = Minions::apply(&s, &MinionsMove::Move { from: p, to: h });
-            s = Minions::apply(&s, &MinionsMove::Attack { from: h, to: c });
+            while s.winner == 0 && s.piece_at(c).is_some() {
+                let Some((_, u)) = s.piece_at(h) else { break };
+                if !s.can_attack_piece(h, u) {
+                    break;
+                }
+                s = Minions::apply(&s, &MinionsMove::Attack { from: h, to: c });
+            }
             w.moves[p as usize] = k; // it had not moved, so `p` is its origin
-            if s.piece_at(c).is_none() {
+            if s.piece_at(c).is_none() || s.winner != 0 {
                 break;
             }
         }
@@ -5972,7 +6511,7 @@ pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(Tur
             && (if unsummon {
                 can_unsummon(roster, u, eu)
             } else {
-                kill_dmg(roster, u, eu) > 0
+                end.remaining_kill_damage_against(p, u, eu) > 0
             })
         {
             cand_movers |= bit(p);
@@ -7584,7 +8123,7 @@ mod arb_tests {
         Root, Verdict,
     };
     use crate::bitboard::{bit, has};
-    use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
+    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, N, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::sat::{verify as sat_verify, Fix, SatResult, TurnSat};
     use crate::steps::{attack_part_exile, dp_realize_log};
@@ -8445,5 +8984,360 @@ mod arb_tests {
         assert!(total_hits >= 100);
         assert!(kill_hits >= 25, "kill_hits={kill_hits}");
         assert!(uns_hits >= 5, "uns_hits={uns_hits}");
+    }
+
+    #[test]
+    fn kw_multi_attack_scripted_edge_cases() {
+        let wight = UnitDef::new(4, 1, 5, 3, 2, 2, true, false, false, false).with_keywords(true, false);
+        let sorcerer = UnitDef::new_unsummon_k(5, 2, 2, 3, 2, 1, false, false, true, false, true);
+        let flurry_blink = UnitDef::new(5, 2, 4, 2, 1, 1, false, false, false, false).with_keywords(true, true);
+        let hitter3 = UnitDef::new(4, 1, 3, 2, 2, 1, false, false, false, false);
+        let hp5 = UnitDef::new(5, 1, 1, 5, 1, 1, false, false, false, false);
+        let hp3 = UnitDef::new(3, 1, 1, 3, 1, 1, false, false, false, false);
+        let pers2 = UnitDef::new(4, 2, 5, 2, 1, 1, false, true, true, false);
+        let roster = UnitTable::from_slice(&[wight, sorcerer, flurry_blink, hitter3, hp5, hp3, pers2]);
+
+        // 1. Sorcerer (`**`) killing a 2-HP persistent Skeleton via `schedule` (2 Attack moves)
+        //    and `fate_try` / `FateTryCtx`!
+        let mut s = blank_with_roster(roster);
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        let c_sorc = idx(2, 2);
+        let c_skel = idx(3, 2);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_sorc, 0, Unit::slot(1)); // sorcerer `**`
+        put(&mut s, c_skel, 1, Unit::slot(6)); // pers2 (def=2, persistent)
+        let root = Root::new(&s);
+        let mut q = Query::open(&root);
+        q.fate[root.enemy_at[c_skel as usize] as usize] = Fate::Kill;
+        q.fate[root.enemy_at[c_n1 as usize] as usize] = Fate::Stay;
+        let dec = decide(&root, &q);
+        let Verdict::Accept(plan) = dec else {
+            panic!("Sorcerer `**` must kill 2-HP persistent target in decide(), got {dec:?}");
+        };
+        verify_accept_matches_query(&root, &q, &plan);
+        let atk_cnt = plan
+            .actions
+            .iter()
+            .filter(|m| matches!(m, MinionsMove::Attack { .. }))
+            .count();
+        assert_eq!(atk_cnt, 2, "Sorcerer `**` vs 2-HP persistent must emit 2 Attack moves");
+
+        // Also verify `fate_try` and `FateTryCtx` emit 2 Attacks and kill `c_skel`,
+        // AND after 1 star is spent (`attack_spent == 1`), `fate_try` no longer kills a 2-HP persistent!
+        let mut idle = TurnSpec::empty();
+        idle.moves[c_n0 as usize] = 0;
+        idle.moves[c_sorc as usize] = 0;
+        idle.targets[c_skel as usize] = TARGET_STAY;
+        idle.targets[c_n1 as usize] = TARGET_STAY;
+        let fctx = FateTryCtx::new(&idle, &s);
+        let r_ft = fate_try(&idle, &s, c_skel, TARGET_KILL);
+        let r_fc = fctx.fate_try(&idle, &s, c_skel, TARGET_KILL);
+        assert!(r_ft.is_some());
+        assert_eq!(r_ft, r_fc);
+        assert!(r_ft.unwrap().1.piece_at(c_skel).is_none());
+
+        // Spend 1 star on another enemy; remaining 1 star cannot kill a fresh 2-HP persistent alone.
+        let mut s_spent = s.clone();
+        let c_z = idx(2, 3);
+        put(&mut s_spent, c_z, 1, Unit::ZOMBIE);
+        s_spent = Minions::apply(&s_spent, &MinionsMove::Attack { from: c_sorc, to: c_z });
+        assert_eq!(s_spent.remaining_attack_capacity(c_sorc, Unit::slot(1)), 1);
+        let fctx_spent = FateTryCtx::new(&idle, &s_spent);
+        assert!(
+            fate_try(&idle, &s_spent, c_skel, TARGET_KILL).is_none(),
+            "partially spent `**` (1 star left) must not claim it can kill 2-HP persistent"
+        );
+        assert!(fctx_spent.fate_try(&idle, &s_spent, c_skel, TARGET_KILL).is_none());
+
+        // 2. Sorcerer (`**`) bouncing 2 non-persistent enemies (must NOT reject) vs 3 (MUST reject!).
+        let mut s2 = blank_with_roster(roster);
+        put(&mut s2, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s2, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s2, idx(3, 3), 0, Unit::slot(1)); // sorcerer `**`
+        let e1 = idx(4, 3);
+        let e2 = idx(3, 4);
+        let e3 = idx(2, 3);
+        put(&mut s2, e1, 1, Unit::ZOMBIE);
+        put(&mut s2, e2, 1, Unit::ZOMBIE);
+        put(&mut s2, e3, 1, Unit::ZOMBIE);
+        let root2 = Root::new(&s2);
+        let mut q2 = Query::open(&root2);
+        q2.fate[root2.enemy_at[c_n1 as usize] as usize] = Fate::Stay;
+        q2.fate[root2.enemy_at[e1 as usize] as usize] = Fate::Unsummon;
+        q2.fate[root2.enemy_at[e2 as usize] as usize] = Fate::Unsummon;
+        q2.fate[root2.enemy_at[e3 as usize] as usize] = Fate::Stay;
+        let mut ts2 = TurnSat::new_with_exile(&s2, true);
+        assert!(matches!(ts2.complete(&fixes_of(&root2, &q2)), SatResult::Witness(..)));
+        assert!(
+            disprove(&root2, &q2).is_none(),
+            "Sorcerer `**` bouncing 2 enemies must NOT be rejected by disprove"
+        );
+        q2.fate[root2.enemy_at[e3 as usize] as usize] = Fate::Unsummon;
+        assert!(matches!(ts2.complete(&fixes_of(&root2, &q2)), SatResult::Refuted(..)));
+        assert!(
+            disprove(&root2, &q2).is_some(),
+            "Sorcerer `**` alone trying to bounce 3 enemies MUST be rejected by deficiency_in/disprove"
+        );
+
+        // 3. Wight (`flurry 5, lumb`) vs two 3-HP enemies: 5 < 6 MUST be rejected by Hall bound!
+        let mut s3 = blank_with_roster(roster);
+        put(&mut s3, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s3, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s3, idx(3, 3), 0, Unit::slot(0)); // wight (flurry 5, lumb, rng 2)
+        put(&mut s3, idx(4, 3), 1, Unit::slot(5)); // hp3
+        put(&mut s3, idx(3, 4), 1, Unit::slot(5)); // hp3
+        let root3 = Root::new(&s3);
+        let mut q3 = Query::open(&root3);
+        q3.fate[root3.enemy_at[c_n1 as usize] as usize] = Fate::Stay;
+        q3.fate[root3.enemy_at[idx(4, 3) as usize] as usize] = Fate::Kill;
+        q3.fate[root3.enemy_at[idx(3, 4) as usize] as usize] = Fate::Kill;
+        let mut ts3 = TurnSat::new_with_exile(&s3, true);
+        assert!(matches!(ts3.complete(&fixes_of(&root3, &q3)), SatResult::Refuted(..)));
+        assert!(
+            disprove(&root3, &q3).is_some(),
+            "Wight (flurry 5) alone vs two 3-HP enemies (need 6) MUST be rejected"
+        );
+
+        // 4. Flurry+blink split relay (`F` flurry 4 on `X` hits E1(hp5) for 2 & E2(hp5) for 2, blinks;
+        //    U1(3) moves onto X to finish E1, U2(3) finishes E2): must NOT falsely reject!
+        let mut s4 = blank_with_roster(roster);
+        put(&mut s4, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s4, c_n1, 1, Unit::NECROMANCER);
+        let cx = idx(3, 3);
+        let ce1 = idx(4, 3);
+        let ce2 = idx(3, 4);
+        let cy = idx(2, 3);
+        let cz = idx(2, 4);
+        put(&mut s4, cx, 0, Unit::slot(2)); // flurry_blink (4, blink)
+        put(&mut s4, cy, 0, Unit::slot(3)); // hitter3
+        put(&mut s4, cz, 0, Unit::slot(3)); // hitter3
+        put(&mut s4, ce1, 1, Unit::slot(4)); // hp5
+        put(&mut s4, ce2, 1, Unit::slot(4)); // hp5
+        let root4 = Root::new(&s4);
+        let mut q4 = Query::open(&root4);
+        q4.fate[root4.enemy_at[c_n1 as usize] as usize] = Fate::Stay;
+        q4.fate[root4.enemy_at[ce1 as usize] as usize] = Fate::Kill;
+        q4.fate[root4.enemy_at[ce2 as usize] as usize] = Fate::Kill;
+        let mut ts4 = TurnSat::new_with_exile(&s4, true);
+        assert!(matches!(ts4.complete(&fixes_of(&root4, &q4)), SatResult::Witness(..)));
+        assert!(
+            disprove(&root4, &q4).is_none(),
+            "Flurry+blink 2+2 split relay MUST NOT be rejected by disprove"
+        );
+    }
+
+    #[test]
+    fn kw_differential_500_boards_vs_turnsat() {
+        // Track B keyword roster: wight, sorcerer, horror, cerberus, haunt, void, skeleton.
+        let wight = UnitDef::new(4, 1, 5, 3, 2, 2, true, false, false, false).with_keywords(true, false);
+        let sorcerer = UnitDef::new_unsummon_k(5, 2, 2, 3, 2, 1, false, false, true, false, true);
+        let horror = UnitDef::new(3, 0, 10, 6, 1, 1, false, false, false, false).with_keywords(true, true);
+        let cerberus = UnitDef::new(5, 3, 2, 3, 3, 1, false, false, true, false).with_keywords(true, false);
+        let haunt = UnitDef::new(5, 1, 2, 2, 2, 3, true, false, false, false).with_keywords(false, true);
+        let void_u = UnitDef::new_unsummon_k(4, 0, 1, 2, 3, 1, false, false, false, false, true);
+        let skel = UnitDef::new(4, 2, 5, 2, 1, 1, false, true, true, false);
+        let roster = UnitTable::from_slice(&[wight, sorcerer, horror, cerberus, haunt, void_u, skel]);
+        let unit_pool = [
+            Unit::ZOMBIE,
+            Unit::slot(0),
+            Unit::slot(1),
+            Unit::slot(2),
+            Unit::slot(3),
+            Unit::slot(4),
+            Unit::slot(5),
+            Unit::slot(6),
+        ];
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x7BAC_B500_D1FFu64);
+        let mut accepted = 0usize;
+        let mut rejected = 0usize;
+        let mut node_checked = 0usize;
+        let mut node_rejected = 0usize;
+
+        for pos_idx in 0..500usize {
+            let mut s = blank_with_roster(roster);
+            let mut used = [false; NUM_CELLS];
+            let n0 = idx(0, 0);
+            let n1 = idx(N as u8 - 1, N as u8 - 1);
+            put(&mut s, n0, 0, Unit::NECROMANCER);
+            put(&mut s, n1, 1, Unit::NECROMANCER);
+            used[n0 as usize] = true;
+            used[n1 as usize] = true;
+
+            for _ in 0..(1 + (pos_idx % 2)) {
+                let c = rng.gen_range(0..NUM_CELLS) as u8;
+                if !used[c as usize] {
+                    s.water |= bit(c);
+                    used[c as usize] = true;
+                }
+            }
+
+            let mid = (N / 2) as u8;
+            let pick_near = |rng: &mut ChaCha8Rng, used: &mut [bool; NUM_CELLS]| -> u8 {
+                for _ in 0..200 {
+                    let dx = rng.gen_range(0..5u8);
+                    let dy = rng.gen_range(0..5u8);
+                    let x = mid.saturating_sub(2).saturating_add(dx).min(N as u8 - 1);
+                    let y = mid.saturating_sub(2).saturating_add(dy).min(N as u8 - 1);
+                    let c = idx(x, y);
+                    if !used[c as usize] {
+                        used[c as usize] = true;
+                        return c;
+                    }
+                }
+                panic!("failed to pick free cluster cell");
+            };
+
+            let nf_extra = 2 + (pos_idx % 3);
+            for _ in 0..nf_extra {
+                let c = pick_near(&mut rng, &mut used);
+                let u = unit_pool[rng.gen_range(0..unit_pool.len())];
+                put(&mut s, c, 0, u);
+            }
+            let ne_extra = 2 + (pos_idx % 3);
+            for _ in 0..ne_extra {
+                let c = pick_near(&mut rng, &mut used);
+                let u = unit_pool[rng.gen_range(0..unit_pool.len())];
+                put(&mut s, c, 1, u);
+            }
+
+            let root = Root::new(&s);
+            let allow_exile = pos_idx % 2 == 0;
+            let mut ts = TurnSat::new_with_exile(&s, allow_exile);
+
+            // Query 1: Stage::Fates partial query (mix of Kill, Unsummon, Stay, Open).
+            let mut q_f = Query::open(&root);
+            q_f.allow_exile = allow_exile;
+            for (ei, en) in root.enemies.iter().enumerate() {
+                q_f.fate[ei] = if en.cell == n1 {
+                    if pos_idx % 7 == 0 {
+                        Fate::Open
+                    } else {
+                        Fate::Stay
+                    }
+                } else {
+                    match rng.gen_range(0..5u8) {
+                        0 => Fate::Kill,
+                        1 if !s.stats(en.unit).persistent => Fate::Unsummon,
+                        2 => Fate::Stay,
+                        _ => Fate::Open,
+                    }
+                };
+            }
+            match decide(&root, &q_f) {
+                Verdict::Accept(plan) => {
+                    verify_accept_matches_query(&root, &q_f, &plan);
+                    accepted += 1;
+                }
+                Verdict::Reject(r) => {
+                    let sat = ts.complete(&fixes_of(&root, &q_f));
+                    assert!(
+                        !matches!(sat, SatResult::Witness(..)),
+                        "Fates decide WRONG REJECT ({r:?}) at pos={pos_idx} allow_exile={allow_exile}"
+                    );
+                    rejected += 1;
+                }
+                Verdict::Undecided(_) => {}
+            }
+            if let Some(r) = disprove(&root, &q_f) {
+                let sat = ts.complete(&fixes_of(&root, &q_f));
+                assert!(
+                    !matches!(sat, SatResult::Witness(..)),
+                    "Fates disprove WRONG REJECT ({r:?}) at pos={pos_idx} allow_exile={allow_exile}"
+                );
+            }
+
+            // Query 2: Stage::Moves query (all fates decided, 0..=1 friend pre-committed)
+            // + NodeMoveDisproveCtx over an undecided friend.
+            let mut q_m = Query::open(&root);
+            q_m.allow_exile = allow_exile;
+            let mut spec = TurnSpec::empty();
+            let fated: Vec<u8> = root.enemies.iter().map(|e| e.cell).collect();
+            for (ei, en) in root.enemies.iter().enumerate() {
+                let fate = if en.cell == n1 {
+                    Fate::Stay
+                } else {
+                    match rng.gen_range(0..4u8) {
+                        0 => Fate::Kill,
+                        1 if !s.stats(en.unit).persistent => Fate::Unsummon,
+                        _ => Fate::Stay,
+                    }
+                };
+                q_m.fate[ei] = fate;
+                spec.targets[en.cell as usize] = match fate {
+                    Fate::Kill => TARGET_KILL,
+                    Fate::Unsummon => TARGET_UNSUMMON,
+                    _ => TARGET_STAY,
+                };
+            }
+            let mut decided_before = Vec::new();
+            if root.friends.len() >= 2 && pos_idx % 3 != 0 {
+                let fi = 1;
+                let fc = root.friends[fi].cell;
+                let di = rng.gen_range(0..root.reach[fi].len());
+                let dst = root.reach[fi][di].cell;
+                if let Some(k) = offset_index(fc, dst) {
+                    q_m.dest[fi] = DestCommit::At(dst);
+                    spec.moves[fc as usize] = k;
+                    decided_before.push(fc);
+                }
+            }
+            match decide(&root, &q_m) {
+                Verdict::Accept(plan) => {
+                    verify_accept_matches_query(&root, &q_m, &plan);
+                    accepted += 1;
+                }
+                Verdict::Reject(r) => {
+                    let sat = ts.complete(&fixes_of(&root, &q_m));
+                    assert!(
+                        !matches!(sat, SatResult::Witness(..)),
+                        "Moves decide WRONG REJECT ({r:?}) at pos={pos_idx} allow_exile={allow_exile}"
+                    );
+                    rejected += 1;
+                }
+                Verdict::Undecided(_) => {}
+            }
+            let base_fixes = fixes_of(&root, &q_m);
+            let mut node_ctx = NodeMoveDisproveCtx::new(&s, &spec, &fated, &decided_before, allow_exile);
+            for fi in 0..root.friends.len() {
+                if q_m.dest[fi] != DestCommit::Open {
+                    continue;
+                }
+                let fc = root.friends[fi].cell;
+                let mut cands: Vec<u8> = root.reach[fi]
+                    .iter()
+                    .filter_map(|d| offset_index(fc, d.cell))
+                    .collect();
+                if allow_exile && !s.stats(root.friends[fi].unit).necromancer {
+                    cands.push(MOVE_EXILE);
+                }
+                let mut cell_ctx = node_ctx.for_cell(fc);
+                for (ci, &k) in cands.iter().enumerate() {
+                    let more = ci + 1 < cands.len();
+                    let r_node = cell_ctx.disprove_move(k, more);
+                    node_checked += 1;
+                    if let Some(r) = r_node {
+                        node_rejected += 1;
+                        let mut fx2 = base_fixes.clone();
+                        fx2.push(Fix::Move { cell: fc, k });
+                        let sat2 = ts.complete(&fx2);
+                        assert!(
+                            !matches!(sat2, SatResult::Witness(..)),
+                            "NodeMoveDisproveCtx WRONG REJECT ({r:?}) at pos={pos_idx} allow_exile={allow_exile} cell={fc} k={k}"
+                        );
+                    }
+                }
+                // Check first undecided non-necro friend per board to keep 500-board test brisk.
+                if fi > 0 {
+                    break;
+                }
+            }
+        }
+        assert!(accepted >= 200, "accepted={accepted}");
+        assert!(rejected >= 100, "rejected={rejected}");
+        assert!(node_checked >= 1500, "node_checked={node_checked}");
+        assert!(node_rejected >= 100, "node_rejected={node_rejected}");
     }
 }

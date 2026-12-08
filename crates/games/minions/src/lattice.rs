@@ -13629,6 +13629,18 @@ impl Lattice {
         let mut key = fm_key;
         let mut money = base.money[0];
         let mut reinf = base.reinforcements[0];
+        // Account for blinked non-exhausted units returning to reinforcements before Phase 3.
+        for f in cells(base.side_bb(0)) {
+            if spec.moves[f as usize] == MOVE_EXILE && base.pstate[f as usize] & EXHAUSTED == 0 {
+                if let Some((_, u)) = base.piece_at(f) {
+                    if base.stats(u).blink {
+                        if let Some(slot) = u.reinforcement_slot() {
+                            reinf[slot] = reinf[slot].saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
         for (si, at) in cells(open).enumerate() {
             let v = self.n_fm + si;
             let mut code = 0u8;
@@ -14430,6 +14442,8 @@ impl Lattice {
                         }
                         let k = cands[ci];
                         let fm_cand_key = fm_key.set(v, k);
+                        let mut mspec = spec;
+                        mspec.moves[u as usize] = k;
                         if !ctx.has_necro_kill {
                             if base_spawn_locked {
                                 if self.index.get(&self.nodes, &fm_cand_key).is_some() {
@@ -14446,15 +14460,13 @@ impl Lattice {
                                 };
                                 let new_occ = other_dests | new_bit | ctx.staying_enemies;
                                 let open_new = dilate(new_sp) & (FULL & !new_occ);
-                                let pred_key = self.predict_spawn_key(fm_cand_key, open_new, &spec);
+                                let pred_key = self.predict_spawn_key(fm_cand_key, open_new, &mspec);
                                 if self.index.get(&self.nodes, &pred_key).is_some() {
                                     continue;
                                 }
                             }
                         }
                         attempts += 1;
-                        let mut mspec = spec;
-                        mspec.moves[u as usize] = k;
                         let post = if self.combat_split {
                             let (fc_key, combat_mask, ccd, se, hnk) =
                                 *fc_ctx.get_or_insert_with(|| self.fc_core_of_spec(&spec));
@@ -14712,8 +14724,18 @@ impl Lattice {
                     })
                 };
                 let has_spawn = sp_cells.iter().any(|&(_, c)| spec.spawns[c as usize] != 0);
-                has_spawn_budget = can_afford || has_spawn;
-                can_spawn_edit = !sp_cells.is_empty() && has_spawn_budget;
+                let base_ref = &self.start.base.state;
+                let has_nc_blink = nc_vars.iter().any(|nv| {
+                    nv.can_exile
+                        && nv.old_k != MOVE_EXILE
+                        && base_ref.pstate[nv.cell as usize] & EXHAUSTED == 0
+                        && base_ref
+                            .piece_at(nv.cell)
+                            .is_some_and(|(_, u)| base_ref.stats(u).blink)
+                });
+                let base_budget = can_afford || has_spawn;
+                has_spawn_budget = base_budget || has_nc_blink;
+                can_spawn_edit = !sp_cells.is_empty() && base_budget;
             }
         }
         Some(FollowupCtx {
@@ -24091,13 +24113,13 @@ mod arb_tests {
         affordable_spawn_codes, necro_kill, resign_pareto_frontier, Cursor, ExpandOut, ExpandReq,
         Kind, Lattice, LatticeEval, ValueOut,
     };
-    use crate::bitboard::bit;
+    use crate::bitboard::{bit, has};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SPAWN};
     use crate::lview::{NET_SLOTS, NET_SLOTS_V46};
     use crate::map::{idx, N, NEIGHBORS, NO_CELL};
-    use crate::steps::{turn_actions, Stage, StepState};
+    use crate::steps::{attack_part_fast, turn_actions, Stage, StepState};
     use crate::tier1::{T1Params, Tier1};
-    use crate::turn::TARGET_STAY;
+    use crate::turn::{TurnSpec, MOVE_EXILE, TARGET_STAY};
     use crate::units::{Unit, UnitDef, UnitTable, ADOPTED_CATALOG, NUM_BUYABLE};
     use anyhow::Result;
     use playground_core::Game;
@@ -24144,7 +24166,7 @@ mod arb_tests {
     fn arb_wide_16_unit_spawn_kids_over_512_and_allow_exile_67() {
         // 16 occupied variable slots (all affordable) + many spawners -> > 512 spawn kids!
         let mut defs = Vec::with_capacity(16);
-        for entry in ADOPTED_CATALOG.iter() {
+        for entry in ADOPTED_CATALOG.iter().take(15) {
             defs.push(entry.def);
         }
         defs.push(UnitDef::new(3, 1, 2, 2, 2, 1, false, true, false, true));
@@ -24293,7 +24315,13 @@ mod arb_tests {
                 && p.my_money >= 9
                 && p.actions
                     .iter()
-                    .any(|m| matches!(*m, MinionsMove::Attack { to, .. } if to == gy))
+                    .any(|m| {
+                        matches!(
+                            *m,
+                            MinionsMove::Attack { to, .. } | MinionsMove::AttackSplit { to, .. }
+                                if to == gy
+                        )
+                    })
         });
         assert!(
             used_non_necro_unsummon,
@@ -24330,6 +24358,92 @@ mod arb_tests {
         assert!(
             necro_kill(&StepState::begin(&sb, 1)).is_ok(),
             "NO_NECRO_KILL must not leak across different rosters with identical board bytes"
+        );
+    }
+
+    #[test]
+    fn kw_blink_predict_spawn_key_and_followup_respawn_parity() {
+        // Non-exhausted unbuyable `blink` unit (Sorcerer `**` + blink), $0 money, 0 reinf:
+        // verify `predict_spawn_key` matches `apply_spawns_and_key` / step-tree sink key,
+        // and `build_followup_ctx` enables `has_spawn_budget` via `has_nc_blink`!
+        let sorcerer = UnitDef::new_unsummon_k(5, 2, 2, 3, 2, 1, false, false, true, false, true);
+        let roster = UnitTable::from_slice(&[sorcerer]);
+        let u_blink = Unit::slot(0);
+        let slot = u_blink.reinforcement_slot().unwrap();
+
+        let mut s = MinionsState::with_bid(0).with_roster(roster, [0, 0]);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.money = [0, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.graveyards = 0;
+        s.water = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.points_to_win = 1;
+        let c_n0 = idx(1, 1);
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        let c_blink = idx(3, 3);
+        let c_spawn = NEIGHBORS[c_n0 as usize]
+            .iter()
+            .copied()
+            .find(|&h| h != NO_CELL && h != c_blink)
+            .unwrap();
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_blink, 0, u_blink);
+        assert!(!s.can_buy(0, u_blink));
+
+        let mut lat = Lattice::new(StepState::begin(&s, 31)).unwrap();
+        lat.allow_exile = true;
+
+        // 1. `predict_spawn_key` vs `apply_spawns_and_key` when blinking + respawning `u_blink`.
+        let mut spec_blink = TurnSpec::empty();
+        spec_blink.targets[c_n1 as usize] = TARGET_STAY;
+        spec_blink.moves[c_n0 as usize] = 0;
+        spec_blink.moves[c_blink as usize] = MOVE_EXILE;
+        spec_blink.spawns[c_spawn as usize] = u_blink.index() as u8;
+
+        let post_blink = attack_part_fast(&s, &spec_blink).expect("post_blink");
+        assert_eq!(post_blink.reinforcements[0][slot], 1);
+        let open_blink = post_blink.spawn_bb(0);
+        assert!(has(open_blink, c_spawn));
+
+        let fm_key = lat.witness_key(&spec_blink);
+        let pred_key = lat.predict_spawn_key(fm_key, open_blink, &spec_blink);
+        let (_end_st, out_spec, actual_key) = lat.apply_spawns_and_key(&post_blink, &spec_blink);
+        assert_eq!(out_spec.spawns[c_spawn as usize], u_blink.index() as u8);
+        assert_eq!(
+            pred_key, actual_key,
+            "predict_spawn_key must match apply_spawns_and_key when blinking + same-turn respawning"
+        );
+
+        // Also check when NOT blinking (`moves[c_blink] = 0`): `spec_blink` with `moves[c_blink] = 0`
+        // cannot afford spawning `u_blink`, so `predict_spawn_key` must zero out `c_spawn`!
+        let mut spec_stay = spec_blink;
+        spec_stay.moves[c_blink as usize] = 0;
+        let post_stay = attack_part_fast(&s, &spec_stay).expect("post_stay");
+        let fm_stay = lat.witness_key(&spec_stay);
+        let pred_stay = lat.predict_spawn_key(fm_stay, post_stay.spawn_bb(0), &spec_stay);
+        let (_, out_stay, actual_stay) = lat.apply_spawns_and_key(&post_stay, &spec_stay);
+        assert_eq!(out_stay.spawns[c_spawn as usize], 0);
+        assert_eq!(pred_stay, actual_stay);
+
+        // 2. `build_followup_ctx` on the stay sink (money=0, reinf=0): MUST set `has_spawn_budget = true`
+        //    because `c_blink` is an un-blinked non-exhausted `blink` unit in `nc_vars`!
+        let stay_sink = lat
+            .finish_mutant_from_post(fm_stay, &post_stay, &spec_stay)
+            .expect("insert stay sink");
+        let fctx = lat.build_followup_ctx(stay_sink).expect("followup ctx");
+        assert!(
+            fctx.has_spawn_budget,
+            "build_followup_ctx must set has_spawn_budget=true when nc_vars contains a blink unit"
+        );
+        assert!(
+            !fctx.can_spawn_edit,
+            "1-var spawn edit without blinking should stay false when base_post has 0 money & 0 reinf"
         );
     }
 }

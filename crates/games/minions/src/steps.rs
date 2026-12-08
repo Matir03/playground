@@ -48,7 +48,7 @@ use crate::assign::{self, hall_violated, Attacker, Target};
 use crate::bitboard::{self, bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::clock::Tick;
 use crate::game::{
-    attack_ring, byte_mask, encode_cell, Minions, MinionsMove, MinionsState, ADJ_WINDOW, ATTACKED,
+    attack_ring, byte_mask, encode_cell, Minions, MinionsMove, MinionsState, ADJ_WINDOW,
     EXHAUSTED, MAX_CYCLE, MAX_TURNS, MOVED, PHASE_ATTACK, PHASE_SPAWN, REACH_BALL,
 };
 use crate::lattice::{flip_applies, flip_arm};
@@ -2637,8 +2637,7 @@ pub(crate) fn apply_noncombat_moves_on_fc_post(
     let mut s = fc_post.clone();
     for f in cells(exiles) {
         debug_assert_eq!(fc_post.cells[f as usize], base.cells[f as usize]);
-        s.cells[f as usize] = 0;
-        s.pstate[f as usize] = 0;
+        s.exile_cell_in_place(f);
     }
     for &(f, _) in &movers[..nm] {
         debug_assert_eq!(fc_post.cells[f as usize], base.cells[f as usize]);
@@ -4175,8 +4174,12 @@ impl StepState {
                         };
                         movers[mi] = (f, d, b.cells[f as usize]);
                     }
-                    for &(f, _, _) in &movers[..n_mov] {
-                        b.cells[f as usize] = 0;
+                    for &(f, d, _) in &movers[..n_mov] {
+                        if d == NO_CELL {
+                            b.exile_cell_in_place(f);
+                        } else {
+                            b.cells[f as usize] = 0;
+                        }
                     }
                     for &(_, d, code) in &movers[..n_mov] {
                         if d != NO_CELL {
@@ -4663,8 +4666,7 @@ fn try_move_only_fast(base: &MinionsState, spec: &TurnSpec) -> Option<Option<Min
     }
     let mut s = base.clone();
     for f in cells(exiles) {
-        s.cells[f as usize] = 0;
-        s.pstate[f as usize] = 0;
+        s.exile_cell_in_place(f);
     }
     for &(f, _) in &movers[..nm] {
         s.cells[f as usize] = 0;
@@ -4707,21 +4709,26 @@ fn attack_part_fast_status_bounded(
         thread_local! {
             static DP_BUF: RefCell<Vec<MinionsMove>> = RefCell::new(Vec::with_capacity(64));
         }
-        let decided = DP_BUF.with(|b| {
+        let outcome = DP_BUF.with(|b| {
             let mut log = b.borrow_mut();
             log.clear();
-            dp_decide_log_bounded(base, &sp, dp_cap, &mut log)
+            dp_decide_outcome_bounded(base, &sp, dp_cap, &mut log)
         });
-        if let Some(r) = decided {
-            let status = if r.is_some() {
-                FastCheck::Realized
-            } else {
-                FastCheck::Impossible
-            };
-            return (r, status); // exact either way
-        }
-        if past_deadline() || dp_cap < dp_max_nodes() {
-            return (None, FastCheck::Unknown);
+        match outcome {
+            DpOutcome::Realized(s) => return (Some(s), FastCheck::Realized),
+            DpOutcome::Impossible => return (None, FastCheck::Impossible),
+            DpOutcome::BudgetExhausted => {
+                if past_deadline() || dp_cap < dp_max_nodes() {
+                    return (None, FastCheck::Unknown);
+                }
+            }
+            DpOutcome::Unsupported => {
+                // Overlapping multi-attacker: fall through to `realize_attack_quiet`
+                // (exact `assign.rs` hybrid max-flow) even on shallow `dp_cap`.
+                if past_deadline() {
+                    return (None, FastCheck::Unknown);
+                }
+            }
         }
     }
     let r = realize_attack_quiet(base, &sp);
@@ -6359,9 +6366,9 @@ fn exact_realize_inner(
         let s = &st.s;
         let friends = s.side_bb(0);
         // On the stack: this runs at every node of the search.
-        let mut atk_buf = [(Unit::NECROMANCER, 0 as Bb); NUM_CELLS];
+        let mut atk_buf = [(0u8, Unit::NECROMANCER, 0 as Bb); NUM_CELLS];
         let mut n_atk = 0;
-        for a in bitboard::cells(friends) {
+        for a in cells(friends) {
             let Some((_, u)) = s.piece_at(a) else {
                 continue;
             };
@@ -6390,18 +6397,14 @@ fn exact_realize_inner(
                 bit(a)
             };
             if ends != 0 {
-                atk_buf[n_atk] = (u, ends);
+                atk_buf[n_atk] = (a, u, ends);
                 n_atk += 1;
             }
         }
         let atk = &atk_buf[..n_atk];
-        // The remaining targets as an assignment problem (one attack per
-        // unit, damage by fate type): a Hall violation proves the rest
-        // cannot all happen. `assign::hall_violated` with every unit
-        // attacking once, inlined so no target owns a vector: a target
-        // nobody can damage, a target its attackers together cannot finish,
-        // or a group of targets linked by shared attackers whose best damage
-        // falls short of their total health.
+        // The remaining targets as an assignment problem (remaining capacity per
+        // attacker, damage by fate type): a Hall violation proves the rest
+        // cannot all happen.
         let mut best = [0u32; NUM_CELLS]; // per attacker, over the targets it reaches
         let mut first = [u8::MAX; NUM_CELLS]; // per attacker, the first target it reaches
         let mut parent = [0u8; NUM_CELLS]; // union-find over targets
@@ -6414,7 +6417,7 @@ fn exact_realize_inner(
             x
         }
         let mut n_t = 0;
-        for t in bitboard::cells(rem) {
+        for t in cells(rem) {
             let Some((_, tu)) = s.piece_at(t) else {
                 continue;
             };
@@ -6425,8 +6428,9 @@ fn exact_realize_inner(
             let (mut supply, mut reached) = (0u32, false);
             // Range 1 (every unit today): the six neighbours.
             let ring1 = dilate(bit(t));
-            for (i, &(u, ends)) in atk.iter().enumerate() {
-                let range = s.stats(u).range;
+            for (i, &(a, u, ends)) in atk.iter().enumerate() {
+                let ust = s.stats(u);
+                let range = ust.range;
                 let ring = if range == 1 {
                     ring1
                 } else {
@@ -6436,16 +6440,21 @@ fn exact_realize_inner(
                     continue;
                 }
                 let dmg = if unsummon {
-                    u32::from(matches!(s.stats(u).attack, Attack::Unsummon(_)))
+                    u32::from(matches!(ust.attack, Attack::Unsummon(_)))
                 } else {
-                    kill_damage_against(s.roster, u, tu) as u32
+                    u32::from(s.remaining_kill_damage_against(a, u, tu))
                 };
                 if dmg == 0 {
                     continue;
                 }
                 reached = true;
                 supply += dmg;
-                best[i] = best[i].max(dmg);
+                let comp_cap = match ust.attack {
+                    Attack::Unsummon(k) if k > 1 => u32::from(s.remaining_attack_capacity(a, u)),
+                    Attack::Damage(_) if ust.flurry => u32::from(s.remaining_attack_capacity(a, u)),
+                    _ => dmg,
+                };
+                best[i] = best[i].max(comp_cap);
                 if first[i] == u8::MAX {
                     first[i] = ti as u8;
                 } else {
@@ -6520,7 +6529,7 @@ fn exact_realize_inner(
                 bit(a)
             };
             if ends & ring != 0 {
-                supply += u32::from(kill_damage_against(s.roster, u, tu));
+                supply += u32::from(s.remaining_kill_damage_against(a, u, tu));
                 if supply >= need {
                     return true;
                 }
@@ -6772,8 +6781,9 @@ fn exact_realize_inner(
                     }
                     let (_, au) = st.s.piece_at(from).expect("attacker");
                     let (_, tu) = st.s.piece_at(to).expect("target");
-                    let unsummons = matches!(st.s.stats(au).attack, Attack::Unsummon(_))
-                        && !st.s.stats(tu).persistent;
+                    let aust = st.s.stats(au);
+                    let unsummons =
+                        matches!(aust.attack, Attack::Unsummon(_)) && !st.s.stats(tu).persistent;
                     if has(c.fated, to) {
                         let fate = c.spec.targets[to as usize];
                         if (fate == TARGET_UNSUMMON) != unsummons {
@@ -6781,6 +6791,40 @@ fn exact_realize_inner(
                         }
                     }
                     attacks.push(mv);
+                    // Dominance-pruned `AttackSplit`: only branch `1..min(rem, hp)` when `from`
+                    // has >= 2 open `TARGET_KILL` enemies in range AND `rem < sum_open_kill_hp`.
+                    if aust.flurry && matches!(aust.attack, Attack::Damage(_)) {
+                        let rem_cap = st.s.remaining_attack_capacity(from, au);
+                        let rem_hp = st
+                            .s
+                            .stats(tu)
+                            .defense
+                            .saturating_sub(st.s.damage_on(to));
+                        let default_dmg = rem_cap.min(rem_hp);
+                        if default_dmg >= 2 {
+                            let in_range = open_targets & attack_ring(from, aust.range);
+                            let mut n_open_kill = 0u32;
+                            let mut sum_kill_hp = 0u32;
+                            for e in cells(in_range) {
+                                if !has(c.fated, e) || c.spec.targets[e as usize] == TARGET_KILL {
+                                    if let Some((_, eu)) = st.s.piece_at(e) {
+                                        n_open_kill += 1;
+                                        sum_kill_hp += u32::from(
+                                            st.s
+                                                .stats(eu)
+                                                .defense
+                                                .saturating_sub(st.s.damage_on(e)),
+                                        );
+                                    }
+                                }
+                            }
+                            if n_open_kill >= 2 && u32::from(rem_cap) < sum_kill_hp {
+                                for dmg in (1..default_dmg).rev() {
+                                    attacks.push(MinionsMove::AttackSplit { from, to, dmg });
+                                }
+                            }
+                        }
+                    }
                 }
                 MinionsMove::Move { from, to } => {
                     let o = st.origin_at[from as usize];
@@ -6821,10 +6865,13 @@ fn exact_realize_inner(
                 if o == NO_CELL {
                     continue;
                 }
-                let attacked_already = st.s.pstate[at as usize] & ATTACKED != 0;
+                let done_attacking = st
+                    .s
+                    .piece_at(at)
+                    .is_none_or(|(_, u)| !st.s.can_attack_piece(at, u));
                 if has(c.decided, o) {
                     if c.spec.moves[o as usize] == MOVE_EXILE {
-                        let prio = if attacked_already || open_targets == 0 {
+                        let prio = if done_attacking || open_targets == 0 {
                             0
                         } else {
                             2
@@ -6832,7 +6879,7 @@ fn exact_realize_inner(
                         moves.push((prio, MinionsMove::Exile { at }));
                     }
                 } else if has(wr, at) || full_moves() {
-                    let prio = if attacked_already { 1 } else { 3 };
+                    let prio = if done_attacking { 1 } else { 3 };
                     moves.push((prio, MinionsMove::Exile { at }));
                 }
             }
@@ -7164,15 +7211,91 @@ pub fn dp_realize_log(
     dp_realize_log_bounded(base, spec, dp_max_nodes(), log).flatten()
 }
 
+#[derive(Clone, Debug)]
+enum DpOutcome {
+    Realized(MinionsState),
+    Impossible,
+    Unsupported,
+    BudgetExhausted,
+}
+
+impl DpOutcome {
+    #[inline]
+    fn into_opt(self) -> Option<Option<MinionsState>> {
+        match self {
+            DpOutcome::Realized(s) => Some(Some(s)),
+            DpOutcome::Impossible => Some(None),
+            DpOutcome::Unsupported | DpOutcome::BudgetExhausted => None,
+        }
+    }
+}
+
+/// Returns `Some(rem_cap)` (`>= 2`) when active-side piece `unit` at `cell` is a live
+/// multi-attacker (`flurry` numeric damage or `Unsummon(k >= 2)`) with `>= 2` remaining capacity.
+#[inline]
+pub(super) fn is_multi_unit_at(base: &MinionsState, cell: u8, unit: Unit) -> Option<u8> {
+    let st = base.stats(unit);
+    let is_multi = match st.attack {
+        Attack::Damage(_) => st.flurry,
+        Attack::Unsummon(k) => k > 1,
+    };
+    if !is_multi {
+        return None;
+    }
+    let cap = base.remaining_attack_capacity(cell, unit);
+    (cap >= 2).then_some(cap)
+}
+
+/// Query-local single-hex overlapping multi-attacker predicate for `Target`/`atk` slices:
+/// true iff some live multi-attacker `i` has a single valid operating hex `h ∈ ends` from
+/// which `>= 2` targets in `targets` (where `i ∈ t.reach`) are simultaneously within `st.range`.
+pub(super) fn has_overlapping_multi_on_targets(
+    base: &MinionsState,
+    atk: &[(u8, Unit, Bb)],
+    targets: &[Target],
+) -> bool {
+    if targets.len() < 2 {
+        return false;
+    }
+    for (i, &(c, u, ends)) in atk.iter().enumerate() {
+        if ends == 0 || is_multi_unit_at(base, c, u).is_none() {
+            continue;
+        }
+        let range = base.stats(u).range;
+        let mut once_h: Bb = 0;
+        for t in targets {
+            if !t.reach.iter().any(|&(ai, _)| ai == i) {
+                continue;
+            }
+            let h_bb = ends & attack_ring(t.cell, range);
+            if once_h & h_bb != 0 {
+                return true;
+            }
+            once_h |= h_bb;
+        }
+    }
+    false
+}
+
 /// Bounded version of [`dp_realize_log`]: returns `Some(Some(state))` on success, `Some(None)` when
 /// the moves-first search exhaustively proved no realization exists, or `None` when stopped early
-/// (`max_nodes` exhausted, `past_deadline()`, `>= 63` in-range candidate attackers, or `>= 31` targets).
+/// (`max_nodes` exhausted, `past_deadline()`, `>= 63` in-range candidate attackers, `>= 31` targets,
+/// or an overlapping multi-attacker is present).
 pub fn dp_realize_log_bounded(
     base: &MinionsState,
     spec: &TurnSpec,
     max_nodes: u32,
     log: &mut Vec<MinionsMove>,
 ) -> Option<Option<MinionsState>> {
+    dp_realize_outcome_bounded(base, spec, max_nodes, log).into_opt()
+}
+
+fn dp_realize_outcome_bounded(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    max_nodes: u32,
+    log: &mut Vec<MinionsMove>,
+) -> DpOutcome {
     let me = 0u8;
     let friends_bb = side_bb(base, me);
     let enemies_bb = side_bb(base, 1);
@@ -7189,7 +7312,7 @@ pub fn dp_realize_log_bounded(
         };
         for c in cells(exiled_bb) {
             if !base.can_exile_piece(c) {
-                return Some(None);
+                return DpOutcome::Impossible;
             }
             let mut is_combat = false;
             if targets_bb_init != 0 {
@@ -7234,8 +7357,8 @@ pub fn dp_realize_log_bounded(
                 log.push(mv);
                 spec2.moves[c as usize] = NO_MOVE;
             }
-            let res = dp_realize_log_bounded(&base2, &spec2, max_nodes, log);
-            if !matches!(res, Some(Some(_))) {
+            let res = dp_realize_outcome_bounded(&base2, &spec2, max_nodes, log);
+            if !matches!(res, DpOutcome::Realized(_)) {
                 log.truncate(saved_log);
             }
             return res;
@@ -7251,7 +7374,7 @@ pub fn dp_realize_log_bounded(
     for e in cells(enemies_bb) {
         if spec.targets[e as usize] != TARGET_STAY {
             if nt == 31 {
-                return None;
+                return DpOutcome::Unsupported;
             }
             let (_, tu) = base.piece_at(e).expect("target");
             let tu_st = base.stats(tu);
@@ -7290,7 +7413,7 @@ pub fn dp_realize_log_bounded(
             move_dest_opt(c as usize, k).map_or(NO_CELL, |x| x as u8)
         };
         if d == NO_CELL {
-            return Some(None);
+            return DpOutcome::Impossible;
         }
         if has(seen_dest, d) {
             dest_conflict = true;
@@ -7314,14 +7437,15 @@ pub fn dp_realize_log_bounded(
             };
         if can_atk && in_target_range {
             if nf == 63 {
-                return None;
+                return DpOutcome::Unsupported;
             }
             fo[nf] = c;
             fd[nf] = d;
             fu[nf] = unit;
             fu_dmg[nf] = match st.attack {
+                Attack::Damage(_) if st.flurry => base.remaining_attack_capacity(c, unit),
                 Attack::Damage(dmg) => dmg,
-                Attack::Unsummon(k) => k,
+                Attack::Unsummon(_) => base.remaining_attack_capacity(c, unit),
             };
             nf += 1;
         }
@@ -7329,7 +7453,7 @@ pub fn dp_realize_log_bounded(
     let mut ex_reach_relaxed = [0 as Bb; 64];
     for c in cells(combat_exiles) {
         if nf == 63 {
-            return None;
+            return DpOutcome::Unsupported;
         }
         let (_, unit) = base.piece_at(c).expect("combat exile");
         let st = base.stats(unit);
@@ -7347,18 +7471,19 @@ pub fn dp_realize_log_bounded(
         fd[nf] = NO_CELL;
         fu[nf] = unit;
         fu_dmg[nf] = match st.attack {
+            Attack::Damage(_) if st.flurry => base.remaining_attack_capacity(c, unit),
             Attack::Damage(dmg) => dmg,
-            Attack::Unsummon(k) => k,
+            Attack::Unsummon(_) => base.remaining_attack_capacity(c, unit),
         };
         ex_reach_relaxed[nf] = atk_from;
         combat_exile_mask |= 1u64 << nf;
         nf += 1;
     }
     if !has_necro_target && (dest_conflict || bad_mover || (seen_dest & staying_enemies) != 0) {
-        return Some(None);
+        return DpOutcome::Impossible;
     }
     // Precompute per-target need and attacker bitmask (each attacker in `hit_mask[ti]`
-    // deals `fu_dmg[i]` — 1 for unsummon or persistent-vs-unsummon, `d` for Damage(d)).
+    // deals `fu_dmg[i]` — 1 for unsummon, `rem_cap` for flurry/`k*` vs persistent, `d` for Damage(d)).
     let mut need_t = [0u32; 32];
     let mut hit_mask = [0u64; 32];
     for ti in 0..nt {
@@ -7369,7 +7494,7 @@ pub fn dp_realize_log_bounded(
         let need = if unsummon {
             if tu_st.persistent {
                 if !has_necro_target {
-                    return Some(None);
+                    return DpOutcome::Impossible;
                 }
                 u32::MAX
             } else {
@@ -7395,7 +7520,7 @@ pub fn dp_realize_log_bounded(
             let d = if unsummon {
                 u8::from(matches!(ust.attack, Attack::Unsummon(_)))
             } else {
-                kill_damage_against(base.roster, u, tu)
+                base.remaining_kill_damage_against(fo[i], u, tu)
             };
             if d > 0 {
                 mask |= 1u64 << i;
@@ -7403,9 +7528,41 @@ pub fn dp_realize_log_bounded(
             }
         }
         if !has_necro_target && total < need {
-            return Some(None);
+            return DpOutcome::Impossible;
         }
         hit_mask[ti] = mask;
+    }
+    // Query-local overlapping multi-attacker check (M1/M3): only bail to `Unsupported` when a
+    // live multi-attacker can hit >= 2 compatible targets in this query from a single hex.
+    if nt >= 2 {
+        for i in 0..nf {
+            if is_multi_unit_at(base, fo[i], fu[i]).is_none() {
+                continue;
+            }
+            if combat_exile_mask & (1u64 << i) == 0 {
+                let mut hits = 0u32;
+                for ti in 0..nt {
+                    if hit_mask[ti] & (1u64 << i) != 0 {
+                        hits += 1;
+                        if hits >= 2 {
+                            return DpOutcome::Unsupported;
+                        }
+                    }
+                }
+            } else {
+                let range = base.stats(fu[i]).range;
+                let mut once_h: Bb = 0;
+                for ti in 0..nt {
+                    if hit_mask[ti] & (1u64 << i) != 0 {
+                        let h_bb = ex_reach_relaxed[i] & attack_ring(tg[ti], range);
+                        if once_h & h_bb != 0 {
+                            return DpOutcome::Unsupported;
+                        }
+                        once_h |= h_bb;
+                    }
+                }
+            }
+        }
     }
     struct Dp {
         fo: [u8; 64],
@@ -7662,7 +7819,11 @@ pub fn dp_realize_log_bounded(
                     }
                     dp.fd[i]
                 };
-                let d = u32::from(dp.fu_dmg[i]);
+                let d = if dp.unsummon_mask & (1u32 << ti) != 0 {
+                    1
+                } else {
+                    u32::from(dp.fu_dmg[i])
+                };
                 av[na] = (i, atk_hex, d);
                 na += 1;
                 total += d;
@@ -7702,9 +7863,14 @@ pub fn dp_realize_log_bounded(
                             if g & (1u64 << i) == 0 {
                                 continue;
                             }
-                            let mv = MinionsMove::Attack { from: a, to: t };
-                            s2 = Minions::apply(&s2, &mv);
-                            log.push(mv);
+                            while s2.winner == 0
+                                && s2.piece_at(t).is_some()
+                                && s2.can_attack_piece(a, dp.fu[i])
+                            {
+                                let mv = MinionsMove::Attack { from: a, to: t };
+                                s2 = Minions::apply(&s2, &mv);
+                                log.push(mv);
+                            }
                             if s2.winner != 0 {
                                 return Some(s2);
                             }
@@ -7738,9 +7904,14 @@ pub fn dp_realize_log_bounded(
                                             log.push(mv);
                                         }
                                     }
-                                    let mv = MinionsMove::Attack { from: h, to: t };
-                                    s2 = Minions::apply(&s2, &mv);
-                                    log.push(mv);
+                                    while s2.winner == 0
+                                        && s2.piece_at(t).is_some()
+                                        && s2.can_attack_piece(h, dp.fu[i])
+                                    {
+                                        let mv = MinionsMove::Attack { from: h, to: t };
+                                        s2 = Minions::apply(&s2, &mv);
+                                        log.push(mv);
+                                    }
                                     if s2.winner != 0 {
                                         return Some(s2);
                                     }
@@ -7748,9 +7919,14 @@ pub fn dp_realize_log_bounded(
                                     s2 = Minions::apply(&s2, &ex_mv);
                                     log.push(ex_mv);
                                 } else {
-                                    let mv = MinionsMove::Attack { from: a, to: t };
-                                    s2 = Minions::apply(&s2, &mv);
-                                    log.push(mv);
+                                    while s2.winner == 0
+                                        && s2.piece_at(t).is_some()
+                                        && s2.can_attack_piece(a, dp.fu[i])
+                                    {
+                                        let mv = MinionsMove::Attack { from: a, to: t };
+                                        s2 = Minions::apply(&s2, &mv);
+                                        log.push(mv);
+                                    }
                                     if s2.winner != 0 {
                                         return Some(s2);
                                     }
@@ -7821,9 +7997,14 @@ pub fn dp_realize_log_bounded(
                         s2 = Minions::apply(&s2, &mv);
                         log.push(mv);
                     }
-                    let amv = MinionsMove::Attack { from: h, to: t };
-                    s2 = Minions::apply(&s2, &amv);
-                    log.push(amv);
+                    while s2.winner == 0
+                        && s2.piece_at(t).is_some()
+                        && s2.can_attack_piece(h, u)
+                    {
+                        let amv = MinionsMove::Attack { from: h, to: t };
+                        s2 = Minions::apply(&s2, &amv);
+                        log.push(amv);
+                    }
                     if s2.winner != 0 {
                         return Some(s2);
                     }
@@ -7899,14 +8080,16 @@ pub fn dp_realize_log_bounded(
     }
     DP_STATS[0].fetch_add(1, Ordering::Relaxed);
     DP_STATS[1].fetch_add(u64::from(dp.nodes), Ordering::Relaxed);
-    if r.is_some() {
-        return Some(r);
+    if let Some(s) = r {
+        return DpOutcome::Realized(s);
     }
     log.truncate(mark);
-    if dp.out || !can_prove_impossible {
-        None
+    if dp.out {
+        DpOutcome::BudgetExhausted
+    } else if !can_prove_impossible {
+        DpOutcome::Unsupported
     } else {
-        Some(None)
+        DpOutcome::Impossible
     }
 }
 
@@ -7922,6 +8105,15 @@ pub fn dp_win_log(
     max_nodes: u32,
     log: &mut Vec<MinionsMove>,
 ) -> Option<Option<MinionsState>> {
+    dp_win_outcome_bounded(base, spec, max_nodes, log).into_opt()
+}
+
+fn dp_win_outcome_bounded(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    max_nodes: u32,
+    log: &mut Vec<MinionsMove>,
+) -> DpOutcome {
     let mut fo = [0u8; 64];
     let mut fd = [0u8; 64];
     let mut fu = [Unit::ZOMBIE; 64];
@@ -7929,13 +8121,13 @@ pub fn dp_win_log(
     let mut nf = 0;
     for c in cells(side_bb(base, 0)) {
         if nf == 63 {
-            return None;
+            return DpOutcome::Unsupported;
         }
         let (_, u) = base.piece_at(c).expect("friend");
         let k = spec.moves[c as usize];
         if k == MOVE_EXILE {
             if !base.can_exile_piece(c) {
-                return None;
+                return DpOutcome::Unsupported;
             }
             fo[nf] = c;
             fd[nf] = NO_CELL;
@@ -7950,7 +8142,7 @@ pub fn dp_win_log(
             move_dest_opt(c as usize, k).map_or(NO_CELL, |x| x as u8)
         };
         if d == NO_CELL {
-            return None;
+            return DpOutcome::Unsupported;
         }
         fo[nf] = c;
         fd[nf] = d;
@@ -7962,10 +8154,58 @@ pub fn dp_win_log(
     for e in cells(side_bb(base, 1)) {
         if spec.targets[e as usize] != TARGET_STAY {
             if nt == 31 {
-                return None;
+                return DpOutcome::Unsupported;
             }
             tg[nt] = e;
             nt += 1;
+        }
+    }
+    // Query-local overlapping multi-attacker check (M1/M3).
+    if nt >= 2 {
+        let staying_e = byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY) & side_bb(base, 1);
+        for i in 0..nf {
+            if is_multi_unit_at(base, fo[i], fu[i]).is_none() {
+                continue;
+            }
+            let u = fu[i];
+            let ust = base.stats(u);
+            let valid_hexes = if exile_mask & (1u64 << i) != 0 {
+                if ust.lumbering || !base.can_move_piece(fo[i]) {
+                    bit(fo[i])
+                } else {
+                    let pass = if ust.flying {
+                        FULL
+                    } else {
+                        FULL & !(staying_e | base.water)
+                    };
+                    reachable(bit(fo[i]), ust.speed, pass)
+                }
+            } else if fd[i] != fo[i] && !ust.lumbering && base.can_move_piece(fo[i]) {
+                bit(fo[i]) | bit(fd[i])
+            } else {
+                bit(fo[i])
+            };
+            let mut once_h: Bb = 0;
+            for ti in 0..nt {
+                let t = tg[ti];
+                let Some((_, tu)) = base.piece_at(t) else {
+                    continue;
+                };
+                let unsummon = spec.targets[t as usize] == TARGET_UNSUMMON;
+                let compat = if unsummon {
+                    matches!(ust.attack, Attack::Unsummon(_)) && !base.stats(tu).persistent
+                } else {
+                    base.remaining_kill_damage_against(fo[i], u, tu) > 0
+                };
+                if !compat {
+                    continue;
+                }
+                let h_bb = valid_hexes & attack_ring(t, ust.range);
+                if once_h & h_bb != 0 {
+                    return DpOutcome::Unsupported;
+                }
+                once_h |= h_bb;
+            }
         }
     }
     struct W<'a> {
@@ -8186,7 +8426,12 @@ pub fn dp_win_log(
                 let d = if unsummon {
                     u32::from(matches!(s.stats(u).attack, Attack::Unsummon(_)))
                 } else {
-                    u32::from(kill_damage_against(s.roster, u, tu))
+                    let from_c = if w.exile_mask & (1u64 << i) != 0 {
+                        w.fo[i]
+                    } else {
+                        a
+                    };
+                    u32::from(s.remaining_kill_damage_against(from_c, u, tu))
                 };
                 if d > 0 {
                     av[na] = (i, a, d);
@@ -8243,9 +8488,14 @@ pub fn dp_win_log(
                                         log.push(mv);
                                     }
                                 }
-                                let mv = MinionsMove::Attack { from: h, to: t };
-                                s2 = Minions::apply(&s2, &mv);
-                                log.push(mv);
+                                while s2.winner == 0
+                                    && s2.piece_at(t).is_some()
+                                    && s2.can_attack_piece(h, w.fu[i])
+                                {
+                                    let mv = MinionsMove::Attack { from: h, to: t };
+                                    s2 = Minions::apply(&s2, &mv);
+                                    log.push(mv);
+                                }
                                 if s2.winner != 0 {
                                     return Some(s2);
                                 }
@@ -8254,9 +8504,14 @@ pub fn dp_win_log(
                                 log.push(emv);
                                 m2 |= 1u64 << i;
                             } else {
-                                let mv = MinionsMove::Attack { from: a, to: t };
-                                s2 = Minions::apply(&s2, &mv);
-                                log.push(mv);
+                                while s2.winner == 0
+                                    && s2.piece_at(t).is_some()
+                                    && s2.can_attack_piece(a, w.fu[i])
+                                {
+                                    let mv = MinionsMove::Attack { from: a, to: t };
+                                    s2 = Minions::apply(&s2, &mv);
+                                    log.push(mv);
+                                }
                                 if s2.winner != 0 {
                                     return Some(s2);
                                 }
@@ -8310,7 +8565,7 @@ pub fn dp_win_log(
                     continue;
                 }
                 let need = u32::from(s.stats(tu).defense.saturating_sub(s.damage_on(t)));
-                let dmg = u32::from(kill_damage_against(s.roster, u, tu));
+                let dmg = u32::from(s.remaining_kill_damage_against(orig, u, tu));
                 if dmg == 0 || dmg >= need {
                     continue;
                 }
@@ -8324,9 +8579,14 @@ pub fn dp_win_log(
                     s2 = Minions::apply(&s2, &mv);
                     log.push(mv);
                 }
-                let amv = MinionsMove::Attack { from: h, to: t };
-                s2 = Minions::apply(&s2, &amv);
-                log.push(amv);
+                while s2.winner == 0
+                    && s2.piece_at(t).is_some()
+                    && s2.can_attack_piece(h, u)
+                {
+                    let amv = MinionsMove::Attack { from: h, to: t };
+                    s2 = Minions::apply(&s2, &amv);
+                    log.push(amv);
+                }
                 if s2.winner != 0 {
                     return Some(s2);
                 }
@@ -8374,16 +8634,18 @@ pub fn dp_win_log(
     }
     DP_STATS[2].fetch_add(1, Ordering::Relaxed);
     DP_STATS[3].fetch_add(u64::from(w.nodes), Ordering::Relaxed);
-    if r.is_none() {
-        log.truncate(mark);
-        if w.out || exile_mask != 0 {
-            if w.out {
-                DP_STATS[4].fetch_add(1, Ordering::Relaxed);
-            }
-            return None;
-        }
+    if let Some(s) = r {
+        return DpOutcome::Realized(s);
     }
-    Some(r)
+    log.truncate(mark);
+    if w.out {
+        DP_STATS[4].fetch_add(1, Ordering::Relaxed);
+        DpOutcome::BudgetExhausted
+    } else if exile_mask != 0 {
+        DpOutcome::Unsupported
+    } else {
+        DpOutcome::Impossible
+    }
 }
 
 /// A cheap refutation for PARTIAL declarations (2026-11-04): the exact DP run on a relaxation of the declaration.
@@ -8553,10 +8815,13 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
         if ends == 0 {
             continue;
         }
+        let is_multi = is_multi_unit_at(base, c, u).is_some();
+        let mut multi_once_h: Bb = 0;
         for ti in 0..nt {
             let t = tg[ti];
-            let ring = bitboard::reachable(bit(t), st.range, FULL) & !bit(t);
-            if ends & ring == 0 {
+            let ring = attack_ring(t, st.range);
+            let h_bb = ends & ring;
+            if h_bb == 0 {
                 continue;
             }
             let (_, tu) = base.piece_at(t).expect("target");
@@ -8565,13 +8830,19 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
                 if matches!(st.attack, Attack::Unsummon(_)) {
                     need[ti].max(1)
                 } else {
-                    kill_damage_against(base.roster, u, tu) as u32
+                    u32::from(base.remaining_kill_damage_against(c, u, tu))
                 }
             } else if spec.targets[t as usize] == TARGET_UNSUMMON {
                 u32::from(matches!(st.attack, Attack::Unsummon(_)))
             } else {
-                kill_damage_against(base.roster, u, tu) as u32
+                u32::from(base.remaining_kill_damage_against(c, u, tu))
             };
+            if is_multi && dm[i][ti] > 0 {
+                if multi_once_h & h_bb != 0 {
+                    return None;
+                }
+                multi_once_h |= h_bb;
+            }
         }
     }
     struct R<'a> {
@@ -8814,24 +9085,35 @@ pub fn dp_decide_log(
     spec: &TurnSpec,
     log: &mut Vec<MinionsMove>,
 ) -> Option<Option<MinionsState>> {
-    dp_decide_log_bounded(base, spec, dp_max_nodes(), log)
+    dp_decide_outcome_bounded(base, spec, dp_max_nodes(), log).into_opt()
 }
 
-fn dp_decide_log_bounded(
+fn dp_decide_outcome_bounded(
     base: &MinionsState,
     spec: &TurnSpec,
     max_nodes: u32,
     log: &mut Vec<MinionsMove>,
-) -> Option<Option<MinionsState>> {
-    match dp_realize_log_bounded(base, spec, max_nodes, log) {
-        Some(Some(s)) => return Some(Some(s)),
-        None => return None,
-        Some(None) => {}
+) -> DpOutcome {
+    let real_unsupported = match dp_realize_outcome_bounded(base, spec, max_nodes, log) {
+        DpOutcome::Realized(s) => return DpOutcome::Realized(s),
+        DpOutcome::BudgetExhausted => return DpOutcome::BudgetExhausted,
+        DpOutcome::Unsupported => {
+            if !necro_declared(base, spec) {
+                return DpOutcome::Unsupported;
+            }
+            true
+        }
+        DpOutcome::Impossible => {
+            if !necro_declared(base, spec) {
+                return DpOutcome::Impossible;
+            }
+            false
+        }
+    };
+    match dp_win_outcome_bounded(base, spec, max_nodes, log) {
+        DpOutcome::Impossible if real_unsupported => DpOutcome::Unsupported,
+        other => other,
     }
-    if !necro_declared(base, spec) {
-        return Some(None);
-    }
-    dp_win_log(base, spec, max_nodes, log)
 }
 
 /// [`dp_realize`] calls and search nodes.
@@ -8993,7 +9275,7 @@ fn realize_sequential(
                 let dmg = if unsummon {
                     u32::from(matches!(s.stats(u).attack, Attack::Unsummon(_)))
                 } else {
-                    kill_damage_against(s.roster, u, tu) as u32
+                    u32::from(s.remaining_kill_damage_against(a, u, tu))
                 };
                 if dmg > 0 {
                     atk_buf[n_atk] = (a, dmg);
@@ -9001,7 +9283,7 @@ fn realize_sequential(
                 }
             }
             let atk = &mut atk_buf[..n_atk];
-            atk.sort_by_key(|&(a, d)| (want[a as usize] != NO_CELL, std::cmp::Reverse(d)));
+            atk.sort_by_key(|&(a, d)| (want[a as usize] != NO_CELL, Reverse(d)));
             let need = if unsummon {
                 1
             } else {
@@ -9021,14 +9303,28 @@ fn realize_sequential(
             }
             for i in 0..n_use {
                 let a = atk_buf[i].0;
-                let mv = MinionsMove::Attack { from: a, to: t };
-                s = Minions::apply(&s, &mv);
-                if let Some(l) = log.as_deref_mut() {
-                    l.push(mv);
+                while s.winner == 0 && s.piece_at(t).is_some() {
+                    let Some((_, u)) = s.piece_at(a) else {
+                        break;
+                    };
+                    if !s.can_attack_piece(a, u) {
+                        break;
+                    }
+                    let mv = MinionsMove::Attack { from: a, to: t };
+                    s = Minions::apply(&s, &mv);
+                    if let Some(l) = log.as_deref_mut() {
+                        l.push(mv);
+                    }
                 }
                 if s.winner != 0 {
                     return Some(s);
                 }
+                if s.piece_at(t).is_none() {
+                    break;
+                }
+            }
+            if s.piece_at(t).is_some() {
+                return None;
             }
             alive[ti] = false;
             fired = true;
@@ -9202,6 +9498,34 @@ impl RelaxedScratch {
             });
         }
         if self.targets.is_empty() {
+            return true;
+        }
+        let has_overlap_multi = has_overlapping_multi_on_targets(base, &self.atk, &self.targets);
+        if has_overlap_multi {
+            // Normalize multi-attackers to unit-damage (`d = 1`) with `attacks = rem_cap`
+            // so `hall_violated` stays 100% sound on `STEPS_LEGAL=0` (M2).
+            let mut is_multi_idx = [false; NUM_CELLS];
+            for (i, &(c, u, _)) in self.atk.iter().enumerate() {
+                let attacks = if let Some(cap) = is_multi_unit_at(base, c, u) {
+                    if i < NUM_CELLS {
+                        is_multi_idx[i] = true;
+                    }
+                    cap
+                } else {
+                    1
+                };
+                self.assign_atk.push(Attacker { cell: c, attacks });
+            }
+            for tgt in &mut self.targets {
+                for &mut (ai, ref mut dmg) in &mut tgt.reach {
+                    if ai < NUM_CELLS && is_multi_idx[ai] {
+                        *dmg = 1;
+                    }
+                }
+            }
+            if hall_violated(&self.targets, &self.assign_atk) {
+                return false;
+            }
             return true;
         }
         for &(c, _, _) in &self.atk {
@@ -9648,6 +9972,41 @@ const POSITION_BUDGET: u32 = 4000;
 /// Complete positional assignments a witness search realizes before giving up.
 const WITNESS_ATTEMPTS: u32 = 24;
 
+fn has_overlapping_multi_roster(
+    roster: RosterRef,
+    atk: &[(u8, Unit, Bb)],
+    targets: &[Target],
+) -> bool {
+    if targets.len() < 2 {
+        return false;
+    }
+    for (i, &(_, u, ends)) in atk.iter().enumerate() {
+        if ends == 0 {
+            continue;
+        }
+        let st = roster.stats(u);
+        let is_multi = match st.attack {
+            Attack::Damage(_) => st.flurry,
+            Attack::Unsummon(k) => k > 1,
+        };
+        if !is_multi {
+            continue;
+        }
+        let mut once_h: Bb = 0;
+        for t in targets {
+            if !t.reach.iter().any(|&(ai, _)| ai == i) {
+                continue;
+            }
+            let h_bb = ends & attack_ring(t.cell, st.range);
+            if once_h & h_bb != 0 {
+                return true;
+            }
+            once_h |= h_bb;
+        }
+    }
+    false
+}
+
 /// Enumerate assignments of attackers to hexes covering every target.
 /// Zero-allocation existence check matching [`positions`] with `&mut |_| true`.
 fn positions_exists(
@@ -9657,6 +10016,9 @@ fn positions_exists(
     can_exile: u128,
     budget: &mut u32,
 ) -> Option<bool> {
+    if has_overlapping_multi_roster(roster, atk, targets) {
+        return None;
+    }
     let n = targets.len();
     let mut order = [0u8; NUM_CELLS];
     for (i, slot) in order.iter_mut().enumerate().take(n) {
@@ -9769,6 +10131,9 @@ fn positions(
     budget: &mut u32,
     found: &mut dyn FnMut(&[(usize, u8)]) -> bool,
 ) -> Option<bool> {
+    if has_overlapping_multi_roster(base.roster, atk, targets) {
+        return None;
+    }
     let n = targets.len();
     let mut order = [0u8; NUM_CELLS];
     for (i, slot) in order.iter_mut().enumerate().take(n) {
@@ -12350,7 +12715,7 @@ mod arb_tests {
     #[test]
     fn arb_fast_spawners_and_asymmetric_25_buyable_spawns() {
         let mut defs = Vec::with_capacity(16);
-        for entry in ADOPTED_CATALOG.iter() {
+        for entry in ADOPTED_CATALOG.iter().take(15) {
             defs.push(entry.def);
         }
         // 16th slot (slot 15 = Unit(17)): flying cheap unit so water-spawn filtering is tested too.
@@ -12557,6 +12922,442 @@ mod opt_tests {
             } else {
                 break;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod kw_tests {
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::plan::{plan_realize_exile, Plan};
+    use super::{
+        apply_noncombat_moves_on_fc_post, attack_part_exile, attack_part_fast,
+        attack_part_fast_status_bounded, combat_core_masks, dp_decide_log, exact_realize_exile,
+        fill_attackers, relaxed_dp, set_dp_tl, side_bb, try_move_only_fast, turn_actions, Exact,
+        FastCheck, RelaxedScratch, Stage, StepState,
+    };
+    use crate::bitboard::{bit, cells, Bb};
+    use crate::game::{
+        byte_mask, Minions, MinionsMove, MinionsState, EXHAUSTED, PHASE_ATTACK, PHASE_SPAWN,
+    };
+    use crate::legal::set_legal_test_override;
+    use crate::map::{idx, NEIGHBORS, NO_CELL, NUM_CELLS, N};
+    use crate::sat::{Fix, SatResult, TurnSat};
+    use crate::turn::{
+        offset_index, realize_attack, TurnSpec, MOVE_EXILE, TARGET_KILL, TARGET_STAY,
+        TARGET_UNSUMMON,
+    };
+    use crate::units::{Unit, UnitDef, UnitTable, NUM_BUYABLE, NUM_UNITS};
+    use playground_core::Game;
+
+    fn blank_with_roster(roster: &'static UnitTable) -> MinionsState {
+        let mut s = MinionsState::with_bid(0).with_roster(roster, [roster.all_buyable_mask(); 2]);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.money = [0, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.graveyards = 0;
+        s.water = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.points_to_win = 1;
+        s
+    }
+
+    fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
+        s.cells[c as usize] = if side == 0 {
+            1 + u.index() as u8
+        } else {
+            1 + NUM_UNITS as u8 + u.index() as u8
+        };
+    }
+
+    fn replay_path(base: &MinionsState, path: &[MinionsMove]) -> MinionsState {
+        let mut s = base.clone();
+        for mv in path {
+            assert!(Minions::is_legal(&s, mv), "illegal move {mv:?} on replay");
+            s = Minions::apply(&s, mv);
+        }
+        s
+    }
+
+    #[test]
+    fn kw_flurry_split_relay_and_shallow_dp_fallthrough() {
+        // 1. Flurry+blink split relay (`F` flurry 4 on `X` splits 2+2 onto E1(hp5) & E2(hp5),
+        //    then blinks from X; U1(3) steps onto X to kill E1; U2(3) finishes E2).
+        let flurry_blink = UnitDef::new(5, 2, 4, 2, 1, 1, false, false, false, false).with_keywords(true, true);
+        let hitter3 = UnitDef::new(4, 1, 3, 2, 1, 1, false, false, false, false);
+        let hp5 = UnitDef::new(5, 1, 1, 5, 1, 1, false, false, false, false);
+        let sorcerer = UnitDef::new_unsummon_k(5, 2, 2, 3, 2, 1, false, false, true, false, true);
+        let wight = UnitDef::new(4, 1, 5, 3, 2, 2, true, false, false, false).with_keywords(true, false);
+        let roster = UnitTable::from_slice(&[flurry_blink, hitter3, hp5, sorcerer, wight]);
+
+        let mut s = blank_with_roster(roster);
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        let cx = idx(3, 3);
+        let ce1 = idx(4, 3);
+        let ce2 = idx(3, 4);
+        let cy = idx(2, 3);
+        let cz = idx(2, 4);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, cx, 0, Unit::slot(0)); // flurry 4 + blink
+        put(&mut s, cy, 0, Unit::slot(1)); // hitter 3
+        put(&mut s, cz, 0, Unit::slot(1)); // hitter 3
+        put(&mut s, ce1, 1, Unit::slot(2)); // hp 5
+        put(&mut s, ce2, 1, Unit::slot(2)); // hp 5
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[ce1 as usize] = TARGET_KILL;
+        spec.targets[ce2 as usize] = TARGET_KILL;
+        spec.targets[c_n1 as usize] = TARGET_STAY;
+        spec.moves[cx as usize] = MOVE_EXILE;
+        spec.moves[cy as usize] = offset_index(cy, cx).unwrap();
+        spec.moves[cz as usize] = 0;
+        spec.moves[c_n0 as usize] = 0;
+
+        let fated = bit(ce1) | bit(ce2) | bit(c_n1);
+        let decided = bit(cx) | bit(cy) | bit(cz) | bit(c_n0);
+        let ex = exact_realize_exile(&s, &spec, decided, fated, 4000, true);
+        let Exact::Found(_, path) = ex else {
+            panic!("exact_realize_exile must realize flurry+blink 2+2 split relay");
+        };
+        assert!(
+            path.iter().any(|m| matches!(m, MinionsMove::AttackSplit { .. })),
+            "expected AttackSplit in flurry+blink split relay path: {path:?}"
+        );
+        let end = replay_path(&s, &path);
+        assert!(end.piece_at(ce1).is_none());
+        assert!(end.piece_at(ce2).is_none());
+        assert_eq!(end.reinforcements[0][Unit::slot(0).reinforcement_slot().unwrap()], 1);
+
+        // 2. M3 regression: shallow `dp_cap = 16 < dp_max_nodes()` on overlapping flurry MUST
+        //    distinguish `DpOutcome::Unsupported` from `BudgetExhausted` and fall through to
+        //    `realize_attack_quiet` (exact `assign.rs` hybrid max-flow) -> `FastCheck::Realized`!
+        let mut s2 = blank_with_roster(roster);
+        put(&mut s2, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s2, c_n1, 1, Unit::NECROMANCER);
+        let cw = idx(3, 3);
+        let e1 = idx(4, 3);
+        let e2 = idx(3, 4);
+        put(&mut s2, cw, 0, Unit::slot(4)); // wight (flurry 5, rng 2, lumb)
+        put(&mut s2, e1, 1, Unit::ZOMBIE); // hp 1
+        put(&mut s2, e2, 1, Unit::ZOMBIE); // hp 1
+        let mut sp2 = TurnSpec::empty();
+        sp2.targets[e1 as usize] = TARGET_KILL;
+        sp2.targets[e2 as usize] = TARGET_KILL;
+        sp2.targets[c_n1 as usize] = TARGET_STAY;
+        sp2.moves[cw as usize] = 0;
+        sp2.moves[c_n0 as usize] = 0;
+
+        set_dp_tl(Some(true));
+        let (post_opt, status) = attack_part_fast_status_bounded(&s2, &sp2, 16);
+        set_dp_tl(None);
+        assert_eq!(
+            status,
+            FastCheck::Realized,
+            "shallow dp_cap on overlapping flurry must fall through to realize_attack_quiet"
+        );
+        let post2 = post_opt.expect("post state");
+        assert!(post2.piece_at(e1).is_none());
+        assert!(post2.piece_at(e2).is_none());
+
+        // 3. Necro-kill with flurry blocker-clear + Sorcerer `**` double-hit on enemy Necromancer!
+        let mut s3 = blank_with_roster(roster);
+        let ne_c = idx(4, 3);
+        let blk_c = idx(3, 3);
+        let sorc_c = idx(2, 3);
+        let hit5_c = idx(4, 2);
+        put(&mut s3, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s3, ne_c, 1, Unit::NECROMANCER); // def=7, persistent
+        put(&mut s3, blk_c, 1, Unit::ZOMBIE); // blocks sorc_c -> blk_c
+        put(&mut s3, sorc_c, 0, Unit::slot(3)); // sorcerer `**` (steps onto blk_c, hits ne_c for 2)
+        put(&mut s3, hit5_c, 0, Unit::slot(4)); // wight (flurry 5, rng 2 -> 1 on blk_c + 4 on ne_c)
+        put(&mut s3, idx(5, 3), 0, Unit::ZOMBIE); // +1 dmg on ne_c -> 4 + 2 + 1 = 7
+        let mut sp3 = TurnSpec::empty();
+        sp3.targets[ne_c as usize] = TARGET_KILL;
+        sp3.targets[blk_c as usize] = TARGET_KILL;
+        sp3.moves[sorc_c as usize] = offset_index(sorc_c, blk_c).unwrap();
+        let ex3 = exact_realize_exile(&s3, &sp3, bit(sorc_c), bit(ne_c), 4000, true);
+        let Exact::Found(_, path3) = ex3 else {
+            panic!("exact_realize must realize flurry blocker-clear + `**` double-hit necro kill");
+        };
+        let end3 = replay_path(&s3, &path3);
+        assert_eq!(end3.winner, 1, "enemy necromancer must be killed");
+    }
+
+    #[test]
+    fn kw_steps_legal_on_and_off_differential_vs_turnsat() {
+        let wight = UnitDef::new(4, 1, 5, 3, 2, 2, true, false, false, false).with_keywords(true, false);
+        let sorcerer = UnitDef::new_unsummon_k(5, 2, 2, 3, 2, 1, false, false, true, false, true);
+        let horror = UnitDef::new(3, 0, 10, 6, 1, 1, false, false, false, false).with_keywords(true, true);
+        let cerberus = UnitDef::new(5, 3, 2, 3, 3, 1, false, false, true, false).with_keywords(true, false);
+        let skel = UnitDef::new(4, 2, 5, 2, 1, 1, false, true, true, false);
+        let roster = UnitTable::from_slice(&[wight, sorcerer, horror, cerberus, skel]);
+        let pool = [
+            Unit::ZOMBIE,
+            Unit::slot(0),
+            Unit::slot(1),
+            Unit::slot(2),
+            Unit::slot(3),
+            Unit::slot(4),
+        ];
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x57E9_5D1F_F001u64);
+        let mut checked = 0usize;
+        let mut realized = 0usize;
+        let mut rejected = 0usize;
+
+        for pos_idx in 0..120usize {
+            let mut s = blank_with_roster(roster);
+            let mut used = [false; NUM_CELLS];
+            let n0 = idx(0, 0);
+            let n1 = idx(N as u8 - 1, N as u8 - 1);
+            put(&mut s, n0, 0, Unit::NECROMANCER);
+            put(&mut s, n1, 1, Unit::NECROMANCER);
+            used[n0 as usize] = true;
+            used[n1 as usize] = true;
+
+            let mid = (N / 2) as u8;
+            let pick = |rng: &mut ChaCha8Rng, used: &mut [bool; NUM_CELLS]| -> u8 {
+                for _ in 0..200 {
+                    let x = mid.saturating_sub(2).saturating_add(rng.gen_range(0..5u8)).min(N as u8 - 1);
+                    let y = mid.saturating_sub(2).saturating_add(rng.gen_range(0..5u8)).min(N as u8 - 1);
+                    let c = idx(x, y);
+                    if !used[c as usize] {
+                        used[c as usize] = true;
+                        return c;
+                    }
+                }
+                panic!("no cell");
+            };
+            let mut friends = Vec::new();
+            for _ in 0..(2 + pos_idx % 3) {
+                let c = pick(&mut rng, &mut used);
+                put(&mut s, c, 0, pool[rng.gen_range(0..pool.len())]);
+                friends.push(c);
+            }
+            let mut enemies = Vec::new();
+            for _ in 0..(2 + pos_idx % 3) {
+                let c = pick(&mut rng, &mut used);
+                put(&mut s, c, 1, pool[rng.gen_range(0..pool.len())]);
+                enemies.push(c);
+            }
+
+            let allow_exile = pos_idx % 2 == 0;
+            let mut spec = TurnSpec::empty();
+            let mut fated: Bb = bit(n1);
+            spec.targets[n1 as usize] = TARGET_STAY;
+            let mut fixes = vec![Fix::Fate { cell: n1, t: TARGET_STAY }];
+            for &e in &enemies {
+                let (_, eu) = s.piece_at(e).unwrap();
+                let t = match rng.gen_range(0..4u8) {
+                    0 => TARGET_KILL,
+                    1 if !s.stats(eu).persistent => TARGET_UNSUMMON,
+                    _ => TARGET_STAY,
+                };
+                spec.targets[e as usize] = t;
+                fated |= bit(e);
+                fixes.push(Fix::Fate { cell: e, t });
+            }
+            let decided: Bb = 0;
+
+            let mut ts = TurnSat::new_with_exile(&s, allow_exile);
+            let sat = ts.complete(&fixes);
+            let sat_ok = matches!(sat, SatResult::Witness(..));
+
+            // 1. Check `relaxed_dp` soundness (never false reject).
+            if let Some(false) = relaxed_dp(&s, &spec, decided, fated, 1024) {
+                assert!(!sat_ok, "relaxed_dp WRONG REJECT at pos={pos_idx}");
+                rejected += 1;
+            }
+
+            // 2. Check `RelaxedScratch::check` (`STEPS_LEGAL=0` path!) soundness.
+            let mut scratch = RelaxedScratch::new();
+            let can_ex = fill_attackers(&s, &spec, &[], 0, 0, allow_exile, &mut scratch.atk);
+            let fated_enemies = side_bb(&s, 1) & fated & !byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY);
+            if !scratch.check(&s, &spec, fated_enemies, can_ex) {
+                assert!(!sat_ok, "RelaxedScratch::check (STEPS_LEGAL=0) WRONG REJECT at pos={pos_idx}");
+                rejected += 1;
+            }
+
+            // 3. Check `plan_realize_exile` & `exact_realize_exile` under BOTH STEPS_LEGAL=1 and STEPS_LEGAL=0.
+            let prev_legal = set_legal_test_override(Some(pos_idx % 2 == 0));
+            set_dp_tl(Some(true));
+            let plan = plan_realize_exile(&s, &spec, decided, fated, allow_exile);
+            match plan {
+                Plan::Found(w) => {
+                    let mut log = Vec::new();
+                    if let Some(Some(_)) = dp_decide_log(&s, &w, &mut log) {
+                        let _ = replay_path(&s, &log);
+                    } else {
+                        assert!(attack_part_exile(&s, &w, allow_exile).is_some());
+                    }
+                    realized += 1;
+                }
+                Plan::Impossible => {
+                    assert!(!sat_ok, "plan_realize_exile WRONG REJECT at pos={pos_idx}");
+                    rejected += 1;
+                }
+                Plan::Unknown => {}
+            }
+            if pos_idx < 40 {
+                match exact_realize_exile(&s, &spec, decided, fated, 800, allow_exile) {
+                    Exact::Found(_, path) => {
+                        let _ = replay_path(&s, &path);
+                        realized += 1;
+                    }
+                    Exact::Impossible => {
+                        assert!(!sat_ok, "exact_realize_exile WRONG REJECT at pos={pos_idx}");
+                        rejected += 1;
+                    }
+                    Exact::Unknown => {}
+                }
+            }
+            set_dp_tl(None);
+            set_legal_test_override(prev_legal);
+            checked += 1;
+        }
+        assert_eq!(checked, 120);
+        assert!(realized >= 20, "realized={realized}");
+        assert!(rejected >= 10, "rejected={rejected}");
+    }
+
+    #[test]
+    fn kw_blink_same_turn_respawn_parity() {
+        // Unbuyable `blink` unit (Sorcerer `**` + blink) with $0 money & 0 reinforcements:
+        // blinking during attack phase MUST add +1 reinforcement across EVERY path!
+        let sorcerer = UnitDef::new_unsummon_k(5, 2, 2, 3, 2, 1, false, false, true, false, true);
+        let roster = UnitTable::from_slice(&[sorcerer]);
+        let u_blink = Unit::slot(0);
+        let slot = u_blink.reinforcement_slot().unwrap();
+
+        let mut s = blank_with_roster(roster);
+        // Make `u_blink` UNBUYABLE so same-turn respawn is ONLY possible via blink reinforcement!
+        s.avail = [0, 0];
+        assert!(!s.can_buy(0, u_blink));
+        let c_n0 = idx(1, 1);
+        let c_n1 = idx(N as u8 - 1, N as u8 - 1);
+        let c_blink = idx(3, 3);
+        let c_spawn = NEIGHBORS[c_n0 as usize]
+            .iter()
+            .copied()
+            .find(|&h| h != NO_CELL && h != c_blink)
+            .unwrap();
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_blink, 0, u_blink);
+
+        let mut spec = TurnSpec::empty();
+        spec.moves[c_n0 as usize] = 0;
+        spec.moves[c_blink as usize] = MOVE_EXILE;
+        spec.targets[c_n1 as usize] = TARGET_STAY;
+
+        // 1. `Minions::apply` (Exile + EndPhase)
+        let s_ex = Minions::apply(&s, &MinionsMove::Exile { at: c_blink });
+        let s_apply = Minions::apply(&s_ex, &MinionsMove::EndPhase);
+        assert_eq!(s_apply.reinforcements[0][slot], 1);
+        assert_eq!(s_apply.phase, PHASE_SPAWN);
+
+        // 2. `realize_attack` (`attack_part`)
+        let s_real = realize_attack(&s, &spec).next;
+        assert_eq!(s_real.reinforcements[0][slot], 1);
+        assert_eq!(s_real.cells, s_apply.cells);
+
+        // 3. `attack_part_fast`
+        let s_fast = attack_part_fast(&s, &spec).expect("attack_part_fast");
+        assert_eq!(s_fast.reinforcements[0][slot], 1);
+        assert_eq!(s_fast.cells, s_apply.cells);
+
+        // 4. `try_move_only_fast`
+        let s_mof = try_move_only_fast(&s, &spec)
+            .expect("move_only_fast applicable")
+            .expect("move_only_fast realizable");
+        assert_eq!(s_mof.reinforcements[0][slot], 1);
+        assert_eq!(s_mof.cells, s_apply.cells);
+
+        // 5. `apply_noncombat_moves_on_fc_post`
+        let (combat_mask, ccd, se, hnk) = combat_core_masks(&s, &spec);
+        assert!(!hnk);
+        let mut fc_spec = spec;
+        for f in cells(side_bb(&s, 0) & !combat_mask) {
+            fc_spec.moves[f as usize] = 0;
+        }
+        let fc_post = attack_part_fast(&s, &fc_spec).expect("fc_post");
+        assert_eq!(fc_post.reinforcements[0][slot], 0);
+        let s_nc = apply_noncombat_moves_on_fc_post(&s, &fc_post, &spec, combat_mask, ccd, se)
+            .expect("nc_fast_post");
+        assert_eq!(s_nc.reinforcements[0][slot], 1);
+        assert_eq!(s_nc.cells, s_apply.cells);
+
+        // 6. `StepState::view()` in Stage::Moves after deciding `MOVE_EXILE` AND full Stage::Spawns respawn!
+        let mut st = StepState::begin(&s, 11);
+        assert_eq!(st.stage, Stage::Fates);
+        st.apply(TARGET_STAY);
+        assert_eq!(st.stage, Stage::Moves);
+        let mut saw_view_reinf = false;
+        while st.stage == Stage::Moves {
+            let cur = st.friends[st.idx];
+            if cur == c_blink {
+                assert!(st.options().contains(&MOVE_EXILE));
+                st.apply(MOVE_EXILE);
+                if st.stage == Stage::Moves {
+                    let v = st.view();
+                    assert_eq!(
+                        v.board.reinforcements[0][slot], 1,
+                        "StepState::view() must include blinked reinforcement immediately"
+                    );
+                    saw_view_reinf = true;
+                }
+            } else {
+                st.apply(0);
+            }
+        }
+        assert_eq!(st.stage, Stage::Spawns);
+        assert!(
+            saw_view_reinf || st.view().board.reinforcements[0][slot] == 1,
+            "StepState::view() must reflect blinked reinforcement"
+        );
+        let mut respawned = false;
+        while st.stage == Stage::Spawns {
+            let cur = st.spawn_cells[st.idx];
+            let opts = st.options();
+            if cur == c_spawn {
+                assert!(
+                    opts.contains(&(u_blink.index() as u8)),
+                    "Stage::Spawns must offer same-turn respawn of blinked unbuyable unit: opts={opts:?}"
+                );
+                st.apply(u_blink.index() as u8);
+                respawned = true;
+            } else {
+                st.apply(0);
+            }
+        }
+        assert!(respawned);
+        assert!(st.flipped, "finishing spawns should advance to next turn");
+        let acts = turn_actions(&s, st.done()).expect("turn_actions for blink+respawn");
+        let end = replay_path(&s, &acts);
+        assert_eq!(end.reinforcements[0][slot], 0);
+        assert!(acts.iter().any(|m| matches!(m, MinionsMove::Exile { at } if *at == c_blink)));
+        assert!(acts.iter().any(|m| matches!(m, MinionsMove::Spawn { unit, at } if *unit == u_blink && *at == c_spawn)));
+
+        // 7. Exhausted blink unit (`pstate = EXHAUSTED`): blinking MUST NOT return to reinforcements!
+        let mut s_exh = s.clone();
+        s_exh.pstate[c_blink as usize] = EXHAUSTED;
+        let mut tmp_exh = s_exh.clone();
+        tmp_exh.exile_cell_in_place(c_blink);
+        assert_eq!(tmp_exh.reinforcements[0][slot], 0);
+        if s_exh.can_exile_piece(c_blink) {
+            let mof_exh = try_move_only_fast(&s_exh, &spec).unwrap().unwrap();
+            assert_eq!(mof_exh.reinforcements[0][slot], 0);
+            let fc_exh = attack_part_fast(&s_exh, &fc_spec).unwrap();
+            let nc_exh = apply_noncombat_moves_on_fc_post(&s_exh, &fc_exh, &spec, combat_mask, ccd, se).unwrap();
+            assert_eq!(nc_exh.reinforcements[0][slot], 0);
         }
     }
 }
