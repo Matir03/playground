@@ -930,11 +930,18 @@ impl AsMut<StepState> for BoxedState {
 /// Compact visit log for [`T1Node::log`]: stores the first `(visit, value)`
 /// entry inline (zero heap allocation for the ~90% of nodes with `len <= 1`)
 /// and spills entries `1..` into `rest`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct SmallLog {
     first: (u32, f32),
     len: u32,
     rest: Vec<(u32, f32)>,
+}
+
+impl PartialEq for SmallLog {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.iter().eq(other.iter())
+    }
 }
 
 pub struct SmallLogIter<'a> {
@@ -1046,6 +1053,7 @@ impl SmallLog {
 
     #[inline]
     pub fn clear(&mut self) {
+        self.first = (0, 0.0);
         self.len = 0;
         self.rest.clear();
     }
@@ -1053,6 +1061,9 @@ impl SmallLog {
     #[inline]
     pub fn truncate(&mut self, new_len: usize) {
         let n = new_len.min(self.len as usize);
+        if n == 0 {
+            self.first = (0, 0.0);
+        }
         self.len = n as u32;
         self.rest.truncate(n.saturating_sub(1));
     }
@@ -2224,7 +2235,8 @@ fn lat_pool(w: usize) -> &'static rayon::ThreadPool {
 impl Tier1 {
     /// A search from turn start `root` (a fresh [`StepState::begin`]); the
     /// root's value comes through the first [`Need1::NodeValue`].
-    pub fn new(root: StepState, params: T1Params) -> Self {
+    pub fn new(mut root: StepState, params: T1Params) -> Self {
+        root.ensure_turn_lists();
         let rng = ChaCha8Rng::seed_from_u64(root.salt ^ 0x7473_5f73_6565_64);
         let (ta, tb) = (f64::from(params.ts_a), f64::from(params.ts_b));
         let mut sd_lut = [0.0f64; 65];
@@ -7213,8 +7225,10 @@ impl Tier1 {
         let core = l.sink_core_info(&[], sink);
         let v = 1.0 - value;
         let id = self.nodes.len() as u32;
+        let mut state = sn.state().clone();
+        state.ensure_turn_lists();
         let node = T1Node {
-            state: BoxedState::new(sn.state().clone()),
+            state: BoxedState::new(state),
             parent: t,
             sink,
             lattice: None,
@@ -7443,11 +7457,12 @@ impl Tier1 {
     fn alloc_synthetic_node(
         &mut self,
         t: u32,
-        state: StepState,
+        mut state: StepState,
         same_side: bool,
         origin: u8,
         special_turn: SpecialTurn,
     ) -> u32 {
+        state.ensure_turn_lists();
         let ck = if origin == ORIGIN_RESET_LETHAL {
             CORE_KEY_RESET_LETHAL
         } else {
@@ -7873,11 +7888,18 @@ impl Tier1 {
                 }
                 if let Need::Expand(_) | Need::Value(_) | Need::Done { .. } = need {
                     // The partial turn's value: its last commitment's kid value.
+                    // Resolve against `cur.at` in case `pn.kids` was shrunk/reordered while parked.
                     if let Some(&(pn, k)) = cur.path.last() {
-                        let kv = l.nodes[pn as usize].kids[k as usize].v;
-                        let d = cur.path.len() as u16;
-                        if vis.trace.last().map_or(true, |e| e.0 != d) {
-                            vis.trace.push((d, kv));
+                        let pkids = &l.nodes[pn as usize].kids;
+                        if let Some(kid) = pkids
+                            .get(k as usize)
+                            .filter(|kid| kid.node == cur.at)
+                            .or_else(|| pkids.iter().find(|kid| kid.node == cur.at))
+                        {
+                            let d = cur.path.len() as u16;
+                            if vis.trace.last().map_or(true, |e| e.0 != d) {
+                                vis.trace.push((d, kid.v));
+                            }
                         }
                     }
                 }
@@ -17059,11 +17081,18 @@ mod mp_tier1_tests {
 mod stall_fix_tests {
     use std::mem::size_of;
 
-    use super::{Need1, SmallLog, T1Node, T1Params, Tier1};
+    use super::{Need1, SmallLog, T1Node, T1Params, Tier1, Visit, Wake, ORIGIN_LATTICE};
+    use crate::bitboard::cells;
     use crate::game::MinionsState;
     use crate::lattice::tests::HashLatticeEval;
-    use crate::lattice::{Cursor, Lattice, LatticeEval, Need, NONFOLLOW_TAKEN_BURST, NONE};
-    use crate::steps::StepState;
+    use crate::lattice::{
+        Cursor, Kind, Lattice, LatticeEval, Need, ValueOut, NONFOLLOW_TAKEN_BURST, NONE,
+    };
+    use crate::lview::{
+        arb_decl_inputs, arb_node_inputs, decl_features_ver, decl_state, node_features_ver,
+    };
+    use crate::steps::{StepState, N_SCALARS};
+    use crate::turn::{TurnSpec, TARGET_STAY};
 
     #[test]
     fn interior_widen_skips_follow_sat_clears_sat_and_stops_siblings() {
@@ -17298,8 +17327,13 @@ mod stall_fix_tests {
         log.truncate(1);
         assert_eq!(log.len(), 1);
         assert_eq!(log.last(), Some(&(3, 0.5)));
+        log.truncate(0);
+        assert!(log.is_empty());
+        assert_eq!(log, SmallLog::new());
+        log.push((9, 0.125));
         log.clear();
         assert!(log.is_empty());
+        assert_eq!(log, SmallLog::new());
 
         // Tier1::new reserves >= 64 slots; zero-temp-vec reroot preserves subtree exactly.
         let s = StepState::begin(&MinionsState::with_bid(0), 77);
@@ -17325,6 +17359,160 @@ mod stall_fix_tests {
                 assert_eq!(t.nodes[c as usize].parent, i as u32);
                 assert_eq!(t.nodes[c as usize].child_idx, ci as u32);
             }
+        }
+    }
+
+    #[test]
+    fn lazy_sink_decl_features_and_t1_children_parity() {
+        let root_st = StepState::begin(&MinionsState::with_bid(0), 42);
+        let params = T1Params {
+            canon_spawns: true,
+            t2_take: false,
+            ..T1Params::default()
+        };
+        let mut t = Tier1::new(root_st, params);
+        t.run(&HashLatticeEval, 40).expect("tier1 run");
+
+        // Every promoted T1Node (root + all children) must have materialized turn lists.
+        assert!(!t.nodes[0].children.is_empty());
+        for (i, nd) in t.nodes.iter().enumerate() {
+            assert!(
+                !nd.state.is_lazy_turn(),
+                "T1Node {i} must not retain a lazy StepState"
+            );
+        }
+
+        // Real lattice sinks are lazy (`is_lazy_turn() == true`) and must match materialized states
+        // bit-for-bit across `arb_decl_inputs`, `decl_features_ver` (v1 & v2), and `decl_state`.
+        let lat = t.nodes[0].lattice.as_ref().expect("root lattice");
+        let mut total_sinks = 0usize;
+        let mut lazy_checked = 0usize;
+        let mut sample_lazy: Option<StepState> = None;
+        for nd in lat.nodes.iter() {
+            if nd.kind != Kind::Sink {
+                continue;
+            }
+            total_sinks += 1;
+            let lazy_st = nd.state();
+            if !lazy_st.is_lazy_turn() {
+                continue;
+            }
+            if sample_lazy.is_none() {
+                sample_lazy = Some(lazy_st.clone());
+            }
+            let mut eager_st = lazy_st.clone();
+            eager_st.ensure_turn_lists();
+            assert!(!eager_st.is_lazy_turn());
+
+            // Build a complete declaration spec touching real enemies/friends of `lazy_st.base`.
+            let mut spec = TurnSpec::empty();
+            for e in cells(lazy_st.base.side_bb(1)) {
+                spec.targets[e as usize] = TARGET_STAY;
+            }
+            for f in cells(lazy_st.base.side_bb(0)) {
+                spec.moves[f as usize] = 0;
+            }
+
+            let arb_lazy = arb_decl_inputs(lazy_st, &spec);
+            let arb_eager = arb_decl_inputs(&eager_st, &spec);
+            assert_eq!(arb_lazy.nfinal, arb_eager.nfinal);
+            assert_eq!(arb_lazy.nflags, arb_eager.nflags);
+            assert_eq!(arb_lazy.nreinf, arb_eager.nreinf);
+            assert_eq!(
+                arb_lazy.nscal.map(f32::to_bits),
+                arb_eager.nscal.map(f32::to_bits)
+            );
+
+            for v2 in [false, true] {
+                let (mut act_l, mut act_e) = (Vec::new(), Vec::new());
+                let (mut sc_l, mut sc_e) = ([0.0f32; N_SCALARS], [0.0f32; N_SCALARS]);
+                decl_features_ver(lazy_st, &spec, v2, &mut act_l, &mut sc_l);
+                decl_features_ver(&eager_st, &spec, v2, &mut act_e, &mut sc_e);
+                assert_eq!(act_l, act_e);
+                assert_eq!(sc_l.map(f32::to_bits), sc_e.map(f32::to_bits));
+            }
+
+            let ds_lazy = decl_state(lazy_st, &spec);
+            let ds_eager = decl_state(&eager_st, &spec);
+            assert!(!ds_lazy.is_lazy_turn());
+            assert_eq!(ds_lazy.enemies, ds_eager.enemies);
+            assert_eq!(ds_lazy.friends, ds_eager.friends);
+            let (mut act_l, mut act_e) = (Vec::new(), Vec::new());
+            let (mut sc_l, mut sc_e) = ([0.0f32; N_SCALARS], [0.0f32; N_SCALARS]);
+            node_features_ver(&ds_lazy, true, &mut act_l, &mut sc_l);
+            node_features_ver(&ds_eager, true, &mut act_e, &mut sc_e);
+            assert_eq!(act_l, act_e);
+            assert_eq!(sc_l.map(f32::to_bits), sc_e.map(f32::to_bits));
+            assert_eq!(arb_node_inputs(&ds_lazy), arb_node_inputs(&ds_eager));
+
+            lazy_checked += 1;
+        }
+        assert!(
+            lazy_checked > 0,
+            "expected at least one lazy lattice sink to verify (total_sinks={total_sinks}, nodes={})",
+            lat.nodes.len()
+        );
+
+        // Passing a lazy sink directly into `Tier1::new` must materialize the root node's lists.
+        let t2 = Tier1::new(sample_lazy.expect("sample lazy sink"), T1Params::default());
+        assert!(!t2.nodes[0].state.is_lazy_turn());
+    }
+
+    #[test]
+    fn tier1_stale_cursor_path_after_merge_partial_kids_no_panic_and_exact_trace() {
+        for shrink_to_one in [true, false] {
+            let (mut lat, pn, sink, old_k, new_k, cur) =
+                Lattice::test_setup_stale_partial_cursor(shrink_to_one);
+            // Set distinct kid values so reordering to a wrong kid is caught immediately.
+            lat.nodes[pn as usize].kids[new_k as usize].v = 0.83;
+            if !shrink_to_one {
+                lat.nodes[pn as usize].kids[old_k as usize].v = 0.11;
+            }
+            // Release busy flag without value so `advance` returns `Need::Value(sink)` and keeps `vis.trace`.
+            lat.nodes[sink as usize].busy = false;
+            lat.nodes[sink as usize].value = None;
+
+            let root_state = lat.start.clone();
+            let mut t = Tier1::new(root_state, T1Params::default());
+            t.nodes[0].n = 1;
+            t.nodes[0].w = 0.5;
+            t.nodes[0].lattice = Some(Box::new(lat));
+            t.nodes[0].widening = 1;
+            t.nodes[0].inflight = 1;
+
+            let expected_d = cur.path.len() as u16;
+            let mut vis = Visit {
+                path: vec![0],
+                counted: false,
+                widen: Some((0, cur, 0)),
+                work: 0,
+                trace: Vec::new(),
+                aborted_at: NONE,
+                wstart: NONE,
+                pre: None,
+                req_batch: 0,
+                prep_at: (NONE, NONE),
+                child_at: (NONE, NONE, 0),
+                wake: Wake::None,
+                widened_root: false,
+                worigin: ORIGIN_LATTICE,
+            };
+
+            let need1 = t.advance(&mut vis).expect("advance with stale cursor path");
+            assert!(
+                matches!(need1, Need1::SinkValue { t: 0, n } if n == sink),
+                "expected Need1::SinkValue for sink {sink} (shrink_to_one={shrink_to_one})"
+            );
+            assert_eq!(
+                vis.trace,
+                vec![(expected_d, 0.83)],
+                "trace must resolve exact kid v=0.83 via cur.at (shrink_to_one={shrink_to_one})"
+            );
+
+            // Also complete the sink value and finish the visit (`Need::Done`) with zero panic.
+            t.feed_sink_value(0, sink, &ValueOut { v: 0.65, trunk: None });
+            let need2 = t.advance(&mut vis).expect("finish visit with stale cursor path");
+            assert!(matches!(need2, Need1::Done));
         }
     }
 }

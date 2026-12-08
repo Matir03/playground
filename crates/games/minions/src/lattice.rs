@@ -29,7 +29,9 @@ use std::hash::BuildHasherDefault;
 use std::iter::once;
 use std::mem::{self, align_of, replace, size_of, take, MaybeUninit};
 use std::ops::{Index, IndexMut, Range};
-use std::ptr::{copy, copy_nonoverlapping, drop_in_place, null_mut, NonNull};
+use std::ptr::{
+    copy, copy_nonoverlapping, drop_in_place, null_mut, slice_from_raw_parts_mut, NonNull,
+};
 use std::result::Result as StdResult;
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 use std::sync::atomic::Ordering::Relaxed;
@@ -376,7 +378,7 @@ const SLAB_MASK: usize = SLAB_BLOCK - 1;
 /// Segmented append-only slab for [`LNode`] with `O(1)` branchless indexing
 /// (`dir[i >> 4].add(i & 15)`) and zero `realloc` copies.
 pub struct NodeSlab<T> {
-    segs: Vec<Box<[MaybeUninit<T>]>>,
+    segs: Vec<(NonNull<MaybeUninit<T>>, usize)>,
     dir: Vec<*mut T>,
     len: usize,
     cap: usize,
@@ -416,6 +418,15 @@ impl<T> NodeSlab<T> {
         self.cap
     }
 
+    #[inline]
+    unsafe fn drop_seg(ptr: NonNull<MaybeUninit<T>>, slen: usize) {
+        // SAFETY: `(ptr, slen)` was created via `Box::into_raw(Box::new_uninit_slice(slen))`
+        // and all initialized elements in this segment have already been dropped.
+        unsafe {
+            drop(Box::from_raw(slice_from_raw_parts_mut(ptr.as_ptr(), slen)));
+        }
+    }
+
     #[cold]
     fn grow(&mut self) {
         let seg_len = if self.cap == 0 {
@@ -424,15 +435,17 @@ impl<T> NodeSlab<T> {
             self.cap.min(256)
         };
         debug_assert_eq!(seg_len & SLAB_MASK, 0);
-        let mut seg: Box<[MaybeUninit<T>]> = Box::new_uninit_slice(seg_len);
-        let base = seg.as_mut_ptr() as *mut T;
+        let raw = Box::into_raw(Box::<[T]>::new_uninit_slice(seg_len));
+        // SAFETY: `Box::into_raw` is always non-null.
+        let seg_ptr = unsafe { NonNull::new_unchecked(raw as *mut MaybeUninit<T>) };
+        let base = seg_ptr.as_ptr().cast::<T>();
         let blocks = seg_len >> SLAB_SHIFT;
         self.dir.reserve(blocks);
         for b in 0..blocks {
             // SAFETY: `b << SLAB_SHIFT` is strictly within `0..seg_len`.
             self.dir.push(unsafe { base.add(b << SLAB_SHIFT) });
         }
-        self.segs.push(seg);
+        self.segs.push((seg_ptr, seg_len));
         self.cap += seg_len;
     }
 
@@ -485,12 +498,13 @@ impl<T> NodeSlab<T> {
 
     /// Release completely unused trailing segments without moving any live elements.
     pub fn shrink_to_fit(&mut self) {
-        while let Some(last) = self.segs.last() {
-            let slen = last.len();
+        while let Some(&(_, slen)) = self.segs.last() {
             if self.cap - slen >= self.len {
-                self.segs.pop();
+                let (ptr, slen) = self.segs.pop().expect("non-empty segs");
                 self.cap -= slen;
                 self.dir.truncate(self.cap >> SLAB_SHIFT);
+                // SAFETY: segment lies entirely beyond `self.len` and is no longer in `self.dir`.
+                unsafe { Self::drop_seg(ptr, slen) };
             } else {
                 break;
             }
@@ -501,14 +515,15 @@ impl<T> NodeSlab<T> {
 
     fn keep(mut self, cap_bytes: usize) -> Self {
         self.clear();
-        while let Some(last) = self.segs.last() {
+        while !self.segs.is_empty() {
             if self.cap * size_of::<T>() <= cap_bytes {
                 break;
             }
-            let slen = last.len();
-            self.segs.pop();
+            let (ptr, slen) = self.segs.pop().expect("non-empty segs");
             self.cap -= slen;
             self.dir.truncate(self.cap >> SLAB_SHIFT);
+            // SAFETY: `self.clear()` already dropped all live `T`s and `self.dir` is truncated.
+            unsafe { Self::drop_seg(ptr, slen) };
         }
         self
     }
@@ -533,6 +548,12 @@ impl<T> NodeSlab<T> {
 impl<T> Drop for NodeSlab<T> {
     fn drop(&mut self) {
         self.clear();
+        self.dir.clear();
+        self.cap = 0;
+        for (ptr, slen) in self.segs.drain(..) {
+            // SAFETY: `self.clear()` already dropped all live `T`s.
+            unsafe { Self::drop_seg(ptr, slen) };
+        }
     }
 }
 
@@ -2778,26 +2799,43 @@ fn stage_code(s: Stage) -> u32 {
 /// 400–1,000+ tiny per-list heap `Vec` allocations with 1–3 chunks recycled across `LAT_POOL`).
 #[derive(Default)]
 struct IdxArena {
-    chunks: Vec<Box<[MaybeUninit<u64>]>>,
+    chunks: Vec<(NonNull<MaybeUninit<u64>>, usize)>,
     cur: usize,
     ptr: usize,
     end: usize,
     used: usize,
 }
 
+// SAFETY: `IdxArena` exclusively owns its raw heap chunks and moves with its owning index.
+unsafe impl Send for IdxArena {}
+unsafe impl Sync for IdxArena {}
+
+impl Drop for IdxArena {
+    fn drop(&mut self) {
+        self.ptr = 0;
+        self.end = 0;
+        for (ptr, words) in self.chunks.drain(..) {
+            // SAFETY: `(ptr, words)` was created via `Box::into_raw(Box::new_uninit_slice(words))`.
+            unsafe {
+                drop(Box::from_raw(slice_from_raw_parts_mut(ptr.as_ptr(), words)));
+            }
+        }
+    }
+}
+
 impl IdxArena {
     #[inline]
     fn reserved(&self) -> usize {
-        self.chunks.iter().map(|c| c.len() * 8).sum()
+        self.chunks.iter().map(|&(_, words)| words * 8).sum()
     }
 
     fn reset(&mut self) {
         self.used = 0;
         self.cur = 0;
-        if let Some(c) = self.chunks.first_mut() {
-            let base = c.as_mut_ptr() as usize;
+        if let Some(&(ptr, words)) = self.chunks.first() {
+            let base = ptr.as_ptr() as usize;
             self.ptr = base;
-            self.end = base + c.len() * 8;
+            self.end = base + words * 8;
         } else {
             self.ptr = 0;
             self.end = 0;
@@ -2808,9 +2846,9 @@ impl IdxArena {
     fn alloc_slow(&mut self, bytes: usize, align: usize) -> *mut u8 {
         while self.cur + 1 < self.chunks.len() {
             self.cur += 1;
-            let c = &mut self.chunks[self.cur];
-            let base = c.as_mut_ptr() as usize;
-            let end = base + c.len() * 8;
+            let (ptr, words) = self.chunks[self.cur];
+            let base = ptr.as_ptr() as usize;
+            let end = base + words * 8;
             let at = (base + align - 1) & !(align - 1);
             if at + bytes <= end {
                 self.ptr = at + bytes;
@@ -2819,19 +2857,21 @@ impl IdxArena {
                 return at as *mut u8;
             }
         }
-        let target = self.chunks.last().map_or(1024usize, |c| {
-            let last = c.len() * 8;
+        let target = self.chunks.last().map_or(1024usize, |&(_, words)| {
+            let last = words * 8;
             last.saturating_add(last >> 1)
         });
         let chunk_bytes = target.min(256 << 10).max(bytes + 8);
         let words = chunk_bytes.div_ceil(8);
-        let mut c: Box<[MaybeUninit<u64>]> = Box::new_uninit_slice(words);
-        let base = c.as_mut_ptr() as usize;
+        let raw = Box::into_raw(Box::<[u64]>::new_uninit_slice(words));
+        // SAFETY: `Box::into_raw` is always non-null.
+        let ptr = unsafe { NonNull::new_unchecked(raw as *mut MaybeUninit<u64>) };
+        let base = ptr.as_ptr() as usize;
         self.ptr = base + bytes;
         self.end = base + words * 8;
         self.used += bytes;
         self.cur = self.chunks.len();
-        self.chunks.push(c);
+        self.chunks.push((ptr, words));
         base as *mut u8
     }
 
@@ -6118,8 +6158,6 @@ impl Lattice {
                 let kids_av = if total == 0 {
                     ArenaVec::new()
                 } else {
-                    let mut p_idx = 0usize;
-                    let mut c_pos = 0usize;
                     let mut perm = [0u8; 64];
                     let mut perm_len = 0usize;
                     let mut w_off = [0u32; 64];
@@ -6164,142 +6202,112 @@ impl Lattice {
                         }
                         *perm_len = n_kept;
                     };
-                    while p_idx < parts.len() {
-                        load_part(&parts[p_idx], &mut perm, &mut perm_len, &mut w_off);
-                        if perm_len > 0 {
-                            break;
-                        }
-                        p_idx += 1;
-                    }
-                    let arena_ptr = arena as *mut Arena;
-                    // SAFETY: `arena_ptr` is disjoint from `parts` / `edits` / `wt`; `from_iter` allocates
-                    // the `Kid` slice once up front before calling `next()`, so `wt` arena bumps never alias.
-                    let kids_out = ArenaVec::from_iter(
-                        unsafe { &mut *arena_ptr },
-                        ExactGen {
-                            rem: total,
-                            f: || {
-                                let p = &parts[p_idx];
-                                let orig_i = perm[c_pos] as usize;
-                                let ch = p.2[orig_i];
-                                let loc = w_off[orig_i];
-                                let k = Kid {
-                                    var: p.0 as u8,
-                                    choice: ch,
-                                    cell: p.1,
-                                    dead: false,
-                                    logp: 0.0,
-                                    v: 0.0,
-                                    node: NONE,
+                    let mut kids_out = ArenaVec::with_capacity(arena, total);
+                    for p in &parts {
+                        load_part(p, &mut perm, &mut perm_len, &mut w_off);
+                        for c_pos in 0..perm_len {
+                            let orig_i = perm[c_pos] as usize;
+                            let ch = p.2[orig_i];
+                            let loc = w_off[orig_i];
+                            let k = Kid {
+                                var: p.0 as u8,
+                                choice: ch,
+                                cell: p.1,
+                                dead: false,
+                                logp: 0.0,
+                                v: 0.0,
+                                node: NONE,
+                            };
+                            if all_same_wit || loc == SAME_WIT {
+                                if want_same {
+                                    same_flags.push(true);
+                                }
+                            } else {
+                                let swap = match stage {
+                                    Stage::Fates => Some((1usize, k.cell as usize, k.choice)),
+                                    Stage::Moves => Some((0usize, k.cell as usize, k.choice)),
+                                    _ => None,
                                 };
-                                if all_same_wit || loc == SAME_WIT {
-                                    if want_same {
-                                        same_flags.push(true);
-                                    }
+                                let (differs, len, at) = if (loc & EDITS) != 0 {
+                                    let ed_ref = &edits[(loc & !EDITS) as usize];
+                                    let at = wt.diff_len as usize;
+                                    let differs = edits_diff(
+                                        &own,
+                                        k.cell,
+                                        k.choice,
+                                        ed_ref,
+                                        &mut |x| wt.push_diff(arena, x),
+                                    );
+                                    (differs, (wt.diff_len as usize - at) as u16, at as u32)
                                 } else {
-                                    let a_mut = unsafe { &mut *arena_ptr };
-                                    let swap = match stage {
-                                        Stage::Fates => Some((1usize, k.cell as usize, k.choice)),
-                                        Stage::Moves => Some((0usize, k.cell as usize, k.choice)),
-                                        _ => None,
-                                    };
-                                    let (differs, len, at) = if (loc & EDITS) != 0 {
-                                        let ed_ref = &edits[(loc & !EDITS) as usize];
-                                        let at = wt.diff_len as usize;
-                                        let differs = edits_diff(
-                                            &own,
-                                            k.cell,
-                                            k.choice,
-                                            ed_ref,
-                                            &mut |x| wt.push_diff(a_mut, x),
-                                        );
-                                        (differs, (wt.diff_len as usize - at) as u16, at as u32)
-                                    } else {
-                                        let w = &p.3[loc as usize];
-                                        let at = wt.diff_len as usize;
-                                        let differs = match swap {
-                                            Some((arr_i, cell_i, val)) => {
-                                                let own_at =
-                                                    spec_bytes(w)[arr_i * NUM_CELLS + cell_i] == val;
-                                                let hit = match &mut rep {
-                                                    Some((rv, rw, rlen, rat))
-                                                        if *rv == k.var && own_at =>
-                                                    {
-                                                        spec_arr(rw, arr_i)[cell_i] = val;
-                                                        (spec_bytes(rw) == spec_bytes(w))
-                                                            .then_some((*rlen, *rat))
+                                    let w = &p.3[loc as usize];
+                                    let at = wt.diff_len as usize;
+                                    let differs = match swap {
+                                        Some((arr_i, cell_i, val)) => {
+                                            let own_at =
+                                                spec_bytes(w)[arr_i * NUM_CELLS + cell_i] == val;
+                                            let hit = match &mut rep {
+                                                Some((rv, rw, rlen, rat))
+                                                    if *rv == k.var && own_at =>
+                                                {
+                                                    spec_arr(rw, arr_i)[cell_i] = val;
+                                                    (spec_bytes(rw) == spec_bytes(w))
+                                                        .then_some((*rlen, *rat))
+                                                }
+                                                _ => None,
+                                            };
+                                            match hit {
+                                                Some((rlen, rat)) => {
+                                                    rbuf.clear();
+                                                    rbuf.extend_from_slice(
+                                                        &wt.diff()[rat as usize
+                                                            ..rat as usize + rlen as usize],
+                                                    );
+                                                    wt.extend_diff(arena, &rbuf);
+                                                    true
+                                                }
+                                                None => {
+                                                    let mut push = |x| wt.push_diff(arena, x);
+                                                    let sw = sw.get_or_insert_with(|| own);
+                                                    let old = replace(
+                                                        &mut spec_arr(sw, arr_i)[cell_i],
+                                                        val,
+                                                    );
+                                                    let ne = spec_bytes(sw) != spec_bytes(w);
+                                                    if ne {
+                                                        diff_spec(sw, w, &mut push);
                                                     }
-                                                    _ => None,
-                                                };
-                                                match hit {
-                                                    Some((rlen, rat)) => {
-                                                        rbuf.clear();
-                                                        rbuf.extend_from_slice(
-                                                            &wt.diff()[rat as usize
-                                                                ..rat as usize + rlen as usize],
-                                                        );
-                                                        wt.extend_diff(a_mut, &rbuf);
-                                                        true
+                                                    spec_arr(sw, arr_i)[cell_i] = old;
+                                                    if ne && own_at {
+                                                        rep = Some((
+                                                            k.var,
+                                                            *w,
+                                                            (wt.diff_len as usize - at) as u16,
+                                                            at as u32,
+                                                        ));
                                                     }
-                                                    None => {
-                                                        let mut push = |x| wt.push_diff(a_mut, x);
-                                                        let sw = sw.get_or_insert_with(|| own);
-                                                        let old = replace(
-                                                            &mut spec_arr(sw, arr_i)[cell_i],
-                                                            val,
-                                                        );
-                                                        let ne = spec_bytes(sw) != spec_bytes(w);
-                                                        if ne {
-                                                            diff_spec(sw, w, &mut push);
-                                                        }
-                                                        spec_arr(sw, arr_i)[cell_i] = old;
-                                                        if ne && own_at {
-                                                            rep = Some((
-                                                                k.var,
-                                                                *w,
-                                                                (wt.diff_len as usize - at) as u16,
-                                                                at as u32,
-                                                            ));
-                                                        }
-                                                        ne
-                                                    }
+                                                    ne
                                                 }
                                             }
-                                            None => spec_diff_swap(&own, None, w, |x| {
-                                                wt.push_diff(a_mut, x)
-                                            }),
-                                        };
-                                        (differs, (wt.diff_len as usize - at) as u16, at as u32)
-                                    };
-                                    if want_same {
-                                        same_flags.push(!differs);
-                                    }
-                                    if differs {
-                                        wt.push_ex(a_mut, (kid_i as u16, len, at));
-                                    }
-                                }
-                                kid_i += 1;
-                                c_pos += 1;
-                                if c_pos == perm_len {
-                                    c_pos = 0;
-                                    p_idx += 1;
-                                    while p_idx < parts.len() {
-                                        load_part(
-                                            &parts[p_idx],
-                                            &mut perm,
-                                            &mut perm_len,
-                                            &mut w_off,
-                                        );
-                                        if perm_len > 0 {
-                                            break;
                                         }
-                                        p_idx += 1;
-                                    }
+                                        None => spec_diff_swap(&own, None, w, |x| {
+                                            wt.push_diff(arena, x)
+                                        }),
+                                    };
+                                    (differs, (wt.diff_len as usize - at) as u16, at as u32)
+                                };
+                                if want_same {
+                                    same_flags.push(!differs);
                                 }
-                                k
-                            },
-                        },
-                    );
+                                if differs {
+                                    wt.push_ex(arena, (kid_i as u16, len, at));
+                                }
+                            }
+                            kids_out.push(arena, k);
+                            kid_i += 1;
+                        }
+                    }
+                    debug_assert_eq!(kids_out.len(), total);
                     kids_out
                 };
                 let wit_tbl = if wt.ex_len == 0 {
@@ -6451,90 +6459,67 @@ impl Lattice {
                 let all_same_wit = same != 0 || w.is_empty();
                 let mut wt = WitTable::empty();
                 let mut memo = [None::<(bool, u16, u32)>; 32];
-                let arena_ptr = &mut self.arena as *mut Arena;
+                let arena = &mut self.arena;
+                let mut kids_av = ArenaVec::with_capacity(arena, n_kids);
                 let v0 = self.n_fm + (sbb & (bit(open[0]) - 1)).count_ones() as usize;
-                let mut emitted_stop = false;
-                let mut oi = 0usize;
-                let mut ui = 0usize;
                 let mut kid_i = 0usize;
-                // SAFETY: `from_iter` allocates the `Kid` slice once before calling `next()`.
-                let kids_av = ArenaVec::from_iter(
-                    unsafe { &mut *arena_ptr },
-                    ExactGen {
-                        rem: n_kids,
-                        f: || {
-                            let (k, w_idx) = if !emitted_stop {
-                                emitted_stop = true;
-                                (
-                                    Kid {
-                                        var: v0 as u8,
-                                        choice: 0,
-                                        cell: open[0],
-                                        dead: false,
-                                        logp: 0.0,
-                                        v: 0.0,
-                                        node: NONE,
-                                    },
-                                    0usize,
-                                )
-                            } else {
-                                loop {
-                                    let c = open[oi];
-                                    let cell_units = if has(water, c) {
-                                        &flying_units[..n_flying]
-                                    } else {
-                                        &units[..n_units]
-                                    };
-                                    if ui < cell_units.len() {
-                                        let u = cell_units[ui];
-                                        ui += 1;
-                                        let v =
-                                            self.n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
-                                        let wi = o.iter().position(|&x| x == u).unwrap_or(0);
-                                        break (
-                                            Kid {
-                                                var: v as u8,
-                                                choice: u,
-                                                cell: c,
-                                                dead: false,
-                                                logp: 0.0,
-                                                v: 0.0,
-                                                node: NONE,
-                                            },
-                                            wi.min(w.len().saturating_sub(1)),
-                                        );
-                                    }
-                                    oi += 1;
-                                    ui = 0;
-                                }
-                            };
-                            if !all_same_wit {
-                                let a_mut = unsafe { &mut *arena_ptr };
-                                let (differs, len, at) = match memo[w_idx] {
-                                    Some(m) => m,
-                                    None => {
-                                        let at = wt.diff_len as usize;
-                                        let differs = spec_diff_swap(
-                                            &own,
-                                            None,
-                                            &w[w_idx],
-                                            |x| wt.push_diff(a_mut, x),
-                                        );
-                                        let m =
-                                            (differs, (wt.diff_len as usize - at) as u16, at as u32);
-                                        memo[w_idx] = Some(m);
-                                        m
-                                    }
-                                };
-                                if differs {
-                                    wt.push_ex(a_mut, (kid_i as u16, len, at));
-                                }
+                let mut push_kid = |k: Kid, w_idx: usize| {
+                    if !all_same_wit {
+                        let (differs, len, at) = match memo[w_idx] {
+                            Some(m) => m,
+                            None => {
+                                let at = wt.diff_len as usize;
+                                let differs = spec_diff_swap(&own, None, &w[w_idx], |x| {
+                                    wt.push_diff(arena, x)
+                                });
+                                let m = (differs, (wt.diff_len as usize - at) as u16, at as u32);
+                                memo[w_idx] = Some(m);
+                                m
                             }
-                            kid_i += 1;
-                            k
-                        },
+                        };
+                        if differs {
+                            wt.push_ex(arena, (kid_i as u16, len, at));
+                        }
+                    }
+                    kids_av.push(arena, k);
+                    kid_i += 1;
+                };
+                push_kid(
+                    Kid {
+                        var: v0 as u8,
+                        choice: 0,
+                        cell: open[0],
+                        dead: false,
+                        logp: 0.0,
+                        v: 0.0,
+                        node: NONE,
                     },
+                    0,
                 );
+                for &c in &open[..n_open] {
+                    let cell_units = if has(water, c) {
+                        &flying_units[..n_flying]
+                    } else {
+                        &units[..n_units]
+                    };
+                    let v = self.n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
+                    for &u in cell_units {
+                        let wi = o.iter().position(|&x| x == u).unwrap_or(0);
+                        push_kid(
+                            Kid {
+                                var: v as u8,
+                                choice: u,
+                                cell: c,
+                                dead: false,
+                                logp: 0.0,
+                                v: 0.0,
+                                node: NONE,
+                            },
+                            wi.min(w.len().saturating_sub(1)),
+                        );
+                    }
+                }
+                debug_assert_eq!(kids_av.len(), n_kids);
                 let wit_tbl = if wt.ex_len == 0 {
                     null_mut()
                 } else {
@@ -6611,70 +6596,55 @@ impl Lattice {
                 let all_same_wit = same != 0 || w.is_empty();
                 let mut wt = WitTable::empty();
                 let mut memo = [None::<(bool, u16, u32)>; 32];
-                let arena_ptr = &mut self.arena as *mut Arena;
-                let mut oi = 0usize;
-                let mut ui = 0usize;
-                let mut kid_i = 0usize;
-                // SAFETY: `from_iter` allocates the `Kid` slice once before calling `next()`.
-                let kids_av = if n_kids == 0 {
-                    ArenaVec::new()
-                } else {
-                    ArenaVec::from_iter(
-                        unsafe { &mut *arena_ptr },
-                        ExactGen {
-                            rem: n_kids,
-                            f: || loop {
-                                let c = open[oi];
-                                let is_w = has(water, c);
-                                let cnt = if is_w { n_flying } else { o.len() };
-                                if ui < cnt {
-                                    let idx = if is_w { flying_idx[ui] as usize } else { ui };
-                                    ui += 1;
-                                    let v =
-                                        self.n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
-                                    let k = Kid {
-                                        var: v as u8,
-                                        choice: o[idx],
-                                        cell: c,
-                                        dead: false,
-                                        logp: 0.0,
-                                        v: 0.0,
-                                        node: NONE,
-                                    };
-                                    if !all_same_wit {
-                                        let a_mut = unsafe { &mut *arena_ptr };
-                                        let (differs, len, at) = match memo[idx] {
-                                            Some(m) => m,
-                                            None => {
-                                                let at = wt.diff_len as usize;
-                                                let differs = spec_diff_swap(
-                                                    &own,
-                                                    None,
-                                                    &w[idx],
-                                                    |x| wt.push_diff(a_mut, x),
-                                                );
-                                                let m = (
-                                                    differs,
-                                                    (wt.diff_len as usize - at) as u16,
-                                                    at as u32,
-                                                );
-                                                memo[idx] = Some(m);
-                                                m
-                                            }
-                                        };
-                                        if differs {
-                                            wt.push_ex(a_mut, (kid_i as u16, len, at));
-                                        }
+                let arena = &mut self.arena;
+                let mut kids_av = ArenaVec::with_capacity(arena, n_kids);
+                if n_kids > 0 {
+                    let mut kid_i = 0usize;
+                    for &c in &open[..n_open] {
+                        let is_w = has(water, c);
+                        let cnt = if is_w { n_flying } else { o.len() };
+                        if cnt == 0 {
+                            continue;
+                        }
+                        let v = self.n_fm + (sbb & (bit(c) - 1)).count_ones() as usize;
+                        for ui in 0..cnt {
+                            let idx = if is_w { flying_idx[ui] as usize } else { ui };
+                            let k = Kid {
+                                var: v as u8,
+                                choice: o[idx],
+                                cell: c,
+                                dead: false,
+                                logp: 0.0,
+                                v: 0.0,
+                                node: NONE,
+                            };
+                            if !all_same_wit {
+                                let (differs, len, at) = match memo[idx] {
+                                    Some(m) => m,
+                                    None => {
+                                        let at = wt.diff_len as usize;
+                                        let differs = spec_diff_swap(&own, None, &w[idx], |x| {
+                                            wt.push_diff(arena, x)
+                                        });
+                                        let m = (
+                                            differs,
+                                            (wt.diff_len as usize - at) as u16,
+                                            at as u32,
+                                        );
+                                        memo[idx] = Some(m);
+                                        m
                                     }
-                                    kid_i += 1;
-                                    break k;
+                                };
+                                if differs {
+                                    wt.push_ex(arena, (kid_i as u16, len, at));
                                 }
-                                oi += 1;
-                                ui = 0;
-                            },
-                        },
-                    )
-                };
+                            }
+                            kids_av.push(arena, k);
+                            kid_i += 1;
+                        }
+                    }
+                }
+                debug_assert_eq!(kids_av.len(), n_kids);
                 let wit_tbl = if wt.ex_len == 0 {
                     null_mut()
                 } else {
@@ -8041,7 +8011,7 @@ impl Lattice {
         let nkey = self.nodes[n as usize].key;
         self.ensure_root_mask(&nkey);
         let tpos = self.touched.len() as u32;
-        debug_assert!(n <= TNODE_MASK);
+        assert!(n <= TNODE_MASK);
         let node = &mut self.nodes[n as usize];
         node.set_ever(true);
         node.tpos = tpos;
@@ -11685,11 +11655,30 @@ impl Lattice {
                     *self.sink_lp_sum.entry(n).or_insert(0.0) += cur.lp;
                     if fresh && self.q_mode == 2 {
                         let a = self.q_alpha;
-                        for &(p, k) in &cur.path {
-                            self.q_ewma
-                                .entry(u64::from(p) << 16 | u64::from(k))
-                                .and_modify(|e| *e += a * (v - *e))
-                                .or_insert(v);
+                        let path_len = cur.path.len();
+                        for (i, &(p, k)) in cur.path.iter().enumerate() {
+                            let next_node = if i + 1 < path_len {
+                                cur.path[i + 1].0
+                            } else {
+                                cur.at
+                            };
+                            let pkids = &self.nodes[p as usize].kids;
+                            let resolved_k = pkids
+                                .get(k as usize)
+                                .filter(|kid| kid.node == next_node)
+                                .map(|_| k)
+                                .or_else(|| {
+                                    pkids
+                                        .iter()
+                                        .position(|kid| kid.node == next_node)
+                                        .map(|idx| idx as u16)
+                                });
+                            if let Some(rk) = resolved_k {
+                                self.q_ewma
+                                    .entry(u64::from(p) << 16 | u64::from(rk))
+                                    .and_modify(|e| *e += a * (v - *e))
+                                    .or_insert(v);
+                            }
                         }
                     }
                     self.stats.descents += 1;
@@ -16232,30 +16221,6 @@ fn cand_diag_on() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| env_var("LATTICE_CAND_DIAG").is_ok_and(|v| v != "0"))
 }
-
-/// Exact-size generator adapter so `ArenaVec::from_iter` writes directly into `Arena` in one pass.
-struct ExactGen<F> {
-    rem: usize,
-    f: F,
-}
-
-impl<T, F: FnMut() -> T> Iterator for ExactGen<F> {
-    type Item = T;
-    #[inline]
-    fn next(&mut self) -> Option<T> {
-        if self.rem == 0 {
-            return None;
-        }
-        self.rem -= 1;
-        Some((self.f)())
-    }
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.rem, Some(self.rem))
-    }
-}
-
-impl<T, F: FnMut() -> T> ExactSizeIterator for ExactGen<F> {}
 
 /// Small per-node dynamic context produced by [`Lattice::prep_begin_core`] (avoids copying the
 /// 400-byte lattice constants `var_of`/`wit0` on synchronous inline prepares).
@@ -22381,6 +22346,135 @@ pub(crate) mod tests {
                 assert_eq!(ka.0.to_bits(), kb.0.to_bits());
                 assert_eq!(ka.1.to_bits(), kb.1.to_bits());
             }
+        }
+    }
+
+    impl Lattice {
+        /// Build a real lattice where an unprepared inner node `pn` acquires two partial kids via
+        /// `quick_step_single`, a parked cursor waits on sink `s` at `(pn, old_k = 1)`, and full
+        /// `prepare(pn)` + `merge_partial_kids` shrinks (`shrink_to_one = true`) or reorders
+        /// (`shrink_to_one = false`) `pn.kids` so `s` moves to `new_k = 0`.
+        pub(crate) fn test_setup_stale_partial_cursor(
+            shrink_to_one: bool,
+        ) -> (Self, u32, u32, u16, u16, Cursor) {
+            let mut s = MinionsState::with_bid(0);
+            s.cells.fill(0);
+            s.pstate.fill(0);
+            s.graveyards = 0;
+            s.water = 0;
+            s.turn = 2;
+            s.side = 0;
+            s.phase = PHASE_ATTACK;
+            s.money = [0, 0];
+            s.reinforcements = [[0; NUM_BUYABLE]; 2];
+            let c_n0 = 16u8; // interior cell with multiple neighbors on both 7x7 and 10x10
+            let c_n1 = (NUM_CELLS - 1) as u8; // opposite corner far away
+            s.cells[c_n0 as usize] = 1 + Unit::NECROMANCER.0;
+            s.cells[c_n1 as usize] = 1 + Unit::NECROMANCER.0 + NUM_UNITS as u8;
+
+            let start = StepState::begin(&s, 19);
+            let mut l = Lattice::new(start).expect("lattice");
+            l.allow_exile = false;
+
+            // `necro_kill` already resolved the sole enemy Necromancer fate, so root `0`
+            // starts directly at unprepared `Stage::Moves` (`n_f == 0`, `var == 0`).
+            let pn = 0u32;
+            assert!(!l.nodes[pn as usize].prepared);
+            assert_eq!(l.nodes[pn as usize].stage, Stage::Moves);
+            assert_eq!(l.n_f, 0);
+
+            let var = 0u8;
+            let ch_stay = 0u8;
+            let nb = (0..NUM_CELLS as u8)
+                .find(|&h| h != c_n0 && h != c_n1 && dist(c_n0, h) == 1)
+                .expect("neighbor of c_n0");
+            let ch_move = offset_index(c_n0, nb).expect("move offset");
+            assert!(ch_move > ch_stay);
+
+            // Partial kid 0: move (higher choice); partial kid 1: stay (choice 0 -> sorts first!).
+            let k_move = match l
+                .quick_step_single(pn, var, ch_move, -0.5)
+                .expect("partial move")
+            {
+                QuickStep::Kid(k) => k,
+                _ => panic!("expected move QuickStep::Kid"),
+            };
+            assert_eq!(k_move, 0);
+            let k_stay = match l
+                .quick_step_single(pn, var, ch_stay, -0.2)
+                .expect("partial stay")
+            {
+                QuickStep::Kid(k) => k,
+                _ => panic!("expected stay QuickStep::Kid"),
+            };
+            assert_eq!(k_stay, 1);
+
+            let sink = l.child(pn, k_stay).expect("sink child");
+            assert_eq!(l.nodes[sink as usize].kind, Kind::Sink);
+
+            // Park cursor at busy sink `sink` holding `(pn, old_k = 1)`.
+            let mut cur = Cursor::at(0, 0.0);
+            cur.push_step(pn, k_stay as u16, -0.2);
+            cur.at = sink;
+            l.nodes[sink as usize].busy = true;
+            assert!(matches!(
+                l.advance(&mut cur, 1.0).expect("wait on busy sink"),
+                Need::Wait
+            ));
+
+            // Refute partial kid 0 (and all other non-stay choices when shrinking to 1) via nogoods,
+            // then run full `prepare(pn)` -> `merge_partial_kids`.
+            let pn_key = l.nodes[pn as usize].key;
+            l.nodes[pn as usize].kids[0].dead = true;
+            l.nogood_push(pn_key.with(var as usize, ch_move));
+            if shrink_to_one {
+                for ch in 1..N_MOVE_CHOICES as u8 {
+                    if ch != ch_move {
+                        l.nogood_push(pn_key.with(var as usize, ch));
+                    }
+                }
+            }
+            assert!(l.prepare(pn).expect("full prepare pn"));
+
+            let new_k = l.nodes[pn as usize]
+                .kids
+                .iter()
+                .position(|k| k.node == sink)
+                .expect("sink kid after merge_partial_kids") as u16;
+            assert_eq!(new_k, 0);
+            if shrink_to_one {
+                assert_eq!(l.nodes[pn as usize].kids.len(), 1);
+            } else {
+                assert!(l.nodes[pn as usize].kids.len() >= 2);
+                assert_ne!(l.nodes[pn as usize].kids[k_stay].node, sink);
+            }
+            (l, pn, sink, k_stay as u16, new_k, cur)
+        }
+    }
+
+    #[test]
+    fn stale_cursor_path_after_merge_partial_kids_resolves_q_ewma() {
+        for shrink_to_one in [true, false] {
+            let (mut l, pn, sink, old_k, new_k, mut cur) =
+                Lattice::test_setup_stale_partial_cursor(shrink_to_one);
+            l.q_mode = 2;
+            l.q_alpha = 0.5;
+            l.feed_value(sink, &ValueOut { v: 0.72, trunk: None });
+            let need = l.advance(&mut cur, 1.0).expect("resume parked cursor");
+            assert!(
+                matches!(need, Need::Done { sink: s, fresh: true, .. } if s == sink),
+                "expected Need::Done for sink {sink} (shrink_to_one={shrink_to_one})"
+            );
+            let new_key = u64::from(pn) << 16 | u64::from(new_k);
+            let old_key = u64::from(pn) << 16 | u64::from(old_k);
+            assert!(
+                l.q_ewma.contains_key(&new_key),
+                "q_ewma must update resolved kid index {new_k} (shrink_to_one={shrink_to_one})"
+            );
+            assert!(
+                !l.q_ewma.contains_key(&old_key),
+                "q_ewma must NOT update stale kid index {old_k} (shrink_to_one={shrink_to_one})"
+            );
         }
     }
 }

@@ -1057,6 +1057,7 @@ impl StepState {
     /// What option `v` of the current step decides, in the real board's cell
     /// names, for analysis views.
     pub fn step_label(&self, v: u8) -> String {
+        debug_assert!(!self.is_lazy_turn(), "step_label called on lazy StepState");
         let cell = |c: u8| {
             let r = if self.flipped {
                 crate::map::rot(c as usize) as u8
@@ -1156,6 +1157,7 @@ impl StepState {
 
     /// Legal options for the current step (empty at a dead end or `Terminal`).
     pub fn children(&self) -> Vec<u8> {
+        debug_assert!(!self.is_lazy_turn(), "children called on lazy StepState");
         match &self.opts {
             Some(o) => o.0.clone(),
             None => self.compute_options().0,
@@ -1210,6 +1212,10 @@ impl StepState {
         cell_independent_spawns: bool,
         node_ctx: Option<&mut NodeOptCtx>,
     ) -> (OptList, Vec<TurnSpec>) {
+        debug_assert!(
+            !self.is_lazy_turn(),
+            "compute_options_sparse_at called on lazy StepState"
+        );
         if let Some(m) = same.as_deref_mut() {
             m.same = 0;
             m.ed = 0;
@@ -1274,6 +1280,7 @@ impl StepState {
 
     /// The current stage's undecided variables (cells).
     pub(crate) fn undecided(&self) -> &[u8] {
+        debug_assert!(!self.is_lazy_turn(), "undecided called on lazy StepState");
         match self.stage {
             Stage::Fates => &self.enemies[self.idx..],
             Stage::Moves => &self.friends[self.idx..],
@@ -1285,6 +1292,7 @@ impl StepState {
     /// This state with undecided variable `h` moved to the current slot, so
     /// that [`Self::lattice_options`] and [`Self::lattice_child`] decide it.
     pub(crate) fn with_next(&self, h: u8) -> StepState {
+        debug_assert!(!self.is_lazy_turn(), "with_next called on lazy StepState");
         let mut s = self.bare_clone();
         let i = s.idx;
         let list = match s.stage {
@@ -3830,6 +3838,7 @@ impl StepState {
     /// decided move nor held by a decided stayer or a staying enemy; spawns
     /// as [`Self::spawn_options`].
     pub fn raw_options(&self) -> Vec<u8> {
+        debug_assert!(!self.is_lazy_turn(), "raw_options called on lazy StepState");
         match self.stage {
             Stage::Fates => {
                 let e = self.enemies[self.idx];

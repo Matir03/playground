@@ -3726,13 +3726,14 @@ impl Worker<'_> {
                             self.c.open_rejects.fetch_add(1, Relaxed);
                             return Ok(Next::Replace(self.fresh()?));
                         }
-                        let s = if *left == 0 {
+                        let mut s = if *left == 0 {
                             let s = self.relabel(s);
                             self.jitter_money(s)
                         } else {
                             s
                         };
                         if *left == 0 {
+                            s.ensure_turn_lists();
                             if let Some(out) = self.collect.as_mut() {
                                 out.push(s);
                                 return Ok(Next::Replace(Vec::new()));

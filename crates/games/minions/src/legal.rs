@@ -98,7 +98,7 @@ struct ESlot {
 impl ESlot {
     #[inline]
     fn new(h: u8, f: u8, di: u8, kd: u32, un: bool, is_free: bool, is_orig: bool) -> Self {
-        debug_assert!(kd <= 31);
+        assert!(kd <= 31, "kill_dmg {kd} exceeds 5-bit ESlot capacity");
         let flags_kd = (kd as u8 & 0x1F)
             | if un { 0x20 } else { 0 }
             | if is_free { 0x40 } else { 0 }

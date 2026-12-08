@@ -982,10 +982,15 @@ pub fn decl_features_ver(
     sc: &mut [f32; N_SCALARS],
 ) {
     let all = |v: &[u8]| v.iter().fold(0, |b, &c| b | bit(c));
+    let (fated, movers) = if start.is_lazy_turn() {
+        (start.base.side_bb(1), start.base.side_bb(0))
+    } else {
+        (all(&start.enemies), all(&start.friends))
+    };
     let d = Decided {
         spec,
-        fated: all(&start.enemies),
-        movers: all(&start.friends),
+        fated,
+        movers,
         spawns: byte_mask(&spec.spawns, 1, u8::MAX),
     };
     if v2 {
@@ -1000,6 +1005,7 @@ pub fn decl_features_ver(
 /// so an expansion request on it (no kids) reads the declaration's energy.
 pub fn decl_state(start: &StepState, spec: &TurnSpec) -> StepState {
     let mut s = start.clone();
+    s.ensure_turn_lists();
     s.spec = *spec;
     s.spawn_cells = cells(byte_mask(&spec.spawns, 1, u8::MAX)).collect();
     s.stage = Stage::Terminal;
@@ -1861,10 +1867,15 @@ pub fn arb_node_inputs(s: &StepState) -> ArbNodeInputs {
 /// Build mover-relative [`ArbNodeInputs`] for a complete declaration `spec` from `start` (`MLAE` child).
 pub fn arb_decl_inputs(start: &StepState, spec: &TurnSpec) -> ArbNodeInputs {
     let all = |v: &[u8]| v.iter().fold(0, |b, &c| b | bit(c));
+    let (fated, movers) = if start.is_lazy_turn() {
+        (start.base.side_bb(1), start.base.side_bb(0))
+    } else {
+        (all(&start.enemies), all(&start.friends))
+    };
     let d = Decided {
         spec,
-        fated: all(&start.enemies),
-        movers: all(&start.friends),
+        fated,
+        movers,
         spawns: byte_mask(&spec.spawns, 1, u8::MAX),
     };
     let mut nfinal = [0u8; NUM_CELLS];

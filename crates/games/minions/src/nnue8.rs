@@ -23,6 +23,8 @@
 
 use std::arch::x86_64::*;
 
+use crate::steps::{Stage, StepState};
+
 pub const STACKS: usize = 4;
 const FC0_OUT: usize = 16;
 const FC1_IN: usize = 32;
@@ -1088,8 +1090,8 @@ impl SlotHead {
     }
 
     /// The (stage, cell) [`Self::outputs`] wants for a step state's current variable (the RW_EXP_DUMP convention).
-    pub fn var_of(s: &crate::steps::StepState) -> (usize, usize) {
-        use crate::steps::Stage;
+    pub fn var_of(s: &StepState) -> (usize, usize) {
+        debug_assert!(!s.is_lazy_turn(), "var_of called on lazy StepState");
         let (st, c) = match s.stage {
             Stage::Fates => (0, s.enemies.get(s.idx)),
             Stage::Moves => (1, s.friends.get(s.idx)),

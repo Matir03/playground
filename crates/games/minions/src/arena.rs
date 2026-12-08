@@ -43,7 +43,7 @@ impl CellList {
     }
     #[inline]
     pub fn truncate(&mut self, n: usize) {
-        self.len = self.len.min(n as u8);
+        self.len = n.min(self.len as usize) as u8;
     }
     pub fn remove(&mut self, i: usize) -> u8 {
         let n = self.len as usize;
