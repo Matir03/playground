@@ -10,25 +10,31 @@
 
 use crate::map::NUM_CELLS;
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::hash::{Hash, Hasher};
 use std::mem::{align_of, size_of, MaybeUninit};
+use std::ops::{Deref, DerefMut};
+use std::ptr::{addr_of_mut, copy, copy_nonoverlapping, NonNull};
+use std::slice::{from_raw_parts, from_raw_parts_mut, Iter as SliceIter};
 
-/// A list of at most [`NUM_CELLS`] cells, inline.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// A list of at most [`NUM_CELLS`] cells, inline. Only the live prefix `0..len`
+/// is initialized, copied, compared, and hashed.
 pub struct CellList {
     len: u8,
-    c: [u8; NUM_CELLS],
+    c: [MaybeUninit<u8>; NUM_CELLS],
 }
 
 impl CellList {
     pub const fn new() -> Self {
         CellList {
             len: 0,
-            c: [0; NUM_CELLS],
+            c: [MaybeUninit::uninit(); NUM_CELLS],
         }
     }
     #[inline]
     pub fn push(&mut self, x: u8) {
-        self.c[self.len as usize] = x;
+        self.c[self.len as usize].write(x);
         self.len += 1;
     }
     #[inline]
@@ -42,7 +48,8 @@ impl CellList {
     pub fn remove(&mut self, i: usize) -> u8 {
         let n = self.len as usize;
         assert!(i < n);
-        let x = self.c[i];
+        // SAFETY: `0..n` are initialized.
+        let x = unsafe { self.c[i].assume_init() };
         self.c.copy_within(i + 1..n, i);
         self.len -= 1;
         x
@@ -51,14 +58,93 @@ impl CellList {
         let n = self.len as usize;
         assert!(i <= n);
         self.c.copy_within(i..n, i + 1);
-        self.c[i] = x;
+        self.c[i].write(x);
         self.len += 1;
     }
     pub fn from_slice(s: &[u8]) -> Self {
+        assert!(s.len() <= NUM_CELLS);
         let mut l = CellList::new();
-        l.c[..s.len()].copy_from_slice(s);
+        if !s.is_empty() {
+            // SAFETY: `s` has `s.len()` initialized bytes and does not overlap `l.c`.
+            unsafe {
+                copy_nonoverlapping(s.as_ptr(), l.c.as_mut_ptr().cast::<u8>(), s.len());
+            }
+        }
         l.len = s.len() as u8;
         l
+    }
+
+    /// Copy only the live prefix `0..len` into an uninitialized `CellList`.
+    ///
+    /// # Safety
+    /// `dst` must be valid for writes and must not overlap `self`.
+    #[inline]
+    pub unsafe fn copy_to_uninit(&self, dst: *mut CellList) {
+        let n = self.len as usize;
+        // SAFETY: caller guarantees `dst` is valid for writes and non-overlapping;
+        // `self.c[..n]` are initialized.
+        unsafe {
+            addr_of_mut!((*dst).len).write(self.len);
+            if n > 0 {
+                copy_nonoverlapping(
+                    self.c.as_ptr().cast::<u8>(),
+                    addr_of_mut!((*dst).c).cast::<u8>(),
+                    n,
+                );
+            }
+        }
+    }
+}
+
+impl Clone for CellList {
+    #[inline]
+    fn clone(&self) -> Self {
+        let mut out = CellList::new();
+        let n = self.len as usize;
+        out.len = self.len;
+        if n > 0 {
+            // SAFETY: `self.c[..n]` are initialized and disjoint from `out.c`.
+            unsafe {
+                copy_nonoverlapping(
+                    self.c.as_ptr().cast::<u8>(),
+                    out.c.as_mut_ptr().cast::<u8>(),
+                    n,
+                );
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn clone_from(&mut self, source: &Self) {
+        let n = source.len as usize;
+        self.len = source.len;
+        if n > 0 {
+            // SAFETY: `source.c[..n]` are initialized and disjoint from `self.c`.
+            unsafe {
+                copy_nonoverlapping(
+                    source.c.as_ptr().cast::<u8>(),
+                    self.c.as_mut_ptr().cast::<u8>(),
+                    n,
+                );
+            }
+        }
+    }
+}
+
+impl PartialEq for CellList {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self[..] == other[..]
+    }
+}
+
+impl Eq for CellList {}
+
+impl Hash for CellList {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self[..].hash(state);
     }
 }
 
@@ -68,23 +154,25 @@ impl Default for CellList {
     }
 }
 
-impl std::ops::Deref for CellList {
+impl Deref for CellList {
     type Target = [u8];
     #[inline]
     fn deref(&self) -> &[u8] {
-        &self.c[..self.len as usize]
+        // SAFETY: `0..self.len` are initialized.
+        unsafe { from_raw_parts(self.c.as_ptr().cast::<u8>(), self.len as usize) }
     }
 }
 
-impl std::ops::DerefMut for CellList {
+impl DerefMut for CellList {
     #[inline]
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.c[..self.len as usize]
+        // SAFETY: `0..self.len` are initialized.
+        unsafe { from_raw_parts_mut(self.c.as_mut_ptr().cast::<u8>(), self.len as usize) }
     }
 }
 
-impl std::fmt::Debug for CellList {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Debug for CellList {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_list().entries(self.iter()).finish()
     }
 }
@@ -107,7 +195,7 @@ impl From<Vec<u8>> for CellList {
 
 impl<'a> IntoIterator for &'a CellList {
     type Item = &'a u8;
-    type IntoIter = std::slice::Iter<'a, u8>;
+    type IntoIter = SliceIter<'a, u8>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
@@ -118,6 +206,7 @@ impl<'a> IntoIterator for &'a CellList {
 /// the node it changes (disjoint fields).
 pub struct Arena {
     chunks: Vec<Box<[MaybeUninit<u64>]>>,
+    chunk_idx: usize,
     ptr: usize,
     end: usize,
     spare_ptr: usize,
@@ -132,6 +221,7 @@ impl Arena {
     pub const fn new() -> Self {
         Arena {
             chunks: Vec::new(),
+            chunk_idx: 0,
             ptr: 0,
             end: 0,
             spare_ptr: 0,
@@ -166,10 +256,33 @@ impl Arena {
             self.spare_ptr = self.ptr;
             self.spare_end = self.end;
         }
-        let target = self.chunks.last().map_or(FIRST_CHUNK, |c| {
-            let last = c.len() * 8;
-            last.saturating_add(last >> 1)
-        });
+        if !self.chunks.is_empty() {
+            let start = self.chunk_idx + 1;
+            if let Some(rel) = self.chunks[start..]
+                .iter()
+                .position(|c| c.len() * 8 >= bytes)
+            {
+                let i = start + rel;
+                if i != start {
+                    self.chunks.swap(start, i);
+                }
+                self.chunk_idx = start;
+                let c = &mut self.chunks[start];
+                let base = c.as_mut_ptr() as usize;
+                self.ptr = base + bytes;
+                self.end = base + c.len() * 8;
+                self.used += bytes;
+                return base as *mut u8;
+            }
+        }
+        let target = self
+            .chunks
+            .get(self.chunk_idx)
+            .or_else(|| self.chunks.last())
+            .map_or(FIRST_CHUNK, |c| {
+                let last = c.len() * 8;
+                last.saturating_add(last >> 1)
+            });
         let chunk_bytes = target.min(MAX_CHUNK).max(bytes + 8);
         let words = chunk_bytes.div_ceil(8);
         let mut c: Box<[MaybeUninit<u64>]> = Box::new_uninit_slice(words);
@@ -177,7 +290,17 @@ impl Arena {
         self.ptr = base + bytes;
         self.end = base + words * 8;
         self.used += bytes;
+        let next = if self.chunks.is_empty() {
+            0
+        } else {
+            self.chunk_idx + 1
+        };
         self.chunks.push(c);
+        let last = self.chunks.len() - 1;
+        if next < last {
+            self.chunks.swap(next, last);
+        }
+        self.chunk_idx = next;
         base as *mut u8
     }
 
@@ -218,9 +341,21 @@ unsafe impl<T: Copy + Sync> Sync for ArenaVec<T> {}
 impl<T: Copy> ArenaVec<T> {
     pub const fn new() -> Self {
         ArenaVec {
-            ptr: std::ptr::NonNull::dangling().as_ptr(),
+            ptr: NonNull::dangling().as_ptr(),
             len: 0,
             cap: 0,
+        }
+    }
+
+    pub fn with_capacity(a: &mut Arena, cap: usize) -> Self {
+        if cap == 0 {
+            return ArenaVec::new();
+        }
+        let p = a.alloc::<T>(cap);
+        ArenaVec {
+            ptr: p,
+            len: 0,
+            cap: cap as u32,
         }
     }
 
@@ -230,7 +365,7 @@ impl<T: Copy> ArenaVec<T> {
         }
         let p = a.alloc::<T>(s.len());
         // SAFETY: fresh room for s.len() values, not overlapping s.
-        unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), p, s.len()) };
+        unsafe { copy_nonoverlapping(s.as_ptr(), p, s.len()) };
         ArenaVec {
             ptr: p,
             len: s.len() as u32,
@@ -318,10 +453,32 @@ impl<T: Copy> ArenaVec<T> {
         // SAFETY: shifting [i, len) up by one stays within cap.
         unsafe {
             let p = self.ptr.add(i);
-            std::ptr::copy(p, p.add(1), self.len as usize - i);
+            copy(p, p.add(1), self.len as usize - i);
             p.write(x);
         }
         self.len += 1;
+    }
+
+    #[inline]
+    pub fn remove(&mut self, idx: usize) -> T {
+        let n = self.len as usize;
+        assert!(idx < n);
+        // SAFETY: `idx < len`, so `ptr.add(idx)` is initialized and `[idx + 1, len)` is valid.
+        unsafe {
+            let p = self.ptr.add(idx);
+            let x = p.read();
+            let tail = n - idx - 1;
+            if tail > 0 {
+                copy(p.add(1), p, tail);
+            }
+            self.len -= 1;
+            x
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
     }
 
     pub fn extend_from_slice(&mut self, a: &mut Arena, s: &[T]) {
@@ -418,13 +575,53 @@ impl Arena {
     /// Forget every allocation, keeping only the largest chunk for reuse.
     pub fn reset(&mut self) {
         if self.chunks.len() > 1 {
-            let big = self.chunks.pop().unwrap();
+            let best = self
+                .chunks
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, c)| c.len())
+                .map_or(0, |(i, _)| i);
+            let big = self.chunks.swap_remove(best);
             self.chunks.clear();
             self.chunks.push(big);
         }
-        if let Some(c) = self.chunks.last_mut() {
+        self.chunk_idx = 0;
+        if let Some(c) = self.chunks.first_mut() {
             self.ptr = c.as_mut_ptr() as usize;
             self.end = self.ptr + c.len() * 8;
+        } else {
+            self.ptr = 0;
+            self.end = 0;
+        }
+        self.spare_ptr = 0;
+        self.spare_end = 0;
+        self.used = 0;
+    }
+
+    /// Forget every allocation, retaining warm chunks totaling at most `max_bytes` for reuse.
+    pub fn keep(&mut self, max_bytes: usize) {
+        if max_bytes == 0 {
+            self.chunks.clear();
+        } else if self.reserved() > max_bytes {
+            self.chunks.sort_unstable_by(|a, b| b.len().cmp(&a.len()));
+            let mut total = 0usize;
+            self.chunks.retain(|c| {
+                let b = c.len() * 8;
+                if total + b <= max_bytes {
+                    total += b;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        self.chunk_idx = 0;
+        if let Some(c) = self.chunks.first_mut() {
+            self.ptr = c.as_mut_ptr() as usize;
+            self.end = self.ptr + c.len() * 8;
+        } else {
+            self.ptr = 0;
+            self.end = 0;
         }
         self.spare_ptr = 0;
         self.spare_end = 0;
@@ -521,6 +718,73 @@ mod tests {
         assert!(fill.iter().all(|&b| b == 0x5A));
         assert!(after.iter().all(|&b| b == 0xA5));
     }
+
+    #[test]
+    fn arena_keep_reuses_warm_chunks_and_caps_bytes() {
+        let mut a = Arena::new();
+        let mut slices = Vec::new();
+        for i in 0..80u32 {
+            slices.push(ArenaVec::from_slice(&mut a, &[i; 64]));
+        }
+        let before = a.reserved();
+        assert!(before > 16_000);
+        // Keep up to 8 KiB of warm chunks.
+        a.keep(8192);
+        let kept = a.reserved();
+        assert!(kept <= 8192);
+        assert!(kept > 0);
+        assert_eq!(a.used(), 0);
+        assert_eq!(a.spare_ptr, 0);
+        assert_eq!(a.spare_end, 0);
+
+        // Allocate across multiple kept warm chunks without growing `reserved()`.
+        let mut s_new = Vec::new();
+        let mut allocated = 0usize;
+        while allocated + 256 <= kept / 2 {
+            s_new.push(ArenaVec::from_slice(&mut a, &[allocated as u8; 256]));
+            allocated += 256;
+        }
+        assert_eq!(a.reserved(), kept);
+        for (idx, v) in s_new.iter().enumerate() {
+            let want = (idx * 256) as u8;
+            assert!(v.iter().all(|&x| x == want));
+        }
+
+        // `keep(0)` drops all chunks cleanly.
+        a.keep(0);
+        assert_eq!(a.reserved(), 0);
+        let fresh = ArenaVec::from_slice(&mut a, &[7u32, 8, 9]);
+        assert_eq!(&fresh[..], &[7, 8, 9]);
+    }
+
+    #[test]
+    fn arena_vec_remove_and_cell_list_live_prefix() {
+        let mut a = Arena::new();
+        let mut v = ArenaVec::with_capacity(&mut a, 4);
+        for x in [10u32, 20, 30, 40] {
+            v.push(&mut a, x);
+        }
+        assert_eq!(v.remove(1), 20);
+        assert_eq!(&v[..], &[10, 30, 40]);
+        assert_eq!(v.remove(2), 40);
+        assert_eq!(&v[..], &[10, 30]);
+        assert_eq!(v.remove(0), 10);
+        assert_eq!(&v[..], &[30]);
+        assert_eq!(v.remove(0), 30);
+        assert!(v.is_empty());
+
+        let mut c1 = CellList::from_slice(&[1, 2, 3, 4, 5]);
+        c1.truncate(2);
+        let c2 = CellList::from_slice(&[1, 2]);
+        assert_eq!(c1, c2);
+        let mut uninit = MaybeUninit::<CellList>::uninit();
+        // SAFETY: `uninit` is valid for writes and disjoint from `c1`.
+        unsafe { c1.copy_to_uninit(uninit.as_mut_ptr()) };
+        // SAFETY: `copy_to_uninit` initialized `len` and `c[..len]`.
+        let c3 = unsafe { uninit.assume_init() };
+        assert_eq!(c3, c2);
+        assert_eq!(c1.clone(), c2);
+    }
 }
 
 /// A fixed-capacity stack held inline (for small explicit DFS stacks that would otherwise allocate per call).
@@ -560,17 +824,15 @@ impl<T: Copy + Default, const N: usize> Default for InlineStack<T, N> {
 }
 
 /// Takes a reusable hash set from `cell` (empty), for a search that gives it back with [`give_back`].
-pub fn take_set<K, S: Default>(
-    cell: &Cell<std::collections::HashSet<K, S>>,
-) -> std::collections::HashSet<K, S> {
+pub fn take_set<K, S: Default>(cell: &Cell<HashSet<K, S>>) -> HashSet<K, S> {
     cell.take()
 }
 
 /// Returns a set to its thread-local slot, emptied; a set that grew past `max_cap` is dropped instead (clearing
 /// costs its capacity on every later use).
 pub fn give_back<K, S: Default>(
-    cell: &Cell<std::collections::HashSet<K, S>>,
-    mut set: std::collections::HashSet<K, S>,
+    cell: &Cell<HashSet<K, S>>,
+    mut set: HashSet<K, S>,
     max_cap: usize,
 ) {
     if set.capacity() <= max_cap {

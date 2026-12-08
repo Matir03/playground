@@ -22,12 +22,12 @@
 //! the end; any cap reached makes the answer [`Plan::Unknown`] and the caller
 //! falls back to the atomic search.
 
-use std::env;
+use std::env::var as env_var;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use super::*;
-use crate::assign::{hall_violation, Attacker};
+use crate::assign::{hall_violated, Attacker};
 use crate::map::cell_name;
 use crate::turn::{move_dest_opt, offset_index, MOVE_EXILE};
 
@@ -76,10 +76,10 @@ struct PlanCaps {
 }
 
 fn parse_env_u32(primary: &str, alias: &str, default: u32) -> u32 {
-    env::var(primary)
+    env_var(primary)
         .ok()
         .and_then(|v| v.parse().ok())
-        .or_else(|| env::var(alias).ok().and_then(|v| v.parse().ok()))
+        .or_else(|| env_var(alias).ok().and_then(|v| v.parse().ok()))
         .unwrap_or(default)
 }
 
@@ -216,7 +216,16 @@ pub(super) fn plan_realize_scaled_exile(
             base_spec.targets[e as usize] = TARGET_STAY;
         }
     }
-    if let Some(w) = kill_sets(base, &base_spec, &decided_list, &unfated, &friends, &mut b) {
+    if let Some(w) = kill_sets(
+        base,
+        &base_spec,
+        &decided_list,
+        decided,
+        &unfated,
+        &friends,
+        &enemies,
+        &mut b,
+    ) {
         return Plan::Found(w);
     }
     // Branch B: kill the enemy necromancer (the game ends; other declared
@@ -248,7 +257,16 @@ pub(super) fn plan_realize_scaled_exile(
                     only.targets[e as usize] = TARGET_STAY;
                 }
             }
-            if let Some(mut w) = kill_sets(base, &only, &decided_list, &others, &friends, &mut b) {
+            if let Some(mut w) = kill_sets(
+                base,
+                &only,
+                &decided_list,
+                decided,
+                &others,
+                &friends,
+                &enemies,
+                &mut b,
+            ) {
                 // Keep the declared fates in the witness: the game ends
                 // before they matter.
                 for &e in enemies.iter() {
@@ -269,12 +287,15 @@ pub(super) fn plan_realize_scaled_exile(
 
 /// Try `spec` (whose targets are final except for `extras`) with every
 /// subset of `extras` killed or unsummoned, smallest first.
+#[allow(clippy::too_many_arguments)]
 fn kill_sets(
     base: &MinionsState,
     spec: &TurnSpec,
     decided: &[u8],
+    decided_bb: Bb,
     extras: &[u8],
     friends: &[u8],
+    enemies: &[u8],
     b: &mut Budget,
 ) -> Option<TurnSpec> {
     if b.verifies == 0 || b.nodes == 0 || past_deadline() {
@@ -292,9 +313,10 @@ fn kill_sets(
         .any(|&(_, u, _)| matches!(base.stats(u).attack, Attack::Unsummon));
     let mut filt_extras = CellList::new();
     for &e in extras {
-        if atk_all.iter().any(|&(_, u, ends)| {
-            ends & reachable(bit(e), base.stats(u).range, FULL) & !bit(e) != 0
-        }) {
+        if atk_all
+            .iter()
+            .any(|&(_, u, ends)| ends & attack_ring(e, base.stats(u).range) != 0)
+        {
             filt_extras.push(e);
         }
     }
@@ -347,7 +369,7 @@ fn kill_sets(
                     };
                     sp.targets[filt_extras[i] as usize] = target;
                 }
-                if let Some(w) = placements(base, &sp, decided, friends, b) {
+                if let Some(w) = placements(base, &sp, decided, decided_bb, friends, enemies, b) {
                     return Some(w);
                 }
                 if b.verifies == 0 || b.nodes == 0 {
@@ -380,11 +402,14 @@ fn next_combination(idx: &mut [usize], n: usize) -> bool {
 }
 
 /// All targets and fates fixed: place attackers, relocate, verify.
+#[allow(clippy::too_many_arguments)]
 fn placements(
     base: &MinionsState,
     spec: &TurnSpec,
     decided: &[u8],
+    decided_bb: Bb,
     friends: &[u8],
+    enemies: &[u8],
     b: &mut Budget,
 ) -> Option<TurnSpec> {
     let atk = attackers_exile(base, spec, decided, 0, 0, b.allow_exile);
@@ -394,7 +419,7 @@ fn placements(
         for (ai, &(f, u, _)) in atk.iter().enumerate() {
             if ai < 128
                 && !base.stats(u).necromancer
-                && (!decided.contains(&f) || spec.moves[f as usize] == MOVE_EXILE)
+                && (!has(decided_bb, f) || spec.moves[f as usize] == MOVE_EXILE)
             {
                 can_exile |= 1u128 << ai;
             }
@@ -403,14 +428,20 @@ fn placements(
     if !lethal_capacity(base, spec, &targets, &atk, can_exile) {
         return None;
     }
-    let attackers_: Vec<Attacker> = atk
-        .iter()
-        .map(|&(c, _, _)| Attacker {
+    let mut attackers_buf = [Attacker {
+        cell: 0,
+        attacks: 1,
+    }; NUM_CELLS];
+    let n_atk = atk.len().min(NUM_CELLS);
+    let mut atk_range = [0u8; NUM_CELLS];
+    for (i, &(c, u, _)) in atk.iter().take(n_atk).enumerate() {
+        attackers_buf[i] = Attacker {
             cell: c,
             attacks: 1,
-        })
-        .collect();
-    if hall_violation(&targets, &attackers_).is_some() {
+        };
+        atk_range[i] = base.stats(u).range;
+    }
+    if hall_violated(&targets, &attackers_buf[..n_atk]) {
         return None;
     }
     let mut claimed: Bb = 0;
@@ -451,33 +482,36 @@ fn placements(
     }
     let mut blockers: Bb = 0;
     let mut target_hexes: Bb = 0;
-    for e in 0..NUM_CELLS as u8 {
-        if base.piece_at(e).is_some_and(|(sd, _)| sd != 0) {
-            if spec.targets[e as usize] == TARGET_STAY {
-                blockers |= bit(e);
-            } else {
-                target_hexes |= bit(e);
-            }
+    for &e in enemies {
+        if spec.targets[e as usize] == TARGET_STAY {
+            blockers |= bit(e);
+        } else {
+            target_hexes |= bit(e);
         }
     }
-    let mut order: Vec<usize> = (0..targets.len()).collect();
-    order.sort_by_key(|&i| targets[i].reach.len());
-    let rings: Vec<Vec<Bb>> = targets
-        .iter()
-        .map(|t| {
-            atk.iter()
-                .map(|&(_, u, _)| reachable(bit(t.cell), base.stats(u).range, FULL) & !bit(t.cell))
-                .collect()
-        })
-        .collect();
+    let mut order_buf = [0usize; NUM_CELLS];
+    let n_t = targets.len();
+    let order = &mut order_buf[..n_t];
+    for (i, slot) in order.iter_mut().enumerate() {
+        *slot = i;
+    }
+    order.sort_unstable_by_key(|&i| targets[i].reach.len());
+    let mut rings = [[0 as Bb; 4]; 32];
+    let nt_rings = n_t.min(32);
+    for (ti, t) in targets.iter().take(nt_rings).enumerate() {
+        rings[ti][1] = attack_ring(t.cell, 1);
+        rings[ti][2] = attack_ring(t.cell, 2);
+        rings[ti][3] = attack_ring(t.cell, 3);
+    }
     let mut found = None;
-    let mut chosen = Vec::new();
+    let mut chosen = Vec::with_capacity(n_atk);
     let mut try_plan = |chosen: &[(usize, u8)], b: &mut Budget| -> bool {
         match complete(
             base,
             spec,
-            decided,
+            decided_bb,
             friends,
+            enemies,
             &atk,
             can_exile,
             chosen,
@@ -495,11 +529,12 @@ fn placements(
     };
     let r = place_dfs(
         &targets,
-        &order,
+        order,
         0,
         0,
         0,
         &atk,
+        &atk_range[..n_atk],
         can_exile,
         &rings,
         0,
@@ -534,7 +569,7 @@ fn lethal_capacity(
         let mut exile_sum = 0u32;
         for &(ai, d) in &t.reach {
             let (_, u, ends) = atk[ai];
-            let ring = reachable(bit(t.cell), base.stats(u).range, FULL) & !bit(t.cell);
+            let ring = attack_ring(t.cell, base.stats(u).range);
             if ends & ring == 0 {
                 continue;
             }
@@ -569,8 +604,9 @@ fn place_dfs(
     owed: u32,
     min_ai: usize,
     atk: &[(u8, Unit, Bb)],
+    atk_range: &[u8],
     can_exile: u128,
-    rings: &[Vec<Bb>],
+    rings: &[[Bb; 4]; 32],
     used: u128,
     perm_hexes: Bb,
     stay_hexes: Bb,
@@ -598,7 +634,8 @@ fn place_dfs(
         return None;
     }
     b.nodes -= 1;
-    let t = &targets[order[ti]];
+    let t_idx = order[ti];
+    let t = &targets[t_idx];
     let owed = if owed == 0 { t.need } else { owed };
     let mut unknown = false;
     for &(ai, dmg) in &t.reach {
@@ -606,7 +643,13 @@ fn place_dfs(
             continue;
         }
         let f_ex = can_exile & (1u128 << ai) != 0;
-        let all_in_ring = atk[ai].2 & rings[order[ti]][ai];
+        let r = atk_range[ai] as usize;
+        let ring = if t_idx < 32 && r < 4 {
+            rings[t_idx][r]
+        } else {
+            attack_ring(t.cell, atk_range[ai])
+        };
+        let all_in_ring = atk[ai].2 & ring;
         let (first_bb, second_bb) = if f_ex {
             let valid = all_in_ring & !stay_hexes;
             let free = valid & !(perm_hexes | ex_used_hexes);
@@ -638,6 +681,7 @@ fn place_dfs(
                     nowed,
                     nmin,
                     atk,
+                    atk_range,
                     can_exile,
                     rings,
                     used | (1u128 << ai),
@@ -674,8 +718,9 @@ fn place_dfs(
 fn complete(
     base: &MinionsState,
     spec: &TurnSpec,
-    decided: &[u8],
+    decided_bb: Bb,
     friends: &[u8],
+    enemies: &[u8],
     atk: &[(u8, Unit, Bb)],
     can_exile: u128,
     chosen: &[(usize, u8)],
@@ -688,10 +733,7 @@ fn complete(
     w.spawns = [0; NUM_CELLS];
     let mut used = claimed;
     let mut must_vacate: Bb = 0;
-    let mut placed: Bb = 0;
-    for &f in decided {
-        placed |= bit(f);
-    }
+    let mut placed: Bb = decided_bb;
     let mut hex_cnt = [0u8; NUM_CELLS];
     for &(_, h) in chosen {
         hex_cnt[h as usize] = hex_cnt[h as usize].saturating_add(1);
@@ -699,7 +741,7 @@ fn complete(
     let mut has_unshared_ex = false;
     for &(ai, h) in chosen {
         let a = atk[ai].0;
-        let is_dec = decided.contains(&a);
+        let is_dec = has(decided_bb, a);
         let f_ex = ai < 128 && can_exile & (1u128 << ai) != 0;
         let shared = hex_cnt[h as usize] > 1 || (!is_dec && has(claimed, h));
         if is_dec {
@@ -742,6 +784,8 @@ fn complete(
     if let Some(done) = relocate(
         base,
         &mut w,
+        friends,
+        enemies,
         &mut displaced,
         0,
         used,
@@ -763,7 +807,7 @@ fn complete(
         let mut must_vacate2: Bb = 0;
         for &(ai, h) in chosen {
             let a = atk[ai].0;
-            let is_dec = decided.contains(&a);
+            let is_dec = has(decided_bb, a);
             let f_ex = ai < 128 && can_exile & (1u128 << ai) != 0;
             if is_dec {
                 if spec.moves[a as usize] != MOVE_EXILE {
@@ -800,6 +844,8 @@ fn complete(
         if let Some(done) = relocate(
             base,
             &mut w2,
+            friends,
+            enemies,
             &mut displaced2,
             0,
             used2,
@@ -828,6 +874,8 @@ fn complete(
 fn relocate(
     base: &MinionsState,
     w: &mut TurnSpec,
+    friends: &[u8],
+    enemies: &[u8],
     displaced: &mut CellList,
     pos: usize,
     used: Bb,
@@ -842,7 +890,7 @@ fn relocate(
             return None;
         }
         b.verifies -= 1;
-        return verify(base, w, b).then_some(*w);
+        return verify(base, w, friends, enemies, b).then_some(*w);
     }
     if b.nodes % 32 == 0 && past_deadline() {
         b.nodes = 0;
@@ -887,6 +935,8 @@ fn relocate(
             let r = relocate(
                 base,
                 w,
+                friends,
+                enemies,
                 displaced,
                 pos + 1,
                 used | bit(h),
@@ -913,6 +963,8 @@ fn relocate(
         if let Some(done) = relocate(
             base,
             w,
+            friends,
+            enemies,
             displaced,
             pos + 1,
             used,
@@ -930,7 +982,13 @@ fn relocate(
 /// Does the complete declaration `w` realize? The fast realizers, then the
 /// exact search over its (fully decided) actions; an exhausted budget there
 /// marks the plan search incomplete.
-fn verify(base: &MinionsState, w: &TurnSpec, b: &mut Budget) -> bool {
+fn verify(
+    base: &MinionsState,
+    w: &TurnSpec,
+    friends: &[u8],
+    enemies: &[u8],
+    b: &mut Budget,
+) -> bool {
     if past_deadline() {
         b.verifies = 0;
         b.incomplete = true;
@@ -956,18 +1014,8 @@ fn verify(base: &MinionsState, w: &TurnSpec, b: &mut Budget) -> bool {
                 return false;
             }
             b.legal_verifies += 1;
-            let mut all_e = CellList::new();
-            let mut all_f = CellList::new();
-            for c in 0..NUM_CELLS as u8 {
-                if let Some((sd, _)) = base.piece_at(c) {
-                    if sd == 0 {
-                        all_f.push(c);
-                    } else {
-                        all_e.push(c);
-                    }
-                }
-            }
-            if let Some((_, path)) = construct_only_exile(base, w, &all_e, &all_f, b.allow_exile) {
+            if let Some((_, path)) = construct_only_exile(base, w, enemies, friends, b.allow_exile)
+            {
                 exact_cache_put(base, w, &path);
                 return true;
             }
@@ -977,19 +1025,8 @@ fn verify(base: &MinionsState, w: &TurnSpec, b: &mut Budget) -> bool {
     }
     let caps = plan_caps();
     if legal_on() {
-        let mut all_e = CellList::new();
-        let mut all_f = CellList::new();
-        for c in 0..NUM_CELLS as u8 {
-            if let Some((sd, _)) = base.piece_at(c) {
-                if sd == 0 {
-                    all_f.push(c);
-                } else {
-                    all_e.push(c);
-                }
-            }
-        }
         if b.verified < caps.verify_deep {
-            match legal_check_exile(base, w, &all_e, &all_f, b.allow_exile) {
+            match legal_check_exile(base, w, enemies, friends, b.allow_exile) {
                 Some(Ok((_, path))) => {
                     exact_cache_put(base, w, &path);
                     return true;
@@ -999,7 +1036,8 @@ fn verify(base: &MinionsState, w: &TurnSpec, b: &mut Budget) -> bool {
             }
         } else if b.legal_verifies < VERIFY_LEGAL_CAP {
             b.legal_verifies += 1;
-            if let Some((_, path)) = construct_only_exile(base, w, &all_e, &all_f, b.allow_exile) {
+            if let Some((_, path)) = construct_only_exile(base, w, enemies, friends, b.allow_exile)
+            {
                 exact_cache_put(base, w, &path);
                 return true;
             }
@@ -1051,13 +1089,17 @@ pub(super) fn explain_miss(
         .copied()
         .filter(|&f| has(decided, f))
         .collect();
+    let mut enemies = CellList::new();
     let mut sp = *spec;
     let mut extras = Vec::new();
     for e in 0..NUM_CELLS as u8 {
-        if base.piece_at(e).is_some_and(|(sd, _)| sd != 0) && !has(fated, e) {
-            sp.targets[e as usize] = w.targets[e as usize];
-            if w.targets[e as usize] != TARGET_STAY {
-                extras.push(e);
+        if base.piece_at(e).is_some_and(|(sd, _)| sd != 0) {
+            enemies.push(e);
+            if !has(fated, e) {
+                sp.targets[e as usize] = w.targets[e as usize];
+                if w.targets[e as usize] != TARGET_STAY {
+                    extras.push(e);
+                }
             }
         }
     }
@@ -1102,7 +1144,7 @@ pub(super) fn explain_miss(
             attacks: 1,
         })
         .collect();
-    if hall_violation(&targets, &a_).is_some() {
+    if hall_violated(&targets, &a_) {
         return notes + "hall rejects";
     }
     let mut b = Budget {
@@ -1115,7 +1157,7 @@ pub(super) fn explain_miss(
         legal_verifies: 0,
         allow_exile: true,
     };
-    let r = placements(base, &sp, &decided_list, &friends, &mut b);
+    let r = placements(base, &sp, &decided_list, decided, &friends, &enemies, &mut b);
     notes += &format!(
         "placements -> {} (incomplete {}, verifies used {}, nodes used {}); targets {:?}\n",
         r.is_some(),
