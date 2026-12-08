@@ -42,9 +42,7 @@ use ort::inputs as ort_inputs;
 use ort::memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType};
 use ort::session::{IoBinding, Session};
 use ort::sys::OrtValue;
-use ort::value::{
-    DynValue, PrimitiveTensorElementType, Shape, Tensor, TensorRef, TensorRefMut, ValueType,
-};
+use ort::value::{DynValue, PrimitiveTensorElementType, Tensor, TensorRef, ValueType};
 use ort::{AsPointer, Error as OrtError};
 use serde_json::{from_str, Value};
 
@@ -3429,70 +3427,32 @@ fn t2_slab_layout(
     (offs, in_plan.total_bytes(), out_plan.total_bytes())
 }
 
-/// Bind a sub-tensor at `slab.dev_ptr + off` as a CUDA input on `bind`.
+/// Create a non-owning CUDA [`DynValue`] viewing `slab.dev_ptr + off` via
+/// `CreateTensorWithDataAsOrtValue` + [`DynValue::from_ptr`].
+///
+/// NOTE: Do NOT use `TensorRefMut::from_raw`: in `ort 2.0.0-rc.13`, it calls
+/// `MemoryInfo::to_owned()` which hardcodes `AllocationDevice::CPU`, causing
+/// `IoBinding::bind_input` to silently copy the initial zeroed slab once and
+/// bind CUDA graphs to stale zeros.
 ///
 /// # Safety
-/// - The backing `Tensor<u8>` for `slab` must outlive `bind` (guaranteed by
-///   `Graph` field drop order: `bind` drops before `_keep`).
+/// - The backing `Tensor<u8>` for `slab` must outlive the returned `DynValue`
+///   (guaranteed by `Graph` field drop order: `bind` drops before `_keep`).
 /// - `[off .. off + shape.iter().product() * size_of::<T>())` must lie within
 ///   `slab.bytes` and be aligned for `T`.
-unsafe fn bind_slab_input<T: PrimitiveTensorElementType + Debug>(
-    bind: &mut IoBinding,
+unsafe fn slab_view_value<T: PrimitiveTensorElementType>(
+    kind: &str,
     name: &str,
     slab: SlabDesc,
     off: usize,
     shape: &[usize],
-) -> Result<usize> {
+) -> Result<(usize, DynValue)> {
     let e = |e: OrtError| anyhow!("{e}");
     let elems: usize = shape.iter().copied().product();
     let byte_len = elems * size_of::<T>();
     ensure!(
         off + byte_len <= slab.bytes,
-        "slab input {name} [{off}..{}) exceeds slab ({})",
-        off + byte_len,
-        slab.bytes
-    );
-    let dev_ptr = slab.dev_ptr + off;
-    debug_assert_eq!(dev_ptr % align_of::<T>(), 0);
-    let cuda_mem = MemoryInfo::new(
-        AllocationDevice::CUDA,
-        0,
-        AllocatorType::Device,
-        MemoryType::Default,
-    )
-    .map_err(e)?;
-    let dims: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
-    let view = TensorRefMut::<T>::from_raw(cuda_mem, dev_ptr as *mut c_void, Shape::new(dims))
-        .map_err(e)?;
-    bind.bind_input(name, &view).map_err(e)?;
-    Ok(dev_ptr)
-}
-
-/// Bind a sub-tensor at `slab.dev_ptr + off` as a CUDA output on `bind`.
-///
-/// Wraps a non-owning CUDA `OrtValue` created via
-/// `CreateTensorWithDataAsOrtValue` in [`DynValue::from_ptr`] so `bind` owns
-/// and releases only the `OrtValue` header while `Graph._keep` owns the backing
-/// CUDA slab allocation.
-///
-/// # Safety
-/// - The backing `Tensor<u8>` for `slab` must outlive `bind` (guaranteed by
-///   `Graph` field drop order: `bind` drops before `_keep`).
-/// - `[off .. off + shape.iter().product() * size_of::<T>())` must lie within
-///   `slab.bytes` and be aligned for `T`.
-unsafe fn bind_slab_output<T: PrimitiveTensorElementType>(
-    bind: &mut IoBinding,
-    name: &str,
-    slab: SlabDesc,
-    off: usize,
-    shape: &[usize],
-) -> Result<usize> {
-    let e = |e: OrtError| anyhow!("{e}");
-    let elems: usize = shape.iter().copied().product();
-    let byte_len = elems * size_of::<T>();
-    ensure!(
-        off + byte_len <= slab.bytes,
-        "slab output {name} [{off}..{}) exceeds slab ({})",
+        "slab {kind} {name} [{off}..{}) exceeds slab ({})",
         off + byte_len,
         slab.bytes
     );
@@ -3521,6 +3481,56 @@ unsafe fn bind_slab_output<T: PrimitiveTensorElementType>(
     let nn = NonNull::new(val_ptr)
         .ok_or_else(|| anyhow!("CreateTensorWithDataAsOrtValue returned null for {name}"))?;
     let val = DynValue::from_ptr(nn, None);
+    let dev = val.memory_info().allocation_device();
+    ensure!(
+        dev == AllocationDevice::CUDA,
+        "slab {kind} {name} bound on {:?} instead of CUDA",
+        dev
+    );
+    Ok((dev_ptr, val))
+}
+
+/// Bind a sub-tensor at `slab.dev_ptr + off` as a CUDA input on `bind`.
+///
+/// # Safety
+/// - The backing `Tensor<u8>` for `slab` must outlive `bind` (guaranteed by
+///   `Graph` field drop order: `bind` drops before `_keep`).
+/// - `[off .. off + shape.iter().product() * size_of::<T>())` must lie within
+///   `slab.bytes` and be aligned for `T`.
+unsafe fn bind_slab_input<T: PrimitiveTensorElementType>(
+    bind: &mut IoBinding,
+    name: &str,
+    slab: SlabDesc,
+    off: usize,
+    shape: &[usize],
+) -> Result<usize> {
+    let e = |e: OrtError| anyhow!("{e}");
+    let (dev_ptr, val) = slab_view_value::<T>("input", name, slab, off, shape)?;
+    bind.bind_input(name, &val).map_err(e)?;
+    Ok(dev_ptr)
+}
+
+/// Bind a sub-tensor at `slab.dev_ptr + off` as a CUDA output on `bind`.
+///
+/// Wraps a non-owning CUDA `OrtValue` created via
+/// `CreateTensorWithDataAsOrtValue` in [`DynValue::from_ptr`] so `bind` owns
+/// and releases only the `OrtValue` header while `Graph._keep` owns the backing
+/// CUDA slab allocation.
+///
+/// # Safety
+/// - The backing `Tensor<u8>` for `slab` must outlive `bind` (guaranteed by
+///   `Graph` field drop order: `bind` drops before `_keep`).
+/// - `[off .. off + shape.iter().product() * size_of::<T>())` must lie within
+///   `slab.bytes` and be aligned for `T`.
+unsafe fn bind_slab_output<T: PrimitiveTensorElementType>(
+    bind: &mut IoBinding,
+    name: &str,
+    slab: SlabDesc,
+    off: usize,
+    shape: &[usize],
+) -> Result<usize> {
+    let e = |e: OrtError| anyhow!("{e}");
+    let (dev_ptr, val) = slab_view_value::<T>("output", name, slab, off, shape)?;
     bind.bind_output(name, val).map_err(e)?;
     Ok(dev_ptr)
 }
