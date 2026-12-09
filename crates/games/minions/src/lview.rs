@@ -113,8 +113,10 @@ pub const SPAWN_SLOTS_ARB: usize = 2 + MAX_ROSTER_SLOTS;
 pub const EXILE_SLOT_ARB: usize = FATE_SLOTS + MOVE_SLOTS + SPAWN_SLOTS_ARB;
 /// Arbitrary-roster (`arb24`) output slots per cell (`67 = 3 fates + 37 moves + 26 spawns + 1 exile`).
 pub const NET_SLOTS_ARB: usize = EXILE_SLOT_ARB + 1;
-/// Arbitrary-roster global scalar vector width (`rscal` / `nscal`).
-pub const N_GLOBAL_SCALARS: usize = 18;
+/// Legacy arbitrary-roster global scalar vector width (`s18`).
+pub const N_GLOBAL_SCALARS_S18: usize = 18;
+/// Arbitrary-roster global scalar vector width (`rscal` / `nscal`, `s22` with 4 Necro economy scalars).
+pub const N_GLOBAL_SCALARS: usize = 22;
 /// Static per-slot input width for `RosterT0Net` (`[stat_vec(15), can_buy_me, can_buy_opp]`).
 pub const ROSTER_STATIC_DIM: usize = D_UNIT + 2;
 /// Arbitrary-roster (`arb24`) turn-start board planes (`2 * D_UNIT + 2 = 32`).
@@ -639,9 +641,20 @@ fn v2_board_scalars_from_summary(
         }
     }
 
-    let empty = FULL & !(my_bb | opp_bb | base.water);
-    let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
-    let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
+    let my_esc = necro_escape_count(
+        my_necro,
+        base.necros[0].def.is_flying(),
+        my_bb,
+        opp_bb,
+        base.water,
+    );
+    let opp_esc = necro_escape_count(
+        opp_necro,
+        base.necros[1].def.is_flying(),
+        my_bb,
+        opp_bb,
+        base.water,
+    );
     let my_gy = (my_bb & base.graveyards).count_ones() as i32;
     let opp_gy = (opp_bb & base.graveyards).count_ones() as i32;
 
@@ -719,9 +732,20 @@ fn v2_board_scalars(
             my_bb |= bit(c);
         }
     }
-    let empty = FULL & !(my_bb | opp_bb | base.water);
-    let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
-    let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
+    let my_esc = necro_escape_count(
+        my_necro,
+        base.necros[0].def.is_flying(),
+        my_bb,
+        opp_bb,
+        base.water,
+    );
+    let opp_esc = necro_escape_count(
+        opp_necro,
+        base.necros[1].def.is_flying(),
+        my_bb,
+        opp_bb,
+        base.water,
+    );
     let my_gy = (my_bb & base.graveyards).count_ones() as i32;
     let opp_gy = (opp_bb & base.graveyards).count_ones() as i32;
 
@@ -971,9 +995,20 @@ fn post_only_scalars<const V2: bool>(
                 }
             }
         }
-        let empty = FULL & !(my_bb | opp_bb | p.water);
-        let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
-        let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
+        let my_esc = necro_escape_count(
+            my_necro,
+            p.necros[0].def.is_flying(),
+            my_bb,
+            opp_bb,
+            p.water,
+        );
+        let opp_esc = necro_escape_count(
+            opp_necro,
+            p.necros[1].def.is_flying(),
+            my_bb,
+            opp_bb,
+            p.water,
+        );
         let gy_diff =
             (my_bb & p.graveyards).count_ones() as i32 - (opp_bb & p.graveyards).count_ones() as i32;
         sc[3] = (nw[0] - nw[1]) as f32 / 20.0;
@@ -1080,7 +1115,7 @@ pub struct ArbTurnInputs {
     pub rterr: [u8; NUM_CELLS],
     /// Mover-relative `[me, opp]` reinforcement counts for variable roster slots `0..23`.
     pub rreinf: [[u8; 2]; MAX_ROSTER_SLOTS],
-    /// 18 mover-relative global scalars (`rscal[9..12] == 0.0` at turn start).
+    /// 22 mover-relative global scalars (`rscal[9..12] == 0.0` at turn start; `rscal[18..22]` are Necro economy).
     pub rscal: [f32; N_GLOBAL_SCALARS],
 }
 
@@ -1093,7 +1128,7 @@ pub struct ArbNodeInputs {
     pub nflags: [u8; NUM_CELLS],
     /// Mover-relative `[me, opp]` projected reinforcement counts for variable roster slots `0..23`.
     pub nreinf: [[u8; 2]; MAX_ROSTER_SLOTS],
-    /// 18 mover-relative projected global + stage + MP scalars.
+    /// 22 mover-relative projected global + stage + MP + Necro economy scalars.
     pub nscal: [f32; N_GLOBAL_SCALARS],
 }
 
@@ -1139,6 +1174,13 @@ pub fn roster_static_of(
     out
 }
 
+/// Build `rnecro: [[f32; D_UNIT]; 2]` (`[necro_me, necro_opp]`) in mover-relative perspective
+/// (exact parity with `python/minions_lattice_learner.py` `rnecro: [B, 2, d_unit]`).
+#[inline]
+pub fn necro_vecs_of(base: &MinionsState) -> [[f32; D_UNIT]; 2] {
+    [base.necros[0].stat_vec(), base.necros[1].stat_vec()]
+}
+
 #[inline]
 fn write_arb_mp_scalars(base: &MinionsState, sc: &mut [f32; N_GLOBAL_SCALARS]) {
     let pts_left_me = base.points_to_win.saturating_sub(base.scores[0]);
@@ -1149,6 +1191,31 @@ fn write_arb_mp_scalars(base: &MinionsState, sc: &mut [f32; N_GLOBAL_SCALARS]) {
     sc[15] = (f32::from(pts_left_opp) - f32::from(pts_left_me)) / 3.0;
     sc[16] = u8::from(pts_left_me > 1) as f32;
     sc[17] = u8::from(pts_left_opp > 1) as f32;
+    write_arb_necro_scalars(base, sc);
+}
+
+#[inline]
+fn write_arb_necro_scalars(base: &MinionsState, sc: &mut [f32; N_GLOBAL_SCALARS]) {
+    sc[18] = f32::from(base.base_income(0)) / 3.0;
+    sc[19] = f32::from(base.base_income(1)) / 3.0;
+    sc[20] = f32::from(base.extra_zombies(0));
+    sc[21] = f32::from(base.extra_zombies(1));
+}
+
+#[inline]
+fn necro_escape_count(
+    necro_cell: Option<u8>,
+    flying: bool,
+    my_bb: Bb,
+    opp_bb: Bb,
+    water: Bb,
+) -> u32 {
+    let empty = if flying {
+        FULL & !(my_bb | opp_bb)
+    } else {
+        FULL & !(my_bb | opp_bb | water)
+    };
+    necro_cell.map_or(0, |c| (dilate(bit(c)) & empty).count_ones())
 }
 
 #[inline]
@@ -1226,9 +1293,20 @@ pub(crate) fn precompute_arb_base(base: &MinionsState) -> ArbBasePrecomp {
             }
         }
     }
-    let empty = FULL & !(my_bb | opp_bb | water);
-    let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
-    let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
+    let my_esc = necro_escape_count(
+        my_necro,
+        base.necros[0].def.is_flying(),
+        my_bb,
+        opp_bb,
+        water,
+    );
+    let opp_esc = necro_escape_count(
+        opp_necro,
+        base.necros[1].def.is_flying(),
+        my_bb,
+        opp_bb,
+        water,
+    );
     let my_gy = (my_bb & gy).count_ones() as i32;
     let opp_gy = (opp_bb & gy).count_ones() as i32;
 
@@ -1588,9 +1666,20 @@ fn arb_decided_and_scalars_with_board(
     sc[4] = f32::from(base.turns_left().min(MAX_TURNS)) / f32::from(MAX_TURNS);
     write_arb_mp_scalars(base, sc);
 
-    let empty = FULL & !(my_bb | opp_bb | base.water);
-    let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
-    let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
+    let my_esc = necro_escape_count(
+        my_necro,
+        base.necros[0].def.is_flying(),
+        my_bb,
+        opp_bb,
+        base.water,
+    );
+    let opp_esc = necro_escape_count(
+        opp_necro,
+        base.necros[1].def.is_flying(),
+        my_bb,
+        opp_bb,
+        base.water,
+    );
     let my_gy = (my_bb & base.graveyards).count_ones() as i32;
     let opp_gy = (opp_bb & base.graveyards).count_ones() as i32;
     sc[5] = (nw[0] - nw[1]) as f32 / 20.0;
@@ -1780,9 +1869,20 @@ fn arb_scalars_with_board(
         }
     };
 
-    let empty = FULL & !(my_bb | opp_bb | base.water);
-    let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
-    let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
+    let my_esc = necro_escape_count(
+        my_necro,
+        base.necros[0].def.is_flying(),
+        my_bb,
+        opp_bb,
+        base.water,
+    );
+    let opp_esc = necro_escape_count(
+        opp_necro,
+        base.necros[1].def.is_flying(),
+        my_bb,
+        opp_bb,
+        base.water,
+    );
     let my_gy = (my_bb & base.graveyards).count_ones() as i32;
     let opp_gy = (opp_bb & base.graveyards).count_ones() as i32;
     sc[5] = (nw[0] - nw[1]) as f32 / 20.0;
@@ -1834,9 +1934,20 @@ fn arb_post_only_scalars(
             }
         }
     }
-    let empty = FULL & !(my_bb | opp_bb | p.water);
-    let my_esc = my_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
-    let opp_esc = opp_necro.map_or(0, |c| (dilate(bit(c)) & empty).count_ones());
+    let my_esc = necro_escape_count(
+        my_necro,
+        p.necros[0].def.is_flying(),
+        my_bb,
+        opp_bb,
+        p.water,
+    );
+    let opp_esc = necro_escape_count(
+        opp_necro,
+        p.necros[1].def.is_flying(),
+        my_bb,
+        opp_bb,
+        p.water,
+    );
     let gy_diff =
         (my_bb & p.graveyards).count_ones() as i32 - (opp_bb & p.graveyards).count_ones() as i32;
     sc[5] = (nw[0] - nw[1]) as f32 / 20.0;
@@ -1970,7 +2081,8 @@ mod tests {
     use crate::units::{
         Unit, UnitDef, UnitTable, CAT_CERBERUS, CAT_HAUNT, CAT_HORROR, CAT_SORCERER, CAT_VOID,
         CAT_WIGHT, CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON, CLASSIC_WARG, DEF_NECROMANCER,
-        DEF_ZOMBIE, LEGACY_NUM_BUYABLE, NUM_UNITS,
+        DEF_ZOMBIE, LEGACY_NUM_BUYABLE, NECRO_ARCANE, NECRO_BASIC, NECRO_CATALOG, NECRO_DEADLY,
+        NECRO_FLURRY, NECRO_MOUNTED, NECRO_RANGED, NECRO_ZOMBIE, NUM_UNITS,
     };
 
     fn put_piece(s: &mut MinionsState, cell: u8, side: u8, u: Unit) {
@@ -3263,11 +3375,15 @@ mod tests {
         assert!((turn.rscal[15] - (-1.0 / 3.0)).abs() < 1e-6);
         assert_eq!(turn.rscal[16], 1.0);
         assert_eq!(turn.rscal[17], 0.0);
+        assert_eq!(turn.rscal[18], 1.0);
+        assert_eq!(turn.rscal[19], 1.0);
+        assert_eq!(turn.rscal[20], 0.0);
+        assert_eq!(turn.rscal[21], 0.0);
 
         // Step through Fates -> Moves -> exile -> Spawns -> Terminal and check scalar parity.
         let mut st = root.clone();
         // Exact `LEGACY_TO_ARB_SCALAR_IDX` from #1239 (`minions_lattice_learner.py:248`).
-        let legacy_to_arb: [usize; N_GLOBAL_SCALARS] = [
+        let legacy_to_arb: [usize; N_GLOBAL_SCALARS_S18] = [
             0, 1, 2, 7, 12, 3, 6, 8, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21,
         ];
         for _ in 0..8 {
@@ -3755,6 +3871,119 @@ mod tests {
                 steps += 1;
             }
         }
+    }
+
+    #[test]
+    fn necro_variants_s22_scalars_vecs_rotation_and_flying_escape() {
+        // 1. All 7 Necros: sc[18..22] and necro_vecs_of match Python contract exactly.
+        assert_eq!(N_GLOBAL_SCALARS_S18, 18);
+        assert_eq!(N_GLOBAL_SCALARS, 22);
+        for cat in &NECRO_CATALOG {
+            let mut st = MinionsState::with_bid(3);
+            st.necros = [cat.spec, NECRO_BASIC];
+            let ss = StepState::begin(&st, 17);
+            let turn = arb_turn_inputs(&st);
+            let node = arb_node_inputs(&ss);
+            let pre = precompute_arb_base(&ss.base);
+            let node_pre = arb_node_inputs_with_base(&ss, &pre);
+            let want_sc18 = [
+                f32::from(st.base_income(0)) / 3.0,
+                f32::from(st.base_income(1)) / 3.0,
+                f32::from(st.extra_zombies(0)),
+                f32::from(st.extra_zombies(1)),
+            ];
+            assert_eq!(&turn.rscal[18..22], &want_sc18, "necro {} rscal[18..22]", cat.name);
+            assert_eq!(&node.nscal[18..22], &want_sc18, "necro {} nscal[18..22]", cat.name);
+            assert_eq!(
+                node.nscal.map(f32::to_bits),
+                node_pre.nscal.map(f32::to_bits),
+                "precompute parity for {}",
+                cat.name
+            );
+            let vecs = necro_vecs_of(&st);
+            assert_eq!(vecs[0], cat.spec.stat_vec());
+            assert_eq!(vecs[1], NECRO_BASIC.stat_vec());
+            if cat.spec == NECRO_BASIC {
+                assert_eq!(&turn.rscal[18..22], &[1.0, 1.0, 0.0, 0.0]);
+            }
+        }
+
+        // 2. Asymmetric P0 != P1 Necros and perspective swap under rotated().
+        let mut asym = MinionsState::with_bid(4);
+        asym.necros = [NECRO_ARCANE, NECRO_ZOMBIE];
+        let asym_rot = asym.rotated();
+        let t0 = arb_turn_inputs(&asym);
+        let t1 = arb_turn_inputs(&asym_rot);
+        assert!((t0.rscal[18] - 3.0 / 3.0).abs() < 1e-6);
+        assert!((t0.rscal[19] - 2.0 / 3.0).abs() < 1e-6);
+        assert_eq!(t0.rscal[20], 0.0);
+        assert_eq!(t0.rscal[21], 1.0);
+        assert_eq!(t1.rscal[18].to_bits(), t0.rscal[19].to_bits());
+        assert_eq!(t1.rscal[19].to_bits(), t0.rscal[18].to_bits());
+        assert_eq!(t1.rscal[20].to_bits(), t0.rscal[21].to_bits());
+        assert_eq!(t1.rscal[21].to_bits(), t0.rscal[20].to_bits());
+        let v0 = necro_vecs_of(&asym);
+        let v1 = necro_vecs_of(&asym_rot);
+        assert_eq!(v0[0], v1[1]);
+        assert_eq!(v0[1], v1[0]);
+        assert_ne!(NECRO_DEADLY.stat_vec(), NECRO_RANGED.stat_vec());
+        assert_ne!(NECRO_MOUNTED.stat_vec(), NECRO_FLURRY.stat_vec());
+
+        // 3. Stage::Spawns post-only scalar path preserves sc[18..22].
+        let mut sp_base = MinionsState::with_bid(3);
+        sp_base.turn = 2;
+        sp_base.spawn_locked = false;
+        sp_base.money = [10, 5];
+        sp_base.necros = [NECRO_ZOMBIE, NECRO_ARCANE];
+        let mut sp = StepState::begin(&sp_base, 77);
+        while sp.stage != Stage::Spawns && !sp.is_terminal() {
+            let opts = sp.options();
+            if opts.is_empty() {
+                break;
+            }
+            sp = sp.child(opts[0]);
+        }
+        assert_eq!(sp.stage, Stage::Spawns);
+        let sp_node = arb_node_inputs(&sp);
+        let sp_pre = precompute_arb_base(&sp.base);
+        let sp_node_pre = arb_node_inputs_with_base(&sp, &sp_pre);
+        assert_eq!(sp_node.nscal.map(f32::to_bits), sp_node_pre.nscal.map(f32::to_bits));
+        assert!((sp_node.nscal[18] - 2.0 / 3.0).abs() < 1e-6);
+        assert!((sp_node.nscal[19] - 3.0 / 3.0).abs() < 1e-6);
+        assert_eq!(sp_node.nscal[20], 1.0);
+        assert_eq!(sp_node.nscal[21], 0.0);
+
+        // 4. Flying-aware Necro escape (sc[6]/sc[7]): NECRO_FLURRY flies over water, NECRO_BASIC does not.
+        let mut w_basic = MinionsState::with_bid(3);
+        w_basic.cells.fill(0);
+        w_basic.pstate.fill(0);
+        let c_my = NECRO_START[0];
+        let c_opp = NECRO_START[1];
+        put_piece(&mut w_basic, c_my, 0, Unit::NECROMANCER);
+        put_piece(&mut w_basic, c_opp, 1, Unit::NECROMANCER);
+        let mut my_water: Bb = 0;
+        let mut my_nbs = 0usize;
+        for &nb in &NEIGHBORS[c_my as usize] {
+            if nb != NO_CELL {
+                my_water |= bit(nb);
+                my_nbs += 1;
+            }
+        }
+        w_basic.water = my_water;
+        w_basic.necros = [NECRO_BASIC, NECRO_BASIC];
+        let mut w_flurry = w_basic.clone();
+        w_flurry.necros = [NECRO_FLURRY, NECRO_BASIC];
+
+        let tb = arb_turn_inputs(&w_basic);
+        let tf = arb_turn_inputs(&w_flurry);
+        assert_eq!(tb.rscal[6], 0.0, "non-flying Necro surrounded by water has 0 escape hexes");
+        assert!(
+            (tf.rscal[6] - my_nbs as f32 / 6.0).abs() < 1e-6,
+            "flying Flurry Necro escapes across water ({} hexes), got {}",
+            my_nbs,
+            tf.rscal[6]
+        );
+        assert_eq!(tb.rscal[7].to_bits(), tf.rscal[7].to_bits());
     }
 }
 

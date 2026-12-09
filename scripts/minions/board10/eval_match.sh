@@ -38,6 +38,13 @@ is_arb_net() {  # returns 0 iff net dir $1 is an arb24 net (t0.onnx or "arb_rost
   done
   return 1
 }
+is_necro_net() {  # returns 0 iff net dir $1 supports per-side Necromancers ("per_side_necro": true in meta.json/lattice.json)
+  local d=$1 f
+  for f in "$d/meta.json" "$d/lattice.json"; do
+    [ -f "$f" ] && grep -q '"per_side_necro"[[:space:]]*:[[:space:]]*true' "$f" && return 0
+  done
+  return 1
+}
 T=${GATE_TIMEOUT:-21600}
 ARB_ROSTER=${ARB_ROSTER:-0}
 EVAL_ROSTERS_EFF=""
@@ -58,6 +65,16 @@ else
 fi
 if [ -n "$EVAL_ROSTERS_EFF" ]; then
   ROSTER_ARGS=(--eval-rosters "$EVAL_ROSTERS_EFF")
+fi
+EVAL_NECROS_EFF=""
+NECRO_ARGS=()
+if is_necro_net "$D/nets/gen$g" && is_necro_net "$D/nets/gen$c"; then
+  if [ "${EVAL_NECROS:-}" != "none" ] && [ "${EVAL_NECROS:-}" != "0" ]; then
+    EVAL_NECROS_EFF="${EVAL_NECROS:-basic:2,arcane:1,sym_specialist:2,asym:3}"
+    NECRO_ARGS=(--eval-necros "$EVAL_NECROS_EFF")
+  fi
+elif is_necro_net "$D/nets/gen$g" || is_necro_net "$D/nets/gen$c"; then
+  echo "  eval-necros: legacy s18 net in pair (gen $g vs champion gen $c); omitting --eval-necros (basic-only)"
 fi
 mkdir -p "$D/explorer"
 RANDOM_MAPS="${RANDOM_MAPS:-0}"
@@ -96,7 +113,7 @@ LATTICE_SESSIONS=${GATE_SESSIONS:-2} CHUNK_PAIRS="$CHUNK_PAIRS_EFF" MATCH_LOCKS=
   timeout "$T" python3 "$S7/chunked_match.py" "$BIN" steps-match \
   --a "${VP}$D/nets/gen$g" --b "${VP}$D/nets/gen$c" \
   --pairs "$CP" --n1 "${EVAL_N1:-800}" --threads "${GATE_THREADS:-32}" \
-  --seed $((g * 1000 + 17)) "${OPEN_ARGS[@]}" "${ROSTER_ARGS[@]}" "${TURN_CAP_ARGS[@]}" \
+  --seed $((g * 1000 + 17)) "${OPEN_ARGS[@]}" "${ROSTER_ARGS[@]}" "${NECRO_ARGS[@]}" "${TURN_CAP_ARGS[@]}" \
   --game-log "$D/explorer/eval$g.jsonl" > "$D/explorer/eval$g.log" 2>&1
 rl=$(grep '^A score' "$D/explorer/eval$g.log")
 read -r n a d < <(printf '%s\n' "$rl" | sed -n 's/.* over \([0-9]*\) games (A wins \([0-9]*\), B wins [0-9]*, draws \([0-9]*\)).*/\1 \2 \3/p' \
@@ -136,5 +153,37 @@ for k in ("techline_var", "random", "classic", "asym4", "catalog"):
             parts.append(f"{k} {(a + 0.5 * d) / n:.3f} ({n}g: {a}-{b}-{d})")
 if parts:
     print("  eval-rosters:", " | ".join(parts))
+' "$D/explorer/eval$g.jsonl" || true
+fi
+if [ -n "$EVAL_NECROS_EFF" ] && [ -f "$D/explorer/eval$g.jsonl" ]; then
+  python3 -c '
+import json, sys
+by = {}
+for line in open(sys.argv[1]):
+    g = json.loads(line)
+    necros = g.get("necros", ["basic", "basic"])
+    af = g.get("a_first", True)
+    a_necro = necros[0] if af else necros[1]
+    w = g.get("winner", 0)
+    adj = bool(g.get("adjudicated", False))
+    st = by.setdefault(a_necro, [0, 0, 0, 0])
+    if w in (1, 2):
+        if (w == 1) == af:
+            st[0] += 1
+        else:
+            st[1] += 1
+    else:
+        st[2] += 1
+    if adj:
+        st[3] += 1
+parts = []
+for k in ("basic", "arcane", "zombie", "deadly", "ranged", "flurry", "mounted"):
+    if k in by:
+        a, b, d, adj = by[k]
+        n = a + b + d
+        if n > 0:
+            parts.append(f"{k} {(a + 0.5 * d) / n:.3f} ({n}g: {a}-{b}-{d}, adj {100.0 * adj / n:.0f}%)")
+if parts:
+    print("  eval-necros:", " | ".join(parts))
 ' "$D/explorer/eval$g.jsonl" || true
 fi

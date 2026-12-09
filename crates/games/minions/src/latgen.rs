@@ -63,6 +63,7 @@ use crate::bitboard::Bb;
 use crate::game::{
     match_equity_even, match_equity_slope, Minions, MinionsState, BID_MAX, BID_MIN,
     LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3, STATE_BYTES_V5,
+    STATE_BYTES_V6,
 };
 use crate::lattice::{
     keep_sink_trunks, necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval,
@@ -73,7 +74,7 @@ use crate::lattice_ui::{board_hex, post_position, turn_label_node};
 use crate::lview::{
     arb_decl_inputs, arb_node_inputs, arb_turn_inputs, decl_features_ver, decl_state,
     net_slot_for, node_features_ver, push_features, ArbNodeInputs, ArbTurnInputs, NET_SLOTS,
-    NET_SLOTS_ARB, N_GLOBAL_SCALARS,
+    NET_SLOTS_ARB, N_GLOBAL_SCALARS, N_GLOBAL_SCALARS_S18,
 };
 use crate::map::{
     generate_random_map, pick_standard_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS, STANDARD_MAPS,
@@ -89,7 +90,10 @@ use crate::stepsp::{
 use crate::t2route;
 use crate::tally::flush as flush_tally;
 use crate::tier1::{edge_v, Need1, T1Params, Tier1, Visit};
-use crate::units::{sample_roster, RosterKind, RosterRef, MAX_ROSTER_SLOTS};
+use crate::units::{
+    sample_roster, NecroKind, NecroSpec, RosterKind, RosterRef, MAX_ROSTER_SLOTS, NECRO_ARCANE,
+    NECRO_BASIC, NECRO_CATALOG,
+};
 
 pub const T2_VERSION: u32 = 1;
 
@@ -117,31 +121,173 @@ pub const T2_KID_BYTES: usize = 12;
 // ── Frozen `arb24` on-disk binary constants (exact match with #1239 / arb-ml-py) ──
 
 pub const ARB_BIN_VERSION: u32 = 1;
+/// `MLRS` v2 `.rosters` header version (220B records with per-side Necromancers).
+pub const MLRS_VERSION: u32 = 2;
 pub const MLRS_MAGIC: &[u8; 4] = b"MLRS";
 pub const MSTA_MAGIC: &[u8; 4] = b"MSTA";
 pub const MLA2_MAGIC: &[u8; 4] = b"MLA2";
 pub const MLAE_MAGIC: &[u8; 4] = b"MLAE";
 
-/// `MLRS` `.rosters` record size: `avail: [u32; 2]` (8B) + `24 * 8B UnitDef` (192B) = 200B.
-pub const MLRS_REC_BYTES: usize = 8 + MAX_ROSTER_SLOTS * 8;
+/// Legacy `MLRS` v1 `.rosters` record size: `avail: [u32; 2]` (8B) + `24 * 8B UnitDef` (192B) = 200B.
+pub const MLRS_V1_REC_BYTES: usize = 8 + MAX_ROSTER_SLOTS * 8;
+/// `MLRS` v2 `.rosters` record size: `200B` + `2 * 8B Necro UnitDef` + `4B econ` = `220B`.
+pub const MLRS_REC_BYTES: usize = MLRS_V1_REC_BYTES + 20;
 const ARB_TAIL_PAD: usize = if NUM_CELLS % 2 == 1 { 2 } else { 0 };
-/// `MSTA` (`t1/chunk_*.bin`) record size: 340B at `N=10` / 240B at `N=7`.
+/// Legacy `s18` `MSTA` record size (`340B` at `N=10` / `240B` at `N=7`).
+const MSTA_REC_BYTES_S18: usize =
+    20 + N_GLOBAL_SCALARS_S18 * 4 + 2 * NUM_CELLS + MAX_ROSTER_SLOTS * 2 + ARB_TAIL_PAD;
+/// `MSTA` (`t1/chunk_*.bin`) record size: `356B` at `N=10` / `256B` at `N=7` (`s22`).
 pub const MSTA_REC_BYTES: usize =
     20 + N_GLOBAL_SCALARS * 4 + 2 * NUM_CELLS + MAX_ROSTER_SLOTS * 2 + ARB_TAIL_PAD;
-/// `MLA2` (`t2/chunk_*.bin`) record size: 660B at `N=10` / 456B at `N=7`.
+/// `MLA2` (`t2/chunk_*.bin`) record size: `692B` at `N=10` / `488B` at `N=7` (`s22`).
 pub const MLA2_REC_BYTES: usize =
     20 + 2 * N_GLOBAL_SCALARS * 4 + 4 * NUM_CELLS + 2 * MAX_ROSTER_SLOTS * 2;
-/// `MLAE` (`t1e/chunk_*.bin`) record size: 340B at `N=10` / 240B at `N=7`.
+/// `MLAE` (`t1e/chunk_*.bin`) record size: `356B` at `N=10` / `256B` at `N=7` (`s22`).
 pub const MLAE_REC_BYTES: usize =
     20 + N_GLOBAL_SCALARS * 4 + 2 * NUM_CELLS + MAX_ROSTER_SLOTS * 2 + ARB_TAIL_PAD;
-/// Pending `lv_t1_pending` buffer size under `arb24`: `MSTA_REC_BYTES` + trailing 200B `MLRS` entry
+/// Legacy `s18` pending `lv_t1_pending` buffer size (`MSTA_s18 + MLRS_v1`).
+const MSTA_PENDING_BYTES_S18: usize = MSTA_REC_BYTES_S18 + MLRS_V1_REC_BYTES;
+/// Pending `lv_t1_pending` buffer size under `arb24` `s22`: `MSTA_REC_BYTES` + trailing 220B `MLRS` v2 entry
 /// so delayed outcome flushes always re-intern into the active chunk's `.rosters` table.
 const MSTA_PENDING_BYTES: usize = MSTA_REC_BYTES + MLRS_REC_BYTES;
 
-const _: () = assert!(MLRS_REC_BYTES == 200);
+const _: () = assert!(MLRS_V1_REC_BYTES == 200);
+const _: () = assert!(MLRS_REC_BYTES == 220);
 const _: () = assert!(MSTA_REC_BYTES % 4 == 0);
 const _: () = assert!(MLA2_REC_BYTES % 4 == 0);
 const _: () = assert!(MLAE_REC_BYTES % 4 == 0);
+
+/// Sampling regime for `--necro-mix`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NecroMixRegime {
+    /// Symmetric Basic Necromancer (`[NECRO_BASIC; 2]`).
+    Basic,
+    /// Symmetric Arcane Necromancer (`[NECRO_ARCANE; 2]`).
+    Arcane,
+    /// Uniform symmetric specialist from `{zombie, deadly, ranged, flurry, mounted}`.
+    SymSpecialist,
+    /// Uniform symmetric variant from all 7 canonical Necromancers.
+    SymAny,
+    /// Uniform asymmetric pair `(p0 != p1)` drawn without replacement from all 7 variants.
+    AsymAny,
+    /// Explicit fixed `(p0, p1)` Necromancer pair.
+    Fixed([NecroSpec; 2]),
+}
+
+/// Backward-compatible default `--necro-mix` when unset (Basic Necros only).
+pub const DEFAULT_NECRO_MIX: &str = "basic:1";
+/// Track 2 balanced overnight `--necro-mix` preset (`#1376`).
+pub const TRACK2_NECRO_MIX: &str = "basic:0.25,arcane:0.15,sym_specialist:0.20,asym:0.40";
+
+/// Default normalized `(NecroMixRegime, weight)` mix (`basic:1`).
+pub fn default_necro_mix() -> Vec<(NecroMixRegime, f64)> {
+    vec![(NecroMixRegime::Basic, 1.0)]
+}
+
+/// Parse a `--necro-mix` specification (e.g. `"basic:1"`,
+/// `"basic:0.25,arcane:0.15,sym_specialist:0.20,asym:0.40"`,
+/// `"sym_any:0.40,asym_any:0.40,basic:0.20"`, or `"deadly_vs_basic:0.5,flurry:0.5"`).
+pub fn parse_necro_mix(spec: &str) -> Result<Vec<(NecroMixRegime, f64)>> {
+    let mut out = Vec::new();
+    let mut total = 0.0f64;
+    for raw in spec.split(',') {
+        let part = raw.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (kind_s, w_s) = part.split_once(':').ok_or_else(|| {
+            anyhow!("invalid --necro-mix entry '{part}' (expected regime:weight)")
+        })?;
+        let key = kind_s.trim().to_ascii_lowercase();
+        let regime = match key.as_str() {
+            "basic" | "sym_basic" => NecroMixRegime::Basic,
+            "arcane" | "sym_arcane" | "basic_def10" => NecroMixRegime::Arcane,
+            "sym_specialist" | "specialist" | "sym_spec" => NecroMixRegime::SymSpecialist,
+            "sym_any" | "sym" => NecroMixRegime::SymAny,
+            "asym" | "asym_any" | "asym_pair" => NecroMixRegime::AsymAny,
+            other => {
+                if let Some((a, b)) = other.split_once("_vs_").or_else(|| other.split_once('+')) {
+                    let n0 = NecroSpec::from_name(a).ok_or_else(|| {
+                        anyhow!("unknown necro '{a}' in --necro-mix entry '{part}'")
+                    })?;
+                    let n1 = NecroSpec::from_name(b).ok_or_else(|| {
+                        anyhow!("unknown necro '{b}' in --necro-mix entry '{part}'")
+                    })?;
+                    NecroMixRegime::Fixed([n0, n1])
+                } else if let Some(n) = NecroSpec::from_name(other) {
+                    NecroMixRegime::Fixed([n, n])
+                } else {
+                    bail!(
+                        "unknown --necro-mix regime '{other}' (expected basic|arcane|sym_specialist|sym_any|asym|asym_any|<necro>|<p0>_vs_<p1>)"
+                    );
+                }
+            }
+        };
+        let w: f64 = w_s
+            .trim()
+            .parse()
+            .map_err(|_| anyhow!("invalid --necro-mix weight '{w_s}' in '{part}'"))?;
+        ensure!(
+            w.is_finite() && w >= 0.0,
+            "--necro-mix weight must be finite and >= 0, got {w}"
+        );
+        if w > 0.0 {
+            out.push((regime, w));
+            total += w;
+        }
+    }
+    ensure!(
+        !out.is_empty() && total > 0.0,
+        "--necro-mix must specify at least one positive weight"
+    );
+    for (_, w) in &mut out {
+        *w /= total;
+    }
+    Ok(out)
+}
+
+/// Sample a `(P0, P1)` Necromancer pair from a normalized `--necro-mix`.
+pub fn sample_necro_mix<R: Rng + ?Sized>(
+    rng: &mut R,
+    mix: &[(NecroMixRegime, f64)],
+) -> [NecroSpec; 2] {
+    if mix.is_empty() {
+        return [NECRO_BASIC; 2];
+    }
+    let mut u = rng.gen::<f64>();
+    let mut chosen = mix.last().unwrap().0;
+    for &(r, w) in mix {
+        if u < w {
+            chosen = r;
+            break;
+        }
+        u -= w;
+    }
+    match chosen {
+        NecroMixRegime::Basic => [NECRO_BASIC; 2],
+        NecroMixRegime::Arcane => [NECRO_ARCANE; 2],
+        NecroMixRegime::SymSpecialist => {
+            let idx = rng.gen_range(0..NecroKind::SPECIALISTS.len());
+            let spec = NecroKind::SPECIALISTS[idx].spec();
+            [spec, spec]
+        }
+        NecroMixRegime::SymAny => {
+            let idx = rng.gen_range(0..NECRO_CATALOG.len());
+            let spec = NECRO_CATALOG[idx].spec;
+            [spec, spec]
+        }
+        NecroMixRegime::AsymAny => {
+            let n = NECRO_CATALOG.len();
+            let i0 = rng.gen_range(0..n);
+            let mut i1 = rng.gen_range(0..(n - 1));
+            if i1 >= i0 {
+                i1 += 1;
+            }
+            [NECRO_CATALOG[i0].spec, NECRO_CATALOG[i1].spec]
+        }
+        NecroMixRegime::Fixed(pair) => pair,
+    }
+}
 
 /// Default `--roster-mix` weights for `--arb-roster` self-play.
 pub const DEFAULT_ROSTER_MIX: &str = "techline_var:0.45,random:0.40,classic:0.10,asym4:0.05";
@@ -742,6 +888,8 @@ pub struct GenConfig {
     pub arb_roster: bool,
     /// Normalized `(RosterKind, weight)` mix sampled on each new game when [`Self::arb_roster`] is set.
     pub roster_mix: Vec<(RosterKind, f64)>,
+    /// Normalized `(NecroMixRegime, weight)` mix sampled on each new game (empty => Basic Necros).
+    pub necro_mix: Vec<(NecroMixRegime, f64)>,
 }
 
 impl GenConfig {
@@ -845,15 +993,19 @@ fn atomic_tmp_path(path: &Path) -> PathBuf {
 
 /// Write `pool` (oldest first), atomically.
 ///
-/// If any state in `pool` is non-canonical-classic, promotes ALL records in the
-/// batch to fixed-size `encode_state_v5()` so the `MOPN` stride is strictly uniform.
+/// If any state in `pool` has non-basic Necromancers, promotes ALL records to fixed-size
+/// `encode_state_v6()`; else if any state is non-canonical-classic, promotes ALL records
+/// to fixed-size `encode_state_v5()` so the `MOPN` stride is strictly uniform.
 pub fn save_pool(path: &Path, pool: &[StepState]) -> Result<()> {
-    let promote_v5 = pool.iter().any(|s| !s.real_base().is_canonical_classic());
+    let promote_v6 = pool.iter().any(|s| !s.real_base().has_basic_necros());
+    let promote_v5 = !promote_v6 && pool.iter().any(|s| !s.real_base().is_canonical_classic());
     let recs: Vec<Vec<u8>> = pool
         .iter()
         .map(|s| {
             let real = s.real_base();
-            if promote_v5 {
+            if promote_v6 {
+                real.encode_state_v6()
+            } else if promote_v5 {
                 real.encode_state_v5()
             } else {
                 Minions::encode_state(&real)
@@ -996,8 +1148,10 @@ pub fn save_carryover(path: &Path, meta: CarryoverMeta, games: &[CarriedGame]) -
         );
         if need_v2 {
             ensure!(
-                g.state.len() == STATE_BYTES || g.state.len() == STATE_BYTES_V5,
-                "carryover v2: state length {} != {STATE_BYTES} or {STATE_BYTES_V5}",
+                g.state.len() == STATE_BYTES
+                    || g.state.len() == STATE_BYTES_V5
+                    || g.state.len() == STATE_BYTES_V6,
+                "carryover v2: state length {} != {STATE_BYTES}, {STATE_BYTES_V5}, or {STATE_BYTES_V6}",
                 g.state.len()
             );
         } else {
@@ -1036,8 +1190,10 @@ pub fn save_carryover(path: &Path, meta: CarryoverMeta, games: &[CarriedGame]) -
         for (st, visits) in &g.final_pending {
             if need_v2 {
                 ensure!(
-                    st.len() == STATE_BYTES || st.len() == STATE_BYTES_V5,
-                    "carryover v2: final_pending state length {} != {STATE_BYTES} or {STATE_BYTES_V5}",
+                    st.len() == STATE_BYTES
+                        || st.len() == STATE_BYTES_V5
+                        || st.len() == STATE_BYTES_V6,
+                    "carryover v2: final_pending state length {} != {STATE_BYTES}, {STATE_BYTES_V5}, or {STATE_BYTES_V6}",
                     st.len()
                 );
             } else {
@@ -1164,8 +1320,11 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
     let meta = CarryoverMeta::from_flags(b[10])?;
     let rec_bytes = u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
     ensure!(
-        rec_bytes == REC_BYTES || rec_bytes == REC_BYTES_S16 || rec_bytes == MSTA_PENDING_BYTES,
-        "{}: carryover rec_bytes {rec_bytes} != expected {REC_BYTES} / {MSTA_PENDING_BYTES} (or legacy {REC_BYTES_S16})",
+        rec_bytes == REC_BYTES
+            || rec_bytes == REC_BYTES_S16
+            || rec_bytes == MSTA_PENDING_BYTES
+            || rec_bytes == MSTA_PENDING_BYTES_S18,
+        "{}: carryover rec_bytes {rec_bytes} != expected {REC_BYTES} / {MSTA_PENDING_BYTES} (or legacy {REC_BYTES_S16} / {MSTA_PENDING_BYTES_S18})",
         path.display()
     );
     let want_rec_bytes = expected.pending_rec_bytes();
@@ -1181,14 +1340,18 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
         ensure!(
             state_bytes == STATE_BYTES
                 || state_bytes == STATE_BYTES_V5
+                || state_bytes == STATE_BYTES_V6
                 || state_bytes == STATE_BYTES_V3
                 || state_bytes == STATE_BYTES_V2
                 || state_bytes == LEGACY_STATE_BYTES,
-            "{}: carryover state_bytes {state_bytes} != expected {STATE_BYTES} / {STATE_BYTES_V5} (or v3 {STATE_BYTES_V3} / v2 {STATE_BYTES_V2} / legacy {LEGACY_STATE_BYTES})",
+            "{}: carryover state_bytes {state_bytes} != expected {STATE_BYTES} / {STATE_BYTES_V5} / {STATE_BYTES_V6} (or v3 {STATE_BYTES_V3} / v2 {STATE_BYTES_V2} / legacy {LEGACY_STATE_BYTES})",
             path.display()
         );
     }
-    let upgrade = !var_state_len && state_bytes != STATE_BYTES && state_bytes != STATE_BYTES_V5;
+    let upgrade = !var_state_len
+        && state_bytes != STATE_BYTES
+        && state_bytes != STATE_BYTES_V5
+        && state_bytes != STATE_BYTES_V6;
     let game_count = u32::from_le_bytes(b[20..24].try_into().unwrap()) as usize;
 
     let mut pos = CARRYOVER_HEADER_BYTES;
@@ -1232,6 +1395,7 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
             ensure!(
                 l == STATE_BYTES
                     || l == STATE_BYTES_V5
+                    || l == STATE_BYTES_V6
                     || l == STATE_BYTES_V3
                     || l == STATE_BYTES_V2
                     || l == LEGACY_STATE_BYTES,
@@ -1252,7 +1416,9 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
         } else {
             raw_board_start.min(real.turn)
         };
-        let state = if upgrade || (st_len != STATE_BYTES && st_len != STATE_BYTES_V5) {
+        let state = if upgrade
+            || (st_len != STATE_BYTES && st_len != STATE_BYTES_V5 && st_len != STATE_BYTES_V6)
+        {
             Minions::encode_state(&real)
         } else {
             raw_state.to_vec()
@@ -1306,6 +1472,7 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
                 ensure!(
                     l == STATE_BYTES
                         || l == STATE_BYTES_V5
+                        || l == STATE_BYTES_V6
                         || l == STATE_BYTES_V3
                         || l == STATE_BYTES_V2
                         || l == LEGACY_STATE_BYTES,
@@ -1319,7 +1486,9 @@ pub fn load_carryover(path: &Path, expected: CarryoverMeta) -> Result<CarryoverL
             let st = take(&mut pos, f_len)?;
             let dec = Minions::decode_state(st)?;
             if !drop_final {
-                let norm = if upgrade || (f_len != STATE_BYTES && f_len != STATE_BYTES_V5) {
+                let norm = if upgrade
+                    || (f_len != STATE_BYTES && f_len != STATE_BYTES_V5 && f_len != STATE_BYTES_V6)
+                {
                     Minions::encode_state(&dec)
                 } else {
                     st.to_vec()
@@ -1386,12 +1555,15 @@ pub struct VarRec {
 /// Write `MVAR` variation records atomically:
 /// `[b"MVAR": 4B][state_len: u32 LE]`, then `[state: state_len][turn: u16 LE][value: f32 LE][source: u8][pad: u8]`.
 ///
-/// If a batch mixes canonical v4 (`STATE_BYTES`) and non-canonical v5 (`STATE_BYTES_V5`)
-/// records (e.g. under `--arb-roster --roster-mix`), promotes ALL records in the file to
-/// fixed-size `STATE_BYTES_V5` so the uniform stride invariant always holds.
+/// If a batch mixes canonical v4 (`STATE_BYTES`), v5 (`STATE_BYTES_V5`), and v6 (`STATE_BYTES_V6`)
+/// records (e.g. under `--arb-roster --roster-mix --necro-mix`), promotes ALL records in the file to
+/// the widest fixed-size format (`STATE_BYTES_V6` or `STATE_BYTES_V5`) so the uniform stride invariant always holds.
 pub fn save_mvar(path: &Path, recs: &[VarRec]) -> Result<()> {
-    let any_v5 = recs.iter().any(|r| r.state.len() == STATE_BYTES_V5);
-    let state_len = if any_v5 {
+    let any_v6 = recs.iter().any(|r| r.state.len() == STATE_BYTES_V6);
+    let any_v5 = !any_v6 && recs.iter().any(|r| r.state.len() == STATE_BYTES_V5);
+    let state_len = if any_v6 {
+        STATE_BYTES_V6
+    } else if any_v5 {
         STATE_BYTES_V5
     } else {
         recs.first().map_or(0, |r| r.state.len())
@@ -1402,6 +1574,11 @@ pub fn save_mvar(path: &Path, recs: &[VarRec]) -> Result<()> {
     for r in recs {
         if r.state.len() == state_len {
             b.extend_from_slice(&r.state);
+        } else if any_v6 {
+            let dec = Minions::decode_state(&r.state)?;
+            let v6 = dec.encode_state_v6();
+            debug_assert_eq!(v6.len(), STATE_BYTES_V6);
+            b.extend_from_slice(&v6);
         } else if any_v5 {
             let dec = Minions::decode_state(&r.state)?;
             let v5 = dec.encode_state_v5();
@@ -1617,14 +1794,16 @@ pub fn build_var_pool(cfg: &VarPoolConfig) -> Result<VarPoolSummary> {
             ensure!(
                 r.state.len() == STATE_BYTES
                     || r.state.len() == STATE_BYTES_V5
+                    || r.state.len() == STATE_BYTES_V6
                     || r.state.len() == STATE_BYTES_V3
                     || r.state.len() == STATE_BYTES_V2
                     || r.state.len() == LEGACY_STATE_BYTES,
-                "{}: MVAR state_len {} != expected {} / {} (or v3 {} / v2 {} / legacy {})",
+                "{}: MVAR state_len {} != expected {} / {} / {} (or v3 {} / v2 {} / legacy {})",
                 path.display(),
                 r.state.len(),
                 STATE_BYTES,
                 STATE_BYTES_V5,
+                STATE_BYTES_V6,
                 STATE_BYTES_V3,
                 STATE_BYTES_V2,
                 LEGACY_STATE_BYTES
@@ -1633,7 +1812,10 @@ pub fn build_var_pool(cfg: &VarPoolConfig) -> Result<VarPoolSummary> {
             if t == 0 || t >= max_t || !r.value.is_finite() {
                 continue;
             }
-            let state = if r.state.len() != STATE_BYTES && r.state.len() != STATE_BYTES_V5 {
+            let state = if r.state.len() != STATE_BYTES
+                && r.state.len() != STATE_BYTES_V5
+                && r.state.len() != STATE_BYTES_V6
+            {
                 Minions::encode_state(&Minions::decode_state(&r.state)?)
             } else {
                 r.state
@@ -2139,9 +2321,14 @@ impl RosterChunkBuf {
     }
 }
 
-/// Encode one canonical `MLRS` (200B) entry from `(roster, avail_canon)` where
-/// `avail_canon = [avail_p0, avail_p1]` in game-canonical perspective.
-pub fn encode_mlrs_entry(roster: RosterRef, avail_canon: [u32; 2]) -> [u8; MLRS_REC_BYTES] {
+/// Encode one canonical `MLRS` v2 (`220B`) entry from `(roster, avail_canon, necros_canon)` where
+/// `avail_canon = [avail_p0, avail_p1]` and `necros_canon = [necro_p0, necro_p1]` in game-canonical
+/// perspective (exact parity with `python/minions_lattice_learner.py` `MLRS_V2_DTYPE`).
+pub fn encode_mlrs_entry(
+    roster: RosterRef,
+    avail_canon: [u32; 2],
+    necros_canon: [NecroSpec; 2],
+) -> [u8; MLRS_REC_BYTES] {
     let mut out = [0u8; MLRS_REC_BYTES];
     out[0..4].copy_from_slice(&avail_canon[0].to_le_bytes());
     out[4..8].copy_from_slice(&avail_canon[1].to_le_bytes());
@@ -2149,19 +2336,28 @@ pub fn encode_mlrs_entry(roster: RosterRef, avail_canon: [u32; 2]) -> [u8; MLRS_
         let off = 8 + s * 8;
         out[off..off + 8].copy_from_slice(&def.to_bytes());
     }
+    out[200..208].copy_from_slice(&necros_canon[0].def.to_bytes());
+    out[208..216].copy_from_slice(&necros_canon[1].def.to_bytes());
+    out[216] = necros_canon[0].base_income;
+    out[217] = necros_canon[0].extra_zombies;
+    out[218] = necros_canon[1].base_income;
+    out[219] = necros_canon[1].extra_zombies;
     out
 }
 
-/// Extract canonical game `(avail_p0, avail_p1)` and mover `side` (`0=P0, 1=P1`) from `s`.
+/// Extract canonical game `(avail_p0, avail_p1, necro_p0, necro_p1)` and mover `side` (`0=P0, 1=P1`) from `s`.
 #[inline]
 pub fn canonical_roster_entry(s: &StepState) -> ([u8; MLRS_REC_BYTES], u8) {
     let side = u8::from(s.flipped);
-    let avail_canon = if s.flipped {
-        [s.base.avail[1], s.base.avail[0]]
+    let (avail_canon, necros_canon) = if s.flipped {
+        (
+            [s.base.avail[1], s.base.avail[0]],
+            [s.base.necros[1], s.base.necros[0]],
+        )
     } else {
-        s.base.avail
+        (s.base.avail, s.base.necros)
     };
-    (encode_mlrs_entry(s.base.roster, avail_canon), side)
+    (encode_mlrs_entry(s.base.roster, avail_canon, necros_canon), side)
 }
 
 /// Append one `MSTA` (`t1/chunk_*.bin`) record (`340B` at `N=10` / `240B` at `N=7`).
@@ -2389,7 +2585,7 @@ impl ChunkWriter {
             Self::write(
                 &stem.with_extension("rosters"),
                 MLRS_MAGIC,
-                ARB_BIN_VERSION,
+                MLRS_VERSION,
                 rosters.buf.len() / MLRS_REC_BYTES,
                 MLRS_REC_BYTES,
                 &rosters.buf,
@@ -2806,6 +3002,7 @@ struct Worker<'a> {
     arb_data: bool,
     /// Normalized roster-mix distribution used by `start_state` when `cfg.arb_roster` is set.
     roster_mix: Vec<(RosterKind, f64)>,
+    necro_mix: Vec<(NecroMixRegime, f64)>,
     /// Whether the evaluating model needs the Wave 1 affine `match_equity` wrapper
     /// (`true` for 16-scalar nets, `false` for native 22-scalar multi-point nets).
     use_match_equity: bool,
@@ -3081,6 +3278,10 @@ impl Worker<'_> {
             }
             let (roster, avail) = sample_roster(&mut self.rng, kind);
             s = s.with_roster(roster, avail);
+        }
+        if !self.necro_mix.is_empty() {
+            let necros = sample_necro_mix(&mut self.rng, &self.necro_mix);
+            s = s.with_necros(necros);
         }
         if self.cfg.random_start_parity && self.rng.gen::<bool>() {
             s.turn = 1;
@@ -8048,6 +8249,7 @@ fn make_worker_with<'a>(
     } else {
         cfg.roster_mix.clone()
     };
+    let necro_mix = cfg.necro_mix.clone();
     Worker {
         cfg,
         c,
@@ -8225,6 +8427,7 @@ fn make_worker_with<'a>(
         lview_v2,
         arb_data,
         roster_mix,
+        necro_mix,
         use_match_equity: true,
         allow_exile: true,
         lv_t1_pending: Default::default(),
@@ -9676,7 +9879,7 @@ fn first_turn_only() -> bool {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::env;
+    use std::env::{self, var as env_var};
     use std::fs::{self, create_dir_all, read as fs_read, read_to_string, write as fs_write};
     use std::io::Write;
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -9694,24 +9897,26 @@ mod tests {
 
     use super::{
         atomic_tmp_path, boltzmann_q_tau, build_var_pool, canonical_roster_entry,
-        clamp_reset_turn_cap, decided_turn_ok, default_roster_mix, effective_temp1_dir1,
-        encode_mla2_record, encode_mlae_record, encode_msta_record, encode_turn_lv, generate,
-        is_decided_turn, latgen_mem_enabled, load_carryover, load_mvar, load_pool, make_worker,
-        outcome_z, parse_mp_probs, parse_roster_mix, pick_boltzmann_q, pick_root_child,
-        played_turns, req_is_t1, rooted_phase, save_carryover, save_mvar, save_pool,
+        clamp_reset_turn_cap, decided_turn_ok, default_necro_mix, default_roster_mix,
+        effective_temp1_dir1, encode_mla2_record, encode_mlae_record, encode_mlrs_entry,
+        encode_msta_record, encode_turn_lv, generate, is_decided_turn, latgen_mem_enabled,
+        load_carryover, load_mvar, load_pool, make_worker, outcome_z, parse_mp_probs,
+        parse_necro_mix, parse_roster_mix, pick_boltzmann_q, pick_root_child, played_turns,
+        req_is_t1, rooted_phase, sample_necro_mix, save_carryover, save_mvar, save_pool,
         select_stage_balanced, t1_batch_should_send, t1_quota_progress, terminal_winner_turn,
         var_early_mult_at, var_pool_quotas, CarriedGame, CarryoverMeta, ChunkWriter, DecidedState,
-        EvenBidScreen, GenConfig, GenCounters, Next, Req, RootedGroup, RootedPool, Task,
-        VarPoolConfig, VarRec, Worker, WorkerAbortGuard, ARB_BIN_VERSION,
-        CARRYOVER_FLAG_ARB_ROSTER, CARRYOVER_MAGIC, CARRYOVER_VERSION, DEFAULT_ROSTER_MIX,
-        E_REC_BYTES, E_REC_BYTES_S16, HANDICAP_MEAN, MLA2_MAGIC, MLA2_REC_BYTES, MLAE_MAGIC,
-        MLAE_REC_BYTES, MLRS_MAGIC, MLRS_REC_BYTES, MSTA_MAGIC, MSTA_REC_BYTES, MVAR_MAGIC,
+        EvenBidScreen, GenConfig, GenCounters, NecroMixRegime, Next, Req, RootedGroup, RootedPool,
+        Task, VarPoolConfig, VarRec, Worker, WorkerAbortGuard, ARB_BIN_VERSION,
+        CARRYOVER_FLAG_ARB_ROSTER, CARRYOVER_MAGIC, CARRYOVER_VERSION, DEFAULT_NECRO_MIX,
+        DEFAULT_ROSTER_MIX, E_REC_BYTES, E_REC_BYTES_S16, HANDICAP_MEAN, MLA2_MAGIC,
+        MLA2_REC_BYTES, MLAE_MAGIC, MLAE_REC_BYTES, MLRS_MAGIC, MLRS_REC_BYTES, MLRS_V1_REC_BYTES,
+        MLRS_VERSION, MSTA_MAGIC, MSTA_PENDING_BYTES_S18, MSTA_REC_BYTES, MVAR_MAGIC,
         OLD_REC_BYTES, OLD_REC_BYTES_S16, T2_KID_BYTES, T2_REC_BYTES, T2_REC_BYTES_S16,
-        VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
+        TRACK2_NECRO_MIX, VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
     };
     use crate::game::{
         Minions, MinionsState, LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES, STATE_BYTES_V2,
-        STATE_BYTES_V3, STATE_BYTES_V5,
+        STATE_BYTES_V3, STATE_BYTES_V5, STATE_BYTES_V6,
     };
     use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{
@@ -9743,7 +9948,9 @@ mod tests {
     use crate::units::{
         sample_roster, Attack, RosterKind, Unit, UnitDef, UnitTable, ADOPTED_CATALOG, CAT_CERBERUS,
         CAT_HAUNT, CAT_HORROR, CAT_SORCERER, CAT_VOID, CAT_WIGHT, CLASSIC_AVAIL, FLAG2_BLINK,
-        FLAG2_FLURRY, FLAG_OCCUPIED, FLAG_PERSISTENT, FLAG_UNSUMMON, MAX_ROSTER_SLOTS, NUM_UNITS,
+        FLAG2_FLURRY, FLAG_OCCUPIED, FLAG_PERSISTENT, FLAG_UNSUMMON, MAX_ROSTER_SLOTS,
+        NECRO_ARCANE, NECRO_BASIC, NECRO_CATALOG, NECRO_DEADLY, NECRO_FLURRY, NECRO_MOUNTED,
+        NECRO_RANGED, NECRO_ZOMBIE, NUM_UNITS,
     };
 
     struct TempDir(PathBuf);
@@ -9936,6 +10143,7 @@ mod tests {
             std_map_frac: 0.0,
             arb_roster: false,
             roster_mix: Vec::new(),
+            necro_mix: Vec::new(),
         }
     }
 
@@ -15278,16 +15486,17 @@ mod tests {
 
     #[test]
     fn arb24_golden_binary_contract_roundtrip() {
-        // Exact frozen byte sizes from #1239 for board10 (NUM_CELLS=100) and 7x7 (NUM_CELLS=49).
-        assert_eq!(MLRS_REC_BYTES, 200);
+        // Exact frozen byte sizes from #1376/#1386 for board10 (NUM_CELLS=100) and 7x7 (NUM_CELLS=49).
+        assert_eq!(MLRS_V1_REC_BYTES, 200);
+        assert_eq!(MLRS_REC_BYTES, 220);
         if NUM_CELLS == 100 {
-            assert_eq!(MSTA_REC_BYTES, 340);
-            assert_eq!(MLA2_REC_BYTES, 660);
-            assert_eq!(MLAE_REC_BYTES, 340);
+            assert_eq!(MSTA_REC_BYTES, 356);
+            assert_eq!(MLA2_REC_BYTES, 692);
+            assert_eq!(MLAE_REC_BYTES, 356);
         } else {
-            assert_eq!(MSTA_REC_BYTES, 240);
-            assert_eq!(MLA2_REC_BYTES, 456);
-            assert_eq!(MLAE_REC_BYTES, 240);
+            assert_eq!(MSTA_REC_BYTES, 256);
+            assert_eq!(MLA2_REC_BYTES, 488);
+            assert_eq!(MLAE_REC_BYTES, 256);
         }
 
         // Build a custom roster with high slots (15, 23) + asymmetric canonical avail.
@@ -15364,9 +15573,10 @@ mod tests {
         assert_eq!(u32::from_le_bytes(msta_raw[12..16].try_into().unwrap()), MSTA_REC_BYTES as u32);
         assert_eq!(msta_raw.len(), 16 + 2 * MSTA_REC_BYTES);
         assert_eq!(&mlrs_raw[0..4], MLRS_MAGIC);
+        assert_eq!(u32::from_le_bytes(mlrs_raw[4..8].try_into().unwrap()), MLRS_VERSION);
         assert_eq!(u32::from_le_bytes(mlrs_raw[8..12].try_into().unwrap()), 1);
-        assert_eq!(u32::from_le_bytes(mlrs_raw[12..16].try_into().unwrap()), 200);
-        assert_eq!(&mlrs_raw[16..216], &mlrs0);
+        assert_eq!(u32::from_le_bytes(mlrs_raw[12..16].try_into().unwrap()), 220);
+        assert_eq!(&mlrs_raw[16..16 + MLRS_REC_BYTES], &mlrs0);
 
         // Verify exact MSTA field byte offsets on record 0:
         let r0 = &msta_raw[16..16 + MSTA_REC_BYTES];
@@ -15382,7 +15592,7 @@ mod tests {
         let off_rboard = 20 + N_GLOBAL_SCALARS * 4;
         let off_rterr = off_rboard + NUM_CELLS;
         let off_rreinf = off_rterr + NUM_CELLS;
-        assert_eq!(off_rboard, 92);
+        assert_eq!(off_rboard, 108);
         assert_eq!(&r0[off_rboard..off_rterr], &t0.rboard);
         assert_eq!(&r0[off_rterr..off_rreinf], &t0.rterr);
         assert_eq!(r0[off_rreinf + 15 * 2], 2);
@@ -15426,7 +15636,7 @@ mod tests {
         assert_eq!(f32::from_le_bytes(m2[12..16].try_into().unwrap()), 42.0); // n
         assert_eq!(f32::from_le_bytes(m2[16..20].try_into().unwrap()), 0.55); // q
         let m2_rboard = 20 + 2 * N_GLOBAL_SCALARS * 4;
-        assert_eq!(m2_rboard, 164);
+        assert_eq!(m2_rboard, 196);
         assert_eq!(&m2[m2_rboard..m2_rboard + NUM_CELLS], &t0.rboard);
 
         // Verify MLAE (kind=0 root + kind=1 decl).
@@ -16038,5 +16248,309 @@ mod tests {
         assert_eq!(c.rooted_abandoned.load(Relaxed), 1);
         assert_eq!(c.rooted_timed_out.load(Relaxed), 1);
         assert_eq!(c.t2_records.load(Relaxed), 0, "abandoned straggler must not write partial T2 record");
+    }
+
+    #[test]
+    fn necro_mlrs_v2_s22_records_carryover_pool_mvar_and_mix() {
+        // 1. Exact binary record sizes matching python/minions_lattice_learner.py.
+        assert_eq!(MLRS_VERSION, 2);
+        assert_eq!(MLRS_V1_REC_BYTES, 200);
+        assert_eq!(MLRS_REC_BYTES, 220);
+        assert_eq!(N_GLOBAL_SCALARS, 22);
+        #[cfg(feature = "board10")]
+        {
+            assert_eq!(MSTA_REC_BYTES, 356);
+            assert_eq!(MLA2_REC_BYTES, 692);
+            assert_eq!(MLAE_REC_BYTES, 356);
+        }
+        #[cfg(not(feature = "board10"))]
+        {
+            assert_eq!(MSTA_REC_BYTES, 256);
+            assert_eq!(MLA2_REC_BYTES, 488);
+            assert_eq!(MLAE_REC_BYTES, 256);
+        }
+
+        // 2. MLRS v2 canonical entry: side=0 vs side=1 un-flips both avail and necros.
+        let mut rng = ChaCha8Rng::seed_from_u64(0x9EC2_0001);
+        let (roster, avail) = sample_roster(&mut rng, RosterKind::Asym4);
+        let (gy, water) = generate_random_map(&mut rng, true);
+        let mut st0 = MinionsState::with_map_and_bid(3, gy, water)
+            .with_roster(roster, avail)
+            .with_necros([NECRO_DEADLY, NECRO_ZOMBIE]);
+        st0.side = 0;
+        let ss0 = StepState::begin(&st0, 42);
+        let (e0, s0_flag) = canonical_roster_entry(&ss0);
+        assert_eq!(s0_flag, 0);
+        assert_eq!(e0, encode_mlrs_entry(roster, avail, [NECRO_DEADLY, NECRO_ZOMBIE]));
+        assert_eq!(&e0[200..208], &NECRO_DEADLY.def.to_bytes());
+        assert_eq!(&e0[208..216], &NECRO_ZOMBIE.def.to_bytes());
+        assert_eq!(&e0[216..220], &[2u8, 0, 2, 1]);
+
+        let mut st1 = st0.clone();
+        st1.side = 1;
+        let ss1 = StepState::begin(&st1, 43);
+        assert!(ss1.flipped);
+        assert_eq!(ss1.base.necros, [NECRO_ZOMBIE, NECRO_DEADLY]);
+        let (e1, s1_flag) = canonical_roster_entry(&ss1);
+        assert_eq!(s1_flag, 1);
+        assert_eq!(e1, e0, "side=1 canonical entry must un-flip both avail and necros");
+
+        // 3. ChunkWriter flushes MLRS v2 (220B) alongside MSTA / MLA2 / MLAE s22 chunks.
+        let td = tempdir().unwrap();
+        let dump_dir: Option<PathBuf> = env_var("NECRO_RUST_DUMP_DIR").ok().map(PathBuf::from);
+        let root_out = dump_dir.clone().unwrap_or_else(|| td.path().to_path_buf());
+        let dir_t1 = root_out.join("t1");
+        let dir_t2 = root_out.join("t2");
+        let dir_ev = root_out.join("eval");
+        create_dir_all(&dir_t1).unwrap();
+        create_dir_all(&dir_t2).unwrap();
+        create_dir_all(&dir_ev).unwrap();
+
+        let mut w_t1 = ChunkWriter::new(
+            dir_t1.clone(),
+            0,
+            MSTA_MAGIC,
+            ARB_BIN_VERSION,
+            MSTA_REC_BYTES,
+            4,
+        )
+        .with_rosters();
+        let rid0 = w_t1.intern_roster(e0).unwrap();
+        assert_eq!(rid0, 0);
+        let turn0 = arb_turn_inputs(&st0);
+        let node0 = arb_node_inputs(&ss0);
+        encode_msta_record(rid0, 0, 0, 128, 1, 1, 0.25, 0.15, &turn0, &mut w_t1.buf);
+        assert_eq!(w_t1.buf.len(), MSTA_REC_BYTES);
+        w_t1.added().unwrap();
+        let turn1 = arb_turn_inputs(&ss1.base);
+        let rid1 = w_t1.intern_roster(e1).unwrap();
+        assert_eq!(rid1, rid0);
+        encode_msta_record(rid1, 1, 0, 96, 2, 0, -0.30, -0.10, &turn1, &mut w_t1.buf);
+        w_t1.added().unwrap();
+        w_t1.flush().unwrap();
+
+        let mut w_t2 = ChunkWriter::new(
+            dir_t2.clone(),
+            0,
+            MLA2_MAGIC,
+            ARB_BIN_VERSION,
+            MLA2_REC_BYTES,
+            4,
+        )
+        .with_rosters();
+        w_t2.side = Some((b"MLTK", Vec::new(), T2_KID_BYTES));
+        let rid_t2 = w_t2.intern_roster(e0).unwrap();
+        encode_mla2_record(rid_t2, 0, 0, 0, 1, 1, 64.0, 0.20, &turn0, &node0, &mut w_t2.buf);
+        assert_eq!(w_t2.buf.len(), MLA2_REC_BYTES);
+        if let Some((_, side, _)) = w_t2.side.as_mut() {
+            side.push(0u8);
+            side.push(3u8);
+            side.extend_from_slice(&0u16.to_le_bytes());
+            side.extend_from_slice(&16.0f32.to_le_bytes());
+            side.extend_from_slice(&0.2f32.to_le_bytes());
+        }
+        assert_eq!(w_t2.side.as_ref().unwrap().1.len(), T2_KID_BYTES);
+        w_t2.added().unwrap();
+        w_t2.flush().unwrap();
+
+        let mut w_ev = ChunkWriter::new(
+            dir_ev.clone(),
+            0,
+            MLAE_MAGIC,
+            ARB_BIN_VERSION,
+            MLAE_REC_BYTES,
+            4,
+        )
+        .with_rosters();
+        let rid_ev = w_ev.intern_roster(e0).unwrap();
+        encode_mlae_record(
+            0,
+            0,
+            rid_ev,
+            [0.25, 0.10, -0.20, 0.50],
+            &turn0.rscal,
+            &turn0.rboard,
+            &turn0.rterr,
+            &turn0.rreinf,
+            &mut w_ev.buf,
+        );
+        assert_eq!(w_ev.buf.len(), MLAE_REC_BYTES);
+        w_ev.added().unwrap();
+        w_ev.flush().unwrap();
+
+        let mlrs_bytes = fs_read(dir_t1.join("chunk_0_00000.rosters")).unwrap();
+        assert_eq!(&mlrs_bytes[0..4], MLRS_MAGIC);
+        assert_eq!(u32::from_le_bytes(mlrs_bytes[4..8].try_into().unwrap()), MLRS_VERSION);
+        assert_eq!(u32::from_le_bytes(mlrs_bytes[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(mlrs_bytes[12..16].try_into().unwrap()), MLRS_REC_BYTES as u32);
+        assert_eq!(&mlrs_bytes[16..16 + MLRS_REC_BYTES], &e0);
+
+        let msta_bytes = fs_read(dir_t1.join("chunk_0_00000.bin")).unwrap();
+        assert_eq!(&msta_bytes[0..4], MSTA_MAGIC);
+        assert_eq!(u32::from_le_bytes(msta_bytes[4..8].try_into().unwrap()), ARB_BIN_VERSION);
+        assert_eq!(u32::from_le_bytes(msta_bytes[12..16].try_into().unwrap()), MSTA_REC_BYTES as u32);
+
+        // 4. Carryover v2 with STATE_BYTES_V6 + legacy s18 pending drop.
+        let mut st_arcane = MinionsState::with_map_and_bid(3, gy, water)
+            .with_roster(roster, avail)
+            .with_necros([NECRO_ARCANE, NECRO_FLURRY]);
+        st_arcane.turn = 4;
+        st_arcane.money = [9, 6];
+        let raw_v6 = st_arcane.encode_state_v6();
+        assert_eq!(raw_v6.len(), STATE_BYTES_V6);
+
+        let car_path = td.path().join("carryover.bin");
+        let meta = CarryoverMeta {
+            lview: true,
+            lview_v2: true,
+            t1_final: false,
+            arb_roster: true,
+        };
+        let pending_len = MSTA_REC_BYTES + MLRS_REC_BYTES;
+        let carried = vec![CarriedGame {
+            salt: 999,
+            gens_carried: 1,
+            board_start_turn: 0,
+            state: raw_v6.clone(),
+            lv_pending: vec![(vec![0xABu8; pending_len], 0)],
+            final_pending: Vec::new(),
+            glog_turns: Vec::new(),
+        }];
+        save_carryover(&car_path, meta, &carried).unwrap();
+        let loaded = load_carryover(&car_path, meta).unwrap();
+        assert_eq!(loaded.games.len(), 1);
+        let decoded_car = Minions::decode_state(&loaded.games[0].state).unwrap();
+        assert_eq!(decoded_car.necros, [NECRO_ARCANE, NECRO_FLURRY]);
+        assert_eq!(loaded.games[0].lv_pending.len(), 1);
+        assert_eq!(loaded.games[0].lv_pending[0].0.len(), pending_len);
+
+        // Legacy s18 pending in carryover: state still loads, stale s18 pending dropped cleanly.
+        let car_s18_path = td.path().join("carryover_s18.bin");
+        let raw_st0 = st0.encode_state_v6();
+        let mut legacy_mcar = Vec::new();
+        legacy_mcar.extend_from_slice(CARRYOVER_MAGIC);
+        legacy_mcar.extend_from_slice(&CARRYOVER_VERSION.to_le_bytes());
+        legacy_mcar.extend_from_slice(&(NUM_CELLS as u16).to_le_bytes());
+        legacy_mcar.push(meta.to_flags());
+        legacy_mcar.push(0u8);
+        legacy_mcar.extend_from_slice(&(MSTA_PENDING_BYTES_S18 as u32).to_le_bytes());
+        legacy_mcar.extend_from_slice(&0u32.to_le_bytes());
+        legacy_mcar.extend_from_slice(&1u32.to_le_bytes());
+        legacy_mcar.extend_from_slice(&777u64.to_le_bytes());
+        legacy_mcar.extend_from_slice(&1u16.to_le_bytes());
+        legacy_mcar.extend_from_slice(&0u16.to_le_bytes());
+        legacy_mcar.extend_from_slice(&(raw_st0.len() as u32).to_le_bytes());
+        legacy_mcar.extend_from_slice(&raw_st0);
+        legacy_mcar.extend_from_slice(&1u32.to_le_bytes());
+        legacy_mcar.push(0u8);
+        legacy_mcar.extend_from_slice(&vec![0xCDu8; MSTA_PENDING_BYTES_S18]);
+        legacy_mcar.extend_from_slice(&0u32.to_le_bytes());
+        legacy_mcar.extend_from_slice(&0u32.to_le_bytes());
+        fs_write(&car_s18_path, &legacy_mcar).unwrap();
+        let loaded_s18 = load_carryover(&car_s18_path, meta).unwrap();
+        assert_eq!(loaded_s18.games.len(), 1);
+        let decoded_s18 = Minions::decode_state(&loaded_s18.games[0].state).unwrap();
+        assert_eq!(decoded_s18.necros, [NECRO_DEADLY, NECRO_ZOMBIE]);
+        assert!(
+            loaded_s18.games[0].lv_pending.is_empty(),
+            "stale s18 pending must be dropped cleanly"
+        );
+        assert_eq!(loaded_s18.dropped_pending_records, 1);
+
+        // 5. MOPN pool and MVAR var-pool preserve v6 Necros (including mixed v4/v5/v6 promotion).
+        let pool_path = td.path().join("pool.bin");
+        let ss_arc = StepState::begin(&st_arcane, 55);
+        save_pool(&pool_path, &[ss0.clone(), ss_arc.clone()]).unwrap();
+        let loaded_pool = load_pool(&pool_path).unwrap();
+        assert_eq!(loaded_pool.len(), 2);
+        assert_eq!(loaded_pool[0].real_base().necros, [NECRO_DEADLY, NECRO_ZOMBIE]);
+        assert_eq!(loaded_pool[1].real_base().necros, [NECRO_ARCANE, NECRO_FLURRY]);
+
+        let mvar_path = td.path().join("var.mvar");
+        let vrec_v6 = VarRec {
+            state: raw_v6,
+            turn: 4,
+            value: 0.12,
+            source: VAR_SRC_T1,
+        };
+        let raw_classic = Minions::encode_state(&MinionsState::with_bid(3));
+        let vrec_v4 = VarRec {
+            state: raw_classic,
+            turn: 2,
+            value: 0.05,
+            source: VAR_SRC_T2,
+        };
+        save_mvar(&mvar_path, &[vrec_v4, vrec_v6]).unwrap();
+        let mvar_loaded = load_mvar(&mvar_path).unwrap();
+        assert_eq!(mvar_loaded.len(), 2);
+        assert_eq!(mvar_loaded[0].state.len(), STATE_BYTES_V6);
+        assert_eq!(mvar_loaded[1].state.len(), STATE_BYTES_V6);
+        assert_eq!(
+            Minions::decode_state(&mvar_loaded[0].state).unwrap().necros,
+            [NECRO_BASIC, NECRO_BASIC]
+        );
+        assert_eq!(
+            Minions::decode_state(&mvar_loaded[1].state).unwrap().necros,
+            [NECRO_ARCANE, NECRO_FLURRY]
+        );
+
+        // 6. --necro-mix parser, presets, sampler, and Worker::start_state integration.
+        assert_eq!(DEFAULT_NECRO_MIX, "basic:1");
+        let def_mix = default_necro_mix();
+        assert_eq!(def_mix, vec![(NecroMixRegime::Basic, 1.0)]);
+        let track2_mix = parse_necro_mix(TRACK2_NECRO_MIX).unwrap();
+        assert_eq!(track2_mix.len(), 4);
+        assert_eq!(
+            parse_necro_mix("deadly_vs_zombie:1").unwrap(),
+            vec![(NecroMixRegime::Fixed([NECRO_DEADLY, NECRO_ZOMBIE]), 1.0)]
+        );
+        assert_eq!(
+            parse_necro_mix("flurry:1").unwrap(),
+            vec![(NecroMixRegime::Fixed([NECRO_FLURRY, NECRO_FLURRY]), 1.0)]
+        );
+        assert_eq!(
+            parse_necro_mix("sym_any:0.5,asym_any:0.5").unwrap(),
+            vec![
+                (NecroMixRegime::SymAny, 0.5),
+                (NecroMixRegime::AsymAny, 0.5),
+            ]
+        );
+        assert!(parse_necro_mix("bogus:1").is_err());
+        assert!(parse_necro_mix("basic:0").is_err());
+
+        let mut seen_asym = false;
+        let mut seen_sym_spec = false;
+        let mut seen_names = HashSet::new();
+        for _ in 0..200 {
+            let [n0, n1] = sample_necro_mix(&mut rng, &track2_mix);
+            assert!(n0.is_valid() && n1.is_valid());
+            seen_names.insert(n0.name());
+            seen_names.insert(n1.name());
+            if n0 != n1 {
+                seen_asym = true;
+            } else if n0 != NECRO_BASIC && n0 != NECRO_ARCANE {
+                seen_sym_spec = true;
+            }
+        }
+        assert!(seen_asym, "TRACK2_NECRO_MIX must sample asymmetric pairs");
+        assert!(seen_sym_spec, "TRACK2_NECRO_MIX must sample symmetric specialists");
+        assert_eq!(seen_names.len(), NECRO_CATALOG.len(), "all 7 Necros must be sampled");
+        assert_eq!(
+            sample_necro_mix(
+                &mut rng,
+                &[(NecroMixRegime::Fixed([NECRO_MOUNTED, NECRO_RANGED]), 1.0)],
+            ),
+            [NECRO_MOUNTED, NECRO_RANGED]
+        );
+
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.from_start = true;
+        cfg.necro_mix = parse_necro_mix("deadly_vs_zombie:1").unwrap();
+        create_dir_all(cfg.out.join("t1")).unwrap();
+        create_dir_all(cfg.out.join("t2")).unwrap();
+        let cnt = GenCounters::default();
+        let mut wk = make_worker(&cfg, 3, false, 0, &cfg.out.join("t1"), &cfg.out.join("t2"), &cnt);
+        let st_wk = wk.start_state(3, 123);
+        assert_eq!(st_wk.real_base().necros, [NECRO_DEADLY, NECRO_ZOMBIE]);
     }
 }

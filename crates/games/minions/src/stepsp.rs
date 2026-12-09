@@ -39,7 +39,9 @@ use serde_json::{json, Value};
 use crate::bfs::{Evaluator, Params, SearchStats, Tree};
 use crate::bitboard::Bb;
 use crate::game::{Minions, MinionsState, BID_MAX, BID_MIN, MAX_TURNS};
-use crate::latgen::{lattice_bid_on_map_cap, pick_ordinal};
+use crate::latgen::{
+    lattice_bid_on_map_cap, parse_necro_mix, pick_ordinal, sample_necro_mix, NecroMixRegime,
+};
 use crate::lattice::{ExpandReq, Kind, Lattice, LatticeEval, Need};
 use crate::lattice_ui::{board_hex, turn_label_node};
 use crate::lview::NET_SLOTS;
@@ -52,7 +54,8 @@ use crate::steps::{
 use crate::tier1::{T1Params, Tier1};
 use crate::turn::{realize, TurnSpec};
 use crate::units::{
-    asym4_kw_vs_rg_roster, classic_roster, sample_roster, RosterKind, RosterRef,
+    asym4_kw_vs_rg_roster, classic_roster, sample_roster, NecroSpec, RosterKind, RosterRef,
+    NECRO_BASIC, NECRO_CATALOG,
 };
 
 pub const REC_BYTES_S16: usize = 16 + 2 * MAX_ACTIVE + 4 * N_SCALARS_S16; // 272 at 7x7
@@ -2384,14 +2387,57 @@ enum MatchStart {
         state: MinionsState,
         bid: Option<i16>,
     },
-    /// Turn-0 opening on `(graveyards, water, roster, avail)` that still needs opening bidding
+    /// Turn-0 opening on `(graveyards, water, roster, avail, necros)` that still needs opening bidding
     /// (`opening_turns == 0 && opening_max == 0`).
     BidOnMap {
         graveyards: Bb,
         water: Bb,
         roster: RosterRef,
         avail: [u32; 2],
+        necros: [NecroSpec; 2],
     },
+}
+
+/// Parse `--eval-necros SPEC` (same syntax as `--necro-mix`) into normalized `(NecroMixRegime, weight)` pairs.
+pub fn parse_eval_necros(spec: &str) -> Result<Vec<(NecroMixRegime, f64)>> {
+    parse_necro_mix(spec)
+}
+
+/// Deterministically assign `pairs` pairs across `spec` Necro regimes via largest-remainder quotas,
+/// interleaved round-robin so every prefix and chunk is balanced across regimes.
+pub fn plan_pair_necros(pairs: usize, spec: &[(NecroMixRegime, f64)]) -> Vec<NecroMixRegime> {
+    if pairs == 0 || spec.is_empty() {
+        return Vec::new();
+    }
+    let w_sum: f64 = spec.iter().map(|&(_, w)| w).sum();
+    let mut quotas = vec![0usize; spec.len()];
+    let mut fracs: Vec<(usize, f64)> = Vec::with_capacity(spec.len());
+    let mut used = 0usize;
+    for (i, &(_, w)) in spec.iter().enumerate() {
+        let exact = (pairs as f64) * w / w_sum;
+        let fl = exact.floor() as usize;
+        quotas[i] = fl;
+        used += fl;
+        fracs.push((i, exact - fl as f64));
+    }
+    fracs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for &(i, _) in fracs.iter().take(pairs.saturating_sub(used)) {
+        quotas[i] += 1;
+    }
+    let mut out = Vec::with_capacity(pairs);
+    let mut rem = quotas;
+    while out.len() < pairs {
+        for (i, r) in rem.iter_mut().enumerate() {
+            if *r > 0 {
+                out.push(spec[i].0);
+                *r -= 1;
+                if out.len() == pairs {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Human-readable label for a [`RosterKind`] in `--eval-rosters` reports & game logs.
@@ -2597,6 +2643,7 @@ fn build_match_start(
     points_to_win: u8,
     map_spec: PairMapSpec,
     roster_kind: Option<RosterKind>,
+    necro_regime: Option<NecroMixRegime>,
     fixed: Option<&[MinionsState]>,
     i: usize,
     rng: &mut ChaCha8Rng,
@@ -2615,8 +2662,14 @@ fn build_match_start(
         Some(kind) => eval_roster_for_pair(kind, rng),
         None => classic_roster(),
     };
+    let necros = match necro_regime {
+        Some(regime) => sample_necro_mix(rng, &[(regime, 1.0)]),
+        None => [NECRO_BASIC; 2],
+    };
     let label = map_spec.label();
-    let base = MinionsState::with_map_and_bid(handicap, gy, water).with_roster(roster, avail);
+    let base = MinionsState::with_map_and_bid(handicap, gy, water)
+        .with_roster(roster, avail)
+        .with_necros(necros);
     let start = if opening_turns > 0 {
         let s = match a.lattice.as_ref().or(b.lattice.as_ref()) {
             // Both sides' nets in turn, so neither picks every opening.
@@ -2649,6 +2702,7 @@ fn build_match_start(
             water,
             roster,
             avail,
+            necros,
         }
     };
     (start, rng.gen(), label, roster_kind)
@@ -2686,6 +2740,7 @@ fn build_match_start_screened(
     points_to_win: u8,
     map_spec: PairMapSpec,
     roster_kind: Option<RosterKind>,
+    necro_regime: Option<NecroMixRegime>,
     jitter_i: i16,
     screen: EvalScreenConfig,
     rng: &mut ChaCha8Rng,
@@ -2711,12 +2766,18 @@ fn build_match_start_screened(
             Some(kind) => eval_roster_for_pair(kind, rng),
             None => classic_roster(),
         };
+        let necros = match necro_regime {
+            Some(regime) => sample_necro_mix(rng, &[(regime, 1.0)]),
+            None => [NECRO_BASIC; 2],
+        };
         let base_h = if opening_turns == 0 && opening_max == 0 {
             0
         } else {
             handicap
         };
-        let base = MinionsState::with_map_and_bid(base_h, gy, water).with_roster(roster, avail);
+        let base = MinionsState::with_map_and_bid(base_h, gy, water)
+            .with_roster(roster, avail)
+            .with_necros(necros);
         let s = if opening_turns > 0 {
             let opened = match a.lattice.as_ref().or(b.lattice.as_ref()) {
                 Some(_) => {
@@ -2867,6 +2928,7 @@ fn build_starts_parallel(
     points_to_win: u8,
     plan: &[PairMapSpec],
     rplan: Option<&[RosterKind]>,
+    nplan: Option<&[NecroMixRegime]>,
     jitters: &[i16],
     screen: EvalScreenConfig,
     pair_seeds: &[u64],
@@ -2904,6 +2966,7 @@ fn build_starts_parallel(
                     points_to_win,
                     plan[i],
                     rplan.map(|p| p[i]),
+                    nplan.map(|p| p[i]),
                     jitters[i],
                     screen,
                     &mut pair_rng,
@@ -3004,9 +3067,11 @@ fn resolve_match_start(
             water,
             roster,
             avail,
+            necros,
         } => {
             let base0 = MinionsState::with_map_and_bid(0, *graveyards, *water)
                 .with_roster(*roster, *avail)
+                .with_necros(*necros)
                 .with_turn_cap(turn_cap)
                 .with_points_to_win(points_to_win);
             let compute_bid = || -> Result<i16> {
@@ -3046,6 +3111,7 @@ fn resolve_match_start(
             };
             Ok(MinionsState::with_map_and_bid(x, *graveyards, *water)
                 .with_roster(*roster, *avail)
+                .with_necros(*necros)
                 .with_turn_cap(turn_cap)
                 .with_points_to_win(points_to_win))
         }
@@ -3157,6 +3223,52 @@ pub fn play_match_with_rosters_screened(
     seed: u64,
     threads: usize,
 ) -> Result<(f64, [u32; 3])> {
+    play_match_with_rosters_necros_screened(
+        a,
+        b,
+        pairs,
+        opening_turns,
+        handicap,
+        even_bid_on,
+        opening_max,
+        opening_decay,
+        turn_cap,
+        points_to_win,
+        random_maps,
+        water_maps,
+        std_map_frac,
+        eval_rosters,
+        None,
+        screen,
+        seed,
+        threads,
+    )
+}
+
+/// Match between two players with optional `--eval-rosters`, `--eval-necros`, and opening
+/// pre-screening ([`EvalScreenConfig`]). When `fixed.is_none() && even_bid_on`, pair starts and
+/// even-bid screening run in parallel across `pairs` via deterministic per-pair seeds.
+#[allow(clippy::too_many_arguments)]
+pub fn play_match_with_rosters_necros_screened(
+    a: &Player,
+    b: &Player,
+    pairs: usize,
+    opening_turns: u32,
+    handicap: i16,
+    even_bid_on: bool,
+    opening_max: u32,
+    opening_decay: f32,
+    turn_cap: u16,
+    points_to_win: u8,
+    random_maps: bool,
+    water_maps: bool,
+    std_map_frac: f64,
+    eval_rosters: Option<&[(RosterKind, f64)]>,
+    eval_necros: Option<&[(NecroMixRegime, f64)]>,
+    screen: EvalScreenConfig,
+    seed: u64,
+    threads: usize,
+) -> Result<(f64, [u32; 3])> {
     ensure!(
         points_to_win >= 1,
         "steps-match: --points-to-win must be >= 1, got {points_to_win}"
@@ -3180,6 +3292,9 @@ pub fn play_match_with_rosters_screened(
     let rplan1: Option<Vec<RosterKind>> = eval_rosters
         .filter(|_| fixed.is_none())
         .map(|spec| plan_pair_rosters(pairs, spec));
+    let nplan1: Option<Vec<NecroMixRegime>> = eval_necros
+        .filter(|_| fixed.is_none())
+        .map(|spec| plan_pair_necros(pairs, spec));
     let starts: Vec<(MatchStart, u64, String, Option<RosterKind>)> =
         if fixed.is_none() && even_bid_on {
             let pair_seeds: Vec<u64> = (0..pairs).map(|_| rng.gen()).collect();
@@ -3195,6 +3310,7 @@ pub fn play_match_with_rosters_screened(
                 points_to_win,
                 &plan1,
                 rplan1.as_deref(),
+                nplan1.as_deref(),
                 &jitters,
                 screen,
                 &pair_seeds,
@@ -3214,6 +3330,7 @@ pub fn play_match_with_rosters_screened(
                         points_to_win,
                         plan1[i],
                         rplan1.as_ref().map(|p| p[i]),
+                        nplan1.as_ref().map(|p| p[i]),
                         fixed,
                         i,
                         &mut rng,
@@ -3230,6 +3347,9 @@ pub fn play_match_with_rosters_screened(
         let rplan2: Option<Vec<RosterKind>> = eval_rosters
             .filter(|_| fixed.is_none())
             .map(|spec| plan_pair_rosters(pairs, spec));
+        let nplan2: Option<Vec<NecroMixRegime>> = eval_necros
+            .filter(|_| fixed.is_none())
+            .map(|spec| plan_pair_necros(pairs, spec));
         if fixed.is_none() && even_bid_on {
             let pair_seeds2: Vec<u64> = (0..pairs).map(|_| rng.gen()).collect();
             build_starts_parallel(
@@ -3244,6 +3364,7 @@ pub fn play_match_with_rosters_screened(
                 points_to_win,
                 &plan2,
                 rplan2.as_deref(),
+                nplan2.as_deref(),
                 &jitters,
                 screen,
                 &pair_seeds2,
@@ -3263,6 +3384,7 @@ pub fn play_match_with_rosters_screened(
                         points_to_win,
                         plan2[i],
                         rplan2.as_ref().map(|p| p[i]),
+                        nplan2.as_ref().map(|p| p[i]),
                         fixed,
                         pairs + i,
                         &mut rng,
@@ -3278,10 +3400,11 @@ pub fn play_match_with_rosters_screened(
     let next = AtomicUsize::new(0);
     let show = env::var("STEPS_SHOW").is_ok();
     let serial = env::var("STEPS_PAIR_SERIAL").is_ok_and(|v| v == "1");
-    let pair_outcomes: Mutex<Vec<[Option<Outcome>; 2]>> = Mutex::new(vec![[None, None]; pairs]);
+    let pair_outcomes: Mutex<Vec<[Option<(Outcome, bool, [NecroSpec; 2])>; 2]>> =
+        Mutex::new(vec![[None, None]; pairs]);
     let err: Mutex<Option<Error>> = Mutex::new(None);
     let max_turns = 200usize * usize::from(points_to_win.max(1));
-    let run_game = |i: usize, a_first: bool| -> Result<Outcome> {
+    let run_game = |i: usize, a_first: bool| -> Result<(Outcome, bool, [NecroSpec; 2])> {
         let (start, salt, map_label, roster_kind) = if unpaired && !a_first {
             &starts2[i]
         } else {
@@ -3302,6 +3425,7 @@ pub fn play_match_with_rosters_screened(
             &pair_bids[i],
             &bids_log,
         )?;
+        let game_necros = real.necros;
         let mut turns = 0;
         let mut log: Vec<Value> = Vec::new();
         while !Minions::outcome(&real).is_terminal() && turns < max_turns {
@@ -3353,6 +3477,7 @@ pub fn play_match_with_rosters_screened(
             }
         }
         let res = Minions::outcome(&real);
+        let adjudicated = real.at_turn_cap();
         if let Some(m) = MATCH_LOG.get() {
             let mut g = m.lock().unwrap();
             let roster_lbl = roster_kind.map_or("classic", eval_roster_label);
@@ -3361,6 +3486,8 @@ pub fn play_match_with_rosters_screened(
                 "a_first": a_first,
                 "map": map_label,
                 "roster": roster_lbl,
+                "necros": [game_necros[0].name(), game_necros[1].name()],
+                "adjudicated": adjudicated,
                 "a": g.1,
                 "b": g.2,
                 "winner": real.winner,
@@ -3371,7 +3498,7 @@ pub fn play_match_with_rosters_screened(
             writeln!(g.0, "{line}")?;
             g.0.flush()?;
         }
-        Ok(res)
+        Ok((res, adjudicated, game_necros))
     };
     if serial {
         thread::scope(|sc| {
@@ -3433,10 +3560,13 @@ pub fn play_match_with_rosters_screened(
     };
     let mut roster_scores = [0.0f64; 5];
     let mut roster_wdl = [[0u32; 3]; 5];
+    // Per-necro stats (indexed by A's Necro name): (a_score_sum, [w, l, d], adjudicated_games).
+    let mut necro_stats: HashMap<&'static str, (f64, [u32; 3], u32)> = HashMap::new();
+    let mut saw_non_basic_necro = false;
     for (i, slot) in pair_outcomes.into_inner().unwrap().into_iter().enumerate() {
         let res = [slot[0].expect("game 1 outcome"), slot[1].expect("game 2 outcome")];
         let mut pair_a = 0;
-        for (k, r) in res.iter().enumerate() {
+        for (k, (r, adjudicated, necros)) in res.iter().enumerate() {
             let a_first = k == 0;
             let (label, rkind) = if unpaired && !a_first {
                 (starts2[i].2.as_str(), starts2[i].3)
@@ -3473,6 +3603,14 @@ pub fn play_match_with_rosters_screened(
                 roster_scores[ri] += g_score;
                 roster_wdl[ri][wdl_idx] += 1;
             }
+            if !necros[0].is_basic() || !necros[1].is_basic() {
+                saw_non_basic_necro = true;
+            }
+            let a_necro = necros[usize::from(!a_first)].name();
+            let entry = necro_stats.entry(a_necro).or_insert((0.0, [0; 3], 0));
+            entry.0 += g_score;
+            entry.1[wdl_idx] += 1;
+            entry.2 += u32::from(*adjudicated);
         }
         if pair_a == 1 {
             split_pairs += 1;
@@ -3521,6 +3659,25 @@ pub fn play_match_with_rosters_screened(
         }
         if !parts.is_empty() {
             println!("  rosters: {}", parts.join(" | "));
+        }
+    }
+    if eval_necros.is_some() || saw_non_basic_necro {
+        let mut parts = Vec::new();
+        for cat in &NECRO_CATALOG {
+            if let Some(&(ns, nwdl, adj)) = necro_stats.get(cat.name) {
+                let g = nwdl[0] + nwdl[1] + nwdl[2];
+                if g > 0 {
+                    let avg = ns / f64::from(g);
+                    let adj_pct = 100.0 * f64::from(adj) / f64::from(g);
+                    parts.push(format!(
+                        "{} {:.3} ({g}g: {}-{}-{}, adj {:.0}%)",
+                        cat.name, avg, nwdl[0], nwdl[1], nwdl[2], adj_pct
+                    ));
+                }
+            }
+        }
+        if !parts.is_empty() {
+            println!("  necros: {}", parts.join(" | "));
         }
     }
     let mut bl = bids_log.into_inner().unwrap();
@@ -4005,9 +4162,11 @@ mod rmap_match_tests {
     use super::{
         build_match_start, build_match_start_screened, build_starts_parallel,
         eval_roster_for_pair, eval_roster_label, lattice_even_bid, lattice_even_bid_with_val,
-        parse_eval_rosters, plan_pair_maps, plan_pair_rosters, play_match, play_match_with_rosters,
-        play_match_with_rosters_screened, resolve_match_start, with_money_bid, EvalScreenConfig,
-        LatticePlay, MatchStart, PairMapSpec, Player,
+        parse_eval_necros, parse_eval_rosters, plan_pair_maps, plan_pair_necros,
+        plan_pair_rosters, play_match, play_match_with_rosters,
+        play_match_with_rosters_necros_screened, play_match_with_rosters_screened,
+        resolve_match_start, with_money_bid, EvalScreenConfig, LatticePlay, MatchStart,
+        NecroMixRegime, PairMapSpec, Player,
     };
     use crate::bfs::{Evaluator, Params};
     use crate::bitboard::{cells, Bb};
@@ -4018,7 +4177,7 @@ mod rmap_match_tests {
     use crate::map::DEFAULT_GRAVEYARD_BB;
     use crate::steps::{StepState, View};
     use crate::tier1::T1Params;
-    use crate::units::RosterKind;
+    use crate::units::{RosterKind, NECRO_ARCANE, NECRO_DEADLY, NECRO_FLURRY, NECRO_ZOMBIE};
 
     /// Deterministic map-sensitive evaluator whose even-bid point depends on the graveyard layout
     /// so tests can prove Turn-0 and Turn-2 bidding inspect the pair's actual random map.
@@ -4121,6 +4280,7 @@ mod rmap_match_tests {
                     PairMapSpec::Random { with_water: false },
                     None,
                     None,
+                    None,
                     i,
                     &mut rng,
                 );
@@ -4186,6 +4346,7 @@ mod rmap_match_tests {
                 PairMapSpec::Random { with_water: false },
                 None,
                 None,
+                None,
                 i,
                 &mut rng,
             );
@@ -4235,6 +4396,7 @@ mod rmap_match_tests {
                 spec,
                 None,
                 None,
+                None,
                 i,
                 &mut rng,
             );
@@ -4274,6 +4436,7 @@ mod rmap_match_tests {
                 MAX_TURNS,
                 1,
                 spec,
+                None,
                 None,
                 None,
                 i,
@@ -4386,6 +4549,7 @@ mod rmap_match_tests {
                 spec,
                 None,
                 None,
+                None,
                 i,
                 &mut rng,
             );
@@ -4450,6 +4614,7 @@ mod rmap_match_tests {
             PairMapSpec::Default,
             None,
             None,
+            None,
             0,
             &mut rng,
         );
@@ -4479,6 +4644,7 @@ mod rmap_match_tests {
             PairMapSpec::Default,
             None,
             None,
+            None,
             1,
             &mut rng,
         );
@@ -4503,6 +4669,7 @@ mod rmap_match_tests {
             40,
             1,
             PairMapSpec::Default,
+            None,
             None,
             Some(&fixed),
             0,
@@ -4529,6 +4696,7 @@ mod rmap_match_tests {
             PairMapSpec::Default,
             None,
             None,
+            None,
             2,
             &mut rng,
         );
@@ -4550,6 +4718,7 @@ mod rmap_match_tests {
             90,
             3,
             PairMapSpec::Default,
+            None,
             None,
             None,
             3,
@@ -4633,6 +4802,7 @@ mod rmap_match_tests {
             1,
             PairMapSpec::Default,
             Some(RosterKind::Asym4),
+            None,
             None,
             0,
             &mut rng,
@@ -4734,6 +4904,7 @@ mod rmap_match_tests {
             1,
             PairMapSpec::Default,
             Some(RosterKind::TechlineVar),
+            None,
             0,
             screen_ok,
             &mut rng,
@@ -4816,6 +4987,7 @@ mod rmap_match_tests {
             1,
             PairMapSpec::Default,
             Some(RosterKind::Classic),
+            None,
             0,
             screen_tight,
             &mut rng,
@@ -4838,6 +5010,7 @@ mod rmap_match_tests {
             1,
             &vec![PairMapSpec::Default; 5],
             Some(&plan_pair_rosters(5, &spec)),
+            None,
             &[0; 5],
             screen_ok,
             &[11, 22, 33, 44, 55],
@@ -4875,5 +5048,137 @@ mod rmap_match_tests {
         .unwrap();
         assert!((0.0..=1.0).contains(&score));
         assert_eq!(wdl[0] + wdl[1] + wdl[2], 10);
+    }
+
+    #[test]
+    fn eval_necros_parsing_planning_screening_and_match_roundtrip() {
+        // 1. parse_eval_necros + plan_pair_necros deterministic quotas and interleaving.
+        let spec = parse_eval_necros("basic:0.25,arcane:0.25,deadly_vs_zombie:0.50").unwrap();
+        assert_eq!(spec.len(), 3);
+        assert!(parse_eval_necros("unknown_necro:1").is_err());
+
+        let plan = plan_pair_necros(8, &spec);
+        assert_eq!(plan.len(), 8);
+        assert_eq!(plan.iter().filter(|&&r| r == NecroMixRegime::Basic).count(), 2);
+        assert_eq!(plan.iter().filter(|&&r| r == NecroMixRegime::Arcane).count(), 2);
+        assert_eq!(
+            plan.iter()
+                .filter(|&&r| r == NecroMixRegime::Fixed([NECRO_DEADLY, NECRO_ZOMBIE]))
+                .count(),
+            4
+        );
+
+        // 2. build_match_start + resolve_match_start preserve asymmetric Necros across twins.
+        let lp = LatticePlay {
+            eval: Arc::new(MapSensitiveEval),
+            n1: 2,
+            inflight: 1,
+            params: T1Params::default(),
+            secs: 0.0,
+            cheap: None,
+        };
+        let p = Player {
+            eval: Arc::new(MapSensitiveEval),
+            expansions: 0,
+            params: Params::default(),
+            two_tier: None,
+            lattice: Some(lp),
+            solver: false,
+        };
+        let mut rng = ChaCha8Rng::seed_from_u64(0x57E9_5220);
+        let (start, salt, _, _) = build_match_start(
+            &p,
+            &p,
+            0,
+            0,
+            0,
+            1.0,
+            4,
+            1,
+            PairMapSpec::Default,
+            Some(RosterKind::Classic),
+            Some(NecroMixRegime::Fixed([NECRO_DEADLY, NECRO_ZOMBIE])),
+            None,
+            0,
+            &mut rng,
+        );
+        let MatchStart::BidOnMap { necros, .. } = &start else {
+            panic!("expected MatchStart::BidOnMap");
+        };
+        assert_eq!(*necros, [NECRO_DEADLY, NECRO_ZOMBIE]);
+
+        let pair_bid = Mutex::new(None);
+        let bids_log = Mutex::new(Vec::new());
+        let resolved = resolve_match_start(
+            &start,
+            salt,
+            &p,
+            &p,
+            0,
+            true,
+            4,
+            1,
+            0,
+            false,
+            true,
+            &pair_bid,
+            &bids_log,
+        )
+        .unwrap();
+        assert_eq!(resolved.necros, [NECRO_DEADLY, NECRO_ZOMBIE]);
+
+        // 3. Screened start builder & full play_match_with_rosters_necros_screened with non-basic Necros.
+        let ((screened, _, _, _), tries, accepted) = build_match_start_screened(
+            &p,
+            &p,
+            0,
+            0,
+            0,
+            1.0,
+            4,
+            1,
+            PairMapSpec::Default,
+            Some(RosterKind::Classic),
+            Some(NecroMixRegime::Fixed([NECRO_ARCANE, NECRO_FLURRY])),
+            0,
+            EvalScreenConfig {
+                bid_max: 6,
+                bid_tol: 0.15,
+                screen_n1: 0,
+                screen_tol: 0.25,
+                tries: 3,
+            },
+            &mut rng,
+        )
+        .unwrap();
+        assert!(accepted && tries >= 1);
+        let MatchStart::Ready { state, .. } = screened else {
+            panic!("expected MatchStart::Ready");
+        };
+        assert_eq!(state.necros, [NECRO_ARCANE, NECRO_FLURRY]);
+
+        let (score, wdl) = play_match_with_rosters_necros_screened(
+            &p,
+            &p,
+            4,
+            0,
+            0,
+            true,
+            0,
+            1.0,
+            4,
+            1,
+            false,
+            false,
+            0.0,
+            None,
+            Some(&spec),
+            EvalScreenConfig::default(),
+            2026,
+            2,
+        )
+        .unwrap();
+        assert!((0.0..=1.0).contains(&score));
+        assert_eq!(wdl[0] + wdl[1] + wdl[2], 8);
     }
 }

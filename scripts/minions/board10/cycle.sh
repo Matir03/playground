@@ -61,8 +61,17 @@ is_arb_net() {  # returns 0 iff net dir $1 is an arb24 net (t0.onnx or "arb_rost
   done
   return 1
 }
+is_necro_net() {  # returns 0 iff net dir $1 supports per-side Necromancers ("per_side_necro": true in meta.json/lattice.json)
+  local d=$1 f
+  for f in "$d/meta.json" "$d/lattice.json"; do
+    [ -f "$f" ] && grep -q '"per_side_necro"[[:space:]]*:[[:space:]]*true' "$f" && return 0
+  done
+  return 1
+}
 export ARB_ROSTER=${ARB_ROSTER:-0}
 ROSTER_MIX=${ROSTER_MIX:-techline_var:0.45,random:0.40,classic:0.10,asym4:0.05}
+NECRO_MIX_DEFAULT="basic:0.25,arcane:0.15,sym_specialist:0.20,asym:0.40"
+NECRO_MIX="${NECRO_MIX:-}"
 champ() { cat "$D/champion" 2>/dev/null || echo 110; }
 base() {
   if [ "${CHAIN:-1}" = 1 ] && [ -f "$D/chain" ]; then
@@ -166,8 +175,20 @@ refill() {  # refill <net> <cap>
   if { [ "$ARB_ROSTER" = 1 ] || is_arb_net "$D/nets/gen$1"; } && [[ " $OPEN_FLAGS " != *" --arb-roster "* ]]; then
     arb_open_args=(--arb-roster --roster-mix "$ROSTER_MIX")
   fi
+  local necro_open_args=()
+  if [[ " $OPEN_FLAGS " != *" --necro-mix "* ]]; then
+    if is_necro_net "$D/nets/gen$1"; then
+      local nmix="${NECRO_MIX:-$NECRO_MIX_DEFAULT}"
+      if [ -n "$nmix" ] && [ "$nmix" != "none" ]; then
+        necro_open_args=(--necro-mix "$nmix")
+      fi
+    elif [ -n "$NECRO_MIX" ] && [ "$NECRO_MIX" != "basic:1" ] && [ "$NECRO_MIX" != "none" ]; then
+      echo "ERROR: non-basic NECRO_MIX=$NECRO_MIX requires an s22 net (per_side_necro=true), but gen$1 is s18." >&2
+      return 1
+    fi
+  fi
   $BIN lattice-gen --out "$D/data/refill" --onnx "$D/nets/gen$1" --start-turn-mean "$START_MEAN" --seed "$RANDOM" \
-    --pool "$POOL" --refill-to "$2" $OPEN_FLAGS "${arb_open_args[@]}" $(curr_flags) > "$D/data/refill.log" 2>&1 \
+    --pool "$POOL" --refill-to "$2" $OPEN_FLAGS "${arb_open_args[@]}" "${necro_open_args[@]}" $(curr_flags) > "$D/data/refill.log" 2>&1 \
     || { echo "  pool refill failed"; tail -3 "$D/data/refill.log"; }
   rm -rf "$D/data/refill"
   echo "  pool refilled to $(pool_size) (cap $2) in $(($(date +%s) - t))s with gen$1"
@@ -297,10 +318,24 @@ while [ ! -f "$D/STOP" ]; do
   if { [ "$ARB_ROSTER" = 1 ] || is_arb_net "$D/nets/gen$sp"; } && [[ " $GEN_FLAGS " != *" --arb-roster "* ]]; then
     ARB_GEN_ARGS=(--arb-roster --roster-mix "$ROSTER_MIX")
   fi
+  NECRO_GEN_ARGS=()
+  if [[ " $GEN_FLAGS " != *" --necro-mix "* ]]; then
+    if is_necro_net "$D/nets/gen$sp"; then
+      nmix="${NECRO_MIX:-$NECRO_MIX_DEFAULT}"
+      if [ -n "$nmix" ] && [ "$nmix" != "none" ]; then
+        NECRO_GEN_ARGS=(--necro-mix "$nmix")
+      fi
+    elif [ -n "$NECRO_MIX" ] && [ "$NECRO_MIX" != "basic:1" ] && [ "$NECRO_MIX" != "none" ]; then
+      echo "ERROR: non-basic NECRO_MIX=$NECRO_MIX requires an s22 net (per_side_necro=true), but $D/nets/gen$sp is s18." >&2
+      echo "Upgrade it first via:" >&2
+      echo "  CUDA_VISIBLE_DEVICES=\"\" $PY python/upgrade_necro_scalars.py --src $D/nets/gen$sp --dst $D/nets/gen$((sp + 1)) --verify" >&2
+      exit 1
+    fi
+  fi
   for try in 1 2; do
     rm -rf "$D/data/gen$gen"
     $BIN lattice-gen --out "$D/data/gen$gen" --onnx "$D/nets/gen$sp" --secs "${GEN_SECS:-0}" --start-turn-mean "$START_MEAN" \
-      --seed $((1000 + gen)) "${POOL_ARGS[@]}" "${CARRYOVER_ARGS[@]}" --n1 "${N1:-800}" --n2 "${N2:-20}" $T2_RECORDS --lview --value-prior-tau "$VPRIOR" $GEN_FLAGS "${ARB_GEN_ARGS[@]}" $(curr_flags) $SEARCH_FLAGS > "$D/data/gen$gen.log" 2>&1
+      --seed $((1000 + gen)) "${POOL_ARGS[@]}" "${CARRYOVER_ARGS[@]}" --n1 "${N1:-800}" --n2 "${N2:-20}" $T2_RECORDS --lview --value-prior-tau "$VPRIOR" $GEN_FLAGS "${ARB_GEN_ARGS[@]}" "${NECRO_GEN_ARGS[@]}" $(curr_flags) $SEARCH_FLAGS > "$D/data/gen$gen.log" 2>&1
     st=$?
     ls "$D/data/gen$gen/t2/chunk_"*.bin > /dev/null 2>&1 && [ "$st" = 0 ] && break
     echo "generation failed (status $st, try $try)"; tail -5 "$D/data/gen$gen.log"

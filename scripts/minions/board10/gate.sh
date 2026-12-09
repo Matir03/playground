@@ -39,6 +39,13 @@ is_arb_net() {  # returns 0 iff net dir $1 is an arb24 net (t0.onnx or "arb_rost
   done
   return 1
 }
+is_necro_net() {  # returns 0 iff net dir $1 supports per-side Necromancers ("per_side_necro": true in meta.json/lattice.json)
+  local d=$1 f
+  for f in "$d/meta.json" "$d/lattice.json"; do
+    [ -f "$f" ] && grep -q '"per_side_necro"[[:space:]]*:[[:space:]]*true' "$f" && return 0
+  done
+  return 1
+}
 T=${GATE_TIMEOUT:-21600}
 FP=${FEATURED_PAIRS:-2}
 GP=${GATE_PAIRS:-30}
@@ -46,6 +53,12 @@ ARB_ROSTER=${ARB_ROSTER:-0}
 ROSTER_ARGS=()
 if [ "$ARB_ROSTER" = 1 ] && is_arb_net "$D/nets/gen$g" && is_arb_net "$D/nets/gen$c"; then
   ROSTER_ARGS=(--eval-rosters "${EVAL_ROSTERS:-techline_var:2,random:2,classic:1}")
+fi
+NECRO_ARGS=()
+if is_necro_net "$D/nets/gen$g" && is_necro_net "$D/nets/gen$c"; then
+  if [ "${EVAL_NECROS:-}" != "none" ] && [ "${EVAL_NECROS:-}" != "0" ]; then
+    NECRO_ARGS=(--eval-necros "${EVAL_NECROS:-basic:2,arcane:1,sym_specialist:2,asym:3}")
+  fi
 fi
 RANDOM_MAPS="${RANDOM_MAPS:-0}"
 WATER_MAPS="${WATER_MAPS:-0}"
@@ -83,7 +96,7 @@ match() {  # match <pairs> <seed> <secs> <log_path> <extra args...>: prints "A s
     timeout "$secs" python3 "$S7/chunked_match.py" "$BIN" steps-match \
     --a "${VP}$D/nets/gen$g" --b "${VP}$D/nets/gen$c" \
     --pairs "$n" --n1 "${EVAL_N1:-800}" --threads "${GATE_THREADS:-32}" \
-    --seed "$s" "${OPEN_ARGS[@]}" "${ROSTER_ARGS[@]}" "${TURN_CAP_ARGS[@]}" "$@" > "$logf" 2>&1
+    --seed "$s" "${OPEN_ARGS[@]}" "${ROSTER_ARGS[@]}" "${NECRO_ARGS[@]}" "${TURN_CAP_ARGS[@]}" "$@" > "$logf" 2>&1
   grep '^A score' "$logf"
 }
 fl=""

@@ -52,8 +52,8 @@ use crate::lview::{
     arb_node_inputs_with_base, arb_turn_inputs, net_slot_for, node_features_ver,
     node_features_with_base, precompute_arb_base, precompute_base, roster_static_of, roster_tbl_of,
     ArbBasePrecomp, ArbNodeInputs, ArbTurnInputs, BasePrecomp, EXILE_SLOT_ARB, MOVE_OFF,
-    MOVE_SLOTS, NET_SLOTS, NET_SLOTS_ARB, NET_SLOTS_V46, N_GLOBAL_SCALARS, ROSTER_STATIC_DIM,
-    SPAWN_OFF, T0_CTX_DIM, T0_SLOT_DIM,
+    MOVE_SLOTS, NET_SLOTS, NET_SLOTS_ARB, NET_SLOTS_V46, N_GLOBAL_SCALARS, N_GLOBAL_SCALARS_S18,
+    ROSTER_STATIC_DIM, SPAWN_OFF, T0_CTX_DIM, T0_SLOT_DIM,
 };
 use crate::map::{N as MAPN, NO_CELL, NUM_CELLS as CELLS};
 use crate::ort_net::{
@@ -64,7 +64,7 @@ use crate::steps::{
     StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16, SPARSE_DIM, SPARSE_PLANES,
 };
 use crate::turn::MOVE_DEST;
-use crate::units::{RosterRef, D_UNIT, MAX_ROSTER_SLOTS};
+use crate::units::{NecroSpec, RosterRef, UnitDef, D_UNIT, MAX_ROSTER_SLOTS, NECRO_BASIC};
 
 const DEFAULT_SPARSE_PLANES: usize = 25;
 /// Legacy `arb24` unit stat vector width (`gen569` checkpoints before Track B).
@@ -154,12 +154,21 @@ fn tier1_profile_str(b: usize, n_scalars: usize) -> String {
     format!("ridx:{b}x{MAX_ACTIVE},rscal:{b}x{n_scalars}")
 }
 
-fn tier1_profile_str_arb(b: usize, d_unit: usize) -> String {
-    format!(
-        "rboard:{b}x{CELLS},rterr:{b}x{CELLS},rscal:{b}x{N_GLOBAL_SCALARS},\
+fn tier1_profile_str_arb(
+    b: usize,
+    n_scalars: usize,
+    d_unit: usize,
+    per_side_necro: bool,
+) -> String {
+    let mut s = format!(
+        "rboard:{b}x{CELLS},rterr:{b}x{CELLS},rscal:{b}x{n_scalars},\
          rreinf:{b}x{MAX_ROSTER_SLOTS}x2,rtbl:{b}x{MAX_ROSTER_SLOTS}x{d_unit},\
          rt0_ctx:{b}x{T0_CTX_DIM}"
-    )
+    );
+    if per_side_necro {
+        s.push_str(&format!(",rnecro:{b}x2x{d_unit}"));
+    }
+    s
 }
 
 fn tier2_profile_str(
@@ -178,17 +187,35 @@ fn tier2_profile_str(
     format!("{h},nidx:{b}x{MAX_ACTIVE},nscal:{b}x{n_scalars},kid:{t}")
 }
 
-fn tier2_profile_str_arb(b: usize, t: usize, u: usize, c: usize, d_unit: usize) -> String {
-    format!(
+fn tier2_profile_str_arb(
+    b: usize,
+    t: usize,
+    u: usize,
+    c: usize,
+    n_scalars: usize,
+    d_unit: usize,
+    per_side_necro: bool,
+) -> String {
+    let mut s = format!(
         "hs:{u}x{c}x{MAPN}x{MAPN},hidx:{b},\
          uboard:{u}x{CELLS},uterr:{u}x{CELLS},utbl:{u}x{MAX_ROSTER_SLOTS}x{d_unit},\
          ut0_ctx:{u}x{T0_CTX_DIM},ut0_slot:{u}x{MAX_ROSTER_SLOTS}x{T0_SLOT_DIM},\
          nfinal:{b}x{CELLS},nflags:{b}x{CELLS},nreinf:{b}x{MAX_ROSTER_SLOTS}x2,\
-         nscal:{b}x{N_GLOBAL_SCALARS},kid:{t}"
-    )
+         nscal:{b}x{n_scalars},kid:{t}"
+    );
+    if per_side_necro {
+        s.push_str(&format!(",unecro:{u}x2x{d_unit}"));
+    }
+    s
 }
 
-fn tier2_profile_str_arb_folded(b: usize, t: usize, u: usize, c_hs: usize) -> String {
+fn tier2_profile_str_arb_folded(
+    b: usize,
+    t: usize,
+    u: usize,
+    c_hs: usize,
+    n_scalars: usize,
+) -> String {
     format!(
         "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
          ufinal48:{u}x{ARB_FINAL_LUT_ROWS}x{c_hs},\
@@ -197,7 +224,7 @@ fn tier2_profile_str_arb_folded(b: usize, t: usize, u: usize, c_hs: usize) -> St
          uslot_fc:{u}x{MAX_ROSTER_SLOTS}x{T0_SLOT_DIM},\
          ustat_b:{u}x{MAX_ROSTER_SLOTS}x2,\
          hidx:{b},nfinal:{b}x{CELLS},nflags:{b}x{CELLS},\
-         nreinf:{b}x{MAX_ROSTER_SLOTS}x2,nscal:{b}x{N_GLOBAL_SCALARS},\
+         nreinf:{b}x{MAX_ROSTER_SLOTS}x2,nscal:{b}x{n_scalars},\
          k_slot:{t},k_src:{t},k_dst:{t},k_mv_scale:{t},k_sp_idx:{t},k_sp_mask:{t}"
     )
 }
@@ -411,12 +438,14 @@ struct T0Folded {
     stat_b: Vec<f16>,
 }
 
-/// Cached `RosterT0Net` (`t0.onnx`) outputs for one `(roster, avail_me, avail_opp)` perspective.
+/// Cached `RosterT0Net` (`t0.onnx`) outputs for one `(roster, avail_me, avail_opp, necro_me, necro_opp)` perspective.
 struct T0Out {
     ctx: [f32; T0_CTX_DIM],
     slot: [[f32; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
     /// Flattened `roster_tbl_of(roster)` sliced to `model_d_unit` (`[MAX_ROSTER_SLOTS * d_unit]`).
     rtbl_flat: Box<[f32]>,
+    /// Flattened `[necro_me, necro_opp]` stat vectors sliced to `model_d_unit` (`[2 * d_unit]`).
+    rnecro_flat: Box<[f32]>,
     folded: Option<T0Folded>,
 }
 
@@ -452,6 +481,17 @@ fn pack_rtbl_for_d_unit(
     for (s, row) in src.iter().enumerate() {
         out[s * d_unit..(s + 1) * d_unit].copy_from_slice(&row[..d_unit]);
     }
+    out.into_boxed_slice()
+}
+
+/// Pack `[necro_me, necro_opp]` stat vectors into `2 * d_unit` floats (`[necro_me[..d_unit], necro_opp[..d_unit]]`).
+fn pack_rnecro_for_d_unit(necro_me: UnitDef, necro_opp: UnitDef, d_unit: usize) -> Box<[f32]> {
+    debug_assert!(d_unit == D_UNIT_LEGACY || d_unit == D_UNIT);
+    let mut out = vec![0.0f32; 2 * d_unit];
+    let v0 = necro_me.to_stat_vec();
+    let v1 = necro_opp.to_stat_vec();
+    out[..d_unit].copy_from_slice(&v0[..d_unit]);
+    out[d_unit..].copy_from_slice(&v1[..d_unit]);
     out.into_boxed_slice()
 }
 
@@ -511,12 +551,16 @@ struct T0Key {
     roster: RosterRef,
     avail_me: u32,
     avail_opp: u32,
+    necro_me: UnitDef,
+    necro_opp: UnitDef,
 }
 
 impl PartialEq for T0Key {
     fn eq(&self, other: &Self) -> bool {
         self.avail_me == other.avail_me
             && self.avail_opp == other.avail_opp
+            && self.necro_me == other.necro_me
+            && self.necro_opp == other.necro_opp
             && (ptr_eq(self.roster, other.roster)
                 || (self.roster.hash64 == other.roster.hash64
                     && self.roster.slots() == other.roster.slots()))
@@ -530,6 +574,8 @@ impl Hash for T0Key {
         self.roster.hash64.hash(state);
         self.avail_me.hash(state);
         self.avail_opp.hash(state);
+        self.necro_me.hash(state);
+        self.necro_opp.hash(state);
     }
 }
 
@@ -551,10 +597,17 @@ struct T0Cache {
     arb_folded: bool,
     c_hs: usize,
     d_unit: usize,
+    has_rnecro_input: bool,
 }
 
 impl T0Cache {
-    fn load(path: &Path, arb_folded: bool, c_hs: usize, d_unit: usize) -> Result<Self> {
+    fn load(
+        path: &Path,
+        arb_folded: bool,
+        c_hs: usize,
+        d_unit: usize,
+        per_side_necro: bool,
+    ) -> Result<Self> {
         ensure!(path.is_file(), "missing T0 ONNX model: {}", path.display());
         ensure!(
             d_unit == D_UNIT_LEGACY || d_unit == D_UNIT,
@@ -597,6 +650,35 @@ impl T0Cache {
                 ));
             }
         }
+        let rnecro_in = session.inputs().iter().find(|i| i.name() == "rnecro");
+        let has_rnecro_input = if let Some(rn_in) = rnecro_in {
+            match rn_in.dtype() {
+                ValueType::Tensor { shape, .. } if shape.len() == 3 => {
+                    if shape[1] > 0 {
+                        ensure!(
+                            shape[1] as usize == 2,
+                            "t0.onnx rnecro sides dim {} != 2",
+                            shape[1]
+                        );
+                    }
+                    if shape[2] > 0 {
+                        ensure!(
+                            shape[2] as usize == d_unit,
+                            "t0.onnx rnecro feature dim {} != model d_unit {d_unit}",
+                            shape[2]
+                        );
+                    }
+                }
+                other => {
+                    return Err(anyhow!(
+                        "t0.onnx rnecro has unexpected dtype/shape: {other:?}"
+                    ));
+                }
+            }
+            true
+        } else {
+            false
+        };
         let final48_out = session.outputs().iter().find(|o| o.name() == "r_final48");
         let (eff_folded, eff_c_hs) = if let Some(outlet) = final48_out {
             for req in ["r_reinf48", "r_tbl16", "r_slot_fc", "r_stat_b"] {
@@ -621,6 +703,10 @@ impl T0Cache {
                     "t0.onnx r_final48 channel dim {det_c_hs} != lattice.json c_hs {c_hs}"
                 );
             }
+            ensure!(
+                has_rnecro_input == per_side_necro,
+                "folded t0.onnx has rnecro={has_rnecro_input} but per_side_necro={per_side_necro}"
+            );
             (true, det_c_hs)
         } else {
             ensure!(
@@ -643,6 +729,7 @@ impl T0Cache {
             arb_folded: eff_folded,
             c_hs: eff_c_hs,
             d_unit,
+            has_rnecro_input,
         })
     }
 
@@ -659,11 +746,15 @@ impl T0Cache {
         roster: RosterRef,
         avail_me: u32,
         avail_opp: u32,
+        necro_me: UnitDef,
+        necro_opp: UnitDef,
     ) -> Result<Arc<T0Out>> {
         let key0 = T0Key {
             roster,
             avail_me,
             avail_opp,
+            necro_me,
+            necro_opp,
         };
         if let Some(hit) = T0_TLS_CACHE.with(|c| c.borrow().get(self.id, &key0)) {
             return Ok(hit);
@@ -678,6 +769,8 @@ impl T0Cache {
         }
         let rtbl = roster_tbl_of(roster);
         let rtbl_flat = pack_rtbl_for_d_unit(&rtbl, self.d_unit);
+        let rnecro0 = pack_rnecro_for_d_unit(necro_me, necro_opp, self.d_unit);
+        let rnecro1 = pack_rnecro_for_d_unit(necro_opp, necro_me, self.d_unit);
         let rs0 = roster_static_of(roster, avail_me, avail_opp);
         let rs1 = roster_static_of(roster, avail_opp, avail_me);
         let rs_width = self.d_unit + 2;
@@ -693,9 +786,21 @@ impl T0Cache {
                 flat.as_slice(),
             ))
             .map_err(e)?;
-            let outs = sess
-                .run(ort_inputs!["roster_static" => inp])
+            let outs = if self.has_rnecro_input {
+                let necro_stride = 2 * self.d_unit;
+                let mut rnecro_batch = vec![0.0f32; 2 * necro_stride];
+                rnecro_batch[..necro_stride].copy_from_slice(&rnecro0);
+                rnecro_batch[necro_stride..].copy_from_slice(&rnecro1);
+                let rn_inp = TensorRef::from_array_view((
+                    [2i64, 2i64, self.d_unit as i64],
+                    rnecro_batch.as_slice(),
+                ))
                 .map_err(e)?;
+                sess.run(ort_inputs!["roster_static" => inp, "rnecro" => rn_inp])
+                    .map_err(e)?
+            } else {
+                sess.run(ort_inputs!["roster_static" => inp]).map_err(e)?
+            };
             let (_, ctx_v) = outs["t0_ctx"].try_extract_tensor::<f32>().map_err(e)?;
             let (_, slot_v) = outs["t0_slot"].try_extract_tensor::<f32>().map_err(e)?;
             ensure!(
@@ -761,7 +866,7 @@ impl T0Cache {
             } else {
                 None
             };
-            let build_out = |row_idx: usize| -> Arc<T0Out> {
+            let build_out = |row_idx: usize, rnecro_flat: Box<[f32]>| -> Arc<T0Out> {
                 let mut ctx = [0.0f32; T0_CTX_DIM];
                 ctx.copy_from_slice(&ctx_v[row_idx * T0_CTX_DIM..(row_idx + 1) * T0_CTX_DIM]);
                 let mut slot = [[0.0f32; T0_SLOT_DIM]; MAX_ROSTER_SLOTS];
@@ -785,15 +890,18 @@ impl T0Cache {
                     ctx,
                     slot,
                     rtbl_flat: rtbl_flat.clone(),
+                    rnecro_flat,
                     folded,
                 })
             };
-            (build_out(0), build_out(1))
+            (build_out(0, rnecro0), build_out(1, rnecro1))
         };
         let key1 = T0Key {
             roster,
             avail_me: avail_opp,
             avail_opp: avail_me,
+            necro_me: necro_opp,
+            necro_opp: necro_me,
         };
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let insert_one = |inner: &mut T0CacheInner, cap: usize, k: T0Key, v: Arc<T0Out>| {
@@ -908,6 +1016,7 @@ struct ArbTurnMeta {
     t0: Arc<T0Out>,
     roster_hash64: u64,
     avail: [u32; 2],
+    necros: [NecroSpec; 2],
 }
 
 /// Arbitrary-roster (`arb24`) compact inputs carried alongside [`Batch`].
@@ -966,7 +1075,13 @@ impl ArbBatch {
         }
     }
 
-    fn push_t1_row(&mut self, turn: &ArbTurnInputs, t0: Arc<T0Out>, rscal: &mut Vec<f32>) {
+    fn push_t1_row(
+        &mut self,
+        turn: &ArbTurnInputs,
+        t0: Arc<T0Out>,
+        rscal: &mut Vec<f32>,
+        n_scalars: usize,
+    ) {
         self.rboard.extend_from_slice(&turn.rboard);
         self.rterr.extend_from_slice(&turn.rterr);
         for pair in &turn.rreinf {
@@ -974,7 +1089,7 @@ impl ArbBatch {
             self.rreinf.push(pair[1]);
         }
         self.t1_t0.push(t0);
-        rscal.extend_from_slice(&turn.rscal);
+        rscal.extend_from_slice(&turn.rscal[..n_scalars]);
     }
 
     fn push_t2_row(
@@ -982,6 +1097,7 @@ impl ArbBatch {
         meta: Arc<ArbTurnMeta>,
         node: &ArbNodeInputs,
         nscal: &mut Vec<f32>,
+        n_scalars: usize,
     ) {
         self.turn_meta.push(meta);
         self.nfinal.extend_from_slice(&node.nfinal);
@@ -990,7 +1106,7 @@ impl ArbBatch {
             self.nreinf.push(pair[0]);
             self.nreinf.push(pair[1]);
         }
-        nscal.extend_from_slice(&node.nscal);
+        nscal.extend_from_slice(&node.nscal[..n_scalars]);
     }
 }
 
@@ -1651,11 +1767,14 @@ pub struct OrtLatticeEval {
     /// the same gate match process.
     lview_v2: bool,
     /// `lattice.json` / `meta.json` `arb_roster` (default `false`): `T0 -> T1 -> T2`
-    /// arbitrary 24-slot roster model (`lv_slots = 67`, `n_global_scalars = 18`).
+    /// arbitrary 24-slot roster model (`lv_slots = 67`, `n_global_scalars ∈ {18, 22}`).
     arb_roster: bool,
     /// `lattice.json` / `meta.json` `arb_folded` (default `false`): `V3b` pre-folded
     /// `T0 -> T1 -> T2` export with `c_hs` trunk channels and UltraSparse kid heads.
     arb_folded: bool,
+    /// `lattice.json` / `meta.json` `per_side_necro` (default `false`): `s22` per-side
+    /// Necromancer encoding (`rnecro` on `t0.onnx`/`tier1.onnx`, `unecro` on unfolded `tier2.onnx`).
+    per_side_necro: bool,
     /// `lattice.json` / `meta.json` `d_unit` (`13` legacy `arb24`, `15` Track B keywords).
     d_unit: usize,
     /// Per-instance CPU ORT `t0.onnx` session and cache (populated iff `arb_roster`).
@@ -1702,6 +1821,7 @@ struct HsKey {
     ptr_or_row: usize,
     roster_hash64: u64,
     avail: [u32; 2],
+    necros: [NecroSpec; 2],
 }
 
 #[inline]
@@ -1714,17 +1834,18 @@ fn batch_trunk_key(b: &Batch, pos: usize) -> HsKey {
         }
         TrunkSrc::Row(i) => (*i << 1) | 1,
     };
-    let (roster_hash64, avail) = match &b.arb {
+    let (roster_hash64, avail, necros) = match &b.arb {
         Some(a) => {
             let m = &a.turn_meta[pos];
-            (m.roster_hash64, m.avail)
+            (m.roster_hash64, m.avail, m.necros)
         }
-        None => (0, [0, 0]),
+        None => (0, [0, 0], [NECRO_BASIC; 2]),
     };
     HsKey {
         ptr_or_row,
         roster_hash64,
         avail,
+        necros,
     }
 }
 
@@ -1745,6 +1866,7 @@ struct RunScratch {
     arb_utbl: Vec<f32>,
     arb_ut0_ctx: Vec<f32>,
     arb_ut0_slot: Vec<f32>,
+    arb_unecro: Vec<f32>,
     /// Reusable `arb_folded` (`V3b`) unique-turn host staging buffers (`U = uniq_pos.len()`).
     arb_ufinal48: Vec<f16>,
     arb_ureinf48: Vec<f16>,
@@ -1773,6 +1895,7 @@ struct RunScratch {
     widen_f32_a: Vec<f32>,
     widen_f32_b: Vec<f32>,
     widen_f32_c: Vec<f32>,
+    widen_f32_d: Vec<f32>,
     /// Reusable tier-1 host staging buffer for `Graphs::tier1` (`d2h`).
     t1_h: Vec<f16>,
 }
@@ -1790,6 +1913,7 @@ impl Default for RunScratch {
             arb_utbl: Vec::new(),
             arb_ut0_ctx: Vec::new(),
             arb_ut0_slot: Vec::new(),
+            arb_unecro: Vec::new(),
             arb_ufinal48: Vec::new(),
             arb_ureinf48: Vec::new(),
             arb_utbl16: Vec::new(),
@@ -1813,6 +1937,7 @@ impl Default for RunScratch {
             widen_f32_a: Vec::new(),
             widen_f32_b: Vec::new(),
             widen_f32_c: Vec::new(),
+            widen_f32_d: Vec::new(),
             t1_h: Vec::new(),
         }
     }
@@ -1840,10 +1965,13 @@ fn widen_u8_to_f32(src: &[u8], dst: &mut Vec<f32>) {
 fn flatten_t1_t0(
     t0s: &[Arc<T0Out>],
     d_unit: usize,
+    per_side_necro: bool,
     rtbl_dst: &mut Vec<f32>,
     ctx_dst: &mut Vec<f32>,
+    rnecro_dst: &mut Vec<f32>,
 ) {
     let stride = MAX_ROSTER_SLOTS * d_unit;
+    let necro_stride = 2 * d_unit;
     let need_tbl = t0s.len() * stride;
     let need_ctx = t0s.len() * T0_CTX_DIM;
     rtbl_dst.clear();
@@ -1854,10 +1982,21 @@ fn flatten_t1_t0(
     if ctx_dst.capacity() < need_ctx {
         ctx_dst.reserve(need_ctx - ctx_dst.len());
     }
+    rnecro_dst.clear();
+    if per_side_necro {
+        let need_necro = t0s.len() * necro_stride;
+        if rnecro_dst.capacity() < need_necro {
+            rnecro_dst.reserve(need_necro - rnecro_dst.len());
+        }
+    }
     for t0 in t0s {
         debug_assert_eq!(t0.rtbl_flat.len(), stride);
         rtbl_dst.extend_from_slice(&t0.rtbl_flat);
         ctx_dst.extend_from_slice(&t0.ctx);
+        if per_side_necro {
+            debug_assert_eq!(t0.rnecro_flat.len(), necro_stride);
+            rnecro_dst.extend_from_slice(&t0.rnecro_flat);
+        }
     }
 }
 
@@ -1873,6 +2012,7 @@ struct PlainSessionCfg {
     gather: bool,
     arb_roster: bool,
     arb_folded: bool,
+    per_side_necro: bool,
     d_unit: usize,
     sparse_planes: usize,
     n_scalars: usize,
@@ -1881,7 +2021,13 @@ struct PlainSessionCfg {
     build_mu: Arc<Mutex<()>>,
 }
 
-fn ensure_tier1_d_unit_matches(sess: &Session, arb_roster: bool, d_unit: usize) -> Result<()> {
+fn ensure_tier1_d_unit_matches(
+    sess: &Session,
+    arb_roster: bool,
+    d_unit: usize,
+    n_scalars: usize,
+    per_side_necro: bool,
+) -> Result<()> {
     if !arb_roster {
         return Ok(());
     }
@@ -1913,6 +2059,39 @@ fn ensure_tier1_d_unit_matches(sess: &Session, arb_roster: bool, d_unit: usize) 
             ));
         }
     }
+    if let Some(rscal_in) = sess.inputs().iter().find(|i| i.name() == "rscal") {
+        if let ValueType::Tensor { shape, .. } = rscal_in.dtype() {
+            if shape.len() == 2 && shape[1] > 0 {
+                ensure!(
+                    shape[1] as usize == n_scalars,
+                    "tier1.onnx rscal width {} != model n_scalars {n_scalars}",
+                    shape[1]
+                );
+            }
+        }
+    }
+    let rnecro_in = sess.inputs().iter().find(|i| i.name() == "rnecro");
+    ensure!(
+        rnecro_in.is_some() == per_side_necro,
+        "tier1.onnx input mismatch: has rnecro={} but per_side_necro={per_side_necro}",
+        rnecro_in.is_some()
+    );
+    if let Some(rn) = rnecro_in {
+        if let ValueType::Tensor { shape, .. } = rn.dtype() {
+            if shape.len() == 3 {
+                if shape[1] > 0 {
+                    ensure!(shape[1] as usize == 2, "tier1.onnx rnecro sides dim {} != 2", shape[1]);
+                }
+                if shape[2] > 0 {
+                    ensure!(
+                        shape[2] as usize == d_unit,
+                        "tier1.onnx rnecro feature dim {} != model d_unit {d_unit}",
+                        shape[2]
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1921,6 +2100,8 @@ fn ensure_tier2_folded_matches(
     arb_roster: bool,
     arb_folded: bool,
     d_unit: usize,
+    n_scalars: usize,
+    per_side_necro: bool,
 ) -> Result<()> {
     if !arb_roster {
         return Ok(());
@@ -1930,7 +2111,23 @@ fn ensure_tier2_folded_matches(
         has_yh_base == arb_folded,
         "tier2.onnx input mismatch: has yh_base={has_yh_base} but arb_folded={arb_folded}"
     );
+    if let Some(nscal_in) = sess.inputs().iter().find(|i| i.name() == "nscal") {
+        if let ValueType::Tensor { shape, .. } = nscal_in.dtype() {
+            if shape.len() == 2 && shape[1] > 0 {
+                ensure!(
+                    shape[1] as usize == n_scalars,
+                    "tier2.onnx nscal width {} != model n_scalars {n_scalars}",
+                    shape[1]
+                );
+            }
+        }
+    }
+    let unecro_in = sess.inputs().iter().find(|i| i.name() == "unecro");
     if arb_folded {
+        ensure!(
+            unecro_in.is_none(),
+            "folded tier2.onnx must not take unecro input"
+        );
         if let Some(utbl16_in) = sess.inputs().iter().find(|i| i.name() == "utbl16") {
             if let ValueType::Tensor { shape, .. } = utbl16_in.dtype() {
                 if shape.len() == 3 && shape[2] > 0 {
@@ -1942,14 +2139,37 @@ fn ensure_tier2_folded_matches(
                 }
             }
         }
-    } else if let Some(utbl_in) = sess.inputs().iter().find(|i| i.name() == "utbl") {
-        if let ValueType::Tensor { shape, .. } = utbl_in.dtype() {
-            if shape.len() == 3 && shape[2] > 0 {
-                ensure!(
-                    shape[2] as usize == d_unit,
-                    "tier2.onnx utbl feature dim {} != model d_unit {d_unit}",
-                    shape[2]
-                );
+    } else {
+        ensure!(
+            unecro_in.is_some() == per_side_necro,
+            "unfolded tier2.onnx input mismatch: has unecro={} but per_side_necro={per_side_necro}",
+            unecro_in.is_some()
+        );
+        if let Some(un) = unecro_in {
+            if let ValueType::Tensor { shape, .. } = un.dtype() {
+                if shape.len() == 3 {
+                    if shape[1] > 0 {
+                        ensure!(shape[1] as usize == 2, "tier2.onnx unecro sides dim {} != 2", shape[1]);
+                    }
+                    if shape[2] > 0 {
+                        ensure!(
+                            shape[2] as usize == d_unit,
+                            "tier2.onnx unecro feature dim {} != model d_unit {d_unit}",
+                            shape[2]
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(utbl_in) = sess.inputs().iter().find(|i| i.name() == "utbl") {
+            if let ValueType::Tensor { shape, .. } = utbl_in.dtype() {
+                if shape.len() == 3 && shape[2] > 0 {
+                    ensure!(
+                        shape[2] as usize == d_unit,
+                        "tier2.onnx utbl feature dim {} != model d_unit {d_unit}",
+                        shape[2]
+                    );
+                }
             }
         }
     }
@@ -2000,7 +2220,9 @@ fn build_plain_session(
 fn build_plain_s1(cfg: &PlainSessionCfg) -> Result<Session> {
     let sess = if cfg.arb_roster {
         let d_unit = cfg.d_unit;
-        let p1 = |b: usize| tier1_profile_str_arb(b, d_unit);
+        let ns = cfg.n_scalars;
+        let psn = cfg.per_side_necro;
+        let p1 = |b: usize| tier1_profile_str_arb(b, ns, d_unit, psn);
         build_plain_session(
             cfg,
             "tier1.onnx",
@@ -2020,15 +2242,23 @@ fn build_plain_s1(cfg: &PlainSessionCfg) -> Result<Session> {
             p1(MAX_ROWS),
         )?
     };
-    ensure_tier1_d_unit_matches(&sess, cfg.arb_roster, cfg.d_unit)?;
+    ensure_tier1_d_unit_matches(
+        &sess,
+        cfg.arb_roster,
+        cfg.d_unit,
+        cfg.n_scalars,
+        cfg.per_side_necro,
+    )?;
     Ok(sess)
 }
 
 fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
     let c = cfg.c;
     let d_unit = cfg.d_unit;
+    let ns = cfg.n_scalars;
+    let psn = cfg.per_side_necro;
     let sess = if cfg.arb_roster && cfg.arb_folded {
-        let p2 = |b: usize, t: usize, u: usize| tier2_profile_str_arb_folded(b, t, u, c);
+        let p2 = |b: usize, t: usize, u: usize| tier2_profile_str_arb_folded(b, t, u, c, ns);
         build_plain_session(
             cfg,
             "tier2.onnx",
@@ -2038,7 +2268,7 @@ fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
             p2(MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS),
         )?
     } else if cfg.arb_roster {
-        let p2 = |b: usize, t: usize, u: usize| tier2_profile_str_arb(b, t, u, c, d_unit);
+        let p2 = |b: usize, t: usize, u: usize| tier2_profile_str_arb(b, t, u, c, ns, d_unit, psn);
         build_plain_session(
             cfg,
             "tier2.onnx",
@@ -2049,7 +2279,6 @@ fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
         )?
     } else {
         let gather = cfg.gather;
-        let ns = cfg.n_scalars;
         let p2 = |b: usize, t: usize, u: usize| tier2_profile_str(b, t, u, c, gather, ns);
         build_plain_session(
             cfg,
@@ -2060,7 +2289,14 @@ fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
             p2(MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS),
         )?
     };
-    ensure_tier2_folded_matches(&sess, cfg.arb_roster, cfg.arb_folded, cfg.d_unit)?;
+    ensure_tier2_folded_matches(
+        &sess,
+        cfg.arb_roster,
+        cfg.arb_folded,
+        cfg.d_unit,
+        cfg.n_scalars,
+        cfg.per_side_necro,
+    )?;
     Ok(sess)
 }
 
@@ -2628,15 +2864,22 @@ fn prepare_t2_range_indices_arb(
 }
 
 /// Materialize gathered unique-turn metadata (`uboard`, `uterr`, `utbl`, `ut0_ctx`,
-/// `ut0_slot`) for `scratch.uniq_pos` when running `arb24` without `HsCache`.
-fn materialize_t2_arb_meta(arb: &ArbBatch, d_unit: usize, scratch: &mut RunScratch) {
+/// `ut0_slot`, plus `unecro` when `per_side_necro`) for `scratch.uniq_pos` when running `arb24` without `HsCache`.
+fn materialize_t2_arb_meta(
+    arb: &ArbBatch,
+    d_unit: usize,
+    per_side_necro: bool,
+    scratch: &mut RunScratch,
+) {
     let nh = scratch.uniq_pos.len();
     let tbl_stride = MAX_ROSTER_SLOTS * d_unit;
+    let necro_stride = 2 * d_unit;
     scratch.arb_uboard.clear();
     scratch.arb_uterr.clear();
     scratch.arb_utbl.clear();
     scratch.arb_ut0_ctx.clear();
     scratch.arb_ut0_slot.clear();
+    scratch.arb_unecro.clear();
     let reserve_i = |v: &mut Vec<i32>, need: usize| {
         if v.capacity() < need {
             v.reserve(need - v.len());
@@ -2652,6 +2895,9 @@ fn materialize_t2_arb_meta(arb: &ArbBatch, d_unit: usize, scratch: &mut RunScrat
     reserve_f(&mut scratch.arb_utbl, nh * tbl_stride);
     reserve_f(&mut scratch.arb_ut0_ctx, nh * T0_CTX_DIM);
     reserve_f(&mut scratch.arb_ut0_slot, nh * MAX_ROSTER_SLOTS * T0_SLOT_DIM);
+    if per_side_necro {
+        reserve_f(&mut scratch.arb_unecro, nh * necro_stride);
+    }
     for &pos in &scratch.uniq_pos {
         let m = &arb.turn_meta[pos as usize];
         let u = m
@@ -2665,6 +2911,10 @@ fn materialize_t2_arb_meta(arb: &ArbBatch, d_unit: usize, scratch: &mut RunScrat
         scratch.arb_ut0_ctx.extend_from_slice(&m.t0.ctx);
         for row in &m.t0.slot {
             scratch.arb_ut0_slot.extend_from_slice(row);
+        }
+        if per_side_necro {
+            debug_assert_eq!(m.t0.rnecro_flat.len(), necro_stride);
+            scratch.arb_unecro.extend_from_slice(&m.t0.rnecro_flat);
         }
     }
 }
@@ -2710,6 +2960,7 @@ fn run_plain_s2_arb_range(
     s2: &mut Session,
     c: usize,
     arb_folded: bool,
+    per_side_necro: bool,
     d_unit: usize,
     b: &Batch,
     arb: &ArbBatch,
@@ -2721,12 +2972,13 @@ fn run_plain_s2_arb_range(
 ) -> Result<()> {
     let e = |err: OrtError| anyhow!("{err}");
     let cn = r1 - r0;
+    let ns = b.stride_scalars();
     let (nh, t, _) = prepare_t2_range_indices_arb(b, r0, r1, k0, arb_folded, scratch);
     materialize_t2_h(b, c, true, scratch);
     if arb_folded {
         materialize_t2_arb_folded_meta(arb, c, scratch)?;
     } else {
-        materialize_t2_arb_meta(arb, d_unit, scratch);
+        materialize_t2_arb_meta(arb, d_unit, per_side_necro, scratch);
     }
     let n = cn as i64;
     let u = nh as i64;
@@ -2748,11 +3000,8 @@ fn run_plain_s2_arb_range(
         scratch.widen_f32_a.as_slice(),
     ))
     .map_err(e)?;
-    let nscal = TensorRef::from_array_view((
-        [n, N_GLOBAL_SCALARS as i64],
-        &b.nscal[r0 * N_GLOBAL_SCALARS..r1 * N_GLOBAL_SCALARS],
-    ))
-    .map_err(e)?;
+    let nscal = TensorRef::from_array_view(([n, ns as i64], &b.nscal[r0 * ns..r1 * ns]))
+        .map_err(e)?;
     let outs = if arb_folded {
         let yh_base = TensorRef::from_array_view((
             [u, c as i64, MAPN as i64, MAPN as i64],
@@ -2840,21 +3089,45 @@ fn run_plain_s2_arb_range(
         ))
         .map_err(e)?;
         let kid = TensorRef::from_array_view(([t as i64], scratch.kid.as_slice())).map_err(e)?;
-        s2.run(ort_inputs![
-            "hs" => hs,
-            "hidx" => hidx,
-            "uboard" => uboard,
-            "uterr" => uterr,
-            "utbl" => utbl,
-            "ut0_ctx" => ut0_ctx,
-            "ut0_slot" => ut0_slot,
-            "nfinal" => nfinal,
-            "nflags" => nflags,
-            "nreinf" => nreinf,
-            "nscal" => nscal,
-            "kid" => kid,
-        ])
-        .map_err(e)?
+        if per_side_necro {
+            let unecro = TensorRef::from_array_view((
+                [u, 2i64, d_unit as i64],
+                scratch.arb_unecro.as_slice(),
+            ))
+            .map_err(e)?;
+            s2.run(ort_inputs![
+                "hs" => hs,
+                "hidx" => hidx,
+                "uboard" => uboard,
+                "uterr" => uterr,
+                "utbl" => utbl,
+                "ut0_ctx" => ut0_ctx,
+                "ut0_slot" => ut0_slot,
+                "nfinal" => nfinal,
+                "nflags" => nflags,
+                "nreinf" => nreinf,
+                "nscal" => nscal,
+                "kid" => kid,
+                "unecro" => unecro,
+            ])
+            .map_err(e)?
+        } else {
+            s2.run(ort_inputs![
+                "hs" => hs,
+                "hidx" => hidx,
+                "uboard" => uboard,
+                "uterr" => uterr,
+                "utbl" => utbl,
+                "ut0_ctx" => ut0_ctx,
+                "ut0_slot" => ut0_slot,
+                "nfinal" => nfinal,
+                "nflags" => nflags,
+                "nreinf" => nreinf,
+                "nscal" => nscal,
+                "kid" => kid,
+            ])
+            .map_err(e)?
+        }
     };
     let rk = k1 - k0;
     let (_, lg) = outs["logit"].try_extract_tensor::<f32>().map_err(e)?;
@@ -2879,6 +3152,7 @@ fn run_plain_s2_arb_split_row(
     s2: &mut Session,
     c: usize,
     arb_folded: bool,
+    per_side_necro: bool,
     d_unit: usize,
     b: &Batch,
     arb: &ArbBatch,
@@ -2888,6 +3162,7 @@ fn run_plain_s2_arb_split_row(
     scratch: &mut RunScratch,
 ) -> Result<()> {
     let e = |err: OrtError| anyhow!("{err}");
+    let ns = b.stride_scalars();
     scratch.uniq_pos.clear();
     scratch.uniq_pos.push(r as u32);
     scratch.hidx.clear();
@@ -2896,7 +3171,7 @@ fn run_plain_s2_arb_split_row(
     if arb_folded {
         materialize_t2_arb_folded_meta(arb, c, scratch)?;
     } else {
-        materialize_t2_arb_meta(arb, d_unit, scratch);
+        materialize_t2_arb_meta(arb, d_unit, per_side_necro, scratch);
     }
     let mut off = k0;
     let mut wrote_row = false;
@@ -2942,11 +3217,8 @@ fn run_plain_s2_arb_split_row(
             scratch.widen_f32_a.as_slice(),
         ))
         .map_err(e)?;
-        let nscal = TensorRef::from_array_view((
-            [1i64, N_GLOBAL_SCALARS as i64],
-            &b.nscal[r * N_GLOBAL_SCALARS..(r + 1) * N_GLOBAL_SCALARS],
-        ))
-        .map_err(e)?;
+        let nscal = TensorRef::from_array_view(([1i64, ns as i64], &b.nscal[r * ns..(r + 1) * ns]))
+            .map_err(e)?;
         let outs = if arb_folded {
             let k_len = t as i64;
             let yh_base = TensorRef::from_array_view((
@@ -3039,21 +3311,45 @@ fn run_plain_s2_arb_split_row(
             ))
             .map_err(e)?;
             let kid = TensorRef::from_array_view(([t as i64], scratch.kid.as_slice())).map_err(e)?;
-            s2.run(ort_inputs![
-                "hs" => hs,
-                "hidx" => hidx,
-                "uboard" => uboard,
-                "uterr" => uterr,
-                "utbl" => utbl,
-                "ut0_ctx" => ut0_ctx,
-                "ut0_slot" => ut0_slot,
-                "nfinal" => nfinal,
-                "nflags" => nflags,
-                "nreinf" => nreinf,
-                "nscal" => nscal,
-                "kid" => kid,
-            ])
-            .map_err(e)?
+            if per_side_necro {
+                let unecro = TensorRef::from_array_view((
+                    [1i64, 2i64, d_unit as i64],
+                    scratch.arb_unecro.as_slice(),
+                ))
+                .map_err(e)?;
+                s2.run(ort_inputs![
+                    "hs" => hs,
+                    "hidx" => hidx,
+                    "uboard" => uboard,
+                    "uterr" => uterr,
+                    "utbl" => utbl,
+                    "ut0_ctx" => ut0_ctx,
+                    "ut0_slot" => ut0_slot,
+                    "nfinal" => nfinal,
+                    "nflags" => nflags,
+                    "nreinf" => nreinf,
+                    "nscal" => nscal,
+                    "kid" => kid,
+                    "unecro" => unecro,
+                ])
+                .map_err(e)?
+            } else {
+                s2.run(ort_inputs![
+                    "hs" => hs,
+                    "hidx" => hidx,
+                    "uboard" => uboard,
+                    "uterr" => uterr,
+                    "utbl" => utbl,
+                    "ut0_ctx" => ut0_ctx,
+                    "ut0_slot" => ut0_slot,
+                    "nfinal" => nfinal,
+                    "nflags" => nflags,
+                    "nreinf" => nreinf,
+                    "nscal" => nscal,
+                    "kid" => kid,
+                ])
+                .map_err(e)?
+            }
         };
         if len > 0 {
             let (_, lg) = outs["logit"].try_extract_tensor::<f32>().map_err(e)?;
@@ -3090,6 +3386,7 @@ fn run_batch(
     c: usize,
     gather: bool,
     arb_folded: bool,
+    per_side_necro: bool,
     d_unit: usize,
     b: &Batch,
     scratch: &mut RunScratch,
@@ -3119,6 +3416,7 @@ fn run_batch(
                     CG_CALLS[2].fetch_add(1, Relaxed);
                 }
                 let s1 = plain.s1()?;
+                let ns = b.stride_scalars();
                 let mut off = 0usize;
                 while off < b.n1 {
                     let take = (b.n1 - off).min(MAX_ROWS);
@@ -3139,8 +3437,10 @@ fn run_batch(
                     flatten_t1_t0(
                         &arb.t1_t0[off..end],
                         d_unit,
+                        per_side_necro,
                         &mut scratch.widen_f32_b,
                         &mut scratch.widen_f32_c,
+                        &mut scratch.widen_f32_d,
                     );
                     let rboard = TensorRef::from_array_view((
                         [n1, CELLS as i64],
@@ -3153,8 +3453,8 @@ fn run_batch(
                     ))
                     .map_err(e)?;
                     let rscal = TensorRef::from_array_view((
-                        [n1, N_GLOBAL_SCALARS as i64],
-                        &b.rscal[off * N_GLOBAL_SCALARS..end * N_GLOBAL_SCALARS],
+                        [n1, ns as i64],
+                        &b.rscal[off * ns..end * ns],
                     ))
                     .map_err(e)?;
                     let rreinf = TensorRef::from_array_view((
@@ -3172,8 +3472,24 @@ fn run_batch(
                         scratch.widen_f32_c.as_slice(),
                     ))
                     .map_err(e)?;
-                    let outs = s1
-                        .run(ort_inputs![
+                    let outs = if per_side_necro {
+                        let rnecro = TensorRef::from_array_view((
+                            [n1, 2i64, d_unit as i64],
+                            scratch.widen_f32_d.as_slice(),
+                        ))
+                        .map_err(e)?;
+                        s1.run(ort_inputs![
+                            "rboard" => rboard,
+                            "rterr" => rterr,
+                            "rscal" => rscal,
+                            "rreinf" => rreinf,
+                            "rtbl" => rtbl,
+                            "rt0_ctx" => rt0_ctx,
+                            "rnecro" => rnecro,
+                        ])
+                        .map_err(e)?
+                    } else {
+                        s1.run(ort_inputs![
                             "rboard" => rboard,
                             "rterr" => rterr,
                             "rscal" => rscal,
@@ -3181,7 +3497,8 @@ fn run_batch(
                             "rtbl" => rtbl,
                             "rt0_ctx" => rt0_ctx,
                         ])
-                        .map_err(e)?;
+                        .map_err(e)?
+                    };
                     let (_, v1) = outs["v1"].try_extract_tensor::<f32>().map_err(e)?;
                     let (_, h) = outs["h"].try_extract_tensor::<f16>().map_err(e)?;
                     ensure!(
@@ -3295,7 +3612,7 @@ fn run_batch(
                 if arb_folded {
                     materialize_t2_arb_folded_meta(arb, c, scratch)?;
                 } else {
-                    materialize_t2_arb_meta(arb, d_unit, scratch);
+                    materialize_t2_arb_meta(arb, d_unit, per_side_necro, scratch);
                 }
                 usize::from(
                     g.as_mut()
@@ -3323,7 +3640,18 @@ fn run_batch(
                 if let Some(chunks) = plan_t2_chunks(b, MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS) {
                     for (r0, r1, k0, k1) in chunks {
                         run_plain_s2_arb_range(
-                            s2, c, arb_folded, d_unit, b, arb, r0, r1, k0, k1, scratch,
+                            s2,
+                            c,
+                            arb_folded,
+                            per_side_necro,
+                            d_unit,
+                            b,
+                            arb,
+                            r0,
+                            r1,
+                            k0,
+                            k1,
+                            scratch,
                         )?;
                     }
                 } else {
@@ -3332,7 +3660,17 @@ fn run_batch(
                     for r in 0..n2 {
                         let k1 = k0 + b.kids_len[r] as usize;
                         run_plain_s2_arb_split_row(
-                            s2, c, arb_folded, d_unit, b, arb, r, k0, k1, scratch,
+                            s2,
+                            c,
+                            arb_folded,
+                            per_side_necro,
+                            d_unit,
+                            b,
+                            arb,
+                            r,
+                            k0,
+                            k1,
+                            scratch,
                         )?;
                         k0 = k1;
                     }
@@ -4020,6 +4358,7 @@ struct GraphSlabOffs {
     rreinf: usize,
     rtbl: usize,
     rt0_ctx: usize,
+    rnecro: usize,
     // Tier-1 outputs (inside `out_slab`)
     v1: usize,
     h: usize,
@@ -4050,6 +4389,7 @@ fn t1_slab_layout(
     n_scalars: usize,
     arb_roster: bool,
     d_unit: usize,
+    per_side_necro: bool,
 ) -> (GraphSlabOffs, usize, usize) {
     let mut in_plan = SlabPlan::default();
     let mut out_plan = SlabPlan::default();
@@ -4057,10 +4397,13 @@ fn t1_slab_layout(
     if arb_roster {
         offs.rboard = in_plan.reserve::<i32>(b * CELLS);
         offs.rterr = in_plan.reserve::<i32>(b * CELLS);
-        offs.rscal = in_plan.reserve::<f32>(b * N_GLOBAL_SCALARS);
+        offs.rscal = in_plan.reserve::<f32>(b * n_scalars);
         offs.rreinf = in_plan.reserve::<f32>(b * MAX_ROSTER_SLOTS * 2);
         offs.rtbl = in_plan.reserve::<f32>(b * MAX_ROSTER_SLOTS * d_unit);
         offs.rt0_ctx = in_plan.reserve::<f32>(b * T0_CTX_DIM);
+        if per_side_necro {
+            offs.rnecro = in_plan.reserve::<f32>(b * 2 * d_unit);
+        }
     } else {
         offs.ridx = in_plan.reserve::<i32>(b * MAX_ACTIVE);
         offs.rscal = in_plan.reserve::<f32>(b * n_scalars);
@@ -4086,7 +4429,7 @@ fn t2_slab_layout(
         offs.nfinal = in_plan.reserve::<i32>(b * CELLS);
         offs.nflags = in_plan.reserve::<i32>(b * CELLS);
         offs.nreinf = in_plan.reserve::<f32>(b * MAX_ROSTER_SLOTS * 2);
-        offs.nscal = in_plan.reserve::<f32>(b * N_GLOBAL_SCALARS);
+        offs.nscal = in_plan.reserve::<f32>(b * n_scalars);
     } else {
         offs.nidx = in_plan.reserve::<i32>(b * MAX_ACTIVE);
         offs.nscal = in_plan.reserve::<f32>(b * n_scalars);
@@ -4394,6 +4737,36 @@ unsafe fn pack_slab_t1_ctx_tail(
     }
 }
 
+/// Pack `t0s[..].rnecro_flat` directly into `base + byte_off` and zero-fill trailing rows up to `cap_rows`.
+///
+/// # Safety
+/// `base` must point to at least `byte_off + cap_rows * 2 * d_unit * size_of::<f32>()`
+/// writable bytes aligned for `f32`.
+unsafe fn pack_slab_t1_rnecro_tail(
+    base: *mut u8,
+    byte_off: usize,
+    t0s: &[Arc<T0Out>],
+    cap_rows: usize,
+    d_unit: usize,
+) {
+    let stride = 2 * d_unit;
+    debug_assert!(t0s.len() <= cap_rows);
+    let dst = base.add(byte_off) as *mut f32;
+    debug_assert_eq!((dst as usize) % align_of::<f32>(), 0);
+    for (i, t0) in t0s.iter().enumerate() {
+        debug_assert_eq!(t0.rnecro_flat.len(), stride);
+        copy_nonoverlapping(t0.rnecro_flat.as_ptr(), dst.add(i * stride), stride);
+    }
+    let tail = (cap_rows - t0s.len()) * stride;
+    if tail > 0 {
+        write_bytes(
+            dst.add(t0s.len() * stride) as *mut u8,
+            0,
+            tail * size_of::<f32>(),
+        );
+    }
+}
+
 /// Unpack `V3b` UltraSparse kids directly into the 6 256B-aligned `pin_in` slab buffers
 /// (`k_slot`, `k_src`, `k_dst`, `k_mv_scale`, `k_sp_idx`, `k_sp_mask`) and zero-fill `[n..cap_t)`,
 /// eliminating the 393 KB intermediate `scratch.k_*` round-trip.
@@ -4511,6 +4884,7 @@ struct GraphDev {
     rreinf: usize,
     rtbl: usize,
     rt0_ctx: usize,
+    rnecro: usize,
     v1: usize,
     h: usize,
     hs: usize,
@@ -4520,6 +4894,7 @@ struct GraphDev {
     utbl: usize,
     ut0_ctx: usize,
     ut0_slot: usize,
+    unecro: usize,
     ufinal48: usize,
     ureinf48: usize,
     utbl16: usize,
@@ -4681,11 +5056,13 @@ enum SharedHsArb {
         utbl_ptr: usize,
         ut0_ctx_ptr: usize,
         ut0_slot_ptr: usize,
+        unecro_ptr: Option<usize>,
         uboard: Tensor<i32>,
         uterr: Tensor<i32>,
         utbl: Tensor<f32>,
         ut0_ctx: Tensor<f32>,
         ut0_slot: Tensor<f32>,
+        unecro: Option<Tensor<f32>>,
     },
     Folded {
         ufinal48_ptr: usize,
@@ -4796,14 +5173,15 @@ impl HsCache {
         hb.miss_map.clear();
 
         let make_key = |pos: usize, tr: &Trunk| -> HsKey {
-            let (roster_hash64, avail) = match arb_meta {
-                Some(ms) => (ms[pos].roster_hash64, ms[pos].avail),
-                None => (0, [0, 0]),
+            let (roster_hash64, avail, necros) = match arb_meta {
+                Some(ms) => (ms[pos].roster_hash64, ms[pos].avail, ms[pos].necros),
+                None => (0, [0, 0], [NECRO_BASIC; 2]),
             };
             HsKey {
                 ptr_or_row: tr.as_ptr() as usize,
                 roster_hash64,
                 avail,
+                necros,
             }
         };
 
@@ -4915,6 +5293,7 @@ struct Graphs {
     n_scalars: usize,
     pad: i32,
     arb_folded: bool,
+    per_side_necro: bool,
     d_unit: usize,
     /// Shared `hs` device tensor bound by all `g2` buckets across runners when
     /// `hs_cache` is enabled (kept alive after `g2` and before `_alloc` in drop order).
@@ -5190,18 +5569,25 @@ fn root_fp_with(
     t2_key(seed, act, &sc[..n_scalars], &[])
 }
 
-/// Turn-start fingerprint for `arb24` `T2Cache` keys: mixes `(roster.hash64, avail)`
+/// Turn-start fingerprint for `arb24` `T2Cache` keys: mixes `(roster.hash64, avail, necros)`
 /// plus all turn-start board, terrain, reinforcement, and scalar arrays.
-fn arb_root_fp(roster_hash64: u64, avail: [u32; 2], turn: &ArbTurnInputs) -> u128 {
+fn arb_root_fp(
+    roster_hash64: u64,
+    avail: [u32; 2],
+    necros: [NecroSpec; 2],
+    turn: &ArbTurnInputs,
+    n_scalars: usize,
+) -> u128 {
     let mut lo = QualityFixedState::with_seed(0x6172_625f_726f_6f74).build_hasher();
     let mut hi = QualityFixedState::with_seed(0x726f_7374_6572_6670).build_hasher();
     for h in [&mut lo, &mut hi] {
         roster_hash64.hash(h);
         avail.hash(h);
+        necros.hash(h);
         turn.rboard.hash(h);
         turn.rterr.hash(h);
         turn.rreinf.hash(h);
-        for x in &turn.rscal {
+        for x in &turn.rscal[..n_scalars] {
             x.to_bits().hash(h);
         }
     }
@@ -5210,7 +5596,12 @@ fn arb_root_fp(roster_hash64: u64, avail: [u32; 2], turn: &ArbTurnInputs) -> u12
 
 /// Tier-2 cache key for `arb24`: combines [`arb_root_fp`] with node decisions,
 /// projected reinforcements, global scalars, and child slot list.
-fn arb_t2_key<K: Hash>(fp: u128, node: &ArbNodeInputs, kids: &[K]) -> u128 {
+fn arb_t2_key<K: Hash>(
+    fp: u128,
+    node: &ArbNodeInputs,
+    n_scalars: usize,
+    kids: &[K],
+) -> u128 {
     let mut lo = QualityFixedState::with_seed(0x6172_625f_7432_6b31).build_hasher();
     let mut hi = QualityFixedState::with_seed(0x6172_625f_7432_6b32).build_hasher();
     for h in [&mut lo, &mut hi] {
@@ -5218,7 +5609,7 @@ fn arb_t2_key<K: Hash>(fp: u128, node: &ArbNodeInputs, kids: &[K]) -> u128 {
         node.nfinal.hash(h);
         node.nflags.hash(h);
         node.nreinf.hash(h);
-        for x in &node.nscal {
+        for x in &node.nscal[..n_scalars] {
             x.to_bits().hash(h);
         }
         kids.hash(h);
@@ -5389,6 +5780,7 @@ impl Graphs {
             NET_SLOTS_V46,
             false,
             false,
+            false,
             D_UNIT_LEGACY,
             false,
             1,
@@ -5415,6 +5807,7 @@ impl Graphs {
         lv_slots: usize,
         arb_roster: bool,
         arb_folded: bool,
+        per_side_necro: bool,
         d_unit: usize,
         static_trt: bool,
         n_runners: usize,
@@ -5445,16 +5838,16 @@ impl Graphs {
         };
         let p1 = |b: usize| {
             if arb_roster {
-                tier1_profile_str_arb(b, d_unit)
+                tier1_profile_str_arb(b, n_scalars, d_unit, per_side_necro)
             } else {
                 tier1_profile_str(b, n_scalars)
             }
         };
         let p2 = |b: usize, t: usize, u: usize| {
             if arb_roster && arb_folded {
-                tier2_profile_str_arb_folded(b, t, u, c)
+                tier2_profile_str_arb_folded(b, t, u, c, n_scalars)
             } else if arb_roster {
-                tier2_profile_str_arb(b, t, u, c, d_unit)
+                tier2_profile_str_arb(b, t, u, c, n_scalars, d_unit, per_side_necro)
             } else {
                 tier2_profile_str(b, t, u, c, true, n_scalars)
             }
@@ -5528,7 +5921,7 @@ impl Graphs {
                     st,
                 )?
             };
-            ensure_tier1_d_unit_matches(&sess, arb_roster, d_unit)?;
+            ensure_tier1_d_unit_matches(&sess, arb_roster, d_unit, n_scalars, per_side_necro)?;
             Ok(sess)
         };
         let mk2_idx = |idx: usize| -> Result<Session> {
@@ -5557,7 +5950,14 @@ impl Graphs {
                     st,
                 )?
             };
-            ensure_tier2_folded_matches(&sess, arb_roster, arb_folded, d_unit)?;
+            ensure_tier2_folded_matches(
+                &sess,
+                arb_roster,
+                arb_folded,
+                d_unit,
+                n_scalars,
+                per_side_necro,
+            )?;
             Ok(sess)
         };
         let static_cold = static_trt
@@ -5711,15 +6111,22 @@ impl Graphs {
                 let mut ut0_slot =
                     Tensor::<f32>::new(&sh_alloc, [hs_slots, MAX_ROSTER_SLOTS, T0_SLOT_DIM])
                         .map_err(e)?;
+                let mut unecro = if per_side_necro {
+                    Some(Tensor::<f32>::new(&sh_alloc, [hs_slots, 2, d_unit]).map_err(e)?)
+                } else {
+                    None
+                };
                 let uboard_ptr = uboard.data_ptr_mut() as usize;
                 let uterr_ptr = uterr.data_ptr_mut() as usize;
                 let utbl_ptr = utbl.data_ptr_mut() as usize;
                 let ut0_ctx_ptr = ut0_ctx.data_ptr_mut() as usize;
                 let ut0_slot_ptr = ut0_slot.data_ptr_mut() as usize;
+                let unecro_ptr = unecro.as_mut().map(|t| t.data_ptr_mut() as usize);
                 let z_i32 = vec![0i32; chunk_slots * CELLS];
                 let z_tbl = vec![0.0f32; chunk_slots * MAX_ROSTER_SLOTS * d_unit];
                 let z_ctx = vec![0.0f32; chunk_slots * T0_CTX_DIM];
                 let z_slot = vec![0.0f32; chunk_slots * MAX_ROSTER_SLOTS * T0_SLOT_DIM];
+                let z_necro = vec![0.0f32; chunk_slots * 2 * d_unit];
                 let mut off = 0usize;
                 while off < hs_slots {
                     let take = (hs_slots - off).min(chunk_slots);
@@ -5743,6 +6150,12 @@ impl Graphs {
                         ut0_slot_ptr + off * MAX_ROSTER_SLOTS * T0_SLOT_DIM * size_of::<f32>(),
                         &z_slot[..take * MAX_ROSTER_SLOTS * T0_SLOT_DIM],
                     )?;
+                    if let Some(np) = unecro_ptr {
+                        cuda.h2d(
+                            np + off * 2 * d_unit * size_of::<f32>(),
+                            &z_necro[..take * 2 * d_unit],
+                        )?;
+                    }
                     cuda.sync()?;
                     off += take;
                 }
@@ -5752,11 +6165,13 @@ impl Graphs {
                     utbl_ptr,
                     ut0_ctx_ptr,
                     ut0_slot_ptr,
+                    unecro_ptr,
                     uboard,
                     uterr,
                     utbl,
                     ut0_ctx,
                     ut0_slot,
+                    unecro,
                 })
             } else {
                 None
@@ -5779,7 +6194,7 @@ impl Graphs {
         for &b in &b1 {
             let sess = s1_iter.next().expect("tier-1 bucket session");
             let (offs, in_bytes, out_bytes) =
-                t1_slab_layout(b, c, n_scalars, arb_roster, d_unit);
+                t1_slab_layout(b, c, n_scalars, arb_roster, d_unit, per_side_necro);
             let in_slab_alloc = DeviceSlab::new(&alloc, in_bytes)?;
             let out_slab_alloc = DeviceSlab::new(&alloc, out_bytes)?;
             let in_slab = in_slab_alloc.desc();
@@ -5808,7 +6223,7 @@ impl Graphs {
                         "rscal",
                         in_slab,
                         offs.rscal,
-                        &[b, N_GLOBAL_SCALARS],
+                        &[b, n_scalars],
                     )?;
                     dev.rreinf = bind_slab_input::<f32>(
                         &mut bind,
@@ -5831,6 +6246,15 @@ impl Graphs {
                         offs.rt0_ctx,
                         &[b, T0_CTX_DIM],
                     )?;
+                    if per_side_necro {
+                        dev.rnecro = bind_slab_input::<f32>(
+                            &mut bind,
+                            "rnecro",
+                            in_slab,
+                            offs.rnecro,
+                            &[b, 2, d_unit],
+                        )?;
+                    }
                 } else {
                     let mut init = vec![0i32; in_slab.bytes / size_of::<i32>()];
                     let ridx_start = offs.ridx / size_of::<i32>();
@@ -5935,11 +6359,13 @@ impl Graphs {
                         utbl_ptr,
                         ut0_ctx_ptr,
                         ut0_slot_ptr,
+                        unecro_ptr,
                         uboard,
                         uterr,
                         utbl,
                         ut0_ctx,
                         ut0_slot,
+                        unecro,
                     }) => {
                         bind.bind_input("uboard", uboard).map_err(e)?;
                         bind.bind_input("uterr", uterr).map_err(e)?;
@@ -5951,6 +6377,10 @@ impl Graphs {
                         dev.utbl = *utbl_ptr;
                         dev.ut0_ctx = *ut0_ctx_ptr;
                         dev.ut0_slot = *ut0_slot_ptr;
+                        if let (Some(np), Some(nt)) = (unecro_ptr, unecro) {
+                            bind.bind_input("unecro", nt).map_err(e)?;
+                            dev.unecro = *np;
+                        }
                     }
                     None => {}
                 }
@@ -6026,6 +6456,13 @@ impl Graphs {
                     keep.push(utbl.into_dyn());
                     keep.push(ut0_ctx.into_dyn());
                     keep.push(ut0_slot.into_dyn());
+                    if per_side_necro {
+                        let mut unecro = Tensor::<f32>::new(&alloc, [b, 2, d_unit]).map_err(e)?;
+                        dev.unecro = unecro.data_ptr_mut() as usize;
+                        cuda.h2d(dev.unecro, &vec![0f32; b * 2 * d_unit])?;
+                        bind.bind_input("unecro", &unecro).map_err(e)?;
+                        keep.push(unecro.into_dyn());
+                    }
                 }
                 b
             };
@@ -6071,7 +6508,7 @@ impl Graphs {
                         "nscal",
                         in_slab,
                         offs.nscal,
-                        &[b, N_GLOBAL_SCALARS],
+                        &[b, n_scalars],
                     )?;
                 } else {
                     dev.nidx = bind_slab_input::<i32>(
@@ -6172,6 +6609,7 @@ impl Graphs {
                 n_scalars,
                 pad,
                 arb_folded,
+                per_side_necro,
                 d_unit,
                 _shared_hs: shared_hs,
                 _alloc: alloc,
@@ -6800,10 +7238,11 @@ impl Graphs {
             let g = &mut self.g1[idx];
             let ta = Instant::now();
             let b = g.rows;
+            let ns = self.n_scalars;
             let end = off + take;
             let rboard_s = &arb.rboard[off * CELLS..end * CELLS];
             let rterr_s = &arb.rterr[off * CELLS..end * CELLS];
-            let rscal_s = &rscal[off * N_GLOBAL_SCALARS..end * N_GLOBAL_SCALARS];
+            let rscal_s = &rscal[off * ns..end * ns];
             let rreinf_s = &arb.rreinf[off * MAX_ROSTER_SLOTS * 2..end * MAX_ROSTER_SLOTS * 2];
             let t0_s = &arb.t1_t0[off..end];
             if let Some((pin_off, base)) = self.cuda.pin_in_reserve(g.in_slab.bytes) {
@@ -6811,10 +7250,13 @@ impl Graphs {
                 unsafe {
                     pack_slab_u8_to_i32_tail(base, g.offs.rboard, rboard_s, b * CELLS);
                     pack_slab_u8_to_i32_tail(base, g.offs.rterr, rterr_s, b * CELLS);
-                    pack_slab_zero_tail(base, g.offs.rscal, rscal_s, b * N_GLOBAL_SCALARS);
+                    pack_slab_zero_tail(base, g.offs.rscal, rscal_s, b * ns);
                     pack_slab_u8_to_f32_tail(base, g.offs.rreinf, rreinf_s, b * MAX_ROSTER_SLOTS * 2);
                     pack_slab_t1_rtbl_tail(base, g.offs.rtbl, t0_s, b, self.d_unit);
                     pack_slab_t1_ctx_tail(base, g.offs.rt0_ctx, t0_s, b);
+                    if self.per_side_necro {
+                        pack_slab_t1_rnecro_tail(base, g.offs.rnecro, t0_s, b, self.d_unit);
+                    }
                 }
                 self.cuda
                     .h2d_commit_pin(g.in_slab.dev_ptr, pin_off, g.in_slab.bytes)?;
@@ -6825,8 +7267,10 @@ impl Graphs {
                 flatten_t1_t0(
                     t0_s,
                     self.d_unit,
+                    self.per_side_necro,
                     &mut scratch.widen_f32_b,
                     &mut scratch.widen_f32_c,
+                    &mut scratch.widen_f32_d,
                 );
                 self.cuda.h2d(g.dev.rboard, &scratch.widen_i32_a)?;
                 self.cuda.h2d(g.dev.rterr, &scratch.widen_i32_b)?;
@@ -6834,6 +7278,9 @@ impl Graphs {
                 self.cuda.h2d(g.dev.rreinf, &scratch.widen_f32_a)?;
                 self.cuda.h2d(g.dev.rtbl, &scratch.widen_f32_b)?;
                 self.cuda.h2d(g.dev.rt0_ctx, &scratch.widen_f32_c)?;
+                if self.per_side_necro {
+                    self.cuda.h2d(g.dev.rnecro, &scratch.widen_f32_d)?;
+                }
             }
             if !one {
                 self.cuda.sync()?;
@@ -6870,6 +7317,7 @@ impl Graphs {
         dev: &GraphDev,
         hw: usize,
         d_unit: usize,
+        per_side_necro: bool,
         b: &Batch,
         arb: &ArbBatch,
         t1_h: &[Trunk],
@@ -6880,6 +7328,8 @@ impl Graphs {
         let tbl_bytes = tbl_stride * size_of::<f32>();
         let ctx_bytes = T0_CTX_DIM * size_of::<f32>();
         let slot_bytes = MAX_ROSTER_SLOTS * T0_SLOT_DIM * size_of::<f32>();
+        let necro_stride = 2 * d_unit;
+        let necro_bytes = necro_stride * size_of::<f32>();
         let mut slot_flat = [0.0f32; MAX_ROSTER_SLOTS * T0_SLOT_DIM];
         for &(slot, pos) in ups {
             let s = slot as usize;
@@ -6897,6 +7347,10 @@ impl Graphs {
                 slot_flat[i * T0_SLOT_DIM..(i + 1) * T0_SLOT_DIM].copy_from_slice(row);
             }
             cu.h2d(dev.ut0_slot + s * slot_bytes, &slot_flat)?;
+            if per_side_necro {
+                debug_assert_eq!(m.t0.rnecro_flat.len(), necro_stride);
+                cu.h2d(dev.unecro + s * necro_bytes, &m.t0.rnecro_flat)?;
+            }
         }
         Ok(())
     }
@@ -6964,6 +7418,7 @@ impl Graphs {
         nflags: &[u8],
         nreinf: &[u8],
         nscal: &[f32],
+        n_scalars: usize,
         r0: usize,
         r1: usize,
         k0: usize,
@@ -6979,7 +7434,7 @@ impl Graphs {
                 pack_slab_u8_to_i32_tail(base, g.offs.nfinal, nfinal, b * CELLS);
                 pack_slab_u8_to_i32_tail(base, g.offs.nflags, nflags, b * CELLS);
                 pack_slab_u8_to_f32_tail(base, g.offs.nreinf, nreinf, b * MAX_ROSTER_SLOTS * 2);
-                pack_slab_zero_tail(base, g.offs.nscal, nscal, b * N_GLOBAL_SCALARS);
+                pack_slab_zero_tail(base, g.offs.nscal, nscal, b * n_scalars);
                 pack_slab_zero_tail(base, g.offs.kid, &scratch.kid, t);
             }
             cu.h2d_commit_pin(g.in_slab.dev_ptr, pin_off, g.in_slab.bytes)?;
@@ -7024,6 +7479,7 @@ impl Graphs {
         nflags: &[u8],
         nreinf: &[u8],
         nscal: &[f32],
+        n_scalars: usize,
         kids_src: FoldedKidsSrc<'_>,
         r0: usize,
         r1: usize,
@@ -7040,7 +7496,7 @@ impl Graphs {
                 pack_slab_u8_to_i32_tail(base, g.offs.nfinal, nfinal, b * CELLS);
                 pack_slab_u8_to_i32_tail(base, g.offs.nflags, nflags, b * CELLS);
                 pack_slab_u8_to_f32_tail(base, g.offs.nreinf, nreinf, b * MAX_ROSTER_SLOTS * 2);
-                pack_slab_zero_tail(base, g.offs.nscal, nscal, b * N_GLOBAL_SCALARS);
+                pack_slab_zero_tail(base, g.offs.nscal, nscal, b * n_scalars);
                 pack_folded_kids_to_slab(base, &g.offs, t, kids_src);
             }
             cu.h2d_commit_pin(g.in_slab.dev_ptr, pin_off, g.in_slab.bytes)?;
@@ -7109,7 +7565,9 @@ impl Graphs {
         let c_hs = self.c;
         let hw = c_hs * CELLS;
         let folded = self.arb_folded;
+        let per_side_necro = self.per_side_necro;
         let d_unit = self.d_unit;
+        let ns = self.n_scalars;
         let ta = Instant::now();
         let (hits, n_up) = {
             let mut hc = hc_arc.lock().unwrap_or_else(|p| p.into_inner());
@@ -7152,6 +7610,7 @@ impl Graphs {
                         &g.dev,
                         hw,
                         d_unit,
+                        per_side_necro,
                         b,
                         arb,
                         &scratch.out_h,
@@ -7171,7 +7630,8 @@ impl Graphs {
                     &arb.nfinal[r0 * CELLS..r1 * CELLS],
                     &arb.nflags[r0 * CELLS..r1 * CELLS],
                     &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
-                    &b.nscal[r0 * N_GLOBAL_SCALARS..r1 * N_GLOBAL_SCALARS],
+                    &b.nscal[r0 * ns..r1 * ns],
+                    ns,
                     kids_src,
                     r0,
                     r1,
@@ -7187,7 +7647,8 @@ impl Graphs {
                     &arb.nfinal[r0 * CELLS..r1 * CELLS],
                     &arb.nflags[r0 * CELLS..r1 * CELLS],
                     &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
-                    &b.nscal[r0 * N_GLOBAL_SCALARS..r1 * N_GLOBAL_SCALARS],
+                    &b.nscal[r0 * ns..r1 * ns],
+                    ns,
                     r0,
                     r1,
                     k0,
@@ -7275,6 +7736,8 @@ impl Graphs {
         let hw = self.c * CELLS;
         let nh = scratch.h.len() / hw;
         let folded = self.arb_folded;
+        let per_side_necro = self.per_side_necro;
+        let ns = self.n_scalars;
         let t = if folded {
             (k1 - k0).max(1)
         } else {
@@ -7302,6 +7765,9 @@ impl Graphs {
             cu.h2d(g.dev.utbl, &scratch.arb_utbl)?;
             cu.h2d(g.dev.ut0_ctx, &scratch.arb_ut0_ctx)?;
             cu.h2d(g.dev.ut0_slot, &scratch.arb_ut0_slot)?;
+            if per_side_necro {
+                cu.h2d(g.dev.unecro, &scratch.arb_unecro)?;
+            }
         }
         let n2 = b.n2();
         let real_kids = b.total_kids();
@@ -7322,7 +7788,8 @@ impl Graphs {
                 &arb.nfinal[r0 * CELLS..r1 * CELLS],
                 &arb.nflags[r0 * CELLS..r1 * CELLS],
                 &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
-                &b.nscal[r0 * N_GLOBAL_SCALARS..r1 * N_GLOBAL_SCALARS],
+                &b.nscal[r0 * ns..r1 * ns],
+                ns,
                 kids_src,
                 r0,
                 r1,
@@ -7338,7 +7805,8 @@ impl Graphs {
                 &arb.nfinal[r0 * CELLS..r1 * CELLS],
                 &arb.nflags[r0 * CELLS..r1 * CELLS],
                 &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
-                &b.nscal[r0 * N_GLOBAL_SCALARS..r1 * N_GLOBAL_SCALARS],
+                &b.nscal[r0 * ns..r1 * ns],
+                ns,
                 r0,
                 r1,
                 k0,
@@ -7373,7 +7841,7 @@ impl Graphs {
                 if self.arb_folded {
                     materialize_t2_arb_folded_meta(arb, self.c, scratch)?;
                 } else {
-                    materialize_t2_arb_meta(arb, self.d_unit, scratch);
+                    materialize_t2_arb_meta(arb, self.d_unit, self.per_side_necro, scratch);
                 }
                 let ok = self.tier2_arb(b, arb, r0, r1, k0, k1, false, scratch)?;
                 debug_assert!(ok, "arb chunk must fit max g2 bucket");
@@ -7392,7 +7860,7 @@ impl Graphs {
             if self.arb_folded {
                 materialize_t2_arb_folded_meta(arb, self.c, scratch)?;
             } else {
-                materialize_t2_arb_meta(arb, self.d_unit, scratch);
+                materialize_t2_arb_meta(arb, self.d_unit, self.per_side_necro, scratch);
             }
             let mut off = k0;
             let mut ran_row = false;
@@ -7830,12 +8298,14 @@ fn finish_batch_on_queue(q: &Queue, enq0: u64) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn runner(
     mut plain: PlainSessions,
     mut graphs: Option<Graphs>,
     c: usize,
     gather: bool,
     arb_folded: bool,
+    per_side_necro: bool,
     d_unit: usize,
     q: &Queue,
 ) {
@@ -7871,6 +8341,7 @@ fn runner(
                 c,
                 gather,
                 arb_folded,
+                per_side_necro,
                 d_unit,
                 &j.batch,
                 &mut scratch,
@@ -7908,6 +8379,7 @@ fn runner(
             c,
             gather,
             arb_folded,
+            per_side_necro,
             d_unit,
             &all,
             &mut scratch,
@@ -7951,6 +8423,7 @@ struct ModelMeta {
     lview_v2: bool,
     arb_roster: bool,
     arb_folded: bool,
+    per_side_necro: bool,
     d_unit: usize,
     t1_int8: bool,
     sparse_planes: usize,
@@ -8040,7 +8513,7 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         "unsupported sparse_planes {sparse_planes} in {} (supported: 1..={SPARSE_PLANES})",
         dir.display()
     );
-    let (n_scalars, lv_slots) = if arb_roster {
+    let (n_scalars, lv_slots, per_side_necro) = if arb_roster {
         let ns = meta["n_global_scalars"]
             .as_u64()
             .or_else(|| meta["n_scalars"].as_u64())
@@ -8050,10 +8523,19 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
                     .and_then(|m| m["n_global_scalars"].as_u64())
             })
             .map(|v| v as usize)
-            .unwrap_or(N_GLOBAL_SCALARS);
+            .unwrap_or(N_GLOBAL_SCALARS_S18);
         ensure!(
-            ns == N_GLOBAL_SCALARS,
-            "unsupported arb_roster n_global_scalars {ns} in {} (expected {N_GLOBAL_SCALARS})",
+            ns == N_GLOBAL_SCALARS_S18 || ns == N_GLOBAL_SCALARS,
+            "unsupported arb_roster n_global_scalars {ns} in {} (supported: {N_GLOBAL_SCALARS_S18} or {N_GLOBAL_SCALARS})",
+            dir.display()
+        );
+        let psn = meta["per_side_necro"]
+            .as_bool()
+            .or_else(|| full_meta.as_ref().and_then(|m| m["per_side_necro"].as_bool()))
+            .unwrap_or(false);
+        ensure!(
+            psn == (ns == N_GLOBAL_SCALARS),
+            "arb_roster per_side_necro ({psn}) must equal (n_global_scalars == {N_GLOBAL_SCALARS}) for n_global_scalars={ns} in {}",
             dir.display()
         );
         let ls = meta["lv_slots"]
@@ -8066,7 +8548,7 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
             "unsupported arb_roster lv_slots {ls} in {} (expected {NET_SLOTS_ARB})",
             dir.display()
         );
-        (ns, ls)
+        (ns, ls, psn)
     } else {
         let ns = meta["n_scalars"]
             .as_u64()
@@ -8088,7 +8570,7 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
             "unsupported lv_slots {ls} in {} (supported: {NET_SLOTS_V46} or {NET_SLOTS})",
             dir.display()
         );
-        (ns, ls)
+        (ns, ls, false)
     };
     let bootstrap_match_equity = meta["bootstrap_match_equity"]
         .as_bool()
@@ -8114,6 +8596,7 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         lview_v2,
         arb_roster,
         arb_folded,
+        per_side_necro,
         d_unit,
         t1_int8,
         sparse_planes,
@@ -8434,7 +8917,7 @@ fn prepare_batch_with_planes(
     }
 }
 
-type ArbTurnKey = (usize, u64, [u32; 2]);
+type ArbTurnKey = (usize, u64, [u32; 2], [NecroSpec; 2]);
 
 struct ArbPrepScratch {
     base_pre: HashMap<ArbTurnKey, ArbBasePrecomp, FastFixedState>,
@@ -8465,6 +8948,7 @@ fn prepare_batch_arb(
     reqs: &[ExpandReq],
     states: &[&StepState],
     state_trunks: &[bool],
+    n_scalars: usize,
     lv_slots: usize,
     arb_folded: bool,
     value_prior_tau: f32,
@@ -8477,7 +8961,7 @@ fn prepare_batch_arb(
     } = take_bundle();
     b.clear();
     b.slots = lv_slots;
-    b.n_scalars = N_GLOBAL_SCALARS;
+    b.n_scalars = n_scalars;
     let mut arb = b.arb.take().unwrap_or_default();
     arb.clear();
 
@@ -8495,14 +8979,14 @@ fn prepare_batch_arb(
     let tot_slots: usize = reqs.iter().map(|r| r.slots.len()).sum();
     let n1_est = live_trunk.len() + live_val_only.len();
     arb.reserve_totals(n1_est, reqs.len(), if arb_folded { tot_slots } else { 0 });
-    if b.rscal.capacity() < n1_est * N_GLOBAL_SCALARS {
-        b.rscal.reserve(n1_est * N_GLOBAL_SCALARS - b.rscal.len());
+    if b.rscal.capacity() < n1_est * n_scalars {
+        b.rscal.reserve(n1_est * n_scalars - b.rscal.len());
     }
     if b.trunk.capacity() < reqs.len() {
         b.trunk.reserve(reqs.len() - b.trunk.len());
     }
-    if b.nscal.capacity() < reqs.len() * N_GLOBAL_SCALARS {
-        b.nscal.reserve(reqs.len() * N_GLOBAL_SCALARS - b.nscal.len());
+    if b.nscal.capacity() < reqs.len() * n_scalars {
+        b.nscal.reserve(reqs.len() * n_scalars - b.nscal.len());
     }
     if !arb_folded && b.kids_flat.capacity() < tot_slots {
         b.kids_flat.reserve(tot_slots - b.kids_flat.len());
@@ -8520,14 +9004,21 @@ fn prepare_batch_arb(
             Arc::as_ptr(&s.base) as usize,
             s.base.roster.hash64,
             s.base.avail,
+            s.base.necros,
         )
     };
 
     for &i in &live_trunk {
         let s = states[i];
         let turn = arb_turn_inputs(&s.base);
-        let t0 = t0_cache.get_or_eval(s.base.roster, s.base.avail[0], s.base.avail[1])?;
-        arb.push_t1_row(&turn, t0, &mut b.rscal);
+        let t0 = t0_cache.get_or_eval(
+            s.base.roster,
+            s.base.avail[0],
+            s.base.avail[1],
+            s.base.necros[0].def,
+            s.base.necros[1].def,
+        )?;
+        arb.push_t1_row(&turn, t0, &mut b.rscal, n_scalars);
         b.n1 += 1;
     }
     T1_SRC[0].fetch_add((live_trunk.len() + live_val_only.len()) as u64, Relaxed);
@@ -8573,10 +9064,17 @@ fn prepare_batch_arb(
                                 arb_root_fp(
                                     r.root.base.roster.hash64,
                                     r.root.base.avail,
+                                    r.root.base.necros,
                                     &pre.turn,
+                                    n_scalars,
                                 )
                             });
-                            let k = arb_t2_key(fp, &node_in, &arb.packed_kids[kid_start..]);
+                            let k = arb_t2_key(
+                                fp,
+                                &node_in,
+                                n_scalars,
+                                &arb.packed_kids[kid_start..],
+                            );
                             if let Some(h) = c.get(k, value_prior_tau) {
                                 arb.packed_kids.truncate(kid_start);
                                 hits.push(Some(h));
@@ -8610,10 +9108,12 @@ fn prepare_batch_arb(
                                 arb_root_fp(
                                     r.root.base.roster.hash64,
                                     r.root.base.avail,
+                                    r.root.base.necros,
                                     &pre.turn,
+                                    n_scalars,
                                 )
                             });
-                            let k = arb_t2_key(fp, &node_in, &b.kids_flat[kid_start..]);
+                            let k = arb_t2_key(fp, &node_in, n_scalars, &b.kids_flat[kid_start..]);
                             if let Some(h) = c.get(k, value_prior_tau) {
                                 b.kids_flat.truncate(kid_start);
                                 hits.push(Some(h));
@@ -8634,6 +9134,8 @@ fn prepare_batch_arb(
                         r.root.base.roster,
                         r.root.base.avail[0],
                         r.root.base.avail[1],
+                        r.root.base.necros[0].def,
+                        r.root.base.necros[1].def,
                     )?;
                     let unfolded = if arb_folded {
                         None
@@ -8652,6 +9154,7 @@ fn prepare_batch_arb(
                         t0,
                         roster_hash64: r.root.base.roster.hash64,
                         avail: r.root.base.avail,
+                        necros: r.root.base.necros,
                     });
                     ps.root_meta_map.insert(rk, Arc::clone(&m));
                     m
@@ -8671,7 +9174,12 @@ fn prepare_batch_arb(
                                 .base_pre
                                 .entry(rk)
                                 .or_insert_with(|| precompute_arb_base(&r.root.base));
-                            arb.push_t1_row(&pre.turn, Arc::clone(&meta.t0), &mut b.rscal);
+                            arb.push_t1_row(
+                                &pre.turn,
+                                Arc::clone(&meta.t0),
+                                &mut b.rscal,
+                                n_scalars,
+                            );
                             let row = b.n1;
                             b.n1 += 1;
                             ps.root_row_map.insert(rk, row);
@@ -8682,7 +9190,7 @@ fn prepare_batch_arb(
                     }
                 };
                 b.trunk.push(src);
-                arb.push_t2_row(meta, &node_in, &mut b.nscal);
+                arb.push_t2_row(meta, &node_in, &mut b.nscal, n_scalars);
                 b.kids_len.push(kid_count as u32);
             }
             Ok(())
@@ -8698,8 +9206,14 @@ fn prepare_batch_arb(
     for &i in &live_val_only {
         let s = states[i];
         let turn = arb_turn_inputs(&s.base);
-        let t0 = t0_cache.get_or_eval(s.base.roster, s.base.avail[0], s.base.avail[1])?;
-        arb.push_t1_row(&turn, t0, &mut b.rscal);
+        let t0 = t0_cache.get_or_eval(
+            s.base.roster,
+            s.base.avail[0],
+            s.base.avail[1],
+            s.base.necros[0].def,
+            s.base.necros[1].def,
+        )?;
+        arb.push_t1_row(&turn, t0, &mut b.rscal, n_scalars);
         b.n1 += 1;
     }
     b.n1_val_only = live_val_only.len();
@@ -8762,6 +9276,11 @@ impl OrtLatticeEval {
         self.arb_folded
     }
 
+    /// Whether this loaded model supports per-side Necromancer variants (`s22` + `rnecro`).
+    pub fn per_side_necro(&self) -> bool {
+        self.per_side_necro
+    }
+
     /// Number of sparse input planes expected by this loaded model (`25` legacy Step-1, `26` Step-2 water).
     pub fn sparse_planes(&self) -> usize {
         self.sparse_planes
@@ -8809,6 +9328,7 @@ impl OrtLatticeEval {
             lview_v2,
             arb_roster,
             mut arb_folded,
+            per_side_necro,
             d_unit,
             t1_int8,
             sparse_planes,
@@ -8817,7 +9337,13 @@ impl OrtLatticeEval {
             bootstrap_match_equity,
         } = parse_model_meta(dir)?;
         let t0_cache = if arb_roster {
-            let t0 = T0Cache::load(&dir.join("t0.onnx"), arb_folded, c_hs, d_unit)?;
+            let t0 = T0Cache::load(
+                &dir.join("t0.onnx"),
+                arb_folded,
+                c_hs,
+                d_unit,
+                per_side_necro,
+            )?;
             arb_folded = t0.arb_folded();
             c_hs = t0.c_hs();
             Some(Arc::new(t0))
@@ -8835,6 +9361,7 @@ impl OrtLatticeEval {
             gather,
             arb_roster,
             arb_folded,
+            per_side_necro,
             d_unit,
             sparse_planes,
             n_scalars,
@@ -8863,6 +9390,7 @@ impl OrtLatticeEval {
                     lv_slots,
                     arb_roster,
                     arb_folded,
+                    per_side_necro,
                     d_unit,
                     static_trt,
                     n_runners,
@@ -8880,7 +9408,16 @@ impl OrtLatticeEval {
             };
             let q = queue.clone();
             hs.push(spawn(move || {
-                runner(plain, graphs, c, gather, arb_folded, d_unit, &q)
+                runner(
+                    plain,
+                    graphs,
+                    c,
+                    gather,
+                    arb_folded,
+                    per_side_necro,
+                    d_unit,
+                    &q,
+                )
             }));
         }
         Ok(OrtLatticeEval {
@@ -8892,6 +9429,7 @@ impl OrtLatticeEval {
             lview_v2,
             arb_roster,
             arb_folded,
+            per_side_necro,
             d_unit,
             t0_cache,
             sparse_planes,
@@ -8972,6 +9510,27 @@ impl LatticeEval for OrtLatticeEval {
                     r.root.base.avail
                 );
             }
+        } else if !self.per_side_necro {
+            for s in states {
+                ensure!(
+                    s.base.has_basic_necros(),
+                    "legacy s18 arb_roster model cannot evaluate non-basic Necromancers \
+                     (me={}, opp={})",
+                    s.base.necros[0].name(),
+                    s.base.necros[1].name(),
+                );
+            }
+            for r in reqs {
+                ensure!(
+                    r.root.base.has_basic_necros() && r.node.base.has_basic_necros(),
+                    "legacy s18 arb_roster model cannot evaluate non-basic Necromancers \
+                     (root=({}, {}), node=({}, {}))",
+                    r.root.base.necros[0].name(),
+                    r.root.base.necros[1].name(),
+                    r.node.base.necros[0].name(),
+                    r.node.base.necros[1].name(),
+                );
+            }
         }
         let cache = self.cache.clone().filter(|_| T2_CACHE_ON.load(Relaxed));
         let PreparedBatch {
@@ -8991,6 +9550,7 @@ impl LatticeEval for OrtLatticeEval {
                 reqs,
                 states,
                 state_trunks,
+                self.n_scalars,
                 self.lv_slots,
                 self.arb_folded,
                 self.value_prior_tau,
@@ -9130,8 +9690,9 @@ fn unpack(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env::temp_dir;
+    use std::env::{temp_dir, var as env_var};
     use std::fs::{create_dir_all, remove_dir_all, write as write_file};
+    use std::hash::{DefaultHasher, Hash, Hasher};
     use std::hint::black_box;
     use std::iter::repeat_n;
     use std::mem::take;
@@ -9146,13 +9707,17 @@ mod tests {
     use rand_chacha::ChaCha8Rng;
 
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
-    use crate::lview::{arb_node_inputs, net_slot, EXILE_SLOT_ARB, LV_SPAWN_SKIP};
+    use crate::lview::{
+        arb_node_inputs, arb_turn_inputs, net_slot, EXILE_SLOT_ARB, LV_SPAWN_SKIP,
+        N_GLOBAL_SCALARS_S18,
+    };
     use crate::map::{generate_random_map, idx, N};
     use crate::steps::Stage;
     use crate::turn::{move_dest_opt, MOVE_EXILE, N_OFFSETS, OFFSETS, TARGET_STAY};
     use crate::units::{
-        Unit, UnitDef, UnitTable, ADOPTED_CATALOG, CAT_HORROR, CAT_SORCERER, CAT_WIGHT,
-        CLASSIC_AVAIL, CLASSIC_UNIT_TABLE,
+        sample_roster, RosterKind, Unit, UnitDef, UnitTable, ADOPTED_CATALOG, CAT_HORROR,
+        CAT_SORCERER, CAT_WIGHT, CLASSIC_AVAIL, CLASSIC_UNIT_TABLE, NECRO_ARCANE, NECRO_BASIC,
+        NECRO_DEADLY, NECRO_FLURRY, NECRO_MOUNTED, NECRO_RANGED, NECRO_ZOMBIE,
     };
 
     fn run_batch_owned(
@@ -9163,7 +9728,7 @@ mod tests {
         b: &Batch,
         scratch: &mut RunScratch,
     ) -> Result<Outs> {
-        run_batch(plain, g, c, gather, false, D_UNIT_LEGACY, b, scratch)?;
+        run_batch(plain, g, c, gather, false, false, D_UNIT_LEGACY, b, scratch)?;
         let n1 = b.n1;
         let n2 = b.n2();
         let nk = b.kids_flat.len();
@@ -9266,6 +9831,7 @@ mod tests {
                     c,
                     gather,
                     false,
+                    false,
                     D_UNIT_LEGACY,
                     &b,
                     &mut scratch,
@@ -9299,6 +9865,7 @@ mod tests {
                     None,
                     c,
                     gather,
+                    false,
                     false,
                     D_UNIT_LEGACY,
                     &b,
@@ -9409,6 +9976,7 @@ mod tests {
                     None,
                     c,
                     gather,
+                    false,
                     false,
                     D_UNIT_LEGACY,
                     &b,
@@ -10779,6 +11347,7 @@ mod tests {
             lview_v2: false,
             arb_roster: false,
             arb_folded: false,
+            per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: DEFAULT_SPARSE_PLANES,
@@ -10799,6 +11368,7 @@ mod tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: SPARSE_PLANES,
@@ -11765,6 +12335,7 @@ mod tests {
                 ptr_or_row: trunks[2].as_ptr() as usize,
                 roster_hash64: 0,
                 avail: [0, 0],
+                necros: [NECRO_BASIC; 2],
             }),
             Some(&(hidx_a[1] as u32))
         );
@@ -11779,6 +12350,7 @@ mod tests {
             ptr_or_row: trunks[6].as_ptr() as usize,
             roster_hash64: 0,
             avail: [0, 0],
+            necros: [NECRO_BASIC; 2],
         }));
         assert!(hc.in_use.iter().all(|&c| c == 0));
 
@@ -12104,6 +12676,7 @@ mod tests {
             lv_slots: NET_SLOTS_V46,
             arb_roster: false,
             arb_folded: false,
+            per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             build_mu: Arc::new(Mutex::new(())),
         };
@@ -13051,6 +13624,7 @@ mod tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: SPARSE_PLANES,
@@ -13068,6 +13642,7 @@ mod tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: SPARSE_PLANES,
@@ -13085,6 +13660,7 @@ mod tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: SPARSE_PLANES,
@@ -13200,13 +13776,20 @@ mod tests {
         assert!(meta.lview);
         assert!(meta.lview_v2);
         assert_eq!(meta.lv_slots, NET_SLOTS_ARB);
-        assert_eq!(meta.n_scalars, N_GLOBAL_SCALARS);
+        assert_eq!(meta.n_scalars, N_GLOBAL_SCALARS_S18);
+        assert!(!meta.per_side_necro);
         assert!(!meta.bootstrap_match_equity);
         let _ = remove_dir_all(&dir);
 
         // 2. TRT cache filenames include `_arb_` tag and never collide with legacy nets.
         let c_leg = trt_cache_name_with("tier2", SPARSE_PLANES, N_SCALARS, NET_SLOTS, false);
-        let c_arb = trt_cache_name_with("tier2", SPARSE_PLANES, N_GLOBAL_SCALARS, NET_SLOTS_ARB, true);
+        let c_arb = trt_cache_name_with(
+            "tier2",
+            SPARSE_PLANES,
+            N_GLOBAL_SCALARS_S18,
+            NET_SLOTS_ARB,
+            true,
+        );
         assert!(c_arb.contains("_arb_"), "expected _arb_ tag, got {c_arb}");
         assert_ne!(c_leg, c_arb);
         assert_eq!(EXILE_SLOT_ARB, 66);
@@ -13231,9 +13814,27 @@ mod tests {
         let t_alt = arb_turn_inputs(&r_alt.base);
         assert_eq!(t_classic, t_asym);
 
-        let fp_classic = arb_root_fp(r_classic.base.roster.hash64, r_classic.base.avail, &t_classic);
-        let fp_asym = arb_root_fp(r_asym.base.roster.hash64, r_asym.base.avail, &t_asym);
-        let fp_alt = arb_root_fp(r_alt.base.roster.hash64, r_alt.base.avail, &t_alt);
+        let fp_classic = arb_root_fp(
+            r_classic.base.roster.hash64,
+            r_classic.base.avail,
+            r_classic.base.necros,
+            &t_classic,
+            N_GLOBAL_SCALARS,
+        );
+        let fp_asym = arb_root_fp(
+            r_asym.base.roster.hash64,
+            r_asym.base.avail,
+            r_asym.base.necros,
+            &t_asym,
+            N_GLOBAL_SCALARS,
+        );
+        let fp_alt = arb_root_fp(
+            r_alt.base.roster.hash64,
+            r_alt.base.avail,
+            r_alt.base.necros,
+            &t_alt,
+            N_GLOBAL_SCALARS,
+        );
         assert_ne!(fp_classic, fp_asym, "avail difference must separate arb_root_fp");
         assert_ne!(fp_classic, fp_alt, "roster difference must separate arb_root_fp");
 
@@ -13241,8 +13842,8 @@ mod tests {
         let n_asym = arb_node_inputs(&r_asym);
         let kids = [0i32, 1i32];
         assert_ne!(
-            arb_t2_key(fp_classic, &n_classic, &kids),
-            arb_t2_key(fp_asym, &n_asym, &kids),
+            arb_t2_key(fp_classic, &n_classic, N_GLOBAL_SCALARS, &kids),
+            arb_t2_key(fp_asym, &n_asym, N_GLOBAL_SCALARS, &kids),
             "T2Cache keys must never collide across avail masks"
         );
 
@@ -13251,6 +13852,7 @@ mod tests {
         let make_meta = |r: RosterRef, av: [u32; 2], t: &ArbTurnInputs| -> Arc<ArbTurnMeta> {
             let rtbl = roster_tbl_of(r);
             let rtbl_flat = pack_rtbl_for_d_unit(&rtbl, D_UNIT);
+            let rnecro_flat = pack_rnecro_for_d_unit(NECRO_BASIC.def, NECRO_BASIC.def, D_UNIT);
             Arc::new(ArbTurnMeta {
                 unfolded: Some(Box::new(ArbTurnUnfolded {
                     rboard: t.rboard.map(i32::from),
@@ -13260,10 +13862,12 @@ mod tests {
                     ctx: [0.0; T0_CTX_DIM],
                     slot: [[0.0; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
                     rtbl_flat,
+                    rnecro_flat,
                     folded: None,
                 }),
                 roster_hash64: r.hash64,
                 avail: av,
+                necros: [NECRO_BASIC; 2],
             })
         };
         let trunks = [TrunkSrc::Given(Arc::clone(&shared_tr)), TrunkSrc::Given(Arc::clone(&shared_tr))];
@@ -13289,6 +13893,7 @@ mod tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: SPARSE_PLANES,
@@ -13626,7 +14231,7 @@ mod tests {
         assert!(trt_cache_has_engine(&cache_warm));
 
         // Exact 17-input profile string for `Tier2ExportArbFolded`.
-        let prof = tier2_profile_str_arb_folded(256, 256 * 64, 4096, 48);
+        let prof = tier2_profile_str_arb_folded(256, 256 * 64, 4096, 48, N_GLOBAL_SCALARS_S18);
         let expected_inputs = [
             format!("yh_base:4096x48x{MAPN}x{MAPN}"),
             "ufinal48:4096x27x48".to_string(),
@@ -13671,6 +14276,7 @@ mod tests {
                     ctx: [0.0; T0_CTX_DIM],
                     slot: [[0.0; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
                     rtbl_flat: vec![0.0; MAX_ROSTER_SLOTS * D_UNIT].into_boxed_slice(),
+                    rnecro_flat: vec![0.0; 2 * D_UNIT].into_boxed_slice(),
                     folded: Some(T0Folded {
                         final48: vec![f16::from_f32(tag); ARB_FINAL_LUT_ROWS * c_hs],
                         reinf48: vec![f16::from_f32(tag + 1.0); ARB_REINF_LUT_ROWS * c_hs],
@@ -13681,6 +14287,7 @@ mod tests {
                 }),
                 roster_hash64: hash,
                 avail: [CLASSIC_AVAIL; 2],
+                necros: [NECRO_BASIC; 2],
             })
         };
         let m0 = mk_meta(10.0, 1);
@@ -13809,7 +14416,7 @@ mod tests {
         let i8_name = trt_cache_name_with_folded(
             "tier1_st_b256_i8",
             SPARSE_PLANES,
-            N_GLOBAL_SCALARS,
+            N_GLOBAL_SCALARS_S18,
             NET_SLOTS_ARB,
             true,
             true,
@@ -13851,7 +14458,8 @@ mod tests {
 
         // 2. T1 arb + legacy slab layouts.
         let (b1, c) = (256usize, 48usize);
-        let (o1_arb, in1_arb, out1_arb) = t1_slab_layout(b1, c, N_GLOBAL_SCALARS, true, D_UNIT);
+        let (o1_arb, in1_arb, out1_arb) =
+            t1_slab_layout(b1, c, N_GLOBAL_SCALARS, true, D_UNIT, true);
         check_non_overlapping(
             vec![
                 (o1_arb.rboard, b1 * CELLS * size_of::<i32>()),
@@ -13863,6 +14471,7 @@ mod tests {
                     b1 * MAX_ROSTER_SLOTS * D_UNIT * size_of::<f32>(),
                 ),
                 (o1_arb.rt0_ctx, b1 * T0_CTX_DIM * size_of::<f32>()),
+                (o1_arb.rnecro, b1 * 2 * D_UNIT * size_of::<f32>()),
             ],
             in1_arb,
         );
@@ -13876,7 +14485,7 @@ mod tests {
         );
 
         let (o1_leg, in1_leg, out1_leg) =
-            t1_slab_layout(b1, c, N_SCALARS, false, D_UNIT_LEGACY);
+            t1_slab_layout(b1, c, N_SCALARS, false, D_UNIT_LEGACY, false);
         check_non_overlapping(
             vec![
                 (o1_leg.ridx, b1 * MAX_ACTIVE * size_of::<i32>()),
@@ -14182,6 +14791,7 @@ mod tests {
                 ctx,
                 slot: [[tag; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
                 rtbl_flat: rtbl_flat.into_boxed_slice(),
+                rnecro_flat: vec![tag; 2 * D_UNIT].into_boxed_slice(),
                 folded: None,
             })
         };
@@ -14213,6 +14823,7 @@ mod tests {
                 t0: Arc::clone(t0),
                 roster_hash64: u64::from(base_val),
                 avail: [CLASSIC_AVAIL; 2],
+                necros: [NECRO_BASIC; 2],
             }));
             arb.nfinal.extend(repeat_n(base_val + 3, CELLS));
             arb.nflags.extend(repeat_n(base_val + 4, CELLS));
@@ -14252,8 +14863,8 @@ mod tests {
         assert_eq!(arb_all.t1_t0.len(), 4);
         assert!(all.kids_flat.is_empty());
 
-        // Verify `pack_slab_t1_rtbl_tail` + `pack_slab_t1_ctx_tail` match `flatten_t1_t0`.
-        let (o1, b1_bytes, _) = t1_slab_layout(6, 48, N_GLOBAL_SCALARS, true, D_UNIT);
+        // Verify `pack_slab_t1_rtbl_tail` + `pack_slab_t1_ctx_tail` + `pack_slab_t1_rnecro_tail` match `flatten_t1_t0`.
+        let (o1, b1_bytes, _) = t1_slab_layout(6, 48, N_GLOBAL_SCALARS, true, D_UNIT, true);
         let mut t1_slab = vec![0xCCu8; b1_bytes + 256];
         let a1 = (256 - (t1_slab.as_ptr() as usize % 256)) % 256;
         let p1 = unsafe { t1_slab.as_mut_ptr().add(a1) };
@@ -14261,21 +14872,27 @@ mod tests {
         flatten_t1_t0(
             &arb_all.t1_t0,
             D_UNIT,
+            true,
             &mut scratch.widen_f32_b,
             &mut scratch.widen_f32_c,
+            &mut scratch.widen_f32_d,
         );
         unsafe {
             pack_slab_t1_rtbl_tail(p1, o1.rtbl, &arb_all.t1_t0, 6, D_UNIT);
             pack_slab_t1_ctx_tail(p1, o1.rt0_ctx, &arb_all.t1_t0, 6);
+            pack_slab_t1_rnecro_tail(p1, o1.rnecro, &arb_all.t1_t0, 6, D_UNIT);
             let got_rtbl = from_raw_parts(
                 p1.add(o1.rtbl) as *const f32,
                 6 * MAX_ROSTER_SLOTS * D_UNIT,
             );
             let got_ctx = from_raw_parts(p1.add(o1.rt0_ctx) as *const f32, 6 * T0_CTX_DIM);
+            let got_necro = from_raw_parts(p1.add(o1.rnecro) as *const f32, 6 * 2 * D_UNIT);
             assert_eq!(&got_rtbl[..scratch.widen_f32_b.len()], &scratch.widen_f32_b);
             assert!(got_rtbl[scratch.widen_f32_b.len()..].iter().all(|&x| x == 0.0));
             assert_eq!(&got_ctx[..scratch.widen_f32_c.len()], &scratch.widen_f32_c);
             assert!(got_ctx[scratch.widen_f32_c.len()..].iter().all(|&x| x == 0.0));
+            assert_eq!(&got_necro[..scratch.widen_f32_d.len()], &scratch.widen_f32_d);
+            assert!(got_necro[scratch.widen_f32_d.len()..].iter().all(|&x| x == 0.0));
         }
 
         // Populate synthetic runner outputs and run zero-copy `split_outputs`.
@@ -14393,7 +15010,7 @@ mod tests {
         let c13_f = trt_cache_name_with_folded(
             "tier2_cg_u4096",
             SPARSE_PLANES,
-            N_GLOBAL_SCALARS,
+            N_GLOBAL_SCALARS_S18,
             NET_SLOTS_ARB,
             true,
             true,
@@ -14403,7 +15020,7 @@ mod tests {
         let c15_f = trt_cache_name_with_folded(
             "tier2_cg_u4096",
             SPARSE_PLANES,
-            N_GLOBAL_SCALARS,
+            N_GLOBAL_SCALARS_S18,
             NET_SLOTS_ARB,
             true,
             true,
@@ -14413,7 +15030,7 @@ mod tests {
         let c13_u = trt_cache_name_with_folded(
             "tier2",
             SPARSE_PLANES,
-            N_GLOBAL_SCALARS,
+            N_GLOBAL_SCALARS_S18,
             NET_SLOTS_ARB,
             true,
             false,
@@ -14423,7 +15040,7 @@ mod tests {
         let c15_u = trt_cache_name_with_folded(
             "tier2",
             SPARSE_PLANES,
-            N_GLOBAL_SCALARS,
+            N_GLOBAL_SCALARS_S18,
             NET_SLOTS_ARB,
             true,
             false,
@@ -14433,7 +15050,7 @@ mod tests {
         let c15_t1_i8 = trt_cache_name_with_folded(
             "tier1_st_b256_i8",
             SPARSE_PLANES,
-            N_GLOBAL_SCALARS,
+            N_GLOBAL_SCALARS_S18,
             NET_SLOTS_ARB,
             true,
             true,
@@ -14449,11 +15066,11 @@ mod tests {
         assert_ne!(c13_u, c15_u);
 
         // Profile strings size rtbl/utbl dynamically while folded utbl16 stays D_UNIT_PAD=16.
-        assert!(tier1_profile_str_arb(64, 13).contains("rtbl:64x24x13"));
-        assert!(tier1_profile_str_arb(64, 15).contains("rtbl:64x24x15"));
-        assert!(tier2_profile_str_arb(64, 1024, 32, 96, 13).contains("utbl:32x24x13"));
-        assert!(tier2_profile_str_arb(64, 1024, 32, 96, 15).contains("utbl:32x24x15"));
-        assert!(tier2_profile_str_arb_folded(64, 1024, 32, 48).contains("utbl16:32x24x16"));
+        assert!(tier1_profile_str_arb(64, N_GLOBAL_SCALARS_S18, 13, false).contains("rtbl:64x24x13"));
+        assert!(tier1_profile_str_arb(64, N_GLOBAL_SCALARS_S18, 15, false).contains("rtbl:64x24x15"));
+        assert!(tier2_profile_str_arb(64, 1024, 32, 96, N_GLOBAL_SCALARS_S18, 13, false).contains("utbl:32x24x13"));
+        assert!(tier2_profile_str_arb(64, 1024, 32, 96, N_GLOBAL_SCALARS_S18, 15, false).contains("utbl:32x24x15"));
+        assert!(tier2_profile_str_arb_folded(64, 1024, 32, 48, N_GLOBAL_SCALARS_S18).contains("utbl16:32x24x16"));
 
         // 3. M10 critical packing: d_unit=13 MUST extract [row[0..13], row[15], row[16]],
         //    preserving can_buy_me/opp instead of picking up flurry/blink at [13..15]!
@@ -14500,14 +15117,17 @@ mod tests {
             for s in 0..MAX_ROSTER_SLOTS {
                 assert_eq!(&rtbl_flat[s * d_unit..(s + 1) * d_unit], &rtbl[s][..d_unit]);
             }
+            let rnecro_flat = pack_rnecro_for_d_unit(NECRO_BASIC.def, NECRO_BASIC.def, d_unit);
             let t0 = Arc::new(T0Out {
                 ctx: [0.5; T0_CTX_DIM],
                 slot: [[0.25; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
                 rtbl_flat: rtbl_flat.clone(),
+                rnecro_flat: rnecro_flat.clone(),
                 folded: None,
             });
             let t0s = vec![Arc::clone(&t0), Arc::clone(&t0)];
-            let (o1, in1_bytes, _) = t1_slab_layout(4, 48, N_GLOBAL_SCALARS, true, d_unit);
+            let (o1, in1_bytes, _) =
+                t1_slab_layout(4, 48, N_GLOBAL_SCALARS_S18, true, d_unit, false);
             let mut slab = vec![0xAAu8; in1_bytes + 256];
             let align_off = (256 - (slab.as_ptr() as usize % 256)) % 256;
             let base = unsafe { slab.as_mut_ptr().add(align_off) };
@@ -14515,8 +15135,10 @@ mod tests {
             flatten_t1_t0(
                 &t0s,
                 d_unit,
+                false,
                 &mut scratch.widen_f32_b,
                 &mut scratch.widen_f32_c,
+                &mut scratch.widen_f32_d,
             );
             assert_eq!(scratch.widen_f32_b.len(), 2 * MAX_ROSTER_SLOTS * d_unit);
             unsafe {
@@ -14537,11 +15159,12 @@ mod tests {
                     t0: Arc::clone(&t0),
                     roster_hash64: roster.hash64,
                     avail: [avail_me, avail_opp],
+                    necros: [NECRO_BASIC; 2],
                 })],
                 ..Default::default()
             };
             scratch.uniq_pos = vec![0];
-            materialize_t2_arb_meta(&arb, d_unit, &mut scratch);
+            materialize_t2_arb_meta(&arb, d_unit, false, &mut scratch);
             assert_eq!(scratch.arb_utbl.as_slice(), &*rtbl_flat);
         }
     }
@@ -14701,6 +15324,355 @@ mod tests {
             "dual_width_cpu_ort_d13_vs_d15_parity: 7 rosters (classic + 6 random 24-slot) max_abs: v1={max_v1:.2e}, v2={max_v2:.2e}, logit={max_logit:.2e}, val={max_val:.2e}"
         );
     }
+
+    #[test]
+    fn necro_meta_profiles_cache_keys_and_s18_guard() {
+        let base = temp_dir().join(format!("necro_ort_meta_test_{}", process_id()));
+        let _ = remove_dir_all(&base);
+        create_dir_all(&base).unwrap();
+
+        // 1. parse_model_meta s18 default, explicit s18/s22, and per_side_necro invariant.
+        let d_legacy = base.join("legacy_s18_default");
+        create_dir_all(&d_legacy).unwrap();
+        write_file(
+            d_legacy.join("lattice.json"),
+            r#"{"c_trunk": 128, "trunk_gather": true, "arb_roster": true, "arb_folded": true, "d_unit": 15}"#,
+        )
+        .unwrap();
+        let m_legacy = parse_model_meta(&d_legacy).unwrap();
+        assert_eq!(m_legacy.n_scalars, N_GLOBAL_SCALARS_S18);
+        assert!(!m_legacy.per_side_necro);
+
+        let d_s22 = base.join("s22_ok");
+        create_dir_all(&d_s22).unwrap();
+        write_file(
+            d_s22.join("lattice.json"),
+            r#"{"c_trunk": 128, "trunk_gather": true, "arb_roster": true, "arb_folded": true, "d_unit": 15, "n_global_scalars": 22, "per_side_necro": true}"#,
+        )
+        .unwrap();
+        let m_s22 = parse_model_meta(&d_s22).unwrap();
+        assert_eq!(m_s22.n_scalars, N_GLOBAL_SCALARS);
+        assert!(m_s22.per_side_necro);
+
+        for (tag, body) in [
+            (
+                "bad_s18_true",
+                r#"{"c_trunk": 128, "arb_roster": true, "n_global_scalars": 18, "per_side_necro": true}"#,
+            ),
+            (
+                "bad_s22_false",
+                r#"{"c_trunk": 128, "arb_roster": true, "n_global_scalars": 22, "per_side_necro": false}"#,
+            ),
+            (
+                "bad_s22_missing_flag",
+                r#"{"c_trunk": 128, "arb_roster": true, "n_global_scalars": 22}"#,
+            ),
+            (
+                "bad_s20",
+                r#"{"c_trunk": 128, "arb_roster": true, "n_global_scalars": 20}"#,
+            ),
+        ] {
+            let dp = base.join(tag);
+            create_dir_all(&dp).unwrap();
+            write_file(dp.join("lattice.json"), body).unwrap();
+            assert!(parse_model_meta(&dp).is_err(), "{tag} must be rejected");
+        }
+        let _ = remove_dir_all(&base);
+
+        // 2. _s18 vs _s22 TRT cache isolation and profile strings.
+        let c_s18_f = trt_cache_name_with_folded(
+            "tier1",
+            SPARSE_PLANES,
+            N_GLOBAL_SCALARS_S18,
+            NET_SLOTS_ARB,
+            true,
+            true,
+            64,
+            D_UNIT,
+        );
+        let c_s22_f = trt_cache_name_with_folded(
+            "tier1",
+            SPARSE_PLANES,
+            N_GLOBAL_SCALARS,
+            NET_SLOTS_ARB,
+            true,
+            true,
+            64,
+            D_UNIT,
+        );
+        assert_ne!(c_s18_f, c_s22_f);
+        assert!(c_s18_f.contains("_s18_"));
+        assert!(c_s22_f.contains("_s22_"));
+
+        let p1_s18 = tier1_profile_str_arb(32, N_GLOBAL_SCALARS_S18, D_UNIT, false);
+        let p1_s22 = tier1_profile_str_arb(32, N_GLOBAL_SCALARS, D_UNIT, true);
+        assert!(!p1_s18.contains("rnecro:"));
+        assert!(p1_s18.contains("rscal:32x18"));
+        assert!(p1_s22.contains("rscal:32x22"));
+        assert!(p1_s22.contains(&format!(",rnecro:32x2x{D_UNIT}")));
+
+        let p2_u_s18 = tier2_profile_str_arb(64, 512, 8, 128, N_GLOBAL_SCALARS_S18, D_UNIT, false);
+        let p2_u_s22 = tier2_profile_str_arb(64, 512, 8, 128, N_GLOBAL_SCALARS, D_UNIT, true);
+        assert!(!p2_u_s18.contains("unecro:"));
+        assert!(p2_u_s22.contains(&format!(",unecro:8x2x{D_UNIT}")));
+        assert!(p2_u_s22.contains("nscal:64x22"));
+
+        let p2_f_s22 = tier2_profile_str_arb_folded(64, 512, 8, 64, N_GLOBAL_SCALARS);
+        assert!(p2_f_s22.contains("nscal:64x22"));
+        assert!(!p2_f_s22.contains("unecro:"));
+
+        // 3. N3: arb_root_fp & arb_t2_key isolate Necros even when rscal is identical (Deadly vs Ranged).
+        let mut s_deadly = MinionsState::with_bid(3);
+        s_deadly.necros = [NECRO_DEADLY, NECRO_BASIC];
+        let mut s_ranged = MinionsState::with_bid(3);
+        s_ranged.necros = [NECRO_RANGED, NECRO_BASIC];
+        let mut s_swap = MinionsState::with_bid(3);
+        s_swap.necros = [NECRO_BASIC, NECRO_DEADLY];
+
+        let st_d = StepState::begin(&s_deadly, 11);
+        let st_r = StepState::begin(&s_ranged, 11);
+        let t_d = arb_turn_inputs(&s_deadly);
+        let t_r = arb_turn_inputs(&s_ranged);
+        let t_s = arb_turn_inputs(&s_swap);
+        assert_eq!(t_d.rscal, t_r.rscal, "Deadly vs Ranged have identical rscal");
+        let fp_d = arb_root_fp(
+            s_deadly.roster.hash64,
+            s_deadly.avail,
+            s_deadly.necros,
+            &t_d,
+            N_GLOBAL_SCALARS,
+        );
+        let fp_r = arb_root_fp(
+            s_ranged.roster.hash64,
+            s_ranged.avail,
+            s_ranged.necros,
+            &t_r,
+            N_GLOBAL_SCALARS,
+        );
+        let fp_s = arb_root_fp(
+            s_swap.roster.hash64,
+            s_swap.avail,
+            s_swap.necros,
+            &t_s,
+            N_GLOBAL_SCALARS,
+        );
+        assert_ne!(fp_d, fp_r, "arb_root_fp must distinguish Deadly vs Ranged");
+        assert_ne!(fp_d, fp_s, "arb_root_fp must distinguish swapped Necro sides");
+        let n_d = arb_node_inputs(&st_d);
+        let n_r = arb_node_inputs(&st_r);
+        let k_d = arb_t2_key(fp_d, &n_d, N_GLOBAL_SCALARS, &[0i32, 1]);
+        let k_r = arb_t2_key(fp_r, &n_r, N_GLOBAL_SCALARS, &[0i32, 1]);
+        assert_ne!(k_d, k_r, "arb_t2_key must not collide across Necro variants");
+
+        // 4. N4: T0Key hashes/compares (necro_me, necro_opp) and pack_rnecro_for_d_unit swaps cleanly.
+        let k0 = T0Key {
+            roster: s_deadly.roster,
+            avail_me: CLASSIC_AVAIL,
+            avail_opp: CLASSIC_AVAIL,
+            necro_me: NECRO_DEADLY.def,
+            necro_opp: NECRO_ZOMBIE.def,
+        };
+        let k1 = T0Key {
+            roster: s_deadly.roster,
+            avail_me: CLASSIC_AVAIL,
+            avail_opp: CLASSIC_AVAIL,
+            necro_me: NECRO_ZOMBIE.def,
+            necro_opp: NECRO_DEADLY.def,
+        };
+        assert!(k0 != k1);
+        let mut h0 = DefaultHasher::new();
+        let mut h1 = DefaultHasher::new();
+        k0.hash(&mut h0);
+        k1.hash(&mut h1);
+        assert_ne!(h0.finish(), h1.finish());
+
+        let r0 = pack_rnecro_for_d_unit(NECRO_DEADLY.def, NECRO_ZOMBIE.def, D_UNIT);
+        let r1 = pack_rnecro_for_d_unit(NECRO_ZOMBIE.def, NECRO_DEADLY.def, D_UNIT);
+        assert_eq!(r0.len(), 2 * D_UNIT);
+        assert_eq!(&r0[..D_UNIT], &r1[D_UNIT..]);
+        assert_eq!(&r0[D_UNIT..], &r1[..D_UNIT]);
+
+        // 5. N5: s18 arb_roster evaluator fails fast on non-basic Necro states & reqs.
+        let eval_s18 = OrtLatticeEval {
+            queue: Arc::new(Queue::default()),
+            runners: Vec::new(),
+            value_prior_tau: 0.0,
+            prior_temp: 1.0,
+            lview: true,
+            lview_v2: true,
+            arb_roster: true,
+            arb_folded: true,
+            per_side_necro: false,
+            d_unit: D_UNIT,
+            t0_cache: None,
+            sparse_planes: SPARSE_PLANES,
+            n_scalars: N_GLOBAL_SCALARS_S18,
+            lv_slots: NET_SLOTS_ARB,
+            bootstrap_match_equity: false,
+            cache: None,
+        };
+        let err_state = eval_s18.submit_with_trunks(&[], &[&st_d], &[false]);
+        assert!(err_state.is_err(), "s18 must reject non-basic Necro in states");
+        let dummy_req = [ExpandReq {
+            root: &st_d,
+            node: &st_d,
+            slots: &[(0, 0)],
+            trunk: None,
+        }];
+        let err_req = eval_s18.submit_with_trunks(&dummy_req, &[], &[]);
+        assert!(err_req.is_err(), "s18 must reject non-basic Necro in reqs");
+    }
+
+    #[test]
+    fn dual_width_cpu_ort_s18_vs_s22_parity() {
+        let (Ok(dir_s18), Ok(dir_s22)) = (
+            env_var("LATTICE_TEST_S18_DIR"),
+            env_var("LATTICE_TEST_S22_DIR"),
+        ) else {
+            eprintln!("skipping live CPU ORT parity (set LATTICE_TEST_S18_DIR and LATTICE_TEST_S22_DIR)");
+            return;
+        };
+        let eval_s18 = OrtLatticeEval::load(Path::new(&dir_s18), "cpu", false, 1).unwrap();
+        let eval_s22 = OrtLatticeEval::load(Path::new(&dir_s22), "cpu", false, 1).unwrap();
+        assert!(!eval_s18.per_side_necro());
+        assert_eq!(eval_s18.n_scalars, N_GLOBAL_SCALARS_S18);
+        assert!(eval_s22.per_side_necro());
+        assert_eq!(eval_s22.n_scalars, N_GLOBAL_SCALARS);
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x518_5220_CAFE);
+        let mut max_v1_diff = 0.0f32;
+        let mut max_v2_diff = 0.0f32;
+        let mut max_e_diff = 0.0f32;
+        let mut max_logit_diff = 0.0f32;
+        let mut max_val_diff = 0.0f32;
+
+        for trial in 0..8u64 {
+            let kind = match trial % 4 {
+                0 => RosterKind::Classic,
+                1 => RosterKind::TechlineVar,
+                2 => RosterKind::Random,
+                _ => RosterKind::Asym4,
+            };
+            let (roster, avail) = sample_roster(&mut rng, kind);
+            let (gy, water) = generate_random_map(&mut rng, trial % 2 == 1);
+            let mut base = MinionsState::with_map_and_bid(3, gy, water).with_roster(roster, avail);
+            base.turn = (trial % 4) as u16;
+            base.spawn_locked = base.turn == 0;
+            base.money = [7 + (trial % 3) as u16, 4 + (trial % 2) as u16];
+            base.prime_nw_hist();
+
+            let mut root = StepState::begin(&base, 1000 + trial);
+            root.ensure_turn_lists();
+            let (_, v18) = eval_s18.both(&[], &[&root]).unwrap();
+            let (_, v22) = eval_s22.both(&[], &[&root]).unwrap();
+            max_v1_diff = max_v1_diff.max((v18[0].v - v22[0].v).abs());
+
+            let mut cur = root.clone();
+            for _ in 0..3 {
+                if cur.is_terminal() {
+                    break;
+                }
+                let kids = cur.children();
+                if kids.is_empty() {
+                    break;
+                }
+                let cell = match cur.stage {
+                    Stage::Fates => cur.enemies[cur.idx],
+                    Stage::Moves => cur.friends[cur.idx],
+                    Stage::Spawns => cur.spawn_cells[cur.idx],
+                    Stage::Terminal => break,
+                };
+                let slots: Vec<(u8, u8)> = kids.iter().take(8).map(|&ch| (cell, ch)).collect();
+                let req18 = ExpandReq {
+                    root: &root,
+                    node: &cur,
+                    slots: &slots,
+                    trunk: v18[0].trunk.clone(),
+                };
+                let req22 = ExpandReq {
+                    root: &root,
+                    node: &cur,
+                    slots: &slots,
+                    trunk: v22[0].trunk.clone(),
+                };
+                let (o18, _) = eval_s18.both(&[req18], &[]).unwrap();
+                let (o22, _) = eval_s22.both(&[req22], &[]).unwrap();
+                max_v2_diff = max_v2_diff.max((o18[0].value - o22[0].value).abs());
+                max_e_diff = max_e_diff.max((o18[0].energy - o22[0].energy).abs());
+                for (&a, &b) in o18[0].logits.iter().zip(&o22[0].logits) {
+                    max_logit_diff = max_logit_diff.max((a - b).abs());
+                }
+                for (&a, &b) in o18[0].values.iter().zip(&o22[0].values) {
+                    max_val_diff = max_val_diff.max((a - b).abs());
+                }
+                cur.apply(kids[(trial as usize) % kids.len()]);
+            }
+        }
+        eprintln!(
+            "CPU ORT s18 vs s22 parity (8 rosters): v1={max_v1_diff:.2e} v2={max_v2_diff:.2e} \
+             energy={max_e_diff:.2e} logit={max_logit_diff:.2e} val={max_val_diff:.2e}"
+        );
+        assert!(max_v1_diff < 1e-4, "v1 parity diff {max_v1_diff}");
+        assert!(max_v2_diff < 1e-4, "v2 parity diff {max_v2_diff}");
+        assert!(max_e_diff < 1e-4, "energy parity diff {max_e_diff}");
+        assert!(max_logit_diff < 1e-4, "logit parity diff {max_logit_diff}");
+        assert!(max_val_diff < 1e-4, "value parity diff {max_val_diff}");
+
+        // Verify s18 rejects non-basic Necro while s22 evaluates all non-basic Necros cleanly
+        // and responds meaningfully to Necro stat differences (plus B=2 T0 swap consistency).
+        let (roster, avail) = sample_roster(&mut rng, RosterKind::TechlineVar);
+        let (gy, water) = generate_random_map(&mut rng, true);
+        let make_st = |necros: [NecroSpec; 2]| {
+            let mut b = MinionsState::with_map_and_bid(3, gy, water)
+                .with_roster(roster, avail)
+                .with_necros(necros);
+            b.turn = 2;
+            b.spawn_locked = false;
+            b.money = [8, 5];
+            b.prime_nw_hist();
+            StepState::begin(&b, 4242)
+        };
+        let st_basic = make_st([NECRO_BASIC, NECRO_BASIC]);
+        let st_deadly = make_st([NECRO_DEADLY, NECRO_BASIC]);
+        let st_flurry = make_st([NECRO_FLURRY, NECRO_ZOMBIE]);
+        let st_asym_ab = make_st([NECRO_ARCANE, NECRO_MOUNTED]);
+        let st_asym_ba = make_st([NECRO_MOUNTED, NECRO_ARCANE]);
+
+        assert!(
+            eval_s18.both(&[], &[&st_deadly]).is_err(),
+            "s18 must reject non-basic Necro"
+        );
+        let (_, vb) = eval_s22.both(&[], &[&st_basic]).unwrap();
+        let (_, vd) = eval_s22.both(&[], &[&st_deadly]).unwrap();
+        let (_, vf) = eval_s22.both(&[], &[&st_flurry]).unwrap();
+        let (_, vab) = eval_s22.both(&[], &[&st_asym_ab]).unwrap();
+        let (_, vba) = eval_s22.both(&[], &[&st_asym_ba]).unwrap();
+        for (lbl, v) in [
+            ("basic", vb[0].v),
+            ("deadly", vd[0].v),
+            ("flurry", vf[0].v),
+            ("ab", vab[0].v),
+            ("ba", vba[0].v),
+        ] {
+            assert!(v.is_finite() && (-1.0..=1.0).contains(&v), "{lbl} v1={v}");
+        }
+        // T0Cache paired swap: evaluating ab caches ba too; re-evaluating ba must be identical.
+        let (_, vba2) = eval_s22.both(&[], &[&st_asym_ba]).unwrap();
+        assert!((vba[0].v - vba2[0].v).abs() < 1e-6);
+        let necro_delta = (vd[0].v - vb[0].v)
+            .abs()
+            .max((vf[0].v - vb[0].v).abs())
+            .max((vab[0].v - vba[0].v).abs());
+        eprintln!(
+            "CPU ORT s22 non-basic Necros: basic={:.4} deadly={:.4} flurry_vs_zombie={:.4} \
+             arcane_vs_mounted={:.4} mounted_vs_arcane={:.4} max_delta={:.4}",
+            vb[0].v, vd[0].v, vf[0].v, vab[0].v, vba[0].v, necro_delta
+        );
+        assert!(
+            necro_delta > 1e-4,
+            "s22 model must respond to non-basic Necro stat differences (got {necro_delta})"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -14811,6 +15783,7 @@ mod exile_tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: SPARSE_PLANES,
@@ -14828,6 +15801,7 @@ mod exile_tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
             sparse_planes: SPARSE_PLANES,
