@@ -5192,37 +5192,71 @@ pub fn eager() -> bool {
 /// [`check`]'s verdicts: accepted, rejected, undecided, accepted by a necromancer kill (passed on as undecided).
 pub static LEGAL_STATS: [std::sync::atomic::AtomicU64; crate::tally::LEGAL_N] = [const { std::sync::atomic::AtomicU64::new(0) }; crate::tally::LEGAL_N];
 
-/// The turn start's [`Root`], kept per thread (a lattice asks about one turn start many times).
-fn root_of(base: &MinionsState) -> std::rc::Rc<Root> {
-    // (2026-11-15) a small most-recent-first list, not one slot: sink checks query the opponent's turn start between
-    // the lattice's own queries, and a worker interleaves several games, so one slot rebuilt the Root (~86k
-    // instructions) on 77% of decide calls in legal_lattice_bench
-    // Under multi-game workers (e.g., 4 games x 16 in-flight at N1=800), dozens of interior
-    // turn starts interleave concurrently; 64 slots (~1.5 MB/thread) avoids LRU thrashing.
-    const ROOTS: usize = 64;
-    thread_local! {
-        static ROOT: std::cell::RefCell<Vec<(u128, std::rc::Rc<Root>)>> = const { std::cell::RefCell::new(Vec::new()) };
+const ROOT_SETS: usize = 64;
+const ROOT_WAYS: usize = 4;
+
+struct RootCache {
+    last_set: u8,
+    sets: Box<[[Option<(u128, Rc<Root>)>; ROOT_WAYS]; ROOT_SETS]>,
+}
+
+impl RootCache {
+    fn new() -> Self {
+        Self {
+            last_set: 0,
+            sets: Box::new([const { [const { None }; ROOT_WAYS] }; ROOT_SETS]),
+        }
     }
-    // (2026-11-16) the most recent Root's own turn start compared first (two short memcmps): equal states have equal
-    // keys and it heads the list, so the key search would return it unchanged; the key (~300 instructions) only on
-    // a miss
-    if let Some(hit) = ROOT.with(|r| r.borrow().first().filter(|x| x.1.base == *base).map(|x| x.1.clone())) {
-        return hit;
-    }
-    let key = base.key();
-    ROOT.with(|r| {
-        let mut r = r.borrow_mut();
-        match r.iter().position(|x| x.0 == key) {
-            Some(i) => {
-                let e = r.remove(i);
-                r.insert(0, e);
-            }
-            None => {
-                r.truncate(ROOTS - 1);
-                r.insert(0, (key, std::rc::Rc::new(Root::new(base))));
+
+    fn get_or_insert(&mut self, base: &MinionsState) -> Rc<Root> {
+        // Fast path: check most recently used slot without hashing `base.key()`.
+        if let Some((_, root)) = &self.sets[self.last_set as usize][0] {
+            if root.base == *base {
+                return Rc::clone(root);
             }
         }
-        r[0].1.clone()
+        let key = base.key();
+        let set_idx = ((key as usize) ^ ((key >> 64) as usize)) & (ROOT_SETS - 1);
+        let ways = &mut self.sets[set_idx];
+        for w in 0..ROOT_WAYS {
+            let Some((k, root)) = &ways[w] else {
+                break;
+            };
+            if *k == key && root.base == *base {
+                if w > 0 {
+                    ways[..=w].rotate_right(1);
+                }
+                self.last_set = set_idx as u8;
+                return Rc::clone(&ways[0].as_ref().expect("hit").1);
+            }
+        }
+        let root = Rc::new(Root::new(base));
+        ways.rotate_right(1);
+        ways[0] = Some((key, Rc::clone(&root)));
+        self.last_set = set_idx as u8;
+        root
+    }
+
+    #[cfg(test)]
+    fn count(&self) -> usize {
+        self.sets
+            .iter()
+            .flat_map(|ways| ways.iter())
+            .filter(|slot| slot.is_some())
+            .count()
+    }
+}
+
+thread_local! {
+    static ROOT_CACHE: RefCell<Option<RootCache>> = const { RefCell::new(None) };
+}
+
+/// The turn start's [`Root`], kept per thread in a 256-slot 4-way set-associative LRU cache
+/// (64 sets x 4 ways) with an O(1) last-used fast path.
+fn root_of(base: &MinionsState) -> Rc<Root> {
+    ROOT_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        slot.get_or_insert_with(RootCache::new).get_or_insert(base)
     })
 }
 
@@ -6335,58 +6369,106 @@ thread_local! {
 }
 const CTX_CAP: usize = 1 << 15;
 
-/// The context cache's key: the turn start's key (memoized per thread, reused while the cells, unit states,
-/// graveyards, water mask, roster, avail, necros, and side are the same -- what legality reads) and the witness's
-/// moves and fates.
-fn ctx_key(base: &MinionsState, wit: &TurnSpec) -> u64 {
-    thread_local! {
-        static BASE: RefCell<
-            Option<
-                Box<(
-                    u128,
-                    [u8; NUM_CELLS],
-                    [u8; NUM_CELLS],
-                    Bb,
-                    Bb,
-                    u64,
-                    [u32; 2],
-                    [NecroSpec; 2],
-                    u8,
-                )>,
-            >,
-        > = const { RefCell::new(None) };
+const CTX_BASE_SLOTS: usize = 8;
+
+struct CtxBaseEntry {
+    key: u128,
+    side: u8,
+    necros: [NecroSpec; 2],
+    avail: [u32; 2],
+    roster_hash: u64,
+    graveyards: Bb,
+    water: Bb,
+    cells: [u8; NUM_CELLS],
+    pstate: [u8; NUM_CELLS],
+}
+
+impl CtxBaseEntry {
+    #[inline]
+    fn matches(&self, base: &MinionsState) -> bool {
+        self.side == base.side
+            && self.necros == base.necros
+            && self.avail == base.avail
+            && self.roster_hash == base.roster.hash64
+            && self.graveyards == base.graveyards
+            && self.water == base.water
+            && self.cells == base.cells
+            && self.pstate == base.pstate
     }
-    let bk = BASE.with(|b| {
-        let mut b = b.borrow_mut();
-        match b.as_ref() {
-            Some(x)
-                if x.1 == base.cells
-                    && x.2 == base.pstate
-                    && x.3 == base.graveyards
-                    && x.4 == base.water
-                    && x.5 == base.roster.hash64
-                    && x.6 == base.avail
-                    && x.7 == base.necros
-                    && x.8 == base.side =>
-            {
-                x.0
-            }
-            _ => {
-                let k = base.key();
-                *b = Some(Box::new((
-                    k,
-                    base.cells,
-                    base.pstate,
-                    base.graveyards,
-                    base.water,
-                    base.roster.hash64,
-                    base.avail,
-                    base.necros,
-                    base.side,
-                )));
-                k
+
+    #[inline]
+    fn from_state(base: &MinionsState, key: u128) -> Self {
+        Self {
+            key,
+            side: base.side,
+            necros: base.necros,
+            avail: base.avail,
+            roster_hash: base.roster.hash64,
+            graveyards: base.graveyards,
+            water: base.water,
+            cells: base.cells,
+            pstate: base.pstate,
+        }
+    }
+}
+
+struct CtxBaseCache {
+    len: u8,
+    order: [u8; CTX_BASE_SLOTS],
+    slots: [Option<CtxBaseEntry>; CTX_BASE_SLOTS],
+}
+
+impl CtxBaseCache {
+    fn new() -> Self {
+        Self {
+            len: 0,
+            order: [0, 1, 2, 3, 4, 5, 6, 7],
+            slots: [const { None }; CTX_BASE_SLOTS],
+        }
+    }
+
+    fn get_or_insert(&mut self, base: &MinionsState) -> u128 {
+        let n = self.len as usize;
+        for pos in 0..n {
+            let idx = self.order[pos] as usize;
+            if let Some(entry) = &self.slots[idx] {
+                if entry.matches(base) {
+                    let k = entry.key;
+                    if pos > 0 {
+                        self.order[..=pos].rotate_right(1);
+                    }
+                    return k;
+                }
             }
         }
+        let k = base.key();
+        let idx = if n < CTX_BASE_SLOTS {
+            let idx = n;
+            self.len = (n + 1) as u8;
+            self.order[..=n].rotate_right(1);
+            self.order[0] = idx as u8;
+            idx
+        } else {
+            self.order.rotate_right(1);
+            self.order[0] as usize
+        };
+        self.slots[idx] = Some(CtxBaseEntry::from_state(base, k));
+        k
+    }
+}
+
+thread_local! {
+    static CTX_BASE: RefCell<Option<Box<CtxBaseCache>>> = const { RefCell::new(None) };
+}
+
+/// The context cache's key: the turn start's key (memoized per thread in an 8-slot LRU cache,
+/// reused while the cells, unit states, graveyards, water mask, roster, avail, necros, and side
+/// are the same -- what legality reads) and the witness's moves and fates.
+fn ctx_key(base: &MinionsState, wit: &TurnSpec) -> u64 {
+    let bk = CTX_BASE.with(|b| {
+        let mut slot = b.borrow_mut();
+        slot.get_or_insert_with(|| Box::new(CtxBaseCache::new()))
+            .get_or_insert(base)
     });
     let mut h = FixedState::with_seed(0x6c65_6761_6c63_7478).build_hasher();
     bk.hash(&mut h);
@@ -9888,5 +9970,152 @@ mod necro_variant_tests {
         let e2 = ctx_of(&s_deadly, &wit).expect("idle deadly ctx");
         assert_eq!(e1.necros, [NECRO_BASIC, NECRO_BASIC]);
         assert_eq!(e2.necros, [NECRO_DEADLY, NECRO_RANGED]);
+    }
+}
+
+#[cfg(test)]
+mod opt4_cpu_cache_tests {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    use std::rc::Rc;
+
+    use foldhash::quality::FixedState;
+
+    use super::{ctx_key, root_of, Root, CTX_BASE, ROOT_CACHE, ROOT_SETS, ROOT_WAYS};
+    use crate::bitboard::bit;
+    use crate::game::{encode_cell, MinionsState};
+    use crate::map::idx;
+    use crate::turn::TurnSpec;
+    use crate::units::{
+        NecroSpec, Unit, NECRO_ARCANE, NECRO_BASIC, NECRO_DEADLY, NECRO_FLURRY, NECRO_MOUNTED,
+        NECRO_RANGED, NUM_BUYABLE,
+    };
+
+    fn fresh_state(necros: [NecroSpec; 2], turn: u16) -> MinionsState {
+        let mut s = MinionsState::default().with_necros(necros);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.turn = turn;
+        s.spawn_locked = false;
+        s.cells[idx(2, 2) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(5, 5) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s
+    }
+
+    fn expected_ctx_key(base: &MinionsState, wit: &TurnSpec) -> u64 {
+        let mut h = FixedState::with_seed(0x6c65_6761_6c63_7478).build_hasher();
+        base.key().hash(&mut h);
+        wit.moves.hash(&mut h);
+        wit.targets.hash(&mut h);
+        h.finish()
+    }
+
+    #[test]
+    fn root_of_256_slot_cache_isolates_necros_and_bounds_memory() {
+        ROOT_CACHE.with(|c| *c.borrow_mut() = None);
+
+        // 1. Distinct `necros` on identical boards must NEVER alias.
+        let s_basic = fresh_state([NECRO_BASIC, NECRO_BASIC], 2);
+        let s_deadly = fresh_state([NECRO_DEADLY, NECRO_BASIC], 2);
+        let s_ranged = fresh_state([NECRO_RANGED, NECRO_ARCANE], 2);
+        let r_basic = root_of(&s_basic);
+        let r_deadly = root_of(&s_deadly);
+        let r_ranged = root_of(&s_ranged);
+        assert!(!Rc::ptr_eq(&r_basic, &r_deadly));
+        assert!(!Rc::ptr_eq(&r_basic, &r_ranged));
+        assert!(!Rc::ptr_eq(&r_deadly, &r_ranged));
+        assert_eq!(r_basic.base.necros, [NECRO_BASIC, NECRO_BASIC]);
+        assert_eq!(r_deadly.base.necros, [NECRO_DEADLY, NECRO_BASIC]);
+        assert_eq!(r_ranged.base.necros, [NECRO_RANGED, NECRO_ARCANE]);
+        // Fast-path + set-associative revisit hit exact cached `Rc<Root>`.
+        assert!(Rc::ptr_eq(&r_ranged, &root_of(&s_ranged)));
+        assert!(Rc::ptr_eq(&r_basic, &root_of(&s_basic)));
+
+        // 2. Interleaving 96 distinct states (> old 64-entry limit) retains high residency.
+        let states_96: Vec<MinionsState> = (0u16..96)
+            .map(|t| fresh_state([NECRO_BASIC, NECRO_BASIC], 10 + t))
+            .collect();
+        let first_rcs: Vec<Rc<Root>> = states_96.iter().map(root_of).collect();
+        let hits = states_96
+            .iter()
+            .zip(&first_rcs)
+            .filter(|(s, prev)| Rc::ptr_eq(prev, &root_of(s)))
+            .count();
+        assert!(
+            hits >= 80,
+            "expected >= 80/96 cache hits in 256-slot 4-way cache, got {hits}/96"
+        );
+
+        // 3. Inserting 400 distinct states keeps memory strictly bounded to <= 256 entries.
+        for t in 0u16..400 {
+            let s = fresh_state([NECRO_FLURRY, NECRO_MOUNTED], 200 + t);
+            let _ = root_of(&s);
+        }
+        let count = ROOT_CACHE.with(|c| c.borrow().as_ref().map_or(0, |cache| cache.count()));
+        assert!(
+            count <= ROOT_SETS * ROOT_WAYS,
+            "root cache exceeded bound {}: {count}",
+            ROOT_SETS * ROOT_WAYS
+        );
+        assert!(
+            count >= 200,
+            "root cache should populate near full capacity after 400 inserts, got {count}"
+        );
+    }
+
+    #[test]
+    fn ctx_key_8_slot_lru_isolates_necros_side_and_board_fields() {
+        CTX_BASE.with(|c| *c.borrow_mut() = None);
+        let wit = TurnSpec::empty();
+
+        // Build 9 distinct states covering necros, side, graveyards, water, and cells.
+        let base = fresh_state([NECRO_BASIC, NECRO_BASIC], 4);
+        let mut s_necro1 = base.clone();
+        s_necro1.necros = [NECRO_DEADLY, NECRO_BASIC];
+        let mut s_necro2 = base.clone();
+        s_necro2.necros = [NECRO_BASIC, NECRO_RANGED];
+        let mut s_necro3 = base.clone();
+        s_necro3.necros = [NECRO_FLURRY, NECRO_ARCANE];
+        let mut s_side = base.clone();
+        s_side.side = 1;
+        let mut s_grave = base.clone();
+        s_grave.graveyards |= bit(idx(1, 1));
+        let mut s_water = base.clone();
+        s_water.water |= bit(idx(3, 3));
+        let mut s_cell = base.clone();
+        s_cell.cells[idx(4, 2) as usize] = encode_cell(0, Unit::ZOMBIE);
+        let mut s_extra = base.clone();
+        s_extra.necros = [NECRO_MOUNTED, NECRO_DEADLY];
+
+        let states = [
+            base, s_necro1, s_necro2, s_necro3, s_side, s_grave, s_water, s_cell, s_extra,
+        ];
+        // Populate first 8 slots, then interleave queries across all 8 repeatedly.
+        for _ in 0..3 {
+            for (i, s) in states[..8].iter().enumerate() {
+                let got = ctx_key(s, &wit);
+                let want = expected_ctx_key(s, &wit);
+                assert_eq!(got, want, "slot {i} ctx_key mismatch");
+            }
+        }
+        // All 8 keys must be pairwise distinct.
+        for i in 0..8 {
+            for j in (i + 1)..8 {
+                assert_ne!(
+                    ctx_key(&states[i], &wit),
+                    ctx_key(&states[j], &wit),
+                    "states {i} and {j} aliased in ctx_key"
+                );
+            }
+        }
+        // Insert 9th state (evicting LRU) and verify all 9 still compute exact keys.
+        assert_eq!(ctx_key(&states[8], &wit), expected_ctx_key(&states[8], &wit));
+        for (i, s) in states.iter().enumerate() {
+            assert_eq!(
+                ctx_key(s, &wit),
+                expected_ctx_key(s, &wit),
+                "post-eviction state {i} ctx_key mismatch"
+            );
+        }
     }
 }

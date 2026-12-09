@@ -1662,6 +1662,66 @@ pub const ROOTED_NODES_MAX: usize = 16_384;
 /// Maximum extra expansions allowed in follow mode after `advance_rooted` exceeds `p.budget`.
 pub const ROOTED_OVER_BUDGET_CAP: u32 = 4096;
 
+/// Default node-count cap for `advance_rooted` when `RootedParams::nodes_max == 0`
+/// (`LATTICE_ROOTED_NODES_MAX`, default [`ROOTED_NODES_MAX`]).
+pub fn rooted_nodes_max() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("LATTICE_ROOTED_NODES_MAX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(ROOTED_NODES_MAX)
+    })
+}
+
+/// Consecutive descents per kid per wave in `advance_rooted` (`LATTICE_ROOTED_WAVE_B`, default 4).
+pub fn rooted_wave_b() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("LATTICE_ROOTED_WAVE_B")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4)
+            .max(1)
+    })
+}
+
+/// Build the reversed `Rooted::todo` schedule (popped from the back) batching up to `wave_b`
+/// consecutive descents per kid per wave while preserving exact uniform per-kid counts under
+/// `stage_cap` (`total / live.len()` full rounds plus `total % live.len()` prefix remainder).
+fn build_rooted_todo(live: &[usize], min_k: u32, stage_cap: u32, wave_b: usize) -> Vec<usize> {
+    if live.is_empty() || min_k == 0 {
+        return Vec::new();
+    }
+    let b = wave_b.max(1);
+    let n_live = live.len();
+    let full_total = (min_k as usize).saturating_mul(n_live);
+    let total = if stage_cap > 0 {
+        full_total.min(stage_cap as usize)
+    } else {
+        full_total
+    };
+    let mut todo = Vec::with_capacity(total);
+    let full_rounds = total / n_live;
+    let rem = total % n_live;
+    let mut done = 0usize;
+    while done < full_rounds {
+        let chunk = (full_rounds - done).min(b);
+        for &k in live {
+            for _ in 0..chunk {
+                todo.push(k);
+            }
+        }
+        done += chunk;
+    }
+    for &k in &live[..rem] {
+        todo.push(k);
+    }
+    todo.reverse();
+    todo
+}
+
 /// Follow descents given up at [`follow_max`], process-wide.
 pub static FOLLOW_GIVEUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Follow steps: witness choices excluded for having no kid, and steps that still found no agreeing kid.
@@ -2316,6 +2376,10 @@ pub struct Lattice {
     sink_lp_sum: HashMap<u32, f64, FxBuild>,
     /// Sink-only `trunk` images (stays empty = 0 bytes under `LATTICE_SINK_TRUNKS=0`).
     sink_trunks: HashMap<u32, Trunk, FxBuild>,
+    /// Optional explicit root-depth marker for `SinkTrunks::Root` (`None` = defer to caller's `out.trunk`).
+    sink_trunks_root: Option<bool>,
+    /// Optional per-lattice override of [`sink_trunks_mode`] (for unit tests / explicit control).
+    sink_trunks_override: Option<SinkTrunks>,
     /// Maximum entries in `post_cache` / `fc_post_cache` (default 4096; reduced on interior lattices).
     pub post_cache_cap: usize,
     /// Every node's lists (kids, witness exceptions, parents): freed with the lattice. Declared last, so it is
@@ -2774,6 +2838,18 @@ fn kidx_min_exp() -> u64 {
     })
 }
 
+/// Minimum lattice expansions before lazy [`KidIndex`] activates in rooted searches
+/// (`LATTICE_ROOTED_KIDX_MIN`, default 128).
+fn kidx_min_exp_rooted() -> u64 {
+    static C: OnceLock<u64> = OnceLock::new();
+    *C.get_or_init(|| {
+        env_var("LATTICE_ROOTED_KIDX_MIN")
+            .ok()
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(128)
+    })
+}
+
 /// Bit flags packed into `Lattice::touched` entries alongside the node index (`< 2^25` = 33.5M).
 const TNODE_MASK: u32 = 0x01FF_FFFF;
 /// 2-bit stage encoding (`0=Fates, 1=Moves, 2=Spawns, 3=Terminal`) packed in bits `25..27`.
@@ -3137,7 +3213,9 @@ impl KidIndex {
         }
     }
 
-    /// Batched append-only insertion of all live kids of an expanded node (`kids` is sorted by `var`).
+    /// Batched append-only insertion of all live non-zero-choice kids of an expanded node
+    /// (`kids` is sorted by `var`). `choice == 0` (`spare`/`stay`/`skip`) is skipped because its
+    /// postings are huge (~50-90% of expanded nodes) and never beat linear/cidx scans.
     fn insert_node_kids(&mut self, kids: &[Kid], tpos: u32) {
         let mut i = 0;
         let nk = kids.len();
@@ -3147,7 +3225,7 @@ impl KidIndex {
             while j < nk && kids[j].var as usize == v {
                 j += 1;
             }
-            if !kids[i..j].iter().any(|k| !k.dead) {
+            if !kids[i..j].iter().any(|k| !k.dead && k.choice != 0) {
                 i = j;
                 continue;
             }
@@ -3164,7 +3242,7 @@ impl KidIndex {
                 *o as usize
             };
             for kid in &kids[i..j] {
-                if kid.dead {
+                if kid.dead || kid.choice == 0 {
                     continue;
                 }
                 let entry = KidxEntry { tpos, v: kid.v };
@@ -3195,6 +3273,9 @@ impl KidIndex {
 
     #[inline]
     fn remove(&mut self, var: usize, choice: usize, tpos: u32) {
+        if choice == 0 {
+            return;
+        }
         let id = self.slot_id(var, choice);
         if id == 0 {
             return;
@@ -3213,14 +3294,18 @@ impl KidIndex {
         }
     }
 
-    /// Lazily sort only the dirty buckets queried by `(pk, active_mask)`.
+    /// Lazily sort only the dirty non-zero-choice buckets queried by `(pk, active_mask)`.
     #[inline]
     fn ensure_sorted_for(&mut self, pk: &Key, active_mask: KMask) {
         if self.dirty_count == 0 {
             return;
         }
         for v in kbits(active_mask) {
-            let id = self.slot_id(v, pk.get(v) as usize);
+            let ch = pk.get(v) as usize;
+            if ch == 0 {
+                continue;
+            }
+            let id = self.slot_id(v, ch);
             if id != 0 {
                 let idx = id as usize - 1;
                 let w = idx >> 6;
@@ -3804,18 +3889,61 @@ pub fn flip_secs() -> f64 {
     })
 }
 
-/// Whether a valued sink keeps its tier-1 trunk image for the tier-1 node it becomes (default yes).
-/// `LATTICE_SINK_TRUNKS=0` (2026-11-08, memory at 3200 visits: trunks 3.45 GB of 14.1 accounted at 16 games, and only
-/// ~10% of tier-1 nodes ever build a lattice): drop it; a lattice built later has its trunk computed in its first
-/// expansion call (one tier-1 row riding along, as for any turn start without one). `LATTICE_FLIP_WHAT=sinktrunk`: drop
-/// in arm 1 only.
-pub fn keep_sink_trunks() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let keep = *V.get_or_init(|| std::env::var("LATTICE_SINK_TRUNKS").map_or(true, |v| v != "0"));
-    if flip_applies("sinktrunk") {
-        return flip_arm() == 0;
+/// Policy for caching tier-1 trunk images on valued sinks (`LATTICE_SINK_TRUNKS`):
+/// - `Off` (`"0"`): drop sink trunks (recompute on first expansion of a promoted lattice);
+/// - `Root` (`"root"`): cache sink trunks only on root-level / depth-1 completed turns;
+/// - `All` (`"1"` or unset, default): cache sink trunks on all valued sinks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SinkTrunks {
+    Off,
+    Root,
+    All,
+}
+
+fn parse_sink_trunks(val: Option<&str>) -> SinkTrunks {
+    match val.map(|v| v.trim()) {
+        Some("0") => SinkTrunks::Off,
+        Some(v) if v.eq_ignore_ascii_case("root") => SinkTrunks::Root,
+        _ => SinkTrunks::All,
     }
-    keep
+}
+
+/// Active [`SinkTrunks`] mode from `LATTICE_SINK_TRUNKS` (`0`, `root`, or `1`/default),
+/// respecting `LATTICE_FLIP_WHAT=sinktrunk` (arm 0 keeps configured mode / `All`, arm 1 drops).
+pub fn sink_trunks_mode() -> SinkTrunks {
+    static V: OnceLock<SinkTrunks> = OnceLock::new();
+    let mode = *V.get_or_init(|| parse_sink_trunks(env_var("LATTICE_SINK_TRUNKS").ok().as_deref()));
+    if flip_applies("sinktrunk") {
+        return if flip_arm() == 0 {
+            if mode == SinkTrunks::Off {
+                SinkTrunks::All
+            } else {
+                mode
+            }
+        } else {
+            SinkTrunks::Off
+        };
+    }
+    mode
+}
+
+/// Whether a valued sink at the given tier-1 depth (`is_root = true` for the root lattice's
+/// depth-1 completed turns) should keep its tier-1 trunk image.
+#[inline]
+pub fn keep_sink_trunks_at(is_root: bool) -> bool {
+    match sink_trunks_mode() {
+        SinkTrunks::Off => false,
+        SinkTrunks::Root => is_root,
+        SinkTrunks::All => true,
+    }
+}
+
+/// Whether ALL valued sinks keep their tier-1 trunk image (default yes).
+/// `LATTICE_SINK_TRUNKS=0` drops all sink trunks; `LATTICE_SINK_TRUNKS=root` caches only root-level
+/// completed turns (callers distinguishing root vs interior lattices should use
+/// [`keep_sink_trunks_at`] or [`sink_trunks_mode`]).
+pub fn keep_sink_trunks() -> bool {
+    sink_trunks_mode() == SinkTrunks::All
 }
 
 pub fn flip_applies(what: &str) -> bool {
@@ -5282,6 +5410,8 @@ impl Lattice {
             seq: 0,
             sink_lp_sum: HashMap::default(),
             sink_trunks: HashMap::default(),
+            sink_trunks_root: None,
+            sink_trunks_override: None,
             post_cache_cap: 4096,
         };
         if start.is_terminal() {
@@ -5381,28 +5511,66 @@ impl Lattice {
         self.nodes.push(node);
     }
 
-    /// Retarget `sig_vars` to the first four undecided variables at rooted subtree root `at`
-    /// (called on fresh lattices right after [`Self::reach`] so `dlane`/`d.sig`/`tsig` filter
-    /// active Moves/Spawns variables instead of already-fixed Fate variables), and record the
-    /// fixed prefix `idx_root_mask`/`idx_root_key` so `cidx`/`kidx`/`pf` skip fixed root vars.
+    /// Retarget `sig_vars` to up to four non-forced, highest-fanout undecided variables at
+    /// rooted subtree root `at` (falling back to the first undecided bits of `!mask` before `at`
+    /// is prepared or when fewer than 4 non-forced variables exist), and record the fixed prefix
+    /// `idx_root_mask`/`idx_root_key` so `cidx`/`kidx`/`pf` skip fixed root vars.
     fn retarget_sig(&mut self, at: u32) {
         if !self.dlog.is_empty() || !self.touched.is_empty() {
             return;
         }
-        let rk = self.nodes[at as usize].key;
+        let nd = &self.nodes[at as usize];
+        let rk = nd.key;
         self.idx_root_mask = rk.mask;
         self.idx_root_key = rk;
         let mask = rk.mask;
         let mut vars = [0u8; 4];
-        let mut k = 0;
-        for v in kbits(!mask) {
-            if v >= MAX_VARS {
-                break;
+        let mut k = 0usize;
+        let mut chosen_mask: KMask = 0;
+        if nd.prepared && !nd.kids.is_empty() {
+            let mut cnt = [0u16; MAX_VARS];
+            let mut mod3_bits = [0u8; MAX_VARS];
+            for kid in &nd.kids {
+                if kid.dead {
+                    continue;
+                }
+                let v = kid.var as usize;
+                if v < MAX_VARS && (mask & kbit(kid.var)) == 0 {
+                    cnt[v] = cnt[v].saturating_add(1);
+                    mod3_bits[v] |= 1u8 << MOD3[(kid.choice as usize) & 63];
+                }
             }
-            vars[k] = v as u8;
-            k += 1;
-            if k == 4 {
-                break;
+            let mut cands: [(u8, u16, u8, u8); MAX_VARS] = [(0, 0, 0, 0); MAX_VARS];
+            let mut n_cands = 0usize;
+            for v in kbits(!mask) {
+                if v >= MAX_VARS {
+                    break;
+                }
+                if cnt[v] >= 2 {
+                    let m3 = mod3_bits[v].count_ones() as u8;
+                    cands[n_cands] = (u8::from(m3 >= 2), cnt[v], m3, v as u8);
+                    n_cands += 1;
+                }
+            }
+            cands[..n_cands].sort_unstable_by_key(|&(has_split, fan, m3, v)| {
+                (Reverse(has_split), Reverse(fan), Reverse(m3), v)
+            });
+            for &(_, _, _, v) in &cands[..n_cands.min(4)] {
+                vars[k] = v;
+                chosen_mask |= kbit(v);
+                k += 1;
+            }
+        }
+        if k < 4 {
+            for v in kbits(!mask & !chosen_mask) {
+                if v >= MAX_VARS {
+                    break;
+                }
+                vars[k] = v as u8;
+                k += 1;
+                if k == 4 {
+                    break;
+                }
             }
         }
         if vars == self.sig_vars {
@@ -8027,7 +8195,7 @@ impl Lattice {
                 }
             }
         }
-        if keep_sink_trunks() {
+        if self.should_keep_sink_trunk() {
             if let Some(tr) = &out.trunk {
                 self.sink_trunks.insert(n, tr.clone());
             }
@@ -8806,15 +8974,17 @@ impl Lattice {
         for v in kbits(active_mask) {
             let ch = pk.get(v) as usize;
             let a = self.cidx.get(v, ch);
-            let b = self.kidx.get(v, ch);
-            let ab = a.len() + b.len();
-            if ab < best_len {
-                best_c = a;
-                best_k = b;
-                best_v = v as u8;
-                best_len = ab;
-                if best_len == 0 {
-                    return (ScanIter::Slice(EMPTY_U32, 0), best_v);
+            if ch != 0 {
+                let b = self.kidx.get(v, ch);
+                let ab = a.len() + b.len();
+                if ab < best_len {
+                    best_c = a;
+                    best_k = b;
+                    best_v = v as u8;
+                    best_len = ab;
+                    if best_len == 0 {
+                        return (ScanIter::Slice(EMPTY_U32, 0), best_v);
+                    }
                 }
             }
             if active_ones >= 2 {
@@ -8878,7 +9048,7 @@ impl Lattice {
         for v in kbits(active_mask) {
             let ch = pk.get(v) as usize;
             let la = self.cidx.get(v, ch).len();
-            if use_kidx {
+            if use_kidx && ch != 0 {
                 let ab = la + self.kidx.len_of(v, ch);
                 if ab < best_len {
                     best_len = ab;
@@ -9015,7 +9185,13 @@ impl Lattice {
             let active_mask = pk.mask & !self.idx_root_mask;
             let active_ones = active_mask.count_ones();
             self.catch_up_cidx();
-            if !self.kidx_enabled && self.stats.expansions >= kidx_min_exp() && active_ones > 0 {
+            let has_nz = active_ones > 0 && kbits(active_mask).any(|v| pk.get(v) != 0);
+            let min_exp = if self.idx_root_mask != 0 {
+                kidx_min_exp_rooted()
+            } else {
+                kidx_min_exp()
+            };
+            if !self.kidx_enabled && self.stats.expansions >= min_exp && has_nz {
                 let want_kidx = if active_ones == 1 {
                     true
                 } else {
@@ -9035,11 +9211,9 @@ impl Lattice {
                     self.kidx_enabled = true;
                 }
             }
-            if self.kidx_enabled {
+            if self.kidx_enabled && has_nz {
                 self.catch_up_kidx();
-                if active_ones > 0 {
-                    self.kidx.ensure_sorted_for(&pk, active_mask);
-                }
+                self.kidx.ensure_sorted_for(&pk, active_mask);
             }
             let out_idx = if idx != NONE {
                 let i = idx as usize;
@@ -9080,7 +9254,7 @@ impl Lattice {
                 if self.kidx_enabled && self.last_drop_or_kill_seq < seq0 {
                     let pk = self.nodes[p as usize].key;
                     let active_mask = pk.mask & !self.idx_root_mask;
-                    if active_mask != 0 {
+                    if active_mask != 0 && kbits(active_mask).any(|v| pk.get(v) != 0) {
                         self.catch_up_kidx();
                         self.kidx.ensure_sorted_for(&pk, active_mask);
                     }
@@ -9268,14 +9442,14 @@ impl Lattice {
                 let xmask = tmasks[t];
                 let missing = active_mask & !xmask;
                 if missing != 0 {
-                    if use_kidx_exp {
-                        continue;
-                    }
                     let kid_atoms = matches!(d.tag, Tag::Expand | Tag::Drop | Tag::Unkid);
                     if !(kid_atoms && missing.is_power_of_two()) {
                         continue;
                     }
                     let mv = missing.trailing_zeros() as usize;
+                    if use_kidx_exp && pk.get(mv) != 0 {
+                        continue;
+                    }
                     let raw = touched[t];
                     let need_stage = if mv < self.n_f {
                         0u32
@@ -9529,44 +9703,47 @@ impl Lattice {
                 }
             }
         }
-        // `kidx`-accelerated `Tag::Expand` (`missing == 1`) pass: zero `LNode`/`Kid` loads, zero `binary_search`.
+        // `kidx`-accelerated `Tag::Expand` (`missing == 1`, `choice != 0`) pass: zero `LNode`/`Kid` loads, zero `binary_search`.
         if use_kidx_exp && min_exp_tpos != u32::MAX {
             let texp_seq = &self.texp_seq[..nt];
             if active_ones == 1 {
                 let v = active_mask.trailing_zeros() as usize;
-                let klist = self.kidx.get(v, pk.get(v) as usize);
-                if !klist.is_empty() {
-                    let lo = klist.partition_point(|e| e.tpos < min_exp_tpos);
-                    for &e in &klist[lo..] {
-                        let t = e.tpos as usize;
-                        if texp_seq[t] < seq0 || (touched[t] & TDEAD_BIT) != 0 {
-                            continue;
-                        }
-                        ensure_slot!();
-                        let slot: &[u16; SLOTS] = (&slot_m[..SLOTS]).try_into().expect("slot table");
-                        let kv = f64::from(e.v);
-                        st.n += 1.0;
-                        st.w += kv;
-                        let raw_extra = tmasks[t] & !pk.mask;
-                        if canon {
-                            if let Some(s) =
-                                canon_kid_slot_packed(&tpacked[t], raw_extra, slot, stop_slot)
-                            {
-                                if let Some(k) = st.kids.get_mut(s as usize) {
-                                    k.0 += 1.0;
-                                    k.1 += kv;
-                                }
+                let ch = pk.get(v) as usize;
+                if ch != 0 {
+                    let klist = self.kidx.get(v, ch);
+                    if !klist.is_empty() {
+                        let lo = klist.partition_point(|e| e.tpos < min_exp_tpos);
+                        for &e in &klist[lo..] {
+                            let t = e.tpos as usize;
+                            if texp_seq[t] < seq0 || (touched[t] & TDEAD_BIT) != 0 {
+                                continue;
                             }
-                        } else {
-                            let extra = raw_extra & allowed;
-                            if extra != 0 {
-                                let xp = &tpacked[t];
-                                for ev in kbits(extra) {
-                                    let s =
-                                        slot[(ev * 64 + packed_get(xp, ev) as usize) & (SLOTS - 1)];
+                            ensure_slot!();
+                            let slot: &[u16; SLOTS] = (&slot_m[..SLOTS]).try_into().expect("slot table");
+                            let kv = f64::from(e.v);
+                            st.n += 1.0;
+                            st.w += kv;
+                            let raw_extra = tmasks[t] & !pk.mask;
+                            if canon {
+                                if let Some(s) =
+                                    canon_kid_slot_packed(&tpacked[t], raw_extra, slot, stop_slot)
+                                {
                                     if let Some(k) = st.kids.get_mut(s as usize) {
                                         k.0 += 1.0;
                                         k.1 += kv;
+                                    }
+                                }
+                            } else {
+                                let extra = raw_extra & allowed;
+                                if extra != 0 {
+                                    let xp = &tpacked[t];
+                                    for ev in kbits(extra) {
+                                        let s = slot
+                                            [(ev * 64 + packed_get(xp, ev) as usize) & (SLOTS - 1)];
+                                        if let Some(k) = st.kids.get_mut(s as usize) {
+                                            k.0 += 1.0;
+                                            k.1 += kv;
+                                        }
                                     }
                                 }
                             }
@@ -9575,7 +9752,11 @@ impl Lattice {
                 }
             } else {
                 for v in kbits(active_mask) {
-                    let klist = self.kidx.get(v, pk.get(v) as usize);
+                    let ch = pk.get(v) as usize;
+                    if ch == 0 {
+                        continue;
+                    }
+                    let klist = self.kidx.get(v, ch);
                     if klist.is_empty() {
                         continue;
                     }
@@ -9823,8 +10004,9 @@ impl Lattice {
                     if packed_conflicts_without(pf_nz, xp, mv) {
                         return;
                     }
-                    if can_kidx {
-                        let klist = self.kidx.get(mv, pk.get(mv) as usize);
+                    let mv_ch = pk.get(mv) as usize;
+                    if can_kidx && mv_ch != 0 {
+                        let klist = self.kidx.get(mv, mv_ch);
                         if let Ok(idx) = klist.binary_search_by_key(&t_u32, |e| e.tpos) {
                             let kv = klist[idx].v;
                             debug_assert!({
@@ -12367,9 +12549,28 @@ impl Lattice {
         lp_sum / f64::from(s.lp_n.max(1))
     }
 
-    /// The sink's cached tier-1 trunk image, if [`keep_sink_trunks`] stored one.
+    /// The sink's cached tier-1 trunk image, if [`keep_sink_trunks`] / [`keep_sink_trunks_at`] stored one.
     pub fn sink_trunk(&self, n: u32) -> Option<Trunk> {
         self.sink_trunks.get(&n).cloned()
+    }
+
+    /// Mark whether this lattice is the root-level (depth-0) tier-1 lattice for [`SinkTrunks::Root`].
+    pub fn set_root_lattice(&mut self, is_root: bool) {
+        self.sink_trunks_root = Some(is_root);
+    }
+
+    #[cfg(test)]
+    fn set_sink_trunks_override(&mut self, mode: Option<SinkTrunks>) {
+        self.sink_trunks_override = mode;
+    }
+
+    #[inline]
+    fn should_keep_sink_trunk(&self) -> bool {
+        match self.sink_trunks_override.unwrap_or_else(sink_trunks_mode) {
+            SinkTrunks::Off => false,
+            SinkTrunks::Root => self.sink_trunks_root.unwrap_or(true),
+            SinkTrunks::All => true,
+        }
     }
 }
 
@@ -12695,15 +12896,18 @@ pub struct RootedParams {
     pub min_moves: u32,
     pub min_spawns: u32,
     /// Stage-adaptive max total descents per rooted node (`0` = uncapped).
+    pub cap_fates: u32,
     pub cap_moves: u32,
     pub cap_spawns: u32,
+    /// Per-search override for the node-count cap in `advance_rooted` (`0` = [`rooted_nodes_max`]).
+    pub nodes_max: usize,
     /// Debias `Stage::Spawns` `skip` (`choice == 0`) max returns in `rooted_record_inner`
     /// using the exact order-statistic U-statistic matched to the cell's best `buy` sample
     /// size (`false` = legacy raw max).
     pub spawn_debias: bool,
     /// Rotate depth-0 round-robin live kids by a deterministic pseudo-random offset when
-    /// `cap_moves`/`cap_spawns` truncates `live`, preventing deterministic starvation of
-    /// high-index kids (`false` = legacy prefix order).
+    /// `cap_fates`/`cap_moves`/`cap_spawns` truncates `live`, preventing deterministic starvation
+    /// of high-index kids (`false` = legacy prefix order).
     pub cap_rotate: bool,
 }
 
@@ -12722,8 +12926,10 @@ impl Default for RootedParams {
             min_fates: 0,
             min_moves: 0,
             min_spawns: 0,
+            cap_fates: 0,
             cap_moves: 0,
             cap_spawns: 0,
+            nodes_max: 0,
             spawn_debias: false,
             cap_rotate: false,
         }
@@ -13584,7 +13790,17 @@ impl Lattice {
     /// [`Lattice::reach`], then prepare the node. None: not reachable, not
     /// an inner node, or dead (then marked so).
     pub fn reach_prepared(&mut self, key: Key) -> Result<Option<u32>> {
-        let Some(n) = self.reach(key)? else {
+        self.reach_prepared_with_witness(&key, None)
+    }
+
+    /// [`Lattice::reach_with_witness`], then prepare the node and retarget `sig_vars`
+    /// to its highest-fanout non-forced variables.
+    pub fn reach_prepared_with_witness(
+        &mut self,
+        target: &Key,
+        witness: Option<&TurnSpec>,
+    ) -> Result<Option<u32>> {
+        let Some(n) = self.reach_with_witness(target, witness)? else {
             return Ok(None);
         };
         let nd = &self.nodes[n as usize];
@@ -13595,6 +13811,7 @@ impl Lattice {
             self.kill(n)?;
             return Ok(None);
         }
+        self.retarget_sig(n);
         Ok(Some(n))
     }
 
@@ -13602,6 +13819,244 @@ impl Lattice {
     /// commitment at a time (the nodes on the way are prepared, not
     /// expanded). None: not reachable here (refuted on the way).
     pub fn reach(&mut self, key: Key) -> Result<Option<u32>> {
+        self.reach_with_witness(&key, None)
+    }
+
+    /// Reach `target` from the root, optionally using a known complete `TurnSpec` `witness`
+    /// extending `target` so the walk skips ancestor `prepare()`s and never hits `EXACT_BUDGET`
+    /// `Undecided -> None` on valid self-play targets. Falls back to [`Self::reach_walk`] if
+    /// `witness` is `None` or does not verify against `target`.
+    pub fn reach_with_witness(
+        &mut self,
+        target: &Key,
+        witness: Option<&TurnSpec>,
+    ) -> Result<Option<u32>> {
+        if let Some(id) = self.index.get(&self.nodes, target) {
+            if self.nodes[id as usize].kind == Kind::Dead {
+                return Ok(None);
+            }
+            self.retarget_sig(id);
+            self.ensure_state(id);
+            return Ok(Some(id));
+        }
+        if let Some(wit) = witness {
+            if let Some(id) = self.try_reach_with_witness(target, wit)? {
+                return Ok(Some(id));
+            }
+        }
+        self.reach_walk(*target)
+    }
+
+    fn try_reach_with_witness(
+        &mut self,
+        target: &Key,
+        witness: &TurnSpec,
+    ) -> Result<Option<u32>> {
+        let mut wit_fm = *witness;
+        wit_fm.spawns = [0; NUM_CELLS];
+        // Verify witness agrees with every fate/move committed in `target`.
+        for v in kbits(target.mask) {
+            if v >= self.n_fm {
+                break;
+            }
+            let c = self.cell_of[v] as usize;
+            if c >= NUM_CELLS {
+                return Ok(None);
+            }
+            if v < self.n_f {
+                if wit_fm.targets[c] != target.get(v) {
+                    return Ok(None);
+                }
+            } else {
+                let wm = if wit_fm.moves[c] == NO_MOVE {
+                    0
+                } else {
+                    wit_fm.moves[c]
+                };
+                if wm != target.get(v) {
+                    return Ok(None);
+                }
+            }
+        }
+        // Verify witness respects already-decided enemies at `self.start` (e.g. spared necromancer)
+        // and does not use `MOVE_EXILE` when exile is disabled.
+        let start_base = &self.start.base;
+        for c in 0..NUM_CELLS {
+            if let Some((sd, _)) = start_base.piece_at(c as u8) {
+                if sd != start_base.side {
+                    if self.var_of[c] as usize >= self.n_f
+                        && wit_fm.targets[c] != self.start.spec.targets[c]
+                    {
+                        return Ok(None);
+                    }
+                } else if !self.allow_exile && wit_fm.moves[c] == MOVE_EXILE {
+                    return Ok(None);
+                }
+            }
+        }
+        // Verify `wit_fm` is a genuinely realizable attack-phase declaration from `self.start.base`.
+        if attack_part_fast(start_base, &wit_fm).is_none()
+            && turn_actions(start_base, &wit_fm).is_err()
+        {
+            return Ok(None);
+        }
+        self.ensure_state(0);
+        let mut key = Key::default();
+        let mut st = PooledState::new(self.nodes[0].state().clone());
+        st.allow_exile = self.allow_exile;
+        st.set_witness(wit_fm);
+        let mut stepped_to_spawns = false;
+
+        // 1. Step through all fates committed in `target`.
+        while st.stage == Stage::Fates && st.flipped == self.start.flipped && !st.invalid {
+            let next = st.undecided().iter().copied().find(|&c| {
+                let v = self.var(&st, c);
+                v < MAX_VARS && (target.mask & kbit(v as u8)) != 0
+            });
+            let Some(c) = next else {
+                break;
+            };
+            let v = self.var(&st, c);
+            let ch = target.get(v);
+            key = key.with(v, ch);
+            st = st.lattice_child_at_pooled_same(Some(c), ch, &wit_fm, Some(true));
+            st.allow_exile = self.allow_exile;
+            if st.stage == Stage::Spawns && st.flipped == self.start.flipped {
+                stepped_to_spawns = true;
+            }
+        }
+        // 2. Step through all moves committed in `target`.
+        while st.stage == Stage::Moves && st.flipped == self.start.flipped && !st.invalid {
+            let next = st.undecided().iter().copied().find(|&c| {
+                let v = self.var(&st, c);
+                v < MAX_VARS && (target.mask & kbit(v as u8)) != 0
+            });
+            let Some(c) = next else {
+                break;
+            };
+            let v = self.var(&st, c);
+            let ch = target.get(v);
+            key = key.with(v, ch);
+            st = st.lattice_child_at_pooled_same(Some(c), ch, &wit_fm, Some(true));
+            st.allow_exile = self.allow_exile;
+            if st.stage == Stage::Spawns && st.flipped == self.start.flipped {
+                stepped_to_spawns = true;
+            }
+        }
+        if st.invalid {
+            return Ok(None);
+        }
+        if stepped_to_spawns && st.stage == Stage::Spawns && st.flipped == self.start.flipped {
+            key = collapse_unbuyable_spawns(key, &mut st, self.start.flipped, self.n_fm)?;
+        }
+        // 3. Step through any spawn commitments in `target`.
+        if st.stage == Stage::Spawns && st.flipped == self.start.flipped && key != *target {
+            if self.canon_spawns {
+                while st.stage == Stage::Spawns
+                    && st.flipped == self.start.flipped
+                    && !st.invalid
+                    && key != *target
+                {
+                    let raw_extra = target.mask & !key.mask;
+                    if raw_extra == 0 {
+                        break;
+                    }
+                    let nz = kbits(raw_extra).find(|&v| target.get(v) != 0);
+                    if let Some(v) = nz {
+                        let ch = target.get(v);
+                        let Some(&cell) = st
+                            .undecided()
+                            .iter()
+                            .find(|&&c| self.var(&st, c) == v)
+                        else {
+                            return Ok(None);
+                        };
+                        if !st.spawn_options_at_opt(cell).contains(&ch) {
+                            return Ok(None);
+                        }
+                        key = canon_zero_keys(key, &st, self.n_fm, Some(cell))?.with(v, ch);
+                        st = st.canon_spawn_child_pooled(Some(cell), ch, &wit_fm);
+                        key = collapse_unbuyable_spawns(
+                            key,
+                            &mut st,
+                            self.start.flipped,
+                            self.n_fm,
+                        )?;
+                    } else {
+                        let all_in_target = st.undecided().iter().all(|&c| {
+                            let v = self.var(&st, c);
+                            v < MAX_VARS
+                                && (raw_extra & kbit(v as u8)) != 0
+                                && target.get(v) == 0
+                        });
+                        if !all_in_target {
+                            return Ok(None);
+                        }
+                        key = canon_zero_keys(key, &st, self.n_fm, None)?;
+                        st = st.canon_spawn_child_pooled(None, 0, &wit_fm);
+                        key = collapse_unbuyable_spawns(
+                            key,
+                            &mut st,
+                            self.start.flipped,
+                            self.n_fm,
+                        )?;
+                    }
+                }
+            } else {
+                while st.stage == Stage::Spawns
+                    && st.flipped == self.start.flipped
+                    && !st.invalid
+                {
+                    let next = st.undecided().iter().copied().find(|&c| {
+                        let v = self.var(&st, c);
+                        v < MAX_VARS && ((target.mask & !key.mask) & kbit(v as u8)) != 0
+                    });
+                    let Some(c) = next else {
+                        break;
+                    };
+                    let v = self.var(&st, c);
+                    let ch = target.get(v);
+                    if ch != 0 && !st.spawn_options_at_opt(c).contains(&ch) {
+                        return Ok(None);
+                    }
+                    key = key.with(v, ch);
+                    st = st.lattice_child_at_pooled_same(Some(c), ch, &wit_fm, Some(true));
+                    key = collapse_unbuyable_spawns(
+                        key,
+                        &mut st,
+                        self.start.flipped,
+                        self.n_fm,
+                    )?;
+                }
+            }
+        }
+        if st.invalid || key != *target {
+            return Ok(None);
+        }
+        if self.n_fm > 0 && pool_cap() > 0 {
+            let wk = self.witness_key(&wit_fm);
+            self.pool_add(wk);
+        }
+        let kind = self.classify(&st);
+        if kind == Kind::Dead {
+            return Ok(None);
+        }
+        let mut node = LNode::new(key, st, kind);
+        node.set_wit_set(true);
+        if kind == Kind::Sink {
+            self.sink_value(&mut node);
+            self.stats.sinks += 1;
+        }
+        let id = self.nodes.len() as u32;
+        self.push_node(node);
+        tally_add_signed(TALLY_LIVE + 1, 1);
+        self.index.insert(&self.nodes, key, id);
+        self.retarget_sig(id);
+        self.ensure_state(id);
+        Ok(Some(id))
+    }
+
+    fn reach_walk(&mut self, key: Key) -> Result<Option<u32>> {
         let mut at = 0u32;
         loop {
             let nd = &self.nodes[at as usize];
@@ -15363,6 +15818,7 @@ impl Lattice {
             if nd.kind != Kind::Inner || (!nd.prepared && !self.prepare(at)?) {
                 return Ok(true);
             }
+            self.retarget_sig(at);
             let nd = &self.nodes[at as usize];
             let stage = nd.stage;
             let canon = self.canon_at(nd);
@@ -15413,9 +15869,10 @@ impl Lattice {
                     p.min_per_kid
                 };
                 let stage_cap = match stage {
+                    Stage::Fates => p.cap_fates,
                     Stage::Moves => p.cap_moves,
                     Stage::Spawns => p.cap_spawns,
-                    _ => 0,
+                    Stage::Terminal => 0,
                 };
                 if p.cap_rotate
                     && stage_cap > 0
@@ -15436,13 +15893,7 @@ impl Lattice {
                     let offset = (h as usize) % live.len();
                     live.rotate_left(offset);
                 }
-                let iter = (0..min_k as usize).flat_map(|_| live.iter().copied());
-                r.todo = if stage_cap > 0 {
-                    iter.take(stage_cap as usize).collect()
-                } else {
-                    iter.collect()
-                };
-                r.todo.reverse();
+                r.todo = build_rooted_todo(&live, min_k, stage_cap, rooted_wave_b());
                 let target_n = if stage_cap > 0 {
                     p.n.min(stage_cap)
                 } else {
@@ -15451,6 +15902,11 @@ impl Lattice {
                 r.left = target_n.saturating_sub(r.todo.len() as u32);
             }
         }
+        let nodes_max = if p.nodes_max > 0 {
+            p.nodes_max
+        } else {
+            rooted_nodes_max()
+        };
         let exp_abandon = p
             .budget
             .saturating_mul(2)
@@ -15459,7 +15915,7 @@ impl Lattice {
             let over = r.expansions >= p.budget;
             let hit_cap = r.expansions >= exp_abandon
                 || self.stats.sat_calls >= ROOTED_SAT_MAX
-                || self.nodes.len() >= ROOTED_NODES_MAX;
+                || self.nodes.len() >= nodes_max;
             if hit_cap && !r.abandoned {
                 // Runaway descents (dead ends / SAT cascades / excessive lattice growth):
                 // drop in-flight cursors + SAT solver and keep what was found.
@@ -15522,7 +15978,7 @@ impl Lattice {
                 if !r.abandoned
                     && (r.expansions >= exp_abandon
                         || self.stats.sat_calls >= ROOTED_SAT_MAX
-                        || self.nodes.len() >= ROOTED_NODES_MAX)
+                        || self.nodes.len() >= nodes_max)
                 {
                     progressed = true;
                     break;
@@ -19933,14 +20389,21 @@ pub(crate) mod tests {
                 .filter(|&k| !l.nodes[r as usize].kids[k].dead)
                 .collect();
             let nk = live_kids.len();
-            // After popping the 1st kid into `cur_kid`, `todo` holds `3*nk - 1` entries in reversed round-robin order.
+            // After popping the 1st kid into `cur_kid`, `todo` holds `3*nk - 1` entries in reversed chunked wave order.
             assert_eq!(rr.cur_kid.len(), 1);
             assert_eq!(rr.cur_kid[0] as usize, live_kids[0]);
             assert_eq!(rr.todo.len(), 3 * nk - 1);
             let mut popped = vec![rr.cur_kid[0] as usize];
             popped.extend(rr.todo.iter().rev().copied());
-            for round in 0..3 {
-                assert_eq!(&popped[round * nk..(round + 1) * nk], &live_kids[..], "round {round} not round-robin");
+            let mut expected = build_rooted_todo(&live_kids, 3, 0, rooted_wave_b());
+            expected.reverse();
+            assert_eq!(popped, expected, "chunked round-robin schedule mismatch");
+            let mut per_kid = vec![0usize; l.nodes[r as usize].kids.len()];
+            for &k in &popped {
+                per_kid[k] += 1;
+            }
+            for &k in &live_kids {
+                assert_eq!(per_kid[k], 3, "kid {k} did not receive uniform 3 descents");
             }
             tested_nodes += 1;
             if tested_nodes >= 4 {
@@ -25081,5 +25544,476 @@ mod necro_variant_tests {
         assert!(can_possibly_kill_necro(&s_rng, n1_d3));
         s_rng.necros[0] = NECRO_BASIC; // reach 2 < 3
         assert!(!can_possibly_kill_necro(&s_rng, n1_d3));
+    }
+}
+
+#[cfg(test)]
+mod opt4_cpu_lattice_tests {
+    use std::sync::Arc;
+
+    use half::f16;
+    use rand::rngs::SmallRng;
+    use rand::{Rng, SeedableRng};
+
+    use super::tests::HashLatticeEval;
+    use super::{
+        build_rooted_todo, parse_sink_trunks, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need,
+        Rooted, RootedParams, SinkTrunks, Stats, Trunk, ValueOut, MAX_VARS, SLOT,
+    };
+    use crate::game::{encode_cell, Minions, MinionsState};
+    use crate::map::idx;
+    use crate::steps::{Stage, StepState};
+    use crate::turn::{TurnSpec, TARGET_KILL};
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+    use playground_core::Game;
+
+    fn assert_stats_exact(a: &Stats, b: &Stats, ctx: &str) {
+        let close = |x: f64, y: f64| (x - y).abs() <= 1e-6 * (1.0 + y.abs());
+        assert!(
+            close(a.n, b.n)
+                && close(a.w, b.w)
+                && close(a.sn, b.sn)
+                && close(a.sw, b.sw)
+                && close(a.qn, b.qn)
+                && close(a.qw, b.qw)
+                && a.kids.len() == b.kids.len()
+                && a.kids
+                    .iter()
+                    .zip(&b.kids)
+                    .all(|(x, y)| close(x.0, y.0) && close(x.1, y.1))
+                && a.skids.len() == b.skids.len()
+                && a.skids
+                    .iter()
+                    .zip(&b.skids)
+                    .all(|(x, y)| close(x.0, y.0) && close(x.1, y.1)),
+            "{ctx}:\n  got:  {a:?}\n  want: {b:?}"
+        );
+    }
+
+    fn combat_midgame_state(seed: u64) -> MinionsState {
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let mut s = Minions::initial_state();
+        for _ in 0..8 {
+            if s.winner != 0 {
+                break;
+            }
+            let st = StepState::begin(&s, seed.wrapping_add(u64::from(s.turn)));
+            let mut lat = Lattice::new(st).unwrap();
+            if lat.terminal.is_some() {
+                break;
+            }
+            let mut cur = Cursor::at(0, 0.0);
+            let mut sink = None;
+            for _ in 0..4000 {
+                match lat.advance(&mut cur, 1.5).unwrap() {
+                    Need::Expand(n) => {
+                        let (slots, node) = lat.request(n);
+                        let req = ExpandReq {
+                            root: &lat.start,
+                            node,
+                            slots: &slots,
+                            trunk: lat.trunk.clone(),
+                        };
+                        let out = HashLatticeEval.expand(&[req]).unwrap();
+                        lat.feed_expand(n, &out[0]);
+                    }
+                    Need::Value(n) => {
+                        let out = HashLatticeEval
+                            .value1(lat.nodes[n as usize].state())
+                            .unwrap();
+                        lat.feed_value(n, &out);
+                    }
+                    Need::Done { sink: sk, .. } => {
+                        sink = Some(sk);
+                        break;
+                    }
+                    Need::Dead | Need::Wait | Need::Prepare(_) | Need::Child(_, _) => break,
+                }
+            }
+            let Some(sk) = sink else {
+                break;
+            };
+            let next = lat.nodes[sk as usize].state().base.state.clone();
+            s = if lat.nodes[sk as usize].state().flipped {
+                next.rotated()
+            } else {
+                next
+            };
+            if s.turn >= 4 && rng.gen_bool(0.5) {
+                break;
+            }
+        }
+        s
+    }
+
+    fn rich_fates_state() -> MinionsState {
+        let mut s = MinionsState::default().with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.money = [10, 10];
+        s.turn = 4;
+        s.spawn_locked = false;
+        s.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(5, 5) as usize] = encode_cell(1, Unit::NECROMANCER);
+        // Three friendly attackers and three reachable enemies -> rich Fates + Moves + Spawns.
+        s.cells[idx(2, 2) as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[idx(2, 3) as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[idx(3, 1) as usize] = encode_cell(0, Unit::GHOST);
+        s.cells[idx(3, 2) as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[idx(3, 3) as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[idx(4, 2) as usize] = encode_cell(1, Unit::GHOST);
+        s.cells[idx(4, 1) as usize] = encode_cell(1, Unit::ZOMBIE);
+        s
+    }
+
+    fn drive_rooted(lat: &mut Lattice, at: u32, rp: &RootedParams) -> Rooted {
+        let mut r = Rooted::new(at);
+        let mut reqs = Vec::new();
+        while !lat.advance_rooted(&mut r, rp, &mut reqs).unwrap() {
+            for need in reqs.drain(..) {
+                match need {
+                    Need::Expand(n) => {
+                        let (slots, node) = lat.request(n);
+                        let req = ExpandReq {
+                            root: &lat.start,
+                            node,
+                            slots: &slots,
+                            trunk: lat.trunk.clone(),
+                        };
+                        let out = HashLatticeEval.expand(&[req]).unwrap();
+                        lat.feed_expand(n, &out[0]);
+                    }
+                    Need::Value(n) => {
+                        let out = HashLatticeEval
+                            .value1(lat.nodes[n as usize].state())
+                            .unwrap();
+                        lat.feed_value(n, &out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        r
+    }
+
+    #[test]
+    fn reach_with_witness_skips_ancestor_prepares_and_handles_bad_witness() {
+        let board = rich_fates_state();
+        for canon_spawns in [false, true] {
+            let mut src = Lattice::new(StepState::begin(&board, 42)).unwrap();
+            src.canon_spawns = canon_spawns;
+            assert!(src.terminal.is_none());
+            // Descend to a complete sink to obtain a genuine TurnSpec witness + path keys.
+            let mut cur = Cursor::at(0, 0.0);
+            let mut sink_id = None;
+            for _ in 0..4000 {
+                match src.advance(&mut cur, 1.5).unwrap() {
+                    Need::Expand(n) => {
+                        let (slots, node) = src.request(n);
+                        let req = ExpandReq {
+                            root: &src.start,
+                            node,
+                            slots: &slots,
+                            trunk: src.trunk.clone(),
+                        };
+                        let out = HashLatticeEval.expand(&[req]).unwrap();
+                        src.feed_expand(n, &out[0]);
+                    }
+                    Need::Value(n) => {
+                        let out = HashLatticeEval
+                            .value1(src.nodes[n as usize].state())
+                            .unwrap();
+                        src.feed_value(n, &out);
+                    }
+                    Need::Done { sink, .. } => {
+                        sink_id = Some(sink);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            let sink = sink_id.expect("expected a complete sink");
+            let wit = *src.nodes[sink as usize].state().done();
+            let mut rng = SmallRng::seed_from_u64(99);
+            let path = src.path_to(sink, &mut rng).unwrap();
+            assert!(path.len() >= 3, "expected multi-step path, got {}", path.len());
+
+            // Test reaching every node along the path (Fates, Moves, Spawns) with `witness`.
+            for &nid in &path {
+                let key = src.nodes[nid as usize].key;
+                let mut lat_w = Lattice::new(StepState::begin(&board, 42)).unwrap();
+                lat_w.canon_spawns = canon_spawns;
+                let got = lat_w
+                    .reach_with_witness(&key, Some(&wit))
+                    .unwrap()
+                    .expect("valid witness must reach target");
+                assert_eq!(lat_w.nodes[got as usize].key, key);
+                if key.mask != 0 {
+                    assert_eq!(
+                        lat_w.nodes.len(),
+                        2,
+                        "reach_with_witness must skip ancestor nodes/prepares (canon={canon_spawns})"
+                    );
+                }
+                assert!(lat_w.nodes[got as usize].state().resolve_pending_is_noop());
+
+                // Compare prepared live kids against plain `reach(key)`.
+                let mut lat_ref = Lattice::new(StepState::begin(&board, 42)).unwrap();
+                lat_ref.canon_spawns = canon_spawns;
+                let ref_id = lat_ref.reach(key).unwrap().expect("reference reach");
+                assert!(lat_w.prepare(got).unwrap());
+                assert!(lat_ref.prepare(ref_id).unwrap());
+                let kids_w: Vec<(u8, u8)> = lat_w.nodes[got as usize]
+                    .kids
+                    .iter()
+                    .filter(|k| !k.dead)
+                    .map(|k| (k.var, k.choice))
+                    .collect();
+                let kids_r: Vec<(u8, u8)> = lat_ref.nodes[ref_id as usize]
+                    .kids
+                    .iter()
+                    .filter(|k| !k.dead)
+                    .map(|k| (k.var, k.choice))
+                    .collect();
+                assert_eq!(kids_w, kids_r, "live kids mismatch at key {key:?}");
+            }
+
+            // Mismatched witness must safely fall back to `reach_walk` (never corrupt state).
+            let mid_key = src.nodes[path[path.len() / 2] as usize].key;
+            let mut bad_wit = TurnSpec::empty();
+            bad_wit.targets[idx(5, 5) as usize] = TARGET_KILL; // illegal enemy necro kill!
+            let mut lat_bad = Lattice::new(StepState::begin(&board, 42)).unwrap();
+            lat_bad.canon_spawns = canon_spawns;
+            let fb = lat_bad
+                .reach_with_witness(&mid_key, Some(&bad_wit))
+                .unwrap()
+                .expect("fallback reach_walk must still succeed for valid key");
+            assert_eq!(lat_bad.nodes[fb as usize].key, mid_key);
+            assert!(
+                lat_bad.nodes.len() > 2,
+                "bad witness should have fallen back to reach_walk"
+            );
+        }
+    }
+
+    #[test]
+    fn rooted_wave_b4_matches_b1_multiset_and_batches_consecutively() {
+        let live: Vec<usize> = (0..10).collect();
+        for (min_k, cap) in [(10u32, 0u32), (12, 25), (12, 7), (10, 100)] {
+            let mut t1 = build_rooted_todo(&live, min_k, cap, 1);
+            let mut t4 = build_rooted_todo(&live, min_k, cap, 4);
+            t1.reverse();
+            t4.reverse();
+            assert_eq!(t1.len(), t4.len(), "total len mismatch (min_k={min_k}, cap={cap})");
+            let mut c1 = [0usize; 10];
+            let mut c4 = [0usize; 10];
+            for &k in &t1 {
+                c1[k] += 1;
+            }
+            for &k in &t4 {
+                c4[k] += 1;
+            }
+            assert_eq!(
+                c1, c4,
+                "wave B=4 must preserve exact uniform per-kid coverage (min_k={min_k}, cap={cap})"
+            );
+        }
+        // Explicitly verify consecutive batching for `min_k=10, cap=0, live=[2, 5]`.
+        let mut sched = build_rooted_todo(&[2, 5], 10, 0, 4);
+        sched.reverse();
+        assert_eq!(
+            sched,
+            vec![2, 2, 2, 2, 5, 5, 5, 5, 2, 2, 2, 2, 5, 5, 5, 5, 2, 2, 5, 5]
+        );
+    }
+
+    #[test]
+    fn kidx_skips_choice_zero_retarget_sig_picks_non_forced_and_stats_parity() {
+        let board = rich_fates_state();
+        let mut lat = Lattice::new(StepState::begin(&board, 7)).unwrap();
+        assert!(lat.prepare(0).unwrap());
+        let first_kid = lat.nodes[0]
+            .kids
+            .iter()
+            .position(|k| !k.dead)
+            .expect("live kid");
+        let at = lat.child(0, first_kid).unwrap();
+        assert!(lat.prepare(at).unwrap());
+        lat.retarget_sig(at);
+
+        // Verify `retarget_sig` selected non-forced highest-fanout variables at `at`.
+        let nd = &lat.nodes[at as usize];
+        let mut fanout = [0usize; MAX_VARS];
+        for k in &nd.kids {
+            if !k.dead && (k.var as usize) < MAX_VARS {
+                fanout[k.var as usize] += 1;
+            }
+        }
+        let non_forced_count = fanout.iter().filter(|&&c| c >= 2).count();
+        for &v in &lat.sig_vars[..non_forced_count.min(4)] {
+            assert!(
+                fanout[v as usize] >= 2,
+                "sig_var {v} should be non-forced (fanout={})",
+                fanout[v as usize]
+            );
+        }
+
+        // Run a rooted search large enough to activate `kidx` (`LATTICE_ROOTED_KIDX_MIN = 128`).
+        let rp = RootedParams {
+            n: 180,
+            min_per_kid: 6,
+            inflight: 8,
+            budget: 4000,
+            ..RootedParams::default()
+        };
+        let _r = drive_rooted(&mut lat, at, &rp);
+        assert!(
+            lat.kidx_enabled,
+            "expected kidx to activate after {} expansions",
+            lat.stats.expansions
+        );
+        // Zero `choice == 0` entries may ever be stored in `kidx`!
+        lat.catch_up_index();
+        for v in 0..MAX_VARS {
+            assert!(
+                lat.kidx.get(v, 0).is_empty(),
+                "kidx must never index choice == 0 (var {v})"
+            );
+        }
+        // Verify bit-exact parity of indexed `stats_with(..., true)` AND cached `stats(p)`
+        // against brute-force `stats_with(..., false)` on EVERY prepared inner node (including
+        // both `choice == 0` and `choice != 0` depth-1 children!).
+        let mut checked_ch0 = 0usize;
+        let mut checked_chnz = 0usize;
+        for p in 0..lat.nodes.len() as u32 {
+            let nd = &lat.nodes[p as usize];
+            if nd.kind != Kind::Inner || !nd.prepared {
+                continue;
+            }
+            let active = nd.key.mask & !lat.idx_root_mask;
+            if active.count_ones() == 1 {
+                let v = active.trailing_zeros() as usize;
+                if nd.key.get(v) == 0 {
+                    checked_ch0 += 1;
+                } else {
+                    checked_chnz += 1;
+                }
+            }
+            let full = SLOT.with(|s| lat.stats_with(p, &mut s.borrow_mut(), false));
+            let idx_st = SLOT.with(|s| lat.stats_with(p, &mut s.borrow_mut(), true));
+            assert_stats_exact(&idx_st, &full, "kidx-no-ch0 stats_with parity");
+            let cached = lat.stats(p);
+            assert_stats_exact(&cached, &full, "kidx-no-ch0 cached stats parity");
+        }
+        assert!(checked_ch0 > 0, "must exercise depth-1 choice == 0 nodes");
+        assert!(checked_chnz > 0, "must exercise depth-1 choice != 0 nodes");
+    }
+
+    #[test]
+    fn cap_fates_nodes_max_and_sink_trunks_root_mode() {
+        // 1. `cap_fates` bounds Stage::Fates descents cleanly.
+        let board = rich_fates_state();
+        let mut lat = Lattice::new(StepState::begin(&board, 11)).unwrap();
+        assert_eq!(lat.nodes[0].stage, Stage::Fates);
+        let rp_fates = RootedParams {
+            n: 200,
+            min_fates: 20,
+            cap_fates: 14,
+            inflight: 4,
+            budget: 4000,
+            cap_rotate: true,
+            ..RootedParams::default()
+        };
+        let r_fates = drive_rooted(&mut lat, 0, &rp_fates);
+        assert!(
+            r_fates.sinks.len() <= 14,
+            "cap_fates=14 must bound descents, got {}",
+            r_fates.sinks.len()
+        );
+        assert!(!r_fates.sinks.is_empty(), "cap_fates must still produce sinks");
+        assert!(r_fates.record.is_some());
+
+        // 2. `nodes_max` override abandons cleanly while still emitting a valid record.
+        let mut lat_nm = Lattice::new(StepState::begin(&board, 13)).unwrap();
+        let rp_nm = RootedParams {
+            n: 400,
+            min_per_kid: 20,
+            inflight: 4,
+            budget: 4000,
+            nodes_max: 48,
+            ..RootedParams::default()
+        };
+        let r_nm = drive_rooted(&mut lat_nm, 0, &rp_nm);
+        assert!(r_nm.abandoned, "nodes_max=48 must trigger clean abandon");
+        assert!(
+            lat_nm.nodes.len() <= 48 + 32,
+            "nodes_max=48 exceeded: {}",
+            lat_nm.nodes.len()
+        );
+
+        // 3. `SinkTrunks` parsing (`0`, `root`, `1`, unset) + `feed_value` gating.
+        assert_eq!(parse_sink_trunks(Some("0")), SinkTrunks::Off);
+        assert_eq!(parse_sink_trunks(Some("root")), SinkTrunks::Root);
+        assert_eq!(parse_sink_trunks(Some("ROOT")), SinkTrunks::Root);
+        assert_eq!(parse_sink_trunks(Some("1")), SinkTrunks::All);
+        assert_eq!(parse_sink_trunks(None), SinkTrunks::All);
+
+        let mid = combat_midgame_state(77);
+        let dummy_trunk: Trunk = Arc::from(vec![f16::from_f32(1.0); 8]);
+        for (mode, is_root, expect_kept) in [
+            (SinkTrunks::Off, Some(true), false),
+            (SinkTrunks::Off, Some(false), false),
+            (SinkTrunks::Root, Some(true), true),
+            (SinkTrunks::Root, Some(false), false),
+            (SinkTrunks::Root, None, true),
+            (SinkTrunks::All, Some(false), true),
+            (SinkTrunks::All, Some(true), true),
+        ] {
+            let mut l = Lattice::new(StepState::begin(&mid, 5)).unwrap();
+            if l.terminal.is_some() {
+                l = Lattice::new(StepState::begin(&board, 5)).unwrap();
+            }
+            l.set_sink_trunks_override(Some(mode));
+            if let Some(root_flag) = is_root {
+                l.set_root_lattice(root_flag);
+            }
+            // Drive one descent to its first Need::Value(sink), then feed a trunk.
+            let mut cur = Cursor::at(0, 0.0);
+            let mut valued_sink = None;
+            for _ in 0..4000 {
+                match l.advance(&mut cur, 1.5).unwrap() {
+                    Need::Expand(n) => {
+                        let (slots, node) = l.request(n);
+                        let req = ExpandReq {
+                            root: &l.start,
+                            node,
+                            slots: &slots,
+                            trunk: l.trunk.clone(),
+                        };
+                        let out = HashLatticeEval.expand(&[req]).unwrap();
+                        l.feed_expand(n, &out[0]);
+                    }
+                    Need::Value(n) => {
+                        l.feed_value(
+                            n,
+                            &ValueOut {
+                                v: 0.5,
+                                trunk: Some(Arc::clone(&dummy_trunk)),
+                            },
+                        );
+                        valued_sink = Some(n);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            let sk = valued_sink.expect("expected non-terminal valued sink");
+            assert_eq!(
+                l.sink_trunk(sk).is_some(),
+                expect_kept,
+                "mode={mode:?} is_root={is_root:?} trunk caching mismatch"
+            );
+        }
     }
 }

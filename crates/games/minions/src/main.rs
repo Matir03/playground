@@ -3763,6 +3763,7 @@ async fn main() -> anyhow::Result<()> {
                     cap_spawns: rooted_cap_spawns,
                     spawn_debias: rooted_spawn_debias,
                     cap_rotate: explore.rooted_cap_rotate,
+                    ..RootedParams::default()
                 },
                 rooted_secs,
                 rooted_search_max_secs: phase5.rooted_search_max_secs,
