@@ -413,7 +413,7 @@ fn placements(
     b: &mut Budget,
 ) -> Option<TurnSpec> {
     let atk = attackers_exile(base, spec, decided, 0, 0, b.allow_exile);
-    let targets = kill_targets(base, spec, &atk)?;
+    let mut targets = kill_targets(base, spec, &atk)?;
     let mut can_exile: u128 = 0;
     if b.allow_exile {
         for (ai, &(f, u, _)) in atk.iter().enumerate() {
@@ -434,22 +434,42 @@ fn placements(
     }; NUM_CELLS];
     let n_atk = atk.len().min(NUM_CELLS);
     let mut atk_range = [0u8; NUM_CELLS];
-    let has_overlap_multi = has_overlapping_multi_on_targets(base, &atk, &targets);
-    if has_overlap_multi {
-        // `place_dfs` models single-target attackers only: never claim `Plan::Impossible`
-        // when an overlapping multi-attacker is present (M1/M3), and normalize multi-attackers
-        // to `(attacks = rem_cap, d = 1)` for the `hall_violated` check.
-        b.incomplete = true;
-        let mut is_multi_idx = [false; NUM_CELLS];
-        for (i, &(c, u, _)) in atk.iter().take(n_atk).enumerate() {
-            let attacks = if let Some(cap) = is_multi_unit_at(base, c, u) {
-                is_multi_idx[i] = true;
-                cap
-            } else {
-                1
-            };
+    let mut rem_cap = [1u8; NUM_CELLS];
+    let mut overlap_multi: u128 = 0;
+    let mut is_multi_idx = [false; NUM_CELLS];
+    for (i, &(c, u, ends)) in atk.iter().take(n_atk).enumerate() {
+        atk_range[i] = base.stats(u).range;
+        if let Some(cap) = is_multi_unit_at(base, c, u) {
+            rem_cap[i] = cap;
+            is_multi_idx[i] = true;
+            if targets.len() >= 2 && ends != 0 && i < 128 {
+                let mut once_h: Bb = 0;
+                for t in &targets {
+                    if !t.reach.iter().any(|&(ai, _)| ai == i) {
+                        continue;
+                    }
+                    let h_bb = ends & attack_ring(t.cell, atk_range[i]);
+                    if once_h & h_bb != 0 {
+                        overlap_multi |= 1u128 << i;
+                        break;
+                    }
+                    once_h |= h_bb;
+                }
+            }
+        }
+    }
+    if overlap_multi != 0 {
+        // Order non-overlapping attackers BEFORE overlapping multi-attackers in each `t.reach`:
+        // when <= 1 overlapping multi-attacker hits `t`, `rest_dmg == 0` so its spend is
+        // deterministic (`spend == owed`) with zero extra branching; when >= 2 hit `t`,
+        // `spend` branches cleanly over `min_spend..=max_spend`.
+        for t in &mut targets {
+            t.reach
+                .sort_by_key(|&(ai, _)| ai < 128 && overlap_multi & (1u128 << ai) != 0);
+        }
+        for (i, &(c, _, _)) in atk.iter().take(n_atk).enumerate() {
+            let attacks = if is_multi_idx[i] { rem_cap[i] } else { 1 };
             attackers_buf[i] = Attacker { cell: c, attacks };
-            atk_range[i] = base.stats(u).range;
         }
         let mut hall_targets = targets.clone();
         for tgt in &mut hall_targets {
@@ -463,12 +483,11 @@ fn placements(
             return None;
         }
     } else {
-        for (i, &(c, u, _)) in atk.iter().take(n_atk).enumerate() {
+        for (i, &(c, _, _)) in atk.iter().take(n_atk).enumerate() {
             attackers_buf[i] = Attacker {
                 cell: c,
                 attacks: 1,
             };
-            atk_range[i] = base.stats(u).range;
         }
         if hall_violated(&targets, &attackers_buf[..n_atk]) {
             return None;
@@ -557,6 +576,7 @@ fn placements(
             None => false,
         }
     };
+    let mut locked_h = [NO_CELL; NUM_CELLS];
     let r = place_dfs(
         &targets,
         order,
@@ -566,11 +586,14 @@ fn placements(
         &atk,
         &atk_range[..n_atk],
         can_exile,
+        overlap_multi,
         &rings,
         0,
         0,
         committed_stay,
         0,
+        &mut rem_cap,
+        &mut locked_h,
         &mut chosen,
         b,
         &mut try_plan,
@@ -632,15 +655,18 @@ fn place_dfs(
     order: &[usize],
     ti: usize,
     owed: u32,
-    min_ai: usize,
+    start_r: usize,
     atk: &[(u8, Unit, Bb)],
     atk_range: &[u8],
     can_exile: u128,
+    overlap_multi: u128,
     rings: &[[Bb; 4]; 32],
     used: u128,
     perm_hexes: Bb,
     stay_hexes: Bb,
     ex_used_hexes: Bb,
+    rem_cap: &mut [u8; NUM_CELLS],
+    locked_h: &mut [u8; NUM_CELLS],
     chosen: &mut Vec<(usize, u8)>,
     b: &mut Budget,
     found: &mut dyn FnMut(&[(usize, u8)], &mut Budget) -> bool,
@@ -668,8 +694,12 @@ fn place_dfs(
     let t = &targets[t_idx];
     let owed = if owed == 0 { t.need } else { owed };
     let mut unknown = false;
-    for &(ai, dmg) in &t.reach {
-        if ai < min_ai || ai >= 128 || used & (1u128 << ai) != 0 {
+    for (r_idx, &(ai, dmg)) in t.reach.iter().enumerate().skip(start_r) {
+        if ai >= NUM_CELLS || ai >= 128 || used & (1u128 << ai) != 0 {
+            continue;
+        }
+        let is_ov = overlap_multi & (1u128 << ai) != 0;
+        if is_ov && rem_cap[ai] == 0 {
             continue;
         }
         let f_ex = can_exile & (1u128 << ai) != 0;
@@ -679,57 +709,168 @@ fn place_dfs(
         } else {
             attack_ring(t.cell, atk_range[ai])
         };
-        let all_in_ring = atk[ai].2 & ring;
-        let (first_bb, second_bb) = if f_ex {
-            let valid = all_in_ring & !stay_hexes;
-            let free = valid & !(perm_hexes | ex_used_hexes);
-            let relay = valid & (perm_hexes | ex_used_hexes);
-            (free, relay)
+        let (first_bb, second_bb, newly_locked) = if is_ov && locked_h[ai] != NO_CELL {
+            let lh = locked_h[ai];
+            if !has(ring, lh) {
+                continue;
+            }
+            (bit(lh), 0, false)
         } else {
-            let orig = atk[ai].0;
-            let orig_blk = if has(ex_used_hexes, orig) { bit(orig) } else { 0 };
-            (all_in_ring & !perm_hexes & !orig_blk, 0)
-        };
-        let (nti, nowed, nmin) = if dmg >= owed {
-            (ti + 1, 0, 0)
-        } else {
-            (ti, owed - dmg, ai + 1)
-        };
-        for mask in [first_bb, second_bb] {
-            for h in cells(mask) {
-                let (np, ns, ne) = if f_ex {
-                    (perm_hexes, stay_hexes, ex_used_hexes | bit(h))
+            let all_in_ring = atk[ai].2 & ring;
+            let (fb, sb) = if f_ex {
+                let valid = all_in_ring & !stay_hexes;
+                let free = valid & !(perm_hexes | ex_used_hexes);
+                let relay = valid & (perm_hexes | ex_used_hexes);
+                (free, relay)
+            } else {
+                let orig = atk[ai].0;
+                let orig_blk = if has(ex_used_hexes, orig) {
+                    bit(orig)
                 } else {
-                    let add_stay = if h == atk[ai].0 { bit(h) } else { 0 };
-                    (perm_hexes | bit(h), stay_hexes | add_stay, ex_used_hexes)
+                    0
                 };
-                chosen.push((ai, h));
-                let r = place_dfs(
-                    targets,
-                    order,
-                    nti,
-                    nowed,
-                    nmin,
-                    atk,
-                    atk_range,
-                    can_exile,
-                    rings,
-                    used | (1u128 << ai),
-                    np,
-                    ns,
-                    ne,
-                    chosen,
-                    b,
-                    found,
-                );
-                chosen.pop();
-                match r {
-                    Some(true) => return Some(true),
-                    None => unknown = true,
-                    Some(false) => {}
+                (all_in_ring & !perm_hexes & !orig_blk, 0)
+            };
+            (fb, sb, true)
+        };
+        if (first_bb | second_bb) == 0 {
+            continue;
+        }
+        if !is_ov {
+            let (nti, nowed, nstart) = if dmg >= owed {
+                (ti + 1, 0, 0)
+            } else {
+                (ti, owed - dmg, r_idx + 1)
+            };
+            for mask in [first_bb, second_bb] {
+                for h in cells(mask) {
+                    let (np, ns, ne) = if f_ex {
+                        (perm_hexes, stay_hexes, ex_used_hexes | bit(h))
+                    } else {
+                        let add_stay = if h == atk[ai].0 { bit(h) } else { 0 };
+                        (perm_hexes | bit(h), stay_hexes | add_stay, ex_used_hexes)
+                    };
+                    chosen.push((ai, h));
+                    let r = place_dfs(
+                        targets,
+                        order,
+                        nti,
+                        nowed,
+                        nstart,
+                        atk,
+                        atk_range,
+                        can_exile,
+                        overlap_multi,
+                        rings,
+                        used | (1u128 << ai),
+                        np,
+                        ns,
+                        ne,
+                        rem_cap,
+                        locked_h,
+                        chosen,
+                        b,
+                        found,
+                    );
+                    chosen.pop();
+                    match r {
+                        Some(true) => return Some(true),
+                        None => unknown = true,
+                        Some(false) => {}
+                    }
+                    if b.nodes == 0 || b.verifies == 0 {
+                        return None;
+                    }
                 }
-                if b.nodes == 0 || b.verifies == 0 {
-                    return None;
+            }
+        } else {
+            let cap = rem_cap[ai];
+            let max_spend = cap.min(owed.min(255) as u8);
+            let mut rest_dmg = 0u32;
+            for &(aj, adj) in &t.reach[r_idx + 1..] {
+                if aj >= NUM_CELLS || aj >= 128 || used & (1u128 << aj) != 0 {
+                    continue;
+                }
+                if overlap_multi & (1u128 << aj) != 0 {
+                    rest_dmg += u32::from(rem_cap[aj]);
+                } else {
+                    rest_dmg += adj;
+                }
+            }
+            let min_spend = owed.saturating_sub(rest_dmg).max(1);
+            if min_spend > u32::from(max_spend) {
+                continue;
+            }
+            let min_spend = min_spend as u8;
+            for mask in [first_bb, second_bb] {
+                for h in cells(mask) {
+                    let (np, ns, ne) = if !newly_locked {
+                        (perm_hexes, stay_hexes, ex_used_hexes)
+                    } else if f_ex {
+                        (perm_hexes, stay_hexes, ex_used_hexes | bit(h))
+                    } else {
+                        let add_stay = if h == atk[ai].0 { bit(h) } else { 0 };
+                        (perm_hexes | bit(h), stay_hexes | add_stay, ex_used_hexes)
+                    };
+                    if newly_locked {
+                        locked_h[ai] = h;
+                        chosen.push((ai, h));
+                    }
+                    let mut early: Option<Option<bool>> = None;
+                    for spend in (min_spend..=max_spend).rev() {
+                        let (nti, nowed, nstart) = if u32::from(spend) >= owed {
+                            (ti + 1, 0, 0)
+                        } else {
+                            (ti, owed - u32::from(spend), r_idx + 1)
+                        };
+                        rem_cap[ai] = cap - spend;
+                        let next_used = if rem_cap[ai] == 0 {
+                            used | (1u128 << ai)
+                        } else {
+                            used
+                        };
+                        let r = place_dfs(
+                            targets,
+                            order,
+                            nti,
+                            nowed,
+                            nstart,
+                            atk,
+                            atk_range,
+                            can_exile,
+                            overlap_multi,
+                            rings,
+                            next_used,
+                            np,
+                            ns,
+                            ne,
+                            rem_cap,
+                            locked_h,
+                            chosen,
+                            b,
+                            found,
+                        );
+                        rem_cap[ai] = cap;
+                        match r {
+                            Some(true) => {
+                                early = Some(Some(true));
+                                break;
+                            }
+                            None => unknown = true,
+                            Some(false) => {}
+                        }
+                        if b.nodes == 0 || b.verifies == 0 {
+                            early = Some(None);
+                            break;
+                        }
+                    }
+                    if newly_locked {
+                        chosen.pop();
+                        locked_h[ai] = NO_CELL;
+                    }
+                    if let Some(res) = early {
+                        return res;
+                    }
                 }
             }
         }

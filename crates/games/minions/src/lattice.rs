@@ -2093,6 +2093,10 @@ pub struct Lattice {
     pub terminal: Option<f32>,
     /// A node about to be killed as undecided (see `prep_begin`): its kill records no nogood.
     no_nogood: Option<u32>,
+    /// Per-lattice cache of exact-search `Exact::Unknown` (budget/timeout) query keys so a
+    /// pathological board does not re-burn full DFS budgets on the exact same unknown query
+    /// (never added to `nogoods`, and bypassed if `pool` later acquires a matching witness).
+    unknown_keys: HashSet<Key, FxBuild>,
     /// Diagnostics: force `follow_kid` to bypass Tier 0/1 witness reuse and exercise
     /// Tier 2 deterministic resolution (`legal::check_exile` / `exact_realize_exile`).
     pub follow_sat_only: bool,
@@ -5199,6 +5203,7 @@ impl Lattice {
             ng_index: HashMap::default(),
             terminal: None,
             no_nogood: None,
+            unknown_keys: HashSet::default(),
             follow_sat_only: false,
             stats: LatticeStats::default(),
             energy_gen: 0,
@@ -5512,7 +5517,9 @@ impl Lattice {
     }
 
     fn classify(&self, s: &StepState) -> Kind {
-        if s.is_terminal() || s.flipped != self.start.flipped {
+        if s.invalid {
+            Kind::Dead
+        } else if s.is_terminal() || s.flipped != self.start.flipped {
             Kind::Sink
         } else {
             Kind::Inner
@@ -5523,6 +5530,13 @@ impl Lattice {
     /// after which the opponent can kill our necromancer.
     fn sink_value(&self, node: &mut LNode) {
         let s = &node.state();
+        debug_assert!(
+            !s.invalid && (!s.is_terminal() || s.base.winner != 0 || s.base.at_turn_cap()),
+            "sink_value on invalid or fake-draw terminal state (winner={}, turn={}, cap={})",
+            s.base.winner,
+            s.base.turn,
+            s.base.turn_cap
+        );
         if s.is_terminal() {
             node.value = Some(for_root(&self.start, s, s.terminal_value()));
             node.terminal = true;
@@ -5886,8 +5900,15 @@ impl Lattice {
         self.nodes[p as usize].kids[k].node = id;
         if self.nodes[id as usize].kind == Kind::Dead {
             // Reached another way and refuted already: this kid is dead too.
+            let is_invalid = self.nodes[id as usize]
+                .st
+                .as_ref()
+                .is_some_and(|s| s.invalid);
             let mut stack = Vec::new();
             self.drop_kid(p, k, &mut stack);
+            if is_invalid && !stack.is_empty() {
+                self.no_nogood = Some(p);
+            }
             KSITE.with(|c| c.set(1));
             self.kill_all(stack)?;
         } else {
@@ -6883,6 +6904,11 @@ impl Lattice {
                 WIT_RESOLVE[4].fetch_add(1, Relaxed);
             }
             if !node.state().resolve_pending_is_noop() {
+                if fm && self.unknown_keys.contains(&xk) {
+                    UNDECIDED_ENDS.fetch_add(1, Relaxed);
+                    self.no_nogood = Some(n);
+                    return Ok(Err(false));
+                }
                 let w0 = *node.state().witness();
                 let ok = node.state_mut().resolve_pending();
                 if *node.state().witness() != w0 {
@@ -6895,6 +6921,9 @@ impl Lattice {
                     // and SAT capped or returning an over-long ring): the node still ends here -- it has no witness to offer
                     // options from -- but as "undecided": no nogood is recorded, so no other node dies on its account.
                     if take_undecided() {
+                        if fm && self.unknown_keys.len() < 4096 {
+                            self.unknown_keys.insert(xk);
+                        }
                         UNDECIDED_ENDS.fetch_add(1, Relaxed);
                         self.no_nogood = Some(n);
                     }
@@ -7352,8 +7381,15 @@ impl Lattice {
             .push(&mut self.arena, (p, k));
         self.nodes[p as usize].kids[k as usize].node = id;
         if self.nodes[id as usize].kind == Kind::Dead {
+            let is_invalid = self.nodes[id as usize]
+                .st
+                .as_ref()
+                .is_some_and(|s| s.invalid);
             let mut stack = Vec::new();
             self.drop_kid(p, k as usize, &mut stack);
+            if is_invalid && !stack.is_empty() {
+                self.no_nogood = Some(p);
+            }
             KSITE.with(|c| c.set(1));
             self.kill_all(stack)?;
         }
@@ -10888,6 +10924,11 @@ impl Lattice {
                 WIT_RESOLVE[4].fetch_add(1, Relaxed);
             }
             if !node.state().resolve_pending_is_noop() {
+                if self.unknown_keys.contains(&xk) {
+                    UNDECIDED_ENDS.fetch_add(1, Relaxed);
+                    self.no_nogood = Some(x);
+                    return Ok(QuickStep::Dead);
+                }
                 let w0 = *node.state().witness();
                 let ok = node.state_mut().resolve_pending();
                 if *node.state().witness() != w0 {
@@ -10897,6 +10938,9 @@ impl Lattice {
                 WIT_RESOLVE[2].fetch_add(t_res.ns(), Relaxed);
                 if !ok {
                     if take_undecided() {
+                        if self.unknown_keys.len() < 4096 {
+                            self.unknown_keys.insert(xk);
+                        }
                         UNDECIDED_ENDS.fetch_add(1, Relaxed);
                         self.no_nogood = Some(x);
                     }
@@ -10974,7 +11018,7 @@ impl Lattice {
                         && (wk == MOVE_EXILE || move_dest_opt(cell as usize, wk).is_some())
                     {
                         found = Some(if wm == choice { None } else { Some(wit) });
-                    } else if choice == MOVE_EXILE && !is_necro {
+                    } else if self.allow_exile && choice == MOVE_EXILE && !is_necro {
                         found = Some(None);
                     }
                 }
@@ -14099,6 +14143,9 @@ impl Lattice {
             next
         };
         let terminal = Minions::outcome(&base).is_terminal();
+        if terminal && base.winner == 0 && !base.at_turn_cap() {
+            return None;
+        }
         if !terminal && flipped == self.start.flipped {
             return None;
         }
@@ -16202,9 +16249,22 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
         }
         (key, st)
     };
-    let sink = st.is_terminal() || st.flipped != j.start_flipped;
+    let kind = if st.invalid {
+        Kind::Dead
+    } else if st.is_terminal() || st.flipped != j.start_flipped {
+        Kind::Sink
+    } else {
+        Kind::Inner
+    };
     let (mut value, mut terminal) = (None, false);
-    if sink {
+    if kind == Kind::Sink {
+        debug_assert!(
+            !st.is_terminal() || st.base.winner != 0 || st.base.at_turn_cap(),
+            "child_compute fake-draw terminal state (winner={}, turn={}, cap={})",
+            st.base.winner,
+            st.base.turn,
+            st.base.turn_cap
+        );
         let flip = |s: &StepState, v: f32| {
             if s.flipped != j.start_flipped {
                 1.0 - v
@@ -16223,7 +16283,7 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
     Ok(ChildNode {
         key,
         st,
-        kind: if sink { Kind::Sink } else { Kind::Inner },
+        kind,
         value,
         terminal,
     })
@@ -24703,5 +24763,200 @@ mod arb_tests {
             ("random_kw", build_combat_boards(2, 80)),
         ];
         run_suite("dense_4v4_skirmish", &skirmish, 16);
+    }
+}
+
+#[cfg(test)]
+mod t1_p0_multi_lattice_tests {
+    use anyhow::Result;
+
+    use super::{
+        Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, QuickStep, Stage, StepState,
+        ValueOut,
+    };
+    use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
+    use crate::lview::NET_SLOTS;
+    use crate::map::{idx, N};
+    use crate::steps::{finish_moves_fail_count, turn_actions};
+    use crate::turn::{MOVE_EXILE, TARGET_KILL, TARGET_STAY};
+    use crate::units::{Unit, UnitDef, UnitTable, NUM_UNITS};
+    use playground_core::Game;
+
+    struct ArbHashEval;
+
+    impl LatticeEval for ArbHashEval {
+        fn lv_slots(&self) -> usize {
+            NET_SLOTS
+        }
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let ex = reqs
+                .iter()
+                .map(|r| {
+                    let logits: Vec<f32> = (0..r.slots.len())
+                        .map(|i| {
+                            let h = ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                ^ ((u64::from(r.slots[i].0) << 8) | u64::from(r.slots[i].1)))
+                                % 17;
+                            (h as f32 - 8.0) * 0.15
+                        })
+                        .collect();
+                    ExpandOut {
+                        value: 0.5,
+                        logits,
+                        values: vec![0.5; r.slots.len()],
+                        energy: f32::NAN,
+                        trunk: None,
+                    }
+                })
+                .collect();
+            let va = states
+                .iter()
+                .map(|_| ValueOut {
+                    v: 0.5,
+                    trunk: None,
+                })
+                .collect();
+            Ok((ex, va))
+        }
+    }
+
+    fn blank_with_roster(roster: &'static UnitTable) -> MinionsState {
+        let avail = roster.all_buyable_mask();
+        let mut s = MinionsState::with_bid(0).with_roster(roster, [avail, avail]);
+        s.turn = 2;
+        s.spawn_locked = false;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.money = [10, 10];
+        s.reinforcements = [[0; NUM_UNITS - 1]; 2];
+        s
+    }
+
+    fn put(s: &mut MinionsState, cell: u8, side: u8, u: Unit) {
+        s.cells[cell as usize] = encode_cell(side, u);
+        s.pstate[cell as usize] = 0;
+    }
+
+    /// Full Lattice regression for Root Cause #1 (`combat_split` + `allow_exile` + `range >= 2`),
+    /// `quick_step_single` `allow_exile=false` guard, and multi-Horror/Cerberus descents.
+    #[test]
+    fn combat_split_exile_range2_and_multi_horror_lattice_zero_fake_draws() {
+        let lich = UnitDef::new(5, 2, 2, 2, 1, 2, false, false, false, false);
+        let lumb = UnitDef::new(4, 1, 2, 2, 1, 1, true, false, false, false);
+        let brute = UnitDef::new(4, 1, 2, 2, 1, 1, false, false, false, false);
+        let horror = UnitDef::new(5, 2, 5, 4, 1, 1, false, false, false, false).with_keywords(true, false);
+        let cerb = UnitDef::new(4, 2, 3, 3, 2, 1, false, false, true, false).with_keywords(true, false);
+        let roster = UnitTable::from_slice(&[lich, lumb, brute, horror, cerb]);
+
+        // 1. Minimal Root Cause #1 board: Z(b) L(c, r=2) Z(d, lumb) ~(e) b(f).
+        let mut s1 = blank_with_roster(roster);
+        let n0 = idx(0, 0);
+        let n1 = idx(N as u8 - 1, N as u8 - 1);
+        let row = 4u8;
+        put(&mut s1, n0, 0, Unit::NECROMANCER);
+        put(&mut s1, n1, 1, Unit::NECROMANCER);
+        put(&mut s1, idx(1, row), 0, Unit::ZOMBIE);
+        put(&mut s1, idx(2, row), 0, Unit::slot(0)); // Lich r=2
+        put(&mut s1, idx(3, row), 0, Unit::slot(1)); // Lumbering Z r=1
+        put(&mut s1, idx(5, row), 1, Unit::slot(2)); // Enemy brute
+
+        // 2. Multi-Horror + Cerberus board (Root Cause #2 / Track B multi-attacker stress).
+        let mut s2 = blank_with_roster(roster);
+        put(&mut s2, n0, 0, Unit::NECROMANCER);
+        put(&mut s2, n1, 1, Unit::NECROMANCER);
+        put(&mut s2, idx(2, 3), 0, Unit::slot(3)); // Horror
+        put(&mut s2, idx(3, 2), 0, Unit::slot(3)); // Horror
+        put(&mut s2, idx(4, 3), 0, Unit::slot(4)); // Cerberus
+        put(&mut s2, idx(3, 3), 1, Unit::slot(3)); // Enemy Horror (def=4)
+        put(&mut s2, idx(3, 4), 1, Unit::slot(4)); // Enemy Cerberus (def=3)
+        put(&mut s2, idx(4, 4), 1, Unit::slot(2)); // Enemy brute (def=2)
+
+        let eval = ArbHashEval;
+        let fails_before = finish_moves_fail_count();
+
+        for (tag, board) in [("rc1_range2_exile", &s1), ("rc2_multi_horror", &s2)] {
+            for &combat_split in &[true, false] {
+                for &quick in &[true, false] {
+                    let mut lat = Lattice::new(StepState::begin(board, 7)).unwrap();
+                    lat.combat_split = combat_split;
+                    lat.allow_exile = true;
+                    lat.quick = quick;
+                    lat.async_child = false;
+                    if lat.terminal.is_some() {
+                        continue;
+                    }
+                    let mut sinks_seen = 0usize;
+                    for _ in 0..48 {
+                        let (at, _, _) = lat.descend(&eval, Cursor::at(0, 0.0), 1.5).unwrap();
+                        if lat.nodes[at as usize].kind == Kind::Sink {
+                            sinks_seen += 1;
+                            let st = lat.nodes[at as usize].state();
+                            assert!(!st.is_invalid(), "{tag}: sink marked invalid");
+                            assert!(
+                                !st.is_terminal() || st.base.winner != 0 || st.base.at_turn_cap(),
+                                "{tag}: fake 0.5 terminal draw sink!"
+                            );
+                            let acts = turn_actions(board, st.done())
+                                .expect("every sink declaration must realize via turn_actions");
+                            let mut cur_s = board.clone();
+                            for mv in &acts {
+                                assert!(Minions::is_legal(&cur_s, mv));
+                                cur_s = Minions::apply(&cur_s, mv);
+                            }
+                        }
+                    }
+                    assert!(
+                        sinks_seen > 0,
+                        "{tag} (cs={combat_split}, q={quick}) reached 0 sinks"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            finish_moves_fail_count(),
+            fails_before,
+            "finish_moves_fail_count must remain 0"
+        );
+
+        // 3. Verify `quick_step_single` refuses `MOVE_EXILE` when `allow_exile = false`.
+        let mut lat_no_ex = Lattice::new(StepState::begin(&s1, 9)).unwrap();
+        lat_no_ex.combat_split = true;
+        lat_no_ex.allow_exile = false;
+        lat_no_ex.quick = true;
+        lat_no_ex.async_child = false;
+        let mut cur = 0u32;
+        // Advance through Stage::Fates via quick_step_single.
+        while lat_no_ex.nodes[cur as usize].stage == Stage::Fates {
+            let cell = lat_no_ex.nodes[cur as usize].state().undecided()[0];
+            let var = lat_no_ex.var_of[cell as usize];
+            let ch = if cell == idx(5, row) {
+                TARGET_KILL
+            } else {
+                TARGET_STAY
+            };
+            match lat_no_ex.quick_step_single(cur, var, ch, 0.0).unwrap() {
+                QuickStep::Kid(ki) => {
+                    let kid = lat_no_ex.nodes[cur as usize].kids[ki];
+                    cur = lat_no_ex.make_child(cur, ki, kid).unwrap();
+                }
+                QuickStep::Missing => panic!("unexpected Missing in Fates"),
+                QuickStep::Dead => panic!("unexpected Dead in Fates"),
+            }
+        }
+        assert_eq!(lat_no_ex.nodes[cur as usize].stage, Stage::Moves);
+        let lich_var = lat_no_ex.var_of[idx(2, row) as usize];
+        let res = lat_no_ex
+            .quick_step_single(cur, lich_var, MOVE_EXILE, 0.0)
+            .unwrap();
+        assert!(
+            matches!(res, QuickStep::Missing),
+            "quick_step_single must reject MOVE_EXILE when allow_exile=false"
+        );
     }
 }
