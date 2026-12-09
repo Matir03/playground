@@ -19,7 +19,7 @@ export MINIONS_N=10 PW_C=${PW_C:-12} PW_ALPHA=${PW_ALPHA:-0.5} C1=${C1:-0.75}
 export GEN_SECS=${GEN_SECS:-0} N1=${N1:-800} LR=${LR:-1.5e-4} EPOCHS=${EPOCHS:-0.5} WINDOW=${WINDOW:-12} MIN_WINDOW=${MIN_WINDOW:-2} KEEP_DATA=${KEEP_DATA:-16} SP_CHAMP=${SP_CHAMP:-0} RESET_MIN=${RESET_MIN:-0}
 export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.50}
 export FIXED_HOLDOUT_DIR=${FIXED_HOLDOUT_DIR:-$D/fixed_holdout}
-if [ -n "${DATA_MIN_GEN:-}" ]; then export DATA_MIN_GEN; fi
+export DATA_MIN_GEN=${DATA_MIN_GEN:-620}
 if [ -n "${EVAL_BOOK:-}" ]; then export EVAL_BOOK; fi
 # Randomized maps (Step 1) & Water on the Map (Step 2): default 0 (standard map).
 # Step 2 transfer recommendation (audits #877 / #880 / #881):
