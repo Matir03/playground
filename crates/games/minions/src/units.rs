@@ -696,6 +696,242 @@ pub const ADOPTED_CATALOG: [CatalogEntry; 22] = [
     CatalogEntry { name: "cerberus", ch: 'E', def: CAT_CERBERUS },
 ];
 
+// ── Curated Techline (19 units) + 3 Base Extras + Verified Variant Bank (107 UnitDefs) ──
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TechlineEntry {
+    pub tier: u8,
+    pub base: UnitDef,
+    pub variants: [UnitDef; 4],
+}
+
+/// Ordered 19-unit `minions-python` techline (`tier 0..=18`), each with 4 verified balanced
+/// variant substitutions (all 95 techline `UnitDef`s satisfy `is_valid_slot()` and `cost <= 7`).
+pub const TECHLINE_UNITS: [TechlineEntry; 19] = [
+    TechlineEntry {
+        tier: 0,
+        base: CAT_SKELETON,
+        variants: [
+            UnitDef::new(4, 2, 5, 3, 1, 1, false, false, true, false),
+            UnitDef::new(4, 1, 6, 2, 1, 1, false, true, true, false),
+            UnitDef::new(3, 1, 4, 2, 1, 1, false, true, true, false),
+            UnitDef::new(5, 3, 5, 3, 1, 1, false, true, true, false),
+        ],
+    },
+    TechlineEntry {
+        tier: 1,
+        base: CAT_SERPENT,
+        variants: [
+            UnitDef::new(4, 2, 3, 1, 2, 1, false, false, false, false),
+            UnitDef::new(3, 1, 2, 1, 2, 1, false, false, false, true),
+            UnitDef::new(5, 3, 4, 1, 2, 1, false, false, false, true),
+            UnitDef::new(4, 1, 3, 2, 2, 1, false, false, false, true),
+        ],
+    },
+    TechlineEntry {
+        tier: 2,
+        base: CAT_WARG,
+        variants: [
+            UnitDef::new(4, 2, 1, 2, 3, 1, false, false, false, false),
+            UnitDef::new(4, 1, 2, 1, 3, 1, false, false, false, false),
+            UnitDef::new(3, 0, 1, 2, 3, 1, false, false, false, false),
+            UnitDef::new(4, 2, 1, 1, 3, 1, false, false, false, true),
+        ],
+    },
+    TechlineEntry {
+        tier: 3,
+        base: CLASSIC_GHOST,
+        variants: [
+            UnitDef::new(3, 0, 1, 4, 1, 1, false, true, false, false),
+            UnitDef::new(4, 2, 2, 4, 1, 1, false, true, true, false),
+            UnitDef::new(4, 1, 1, 5, 1, 1, false, true, true, false),
+            UnitDef::new(3, 1, 1, 3, 1, 1, false, true, true, false),
+        ],
+    },
+    TechlineEntry {
+        tier: 4,
+        base: CAT_WIGHT,
+        variants: [
+            UnitDef::new(4, 2, 6, 4, 1, 1, false, false, true, false),
+            UnitDef::new(5, 2, 6, 3, 2, 2, true, false, false, false).with_keywords(true, false),
+            UnitDef::new(4, 1, 4, 4, 2, 2, true, false, false, false).with_keywords(true, false),
+            UnitDef::new(4, 2, 5, 3, 2, 2, true, false, false, false),
+        ],
+    },
+    TechlineEntry {
+        tier: 5,
+        base: CAT_HAUNT,
+        variants: [
+            UnitDef::new(4, 1, 3, 1, 1, 2, false, false, false, false),
+            UnitDef::new(5, 2, 2, 2, 2, 3, true, false, false, false).with_keywords(false, true),
+            UnitDef::new(4, 0, 2, 1, 2, 3, true, false, false, false).with_keywords(false, true),
+            UnitDef::new(6, 2, 3, 2, 2, 3, true, false, false, false).with_keywords(false, true),
+        ],
+    },
+    TechlineEntry {
+        tier: 6,
+        base: CAT_SHRIEKER,
+        variants: [
+            UnitDef::new(6, 3, 3, 1, 3, 1, false, false, false, false),
+            UnitDef::new(5, 1, 4, 1, 3, 1, false, false, false, false),
+            UnitDef::new(5, 1, 3, 2, 3, 1, false, false, false, false),
+            UnitDef::new(4, 0, 3, 1, 3, 1, false, false, false, false),
+        ],
+    },
+    TechlineEntry {
+        tier: 7,
+        base: CAT_SPECTER,
+        variants: [
+            UnitDef::new(5, 3, 1, 6, 2, 1, false, true, false, false),
+            UnitDef::new(5, 2, 2, 5, 2, 1, false, true, false, false),
+            UnitDef::new(5, 3, 1, 5, 2, 1, false, true, true, false),
+            UnitDef::new(4, 1, 1, 6, 2, 1, false, true, false, false),
+        ],
+    },
+    TechlineEntry {
+        tier: 8,
+        base: CAT_RAT,
+        variants: [
+            UnitDef::new(3, 2, 5, 1, 1, 1, false, false, false, true),
+            UnitDef::new(2, 0, 5, 1, 1, 1, false, false, false, true),
+            UnitDef::new(2, 0, 4, 1, 1, 1, false, false, false, true),
+            UnitDef::new(3, 2, 5, 2, 1, 1, false, false, false, false),
+        ],
+    },
+    TechlineEntry {
+        tier: 9,
+        base: CAT_SORCERER,
+        variants: [
+            UnitDef::new_unsummon_k(5, 2, 1, 3, 1, 2, false, true, false, false, false),
+            UnitDef::new_unsummon_k(5, 1, 2, 4, 2, 1, false, false, true, false, true),
+            UnitDef::new_unsummon_k(4, 1, 2, 2, 2, 1, false, false, true, false, true),
+            UnitDef::new_unsummon_k(5, 3, 2, 3, 2, 1, false, false, false, false, true),
+        ],
+    },
+    TechlineEntry {
+        tier: 10,
+        base: CAT_WITCH,
+        variants: [
+            UnitDef::new(4, 1, 1, 2, 2, 2, false, true, false, false),
+            UnitDef::new(3, 0, 1, 1, 2, 2, false, true, false, false),
+            UnitDef::new(4, 0, 2, 2, 2, 2, false, true, false, false),
+            UnitDef::new(3, 0, 1, 2, 2, 2, false, false, false, false),
+        ],
+    },
+    TechlineEntry {
+        tier: 11,
+        base: CAT_VAMPIRE,
+        variants: [
+            UnitDef::new(5, 3, 4, 5, 1, 1, false, true, true, false),
+            UnitDef::new(5, 3, 3, 6, 1, 1, false, true, true, false),
+            UnitDef::new(4, 1, 3, 5, 1, 1, false, true, true, true),
+            UnitDef::new(4, 2, 4, 4, 1, 1, false, true, true, false),
+        ],
+    },
+    TechlineEntry {
+        tier: 12,
+        base: CAT_GARGOYLE,
+        variants: [
+            UnitDef::new(4, 1, 7, 3, 1, 1, false, true, false, true),
+            UnitDef::new(5, 2, 6, 7, 1, 1, false, true, false, false),
+            UnitDef::new(5, 2, 5, 8, 1, 1, false, true, false, false),
+            UnitDef::new(5, 2, 5, 6, 1, 1, false, true, true, false),
+        ],
+    },
+    TechlineEntry {
+        tier: 13,
+        base: CAT_LICH,
+        variants: [
+            UnitDef::new(7, 3, 5, 3, 1, 3, true, false, false, false),
+            UnitDef::new(5, 1, 8, 2, 1, 2, false, false, false, false),
+            UnitDef::new(6, 3, 7, 3, 1, 2, false, false, false, false),
+            UnitDef::new(5, 2, 6, 2, 1, 2, false, false, false, false).with_keywords(true, false),
+        ],
+    },
+    TechlineEntry {
+        tier: 14,
+        base: CAT_VOID,
+        variants: [
+            UnitDef::new_unsummon_k(5, 1, 1, 3, 3, 1, false, false, false, false, true),
+            UnitDef::new_unsummon_k(4, 1, 1, 2, 3, 1, false, false, false, false, false),
+            UnitDef::new_unsummon_k(5, 2, 1, 2, 3, 1, false, true, false, false, false),
+            UnitDef::new_unsummon_k(4, 0, 1, 1, 3, 1, false, false, true, false, true),
+        ],
+    },
+    TechlineEntry {
+        tier: 15,
+        base: CAT_CERBERUS,
+        variants: [
+            UnitDef::new(6, 3, 3, 4, 3, 1, false, false, true, false),
+            UnitDef::new(6, 3, 3, 3, 3, 1, false, false, true, false).with_keywords(true, false),
+            UnitDef::new(5, 2, 2, 4, 3, 1, false, false, true, false).with_keywords(true, false),
+            UnitDef::new(4, 2, 2, 2, 3, 1, false, false, true, false).with_keywords(true, false),
+        ],
+    },
+    TechlineEntry {
+        tier: 16,
+        base: CAT_WRAITH,
+        variants: [
+            UnitDef::new(6, 3, 4, 7, 2, 2, true, true, true, true),
+            UnitDef::new(5, 1, 5, 7, 2, 2, true, true, true, true),
+            UnitDef::new(5, 2, 4, 6, 2, 2, true, true, true, false).with_keywords(true, false),
+            UnitDef::new(6, 2, 5, 8, 2, 2, true, true, true, true),
+        ],
+    },
+    TechlineEntry {
+        tier: 17,
+        base: CAT_HORROR,
+        variants: [
+            UnitDef::new(3, 0, 10, 6, 1, 1, false, false, false, false),
+            UnitDef::new(4, 0, 10, 6, 1, 1, false, false, false, false).with_keywords(true, true),
+            UnitDef::new(3, 0, 8, 6, 1, 1, false, false, false, false).with_keywords(true, true),
+            UnitDef::new(4, 1, 9, 7, 1, 1, false, false, false, false).with_keywords(true, true),
+        ],
+    },
+    TechlineEntry {
+        tier: 18,
+        base: CAT_BANSHEE,
+        variants: [
+            UnitDef::new(5, 3, 7, 2, 2, 1, false, true, true, false),
+            UnitDef::new(6, 3, 9, 3, 2, 1, false, true, true, false),
+            UnitDef::new(6, 3, 8, 3, 2, 1, false, true, true, false),
+            UnitDef::new(5, 2, 8, 2, 2, 1, false, true, true, false),
+        ],
+    },
+];
+
+/// Non-techline base extras (`goblin` t2, `bat` t6, `harpy` t13) with 3 verified variants each
+/// (12 `UnitDef`s total; combined with [`TECHLINE_UNITS`]'s 95 = 107 distinct valid `UnitDef`s).
+pub const BASE_EXTRA_UNITS: [(u8, UnitDef, [UnitDef; 3]); 3] = [
+    (
+        2,
+        CAT_GOBLIN,
+        [
+            UnitDef::new(3, 1, 1, 1, 1, 2, false, false, false, false),
+            UnitDef::new(4, 1, 2, 2, 1, 2, false, false, false, false),
+            UnitDef::new(3, 0, 1, 2, 1, 2, false, false, false, true),
+        ],
+    ),
+    (
+        6,
+        CAT_BAT,
+        [
+            UnitDef::new(5, 2, 1, 4, 3, 1, false, true, false, false),
+            UnitDef::new(4, 1, 2, 1, 3, 1, false, true, false, false),
+            UnitDef::new(4, 2, 1, 2, 3, 1, false, true, false, false),
+        ],
+    ),
+    (
+        13,
+        CAT_HARPY,
+        [
+            UnitDef::new(7, 4, 2, 4, 2, 2, false, true, false, false),
+            UnitDef::new(7, 3, 3, 4, 2, 2, false, true, false, false),
+            UnitDef::new(7, 3, 2, 4, 2, 2, false, true, true, false),
+        ],
+    ),
+];
+
 /// Canonical classic-4 variable slots (`[K, R, W, G, EMPTY...]`).
 pub const CLASSIC_SLOTS: [UnitDef; MAX_ROSTER_SLOTS] = {
     let mut s = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
@@ -1222,6 +1458,62 @@ fn generate_accepted_random_unit_candidate<R: Rng + ?Sized>(
     best_fallback.expect("at least one candidate tried").1
 }
 
+fn generate_accepted_random_unit_candidate_capped<R: Rng + ?Sized>(
+    rng: &mut R,
+    turn_number: u32,
+    max_cost: u8,
+) -> UnitDef {
+    if max_cost == u8::MAX {
+        return generate_accepted_random_unit_candidate(rng, turn_number);
+    }
+    let mut best: Option<UnitDef> = None;
+    for _ in 0..8 {
+        let candidate = generate_accepted_random_unit_candidate(rng, turn_number);
+        if candidate.cost <= max_cost {
+            return candidate;
+        }
+        if best.is_none_or(|b| candidate.cost < b.cost) {
+            best = Some(candidate);
+        }
+    }
+    for _ in 0..16 {
+        let candidate = generate_accepted_random_unit_candidate(rng, 1);
+        if candidate.cost <= max_cost {
+            return candidate;
+        }
+        if best.is_none_or(|b| candidate.cost < b.cost) {
+            best = Some(candidate);
+        }
+    }
+    let mut fallback = best.expect("at least one candidate tried");
+    let capped_cost = max_cost.max(1);
+    if fallback.cost > capped_cost {
+        fallback.cost = capped_cost;
+        if fallback.rebate >= fallback.cost {
+            fallback.rebate = fallback.cost - 1;
+        }
+    }
+    fallback
+}
+
+/// Generate one accepted random unit with `cost <= max_cost` enforced on every novelty
+/// candidate before [`select_least_similar_unit_design`].
+pub fn generate_random_unit_capped<R: Rng + ?Sized>(
+    rng: &mut R,
+    turn_number: u32,
+    existing: &[UnitDef],
+    max_cost: u8,
+) -> UnitDef {
+    if existing.is_empty() {
+        return generate_accepted_random_unit_candidate_capped(rng, turn_number, max_cost);
+    }
+    let mut candidates = [UnitDef::EMPTY; NOVELTY_CANDIDATE_COUNT];
+    for c in candidates.iter_mut() {
+        *c = generate_accepted_random_unit_candidate_capped(rng, turn_number, max_cost);
+    }
+    select_least_similar_unit_design(&candidates, existing)
+}
+
 /// Generate one accepted random unit, applying `NOVELTY_CANDIDATE_COUNT` novelty
 /// filtering against `existing` when `existing` is non-empty.
 pub fn generate_random_unit<R: Rng + ?Sized>(
@@ -1229,17 +1521,10 @@ pub fn generate_random_unit<R: Rng + ?Sized>(
     turn_number: u32,
     existing: &[UnitDef],
 ) -> UnitDef {
-    if existing.is_empty() {
-        return generate_accepted_random_unit_candidate(rng, turn_number);
-    }
-    let mut candidates = [UnitDef::EMPTY; NOVELTY_CANDIDATE_COUNT];
-    for c in candidates.iter_mut() {
-        *c = generate_accepted_random_unit_candidate(rng, turn_number);
-    }
-    select_least_similar_unit_design(&candidates, existing)
+    generate_random_unit_capped(rng, turn_number, existing, u8::MAX)
 }
 
-// ── Roster sampling (#1228 §5) ────────────────────────────────────────────────
+// ── Roster sampling (#1228 §5, #1375 §1) ─────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RosterKind {
@@ -1247,6 +1532,7 @@ pub enum RosterKind {
     Asym4,
     Catalog,
     Random,
+    TechlineVar,
 }
 
 /// Canonical classic-4 roster (`K, R, W, G` in slots `0..4`, symmetric `CLASSIC_AVAIL`).
@@ -1334,7 +1620,75 @@ fn sample_avail<R: Rng + ?Sized>(
     avail
 }
 
-/// Sample a `(RosterRef, [u32; 2])` according to `#1228 §5`.
+/// Assign balanced `(P0, P1)` availability across `assigned` (which MUST be sorted ascending
+/// by strength: `tier` for `TechlineVar`, `unit_power` for `Random`/`Catalog`).
+///
+/// Modes:
+/// - `35%` symmetric (all `k` units to both sides);
+/// - `40%` disjoint stratified split (top-down pairing `(i-2, i-1)` with fair coin, odd weakest
+///   leftover `assigned[0]` to random side);
+/// - `25%` copycat-style mixed (`1..=3` shared units + top-down pairwise split on remaining).
+///
+/// Guarantees `0` wasted `neither` slots, `|n_0 - n_1| <= 1`, `>= 2` buyable/side (for `k >= 2`),
+/// and top-2 units are never same-side exclusive.
+pub fn sample_avail_stratified<R: Rng + ?Sized>(rng: &mut R, assigned: &[Unit]) -> [u32; 2] {
+    let mut avail = [1u32 << Unit::ZOMBIE.0; 2];
+    let k = assigned.len();
+    if k == 0 {
+        return avail;
+    }
+    let mode: f64 = rng.gen();
+    if mode < 0.35 || k <= 1 {
+        for &u in assigned {
+            let bit = 1u32 << u.0;
+            avail[0] |= bit;
+            avail[1] |= bit;
+        }
+        return avail;
+    }
+    let split_top_down = |rng: &mut R, slice: &[Unit], avail: &mut [u32; 2]| {
+        let mut i = slice.len();
+        while i >= 2 {
+            i -= 2;
+            let b0 = 1u32 << slice[i].0;
+            let b1 = 1u32 << slice[i + 1].0;
+            if rng.gen_bool(0.5) {
+                avail[0] |= b0;
+                avail[1] |= b1;
+            } else {
+                avail[0] |= b1;
+                avail[1] |= b0;
+            }
+        }
+        if i == 1 {
+            let side = usize::from(rng.gen_bool(0.5));
+            avail[side] |= 1u32 << slice[0].0;
+        }
+    };
+    if mode < 0.75 || k == 2 {
+        split_top_down(rng, assigned, &mut avail);
+        return avail;
+    }
+    let max_s = 3usize.min(k - 2);
+    let s = rng.gen_range(1..=max_s);
+    let mut idxs: Vec<usize> = (0..k).collect();
+    shuffle_slice(rng, &mut idxs);
+    let mut is_shared = vec![false; k];
+    for &idx in &idxs[..s] {
+        is_shared[idx] = true;
+        let bit = 1u32 << assigned[idx].0;
+        avail[0] |= bit;
+        avail[1] |= bit;
+    }
+    let rem: Vec<Unit> = (0..k)
+        .filter(|&i| !is_shared[i])
+        .map(|i| assigned[i])
+        .collect();
+    split_top_down(rng, &rem, &mut avail);
+    avail
+}
+
+/// Sample a `(RosterRef, [u32; 2])` according to `#1228 §5` and `#1375 §1`.
 pub fn sample_roster<R: Rng + ?Sized>(rng: &mut R, kind: RosterKind) -> (RosterRef, [u32; 2]) {
     match kind {
         RosterKind::Classic => {
@@ -1378,43 +1732,122 @@ pub fn sample_roster<R: Rng + ?Sized>(rng: &mut R, kind: RosterKind) -> (RosterR
             let mut pool: Vec<UnitDef> = ADOPTED_CATALOG.iter().map(|e| e.def).collect();
             shuffle_slice(rng, &mut pool);
             pool.truncate(k);
+            pool.sort_by(|a, b| {
+                unit_power(*a)
+                    .total_cmp(&unit_power(*b))
+                    .then_with(|| a.cost.cmp(&b.cost))
+            });
             let (roster, assigned) = place_shuffled(rng, &pool);
-            let symmetric = rng.gen_bool(0.5);
-            let avail = sample_avail(rng, &assigned, symmetric);
+            let avail = sample_avail_stratified(rng, &assigned);
             (roster, avail)
         }
         RosterKind::Random => {
-            // k in 2..=16: 80% 4..=12, 10% 2..=3, 10% 13..=16.
+            // k in 2..=12: 80% 4..=10, 10% 2..=3, 10% 11..=12.
             let r: f64 = rng.gen();
             let k = if r < 0.80 {
-                rng.gen_range(4..=12usize)
+                rng.gen_range(4..=10usize)
             } else if r < 0.90 {
                 rng.gen_range(2..=3usize)
             } else {
-                rng.gen_range(13..=16usize)
+                rng.gen_range(11..=12usize)
             };
 
-            let mut cat_pool: Vec<UnitDef> = ADOPTED_CATALOG.iter().map(|e| e.def).collect();
-            shuffle_slice(rng, &mut cat_pool);
-            let mut cat_idx = 0usize;
-
+            let base_turn = rng.gen_range(1..=24u32);
             let mut chosen = Vec::with_capacity(k);
             for _ in 0..k {
-                let use_catalog = rng.gen_bool(0.25) && cat_idx < cat_pool.len();
-                let u = if use_catalog {
-                    let c = cat_pool[cat_idx];
-                    cat_idx += 1;
-                    c
-                } else {
-                    let turn_number = rng.gen_range(1..=60u32);
-                    generate_random_unit(rng, turn_number, &chosen)
-                };
+                let turn_number = rng.gen_range(base_turn..=(base_turn + 6).min(30));
+                let u = generate_random_unit_capped(rng, turn_number, &chosen, 8);
                 chosen.push(u);
             }
+            chosen.sort_by(|a, b| {
+                unit_power(*a)
+                    .total_cmp(&unit_power(*b))
+                    .then_with(|| a.cost.cmp(&b.cost))
+            });
 
             let (roster, assigned) = place_shuffled(rng, &chosen);
-            let symmetric = rng.gen_bool(0.5);
-            let avail = sample_avail(rng, &assigned, symmetric);
+            let avail = sample_avail_stratified(rng, &assigned);
+            (roster, avail)
+        }
+        RosterKind::TechlineVar => {
+            let regime: f64 = rng.gen();
+            let (mut k, a, b) = if regime < 0.30 {
+                // Regime A — Early Prefix (30%): k in 4..=7, [0..=min(k + 0..=2, 9)].
+                let k = rng.gen_range(4..=7usize);
+                let b = (k + rng.gen_range(0..=2usize)).min(9);
+                (k, 0usize, b)
+            } else if regime < 0.72 {
+                // Regime B — Mid Prefix / Sliding Window (42%): k in 5..=10, never hits 17..=18.
+                let k = rng.gen_range(5..=10usize);
+                if rng.gen_bool(0.5) {
+                    let b = (k + rng.gen_range(1..=4usize)).min(15);
+                    (k, 0usize, b)
+                } else {
+                    let mut a = rng.gen_range(2..=6usize);
+                    let b = (a + k - 1 + rng.gen_range(0..=2usize)).min(16);
+                    if b + 1 < a + k {
+                        a = (b + 1).saturating_sub(k);
+                    }
+                    (k, a, b)
+                }
+            } else {
+                // Regime C — Endgame Boss Window (28%): k in 4..=8, strictly in 10..=18,
+                // guaranteeing >= 2 peers with tier >= 12.
+                let k = rng.gen_range(4..=8usize);
+                let b = rng.gen_range(16..=18usize);
+                let span = k + rng.gen_range(0..=2usize);
+                let a = (b + 1).saturating_sub(span).max(10);
+                (k, a, b)
+            };
+            let window_len = b + 1 - a;
+            if k > window_len {
+                k = window_len;
+            }
+            let mut tiers: Vec<usize> = (a..=b).collect();
+            shuffle_slice(rng, &mut tiers);
+            tiers.truncate(k);
+
+            let mut picked: Vec<(u8, UnitDef)> = tiers
+                .into_iter()
+                .map(|t| {
+                    let entry = &TECHLINE_UNITS[t];
+                    let def = if rng.gen_bool(0.5) {
+                        entry.base
+                    } else {
+                        entry.variants[rng.gen_range(0..entry.variants.len())]
+                    };
+                    (entry.tier, def)
+                })
+                .collect();
+
+            // Optional Base-Extra Cameo (15%): replace 1 slot with a tier-eligible extra.
+            if rng.gen_bool(0.15) {
+                let eligible: Vec<usize> = BASE_EXTRA_UNITS
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &(etier, _, _))| (a as u8..=b as u8).contains(&etier))
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if !eligible.is_empty() {
+                    let &(etier, ebase, evariants) =
+                        &BASE_EXTRA_UNITS[eligible[rng.gen_range(0..eligible.len())]];
+                    let edef = if rng.gen_bool(0.5) {
+                        ebase
+                    } else {
+                        evariants[rng.gen_range(0..evariants.len())]
+                    };
+                    let rep_idx = rng.gen_range(0..picked.len());
+                    picked[rep_idx] = (etier, edef);
+                }
+            }
+
+            picked.sort_by(|x, y| {
+                x.0.cmp(&y.0)
+                    .then_with(|| unit_power(x.1).total_cmp(&unit_power(y.1)))
+            });
+            let units: Vec<UnitDef> = picked.into_iter().map(|(_, d)| d).collect();
+            let (roster, assigned) = place_shuffled(rng, &units);
+            let avail = sample_avail_stratified(rng, &assigned);
             (roster, avail)
         }
     }
@@ -1422,6 +1855,7 @@ pub fn sample_roster<R: Rng + ?Sized>(rng: &mut R, kind: RosterKind) -> (RosterR
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::mem::size_of;
     use std::ptr::eq as ptr_eq;
 
@@ -1429,13 +1863,14 @@ mod tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        asym4_kw_vs_rg_roster, classic_roster, generate_random_unit, sample_roster,
-        select_least_similar_unit_design, unit_power, Attack, RosterKind, Unit, UnitDef,
-        UnitTable, ADOPTED_CATALOG, CAT_CERBERUS, CAT_GARGOYLE, CAT_HAUNT, CAT_HORROR,
-        CAT_SORCERER, CAT_VOID, CAT_WIGHT, CLASSIC_AVAIL, CLASSIC_GHOST, CLASSIC_SERPENT,
-        CLASSIC_SKELETON, CLASSIC_UNIT_TABLE, CLASSIC_WARG, DEF_NECROMANCER, DEF_ZOMBIE, D_UNIT,
-        FLAG2_BLINK, FLAG2_FLURRY, FLAG_FLYING, FLAG_LUMBERING, FLAG_NECRO, FLAG_OCCUPIED,
-        FLAG_PERSISTENT, FLAG_SPAWN, FLAG_UNSUMMON, MAX_ROSTER_SLOTS, NUM_BUYABLE, NUM_UNITS,
+        asym4_kw_vs_rg_roster, classic_roster, generate_random_unit, generate_random_unit_capped,
+        price_expression, sample_avail_stratified, sample_roster, select_least_similar_unit_design,
+        unit_power, Attack, RosterKind, Unit, UnitDef, UnitTable, ADOPTED_CATALOG,
+        BASE_EXTRA_UNITS, CAT_CERBERUS, CAT_GARGOYLE, CAT_HAUNT, CAT_HORROR, CAT_SORCERER,
+        CAT_VOID, CAT_WIGHT, CLASSIC_AVAIL, CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON,
+        CLASSIC_UNIT_TABLE, CLASSIC_WARG, DEF_NECROMANCER, DEF_ZOMBIE, D_UNIT, FLAG2_BLINK,
+        FLAG2_FLURRY, FLAG_FLYING, FLAG_LUMBERING, FLAG_NECRO, FLAG_OCCUPIED, FLAG_PERSISTENT,
+        FLAG_SPAWN, FLAG_UNSUMMON, MAX_ROSTER_SLOTS, NUM_BUYABLE, NUM_UNITS, TECHLINE_UNITS,
     };
 
     #[test]
@@ -1742,12 +2177,13 @@ mod tests {
         assert_eq!(aa[0] & aa[1], 1u32 << Unit::ZOMBIE.0);
         assert_eq!(aa[0] | aa[1], CLASSIC_AVAIL);
 
-        // All four `RosterKind` variants obey slot, avail, and >=2-buyable invariants.
+        // All five `RosterKind` variants obey slot, avail, and >=2-buyable invariants.
         for kind in [
             RosterKind::Classic,
             RosterKind::Asym4,
             RosterKind::Catalog,
             RosterKind::Random,
+            RosterKind::TechlineVar,
         ] {
             for _ in 0..30 {
                 let (roster, avail) = sample_roster(&mut rng, kind);
@@ -1755,7 +2191,8 @@ mod tests {
                 match kind {
                     RosterKind::Classic | RosterKind::Asym4 => assert_eq!(occ_slots, 4),
                     RosterKind::Catalog => assert!((4..=12).contains(&occ_slots)),
-                    RosterKind::Random => assert!((2..=16).contains(&occ_slots)),
+                    RosterKind::Random => assert!((2..=12).contains(&occ_slots)),
+                    RosterKind::TechlineVar => assert!((4..=10).contains(&occ_slots)),
                 }
                 for side in 0..2 {
                     assert_eq!(avail[side] & 1, 0, "necromancer bit 0 must be 0");
@@ -1770,6 +2207,225 @@ mod tests {
                         "each side must have >= 2 buyable units"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn techline_variant_bank_107_distinct_valid_and_balanced() {
+        assert_eq!(TECHLINE_UNITS.len(), 19);
+        assert_eq!(BASE_EXTRA_UNITS.len(), 3);
+
+        let ratio = |u: UnitDef| -> f64 {
+            let pe = f64::from(price_expression(i32::from(u.cost), i32::from(u.rebate)));
+            unit_power(u) / pe
+        };
+
+        let mut all = HashSet::new();
+        let mut total = 0usize;
+
+        for (i, entry) in TECHLINE_UNITS.iter().enumerate() {
+            assert_eq!(entry.tier as usize, i);
+            assert!(
+                entry.base.is_valid_slot(),
+                "techline tier {i} base must be valid"
+            );
+            assert!(
+                (2..=7).contains(&entry.base.cost),
+                "techline tier {i} base cost {} out of 2..=7",
+                entry.base.cost
+            );
+            assert!(
+                all.insert(entry.base),
+                "duplicate UnitDef on techline tier {i} base"
+            );
+            total += 1;
+
+            let base_r = ratio(entry.base);
+            for (vi, &v) in entry.variants.iter().enumerate() {
+                assert!(
+                    v.is_valid_slot(),
+                    "techline tier {i} variant {vi} must be valid: {v:?}"
+                );
+                assert!(
+                    (2..=7).contains(&v.cost),
+                    "techline tier {i} variant {vi} cost {} out of 2..=7",
+                    v.cost
+                );
+                let r = ratio(v);
+                assert!(
+                    (5.5..=26.0).contains(&r),
+                    "techline tier {i} variant {vi} pwr/pe = {r:.2} out of [5.5, 26.0]"
+                );
+                assert!(
+                    r <= base_r * 1.35 + 1e-9,
+                    "techline tier {i} variant {vi} pwr/pe = {r:.2} > 1.35x base {base_r:.2}"
+                );
+                assert!(
+                    all.insert(v),
+                    "duplicate UnitDef on techline tier {i} variant {vi}: {v:?}"
+                );
+                total += 1;
+            }
+        }
+
+        for (ei, &(tier, base, variants)) in BASE_EXTRA_UNITS.iter().enumerate() {
+            assert!(tier <= 18);
+            assert!(base.is_valid_slot(), "extra {ei} base must be valid");
+            assert!(base.cost <= 8, "extra {ei} base cost {} > 8", base.cost);
+            assert!(all.insert(base), "duplicate UnitDef on extra {ei} base");
+            total += 1;
+
+            let base_r = ratio(base);
+            for (vi, &v) in variants.iter().enumerate() {
+                assert!(v.is_valid_slot(), "extra {ei} variant {vi} must be valid");
+                assert!(v.cost <= 8, "extra {ei} variant {vi} cost {} > 8", v.cost);
+                let r = ratio(v);
+                assert!(
+                    (5.5..=26.0).contains(&r),
+                    "extra {ei} variant {vi} pwr/pe = {r:.2} out of [5.5, 26.0]"
+                );
+                assert!(
+                    r <= base_r * 1.35 + 1e-9,
+                    "extra {ei} variant {vi} pwr/pe = {r:.2} > 1.35x base {base_r:.2}"
+                );
+                assert!(all.insert(v), "duplicate UnitDef on extra {ei} variant {vi}");
+                total += 1;
+            }
+        }
+
+        assert_eq!(total, 107);
+        assert_eq!(all.len(), 107, "all 107 definitions must be globally distinct");
+    }
+
+    #[test]
+    fn sample_avail_stratified_invariants() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0xA11A_57A7);
+        let mut saw_sym = false;
+        let mut saw_disjoint = false;
+        let mut saw_mixed = false;
+        for k in 2..=12usize {
+            let assigned: Vec<Unit> = (0..k).map(|i| Unit::slot(i as u8)).collect();
+            let mut full_mask = 1u32 << Unit::ZOMBIE.0;
+            for &u in &assigned {
+                full_mask |= 1u32 << u.0;
+            }
+            let top1 = 1u32 << assigned[k - 1].0;
+            let top2 = 1u32 << assigned[k - 2].0;
+            for _ in 0..40 {
+                let avail = sample_avail_stratified(&mut rng, &assigned);
+                assert_eq!(
+                    avail[0] | avail[1],
+                    full_mask,
+                    "0 wasted neither slots allowed"
+                );
+                assert!(
+                    avail[0].count_ones().abs_diff(avail[1].count_ones()) <= 1,
+                    "|n0 - n1| must be <= 1 (got {} vs {})",
+                    avail[0].count_ones(),
+                    avail[1].count_ones()
+                );
+                assert!(avail[0].count_ones() >= 2 && avail[1].count_ones() >= 2);
+                let p0_only = avail[0] & !avail[1];
+                let p1_only = avail[1] & !avail[0];
+                assert_ne!(
+                    p0_only & (top1 | top2),
+                    top1 | top2,
+                    "top-2 units must never both be P0-exclusive"
+                );
+                assert_ne!(
+                    p1_only & (top1 | top2),
+                    top1 | top2,
+                    "top-2 units must never both be P1-exclusive"
+                );
+                let shared_non_z = (avail[0] & avail[1]) & !(1u32 << Unit::ZOMBIE.0);
+                if avail[0] == avail[1] {
+                    saw_sym = true;
+                } else if shared_non_z == 0 {
+                    saw_disjoint = true;
+                } else {
+                    saw_mixed = true;
+                }
+            }
+        }
+        assert!(saw_sym && saw_disjoint && saw_mixed);
+    }
+
+    #[test]
+    fn techline_var_and_tightened_random_rosters() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x7EC4_114E);
+
+        let tier_of = |def: UnitDef| -> Option<u8> {
+            for entry in &TECHLINE_UNITS {
+                if entry.base == def || entry.variants.contains(&def) {
+                    return Some(entry.tier);
+                }
+            }
+            for &(tier, base, variants) in &BASE_EXTRA_UNITS {
+                if base == def || variants.contains(&def) {
+                    return Some(tier);
+                }
+            }
+            None
+        };
+
+        let mut saw_boss_window = 0usize;
+        for _ in 0..400 {
+            let (roster, avail) = sample_roster(&mut rng, RosterKind::TechlineVar);
+            let occ_slots = (roster.occupied_mask >> 2).count_ones();
+            assert!((4..=10).contains(&occ_slots));
+            assert_eq!(avail[0] | avail[1], roster.all_buyable_mask());
+            assert!(avail[0].count_ones().abs_diff(avail[1].count_ones()) <= 1);
+
+            let mut tiers = Vec::new();
+            for &def in roster.slots() {
+                if def.is_occupied() {
+                    let t = tier_of(def).expect("TechlineVar unit must come from 107-unit bank");
+                    tiers.push(t);
+                }
+            }
+            let has_horror_or_banshee = tiers.iter().any(|&t| t >= 17);
+            if has_horror_or_banshee {
+                saw_boss_window += 1;
+                let high_peers = tiers.iter().filter(|&&t| t >= 12).count();
+                assert!(
+                    high_peers >= 2,
+                    "horror/banshee must always have >= 2 peers with tier >= 12 (tiers: {tiers:?})"
+                );
+                assert!(
+                    tiers.iter().all(|&t| t >= 10),
+                    "boss window must stay in tier >= 10 (tiers: {tiers:?})"
+                );
+            }
+        }
+        assert!(saw_boss_window > 0, "expected Regime C boss windows");
+
+        // Tightened Random: 100% of slots must have cost <= 8, 0 wasted neither slots, |n0 - n1| <= 1.
+        for _ in 0..200 {
+            let (roster, avail) = sample_roster(&mut rng, RosterKind::Random);
+            let occ_slots = (roster.occupied_mask >> 2).count_ones();
+            assert!((2..=12).contains(&occ_slots));
+            assert_eq!(avail[0] | avail[1], roster.all_buyable_mask());
+            assert!(avail[0].count_ones().abs_diff(avail[1].count_ones()) <= 1);
+            for &def in roster.slots() {
+                if def.is_occupied() {
+                    assert!(def.is_valid_slot());
+                    assert!(
+                        def.cost <= 8,
+                        "tightened Random slot cost {} must be <= 8",
+                        def.cost
+                    );
+                }
+            }
+        }
+
+        // Direct generate_random_unit_capped check.
+        let mut existing = Vec::new();
+        for t in 1..=30u32 {
+            let u = generate_random_unit_capped(&mut rng, t, &existing, 8);
+            assert!(u.is_valid_slot() && u.cost <= 8);
+            if existing.len() < 8 {
+                existing.push(u);
             }
         }
     }

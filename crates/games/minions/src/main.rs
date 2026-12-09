@@ -25,7 +25,8 @@ use minions_engine::latgen::{
 };
 use minions_engine::lattice::RootedParams;
 use minions_engine::stepsp::{
-    apply_t1x, money_probe, parse_eval_rosters, parse_t1x_pairs, play_match_with_rosters, Player,
+    apply_t1x, money_probe, parse_eval_rosters, parse_t1x_pairs, play_match_with_rosters_screened,
+    EvalScreenConfig, Player,
 };
 use minions_engine::tier1::T1Params;
 use playground_model_client::RemoteModelClient;
@@ -88,10 +89,26 @@ struct LatticeGenPhase5Args {
     /// Number of opening turns played before applying even-bid (default `2`).
     #[arg(long, default_value_t = 2)]
     open_even_bid_turns: u32,
+    /// Conditional fraction of even-bid games (`0.0..=1.0`, default `0.0`) started at Turn 0
+    /// (`h = 0`, `open_turns = 0`, screen `baseline = 3`) with zero cash inflation.
+    #[arg(long, default_value_t = 0.0)]
+    open_even_bid_zero_frac: f64,
     /// Fraction of even-bid openings (`0.0..=1.0`, `0.0` = off) receiving `+-1` dollar
     /// cash jitter on top of the even bid for money-slope calibration.
     #[arg(long, default_value_t = 0.0)]
     open_even_bid_jitter_frac: f64,
+    /// Pre-screen max `|bid - baseline|` for even-bid openings (`0` = off; default `6`).
+    #[arg(long, alias = "even-bid-screen-max", default_value_t = 6)]
+    open_even_bid_max: i16,
+    /// Pre-screen max `|v_x - target|` for even-bid openings (`0.0` = off; default `0.08`).
+    #[arg(long, alias = "even-bid-screen-tol", default_value_t = 0.08)]
+    open_even_bid_tol: f32,
+    /// Maximum pre-screen retries for even-bid openings before picking the closest candidate (default `8`).
+    #[arg(long, alias = "even-bid-screen-tries", default_value_t = 8)]
+    open_even_bid_tries: u32,
+    /// Per-search wall-time cap in seconds during the rooted T2 phase (`0.0` = off; default `20.0`).
+    #[arg(long, default_value_t = 20.0)]
+    rooted_search_max_secs: f64,
     /// Balance rooted T2 target selection across Fates/Moves/Spawns (~33% each,
     /// redistributing any stage deficit cleanly across remaining stages).
     #[arg(long)]
@@ -1134,10 +1151,25 @@ enum Cmd {
         /// Match points required to win (`1` = single board, `2`/`3` = multi-point match; default `1`).
         #[arg(long, default_value_t = 1)]
         points_to_win: u8,
-        /// Optional deterministic per-pair roster split (e.g. `"classic:1,asym4:1,random:1"`).
+        /// Optional deterministic per-pair roster split (e.g. `"techline_var:2,random:2,classic:1"`).
         /// Assigns each pair's `(roster, avail)` before opening & color-swap and prints per-split sub-scores.
         #[arg(long)]
         eval_rosters: Option<String>,
+        /// Pre-screen max `|bid - baseline|` in `steps-match --even-bid` (`0` = off).
+        #[arg(long, default_value_t = 0)]
+        eval_bid_max: i16,
+        /// Pre-screen max `|v_avg - target|` in `steps-match --even-bid` (`0.0` = off).
+        #[arg(long, default_value_t = 0.0)]
+        eval_bid_tol: f32,
+        /// Total shallow Tier-1 visits split across A and B for opening pre-screening (`0` = off).
+        #[arg(long, default_value_t = 0)]
+        eval_screen_n1: u32,
+        /// Pre-screen max `|v_search - 0.50|` for shallow Tier-1 screening (default `0.15`).
+        #[arg(long, default_value_t = 0.15)]
+        eval_screen_tol: f32,
+        /// Maximum screening attempts per pair before selecting the closest candidate (default `6`).
+        #[arg(long, default_value_t = 6)]
+        eval_screen_tries: u32,
     },
     /// The step search (best-first) against the old sampled-AZ MCTS, standard
     /// openings with bidding. Old side defaults to the old ladder's eval
@@ -3326,7 +3358,7 @@ async fn main() -> anyhow::Result<()> {
                 minions_engine::pickbench::pick(&pos, &lp, &cfg, std::path::Path::new(&out), std::path::Path::new(&refs))?;
             }
         }
-        Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings, random_maps, water_maps, std_map_frac, turn_cap, points_to_win, eval_rosters } => {
+        Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings, random_maps, water_maps, std_map_frac, turn_cap, points_to_win, eval_rosters, eval_bid_max, eval_bid_tol, eval_screen_n1, eval_screen_tol, eval_screen_tries } => {
             ensure!(
                 points_to_win >= 1,
                 "--points-to-win must be >= 1, got {points_to_win}"
@@ -3338,6 +3370,13 @@ async fn main() -> anyhow::Result<()> {
             let eval_rosters = match eval_rosters.as_deref() {
                 Some(spec) => Some(parse_eval_rosters(spec)?),
                 None => None,
+            };
+            let eval_screen = EvalScreenConfig {
+                bid_max: eval_bid_max,
+                bid_tol: eval_bid_tol,
+                screen_n1: eval_screen_n1,
+                screen_tol: eval_screen_tol,
+                tries: eval_screen_tries,
             };
             // CUDA graphs on unless set (as chunked_match.py does; 2026-11-05)
             if std::env::var_os("LATTICE_CUDA_GRAPH").is_none() {
@@ -3394,7 +3433,7 @@ async fn main() -> anyhow::Result<()> {
                 };
                 minions_engine::stepsp::set_match_names(&a, b);
                 let res = pb.and_then(|pb| {
-                    play_match_with_rosters(&pa, &pb, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, turn_cap, points_to_win, random_maps, water_maps, std_map_frac, eval_rosters.as_deref(), seed + k as u64, threads)
+                    play_match_with_rosters_screened(&pa, &pb, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, turn_cap, points_to_win, random_maps, water_maps, std_map_frac, eval_rosters.as_deref(), eval_screen, seed + k as u64, threads)
                 });
                 let (score, wdl) = match res {
                     Ok(r) => r,
@@ -3657,7 +3696,11 @@ async fn main() -> anyhow::Result<()> {
                 handicap_range: phase5.handicap_range,
                 open_even_bid_frac: phase5.open_even_bid_frac,
                 open_even_bid_turns: phase5.open_even_bid_turns,
+                open_even_bid_zero_frac: phase5.open_even_bid_zero_frac,
                 open_even_bid_jitter_frac: phase5.open_even_bid_jitter_frac,
+                even_bid_screen_max: phase5.open_even_bid_max,
+                even_bid_screen_tol: phase5.open_even_bid_tol,
+                even_bid_screen_tries: phase5.open_even_bid_tries,
                 ramp_secs,
                 stepwise,
                 step_search,
@@ -3685,6 +3728,7 @@ async fn main() -> anyhow::Result<()> {
                     cap_rotate: explore.rooted_cap_rotate,
                 },
                 rooted_secs,
+                rooted_search_max_secs: phase5.rooted_search_max_secs,
                 rooted_per_t1,
                 rooted_stage_balance: phase5.rooted_stage_balance,
                 rooted_tasks,
@@ -4658,5 +4702,126 @@ mod tests {
             panic!("expected StepsMatch");
         };
         assert_eq!(points_to_win, 3);
+    }
+
+    #[test]
+    fn roster_redesign_even_bid_screen_and_rooted_deadline_cli_flags() {
+        // 1. Defaults on lattice-gen.
+        let cli_def = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/out",
+            "--onnx",
+            "/tmp/net",
+        ]);
+        let Cmd::LatticeGen(lg_def) = cli_def.cmd else {
+            panic!("expected LatticeGen");
+        };
+        assert_eq!(lg_def.roster_mix, DEFAULT_ROSTER_MIX);
+        assert_eq!(lg_def.phase5.open_even_bid_zero_frac, 0.0);
+        assert_eq!(lg_def.phase5.open_even_bid_max, 6);
+        assert!((lg_def.phase5.open_even_bid_tol - 0.08).abs() < 1e-6);
+        assert_eq!(lg_def.phase5.open_even_bid_tries, 8);
+        assert!((lg_def.phase5.rooted_search_max_secs - 20.0).abs() < 1e-9);
+
+        // 2. Explicit flags and `--even-bid-screen-*` aliases on lattice-gen.
+        let cli_on = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/out",
+            "--onnx",
+            "/tmp/net",
+            "--open-even-bid-frac",
+            "1.0",
+            "--open-even-bid-zero-frac",
+            "0.20",
+            "--even-bid-screen-max",
+            "5",
+            "--even-bid-screen-tol",
+            "0.06",
+            "--even-bid-screen-tries",
+            "10",
+            "--rooted-search-max-secs",
+            "15",
+        ]);
+        let Cmd::LatticeGen(lg_on) = cli_on.cmd else {
+            panic!("expected LatticeGen");
+        };
+        assert!((lg_on.phase5.open_even_bid_frac - 1.0).abs() < 1e-9);
+        assert!((lg_on.phase5.open_even_bid_zero_frac - 0.20).abs() < 1e-9);
+        assert_eq!(lg_on.phase5.open_even_bid_max, 5);
+        assert!((lg_on.phase5.open_even_bid_tol - 0.06).abs() < 1e-6);
+        assert_eq!(lg_on.phase5.open_even_bid_tries, 10);
+        assert!((lg_on.phase5.rooted_search_max_secs - 15.0).abs() < 1e-9);
+
+        // 3. Defaults & explicit eval-screen + techline_var flags on steps-match.
+        let cli_sm_def = parse_cli(&[
+            "minions-engine",
+            "steps-match",
+            "--a",
+            "/tmp/a",
+            "--b",
+            "/tmp/b",
+        ]);
+        let Cmd::StepsMatch {
+            eval_bid_max,
+            eval_bid_tol,
+            eval_screen_n1,
+            eval_screen_tol,
+            eval_screen_tries,
+            ..
+        } = cli_sm_def.cmd
+        else {
+            panic!("expected StepsMatch");
+        };
+        assert_eq!(eval_bid_max, 0);
+        assert_eq!(eval_bid_tol, 0.0);
+        assert_eq!(eval_screen_n1, 0);
+        assert!((eval_screen_tol - 0.15).abs() < 1e-6);
+        assert_eq!(eval_screen_tries, 6);
+
+        let cli_sm_on = parse_cli(&[
+            "minions-engine",
+            "steps-match",
+            "--a",
+            "/tmp/a",
+            "--b",
+            "/tmp/b",
+            "--eval-rosters",
+            "techline_var:2,random:2,classic:1",
+            "--eval-bid-max",
+            "4",
+            "--eval-bid-tol",
+            "0.08",
+            "--eval-screen-n1",
+            "64",
+            "--eval-screen-tol",
+            "0.15",
+            "--eval-screen-tries",
+            "6",
+        ]);
+        let Cmd::StepsMatch {
+            eval_rosters,
+            eval_bid_max,
+            eval_bid_tol,
+            eval_screen_n1,
+            eval_screen_tol,
+            eval_screen_tries,
+            ..
+        } = cli_sm_on.cmd
+        else {
+            panic!("expected StepsMatch");
+        };
+        assert_eq!(
+            eval_rosters.as_deref(),
+            Some("techline_var:2,random:2,classic:1")
+        );
+        assert_eq!(eval_bid_max, 4);
+        assert!((eval_bid_tol - 0.08).abs() < 1e-6);
+        assert_eq!(eval_screen_n1, 64);
+        assert!((eval_screen_tol - 0.15).abs() < 1e-6);
+        assert_eq!(eval_screen_tries, 6);
     }
 }

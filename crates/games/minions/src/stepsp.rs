@@ -23,9 +23,10 @@ use std::env;
 use std::io::Write;
 use std::iter::once;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
+use std::thread::{self, scope as thread_scope};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, ensure, Error, Result};
@@ -45,7 +46,7 @@ use crate::lview::NET_SLOTS;
 use crate::map::{generate_random_map, StandardMap, DEFAULT_GRAVEYARD_BB, STANDARD_MAPS};
 use crate::selfplay::random_opening_on_map;
 use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16};
-use crate::tier1::T1Params;
+use crate::tier1::{T1Params, Tier1};
 use crate::turn::{realize, TurnSpec};
 use crate::units::{
     asym4_kw_vs_rg_roster, classic_roster, sample_roster, RosterKind, RosterRef,
@@ -1208,13 +1209,27 @@ pub fn with_money_bid(s: &crate::game::MinionsState, x: i16) -> crate::game::Min
 /// Bids range over this many dollars either way.
 pub const EVEN_BID_MAX: i16 = 30;
 
+/// A player's [`even_bid_with_val`]: returns `(bid, yellow_value_at_bid)`.
+fn player_even_bid_with_val(p: &Player, s: &MinionsState, salt: u64) -> Result<(i16, f32)> {
+    match p.lattice.as_ref() {
+        Some(l) => lattice_even_bid_with_val(l.eval.as_ref(), s, salt),
+        None => even_bid_with_val(p.eval.as_ref(), s, salt),
+    }
+}
+
+/// Evaluate yellow's static win probability at `s` under player `p`'s evaluator.
+fn player_yellow_value(p: &Player, s: &MinionsState, salt: u64) -> Result<f32> {
+    let v = match p.lattice.as_ref() {
+        Some(l) => l.eval.value(&[&StepState::begin(s, salt)])?[0],
+        None => p.eval.eval(&[StepState::begin(s, salt).view()])?[0],
+    };
+    Ok(if s.side == 0 { v } else { 1.0 - v })
+}
+
 /// A player's [`even_bid`]: a lattice player's by its lattice value
 /// ([`lattice_even_bid`]; its `eval` is a stale steps-format head).
-fn player_even_bid(p: &Player, s: &crate::game::MinionsState, salt: u64) -> anyhow::Result<i16> {
-    match p.lattice.as_ref() {
-        Some(l) => lattice_even_bid(l.eval.as_ref(), s, salt),
-        None => even_bid(p.eval.as_ref(), s, salt),
-    }
+fn player_even_bid(p: &Player, s: &MinionsState, salt: u64) -> Result<i16> {
+    Ok(player_even_bid_with_val(p, s, salt)?.0)
 }
 
 /// A player's opening bid on `(graveyards, water)` with explicit `turn_cap` (see [`player_even_bid`]).
@@ -1253,54 +1268,66 @@ pub(crate) fn even_bid_target(side: u8) -> f32 {
     }
 }
 
+/// [`lattice_even_bid`] returning both the winning bid `x` and yellow's static value `v_x` at `x`.
+pub fn lattice_even_bid_with_val(
+    lat: &dyn LatticeEval,
+    s: &MinionsState,
+    salt: u64,
+) -> Result<(i16, f32)> {
+    let target = even_bid_target(s.side);
+    let yellow = |x: i16| -> Result<f32> {
+        let t = with_money_bid(s, x);
+        let v = lat.value(&[&StepState::begin(&t, salt)])?[0];
+        Ok(if t.side == 0 { v } else { 1.0 - v })
+    };
+    let (mut lo, mut hi) = (-EVEN_BID_MAX, EVEN_BID_MAX);
+    let mut v_lo = yellow(lo)?;
+    if v_lo < target {
+        return Ok((lo, v_lo));
+    }
+    let mut v_hi = yellow(hi)?;
+    if v_hi >= target {
+        return Ok((hi, v_hi));
+    }
+    while hi - lo > 1 {
+        let mid = (lo + hi).div_euclid(2);
+        let v_mid = yellow(mid)?;
+        if v_mid >= target {
+            lo = mid;
+            v_lo = v_mid;
+        } else {
+            hi = mid;
+            v_hi = v_mid;
+        }
+    }
+    if (v_lo - target).abs() <= (target - v_hi).abs() {
+        Ok((lo, v_lo))
+    } else {
+        Ok((hi, v_hi))
+    }
+}
+
 /// [`even_bid`] by the lattice's own tier-1 value (what search reads). The
 /// steps-format export in a lattice net dir (`value_sparse.onnx`) is the
 /// trunk's own value head, which `--lview` training never updates (tier 1
 /// reads the tier-2 head at the root): stale, and blind to money (slope ~0
 /// vs 0.09 per dollar here, 2026-10-11). Bids and money probes read this.
 pub fn lattice_even_bid(
-    lat: &dyn crate::lattice::LatticeEval,
-    s: &crate::game::MinionsState,
+    lat: &dyn LatticeEval,
+    s: &MinionsState,
     salt: u64,
-) -> anyhow::Result<i16> {
-    let target = even_bid_target(s.side);
-    let yellow = |x: i16| -> anyhow::Result<f32> {
-        let t = with_money_bid(s, x);
-        let v = lat.value(&[&StepState::begin(&t, salt)])?[0];
-        Ok(if t.side == 0 { v } else { 1.0 - v })
-    };
-    let (mut lo, mut hi) = (-EVEN_BID_MAX, EVEN_BID_MAX);
-    if yellow(lo)? < target {
-        return Ok(lo);
-    }
-    if yellow(hi)? >= target {
-        return Ok(hi);
-    }
-    while hi - lo > 1 {
-        let mid = (lo + hi).div_euclid(2);
-        if yellow(mid)? >= target {
-            lo = mid
-        } else {
-            hi = mid
-        }
-    }
-    Ok(if (yellow(lo)? - target).abs() <= (target - yellow(hi)?).abs() {
-        lo
-    } else {
-        hi
-    })
+) -> Result<i16> {
+    Ok(lattice_even_bid_with_val(lat, s, salt)?.0)
 }
 
-/// A side's bid for position `s`: the dollars `x` (to blue if positive, to
-/// yellow if negative, on top of the money `s` has) at which its evaluator
-/// rates the position even, by binary search on yellow's (decreasing) value.
-pub fn even_bid(
+/// [`even_bid`] returning both the bid `x` and yellow's static value `v_x` at `x`.
+pub fn even_bid_with_val(
     eval: &dyn Evaluator,
-    s: &crate::game::MinionsState,
+    s: &MinionsState,
     salt: u64,
-) -> anyhow::Result<i16> {
+) -> Result<(i16, f32)> {
     let target = even_bid_target(s.side);
-    let yellow = |x: i16| -> anyhow::Result<f32> {
+    let yellow = |x: i16| -> Result<f32> {
         let t = with_money_bid(s, x);
         let v = eval.eval(&[StepState::begin(&t, salt).view()])?[0];
         Ok(if t.side == 0 { v } else { 1.0 - v })
@@ -1318,26 +1345,42 @@ pub fn even_bid(
         );
     }
     let (mut lo, mut hi) = (-EVEN_BID_MAX, EVEN_BID_MAX);
-    if yellow(lo)? < target {
-        return Ok(lo);
+    let mut v_lo = yellow(lo)?;
+    if v_lo < target {
+        return Ok((lo, v_lo));
     }
-    if yellow(hi)? >= target {
-        return Ok(hi);
+    let mut v_hi = yellow(hi)?;
+    if v_hi >= target {
+        return Ok((hi, v_hi));
     }
     while hi - lo > 1 {
         let mid = (lo + hi).div_euclid(2);
-        if yellow(mid)? >= target {
-            lo = mid
+        let v_mid = yellow(mid)?;
+        if v_mid >= target {
+            lo = mid;
+            v_lo = v_mid;
         } else {
-            hi = mid
+            hi = mid;
+            v_hi = v_mid;
         }
     }
     // The closer of the two to even.
-    Ok(if (yellow(lo)? - target).abs() <= (target - yellow(hi)?).abs() {
-        lo
+    if (v_lo - target).abs() <= (target - v_hi).abs() {
+        Ok((lo, v_lo))
     } else {
-        hi
-    })
+        Ok((hi, v_hi))
+    }
+}
+
+/// A side's bid for position `s`: the dollars `x` (to blue if positive, to
+/// yellow if negative, on top of the money `s` has) at which its evaluator
+/// rates the position even, by binary search on yellow's (decreasing) value.
+pub fn even_bid(
+    eval: &dyn Evaluator,
+    s: &MinionsState,
+    salt: u64,
+) -> Result<i16> {
+    Ok(even_bid_with_val(eval, s, salt)?.0)
 }
 
 /// How a net values money: over `positions` openings sampled as matches
@@ -2281,12 +2324,52 @@ impl Player {
     }
 }
 
+/// Screening parameters for `steps-match` opening pre-screening (`#1375 §2.4`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EvalScreenConfig {
+    /// Reject openings whose `|bid - baseline| > bid_max` (`0` = off).
+    pub bid_max: i16,
+    /// Reject openings whose `|v_avg - target| > bid_tol` (`0.0` = off).
+    pub bid_tol: f32,
+    /// Total shallow Tier-1 visits split symmetrically across A and B (`0` = off).
+    pub screen_n1: u32,
+    /// Reject openings whose shallow-search yellow value `|v_search - 0.50| > screen_tol` (`0.0` = off).
+    pub screen_tol: f32,
+    /// Maximum screening attempts per pair before picking the closest candidate (min `1`).
+    pub tries: u32,
+}
+
+impl Default for EvalScreenConfig {
+    fn default() -> Self {
+        Self {
+            bid_max: 0,
+            bid_tol: 0.0,
+            screen_n1: 0,
+            screen_tol: 0.15,
+            tries: 6,
+        }
+    }
+}
+
+impl EvalScreenConfig {
+    #[inline]
+    pub fn enabled(&self) -> bool {
+        self.bid_max > 0 || self.bid_tol > 0.0 || self.screen_n1 > 0
+    }
+}
+
 /// One scheduled game's starting specification in [`play_match`].
 #[derive(Clone, Debug)]
 enum MatchStart {
     /// Fixed opening book position or pre-played opening (`opening_turns > 0` or `opening_max > 0`).
     /// When `opening_turns > 0 && even_bid_on`, [`even_bid`] is added on top of this state.
     State(MinionsState),
+    /// Pre-screened and already even-bid-adjusted starting position ready to play verbatim
+    /// by both color-swapped twin games (never re-bid in [`resolve_match_start`]).
+    Ready {
+        state: MinionsState,
+        bid: Option<i16>,
+    },
     /// Turn-0 opening on `(graveyards, water, roster, avail)` that still needs opening bidding
     /// (`opening_turns == 0 && opening_max == 0`).
     BidOnMap {
@@ -2300,6 +2383,7 @@ enum MatchStart {
 /// Human-readable label for a [`RosterKind`] in `--eval-rosters` reports & game logs.
 pub fn eval_roster_label(kind: RosterKind) -> &'static str {
     match kind {
+        RosterKind::TechlineVar => "techline_var",
         RosterKind::Classic => "classic",
         RosterKind::Asym4 => "asym4",
         RosterKind::Catalog => "catalog",
@@ -2307,7 +2391,7 @@ pub fn eval_roster_label(kind: RosterKind) -> &'static str {
     }
 }
 
-/// Parse `--eval-rosters SPEC` (e.g. `"classic:1,asym4:1,random:1"`) into positive-weight
+/// Parse `--eval-rosters SPEC` (e.g. `"techline_var:2,random:2,classic:1"`) into positive-weight
 /// `(RosterKind, weight)` pairs preserving the user's split order.
 pub fn parse_eval_rosters(spec: &str) -> Result<Vec<(RosterKind, f64)>> {
     let mut out = Vec::new();
@@ -2321,12 +2405,13 @@ pub fn parse_eval_rosters(spec: &str) -> Result<Vec<(RosterKind, f64)>> {
             anyhow!("invalid --eval-rosters entry '{part}' (expected kind:weight)")
         })?;
         let kind = match kind_s.trim().to_ascii_lowercase().as_str() {
+            "techline_var" | "techline" => RosterKind::TechlineVar,
             "classic" => RosterKind::Classic,
             "asym4" => RosterKind::Asym4,
             "catalog" => RosterKind::Catalog,
             "random" => RosterKind::Random,
             other => bail!(
-                "unknown --eval-rosters kind '{other}' (expected classic|asym4|catalog|random)"
+                "unknown --eval-rosters kind '{other}' (expected techline_var|techline|classic|asym4|catalog|random)"
             ),
         };
         let w: f64 = w_s
@@ -2388,6 +2473,7 @@ pub fn plan_pair_rosters(pairs: usize, spec: &[(RosterKind, f64)]) -> Vec<Roster
 
 fn eval_roster_for_pair(kind: RosterKind, rng: &mut ChaCha8Rng) -> (RosterRef, [u32; 2]) {
     match kind {
+        RosterKind::TechlineVar => sample_roster(rng, RosterKind::TechlineVar),
         RosterKind::Classic => classic_roster(),
         RosterKind::Asym4 => asym4_kw_vs_rg_roster(),
         RosterKind::Catalog => sample_roster(rng, RosterKind::Catalog),
@@ -2554,6 +2640,295 @@ fn build_match_start(
     (start, rng.gen(), label, roster_kind)
 }
 
+fn shallow_yellow_value(
+    p: &Player,
+    s: &MinionsState,
+    salt: u64,
+    visits: u32,
+) -> Result<Option<f32>> {
+    if p.solver {
+        return Ok(None);
+    }
+    let Some(lp) = p.lattice.as_ref() else {
+        return Ok(None);
+    };
+    let n = visits.max(1);
+    let inflight = lp.inflight.min(n as usize).max(1);
+    let mut t = Tier1::new(StepState::begin(s, salt), lp.params.clone());
+    t.run_inflight(lp.eval.as_ref(), n, inflight)?;
+    let rv = t.root_value() as f32;
+    Ok(Some(if s.side == 0 { rv } else { 1.0 - rv }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_match_start_screened(
+    a: &Player,
+    b: &Player,
+    opening_turns: u32,
+    handicap: i16,
+    opening_max: u32,
+    opening_decay: f32,
+    turn_cap: u16,
+    points_to_win: u8,
+    map_spec: PairMapSpec,
+    roster_kind: Option<RosterKind>,
+    jitter_i: i16,
+    screen: EvalScreenConfig,
+    rng: &mut ChaCha8Rng,
+) -> Result<((MatchStart, u64, String, Option<RosterKind>), u32, bool)> {
+    let tries = if screen.enabled() {
+        screen.tries.max(1)
+    } else {
+        1
+    };
+    let baseline: i16 = if opening_turns == 0 { 3 } else { 0 };
+    let label = map_spec.label();
+    let mut best: Option<(f32, MinionsState, i16, u64)> = None;
+    let mut used_tries = 0u32;
+
+    for _ in 0..tries {
+        used_tries += 1;
+        let (gy, water) = match map_spec {
+            PairMapSpec::Standard(m) => (m.graveyards, m.water),
+            PairMapSpec::Random { with_water } => generate_random_map(rng, with_water),
+            PairMapSpec::Default => (DEFAULT_GRAVEYARD_BB, 0),
+        };
+        let (roster, avail) = match roster_kind {
+            Some(kind) => eval_roster_for_pair(kind, rng),
+            None => classic_roster(),
+        };
+        let base_h = if opening_turns == 0 && opening_max == 0 {
+            0
+        } else {
+            handicap
+        };
+        let base = MinionsState::with_map_and_bid(base_h, gy, water).with_roster(roster, avail);
+        let s = if opening_turns > 0 {
+            let opened = match a.lattice.as_ref().or(b.lattice.as_ref()) {
+                Some(_) => {
+                    let p = if rng.gen::<bool>() { a } else { b };
+                    let l = p
+                        .lattice
+                        .as_ref()
+                        .or(a.lattice.as_ref())
+                        .or(b.lattice.as_ref())
+                        .expect("a lattice player");
+                    sampled_opening_from(&base, opening_turns, l.eval.as_ref(), rng)
+                        .unwrap_or_else(|_| short_opening_from(&base, opening_turns, rng))
+                }
+                None => short_opening_from(&base, opening_turns, rng),
+            };
+            stamp_opening_turn_cap(opened, turn_cap, points_to_win)
+        } else if opening_max != 0 {
+            let opened = if base.is_canonical_classic() {
+                random_opening_on_map(opening_max, opening_decay, gy, water, rng).0
+            } else {
+                let max = opening_max.max(1);
+                let k = rng.gen_range(1..=max);
+                short_opening_from(&base, k, rng)
+            };
+            stamp_opening_turn_cap(opened, turn_cap, points_to_win)
+        } else {
+            stamp_opening_turn_cap(base, turn_cap, points_to_win)
+        };
+        let salt: u64 = rng.gen();
+        let (x, v_avg) = match (a.solver, b.solver) {
+            (false, true) => player_even_bid_with_val(a, &s, salt)?,
+            (true, false) => player_even_bid_with_val(b, &s, salt)?,
+            _ => {
+                let (xa, va) = player_even_bid_with_val(a, &s, salt)?;
+                let (xb, vb) = player_even_bid_with_val(b, &s, salt)?;
+                let x = (xa + xb) / 2;
+                let v_avg = if xa == xb {
+                    0.5 * (va + vb)
+                } else {
+                    let s_mid = with_money_bid(&s, x);
+                    let yva = player_yellow_value(a, &s_mid, salt)?;
+                    let yvb = player_yellow_value(b, &s_mid, salt)?;
+                    0.5 * (yva + yvb)
+                };
+                (x, v_avg)
+            }
+        };
+
+        let target = even_bid_target(s.side);
+        let bid_excess = (x - baseline).abs();
+        let val_err = (v_avg - target).abs();
+        let static_ok = (screen.bid_max <= 0 || bid_excess <= screen.bid_max)
+            && (screen.bid_tol <= 0.0 || val_err <= screen.bid_tol);
+
+        let (search_ok, search_err) = if static_ok && screen.screen_n1 > 0 {
+            let s_bid = with_money_bid(&s, x);
+            let half = (screen.screen_n1 / 2).max(1);
+            let va_s = shallow_yellow_value(a, &s_bid, salt, half)?;
+            let vb_s = shallow_yellow_value(b, &s_bid, salt, half)?;
+            let v_search = match (va_s, vb_s) {
+                (Some(va), Some(vb)) => Some(0.5 * (va + vb)),
+                (Some(v), None) | (None, Some(v)) => Some(v),
+                (None, None) => None,
+            };
+            match v_search {
+                Some(vs) => {
+                    let err = (vs - 0.50).abs();
+                    (screen.screen_tol <= 0.0 || err <= screen.screen_tol, err)
+                }
+                None => (true, 0.0),
+            }
+        } else {
+            (true, 0.0)
+        };
+
+        if static_ok && search_ok {
+            let x_final = (x + jitter_i).clamp(-EVEN_BID_MAX, EVEN_BID_MAX);
+            return Ok((
+                (
+                    MatchStart::Ready {
+                        state: with_money_bid(&s, x_final),
+                        bid: Some(x_final),
+                    },
+                    salt,
+                    label,
+                    roster_kind,
+                ),
+                used_tries,
+                true,
+            ));
+        }
+
+        let bid_over = if screen.bid_max > 0 {
+            bid_excess.saturating_sub(screen.bid_max) as f32
+        } else {
+            0.0
+        };
+        let val_over = if screen.bid_tol > 0.0 {
+            (val_err - screen.bid_tol).max(0.0)
+        } else {
+            0.0
+        };
+        let search_over = if screen.screen_n1 > 0 && screen.screen_tol > 0.0 {
+            (search_err - screen.screen_tol).max(0.0)
+        } else {
+            0.0
+        };
+        let static_pen = if static_ok { 0.0 } else { 1000.0 };
+        let cand_score = static_pen
+            + bid_over * 10.0
+            + val_over * 100.0
+            + search_over * 50.0
+            + (bid_excess as f32) * 0.1
+            + val_err
+            + search_err;
+        if best.as_ref().is_none_or(|b| cand_score < b.0) {
+            best = Some((cand_score, s, x, salt));
+        }
+    }
+
+    let (_, best_s, best_x, best_salt) = best.expect("at least one attempt");
+    let x_final = (best_x + jitter_i).clamp(-EVEN_BID_MAX, EVEN_BID_MAX);
+    Ok((
+        (
+            MatchStart::Ready {
+                state: with_money_bid(&best_s, x_final),
+                bid: Some(x_final),
+            },
+            best_salt,
+            label,
+            roster_kind,
+        ),
+        used_tries,
+        false,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_starts_parallel(
+    a: &Player,
+    b: &Player,
+    pairs: usize,
+    opening_turns: u32,
+    handicap: i16,
+    opening_max: u32,
+    opening_decay: f32,
+    turn_cap: u16,
+    points_to_win: u8,
+    plan: &[PairMapSpec],
+    rplan: Option<&[RosterKind]>,
+    jitters: &[i16],
+    screen: EvalScreenConfig,
+    pair_seeds: &[u64],
+    threads: usize,
+) -> Result<Vec<(MatchStart, u64, String, Option<RosterKind>)>> {
+    if pairs == 0 {
+        return Ok(Vec::new());
+    }
+    let t0 = Instant::now();
+    let slots: Mutex<Vec<Option<(MatchStart, u64, String, Option<RosterKind>)>>> =
+        Mutex::new(vec![None; pairs]);
+    let err: Mutex<Option<Error>> = Mutex::new(None);
+    let next = AtomicUsize::new(0);
+    let total_tries = AtomicU64::new(0);
+    let accepted = AtomicU64::new(0);
+    let fallbacks = AtomicU64::new(0);
+    let n_workers = threads.max(1).min(pairs);
+
+    thread_scope(|sc| {
+        for _ in 0..n_workers {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, Relaxed);
+                if i >= pairs || err.lock().unwrap().is_some() {
+                    return;
+                }
+                let mut pair_rng = ChaCha8Rng::seed_from_u64(pair_seeds[i]);
+                match build_match_start_screened(
+                    a,
+                    b,
+                    opening_turns,
+                    handicap,
+                    opening_max,
+                    opening_decay,
+                    turn_cap,
+                    points_to_win,
+                    plan[i],
+                    rplan.map(|p| p[i]),
+                    jitters[i],
+                    screen,
+                    &mut pair_rng,
+                ) {
+                    Ok((entry, tries, ok)) => {
+                        total_tries.fetch_add(u64::from(tries), Relaxed);
+                        if ok {
+                            accepted.fetch_add(1, Relaxed);
+                        } else {
+                            fallbacks.fetch_add(1, Relaxed);
+                        }
+                        slots.lock().unwrap()[i] = Some(entry);
+                    }
+                    Err(e) => *err.lock().unwrap() = Some(e),
+                }
+            });
+        }
+    });
+
+    if let Some(e) = err.into_inner().unwrap() {
+        return Err(e);
+    }
+    if screen.enabled() {
+        eprintln!(
+            "  eval-screen: {pairs} pairs in {:.1}s ({} accepted, {} fallback, {} total tries)",
+            t0.elapsed().as_secs_f64(),
+            accepted.load(Relaxed),
+            fallbacks.load(Relaxed),
+            total_tries.load(Relaxed),
+        );
+    }
+    Ok(slots
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|o| o.expect("pair start built"))
+        .collect())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_match_start(
     start: &MatchStart,
@@ -2600,6 +2975,14 @@ fn resolve_match_start(
                 bids_log.lock().unwrap().push(x);
             }
             Ok(with_money_bid(s, x))
+        }
+        MatchStart::Ready { state, bid } => {
+            if a_first {
+                if let Some(x) = *bid {
+                    bids_log.lock().unwrap().push(x);
+                }
+            }
+            Ok(state.clone())
         }
         MatchStart::State(s) => Ok(s.clone()),
         MatchStart::BidOnMap {
@@ -2716,6 +3099,50 @@ pub fn play_match_with_rosters(
     seed: u64,
     threads: usize,
 ) -> Result<(f64, [u32; 3])> {
+    play_match_with_rosters_screened(
+        a,
+        b,
+        pairs,
+        opening_turns,
+        handicap,
+        even_bid_on,
+        opening_max,
+        opening_decay,
+        turn_cap,
+        points_to_win,
+        random_maps,
+        water_maps,
+        std_map_frac,
+        eval_rosters,
+        EvalScreenConfig::default(),
+        seed,
+        threads,
+    )
+}
+
+/// Match between two players with optional `--eval-rosters` split scheduling and opening
+/// pre-screening ([`EvalScreenConfig`]). When `fixed.is_none() && even_bid_on`, pair starts and
+/// even-bid screening run in parallel across `pairs` via deterministic per-pair seeds.
+#[allow(clippy::too_many_arguments)]
+pub fn play_match_with_rosters_screened(
+    a: &Player,
+    b: &Player,
+    pairs: usize,
+    opening_turns: u32,
+    handicap: i16,
+    even_bid_on: bool,
+    opening_max: u32,
+    opening_decay: f32,
+    turn_cap: u16,
+    points_to_win: u8,
+    random_maps: bool,
+    water_maps: bool,
+    std_map_frac: f64,
+    eval_rosters: Option<&[(RosterKind, f64)]>,
+    screen: EvalScreenConfig,
+    seed: u64,
+    threads: usize,
+) -> Result<(f64, [u32; 3])> {
     ensure!(
         points_to_win >= 1,
         "steps-match: --points-to-win must be >= 1, got {points_to_win}"
@@ -2737,25 +3164,47 @@ pub fn play_match_with_rosters(
     let rplan1: Option<Vec<RosterKind>> = eval_rosters
         .filter(|_| fixed.is_none())
         .map(|spec| plan_pair_rosters(pairs, spec));
-    let starts: Vec<(MatchStart, u64, String, Option<RosterKind>)> = (0..pairs)
-        .map(|i| {
-            build_match_start(
+    let starts: Vec<(MatchStart, u64, String, Option<RosterKind>)> =
+        if fixed.is_none() && even_bid_on {
+            let pair_seeds: Vec<u64> = (0..pairs).map(|_| rng.gen()).collect();
+            build_starts_parallel(
                 a,
                 b,
+                pairs,
                 opening_turns,
                 handicap,
                 opening_max,
                 opening_decay,
                 turn_cap,
                 points_to_win,
-                plan1[i],
-                rplan1.as_ref().map(|p| p[i]),
-                fixed,
-                i,
-                &mut rng,
-            )
-        })
-        .collect();
+                &plan1,
+                rplan1.as_deref(),
+                &jitters,
+                screen,
+                &pair_seeds,
+                threads,
+            )?
+        } else {
+            (0..pairs)
+                .map(|i| {
+                    build_match_start(
+                        a,
+                        b,
+                        opening_turns,
+                        handicap,
+                        opening_max,
+                        opening_decay,
+                        turn_cap,
+                        points_to_win,
+                        plan1[i],
+                        rplan1.as_ref().map(|p| p[i]),
+                        fixed,
+                        i,
+                        &mut rng,
+                    )
+                })
+                .collect()
+        };
     let starts2: Vec<(MatchStart, u64, String, Option<RosterKind>)> = if unpaired {
         let plan2 = if fixed.is_none() {
             plan_pair_maps(pairs, random_maps, water_maps, std_map_frac, &mut rng)
@@ -2765,25 +3214,46 @@ pub fn play_match_with_rosters(
         let rplan2: Option<Vec<RosterKind>> = eval_rosters
             .filter(|_| fixed.is_none())
             .map(|spec| plan_pair_rosters(pairs, spec));
-        (0..pairs)
-            .map(|i| {
-                build_match_start(
-                    a,
-                    b,
-                    opening_turns,
-                    handicap,
-                    opening_max,
-                    opening_decay,
-                    turn_cap,
-                    points_to_win,
-                    plan2[i],
-                    rplan2.as_ref().map(|p| p[i]),
-                    fixed,
-                    pairs + i,
-                    &mut rng,
-                )
-            })
-            .collect()
+        if fixed.is_none() && even_bid_on {
+            let pair_seeds2: Vec<u64> = (0..pairs).map(|_| rng.gen()).collect();
+            build_starts_parallel(
+                a,
+                b,
+                pairs,
+                opening_turns,
+                handicap,
+                opening_max,
+                opening_decay,
+                turn_cap,
+                points_to_win,
+                &plan2,
+                rplan2.as_deref(),
+                &jitters,
+                screen,
+                &pair_seeds2,
+                threads,
+            )?
+        } else {
+            (0..pairs)
+                .map(|i| {
+                    build_match_start(
+                        a,
+                        b,
+                        opening_turns,
+                        handicap,
+                        opening_max,
+                        opening_decay,
+                        turn_cap,
+                        points_to_win,
+                        plan2[i],
+                        rplan2.as_ref().map(|p| p[i]),
+                        fixed,
+                        pairs + i,
+                        &mut rng,
+                    )
+                })
+                .collect()
+        }
     } else {
         Vec::new()
     };
@@ -2938,14 +3408,15 @@ pub fn play_match_with_rosters(
     let (mut first_wins, mut split_pairs) = (0u32, 0u32);
     let roster_idx = |k: RosterKind| -> usize {
         match k {
-            RosterKind::Classic => 0,
-            RosterKind::Asym4 => 1,
-            RosterKind::Catalog => 2,
-            RosterKind::Random => 3,
+            RosterKind::TechlineVar => 0,
+            RosterKind::Random => 1,
+            RosterKind::Classic => 2,
+            RosterKind::Asym4 => 3,
+            RosterKind::Catalog => 4,
         }
     };
-    let mut roster_scores = [0.0f64; 4];
-    let mut roster_wdl = [[0u32; 3]; 4];
+    let mut roster_scores = [0.0f64; 5];
+    let mut roster_wdl = [[0u32; 3]; 5];
     for (i, slot) in pair_outcomes.into_inner().unwrap().into_iter().enumerate() {
         let res = [slot[0].expect("game 1 outcome"), slot[1].expect("game 2 outcome")];
         let mut pair_a = 0;
@@ -3010,10 +3481,11 @@ pub fn play_match_with_rosters(
     }
     if eval_rosters.is_some() {
         let kinds = [
+            RosterKind::TechlineVar,
+            RosterKind::Random,
             RosterKind::Classic,
             RosterKind::Asym4,
             RosterKind::Catalog,
-            RosterKind::Random,
         ];
         let mut parts = Vec::new();
         for kind in kinds {
@@ -3510,9 +3982,11 @@ mod rmap_match_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        build_match_start, eval_roster_for_pair, parse_eval_rosters, plan_pair_maps,
-        plan_pair_rosters, play_match, play_match_with_rosters, resolve_match_start, LatticePlay,
-        MatchStart, PairMapSpec, Player,
+        build_match_start, build_match_start_screened, build_starts_parallel,
+        eval_roster_for_pair, eval_roster_label, lattice_even_bid, lattice_even_bid_with_val,
+        parse_eval_rosters, plan_pair_maps, plan_pair_rosters, play_match, play_match_with_rosters,
+        play_match_with_rosters_screened, resolve_match_start, with_money_bid, EvalScreenConfig,
+        LatticePlay, MatchStart, PairMapSpec, Player,
     };
     use crate::bfs::{Evaluator, Params};
     use crate::bitboard::{cells, Bb};
@@ -4179,5 +4653,206 @@ mod rmap_match_tests {
         .unwrap();
         assert!((0.0..=1.0).contains(&score));
         assert_eq!(wdl[0] + wdl[1] + wdl[2], 6);
+    }
+
+    #[test]
+    fn techline_eval_rosters_plan_and_screen_accept_fallback() {
+        // 1. parse_eval_rosters accepts techline_var & techline, and plan_pair_rosters(20, 2:2:1) -> 8/8/4.
+        let spec = parse_eval_rosters("techline_var:2,random:2,classic:1").unwrap();
+        assert_eq!(spec.len(), 3);
+        assert_eq!(spec[0].0, RosterKind::TechlineVar);
+        assert_eq!(eval_roster_label(RosterKind::TechlineVar), "techline_var");
+        let alias = parse_eval_rosters("techline:1,catalog:1").unwrap();
+        assert_eq!(alias[0].0, RosterKind::TechlineVar);
+        assert_eq!(alias[1].0, RosterKind::Catalog);
+
+        let plan = plan_pair_rosters(20, &spec);
+        assert_eq!(plan.len(), 20);
+        assert_eq!(
+            plan.iter().filter(|&&k| k == RosterKind::TechlineVar).count(),
+            8
+        );
+        assert_eq!(plan.iter().filter(|&&k| k == RosterKind::Random).count(), 8);
+        assert_eq!(plan.iter().filter(|&&k| k == RosterKind::Classic).count(), 4);
+
+        // 2. lattice_even_bid_with_val matches lattice_even_bid and returns exact static value at bid.
+        let s0 = MinionsState::with_bid(0);
+        let (x, vx) = lattice_even_bid_with_val(&MapSensitiveEval, &s0, 123).unwrap();
+        let x_only = lattice_even_bid(&MapSensitiveEval, &s0, 123).unwrap();
+        assert_eq!(x, x_only);
+        let s_bid = with_money_bid(&s0, x);
+        let v_direct = MapSensitiveEval
+            .value(&[&StepState::begin(&s_bid, 123)])
+            .unwrap()[0];
+        let yv_direct = if s_bid.side == 0 {
+            v_direct
+        } else {
+            1.0 - v_direct
+        };
+        assert!((vx - yv_direct).abs() < 1e-6);
+
+        // 3. Eval pre-screen acceptance (within bid_max & tol & shallow search) and twin invariance.
+        let a = make_player(true);
+        let b = make_player(true);
+        let screen_ok = EvalScreenConfig {
+            bid_max: 8,
+            bid_tol: 0.08,
+            screen_n1: 8,
+            screen_tol: 0.25,
+            tries: 4,
+        };
+        let mut rng = ChaCha8Rng::seed_from_u64(99);
+        let ((start_ok, salt_ok, _, rk_ok), tries_ok, accepted_ok) = build_match_start_screened(
+            &a,
+            &b,
+            0,
+            0,
+            0,
+            1.0,
+            4,
+            1,
+            PairMapSpec::Default,
+            Some(RosterKind::TechlineVar),
+            0,
+            screen_ok,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(rk_ok, Some(RosterKind::TechlineVar));
+        assert!(accepted_ok, "balanced MapSensitiveEval should pass screen");
+        assert_eq!(tries_ok, 1);
+        assert!(matches!(start_ok, MatchStart::Ready { bid: Some(_), .. }));
+
+        // Twin games via resolve_match_start receive the exact same screened state without re-bidding.
+        let pair_slot = Mutex::new(None);
+        let bids_log = Mutex::new(Vec::new());
+        let g0 = resolve_match_start(
+            &start_ok, salt_ok, &a, &b, 2, true, 4, 1, 0, false, true, &pair_slot, &bids_log,
+        )
+        .unwrap();
+        let g1 = resolve_match_start(
+            &start_ok, salt_ok, &b, &a, 2, true, 4, 1, 0, false, false, &pair_slot, &bids_log,
+        )
+        .unwrap();
+        assert_eq!(g0, g1, "color-swapped twin games must share identical screened start");
+        assert_eq!(bids_log.lock().unwrap().len(), 1, "bid must be logged once per pair");
+
+        // 4. Eval pre-screen fallback when bid_max is tighter than evaluator's bid.
+        struct BiasedEval {
+            bias_yellow: f32,
+        }
+        impl LatticeEval for BiasedEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let (outs, _) = MapSensitiveEval.both(reqs, &[])?;
+                let vals = states
+                    .iter()
+                    .map(|s| {
+                        let real = s.real_base();
+                        let diff = f32::from(real.money[0]) - f32::from(real.money[1]);
+                        let yv = (0.5 + self.bias_yellow + 0.05 * diff).clamp(0.01, 0.99);
+                        let v = if real.side == 0 { yv } else { 1.0 - yv };
+                        ValueOut { v, trunk: None }
+                    })
+                    .collect();
+                Ok((outs, vals))
+            }
+        }
+        let biased_lp = LatticePlay {
+            eval: Arc::new(BiasedEval { bias_yellow: 0.70 }),
+            n1: 2,
+            inflight: 1,
+            params: T1Params::default(),
+            secs: 0.0,
+            cheap: None,
+        };
+        let p_biased = Player {
+            eval: Arc::new(MapSensitiveEval),
+            expansions: 0,
+            params: Params::default(),
+            two_tier: None,
+            lattice: Some(biased_lp),
+            solver: false,
+        };
+        let screen_tight = EvalScreenConfig {
+            bid_max: 2,
+            bid_tol: 0.08,
+            screen_n1: 0,
+            screen_tol: 0.15,
+            tries: 3,
+        };
+        let ((start_fb, _, _, _), tries_fb, accepted_fb) = build_match_start_screened(
+            &p_biased,
+            &p_biased,
+            0,
+            0,
+            0,
+            1.0,
+            4,
+            1,
+            PairMapSpec::Default,
+            Some(RosterKind::Classic),
+            0,
+            screen_tight,
+            &mut rng,
+        )
+        .unwrap();
+        assert!(!accepted_fb, "extreme biased eval must fail tight bid_max=2");
+        assert_eq!(tries_fb, 3, "must exhaust all configured tries before fallback");
+        assert!(matches!(start_fb, MatchStart::Ready { bid: Some(14), .. }));
+
+        // 5. Parallel start builder + 5-element roster reporting table end-to-end with TechlineVar.
+        let parallel = build_starts_parallel(
+            &a,
+            &b,
+            5,
+            0,
+            0,
+            0,
+            1.0,
+            4,
+            1,
+            &vec![PairMapSpec::Default; 5],
+            Some(&plan_pair_rosters(5, &spec)),
+            &[0; 5],
+            screen_ok,
+            &[11, 22, 33, 44, 55],
+            2,
+        )
+        .unwrap();
+        assert_eq!(parallel.len(), 5);
+        assert_eq!(parallel[0].3, Some(RosterKind::TechlineVar));
+
+        let (score, wdl) = play_match_with_rosters_screened(
+            &a,
+            &b,
+            5,
+            0,
+            0,
+            true,
+            0,
+            1.0,
+            4,
+            1,
+            false,
+            false,
+            0.0,
+            Some(&spec),
+            EvalScreenConfig {
+                bid_max: 8,
+                bid_tol: 0.10,
+                screen_n1: 4,
+                screen_tol: 0.30,
+                tries: 3,
+            },
+            101,
+            2,
+        )
+        .unwrap();
+        assert!((0.0..=1.0).contains(&score));
+        assert_eq!(wdl[0] + wdl[1] + wdl[2], 10);
     }
 }

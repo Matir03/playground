@@ -33,7 +33,7 @@ ENERGY_MAX_GENS=${ENERGY_MAX_GENS:-4}
 OPT_PERSIST=${OPT_PERSIST:-1}
 START_MEAN=${START_MEAN:-0}
 VPRIOR=${VPRIOR:-100}
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.46}
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.50}
 export LATTICE_FOLLOW_SPAWN_MRV=${LATTICE_FOLLOW_SPAWN_MRV:-1}
 mkdir -p "$D/data" "$D/nets" "$D/explorer"
 rm -f "$D/gate.lock" "$D/evals.lock" "$D/training.busy" "$D/gate.busy"
@@ -62,7 +62,7 @@ is_arb_net() {  # returns 0 iff net dir $1 is an arb24 net (t0.onnx or "arb_rost
   return 1
 }
 export ARB_ROSTER=${ARB_ROSTER:-0}
-ROSTER_MIX=${ROSTER_MIX:-random:0.70,catalog:0.15,classic:0.10,asym4:0.05}
+ROSTER_MIX=${ROSTER_MIX:-techline_var:0.45,random:0.40,classic:0.10,asym4:0.05}
 champ() { cat "$D/champion" 2>/dev/null || echo 110; }
 base() {
   if [ "${CHAIN:-1}" = 1 ] && [ -f "$D/chain" ]; then

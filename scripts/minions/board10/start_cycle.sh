@@ -17,7 +17,7 @@ fi
 source scripts/ort-env.sh > /dev/null
 export MINIONS_N=10 PW_C=${PW_C:-12} PW_ALPHA=${PW_ALPHA:-0.5} C1=${C1:-0.75}
 export GEN_SECS=${GEN_SECS:-0} N1=${N1:-800} LR=${LR:-1.5e-4} EPOCHS=${EPOCHS:-0.5} WINDOW=${WINDOW:-12} MIN_WINDOW=${MIN_WINDOW:-2} KEEP_DATA=${KEEP_DATA:-16} SP_CHAMP=${SP_CHAMP:-0} RESET_MIN=${RESET_MIN:-0}
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.46}
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.50}
 export FIXED_HOLDOUT_DIR=${FIXED_HOLDOUT_DIR:-$D/fixed_holdout}
 if [ -n "${DATA_MIN_GEN:-}" ]; then export DATA_MIN_GEN; fi
 if [ -n "${EVAL_BOOK:-}" ]; then export EVAL_BOOK; fi
@@ -62,11 +62,11 @@ if awk -v f="$STD_MAP_FRAC" 'BEGIN { exit !(f + 0 > 0) }'; then
 fi
 # Arbitrary 24-slot variable rosters (enabled by default from gen545 warm-start).
 export ARB_ROSTER=${ARB_ROSTER:-1}
-export ROSTER_MIX="${ROSTER_MIX:-random:0.70,catalog:0.15,classic:0.10,asym4:0.05}"
+export ROSTER_MIX="${ROSTER_MIX:-techline_var:0.45,random:0.40,classic:0.10,asym4:0.05}"
 ARB_GEN_FLAG=""
 if [ "$ARB_ROSTER" = 1 ]; then
   ARB_GEN_FLAG="--arb-roster --roster-mix $ROSTER_MIX"
-  export EVAL_ROSTERS="${EVAL_ROSTERS:-classic:1,asym4:1,random:1}"
+  export EVAL_ROSTERS="${EVAL_ROSTERS:-techline_var:2,random:2,classic:1}"
 elif [ -n "${EVAL_ROSTERS:-}" ]; then
   export EVAL_ROSTERS
 fi
@@ -188,6 +188,7 @@ ROOTED_PRIOR_FLOOR=${ROOTED_PRIOR_FLOOR:-0.02}
 ROOTED_CAP_ROTATE=${ROOTED_CAP_ROTATE:-1}
 ROOTED_N=${ROOTED_N:-0}
 ROOTED_BUDGET=${ROOTED_BUDGET:-24000}
+ROOTED_SEARCH_MAX_SECS=${ROOTED_SEARCH_MAX_SECS:-20}
 if [ "$ARB_ROSTER" = 1 ]; then
   ROOTED_TASKS=${ROOTED_TASKS:-${RTASKS:-10}}
 else
@@ -207,17 +208,24 @@ if [ -n "${ROOTED_PRIOR_FLOOR:-}" ] && [ "$ROOTED_PRIOR_FLOOR" != "-1" ] && [ "$
   ROOTED_EXTRA="$ROOTED_EXTRA --rooted-prior-floor $ROOTED_PRIOR_FLOOR"
 fi
 if [ "$ROOTED_CAP_ROTATE" = 1 ]; then ROOTED_EXTRA="$ROOTED_EXTRA --rooted-cap-rotate"; fi
+if [ "$ROOTED_SEARCH_MAX_SECS" != 0 ] && [ "$ROOTED_SEARCH_MAX_SECS" != "0.0" ]; then
+  ROOTED_EXTRA="$ROOTED_EXTRA --rooted-search-max-secs $ROOTED_SEARCH_MAX_SECS"
+fi
 export T2_RECORDS="${T2_RECORDS:---target-t1 $TARGET_T1 --rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-tasks $ROOTED_TASKS --rooted-inflight $ROOTED_INFLIGHT$ROOTED_EXTRA}"
 
-# Balanced board10 self-play opening distribution: 80% 2-turn net-sampled openings + even-bid (25% +/-$1 jitter for
-# money-slope calibration) and 20% --from-start with --handicap-range 2,3 (never (1,3)/(0,4) blowouts).
+# Balanced board10 self-play opening distribution: 100% even-bid coverage (80% 2-turn net-sampled openings + even-bid
+# and 20% Turn-0 h=0 even-bid with 25% +/-$1 jitter for money-slope calibration; zero uncalibrated fixed-handicap games).
 export START_MEAN=0
 export FROM_START=${FROM_START:-1}
 export HANDICAP=${HANDICAP:-3}
 export HANDICAP_RANGE=${HANDICAP_RANGE:-2,3}
-OPEN_EVEN_BID_FRAC=${OPEN_EVEN_BID_FRAC:-0.80}
+OPEN_EVEN_BID_FRAC=${OPEN_EVEN_BID_FRAC:-1.0}
 OPEN_EVEN_BID_TURNS=${OPEN_EVEN_BID_TURNS:-2}
+OPEN_EVEN_BID_ZERO_FRAC=${OPEN_EVEN_BID_ZERO_FRAC:-0.20}
 OPEN_EVEN_BID_JITTER_FRAC=${OPEN_EVEN_BID_JITTER_FRAC:-0.25}
+OPEN_EVEN_BID_MAX=${OPEN_EVEN_BID_MAX:-6}
+OPEN_EVEN_BID_TOL=${OPEN_EVEN_BID_TOL:-0.08}
+OPEN_EVEN_BID_TRIES=${OPEN_EVEN_BID_TRIES:-8}
 export FULL_GAMES=${FULL_GAMES:-1} OPEN_MIN=${OPEN_MIN:-4} OPEN_ZERO=${OPEN_ZERO:-0.20} OPEN_MONEY=${OPEN_MONEY:-1}
 export TURN_CAP=${TURN_CAP:-50}
 TURN_CAP_FLAG=""
@@ -522,15 +530,20 @@ fi
 DRAIN_GAMES_FLAG=$([ "$DRAIN_GAMES" = 1 ] && echo "--drain-games")
 RAMP_SECS=${RAMP_SECS:-10}
 export GATE_EVERY=${GATE_EVERY:-0}
-export GATE_PAIRS=${GATE_PAIRS:-32}
+export GATE_PAIRS=${GATE_PAIRS:-30}
 export GATE_MIN=${GATE_MIN:-0.50}
 export CHECK_EVERY=${CHECK_EVERY:-4}
 if [ "$ARB_ROSTER" = 1 ]; then
-  export CHECK_PAIRS=${CHECK_PAIRS:-18}
+  export CHECK_PAIRS=${CHECK_PAIRS:-20}
 else
   export CHECK_PAIRS=${CHECK_PAIRS:-16}
 fi
 export CHECK_GATE_MIN=${CHECK_GATE_MIN:-0.50}
+export EVAL_BID_MAX=${EVAL_BID_MAX:-4}
+export EVAL_BID_TOL=${EVAL_BID_TOL:-0.08}
+export EVAL_SCREEN_N1=${EVAL_SCREEN_N1:-64}
+export EVAL_SCREEN_TOL=${EVAL_SCREEN_TOL:-0.15}
+export EVAL_SCREEN_TRIES=${EVAL_SCREEN_TRIES:-6}
 export GATE_THREADS=${GATE_THREADS:-32}
 export GATE_SESSIONS=${GATE_SESSIONS:-2}
 export FEATURED_PAIRS=${FEATURED_PAIRS:-2}
@@ -563,11 +576,11 @@ if [ -n "${HANDICAP_RANGE:-}" ] && [ "$HANDICAP_RANGE" != "none" ]; then
 fi
 OPEN_EVEN_BID_FLAGS=""
 if [ "$OPEN_EVEN_BID_FRAC" != 0 ] && [ "$OPEN_EVEN_BID_FRAC" != "0.0" ]; then
-  OPEN_EVEN_BID_FLAGS="--open-even-bid-frac $OPEN_EVEN_BID_FRAC --open-even-bid-turns $OPEN_EVEN_BID_TURNS --open-even-bid-jitter-frac $OPEN_EVEN_BID_JITTER_FRAC"
+  OPEN_EVEN_BID_FLAGS="--open-even-bid-frac $OPEN_EVEN_BID_FRAC --open-even-bid-turns $OPEN_EVEN_BID_TURNS --open-even-bid-zero-frac $OPEN_EVEN_BID_ZERO_FRAC --open-even-bid-jitter-frac $OPEN_EVEN_BID_JITTER_FRAC --open-even-bid-max $OPEN_EVEN_BID_MAX --open-even-bid-tol $OPEN_EVEN_BID_TOL --open-even-bid-tries $OPEN_EVEN_BID_TRIES"
 fi
 export GEN_FLAGS="${GEN_FLAGS:---workers $WORKERS --games $GAMES --inflight $INFLIGHT --ramp-secs $RAMP_SECS $FROM_START_FLAG $HANDICAP_FLAG $HANDICAP_RANGE_FLAG $OPEN_EVEN_BID_FLAGS${ARB_GEN_FLAG:+ $ARB_GEN_FLAG}${TURN_CAP_FLAG:+ $TURN_CAP_FLAG}${MP_PROBS_FLAG:+ $MP_PROBS_FLAG}${RANDOM_MAP_FLAG:+ $RANDOM_MAP_FLAG}${WATER_FLAG:+ $WATER_FLAG}${STD_MAP_FLAG:+ $STD_MAP_FLAG} --lattice-sessions $LATTICE_SESSIONS --pw-c $PW_C --pw-alpha $PW_ALPHA --game-log --cuda-graph --energy-min-visits 0 --t1-min-visits $T1_MIN_VISITS --temp1 $TEMP1 $TEMP1_MIN_FRAC_FLAG $TEMP1_SCHED_FLAGS --dir1-frac $DIR1_FRAC $DIR1_EARLY_FLAG $EXPLORE_EXTRA_FLAGS $KEEP_TREE_FLAG $DRAIN_GAMES_FLAG --t2-cache-mb $T2_CACHE_MB --backup-p $BACKUP_P --t2-backfill $T2_BACKFILL}"
 export PW_SPEC="pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:"
-echo "=== cycle start: N1 $N1 eval_n1 $EVAL_N1 turn_cap $TURN_CAP arb_roster $ARB_ROSTER roster_mix $ROSTER_MIX eval_rosters ${EVAL_ROSTERS:-none} temp1 $TEMP1 early $TEMP1_EARLY/decay$TEMP1_DECAY greedy $TEMP1_GREEDY_TURN min_frac $TEMP1_MIN_FRAC dir1 $DIR1_FRAC traj_eps $TRAJ_EPS/$TRAJ_EPS_TEMP mask_dq $MASK_EXPLORE_DQ rpf $ROOTED_PRIOR_FLOOR rrot $ROOTED_CAP_ROTATE dprob $DECIDED_ROOTED_PROB boot_mp_until $BOOTSTRAP_MP_UNTIL t1_min $T1_MIN_VISITS t1_batch $T1_BATCH keep_tree $KEEP_TREE carryover $CARRYOVER drain $DRAIN_GAMES from_start $FROM_START handicap ${HANDICAP:-random} hrange ${HANDICAP_RANGE:-none} even_open $OPEN_EVEN_BID_FRAC/${OPEN_EVEN_BID_TURNS}t/j$OPEN_EVEN_BID_JITTER_FRAC open_money $OPEN_MONEY rmap_frac $RANDOM_MAP_FRAC rmaps $RANDOM_MAPS water_frac $WATER_FRAC wmaps $WATER_MAPS std_map_frac $STD_MAP_FRAC eval_std_map_frac $EVAL_STD_MAP_FRAC widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> "$D/cycle.log"
+echo "=== cycle start: N1 $N1 eval_n1 $EVAL_N1 turn_cap $TURN_CAP arb_roster $ARB_ROSTER roster_mix $ROSTER_MIX eval_rosters ${EVAL_ROSTERS:-none} temp1 $TEMP1 early $TEMP1_EARLY/decay$TEMP1_DECAY greedy $TEMP1_GREEDY_TURN min_frac $TEMP1_MIN_FRAC dir1 $DIR1_FRAC traj_eps $TRAJ_EPS/$TRAJ_EPS_TEMP mask_dq $MASK_EXPLORE_DQ rpf $ROOTED_PRIOR_FLOOR rrot $ROOTED_CAP_ROTATE rmaxs $ROOTED_SEARCH_MAX_SECS dprob $DECIDED_ROOTED_PROB boot_mp_until $BOOTSTRAP_MP_UNTIL t1_min $T1_MIN_VISITS t1_batch $T1_BATCH keep_tree $KEEP_TREE carryover $CARRYOVER drain $DRAIN_GAMES from_start $FROM_START handicap ${HANDICAP:-random} hrange ${HANDICAP_RANGE:-none} even_open $OPEN_EVEN_BID_FRAC/${OPEN_EVEN_BID_TURNS}t/z$OPEN_EVEN_BID_ZERO_FRAC/j$OPEN_EVEN_BID_JITTER_FRAC/max$OPEN_EVEN_BID_MAX open_money $OPEN_MONEY rmap_frac $RANDOM_MAP_FRAC rmaps $RANDOM_MAPS water_frac $WATER_FRAC wmaps $WATER_MAPS std_map_frac $STD_MAP_FRAC eval_std_map_frac $EVAL_STD_MAP_FRAC widening c $PW_C alpha $PW_ALPHA dc $PW_C_DEEP cpool $CORE_POOL cpew $CORE_POOL_EW bp $BACKUP_P even_bid $EVEN_BID_TARGET ($(date '+%m-%d %T'))" >> "$D/cycle.log"
 echo "===   GEN_FLAGS=$GEN_FLAGS" >> "$D/cycle.log"
 echo "===   OPEN_FLAGS=$OPEN_FLAGS" >> "$D/cycle.log"
 echo "===   SEARCH_FLAGS=$SEARCH_FLAGS" >> "$D/cycle.log"

@@ -141,19 +141,19 @@ const _: () = assert!(MLA2_REC_BYTES % 4 == 0);
 const _: () = assert!(MLAE_REC_BYTES % 4 == 0);
 
 /// Default `--roster-mix` weights for `--arb-roster` self-play.
-pub const DEFAULT_ROSTER_MIX: &str = "random:0.70,catalog:0.15,classic:0.10,asym4:0.05";
+pub const DEFAULT_ROSTER_MIX: &str = "techline_var:0.45,random:0.40,classic:0.10,asym4:0.05";
 
 /// Default normalized `(RosterKind, weight)` mix for `--arb-roster`.
 pub fn default_roster_mix() -> Vec<(RosterKind, f64)> {
     vec![
-        (RosterKind::Random, 0.70),
-        (RosterKind::Catalog, 0.15),
+        (RosterKind::TechlineVar, 0.45),
+        (RosterKind::Random, 0.40),
         (RosterKind::Classic, 0.10),
         (RosterKind::Asym4, 0.05),
     ]
 }
 
-/// Parse a `--roster-mix` specification (`"random:0.70,catalog:0.15,classic:0.10,asym4:0.05"`)
+/// Parse a `--roster-mix` specification (`"techline_var:0.45,random:0.40,classic:0.10,asym4:0.05"`)
 /// into normalized positive-weight `(RosterKind, weight)` pairs.
 pub fn parse_roster_mix(spec: &str) -> Result<Vec<(RosterKind, f64)>> {
     let mut out = Vec::new();
@@ -167,12 +167,13 @@ pub fn parse_roster_mix(spec: &str) -> Result<Vec<(RosterKind, f64)>> {
             anyhow!("invalid --roster-mix entry '{part}' (expected kind:weight)")
         })?;
         let kind = match kind_s.trim().to_ascii_lowercase().as_str() {
+            "techline_var" | "techline" => RosterKind::TechlineVar,
             "random" => RosterKind::Random,
             "catalog" => RosterKind::Catalog,
             "classic" => RosterKind::Classic,
             "asym4" => RosterKind::Asym4,
             other => bail!(
-                "unknown --roster-mix kind '{other}' (expected random|catalog|classic|asym4)"
+                "unknown --roster-mix kind '{other}' (expected techline_var|techline|random|catalog|classic|asym4)"
             ),
         };
         let w: f64 = w_s
@@ -656,9 +657,18 @@ pub struct GenConfig {
     pub open_even_bid_frac: f64,
     /// Number of opening turns played before applying even-bid (default `2`).
     pub open_even_bid_turns: u32,
+    /// Conditional fraction of even-bid games (`0.0..=1.0`, default `0.0`) that start at
+    /// Turn 0 (`h = 0`, `open_turns = 0`, screen `baseline = 3`) instead of `open_even_bid_turns`.
+    pub open_even_bid_zero_frac: f64,
     /// Fraction of even-bid openings (`0.0..=1.0`, `0.0` = off) that get `+-1` dollar cash
     /// jitter on top of the even bid for money-slope calibration.
     pub open_even_bid_jitter_frac: f64,
+    /// Reject even-bid openings with `|bid - baseline| > even_bid_screen_max` (`0` = off).
+    pub even_bid_screen_max: i16,
+    /// Reject even-bid openings with `|v_x - target| > even_bid_screen_tol` (`0.0` = off).
+    pub even_bid_screen_tol: f32,
+    /// Maximum even-bid screening retries before picking the closest candidate (min `1`).
+    pub even_bid_screen_tries: u32,
     /// Stepwise with a search at each commitment (above). Off (the default
     /// since 2026-10-10, user): one search a turn, then the turn is chosen
     /// by stepping down its lattice, each commitment sampled from the
@@ -680,6 +690,9 @@ pub struct GenConfig {
     pub rooted: RootedParams,
     /// The tier-2 phase's seconds (0 = no limit).
     pub rooted_secs: f64,
+    /// Per-search wall-time cap in seconds during the rooted T2 phase (`0.0` = no cap; default `20.0`).
+    /// Cleanly abandons any pathological tail straggler instead of stalling the whole generation.
+    pub rooted_search_max_secs: f64,
     /// If positive, the tier-2 phase searches this many nodes per tier-1
     /// record written by self-play, drawn at random from the queue (all of
     /// it if shorter), instead of the whole queue.
@@ -1939,6 +1952,10 @@ pub struct GenCounters {
     pub opening_turns: AtomicU64,
     /// Openings dropped for ending uneven (`even_open_tol`).
     pub open_rejects: AtomicU64,
+    /// Even-bid openings rejected by pre-screening (`even_bid_screen_max` / `even_bid_screen_tol`).
+    pub even_bid_rejects: AtomicU64,
+    /// Even-bid openings that exhausted `even_bid_screen_tries` and fell back to best candidate.
+    pub even_bid_fallbacks: AtomicU64,
     /// Games started from the opening pool (the rest played theirs inline).
     pub pooled: AtomicU64,
     /// Tier-1 records on partial-turn views (`view_min_visits`).
@@ -1955,6 +1972,8 @@ pub struct GenCounters {
     pub anchors: AtomicU64,
     pub rooted_unreached: AtomicU64,
     pub rooted_abandoned: AtomicU64,
+    /// Rooted T2 searches abandoned by the per-search wall-time cap (`rooted_search_max_secs`).
+    pub rooted_timed_out: AtomicU64,
     /// Energy-weighted rooted targets: sums of `Rooted::ediag`, of |weighted
     /// minus per-descent node value|, and the searches counted.
     pub rooted_ediag: std::sync::Mutex<[f64; 11]>,
@@ -1967,6 +1986,14 @@ enum DecidedState {
     Stopped,
 }
 
+/// Screening state carried across `Task::Opening` -> `Task::EvenBid` retries.
+struct EvenBidScreen {
+    attempt: u32,
+    baseline: i16,
+    open_turns: u32,
+    best: Option<(f32, MinionsState, i16, u64)>,
+}
+
 enum Task {
     Opening {
         lat: Lattice,
@@ -1974,12 +2001,11 @@ enum Task {
         left: u32,
         /// The value right after the last commitment (`even_open_tau`).
         v: f32,
-        /// When `true`, finish this opening with async `Task::EvenBid` (matching
-        /// `stepsp::lattice_even_bid` + optional `open_even_bid_jitter_frac`).
-        even_bid: bool,
+        /// When `Some`, finish this opening with async `Task::EvenBid` carrying its screen state.
+        even_bid: Option<EvenBidScreen>,
     },
     /// Asynchronous binary search matching `stepsp::lattice_even_bid` (`EVEN_BID_TARGET`),
-    /// followed by optional `+-1` dollar cash jitter (`open_even_bid_jitter_frac`).
+    /// followed by pre-screen filtering and optional `+-1` dollar cash jitter.
     EvenBid {
         base: MinionsState,
         salt: u64,
@@ -1994,6 +2020,7 @@ enum Task {
         /// True while a `Req::EvenBidValue` for `probe_state` is already in-flight or held in
         /// `t1_batch` `deferred`, preventing duplicate value requests on intervening rounds.
         probe_pending: bool,
+        screen: EvenBidScreen,
     },
     /// `started` of `n1` visits begun; `vis` those in flight. Stepwise:
     /// `step` commitments made, `recorded` the lattice node last recorded.
@@ -2028,6 +2055,8 @@ enum Task {
         /// Remaining queued keys for the same turn start (`lat.start`), run sequentially in this slot
         /// so `lat.trunk` and `T2Cache` entries stay hot without concurrent miss races.
         group_keys: Vec<Key>,
+        /// Wall-clock start time for the per-search `rooted_search_max_secs` straggler cap.
+        started_at: Instant,
     },
     /// Anchored turn choice: the rooted search whose turns the played turn
     /// is drawn from; `fallback` (the turn picked from the full search,
@@ -3224,14 +3253,14 @@ impl Worker<'_> {
         }
         if self.cfg.from_start && self.collect.is_none() {
             self.c.games.fetch_add(1, Relaxed);
-            let salt = self.fresh_salt();
-            let h = self.handicap();
-            let s = self.start_state(h, salt);
             if self.cfg.open_even_bid_frac > 0.0
                 && self.rng.gen::<f64>() < self.cfg.open_even_bid_frac
             {
-                return self.start_even_bid(s, self.cfg.open_even_bid_turns);
+                return self.start_even_bid_rolled();
             }
+            let salt = self.fresh_salt();
+            let h = self.handicap();
+            let s = self.start_state(h, salt);
             return self.start(s, 0);
         }
         if self.collect.is_none() {
@@ -3249,14 +3278,14 @@ impl Worker<'_> {
                 return Ok(self.search(s, None));
             }
         }
-        let salt = self.fresh_salt();
-        let h = self.handicap();
-        let s = self.start_state(h, salt);
         if self.cfg.open_even_bid_frac > 0.0
             && self.rng.gen::<f64>() < self.cfg.open_even_bid_frac
         {
-            return self.start_even_bid(s, self.cfg.open_even_bid_turns);
+            return self.start_even_bid_rolled();
         }
+        let salt = self.fresh_salt();
+        let h = self.handicap();
+        let s = self.start_state(h, salt);
         let cap_u32 = self.curriculum_cap();
         if self.cfg.open_turns_median > 0.0 {
             let max = cap_u32.saturating_sub(2).max(1);
@@ -3548,12 +3577,12 @@ impl Worker<'_> {
             at: 0,
             left: k,
             v: 0.5,
-            even_bid: false,
+            even_bid: None,
         })
     }
 
     /// Build an async `Task::EvenBid` binary search for `s` (matching `stepsp::lattice_even_bid`).
-    fn make_even_bid_task(s: &StepState) -> Task {
+    fn make_even_bid_task(s: &StepState, screen: EvenBidScreen) -> Task {
         let base = s.real_base();
         let target = even_bid_target(base.side);
         let lo = -EVEN_BID_MAX;
@@ -3571,14 +3600,36 @@ impl Worker<'_> {
             probe_state,
             probe_val: None,
             probe_pending: false,
+            screen,
         }
     }
 
+    /// Roll Turn-0 (`open_even_bid_zero_frac`: `h = 0`, `open_turns = 0`, `baseline = 3`) vs
+    /// N-turn (`h = handicap()`, `open_turns = open_even_bid_turns`, `baseline = 0`) even-bid start.
+    fn start_even_bid_rolled(&mut self) -> Result<Task> {
+        let is_zero = self.cfg.open_even_bid_zero_frac > 0.0
+            && self.rng.gen::<f64>() < self.cfg.open_even_bid_zero_frac;
+        let (h, open_turns, baseline) = if is_zero {
+            (0i16, 0u32, 3i16)
+        } else {
+            (self.handicap(), self.cfg.open_even_bid_turns, 0i16)
+        };
+        let salt = self.fresh_salt();
+        let s = self.start_state(h, salt);
+        let screen = EvenBidScreen {
+            attempt: 0,
+            baseline,
+            open_turns,
+            best: None,
+        };
+        self.start_even_bid(s, open_turns, screen)
+    }
+
     /// A game that plays `k` ordinal-sampled opening turns and then applies async `Task::EvenBid`.
-    fn start_even_bid(&mut self, s: StepState, k: u32) -> Result<Task> {
+    fn start_even_bid(&mut self, s: StepState, k: u32, screen: EvenBidScreen) -> Result<Task> {
         if k == 0 {
             let s = self.stamp_opening_cap(s);
-            return Ok(Self::make_even_bid_task(&s));
+            return Ok(Self::make_even_bid_task(&s, screen));
         }
         let mut lat = Lattice::new(s)?;
         lat.use_match_equity = self.use_match_equity;
@@ -3588,7 +3639,7 @@ impl Worker<'_> {
             at: 0,
             left: k,
             v: 0.5,
-            even_bid: true,
+            even_bid: Some(screen),
         })
     }
 
@@ -3714,9 +3765,11 @@ impl Worker<'_> {
                             return Ok(Next::Replace(self.fresh()?));
                         }
                         *left -= 1;
-                        if *left == 0 && *even_bid {
-                            let s = self.stamp_opening_cap(s);
-                            return Ok(Next::Replace(vec![Self::make_even_bid_task(&s)]));
+                        if *left == 0 {
+                            if let Some(screen) = even_bid.take() {
+                                let s = self.stamp_opening_cap(s);
+                                return Ok(Next::Replace(vec![Self::make_even_bid_task(&s, screen)]));
+                            }
                         }
                         if *left == 0
                             && self.cfg.even_open_tau > 0.0
@@ -3763,7 +3816,7 @@ impl Worker<'_> {
                             .filter(|&i| nd.kids[i].var == var && !nd.kids[i].dead)
                             .collect();
                         let vals: Vec<f32> = idx.iter().map(|&i| nd.kids[i].v).collect();
-                        let j = if !*even_bid && self.cfg.even_open_tau > 0.0 {
+                        let j = if even_bid.is_none() && self.cfg.even_open_tau > 0.0 {
                             // Keep it even: weight by closeness to 0.5.
                             let w: Vec<f64> = vals
                                 .iter()
@@ -3801,6 +3854,7 @@ impl Worker<'_> {
                 probe_state,
                 probe_val,
                 probe_pending,
+                screen,
             } => {
                 if self.draining && self.collect.is_none() {
                     return Ok(Next::Replace(Vec::new()));
@@ -3814,9 +3868,9 @@ impl Worker<'_> {
                 };
                 *probe_pending = false;
                 let yv = if base.side == 0 { v } else { 1.0 - v };
-                let done_x: Option<i16> = if v_lo.is_none() {
+                let done_xv: Option<(i16, f32)> = if v_lo.is_none() {
                     if yv < *target {
-                        Some(*lo)
+                        Some((*lo, yv))
                     } else {
                         *v_lo = Some(yv);
                         *probe_x = *hi;
@@ -3825,16 +3879,16 @@ impl Worker<'_> {
                     }
                 } else if v_hi.is_none() {
                     if yv >= *target {
-                        Some(*hi)
+                        Some((*hi, yv))
                     } else {
                         *v_hi = Some(yv);
                         if *hi - *lo <= 1 {
                             let vl = v_lo.expect("v_lo set");
-                            Some(if (vl - *target).abs() <= (*target - yv).abs() {
-                                *lo
+                            if (vl - *target).abs() <= (*target - yv).abs() {
+                                Some((*lo, vl))
                             } else {
-                                *hi
-                            })
+                                Some((*hi, yv))
+                            }
                         } else {
                             let mid = (*lo + *hi).div_euclid(2);
                             *probe_x = mid;
@@ -3853,11 +3907,11 @@ impl Worker<'_> {
                     if *hi - *lo <= 1 {
                         let vl = v_lo.expect("v_lo set");
                         let vh = v_hi.expect("v_hi set");
-                        Some(if (vl - *target).abs() <= (*target - vh).abs() {
-                            *lo
+                        if (vl - *target).abs() <= (*target - vh).abs() {
+                            Some((*lo, vl))
                         } else {
-                            *hi
-                        })
+                            Some((*hi, vh))
+                        }
                     } else {
                         let mid = (*lo + *hi).div_euclid(2);
                         *probe_x = mid;
@@ -3865,17 +3919,69 @@ impl Worker<'_> {
                         None
                     }
                 };
-                let Some(mut x) = done_x else {
+                let Some((x, v_x)) = done_xv else {
                     *probe_pending = true;
                     return Ok(Next::Wait(vec![Req::EvenBidValue]));
+                };
+                let max_bid = self.cfg.even_bid_screen_max;
+                let tol = self.cfg.even_bid_screen_tol;
+                let tries = self.cfg.even_bid_screen_tries.max(1);
+                let bid_excess = (x - screen.baseline).abs();
+                let val_err = (v_x - *target).abs();
+                let accepted =
+                    (max_bid <= 0 || bid_excess <= max_bid) && (tol <= 0.0 || val_err <= tol);
+                let (chosen_base, mut chosen_x, chosen_salt) = if accepted {
+                    (base.clone(), x, *salt)
+                } else {
+                    let bid_over = if max_bid > 0 {
+                        bid_excess.saturating_sub(max_bid) as f32
+                    } else {
+                        0.0
+                    };
+                    let val_over = if tol > 0.0 {
+                        (val_err - tol).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let cand_score =
+                        bid_over * 10.0 + val_over * 100.0 + (bid_excess as f32) * 0.1 + val_err;
+                    if screen.best.as_ref().is_none_or(|b| cand_score < b.0) {
+                        screen.best = Some((cand_score, base.clone(), x, *salt));
+                    }
+                    self.c.even_bid_rejects.fetch_add(1, Relaxed);
+                    screen.attempt += 1;
+                    if screen.attempt < tries {
+                        let fresh_salt = self.fresh_salt();
+                        let h_retry = if screen.open_turns == 0 {
+                            0
+                        } else {
+                            self.handicap()
+                        };
+                        let retry_s = self.start_state(h_retry, fresh_salt);
+                        let next_screen = EvenBidScreen {
+                            attempt: screen.attempt,
+                            baseline: screen.baseline,
+                            open_turns: screen.open_turns,
+                            best: screen.best.take(),
+                        };
+                        return Ok(Next::Replace(vec![self.start_even_bid(
+                            retry_s,
+                            next_screen.open_turns,
+                            next_screen,
+                        )?]));
+                    }
+                    self.c.even_bid_fallbacks.fetch_add(1, Relaxed);
+                    let (_, best_base, best_x, best_salt) =
+                        screen.best.take().expect("best candidate set");
+                    (best_base, best_x, best_salt)
                 };
                 if self.cfg.open_even_bid_jitter_frac > 0.0
                     && self.rng.gen::<f64>() < self.cfg.open_even_bid_jitter_frac
                 {
                     let d: i16 = if self.rng.gen::<bool>() { 1 } else { -1 };
-                    x = (x + d).clamp(-EVEN_BID_MAX, EVEN_BID_MAX);
+                    chosen_x = (chosen_x + d).clamp(-EVEN_BID_MAX, EVEN_BID_MAX);
                 }
-                let final_s = StepState::begin(&with_money_bid(base, x), *salt);
+                let final_s = StepState::begin(&with_money_bid(&chosen_base, chosen_x), chosen_salt);
                 if let Some(out) = self.collect.as_mut() {
                     out.push(final_s);
                     return Ok(Next::Replace(Vec::new()));
@@ -4184,7 +4290,17 @@ impl Worker<'_> {
                 r,
                 tw,
                 group_keys,
+                started_at,
             } => {
+                if self.cfg.rooted_search_max_secs > 0.0
+                    && started_at.elapsed().as_secs_f64() >= self.cfg.rooted_search_max_secs
+                {
+                    self.c.rooted_done.fetch_add(1, Relaxed);
+                    self.c.rooted_abandoned.fetch_add(1, Relaxed);
+                    self.c.rooted_timed_out.fetch_add(1, Relaxed);
+                    let next = self.next_rooted_after(lat, group_keys)?;
+                    return Ok(Next::Replace(next.into_iter().collect()));
+                }
                 let mut needs = Vec::new();
                 let twin_params = tw.filter(|t| t.1 != self.cfg.rooted.inflight).map(|t| {
                     let mut p = self.cfg.rooted.clone();
@@ -4196,6 +4312,15 @@ impl Worker<'_> {
                     twin_params.as_ref().unwrap_or(&self.cfg.rooted),
                     &mut needs,
                 )? {
+                    if self.cfg.rooted_search_max_secs > 0.0
+                        && started_at.elapsed().as_secs_f64() >= self.cfg.rooted_search_max_secs
+                    {
+                        self.c.rooted_done.fetch_add(1, Relaxed);
+                        self.c.rooted_abandoned.fetch_add(1, Relaxed);
+                        self.c.rooted_timed_out.fetch_add(1, Relaxed);
+                        let next = self.next_rooted_after(lat, group_keys)?;
+                        return Ok(Next::Replace(next.into_iter().collect()));
+                    }
                     return Ok(Next::Wait(
                         needs
                             .into_iter()
@@ -4423,6 +4548,7 @@ impl Worker<'_> {
                                     r: Rooted::new(at2),
                                     tw: Some((id, inf)),
                                     group_keys: Vec::new(),
+                                    started_at: Instant::now(),
                                 });
                             }
                         }
@@ -4432,6 +4558,7 @@ impl Worker<'_> {
                         r: Rooted::new(at),
                         tw,
                         group_keys,
+                        started_at: Instant::now(),
                     }));
                 }
                 None => {
@@ -4543,6 +4670,7 @@ impl Worker<'_> {
                                     r: Rooted::new(at2),
                                     tw: Some((id, inf)),
                                     group_keys: Vec::new(),
+                                    started_at: Instant::now(),
                                 });
                             }
                         }
@@ -4552,6 +4680,7 @@ impl Worker<'_> {
                         r: Rooted::new(at),
                         tw,
                         group_keys: Vec::new(),
+                        started_at: Instant::now(),
                     }));
                 }
                 None => {
@@ -8591,6 +8720,14 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     100.0 * crate::tier1::T2_COUNTS[1].load(Relaxed) as f64
                         / crate::tier1::T2_COUNTS[0].load(Relaxed).max(1) as f64,
                 );
+                let eb_rej = c.even_bid_rejects.load(Relaxed);
+                let eb_fb = c.even_bid_fallbacks.load(Relaxed);
+                if eb_rej > 0 || eb_fb > 0 {
+                    eprintln!(
+                        "  even-bid screen: rejects={eb_rej} fallbacks={eb_fb} games={}",
+                        c.games.load(Relaxed)
+                    );
+                }
                 let pcr_fast = c.pcr_fast_turns.load(Relaxed);
                 if pcr_fast > 0 {
                     let pcr_fv = c.pcr_fast_value_records.load(Relaxed);
@@ -9380,13 +9517,14 @@ fn rooted_phase_with(
                 last = Instant::now();
                 let el = t0.elapsed().as_secs_f64();
                 eprintln!(
-                    "  tier-2 phase {el:.0}s: {} searched ({:.1}/s), {} records, {} left, {} unreachable, {} abandoned; rank passes {} ({} done); expansions {:.0}/s, values {:.0}/s",
+                    "  tier-2 phase {el:.0}s: {} searched ({:.1}/s), {} records, {} left, {} unreachable, {} abandoned ({} timeout); rank passes {} ({} done); expansions {:.0}/s, values {:.0}/s",
                     c.rooted_done.load(Relaxed),
                     c.rooted_done.load(Relaxed) as f64 / el.max(1e-9),
                     c.t2_records.load(Relaxed) - t2_0,
                     rooted_pool.left(),
                     c.rooted_unreached.load(Relaxed),
                     c.rooted_abandoned.load(Relaxed),
+                    c.rooted_timed_out.load(Relaxed),
                     c.rank_passes.load(Relaxed),
                     c.rank_records.load(Relaxed),
                     (c.expansions.load(Relaxed) - ex0) as f64 / el.max(1e-9),
@@ -9537,7 +9675,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use anyhow::Result;
     use half::f16;
@@ -9546,19 +9684,20 @@ mod tests {
 
     use super::{
         atomic_tmp_path, boltzmann_q_tau, build_var_pool, canonical_roster_entry,
-        clamp_reset_turn_cap, decided_turn_ok, effective_temp1_dir1, encode_mla2_record,
-        encode_mlae_record, encode_msta_record, encode_turn_lv, generate, is_decided_turn,
-        latgen_mem_enabled, load_carryover, load_mvar, load_pool, make_worker, outcome_z, parse_mp_probs,
-        parse_roster_mix, pick_boltzmann_q, pick_root_child, played_turns, req_is_t1, rooted_phase,
-        save_carryover, save_mvar, save_pool, select_stage_balanced, t1_batch_should_send,
-        t1_quota_progress, terminal_winner_turn, var_early_mult_at, var_pool_quotas, CarriedGame,
-        CarryoverMeta, ChunkWriter, DecidedState, GenConfig, GenCounters, Next, Req, RootedGroup,
-        RootedPool, Task, VarPoolConfig, VarRec, Worker, WorkerAbortGuard, ARB_BIN_VERSION,
-        CARRYOVER_FLAG_ARB_ROSTER, CARRYOVER_MAGIC, CARRYOVER_VERSION, E_REC_BYTES,
-        E_REC_BYTES_S16, HANDICAP_MEAN, MLA2_MAGIC, MLA2_REC_BYTES, MLAE_MAGIC, MLAE_REC_BYTES,
-        MLRS_MAGIC, MLRS_REC_BYTES, MSTA_MAGIC, MSTA_REC_BYTES, MVAR_MAGIC, OLD_REC_BYTES,
-        OLD_REC_BYTES_S16, T2_KID_BYTES, T2_REC_BYTES, T2_REC_BYTES_S16, VAR_SRC_CHOSEN,
-        VAR_SRC_T1, VAR_SRC_T2,
+        clamp_reset_turn_cap, decided_turn_ok, default_roster_mix, effective_temp1_dir1,
+        encode_mla2_record, encode_mlae_record, encode_msta_record, encode_turn_lv, generate,
+        is_decided_turn, latgen_mem_enabled, load_carryover, load_mvar, load_pool, make_worker,
+        outcome_z, parse_mp_probs, parse_roster_mix, pick_boltzmann_q, pick_root_child,
+        played_turns, req_is_t1, rooted_phase, save_carryover, save_mvar, save_pool,
+        select_stage_balanced, t1_batch_should_send, t1_quota_progress, terminal_winner_turn,
+        var_early_mult_at, var_pool_quotas, CarriedGame, CarryoverMeta, ChunkWriter, DecidedState,
+        EvenBidScreen, GenConfig, GenCounters, Next, Req, RootedGroup, RootedPool, Task,
+        VarPoolConfig, VarRec, Worker, WorkerAbortGuard, ARB_BIN_VERSION,
+        CARRYOVER_FLAG_ARB_ROSTER, CARRYOVER_MAGIC, CARRYOVER_VERSION, DEFAULT_ROSTER_MIX,
+        E_REC_BYTES, E_REC_BYTES_S16, HANDICAP_MEAN, MLA2_MAGIC, MLA2_REC_BYTES, MLAE_MAGIC,
+        MLAE_REC_BYTES, MLRS_MAGIC, MLRS_REC_BYTES, MSTA_MAGIC, MSTA_REC_BYTES, MVAR_MAGIC,
+        OLD_REC_BYTES, OLD_REC_BYTES_S16, T2_KID_BYTES, T2_REC_BYTES, T2_REC_BYTES_S16,
+        VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
     };
     use crate::game::{
         Minions, MinionsState, LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES, STATE_BYTES_V2,
@@ -9566,8 +9705,8 @@ mod tests {
     };
     use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{
-        noisy_pick, ExpandOut, ExpandReq, Key, LatticeEval, Pending, RootedParams, ValueOut,
-        WalkParams, INHERIT_STATS, NONE,
+        noisy_pick, ExpandOut, ExpandReq, Key, Lattice, LatticeEval, Pending, Rooted, RootedParams,
+        ValueOut, WalkParams, INHERIT_STATS, NONE,
     };
     use crate::lattice_ort::{
         eval_lview_v2, eval_lview_v2_opt, set_probe_arb_roster, set_probe_lview_v2,
@@ -9759,7 +9898,11 @@ mod tests {
             random_handicap: false,
             open_even_bid_frac: 0.0,
             open_even_bid_turns: 2,
+            open_even_bid_zero_frac: 0.0,
             open_even_bid_jitter_frac: 0.0,
+            even_bid_screen_max: 0,
+            even_bid_screen_tol: 0.0,
+            even_bid_screen_tries: 8,
             step_search: false,
             step_n1: 0,
             step_temp: 1.0,
@@ -9768,6 +9911,7 @@ mod tests {
             step_uniform_frac: 0.0,
             rooted: RootedParams::default(),
             rooted_secs: 0.0,
+            rooted_search_max_secs: 0.0,
             rooted_per_t1: 0.0,
             rooted_stage_balance: false,
             rooted_tasks: 1,
@@ -13548,7 +13692,15 @@ mod tests {
             total_values: AtomicUsize::new(0),
         };
         let mut tasks = vec![
-            Worker::make_even_bid_task(&eb_start),
+            Worker::make_even_bid_task(
+                &eb_start,
+                EvenBidScreen {
+                    attempt: 0,
+                    baseline: 0,
+                    open_turns: 2,
+                    best: None,
+                },
+            ),
             wk.search(search_start, None),
         ];
         let mut deferred = Vec::new();
@@ -15292,7 +15444,25 @@ mod tests {
     fn arb24_mcar_v2_mvar_mopn_and_roster_mix() {
         let dir = tempdir().unwrap();
 
-        // 1. parse_roster_mix validation.
+        // 1. parse_roster_mix and DEFAULT_ROSTER_MIX validation.
+        let def_mix = parse_roster_mix(DEFAULT_ROSTER_MIX).unwrap();
+        assert_eq!(def_mix, default_roster_mix());
+        let def_weight = |k: RosterKind| {
+            def_mix
+                .iter()
+                .find(|&&(kk, _)| kk == k)
+                .map(|&(_, w)| w)
+                .unwrap()
+        };
+        assert!((def_weight(RosterKind::TechlineVar) - 0.45).abs() < 1e-6);
+        assert!((def_weight(RosterKind::Random) - 0.40).abs() < 1e-6);
+        assert!((def_weight(RosterKind::Classic) - 0.10).abs() < 1e-6);
+        assert!((def_weight(RosterKind::Asym4) - 0.05).abs() < 1e-6);
+
+        let alias_mix = parse_roster_mix("techline:0.5,catalog:0.5").unwrap();
+        assert_eq!(alias_mix[0].0, RosterKind::TechlineVar);
+        assert_eq!(alias_mix[1].0, RosterKind::Catalog);
+
         let mix = parse_roster_mix("random:0.70,catalog:0.15,classic:0.10,asym4:0.05").unwrap();
         let weight_of = |k: RosterKind| mix.iter().find(|&&(kk, _)| kk == k).map(|&(_, w)| w).unwrap();
         assert!((weight_of(RosterKind::Random) - 0.70).abs() < 1e-6);
@@ -15655,5 +15825,208 @@ mod tests {
         let pool_loaded = load_pool(&pool_path).unwrap();
         assert_eq!(pool_loaded.len(), 1);
         assert_eq!(pool_loaded[0].real_base(), kw_state);
+    }
+
+    /// Salt-keyed money-slope evaluator for deterministic `Task::EvenBid` pre-screen retry/fallback tests:
+    /// each distinct game salt gets a configurable `bias_yellow` from `biases[idx]`, yielding a
+    /// predictable equilibrium bid (`x ≈ round(bias_yellow / 0.05)`).
+    struct SequenceBiasEval {
+        biases: Vec<f32>,
+        seen: Mutex<Vec<u64>>,
+    }
+
+    impl SequenceBiasEval {
+        fn new(biases: Vec<f32>) -> Self {
+            Self {
+                biases,
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn bias_for(&self, salt: u64) -> f32 {
+            let mut g = self.seen.lock().unwrap();
+            let idx = match g.iter().position(|&s| s == salt) {
+                Some(i) => i,
+                None => {
+                    g.push(salt);
+                    g.len() - 1
+                }
+            };
+            self.biases[idx.min(self.biases.len() - 1)]
+        }
+    }
+
+    impl LatticeEval for SequenceBiasEval {
+        fn both(
+            &self,
+            reqs: &[ExpandReq],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let (outs, _) = HashLatticeEval.both(reqs, &[])?;
+            let vals = states
+                .iter()
+                .map(|s| {
+                    let real = s.real_base();
+                    let diff = f32::from(real.money[0]) - f32::from(real.money[1]);
+                    let bias = self.bias_for(s.salt);
+                    let yv = (0.5 + bias + 0.05 * diff).clamp(0.01, 0.99);
+                    let v = if real.side == 0 { yv } else { 1.0 - yv };
+                    ValueOut { v, trunk: None }
+                })
+                .collect();
+            Ok((outs, vals))
+        }
+    }
+
+    #[test]
+    fn open_even_bid_zero_frac_and_screen_retry_fallback() {
+        // 1. Turn-0 even_bid (`open_even_bid_zero_frac = 1.0`): starts at h=0 (zero cash inflation)
+        //    with screen baseline=3 and produces clean `[0, x]` / `[-x, 0]` Turn-0 states.
+        let td0 = tempdir().unwrap();
+        let mut cfg0 = base_cfg(td0.path().to_path_buf());
+        cfg0.from_start = true;
+        cfg0.handicap = Some(3);
+        cfg0.open_even_bid_frac = 1.0;
+        cfg0.open_even_bid_turns = 2;
+        cfg0.open_even_bid_zero_frac = 1.0;
+        cfg0.open_even_bid_jitter_frac = 0.0;
+        cfg0.even_bid_screen_max = 6;
+        cfg0.even_bid_screen_tol = 0.08;
+        cfg0.even_bid_screen_tries = 4;
+        create_dir_all(cfg0.out.join("t1")).unwrap();
+        create_dir_all(cfg0.out.join("t2")).unwrap();
+        let c0 = GenCounters::default();
+        let mut wk0 = make_worker(&cfg0, 3, false, 0, &cfg0.out.join("t1"), &cfg0.out.join("t2"), &c0);
+        // Check initial task directly: Turn-0 EvenBid has base money [0, 0] and baseline = 3.
+        let t0 = wk0.new_game().unwrap();
+        match &t0 {
+            Task::EvenBid { base, screen, .. } => {
+                assert_eq!(base.turn, 0);
+                assert_eq!(base.money, [0, 0], "Turn-0 even_bid must start with h=0 (no cash inflation)");
+                assert_eq!(screen.baseline, 3, "Turn-0 even_bid screen baseline must be 3");
+                assert_eq!(screen.open_turns, 0);
+            }
+            _ => panic!("expected Turn-0 Task::EvenBid when open_even_bid_zero_frac == 1.0"),
+        }
+        assert_eq!(c0.games.load(Relaxed), 1);
+
+        // Drive Turn-0 EvenBid with bias_yellow = 0.25 -> equilibrium x = +5, |5 - 3| = 2 <= 6 (accepts try 1).
+        let eval_ok = MoneySlopeEval { bias_yellow: 0.25 };
+        let opens0 = wk0.open_phase(&eval_ok, 4).unwrap();
+        assert_eq!(opens0.len(), 4);
+        for st in &opens0 {
+            let real = st.real_base();
+            assert_eq!(real.turn, 0);
+            assert_eq!(
+                real.money[0].min(real.money[1]),
+                0,
+                "Turn-0 even_bid must produce clean [0, x] or [-x, 0] with zero cash inflation (got {:?})",
+                real.money
+            );
+            assert_eq!(real.money[1], 5);
+        }
+        assert_eq!(c0.even_bid_rejects.load(Relaxed), 0);
+        assert_eq!(c0.even_bid_fallbacks.load(Relaxed), 0);
+
+        // 2. Retry until accepted (attempt 0: x=15 -> |15-3|=12 > 6 rejected; attempt 1: x=4 -> |4-3|=1 <= 6 accepted).
+        //    Verify `c.games` is NOT double-incremented on retries.
+        let td1 = tempdir().unwrap();
+        let mut cfg1 = base_cfg(td1.path().to_path_buf());
+        cfg1.from_start = true;
+        cfg1.open_even_bid_frac = 1.0;
+        cfg1.open_even_bid_zero_frac = 1.0;
+        cfg1.even_bid_screen_max = 6;
+        cfg1.even_bid_screen_tol = 0.08;
+        cfg1.even_bid_screen_tries = 4;
+        create_dir_all(cfg1.out.join("t1")).unwrap();
+        create_dir_all(cfg1.out.join("t2")).unwrap();
+        let c1 = GenCounters::default();
+        let mut wk1 = make_worker(&cfg1, 3, false, 0, &cfg1.out.join("t1"), &cfg1.out.join("t2"), &c1);
+        let eval_retry = SequenceBiasEval::new(vec![0.75, 0.20]);
+        let mut tasks = vec![wk1.new_game().unwrap()];
+        let mut deferred = Vec::new();
+        let mut final_search: Option<StepState> = None;
+        for _ in 0..200 {
+            let f = wk1.submit_round(&mut tasks, &mut deferred, &eval_retry).unwrap();
+            if !f.idle {
+                wk1.feed(&mut tasks, f).unwrap();
+            }
+            if let Some(Task::Search { t1, .. }) = tasks.first() {
+                final_search = Some(t1.nodes[0].state.clone());
+                break;
+            }
+        }
+        let fs1 = final_search.expect("retry must converge into Task::Search");
+        assert_eq!(fs1.real_base().money, [0, 4], "accepted retry candidate must have x=4");
+        assert_eq!(c1.games.load(Relaxed), 1, "retry must not double-increment c.games");
+        assert_eq!(c1.even_bid_rejects.load(Relaxed), 1);
+        assert_eq!(c1.even_bid_fallbacks.load(Relaxed), 0);
+
+        // 3. Exhaust all `tries = 3` (x=15, x=11, x=13 against baseline=3, max=6) -> picks closest candidate (x=11).
+        let td2 = tempdir().unwrap();
+        let mut cfg2 = base_cfg(td2.path().to_path_buf());
+        cfg2.from_start = true;
+        cfg2.open_even_bid_frac = 1.0;
+        cfg2.open_even_bid_zero_frac = 1.0;
+        cfg2.even_bid_screen_max = 6;
+        cfg2.even_bid_screen_tol = 0.08;
+        cfg2.even_bid_screen_tries = 3;
+        create_dir_all(cfg2.out.join("t1")).unwrap();
+        create_dir_all(cfg2.out.join("t2")).unwrap();
+        let c2 = GenCounters::default();
+        let mut wk2 = make_worker(&cfg2, 3, false, 0, &cfg2.out.join("t1"), &cfg2.out.join("t2"), &c2);
+        // Biases 0.75 -> x=15, 0.55 -> x=11 (closest to baseline 3!), 0.65 -> x=13.
+        let eval_fb = SequenceBiasEval::new(vec![0.75, 0.55, 0.65]);
+        let mut tasks2 = vec![wk2.new_game().unwrap()];
+        let mut deferred2 = Vec::new();
+        let mut fb_search: Option<StepState> = None;
+        for _ in 0..300 {
+            let f = wk2.submit_round(&mut tasks2, &mut deferred2, &eval_fb).unwrap();
+            if !f.idle {
+                wk2.feed(&mut tasks2, f).unwrap();
+            }
+            if let Some(Task::Search { t1, .. }) = tasks2.first() {
+                fb_search = Some(t1.nodes[0].state.clone());
+                break;
+            }
+        }
+        let fs2 = fb_search.expect("fallback must converge into Task::Search");
+        assert_eq!(
+            fs2.real_base().money,
+            [0, 11],
+            "fallback must pick the closest candidate (x=11) among (15, 11, 13)"
+        );
+        assert_eq!(c2.games.load(Relaxed), 1, "fallback retries must not double-increment c.games");
+        assert_eq!(c2.even_bid_rejects.load(Relaxed), 3);
+        assert_eq!(c2.even_bid_fallbacks.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn rooted_search_max_secs_abandons_straggler() {
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.rooted_search_max_secs = 0.01;
+        create_dir_all(cfg.out.join("t1")).unwrap();
+        create_dir_all(cfg.out.join("t2")).unwrap();
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 3, false, 0, &cfg.out.join("t1"), &cfg.out.join("t2"), &c);
+        let st = StepState::begin(&MinionsState::with_bid(3), 0x71E0_0001);
+        let lat = Lattice::new(st).unwrap();
+        let mut task = Task::Rooted {
+            lat,
+            r: Rooted::new(0),
+            tw: None,
+            group_keys: Vec::new(),
+            started_at: Instant::now() - Duration::from_secs(1),
+        };
+        let next = wk.advance(&mut task).unwrap();
+        assert!(
+            matches!(next, Next::Replace(ref v) if v.is_empty()),
+            "expired rooted search must cleanly abandon and replace with empty when queue is empty"
+        );
+        assert_eq!(c.rooted_done.load(Relaxed), 1);
+        assert_eq!(c.rooted_abandoned.load(Relaxed), 1);
+        assert_eq!(c.rooted_timed_out.load(Relaxed), 1);
+        assert_eq!(c.t2_records.load(Relaxed), 0, "abandoned straggler must not write partial T2 record");
     }
 }

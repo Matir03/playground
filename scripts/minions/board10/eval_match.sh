@@ -11,7 +11,7 @@
 D=data/models/minions/board10
 S7=scripts/minions/lattice537
 export MINIONS_N=10
-export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.46}
+export EVEN_BID_TARGET=${EVEN_BID_TARGET:-0.50}
 export STEPS_HANDOFF_BUDGET=${STEPS_HANDOFF_BUDGET:-64}
 export STEPS_FATE_DISPROVE=${STEPS_FATE_DISPROVE:-1}
 export STEPS_LEGAL=${STEPS_LEGAL:-1}
@@ -44,9 +44,9 @@ EVAL_ROSTERS_EFF=""
 ROSTER_ARGS=()
 if [ "$ARB_ROSTER" = 1 ]; then
   if is_arb_net "$D/nets/gen$g" && is_arb_net "$D/nets/gen$c"; then
-    CP=${CHECK_PAIRS:-18}
-    EVAL_ROSTERS_EFF="${EVAL_ROSTERS:-classic:1,asym4:1,random:1}"
-    CHUNK_PAIRS_DEFAULT=18
+    CP=${CHECK_PAIRS:-20}
+    EVAL_ROSTERS_EFF="${EVAL_ROSTERS:-techline_var:2,random:2,classic:1}"
+    CHUNK_PAIRS_DEFAULT=20
   else
     echo "  eval-rosters: legacy net in pair (gen $g vs champion gen $c); omitting --eval-rosters (classic-only)"
     CP=${CHECK_PAIRS:-16}
@@ -67,7 +67,12 @@ if [ "$WATER_MAPS" = 1 ]; then
 else
   EVAL_STD_MAP_FRAC="${EVAL_STD_MAP_FRAC:-0}"
 fi
-OPEN_ARGS=(--opening-turns 2 --even-bid)
+EVAL_BID_MAX=${EVAL_BID_MAX:-4}
+EVAL_BID_TOL=${EVAL_BID_TOL:-0.08}
+EVAL_SCREEN_N1=${EVAL_SCREEN_N1:-64}
+EVAL_SCREEN_TOL=${EVAL_SCREEN_TOL:-0.15}
+EVAL_SCREEN_TRIES=${EVAL_SCREEN_TRIES:-6}
+OPEN_ARGS=(--opening-turns 2 --even-bid --eval-bid-max "$EVAL_BID_MAX" --eval-bid-tol "$EVAL_BID_TOL" --eval-screen-n1 "$EVAL_SCREEN_N1" --eval-screen-tol "$EVAL_SCREEN_TOL" --eval-screen-tries "$EVAL_SCREEN_TRIES")
 if [ "$WATER_MAPS" = 1 ]; then
   OPEN_ARGS+=(--water-maps)
 elif [ "$RANDOM_MAPS" = 1 ]; then
@@ -123,7 +128,7 @@ for line in open(sys.argv[1]):
     else:
         st[2] += 1
 parts = []
-for k in ("classic", "asym4", "catalog", "random"):
+for k in ("techline_var", "random", "classic", "asym4", "catalog"):
     if k in by:
         a, b, d = by[k]
         n = a + b + d
