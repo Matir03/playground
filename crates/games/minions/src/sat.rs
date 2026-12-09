@@ -320,7 +320,7 @@ impl TurnSat {
         let mut next_ev = 2 * nf + ne;
         if allow_exile {
             for f in t.friends.iter_mut() {
-                if !base.stats(f.unit).necromancer {
+                if !base.stats_for(0, f.unit).necromancer {
                     f.ev_exile = next_ev;
                     next_ev += 1;
                 }
@@ -355,7 +355,7 @@ impl TurnSat {
         // Fates.
         for i in 0..ne {
             let unit = t.enemies[i].unit;
-            let st = base.stats(unit);
+            let st = base.stats_for(1, unit);
             let stay = t.var();
             // The enemy necromancer is never killed in a lattice: a turn that
             // can kill it is terminal and has none.
@@ -370,7 +370,7 @@ impl TurnSat {
         let enemies_bb = base.side_bb(1);
         for fi in 0..nf {
             let (o, unit) = (t.friends[fi].cell, t.friends[fi].unit);
-            let st = base.stats(unit);
+            let st = base.stats_for(0, unit);
             let stay = t.var();
             let exiled = if allow_exile && !st.necromancer {
                 t.var()
@@ -491,7 +491,7 @@ impl TurnSat {
                 if near.is_empty() {
                     continue;
                 }
-                let est = base.stats(t.enemies[ei].unit);
+                let est = base.stats_for(1, t.enemies[ei].unit);
                 let count = if is_flurry_dmg {
                     budget.min(est.defense as usize)
                 } else if multi_stars > 0 && est.persistent {
@@ -635,7 +635,7 @@ impl TurnSat {
         }
         // Damage and fates.
         for ei in 0..ne {
-            let est = base.stats(t.enemies[ei].unit);
+            let est = base.stats_for(1, t.enemies[ei].unit);
             let def = est.defense as usize;
             let persistent = est.persistent;
             let [stay, kill, uns] = t.enemies[ei].fate;
@@ -643,7 +643,7 @@ impl TurnSat {
             let mut dmg_first: Vec<i32> = Vec::new();
             let mut bounce: Vec<(i32, usize)> = Vec::new();
             for fi in 0..nf {
-                let fst = base.stats(t.friends[fi].unit);
+                let fst = base.stats_for(0, t.friends[fi].unit);
                 for (e, vars) in &t.friends[fi].att {
                     if *e != ei {
                         continue;
@@ -1023,7 +1023,7 @@ impl TurnSat {
                     evs.push((f.ev_move, m));
                 }
             }
-            let fst = self.base.stats(f.unit);
+            let fst = self.base.stats_for(0, f.unit);
             let is_flurry_dmg = fst.flurry && matches!(fst.attack, Attack::Damage(_));
             for &(e, ref vars) in &f.att {
                 let count = vars.iter().filter(|&&v| self.val(v)).count();
@@ -1260,7 +1260,7 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
                 if !has(exiled, c) {
                     return Err(format!("friend from {c} not exiled"));
                 }
-                if base.stats(u).blink && (base.pstate[c as usize] & EXHAUSTED == 0) {
+                if base.stats_for(0, u).blink && (base.pstate[c as usize] & EXHAUSTED == 0) {
                     if let Some(slot) = u.reinforcement_slot() {
                         blinked[slot] += 1;
                     }
@@ -1312,7 +1312,9 @@ mod tests {
     use crate::game::encode_cell;
     use crate::map::idx;
     use crate::units::{
-        UnitDef, UnitTable, CAT_SORCERER, CAT_WIGHT, CLASSIC_SKELETON, CLASSIC_WARG,
+        NecroSpec, UnitDef, UnitTable, CAT_SORCERER, CAT_WIGHT, CLASSIC_SKELETON, CLASSIC_WARG,
+        NECRO_ARCANE, NECRO_BASIC, NECRO_DEADLY, NECRO_FLURRY, NECRO_MOUNTED, NECRO_RANGED,
+        NECRO_ZOMBIE, NUM_BUYABLE,
     };
 
     /// (2026-11-11) Hunts slow SAT calls on random openings (CPU only): `SAT_HUNT_POS` positions after `SAT_HUNT_TURNS`
@@ -1369,7 +1371,10 @@ mod tests {
             if fill > 0.0 {
                 let base = &mut std::sync::Arc::make_mut(&mut base).state;
                 let pieces: Vec<u8> = (0..NUM_CELLS)
-                    .filter(|&c| base.cells[c] != 0 && !base.stats(base.piece_at(c as u8).unwrap().1).necromancer)
+                    .filter(|&c| {
+                        base.piece_at(c as u8)
+                            .is_some_and(|(sd, u)| !base.stats_for(sd, u).necromancer)
+                    })
                     .map(|c| base.cells[c])
                     .collect();
                 for c in 0..NUM_CELLS {
@@ -1391,7 +1396,12 @@ mod tests {
                         break;
                     }
                     // among the enemies killable on their own, a random subset of size frac (i+1)/6 x kills x |K|
-                    let cand: Vec<u8> = ts.enemies.iter().filter(|e| !base.stats(e.unit).necromancer).map(|e| e.cell).collect();
+                    let cand: Vec<u8> = ts
+                        .enemies
+                        .iter()
+                        .filter(|e| !base.stats_for(1, e.unit).necromancer)
+                        .map(|e| e.cell)
+                        .collect();
                     let killable: Vec<u8> = cand
                         .into_iter()
                         .filter(|&c| matches!(ts.complete(&[Fix::Fate { cell: c, t: TARGET_KILL }]), SatResult::Witness(..)))
@@ -1429,8 +1439,8 @@ mod tests {
                         if rng.gen_bool(0.15) {
                             match base.piece_at(c) {
                                 Some((0, _)) => q.moves[c as usize] = rng.gen_range(0..N_OFFSETS as u8),
-                                Some((_, u)) => {
-                                    let st = base.stats(u);
+                                Some((sd, u)) => {
+                                    let st = base.stats_for(sd, u);
                                     let ok: Vec<u8> = [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON]
                                         .into_iter()
                                         .filter(|&t| !(t == TARGET_UNSUMMON && st.persistent) && !(t == TARGET_KILL && st.necromancer))
@@ -1577,11 +1587,12 @@ mod tests {
             let mut fate = None;
             if let MinionsMove::Attack { from, to } | MinionsMove::AttackSplit { from, to, .. } = m
             {
-                let (_, au) = s.piece_at(from).unwrap();
-                let (_, tu) = s.piece_at(to).unwrap();
+                let (asd, au) = s.piece_at(from).unwrap();
+                let (tsd, tu) = s.piece_at(to).unwrap();
                 fate = Some((
                     to,
-                    matches!(s.stats(au).attack, Attack::Unsummon(_)) && !s.stats(tu).persistent,
+                    matches!(s.stats_for(asd, au).attack, Attack::Unsummon(_))
+                        && !s.stats_for(tsd, tu).persistent,
                 ));
             }
             s = Minions::apply(&s, &m);
@@ -1774,8 +1785,8 @@ mod tests {
                             Some((0, _)) => q.moves[c as usize] = rng.gen_range(0..N_OFFSETS as u8),
                             // Only fates a lattice offers: no unsummon of a
                             // persistent unit, no necromancer kill.
-                            Some((_, u)) => {
-                                let st = base.stats(u);
+                            Some((sd, u)) => {
+                                let st = base.stats_for(sd, u);
                                 let ok: Vec<u8> = [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON]
                                     .into_iter()
                                     .filter(|&t| {
@@ -1905,7 +1916,7 @@ mod tests {
         );
 
         let friend = cells(base.side_bb(0))
-            .find(|&c| base.piece_at(c).is_some_and(|(_, u)| !base.stats(u).necromancer))
+            .find(|&c| base.piece_at(c).is_some_and(|(sd, u)| !base.stats_for(sd, u).necromancer))
             .expect("non-necromancer friend");
         let exile_fix = [Fix::Move {
             cell: friend,
@@ -2115,5 +2126,108 @@ mod tests {
             SatResult::Refuted(r) => panic!("expected SAT sorcerer persistent kill, refuted: {r:?}"),
             SatResult::Unknown => panic!("unexpected Unknown on sorcerer persistent kill"),
         }
+    }
+
+    #[test]
+    fn turn_sat_all_necro_variants_deadly_ranged_flurry_mounted() {
+        let blank = |necros: [NecroSpec; 2]| {
+            let mut s = MinionsState::default().with_necros(necros);
+            s.cells.fill(0);
+            s.pstate.fill(0);
+            s.reinforcements = [[0; NUM_BUYABLE]; 2];
+            s.turn = 2;
+            s.spawn_locked = false;
+            s
+        };
+
+        // 1. Deadly (`Damage(10)`): cannot unsummon Zombie, CAN kill 4-HP Ghost solo.
+        let mut s_dead = blank([NECRO_DEADLY, NECRO_BASIC]);
+        let n0 = idx(2, 2);
+        let z1 = idx(3, 2);
+        let g1 = idx(2, 3);
+        s_dead.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_dead.cells[z1 as usize] = encode_cell(1, Unit::ZOMBIE);
+        s_dead.cells[g1 as usize] = encode_cell(1, Unit::GHOST);
+        s_dead.cells[idx(5, 5) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut ts_dead = TurnSat::new(&s_dead);
+        assert!(
+            matches!(
+                ts_dead.complete(&[Fix::Fate { cell: z1, t: TARGET_UNSUMMON }]),
+                SatResult::Refuted(_)
+            ),
+            "Deadly Necro cannot unsummon"
+        );
+        assert!(
+            matches!(
+                ts_dead.complete(&[Fix::Fate { cell: g1, t: TARGET_KILL }]),
+                SatResult::Witness(..)
+            ),
+            "Deadly Necro deals 10 dmg and kills 4-HP Ghost"
+        );
+
+        // 2. Ranged (`rng=2`) hits distance-2 Zombie on classic range-1 roster.
+        let mut s_rng = blank([NECRO_RANGED, NECRO_ARCANE]);
+        let z2 = idx(4, 2);
+        s_rng.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_rng.cells[z2 as usize] = encode_cell(1, Unit::ZOMBIE);
+        s_rng.cells[idx(5, 5) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut ts_rng = TurnSat::new(&s_rng);
+        assert!(matches!(
+            ts_rng.complete(&[
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Fate { cell: z2, t: TARGET_UNSUMMON },
+            ]),
+            SatResult::Witness(..)
+        ));
+
+        // 3. Flurry (`***`, flying) crosses water and unsummons 3 Zombies in one turn.
+        let mut s_fl = blank([NECRO_FLURRY, NECRO_ZOMBIE]);
+        let w = idx(3, 2);
+        let (e1, e2, e3) = (idx(4, 2), idx(3, 3), idx(3, 1));
+        s_fl.water = bit(w);
+        s_fl.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_fl.cells[e1 as usize] = encode_cell(1, Unit::ZOMBIE);
+        s_fl.cells[e2 as usize] = encode_cell(1, Unit::ZOMBIE);
+        s_fl.cells[e3 as usize] = encode_cell(1, Unit::ZOMBIE);
+        s_fl.cells[idx(5, 5) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut ts_fl = TurnSat::new(&s_fl);
+        let res = ts_fl.complete(&[
+            Fix::Fate { cell: e1, t: TARGET_UNSUMMON },
+            Fix::Fate { cell: e2, t: TARGET_UNSUMMON },
+            Fix::Fate { cell: e3, t: TARGET_UNSUMMON },
+        ]);
+        match res {
+            SatResult::Witness(_, acts) => {
+                let mut cur = s_fl.clone();
+                for mv in &acts {
+                    assert!(Minions::is_legal(&cur, mv));
+                    cur = Minions::apply(&cur, mv);
+                }
+                assert_eq!(cur.reinforcements[1][0], 3);
+            }
+            SatResult::Refuted(_) => panic!("expected Flurry 3x unsummon witness, got Refuted"),
+            SatResult::Unknown => panic!("expected Flurry 3x unsummon witness, got Unknown"),
+        }
+
+        // 4. Mounted (`spd=2, lumbering`) can move 2 hexes, CANNOT move+attack.
+        let mut s_mt = blank([NECRO_MOUNTED, NECRO_BASIC]);
+        let dest = idx(4, 2);
+        let z_adj = idx(5, 2);
+        s_mt.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_mt.cells[z_adj as usize] = encode_cell(1, Unit::ZOMBIE);
+        s_mt.cells[idx(5, 5) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut ts_mt = TurnSat::new(&s_mt);
+        let k_dest = offset_index(n0, dest).unwrap();
+        assert!(matches!(
+            ts_mt.complete(&[Fix::Move { cell: n0, k: k_dest }]),
+            SatResult::Witness(..)
+        ));
+        assert!(matches!(
+            ts_mt.complete(&[
+                Fix::Move { cell: n0, k: k_dest },
+                Fix::Fate { cell: z_adj, t: TARGET_UNSUMMON },
+            ]),
+            SatResult::Refuted(_)
+        ));
     }
 }

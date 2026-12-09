@@ -690,10 +690,10 @@ impl MinionsModel {
         let ground = FULL & !(enemy | state.water);
         let mut out = vec![0u64; NUM_CELLS];
         for c in bitboard::cells(live.moves) {
-            let Some((_, unit)) = state.piece_at(c) else {
+            let Some((sd, unit)) = state.piece_at(c) else {
                 continue;
             };
-            let st = state.stats(unit);
+            let st = state.stats_for(sd, unit);
             let pass = if st.flying { FULL } else { ground };
             // Empty *or* friendly-occupied: a hex whose occupant is itself
             // declared to move away is a legal destination, and the realizer's
@@ -717,11 +717,11 @@ impl MinionsModel {
     fn target_options(state: &MinionsState, live: &LiveMask) -> Vec<u8> {
         let mut out = vec![0u8; NUM_CELLS];
         for c in bitboard::cells(live.targets) {
-            let Some((_, unit)) = state.piece_at(c) else {
+            let Some((sd, unit)) = state.piece_at(c) else {
                 continue;
             };
             let mut m = 0b011; // stay, kill
-            if !state.stats(unit).persistent {
+            if !state.stats_for(sd, unit).persistent {
                 m |= 1 << TARGET_UNSUMMON;
             }
             out[c as usize] = m;
@@ -742,7 +742,7 @@ impl MinionsModel {
             }
             let slot = u.reinforcement_slot().expect("buyable");
             if state.reinforcements[me][slot] > 0
-                || (state.can_buy(state.side, u) && state.stats(u).cost <= state.money[me])
+                || (state.can_buy(state.side, u) && state.buyable_stats(u).cost <= state.money[me])
             {
                 m |= 1 << u.0;
             }
@@ -2952,7 +2952,7 @@ mod tests {
                     "offered an enemy-held destination"
                 );
                 assert!(
-                    dist(c, d) <= s.stats(unit).speed as u32,
+                    dist(c, d) <= s.stats_for(me, unit).speed as u32,
                     "offered a destination beyond the unit's speed"
                 );
             }
@@ -2969,9 +2969,9 @@ mod tests {
         let opts = MinionsModel::target_options(&s, &live);
         assert_eq!(opts[ghost as usize] & (1 << TARGET_UNSUMMON), 0);
         for c in bitboard::cells(live.targets) {
-            let (_, u) = s.piece_at(c).unwrap();
+            let (sd, u) = s.piece_at(c).unwrap();
             let offered = opts[c as usize] & (1 << TARGET_UNSUMMON) != 0;
-            assert_eq!(offered, !s.stats(u).persistent, "cell {c}");
+            assert_eq!(offered, !s.stats_for(sd, u).persistent, "cell {c}");
             assert!(
                 opts[c as usize] & (1 << TARGET_KILL) != 0,
                 "kill is always offered"
@@ -3004,7 +3004,7 @@ mod tests {
             assert!(
                 m & (1 << u.0) != 0,
                 "{} should be affordable",
-                s.stats(u).name
+                s.buyable_stats(u).name
             );
         }
     }
@@ -3108,11 +3108,11 @@ mod tests {
                     continue;
                 }
                 let d = MOVE_DEST[c][kk as usize];
-                let Some((_, unit)) = s.piece_at(c as u8) else {
+                let Some((sd, unit)) = s.piece_at(c as u8) else {
                     continue;
                 };
                 assert!(
-                    d != NO_CELL && dist(c as u8, d) <= s.stats(unit).speed as u32,
+                    d != NO_CELL && dist(c as u8, d) <= s.stats_for(sd, unit).speed as u32,
                     "declared a destination beyond the unit's speed"
                 );
             }

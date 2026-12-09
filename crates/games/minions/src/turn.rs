@@ -74,7 +74,7 @@ use crate::game::{
     PHASE_SPAWN,
 };
 use crate::map::{cell_name, dist, NO_CELL, NUM_CELLS};
-use crate::units::{Attack, RosterRef, Unit, BUYABLE};
+use crate::units::{Attack, Unit, BUYABLE};
 use playground_core::{Game, Outcome};
 
 /// No declared move for this cell.
@@ -451,11 +451,11 @@ impl TurnSpec {
                     // must stay `TARGET_STAY`.
                     let before = cur.piece_at(to);
                     let after = Minions::apply(&cur, &mv);
-                    if let Some((_, def_u)) = before {
+                    if let Some((def_sd, def_u)) = before {
                         if after.piece_at(to) != before {
-                            let unsummon = !cur.stats(def_u).persistent
-                                && cur.piece_at(from).is_some_and(|(_, u)| {
-                                    matches!(cur.stats(u).attack, Attack::Unsummon(_))
+                            let unsummon = !cur.stats_for(def_sd, def_u).persistent
+                                && cur.piece_at(from).is_some_and(|(att_sd, u)| {
+                                    matches!(cur.stats_for(att_sd, u).attack, Attack::Unsummon(_))
                                 });
                             spec.targets[to as usize] = if unsummon {
                                 TARGET_UNSUMMON
@@ -499,7 +499,7 @@ impl TurnSpec {
             if side != me {
                 continue;
             }
-            let st = state.stats(unit);
+            let st = state.stats_for(side, unit);
             let pass = if st.flying {
                 FULL
             } else {
@@ -523,8 +523,8 @@ impl TurnSpec {
         }
 
         for c in cells(enemy) {
-            let (_, unit) = state.piece_at(c).expect("enemy bitboard is in sync");
-            let can_unsummon = !state.stats(unit).persistent;
+            let (esd, unit) = state.piece_at(c).expect("enemy bitboard is in sync");
+            let can_unsummon = !state.stats_for(esd, unit).persistent;
             s.targets[c as usize] = match rng.gen_range(0..3u8) {
                 0 => TARGET_STAY,
                 1 => TARGET_KILL,
@@ -543,7 +543,7 @@ impl TurnSpec {
                     if !state.roster.is_occupied(u) {
                         return false;
                     }
-                    let st = state.stats(u);
+                    let st = state.buyable_stats(u);
                     if is_water && !st.flying {
                         return false;
                     }
@@ -557,7 +557,7 @@ impl TurnSpec {
             }
             let u = affordable[rng.gen_range(0..affordable.len())];
             s.spawns[at as usize] = u.0;
-            purse = purse.saturating_sub(state.stats(u).cost);
+            purse = purse.saturating_sub(state.buyable_stats(u).cost);
         }
         s
     }
@@ -802,11 +802,17 @@ fn empty_bb(s: &MinionsState) -> Bb {
 /// *persistent* unit it deals 1, which can be the finishing blow: a ghost
 /// (defense 4) dies to a serpent's 3 plus a necromancer's 1.
 #[inline]
-pub(crate) fn kill_damage_against(roster: RosterRef, attacker: Unit, target: Unit) -> u8 {
-    match roster.stats(attacker).attack {
+pub(crate) fn kill_damage_against(
+    state: &MinionsState,
+    att_side: u8,
+    attacker: Unit,
+    def_side: u8,
+    target: Unit,
+) -> u8 {
+    match state.stats_for(att_side, attacker).attack {
         Attack::Damage(d) => d,
         Attack::Unsummon(k) => {
-            if roster.stats(target).persistent {
+            if state.stats_for(def_side, target).persistent {
                 k
             } else {
                 0
@@ -816,12 +822,19 @@ pub(crate) fn kill_damage_against(roster: RosterRef, attacker: Unit, target: Uni
 }
 
 #[inline]
-fn can_exile_hit(roster: RosterRef, attacker: Unit, target: Unit, want_target: u8) -> bool {
+fn can_exile_hit(
+    state: &MinionsState,
+    att_side: u8,
+    attacker: Unit,
+    def_side: u8,
+    target: Unit,
+    want_target: u8,
+) -> bool {
     match want_target {
-        TARGET_KILL => kill_damage_against(roster, attacker, target) > 0,
+        TARGET_KILL => kill_damage_against(state, att_side, attacker, def_side, target) > 0,
         TARGET_UNSUMMON => {
-            !roster.stats(target).persistent
-                && matches!(roster.stats(attacker).attack, Attack::Unsummon(_))
+            !state.stats_for(def_side, target).persistent
+                && matches!(state.stats_for(att_side, attacker).attack, Attack::Unsummon(_))
         }
         _ => false,
     }
@@ -1087,7 +1100,7 @@ fn realize_canonical_into(
                     if want_t == TARGET_KILL
                         || (want_t == TARGET_UNSUMMON
                             && s.piece_at(e)
-                                .is_some_and(|(_, tu)| !s.stats(tu).persistent))
+                                .is_some_and(|(sd, tu)| !s.stats_for(sd, tu).persistent))
                     {
                         tgt_bb |= bit(e);
                     }
@@ -1107,7 +1120,7 @@ fn realize_canonical_into(
                         if !s.can_attack_piece(f, fu) {
                             continue;
                         }
-                        let fst = s.stats(fu);
+                        let fst = s.stats_for(me, fu);
                         let dest = if want[f as usize] != NO_CELL {
                             want[f as usize]
                         } else {
@@ -1144,12 +1157,19 @@ fn realize_canonical_into(
                         }
                         let mut struck = false;
                         while s.winner == 0 && s.can_attack_piece(cur, u) {
-                            let adj = tgt_bb & reachable(bit(cur), s.stats(u).range, FULL);
+                            let adj = tgt_bb & reachable(bit(cur), s.stats_for(me, u).range, FULL);
                             let mut best_e = NO_CELL;
                             for cand_bb in [adj & prio_tgt_bb, adj] {
                                 for e in cells(cand_bb) {
-                                    if let Some((_, tgt)) = s.piece_at(e) {
-                                        if can_exile_hit(s.roster, u, tgt, spec.targets[e as usize]) {
+                                    if let Some((esd, tgt)) = s.piece_at(e) {
+                                        if can_exile_hit(
+                                            &s,
+                                            me,
+                                            u,
+                                            esd,
+                                            tgt,
+                                            spec.targets[e as usize],
+                                        ) {
                                             best_e = e;
                                             break;
                                         }
@@ -1197,10 +1217,10 @@ fn realize_canonical_into(
                         let empty = empty_bb(&s);
                         for o in cells(exile_pending) {
                             let cur = exile_at[o as usize];
-                            let Some((_, u)) = s.piece_at(cur) else {
+                            let Some((fsd, u)) = s.piece_at(cur) else {
                                 continue;
                             };
-                            let st = s.stats(u);
+                            let st = s.stats_for(fsd, u);
                             if st.lumbering || !s.can_move_piece(cur) || !s.can_attack_piece(cur, u) {
                                 continue;
                             }
@@ -1214,10 +1234,12 @@ fn realize_canonical_into(
                                 let hit_ring = reachable(cand_tgt_bb, st.range, FULL);
                                 for m in cells(reach_base & hit_ring) {
                                     for e in cells(cand_tgt_bb & reachable(bit(m), st.range, FULL)) {
-                                        if let Some((_, tgt)) = s.piece_at(e) {
+                                        if let Some((esd, tgt)) = s.piece_at(e) {
                                             if can_exile_hit(
-                                                s.roster,
+                                                &s,
+                                                fsd,
                                                 u,
+                                                esd,
                                                 tgt,
                                                 spec.targets[e as usize],
                                             ) {
@@ -1254,10 +1276,12 @@ fn realize_canonical_into(
                                     next_e = NO_CELL;
                                     for cand_bb in [adj & prio_tgt_bb, adj] {
                                         for e in cells(cand_bb) {
-                                            if let Some((_, tgt)) = s.piece_at(e) {
+                                            if let Some((esd, tgt)) = s.piece_at(e) {
                                                 if can_exile_hit(
-                                                    s.roster,
+                                                    &s,
+                                                    fsd,
                                                     u,
+                                                    esd,
                                                     tgt,
                                                     spec.targets[e as usize],
                                                 ) {
@@ -1315,7 +1339,7 @@ fn realize_canonical_into(
                 if !has(empty, d) {
                     continue; // occupied for now; a later iteration may free it
                 }
-                let st = s.stats(unit);
+                let st = s.stats_for(me, unit);
                 let pass = if st.flying { FULL } else { ground_pass };
                 if !has(reachable(bit(o), st.speed, pass), d) {
                     continue; // blocked; killing the blocker may open it later
@@ -1440,14 +1464,14 @@ fn realize_canonical_into(
             let Some(unit) = Unit::from_index(code) else {
                 continue;
             };
-            if has(s.water, at) && !s.stats(unit).flying {
+            if has(s.water, at) && !s.buyable_stats(unit).flying {
                 continue;
             }
             let Some(slot) = unit.reinforcement_slot() else {
                 continue;
             };
             if s.reinforcements[me as usize][slot] == 0 {
-                if !s.can_buy(me, unit) || s.money[me as usize] < s.stats(unit).cost {
+                if !s.can_buy(me, unit) || s.money[me as usize] < s.buyable_stats(unit).cost {
                     continue;
                 }
                 let buy = MinionsMove::Buy(unit);
@@ -1544,7 +1568,7 @@ fn attack_pass(
     for e in cells(enemies) {
         if spec.targets[e as usize] == TARGET_UNSUMMON
             && s.piece_at(e)
-                .is_some_and(|(sd, tu)| sd != me && !s.stats(tu).persistent)
+                .is_some_and(|(sd, tu)| sd != me && !s.stats_for(sd, tu).persistent)
         {
             tgt_buf[nt] = e;
             nt += 1;
@@ -1592,8 +1616,8 @@ fn attack_pass(
                     .iter()
                     .enumerate()
                     .filter_map(|(i, &a)| {
-                        let (_, u) = s.piece_at(a)?;
-                        let st = s.stats(u);
+                        let (sd, u) = s.piece_at(a)?;
+                        let st = s.stats_for(sd, u);
                         (matches!(st.attack, Attack::Unsummon(_))
                             && dist(a, e) <= u32::from(st.range))
                         .then_some((i, 1u32))
@@ -1605,20 +1629,27 @@ fn attack_pass(
                     .iter()
                     .enumerate()
                     .filter_map(|(i, &a)| {
-                        let (_, u) = s.piece_at(a)?;
-                        let st = s.stats(u);
+                        let (sd, u) = s.piece_at(a)?;
+                        let st = s.stats_for(sd, u);
                         if dist(a, e) > u32::from(st.range) {
                             return None;
                         }
                         let d = match st.attack {
                             Attack::Damage(_) if st.flurry => 1u32,
-                            Attack::Unsummon(k) if k > 1 => u32::from(s.stats(tgt).persistent),
-                            _ => kill_damage_against(s.roster, u, tgt) as u32,
+                            Attack::Unsummon(k) if k > 1 => {
+                                u32::from(s.stats_for(1 - me, tgt).persistent)
+                            }
+                            _ => kill_damage_against(s, sd, u, 1 - me, tgt) as u32,
                         };
                         (d > 0).then_some((i, d))
                     })
                     .collect();
-                (s.stats(tgt).defense.saturating_sub(s.damage_on(e)) as u32, r)
+                (
+                    s.stats_for(1 - me, tgt)
+                        .defense
+                        .saturating_sub(s.damage_on(e)) as u32,
+                    r,
+                )
             };
             // Preference order, honoured by the greedy tier: units with no
             // pending move first, since spending their attack costs nothing.
@@ -1671,8 +1702,8 @@ fn attack_pass(
         }
         grouped.sort_by_key(|&(ai, _)| {
             let from = atk_cells[ai];
-            s.piece_at(from).is_some_and(|(_, u)| {
-                let st = s.stats(u);
+            s.piece_at(from).is_some_and(|(sd, u)| {
+                let st = s.stats_for(sd, u);
                 st.flurry && matches!(st.attack, Attack::Damage(_))
             })
         });
@@ -1681,19 +1712,19 @@ fn attack_pass(
                 break;
             }
             let from = atk_cells[ai];
-            let Some((_, u)) = s.piece_at(from) else {
+            let Some((sd, u)) = s.piece_at(from) else {
                 continue;
             };
-            let st = s.stats(u);
+            let st = s.stats_for(sd, u);
             if st.flurry && matches!(st.attack, Attack::Damage(_)) {
                 let rem_dmg = s.remaining_attack_capacity(from, u);
                 if rem_dmg == 0 {
                     continue;
                 }
-                let Some((_, tu)) = s.piece_at(e) else {
+                let Some((tsd, tu)) = s.piece_at(e) else {
                     break;
                 };
-                let rem_hp = s.stats(tu).defense.saturating_sub(s.damage_on(e));
+                let rem_hp = s.stats_for(tsd, tu).defense.saturating_sub(s.damage_on(e));
                 let f = count.min(rem_dmg).min(rem_hp);
                 if f == 0 {
                     continue;
@@ -3126,8 +3157,10 @@ mod arb_turn_tests {
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NEIGHBORS, NO_CELL};
     use crate::units::{
-        asym4_kw_vs_rg_roster, Unit, UnitDef, UnitTable, CAT_SORCERER, CAT_WIGHT, CLASSIC_GHOST,
-        CLASSIC_SERPENT, CLASSIC_SKELETON, CLASSIC_WARG, MAX_ROSTER_SLOTS,
+        asym4_kw_vs_rg_roster, NecroSpec, Unit, UnitDef, UnitTable, CAT_SORCERER, CAT_WIGHT,
+        CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON, CLASSIC_WARG, MAX_ROSTER_SLOTS,
+        NECRO_ARCANE, NECRO_BASIC, NECRO_DEADLY, NECRO_FLURRY, NECRO_MOUNTED, NECRO_RANGED,
+        NUM_BUYABLE,
     };
 
     fn assert_all_legal(state: &MinionsState, r: &Realized) {
@@ -3387,5 +3420,91 @@ mod arb_turn_tests {
             r3.next.reinforcements[1][u_warg.reinforcement_slot().unwrap()],
             2
         );
+    }
+
+    #[test]
+    fn realize_all_7_necro_variants_and_asymmetric_pairs() {
+        let make = |necros: [NecroSpec; 2]| {
+            let mut s = MinionsState::default().with_necros(necros);
+            s.cells.fill(0);
+            s.pstate.fill(0);
+            s.reinforcements = [[0; NUM_BUYABLE]; 2];
+            s.money = [10, 10];
+            s.turn = 2;
+            s.spawn_locked = false;
+            s
+        };
+
+        // 1. Deadly kills Arcane (def=10) directly, cannot unsummon Zombie, and cannot solo-kill Deadly (def=15).
+        let mut s_deadly = make([NECRO_DEADLY, NECRO_ARCANE]);
+        let n0 = idx(2, 2);
+        let n1 = idx(3, 2);
+        s_deadly.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_deadly.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp = TurnSpec::empty();
+        sp.targets[n1 as usize] = TARGET_KILL;
+        let r = realize(&s_deadly, &sp);
+        assert_all_legal(&s_deadly, &r);
+        assert_eq!(r.next.winner, 1);
+
+        let mut s_deadly_vs_deadly = s_deadly.clone();
+        s_deadly_vs_deadly.necros[1] = NECRO_DEADLY;
+        let r_no = realize(&s_deadly_vs_deadly, &sp);
+        assert_all_legal(&s_deadly_vs_deadly, &r_no);
+        assert_eq!(r_no.next.winner, 0, "10 dmg cannot solo-kill def=15 Deadly Necro");
+
+        // 2. Ranged Necro unsummons distance-2 enemy on classic range-1 roster.
+        let mut s_rng = make([NECRO_RANGED, NECRO_BASIC]);
+        let z_d2 = idx(4, 2);
+        s_rng.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_rng.cells[z_d2 as usize] = encode_cell(1, Unit::ZOMBIE);
+        s_rng.cells[idx(5, 5) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp_rng = TurnSpec::empty();
+        sp_rng.targets[z_d2 as usize] = TARGET_UNSUMMON;
+        let r_rng = realize(&s_rng, &sp_rng);
+        assert_all_legal(&s_rng, &r_rng);
+        assert_eq!(r_rng.fidelity.done_kills, 1);
+        assert_eq!(r_rng.next.reinforcements[1][0], 1);
+
+        // 3. Flurry Necro (`***`, flying) crosses water and unsummons 3 Zombies in one turn.
+        let mut s_fl = make([NECRO_FLURRY, NECRO_BASIC]);
+        let w = idx(3, 2);
+        let (z1, z2, z3) = (idx(4, 2), idx(3, 3), idx(3, 1));
+        s_fl.water = bit(w);
+        s_fl.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_fl.cells[z1 as usize] = encode_cell(1, Unit::ZOMBIE);
+        s_fl.cells[z2 as usize] = encode_cell(1, Unit::ZOMBIE);
+        s_fl.cells[z3 as usize] = encode_cell(1, Unit::ZOMBIE);
+        s_fl.cells[idx(5, 5) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp_fl = TurnSpec::empty();
+        sp_fl.moves[n0 as usize] = offset_index(n0, w).unwrap();
+        sp_fl.targets[z1 as usize] = TARGET_UNSUMMON;
+        sp_fl.targets[z2 as usize] = TARGET_UNSUMMON;
+        sp_fl.targets[z3 as usize] = TARGET_UNSUMMON;
+        let r_fl = realize(&s_fl, &sp_fl);
+        assert_all_legal(&s_fl, &r_fl);
+        assert_eq!(r_fl.fidelity.done_moves, 1);
+        assert_eq!(r_fl.fidelity.done_kills, 3);
+        assert_eq!(r_fl.next.reinforcements[1][0], 3);
+
+        // 4. Mounted Necro (`spd=2, lumbering`) moves 2 hexes and spawns adjacent, cannot attack after moving.
+        let mut s_mt = make([NECRO_MOUNTED, NECRO_BASIC]);
+        let dest = idx(4, 2);
+        let spawn_at = idx(4, 1);
+        let enemy_adj = idx(5, 2);
+        s_mt.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_mt.cells[enemy_adj as usize] = encode_cell(1, Unit::ZOMBIE);
+        s_mt.cells[idx(5, 5) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s_mt.reinforcements[0][0] = 1;
+        let mut sp_mt = TurnSpec::empty();
+        sp_mt.moves[n0 as usize] = offset_index(n0, dest).unwrap();
+        sp_mt.targets[enemy_adj as usize] = TARGET_UNSUMMON;
+        sp_mt.spawns[spawn_at as usize] = Unit::ZOMBIE.0;
+        let r_mt = realize(&s_mt, &sp_mt);
+        assert_all_legal(&s_mt, &r_mt);
+        assert_eq!(r_mt.fidelity.done_moves, 1);
+        assert_eq!(r_mt.fidelity.done_kills, 0, "lumbering blocks move+attack");
+        assert_eq!(r_mt.fidelity.done_spawns, 1, "lumbering allows move+spawn");
+        assert_eq!(r_mt.next.piece_at(spawn_at), Some((0, Unit::ZOMBIE)));
     }
 }

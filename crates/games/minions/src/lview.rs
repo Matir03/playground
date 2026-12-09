@@ -69,12 +69,12 @@ fn legacy_unit_plane(cell: u8) -> usize {
 
 #[inline]
 fn cell_cost(base: &MinionsState, cell: u8) -> i32 {
-    base.stats(cell_unit(cell)).cost as i32
+    base.stats_for(cell_side(cell), cell_unit(cell)).cost as i32
 }
 
 #[inline]
 fn cell_rebate(base: &MinionsState, cell: u8) -> u16 {
-    base.stats(cell_unit(cell)).rebate
+    base.stats_for(cell_side(cell), cell_unit(cell)).rebate
 }
 
 /// If `c` holds a non-exhausted friendly `blink` unit in `base`, return its
@@ -87,7 +87,7 @@ fn blink_exile_slot(base: &MinionsState, c: u8) -> Option<usize> {
         return None;
     }
     let u = cell_unit(cell);
-    if base.stats(u).blink {
+    if base.stats_for(0, u).blink {
         u.reinforcement_slot()
     } else {
         None
@@ -530,7 +530,7 @@ fn scalars_with_board<const V2: bool>(
         if reinf[0][slot] > 0 {
             reinf[0][slot] -= 1;
         } else {
-            money[0] = money[0].saturating_sub(base.stats(Unit(code)).cost);
+            money[0] = money[0].saturating_sub(base.buyable_stats(Unit(code)).cost);
         }
     }
     sc.fill(0.0);
@@ -584,7 +584,7 @@ fn v2_board_scalars_from_summary(
     for side in 0..2 {
         for (slot, &n) in reinf[side].iter().enumerate() {
             if n > 0 {
-                nw[side] += i32::from(n) * base.stats(BUYABLE[slot]).cost as i32;
+                nw[side] += i32::from(n) * base.buyable_stats(BUYABLE[slot]).cost as i32;
             }
         }
     }
@@ -634,7 +634,7 @@ fn v2_board_scalars_from_summary(
     for c in cells(d.spawns) {
         let code = d.spec.spawns[c as usize];
         if code != 0 && (code as usize) < NUM_UNITS {
-            nw[0] += base.stats(Unit(code)).cost as i32;
+            nw[0] += base.buyable_stats(Unit(code)).cost as i32;
             my_bb |= bit(c);
         }
     }
@@ -662,7 +662,7 @@ fn v2_board_scalars(
     for side in 0..2 {
         for (slot, &n) in reinf[side].iter().enumerate() {
             if n > 0 {
-                nw[side] += i32::from(n) * base.stats(BUYABLE[slot]).cost as i32;
+                nw[side] += i32::from(n) * base.buyable_stats(BUYABLE[slot]).cost as i32;
             }
         }
     }
@@ -715,7 +715,7 @@ fn v2_board_scalars(
     for c in cells(d.spawns) {
         let code = d.spec.spawns[c as usize];
         if code != 0 && (code as usize) < NUM_UNITS {
-            nw[0] += base.stats(Unit(code)).cost as i32;
+            nw[0] += base.buyable_stats(Unit(code)).cost as i32;
             my_bb |= bit(c);
         }
     }
@@ -934,7 +934,7 @@ fn post_only_scalars<const V2: bool>(
     sc[1] = f32::from(p.money[1]) / 10.0;
     for (side, r) in p.reinforcements.iter().enumerate() {
         for (slot, &n) in r[..LEGACY_NUM_BUYABLE].iter().enumerate() {
-            if V2 && p.stats(BUYABLE[slot]).persistent {
+            if V2 && p.buyable_stats(BUYABLE[slot]).persistent {
                 continue;
             }
             sc[2 + side * 5 + slot] = f32::from(n);
@@ -947,7 +947,7 @@ fn post_only_scalars<const V2: bool>(
         for side in 0..2 {
             for (slot, &n) in p.reinforcements[side].iter().enumerate() {
                 if n > 0 {
-                    nw[side] += i32::from(n) * p.stats(BUYABLE[slot]).cost as i32;
+                    nw[side] += i32::from(n) * p.buyable_stats(BUYABLE[slot]).cost as i32;
                 }
             }
         }
@@ -1113,7 +1113,7 @@ pub(crate) struct ArbBasePrecomp {
 pub fn roster_tbl_of(roster: RosterRef) -> [[f32; D_UNIT]; MAX_ROSTER_SLOTS] {
     let mut out = [[0.0f32; D_UNIT]; MAX_ROSTER_SLOTS];
     for (s, row) in out.iter_mut().enumerate() {
-        *row = roster.def(Unit::slot(s as u8)).to_stat_vec();
+        *row = roster.slot_def(s as u8).to_stat_vec();
     }
     out
 }
@@ -1127,7 +1127,7 @@ pub fn roster_static_of(
 ) -> [[f32; ROSTER_STATIC_DIM]; MAX_ROSTER_SLOTS] {
     let mut out = [[0.0f32; ROSTER_STATIC_DIM]; MAX_ROSTER_SLOTS];
     for (s, row) in out.iter_mut().enumerate() {
-        let def = roster.def(Unit::slot(s as u8));
+        let def = roster.slot_def(s as u8);
         let sv = def.to_stat_vec();
         row[..D_UNIT].copy_from_slice(&sv);
         if def.is_occupied() {
@@ -1222,7 +1222,7 @@ pub(crate) fn precompute_arb_base(base: &MinionsState) -> ArbBasePrecomp {
     for side in 0..2 {
         for (slot, &n) in base.reinforcements[side].iter().enumerate() {
             if n > 0 {
-                nw[side] += i32::from(n) * base.stats(BUYABLE[slot]).cost as i32;
+                nw[side] += i32::from(n) * base.buyable_stats(BUYABLE[slot]).cost as i32;
             }
         }
     }
@@ -1430,7 +1430,7 @@ fn arb_decided_and_scalars_with_board(
                 nfinal[c as usize] = 1 + code;
                 nflags[c as usize] |= NFLAG_SPAWNED;
                 let slot = code as usize - 1;
-                let cost = base.stats(Unit(code)).cost;
+                let cost = base.buyable_stats(Unit(code)).cost;
                 if reinf[0][slot] > 0 {
                     reinf[0][slot] -= 1;
                 } else {
@@ -1555,7 +1555,7 @@ fn arb_decided_and_scalars_with_board(
                 nfinal[c as usize] = 1 + code;
                 nflags[c as usize] |= NFLAG_SPAWNED;
                 let slot = code as usize - 1;
-                let cost = base.stats(Unit(code)).cost;
+                let cost = base.buyable_stats(Unit(code)).cost;
                 if reinf[0][slot] > 0 {
                     reinf[0][slot] -= 1;
                 } else {
@@ -1574,7 +1574,7 @@ fn arb_decided_and_scalars_with_board(
     for side in 0..2 {
         for (slot, &n) in reinf[side].iter().enumerate() {
             if n > 0 {
-                nw[side] += i32::from(n) * base.stats(BUYABLE[slot]).cost as i32;
+                nw[side] += i32::from(n) * base.buyable_stats(BUYABLE[slot]).cost as i32;
             }
         }
     }
@@ -1640,7 +1640,7 @@ fn arb_scalars_with_board(
         if reinf[0][slot] > 0 {
             reinf[0][slot] -= 1;
         } else {
-            money[0] = money[0].saturating_sub(base.stats(Unit(code)).cost);
+            money[0] = money[0].saturating_sub(base.buyable_stats(Unit(code)).cost);
         }
     }
     *nreinf = pack_slot_reinf(&reinf);
@@ -1661,7 +1661,7 @@ fn arb_scalars_with_board(
             for side in 0..2 {
                 for (slot, &n) in reinf[side].iter().enumerate() {
                     if n > 0 {
-                        nw[side] += i32::from(n) * base.stats(BUYABLE[slot]).cost as i32;
+                        nw[side] += i32::from(n) * base.buyable_stats(BUYABLE[slot]).cost as i32;
                     }
                 }
             }
@@ -1708,7 +1708,7 @@ fn arb_scalars_with_board(
             for c in cells(d.spawns) {
                 let code = d.spec.spawns[c as usize];
                 if code != 0 && (code as usize) < NUM_UNITS {
-                    nw[0] += base.stats(Unit(code)).cost as i32;
+                    nw[0] += base.buyable_stats(Unit(code)).cost as i32;
                     my_bb |= bit(c);
                 }
             }
@@ -1719,7 +1719,7 @@ fn arb_scalars_with_board(
             for side in 0..2 {
                 for (slot, &n) in reinf[side].iter().enumerate() {
                     if n > 0 {
-                        nw[side] += i32::from(n) * base.stats(BUYABLE[slot]).cost as i32;
+                        nw[side] += i32::from(n) * base.buyable_stats(BUYABLE[slot]).cost as i32;
                     }
                 }
             }
@@ -1772,7 +1772,7 @@ fn arb_scalars_with_board(
             for c in cells(d.spawns) {
                 let code = d.spec.spawns[c as usize];
                 if code != 0 && (code as usize) < NUM_UNITS {
-                    nw[0] += base.stats(Unit(code)).cost as i32;
+                    nw[0] += base.buyable_stats(Unit(code)).cost as i32;
                     my_bb |= bit(c);
                 }
             }
@@ -1810,7 +1810,7 @@ fn arb_post_only_scalars(
     for side in 0..2 {
         for (slot, &n) in p.reinforcements[side].iter().enumerate() {
             if n > 0 {
-                nw[side] += i32::from(n) * p.stats(BUYABLE[slot]).cost as i32;
+                nw[side] += i32::from(n) * p.buyable_stats(BUYABLE[slot]).cost as i32;
             }
         }
     }
@@ -2031,7 +2031,7 @@ mod tests {
             let t = d.spec.targets[e as usize];
             if let Some((side, u)) = s.base.piece_at(e) {
                 if t == TARGET_KILL {
-                    money[side as usize] = money[side as usize].saturating_add(s.base.stats(u).rebate);
+                    money[side as usize] = money[side as usize].saturating_add(s.base.stats_for(side, u).rebate);
                 } else if t == TARGET_UNSUMMON {
                     if let Some(slot) = u.reinforcement_slot() {
                         reinf[side as usize][slot] = reinf[side as usize][slot].saturating_add(1);
@@ -2055,7 +2055,7 @@ mod tests {
                 if reinf[0][slot] > 0 {
                     reinf[0][slot] -= 1;
                 } else {
-                    money[0] = money[0].saturating_sub(s.base.stats(u).cost);
+                    money[0] = money[0].saturating_sub(s.base.buyable_stats(u).cost);
                 }
             }
         }
@@ -2420,7 +2420,7 @@ mod tests {
             let t = d.spec.targets[e as usize];
             if let Some((side, u)) = base.piece_at(e) {
                 if t == TARGET_KILL {
-                    money[side as usize] = money[side as usize].saturating_add(base.stats(u).rebate);
+                    money[side as usize] = money[side as usize].saturating_add(base.stats_for(side, u).rebate);
                 } else if t == TARGET_UNSUMMON {
                     if let Some(slot) = u.reinforcement_slot() {
                         reinf[side as usize][slot] = reinf[side as usize][slot].saturating_add(1);
@@ -2444,7 +2444,7 @@ mod tests {
                 if reinf[0][slot] > 0 {
                     reinf[0][slot] -= 1;
                 } else {
-                    money[0] = money[0].saturating_sub(base.stats(u).cost);
+                    money[0] = money[0].saturating_sub(base.buyable_stats(u).cost);
                 }
             }
         }
@@ -2462,7 +2462,7 @@ mod tests {
             let mut nw = [i32::from(money[0]), i32::from(money[1])];
             for side in 0..2 {
                 for (slot, &n) in reinf[side].iter().enumerate() {
-                    nw[side] += i32::from(n) * i32::from(base.stats(BUYABLE[slot]).cost);
+                    nw[side] += i32::from(n) * i32::from(base.buyable_stats(BUYABLE[slot]).cost);
                 }
             }
             let mut my_bb: Bb = 0;
@@ -2479,7 +2479,7 @@ mod tests {
                         if k == MOVE_EXILE {
                             continue;
                         }
-                        nw[0] += i32::from(base.stats(u).cost);
+                        nw[0] += i32::from(base.stats_for(0, u).cost);
                         let dest = if k == NO_MOVE {
                             c
                         } else {
@@ -2492,7 +2492,7 @@ mod tests {
                             }
                         }
                     } else {
-                        nw[0] += i32::from(base.stats(u).cost);
+                        nw[0] += i32::from(base.stats_for(0, u).cost);
                         my_bb |= bit(c);
                         if u == Unit::NECROMANCER {
                             my_necro = Some(c);
@@ -2505,7 +2505,7 @@ mod tests {
                             TARGET_KILL | TARGET_UNSUMMON
                         );
                     if !removed {
-                        nw[1] += i32::from(base.stats(u).cost);
+                        nw[1] += i32::from(base.stats_for(1, u).cost);
                         opp_bb |= bit(c);
                         if u == Unit::NECROMANCER {
                             opp_necro = Some(c);
@@ -2516,7 +2516,7 @@ mod tests {
             for c in cells(d.spawns) {
                 let code = d.spec.spawns[c as usize];
                 if let Some(u) = (code != 0).then(|| Unit::from_index(code)).flatten() {
-                    nw[0] += i32::from(base.stats(u).cost);
+                    nw[0] += i32::from(base.stats_for(0, u).cost);
                     my_bb |= bit(c);
                 }
             }
@@ -2538,7 +2538,7 @@ mod tests {
             sc[1] = f32::from(p.money[1]) / 10.0;
             for (side, r) in p.reinforcements.iter().enumerate() {
                 for (slot, &n) in r[..LEGACY_NUM_BUYABLE].iter().enumerate() {
-                    if v2 && p.stats(BUYABLE[slot]).persistent {
+                    if v2 && p.buyable_stats(BUYABLE[slot]).persistent {
                         continue;
                     }
                     sc[2 + side * 5 + slot] = f32::from(n);

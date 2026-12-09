@@ -184,9 +184,9 @@ pub(super) fn plan_realize_scaled_exile(
         if has(decided, f) {
             decided_list.push(f);
         }
-        let (_, u) = base.piece_at(f).expect("friend");
+        let (fsd, u) = base.piece_at(f).expect("friend");
         if base.can_move_piece(f) {
-            let st = base.stats(u);
+            let st = base.stats_for(fsd, u);
             let pass = if st.flying { FULL } else { FULL & !base.water };
             reach_area |= reachable(bit(f), st.speed, pass);
         }
@@ -231,7 +231,8 @@ pub(super) fn plan_realize_scaled_exile(
     // Branch B: kill the enemy necromancer (the game ends; other declared
     // fates are moot), unless it is declared to stay.
     let necro = enemies.iter().copied().find(|&e| {
-        base.piece_at(e).is_some_and(|(_, u)| base.stats(u).necromancer)
+        base.piece_at(e)
+            .is_some_and(|(sd, u)| base.stats_for(sd, u).necromancer)
             && !(has(fated, e) && spec.targets[e as usize] == TARGET_STAY)
     });
     if let Some(n) = necro {
@@ -310,12 +311,12 @@ fn kill_sets(
     let atk_all = attackers_exile(base, spec, decided, 0, open, b.allow_exile);
     let unsummoner = atk_all
         .iter()
-        .any(|&(_, u, _)| matches!(base.stats(u).attack, Attack::Unsummon(_)));
+        .any(|&(_, u, _)| matches!(base.stats_for(base.side, u).attack, Attack::Unsummon(_)));
     let mut filt_extras = CellList::new();
     for &e in extras {
         if atk_all
             .iter()
-            .any(|&(_, u, ends)| ends & attack_ring(e, base.stats(u).range) != 0)
+            .any(|&(_, u, ends)| ends & attack_ring(e, base.stats_for(base.side, u).range) != 0)
         {
             filt_extras.push(e);
         }
@@ -335,8 +336,8 @@ fn kill_sets(
             let mut combos: usize = 1;
             for (j, &i) in idx.iter().enumerate() {
                 let e = filt_extras[i];
-                let (_, u) = base.piece_at(e).expect("enemy");
-                let uns = !base.stats(u).persistent && unsummoner;
+                let (esd, u) = base.piece_at(e).expect("enemy");
+                let uns = !base.stats_for(esd, u).persistent && unsummoner;
                 can_unsummon[j] = uns;
                 if uns {
                     combos = combos.saturating_mul(2);
@@ -418,7 +419,7 @@ fn placements(
     if b.allow_exile {
         for (ai, &(f, u, _)) in atk.iter().enumerate() {
             if ai < 128
-                && !base.stats(u).necromancer
+                && !base.stats_for(base.side, u).necromancer
                 && (!has(decided_bb, f) || spec.moves[f as usize] == MOVE_EXILE)
             {
                 can_exile |= 1u128 << ai;
@@ -438,7 +439,7 @@ fn placements(
     let mut overlap_multi: u128 = 0;
     let mut is_multi_idx = [false; NUM_CELLS];
     for (i, &(c, u, ends)) in atk.iter().take(n_atk).enumerate() {
-        atk_range[i] = base.stats(u).range;
+        atk_range[i] = base.stats_for(base.side, u).range;
         if let Some(cap) = is_multi_unit_at(base, c, u) {
             rem_cap[i] = cap;
             is_multi_idx[i] = true;
@@ -622,7 +623,7 @@ fn lethal_capacity(
         let mut exile_sum = 0u32;
         for &(ai, d) in &t.reach {
             let (_, u, ends) = atk[ai];
-            let ring = attack_ring(t.cell, base.stats(u).range);
+            let ring = attack_ring(t.cell, base.stats_for(base.side, u).range);
             if ends & ring == 0 {
                 continue;
             }
@@ -1029,7 +1030,7 @@ fn complete(
         }
         let has_displaced_non_ex = displaced2.iter().any(|&f| {
             base.piece_at(f)
-                .is_some_and(|(_, u)| base.stats(u).necromancer || !b.allow_exile)
+                .is_some_and(|(sd, u)| base.stats_for(sd, u).necromancer || !b.allow_exile)
         });
         if has_displaced_non_ex {
             b.incomplete = true;
@@ -1072,8 +1073,8 @@ fn relocate(
     }
     b.nodes -= 1;
     let f = displaced[pos];
-    let (_, u) = base.piece_at(f).expect("friend");
-    let st = base.stats(u);
+    let (fsd, u) = base.piece_at(f).expect("friend");
+    let st = base.stats_for(fsd, u);
     if base.can_move_piece(f) {
         let pass = if st.flying {
             FULL
@@ -1299,7 +1300,7 @@ pub(super) fn explain_miss(
     let mut can_exile: u128 = 0;
     for (ai, &(f, u, _)) in atk.iter().enumerate() {
         if ai < 128
-            && !base.stats(u).necromancer
+            && !base.stats_for(base.side, u).necromancer
             && (!decided_list.contains(&f) || sp.moves[f as usize] == MOVE_EXILE)
         {
             can_exile |= 1u128 << ai;

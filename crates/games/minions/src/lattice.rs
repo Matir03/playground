@@ -47,7 +47,7 @@ use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::clock::{ticks_to_ns, Tick};
 use crate::game::{
     match_equity, match_equity_slope, match_equity_state, Minions, MinionsMove, MinionsState,
-    BASE_INCOME, EXHAUSTED, MAX_CYCLE, MAX_TURNS, PHASE_ATTACK, PHASE_SPAWN,
+    EXHAUSTED, MAX_CYCLE, MAX_TURNS, PHASE_ATTACK, PHASE_SPAWN,
 };
 use crate::legal::{check_exile_with_end, Edits};
 use crate::lview::{NET_SLOTS, NET_SLOTS_V46};
@@ -72,7 +72,7 @@ use crate::turn::{
     kill_damage_against, move_dest_opt, offset_index, TurnSpec, MOVE_EXILE, MOVE_OFF, NO_MOVE,
     N_MOVE_CHOICES, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
-use crate::units::{Attack, Unit, BUYABLE, NUM_BUYABLE, NUM_UNITS};
+use crate::units::{Attack, NecroSpec, Unit, BUYABLE, NUM_BUYABLE, NUM_UNITS};
 
 /// Time profile (ns) of the lattice's CPU work: prepare (children and
 /// witnesses), stats scans, child creation, the bridge's child views; and
@@ -2442,7 +2442,7 @@ fn min_buy_cost(state: &MinionsState) -> u16 {
         .iter()
         .copied()
         .filter(|&u| state.roster.is_occupied(u) && state.can_buy(0, u))
-        .map(|u| state.stats(u).cost)
+        .map(|u| state.buyable_stats(u).cost)
         .min()
         .unwrap_or(u16::MAX)
 }
@@ -2492,7 +2492,7 @@ fn remaining_spawn_budget(
                 continue;
             }
             if let Some(slot) = unit.reinforcement_slot() {
-                let cost = post.stats(unit).cost;
+                let cost = post.buyable_stats(unit).cost;
                 if rem_reinf[slot] > 0 {
                     rem_reinf[slot] -= 1;
                 } else if post.can_buy(0, unit) && rem_money >= cost {
@@ -2521,7 +2521,7 @@ fn affordable_spawn_codes(
         if !post.roster.is_occupied(u) {
             continue;
         }
-        let st = post.stats(u);
+        let st = post.buyable_stats(u);
         if is_water && !st.flying {
             continue;
         }
@@ -2553,7 +2553,7 @@ fn spend_spawn_code(
             if rem_reinf[slot] > 0 {
                 rem_reinf[slot] -= 1;
             } else {
-                *rem_money = rem_money.saturating_sub(post.stats(unit).cost);
+                *rem_money = rem_money.saturating_sub(post.buyable_stats(unit).cost);
             }
         }
     }
@@ -3891,29 +3891,32 @@ pub static NK_STATS: [std::sync::atomic::AtomicU64; 2] =
 /// Fast necessary check: can side 0 possibly deal enough damage to kill the
 /// enemy necromancer at `e` in one turn (ignoring all blockers)?
 fn can_possibly_kill_necro(base: &MinionsState, e: u8) -> bool {
-    let Some((_, necro)) = base.piece_at(e) else {
+    let Some((necro_sd, necro)) = base.piece_at(e) else {
         return false;
     };
-    let need = base.stats(necro).defense.saturating_sub(base.damage_on(e));
+    let need = base
+        .stats_for(necro_sd, necro)
+        .defense
+        .saturating_sub(base.damage_on(e));
     if need == 0 {
         return true;
     }
     let mut max_dmg = 0u32;
     for c in cells(base.side_bb(0)) {
-        let Some((_, u)) = base.piece_at(c) else {
+        let Some((sd, u)) = base.piece_at(c) else {
             continue;
         };
         if !base.can_attack_piece(c, u) {
             continue;
         }
-        let st = base.stats(u);
+        let st = base.stats_for(sd, u);
         let reach = if st.lumbering || !base.can_move_piece(c) {
             u32::from(st.range)
         } else {
             u32::from(st.speed + st.range)
         };
         if dist(c, e) <= reach {
-            max_dmg += u32::from(kill_damage_against(base.roster, u, necro));
+            max_dmg += u32::from(base.remaining_kill_damage_against(c, u, necro));
             if max_dmg >= u32::from(need) {
                 return true;
             }
@@ -3935,6 +3938,7 @@ struct NecroKey {
     winner: u8,
     roster_hash: u64,
     avail: [u32; 2],
+    necros: [NecroSpec; 2],
 }
 
 impl NecroKey {
@@ -3951,6 +3955,7 @@ impl NecroKey {
             winner: s.winner,
             roster_hash: s.roster.hash64,
             avail: s.avail,
+            necros: s.necros,
         }
     }
 }
@@ -3996,7 +4001,7 @@ fn necro_kill_only(start: &StepState) -> Option<StepState> {
         if !start
             .base
             .piece_at(e)
-            .is_some_and(|(_, u)| start.base.stats(u).necromancer)
+            .is_some_and(|(sd, u)| start.base.stats_for(sd, u).necromancer)
         {
             return None;
         }
@@ -4006,7 +4011,7 @@ fn necro_kill_only(start: &StepState) -> Option<StepState> {
             start
                 .base
                 .piece_at(c)
-                .is_some_and(|(_, u)| start.base.stats(u).necromancer)
+                .is_some_and(|(sd, u)| start.base.stats_for(sd, u).necromancer)
         })?
     };
     if !can_possibly_kill_necro(&start.base, e) {
@@ -4033,7 +4038,7 @@ fn necro_kill_inner(start: &StepState) -> StdResult<StepState, StepState> {
         || !s.enemies.first().is_some_and(|&e| {
             s.base
                 .piece_at(e)
-                .is_some_and(|(_, u)| s.base.stats(u).necromancer)
+                .is_some_and(|(sd, u)| s.base.stats_for(sd, u).necromancer)
         })
     {
         return Err(s.clone());
@@ -4163,7 +4168,7 @@ pub fn necro_kill_min_rebate(base: &MinionsState) -> Option<ResetParetoPoint> {
         base.clone()
     };
     let e_necro = cells(canon.side_bb(1))
-        .find(|&c| canon.piece_at(c).is_some_and(|(_, u)| canon.stats(u).necromancer))?;
+        .find(|&c| canon.piece_at(c).is_some_and(|(sd, u)| canon.stats_for(sd, u).necromancer))?;
     if !can_possibly_kill_necro(&canon, e_necro) {
         return None;
     }
@@ -4180,7 +4185,8 @@ pub fn necro_kill_min_rebate(base: &MinionsState) -> Option<ResetParetoPoint> {
         let mut pos_enemies: Vec<(u8, u16)> = cells(probe.side_bb(1))
             .filter(|&e| e != e_necro)
             .filter_map(|e| {
-                let r = probe.stats(probe.piece_at(e)?.1).rebate;
+                let (esd, eu) = probe.piece_at(e)?;
+                let r = probe.stats_for(esd, eu).rebate;
                 (r > 0 && r < best_rebate).then_some((e, r))
             })
             .collect();
@@ -4188,7 +4194,10 @@ pub fn necro_kill_min_rebate(base: &MinionsState) -> Option<ResetParetoPoint> {
         pos_enemies.truncate(8);
         let all_pos_bb: Bb = cells(probe.side_bb(1))
             .filter(|&e| {
-                e != e_necro && probe.piece_at(e).is_some_and(|(_, u)| probe.stats(u).rebate > 0)
+                e != e_necro
+                    && probe
+                        .piece_at(e)
+                        .is_some_and(|(sd, u)| probe.stats_for(sd, u).rebate > 0)
             })
             .fold(0, |b, e| b | bit(e));
 
@@ -4363,8 +4372,8 @@ fn maximize_gy_moves_and_resign(
         if !s.spawn_locked && reinf_total > 0 && nm > 0 {
             let mut fixed_spawners: Bb = 0;
             for c in cells(fixed_bb) {
-                if let Some((_, u)) = s.piece_at(c) {
-                    if s.stats(u).spawn && s.pstate[c as usize] & EXHAUSTED == 0 {
+                if let Some((sd, u)) = s.piece_at(c) {
+                    if s.stats_for(sd, u).spawn && s.pstate[c as usize] & EXHAUSTED == 0 {
                         fixed_spawners |= bit(c);
                     }
                 }
@@ -4374,7 +4383,7 @@ fn maximize_gy_moves_and_resign(
                 let mut sp = fixed_spawners;
                 for (mi, &dest) in asgn.iter().enumerate() {
                     occ |= bit(dest);
-                    if s.stats(movers[mi].1).spawn {
+                    if s.stats_for(0, movers[mi].1).spawn {
                         sp |= bit(dest);
                     }
                 }
@@ -4387,7 +4396,7 @@ fn maximize_gy_moves_and_resign(
             for _ in 0..nm {
                 let mut best: Option<(usize, u8, u32)> = None;
                 for mi in 0..nm {
-                    if !s.stats(movers[mi].1).spawn {
+                    if !s.stats_for(0, movers[mi].1).spawn {
                         continue;
                     }
                     let mut other_occ = fixed_bb;
@@ -4578,10 +4587,10 @@ pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
         let gy_zone = canon.graveyards | dilate(canon.graveyards);
         let mut unsummon_reach: Bb = 0;
         for c in cells(canon.side_bb(0)) {
-            let Some((_, u)) = canon.piece_at(c) else {
+            let Some((sd, u)) = canon.piece_at(c) else {
                 continue;
             };
-            let st = canon.stats(u);
+            let st = canon.stats_for(sd, u);
             if !matches!(st.attack, Attack::Unsummon(_)) || !canon.can_attack_piece(c, u) {
                 continue;
             }
@@ -4600,10 +4609,10 @@ pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
         let mut zero_rem: Vec<(u8, u8)> = Vec::new();
         let mut pos_rem: Vec<(u8, u16, bool)> = Vec::new();
         for e in cells(enemies_bb) {
-            let Some((_, u)) = canon.piece_at(e) else {
+            let Some((sd, u)) = canon.piece_at(e) else {
                 continue;
             };
-            let st = canon.stats(u);
+            let st = canon.stats_for(sd, u);
             if st.necromancer {
                 continue;
             }
@@ -4651,10 +4660,10 @@ pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
                     if !canon.can_move_piece(f) {
                         continue;
                     }
-                    let Some((_, u)) = canon.piece_at(f) else {
+                    let Some((sd, u)) = canon.piece_at(f) else {
                         continue;
                     };
-                    let st = canon.stats(u);
+                    let st = canon.stats_for(sd, u);
                     let pass = if st.flying {
                         FULL
                     } else {
@@ -4753,7 +4762,7 @@ pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
             const MAX_RESIGN_PROBES: usize = 16;
             let total_gy_cells = canon.graveyards.count_ones() as u16;
             let max_possible_money = canon.money[0]
-                .saturating_add(BASE_INCOME)
+                .saturating_add(canon.base_income(0))
                 .saturating_add(total_gy_cells);
             let mut best_money_so_far = best_zero_gy_money;
             let mut heap: BinaryHeap<(Reverse<u16>, usize, u8)> = BinaryHeap::new();
@@ -6443,7 +6452,7 @@ impl Lattice {
                     if u != 0 {
                         units[n_units] = u;
                         n_units += 1;
-                        if water != 0 && Unit::from_index(u).is_some_and(|x| post.stats(x).flying) {
+                        if water != 0 && Unit::from_index(u).is_some_and(|x| post.stats_for(0, x).flying) {
                             flying_units[n_flying] = u;
                             n_flying += 1;
                         }
@@ -6581,7 +6590,7 @@ impl Lattice {
                 let mut n_flying = 0usize;
                 if water != 0 {
                     for (i, &x) in o.iter().enumerate() {
-                        if x == 0 || Unit::from_index(x).is_some_and(|u| post.stats(u).flying) {
+                        if x == 0 || Unit::from_index(x).is_some_and(|u| post.stats_for(0, u).flying) {
                             flying_idx[n_flying] = i as u8;
                             n_flying += 1;
                         }
@@ -10601,7 +10610,7 @@ impl Lattice {
                         let Some(slot) = unit.reinforcement_slot() else {
                             continue;
                         };
-                        let cost = post.stats(unit).cost;
+                        let cost = post.buyable_stats(unit).cost;
                         if reinf[slot] > 0 {
                             reinf[slot] -= 1;
                             plan.push((var, choice, logp));
@@ -11004,7 +11013,7 @@ impl Lattice {
                         && st
                             .base
                             .piece_at(cell)
-                            .is_some_and(|(_, u)| st.base.stats(u).necromancer);
+                            .is_some_and(|(sd, u)| st.base.stats_for(sd, u).necromancer);
                     (cell, wit, own_ok, is_necro)
                 };
                 // 1) O(1) witness-hit / Theorem-1 exile fast path (zero `options_of`, zero solver).
@@ -11236,7 +11245,7 @@ impl Lattice {
                     let post = st.post.as_ref().expect("spawn phase state");
                     let ok_water = choice == 0
                         || !has(post.water, cell)
-                        || Unit::from_index(choice).is_some_and(|u| post.stats(u).flying);
+                        || Unit::from_index(choice).is_some_and(|u| post.stats_for(0, u).flying);
                     (cell, o, w, ok_water)
                 };
                 if !ok_water {
@@ -13644,7 +13653,7 @@ impl Lattice {
                     if s.can_spawn_at(unit, at) {
                         if let Some(slot) = unit.reinforcement_slot() {
                             if s.reinforcements[0][slot] > 0
-                                || (s.can_buy(0, unit) && s.money[0] >= s.stats(unit).cost)
+                                || (s.can_buy(0, unit) && s.money[0] >= s.buyable_stats(unit).cost)
                             {
                                 if s.reinforcements[0][slot] == 0 {
                                     s = Minions::apply(&s, &MinionsMove::Buy(unit));
@@ -13677,7 +13686,7 @@ impl Lattice {
         for f in cells(base.side_bb(0)) {
             if spec.moves[f as usize] == MOVE_EXILE && base.pstate[f as usize] & EXHAUSTED == 0 {
                 if let Some((_, u)) = base.piece_at(f) {
-                    if base.stats(u).blink {
+                    if base.stats_for(0, u).blink {
                         if let Some(slot) = u.reinforcement_slot() {
                             reinf[slot] = reinf[slot].saturating_add(1);
                         }
@@ -13693,7 +13702,7 @@ impl Lattice {
                 if let Some(unit) = Unit::from_index(want) {
                     if base.can_spawn_at(unit, at) {
                         if let Some(slot) = unit.reinforcement_slot() {
-                            let cost = base.stats(unit).cost;
+                            let cost = base.buyable_stats(unit).cost;
                             if reinf[slot] > 0 {
                                 reinf[slot] -= 1;
                                 code = want;
@@ -13999,7 +14008,7 @@ impl Lattice {
                     if let Some(unit) = Unit::from_index(want) {
                         if post.can_spawn_at(unit, at) {
                             if let Some(slot) = unit.reinforcement_slot() {
-                                let cost = post.stats(unit).cost;
+                                let cost = post.buyable_stats(unit).cost;
                                 if reinf[slot] > 0 {
                                     reinf[slot] -= 1;
                                     out_spec.spawns[at as usize] = want;
@@ -14028,7 +14037,7 @@ impl Lattice {
                 let Some(slot) = unit.reinforcement_slot() else {
                     continue;
                 };
-                let cost = post.stats(unit).cost;
+                let cost = post.buyable_stats(unit).cost;
                 if reinf[slot] == 0 && (!post.can_buy(0, unit) || money < cost) {
                     continue;
                 }
@@ -14079,7 +14088,7 @@ impl Lattice {
                     if let Some(unit) = Unit::from_index(want) {
                         if post.can_spawn_at(unit, at) {
                             if let Some(slot) = unit.reinforcement_slot() {
-                                let cost = post.stats(unit).cost;
+                                let cost = post.buyable_stats(unit).cost;
                                 if reinf[slot] > 0 {
                                     reinf[slot] -= 1;
                                     code = want;
@@ -14109,7 +14118,7 @@ impl Lattice {
         for &(at, unit) in &spawns[..ns] {
             let slot = unit.reinforcement_slot().expect("buyable");
             if s.reinforcements[0][slot] == 0 {
-                s.money[0] -= s.stats(unit).cost;
+                s.money[0] -= s.buyable_stats(unit).cost;
                 s.reinforcements[0][slot] += 1;
                 s.ply += 1;
             }
@@ -14283,7 +14292,7 @@ impl Lattice {
                             continue;
                         }
                         if let Some(slot) = unit.reinforcement_slot() {
-                            let cost = post_ref.stats(unit).cost;
+                            let cost = post_ref.buyable_stats(unit).cost;
                             if rem_reinf[slot] > 0 {
                                 rem_reinf[slot] -= 1;
                                 done_base.spawns[at as usize] = want;
@@ -14309,7 +14318,7 @@ impl Lattice {
                     if !post_ref.roster.is_occupied(u) {
                         continue;
                     }
-                    let st = post_ref.stats(u);
+                    let st = post_ref.buyable_stats(u);
                     if is_water && !st.flying {
                         continue;
                     }
@@ -14335,7 +14344,7 @@ impl Lattice {
                 for &(at, unit) in &other_spawns[..nos] {
                     let slot = unit.reinforcement_slot().expect("buyable");
                     if s_other.reinforcements[0][slot] == 0 {
-                        s_other.money[0] -= s_other.stats(unit).cost;
+                        s_other.money[0] -= s_other.buyable_stats(unit).cost;
                         s_other.reinforcements[0][slot] += 1;
                         s_other.ply += 1;
                     }
@@ -14361,7 +14370,7 @@ impl Lattice {
                         let unit = Unit::from_index(new_code).expect("buyable");
                         let slot = unit.reinforcement_slot().expect("buyable");
                         if next.reinforcements[0][slot] == 0 {
-                            next.money[0] -= next.stats(unit).cost;
+                            next.money[0] -= next.buyable_stats(unit).cost;
                             next.reinforcements[0][slot] += 1;
                             next.ply += 1;
                         }
@@ -14382,7 +14391,7 @@ impl Lattice {
                     for e in cells(base.side_bb(1)) {
                         if spec.targets[e as usize] == TARGET_STAY {
                             staying_enemies |= bit(e);
-                        } else if base.piece_at(e).is_some_and(|(_, u)| base.stats(u).necromancer) {
+                        } else if base.piece_at(e).is_some_and(|(sd, u)| base.stats_for(sd, u).necromancer) {
                             has_necro_kill = true;
                         }
                     }
@@ -14406,7 +14415,7 @@ impl Lattice {
                         };
                         if d != NO_CELL {
                             all_dests |= bit(d);
-                            if base.stats(u).spawn {
+                            if base.stats_for(0, u).spawn {
                                 spawn_sources |= bit(d);
                             }
                             friends[nf] = (f, d, u);
@@ -14444,7 +14453,7 @@ impl Lattice {
                     };
                     let old_bit = if old_dest == NO_CELL { 0 } else { bit(old_dest) };
                     let other_dests = ctx.all_dests & !old_bit;
-                    let st = base.stats(unit);
+                    let st = base.stats_for(0, unit);
                     let pass = if st.flying {
                         FULL
                     } else {
@@ -14562,7 +14571,7 @@ impl Lattice {
                         continue;
                     };
                     let old_f = spec.targets[e as usize];
-                    let est = base.stats(enemy);
+                    let est = base.stats_for(1, enemy);
                     let need = u32::from(est.defense.saturating_sub(base.damage_on(e)));
                     let mut cands = [0u8; 3];
                     let mut nc = 0usize;
@@ -14582,7 +14591,7 @@ impl Lattice {
                             }
                         } else if f == TARGET_UNSUMMON {
                             let can_unsummon = ctx.friends[..ctx.nf].iter().any(|&(fo, fd, fu)| {
-                                let fst = base.stats(fu);
+                                let fst = base.stats_for(0, fu);
                                 matches!(fst.attack, Attack::Unsummon(_))
                                     && base.can_attack_piece(fo, fu)
                                     && (dist(fo, e) <= u32::from(fst.range)
@@ -14598,9 +14607,9 @@ impl Lattice {
                                 if !base.can_attack_piece(fo, fu) {
                                     continue;
                                 }
-                                let r = u32::from(base.stats(fu).range);
+                                let r = u32::from(base.stats_for(0, fu).range);
                                 if dist(fo, e) <= r || dist(fd, e) <= r {
-                                    dmg += u32::from(kill_damage_against(base.roster, fu, enemy));
+                                    dmg += u32::from(kill_damage_against(base, 0, fu, 1, enemy));
                                     if dmg >= need {
                                         break;
                                     }
@@ -14703,7 +14712,7 @@ impl Lattice {
             if old_dest != NO_CELL {
                 all_dests |= bit(old_dest);
             }
-            let st = base.stats(unit);
+            let st = base.stats_for(0, unit);
             let can_exile = self.allow_exile && !st.necromancer;
             let can_move = base.can_move_piece(u);
             if !can_move && !can_exile {
@@ -14761,7 +14770,7 @@ impl Lattice {
                         if !post.roster.is_occupied(u) {
                             return false;
                         }
-                        let st = post.stats(u);
+                        let st = post.buyable_stats(u);
                         if !st.flying {
                             return false;
                         }
@@ -14778,7 +14787,7 @@ impl Lattice {
                         && base_ref.pstate[nv.cell as usize] & EXHAUSTED == 0
                         && base_ref
                             .piece_at(nv.cell)
-                            .is_some_and(|(_, u)| base_ref.stats(u).blink)
+                            .is_some_and(|(sd, u)| base_ref.stats_for(sd, u).blink)
                 });
                 let base_budget = can_afford || has_spawn;
                 has_spawn_budget = base_budget || has_nc_blink;
@@ -16597,7 +16606,7 @@ fn prep_compute_inner(
             let flying_units: Vec<u8> = units
                 .iter()
                 .copied()
-                .filter(|&u| Unit::from_index(u).is_some_and(|x| post.stats(x).flying))
+                .filter(|&u| Unit::from_index(u).is_some_and(|x| post.stats_for(0, x).flying))
                 .collect();
             let mut open: Vec<u8> = st.undecided().to_vec();
             open.sort_unstable();
@@ -16670,7 +16679,7 @@ fn prep_compute_inner(
             let mut n_flying = 0usize;
             if water != 0 {
                 for (i, &x) in o.iter().enumerate() {
-                    if x == 0 || Unit::from_index(x).is_some_and(|u| post.stats(u).flying) {
+                    if x == 0 || Unit::from_index(x).is_some_and(|u| post.stats_for(0, u).flying) {
                         flying_idx[n_flying] = i as u8;
                         n_flying += 1;
                     }
@@ -22902,7 +22911,7 @@ mod water_tests {
                             if code != 0 {
                                 let u = Unit::from_index(code).unwrap();
                                 assert!(
-                                    s4.stats(u).flying,
+                                    s4.buyable_stats(u).flying,
                                     "mutant spawned non-flying {u:?} on water cell {at}"
                                 );
                             }
@@ -24958,5 +24967,119 @@ mod t1_p0_multi_lattice_tests {
             matches!(res, QuickStep::Missing),
             "quick_step_single must reject MOVE_EXILE when allow_exile=false"
         );
+    }
+}
+
+#[cfg(test)]
+mod necro_variant_tests {
+    use super::{can_possibly_kill_necro, necro_kill_only, resign_pareto_frontier};
+    use crate::game::{encode_cell, MinionsState};
+    use crate::map::idx;
+    use crate::steps::StepState;
+    use crate::units::{
+        NecroSpec, Unit, NECRO_ARCANE, NECRO_BASIC, NECRO_DEADLY, NECRO_FLURRY, NECRO_RANGED,
+        NUM_BUYABLE,
+    };
+
+    fn blank_necro(necros: [NecroSpec; 2]) -> MinionsState {
+        let mut s = MinionsState::default().with_necros(necros);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.money = [4, 7];
+        s.turn = 2;
+        s.spawn_locked = false;
+        s
+    }
+
+    #[test]
+    fn resign_pareto_frontier_uses_per_side_base_income_2_vs_3() {
+        let mut s_arcane = blank_necro([NECRO_ARCANE, NECRO_DEADLY]);
+        s_arcane.points_to_win = 2;
+        s_arcane.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_arcane.cells[idx(5, 5) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let pts_arcane = resign_pareto_frontier(&s_arcane);
+        assert!(
+            pts_arcane.iter().any(|p| p.my_money == 4 + 3 && p.opp_money == 7),
+            "Arcane base_income=3 must yield my_money=7 on resign, got {pts_arcane:?}"
+        );
+
+        let mut s_deadly = s_arcane.clone();
+        s_deadly.necros = [NECRO_DEADLY, NECRO_ARCANE];
+        let pts_deadly = resign_pareto_frontier(&s_deadly);
+        assert!(
+            pts_deadly.iter().all(|p| p.my_money <= 4 + 2 + 1),
+            "Deadly base_income=2 must not get $3 base income, got {pts_deadly:?}"
+        );
+        assert!(
+            pts_deadly.iter().any(|p| p.my_money == 4 + 2 && p.opp_money == 7),
+            "Deadly base_income=2 must yield my_money=6 on resign, got {pts_deadly:?}"
+        );
+    }
+
+    #[test]
+    fn no_necro_kill_memo_and_can_possibly_kill_necro_respect_per_side_necros() {
+        // Identical board: friendly Necro at (2,2) adjacent to enemy Necro at (3,2).
+        // Case 1: Basic (1 dmg vs persistent) vs Arcane (def=10) -> CANNOT kill; populates NO_NECRO_KILL!
+        let mut s_no = blank_necro([NECRO_BASIC, NECRO_ARCANE]);
+        let n0 = idx(2, 2);
+        let n1 = idx(3, 2);
+        s_no.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_no.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        assert!(!can_possibly_kill_necro(&s_no, n1));
+
+        // Place Basic at (2,2) + Skeleton at (1,2) + Skeleton at (5,2), enemy Arcane (def=10) at (3,2),
+        // and enemy 4-HP Ghosts on all 5 other neighbors of (3,2).
+        // `can_possibly_kill_necro` ignores blockers (sees 1 + 5 + 5 = 11 >= 10 -> true),
+        // `necro_kill_only` proves NO kill exists (Skel at (5,2) cannot reach (2,2) and spends its
+        // attack if it clears (4,2); Basic+Skel1 = at most 6 < 10) and inserts into `NO_NECRO_KILL`.
+        let mut s_blocked = blank_necro([NECRO_BASIC, NECRO_ARCANE]);
+        let sk1 = idx(1, 2);
+        let sk2 = idx(5, 2);
+        let neighs = [idx(4, 2), idx(3, 3), idx(2, 3), idx(3, 1), idx(4, 1)];
+        s_blocked.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_blocked.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s_blocked.cells[sk1 as usize] = encode_cell(0, Unit::SKELETON);
+        s_blocked.cells[sk2 as usize] = encode_cell(0, Unit::SKELETON);
+        for &nb in &neighs {
+            s_blocked.cells[nb as usize] = encode_cell(1, Unit::GHOST);
+        }
+        assert!(
+            can_possibly_kill_necro(&s_blocked, n1),
+            "ignoring blockers, Basic(1) + 2*Skel(10) = 11 >= 10"
+        );
+        let st_basic = StepState::begin(&s_blocked, 1);
+        assert!(
+            necro_kill_only(&st_basic).is_none(),
+            "Basic Necro cannot solo-kill Arcane (def=10) when Skeletons are walled off; inserts into NO_NECRO_KILL"
+        );
+
+        // Now change ONLY `necros[0]` to `NECRO_DEADLY` on the EXACT same board (cells, pstate, water, roster, avail)!
+        // `NO_NECRO_KILL` MUST NOT collide (`N3`), and `necro_kill_only` MUST find Deadly's 10-dmg one-shot!
+        let mut s_deadly = s_blocked.clone();
+        s_deadly.necros = [NECRO_DEADLY, NECRO_ARCANE];
+        let st_deadly = StepState::begin(&s_deadly, 1);
+        assert!(
+            necro_kill_only(&st_deadly).is_some(),
+            "N3: NO_NECRO_KILL must not suppress Deadly Necro's lethal kill on identical board!"
+        );
+
+        // Also check Flurry (3 dmg vs persistent) & Ranged (rng=2) in `can_possibly_kill_necro`.
+        let mut s_fl = blank_necro([NECRO_FLURRY, NECRO_BASIC]);
+        s_fl.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_fl.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s_fl.pstate[n1 as usize] = 4 << 3; // 3 HP remaining -> Flurry (***) deals 3 dmg -> lethal!
+        assert!(can_possibly_kill_necro(&s_fl, n1));
+        s_fl.necros[0] = NECRO_BASIC; // Basic (*) deals 1 dmg < 3 -> NOT lethal!
+        assert!(!can_possibly_kill_necro(&s_fl, n1));
+
+        let mut s_rng = blank_necro([NECRO_RANGED, NECRO_BASIC]);
+        let n1_d3 = idx(5, 2); // distance 3 from (2,2): move 1 + range 2 = reach 3!
+        s_rng.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_rng.cells[n1_d3 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s_rng.pstate[n1_d3 as usize] = 6 << 3; // 1 HP remaining
+        assert!(can_possibly_kill_necro(&s_rng, n1_d3));
+        s_rng.necros[0] = NECRO_BASIC; // reach 2 < 3
+        assert!(!can_possibly_kill_necro(&s_rng, n1_d3));
     }
 }

@@ -603,7 +603,10 @@ impl UnitDef {
     }
 }
 
-// ── Fixed units ───────────────────────────────────────────────────────────────
+// ── Fixed units & canonical Necromancers ──────────────────────────────────────
+
+/// Shared flag bits on every valid Necromancer (`necro | persistent | spawn | occupied`).
+pub const NECRO_BASE_FLAGS: u8 = FLAG_NECRO | FLAG_PERSISTENT | FLAG_SPAWN | FLAG_OCCUPIED;
 
 /// Fixed basic Necromancer (`def = 7`, `*`, `s1 r1`, `pers`, `spawn`).
 pub const DEF_NECROMANCER: UnitDef = UnitDef {
@@ -613,9 +616,358 @@ pub const DEF_NECROMANCER: UnitDef = UnitDef {
     range: 1,
     cost: 0,
     rebate: 0,
-    flags: FLAG_NECRO | FLAG_PERSISTENT | FLAG_SPAWN | FLAG_UNSUMMON | FLAG_OCCUPIED,
+    flags: NECRO_BASE_FLAGS | FLAG_UNSUMMON,
     flags2: 0,
 };
+
+/// Compact 10-byte per-side Necromancer specification (exact parity with `MLRS` v2 & wire v6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct NecroSpec {
+    pub def: UnitDef,
+    /// Full base gold/turn income (`3` for Basic/Arcane, `2` for specialists).
+    pub base_income: u8,
+    /// Extra Zombies added to reinforcements at the start of each turn (`0` normal, `1` for Zombie Necro).
+    pub extra_zombies: u8,
+}
+
+const _: () = assert!(size_of::<NecroSpec>() == 10);
+
+/// 1. Basic Necromancer: `*`, def 7, s1 r1, pers, spawn, `$3/turn`, `+0Z`.
+pub const NECRO_BASIC: NecroSpec = NecroSpec {
+    def: DEF_NECROMANCER,
+    base_income: 3,
+    extra_zombies: 0,
+};
+
+/// 2. Arcane Necromancer (`basic_def10`): `*`, def 10, s1 r1, pers, spawn, `$3/turn`, `+0Z`.
+pub const NECRO_ARCANE: NecroSpec = NecroSpec {
+    def: UnitDef {
+        attack_dmg: 0,
+        defense: 10,
+        speed: 1,
+        range: 1,
+        cost: 0,
+        rebate: 0,
+        flags: NECRO_BASE_FLAGS | FLAG_UNSUMMON,
+        flags2: 0,
+    },
+    base_income: 3,
+    extra_zombies: 0,
+};
+
+/// 3. Zombie Necromancer: `*`, def 10, s1 r1, pers, spawn, `$2/turn`, `+1Z/turn`.
+pub const NECRO_ZOMBIE: NecroSpec = NecroSpec {
+    def: UnitDef {
+        attack_dmg: 0,
+        defense: 10,
+        speed: 1,
+        range: 1,
+        cost: 0,
+        rebate: 0,
+        flags: NECRO_BASE_FLAGS | FLAG_UNSUMMON,
+        flags2: 0,
+    },
+    base_income: 2,
+    extra_zombies: 1,
+};
+
+/// 4. Deadly Necromancer: `10` (`Damage(10)`, NOT unsummon!), def 15, s1 r1, pers, spawn, `$2/turn`, `+0Z`.
+pub const NECRO_DEADLY: NecroSpec = NecroSpec {
+    def: UnitDef {
+        attack_dmg: 10,
+        defense: 15,
+        speed: 1,
+        range: 1,
+        cost: 0,
+        rebate: 0,
+        flags: NECRO_BASE_FLAGS,
+        flags2: 0,
+    },
+    base_income: 2,
+    extra_zombies: 0,
+};
+
+/// 5. Ranged Necromancer: `*`, def 15, s1 r2, pers, spawn, `$2/turn`, `+0Z`.
+pub const NECRO_RANGED: NecroSpec = NecroSpec {
+    def: UnitDef {
+        attack_dmg: 0,
+        defense: 15,
+        speed: 1,
+        range: 2,
+        cost: 0,
+        rebate: 0,
+        flags: NECRO_BASE_FLAGS | FLAG_UNSUMMON,
+        flags2: 0,
+    },
+    base_income: 2,
+    extra_zombies: 0,
+};
+
+/// 6. Flurry Necromancer: `***` (`Unsummon(3)`), def 15, s1 r1, flurry, flying, pers, spawn, `$2/turn`, `+0Z`.
+pub const NECRO_FLURRY: NecroSpec = NecroSpec {
+    def: UnitDef {
+        attack_dmg: 3,
+        defense: 15,
+        speed: 1,
+        range: 1,
+        cost: 0,
+        rebate: 0,
+        flags: NECRO_BASE_FLAGS | FLAG_UNSUMMON | FLAG_FLYING,
+        flags2: FLAG2_FLURRY,
+    },
+    base_income: 2,
+    extra_zombies: 0,
+};
+
+/// 7. Mounted Necromancer: `*`, def 15, s2 r1, lumbering, pers, spawn, `$2/turn`, `+0Z`.
+pub const NECRO_MOUNTED: NecroSpec = NecroSpec {
+    def: UnitDef {
+        attack_dmg: 0,
+        defense: 15,
+        speed: 2,
+        range: 1,
+        cost: 0,
+        rebate: 0,
+        flags: NECRO_BASE_FLAGS | FLAG_UNSUMMON | FLAG_LUMBERING,
+        flags2: 0,
+    },
+    base_income: 2,
+    extra_zombies: 0,
+};
+
+/// Named entry in the canonical 7-Necromancer catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NecroCatalogEntry {
+    pub name: &'static str,
+    pub spec: NecroSpec,
+}
+
+/// All 7 canonical Necromancer variants (exact parity with `NECRO_SPECS` in `python/minions_lattice_learner.py`).
+pub const NECRO_CATALOG: [NecroCatalogEntry; 7] = [
+    NecroCatalogEntry { name: "basic", spec: NECRO_BASIC },
+    NecroCatalogEntry { name: "arcane", spec: NECRO_ARCANE },
+    NecroCatalogEntry { name: "zombie", spec: NECRO_ZOMBIE },
+    NecroCatalogEntry { name: "deadly", spec: NECRO_DEADLY },
+    NecroCatalogEntry { name: "ranged", spec: NECRO_RANGED },
+    NecroCatalogEntry { name: "flurry", spec: NECRO_FLURRY },
+    NecroCatalogEntry { name: "mounted", spec: NECRO_MOUNTED },
+];
+
+/// Enum of the 7 canonical Necromancer variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NecroKind {
+    Basic,
+    Arcane,
+    Zombie,
+    Deadly,
+    Ranged,
+    Flurry,
+    Mounted,
+}
+
+impl NecroKind {
+    pub const ALL: [NecroKind; 7] = [
+        NecroKind::Basic,
+        NecroKind::Arcane,
+        NecroKind::Zombie,
+        NecroKind::Deadly,
+        NecroKind::Ranged,
+        NecroKind::Flurry,
+        NecroKind::Mounted,
+    ];
+
+    pub const SPECIALISTS: [NecroKind; 5] = [
+        NecroKind::Zombie,
+        NecroKind::Deadly,
+        NecroKind::Ranged,
+        NecroKind::Flurry,
+        NecroKind::Mounted,
+    ];
+
+    #[inline]
+    pub const fn spec(self) -> NecroSpec {
+        match self {
+            NecroKind::Basic => NECRO_BASIC,
+            NecroKind::Arcane => NECRO_ARCANE,
+            NecroKind::Zombie => NECRO_ZOMBIE,
+            NecroKind::Deadly => NECRO_DEADLY,
+            NecroKind::Ranged => NECRO_RANGED,
+            NecroKind::Flurry => NECRO_FLURRY,
+            NecroKind::Mounted => NECRO_MOUNTED,
+        }
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            NecroKind::Basic => "basic",
+            NecroKind::Arcane => "arcane",
+            NecroKind::Zombie => "zombie",
+            NecroKind::Deadly => "deadly",
+            NecroKind::Ranged => "ranged",
+            NecroKind::Flurry => "flurry",
+            NecroKind::Mounted => "mounted",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "basic" => Some(NecroKind::Basic),
+            "arcane" | "basic_def10" => Some(NecroKind::Arcane),
+            "zombie" => Some(NecroKind::Zombie),
+            "deadly" => Some(NecroKind::Deadly),
+            "ranged" => Some(NecroKind::Ranged),
+            "flurry" => Some(NecroKind::Flurry),
+            "mounted" => Some(NecroKind::Mounted),
+            _ => None,
+        }
+    }
+}
+
+impl Default for NecroSpec {
+    #[inline]
+    fn default() -> Self {
+        NECRO_BASIC
+    }
+}
+
+const fn necro_eq(a: NecroSpec, b: NecroSpec) -> bool {
+    defs_eq(a.def, b.def)
+        && a.base_income == b.base_income
+        && a.extra_zombies == b.extra_zombies
+}
+
+impl NecroSpec {
+    #[inline]
+    pub const fn to_bytes(self) -> [u8; 10] {
+        let d = self.def.to_bytes();
+        [
+            d[0],
+            d[1],
+            d[2],
+            d[3],
+            d[4],
+            d[5],
+            d[6],
+            d[7],
+            self.base_income,
+            self.extra_zombies,
+        ]
+    }
+
+    #[inline]
+    pub const fn from_bytes(b: [u8; 10]) -> Self {
+        Self {
+            def: UnitDef::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            base_income: b[8],
+            extra_zombies: b[9],
+        }
+    }
+
+    /// Validate a Necromancer specification (canonical flags, stats, and economy bounds).
+    pub const fn is_valid(self) -> bool {
+        let d = self.def;
+        if (d.flags & !FLAG_VALID_MASK) != 0 || (d.flags2 & !FLAG2_VALID_MASK) != 0 {
+            return false;
+        }
+        if !d.is_occupied()
+            || !d.is_necro()
+            || !d.is_persistent()
+            || !d.is_spawn()
+            || d.is_blink()
+        {
+            return false;
+        }
+        if d.cost != 0 || d.rebate != 0 {
+            return false;
+        }
+        if d.defense == 0 || d.defense > 31 {
+            return false;
+        }
+        if d.speed == 0 || d.speed > 3 {
+            return false;
+        }
+        if d.range == 0 || d.range > 3 {
+            return false;
+        }
+        let atk_ok = if d.is_unsummon() {
+            if d.attack_dmg == 0 {
+                !d.is_flurry()
+            } else {
+                d.attack_dmg >= 2 && d.attack_dmg <= 31 && d.is_flurry()
+            }
+        } else {
+            d.attack_dmg > 0 && d.attack_dmg <= 31 && (!d.is_flurry() || d.attack_dmg >= 2)
+        };
+        if !atk_ok {
+            return false;
+        }
+        self.base_income >= 1 && self.base_income <= 16 && self.extra_zombies <= 8
+    }
+
+    #[inline]
+    pub const fn is_basic(self) -> bool {
+        necro_eq(self, NECRO_BASIC)
+    }
+
+    #[inline]
+    pub const fn to_unit_stats(self) -> UnitStats {
+        self.def.to_unit_stats_named("necromancer", 'N')
+    }
+
+    #[inline]
+    pub fn stat_vec(self) -> [f32; D_UNIT] {
+        self.def.to_stat_vec()
+    }
+
+    pub const fn name(self) -> &'static str {
+        let mut i = 0;
+        while i < NECRO_CATALOG.len() {
+            if necro_eq(self, NECRO_CATALOG[i].spec) {
+                return NECRO_CATALOG[i].name;
+            }
+            i += 1;
+        }
+        "custom"
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        NecroKind::from_name(s).map(NecroKind::spec)
+    }
+}
+
+/// Sample a `(P0, P1)` Necromancer pair using regime weights
+/// `[sym_basic, sym_arcane, sym_specialist, asym_pair]` (defaults: `[0.25, 0.15, 0.20, 0.40]`).
+pub fn sample_necros<R: Rng + ?Sized>(rng: &mut R, weights: [f64; 4]) -> [NecroSpec; 2] {
+    let total: f64 = weights.iter().copied().filter(|&w| w > 0.0).sum();
+    if total <= 0.0 {
+        return [NECRO_BASIC; 2];
+    }
+    let roll = rng.gen::<f64>() * total;
+    let mut acc = weights[0].max(0.0);
+    if roll < acc {
+        return [NECRO_BASIC; 2];
+    }
+    acc += weights[1].max(0.0);
+    if roll < acc {
+        return [NECRO_ARCANE; 2];
+    }
+    acc += weights[2].max(0.0);
+    if roll < acc {
+        let idx = rng.gen_range(0..NecroKind::SPECIALISTS.len());
+        let spec = NecroKind::SPECIALISTS[idx].spec();
+        return [spec, spec];
+    }
+    // Asymmetric pair drawn without replacement from all 7 canonical variants.
+    let n = NECRO_CATALOG.len();
+    let i0 = rng.gen_range(0..n);
+    let mut i1 = rng.gen_range(0..(n - 1));
+    if i1 >= i0 {
+        i1 += 1;
+    }
+    [NECRO_CATALOG[i0].spec, NECRO_CATALOG[i1].spec]
+}
 
 /// Fixed Zombie (`2/0`, `1/1`, `s1 r1`, `lumb`, `spawn`).
 pub const DEF_ZOMBIE: UnitDef = UnitDef::new(2, 0, 1, 1, 1, 1, true, false, false, true);
@@ -1117,14 +1469,27 @@ impl UnitTable {
         Self::intern(&slots)
     }
 
+    /// Stats for a non-necromancer unit (`Zombie` or variable slot `0..23`).
+    /// For Necromancers, always use `MinionsState::stats_for(side, u)`.
     #[inline]
-    pub const fn stats(&self, u: Unit) -> UnitStats {
+    pub const fn non_necro_stats(&self, u: Unit) -> UnitStats {
+        debug_assert!(u.0 != Unit::NECROMANCER.0);
         self.unit_stats[u.0 as usize]
     }
 
+    /// Raw [`UnitDef`] for a non-necromancer unit (`Zombie` or variable slot `0..23`).
+    /// For Necromancers, always use `MinionsState::unit_def_for(side, u)`.
     #[inline]
-    pub const fn def(&self, u: Unit) -> UnitDef {
+    pub const fn non_necro_def(&self, u: Unit) -> UnitDef {
+        debug_assert!(u.0 != Unit::NECROMANCER.0);
         self.stats[u.0 as usize]
+    }
+
+    /// Raw [`UnitDef`] for variable roster slot `slot` (`0..MAX_ROSTER_SLOTS`).
+    #[inline]
+    pub const fn slot_def(&self, slot: u8) -> UnitDef {
+        debug_assert!((slot as usize) < MAX_ROSTER_SLOTS);
+        self.stats[2 + slot as usize]
     }
 
     #[inline]
@@ -1864,13 +2229,15 @@ mod tests {
 
     use super::{
         asym4_kw_vs_rg_roster, classic_roster, generate_random_unit, generate_random_unit_capped,
-        price_expression, sample_avail_stratified, sample_roster, select_least_similar_unit_design,
-        unit_power, Attack, RosterKind, Unit, UnitDef, UnitTable, ADOPTED_CATALOG,
-        BASE_EXTRA_UNITS, CAT_CERBERUS, CAT_GARGOYLE, CAT_HAUNT, CAT_HORROR, CAT_SORCERER,
-        CAT_VOID, CAT_WIGHT, CLASSIC_AVAIL, CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON,
-        CLASSIC_UNIT_TABLE, CLASSIC_WARG, DEF_NECROMANCER, DEF_ZOMBIE, D_UNIT, FLAG2_BLINK,
-        FLAG2_FLURRY, FLAG_FLYING, FLAG_LUMBERING, FLAG_NECRO, FLAG_OCCUPIED, FLAG_PERSISTENT,
-        FLAG_SPAWN, FLAG_UNSUMMON, MAX_ROSTER_SLOTS, NUM_BUYABLE, NUM_UNITS, TECHLINE_UNITS,
+        price_expression, sample_avail_stratified, sample_necros, sample_roster,
+        select_least_similar_unit_design, unit_power, Attack, NecroKind, NecroSpec, RosterKind,
+        Unit, UnitDef, UnitTable, ADOPTED_CATALOG, BASE_EXTRA_UNITS, CAT_CERBERUS, CAT_GARGOYLE,
+        CAT_HAUNT, CAT_HORROR, CAT_SORCERER, CAT_VOID, CAT_WIGHT, CLASSIC_AVAIL, CLASSIC_GHOST,
+        CLASSIC_SERPENT, CLASSIC_SKELETON, CLASSIC_UNIT_TABLE, CLASSIC_WARG, DEF_NECROMANCER,
+        DEF_ZOMBIE, D_UNIT, FLAG2_BLINK, FLAG2_FLURRY, FLAG_FLYING, FLAG_LUMBERING, FLAG_NECRO,
+        FLAG_OCCUPIED, FLAG_PERSISTENT, FLAG_SPAWN, FLAG_UNSUMMON, MAX_ROSTER_SLOTS, NECRO_ARCANE,
+        NECRO_BASE_FLAGS, NECRO_BASIC, NECRO_CATALOG, NECRO_DEADLY, NECRO_FLURRY, NECRO_MOUNTED,
+        NECRO_RANGED, NECRO_ZOMBIE, NUM_BUYABLE, NUM_UNITS, TECHLINE_UNITS,
     };
 
     #[test]
@@ -1990,8 +2357,8 @@ mod tests {
         assert!(r1.is_occupied(Unit::slot(7)));
         assert!(r1.is_occupied(Unit::slot(23)));
         assert!(!r1.is_occupied(Unit::slot(0)));
-        assert_eq!(r1.stats(Unit::slot(7)).attack, Attack::Unsummon(1));
-        assert_eq!(r1.stats(Unit::slot(7)).range, 3);
+        assert_eq!(r1.non_necro_stats(Unit::slot(7)).attack, Attack::Unsummon(1));
+        assert_eq!(r1.non_necro_stats(Unit::slot(7)).range, 3);
         assert_ne!(r1.hash64, CLASSIC_UNIT_TABLE.hash64);
     }
 
@@ -2428,5 +2795,151 @@ mod tests {
                 existing.push(u);
             }
         }
+    }
+
+    #[test]
+    fn necro_catalog_7_variants_layout_parity_and_sampling() {
+        assert_eq!(size_of::<NecroSpec>(), 10);
+        assert_eq!(NECRO_CATALOG.len(), 7);
+        assert_eq!(NecroKind::ALL.len(), 7);
+        assert_eq!(NecroKind::SPECIALISTS.len(), 5);
+        assert_eq!(NecroSpec::default(), NECRO_BASIC);
+        assert!(NECRO_BASIC.is_basic());
+
+        // Exact byte-for-byte parity with `NECRO_SPECS` in `python/minions_lattice_learner.py`.
+        let expected: [(&str, [u8; 10], Attack, [f32; D_UNIT]); 7] = [
+            (
+                "basic",
+                [0, 7, 1, 1, 0, 0, NECRO_BASE_FLAGS | FLAG_UNSUMMON, 0, 3, 0],
+                Attack::Unsummon(1),
+                [1.0, 1.0, 0.0, 1.0, 0.7, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+            ),
+            (
+                "arcane",
+                [0, 10, 1, 1, 0, 0, NECRO_BASE_FLAGS | FLAG_UNSUMMON, 0, 3, 0],
+                Attack::Unsummon(1),
+                [1.0, 1.0, 0.0, 1.0, 1.0, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+            ),
+            (
+                "zombie",
+                [0, 10, 1, 1, 0, 0, NECRO_BASE_FLAGS | FLAG_UNSUMMON, 0, 2, 1],
+                Attack::Unsummon(1),
+                [1.0, 1.0, 0.0, 1.0, 1.0, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+            ),
+            (
+                "deadly",
+                [10, 15, 1, 1, 0, 0, NECRO_BASE_FLAGS, 0, 2, 0],
+                Attack::Damage(10),
+                [1.0, 1.0, 1.0, 0.0, 1.5, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+            ),
+            (
+                "ranged",
+                [0, 15, 1, 2, 0, 0, NECRO_BASE_FLAGS | FLAG_UNSUMMON, 0, 2, 0],
+                Attack::Unsummon(1),
+                [1.0, 1.0, 0.0, 1.0, 1.5, 1.0 / 3.0, 2.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+            ),
+            (
+                "flurry",
+                [
+                    3,
+                    15,
+                    1,
+                    1,
+                    0,
+                    0,
+                    NECRO_BASE_FLAGS | FLAG_UNSUMMON | FLAG_FLYING,
+                    FLAG2_FLURRY,
+                    2,
+                    0,
+                ],
+                Attack::Unsummon(3),
+                [1.0, 1.0, 0.0, 3.0, 1.5, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0],
+            ),
+            (
+                "mounted",
+                [
+                    0,
+                    15,
+                    2,
+                    1,
+                    0,
+                    0,
+                    NECRO_BASE_FLAGS | FLAG_UNSUMMON | FLAG_LUMBERING,
+                    0,
+                    2,
+                    0,
+                ],
+                Attack::Unsummon(1),
+                [1.0, 1.0, 0.0, 1.0, 1.5, 2.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+            ),
+        ];
+
+        for (i, &(name, raw, atk, svec)) in expected.iter().enumerate() {
+            let entry = NECRO_CATALOG[i];
+            let kind = NecroKind::ALL[i];
+            assert_eq!(entry.name, name);
+            assert_eq!(kind.name(), name);
+            assert_eq!(kind.spec(), entry.spec);
+            assert!(entry.spec.is_valid(), "{name} must be valid");
+            assert_eq!(entry.spec.to_bytes(), raw, "10B layout mismatch for {name}");
+            assert_eq!(NecroSpec::from_bytes(raw), entry.spec);
+            assert_eq!(entry.spec.def.attack(), atk);
+            assert_eq!(entry.spec.stat_vec(), svec, "stat_vec mismatch for {name}");
+            assert_eq!(entry.spec.name(), name);
+            assert_eq!(NecroSpec::from_name(name), Some(entry.spec));
+            assert_eq!(NecroSpec::from_name(&name.to_uppercase()), Some(entry.spec));
+            let st = entry.spec.to_unit_stats();
+            assert!(st.necromancer && st.persistent && st.spawn && !st.blink);
+            assert_eq!(st.cost, 0);
+            assert_eq!(st.rebate, 0);
+        }
+        assert_eq!(NecroSpec::from_name("basic_def10"), Some(NECRO_ARCANE));
+        assert_eq!(NecroSpec::from_name("unknown"), None);
+        assert_eq!(NECRO_ZOMBIE.extra_zombies, 1);
+        assert_eq!(NECRO_DEADLY.def.attack(), Attack::Damage(10));
+        assert_eq!(NECRO_RANGED.def.range, 2);
+        assert!(NECRO_FLURRY.def.is_flying() && NECRO_FLURRY.def.is_flurry());
+        assert!(NECRO_MOUNTED.def.is_lumbering() && NECRO_MOUNTED.def.speed == 2);
+
+        // Validation rejects corrupted specs.
+        let mut bad = NECRO_BASIC;
+        bad.def.cost = 1;
+        assert!(!bad.is_valid());
+        let mut bad = NECRO_BASIC;
+        bad.def.flags &= !FLAG_NECRO;
+        assert!(!bad.is_valid());
+        let mut bad = NECRO_BASIC;
+        bad.def.flags2 |= FLAG2_BLINK;
+        assert!(!bad.is_valid());
+        let mut bad = NECRO_BASIC;
+        bad.def.attack_dmg = 1;
+        assert!(!bad.is_valid(), "unsummon with attack_dmg == 1 must be rejected");
+        let mut bad = NECRO_FLURRY;
+        bad.def.flags2 &= !FLAG2_FLURRY;
+        assert!(!bad.is_valid(), "*** without flurry must be rejected");
+        let mut bad = NECRO_BASIC;
+        bad.base_income = 0;
+        assert!(!bad.is_valid());
+        let mut bad = NECRO_ZOMBIE;
+        bad.extra_zombies = 9;
+        assert!(!bad.is_valid());
+
+        // `sample_necros` hits all 4 regimes with valid specs.
+        let mut rng = ChaCha8Rng::seed_from_u64(0x4EC0_5A4B);
+        let mut saw = [false; 4];
+        for _ in 0..400 {
+            let pair = sample_necros(&mut rng, [0.25, 0.15, 0.20, 0.40]);
+            assert!(pair[0].is_valid() && pair[1].is_valid());
+            if pair == [NECRO_BASIC; 2] {
+                saw[0] = true;
+            } else if pair == [NECRO_ARCANE; 2] {
+                saw[1] = true;
+            } else if pair[0] == pair[1] {
+                saw[2] = true;
+            } else {
+                saw[3] = true;
+            }
+        }
+        assert!(saw.iter().all(|&b| b), "must cover all 4 regimes: {saw:?}");
     }
 }

@@ -685,19 +685,20 @@ pub(crate) fn post_position_node(from: &StepState, ch: &T1Node) -> Option<Minion
 }
 
 fn format_actions_label(real: &MinionsState, actions: &[MinionsMove]) -> String {
-    let letter = |u: Unit| real.stats(u).ch.to_ascii_uppercase();
+    let letter = |sd: u8, u: Unit| real.stats_for(sd, u).ch.to_ascii_uppercase();
+    let buy_letter = |u: Unit| real.buyable_stats(u).ch.to_ascii_uppercase();
     let mut s = real.clone();
     let mut out = Vec::new();
     for m in actions {
         let t = match *m {
             MinionsMove::Move { from, to } => {
-                let u = s.piece_at(from).map_or('?', |(_, u)| letter(u));
+                let u = s.piece_at(from).map_or('?', |(sd, u)| letter(sd, u));
                 format!("{u}{}→{}", cell_name(from), cell_name(to))
             }
             MinionsMove::Cycle { .. } => m
                 .relocations()
                 .map(|(from, to)| {
-                    let u = s.piece_at(from).map_or('?', |(_, u)| letter(u));
+                    let u = s.piece_at(from).map_or('?', |(sd, u)| letter(sd, u));
                     format!("{u}{}→{}", cell_name(from), cell_name(to))
                 })
                 .collect::<Vec<_>>()
@@ -706,12 +707,12 @@ fn format_actions_label(real: &MinionsState, actions: &[MinionsMove]) -> String 
             MinionsMove::AttackSplit { from, to, dmg } => {
                 format!("{}✕{}({dmg})", cell_name(from), cell_name(to))
             }
-            MinionsMove::Buy(u) => format!("+{}", letter(u)),
-            MinionsMove::Spawn { unit, at } => format!("{}@{}", letter(unit), cell_name(at)),
+            MinionsMove::Buy(u) => format!("+{}", buy_letter(u)),
+            MinionsMove::Spawn { unit, at } => format!("{}@{}", buy_letter(unit), cell_name(at)),
             MinionsMove::EndPhase => String::new(),
             MinionsMove::Resign => "resign".to_string(),
             MinionsMove::Exile { at } => {
-                let u = s.piece_at(at).map_or('?', |(_, u)| letter(u));
+                let u = s.piece_at(at).map_or('?', |(sd, u)| letter(sd, u));
                 format!("✕{u}{}", cell_name(at))
             }
         };
@@ -1098,7 +1099,7 @@ fn lat_node(s: &mut Search, tn: u32, n: u32) -> Result<Value> {
 }
 
 fn unit_letter(state: &MinionsState, u: Unit) -> String {
-    state.stats(u).ch.to_ascii_uppercase().to_string()
+    state.stats_for(state.side, u).ch.to_ascii_uppercase().to_string()
 }
 
 fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {

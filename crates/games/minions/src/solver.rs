@@ -32,12 +32,10 @@ fn unit_value(state: &MinionsState, u: Unit) -> i32 {
             _ => {}
         }
     }
-    let st = state.stats(u);
-    if st.necromancer {
-        1000
-    } else {
-        i32::from(st.cost) * 10
+    if u == Unit::NECROMANCER {
+        return 1000;
     }
+    i32::from(state.buyable_stats(u).cost) * 10
 }
 
 /// Distance from `cell` to the nearest thing worth walking to: a graveyard we
@@ -50,7 +48,7 @@ fn objective_distance(state: &MinionsState, side: u8, cell: u8) -> u32 {
         } else {
             state
                 .piece_at(i)
-                .is_some_and(|(s, u)| s != side && state.stats(u).necromancer)
+                .is_some_and(|(s, u)| s != side && state.stats_for(s, u).necromancer)
         };
         if is_target {
             best = best.min(dist(cell, i));
@@ -66,10 +64,10 @@ fn attack_effect(
     to: u8,
     explicit_dmg: Option<u8>,
 ) -> (u8, bool, bool) {
-    let (_, att) = state.piece_at(from).expect("attacker exists");
-    let (_, def) = state.piece_at(to).expect("target exists");
-    let att_stats = state.stats(att);
-    let def_stats = state.stats(def);
+    let (att_sd, att) = state.piece_at(from).expect("attacker exists");
+    let (def_sd, def) = state.piece_at(to).expect("target exists");
+    let att_stats = state.stats_for(att_sd, att);
+    let def_stats = state.stats_for(def_sd, def);
     let (damage, bounce) = match att_stats.attack {
         Attack::Damage(_) if att_stats.flurry => {
             let rem = state.remaining_attack_capacity(from, att);
@@ -101,10 +99,10 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
         MinionsMove::Cycle { .. } => -1,
 
         MinionsMove::Attack { from, to } => {
-            let (_, att) = state.piece_at(from).expect("attacker exists");
-            let (_, def) = state.piece_at(to).expect("target exists");
+            let (att_sd, att) = state.piece_at(from).expect("attacker exists");
+            let (def_sd, def) = state.piece_at(to).expect("target exists");
             let (damage, bounce, kills) = attack_effect(state, from, to, None);
-            if state.stats(def).necromancer && kills {
+            if state.stats_for(def_sd, def).necromancer && kills {
                 return 100_000;
             }
             if kills {
@@ -114,7 +112,7 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
                 return 150 + unit_value(state, def);
             }
             // Chip damage only, and never worth exposing the necromancer for.
-            if state.stats(att).necromancer {
+            if state.stats_for(att_sd, att).necromancer {
                 -1
             } else {
                 30 + damage as i32 * 10
@@ -122,10 +120,10 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
         }
 
         MinionsMove::AttackSplit { from, to, dmg } => {
-            let (_, att) = state.piece_at(from).expect("attacker exists");
-            let (_, def) = state.piece_at(to).expect("target exists");
+            let (att_sd, att) = state.piece_at(from).expect("attacker exists");
+            let (def_sd, def) = state.piece_at(to).expect("target exists");
             let (damage, bounce, kills) = attack_effect(state, from, to, Some(dmg));
-            if state.stats(def).necromancer && kills {
+            if state.stats_for(def_sd, def).necromancer && kills {
                 return 100_000;
             }
             if kills {
@@ -134,7 +132,7 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
             if bounce {
                 return 150 + unit_value(state, def);
             }
-            if state.stats(att).necromancer {
+            if state.stats_for(att_sd, att).necromancer {
                 -1
             } else {
                 30 + damage as i32 * 10
@@ -142,8 +140,8 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
         }
 
         MinionsMove::Move { from, to } => {
-            let (_, unit) = state.piece_at(from).expect("mover exists");
-            if state.stats(unit).necromancer {
+            let (sd, unit) = state.piece_at(from).expect("mover exists");
+            if state.stats_for(sd, unit).necromancer {
                 return -1; // the necromancer stays home
             }
             let gain = objective_distance(state, side, from) as i32
@@ -182,7 +180,7 @@ fn evaluate(state: &MinionsState) -> f64 {
     let mut material = 0i32;
     for i in 0..NUM_CELLS as u8 {
         if let Some((s, u)) = state.piece_at(i) {
-            if state.stats(u).necromancer {
+            if state.stats_for(s, u).necromancer {
                 continue; // both are alive, or the game is already over
             }
             material += if s == side {
@@ -214,7 +212,7 @@ pub fn greedy_move(state: &MinionsState) -> SearchOutcome<MinionsMove> {
         let held_total: u32 = reinf.iter().map(|&n| n as u32).sum();
         let held_ground: u32 = BUYABLE
             .iter()
-            .filter(|&&u| !state.stats(u).flying)
+            .filter(|&&u| !state.buyable_stats(u).flying)
             .map(|u| reinf[u.reinforcement_slot().expect("buyable")] as u32)
             .sum();
         let all_spawn = state.spawn_bb(state.side);
@@ -229,7 +227,7 @@ pub fn greedy_move(state: &MinionsState) -> SearchOutcome<MinionsMove> {
     let mut best_score = i32::MIN;
     for mv in &legal {
         if let MinionsMove::Buy(unit) = mv {
-            if total_room == 0 || (!state.stats(*unit).flying && ground_room == 0) {
+            if total_room == 0 || (!state.buyable_stats(*unit).flying && ground_room == 0) {
                 continue;
             }
         }
