@@ -1,4 +1,5 @@
 import MinionsRealize.Model
+import MinionsRealize.MultiDP
 
 /-!
 # The cheap illegality check is sound: the Hall (deficiency) bound (with `allow_exile`)
@@ -142,5 +143,153 @@ theorem hall_mono {S : Finset E} (D : U → E → ℕ) (hD : ∀ u e, I.dmg u e 
         simp only [able, mem_filter, mem_univ, true_and] at hu ⊢
         obtain ⟨e, he, hd⟩ := hu
         exact ⟨e, he, lt_of_lt_of_le hd (hD u e)⟩
+
+/-! ## Multi-Attacker Hall Bound & Normalized `(attacks = rem_cap, d = 1)` Soundness (`steps/plan.rs`)
+
+When multi-attackers (`flurry` and `Unsummon(k)`) are present, each attacker `u` has initial attack capacity
+`initCap u` and deals `hitDmg u e` per blow (`1` for `flurry` / `Unsummon(k)`). Every realizable declaration
+without an enemy necromancer target satisfies:
+`∑ e ∈ S, hp e ≤ ∑ u ∈ ableM I S, initCap u * bestHitDmg I S u`.
+
+In particular, when every multi-attacker has `hitDmg u e ≤ 1`, normalizing multi-attackers to
+`(attacks = initCap u, dmg = 1)` (as done in `steps/plan.rs:442-464`) yields a sound Hall bound:
+`∑ e ∈ S, hp e ≤ ∑ u ∈ ableM I S, if 1 < initCap u then initCap u else bestHitDmg I S u`!
+-/
+
+section MultiHall
+
+open Minions.MultiDP
+
+variable {U E : Type} [Fintype U] [Fintype E] [DecidableEq U] [DecidableEq E]
+variable (I : MultiInst U E)
+
+/-- Units able to hit some target in `S` with positive per-blow damage. -/
+def ableM (S : Finset E) : Finset U := univ.filter fun u => ∃ e ∈ S, 0 < I.hitDmg u e
+
+/-- Best per-blow damage of `u` into `S`. -/
+def bestHitM (S : Finset E) (u : U) : ℕ := S.sup fun e => I.hitDmg u e
+
+/-- Remaining HP owed to living targets in `S`. -/
+def owedM (S : Finset E) (s : MultiSt U E) : ℕ :=
+  ∑ e ∈ S, if e ∈ s.dead then 0 else I.hp e - s.acc e
+
+/-- Total remaining damage capacity of able units into `S`. -/
+def supplyM (S : Finset E) (s : MultiSt U E) : ℕ :=
+  ∑ u ∈ ableM I S, s.remCap u * bestHitM I S u
+
+theorem hitDmg_le_bestHitM {S : Finset E} {u : U} {e : E} (he : e ∈ S) :
+    I.hitDmg u e ≤ bestHitM I S u :=
+  le_sup (f := fun e => I.hitDmg u e) he
+
+theorem supplyM_atk (S : Finset E) {s : MultiSt U E} {u : U} {e' : E} (hcap : 0 < s.remCap u) :
+    supplyM I S s =
+      supplyM I S (MultiDP.apply I s (.atk u e')) + (if u ∈ ableM I S then bestHitM I S u else 0) := by
+  have hrest : ∀ v, v ≠ u →
+      s.remCap v * bestHitM I S v = (MultiDP.apply I s (.atk u e')).remCap v * bestHitM I S v := by
+    intro v hv; simp [MultiDP.apply, Function.update_of_ne hv]
+  by_cases hu : u ∈ ableM I S
+  · unfold supplyM
+    rw [← add_sum_erase _ _ hu, ← add_sum_erase _ _ hu,
+      sum_congr rfl fun v hv => hrest v (ne_of_mem_erase hv)]
+    simp only [MultiDP.apply, Function.update_self, hu, ite_true]
+    have hmul : (s.remCap u - 1) * bestHitM I S u + bestHitM I S u = s.remCap u * bestHitM I S u := by
+      rcases Nat.exists_eq_succ_of_ne_zero (Nat.ne_of_gt hcap) with ⟨k, hk⟩
+      rw [hk, Nat.succ_sub_one, Nat.succ_mul]
+    omega
+  · unfold supplyM
+    rw [sum_congr rfl fun v hv => hrest v (fun h => hu (h ▸ hv))]
+    simp [hu]
+
+theorem owedM_atk (S : Finset E) {s : MultiSt U E} {u : U} {e' : E}
+    (hnd : e' ∉ s.dead) (hd : 0 < I.hitDmg u e') :
+    owedM I S s ≤
+      owedM I S (MultiDP.apply I s (.atk u e')) + (if u ∈ ableM I S then bestHitM I S u else 0) := by
+  have hrest : ∀ x, x ≠ e' →
+      (if x ∈ s.dead then 0 else I.hp x - s.acc x) =
+      (if x ∈ (MultiDP.apply I s (.atk u e')).dead then 0
+        else I.hp x - (MultiDP.apply I s (.atk u e')).acc x) := by
+    intro x hx
+    have hmem : x ∈ (MultiDP.apply I s (.atk u e')).dead ↔ x ∈ s.dead := by
+      simp only [MultiDP.apply]; split_ifs <;> simp [hx]
+    have hacc : (MultiDP.apply I s (.atk u e')).acc x = s.acc x := by
+      simp only [MultiDP.apply]; exact Function.update_of_ne hx _ _
+    by_cases h1 : x ∈ s.dead
+    · simp [h1, hmem.2 h1]
+    · simp [h1, (not_congr hmem).2 h1, hacc]
+  by_cases he : e' ∈ S
+  · have hu : u ∈ ableM I S := by simp only [ableM, mem_filter, mem_univ, true_and]; exact ⟨e', he, hd⟩
+    have hb : I.hitDmg u e' ≤ bestHitM I S u := hitDmg_le_bestHitM I he
+    unfold owedM
+    rw [← add_sum_erase _ _ he, ← add_sum_erase _ _ he,
+      sum_congr rfl fun x hx => hrest x (ne_of_mem_erase hx), ite_eq_left_iff.2 fun h => absurd hu h]
+    simp only [MultiDP.apply, hnd, ite_false, Function.update_self]
+    split_ifs with hk hk2
+    · omega
+    · simp at hk2
+    · omega
+  · have : owedM I S s = owedM I S (MultiDP.apply I s (.atk u e')) :=
+      sum_congr rfl fun x hx => hrest x (fun h => he (h ▸ hx))
+    rw [this]; exact Nat.le_add_right _ _
+
+theorem owedM_le_supplyM (hn : ∀ e, I.kill e = true → I.necro e = false) (S : Finset E)
+    (hS : ∀ e ∈ S, I.kill e = true) {s : MultiSt U E} (h : MultiReach I s) :
+    (∀ e ∈ s.dead, I.kill e = true) → owedM I S s ≤ supplyM I S s := by
+  induction h with
+  | @done s hg =>
+    intro hdead
+    rcases hg with ⟨e, he, hne⟩ | ⟨_, _, hk⟩
+    · have := hn e (hdead e he); simp [this] at hne
+    · have h0 : owedM I S s = 0 := sum_eq_zero fun e he => by simp [hk e (hS e he)]
+      rw [h0]; exact Nat.zero_le _
+  | @step s a ha _ ih =>
+    intro hdead
+    cases a with
+    | move u => exact ih hdead
+    | exile u => exact ih hdead
+    | atk u e' =>
+      obtain ⟨hcap, _, _, hnd, hk, hd⟩ := ha
+      have hdead' : ∀ e ∈ (MultiDP.apply I s (.atk u e')).dead, I.kill e = true := by
+        intro e he
+        simp only [MultiDP.apply] at he
+        split_ifs at he
+        · rcases mem_insert.1 he with rfl | he
+          · exact hk
+          · exact hdead e he
+        · exact hdead e he
+      have h1 := ih hdead'
+      have h2 := supplyM_atk I S (e' := e') hcap
+      have h3 := owedM_atk I S hnd hd
+      generalize (if u ∈ ableM I S then bestHitM I S u else 0) = c at h2 h3
+      omega
+
+/-- **Multi-Attacker Hall Bound (`flurry`, `Unsummon(k)`, single-shot, with or without `allowExile`):**
+every realizable declaration without an enemy necromancer target satisfies
+`∑ e ∈ S, hp e ≤ ∑ u ∈ ableM I S, initCap u * bestHitM I S u`. -/
+theorem multi_hall_bound (hn : ∀ e, I.kill e = true → I.necro e = false)
+    (h : MultiDP.Realizable I) (S : Finset E) (hS : ∀ e ∈ S, I.kill e = true) :
+    ∑ e ∈ S, I.hp e ≤ ∑ u ∈ ableM I S, I.initCap u * bestHitM I S u := by
+  have := owedM_le_supplyM I hn S hS h (by simp [MultiDP.start])
+  simpa [owedM, supplyM, MultiDP.start] using this
+
+/-- **Normalized Multi-Attacker Hall Soundness (`steps/plan.rs:442-464`):**
+When every multi-attacker (`1 < initCap u`) deals at most `1` per blow (`∀ e ∈ S, hitDmg u e ≤ 1`,
+covering both `flurry` and `Unsummon(k)`), normalizing multi-attackers to `(attacks = initCap u, dmg = 1)`
+never falsely rejects a realizable declaration! -/
+theorem multi_hall_normalized_sound (hn : ∀ e, I.kill e = true → I.necro e = false)
+    (h : MultiDP.Realizable I) (S : Finset E) (hS : ∀ e ∈ S, I.kill e = true)
+    (hunit : ∀ u, 1 < I.initCap u → ∀ e ∈ S, I.hitDmg u e ≤ 1)
+    (hsingle : ∀ u, I.initCap u ≤ 1 → I.initCap u = 1 ∨ I.initCap u = 0) :
+    ∑ e ∈ S, I.hp e ≤
+      ∑ u ∈ ableM I S, if 1 < I.initCap u then I.initCap u else bestHitM I S u := by
+  refine (multi_hall_bound I hn h S hS).trans (sum_le_sum fun u _ => ?_)
+  split_ifs with hm
+  · have hle1 : bestHitM I S u ≤ 1 := Finset.sup_le fun e he => hunit u hm e he
+    calc I.initCap u * bestHitM I S u ≤ I.initCap u * 1 := Nat.mul_le_mul_left _ hle1
+      _ = I.initCap u := mul_one _
+  · rcases hsingle u (by omega) with h1 | h0
+    · rw [h1, one_mul]
+    · rw [h0, zero_mul]; exact Nat.zero_le _
+
+end MultiHall
 
 end Minions
