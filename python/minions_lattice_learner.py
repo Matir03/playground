@@ -2375,10 +2375,10 @@ def _arb_build_u26(tbl, necro_vec, zombie_vec, necro_override=None):
 def _arb_expand_base_planes(
     rboard, rterr, rtbl, eye53, terr_lut, necro_vec, zombie_vec, d_unit=D_UNIT, rnecro=None
 ):
-    """Static TRT-10-safe expansion of turn-start `(rboard[B,CELLS], rterr[B,CELLS], rtbl[B,24,d_unit])`
+    """Expand turn-start `(rboard[B,CELLS], rterr[B,CELLS], rtbl[B,24,d_unit])`
     (plus optional per-side `rnecro[B,2,d_unit]` = `[necro_me, necro_opp]`) into `[B, 2*d_unit+2, N, N]`
-    (`0..d` my stats, `d..2d` opp stats, `2d` grave, `2d+1` water) using `Gather(axis=0)` on static `EYE53`
-    + `torch.bmm` (ZERO GatherElements, ZERO dynamic arange)."""
+    (`0..d` my stats, `d..2d` opp stats, `2d` grave, `2d+1` water).
+    Uses direct LUT `index_select` in eager training/holdout and preserves static `EYE53 + bmm` during ONNX export."""
     d = int(d_unit)
     if rnecro is None:
         u26_my, z1 = _arb_build_u26(rtbl, necro_vec, zombie_vec)
@@ -2390,24 +2390,68 @@ def _arb_expand_base_planes(
     z26 = u26_my * 0.0
     z1_26 = torch.cat([z1, z1], dim=2)
     cell_lut = torch.cat([z1_26, torch.cat([u26_my, z26], dim=2), torch.cat([z26, u26_opp], dim=2)], dim=1)  # [B, 53, 2*d]
-    oh = eye53.to(dtype=rtbl.dtype).index_select(0, rboard.reshape(-1).long()).reshape(-1, CELLS, 53)
-    board_stats = torch.bmm(oh, cell_lut).transpose(1, 2).reshape(-1, 2 * d, N, N)
+    if torch.onnx.is_in_onnx_export():
+        oh = eye53.to(dtype=rtbl.dtype).index_select(0, rboard.reshape(-1).long()).reshape(-1, CELLS, 53)
+        board_stats = torch.bmm(oh, cell_lut).transpose(1, 2).reshape(-1, 2 * d, N, N)
+    else:
+        b_sz = rboard.shape[0]
+        flat_idx = (torch.arange(b_sz, device=rboard.device, dtype=torch.int64)[:, None] * 53 + rboard.long()).reshape(-1)
+        board_stats = cell_lut.reshape(-1, 2 * d).index_select(0, flat_idx).reshape(b_sz, CELLS, 2 * d).transpose(1, 2).reshape(b_sz, 2 * d, N, N)
     terr = terr_lut.to(dtype=rtbl.dtype).index_select(0, rterr.reshape(-1).long()).reshape(-1, CELLS, 2).transpose(1, 2).reshape(-1, 2, N, N)
     return torch.cat([board_stats, terr], dim=1), u26_my, z1
+
+
+def _arb_expand_child_planes(
+    rtbl_roots, grp, nfinal, nflags, flags_lut, necro_vec, zombie_vec, d_unit=D_UNIT, rnecro_roots=None
+):
+    """Direct LUT gather of child-only T2 planes `[M, d_unit + 6, N, N]`
+    (`fl[:, :4]`, `final_stats[d_unit]`, `fl[:, 4:]`) for M children sharing G roots via `grp`."""
+    d = int(d_unit)
+    dt = rtbl_roots.dtype
+    necro_me = rnecro_roots.to(dtype=dt)[:, 0:1, :] if rnecro_roots is not None else None
+    u26_my, z1 = _arb_build_u26(rtbl_roots, necro_vec, zombie_vec, necro_override=necro_me)
+    final_lut = torch.cat([z1, u26_my], dim=1)  # [G, 27, d]
+    m = nfinal.shape[0]
+    flat_idx = (grp.long()[:, None] * 27 + nfinal.long()).reshape(-1)
+    final_stats = final_lut.reshape(-1, d).index_select(0, flat_idx).reshape(m, CELLS, d).transpose(1, 2).reshape(m, d, N, N)
+    fl = flags_lut.to(dtype=dt).index_select(0, nflags.reshape(-1).long()).reshape(m, CELLS, 6).transpose(1, 2).reshape(m, 6, N, N)
+    return torch.cat([fl[:, :4], final_stats, fl[:, 4:]], dim=1)
+
+
+def _arb_expand_t2_planes_from_base(
+    base_p, rtbl, nfinal, nflags, flags_lut, necro_vec, zombie_vec, d_unit=D_UNIT, rnecro=None
+):
+    """Expand child planes `[B, d_unit + 6, N, N]` via direct LUT gather and concat onto precomputed `base_p`."""
+    d = int(d_unit)
+    dt = rtbl.dtype
+    necro_me = rnecro.to(dtype=dt)[:, 0:1, :] if rnecro is not None else None
+    u26_my, z1 = _arb_build_u26(rtbl, necro_vec, zombie_vec, necro_override=necro_me)
+    final_lut = torch.cat([z1, u26_my], dim=1)  # [B, 27, d]
+    b_sz = nfinal.shape[0]
+    flat_idx = (torch.arange(b_sz, device=nfinal.device, dtype=torch.int64)[:, None] * 27 + nfinal.long()).reshape(-1)
+    final_stats = final_lut.reshape(-1, d).index_select(0, flat_idx).reshape(b_sz, CELLS, d).transpose(1, 2).reshape(b_sz, d, N, N)
+    fl = flags_lut.to(dtype=dt).index_select(0, nflags.reshape(-1).long()).reshape(b_sz, CELLS, 6).transpose(1, 2).reshape(b_sz, 6, N, N)
+    return torch.cat([base_p.to(dtype=dt), fl[:, :4], final_stats, fl[:, 4:]], dim=1)
 
 
 def _arb_expand_t2_planes(
     rboard, rterr, rtbl, nfinal, nflags, eye53, eye27, terr_lut, flags_lut, necro_vec, zombie_vec, d_unit=D_UNIT, rnecro=None
 ):
-    """Static TRT-10-safe expansion of T2 arb node into `[B, 3*d_unit+8, N, N]`:
-    `0..2d+2` base, `2d+2..2d+5` fates, `2d+5` decided, `2d+6..3d+6` final friendly stats, `3d+6` spawned, `3d+7` spawn_skip."""
+    """Expand T2 arb node into `[B, 3*d_unit+8, N, N]`:
+    `0..2d+2` base, `2d+2..2d+5` fates, `2d+5` decided, `2d+6..3d+6` final friendly stats, `3d+6` spawned, `3d+7` spawn_skip.
+    Uses direct LUT `index_select` in eager mode and preserves static `EYE53/EYE27 + bmm` during ONNX export."""
     d = int(d_unit)
     base_p, u26_my, z1 = _arb_expand_base_planes(
         rboard, rterr, rtbl, eye53, terr_lut, necro_vec, zombie_vec, d_unit=d, rnecro=rnecro
     )
     final_lut = torch.cat([z1, u26_my], dim=1)  # [B, 27, d]
-    oh_f = eye27.to(dtype=rtbl.dtype).index_select(0, nfinal.reshape(-1).long()).reshape(-1, CELLS, 27)
-    final_stats = torch.bmm(oh_f, final_lut).transpose(1, 2).reshape(-1, d, N, N)
+    if torch.onnx.is_in_onnx_export():
+        oh_f = eye27.to(dtype=rtbl.dtype).index_select(0, nfinal.reshape(-1).long()).reshape(-1, CELLS, 27)
+        final_stats = torch.bmm(oh_f, final_lut).transpose(1, 2).reshape(-1, d, N, N)
+    else:
+        b_sz = nfinal.shape[0]
+        flat_idx = (torch.arange(b_sz, device=nfinal.device, dtype=torch.int64)[:, None] * 27 + nfinal.long()).reshape(-1)
+        final_stats = final_lut.reshape(-1, d).index_select(0, flat_idx).reshape(b_sz, CELLS, d).transpose(1, 2).reshape(b_sz, d, N, N)
     fl = flags_lut.to(dtype=rtbl.dtype).index_select(0, nflags.reshape(-1).long()).reshape(-1, CELLS, 6).transpose(1, 2).reshape(-1, 6, N, N)
     return torch.cat([base_p, fl[:, :4], final_stats, fl[:, 4:]], dim=1)
 
@@ -2810,10 +2854,17 @@ class T2NetArb(nn.Module):
         pre_bn = self.inp[0](torch.cat([h, planes47.to(dtype=dt), sc_planes], dim=1)) + self._ctx_bias(t0_ctx, nreinf, dt)
         return self.blocks(self.inp[2](self.inp[1](pre_bn)))
 
-    def forward_features(self, h, rboard, rterr, rtbl, t0_ctx, nfinal, nflags, nreinf, nscal, rnecro=None):
+    def forward_features(self, h, rboard, rterr, rtbl, t0_ctx, nfinal, nflags, nreinf, nscal, rnecro=None, base_p=None):
         dt = h.dtype
         rtbl_d = rtbl.to(dtype=dt)
-        planes47 = self.expand_planes(rboard, rterr, rtbl_d, nfinal, nflags, rnecro=rnecro)
+        if base_p is not None and not torch.onnx.is_in_onnx_export():
+            rn = rnecro if (self.per_side_necro and rnecro is not None) else None
+            planes47 = _arb_expand_t2_planes_from_base(
+                base_p, rtbl_d, nfinal, nflags, self.flags_lut, self.necro_vec, self.zombie_vec,
+                d_unit=self.d_unit, rnecro=rn,
+            )
+        else:
+            planes47 = self.expand_planes(rboard, rterr, rtbl_d, nfinal, nflags, rnecro=rnecro)
         reinf_stat = _arb_reinf_stat(nreinf.to(dtype=dt), rtbl_d, d_unit=self.d_unit)
         return self.forward_features_from_planes(h, planes47, nscal, reinf_stat, nreinf, t0_ctx)
 
@@ -2867,9 +2918,59 @@ class T2NetArb(nn.Module):
                 return self.ehead(y.float()).squeeze(1)
         return self.ehead(y).squeeze(1)
 
-    def forward(self, h, rboard, rterr, rtbl, t0_ctx, t0_slot, nfinal, nflags, nreinf, nscal, rnecro=None):
+    def forward_energy_factored(
+        self, h_roots, base_p_roots, t0_ctx_roots, rtbl_roots, grp, nfinal, nflags, nscal, nreinf,
+        rnecro_roots=None, detach=False,
+    ):
+        """Root-factored energy scalar [M] for M children sharing G roots via `grp`:
+        Computes `inp[0]` for `h_roots`, `base_p_roots`, and `t0_ctx_roots` ONCE per G unique roots
+        and expands only the `d_unit + 6` child-specific planes (`nfinal`, `nflags`) across M children.
+        Mathematically identical to `expand_planes + forward_energy`."""
+        with torch.set_grad_enabled(not detach and torch.is_grad_enabled()):
+            w = self.inp[0].weight
+            c = h_roots.shape[1]
+            dt = h_roots.dtype
+            rtbl_r = rtbl_roots.to(dtype=dt)
+            rn_r = rnecro_roots.to(dtype=dt) if (self.per_side_necro and rnecro_roots is not None) else None
+            yh_h = F.conv2d(h_roots, w[:, :c])
+            yh_base = F.conv2d(base_p_roots.to(dtype=dt), w[:, c : c + self.board_planes])
+            w_ctx = self.ctx_to_inp.weight
+            yh_ctx = F.linear(t0_ctx_roots.to(dtype=dt), w_ctx[:, :T0_CTX_DIM]).reshape(-1, self.ch, 1, 1)
+            yh_roots = yh_h + yh_base + yh_ctx  # [G, ch, N, N]
+
+            child_p = _arb_expand_child_planes(
+                rtbl_r, grp, nfinal, nflags, self.flags_lut, self.necro_vec, self.zombie_vec,
+                d_unit=self.d_unit, rnecro_roots=rn_r,
+            )
+            yp_child = F.conv2d(child_p, w[:, c + self.board_planes : c + self.t2_planes])
+
+            nreinf_d = nreinf.to(dtype=dt)
+            tbl_c = rtbl_r.index_select(0, grp)
+            reinf_stat = _arb_reinf_stat(nreinf_d, tbl_c, d_unit=self.d_unit)
+            sc_all = torch.cat([nscal.to(dtype=dt), reinf_stat], dim=1)
+            ys = F.linear(sc_all, w[:, c + self.t2_planes :, 0, 0], self.inp[0].bias)
+            reinf_ord = self.reinf_proj(nreinf_d.reshape(-1, MAX_ROSTER_SLOTS * 2))
+            yc_reinf = F.linear(reinf_ord, w_ctx[:, T0_CTX_DIM:], self.ctx_to_inp.bias)
+            y_bias = (ys + yc_reinf).reshape(-1, self.ch, 1, 1)
+
+            y = self.blocks(self.inp[2](self.inp[1](yh_roots[grp] + yp_child + y_bias)))
+        if detach:
+            y = y.detach()
+        else:
+            self._run_unused_head_bn(y, skip_vconv=False, skip_ehead=True)
+        if _in_autocast(y):
+            with torch.amp.autocast(y.device.type, enabled=False):
+                return self.ehead(y.float()).squeeze(1)
+        return self.ehead(y).squeeze(1)
+
+    def forward(
+        self, h, rboard, rterr, rtbl, t0_ctx, t0_slot, nfinal, nflags, nreinf, nscal,
+        rnecro=None, base_p=None, need_ehead=True,
+    ):
         SLOTS = LV_SLOTS_ARB
-        y = self.forward_features(h, rboard, rterr, rtbl, t0_ctx, nfinal, nflags, nreinf, nscal, rnecro=rnecro)
+        y = self.forward_features(
+            h, rboard, rterr, rtbl, t0_ctx, nfinal, nflags, nreinf, nscal, rnecro=rnecro, base_p=base_p
+        )
         self.last_y = y
         out = self.kid(y)  # [B, 2 * 67, N, N]
         logit = out[:, :SLOTS].reshape(-1, SLOTS, CELLS).transpose(1, 2)  # [B, CELLS, 67]
@@ -2920,10 +3021,18 @@ class T2NetArb(nn.Module):
             with torch.amp.autocast(y.device.type, enabled=False):
                 yf = y.float()
                 sv = self._scalar_values(yf)
-                sv = torch.cat([sv[:, :2], self.ehead(yf)], 1)
+                if need_ehead:
+                    sv = torch.cat([sv[:, :2], self.ehead(yf)], 1)
+                else:
+                    sv = sv[:, :2]
         else:
             sv = self._scalar_values(y)
-            sv = torch.cat([sv[:, :2], self.ehead(y)], 1)
+            if need_ehead:
+                sv = torch.cat([sv[:, :2], self.ehead(y)], 1)
+            else:
+                sv = sv[:, :2]
+        if not need_ehead:
+            self._run_unused_head_bn(y, skip_vconv=True, skip_ehead=(self.energy_arch != "orig"))
         if self.kid_adv:
             out_dt = torch.float64 if vlog.dtype == torch.float64 else torch.float32
             vlog = vlog.to(out_dt) + sv[:, 0].detach().to(out_dt)[:, None]
@@ -4533,12 +4642,10 @@ def t1_loss_from_logit(
                 ls = vloss_elem(logit, ys[idx])
                 return torch.where(m, (1.0 - ow) * ls + ow * lo, ls).mean()
             fo = fast_out[idx]
-            if not bool(fo.any()):
-                ls = vloss_elem(logit, ys[idx])
-                return torch.where(m, (1.0 - ow) * ls + ow * lo, ls).mean()
             # Fast-PCR sentinel rows (visits == 0 & has_out): train ONLY on real outcome `lo` (never `ys[idx]`,
             # masking `ys_b` so even non-finite/garbage `ys` on `fo` rows produces zero gradient leakage).
             # Weight is `ow * lo` (exact 1.0 at ow=1.0; matches full turns' outcome weight at 0 < ow < 1).
+            # Branchless (no per-step CUDA->CPU sync on `fo.any()`); bit-exact when `fo` is all-False.
             ys_b = torch.where(fo, out[idx], ys[idx])
             ls = vloss_elem(logit, ys_b)
             reg = torch.where(m, (1.0 - ow) * ls + ow * lo, ls)
@@ -4552,7 +4659,7 @@ def t1_loss_from_logit(
             m = has_out[idx]
             lo = vloss_elem(logit, out[idx])
             fo = fast_out[idx] if fast_out is not None else None
-            if fo is not None and bool(fo.any()):
+            if fo is not None:
                 ys_b = torch.where(fo, out[idx], ys[idx])
                 ls = vloss_elem(logit, ys_b)
                 reg = torch.where(m, (1.0 - ow) * ls + ow * lo, ls)
@@ -5531,6 +5638,7 @@ def _pairwise_ver_chunk_loss(
     wf_weight=0.0,
     wf_dq=0.006,
     planes=None,
+    nflags=None,
     energy_l2=0.0,
     v0_w=0.0,
     v0_tau=0.05,
@@ -5576,7 +5684,8 @@ def _pairwise_ver_chunk_loss(
     loss_all = (w * sp).sum(dim=(1, 2)) / w_sum.clamp(min=1e-6)
 
     if wf_weight > 0.0:
-        fates_w = _pack_fates_words(_lview_fates_key(planes))
+        fates_u8 = _lview_fates_key_from_nflags(nflags) if nflags is not None else _lview_fates_key(planes)
+        fates_w = _pack_fates_words(fates_u8)
         fg_w = fates_w[v_idx]
         same_fate = fg_w[:, :, None, 0] == fg_w[:, None, :, 0]
         for wi in range(1, fg_w.shape[-1]):
@@ -6221,9 +6330,18 @@ class RosterBank:
 
     def eval_t0(self, t0_net, rids):
         """Deduplicated per-minibatch T0 forward: runs `t0_net` ONLY on unique `rids` in the batch
-        and gathers `(t0_ctx[B,32], t0_slot[B,24,32], tbl[B,24,d_unit], rnecro[B,2,d_unit])` with exact gradients."""
-        rids_l = rids.long()
-        uniq_r, inv = torch.unique(rids_l, return_inverse=True)
+        and gathers `(t0_ctx[B,32], t0_slot[B,24,32], tbl[B,24,d_unit], rnecro[B,2,d_unit])` with exact gradients.
+        Accepts either CPU `rids` (uses `np.unique`, zero CUDA sync) or device `rids`."""
+        dev = self._static_t.device
+        if rids.device.type == "cpu":
+            r_np = rids.numpy()
+            uniq_np, inv_np = np.unique(r_np, return_inverse=True)
+            uniq_r = torch.from_numpy(uniq_np.astype(np.int64, copy=False)).to(dev, non_blocking=True)
+            inv = torch.from_numpy(inv_np.astype(np.int64, copy=False)).to(dev, non_blocking=True)
+            rids_l = torch.from_numpy(r_np.astype(np.int64, copy=False)).to(dev, non_blocking=True)
+        else:
+            rids_l = rids.long()
+            uniq_r, inv = torch.unique(rids_l, return_inverse=True)
         ctx_u, slot_u = t0_net(self._static_t.index_select(0, uniq_r))
         return (
             ctx_u.index_select(0, inv),
@@ -6235,38 +6353,43 @@ class RosterBank:
 
 def arb_board_state_holdout_mask(roster_ids, rboard, rterr, rreinf, rscal, holdout_every, roster_crcs):
     """Deterministic holdout mask via CRC32 of `(roster_crc32, rboard, rterr, rreinf, normalized rscal[:, :18])`.
-    Invariant to directory membership, record ordering, chunk-local roster numbering, and s18->s22 padding (N7)."""
+    Invariant to directory membership, record ordering, chunk-local roster numbering, and s18->s22 padding (N7).
+    Packs fields into a single contiguous byte slab per row (1 CRC32 call/row; 100% bit-identical)."""
     n = len(roster_ids)
     if n == 0 or holdout_every <= 0:
         return np.zeros(n, dtype=bool)
-    out = np.empty(n, dtype=bool)
     r_crcs = np.asarray(roster_crcs, dtype=np.uint32)
     rids = np.asarray(roster_ids, dtype=np.int64)
-    rb = np.ascontiguousarray(rboard, dtype=np.uint8)
-    rt = np.ascontiguousarray(rterr, dtype=np.uint8)
-    rr = np.ascontiguousarray(rreinf, dtype=np.uint8).reshape(n, -1)
+    rb = np.asarray(rboard, dtype=np.uint8)
+    rt = np.asarray(rterr, dtype=np.uint8)
+    rr = np.asarray(rreinf, dtype=np.uint8).reshape(n, -1)
     rs = np.asarray(rscal, dtype=np.float32)[:, :N_GLOBAL_SCALARS_S18]
     rs = np.ascontiguousarray(np.where(rs == 0.0, np.float32(0.0), rs), dtype="<f4")
     c_rb = rb.shape[1]
     c_rt = rt.shape[1]
     c_rr = rr.shape[1]
     c_rs = rs.shape[1] * 4
-    mv_rb = memoryview(rb).cast("B")
-    mv_rt = memoryview(rt).cast("B")
-    mv_rr = memoryview(rr).cast("B")
-    mv_rs = memoryview(rs).cast("B")
-    for i in range(n):
-        c = int(r_crcs[rids[i]])
-        c = zlib.crc32(mv_rb[i * c_rb : (i + 1) * c_rb], c)
-        c = zlib.crc32(mv_rt[i * c_rt : (i + 1) * c_rt], c)
-        c = zlib.crc32(mv_rr[i * c_rr : (i + 1) * c_rr], c)
-        c = zlib.crc32(mv_rs[i * c_rs : (i + 1) * c_rs], c)
-        out[i] = (c % holdout_every) == 0
-    return out
+    stride = c_rb + c_rt + c_rr + c_rs
+    packed = np.empty((n, stride), dtype=np.uint8)
+    packed[:, :c_rb] = rb
+    packed[:, c_rb : c_rb + c_rt] = rt
+    packed[:, c_rb + c_rt : c_rb + c_rt + c_rr] = rr
+    packed[:, c_rb + c_rt + c_rr :] = rs.view(np.uint8).reshape(n, c_rs)
+    mv = memoryview(packed).cast("B")
+    init_crcs = r_crcs[rids].tolist()
+    crc32 = zlib.crc32
+    mod = int(holdout_every)
+    return np.fromiter(
+        ((crc32(mv[i * stride : (i + 1) * stride], init_crcs[i]) % mod) == 0 for i in range(n)),
+        dtype=bool,
+        count=n,
+    )
 
 
 def load_t1_arb(dirs, bank, n_scalars=N_GLOBAL_SCALARS):
     """Load `MSTA` (`t1/chunk_*.bin`, s18 or s22) + companion `.rosters` (`MLRS` v1 or v2) into `bank`.
+    Reads chunk files and `.rosters` in parallel into preallocated buffers, then registers rosters
+    sequentially for deterministic global `int32` IDs.
     Returns `(recs, global_rids: int32[N], n_files: int)` normalized to `n_scalars`."""
     ns = int(n_scalars)
     out_dt = MSTA_DTYPE if ns == N_GLOBAL_SCALARS else MSTA_DTYPE_S18
@@ -6277,24 +6400,37 @@ def load_t1_arb(dirs, bank, n_scalars=N_GLOBAL_SCALARS):
     tot = 0
     for p in files:
         cnt, rec_b = _read_header_any(p, MSTA_MAGIC, (MSTA_REC_BYTES_S18, MSTA_REC_BYTES))
-        meta.append((p, cnt, rec_b))
-        tot += cnt
+        if cnt > 0:
+            meta.append((p, cnt, rec_b, tot))
+            tot += cnt
     recs = np.empty(tot, out_dt)
     g_rids = np.empty(tot, np.int32)
-    pos = 0
-    for p, cnt, rec_b in meta:
-        if cnt == 0:
-            continue
+    if not meta:
+        return recs, g_rids, len(files)
+    rosters_list = [None] * len(meta)
+
+    def _read_chunk(idx):
+        p, cnt, rec_b, pos = meta[idx]
+        _read_msta_into(p, recs[pos : pos + cnt], rec_b, ns)
+        rosters_list[idx] = read_mlrs(_resolve_rosters_path(p))
+
+    n_workers = min(8, len(meta))
+    if n_workers > 1:
+        with ThreadPoolExecutor(max_workers=n_workers) as ex:
+            list(ex.map(_read_chunk, range(len(meta))))
+    else:
+        _read_chunk(0)
+    for (_, cnt, _, pos), rosters_i in zip(meta, rosters_list):
         sl = recs[pos : pos + cnt]
-        _read_msta_into(p, sl, rec_b, ns)
-        pair_ids = bank.add_mlrs_file(_resolve_rosters_path(p))
+        pair_ids = bank.add_mlrs_array(rosters_i)
         g_rids[pos : pos + cnt] = bank.map_records(pair_ids, sl["roster_idx"], sl["side"])
-        pos += cnt
     return recs, g_rids, len(files)
 
 
 def load_t2_arb(dirs, bank, sub="t2", min_turns=0, drop_t2h_kids=False, n_scalars=N_GLOBAL_SCALARS):
     """Load `MLA2` (`sub/chunk_*.bin`, s18 or s22) + `.kids` (`MLTK`) + `.rosters` (`MLRS` v1 or v2) into `bank`.
+    Preallocates output arrays and reads chunk files in parallel (zero concatenate copy when `min_turns == 0`),
+    registering rosters sequentially in deterministic chunk order.
     Returns `(recs, kids: KID_DTYPE, global_rids: int32[N])` normalized to `n_scalars`."""
     global LOAD_T2_HARVESTED, LOAD_T2_RANKS, LOAD_T2_KTH, LOAD_T2_ORIGIN
     ns = int(n_scalars)
@@ -6306,29 +6442,88 @@ def load_t2_arb(dirs, bank, sub="t2", min_turns=0, drop_t2h_kids=False, n_scalar
         LOAD_T2_KTH = None
         LOAD_T2_ORIGIN = []
         return np.zeros(0, out_dt), np.zeros(0, KID_DTYPE), np.zeros(0, np.int32)
-    recs_l, kids_l, rids_l, harv_l, origins = [], [], [], [], []
+    meta = []
+    tot_r = 0
+    tot_k = 0
     for d, p in path_dirs:
         nr, rec_b = _read_header_any(p, MLA2_MAGIC, (MLA2_REC_BYTES_S18, MLA2_REC_BYTES))
         nk = _read_header(p[:-4] + ".kids", b"MLTK", KID_DTYPE.itemsize)
+        is_t2h = os.path.basename(os.path.dirname(p)) == "t2h"
+        meta.append((d, p, nr, rec_b, nk, is_t2h, tot_r, tot_k))
+        tot_r += nr
+        tot_k += nk
+    rosters_list = [None] * len(meta)
+    n_workers = min(8, len(meta))
+    if not min_turns:
+        recs = np.empty(tot_r, out_dt)
+        kids = np.empty(tot_k, KID_DTYPE)
+        g_rids = np.empty(tot_r, np.int32)
+        harv = np.empty(tot_r, bool)
+
+        def _read_chunk(idx):
+            _, p, nr, rec_b, nk, is_t2h, ra, ka = meta[idx]
+            if nr > 0:
+                _read_mla2_into(p, recs[ra : ra + nr], rec_b, ns)
+                harv[ra : ra + nr] = is_t2h
+            if nk > 0:
+                _read_into(p[:-4] + ".kids", kids[ka : ka + nk], KID_DTYPE.itemsize)
+                if drop_t2h_kids and is_t2h:
+                    kids["q"][ka : ka + nk] = -1
+            assert int(recs["kids"][ra : ra + nr].sum()) == nk, p
+            rosters_list[idx] = read_mlrs(_resolve_rosters_path(p))
+
+        if n_workers > 1:
+            with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                list(ex.map(_read_chunk, range(len(meta))))
+        else:
+            _read_chunk(0)
+        origins = []
+        for (d, _, nr, _, _, _, ra, _), rosters_i in zip(meta, rosters_list):
+            pair_ids = bank.add_mlrs_array(rosters_i)
+            if nr > 0:
+                sl = recs[ra : ra + nr]
+                g_rids[ra : ra + nr] = bank.map_records(pair_ids, sl["roster_idx"], sl["side"])
+            origins.append((d, nr))
+        LOAD_T2_HARVESTED = harv
+        LOAD_T2_RANKS = None
+        LOAD_T2_KTH = None
+        LOAD_T2_ORIGIN = origins
+        return recs, kids, g_rids
+
+    chunks_r = [None] * len(meta)
+    chunks_k = [None] * len(meta)
+
+    def _read_chunk_filt(idx):
+        _, p, nr, rec_b, nk, is_t2h, _, _ = meta[idx]
         r = np.empty(nr, out_dt)
         k = np.empty(nk, KID_DTYPE)
         _read_mla2_into(p, r, rec_b, ns)
         _read_into(p[:-4] + ".kids", k, KID_DTYPE.itemsize)
         assert int(r["kids"].sum()) == nk, p
-        pair_ids = bank.add_mlrs_file(_resolve_rosters_path(p))
-        g_rids = bank.map_records(pair_ids, r["roster_idx"], r["side"])
-        is_t2h = os.path.basename(os.path.dirname(p)) == "t2h"
-        if min_turns and is_t2h and len(r):
+        chunks_r[idx] = r
+        chunks_k[idx] = k
+        rosters_list[idx] = read_mlrs(_resolve_rosters_path(p))
+
+    if n_workers > 1:
+        with ThreadPoolExecutor(max_workers=n_workers) as ex:
+            list(ex.map(_read_chunk_filt, range(len(meta))))
+    else:
+        _read_chunk_filt(0)
+    recs_l, kids_l, rids_l, harv_l, origins = [], [], [], [], []
+    for (d, _, _, _, _, is_t2h, _, _), r, k, rosters_i in zip(meta, chunks_r, chunks_k, rosters_list):
+        pair_ids = bank.add_mlrs_array(rosters_i)
+        g_rids_i = bank.map_records(pair_ids, r["roster_idx"], r["side"])
+        if is_t2h and len(r):
             nk_arr = r["kids"].astype(np.int64)
             off = np.cumsum(nk_arr) - nk_arr
             keep = (k["pad"][off].astype(np.int64) >> 8) >= min_turns
-            r, k, g_rids = r[keep], k[np.repeat(keep, nk_arr)], g_rids[keep]
+            r, k, g_rids_i = r[keep], k[np.repeat(keep, nk_arr)], g_rids_i[keep]
         if drop_t2h_kids and is_t2h:
             k = k.copy()
             k["q"] = -1
         recs_l.append(r)
         kids_l.append(k)
-        rids_l.append(g_rids)
+        rids_l.append(g_rids_i)
         harv_l.append(np.full(len(r), is_t2h, dtype=bool))
         origins.append((d, len(r)))
     LOAD_T2_HARVESTED = np.concatenate(harv_l) if harv_l else np.zeros(0, bool)
@@ -6419,12 +6614,19 @@ class ArbT2Set:
 
 class ArbESet:
     """Arbitrary-roster energy groups (`MLAE` + companion `MLRS`).
-    Rows stay in host memory (or memmapped chunks via `from_dirs`) with global `int32` roster IDs."""
+    Rows stay in zero-copy memmapped chunk files (via `from_dirs`) or host memory
+    with global `int32` roster IDs and double-buffered pinned H2D staging."""
 
     def __init__(self, recs, global_rids, bank, dev):
         self.bank = bank
         self.dev = dev
         self._is_cuda = torch.device(dev).type == "cuda"
+        self.n_scalars = int(recs["scal"].shape[1]) if recs.dtype.names and "scal" in recs.dtype.names else N_GLOBAL_SCALARS
+        self._mms = None
+        self._mm_n_scalars = None
+        self._chunk_offs = None
+        self._chunk_offs_hi = None
+        self._row_map = None
         self.rids_cpu = torch.from_numpy(np.ascontiguousarray(global_rids, dtype=np.int32))
         self.c0_cpu = torch.from_numpy(np.ascontiguousarray(recs["c0"], dtype=np.uint8))
         self.c1_cpu = torch.from_numpy(np.ascontiguousarray(recs["c1"], dtype=np.uint8))
@@ -6459,11 +6661,22 @@ class ArbESet:
         self.off_cpu = torch.cumsum(self.nkids_cpu, 0) - self.nkids_cpu
         self.nkids = self.nkids_cpu.to(dev)
         self.off = self.off_cpu.to(dev)
+        self._pin_rids = [None, None]
+        self._pin_c0 = [None, None]
+        self._pin_c1 = [None, None]
+        self._pin_reinf = [None, None]
+        self._pin_scal = [None, None]
+        self._pin_ev = [None, None]
+        self._pin_slot = 0
 
     @classmethod
     def from_dirs(cls, dirs, bank, dev, min_visits=0, n_scalars=N_GLOBAL_SCALARS):
+        """Zero-copy memmap + 8-thread 20B `MLAE_HDR_DTYPE` scan loader for `t1e/chunk_*.bin`
+        (supports mixed `s18` and `s22` chunks + `MLRS` v1/v2 sidecars across `N=10` and `N=7`).
+        Gathers only sampled rows on demand into double-buffered pinned H2D staging."""
         global LOAD_ENERGY_GROUP_DIRS
         ns = int(n_scalars)
+        assert ns in (N_GLOBAL_SCALARS_S18, N_GLOBAL_SCALARS), ns
         out_dt = MLAE_DTYPE if ns == N_GLOBAL_SCALARS else MLAE_DTYPE_S18
         path_dirs = [(d, p) for d in dirs for p in sorted(glob.glob(os.path.join(d, "t1e", "chunk_*.bin")))]
         if not path_dirs:
@@ -6480,31 +6693,54 @@ class ArbESet:
         if tot == 0:
             LOAD_ENERGY_GROUP_DIRS = []
             return cls(np.zeros(0, out_dt), np.zeros(0, np.int32), bank, dev), [], np.zeros(0, dtype=bool)
-        recs = np.empty(tot, out_dt)
+        mms = []
+        mm_ns = []
+        offs = np.empty(len(meta) + 1, dtype=np.int64)
+        offs[0] = 0
+        for i, (_, p, cnt, rec_b) in enumerate(meta):
+            dt_i = MLAE_DTYPE_S18 if rec_b == MLAE_REC_BYTES_S18 else MLAE_DTYPE
+            mms.append(np.memmap(p, dtype=dt_i, mode="r", offset=16, shape=(cnt,)))
+            mm_ns.append(N_GLOBAL_SCALARS_S18 if rec_b == MLAE_REC_BYTES_S18 else N_GLOBAL_SCALARS)
+            offs[i + 1] = offs[i] + cnt
+        hdr = np.empty(tot, dtype=MLAE_HDR_DTYPE)
+        hdr_u8 = hdr.view(np.uint8).reshape(tot, 20)
+        chunk_ng = [0] * len(mms)
+        chunk_rosters = [None] * len(mms)
+
+        def _scan(idx):
+            mm_i = mms[idx]
+            a, b = int(offs[idx]), int(offs[idx + 1])
+            raw = np.ndarray((len(mm_i), mm_i.dtype.itemsize), dtype=np.uint8, buffer=mm_i)
+            hdr_u8[a:b] = raw[:, :20]
+            chunk_ng[idx] = int((hdr["kind"][a:b] == 0).sum())
+            chunk_rosters[idx] = read_mlrs(_resolve_rosters_path(meta[idx][1]))
+
+        n_workers = min(8, len(mms))
+        if n_workers > 1:
+            with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                list(ex.map(_scan, range(len(mms))))
+        else:
+            _scan(0)
         g_rids = np.empty(tot, np.int32)
         dir_groups = []
-        pos = 0
-        for d, p, cnt, rec_b in meta:
-            sl = recs[pos : pos + cnt]
-            _read_mlae_into(p, sl, rec_b, ns)
-            pair_ids = bank.add_mlrs_file(_resolve_rosters_path(p))
-            g_rids[pos : pos + cnt] = bank.map_records(pair_ids, sl["roster_idx"], sl["side"])
-            ng_c = int((sl["kind"] == 0).sum())
+        for idx, ((d, _, _, _), ng_c, rosters_i) in enumerate(zip(meta, chunk_ng, chunk_rosters)):
+            a, b = int(offs[idx]), int(offs[idx + 1])
+            pair_ids = bank.add_mlrs_array(rosters_i)
+            g_rids[a:b] = bank.map_records(pair_ids, hdr["roster_idx"][a:b], hdr["side"][a:b])
             if dir_groups and dir_groups[-1][0] == d:
                 dir_groups[-1][1] += ng_c
             else:
                 dir_groups.append([d, ng_c])
-            pos += cnt
         group_dirs = [(d, cnt) for d, cnt in dir_groups]
         LOAD_ENERGY_GROUP_DIRS = group_dirs
-        kind = recs["kind"]
+        kind = hdr["kind"]
         starts = np.flatnonzero(kind == 0)
         if len(starts) == 0:
             return cls(np.zeros(0, out_dt), np.zeros(0, np.int32), bank, dev), group_dirs, np.zeros(0, dtype=bool)
         first = int(starts[0])
         if min_visits > 0:
             k_tail = kind[first:]
-            v_f = recs["visits"][first:].astype(np.float64)
+            v_f = hdr["visits"][first:].astype(np.float64)
             v_f[k_tail != 1] = 0.0
             tot_v = np.add.reduceat(v_f, starts - first)
             keep_g = tot_v >= min_visits
@@ -6512,38 +6748,167 @@ class ArbESet:
                 return cls(np.zeros(0, out_dt), np.zeros(0, np.int32), bank, dev), group_dirs, keep_g
         else:
             keep_g = np.ones(len(starts), dtype=bool)
-        if first != 0 or not bool(keep_g.all()):
+        if first == 0 and bool(keep_g.all()):
+            row_map = None
+            hdr_use = hdr
+            g_rids_use = g_rids
+        else:
             lens = np.empty(len(starts), dtype=np.int64)
             lens[:-1] = starts[1:] - starts[:-1]
             lens[-1] = tot - starts[-1]
             row_keep = np.repeat(keep_g, lens)
-            keep_idx = first + np.flatnonzero(row_keep)
-            recs = recs[keep_idx]
-            g_rids = g_rids[keep_idx]
-        return cls(recs, g_rids, bank, dev), group_dirs, keep_g
+            row_map = (first + np.flatnonzero(row_keep)).astype(np.int64)
+            hdr_use = hdr[row_map]
+            g_rids_use = g_rids[row_map]
+        obj = cls.__new__(cls)
+        obj.bank = bank
+        obj.dev = dev
+        obj._is_cuda = torch.device(dev).type == "cuda"
+        obj.n_scalars = ns
+        obj._mms = mms
+        obj._mm_n_scalars = mm_ns
+        obj._chunk_offs = offs
+        obj._chunk_offs_hi = offs[1:]
+        obj._row_map = row_map
+        obj.rids_cpu = torch.from_numpy(np.ascontiguousarray(g_rids_use, dtype=np.int32))
+        obj.c0_cpu = None
+        obj.c1_cpu = None
+        obj.reinf_cpu = None
+        obj.scal_cpu = None
+        obj._init_meta(hdr_use, dev)
+        return obj, group_dirs, keep_g
+
+    def _convert_mlae_scal(self, scal, src_ns):
+        if src_ns == self.n_scalars:
+            return scal
+        if src_ns == N_GLOBAL_SCALARS_S18 and self.n_scalars == N_GLOBAL_SCALARS:
+            return pad_necro_scalars(scal)
+        return scal[:, :N_GLOBAL_SCALARS_S18]
+
+    def _fill_memmap(self, rows_np, c0_np, c1_np, reinf_np, scal_np):
+        if len(rows_np) == 0:
+            return
+        phys = self._row_map[rows_np] if self._row_map is not None else rows_np
+        cids = np.searchsorted(self._chunk_offs_hi, phys, side="right")
+        c0_id = int(cids[0])
+        if bool((cids == c0_id).all()):
+            sub = self._mms[c0_id][phys - self._chunk_offs[c0_id]]
+            c0_np[:] = sub["c0"]
+            c1_np[:] = sub["c1"]
+            reinf_np[:] = sub["reinf"]
+            scal_np[:] = self._convert_mlae_scal(sub["scal"], self._mm_n_scalars[c0_id])
+            return
+        order = np.argsort(cids)
+        c_sorted = cids[order]
+        p_sorted = phys[order]
+        splits = np.flatnonzero(np.diff(c_sorted)) + 1
+        starts_s = np.empty(len(splits) + 1, dtype=np.int64)
+        ends_s = np.empty(len(splits) + 1, dtype=np.int64)
+        starts_s[0] = 0
+        starts_s[1:] = splits
+        ends_s[:-1] = splits
+        ends_s[-1] = len(rows_np)
+        for s_, e_ in zip(starts_s, ends_s):
+            cid = int(c_sorted[s_])
+            loc = p_sorted[s_:e_] - self._chunk_offs[cid]
+            pos_idx = order[s_:e_]
+            sub = self._mms[cid][loc]
+            c0_np[pos_idx] = sub["c0"]
+            c1_np[pos_idx] = sub["c1"]
+            reinf_np[pos_idx] = sub["reinf"]
+            scal_np[pos_idx] = self._convert_mlae_scal(sub["scal"], self._mm_n_scalars[cid])
+
+    def _gather_rows_dev(self, rows_cpu, include_rids=False):
+        if rows_cpu.device.type != "cpu" or rows_cpu.dtype != torch.int64:
+            rows_cpu = rows_cpu.to(device="cpu", dtype=torch.int64)
+        m = len(rows_cpu)
+        ns = self.n_scalars
+        if m == 0:
+            c0_d = torch.empty((0, CELLS), dtype=torch.int32, device=self.dev)
+            c1_d = torch.empty((0, CELLS), dtype=torch.int32, device=self.dev)
+            reinf_d = torch.empty((0, MAX_ROSTER_SLOTS, 2), dtype=torch.float32, device=self.dev)
+            scal_d = torch.empty((0, ns), dtype=torch.float32, device=self.dev)
+            if include_rids:
+                return torch.empty(0, dtype=torch.int32, device=self.dev), c0_d, c1_d, reinf_d, scal_d
+            return c0_d, c1_d, reinf_d, scal_d
+        if self._is_cuda:
+            s = self._pin_slot
+            self._pin_slot = 1 - s
+            if self._pin_ev[s] is not None:
+                self._pin_ev[s].synchronize()
+            if self._pin_c0[s] is None or self._pin_c0[s].shape[0] < m:
+                cap = max(m, 4096)
+                self._pin_rids[s] = torch.empty(cap, dtype=torch.int32, pin_memory=True)
+                self._pin_c0[s] = torch.empty((cap, CELLS), dtype=torch.uint8, pin_memory=True)
+                self._pin_c1[s] = torch.empty((cap, CELLS), dtype=torch.uint8, pin_memory=True)
+                self._pin_reinf[s] = torch.empty((cap, MAX_ROSTER_SLOTS, 2), dtype=torch.uint8, pin_memory=True)
+                self._pin_scal[s] = torch.empty((cap, ns), dtype=torch.float32, pin_memory=True)
+            pc0 = self._pin_c0[s][:m]
+            pc1 = self._pin_c1[s][:m]
+            preinf = self._pin_reinf[s][:m]
+            pscal = self._pin_scal[s][:m]
+            if self._mms is not None:
+                self._fill_memmap(rows_cpu.numpy(), pc0.numpy(), pc1.numpy(), preinf.numpy(), pscal.numpy())
+            else:
+                torch.index_select(self.c0_cpu, 0, rows_cpu, out=pc0)
+                torch.index_select(self.c1_cpu, 0, rows_cpu, out=pc1)
+                torch.index_select(self.reinf_cpu, 0, rows_cpu, out=preinf)
+                torch.index_select(self.scal_cpu, 0, rows_cpu, out=pscal)
+            if include_rids:
+                prids = self._pin_rids[s][:m]
+                torch.index_select(self.rids_cpu, 0, rows_cpu, out=prids)
+                rids_d = prids.to(self.dev, non_blocking=True)
+            c0_d = pc0.to(self.dev, non_blocking=True).to(torch.int32)
+            c1_d = pc1.to(self.dev, non_blocking=True).to(torch.int32)
+            reinf_d = preinf.to(self.dev, non_blocking=True).float()
+            scal_d = pscal.to(self.dev, non_blocking=True)
+            ev = self._pin_ev[s]
+            if ev is None:
+                ev = torch.cuda.Event()
+                self._pin_ev[s] = ev
+            ev.record()
+            if include_rids:
+                return rids_d, c0_d, c1_d, reinf_d, scal_d
+            return c0_d, c1_d, reinf_d, scal_d
+        if self._mms is not None:
+            c0_t = torch.empty((m, CELLS), dtype=torch.uint8)
+            c1_t = torch.empty((m, CELLS), dtype=torch.uint8)
+            reinf_t = torch.empty((m, MAX_ROSTER_SLOTS, 2), dtype=torch.uint8)
+            scal_t = torch.empty((m, ns), dtype=torch.float32)
+            self._fill_memmap(rows_cpu.numpy(), c0_t.numpy(), c1_t.numpy(), reinf_t.numpy(), scal_t.numpy())
+            c0_d = c0_t.to(self.dev).to(torch.int32)
+            c1_d = c1_t.to(self.dev).to(torch.int32)
+            reinf_d = reinf_t.to(self.dev).float()
+            scal_d = scal_t.to(self.dev)
+        else:
+            c0_d = self.c0_cpu[rows_cpu].to(self.dev).to(torch.int32)
+            c1_d = self.c1_cpu[rows_cpu].to(self.dev).to(torch.int32)
+            reinf_d = self.reinf_cpu[rows_cpu].to(self.dev).float()
+            scal_d = self.scal_cpu[rows_cpu].to(self.dev)
+        if include_rids:
+            return self.rids_cpu[rows_cpu].to(self.dev), c0_d, c1_d, reinf_d, scal_d
+        return c0_d, c1_d, reinf_d, scal_d
 
     def root_rows_dev(self, g_cpu):
         rows = self.root_cpu[g_cpu]
-        return (
-            self.rids_cpu[rows].to(self.dev, non_blocking=True),
-            self.c0_cpu[rows].to(self.dev, non_blocking=True).to(torch.int32),
-            self.c1_cpu[rows].to(self.dev, non_blocking=True).to(torch.int32),
-            self.reinf_cpu[rows].to(self.dev, non_blocking=True).float(),
-            self.scal_cpu[rows].to(self.dev, non_blocking=True),
-        )
+        return self._gather_rows_dev(rows, include_rids=True)
 
     def child_rows_dev(self, rows_cpu):
-        return (
-            self.c0_cpu[rows_cpu].to(self.dev, non_blocking=True).to(torch.int32),
-            self.c1_cpu[rows_cpu].to(self.dev, non_blocking=True).to(torch.int32),
-            self.reinf_cpu[rows_cpu].to(self.dev, non_blocking=True).float(),
-            self.scal_cpu[rows_cpu].to(self.dev, non_blocking=True),
-        )
+        return self._gather_rows_dev(rows_cpu, include_rids=False)
 
     def root_board_state_cpu(self):
         r = self.root_cpu
+        rids_np = self.rids_cpu[r].numpy()
+        if self._mms is not None:
+            m = len(r)
+            c0_np = np.empty((m, CELLS), dtype=np.uint8)
+            c1_np = np.empty((m, CELLS), dtype=np.uint8)
+            reinf_np = np.empty((m, MAX_ROSTER_SLOTS, 2), dtype=np.uint8)
+            scal_np = np.empty((m, self.n_scalars), dtype=np.float32)
+            self._fill_memmap(r.numpy(), c0_np, c1_np, reinf_np, scal_np)
+            return rids_np, c0_np, c1_np, reinf_np, scal_np
         return (
-            self.rids_cpu[r].numpy(),
+            rids_np,
             self.c0_cpu[r].numpy(),
             self.c1_cpu[r].numpy(),
             self.reinf_cpu[r].numpy(),
@@ -6565,8 +6930,11 @@ def losses_arb(t0_net, trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=
     nscal = ds.nscal[idx]
     with torch.set_grad_enabled(grad_trunk and torch.is_grad_enabled()):
         t0_ctx, t0_slot, rtbl, rnecro = ds.bank.eval_t0(t0_net, rids)
-        h = trunk.forward_trunk(rboard, rterr, rscal, rreinf, rtbl, t0_ctx, rnecro=rnecro)
-    logit, vlog, v, _ = t2(h, rboard, rterr, rtbl, t0_ctx, t0_slot, nfinal, nflags, nreinf, nscal, rnecro=rnecro)
+        h, base_p, _ = trunk.forward_trunk_with_base(rboard, rterr, rscal, rreinf, rtbl, t0_ctx, rnecro=rnecro)
+    logit, vlog, v, _ = t2(
+        h, rboard, rterr, rtbl, t0_ctx, t0_slot, nfinal, nflags, nreinf, nscal,
+        rnecro=rnecro, base_p=base_p, need_ehead=False,
+    )
     rec_of, kid = ds.batch(idx)
     flat = ds.kflat[kid].long()
     lg = logit[rec_of, flat]
@@ -6585,6 +6953,8 @@ def losses_arb(t0_net, trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=
         kq = ds.kq[kid]
         use_per_rec = getattr(ds, "per_record_norm", False) if per_record_norm is None else bool(per_record_norm)
         sw_spec = getattr(ds, "stage_weights", None) if stage_weights is None else stage_weights
+        if sw_spec is not None and len(sw_spec) > 0 and all(v == sw_spec[0] and v > 0 for v in sw_spec):
+            sw_spec = None
         if not use_per_rec and sw_spec is None:
             n_cells = cell_ok.sum().clamp(min=1)
             l_prior = -(tgt * lp).sum() / n_cells
@@ -6595,7 +6965,13 @@ def losses_arb(t0_net, trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=
             nb = len(idx)
             if sw_spec is not None:
                 stage_b = ds.stage_t[idx].long()
-                sw_tbl = torch.tensor(sw_spec, device=lg.device, dtype=torch.float32)
+                sw_key = (tuple(float(x) for x in sw_spec), str(lg.device))
+                sw_cache = getattr(ds, "_sw_tbl_cache", None)
+                if sw_cache is not None and sw_cache[0] == sw_key:
+                    sw_tbl = sw_cache[1]
+                else:
+                    sw_tbl = torch.tensor(sw_spec, device=lg.device, dtype=torch.float32)
+                    ds._sw_tbl_cache = (sw_key, sw_tbl)
                 sw = sw_tbl[stage_b.clamp(0, sw_tbl.numel() - 1)]
             else:
                 sw = None
@@ -6688,7 +7064,8 @@ def energy_loss_arb(t0_net, trunk, t2, es, g, grad_trunk=True, max_kids=None, ba
         cnt_cpu = torch.tensor(counts, dtype=torch.int64)
     else:
         cnt_cpu = es.nkids_cpu[g_cpu]
-    rids_r, rboard_r, rterr_r, rreinf_r, rscal_r = es.root_rows_dev(g_cpu)
+    _, rboard_r, rterr_r, rreinf_r, rscal_r = es.root_rows_dev(g_cpu)
+    rids_r_cpu = es.rids_cpu[es.root_cpu[g_cpu]]
     use_grad_trunk = grad_trunk and not detach_body
     body_mods, body_modes = [], []
     if detach_body:
@@ -6700,8 +7077,10 @@ def energy_loss_arb(t0_net, trunk, t2, es, g, grad_trunk=True, max_kids=None, ba
     try:
         with torch.set_grad_enabled(use_grad_trunk and torch.is_grad_enabled()):
             with ctx():
-                rt0_ctx_r, _, rtbl_r, rnecro_r = es.bank.eval_t0(t0_net, rids_r)
-                h = trunk.forward_trunk(rboard_r, rterr_r, rscal_r, rreinf_r, rtbl_r, rt0_ctx_r, rnecro=rnecro_r)
+                rt0_ctx_r, _, rtbl_r, rnecro_r = es.bank.eval_t0(t0_net, rids_r_cpu)
+                h, base_p_r, _ = trunk.forward_trunk_with_base(
+                    rboard_r, rterr_r, rscal_r, rreinf_r, rtbl_r, rt0_ctx_r, rnecro=rnecro_r
+                )
         ng = max(len(g_cpu), 1)
         ranges = energy_chunks(cnt_cpu, max_kids) if max_kids else [(0, len(g_cpu))]
         decouple_trunk = backward_scale is not None and use_grad_trunk and torch.is_grad_enabled() and h.requires_grad
@@ -6724,16 +7103,14 @@ def energy_loss_arb(t0_net, trunk, t2, es, g, grad_trunk=True, max_kids=None, ba
             grp_dev = grp_cpu.to(dev, non_blocking=True)
             rows_dev = rows_cpu.to(dev, non_blocking=True)
             nfinal_c, nflags_c, nreinf_c, nscal_c = es.child_rows_dev(rows_cpu)
-            rboard_c = rboard_r[a:b].index_select(0, grp_dev)
-            rterr_c = rterr_r[a:b].index_select(0, grp_dev)
-            rtbl_c = rtbl_r[a:b].index_select(0, grp_dev)
-            rnecro_c = rnecro_r[a:b].index_select(0, grp_dev)
             h_in = h[a:b].detach().requires_grad_(True) if decouple_trunk else h[a:b]
             ctx_chunk = rt0_ctx_r[a:b].detach().requires_grad_(True) if (ctx_grad is not None) else rt0_ctx_r[a:b]
-            ctx_c = ctx_chunk.index_select(0, grp_dev)
             with ctx():
-                planes47 = t2.expand_planes(rboard_c, rterr_c, rtbl_c, nfinal_c, nflags_c, rnecro=rnecro_c)
-                e = t2.forward_energy(h_in, grp_dev, planes47, nscal_c, nreinf_c, rtbl_c, ctx_c, detach=detach_body)
+                e = t2.forward_energy_factored(
+                    h_in, base_p_r[a:b], ctx_chunk, rtbl_r[a:b], grp_dev,
+                    nfinal_c, nflags_c, nscal_c, nreinf_c,
+                    rnecro_roots=rnecro_r[a:b], detach=detach_body,
+                )
             with _fp32():
                 energy_l2 = float(ENERGY_TARGET.get("l2", 0.0))
                 if kind == "boltz_ver_neg":
@@ -6777,7 +7154,7 @@ def energy_loss_arb(t0_net, trunk, t2, es, g, grad_trunk=True, max_kids=None, ba
                         tau2_all=tau2_all,
                         wf_weight=wf_weight,
                         wf_dq=wf_dq,
-                        planes=planes47 if wf_weight > 0.0 else None,
+                        nflags=nflags_c if wf_weight > 0.0 else None,
                         energy_l2=energy_l2,
                         v0_w=v0_w,
                         v0_tau=v0_tau,
@@ -7388,17 +7765,31 @@ def _try_load_opt_init(opt, opt_init_path, expected_compat, dev):
         return False, f"[opt-init] mismatch/reset ({', '.join(reasons)}); falling back to fresh AdamW"
     orig_lrs = [g["lr"] for g in opt.param_groups]
     orig_wds = [g["weight_decay"] for g in opt.param_groups]
+    orig_fused = [bool(g.get("fused", False)) for g in opt.param_groups]
+    orig_foreach = [g.get("foreach", None) for g in opt.param_groups]
     try:
         opt.load_state_dict(sd)
     except Exception as exc:
         return False, f"[opt-init] mismatch/reset (load_state_dict failed: {exc}); falling back to fresh AdamW"
-    # Restore configured lr/wd/betas and strip stale OneCycleLR keys so the new gen's scheduler starts cleanly.
-    for g, lr_, wd_ in zip(opt.param_groups, orig_lrs, orig_wds):
+    # Restore configured lr/wd/betas/fused/foreach, align step tensor device with fused mode,
+    # and strip stale OneCycleLR keys so the new gen's scheduler starts cleanly.
+    for g, lr_, wd_, fused_, foreach_ in zip(opt.param_groups, orig_lrs, orig_wds, orig_fused, orig_foreach):
         g["lr"] = lr_
         g["weight_decay"] = wd_
         g["betas"] = (0.9, 0.999)
+        if "fused" in g or fused_:
+            g["fused"] = fused_
+        if "foreach" in g or foreach_ is not None:
+            g["foreach"] = foreach_
         for k in ("initial_lr", "max_lr", "min_lr", "base_momentum", "max_momentum"):
             g.pop(k, None)
+        for p in g["params"]:
+            st = opt.state.get(p)
+            if st and "step" in st and torch.is_tensor(st["step"]):
+                if fused_:
+                    st["step"] = st["step"].to(device=p.device, dtype=torch.float32)
+                elif not g.get("capturable", False):
+                    st["step"] = st["step"].to(device="cpu", dtype=torch.float32)
     w_notes = []
     if widened_water:
         w_notes.append(f"auto-widened {len(widened_water)} tensor(s) for LV_WATER=25")
@@ -7787,11 +8178,12 @@ def _run_arb_roster_main(
                             rt = ds.rterr[b].to(torch.int32)
                             rr = ds.rreinf[b].float()
                             rs = ds.rscal[b]
-                            h = trunk.forward_trunk(rb, rt, rs, rr, rtbl, t0_ctx, rnecro=rnecro)
+                            h, base_p, _ = trunk.forward_trunk_with_base(rb, rt, rs, rr, rtbl, t0_ctx, rnecro=rnecro)
                             logit, vlog, v, _ = t2(
                                 h, rb, rt, rtbl, t0_ctx, t0_slot,
                                 ds.nfinal[b].to(torch.int32), ds.nflags[b].to(torch.int32),
                                 ds.nreinf[b].float(), ds.nscal[b], rnecro=rnecro,
+                                base_p=base_p, need_ehead=False,
                             )
                         rec_of, kid = ds.batch(b)
                         flat = ds.kflat[kid].long()
@@ -7874,10 +8266,13 @@ def _run_arb_roster_main(
                     sh_np = np.zeros(7, dtype=np.float64)
                     for i in range(0, len(hoe_eval), 128):
                         gb_cpu = hoe_eval[i : i + 128]
-                        rids_r, rboard_r, rterr_r, rreinf_r, rscal_r = es.root_rows_dev(gb_cpu)
+                        _, rboard_r, rterr_r, rreinf_r, rscal_r = es.root_rows_dev(gb_cpu)
+                        rids_r_cpu = es.rids_cpu[es.root_cpu[gb_cpu]]
                         with amp_ctx():
-                            rt0_ctx_r, _, rtbl_r, rnecro_r = es.bank.eval_t0(t0_net, rids_r)
-                            he = trunk.forward_trunk(rboard_r, rterr_r, rscal_r, rreinf_r, rtbl_r, rt0_ctx_r, rnecro=rnecro_r)
+                            rt0_ctx_r, _, rtbl_r, rnecro_r = es.bank.eval_t0(t0_net, rids_r_cpu)
+                            he, base_p_r, _ = trunk.forward_trunk_with_base(
+                                rboard_r, rterr_r, rscal_r, rreinf_r, rtbl_r, rt0_ctx_r, rnecro=rnecro_r
+                            )
                         cnt_cpu = es.nkids_cpu[gb_cpu]
                         ranges = energy_chunks(cnt_cpu, ho_chunk_kids) if ho_chunk_kids else [(0, len(gb_cpu))]
                         for a, b_ in ranges:
@@ -7888,14 +8283,12 @@ def _run_arb_roster_main(
                             grp_dev = grp_cpu.to(dev, non_blocking=True)
                             rows_dev = rows_cpu.to(dev, non_blocking=True)
                             nfinal_c, nflags_c, nreinf_c, nscal_c = es.child_rows_dev(rows_cpu)
-                            rboard_c = rboard_r[a:b_].index_select(0, grp_dev)
-                            rterr_c = rterr_r[a:b_].index_select(0, grp_dev)
-                            rtbl_c = rtbl_r[a:b_].index_select(0, grp_dev)
-                            rnecro_c = rnecro_r[a:b_].index_select(0, grp_dev)
-                            ctx_c = rt0_ctx_r[a:b_].index_select(0, grp_dev)
                             with amp_ctx():
-                                planes47 = t2.expand_planes(rboard_c, rterr_c, rtbl_c, nfinal_c, nflags_c, rnecro=rnecro_c)
-                                e = t2.forward_energy(he[a:b_], grp_dev, planes47, nscal_c, nreinf_c, rtbl_c, ctx_c)
+                                e = t2.forward_energy_factored(
+                                    he[a:b_], base_p_r[a:b_], rt0_ctx_r[a:b_], rtbl_r[a:b_], grp_dev,
+                                    nfinal_c, nflags_c, nscal_c, nreinf_c,
+                                    rnecro_roots=rnecro_r[a:b_],
+                                )
                             e = e.float()
                             lp = group_log_softmax(e, grp_dev, b_ - a)
                             tgt = energy_targets(es, rows_dev, grp_dev, b_ - a)
@@ -7981,9 +8374,10 @@ def _run_arb_roster_main(
         n_dec = sum(len(g["params"]) for g in groups if g.get("weight_decay", args.wd) > 0.0)
         n_nodec = sum(len(g["params"]) for g in groups if g.get("weight_decay", args.wd) == 0.0)
         print(f"adam_no_decay_1d (arb): {n_dec} decay (wd={args.wd}) / {n_nodec} no-decay (incl. slot_pos & pos_bias, wd=0.0) params")
+    use_fused_opt = torch.device(dev).type == "cuda"
     try:
-        opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd, fused=(dev == "cuda"))
-    except RuntimeError:
+        opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd, fused=use_fused_opt)
+    except (RuntimeError, TypeError):
         opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd)
 
     steps = 0 if args.average else max(int(args.epochs * len(tr) / args.batch), 1)
@@ -8026,6 +8420,9 @@ def _run_arb_roster_main(
     swa_start_step = int(args.swa_start * steps) if args.swa_start > 0.0 else 0
     wavg_params = []
     wavg_state = None
+    wavg_bufs = []
+    wavg_ps = []
+    wavg_all_fp32 = False
     wavg_count = 0
     if use_wavg:
         wavg_mods = [("t0", t0_net), ("net1", net1), ("t2", t2)]
@@ -8036,6 +8433,9 @@ def _run_arb_roster_main(
             if p.requires_grad and p.dtype.is_floating_point
         ]
         wavg_state = {k: torch.zeros_like(p, dtype=torch.float32) for k, p in wavg_params}
+        wavg_bufs = [wavg_state[k] for k, _ in wavg_params]
+        wavg_ps = [p.detach() for _, p in wavg_params]
+        wavg_all_fp32 = bool(wavg_ps) and all(p.dtype == torch.float32 for p in wavg_ps)
     sig = {
         "arb_roster": True, "n_global_scalars": int(n_global_scalars), "per_side_necro": bool(per_side_necro),
         "d_unit": int(d_unit), "steps": steps, "batch": args.batch, "seed": args.seed, "lr": args.lr,
@@ -8062,6 +8462,7 @@ def _run_arb_roster_main(
                 scaler.load_state_dict(c["scaler"])
             if use_wavg and c.get("wavg_state") is not None:
                 wavg_state = {k: v.to(dev) for k, v in c["wavg_state"].items()}
+                wavg_bufs = [wavg_state[k] for k, _ in wavg_params]
                 wavg_count = int(c.get("wavg_count", 0))
             if c.get("gn_stats") is not None:
                 gn_sum.fill_(float(c["gn_stats"][0]))
@@ -8119,13 +8520,20 @@ def _run_arb_roster_main(
             if args.swa_start > 0.0:
                 if step >= swa_start_step:
                     wavg_count += 1
-                    for k_, p_ in wavg_params:
-                        wavg_state[k_].add_(p_.detach().float())
+                    if wavg_all_fp32 and hasattr(torch, "_foreach_add_"):
+                        torch._foreach_add_(wavg_bufs, wavg_ps)
+                    else:
+                        for k_, p_ in wavg_params:
+                            wavg_state[k_].add_(p_.detach().float())
             else:
                 d_ = args.ema_decay
                 wavg_count += 1
-                for k_, p_ in wavg_params:
-                    wavg_state[k_].mul_(d_).add_(p_.detach().float(), alpha=1.0 - d_)
+                if wavg_all_fp32 and hasattr(torch, "_foreach_mul_") and hasattr(torch, "_foreach_add_"):
+                    torch._foreach_mul_(wavg_bufs, d_)
+                    torch._foreach_add_(wavg_bufs, wavg_ps, alpha=1.0 - d_)
+                else:
+                    for k_, p_ in wavg_params:
+                        wavg_state[k_].mul_(d_).add_(p_.detach().float(), alpha=1.0 - d_)
 
     t_train = time.time()
     for step in range(start, steps):
@@ -9572,9 +9980,10 @@ def main():
         n_dec = sum(len(g["params"]) for g in groups if g.get("weight_decay", args.wd) > 0.0)
         n_nodec = sum(len(g["params"]) for g in groups if g.get("weight_decay", args.wd) == 0.0)
         print(f"adam_no_decay_1d: {n_dec} decay (ndim>=2, wd={args.wd}) / {n_nodec} no-decay (ndim<2, wd=0.0) params")
+    use_fused_opt = torch.device(dev).type == "cuda"
     try:
-        opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd, fused=(dev == "cuda"))
-    except RuntimeError:
+        opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd, fused=use_fused_opt)
+    except (RuntimeError, TypeError):
         opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.wd)
     steps = 0 if args.average else max(int(args.epochs * len(tr) / args.batch), 1)
     if not args.average and args.steps_from == "other" and args.t2h_share > 0 and len(tr_h) and len(tr_o):
@@ -9678,6 +10087,9 @@ def main():
     swa_start_step = int(args.swa_start * steps) if args.swa_start > 0.0 else 0
     wavg_params = []
     wavg_state = None
+    wavg_bufs = []
+    wavg_ps = []
+    wavg_all_fp32 = False
     wavg_count = 0
     if use_wavg:
         wavg_mods = [("net1", net1), ("t2", t2)]
@@ -9692,6 +10104,9 @@ def main():
             if p.requires_grad and p.dtype.is_floating_point
         ]
         wavg_state = {k: torch.zeros_like(p, dtype=torch.float32) for k, p in wavg_params}
+        wavg_bufs = [wavg_state[k] for k, _ in wavg_params]
+        wavg_ps = [p.detach() for _, p in wavg_params]
+        wavg_all_fp32 = bool(wavg_ps) and all(p.dtype == torch.float32 for p in wavg_ps)
     sig = {"steps": steps, "batch": args.batch, "seed": args.seed, "lr": args.lr, "t1_arch": args.t1_arch, "arch": args.arch,
            "norm": _sl.NORM, "gpool": _sl.GPOOL, "gpool_se": _sl.GPOOL_SE, "hex_planes": hex_planes, "t1_rich_head": t1_rich_head,
            "pos_tf": pos_tf, "vhead_res": vhead_res, "kid_move_gather": kid_move_gather, "kid_adv": kid_adv,
@@ -9729,6 +10144,7 @@ def main():
             cdf_best = c["cdf_best"]
             if use_wavg and c.get("wavg_state") is not None:
                 wavg_state = {k: v.to(dev) for k, v in c["wavg_state"].items()}
+                wavg_bufs = [wavg_state[k] for k, _ in wavg_params]
                 wavg_count = int(c.get("wavg_count", 0))
             if c.get("gn_stats") is not None:
                 gn_sum.fill_(float(c["gn_stats"][0]))
@@ -9782,13 +10198,20 @@ def main():
             if args.swa_start > 0.0:
                 if step >= swa_start_step:
                     wavg_count += 1
-                    for k_, p_ in wavg_params:
-                        wavg_state[k_].add_(p_.detach().float())
+                    if wavg_all_fp32 and hasattr(torch, "_foreach_add_"):
+                        torch._foreach_add_(wavg_bufs, wavg_ps)
+                    else:
+                        for k_, p_ in wavg_params:
+                            wavg_state[k_].add_(p_.detach().float())
             else:
                 d_ = args.ema_decay
                 wavg_count += 1
-                for k_, p_ in wavg_params:
-                    wavg_state[k_].mul_(d_).add_(p_.detach().float(), alpha=1.0 - d_)
+                if wavg_all_fp32 and hasattr(torch, "_foreach_mul_") and hasattr(torch, "_foreach_add_"):
+                    torch._foreach_mul_(wavg_bufs, d_)
+                    torch._foreach_add_(wavg_bufs, wavg_ps, alpha=1.0 - d_)
+                else:
+                    for k_, p_ in wavg_params:
+                        wavg_state[k_].mul_(d_).add_(p_.detach().float(), alpha=1.0 - d_)
 
     use_root_v1 = isinstance(v1net, RootValue)
     t0 = time.time()

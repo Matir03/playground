@@ -668,5 +668,652 @@ class TestNecroVariants(unittest.TestCase):
             self.assertGreater(res["verify"]["nonbasic_deltas"]["logit"], 0.0)
 
 
+def _ref_arb_expand_base_planes_bmm(rboard, rterr, rtbl, eye53, terr_lut, necro_vec, zombie_vec, d_unit, rnecro=None):
+    """Pure EYE53 + bmm reference for `_arb_expand_base_planes`."""
+    d = int(d_unit)
+    if rnecro is None:
+        u26_my, z1 = L._arb_build_u26(rtbl, necro_vec, zombie_vec)
+        u26_opp = u26_my
+    else:
+        rn = rnecro.to(dtype=rtbl.dtype)
+        u26_my, z1 = L._arb_build_u26(rtbl, necro_vec, zombie_vec, necro_override=rn[:, 0:1, :])
+        u26_opp, _ = L._arb_build_u26(rtbl, necro_vec, zombie_vec, necro_override=rn[:, 1:2, :])
+    z26 = u26_my * 0.0
+    z1_26 = torch.cat([z1, z1], dim=2)
+    cell_lut = torch.cat([z1_26, torch.cat([u26_my, z26], dim=2), torch.cat([z26, u26_opp], dim=2)], dim=1)
+    oh = eye53.to(dtype=rtbl.dtype).index_select(0, rboard.reshape(-1).long()).reshape(-1, L.CELLS, 53)
+    board_stats = torch.bmm(oh, cell_lut).transpose(1, 2).reshape(-1, 2 * d, L.N, L.N)
+    terr = terr_lut.to(dtype=rtbl.dtype).index_select(0, rterr.reshape(-1).long()).reshape(-1, L.CELLS, 2).transpose(1, 2).reshape(-1, 2, L.N, L.N)
+    return torch.cat([board_stats, terr], dim=1), u26_my, z1
+
+
+def _ref_arb_expand_t2_planes_bmm(
+    rboard, rterr, rtbl, nfinal, nflags, eye53, eye27, terr_lut, flags_lut, necro_vec, zombie_vec, d_unit, rnecro=None
+):
+    """Pure EYE53 + EYE27 + bmm reference for `_arb_expand_t2_planes`."""
+    d = int(d_unit)
+    base_p, u26_my, z1 = _ref_arb_expand_base_planes_bmm(
+        rboard, rterr, rtbl, eye53, terr_lut, necro_vec, zombie_vec, d, rnecro=rnecro
+    )
+    final_lut = torch.cat([z1, u26_my], dim=1)
+    oh_f = eye27.to(dtype=rtbl.dtype).index_select(0, nfinal.reshape(-1).long()).reshape(-1, L.CELLS, 27)
+    final_stats = torch.bmm(oh_f, final_lut).transpose(1, 2).reshape(-1, d, L.N, L.N)
+    fl = flags_lut.to(dtype=rtbl.dtype).index_select(0, nflags.reshape(-1).long()).reshape(-1, L.CELLS, 6).transpose(1, 2).reshape(-1, 6, L.N, L.N)
+    return torch.cat([base_p, fl[:, :4], final_stats, fl[:, 4:]], dim=1)
+
+
+def _ref_holdout_crc_4call(roster_ids, rboard, rterr, rreinf, rscal, holdout_every, roster_crcs):
+    """Original 4-call CRC32 reference for `arb_board_state_holdout_mask`."""
+    import zlib
+
+    n = len(roster_ids)
+    if n == 0 or holdout_every <= 0:
+        return np.zeros(n, dtype=bool)
+    out = np.empty(n, dtype=bool)
+    r_crcs = np.asarray(roster_crcs, dtype=np.uint32)
+    rids = np.asarray(roster_ids, dtype=np.int64)
+    rb = np.ascontiguousarray(rboard, dtype=np.uint8)
+    rt = np.ascontiguousarray(rterr, dtype=np.uint8)
+    rr = np.ascontiguousarray(rreinf, dtype=np.uint8).reshape(n, -1)
+    rs = np.asarray(rscal, dtype=np.float32)[:, : L.N_GLOBAL_SCALARS_S18]
+    rs = np.ascontiguousarray(np.where(rs == 0.0, np.float32(0.0), rs), dtype="<f4")
+    c_rb, c_rt, c_rr, c_rs = rb.shape[1], rt.shape[1], rr.shape[1], rs.shape[1] * 4
+    mv_rb = memoryview(rb).cast("B")
+    mv_rt = memoryview(rt).cast("B")
+    mv_rr = memoryview(rr).cast("B")
+    mv_rs = memoryview(rs).cast("B")
+    for i in range(n):
+        c = int(r_crcs[rids[i]])
+        c = zlib.crc32(mv_rb[i * c_rb : (i + 1) * c_rb], c)
+        c = zlib.crc32(mv_rt[i * c_rt : (i + 1) * c_rt], c)
+        c = zlib.crc32(mv_rr[i * c_rr : (i + 1) * c_rr], c)
+        c = zlib.crc32(mv_rs[i * c_rs : (i + 1) * c_rs], c)
+        out[i] = (c % holdout_every) == 0
+    return out
+
+
+class TestOpt4PyTrainingOptimizations(unittest.TestCase):
+    """100%-lossless Python training optimization parity tests (opt4-impl-py):
+      1. Memmap `ArbESet` vs reference across mixed s18/v1 + s22/v2 chunks + min_visits + holdout mask.
+      2. Direct LUT gather + root-factored `forward_energy_factored` + `_lview_fates_key_from_nflags`
+         + `need_ehead=False` + reused `base_p` parity (FP64 < 1e-12, FP32 < 1e-6, forward + grads).
+      3. Packed 1-call holdout CRC, parallel `load_t1_arb`/`load_t2_arb`, branchless `t1_loss_from_logit`,
+         and fused AdamW `opt.pt` compatibility.
+      4. `--export-only --t1-int8` CLI end-to-end verification.
+    """
+
+    def _make_mlae_chunk(self, rng, n_scalars, groups_spec, n_rosters, orphan_leading=0):
+        dt = L.MLAE_DTYPE if n_scalars == L.N_GLOBAL_SCALARS else L.MLAE_DTYPE_S18
+        total = orphan_leading + sum(1 + nk for nk, _ in groups_spec)
+        recs = np.zeros(total, dtype=dt)
+        pos = 0
+        for _ in range(orphan_leading):
+            recs["kind"][pos] = 1
+            recs["side"][pos] = int(rng.integers(0, 2))
+            recs["roster_idx"][pos] = int(rng.integers(0, n_rosters))
+            recs["visits"][pos] = 5.0
+            recs["q"][pos] = 0.5
+            recs["sv"][pos] = 0.5
+            recs["prior"][pos] = 0.1
+            pos += 1
+        for nk, base_v in groups_spec:
+            recs["kind"][pos] = 0
+            recs["side"][pos] = int(rng.integers(0, 2))
+            recs["roster_idx"][pos] = int(rng.integers(0, n_rosters))
+            recs["visits"][pos] = float(base_v * nk)
+            recs["q"][pos] = float(rng.uniform(0.1, 0.9))
+            recs["sv"][pos] = np.nan
+            recs["prior"][pos] = 1.0
+            recs["scal"][pos] = rng.uniform(-0.5, 1.5, size=(n_scalars,)).astype(np.float32)
+            recs["c0"][pos] = rng.integers(0, 53, size=(L.CELLS,), dtype=np.uint8)
+            recs["c1"][pos] = rng.integers(0, 4, size=(L.CELLS,), dtype=np.uint8)
+            recs["reinf"][pos] = rng.integers(0, 4, size=(L.MAX_ROSTER_SLOTS, 2), dtype=np.uint8)
+            pos += 1
+            for k in range(nk):
+                recs["kind"][pos] = 1
+                recs["side"][pos] = recs["side"][pos - k - 1]
+                recs["roster_idx"][pos] = recs["roster_idx"][pos - k - 1]
+                recs["visits"][pos] = float(base_v + (k % 3))
+                recs["q"][pos] = float(rng.uniform(0.05, 0.95))
+                recs["sv"][pos] = float(rng.uniform(0.05, 0.95))
+                recs["prior"][pos] = float(rng.uniform(0.01, 0.5))
+                recs["scal"][pos] = rng.uniform(-0.5, 1.5, size=(n_scalars,)).astype(np.float32)
+                recs["c0"][pos] = rng.integers(0, 27, size=(L.CELLS,), dtype=np.uint8)
+                recs["c1"][pos] = rng.integers(0, 64, size=(L.CELLS,), dtype=np.uint8)
+                recs["reinf"][pos] = rng.integers(0, 4, size=(L.MAX_ROSTER_SLOTS, 2), dtype=np.uint8)
+                pos += 1
+        return recs
+
+    def test_arb_eset_memmap_mixed_s18_v1_s22_v2_parity(self):
+        rng = np.random.default_rng(20261209)
+        r_v1 = np.zeros(2, dtype=L.MLRS_V1_DTYPE)
+        e0 = L.make_classic_mlrs_entry(slot_perm=(0, 1, 2, 3))
+        e1 = L.make_classic_mlrs_entry(slot_perm=(4, 5, 6, 7))
+        r_v1[0]["slots"] = e0["slots"]
+        r_v1[0]["avail"] = e0["avail"]
+        r_v1[1]["slots"] = e1["slots"]
+        r_v1[1]["avail"] = e1["avail"]
+
+        r_v2 = np.zeros(2, dtype=L.MLRS_V2_DTYPE)
+        r_v2[0] = L.make_classic_mlrs_entry(slot_perm=(0, 1, 2, 3), necro_p0="arcane", necro_p1="ranged")
+        r_v2[1] = L.make_classic_mlrs_entry(slot_perm=(8, 9, 10, 11), necro_p0="deadly", necro_p1="basic")
+
+        with tempfile.TemporaryDirectory() as td:
+            d1 = os.path.join(td, "gen1")
+            d2 = os.path.join(td, "gen2")
+            os.makedirs(os.path.join(d1, "t1e"))
+            os.makedirs(os.path.join(d2, "t1e"))
+
+            c1_0 = self._make_mlae_chunk(rng, 18, [(4, 5), (6, 20)], 2, orphan_leading=2)
+            c1_1 = self._make_mlae_chunk(rng, 22, [(5, 30), (3, 2)], 2, orphan_leading=0)
+            c1_2 = np.zeros(0, dtype=L.MLAE_DTYPE)
+            c2_0 = self._make_mlae_chunk(rng, 22, [(7, 25)], 2, orphan_leading=0)
+            c2_1 = self._make_mlae_chunk(rng, 18, [(4, 40), (3, 1)], 2, orphan_leading=0)
+
+            for path, recs, r_arr in (
+                (os.path.join(d1, "t1e", "chunk_0000.bin"), c1_0, r_v1),
+                (os.path.join(d1, "t1e", "chunk_0001.bin"), c1_1, r_v2),
+                (os.path.join(d1, "t1e", "chunk_0002.bin"), c1_2, r_v2),
+                (os.path.join(d2, "t1e", "chunk_0000.bin"), c2_0, r_v2),
+                (os.path.join(d2, "t1e", "chunk_0001.bin"), c2_1, r_v1),
+            ):
+                L.write_mlae(path, recs)
+                L.write_mlrs(path[:-4] + ".rosters", r_arr)
+
+            for target_ns in (L.N_GLOBAL_SCALARS, L.N_GLOBAL_SCALARS_S18):
+                for min_v in (0, 50):
+                    # Reference: full in-memory load
+                    ref_bank = L.RosterBank(d_unit=L.D_UNIT)
+                    out_dt = L.MLAE_DTYPE if target_ns == L.N_GLOBAL_SCALARS else L.MLAE_DTYPE_S18
+                    chunks_meta = [
+                        (d1, os.path.join(d1, "t1e", "chunk_0000.bin"), L.MLAE_REC_BYTES_S18),
+                        (d1, os.path.join(d1, "t1e", "chunk_0001.bin"), L.MLAE_REC_BYTES),
+                        (d2, os.path.join(d2, "t1e", "chunk_0000.bin"), L.MLAE_REC_BYTES),
+                        (d2, os.path.join(d2, "t1e", "chunk_0001.bin"), L.MLAE_REC_BYTES_S18),
+                    ]
+                    ref_recs_l, ref_rids_l = [], []
+                    for _, p, rb in chunks_meta:
+                        cnt, _ = L._read_header_any(p, L.MLAE_MAGIC, (L.MLAE_REC_BYTES_S18, L.MLAE_REC_BYTES))
+                        arr = np.empty(cnt, out_dt)
+                        L._read_mlae_into(p, arr, rb, target_ns)
+                        pids = ref_bank.add_mlrs_file(p[:-4] + ".rosters")
+                        ref_rids_l.append(ref_bank.map_records(pids, arr["roster_idx"], arr["side"]))
+                        ref_recs_l.append(arr)
+                    ref_recs = np.concatenate(ref_recs_l)
+                    ref_rids = np.concatenate(ref_rids_l)
+                    starts = np.flatnonzero(ref_recs["kind"] == 0)
+                    first = int(starts[0])
+                    if min_v > 0:
+                        vf = ref_recs["visits"][first:].astype(np.float64)
+                        vf[ref_recs["kind"][first:] != 1] = 0.0
+                        ref_keep_g = np.add.reduceat(vf, starts - first) >= min_v
+                    else:
+                        ref_keep_g = np.ones(len(starts), dtype=bool)
+                    lens = np.empty(len(starts), dtype=np.int64)
+                    lens[:-1] = starts[1:] - starts[:-1]
+                    lens[-1] = len(ref_recs) - starts[-1]
+                    keep_idx = first + np.flatnonzero(np.repeat(ref_keep_g, lens))
+                    ref_es = L.ArbESet(ref_recs[keep_idx], ref_rids[keep_idx], ref_bank, "cpu")
+
+                    # Memmap loader
+                    mm_bank = L.RosterBank(d_unit=L.D_UNIT)
+                    mm_es, gd, keep_g = L.ArbESet.from_dirs([d1, d2], mm_bank, "cpu", min_visits=min_v, n_scalars=target_ns)
+                    self.assertIsNotNone(mm_es._mms)
+                    self.assertIsNone(mm_es.c0_cpu)
+                    self.assertEqual(gd, [(d1, 4), (d2, 3)])
+                    np.testing.assert_array_equal(keep_g, ref_keep_g)
+                    self.assertEqual(mm_es.n, ref_es.n)
+                    self.assertEqual(len(mm_bank), len(ref_bank))
+                    np.testing.assert_array_equal(mm_bank.static_numpy(), ref_bank.static_numpy())
+                    np.testing.assert_array_equal(mm_bank.necro_numpy(), ref_bank.necro_numpy())
+                    np.testing.assert_array_equal(mm_bank.crc_numpy(), ref_bank.crc_numpy())
+                    self.assertTrue(torch.equal(mm_es.rids_cpu, ref_es.rids_cpu))
+                    self.assertTrue(torch.equal(mm_es.nkids_cpu, ref_es.nkids_cpu))
+                    self.assertTrue(torch.equal(mm_es.off_cpu, ref_es.off_cpu))
+                    self.assertTrue(torch.equal(mm_es.root_cpu, ref_es.root_cpu))
+                    self.assertTrue(torch.equal(mm_es.child_cpu, ref_es.child_cpu))
+                    self.assertTrue(torch.equal(mm_es.cgroup, ref_es.cgroup))
+                    self.assertTrue(torch.equal(mm_es.visits, ref_es.visits))
+                    self.assertTrue(torch.equal(mm_es.q, ref_es.q))
+
+                    # Holdout mask parity
+                    mm_rbs = mm_es.root_board_state_cpu()
+                    ref_rbs = ref_es.root_board_state_cpu()
+                    for a, b in zip(mm_rbs, ref_rbs):
+                        np.testing.assert_array_equal(a, b)
+                    mm_ho = L.arb_board_state_holdout_mask(*mm_rbs, 3, mm_bank.crc_numpy())
+                    ref_ho = _ref_holdout_crc_4call(*ref_rbs, 3, ref_bank.crc_numpy())
+                    np.testing.assert_array_equal(mm_ho, ref_ho)
+
+                    # Multi-chunk unordered & empty root_rows_dev / child_rows_dev parity
+                    g_perm = torch.from_numpy(rng.permutation(mm_es.n).astype(np.int64))
+                    for g_sel in (g_perm, torch.tensor([0], dtype=torch.int64), torch.empty(0, dtype=torch.int64)):
+                        for a, b in zip(mm_es.root_rows_dev(g_sel), ref_es.root_rows_dev(g_sel)):
+                            self.assertTrue(torch.equal(a, b))
+                    c_perm = mm_es.child_cpu[torch.from_numpy(rng.permutation(len(mm_es.child_cpu)).astype(np.int64))]
+                    for r_sel in (c_perm, mm_es.child_cpu[:2], torch.empty(0, dtype=torch.int64)):
+                        for a, b in zip(mm_es.child_rows_dev(r_sel), ref_es.child_rows_dev(r_sel)):
+                            self.assertTrue(torch.equal(a, b))
+
+    def test_direct_lut_and_root_factored_energy_and_need_ehead_parity(self):
+        saved = (SL.NORM, SL.GPOOL, SL.GPOOL_SE)
+        try:
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = "bn", True, True
+            for n_scalars, per_side_necro in ((22, True), (18, False)):
+                for dtype_name, dt, tol in (("fp64", torch.float64, 1e-12), ("fp32", torch.float32, 1e-6)):
+                    torch.manual_seed(1234 + n_scalars)
+                    t0 = L.RosterT0Net(d_unit=L.D_UNIT).to(dtype=dt)
+                    n1 = L.PosNetArb(
+                        16, 2, d_unit=L.D_UNIT, n_global_scalars=n_scalars, per_side_necro=per_side_necro
+                    ).to(dtype=dt)
+                    t2 = L.T2NetArb(
+                        16, 12, 2, lview=True, energy_arch="conv3x3_pool", kid_move_gather=True,
+                        d_unit=L.D_UNIT, n_global_scalars=n_scalars, per_side_necro=per_side_necro,
+                    ).to(dtype=dt)
+                    # Non-zero init for zero-init heads so all paths contribute non-trivially
+                    with torch.no_grad():
+                        n1.stem[0].weight.normal_(0.0, 0.1)
+                        n1.t0_film.weight.normal_(0.0, 0.1)
+                        t2.ctx_to_inp.weight.normal_(0.0, 0.1)
+                        t2.kid.weight.normal_(0.0, 0.1)
+                        t2.kid.bias.normal_(0.0, 0.1)
+                    # Freeze BN so batch stats don't confound exact algebraic parity
+                    for m in list(n1.modules()) + list(t2.modules()):
+                        if isinstance(m, (torch.nn.BatchNorm1d, torch.nn.BatchNorm2d)):
+                            m.eval()
+                    trunk = L.TrunkArb(n1, update_unused_head_bn=False)
+
+                    G = 4
+                    kids_per_g = [3, 5, 2, 4]
+                    M = sum(kids_per_g)
+                    grp = torch.repeat_interleave(torch.arange(G, dtype=torch.int64), torch.tensor(kids_per_g))
+                    rng = np.random.default_rng(77 + n_scalars)
+                    rs_r = torch.from_numpy(rng.standard_normal((G, L.MAX_ROSTER_SLOTS, L.D_UNIT + 2))).to(dtype=dt)
+                    rtbl_r = rs_r[:, :, : L.D_UNIT]
+                    rnecro_r = torch.from_numpy(rng.standard_normal((G, 2, L.D_UNIT))).to(dtype=dt) if per_side_necro else None
+                    rboard_r = torch.from_numpy(rng.integers(0, 53, size=(G, L.CELLS), dtype=np.int32))
+                    rterr_r = torch.from_numpy(rng.integers(0, 4, size=(G, L.CELLS), dtype=np.int32))
+                    rreinf_r = torch.from_numpy(rng.integers(0, 4, size=(G, L.MAX_ROSTER_SLOTS, 2))).to(dtype=dt)
+                    rscal_r = torch.from_numpy(rng.standard_normal((G, n_scalars))).to(dtype=dt)
+
+                    nfinal_c = torch.from_numpy(rng.integers(0, 27, size=(M, L.CELLS), dtype=np.int32))
+                    nflags_c = torch.from_numpy(rng.integers(0, 64, size=(M, L.CELLS), dtype=np.int32))
+                    nreinf_c = torch.from_numpy(rng.integers(0, 4, size=(M, L.MAX_ROSTER_SLOTS, 2))).to(dtype=dt)
+                    nscal_c = torch.from_numpy(rng.standard_normal((M, n_scalars))).to(dtype=dt)
+
+                    # 1. Direct LUT gather vs EYE53/EYE27 bmm reference
+                    rboard_c = rboard_r.index_select(0, grp)
+                    rterr_c = rterr_r.index_select(0, grp)
+                    rtbl_c = rtbl_r.index_select(0, grp)
+                    rnecro_c = rnecro_r.index_select(0, grp) if rnecro_r is not None else None
+                    p_ref = _ref_arb_expand_t2_planes_bmm(
+                        rboard_c, rterr_c, rtbl_c, nfinal_c, nflags_c,
+                        t2.eye53, t2.eye27, t2.terr_lut, t2.flags_lut, t2.necro_vec, t2.zombie_vec,
+                        L.D_UNIT, rnecro=rnecro_c,
+                    )
+                    p_fast = t2.expand_planes(rboard_c, rterr_c, rtbl_c, nfinal_c, nflags_c, rnecro=rnecro_c)
+                    self.assertEqual((p_ref - p_fast).abs().max().item(), 0.0, f"LUT gather mismatch ({dtype_name})")
+
+                    # 2. _lview_fates_key_from_nflags vs _lview_fates_key(planes) in _pairwise_ver_chunk_loss
+                    q_all = torch.from_numpy(rng.uniform(0.1, 0.9, size=(M,))).to(dtype=torch.float32)
+                    vis_all = torch.from_numpy(rng.integers(1, 50, size=(M,))).float()
+                    sv_all = torch.from_numpy(rng.uniform(0.1, 0.9, size=(M,))).float()
+                    e_probe = torch.from_numpy(rng.standard_normal((M,))).float()
+                    nvers = [2, 3, 2, 2]
+                    nbads = [c - nv for c, nv in zip(kids_per_g, nvers)]
+                    tau2 = 0.032 / (vis_all - 1.0).clamp(min=1.0).pow(0.53)
+                    loss_p = L._pairwise_ver_chunk_loss(
+                        e_probe, q_all, kids_per_g, nvers, nbads, G,
+                        pair_rel=True, tau2_all=tau2, wf_weight=0.3, wf_dq=0.006,
+                        planes=p_ref.float(), energy_l2=1e-4, v0_w=0.2, v0_tau=0.05,
+                        vis_all=vis_all, sv_all=sv_all, grp_dev=grp,
+                    )
+                    loss_f = L._pairwise_ver_chunk_loss(
+                        e_probe, q_all, kids_per_g, nvers, nbads, G,
+                        pair_rel=True, tau2_all=tau2, wf_weight=0.3, wf_dq=0.006,
+                        nflags=nflags_c, energy_l2=1e-4, v0_w=0.2, v0_tau=0.05,
+                        vis_all=vis_all, sv_all=sv_all, grp_dev=grp,
+                    )
+                    self.assertEqual(abs(loss_p.item() - loss_f.item()), 0.0)
+
+                    # 3. Root-factored forward_energy_factored vs expand_planes + forward_energy (outputs + grads)
+                    for detach in (False, True):
+                        for p in list(t0.parameters()) + list(n1.parameters()) + list(t2.parameters()):
+                            p.grad = None
+                        ctx_r_ref, _, = t0(rs_r)
+                        h_ref = trunk.forward_trunk(rboard_r, rterr_r, rscal_r, rreinf_r, rtbl_r, ctx_r_ref, rnecro=rnecro_r)
+                        e_ref = t2.forward_energy(
+                            h_ref, grp, p_ref, nscal_c, nreinf_c, rtbl_c, ctx_r_ref.index_select(0, grp), detach=detach
+                        )
+                        (e_ref * torch.linspace(0.5, 1.5, M, dtype=dt)).mean().backward()
+                        ref_grads = {
+                            k: (None if p.grad is None else p.grad.detach().clone())
+                            for k, p in (
+                                [(f"t0.{k}", p) for k, p in t0.named_parameters()]
+                                + [(f"n1.{k}", p) for k, p in n1.named_parameters()]
+                                + [(f"t2.{k}", p) for k, p in t2.named_parameters()]
+                            )
+                        }
+
+                        for p in list(t0.parameters()) + list(n1.parameters()) + list(t2.parameters()):
+                            p.grad = None
+                        ctx_r_opt, _ = t0(rs_r)
+                        h_opt, base_p_r, _ = trunk.forward_trunk_with_base(
+                            rboard_r, rterr_r, rscal_r, rreinf_r, rtbl_r, ctx_r_opt, rnecro=rnecro_r
+                        )
+                        e_opt = t2.forward_energy_factored(
+                            h_opt, base_p_r, ctx_r_opt, rtbl_r, grp, nfinal_c, nflags_c, nscal_c, nreinf_c,
+                            rnecro_roots=rnecro_r, detach=detach,
+                        )
+                        (e_opt * torch.linspace(0.5, 1.5, M, dtype=dt)).mean().backward()
+                        self.assertLess(
+                            (e_ref - e_opt).abs().max().item(), tol,
+                            f"forward_energy_factored output diff ({dtype_name}, ns={n_scalars}, detach={detach})",
+                        )
+                        for k, p in (
+                            [(f"t0.{k}", p) for k, p in t0.named_parameters()]
+                            + [(f"n1.{k}", p) for k, p in n1.named_parameters()]
+                            + [(f"t2.{k}", p) for k, p in t2.named_parameters()]
+                        ):
+                            rg = ref_grads[k]
+                            if rg is None:
+                                self.assertIsNone(p.grad, f"unexpected grad for {k}")
+                            else:
+                                self.assertIsNotNone(p.grad, f"missing grad for {k}")
+                                self.assertLess(
+                                    (rg - p.grad).abs().max().item(), tol,
+                                    f"grad diff for {k} ({dtype_name}, ns={n_scalars}, detach={detach})",
+                                )
+
+                    # 4. T2NetArb.forward(..., base_p=base_p, need_ehead=False) vs full forward (outputs + grads)
+                    for p in list(t0.parameters()) + list(n1.parameters()) + list(t2.parameters()):
+                        p.grad = None
+                    ctx1, slot1 = t0(rs_r)
+                    h1 = trunk.forward_trunk(rboard_r, rterr_r, rscal_r, rreinf_r, rtbl_r, ctx1, rnecro=rnecro_r)
+                    lg_ref, vl_ref, v_ref, _ = t2(
+                        h1, rboard_r, rterr_r, rtbl_r, ctx1, slot1,
+                        nfinal_c[:G], nflags_c[:G], nreinf_c[:G], nscal_c[:G], rnecro=rnecro_r,
+                    )
+                    (lg_ref.mean() + vl_ref.mean() + v_ref.mean()).backward()
+                    fwd_ref_grads = {
+                        k: (None if p.grad is None else p.grad.detach().clone())
+                        for k, p in (
+                            [(f"t0.{k}", p) for k, p in t0.named_parameters()]
+                            + [(f"n1.{k}", p) for k, p in n1.named_parameters()]
+                            + [(f"t2.{k}", p) for k, p in t2.named_parameters()]
+                        )
+                    }
+
+                    for p in list(t0.parameters()) + list(n1.parameters()) + list(t2.parameters()):
+                        p.grad = None
+                    ctx2, slot2 = t0(rs_r)
+                    h2, bp2, _ = trunk.forward_trunk_with_base(
+                        rboard_r, rterr_r, rscal_r, rreinf_r, rtbl_r, ctx2, rnecro=rnecro_r
+                    )
+                    lg_opt, vl_opt, v_opt, extra_opt = t2(
+                        h2, rboard_r, rterr_r, rtbl_r, ctx2, slot2,
+                        nfinal_c[:G], nflags_c[:G], nreinf_c[:G], nscal_c[:G],
+                        rnecro=rnecro_r, base_p=bp2, need_ehead=False,
+                    )
+                    self.assertEqual(extra_opt.shape, (G, 1))
+                    (lg_opt.mean() + vl_opt.mean() + v_opt.mean()).backward()
+                    self.assertLess((lg_ref - lg_opt).abs().max().item(), tol)
+                    self.assertLess((vl_ref - vl_opt).abs().max().item(), tol)
+                    self.assertLess((v_ref - v_opt).abs().max().item(), tol)
+                    for k, p in t2.ehead.named_parameters():
+                        self.assertIsNone(p.grad, f"ehead param {k} should have None grad when need_ehead=False")
+                    for k, p in (
+                        [(f"t0.{k}", p) for k, p in t0.named_parameters()]
+                        + [(f"n1.{k}", p) for k, p in n1.named_parameters()]
+                        + [(f"t2.{k}", p) for k, p in t2.named_parameters()]
+                    ):
+                        rg = fwd_ref_grads[k]
+                        if k.startswith("t2.ehead."):
+                            self.assertIsNone(p.grad)
+                            if rg is not None:
+                                self.assertEqual(rg.abs().max().item(), 0.0)
+                        elif rg is None:
+                            self.assertIsNone(p.grad)
+                        else:
+                            self.assertIsNotNone(p.grad, f"missing grad for {k}")
+                            self.assertLess((rg - p.grad).abs().max().item(), tol)
+        finally:
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = saved
+
+    def test_packed_holdout_crc_parallel_loaders_and_fused_opt_compat(self):
+        rng = np.random.default_rng(20261210)
+        # 1. Packed 1-call holdout CRC vs 4-call reference (incl. -0.0 normalization and s22 tail invariance)
+        n = 128
+        r_crcs = rng.integers(0, 2**32 - 1, size=(5,), dtype=np.uint32)
+        rids = rng.integers(0, 5, size=(n,), dtype=np.int32)
+        rb = rng.integers(0, 53, size=(n, L.CELLS), dtype=np.uint8)
+        rt = rng.integers(0, 4, size=(n, L.CELLS), dtype=np.uint8)
+        rr = rng.integers(0, 5, size=(n, L.MAX_ROSTER_SLOTS, 2), dtype=np.uint8)
+        rs22 = rng.standard_normal((n, L.N_GLOBAL_SCALARS)).astype(np.float32)
+        rs22[0::3, 0] = np.float32(-0.0)
+        rs22_mut = rs22.copy()
+        rs22_mut[:, L.N_GLOBAL_SCALARS_S18 :] += 123.0
+        m_fast = L.arb_board_state_holdout_mask(rids, rb, rt, rr, rs22, 5, r_crcs)
+        m_ref = _ref_holdout_crc_4call(rids, rb, rt, rr, rs22, 5, r_crcs)
+        m_mut = L.arb_board_state_holdout_mask(rids, rb, rt, rr, rs22_mut, 5, r_crcs)
+        np.testing.assert_array_equal(m_fast, m_ref)
+        np.testing.assert_array_equal(m_fast, m_mut)
+
+        # 2. Parallel load_t1_arb & load_t2_arb parity across mixed s18/v1 + s22/v2 chunks
+        r_v1 = np.zeros(1, dtype=L.MLRS_V1_DTYPE)
+        e0 = L.make_classic_mlrs_entry(slot_perm=(0, 1, 2, 3))
+        r_v1[0]["slots"] = e0["slots"]
+        r_v1[0]["avail"] = e0["avail"]
+        r_v2 = np.zeros(1, dtype=L.MLRS_V2_DTYPE)
+        r_v2[0] = L.make_classic_mlrs_entry(slot_perm=(4, 5, 6, 7), necro_p0="arcane", necro_p1="basic")
+        with tempfile.TemporaryDirectory() as td:
+            d1 = os.path.join(td, "g1")
+            os.makedirs(os.path.join(d1, "t1"))
+            os.makedirs(os.path.join(d1, "t2"))
+            t1_a = np.zeros(5, dtype=L.MSTA_DTYPE_S18)
+            t1_a["rscal"] = rng.standard_normal((5, 18)).astype(np.float32)
+            t1_b = np.zeros(4, dtype=L.MSTA_DTYPE)
+            t1_b["rscal"] = rng.standard_normal((4, 22)).astype(np.float32)
+            t1_b["side"] = 1
+            L.write_msta(os.path.join(d1, "t1", "chunk_0000.bin"), t1_a)
+            L.write_mlrs(os.path.join(d1, "t1", "chunk_0000.rosters"), r_v1)
+            L.write_msta(os.path.join(d1, "t1", "chunk_0001.bin"), t1_b)
+            L.write_mlrs(os.path.join(d1, "t1", "chunk_0001.rosters"), r_v2)
+
+            b1 = L.RosterBank(d_unit=L.D_UNIT)
+            recs1, rids1, nf1 = L.load_t1_arb([d1], b1, n_scalars=22)
+            self.assertEqual((len(recs1), nf1, len(b1)), (9, 2, 4))
+            np.testing.assert_allclose(recs1["rscal"][:5], L.pad_necro_scalars(t1_a["rscal"]), atol=0.0)
+            np.testing.assert_allclose(recs1["rscal"][5:], t1_b["rscal"], atol=0.0)
+            self.assertEqual(int(rids1[0]), 0)
+            self.assertEqual(int(rids1[5]), 3)
+
+            t2_a = np.zeros(3, dtype=L.MLA2_DTYPE_S18)
+            t2_a["kids"] = [2, 1, 2]
+            t2_a["rscal"] = rng.standard_normal((3, 18)).astype(np.float32)
+            k2_a = np.zeros(5, dtype=L.KID_DTYPE)
+            k2_a["n"] = [10, 5, 8, 3, 7]
+            k2_a["q"] = [0.6, 0.4, 0.5, 0.7, 0.3]
+            t2_b = np.zeros(2, dtype=L.MLA2_DTYPE)
+            t2_b["kids"] = [1, 2]
+            t2_b["side"] = 1
+            t2_b["rscal"] = rng.standard_normal((2, 22)).astype(np.float32)
+            k2_b = np.zeros(3, dtype=L.KID_DTYPE)
+            k2_b["n"] = [12, 6, 4]
+            k2_b["q"] = [0.8, 0.2, 0.5]
+            L.write_mla2(os.path.join(d1, "t2", "chunk_0000.bin"), t2_a, k2_a)
+            L.write_mlrs(os.path.join(d1, "t2", "chunk_0000.rosters"), r_v1)
+            L.write_mla2(os.path.join(d1, "t2", "chunk_0001.bin"), t2_b, k2_b)
+            L.write_mlrs(os.path.join(d1, "t2", "chunk_0001.rosters"), r_v2)
+
+            b2 = L.RosterBank(d_unit=L.D_UNIT)
+            recs2, kids2, rids2 = L.load_t2_arb([d1], b2, sub="t2", n_scalars=22)
+            self.assertEqual((len(recs2), len(kids2), len(b2)), (5, 8, 4))
+            np.testing.assert_array_equal(kids2["n"], np.concatenate([k2_a["n"], k2_b["n"]]))
+            self.assertEqual(L.LOAD_T2_ORIGIN, [(d1, 3), (d1, 2)])
+
+            # End-to-end energy_loss_arb chunked (decouple_trunk) vs unchunked grad parity
+            saved_et = dict(L.ENERGY_TARGET)
+            saved_sl = (SL.NORM, SL.GPOOL, SL.GPOOL_SE)
+            try:
+                SL.NORM, SL.GPOOL, SL.GPOOL_SE = "bn", True, True
+                L.ENERGY_TARGET["kind"] = "pairwise_ver"
+                L.ENERGY_TARGET["pair_rel"] = True
+                L.ENERGY_TARGET["within_fate_weight"] = 0.3
+                L.ENERGY_TARGET["within_fate_dq"] = 0.006
+                L.ENERGY_TARGET["v0_distill_weight"] = 0.0
+                L.ENERGY_TARGET["strat_top"] = 0
+                os.makedirs(os.path.join(d1, "t1e"))
+                e_recs = self._make_mlae_chunk(rng, 22, [(6, 20), (5, 25), (7, 15)], 1)
+                L.write_mlae(os.path.join(d1, "t1e", "chunk_0000.bin"), e_recs)
+                L.write_mlrs(os.path.join(d1, "t1e", "chunk_0000.rosters"), r_v2)
+                eb = L.RosterBank(d_unit=L.D_UNIT)
+                es_e, _, _ = L.ArbESet.from_dirs([d1], eb, "cpu", min_visits=0, n_scalars=22)
+                eb.to_device("cpu")
+                torch.manual_seed(321)
+                t0_e = L.RosterT0Net(d_unit=L.D_UNIT)
+                n1_e = L.PosNetArb(16, 1, d_unit=L.D_UNIT, n_global_scalars=22, per_side_necro=True)
+                t2_e = L.T2NetArb(16, 12, 1, lview=True, energy_arch="conv3x3_pool", d_unit=L.D_UNIT, n_global_scalars=22, per_side_necro=True)
+                for m in list(n1_e.modules()) + list(t2_e.modules()):
+                    if isinstance(m, (torch.nn.BatchNorm1d, torch.nn.BatchNorm2d)):
+                        m.eval()
+                tr_e = L.TrunkArb(n1_e, update_unused_head_bn=False)
+                g_sel = torch.arange(es_e.n, dtype=torch.int64)
+                # Unchunked single backward
+                for p in list(t0_e.parameters()) + list(n1_e.parameters()) + list(t2_e.parameters()):
+                    p.grad = None
+                L.ENERGY_TARGET["rng"] = np.random.default_rng(777)
+                ce1, _ = L.energy_loss_arb(t0_e, tr_e, t2_e, es_e, g_sel, grad_trunk=True, max_kids=None, backward_scale=None, detach_body=False)
+                (0.2 * ce1).backward()
+                g1 = [None if p.grad is None else p.grad.detach().clone() for p in list(t0_e.parameters()) + list(n1_e.parameters()) + list(t2_e.parameters())]
+                # Chunked decoupled backward (max_kids=7 splits across 3 chunks)
+                for p in list(t0_e.parameters()) + list(n1_e.parameters()) + list(t2_e.parameters()):
+                    p.grad = None
+                L.ENERGY_TARGET["rng"] = np.random.default_rng(777)
+                ce2, _ = L.energy_loss_arb(t0_e, tr_e, t2_e, es_e, g_sel, grad_trunk=True, max_kids=7, backward_scale=0.2, detach_body=False)
+                self.assertLess(abs(ce1.item() - ce2.item()), 1e-6)
+                for p, ga in zip(list(t0_e.parameters()) + list(n1_e.parameters()) + list(t2_e.parameters()), g1):
+                    if ga is None:
+                        self.assertIsNone(p.grad)
+                    else:
+                        self.assertIsNotNone(p.grad)
+                        self.assertLess((ga - p.grad).abs().max().item(), 1e-6)
+            finally:
+                L.ENERGY_TARGET.clear()
+                L.ENERGY_TARGET.update(saved_et)
+                SL.NORM, SL.GPOOL, SL.GPOOL_SE = saved_sl
+
+        # 3. Branchless t1_loss_from_logit (all-False fast_out + NaN-guarded mixed fast_out)
+        logit = torch.randn(8, requires_grad=True)
+        ys = torch.rand(8)
+        ys_nan = ys.clone()
+        ys_nan[2] = float("nan")
+        out = torch.rand(8)
+        has_out = torch.tensor([True, False, True, True, False, True, True, False])
+        fo_none = torch.zeros(8, dtype=torch.bool)
+        fo_mix = torch.tensor([False, False, True, False, False, False, False, False])
+        vis = torch.tensor([10.0, 20.0, 0.0, 15.0, 5.0, 8.0, 12.0, 30.0])
+        idx = torch.arange(8)
+        l_no_fo = L.t1_loss_from_logit(logit, ys, idx, out, has_out, 0.2, fast_out=None)
+        l_false_fo = L.t1_loss_from_logit(logit, ys, idx, out, has_out, 0.2, fast_out=fo_none)
+        self.assertEqual(abs(l_no_fo.item() - l_false_fo.item()), 0.0)
+        l_mix = L.t1_loss_from_logit(logit, ys_nan, idx, out, has_out, 0.2, fast_out=fo_mix, vis=vis, visit_n0=10.0)
+        self.assertTrue(torch.isfinite(l_mix).item())
+        l_mix.backward()
+        self.assertTrue(torch.isfinite(logit.grad).all().item())
+
+        # 4. _try_load_opt_init preserves target fused flag & step device across fused=False <-> fused=True
+        with tempfile.TemporaryDirectory() as td:
+            p1 = torch.nn.Parameter(torch.randn(4, 4))
+            opt_save = torch.optim.AdamW([{"params": [p1], "lr": 1e-3, "weight_decay": 1e-4}], fused=False)
+            p1.grad = torch.randn_like(p1)
+            opt_save.step()
+            compat = L._opt_compat_dict([["w"]], [[[4, 4]]], 1e-3, 1e-4, False, False, None, False, False, 42)
+            opt_pt = os.path.join(td, "opt.pt")
+            torch.save({"compat": compat, "state_dict": opt_save.state_dict()}, opt_pt)
+
+            p2 = torch.nn.Parameter(p1.detach().clone())
+            opt_fused = torch.optim.AdamW([{"params": [p2], "lr": 1e-3, "weight_decay": 1e-4}], fused=True)
+            ok, msg = L._try_load_opt_init(opt_fused, opt_pt, compat, "cpu")
+            self.assertTrue(ok, msg)
+            self.assertTrue(opt_fused.param_groups[0].get("fused", False))
+            p2.grad = torch.randn_like(p2)
+            opt_fused.step()
+            self.assertTrue(torch.isfinite(p2).all().item())
+
+    def test_export_only_t1_int8_cli(self):
+        """End-to-end CPU check of `minions_lattice_learner.py --export-only --t1-int8`."""
+        saved = (SL.NORM, SL.GPOOL, SL.GPOOL_SE)
+        try:
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = "bn", True, True
+            with tempfile.TemporaryDirectory() as td:
+                ckpt_dir = os.path.join(td, "ckpt")
+                data_dir = os.path.join(td, "gen0")
+                out_dir = os.path.join(td, "out")
+                os.makedirs(ckpt_dir)
+                os.makedirs(os.path.join(data_dir, "t1"))
+
+                torch.manual_seed(99)
+                t0 = L.RosterT0Net(d_unit=L.D_UNIT)
+                n1 = L.PosNetArb(128, 1, d_unit=L.D_UNIT, n_global_scalars=22, per_side_necro=True)
+                t2 = L.T2NetArb(
+                    128, 16, 1, lview=True, energy_arch="conv3x3_pool", kid_move_gather=True,
+                    d_unit=L.D_UNIT, n_global_scalars=22, per_side_necro=True,
+                )
+                torch.save(t0.state_dict(), os.path.join(ckpt_dir, "t0.pt"))
+                torch.save(n1.state_dict(), os.path.join(ckpt_dir, "net.pt"))
+                torch.save(t2.state_dict(), os.path.join(ckpt_dir, "t2.pt"))
+
+                rng = np.random.default_rng(99)
+                r_v2 = np.zeros(1, dtype=L.MLRS_V2_DTYPE)
+                r_v2[0] = L.make_classic_mlrs_entry(slot_perm=(0, 1, 2, 3), necro_p0="arcane", necro_p1="basic")
+                recs = np.zeros(16, dtype=L.MSTA_DTYPE)
+                recs["stage"] = 0
+                recs["rboard"] = rng.integers(0, 53, size=(16, L.CELLS), dtype=np.uint8)
+                recs["rterr"] = rng.integers(0, 4, size=(16, L.CELLS), dtype=np.uint8)
+                recs["rreinf"] = rng.integers(0, 3, size=(16, L.MAX_ROSTER_SLOTS, 2), dtype=np.uint8)
+                recs["rscal"] = rng.standard_normal((16, 22)).astype(np.float32)
+                L.write_msta(os.path.join(data_dir, "t1", "chunk_0000.bin"), recs)
+                L.write_mlrs(os.path.join(data_dir, "t1", "chunk_0000.rosters"), r_v2)
+
+                old_argv = sys.argv
+                try:
+                    sys.argv = [
+                        "minions_lattice_learner.py",
+                        "--arb-roster", "--lview", "--lview-v2",
+                        "--gpool", "--gpool-se", "--kid-move-gather", "--t1-node",
+                        "--t1-arch", "pos:128x1", "--arch", "16x1",
+                        "--energy-arch", "conv3x3_pool",
+                        "--t0", os.path.join(ckpt_dir, "t0.pt"),
+                        "--t1", os.path.join(ckpt_dir, "net.pt"),
+                        "--init", os.path.join(ckpt_dir, "t2.pt"),
+                        "--data", data_dir,
+                        "--export-only", "--t1-int8",
+                        "--seed", "42",
+                        "--out", out_dir,
+                    ]
+                    L.main()
+                finally:
+                    sys.argv = old_argv
+
+                import json
+                import onnx
+
+                with open(os.path.join(out_dir, "lattice.json")) as f:
+                    lat = json.load(f)
+                with open(os.path.join(out_dir, "meta.json")) as f:
+                    meta = json.load(f)
+                self.assertTrue(lat.get("t1_int8"))
+                self.assertTrue(meta.get("t1_int8"))
+                self.assertTrue(meta.get("export_only"))
+                m = onnx.load(os.path.join(out_dir, "tier1.onnx"))
+                ops = [n.op_type for n in m.graph.node]
+                self.assertIn("QuantizeLinear", ops)
+                self.assertIn("DequantizeLinear", ops)
+                self.assertNotIn("GatherElements", ops)
+        finally:
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = saved
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
