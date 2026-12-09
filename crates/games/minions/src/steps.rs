@@ -9361,7 +9361,7 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
         let Some((_, u)) = base.piece_at(c) else {
             continue;
         };
-        let st = base.stats_for(1, u);
+        let st = base.stats_for(0, u);
         if !st.necromancer {
             continue;
         }

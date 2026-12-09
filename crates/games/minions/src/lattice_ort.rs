@@ -713,6 +713,10 @@ impl T0Cache {
                 !arb_folded,
                 "lattice.json specifies arb_folded=true but t0.onnx lacks r_final48"
             );
+            ensure!(
+                !has_rnecro_input,
+                "unfolded t0.onnx must not take rnecro input"
+            );
             (false, c_hs)
         };
         Ok(T0Cache {
@@ -5563,6 +5567,7 @@ fn root_fp_with(
         for h in [&mut lo, &mut hi] {
             s.base.roster.hash64.hash(h);
             s.base.avail.hash(h);
+            s.base.necros.hash(h);
         }
         (u128::from(hi.finish()) << 64) | u128::from(lo.finish())
     };

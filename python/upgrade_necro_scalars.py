@@ -1097,6 +1097,7 @@ def upgrade_dir(src_dir, dst_dir, overwrite=False, verify=False, seed=20261209):
                 json.dump(lj, f)
 
         new_meta = copy.deepcopy(meta)
+        new_meta.pop("t1_int8", None)
         new_meta["arb_roster"] = True
         new_meta["n_global_scalars"] = NEW_N_SCALARS
         new_meta["per_side_necro"] = True
