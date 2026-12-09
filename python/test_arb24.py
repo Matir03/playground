@@ -94,6 +94,7 @@ def _make_random_mlrs_entry(rng, k=6):
             av1 |= 1 << (2 + int(s))
     entry["avail"][0] = av0
     entry["avail"][1] = av1
+    L.set_mlrs_necros(entry, "basic", "basic")
     return entry
 
 
@@ -300,8 +301,8 @@ class TestArb24(unittest.TestCase):
             for step in range(2):
                 opt.zero_grad()
                 lp, lv, ln, _ = L.losses_arb(t0, tr, t2, ds, idx2, grad_trunk=True)
-                rb, rt, rs, rr, rtbl, rt0_ctx = xs1.batch_inputs(t0, idx1)
-                h1, b28, rstat = tr.forward_trunk_with_base(rb, rt, rs, rr, rtbl, rt0_ctx)
+                rb, rt, rs, rr, rtbl, rt0_ctx, rnecro = xs1.batch_inputs(t0, idx1)
+                h1, b28, rstat = tr.forward_trunk_with_base(rb, rt, rs, rr, rtbl, rt0_ctx, rnecro=rnecro)
                 v_node, _ = t2.forward_root_from_base(h1, b28, rstat, rs, rr, rt0_ctx)
                 l1 = L.vloss(v_node, ys1)
                 le, _ = L.energy_loss_arb(t0, tr, t2, es, g_e, grad_trunk=True, detach_body=False)
@@ -370,12 +371,15 @@ class TestArb24(unittest.TestCase):
             self.assertEqual(lat1["c_hs"], 24)
             self.assertEqual(lat1["d_unit_pad"], 16)
             self.assertEqual(lat1["lv_slots"], 67)
-            self.assertEqual(lat1["n_global_scalars"], 18)
+            self.assertEqual(lat1["n_global_scalars"], 22)
+            self.assertTrue(lat1["per_side_necro"])
             self.assertEqual(lat1["d_unit"], 15)
             self.assertEqual(lat1["max_roster_slots"], 24)
             self.assertEqual(lat1["max_kids"], 2048)
             with open(os.path.join(out1, "meta.json")) as f:
                 meta1 = json.load(f)
+            self.assertEqual(meta1["n_global_scalars"], 22)
+            self.assertTrue(meta1["per_side_necro"])
             self.assertEqual(meta1["d_unit"], 15)
             self.assertEqual(meta1["d_unit_pad"], 16)
 
@@ -410,10 +414,15 @@ class TestArb24(unittest.TestCase):
             self.assertTrue(meta2["opt_warm_loaded"], f"opt.pt failed to warm-load:\n{r2.stdout}")
 
     def test_binary_roundtrip_and_int32_multi_chunk_remapping(self):
-        self.assertEqual(L.MLRS_REC_BYTES, 200)
-        self.assertEqual(L.MSTA_REC_BYTES, 340)
-        self.assertEqual(L.MLA2_REC_BYTES, 660)
-        self.assertEqual(L.MLAE_REC_BYTES, 340)
+        self.assertEqual(L.MLRS_V1_REC_BYTES, 200)
+        self.assertEqual(L.MLRS_V2_REC_BYTES, 220)
+        self.assertEqual(L.MLRS_REC_BYTES, 220)
+        self.assertEqual(L.MSTA_REC_BYTES_S18, 340)
+        self.assertEqual(L.MSTA_REC_BYTES, 356)
+        self.assertEqual(L.MLA2_REC_BYTES_S18, 660)
+        self.assertEqual(L.MLA2_REC_BYTES, 692)
+        self.assertEqual(L.MLAE_REC_BYTES_S18, 340)
+        self.assertEqual(L.MLAE_REC_BYTES, 356)
 
         with tempfile.TemporaryDirectory() as td:
             d0 = os.path.join(td, "g0")
@@ -458,6 +467,7 @@ class TestArb24(unittest.TestCase):
             # Verify int32 global roster IDs handle >65,535 (>u16 max) without overflow!
             big_bank = L.RosterBank()
             big_bank._static_list = [np.zeros((L.MAX_ROSTER_SLOTS, L.ROSTER_STATIC_DIM), dtype=np.float32)] * 70000
+            big_bank._necro_list = [np.zeros((2, L.D_UNIT), dtype=np.float32)] * 70000
             big_bank._crc_list = [0] * 70000
             pids = big_bank.add_mlrs_array(r1[:2])
             self.assertEqual(pids.dtype, np.int32)
@@ -1183,12 +1193,16 @@ class TestArb24(unittest.TestCase):
                 torch.manual_seed(900 + ci)
                 SL.NORM, SL.GPOOL, SL.GPOOL_SE = cfg["norm"], cfg["gpool"], cfg["gpool_se"]
                 t0 = L.RosterT0Net(d_unit=13)
-                n1 = L.PosNetArb(32, 2, hex_planes=cfg["hex_planes"], d_unit=13)
+                n1 = L.PosNetArb(
+                    32, 2, hex_planes=cfg["hex_planes"], d_unit=13,
+                    n_global_scalars=L.N_GLOBAL_SCALARS_S18, per_side_necro=False,
+                )
                 tr = L.TrunkArb(n1)
                 t2 = L.T2NetArb(
                     32, 24, 2, lview=True, energy_arch="conv3x3_pool",
                     vhead_res=cfg["vhead_res"], kid_move_gather=cfg["kid_move_gather"],
                     kid_adv=cfg["kid_adv"], d_unit=13,
+                    n_global_scalars=L.N_GLOBAL_SCALARS_S18, per_side_necro=False,
                 )
                 # Populate all zero-init receivers so every single branch is active
                 with torch.no_grad():
@@ -1313,7 +1327,15 @@ class TestArb24(unittest.TestCase):
                     bad_sd["t0_film.bias"] = torch.zeros(1)
                     with self.assertRaises(ValueError):
                         specs = UKW.build_widen_specs(13, 15, 32, cfg["hex_planes"])
-                        UKW._copy_and_widen_sd(bad_sd, L.PosNetArb(32, 2, hex_planes=cfg["hex_planes"], d_unit=15).state_dict(), "net1", specs)
+                        UKW._copy_and_widen_sd(
+                            bad_sd,
+                            L.PosNetArb(
+                                32, 2, hex_planes=cfg["hex_planes"], d_unit=15,
+                                n_global_scalars=L.N_GLOBAL_SCALARS_S18, per_side_necro=False,
+                            ).state_dict(),
+                            "net1",
+                            specs,
+                        )
         finally:
             SL.NORM, SL.GPOOL, SL.GPOOL_SE = orig_norm, orig_gp, orig_se
 

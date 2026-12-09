@@ -233,6 +233,8 @@ def upgrade_models(legacy_net1, legacy_t2, cfg, seed=0):
             hex_planes=cfg["hex_planes"],
             rich_head=cfg["t1_rich_head"],
             pos_tf=cfg["pos_tf"],
+            n_global_scalars=L.N_GLOBAL_SCALARS_S18,
+            per_side_necro=False,
         )
         c_trunk = net1_arb.stem[0].out_channels
         ch, blocks, heads = L.parse_arch(cfg["arch"])
@@ -242,6 +244,8 @@ def upgrade_models(legacy_net1, legacy_t2, cfg, seed=0):
             vhead_res=cfg["vhead_res"],
             kid_move_gather=cfg["kid_move_gather"],
             kid_adv=cfg["kid_adv"],
+            n_global_scalars=L.N_GLOBAL_SCALARS_S18,
+            per_side_necro=False,
         )
     finally:
         SL.NORM, SL.GPOOL, SL.GPOOL_SE = saved
@@ -279,7 +283,7 @@ def upgrade_models(legacy_net1, legacy_t2, cfg, seed=0):
         z_col = torch.zeros_like(w1_old[:, 0:1])
         w_my_krwg = torch.cat([z_col, w1_old[:, 14 + 4 : 14 + 5], w1_old[:, 14 + 5 : 14 + 6], z_col], dim=1)
         w_opp_krwg = torch.cat([z_col, w1_old[:, 14 + 9 : 14 + 10], w1_old[:, 14 + 10 : 14 + 11], z_col], dim=1)
-        rstat1_off = sc_pos_off + L.ARB_POS_SCALARS
+        rstat1_off = sc_pos_off + L.ARB_POS_SCALARS_S18
         w1_new[:, rstat1_off : rstat1_off + d] = _project_conv_block(w_my_krwg, p4)
         w1_new[:, rstat1_off + d : rstat1_off + 2 * d] = _project_conv_block(w_opp_krwg, p4)
         # Constant ones plane
@@ -325,7 +329,7 @@ def upgrade_models(legacy_net1, legacy_t2, cfg, seed=0):
         z2 = torch.zeros_like(w2_old[:, 0:1])
         w2_my_krwg = torch.cat([z2, w2_old[:, sc_old_off + 4 : sc_old_off + 5], w2_old[:, sc_old_off + 5 : sc_old_off + 6], z2], dim=1)
         w2_opp_krwg = torch.cat([z2, w2_old[:, sc_old_off + 9 : sc_old_off + 10], w2_old[:, sc_old_off + 10 : sc_old_off + 11], z2], dim=1)
-        rstat_off = sc_new_off + L.N_GLOBAL_SCALARS
+        rstat_off = sc_new_off + L.N_GLOBAL_SCALARS_S18
         w2_new[:, rstat_off : rstat_off + d] = _project_conv_block(w2_my_krwg, p4)
         w2_new[:, rstat_off + d : rstat_off + 2 * d] = _project_conv_block(w2_opp_krwg, p4)
         sd2_new["inp.0.weight"] = w2_new
@@ -397,8 +401,8 @@ def _synth_classic_cases(rng, batch, slot_perm, with_reinf=False):
     nreinf = np.zeros((batch, L.MAX_ROSTER_SLOTS, 2), dtype=np.float32)
     rscal_leg = np.zeros((batch, SL.N_SCALARS), dtype=np.float32)
     nscal_leg = np.zeros((batch, SL.N_SCALARS), dtype=np.float32)
-    rscal_arb = np.zeros((batch, L.N_GLOBAL_SCALARS), dtype=np.float32)
-    nscal_arb = np.zeros((batch, L.N_GLOBAL_SCALARS), dtype=np.float32)
+    rscal_arb = np.zeros((batch, L.N_GLOBAL_SCALARS_S18), dtype=np.float32)
+    nscal_arb = np.zeros((batch, L.N_GLOBAL_SCALARS_S18), dtype=np.float32)
 
     r_planes_leg = np.zeros((batch, SL.SPARSE_PLANES, CELLS), dtype=np.float32)
     n_planes_leg = np.zeros((batch, SL.SPARSE_PLANES, CELLS), dtype=np.float32)
@@ -868,7 +872,8 @@ def upgrade_dir(src_dir, dst_dir, seed=0, verify=False, tol=1e-5):
             "t0_ctx_dim": L.T0_CTX_DIM,
             "t0_slot_dim": L.T0_SLOT_DIM,
             "lv_slots": L.LV_SLOTS_ARB,
-            "n_global_scalars": L.N_GLOBAL_SCALARS,
+            "n_global_scalars": L.N_GLOBAL_SCALARS_S18,
+            "per_side_necro": False,
             "d_unit": int(L.D_UNIT),
             "d_unit_pad": int(L.D_UNIT_PAD),
             "max_roster_slots": L.MAX_ROSTER_SLOTS,

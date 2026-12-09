@@ -99,12 +99,18 @@ def load_arb24_models(src_dir, dev="cpu"):
     meta_d = lat.get("d_unit", meta.get("d_unit"))
     if meta_d is not None:
         assert int(meta_d) == d_unit, f"d_unit mismatch: meta/lattice={meta_d} vs t0.in_proj.weight={d_unit}"
+    n_global_scalars, per_side_necro = L.infer_arb_scalar_cfg(
+        t2_sd=t2_sd, n1_sd=n1_sd, d_unit=d_unit, hex_planes=hex_planes, meta=meta, lat=lat
+    )
 
     t0_net = L.RosterT0Net(d_unit=d_unit).to(dev)
     t0_net.load_state_dict(t0_sd, strict=True)
     t0_net.eval()
 
-    net1 = L.build_t1_arb(t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf, d_unit=d_unit).to(dev)
+    net1 = L.build_t1_arb(
+        t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf,
+        d_unit=d_unit, n_global_scalars=n_global_scalars, per_side_necro=per_side_necro,
+    ).to(dev)
     net1.load_state_dict(n1_sd, strict=True)
     net1.eval()
     trunk = L.TrunkArb(net1, update_unused_head_bn=not t1_trunk).to(dev).eval()
@@ -122,12 +128,16 @@ def load_arb24_models(src_dir, dev="cpu"):
         kid_move_gather=kid_move_gather,
         kid_adv=kid_adv,
         d_unit=d_unit,
+        n_global_scalars=n_global_scalars,
+        per_side_necro=per_side_necro,
     ).to(dev)
     t2.load_state_dict(t2_sd, strict=True)
     t2.eval()
 
     cfg = {
         "d_unit": d_unit,
+        "n_global_scalars": n_global_scalars,
+        "per_side_necro": per_side_necro,
         "t1_node": t1_node,
         "t1_trunk": t1_trunk,
         "value_prior_tau": float(lat.get("value_prior_tau", meta.get("value_prior_tau", 0.0))),
@@ -136,12 +146,13 @@ def load_arb24_models(src_dir, dev="cpu"):
     return t0_net, trunk, t2, meta, lat, cfg
 
 
-def _build_parity_batch(rng, batch=8, d_unit=None):
+def _build_parity_batch(rng, batch=8, d_unit=None, n_scalars=None):
     """Build a realistic arb24 batch covering ALL kid slot families:
     Fates (0..2), Moves (3..39, both in-bounds and out-of-bounds from corner/edge cells),
     Spawn-skip/Zombie (40..41), Spawns (42..65), Exile (66), plus padded dummy kids."""
     B = int(batch)
     d = L.D_UNIT if d_unit is None else int(d_unit)
+    ns = L.N_GLOBAL_SCALARS if n_scalars is None else int(n_scalars)
     rs = np.zeros((B, L.MAX_ROSTER_SLOTS, d + 2), dtype=np.float32)
     for b in range(B):
         n_occ = int(rng.integers(6, 14))
@@ -173,9 +184,17 @@ def _build_parity_batch(rng, batch=8, d_unit=None):
             rreinf[b, slots, side] = rng.integers(1, 3, size=3).astype(np.float32)
             slots2 = rng.choice(L.MAX_ROSTER_SLOTS, size=3, replace=False)
             nreinf[b, slots2, side] = rng.integers(1, 3, size=3).astype(np.float32)
-    rscal = rng.uniform(0.0, 0.8, size=(B, L.N_GLOBAL_SCALARS)).astype(np.float32)
+    rscal = rng.uniform(0.0, 0.8, size=(B, ns)).astype(np.float32)
     rscal[:, 9:12] = 0.0
-    nscal = rng.uniform(0.0, 0.8, size=(B, L.N_GLOBAL_SCALARS)).astype(np.float32)
+    nscal = rng.uniform(0.0, 0.8, size=(B, ns)).astype(np.float32)
+
+    necro_names = list(L.NECRO_SPECS.keys())
+    rnecro = np.empty((B, 2, d), dtype=np.float32)
+    for b in range(B):
+        n0 = necro_names[b % len(necro_names)]
+        n1 = necro_names[(b + 3) % len(necro_names)]
+        defs = np.array([L.NECRO_SPECS[n0][0], L.NECRO_SPECS[n1][0]], dtype=L.UNIT_DEF_DTYPE)
+        rnecro[b] = L.unit_defs_to_stat_vecs(defs, d_unit=d)
 
     # Exhaustively cover every slot 0..66 across corner (0), edge (9), interior (44), far corner (99)
     kid_list = []
@@ -191,6 +210,7 @@ def _build_parity_batch(rng, batch=8, d_unit=None):
     return {
         "roster_static": rs,
         "rtbl": rtbl,
+        "rnecro": rnecro,
         "rboard": rboard,
         "rterr": rterr,
         "rreinf": rreinf,
@@ -229,13 +249,16 @@ def verify_folded_parity(
             assert forbidden not in ops, f"{fn} contains forbidden TRT-10 op {forbidden}"
 
     rng = np.random.default_rng(seed)
-    case = _build_parity_batch(rng, batch=batch, d_unit=int(t0_net.d_unit))
+    n_scalars = int(t2.n_scalars)
+    per_side_necro = bool(t2.per_side_necro)
+    case = _build_parity_batch(rng, batch=batch, d_unit=int(t0_net.d_unit), n_scalars=n_scalars)
     B = batch
     K_real = len(case["kid"])
     K_pad = 16
 
     rs_t = torch.from_numpy(case["roster_static"])
     rtbl_t = torch.from_numpy(case["rtbl"])
+    rnecro_t = torch.from_numpy(case["rnecro"]) if per_side_necro else None
     rboard_t = torch.from_numpy(case["rboard"])
     rterr_t = torch.from_numpy(case["rterr"])
     rreinf_t = torch.from_numpy(case["rreinf"])
@@ -272,20 +295,28 @@ def verify_folded_parity(
         t0_ctx_ref, t0_slot_ref = t0_net(rs_t)
         # Reference in pure FP32 (without fp16 truncation of h)
         if t1_trunk:
-            h_ref_f32, v1_raw = trunk(rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0_ctx_ref)
+            h_ref_f32, v1_raw = trunk(rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0_ctx_ref, rnecro=rnecro_t)
             v1_ref = torch.sigmoid(v1_raw)
         else:
-            h_ref_f32, b28, rstat = trunk.forward_trunk_with_base(rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0_ctx_ref)
+            h_ref_f32, b28, rstat = trunk.forward_trunk_with_base(
+                rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0_ctx_ref, rnecro=rnecro_t
+            )
             v_n, v_p = t2.forward_root_from_base(h_ref_f32, b28, rstat, rscal_t, rreinf_t, t0_ctx_ref)
             v1_ref = torch.sigmoid(v_n if t1_node else v_p)
         lg_ref, vl_ref, v2_ref, en_ref = orig_t2(
             h_ref_f32, hidx_t, rboard_t, rterr_t, rtbl_t, t0_ctx_ref, t0_slot_ref,
-            nfinal_t, nflags_t, nreinf_t, nscal_t, kid_t,
+            nfinal_t, nflags_t, nreinf_t, nscal_t, kid_t, rnecro_t,
         )
 
         # Folded in pure FP32
-        t0c_f, t0s_f, rf48_f, rr48_f, rtbl16_f, rsfc_f, rstb_f = fold_t0_f32(rs_t)
-        v1_f, yh_f = fold_t1_f32(rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0c_f)
+        t0c_f, t0s_f, rf48_f, rr48_f, rtbl16_f, rsfc_f, rstb_f = (
+            fold_t0_f32(rs_t, rnecro_t) if per_side_necro else fold_t0_f32(rs_t)
+        )
+        v1_f, yh_f = (
+            fold_t1_f32(rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0c_f, rnecro_t)
+            if per_side_necro
+            else fold_t1_f32(rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0c_f)
+        )
         lg_f, vl_f, v2_f, en_f = fold_t2(
             yh_f, rf48_f, rr48_f, rtbl16_f, rsfc_f, rstb_f,
             hidx_t, nfinal_t, nflags_t, nreinf_t, nscal_t,
@@ -327,20 +358,21 @@ def verify_folded_parity(
     sess_t2_f = ort.InferenceSession(os.path.join(folded_dir, "tier2.onnx"), so, providers=providers)
 
     hidx_np = np.arange(B, dtype=np.int32)
-    t0c_o, t0s_o, rf48_o, rr48_o, rtbl16_o, rsfc_o, rstb_o = sess_t0_f.run(
-        None, {"roster_static": case["roster_static"]}
-    )
-    v1_o, yh_o = sess_t1_f.run(
-        None,
-        {
-            "rboard": case["rboard"],
-            "rterr": case["rterr"],
-            "rscal": case["rscal"],
-            "rreinf": case["rreinf"],
-            "rtbl": case["rtbl"],
-            "rt0_ctx": t0c_o,
-        },
-    )
+    t0_feed = {"roster_static": case["roster_static"]}
+    if per_side_necro:
+        t0_feed["rnecro"] = case["rnecro"]
+    t0c_o, t0s_o, rf48_o, rr48_o, rtbl16_o, rsfc_o, rstb_o = sess_t0_f.run(None, t0_feed)
+    t1_feed_o = {
+        "rboard": case["rboard"],
+        "rterr": case["rterr"],
+        "rscal": case["rscal"],
+        "rreinf": case["rreinf"],
+        "rtbl": case["rtbl"],
+        "rt0_ctx": t0c_o,
+    }
+    if per_side_necro:
+        t1_feed_o["rnecro"] = case["rnecro"]
+    v1_o, yh_o = sess_t1_f.run(None, t1_feed_o)
     lg_o, vl_o, v2_o, en_o = sess_t2_f.run(
         None,
         {
@@ -373,34 +405,34 @@ def verify_folded_parity(
         sess_t1_u = ort.InferenceSession(os.path.join(td_orig, "tier1.onnx"), so, providers=providers)
         sess_t2_u = ort.InferenceSession(os.path.join(td_orig, "tier2.onnx"), so, providers=providers)
         t0c_u, t0s_u = sess_t0_u.run(None, {"roster_static": case["roster_static"]})
-        v1_u, h_u = sess_t1_u.run(
-            None,
-            {
-                "rboard": case["rboard"],
-                "rterr": case["rterr"],
-                "rscal": case["rscal"],
-                "rreinf": case["rreinf"],
-                "rtbl": case["rtbl"],
-                "rt0_ctx": t0c_u,
-            },
-        )
-        lg_u, vl_u, v2_u, en_u = sess_t2_u.run(
-            None,
-            {
-                "hs": h_u,
-                "hidx": hidx_np,
-                "uboard": case["rboard"],
-                "uterr": case["rterr"],
-                "utbl": case["rtbl"],
-                "ut0_ctx": t0c_u,
-                "ut0_slot": t0s_u,
-                "nfinal": case["nfinal"],
-                "nflags": case["nflags"],
-                "nreinf": case["nreinf"],
-                "nscal": case["nscal"],
-                "kid": case["kid"],
-            },
-        )
+        t1_feed_u = {
+            "rboard": case["rboard"],
+            "rterr": case["rterr"],
+            "rscal": case["rscal"],
+            "rreinf": case["rreinf"],
+            "rtbl": case["rtbl"],
+            "rt0_ctx": t0c_u,
+        }
+        if per_side_necro:
+            t1_feed_u["rnecro"] = case["rnecro"]
+        v1_u, h_u = sess_t1_u.run(None, t1_feed_u)
+        t2_feed_u = {
+            "hs": h_u,
+            "hidx": hidx_np,
+            "uboard": case["rboard"],
+            "uterr": case["rterr"],
+            "utbl": case["rtbl"],
+            "ut0_ctx": t0c_u,
+            "ut0_slot": t0s_u,
+            "nfinal": case["nfinal"],
+            "nflags": case["nflags"],
+            "nreinf": case["nreinf"],
+            "nscal": case["nscal"],
+            "kid": case["kid"],
+        }
+        if per_side_necro:
+            t2_feed_u["unecro"] = case["rnecro"]
+        lg_u, vl_u, v2_u, en_u = sess_t2_u.run(None, t2_feed_u)
 
     ort_vs_orig = {
         "t0_ctx": float(np.max(np.abs(t0c_o - t0c_u))),
@@ -509,15 +541,19 @@ def verify_t1_int8_export(
         trunk, t2, use_t2_value=not t1_trunk, pos_value=not t1_node, folded=f_w, fp16_out=False
     ).eval()
 
+    per_side_necro = bool(t2.per_side_necro)
+    n_scalars = int(t2.n_scalars)
+    t1_in_keys = ("rboard", "rterr", "rscal", "rreinf", "rtbl", "rt0_ctx") + (("rnecro",) if per_side_necro else ())
     n_ev = int(len(eval_inputs["rboard"]))
     v1_ref_l, h_ref_l, v1_q_l, h_q_l = [], [], [], []
     for s in range(0, n_ev, 64):
         e = min(s + 64, n_ev)
-        feed = {k: eval_inputs[k][s:e] for k in ("rboard", "rterr", "rscal", "rreinf", "rtbl", "rt0_ctx")}
+        feed = {k: eval_inputs[k][s:e] for k in t1_in_keys}
         v1_q, h_q = sess_t1.run(None, feed)
         v1_q_l.append(v1_q.astype(np.float32))
         h_q_l.append(h_q.astype(np.float32))
         with torch.no_grad():
+            rn_arg = torch.from_numpy(feed["rnecro"]) if per_side_necro else None
             v1_r, h_r = t1_ref_mod(
                 torch.from_numpy(feed["rboard"]),
                 torch.from_numpy(feed["rterr"]),
@@ -525,6 +561,7 @@ def verify_t1_int8_export(
                 torch.from_numpy(feed["rreinf"]),
                 torch.from_numpy(feed["rtbl"]),
                 torch.from_numpy(feed["rt0_ctx"]),
+                rn_arg,
             )
             v1_ref_l.append(v1_r.numpy().astype(np.float32))
             h_ref_l.append(h_r.numpy().astype(np.float32))
@@ -554,12 +591,13 @@ def verify_t1_int8_export(
 
     # Also verify untouched t0.onnx + tier2.onnx load & run cleanly with exact FP32 parity
     rng = np.random.default_rng(seed)
-    case = _build_parity_batch(rng, batch=4, d_unit=int(t0_net.d_unit))
+    case = _build_parity_batch(rng, batch=4, d_unit=int(t0_net.d_unit), n_scalars=n_scalars)
     B = 4
     k_slot, k_src, k_dst, k_mv_scale, k_sp_idx, k_sp_mask = L.pack_arb_sparse_kids(case["kid"])
-    t0c_o, t0s_o, rf48_o, rr48_o, rtbl16_o, rsfc_o, rstb_o = sess_t0.run(
-        None, {"roster_static": case["roster_static"]}
-    )
+    t0_feed = {"roster_static": case["roster_static"]}
+    if per_side_necro:
+        t0_feed["rnecro"] = case["rnecro"]
+    t0c_o, t0s_o, rf48_o, rr48_o, rtbl16_o, rsfc_o, rstb_o = sess_t0.run(None, t0_feed)
     with torch.no_grad():
         t0c_r, t0s_r = t0_net(torch.from_numpy(case["roster_static"]))
         t0_ctx_err = float(np.max(np.abs(t0c_o - t0c_r.numpy())))
@@ -572,6 +610,7 @@ def verify_t1_int8_export(
             torch.from_numpy(case["rreinf"]),
             torch.from_numpy(case["rtbl"]),
             t0c_r,
+            torch.from_numpy(case["rnecro"]) if per_side_necro else None,
         )
     lg_o, vl_o, v2_o, en_o = sess_t2.run(
         None,
@@ -622,7 +661,8 @@ def reexport_dir(
     eval_is_disjoint = True
     if t1_int8:
         cal_inputs, eval_inputs, eval_is_disjoint = L.load_t1_cal_inputs(
-            t0_net, cal_data, n_samples=cal_samples, n_eval=256, seed=seed, dev="cpu"
+            t0_net, cal_data, n_samples=cal_samples, n_eval=256, seed=seed, dev="cpu",
+            n_scalars=cfg["n_global_scalars"],
         )
 
     # Export to a temporary staging directory first, then atomically replace only the 4 export files

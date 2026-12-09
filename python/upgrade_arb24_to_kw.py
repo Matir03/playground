@@ -110,7 +110,7 @@ def build_widen_specs(old_d, new_d, c_trunk, hex_planes):
     #    Layout (PosNetArb.inputs_with_base):
     #      my_board(d), opp_board(d), terr(2), sc_pos(ARB_POS_SCALARS=15),
     #      my_reinf_stat(d), opp_reinf_stat(d), ones(1), hex(H), ctx(T0_CTX_DIM + ARB_REINF_ORD_DIM = 48)
-    terr_sc = 2 + L.ARB_POS_SCALARS
+    terr_sc = 2 + L.ARB_POS_SCALARS_S18
     tail_t1 = 1 + h_p + L.T0_CTX_DIM + L.ARB_REINF_ORD_DIM
     t1_ranges = [
         (0, 0, old_d),                                                    # my_board
@@ -127,7 +127,7 @@ def build_widen_specs(old_d, new_d, c_trunk, hex_planes):
     #      h(c), my_board(d), opp_board(d), terr(2)+fl0(4)=6, final_stats(d),
     #      fl1(2)+nscal(N_GLOBAL_SCALARS=18)=20, my_reinf_stat(d), opp_reinf_stat(d)
     terr_fl0 = 2 + 4
-    fl1_scal = 2 + L.N_GLOBAL_SCALARS
+    fl1_scal = 2 + L.N_GLOBAL_SCALARS_S18
     t2_inp_ranges = [
         (0, 0, c),                                                                              # h
         (c, c, old_d),                                                                          # my_board
@@ -293,7 +293,8 @@ def _load_src_arb24(src_dir):
         t0_old.eval()
 
         net1_old = L.build_t1_arb(
-            t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf, d_unit=OLD_D_UNIT
+            t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf, d_unit=OLD_D_UNIT,
+            n_global_scalars=L.N_GLOBAL_SCALARS_S18, per_side_necro=False,
         )
         net1_old.load_state_dict(n1_sd, strict=True)
         net1_old.eval()
@@ -312,6 +313,8 @@ def _load_src_arb24(src_dir):
             kid_move_gather=kid_move_gather,
             kid_adv=kid_adv,
             d_unit=OLD_D_UNIT,
+            n_global_scalars=L.N_GLOBAL_SCALARS_S18,
+            per_side_necro=False,
         )
         t2_old.load_state_dict(t2_sd, strict=True)
         t2_old.eval()
@@ -370,6 +373,8 @@ def upgrade_models(t0_old, net1_old, t2_old, cfg):
             rich_head=cfg["t1_rich_head"],
             pos_tf=cfg["pos_tf"],
             d_unit=NEW_D_UNIT,
+            n_global_scalars=L.N_GLOBAL_SCALARS_S18,
+            per_side_necro=False,
         )
         ch, blocks, heads = L.parse_arch(cfg["arch"])
         t2_new = L.T2NetArb(
@@ -383,6 +388,8 @@ def upgrade_models(t0_old, net1_old, t2_old, cfg):
             kid_move_gather=cfg["kid_move_gather"],
             kid_adv=cfg["kid_adv"],
             d_unit=NEW_D_UNIT,
+            n_global_scalars=L.N_GLOBAL_SCALARS_S18,
+            per_side_necro=False,
         )
     finally:
         SL.NORM, SL.GPOOL, SL.GPOOL_SE = saved
@@ -583,9 +590,9 @@ def _build_legacy_parity_batch(rng, batch=8):
             s2 = rng.choice(occ_slots, size=3, replace=False)
             nreinf[b, s2, side] = rng.integers(1, 3, size=3).astype(np.float32)
 
-    rscal = rng.uniform(0.0, 0.8, size=(B, L.N_GLOBAL_SCALARS)).astype(np.float32)
+    rscal = rng.uniform(0.0, 0.8, size=(B, L.N_GLOBAL_SCALARS_S18)).astype(np.float32)
     rscal[:, 9:12] = 0.0
-    nscal = rng.uniform(0.0, 0.8, size=(B, L.N_GLOBAL_SCALARS)).astype(np.float32)
+    nscal = rng.uniform(0.0, 0.8, size=(B, L.N_GLOBAL_SCALARS_S18)).astype(np.float32)
 
     kid_list = []
     probe_cells = (0, SL.N - 1, SL.CELLS // 2, SL.CELLS - 1)
@@ -642,7 +649,7 @@ def _export_folded_fp32_onnx(t0_net, trunk, t2, out_dir, cfg):
     t1_in = (
         torch.zeros(b, SL.CELLS, dtype=torch.int32),
         torch.zeros(b, SL.CELLS, dtype=torch.int32),
-        torch.zeros(b, L.N_GLOBAL_SCALARS, dtype=torch.float32),
+        torch.zeros(b, L.N_GLOBAL_SCALARS_S18, dtype=torch.float32),
         torch.zeros(b, L.MAX_ROSTER_SLOTS, 2, dtype=torch.float32),
         torch.zeros(b, L.MAX_ROSTER_SLOTS, d_unit, dtype=torch.float32),
         torch.zeros(b, L.T0_CTX_DIM, dtype=torch.float32),
@@ -676,7 +683,7 @@ def _export_folded_fp32_onnx(t0_net, trunk, t2, out_dir, cfg):
             torch.zeros(b, SL.CELLS, dtype=torch.int32),
             torch.zeros(b, SL.CELLS, dtype=torch.int32),
             torch.zeros(b, L.MAX_ROSTER_SLOTS, 2, dtype=torch.float32),
-            torch.zeros(b, L.N_GLOBAL_SCALARS, dtype=torch.float32),
+            torch.zeros(b, L.N_GLOBAL_SCALARS_S18, dtype=torch.float32),
             torch.zeros(k_tot, dtype=torch.int32),
             torch.zeros(k_tot, dtype=torch.int32),
             torch.zeros(k_tot, dtype=torch.int32),
@@ -1093,7 +1100,8 @@ def upgrade_dir(src_dir, dst_dir, overwrite=False, verify=False, seed=20261208, 
             "t0_ctx_dim": L.T0_CTX_DIM,
             "t0_slot_dim": L.T0_SLOT_DIM,
             "lv_slots": L.LV_SLOTS_ARB,
-            "n_global_scalars": L.N_GLOBAL_SCALARS,
+            "n_global_scalars": L.N_GLOBAL_SCALARS_S18,
+            "per_side_necro": False,
             "d_unit": int(NEW_D_UNIT),
             "d_unit_pad": int(L.D_UNIT_PAD),
             "max_roster_slots": L.MAX_ROSTER_SLOTS,
