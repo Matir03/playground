@@ -45,7 +45,10 @@ use crate::lattice_ui::{board_hex, turn_label_node};
 use crate::lview::NET_SLOTS;
 use crate::map::{generate_random_map, StandardMap, DEFAULT_GRAVEYARD_BB, STANDARD_MAPS};
 use crate::selfplay::random_opening_on_map;
-use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16};
+use crate::steps::{
+    exact_sat_fallback_count, finish_moves_fail_count, Stage, StepState, View, MAX_ACTIVE,
+    N_SCALARS, N_SCALARS_S16,
+};
 use crate::tier1::{T1Params, Tier1};
 use crate::turn::{realize, TurnSpec};
 use crate::units::{
@@ -2275,7 +2278,18 @@ pub fn lattice_turn_logged(
             "played": turn_label_node(&root.state, &t.nodes[b as usize]),
         })
     });
-    Ok((merged_pick.unwrap_or_else(|| t.nodes[b as usize].state.real_base()), log))
+    let next = merged_pick.unwrap_or_else(|| t.nodes[b as usize].state.real_base());
+    ensure!(
+        Minions::outcome(&next).is_terminal()
+            || next.turn != real.turn
+            || next.side != real.side
+            || next.scores != real.scores,
+        "lattice_turn_logged returned no-progress non-terminal state (turn={}, side={}, scores={:?})",
+        next.turn,
+        next.side,
+        next.scores,
+    );
+    Ok((next, log))
 }
 
 impl Player {
@@ -3151,6 +3165,8 @@ pub fn play_match_with_rosters_screened(
         std_map_frac.is_finite() && (0.0..=1.0).contains(&std_map_frac),
         "steps-match: --std-map-frac must be in [0, 1], got {std_map_frac}"
     );
+    let finish_fail0 = finish_moves_fail_count();
+    let sat_fallback0 = exact_sat_fallback_count();
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let jitter: i16 = env::var("MATCH_MONEY_JITTER").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let jitters: Vec<i16> = (0..pairs).map(|_| if jitter > 0 { rng.gen_range(-jitter..=jitter) } else { 0 }).collect();
@@ -3517,6 +3533,11 @@ pub fn play_match_with_rosters_screened(
             bl[bl.len() - 1]
         );
     }
+    let finish_moves_fail = finish_moves_fail_count().saturating_sub(finish_fail0);
+    let sat_fallback = exact_sat_fallback_count().saturating_sub(sat_fallback0);
+    eprintln!(
+        "  realizer alarms: finish_moves_fail={finish_moves_fail} sat_fallback={sat_fallback}"
+    );
     Ok((score / (2 * pairs) as f64, wdl))
 }
 

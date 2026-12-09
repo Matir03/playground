@@ -78,7 +78,10 @@ use crate::lview::{
 use crate::map::{
     generate_random_map, pick_standard_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS, STANDARD_MAPS,
 };
-use crate::steps::{Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16};
+use crate::steps::{
+    exact_sat_fallback_count, finish_moves_fail_count, Stage, StepState, View, MAX_ACTIVE,
+    N_SCALARS, N_SCALARS_S16,
+};
 use crate::stepsp::{
     encode_record, even_bid_target, outcome_code, with_money_bid, EVEN_BID_MAX, OUTCOME_AT,
     REC_BYTES, REC_BYTES_S16, VERSION,
@@ -8276,6 +8279,8 @@ impl Drop for WorkerAbortGuard<'_> {
 }
 
 pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
+    let finish_fail0 = finish_moves_fail_count();
+    let sat_fallback0 = exact_sat_fallback_count();
     ensure!(
         cfg.points_to_win >= 1,
         "lattice-gen: --points-to-win must be >= 1, got {}",
@@ -9279,6 +9284,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             path.display()
         );
     }
+    let finish_moves_fail = finish_moves_fail_count().saturating_sub(finish_fail0);
+    let sat_fallback = exact_sat_fallback_count().saturating_sub(sat_fallback0);
+    eprintln!(
+        "  realizer alarms: finish_moves_fail={finish_moves_fail} sat_fallback={sat_fallback}"
+    );
     Ok(())
 }
 

@@ -1250,6 +1250,9 @@ impl StepState {
             m.ed = 0;
             m.edits.clear();
         }
+        if self.invalid {
+            return (OptList::new(), Vec::new());
+        }
         // A lazily offered option's witness is found here, when the node is
         // first expanded; none means the node is a dead end.
         let resolved;
@@ -1657,6 +1660,9 @@ impl StepState {
     /// Run the exact search a lazily offered option deferred to this node.
     /// False: the decisions so far cannot be completed (a dead end).
     pub(crate) fn resolve_pending(&mut self) -> bool {
+        if self.invalid {
+            return false;
+        }
         if !is_pending(&self.witness) || defer_level() > 0 {
             return true;
         }
