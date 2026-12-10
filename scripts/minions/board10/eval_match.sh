@@ -75,7 +75,7 @@ EVAL_NECROS_EFF=""
 NECRO_ARGS=()
 if is_necro_net "$D/nets/gen$g" && is_necro_net "$D/nets/gen$c"; then
   if [ "${EVAL_NECROS:-}" != "none" ] && [ "${EVAL_NECROS:-}" != "0" ]; then
-    EVAL_NECROS_EFF="${EVAL_NECROS:-basic:2,arcane:1,sym_specialist:2,asym:3}"
+    EVAL_NECROS_EFF="${EVAL_NECROS:-sym_any:1,asym_any:6}"
     NECRO_ARGS=(--eval-necros "$EVAL_NECROS_EFF")
   fi
 elif is_necro_net "$D/nets/gen$g" || is_necro_net "$D/nets/gen$c"; then

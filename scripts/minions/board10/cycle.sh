@@ -75,7 +75,7 @@ is_necro_net() {  # returns 0 iff net dir $1 supports per-side Necromancers ("pe
 }
 export ARB_ROSTER=${ARB_ROSTER:-0}
 ROSTER_MIX=${ROSTER_MIX:-techline_var:0.45,random:0.40,classic:0.10,asym4:0.05}
-NECRO_MIX_DEFAULT="basic:0.25,arcane:0.15,sym_specialist:0.20,asym:0.40"
+NECRO_MIX_DEFAULT="sym_any:1,asym_any:6"
 NECRO_MIX="${NECRO_MIX:-}"
 champ() { cat "$D/champion" 2>/dev/null || echo 110; }
 base() {

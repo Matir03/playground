@@ -63,8 +63,8 @@ fi
 # Arbitrary 24-slot variable rosters (enabled by default from gen545 warm-start).
 export ARB_ROSTER=${ARB_ROSTER:-1}
 export ROSTER_MIX="${ROSTER_MIX:-techline_var:0.45,random:0.40,classic:0.10,asym4:0.05}"
-# Necromancer Variants (Track 2): empty NECRO_MIX auto-selects Track 2 balanced mix on s22 nets
-# ("per_side_necro": true) and stays Basic-only on legacy s18 nets; set NECRO_MIX explicitly to override.
+# Necromancer Variants (Track 2): empty NECRO_MIX auto-selects independent uniform per-side random necros
+# (sym_any:1,asym_any:6 = P0~U(7), P1~U(7)) on s22 nets ("per_side_necro": true) and stays Basic-only on legacy s18 nets.
 export NECRO_MIX="${NECRO_MIX:-}"
 if [ -n "${EVAL_NECROS:-}" ]; then export EVAL_NECROS; fi
 ARB_GEN_FLAG=""
