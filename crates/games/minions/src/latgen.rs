@@ -16324,7 +16324,7 @@ mod tests {
         assert_eq!(c.rooted_timed_out.load(Relaxed), 1);
         assert_eq!(c.t2_records.load(Relaxed), 0, "0-sink timed-out straggler must not write T2 record");
 
-        // When >= 1 descent already completed before timeout, recover & emit `r.record`.
+        // When >= 16 descents already completed before timeout, recover & emit `r.record`.
         let mut lat2 = Lattice::new(StepState::begin(&MinionsState::with_bid(3), 0x71E0_0002)).unwrap();
         let mut r2 = Rooted::new(0);
         let mut rp_big = cfg.rooted.clone();
@@ -16332,7 +16332,7 @@ mod tests {
         rp_big.budget = 100_000;
         rp_big.inflight = 1;
         let mut needs = Vec::new();
-        while r2.sinks().is_empty() {
+        while r2.sinks().len() < 16 {
             needs.clear();
             if lat2.advance_rooted(&mut r2, &rp_big, &mut needs).unwrap() {
                 break;
@@ -16358,7 +16358,7 @@ mod tests {
                 }
             }
         }
-        assert!(!r2.sinks().is_empty(), "expected >= 1 completed descent before timeout");
+        assert!(r2.sinks().len() >= 16, "expected >= 16 completed descents before timeout");
         let mut task2 = Task::Rooted {
             lat: lat2,
             r: r2,
@@ -16375,7 +16375,7 @@ mod tests {
         assert_eq!(
             c.t2_records.load(Relaxed),
             1,
-            "timed-out rooted search with >= 1 completed descent must recover and emit its T2 record"
+            "timed-out rooted search with >= 16 completed descents must recover and emit its T2 record"
         );
     }
 
