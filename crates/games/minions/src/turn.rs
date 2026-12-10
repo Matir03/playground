@@ -77,7 +77,7 @@ use crate::game::{
 use crate::map::{cell_name, dist, rot, NO_CELL, NUM_CELLS};
 use crate::spells::{DurCast, SpellId, SpellTurnSpec, SPELL_TURN_SPEC_BYTES};
 use crate::units::{
-    Attack, Unit, ADV_NECRO_FULL_NAMES, BUYABLE, N_ADV_NECROS_FULL,
+    Attack, Unit, ADV_NECRO_FULL_NAMES, BUYABLE, N_ADV_NECROS, N_ADV_NECROS_FULL,
 };
 use playground_core::{Game, Outcome};
 
@@ -347,11 +347,13 @@ impl TurnSpec {
     }
 
     /// Wire form: `3 * NUM_CELLS` bytes for normal spell-less turns (`necro_pick == NO_NECRO_PICK`),
-    /// `TURN_SPEC_BYTES` (`3 * NUM_CELLS + 1`) when `necro_pick` is set without spells, or
-    /// `TURN_SPEC_FULL_BYTES` when `spells` is non-empty.
+    /// `TURN_SPEC_BYTES` (`3 * NUM_CELLS + 1`) when legacy `necro_pick < N_ADV_NECROS` is set
+    /// without spells, or `TURN_SPEC_FULL_BYTES` when `spells` is non-empty or
+    /// `necro_pick >= N_ADV_NECROS` (`NECRO_MANA`/`NECRO_TERRAIN`).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let has_spells = !self.spells.is_empty();
-        let cap = if has_spells {
+        let emit_full = !self.spells.is_empty()
+            || (self.necro_pick != NO_NECRO_PICK && (self.necro_pick as usize) >= N_ADV_NECROS);
+        let cap = if emit_full {
             TURN_SPEC_FULL_BYTES
         } else if self.necro_pick == NO_NECRO_PICK {
             3 * NUM_CELLS
@@ -362,7 +364,7 @@ impl TurnSpec {
         v.extend_from_slice(&self.moves);
         v.extend_from_slice(&self.targets);
         v.extend_from_slice(&self.spawns);
-        if has_spells {
+        if emit_full {
             v.push(self.necro_pick);
             v.extend_from_slice(&self.spells.to_bytes());
         } else if self.necro_pick != NO_NECRO_PICK {
@@ -395,7 +397,7 @@ impl TurnSpec {
             let max_necro = if b.len() == TURN_SPEC_FULL_BYTES {
                 N_ADV_NECROS_FULL
             } else {
-                6
+                N_ADV_NECROS
             };
             if pk != NO_NECRO_PICK && (pk as usize) >= max_necro {
                 bail!("turn spec: invalid necro_pick slot {pk}");
@@ -1133,6 +1135,24 @@ fn realize_canonical_into(
     let mut out = TurnSpec::empty();
     let mut fid = Fidelity::default();
 
+    // `B3`: Handle post-reset `PickNecro` turns directly (never emit an illegal `EndPhase`
+    // while `necro_pick_pending[me]` is true).
+    if spec.necro_pick != NO_NECRO_PICK {
+        let mv = MinionsMove::PickNecro(spec.necro_pick);
+        if Minions::is_legal(&s, &mv) {
+            s = Minions::apply(&s, &mv);
+            actions.push(mv);
+            out.necro_pick = spec.necro_pick;
+            return (s, out, fid);
+        }
+    }
+    if s.necro_pick_pending[me as usize] {
+        return (s, out, fid);
+    }
+
+    let start_post_reset = s.post_reset_same_turn;
+    let start_scores = s.scores;
+
     // Pending declared moves, indexed by *origin*: each unit moves at most once,
     // so the origin identifies it for the whole turn.
     let mut want = [NO_CELL; NUM_CELLS];
@@ -1439,12 +1459,27 @@ fn realize_canonical_into(
 
         // ── A: every declared kill/unsummon that can now be completed.
         if s.winner == 0 && fid.done_kills < fid.declared_kills {
-            progress |= attack_pass(&mut s, spec, &mut out, actions, &mut fid, &want, me);
+            progress |= attack_pass(
+                &mut s,
+                spec,
+                &mut out,
+                actions,
+                &mut fid,
+                &want,
+                me,
+                start_post_reset,
+                start_scores,
+            );
+        }
+
+        let board_reset = (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
+        if s.winner != 0 || board_reset {
+            break;
         }
 
         // ── C: when nothing else moves, the declared cycles (each unit's
         // destination the origin of the next, still standing there).
-        if !progress && s.winner == 0 && pending != 0 {
+        if !progress && pending != 0 {
             for mv in declared_cycles(&s, &want, me) {
                 s = Minions::apply(&s, &mv);
                 actions.push(mv);
@@ -1497,8 +1532,10 @@ fn realize_canonical_into(
         }
     }
 
+    let board_reset = (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
+
     // Flush any remaining non-combat pending exiles before EndPhase (e.g. spawn-hex clearing).
-    if s.winner == 0 && exile_pending != 0 {
+    if s.winner == 0 && !board_reset && exile_pending != 0 {
         for o in cells(exile_pending) {
             let cur = exile_at[o as usize];
             if cur != NO_CELL && s.can_exile_piece(cur) {
@@ -1514,24 +1551,19 @@ fn realize_canonical_into(
 
     // ── Close the attack phase. When spawn-locked this ends the turn outright
     // (after realizing Spell Era durations/settlement when `spells_enabled`).
-    if s.winner == 0 {
+    // Under `stop_at_spawn` (`realize_attack`) on a spawn-locked Spell Era turn
+    // (Turn 0 or post-reset), leave the turn open so `EndDurations -> CardSettlement`
+    // can run before `PickSpell`/`EndPhase` (`B3`).
+    if s.winner == 0 && !board_reset {
         if s.phase == PHASE_ATTACK && !s.spawn_locked {
             actions.push(MinionsMove::EndPhase);
             s.phase = PHASE_SPAWN;
             s.ply += 1;
+        } else if s.spells_enabled && stop_at_spawn && s.spawn_locked {
+            // Keep `s.side == me, s.phase == PHASE_ATTACK, s.spawn_locked == true`.
         } else {
             if s.spells_enabled && !stop_at_spawn {
                 realize_spells(&mut s, &spec.spells, &mut out.spells, actions);
-            } else if s.spells_enabled {
-                // `realize_attack` on a spawn-locked turn: pick distinct offer if present so `EndPhase` stays legal.
-                if let Some((a, b)) = s.spells.as_deref().and_then(|sp| sp.cold.offered) {
-                    if a != b {
-                        let pick_mv = MinionsMove::PickSpell { idx: 0 };
-                        s = Minions::apply(&s, &pick_mv);
-                        actions.push(pick_mv);
-                        out.spells.pick_offer = 1;
-                    }
-                }
             }
             actions.push(MinionsMove::EndPhase);
             s = Minions::apply(&s, &MinionsMove::EndPhase);
@@ -1539,7 +1571,7 @@ fn realize_canonical_into(
     }
 
     // ── S: spawns + Spell Era end-of-turn durations & settlement.
-    if s.winner == 0 && s.phase == PHASE_SPAWN && !stop_at_spawn {
+    if s.winner == 0 && !board_reset && s.phase == PHASE_SPAWN && !stop_at_spawn {
         fid.declared_spawns = spec
             .spawns
             .iter()
@@ -1713,6 +1745,8 @@ fn attack_pass(
     fid: &mut Fidelity,
     want: &[u8; NUM_CELLS],
     me: u8,
+    start_post_reset: bool,
+    start_scores: [u8; 2],
 ) -> bool {
     let mut fired = false;
 
@@ -1900,7 +1934,10 @@ fn attack_pass(
                 };
                 *s = Minions::apply(s, &mv);
                 actions.push(mv);
-                if s.winner != 0 {
+                if s.winner != 0
+                    || (!start_post_reset && s.post_reset_same_turn)
+                    || s.scores != start_scores
+                {
                     out.targets[e as usize] = want_t;
                     fid.done_kills += 1;
                     return true;
@@ -1913,7 +1950,10 @@ fn attack_pass(
                     let mv = MinionsMove::Attack { from, to: e };
                     *s = Minions::apply(s, &mv);
                     actions.push(mv);
-                    if s.winner != 0 {
+                    if s.winner != 0
+                        || (!start_post_reset && s.post_reset_same_turn)
+                        || s.scores != start_scores
+                    {
                         out.targets[e as usize] = want_t;
                         fid.done_kills += 1;
                         return true;
@@ -3311,8 +3351,8 @@ mod arb_turn_tests {
     use playground_core::Game;
 
     use super::{
-        offset_index, realize, Realized, TurnSpec, MOVE_EXILE, NO_NECRO_PICK, TARGET_KILL,
-        TARGET_UNSUMMON, TURN_SPEC_BYTES, TURN_SPEC_FULL_BYTES,
+        offset_index, realize, realize_attack, Realized, TurnSpec, MOVE_EXILE, NO_NECRO_PICK,
+        TARGET_KILL, TARGET_UNSUMMON, TURN_SPEC_BYTES, TURN_SPEC_FULL_BYTES,
     };
     use crate::bitboard::bit;
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
@@ -3753,5 +3793,81 @@ mod arb_turn_tests {
             r.next.spells.as_deref().unwrap().cold.passed[0][SpellId::Drain.index()],
             1
         );
+    }
+
+    #[test]
+    fn turn_spec_spell_necro_pick_wire_and_b3_realize_edge_cases() {
+        // B1: TurnSpec::pick_necro(6) (`NECRO_MANA`) and `(7)` (`NECRO_TERRAIN`) emit
+        // `TURN_SPEC_FULL_BYTES` and round-trip cleanly via `to_bytes` / `from_bytes`.
+        for slot in [6u8, 7u8] {
+            let sp = TurnSpec::pick_necro(slot);
+            let raw = sp.to_bytes();
+            assert_eq!(raw.len(), TURN_SPEC_FULL_BYTES);
+            assert_eq!(TurnSpec::from_bytes(&raw).unwrap(), sp);
+            assert_eq!(sp.rotated(), sp);
+        }
+
+        // B3a: `realize_attack` on Turn-0 (`spawn_locked == true`, `spells_enabled == true`)
+        // must NOT push `PickSpell` or `EndPhase` — leaves side 0 open for `EndDurations`/`CardSettlement`.
+        let t0 = MinionsState::with_bid(0).with_spells_wave1(0x1111);
+        assert!(t0.spawn_locked && t0.spells_enabled);
+        let r_atk = realize_attack(&t0, &TurnSpec::empty());
+        assert_all_legal(&t0, &r_atk);
+        assert_eq!(r_atk.next.side, 0, "Turn-0 realize_attack must not flip side");
+        assert_eq!(r_atk.next.phase, PHASE_ATTACK);
+        assert!(r_atk.next.spawn_locked);
+        assert!(r_atk
+            .actions
+            .iter()
+            .all(|mv| !matches!(mv, MinionsMove::PickSpell { .. } | MinionsMove::EndPhase)));
+
+        // B3b: `realize` on a `PickNecro(6)` (`NECRO_MANA`) spec applies `PickNecro(6)` legally.
+        let s_pick = MinionsState::with_bid(0)
+            .with_points_to_win(2)
+            .with_adv_necro_sel(true)
+            .with_spells_wave1(0x2222)
+            .with_necro_pick_pending([true, false]);
+        let r_pick = realize(&s_pick, &TurnSpec::pick_necro(6));
+        assert_all_legal(&s_pick, &r_pick);
+        assert_eq!(r_pick.actions, vec![MinionsMove::PickNecro(6)]);
+        assert_eq!(r_pick.spec.necro_pick, 6);
+        assert!(!r_pick.next.necro_pick_pending[0]);
+        assert!(r_pick.next.side_has_inf_mana(0));
+
+        // B3c: Multi-point mid-turn Necro-kill board reset stops cleanly without emitting
+        // an illegal `PickSpell`/`EndPhase` while `necro_pick_pending[0] == true`.
+        let mut s_mp = MinionsState::with_bid(0)
+            .with_points_to_win(2)
+            .with_adv_necro_sel(true)
+            .with_spells_wave1(0x3333);
+        s_mp.turn = 2;
+        s_mp.spawn_locked = false;
+        s_mp.water = 0;
+        s_mp.cells.fill(0);
+        s_mp.pstate.fill(0);
+        let n0 = idx(0, 0);
+        let en = idx(3, 3);
+        s_mp.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_mp.cells[en as usize] = encode_cell(1, Unit::NECROMANCER); // def 10
+        let mut placed = 0usize;
+        for &nb in &NEIGHBORS[en as usize] {
+            if nb != NO_CELL && nb != n0 && placed < 4 {
+                s_mp.cells[nb as usize] = encode_cell(0, Unit::SERPENT); // atk 3 * 4 = 12 >= 10
+                placed += 1;
+            }
+        }
+        assert_eq!(placed, 4);
+        let mut spec_kill = TurnSpec::empty();
+        spec_kill.targets[en as usize] = TARGET_KILL;
+        let r_mp = realize(&s_mp, &spec_kill);
+        assert_all_legal(&s_mp, &r_mp);
+        assert_eq!(r_mp.next.winner, 0);
+        assert_eq!(r_mp.next.scores, [1, 0]);
+        assert!(r_mp.next.post_reset_same_turn);
+        assert!(r_mp.next.necro_pick_pending[0]);
+        assert!(r_mp
+            .actions
+            .iter()
+            .all(|mv| !matches!(mv, MinionsMove::PickSpell { .. } | MinionsMove::EndPhase)));
     }
 }

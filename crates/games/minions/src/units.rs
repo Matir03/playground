@@ -2336,7 +2336,25 @@ pub fn sample_roster_spells<R: Rng + ?Sized>(
             let avail = sample_avail_stratified(rng, &assigned);
             (roster, avail)
         }
-        _ => sample_roster(rng, kind),
+        _ => {
+            let (roster, avail) = sample_roster(rng, kind);
+            let mut slots = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+            let mut upgraded = false;
+            for (i, dst) in slots.iter_mut().enumerate() {
+                let d = roster.stats[2 + i];
+                if d == CLASSIC_GHOST || d == CAT_GARGOYLE || d == CAT_HORROR {
+                    *dst = d.with_ward(true);
+                    upgraded = true;
+                } else {
+                    *dst = d;
+                }
+            }
+            if upgraded {
+                (UnitTable::intern(&slots), avail)
+            } else {
+                (roster, avail)
+            }
+        }
     }
 }
 
@@ -3455,5 +3473,17 @@ mod tests {
 
         let (roster_sp, _) = sample_roster_spells(&mut rng_sp, RosterKind::Random);
         assert!(roster_sp.occupied_mask > 3);
+
+        // N2: `sample_roster_spells` upgrades Ghost/Gargoyle/Horror to Ward across Classic/Asym4/TechlineVar.
+        let (classic_sp, _) = sample_roster_spells(&mut rng_sp, RosterKind::Classic);
+        assert!(
+            classic_sp.stats[2..].iter().any(|d| d.is_ward()),
+            "Classic spell roster must upgrade Ghost to Ward"
+        );
+        let (asym_sp, _) = sample_roster_spells(&mut rng_sp, RosterKind::Asym4);
+        assert!(
+            asym_sp.stats[2..].iter().any(|d| d.is_ward()),
+            "Asym4 spell roster must upgrade Ghost to Ward"
+        );
     }
 }

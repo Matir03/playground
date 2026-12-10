@@ -679,8 +679,9 @@ impl TurnSat {
             }
             // `W6`: High-HP `Shield` guard — short-circuit to a single false literal whenever
             // total attacker damage `< def`, preventing `|dmg| * def` clause blowup.
+            // Gated on `base.spells_enabled` (`N1`) so spell-less `TurnSat` stays bit-identical.
             let max_dmg: usize = dmg.iter().map(|&(_, w)| w).sum();
-            let ge = if max_dmg < def {
+            let ge = if base.spells_enabled && max_dmg < def {
                 let f = t.var();
                 t.clause(&[-f]);
                 f

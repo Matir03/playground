@@ -623,7 +623,8 @@ impl MinionsState {
     pub fn with_spells(mut self, active_mask: u64, offer_mode: bool, seed: u64) -> Self {
         self.spells_enabled = true;
         self.spells = Some(Box::new(SpellState::new(active_mask, offer_mode, seed)));
-        self
+        let used = self.necros_used;
+        self.with_necros_used(used)
     }
 
     /// Return a copy of `self` with Spell Era enabled and empty starting hands (for deterministic
@@ -640,7 +641,8 @@ impl MinionsState {
             offer_mode,
             seed,
         )));
-        self
+        let used = self.necros_used;
+        self.with_necros_used(used)
     }
 
     /// Convenience builder enabling Wave 1 (`WAVE1_SPELL_MASK`, 1-of-2 offer mode).
@@ -7509,5 +7511,21 @@ mod spell_wave1_tests {
             assert_eq!(Minions::decode_move(&b).unwrap(), mv);
             assert_eq!(mv.rotated().rotated(), mv);
         }
+
+        // B2: `with_necros([NECRO_MANA, ...]).with_spells_wave1(...)` builder order must
+        // re-sync `necros_used` bit `1 << 6` and survive V8 encode/decode round-trip!
+        let s_builder = MinionsState::with_bid(0)
+            .with_necros([NECRO_MANA, NECRO_BASIC])
+            .with_spells_wave1(0xB2B2);
+        assert_eq!(s_builder.necros_used[0] & (1 << 6), 1 << 6);
+        let wire_b2 = Minions::encode_state(&s_builder);
+        assert_eq!(Minions::decode_state(&wire_b2).unwrap(), s_builder);
+
+        let s_builder_empty = MinionsState::with_bid(0)
+            .with_necros([NECRO_BASIC, NECRO_MANA])
+            .with_spells_empty_hands(WAVE1_SPELL_MASK, true, 0xB2B3);
+        assert_eq!(s_builder_empty.necros_used[1] & (1 << 6), 1 << 6);
+        let wire_b2e = Minions::encode_state(&s_builder_empty);
+        assert_eq!(Minions::decode_state(&wire_b2e).unwrap(), s_builder_empty);
     }
 }
