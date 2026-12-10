@@ -35,6 +35,61 @@ import minions_lattice_learner as L
 import minions_steps_learner as SL
 
 FORBIDDEN_TRT10_OPS = ("GatherElements", "ScatterElements", "Range", "OneHot")
+UINT8_FORBIDDEN_OPS = ("Reshape", "Slice", "Transpose", "Gather", "GatherND")
+
+
+def assert_onnx_no_uint8_shape_ops(onnx_path):
+    """Enforce the TRT-10 UINT8 rule (`10d3855`, Carbon W2, Opus B17):
+    1. Every `UINT8` graph input (`rspell`, `rdur`, `nspell`, `ndur`, `nfinal`, `nflags`, `nreinf`)
+       MUST be consumed ONLY by `Cast` as the VERY FIRST op.
+    2. No `Reshape` / `Slice` / `Transpose` / `Gather` / `GatherND` node anywhere in the graph
+       may consume or produce a `UINT8` tensor."""
+    m = onnx.shape_inference.infer_shapes(onnx.load(onnx_path))
+    u8_code = onnx.TensorProto.UINT8
+    dtypes = {}
+    u8_inputs = set()
+    for vi in m.graph.input:
+        dt = vi.type.tensor_type.elem_type
+        dtypes[vi.name] = dt
+        if dt == u8_code:
+            u8_inputs.add(vi.name)
+    for vi in list(m.graph.value_info) + list(m.graph.output):
+        dt = vi.type.tensor_type.elem_type
+        if dt:
+            dtypes[vi.name] = dt
+    for init in m.graph.initializer:
+        dtypes[init.name] = init.data_type
+    # Propagate dtypes through Cast / shape-preserving ops in topological order
+    for n in m.graph.node:
+        if n.op_type == "Cast":
+            to_dt = None
+            for attr in n.attribute:
+                if attr.name == "to":
+                    to_dt = int(attr.i)
+            if to_dt is not None and n.output:
+                dtypes[n.output[0]] = to_dt
+        elif n.op_type in UINT8_FORBIDDEN_OPS:
+            if n.input and n.input[0] in dtypes and n.output and n.output[0] not in dtypes:
+                dtypes[n.output[0]] = dtypes[n.input[0]]
+
+    for n in m.graph.node:
+        for inp in n.input:
+            if inp in u8_inputs and n.op_type != "Cast":
+                raise AssertionError(
+                    f"{os.path.basename(onnx_path)}: UINT8 input {inp!r} consumed directly by {n.op_type} ({n.name}) "
+                    "instead of Cast as op #1 (TRT-10 UINT8 rule)"
+                )
+        if n.op_type in UINT8_FORBIDDEN_OPS:
+            for inp in n.input:
+                if dtypes.get(inp) == u8_code:
+                    raise AssertionError(
+                        f"{os.path.basename(onnx_path)}: {n.op_type} ({n.name}) consumes UINT8 tensor {inp!r}"
+                    )
+            for out in n.output:
+                if dtypes.get(out) == u8_code:
+                    raise AssertionError(
+                        f"{os.path.basename(onnx_path)}: {n.op_type} ({n.name}) produces UINT8 tensor {out!r}"
+                    )
 
 
 def load_arb24_models(src_dir, dev="cpu"):
@@ -141,6 +196,7 @@ def load_arb24_models(src_dir, dev="cpu"):
         "n_global_scalars": n_global_scalars,
         "per_side_necro": per_side_necro,
         "lv_slots": lv_slots,
+        "spells_enabled": bool(n_global_scalars == L.N_GLOBAL_SCALARS_S50 and lv_slots == L.LV_SLOTS_SPELLS_K98),
         "t1_node": t1_node,
         "t1_trunk": t1_trunk,
         "value_prior_tau": float(lat.get("value_prior_tau", meta.get("value_prior_tau", 0.0))),
@@ -190,19 +246,55 @@ def _build_parity_batch(rng, batch=8, d_unit=None, n_scalars=None, lv_slots=None
             nreinf[b, slots2, side] = rng.integers(1, 3, size=3).astype(np.float32)
     rscal = rng.uniform(0.0, 0.8, size=(B, ns)).astype(np.float32)
     rscal[:, 9:12] = 0.0
+    if ns >= L.N_GLOBAL_SCALARS_S50:
+        rscal[:, 46:48] = 0.0
     nscal = rng.uniform(0.0, 0.8, size=(B, ns)).astype(np.float32)
 
-    necro_names = list(L.NECRO_SPECS.keys())
+    spells = (ns == L.N_GLOBAL_SCALARS_S50 and ls == L.LV_SLOTS_SPELLS_K98)
+    rspell = np.zeros((B, L.SPELL_CHANNELS, L.NUM_SPELLS), dtype=np.uint8)
+    nspell = np.zeros((B, L.SPELL_CHANNELS, L.NUM_SPELLS), dtype=np.uint8)
+    rdur = np.zeros((B, SL.CELLS, L.DUR_BYTES), dtype=np.uint8)
+    ndur = np.zeros((B, SL.CELLS, L.DUR_BYTES), dtype=np.uint8)
+    if spells:
+        for b in range(B):
+            h_ids = rng.choice(L.WAVE1_SPELL_IDS, size=3, replace=True)
+            for s in h_ids:
+                rspell[b, 0, s] += 1
+                nspell[b, 0, s] += 1
+            rspell[b, 1, rng.choice(L.WAVE1_SPELL_IDS, size=2, replace=True)] += 1
+            nspell[b, 1, rng.choice(L.WAVE1_SPELL_IDS, size=2, replace=True)] += 1
+            rspell[b, 2, rng.choice(L.WAVE1_SPELL_IDS)] += 1
+            nspell[b, 2, rng.choice(L.WAVE1_SPELL_IDS)] += 1
+            off_a, off_b = rng.choice(L.WAVE1_SPELL_IDS, size=2, replace=False)
+            rspell[b, 3, off_a] += 1
+            rspell[b, 3, off_b] += 1
+            nspell[b, 3, off_a] += 1
+            nspell[b, 3, off_b] += 1
+            dc = rng.choice(SL.CELLS, size=4, replace=False)
+            rdur[b, dc, 0] = rng.integers(0, 4, size=4, dtype=np.uint8)
+            rdur[b, dc, 1] = rng.integers(0, 12, size=4, dtype=np.uint8)
+            rdur[b, dc, 2] = rng.integers(0, 6, size=4, dtype=np.uint8)
+            rdur[b, dc, 3] = rng.integers(0, 256, size=4, dtype=np.uint8)
+            dc2 = rng.choice(SL.CELLS, size=3, replace=False)
+            ndur[b, dc2, 0] = rng.integers(0, 4, size=3, dtype=np.uint8)
+            ndur[b, dc2, 1] = rng.integers(0, 12, size=3, dtype=np.uint8)
+            ndur[b, dc2, 2] = rng.integers(0, 6, size=3, dtype=np.uint8)
+            ndur[b, dc2, 3] = rng.integers(0, 256, size=3, dtype=np.uint8)
+
+    necro_names = list((L.NECRO_SPECS_SPELLS if spells else L.NECRO_SPECS).keys())
     rnecro = np.empty((B, 2, d), dtype=np.float32)
     for b in range(B):
         n0 = necro_names[b % len(necro_names)]
         n1 = necro_names[(b + 3) % len(necro_names)]
-        defs = np.array([L.NECRO_SPECS[n0][0], L.NECRO_SPECS[n1][0]], dtype=L.UNIT_DEF_DTYPE)
+        spec_tbl = L.NECRO_SPECS_SPELLS if spells else L.NECRO_SPECS
+        defs = np.array([spec_tbl[n0][0], spec_tbl[n1][0]], dtype=L.UNIT_DEF_DTYPE)
         rnecro[b] = L.unit_defs_to_stat_vecs(defs, d_unit=d)
 
     # Exhaustively cover every slot 0..ls across corner (0), edge (9), interior (44), far corner (99)
     kid_list = []
     probe_cells = (0, SL.N - 1, SL.CELLS // 2, SL.CELLS - 1)
+    if spells:
+        probe_cells = (0, SL.N - 1, 27, 37, 44, SL.CELLS - 1)
     for row in range(B):
         for ci, cell in enumerate(probe_cells):
             if (row + ci) % 2 == 0:
@@ -219,10 +311,14 @@ def _build_parity_batch(rng, batch=8, d_unit=None, n_scalars=None, lv_slots=None
         "rterr": rterr,
         "rreinf": rreinf,
         "rscal": rscal,
+        "rspell": rspell,
+        "rdur": rdur,
         "nfinal": nfinal,
         "nflags": nflags,
         "nreinf": nreinf,
         "nscal": nscal,
+        "nspell": nspell,
+        "ndur": ndur,
         "kid": kid,
     }
 
@@ -250,14 +346,17 @@ def verify_folded_parity(
     if os.path.exists(os.path.join(folded_dir, "tier2_energy.onnx")):
         check_files.append("tier2_energy.onnx")
     for fn in check_files:
-        m = onnx.load(os.path.join(folded_dir, fn))
+        fp = os.path.join(folded_dir, fn)
+        m = onnx.load(fp)
         ops = {n.op_type for n in m.graph.node}
         for forbidden in FORBIDDEN_TRT10_OPS:
             assert forbidden not in ops, f"{fn} contains forbidden TRT-10 op {forbidden}"
+        assert_onnx_no_uint8_shape_ops(fp)
 
     rng = np.random.default_rng(seed)
     n_scalars = int(t2.n_scalars)
     per_side_necro = bool(t2.per_side_necro)
+    spells_enabled = bool(getattr(t2, "spells_enabled", False))
     lv_slots = int(t2.kid.out_channels // 2)
     case = _build_parity_batch(rng, batch=batch, d_unit=int(t0_net.d_unit), n_scalars=n_scalars, lv_slots=lv_slots)
     B = batch
@@ -271,10 +370,14 @@ def verify_folded_parity(
     rterr_t = torch.from_numpy(case["rterr"])
     rreinf_t = torch.from_numpy(case["rreinf"])
     rscal_t = torch.from_numpy(case["rscal"])
+    rspell_t = torch.from_numpy(case["rspell"]) if spells_enabled else None
+    rdur_t = torch.from_numpy(case["rdur"]) if spells_enabled else None
     nfinal_t = torch.from_numpy(case["nfinal"])
     nflags_t = torch.from_numpy(case["nflags"])
     nreinf_t = torch.from_numpy(case["nreinf"])
     nscal_t = torch.from_numpy(case["nscal"])
+    nspell_t = torch.from_numpy(case["nspell"]) if spells_enabled else None
+    ndur_t = torch.from_numpy(case["ndur"]) if spells_enabled else None
     kid_t = torch.from_numpy(case["kid"])
     hidx_t = torch.arange(B, dtype=torch.int32)
 
@@ -321,37 +424,48 @@ def verify_folded_parity(
         t0_ctx_ref, t0_slot_ref = t0_net(rs_t)
         # Reference in pure FP32 (without fp16 truncation of h)
         if t1_trunk:
-            h_ref_f32, v1_raw = trunk(rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0_ctx_ref, rnecro=rnecro_t)
+            h_ref_f32, v1_raw = trunk(
+                rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0_ctx_ref,
+                rnecro=rnecro_t, rspell=rspell_t, rdur=rdur_t,
+            )
             v1_ref = torch.sigmoid(v1_raw)
         else:
             h_ref_f32, b28, rstat = trunk.forward_trunk_with_base(
-                rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0_ctx_ref, rnecro=rnecro_t
+                rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0_ctx_ref,
+                rnecro=rnecro_t, rspell=rspell_t, rdur=rdur_t,
             )
-            v_n, v_p = t2.forward_root_from_base(h_ref_f32, b28, rstat, rscal_t, rreinf_t, t0_ctx_ref)
+            v_n, v_p = t2.forward_root_from_base(
+                h_ref_f32, b28, rstat, rscal_t, rreinf_t, t0_ctx_ref, rspell=rspell_t, rdur=rdur_t
+            )
             v1_ref = torch.sigmoid(v_n if t1_node else v_p)
         lg_ref, vl_ref, v2_ref, en_ref = orig_t2(
             h_ref_f32, hidx_t, rboard_t, rterr_t, rtbl_t, t0_ctx_ref, t0_slot_ref,
             nfinal_t, nflags_t, nreinf_t, nscal_t, kid_t, rnecro_t,
+            udur=rdur_t, nspell=nspell_t, ndur=ndur_t,
         )
 
         # Folded in pure FP32
         t0c_f, t0s_f, rf48_f, rr48_f, rtbl16_f, rsfc_f, rstb_f = (
             fold_t0_f32(rs_t, rnecro_t) if per_side_necro else fold_t0_f32(rs_t)
         )
-        v1_f, yh_f = (
-            fold_t1_f32(rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0c_f, rnecro_t)
-            if per_side_necro
-            else fold_t1_f32(rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0c_f)
-        )
+        if spells_enabled:
+            v1_f, yh_f = fold_t1_f32(
+                rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0c_f, rnecro_t, rspell_t, rdur_t
+            )
+        elif per_side_necro:
+            v1_f, yh_f = fold_t1_f32(rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0c_f, rnecro_t)
+        else:
+            v1_f, yh_f = fold_t1_f32(rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0c_f)
         if is_compact:
             ut0_f = L.pack_ut0_tensors(rf48_f, rr48_f, rtbl16_f, rsfc_f, rstb_f)
             nf_u8, nfl_u8, nr_u8 = nfinal_t.to(torch.uint8), nflags_t.to(torch.uint8), nreinf_t.to(torch.uint8)
+            sp_args = (nspell_t, ndur_t) if spells_enabled else ()
             if has_t2e:
-                v2_f, lv_f = fold_t2(yh_f, ut0_f, hidx_t, nf_u8, nfl_u8, nr_u8, nscal_t, torch.from_numpy(k_pack_p))
-                v2e_f, en_f = fold_t2e(yh_f, ut0_f, hidx_t, nf_u8, nfl_u8, nr_u8, nscal_t)
+                v2_f, lv_f = fold_t2(yh_f, ut0_f, hidx_t, nf_u8, nfl_u8, nr_u8, nscal_t, *sp_args, torch.from_numpy(k_pack_p))
+                v2e_f, en_f = fold_t2e(yh_f, ut0_f, hidx_t, nf_u8, nfl_u8, nr_u8, nscal_t, *sp_args)
                 assert float((v2e_f - v2_f).abs().max()) < 1e-6, "tier2_energy v2 != tier2 v2"
             else:
-                v2_f, lv_f, en_f = fold_t2(yh_f, ut0_f, hidx_t, nf_u8, nfl_u8, nr_u8, nscal_t, torch.from_numpy(k_pack_p))
+                v2_f, lv_f, en_f = fold_t2(yh_f, ut0_f, hidx_t, nf_u8, nfl_u8, nr_u8, nscal_t, *sp_args, torch.from_numpy(k_pack_p))
             lg_f, vl_f = lv_f[:, 0], lv_f[:, 1]
         else:
             lg_f, vl_f, v2_f, en_f = fold_t2(
@@ -400,6 +514,9 @@ def verify_folded_parity(
     }
     if per_side_necro:
         t1_feed_o["rnecro"] = case["rnecro"]
+    if spells_enabled:
+        t1_feed_o["rspell"] = case["rspell"]
+        t1_feed_o["rdur"] = case["rdur"]
     v1_o, yh_o = sess_t1_f.run(None, t1_feed_o)
     if is_compact:
         ut0_o = L.pack_ut0_tensors(rf48_o, rr48_o, rtbl16_o, rsfc_o, rstb_o)
@@ -412,6 +529,9 @@ def verify_folded_parity(
             "nreinf": case["nreinf"].astype(np.uint8),
             "nscal": case["nscal"].astype(np.float16),
         }
+        if spells_enabled:
+            t2_base_feed["nspell"] = case["nspell"]
+            t2_base_feed["ndur"] = case["ndur"]
         if has_t2e:
             v2_o, lv_o = sess_t2_f.run(None, t2_base_feed | {"k_pack": k_pack_p})
             sess_t2e_f = ort.InferenceSession(t2e_path, so, providers=providers)
@@ -464,6 +584,9 @@ def verify_folded_parity(
         }
         if per_side_necro:
             t1_feed_u["rnecro"] = case["rnecro"]
+        if spells_enabled:
+            t1_feed_u["rspell"] = case["rspell"]
+            t1_feed_u["rdur"] = case["rdur"]
         v1_u, h_u = sess_t1_u.run(None, t1_feed_u)
         t2_feed_u = {
             "hs": h_u,
@@ -481,6 +604,10 @@ def verify_folded_parity(
         }
         if per_side_necro:
             t2_feed_u["unecro"] = case["rnecro"]
+        if spells_enabled:
+            t2_feed_u["udur"] = case["rdur"]
+            t2_feed_u["nspell"] = case["nspell"]
+            t2_feed_u["ndur"] = case["ndur"]
         lg_u, vl_u, v2_u, en_u = sess_t2_u.run(None, t2_feed_u)
 
     ort_vs_orig = {
@@ -594,8 +721,13 @@ def verify_t1_int8_export(
     ).eval()
 
     per_side_necro = bool(t2.per_side_necro)
+    spells_enabled = bool(getattr(t2, "spells_enabled", False))
     n_scalars = int(t2.n_scalars)
-    t1_in_keys = ("rboard", "rterr", "rscal", "rreinf", "rtbl", "rt0_ctx") + (("rnecro",) if per_side_necro else ())
+    t1_in_keys = (
+        ("rboard", "rterr", "rscal", "rreinf", "rtbl", "rt0_ctx")
+        + (("rnecro",) if per_side_necro else ())
+        + (("rspell", "rdur") if spells_enabled else ())
+    )
     n_ev = int(len(eval_inputs["rboard"]))
     v1_ref_l, h_ref_l, v1_q_l, h_q_l = [], [], [], []
     for s in range(0, n_ev, 64):
@@ -606,6 +738,8 @@ def verify_t1_int8_export(
         h_q_l.append(h_q.astype(np.float32))
         with torch.no_grad():
             rn_arg = torch.from_numpy(feed["rnecro"]) if per_side_necro else None
+            rsp_arg = torch.from_numpy(feed["rspell"]) if spells_enabled else None
+            rdr_arg = torch.from_numpy(feed["rdur"]) if spells_enabled else None
             v1_r, h_r = t1_ref_mod(
                 torch.from_numpy(feed["rboard"]),
                 torch.from_numpy(feed["rterr"]),
@@ -614,6 +748,8 @@ def verify_t1_int8_export(
                 torch.from_numpy(feed["rtbl"]),
                 torch.from_numpy(feed["rt0_ctx"]),
                 rn_arg,
+                rsp_arg,
+                rdr_arg,
             )
             v1_ref_l.append(v1_r.numpy().astype(np.float32))
             h_ref_l.append(h_r.numpy().astype(np.float32))
@@ -664,6 +800,8 @@ def verify_t1_int8_export(
             torch.from_numpy(case["rtbl"]),
             t0c_r,
             torch.from_numpy(case["rnecro"]) if per_side_necro else None,
+            torch.from_numpy(case["rspell"]) if spells_enabled else None,
+            torch.from_numpy(case["rdur"]) if spells_enabled else None,
         )
     t2_in_names = {i.name for i in sess_t2.get_inputs()}
     if "k_pack" in t2_in_names:
@@ -677,6 +815,9 @@ def verify_t1_int8_export(
             "nreinf": case["nreinf"].astype(np.uint8),
             "nscal": case["nscal"].astype(np.float16),
         }
+        if spells_enabled:
+            t2_base["nspell"] = case["nspell"]
+            t2_base["ndur"] = case["ndur"]
         t2_outs = sess_t2.run(
             None, t2_base | {"k_pack": L.pack_arb_compact_kids(case["kid"], lv_slots=int(t2.kid.out_channels // 2))}
         )
