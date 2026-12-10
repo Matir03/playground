@@ -64,15 +64,18 @@ fn attack_effect(
     to: u8,
     explicit_dmg: Option<u8>,
 ) -> (u8, bool, bool) {
-    let (att_sd, att) = state.piece_at(from).expect("attacker exists");
-    let (def_sd, def) = state.piece_at(to).expect("target exists");
-    let att_stats = state.stats_for(att_sd, att);
-    let def_stats = state.stats_for(def_sd, def);
+    let (_, att) = state.piece_at(from).expect("attacker exists");
+    let att_stats = state.effective_stats_at(from);
+    let def_stats = state.effective_stats_at(to);
     let (damage, bounce) = match att_stats.attack {
+        Attack::Damage(0) => (0, false),
         Attack::Damage(_) if att_stats.flurry => {
             let rem = state.remaining_attack_capacity(from, att);
             let tgt_rem = def_stats.defense.saturating_sub(state.damage_on(to));
-            (explicit_dmg.unwrap_or_else(|| rem.min(tgt_rem)), false)
+            (
+                explicit_dmg.unwrap_or_else(|| (u16::from(rem).min(tgt_rem)) as u8),
+                false,
+            )
         }
         Attack::Damage(d) => (d, false),
         Attack::Unsummon(_) => {
@@ -83,7 +86,7 @@ fn attack_effect(
             }
         }
     };
-    let kills = !bounce && state.damage_on(to) + damage >= def_stats.defense;
+    let kills = !bounce && state.damage_on(to).saturating_add(u16::from(damage)) >= def_stats.defense;
     (damage, bounce, kills)
 }
 
@@ -94,6 +97,9 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
         MinionsMove::Resign => -10_000,
         MinionsMove::Exile { .. } => -1,
         MinionsMove::PickNecro(_) => 0,
+        MinionsMove::CastSpell { .. } => -1,
+        MinionsMove::DiscardSpell { .. } => -1,
+        MinionsMove::PickSpell { .. } => 0,
 
         // The greedy bot never cycles (its scores are per unit), so it plays
         // as it did before cyclic moves existed.

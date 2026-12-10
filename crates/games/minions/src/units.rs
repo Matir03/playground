@@ -31,6 +31,10 @@ pub const LEGACY_NUM_BUYABLE: usize = 5;
 /// Dimensionality of a unit's neural stat vector (`UnitDef::to_stat_vec`).
 pub const D_UNIT: usize = 15;
 
+/// Dimensionality of a unit's Spell-Era neural stat vector (`UnitDef::to_stat_vec_16`,
+/// activating the 16th slot for `ward`).
+pub const D_UNIT_SPELLS: usize = 16;
+
 /// Availability bitmask for canonical classic-4 (`Zombie` + slots `0..4`, bits `1..=5`).
 pub const CLASSIC_AVAIL: u32 = 0b0011_1110;
 
@@ -47,7 +51,9 @@ const FLAG_VALID_MASK: u8 = 0x7F;
 
 pub const FLAG2_FLURRY: u8 = 1 << 0;
 pub const FLAG2_BLINK: u8 = 1 << 1;
-const FLAG2_VALID_MASK: u8 = FLAG2_FLURRY | FLAG2_BLINK;
+pub const FLAG2_WARD: u8 = 1 << 2;
+pub const FLAG2_INF_MANA: u8 = 1 << 3;
+const FLAG2_VALID_MASK: u8 = FLAG2_FLURRY | FLAG2_BLINK | FLAG2_WARD | FLAG2_INF_MANA;
 
 /// What an attack does when it lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +72,7 @@ pub struct UnitStats {
     /// Uppercase FEN-style letter; lowercase is the second player's.
     pub ch: char,
     pub attack: Attack,
-    pub defense: u8,
+    pub defense: u16,
     /// Hexes of movement per turn.
     pub speed: u8,
     /// Hex distance an attack reaches (no line of sight is required).
@@ -88,6 +94,8 @@ pub struct UnitStats {
     pub flurry: bool,
     /// Exiling while non-exhausted returns this minion to its owner's reinforcements.
     pub blink: bool,
+    /// Spell-targeting surcharge paid by opponent when targeting this unit (`0` without spells).
+    pub ward: u8,
 }
 
 /// Unit index within a roster table (`0 = Necromancer`, `1 = Zombie`, `2..26 = slots 0..23`).
@@ -393,6 +401,17 @@ impl UnitDef {
         self
     }
 
+    /// Return a copy with `ward` (`FLAG2_WARD`) set or cleared in `flags2`.
+    #[inline]
+    pub const fn with_ward(mut self, ward: bool) -> Self {
+        if ward {
+            self.flags2 |= FLAG2_WARD;
+        } else {
+            self.flags2 &= !FLAG2_WARD;
+        }
+        self
+    }
+
     #[inline]
     pub const fn is_occupied(self) -> bool {
         self.flags & FLAG_OCCUPIED != 0
@@ -436,6 +455,25 @@ impl UnitDef {
     #[inline]
     pub const fn is_blink(self) -> bool {
         self.flags2 & FLAG2_BLINK != 0
+    }
+
+    #[inline]
+    pub const fn is_ward(self) -> bool {
+        self.flags2 & FLAG2_WARD != 0
+    }
+
+    #[inline]
+    pub const fn ward(self) -> u8 {
+        if self.is_ward() {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub const fn is_inf_mana(self) -> bool {
+        self.flags2 & FLAG2_INF_MANA != 0
     }
 
     /// Number of unsummon stars (`0` for damage units, `1` for `*`, `k` for `k*`).
@@ -510,6 +548,7 @@ impl UnitDef {
         if (self.flags2 & !FLAG2_VALID_MASK) != 0
             || (self.flags & !FLAG_VALID_MASK) != 0
             || self.is_necro()
+            || self.is_inf_mana()
         {
             return false;
         }
@@ -557,7 +596,7 @@ impl UnitDef {
             name,
             ch,
             attack: self.attack(),
-            defense: self.defense,
+            defense: self.defense as u16,
             speed: self.speed,
             range: self.range,
             cost: self.cost as u16,
@@ -569,7 +608,21 @@ impl UnitDef {
             spawn: self.is_spawn(),
             flurry: self.is_flurry(),
             blink: self.is_blink(),
+            ward: self.ward(),
         }
+    }
+
+    /// Spell-Era 16-dim neural stat vector (`D_UNIT_SPELLS = 16`):
+    /// identical prefix to [`Self::to_stat_vec`], with `stat_vec_16[15] = ward as f32`.
+    #[inline]
+    pub fn to_stat_vec_16(self) -> [f32; D_UNIT_SPELLS] {
+        let base = self.to_stat_vec();
+        let mut out = [0.0f32; D_UNIT_SPELLS];
+        out[..D_UNIT].copy_from_slice(&base);
+        if self.is_occupied() {
+            out[15] = f32::from(self.ward());
+        }
+        out
     }
 
     /// Neural stat vector (`D_UNIT = 15`), exact parity with `python/minions_lattice_learner.py`:
@@ -736,6 +789,45 @@ pub const NECRO_MOUNTED: NecroSpec = NecroSpec {
     extra_zombies: 0,
 };
 
+/// 8. Mana Necromancer (Spell Era Wave 1): `*`, def 10, s1 r1, pers, spawn, `$2/turn`, `+0Z`,
+/// infinite mana (`FLAG2_INF_MANA`, matching `game.py:169-173, 763-767`).
+pub const NECRO_MANA: NecroSpec = NecroSpec {
+    def: UnitDef {
+        attack_dmg: 0,
+        defense: 10,
+        speed: 1,
+        range: 1,
+        cost: 0,
+        rebate: 0,
+        flags: NECRO_BASE_FLAGS | FLAG_UNSUMMON,
+        flags2: FLAG2_INF_MANA,
+    },
+    base_income: 2,
+    extra_zombies: 0,
+};
+
+/// 9. Terrain Necromancer (Wave 3 placeholder): `*`, def 10, s1 r1, pers, spawn, `$2/turn`, `+0Z`.
+///
+/// Note on ordering vs `minions-python`:
+/// Upstream `minions-python`'s `ADVANCED_NECROMANCER_TYPES` ends with `terrain (6), mana (7)`
+/// and cycles after 8 types. Rust's [`ADV_NECROS_FULL`] places `mana` at slot `6` and `terrain`
+/// at slot `7` so Wave 1 (`0x7F`, slots `0..7`) is a lossless prefix of the existing 6-necro
+/// `0x3F` layout (`0..6`) and Wave 3 unlocks `0xFF` (`0..8`).
+pub const NECRO_TERRAIN: NecroSpec = NecroSpec {
+    def: UnitDef {
+        attack_dmg: 0,
+        defense: 10,
+        speed: 1,
+        range: 1,
+        cost: 0,
+        rebate: 0,
+        flags: NECRO_BASE_FLAGS | FLAG_UNSUMMON,
+        flags2: 0,
+    },
+    base_income: 2,
+    extra_zombies: 0,
+};
+
 /// Named entry in the canonical 7-Necromancer catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NecroCatalogEntry {
@@ -761,6 +853,19 @@ pub const N_ADV_NECROS: usize = 6;
 /// 6-bit mask covering all [`N_ADV_NECROS`] advanced Necromancer slots (`0..6`).
 pub const ALL_ADV_NECROS_MASK: u8 = 0x3F;
 
+/// Total advanced Necromancer slots across Spell Era (`0..6` existing + `6 = mana` + `7 = terrain`).
+///
+/// Intentional ordering note: upstream `minions-python`'s `ADVANCED_NECROMANCER_TYPES` orders
+/// the final two slots as `terrain (6), mana (7)`. Rust orders them as `mana (6), terrain (7)`
+/// so Wave 1 (`ALL_ADV_NECROS_WAVE1_MASK = 0x7F`, 7 necros) extends `0..6` without renumbering.
+pub const N_ADV_NECROS_FULL: usize = 8;
+
+/// 7-bit mask covering Wave-1 selectable advanced Necromancers (`0..6` + `6 = mana`).
+pub const ALL_ADV_NECROS_WAVE1_MASK: u8 = 0x7F;
+
+/// 8-bit mask covering all 8 Spell-Era advanced Necromancers (`0..8`, Wave 3+).
+pub const ALL_ADV_NECROS_FULL_MASK: u8 = 0xFF;
+
 /// The 6 selectable advanced Necromancer specs in slot order `0..6`
 /// (`0: arcane`, `1: zombie`, `2: deadly`, `3: ranged`, `4: flurry`, `5: mounted`).
 pub const ADV_NECROS: [NecroSpec; N_ADV_NECROS] = [
@@ -775,6 +880,35 @@ pub const ADV_NECROS: [NecroSpec; N_ADV_NECROS] = [
 /// Canonical lowercase names of the 6 advanced Necromancers in slot order `0..6`.
 pub const ADV_NECRO_NAMES: [&str; N_ADV_NECROS] = [
     "arcane", "zombie", "deadly", "ranged", "flurry", "mounted",
+];
+
+/// Full 8-slot Spell-Era advanced Necromancer table (`0..6` existing + `6 = mana` + `7 = terrain`).
+pub const ADV_NECROS_FULL: [NecroSpec; N_ADV_NECROS_FULL] = [
+    NECRO_ARCANE,
+    NECRO_ZOMBIE,
+    NECRO_DEADLY,
+    NECRO_RANGED,
+    NECRO_FLURRY,
+    NECRO_MOUNTED,
+    NECRO_MANA,
+    NECRO_TERRAIN,
+];
+
+/// Canonical lowercase names of all 8 Spell-Era advanced Necromancers (`0..8`).
+pub const ADV_NECRO_FULL_NAMES: [&str; N_ADV_NECROS_FULL] = [
+    "arcane", "zombie", "deadly", "ranged", "flurry", "mounted", "mana", "terrain",
+];
+
+/// All 8 Wave-1 Necromancer variants (`basic` + 7 Wave-1 advanced variants incl. `mana`).
+pub const NECRO_CATALOG_WAVE1: [NecroCatalogEntry; 8] = [
+    NecroCatalogEntry { name: "basic", spec: NECRO_BASIC },
+    NecroCatalogEntry { name: "arcane", spec: NECRO_ARCANE },
+    NecroCatalogEntry { name: "zombie", spec: NECRO_ZOMBIE },
+    NecroCatalogEntry { name: "deadly", spec: NECRO_DEADLY },
+    NecroCatalogEntry { name: "ranged", spec: NECRO_RANGED },
+    NecroCatalogEntry { name: "flurry", spec: NECRO_FLURRY },
+    NecroCatalogEntry { name: "mounted", spec: NECRO_MOUNTED },
+    NecroCatalogEntry { name: "mana", spec: NECRO_MANA },
 ];
 
 /// All 7 canonical Necromancer variants (exact parity with `NECRO_SPECS` in `python/minions_lattice_learner.py`).
@@ -873,13 +1007,27 @@ const fn necro_eq(a: NecroSpec, b: NecroSpec) -> bool {
 }
 
 impl NecroSpec {
-    /// Slot index `0..6` if `self` is one of the 6 selectable advanced Necromancers
-    /// (`ADV_NECROS`), or `None` for `NECRO_BASIC` / custom specs.
+    /// Slot index `0..6` if `self` is one of the 6 spell-less advanced Necromancers
+    /// (`ADV_NECROS`), or `None` for `NECRO_BASIC` / `NECRO_MANA` / `NECRO_TERRAIN` / custom specs.
     #[inline]
     pub const fn adv_slot(self) -> Option<u8> {
         let mut i = 0;
         while i < N_ADV_NECROS {
             if necro_eq(self, ADV_NECROS[i]) {
+                return Some(i as u8);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Slot index `0..8` if `self` is one of the 8 Spell-Era advanced Necromancers
+    /// (`ADV_NECROS_FULL`, including `6 = mana` and `7 = terrain`).
+    #[inline]
+    pub const fn adv_slot_full(self) -> Option<u8> {
+        let mut i = 0;
+        while i < N_ADV_NECROS_FULL {
+            if necro_eq(self, ADV_NECROS_FULL[i]) {
                 return Some(i as u8);
             }
             i += 1;
@@ -969,6 +1117,11 @@ impl NecroSpec {
         self.def.to_stat_vec()
     }
 
+    #[inline]
+    pub fn stat_vec_16(self) -> [f32; D_UNIT_SPELLS] {
+        self.def.to_stat_vec_16()
+    }
+
     pub const fn name(self) -> &'static str {
         let mut i = 0;
         while i < NECRO_CATALOG.len() {
@@ -977,11 +1130,24 @@ impl NecroSpec {
             }
             i += 1;
         }
+        if necro_eq(self, NECRO_MANA) {
+            return "mana";
+        }
+        if necro_eq(self, NECRO_TERRAIN) {
+            return "terrain";
+        }
         "custom"
     }
 
     pub fn from_name(s: &str) -> Option<Self> {
-        NecroKind::from_name(s).map(NecroKind::spec)
+        if let Some(kind) = NecroKind::from_name(s) {
+            return Some(kind.spec());
+        }
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mana" => Some(NECRO_MANA),
+            "terrain" => Some(NECRO_TERRAIN),
+            _ => None,
+        }
     }
 }
 
@@ -1091,6 +1257,34 @@ pub const ADOPTED_CATALOG: [CatalogEntry; 22] = [
     CatalogEntry { name: "sorcerer", ch: 'Q', def: CAT_SORCERER },
     CatalogEntry { name: "gargoyle", ch: 'Y', def: CAT_GARGOYLE },
     CatalogEntry { name: "horror", ch: 'X', def: CAT_HORROR },
+    CatalogEntry { name: "haunt", ch: 'U', def: CAT_HAUNT },
+    CatalogEntry { name: "void", ch: 'D', def: CAT_VOID },
+    CatalogEntry { name: "cerberus", ch: 'E', def: CAT_CERBERUS },
+];
+
+/// Spell-Era 22-unit named catalog (`spells_enabled == true`): identical to [`ADOPTED_CATALOG`],
+/// except `ghost`, `gargoyle`, and `horror` carry `FLAG2_WARD` (`ward = 1`, exact parity with
+/// `minions-python/minions/rules/units.py:333,342,347`). Strictly gated on `spells_enabled`.
+pub const CATALOG_SPELLS: [CatalogEntry; 22] = [
+    CatalogEntry { name: "harpy", ch: 'H', def: CAT_HARPY },
+    CatalogEntry { name: "goblin", ch: 'O', def: CAT_GOBLIN },
+    CatalogEntry { name: "bat", ch: 'A', def: CAT_BAT },
+    CatalogEntry { name: "skeleton", ch: 'K', def: CAT_SKELETON },
+    CatalogEntry { name: "serpent", ch: 'R', def: CAT_SERPENT },
+    CatalogEntry { name: "warg", ch: 'W', def: CAT_WARG },
+    CatalogEntry { name: "shrieker", ch: 'S', def: CAT_SHRIEKER },
+    CatalogEntry { name: "specter", ch: 'P', def: CAT_SPECTER },
+    CatalogEntry { name: "rat", ch: 'T', def: CAT_RAT },
+    CatalogEntry { name: "witch", ch: 'C', def: CAT_WITCH },
+    CatalogEntry { name: "vampire", ch: 'V', def: CAT_VAMPIRE },
+    CatalogEntry { name: "lich", ch: 'L', def: CAT_LICH },
+    CatalogEntry { name: "wraith", ch: 'I', def: CAT_WRAITH },
+    CatalogEntry { name: "banshee", ch: 'B', def: CAT_BANSHEE },
+    CatalogEntry { name: "ghost", ch: 'G', def: CLASSIC_GHOST.with_ward(true) },
+    CatalogEntry { name: "wight", ch: 'F', def: CAT_WIGHT },
+    CatalogEntry { name: "sorcerer", ch: 'Q', def: CAT_SORCERER },
+    CatalogEntry { name: "gargoyle", ch: 'Y', def: CAT_GARGOYLE.with_ward(true) },
+    CatalogEntry { name: "horror", ch: 'X', def: CAT_HORROR.with_ward(true) },
     CatalogEntry { name: "haunt", ch: 'U', def: CAT_HAUNT },
     CatalogEntry { name: "void", ch: 'D', def: CAT_VOID },
     CatalogEntry { name: "cerberus", ch: 'E', def: CAT_CERBERUS },
@@ -1392,7 +1586,7 @@ const fn lookup_display(def: UnitDef, u: Unit) -> (&'static str, char) {
     }
     let mut i = 0;
     while i < ADOPTED_CATALOG.len() {
-        if defs_eq(def, ADOPTED_CATALOG[i].def) {
+        if defs_eq(def, ADOPTED_CATALOG[i].def) || defs_eq(def, CATALOG_SPELLS[i].def) {
             return (ADOPTED_CATALOG[i].name, ADOPTED_CATALOG[i].ch);
         }
         i += 1;
@@ -1575,7 +1769,8 @@ pub fn unit_strike_range(u: UnitDef) -> i32 {
     i32::from(u.range) + if u.is_lumbering() { 0 } else { i32::from(u.speed) }
 }
 
-/// Exact port of `minions-python`'s `unit_power` (with `ward=0, terrain_spawn=0`).
+/// Exact port of `minions-python`'s `unit_power` (bit-exact with spell-less `ward=0`;
+/// adds `(d - 1.0) * ward * 0.5` when `FLAG2_WARD` is set, matching `units.py:510`).
 pub fn unit_power(u: UnitDef) -> f64 {
     let a = if u.is_unsummon() {
         f64::from(u.unsummon_count()) * 2.0
@@ -1591,10 +1786,12 @@ pub fn unit_power(u: UnitDef) -> f64 {
     let blink = if u.is_blink() { 1.0 } else { 0.0 };
     let flying = if u.is_flying() { 1.0 } else { 0.0 };
     let lumbering = if u.is_lumbering() { 1.0 } else { 0.0 };
-    let core = (1.5 * a
-        + (a - 1.0) * flurry
-        + (1.0 + spawn * 0.5) * (s + d + (d - 2.0) * persistent * 0.75))
-        .max(0.1);
+    let dur_term = if u.is_ward() {
+        s + d + (d - 2.0) * persistent * 0.75 + (d - 1.0) * f64::from(u.ward()) * 0.5
+    } else {
+        s + d + (d - 2.0) * persistent * 0.75
+    };
+    let core = (1.5 * a + (a - 1.0) * flurry + (1.0 + spawn * 0.5) * dur_term).max(0.1);
     core * 3.0_f64.powi(r) * (2.0_f64 + 0.5 * blink).powf(s * (1.0 - lumbering) + 0.5 * flying)
 }
 
@@ -1752,6 +1949,11 @@ pub fn unit_design_similarity(left: UnitDef, right: UnitDef) -> f64 {
     };
     let keyword_mismatches = f64::from((kw_mask(left) ^ kw_mask(right)).count_ones());
     distance += 0.08 * keyword_mismatches;
+
+    if left.ward() != right.ward() {
+        let ward_delta = f64::from(i32::from(left.ward()) - i32::from(right.ward()));
+        distance += 0.06 * ward_delta * ward_delta;
+    }
 
     if left.is_persistent() != right.is_persistent() {
         let gmean = (ld * rd).sqrt();
@@ -1935,6 +2137,207 @@ pub fn generate_random_unit<R: Rng + ?Sized>(
     existing: &[UnitDef],
 ) -> UnitDef {
     generate_random_unit_capped(rng, turn_number, existing, u8::MAX)
+}
+
+fn generate_random_unit_candidate_spells<R: Rng + ?Sized>(
+    rng: &mut R,
+    turn_number: u32,
+) -> UnitDef {
+    let progress = unit_generation_progress(turn_number);
+    let raw_attack = sample_stat(rng, progress, 0.75, 0.35);
+    let defense = sample_stat(rng, progress, 0.70, 0.33);
+    let speed = sample_weighted_1_to_3(rng, [0.72, 0.23, 0.05], [0.28, 0.42, 0.30], progress);
+    let range = sample_weighted_1_to_3(rng, [0.82, 0.15, 0.03], [0.45, 0.35, 0.20], progress);
+
+    let keyword_chance = lerp(0.08, 0.30, progress);
+    let mut spawn = rng.gen::<f64>() < keyword_chance;
+    let persistent = rng.gen::<f64>() < keyword_chance;
+    let mut blink = rng.gen::<f64>() < keyword_chance;
+    if spawn && blink {
+        if rng.gen::<f64>() < 0.5 {
+            blink = false;
+        } else {
+            spawn = false;
+        }
+    }
+    let mut flurry = rng.gen::<f64>() < keyword_chance;
+    // Exact `minions-python/minions/rules/units.py:1206` ward roll (gated on `spells_enabled`).
+    let ward = rng.gen::<f64>() < keyword_chance;
+    let flying = rng.gen::<f64>() < keyword_chance;
+
+    let mut lumbering_chance = lerp(0.30, 0.08, progress);
+    if speed == 1 && range == 1 {
+        lumbering_chance /= 2.0;
+    }
+    let lumbering = rng.gen::<f64>() < lumbering_chance;
+
+    let special_attack_chance = lerp(0.10, 0.30, progress);
+    let stars: u8 = if raw_attack >= 3 && rng.gen::<f64>() < special_attack_chance {
+        1
+    } else if raw_attack >= 6 && flurry && rng.gen::<f64>() < special_attack_chance {
+        2
+    } else {
+        0
+    };
+    if stars == 1 || (stars == 0 && raw_attack == 1) {
+        flurry = false;
+    }
+
+    let make = |cost: u8, rebate: u8| {
+        let def = if stars > 0 {
+            UnitDef::new_unsummon_k(
+                cost, rebate, stars, defense, speed, range, lumbering, flying, persistent, spawn,
+                blink,
+            )
+        } else {
+            UnitDef::new(
+                cost, rebate, raw_attack, defense, speed, range, lumbering, flying, persistent,
+                spawn,
+            )
+            .with_keywords(flurry, blink)
+        };
+        def.with_ward(ward)
+    };
+
+    let draft = make(1, 0);
+    let target = GEN_ALPHA * unit_power(draft) * unit_generation_power_multiplier(turn_number);
+    let (cost, rebate) = sample_cost_rebate(target, rng);
+    make(cost, rebate)
+}
+
+fn generate_accepted_random_unit_candidate_spells<R: Rng + ?Sized>(
+    rng: &mut R,
+    turn_number: u32,
+) -> UnitDef {
+    let mut best_fallback: Option<(f64, UnitDef)> = None;
+    for _ in 0..=MAX_RANDOM_UNIT_REROLLS {
+        let candidate = generate_random_unit_candidate_spells(rng, turn_number);
+        let reroll_prob =
+            random_unit_reroll_probability(candidate.cost, candidate.rebate, turn_number);
+        if rng.gen::<f64>() >= reroll_prob {
+            return candidate;
+        }
+        match best_fallback {
+            Some((best_p, _)) if reroll_prob >= best_p => {}
+            _ => best_fallback = Some((reroll_prob, candidate)),
+        }
+    }
+    best_fallback.expect("at least one candidate tried").1
+}
+
+fn generate_accepted_random_unit_candidate_capped_spells<R: Rng + ?Sized>(
+    rng: &mut R,
+    turn_number: u32,
+    max_cost: u8,
+) -> UnitDef {
+    if max_cost == u8::MAX {
+        return generate_accepted_random_unit_candidate_spells(rng, turn_number);
+    }
+    let mut best: Option<UnitDef> = None;
+    for _ in 0..8 {
+        let candidate = generate_accepted_random_unit_candidate_spells(rng, turn_number);
+        if candidate.cost <= max_cost {
+            return candidate;
+        }
+        if best.is_none_or(|b| candidate.cost < b.cost) {
+            best = Some(candidate);
+        }
+    }
+    for _ in 0..16 {
+        let candidate = generate_accepted_random_unit_candidate_spells(rng, 1);
+        if candidate.cost <= max_cost {
+            return candidate;
+        }
+        if best.is_none_or(|b| candidate.cost < b.cost) {
+            best = Some(candidate);
+        }
+    }
+    let mut fallback = best.expect("at least one candidate tried");
+    let capped_cost = max_cost.max(1);
+    if fallback.cost > capped_cost {
+        fallback.cost = capped_cost;
+        if fallback.rebate >= fallback.cost {
+            fallback.rebate = fallback.cost - 1;
+        }
+    }
+    fallback
+}
+
+/// Spell-Era random unit generator with `ward` roll (`units.py:1206`) and `cost <= max_cost`.
+/// Strictly separate from [`generate_random_unit_capped`] so spell-less RNG stays bit-exact.
+pub fn generate_random_unit_capped_spells<R: Rng + ?Sized>(
+    rng: &mut R,
+    turn_number: u32,
+    existing: &[UnitDef],
+    max_cost: u8,
+) -> UnitDef {
+    if existing.is_empty() {
+        return generate_accepted_random_unit_candidate_capped_spells(rng, turn_number, max_cost);
+    }
+    let mut candidates = [UnitDef::EMPTY; NOVELTY_CANDIDATE_COUNT];
+    for c in candidates.iter_mut() {
+        *c = generate_accepted_random_unit_candidate_capped_spells(rng, turn_number, max_cost);
+    }
+    select_least_similar_unit_design(&candidates, existing)
+}
+
+/// Spell-Era random unit generator with `ward` roll (`units.py:1206`), strictly gated on `spells_enabled`.
+pub fn generate_random_unit_spells<R: Rng + ?Sized>(
+    rng: &mut R,
+    turn_number: u32,
+    existing: &[UnitDef],
+) -> UnitDef {
+    generate_random_unit_capped_spells(rng, turn_number, existing, u8::MAX)
+}
+
+/// Spell-Era roster sampler using [`CATALOG_SPELLS`] and [`generate_random_unit_capped_spells`]
+/// (`spells_enabled == true`), keeping [`sample_roster`] 100% bit-exact for spell-less games.
+pub fn sample_roster_spells<R: Rng + ?Sized>(
+    rng: &mut R,
+    kind: RosterKind,
+) -> (RosterRef, [u32; 2]) {
+    match kind {
+        RosterKind::Catalog => {
+            let k = rng.gen_range(4..=12usize);
+            let mut pool: Vec<UnitDef> = CATALOG_SPELLS.iter().map(|e| e.def).collect();
+            shuffle_slice(rng, &mut pool);
+            pool.truncate(k);
+            pool.sort_by(|a, b| {
+                unit_power(*a)
+                    .total_cmp(&unit_power(*b))
+                    .then_with(|| a.cost.cmp(&b.cost))
+            });
+            let (roster, assigned) = place_shuffled(rng, &pool);
+            let avail = sample_avail_stratified(rng, &assigned);
+            (roster, avail)
+        }
+        RosterKind::Random => {
+            let r: f64 = rng.gen();
+            let k = if r < 0.80 {
+                rng.gen_range(4..=10usize)
+            } else if r < 0.90 {
+                rng.gen_range(2..=3usize)
+            } else {
+                rng.gen_range(11..=12usize)
+            };
+            let base_turn = rng.gen_range(1..=24u32);
+            let mut chosen = Vec::with_capacity(k);
+            for _ in 0..k {
+                let turn_number = rng.gen_range(base_turn..=(base_turn + 6).min(30));
+                let u = generate_random_unit_capped_spells(rng, turn_number, &chosen, 8);
+                chosen.push(u);
+            }
+            chosen.sort_by(|a, b| {
+                unit_power(*a)
+                    .total_cmp(&unit_power(*b))
+                    .then_with(|| a.cost.cmp(&b.cost))
+            });
+            let (roster, assigned) = place_shuffled(rng, &chosen);
+            let avail = sample_avail_stratified(rng, &assigned);
+            (roster, avail)
+        }
+        _ => sample_roster(rng, kind),
+    }
 }
 
 // ── Roster sampling (#1228 §5, #1375 §1) ─────────────────────────────────────
@@ -2277,15 +2680,18 @@ mod tests {
 
     use super::{
         asym4_kw_vs_rg_roster, classic_roster, generate_random_unit, generate_random_unit_capped,
-        price_expression, sample_avail_stratified, sample_necros, sample_roster,
-        select_least_similar_unit_design, unit_power, Attack, NecroKind, NecroSpec, RosterKind,
-        Unit, UnitDef, UnitTable, ADOPTED_CATALOG, BASE_EXTRA_UNITS, CAT_CERBERUS, CAT_GARGOYLE,
-        CAT_HAUNT, CAT_HORROR, CAT_SORCERER, CAT_VOID, CAT_WIGHT, CLASSIC_AVAIL, CLASSIC_GHOST,
-        CLASSIC_SERPENT, CLASSIC_SKELETON, CLASSIC_UNIT_TABLE, CLASSIC_WARG, DEF_NECROMANCER,
-        DEF_ZOMBIE, D_UNIT, FLAG2_BLINK, FLAG2_FLURRY, FLAG_FLYING, FLAG_LUMBERING, FLAG_NECRO,
-        FLAG_OCCUPIED, FLAG_PERSISTENT, FLAG_SPAWN, FLAG_UNSUMMON, MAX_ROSTER_SLOTS, NECRO_ARCANE,
-        NECRO_BASE_FLAGS, NECRO_BASIC, NECRO_CATALOG, NECRO_DEADLY, NECRO_FLURRY, NECRO_MOUNTED,
-        NECRO_RANGED, NECRO_ZOMBIE, NUM_BUYABLE, NUM_UNITS, TECHLINE_UNITS,
+        generate_random_unit_spells, price_expression, sample_avail_stratified, sample_necros,
+        sample_roster, sample_roster_spells, select_least_similar_unit_design,
+        unit_design_similarity, unit_power, Attack, NecroKind, NecroSpec, RosterKind, Unit,
+        UnitDef, UnitTable, ADOPTED_CATALOG, ADV_NECROS_FULL, ALL_ADV_NECROS_WAVE1_MASK,
+        BASE_EXTRA_UNITS, CATALOG_SPELLS, CAT_CERBERUS, CAT_GARGOYLE, CAT_HAUNT, CAT_HORROR,
+        CAT_SORCERER, CAT_VOID, CAT_WIGHT, CLASSIC_AVAIL, CLASSIC_GHOST, CLASSIC_SERPENT,
+        CLASSIC_SKELETON, CLASSIC_UNIT_TABLE, CLASSIC_WARG, DEF_NECROMANCER, DEF_ZOMBIE, D_UNIT,
+        D_UNIT_SPELLS, FLAG2_BLINK, FLAG2_FLURRY, FLAG2_INF_MANA, FLAG2_WARD, FLAG_FLYING,
+        FLAG_LUMBERING, FLAG_NECRO, FLAG_OCCUPIED, FLAG_PERSISTENT, FLAG_SPAWN, FLAG_UNSUMMON,
+        MAX_ROSTER_SLOTS, NECRO_ARCANE, NECRO_BASE_FLAGS, NECRO_BASIC, NECRO_CATALOG, NECRO_DEADLY,
+        NECRO_FLURRY, NECRO_MANA, NECRO_MOUNTED, NECRO_RANGED, NECRO_TERRAIN, NECRO_ZOMBIE,
+        NUM_BUYABLE, NUM_UNITS, N_ADV_NECROS_FULL, TECHLINE_UNITS,
     };
 
     #[test]
@@ -2989,5 +3395,65 @@ mod tests {
             }
         }
         assert!(saw.iter().all(|&b| b), "must cover all 4 regimes: {saw:?}");
+    }
+
+    #[test]
+    fn spell_era_units_ward_necro_mana_and_stat_vec_16() {
+        assert_eq!(D_UNIT_SPELLS, 16);
+        assert_eq!(N_ADV_NECROS_FULL, 8);
+        assert_eq!(ALL_ADV_NECROS_WAVE1_MASK, 0x7F);
+        assert_eq!(ADV_NECROS_FULL[6], NECRO_MANA);
+        assert_eq!(ADV_NECROS_FULL[7], NECRO_TERRAIN);
+        assert!(NECRO_MANA.is_valid());
+        assert!(NECRO_MANA.def.is_inf_mana());
+        assert_eq!(NECRO_MANA.def.defense, 10);
+        assert_eq!(NECRO_MANA.base_income, 2);
+        assert_eq!(NECRO_MANA.extra_zombies, 0);
+        assert_eq!(NECRO_MANA.name(), "mana");
+        assert_eq!(NecroSpec::from_name("mana"), Some(NECRO_MANA));
+        assert_eq!(NECRO_MANA.adv_slot(), None);
+        assert_eq!(NECRO_MANA.adv_slot_full(), Some(6));
+        assert_eq!(NECRO_TERRAIN.adv_slot_full(), Some(7));
+
+        // Non-necro slot must reject FLAG2_INF_MANA, accept FLAG2_WARD.
+        let mut bad_inf = CLASSIC_GHOST;
+        bad_inf.flags2 |= FLAG2_INF_MANA;
+        assert!(!bad_inf.is_valid_slot());
+        let ward_ghost = CLASSIC_GHOST.with_ward(true);
+        assert!(ward_ghost.is_valid_slot());
+        assert_eq!(ward_ghost.flags2 & FLAG2_WARD, FLAG2_WARD);
+        assert_eq!(ward_ghost.to_unit_stats().ward, 1);
+        assert_eq!(ward_ghost.to_stat_vec_16()[15], 1.0);
+        assert_eq!(CLASSIC_GHOST.to_stat_vec_16()[15], 0.0);
+
+        // CATALOG_SPELLS grants FLAG2_WARD strictly to ghost, gargoyle, horror.
+        for (i, (plain, sp)) in ADOPTED_CATALOG.iter().zip(CATALOG_SPELLS.iter()).enumerate() {
+            assert_eq!(plain.name, sp.name);
+            let want_ward = matches!(sp.name, "ghost" | "gargoyle" | "horror");
+            assert!(!plain.def.is_ward(), "ADOPTED_CATALOG[{i}] must stay ward=0");
+            assert_eq!(sp.def.is_ward(), want_ward, "CATALOG_SPELLS[{i}]={}", sp.name);
+        }
+
+        // unit_power and unit_design_similarity honor ward.
+        assert!(unit_power(ward_ghost) > unit_power(CLASSIC_GHOST));
+        assert!(unit_design_similarity(ward_ghost, CLASSIC_GHOST) < unit_design_similarity(CLASSIC_GHOST, CLASSIC_GHOST));
+
+        // generate_random_unit_spells produces ward units; spell-less generator stays ward=0.
+        let mut rng_plain = ChaCha8Rng::seed_from_u64(0x5EED_0001);
+        let mut rng_sp = ChaCha8Rng::seed_from_u64(0x5EED_0001);
+        let mut saw_ward = false;
+        for t in 1..=120u32 {
+            let up = generate_random_unit(&mut rng_plain, (t % 30) + 1, &[]);
+            assert!(!up.is_ward(), "spell-less random unit must never roll ward");
+            let us = generate_random_unit_spells(&mut rng_sp, (t % 30) + 1, &[]);
+            assert!(us.is_valid_slot());
+            if us.is_ward() {
+                saw_ward = true;
+            }
+        }
+        assert!(saw_ward, "expected ward units in generate_random_unit_spells");
+
+        let (roster_sp, _) = sample_roster_spells(&mut rng_sp, RosterKind::Random);
+        assert!(roster_sp.occupied_mask > 3);
     }
 }

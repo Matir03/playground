@@ -47,11 +47,12 @@ use crate::game::{
     MAX_CYCLE, MOVED,
 };
 use crate::map::{dist, NEIGHBORS, NO_CELL, NUM_CELLS};
+use crate::spells::UnitDur;
 use crate::steps::{Stage, StepState};
 use crate::tally::{add, DIS, INC, LEGAL, MOVE_PASS as TALLY_MOVE_PASS};
 use crate::turn::{
-    kill_damage_against, move_dest_opt, offset_index, TurnSpec, MOVE_EXILE, NO_MOVE, TARGET_KILL,
-    TARGET_STAY, TARGET_UNSUMMON,
+    kill_damage_against_cells, move_dest_opt, offset_index, TurnSpec, MOVE_EXILE, NO_MOVE,
+    TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
 #[cfg(test)]
 use crate::turn::{MOVE_DEST, N_OFFSETS};
@@ -260,7 +261,7 @@ impl Root {
         let mut reach = Vec::with_capacity(friends.len());
         let mut at_cell: Vec<Vec<(u16, u16)>> = vec![Vec::new(); NUM_CELLS];
         for (fi, f) in friends.iter().enumerate() {
-            let st = base.stats_for(base.side, f.unit);
+            let st = base.effective_stats_at(f.cell);
             // dests[c] = minimal blocker sets for ending on c
             let mut sets: Vec<Option<Vec<Bb>>> = vec![None; NUM_CELLS];
             sets[f.cell as usize] = Some(vec![0]);
@@ -315,9 +316,10 @@ impl Root {
         let mut friend_is_unsummon: u128 = 0;
         let mut multi_mask: u128 = 0;
         for (fi, f) in friends.iter().enumerate() {
-            let st = base.stats_for(base.side, f.unit);
+            let st = base.effective_stats_at(f.cell);
             let cap = match st.attack {
-                Attack::Damage(d) if st.flurry => d.max(1),
+                Attack::Damage(0) => 0,
+                Attack::Damage(d) if st.flurry => d,
                 Attack::Unsummon(k) => {
                     friend_is_unsummon |= bit(fi as u8);
                     k.max(1)
@@ -352,7 +354,7 @@ impl Root {
         }
         let max_friend_range = friends
             .iter()
-            .map(|f| base.stats_for(base.side, f.unit).range)
+            .map(|f| base.effective_stats_at(f.cell).range)
             .max()
             .unwrap_or(1);
         let mut eslot_blk_bb = Vec::with_capacity(enemies.len());
@@ -367,7 +369,7 @@ impl Root {
                     let g = friend_at[h as usize];
                     for &(f, di) in &at_cell[h as usize] {
                         let fr = friends[f as usize];
-                        let fst = base.stats_for(base.side, fr.unit);
+                        let fst = base.effective_stats_at(fr.cell);
                         if max_friend_range > 1 && dist(h, en.cell) > u32::from(fst.range) {
                             continue;
                         }
@@ -375,8 +377,8 @@ impl Root {
                             continue;
                         }
                         let (kd, un) = (
-                            kill_dmg(base, fr.unit, en.unit),
-                            can_unsummon(base, fr.unit, en.unit),
+                            kill_dmg(base, fr.cell, en.cell),
+                            can_unsummon(base, fr.cell, en.cell),
                         );
                         if kd > 0 || un {
                             let is_free = has(free_bb[f as usize], h);
@@ -535,18 +537,19 @@ enum Mode {
     Either,
 }
 
-/// Damage `f` contributes toward killing `e` (0: none; an unsummon on a non-persistent unit is not a kill).
-fn kill_dmg(base: &MinionsState, f: Unit, e: Unit) -> u32 {
-    u32::from(kill_damage_against(base, base.side, f, 1 - base.side, e))
+/// Damage friend on `f_cell` contributes toward killing enemy on `e_cell` (0: none;
+/// an unsummon on a non-persistent unit is not a kill). Honors active durations (`W6`).
+fn kill_dmg(base: &MinionsState, f_cell: u8, e_cell: u8) -> u32 {
+    u32::from(kill_damage_against_cells(base, f_cell, e_cell))
 }
 
-fn can_unsummon(base: &MinionsState, f: Unit, e: Unit) -> bool {
-    matches!(base.stats_for(base.side, f).attack, Attack::Unsummon(_))
-        && !base.stats_for(1 - base.side, e).persistent
+fn can_unsummon(base: &MinionsState, f_cell: u8, e_cell: u8) -> bool {
+    matches!(base.effective_stats_at(f_cell).attack, Attack::Unsummon(_))
+        && !base.effective_stats_at(e_cell).persistent
 }
 
-fn need(base: &MinionsState, e: Unit) -> u32 {
-    u32::from(base.stats_for(1 - base.side, e).defense)
+fn need(base: &MinionsState, e_cell: u8) -> u32 {
+    u32::from(base.effective_stats_at(e_cell).defense)
 }
 
 /// True if friend `f` can be exiled under `q` (`allow_exile`, non-necromancer, not committed to end on a hex).
@@ -634,7 +637,7 @@ fn removable_in(
 ) -> bool {
     let en = root.enemies[e];
     let alive_enemies = root.base.side_bb(1 - root.base.side) & !dead;
-    let en_need = need(&root.base, en.unit);
+    let en_need = need(&root.base, en.cell);
     let mut total_non_exile = 0u32;
     let mut total_exile = 0u32;
     let mut exile_seen: u128 = 0;
@@ -700,11 +703,11 @@ fn removable(root: &Root, q: &Query, e: usize, dead: Bb, kill: bool, unsummon: b
     removable_in(root, q, e, dead, committed_stay_bb(root, q), kill, unsummon, false)
 }
 
-fn modes(base: &MinionsState, f: Fate, u: Unit) -> (bool, bool) {
+fn modes(base: &MinionsState, f: Fate, e_cell: u8) -> (bool, bool) {
     match f {
         Fate::Kill => (true, false),
         Fate::Unsummon => (false, true),
-        Fate::Open => (true, !base.stats_for(1 - base.side, u).persistent),
+        Fate::Open => (true, !base.effective_stats_at(e_cell).persistent),
         Fate::Stay => (false, false),
     }
 }
@@ -927,13 +930,13 @@ fn occupancy_fix_in(
                 }
             }
             let en = root.enemies[e];
-            let (kl, un) = modes(&root.base, q.fate[e], en.unit);
+            let (kl, un) = modes(&root.base, q.fate[e], en.cell);
             let (mut total, mut exile_total, mut uns) = (0u32, 0u32, false);
             let mut exile_seen: u128 = 0;
             // (2026-11-15) the enemy's precomputed slots ([`Root::eslots`]: neighbour hexes in order, the lumbering
             // test and the zero-damage slots done) in runs per hex; stops once removable (the verdict is the same)
             let sl = &root.eslots[e];
-            let nd = need(&root.base, en.unit);
+            let nd = need(&root.base, en.cell);
             let mut i = 0;
             while i < sl.len() && (kl || un) {
                 let h = sl[i].h;
@@ -1032,7 +1035,7 @@ fn layers_in(root: &Root, q: &Query, win_only: bool) -> (Vec<u8>, Bb) {
             if layer[e] != u8::MAX || q.fate[e] == Fate::Stay {
                 continue;
             }
-            let (kl, un) = modes(&root.base, q.fate[e], root.enemies[e].unit);
+            let (kl, un) = modes(&root.base, q.fate[e], root.enemies[e].cell);
             if removable_in(root, q, e, dead, stay_occ, kl, un, win_only) {
                 layer[e] = k;
                 fresh |= bit(root.enemies[e].cell);
@@ -1147,7 +1150,7 @@ fn relaxed_slots_in(
 ) {
     out.clear();
     let en = root.enemies[e];
-    let en_need = need(&root.base, en.unit);
+    let en_need = need(&root.base, en.cell);
     let committed = committed_all_bb(q);
     let committed_stay = committed_stay_bb(root, q);
     let blk_h = if win_only { committed_stay } else { committed };
@@ -1252,7 +1255,7 @@ fn deficiency_in(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb,
         let hexes: Bb = slots.iter().fold(0, |b, s| b | bit(s.1));
         let any_exile = slots.iter().any(|&(f, _, _)| can_ex[f]);
         let need_e = match mode {
-            Mode::Kill | Mode::Either => need(&root.base, root.enemies[e].unit),
+            Mode::Kill | Mode::Either => need(&root.base, root.enemies[e].cell),
             Mode::Unsummon => 1,
         };
         let mut m = 0u32;
@@ -1444,7 +1447,7 @@ fn deficiency_in(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb,
         let needed: u32 = members
             .iter()
             .map(|&ti| match targets[ti].1 {
-                Mode::Kill | Mode::Either => need(&root.base, root.enemies[targets[ti].0].unit),
+                Mode::Kill | Mode::Either => need(&root.base, root.enemies[targets[ti].0].cell),
                 Mode::Unsummon => 1,
             })
             .sum();
@@ -1496,7 +1499,7 @@ fn deficiency_in(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb,
                                 continue;
                             }
                             let (e, mode) = targets[ti];
-                            let pers = root.base.stats_for(1 - root.base.side, root.enemies[e].unit).persistent;
+                            let pers = root.base.effective_stats_at(root.enemies[e].cell).persistent;
                             let sv = match mode {
                                 Mode::Unsummon => 1,
                                 Mode::Kill => u32::from(pers),
@@ -1504,7 +1507,7 @@ fn deficiency_in(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb,
                                     if pers {
                                         1
                                     } else {
-                                        need(&root.base, root.enemies[e].unit)
+                                        need(&root.base, root.enemies[e].cell)
                                     }
                                 }
                             };
@@ -1740,7 +1743,7 @@ fn move_needs_mask(root: &Root, f: usize, h: u8, b: Bb) -> (u128, u128) {
 }
 
 fn mode_for(root: &Root, q: &Query, e: usize, layer_dead: Bb) -> Option<Mode> {
-    let u = root.enemies[e].unit;
+    let e_cell = root.enemies[e].cell;
     match q.fate[e] {
         Fate::Kill => Some(Mode::Kill),
         Fate::Unsummon => Some(Mode::Unsummon),
@@ -1748,7 +1751,7 @@ fn mode_for(root: &Root, q: &Query, e: usize, layer_dead: Bb) -> Option<Mode> {
         Fate::Open => {
             if removable(root, q, e, layer_dead, true, false) {
                 Some(Mode::Kill)
-            } else if !root.base.stats_for(1 - root.base.side, u).persistent {
+            } else if !root.base.effective_stats_at(e_cell).persistent {
                 Some(Mode::Unsummon)
             } else {
                 Some(Mode::Kill)
@@ -1762,7 +1765,7 @@ type Slot = (usize, u8, u32, Bb);
 
 fn need_of(root: &Root, e: usize, mode: Mode) -> u32 {
     match mode {
-        Mode::Kill | Mode::Either => need(&root.base, root.enemies[e].unit),
+        Mode::Kill | Mode::Either => need(&root.base, root.enemies[e].cell),
         Mode::Unsummon => 1,
     }
 }
@@ -2513,7 +2516,7 @@ fn construct_in(
             if q.fate[e] == Fate::Stay {
                 continue;
             }
-            let (kl, un) = modes(&root.base, q.fate[e], en.unit);
+            let (kl, un) = modes(&root.base, q.fate[e], en.cell);
             for &slot in &root.eslots[e] {
                 let f = slot.f as usize;
                 let h = slot.h;
@@ -2864,26 +2867,26 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
                       f: usize,
                       e: usize|
      -> Result<(), &'static str> {
-        let (fsd, u) = s.piece_at(from).ok_or("attacker missing")?;
-        if !s.can_attack_piece(from, u) || dist(from, tc) > u32::from(s.stats_for(fsd, u).range) {
+        let (_, u) = s.piece_at(from).ok_or("attacker missing")?;
+        let st = s.effective_stats_at(from);
+        if !s.can_attack_piece(from, u) || dist(from, tc) > u32::from(st.range) {
             return Err("attack not possible");
         }
         if root.friend_multi_cap[f] > 1 {
-            let st = s.stats_for(fsd, u);
             let spend = d.spend_on(f, e);
             if st.flurry && matches!(st.attack, Attack::Damage(_)) {
-                let (tsd, tu) = s.piece_at(tc).ok_or("target missing")?;
-                let tgt_rem = s.stats_for(tsd, tu).defense.saturating_sub(s.damage_on(tc));
+                let _ = s.piece_at(tc).ok_or("target missing")?;
+                let tgt_rem = s.effective_stats_at(tc).defense.saturating_sub(s.damage_on(tc));
                 let rem = s.remaining_attack_capacity(from, u);
                 let deal = if spend > 0 {
-                    spend.min(rem).min(tgt_rem)
+                    (u16::from(spend.min(rem)).min(tgt_rem)) as u8
                 } else {
-                    rem.min(tgt_rem)
+                    (u16::from(rem).min(tgt_rem)) as u8
                 };
                 if deal == 0 {
                     return Err("attack not possible");
                 }
-                let mv = if deal == rem.min(tgt_rem) {
+                let mv = if u16::from(deal) == u16::from(rem).min(tgt_rem) {
                     MinionsMove::Attack { from, to: tc }
                 } else {
                     MinionsMove::AttackSplit {
@@ -3222,7 +3225,7 @@ fn implied_targets(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dead: 
         return (all, 0);
     }
     let open_mode = |x: usize| {
-        if root.base.stats_for(1 - root.base.side, root.enemies[x].unit).persistent {
+        if root.base.effective_stats_at(root.enemies[x].cell).persistent {
             Mode::Kill
         } else {
             Mode::Either
@@ -3342,7 +3345,7 @@ fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     }
     let mut per: Vec<(u32, Vec<(usize, u8, u32, bool)>)> = Vec::with_capacity(targets.len());
     for (e, m, sl) in raw_per {
-        let e_pers = root.base.stats_for(1 - root.base.side, root.enemies[e].unit).persistent;
+        let e_pers = root.base.effective_stats_at(root.enemies[e].cell).persistent;
         // For non-overlapping exilable friends: any hex not in `non_ex_orig` can never conflict with
         // `stay_h` and dominates all other hexes of that friend on this target (encoded with `NO_CELL`).
         // Overlapping multi-attackers keep all distinct hexes so the single-hex lock stays exact.
@@ -3857,8 +3860,8 @@ fn blocker_assignment_with_bufs(
     }
     fn push_target(cx: &Cx, s: &mut St, e: usize, m: Mode) {
         let (root, en) = (cx.root, cx.root.enemies[e]);
-        let en_need = need(&root.base, en.unit);
-        let en_pers = root.base.stats_for(1 - root.base.side, en.unit).persistent;
+        let en_need = need(&root.base, en.cell);
+        let en_pers = root.base.effective_stats_at(en.cell).persistent;
         let s0 = s.slots.len();
         // (2026-11-15) [`relaxed_slots`] fused in: one pass over each slot's blocker sets (every alternative kept
         // here passes its "some set open" tests, so a slot it drops would have no alternative here either; the
@@ -4007,7 +4010,7 @@ fn blocker_assignment_with_bufs(
         match cx.q.fate[x] {
             Fate::Kill => Mode::Kill,
             Fate::Unsummon => Mode::Unsummon,
-            _ if cx.root.base.stats_for(1 - cx.root.base.side, cx.root.enemies[x].unit).persistent => Mode::Kill,
+            _ if cx.root.base.effective_stats_at(cx.root.enemies[x].cell).persistent => Mode::Kill,
             _ => Mode::Either,
         }
     }
@@ -4684,7 +4687,7 @@ fn blocker_assignment_with_bufs(
                 let m = match q.fate[e] {
                     Fate::Kill => Mode::Kill,
                     Fate::Unsummon => Mode::Unsummon,
-                    _ if root.base.stats_for(1 - root.base.side, root.enemies[e].unit).persistent => Mode::Kill,
+                    _ if root.base.effective_stats_at(root.enemies[e].cell).persistent => Mode::Kill,
                     _ => Mode::Either,
                 };
                 check_enemy(e, m, &mut once_h, &mut overlap_multi);
@@ -6417,12 +6420,14 @@ struct CtxBaseEntry {
     water: Bb,
     cells: [u8; NUM_CELLS],
     pstate: [u8; NUM_CELLS],
+    spells_enabled: bool,
+    spell_board: Option<Box<([UnitDur; NUM_CELLS], [u16; NUM_CELLS])>>,
 }
 
 impl CtxBaseEntry {
     #[inline]
     fn matches(&self, base: &MinionsState) -> bool {
-        self.side == base.side
+        if !(self.side == base.side
             && self.necros == base.necros
             && self.adv_necro_sel == base.adv_necro_sel
             && self.necros_used == base.necros_used
@@ -6433,10 +6438,29 @@ impl CtxBaseEntry {
             && self.water == base.water
             && self.cells == base.cells
             && self.pstate == base.pstate
+            && self.spells_enabled == base.spells_enabled)
+        {
+            return false;
+        }
+        if !self.spells_enabled {
+            return true;
+        }
+        match (self.spell_board.as_deref(), base.spells.as_deref()) {
+            (Some((durs, dmg)), Some(sp)) => *durs == sp.unit_durs && *dmg == sp.dmg_hi,
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     #[inline]
     fn from_state(base: &MinionsState, key: u128) -> Self {
+        let spell_board = if base.spells_enabled {
+            base.spells
+                .as_deref()
+                .map(|sp| Box::new((sp.unit_durs, sp.dmg_hi)))
+        } else {
+            None
+        };
         Self {
             key,
             side: base.side,
@@ -6450,6 +6474,8 @@ impl CtxBaseEntry {
             water: base.water,
             cells: base.cells,
             pstate: base.pstate,
+            spells_enabled: base.spells_enabled,
+            spell_board,
         }
     }
 }
@@ -6576,7 +6602,6 @@ fn offset_to(from: u8, to: u8) -> u8 {
 #[derive(Clone, Copy)]
 struct FateMover {
     cell: u8,
-    unit: Unit,
     range: u8,
     raw_reach: Bb,
 }
@@ -6633,12 +6658,12 @@ impl FateTryCtx {
         let mut max_friend_range: u8 = 0;
         let mut movers = Vec::new();
         for p in cells(mine) {
-            let Some((fsd, u)) = end.piece_at(p) else { continue };
+            let Some((_, u)) = end.piece_at(p) else { continue };
             if !end.can_attack_piece(p, u) {
                 continue;
             }
             can_atk_here |= bit(p);
-            let ust = end.stats_for(fsd, u);
+            let ust = end.effective_stats_at(p);
             let r = ust.range;
             if r > max_friend_range {
                 max_friend_range = r;
@@ -6647,7 +6672,7 @@ impl FateTryCtx {
             if !ust.lumbering && end.can_move_piece(p) && wit.moves[p as usize] != NO_MOVE {
                 let raw_reach = move_reach_raw_fast(end, p, enemies, ust.flying, ust.speed);
                 any_threat_bb |= dilate_range(raw_reach & !enemies, r);
-                movers.push(FateMover { cell: p, unit: u, range: r, raw_reach });
+                movers.push(FateMover { cell: p, range: r, raw_reach });
             }
         }
         Self {
@@ -6666,7 +6691,7 @@ impl FateTryCtx {
         c: u8,
         v: u8,
     ) -> Option<(TurnSpec, MinionsState)> {
-        let (side, eu) = end.piece_at(c)?;
+        let (side, _) = end.piece_at(c)?;
         if side == end.side {
             return None;
         }
@@ -6677,7 +6702,7 @@ impl FateTryCtx {
             return Some((w, end.clone()));
         }
         let unsummon = v == TARGET_UNSUMMON;
-        let est = end.stats_for(side, eu);
+        let est = end.effective_stats_at(c);
         if est.necromancer || (unsummon && est.persistent) {
             return None;
         }
@@ -6689,7 +6714,6 @@ impl FateTryCtx {
             end,
             c,
             v,
-            eu,
             unsummon,
             self.empty,
             self.can_atk_here,
@@ -6705,14 +6729,13 @@ fn fate_try_exec(
     end: &MinionsState,
     c: u8,
     v: u8,
-    eu: Unit,
     unsummon: bool,
     empty: Bb,
     can_atk_here: Bb,
     max_r: u8,
     movers: &[FateMover],
 ) -> Option<(TurnSpec, MinionsState)> {
-    let est = end.stats_for(1 - end.side, eu);
+    let est = end.effective_stats_at(c);
     let need_dmg = if unsummon {
         1u32
     } else {
@@ -6731,16 +6754,18 @@ fn fate_try_exec(
     let mut here_dmg = 0u32;
     let mut here_mask: Bb = 0;
     for h in cells(can_atk_here & ring_max) {
-        let Some((fsd, u)) = end.piece_at(h) else { continue };
+        if end.piece_at(h).is_none() {
+            continue;
+        }
         let dmg = if unsummon {
-            u32::from(can_unsummon(end, u, eu))
+            u32::from(can_unsummon(end, h, c))
         } else {
-            u32::from(end.remaining_kill_damage_against(h, u, eu))
+            u32::from(end.remaining_kill_damage_against_cell(h, c))
         };
         if dmg == 0 {
             continue;
         }
-        let r = end.stats_for(fsd, u).range;
+        let r = end.effective_stats_at(h).range;
         let in_r = if (r as usize) < 4 {
             has(ring_by_r[r as usize], h)
         } else {
@@ -6780,9 +6805,9 @@ fn fate_try_exec(
                     continue;
                 }
                 let dmg = if unsummon {
-                    u32::from(can_unsummon(end, m.unit, eu))
+                    u32::from(can_unsummon(end, m.cell, c))
                 } else {
-                    u32::from(end.remaining_kill_damage_against(m.cell, m.unit, eu))
+                    u32::from(end.remaining_kill_damage_against_cell(m.cell, c))
                 };
                 if dmg == 0 {
                     continue;
@@ -6849,7 +6874,7 @@ fn fate_try_exec(
 /// a removal by attacks from friends standing next to it, then by friends that have not acted moving next to it and
 /// attacking (a non-lumbering one). Returns the child's witness and context.
 pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(TurnSpec, MinionsState)> {
-    let (side, eu) = end.piece_at(c)?;
+    let (side, _) = end.piece_at(c)?;
     if side == end.side {
         return None;
     }
@@ -6860,7 +6885,7 @@ pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(Tur
         return Some((w, end.clone()));
     }
     let unsummon = v == TARGET_UNSUMMON;
-    let est = end.stats_for(side, eu);
+    let est = end.effective_stats_at(c);
     if est.necromancer || (unsummon && est.persistent) {
         return None;
     }
@@ -6869,12 +6894,12 @@ pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(Tur
     let mut max_r: u8 = 0;
     let mut cand_movers: Bb = 0;
     for p in cells(mine) {
-        let Some((fsd, u)) = end.piece_at(p) else { continue };
+        let Some((_, u)) = end.piece_at(p) else { continue };
         if !end.can_attack_piece(p, u) {
             continue;
         }
         can_atk_here |= bit(p);
-        let ust = end.stats_for(fsd, u);
+        let ust = end.effective_stats_at(p);
         if ust.range > max_r {
             max_r = ust.range;
         }
@@ -6882,9 +6907,9 @@ pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(Tur
             && end.can_move_piece(p)
             && wit.moves[p as usize] != NO_MOVE
             && (if unsummon {
-                can_unsummon(end, u, eu)
+                can_unsummon(end, p, c)
             } else {
-                end.remaining_kill_damage_against(p, u, eu) > 0
+                end.remaining_kill_damage_against_cell(p, c) > 0
             })
         {
             cand_movers |= bit(p);
@@ -6894,15 +6919,14 @@ pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(Tur
         return None;
     }
     let empty = end.empty_bb();
-    let mut movers_buf = [FateMover { cell: 0, unit: Unit::ZOMBIE, range: 0, raw_reach: 0 }; NUM_CELLS];
+    let mut movers_buf = [FateMover { cell: 0, range: 0, raw_reach: 0 }; NUM_CELLS];
     let mut n_movers = 0usize;
     if cand_movers != 0 {
         let enemies = end.side_bb(1 - end.side);
         for p in cells(cand_movers) {
-            let (fsd, u) = end.piece_at(p).expect("friendly mover");
-            let ust = end.stats_for(fsd, u);
+            let ust = end.effective_stats_at(p);
             let raw_reach = move_reach_raw_fast(end, p, enemies, ust.flying, ust.speed);
-            movers_buf[n_movers] = FateMover { cell: p, unit: u, range: ust.range, raw_reach };
+            movers_buf[n_movers] = FateMover { cell: p, range: ust.range, raw_reach };
             n_movers += 1;
         }
     }
@@ -6911,7 +6935,6 @@ pub fn fate_try(wit: &TurnSpec, end: &MinionsState, c: u8, v: u8) -> Option<(Tur
         end,
         c,
         v,
-        eu,
         unsummon,
         empty,
         can_atk_here,
@@ -6940,19 +6963,17 @@ fn exile_reach_bb(base: &MinionsState, wit: &TurnSpec) -> Bb {
     }
     let mut area = ex;
     for c in cells(ex) {
-        if let Some((fsd, u)) = base.piece_at(c) {
-            if base.can_move_piece(c) {
-                let st = base.stats_for(fsd, u);
-                if st.flying {
-                    area |= flying_reach_ball(c, st.speed);
+        if base.piece_at(c).is_some() && base.can_move_piece(c) {
+            let st = base.effective_stats_at(c);
+            if st.flying {
+                area |= flying_reach_ball(c, st.speed);
+            } else {
+                let pass = FULL & !base.water;
+                area |= if st.speed == 1 {
+                    bit(c) | (attack_ring(c, 1) & pass)
                 } else {
-                    let pass = FULL & !base.water;
-                    area |= if st.speed == 1 {
-                        bit(c) | (attack_ring(c, 1) & pass)
-                    } else {
-                        reachable(bit(c), st.speed, pass)
-                    };
-                }
+                    reachable(bit(c), st.speed, pass)
+                };
             }
         }
     }
@@ -6974,6 +6995,12 @@ fn undo_move(s: &mut MinionsState, base: &MinionsState, ex_reach: Bb, x: u8, at:
     s.pstate[x as usize] = base.pstate[x as usize];
     s.cells[at as usize] = 0;
     s.pstate[at as usize] = 0;
+    if let Some(sp) = s.spells.as_deref_mut() {
+        sp.unit_durs[x as usize] = sp.unit_durs[at as usize];
+        sp.unit_durs[at as usize] = UnitDur::EMPTY;
+        sp.dmg_hi[x as usize] = sp.dmg_hi[at as usize];
+        sp.dmg_hi[at as usize] = 0;
+    }
     true
 }
 
@@ -7230,6 +7257,12 @@ fn move_try_core<const STATE: bool>(base: &MinionsState, wit: &TurnSpec, end: &M
                     st.pstate[d as usize] = st.pstate[p as usize];
                     st.cells[p as usize] = 0;
                     st.pstate[p as usize] = 0;
+                    if let Some(sp) = st.spells.as_deref_mut() {
+                        sp.unit_durs[d as usize] = sp.unit_durs[p as usize];
+                        sp.unit_durs[p as usize] = UnitDur::EMPTY;
+                        sp.dmg_hi[d as usize] = sp.dmg_hi[p as usize];
+                        sp.dmg_hi[p as usize] = 0;
+                    }
                     st
                 }));
             }
@@ -7519,9 +7552,8 @@ mod tests {
                     let mut feasible_kids: Vec<Query> = Vec::new();
                     let values: Vec<Query> = if is_enemy {
                         let e = root.enemy_at[c as usize] as usize;
-                        let u = root.enemies[e].unit;
                         let mut v = vec![Fate::Stay, Fate::Kill];
-                        if !root.base.stats_for(1 - root.base.side, u).persistent {
+                        if !root.base.effective_stats_at(c).persistent {
                             v.push(Fate::Unsummon);
                         }
                         v.into_iter()
@@ -10159,5 +10191,76 @@ mod opt4_cpu_cache_tests {
                 "post-eviction state {i} ctx_key mismatch"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod spell_wave1_legal_tests {
+    use super::{ctx_key, decide, fate_try, Fate, Query, Root, Verdict, CTX_BASE};
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, WAVE1_SPELL_MASK};
+    use crate::turn::{TurnSpec, TARGET_KILL, TARGET_UNSUMMON};
+    use crate::units::Unit;
+
+    #[test]
+    fn effective_stats_distinguishes_same_type_minions_and_isolates_ctx_cache() {
+        CTX_BASE.with(|c| *c.borrow_mut() = None);
+        let mut s = MinionsState::with_bid(0).with_spells_empty_hands(WAVE1_SPELL_MASK, false, 42);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 2;
+        s.spawn_locked = false;
+
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+        let my_skel = idx(3, 3); // atk 5
+        let en_a = idx(3, 4); // Warg (base def 1, non-pers) — gets Shield x3 + Persistent -> def 8, pers
+        let en_b = idx(4, 3); // Warg (base def 1, non-pers) — plain!
+        let my_necro_adj = idx(1, 0);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[my_skel as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[en_a as usize] = encode_cell(1, Unit::WARG);
+        s.cells[en_b as usize] = encode_cell(1, Unit::WARG);
+        s.cells[my_necro_adj as usize] = encode_cell(1, Unit::WARG); // adjacent to my Necro (`*`)
+
+        let s_plain = s.clone();
+        // Buff `en_a` with Persistent + 3x Shield (def 8, pers) and `my_necro_adj` with Persistent.
+        let warg_base = s.stats_for(1, Unit::WARG);
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            for _ in 0..3 {
+                sp.unit_durs[en_a as usize].apply_spell(&warg_base, SpellId::Shield);
+            }
+            sp.unit_durs[en_a as usize].apply_spell(&warg_base, SpellId::Persistent);
+            sp.unit_durs[my_necro_adj as usize].apply_spell(&warg_base, SpellId::Persistent);
+            sp.has_any_dur = true;
+        }
+        assert_eq!(s.effective_stats_at(en_a).defense, 8);
+        assert_eq!(s.effective_stats_at(en_b).defense, 1);
+
+        // `CtxBaseEntry` cache isolation: identical cells/pstate, different `unit_durs` -> distinct `ctx_key`!
+        let wit = TurnSpec::empty();
+        assert_ne!(ctx_key(&s_plain, &wit), ctx_key(&s, &wit));
+
+        // `legal::decide`: Skeleton (atk 5) CAN kill plain Warg `en_b`, CANNOT kill shielded Warg `en_a` (def 8)!
+        let root = Root::new(&s);
+        let mut q_kill_b = Query::open(&root);
+        q_kill_b.fate[root.enemy_at[en_b as usize] as usize] = Fate::Kill;
+        assert!(matches!(decide(&root, &q_kill_b), Verdict::Accept(_)));
+
+        let mut q_kill_a = Query::open(&root);
+        q_kill_a.fate[root.enemy_at[en_a as usize] as usize] = Fate::Kill;
+        assert!(matches!(decide(&root, &q_kill_a), Verdict::Reject(_)));
+
+        // Necromancer (`*`) CANNOT unsummon `my_necro_adj` (gained `Persistent` duration!),
+        // whereas on `s_plain` it CAN!
+        assert!(fate_try(&wit, &s_plain, my_necro_adj, TARGET_UNSUMMON).is_some());
+        assert!(fate_try(&wit, &s, my_necro_adj, TARGET_UNSUMMON).is_none());
+        assert!(fate_try(&wit, &s, en_b, TARGET_KILL).is_some());
+        assert!(fate_try(&wit, &s, en_a, TARGET_KILL).is_none());
     }
 }

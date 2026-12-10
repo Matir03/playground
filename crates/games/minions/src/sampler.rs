@@ -690,10 +690,10 @@ impl MinionsModel {
         let ground = FULL & !(enemy | state.water);
         let mut out = vec![0u64; NUM_CELLS];
         for c in bitboard::cells(live.moves) {
-            let Some((sd, unit)) = state.piece_at(c) else {
+            if state.piece_at(c).is_none() {
                 continue;
-            };
-            let st = state.stats_for(sd, unit);
+            }
+            let st = state.effective_stats_at(c);
             let pass = if st.flying { FULL } else { ground };
             // Empty *or* friendly-occupied: a hex whose occupant is itself
             // declared to move away is a legal destination, and the realizer's
@@ -717,11 +717,11 @@ impl MinionsModel {
     fn target_options(state: &MinionsState, live: &LiveMask) -> Vec<u8> {
         let mut out = vec![0u8; NUM_CELLS];
         for c in bitboard::cells(live.targets) {
-            let Some((sd, unit)) = state.piece_at(c) else {
+            if state.piece_at(c).is_none() {
                 continue;
-            };
+            }
             let mut m = 0b011; // stay, kill
-            if !state.stats_for(sd, unit).persistent {
+            if !state.effective_stats_at(c).persistent {
                 m |= 1 << TARGET_UNSUMMON;
             }
             out[c as usize] = m;

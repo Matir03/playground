@@ -47,6 +47,7 @@ pub mod sat;
 pub mod search_config;
 pub mod selfplay;
 pub mod solver;
+pub mod spells;
 pub mod steps;
 pub mod steps_analysis;
 pub mod stepsp;

@@ -72,19 +72,23 @@ use crate::bitboard::{bit, cells, has, reachable, Bb, FULL};
 #[cfg(test)]
 use crate::game::encode_cell;
 use crate::game::{
-    byte_mask, Minions, MinionsMove, MinionsState, ATTACKED, MAX_CYCLE, MOVED, PHASE_ATTACK,
-    PHASE_SPAWN,
+    byte_mask, Minions, MinionsMove, MinionsState, ATTACKED, MAX_CYCLE, PHASE_ATTACK, PHASE_SPAWN,
 };
 use crate::map::{cell_name, dist, rot, NO_CELL, NUM_CELLS};
-use crate::units::{Attack, Unit, ADV_NECRO_NAMES, BUYABLE, N_ADV_NECROS};
+use crate::spells::{DurCast, SpellId, SpellTurnSpec, SPELL_TURN_SPEC_BYTES};
+use crate::units::{
+    Attack, Unit, ADV_NECRO_FULL_NAMES, BUYABLE, N_ADV_NECROS_FULL,
+};
 use playground_core::{Game, Outcome};
 
 /// No declared move for this cell.
 pub const NO_MOVE: u8 = 255;
 /// Sentinel value of [`TurnSpec::necro_pick`] for a normal (non-`PickNecro`) turn.
 pub const NO_NECRO_PICK: u8 = 0xFF;
-/// Full byte width of [`TurnSpec`] (`3 * NUM_CELLS` board arrays + 1-byte `necro_pick`).
+/// Legacy byte width of [`TurnSpec`] (`3 * NUM_CELLS` board arrays + 1-byte `necro_pick`).
 pub const TURN_SPEC_BYTES: usize = 3 * NUM_CELLS + 1;
+/// Full byte width of [`TurnSpec`] including [`SpellTurnSpec`].
+pub const TURN_SPEC_FULL_BYTES: usize = TURN_SPEC_BYTES + SPELL_TURN_SPEC_BYTES;
 
 /// Node budget for the complete assignment search. Generous relative to how
 /// rarely it runs (greedy leaves work undone on the order of 1e-6 of kills), but
@@ -235,19 +239,22 @@ pub struct TurnSpec {
     pub targets: [u8; NUM_CELLS],
     /// 0 = nothing, else `unit as u8` (1..=5) to create here.
     pub spawns: [u8; NUM_CELLS],
-    /// Selected advanced Necromancer slot `0..6` for a `Stage::PickNecro` micro-turn, or [`NO_NECRO_PICK`].
+    /// Selected advanced Necromancer slot (`0..6` spell-less, `0..7` Wave 1) for a `Stage::PickNecro`
+    /// micro-turn, or [`NO_NECRO_PICK`].
     pub necro_pick: u8,
+    /// Spell Era declarations (`EndDurations` + `CardSettlement`), all-zero default when spell-less.
+    pub spells: SpellTurnSpec,
 }
 
 impl TurnSpec {
-    /// Full bytes of the spec: moves, targets, spawns, `necro_pick` (`repr(C)`, no padding).
+    /// Full bytes of the spec: moves, targets, spawns, `necro_pick`, `spells` (`repr(C)`, no padding).
     #[inline]
-    pub fn as_bytes(&self) -> &[u8; TURN_SPEC_BYTES] {
+    pub fn as_bytes(&self) -> &[u8; TURN_SPEC_FULL_BYTES] {
         const _: () = assert!(
-            size_of::<TurnSpec>() == TURN_SPEC_BYTES && align_of::<TurnSpec>() == 1
+            size_of::<TurnSpec>() == TURN_SPEC_FULL_BYTES && align_of::<TurnSpec>() == 1
         );
-        // SAFETY: three u8 arrays + one u8 field in declaration order (repr(C); size and alignment asserted): every byte initialized.
-        unsafe { &*(self as *const TurnSpec as *const [u8; TURN_SPEC_BYTES]) }
+        // SAFETY: u8 arrays + u8 + repr(C) align-1 SpellTurnSpec (size and alignment asserted): every byte initialized.
+        unsafe { &*(self as *const TurnSpec as *const [u8; TURN_SPEC_FULL_BYTES]) }
     }
 
     /// Board-only bytes of the spec (`moves`, `targets`, `spawns`, excluding `necro_pick`) for witness diffs.
@@ -315,6 +322,7 @@ impl TurnSpec {
             out.spawns[j] = self.spawns[i];
         }
         out.necro_pick = self.necro_pick;
+        out.spells = self.spells.rotated();
         out
     }
 }
@@ -326,10 +334,11 @@ impl TurnSpec {
             targets: [TARGET_STAY; NUM_CELLS],
             spawns: [0; NUM_CELLS],
             necro_pick: NO_NECRO_PICK,
+            spells: SpellTurnSpec::EMPTY,
         }
     }
 
-    /// Construct a `Stage::PickNecro` micro-turn spec choosing advanced Necromancer slot `slot` (`0..6`).
+    /// Construct a `Stage::PickNecro` micro-turn spec choosing advanced Necromancer slot `slot`.
     #[inline]
     pub const fn pick_necro(slot: u8) -> Self {
         let mut s = Self::empty();
@@ -337,10 +346,14 @@ impl TurnSpec {
         s
     }
 
-    /// Wire form: `3 * NUM_CELLS` bytes for normal turns (`necro_pick == NO_NECRO_PICK`), or
-    /// `TURN_SPEC_BYTES` (`3 * NUM_CELLS + 1`) when `necro_pick` is set.
+    /// Wire form: `3 * NUM_CELLS` bytes for normal spell-less turns (`necro_pick == NO_NECRO_PICK`),
+    /// `TURN_SPEC_BYTES` (`3 * NUM_CELLS + 1`) when `necro_pick` is set without spells, or
+    /// `TURN_SPEC_FULL_BYTES` when `spells` is non-empty.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let cap = if self.necro_pick == NO_NECRO_PICK {
+        let has_spells = !self.spells.is_empty();
+        let cap = if has_spells {
+            TURN_SPEC_FULL_BYTES
+        } else if self.necro_pick == NO_NECRO_PICK {
             3 * NUM_CELLS
         } else {
             TURN_SPEC_BYTES
@@ -349,20 +362,27 @@ impl TurnSpec {
         v.extend_from_slice(&self.moves);
         v.extend_from_slice(&self.targets);
         v.extend_from_slice(&self.spawns);
-        if self.necro_pick != NO_NECRO_PICK {
+        if has_spells {
+            v.push(self.necro_pick);
+            v.extend_from_slice(&self.spells.to_bytes());
+        } else if self.necro_pick != NO_NECRO_PICK {
             v.push(self.necro_pick);
         }
         v
     }
 
-    /// Decode a wire-encoded [`TurnSpec`], accepting both legacy `3 * NUM_CELLS` and extended
-    /// `TURN_SPEC_BYTES` (`3 * NUM_CELLS + 1`) formats.
+    /// Decode a wire-encoded [`TurnSpec`], accepting legacy `3 * NUM_CELLS`, `TURN_SPEC_BYTES`,
+    /// and Spell-Era `TURN_SPEC_FULL_BYTES` formats.
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
-        if b.len() != 3 * NUM_CELLS && b.len() != TURN_SPEC_BYTES {
+        if b.len() != 3 * NUM_CELLS
+            && b.len() != TURN_SPEC_BYTES
+            && b.len() != TURN_SPEC_FULL_BYTES
+        {
             bail!(
-                "turn spec: expected {} or {} bytes, got {}",
+                "turn spec: expected {}, {}, or {} bytes, got {}",
                 3 * NUM_CELLS,
                 TURN_SPEC_BYTES,
+                TURN_SPEC_FULL_BYTES,
                 b.len()
             );
         }
@@ -370,12 +390,20 @@ impl TurnSpec {
         s.moves.copy_from_slice(&b[..NUM_CELLS]);
         s.targets.copy_from_slice(&b[NUM_CELLS..2 * NUM_CELLS]);
         s.spawns.copy_from_slice(&b[2 * NUM_CELLS..3 * NUM_CELLS]);
-        if b.len() == TURN_SPEC_BYTES {
+        if b.len() >= TURN_SPEC_BYTES {
             let pk = b[3 * NUM_CELLS];
-            if pk != NO_NECRO_PICK && (pk as usize) >= N_ADV_NECROS {
+            let max_necro = if b.len() == TURN_SPEC_FULL_BYTES {
+                N_ADV_NECROS_FULL
+            } else {
+                6
+            };
+            if pk != NO_NECRO_PICK && (pk as usize) >= max_necro {
                 bail!("turn spec: invalid necro_pick slot {pk}");
             }
             s.necro_pick = pk;
+        }
+        if b.len() == TURN_SPEC_FULL_BYTES {
+            s.spells = SpellTurnSpec::from_bytes(&b[TURN_SPEC_BYTES..])?;
         }
         Ok(s)
     }
@@ -497,18 +525,16 @@ impl TurnSpec {
                     // must stay `TARGET_STAY`.
                     let before = cur.piece_at(to);
                     let after = Minions::apply(&cur, &mv);
-                    if let Some((def_sd, def_u)) = before {
-                        if after.piece_at(to) != before {
-                            let unsummon = !cur.stats_for(def_sd, def_u).persistent
-                                && cur.piece_at(from).is_some_and(|(att_sd, u)| {
-                                    matches!(cur.stats_for(att_sd, u).attack, Attack::Unsummon(_))
-                                });
-                            spec.targets[to as usize] = if unsummon {
-                                TARGET_UNSUMMON
-                            } else {
-                                TARGET_KILL
-                            };
-                        }
+                    if before.is_some() && after.piece_at(to) != before {
+                        let unsummon = !cur.effective_stats_at(to).persistent
+                            && cur.piece_at(from).is_some_and(|_| {
+                                matches!(cur.effective_stats_at(from).attack, Attack::Unsummon(_))
+                            });
+                        spec.targets[to as usize] = if unsummon {
+                            TARGET_UNSUMMON
+                        } else {
+                            TARGET_KILL
+                        };
                     }
                     cur = after;
                     continue;
@@ -529,10 +555,24 @@ impl TurnSpec {
                     spec.necro_pick = slot;
                     break;
                 }
+                MinionsMove::CastSpell { spell, target } => {
+                    if spell == SpellId::ManaWell {
+                        spec.spells.use_mana_well = 1;
+                    } else {
+                        let _ = spec.spells.push_dur(DurCast::new(spell, target));
+                    }
+                }
+                MinionsMove::DiscardSpell { spell } => {
+                    let _ = spec.spells.push_discard(spell);
+                }
+                MinionsMove::PickSpell { idx } => {
+                    spec.spells.pick_offer = idx + 1;
+                }
                 MinionsMove::Buy(_) | MinionsMove::EndPhase | MinionsMove::Resign => {}
             }
             cur = Minions::apply(&cur, &mv);
         }
+        spec.spells.canonicalize();
         spec
     }
 
@@ -543,13 +583,13 @@ impl TurnSpec {
         let mut claimed: Bb = 0;
 
         for c in 0..NUM_CELLS as u8 {
-            let Some((side, unit)) = state.piece_at(c) else {
+            let Some((side, _)) = state.piece_at(c) else {
                 continue;
             };
             if side != me {
                 continue;
             }
-            let st = state.stats_for(side, unit);
+            let st = state.effective_stats_at(c);
             let pass = if st.flying {
                 FULL
             } else {
@@ -573,8 +613,7 @@ impl TurnSpec {
         }
 
         for c in cells(enemy) {
-            let (esd, unit) = state.piece_at(c).expect("enemy bitboard is in sync");
-            let can_unsummon = !state.stats_for(esd, unit).persistent;
+            let can_unsummon = !state.effective_stats_at(c).persistent;
             s.targets[c as usize] = match rng.gen_range(0..3u8) {
                 0 => TARGET_STAY,
                 1 => TARGET_KILL,
@@ -617,7 +656,7 @@ impl Debug for TurnSpec {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         writeln!(f, "TurnSpec {{")?;
         if self.necro_pick != NO_NECRO_PICK {
-            let name = ADV_NECRO_NAMES
+            let name = ADV_NECRO_FULL_NAMES
                 .get(self.necro_pick as usize)
                 .copied()
                 .unwrap_or("?");
@@ -878,20 +917,28 @@ pub(crate) fn kill_damage_against(
     }
 }
 
+/// Cell-aware kill damage `att_cell` contributes against `def_cell`, honoring active durations (`W6`).
 #[inline]
-fn can_exile_hit(
-    state: &MinionsState,
-    att_side: u8,
-    attacker: Unit,
-    def_side: u8,
-    target: Unit,
-    want_target: u8,
-) -> bool {
+pub(crate) fn kill_damage_against_cells(state: &MinionsState, att_cell: u8, def_cell: u8) -> u8 {
+    match state.effective_stats_at(att_cell).attack {
+        Attack::Damage(d) => d,
+        Attack::Unsummon(k) => {
+            if state.effective_stats_at(def_cell).persistent {
+                k
+            } else {
+                0
+            }
+        }
+    }
+}
+
+#[inline]
+fn can_exile_hit(state: &MinionsState, att_cell: u8, def_cell: u8, want_target: u8) -> bool {
     match want_target {
-        TARGET_KILL => kill_damage_against(state, att_side, attacker, def_side, target) > 0,
+        TARGET_KILL => kill_damage_against_cells(state, att_cell, def_cell) > 0,
         TARGET_UNSUMMON => {
-            !state.stats_for(def_side, target).persistent
-                && matches!(state.stats_for(att_side, attacker).attack, Attack::Unsummon(_))
+            !state.effective_stats_at(def_cell).persistent
+                && matches!(state.effective_stats_at(att_cell).attack, Attack::Unsummon(_))
         }
         _ => false,
     }
@@ -1157,7 +1204,7 @@ fn realize_canonical_into(
                     if want_t == TARGET_KILL
                         || (want_t == TARGET_UNSUMMON
                             && s.piece_at(e)
-                                .is_some_and(|(sd, tu)| !s.stats_for(sd, tu).persistent))
+                                .is_some_and(|_| !s.effective_stats_at(e).persistent))
                     {
                         tgt_bb |= bit(e);
                     }
@@ -1177,7 +1224,7 @@ fn realize_canonical_into(
                         if !s.can_attack_piece(f, fu) {
                             continue;
                         }
-                        let fst = s.stats_for(me, fu);
+                        let fst = s.effective_stats_at(f);
                         let dest = if want[f as usize] != NO_CELL {
                             want[f as usize]
                         } else {
@@ -1214,22 +1261,15 @@ fn realize_canonical_into(
                         }
                         let mut struck = false;
                         while s.winner == 0 && s.can_attack_piece(cur, u) {
-                            let adj = tgt_bb & reachable(bit(cur), s.stats_for(me, u).range, FULL);
+                            let adj = tgt_bb & reachable(bit(cur), s.effective_stats_at(cur).range, FULL);
                             let mut best_e = NO_CELL;
                             for cand_bb in [adj & prio_tgt_bb, adj] {
                                 for e in cells(cand_bb) {
-                                    if let Some((esd, tgt)) = s.piece_at(e) {
-                                        if can_exile_hit(
-                                            &s,
-                                            me,
-                                            u,
-                                            esd,
-                                            tgt,
-                                            spec.targets[e as usize],
-                                        ) {
-                                            best_e = e;
-                                            break;
-                                        }
+                                    if s.piece_at(e).is_some()
+                                        && can_exile_hit(&s, cur, e, spec.targets[e as usize])
+                                    {
+                                        best_e = e;
+                                        break;
                                     }
                                 }
                                 if best_e != NO_CELL {
@@ -1274,10 +1314,10 @@ fn realize_canonical_into(
                         let empty = empty_bb(&s);
                         for o in cells(exile_pending) {
                             let cur = exile_at[o as usize];
-                            let Some((fsd, u)) = s.piece_at(cur) else {
+                            let Some((_, u)) = s.piece_at(cur) else {
                                 continue;
                             };
-                            let st = s.stats_for(fsd, u);
+                            let st = s.effective_stats_at(cur);
                             if st.lumbering || !s.can_move_piece(cur) || !s.can_attack_piece(cur, u) {
                                 continue;
                             }
@@ -1291,28 +1331,18 @@ fn realize_canonical_into(
                                 let hit_ring = reachable(cand_tgt_bb, st.range, FULL);
                                 for m in cells(reach_base & hit_ring) {
                                     for e in cells(cand_tgt_bb & reachable(bit(m), st.range, FULL)) {
-                                        if let Some((esd, tgt)) = s.piece_at(e) {
-                                            if can_exile_hit(
-                                                &s,
-                                                fsd,
-                                                u,
-                                                esd,
-                                                tgt,
-                                                spec.targets[e as usize],
-                                            ) {
-                                                relay = Some((m, e));
-                                                break 'find_relay;
-                                            }
+                                        if s.piece_at(e).is_some()
+                                            && can_exile_hit(&s, cur, e, spec.targets[e as usize])
+                                        {
+                                            relay = Some((m, e));
+                                            break 'find_relay;
                                         }
                                     }
                                 }
                             }
                             if let Some((m, first_e)) = relay {
                                 let mv = MinionsMove::Move { from: cur, to: m };
-                                s.cells[m as usize] = s.cells[cur as usize];
-                                s.pstate[m as usize] = s.pstate[cur as usize] | MOVED;
-                                s.cells[cur as usize] = 0;
-                                s.pstate[cur as usize] = 0;
+                                s.move_cell_in_place(cur, m);
                                 s.ply += 1;
                                 actions.push(mv);
                                 let mut next_e = first_e;
@@ -1333,18 +1363,11 @@ fn realize_canonical_into(
                                     next_e = NO_CELL;
                                     for cand_bb in [adj & prio_tgt_bb, adj] {
                                         for e in cells(cand_bb) {
-                                            if let Some((esd, tgt)) = s.piece_at(e) {
-                                                if can_exile_hit(
-                                                    &s,
-                                                    fsd,
-                                                    u,
-                                                    esd,
-                                                    tgt,
-                                                    spec.targets[e as usize],
-                                                ) {
-                                                    next_e = e;
-                                                    break;
-                                                }
+                                            if s.piece_at(e).is_some()
+                                                && can_exile_hit(&s, m, e, spec.targets[e as usize])
+                                            {
+                                                next_e = e;
+                                                break;
                                             }
                                         }
                                         if next_e != NO_CELL {
@@ -1385,7 +1408,7 @@ fn realize_canonical_into(
             let mut empty = empty_bb(&s);
             for o in cells(pending) {
                 let d = want[o as usize];
-                let Some((sd, unit)) = s.piece_at(o) else {
+                let Some((sd, _)) = s.piece_at(o) else {
                     want[o as usize] = NO_CELL; // died before it could move
                     pending &= !bit(o);
                     continue;
@@ -1396,16 +1419,13 @@ fn realize_canonical_into(
                 if !has(empty, d) {
                     continue; // occupied for now; a later iteration may free it
                 }
-                let st = s.stats_for(me, unit);
+                let st = s.effective_stats_at(o);
                 let pass = if st.flying { FULL } else { ground_pass };
                 if !has(reachable(bit(o), st.speed, pass), d) {
                     continue; // blocked; killing the blocker may open it later
                 }
                 let mv = MinionsMove::Move { from: o, to: d };
-                s.cells[d as usize] = s.cells[o as usize];
-                s.pstate[d as usize] = s.pstate[o as usize] | MOVED;
-                s.cells[o as usize] = 0;
-                s.pstate[o as usize] = 0;
+                s.move_cell_in_place(o, d);
                 s.ply += 1;
                 actions.push(mv);
                 empty = (empty | bit(o)) & !bit(d);
@@ -1492,18 +1512,33 @@ fn realize_canonical_into(
         }
     }
 
-    // ── Close the attack phase. When spawn-locked this ends the turn outright.
+    // ── Close the attack phase. When spawn-locked this ends the turn outright
+    // (after realizing Spell Era durations/settlement when `spells_enabled`).
     if s.winner == 0 {
-        actions.push(MinionsMove::EndPhase);
         if s.phase == PHASE_ATTACK && !s.spawn_locked {
+            actions.push(MinionsMove::EndPhase);
             s.phase = PHASE_SPAWN;
             s.ply += 1;
         } else {
+            if s.spells_enabled && !stop_at_spawn {
+                realize_spells(&mut s, &spec.spells, &mut out.spells, actions);
+            } else if s.spells_enabled {
+                // `realize_attack` on a spawn-locked turn: pick distinct offer if present so `EndPhase` stays legal.
+                if let Some((a, b)) = s.spells.as_deref().and_then(|sp| sp.cold.offered) {
+                    if a != b {
+                        let pick_mv = MinionsMove::PickSpell { idx: 0 };
+                        s = Minions::apply(&s, &pick_mv);
+                        actions.push(pick_mv);
+                        out.spells.pick_offer = 1;
+                    }
+                }
+            }
+            actions.push(MinionsMove::EndPhase);
             s = Minions::apply(&s, &MinionsMove::EndPhase);
         }
     }
 
-    // ── S: spawns.
+    // ── S: spawns + Spell Era end-of-turn durations & settlement.
     if s.winner == 0 && s.phase == PHASE_SPAWN && !stop_at_spawn {
         fid.declared_spawns = spec
             .spawns
@@ -1541,11 +1576,76 @@ fn realize_canonical_into(
             out.spawns[at as usize] = code;
             fid.done_spawns += 1;
         }
+        if s.spells_enabled && s.winner == 0 {
+            realize_spells(&mut s, &spec.spells, &mut out.spells, actions);
+        }
         actions.push(MinionsMove::EndPhase);
         s = Minions::apply(&s, &MinionsMove::EndPhase);
     }
 
     (s, out, fid)
+}
+
+/// Realize `SpellTurnSpec` in exact canonical optimal order (`W5`):
+/// `ManaWell` (if requested) -> `EndDurations` in canonical order (`Protection* -> Shield* -> Persistent`,
+/// `Nerf* -> Ray* -> Weaken* -> FreezeRay* -> keywords`, `Drain`) -> voluntary `DiscardSpell`s -> `PickSpell`.
+fn realize_spells(
+    s: &mut MinionsState,
+    spec: &SpellTurnSpec,
+    out: &mut SpellTurnSpec,
+    actions: &mut Vec<MinionsMove>,
+) {
+    if spec.use_mana_well != 0 {
+        let mv = MinionsMove::CastSpell {
+            spell: SpellId::ManaWell,
+            target: NO_CELL,
+        };
+        if Minions::is_legal(s, &mv) {
+            *s = Minions::apply(s, &mv);
+            actions.push(mv);
+            out.use_mana_well = 1;
+        }
+    }
+    for dc in spec.durs_in_realization_order() {
+        let Some(spell) = dc.spell_id() else {
+            continue;
+        };
+        let mv = MinionsMove::CastSpell {
+            spell,
+            target: dc.target,
+        };
+        if Minions::is_legal(s, &mv) {
+            *s = Minions::apply(s, &mv);
+            actions.push(mv);
+            let _ = out.push_dur(dc);
+        }
+    }
+    for &d_id in spec.discards_slice() {
+        let Some(spell) = SpellId::from_u8(d_id) else {
+            continue;
+        };
+        let mv = MinionsMove::DiscardSpell { spell };
+        if Minions::is_legal(s, &mv) {
+            *s = Minions::apply(s, &mv);
+            actions.push(mv);
+            let _ = out.push_discard(spell);
+        }
+    }
+    if spec.settle_random != 0 {
+        out.settle_random = 1;
+    }
+    if let Some((a, b)) = s.spells.as_deref().and_then(|sp| sp.cold.offered) {
+        if a != b || spec.pick_offer != 0 {
+            let idx = if spec.pick_offer == 2 { 1u8 } else { 0u8 };
+            let mv = MinionsMove::PickSpell { idx };
+            if Minions::is_legal(s, &mv) {
+                *s = Minions::apply(s, &mv);
+                actions.push(mv);
+                out.pick_offer = idx + 1;
+            }
+        }
+    }
+    out.canonicalize();
 }
 
 /// The cyclic moves among the pending declared moves `want` (by origin;
@@ -1625,7 +1725,7 @@ fn attack_pass(
     for e in cells(enemies) {
         if spec.targets[e as usize] == TARGET_UNSUMMON
             && s.piece_at(e)
-                .is_some_and(|(sd, tu)| sd != me && !s.stats_for(sd, tu).persistent)
+                .is_some_and(|(sd, _)| sd != me && !s.effective_stats_at(e).persistent)
         {
             tgt_buf[nt] = e;
             nt += 1;
@@ -1666,15 +1766,13 @@ fn attack_pass(
     let targets: Vec<Target> = target_cells
         .iter()
         .map(|&e| {
-            let (_, tgt) = s.piece_at(e).expect("live target");
             let want_t = spec.targets[e as usize];
             let (need, mut reach): (u32, Vec<(usize, u32)>) = if want_t == TARGET_UNSUMMON {
                 let r = atk_cells
                     .iter()
                     .enumerate()
                     .filter_map(|(i, &a)| {
-                        let (sd, u) = s.piece_at(a)?;
-                        let st = s.stats_for(sd, u);
+                        let st = s.effective_stats_at(a);
                         (matches!(st.attack, Attack::Unsummon(_))
                             && dist(a, e) <= u32::from(st.range))
                         .then_some((i, 1u32))
@@ -1686,25 +1784,27 @@ fn attack_pass(
                     .iter()
                     .enumerate()
                     .filter_map(|(i, &a)| {
-                        let (sd, u) = s.piece_at(a)?;
-                        let st = s.stats_for(sd, u);
+                        let st = s.effective_stats_at(a);
                         if dist(a, e) > u32::from(st.range) {
                             return None;
                         }
                         let d = match st.attack {
+                            Attack::Damage(0) => 0u32,
                             Attack::Damage(_) if st.flurry => 1u32,
                             Attack::Unsummon(k) if k > 1 => {
-                                u32::from(s.stats_for(1 - me, tgt).persistent)
+                                u32::from(s.effective_stats_at(e).persistent)
                             }
-                            _ => kill_damage_against(s, sd, u, 1 - me, tgt) as u32,
+                            _ => u32::from(kill_damage_against_cells(s, a, e)),
                         };
                         (d > 0).then_some((i, d))
                     })
                     .collect();
                 (
-                    s.stats_for(1 - me, tgt)
-                        .defense
-                        .saturating_sub(s.damage_on(e)) as u32,
+                    u32::from(
+                        s.effective_stats_at(e)
+                            .defense
+                            .saturating_sub(s.damage_on(e)),
+                    ),
                     r,
                 )
             };
@@ -1759,8 +1859,8 @@ fn attack_pass(
         }
         grouped.sort_by_key(|&(ai, _)| {
             let from = atk_cells[ai];
-            s.piece_at(from).is_some_and(|(sd, u)| {
-                let st = s.stats_for(sd, u);
+            s.piece_at(from).is_some_and(|_| {
+                let st = s.effective_stats_at(from);
                 st.flurry && matches!(st.attack, Attack::Damage(_))
             })
         });
@@ -1769,24 +1869,27 @@ fn attack_pass(
                 break;
             }
             let from = atk_cells[ai];
-            let Some((sd, u)) = s.piece_at(from) else {
+            let Some((_, u)) = s.piece_at(from) else {
                 continue;
             };
-            let st = s.stats_for(sd, u);
+            let st = s.effective_stats_at(from);
             if st.flurry && matches!(st.attack, Attack::Damage(_)) {
                 let rem_dmg = s.remaining_attack_capacity(from, u);
                 if rem_dmg == 0 {
                     continue;
                 }
-                let Some((tsd, tu)) = s.piece_at(e) else {
+                if s.piece_at(e).is_none() {
                     break;
-                };
-                let rem_hp = s.stats_for(tsd, tu).defense.saturating_sub(s.damage_on(e));
-                let f = count.min(rem_dmg).min(rem_hp);
+                }
+                let rem_hp = s
+                    .effective_stats_at(e)
+                    .defense
+                    .saturating_sub(s.damage_on(e));
+                let f = (u16::from(count.min(rem_dmg)).min(rem_hp)) as u8;
                 if f == 0 {
                     continue;
                 }
-                let mv = if f == rem_dmg.min(rem_hp) {
+                let mv = if u16::from(f) == u16::from(rem_dmg).min(rem_hp) {
                     MinionsMove::Attack { from, to: e }
                 } else {
                     MinionsMove::AttackSplit {
@@ -3209,12 +3312,14 @@ mod arb_turn_tests {
 
     use super::{
         offset_index, realize, Realized, TurnSpec, MOVE_EXILE, NO_NECRO_PICK, TARGET_KILL,
-        TARGET_UNSUMMON, TURN_SPEC_BYTES,
+        TARGET_UNSUMMON, TURN_SPEC_BYTES, TURN_SPEC_FULL_BYTES,
     };
     use crate::bitboard::bit;
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NEIGHBORS, NO_CELL, NUM_CELLS};
+    use crate::spells::{DurCast, SpellId, WAVE1_SPELL_MASK};
     use crate::units::{
+        Attack,
         asym4_kw_vs_rg_roster, NecroSpec, Unit, UnitDef, UnitTable, CAT_SORCERER, CAT_WIGHT,
         CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON, CLASSIC_WARG, MAX_ROSTER_SLOTS,
         NECRO_ARCANE, NECRO_BASIC, NECRO_DEADLY, NECRO_FLURRY, NECRO_MOUNTED, NECRO_RANGED,
@@ -3587,5 +3692,66 @@ mod arb_turn_tests {
         let mut bad = picks[0].to_bytes();
         bad[3 * NUM_CELLS] = N_ADV_NECROS as u8;
         assert!(TurnSpec::from_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn realize_spell_turn_spec_canonical_order_and_wire_roundtrip() {
+        let mut s = MinionsState::with_bid(0).with_spells_empty_hands(
+            WAVE1_SPELL_MASK,
+            true,
+            0x7777,
+        );
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.turn = 2;
+        s.spawn_locked = false;
+        s.side = 0;
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+        let my_m = idx(2, 2);
+        let en_m = idx(4, 4);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[my_m as usize] = encode_cell(0, Unit::SKELETON); // base def 2
+        s.cells[en_m as usize] = encode_cell(1, Unit::SERPENT); // base atk 3
+        {
+            let c = s.spells.as_deref_mut().unwrap().cold_mut();
+            c.hands[0][SpellId::Shield.index()] = 1;
+            c.hands[0][SpellId::Protection.index()] = 1;
+            c.hands[0][SpellId::Weaken.index()] = 1;
+            c.hands[0][SpellId::Nerf.index()] = 1;
+            c.offered = Some((SpellId::Drain, SpellId::Shackle));
+        }
+
+        // Insert durations in suboptimal order (Shield before Protection, Weaken before Nerf):
+        // `realize` MUST execute Protection -> Shield (def 10) and Nerf -> Weaken (atk 0)!
+        let mut spec = TurnSpec::empty();
+        assert!(spec.spells.push_dur(DurCast::new(SpellId::Shield, my_m)));
+        assert!(spec.spells.push_dur(DurCast::new(SpellId::Protection, my_m)));
+        assert!(spec.spells.push_dur(DurCast::new(SpellId::Weaken, en_m)));
+        assert!(spec.spells.push_dur(DurCast::new(SpellId::Nerf, en_m)));
+        spec.spells.pick_offer = 2; // keep Shackle, pass Drain
+        spec.spells.canonicalize();
+
+        // Wire roundtrip & rotation involution for SpellTurnSpec inside TurnSpec.
+        let raw = spec.to_bytes();
+        assert_eq!(raw.len(), TURN_SPEC_FULL_BYTES);
+        assert_eq!(TurnSpec::from_bytes(&raw).unwrap(), spec);
+        assert_eq!(spec.rotated().rotated(), spec);
+
+        let r = realize(&s, &spec);
+        assert_all_legal(&s, &r);
+        assert_eq!(r.next.side, 1);
+        // On side 1's turn, side 0's optimal durations are live:
+        assert_eq!(r.next.effective_stats_at(my_m).defense, 10);
+        assert_eq!(r.next.effective_stats_at(en_m).attack, Attack::Damage(0));
+        assert_eq!(
+            r.next.spells.as_deref().unwrap().cold.hands[0][SpellId::Shackle.index()],
+            1
+        );
+        assert_eq!(
+            r.next.spells.as_deref().unwrap().cold.passed[0][SpellId::Drain.index()],
+            1
+        );
     }
 }
