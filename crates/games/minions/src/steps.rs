@@ -5156,8 +5156,14 @@ fn exact_deadline_env() -> Option<u64> {
 thread_local! {
     static EXACT_DEADLINE_US_TL: Cell<Option<u64>> = const { Cell::new(None) };
     static DEADLINE_SUSPENDED: Cell<bool> = const { Cell::new(false) };
+    static ROOTED_GUARD_ACTIVE_TL: Cell<bool> = const { Cell::new(false) };
     static EXACT_QUERIES_TL: Cell<u64> = const { Cell::new(0) };
     static EXACT_UNKNOWNS_TL: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Returns true while executing inside an active `RootedExactGuard` (`advance_rooted`).
+pub fn in_rooted_exact_guard() -> bool {
+    ROOTED_GUARD_ACTIVE_TL.with(Cell::get)
 }
 
 /// Per-thread counts of uncached top-level `exact_realize_exile` calls and `Exact::Unknown`
@@ -5178,6 +5184,7 @@ pub fn thread_exact_counts() -> (u64, u64) {
 pub struct RootedExactGuard {
     prev_deadline_us: Option<u64>,
     prev_no_handoff: Option<bool>,
+    prev_active: bool,
 }
 
 impl RootedExactGuard {
@@ -5191,14 +5198,18 @@ impl RootedExactGuard {
         });
         let prev_no_handoff = NO_HANDOFF_TL.with(|c| {
             let prev = c.get();
-            if prev.is_none() {
-                c.set(Some(rooted_no_handoff()));
-            }
+            c.set(Some(rooted_no_handoff()));
+            prev
+        });
+        let prev_active = ROOTED_GUARD_ACTIVE_TL.with(|c| {
+            let prev = c.get();
+            c.set(true);
             prev
         });
         Self {
             prev_deadline_us,
             prev_no_handoff,
+            prev_active,
         }
     }
 }
@@ -5207,6 +5218,7 @@ impl Drop for RootedExactGuard {
     fn drop(&mut self) {
         EXACT_DEADLINE_US_TL.with(|c| c.set(self.prev_deadline_us));
         NO_HANDOFF_TL.with(|c| c.set(self.prev_no_handoff));
+        ROOTED_GUARD_ACTIVE_TL.with(|c| c.set(self.prev_active));
     }
 }
 
@@ -8375,6 +8387,13 @@ fn dp_realize_outcome_bounded(
         for &h in &cands[..n_cands] {
             if dp.out {
                 return None;
+            }
+            if n_cands > 1 {
+                dp.nodes += 1;
+                if dp.nodes > dp.max || (dp.nodes & 31 == 0 && past_deadline()) {
+                    dp.out = true;
+                    return None;
+                }
             }
             let hmark = log.len();
             let mut s2 = s.clone();

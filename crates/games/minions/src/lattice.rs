@@ -61,7 +61,7 @@ use crate::steps::{
     apply_noncombat_moves_on_fc_post, attack_part_fast, cand_log, combat_core_masks, defer_level,
     exact_budget, exact_realize, exact_realize_exile, recycle_wits, take_undecided,
     thread_exact_counts, turn_actions, witness_is_pending, Exact, Known, NodeOptCtx, OptList,
-    PooledState, RootedExactGuard, SparseOut, Stage, StepState,
+    in_rooted_exact_guard, PooledState, RootedExactGuard, SparseOut, Stage, StepState,
 };
 use crate::tally::{
     self, add as tally_add, add_signed as tally_add_signed, BRANCH as TALLY_BRANCH,
@@ -12603,7 +12603,9 @@ impl Lattice {
             if kid.dead {
                 continue;
             }
-            if self.stats.sat_calls >= ROOTED_SAT_MAX || probes >= FOLLOW_KID_PROBE_CAP {
+            if (in_rooted_exact_guard() && self.stats.sat_calls >= ROOTED_SAT_MAX)
+                || probes >= FOLLOW_KID_PROBE_CAP
+            {
                 stopped_early = true;
                 break;
             }
@@ -24677,8 +24679,8 @@ mod stall_fix_tests {
     use super::ROOTED_NODES_MAX;
     use super::{
         evict_level, rooted_exact_queries_max, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need,
-        Rooted, RootedParams, FOLLOW_KID_PROBE_CAP, FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, NONE,
-        ROOTED_OVER_BUDGET_CAP, ROOTED_SAT_MAX,
+        Rooted, RootedExactGuard, RootedParams, FOLLOW_KID_PROBE_CAP, FOLLOW_SAT_MAX,
+        FOLLOW_TAKEN_MAX, NONE, ROOTED_OVER_BUDGET_CAP, ROOTED_SAT_MAX,
     };
     use crate::bitboard::{bit, cells, has};
     #[cfg(feature = "board10")]
@@ -25057,19 +25059,30 @@ mod stall_fix_tests {
             .count();
         assert!(live_cnt >= 2, "expected >= 2 live kids");
 
-        // 1. Once `sat_calls >= ROOTED_SAT_MAX`, `follow_kid` must probe 0 kids and fall back
-        // safely to `select` without falsely refuting `root_n`.
+        // 1. Inside `RootedExactGuard`, once `sat_calls >= ROOTED_SAT_MAX`, `follow_kid` must
+        // probe 0 kids and fall back safely to `select` without falsely refuting `root_n`.
         l.stats.sat_calls = ROOTED_SAT_MAX;
-        let picked = l.follow_kid(root_n, 1.5).unwrap();
+        {
+            let _rg = RootedExactGuard::enter();
+            let picked = l.follow_kid(root_n, 1.5).unwrap();
+            assert!(
+                picked.is_some(),
+                "capped follow_kid must fall back to select, never falsely refute live node"
+            );
+            assert_eq!(
+                l.stats.sat_calls, ROOTED_SAT_MAX,
+                "follow_kid must probe 0 kids once sat_calls >= ROOTED_SAT_MAX inside rooted guard"
+            );
+            assert_ne!(l.nodes[root_n as usize].kind, Kind::Dead);
+        }
+        // Outside `RootedExactGuard` (long-lived Tier-1 match lattices), Tier-2 probing remains
+        // active (bounded per call by `FOLLOW_KID_PROBE_CAP`) even above `ROOTED_SAT_MAX`.
+        let picked_non_rooted = l.follow_kid(root_n, 1.5).unwrap();
+        assert!(picked_non_rooted.is_some());
         assert!(
-            picked.is_some(),
-            "capped follow_kid must fall back to select, never falsely refute live node"
+            l.stats.sat_calls > ROOTED_SAT_MAX,
+            "non-rooted follow_kid must not permanently disable Tier-2 at ROOTED_SAT_MAX"
         );
-        assert_eq!(
-            l.stats.sat_calls, ROOTED_SAT_MAX,
-            "follow_kid must probe 0 kids once sat_calls >= ROOTED_SAT_MAX"
-        );
-        assert_ne!(l.nodes[root_n as usize].kind, Kind::Dead);
 
         // 2. Normal Tier-2 call increments `sat_calls` per kid probed and respects caps.
         l.stats.sat_calls = 0;
