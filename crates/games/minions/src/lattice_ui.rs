@@ -1028,6 +1028,8 @@ fn stage_name(s: Stage) -> &'static str {
         Stage::Spawns => "spawns",
         Stage::Terminal => "complete",
         Stage::PickNecro => "pick_necro",
+        Stage::EndDurations => "end_durations",
+        Stage::CardSettlement => "card_settlement",
     }
 }
 

@@ -24,10 +24,10 @@ use std::io::Write;
 use std::iter::once;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, scope as thread_scope};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Error, Result};
 use playground_core::{Game, Outcome};
@@ -51,11 +51,11 @@ use crate::steps::{
     exact_sat_fallback_count, finish_moves_fail_count, Stage, StepState, View, MAX_ACTIVE,
     N_SCALARS, N_SCALARS_S16,
 };
-use crate::tier1::{T1Params, Tier1};
+use crate::tier1::{SpecialTurn, T1Params, Tier1};
 use crate::turn::{realize, TurnSpec};
 use crate::units::{
-    asym4_kw_vs_rg_roster, classic_roster, sample_roster, NecroSpec, RosterKind, RosterRef,
-    NECRO_BASIC, NECRO_CATALOG,
+    asym4_kw_vs_rg_roster, classic_roster, sample_roster, sample_roster_spells, NecroSpec,
+    RosterKind, RosterRef, NECRO_BASIC, NECRO_CATALOG,
 };
 
 pub const REC_BYTES_S16: usize = 16 + 2 * MAX_ACTIVE + 4 * N_SCALARS_S16; // 272 at 7x7
@@ -133,6 +133,8 @@ pub fn encode_record(v: &View, target: f32, prior: f32, visits: u32, out: &mut V
         Stage::Moves => 1,
         Stage::Spawns => 2,
         Stage::Terminal | Stage::PickNecro => 3,
+        Stage::EndDurations => 4,
+        Stage::CardSettlement => 5,
     });
     out.extend_from_slice(&(visits.min(u16::MAX as u32) as u16).to_le_bytes());
     out.extend_from_slice(&target.to_le_bytes());
@@ -2028,6 +2030,182 @@ pub fn match_adv_necro_sel() -> bool {
     MATCH_ADV_NECRO_SEL.load(Ordering::Relaxed)
 }
 
+/// `steps-match --spells-wave`: Spell Era wave (`0` = off, `1` = Wave 1 `s50/k98/d16`).
+static MATCH_SPELLS_WAVE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_match_spells_wave(wave: u8) {
+    MATCH_SPELLS_WAVE.store(wave, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn match_spells_wave() -> u8 {
+    MATCH_SPELLS_WAVE.load(Ordering::Relaxed)
+}
+
+/// `steps-match --spells-det-k`: number of PIMC root determinizations averaged per turn (`default = 4`).
+static MATCH_SPELLS_DET_K: AtomicUsize = AtomicUsize::new(4);
+
+pub fn set_match_spells_det_k(k: usize) {
+    MATCH_SPELLS_DET_K.store(k.max(1), Ordering::Relaxed);
+}
+
+#[inline]
+pub fn match_spells_det_k() -> usize {
+    MATCH_SPELLS_DET_K.load(Ordering::Relaxed).max(1)
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum DetActionKey {
+    Spec(Vec<u8>),
+    Special(bool, Vec<u8>),
+}
+
+/// PIMC K-world root determinization for `spells_enabled` match play (`W4`):
+/// runs `K` independent determinized `Tier1` searches, aggregates root child `(visits, Q)`
+/// across worlds by canonical action identity (`TurnSpec` / `SpecialTurn`), and applies the
+/// winning action to ground-truth `real` via `turn::realize`.
+fn lattice_turn_spells_det(
+    real: &MinionsState,
+    lp: &LatticePlay,
+    salt: u64,
+) -> Result<(MinionsState, Option<Value>)> {
+    let t0 = Instant::now();
+    let k = match_spells_det_k().max(1);
+    let n_each = (lp.n1 / k as u32).max(1);
+    let dl = (lp.secs > 0.0).then(|| t0 + Duration::from_secs_f64(lp.secs));
+
+    let run_one = |i: usize| -> Result<Tier1> {
+        let det_seed = salt ^ ((i as u64).wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let det_real = real.determinize_for_mover(det_seed);
+        let st = StepState::begin(&det_real, det_seed);
+        let mut t = Tier1::new(st.clone(), lp.params.clone());
+        if let Some(deadline) = dl {
+            t.run_until(lp.eval.as_ref(), u32::MAX, lp.inflight, Some(deadline))?;
+        } else {
+            t.run_inflight(lp.eval.as_ref(), n_each, lp.inflight)?;
+        }
+        if t.best_child().is_none() {
+            let mut p = lp.params.clone();
+            p.no_handoff = Some(false);
+            t = Tier1::new(st, p);
+            t.run_inflight(lp.eval.as_ref(), n_each, lp.inflight)?;
+        }
+        Ok(t)
+    };
+
+    let trees: Vec<Tier1> = if k == 1 {
+        vec![run_one(0)?]
+    } else {
+        thread_scope(|sc| -> Result<Vec<Tier1>> {
+            let handles: Vec<_> = (1..k)
+                .map(|i| {
+                    let run = &run_one;
+                    sc.spawn(move || run(i))
+                })
+                .collect();
+            let mut out = Vec::with_capacity(k);
+            out.push(run_one(0)?);
+            for h in handles {
+                out.push(h.join().expect("spells determinization worker panicked")?);
+            }
+            Ok(out)
+        })?
+    };
+
+    // Aggregate `(visits, weighted_q, TurnSpec, Option<SpecialTurn>)` across all K determinizations.
+    let mut agg: HashMap<DetActionKey, (u64, f64, TurnSpec, Option<SpecialTurn>)> = HashMap::new();
+    for tt in &trees {
+        for &c in &tt.nodes[0].children {
+            let nd = &tt.nodes[c as usize];
+            let key = match &nd.special_turn {
+                Some(SpecialTurn::NecroReset(acts)) => {
+                    DetActionKey::Special(false, format!("{acts:?}").into_bytes())
+                }
+                Some(SpecialTurn::Resign(acts)) => {
+                    DetActionKey::Special(true, format!("{acts:?}").into_bytes())
+                }
+                None => DetActionKey::Spec(nd.state.done().as_bytes().to_vec()),
+            };
+            let e = agg
+                .entry(key)
+                .or_insert_with(|| (0, 0.0, *nd.state.done(), nd.special_turn.clone()));
+            e.0 += u64::from(nd.n);
+            e.1 += nd.q_for_parent() * f64::from(nd.n);
+        }
+    }
+
+    let picked = if lp.params.pick_lcb_c > 0.0 {
+        let c_lcb = f64::from(lp.params.pick_lcb_c);
+        let min_n = u64::from(lp.params.pick_lcb_min_n.max(1));
+        let score = |e: &(u64, f64, TurnSpec, Option<SpecialTurn>)| -> f64 {
+            let n = (e.0.max(1)) as f64;
+            (e.1 / n) - c_lcb / n.sqrt()
+        };
+        agg.values()
+            .filter(|e| e.0 >= min_n)
+            .max_by(|a, b| score(a).total_cmp(&score(b)).then_with(|| a.0.cmp(&b.0)))
+            .or_else(|| {
+                agg.values()
+                    .max_by(|a, b| score(a).total_cmp(&score(b)).then_with(|| a.0.cmp(&b.0)))
+            })
+    } else {
+        agg.values().max_by(|a, b| {
+            let qa = if a.0 > 0 { a.1 / a.0 as f64 } else { 0.0 };
+            let qb = if b.0 > 0 { b.1 / b.0 as f64 } else { 0.0 };
+            a.0.cmp(&b.0).then_with(|| qa.total_cmp(&qb))
+        })
+    };
+
+    let (_, _, chosen_spec, chosen_special) = picked
+        .cloned()
+        .ok_or_else(|| anyhow!("spells determinized search found no legal turn\n{}", real.render()))?;
+
+    let next = if let Some(special) = chosen_special {
+        let acts = match special {
+            SpecialTurn::NecroReset(a) | SpecialTurn::Resign(a) => a,
+        };
+        let mut cur = real.canonical();
+        for mv in &acts {
+            cur = Minions::apply(&cur, mv);
+        }
+        if real.side == 1 {
+            cur.rotated()
+        } else {
+            cur
+        }
+    } else {
+        let mut cur = realize(&real.canonical(), &chosen_spec).next;
+        if real.side == 1 {
+            cur = cur.rotated();
+        }
+        cur
+    };
+
+    let log = match_logging().then(|| {
+        let root0 = &trees[0].nodes[0];
+        json!({
+            "spells_det_k": k,
+            "visits": trees.iter().map(|t| t.nodes[0].n).sum::<u32>(),
+            "kids": agg.len(),
+            "value": trees.iter().map(|t| t.root_value()).sum::<f64>() / k as f64,
+            "secs": t0.elapsed().as_secs_f64(),
+            "played": format!("spells_det_k={k} turn={}", root0.state.base.turn),
+        })
+    });
+    ensure!(
+        Minions::outcome(&next).is_terminal()
+            || next.turn != real.turn
+            || next.side != real.side
+            || next.scores != real.scores
+            || next.necro_pick_pending != real.necro_pick_pending,
+        "lattice_turn_spells_det returned no-progress non-terminal state (turn={}, side={}, scores={:?})",
+        next.turn,
+        next.side,
+        next.scores,
+    );
+    Ok((next, log))
+}
+
 /// `steps-match --openings`: pair i starts from entry i.
 static MATCH_STARTS: std::sync::OnceLock<Vec<crate::game::MinionsState>> =
     std::sync::OnceLock::new();
@@ -2059,6 +2237,9 @@ pub fn lattice_turn_logged(
     crate::lattice::set_spawn_inherit_tl(lp.params.spawn_inherit);
     crate::lattice::set_nnue_walk_tl(lp.params.nnue_walk);
     crate::tier1::set_t1_nnue_tl(lp.params.t1_nnue);
+    if real.spells_enabled {
+        return lattice_turn_spells_det(real, lp, salt);
+    }
     // The mover kills the enemy necromancer: that ends the game.
     if !start.is_terminal() {
         if let Ok(end) = crate::lattice::necro_kill(&start) {
@@ -2302,7 +2483,8 @@ pub fn lattice_turn_logged(
         Minions::outcome(&next).is_terminal()
             || next.turn != real.turn
             || next.side != real.side
-            || next.scores != real.scores,
+            || next.scores != real.scores
+            || next.necro_pick_pending != real.necro_pick_pending,
         "lattice_turn_logged returned no-progress non-terminal state (turn={}, side={}, scores={:?})",
         next.turn,
         next.side,
@@ -2548,12 +2730,43 @@ pub fn plan_pair_rosters(pairs: usize, spec: &[(RosterKind, f64)]) -> Vec<Roster
 }
 
 fn eval_roster_for_pair(kind: RosterKind, rng: &mut ChaCha8Rng) -> (RosterRef, [u32; 2]) {
+    let spells = match_spells_wave() >= 1;
     match kind {
-        RosterKind::TechlineVar => sample_roster(rng, RosterKind::TechlineVar),
-        RosterKind::Classic => classic_roster(),
-        RosterKind::Asym4 => asym4_kw_vs_rg_roster(),
-        RosterKind::Catalog => sample_roster(rng, RosterKind::Catalog),
-        RosterKind::Random => sample_roster(rng, RosterKind::Random),
+        RosterKind::TechlineVar => {
+            if spells {
+                sample_roster_spells(rng, RosterKind::TechlineVar)
+            } else {
+                sample_roster(rng, RosterKind::TechlineVar)
+            }
+        }
+        RosterKind::Classic => {
+            if spells {
+                sample_roster_spells(rng, RosterKind::Classic)
+            } else {
+                classic_roster()
+            }
+        }
+        RosterKind::Asym4 => {
+            if spells {
+                sample_roster_spells(rng, RosterKind::Asym4)
+            } else {
+                asym4_kw_vs_rg_roster()
+            }
+        }
+        RosterKind::Catalog => {
+            if spells {
+                sample_roster_spells(rng, RosterKind::Catalog)
+            } else {
+                sample_roster(rng, RosterKind::Catalog)
+            }
+        }
+        RosterKind::Random => {
+            if spells {
+                sample_roster_spells(rng, RosterKind::Random)
+            } else {
+                sample_roster(rng, RosterKind::Random)
+            }
+        }
     }
 }
 
@@ -2640,6 +2853,10 @@ fn plan_pair_maps(
 fn stamp_opening_turn_cap(mut s: MinionsState, turn_cap: u16, points_to_win: u8) -> MinionsState {
     s.points_to_win = points_to_win.max(1);
     s.adv_necro_sel = match_adv_necro_sel();
+    if match_spells_wave() >= 1 && !s.spells_enabled {
+        let seed = (s.key() as u64) ^ 0x5EED_59E1_1500_0001;
+        s = s.with_spells_wave1(seed);
+    }
     s.turn_cap = if turn_cap == 0 {
         0
     } else {
@@ -3086,12 +3303,15 @@ fn resolve_match_start(
             avail,
             necros,
         } => {
-            let base0 = MinionsState::with_map_and_bid(0, *graveyards, *water)
+            let mut base0 = MinionsState::with_map_and_bid(0, *graveyards, *water)
                 .with_roster(*roster, *avail)
                 .with_necros(*necros)
                 .with_adv_necro_sel(match_adv_necro_sel())
                 .with_turn_cap(turn_cap)
                 .with_points_to_win(points_to_win);
+            if match_spells_wave() >= 1 {
+                base0 = base0.with_spells_wave1(salt ^ 0x5EED_59E1_1500_0002);
+            }
             let compute_bid = || -> Result<i16> {
                 if base0.is_canonical_classic() {
                     let x = match (a.solver, b.solver) {
@@ -3127,12 +3347,16 @@ fn resolve_match_start(
             } else {
                 compute_bid()?
             };
-            Ok(MinionsState::with_map_and_bid(x, *graveyards, *water)
+            let mut st = MinionsState::with_map_and_bid(x, *graveyards, *water)
                 .with_roster(*roster, *avail)
                 .with_necros(*necros)
                 .with_adv_necro_sel(match_adv_necro_sel())
                 .with_turn_cap(turn_cap)
-                .with_points_to_win(points_to_win))
+                .with_points_to_win(points_to_win);
+            if match_spells_wave() >= 1 {
+                st = st.with_spells_wave1(salt ^ 0x5EED_59E1_1500_0003);
+            }
+            Ok(st)
         }
     }
 }

@@ -6061,7 +6061,17 @@ impl Tier1 {
     /// when `core_pool && (core_pool_ew != 0.0 || core_pool_ew_rel != 0.0) && core_pool_deep_min > 0`.
     #[inline]
     pub fn wants_energy_node(&self, t: u32) -> bool {
-        if self.nodes[t as usize].state.stage == Stage::PickNecro {
+        let st = self.nodes[t as usize].state.stage;
+        if st == Stage::PickNecro || st.is_spell_stage() {
+            return false;
+        }
+        if t == 0
+            && self.root_at != 0
+            && self.nodes[0]
+                .lattice
+                .as_ref()
+                .is_some_and(|l| l.nodes[self.root_at as usize].stage.is_spell_stage())
+        {
             return false;
         }
         self.params.wants_energy_at(t)
@@ -6078,7 +6088,8 @@ impl Tier1 {
     /// Whether `CorePool[C]` progressive parking/promotion is active at tier-1 node `t`.
     #[inline]
     fn core_pool_active_at(&self, t: u32) -> bool {
-        if !self.params.core_pool || self.nodes[t as usize].state.stage == Stage::PickNecro {
+        let st = self.nodes[t as usize].state.stage;
+        if !self.params.core_pool || st == Stage::PickNecro || st.is_spell_stage() {
             return false;
         }
         if t == 0 {
@@ -6637,7 +6648,8 @@ impl Tier1 {
     /// has changed since the last check (and no CorePool burst/drain invalidated it).
     #[inline]
     fn maybe_queue_core_pool_burst_gated(&mut self) {
-        if self.nodes[0].state.stage == Stage::PickNecro {
+        let st = self.nodes[0].state.stage;
+        if st == Stage::PickNecro || st.is_spell_stage() {
             return;
         }
         let key = (self.nodes[0].n, self.nodes[0].children.len() as u32);
@@ -6651,11 +6663,13 @@ impl Tier1 {
     /// milestone.
     fn maybe_queue_core_pool_burst(&mut self) {
         let count = self.params.core_pool_burst as usize;
+        let st0 = self.nodes[0].state.stage;
         if !self.params.core_pool
             || count == 0
             || self.root_at != 0
             || self.focus != NONE
-            || self.nodes[0].state.stage == Stage::PickNecro
+            || st0 == Stage::PickNecro
+            || st0.is_spell_stage()
             || self.nodes[0].lattice.is_none()
             || self.nodes[0].children.is_empty()
         {
@@ -7601,6 +7615,7 @@ impl Tier1 {
             if nd.terminal.is_some()
                 || nd.state.base.points_to_win <= 1
                 || nd.state.stage == Stage::PickNecro
+                || nd.state.stage.is_spell_stage()
                 || nd.state.base.necro_pick_pending[0]
             {
                 return;
@@ -8497,7 +8512,8 @@ impl Tier1 {
                 vis.wstart = NONE;
                 vis.worigin = ORIGIN_LATTICE;
                 let free = !(t == 0 && (self.root_at != 0 || self.focus != NONE))
-                    && self.nodes[t as usize].state.stage != Stage::PickNecro;
+                    && self.nodes[t as usize].state.stage != Stage::PickNecro
+                    && !self.nodes[t as usize].state.stage.is_spell_stage();
                 // rp first (its share of widenings is unchanged, user
                 // 2026-10-25); the frontier replaces only root starts.
                 let mut chosen = None;
@@ -8542,7 +8558,8 @@ impl Tier1 {
                 && !self.lattice_full(t)
             {
                 let free = !(t == 0 && (self.root_at != 0 || self.focus != NONE))
-                    && self.nodes[t as usize].state.stage != Stage::PickNecro;
+                    && self.nodes[t as usize].state.stage != Stage::PickNecro
+                    && !self.nodes[t as usize].state.stage.is_spell_stage();
                 let mut_blocked = (t > 0 && self.params.mutant_p_deep == 0.0)
                     || (t == 0
                         && self.params.mutant_warmup > 0
