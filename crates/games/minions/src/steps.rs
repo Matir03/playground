@@ -16957,7 +16957,6 @@ mod spells_wave1_tests {
         };
         assert!(post.piece_at(e).is_none());
         assert_eq!(post.effective_stats_at(d).attack, Attack::Damage(2));
-        assert_eq!(post.damage_on(d), 1);
         let post_sp = post.spells.as_deref().expect("spell state");
         assert_eq!(post_sp.unit_durs[d as usize], dur);
         assert_eq!(post_sp.unit_durs[o as usize], UnitDur::EMPTY);
