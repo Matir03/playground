@@ -3941,7 +3941,7 @@ class T2CompactStem(nn.Module):
         u_final = u_final_raw.reshape(-1, ch)
         fidx = (b_idx.unsqueeze(1) * 27 + nfinal.long()).reshape(-1)
         yf = u_final.index_select(0, fidx).reshape(-1, CELLS, ch).float()
-        yfl = self.flags_48_lut.index_select(0, nflags.reshape(-1).long()).reshape(-1, CELLS, ch)
+        yfl = self.flags_48_lut.index_select(0, nflags.long().reshape(-1)).reshape(-1, CELLS, ch)
         y_cell = (yf + yfl).transpose(1, 2).reshape(-1, ch, N, N)
         yh_cell = yh_base.index_select(0, hi).float() + y_cell
         ys = torch.matmul(nscal.float(), self.w_scal_t)
