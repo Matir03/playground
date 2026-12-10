@@ -115,9 +115,14 @@ if sz < 8:
     print(0)
     sys.exit(0)
 with open(p, "rb") as f:
-    h = f.read(8)
+    h = f.read(12)
 rec = struct.unpack("<I", h[4:8])[0]
-print((sz - 8) // rec if h[:4] == b"MOPN" and rec > 0 else 0)
+if h[:4] != b"MOPN":
+    print(0)
+elif rec == 0 and sz >= 12:
+    print(struct.unpack("<I", h[8:12])[0])
+else:
+    print((sz - 8) // rec if rec > 0 else 0)
 ' "$POOL"
 }
 
