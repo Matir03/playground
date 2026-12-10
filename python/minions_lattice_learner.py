@@ -2301,6 +2301,89 @@ def export_tier2_onnx(t2, c_trunk, out_path, dev, n_scalars=None):
     )
 
 
+def export_tier2_onnx_arb_compact(t2, out_path, dev, folded=None, include_ehead=False):
+    """Export Wave-1 Compact Folded + UltraSparse `tier2.onnx` for `arb24`:
+    8 inputs (`yh_base`, `ut0_pack`, `hidx`, `nfinal:u8`, `nflags:u8`, `nreinf:u8`, `nscal:f16`, `k_pack:i32`),
+    2 outputs (`v2:f32[B]`, `kid_lv:f16[T,2]`) (or 3 with `energy` when `include_ehead=True`)."""
+    t2.eval()
+    u, b, k = 8, 16, 24
+    ch = int(t2.ch)
+    ns = int(t2.n_scalars)
+    k_tot = b * k
+    p_dim = ut0_pack_dim(ch)
+    out_names = ["v2", "kid_lv", "energy"] if include_ehead else ["v2", "kid_lv"]
+    dyn = {
+        "yh_base": {0: "u"},
+        "ut0_pack": {0: "u"},
+        "hidx": {0: "b"},
+        "nfinal": {0: "b"},
+        "nflags": {0: "b"},
+        "nreinf": {0: "b"},
+        "nscal": {0: "b"},
+        "k_pack": {0: "t"},
+        "v2": {0: "b"},
+        "kid_lv": {0: "t"},
+    }
+    if include_ehead:
+        dyn["energy"] = {0: "b"}
+    torch.onnx.export(
+        Tier2ExportArbCompact(t2, folded=folded, fp16_io=True, include_ehead=include_ehead).to(dev).eval(),
+        (
+            torch.zeros(u, ch, N, N, dtype=torch.float16, device=dev),
+            torch.zeros(u, p_dim, dtype=torch.float16, device=dev),
+            torch.zeros(b, dtype=torch.int32, device=dev),
+            torch.zeros(b, CELLS, dtype=torch.uint8, device=dev),
+            torch.zeros(b, CELLS, dtype=torch.uint8, device=dev),
+            torch.zeros(b, MAX_ROSTER_SLOTS, 2, dtype=torch.uint8, device=dev),
+            torch.zeros(b, ns, dtype=torch.float16, device=dev),
+            torch.zeros(k_tot, dtype=torch.int32, device=dev),
+        ),
+        out_path,
+        input_names=["yh_base", "ut0_pack", "hidx", "nfinal", "nflags", "nreinf", "nscal", "k_pack"],
+        output_names=out_names,
+        dynamic_axes=dyn,
+        opset_version=17,
+        dynamo=False,
+    )
+
+
+def export_tier2_energy_onnx_arb_folded(t2, out_path, dev, folded=None):
+    """Export split `tier2_energy.onnx` for zero-kid energy queries (`7` inputs, `v2` + `energy` outputs)."""
+    t2.eval()
+    u, b = 8, 16
+    ch = int(t2.ch)
+    ns = int(t2.n_scalars)
+    p_dim = ut0_pack_dim(ch)
+    torch.onnx.export(
+        Tier2EnergyExportArbFolded(t2, folded=folded, fp16_io=True).to(dev).eval(),
+        (
+            torch.zeros(u, ch, N, N, dtype=torch.float16, device=dev),
+            torch.zeros(u, p_dim, dtype=torch.float16, device=dev),
+            torch.zeros(b, dtype=torch.int32, device=dev),
+            torch.zeros(b, CELLS, dtype=torch.uint8, device=dev),
+            torch.zeros(b, CELLS, dtype=torch.uint8, device=dev),
+            torch.zeros(b, MAX_ROSTER_SLOTS, 2, dtype=torch.uint8, device=dev),
+            torch.zeros(b, ns, dtype=torch.float16, device=dev),
+        ),
+        out_path,
+        input_names=["yh_base", "ut0_pack", "hidx", "nfinal", "nflags", "nreinf", "nscal"],
+        output_names=["v2", "energy"],
+        dynamic_axes={
+            "yh_base": {0: "u"},
+            "ut0_pack": {0: "u"},
+            "hidx": {0: "b"},
+            "nfinal": {0: "b"},
+            "nflags": {0: "b"},
+            "nreinf": {0: "b"},
+            "nscal": {0: "b"},
+            "v2": {0: "b"},
+            "energy": {0: "b"},
+        },
+        opset_version=17,
+        dynamo=False,
+    )
+
+
 def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_node=False, t1_trunk=False, lview_v2=False, n_scalars=None, lv_slots=None):
     """`tier1.onnx` (turn start -> value, fp16 trunk image), `tier2.onnx`
     (trunk image + node + children -> children's logits and values, node
@@ -3403,8 +3486,221 @@ def fuse_resblocks_for_export(module, board_n=N):
     return cloned
 
 
+def ut0_pack_dim(ch):
+    """Total `f16` elements per `HsCache` slot in coalesced `ut0_pack: f16[U, D]`."""
+    return (27 + MAX_ROSTER_SLOTS * 2) * int(ch) + MAX_ROSTER_SLOTS * (D_UNIT_PAD + T0_SLOT_DIM + 2)
+
+
+def pack_ut0_tensors(r_final48, r_reinf48, r_tbl16, r_slot_fc, r_stat_b):
+    """Pack the 5 folded `T0ExportFolded` per-slot tables into a single contiguous `[U, ut0_pack_dim(ch)]` tensor/array."""
+    is_np = isinstance(r_final48, np.ndarray)
+    if is_np:
+        u = r_final48.shape[0]
+        return np.ascontiguousarray(
+            np.concatenate(
+                [
+                    r_final48.reshape(u, -1),
+                    r_reinf48.reshape(u, -1),
+                    r_tbl16.reshape(u, -1),
+                    r_slot_fc.reshape(u, -1),
+                    r_stat_b.reshape(u, -1),
+                ],
+                axis=1,
+            )
+        )
+    u = r_final48.shape[0]
+    return torch.cat(
+        [
+            r_final48.reshape(u, -1),
+            r_reinf48.reshape(u, -1),
+            r_tbl16.reshape(u, -1),
+            r_slot_fc.reshape(u, -1),
+            r_stat_b.reshape(u, -1),
+        ],
+        dim=1,
+    )
+
+
+def pack_arb_compact_kids(kid, lv_slots=LV_SLOTS_ARB):
+    """Pack dense `kid` indices (`row * CELLS * lv_slots + cell * lv_slots + slot`) into single `i32`
+    `k_pack = (row << 14) | (slot << 7) | cell` (7-bit `cell < 128`, 7-bit `slot < 128`, supporting `k67` and `k73`).
+    Accepts either a `torch.Tensor` or `np.ndarray` and returns the same type (`int32`)."""
+    ls = int(lv_slots)
+    assert ls <= 128 and CELLS <= 128, (ls, CELLS)
+    is_np = isinstance(kid, np.ndarray)
+    k_t = torch.from_numpy(kid) if is_np else kid
+    k_long = k_t.long()
+    row = torch.div(k_long, CELLS * ls, rounding_mode="floor")
+    rem = k_long % (CELLS * ls)
+    cell = torch.div(rem, ls, rounding_mode="floor")
+    slot = rem % ls
+    packed = ((row << 14) | (slot << 7) | cell).to(torch.int32)
+    return packed.cpu().numpy() if is_np else packed
+
+
+def _build_k_pack_luts(lv_slots, dev):
+    """Build static L2-resident unpack LUTs indexed by `sc_idx = (slot << 7) | cell` (`0 .. lv_slots * 128`):
+      - `k_lut_i32[lv_slots * 128, 4]` = `[slot, cell, dst_cell, sp_off]`
+      - `k_lut_f32[lv_slots * 128, 2]` = `[mv_scale (0.25 or 0.0), sp_mask (1.0 or 0.0)]`
+    Out-of-range cell entries (`cell >= CELLS`) stay zero so even unreferenced entries are valid."""
+    ls = int(lv_slots)
+    assert 1 <= ls <= 128 and CELLS <= 128, (ls, CELLS)
+    mv_flat, mv_valid = build_move_dest(N)
+    mv_flat_np = mv_flat.cpu().numpy()
+    mv_valid_np = mv_valid.cpu().numpy()
+    n_ent = ls * 128
+    lut_i = np.zeros((n_ent, 4), dtype=np.int32)
+    lut_f = np.zeros((n_ent, 2), dtype=np.float32)
+    for slot in range(ls):
+        is_mv = LV_MOVE_OFF <= slot < LV_MOVE_OFF + 37
+        is_ex = slot == LV_EXILE_SLOT_ARB
+        is_sp = LV_SPAWN_SLOT0_ARB <= slot < LV_EXILE_SLOT_ARB
+        sp_off = (slot - LV_SPAWN_SLOT0_ARB) if is_sp else 0
+        mv_dir = (slot - LV_MOVE_OFF) if is_mv else 0
+        base = slot << 7
+        for cell in range(CELLS):
+            idx = base | cell
+            dst = cell
+            mv_sc = 0.0
+            if is_mv or is_ex:
+                if mv_valid_np[cell, mv_dir] > 0.0:
+                    dst = int(mv_flat_np[cell * 37 + mv_dir] % CELLS)
+                    mv_sc = 0.25
+            lut_i[idx, 0] = slot
+            lut_i[idx, 1] = cell
+            lut_i[idx, 2] = dst
+            lut_i[idx, 3] = sp_off
+            lut_f[idx, 0] = mv_sc
+            lut_f[idx, 1] = 1.0 if is_sp else 0.0
+    return (
+        torch.from_numpy(lut_i).to(device=dev),
+        torch.from_numpy(lut_f).to(device=dev),
+    )
+
+
+def _slice_linear_col(lin, col):
+    """Return a new `nn.Linear(in_features, 1)` cloned from output row `col` of `lin` (never mutates `lin`)."""
+    c = int(col)
+    has_bias = lin.bias is not None
+    out = nn.Linear(lin.in_features, 1, bias=has_bias, device=lin.weight.device, dtype=lin.weight.dtype)
+    with torch.no_grad():
+        out.weight.copy_(lin.weight.detach()[c : c + 1])
+        if has_bias:
+            out.bias.copy_(lin.bias.detach()[c : c + 1])
+    return out
+
+
+def _slice_vhead_col(vfc, vhead_res, col):
+    """Deep-copy `vfc` and optional `vhead_res`, slicing their final `Linear(64 -> 3)` to `Linear(64 -> 1)` at `col`."""
+    vfc_1 = copy.deepcopy(vfc)
+    vfc_1[-1] = _slice_linear_col(vfc[-1], col)
+    if vhead_res is None:
+        return vfc_1, None
+    vres_1 = copy.deepcopy(vhead_res)
+    vres_1.mlp[-1] = _slice_linear_col(vhead_res.mlp[-1], col)
+    return vfc_1, vres_1
+
+
+def fold_posnet_arb_stem(net):
+    """Exact 9-region border-exact fold of `PosNetArb.stem[0]` + `stem[1]` + `rreinf_proj`.
+
+    Splits `Conv2d(in_ch -> ch, 3x3, pad=1)` + `norm2d` into:
+      - `stem_base_w`: `[ch, board_planes, 3, 3]` (convolved on spatially varying `base_p`)
+      - `stem_dyn_w`: `[ch * 9, pos_scalars + 2*d_unit + T0_CTX_DIM + 48]` (linear on spatially-constant dynamic channels)
+      - `stem_const_map`: `[1, ch, N, N]` (pre-convolved `ones` plane + optional `hex_geom` + bias/norm shift)
+      - `region_idx`: `i64[CELLS]` mapping each cell `(r, c)` to its exact `0..8` border/interior region.
+    Parameterized by `net.n_scalars`, `net.d_unit`, `net.hex_planes`, and board size `N`."""
+    conv = net.stem[0]
+    norm = net.stem[1]
+    w = conv.weight.detach().float()  # [ch, in_ch, 3, 3]
+    dev = w.device
+    ch = int(net.ch)
+    if isinstance(norm, nn.BatchNorm2d):
+        scale = norm.weight.detach().float() / torch.sqrt(norm.running_var.detach().float() + norm.eps)
+        shift = norm.bias.detach().float() - norm.running_mean.detach().float() * scale
+    elif hasattr(norm, "gamma") and hasattr(norm, "beta"):
+        s_const = norm.scale.detach().float() if hasattr(norm, "scale") else 1.0
+        scale = (norm.gamma.detach().float() * s_const).reshape(-1)
+        shift = norm.beta.detach().float().reshape(-1)
+    else:
+        raise TypeError(f"unsupported PosNetArb.stem[1] norm type for folding: {type(norm)}")
+    if conv.bias is not None:
+        shift = shift + conv.bias.detach().float() * scale
+
+    w_eff = w * scale[:, None, None, None]  # [ch, in_ch, 3, 3]
+    bp = int(net.board_planes)
+    ps = int(net.pos_scalars)
+    d = int(net.d_unit)
+    sc_start = bp
+    sc_end = sc_start + ps
+    rs_start = sc_end
+    rs_end = rs_start + 2 * d
+    ones_idx = rs_end
+    off = ones_idx + 1
+    if net.hex_planes:
+        hex_start = off
+        hex_end = off + HEX_PLANES_COUNT
+        off = hex_end
+    ctx_start = off
+    t0_end = ctx_start + T0_CTX_DIM
+    ro_end = t0_end + ARB_REINF_ORD_DIM
+
+    stem_base_w = w_eff[:, :bp].clone()
+
+    # Exact pre-convolved constant spatial map: ones + optional hex_geom + shift
+    ones_p = torch.ones(1, 1, N, N, dtype=torch.float32, device=dev)
+    const_map = F.conv2d(ones_p, w_eff[:, ones_idx : ones_idx + 1], padding=1)
+    if net.hex_planes:
+        const_map = const_map + F.conv2d(
+            net.hex_geom.detach().float().to(dev), w_eff[:, hex_start:hex_end], padding=1
+        )
+    const_map = const_map + shift.reshape(1, ch, 1, 1)
+
+    rreinf_w = net.rreinf_proj.weight.detach().float().to(dev)  # [16, 48]
+    rreinf_b = net.rreinf_proj.bias.detach().float().to(dev) if net.rreinf_proj.bias is not None else None
+
+    band_slices = (slice(1, 3), slice(0, 3), slice(0, 2))
+    region_idx = np.zeros(CELLS, dtype=np.int64)
+    for r in range(N):
+        rb = 0 if r == 0 else (2 if r == N - 1 else 1)
+        for c in range(N):
+            cb = 0 if c == 0 else (2 if c == N - 1 else 1)
+            region_idx[r * N + c] = rb * 3 + cb
+
+    w_regs = []
+    for rb in range(3):
+        dr_s = band_slices[rb]
+        for cb in range(3):
+            dc_s = band_slices[cb]
+            w_sc = w_eff[:, sc_start:sc_end, dr_s, dc_s].sum(dim=(2, 3))
+            w_rs = w_eff[:, rs_start:rs_end, dr_s, dc_s].sum(dim=(2, 3))
+            w_t0 = w_eff[:, ctx_start:t0_end, dr_s, dc_s].sum(dim=(2, 3))
+            w_ro = w_eff[:, t0_end:ro_end, dr_s, dc_s].sum(dim=(2, 3))
+            w_rr = w_ro @ rreinf_w
+            if rreinf_b is not None:
+                reg = rb * 3 + cb
+                rb_add = (w_ro @ rreinf_b).reshape(1, ch, 1, 1)
+                mask = torch.from_numpy((region_idx.reshape(N, N) == reg).astype(np.float32)).to(dev).reshape(1, 1, N, N)
+                const_map = const_map + rb_add * mask
+            w_regs.append(torch.cat([w_sc, w_rs, w_t0, w_rr], dim=1))
+
+    # [ch, 9, dyn_dim] -> [ch * 9, dyn_dim] so Gather(axis=2, region_idx) lands directly in NCHW!
+    stem_dyn_w = torch.stack(w_regs, dim=1).reshape(ch * 9, -1).contiguous()
+    return {
+        "stem_base_w": stem_base_w.contiguous(),
+        "stem_dyn_w": stem_dyn_w,
+        "stem_const_map": const_map.contiguous(),
+        "region_idx": torch.from_numpy(region_idx).to(dev),
+    }
+
+
 class Tier1ExportArbFolded(nn.Module):
-    """Folded `tier1.onnx` export wrapper for `arb24` `V3b` (GPU TRT EP).
+    """Folded `tier1.onnx` export wrapper for `arb24` (GPU TRT EP).
+
+    Applies export-only lossless optimizations without touching `PosNetArb` training forward:
+      - Direct `Gather` on `cell_lut` via static `row_iota` slice (removes `EYE53 + bmm`, zero `Range` op)
+      - Exact 9-region border-exact `stem.0` + `norm` + `rreinf_proj` fold (parameterized by `n_scalars`)
+      - Sliced `vfc[-1]` / `vhead_res` `-> 1` output column when `use_t2_value=True`
 
     Inputs:
       `rboard: i32[B, CELLS]`, `rterr: i32[B, CELLS]`, `rscal: f32[B, n_scalars]`,
@@ -3421,12 +3717,27 @@ class Tier1ExportArbFolded(nn.Module):
         self.fp16_out = bool(fp16_out)
         self.n_scalars = int(trunk.net.n_scalars)
         self.per_side_necro = bool(trunk.net.per_side_necro)
+        self.d_unit = int(trunk.net.d_unit)
+        self.trunk_ch = int(trunk.net.ch)
         if t2 is not None:
             assert int(t2.n_scalars) == self.n_scalars and bool(t2.per_side_necro) == self.per_side_necro, (
                 self.n_scalars, self.per_side_necro, t2.n_scalars, t2.per_side_necro
             )
         self.has_folded = t2 is not None or folded is not None
         self.use_t2_value = bool(use_t2_value) and (t2 is not None)
+        sf = fold_posnet_arb_stem(trunk.net)
+        dev = sf["stem_base_w"].device
+        bp = int(sf["stem_base_w"].shape[1])
+        self.stem_base = nn.Conv2d(bp, self.trunk_ch, 3, padding=1, bias=False).to(dev)
+        with torch.no_grad():
+            self.stem_base.weight.copy_(sf["stem_base_w"])
+        self.register_buffer("stem_dyn_w", sf["stem_dyn_w"], persistent=False)
+        self.register_buffer("stem_const_map", sf["stem_const_map"], persistent=False)
+        self.register_buffer("region_idx", sf["region_idx"], persistent=False)
+        self.register_buffer("row_iota", torch.arange(4096, dtype=torch.int64, device=dev), persistent=False)
+        self.register_buffer("terr_lut", trunk.net.terr_lut.detach().float().to(dev).clone(), persistent=False)
+        self.register_buffer("necro_vec", trunk.net.necro_vec.detach().float().to(dev).clone(), persistent=False)
+        self.register_buffer("zombie_vec", trunk.net.zombie_vec.detach().float().to(dev).clone(), persistent=False)
         if self.has_folded:
             f = fold_t2_arb_weights(t2) if folded is None else folded
             self.ch = int(f["w_h"].shape[0])
@@ -3436,9 +3747,9 @@ class Tier1ExportArbFolded(nn.Module):
             self.register_buffer("bn_bias", f["bn_bias"].clone(), persistent=False)
             if self.use_t2_value:
                 self.blocks = fuse_resblocks_for_export(t2.blocks) if fuse_gpool_se else t2.blocks
-                self.vconv = t2.vconv
-                self.vfc = t2.vfc
-                self.vhead_res = t2.vhead_res
+                self.vconv = copy.deepcopy(t2.vconv)
+                col = 1 if self.pos_value else 0
+                self.vfc, self.vhead_res = _slice_vhead_col(t2.vfc, t2.vhead_res, col)
                 root_mask = t2.root_scal_mask.detach().float().to(f["w_scal"].device)  # [1, n_scalars]
                 self.register_buffer("w_scal_root", (f["w_scal"] * root_mask).clone(), persistent=False)
                 self.register_buffer("w_reinf_stat", f["w_reinf_stat"].clone(), persistent=False)
@@ -3446,15 +3757,58 @@ class Tier1ExportArbFolded(nn.Module):
         else:
             self.ch = int(trunk.net.stem[0].out_channels)
 
+    def _expand_base_direct(self, rboard, rterr, rtbl_d, rn):
+        d = self.d_unit
+        if rn is None:
+            u26_my, z1 = _arb_build_u26(rtbl_d, self.necro_vec, self.zombie_vec)
+            u26_opp = u26_my
+        else:
+            rn_d = rn.to(dtype=rtbl_d.dtype)
+            u26_my, z1 = _arb_build_u26(rtbl_d, self.necro_vec, self.zombie_vec, necro_override=rn_d[:, 0:1, :])
+            u26_opp, _ = _arb_build_u26(rtbl_d, self.necro_vec, self.zombie_vec, necro_override=rn_d[:, 1:2, :])
+        z26 = u26_my * 0.0
+        z1_26 = torch.cat([z1, z1], dim=2)
+        cell_lut = torch.cat([z1_26, torch.cat([u26_my, z26], dim=2), torch.cat([z26, u26_opp], dim=2)], dim=1)
+        b_idx = self.row_iota[: rboard.shape[0]]
+        flat_idx = (b_idx.unsqueeze(1) * 53 + rboard.long()).reshape(-1)
+        board_stats = cell_lut.reshape(-1, 2 * d).index_select(0, flat_idx).reshape(-1, CELLS, 2 * d).transpose(1, 2).reshape(-1, 2 * d, N, N)
+        terr = self.terr_lut.to(dtype=rtbl_d.dtype).index_select(0, rterr.reshape(-1).long()).reshape(-1, CELLS, 2).transpose(1, 2).reshape(-1, 2, N, N)
+        return torch.cat([board_stats, terr], dim=1)
+
+    def _forward_trunk_folded(self, rboard, rterr, rscal, rreinf, rtbl, rt0_ctx, rn):
+        dtype = rscal.dtype
+        rtbl_d = rtbl.to(dtype=dtype)
+        rreinf_d = rreinf.to(dtype=dtype)
+        rt0_d = rt0_ctx.to(dtype=dtype)
+        base_p = self._expand_base_direct(rboard, rterr, rtbl_d, rn)
+        reinf_stat = _arb_reinf_stat(rreinf_d, rtbl_d, d_unit=self.d_unit)
+        sc_pos = torch.cat([rscal[:, :9], rscal[:, 12 : self.n_scalars]], dim=1)
+        dyn_vec = torch.cat([sc_pos, reinf_stat, rt0_d, rreinf_d.reshape(-1, MAX_ROSTER_SLOTS * 2)], dim=1)
+        y_dyn = (
+            F.linear(dyn_vec, self.stem_dyn_w)
+            .reshape(-1, self.trunk_ch, 9)
+            .index_select(2, self.region_idx)
+            .reshape(-1, self.trunk_ch, N, N)
+        )
+        h = F.relu(self.stem_base(base_p) + y_dyn + self.stem_const_map)
+        gb = self.trunk.net.t0_film(rt0_d)
+        g = gb[:, : self.trunk_ch].reshape(-1, self.trunk_ch, 1, 1)
+        b = gb[:, self.trunk_ch :].reshape(-1, self.trunk_ch, 1, 1)
+        h = h * (1.0 + torch.tanh(g)) + b
+        h = self.trunk.net.blocks(h)
+        if self.trunk.net.tf_blocks is not None:
+            h = self.trunk.net.tf_blocks(h)
+        return h, base_p, reinf_stat
+
     def forward(self, rboard, rterr, rscal, rreinf, rtbl, rt0_ctx, rnecro=None):
         rn = rnecro if self.per_side_necro else None
-        if not self.has_folded:
-            h, v1 = self.trunk(rboard, rterr, rscal, rreinf, rtbl, rt0_ctx, rnecro=rn)
-            return torch.sigmoid(v1), (h.half() if self.fp16_out else h.float())
-
-        h_trunk, base28, reinf_stat = self.trunk.forward_trunk_with_base(
-            rboard, rterr, rscal, rreinf, rtbl, rt0_ctx, rnecro=rn
+        h_trunk, base28, reinf_stat = self._forward_trunk_folded(
+            rboard, rterr, rscal, rreinf, rtbl, rt0_ctx, rn
         )
+        if not self.has_folded:
+            v1 = self.trunk.net.head(h_trunk).reshape(-1)
+            return torch.sigmoid(v1), (h_trunk.half() if self.fp16_out else h_trunk.float())
+
         yh = F.conv2d(h_trunk, self.w_h)
         yb = F.conv2d(base28, self.w_base)
         yt = (F.linear(rt0_ctx, self.w_t0_ctx) + self.bn_bias).reshape(-1, self.ch, 1, 1)
@@ -3470,9 +3824,9 @@ class Tier1ExportArbFolded(nn.Module):
             sv = self.vfc(self.vconv(y).flatten(1))
             if self.vhead_res is not None:
                 sv = sv + self.vhead_res(y)
-            v1 = sv[:, 1] if self.pos_value else sv[:, 0]
+            v1 = sv.reshape(-1)
         else:
-            v1 = self.trunk.net.head(h_trunk)
+            v1 = self.trunk.net.head(h_trunk).reshape(-1)
 
         return torch.sigmoid(v1), (yh_base.half() if self.fp16_out else yh_base.float())
 
@@ -3637,6 +3991,249 @@ class Tier2ExportArbFolded(nn.Module):
             vlog = vlog + sv[:, 0].index_select(0, k_row)
         en = self.ehead(y).squeeze(1)
         return tot[:, 0], torch.sigmoid(vlog), torch.sigmoid(sv[:, 0]), en
+
+
+class T2CompactStem(nn.Module):
+    """Shared compact folded Tier-2 stem (`tier2.onnx` & `tier2_energy.onnx`):
+      - Single coalesced `ut0_pack: f16[U, 75*ch + 1200]` Gather on `hidx` (replaces 5 separate Gathers)
+      - Compact `u8` `nfinal`/`nflags`/`nreinf` and `f16` `nscal` (parameterized by `n_scalars`)
+      - Sums `yf + yfl` in `f16` BEFORE 1 single `Transpose` (halves transpose traffic)
+      - Uses `.reshape(-1, ch)` (eliminates `/If` dynamic Squeeze subgraph)
+    """
+
+    def __init__(self, t2, folded=None, fp16_io=True):
+        super().__init__()
+        self.ch = int(t2.ch)
+        self.n_scalars = int(t2.n_scalars)
+        self.fp16_io = bool(fp16_io)
+        self.pack_dim = ut0_pack_dim(self.ch)
+        f = fold_t2_arb_weights(t2) if folded is None else folded
+        dev = f["w_scal"].device
+        self.register_buffer("flags_48_lut", f["flags_48_lut"].clone(), persistent=False)
+        self.register_buffer("w_scal_t", f["w_scal"].T.clone(), persistent=False)  # [n_scalars, ch]
+        self.register_buffer("row_iota", torch.arange(4096, dtype=torch.int64, device=dev), persistent=False)
+
+    def forward(self, yh_base, ut0_pack, hidx, nfinal, nflags, nreinf, nscal):
+        hi = hidx.long()
+        ch = self.ch
+        b_idx = self.row_iota[: hidx.shape[0]]
+        u_t0 = ut0_pack.index_select(0, hi)  # [B, 75*ch + 1200]
+        u_final_raw, u_reinf_raw, u_rest = torch.split(
+            u_t0, [27 * ch, MAX_ROSTER_SLOTS * 2 * ch, MAX_ROSTER_SLOTS * (D_UNIT_PAD + T0_SLOT_DIM + 2)], dim=1
+        )
+        u_final = u_final_raw.reshape(-1, ch)
+        fidx = (b_idx.unsqueeze(1) * 27 + nfinal.long()).reshape(-1)
+        yf = u_final.index_select(0, fidx).reshape(-1, CELLS, ch).float()
+        yfl = self.flags_48_lut.index_select(0, nflags.reshape(-1).long()).reshape(-1, CELLS, ch)
+        y_cell = (yf + yfl).transpose(1, 2).reshape(-1, ch, N, N)
+        yh_cell = yh_base.index_select(0, hi).float() + y_cell
+        ys = torch.matmul(nscal.float(), self.w_scal_t)
+        ur = u_reinf_raw.reshape(-1, MAX_ROSTER_SLOTS * 2, ch).float()
+        nreinf_f = nreinf.float()
+        yr = torch.bmm(nreinf_f.reshape(-1, 1, MAX_ROSTER_SLOTS * 2), ur).reshape(-1, ch)
+        x = F.relu(yh_cell + (ys + yr).reshape(-1, ch, 1, 1))
+        return x, u_rest, nreinf_f
+
+
+class Tier2ExportArbCompact(nn.Module):
+    """Wave-1 Compact Folded + UltraSparse `tier2.onnx` export wrapper for `arb24` (GPU TRT EP).
+
+    8 inputs (`yh_base`, `ut0_pack`, `hidx`, `nfinal:u8`, `nflags:u8`, `nreinf:u8`, `nscal:f16`, `k_pack:i32`),
+    2 outputs (`v2:f32[B]`, `kid_lv:f16[T,2]`), or 3 outputs (`v2`, `kid_lv`, `energy`) when `include_ehead=True`.
+    Parameterized by `t2.n_scalars` and 7-bit `lv_slots <= 128` (`k67` and upcoming `s36/k73`).
+    """
+
+    def __init__(self, t2, folded=None, fuse_gpool_se=True, fp16_io=True, include_ehead=False):
+        super().__init__()
+        self.ch = int(t2.ch)
+        self.n_scalars = int(t2.n_scalars)
+        self.per_side_necro = bool(t2.per_side_necro)
+        self.kid_adv = bool(t2.kid_adv)
+        self.fp16_io = bool(fp16_io)
+        self.include_ehead = bool(include_ehead)
+        self.lv_slots = int(t2.kid.out_channels // 2)
+        assert 1 <= self.lv_slots <= 128, f"lv_slots {self.lv_slots} must fit in 7 bits (<= 128)"
+        self.sp_dim = int(t2.spawn_gather.dim)
+        self.sp_scale = float(self.sp_dim ** -0.5)
+        self.mv_dim = int(t2.move_gather.dim) if t2.move_gather is not None else 16
+        assert self.mv_dim == 16, f"Tier2ExportArbCompact expects MoveGather dim=16, got {self.mv_dim}"
+
+        f = fold_t2_arb_weights(t2) if folded is None else folded
+        dev = f["w_scal"].device
+        self.stem = T2CompactStem(t2, folded=f, fp16_io=self.fp16_io)
+        self.blocks = fuse_resblocks_for_export(t2.blocks) if fuse_gpool_se else copy.deepcopy(t2.blocks)
+
+        # Merged kid weight + bias: [lv_slots, 2, ch + 1] -> 1 Gather on k_slot instead of 2
+        ls = self.lv_slots
+        w_k = t2.kid.weight.detach().float().to(dev)[:, :, 0, 0]  # [2 * ls, ch]
+        b_k = t2.kid.bias.detach().float().to(dev)  # [2 * ls]
+        wk_s = torch.stack([w_k[:ls], w_k[ls:]], dim=1)  # [ls, 2, ch]
+        bk_s = torch.stack([b_k[:ls], b_k[ls:]], dim=1).unsqueeze(-1)  # [ls, 2, 1]
+        self.register_buffer("wb_kid", torch.cat([wk_s, bk_s], dim=-1).contiguous(), persistent=False)
+
+        # Pad SpawnGather.stat_q from d_unit -> D_UNIT_PAD=16 and interleave per head with sp_q_w
+        # so spawn dot products collapse into 1 single ReduceSum over [K, 2, D_UNIT_PAD + sp_dim]!
+        d = int(t2.d_unit)
+        assert d <= D_UNIT_PAD, (d, D_UNIT_PAD)
+        sq_w = t2.spawn_gather.stat_q.weight.detach().float().to(dev)[:, :, 0, 0].reshape(2, d, self.ch)
+        if D_UNIT_PAD > d:
+            sq_pad = torch.zeros(2, D_UNIT_PAD - d, self.ch, dtype=torch.float32, device=dev)
+            sq_w16 = torch.cat([sq_w, sq_pad], dim=1)  # [2, 16, ch]
+        else:
+            sq_w16 = sq_w
+        sp_q_w = t2.spawn_gather.q_proj.weight.detach().float().to(dev)[:, :, 0, 0].reshape(2, self.sp_dim, self.ch)
+        sp_src_w = torch.cat([sq_w16, sp_q_w], dim=1).reshape(2 * (D_UNIT_PAD + self.sp_dim), self.ch)
+
+        if t2.move_gather is not None:
+            mv_q_w = t2.move_gather.q.weight.detach().float().to(dev)[:, :, 0, 0]  # [32, ch]
+            mv_k_w = t2.move_gather.k.weight.detach().float().to(dev)[:, :, 0, 0]  # [32, ch]
+        else:
+            mv_q_w = torch.zeros(2 * self.mv_dim, self.ch, dtype=torch.float32, device=dev)
+            mv_k_w = torch.zeros(2 * self.mv_dim, self.ch, dtype=torch.float32, device=dev)
+
+        self.w_src = nn.Linear(self.ch, 2 * self.mv_dim + 2 * (D_UNIT_PAD + self.sp_dim), bias=False).to(dev)
+        self.w_dst = nn.Linear(self.ch, 2 * self.mv_dim, bias=False).to(dev)
+        with torch.no_grad():
+            self.w_src.weight.copy_(torch.cat([mv_q_w, sp_src_w], dim=0))
+            self.w_dst.weight.copy_(mv_k_w)
+
+        self.register_buffer(
+            "fc_reinf_w",
+            t2.spawn_gather.slot_fc.weight.detach().float().to(dev)[:, T0_SLOT_DIM:].clone(),  # [32, 2]
+            persistent=False,
+        )
+
+        # Fuse k_proj (with sp_scale folded in!) + b_proj into 1 Linear(32 -> 2*sp_dim + 2)
+        kp = t2.spawn_gather.k_proj
+        bp = t2.spawn_gather.b_proj
+        kp_w = kp.weight.detach().float().to(dev) * self.sp_scale
+        kp_b = (
+            kp.bias.detach().float().to(dev) * self.sp_scale
+            if kp.bias is not None
+            else torch.zeros(2 * self.sp_dim, dtype=torch.float32, device=dev)
+        )
+        bp_w = bp.weight.detach().float().to(dev)
+        bp_b = (
+            bp.bias.detach().float().to(dev)
+            if bp.bias is not None
+            else torch.zeros(2, dtype=torch.float32, device=dev)
+        )
+        self.kb_proj = nn.Linear(kp.in_features, 2 * self.sp_dim + 2, bias=True).to(dev)
+        with torch.no_grad():
+            self.kb_proj.weight.copy_(torch.cat([kp_w, bp_w], dim=0))
+            self.kb_proj.bias.copy_(torch.cat([kp_b, bp_b], dim=0))
+
+        # Static L2-resident k_pack unpack LUTs
+        lut_i, lut_f = _build_k_pack_luts(self.lv_slots, dev)
+        self.register_buffer("k_lut_i32", lut_i, persistent=False)
+        self.register_buffer("k_lut_f", lut_f, persistent=False)
+
+        self.vconv = copy.deepcopy(t2.vconv)
+        self.vfc, self.vhead_res = _slice_vhead_col(t2.vfc, t2.vhead_res, 0)
+        self.ehead = copy.deepcopy(t2.ehead) if self.include_ehead else None
+
+    def forward(self, yh_base, ut0_pack, hidx, nfinal, nflags, nreinf, nscal, k_pack):
+        ch = self.ch
+        x, u_rest, nreinf_f = self.stem(yh_base, ut0_pack, hidx, nfinal, nflags, nreinf, nscal)
+        y = self.blocks(x)
+
+        # Unpack non-negative k_pack = (row << 14) | (slot << 7) | cell via 1 trunc Div + 2 L2-resident LUT Gathers
+        k_i64 = k_pack.long()
+        k_row = torch.div(k_i64, 16384, rounding_mode="trunc")
+        sc_idx = k_i64 - k_row * 16384
+        ki = self.k_lut_i32.index_select(0, sc_idx).long()  # [K, 4]
+        kf = self.k_lut_f.index_select(0, sc_idx)  # [K, 2]
+        k_slot_c, k_cell_c, k_dst_c, k_sp_off_c = torch.split(ki, 1, dim=1)
+        k_slot = k_slot_c.reshape(-1)
+        k_src = k_row * CELLS + k_cell_c.reshape(-1)
+        k_dst = k_row * CELLS + k_dst_c.reshape(-1)
+        k_sp_idx = k_row * MAX_ROSTER_SLOTS + k_sp_off_c.reshape(-1)
+        k_mv_scale, k_sp_mask = torch.split(kf, 1, dim=1)
+
+        # Gather y_src [K, ch] and y_dst [K, ch]
+        y_flat = y.reshape(-1, ch, CELLS).transpose(1, 2).reshape(-1, ch)
+        y_src = y_flat.index_select(0, k_src)
+        y_dst = y_flat.index_select(0, k_dst)
+
+        # Base kid dot: 1 merged Gather on wb_kid [lv_slots, 2, ch + 1]
+        wbk = self.wb_kid.index_select(0, k_slot)
+        wk, bk_1 = torch.split(wbk, [ch, 1], dim=2)
+        base = (y_src.unsqueeze(1) * wk).sum(dim=-1) + bk_1.reshape(-1, 2)
+
+        # Sparse MoveGather + fused SpawnGather (1 Gather + 1 ReduceSum!)
+        ps_k = self.w_src(y_src)
+        pd_k = self.w_dst(y_dst)
+        m2 = 2 * self.mv_dim
+        sp_tot = D_UNIT_PAD + self.sp_dim
+        ps_mv, ps_sp = torch.split(ps_k, [m2, 2 * sp_tot], dim=1)
+        mv_dot = (
+            ps_mv.reshape(-1, 2, self.mv_dim) * pd_k.reshape(-1, 2, self.mv_dim)
+        ).sum(dim=-1) * k_mv_scale
+
+        n_tbl16 = MAX_ROSTER_SLOTS * D_UNIT_PAD
+        n_sfc = MAX_ROSTER_SLOTS * T0_SLOT_DIM
+        n_stb = MAX_ROSTER_SLOTS * 2
+        u_tbl_raw, u_sfc_raw, u_stb_raw = torch.split(u_rest.float(), [n_tbl16, n_sfc, n_stb], dim=1)
+        tbl_flat = u_tbl_raw.reshape(-1, D_UNIT_PAD)
+        usfc = u_sfc_raw.reshape(-1, MAX_ROSTER_SLOTS, T0_SLOT_DIM)
+        ustb_flat = u_stb_raw.reshape(-1, 2)
+
+        slot_h = F.silu(usfc + F.linear(nreinf_f, self.fc_reinf_w))
+        kb = self.kb_proj(slot_h).reshape(-1, 2 * self.sp_dim + 2)
+        k_sp0, k_sp1, b_sp_raw = torch.split(kb, [self.sp_dim, self.sp_dim, 2], dim=1)
+        sp_pack = torch.cat([tbl_flat, k_sp0, tbl_flat, k_sp1, b_sp_raw + ustb_flat], dim=1)
+        sp_k = sp_pack.index_select(0, k_sp_idx)
+        sp_feat, sp_bias = torch.split(sp_k, [2 * sp_tot, 2], dim=1)
+        sp_dot = (
+            (ps_sp.reshape(-1, 2, sp_tot) * sp_feat.reshape(-1, 2, sp_tot)).sum(dim=-1) + sp_bias
+        ) * k_sp_mask
+
+        tot = base + mv_dot + sp_dot
+        sv0 = self.vfc(self.vconv(y).flatten(1))
+        if self.vhead_res is not None:
+            sv0 = sv0 + self.vhead_res(y)
+        sv0_1d = sv0.reshape(-1)
+        tot_l, tot_v = torch.split(tot, 1, dim=1)
+        vlog = tot_v.reshape(-1)
+        if self.kid_adv:
+            vlog = vlog + sv0_1d.index_select(0, k_row)
+        kid_lv = torch.cat([tot_l, torch.sigmoid(vlog).unsqueeze(1)], dim=1)
+        if self.fp16_io:
+            kid_lv = kid_lv.half()
+        v2 = torch.sigmoid(sv0_1d)
+        if self.ehead is not None:
+            return v2, kid_lv, self.ehead(y).reshape(-1)
+        return v2, kid_lv
+
+
+class Tier2EnergyExportArbFolded(nn.Module):
+    """Split `tier2_energy.onnx` export wrapper (`stem + 48x6 trunk + vhead(1) + ehead`, zero kid head).
+
+    Serves the `~1.7%` of T2 rows submitted with `slots.is_empty()` (`kids_len == 0`), removing
+    `Conv3x3PoolEHead` + FP32 `LayerNorm(432)` from 98.3% of T2 expand compute.
+    Shares the exact same GPU-resident `yh_base` + `ut0_pack` tensors as `tier2.onnx`."""
+
+    def __init__(self, t2, folded=None, fuse_gpool_se=True, fp16_io=True):
+        super().__init__()
+        self.ch = int(t2.ch)
+        self.n_scalars = int(t2.n_scalars)
+        self.fp16_io = bool(fp16_io)
+        f = fold_t2_arb_weights(t2) if folded is None else folded
+        self.stem = T2CompactStem(t2, folded=f, fp16_io=self.fp16_io)
+        self.blocks = fuse_resblocks_for_export(t2.blocks) if fuse_gpool_se else copy.deepcopy(t2.blocks)
+        self.vconv = copy.deepcopy(t2.vconv)
+        self.vfc, self.vhead_res = _slice_vhead_col(t2.vfc, t2.vhead_res, 0)
+        self.ehead = copy.deepcopy(t2.ehead)
+
+    def forward(self, yh_base, ut0_pack, hidx, nfinal, nflags, nreinf, nscal):
+        x, _, _ = self.stem(yh_base, ut0_pack, hidx, nfinal, nflags, nreinf, nscal)
+        y = self.blocks(x)
+        sv0 = self.vfc(self.vconv(y).flatten(1))
+        if self.vhead_res is not None:
+            sv0 = sv0 + self.vhead_res(y)
+        v2 = torch.sigmoid(sv0.reshape(-1))
+        en = self.ehead(y).reshape(-1)
+        return v2, en
 
 
 def export_t0_onnx(t0_net, out_path, dev):
@@ -3810,6 +4407,89 @@ def export_tier2_onnx_arb_folded(t2, out_path, dev, folded=None):
             "k_sp_mask": {0: "t"},
             "logit": {0: "t"},
             "value": {0: "t"},
+            "v2": {0: "b"},
+            "energy": {0: "b"},
+        },
+        opset_version=17,
+        dynamo=False,
+    )
+
+
+def export_tier2_onnx_arb_compact(t2, out_path, dev, folded=None, include_ehead=False):
+    """Export Wave-1 Compact Folded + UltraSparse `tier2.onnx` for `arb24`:
+    8 inputs (`yh_base`, `ut0_pack`, `hidx`, `nfinal:u8`, `nflags:u8`, `nreinf:u8`, `nscal:f16`, `k_pack:i32`),
+    2 outputs (`v2:f32[B]`, `kid_lv:f16[T,2]`) (or 3 with `energy` when `include_ehead=True`)."""
+    t2.eval()
+    u, b, k = 8, 16, 24
+    ch = int(t2.ch)
+    ns = int(t2.n_scalars)
+    k_tot = b * k
+    p_dim = ut0_pack_dim(ch)
+    out_names = ["v2", "kid_lv", "energy"] if include_ehead else ["v2", "kid_lv"]
+    dyn = {
+        "yh_base": {0: "u"},
+        "ut0_pack": {0: "u"},
+        "hidx": {0: "b"},
+        "nfinal": {0: "b"},
+        "nflags": {0: "b"},
+        "nreinf": {0: "b"},
+        "nscal": {0: "b"},
+        "k_pack": {0: "t"},
+        "v2": {0: "b"},
+        "kid_lv": {0: "t"},
+    }
+    if include_ehead:
+        dyn["energy"] = {0: "b"}
+    torch.onnx.export(
+        Tier2ExportArbCompact(t2, folded=folded, fp16_io=True, include_ehead=include_ehead).to(dev).eval(),
+        (
+            torch.zeros(u, ch, N, N, dtype=torch.float16, device=dev),
+            torch.zeros(u, p_dim, dtype=torch.float16, device=dev),
+            torch.zeros(b, dtype=torch.int32, device=dev),
+            torch.zeros(b, CELLS, dtype=torch.uint8, device=dev),
+            torch.zeros(b, CELLS, dtype=torch.uint8, device=dev),
+            torch.zeros(b, MAX_ROSTER_SLOTS, 2, dtype=torch.uint8, device=dev),
+            torch.zeros(b, ns, dtype=torch.float16, device=dev),
+            torch.zeros(k_tot, dtype=torch.int32, device=dev),
+        ),
+        out_path,
+        input_names=["yh_base", "ut0_pack", "hidx", "nfinal", "nflags", "nreinf", "nscal", "k_pack"],
+        output_names=out_names,
+        dynamic_axes=dyn,
+        opset_version=17,
+        dynamo=False,
+    )
+
+
+def export_tier2_energy_onnx_arb_folded(t2, out_path, dev, folded=None):
+    """Export split `tier2_energy.onnx` for zero-kid energy queries (`7` inputs, `v2` + `energy` outputs)."""
+    t2.eval()
+    u, b = 8, 16
+    ch = int(t2.ch)
+    ns = int(t2.n_scalars)
+    p_dim = ut0_pack_dim(ch)
+    torch.onnx.export(
+        Tier2EnergyExportArbFolded(t2, folded=folded, fp16_io=True).to(dev).eval(),
+        (
+            torch.zeros(u, ch, N, N, dtype=torch.float16, device=dev),
+            torch.zeros(u, p_dim, dtype=torch.float16, device=dev),
+            torch.zeros(b, dtype=torch.int32, device=dev),
+            torch.zeros(b, CELLS, dtype=torch.uint8, device=dev),
+            torch.zeros(b, CELLS, dtype=torch.uint8, device=dev),
+            torch.zeros(b, MAX_ROSTER_SLOTS, 2, dtype=torch.uint8, device=dev),
+            torch.zeros(b, ns, dtype=torch.float16, device=dev),
+        ),
+        out_path,
+        input_names=["yh_base", "ut0_pack", "hidx", "nfinal", "nflags", "nreinf", "nscal"],
+        output_names=["v2", "energy"],
+        dynamic_axes={
+            "yh_base": {0: "u"},
+            "ut0_pack": {0: "u"},
+            "hidx": {0: "b"},
+            "nfinal": {0: "b"},
+            "nflags": {0: "b"},
+            "nreinf": {0: "b"},
+            "nscal": {0: "b"},
             "v2": {0: "b"},
             "energy": {0: "b"},
         },
@@ -4078,9 +4758,12 @@ def export_onnx_arb(
     folded=True,
     t1_int8=False,
     t1_cal_inputs=None,
+    compact=True,
+    split_ehead=True,
 ):
-    """Export `t0.onnx`, `tier1.onnx`, `tier2.onnx`, and `lattice.json` for `arb24`.
-    Defaults to lossless `V3b` Folded + UltraSparse + Lever C fused 4D gpool-se (`folded=True`, `arb_folded: true`).
+    """Export `t0.onnx`, `tier1.onnx`, `tier2.onnx`, (optional `tier2_energy.onnx`), and `lattice.json` for `arb24`.
+    Defaults to lossless Wave-1 Compact Folded + UltraSparse + Lever C fused 4D gpool-se + split `tier2_energy.onnx`
+    (`folded=True`, `compact=True`, `split_ehead=True`). Pass `compact=False` for legacy 17-input V3b `tier2.onnx`.
     When `t1_int8=True`, quantizes ONLY `PosNetArb`'s `128->128` 3x3 convs in `tier1.onnx` via opset-17 INT8 Q/DQ
     calibrated on `t1_cal_inputs` and writes `"t1_int8": true` into `lattice.json`."""
     if t1_int8:
@@ -4099,6 +4782,7 @@ def export_onnx_arb(
     assert int(trunk.net.n_scalars) == n_global_scalars and bool(trunk.net.per_side_necro) == per_side_necro, (
         trunk.net.n_scalars, trunk.net.per_side_necro, n_global_scalars, per_side_necro
     )
+    lv_slots = int(t2.kid.out_channels // 2)
     c = trunk.net.stem[0].out_channels
     b = 16
     t1_inputs = [
@@ -4126,6 +4810,9 @@ def export_onnx_arb(
         t1_dyn["rnecro"] = {0: "b"}
     t1_inputs = tuple(t1_inputs)
     t1_path = os.path.join(out, "tier1.onnx")
+    t2e_path = os.path.join(out, "tier2_energy.onnx")
+    eff_compact = bool(folded and compact)
+    eff_split_ehead = bool(eff_compact and split_ehead)
     if folded:
         f_w = fold_t2_arb_weights(t2)
         export_t0_onnx_folded(t0_net, t2, os.path.join(out, "t0.onnx"), dev, folded=f_w)
@@ -4148,7 +4835,18 @@ def export_onnx_arb(
                 f"t1_int8: quantized {qinfo['n_convs']} PosNetArb {qinfo['target_ch']}->{qinfo['target_ch']} 3x3 convs "
                 f"(opset 17 INT8 Q/DQ, {qinfo['n_cal']} cal samples @ p{qinfo['percentile']})"
             )
-        export_tier2_onnx_arb_folded(t2, os.path.join(out, "tier2.onnx"), dev, folded=f_w)
+        if eff_compact:
+            export_tier2_onnx_arb_compact(
+                t2, os.path.join(out, "tier2.onnx"), dev, folded=f_w, include_ehead=not eff_split_ehead
+            )
+            if eff_split_ehead:
+                export_tier2_energy_onnx_arb_folded(t2, t2e_path, dev, folded=f_w)
+            elif os.path.exists(t2e_path):
+                os.remove(t2e_path)
+        else:
+            export_tier2_onnx_arb_folded(t2, os.path.join(out, "tier2.onnx"), dev, folded=f_w)
+            if os.path.exists(t2e_path):
+                os.remove(t2e_path)
     else:
         export_t0_onnx(t0_net, os.path.join(out, "t0.onnx"), dev)
         torch.onnx.export(
@@ -4162,13 +4860,15 @@ def export_onnx_arb(
             dynamo=False,
         )
         export_tier2_onnx_arb(t2, c, os.path.join(out, "tier2.onnx"), dev)
+        if os.path.exists(t2e_path):
+            os.remove(t2e_path)
     meta = {
         "c_trunk": int(c),
         "trunk_gather": True,
         "arb_roster": True,
         "t0_ctx_dim": T0_CTX_DIM,
         "t0_slot_dim": T0_SLOT_DIM,
-        "lv_slots": LV_SLOTS_ARB,
+        "lv_slots": lv_slots,
         "n_global_scalars": int(n_global_scalars),
         "per_side_necro": bool(per_side_necro),
         "d_unit": int(d_unit),
@@ -4182,6 +4882,10 @@ def export_onnx_arb(
         meta["arb_folded"] = True
         meta["c_hs"] = int(t2.ch)
         meta["d_unit_pad"] = int(D_UNIT_PAD)
+    if eff_compact:
+        meta["arb_compact"] = True
+        meta["split_ehead"] = bool(eff_split_ehead)
+        meta["ut0_pack_dim"] = ut0_pack_dim(int(t2.ch))
     if t1_int8:
         meta["t1_int8"] = True
     if value_prior_tau > 0:

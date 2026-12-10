@@ -994,7 +994,7 @@ def verify_upgrade(
         with tempfile.TemporaryDirectory() as td_src16:
             L.export_onnx_arb(
                 t0_old, trunk_old, t2_old, td_src16, dev="cpu",
-                value_prior_tau=cfg["value_prior_tau"], t1_node=cfg["t1_node"], t1_trunk=cfg["t1_trunk"], folded=True,
+                value_prior_tau=cfg["value_prior_tau"], t1_node=cfg["t1_node"], t1_trunk=cfg["t1_trunk"], folded=True, compact=False,
             )
             ort16_old = _run_folded_ort_dir(td_src16, case["rs13"], case["rtbl13"], case, k_sp_padded, so, providers)
 
@@ -1082,6 +1082,7 @@ def upgrade_dir(src_dir, dst_dir, overwrite=False, verify=False, seed=20261208, 
         t1_node=cfg["t1_node"],
         t1_trunk=cfg["t1_trunk"],
         folded=True,
+        compact=False,
     )
     if cfg["prior_temp"] is not None:
         lp = os.path.join(dst_abs, "lattice.json")

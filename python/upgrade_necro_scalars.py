@@ -1084,6 +1084,7 @@ def upgrade_dir(src_dir, dst_dir, overwrite=False, verify=False, seed=20261209):
                 t1_node=cfg["t1_node"],
                 t1_trunk=cfg["t1_trunk"],
                 folded=True,
+                compact=False,
             )
         finally:
             SL.NORM, SL.GPOOL, SL.GPOOL_SE = saved

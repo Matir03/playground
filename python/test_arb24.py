@@ -527,11 +527,13 @@ class TestArb24(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             L.export_onnx_arb(t0, tr, t2, td, dev="cpu", t1_node=True, t1_trunk=False)
-            for fn in ("t0.onnx", "tier1.onnx", "tier2.onnx"):
+            for fn in ("t0.onnx", "tier1.onnx", "tier2.onnx", "tier2_energy.onnx"):
                 m = onnx.load(os.path.join(td, fn))
                 ops = {n.op_type for n in m.graph.node}
-                for forbidden in ("GatherElements", "ScatterElements", "Range", "OneHot"):
+                for forbidden in ("GatherElements", "ScatterElements", "Range", "OneHot", "If"):
                     self.assertNotIn(forbidden, ops, f"{fn} contains forbidden TRT10 op {forbidden}")
+                if fn == "tier2.onnx":
+                    self.assertNotIn("LayerNormalization", ops, "tier2.onnx must not contain ehead LayerNorm")
 
             so = ort.SessionOptions()
             so.intra_op_num_threads = 2
@@ -539,8 +541,9 @@ class TestArb24(unittest.TestCase):
             sess_t0 = ort.InferenceSession(os.path.join(td, "t0.onnx"), so, providers=["CPUExecutionProvider"])
             sess_t1 = ort.InferenceSession(os.path.join(td, "tier1.onnx"), so, providers=["CPUExecutionProvider"])
             sess = ort.InferenceSession(os.path.join(td, "tier2.onnx"), so, providers=["CPUExecutionProvider"])
+            sess_e = ort.InferenceSession(os.path.join(td, "tier2_energy.onnx"), so, providers=["CPUExecutionProvider"])
 
-            # Verify exact shared ONNX contract names & order
+            # Verify exact shared ONNX contract names & order (Wave-1 compact folded + split ehead)
             self.assertEqual(
                 [o.name for o in sess_t0.get_outputs()],
                 ["t0_ctx", "t0_slot", "r_final48", "r_reinf48", "r_tbl16", "r_slot_fc", "r_stat_b"],
@@ -548,13 +551,14 @@ class TestArb24(unittest.TestCase):
             self.assertEqual([o.name for o in sess_t1.get_outputs()], ["v1", "h"])
             self.assertEqual(
                 [i.name for i in sess.get_inputs()],
-                [
-                    "yh_base", "ufinal48", "ureinf48", "utbl16", "uslot_fc", "ustat_b",
-                    "hidx", "nfinal", "nflags", "nreinf", "nscal",
-                    "k_slot", "k_src", "k_dst", "k_mv_scale", "k_sp_idx", "k_sp_mask",
-                ],
+                ["yh_base", "ut0_pack", "hidx", "nfinal", "nflags", "nreinf", "nscal", "k_pack"],
             )
-            self.assertEqual([o.name for o in sess.get_outputs()], ["logit", "value", "v2", "energy"])
+            self.assertEqual([o.name for o in sess.get_outputs()], ["v2", "kid_lv"])
+            self.assertEqual(
+                [i.name for i in sess_e.get_inputs()],
+                ["yh_base", "ut0_pack", "hidx", "nfinal", "nflags", "nreinf", "nscal"],
+            )
+            self.assertEqual([o.name for o in sess_e.get_outputs()], ["v2", "energy"])
 
             rng = np.random.default_rng(77)
             B = 16
@@ -562,7 +566,7 @@ class TestArb24(unittest.TestCase):
             ch = 24
             slots_pick = rng.choice(U_big, size=B, replace=False).astype(np.int32)
 
-            # Build U=4096 ring buffer of folded fp16 tensors
+            # Build U=4096 ring buffer of compact coalesced fp16 tensors
             yh_big = rng.standard_normal((U_big, ch, SL.N, SL.N)).astype(np.float16)
             uf48_big = rng.standard_normal((U_big, 27, ch)).astype(np.float16)
             ur48_big = rng.standard_normal((U_big, 48, ch)).astype(np.float16)
@@ -570,61 +574,71 @@ class TestArb24(unittest.TestCase):
             utbl16_big[:, :, L.D_UNIT:] = 0.0
             usfc_big = rng.standard_normal((U_big, L.MAX_ROSTER_SLOTS, 32)).astype(np.float16)
             ustb_big = rng.standard_normal((U_big, L.MAX_ROSTER_SLOTS, 2)).astype(np.float16)
+            ut0_big = L.pack_ut0_tensors(uf48_big, ur48_big, utbl16_big, usfc_big, ustb_big)
 
-            nfinal = rng.integers(0, 27, size=(B, SL.CELLS), dtype=np.int32)
-            nflags = rng.integers(0, 64, size=(B, SL.CELLS), dtype=np.int32)
-            nreinf = rng.integers(0, 3, size=(B, L.MAX_ROSTER_SLOTS, 2)).astype(np.float32)
-            nscal = rng.uniform(0.0, 1.0, size=(B, L.N_GLOBAL_SCALARS)).astype(np.float32)
+            nfinal = rng.integers(0, 27, size=(B, SL.CELLS), dtype=np.uint8)
+            nflags = rng.integers(0, 64, size=(B, SL.CELLS), dtype=np.uint8)
+            nreinf = rng.integers(0, 3, size=(B, L.MAX_ROSTER_SLOTS, 2), dtype=np.uint8)
+            nscal = rng.uniform(0.0, 1.0, size=(B, L.N_GLOBAL_SCALARS)).astype(np.float16)
             kid = rng.integers(0, B * SL.CELLS * L.LV_SLOTS_ARB, size=(B * 32,), dtype=np.int32)
-            k_slot, k_src, k_dst, k_mv_scale, k_sp_idx, k_sp_mask = L.pack_arb_sparse_kids(kid)
+            k_pack = L.pack_arb_compact_kids(kid)
 
             out_big = sess.run(
                 None,
                 {
                     "yh_base": yh_big,
-                    "ufinal48": uf48_big,
-                    "ureinf48": ur48_big,
-                    "utbl16": utbl16_big,
-                    "uslot_fc": usfc_big,
-                    "ustat_b": ustb_big,
+                    "ut0_pack": ut0_big,
                     "hidx": slots_pick,
                     "nfinal": nfinal,
                     "nflags": nflags,
                     "nreinf": nreinf,
                     "nscal": nscal,
-                    "k_slot": k_slot,
-                    "k_src": k_src,
-                    "k_dst": k_dst,
-                    "k_mv_scale": k_mv_scale,
-                    "k_sp_idx": k_sp_idx,
-                    "k_sp_mask": k_sp_mask,
+                    "k_pack": k_pack,
                 },
             )
             out_packed = sess.run(
                 None,
                 {
                     "yh_base": yh_big[slots_pick],
-                    "ufinal48": uf48_big[slots_pick],
-                    "ureinf48": ur48_big[slots_pick],
-                    "utbl16": utbl16_big[slots_pick],
-                    "uslot_fc": usfc_big[slots_pick],
-                    "ustat_b": ustb_big[slots_pick],
+                    "ut0_pack": ut0_big[slots_pick],
                     "hidx": np.arange(B, dtype=np.int32),
                     "nfinal": nfinal,
                     "nflags": nflags,
                     "nreinf": nreinf,
                     "nscal": nscal,
-                    "k_slot": k_slot,
-                    "k_src": k_src,
-                    "k_dst": k_dst,
-                    "k_mv_scale": k_mv_scale,
-                    "k_sp_idx": k_sp_idx,
-                    "k_sp_mask": k_sp_mask,
+                    "k_pack": k_pack,
                 },
             )
-            for name, a, b in zip(("logit", "value", "v2", "energy"), out_big, out_packed):
-                diff = float(np.max(np.abs(a - b)))
+            for name, a, b in zip(("v2", "kid_lv"), out_big, out_packed):
+                diff = float(np.max(np.abs(a.astype(np.float32) - b.astype(np.float32))))
                 self.assertLess(diff, 1e-6, f"HsCache U=4096 vs U=16 mismatch on {name}: {diff:.3e}")
+            e_big = sess_e.run(
+                None,
+                {
+                    "yh_base": yh_big,
+                    "ut0_pack": ut0_big,
+                    "hidx": slots_pick,
+                    "nfinal": nfinal,
+                    "nflags": nflags,
+                    "nreinf": nreinf,
+                    "nscal": nscal,
+                },
+            )
+            e_packed = sess_e.run(
+                None,
+                {
+                    "yh_base": yh_big[slots_pick],
+                    "ut0_pack": ut0_big[slots_pick],
+                    "hidx": np.arange(B, dtype=np.int32),
+                    "nfinal": nfinal,
+                    "nflags": nflags,
+                    "nreinf": nreinf,
+                    "nscal": nscal,
+                },
+            )
+            for name, a, b in zip(("v2", "energy"), e_big, e_packed):
+                diff = float(np.max(np.abs(a - b)))
+                self.assertLess(diff, 1e-6, f"tier2_energy U=4096 vs U=16 mismatch on {name}: {diff:.3e}")
 
             # Also verify forward_energy matches T2NetArb.forward energy scalar (< 1e-5)
             with torch.no_grad():
@@ -697,12 +711,12 @@ class TestArb24(unittest.TestCase):
                         t0, tr, t2, td, dev="cpu",
                         t1_node=cfg["t1_node"], t1_trunk=cfg["t1_trunk"], folded=True,
                     )
-                    # Confirm all 17 inputs remain in tier2.onnx even when move_gather is None!
+                    # Confirm all 8 compact inputs remain in tier2.onnx even when move_gather is None!
                     so = ort.SessionOptions()
                     so.intra_op_num_threads = 2
                     so.inter_op_num_threads = 1
                     s2 = ort.InferenceSession(os.path.join(td, "tier2.onnx"), so, providers=["CPUExecutionProvider"])
-                    self.assertEqual(len(s2.get_inputs()), 17)
+                    self.assertEqual(len(s2.get_inputs()), 8)
                     res = R.verify_folded_parity(
                         t0, tr, t2, td,
                         t1_node=cfg["t1_node"], t1_trunk=cfg["t1_trunk"],
@@ -1265,7 +1279,7 @@ class TestArb24(unittest.TestCase):
                     torch.save(t2.state_dict(), os.path.join(src, "t2.pt"))
                     torch.save({"compat": opt_compat, "state_dict": opt.state_dict()}, os.path.join(src, "opt.pt"))
                     L.export_onnx_arb(
-                        t0, tr, t2, src, dev="cpu", t1_node=cfg["t1_node"], t1_trunk=cfg["t1_trunk"], folded=True
+                        t0, tr, t2, src, dev="cpu", t1_node=cfg["t1_node"], t1_trunk=cfg["t1_trunk"], folded=True, compact=False
                     )
                     with open(os.path.join(src, "meta.json"), "w") as f:
                         json.dump({

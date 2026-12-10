@@ -481,8 +481,10 @@ class TestNecroVariants(unittest.TestCase):
                         [i.name for i in m1.graph.input],
                         ["rboard", "rterr", "rscal", "rreinf", "rtbl", "rt0_ctx"] + (["rnecro"] if psn else []),
                     )
-                    # Hot tier2.onnx ALWAYS has the exact 17 inputs (ZERO new tensor inputs for s22!)
-                    self.assertEqual(len(m2.graph.input), 17)
+                    # Hot compact tier2.onnx ALWAYS has the exact 8 inputs (ZERO new tensor inputs for s22!)
+                    self.assertEqual(len(m2.graph.input), 8)
+                    m2e = onnx.load(os.path.join(out_fp16, "tier2_energy.onnx"))
+                    self.assertEqual(len(m2e.graph.input), 7)
                     with open(os.path.join(out_fp16, "lattice.json")) as f:
                         lat = json.load(f)
                     self.assertEqual(lat["n_global_scalars"], ns)
@@ -580,7 +582,7 @@ class TestNecroVariants(unittest.TestCase):
                     torch.save(n1.state_dict(), os.path.join(src, "net.pt"))
                     torch.save(t2.state_dict(), os.path.join(src, "t2.pt"))
                     torch.save({"compat": opt_compat, "state_dict": opt.state_dict()}, os.path.join(src, "opt.pt"))
-                    L.export_onnx_arb(t0, tr, t2, src, dev="cpu", t1_node=cfg["t1_node"], t1_trunk=cfg["t1_trunk"], folded=True)
+                    L.export_onnx_arb(t0, tr, t2, src, dev="cpu", t1_node=cfg["t1_node"], t1_trunk=cfg["t1_trunk"], folded=True, compact=False)
                     with open(os.path.join(src, "meta.json"), "w") as f:
                         json.dump({
                             "arb_roster": True, "d_unit": 15, "d_unit_pad": 16,

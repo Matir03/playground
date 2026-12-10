@@ -242,7 +242,10 @@ def verify_folded_parity(
     3. CPU ORT parity (`< ort_tol` logits/energy, `< ort_prob_tol` probs, `< pt_tol` v1/t0) of exported folded
        ONNX vs original unfolded ONNX AND PyTorch FP32, including padded dummy kids!
     """
-    for fn in ("t0.onnx", "tier1.onnx", "tier2.onnx"):
+    check_files = ["t0.onnx", "tier1.onnx", "tier2.onnx"]
+    if os.path.exists(os.path.join(folded_dir, "tier2_energy.onnx")):
+        check_files.append("tier2_energy.onnx")
+    for fn in check_files:
         m = onnx.load(os.path.join(folded_dir, fn))
         ops = {n.op_type for n in m.graph.node}
         for forbidden in FORBIDDEN_TRT10_OPS:
@@ -270,7 +273,9 @@ def verify_folded_parity(
     kid_t = torch.from_numpy(case["kid"])
     hidx_t = torch.arange(B, dtype=torch.int32)
 
-    # Sparse kid inputs + K_pad all-zero dummy padded kids appended at the end
+    # Compact + legacy kid inputs + K_pad all-zero dummy padded kids appended at the end
+    lv_slots = int(t2.kid.out_channels // 2)
+    k_pack_p = np.concatenate([L.pack_arb_compact_kids(case["kid"], lv_slots=lv_slots), np.zeros(K_pad, dtype=np.int32)])
     k_slot, k_src, k_dst, k_mv_scale, k_sp_idx, k_sp_mask = L.pack_arb_sparse_kids(case["kid"])
     k_slot_p = np.concatenate([k_slot, np.zeros(K_pad, dtype=np.int32)])
     k_src_p = np.concatenate([k_src, np.zeros(K_pad, dtype=np.int32)])
@@ -278,6 +283,18 @@ def verify_folded_parity(
     k_mv_scale_p = np.concatenate([k_mv_scale, np.zeros(K_pad, dtype=np.float32)])
     k_sp_idx_p = np.concatenate([k_sp_idx, np.zeros(K_pad, dtype=np.int32)])
     k_sp_mask_p = np.concatenate([k_sp_mask, np.zeros(K_pad, dtype=np.float32)])
+
+    t2e_path = os.path.join(folded_dir, "tier2_energy.onnx")
+    has_t2e = os.path.exists(t2e_path)
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = 2
+    so.inter_op_num_threads = 1
+    providers = ["CPUExecutionProvider"]
+    sess_t0_f = ort.InferenceSession(os.path.join(folded_dir, "t0.onnx"), so, providers=providers)
+    sess_t1_f = ort.InferenceSession(os.path.join(folded_dir, "tier1.onnx"), so, providers=providers)
+    sess_t2_f = ort.InferenceSession(os.path.join(folded_dir, "tier2.onnx"), so, providers=providers)
+    t2_in_names = {i.name for i in sess_t2_f.get_inputs()}
+    is_compact = "k_pack" in t2_in_names
 
     t0_net.eval()
     trunk.eval()
@@ -289,7 +306,12 @@ def verify_folded_parity(
     fold_t1_f32 = L.Tier1ExportArbFolded(
         trunk, t2, use_t2_value=not t1_trunk, pos_value=not t1_node, folded=f_w, fp16_out=False
     ).eval()
-    fold_t2 = L.Tier2ExportArbFolded(t2, folded=f_w).eval()
+    if is_compact:
+        fold_t2 = L.Tier2ExportArbCompact(t2, folded=f_w, fp16_io=False, include_ehead=not has_t2e).eval()
+        fold_t2e = L.Tier2EnergyExportArbFolded(t2, folded=f_w, fp16_io=False).eval() if has_t2e else None
+    else:
+        fold_t2 = L.Tier2ExportArbFolded(t2, folded=f_w).eval()
+        fold_t2e = None
 
     with torch.no_grad():
         t0_ctx_ref, t0_slot_ref = t0_net(rs_t)
@@ -317,16 +339,27 @@ def verify_folded_parity(
             if per_side_necro
             else fold_t1_f32(rboard_t, rterr_t, rscal_t, rreinf_t, rtbl_t, t0c_f)
         )
-        lg_f, vl_f, v2_f, en_f = fold_t2(
-            yh_f, rf48_f, rr48_f, rtbl16_f, rsfc_f, rstb_f,
-            hidx_t, nfinal_t, nflags_t, nreinf_t, nscal_t,
-            torch.from_numpy(k_slot_p),
-            torch.from_numpy(k_src_p),
-            torch.from_numpy(k_dst_p),
-            torch.from_numpy(k_mv_scale_p),
-            torch.from_numpy(k_sp_idx_p),
-            torch.from_numpy(k_sp_mask_p),
-        )
+        if is_compact:
+            ut0_f = L.pack_ut0_tensors(rf48_f, rr48_f, rtbl16_f, rsfc_f, rstb_f)
+            nf_u8, nfl_u8, nr_u8 = nfinal_t.to(torch.uint8), nflags_t.to(torch.uint8), nreinf_t.to(torch.uint8)
+            if has_t2e:
+                v2_f, lv_f = fold_t2(yh_f, ut0_f, hidx_t, nf_u8, nfl_u8, nr_u8, nscal_t, torch.from_numpy(k_pack_p))
+                v2e_f, en_f = fold_t2e(yh_f, ut0_f, hidx_t, nf_u8, nfl_u8, nr_u8, nscal_t)
+                assert float((v2e_f - v2_f).abs().max()) < 1e-6, "tier2_energy v2 != tier2 v2"
+            else:
+                v2_f, lv_f, en_f = fold_t2(yh_f, ut0_f, hidx_t, nf_u8, nfl_u8, nr_u8, nscal_t, torch.from_numpy(k_pack_p))
+            lg_f, vl_f = lv_f[:, 0], lv_f[:, 1]
+        else:
+            lg_f, vl_f, v2_f, en_f = fold_t2(
+                yh_f, rf48_f, rr48_f, rtbl16_f, rsfc_f, rstb_f,
+                hidx_t, nfinal_t, nflags_t, nreinf_t, nscal_t,
+                torch.from_numpy(k_slot_p),
+                torch.from_numpy(k_src_p),
+                torch.from_numpy(k_dst_p),
+                torch.from_numpy(k_mv_scale_p),
+                torch.from_numpy(k_sp_idx_p),
+                torch.from_numpy(k_sp_mask_p),
+            )
         assert torch.isfinite(lg_f).all() and torch.isfinite(vl_f).all(), "non-finite padded dummy kid output"
         pt_refs = {
             "t0_ctx": float(t0_ctx_ref.abs().max()),
@@ -348,15 +381,6 @@ def verify_folded_parity(
         }
 
     # CPU ORT parity: newly exported folded ONNX vs original unfolded ONNX (exported to tempdir)
-    so = ort.SessionOptions()
-    so.intra_op_num_threads = 2
-    so.inter_op_num_threads = 1
-    providers = ["CPUExecutionProvider"]
-
-    sess_t0_f = ort.InferenceSession(os.path.join(folded_dir, "t0.onnx"), so, providers=providers)
-    sess_t1_f = ort.InferenceSession(os.path.join(folded_dir, "tier1.onnx"), so, providers=providers)
-    sess_t2_f = ort.InferenceSession(os.path.join(folded_dir, "tier2.onnx"), so, providers=providers)
-
     hidx_np = np.arange(B, dtype=np.int32)
     t0_feed = {"roster_static": case["roster_static"]}
     if per_side_necro:
@@ -373,28 +397,49 @@ def verify_folded_parity(
     if per_side_necro:
         t1_feed_o["rnecro"] = case["rnecro"]
     v1_o, yh_o = sess_t1_f.run(None, t1_feed_o)
-    lg_o, vl_o, v2_o, en_o = sess_t2_f.run(
-        None,
-        {
+    if is_compact:
+        ut0_o = L.pack_ut0_tensors(rf48_o, rr48_o, rtbl16_o, rsfc_o, rstb_o)
+        t2_base_feed = {
             "yh_base": yh_o,
-            "ufinal48": rf48_o,
-            "ureinf48": rr48_o,
-            "utbl16": rtbl16_o,
-            "uslot_fc": rsfc_o,
-            "ustat_b": rstb_o,
+            "ut0_pack": ut0_o,
             "hidx": hidx_np,
-            "nfinal": case["nfinal"],
-            "nflags": case["nflags"],
-            "nreinf": case["nreinf"],
-            "nscal": case["nscal"],
-            "k_slot": k_slot_p,
-            "k_src": k_src_p,
-            "k_dst": k_dst_p,
-            "k_mv_scale": k_mv_scale_p,
-            "k_sp_idx": k_sp_idx_p,
-            "k_sp_mask": k_sp_mask_p,
-        },
-    )
+            "nfinal": case["nfinal"].astype(np.uint8),
+            "nflags": case["nflags"].astype(np.uint8),
+            "nreinf": case["nreinf"].astype(np.uint8),
+            "nscal": case["nscal"].astype(np.float16),
+        }
+        if has_t2e:
+            v2_o, lv_o = sess_t2_f.run(None, t2_base_feed | {"k_pack": k_pack_p})
+            sess_t2e_f = ort.InferenceSession(t2e_path, so, providers=providers)
+            v2e_o, en_o = sess_t2e_f.run(None, t2_base_feed)
+            assert float(np.max(np.abs(v2e_o - v2_o))) < 1e-5, "ORT tier2_energy v2 != tier2 v2"
+        else:
+            v2_o, lv_o, en_o = sess_t2_f.run(None, t2_base_feed | {"k_pack": k_pack_p})
+        lg_o = lv_o[:, 0].astype(np.float32)
+        vl_o = lv_o[:, 1].astype(np.float32)
+    else:
+        lg_o, vl_o, v2_o, en_o = sess_t2_f.run(
+            None,
+            {
+                "yh_base": yh_o,
+                "ufinal48": rf48_o,
+                "ureinf48": rr48_o,
+                "utbl16": rtbl16_o,
+                "uslot_fc": rsfc_o,
+                "ustat_b": rstb_o,
+                "hidx": hidx_np,
+                "nfinal": case["nfinal"],
+                "nflags": case["nflags"],
+                "nreinf": case["nreinf"],
+                "nscal": case["nscal"],
+                "k_slot": k_slot_p,
+                "k_src": k_src_p,
+                "k_dst": k_dst_p,
+                "k_mv_scale": k_mv_scale_p,
+                "k_sp_idx": k_sp_idx_p,
+                "k_sp_mask": k_sp_mask_p,
+            },
+        )
     assert np.all(np.isfinite(lg_o)) and np.all(np.isfinite(vl_o)), "non-finite ORT padded kid output"
 
     with tempfile.TemporaryDirectory() as td_orig:
@@ -487,7 +532,10 @@ def verify_t1_int8_export(
     3. Real-data accuracy of `tier1.onnx` (ORT CPU) vs FP32 PyTorch (`v1` MAE/max, `h` MAE/max).
     4. Exact FP32/ORT parity of untouched `t0.onnx` and `tier2.onnx`.
     """
-    for fn in ("t0.onnx", "tier1.onnx", "tier2.onnx"):
+    check_files = ["t0.onnx", "tier1.onnx", "tier2.onnx"]
+    if os.path.exists(os.path.join(folded_dir, "tier2_energy.onnx")):
+        check_files.append("tier2_energy.onnx")
+    for fn in check_files:
         m = onnx.load(os.path.join(folded_dir, fn))
         ops = {n.op_type for n in m.graph.node}
         for forbidden in FORBIDDEN_TRT10_OPS:
@@ -612,29 +660,51 @@ def verify_t1_int8_export(
             t0c_r,
             torch.from_numpy(case["rnecro"]) if per_side_necro else None,
         )
-    lg_o, vl_o, v2_o, en_o = sess_t2.run(
-        None,
-        {
+    t2_in_names = {i.name for i in sess_t2.get_inputs()}
+    if "k_pack" in t2_in_names:
+        ut0_o = L.pack_ut0_tensors(rf48_o, rr48_o, rtbl16_o, rsfc_o, rstb_o)
+        t2_base = {
             "yh_base": yh_r.half().numpy(),
-            "ufinal48": rf48_o,
-            "ureinf48": rr48_o,
-            "utbl16": rtbl16_o,
-            "uslot_fc": rsfc_o,
-            "ustat_b": rstb_o,
+            "ut0_pack": ut0_o,
             "hidx": np.arange(B, dtype=np.int32),
-            "nfinal": case["nfinal"],
-            "nflags": case["nflags"],
-            "nreinf": case["nreinf"],
-            "nscal": case["nscal"],
-            "k_slot": k_slot,
-            "k_src": k_src,
-            "k_dst": k_dst,
-            "k_mv_scale": k_mv_scale,
-            "k_sp_idx": k_sp_idx,
-            "k_sp_mask": k_sp_mask,
-        },
-    )
-    assert all(np.all(np.isfinite(x)) for x in (lg_o, vl_o, v2_o, en_o)), "non-finite tier2.onnx output"
+            "nfinal": case["nfinal"].astype(np.uint8),
+            "nflags": case["nflags"].astype(np.uint8),
+            "nreinf": case["nreinf"].astype(np.uint8),
+            "nscal": case["nscal"].astype(np.float16),
+        }
+        t2_outs = sess_t2.run(
+            None, t2_base | {"k_pack": L.pack_arb_compact_kids(case["kid"], lv_slots=int(t2.kid.out_channels // 2))}
+        )
+        assert all(np.all(np.isfinite(x)) for x in t2_outs), "non-finite compact tier2.onnx output"
+        t2e_p = os.path.join(folded_dir, "tier2_energy.onnx")
+        if os.path.exists(t2e_p):
+            sess_t2e = ort.InferenceSession(t2e_p, so, providers=providers)
+            t2e_outs = sess_t2e.run(None, t2_base)
+            assert all(np.all(np.isfinite(x)) for x in t2e_outs), "non-finite tier2_energy.onnx output"
+    else:
+        lg_o, vl_o, v2_o, en_o = sess_t2.run(
+            None,
+            {
+                "yh_base": yh_r.half().numpy(),
+                "ufinal48": rf48_o,
+                "ureinf48": rr48_o,
+                "utbl16": rtbl16_o,
+                "uslot_fc": rsfc_o,
+                "ustat_b": rstb_o,
+                "hidx": np.arange(B, dtype=np.int32),
+                "nfinal": case["nfinal"],
+                "nflags": case["nflags"],
+                "nreinf": case["nreinf"],
+                "nscal": case["nscal"],
+                "k_slot": k_slot,
+                "k_src": k_src,
+                "k_dst": k_dst,
+                "k_mv_scale": k_mv_scale,
+                "k_sp_idx": k_sp_idx,
+                "k_sp_mask": k_sp_mask,
+            },
+        )
+        assert all(np.all(np.isfinite(x)) for x in (lg_o, vl_o, v2_o, en_o)), "non-finite tier2.onnx output"
     return {"t1_int8_acc": acc, "t0_err": {"t0_ctx": t0_ctx_err, "t0_slot": t0_slot_err}}
 
 
@@ -709,6 +779,12 @@ def reexport_dir(
                 )
         for fn in ("t0.onnx", "tier1.onnx", "tier2.onnx", "lattice.json"):
             os.replace(os.path.join(tmp, fn), os.path.join(dst_dir, fn))
+        t2e_tmp = os.path.join(tmp, "tier2_energy.onnx")
+        t2e_dst = os.path.join(dst_dir, "tier2_energy.onnx")
+        if os.path.exists(t2e_tmp):
+            os.replace(t2e_tmp, t2e_dst)
+        elif os.path.exists(t2e_dst):
+            os.remove(t2e_dst)
 
     if clean_cache:
         for p in glob.glob(os.path.join(dst_dir, "*.trt_cache")):

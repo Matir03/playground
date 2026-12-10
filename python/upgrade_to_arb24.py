@@ -859,6 +859,7 @@ def upgrade_dir(src_dir, dst_dir, seed=0, verify=False, tol=1e-5):
         value_prior_tau=cfg["value_prior_tau"],
         t1_node=cfg["t1_node"],
         t1_trunk=cfg["t1_trunk"],
+        compact=False,
     )
     out_meta = dict(src_meta)
     out_meta.pop("opt_init", None)
