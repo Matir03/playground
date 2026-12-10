@@ -59,9 +59,9 @@ use crate::steps::cand_log::{
 };
 use crate::steps::{
     apply_noncombat_moves_on_fc_post, attack_part_fast, cand_log, combat_core_masks, defer_level,
-    exact_budget, exact_realize, exact_realize_exile, recycle_wits, take_undecided, turn_actions,
-    witness_is_pending, Exact, Known, NodeOptCtx, OptList, PooledState, SparseOut, Stage,
-    StepState,
+    exact_budget, exact_realize, exact_realize_exile, recycle_wits, take_undecided,
+    thread_exact_counts, turn_actions, witness_is_pending, Exact, Known, NodeOptCtx, OptList,
+    PooledState, RootedExactGuard, SparseOut, Stage, StepState,
 };
 use crate::tally::{
     self, add as tally_add, add_signed as tally_add_signed, BRANCH as TALLY_BRANCH,
@@ -1628,6 +1628,10 @@ pub struct LatticeStats {
     /// Follow-mode SAT checks and how many refuted their node.
     pub sat_calls: u64,
     pub sat_refuted: u64,
+    /// Cumulative uncached top-level `exact_realize_exile` queries and `Exact::Unknown` outcomes
+    /// executed during `advance_rooted`.
+    pub exact_queries: u64,
+    pub exact_unknowns: u64,
     /// Quick mode: greedy chains from a base, and their commits.
     pub quick_chains: u64,
     pub quick_commits: u64,
@@ -1655,12 +1659,59 @@ pub const FOLLOW_TAKEN_MAX: u32 = 32;
 pub const FOLLOW_SAT_MAX: u32 = 64;
 /// Maximum duplicate taken-sink arrivals in one non-follow `advance` call before yielding.
 pub const NONFOLLOW_TAKEN_BURST: u32 = 64;
-/// Maximum cumulative follow-mode SAT calls in a single `advance_rooted` lattice before abandoning cleanly.
+/// Maximum live kids probed in a single `follow_kid` Tier-2 call before falling back to `select`.
+pub const FOLLOW_KID_PROBE_CAP: usize = 8;
+/// Maximum consecutive `Exact::Unknown` probes in a single `follow_kid` Tier-2 call before falling back to `select`.
+pub const FOLLOW_KID_UNKNOWN_CAP: usize = 2;
+/// Maximum cumulative follow-mode SAT kid probes in a single `advance_rooted` lattice before abandoning cleanly.
 pub const ROOTED_SAT_MAX: u64 = 256;
 /// Maximum lattice nodes in a single `advance_rooted` search before abandoning cleanly.
 pub const ROOTED_NODES_MAX: usize = 16_384;
 /// Maximum extra expansions allowed in follow mode after `advance_rooted` exceeds `p.budget`.
-pub const ROOTED_OVER_BUDGET_CAP: u32 = 4096;
+pub const ROOTED_OVER_BUDGET_CAP: u32 = 1024;
+/// Maximum uncached top-level `exact_realize_exile` queries in a single `advance_rooted` lattice before abandoning cleanly.
+pub const ROOTED_EXACT_QUERIES_MAX: u64 = 16_384;
+/// Maximum uncached `Exact::Unknown` outcomes in a single `advance_rooted` lattice before abandoning cleanly.
+pub const ROOTED_EXACT_UNKNOWN_MAX: u64 = 2048;
+
+/// Default over-budget expansion cap in `advance_rooted`
+/// (`LATTICE_ROOTED_OVER_BUDGET_CAP`, default [`ROOTED_OVER_BUDGET_CAP`]).
+pub fn rooted_over_budget_cap() -> u32 {
+    static V: OnceLock<u32> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("LATTICE_ROOTED_OVER_BUDGET_CAP")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(ROOTED_OVER_BUDGET_CAP)
+    })
+}
+
+/// Default per-lattice uncached exact query cap in `advance_rooted`
+/// (`LATTICE_ROOTED_EXACT_QUERIES_MAX`, default [`ROOTED_EXACT_QUERIES_MAX`]).
+pub fn rooted_exact_queries_max() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("LATTICE_ROOTED_EXACT_QUERIES_MAX")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(ROOTED_EXACT_QUERIES_MAX)
+    })
+}
+
+/// Default per-lattice uncached `Exact::Unknown` cap in `advance_rooted`
+/// (`LATTICE_ROOTED_EXACT_UNKNOWN_MAX`, default [`ROOTED_EXACT_UNKNOWN_MAX`]).
+pub fn rooted_exact_unknown_max() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("LATTICE_ROOTED_EXACT_UNKNOWN_MAX")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(ROOTED_EXACT_UNKNOWN_MAX)
+    })
+}
 
 /// Default node-count cap for `advance_rooted` when `RootedParams::nodes_max == 0`
 /// (`LATTICE_ROOTED_NODES_MAX`, default [`ROOTED_NODES_MAX`]).
@@ -12539,9 +12590,9 @@ impl Lattice {
         let allow_exile = self.allow_exile;
         let budget = exact_budget();
         let mut any_unknown: Option<usize> = None;
-        if !live.is_empty() {
-            self.stats.sat_calls += 1;
-        }
+        let mut stopped_early = false;
+        let mut probes = 0usize;
+        let mut consec_unknown = 0usize;
         for k in live {
             if self.nodes[n as usize].kind == Kind::Dead {
                 self.stats.sat_refuted += 1;
@@ -12552,6 +12603,12 @@ impl Lattice {
             if kid.dead {
                 continue;
             }
+            if self.stats.sat_calls >= ROOTED_SAT_MAX || probes >= FOLLOW_KID_PROBE_CAP {
+                stopped_early = true;
+                break;
+            }
+            self.stats.sat_calls += 1;
+            probes += 1;
             let mut child_spec = parent_spec;
             let (fated_bb, decided_bb) = if stage == Stage::Fates {
                 child_spec.targets[kid.cell as usize] = kid.choice;
@@ -12609,6 +12666,7 @@ impl Lattice {
                     return Ok(Some(k));
                 }
                 Exact::Impossible => {
+                    consec_unknown = 0;
                     let c = self.nodes[n as usize].kids[k].node;
                     if c != NONE {
                         if self.nodes[c as usize].kind != Kind::Dead {
@@ -12640,10 +12698,15 @@ impl Lattice {
                 }
                 Exact::Unknown => {
                     any_unknown.get_or_insert(k);
+                    consec_unknown += 1;
+                    if consec_unknown >= FOLLOW_KID_UNKNOWN_CAP {
+                        stopped_early = true;
+                        break;
+                    }
                 }
             }
         }
-        if any_unknown.is_some() {
+        if any_unknown.is_some() || stopped_early {
             FEV.with(|c| c.set(5));
             Ok(self.select(n, c_puct))
         } else {
@@ -16185,13 +16248,36 @@ impl Lattice {
         p: &RootedParams,
         out: &mut Vec<Need>,
     ) -> Result<bool> {
+        let _rooted_guard = RootedExactGuard::enter();
         let at = r.at;
         self.ensure_state(at);
         self.nodes[at as usize].set_pinned(true);
         if !r.init {
             r.init = true;
-            let nd = &self.nodes[at as usize];
-            if nd.kind != Kind::Inner || (!nd.prepared && !self.prepare(at)?) {
+            let (eq0, eu0) = thread_exact_counts();
+            let is_dead_or_unprepared = {
+                let nd = &self.nodes[at as usize];
+                nd.kind != Kind::Inner || !nd.prepared
+            };
+            let prep_ok = if is_dead_or_unprepared {
+                if self.nodes[at as usize].kind != Kind::Inner {
+                    false
+                } else {
+                    self.prepare(at)?
+                }
+            } else {
+                true
+            };
+            let (eq1, eu1) = thread_exact_counts();
+            self.stats.exact_queries = self
+                .stats
+                .exact_queries
+                .saturating_add(eq1.saturating_sub(eq0));
+            self.stats.exact_unknowns = self
+                .stats
+                .exact_unknowns
+                .saturating_add(eu1.saturating_sub(eu0));
+            if !prep_ok {
                 return Ok(true);
             }
             self.retarget_sig(at);
@@ -16283,17 +16369,21 @@ impl Lattice {
         } else {
             rooted_nodes_max()
         };
+        let exact_max = rooted_exact_queries_max();
+        let unknown_max = rooted_exact_unknown_max();
         let exp_abandon = p
             .budget
             .saturating_mul(2)
-            .min(p.budget.saturating_add(ROOTED_OVER_BUDGET_CAP));
+            .min(p.budget.saturating_add(rooted_over_budget_cap()));
         loop {
             let over = r.expansions >= p.budget;
             let hit_cap = r.expansions >= exp_abandon
                 || self.stats.sat_calls >= ROOTED_SAT_MAX
+                || self.stats.exact_queries >= exact_max
+                || self.stats.exact_unknowns >= unknown_max
                 || self.nodes.len() >= nodes_max;
             if hit_cap && !r.abandoned {
-                // Runaway descents (dead ends / SAT cascades / excessive lattice growth):
+                // Runaway descents (dead ends / SAT cascades / exact churn / excessive lattice growth):
                 // drop in-flight cursors + SAT solver and keep what was found.
                 r.abandoned = true;
                 for c in &mut r.curs {
@@ -16329,7 +16419,18 @@ impl Lattice {
                 if over {
                     r.curs[i].follow = true;
                 }
-                match self.advance(&mut r.curs[i], p.c2)? {
+                let (eq0, eu0) = thread_exact_counts();
+                let step = self.advance(&mut r.curs[i], p.c2)?;
+                let (eq1, eu1) = thread_exact_counts();
+                self.stats.exact_queries = self
+                    .stats
+                    .exact_queries
+                    .saturating_add(eq1.saturating_sub(eq0));
+                self.stats.exact_unknowns = self
+                    .stats
+                    .exact_unknowns
+                    .saturating_add(eu1.saturating_sub(eu0));
+                match step {
                     Need::Done { sink, value, .. } => {
                         r.sinks.push((sink, value));
                         r.sink_kid.push(r.cur_kid[i]);
@@ -16354,6 +16455,8 @@ impl Lattice {
                 if !r.abandoned
                     && (r.expansions >= exp_abandon
                         || self.stats.sat_calls >= ROOTED_SAT_MAX
+                        || self.stats.exact_queries >= exact_max
+                        || self.stats.exact_unknowns >= unknown_max
                         || self.nodes.len() >= nodes_max)
                 {
                     progressed = true;
@@ -24573,8 +24676,9 @@ mod stall_fix_tests {
     #[cfg(feature = "board10")]
     use super::ROOTED_NODES_MAX;
     use super::{
-        evict_level, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need, Rooted, RootedParams,
-        FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, NONE, ROOTED_SAT_MAX,
+        evict_level, rooted_exact_queries_max, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need,
+        Rooted, RootedParams, FOLLOW_KID_PROBE_CAP, FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, NONE,
+        ROOTED_OVER_BUDGET_CAP, ROOTED_SAT_MAX,
     };
     use crate::bitboard::{bit, cells, has};
     #[cfg(feature = "board10")]
@@ -24913,6 +25017,80 @@ mod stall_fix_tests {
             let _ = l.take(sink).unwrap();
         }
         assert!(l.stats.sat_calls > 0, "Tier 2 path must have been exercised");
+    }
+
+    #[test]
+    fn follow_kid_per_kid_sat_calls_and_rooted_exact_queries_cap() {
+        assert_eq!(ROOTED_OVER_BUDGET_CAP, 1024);
+
+        let pos = MinionsState::with_bid(0);
+        let st = StepState::begin(&pos, 73);
+        let mut l = Lattice::new(st).unwrap();
+        l.combat_split = true;
+        l.quick = true;
+        l.quick_visited_plain = true;
+        l.incremental = true;
+        l.follow_sat_only = true;
+
+        // Expand the first non-forced node with multiple live kids.
+        let mut cur = Cursor::at(0, 0.0);
+        let root_n = match l.advance(&mut cur, 1.5).unwrap() {
+            Need::Expand(en) => {
+                let (slots, node) = l.request(en);
+                let req = ExpandReq {
+                    root: &l.start,
+                    node,
+                    slots: &slots,
+                    trunk: l.trunk.clone(),
+                };
+                let out = HashLatticeEval.expand(&[req]).unwrap().pop().unwrap();
+                l.feed_expand(en, &out);
+                en
+            }
+            _ => panic!("expected first non-forced Need::Expand"),
+        };
+        l.abandon(&mut cur);
+        let live_cnt = l.nodes[root_n as usize]
+            .kids
+            .iter()
+            .filter(|k| !k.dead)
+            .count();
+        assert!(live_cnt >= 2, "expected >= 2 live kids");
+
+        // 1. Once `sat_calls >= ROOTED_SAT_MAX`, `follow_kid` must probe 0 kids and fall back
+        // safely to `select` without falsely refuting `root_n`.
+        l.stats.sat_calls = ROOTED_SAT_MAX;
+        let picked = l.follow_kid(root_n, 1.5).unwrap();
+        assert!(
+            picked.is_some(),
+            "capped follow_kid must fall back to select, never falsely refute live node"
+        );
+        assert_eq!(
+            l.stats.sat_calls, ROOTED_SAT_MAX,
+            "follow_kid must probe 0 kids once sat_calls >= ROOTED_SAT_MAX"
+        );
+        assert_ne!(l.nodes[root_n as usize].kind, Kind::Dead);
+
+        // 2. Normal Tier-2 call increments `sat_calls` per kid probed and respects caps.
+        l.stats.sat_calls = 0;
+        let picked2 = l.follow_kid(root_n, 1.5).unwrap();
+        assert!(picked2.is_some());
+        assert!(
+            (1..=FOLLOW_KID_PROBE_CAP as u64).contains(&l.stats.sat_calls),
+            "sat_calls={} must be in 1..={FOLLOW_KID_PROBE_CAP}",
+            l.stats.sat_calls
+        );
+
+        // 3. Per-lattice `exact_queries_max` cap cleanly abandons `advance_rooted`.
+        l.stats.sat_calls = 0;
+        l.stats.exact_queries = rooted_exact_queries_max();
+        let mut r = Rooted::new(0);
+        let mut needs = Vec::new();
+        let done = l
+            .advance_rooted(&mut r, &RootedParams::default(), &mut needs)
+            .unwrap();
+        assert!(done, "advance_rooted must terminate once exact_queries reaches exact_max");
+        assert!(r.abandoned, "hitting exact_queries_max must mark rooted search abandoned");
     }
 
     #[cfg(feature = "board10")]

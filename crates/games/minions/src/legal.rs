@@ -1982,6 +1982,8 @@ fn slots_for(
 const ASSIGN_BUDGET: u32 = 256;
 /// Groups tried per target.
 const GROUPS_PER_TARGET: usize = 6;
+/// Widened group cap for complete specifications (all fates and moves decided).
+const COMPLETE_GROUPS_PER_TARGET: usize = 16;
 
 /// Candidate attacking groups for a target needing `need_e` from `slots`, best first: ranked by
 /// `(new_blockers, relays, uses, len, excess)` so zero-blocker exile relays outrank blocker-pulling groups.
@@ -1992,32 +1994,43 @@ fn groups(
     can_exile: u128,
     multi_cap: &[u8],
     uses: &dyn Fn(usize) -> usize,
+    max_groups: usize,
 ) -> Vec<Vec<Slot>> {
     // (new_blk, relays, uses_sum, len, excess, friend_mask, blk_bb, group)
     type Found = (u32, u32, usize, usize, u32, u128, Bb, Vec<Slot>);
     let mut singles: Vec<&Slot> = slots.iter().filter(|s| s.2 >= need_e).collect();
     singles.sort_by_key(|s| ((s.3 & !rb).count_ones(), uses(s.0), s.2));
-    // Fast path: enough distinct zero-blocker singles already exist.
-    let mut zero_out: Vec<Vec<Slot>> = Vec::new();
-    let mut zero_seen: u128 = 0;
-    for s in &singles {
-        let blk = s.3 & !rb;
-        if blk != 0 {
-            break;
-        }
-        if !has(zero_seen, s.0 as u8) {
-            zero_seen |= bit(s.0 as u8);
-            zero_out.push(vec![**s]);
-            if zero_out.len() >= GROUPS_PER_TARGET {
-                return zero_out;
+    let is_wide = max_groups > GROUPS_PER_TARGET;
+    let has_split_multi = is_wide
+        && need_e > 1
+        && singles
+            .iter()
+            .any(|s| multi_cap[s.0] > 1 && uses(s.0) > 0);
+    // Fast path: enough distinct zero-blocker singles already exist (skipped on wide complete specs
+    // when an overlapping multi-attacker may need to split with a weaker partner).
+    if !has_split_multi {
+        let mut zero_out: Vec<Vec<Slot>> = Vec::new();
+        let mut zero_seen: u128 = 0;
+        for s in &singles {
+            let blk = s.3 & !rb;
+            if blk != 0 {
+                break;
+            }
+            if !has(zero_seen, s.0 as u8) {
+                zero_seen |= bit(s.0 as u8);
+                zero_out.push(vec![**s]);
+                if zero_out.len() >= max_groups {
+                    return zero_out;
+                }
             }
         }
     }
     let mut found: Vec<Found> = Vec::new();
+    let single_cap = max_groups.max(16);
     for s in &singles {
         let blk = s.3 & !rb;
         found.push((blk.count_ones(), 0, uses(s.0), 1, s.2 - need_e, bit(s.0 as u8), blk, vec![**s]));
-        if found.len() >= 16 {
+        if found.len() >= single_cap {
             break;
         }
     }
@@ -2027,11 +2040,13 @@ fn groups(
     // Allow an overlapping multi-attacker that could solo `need_e` to split the target with a
     // weaker partner so it preserves remaining capacity for another target.
     if need_e > 1 && !cand.is_empty() {
-        for s in singles.iter().take(4) {
+        let split_singles = if is_wide { max_groups } else { 4 };
+        let split_cands = if is_wide { max_groups } else { 6 };
+        for s in singles.iter().take(split_singles) {
             if multi_cap[s.0] <= 1 || uses(s.0) == 0 {
                 continue;
             }
-            for &c in cand.iter().take(6) {
+            for &c in cand.iter().take(split_cands) {
                 if c.0 == s.0 {
                     continue;
                 }
@@ -2055,13 +2070,15 @@ fn groups(
             }
         }
     }
+    let found_cap = (max_groups * 4).max(32);
     let mut nodes = 0u32;
+    #[allow(clippy::too_many_arguments)]
     fn dfs(
         cand: &[Slot], i: usize, acc: u32, need_e: u32, cur: &mut Vec<Slot>, rb: Bb, can_exile: u128, uses: &dyn Fn(usize) -> usize,
-        found: &mut Vec<Found>, nodes: &mut u32,
+        found: &mut Vec<Found>, found_cap: usize, nodes: &mut u32,
     ) {
         *nodes += 1;
-        if *nodes > 512 || found.len() >= 32 {
+        if *nodes > 512 || found.len() >= found_cap {
             return;
         }
         if acc >= need_e {
@@ -2092,27 +2109,27 @@ fn groups(
                 continue;
             }
             cur.push(s);
-            dfs(cand, j + 1, acc + s.2, need_e, cur, rb, can_exile, uses, found, nodes);
+            dfs(cand, j + 1, acc + s.2, need_e, cur, rb, can_exile, uses, found, found_cap, nodes);
             cur.pop();
         }
     }
-    dfs(&cand, 0, 0, need_e, &mut Vec::new(), rb, can_exile, uses, &mut found, &mut nodes);
+    dfs(&cand, 0, 0, need_e, &mut Vec::new(), rb, can_exile, uses, &mut found, found_cap, &mut nodes);
     found.sort_by_key(|x| (x.0, x.1, x.2, x.3, x.4));
-    let mut out: Vec<Vec<Slot>> = Vec::with_capacity(GROUPS_PER_TARGET);
+    let mut out: Vec<Vec<Slot>> = Vec::with_capacity(max_groups);
     let mut seen: HashSet<(u128, Bb)> = HashSet::new();
     let mut skipped: Vec<Vec<Slot>> = Vec::new();
     for f in found {
         if seen.insert((f.5, f.6)) {
             out.push(f.7);
-            if out.len() >= GROUPS_PER_TARGET {
+            if out.len() >= max_groups {
                 return out;
             }
-        } else if skipped.len() < GROUPS_PER_TARGET {
+        } else if skipped.len() < max_groups {
             skipped.push(f.7);
         }
     }
     for g in skipped {
-        if out.len() >= GROUPS_PER_TARGET {
+        if out.len() >= max_groups {
             break;
         }
         out.push(g);
@@ -2175,8 +2192,23 @@ fn assign(
     let uses = |f: usize| all.iter().filter(|(_, v)| v.iter().any(|s| s.0 == f)).count();
     let mode_e = d.removed_of(e).unwrap();
     let need_e = need_of(root, e, mode_e);
+    let is_complete = q.fate.iter().all(|&f| f != Fate::Open)
+        && q.dest.iter().all(|&d| d != DestCommit::Open);
+    let max_groups = if is_complete {
+        COMPLETE_GROUPS_PER_TARGET
+    } else {
+        GROUPS_PER_TARGET
+    };
     let mut why = "no attacking group";
-    for group in groups(&slots, need_e, rb, can_ex, &root.friend_multi_cap, &uses) {
+    for group in groups(
+        &slots,
+        need_e,
+        rb,
+        can_ex,
+        &root.friend_multi_cap,
+        &uses,
+        max_groups,
+    ) {
         if *budget == 0 {
             return Err("assignment budget");
         }
