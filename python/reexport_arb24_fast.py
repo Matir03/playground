@@ -102,6 +102,7 @@ def load_arb24_models(src_dir, dev="cpu"):
     n_global_scalars, per_side_necro = L.infer_arb_scalar_cfg(
         t2_sd=t2_sd, n1_sd=n1_sd, d_unit=d_unit, hex_planes=hex_planes, meta=meta, lat=lat
     )
+    lv_slots = L.infer_arb_lv_slots(t2_sd=t2_sd, meta=meta, lat=lat, n_global_scalars=n_global_scalars)
 
     t0_net = L.RosterT0Net(d_unit=d_unit).to(dev)
     t0_net.load_state_dict(t0_sd, strict=True)
@@ -130,6 +131,7 @@ def load_arb24_models(src_dir, dev="cpu"):
         d_unit=d_unit,
         n_global_scalars=n_global_scalars,
         per_side_necro=per_side_necro,
+        lv_slots=lv_slots,
     ).to(dev)
     t2.load_state_dict(t2_sd, strict=True)
     t2.eval()
@@ -138,6 +140,7 @@ def load_arb24_models(src_dir, dev="cpu"):
         "d_unit": d_unit,
         "n_global_scalars": n_global_scalars,
         "per_side_necro": per_side_necro,
+        "lv_slots": lv_slots,
         "t1_node": t1_node,
         "t1_trunk": t1_trunk,
         "value_prior_tau": float(lat.get("value_prior_tau", meta.get("value_prior_tau", 0.0))),
@@ -146,13 +149,14 @@ def load_arb24_models(src_dir, dev="cpu"):
     return t0_net, trunk, t2, meta, lat, cfg
 
 
-def _build_parity_batch(rng, batch=8, d_unit=None, n_scalars=None):
+def _build_parity_batch(rng, batch=8, d_unit=None, n_scalars=None, lv_slots=None):
     """Build a realistic arb24 batch covering ALL kid slot families:
     Fates (0..2), Moves (3..39, both in-bounds and out-of-bounds from corner/edge cells),
-    Spawn-skip/Zombie (40..41), Spawns (42..65), Exile (66), plus padded dummy kids."""
+    Spawn-skip/Zombie (40..41), Spawns (42..65), Exile (66), PickNecro (67..72 when k73), plus padded dummy kids."""
     B = int(batch)
     d = L.D_UNIT if d_unit is None else int(d_unit)
     ns = L.N_GLOBAL_SCALARS if n_scalars is None else int(n_scalars)
+    ls = L.resolve_arb_lv_slots(ns, lv_slots)
     rs = np.zeros((B, L.MAX_ROSTER_SLOTS, d + 2), dtype=np.float32)
     for b in range(B):
         n_occ = int(rng.integers(6, 14))
@@ -196,16 +200,16 @@ def _build_parity_batch(rng, batch=8, d_unit=None, n_scalars=None):
         defs = np.array([L.NECRO_SPECS[n0][0], L.NECRO_SPECS[n1][0]], dtype=L.UNIT_DEF_DTYPE)
         rnecro[b] = L.unit_defs_to_stat_vecs(defs, d_unit=d)
 
-    # Exhaustively cover every slot 0..66 across corner (0), edge (9), interior (44), far corner (99)
+    # Exhaustively cover every slot 0..ls across corner (0), edge (9), interior (44), far corner (99)
     kid_list = []
-    probe_cells = (0, 9, 44, 99)
+    probe_cells = (0, SL.N - 1, SL.CELLS // 2, SL.CELLS - 1)
     for row in range(B):
         for ci, cell in enumerate(probe_cells):
             if (row + ci) % 2 == 0:
-                for slot in range(L.LV_SLOTS_ARB):
-                    kid_list.append(row * SL.CELLS * L.LV_SLOTS_ARB + cell * L.LV_SLOTS_ARB + slot)
+                for slot in range(ls):
+                    kid_list.append(row * SL.CELLS * ls + cell * ls + slot)
     # Plus random kids
-    kid_rand = rng.integers(0, B * SL.CELLS * L.LV_SLOTS_ARB, size=(B * 24,), dtype=np.int32)
+    kid_rand = rng.integers(0, B * SL.CELLS * ls, size=(B * 24,), dtype=np.int32)
     kid = np.concatenate([np.array(kid_list, dtype=np.int32), kid_rand])
     return {
         "roster_static": rs,
@@ -254,7 +258,8 @@ def verify_folded_parity(
     rng = np.random.default_rng(seed)
     n_scalars = int(t2.n_scalars)
     per_side_necro = bool(t2.per_side_necro)
-    case = _build_parity_batch(rng, batch=batch, d_unit=int(t0_net.d_unit), n_scalars=n_scalars)
+    lv_slots = int(t2.kid.out_channels // 2)
+    case = _build_parity_batch(rng, batch=batch, d_unit=int(t0_net.d_unit), n_scalars=n_scalars, lv_slots=lv_slots)
     B = batch
     K_real = len(case["kid"])
     K_pad = 16
@@ -274,9 +279,8 @@ def verify_folded_parity(
     hidx_t = torch.arange(B, dtype=torch.int32)
 
     # Compact + legacy kid inputs + K_pad all-zero dummy padded kids appended at the end
-    lv_slots = int(t2.kid.out_channels // 2)
     k_pack_p = np.concatenate([L.pack_arb_compact_kids(case["kid"], lv_slots=lv_slots), np.zeros(K_pad, dtype=np.int32)])
-    k_slot, k_src, k_dst, k_mv_scale, k_sp_idx, k_sp_mask = L.pack_arb_sparse_kids(case["kid"])
+    k_slot, k_src, k_dst, k_mv_scale, k_sp_idx, k_sp_mask = L.pack_arb_sparse_kids(case["kid"], lv_slots=lv_slots)
     k_slot_p = np.concatenate([k_slot, np.zeros(K_pad, dtype=np.int32)])
     k_src_p = np.concatenate([k_src, np.zeros(K_pad, dtype=np.int32)])
     k_dst_p = np.concatenate([k_dst, np.zeros(K_pad, dtype=np.int32)])
@@ -639,9 +643,10 @@ def verify_t1_int8_export(
 
     # Also verify untouched t0.onnx + tier2.onnx load & run cleanly with exact FP32 parity
     rng = np.random.default_rng(seed)
-    case = _build_parity_batch(rng, batch=4, d_unit=int(t0_net.d_unit), n_scalars=n_scalars)
+    lv_slots = int(t2.kid.out_channels // 2)
+    case = _build_parity_batch(rng, batch=4, d_unit=int(t0_net.d_unit), n_scalars=n_scalars, lv_slots=lv_slots)
     B = 4
-    k_slot, k_src, k_dst, k_mv_scale, k_sp_idx, k_sp_mask = L.pack_arb_sparse_kids(case["kid"])
+    k_slot, k_src, k_dst, k_mv_scale, k_sp_idx, k_sp_mask = L.pack_arb_sparse_kids(case["kid"], lv_slots=lv_slots)
     t0_feed = {"roster_static": case["roster_static"]}
     if per_side_necro:
         t0_feed["rnecro"] = case["rnecro"]
@@ -795,7 +800,9 @@ def reexport_dir(
 
     print(
         f"re-exported {src_dir} -> {dst_dir} "
-        f"(arb_folded=true, lever_c=true, t1_int8={str(bool(t1_int8)).lower()}, c_hs={t2.ch}, d_unit={t0_net.d_unit}, d_unit_pad={L.D_UNIT_PAD})"
+        f"(arb_folded=true, lever_c=true, t1_int8={str(bool(t1_int8)).lower()}, "
+        f"n_global_scalars={cfg['n_global_scalars']}, lv_slots={cfg['lv_slots']}, "
+        f"c_hs={t2.ch}, d_unit={t0_net.d_unit}, d_unit_pad={L.D_UNIT_PAD})"
     )
     return res
 

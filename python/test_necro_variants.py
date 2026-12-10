@@ -31,6 +31,7 @@ import minions_lattice_learner as L  # noqa: E402
 import minions_steps_learner as SL  # noqa: E402
 import reexport_arb24_fast as R  # noqa: E402
 import upgrade_necro_scalars as UN  # noqa: E402
+import upgrade_necro_sel as UNS  # noqa: E402
 
 
 def _make_random_slots(rng, k=6):
@@ -1315,6 +1316,528 @@ class TestOpt4PyTrainingOptimizations(unittest.TestCase):
                 self.assertNotIn("GatherElements", ops)
         finally:
             SL.NORM, SL.GPOOL, SL.GPOOL_SE = saved
+
+
+def _make_dir_s36(out_dir, seed=0, n_rosters=4, n_t1_s0=12, n_t1_s3=8, n_t2_std=12, n_t2_s3=8, n_e=4):
+    """Write a complete synthetic `s36/k73` chunk dir including `stage == 3` (`Stage::PickNecro`)
+    T1 (`MSTA`) and T2 (`MLA2` with slots `67..72`) records."""
+    rng = np.random.default_rng(seed)
+    necro_pairs = [("basic", "basic"), ("arcane", "zombie"), ("deadly", "flurry"), ("ranged", "mounted")]
+    rosters = np.zeros(n_rosters, dtype=L.MLRS_V2_DTYPE)
+    for i in range(n_rosters):
+        slots, av = _make_random_slots(rng)
+        rosters[i]["slots"] = slots
+        rosters[i]["avail"] = av
+        p0, p1 = necro_pairs[i % len(necro_pairs)]
+        L.set_mlrs_necros(rosters[i], p0, p1)
+
+    n_t1 = n_t1_s0 + n_t1_s3
+    t1 = np.zeros(n_t1, dtype=L.MSTA_DTYPE_S36)
+    for i in range(n_t1):
+        ri = i % n_rosters
+        sd = i & 1
+        is_pn = i >= n_t1_s0
+        t1[i]["roster_idx"] = 0 if is_pn else ri
+        t1[i]["side"] = sd
+        t1[i]["stage"] = 3 if is_pn else 0
+        t1[i]["visits"] = 100
+        t1[i]["turn"] = 0 if is_pn else (i % 15)
+        t1[i]["outcome"] = (1 if (i % 2 == 0) else 3) | (2 << 2)
+        t1[i]["target"] = float(rng.uniform(0.15, 0.85))
+        t1[i]["prior"] = float(rng.uniform(0.15, 0.85))
+        sc = rng.uniform(0.0, 0.8, size=L.N_GLOBAL_SCALARS_S36).astype(np.float32)
+        sc[9:12] = 0.0
+        sc[22:34] = rng.integers(0, 2, size=12).astype(np.float32)
+        sc[34] = 1.0 if is_pn else 0.0
+        sc[35] = 1.0 if (is_pn and (i % 2 == 0)) else 0.0
+        t1[i]["rscal"] = sc
+        t1[i]["rboard"][0] = 1
+        t1[i]["rboard"][99] = 27
+        t1[i]["rboard"][12] = 2
+        t1[i]["rterr"][4] = 1
+        t1[i]["rreinf"][0, 0] = 1
+    L.write_msta(os.path.join(out_dir, "t1", "chunk_0000.bin"), t1)
+    L.write_mlrs(os.path.join(out_dir, "t1", "chunk_0000.rosters"), rosters)
+
+    n_t2 = n_t2_std + n_t2_s3
+    t2 = np.zeros(n_t2, dtype=L.MLA2_DTYPE_S36)
+    kids = []
+    for i in range(n_t2):
+        ri = i % n_rosters
+        sd = i & 1
+        is_pn = i >= n_t2_std
+        t2[i]["roster_idx"] = 0 if is_pn else ri
+        t2[i]["side"] = sd
+        t2[i]["stage"] = 3 if is_pn else (i % 3)
+        t2[i]["sink"] = 1
+        t2[i]["turn"] = 0 if is_pn else (i % 15)
+        t2[i]["n"] = 60.0
+        t2[i]["q"] = float(rng.uniform(0.15, 0.85))
+        sc = rng.uniform(0.0, 0.8, size=L.N_GLOBAL_SCALARS_S36).astype(np.float32)
+        sc[9:12] = 0.0
+        sc[22:34] = rng.integers(0, 2, size=12).astype(np.float32)
+        sc[34] = 1.0 if is_pn else 0.0
+        sc[35] = 1.0 if (is_pn and (i % 2 == 0)) else 0.0
+        t2[i]["rscal"] = sc
+        t2[i]["nscal"] = sc.copy()
+        t2[i]["rboard"][0] = 1
+        t2[i]["rboard"][99] = 27
+        t2[i]["nfinal"][0] = 0 if is_pn else 1
+        t2[i]["nflags"][0] = 0 if is_pn else L.NFLAG_DECIDED
+        if is_pn:
+            slots_k = [L.LV_NECRO_PICK_BASE_ARB + k for k in range(L.N_ADV_NECROS)]
+            t2[i]["kids"] = len(slots_k)
+            for idx_k, sl in enumerate(slots_k):
+                kids.append((0, sl, 0, float(1 + idx_k * 3), float(0.3 + 0.08 * idx_k)))
+        else:
+            slots_k = (0, 3, 41)
+            t2[i]["kids"] = len(slots_k)
+            for sl in slots_k:
+                kids.append((0, sl, 0, 10.0, 0.5))
+    L.write_mla2(os.path.join(out_dir, "t2", "chunk_0000.bin"), t2, np.array(kids, dtype=L.KID_DTYPE))
+    L.write_mlrs(os.path.join(out_dir, "t2", "chunk_0000.rosters"), rosters)
+
+    erows = []
+    for g in range(n_e):
+        ri = g % n_rosters
+        sd = g & 1
+        root = np.zeros(1, dtype=L.MLAE_DTYPE_S36)[0]
+        root["kind"] = 0
+        root["side"] = sd
+        root["roster_idx"] = ri
+        root["visits"] = 20.0
+        root["q"] = 0.5
+        root["sv"] = 0.5
+        root["prior"] = 0.5
+        sc = rng.uniform(0.0, 0.8, size=L.N_GLOBAL_SCALARS_S36).astype(np.float32)
+        sc[9:12] = 0.0
+        sc[22:36] = rng.integers(0, 2, size=14).astype(np.float32)
+        sc[34:36] = 0.0
+        root["scal"] = sc
+        root["c0"][0] = 1
+        root["c0"][99] = 27
+        erows.append(root)
+        for c_i in range(3):
+            ch = np.zeros(1, dtype=L.MLAE_DTYPE_S36)[0]
+            ch["kind"] = 1
+            ch["side"] = sd
+            ch["roster_idx"] = ri
+            ch["visits"] = float(1 + c_i * 5)
+            ch["q"] = 0.4 + 0.1 * c_i
+            ch["sv"] = 0.5
+            ch["prior"] = 0.3
+            ch["scal"] = sc
+            ch["c0"][0] = 1
+            ch["c1"][0] = L.NFLAG_STAY if c_i == 0 else L.NFLAG_DECIDED
+            erows.append(ch)
+    L.write_mlae(os.path.join(out_dir, "t1e", "chunk_0000.bin"), np.array(erows, dtype=L.MLAE_DTYPE_S36))
+    L.write_mlrs(os.path.join(out_dir, "t1e", "chunk_0000.rosters"), rosters)
+    return rosters, t1, t2
+
+
+class TestAdvNecroSelectionS36K73(unittest.TestCase):
+    """Comprehensive CPU-only tests for Board-Reset Advanced Necromancer Selection (`s36/k73`):
+      1. Constants, record sizes (`412B`/`804B`/`412B`), and `(ns, ls)` pairing validation.
+      2. `T2NetArb.forward` slots `67..73` with zero MoveGather/SpawnGather residual (both move_gather modes).
+      3. `RosterBank` side-oriented `necro_sel_pad` (incl. `arcane` vs `zombie` disambiguation!) across
+         `load_t1_arb`, `load_t2_arb`, `ArbESet.from_dirs` memmap, and `load_t1_cal_inputs` / `sample_t1_cal_inputs_from_set`.
+      4. `S5` `stage == 3` (`PickNecro`) T1 retention + dedicated holdout & fixed_holdout metrics + CLI training.
+      5. Wave-1 compact ONNX export + ORT CPU parity + `--t1-int8` calibration for `s36/k73`.
+      6. Lossless `upgrade_necro_sel.py --verify` roundtrip on synthetic checkpoints (with exact `opt.pt` surgery).
+    """
+
+    def test_s36_k73_constants_and_pairing_validation(self):
+        self.assertEqual(SL.N, 10)
+        self.assertEqual(L.N_GLOBAL_SCALARS_S18, 18)
+        self.assertEqual(L.N_GLOBAL_SCALARS_S22, 22)
+        self.assertEqual(L.N_GLOBAL_SCALARS_S36, 36)
+        self.assertEqual(L.ARB_POS_SCALARS_S36, 33)
+        self.assertEqual(L.LV_SLOTS_ARB_K67, 67)
+        self.assertEqual(L.LV_SLOTS_ARB_K73, 73)
+        self.assertEqual(L.LV_NECRO_PICK_BASE_ARB, 67)
+        self.assertEqual(L.MSTA_REC_BYTES_S36, 412)
+        self.assertEqual(L.MLA2_REC_BYTES_S36, 804)
+        self.assertEqual(L.MLAE_REC_BYTES_S36, 412)
+
+        self.assertEqual(L.resolve_arb_scalar_cfg(36), (36, True))
+        self.assertEqual(L.resolve_arb_lv_slots(18), 67)
+        self.assertEqual(L.resolve_arb_lv_slots(22), 67)
+        self.assertEqual(L.resolve_arb_lv_slots(36), 73)
+        with self.assertRaises(ValueError):
+            L.resolve_arb_scalar_cfg(36, False)
+        with self.assertRaises(ValueError):
+            L.resolve_arb_lv_slots(22, 73)
+        with self.assertRaises(ValueError):
+            L.resolve_arb_lv_slots(36, 67)
+
+    def test_t2net_arb_s36_k73_forward_and_zero_residual_on_pick_slots(self):
+        for kid_mg in (True, False):
+            torch.manual_seed(123 + int(kid_mg))
+            t0 = L.RosterT0Net(d_unit=L.D_UNIT).eval()
+            n1 = L.PosNetArb(32, 1, d_unit=L.D_UNIT, n_global_scalars=36, per_side_necro=True).eval()
+            t2 = L.T2NetArb(
+                32, 24, 1, lview=True, energy_arch="conv3x3_pool", kid_move_gather=kid_mg,
+                d_unit=L.D_UNIT, n_global_scalars=36, per_side_necro=True, lv_slots=73,
+            ).eval()
+            with torch.no_grad():
+                t2.kid.weight.normal_(0.0, 0.1)
+                t2.kid.bias.normal_(0.0, 0.1)
+                t2.spawn_gather.stat_q.weight.normal_(0.0, 0.1)
+                t2.spawn_gather.q_proj.weight.normal_(0.0, 0.1)
+                if t2.move_gather is not None:
+                    t2.move_gather.q.weight.normal_(0.0, 0.1)
+                    t2.move_gather.k.weight.normal_(0.0, 0.1)
+
+                rng = np.random.default_rng(777)
+                case = UNS._build_verify_batch(rng, batch=3, d_unit=L.D_UNIT)
+                ctx, slot = t0(torch.from_numpy(case["roster_static"]))
+                h = n1.forward_trunk(
+                    torch.from_numpy(case["rboard"]), torch.from_numpy(case["rterr"]),
+                    torch.from_numpy(case["rscal_36_nz"]), torch.from_numpy(case["rreinf"]),
+                    torch.from_numpy(case["rtbl"]), ctx, rnecro=torch.from_numpy(case["rnecro"]),
+                )
+                lg, vl, v2, ex = t2(
+                    h, torch.from_numpy(case["rboard"]), torch.from_numpy(case["rterr"]),
+                    torch.from_numpy(case["rtbl"]), ctx, slot,
+                    torch.from_numpy(case["nfinal"]), torch.from_numpy(case["nflags"]),
+                    torch.from_numpy(case["nreinf"]), torch.from_numpy(case["nscal_36_nz"]),
+                    rnecro=torch.from_numpy(case["rnecro"]),
+                )
+                self.assertEqual(tuple(lg.shape), (3, SL.CELLS * 73))
+                self.assertEqual(tuple(vl.shape), (3, SL.CELLS * 73))
+                # Slots 67..73 MUST equal raw kid(y) with ZERO MoveGather / SpawnGather residual
+                raw_out = t2.kid(t2.last_y)
+                raw_pol_pick = raw_out[:, 67:73].reshape(3, 6, SL.CELLS).transpose(1, 2)
+                raw_val_pick = raw_out[:, 73 + 67 : 73 + 73].reshape(3, 6, SL.CELLS).transpose(1, 2)
+                lg_3d = lg.reshape(3, SL.CELLS, 73)
+                vl_3d = vl.reshape(3, SL.CELLS, 73)
+                torch.testing.assert_close(lg_3d[:, :, 67:73], raw_pol_pick, atol=0.0, rtol=0.0)
+                torch.testing.assert_close(vl_3d[:, :, 67:73], raw_val_pick, atol=0.0, rtol=0.0)
+
+    def test_roster_bank_necro_sel_pad_and_mixed_s18_s22_s36_upgrade(self):
+        # Verify side-oriented necro_sel_pad, explicitly testing arcane (slot 0) vs zombie (slot 1)!
+        e_basic = L.make_classic_mlrs_entry(necro_p0="basic", necro_p1="basic")
+        e_az = L.make_classic_mlrs_entry(necro_p0="arcane", necro_p1="zombie")
+        e_dm = L.make_classic_mlrs_entry(necro_p0="deadly", necro_p1="mounted")
+        e_rf = L.make_classic_mlrs_entry(necro_p0="ranged", necro_p1="flurry")
+
+        bank = L.RosterBank()
+        pids = bank.add_mlrs_array(np.array([e_basic, e_az, e_dm, e_rf], dtype=L.MLRS_V2_DTYPE))
+        pads = bank.necro_sel_pad_numpy()
+        self.assertEqual(pads.shape, (len(bank), 14))
+        # basic: all zeros on both sides
+        np.testing.assert_array_equal(pads[pids[0, 0]], np.zeros(14, dtype=np.float32))
+        np.testing.assert_array_equal(pads[pids[0, 1]], np.zeros(14, dtype=np.float32))
+        # arcane (0) vs zombie (1): side=0 has used_me[0]=1, used_opp[1]=1; side=1 swaps!
+        exp_az_s0 = np.zeros(14, dtype=np.float32)
+        exp_az_s0[0] = 1.0
+        exp_az_s0[6 + 1] = 1.0
+        exp_az_s1 = np.zeros(14, dtype=np.float32)
+        exp_az_s1[1] = 1.0
+        exp_az_s1[6 + 0] = 1.0
+        np.testing.assert_array_equal(pads[pids[1, 0]], exp_az_s0)
+        np.testing.assert_array_equal(pads[pids[1, 1]], exp_az_s1)
+        # deadly (2) vs mounted (5)
+        self.assertEqual(float(pads[pids[2, 0], 2]), 1.0)
+        self.assertEqual(float(pads[pids[2, 0], 6 + 5]), 1.0)
+        self.assertEqual(float(pads[pids[2, 1], 5]), 1.0)
+        self.assertEqual(float(pads[pids[2, 1], 6 + 2]), 1.0)
+        # ranged (3) vs flurry (4)
+        self.assertEqual(float(pads[pids[3, 0], 3]), 1.0)
+        self.assertEqual(float(pads[pids[3, 0], 6 + 4]), 1.0)
+        self.assertEqual(float(pads[pids[3, 1], 4]), 1.0)
+        self.assertEqual(float(pads[pids[3, 1], 6 + 3]), 1.0)
+        # pending bits [12:14] always 0.0 on legacy upgrade
+        self.assertEqual(float(pads[:, 12:14].max()), 0.0)
+
+        # Mixed s18 + s22 + s36 replay window across MSTA, MLA2, MLAE (memmap!) and INT8 calib
+        with tempfile.TemporaryDirectory() as td:
+            d18 = os.path.join(td, "gen_s18")
+            d22 = os.path.join(td, "gen_s22")
+            d36 = os.path.join(td, "gen_s36")
+            _make_dir_versioned(d18, version_s22=False, seed=101, n_rosters=3, n_t1=8, n_t2=8, n_e=3)
+            _make_dir_versioned(d22, version_s22=True, seed=102, n_rosters=4, n_t1=12, n_t2=12, n_e=3)
+            _make_dir_s36(d36, seed=103, n_rosters=4, n_t1_s0=6, n_t1_s3=6, n_t2_std=6, n_t2_s3=6, n_e=3)
+
+            b_mix = L.RosterBank()
+            r1, t1_rids, _ = L.load_t1_arb([d18, d22, d36], b_mix, n_scalars=36)
+            r2, kids, t2_rids = L.load_t2_arb([d18, d22, d36], b_mix, n_scalars=36)
+            es, _, _ = L.ArbESet.from_dirs([d18, d22, d36], b_mix, "cpu", n_scalars=36)
+            pad_tbl = b_mix.necro_sel_pad_numpy()
+
+            self.assertEqual(r1["rscal"].shape, (32, 36))
+            self.assertEqual(r2["rscal"].shape, (32, 36))
+            self.assertEqual(r2["nscal"].shape, (32, 36))
+            # s18 records (0..8) upgraded to s36: [18:22] == Basic, [22:36] == pad_tbl[rid] (all zeros)
+            np.testing.assert_allclose(r1["rscal"][:8, 18:22], np.broadcast_to(L.LEGACY_NECRO_SCALARS, (8, 4)))
+            np.testing.assert_array_equal(r1["rscal"][:8, 22:36], pad_tbl[t1_rids[:8]])
+            # s22 records (8..20) upgraded to s36: [22:36] MUST match side-oriented pad_tbl[rid] (non-zero!)
+            np.testing.assert_array_equal(r1["rscal"][8:20, 22:36], pad_tbl[t1_rids[8:20]])
+            self.assertGreater(float(r1["rscal"][8:20, 22:34].sum()), 0.0)
+            np.testing.assert_array_equal(r2["rscal"][8:20, 22:36], pad_tbl[t2_rids[8:20]])
+            np.testing.assert_array_equal(r2["nscal"][8:20, 22:36], pad_tbl[t2_rids[8:20]])
+            # s36 records (20..32) preserve native pending bits (sc[34] == 1.0 on stage==3!)
+            self.assertTrue(np.any(r1["rscal"][20:, 34] == 1.0))
+            self.assertTrue(np.any(r2["nscal"][20:, 34] == 1.0))
+
+            # Verify ArbESet memmap `_fill_memmap` (multi-chunk gather across s18 + s22 + s36!)
+            er_ids, _, _, _, er_s = es.root_board_state_cpu()
+            self.assertEqual(er_s.shape, (9, 36))
+            np.testing.assert_array_equal(er_s[:3, 22:36], pad_tbl[er_ids[:3]])
+            np.testing.assert_array_equal(er_s[3:6, 22:36], pad_tbl[er_ids[3:6]])
+            self.assertGreater(float(er_s[3:6, 22:34].sum()), 0.0)
+            # Single-chunk fast path in `_fill_memmap` on s22 group
+            _, _, _, _, single_s = es.root_rows_dev(torch.tensor([4], dtype=torch.int64))
+            np.testing.assert_array_equal(single_s[0, 22:36].numpy(), pad_tbl[er_ids[4]])
+
+            # Verify holdout CRC stability across s22 vs s36 (hashes rscal[:, :18] only!)
+            b_22 = L.RosterBank()
+            r1_22, rids_22, _ = L.load_t1_arb([d18, d22], b_22, n_scalars=22)
+            m_22 = L.arb_board_state_holdout_mask(rids_22, r1_22["rboard"], r1_22["rterr"], r1_22["rreinf"], r1_22["rscal"], 7, b_22.crc_numpy())
+            m_36 = L.arb_board_state_holdout_mask(t1_rids[:20], r1["rboard"][:20], r1["rterr"][:20], r1["rreinf"][:20], r1["rscal"][:20], 7, b_mix.crc_numpy())
+            np.testing.assert_array_equal(m_22, m_36)
+
+            # Verify load_t1_cal_inputs retains stage == 3 records AND upgrades s22 -> s36 with necro_sel_pad
+            t0 = L.RosterT0Net().eval()
+            cal_in = L.load_t1_cal_inputs(t0, [d22, d36], n_samples=100, seed=123, dev="cpu", n_scalars=36)
+            self.assertEqual(cal_in["rscal"].shape, (24, 36))  # 12 from d22 + 6 s0 + 6 s3 from d36!
+            self.assertTrue(np.any(cal_in["rscal"][:, 34] == 1.0))
+
+    def test_s5_stage3_retention_holdout_metrics_and_wave1_compact_reexport(self):
+        """End-to-end CPU training + fixed_holdout logging for `stage == 3` (`PickNecro`) on `s36/k73`,
+        plus Wave-1 compact ONNX + `--t1-int8` verification via `reexport_arb24_fast`."""
+        saved = (SL.NORM, SL.GPOOL, SL.GPOOL_SE)
+        try:
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = "bn", True, True
+            with tempfile.TemporaryDirectory() as td:
+                d_train = os.path.join(td, "train_s36")
+                d_fho = os.path.join(td, "fho_s36")
+                out_dir = os.path.join(td, "out_s36")
+                reexp_dir = os.path.join(td, "reexp_s36")
+                reexp_i8 = os.path.join(td, "reexp_s36_i8")
+                _make_dir_s36(d_train, seed=201, n_rosters=4, n_t1_s0=14, n_t1_s3=14, n_t2_std=14, n_t2_s3=14, n_e=4)
+                _make_dir_s36(d_fho, seed=202, n_rosters=3, n_t1_s0=8, n_t1_s3=8, n_t2_std=8, n_t2_s3=8, n_e=2)
+
+                old_argv = sys.argv
+                try:
+                    sys.argv = [
+                        "minions_lattice_learner.py",
+                        "--arb-roster", "--adv-necro-sel", "--lview", "--lview-v2",
+                        "--gpool", "--gpool-se", "--kid-move-gather", "--t1-node",
+                        "--t1-arch", "pos:128x1", "--arch", "24x1",
+                        "--energy-arch", "conv3x3_pool",
+                        "--data", d_train,
+                        "--fixed-holdout-dir", d_fho,
+                        "--epochs", "0.2", "--batch", "8", "--t1-batch", "8", "--energy-batch", "2",
+                        "--holdout-every", "2", "--bn-recal", "0", "--energy-bn-recal", "0",
+                        "--seed", "7",
+                        "--out", out_dir,
+                    ]
+                    L.main()
+                finally:
+                    sys.argv = old_argv
+
+                with open(os.path.join(out_dir, "meta.json")) as f:
+                    meta = json.load(f)
+                with open(os.path.join(out_dir, "lattice.json")) as f:
+                    lat = json.load(f)
+                self.assertEqual(meta["n_global_scalars"], 36)
+                self.assertEqual(meta["lv_slots"], 73)
+                self.assertTrue(meta["per_side_necro"])
+                self.assertTrue(meta["adv_necro_sel"])
+                self.assertEqual(lat["n_global_scalars"], 36)
+                self.assertEqual(lat["lv_slots"], 73)
+                self.assertTrue(lat["adv_necro_sel"])
+                self.assertTrue(lat["arb_compact"])
+                self.assertTrue(lat["split_ehead"])
+                # S5: all 28 T1 records (14 stage=0 + 14 stage=3) MUST be retained!
+                self.assertEqual(meta["t1_records"], 28)
+                for h_key in ("holdout", "fixed_holdout"):
+                    h = meta[h_key]
+                    self.assertGreater(h.get("pick_necro_t1_n", 0), 0, f"missing pick_necro_t1_n in {h_key}")
+                    self.assertIn("pick_necro_t1_excess", h)
+                    self.assertIn("pick_necro_t1_mse", h)
+                    self.assertGreater(h.get("pick_necro_t2_n", 0), 0, f"missing pick_necro_t2_n in {h_key}")
+                    self.assertIn("pick_necro_prior", h)
+                    self.assertIn("pick_necro_prior_excess", h)
+                    self.assertIn("pick_necro_value_excess", h)
+                    self.assertIn("pick_necro_node_excess", h)
+
+                # Verify reexport_arb24_fast Wave-1 compact + ORT parity AND --t1-int8 on s36/k73
+                res_re = R.reexport_dir(out_dir, dst_dir=reexp_dir, verify=True, seed=77)
+                for k in ("t0_ctx", "t0_slot", "v1", "logit", "value", "v2", "energy"):
+                    self.assertLess(res_re["pt"][k], 1e-5)
+                res_i8 = R.reexport_dir(out_dir, dst_dir=reexp_i8, verify=True, t1_int8=True, cal_data=d_train, cal_samples=16)
+                self.assertEqual(res_i8["t1_int8_acc"]["n_qdq_convs"], 2)
+        finally:
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = saved
+
+    def test_upgrade_necro_sel_synthetic_and_opt_seeding(self):
+        """Verify upgrade_necro_sel.py (`s22/k67 -> s36/k73`) across BN+gpool_se+move_gather AND
+        Affine+hex_planes+vhead_res+kid_adv:
+        - Exact 4 widened weights (`net1.stem.0.weight`, `t2.inp.0.weight`, `t2.kid.weight`, `t2.kid.bias`),
+          `t0.pt` bit-identical, all other weights bit-identical, `src` untouched.
+        - Exact `opt.pt` moment surgery & seeding, step & `bn_stats_crc` preserved.
+        - PyTorch FP64 < 1e-12, PyTorch FP32 <= 1e-6, PickNecro policy=0.0 & value=TARGET_STAY,
+          Wave-1 compact ONNX ORT CPU parity, `opt.pt` warm-load + 1 AdamW step.
+        - Safety guards."""
+        orig_norm, orig_gp, orig_se = SL.NORM, SL.GPOOL, SL.GPOOL_SE
+        try:
+            configs = [
+                dict(
+                    norm="bn", gpool=True, gpool_se=True, hex_planes=False,
+                    kid_move_gather=True, vhead_res=False, kid_adv=False, t1_node=True, t1_trunk=False,
+                ),
+                dict(
+                    norm="affine", gpool=True, gpool_se=False, hex_planes=True,
+                    kid_move_gather=False, vhead_res=True, kid_adv=True, t1_node=False, t1_trunk=True,
+                ),
+            ]
+            for ci, cfg in enumerate(configs):
+                torch.manual_seed(1400 + ci)
+                SL.NORM, SL.GPOOL, SL.GPOOL_SE = cfg["norm"], cfg["gpool"], cfg["gpool_se"]
+                t0 = L.RosterT0Net(d_unit=15)
+                n1 = L.PosNetArb(
+                    32, 2, hex_planes=cfg["hex_planes"], d_unit=15,
+                    n_global_scalars=22, per_side_necro=True,
+                )
+                tr = L.TrunkArb(n1)
+                t2 = L.T2NetArb(
+                    32, 24, 2, lview=True, energy_arch="conv3x3_pool",
+                    vhead_res=cfg["vhead_res"], kid_move_gather=cfg["kid_move_gather"],
+                    kid_adv=cfg["kid_adv"], d_unit=15, n_global_scalars=22, per_side_necro=True, lv_slots=67,
+                )
+                with torch.no_grad():
+                    n1.t0_film.weight.normal_(0.0, 0.05)
+                    t2.ctx_to_inp.weight.normal_(0.0, 0.05)
+                    t2.spawn_gather.stat_q.weight.normal_(0.0, 0.05)
+                    t2.spawn_gather.q_proj.weight.normal_(0.0, 0.05)
+                    t2.kid.weight.normal_(0.0, 0.05)
+                    t2.kid.bias.normal_(0.0, 0.05)
+
+                main_named = (
+                    [(f"t0.{n}", p) for n, p in t0.named_parameters()]
+                    + [(f"t2.{n}", p) for n, p in t2.named_parameters()]
+                    + [(f"net1.{n}", p) for n, p in n1.named_parameters()]
+                )
+                groups, gnames, gshapes, _ = L._build_opt_groups([("main", main_named, 1e-3)], 1e-4, True)
+                opt = torch.optim.AdamW(groups, lr=1e-3, weight_decay=1e-4)
+                rng = np.random.default_rng(1500 + ci)
+                case = UNS._build_verify_batch(rng, batch=2, d_unit=15)
+                for _ in range(2):
+                    opt.zero_grad()
+                    ctx, slot = t0(torch.from_numpy(case["roster_static"]))
+                    h, b_p, rstat = tr.forward_trunk_with_base(
+                        torch.from_numpy(case["rboard"]), torch.from_numpy(case["rterr"]),
+                        torch.from_numpy(case["rscal_22"]), torch.from_numpy(case["rreinf"]),
+                        torch.from_numpy(case["rtbl"]), ctx, rnecro=torch.from_numpy(case["rnecro"]),
+                    )
+                    v_n, v_p = t2.forward_root_from_base(
+                        h, b_p, rstat, torch.from_numpy(case["rscal_22"]), torch.from_numpy(case["rreinf"]), ctx
+                    )
+                    lg, vl, v2, ex = t2(
+                        h, torch.from_numpy(case["rboard"]), torch.from_numpy(case["rterr"]),
+                        torch.from_numpy(case["rtbl"]), ctx, slot,
+                        torch.from_numpy(case["nfinal"]), torch.from_numpy(case["nflags"]),
+                        torch.from_numpy(case["nreinf"]), torch.from_numpy(case["nscal_22"]),
+                        rnecro=torch.from_numpy(case["rnecro"]),
+                    )
+                    (v_n.pow(2).mean() + v_p.pow(2).mean() + lg.pow(2).mean() + vl.pow(2).mean() + v2.pow(2).mean() + ex.pow(2).mean()).backward()
+                    opt.step()
+
+                t0.eval()
+                n1.eval()
+                t2.eval()
+                opt_compat = L._opt_compat_dict(
+                    gnames, gshapes, 1e-3, 1e-4, True, True, [1.0, 1.0, 1.0], False, False,
+                    L._bn_stats_crc(n1, t2, t0),
+                )
+
+                with tempfile.TemporaryDirectory() as td:
+                    src = os.path.join(td, "src_s22")
+                    dst = os.path.join(td, "dst_s36")
+                    os.makedirs(src)
+                    torch.save(t0.state_dict(), os.path.join(src, "t0.pt"))
+                    torch.save(n1.state_dict(), os.path.join(src, "net.pt"))
+                    torch.save(t2.state_dict(), os.path.join(src, "t2.pt"))
+                    torch.save({"compat": opt_compat, "state_dict": opt.state_dict()}, os.path.join(src, "opt.pt"))
+                    L.export_onnx_arb(t0, tr, t2, src, dev="cpu", t1_node=cfg["t1_node"], t1_trunk=cfg["t1_trunk"], folded=True, compact=True, split_ehead=True)
+                    with open(os.path.join(src, "meta.json"), "w") as f:
+                        json.dump({
+                            "arb_roster": True, "d_unit": 15, "d_unit_pad": 16,
+                            "n_global_scalars": 22, "lv_slots": 67, "per_side_necro": True,
+                            "t1_arch": "pos:32x2", "arch": "24x2",
+                            "norm": cfg["norm"], "gpool": cfg["gpool"], "gpool_se": cfg["gpool_se"],
+                            "hex_planes": cfg["hex_planes"], "kid_move_gather": cfg["kid_move_gather"],
+                            "vhead_res": cfg["vhead_res"], "kid_adv": cfg["kid_adv"],
+                            "energy_arch": "conv3x3_pool", "t1_node": cfg["t1_node"], "t1_trunk": cfg["t1_trunk"],
+                        }, f)
+
+                    def _sha(path):
+                        with open(path, "rb") as fh:
+                            return hashlib.sha256(fh.read()).hexdigest()
+
+                    src_hashes = {
+                        fn: _sha(os.path.join(src, fn))
+                        for fn in ("t0.pt", "net.pt", "t2.pt", "opt.pt", "meta.json", "lattice.json")
+                    }
+
+                    res = UNS.upgrade_dir(src, dst, overwrite=False, verify=True, seed=3030 + ci)
+                    self.assertEqual(len(res["widened_params"]), 4)
+                    self.assertEqual(len(res["widened_opt"]), 4)
+                    self.assertTrue(res["verify"]["opt"]["warm_loaded"])
+
+                    # Verify src untouched
+                    for fn, h0 in src_hashes.items():
+                        self.assertEqual(h0, _sha(os.path.join(src, fn)))
+
+                    # Verify exact opt.pt surgery on all 4 tensors
+                    old_opt_p = torch.load(os.path.join(src, "opt.pt"), map_location="cpu", weights_only=False)
+                    new_opt_p = torch.load(os.path.join(dst, "opt.pt"), map_location="cpu", weights_only=False)
+                    for name, _osh, _nsh, pid, sp in res["widened_opt"]:
+                        st_old = old_opt_p["state_dict"]["state"][pid]
+                        st_new = new_opt_p["state_dict"]["state"][pid]
+                        self.assertEqual(float(st_new["step"]), float(st_old["step"]))
+                        if sp["kind"] == "insert_cols":
+                            ins, seed_i = sp["insert_idx"], sp["seed_idx"]
+                            self.assertEqual(float(st_new["exp_avg"][:, ins : ins + 14].abs().max()), 0.0)
+                            for j in range(14):
+                                torch.testing.assert_close(
+                                    st_new["exp_avg_sq"][:, ins + j],
+                                    st_old["exp_avg_sq"][:, seed_i],
+                                    atol=0.0, rtol=0.0,
+                                )
+                        else:
+                            self.assertEqual(float(st_new["exp_avg"][67:73].abs().max()), 0.0)
+                            self.assertEqual(float(st_new["exp_avg"][140:146].abs().max()), 0.0)
+                            for j in range(6):
+                                torch.testing.assert_close(st_new["exp_avg_sq"][67 + j], st_old["exp_avg_sq"][0], atol=0.0, rtol=0.0)
+                                torch.testing.assert_close(st_new["exp_avg_sq"][140 + j], st_old["exp_avg_sq"][67], atol=0.0, rtol=0.0)
+
+                    # Verify metadata in dst
+                    with open(os.path.join(dst, "meta.json")) as f:
+                        dm = json.load(f)
+                    with open(os.path.join(dst, "lattice.json")) as f:
+                        dl = json.load(f)
+                    self.assertEqual(dm["n_global_scalars"], 36)
+                    self.assertEqual(dm["lv_slots"], 73)
+                    self.assertTrue(dm["per_side_necro"])
+                    self.assertTrue(dm["adv_necro_sel"])
+                    self.assertEqual(dl["n_global_scalars"], 36)
+                    self.assertEqual(dl["lv_slots"], 73)
+                    self.assertTrue(dl["adv_necro_sel"])
+                    self.assertTrue(dl["arb_compact"])
+                    self.assertTrue(dl["split_ehead"])
+
+                    # Safety guards
+                    with self.assertRaises(FileExistsError):
+                        UNS.upgrade_dir(src, dst, overwrite=False, verify=False)
+                    with self.assertRaises(ValueError):
+                        UNS.upgrade_dir(src, src, overwrite=True, verify=False)
+                    with self.assertRaises(ValueError):
+                        UNS.upgrade_dir(dst, os.path.join(td, "dst2"), overwrite=False, verify=False)
+        finally:
+            SL.NORM, SL.GPOOL, SL.GPOOL_SE = orig_norm, orig_gp, orig_se
 
 
 if __name__ == "__main__":

@@ -50,6 +50,13 @@ is_necro_net() {  # returns 0 iff net dir $1 supports per-side Necromancers ("pe
   done
   return 1
 }
+is_necro_sel_net() {  # returns 0 iff net dir $1 supports Board-Reset Advanced Necro Selection ("adv_necro_sel": true or "lv_slots": 73)
+  local d=$1 f
+  for f in "$d/meta.json" "$d/lattice.json"; do
+    [ -f "$f" ] && grep -qE '"adv_necro_sel"[[:space:]]*:[[:space:]]*true|"lv_slots"[[:space:]]*:[[:space:]]*73([^0-9]|$)' "$f" && return 0
+  done
+  return 1
+}
 T=${GATE_TIMEOUT:-21600}
 ARB_ROSTER=${ARB_ROSTER:-0}
 EVAL_ROSTERS_EFF=""
@@ -80,6 +87,23 @@ if is_necro_net "$D/nets/gen$g" && is_necro_net "$D/nets/gen$c"; then
   fi
 elif is_necro_net "$D/nets/gen$g" || is_necro_net "$D/nets/gen$c"; then
   echo "  eval-necros: legacy s18 net in pair (gen $g vs champion gen $c); omitting --eval-necros (basic-only)"
+fi
+EVAL_ADV_NECRO_SEL="${EVAL_ADV_NECRO_SEL:-0}"
+EVAL_POINTS_TO_WIN="${EVAL_POINTS_TO_WIN:-1}"
+NECRO_SEL_ARGS=()
+if is_necro_sel_net "$D/nets/gen$g" && is_necro_sel_net "$D/nets/gen$c"; then
+  if [ "$EVAL_ADV_NECRO_SEL" = 1 ]; then
+    NECRO_SEL_ARGS=(--adv-necro-sel)
+    if [ "$EVAL_POINTS_TO_WIN" -gt 1 ] 2>/dev/null; then
+      NECRO_SEL_ARGS+=(--points-to-win "$EVAL_POINTS_TO_WIN")
+    fi
+  elif [ "$EVAL_POINTS_TO_WIN" -gt 1 ] 2>/dev/null; then
+    NECRO_SEL_ARGS=(--points-to-win "$EVAL_POINTS_TO_WIN")
+  fi
+elif [ "$EVAL_ADV_NECRO_SEL" = 1 ]; then
+  echo "  eval-necro-sel: legacy s18/s22 net in pair (gen $g vs champion gen $c); omitting --adv-necro-sel (1-point fallback)"
+elif [ "$EVAL_POINTS_TO_WIN" -gt 1 ] 2>/dev/null; then
+  NECRO_SEL_ARGS=(--points-to-win "$EVAL_POINTS_TO_WIN")
 fi
 mkdir -p "$D/explorer"
 RANDOM_MAPS="${RANDOM_MAPS:-0}"
@@ -118,7 +142,7 @@ LATTICE_SESSIONS=${GATE_SESSIONS:-2} CHUNK_PAIRS="$CHUNK_PAIRS_EFF" MATCH_LOCKS=
   timeout "$T" python3 "$S7/chunked_match.py" "$BIN" steps-match \
   --a "${VP}$D/nets/gen$g" --b "${VP}$D/nets/gen$c" \
   --pairs "$CP" --n1 "${EVAL_N1:-800}" --threads "${GATE_THREADS:-32}" \
-  --seed $((g * 1000 + 17)) "${OPEN_ARGS[@]}" "${ROSTER_ARGS[@]}" "${NECRO_ARGS[@]}" "${TURN_CAP_ARGS[@]}" \
+  --seed $((g * 1000 + 17)) "${OPEN_ARGS[@]}" "${ROSTER_ARGS[@]}" "${NECRO_ARGS[@]}" "${NECRO_SEL_ARGS[@]}" "${TURN_CAP_ARGS[@]}" \
   --game-log "$D/explorer/eval$g.jsonl" > "$D/explorer/eval$g.log" 2>&1
 rl=$(grep '^A score' "$D/explorer/eval$g.log")
 read -r n a d < <(printf '%s\n' "$rl" | sed -n 's/.* over \([0-9]*\) games (A wins \([0-9]*\), B wins [0-9]*, draws \([0-9]*\)).*/\1 \2 \3/p' \

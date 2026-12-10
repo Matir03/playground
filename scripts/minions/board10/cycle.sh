@@ -73,10 +73,20 @@ is_necro_net() {  # returns 0 iff net dir $1 supports per-side Necromancers ("pe
   done
   return 1
 }
+is_necro_sel_net() {  # returns 0 iff net dir $1 supports Board-Reset Advanced Necro Selection ("adv_necro_sel": true or "lv_slots": 73)
+  local d=$1 f
+  for f in "$d/meta.json" "$d/lattice.json"; do
+    [ -f "$f" ] && grep -qE '"adv_necro_sel"[[:space:]]*:[[:space:]]*true|"lv_slots"[[:space:]]*:[[:space:]]*73([^0-9]|$)' "$f" && return 0
+  done
+  return 1
+}
 export ARB_ROSTER=${ARB_ROSTER:-0}
 ROSTER_MIX=${ROSTER_MIX:-techline_var:0.45,random:0.40,classic:0.10,asym4:0.05}
 NECRO_MIX_DEFAULT="sym_any:1,asym_any:6"
 NECRO_MIX="${NECRO_MIX:-}"
+NECRO_PICK_START_PROB_DEFAULT="0.25"
+ADV_NECRO_SEL="${ADV_NECRO_SEL:-}"
+NECRO_PICK_START_PROB="${NECRO_PICK_START_PROB:-}"
 champ() { cat "$D/champion" 2>/dev/null || echo 110; }
 base() {
   if [ "${CHAIN:-1}" = 1 ] && [ -f "$D/chain" ]; then
@@ -192,8 +202,19 @@ refill() {  # refill <net> <cap>
       return 1
     fi
   fi
+  local necro_sel_open_args=()
+  if [[ " $OPEN_FLAGS " != *" --adv-necro-sel "* ]]; then
+    if is_necro_sel_net "$D/nets/gen$1"; then
+      if [ "$ADV_NECRO_SEL" != "0" ] && [ "$ADV_NECRO_SEL" != "none" ]; then
+        necro_sel_open_args=(--adv-necro-sel)
+      fi
+    elif [ "$ADV_NECRO_SEL" = "1" ]; then
+      echo "ERROR: ADV_NECRO_SEL=1 requires an s36/k73 net (adv_necro_sel=true or lv_slots=73), but gen$1 is s18/s22." >&2
+      return 1
+    fi
+  fi
   $BIN lattice-gen --out "$D/data/refill" --onnx "$D/nets/gen$1" --start-turn-mean "$START_MEAN" --seed "$RANDOM" \
-    --pool "$POOL" --refill-to "$2" $OPEN_FLAGS "${arb_open_args[@]}" "${necro_open_args[@]}" $(curr_flags) > "$D/data/refill.log" 2>&1 \
+    --pool "$POOL" --refill-to "$2" $OPEN_FLAGS "${arb_open_args[@]}" "${necro_open_args[@]}" "${necro_sel_open_args[@]}" $(curr_flags) > "$D/data/refill.log" 2>&1 \
     || { echo "  pool refill failed"; tail -3 "$D/data/refill.log"; }
   rm -rf "$D/data/refill"
   echo "  pool refilled to $(pool_size) (cap $2) in $(($(date +%s) - t))s with gen$1"
@@ -337,10 +358,29 @@ while [ ! -f "$D/STOP" ]; do
       exit 1
     fi
   fi
+  NECRO_SEL_GEN_ARGS=()
+  if [[ " $GEN_FLAGS " != *" --adv-necro-sel "* ]]; then
+    if is_necro_sel_net "$D/nets/gen$sp"; then
+      if [ "$ADV_NECRO_SEL" != "0" ] && [ "$ADV_NECRO_SEL" != "none" ]; then
+        NECRO_SEL_GEN_ARGS=(--adv-necro-sel)
+        if [[ " $GEN_FLAGS " != *" --necro-pick-start-prob "* ]]; then
+          npsp="${NECRO_PICK_START_PROB:-$NECRO_PICK_START_PROB_DEFAULT}"
+          if [ -n "$npsp" ] && [ "$npsp" != "0" ] && [ "$npsp" != "0.0" ] && [ "$npsp" != "none" ]; then
+            NECRO_SEL_GEN_ARGS+=(--necro-pick-start-prob "$npsp")
+          fi
+        fi
+      fi
+    elif [ "$ADV_NECRO_SEL" = "1" ] || { [ -n "$NECRO_PICK_START_PROB" ] && [ "$NECRO_PICK_START_PROB" != "0" ] && [ "$NECRO_PICK_START_PROB" != "0.0" ] && [ "$NECRO_PICK_START_PROB" != "none" ]; }; then
+      echo "ERROR: ADV_NECRO_SEL / NECRO_PICK_START_PROB requires an s36/k73 net (adv_necro_sel=true or lv_slots=73), but $D/nets/gen$sp is s18/s22." >&2
+      echo "Upgrade it first via:" >&2
+      echo "  CUDA_VISIBLE_DEVICES=\"\" $PY python/upgrade_necro_sel.py --src $D/nets/gen$sp --dst $D/nets/gen$((sp + 1)) --verify" >&2
+      exit 1
+    fi
+  fi
   for try in 1 2; do
     rm -rf "$D/data/gen$gen"
     $BIN lattice-gen --out "$D/data/gen$gen" --onnx "$D/nets/gen$sp" --secs "${GEN_SECS:-0}" --start-turn-mean "$START_MEAN" \
-      --seed $((1000 + gen)) "${POOL_ARGS[@]}" "${CARRYOVER_ARGS[@]}" --n1 "${N1:-800}" --n2 "${N2:-20}" $T2_RECORDS --lview --value-prior-tau "$VPRIOR" $GEN_FLAGS "${ARB_GEN_ARGS[@]}" "${NECRO_GEN_ARGS[@]}" $(curr_flags) $SEARCH_FLAGS > "$D/data/gen$gen.log" 2>&1
+      --seed $((1000 + gen)) "${POOL_ARGS[@]}" "${CARRYOVER_ARGS[@]}" --n1 "${N1:-800}" --n2 "${N2:-20}" $T2_RECORDS --lview --value-prior-tau "$VPRIOR" $GEN_FLAGS "${ARB_GEN_ARGS[@]}" "${NECRO_GEN_ARGS[@]}" "${NECRO_SEL_GEN_ARGS[@]}" $(curr_flags) $SEARCH_FLAGS > "$D/data/gen$gen.log" 2>&1
     st=$?
     ls "$D/data/gen$gen/t2/chunk_"*.bin > /dev/null 2>&1 && [ "$st" = 0 ] && break
     echo "generation failed (status $st, try $try)"; tail -5 "$D/data/gen$gen.log"
