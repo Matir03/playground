@@ -67,18 +67,21 @@ use crate::steps::cand_log::{
 };
 use crate::map::{cell_name, dist, rot, NECRO_START, NO_CELL, NUM_CELLS};
 use crate::sat::{verify as sat_verify, Fix, SatResult, TurnSat};
+use crate::spells::{
+    is_canonical_noop_cast, multiset_total, DurCast, PhiEval, SpellId, SpellTurnSpec,
+    UnitDur, MAX_DUR_CASTS, MAX_VOLUNTARY_DISCARDS, NUM_SPELLS,
+};
 use crate::tally::{
     add as tally_add, COMBAT as TALLY_COMBAT, INC as TALLY_INC, LAZY as TALLY_LAZY,
     NC as TALLY_NC, NODECTX as TALLY_NODECTX,
 };
 use crate::turn::{
-    declared_cycles, kill_damage_against, move_dest_opt, offset_index, realize, realize_attack,
-    realize_attack_quiet, TurnSpec, MOVE_DEST, MOVE_EXILE, MOVE_OFF, NO_MOVE, NO_NECRO_PICK,
-    N_MOVE_CHOICES, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+    declared_cycles, kill_damage_against_cells, move_dest_opt, offset_index, realize,
+    realize_attack, realize_attack_quiet, TurnSpec, MOVE_DEST, MOVE_EXILE, MOVE_OFF, NO_MOVE,
+    NO_NECRO_PICK, N_MOVE_CHOICES, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{
-    Attack, Unit, ADV_NECRO_NAMES, BUYABLE, LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, NUM_UNITS,
-    N_ADV_NECROS,
+    Attack, Unit, ADV_NECRO_FULL_NAMES, BUYABLE, LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, NUM_UNITS,
 };
 use playground_core::Game;
 
@@ -95,6 +98,216 @@ pub enum Stage {
     Terminal,
     /// 1-level micro-turn selecting an unused advanced Necromancer on a freshly reset board.
     PickNecro,
+    /// Spell Era EOT unit-targeted (`4a`) and global (`4b` `drain`) duration multiset selection.
+    EndDurations,
+    /// Spell Era EOT card settlement: S1 (`mana_well`), S2 (debt discards / random settle), S3 (1-of-2 offer pick).
+    CardSettlement,
+}
+
+impl Stage {
+    /// True for Spell Era stages (`EndDurations` or `CardSettlement`), which operate as
+    /// single-variable joint decisions (`var = 0`, keyed by `(choice, cell)`).
+    #[inline]
+    pub const fn is_spell_stage(self) -> bool {
+        matches!(self, Stage::EndDurations | Stage::CardSettlement)
+    }
+}
+
+/// Sub-phase of `StepState` within Spell Era stages (`0` before `CardSettlement`).
+pub const SPELL_PHASE_NONE: u8 = 0;
+pub const SPELL_PHASE_S1_WELL: u8 = 1;
+pub const SPELL_PHASE_S2_DEBT: u8 = 2;
+pub const SPELL_PHASE_S3_OFFER: u8 = 3;
+pub const SPELL_PHASE_DONE: u8 = 4;
+
+/// Choice codes for `Stage::EndDurations` (`slot = 75 + choice`):
+/// - `0`: `END_DUR_DONE` (`slot 75`, `cell = 0`)
+/// - `1..=10`: Cat 4a duration `SpellId(27 + choice - 1)` (`slot 76..86`, `cell = target`)
+/// - `11`: `Drain` (`SpellId::Drain = 37`, `slot 86`, `cell = 0`)
+pub const END_DUR_DONE_CHOICE: u8 = 0;
+pub const END_DUR_DRAIN_CHOICE: u8 = 11;
+
+/// Choice codes for `Stage::CardSettlement` (`slot = 93 + choice`):
+/// - `0`: `SETTLE_USE_MANA_WELL` (`slot 93`, `cell = 0`)
+/// - `1`: `SETTLE_SKIP_MANA_WELL` (S1) or `SETTLE_RANDOM_DEBT` (S2) (`slot 94`, `cell = 0`)
+/// - `2`: `SETTLE_DISCARD_SPELL` (`slot 95`, `cell = spell_id`)
+/// - `3`: `SETTLE_PICK_OFFER` (`slot 96`, `cell = spell_id`)
+pub const SETTLE_USE_WELL_CHOICE: u8 = 0;
+pub const SETTLE_SKIP_OR_RANDOM_CHOICE: u8 = 1;
+pub const SETTLE_DISCARD_CHOICE: u8 = 2;
+pub const SETTLE_PICK_OFFER_CHOICE: u8 = 3;
+
+/// Evaluated Spell Era context for `Stage::EndDurations` / `Stage::CardSettlement` and `lview.rs`.
+#[derive(Clone, Debug)]
+pub(crate) struct SpellEvalCtx {
+    pub base_m0: i32,
+    pub h0: i32,
+    pub base_inf_mana: bool,
+    pub count_s: i32,
+    pub cantrips_k: i32,
+    pub total_cost_c: i32,
+    pub rem_hand: [u8; NUM_SPELLS],
+    pub phi: PhiEval,
+    pub cur_mana: i32,
+}
+
+impl SpellEvalCtx {
+    pub(crate) fn from_post(
+        post: &MinionsState,
+        spec: &SpellTurnSpec,
+        include_settlement: bool,
+    ) -> Option<Self> {
+        let sp = post.spells.as_deref()?;
+        let base_m0 = i32::from(sp.mana);
+        let mut rem_hand = sp.cold.hands[0];
+        let h0 = i32::from(multiset_total(&rem_hand));
+        let base_inf_mana = sp.inf_mana || post.side_has_inf_mana(0);
+        let mut count_s = 0i32;
+        let mut cantrips_k = 0i32;
+        let mut total_cost_c = 0i32;
+        for dc in spec.durs_slice() {
+            let Some(spell) = dc.spell_id() else {
+                continue;
+            };
+            rem_hand[spell.index()] = rem_hand[spell.index()].saturating_sub(1);
+            count_s += 1;
+            if spell.is_cantrip() {
+                cantrips_k += 1;
+            }
+            if !base_inf_mana {
+                let ward = if spell.is_enemy_target()
+                    && (dc.target as usize) < NUM_CELLS
+                    && post.piece_at(dc.target).is_some()
+                {
+                    post.effective_stats_at(dc.target).ward
+                } else {
+                    0
+                };
+                total_cost_c += i32::from(spell.mana_cost()) + i32::from(ward);
+            }
+        }
+        let phi = PhiEval::compute(
+            base_m0,
+            h0,
+            base_inf_mana,
+            rem_hand[SpellId::ManaWell.index()],
+            count_s,
+            cantrips_k,
+            total_cost_c,
+        );
+        if include_settlement {
+            if spec.use_mana_well != 0 {
+                let mw = SpellId::ManaWell.index();
+                rem_hand[mw] = rem_hand[mw].saturating_sub(1);
+            }
+            for &d_id in spec.discards_slice() {
+                if (d_id as usize) < NUM_SPELLS {
+                    rem_hand[d_id as usize] = rem_hand[d_id as usize].saturating_sub(1);
+                }
+            }
+        }
+        let eff_inf_mana = base_inf_mana || (include_settlement && spec.use_mana_well != 0);
+        let cur_mana = (if eff_inf_mana {
+            phi.mana_with_well
+        } else {
+            phi.mana_no_well
+        }) + if include_settlement {
+            spec.discards_slice().len() as i32
+        } else {
+            0
+        };
+        Some(Self {
+            base_m0,
+            h0,
+            base_inf_mana,
+            count_s,
+            cantrips_k,
+            total_cost_c,
+            rem_hand,
+            phi,
+            cur_mana,
+        })
+    }
+}
+
+/// Apply `SpellTurnSpec` to canonical `s` (`side == 0`) in exact canonical optimal order (`W5`):
+/// `ManaWell` -> `durs_in_realization_order` -> voluntary `discards` -> `PickSpell`.
+/// Optionally appends each executed atomic move to `actions`.
+pub(crate) fn apply_spell_turn_spec(
+    s: &mut MinionsState,
+    sp: &SpellTurnSpec,
+    mut actions: Option<&mut Vec<MinionsMove>>,
+) {
+    if sp.use_mana_well != 0 {
+        let mv = MinionsMove::CastSpell {
+            spell: SpellId::ManaWell,
+            target: NO_CELL,
+        };
+        if Minions::is_legal(s, &mv) {
+            *s = Minions::apply(s, &mv);
+            if let Some(ref mut a) = actions {
+                a.push(mv);
+            }
+        }
+    }
+    for dc in sp.durs_in_realization_order() {
+        let Some(spell) = dc.spell_id() else {
+            continue;
+        };
+        let mv = MinionsMove::CastSpell {
+            spell,
+            target: dc.target,
+        };
+        if Minions::is_legal(s, &mv) {
+            *s = Minions::apply(s, &mv);
+            if let Some(ref mut a) = actions {
+                a.push(mv);
+            }
+        }
+    }
+    for &d_id in sp.discards_slice() {
+        let Some(spell) = SpellId::from_u8(d_id) else {
+            continue;
+        };
+        let mv = MinionsMove::DiscardSpell { spell };
+        if Minions::is_legal(s, &mv) {
+            *s = Minions::apply(s, &mv);
+            if let Some(ref mut a) = actions {
+                a.push(mv);
+            }
+        }
+    }
+    if let Some((a, b)) = s.spells.as_deref().and_then(|st| st.cold.offered) {
+        if a != b || sp.pick_offer != 0 {
+            let idx = if sp.pick_offer == 2 { 1u8 } else { 0u8 };
+            let mv = MinionsMove::PickSpell { idx };
+            if Minions::is_legal(s, &mv) {
+                *s = Minions::apply(s, &mv);
+                if let Some(ref mut acts) = actions {
+                    acts.push(mv);
+                }
+            }
+        }
+    }
+}
+
+/// Move `unit_durs` and `dmg_hi` in lockstep for batch relocation `movers` (copying from `src`).
+#[inline]
+fn move_spell_cells_batch(s: &mut MinionsState, src: &MinionsState, movers: &[(u8, u8)]) {
+    if !s.spells_enabled {
+        return;
+    }
+    if let (Some(dst_sp), Some(src_sp)) = (s.spells.as_deref_mut(), src.spells.as_deref()) {
+        for &(f, _) in movers {
+            dst_sp.unit_durs[f as usize] = UnitDur::EMPTY;
+            dst_sp.dmg_hi[f as usize] = 0;
+        }
+        for &(f, d) in movers {
+            dst_sp.unit_durs[d as usize] = src_sp.unit_durs[f as usize];
+            dst_sp.dmg_hi[d as usize] = src_sp.dmg_hi[f as usize];
+        }
+        dst_sp.refresh_has_any_dur();
+    }
 }
 
 /// Canonical cell of side 0's Necromancer (for anchoring `Stage::PickNecro` variable 0).
@@ -350,6 +563,8 @@ pub struct StepState {
     pub friends: CellList,
     pub spawn_cells: CellList,
     pub stage: Stage,
+    /// Sub-phase within `Stage::CardSettlement` (`SPELL_PHASE_NONE` elsewhere).
+    pub spell_phase: u8,
     pub idx: usize,
     /// Destinations claimed by decided friendly moves.
     pub claimed: Bb,
@@ -467,6 +682,7 @@ impl Drop for PooledState {
             friends: _,
             spawn_cells: _,
             stage: _,
+            spell_phase: _,
             idx: _,
             claimed: _,
             post: _,
@@ -504,6 +720,7 @@ struct FcPostEntry {
     combat_mask: Bb,
     fc_targets: [u8; NUM_CELLS],
     fc_moves: [u8; NUM_CELLS],
+    spell_sig: Option<Box<([UnitDur; NUM_CELLS], [u16; NUM_CELLS])>>,
     fc_post: MinionsState,
 }
 
@@ -651,13 +868,13 @@ impl View {
 /// turn, optimistically: from any hex within its speed ignoring blockers
 /// (from `c` only if lumbering or unable to move).
 fn could_attack(base: &MinionsState, c: u8, enemies: Bb) -> bool {
-    let Some((sd, u)) = base.piece_at(c) else {
+    let Some((_, u)) = base.piece_at(c) else {
         return false;
     };
     if !base.can_attack_piece(c, u) {
         return false;
     }
-    let st = base.stats_for(sd, u);
+    let st = base.effective_stats_at(c);
     if st.range == 0 {
         return false;
     }
@@ -760,6 +977,7 @@ impl StepState {
             } else {
                 Stage::Fates
             },
+            spell_phase: SPELL_PHASE_NONE,
             idx: 0,
             claimed: 0,
             post: None,
@@ -903,9 +1121,29 @@ impl StepState {
                     }
                 }
                 Stage::Spawns if self.idx >= self.spawn_cells.len() => {
-                    let post = self.post.take().expect("spawn phase state");
-                    let next = Minions::apply(&*post, &MinionsMove::EndPhase);
-                    self.next_turn(next, lazy_next);
+                    if self.base.spells_enabled {
+                        self.stage = Stage::EndDurations;
+                        self.spell_phase = SPELL_PHASE_NONE;
+                        self.idx = 0;
+                    } else {
+                        let post = self.post.take().expect("spawn phase state");
+                        let next = Minions::apply(&*post, &MinionsMove::EndPhase);
+                        self.next_turn(next, lazy_next);
+                    }
+                }
+                Stage::EndDurations => {
+                    if !self.has_non_done_end_duration_option() {
+                        self.stage = Stage::CardSettlement;
+                        self.spell_phase = SPELL_PHASE_S1_WELL;
+                        self.idx = 0;
+                    } else {
+                        return;
+                    }
+                }
+                Stage::CardSettlement => {
+                    if !self.advance_card_settlement_step(lazy_next) {
+                        return;
+                    }
                 }
                 _ => return,
             }
@@ -954,6 +1192,18 @@ impl StepState {
                 fc_spec.targets.hash(&mut h);
                 fc_spec.moves.hash(&mut h);
                 let slot = (h.finish() as usize) & (FC_POST_SLOTS - 1);
+                let spell_sig_matches = |e: &FcPostEntry| -> bool {
+                    if !self.base.spells_enabled {
+                        return e.spell_sig.is_none();
+                    }
+                    match (e.spell_sig.as_deref(), self.base.spells.as_deref()) {
+                        (Some((durs, dmg)), Some(sp)) => {
+                            *durs == sp.unit_durs && *dmg == sp.dmg_hi
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    }
+                };
                 post_opt = FC_POST_CACHE.with(|cache| {
                     let c = cache.borrow();
                     c.get(slot)
@@ -965,6 +1215,7 @@ impl StepState {
                                 && e.combat_mask == combat_mask
                                 && e.fc_targets == fc_spec.targets
                                 && e.fc_moves == fc_spec.moves
+                                && spell_sig_matches(e)
                         })
                         .and_then(|e| {
                             apply_noncombat_moves_on_fc_post(
@@ -993,6 +1244,14 @@ impl StepState {
                                 ccd,
                                 staying_enemies,
                             );
+                            let spell_sig = if self.base.spells_enabled {
+                                self.base
+                                    .spells
+                                    .as_deref()
+                                    .map(|sp| Box::new((sp.unit_durs, sp.dmg_hi)))
+                            } else {
+                                None
+                            };
                             FC_POST_CACHE.with(|cache| {
                                 let mut c = cache.borrow_mut();
                                 if c.len() < FC_POST_SLOTS {
@@ -1005,6 +1264,7 @@ impl StepState {
                                     combat_mask,
                                     fc_targets: fc_spec.targets,
                                     fc_moves: fc_spec.moves,
+                                    spell_sig,
                                     fc_post,
                                 });
                             });
@@ -1020,17 +1280,31 @@ impl StepState {
                 None => return false,
             },
         };
-        if post.winner != 0 || post.phase != PHASE_SPAWN {
-            // Game over, or turn 0 (no spawn phase): `post` is already the next turn.
+        let board_reset = (!self.base.post_reset_same_turn && post.post_reset_same_turn)
+            || post.scores != self.base.scores;
+        if post.winner != 0 || board_reset || post.side != 0 {
+            // Game over, board reset, or spell-less turn 0: `post` is already the next turn.
             self.next_turn(post, lazy_next);
             return true;
         }
-        let mut sc: CellList = cells(post.spawn_bb(0)).collect();
-        sc.shuffle(&mut self.rng(2));
-        self.spawn_cells = sc;
-        self.post = Some(Arc::new(post));
-        self.stage = Stage::Spawns;
-        self.idx = 0;
+        if post.phase == PHASE_SPAWN {
+            let mut sc: CellList = cells(post.spawn_bb(0)).collect();
+            sc.shuffle(&mut self.rng(2));
+            self.spawn_cells = sc;
+            self.post = Some(Arc::new(post));
+            self.stage = Stage::Spawns;
+            self.spell_phase = SPELL_PHASE_NONE;
+            self.idx = 0;
+        } else if post.spells_enabled {
+            // Spawn-locked Spell Era turn: skip Spawns and enter EndDurations -> CardSettlement.
+            self.spawn_cells = CellList::new();
+            self.post = Some(Arc::new(post));
+            self.stage = Stage::EndDurations;
+            self.spell_phase = SPELL_PHASE_NONE;
+            self.idx = 0;
+        } else {
+            self.next_turn(post, lazy_next);
+        }
         true
     }
 
@@ -1177,9 +1451,10 @@ impl StepState {
             }
             Stage::Terminal => String::new(),
             Stage::PickNecro => {
-                let name = ADV_NECRO_NAMES.get(v as usize).copied().unwrap_or("?");
+                let name = ADV_NECRO_FULL_NAMES.get(v as usize).copied().unwrap_or("?");
                 format!("pick {name}")
             }
+            Stage::EndDurations | Stage::CardSettlement => self.spell_step_label(v, 0),
         }
     }
 
@@ -1324,7 +1599,7 @@ impl StepState {
             Stage::PickNecro => {
                 let avail = self.base.avail_adv_necros_mask(0);
                 let mut o = OptList::new();
-                for k in 0..N_ADV_NECROS as u8 {
+                for k in 0..self.base.adv_necro_count() as u8 {
                     if (avail & (1u8 << k)) != 0 {
                         o.push(k);
                     }
@@ -1340,6 +1615,7 @@ impl StepState {
                     }
                 }
             }
+            Stage::EndDurations | Stage::CardSettlement => (OptList::new(), Vec::new()),
             Stage::Fates => {
                 let e = cur_cell.unwrap_or_else(|| self.enemies[self.idx]);
                 self.fate_options_at(e, allow_exile, wit, oracle, same, node_ctx)
@@ -1386,7 +1662,7 @@ impl StepState {
             Stage::Fates => &self.enemies[self.idx..],
             Stage::Moves | Stage::PickNecro => &self.friends[self.idx..],
             Stage::Spawns => &self.spawn_cells[self.idx..],
-            Stage::Terminal => &[],
+            Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => &[],
         }
     }
 
@@ -1400,7 +1676,7 @@ impl StepState {
             Stage::Fates => &mut s.enemies,
             Stage::Moves | Stage::PickNecro => &mut s.friends,
             Stage::Spawns => &mut s.spawn_cells,
-            Stage::Terminal => return s,
+            Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => return s,
         };
         if let Some(j) = list[i..].iter().position(|&x| x == h) {
             list.swap(i, i + j);
@@ -1464,7 +1740,7 @@ impl StepState {
             } else {
                 self.spawn_cells[self.idx]
             }),
-            Stage::Terminal => None,
+            Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => None,
         };
         self.compute_options_sparse_at(cur, allow_exile, oracle, same, false, node_ctx)
     }
@@ -1641,7 +1917,14 @@ impl StepState {
         known_same: Option<bool>,
     ) -> Option<Arc<MinionsState>> {
         if !inc_on()
-            || matches!(self.stage, Stage::Spawns | Stage::Terminal | Stage::PickNecro)
+            || matches!(
+                self.stage,
+                Stage::Spawns
+                    | Stage::Terminal
+                    | Stage::PickNecro
+                    | Stage::EndDurations
+                    | Stage::CardSettlement
+            )
             || (self.stage == Stage::Moves && self.idx + 1 >= self.friends.len())
             || is_pending(w)
             || is_pending(&self.witness)
@@ -1710,11 +1993,15 @@ impl StepState {
             t.targets.hash(&mut h);
             t.spawns.hash(&mut h);
             t.necro_pick.hash(&mut h);
+            if self.base.spells_enabled {
+                t.spells.hash(&mut h);
+            }
         }
         self.enemies.hash(&mut h);
         self.friends.hash(&mut h);
         self.spawn_cells.hash(&mut h);
         (self.stage as u8).hash(&mut h);
+        self.spell_phase.hash(&mut h);
         self.idx.hash(&mut h);
         self.claimed.hash(&mut h);
         self.post.as_ref().map(|p| p.spawn_phase_key()).hash(&mut h);
@@ -1758,6 +2045,7 @@ impl StepState {
             friends: self.friends.clone(),
             spawn_cells: self.spawn_cells.clone(),
             stage: self.stage,
+            spell_phase: self.spell_phase,
             idx: self.idx,
             claimed: self.claimed,
             post: self.post.clone(),
@@ -1925,6 +2213,7 @@ impl StepState {
         self.friends.clone_from(&src.friends);
         self.spawn_cells.clone_from(&src.spawn_cells);
         self.stage = src.stage;
+        self.spell_phase = src.spell_phase;
         self.idx = src.idx;
         self.claimed = src.claimed;
         match (&mut self.post, &src.post) {
@@ -1998,6 +2287,7 @@ impl StepState {
             friends: _,
             spawn_cells: _,
             stage: _,
+            spell_phase: _,
             idx: _,
             claimed: _,
             post: _,
@@ -2020,6 +2310,7 @@ impl StepState {
             self.spawn_cells
                 .copy_to_uninit(addr_of_mut!((*p).spawn_cells));
             addr_of_mut!((*p).stage).write(self.stage);
+            addr_of_mut!((*p).spell_phase).write(self.spell_phase);
             addr_of_mut!((*p).idx).write(self.idx);
             addr_of_mut!((*p).claimed).write(self.claimed);
             addr_of_mut!((*p).post).write(self.post.clone());
@@ -2068,6 +2359,7 @@ impl StepState {
             friends: self.friends.clone(),
             spawn_cells: self.spawn_cells.clone(),
             stage: self.stage,
+            spell_phase: self.spell_phase,
             idx: self.idx,
             claimed: self.claimed,
             post: self.post.clone(),
@@ -2090,7 +2382,7 @@ impl StepState {
                 Stage::Fates => Some(&mut self.enemies),
                 Stage::Moves | Stage::PickNecro => Some(&mut self.friends),
                 Stage::Spawns => Some(&mut self.spawn_cells),
-                Stage::Terminal => None,
+                Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => None,
             };
             if let Some(list) = list {
                 if let Some(j) = list[i..].iter().position(|&x| x == h) {
@@ -2155,16 +2447,423 @@ impl StepState {
                     }
                     next.cells[at as usize] = encode_cell(next.side, unit);
                     next.pstate[at as usize] = EXHAUSTED;
+                    next.clear_cell_spell_state(at);
                     next.ply += 1;
                     self.spec.spawns[at as usize] = v;
                 }
                 self.idx += 1;
             }
-            Stage::Terminal => {}
+            Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => {}
             Stage::PickNecro => {
                 self.spec.necro_pick = v;
                 self.idx += 1;
             }
+        }
+    }
+
+    // ── Spell Era Wave 1 (`Stage::EndDurations` & `Stage::CardSettlement`) ───
+
+    /// Evaluate exact remaining hand, `PhiEval`, effective mana, and `inf_mana`
+    /// for the current pre-spell `self.post` and `self.spec.spells`.
+    #[cfg(test)]
+    pub(crate) fn spell_eval_ctx(&self) -> Option<SpellEvalCtx> {
+        let post = self.post.as_deref()?;
+        SpellEvalCtx::from_post(
+            post,
+            &self.spec.spells,
+            self.stage == Stage::CardSettlement,
+        )
+    }
+
+    /// True if `Stage::EndDurations` has at least one legal duration action besides `END_DUR_DONE`.
+    fn has_non_done_end_duration_option(&self) -> bool {
+        self.spell_options().len() > 1
+    }
+
+    /// Legal `(choice, cell)` options for `Stage::EndDurations` or `Stage::CardSettlement`,
+    /// sorted by `(choice, cell)` (`W1`: single joint 1-variable decision with `var = 0`).
+    pub fn spell_options(&self) -> Vec<(u8, u8)> {
+        let Some(post) = self.post.as_deref() else {
+            return Vec::new();
+        };
+        let Some(sp) = post.spells.as_deref() else {
+            return Vec::new();
+        };
+        let Some(ctx) = SpellEvalCtx::from_post(
+            post,
+            &self.spec.spells,
+            self.stage == Stage::CardSettlement,
+        ) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        match self.stage {
+            Stage::EndDurations => {
+                // `END_DUR_DONE` is ALWAYS legal (even when `Phi_0 < 0` per W5 / Opus B5).
+                out.push((END_DUR_DONE_CHOICE, 0));
+                if (self.spec.spells.n_durs as usize) >= MAX_DUR_CASTS {
+                    return out;
+                }
+                let durs = self.spec.spells.durs_slice();
+                // Cat 4a unit-targeted Wave-1 durations (SpellId 27..=36 -> choice 1..=10, slot 76..86).
+                for idx in 0..10u8 {
+                    let spell = SpellId::from_u8(27 + idx).expect("cat4a wave1 spell");
+                    if ctx.rem_hand[spell.index()] == 0 {
+                        continue;
+                    }
+                    let choice = 1 + idx;
+                    let target_side = if spell.is_friendly_target() { 0u8 } else { 1u8 };
+                    let mut noop_cantrip_offered = false;
+                    for c in cells(post.side_bb(target_side)) {
+                        let Some((sd, u)) = post.piece_at(c) else {
+                            continue;
+                        };
+                        let base_st = post.stats_for(sd, u);
+                        // Minion-only targeting (`game.py:7857`): exclude Necromancers.
+                        if base_st.necromancer {
+                            continue;
+                        }
+                        // `wing_clip` rejects water hexes (`game.py:8596-8600`).
+                        if spell == SpellId::WingClip && has(post.water, c) {
+                            continue;
+                        }
+                        let ward = if target_side == 1 {
+                            post.effective_stats_at(c).ward
+                        } else {
+                            0
+                        };
+                        let add_cost = if ctx.base_inf_mana {
+                            0
+                        } else {
+                            i32::from(spell.mana_cost()) + i32::from(ward)
+                        };
+                        let next_phi = PhiEval::compute(
+                            ctx.base_m0,
+                            ctx.h0,
+                            ctx.base_inf_mana,
+                            ctx.rem_hand[SpellId::ManaWell.index()],
+                            ctx.count_s + 1,
+                            ctx.cantrips_k + i32::from(spell.is_cantrip()),
+                            ctx.total_cost_c + add_cost,
+                        );
+                        if !next_phi.is_legal(ctx.count_s + 1) {
+                            continue;
+                        }
+                        // Closed-form canonical no-op check (`W5`).
+                        let is_noop = is_canonical_noop_cast(
+                            &base_st,
+                            sp.unit_durs[c as usize],
+                            durs,
+                            spell,
+                            c,
+                        );
+                        if is_noop {
+                            if !spell.is_cantrip() {
+                                continue;
+                            }
+                            let useful_noop = (ctx.base_inf_mana && ctx.phi.mana_with_well < 0)
+                                || (!ctx.base_inf_mana && ward == 0)
+                                || (ctx.phi.can_use_well && ctx.phi.mana_with_well < 0);
+                            if !useful_noop || noop_cantrip_offered {
+                                continue;
+                            }
+                            noop_cantrip_offered = true;
+                        }
+                        out.push((choice, c));
+                    }
+                }
+                // Cat 4b global `drain` (SpellId 37 -> choice 11, slot 86, cell 0).
+                if ctx.rem_hand[SpellId::Drain.index()] > 0 {
+                    let next_phi = PhiEval::compute(
+                        ctx.base_m0,
+                        ctx.h0,
+                        ctx.base_inf_mana,
+                        ctx.rem_hand[SpellId::ManaWell.index()],
+                        ctx.count_s + 1,
+                        ctx.cantrips_k + 1,
+                        ctx.total_cost_c,
+                    );
+                    if next_phi.is_legal(ctx.count_s + 1) {
+                        out.push((END_DUR_DRAIN_CHOICE, 0));
+                    }
+                }
+            }
+            Stage::CardSettlement => match self.spell_phase {
+                SPELL_PHASE_S1_WELL => {
+                    if ctx.phi.mana_well_optional() {
+                        out.push((SETTLE_USE_WELL_CHOICE, 0));
+                        out.push((SETTLE_SKIP_OR_RANDOM_CHOICE, 0));
+                    }
+                }
+                SPELL_PHASE_S2_DEBT => {
+                    if ctx.cur_mana < 0
+                        && self.spec.spells.settle_random == 0
+                        && (self.spec.spells.n_discards as usize) < MAX_VOLUNTARY_DISCARDS
+                    {
+                        let rem_total = i32::from(multiset_total(&ctx.rem_hand));
+                        if rem_total > 0 && (-ctx.cur_mana) < rem_total {
+                            let mut non_cantrips = Vec::new();
+                            for sid in 0..NUM_SPELLS as u8 {
+                                if ctx.rem_hand[sid as usize] > 0 {
+                                    let sp_id = SpellId::from_u8(sid).expect("valid spell id");
+                                    if !sp_id.is_cantrip() {
+                                        non_cantrips.push(sid);
+                                    }
+                                }
+                            }
+                            if !non_cantrips.is_empty() {
+                                out.push((SETTLE_SKIP_OR_RANDOM_CHOICE, 0));
+                                for sid in non_cantrips {
+                                    out.push((SETTLE_DISCARD_CHOICE, sid));
+                                }
+                            }
+                        }
+                    }
+                }
+                SPELL_PHASE_S3_OFFER => {
+                    if let Some((a, b)) = sp.cold.offered {
+                        if a != b {
+                            let lo = (a as u8).min(b as u8);
+                            let hi = (a as u8).max(b as u8);
+                            out.push((SETTLE_PICK_OFFER_CHOICE, lo));
+                            out.push((SETTLE_PICK_OFFER_CHOICE, hi));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Auto-advance forced micro-steps in `Stage::CardSettlement` (`S1 -> S2 -> S3 -> Sink`).
+    /// Returns `true` if `self` advanced (caller should keep looping `settle_inner`),
+    /// or `false` if stopped at a genuine multi-way `CardSettlement` choice.
+    fn advance_card_settlement_step(&mut self, lazy_next: bool) -> bool {
+        let Some(post) = self.post.as_deref() else {
+            self.invalid = true;
+            return false;
+        };
+        let Some(sp) = post.spells.as_deref() else {
+            let post = self.post.take().expect("post state");
+            let next = Minions::apply(&*post, &MinionsMove::EndPhase);
+            self.next_turn(next, lazy_next);
+            return true;
+        };
+        let Some(ctx) = SpellEvalCtx::from_post(post, &self.spec.spells, true) else {
+            self.invalid = true;
+            return false;
+        };
+        match self.spell_phase {
+            SPELL_PHASE_NONE | SPELL_PHASE_S1_WELL => {
+                self.spell_phase = SPELL_PHASE_S1_WELL;
+                if ctx.phi.mana_well_forced(ctx.count_s) {
+                    self.spec.spells.use_mana_well = 1;
+                    self.spell_phase = SPELL_PHASE_S2_DEBT;
+                    return true;
+                }
+                if ctx.phi.mana_well_optional() {
+                    return false;
+                }
+                self.spec.spells.use_mana_well = 0;
+                self.spell_phase = SPELL_PHASE_S2_DEBT;
+                true
+            }
+            SPELL_PHASE_S2_DEBT => {
+                if ctx.cur_mana >= 0
+                    || self.spec.spells.settle_random != 0
+                    || (self.spec.spells.n_discards as usize) >= MAX_VOLUNTARY_DISCARDS
+                {
+                    self.spell_phase = SPELL_PHASE_S3_OFFER;
+                    return true;
+                }
+                let rem_total = i32::from(multiset_total(&ctx.rem_hand));
+                if rem_total == 0 || (-ctx.cur_mana) >= rem_total {
+                    self.spec.spells.settle_random = 1;
+                    self.spell_phase = SPELL_PHASE_S3_OFFER;
+                    return true;
+                }
+                let mut distinct_non_cantrips = 0usize;
+                let mut only_nc = 0u8;
+                let mut has_cantrip = false;
+                for sid in 0..NUM_SPELLS as u8 {
+                    if ctx.rem_hand[sid as usize] > 0 {
+                        let sp_id = SpellId::from_u8(sid).expect("valid spell id");
+                        if sp_id.is_cantrip() {
+                            has_cantrip = true;
+                        } else {
+                            distinct_non_cantrips += 1;
+                            only_nc = sid;
+                        }
+                    }
+                }
+                if distinct_non_cantrips == 0 {
+                    // Only cantrips left: cannot voluntarily discard; settle randomly at EOT.
+                    self.spec.spells.settle_random = 1;
+                    self.spell_phase = SPELL_PHASE_S3_OFFER;
+                    return true;
+                }
+                if distinct_non_cantrips == 1 && !has_cantrip {
+                    // Only 1 distinct card type left in hand: every discard path is identical.
+                    let _ = self
+                        .spec
+                        .spells
+                        .push_discard(SpellId::from_u8(only_nc).expect("valid spell id"));
+                    return true;
+                }
+                // Genuine choice between voluntary non-cantrip discards and random EOT settlement.
+                false
+            }
+            SPELL_PHASE_S3_OFFER => {
+                match sp.cold.offered {
+                    Some((a, b)) if a != b => false,
+                    Some(_) => {
+                        // Identical offer `(a, a)`: auto-collapse picking index 0 (`pick_offer = 1`).
+                        self.spec.spells.pick_offer = 1;
+                        self.spell_phase = SPELL_PHASE_DONE;
+                        true
+                    }
+                    None => {
+                        self.spec.spells.pick_offer = 0;
+                        self.spell_phase = SPELL_PHASE_DONE;
+                        true
+                    }
+                }
+            }
+            _ => {
+                // `SPELL_PHASE_DONE`: realize `spec.spells` in canonical order, end phase, advance turn.
+                self.spec.spells.canonicalize();
+                let post = self.post.take().expect("spell phase state");
+                let mut s = (*post).clone();
+                if s.spells_enabled && s.winner == 0 {
+                    apply_spell_turn_spec(&mut s, &self.spec.spells, None);
+                }
+                let next = Minions::apply(&s, &MinionsMove::EndPhase);
+                self.next_turn(next, lazy_next);
+                true
+            }
+        }
+    }
+
+    /// Apply one `(choice, cell)` decision within `Stage::EndDurations` or `Stage::CardSettlement`
+    /// and settle (auto-collapsing forced steps / transitioning to the next turn).
+    pub(crate) fn apply_spell_choice(&mut self, choice: u8, cell: u8, lazy_next: bool) {
+        match self.stage {
+            Stage::EndDurations => {
+                if choice == END_DUR_DONE_CHOICE {
+                    self.stage = Stage::CardSettlement;
+                    self.spell_phase = SPELL_PHASE_S1_WELL;
+                    self.idx = 0;
+                } else if (1..=10).contains(&choice) {
+                    let spell = SpellId::from_u8(27 + (choice - 1)).expect("cat4a spell");
+                    let ok = self.spec.spells.push_dur(DurCast::new(spell, cell));
+                    debug_assert!(ok, "EndDurations exceeded MAX_DUR_CASTS");
+                } else if choice == END_DUR_DRAIN_CHOICE {
+                    let ok = self
+                        .spec
+                        .spells
+                        .push_dur(DurCast::new(SpellId::Drain, NO_CELL));
+                    debug_assert!(ok, "EndDurations exceeded MAX_DUR_CASTS");
+                }
+            }
+            Stage::CardSettlement => match self.spell_phase {
+                SPELL_PHASE_S1_WELL => {
+                    self.spec.spells.use_mana_well = u8::from(choice == SETTLE_USE_WELL_CHOICE);
+                    self.spell_phase = SPELL_PHASE_S2_DEBT;
+                }
+                SPELL_PHASE_S2_DEBT => {
+                    if choice == SETTLE_SKIP_OR_RANDOM_CHOICE {
+                        self.spec.spells.settle_random = 1;
+                        self.spell_phase = SPELL_PHASE_S3_OFFER;
+                    } else if choice == SETTLE_DISCARD_CHOICE {
+                        if let Some(spell) = SpellId::from_u8(cell) {
+                            let ok = self.spec.spells.push_discard(spell);
+                            debug_assert!(ok, "CardSettlement exceeded MAX_VOLUNTARY_DISCARDS");
+                        }
+                    }
+                }
+                SPELL_PHASE_S3_OFFER => {
+                    if choice == SETTLE_PICK_OFFER_CHOICE {
+                        let offered = self
+                            .post
+                            .as_deref()
+                            .and_then(|p| p.spells.as_deref())
+                            .and_then(|sp| sp.cold.offered);
+                        self.spec.spells.pick_offer = match offered {
+                            Some((a, _)) if a as u8 == cell => 1,
+                            Some((_, b)) if b as u8 == cell => 2,
+                            _ => 1,
+                        };
+                        self.spell_phase = SPELL_PHASE_DONE;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        self.settle_inner(lazy_next);
+    }
+
+    /// Child state after taking `(choice, cell)` in `Stage::EndDurations` or `Stage::CardSettlement`.
+    pub fn spell_child(&self, choice: u8, cell: u8) -> StepState {
+        let mut c = self.child_raw(self.witness);
+        c.apply_spell_choice(choice, cell, false);
+        c
+    }
+
+    /// Pooled child state after taking `(choice, cell)` in `Stage::EndDurations` or `Stage::CardSettlement`.
+    pub(crate) fn spell_child_pooled(&self, choice: u8, cell: u8) -> PooledState {
+        let mut c = self.child_raw_pooled(&self.witness);
+        c.apply_spell_choice(choice, cell, true);
+        c
+    }
+
+    /// Human-readable label for a `(choice, cell)` action in `Stage::EndDurations` / `Stage::CardSettlement`.
+    pub fn spell_step_label(&self, choice: u8, cell: u8) -> String {
+        let cell_str = |c: u8| {
+            let r = if self.flipped {
+                rot(c as usize) as u8
+            } else {
+                c
+            };
+            cell_name(r)
+        };
+        match self.stage {
+            Stage::EndDurations => {
+                if choice == END_DUR_DONE_CHOICE {
+                    "end_durs done".to_string()
+                } else if choice == END_DUR_DRAIN_CHOICE {
+                    "cast drain".to_string()
+                } else if (1..=10).contains(&choice) {
+                    let name = SpellId::from_u8(27 + (choice - 1))
+                        .map_or("?", SpellId::name);
+                    format!("cast {name} {}", cell_str(cell))
+                } else {
+                    format!("end_dur({choice},{cell})")
+                }
+            }
+            Stage::CardSettlement => match choice {
+                SETTLE_USE_WELL_CHOICE => "cast mana_well".to_string(),
+                SETTLE_SKIP_OR_RANDOM_CHOICE => {
+                    if self.spell_phase == SPELL_PHASE_S1_WELL {
+                        "skip mana_well".to_string()
+                    } else {
+                        "settle debt random".to_string()
+                    }
+                }
+                SETTLE_DISCARD_CHOICE => {
+                    let name = SpellId::from_u8(cell).map_or("?", SpellId::name);
+                    format!("discard {name}")
+                }
+                SETTLE_PICK_OFFER_CHOICE => {
+                    let name = SpellId::from_u8(cell).map_or("?", SpellId::name);
+                    format!("pick {name}")
+                }
+                _ => format!("settle({choice},{cell})"),
+            },
+            _ => String::new(),
         }
     }
 
@@ -2245,7 +2944,7 @@ impl StepState {
         mut node_ctx: Option<&mut NodeOptCtx>,
     ) -> (OptList, Vec<TurnSpec>) {
         let mut lg = CandLogLocal::begin();
-        let (_, t) = self.base.piece_at(e).expect("enemy");
+        let (_, _t) = self.base.piece_at(e).expect("enemy");
         // The current witness's own fate for `e` is always completable (the
         // witness itself). It is usually "stay", but an exact-search witness
         // may kill an undecided enemy to open a path.
@@ -2293,7 +2992,7 @@ impl StepState {
             fated_buf[self.idx] = e;
             &fated_buf[..=self.idx]
         };
-        let t_st = self.base.stats_for(1, t);
+        let t_st = self.base.effective_stats_at(e);
         for v in [TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON] {
             if v == own || v == TARGET_UNSUMMON && t_st.persistent {
                 continue;
@@ -2503,8 +3202,8 @@ impl StepState {
             let dil1 = dilate(removal);
             for &c in &self.friends {
                 all_friends |= bit(c);
-                let (sd, u) = self.base.piece_at(c).expect("friend");
-                let st = self.base.stats_for(sd, u);
+                let _ = self.base.piece_at(c).expect("friend");
+                let st = self.base.effective_stats_at(c);
                 let atk_from = if st.lumbering || !self.base.can_move_piece(c) {
                     bit(c)
                 } else {
@@ -2595,8 +3294,8 @@ pub(crate) fn combat_core_masks(base: &MinionsState, spec: &TurnSpec) -> (Bb, Bb
     if removal != 0 {
         let dil1 = dilate(removal);
         for c in cells(all_friends) {
-            let (sd, u) = base.piece_at(c).expect("friend");
-            let st = base.stats_for(sd, u);
+            let _ = base.piece_at(c).expect("friend");
+            let st = base.effective_stats_at(c);
             let atk_from = if st.lumbering || !base.can_move_piece(c) {
                 bit(c)
             } else {
@@ -2721,8 +3420,8 @@ pub(crate) fn apply_noncombat_moves_on_fc_post(
             if !base.can_move_piece(f) {
                 return None;
             }
-            let (sd, u) = base.piece_at(f)?;
-            let st = base.stats_for(sd, u);
+            let _ = base.piece_at(f)?;
+            let st = base.effective_stats_at(f);
             let pass = if st.flying { FULL } else { ground_pass };
             if !has(reachable(bit(f), st.speed, pass), d) {
                 return None;
@@ -2778,6 +3477,7 @@ pub(crate) fn apply_noncombat_moves_on_fc_post(
         s.cells[d as usize] = fc_post.cells[f as usize];
         s.pstate[d as usize] = fc_post.pstate[f as usize] | MOVED;
     }
+    move_spell_cells_batch(&mut s, fc_post, &movers[..nm]);
     s.ply += n_actions + n_exiles;
     Some(s)
 }
@@ -2823,8 +3523,8 @@ impl StepState {
                 return None;
             }
         }
-        let (sd, u) = self.base.piece_at(c).expect("friend");
-        let st = self.base.stats_for(sd, u);
+        let _ = self.base.piece_at(c).expect("friend");
+        let st = self.base.effective_stats_at(c);
         let pass = if st.flying {
             FULL
         } else {
@@ -2898,8 +3598,8 @@ impl StepState {
             } else {
                 // Rare: `c` lands on `orig(w)` of uncommitted non-combat unit `w = d`.
                 // Try 2-cycle swap (`c <-> w`) or 1-step escape (`w -> free hex`); else fallback.
-                let (sdw, uw) = self.base.piece_at(d).expect("uncommitted friend");
-                let stw = self.base.stats_for(sdw, uw);
+                let _ = self.base.piece_at(d).expect("uncommitted friend");
+                let stw = self.base.effective_stats_at(d);
                 if !self.base.can_move_piece(d) {
                     if allow_exile && !stw.necromancer {
                         let mut w2 = get_wit_null(&mut wit_null_cache);
@@ -3000,8 +3700,8 @@ impl StepState {
         node_ctx: Option<&mut NodeOptCtx>,
     ) -> (OptList, Vec<TurnSpec>) {
         let mut lg = CandLogLocal::begin();
-        let (sd, u) = self.base.piece_at(c).expect("friend");
-        let st = self.base.stats_for(sd, u);
+        let _ = self.base.piece_at(c).expect("friend");
+        let st = self.base.effective_stats_at(c);
         let enemies = side_bb(&self.base, 1);
         // (2026-11-15) by SIMD byte compares over the target array (a loop over the enemies before)
         let staying_enemies: Bb = byte_mask(&self.spec.targets, TARGET_STAY, TARGET_STAY) & enemies;
@@ -3039,6 +3739,7 @@ impl StepState {
         // enemy committed to removal; not our necromancer) takes any candidate hex no other unit or spawn of the
         // witness ends on, provided nobody ends on its own hex: drop its actions from the witness's realization and
         // move it last, when exactly the staying enemies remain (all fates are decided here), so `reach` is exact.
+        let (_, u) = self.base.piece_at(c).expect("move unit");
         let nc_finals: Option<Bb> =
             (nc_on() && combat == 1 && !is_pending(wit) && u != Unit::NECROMANCER)
                 .then(|| {
@@ -3054,8 +3755,8 @@ impl StepState {
                         };
                         if k == MOVE_EXILE {
                             if removal != 0 {
-                                let (xsd, xu) = self.base.piece_at(x).expect("friend");
-                                let xst = self.base.stats_for(xsd, xu);
+                                let _ = self.base.piece_at(x).expect("friend");
+                                let xst = self.base.effective_stats_at(x);
                                 let x_atk_from = if xst.lumbering || !self.base.can_move_piece(x) {
                                     bit(x)
                                 } else {
@@ -3734,8 +4435,8 @@ impl StepState {
                 g.add(0, uin(i), 1);
                 must += 1;
             }
-            let (sd, unit) = self.base.piece_at(u).expect("friend");
-            let st = self.base.stats_for(sd, unit);
+            let _ = self.base.piece_at(u).expect("friend");
+            let st = self.base.effective_stats_at(u);
             if !st.necromancer {
                 // Any non-necromancer minion can always vacate its hex by exiling.
                 g.add(uout(i), 1, 1);
@@ -3774,8 +4475,8 @@ impl StepState {
     fn reject_reasons(&self) -> [usize; 6] {
         // [unreachable/blocked, flow, relaxed, lookahead, last-realize, ok]
         let c = self.friends[self.idx];
-        let (sd, u) = self.base.piece_at(c).expect("friend");
-        let st = self.base.stats_for(sd, u);
+        let _ = self.base.piece_at(c).expect("friend");
+        let st = self.base.effective_stats_at(c);
         let mut staying_enemies: Bb = 0;
         for e in bitboard::cells(side_bb(&self.base, 1)) {
             if self.spec.targets[e as usize] == TARGET_STAY {
@@ -3992,8 +4693,8 @@ impl StepState {
         match self.stage {
             Stage::Fates => {
                 let e = self.enemies[self.idx];
-                let (sd, t) = self.base.piece_at(e).expect("enemy");
-                let t_st = self.base.stats_for(sd, t);
+                let _ = self.base.piece_at(e).expect("enemy");
+                let t_st = self.base.effective_stats_at(e);
                 let mut o = vec![TARGET_STAY];
                 if t_st.necromancer {
                     return o;
@@ -4010,8 +4711,8 @@ impl StepState {
             }
             Stage::Moves => {
                 let c = self.friends[self.idx];
-                let (sd, u) = self.base.piece_at(c).expect("friend");
-                let st = self.base.stats_for(sd, u);
+                let _ = self.base.piece_at(c).expect("friend");
+                let st = self.base.effective_stats_at(c);
                 let mut staying_enemies: Bb = 0;
                 for e in bitboard::cells(side_bb(&self.base, 1)) {
                     if self.spec.targets[e as usize] == TARGET_STAY {
@@ -4052,10 +4753,11 @@ impl StepState {
             Stage::Terminal => Vec::new(),
             Stage::PickNecro => {
                 let avail = self.base.avail_adv_necros_mask(0);
-                (0..N_ADV_NECROS as u8)
+                (0..self.base.adv_necro_count() as u8)
                     .filter(|&k| (avail & (1u8 << k)) != 0)
                     .collect()
             }
+            Stage::EndDurations | Stage::CardSettlement => Vec::new(),
         }
     }
 
@@ -4222,7 +4924,7 @@ impl StepState {
         let done = self.done();
         if done.necro_pick != NO_NECRO_PICK {
             return parent.base.necro_pick_pending[0]
-                && (done.necro_pick as usize) < N_ADV_NECROS
+                && (done.necro_pick as usize) < parent.base.adv_necro_count()
                 && (parent.base.avail_adv_necros_mask(0) & (1u8 << done.necro_pick)) != 0;
         }
         attack_part(&parent.base, done).is_some()
@@ -4247,6 +4949,9 @@ impl StepState {
     /// that realizes: the exact search (`exact_budget`); unknown counts as
     /// feasible.
     pub fn prefix_feasible(&self) -> bool {
+        if self.stage.is_spell_stage() {
+            return true;
+        }
         let n_fated = if self.stage == Stage::Fates {
             self.idx
         } else {
@@ -4284,7 +4989,9 @@ impl StepState {
         let n_fated = match self.stage {
             Stage::Terminal | Stage::PickNecro => 0,
             Stage::Fates => self.idx,
-            Stage::Moves | Stage::Spawns => self.enemies.len(),
+            Stage::Moves | Stage::Spawns | Stage::EndDurations | Stage::CardSettlement => {
+                self.enemies.len()
+            }
         };
         for &e in &self.enemies[..n_fated] {
             let t = self.spec.targets[e as usize];
@@ -4388,6 +5095,16 @@ impl StepState {
                 }
                 v.next = bit(self.spawn_cells[self.idx]);
             }
+            Stage::EndDurations | Stage::CardSettlement => {
+                let post = self.post.as_ref().expect("spell phase state");
+                v.board = (**post).clone();
+                v.dec_friend = side_bb(post, 0);
+                v.dec_enemy = side_bb(post, 1);
+                for &at in &self.spawn_cells {
+                    v.dec_spawn |= bit(at);
+                }
+                v.next = 0;
+            }
         }
         v
     }
@@ -4479,6 +5196,14 @@ pub fn attack_part_exile(
     let path = exact_complete_exile(base, spec, allow_exile)?;
     let mut s = base.clone();
     for mv in &path {
+        if matches!(mv, MinionsMove::EndPhase)
+            && s.winner == 0
+            && s.spells_enabled
+            && s.spawn_locked
+            && s.phase == PHASE_ATTACK
+        {
+            break;
+        }
         s = Minions::apply(&s, mv);
     }
     Some(s)
@@ -4886,10 +5611,10 @@ fn try_move_only_fast(base: &MinionsState, spec: &TurnSpec) -> Option<Option<Min
             if !base.can_move_piece(f) {
                 return Some(None);
             }
-            let Some((_, u)) = base.piece_at(f) else {
+            let Some((_, _)) = base.piece_at(f) else {
                 return Some(None);
             };
-            let st = base.stats_for(0, u);
+            let st = base.effective_stats_at(f);
             let pass = if st.flying { FULL } else { ground_pass };
             if !has(reachable(bit(f), st.speed, pass), d) {
                 return Some(None);
@@ -4932,10 +5657,13 @@ fn try_move_only_fast(base: &MinionsState, spec: &TurnSpec) -> Option<Option<Min
         s.cells[d as usize] = base.cells[f as usize];
         s.pstate[d as usize] = base.pstate[f as usize] | MOVED;
     }
+    move_spell_cells_batch(&mut s, base, &movers[..nm]);
     s.ply += nm as u32 + n_exiles;
     if s.phase == PHASE_ATTACK && !s.spawn_locked {
         s.phase = PHASE_SPAWN;
         s.ply += 1;
+    } else if s.spells_enabled && s.spawn_locked {
+        // Stay in PHASE_ATTACK for EndDurations -> CardSettlement before EndPhase.
     } else {
         s = Minions::apply(&s, &MinionsMove::EndPhase);
     }
@@ -5020,7 +5748,7 @@ fn attack_part_fast_inner(base: &MinionsState, spec: &TurnSpec) -> Option<Minion
 /// the real position `real`, the way the step tree realized it.
 pub fn turn_actions(real: &MinionsState, done: &TurnSpec) -> Result<Vec<MinionsMove>> {
     if done.necro_pick != NO_NECRO_PICK {
-        if (done.necro_pick as usize) >= N_ADV_NECROS {
+        if (done.necro_pick as usize) >= real.adv_necro_count() {
             bail!("invalid necro_pick slot {}", done.necro_pick);
         }
         return Ok(vec![MinionsMove::PickNecro(done.necro_pick)]);
@@ -5060,24 +5788,36 @@ pub fn turn_actions(real: &MinionsState, done: &TurnSpec) -> Result<Vec<MinionsM
                 .or_else(|| {
                     let path = exact_complete(&base, &sp)?;
                     let mut s = base.clone();
-                    for mv in &path {
-                        s = Minions::apply(&s, mv);
+                    let mut kept = Vec::with_capacity(path.len());
+                    for mv in path {
+                        if matches!(mv, MinionsMove::EndPhase)
+                            && s.winner == 0
+                            && s.spells_enabled
+                            && s.spawn_locked
+                            && s.phase == PHASE_ATTACK
+                        {
+                            break;
+                        }
+                        s = Minions::apply(&s, &mv);
+                        kept.push(mv);
                     }
-                    Some((path, s))
+                    Some((kept, s))
                 })
                 .ok_or_else(|| anyhow!("the declared attack part does not realize"))?
         }
     };
-    if s.winner == 0 && s.phase == PHASE_SPAWN {
+    let board_reset =
+        (!base.post_reset_same_turn && s.post_reset_same_turn) || s.scores != base.scores;
+    if s.winner == 0 && !board_reset && s.phase == PHASE_SPAWN {
         for at in 0..NUM_CELLS as u8 {
             let v = done.spawns[at as usize];
             if v == 0 {
                 continue;
             }
-            let unit = Unit::from_index(v).ok_or_else(|| anyhow::anyhow!("bad spawn code {v}"))?;
+            let unit = Unit::from_index(v).ok_or_else(|| anyhow!("bad spawn code {v}"))?;
             let slot = unit
                 .reinforcement_slot()
-                .ok_or_else(|| anyhow::anyhow!("{unit:?} is not buyable"))?;
+                .ok_or_else(|| anyhow!("{unit:?} is not buyable"))?;
             if s.reinforcements[0][slot] == 0 {
                 acts.push(MinionsMove::Buy(unit));
                 s = Minions::apply(&s, &MinionsMove::Buy(unit));
@@ -5085,6 +5825,18 @@ pub fn turn_actions(real: &MinionsState, done: &TurnSpec) -> Result<Vec<MinionsM
             acts.push(MinionsMove::Spawn { unit, at });
             s = Minions::apply(&s, &MinionsMove::Spawn { unit, at });
         }
+        if s.spells_enabled {
+            apply_spell_turn_spec(&mut s, &done.spells, Some(&mut acts));
+        }
+        acts.push(MinionsMove::EndPhase);
+    } else if s.winner == 0
+        && !board_reset
+        && s.spells_enabled
+        && s.spawn_locked
+        && s.phase == PHASE_ATTACK
+        && s.side == 0
+    {
+        apply_spell_turn_spec(&mut s, &done.spells, Some(&mut acts));
         acts.push(MinionsMove::EndPhase);
     }
     if real.side == 1 {
@@ -6202,7 +6954,7 @@ pub fn exact_diag(path: &std::path::Path, labels: &std::path::Path) -> anyhow::R
                 if sd != 0 || has(decided, a) || !base.can_attack_piece(a, u) {
                     return false;
                 }
-                let st = base.stats_for(0, u);
+                let st = base.effective_stats_at(a);
                 let ends = if base.can_move_piece(a) && !st.lumbering {
                     let pass = if st.flying { FULL } else { FULL & !base.water };
                     reachable(bit(a), st.speed, pass)
@@ -6782,7 +7534,7 @@ fn exact_realize_inner(
             if !s.can_attack_piece(a, u) {
                 continue;
             }
-            let st_ = s.stats_for(0, u);
+            let st_ = s.effective_stats_at(a);
             let o = st.origin_at[a as usize];
             let ends = if has(c.decided, o) && c.spec.moves[o as usize] != MOVE_EXILE {
                 let d = dest_of(c.spec, o);
@@ -6825,7 +7577,7 @@ fn exact_realize_inner(
         }
         let mut n_t = 0;
         for t in cells(rem) {
-            let Some((_, tu)) = s.piece_at(t) else {
+            let Some((_, _tu)) = s.piece_at(t) else {
                 continue;
             };
             let unsummon = c.spec.targets[t as usize] == TARGET_UNSUMMON;
@@ -6836,7 +7588,7 @@ fn exact_realize_inner(
             // Range 1 (every unit today): the six neighbours.
             let ring1 = dilate(bit(t));
             for (i, &(a, u, ends)) in atk.iter().enumerate() {
-                let ust = s.stats_for(0, u);
+                let ust = s.effective_stats_at(a);
                 let range = ust.range;
                 let ring = if range == 1 {
                     ring1
@@ -6849,7 +7601,7 @@ fn exact_realize_inner(
                 let dmg = if unsummon {
                     u32::from(matches!(ust.attack, Attack::Unsummon(_)))
                 } else {
-                    u32::from(s.remaining_kill_damage_against(a, u, tu))
+                    u32::from(s.remaining_kill_damage_against_cell(a, t))
                 };
                 if dmg == 0 {
                     continue;
@@ -6877,7 +7629,7 @@ fn exact_realize_inner(
             let need = if unsummon {
                 1
             } else {
-                s.stats_for(1, tu).defense.saturating_sub(s.damage_on(t)) as u32
+                s.effective_stats_at(t).defense.saturating_sub(s.damage_on(t)) as u32
             };
             if supply < need {
                 return true;
@@ -6901,10 +7653,10 @@ fn exact_realize_inner(
     // for killing it this turn.
     fn lethal(c: &Ctx, st: &St, t: u8, spared: Bb) -> bool {
         let s = &st.s;
-        let Some((_, tu)) = s.piece_at(t) else {
+        let Some((_, _tu)) = s.piece_at(t) else {
             return false;
         };
-        let need = u32::from(s.stats_for(1, tu).defense.saturating_sub(s.damage_on(t)));
+        let need = u32::from(s.effective_stats_at(t).defense.saturating_sub(s.damage_on(t)));
         let mut supply = 0u32;
         for a in cells(s.side_bb(0)) {
             let Some((_, u)) = s.piece_at(a) else {
@@ -6913,7 +7665,7 @@ fn exact_realize_inner(
             if !s.can_attack_piece(a, u) {
                 continue;
             }
-            let st_ = s.stats_for(0, u);
+            let st_ = s.effective_stats_at(a);
             let ring = attack_ring(t, st_.range);
             let o = st.origin_at[a as usize];
             let ends = if has(c.decided, o) && c.spec.moves[o as usize] != MOVE_EXILE {
@@ -6936,7 +7688,7 @@ fn exact_realize_inner(
                 bit(a)
             };
             if ends & ring != 0 {
-                supply += u32::from(s.remaining_kill_damage_against(a, u, tu));
+                supply += u32::from(s.remaining_kill_damage_against_cell(a, t));
                 if supply >= need {
                     return true;
                 }
@@ -6956,7 +7708,7 @@ fn exact_realize_inner(
                 if !s.can_attack_piece(a, u) {
                     continue;
                 }
-                let st_ = s.stats_for(0, u);
+                let st_ = s.effective_stats_at(a);
                 let ring = attack_ring(t, st_.range);
                 let o = st.origin_at[a as usize];
                 let ends = if has(c.decided, o) && c.spec.moves[o as usize] != MOVE_EXILE {
@@ -7101,10 +7853,10 @@ fn exact_realize_inner(
                         let o = st.origin_at[from as usize];
                         if has(c.decided, o) {
                             if c.spec.moves[o as usize] == MOVE_EXILE {
-                                let Some((_, u)) = st.s.piece_at(from) else {
+                                let Some(_) = st.s.piece_at(from) else {
                                     return false;
                                 };
-                                let ust = st.s.stats_for(0, u);
+                                let ust = st.s.effective_stats_at(from);
                                 if ust.lumbering {
                                     return false;
                                 }
@@ -7118,7 +7870,7 @@ fn exact_realize_inner(
                         let range = st
                             .s
                             .piece_at(from)
-                            .map_or(0, |(sd, u)| st.s.stats_for(sd, u).range);
+                            .map_or(0, |_| st.s.effective_stats_at(from).range);
                         in_open_ring(to, range)
                     },
                     |to| has(open_targets, to),
@@ -7160,11 +7912,11 @@ fn exact_realize_inner(
                         let o = st.origin_at[from as usize];
                         if has(c.decided, o) {
                             if c.spec.moves[o as usize] == MOVE_EXILE {
-                                let Some((_, u)) = st.s.piece_at(from) else {
+                                let Some(_) = st.s.piece_at(from) else {
                                     ok = false;
                                     break;
                                 };
-                                let ust = st.s.stats_for(0, u);
+                                let ust = st.s.effective_stats_at(from);
                                 ok &= !ust.lumbering && in_open_ring(to, ust.range);
                             } else {
                                 ok &= dest_of(c.spec, o) == to;
@@ -7189,11 +7941,11 @@ fn exact_realize_inner(
                     if !has(open_targets, to) {
                         continue;
                     }
-                    let (asd, au) = st.s.piece_at(from).expect("attacker");
-                    let (tsd, tu) = st.s.piece_at(to).expect("target");
-                    let aust = st.s.stats_for(asd, au);
+                    let (_, au) = st.s.piece_at(from).expect("attacker");
+                    let _ = st.s.piece_at(to).expect("target");
+                    let aust = st.s.effective_stats_at(from);
                     let unsummons =
-                        matches!(aust.attack, Attack::Unsummon(_)) && !st.s.stats_for(tsd, tu).persistent;
+                        matches!(aust.attack, Attack::Unsummon(_)) && !st.s.effective_stats_at(to).persistent;
                     if has(c.fated, to) {
                         let fate = c.spec.targets[to as usize];
                         if (fate == TARGET_UNSUMMON) != unsummons {
@@ -7207,7 +7959,7 @@ fn exact_realize_inner(
                         let rem_cap = st.s.remaining_attack_capacity(from, au);
                         let rem_hp = st
                             .s
-                            .stats_for(tsd, tu)
+                            .effective_stats_at(to)
                             .defense
                             .saturating_sub(st.s.damage_on(to));
                         let default_dmg = (u16::from(rem_cap).min(rem_hp)) as u8;
@@ -7217,11 +7969,11 @@ fn exact_realize_inner(
                             let mut sum_kill_hp = 0u32;
                             for e in cells(in_range) {
                                 if !has(c.fated, e) || c.spec.targets[e as usize] == TARGET_KILL {
-                                    if let Some((esd, eu)) = st.s.piece_at(e) {
+                                    if st.s.piece_at(e).is_some() {
                                         n_open_kill += 1;
                                         sum_kill_hp += u32::from(
                                             st.s
-                                                .stats_for(esd, eu)
+                                                .effective_stats_at(e)
                                                 .defense
                                                 .saturating_sub(st.s.damage_on(e)),
                                         );
@@ -7238,8 +7990,8 @@ fn exact_realize_inner(
                 }
                 MinionsMove::Move { from, to } => {
                     let o = st.origin_at[from as usize];
-                    let (fsd, u) = st.s.piece_at(from).expect("mover");
-                    let ust = st.s.stats_for(fsd, u);
+                    let _ = st.s.piece_at(from).expect("mover");
+                    let ust = st.s.effective_stats_at(from);
                     let can_hit = in_open_ring(to, ust.range);
                     if has(c.decided, o) {
                         if c.spec.moves[o as usize] == MOVE_EXILE {
@@ -7309,10 +8061,8 @@ fn exact_realize_inner(
                 }
                 MinionsMove::Attack { from, to } | MinionsMove::AttackSplit { from, to, .. } => {
                     if nx.s.piece_at(to).is_none() {
-                        let (asd, au) = st.s.piece_at(from).expect("attacker");
-                        let (tsd, tu) = st.s.piece_at(to).expect("target");
-                        let unsummoned = matches!(st.s.stats_for(asd, au).attack, Attack::Unsummon(_))
-                            && !st.s.stats_for(tsd, tu).persistent;
+                        let unsummoned = matches!(st.s.effective_stats_at(from).attack, Attack::Unsummon(_))
+                            && !st.s.effective_stats_at(to).persistent;
                         nx.gone[to as usize] = if unsummoned {
                             TARGET_UNSUMMON
                         } else {
@@ -7646,8 +8396,11 @@ impl DpOutcome {
 /// multi-attacker (`flurry` numeric damage or `Unsummon(k >= 2)`) with `>= 2` remaining capacity.
 #[inline]
 pub(super) fn is_multi_unit_at(base: &MinionsState, cell: u8, unit: Unit) -> Option<u8> {
-    let side = base.piece_at(cell).map_or(base.side, |(s, _)| s);
-    let st = base.stats_for(side, unit);
+    let st = if base.piece_at(cell).is_some() {
+        base.effective_stats_at(cell)
+    } else {
+        base.stats_for(base.side, unit)
+    };
     let is_multi = match st.attack {
         Attack::Damage(_) => st.flurry,
         Attack::Unsummon(k) => k > 1,
@@ -7674,7 +8427,7 @@ pub(super) fn has_overlapping_multi_on_targets(
         if ends == 0 || is_multi_unit_at(base, c, u).is_none() {
             continue;
         }
-        let range = base.stats_for(base.side, u).range;
+        let range = base.effective_stats_at(c).range;
         let mut once_h: Bb = 0;
         for t in targets {
             if !t.reach.iter().any(|&(ai, _)| ai == i) {
@@ -7729,9 +8482,9 @@ fn dp_realize_outcome_bounded(
             }
             let mut is_combat = false;
             if targets_bb_init != 0 {
-                if let Some((sd, u)) = base.piece_at(c) {
+                if let Some((_, u)) = base.piece_at(c) {
                     if base.can_attack_piece(c, u) {
-                        let st = base.stats_for(sd, u);
+                        let st = base.effective_stats_at(c);
                         let target_ring = if st.range == 1 {
                             target_ring1
                         } else {
@@ -7789,8 +8542,8 @@ fn dp_realize_outcome_bounded(
             if nt == 31 {
                 return DpOutcome::Unsupported;
             }
-            let (tsd, tu) = base.piece_at(e).expect("target");
-            let tu_st = base.stats_for(tsd, tu);
+            let _ = base.piece_at(e).expect("target");
+            let tu_st = base.effective_stats_at(e);
             if tu_st.necromancer {
                 has_necro_target = true;
             }
@@ -7835,8 +8588,8 @@ fn dp_realize_outcome_bounded(
             dest_conflict = true;
         }
         seen_dest |= bit(d);
-        let (sd, unit) = base.piece_at(c).expect("friend");
-        let st = base.stats_for(sd, unit);
+        let (_, unit) = base.piece_at(c).expect("friend");
+        let st = base.effective_stats_at(c);
         if d != c {
             if !base.can_move_piece(c) || (!st.flying && has(base.water, d)) {
                 bad_mover = true;
@@ -7878,8 +8631,8 @@ fn dp_realize_outcome_bounded(
         if nf == 63 {
             return DpOutcome::Unsupported;
         }
-        let (sd, unit) = base.piece_at(c).expect("combat exile");
-        let st = base.stats_for(sd, unit);
+        let (_, unit) = base.piece_at(c).expect("combat exile");
+        let st = base.effective_stats_at(c);
         let atk_from = if st.lumbering || !base.can_move_piece(c) {
             bit(c)
         } else {
@@ -7918,8 +8671,8 @@ fn dp_realize_outcome_bounded(
     let mut hit_mask = [0u64; 32];
     for ti in 0..nt {
         let t = tg[ti];
-        let (tsd, tu) = base.piece_at(t).expect("target");
-        let tu_st = base.stats_for(tsd, tu);
+        let _ = base.piece_at(t).expect("target");
+        let tu_st = base.effective_stats_at(t);
         let unsummon = unsummon_mask & (1u32 << ti) != 0;
         let need = if unsummon {
             if tu_st.persistent {
@@ -7937,8 +8690,7 @@ fn dp_realize_outcome_bounded(
         let mut mask = 0u64;
         let mut total = 0u32;
         for i in 0..nf {
-            let u = fu[i];
-            let ust = base.stats_for(0, u);
+            let ust = base.effective_stats_at(fo[i]);
             let can_hit = if combat_exile_mask & (1u64 << i) != 0 {
                 (ex_reach_relaxed[i] & attack_ring(t, ust.range)) != 0
             } else {
@@ -7950,7 +8702,7 @@ fn dp_realize_outcome_bounded(
             let d = if unsummon {
                 u8::from(matches!(ust.attack, Attack::Unsummon(_)))
             } else {
-                base.remaining_kill_damage_against(fo[i], u, tu)
+                base.remaining_kill_damage_against_cell(fo[i], t)
             };
             if d > 0 {
                 mask |= 1u64 << i;
@@ -8024,8 +8776,8 @@ fn dp_realize_outcome_bounded(
         exile_relay_bb_except(dp, dead, used, ex_at, usize::MAX)
     }
     #[inline]
-    fn can_move_reach(s: &MinionsState, o: u8, d: u8, u: Unit, enemy: Bb) -> bool {
-        let st = s.stats_for(0, u);
+    fn can_move_reach(s: &MinionsState, o: u8, d: u8, _u: Unit, enemy: Bb) -> bool {
+        let st = s.effective_stats_at(o);
         if st.flying && (st.speed as usize) < REACH_BALL[0].len() {
             has(REACH_BALL[o as usize][st.speed as usize], d)
         } else if st.speed == 1 {
@@ -8081,7 +8833,7 @@ fn dp_realize_outcome_bounded(
         }
     }
     fn exile_strike_hex(s: &MinionsState, orig: u8, u: Unit, target: u8) -> Option<u8> {
-        let st = s.stats_for(0, u);
+        let st = s.effective_stats_at(orig);
         if dist(orig, target) <= u32::from(st.range) && s.can_attack_piece(orig, u) {
             return Some(orig);
         }
@@ -8111,7 +8863,7 @@ fn dp_realize_outcome_bounded(
         let orig = dp.fo[i];
         let u = dp.fu[i];
         let t = dp.tg[ti];
-        let st = s.stats_for(0, u);
+        let st = s.effective_stats_at(orig);
         let mut cand: Bb = 0;
         if dist(orig, t) <= u32::from(st.range) && s.can_attack_piece(orig, u) {
             cand |= bit(orig);
@@ -8210,8 +8962,7 @@ fn dp_realize_outcome_bounded(
             if s.winner != 0 || s.piece_at(to).is_none() || !s.can_attack_piece(from, unit) {
                 return;
             }
-            let (tsd, tu) = s.piece_at(to).expect("target");
-            let tgt_rem = s.stats_for(tsd, tu).defense.saturating_sub(s.damage_on(to));
+            let tgt_rem = s.effective_stats_at(to).defense.saturating_sub(s.damage_on(to));
             let rem = s.remaining_attack_capacity(from, unit);
             let deal = (u16::from(spend.min(rem)).min(tgt_rem)) as u8;
             if deal == 0 {
@@ -8710,12 +9461,16 @@ fn dp_realize_outcome_bounded(
                 close(&mut s, &mut want, &mut pending, 0, log);
             }
             if pending == 0 {
-                log.push(MinionsMove::EndPhase);
                 if s.phase == PHASE_ATTACK && !s.spawn_locked {
+                    log.push(MinionsMove::EndPhase);
                     s.phase = PHASE_SPAWN;
                     s.ply += 1;
                     return Some(s);
                 }
+                if s.spells_enabled && s.spawn_locked {
+                    return Some(s);
+                }
+                log.push(MinionsMove::EndPhase);
                 return Some(Minions::apply(&s, &MinionsMove::EndPhase));
             }
             log.truncate(mark);
@@ -8742,8 +9497,8 @@ fn dp_realize_outcome_bounded(
                 if d != NO_CELL {
                     pending_dests |= bit(d);
                     unblock_bb |= bit(d);
-                    if let Some((_, u)) = s.piece_at(o) {
-                        let st = s.stats_for(0, u);
+                    if s.piece_at(o).is_some() {
+                        let st = s.effective_stats_at(o);
                         if !st.flying && st.speed >= 2 {
                             let spd = u32::from(st.speed);
                             for t in cells(alive_targets_bb) {
@@ -9351,8 +10106,7 @@ fn dp_win_outcome_bounded(
             if is_multi_unit_at(base, fo[i], fu[i]).is_none() {
                 continue;
             }
-            let u = fu[i];
-            let ust = base.stats_for(0, u);
+            let ust = base.effective_stats_at(fo[i]);
             let valid_hexes = if exile_mask & (1u64 << i) != 0 {
                 if ust.lumbering || !base.can_move_piece(fo[i]) {
                     bit(fo[i])
@@ -9372,14 +10126,14 @@ fn dp_win_outcome_bounded(
             let mut once_h: Bb = 0;
             for ti in 0..nt {
                 let t = tg[ti];
-                let Some((_, tu)) = base.piece_at(t) else {
+                let Some(_) = base.piece_at(t) else {
                     continue;
                 };
                 let unsummon = spec.targets[t as usize] == TARGET_UNSUMMON;
                 let compat = if unsummon {
-                    matches!(ust.attack, Attack::Unsummon(_)) && !base.stats_for(1, tu).persistent
+                    matches!(ust.attack, Attack::Unsummon(_)) && !base.effective_stats_at(t).persistent
                 } else {
-                    base.remaining_kill_damage_against(fo[i], u, tu) > 0
+                    base.remaining_kill_damage_against_cell(fo[i], t) > 0
                 };
                 if !compat {
                     continue;
@@ -9429,7 +10183,7 @@ fn dp_win_outcome_bounded(
         }
     }
     fn win_exile_strike_hex(s: &MinionsState, orig: u8, u: Unit, target: u8) -> Option<u8> {
-        let st = s.stats_for(0, u);
+        let st = s.effective_stats_at(orig);
         if dist(orig, target) <= u32::from(st.range) && s.can_attack_piece(orig, u) {
             return Some(orig);
         }
@@ -9501,13 +10255,13 @@ fn dp_win_outcome_bounded(
             if o == d {
                 continue;
             }
-            let Some((sd, u)) = s.piece_at(o) else {
+            let Some((sd, _u)) = s.piece_at(o) else {
                 continue;
             };
             if sd != 0 || !s.can_move_piece(o) || s.piece_at(d).is_some() {
                 continue;
             }
-            let st = s.stats_for(0, u);
+            let st = s.effective_stats_at(o);
             let pass = if st.flying {
                 FULL
             } else {
@@ -9569,7 +10323,7 @@ fn dp_win_outcome_bounded(
                 continue;
             }
             let t = w.tg[ti];
-            let Some((tsd, tu)) = s.piece_at(t) else {
+            let Some((tsd, _tu)) = s.piece_at(t) else {
                 continue;
             };
             if tsd == 0 {
@@ -9579,7 +10333,7 @@ fn dp_win_outcome_bounded(
             let need = if unsummon {
                 1
             } else {
-                u32::from(s.stats_for(1, tu).defense.saturating_sub(s.damage_on(t)))
+                u32::from(s.effective_stats_at(t).defense.saturating_sub(s.damage_on(t)))
             };
             let mut av = [(0usize, 0u8, 0u32); 64];
             let mut na = 0;
@@ -9588,7 +10342,7 @@ fn dp_win_outcome_bounded(
                 if used & (1u64 << i) != 0 {
                     continue;
                 }
-                let (a, u) = if w.exile_mask & (1u64 << i) != 0 {
+                let (a, _u) = if w.exile_mask & (1u64 << i) != 0 {
                     if moved & (1u64 << i) != 0 {
                         continue;
                     }
@@ -9602,20 +10356,20 @@ fn dp_win_outcome_bounded(
                     let Some((sd, u)) = s.piece_at(a) else {
                         continue;
                     };
-                    if sd != 0 || !s.can_attack_piece(a, u) || dist(a, t) > u32::from(s.stats_for(sd, u).range) {
+                    if sd != 0 || !s.can_attack_piece(a, u) || dist(a, t) > u32::from(s.effective_stats_at(a).range) {
                         continue;
                     }
                     (a, u)
                 };
-                let d = if unsummon {
-                    u32::from(matches!(s.stats_for(0, u).attack, Attack::Unsummon(_)))
+                let from_c = if w.exile_mask & (1u64 << i) != 0 {
+                    w.fo[i]
                 } else {
-                    let from_c = if w.exile_mask & (1u64 << i) != 0 {
-                        w.fo[i]
-                    } else {
-                        a
-                    };
-                    u32::from(s.remaining_kill_damage_against(from_c, u, tu))
+                    a
+                };
+                let d = if unsummon {
+                    u32::from(matches!(s.effective_stats_at(from_c).attack, Attack::Unsummon(_)))
+                } else {
+                    u32::from(s.remaining_kill_damage_against_cell(from_c, t))
                 };
                 if d > 0 {
                     av[na] = (i, a, d);
@@ -9742,14 +10496,14 @@ fn dp_win_outcome_bounded(
                 if w.spec.targets[t as usize] == TARGET_UNSUMMON {
                     continue;
                 }
-                let Some((tsd, tu)) = s.piece_at(t) else {
+                let Some((tsd, _tu)) = s.piece_at(t) else {
                     continue;
                 };
                 if tsd == 0 {
                     continue;
                 }
-                let need = u32::from(s.stats_for(1, tu).defense.saturating_sub(s.damage_on(t)));
-                let dmg = u32::from(s.remaining_kill_damage_against(orig, u, tu));
+                let need = u32::from(s.effective_stats_at(t).defense.saturating_sub(s.damage_on(t)));
+                let dmg = u32::from(s.remaining_kill_damage_against_cell(orig, t));
                 if dmg == 0 || dmg >= need {
                     continue;
                 }
@@ -9865,7 +10619,7 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
             staying |= bit(e);
             continue;
         }
-        let Some((_, tu)) = base.piece_at(e) else {
+        let Some((_, _tu)) = base.piece_at(e) else {
             continue;
         };
         if nt == 32 {
@@ -9875,7 +10629,7 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
         need[nt] = if t == TARGET_UNSUMMON {
             1
         } else {
-            u32::from(base.stats_for(1, tu).defense.saturating_sub(base.damage_on(e)))
+            u32::from(base.effective_stats_at(e).defense.saturating_sub(base.damage_on(e)))
         };
         nt += 1;
     }
@@ -9889,14 +10643,14 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
         if !open_optional {
             break;
         }
-        let Some((_, tu)) = base.piece_at(e) else {
+        let Some((_, _tu)) = base.piece_at(e) else {
             continue;
         };
         if nt == 32 {
             return None;
         }
         tg[nt] = e;
-        need[nt] = u32::from(base.stats_for(1, tu).defense.saturating_sub(base.damage_on(e)));
+        need[nt] = u32::from(base.effective_stats_at(e).defense.saturating_sub(base.damage_on(e)));
         nt += 1;
     }
     // decided friends: origin, destination
@@ -9921,10 +10675,10 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
     }
     // an undecided non-exilable unit (necromancer) on a decided destination must leave
     for c in cells(friends & !decided & claimed) {
-        let Some((_, u)) = base.piece_at(c) else {
+        let Some((_, _u)) = base.piece_at(c) else {
             continue;
         };
-        let st = base.stats_for(0, u);
+        let st = base.effective_stats_at(c);
         if !st.necromancer {
             continue;
         }
@@ -9953,7 +10707,7 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
         if na == 32 {
             return None;
         }
-        let st = base.stats_for(0, u);
+        let st = base.effective_stats_at(c);
         let can_atk = base.can_attack_piece(c, u);
         let dec = has(decided, c);
         let k = spec.moves[c as usize];
@@ -10008,18 +10762,18 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
             if h_bb == 0 {
                 continue;
             }
-            let (_, tu) = base.piece_at(t).expect("target");
+            let (_, _tu) = base.piece_at(t).expect("target");
             dm[i][ti] = if ti >= declared_n {
                 // unfated: removable by a kill or (generously) by any unsummoning attack
                 if matches!(st.attack, Attack::Unsummon(_)) {
                     need[ti].max(1)
                 } else {
-                    u32::from(base.remaining_kill_damage_against(c, u, tu))
+                    u32::from(base.remaining_kill_damage_against_cell(c, t))
                 }
             } else if spec.targets[t as usize] == TARGET_UNSUMMON {
                 u32::from(matches!(st.attack, Attack::Unsummon(_)))
             } else {
-                u32::from(base.remaining_kill_damage_against(c, u, tu))
+                u32::from(base.remaining_kill_damage_against_cell(c, t))
             };
             if is_multi && dm[i][ti] > 0 {
                 if multi_once_h & h_bb != 0 {
@@ -10069,13 +10823,13 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
                 if (0..r.na).any(|j| r.movers & (1 << j) != 0 && moved & (1 << j) == 0 && r.ao[j] == d) {
                     continue;
                 }
-                let Some((_, u)) = r.base.piece_at(o) else {
+                let Some((_, _u)) = r.base.piece_at(o) else {
                     continue;
                 };
                 if !r.base.can_move_piece(o) {
                     continue;
                 }
-                let st = r.base.stats_for(0, u);
+                let st = r.base.effective_stats_at(o);
                 let pass = if st.flying {
                     FULL
                 } else {
@@ -10100,10 +10854,10 @@ pub fn relaxed_dp(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb, 
                         if has(alive, d) || has(r.decided_stayers, d) {
                             break false;
                         }
-                        let Some((_, u)) = r.base.piece_at(r.ao[j]) else {
+                        let Some(_) = r.base.piece_at(r.ao[j]) else {
                             break false;
                         };
-                        let st = r.base.stats_for(0, u);
+                        let st = r.base.effective_stats_at(r.ao[j]);
                         let pass = if st.flying {
                             FULL
                         } else {
@@ -10392,13 +11146,13 @@ fn realize_sequential(
             let enemy = side_bb(&s, 1);
             for o in bitboard::cells(pending) {
                 let d = want[o as usize];
-                let Some((sd, u)) = s.piece_at(o) else {
+                let Some((sd, _u)) = s.piece_at(o) else {
                     return None;
                 };
                 if sd != me || !s.can_move_piece(o) || s.piece_at(d).is_some() {
                     continue;
                 }
-                let st = s.stats_for(0, u);
+                let st = s.effective_stats_at(o);
                 let pass = if st.flying {
                     FULL
                 } else {
@@ -10440,7 +11194,7 @@ fn realize_sequential(
             if !alive[ti] {
                 continue;
             }
-            let Some((_, tu)) = s.piece_at(t) else {
+            let Some((_, _tu)) = s.piece_at(t) else {
                 alive[ti] = false;
                 continue;
             };
@@ -10453,13 +11207,13 @@ fn realize_sequential(
                 let Some((_, u)) = s.piece_at(a) else {
                     continue;
                 };
-                if !s.can_attack_piece(a, u) || dist(a, t) > s.stats_for(0, u).range as u32 {
+                if !s.can_attack_piece(a, u) || dist(a, t) > s.effective_stats_at(a).range as u32 {
                     continue;
                 }
                 let dmg = if unsummon {
-                    u32::from(matches!(s.stats_for(0, u).attack, Attack::Unsummon(_)))
+                    u32::from(matches!(s.effective_stats_at(a).attack, Attack::Unsummon(_)))
                 } else {
-                    u32::from(s.remaining_kill_damage_against(a, u, tu))
+                    u32::from(s.remaining_kill_damage_against_cell(a, t))
                 };
                 if dmg > 0 {
                     atk_buf[n_atk] = (a, dmg);
@@ -10471,7 +11225,7 @@ fn realize_sequential(
             let need = if unsummon {
                 1
             } else {
-                s.stats_for(1, tu).defense.saturating_sub(s.damage_on(t)) as u32
+                s.effective_stats_at(t).defense.saturating_sub(s.damage_on(t)) as u32
             };
             let mut got = 0;
             let mut n_use = 0;
@@ -10570,15 +11324,15 @@ fn kill_targets(
     let mut targets = Vec::with_capacity(fated_enemies.count_ones() as usize);
     for e in cells(fated_enemies) {
         let t = spec.targets[e as usize];
-        let Some((sd, tu)) = base.piece_at(e) else {
+        let Some((sd, _tu)) = base.piece_at(e) else {
             continue;
         };
         if sd == 0 {
             continue;
         }
         let mut reach = Vec::new();
-        for (i, &(_, u, ends)) in atk.iter().enumerate() {
-            let ust = base.stats_for(0, u);
+        for (i, &(ac, _u, ends)) in atk.iter().enumerate() {
+            let ust = base.effective_stats_at(ac);
             let ring = attack_ring(e, ust.range);
             if ends & ring == 0 {
                 continue;
@@ -10586,7 +11340,7 @@ fn kill_targets(
             let dmg = if t == TARGET_UNSUMMON {
                 u32::from(matches!(ust.attack, Attack::Unsummon(_)))
             } else {
-                kill_damage_against(base, 0, u, sd, tu) as u32
+                kill_damage_against_cells(base, ac, e) as u32
             };
             if dmg > 0 {
                 reach.push((i, dmg));
@@ -10598,7 +11352,7 @@ fn kill_targets(
         let need = if t == TARGET_UNSUMMON {
             1
         } else {
-            base.stats_for(sd, tu).defense.saturating_sub(base.damage_on(e)) as u32
+            base.effective_stats_at(e).defense.saturating_sub(base.damage_on(e)) as u32
         };
         targets.push(Target {
             cell: e,
@@ -10640,7 +11394,7 @@ impl RelaxedScratch {
         self.assign_atk.clear();
         for e in cells(fated_enemies) {
             let t = spec.targets[e as usize];
-            let Some((sd, tu)) = base.piece_at(e) else {
+            let Some((sd, _tu)) = base.piece_at(e) else {
                 continue;
             };
             if sd == 0 {
@@ -10649,13 +11403,13 @@ impl RelaxedScratch {
             let need = if t == TARGET_UNSUMMON {
                 1
             } else {
-                base.stats_for(sd, tu).defense.saturating_sub(base.damage_on(e)) as u32
+                base.effective_stats_at(e).defense.saturating_sub(base.damage_on(e)) as u32
             };
             let mut reach = self.reach_pool.pop().unwrap_or_default();
             reach.clear();
             let mut sum_dmg = 0u32;
-            for (i, &(_, u, ends)) in self.atk.iter().enumerate() {
-                let ust = base.stats_for(0, u);
+            for (i, &(ac, _u, ends)) in self.atk.iter().enumerate() {
+                let ust = base.effective_stats_at(ac);
                 let ring = attack_ring(e, ust.range);
                 if ends & ring == 0 {
                     continue;
@@ -10663,7 +11417,7 @@ impl RelaxedScratch {
                 let dmg = if t == TARGET_UNSUMMON {
                     u32::from(matches!(ust.attack, Attack::Unsummon(_)))
                 } else {
-                    kill_damage_against(base, 0, u, sd, tu) as u32
+                    kill_damage_against_cells(base, ac, e) as u32
                 };
                 if dmg > 0 {
                     reach.push((i, dmg));
@@ -10783,7 +11537,7 @@ impl MoveRelaxedCtx {
             if !base.can_attack_piece(f, u) {
                 continue;
             }
-            let st = base.stats_for(0, u);
+            let st = base.effective_stats_at(f);
             if f == c {
                 c_unit = Some((u, st.lumbering));
                 continue;
@@ -10966,7 +11720,7 @@ fn fill_attackers(
         if !base.can_attack_piece(c, u) {
             continue;
         }
-        let st = base.stats_for(0, u);
+        let st = base.effective_stats_at(c);
         let is_dec = has(decided_bb, c);
         let k = spec.moves[c as usize];
         let is_exilable = allow_exile && !st.necromancer && (!is_dec || k == MOVE_EXILE);
@@ -11106,8 +11860,8 @@ fn build_witness_inner(
                 w.moves[u as usize] = 0;
                 continue;
             }
-            let (sd, unit) = base.piece_at(u).expect("friend");
-            let st = base.stats_for(sd, unit);
+            let _ = base.piece_at(u).expect("friend");
+            let st = base.effective_stats_at(u);
             if base.can_move_piece(u) {
                 let pass = if st.flying {
                     FULL
@@ -11165,11 +11919,11 @@ fn overlapping_multi_mask(
         return 0;
     }
     let mut mask: u128 = 0;
-    for (i, &(_, u, ends)) in atk.iter().enumerate() {
+    for (i, &(c, _u, ends)) in atk.iter().enumerate() {
         if i >= 128 || ends == 0 {
             continue;
         }
-        let st = base.stats_for(base.side, u);
+        let st = base.effective_stats_at(c);
         let is_multi = match st.attack {
             Attack::Damage(_) => st.flurry,
             Attack::Unsummon(k) => k > 1,
@@ -11195,8 +11949,8 @@ fn overlapping_multi_mask(
 
 fn init_multi_caps(base: &MinionsState, atk: &[(u8, Unit, Bb)]) -> [u8; NUM_CELLS] {
     let mut rem_cap = [1u8; NUM_CELLS];
-    for (i, &(_, u, _)) in atk.iter().take(NUM_CELLS).enumerate() {
-        let st = base.stats_for(base.side, u);
+    for (i, &(c, _u, _)) in atk.iter().take(NUM_CELLS).enumerate() {
+        let st = base.effective_stats_at(c);
         rem_cap[i] = match st.attack {
             Attack::Damage(d) if st.flurry => d,
             Attack::Unsummon(k) if k > 1 => k,
@@ -11277,7 +12031,7 @@ fn positions_exists_dfs(
         if is_ov && rem_cap[ai] == 0 {
             continue;
         }
-        let ring = attack_ring(t.cell, base.stats_for(base.side, atk[ai].1).range);
+        let ring = attack_ring(t.cell, base.effective_stats_at(atk[ai].0).range);
         let is_ex = can_exile & (1u128 << ai) != 0;
         if !is_ov {
             let (nti, nowed, nmin) = if dmg >= owed {
@@ -11521,7 +12275,7 @@ fn positions_dfs(
         if is_ov && rem_cap[ai] == 0 {
             continue;
         }
-        let ring = attack_ring(t.cell, base.stats_for(base.side, atk[ai].1).range);
+        let ring = attack_ring(t.cell, base.effective_stats_at(atk[ai].0).range);
         let is_ex = can_exile & (1u128 << ai) != 0;
         let (free, newly_locked) = if is_ov && locked_h[ai] != NO_CELL {
             let lh = locked_h[ai];
@@ -11812,7 +12566,8 @@ mod tests {
                                 if v == TARGET_UNSUMMON
                                     && s.base
                                         .piece_at(e)
-                                        .is_some_and(|(sd, u)| s.base.stats_for(sd, u).persistent)
+                                        .is_some()
+                                    && s.base.effective_stats_at(e).persistent
                                 {
                                     continue;
                                 }
@@ -15993,5 +16748,163 @@ mod realizer_zero_tests {
         assert!(post.piece_at(fe3).is_none());
         assert_eq!(EXACT_SAT_FALLBACK.load(Ordering::Relaxed), sat0);
         let _: NecroSpec = NECRO_FLURRY;
+    }
+}
+
+#[cfg(test)]
+mod spells_wave1_tests {
+    use std::sync::Arc;
+
+    use super::{
+        Stage, StepState, END_DUR_DONE_CHOICE, END_DUR_DRAIN_CHOICE, SETTLE_DISCARD_CHOICE,
+        SETTLE_PICK_OFFER_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE, SETTLE_USE_WELL_CHOICE,
+        SPELL_PHASE_S1_WELL, SPELL_PHASE_S3_OFFER,
+    };
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, WAVE1_SPELL_MASK};
+    use crate::units::{Unit, NECRO_BASIC, NECRO_MANA};
+
+    fn spell_post_state(mana: i8, hand: &[SpellId], water_cell: Option<u8>) -> MinionsState {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = water_cell.map_or(0, |c| 1u128 << c);
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = true;
+        s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(0, 1) as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[idx(4, 4) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[idx(4, 3) as usize] = encode_cell(1, Unit::GHOST);
+        if let Some(wc) = water_cell {
+            s.cells[wc as usize] = encode_cell(1, Unit::GHOST);
+        }
+        let mut sp = SpellState::empty_hands(WAVE1_SPELL_MASK, false, 77);
+        sp.mana = mana;
+        {
+            let c = sp.cold_mut();
+            for &id in hand {
+                c.hands[0][id as usize] += 1;
+            }
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s
+    }
+
+    #[test]
+    fn end_durations_phi_legality_water_ban_and_cantrip_pruning() {
+        // 1. Phi_0 < 0 (mana = -3, hand = [shield, protection], no mana_well => Phi_0 = -3 + 2 = -1 < 0):
+        //    Only END_DUR_DONE is legal (non-empty duration sets disallowed).
+        let s_neg = spell_post_state(-3, &[SpellId::Shield, SpellId::Protection], None);
+        let mut st_neg = StepState::begin(&s_neg, 1);
+        st_neg.stage = Stage::EndDurations;
+        st_neg.post = Some(Arc::new(s_neg));
+        let opts_neg = st_neg.spell_options();
+        assert_eq!(opts_neg, vec![(END_DUR_DONE_CHOICE, 0)]);
+        assert!(st_neg.spell_eval_ctx().is_some_and(|c| c.phi.phi_no < 0));
+
+        // 2. wing_clip banned on water target, allowed on land target; Necromancers untargetable.
+        let wc = idx(2, 2);
+        let s = spell_post_state(
+            3,
+            &[SpellId::WingClip, SpellId::Drain, SpellId::Shield],
+            Some(wc),
+        );
+        let mut st = StepState::begin(&s, 2);
+        st.stage = Stage::EndDurations;
+        st.post = Some(Arc::new(s));
+        let opts = st.spell_options();
+        assert!(opts.contains(&(END_DUR_DONE_CHOICE, 0)));
+        assert!(opts.contains(&(END_DUR_DRAIN_CHOICE, 0)));
+        // Shield targets friendly Zombie at idx(0,1), NEVER friendly Necromancer at idx(0,0).
+        let shield_choice = 1 + (SpellId::Shield as u8 - SpellId::Shield as u8);
+        assert!(opts.contains(&(shield_choice, idx(0, 1))));
+        assert!(!opts.contains(&(shield_choice, idx(0, 0))));
+        // WingClip targets enemy Ghost on land idx(4,3), NEVER water cell wc or enemy Necro idx(4,4).
+        let wc_choice = 1 + (SpellId::WingClip as u8 - SpellId::Shield as u8);
+        assert!(opts.contains(&(wc_choice, idx(4, 3))));
+        assert!(!opts.contains(&(wc_choice, wc)));
+        assert!(!opts.contains(&(wc_choice, idx(4, 4))));
+        // Sorted by (choice, cell).
+        assert!(opts.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn card_settlement_s1_s2_s3_and_pick_necro_mana() {
+        // S1: mana_well in hand with negative mana -> USE_WELL vs SKIP_WELL
+        let s = spell_post_state(
+            -1,
+            &[SpellId::ManaWell, SpellId::Shield, SpellId::Drain],
+            None,
+        );
+        let mut st = StepState::begin(&s, 3);
+        st.stage = Stage::CardSettlement;
+        st.spell_phase = SPELL_PHASE_S1_WELL;
+        st.post = Some(Arc::new(s));
+        let s1_opts = st.spell_options();
+        assert_eq!(
+            s1_opts,
+            vec![(SETTLE_USE_WELL_CHOICE, 0), (SETTLE_SKIP_OR_RANDOM_CHOICE, 0)]
+        );
+        // Choosing USE_WELL sets spec.spells.use_mana_well = 1; pre-existing drain debt (-1)
+        // is NOT erased by mana_well (`game.py:8612`), so S2 still settles the 1 remaining debt.
+        let used = st.spell_child(SETTLE_USE_WELL_CHOICE, 0);
+        assert_eq!(used.stage, Stage::CardSettlement);
+        assert_eq!(used.spec.spells.use_mana_well, 1);
+        // When debt comes from a cast spell (e.g. FreezeRay costing 1 with base mana = 0 -> mana_no=-1,
+        // mana_well=0 >= 0), choosing USE_WELL eliminates all debt and immediately advances the turn!
+        let s_cast = spell_post_state(
+            0,
+            &[SpellId::ManaWell, SpellId::FreezeRay, SpellId::Drain],
+            None,
+        );
+        let mut st_cast = StepState::begin(&s_cast, 30);
+        st_cast.stage = Stage::EndDurations;
+        st_cast.post = Some(Arc::new(s_cast));
+        let fr_choice = 1 + (SpellId::FreezeRay as u8 - SpellId::Shield as u8);
+        let after_fr = st_cast.spell_child(fr_choice, idx(4, 3));
+        let at_s1 = after_fr.spell_child(END_DUR_DONE_CHOICE, 0);
+        assert_eq!(at_s1.stage, Stage::CardSettlement);
+        let after_well = at_s1.spell_child(SETTLE_USE_WELL_CHOICE, 0);
+        assert_ne!(after_well.flipped, at_s1.flipped);
+        assert_eq!(after_well.done().spells.use_mana_well, 1);
+
+        // Choosing SKIP_WELL moves to S2 (debt = 1): offers voluntary non-cantrip discards + RANDOM_DEBT.
+        let skipped = st.spell_child(SETTLE_SKIP_OR_RANDOM_CHOICE, 0);
+        assert_eq!(skipped.stage, Stage::CardSettlement);
+        let s2_opts = skipped.spell_options();
+        assert!(s2_opts.contains(&(SETTLE_SKIP_OR_RANDOM_CHOICE, 0)));
+        assert!(s2_opts.contains(&(SETTLE_DISCARD_CHOICE, SpellId::Shield as u8)));
+        assert!(s2_opts.contains(&(SETTLE_DISCARD_CHOICE, SpellId::ManaWell as u8)));
+        // Cantrips (`Drain`) CANNOT be voluntarily discarded in S2!
+        assert!(!s2_opts.contains(&(SETTLE_DISCARD_CHOICE, SpellId::Drain as u8)));
+
+        // S3: distinct offered pair -> 2 choices.
+        let mut s_off = spell_post_state(2, &[], None);
+        s_off.spells.as_deref_mut().unwrap().cold_mut().offered =
+            Some((SpellId::Shield, SpellId::Weaken));
+        let mut st_off = StepState::begin(&s_off, 4);
+        st_off.stage = Stage::CardSettlement;
+        st_off.spell_phase = SPELL_PHASE_S3_OFFER;
+        st_off.post = Some(Arc::new(s_off));
+        assert_eq!(
+            st_off.spell_options(),
+            vec![
+                (SETTLE_PICK_OFFER_CHOICE, SpellId::Shield as u8),
+                (SETTLE_PICK_OFFER_CHOICE, SpellId::Weaken as u8),
+            ]
+        );
+
+        // PickNecro under spells_enabled offers 7 slots (0..7) including NECRO_MANA (slot 6).
+        let mut s_pn = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_adv_necro_sel(true)
+            .with_necro_pick_pending([true, false])
+            .with_spells_wave1(99);
+        s_pn.necros = [NECRO_BASIC, NECRO_MANA];
+        let st_pn = StepState::begin(&s_pn, 5);
+        assert_eq!(st_pn.stage, Stage::PickNecro);
+        assert_eq!(st_pn.raw_options(), vec![0, 1, 2, 3, 4, 5, 6]);
     }
 }

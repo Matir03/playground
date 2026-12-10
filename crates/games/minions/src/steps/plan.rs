@@ -184,9 +184,9 @@ pub(super) fn plan_realize_scaled_exile(
         if has(decided, f) {
             decided_list.push(f);
         }
-        let (fsd, u) = base.piece_at(f).expect("friend");
+        let _ = base.piece_at(f).expect("friend");
         if base.can_move_piece(f) {
-            let st = base.stats_for(fsd, u);
+            let st = base.effective_stats_at(f);
             let pass = if st.flying { FULL } else { FULL & !base.water };
             reach_area |= reachable(bit(f), st.speed, pass);
         }
@@ -311,12 +311,12 @@ fn kill_sets(
     let atk_all = attackers_exile(base, spec, decided, 0, open, b.allow_exile);
     let unsummoner = atk_all
         .iter()
-        .any(|&(_, u, _)| matches!(base.stats_for(base.side, u).attack, Attack::Unsummon(_)));
+        .any(|&(c, _, _)| matches!(base.effective_stats_at(c).attack, Attack::Unsummon(_)));
     let mut filt_extras = CellList::new();
     for &e in extras {
         if atk_all
             .iter()
-            .any(|&(_, u, ends)| ends & attack_ring(e, base.stats_for(base.side, u).range) != 0)
+            .any(|&(c, _, ends)| ends & attack_ring(e, base.effective_stats_at(c).range) != 0)
         {
             filt_extras.push(e);
         }
@@ -336,8 +336,7 @@ fn kill_sets(
             let mut combos: usize = 1;
             for (j, &i) in idx.iter().enumerate() {
                 let e = filt_extras[i];
-                let (esd, u) = base.piece_at(e).expect("enemy");
-                let uns = !base.stats_for(esd, u).persistent && unsummoner;
+                let uns = !base.effective_stats_at(e).persistent && unsummoner;
                 can_unsummon[j] = uns;
                 if uns {
                     combos = combos.saturating_mul(2);
@@ -439,7 +438,7 @@ fn placements(
     let mut overlap_multi: u128 = 0;
     let mut is_multi_idx = [false; NUM_CELLS];
     for (i, &(c, u, ends)) in atk.iter().take(n_atk).enumerate() {
-        atk_range[i] = base.stats_for(base.side, u).range;
+        atk_range[i] = base.effective_stats_at(c).range;
         if let Some(cap) = is_multi_unit_at(base, c, u) {
             rem_cap[i] = cap;
             is_multi_idx[i] = true;
@@ -622,8 +621,8 @@ fn lethal_capacity(
         let mut nd = 0usize;
         let mut exile_sum = 0u32;
         for &(ai, d) in &t.reach {
-            let (_, u, ends) = atk[ai];
-            let ring = attack_ring(t.cell, base.stats_for(base.side, u).range);
+            let (ac, _, ends) = atk[ai];
+            let ring = attack_ring(t.cell, base.effective_stats_at(ac).range);
             if ends & ring == 0 {
                 continue;
             }
@@ -1073,8 +1072,7 @@ fn relocate(
     }
     b.nodes -= 1;
     let f = displaced[pos];
-    let (fsd, u) = base.piece_at(f).expect("friend");
-    let st = base.stats_for(fsd, u);
+    let st = base.effective_stats_at(f);
     if base.can_move_piece(f) {
         let pass = if st.flying {
             FULL

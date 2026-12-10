@@ -6357,7 +6357,9 @@ pub fn query_of(root: &Root, s: &StepState) -> Query {
     let (nf, nm) = match s.stage {
         Stage::Fates => (s.idx, 0),
         Stage::Moves => (s.enemies.len(), s.idx),
-        Stage::Spawns | Stage::Terminal => (s.enemies.len(), s.friends.len()),
+        Stage::Spawns | Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => {
+            (s.enemies.len(), s.friends.len())
+        }
         Stage::PickNecro => (0, 0),
     };
     for &c in &s.enemies[..nf] {

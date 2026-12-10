@@ -36,14 +36,20 @@
 use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
 use crate::game::{byte_mask, cell_side, cell_unit, MinionsState, EXHAUSTED, MAX_TURNS};
 use crate::map::{NO_CELL, NUM_CELLS};
-use crate::steps::{write_mp_scalars, Stage, StepState, MAX_ACTIVE, N_SCALARS};
+use crate::spells::{
+    encode_rdur_cell, multiset_total, SpellId, SpellTurnSpec, UnitDur, NUM_SPELLS, RDUR_CHANNELS,
+    RSPELL_CHANNELS,
+};
+use crate::steps::{
+    write_mp_scalars, SpellEvalCtx, Stage, StepState, MAX_ACTIVE, N_SCALARS,
+};
 use crate::turn::{
     move_dest_opt, TurnSpec, MOVE_EXILE, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY,
     TARGET_UNSUMMON,
 };
 use crate::units::{
-    RosterRef, Unit, BUYABLE, D_UNIT, LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, MAX_ROSTER_SLOTS,
-    NUM_BUYABLE, NUM_UNITS, N_ADV_NECROS,
+    RosterRef, Unit, BUYABLE, D_UNIT, D_UNIT_SPELLS, LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS,
+    MAX_ROSTER_SLOTS, NUM_BUYABLE, NUM_UNITS, N_ADV_NECROS,
 };
 
 pub const LV_UNITS: usize = 0;
@@ -119,18 +125,38 @@ pub const PICK_NECRO_OFF: usize = NET_SLOTS_ARB_K67;
 pub const PICK_NECRO_SLOTS: usize = N_ADV_NECROS;
 /// Extended arbitrary-roster (`arb24` + `adv_necro_sel`) output slots per cell (`73 = 67 + 6`).
 pub const NET_SLOTS_ARB_K73: usize = PICK_NECRO_OFF + PICK_NECRO_SLOTS;
-/// Current maximum arbitrary-roster (`arb24`) output slots per cell (`k73`).
-pub const NET_SLOTS_ARB: usize = NET_SLOTS_ARB_K73;
+/// Spell Era `Stage::EndDurations` `Done` global output slot (`75`, after 8 PickNecro slots `67..75`).
+pub const END_DUR_DONE_SLOT: usize = 75;
+/// Spell Era Wave-1 Cat 4a spatial duration slots (`76..86`, `SpellId 27..37`).
+pub const END_DUR_CAT4A_BASE: usize = 76;
+/// Spell Era Wave-1 Cat 4b global `drain` slot (`86`, `SpellId::Drain = 37`).
+pub const END_DUR_DRAIN_SLOT: usize = 86;
+/// Spell Era Cat 4c reserved spatial duration slots (`87..93`).
+pub const END_DUR_CAT4C_BASE: usize = 87;
+/// Spell Era `Stage::CardSettlement` global slots (`93..98`).
+pub const SETTLE_USE_MANA_WELL_SLOT: usize = 93;
+pub const SETTLE_SKIP_MANA_WELL_SLOT: usize = 94;
+pub const SETTLE_DISCARD_SPELL_SLOT: usize = 95;
+pub const SETTLE_PICK_OFFER_SLOT: usize = 96;
+pub const SETTLE_ALT_CARD_SLOT: usize = 97;
+/// Spell Era Wave-1 arbitrary-roster output slots per cell (`k98`).
+pub const NET_SLOTS_ARB_K98: usize = 98;
+/// Current maximum arbitrary-roster (`arb24`) output slots per cell (`k98`).
+pub const NET_SLOTS_ARB: usize = NET_SLOTS_ARB_K98;
 /// Legacy arbitrary-roster global scalar vector width (`s18`).
 pub const N_GLOBAL_SCALARS_S18: usize = 18;
 /// Legacy arbitrary-roster global scalar vector width (`s22` with 4 Necro economy scalars).
 pub const N_GLOBAL_SCALARS_S22: usize = 22;
 /// Extended arbitrary-roster global scalar vector width (`s36` = `s22` + `used_me[6]` + `used_opp[6]` + `pending[2]`).
 pub const N_GLOBAL_SCALARS_S36: usize = 36;
-/// Current arbitrary-roster global scalar vector width (`rscal` / `nscal`, `s36`).
-pub const N_GLOBAL_SCALARS: usize = N_GLOBAL_SCALARS_S36;
+/// Spell Era arbitrary-roster global scalar vector width (`s50` = `s36` + 14 spell scalars).
+pub const N_GLOBAL_SCALARS_S50: usize = 50;
+/// Current arbitrary-roster global scalar vector width (`rscal` / `nscal`, `s50`).
+pub const N_GLOBAL_SCALARS: usize = N_GLOBAL_SCALARS_S50;
 /// Static per-slot input width for `RosterT0Net` (`[stat_vec(15), can_buy_me, can_buy_opp]`).
 pub const ROSTER_STATIC_DIM: usize = D_UNIT + 2;
+/// Static per-slot input width for Spell Era `RosterT0Net` (`[stat_vec(16), can_buy_me, can_buy_opp]`).
+pub const ROSTER_STATIC_DIM_SPELLS: usize = D_UNIT_SPELLS + 2;
 /// Arbitrary-roster (`arb24`) turn-start board planes (`2 * D_UNIT + 2 = 32`).
 pub const ARB_BOARD_PLANES: usize = 2 * D_UNIT + 2;
 /// Arbitrary-roster (`arb24`) T2 node board planes (`3 * D_UNIT + 8 = 53`).
@@ -174,6 +200,8 @@ pub fn net_slot_for(lv_slots: usize, stage: Stage, choice: u8) -> u8 {
         Stage::Moves => MOVE_OFF,
         Stage::Spawns | Stage::Terminal => SPAWN_OFF,
         Stage::PickNecro => PICK_NECRO_OFF,
+        Stage::EndDurations => END_DUR_DONE_SLOT,
+        Stage::CardSettlement => SETTLE_USE_MANA_WELL_SLOT,
     };
     (off + choice as usize) as u8
 }
@@ -203,7 +231,9 @@ fn decided_of(s: &StepState) -> Decided<'_> {
             all(&s.friends),
             all(&s.spawn_cells[..s.idx]),
         ),
-        Stage::Terminal => (all(&s.enemies), all(&s.friends), all(&s.spawn_cells)),
+        Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => {
+            (all(&s.enemies), all(&s.friends), all(&s.spawn_cells))
+        }
         Stage::PickNecro => (0, 0, 0),
     };
     Decided {
@@ -1129,8 +1159,12 @@ pub struct ArbTurnInputs {
     pub rterr: [u8; NUM_CELLS],
     /// Mover-relative `[me, opp]` reinforcement counts for variable roster slots `0..23`.
     pub rreinf: [[u8; 2]; MAX_ROSTER_SLOTS],
-    /// 22 mover-relative global scalars (`rscal[9..12] == 0.0` at turn start; `rscal[18..22]` are Necro economy).
+    /// 50 mover-relative global scalars (`rscal[9..12] == 0.0` & `rscal[46..48] == 0.0` at turn start).
     pub rscal: [f32; N_GLOBAL_SCALARS],
+    /// Mover-observable-ONLY spell counts `[my_hand, pub_spent, my_passed, offer_mask]` (`[4, 46]`).
+    pub rspell: [[u8; NUM_SPELLS]; RSPELL_CHANNELS],
+    /// Turn-start active board durations `[def_shift, def_add.min(255), atk_red, flags]` (`[CELLS, 4]`).
+    pub rdur: [[u8; RDUR_CHANNELS]; NUM_CELLS],
 }
 
 /// Compact mover-relative lattice-node inputs for `arb24` (`tier2.onnx` / `MLA2` / `MLAE`).
@@ -1142,8 +1176,12 @@ pub struct ArbNodeInputs {
     pub nflags: [u8; NUM_CELLS],
     /// Mover-relative `[me, opp]` projected reinforcement counts for variable roster slots `0..23`.
     pub nreinf: [[u8; 2]; MAX_ROSTER_SLOTS],
-    /// 22 mover-relative projected global + stage + MP + Necro economy scalars.
+    /// 50 mover-relative projected global + stage + MP + Necro + spell scalars.
     pub nscal: [f32; N_GLOBAL_SCALARS],
+    /// Projected mover-observable-ONLY spell counts (`[4, 46]`).
+    pub nspell: [[u8; NUM_SPELLS]; RSPELL_CHANNELS],
+    /// Newly cast EOT durations this turn (`[CELLS, 4]`, closed-form canonical; all-zero before `EndDurations`).
+    pub ndur: [[u8; RDUR_CHANNELS]; NUM_CELLS],
 }
 
 /// Precomputed turn-start board summary & [`ArbTurnInputs`] shared across sibling
@@ -1188,11 +1226,46 @@ pub fn roster_static_of(
     out
 }
 
+/// Build `rtbl: [[f32; D_UNIT_SPELLS]; 24]` raw 16-dim unit stat vectors (incl. `ward`).
+pub fn roster_tbl_of_16(roster: RosterRef) -> [[f32; D_UNIT_SPELLS]; MAX_ROSTER_SLOTS] {
+    let mut out = [[0.0f32; D_UNIT_SPELLS]; MAX_ROSTER_SLOTS];
+    for (s, row) in out.iter_mut().enumerate() {
+        *row = roster.slot_def(s as u8).to_stat_vec_16();
+    }
+    out
+}
+
+/// Build `roster_static: [[f32; ROSTER_STATIC_DIM_SPELLS]; 24]` for Spell Era `RosterT0Net` (`d_unit=16`).
+pub fn roster_static_of_16(
+    roster: RosterRef,
+    avail_me: u32,
+    avail_opp: u32,
+) -> [[f32; ROSTER_STATIC_DIM_SPELLS]; MAX_ROSTER_SLOTS] {
+    let mut out = [[0.0f32; ROSTER_STATIC_DIM_SPELLS]; MAX_ROSTER_SLOTS];
+    for (s, row) in out.iter_mut().enumerate() {
+        let def = roster.slot_def(s as u8);
+        let sv = def.to_stat_vec_16();
+        row[..D_UNIT_SPELLS].copy_from_slice(&sv);
+        if def.is_occupied() {
+            let bit_i = 2 + s;
+            row[D_UNIT_SPELLS] = f32::from(u8::from(((avail_me >> bit_i) & 1) != 0));
+            row[D_UNIT_SPELLS + 1] = f32::from(u8::from(((avail_opp >> bit_i) & 1) != 0));
+        }
+    }
+    out
+}
+
 /// Build `rnecro: [[f32; D_UNIT]; 2]` (`[necro_me, necro_opp]`) in mover-relative perspective
 /// (exact parity with `python/minions_lattice_learner.py` `rnecro: [B, 2, d_unit]`).
 #[inline]
 pub fn necro_vecs_of(base: &MinionsState) -> [[f32; D_UNIT]; 2] {
     [base.necros[0].stat_vec(), base.necros[1].stat_vec()]
+}
+
+/// Build `rnecro: [[f32; D_UNIT_SPELLS]; 2]` for Spell Era `d_unit=16`.
+#[inline]
+pub fn necro_vecs_of_16(base: &MinionsState) -> [[f32; D_UNIT_SPELLS]; 2] {
+    [base.necros[0].stat_vec_16(), base.necros[1].stat_vec_16()]
 }
 
 #[inline]
@@ -1220,6 +1293,137 @@ fn write_arb_necro_scalars(base: &MinionsState, sc: &mut [f32; N_GLOBAL_SCALARS]
     }
     sc[34] = f32::from(u8::from(base.necro_pick_pending[0]));
     sc[35] = f32::from(u8::from(base.necro_pick_pending[1]));
+    // Spell Era extra scalars `sc[36..50]` (zero-leak: reads ONLY `observable_spell_view()`!).
+    sc[36] = f32::from((base.necros_used[0] >> 6) & 1);
+    sc[37] = f32::from((base.necros_used[0] >> 7) & 1);
+    sc[38] = f32::from((base.necros_used[1] >> 6) & 1);
+    sc[39] = f32::from((base.necros_used[1] >> 7) & 1);
+    if let Some(obs) = base.observable_spell_view() {
+        sc[40] = f32::from(obs.mana) / 5.0;
+        sc[41] = f32::from(u8::from(obs.inf_mana));
+        sc[42] = f32::from(obs.mana_drains[0]) / 2.0;
+        sc[43] = f32::from(obs.mana_drains[1]) / 2.0;
+        sc[44] = f32::from(obs.opp_hand_size) / 10.0;
+        sc[45] = f32::from(obs.my_hand_size()) / 10.0;
+    } else {
+        sc[40..46].fill(0.0);
+    }
+    sc[46] = 0.0;
+    sc[47] = 0.0;
+    sc[48] = f32::from(u8::from(base.necros[0].def.is_inf_mana()));
+    sc[49] = f32::from(u8::from(base.necros[1].def.is_inf_mana()));
+}
+
+/// Encode turn-start `(rspell, rdur)` strictly from `base.observable_spell_view()` (zero leak).
+fn encode_root_spell_tensors(
+    base: &MinionsState,
+) -> (
+    [[u8; NUM_SPELLS]; RSPELL_CHANNELS],
+    [[u8; RDUR_CHANNELS]; NUM_CELLS],
+) {
+    let Some(obs) = base.observable_spell_view() else {
+        return ([[0; NUM_SPELLS]; RSPELL_CHANNELS], [[0; RDUR_CHANNELS]; NUM_CELLS]);
+    };
+    let rspell = obs.encode_rspell();
+    let mut rdur = [[0u8; RDUR_CHANNELS]; NUM_CELLS];
+    for c in 0..NUM_CELLS {
+        let dur = obs.unit_durs[c];
+        if !dur.is_empty() {
+            if let Some((sd, u)) = base.piece_at(c as u8) {
+                rdur[c] = encode_rdur_cell(&base.stats_for(sd, u), &dur);
+            }
+        }
+    }
+    (rspell, rdur)
+}
+
+/// Project mover-observable spell scalars (`sc[40..48]`), `nspell`, and closed-form canonical `ndur`
+/// through `sp_spec` for a lattice node (`EndDurations`/`CardSettlement`) or complete declaration (`MLAE`).
+fn project_node_spells(
+    base: &MinionsState,
+    board_for_durs: &MinionsState,
+    sp_spec: &SpellTurnSpec,
+    stage: Stage,
+    include_settlement: bool,
+    apply_offer_pick: bool,
+    sc: &mut [f32; N_GLOBAL_SCALARS],
+    nspell: &mut [[u8; NUM_SPELLS]; RSPELL_CHANNELS],
+    ndur: &mut [[u8; RDUR_CHANNELS]; NUM_CELLS],
+) {
+    sc[46] = f32::from(u8::from(stage == Stage::EndDurations));
+    sc[47] = f32::from(u8::from(stage == Stage::CardSettlement));
+    let Some(obs) = base.observable_spell_view() else {
+        return;
+    };
+    *nspell = obs.encode_rspell();
+    if sp_spec.is_empty() && !stage.is_spell_stage() {
+        return;
+    }
+    let Some(ctx) = SpellEvalCtx::from_post(board_for_durs, sp_spec, include_settlement) else {
+        return;
+    };
+    let mut my_hand = ctx.rem_hand;
+    let mut pub_spent = obs.pub_spent;
+    let mut my_passed = obs.my_passed;
+    let mut offer_mask = nspell[3];
+    let mut extra_drains = 0u16;
+    for dc in sp_spec.durs_slice() {
+        if let Some(sp) = dc.spell_id() {
+            pub_spent[sp.index()] = pub_spent[sp.index()].saturating_add(1);
+            if sp == SpellId::Drain {
+                extra_drains += 1;
+            }
+        }
+    }
+    if include_settlement {
+        if sp_spec.use_mana_well != 0 {
+            let mw = SpellId::ManaWell.index();
+            pub_spent[mw] = pub_spent[mw].saturating_add(1);
+        }
+        for &d_id in sp_spec.discards_slice() {
+            if (d_id as usize) < NUM_SPELLS {
+                pub_spent[d_id as usize] = pub_spent[d_id as usize].saturating_add(1);
+            }
+        }
+    }
+    if apply_offer_pick && sp_spec.pick_offer != 0 {
+        if let Some((a, b)) = obs.offered {
+            let (kept, passed) = if sp_spec.pick_offer == 2 {
+                (b, a)
+            } else {
+                (a, b)
+            };
+            my_hand[kept.index()] = my_hand[kept.index()].saturating_add(1);
+            my_passed[passed.index()] = my_passed[passed.index()].saturating_add(1);
+            offer_mask = [0; NUM_SPELLS];
+        }
+    }
+    *nspell = [my_hand, pub_spent, my_passed, offer_mask];
+
+    let turn_local_inf = obs.inf_mana || (include_settlement && sp_spec.use_mana_well != 0);
+    sc[40] = ctx.cur_mana as f32 / 5.0;
+    sc[41] = f32::from(u8::from(turn_local_inf));
+    sc[42] = f32::from(obs.mana_drains[0]) / 2.0;
+    sc[43] = f32::from(obs.mana_drains[1].saturating_add(extra_drains.min(255) as u8)) / 2.0;
+    sc[44] = f32::from(obs.opp_hand_size) / 10.0;
+    sc[45] = f32::from(multiset_total(&my_hand)) / 10.0;
+
+    let durs = sp_spec.durs_slice();
+    if !durs.is_empty() {
+        let mut seen: Bb = 0;
+        for dc in durs {
+            let c = dc.target;
+            if c == NO_CELL || (c as usize) >= NUM_CELLS || has(seen, c) {
+                continue;
+            }
+            seen |= bit(c);
+            if let Some((sd, u)) = board_for_durs.piece_at(c) {
+                let base_st = board_for_durs.stats_for(sd, u);
+                let new_dur = UnitDur::eval_canonical_multiset(&base_st, UnitDur::EMPTY, durs, c);
+                ndur[c as usize] = encode_rdur_cell(&base_st, &new_dur);
+            }
+        }
+    }
 }
 
 #[inline]
@@ -1342,12 +1546,16 @@ pub(crate) fn precompute_arb_base(base: &MinionsState) -> ArbBasePrecomp {
     rscal[8] = (my_gy - opp_gy) as f32 / 4.0;
     write_arb_mp_scalars(base, &mut rscal);
 
+    let (rspell, rdur) = encode_root_spell_tensors(base);
+
     ArbBasePrecomp {
         turn: ArbTurnInputs {
             rboard,
             rterr,
             rreinf,
             rscal,
+            rspell,
+            rdur,
         },
         board_nw,
         my_bb,
@@ -1975,8 +2183,12 @@ fn arb_post_only_scalars(
     sc[7] = opp_esc as f32 / 6.0;
     sc[8] = gy_diff as f32 / 4.0;
     sc[9] = 0.0;
-    sc[10] = 1.0;
-    sc[11] = s.spawn_cells.len().saturating_sub(s.idx) as f32 / 10.0;
+    sc[10] = f32::from(u8::from(s.stage == Stage::Spawns));
+    sc[11] = if s.stage == Stage::Spawns {
+        s.spawn_cells.len().saturating_sub(s.idx) as f32 / 10.0
+    } else {
+        0.0
+    };
 }
 
 /// Build mover-relative [`ArbNodeInputs`] reusing a precomputed [`ArbBasePrecomp`].
@@ -1986,9 +2198,26 @@ pub(crate) fn arb_node_inputs_with_base(s: &StepState, pre: &ArbBasePrecomp) -> 
     let mut nflags = [0u8; NUM_CELLS];
     let mut nreinf = [[0u8; 2]; MAX_ROSTER_SLOTS];
     let mut nscal = [0.0f32; N_GLOBAL_SCALARS];
-    if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
+    let mut nspell = pre.turn.rspell;
+    let mut ndur = [[0u8; RDUR_CHANNELS]; NUM_CELLS];
+    if let (Stage::Spawns | Stage::EndDurations | Stage::CardSettlement, Some(p)) =
+        (s.stage, s.post.as_ref())
+    {
         arb_decided_arrays(&s.base, &d, &mut nfinal, &mut nflags);
         arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
+        if s.base.spells_enabled {
+            project_node_spells(
+                &s.base,
+                p,
+                &s.spec.spells,
+                s.stage,
+                s.stage == Stage::CardSettlement,
+                false,
+                &mut nscal,
+                &mut nspell,
+                &mut ndur,
+            );
+        }
     } else {
         arb_decided_and_scalars_with_board(
             &s.base,
@@ -2013,6 +2242,8 @@ pub(crate) fn arb_node_inputs_with_base(s: &StepState, pre: &ArbBasePrecomp) -> 
         nflags,
         nreinf,
         nscal,
+        nspell,
+        ndur,
     }
 }
 
@@ -2023,9 +2254,29 @@ pub fn arb_node_inputs(s: &StepState) -> ArbNodeInputs {
     let mut nflags = [0u8; NUM_CELLS];
     let mut nreinf = [[0u8; 2]; MAX_ROSTER_SLOTS];
     let mut nscal = [0.0f32; N_GLOBAL_SCALARS];
-    if let (Stage::Spawns, Some(p)) = (s.stage, s.post.as_ref()) {
+    let mut nspell = s
+        .base
+        .observable_spell_view()
+        .map_or([[0u8; NUM_SPELLS]; RSPELL_CHANNELS], |o| o.encode_rspell());
+    let mut ndur = [[0u8; RDUR_CHANNELS]; NUM_CELLS];
+    if let (Stage::Spawns | Stage::EndDurations | Stage::CardSettlement, Some(p)) =
+        (s.stage, s.post.as_ref())
+    {
         arb_decided_arrays(&s.base, &d, &mut nfinal, &mut nflags);
         arb_post_only_scalars(s, p, &mut nreinf, &mut nscal);
+        if s.base.spells_enabled {
+            project_node_spells(
+                &s.base,
+                p,
+                &s.spec.spells,
+                s.stage,
+                s.stage == Stage::CardSettlement,
+                false,
+                &mut nscal,
+                &mut nspell,
+                &mut ndur,
+            );
+        }
     } else {
         arb_decided_and_scalars_with_board(
             &s.base,
@@ -2043,6 +2294,8 @@ pub fn arb_node_inputs(s: &StepState) -> ArbNodeInputs {
         nflags,
         nreinf,
         nscal,
+        nspell,
+        ndur,
     }
 }
 
@@ -2064,6 +2317,11 @@ pub fn arb_decl_inputs(start: &StepState, spec: &TurnSpec) -> ArbNodeInputs {
     let mut nflags = [0u8; NUM_CELLS];
     let mut nreinf = [[0u8; 2]; MAX_ROSTER_SLOTS];
     let mut nscal = [0.0f32; N_GLOBAL_SCALARS];
+    let mut nspell = start
+        .base
+        .observable_spell_view()
+        .map_or([[0u8; NUM_SPELLS]; RSPELL_CHANNELS], |o| o.encode_rspell());
+    let mut ndur = [[0u8; RDUR_CHANNELS]; NUM_CELLS];
     arb_decided_and_scalars_with_board(
         &start.base,
         &d,
@@ -2073,11 +2331,39 @@ pub fn arb_decl_inputs(start: &StepState, spec: &TurnSpec) -> ArbNodeInputs {
         &mut nreinf,
         &mut nscal,
     );
+    if start.base.spells_enabled {
+        // Build lightweight post-move/spawn board projection for closed-form canonical `ndur`
+        // (spells target surviving enemy minions or final friendly minions/spawns).
+        let mut proj = start.base.state.clone();
+        for c in 0..NUM_CELLS {
+            let nf = nfinal[c];
+            if nf != 0 {
+                proj.cells[c] = nf;
+            } else if proj.cells[c] != 0 && proj.cells[c] <= NUM_UNITS as u8 {
+                proj.cells[c] = 0;
+            } else if (nflags[c] & (NFLAG_KILL | NFLAG_UNSUMMON)) != 0 {
+                proj.cells[c] = 0;
+            }
+        }
+        project_node_spells(
+            &start.base,
+            &proj,
+            &spec.spells,
+            Stage::Terminal,
+            true,
+            true,
+            &mut nscal,
+            &mut nspell,
+            &mut ndur,
+        );
+    }
     ArbNodeInputs {
         nfinal,
         nflags,
         nreinf,
         nscal,
+        nspell,
+        ndur,
     }
 }
 
@@ -3358,7 +3644,8 @@ mod tests {
         assert_eq!(NET_SLOTS, 47);
         assert_eq!(NET_SLOTS_ARB_K67, 67);
         assert_eq!(NET_SLOTS_ARB_K73, 73);
-        assert_eq!(NET_SLOTS_ARB, 73);
+        assert_eq!(NET_SLOTS_ARB_K98, 98);
+        assert_eq!(NET_SLOTS_ARB, 98);
         assert_eq!(EXILE_SLOT_ARB, 66);
     }
 
@@ -3908,7 +4195,8 @@ mod tests {
         assert_eq!(N_GLOBAL_SCALARS_S18, 18);
         assert_eq!(N_GLOBAL_SCALARS_S22, 22);
         assert_eq!(N_GLOBAL_SCALARS_S36, 36);
-        assert_eq!(N_GLOBAL_SCALARS, 36);
+        assert_eq!(N_GLOBAL_SCALARS_S50, 50);
+        assert_eq!(N_GLOBAL_SCALARS, 50);
         for cat in &NECRO_CATALOG {
             let mut st = MinionsState::with_bid(3);
             st.necros = [cat.spec, NECRO_BASIC];
@@ -4025,14 +4313,15 @@ mod exile_tests {
         arb_node_inputs, arb_node_inputs_with_base, arb_turn_inputs, decided_of, net_slot,
         net_slot_for, node_features_ver, precompute_arb_base, precompute_base, v2_board_scalars,
         v2_board_scalars_from_summary, EXILE_SLOT, LV_DECIDED, LV_FINAL, LV_PLANES_V2, NET_SLOTS,
-        NET_SLOTS_ARB_K67, NET_SLOTS_ARB_K73, NET_SLOTS_V46,
+        NET_SLOTS_ARB_K67, NET_SLOTS_ARB_K73, NET_SLOTS_ARB_K98, NET_SLOTS_V46,
     };
     use crate::bitboard::bit;
     use crate::game::{MinionsState, PHASE_ATTACK};
     use crate::map::{idx, N, NUM_CELLS};
+    use crate::spells::{SpellId, NUM_SPELLS};
     use crate::steps::{Stage, StepState, N_SCALARS};
     use crate::turn::MOVE_EXILE;
-    use crate::units::{Unit, NUM_UNITS, N_ADV_NECROS};
+    use crate::units::{Unit, NECRO_BASIC, NECRO_MANA, NUM_UNITS, N_ADV_NECROS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
         s.cells[c as usize] = 1 + u.0 + NUM_UNITS as u8 * side;
@@ -4202,5 +4491,74 @@ mod exile_tests {
         for k in 0..N_ADV_NECROS as u8 {
             assert_eq!(net_slot_for(NET_SLOTS_ARB_K73, Stage::PickNecro, k), 67 + k);
         }
+    }
+
+    #[test]
+    fn spells_s50_k98_zero_leak_and_slot_mapping() {
+        let mut s1 = MinionsState::with_bid(0)
+            .with_necros([NECRO_MANA, NECRO_BASIC])
+            .with_spells_wave1(0xABCD_1234);
+        let sp = s1.spells.as_deref_mut().expect("spell state");
+        sp.mana = -1;
+        sp.mana_drains = [1, 2];
+        let c = sp.cold_mut();
+        c.hands[0] = [0; NUM_SPELLS];
+        c.hands[0][SpellId::Shield as usize] = 2;
+        c.hands[0][SpellId::Weaken as usize] = 1;
+        c.hands[1] = [0; NUM_SPELLS];
+        c.hands[1][SpellId::FreezeRay as usize] = 2;
+        c.hands[1][SpellId::ManaWell as usize] = 1;
+        c.passed[1] = [0; NUM_SPELLS];
+        c.passed[1][SpellId::Drain as usize] = 2;
+        c.pub_passed_cnt[1] = 2;
+        c.offered = Some((SpellId::Shield, SpellId::Drain));
+
+        // Perturb ONLY opponent hidden state (`hands[1]` identities with same size, `passed[1]`,
+        // `deck_counts`, `deck_seed`): ArbTurnInputs and ArbNodeInputs MUST be bit-identical!
+        let mut s2 = s1.clone();
+        {
+            let c2 = s2.spells.as_deref_mut().unwrap().cold_mut();
+            c2.hands[1] = [0; NUM_SPELLS];
+            c2.hands[1][SpellId::Protection as usize] = 2;
+            c2.hands[1][SpellId::WingClip as usize] = 1;
+            c2.passed[1] = [0; NUM_SPELLS];
+            c2.passed[1][SpellId::Shackle as usize] = 2;
+            c2.deck_counts = [0; NUM_SPELLS];
+            c2.deck_counts[SpellId::Lumbering as usize] = 7;
+            c2.deck_seed = 0xDEAD_BEEF_CAFE_BABE;
+        }
+        let t1 = arb_turn_inputs(&s1);
+        let t2 = arb_turn_inputs(&s2);
+        assert_eq!(t1, t2, "ArbTurnInputs leaked opponent hidden spell state!");
+
+        let st1 = StepState::begin(&s1, 0);
+        let st2 = StepState::begin(&s2, 0);
+        let n1 = arb_node_inputs(&st1);
+        let n2 = arb_node_inputs(&st2);
+        assert_eq!(n1, n2, "ArbNodeInputs leaked opponent hidden spell state!");
+
+        // Verify s50 scalar positions 36..50 and zero stage leakage at turn start.
+        assert_eq!(t1.rscal[36], 1.0); // NECRO_MANA used bit 6 on side 0
+        assert_eq!(t1.rscal[40], -1.0 / 5.0);
+        assert_eq!(t1.rscal[41], 0.0);
+        assert_eq!(t1.rscal[42], 0.5);
+        assert_eq!(t1.rscal[43], 1.0);
+        assert_eq!(t1.rscal[44], 0.3);
+        assert_eq!(t1.rscal[45], 0.3);
+        assert_eq!(t1.rscal[46], 0.0);
+        assert_eq!(t1.rscal[47], 0.0);
+        assert_eq!(t1.rscal[48], 1.0);
+        assert_eq!(t1.rscal[49], 0.0);
+
+        // Verify k98 slot layout matches minions_lattice_learner.py exactly.
+        assert_eq!(net_slot_for(NET_SLOTS_ARB_K98, Stage::PickNecro, 6), 73);
+        assert_eq!(net_slot_for(NET_SLOTS_ARB_K98, Stage::EndDurations, 0), 75);
+        assert_eq!(net_slot_for(NET_SLOTS_ARB_K98, Stage::EndDurations, 1), 76);
+        assert_eq!(net_slot_for(NET_SLOTS_ARB_K98, Stage::EndDurations, 10), 85);
+        assert_eq!(net_slot_for(NET_SLOTS_ARB_K98, Stage::EndDurations, 11), 86);
+        assert_eq!(net_slot_for(NET_SLOTS_ARB_K98, Stage::CardSettlement, 0), 93);
+        assert_eq!(net_slot_for(NET_SLOTS_ARB_K98, Stage::CardSettlement, 1), 94);
+        assert_eq!(net_slot_for(NET_SLOTS_ARB_K98, Stage::CardSettlement, 2), 95);
+        assert_eq!(net_slot_for(NET_SLOTS_ARB_K98, Stage::CardSettlement, 3), 96);
     }
 }

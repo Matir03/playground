@@ -82,7 +82,7 @@ fn own_bucket(s: &StepState) -> usize {
         Stage::Fates => 0,
         Stage::Moves => 1,
         Stage::Spawns => 2,
-        Stage::Terminal | Stage::PickNecro => 3,
+        Stage::Terminal | Stage::PickNecro | Stage::EndDurations | Stage::CardSettlement => 3,
     }
 }
 
@@ -145,7 +145,9 @@ impl T2Route {
             Stage::Fates => self.stages[0],
             Stage::Moves => self.stages[1],
             Stage::Spawns => self.stages[2],
-            Stage::Terminal | Stage::PickNecro => false,
+            Stage::Terminal | Stage::PickNecro | Stage::EndDurations | Stage::CardSettlement => {
+                false
+            }
         };
         on && !(crate::lattice::flip_applies("nnue") && crate::lattice::flip_arm() == 0)
     }

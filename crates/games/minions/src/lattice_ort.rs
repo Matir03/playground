@@ -58,23 +58,28 @@ use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, Pending, Trunk, ValueOut
 #[cfg(test)]
 use crate::lview::N_GLOBAL_SCALARS;
 use crate::lview::{
-    arb_node_inputs_with_base, net_slot_for, node_features_ver,
-    node_features_with_base, precompute_arb_base, precompute_base, roster_static_of, roster_tbl_of,
-    ArbBasePrecomp, ArbNodeInputs, ArbTurnInputs, BasePrecomp, EXILE_SLOT_ARB, MOVE_OFF,
-    MOVE_SLOTS, NET_SLOTS, NET_SLOTS_ARB, NET_SLOTS_ARB_K67, NET_SLOTS_ARB_K73, NET_SLOTS_V46,
-    N_GLOBAL_SCALARS_S18, N_GLOBAL_SCALARS_S22, N_GLOBAL_SCALARS_S36, ROSTER_STATIC_DIM, SPAWN_OFF,
-    T0_CTX_DIM, T0_SLOT_DIM,
+    arb_node_inputs_with_base, net_slot_for, node_features_ver, node_features_with_base,
+    precompute_arb_base, precompute_base, roster_static_of, roster_static_of_16, roster_tbl_of,
+    roster_tbl_of_16, ArbBasePrecomp, ArbNodeInputs, ArbTurnInputs, BasePrecomp, EXILE_SLOT_ARB,
+    MOVE_OFF, MOVE_SLOTS, NET_SLOTS, NET_SLOTS_ARB, NET_SLOTS_ARB_K67, NET_SLOTS_ARB_K73,
+    NET_SLOTS_ARB_K98, NET_SLOTS_V46, N_GLOBAL_SCALARS_S18, N_GLOBAL_SCALARS_S22,
+    N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50, ROSTER_STATIC_DIM, SPAWN_OFF, T0_CTX_DIM,
+    T0_SLOT_DIM,
 };
 use crate::map::{N as MAPN, NO_CELL, NUM_CELLS as CELLS};
 use crate::ort_net::{
     build as build_ort, build_trt_profile_int8_with_opts, build_trt_profile_stream_with_opts,
     trt_timing_cache_dir_for_arch, TrtBuildOpts,
 };
+use crate::spells::{ObservableSpellView, NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS};
 use crate::steps::{
     Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16, SPARSE_DIM, SPARSE_PLANES,
 };
 use crate::turn::MOVE_DEST;
-use crate::units::{NecroSpec, RosterRef, UnitDef, D_UNIT, MAX_ROSTER_SLOTS, NECRO_BASIC, NUM_BUYABLE};
+use crate::units::{
+    NecroSpec, RosterRef, UnitDef, D_UNIT, D_UNIT_SPELLS, MAX_ROSTER_SLOTS, NECRO_BASIC,
+    NUM_BUYABLE,
+};
 
 const DEFAULT_SPARSE_PLANES: usize = 25;
 /// Legacy `arb24` unit stat vector width (`gen569` checkpoints before Track B).
@@ -91,6 +96,15 @@ const ARB_MV_SCALE: f32 = 0.25;
 const ARB_SPAWN_SLOT_START: usize = SPAWN_OFF + 2;
 /// Exclusive upper bound of `SpawnGather` slots (`slot 66 = EXILE_SLOT_ARB`).
 const ARB_SPAWN_SLOT_END: usize = ARB_SPAWN_SLOT_START + MAX_ROSTER_SLOTS;
+/// Flattened `rspell`/`nspell` length per row (`4 * 46 = 184`).
+const RSPELL_LEN: usize = RSPELL_CHANNELS * NUM_SPELLS;
+/// Flattened `rdur`/`ndur`/`udur` length per row (`CELLS * 4`).
+const RDUR_LEN: usize = CELLS * RDUR_CHANNELS;
+
+#[inline]
+const fn is_spells_model(n_scalars: usize) -> bool {
+    n_scalars >= N_GLOBAL_SCALARS_S50
+}
 
 fn trt_cache_name(
     stem: &str,
@@ -294,6 +308,11 @@ fn tier1_profile_str_arb(
     if per_side_necro {
         s.push_str(&format!(",rnecro:{b}x2x{d_unit}"));
     }
+    if is_spells_model(n_scalars) {
+        s.push_str(&format!(
+            ",rspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS},rdur:{b}x{CELLS}x{RDUR_CHANNELS}"
+        ));
+    }
     s
 }
 
@@ -332,6 +351,11 @@ fn tier2_profile_str_arb(
     if per_side_necro {
         s.push_str(&format!(",unecro:{u}x2x{d_unit}"));
     }
+    if is_spells_model(n_scalars) {
+        s.push_str(&format!(
+            ",udur:{u}x{CELLS}x{RDUR_CHANNELS},nspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS},ndur:{b}x{CELLS}x{RDUR_CHANNELS}"
+        ));
+    }
     s
 }
 
@@ -363,23 +387,44 @@ fn tier2_profile_str_arb_compact(
     n_scalars: usize,
 ) -> String {
     let pack_dim = ut0_pack_len(c_hs);
-    format!(
-        "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
-         ut0_pack:{u}x{pack_dim},\
-         hidx:{b},nfinal:{b}x{CELLS},nflags:{b}x{CELLS},\
-         nreinf:{b}x{MAX_ROSTER_SLOTS}x2,nscal:{b}x{n_scalars},\
-         k_pack:{t}"
-    )
+    if is_spells_model(n_scalars) {
+        format!(
+            "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
+             ut0_pack:{u}x{pack_dim},\
+             hidx:{b},nfinal:{b}x{CELLS},nflags:{b}x{CELLS},\
+             nreinf:{b}x{MAX_ROSTER_SLOTS}x2,nscal:{b}x{n_scalars},\
+             nspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS},ndur:{b}x{CELLS}x{RDUR_CHANNELS},\
+             k_pack:{t}"
+        )
+    } else {
+        format!(
+            "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
+             ut0_pack:{u}x{pack_dim},\
+             hidx:{b},nfinal:{b}x{CELLS},nflags:{b}x{CELLS},\
+             nreinf:{b}x{MAX_ROSTER_SLOTS}x2,nscal:{b}x{n_scalars},\
+             k_pack:{t}"
+        )
+    }
 }
 
 fn tier2_energy_profile_str(b: usize, u: usize, c_hs: usize, n_scalars: usize) -> String {
     let pack_dim = ut0_pack_len(c_hs);
-    format!(
-        "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
-         ut0_pack:{u}x{pack_dim},\
-         hidx:{b},nfinal:{b}x{CELLS},nflags:{b}x{CELLS},\
-         nreinf:{b}x{MAX_ROSTER_SLOTS}x2,nscal:{b}x{n_scalars}"
-    )
+    if is_spells_model(n_scalars) {
+        format!(
+            "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
+             ut0_pack:{u}x{pack_dim},\
+             hidx:{b},nfinal:{b}x{CELLS},nflags:{b}x{CELLS},\
+             nreinf:{b}x{MAX_ROSTER_SLOTS}x2,nscal:{b}x{n_scalars},\
+             nspell:{b}x{RSPELL_CHANNELS}x{NUM_SPELLS},ndur:{b}x{CELLS}x{RDUR_CHANNELS}"
+        )
+    } else {
+        format!(
+            "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
+             ut0_pack:{u}x{pack_dim},\
+             hidx:{b},nfinal:{b}x{CELLS},nflags:{b}x{CELLS},\
+             nreinf:{b}x{MAX_ROSTER_SLOTS}x2,nscal:{b}x{n_scalars}"
+        )
+    }
 }
 
 pub const SLOTS: usize = 37;
@@ -641,13 +686,56 @@ fn pack_rtbl_for_d_unit(
 
 /// Pack `[necro_me, necro_opp]` stat vectors into `2 * d_unit` floats (`[necro_me[..d_unit], necro_opp[..d_unit]]`).
 fn pack_rnecro_for_d_unit(necro_me: UnitDef, necro_opp: UnitDef, d_unit: usize) -> Box<[f32]> {
-    debug_assert!(d_unit == D_UNIT_LEGACY || d_unit == D_UNIT);
+    debug_assert!(d_unit == D_UNIT_LEGACY || d_unit == D_UNIT || d_unit == D_UNIT_SPELLS);
     let mut out = vec![0.0f32; 2 * d_unit];
-    let v0 = necro_me.to_stat_vec();
-    let v1 = necro_opp.to_stat_vec();
-    out[..d_unit].copy_from_slice(&v0[..d_unit]);
-    out[d_unit..].copy_from_slice(&v1[..d_unit]);
+    if d_unit == D_UNIT_SPELLS {
+        let v0 = necro_me.to_stat_vec_16();
+        let v1 = necro_opp.to_stat_vec_16();
+        out[..d_unit].copy_from_slice(&v0);
+        out[d_unit..].copy_from_slice(&v1);
+    } else {
+        let v0 = necro_me.to_stat_vec();
+        let v1 = necro_opp.to_stat_vec();
+        out[..d_unit].copy_from_slice(&v0[..d_unit]);
+        out[d_unit..].copy_from_slice(&v1[..d_unit]);
+    }
     out.into_boxed_slice()
+}
+
+/// Pack `roster_tbl` into `MAX_ROSTER_SLOTS * d_unit` floats (`d_unit ∈ {13, 15, 16}`).
+fn pack_rtbl_for_roster(roster: RosterRef, d_unit: usize) -> Box<[f32]> {
+    if d_unit == D_UNIT_SPELLS {
+        let tbl16 = roster_tbl_of_16(roster);
+        let mut out = vec![0.0f32; MAX_ROSTER_SLOTS * D_UNIT_SPELLS];
+        for (s, row) in tbl16.iter().enumerate() {
+            out[s * D_UNIT_SPELLS..(s + 1) * D_UNIT_SPELLS].copy_from_slice(row);
+        }
+        out.into_boxed_slice()
+    } else {
+        let tbl = roster_tbl_of(roster);
+        pack_rtbl_for_d_unit(&tbl, d_unit)
+    }
+}
+
+/// Pack `roster_static` into `MAX_ROSTER_SLOTS * (d_unit + 2)` floats (`d_unit ∈ {13, 15, 16}`).
+fn pack_roster_static_for_roster(
+    roster: RosterRef,
+    avail_me: u32,
+    avail_opp: u32,
+    d_unit: usize,
+    dst: &mut [f32],
+) {
+    if d_unit == D_UNIT_SPELLS {
+        let rs16 = roster_static_of_16(roster, avail_me, avail_opp);
+        let width = D_UNIT_SPELLS + 2;
+        debug_assert_eq!(dst.len(), MAX_ROSTER_SLOTS * width);
+        for (s, row) in rs16.iter().enumerate() {
+            dst[s * width..(s + 1) * width].copy_from_slice(row);
+        }
+    } else {
+        let rs = roster_static_of(roster, avail_me, avail_opp);
+        pack_roster_static_for_d_unit(&rs, d_unit, dst);
+    }
 }
 
 /// Monotonic per-`T0Cache` ID so worker-local [`T0_TLS_CACHE`] entries are ABA-proof
@@ -765,8 +853,8 @@ impl T0Cache {
     ) -> Result<Self> {
         ensure!(path.is_file(), "missing T0 ONNX model: {}", path.display());
         ensure!(
-            d_unit == D_UNIT_LEGACY || d_unit == D_UNIT,
-            "unsupported T0 d_unit {d_unit} (supported: {D_UNIT_LEGACY} or {D_UNIT})"
+            d_unit == D_UNIT_LEGACY || d_unit == D_UNIT || d_unit == D_UNIT_SPELLS,
+            "unsupported T0 d_unit {d_unit} (supported: {D_UNIT_LEGACY}, {D_UNIT}, or {D_UNIT_SPELLS})"
         );
         let session = Session::builder()
             .map_err(|err| anyhow!("{err}"))?
@@ -926,17 +1014,14 @@ impl T0Cache {
                 return Ok(cloned);
             }
         }
-        let rtbl = roster_tbl_of(roster);
-        let rtbl_flat = pack_rtbl_for_d_unit(&rtbl, self.d_unit);
+        let rtbl_flat = pack_rtbl_for_roster(roster, self.d_unit);
         let rnecro0 = pack_rnecro_for_d_unit(necro_me, necro_opp, self.d_unit);
         let rnecro1 = pack_rnecro_for_d_unit(necro_opp, necro_me, self.d_unit);
-        let rs0 = roster_static_of(roster, avail_me, avail_opp);
-        let rs1 = roster_static_of(roster, avail_opp, avail_me);
         let rs_width = self.d_unit + 2;
         let row_stride = MAX_ROSTER_SLOTS * rs_width;
         let mut flat = vec![0.0f32; 2 * row_stride];
-        pack_roster_static_for_d_unit(&rs0, self.d_unit, &mut flat[..row_stride]);
-        pack_roster_static_for_d_unit(&rs1, self.d_unit, &mut flat[row_stride..]);
+        pack_roster_static_for_roster(roster, avail_me, avail_opp, self.d_unit, &mut flat[..row_stride]);
+        pack_roster_static_for_roster(roster, avail_opp, avail_me, self.d_unit, &mut flat[row_stride..]);
         let e = |err: OrtError| anyhow!("{err}");
         let (out0, out1) = {
             let mut sess = self.session.lock().unwrap_or_else(|p| p.into_inner());
@@ -1185,6 +1270,7 @@ impl PackedKid {
 struct ArbTurnUnfolded {
     rboard: [i32; CELLS],
     rterr: [i32; CELLS],
+    rdur: [[u8; RDUR_CHANNELS]; CELLS],
 }
 
 /// Shared turn-start metadata attached to each `arb24` tier-2 row (`Arc`-shared across siblings).
@@ -1206,12 +1292,18 @@ struct ArbBatch {
     rboard: Vec<u8>,
     rterr: Vec<u8>,
     rreinf: Vec<u8>,
+    /// Wave-1 `s50/k98/d16` Tier-1 spell tensors (`[n1, 4, 46]` & `[n1, CELLS, 4]`, empty when `< s50`).
+    rspell: Vec<u8>,
+    rdur: Vec<u8>,
     t1_t0: Vec<Arc<T0Out>>,
     /// Tier-2 inputs (`n2` rows).
     turn_meta: Vec<Arc<ArbTurnMeta>>,
     nfinal: Vec<u8>,
     nflags: Vec<u8>,
     nreinf: Vec<u8>,
+    /// Wave-1 `s50/k98/d16` Tier-2 spell tensors (`[n2, 4, 46]` & `[n2, CELLS, 4]`, empty when `< s50`).
+    nspell: Vec<u8>,
+    ndur: Vec<u8>,
     /// Worker-packed `V3b` UltraSparse kids (populated when `arb_folded = true`).
     packed_kids: Vec<PackedKid>,
 }
@@ -1221,15 +1313,25 @@ impl ArbBatch {
         self.rboard.clear();
         self.rterr.clear();
         self.rreinf.clear();
+        self.rspell.clear();
+        self.rdur.clear();
         self.t1_t0.clear();
         self.turn_meta.clear();
         self.nfinal.clear();
         self.nflags.clear();
         self.nreinf.clear();
+        self.nspell.clear();
+        self.ndur.clear();
         self.packed_kids.clear();
     }
 
-    fn reserve_totals(&mut self, tot_n1: usize, tot_n2: usize, tot_packed_kids: usize) {
+    fn reserve_totals(
+        &mut self,
+        tot_n1: usize,
+        tot_n2: usize,
+        tot_packed_kids: usize,
+        spells: bool,
+    ) {
         let reserve_u8 = |v: &mut Vec<u8>, need: usize| {
             if v.capacity() < need {
                 v.reserve(need - v.len());
@@ -1238,6 +1340,10 @@ impl ArbBatch {
         reserve_u8(&mut self.rboard, tot_n1 * CELLS);
         reserve_u8(&mut self.rterr, tot_n1 * CELLS);
         reserve_u8(&mut self.rreinf, tot_n1 * MAX_ROSTER_SLOTS * 2);
+        if spells {
+            reserve_u8(&mut self.rspell, tot_n1 * RSPELL_LEN);
+            reserve_u8(&mut self.rdur, tot_n1 * RDUR_LEN);
+        }
         if self.t1_t0.capacity() < tot_n1 {
             self.t1_t0.reserve(tot_n1 - self.t1_t0.len());
         }
@@ -1247,6 +1353,10 @@ impl ArbBatch {
         reserve_u8(&mut self.nfinal, tot_n2 * CELLS);
         reserve_u8(&mut self.nflags, tot_n2 * CELLS);
         reserve_u8(&mut self.nreinf, tot_n2 * MAX_ROSTER_SLOTS * 2);
+        if spells {
+            reserve_u8(&mut self.nspell, tot_n2 * RSPELL_LEN);
+            reserve_u8(&mut self.ndur, tot_n2 * RDUR_LEN);
+        }
         if self.packed_kids.capacity() < tot_packed_kids {
             self.packed_kids
                 .reserve(tot_packed_kids - self.packed_kids.len());
@@ -1266,6 +1376,14 @@ impl ArbBatch {
             self.rreinf.push(pair[0]);
             self.rreinf.push(pair[1]);
         }
+        if is_spells_model(n_scalars) {
+            for ch in &turn.rspell {
+                self.rspell.extend_from_slice(ch);
+            }
+            for cell in &turn.rdur {
+                self.rdur.extend_from_slice(cell);
+            }
+        }
         self.t1_t0.push(t0);
         rscal.extend_from_slice(&turn.rscal[..n_scalars]);
     }
@@ -1283,6 +1401,14 @@ impl ArbBatch {
         for pair in &node.nreinf {
             self.nreinf.push(pair[0]);
             self.nreinf.push(pair[1]);
+        }
+        if is_spells_model(n_scalars) {
+            for ch in &node.nspell {
+                self.nspell.extend_from_slice(ch);
+            }
+            for cell in &node.ndur {
+                self.ndur.extend_from_slice(cell);
+            }
         }
         nscal.extend_from_slice(&node.nscal[..n_scalars]);
     }
@@ -2187,6 +2313,7 @@ struct RunScratch {
     arb_ut0_ctx: Vec<f32>,
     arb_ut0_slot: Vec<f32>,
     arb_unecro: Vec<f32>,
+    arb_udur: Vec<u8>,
     /// Reusable `arb_folded` (`V3b`) unique-turn host staging buffers (`U = uniq_pos.len()`).
     arb_ufinal48: Vec<f16>,
     arb_ureinf48: Vec<f16>,
@@ -2250,6 +2377,7 @@ impl Default for RunScratch {
             arb_ut0_ctx: Vec::new(),
             arb_ut0_slot: Vec::new(),
             arb_unecro: Vec::new(),
+            arb_udur: Vec::new(),
             arb_ufinal48: Vec::new(),
             arb_ureinf48: Vec::new(),
             arb_utbl16: Vec::new(),
@@ -2449,6 +2577,15 @@ fn ensure_tier1_d_unit_matches(
             }
         }
     }
+    let spells = is_spells_model(n_scalars);
+    let rspell_in = sess.inputs().iter().find(|i| i.name() == "rspell");
+    let rdur_in = sess.inputs().iter().find(|i| i.name() == "rdur");
+    ensure!(
+        rspell_in.is_some() == spells && rdur_in.is_some() == spells,
+        "tier1.onnx input mismatch: has rspell={} rdur={} but spells_enabled={spells} (n_scalars={n_scalars})",
+        rspell_in.is_some(),
+        rdur_in.is_some()
+    );
     Ok(())
 }
 
@@ -2526,6 +2663,15 @@ fn ensure_tier2_folded_matches(
                 );
             }
         }
+        let spells = is_spells_model(n_scalars);
+        let nspell_in = sess.inputs().iter().find(|i| i.name() == "nspell");
+        let ndur_in = sess.inputs().iter().find(|i| i.name() == "ndur");
+        ensure!(
+            nspell_in.is_some() == spells && ndur_in.is_some() == spells,
+            "compact tier2.onnx input mismatch: has nspell={} ndur={} but spells_enabled={spells}",
+            nspell_in.is_some(),
+            ndur_in.is_some()
+        );
         let klv = sess
             .outputs()
             .iter()
@@ -2586,6 +2732,19 @@ fn ensure_tier2_folded_matches(
                 }
             }
         }
+        let spells = is_spells_model(n_scalars);
+        let udur_in = sess.inputs().iter().find(|i| i.name() == "udur");
+        let nspell_in = sess.inputs().iter().find(|i| i.name() == "nspell");
+        let ndur_in = sess.inputs().iter().find(|i| i.name() == "ndur");
+        ensure!(
+            udur_in.is_some() == spells
+                && nspell_in.is_some() == spells
+                && ndur_in.is_some() == spells,
+            "unfolded tier2.onnx input mismatch: has udur={} nspell={} ndur={} but spells_enabled={spells}",
+            udur_in.is_some(),
+            nspell_in.is_some(),
+            ndur_in.is_some()
+        );
     }
     Ok(())
 }
@@ -2597,6 +2756,15 @@ fn ensure_tier2_energy_matches(sess: &Session, c_hs: usize, n_scalars: usize) ->
             "tier2_energy.onnx missing required input {req}"
         );
     }
+    let spells = is_spells_model(n_scalars);
+    let nspell_in = sess.inputs().iter().find(|i| i.name() == "nspell");
+    let ndur_in = sess.inputs().iter().find(|i| i.name() == "ndur");
+    ensure!(
+        nspell_in.is_some() == spells && ndur_in.is_some() == spells,
+        "tier2_energy.onnx input mismatch: has nspell={} ndur={} but spells_enabled={spells}",
+        nspell_in.is_some(),
+        ndur_in.is_some()
+    );
     for req in ["v2", "energy"] {
         ensure!(
             sess.outputs().iter().any(|o| o.name() == req),
@@ -3418,6 +3586,7 @@ fn materialize_t2_arb_meta(
     arb: &ArbBatch,
     d_unit: usize,
     per_side_necro: bool,
+    spells: bool,
     scratch: &mut RunScratch,
 ) {
     let nh = scratch.uniq_pos.len();
@@ -3429,6 +3598,7 @@ fn materialize_t2_arb_meta(
     scratch.arb_ut0_ctx.clear();
     scratch.arb_ut0_slot.clear();
     scratch.arb_unecro.clear();
+    scratch.arb_udur.clear();
     let reserve_i = |v: &mut Vec<i32>, need: usize| {
         if v.capacity() < need {
             v.reserve(need - v.len());
@@ -3447,6 +3617,9 @@ fn materialize_t2_arb_meta(
     if per_side_necro {
         reserve_f(&mut scratch.arb_unecro, nh * necro_stride);
     }
+    if spells && scratch.arb_udur.capacity() < nh * RDUR_LEN {
+        scratch.arb_udur.reserve(nh * RDUR_LEN - scratch.arb_udur.len());
+    }
     for &pos in &scratch.uniq_pos {
         let m = &arb.turn_meta[pos as usize];
         let u = m
@@ -3464,6 +3637,11 @@ fn materialize_t2_arb_meta(
         if per_side_necro {
             debug_assert_eq!(m.t0.rnecro_flat.len(), necro_stride);
             scratch.arb_unecro.extend_from_slice(&m.t0.rnecro_flat);
+        }
+        if spells {
+            for cell in &u.rdur {
+                scratch.arb_udur.extend_from_slice(cell);
+            }
         }
     }
 }
@@ -3611,6 +3789,7 @@ fn run_plain_s2_arb_range(
     let e = |err: OrtError| anyhow!("{err}");
     let cn = r1 - r0;
     let ns = b.stride_scalars();
+    let spells = is_spells_model(ns);
     let (nh, t) = if arb_compact {
         let (nh, _, _) = prepare_t2_range_trunks_only(b, r0, r1, k0, scratch);
         let t = prepare_t2_compact_kids_from_src(FoldedKidsSrc::from_batch_rows(b, r0, r1, k0), scratch);
@@ -3625,7 +3804,7 @@ fn run_plain_s2_arb_range(
     } else if arb_folded {
         materialize_t2_arb_folded_meta(arb, c, scratch)?;
     } else {
-        materialize_t2_arb_meta(arb, d_unit, per_side_necro, scratch);
+        materialize_t2_arb_meta(arb, d_unit, per_side_necro, spells, scratch);
     }
     let n = cn as i64;
     let u = nh as i64;
@@ -3661,17 +3840,43 @@ fn run_plain_s2_arb_range(
             .map_err(e)?;
         let k_pack =
             TensorRef::from_array_view(([t as i64], scratch.k_pack.as_slice())).map_err(e)?;
-        s2.run(ort_inputs![
-            "yh_base" => yh_base,
-            "ut0_pack" => ut0_pack,
-            "hidx" => hidx,
-            "nfinal" => nfinal,
-            "nflags" => nflags,
-            "nreinf" => nreinf,
-            "nscal" => nscal,
-            "k_pack" => k_pack,
-        ])
-        .map_err(e)?
+        if spells {
+            let nspell = TensorRef::from_array_view((
+                [n, RSPELL_CHANNELS as i64, NUM_SPELLS as i64],
+                &arb.nspell[r0 * RSPELL_LEN..r1 * RSPELL_LEN],
+            ))
+            .map_err(e)?;
+            let ndur = TensorRef::from_array_view((
+                [n, CELLS as i64, RDUR_CHANNELS as i64],
+                &arb.ndur[r0 * RDUR_LEN..r1 * RDUR_LEN],
+            ))
+            .map_err(e)?;
+            s2.run(ort_inputs![
+                "yh_base" => yh_base,
+                "ut0_pack" => ut0_pack,
+                "hidx" => hidx,
+                "nfinal" => nfinal,
+                "nflags" => nflags,
+                "nreinf" => nreinf,
+                "nscal" => nscal,
+                "nspell" => nspell,
+                "ndur" => ndur,
+                "k_pack" => k_pack,
+            ])
+            .map_err(e)?
+        } else {
+            s2.run(ort_inputs![
+                "yh_base" => yh_base,
+                "ut0_pack" => ut0_pack,
+                "hidx" => hidx,
+                "nfinal" => nfinal,
+                "nflags" => nflags,
+                "nreinf" => nreinf,
+                "nscal" => nscal,
+                "k_pack" => k_pack,
+            ])
+            .map_err(e)?
+        }
     } else {
         widen_u8_to_i32(&arb.nfinal[r0 * CELLS..r1 * CELLS], &mut scratch.widen_i32_a);
         widen_u8_to_i32(&arb.nflags[r0 * CELLS..r1 * CELLS], &mut scratch.widen_i32_b);
@@ -3779,7 +3984,47 @@ fn run_plain_s2_arb_range(
             ))
             .map_err(e)?;
             let kid = TensorRef::from_array_view(([t as i64], scratch.kid.as_slice())).map_err(e)?;
-            if per_side_necro {
+            if per_side_necro && spells {
+                let unecro = TensorRef::from_array_view((
+                    [u, 2i64, d_unit as i64],
+                    scratch.arb_unecro.as_slice(),
+                ))
+                .map_err(e)?;
+                let udur = TensorRef::from_array_view((
+                    [u, CELLS as i64, RDUR_CHANNELS as i64],
+                    scratch.arb_udur.as_slice(),
+                ))
+                .map_err(e)?;
+                let nspell = TensorRef::from_array_view((
+                    [n, RSPELL_CHANNELS as i64, NUM_SPELLS as i64],
+                    &arb.nspell[r0 * RSPELL_LEN..r1 * RSPELL_LEN],
+                ))
+                .map_err(e)?;
+                let ndur = TensorRef::from_array_view((
+                    [n, CELLS as i64, RDUR_CHANNELS as i64],
+                    &arb.ndur[r0 * RDUR_LEN..r1 * RDUR_LEN],
+                ))
+                .map_err(e)?;
+                s2.run(ort_inputs![
+                    "hs" => hs,
+                    "hidx" => hidx,
+                    "uboard" => uboard,
+                    "uterr" => uterr,
+                    "utbl" => utbl,
+                    "ut0_ctx" => ut0_ctx,
+                    "ut0_slot" => ut0_slot,
+                    "nfinal" => nfinal,
+                    "nflags" => nflags,
+                    "nreinf" => nreinf,
+                    "nscal" => nscal,
+                    "kid" => kid,
+                    "unecro" => unecro,
+                    "udur" => udur,
+                    "nspell" => nspell,
+                    "ndur" => ndur,
+                ])
+                .map_err(e)?
+            } else if per_side_necro {
                 let unecro = TensorRef::from_array_view((
                     [u, 2i64, d_unit as i64],
                     scratch.arb_unecro.as_slice(),
@@ -3888,8 +4133,31 @@ fn run_plain_s2e_arb_range(
     .map_err(e)?;
     let nscal =
         TensorRef::from_array_view(([n, ns as i64], scratch.nscal_f16.as_slice())).map_err(e)?;
-    let outs = s2e
-        .run(ort_inputs![
+    let outs = if is_spells_model(ns) {
+        let nspell = TensorRef::from_array_view((
+            [n, RSPELL_CHANNELS as i64, NUM_SPELLS as i64],
+            &arb.nspell[r0 * RSPELL_LEN..r1 * RSPELL_LEN],
+        ))
+        .map_err(e)?;
+        let ndur = TensorRef::from_array_view((
+            [n, CELLS as i64, RDUR_CHANNELS as i64],
+            &arb.ndur[r0 * RDUR_LEN..r1 * RDUR_LEN],
+        ))
+        .map_err(e)?;
+        s2e.run(ort_inputs![
+            "yh_base" => yh_base,
+            "ut0_pack" => ut0_pack,
+            "hidx" => hidx,
+            "nfinal" => nfinal,
+            "nflags" => nflags,
+            "nreinf" => nreinf,
+            "nscal" => nscal,
+            "nspell" => nspell,
+            "ndur" => ndur,
+        ])
+        .map_err(e)?
+    } else {
+        s2e.run(ort_inputs![
             "yh_base" => yh_base,
             "ut0_pack" => ut0_pack,
             "hidx" => hidx,
@@ -3898,7 +4166,8 @@ fn run_plain_s2e_arb_range(
             "nreinf" => nreinf,
             "nscal" => nscal,
         ])
-        .map_err(e)?;
+        .map_err(e)?
+    };
     let (_, v2) = outs["v2"].try_extract_tensor::<f32>().map_err(e)?;
     let (_, en) = outs["energy"].try_extract_tensor::<f32>().map_err(e)?;
     scratch.out_v2[r0..r1].copy_from_slice(&v2[..cn]);
@@ -3925,6 +4194,7 @@ fn run_plain_s2_arb_split_row(
 ) -> Result<()> {
     let e = |err: OrtError| anyhow!("{err}");
     let ns = b.stride_scalars();
+    let spells = is_spells_model(ns);
     scratch.uniq_pos.clear();
     scratch.uniq_pos.push(r as u32);
     scratch.hidx.clear();
@@ -3935,7 +4205,7 @@ fn run_plain_s2_arb_split_row(
     } else if arb_folded {
         materialize_t2_arb_folded_meta(arb, c, scratch)?;
     } else {
-        materialize_t2_arb_meta(arb, d_unit, per_side_necro, scratch);
+        materialize_t2_arb_meta(arb, d_unit, per_side_necro, spells, scratch);
     }
     let mut off = k0;
     let mut wrote_row = false;
@@ -3994,17 +4264,43 @@ fn run_plain_s2_arb_split_row(
                 .map_err(e)?;
             let k_pack =
                 TensorRef::from_array_view(([t as i64], scratch.k_pack.as_slice())).map_err(e)?;
-            s2.run(ort_inputs![
-                "yh_base" => yh_base,
-                "ut0_pack" => ut0_pack,
-                "hidx" => hidx,
-                "nfinal" => nfinal,
-                "nflags" => nflags,
-                "nreinf" => nreinf,
-                "nscal" => nscal,
-                "k_pack" => k_pack,
-            ])
-            .map_err(e)?
+            if spells {
+                let nspell = TensorRef::from_array_view((
+                    [1i64, RSPELL_CHANNELS as i64, NUM_SPELLS as i64],
+                    &arb.nspell[r * RSPELL_LEN..(r + 1) * RSPELL_LEN],
+                ))
+                .map_err(e)?;
+                let ndur = TensorRef::from_array_view((
+                    [1i64, CELLS as i64, RDUR_CHANNELS as i64],
+                    &arb.ndur[r * RDUR_LEN..(r + 1) * RDUR_LEN],
+                ))
+                .map_err(e)?;
+                s2.run(ort_inputs![
+                    "yh_base" => yh_base,
+                    "ut0_pack" => ut0_pack,
+                    "hidx" => hidx,
+                    "nfinal" => nfinal,
+                    "nflags" => nflags,
+                    "nreinf" => nreinf,
+                    "nscal" => nscal,
+                    "nspell" => nspell,
+                    "ndur" => ndur,
+                    "k_pack" => k_pack,
+                ])
+                .map_err(e)?
+            } else {
+                s2.run(ort_inputs![
+                    "yh_base" => yh_base,
+                    "ut0_pack" => ut0_pack,
+                    "hidx" => hidx,
+                    "nfinal" => nfinal,
+                    "nflags" => nflags,
+                    "nreinf" => nreinf,
+                    "nscal" => nscal,
+                    "k_pack" => k_pack,
+                ])
+                .map_err(e)?
+            }
         } else {
             widen_u8_to_i32(
                 &arb.nfinal[r * CELLS..(r + 1) * CELLS],
@@ -4132,7 +4428,47 @@ fn run_plain_s2_arb_split_row(
                 .map_err(e)?;
                 let kid =
                     TensorRef::from_array_view(([t as i64], scratch.kid.as_slice())).map_err(e)?;
-                if per_side_necro {
+                if per_side_necro && spells {
+                    let unecro = TensorRef::from_array_view((
+                        [1i64, 2i64, d_unit as i64],
+                        scratch.arb_unecro.as_slice(),
+                    ))
+                    .map_err(e)?;
+                    let udur = TensorRef::from_array_view((
+                        [1i64, CELLS as i64, RDUR_CHANNELS as i64],
+                        scratch.arb_udur.as_slice(),
+                    ))
+                    .map_err(e)?;
+                    let nspell = TensorRef::from_array_view((
+                        [1i64, RSPELL_CHANNELS as i64, NUM_SPELLS as i64],
+                        &arb.nspell[r * RSPELL_LEN..(r + 1) * RSPELL_LEN],
+                    ))
+                    .map_err(e)?;
+                    let ndur = TensorRef::from_array_view((
+                        [1i64, CELLS as i64, RDUR_CHANNELS as i64],
+                        &arb.ndur[r * RDUR_LEN..(r + 1) * RDUR_LEN],
+                    ))
+                    .map_err(e)?;
+                    s2.run(ort_inputs![
+                        "hs" => hs,
+                        "hidx" => hidx,
+                        "uboard" => uboard,
+                        "uterr" => uterr,
+                        "utbl" => utbl,
+                        "ut0_ctx" => ut0_ctx,
+                        "ut0_slot" => ut0_slot,
+                        "nfinal" => nfinal,
+                        "nflags" => nflags,
+                        "nreinf" => nreinf,
+                        "nscal" => nscal,
+                        "kid" => kid,
+                        "unecro" => unecro,
+                        "udur" => udur,
+                        "nspell" => nspell,
+                        "ndur" => ndur,
+                    ])
+                    .map_err(e)?
+                } else if per_side_necro {
                     let unecro = TensorRef::from_array_view((
                         [1i64, 2i64, d_unit as i64],
                         scratch.arb_unecro.as_slice(),
@@ -4210,6 +4546,7 @@ fn run_plain_s2_arb_split_row(
 /// ~1-2% mixed batches that contain both `kids_len == 0` energy rows and `kids_len > 0` expand rows).
 fn extract_arb_t2_sub_batch(b: &Batch, arb: &ArbBatch, rows: &[usize], include_kids: bool) -> Batch {
     let ns = b.stride_scalars();
+    let spells = is_spells_model(ns);
     let n = rows.len();
     let mut sub = Batch {
         n_scalars: ns,
@@ -4224,6 +4561,8 @@ fn extract_arb_t2_sub_batch(b: &Batch, arb: &ArbBatch, rows: &[usize], include_k
         nfinal: Vec::with_capacity(n * CELLS),
         nflags: Vec::with_capacity(n * CELLS),
         nreinf: Vec::with_capacity(n * MAX_ROSTER_SLOTS * 2),
+        nspell: Vec::with_capacity(if spells { n * RSPELL_LEN } else { 0 }),
+        ndur: Vec::with_capacity(if spells { n * RDUR_LEN } else { 0 }),
         ..ArbBatch::default()
     };
     if include_kids {
@@ -4245,6 +4584,14 @@ fn extract_arb_t2_sub_batch(b: &Batch, arb: &ArbBatch, rows: &[usize], include_k
         sub_arb.nreinf.extend_from_slice(
             &arb.nreinf[r * MAX_ROSTER_SLOTS * 2..(r + 1) * MAX_ROSTER_SLOTS * 2],
         );
+        if spells {
+            sub_arb
+                .nspell
+                .extend_from_slice(&arb.nspell[r * RSPELL_LEN..(r + 1) * RSPELL_LEN]);
+            sub_arb
+                .ndur
+                .extend_from_slice(&arb.ndur[r * RDUR_LEN..(r + 1) * RDUR_LEN]);
+        }
     }
     sub.arb = Some(sub_arb);
     sub
@@ -4353,7 +4700,7 @@ fn run_t2_arb_expand(
         } else if arb_folded {
             materialize_t2_arb_folded_meta(arb, c, scratch)?;
         } else {
-            materialize_t2_arb_meta(arb, d_unit, per_side_necro, scratch);
+            materialize_t2_arb_meta(arb, d_unit, per_side_necro, is_spells_model(b.stride_scalars()), scratch);
         }
         usize::from(
             g.as_mut()
@@ -4517,7 +4864,35 @@ fn run_batch(
                         scratch.widen_f32_c.as_slice(),
                     ))
                     .map_err(e)?;
-                    let outs = if per_side_necro {
+                    let outs = if per_side_necro && is_spells_model(ns) {
+                        let rnecro = TensorRef::from_array_view((
+                            [n1, 2i64, d_unit as i64],
+                            scratch.widen_f32_d.as_slice(),
+                        ))
+                        .map_err(e)?;
+                        let rspell = TensorRef::from_array_view((
+                            [n1, RSPELL_CHANNELS as i64, NUM_SPELLS as i64],
+                            &arb.rspell[off * RSPELL_LEN..end * RSPELL_LEN],
+                        ))
+                        .map_err(e)?;
+                        let rdur = TensorRef::from_array_view((
+                            [n1, CELLS as i64, RDUR_CHANNELS as i64],
+                            &arb.rdur[off * RDUR_LEN..end * RDUR_LEN],
+                        ))
+                        .map_err(e)?;
+                        s1.run(ort_inputs![
+                            "rboard" => rboard,
+                            "rterr" => rterr,
+                            "rscal" => rscal,
+                            "rreinf" => rreinf,
+                            "rtbl" => rtbl,
+                            "rt0_ctx" => rt0_ctx,
+                            "rnecro" => rnecro,
+                            "rspell" => rspell,
+                            "rdur" => rdur,
+                        ])
+                        .map_err(e)?
+                    } else if per_side_necro {
                         let rnecro = TensorRef::from_array_view((
                             [n1, 2i64, d_unit as i64],
                             scratch.widen_f32_d.as_slice(),
@@ -5473,6 +5848,8 @@ struct GraphSlabOffs {
     rtbl: usize,
     rt0_ctx: usize,
     rnecro: usize,
+    rspell: usize,
+    rdur: usize,
     // Tier-1 outputs (inside `out_slab`)
     v1: usize,
     h: usize,
@@ -5483,6 +5860,8 @@ struct GraphSlabOffs {
     nflags: usize,
     nreinf: usize,
     nscal: usize,
+    nspell: usize,
+    ndur: usize,
     kid: usize,
     k_slot: usize,
     k_src: usize,
@@ -5522,6 +5901,10 @@ fn t1_slab_layout(
         if per_side_necro {
             offs.rnecro = in_plan.reserve::<f32>(b * 2 * d_unit);
         }
+        if is_spells_model(n_scalars) {
+            offs.rspell = in_plan.reserve::<u8>(b * RSPELL_LEN);
+            offs.rdur = in_plan.reserve::<u8>(b * RDUR_LEN);
+        }
     } else {
         offs.ridx = in_plan.reserve::<i32>(b * MAX_ACTIVE);
         offs.rscal = in_plan.reserve::<f32>(b * n_scalars);
@@ -5549,6 +5932,10 @@ fn t2_slab_layout_ext(
         offs.nflags = in_plan.reserve::<u8>(b * CELLS);
         offs.nreinf = in_plan.reserve::<u8>(b * MAX_ROSTER_SLOTS * 2);
         offs.nscal = in_plan.reserve::<f16>(b * n_scalars);
+        if is_spells_model(n_scalars) {
+            offs.nspell = in_plan.reserve::<u8>(b * RSPELL_LEN);
+            offs.ndur = in_plan.reserve::<u8>(b * RDUR_LEN);
+        }
         // `k_pack` LAST so partial-kid calls DMA only `offs.k_pack + n_kids * 4`!
         offs.k_pack = in_plan.reserve::<i32>(t);
         offs.v2 = out_plan.reserve::<f32>(b);
@@ -5605,6 +5992,10 @@ fn t2e_slab_layout(b: usize, n_scalars: usize) -> (GraphSlabOffs, usize, usize) 
     offs.nflags = in_plan.reserve::<u8>(b * CELLS);
     offs.nreinf = in_plan.reserve::<u8>(b * MAX_ROSTER_SLOTS * 2);
     offs.nscal = in_plan.reserve::<f16>(b * n_scalars);
+    if is_spells_model(n_scalars) {
+        offs.nspell = in_plan.reserve::<u8>(b * RSPELL_LEN);
+        offs.ndur = in_plan.reserve::<u8>(b * RDUR_LEN);
+    }
     offs.v2 = out_plan.reserve::<f32>(b);
     offs.energy = Some(out_plan.reserve::<f32>(b));
     (offs, in_plan.total_bytes(), out_plan.total_bytes())
@@ -6149,6 +6540,8 @@ struct GraphDev {
     rtbl: usize,
     rt0_ctx: usize,
     rnecro: usize,
+    rspell: usize,
+    rdur: usize,
     v1: usize,
     h: usize,
     hs: usize,
@@ -6170,6 +6563,8 @@ struct GraphDev {
     nflags: usize,
     nreinf: usize,
     nscal: usize,
+    nspell: usize,
+    ndur: usize,
     kid: usize,
     k_slot: usize,
     k_src: usize,
@@ -6963,6 +7358,7 @@ fn arb_root_fp(
 ) -> u128 {
     let mut lo = QualityFixedState::with_seed(0x6172_625f_726f_6f74).build_hasher();
     let mut hi = QualityFixedState::with_seed(0x726f_7374_6572_6670).build_hasher();
+    let spells = is_spells_model(n_scalars);
     for h in [&mut lo, &mut hi] {
         roster_hash64.hash(h);
         avail.hash(h);
@@ -6972,6 +7368,10 @@ fn arb_root_fp(
         turn.rreinf.hash(h);
         for x in &turn.rscal[..n_scalars] {
             x.to_bits().hash(h);
+        }
+        if spells {
+            turn.rspell.hash(h);
+            turn.rdur.hash(h);
         }
     }
     (u128::from(hi.finish()) << 64) | u128::from(lo.finish())
@@ -6987,6 +7387,7 @@ fn arb_t2_key<K: Hash>(
 ) -> u128 {
     let mut lo = QualityFixedState::with_seed(0x6172_625f_7432_6b31).build_hasher();
     let mut hi = QualityFixedState::with_seed(0x6172_625f_7432_6b32).build_hasher();
+    let spells = is_spells_model(n_scalars);
     for h in [&mut lo, &mut hi] {
         fp.hash(h);
         node.nfinal.hash(h);
@@ -6994,6 +7395,10 @@ fn arb_t2_key<K: Hash>(
         node.nreinf.hash(h);
         for x in &node.nscal[..n_scalars] {
             x.to_bits().hash(h);
+        }
+        if spells {
+            node.nspell.hash(h);
+            node.ndur.hash(h);
         }
         kids.hash(h);
     }
@@ -8071,6 +8476,22 @@ impl Graphs {
                             &[b, 2, d_unit],
                         )?;
                     }
+                    if is_spells_model(n_scalars) {
+                        dev.rspell = bind_slab_input::<u8>(
+                            &mut bind,
+                            "rspell",
+                            in_slab,
+                            offs.rspell,
+                            &[b, RSPELL_CHANNELS, NUM_SPELLS],
+                        )?;
+                        dev.rdur = bind_slab_input::<u8>(
+                            &mut bind,
+                            "rdur",
+                            in_slab,
+                            offs.rdur,
+                            &[b, CELLS, RDUR_CHANNELS],
+                        )?;
+                    }
                 } else {
                     let mut init = vec![0i32; in_slab.bytes / size_of::<i32>()];
                     let ridx_start = offs.ridx / size_of::<i32>();
@@ -8346,6 +8767,22 @@ impl Graphs {
                         offs.nscal,
                         &[b, n_scalars],
                     )?;
+                    if is_spells_model(n_scalars) {
+                        dev.nspell = bind_slab_input::<u8>(
+                            &mut bind,
+                            "nspell",
+                            in_slab,
+                            offs.nspell,
+                            &[b, RSPELL_CHANNELS, NUM_SPELLS],
+                        )?;
+                        dev.ndur = bind_slab_input::<u8>(
+                            &mut bind,
+                            "ndur",
+                            in_slab,
+                            offs.ndur,
+                            &[b, CELLS, RDUR_CHANNELS],
+                        )?;
+                    }
                     dev.k_pack =
                         bind_slab_input::<i32>(&mut bind, "k_pack", in_slab, offs.k_pack, &[t])?;
                 } else {
@@ -8536,6 +8973,22 @@ impl Graphs {
                     offs.nscal,
                     &[b, n_scalars],
                 )?;
+                if is_spells_model(n_scalars) {
+                    dev.nspell = bind_slab_input::<u8>(
+                        &mut bind,
+                        "nspell",
+                        in_slab,
+                        offs.nspell,
+                        &[b, RSPELL_CHANNELS, NUM_SPELLS],
+                    )?;
+                    dev.ndur = bind_slab_input::<u8>(
+                        &mut bind,
+                        "ndur",
+                        in_slab,
+                        offs.ndur,
+                        &[b, CELLS, RDUR_CHANNELS],
+                    )?;
+                }
                 dev.v2 = bind_slab_output::<f32>(&mut bind, "v2", out_slab, offs.v2, &[b])?;
                 dev.energy = Some(bind_slab_output::<f32>(
                     &mut bind,
@@ -9290,6 +9743,7 @@ impl Graphs {
             let rscal_s = &rscal[off * ns..end * ns];
             let rreinf_s = &arb.rreinf[off * MAX_ROSTER_SLOTS * 2..end * MAX_ROSTER_SLOTS * 2];
             let t0_s = &arb.t1_t0[off..end];
+            let spells = is_spells_model(ns);
             if let Some((pin_off, base)) = self.cuda.pin_in_reserve(g.in_slab.bytes) {
                 // SAFETY: `base` points to `g.in_slab.bytes` writable 256B-aligned bytes in `pin_in`.
                 unsafe {
@@ -9301,6 +9755,12 @@ impl Graphs {
                     pack_slab_t1_ctx_tail(base, g.offs.rt0_ctx, t0_s, b);
                     if self.per_side_necro {
                         pack_slab_t1_rnecro_tail(base, g.offs.rnecro, t0_s, b, self.d_unit);
+                    }
+                    if spells {
+                        let rspell_s = &arb.rspell[off * RSPELL_LEN..end * RSPELL_LEN];
+                        let rdur_s = &arb.rdur[off * RDUR_LEN..end * RDUR_LEN];
+                        pack_slab_zero_tail(base, g.offs.rspell, rspell_s, b * RSPELL_LEN);
+                        pack_slab_zero_tail(base, g.offs.rdur, rdur_s, b * RDUR_LEN);
                     }
                 }
                 self.cuda
@@ -9325,6 +9785,12 @@ impl Graphs {
                 self.cuda.h2d(g.dev.rt0_ctx, &scratch.widen_f32_c)?;
                 if self.per_side_necro {
                     self.cuda.h2d(g.dev.rnecro, &scratch.widen_f32_d)?;
+                }
+                if spells {
+                    self.cuda
+                        .h2d(g.dev.rspell, &arb.rspell[off * RSPELL_LEN..end * RSPELL_LEN])?;
+                    self.cuda
+                        .h2d(g.dev.rdur, &arb.rdur[off * RDUR_LEN..end * RDUR_LEN])?;
                 }
             }
             if !one {
@@ -9562,6 +10028,8 @@ impl Graphs {
         nflags: &[u8],
         nreinf: &[u8],
         nscal: &[f32],
+        nspell: &[u8],
+        ndur: &[u8],
         n_scalars: usize,
         kids_src: FoldedKidsSrc<'_>,
         r0: usize,
@@ -9572,6 +10040,7 @@ impl Graphs {
     ) -> Result<()> {
         let (b, t) = (g.rows, g.kids);
         let n_kids = k1 - k0;
+        let spells = is_spells_model(n_scalars);
         let h2d_bytes = (g.offs.k_pack + n_kids * size_of::<i32>()).min(g.in_slab.bytes);
         if let Some((pin_off, base)) = cu.pin_in_reserve(h2d_bytes) {
             let hidx_pad = scratch.hidx.first().copied().unwrap_or(0);
@@ -9582,6 +10051,10 @@ impl Graphs {
                 pack_slab_zero_tail(base, g.offs.nflags, nflags, b * CELLS);
                 pack_slab_zero_tail(base, g.offs.nreinf, nreinf, b * MAX_ROSTER_SLOTS * 2);
                 pack_slab_f32_to_f16_tail(base, g.offs.nscal, nscal, b * n_scalars);
+                if spells {
+                    pack_slab_zero_tail(base, g.offs.nspell, nspell, b * RSPELL_LEN);
+                    pack_slab_zero_tail(base, g.offs.ndur, ndur, b * RDUR_LEN);
+                }
                 if n_kids > 0 {
                     let written = pack_compact_kids_to_slab(base, g.offs.k_pack, t, kids_src);
                     debug_assert_eq!(written, n_kids);
@@ -9596,6 +10069,10 @@ impl Graphs {
             cu.h2d(g.dev.nflags, nflags)?;
             cu.h2d(g.dev.nreinf, nreinf)?;
             cu.h2d(g.dev.nscal, &scratch.nscal_f16)?;
+            if spells {
+                cu.h2d(g.dev.nspell, nspell)?;
+                cu.h2d(g.dev.ndur, ndur)?;
+            }
             if n_kids > 0 {
                 cu.h2d(g.dev.k_pack, &scratch.k_pack[..n_kids])?;
             }
@@ -9631,12 +10108,15 @@ impl Graphs {
         nflags: &[u8],
         nreinf: &[u8],
         nscal: &[f32],
+        nspell: &[u8],
+        ndur: &[u8],
         n_scalars: usize,
         r0: usize,
         r1: usize,
         scratch: &mut RunScratch,
     ) -> Result<()> {
         let b = g.rows;
+        let spells = is_spells_model(n_scalars);
         if let Some((pin_off, base)) = cu.pin_in_reserve(g.in_slab.bytes) {
             let hidx_pad = scratch.hidx.first().copied().unwrap_or(0);
             // SAFETY: `base` points to `g.in_slab.bytes` writable 256B-aligned bytes in `pin_in`.
@@ -9646,6 +10126,10 @@ impl Graphs {
                 pack_slab_zero_tail(base, g.offs.nflags, nflags, b * CELLS);
                 pack_slab_zero_tail(base, g.offs.nreinf, nreinf, b * MAX_ROSTER_SLOTS * 2);
                 pack_slab_f32_to_f16_tail(base, g.offs.nscal, nscal, b * n_scalars);
+                if spells {
+                    pack_slab_zero_tail(base, g.offs.nspell, nspell, b * RSPELL_LEN);
+                    pack_slab_zero_tail(base, g.offs.ndur, ndur, b * RDUR_LEN);
+                }
             }
             cu.h2d_commit_pin(g.in_slab.dev_ptr, pin_off, g.in_slab.bytes)?;
         } else {
@@ -9655,6 +10139,10 @@ impl Graphs {
             cu.h2d(g.dev.nflags, nflags)?;
             cu.h2d(g.dev.nreinf, nreinf)?;
             cu.h2d(g.dev.nscal, &scratch.nscal_f16)?;
+            if spells {
+                cu.h2d(g.dev.nspell, nspell)?;
+                cu.h2d(g.dev.ndur, ndur)?;
+            }
         }
         let one = one_stream();
         if !one {
@@ -9729,6 +10217,14 @@ impl Graphs {
                             &scratch.out_h,
                         )?;
                     }
+                    let (nspell_s, ndur_s): (&[u8], &[u8]) = if is_spells_model(ns) {
+                        (
+                            &arb.nspell[r0 * RSPELL_LEN..r1 * RSPELL_LEN],
+                            &arb.ndur[r0 * RDUR_LEN..r1 * RDUR_LEN],
+                        )
+                    } else {
+                        (&[], &[])
+                    };
                     Self::finish_tier2_energy_arb(
                         cu,
                         g,
@@ -9737,6 +10233,8 @@ impl Graphs {
                         &arb.nflags[r0 * CELLS..r1 * CELLS],
                         &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
                         &b.nscal[r0 * ns..r1 * ns],
+                        nspell_s,
+                        ndur_s,
                         ns,
                         r0,
                         r1,
@@ -9756,6 +10254,14 @@ impl Graphs {
                 let cu = &self.cuda;
                 cu.h2d(g.dev.hs, &scratch.h)?;
                 cu.h2d(g.dev.ut0_pack, &scratch.arb_ut0_pack)?;
+                let (nspell_s, ndur_s): (&[u8], &[u8]) = if is_spells_model(ns) {
+                    (
+                        &arb.nspell[r0 * RSPELL_LEN..r1 * RSPELL_LEN],
+                        &arb.ndur[r0 * RDUR_LEN..r1 * RDUR_LEN],
+                    )
+                } else {
+                    (&[], &[])
+                };
                 Self::finish_tier2_energy_arb(
                     cu,
                     g,
@@ -9764,6 +10270,8 @@ impl Graphs {
                     &arb.nflags[r0 * CELLS..r1 * CELLS],
                     &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
                     &b.nscal[r0 * ns..r1 * ns],
+                    nspell_s,
+                    ndur_s,
                     ns,
                     r0,
                     r1,
@@ -9947,6 +10455,14 @@ impl Graphs {
                 } else {
                     FoldedKidsSrc::from_batch_rows(b, r0, r1, k0)
                 };
+                let (nspell_s, ndur_s): (&[u8], &[u8]) = if is_spells_model(ns) {
+                    (
+                        &arb.nspell[r0 * RSPELL_LEN..r1 * RSPELL_LEN],
+                        &arb.ndur[r0 * RDUR_LEN..r1 * RDUR_LEN],
+                    )
+                } else {
+                    (&[], &[])
+                };
                 Self::finish_tier2_arb_compact(
                     cu,
                     g,
@@ -9955,6 +10471,8 @@ impl Graphs {
                     &arb.nflags[r0 * CELLS..r1 * CELLS],
                     &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
                     &b.nscal[r0 * ns..r1 * ns],
+                    nspell_s,
+                    ndur_s,
                     ns,
                     kids_src,
                     r0,
@@ -10131,6 +10649,14 @@ impl Graphs {
             } else {
                 FoldedKidsSrc::from_batch_rows(b, r0, r1, k0)
             };
+            let (nspell_s, ndur_s): (&[u8], &[u8]) = if is_spells_model(ns) {
+                (
+                    &arb.nspell[r0 * RSPELL_LEN..r1 * RSPELL_LEN],
+                    &arb.ndur[r0 * RDUR_LEN..r1 * RDUR_LEN],
+                )
+            } else {
+                (&[], &[])
+            };
             Self::finish_tier2_arb_compact(
                 cu,
                 g,
@@ -10139,6 +10665,8 @@ impl Graphs {
                 &arb.nflags[r0 * CELLS..r1 * CELLS],
                 &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
                 &b.nscal[r0 * ns..r1 * ns],
+                nspell_s,
+                ndur_s,
                 ns,
                 kids_src,
                 r0,
@@ -10215,7 +10743,13 @@ impl Graphs {
                 } else if self.arb_folded {
                     materialize_t2_arb_folded_meta(arb, self.c, scratch)?;
                 } else {
-                    materialize_t2_arb_meta(arb, self.d_unit, self.per_side_necro, scratch);
+                    materialize_t2_arb_meta(
+                        arb,
+                        self.d_unit,
+                        self.per_side_necro,
+                        is_spells_model(self.n_scalars),
+                        scratch,
+                    );
                 }
                 let ok = self.tier2_arb(b, arb, r0, r1, k0, k1, false, scratch)?;
                 debug_assert!(ok, "arb chunk must fit max g2 bucket");
@@ -10236,7 +10770,13 @@ impl Graphs {
             } else if self.arb_folded {
                 materialize_t2_arb_folded_meta(arb, self.c, scratch)?;
             } else {
-                materialize_t2_arb_meta(arb, self.d_unit, self.per_side_necro, scratch);
+                materialize_t2_arb_meta(
+                    arb,
+                    self.d_unit,
+                    self.per_side_necro,
+                    is_spells_model(self.n_scalars),
+                    scratch,
+                );
             }
             let mut off = k0;
             let mut ran_row = false;
@@ -10337,12 +10877,13 @@ fn merge_jobs(
     }
     let ns = jobs.first().map_or(N_SCALARS, |j| j.batch.stride_scalars());
     let is_arb = jobs.first().is_some_and(|j| j.batch.arb.is_some());
+    let spells = is_arb && is_spells_model(ns);
     all.clear();
     all.n_scalars = ns;
     if is_arb {
         let mut arb = all.arb.take().unwrap_or_default();
         arb.clear();
-        arb.reserve_totals(tot_n1_tr + tot_n1_vo, tot_n2, tot_packed);
+        arb.reserve_totals(tot_n1_tr + tot_n1_vo, tot_n2, tot_packed, spells);
         all.arb = Some(arb);
         let need_rscal = (tot_n1_tr + tot_n1_vo) * ns;
         if all.rscal.capacity() < need_rscal {
@@ -10381,6 +10922,14 @@ fn merge_jobs(
                 dst_a
                     .rreinf
                     .extend_from_slice(&src_a.rreinf[..m1_tr * MAX_ROSTER_SLOTS * 2]);
+                if spells && !src_a.rspell.is_empty() {
+                    dst_a
+                        .rspell
+                        .extend_from_slice(&src_a.rspell[..m1_tr * RSPELL_LEN]);
+                    dst_a
+                        .rdur
+                        .extend_from_slice(&src_a.rdur[..m1_tr * RDUR_LEN]);
+                }
                 dst_a.t1_t0.extend(src_a.t1_t0[..m1_tr].iter().cloned());
                 all.rscal.extend_from_slice(&j.batch.rscal[..m1_tr * ns]);
             }
@@ -10388,6 +10937,10 @@ fn merge_jobs(
             dst_a.nfinal.extend_from_slice(&src_a.nfinal);
             dst_a.nflags.extend_from_slice(&src_a.nflags);
             dst_a.nreinf.extend_from_slice(&src_a.nreinf);
+            if spells {
+                dst_a.nspell.extend_from_slice(&src_a.nspell);
+                dst_a.ndur.extend_from_slice(&src_a.ndur);
+            }
             if !src_a.packed_kids.is_empty() {
                 dst_a.packed_kids.extend_from_slice(&src_a.packed_kids);
             }
@@ -10434,6 +10987,14 @@ fn merge_jobs(
                 dst_a
                     .rreinf
                     .extend_from_slice(&src_a.rreinf[m1_tr * MAX_ROSTER_SLOTS * 2..]);
+                if spells && !src_a.rspell.is_empty() {
+                    dst_a
+                        .rspell
+                        .extend_from_slice(&src_a.rspell[m1_tr * RSPELL_LEN..]);
+                    dst_a
+                        .rdur
+                        .extend_from_slice(&src_a.rdur[m1_tr * RDUR_LEN..]);
+                }
                 dst_a.t1_t0.extend(src_a.t1_t0.drain(m1_tr..));
             } else {
                 all.ridx
@@ -11007,8 +11568,8 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         .map(|v| v as usize)
         .unwrap_or(D_UNIT_LEGACY);
     ensure!(
-        d_unit == D_UNIT_LEGACY || d_unit == D_UNIT,
-        "unsupported d_unit {d_unit} in {} (supported: {D_UNIT_LEGACY} or {D_UNIT})",
+        d_unit == D_UNIT_LEGACY || d_unit == D_UNIT || d_unit == D_UNIT_SPELLS,
+        "unsupported d_unit {d_unit} in {} (supported: {D_UNIT_LEGACY}, {D_UNIT}, or {D_UNIT_SPELLS})",
         dir.display()
     );
     let lview_v2 = arb_roster
@@ -11048,9 +11609,12 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         ensure!(
             matches!(
                 ns,
-                N_GLOBAL_SCALARS_S18 | N_GLOBAL_SCALARS_S22 | N_GLOBAL_SCALARS_S36
+                N_GLOBAL_SCALARS_S18
+                    | N_GLOBAL_SCALARS_S22
+                    | N_GLOBAL_SCALARS_S36
+                    | N_GLOBAL_SCALARS_S50
             ),
-            "unsupported arb_roster n_global_scalars {ns} in {} (supported: {N_GLOBAL_SCALARS_S18}, {N_GLOBAL_SCALARS_S22}, or {N_GLOBAL_SCALARS_S36})",
+            "unsupported arb_roster n_global_scalars {ns} in {} (supported: {N_GLOBAL_SCALARS_S18}, {N_GLOBAL_SCALARS_S22}, {N_GLOBAL_SCALARS_S36}, or {N_GLOBAL_SCALARS_S50})",
             dir.display()
         );
         let psn = meta["per_side_necro"]
@@ -11062,7 +11626,9 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
             "arb_roster per_side_necro ({psn}) must equal (n_global_scalars >= {N_GLOBAL_SCALARS_S22}) for n_global_scalars={ns} in {}",
             dir.display()
         );
-        let default_ls = if ns == N_GLOBAL_SCALARS_S36 {
+        let default_ls = if ns == N_GLOBAL_SCALARS_S50 {
+            NET_SLOTS_ARB_K98
+        } else if ns == N_GLOBAL_SCALARS_S36 {
             NET_SLOTS_ARB_K73
         } else {
             NET_SLOTS_ARB_K67
@@ -11078,10 +11644,24 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
                 (N_GLOBAL_SCALARS_S18, NET_SLOTS_ARB_K67)
                     | (N_GLOBAL_SCALARS_S22, NET_SLOTS_ARB_K67)
                     | (N_GLOBAL_SCALARS_S36, NET_SLOTS_ARB_K73)
+                    | (N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K98)
             ),
-            "unsupported arb_roster (n_global_scalars={ns}, lv_slots={ls}) in {} (supported: (18, 67), (22, 67), (36, 73))",
+            "unsupported arb_roster (n_global_scalars={ns}, lv_slots={ls}) in {} (supported: (18, 67), (22, 67), (36, 73), (50, 98))",
             dir.display()
         );
+        if ns == N_GLOBAL_SCALARS_S50 {
+            ensure!(
+                d_unit == D_UNIT_SPELLS,
+                "s50/k98 spells model requires d_unit={D_UNIT_SPELLS} in {} (got {d_unit})",
+                dir.display()
+            );
+        } else {
+            ensure!(
+                d_unit != D_UNIT_SPELLS,
+                "d_unit={D_UNIT_SPELLS} requires n_global_scalars={N_GLOBAL_SCALARS_S50} in {} (got {ns})",
+                dir.display()
+            );
+        }
         (ns, ls, psn)
     } else {
         let ns = meta["n_scalars"]
@@ -11462,6 +12042,11 @@ const ARB_LRU_CAP: usize = ARB_LRU_SETS * ARB_LRU_WAYS;
 /// Full turn-start identity for cross-round `ArbBasePrecomp` + `Arc<ArbTurnMeta>` TLS LRU
 /// (zero hash-collision risk: fast `u64` tag checked by exact field equality).
 #[derive(Clone, PartialEq, Eq)]
+struct ArbBaseSpellId {
+    obs: ObservableSpellView,
+    dmg_hi: [u16; CELLS],
+}
+
 struct ArbBaseId {
     cells: [u8; CELLS],
     pstate: [u8; CELLS],
@@ -11482,11 +12067,24 @@ struct ArbBaseId {
     adv_necro_sel: bool,
     necros_used: [u8; 2],
     necro_pick_pending: [bool; 2],
+    spells_enabled: bool,
+    spell_obs: Option<Box<ArbBaseSpellId>>,
 }
 
 impl ArbBaseId {
     #[inline]
     fn from_state(base: &MinionsState) -> Self {
+        let spell_obs = if base.spells_enabled {
+            match (base.observable_spell_view(), base.spells.as_deref()) {
+                (Some(obs), Some(sp)) => Some(Box::new(ArbBaseSpellId {
+                    obs,
+                    dmg_hi: sp.dmg_hi,
+                })),
+                _ => None,
+            }
+        } else {
+            None
+        };
         ArbBaseId {
             cells: base.cells,
             pstate: base.pstate,
@@ -11507,17 +12105,20 @@ impl ArbBaseId {
             adv_necro_sel: base.adv_necro_sel,
             necros_used: base.necros_used,
             necro_pick_pending: base.necro_pick_pending,
+            spells_enabled: base.spells_enabled,
+            spell_obs,
         }
     }
 
     #[inline]
     fn matches(&self, base: &MinionsState) -> bool {
-        self.roster_hash64 == base.roster.hash64
+        if !(self.roster_hash64 == base.roster.hash64
             && self.avail == base.avail
             && self.necros == base.necros
             && self.adv_necro_sel == base.adv_necro_sel
             && self.necros_used == base.necros_used
             && self.necro_pick_pending == base.necro_pick_pending
+            && self.spells_enabled == base.spells_enabled
             && self.turn == base.turn
             && self.turn_cap == base.turn_cap
             && self.side == base.side
@@ -11530,7 +12131,21 @@ impl ArbBaseId {
             && self.water == base.water
             && self.reinforcements == base.reinforcements
             && self.cells == base.cells
-            && self.pstate == base.pstate
+            && self.pstate == base.pstate)
+        {
+            return false;
+        }
+        match (&self.spell_obs, &base.spells) {
+            (None, None) => true,
+            (None, Some(_)) if !base.spells_enabled => true,
+            (Some(s_id), Some(sp)) => {
+                s_id.dmg_hi == sp.dmg_hi
+                    && base
+                        .observable_spell_view()
+                        .is_some_and(|obs| s_id.obs == obs)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -11543,6 +12158,7 @@ fn arb_base_hash(base: &MinionsState) -> u64 {
     base.adv_necro_sel.hash(&mut h);
     base.necros_used.hash(&mut h);
     base.necro_pick_pending.hash(&mut h);
+    base.spells_enabled.hash(&mut h);
     base.turn.hash(&mut h);
     base.turn_cap.hash(&mut h);
     base.side.hash(&mut h);
@@ -11556,6 +12172,15 @@ fn arb_base_hash(base: &MinionsState) -> u64 {
     base.reinforcements.hash(&mut h);
     base.cells.hash(&mut h);
     base.pstate.hash(&mut h);
+    if base.spells_enabled {
+        if let (Some(obs), Some(sp)) = (base.observable_spell_view(), base.spells.as_deref()) {
+            let (mut a, mut b) = (0x517C_C1B7_2722_0A95u64, 0x9E37_79B9_7F4A_7C15u64);
+            obs.mix_into_hash(&mut a, &mut b);
+            a.hash(&mut h);
+            b.hash(&mut h);
+            sp.dmg_hi.hash(&mut h);
+        }
+    }
     h.finish()
 }
 
@@ -11685,6 +12310,7 @@ impl ArbBaseLru {
             Some(Box::new(ArbTurnUnfolded {
                 rboard: slot.pre.turn.rboard.map(i32::from),
                 rterr: slot.pre.turn.rterr.map(i32::from),
+                rdur: slot.pre.turn.rdur,
             }))
         };
         let m = Arc::new(ArbTurnMeta {
@@ -11755,7 +12381,12 @@ fn prepare_batch_arb(
     }
     let tot_slots: usize = reqs.iter().map(|r| r.slots.len()).sum();
     let n1_est = live_trunk.len() + live_val_only.len();
-    arb.reserve_totals(n1_est, reqs.len(), if arb_folded { tot_slots } else { 0 });
+    arb.reserve_totals(
+        n1_est,
+        reqs.len(),
+        if arb_folded { tot_slots } else { 0 },
+        is_spells_model(n_scalars),
+    );
     if b.rscal.capacity() < n1_est * n_scalars {
         b.rscal.reserve(n1_est * n_scalars - b.rscal.len());
     }
@@ -12217,6 +12848,31 @@ impl OrtLatticeEval {
     }
 }
 
+/// Fail-fast guard (`W7` / Wave-1): any `< s50` model (`s18`/`s22`/`s36`/classic)
+/// cannot evaluate a `spells_enabled` state, spell stage (`EndDurations`/`CardSettlement`),
+/// or `NECRO_MANA` (`inf_mana`) Necromancer.
+pub(crate) fn check_arb_spells_compat(
+    n_scalars: usize,
+    base: &MinionsState,
+    stage: Stage,
+) -> Result<()> {
+    if n_scalars < N_GLOBAL_SCALARS_S50 {
+        ensure!(
+            !base.spells_enabled
+                && !stage.is_spell_stage()
+                && !base.necros[0].def.is_inf_mana()
+                && !base.necros[1].def.is_inf_mana(),
+            "model s{n_scalars} cannot evaluate spells_enabled / spell-stage / inf_mana state \
+             (spells_enabled={}, stage={:?}, necros=({}, {})); requires s50/k98/d16",
+            base.spells_enabled,
+            stage,
+            base.necros[0].name(),
+            base.necros[1].name(),
+        );
+    }
+    Ok(())
+}
+
 /// Fail-fast guard (`S7`): an `s18` or `s22` (`< s36`) `arb_roster` model cannot evaluate
 /// states with `adv_necro_sel == true`, pending Necromancer picks, `Stage::PickNecro`, or
 /// historical `necros_used` bits beyond each side's currently active advanced Necromancer.
@@ -12288,6 +12944,7 @@ impl LatticeEval for OrtLatticeEval {
         }
         if !self.arb_roster {
             for s in states {
+                check_arb_spells_compat(self.n_scalars, &s.base, s.stage)?;
                 ensure!(
                     s.base.is_canonical_classic(),
                     "legacy non-arb ONNX model cannot evaluate non-canonical-classic state \
@@ -12297,6 +12954,8 @@ impl LatticeEval for OrtLatticeEval {
                 );
             }
             for r in reqs {
+                check_arb_spells_compat(self.n_scalars, &r.root.base, r.root.stage)?;
+                check_arb_spells_compat(self.n_scalars, &r.node.base, r.node.stage)?;
                 ensure!(
                     r.root.base.is_canonical_classic() && r.node.base.is_canonical_classic(),
                     "legacy non-arb ONNX model cannot evaluate non-canonical-classic expand request \
@@ -12306,6 +12965,15 @@ impl LatticeEval for OrtLatticeEval {
                 );
             }
         } else {
+            if self.n_scalars < N_GLOBAL_SCALARS_S50 {
+                for s in states {
+                    check_arb_spells_compat(self.n_scalars, &s.base, s.stage)?;
+                }
+                for r in reqs {
+                    check_arb_spells_compat(self.n_scalars, &r.root.base, r.root.stage)?;
+                    check_arb_spells_compat(self.n_scalars, &r.node.base, r.node.stage)?;
+                }
+            }
             if !self.per_side_necro {
                 for s in states {
                     ensure!(
@@ -14510,7 +15178,7 @@ mod tests {
                     Stage::Fates => cur.enemies[cur.idx],
                     Stage::Moves | Stage::PickNecro => cur.friends[cur.idx],
                     Stage::Spawns => cur.spawn_cells[cur.idx],
-                    Stage::Terminal => 0,
+                    Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => 0,
                 };
                 // Mix normal multi-kid rows and 0-kid decl rows (fv=2).
                 let slots: Vec<(u8, u8)> = if ni % 7 == 6 {
@@ -16737,6 +17405,7 @@ mod tests {
                 unfolded: Some(Box::new(ArbTurnUnfolded {
                     rboard: t.rboard.map(i32::from),
                     rterr: t.rterr.map(i32::from),
+                    rdur: t.rdur,
                 })),
                 t0: Arc::new(T0Out {
                     ctx: [0.0; T0_CTX_DIM],
@@ -18040,6 +18709,7 @@ mod tests {
                     unfolded: Some(Box::new(ArbTurnUnfolded {
                         rboard: [0; CELLS],
                         rterr: [0; CELLS],
+                        rdur: [[0; RDUR_CHANNELS]; CELLS],
                     })),
                     t0: Arc::clone(&t0),
                     roster_hash64: roster.hash64,
@@ -18049,7 +18719,7 @@ mod tests {
                 ..Default::default()
             };
             scratch.uniq_pos = vec![0];
-            materialize_t2_arb_meta(&arb, d_unit, false, &mut scratch);
+            materialize_t2_arb_meta(&arb, d_unit, false, false, &mut scratch);
             assert_eq!(scratch.arb_utbl.as_slice(), &*rtbl_flat);
         }
     }
@@ -18101,7 +18771,7 @@ mod tests {
                     Stage::Fates => cur.enemies[cur.idx],
                     Stage::Moves | Stage::PickNecro => cur.friends[cur.idx],
                     Stage::Spawns => cur.spawn_cells[cur.idx],
-                    Stage::Terminal => break,
+                    Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => break,
                 };
                 let slots: Vec<(u8, u8)> = kids.iter().map(|&ch| (cell, ch)).collect();
                 let req13 = ExpandReq {
@@ -18466,7 +19136,7 @@ mod tests {
                     Stage::Fates => cur.enemies[cur.idx],
                     Stage::Moves | Stage::PickNecro => cur.friends[cur.idx],
                     Stage::Spawns => cur.spawn_cells[cur.idx],
-                    Stage::Terminal => break,
+                    Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => break,
                 };
                 let slots: Vec<(u8, u8)> = kids.iter().take(8).map(|&ch| (cell, ch)).collect();
                 let req18 = ExpandReq {
@@ -18858,8 +19528,8 @@ mod tests {
 
     #[test]
     fn wave1_compact_slab_k_pack_7bit_and_energy_meta() {
-        // 1. Compact T2 slab layout: u8 nfinal/nflags/nreinf, f16 nscal, k_pack LAST, interleaved kid_lv f16[T,2].
-        let (b2, t2, ns) = (224usize, 8192usize, N_GLOBAL_SCALARS);
+        // 1. Compact T2 slab layout (s36): u8 nfinal/nflags/nreinf, f16 nscal, k_pack LAST, interleaved kid_lv f16[T,2].
+        let (b2, t2, ns) = (224usize, 8192usize, N_GLOBAL_SCALARS_S36);
         let (o_c, in_c, out_c) = t2_slab_layout_ext(b2, t2, ns, true, true, true, false);
         let (_o_l, in_l, out_l) = t2_slab_layout_ext(b2, t2, ns, true, true, false, true);
         assert!(in_c < in_l / 3, "compact slab {in_c} must be >3x smaller than legacy {in_l}");
@@ -19069,7 +19739,7 @@ mod tests {
                 Stage::Fates => root.enemies[root.idx],
                 Stage::Moves | Stage::PickNecro => root.friends[root.idx],
                 Stage::Spawns => root.spawn_cells[root.idx],
-                Stage::Terminal => continue,
+                Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => continue,
             };
             let slots: Vec<(u8, u8)> = kids.iter().take(6).map(|&ch| (cell, ch)).collect();
             let reqs_leg = [
@@ -19465,5 +20135,211 @@ mod exile_tests {
         assert!(check_arb_necro_sel_compat(N_GLOBAL_SCALARS_S36, &s1, Stage::Fates).is_ok());
         assert!(check_arb_necro_sel_compat(N_GLOBAL_SCALARS_S36, &s2, Stage::PickNecro).is_ok());
         assert!(check_arb_necro_sel_compat(N_GLOBAL_SCALARS_S36, &extra_hist, Stage::Fates).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod spells_wave1_tests {
+    use std::env::{temp_dir, var as env_var};
+    use std::fs::{create_dir_all, remove_dir_all, write as fs_write};
+    use std::path::Path;
+    use std::process::id as process_id;
+    use std::sync::Arc;
+
+    use super::{
+        check_arb_spells_compat, parse_model_meta, trt_cache_name_ext, OrtLatticeEval,
+        D_UNIT_SPELLS, NET_SLOTS_ARB_K98, N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50,
+    };
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::lattice::{ExpandReq, LatticeEval};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, WAVE1_SPELL_MASK};
+    use crate::steps::{Stage, StepState, SPELL_PHASE_S1_WELL};
+    use crate::units::{Unit, NECRO_BASIC, NECRO_MANA};
+
+    #[test]
+    fn s50_k98_d16_meta_trt_key_and_fail_fast() {
+        // 1. parse_model_meta parses s50/k98/d16 cleanly.
+        let td = temp_dir().join(format!("minions_spells_w1_ort_{}", process_id()));
+        let _ = remove_dir_all(&td);
+        create_dir_all(&td).unwrap();
+        let meta_json = r#"{
+            "c_trunk": 128,
+            "arb_roster": true,
+            "arb_folded": true,
+            "arb_compact": true,
+            "per_side_necro": true,
+            "adv_necro_sel": true,
+            "lview": true,
+            "lview_v2": true,
+            "c_hs": 48,
+            "n_global_scalars": 50,
+            "lv_slots": 98,
+            "d_unit": 16,
+            "spells_enabled": true,
+            "sparse_planes": 26
+        }"#;
+        fs_write(td.join("lattice.json"), meta_json).unwrap();
+        let meta = parse_model_meta(&td).unwrap();
+        assert!(meta.arb_roster && meta.arb_compact);
+        assert_eq!(meta.n_scalars, N_GLOBAL_SCALARS_S50);
+        assert_eq!(meta.lv_slots, NET_SLOTS_ARB_K98);
+        assert_eq!(meta.d_unit, D_UNIT_SPELLS);
+        let _ = remove_dir_all(&td);
+
+        // 2. Isolated TRT cache key includes `_s50_k98_d16`.
+        let key = trt_cache_name_ext(
+            "tier2",
+            26,
+            N_GLOBAL_SCALARS_S50,
+            NET_SLOTS_ARB_K98,
+            true,
+            false,
+            true,
+            64,
+            D_UNIT_SPELLS,
+        );
+        assert!(
+            key.contains("_s50_k98_d16"),
+            "TRT cache key must isolate s50/k98/d16, got {key}"
+        );
+
+        // 3. Strict fail-fast when < s50 model sees spells_enabled, spell stage, or NECRO_MANA.
+        let s_plain = MinionsState::with_bid(2);
+        let s_spells = MinionsState::with_bid(2).with_spells_wave1(11);
+        let s_mana = MinionsState::with_bid(2).with_necros([NECRO_MANA, NECRO_BASIC]);
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, &s_plain, Stage::Fates).is_ok());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, &s_spells, Stage::Fates).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, &s_plain, Stage::EndDurations).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, &s_plain, Stage::CardSettlement).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, &s_mana, Stage::Fates).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, &s_spells, Stage::EndDurations).is_ok());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, &s_spells, Stage::CardSettlement).is_ok());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, &s_mana, Stage::Fates).is_ok());
+    }
+
+    #[test]
+    #[ignore]
+    fn cpu_ort_s50_parity_against_gen660() {
+        let src_dir = env_var("TEST_S50_SRC_DIR").unwrap_or_else(|_| {
+            "/home/matir/playground/data/models/minions/board10/nets/gen660".to_string()
+        });
+        let dst_dir = env_var("TEST_S50_ORT_DIR").unwrap_or_else(|_| "/tmp/test_s50_ort".to_string());
+        let ev36 = OrtLatticeEval::load(Path::new(&src_dir), "cpu", false, 1).unwrap();
+        let ev50 = OrtLatticeEval::load(Path::new(&dst_dir), "cpu", false, 1).unwrap();
+
+        // 1. Spell-less parity across tier1, tier2 (with kids), and tier2_energy (0 kids).
+        let base = MinionsState::with_bid(2).with_adv_necro_sel(true);
+        let mut root = StepState::begin(&base, 7);
+        let (_, v36) = ev36.both(&[], &[&root]).unwrap();
+        let (_, v50) = ev50.both(&[], &[&root]).unwrap();
+        let dv1 = (v36[0].v - v50[0].v).abs();
+        assert!(
+            dv1 < 1e-4,
+            "tier1 value parity mismatch: v36={} v50={} diff={dv1}",
+            v36[0].v,
+            v50[0].v
+        );
+
+        let opts = root.options();
+        let cell = match root.stage {
+            Stage::Fates => root.enemies[root.idx],
+            Stage::Moves | Stage::PickNecro => root.friends[root.idx],
+            Stage::Spawns => root.spawn_cells[root.idx],
+            Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => 0,
+        };
+        let slots: Vec<(u8, u8)> = opts.iter().take(6).map(|&ch| (cell, ch)).collect();
+        let reqs36 = [
+            ExpandReq { root: &root, node: &root, slots: &slots, trunk: v36[0].trunk.clone() },
+            ExpandReq { root: &root, node: &root, slots: &[], trunk: v36[0].trunk.clone() },
+        ];
+        let reqs50 = [
+            ExpandReq { root: &root, node: &root, slots: &slots, trunk: v50[0].trunk.clone() },
+            ExpandReq { root: &root, node: &root, slots: &[], trunk: v50[0].trunk.clone() },
+        ];
+        let (e36, _) = ev36.both(&reqs36, &[]).unwrap();
+        let (e50, _) = ev50.both(&reqs50, &[]).unwrap();
+        let mut max_lp = 0.0f32;
+        for (&a, &b) in e36[0].logits.iter().zip(e50[0].logits.iter()) {
+            max_lp = max_lp.max((a - b).abs());
+        }
+        let de = (e36[1].energy - e50[1].energy).abs();
+        assert!(max_lp < 1e-4, "tier2 logits parity mismatch: max_lp={max_lp}");
+        assert!(
+            de < 5e-4,
+            "tier2_energy parity mismatch: e36={} e50={} diff={de}",
+            e36[1].energy,
+            e50[1].energy
+        );
+
+        // 2. Spells-enabled evaluation on s50/k98/d16 (EndDurations + CardSettlement + NECRO_MANA)
+        //    and strict fail-fast on s36.
+        let mut sb = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_MANA, NECRO_BASIC]);
+        sb.cells = [0; NUM_CELLS];
+        sb.pstate = [0; NUM_CELLS];
+        sb.water = 0;
+        sb.side = 0;
+        sb.phase = PHASE_ATTACK;
+        sb.spawn_locked = true;
+        sb.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        sb.cells[idx(0, 1) as usize] = encode_cell(0, Unit::ZOMBIE);
+        sb.cells[idx(4, 4) as usize] = encode_cell(1, Unit::NECROMANCER);
+        sb.cells[idx(4, 3) as usize] = encode_cell(1, Unit::ZOMBIE);
+        let mut sp = SpellState::empty_hands(WAVE1_SPELL_MASK, false, 42);
+        sp.mana = -1;
+        {
+            let c = sp.cold_mut();
+            c.hands[0][SpellId::Shield as usize] = 1;
+            c.hands[0][SpellId::Weaken as usize] = 1;
+            c.hands[0][SpellId::ManaWell as usize] = 1;
+            c.hands[1][SpellId::Drain as usize] = 1;
+        }
+        sb.spells_enabled = true;
+        sb.spells = Some(Box::new(sp));
+
+        let sroot = StepState::begin(&sb, 13);
+        assert!(
+            ev36.both(&[], &[&sroot]).is_err(),
+            "s36 MUST reject spells_enabled position"
+        );
+        let (_, sv50) = ev50.both(&[], &[&sroot]).unwrap();
+        assert!(sv50[0].v.is_finite());
+
+        let mut st_ed = sroot.clone();
+        st_ed.stage = Stage::EndDurations;
+        st_ed.post = Some(Arc::new(sb.clone()));
+        let ed_slots: Vec<(u8, u8)> = st_ed
+            .spell_options()
+            .into_iter()
+            .map(|(ch, c)| (c, ch))
+            .collect();
+        let mut sb_cs = sb.clone().with_necros([NECRO_BASIC, NECRO_BASIC]);
+        sb_cs.spells.as_deref_mut().unwrap().mana = -1;
+        let mut st_cs = StepState::begin(&sb_cs, 14);
+        st_cs.stage = Stage::CardSettlement;
+        st_cs.spell_phase = SPELL_PHASE_S1_WELL;
+        st_cs.post = Some(Arc::new(sb_cs));
+        let cs_slots: Vec<(u8, u8)> = st_cs
+            .spell_options()
+            .into_iter()
+            .map(|(ch, c)| (c, ch))
+            .collect();
+        assert_eq!(cs_slots.len(), 2, "S1 CardSettlement must expose 2 kids (use/skip mana_well)");
+        let sreqs = [
+            ExpandReq { root: &sroot, node: &st_ed, slots: &ed_slots, trunk: sv50[0].trunk.clone() },
+            ExpandReq { root: &sroot, node: &st_cs, slots: &cs_slots, trunk: sv50[0].trunk.clone() },
+            ExpandReq { root: &sroot, node: &st_ed, slots: &[], trunk: sv50[0].trunk.clone() },
+        ];
+        let (se50, _) = ev50.both(&sreqs, &[]).unwrap();
+        assert_eq!(se50[0].logits.len(), ed_slots.len());
+        assert_eq!(se50[1].logits.len(), cs_slots.len());
+        assert!(se50[0].logits.iter().all(|x| x.is_finite()));
+        assert!(se50[1].logits.iter().all(|x| x.is_finite()));
+        assert!(se50[2].energy.is_finite());
+        eprintln!(
+            "CPU ORT s50/k98/d16 parity OK: dv1={dv1:.3e} max_lp={max_lp:.3e} de={de:.3e} (ed_kids={} cs_kids={})",
+            ed_slots.len(),
+            cs_slots.len()
+        );
     }
 }
