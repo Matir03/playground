@@ -4697,10 +4697,10 @@ impl Worker<'_> {
     /// Build a fresh rooted lattice for `s` with all configured tier-2 search flags and optional cached `trunk`.
     fn make_rooted_lattice(&self, s: StepState, trunk: Option<Trunk>) -> Result<Lattice> {
         let mut lat = Lattice::new(s)?;
-        if self.kth_head.is_some() {
-            lat.set_root_lattice(false);
-        } else if self.cfg.rooted_keep > 0 && self.cfg.rank_visits > 0 {
+        if self.cfg.rooted_keep > 0 && self.cfg.rank_visits > 0 {
             lat.set_root_lattice(true);
+        } else if self.kth_head.is_some() {
+            lat.set_root_lattice(false);
         } else {
             lat.set_sink_trunks_override(Some(SinkTrunks::Off));
         }

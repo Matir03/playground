@@ -7763,7 +7763,10 @@ impl Lattice {
         if node.kind != Kind::Inner || node.expanded {
             return Ok(None);
         }
-        if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
+        if (node.prepared || self.prepare(n)?)
+            && self.prune_dead_kids(n)?
+            && !self.has_dead_var(n)
+        {
             self.ensure_state(n);
             return Ok(Some(Need::Expand(n)));
         }
@@ -8631,7 +8634,23 @@ impl Lattice {
             pn.kid_w -= v;
         }
         // Only kill `p` when fully prepared; a lazy quick-chain intermediate may still have unexplored legal kids.
-        let all_dead = pn.prepared && pn.kids.iter().all(|k| k.dead);
+        // On non-canonical nodes, every offered variable in `pn.kvars` must be assigned on every complete turn,
+        // so once `var`'s contiguous kid group is all-dead `p` has 0 remaining legal completions (O(m) cascade).
+        let canon = self.canon_spawns && pn.stage == Stage::Spawns;
+        let all_dead = pn.prepared
+            && if canon {
+                pn.kids.iter().all(|kid| kid.dead)
+            } else {
+                let mut lo = k;
+                while lo > 0 && pn.kids[lo - 1].var == var {
+                    lo -= 1;
+                }
+                let mut hi = k + 1;
+                while hi < pn.kids.len() && pn.kids[hi].var == var {
+                    hi += 1;
+                }
+                pn.kids[lo..hi].iter().all(|kid| kid.dead)
+            };
         if all_dead {
             stack.push(p);
         }
@@ -8696,7 +8715,21 @@ impl Lattice {
                         KILLS[4 + usize::from(self.taking)].fetch_add(1, Relaxed);
                     }
                 }
-                if self.taking && self.nodes[x as usize].kind == Kind::Inner {
+                let was_taken = self.taking
+                    || (self.taken_any
+                        && self.nodes[x as usize].kind == Kind::Inner
+                        && self.nodes[x as usize].kids.iter().any(|k| {
+                            if k.node == NONE {
+                                return false;
+                            }
+                            let cn = &self.nodes[k.node as usize];
+                            self.taken_nodes.contains(&k.node)
+                                || cn.lp_n > 0
+                                || (cn.kind == Kind::Dead
+                                    && (cn.stage == Stage::Terminal
+                                        || cn.flipped != self.start.flipped))
+                        }));
+                if was_taken && self.nodes[x as usize].kind == Kind::Inner {
                     // Taken, not infeasible: no nogood; still walkable by
                     // `path_to` (inner nodes only -- the target sink ends a path).
                     self.taken_nodes.insert(x);
@@ -8707,7 +8740,7 @@ impl Lattice {
                 if undecided {
                     self.no_nogood = None;
                 }
-                if !self.taking
+                if !was_taken
                     && !undecided
                     && nd.kind == Kind::Inner
                     && matches!(nd.stage, Stage::Fates | Stage::Moves)
@@ -12148,7 +12181,10 @@ impl Lattice {
                         nd.prep_wait = true;
                         return Ok(Need::Prepare(n));
                     }
-                    if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
+                    if (node.prepared || self.prepare(n)?)
+                        && self.prune_dead_kids(n)?
+                        && !self.has_dead_var(n)
+                    {
                         if let Some(k) = self.forced_only_live_kid(n) {
                             if !(self.async_prep
                                 && self.async_child
@@ -13478,9 +13514,31 @@ impl Lattice {
         Ok(Some(c))
     }
 
-    /// If prepared inner node `n` has at least one live kid and NO variable with `>= 2` live kids
-    /// (or exactly 1 live kid total under `canon_spawns`), return the index of its first live kid so
-    /// descents can step through the forced choice on CPU without a GPU tier-2 expansion.
+    /// Whether prepared inner node `n` has 0 remaining live completions:
+    /// under `canon_spawns`, all kids dead; otherwise, empty kids or any offered variable
+    /// in `nd.kvars` has 0 live kids left.
+    #[inline]
+    fn has_dead_var(&self, n: u32) -> bool {
+        let nd = &self.nodes[n as usize];
+        if nd.kids.is_empty() {
+            return true;
+        }
+        if self.canon_at(nd) {
+            return nd.kids.iter().all(|k| k.dead);
+        }
+        let mut live_vars: KMask = 0;
+        for k in &nd.kids {
+            if !k.dead {
+                live_vars |= kbit(k.var);
+            }
+        }
+        live_vars != nd.kvars
+    }
+
+    /// If prepared inner node `n` has at least one live kid, every offered variable in `nd.kvars`
+    /// still has a live kid, and NO variable has `>= 2` live kids (or exactly 1 live kid total under
+    /// `canon_spawns`), return the index of its first live kid so descents can step through the
+    /// forced choice on CPU without a GPU tier-2 expansion.
     fn forced_only_live_kid(&self, n: u32) -> Option<usize> {
         let nd = &self.nodes[n as usize];
         if self.canon_at(nd) {
@@ -13496,6 +13554,7 @@ impl Lattice {
             return live_idx;
         }
         let mut first_live = None;
+        let mut live_vars: KMask = 0;
         let mut prev_var = u8::MAX;
         let mut var_live = 0u32;
         for (idx, k) in nd.kids.iter().enumerate() {
@@ -13505,6 +13564,7 @@ impl Lattice {
             if first_live.is_none() {
                 first_live = Some(idx);
             }
+            live_vars |= kbit(k.var);
             if k.var == prev_var {
                 var_live += 1;
                 if var_live >= 2 {
@@ -13514,6 +13574,9 @@ impl Lattice {
                 prev_var = k.var;
                 var_live = 1;
             }
+        }
+        if live_vars != nd.kvars {
+            return None;
         }
         first_live
     }
@@ -13845,7 +13908,10 @@ impl Lattice {
                     if node.busy {
                         return Ok(Need::Wait);
                     }
-                    if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
+                    if (node.prepared || self.prepare(n)?)
+                        && self.prune_dead_kids(n)?
+                        && !self.has_dead_var(n)
+                    {
                         if let Some(k) = self.forced_only_live_kid(n) {
                             self.nodes[n as usize].kids[k].logp = 0.0;
                             let c = self.child(n, k)?;
@@ -21296,6 +21362,7 @@ pub(crate) mod tests {
             let giveups0 = FOLLOW_GIVEUP.load(Relaxed);
             // Drive follow mode directly from `spawns_node` repeatedly (taking every sink found).
             let mut taken_here = 0usize;
+            let mut exhausted_here = false;
             while l.nodes[spawns_node as usize].kind == Kind::Inner && taken_here < 64 {
                 let mut fcur = Cursor::at(spawns_node, 0.0);
                 fcur.follow = true;
@@ -21330,6 +21397,14 @@ pub(crate) mod tests {
                             );
                             let _ = l.take(sink).unwrap();
                             taken_here += 1;
+                            if l.nodes[spawns_node as usize].kind == Kind::Dead {
+                                assert_eq!(
+                                    FOLLOW_GIVEUP.load(Relaxed),
+                                    giveups0,
+                                    "Stage::Spawns take cascade must exhaust node without give-up"
+                                );
+                                exhausted_here = true;
+                            }
                             break;
                         }
                         Need::Dead => {
@@ -21339,12 +21414,15 @@ pub(crate) mod tests {
                                 "Stage::Spawns follow must kill exhausted node without give-up"
                             );
                             assert_eq!(l.nodes[spawns_node as usize].kind, Kind::Dead);
-                            tested_exhausted += 1;
+                            exhausted_here = true;
                             break;
                         }
                         Need::Wait | Need::Prepare(_) | Need::Child(_, _) => unreachable!(),
                     }
                 }
+            }
+            if exhausted_here {
+                tested_exhausted += 1;
             }
             if taken_here > 0 {
                 tested_one_left += 1;
@@ -25903,8 +25981,9 @@ mod opt4_cpu_lattice_tests {
         Kind, Lattice, LatticeEval, Need, Rooted, RootedParams, SinkTrunks, Stats, Trunk, ValueOut,
         MAX_VARS, SLOT,
     };
-    use crate::game::{encode_cell, Minions, MinionsState};
-    use crate::map::idx;
+    use crate::bitboard::{cells, FULL};
+    use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
+    use crate::map::{dist, idx, NUM_CELLS};
     use crate::selfplay::random_opening;
     use crate::steps::{Stage, StepState};
     use crate::turn::{TurnSpec, TARGET_KILL};
@@ -26718,5 +26797,208 @@ mod opt4_cpu_lattice_tests {
         assert!(checked_puct_skip, "must check PUCT forced-var skipping");
         assert!(checked_all_forced_cpu, "must check all-forced CPU auto-step");
         assert!(checked_rooted_invariants, "must check rooted T2Record invariants");
+    }
+
+    #[test]
+    fn forced_chain_exhaustion_in_take_mode_is_linear_no_false_nogoods() {
+        // 1. Construct a position with `m >= 19` 1-choice forced enemies in `Stage::Fates`
+        //    and a tiny post-forced move space (`<= 4` legal turns, `spawn_locked = true`).
+        //    Without `live_vars == nd.kvars` + 0-live-kid-var cascade in `drop_kid`, exhausting
+        //    the post-forced subtree in `take_mode = true` would explore all `2^m` variable
+        //    subsets and crash with `bail!("lattice descent made no progress in 1e6 steps")`.
+        let mut s = MinionsState::default();
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = true;
+        s.money = [0, 0];
+        s.water = 0;
+        s.graveyards = 0;
+        let n0 = idx(0, 0);
+        let n1 = (NUM_CELLS - 1) as u8;
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut placed_enemies = 1usize;
+        for c in cells(FULL) {
+            if c == n0 || c == n1 || dist(n0, c) < 3 {
+                continue;
+            }
+            s.cells[c as usize] = encode_cell(1, Unit::SKELETON);
+            placed_enemies += 1;
+            if placed_enemies >= 20 {
+                break;
+            }
+        }
+        assert!(placed_enemies >= 19, "must place >= 19 unreachable enemies");
+
+        let st = StepState::begin(&s, 0xCA7B_0019);
+        let mut l = Lattice::new(st.clone()).unwrap();
+        l.take_mode = true;
+        l.quick = true;
+        l.quick_visited_plain = true;
+        l.incremental = true;
+
+        assert!(l.prepare(0).unwrap());
+        assert_eq!(l.nodes[0].stage, Stage::Fates);
+        let m = l.nodes[0].kvars.count_ones() as usize;
+        assert!(m >= 19, "expected >= 19 forced Fates vars, got {m}");
+        assert_eq!(
+            non_forced_kid_count(&l.nodes[0].kids),
+            0,
+            "all {m} Fates vars must be 1-choice forced"
+        );
+
+        let mut taken_sinks = Vec::new();
+        let mut exhausted = false;
+        let ng_after_prep = l.nogoods.len();
+        for _ in 0..32 {
+            let mut cur = Cursor::at(0, 0.0);
+            loop {
+                match l.advance(&mut cur, 1.5).unwrap() {
+                    Need::Expand(en) => {
+                        assert!(
+                            l.forced_only_live_kid(en).is_none(),
+                            "all-forced node {en} must never request Need::Expand"
+                        );
+                        let (slots, node) = l.request(en);
+                        let req = ExpandReq {
+                            root: &l.start,
+                            node,
+                            slots: &slots,
+                            trunk: l.trunk.clone(),
+                        };
+                        let out = HashLatticeEval.expand(&[req]).unwrap();
+                        l.feed_expand(en, &out[0]);
+                    }
+                    Need::Value(vn) => {
+                        let (_, vals) = HashLatticeEval
+                            .both(&[], &[l.nodes[vn as usize].state()])
+                            .unwrap();
+                        l.feed_value(vn, &vals[0]);
+                    }
+                    Need::Done { sink, .. } => {
+                        taken_sinks.push(sink);
+                        if l.take(sink).unwrap() {
+                            exhausted = true;
+                        }
+                        break;
+                    }
+                    Need::Dead => {
+                        exhausted = true;
+                        break;
+                    }
+                    Need::Wait | Need::Prepare(_) | Need::Child(_, _) => {
+                        panic!("unexpected async Need in single-cursor loop")
+                    }
+                }
+            }
+            if exhausted {
+                break;
+            }
+        }
+        assert!(exhausted, "tiny move space must exhaust cleanly");
+        let taken = taken_sinks.len();
+        assert!(taken >= 2 && taken <= 10, "expected 2..=10 legal turns, got {taken}");
+        assert_eq!(l.nodes[0].kind, Kind::Dead, "exhausted root must be Kind::Dead");
+        assert!(
+            l.nodes.len() < 500,
+            "forced chain exhaustion must be O(m), not O(2^m); created {} nodes for m={m}",
+            l.nodes.len()
+        );
+        assert_eq!(
+            l.nogoods.len(),
+            ng_after_prep,
+            "taking all legal turns under a forced chain must record 0 new nogoods"
+        );
+        for &sk in &taken_sinks {
+            let sk_key = l.nodes[sk as usize].key;
+            for &ng in &l.nogoods {
+                assert!(
+                    !sk_key.includes(&ng),
+                    "false nogood subsumes legal taken turn sink {sk}"
+                );
+            }
+        }
+
+        // 2. Direct `forced_only_live_kid` & `has_dead_var` guard: marking one forced var's sole
+        //    kid dead while other forced vars remain alive must return `None` / `has_dead_var == true`.
+        let mut l_guard = Lattice::new(st.clone()).unwrap();
+        assert!(l_guard.prepare(0).unwrap());
+        assert!(l_guard.forced_only_live_kid(0).is_some());
+        assert!(!l_guard.has_dead_var(0));
+        l_guard.nodes[0].kids[0].dead = true;
+        assert!(
+            l_guard.has_dead_var(0),
+            "0-live-kid variable must trigger has_dead_var"
+        );
+        assert!(
+            l_guard.forced_only_live_kid(0).is_none(),
+            "forced_only_live_kid must return None when any variable in kvars has 0 live kids"
+        );
+
+        // 3. Mixed taken + infeasible variable on an inner node `x != 0`:
+        //    when 1 choice is taken and the remaining choice(s) of that variable die with
+        //    `taking == false`, `kill_all` must mark `x` in `taken_nodes` and record 0 false nogoods.
+        let mut l_mix = Lattice::new(st).unwrap();
+        l_mix.take_mode = true;
+        let mut cur = Cursor::at(0, 0.0);
+        let moves_n = loop {
+            match l_mix.advance(&mut cur, 1.5).unwrap() {
+                Need::Expand(en) => {
+                    let (slots, node) = l_mix.request(en);
+                    let req = ExpandReq {
+                        root: &l_mix.start,
+                        node,
+                        slots: &slots,
+                        trunk: l_mix.trunk.clone(),
+                    };
+                    let out = HashLatticeEval.expand(&[req]).unwrap();
+                    l_mix.feed_expand(en, &out[0]);
+                    if en != 0 && l_mix.nodes[en as usize].stage == Stage::Moves {
+                        break en;
+                    }
+                }
+                Need::Value(vn) => {
+                    let (_, vals) = HashLatticeEval
+                        .both(&[], &[l_mix.nodes[vn as usize].state()])
+                        .unwrap();
+                    l_mix.feed_value(vn, &vals[0]);
+                }
+                _ => panic!("expected Stage::Moves node below forced Fates"),
+            }
+        };
+        l_mix.abandon(&mut cur);
+        let var0 = l_mix.nodes[moves_n as usize].kids[0].var;
+        let var0_kids: Vec<usize> = l_mix.nodes[moves_n as usize]
+            .kids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| (!k.dead && k.var == var0).then_some(i))
+            .collect();
+        assert!(var0_kids.len() >= 2, "Moves node must have >= 2 choices for var0");
+        // Take the legal sink through `var0_kids[0]`.
+        let c0 = l_mix.child(moves_n, var0_kids[0]).unwrap();
+        let (sink0, _, _) = l_mix.descend(&HashLatticeEval, Cursor::at(c0, 0.0), 1.5).unwrap();
+        assert!(!l_mix.take(sink0).unwrap());
+        assert!(l_mix.taken_any);
+        // Simulate all remaining choices of `var0` proving infeasible (`taking == false`).
+        for &ki in &var0_kids[1..] {
+            let ck = l_mix.child(moves_n, ki).unwrap();
+            if l_mix.nodes[ck as usize].kind != Kind::Dead {
+                l_mix.kill(ck).unwrap();
+            }
+        }
+        assert_eq!(l_mix.nodes[moves_n as usize].kind, Kind::Dead);
+        assert!(
+            l_mix.taken_nodes.contains(&moves_n),
+            "mixed taken+infeasible node must be recorded in taken_nodes"
+        );
+        let moves_key = l_mix.nodes[moves_n as usize].key;
+        assert!(
+            !l_mix.nogoods.contains(&moves_key),
+            "mixed taken+infeasible node must NOT record a false nogood"
+        );
     }
 }
