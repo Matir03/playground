@@ -97,7 +97,7 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
         MinionsMove::Resign => -10_000,
         MinionsMove::Exile { .. } => -1,
         MinionsMove::PickNecro(_) => 0,
-        MinionsMove::CastSpell { .. } => -1,
+        MinionsMove::CastSpell { .. } | MinionsMove::CastSpell2 { .. } => -1,
         MinionsMove::DiscardSpell { .. } => -1,
         MinionsMove::PickSpell { .. } => 0,
 

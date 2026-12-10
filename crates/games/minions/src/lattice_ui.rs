@@ -726,6 +726,11 @@ fn format_actions_label(real: &MinionsState, actions: &[MinionsMove]) -> String 
                     format!("cast {spell}@{}", cell_name(target))
                 }
             }
+            MinionsMove::CastSpell2 {
+                spell,
+                target,
+                target2,
+            } => format!("cast2 {spell}@{}->{}", cell_name(target), cell_name(target2)),
             MinionsMove::DiscardSpell { spell } => format!("discard {spell}"),
             MinionsMove::PickSpell { idx } => format!("pick_spell {idx}"),
         };
@@ -1219,6 +1224,17 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
             "type": "cast_spell",
             "spell": spell.name(),
             "target": if target == NO_CELL { None } else { Some(cell_name(target)) },
+            "mv_hex": mv_hex,
+        }),
+        MinionsMove::CastSpell2 {
+            spell,
+            target,
+            target2,
+        } => json!({
+            "type": "cast_spell2",
+            "spell": spell.name(),
+            "target": if target == NO_CELL { None } else { Some(cell_name(target)) },
+            "target2": if target2 == NO_CELL { None } else { Some(cell_name(target2)) },
             "mv_hex": mv_hex,
         }),
         MinionsMove::DiscardSpell { spell } => json!({

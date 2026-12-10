@@ -317,6 +317,10 @@ assert len(SPELL_NAMES) == NUM_SPELLS
 SPELL_NAME_TO_ID = {name: i for i, name in enumerate(SPELL_NAMES)}
 WAVE1_SPELL_IDS = tuple(range(27, 38)) + (44,)  # 11 durations (27..37 + 37 drain) + 44 mana_well = 12 spells
 WAVE1_SPELL_MASK = sum(1 << i for i in WAVE1_SPELL_IDS)
+CAT3_SPELL_IDS = tuple(range(20, 27))  # 7 Cat 3 spells: reposition..raise_zombie (20..=26)
+CAT3_SPELL_MASK = sum(1 << i for i in CAT3_SPELL_IDS)
+WAVE2_SPELL_IDS = CAT3_SPELL_IDS + WAVE1_SPELL_IDS  # 19 spells (54 cards) in canonical ID order
+WAVE2_SPELL_MASK = WAVE1_SPELL_MASK | CAT3_SPELL_MASK
 FULL_46_SPELL_MASK = (1 << NUM_SPELLS) - 1
 
 # Exact per-spell static metadata matching minions-python/minions/rules/spells.py:
@@ -851,13 +855,13 @@ def infer_arb_scalar_cfg(t2_sd=None, n1_sd=None, d_unit=D_UNIT, hex_planes=False
 
 
 def parse_stage_weights(spec):
-    """Parse --t2-stage-weights 'w_fates,w_moves,w_spawns[,w_pick_necro[,w_end_dur,w_card_settle]]' -> tuple or None."""
+    """Parse --t2-stage-weights 'w_fates,w_moves,w_spawns[,w_pick_necro[,w_end_dur,w_card_settle[,w_pcb]]]' -> tuple or None."""
     if not spec:
         return None
     parts = [p.strip() for p in spec.split(",")]
-    if len(parts) not in (3, 4, 6):
+    if len(parts) not in (3, 4, 6, 7):
         raise ValueError(
-            f"--t2-stage-weights must have 3, 4, or 6 comma-separated floats (Fates,Moves,Spawns[,PickNecro[,EndDurations,CardSettlement]]), got {spec!r}"
+            f"--t2-stage-weights must have 3, 4, 6, or 7 comma-separated floats (Fates,Moves,Spawns[,PickNecro[,EndDurations,CardSettlement[,PostCombatBoard]]]), got {spec!r}"
         )
     vals = []
     for p in parts:
@@ -867,7 +871,7 @@ def parse_stage_weights(spec):
         vals.append(v)
     if sum(vals) <= 0.0:
         raise ValueError(f"--t2-stage-weights must have at least one positive weight, got {spec!r}")
-    if len(vals) == 6:
+    if len(vals) in (6, 7):
         return tuple(vals)
     return (vals[0], vals[1], vals[2], vals[3] if len(vals) == 4 else 1.0)
 
@@ -8729,8 +8733,8 @@ def losses_arb(t0_net, trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=
                     sw_tbl = sw_cache[1]
                 else:
                     sw_vals = list(sw_spec)
-                    if len(sw_vals) < 6:
-                        sw_vals = sw_vals + [1.0] * (6 - len(sw_vals))
+                    if len(sw_vals) < 7:
+                        sw_vals = sw_vals + [1.0] * (7 - len(sw_vals))
                     sw_tbl = torch.tensor(sw_vals, device=lg.device, dtype=torch.float32)
                     ds._sw_tbl_cache = (sw_key, sw_tbl)
                 sw = sw_tbl[stage_b.clamp(0, sw_tbl.numel() - 1)]
@@ -9979,6 +9983,7 @@ def _run_arb_roster_main(
                 sp_stage_stats = {
                     4: [0, 0.0, 0.0, 0, 0.0, 0.0, 0],  # recs, prior_sum, h_sum, prior_cells, val_exc, val_mse, n_val
                     5: [0, 0.0, 0.0, 0, 0.0, 0.0, 0],
+                    6: [0, 0.0, 0.0, 0, 0.0, 0.0, 0],
                 }
                 if ds is not None and len(ho):
                     has_sp_ds = bool(getattr(ds, "has_spells", False))
@@ -10064,7 +10069,7 @@ def _run_arb_roster_main(
                                 pn_node_exc += pne
                                 pn_node_mse += pnm
                                 pn_n_node += n_qm_pn
-                        for st_code in (4, 5):
+                        for st_code in (4, 5, 6):
                             is_st = ds.stage_t[b] == st_code
                             if bool(is_st.any()):
                                 st_acc = sp_stage_stats[st_code]
@@ -10154,7 +10159,7 @@ def _run_arb_roster_main(
                     if pn_n_node > 0:
                         ex["pick_necro_node_excess"] = pn_node_exc / pn_n_node
                         ex["pick_necro_node_mse"] = pn_node_mse / pn_n_node
-                for st_code, st_pfx in ((4, "end_dur"), (5, "card_settle")):
+                for st_code, st_pfx in ((4, "end_dur"), (5, "card_settle"), (6, "pcb")):
                     st_acc = sp_stage_stats[st_code]
                     if st_acc[0] > 0:
                         ex[f"{st_pfx}_t2_n"] = st_acc[0]
@@ -11418,7 +11423,7 @@ def main():
         f"t1: {len(r1)} records ({nf1} chunks, visits median {int(np.median(r1_stat['visits'])) if len(r1_stat) else 0}), "
         f"target mean {r1_stat['target'].mean() if len(r1_stat) else 0.0:.3f} std {r1_stat['target'].std() if len(r1_stat) else 0.0:.3f}; load {time.time() - t0:.0f}s"
     )
-    print("t2 stages:", np.bincount(ds.stage, minlength=4).tolist())
+    print("t2 stages:", np.bincount(ds.stage, minlength=7).tolist())
     print(
         f"value targets: {ds.qok.float().mean().item():.3f} of records, "
         f"{ds.kqok_frac:.3f} of kids (sink-return records {(recs['sink'] == 1).mean():.3f})"

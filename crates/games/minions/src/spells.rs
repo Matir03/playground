@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use anyhow::{bail, Result};
 
-use crate::map::{rot, NO_CELL, NUM_CELLS};
+use crate::bitboard::{bit, Bb};
+use crate::map::{rot, rot_bb, NO_CELL, NUM_CELLS};
 use crate::units::{Attack, UnitStats};
 
 /// Total number of canonical Minions spells in the taxonomy (`0..46`).
@@ -25,6 +26,16 @@ pub const NUM_SPELLS: usize = 46;
 /// Deck size: `10 (shield) + 11 * 2 = 32` cards.
 pub const WAVE1_SPELL_MASK: u64 = (((1u64 << 11) - 1) << 27) | (1u64 << 44);
 
+/// Category 3 spell bitmask (7 spells, bits `20..=26`):
+/// Cat 3a (`Reposition=20`, `Portal=21`, `Retreat=22`) and
+/// Cat 3b (`Spawn=23`, `LesserSpawn=24`, `Farspawn=25`, `RaiseZombie=26`).
+/// Deck size: `10 (reposition) + 6 * 2 = 22` cards.
+pub const CAT3_SPELL_MASK: u64 = ((1u64 << 7) - 1) << 20;
+
+/// Active spell bitmask for Wave 2 (19 spells = 12 Wave 1 + 7 Cat 3).
+/// Deck size: `32 + 22 = 54` cards.
+pub const WAVE2_SPELL_MASK: u64 = WAVE1_SPELL_MASK | CAT3_SPELL_MASK;
+
 /// Active spell bitmask covering all 46 taxonomy spells (`132` cards total).
 pub const FULL_46_SPELL_MASK: u64 = (1u64 << NUM_SPELLS) - 1;
 
@@ -34,8 +45,15 @@ pub const MAX_DUR_CASTS: usize = 16;
 /// Maximum voluntary non-cantrip discards tracked in one [`SpellTurnSpec`].
 pub const MAX_VOLUNTARY_DISCARDS: usize = 8;
 
-/// Fixed byte width of [`SpellTurnSpec`] (`repr(C)`, align 1).
-pub const SPELL_TURN_SPEC_BYTES: usize = MAX_DUR_CASTS * 2 + 1 + 1 + MAX_VOLUNTARY_DISCARDS + 3;
+/// Maximum concurrent turn-local single-use spawn grants (`LesserSpawn` / `Farspawn`).
+pub const MAX_SPAWN_GRANTS: usize = 16;
+
+/// Legacy Wave-1 fixed byte width of [`SpellTurnSpec`] (`45B`, `repr(C)`, align 1).
+pub const SPELL_TURN_SPEC_BYTES_W1: usize = MAX_DUR_CASTS * 2 + 1 + 1 + MAX_VOLUNTARY_DISCARDS + 3;
+
+/// Fixed Wave-2 byte width of [`SpellTurnSpec`] (`59B`, `repr(C)`, align 1):
+/// 45B Wave-1 prefix + `pcb_mode` (1B) + `pcb_cards` (7B) + `pcb_money_spent` (2B) + `pcb_exiled_mask` (4B).
+pub const SPELL_TURN_SPEC_BYTES: usize = SPELL_TURN_SPEC_BYTES_W1 + 1 + 7 + 2 + 4;
 
 /// Number of channels in `rspell` / `nspell` (`[my_hand, pub_spent, my_passed, offer_mask]`).
 pub const RSPELL_CHANNELS: usize = 4;
@@ -241,6 +259,29 @@ pub const WAVE1_SPELLS: [SpellId; 12] = [
     SpellId::ManaWell,
 ];
 
+/// All 19 Wave-2 spells (7 Cat 3 + 12 Wave 1) in canonical ID order.
+pub const WAVE2_SPELLS: [SpellId; 19] = [
+    SpellId::Reposition,
+    SpellId::Portal,
+    SpellId::Retreat,
+    SpellId::Spawn,
+    SpellId::LesserSpawn,
+    SpellId::Farspawn,
+    SpellId::RaiseZombie,
+    SpellId::Shield,
+    SpellId::Protection,
+    SpellId::Persistent,
+    SpellId::Weaken,
+    SpellId::Nerf,
+    SpellId::RayOfEnfeeblement,
+    SpellId::FreezeRay,
+    SpellId::Lumbering,
+    SpellId::Shackle,
+    SpellId::WingClip,
+    SpellId::Drain,
+    SpellId::ManaWell,
+];
+
 impl SpellId {
     /// All 46 spells in canonical index order.
     pub const ALL: [SpellId; NUM_SPELLS] = {
@@ -335,6 +376,16 @@ impl SpellId {
     #[inline]
     pub const fn is_wave1(self) -> bool {
         (WAVE1_SPELL_MASK & self.bit()) != 0
+    }
+
+    #[inline]
+    pub const fn is_cat3(self) -> bool {
+        (CAT3_SPELL_MASK & self.bit()) != 0
+    }
+
+    #[inline]
+    pub const fn is_wave2(self) -> bool {
+        (WAVE2_SPELL_MASK & self.bit()) != 0
     }
 
     /// Canonical lookup from snake_case spell id (exact `minions-python` names).
@@ -492,6 +543,13 @@ impl UnitDur {
             && self.atk_val == 0
             && self.flags == 0
             && self._pad == 0
+    }
+
+    /// Number of persistent spell banners stored inside this `UnitDur` (`0` in Wave 2;
+    /// extended in Wave 5 for Cat 4c banners).
+    #[inline]
+    pub const fn banner_count(self) -> u8 {
+        0
     }
 
     /// Expire friendly-caster durations (called at start of the unit owner's turn).
@@ -850,11 +908,22 @@ impl SpellColdState {
     }
 }
 
+/// Single-use turn-local spawn grant placed on a ready unit by `LesserSpawn` (`reach = 1`)
+/// or `Farspawn` (`reach = 2`), with monotonic `order` (`1..=255`, matching `game.py:7317`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct SpawnGrant {
+    pub cell: u8,
+    pub reach: u8,
+    pub order: u8,
+}
+
 /// Boxed per-state spell engine state (`None` on `MinionsState` when `!spells_enabled`).
 ///
-/// Hot fields (`unit_durs`, `dmg_hi`, `mana`, `inf_mana`, `mana_drains`, `has_any_dur`)
-/// live inline; cold deck/hand fields live behind `Arc<SpellColdState>`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Hot fields (`unit_durs`, `dmg_hi`, `mana`, `inf_mana`, `mana_drains`, `has_any_dur`,
+/// and turn-local Cat-3 spawn grants) live inline; cold deck/hand fields live behind
+/// `Arc<SpellColdState>`.
+#[derive(Clone, Debug, Eq)]
 pub struct SpellState {
     /// Per-cell active EOT durations (`8B` each).
     pub unit_durs: [UnitDur; NUM_CELLS],
@@ -868,8 +937,34 @@ pub struct SpellState {
     pub mana_drains: [u8; 2],
     /// O(1) fast-path guard: `true` iff at least one `unit_durs[i]` is non-empty.
     pub has_any_dur: bool,
+    /// Bitboard of active-side units granted `SpellId::Spawn` (`spawn = true`, non-banner) until EOT.
+    pub turn_spawn_grant: Bb,
+    /// Active turn-local single-use `LesserSpawn` (`reach=1`) / `Farspawn` (`reach=2`) banners.
+    pub spawn_grants: [SpawnGrant; MAX_SPAWN_GRANTS],
+    /// Number of active entries in `spawn_grants[..n_spawn_grants]`.
+    pub n_spawn_grants: u8,
+    /// Monotonic counter (`1..=255`) assigned to newly cast `LesserSpawn`/`Farspawn` grants.
+    pub next_grant_order: u8,
     /// Copy-on-write cold deck/hand state (`Arc::make_mut` on mutation).
     pub cold: Arc<SpellColdState>,
+}
+
+impl PartialEq for SpellState {
+    fn eq(&self, other: &Self) -> bool {
+        let n = (self.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+        let m = (other.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+        self.unit_durs == other.unit_durs
+            && self.dmg_hi == other.dmg_hi
+            && self.mana == other.mana
+            && self.inf_mana == other.inf_mana
+            && self.mana_drains == other.mana_drains
+            && self.has_any_dur == other.has_any_dur
+            && self.turn_spawn_grant == other.turn_spawn_grant
+            && self.n_spawn_grants == other.n_spawn_grants
+            && self.next_grant_order == other.next_grant_order
+            && self.spawn_grants[..n] == other.spawn_grants[..m]
+            && self.cold == other.cold
+    }
 }
 
 impl SpellState {
@@ -903,6 +998,10 @@ impl SpellState {
             inf_mana: false,
             mana_drains: [0, 0],
             has_any_dur: false,
+            turn_spawn_grant: 0,
+            spawn_grants: [SpawnGrant::default(); MAX_SPAWN_GRANTS],
+            n_spawn_grants: 0,
+            next_grant_order: 0,
             cold: Arc::new(cold),
         }
     }
@@ -928,6 +1027,10 @@ impl SpellState {
             inf_mana: false,
             mana_drains: [0, 0],
             has_any_dur: false,
+            turn_spawn_grant: 0,
+            spawn_grants: [SpawnGrant::default(); MAX_SPAWN_GRANTS],
+            n_spawn_grants: 0,
+            next_grant_order: 0,
             cold: Arc::new(cold),
         }
     }
@@ -943,8 +1046,91 @@ impl SpellState {
         self.has_any_dur = self.unit_durs.iter().any(|d| !d.is_empty());
     }
 
-    /// Rotate board-indexed arrays (`unit_durs`, `dmg_hi`) by 180 degrees via `rot(i)`
-    /// and swap per-side arrays (`hands`, `passed`, `pub_passed_cnt`, `mana_drains`).
+    /// Zero all turn-local spawn grants (called on `end_turn`, `resign_board`, and `reset_board`).
+    #[inline]
+    pub fn clear_turn_local_grants(&mut self) {
+        self.turn_spawn_grant = 0;
+        self.spawn_grants = [SpawnGrant::default(); MAX_SPAWN_GRANTS];
+        self.n_spawn_grants = 0;
+        self.next_grant_order = 0;
+    }
+
+    /// Active slice of single-use spawn grants (`spawn_grants[..n_spawn_grants]`).
+    #[inline]
+    pub fn spawn_grants_slice(&self) -> &[SpawnGrant] {
+        &self.spawn_grants[..(self.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS)]
+    }
+
+    /// Push a turn-local single-use spawn grant (`reach = 1` for `LesserSpawn`, `2` for `Farspawn`).
+    #[inline]
+    pub fn push_spawn_grant(&mut self, cell: u8, reach: u8) -> bool {
+        let n = self.n_spawn_grants as usize;
+        if n >= MAX_SPAWN_GRANTS {
+            return false;
+        }
+        self.next_grant_order = self.next_grant_order.saturating_add(1);
+        self.spawn_grants[n] = SpawnGrant {
+            cell,
+            reach,
+            order: self.next_grant_order,
+        };
+        self.n_spawn_grants += 1;
+        true
+    }
+
+    /// Remove the active single-use spawn grant at index `idx`, preserving relative order.
+    #[inline]
+    pub fn remove_spawn_grant_at(&mut self, idx: usize) {
+        let n = (self.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+        if idx >= n {
+            return;
+        }
+        for i in idx + 1..n {
+            self.spawn_grants[i - 1] = self.spawn_grants[i];
+        }
+        self.spawn_grants[n - 1] = SpawnGrant::default();
+        self.n_spawn_grants = (n - 1) as u8;
+    }
+
+    /// Remove all turn-local spawn grants anchored on `cell` (when the unit leaves the board).
+    #[inline]
+    pub fn clear_cell_spawn_grants(&mut self, cell: u8) {
+        self.turn_spawn_grant &= !bit(cell);
+        let n = (self.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+        let mut w = 0usize;
+        for r in 0..n {
+            if self.spawn_grants[r].cell != cell {
+                self.spawn_grants[w] = self.spawn_grants[r];
+                w += 1;
+            }
+        }
+        for slot in &mut self.spawn_grants[w..n] {
+            *slot = SpawnGrant::default();
+        }
+        self.n_spawn_grants = w as u8;
+    }
+
+    /// Relocate turn-local spawn grants when a single unit moves from `from` to `to`.
+    #[inline]
+    pub fn relocate_cell_spawn_grants(&mut self, from: u8, to: u8) {
+        let had = (self.turn_spawn_grant & bit(from)) != 0;
+        self.turn_spawn_grant &= !bit(from);
+        if had {
+            self.turn_spawn_grant |= bit(to);
+        } else {
+            self.turn_spawn_grant &= !bit(to);
+        }
+        let n = (self.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+        for g in &mut self.spawn_grants[..n] {
+            if g.cell == from {
+                g.cell = to;
+            }
+        }
+    }
+
+    /// Rotate board-indexed arrays (`unit_durs`, `dmg_hi`, `turn_spawn_grant`, `spawn_grants`)
+    /// by 180 degrees via `rot(i)` / `rot_bb` and swap per-side arrays (`hands`, `passed`,
+    /// `pub_passed_cnt`, `mana_drains`).
     pub fn rotated(&self) -> Self {
         let mut unit_durs = [UnitDur::EMPTY; NUM_CELLS];
         let mut dmg_hi = [0u16; NUM_CELLS];
@@ -952,6 +1138,20 @@ impl SpellState {
             let j = rot(i);
             unit_durs[j] = self.unit_durs[i];
             dmg_hi[j] = self.dmg_hi[i];
+        }
+        let n = (self.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+        let mut spawn_grants = [SpawnGrant::default(); MAX_SPAWN_GRANTS];
+        for i in 0..n {
+            let g = self.spawn_grants[i];
+            spawn_grants[i] = SpawnGrant {
+                cell: if (g.cell as usize) < NUM_CELLS {
+                    rot(g.cell as usize) as u8
+                } else {
+                    g.cell
+                },
+                reach: g.reach,
+                order: g.order,
+            };
         }
         let mut cold = (*self.cold).clone();
         cold.hands.swap(0, 1);
@@ -966,6 +1166,10 @@ impl SpellState {
             inf_mana: self.inf_mana,
             mana_drains,
             has_any_dur: self.has_any_dur,
+            turn_spawn_grant: rot_bb(self.turn_spawn_grant),
+            spawn_grants,
+            n_spawn_grants: n as u8,
+            next_grant_order: self.next_grant_order,
             cold: Arc::new(cold),
         }
     }
@@ -1049,7 +1253,7 @@ impl SpellState {
 ///
 /// Structurally excludes `hands[opp]`, `passed[opp]`, `deck_counts`, and `deck_seed`
 /// so neural inputs, `obs_hash`, and caches can NEVER leak opponent private cards or deck order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct ObservableSpellView {
     pub active_mask: u64,
     pub offer_mode: bool,
@@ -1063,6 +1267,31 @@ pub struct ObservableSpellView {
     pub inf_mana: bool,
     pub mana_drains: [u8; 2], // [me, opp]
     pub unit_durs: [UnitDur; NUM_CELLS],
+    pub turn_spawn_grant: Bb,
+    pub spawn_grants: [SpawnGrant; MAX_SPAWN_GRANTS],
+    pub n_spawn_grants: u8,
+}
+
+impl PartialEq for ObservableSpellView {
+    fn eq(&self, other: &Self) -> bool {
+        let n = (self.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+        let m = (other.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+        self.active_mask == other.active_mask
+            && self.offer_mode == other.offer_mode
+            && self.my_hand == other.my_hand
+            && self.pub_spent == other.pub_spent
+            && self.my_passed == other.my_passed
+            && self.pub_passed_cnt == other.pub_passed_cnt
+            && self.opp_hand_size == other.opp_hand_size
+            && self.offered == other.offered
+            && self.mana == other.mana
+            && self.inf_mana == other.inf_mana
+            && self.mana_drains == other.mana_drains
+            && self.unit_durs == other.unit_durs
+            && self.turn_spawn_grant == other.turn_spawn_grant
+            && self.n_spawn_grants == other.n_spawn_grants
+            && self.spawn_grants[..n] == other.spawn_grants[..m]
+    }
 }
 
 impl ObservableSpellView {
@@ -1072,6 +1301,9 @@ impl ObservableSpellView {
         let me = mover as usize;
         let opp = 1 - me;
         let c = &sp.cold;
+        let n = (sp.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+        let mut spawn_grants = [SpawnGrant::default(); MAX_SPAWN_GRANTS];
+        spawn_grants[..n].copy_from_slice(&sp.spawn_grants[..n]);
         Self {
             active_mask: c.active_mask,
             offer_mode: c.offer_mode,
@@ -1085,6 +1317,9 @@ impl ObservableSpellView {
             inf_mana: sp.inf_mana,
             mana_drains: [sp.mana_drains[me], sp.mana_drains[opp]],
             unit_durs: sp.unit_durs,
+            turn_spawn_grant: sp.turn_spawn_grant,
+            spawn_grants,
+            n_spawn_grants: n as u8,
         }
     }
 
@@ -1147,6 +1382,26 @@ impl ObservableSpellView {
                     b,
                     u64::from_le_bytes(d.to_bytes()) ^ ((i as u64).wrapping_mul(0x9E37_79B9)),
                 );
+            }
+        }
+        if self.turn_spawn_grant != 0 {
+            mix(a, b, (self.turn_spawn_grant as u64) ^ 0x51A0_0001_u64);
+            mix(
+                a,
+                b,
+                ((self.turn_spawn_grant >> 64) as u64) ^ 0x51A0_0002_u64,
+            );
+        }
+        let n_grants = (self.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+        if n_grants > 0 {
+            mix(a, b, (n_grants as u64) ^ 0x51A0_0003_u64);
+            for (idx, g) in self.spawn_grants[..n_grants].iter().enumerate() {
+                let w = u64::from(g.cell)
+                    | (u64::from(g.reach) << 8)
+                    | (u64::from(g.order) << 16)
+                    | ((idx as u64) << 24)
+                    | (0x51A0_u64 << 48);
+                mix(a, b, w);
             }
         }
     }
@@ -1222,6 +1477,9 @@ pub fn determinize_for_mover(sp: &SpellState, mover: u8, seed: u64) -> SpellStat
         pub_passed_cnt,
         offered: obs.offered,
     };
+    let n_grants = (sp.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+    let mut spawn_grants = [SpawnGrant::default(); MAX_SPAWN_GRANTS];
+    spawn_grants[..n_grants].copy_from_slice(&sp.spawn_grants[..n_grants]);
     SpellState {
         unit_durs: sp.unit_durs,
         dmg_hi: sp.dmg_hi,
@@ -1229,6 +1487,10 @@ pub fn determinize_for_mover(sp: &SpellState, mover: u8, seed: u64) -> SpellStat
         inf_mana: sp.inf_mana,
         mana_drains: sp.mana_drains,
         has_any_dur: sp.has_any_dur,
+        turn_spawn_grant: sp.turn_spawn_grant,
+        spawn_grants,
+        n_spawn_grants: n_grants as u8,
+        next_grant_order: sp.next_grant_order,
         cold: Arc::new(cold),
     }
 }
@@ -1261,7 +1523,7 @@ impl DurCast {
 }
 
 /// Whole-turn spell declaration appended to [`crate::turn::TurnSpec`] (`repr(C)`, align 1,
-/// all-zero default for spell-less turns).
+/// 59 bytes, all-zero default for spell-less turns).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct SpellTurnSpec {
@@ -1279,6 +1541,14 @@ pub struct SpellTurnSpec {
     pub pick_offer: u8,
     /// `1` if player explicitly stops discarding to settle remaining mana debt randomly at EOT.
     pub settle_random: u8,
+    /// Wave 2 (`M6`): `0` = legacy `Moves+Spawns`, `1` = unified `PostCombatBoard`.
+    pub pcb_mode: u8,
+    /// Wave 2 (`M6`): Cat-3 cards committed by PCB `[repo, portal, retreat, spawn, lesser, far, raise]`.
+    pub pcb_cards: [u8; 7],
+    /// Wave 2 (`M6`): little-endian `u16` gold spent during PCB (align-1 storage for `TurnSpec::as_bytes`).
+    pub pcb_money_spent_le: [u8; 2],
+    /// Wave 2 (`M6`): little-endian `u32` bitmask of `start`'s friendly minions exiled during PCB.
+    pub pcb_exiled_mask_le: [u8; 4],
 }
 
 const _: () = assert!(
@@ -1304,7 +1574,31 @@ impl SpellTurnSpec {
         n_discards: 0,
         pick_offer: 0,
         settle_random: 0,
+        pcb_mode: 0,
+        pcb_cards: [0; 7],
+        pcb_money_spent_le: [0; 2],
+        pcb_exiled_mask_le: [0; 4],
     };
+
+    #[inline]
+    pub const fn pcb_money_spent(&self) -> u16 {
+        u16::from_le_bytes(self.pcb_money_spent_le)
+    }
+
+    #[inline]
+    pub fn set_pcb_money_spent(&mut self, v: u16) {
+        self.pcb_money_spent_le = v.to_le_bytes();
+    }
+
+    #[inline]
+    pub const fn pcb_exiled_mask(&self) -> u32 {
+        u32::from_le_bytes(self.pcb_exiled_mask_le)
+    }
+
+    #[inline]
+    pub fn set_pcb_exiled_mask(&mut self, v: u32) {
+        self.pcb_exiled_mask_le = v.to_le_bytes();
+    }
 
     #[inline]
     pub const fn is_empty(&self) -> bool {
@@ -1313,6 +1607,20 @@ impl SpellTurnSpec {
             && self.n_discards == 0
             && self.pick_offer == 0
             && self.settle_random == 0
+            && self.pcb_mode == 0
+            && self.pcb_cards[0] == 0
+            && self.pcb_cards[1] == 0
+            && self.pcb_cards[2] == 0
+            && self.pcb_cards[3] == 0
+            && self.pcb_cards[4] == 0
+            && self.pcb_cards[5] == 0
+            && self.pcb_cards[6] == 0
+            && self.pcb_money_spent_le[0] == 0
+            && self.pcb_money_spent_le[1] == 0
+            && self.pcb_exiled_mask_le[0] == 0
+            && self.pcb_exiled_mask_le[1] == 0
+            && self.pcb_exiled_mask_le[2] == 0
+            && self.pcb_exiled_mask_le[3] == 0
     }
 
     #[inline]
@@ -1397,12 +1705,13 @@ impl SpellTurnSpec {
         }
         self.use_mana_well = u8::from(self.use_mana_well != 0);
         self.settle_random = u8::from(self.settle_random != 0);
+        self.pcb_mode = u8::from(self.pcb_mode != 0);
         if self.pick_offer > 2 {
             self.pick_offer = 0;
         }
     }
 
-    /// Serialize to fixed `SPELL_TURN_SPEC_BYTES` raw bytes.
+    /// Serialize to fixed `SPELL_TURN_SPEC_BYTES` (59B) raw little-endian bytes.
     #[inline]
     pub fn to_bytes(&self) -> [u8; SPELL_TURN_SPEC_BYTES] {
         let mut out = [0u8; SPELL_TURN_SPEC_BYTES];
@@ -1421,15 +1730,26 @@ impl SpellTurnSpec {
         out[at] = self.n_discards;
         out[at + 1] = self.pick_offer;
         out[at + 2] = self.settle_random;
-        debug_assert_eq!(at + 3, SPELL_TURN_SPEC_BYTES);
+        at += 3;
+        debug_assert_eq!(at, SPELL_TURN_SPEC_BYTES_W1);
+        out[at] = self.pcb_mode;
+        at += 1;
+        out[at..at + 7].copy_from_slice(&self.pcb_cards);
+        at += 7;
+        out[at..at + 2].copy_from_slice(&self.pcb_money_spent_le);
+        at += 2;
+        out[at..at + 4].copy_from_slice(&self.pcb_exiled_mask_le);
+        at += 4;
+        debug_assert_eq!(at, SPELL_TURN_SPEC_BYTES);
         out
     }
 
-    /// Deserialize from `SPELL_TURN_SPEC_BYTES` raw bytes with validation.
+    /// Deserialize from Wave-1 (`SPELL_TURN_SPEC_BYTES_W1` = 45B) or Wave-2
+    /// (`SPELL_TURN_SPEC_BYTES` = 59B) raw bytes with validation.
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
-        if b.len() != SPELL_TURN_SPEC_BYTES {
+        if b.len() != SPELL_TURN_SPEC_BYTES_W1 && b.len() != SPELL_TURN_SPEC_BYTES {
             bail!(
-                "spell turn spec: expected {SPELL_TURN_SPEC_BYTES} bytes, got {}",
+                "spell turn spec: expected {SPELL_TURN_SPEC_BYTES_W1} or {SPELL_TURN_SPEC_BYTES} bytes, got {}",
                 b.len()
             );
         }
@@ -1450,6 +1770,19 @@ impl SpellTurnSpec {
         s.n_discards = b[at];
         s.pick_offer = b[at + 1];
         s.settle_random = b[at + 2];
+        at += 3;
+        if b.len() == SPELL_TURN_SPEC_BYTES {
+            s.pcb_mode = b[at];
+            at += 1;
+            if s.pcb_mode > 1 {
+                bail!("spell turn spec: invalid pcb_mode {}", s.pcb_mode);
+            }
+            s.pcb_cards.copy_from_slice(&b[at..at + 7]);
+            at += 7;
+            s.pcb_money_spent_le.copy_from_slice(&b[at..at + 2]);
+            at += 2;
+            s.pcb_exiled_mask_le.copy_from_slice(&b[at..at + 4]);
+        }
         if (s.n_durs as usize) > MAX_DUR_CASTS {
             bail!("spell turn spec: n_durs {} > {MAX_DUR_CASTS}", s.n_durs);
         }
@@ -1579,9 +1912,13 @@ pub fn is_canonical_noop_cast(
 mod tests {
     use super::{
         determinize_for_mover, encode_rdur_cell, full_deck_counts, is_canonical_noop_cast,
-        multiset_total, DurCast, ObservableSpellView, PhiEval, SpellId, SpellState, SpellTurnSpec,
-        UnitDur, FULL_46_SPELL_MASK, SPELL_META, WAVE1_SPELLS, WAVE1_SPELL_MASK,
+        multiset_total, DurCast, ObservableSpellView, PhiEval, SpawnGrant, SpellId, SpellState,
+        SpellTurnSpec, UnitDur, CAT3_SPELL_MASK, FULL_46_SPELL_MASK, SPELL_META,
+        SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1, WAVE1_SPELLS, WAVE1_SPELL_MASK,
+        WAVE2_SPELLS, WAVE2_SPELL_MASK,
     };
+    use crate::bitboard::bit;
+    use crate::map::{rot, rot_bb};
     use crate::units::{Attack, UnitDef};
 
     #[test]
@@ -1780,5 +2117,83 @@ mod tests {
         assert_eq!(ord[1], DurCast::new(SpellId::Shield, 10));
         assert_eq!(ord[2], DurCast::new(SpellId::Nerf, 20));
         assert_eq!(ord[3], DurCast::new(SpellId::FreezeRay, 20));
+    }
+
+    #[test]
+    fn wave2_masks_grants_and_spec_compat() {
+        assert_eq!(CAT3_SPELL_MASK.count_ones(), 7);
+        assert_eq!(WAVE2_SPELL_MASK.count_ones(), 19);
+        assert_eq!(multiset_total(&full_deck_counts(CAT3_SPELL_MASK)), 22);
+        assert_eq!(multiset_total(&full_deck_counts(WAVE2_SPELL_MASK)), 54);
+        for sp in WAVE2_SPELLS {
+            assert!(sp.is_wave2());
+            assert_eq!(sp.is_cat3(), !sp.is_wave1());
+        }
+        assert_eq!(UnitDur::EMPTY.banner_count(), 0);
+
+        // Turn-local grants: PartialEq ignores tail, rotation rotates cell & bitboard,
+        // determinizer preserves grants, and ObservableSpellView hashes active grants.
+        let mut sp = SpellState::new(WAVE2_SPELL_MASK, true, 0xABCD);
+        let obs_empty = ObservableSpellView::from_spell_state(&sp, 0);
+        let (mut ha0, mut hb0) = (11u64, 22u64);
+        obs_empty.mix_into_hash(&mut ha0, &mut hb0);
+
+        sp.turn_spawn_grant |= bit(5);
+        assert!(sp.push_spawn_grant(7, 1));
+        assert!(sp.push_spawn_grant(9, 2));
+        let mut sp_tail = sp.clone();
+        sp_tail.spawn_grants[15] = SpawnGrant {
+            cell: 42,
+            reach: 2,
+            order: 99,
+        };
+        assert_eq!(sp, sp_tail, "PartialEq must ignore inactive grant tail");
+
+        let obs_grants = ObservableSpellView::from_spell_state(&sp, 0);
+        let (mut ha1, mut hb1) = (11u64, 22u64);
+        obs_grants.mix_into_hash(&mut ha1, &mut hb1);
+        assert_ne!((ha0, hb0), (ha1, hb1));
+
+        let det = determinize_for_mover(&sp, 0, 0x5555);
+        assert_eq!(det.turn_spawn_grant, sp.turn_spawn_grant);
+        assert_eq!(det.n_spawn_grants, sp.n_spawn_grants);
+        assert_eq!(det.next_grant_order, sp.next_grant_order);
+        assert_eq!(det.spawn_grants_slice(), sp.spawn_grants_slice());
+
+        let r = sp.rotated();
+        assert_eq!(r.turn_spawn_grant, rot_bb(bit(5)));
+        assert_eq!(r.n_spawn_grants, 2);
+        assert_eq!(r.spawn_grants[0].cell, rot(7) as u8);
+        assert_eq!(r.spawn_grants[0].reach, 1);
+        assert_eq!(r.spawn_grants[1].cell, rot(9) as u8);
+        assert_eq!(r.spawn_grants[1].reach, 2);
+
+        // SpellTurnSpec 45B W1 + 59B W2 wire compatibility & is_empty().
+        assert_eq!(SPELL_TURN_SPEC_BYTES_W1, 45);
+        assert_eq!(SPELL_TURN_SPEC_BYTES, 59);
+        let mut spec = SpellTurnSpec::EMPTY;
+        assert!(spec.is_empty());
+        spec.pcb_mode = 1;
+        spec.pcb_cards = [1, 0, 1, 0, 1, 1, 0];
+        spec.set_pcb_money_spent(7);
+        spec.set_pcb_exiled_mask(0b10101);
+        assert!(!spec.is_empty());
+        let raw59 = spec.to_bytes();
+        let dec59 = SpellTurnSpec::from_bytes(&raw59).expect("59B roundtrip");
+        assert_eq!(dec59, spec);
+        assert_eq!(dec59.pcb_money_spent(), 7);
+        assert_eq!(dec59.pcb_exiled_mask(), 0b10101);
+
+        // Legacy 45B W1 slice decodes cleanly with zeroed PCB fields.
+        let mut w1 = SpellTurnSpec::EMPTY;
+        w1.use_mana_well = 1;
+        w1.push_dur(DurCast::new(SpellId::Shield, 3));
+        let raw45 = &w1.to_bytes()[..SPELL_TURN_SPEC_BYTES_W1];
+        let dec45 = SpellTurnSpec::from_bytes(raw45).expect("45B W1 compat");
+        assert_eq!(dec45, w1);
+        assert_eq!(dec45.pcb_mode, 0);
+        assert_eq!(dec45.pcb_cards, [0; 7]);
+        assert_eq!(dec45.pcb_money_spent(), 0);
+        assert_eq!(dec45.pcb_exiled_mask(), 0);
     }
 }

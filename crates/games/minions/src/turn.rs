@@ -75,7 +75,9 @@ use crate::game::{
     byte_mask, Minions, MinionsMove, MinionsState, ATTACKED, MAX_CYCLE, PHASE_ATTACK, PHASE_SPAWN,
 };
 use crate::map::{cell_name, dist, rot, NO_CELL, NUM_CELLS};
-use crate::spells::{DurCast, SpellId, SpellTurnSpec, SPELL_TURN_SPEC_BYTES};
+use crate::spells::{
+    DurCast, SpellId, SpellTurnSpec, SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1,
+};
 use crate::units::{
     Attack, Unit, ADV_NECRO_FULL_NAMES, BUYABLE, N_ADV_NECROS, N_ADV_NECROS_FULL,
 };
@@ -87,7 +89,9 @@ pub const NO_MOVE: u8 = 255;
 pub const NO_NECRO_PICK: u8 = 0xFF;
 /// Legacy byte width of [`TurnSpec`] (`3 * NUM_CELLS` board arrays + 1-byte `necro_pick`).
 pub const TURN_SPEC_BYTES: usize = 3 * NUM_CELLS + 1;
-/// Full byte width of [`TurnSpec`] including [`SpellTurnSpec`].
+/// Legacy Wave-1 full byte width of [`TurnSpec`] including 45B [`SpellTurnSpec`].
+pub const TURN_SPEC_FULL_BYTES_W1: usize = TURN_SPEC_BYTES + SPELL_TURN_SPEC_BYTES_W1;
+/// Full Wave-2 byte width of [`TurnSpec`] including 59B [`SpellTurnSpec`].
 pub const TURN_SPEC_FULL_BYTES: usize = TURN_SPEC_BYTES + SPELL_TURN_SPEC_BYTES;
 
 /// Node budget for the complete assignment search. Generous relative to how
@@ -374,16 +378,16 @@ impl TurnSpec {
     }
 
     /// Decode a wire-encoded [`TurnSpec`], accepting legacy `3 * NUM_CELLS`, `TURN_SPEC_BYTES`,
-    /// and Spell-Era `TURN_SPEC_FULL_BYTES` formats.
+    /// Wave-1 `TURN_SPEC_FULL_BYTES_W1`, and Wave-2 `TURN_SPEC_FULL_BYTES` formats.
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
-        if b.len() != 3 * NUM_CELLS
-            && b.len() != TURN_SPEC_BYTES
-            && b.len() != TURN_SPEC_FULL_BYTES
-        {
+        let is_full_spell =
+            b.len() == TURN_SPEC_FULL_BYTES_W1 || b.len() == TURN_SPEC_FULL_BYTES;
+        if b.len() != 3 * NUM_CELLS && b.len() != TURN_SPEC_BYTES && !is_full_spell {
             bail!(
-                "turn spec: expected {}, {}, or {} bytes, got {}",
+                "turn spec: expected {}, {}, {}, or {} bytes, got {}",
                 3 * NUM_CELLS,
                 TURN_SPEC_BYTES,
+                TURN_SPEC_FULL_BYTES_W1,
                 TURN_SPEC_FULL_BYTES,
                 b.len()
             );
@@ -394,7 +398,7 @@ impl TurnSpec {
         s.spawns.copy_from_slice(&b[2 * NUM_CELLS..3 * NUM_CELLS]);
         if b.len() >= TURN_SPEC_BYTES {
             let pk = b[3 * NUM_CELLS];
-            let max_necro = if b.len() == TURN_SPEC_FULL_BYTES {
+            let max_necro = if is_full_spell {
                 N_ADV_NECROS_FULL
             } else {
                 N_ADV_NECROS
@@ -404,7 +408,7 @@ impl TurnSpec {
             }
             s.necro_pick = pk;
         }
-        if b.len() == TURN_SPEC_FULL_BYTES {
+        if is_full_spell {
             s.spells = SpellTurnSpec::from_bytes(&b[TURN_SPEC_BYTES..])?;
         }
         Ok(s)
@@ -560,10 +564,11 @@ impl TurnSpec {
                 MinionsMove::CastSpell { spell, target } => {
                     if spell == SpellId::ManaWell {
                         spec.spells.use_mana_well = 1;
-                    } else {
+                    } else if !spell.is_cat3() {
                         let _ = spec.spells.push_dur(DurCast::new(spell, target));
                     }
                 }
+                MinionsMove::CastSpell2 { .. } => {}
                 MinionsMove::DiscardSpell { spell } => {
                     let _ = spec.spells.push_discard(spell);
                 }

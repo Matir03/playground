@@ -83,8 +83,8 @@ use crate::map::{GRAVEYARD_XY, NEIGHBORS};
 use crate::net_seat::choose as net_seat_choose;
 use crate::solver::greedy_move;
 use crate::spells::{
-    determinize_for_mover, ObservableSpellView, SpellColdState, SpellId, SpellState, UnitDur,
-    NUM_SPELLS, WAVE1_SPELL_MASK,
+    determinize_for_mover, ObservableSpellView, SpawnGrant, SpellColdState, SpellId, SpellState,
+    UnitDur, MAX_SPAWN_GRANTS, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK,
 };
 use crate::units::{
     Attack, NecroSpec, RosterRef, Unit, UnitDef, UnitStats, UnitTable, ADV_NECROS_FULL,
@@ -403,9 +403,9 @@ pub const PHASE_SETTLE: u8 = 2;
 //            bits3..7 = damage taken (0..=31) on enemy cells (`side != state.side`),
 //                     = attack_spent (0..=31) on active-side multi-attackers (`side == state.side`).
 
-pub(crate) const MOVED: u8 = 1 << 0;
-pub(crate) const ATTACKED: u8 = 1 << 1;
-pub(crate) const EXHAUSTED: u8 = 1 << 2;
+pub const MOVED: u8 = 1 << 0;
+pub const ATTACKED: u8 = 1 << 1;
+pub const EXHAUSTED: u8 = 1 << 2;
 const DAMAGE_SHIFT: u8 = 3;
 const DAMAGE_MASK: u8 = 0b1_1111 << DAMAGE_SHIFT;
 
@@ -579,26 +579,47 @@ impl MinionsState {
     }
 
     /// Look up effective on-board [`UnitStats`] for the piece occupying `cell`,
-    /// applying active EOT durations when `spells_enabled == true` (zero-overhead
-    /// fast-path when `!spells_enabled || !sp.has_any_dur`).
+    /// applying active EOT durations and turn-local `Spawn` grants when `spells_enabled == true`
+    /// (zero-overhead fast-path when `!spells_enabled`).
     #[inline]
     pub fn effective_stats_at(&self, cell: u8) -> UnitStats {
         let (side, unit) = self
             .piece_at(cell)
             .expect("effective_stats_at called on empty cell");
-        let base = self.stats_for(side, unit);
+        let mut st = self.stats_for(side, unit);
         if !self.spells_enabled {
-            return base;
+            return st;
         }
         if let Some(sp) = self.spells.as_deref() {
             if sp.has_any_dur {
                 let dur = sp.unit_durs[cell as usize];
                 if !dur.is_empty() {
-                    return dur.apply_to(base);
+                    st = dur.apply_to(st);
                 }
             }
+            if has(sp.turn_spawn_grant, cell) {
+                st.spawn = true;
+            }
         }
-        base
+        st
+    }
+
+    /// Number of spell banners currently attached to the unit at `cell` (max 3 per `game.py:7876`).
+    #[inline]
+    pub fn banner_count_at(&self, cell: usize) -> u8 {
+        if !self.spells_enabled || cell >= NUM_CELLS {
+            return 0;
+        }
+        let Some(sp) = self.spells.as_deref() else {
+            return 0;
+        };
+        let mut cnt = sp.unit_durs[cell].banner_count();
+        for g in sp.spawn_grants_slice() {
+            if g.cell as usize == cell {
+                cnt = cnt.saturating_add(1);
+            }
+        }
+        cnt
     }
 
     /// Look up `(side, unit, effective_stats)` for the piece occupying `cell`, if any.
@@ -648,6 +669,11 @@ impl MinionsState {
     /// Convenience builder enabling Wave 1 (`WAVE1_SPELL_MASK`, 1-of-2 offer mode).
     pub fn with_spells_wave1(self, seed: u64) -> Self {
         self.with_spells(WAVE1_SPELL_MASK, true, seed)
+    }
+
+    /// Convenience builder enabling Wave 2 (`WAVE2_SPELL_MASK`, 1-of-2 offer mode).
+    pub fn with_spells_wave2(self, seed: u64) -> Self {
+        self.with_spells(WAVE2_SPELL_MASK, true, seed)
     }
 
     /// Mover-observable-ONLY spell view (`None` when `!spells_enabled`).
@@ -943,11 +969,12 @@ impl MinionsState {
         }
         self.pstate = [0; NUM_CELLS];
         if let Some(sp) = self.spells.as_deref_mut() {
-            // Clear on-board durations & damage; preserve hands, deck, spent, passed, drains,
-            // and (when `same_turn == true`) active-turn mana/inf_mana/offered (`game.py:3186-3206`).
+            // Clear on-board durations, damage, and turn-local grants; preserve hands, deck,
+            // spent, passed, drains, and (when `same_turn == true`) active-turn mana/inf_mana/offered.
             sp.unit_durs = [UnitDur::EMPTY; NUM_CELLS];
             sp.dmg_hi = [0; NUM_CELLS];
             sp.has_any_dur = false;
+            sp.clear_turn_local_grants();
         }
         self.reinforcements = [START_REINFORCEMENTS; 2];
         if self.adv_necro_sel {
@@ -1367,6 +1394,26 @@ impl MinionsState {
                             u64::from_le_bytes(d.to_bytes())
                                 ^ ((i as u64).wrapping_mul(0x9e3779b9)),
                         );
+                    }
+                }
+                if sp.turn_spawn_grant != 0 {
+                    mix(&mut a, &mut b, (sp.turn_spawn_grant as u64) ^ 0x51A0_0001_u64);
+                    mix(
+                        &mut a,
+                        &mut b,
+                        ((sp.turn_spawn_grant >> 64) as u64) ^ 0x51A0_0002_u64,
+                    );
+                }
+                let grants = sp.spawn_grants_slice();
+                if !grants.is_empty() {
+                    mix(&mut a, &mut b, (grants.len() as u64) ^ 0x51A0_0003_u64);
+                    for (idx, g) in grants.iter().enumerate() {
+                        let w = u64::from(g.cell)
+                            | (u64::from(g.reach) << 8)
+                            | (u64::from(g.order) << 16)
+                            | ((idx as u64) << 24)
+                            | (0x51A0_u64 << 48);
+                        mix(&mut a, &mut b, w);
                     }
                 }
                 // `W4`: skip `dmg_hi` when `zero_pstate == true` (e.g., `spawn_phase_key`).
@@ -1802,7 +1849,9 @@ impl MinionsState {
     }
 
     /// [`Self::spawn_cells`] as a bitboard: the empty neighbours of `side`'s
-    /// spawners that have not themselves spawned this turn.
+    /// spawners that have not themselves spawned this turn, union empty cells
+    /// within `1..=g.reach` of active turn-local `LesserSpawn`/`Farspawn` grants
+    /// on ready friendly units.
     pub fn spawn_bb(&self, side: u8) -> Bb {
         let (mut from, mut empty) = (0, 0);
         for (i, &c) in self.cells.iter().enumerate() {
@@ -1815,7 +1864,25 @@ impl MinionsState {
                 from |= bit(i as u8);
             }
         }
-        dilate(from) & empty
+        let mut out = dilate(from) & empty;
+        if self.spells_enabled {
+            if let Some(sp) = self.spells.as_deref() {
+                for g in sp.spawn_grants_slice() {
+                    let c = g.cell as usize;
+                    if c < NUM_CELLS
+                        && self.cells[c] != 0
+                        && cell_side(self.cells[c]) == side
+                        && self.pstate[c] & EXHAUSTED == 0
+                    {
+                        let r = (g.reach as usize).min(2);
+                        if r > 0 {
+                            out |= (REACH_BALL[c][r] & !bit(g.cell)) & empty;
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Whether `unit` may legally be spawned on cell `at` (terrain check only:
@@ -2007,7 +2074,7 @@ impl MinionsState {
     }
 
     /// Move the piece on `from` to `to` in place, keeping `cells`, `pstate`, `unit_durs`,
-    /// and `dmg_hi` in lockstep (fast path for `realize` / `apply`).
+    /// `dmg_hi`, and turn-local spawn grants in lockstep (fast path for `realize` / `apply`).
     #[inline]
     pub(crate) fn move_cell_in_place(&mut self, from: u8, to: u8) {
         let f = from as usize;
@@ -2021,10 +2088,11 @@ impl MinionsState {
             sp.unit_durs[f] = UnitDur::EMPTY;
             sp.dmg_hi[t] = sp.dmg_hi[f];
             sp.dmg_hi[f] = 0;
+            sp.relocate_cell_spawn_grants(from, to);
         }
     }
 
-    /// Clear per-cell spell state (`unit_durs`, `dmg_hi`) when a unit leaves the board.
+    /// Clear per-cell spell state (`unit_durs`, `dmg_hi`, turn-local spawn grants) when a unit leaves the board.
     #[inline]
     pub(crate) fn clear_cell_spell_state(&mut self, i: u8) {
         if let Some(sp) = self.spells.as_deref_mut() {
@@ -2032,6 +2100,7 @@ impl MinionsState {
             let had_dur = !sp.unit_durs[idx].is_empty();
             sp.unit_durs[idx] = UnitDur::EMPTY;
             sp.dmg_hi[idx] = 0;
+            sp.clear_cell_spawn_grants(i);
             if had_dur {
                 sp.refresh_has_any_dur();
             }
@@ -2324,9 +2393,16 @@ pub enum MinionsMove {
     /// Start of a player's first turn on a reset board (`necro_pick_pending[side]`):
     /// select an unused advanced Necromancer slot (`0..6` spell-less, `0..7` Wave-1 spells).
     PickNecro(u8),
-    /// Spell Era: cast `spell` from hand (`target = cell` for Cat 4a minion targets,
+    /// Spell Era: cast 0/1-target `spell` from hand (`target = cell` for 1-target spells,
     /// `NO_CELL` for global spells like `Drain` and `ManaWell`).
     CastSpell { spell: SpellId, target: u8 },
+    /// Spell Era: cast 2-target `spell` from hand (`Reposition`/`Retreat`: `(minion, dst)`,
+    /// `Portal`: `(minion1, minion2)`, `RaiseZombie`: `(anchor, dst)`). Wire tag `13`.
+    CastSpell2 {
+        spell: SpellId,
+        target: u8,
+        target2: u8,
+    },
     /// Spell Era: voluntarily discard a non-cantrip `spell` from hand for `+1` mana.
     DiscardSpell { spell: SpellId },
     /// Spell Era: pick one of the two 1-of-2 offered spells (`idx = 0` keeps `offered.0`,
@@ -2407,6 +2483,23 @@ impl MinionsMove {
                     r(target)
                 },
             },
+            MinionsMove::CastSpell2 {
+                spell,
+                target,
+                target2,
+            } => MinionsMove::CastSpell2 {
+                spell,
+                target: if target == NO_CELL || (target as usize) >= NUM_CELLS {
+                    target
+                } else {
+                    r(target)
+                },
+                target2: if target2 == NO_CELL || (target2 as usize) >= NUM_CELLS {
+                    target2
+                } else {
+                    r(target2)
+                },
+            },
             MinionsMove::DiscardSpell { spell } => MinionsMove::DiscardSpell { spell },
             MinionsMove::PickSpell { idx } => MinionsMove::PickSpell { idx },
         }
@@ -2453,6 +2546,11 @@ impl Display for MinionsMove {
                     write!(f, "cast {spell} {}", cell_name(*target))
                 }
             }
+            MinionsMove::CastSpell2 {
+                spell,
+                target,
+                target2,
+            } => write!(f, "cast2 {spell} {} {}", cell_name(*target), cell_name(*target2)),
             MinionsMove::DiscardSpell { spell } => write!(f, "discard {spell}"),
             MinionsMove::PickSpell { idx } => write!(f, "pick_spell {idx}"),
         }
@@ -2550,7 +2648,45 @@ impl Minions {
         if c.hands[me as usize][spell.index()] == 0 {
             return false;
         }
-        let ward_surcharge: i32 = if spell.is_friendly_target() {
+        // M9: dispatch `spell.is_cat3()` BEFORE `spell.is_friendly_target()` so `Spawn`/`LesserSpawn`
+        // enforce `!EXHAUSTED` / `banner_count_at < 3` and never fall through to Cat 4a duration logic.
+        let ward_surcharge: i32 = if spell.is_cat3() {
+            if (target as usize) >= NUM_CELLS {
+                return false;
+            }
+            let Some((sd, u)) = state.piece_at(target) else {
+                return false;
+            };
+            if sd != me || (state.pstate[target as usize] & EXHAUSTED) != 0 {
+                return false;
+            }
+            match spell {
+                SpellId::Spawn => {
+                    if state.stats_for(sd, u).necromancer {
+                        return false;
+                    }
+                    0
+                }
+                SpellId::LesserSpawn => {
+                    if state.stats_for(sd, u).necromancer
+                        || state.banner_count_at(target as usize) >= 3
+                        || (sp.n_spawn_grants as usize) >= MAX_SPAWN_GRANTS
+                    {
+                        return false;
+                    }
+                    0
+                }
+                SpellId::Farspawn => {
+                    if state.banner_count_at(target as usize) >= 3
+                        || (sp.n_spawn_grants as usize) >= MAX_SPAWN_GRANTS
+                    {
+                        return false;
+                    }
+                    0
+                }
+                _ => return false,
+            }
+        } else if spell.is_friendly_target() {
             if (target as usize) >= NUM_CELLS {
                 return false;
             }
@@ -2596,16 +2732,126 @@ impl Minions {
         mana_after >= -rem_cards
     }
 
+    /// Check legality of `MinionsMove::CastSpell2 { spell, target, target2 }` (excluding terminal/necro-pick checks).
+    pub fn can_cast_spell2(
+        state: &MinionsState,
+        spell: SpellId,
+        target: u8,
+        target2: u8,
+    ) -> bool {
+        if !state.spells_enabled || state.phase == PHASE_SETTLE {
+            return false;
+        }
+        let Some(sp) = state.spells.as_deref() else {
+            return false;
+        };
+        let c = &sp.cold;
+        if (c.active_mask & spell.bit()) == 0 {
+            return false;
+        }
+        let me = state.side;
+        if c.hands[me as usize][spell.index()] == 0 {
+            return false;
+        }
+        if (target as usize) >= NUM_CELLS || (target2 as usize) >= NUM_CELLS {
+            return false;
+        }
+        match spell {
+            SpellId::Reposition | SpellId::Retreat => {
+                let Some((sd, u)) = state.piece_at(target) else {
+                    return false;
+                };
+                if sd != me || state.stats_for(sd, u).necromancer {
+                    return false;
+                }
+                if spell == SpellId::Retreat && (state.pstate[target as usize] & ATTACKED) == 0 {
+                    return false;
+                }
+                if state.cells[target2 as usize] != 0 || dist(target, target2) != 1 {
+                    return false;
+                }
+                if has(state.water, target2) && !state.effective_stats_at(target).flying {
+                    return false;
+                }
+            }
+            SpellId::Portal => {
+                if target == target2 {
+                    return false;
+                }
+                let Some((sd1, u1)) = state.piece_at(target) else {
+                    return false;
+                };
+                let Some((sd2, u2)) = state.piece_at(target2) else {
+                    return false;
+                };
+                if sd1 != me
+                    || sd2 != me
+                    || state.stats_for(sd1, u1).necromancer
+                    || state.stats_for(sd2, u2).necromancer
+                {
+                    return false;
+                }
+                if has(state.water, target2) && !state.effective_stats_at(target).flying {
+                    return false;
+                }
+                if has(state.water, target) && !state.effective_stats_at(target2).flying {
+                    return false;
+                }
+            }
+            SpellId::RaiseZombie => {
+                if state.spawn_locked {
+                    return false;
+                }
+                let Some((sd, u)) = state.piece_at(target) else {
+                    return false;
+                };
+                if sd != me
+                    || state.stats_for(sd, u).necromancer
+                    || (state.pstate[target as usize] & EXHAUSTED) != 0
+                {
+                    return false;
+                }
+                if state.cells[target2 as usize] != 0 || has(state.water, target2) {
+                    return false;
+                }
+                match dist(target, target2) {
+                    1 => {}
+                    2 => {
+                        if !sp
+                            .spawn_grants_slice()
+                            .iter()
+                            .any(|g| g.cell == target && g.reach >= 2)
+                        {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+        let rem_cards = i32::from(c.hand_size(me).saturating_sub(1));
+        let cantrip_gain = if spell.is_cantrip() { 1 } else { 0 };
+        let cost = if state.side_has_inf_mana(me) {
+            0
+        } else {
+            i32::from(spell.mana_cost())
+        };
+        let mana_after = i32::from(sp.mana) + cantrip_gain - cost;
+        mana_after >= -rem_cards
+    }
+
     fn apply_cast_spell(state: &mut MinionsState, spell: SpellId, target: u8) {
         let me = state.side;
         let opp = 1 - me;
         let has_inf = state.side_has_inf_mana(me);
-        let ward_surcharge: i32 = if spell.is_enemy_target() {
+        let is_cat3 = spell.is_cat3();
+        let ward_surcharge: i32 = if !is_cat3 && spell.is_enemy_target() {
             i32::from(state.effective_stats_at(target).ward)
         } else {
             0
         };
-        let target_base = if spell.is_friendly_target() || spell.is_enemy_target() {
+        let target_base = if !is_cat3 && (spell.is_friendly_target() || spell.is_enemy_target()) {
             let (tside, tu) = state.piece_at(target).expect("spell target exists");
             Some(state.stats_for(tside, tu))
         } else {
@@ -2630,6 +2876,17 @@ impl Minions {
             c.pub_spent[spell.index()] = c.pub_spent[spell.index()].saturating_add(1);
         }
         match spell {
+            SpellId::Spawn => {
+                sp.turn_spawn_grant |= bit(target);
+            }
+            SpellId::LesserSpawn => {
+                let ok = sp.push_spawn_grant(target, 1);
+                debug_assert!(ok);
+            }
+            SpellId::Farspawn => {
+                let ok = sp.push_spawn_grant(target, 2);
+                debug_assert!(ok);
+            }
             SpellId::ManaWell => {
                 // `game.py:8510-8511`: sets `inf_mana` without clearing pre-existing negative mana.
                 sp.inf_mana = true;
@@ -2643,6 +2900,93 @@ impl Minions {
                     sp.has_any_dur = true;
                 }
             }
+        }
+    }
+
+    fn apply_cast_spell2(state: &mut MinionsState, spell: SpellId, target: u8, target2: u8) {
+        let me = state.side;
+        let has_inf = state.side_has_inf_mana(me);
+        let cantrip_gain = if spell.is_cantrip() { 1 } else { 0 };
+        let cost = if has_inf {
+            0
+        } else {
+            i32::from(spell.mana_cost())
+        };
+        {
+            let sp = state
+                .spells
+                .as_deref_mut()
+                .expect("spells_enabled requires SpellState");
+            let mana_after = i32::from(sp.mana) + cantrip_gain - cost;
+            sp.mana = mana_after.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8;
+            let c = sp.cold_mut();
+            debug_assert!(c.hands[me as usize][spell.index()] > 0);
+            c.hands[me as usize][spell.index()] -= 1;
+            c.pub_spent[spell.index()] = c.pub_spent[spell.index()].saturating_add(1);
+        }
+        match spell {
+            SpellId::Reposition | SpellId::Retreat => {
+                let f = target as usize;
+                let t = target2 as usize;
+                state.cells[t] = state.cells[f];
+                state.pstate[t] = state.pstate[f] | EXHAUSTED;
+                state.cells[f] = 0;
+                state.pstate[f] = 0;
+                if let Some(sp) = state.spells.as_deref_mut() {
+                    sp.unit_durs[t] = sp.unit_durs[f];
+                    sp.unit_durs[f] = UnitDur::EMPTY;
+                    sp.dmg_hi[t] = sp.dmg_hi[f];
+                    sp.dmg_hi[f] = 0;
+                    sp.relocate_cell_spawn_grants(target, target2);
+                }
+            }
+            SpellId::Portal => {
+                let a = target as usize;
+                let b = target2 as usize;
+                state.cells.swap(a, b);
+                let pa = state.pstate[a] | EXHAUSTED;
+                let pb = state.pstate[b] | EXHAUSTED;
+                state.pstate[a] = pb;
+                state.pstate[b] = pa;
+                if let Some(sp) = state.spells.as_deref_mut() {
+                    sp.unit_durs.swap(a, b);
+                    sp.dmg_hi.swap(a, b);
+                    let has_a = (sp.turn_spawn_grant & bit(target)) != 0;
+                    let has_b = (sp.turn_spawn_grant & bit(target2)) != 0;
+                    sp.turn_spawn_grant &= !(bit(target) | bit(target2));
+                    if has_a {
+                        sp.turn_spawn_grant |= bit(target2);
+                    }
+                    if has_b {
+                        sp.turn_spawn_grant |= bit(target);
+                    }
+                    let n = (sp.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+                    for g in &mut sp.spawn_grants[..n] {
+                        if g.cell == target {
+                            g.cell = target2;
+                        } else if g.cell == target2 {
+                            g.cell = target;
+                        }
+                    }
+                }
+            }
+            SpellId::RaiseZombie => {
+                if dist(target, target2) == 2 {
+                    if let Some(sp) = state.spells.as_deref_mut() {
+                        if let Some(idx) = sp
+                            .spawn_grants_slice()
+                            .iter()
+                            .position(|g| g.cell == target && g.reach >= 2)
+                        {
+                            sp.remove_spawn_grant_at(idx);
+                        }
+                    }
+                }
+                state.cells[target2 as usize] = encode_cell(me, Unit::ZOMBIE);
+                state.pstate[target2 as usize] = EXHAUSTED;
+                state.clear_cell_spell_state(target2);
+            }
+            _ => unreachable!("apply_cast_spell2 called with non-2-target spell {spell}"),
         }
     }
 
@@ -2760,6 +3104,7 @@ impl Minions {
                 }
                 // Auto-collapse identical 1-of-2 offer `(a, a)` if `EndPhase` was played directly.
                 let _ = sp.auto_collapse_identical_offer(side);
+                sp.clear_turn_local_grants();
             }
         }
         state.pstate = [0; NUM_CELLS];
@@ -2821,6 +3166,7 @@ impl Minions {
                     c.deck_counts[b.index()] = c.deck_counts[b.index()].saturating_add(1);
                     c.offered = None;
                 }
+                sp.clear_turn_local_grants();
             }
         }
         state.pstate = [0; NUM_CELLS];
@@ -2977,6 +3323,7 @@ impl Game for Minions {
                 let hand = &c.hands[side as usize];
                 let my_bb = state.side_bb(side);
                 let opp_bb = state.side_bb(1 - side);
+                let empty_bb = state.empty_bb();
                 for spell in SpellId::ALL {
                     if hand[spell.index()] == 0 {
                         continue;
@@ -2987,7 +3334,79 @@ impl Game for Minions {
                     if (c.active_mask & spell.bit()) == 0 {
                         continue;
                     }
-                    if spell.is_global() {
+                    // M9: dispatch `spell.is_cat3()` BEFORE `spell.is_friendly_target()`.
+                    if spell.is_cat3() {
+                        match spell {
+                            SpellId::Spawn | SpellId::LesserSpawn | SpellId::Farspawn => {
+                                for cell in cells(my_bb) {
+                                    if Self::can_cast_spell(state, spell, cell) {
+                                        out.push(MinionsMove::CastSpell {
+                                            spell,
+                                            target: cell,
+                                        });
+                                    }
+                                }
+                            }
+                            SpellId::Reposition | SpellId::Retreat => {
+                                for src in cells(my_bb) {
+                                    for dst in cells(dilate(bit(src)) & empty_bb) {
+                                        if Self::can_cast_spell2(state, spell, src, dst) {
+                                            out.push(MinionsMove::CastSpell2 {
+                                                spell,
+                                                target: src,
+                                                target2: dst,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            SpellId::Portal => {
+                                for a in cells(my_bb) {
+                                    for b in cells(my_bb) {
+                                        if a < b && Self::can_cast_spell2(state, spell, a, b) {
+                                            out.push(MinionsMove::CastSpell2 {
+                                                spell,
+                                                target: a,
+                                                target2: b,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            SpellId::RaiseZombie => {
+                                if !state.spawn_locked {
+                                    let empty_land = empty_bb & !state.water;
+                                    for anchor in cells(my_bb) {
+                                        if (state.pstate[anchor as usize] & EXHAUSTED) != 0 {
+                                            continue;
+                                        }
+                                        let max_r = if sp
+                                            .spawn_grants_slice()
+                                            .iter()
+                                            .any(|g| g.cell == anchor && g.reach >= 2)
+                                        {
+                                            2
+                                        } else {
+                                            1
+                                        };
+                                        for dst in cells(
+                                            (REACH_BALL[anchor as usize][max_r] & !bit(anchor))
+                                                & empty_land,
+                                        ) {
+                                            if Self::can_cast_spell2(state, spell, anchor, dst) {
+                                                out.push(MinionsMove::CastSpell2 {
+                                                    spell,
+                                                    target: anchor,
+                                                    target2: dst,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if spell.is_global() {
                         if Self::can_cast_spell(state, spell, NO_CELL) {
                             out.push(MinionsMove::CastSpell {
                                 spell,
@@ -3079,6 +3498,11 @@ impl Game for Minions {
             MinionsMove::CastSpell { spell, target } => {
                 Self::can_cast_spell(state, *spell, *target)
             }
+            MinionsMove::CastSpell2 {
+                spell,
+                target,
+                target2,
+            } => Self::can_cast_spell2(state, *spell, *target, *target2),
             MinionsMove::DiscardSpell { spell } => {
                 state.spells_enabled
                     && !spell.is_cantrip()
@@ -3121,10 +3545,27 @@ impl Game for Minions {
                     next.pstate[to] = units[i].1 | MOVED;
                 }
                 if let (Some(sp), Some(snap)) = (next.spells.as_deref_mut(), spell_snap) {
+                    let old_tsg = sp.turn_spawn_grant;
                     for i in 0..n {
-                        let to = cyc[(i + 1) % n] as usize;
+                        let from_c = cyc[i];
+                        let to_c = cyc[(i + 1) % n];
+                        let to = to_c as usize;
                         sp.unit_durs[to] = snap[i].0;
                         sp.dmg_hi[to] = snap[i].1;
+                        if (old_tsg & bit(from_c)) != 0 {
+                            sp.turn_spawn_grant |= bit(to_c);
+                        } else {
+                            sp.turn_spawn_grant &= !bit(to_c);
+                        }
+                    }
+                    let ng = (sp.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
+                    for g in &mut sp.spawn_grants[..ng] {
+                        for i in 0..n {
+                            if g.cell == cyc[i] {
+                                g.cell = cyc[(i + 1) % n];
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -3141,9 +3582,46 @@ impl Game for Minions {
                 next.reinforcements[side][unit.reinforcement_slot().unwrap()] += 1;
             }
             MinionsMove::Spawn { unit, at } => {
-                let side = next.side as usize;
+                let side_u8 = next.side;
+                let side = side_u8 as usize;
+                // Consume newest (`max order`) single-use spawn grant iff no ready adjacent
+                // friendly unit has native or `SpellId::Spawn`-granted `spawn` (`game.py:7291-7315`).
+                if next.spells_enabled {
+                    let adj = dilate(bit(at)) & next.side_bb(side_u8);
+                    let covered_by_spawner = cells(adj).any(|u| {
+                        (next.pstate[u as usize] & EXHAUSTED == 0)
+                            && next.effective_stats_at(u).spawn
+                    });
+                    if !covered_by_spawner {
+                        let best_idx = next.spells.as_deref().and_then(|sp| {
+                            let mut best: Option<(usize, u8)> = None;
+                            for (idx, g) in sp.spawn_grants_slice().iter().enumerate() {
+                                let gc = g.cell as usize;
+                                if gc < NUM_CELLS
+                                    && next.cells[gc] != 0
+                                    && cell_side(next.cells[gc]) == side_u8
+                                    && (next.pstate[gc] & EXHAUSTED == 0)
+                                {
+                                    let d = dist(g.cell, at);
+                                    if d >= 1
+                                        && d <= u32::from(g.reach)
+                                        && best.is_none_or(|(_, bo)| g.order > bo)
+                                    {
+                                        best = Some((idx, g.order));
+                                    }
+                                }
+                            }
+                            best.map(|(idx, _)| idx)
+                        });
+                        if let Some(idx) = best_idx {
+                            if let Some(sp) = next.spells.as_deref_mut() {
+                                sp.remove_spawn_grant_at(idx);
+                            }
+                        }
+                    }
+                }
                 next.reinforcements[side][unit.reinforcement_slot().unwrap()] -= 1;
-                next.cells[at as usize] = encode_cell(next.side, unit);
+                next.cells[at as usize] = encode_cell(side_u8, unit);
                 // Spawned units are exhausted for the rest of the turn.
                 next.pstate[at as usize] = EXHAUSTED;
                 next.clear_cell_spell_state(at);
@@ -3181,6 +3659,13 @@ impl Game for Minions {
             }
             MinionsMove::CastSpell { spell, target } => {
                 Self::apply_cast_spell(&mut next, spell, target);
+            }
+            MinionsMove::CastSpell2 {
+                spell,
+                target,
+                target2,
+            } => {
+                Self::apply_cast_spell2(&mut next, spell, target, target2);
             }
             MinionsMove::DiscardSpell { spell } => {
                 Self::apply_discard_spell(&mut next, spell);
@@ -3586,6 +4071,10 @@ impl Game for Minions {
                             inf_mana,
                             mana_drains,
                             has_any_dur,
+                            turn_spawn_grant: 0,
+                            spawn_grants: [SpawnGrant::default(); MAX_SPAWN_GRANTS],
+                            n_spawn_grants: 0,
+                            next_grant_order: 0,
                             cold: Arc::new(cold),
                         }));
                     }
@@ -3660,6 +4149,11 @@ impl Game for Minions {
             MinionsMove::AttackSplit { from, to, dmg } => vec![8, from, to, dmg],
             MinionsMove::PickNecro(slot) => vec![9, slot],
             MinionsMove::CastSpell { spell, target } => vec![10, spell as u8, target],
+            MinionsMove::CastSpell2 {
+                spell,
+                target,
+                target2,
+            } => vec![13, spell as u8, target, target2],
             MinionsMove::DiscardSpell { spell } => vec![11, spell as u8],
             MinionsMove::PickSpell { idx } => vec![12, idx],
         }
@@ -3687,6 +4181,11 @@ impl Game for Minions {
             },
             [11, sp] => MinionsMove::DiscardSpell { spell: spell(sp)? },
             [12, idx] if idx <= 1 => MinionsMove::PickSpell { idx },
+            [13, sp, target, target2] => MinionsMove::CastSpell2 {
+                spell: spell(sp)?,
+                target,
+                target2,
+            },
             _ => bail!("invalid minions move bytes (len={})", bytes.len()),
         })
     }
@@ -6958,14 +7457,17 @@ mod necro_variant_tests {
 
 #[cfg(test)]
 mod spell_wave1_tests {
+    use std::mem::size_of;
+
     use playground_core::Game;
 
     use crate::bitboard::bit;
     use crate::game::{
-        encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SETTLE, PHASE_SPAWN,
+        encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, PHASE_ATTACK,
+        PHASE_SETTLE, PHASE_SPAWN,
     };
-    use crate::map::{idx, rot, NO_CELL, NUM_CELLS};
-    use crate::spells::{SpellId, UnitDur, WAVE1_SPELLS, WAVE1_SPELL_MASK};
+    use crate::map::{dist, idx, rot, NO_CELL, NUM_CELLS};
+    use crate::spells::{SpellId, UnitDur, WAVE1_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK};
     use crate::units::{
         Attack, Unit, UnitDef, UnitTable, ALL_ADV_NECROS_WAVE1_MASK, CAT_GARGOYLE, CAT_SORCERER,
         CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON, CLASSIC_WARG, MAX_ROSTER_SLOTS,
@@ -7527,5 +8029,280 @@ mod spell_wave1_tests {
         assert_eq!(s_builder_empty.necros_used[1] & (1 << 6), 1 << 6);
         let wire_b2e = Minions::encode_state(&s_builder_empty);
         assert_eq!(Minions::decode_state(&wire_b2e).unwrap(), s_builder_empty);
+    }
+
+    #[test]
+    fn wave2_cat3_rules_grants_banners_and_wire() {
+        // Zero enum bloat for CastSpell2.
+        assert_eq!(size_of::<MinionsMove>(), 18);
+
+        let mut s = MinionsState::with_bid(0).with_spells_empty_hands(WAVE2_SPELL_MASK, false, 0x2026);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.spawn_locked = false;
+        s.water = bit(idx(4, 3));
+        s.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] = 4;
+
+        let my_necro = idx(0, 0);
+        let my_skel = idx(2, 2);
+        let my_ghost = idx(3, 3); // flying
+        let en_necro = idx(6, 6);
+        s.cells[my_necro as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[my_skel as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[my_ghost as usize] = encode_cell(0, Unit::GHOST);
+        s.cells[en_necro as usize] = encode_cell(1, Unit::NECROMANCER);
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            let h = &mut sp.cold_mut().hands[0];
+            h[SpellId::Reposition.index()] = 4;
+            h[SpellId::Portal.index()] = 2;
+            h[SpellId::Retreat.index()] = 2;
+            h[SpellId::Spawn.index()] = 2;
+            h[SpellId::LesserSpawn.index()] = 3;
+            h[SpellId::Farspawn.index()] = 3;
+            h[SpellId::RaiseZombie.index()] = 3;
+            h[SpellId::Shield.index()] = 2;
+        }
+
+        // CastSpell2 wire roundtrip & rotation involution.
+        let mv2 = MinionsMove::CastSpell2 {
+            spell: SpellId::Reposition,
+            target: my_skel,
+            target2: idx(3, 2),
+        };
+        let enc2 = Minions::encode_move(&mv2);
+        assert_eq!(enc2[0], 13);
+        assert_eq!(Minions::decode_move(&enc2).unwrap(), mv2);
+        assert_eq!(mv2.rotated().rotated(), mv2);
+
+        // Farspawn allows Necromancer; Spawn & LesserSpawn reject Necromancer.
+        assert!(Minions::is_legal(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Farspawn,
+                target: my_necro,
+            }
+        ));
+        assert!(!Minions::is_legal(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Spawn,
+                target: my_necro,
+            }
+        ));
+        assert!(!Minions::is_legal(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::LesserSpawn,
+                target: my_necro,
+            }
+        ));
+
+        // 3-banner cap on my_skel: 2 LesserSpawn + 1 Farspawn allowed, 4th rejected.
+        let k_before = s.key();
+        let o_before = s.obs_hash();
+        let mut s1 = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::LesserSpawn,
+                target: my_skel,
+            },
+        );
+        assert_ne!(s1.key(), k_before);
+        assert_ne!(s1.obs_hash(), o_before);
+        assert!(!s1.spells.as_deref().unwrap().has_any_dur);
+        s1 = Minions::apply(
+            &s1,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Farspawn,
+                target: my_skel,
+            },
+        );
+        s1 = Minions::apply(
+            &s1,
+            &MinionsMove::CastSpell {
+                spell: SpellId::LesserSpawn,
+                target: my_skel,
+            },
+        );
+        assert_eq!(s1.banner_count_at(my_skel as usize), 3);
+        assert!(!Minions::is_legal(
+            &s1,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Farspawn,
+                target: my_skel,
+            }
+        ));
+        // SpellId::Spawn is NOT a banner, so it is legal even at 3 banners!
+        assert!(Minions::is_legal(
+            &s1,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Spawn,
+                target: my_skel,
+            }
+        ));
+
+        // Dist-2 RaiseZombie consumes the oldest Farspawn grant on my_skel, freeing a banner slot!
+        let rz_dist2 = idx(2, 4);
+        assert_eq!(dist(my_skel, rz_dist2), 2);
+        assert!(Minions::is_legal(
+            &s1,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::RaiseZombie,
+                target: my_skel,
+                target2: rz_dist2,
+            }
+        ));
+        let s2 = Minions::apply(
+            &s1,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::RaiseZombie,
+                target: my_skel,
+                target2: rz_dist2,
+            },
+        );
+        assert_eq!(s2.piece_at(rz_dist2), Some((0, Unit::ZOMBIE)));
+        assert_ne!(s2.pstate[rz_dist2 as usize] & EXHAUSTED, 0);
+        assert_eq!(s2.pstate[my_skel as usize] & EXHAUSTED, 0);
+        assert_eq!(s2.banner_count_at(my_skel as usize), 2);
+
+        // Portal accepts both orders in is_legal, emits canonical target < target2 in legal_moves,
+        // checks mutual water passability, and exhausts both minions while relocating grants.
+        let mut sp_w = s.clone();
+        sp_w.cells[my_skel as usize] = encode_cell(0, Unit::WARG); // non-flying warg on land
+        sp_w.cells[idx(4, 3) as usize] = encode_cell(0, Unit::GHOST); // flying ghost on water
+        sp_w.cells[my_ghost as usize] = 0;
+        assert!(
+            !Minions::is_legal(
+                &sp_w,
+                &MinionsMove::CastSpell2 {
+                    spell: SpellId::Portal,
+                    target: my_skel,
+                    target2: idx(4, 3),
+                }
+            ),
+            "non-flying warg cannot enter water via Portal"
+        );
+        assert!(Minions::is_legal(
+            &s2,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::Portal,
+                target: my_ghost,
+                target2: my_skel,
+            }
+        ));
+        let lm = Minions::legal_moves(&s2);
+        assert!(lm.contains(&MinionsMove::CastSpell2 {
+            spell: SpellId::Portal,
+            target: my_skel.min(my_ghost),
+            target2: my_skel.max(my_ghost),
+        }));
+        assert!(!lm.contains(&MinionsMove::CastSpell2 {
+            spell: SpellId::Portal,
+            target: my_skel.max(my_ghost),
+            target2: my_skel.min(my_ghost),
+        }));
+        let s3 = Minions::apply(
+            &s2,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::Portal,
+                target: my_ghost,
+                target2: my_skel,
+            },
+        );
+        assert_eq!(s3.piece_at(my_ghost), Some((0, Unit::SKELETON)));
+        assert_eq!(s3.piece_at(my_skel), Some((0, Unit::GHOST)));
+        assert_ne!(s3.pstate[my_ghost as usize] & EXHAUSTED, 0);
+        assert_ne!(s3.pstate[my_skel as usize] & EXHAUSTED, 0);
+        assert_eq!(s3.banner_count_at(my_ghost as usize), 2);
+        assert_eq!(s3.banner_count_at(my_skel as usize), 0);
+
+        // Reposition preserves ATTACKED so Reposition -> Retreat is legal, and exhausts target.
+        let mut sr = s.clone();
+        sr.pstate[my_skel as usize] = ATTACKED;
+        let mid = idx(3, 2);
+        let dst = idx(4, 2);
+        sr = Minions::apply(
+            &sr,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::Reposition,
+                target: my_skel,
+                target2: mid,
+            },
+        );
+        assert_ne!(sr.pstate[mid as usize] & EXHAUSTED, 0);
+        assert_ne!(sr.pstate[mid as usize] & ATTACKED, 0);
+        assert!(Minions::is_legal(
+            &sr,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::Retreat,
+                target: mid,
+                target2: dst,
+            }
+        ));
+        let sr2 = Minions::apply(
+            &sr,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::Retreat,
+                target: mid,
+                target2: dst,
+            },
+        );
+        assert_eq!(sr2.piece_at(dst), Some((0, Unit::SKELETON)));
+        assert_eq!(sr2.spells.as_deref().unwrap().mana, 1, "Retreat cantrip +1");
+
+        // Spawn grant consumption: newest grant consumed; SpellId::Spawn prevents consuming grant.
+        let mut sg = s.clone();
+        sg = Minions::apply(&sg, &MinionsMove::EndPhase); // PHASE_SPAWN
+        sg = Minions::apply(
+            &sg,
+            &MinionsMove::CastSpell {
+                spell: SpellId::LesserSpawn,
+                target: my_skel,
+            },
+        );
+        sg = Minions::apply(
+            &sg,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Farspawn,
+                target: my_skel,
+            },
+        );
+        let adj_cell = idx(3, 2);
+        let sg_after_far = Minions::apply(
+            &sg,
+            &MinionsMove::Spawn {
+                unit: Unit::SKELETON,
+                at: adj_cell,
+            },
+        );
+        // Farspawn was newest (order 2), so LesserSpawn (order 1, reach 1) remains!
+        let rem = sg_after_far.spells.as_deref().unwrap().spawn_grants_slice();
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].reach, 1);
+
+        // With SpellId::Spawn on my_skel, spawning adjacent consumes NO grant!
+        let sg_sp = Minions::apply(
+            &sg,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Spawn,
+                target: my_skel,
+            },
+        );
+        let sg_sp_after = Minions::apply(
+            &sg_sp,
+            &MinionsMove::Spawn {
+                unit: Unit::SKELETON,
+                at: adj_cell,
+            },
+        );
+        assert_eq!(sg_sp_after.spells.as_deref().unwrap().n_spawn_grants, 2);
+
+        // end_turn clears turn_spawn_grant and spawn_grants.
+        let sg_eot = Minions::apply(&sg_sp_after, &MinionsMove::EndPhase);
+        let sp_eot = sg_eot.spells.as_deref().unwrap();
+        assert_eq!(sp_eot.turn_spawn_grant, 0);
+        assert_eq!(sp_eot.n_spawn_grants, 0);
+        assert_eq!(sp_eot.next_grant_order, 0);
     }
 }

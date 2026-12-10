@@ -9,6 +9,7 @@ mod soak;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+use std::collections::HashMap;
 use std::env::{self, var as env_var};
 use std::io::{stderr, stdin, stdout, BufRead, BufReader, Write};
 use std::net::SocketAddr;
@@ -19,8 +20,10 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, ensure, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use minions_engine::bfs::{Evaluator, MaterialEval, Params as BfsParams};
+use minions_engine::bitboard::bit;
 use minions_engine::game::{
-    encode_cell, Minions, MinionsMove, MinionsState, BID_MAX, BID_MIN, MAX_TURNS, PHASE_ATTACK,
+    encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, BID_MAX, BID_MIN, EXHAUSTED,
+    MAX_TURNS, MOVED, PHASE_ATTACK, PHASE_SPAWN,
 };
 use minions_engine::latgen::{
     build_var_pool, parse_mp_probs, parse_necro_mix, parse_roster_mix, NecroMixRegime,
@@ -28,7 +31,9 @@ use minions_engine::latgen::{
 };
 use minions_engine::lattice::RootedParams;
 use minions_engine::map::{idx, N as MAP_N, NO_CELL, NUM_CELLS};
-use minions_engine::spells::{SpellId, SpellState, NUM_SPELLS, WAVE1_SPELL_MASK};
+use minions_engine::spells::{
+    SpellId, SpellState, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK,
+};
 use minions_engine::stepsp::{
     apply_t1x, money_probe, parse_eval_necros, parse_eval_rosters, parse_t1x_pairs,
     play_match_with_rosters_necros_screened, set_match_adv_necro_sel, set_match_spells_det_k,
@@ -36,7 +41,8 @@ use minions_engine::stepsp::{
 };
 use minions_engine::tier1::T1Params;
 use minions_engine::units::{
-    Attack, NecroSpec, Unit, UnitDef, UnitTable, MAX_ROSTER_SLOTS, NECRO_BASIC,
+    Attack, NecroSpec, Unit, UnitDef, UnitTable, BUYABLE, MAX_ROSTER_SLOTS, NECRO_BASIC,
+    NUM_BUYABLE,
 };
 use playground_core::Game;
 use playground_model_client::RemoteModelClient;
@@ -4419,7 +4425,9 @@ fn parse_diff_hex(s: &str) -> Result<u8> {
     let q: usize = qs.trim().parse()?;
     let r: usize = rs.trim().parse()?;
     ensure!(q < MAP_N && r < MAP_N, "hex ({q},{r}) out of bounds for N={MAP_N}");
-    Ok(idx(q as u8, r as u8))
+    // Exact hex-metric isometry between minions-python `coords.py` (`dist = max(|dq|, |dr|, |dq-dr|)`)
+    // and Rust `map.rs` (`dist = max(|dx|, |dy|, |dx+dy|)`): `(x, y) = (q, N - 1 - r)`.
+    Ok(idx(q as u8, (MAP_N - 1 - r) as u8))
 }
 
 fn parse_diff_side(s: &str) -> Result<u8> {
@@ -4476,9 +4484,90 @@ fn hand_to_sorted_names(counts: &[u8; NUM_SPELLS]) -> Vec<&'static str> {
     out
 }
 
-fn build_diff_state(case: &JsonValue) -> Result<MinionsState> {
+fn parse_diff_unit_def(uval: &JsonValue) -> Result<UnitDef> {
+    let cost = uval["cost"].as_u64().unwrap_or(2) as u8;
+    let rebate = uval["rebate"].as_u64().unwrap_or(1) as u8;
+    let def = uval["defense"].as_u64().unwrap_or(1) as u8;
+    let spd = uval["speed"].as_u64().unwrap_or(1) as u8;
+    let rng = uval["range"].as_u64().unwrap_or(1) as u8;
+    let ward = uval["ward"].as_u64().unwrap_or(0) > 0;
+    let fly = uval["flying"].as_bool().unwrap_or(false);
+    let lumb = uval["lumbering"].as_bool().unwrap_or(false);
+    let pers = uval["persistent"].as_bool().unwrap_or(false);
+    let spwn = uval["spawn"].as_bool().unwrap_or(false);
+    let flurry = uval["flurry"].as_bool().unwrap_or(false);
+    let blink = uval["blink"].as_bool().unwrap_or(false);
+    let atk = parse_diff_attack(&uval["attack"])?;
+    Ok(match atk {
+        Attack::Damage(d) => UnitDef::new(cost, rebate, d, def, spd, rng, lumb, fly, pers, spwn)
+            .with_keywords(flurry, blink)
+            .with_ward(ward),
+        Attack::Unsummon(k) => {
+            UnitDef::new_unsummon_k(cost, rebate, k, def, spd, rng, lumb, fly, pers, spwn, blink)
+                .with_ward(ward)
+        }
+    })
+}
+
+struct DiffUnitMeta {
+    tpl_map: HashMap<String, Unit>,
+    unit_names: HashMap<Unit, String>,
+}
+
+impl DiffUnitMeta {
+    fn new() -> Self {
+        let mut tpl_map = HashMap::new();
+        let mut unit_names = HashMap::new();
+        tpl_map.insert("necromancer".to_string(), Unit::NECROMANCER);
+        tpl_map.insert("zombie".to_string(), Unit::ZOMBIE);
+        unit_names.insert(Unit::NECROMANCER, "necromancer".to_string());
+        unit_names.insert(Unit::ZOMBIE, "zombie".to_string());
+        Self {
+            tpl_map,
+            unit_names,
+        }
+    }
+
+    fn register(&mut self, tpl: &str, udef: UnitDef, slot_defs: &mut Vec<UnitDef>) -> Result<Unit> {
+        if let Some(&u) = self.tpl_map.get(tpl) {
+            return Ok(u);
+        }
+        let slot = if let Some(pos) = slot_defs.iter().position(|d| *d == udef) {
+            pos
+        } else {
+            ensure!(
+                slot_defs.len() < MAX_ROSTER_SLOTS,
+                "spell-diff case exceeded MAX_ROSTER_SLOTS={MAX_ROSTER_SLOTS}"
+            );
+            slot_defs.push(udef);
+            slot_defs.len() - 1
+        };
+        let u = Unit::from_index((2 + slot) as u8)
+            .ok_or_else(|| anyhow!("invalid unit slot {slot}"))?;
+        if !tpl.is_empty() {
+            self.tpl_map.insert(tpl.to_string(), u);
+            self.unit_names.entry(u).or_insert_with(|| tpl.to_string());
+        }
+        Ok(u)
+    }
+
+    fn lookup(&self, tpl: &str) -> Result<Unit> {
+        self.tpl_map
+            .get(tpl)
+            .copied()
+            .ok_or_else(|| anyhow!("unknown template_id '{tpl}' in spell-diff"))
+    }
+}
+
+fn build_diff_state(case: &JsonValue) -> Result<(MinionsState, DiffUnitMeta)> {
     let init = &case["init"];
     let seed = case["seed"].as_u64().unwrap_or(0);
+    let wave = case["wave"].as_u64().unwrap_or(1);
+    let active_mask = if wave >= 2 {
+        WAVE2_SPELL_MASK
+    } else {
+        WAVE1_SPELL_MASK
+    };
     let adv_necro = case["advanced_necromancers"].as_bool().unwrap_or(false);
     let side = parse_diff_side(
         init["turn"]
@@ -4494,11 +4583,24 @@ fn build_diff_state(case: &JsonValue) -> Result<MinionsState> {
         }
     }
 
+    let mut slot_defs: Vec<UnitDef> = Vec::new();
+    let mut umeta = DiffUnitMeta::new();
+    if let Some(tpls) = case["templates"].as_object() {
+        let mut keys: Vec<&String> = tpls.keys().collect();
+        keys.sort();
+        for tpl in keys {
+            if tpl == "necromancer" || tpl == "zombie" {
+                continue;
+            }
+            let udef = parse_diff_unit_def(&tpls[tpl])?;
+            let _ = umeta.register(tpl, udef, &mut slot_defs)?;
+        }
+    }
+
     let units_map = init["units"]
         .as_object()
         .ok_or_else(|| anyhow!("missing init.units object"))?;
-    let mut slot_defs: Vec<UnitDef> = Vec::new();
-    let mut placed: Vec<(u8, u8, Unit, u16)> = Vec::new();
+    let mut placed: Vec<(u8, u8, Unit, u16, bool, bool, bool)> = Vec::new();
     for (hex_str, uval) in units_map {
         let cell = parse_diff_hex(hex_str)?;
         let team = parse_diff_side(
@@ -4508,6 +4610,9 @@ fn build_diff_state(case: &JsonValue) -> Result<MinionsState> {
         )?;
         let tpl = uval["template_id"].as_str().unwrap_or("");
         let dmg = uval["damage"].as_u64().unwrap_or(0) as u16;
+        let exhausted = uval["exhausted"].as_bool().unwrap_or(false);
+        let attacked = uval["attacked"].as_bool().unwrap_or(false);
+        let moved = uval["moved"].as_bool().unwrap_or(false);
         let unit = if tpl == "necromancer" {
             if let Some(nt) = uval["necromancer_type"].as_str() {
                 if let Some(spec) = NecroSpec::from_name(nt) {
@@ -4520,45 +4625,17 @@ fn build_diff_state(case: &JsonValue) -> Result<MinionsState> {
             Unit::NECROMANCER
         } else if tpl == "zombie" {
             Unit::ZOMBIE
+        } else if let Some(&existing) = umeta.tpl_map.get(tpl) {
+            existing
         } else {
-            let def = uval["defense"].as_u64().unwrap_or(1) as u8;
-            let spd = uval["speed"].as_u64().unwrap_or(1) as u8;
-            let rng = uval["range"].as_u64().unwrap_or(1) as u8;
-            let ward = uval["ward"].as_u64().unwrap_or(0) > 0;
-            let fly = uval["flying"].as_bool().unwrap_or(false);
-            let lumb = uval["lumbering"].as_bool().unwrap_or(false);
-            let pers = uval["persistent"].as_bool().unwrap_or(false);
-            let atk = parse_diff_attack(&uval["attack"])?;
-            let udef = match atk {
-                Attack::Damage(d) => UnitDef::new(2, 1, d, def, spd, rng, lumb, fly, pers, false)
-                    .with_ward(ward),
-                Attack::Unsummon(k) => {
-                    UnitDef::new_unsummon_k(2, 1, k, def, spd, rng, lumb, fly, pers, false, false)
-                        .with_ward(ward)
-                }
-            };
-            let slot = if let Some(pos) = slot_defs.iter().position(|d| *d == udef) {
-                pos
-            } else {
-                ensure!(
-                    slot_defs.len() < MAX_ROSTER_SLOTS,
-                    "spell-diff case exceeded MAX_ROSTER_SLOTS={MAX_ROSTER_SLOTS}"
-                );
-                slot_defs.push(udef);
-                slot_defs.len() - 1
-            };
-            Unit::from_index((2 + slot) as u8)
-                .ok_or_else(|| anyhow!("invalid unit slot {slot}"))?
+            let udef = parse_diff_unit_def(uval)?;
+            umeta.register(tpl, udef, &mut slot_defs)?
         };
-        placed.push((cell, team, unit, dmg));
+        placed.push((cell, team, unit, dmg, exhausted, attacked, moved));
     }
 
     let roster = UnitTable::from_slice(&slot_defs);
-    let avail_mask = if slot_defs.is_empty() {
-        0u32
-    } else {
-        (1u32 << slot_defs.len()) - 1
-    };
+    let avail_mask = roster.all_buyable_mask();
     let mut state = MinionsState::with_map_and_bid(0, 0, 0)
         .with_roster(roster, [avail_mask, avail_mask])
         .with_necros(necros)
@@ -4568,10 +4645,66 @@ fn build_diff_state(case: &JsonValue) -> Result<MinionsState> {
     state.side = side;
     state.phase = PHASE_ATTACK;
     state.turn = init["turn_number"].as_u64().unwrap_or(1).saturating_sub(1) as u16;
-    state.spawn_locked = false;
-
-    let mut sp = SpellState::empty_hands(WAVE1_SPELL_MASK, false, seed);
     let active_col = if side == 0 { "yellow" } else { "blue" };
+    state.spawn_locked = if let Some(b) = init["spawn_locked"].as_bool() {
+        b
+    } else if let Some(obj) = init["spawn_locked"].as_object() {
+        obj.get(active_col)
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if let Some(water_arr) = init["water"].as_array() {
+        let mut wb = 0u128;
+        for hv in water_arr {
+            let hs = hv
+                .as_str()
+                .ok_or_else(|| anyhow!("expected water hex string"))?;
+            wb |= bit(parse_diff_hex(hs)?);
+        }
+        state.water = wb;
+    }
+    if let Some(gy_arr) = init["graveyards"].as_array() {
+        let mut gb = 0u128;
+        for hv in gy_arr {
+            let hs = hv
+                .as_str()
+                .ok_or_else(|| anyhow!("expected graveyard hex string"))?;
+            gb |= bit(parse_diff_hex(hs)?);
+        }
+        state.graveyards = gb;
+    }
+    if let Some(m_obj) = init["money"].as_object() {
+        state.money[0] = m_obj
+            .get("yellow")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0) as u16;
+        state.money[1] = m_obj
+            .get("blue")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0) as u16;
+    }
+    if let Some(r_obj) = init["reinforcements"].as_object() {
+        state.reinforcements = [[0; NUM_BUYABLE]; 2];
+        for (s_idx, col) in [(0usize, "yellow"), (1usize, "blue")] {
+            if let Some(arr) = r_obj.get(col).and_then(JsonValue::as_array) {
+                for tv in arr {
+                    let tpl = tv
+                        .as_str()
+                        .ok_or_else(|| anyhow!("expected reinforcement template string"))?;
+                    let u = umeta.lookup(tpl)?;
+                    let slot = u
+                        .reinforcement_slot()
+                        .ok_or_else(|| anyhow!("non-buyable reinforcement '{tpl}'"))?;
+                    state.reinforcements[s_idx][slot] =
+                        state.reinforcements[s_idx][slot].saturating_add(1);
+                }
+            }
+        }
+    }
+
+    let mut sp = SpellState::empty_hands(active_mask, false, seed);
     sp.mana = init["mana"][active_col].as_i64().unwrap_or(0) as i8;
     sp.inf_mana = init["infinite_mana"][active_col].as_bool().unwrap_or(false);
     sp.mana_drains = [
@@ -4586,17 +4719,148 @@ fn build_diff_state(case: &JsonValue) -> Result<MinionsState> {
     state.spells_enabled = true;
     state.spells = Some(Box::new(sp));
 
-    for (cell, team, unit, dmg) in placed {
+    for (cell, team, unit, dmg, exhausted, attacked, moved) in placed {
         state.cells[cell as usize] = encode_cell(team, unit);
-        state.pstate[cell as usize] = (dmg.min(31) as u8) << 3;
-        if let Some(sp) = state.spells.as_deref_mut() {
-            sp.dmg_hi[cell as usize] = dmg;
+        if team == side {
+            let mut ps = 0u8;
+            if moved {
+                ps |= MOVED;
+            }
+            if attacked {
+                ps |= ATTACKED;
+            }
+            if exhausted {
+                ps |= EXHAUSTED;
+            }
+            state.pstate[cell as usize] = ps;
+        } else {
+            state.pstate[cell as usize] = (dmg.min(31) as u8) << 3;
+            if let Some(sp) = state.spells.as_deref_mut() {
+                sp.dmg_hi[cell as usize] = dmg;
+            }
         }
     }
-    Ok(state)
+    Ok((state, umeta))
 }
 
-fn verify_diff_snapshot(case_id: u64, label: &str, state: &MinionsState, snap: &JsonValue) -> Result<()> {
+fn parse_diff_move(
+    case_id: u64,
+    t_idx: usize,
+    a_idx: usize,
+    aval: &JsonValue,
+    umeta: &DiffUnitMeta,
+) -> Result<MinionsMove> {
+    let kind = aval["kind"].as_str().unwrap_or("");
+    match kind {
+        "cast" => {
+            let sp_name = aval["spell"].as_str().unwrap_or("");
+            let sp = SpellId::from_name(sp_name).ok_or_else(|| {
+                anyhow!("case {case_id} turn {t_idx} act {a_idx}: unknown spell '{sp_name}'")
+            })?;
+            let target = match aval["target_hex"].as_str() {
+                Some(h) => parse_diff_hex(h)?,
+                None => NO_CELL,
+            };
+            Ok(MinionsMove::CastSpell { spell: sp, target })
+        }
+        "cast2" => {
+            let sp_name = aval["spell"].as_str().unwrap_or("");
+            let sp = SpellId::from_name(sp_name).ok_or_else(|| {
+                anyhow!("case {case_id} turn {t_idx} act {a_idx}: unknown spell '{sp_name}'")
+            })?;
+            let target = parse_diff_hex(
+                aval["target_hex"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing target_hex"))?,
+            )?;
+            let target2_str = aval["target2_hex"]
+                .as_str()
+                .or_else(|| aval["dest_hex"].as_str())
+                .ok_or_else(|| {
+                    anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing target2_hex/dest_hex")
+                })?;
+            let target2 = parse_diff_hex(target2_str)?;
+            Ok(MinionsMove::CastSpell2 {
+                spell: sp,
+                target,
+                target2,
+            })
+        }
+        "discard" => {
+            let sp_name = aval["spell"].as_str().unwrap_or("");
+            let sp = SpellId::from_name(sp_name).ok_or_else(|| {
+                anyhow!("case {case_id} turn {t_idx} act {a_idx}: unknown spell '{sp_name}'")
+            })?;
+            Ok(MinionsMove::DiscardSpell { spell: sp })
+        }
+        "move" => {
+            let from = parse_diff_hex(
+                aval["from_hex"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing from_hex"))?,
+            )?;
+            let to = parse_diff_hex(
+                aval["to_hex"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing to_hex"))?,
+            )?;
+            Ok(MinionsMove::Move { from, to })
+        }
+        "attack" => {
+            let from = parse_diff_hex(
+                aval["from_hex"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing from_hex"))?,
+            )?;
+            let to = parse_diff_hex(
+                aval["to_hex"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing to_hex"))?,
+            )?;
+            Ok(MinionsMove::Attack { from, to })
+        }
+        "buy" => {
+            let tpl = aval["template_id"]
+                .as_str()
+                .ok_or_else(|| anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing template_id"))?;
+            Ok(MinionsMove::Buy(umeta.lookup(tpl)?))
+        }
+        "spawn" => {
+            let tpl = aval["template_id"]
+                .as_str()
+                .ok_or_else(|| anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing template_id"))?;
+            let at = parse_diff_hex(
+                aval["at_hex"]
+                    .as_str()
+                    .or_else(|| aval["dest_hex"].as_str())
+                    .ok_or_else(|| anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing at_hex"))?,
+            )?;
+            Ok(MinionsMove::Spawn {
+                unit: umeta.lookup(tpl)?,
+                at,
+            })
+        }
+        "exile" => {
+            let at = parse_diff_hex(
+                aval["target_hex"]
+                    .as_str()
+                    .or_else(|| aval["at_hex"].as_str())
+                    .ok_or_else(|| anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing target_hex"))?,
+            )?;
+            Ok(MinionsMove::Exile { at })
+        }
+        "end_phase" => Ok(MinionsMove::EndPhase),
+        other => bail!("case {case_id} turn {t_idx} act {a_idx}: unknown kind '{other}'"),
+    }
+}
+
+fn verify_diff_snapshot(
+    case_id: u64,
+    label: &str,
+    state: &MinionsState,
+    snap: &JsonValue,
+    umeta: &DiffUnitMeta,
+) -> Result<()> {
     let exp_side = parse_diff_side(
         snap["turn"]
             .as_str()
@@ -4624,6 +4888,44 @@ fn verify_diff_snapshot(case_id: u64, label: &str, state: &MinionsState, snap: &
         "case {case_id} {label}: active inf_mana mismatch rust={} py={exp_inf}",
         sp.inf_mana
     );
+    if let Some(m_obj) = snap["money"].as_object() {
+        for (s_idx, col) in [(0usize, "yellow"), (1usize, "blue")] {
+            if let Some(exp_m) = m_obj.get(col).and_then(JsonValue::as_u64) {
+                ensure!(
+                    u64::from(state.money[s_idx]) == exp_m,
+                    "case {case_id} {label}: money[{col}] mismatch rust={} py={exp_m}",
+                    state.money[s_idx]
+                );
+            }
+        }
+    }
+    if let Some(r_obj) = snap["reinforcements"].as_object() {
+        for (s_idx, col) in [(0usize, "yellow"), (1usize, "blue")] {
+            if let Some(arr) = r_obj.get(col).and_then(JsonValue::as_array) {
+                let mut exp_counts = [0u8; NUM_BUYABLE];
+                for tv in arr {
+                    let tpl = tv
+                        .as_str()
+                        .ok_or_else(|| anyhow!("case {case_id} {label}: bad reinforcement"))?;
+                    let u = umeta.lookup(tpl)?;
+                    let slot = u
+                        .reinforcement_slot()
+                        .ok_or_else(|| anyhow!("non-buyable reinforcement '{tpl}'"))?;
+                    exp_counts[slot] = exp_counts[slot].saturating_add(1);
+                }
+                for u in BUYABLE {
+                    let slot = u.reinforcement_slot().unwrap();
+                    ensure!(
+                        state.reinforcements[s_idx][slot] == exp_counts[slot],
+                        "case {case_id} {label}: reinforcements[{col}][{:?}] mismatch rust={} py={}",
+                        u,
+                        state.reinforcements[s_idx][slot],
+                        exp_counts[slot]
+                    );
+                }
+            }
+        }
+    }
     for (s_idx, col) in [(0usize, "yellow"), (1usize, "blue")] {
         let exp_dr = snap["mana_drains"][col].as_u64().unwrap_or(0) as u8;
         ensure!(
@@ -4645,7 +4947,7 @@ fn verify_diff_snapshot(case_id: u64, label: &str, state: &MinionsState, snap: &
     let mut seen_cells = 0usize;
     for (hex_str, uval) in units {
         let cell = parse_diff_hex(hex_str)?;
-        let (side, _) = state
+        let (side, unit) = state
             .piece_at(cell)
             .ok_or_else(|| anyhow!("case {case_id} {label}: missing Rust unit at {hex_str}"))?;
         let exp_team = parse_diff_side(uval["team"].as_str().unwrap_or(""))?;
@@ -4653,6 +4955,14 @@ fn verify_diff_snapshot(case_id: u64, label: &str, state: &MinionsState, snap: &
             side == exp_team,
             "case {case_id} {label}: team mismatch at {hex_str} rust={side} py={exp_team}"
         );
+        if let Some(tpl) = uval["template_id"].as_str() {
+            if let Ok(exp_u) = umeta.lookup(tpl) {
+                ensure!(
+                    unit == exp_u,
+                    "case {case_id} {label}: unit mismatch at {hex_str} rust={unit:?} py={exp_u:?} ({tpl})"
+                );
+            }
+        }
         let eff = state.effective_stats_at(cell);
         let exp_def = uval["defense"].as_u64().unwrap_or(0) as u16;
         let exp_atk = parse_diff_attack(&uval["attack"])?;
@@ -4663,7 +4973,11 @@ fn verify_diff_snapshot(case_id: u64, label: &str, state: &MinionsState, snap: &
         let exp_lumb = uval["lumbering"].as_bool().unwrap_or(false);
         let exp_pers = uval["persistent"].as_bool().unwrap_or(false);
         let exp_dmg = uval["damage"].as_u64().unwrap_or(0) as u16;
-        let got_dmg = state.damage_on(cell);
+        let got_dmg = if side == state.side {
+            0
+        } else {
+            state.damage_on(cell)
+        };
         ensure!(
             eff.defense == exp_def
                 && eff.attack == exp_atk
@@ -4685,6 +4999,37 @@ fn verify_diff_snapshot(case_id: u64, label: &str, state: &MinionsState, snap: &
             eff.persistent,
             got_dmg,
         );
+        if let Some(exp_spwn) = uval["spawn"].as_bool() {
+            ensure!(
+                eff.spawn == exp_spwn,
+                "case {case_id} {label}: spawn stat mismatch at {hex_str} rust={} py={exp_spwn}",
+                eff.spawn
+            );
+        }
+        if side == state.side {
+            let ps = state.pstate[cell as usize];
+            if let Some(exp_exh) = uval["exhausted"].as_bool() {
+                ensure!(
+                    (ps & EXHAUSTED != 0) == exp_exh,
+                    "case {case_id} {label}: exhausted mismatch at {hex_str} rust={} py={exp_exh}",
+                    ps & EXHAUSTED != 0
+                );
+            }
+            if let Some(exp_atk_f) = uval["attacked"].as_bool() {
+                ensure!(
+                    (ps & ATTACKED != 0) == exp_atk_f,
+                    "case {case_id} {label}: attacked mismatch at {hex_str} rust={} py={exp_atk_f}",
+                    ps & ATTACKED != 0
+                );
+            }
+            if let Some(exp_mov) = uval["moved"].as_bool() {
+                ensure!(
+                    (ps & MOVED != 0) == exp_mov,
+                    "case {case_id} {label}: moved mismatch at {hex_str} rust={} py={exp_mov}",
+                    ps & MOVED != 0
+                );
+            }
+        }
         seen_cells += 1;
     }
     let rust_units = state.cells.iter().filter(|&&c| c != 0).count();
@@ -4707,8 +5052,8 @@ fn run_spell_diff() -> Result<()> {
         let case: JsonValue = json_from_str(trimmed)
             .map_err(|e| anyhow!("invalid JSON on line {}: {e}", line_idx + 1))?;
         let case_id = case["case_id"].as_u64().unwrap_or(line_idx as u64);
-        let mut state = build_diff_state(&case)?;
-        verify_diff_snapshot(case_id, "init", &state, &case["init"])?;
+        let (mut state, umeta) = build_diff_state(&case)?;
+        verify_diff_snapshot(case_id, "init", &state, &case["init"], &umeta)?;
 
         let turns = case["turns"]
             .as_array()
@@ -4729,29 +5074,31 @@ fn run_spell_diff() -> Result<()> {
                 .ok_or_else(|| anyhow!("case {case_id} turn {t_idx}: missing actions"))?;
             for (a_idx, aval) in acts.iter().enumerate() {
                 let kind = aval["kind"].as_str().unwrap_or("");
-                let sp_name = aval["spell"].as_str().unwrap_or("");
-                let sp = SpellId::from_name(sp_name).ok_or_else(|| {
-                    anyhow!("case {case_id} turn {t_idx} act {a_idx}: unknown spell '{sp_name}'")
-                })?;
-                let mv = match kind {
-                    "cast" => {
-                        let target = match aval["target_hex"].as_str() {
-                            Some(h) => parse_diff_hex(h)?,
-                            None => NO_CELL,
-                        };
-                        MinionsMove::CastSpell { spell: sp, target }
-                    }
-                    "discard" => MinionsMove::DiscardSpell { spell: sp },
-                    other => bail!("case {case_id} turn {t_idx} act {a_idx}: unknown kind '{other}'"),
-                };
+                if kind == "reject" {
+                    let inner = &aval["action"];
+                    let mv = parse_diff_move(case_id, t_idx, a_idx, inner, &umeta)?;
+                    ensure!(
+                        !Minions::is_legal(&state, &mv),
+                        "case {case_id} turn {t_idx} act {a_idx}: Rust ACCEPTED Python-rejected move {mv} (phase={}, mana={})",
+                        state.phase,
+                        state.spells.as_deref().map_or(0, |s| s.mana),
+                    );
+                    continue;
+                }
+                if kind == "spawn" && state.phase == PHASE_ATTACK && !state.spawn_locked {
+                    state = Minions::apply(&state, &MinionsMove::EndPhase);
+                    debug_assert_eq!(state.phase, PHASE_SPAWN);
+                }
+                let mv = parse_diff_move(case_id, t_idx, a_idx, aval, &umeta)?;
                 ensure!(
                     Minions::is_legal(&state, &mv),
-                    "case {case_id} turn {t_idx} act {a_idx}: Rust rejected legal Python move {mv} (mana={}, inf_mana={})",
+                    "case {case_id} turn {t_idx} act {a_idx}: Rust rejected legal Python move {mv} (phase={}, mana={}, inf_mana={})",
+                    state.phase,
                     state.spells.as_deref().map_or(0, |s| s.mana),
                     state.spells.as_deref().is_some_and(|s| s.inf_mana),
                 );
                 state = Minions::apply(&state, &mv);
-                if kind == "cast" {
+                if kind == "cast" || kind == "cast2" {
                     if let Some(exp_m) = aval["mana_after"].as_i64() {
                         let got_m = state.spells.as_deref().map_or(0, |s| s.mana);
                         ensure!(
@@ -4760,9 +5107,18 @@ fn run_spell_diff() -> Result<()> {
                         );
                     }
                 }
+                if let Some(snap) = aval.get("snapshot").filter(|v| v.is_object()) {
+                    verify_diff_snapshot(
+                        case_id,
+                        &format!("turn_{t_idx}_act_{a_idx}"),
+                        &state,
+                        snap,
+                        &umeta,
+                    )?;
+                }
             }
 
-            // Mirror test_spells_wave1_diff.py:412 pre-end_turn shield padding when (-mana) > hand_size.
+            // Mirror pre-end_turn shield padding when (-mana) > hand_size.
             if let Some(sp) = state.spells.as_deref_mut() {
                 if sp.mana < 0 {
                     let debt = (-i16::from(sp.mana)) as usize;
@@ -4819,10 +5175,16 @@ fn run_spell_diff() -> Result<()> {
                 .transpose()?;
 
             Minions::end_turn_with_replay(&mut state, Some(&replay_discards), replay_draw)?;
-            verify_diff_snapshot(case_id, &format!("post_turn_{t_idx}"), &state, post_snap)?;
+            verify_diff_snapshot(
+                case_id,
+                &format!("post_turn_{t_idx}"),
+                &state,
+                post_snap,
+                &umeta,
+            )?;
         }
 
-        verify_diff_snapshot(case_id, "final", &state, &case["final"])?;
+        verify_diff_snapshot(case_id, "final", &state, &case["final"], &umeta)?;
         total += 1;
     }
     ensure!(total > 0, "spell-diff received 0 test cases on stdin");

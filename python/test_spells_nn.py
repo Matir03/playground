@@ -589,6 +589,97 @@ class TestSpellsNN(unittest.TestCase):
             for fn in ("tier1.onnx", "tier2.onnx", "tier2_energy.onnx"):
                 REX.assert_onnx_no_uint8_shape_ops(os.path.join(out_dir, fn))
 
+    def test_m1_wave2_constants_and_7_stage_pcb_gradients(self):
+        """M1 regression: Verify Wave-2 constants (19 spells, 54 cards), 7-stage stage_weights padding,
+        and that stage == 6 (PostCombatBoard) groups all kids into group_cell = 0 with non-zero gradients
+        across all 7 stages (0..=6)."""
+        self.assertEqual(L.CAT3_SPELL_IDS, (20, 21, 22, 23, 24, 25, 26))
+        self.assertEqual(len(L.WAVE2_SPELL_IDS), 19)
+        self.assertEqual(L.WAVE2_SPELL_MASK, L.WAVE1_SPELL_MASK | L.CAT3_SPELL_MASK)
+        self.assertEqual(bin(L.WAVE2_SPELL_MASK).count("1"), 19)
+        w2_copies = sum(int(round(float(L.SPELL_META_TABLE[i, 3]) * 10)) for i in L.WAVE2_SPELL_IDS)
+        self.assertEqual(w2_copies, 54)
+        self.assertEqual(len(L.parse_stage_weights("1,1,1,1,1,1,1.5")), 7)
+
+        t0, net1, trunk, t2 = _make_random_s50_models(c1=24, b1=1, c2=16, b2=1, seed=2026, init_spell_receivers=True)
+        t0.train()
+        trunk.train()
+        t2.train()
+
+        bank = L.RosterBank(d_unit=L.D_UNIT_SPELLS)
+        rosters = np.array([L.make_classic_mlrs_entry(necro_p0="mana", necro_p1="basic")], dtype=L.MLRS_V2_DTYPE)
+        pair_ids = bank.add_mlrs_array(rosters)
+        bank.to_device("cpu")
+
+        # Build 7 records covering every stage 0..=6:
+        #   0=Fates, 1=Moves, 2=Spawns, 3=PickNecro, 4=EndDurations, 5=CardSettlement, 6=PostCombatBoard
+        recs = np.zeros(7, dtype=L.MLA2_DTYPE_S50)
+        recs["roster_idx"] = 0
+        recs["side"] = 0
+        recs["sink"] = 1
+        recs["n"] = 20.0
+        recs["q"] = 0.55
+        recs["rboard"][:, 44] = 1
+        recs["rboard"][:, SL.CELLS - 1] = 27
+        recs["rspell"][:, 0, 20] = 1
+        recs["rspell"][:, 0, 27] = 1
+        recs["rspell"][:, 0, 30] = 1
+        recs["rspell"][5, 3, 27] = 1
+        recs["rspell"][5, 3, 30] = 1
+        recs["nspell"] = recs["rspell"]
+        recs["stage"] = [0, 1, 2, 3, 4, 5, 6]
+
+        stage_kids = [
+            [(5, 0, 12.0, 0.6), (5, 1, 8.0, 0.4)],  # 0: Fates (per-cell)
+            [(44, 3, 14.0, 0.65), (44, 4, 6.0, 0.35)],  # 1: Moves (per-cell)
+            [(12, 41, 10.0, 0.6), (12, 42, 10.0, 0.5)],  # 2: Spawns (per-cell)
+            [(0, 67, 11.0, 0.6), (0, 73, 9.0, 0.4)],  # 3: PickNecro
+            [(0, L.LV_END_DUR_DONE_SLOT, 6.0, 0.45), (14, L.LV_END_DUR_CAT4A_BASE, 14.0, 0.65)],  # 4: EndDurations
+            [(27, L.LV_SETTLE_PICK_OFFER_SLOT, 13.0, 0.6), (30, L.LV_SETTLE_PICK_OFFER_SLOT, 7.0, 0.4)],  # 5: CardSettlement
+            # 6: PostCombatBoard — distinct kcell across PCB_DONE (0, 75), Necro move (44, 4), Minion spawns (14, 42) & (25, 41)
+            [(0, L.LV_END_DUR_DONE_SLOT, 5.0, 0.45), (44, 4, 6.0, 0.55), (14, 42, 5.0, 0.60), (25, 41, 4.0, 0.50)],
+        ]
+        recs["kids"] = [len(ks) for ks in stage_kids]
+        flat_kids = [k for ks in stage_kids for k in ks]
+        kids = np.zeros(len(flat_kids), dtype=L.KID_DTYPE)
+        for i, (c, sl, kn, kq) in enumerate(flat_kids):
+            kids[i]["cell"] = c
+            kids[i]["slot"] = sl
+            kids[i]["n"] = kn
+            kids[i]["q"] = kq
+
+        rids = bank.map_records(pair_ids, recs["roster_idx"], recs["side"])
+        ds = L.ArbT2Set(recs, kids, rids, bank, "cpu", lv_slots=L.LV_SLOTS_SPELLS_K98)
+
+        # Stage 6 alone: must group all 4 kids across 3 distinct cells into ONE joint group (group_cell = 0)!
+        idx_pcb = torch.tensor([6], dtype=torch.long)
+        for p in t2.parameters():
+            p.grad = None
+        lp_pcb, _, _, h_pcb = L.losses_arb(t0, trunk, t2, ds, idx_pcb, grad_trunk=False, per_record_norm=True)
+        probs_pcb = np.array([5.0, 6.0, 5.0, 4.0]) / 20.0
+        exp_h_pcb = float(-(probs_pcb * np.log(probs_pcb)).sum())
+        self.assertAlmostEqual(float(h_pcb.item()), exp_h_pcb, places=5)
+        self.assertGreater(float((lp_pcb - h_pcb).item()), 1e-6)
+        lp_pcb.backward()
+        self.assertGreater(float(t2.kid.weight.grad[L.LV_END_DUR_DONE_SLOT].abs().max()), 1e-6)
+        self.assertGreater(float(t2.move_gather.q.weight.grad.abs().max()), 1e-6)
+        self.assertGreater(float(t2.spawn_gather.q_proj.weight.grad.abs().max()), 1e-6)
+
+        # Full 7-stage batch with both 6-tuple (auto-padded to 7) and 7-tuple stage_weights:
+        idx_all = torch.arange(7, dtype=torch.long)
+        for sw in ((1.0, 1.0, 1.0, 1.0, 1.0, 1.2), (1.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.5)):
+            for p in list(t0.parameters()) + list(net1.parameters()) + list(t2.parameters()):
+                p.grad = None
+            lp_all, lv_all, ln_all, h_all = L.losses_arb(
+                t0, trunk, t2, ds, idx_all, grad_trunk=True, per_record_norm=True, stage_weights=sw
+            )
+            self.assertGreater(float(h_all.item()), 0.5)
+            (lp_all + lv_all + ln_all).backward()
+            self.assertGreater(float(t2.kid.weight.grad[L.LV_END_DUR_DONE_SLOT].abs().max()), 1e-6)
+            self.assertGreater(float(t2.move_gather.q.weight.grad.abs().max()), 1e-6)
+            self.assertGreater(float(t2.spawn_gather.q_proj.weight.grad.abs().max()), 1e-6)
+            self.assertGreater(float(t2.spell_gather.q_pick.weight.grad.abs().max()), 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()
