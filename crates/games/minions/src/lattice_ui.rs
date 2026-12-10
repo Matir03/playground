@@ -79,7 +79,7 @@ use crate::lattice::{is_turn_sink_parts, Key, Kind, LNode, Lattice, LatticeEval,
 use crate::lattice_ort::OrtLatticeEval;
 #[cfg(test)]
 use crate::map::{idx, NUM_CELLS};
-use crate::map::{cell_name, cell_x, cell_y, rot, N};
+use crate::map::{cell_name, cell_x, cell_y, rot, N, NO_CELL};
 use crate::steps::{turn_actions, Stage, StepState};
 use crate::stepsp::LatticePlay;
 #[cfg(test)]
@@ -719,6 +719,15 @@ fn format_actions_label(real: &MinionsState, actions: &[MinionsMove]) -> String 
                 let name = ADV_NECRO_NAMES.get(slot as usize).copied().unwrap_or("?");
                 format!("pick {name}")
             }
+            MinionsMove::CastSpell { spell, target } => {
+                if target == NO_CELL {
+                    format!("cast {spell}")
+                } else {
+                    format!("cast {spell}@{}", cell_name(target))
+                }
+            }
+            MinionsMove::DiscardSpell { spell } => format!("discard {spell}"),
+            MinionsMove::PickSpell { idx } => format!("pick_spell {idx}"),
         };
         if !t.is_empty() {
             out.push(t);
@@ -1204,6 +1213,22 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
                 "mv_hex": mv_hex,
             })
         }
+        MinionsMove::CastSpell { spell, target } => json!({
+            "type": "cast_spell",
+            "spell": spell.name(),
+            "target": if target == NO_CELL { None } else { Some(cell_name(target)) },
+            "mv_hex": mv_hex,
+        }),
+        MinionsMove::DiscardSpell { spell } => json!({
+            "type": "discard_spell",
+            "spell": spell.name(),
+            "mv_hex": mv_hex,
+        }),
+        MinionsMove::PickSpell { idx } => json!({
+            "type": "pick_spell",
+            "idx": idx,
+            "mv_hex": mv_hex,
+        }),
     }
 }
 

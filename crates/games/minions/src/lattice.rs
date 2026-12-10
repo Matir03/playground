@@ -17848,6 +17848,7 @@ pub(crate) mod tests {
             targets: [0; NUM_CELLS],
             spawns: [0; NUM_CELLS],
             necro_pick: NO_NECRO_PICK,
+            ..TurnSpec::empty()
         };
         for a in 0..3 {
             for c in 0..NUM_CELLS {

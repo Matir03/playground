@@ -108,6 +108,7 @@ struct Friend {
 
 struct Enemy {
     cell: u8,
+    #[allow(dead_code)]
     unit: Unit,
     /// Fate variables (stay, kill, unsummon); 0: impossible.
     fate: [i32; 3],
@@ -354,8 +355,7 @@ impl TurnSat {
         }
         // Fates.
         for i in 0..ne {
-            let unit = t.enemies[i].unit;
-            let st = base.stats_for(1, unit);
+            let st = base.effective_stats_at(t.enemies[i].cell);
             let stay = t.var();
             // The enemy necromancer is never killed in a lattice: a turn that
             // can kill it is terminal and has none.
@@ -369,8 +369,8 @@ impl TurnSat {
         // Friends: final cells, paths, attacks.
         let enemies_bb = base.side_bb(1);
         for fi in 0..nf {
-            let (o, unit) = (t.friends[fi].cell, t.friends[fi].unit);
-            let st = base.stats_for(0, unit);
+            let o = t.friends[fi].cell;
+            let st = base.effective_stats_at(o);
             let stay = t.var();
             let exiled = if allow_exile && !st.necromancer {
                 t.var()
@@ -480,57 +480,59 @@ impl TurnSat {
             };
             let mut first_avars = Vec::new();
             let mut att_terms: Vec<(i32, usize)> = Vec::new();
-            for ei in 0..ne {
-                let ec = t.enemies[ei].cell;
-                let near: Vec<i32> = t.friends[fi]
-                    .dest
-                    .iter()
-                    .filter(|&&(d, _)| d != ec && dist(d, ec) <= u32::from(st.range))
-                    .map(|&(_, v)| v)
-                    .collect();
-                if near.is_empty() {
-                    continue;
-                }
-                let est = base.stats_for(1, t.enemies[ei].unit);
-                let count = if is_flurry_dmg {
-                    budget.min(est.defense as usize)
-                } else if multi_stars > 0 && est.persistent {
-                    multi_stars.min(est.defense as usize)
-                } else {
-                    1
-                };
-                let mut vars = Vec::with_capacity(count);
-                for _ in 0..count {
-                    vars.push(t.var());
-                }
-                for r in 1..count {
-                    t.clause(&[-vars[r], vars[r - 1]]);
-                }
-                let a0 = vars[0];
-                first_avars.push(a0);
-                if is_multi {
-                    for &v in &vars {
-                        att_terms.push((v, 1));
+            if !matches!(st.attack, Attack::Damage(0)) {
+                for ei in 0..ne {
+                    let ec = t.enemies[ei].cell;
+                    let near: Vec<i32> = t.friends[fi]
+                        .dest
+                        .iter()
+                        .filter(|&&(d, _)| d != ec && dist(d, ec) <= u32::from(st.range))
+                        .map(|&(_, v)| v)
+                        .collect();
+                    if near.is_empty() {
+                        continue;
                     }
+                    let est = base.effective_stats_at(ec);
+                    let count = if is_flurry_dmg {
+                        budget.min(est.defense as usize)
+                    } else if multi_stars > 0 && est.persistent {
+                        multi_stars.min(est.defense as usize)
+                    } else {
+                        1
+                    };
+                    let mut vars = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        vars.push(t.var());
+                    }
+                    for r in 1..count {
+                        t.clause(&[-vars[r], vars[r - 1]]);
+                    }
+                    let a0 = vars[0];
+                    first_avars.push(a0);
+                    if is_multi {
+                        for &v in &vars {
+                            att_terms.push((v, 1));
+                        }
+                    }
+                    t.friends[fi].att.push((ei, vars));
+                    let mut c = vec![-a0];
+                    c.extend(near);
+                    t.clause(&c);
+                    let (ev_m, ev_a, ev_r) = (
+                        t.friends[fi].ev_move,
+                        t.friends[fi].ev_att,
+                        t.enemies[ei].ev_rem,
+                    );
+                    if st.lumbering {
+                        t.clause(&[-a0, stay]);
+                    } else {
+                        let bb = t.b(ev_m, ev_a);
+                        t.clause(&[-a0, stay, bb]);
+                    }
+                    let st_e = t.enemies[ei].fate[0];
+                    let bb = t.b(ev_a, ev_r);
+                    t.clause(&[-a0, st_e, bb]);
                 }
-                t.friends[fi].att.push((ei, vars));
-                let mut c = vec![-a0];
-                c.extend(near);
-                t.clause(&c);
-                let (ev_m, ev_a, ev_r) = (
-                    t.friends[fi].ev_move,
-                    t.friends[fi].ev_att,
-                    t.enemies[ei].ev_rem,
-                );
-                if st.lumbering {
-                    t.clause(&[-a0, stay]);
-                } else {
-                    let bb = t.b(ev_m, ev_a);
-                    t.clause(&[-a0, stay, bb]);
-                }
-                let st_e = t.enemies[ei].fate[0];
-                let bb = t.b(ev_a, ev_r);
-                t.clause(&[-a0, st_e, bb]);
             }
             if !is_multi {
                 t.amo(&first_avars);
@@ -635,7 +637,7 @@ impl TurnSat {
         }
         // Damage and fates.
         for ei in 0..ne {
-            let est = base.stats_for(1, t.enemies[ei].unit);
+            let est = base.effective_stats_at(t.enemies[ei].cell);
             let def = est.defense as usize;
             let persistent = est.persistent;
             let [stay, kill, uns] = t.enemies[ei].fate;
@@ -643,12 +645,13 @@ impl TurnSat {
             let mut dmg_first: Vec<i32> = Vec::new();
             let mut bounce: Vec<(i32, usize)> = Vec::new();
             for fi in 0..nf {
-                let fst = base.stats_for(0, t.friends[fi].unit);
+                let fst = base.effective_stats_at(t.friends[fi].cell);
                 for (e, vars) in &t.friends[fi].att {
                     if *e != ei {
                         continue;
                     }
                     match fst.attack {
+                        Attack::Damage(0) => {}
                         Attack::Damage(_) if fst.flurry => {
                             dmg_first.push(vars[0]);
                             for &v in vars {
@@ -674,7 +677,17 @@ impl TurnSat {
             for &a0 in &dmg_first {
                 t.clause(&[-stay, -a0]);
             }
-            let ge = t.counter(&dmg, def);
+            // `W6`: High-HP `Shield` guard — short-circuit to a single false literal whenever
+            // total attacker damage `< def`, preventing `|dmg| * def` clause blowup.
+            // Gated on `base.spells_enabled` (`N1`) so spell-less `TurnSat` stays bit-identical.
+            let max_dmg: usize = dmg.iter().map(|&(_, w)| w).sum();
+            let ge = if base.spells_enabled && max_dmg < def {
+                let f = t.var();
+                t.clause(&[-f]);
+                f
+            } else {
+                t.counter(&dmg, def)
+            };
             for &(b, _) in &bounce {
                 t.clause(&[-stay, -b]);
                 if kill != 0 {
@@ -1023,7 +1036,7 @@ impl TurnSat {
                     evs.push((f.ev_move, m));
                 }
             }
-            let fst = self.base.stats_for(0, f.unit);
+            let fst = self.base.effective_stats_at(f.cell);
             let is_flurry_dmg = fst.flurry && matches!(fst.attack, Attack::Damage(_));
             for &(e, ref vars) in &f.att {
                 let count = vars.iter().filter(|&&v| self.val(v)).count();
@@ -1261,7 +1274,7 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
                 if !has(exiled, c) {
                     return Err(format!("friend from {c} not exiled"));
                 }
-                if base.stats_for(0, u).blink && (base.pstate[c as usize] & EXHAUSTED == 0) {
+                if base.effective_stats_at(c).blink && (base.pstate[c as usize] & EXHAUSTED == 0) {
                     if let Some(slot) = u.reinforcement_slot() {
                         blinked[slot] += 1;
                     }
@@ -1312,6 +1325,7 @@ mod tests {
     use super::*;
     use crate::game::encode_cell;
     use crate::map::idx;
+    use crate::spells::{SpellId, WAVE1_SPELL_MASK};
     use crate::units::{
         NecroSpec, UnitDef, UnitTable, CAT_SORCERER, CAT_WIGHT, CLASSIC_SKELETON, CLASSIC_WARG,
         NECRO_ARCANE, NECRO_BASIC, NECRO_DEADLY, NECRO_FLURRY, NECRO_MOUNTED, NECRO_RANGED,
@@ -2228,6 +2242,61 @@ mod tests {
                 Fix::Move { cell: n0, k: k_dest },
                 Fix::Fate { cell: z_adj, t: TARGET_UNSUMMON },
             ]),
+            SatResult::Refuted(_)
+        ));
+    }
+
+    #[test]
+    fn turn_sat_high_hp_shield_guard_and_same_type_durations() {
+        // 1. Stacked Shield high-HP guard (`def = 5 * 2^8 = 1280 > 500`):
+        //    TurnSat must refute killing instantaneously via the O(1) sum_dmg < def guard!
+        let mut s = MinionsState::with_bid(0).with_spells_empty_hands(WAVE1_SPELL_MASK, false, 7);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.side = 0;
+        let (n0, n1) = (idx(0, 0), idx(6, 6));
+        let (att, def_hi, def_plain) = (idx(3, 3), idx(3, 4), idx(4, 3));
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[att as usize] = encode_cell(0, Unit::SKELETON); // atk 5
+        // Two identical-type enemy Skeletons (base def 2): one stacked with 8 Shields (def 512), one plain (def 2)!
+        s.cells[def_hi as usize] = encode_cell(1, Unit::SKELETON);
+        s.cells[def_plain as usize] = encode_cell(1, Unit::SKELETON);
+        let skel_base = s.stats_for(1, Unit::SKELETON);
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            for _ in 0..8 {
+                sp.unit_durs[def_hi as usize].apply_spell(&skel_base, SpellId::Shield);
+            }
+            sp.has_any_dur = true;
+        }
+        assert_eq!(s.effective_stats_at(def_hi).defense, 512);
+        assert_eq!(s.effective_stats_at(def_plain).defense, 2);
+
+        let mut ts = TurnSat::new(&s);
+        // Plain Skeleton (def 2) IS killable by our Skeleton (atk 5).
+        assert!(matches!(
+            ts.complete(&[Fix::Fate { cell: def_plain, t: TARGET_KILL }]),
+            SatResult::Witness(..)
+        ));
+        // Stacked-Shield Skeleton (def 512) is REFUTED immediately by high-HP guard!
+        assert!(matches!(
+            ts.complete(&[Fix::Fate { cell: def_hi, t: TARGET_KILL }]),
+            SatResult::Refuted(_)
+        ));
+
+        // 2. FreezeRay reduces attacker to Attack::Damage(0): cannot kill even def-1 enemy.
+        let mut s_fr = s.clone();
+        s_fr.cells[def_hi as usize] = 0;
+        let att_base = s_fr.stats_for(0, Unit::SKELETON);
+        {
+            let sp = s_fr.spells.as_deref_mut().unwrap();
+            sp.unit_durs[att as usize].apply_spell(&att_base, SpellId::FreezeRay);
+            sp.has_any_dur = true;
+        }
+        let mut ts_fr = TurnSat::new(&s_fr);
+        assert!(matches!(
+            ts_fr.complete(&[Fix::Fate { cell: def_plain, t: TARGET_KILL }]),
             SatResult::Refuted(_)
         ));
     }

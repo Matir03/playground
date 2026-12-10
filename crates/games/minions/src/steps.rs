@@ -6362,7 +6362,7 @@ pub fn describe_query(q: &Query) -> String {
             u,
             if sd == 0 { "spent" } else { "dmg" },
             if sd == 0 {
-                base.attack_spent(c)
+                u16::from(base.attack_spent(c))
             } else {
                 base.damage_on(c)
             },
@@ -7210,7 +7210,7 @@ fn exact_realize_inner(
                             .stats_for(tsd, tu)
                             .defense
                             .saturating_sub(st.s.damage_on(to));
-                        let default_dmg = rem_cap.min(rem_hp);
+                        let default_dmg = (u16::from(rem_cap).min(rem_hp)) as u8;
                         if default_dmg >= 2 {
                             let in_range = open_targets & attack_ring(from, aust.range);
                             let mut n_open_kill = 0u32;
@@ -7778,7 +7778,7 @@ fn dp_realize_outcome_bounded(
         }
     }
     let mut tg = [0u8; 32];
-    let mut t_def = [0u8; 32];
+    let mut t_def = [0u16; 32];
     let mut unsummon_mask: u32 = 0;
     let mut nt = 0;
     let mut targets_bb: Bb = 0;
@@ -7973,7 +7973,7 @@ fn dp_realize_outcome_bounded(
         multi_mask: u64,
         is_flurry_mask: u64,
         tg: [u8; 32],
-        t_def: [u8; 32],
+        t_def: [u16; 32],
         unsummon_mask: u32,
         need_t: [u32; 32],
         hit_mask: [u64; 32],
@@ -8213,11 +8213,11 @@ fn dp_realize_outcome_bounded(
             let (tsd, tu) = s.piece_at(to).expect("target");
             let tgt_rem = s.stats_for(tsd, tu).defense.saturating_sub(s.damage_on(to));
             let rem = s.remaining_attack_capacity(from, unit);
-            let deal = spend.min(rem).min(tgt_rem);
+            let deal = (u16::from(spend.min(rem)).min(tgt_rem)) as u8;
             if deal == 0 {
                 return;
             }
-            let mv = if deal == rem.min(tgt_rem) {
+            let mv = if u16::from(deal) == u16::from(rem).min(tgt_rem) {
                 MinionsMove::Attack { from, to }
             } else {
                 MinionsMove::AttackSplit {
@@ -8446,7 +8446,7 @@ fn dp_realize_outcome_bounded(
             let will_spend = if is_unsummon {
                 1
             } else {
-                spend.min(rem_cap).min(rem_need_t)
+                (u16::from(spend.min(rem_cap)).min(rem_need_t)) as u8
             };
             let has_other_alive = (0..dp.nt).any(|tj| {
                 tj != ti

@@ -68,7 +68,7 @@
 use std::cmp::Ordering;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::ptr::eq as ptr_eq;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, bail, Result};
 use playground_core::{Game, Outcome, Player, SearchOutcome, Solver, SolverBudget};
@@ -76,17 +76,21 @@ use playground_core::{Game, Outcome, Player, SearchOutcome, Solver, SolverBudget
 use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::map::{
     cell_name, dist, rot, rot_bb, start_zombies, DEFAULT_GRAVEYARD_BB, N as MAP_N, NECRO_START,
-    NUM_CELLS,
+    NO_CELL, NUM_CELLS,
 };
 #[cfg(test)]
-use crate::map::{GRAVEYARD_XY, NEIGHBORS, NO_CELL};
+use crate::map::{GRAVEYARD_XY, NEIGHBORS};
 use crate::net_seat::choose as net_seat_choose;
 use crate::solver::greedy_move;
+use crate::spells::{
+    determinize_for_mover, ObservableSpellView, SpellColdState, SpellId, SpellState, UnitDur,
+    NUM_SPELLS, WAVE1_SPELL_MASK,
+};
 use crate::units::{
-    Attack, NecroSpec, RosterRef, Unit, UnitDef, UnitStats, UnitTable, ADV_NECROS,
-    ADV_NECRO_NAMES, ALL_ADV_NECROS_MASK, BUYABLE, CLASSIC_AVAIL, CLASSIC_UNIT_TABLE,
-    LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, MAX_ROSTER_SLOTS, NECRO_BASIC, NUM_BUYABLE, NUM_UNITS,
-    N_ADV_NECROS,
+    Attack, NecroSpec, RosterRef, Unit, UnitDef, UnitStats, UnitTable, ADV_NECROS_FULL,
+    ADV_NECRO_FULL_NAMES, ALL_ADV_NECROS_MASK, ALL_ADV_NECROS_WAVE1_MASK, BUYABLE, CLASSIC_AVAIL,
+    CLASSIC_UNIT_TABLE, LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, MAX_ROSTER_SLOTS, NECRO_BASIC,
+    NUM_BUYABLE, NUM_UNITS, N_ADV_NECROS, N_ADV_NECROS_FULL,
 };
 
 pub use crate::map::GRAVEYARDS_TO_WIN;
@@ -388,6 +392,9 @@ pub fn match_equity_state(state: &MinionsState, board_p: f32) -> f32 {
 
 pub const PHASE_ATTACK: u8 = 0;
 pub const PHASE_SPAWN: u8 = 1;
+/// Post-`PickSpell` settlement closing phase (only reachable when `spells_enabled == true`):
+/// prevents casting the newly picked offer card on the same turn; only `EndPhase` (or `Resign`) is legal.
+pub const PHASE_SETTLE: u8 = 2;
 
 // ── Cell / piece-state packing ────────────────────────────────────────────────
 //
@@ -537,6 +544,10 @@ pub struct MinionsState {
     /// Per-side flag indicating that side must execute [`MinionsMove::PickNecro`] at the start of
     /// its first turn on a freshly reset board.
     pub necro_pick_pending: [bool; 2],
+    /// Opt-in flag enabling Spell Era rules (`false` by default — zero overhead when off).
+    pub spells_enabled: bool,
+    /// Boxed hot/cold spell state (`None` when `!spells_enabled`).
+    pub spells: Option<Box<SpellState>>,
 }
 
 impl MinionsState {
@@ -565,6 +576,102 @@ impl MinionsState {
     pub fn piece_stats(&self, at: u8) -> Option<(u8, Unit, UnitStats)> {
         let (side, unit) = self.piece_at(at)?;
         Some((side, unit, self.stats_for(side, unit)))
+    }
+
+    /// Look up effective on-board [`UnitStats`] for the piece occupying `cell`,
+    /// applying active EOT durations when `spells_enabled == true` (zero-overhead
+    /// fast-path when `!spells_enabled || !sp.has_any_dur`).
+    #[inline]
+    pub fn effective_stats_at(&self, cell: u8) -> UnitStats {
+        let (side, unit) = self
+            .piece_at(cell)
+            .expect("effective_stats_at called on empty cell");
+        let base = self.stats_for(side, unit);
+        if !self.spells_enabled {
+            return base;
+        }
+        if let Some(sp) = self.spells.as_deref() {
+            if sp.has_any_dur {
+                let dur = sp.unit_durs[cell as usize];
+                if !dur.is_empty() {
+                    return dur.apply_to(base);
+                }
+            }
+        }
+        base
+    }
+
+    /// Look up `(side, unit, effective_stats)` for the piece occupying `cell`, if any.
+    #[inline]
+    pub fn effective_piece_stats(&self, cell: u8) -> Option<(u8, Unit, UnitStats)> {
+        let (side, unit) = self.piece_at(cell)?;
+        Some((side, unit, self.effective_stats_at(cell)))
+    }
+
+    /// True if `side` currently has infinite mana (from `NECRO_MANA` or active `mana_well`).
+    #[inline]
+    pub fn side_has_inf_mana(&self, side: u8) -> bool {
+        let necro_inf = self.necros[side as usize].def.is_inf_mana();
+        if side == self.side {
+            necro_inf || self.spells.as_deref().is_some_and(|sp| sp.inf_mana)
+        } else {
+            necro_inf
+        }
+    }
+
+    /// Return a copy of `self` with Spell Era enabled and initialized with Turn-0 start tempo.
+    pub fn with_spells(mut self, active_mask: u64, offer_mode: bool, seed: u64) -> Self {
+        self.spells_enabled = true;
+        self.spells = Some(Box::new(SpellState::new(active_mask, offer_mode, seed)));
+        let used = self.necros_used;
+        self.with_necros_used(used)
+    }
+
+    /// Return a copy of `self` with Spell Era enabled and empty starting hands (for deterministic
+    /// tests and `spell-diff` replay injection).
+    pub fn with_spells_empty_hands(
+        mut self,
+        active_mask: u64,
+        offer_mode: bool,
+        seed: u64,
+    ) -> Self {
+        self.spells_enabled = true;
+        self.spells = Some(Box::new(SpellState::empty_hands(
+            active_mask,
+            offer_mode,
+            seed,
+        )));
+        let used = self.necros_used;
+        self.with_necros_used(used)
+    }
+
+    /// Convenience builder enabling Wave 1 (`WAVE1_SPELL_MASK`, 1-of-2 offer mode).
+    pub fn with_spells_wave1(self, seed: u64) -> Self {
+        self.with_spells(WAVE1_SPELL_MASK, true, seed)
+    }
+
+    /// Mover-observable-ONLY spell view (`None` when `!spells_enabled`).
+    /// Structurally excludes `hands[opp]`, `passed[opp]`, `deck_counts`, and `deck_seed`.
+    #[inline]
+    pub fn observable_spell_view(&self) -> Option<ObservableSpellView> {
+        if !self.spells_enabled {
+            return None;
+        }
+        self.spells
+            .as_deref()
+            .map(|sp| ObservableSpellView::from_spell_state(sp, self.side))
+    }
+
+    /// Return a determinized clone for `self.side` using PIMC uniform-from-unseen sampling (`W4`).
+    /// When `!spells_enabled`, returns `self.clone()`.
+    pub fn determinize_for_mover(&self, seed: u64) -> Self {
+        let mut out = self.clone();
+        if out.spells_enabled {
+            if let Some(sp) = out.spells.as_deref() {
+                out.spells = Some(Box::new(determinize_for_mover(sp, out.side, seed)));
+            }
+        }
+        out
     }
 
     /// Look up [`UnitStats`] for a buyable (non-necromancer) unit.
@@ -600,12 +707,44 @@ impl MinionsState {
         self.necros == [NECRO_BASIC; 2]
     }
 
+    /// Selectable advanced Necromancer bitmask (`0x3F` spell-less, `0x7F` Wave-1 spells).
+    #[inline]
+    pub const fn adv_necro_mask(&self) -> u8 {
+        if self.spells_enabled {
+            ALL_ADV_NECROS_WAVE1_MASK
+        } else {
+            ALL_ADV_NECROS_MASK
+        }
+    }
+
+    /// Number of selectable advanced Necromancers (`6` spell-less, `7` Wave-1 spells).
+    #[inline]
+    pub const fn adv_necro_count(&self) -> usize {
+        if self.spells_enabled {
+            7
+        } else {
+            N_ADV_NECROS
+        }
+    }
+
+    #[inline]
+    const fn necro_adv_slot(&self, spec: NecroSpec) -> Option<u8> {
+        if self.spells_enabled {
+            match spec.adv_slot_full() {
+                Some(k) if (self.adv_necro_mask() & (1u8 << k)) != 0 => Some(k),
+                _ => None,
+            }
+        } else {
+            spec.adv_slot()
+        }
+    }
+
     /// Per-side bitmask of the currently active advanced Necromancer (`0` for `NECRO_BASIC`/custom).
     #[inline]
     pub fn active_necro_bits(&self) -> [u8; 2] {
         [
-            self.necros[0].adv_slot().map_or(0, |k| 1u8 << k),
-            self.necros[1].adv_slot().map_or(0, |k| 1u8 << k),
+            self.necro_adv_slot(self.necros[0]).map_or(0, |k| 1u8 << k),
+            self.necro_adv_slot(self.necros[1]).map_or(0, |k| 1u8 << k),
         ]
     }
 
@@ -626,18 +765,19 @@ impl MinionsState {
             || self.necros_used != self.active_necro_bits()
     }
 
-    /// 6-bit mask of advanced Necromancer slots selectable by `side` (auto-wraps `0x3F -> 0x3F`).
+    /// Mask of advanced Necromancer slots selectable by `side` (auto-wraps full mask).
     #[inline]
     pub fn avail_adv_necros_mask(&self, side: u8) -> u8 {
-        let used = self.necros_used[side as usize] & ALL_ADV_NECROS_MASK;
-        if used == ALL_ADV_NECROS_MASK {
-            ALL_ADV_NECROS_MASK
+        let mask = self.adv_necro_mask();
+        let used = self.necros_used[side as usize] & mask;
+        if used == mask {
+            mask
         } else {
-            (!used) & ALL_ADV_NECROS_MASK
+            (!used) & mask
         }
     }
 
-    /// Lowest-index selectable advanced Necromancer slot (`0..6`) for `side`.
+    /// Lowest-index selectable advanced Necromancer slot for `side`.
     #[inline]
     pub fn first_avail_adv_necro(&self, side: u8) -> u8 {
         self.avail_adv_necros_mask(side).trailing_zeros() as u8
@@ -650,10 +790,12 @@ impl MinionsState {
     }
 
     /// O(1) check whether this state uses the canonical classic-4 table, symmetric classic availability,
-    /// canonical Basic Necromancers on both sides, and default (disabled) necro-selection state.
+    /// canonical Basic Necromancers on both sides, default necro-selection state, and spells disabled.
     #[inline]
     pub fn is_canonical_classic(&self) -> bool {
-        ptr_eq(self.roster, &CLASSIC_UNIT_TABLE)
+        !self.spells_enabled
+            && self.spells.is_none()
+            && ptr_eq(self.roster, &CLASSIC_UNIT_TABLE)
             && self.avail == [CLASSIC_AVAIL, CLASSIC_AVAIL]
             && self.has_basic_necros()
             && self.has_default_necro_sel()
@@ -697,7 +839,7 @@ impl MinionsState {
         self.necros = necros;
         for side in 0..2usize {
             if !self.necro_pick_pending[side] {
-                if let Some(k) = necros[side].adv_slot() {
+                if let Some(k) = self.necro_adv_slot(necros[side]) {
                     self.necros_used[side] |= 1u8 << k;
                 }
             }
@@ -718,16 +860,17 @@ impl MinionsState {
         self
     }
 
-    /// Return a copy of `self` with explicit per-side `necros_used` 6-bit masks, enforcing
-    /// canonical wrap-around (`0x3F -> 0` when pending) and Invariant 2 (active advanced necro marked).
+    /// Return a copy of `self` with explicit per-side `necros_used` masks, enforcing
+    /// canonical wrap-around when pending and Invariant 2 (active advanced necro marked).
     pub fn with_necros_used(mut self, mut used: [u8; 2]) -> Self {
+        let mask = self.adv_necro_mask();
         for side in 0..2usize {
-            used[side] &= ALL_ADV_NECROS_MASK;
+            used[side] &= mask;
             if self.necro_pick_pending[side] {
-                if used[side] == ALL_ADV_NECROS_MASK {
+                if used[side] == mask {
                     used[side] = 0;
                 }
-            } else if let Some(k) = self.necros[side].adv_slot() {
+            } else if let Some(k) = self.necro_adv_slot(self.necros[side]) {
                 used[side] |= 1u8 << k;
             }
         }
@@ -736,17 +879,18 @@ impl MinionsState {
     }
 
     /// Return a copy of `self` with explicit `necro_pick_pending` flags, enforcing Invariant 3
-    /// (`NECRO_BASIC` placeholder and canonical `0x3F -> 0` wrap-around while pending).
+    /// (`NECRO_BASIC` placeholder and canonical wrap-around while pending).
     pub fn with_necro_pick_pending(mut self, pending: [bool; 2]) -> Self {
+        let mask = self.adv_necro_mask();
         self.necro_pick_pending = pending;
         for side in 0..2usize {
-            self.necros_used[side] &= ALL_ADV_NECROS_MASK;
+            self.necros_used[side] &= mask;
             if pending[side] {
                 self.necros[side] = NECRO_BASIC;
-                if self.necros_used[side] == ALL_ADV_NECROS_MASK {
+                if self.necros_used[side] == mask {
                     self.necros_used[side] = 0;
                 }
-            } else if let Some(k) = self.necros[side].adv_slot() {
+            } else if let Some(k) = self.necro_adv_slot(self.necros[side]) {
                 self.necros_used[side] |= 1u8 << k;
             }
         }
@@ -798,16 +942,24 @@ impl MinionsState {
             }
         }
         self.pstate = [0; NUM_CELLS];
+        if let Some(sp) = self.spells.as_deref_mut() {
+            // Clear on-board durations & damage; preserve hands, deck, spent, passed, drains,
+            // and (when `same_turn == true`) active-turn mana/inf_mana/offered (`game.py:3186-3206`).
+            sp.unit_durs = [UnitDur::EMPTY; NUM_CELLS];
+            sp.dmg_hi = [0; NUM_CELLS];
+            sp.has_any_dur = false;
+        }
         self.reinforcements = [START_REINFORCEMENTS; 2];
         if self.adv_necro_sel {
+            let mask = self.adv_necro_mask();
             for side in 0..2usize {
                 if !self.necro_pick_pending[side] {
-                    if let Some(k) = self.necros[side].adv_slot() {
+                    if let Some(k) = self.necro_adv_slot(self.necros[side]) {
                         self.necros_used[side] |= 1u8 << k;
                     }
                 }
-                self.necros_used[side] &= ALL_ADV_NECROS_MASK;
-                if self.necros_used[side] == ALL_ADV_NECROS_MASK {
+                self.necros_used[side] &= mask;
+                if self.necros_used[side] == mask {
                     self.necros_used[side] = 0;
                 }
                 self.necros[side] = NECRO_BASIC;
@@ -998,6 +1150,10 @@ impl MinionsState {
             FLAG_ADV_NECRO_SEL
         } else {
             0
+        }) | (if self.spells_enabled {
+            FLAG_SPELLS_ENABLED
+        } else {
+            0
         })
     }
 
@@ -1006,8 +1162,9 @@ impl MinionsState {
     pub fn encode_v7_into(&self, out: &mut [u8; STATE_BYTES_V7]) {
         let v6: &mut [u8; STATE_BYTES_V6] = (&mut out[..STATE_BYTES_V6]).try_into().unwrap();
         self.encode_v6_into(v6);
-        out[STATE_BYTES_V6] = self.necros_used[0] & ALL_ADV_NECROS_MASK;
-        out[STATE_BYTES_V6 + 1] = self.necros_used[1] & ALL_ADV_NECROS_MASK;
+        let mask = self.adv_necro_mask();
+        out[STATE_BYTES_V6] = self.necros_used[0] & mask;
+        out[STATE_BYTES_V6 + 1] = self.necros_used[1] & mask;
         out[STATE_BYTES_V6 + 2] = self.v7_pending_flags();
     }
 
@@ -1018,14 +1175,79 @@ impl MinionsState {
         buf.to_vec()
     }
 
-    fn hash_v5(&self, zero_pstate: bool, zero_ply: bool) -> u128 {
-        let fmix = |mut k: u64| {
-            k ^= k >> 33;
-            k = k.wrapping_mul(0xff51afd7ed558ccd);
-            k ^= k >> 33;
-            k = k.wrapping_mul(0xc4ceb9fe1a85ec53);
-            k ^ (k >> 33)
-        };
+    /// Variable-length V8 wire encoding (`spells_enabled == true`):
+    /// v7 header (with `FLAG_SPELLS_ENABLED` set in `v7_pending_flags`) + spell trailer
+    /// (exact `#1538` §1.4 layout; never emitted when `!spells_enabled`).
+    pub fn encode_state_v8(&self) -> Vec<u8> {
+        debug_assert!(self.spells_enabled);
+        let sp = self
+            .spells
+            .as_deref()
+            .expect("spells_enabled requires spells: Some(...)");
+        let c = &sp.cold;
+        let n_durs = sp.unit_durs.iter().filter(|d| !d.is_empty()).count();
+        let n_dmg = sp.dmg_hi.iter().filter(|&&d| d != 0).count();
+        let trailer_len = 1
+            + 1
+            + 8
+            + 8
+            + 1
+            + 1
+            + 2
+            + 2
+            + 2
+            + 6 * NUM_SPELLS
+            + 1
+            + n_durs * 9
+            + 1
+            + n_dmg * 3;
+        let mut out = Vec::with_capacity(STATE_BYTES_V7 + trailer_len);
+        let mut v7 = [0u8; STATE_BYTES_V7];
+        self.encode_v7_into(&mut v7);
+        out.extend_from_slice(&v7);
+        out.push(SPELL_WIRE_VERSION);
+        out.push(u8::from(c.offer_mode));
+        out.extend_from_slice(&c.active_mask.to_le_bytes());
+        out.extend_from_slice(&c.deck_seed.to_le_bytes());
+        out.push(sp.mana as u8);
+        out.push(u8::from(sp.inf_mana));
+        out.extend_from_slice(&sp.mana_drains);
+        out.extend_from_slice(&c.pub_passed_cnt);
+        match c.offered {
+            Some((a, b)) => {
+                out.push(a as u8);
+                out.push(b as u8);
+            }
+            None => {
+                out.push(0xFF);
+                out.push(0xFF);
+            }
+        }
+        out.extend_from_slice(&c.deck_counts);
+        out.extend_from_slice(&c.hands[0]);
+        out.extend_from_slice(&c.hands[1]);
+        out.extend_from_slice(&c.pub_spent);
+        out.extend_from_slice(&c.passed[0]);
+        out.extend_from_slice(&c.passed[1]);
+        out.push(n_durs as u8);
+        for (i, d) in sp.unit_durs.iter().enumerate() {
+            if !d.is_empty() {
+                out.push(i as u8);
+                out.extend_from_slice(&d.to_bytes());
+            }
+        }
+        out.push(n_dmg as u8);
+        for (i, &d) in sp.dmg_hi.iter().enumerate() {
+            if d != 0 {
+                out.push(i as u8);
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+        }
+        debug_assert_eq!(out.len(), STATE_BYTES_V7 + trailer_len);
+        out
+    }
+
+    fn hash_v5_lanes(&self, zero_pstate: bool, zero_ply: bool) -> (u64, u64) {
         let mut buf = [0u8; STATE_V5_WORDS * 8];
         let mut raw = [0u8; STATE_BYTES_V5];
         self.encode_v5_into(&mut raw);
@@ -1071,10 +1293,11 @@ impl MinionsState {
                 .wrapping_mul(0x4cf5ad432745937f)
                 .rotate_left(27);
         }
-        if self.needs_v7_encoding() {
+        if self.needs_v7_encoding() || self.spells_enabled {
+            let mask = self.adv_necro_mask();
             let w = u64::from(u32::from_le_bytes([
-                self.necros_used[0] & ALL_ADV_NECROS_MASK,
-                self.necros_used[1] & ALL_ADV_NECROS_MASK,
+                self.necros_used[0] & mask,
+                self.necros_used[1] & mask,
                 self.v7_pending_flags(),
                 0,
             ])) ^ ((STATE_BYTES_V7 as u64) << 32);
@@ -1083,9 +1306,122 @@ impl MinionsState {
                 .wrapping_mul(0x4cf5ad432745937f)
                 .rotate_left(27);
         }
+        (a, b)
+    }
+
+    fn hash_v5(&self, zero_pstate: bool, zero_ply: bool) -> u128 {
+        let fmix = |mut k: u64| {
+            k ^= k >> 33;
+            k = k.wrapping_mul(0xff51afd7ed558ccd);
+            k ^= k >> 33;
+            k = k.wrapping_mul(0xc4ceb9fe1a85ec53);
+            k ^ (k >> 33)
+        };
+        let (mut a, mut b) = self.hash_v5_lanes(zero_pstate, zero_ply);
+        if self.spells_enabled {
+            if let Some(sp) = self.spells.as_deref() {
+                let mix = |a: &mut u64, b: &mut u64, w: u64| {
+                    *a = (*a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
+                    *b = (*b ^ w.rotate_left(29))
+                        .wrapping_mul(0x4cf5ad432745937f)
+                        .rotate_left(27);
+                };
+                let c = &sp.cold;
+                mix(&mut a, &mut b, c.active_mask);
+                mix(&mut a, &mut b, c.deck_seed);
+                let (oa, ob) = match c.offered {
+                    Some((x, y)) => (x as u8, y as u8),
+                    None => (0xFF, 0xFF),
+                };
+                let hdr = u64::from_le_bytes([
+                    u8::from(c.offer_mode),
+                    sp.mana as u8,
+                    u8::from(sp.inf_mana),
+                    sp.mana_drains[0],
+                    sp.mana_drains[1],
+                    c.pub_passed_cnt[0],
+                    c.pub_passed_cnt[1],
+                    oa,
+                ]);
+                mix(&mut a, &mut b, hdr);
+                mix(&mut a, &mut b, u64::from(ob));
+                for arr in [
+                    &c.deck_counts,
+                    &c.hands[0],
+                    &c.hands[1],
+                    &c.pub_spent,
+                    &c.passed[0],
+                    &c.passed[1],
+                ] {
+                    let mut pad = [0u8; 48];
+                    pad[..NUM_SPELLS].copy_from_slice(arr);
+                    for chunk in pad.chunks_exact(8) {
+                        mix(&mut a, &mut b, u64::from_le_bytes(chunk.try_into().unwrap()));
+                    }
+                }
+                for (i, d) in sp.unit_durs.iter().enumerate() {
+                    if !d.is_empty() {
+                        mix(
+                            &mut a,
+                            &mut b,
+                            u64::from_le_bytes(d.to_bytes())
+                                ^ ((i as u64).wrapping_mul(0x9e3779b9)),
+                        );
+                    }
+                }
+                // `W4`: skip `dmg_hi` when `zero_pstate == true` (e.g., `spawn_phase_key`).
+                if !zero_pstate {
+                    for (i, &d) in sp.dmg_hi.iter().enumerate() {
+                        if d != 0 {
+                            mix(
+                                &mut a,
+                                &mut b,
+                                (u64::from(d) << 16) | (i as u64) | (1u64 << 48),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let (a, b) = (
             fmix(a ^ b.rotate_left(17)),
             fmix(b ^ STATE_BYTES_V5 as u64),
+        );
+        ((a as u128) << 64) | b as u128
+    }
+
+    /// Mover-observable-ONLY 128-bit position hash (`W4`):
+    /// ignores `ply` and NEVER reads `hands[opp]`, `passed[opp]`, `deck_counts`, or `deck_seed`.
+    /// Bit-identical to [`Self::pos_key`] when `!spells_enabled`.
+    pub fn obs_hash(&self) -> u128 {
+        if !self.spells_enabled {
+            return self.pos_key();
+        }
+        let fmix = |mut k: u64| {
+            k ^= k >> 33;
+            k = k.wrapping_mul(0xff51afd7ed558ccd);
+            k ^= k >> 33;
+            k = k.wrapping_mul(0xc4ceb9fe1a85ec53);
+            k ^ (k >> 33)
+        };
+        let (mut a, mut b) = self.hash_v5_lanes(false, true);
+        if let Some(obs) = self.observable_spell_view() {
+            obs.mix_into_hash(&mut a, &mut b);
+        }
+        if let Some(sp) = self.spells.as_deref() {
+            for (i, &d) in sp.dmg_hi.iter().enumerate() {
+                if d != 0 {
+                    let w = (u64::from(d) << 16) | (i as u64) | (1u64 << 48);
+                    a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
+                    b = (b ^ w.rotate_left(29))
+                        .wrapping_mul(0x4cf5ad432745937f)
+                        .rotate_left(27);
+                }
+            }
+        }
+        let (a, b) = (
+            fmix(a ^ b.rotate_left(17)),
+            fmix(b ^ (STATE_BYTES_V7 as u64)),
         );
         ((a as u128) << 64) | b as u128
     }
@@ -1189,7 +1525,13 @@ impl MinionsState {
 
     /// Position-only 128-bit hash ignoring `ply` (atomic action count within a turn),
     /// so identical post-turn states reached via different action counts deduplicate cleanly.
+    ///
+    /// When `spells_enabled == true`, hashes ONLY mover-observable fields ([`Self::obs_hash`], `W4`)
+    /// so NN caches never leak opponent private hands/passed/deck state.
     pub fn pos_key(&self) -> u128 {
+        if self.spells_enabled {
+            return self.obs_hash();
+        }
         if !self.can_encode_v4() {
             return self.hash_v5(false, true);
         }
@@ -1261,6 +1603,8 @@ impl MinionsState {
             && self.adv_necro_sel == other.adv_necro_sel
             && self.necros_used == other.necros_used
             && self.necro_pick_pending == other.necro_pick_pending
+            && self.spells_enabled == other.spells_enabled
+            && self.spells == other.spells
     }
 
     pub fn canonical(&self) -> Self {
@@ -1308,6 +1652,9 @@ impl MinionsState {
         out.necros.swap(0, 1);
         out.necros_used.swap(0, 1);
         out.necro_pick_pending.swap(0, 1);
+        if let Some(sp) = self.spells.as_deref() {
+            out.spells = Some(Box::new(sp.rotated()));
+        }
         out
     }
 
@@ -1395,6 +1742,8 @@ impl Default for MinionsState {
             adv_necro_sel: false,
             necros_used: [0, 0],
             necro_pick_pending: [false, false],
+            spells_enabled: false,
+            spells: None,
         };
         me.prime_nw_hist();
         me
@@ -1460,7 +1809,7 @@ impl MinionsState {
             if c == 0 {
                 empty |= bit(i as u8);
             } else if cell_side(c) == side
-                && self.stats_for(side, cell_unit(c)).spawn
+                && self.effective_stats_at(i as u8).spawn
                 && self.pstate[i] & EXHAUSTED == 0
             {
                 from |= bit(i as u8);
@@ -1496,10 +1845,10 @@ impl MinionsState {
     /// [`Self::move_targets`] as a bitboard (no allocation; read it lowest
     /// cell first for the same order).
     pub fn move_target_bb(&self, from: u8) -> Bb {
-        let Some((side, unit)) = self.piece_at(from) else {
+        let Some((side, _)) = self.piece_at(from) else {
             return 0;
         };
-        let stats = self.stats_for(side, unit);
+        let stats = self.effective_stats_at(from);
         if stats.flying {
             return flying_reach_ball(from, stats.speed) & self.empty_bb();
         }
@@ -1509,10 +1858,10 @@ impl MinionsState {
     /// (2026-11-16) [`Self::move_target_bb`] before the empty-cell mask: the cells the unit's flood fill reaches
     /// (it changes only with the enemies, not when friends move).
     pub fn move_reach_raw(&self, from: u8) -> Bb {
-        let Some((side, unit)) = self.piece_at(from) else {
+        let Some((side, _)) = self.piece_at(from) else {
             return 0;
         };
-        let stats = self.stats_for(side, unit);
+        let stats = self.effective_stats_at(from);
         if stats.flying {
             return flying_reach_ball(from, stats.speed);
         }
@@ -1529,10 +1878,10 @@ impl MinionsState {
     /// dilations at most.
     #[inline]
     pub fn move_target_bb_in(&self, from: u8, enemies: Bb, empty: Bb) -> Bb {
-        let Some((side, unit)) = self.piece_at(from) else {
+        if self.cells[from as usize] == 0 {
             return 0;
-        };
-        let stats = self.stats_for(side, unit);
+        }
+        let stats = self.effective_stats_at(from);
         if stats.flying {
             return flying_reach_ball(from, stats.speed) & empty;
         }
@@ -1552,7 +1901,7 @@ impl MinionsState {
             .fold(0, |b, i| b | bit(i));
         cells(movable)
             .map(|i| {
-                let st = self.stats_for(side, self.piece_at(i).expect("own unit").1);
+                let st = self.effective_stats_at(i);
                 let r = if st.flying {
                     flying_reach_ball(i, st.speed)
                 } else {
@@ -1607,13 +1956,13 @@ impl MinionsState {
                 return false;
             }
             seen |= bit(c);
-            let Some((sd, unit)) = self.piece_at(c) else {
+            let Some((sd, _)) = self.piece_at(c) else {
                 return false;
             };
             if sd != self.side || !self.can_move_piece(c) {
                 return false;
             }
-            let st = self.stats_for(sd, unit);
+            let st = self.effective_stats_at(c);
             let r = if st.flying {
                 flying_reach_ball(c, st.speed)
             } else {
@@ -1631,14 +1980,62 @@ impl MinionsState {
         true
     }
 
-    /// Damage an enemy piece has taken so far this turn.
+    /// Damage an enemy piece has taken so far this turn (exact `u16` via `dmg_hi`
+    /// when `spells_enabled == true`, zero-overhead 5-bit `pstate` read otherwise).
     #[inline]
-    pub fn damage_on(&self, i: u8) -> u8 {
+    pub fn damage_on(&self, i: u8) -> u16 {
         debug_assert!(
             self.piece_at(i).is_none_or(|(s, _)| s != self.side),
             "damage_on({i}) called on active-side piece (bits 3..=7 store attack_spent)"
         );
-        damage_of(self.pstate[i as usize])
+        if self.spells_enabled {
+            if let Some(sp) = self.spells.as_deref() {
+                return sp.dmg_hi[i as usize];
+            }
+        }
+        u16::from(damage_of(self.pstate[i as usize]))
+    }
+
+    /// Update enemy damage on cell `i`, keeping 5-bit `pstate` (saturated at 31) and
+    /// `dmg_hi` (exact `u16`) in lockstep.
+    #[inline]
+    pub(crate) fn set_damage_on(&mut self, i: u8, total: u16) {
+        self.pstate[i as usize] = with_damage(self.pstate[i as usize], total.min(31) as u8);
+        if let Some(sp) = self.spells.as_deref_mut() {
+            sp.dmg_hi[i as usize] = total;
+        }
+    }
+
+    /// Move the piece on `from` to `to` in place, keeping `cells`, `pstate`, `unit_durs`,
+    /// and `dmg_hi` in lockstep (fast path for `realize` / `apply`).
+    #[inline]
+    pub(crate) fn move_cell_in_place(&mut self, from: u8, to: u8) {
+        let f = from as usize;
+        let t = to as usize;
+        self.cells[t] = self.cells[f];
+        self.pstate[t] = self.pstate[f] | MOVED;
+        self.cells[f] = 0;
+        self.pstate[f] = 0;
+        if let Some(sp) = self.spells.as_deref_mut() {
+            sp.unit_durs[t] = sp.unit_durs[f];
+            sp.unit_durs[f] = UnitDur::EMPTY;
+            sp.dmg_hi[t] = sp.dmg_hi[f];
+            sp.dmg_hi[f] = 0;
+        }
+    }
+
+    /// Clear per-cell spell state (`unit_durs`, `dmg_hi`) when a unit leaves the board.
+    #[inline]
+    pub(crate) fn clear_cell_spell_state(&mut self, i: u8) {
+        if let Some(sp) = self.spells.as_deref_mut() {
+            let idx = i as usize;
+            let had_dur = !sp.unit_durs[idx].is_empty();
+            sp.unit_durs[idx] = UnitDur::EMPTY;
+            sp.dmg_hi[idx] = 0;
+            if had_dur {
+                sp.refresh_has_any_dur();
+            }
+        }
     }
 
     /// Attack budget spent so far this turn by an active-side multi-attacker
@@ -1652,7 +2049,7 @@ impl MinionsState {
         damage_of(self.pstate[i as usize])
     }
 
-    /// Exile the piece on `at` in place, clearing its cell and turn state.
+    /// Exile the piece on `at` in place, clearing its cell, turn state, and spell durations.
     /// If the piece has `blink` and is not `EXHAUSTED`, return it to its owner's
     /// reinforcements (`minions-python`'s `blink_unit` semantics).
     #[inline]
@@ -1660,7 +2057,7 @@ impl MinionsState {
         let idx = at as usize;
         let old_pstate = self.pstate[idx];
         if let Some((sd, u)) = self.piece_at(at) {
-            if self.stats_for(sd, u).blink && (old_pstate & EXHAUSTED == 0) {
+            if self.effective_stats_at(at).blink && (old_pstate & EXHAUSTED == 0) {
                 if let Some(slot) = u.reinforcement_slot() {
                     self.reinforcements[sd as usize][slot] =
                         self.reinforcements[sd as usize][slot].saturating_add(1);
@@ -1669,12 +2066,14 @@ impl MinionsState {
         }
         self.cells[idx] = 0;
         self.pstate[idx] = 0;
+        self.clear_cell_spell_state(at);
     }
 
     /// Remaining attack capacity for active-side piece `unit` at `at`:
+    /// - `Damage(0)`: `0` (`game.py:7679`: units with 0 attack cannot attack)
     /// - `flurry` `Damage(d)`: `d - attack_spent`
     /// - `Unsummon(k)` (`k >= 2`): `k - attack_spent`
-    /// - single-attack (`Damage(d)` or `Unsummon(1)`): `1` if `!ATTACKED`, else `0`
+    /// - single-attack (`Damage(d > 0)` or `Unsummon(1)`): `1` if `!ATTACKED`, else `0`
     /// Returns `0` if `EXHAUSTED` or (`lumbering` and `MOVED`).
     #[inline]
     pub fn remaining_attack_capacity(&self, at: u8, unit: Unit) -> u8 {
@@ -1682,12 +2081,16 @@ impl MinionsState {
         if p & EXHAUSTED != 0 {
             return 0;
         }
-        let side = self.piece_at(at).map_or(self.side, |(s, _)| s);
-        let st = self.stats_for(side, unit);
+        let st = if self.piece_at(at).is_some() {
+            self.effective_stats_at(at)
+        } else {
+            self.stats_for(self.side, unit)
+        };
         if st.lumbering && p & MOVED != 0 {
             return 0;
         }
         match st.attack {
+            Attack::Damage(0) => 0,
             Attack::Damage(d) if st.flurry => d.saturating_sub(damage_of(p)),
             Attack::Damage(_) => u8::from(p & ATTACKED == 0),
             Attack::Unsummon(k) => {
@@ -1702,6 +2105,7 @@ impl MinionsState {
 
     /// Remaining kill-damage active-side `unit` at `at` can deal to enemy `target_unit`
     /// across its remaining attack capacity this turn (0 for unsummon vs non-persistent).
+    /// Prefer [`Self::remaining_kill_damage_against_cell`] when `target_cell` is known.
     #[inline]
     pub fn remaining_kill_damage_against(&self, at: u8, unit: Unit, target_unit: Unit) -> u8 {
         let cap = self.remaining_attack_capacity(at, unit);
@@ -1709,12 +2113,43 @@ impl MinionsState {
             return 0;
         }
         let side = self.piece_at(at).map_or(self.side, |(s, _)| s);
-        let st = self.stats_for(side, unit);
+        let st = if self.piece_at(at).is_some() {
+            self.effective_stats_at(at)
+        } else {
+            self.stats_for(side, unit)
+        };
         match st.attack {
+            Attack::Damage(0) => 0,
             Attack::Damage(_) if st.flurry => cap,
             Attack::Damage(d) => d,
             Attack::Unsummon(_) => {
                 if self.stats_for(1 - side, target_unit).persistent {
+                    cap
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    /// Cell-aware version of [`Self::remaining_kill_damage_against`], honoring both
+    /// attacker debuffs and defender `Persistent` durations on `target_cell`.
+    #[inline]
+    pub fn remaining_kill_damage_against_cell(&self, at: u8, target_cell: u8) -> u8 {
+        let Some((_, unit)) = self.piece_at(at) else {
+            return 0;
+        };
+        let cap = self.remaining_attack_capacity(at, unit);
+        if cap == 0 {
+            return 0;
+        }
+        let st = self.effective_stats_at(at);
+        match st.attack {
+            Attack::Damage(0) => 0,
+            Attack::Damage(_) if st.flurry => cap,
+            Attack::Damage(d) => d,
+            Attack::Unsummon(_) => {
+                if self.effective_stats_at(target_cell).persistent {
                     cap
                 } else {
                     0
@@ -1747,7 +2182,7 @@ impl MinionsState {
             }
             let (_, unit) = self.piece_at(i).expect("own unit");
             if self.can_attack_piece(i, unit) {
-                let near = enemies & attack_ring(i, self.stats_for(side, unit).range);
+                let near = enemies & attack_ring(i, self.effective_stats_at(i).range);
                 for to in cells(near) {
                     if keep_attack(to) {
                         out.push(MinionsMove::Attack { from: i, to });
@@ -1790,7 +2225,7 @@ impl MinionsState {
         if !self.can_attack_piece(from, unit) {
             return Vec::new();
         }
-        let near = self.side_bb(1 - side) & attack_ring(from, self.stats_for(side, unit).range);
+        let near = self.side_bb(1 - side) & attack_ring(from, self.effective_stats_at(from).range);
         let mut out = Vec::with_capacity(near.count_ones() as usize);
         out.extend(cells(near));
         out
@@ -1887,8 +2322,16 @@ pub enum MinionsMove {
     /// returned to reinforcements, immediately vacating `at`).
     Exile { at: u8 },
     /// Start of a player's first turn on a reset board (`necro_pick_pending[side]`):
-    /// select an unused advanced Necromancer slot `0..6` into [`ADV_NECROS`].
+    /// select an unused advanced Necromancer slot (`0..6` spell-less, `0..7` Wave-1 spells).
     PickNecro(u8),
+    /// Spell Era: cast `spell` from hand (`target = cell` for Cat 4a minion targets,
+    /// `NO_CELL` for global spells like `Drain` and `ManaWell`).
+    CastSpell { spell: SpellId, target: u8 },
+    /// Spell Era: voluntarily discard a non-cantrip `spell` from hand for `+1` mana.
+    DiscardSpell { spell: SpellId },
+    /// Spell Era: pick one of the two 1-of-2 offered spells (`idx = 0` keeps `offered.0`,
+    /// `idx = 1` keeps `offered.1`), settling any residual mana debt first and closing the turn's actions.
+    PickSpell { idx: u8 },
 }
 
 impl MinionsMove {
@@ -1956,6 +2399,16 @@ impl MinionsMove {
             MinionsMove::Resign => MinionsMove::Resign,
             MinionsMove::Exile { at } => MinionsMove::Exile { at: r(at) },
             MinionsMove::PickNecro(slot) => MinionsMove::PickNecro(slot),
+            MinionsMove::CastSpell { spell, target } => MinionsMove::CastSpell {
+                spell,
+                target: if target == NO_CELL || (target as usize) >= NUM_CELLS {
+                    target
+                } else {
+                    r(target)
+                },
+            },
+            MinionsMove::DiscardSpell { spell } => MinionsMove::DiscardSpell { spell },
+            MinionsMove::PickSpell { idx } => MinionsMove::PickSpell { idx },
         }
     }
 }
@@ -1987,12 +2440,21 @@ impl Display for MinionsMove {
             MinionsMove::Resign => write!(f, "resign"),
             MinionsMove::Exile { at } => write!(f, "exile {}", cell_name(*at)),
             MinionsMove::PickNecro(slot) => {
-                let name = ADV_NECRO_NAMES
+                let name = ADV_NECRO_FULL_NAMES
                     .get(*slot as usize)
                     .copied()
                     .unwrap_or("?");
                 write!(f, "pick_necro {name}")
             }
+            MinionsMove::CastSpell { spell, target } => {
+                if *target == NO_CELL {
+                    write!(f, "cast {spell}")
+                } else {
+                    write!(f, "cast {spell} {}", cell_name(*target))
+                }
+            }
+            MinionsMove::DiscardSpell { spell } => write!(f, "discard {spell}"),
+            MinionsMove::PickSpell { idx } => write!(f, "pick_spell {idx}"),
         }
     }
 }
@@ -2003,27 +2465,26 @@ pub struct Minions;
 
 impl Minions {
     /// Resolve one attack. Mirrors `minions-python`'s `attack_unit` (handling normal,
-    /// `flurry` with default or explicit split damage, and `Unsummon(k)` stars).
+    /// `flurry` with default or explicit split damage, and `Unsummon(k)` stars),
+    /// using effective on-board stats (`effective_stats_at`) and exact `u16` damage (`dmg_hi`).
     fn resolve_attack(state: &mut MinionsState, from: u8, to: u8, explicit_dmg: Option<u8>) {
-        let (att_side, att_unit) = state.piece_at(from).expect("attacker exists");
+        let (att_side, _) = state.piece_at(from).expect("attacker exists");
         let (def_side, def_unit) = state.piece_at(to).expect("target exists");
-        let att_stats = state.stats_for(att_side, att_unit);
-        let def_stats = state.stats_for(def_side, def_unit);
+        let att_stats = state.effective_stats_at(from);
+        let def_stats = state.effective_stats_at(to);
 
         let prev_p = state.pstate[from as usize];
         let (damage, bounce, next_att_p) = match att_stats.attack {
             Attack::Damage(d) if att_stats.flurry => {
                 let spent = damage_of(prev_p);
                 let rem = d.saturating_sub(spent);
-                let tgt_rem_hp = def_stats
-                    .defense
-                    .saturating_sub(damage_of(state.pstate[to as usize]));
-                let deal = explicit_dmg.unwrap_or_else(|| rem.min(tgt_rem_hp));
+                let tgt_rem_hp = def_stats.defense.saturating_sub(state.damage_on(to));
+                let deal = explicit_dmg.unwrap_or_else(|| (u16::from(rem).min(tgt_rem_hp)) as u8);
                 debug_assert!(deal >= 1 && deal <= rem);
                 (deal, false, with_damage(prev_p | ATTACKED, spent + deal))
             }
             Attack::Damage(d) => {
-                debug_assert!(explicit_dmg.is_none());
+                debug_assert!(explicit_dmg.is_none() && d > 0);
                 (d, false, prev_p | ATTACKED)
             }
             // Persistent units shrug off unsummon for 1 damage per star instead.
@@ -2045,15 +2506,16 @@ impl Minions {
         };
         state.pstate[from as usize] = next_att_p;
 
-        let total = damage_of(state.pstate[to as usize]) + damage;
+        let total = state.damage_on(to).saturating_add(u16::from(damage));
         if !bounce && total < def_stats.defense {
-            state.pstate[to as usize] = with_damage(state.pstate[to as usize], total);
+            state.set_damage_on(to, total);
             return;
         }
 
         // The target leaves the board.
         state.cells[to as usize] = 0;
         state.pstate[to as usize] = 0;
+        state.clear_cell_spell_state(to);
 
         if bounce {
             let slot = def_unit
@@ -2072,12 +2534,236 @@ impl Minions {
         }
     }
 
-    /// End-of-turn sequence: clear per-turn piece state, collect income, check
-    /// the graveyard-control win/reset, then hand over. Mirrors `Board::end_turn`.
-    fn end_turn(state: &mut MinionsState) {
+    /// Check legality of `MinionsMove::CastSpell { spell, target }` (excluding terminal/necro-pick checks).
+    pub fn can_cast_spell(state: &MinionsState, spell: SpellId, target: u8) -> bool {
+        if !state.spells_enabled || state.phase == PHASE_SETTLE {
+            return false;
+        }
+        let Some(sp) = state.spells.as_deref() else {
+            return false;
+        };
+        let c = &sp.cold;
+        if (c.active_mask & spell.bit()) == 0 {
+            return false;
+        }
+        let me = state.side;
+        if c.hands[me as usize][spell.index()] == 0 {
+            return false;
+        }
+        let ward_surcharge: i32 = if spell.is_friendly_target() {
+            if (target as usize) >= NUM_CELLS {
+                return false;
+            }
+            let Some((sd, u)) = state.piece_at(target) else {
+                return false;
+            };
+            // `_target_minion` (`game.py:7857`) rejects Necromancers for all Cat 4a spells.
+            if sd != me || state.stats_for(sd, u).necromancer {
+                return false;
+            }
+            0
+        } else if spell.is_enemy_target() {
+            if (target as usize) >= NUM_CELLS {
+                return false;
+            }
+            let Some((sd, u)) = state.piece_at(target) else {
+                return false;
+            };
+            if sd == me || state.stats_for(sd, u).necromancer {
+                return false;
+            }
+            if spell == SpellId::WingClip && has(state.water, target) {
+                return false;
+            }
+            i32::from(state.effective_stats_at(target).ward)
+        } else if spell.is_global() {
+            if target != NO_CELL {
+                return false;
+            }
+            0
+        } else {
+            return false;
+        };
+
+        let rem_cards = i32::from(c.hand_size(me).saturating_sub(1));
+        let cantrip_gain = if spell.is_cantrip() { 1 } else { 0 };
+        let cost = if state.side_has_inf_mana(me) {
+            0
+        } else {
+            i32::from(spell.mana_cost()) + ward_surcharge
+        };
+        let mana_after = i32::from(sp.mana) + cantrip_gain - cost;
+        mana_after >= -rem_cards
+    }
+
+    fn apply_cast_spell(state: &mut MinionsState, spell: SpellId, target: u8) {
+        let me = state.side;
+        let opp = 1 - me;
+        let has_inf = state.side_has_inf_mana(me);
+        let ward_surcharge: i32 = if spell.is_enemy_target() {
+            i32::from(state.effective_stats_at(target).ward)
+        } else {
+            0
+        };
+        let target_base = if spell.is_friendly_target() || spell.is_enemy_target() {
+            let (tside, tu) = state.piece_at(target).expect("spell target exists");
+            Some(state.stats_for(tside, tu))
+        } else {
+            None
+        };
+        let sp = state
+            .spells
+            .as_deref_mut()
+            .expect("spells_enabled requires SpellState");
+        let cantrip_gain = if spell.is_cantrip() { 1 } else { 0 };
+        let cost = if has_inf {
+            0
+        } else {
+            i32::from(spell.mana_cost()) + ward_surcharge
+        };
+        let mana_after = i32::from(sp.mana) + cantrip_gain - cost;
+        sp.mana = mana_after.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8;
+        {
+            let c = sp.cold_mut();
+            debug_assert!(c.hands[me as usize][spell.index()] > 0);
+            c.hands[me as usize][spell.index()] -= 1;
+            c.pub_spent[spell.index()] = c.pub_spent[spell.index()].saturating_add(1);
+        }
+        match spell {
+            SpellId::ManaWell => {
+                // `game.py:8510-8511`: sets `inf_mana` without clearing pre-existing negative mana.
+                sp.inf_mana = true;
+            }
+            SpellId::Drain => {
+                sp.mana_drains[opp as usize] = sp.mana_drains[opp as usize].saturating_add(1);
+            }
+            _ => {
+                if let Some(base) = target_base {
+                    sp.unit_durs[target as usize].apply_spell(&base, spell);
+                    sp.has_any_dur = true;
+                }
+            }
+        }
+    }
+
+    fn apply_discard_spell(state: &mut MinionsState, spell: SpellId) {
+        let me = state.side as usize;
+        let sp = state
+            .spells
+            .as_deref_mut()
+            .expect("spells_enabled requires SpellState");
+        debug_assert!(!spell.is_cantrip());
+        {
+            let c = sp.cold_mut();
+            debug_assert!(c.hands[me][spell.index()] > 0);
+            c.hands[me][spell.index()] -= 1;
+            c.pub_spent[spell.index()] = c.pub_spent[spell.index()].saturating_add(1);
+        }
+        sp.mana = sp.mana.saturating_add(1);
+    }
+
+    fn apply_pick_spell(state: &mut MinionsState, idx: u8) {
+        let me = state.side;
+        let sp = state
+            .spells
+            .as_deref_mut()
+            .expect("spells_enabled requires SpellState");
+        // Settle residual mana debt over existing hand BEFORE adding the newly picked card (`W5`),
+        // so the picked offer card can never be discarded to pay this turn's debt.
+        if sp.mana < 0 {
+            let _ = sp.settle_mana_debt_random(me);
+        }
+        let (a, b) = sp.cold.offered.expect("PickSpell requires active offer");
+        let (kept, pass) = if idx == 0 { (a, b) } else { (b, a) };
+        let c = sp.cold_mut();
+        c.hands[me as usize][kept.index()] = c.hands[me as usize][kept.index()].saturating_add(1);
+        c.passed[me as usize][pass.index()] = c.passed[me as usize][pass.index()].saturating_add(1);
+        c.pub_passed_cnt[me as usize] = c.pub_passed_cnt[me as usize].saturating_add(1);
+        c.offered = None;
+        state.phase = PHASE_SETTLE;
+    }
+
+    /// Start-of-turn spell transition for `side` (expire `side`'s durations, apply `mana_drains`,
+    /// deal Turn-1 Blue initial card when `turn == 1 && offer_mode`, and draw offer or direct card).
+    fn start_turn_spells(state: &mut MinionsState, side: u8, replay_draw: Option<SpellId>) {
+        if !state.spells_enabled {
+            return;
+        }
+        let Some(sp) = state.spells.as_deref_mut() else {
+            return;
+        };
+        sp.dmg_hi = [0; NUM_CELLS];
+        // Expire all durations cast by `side` (`game.py:9595-9599`):
+        // friendly buffs on `side`'s units, enemy debuffs on `1 - side`'s units.
+        for i in 0..NUM_CELLS {
+            let c = state.cells[i];
+            if c == 0 {
+                sp.unit_durs[i] = UnitDur::EMPTY;
+            } else if cell_side(c) == side {
+                sp.unit_durs[i].clear_friendly();
+            } else {
+                sp.unit_durs[i].clear_enemy();
+            }
+        }
+        sp.refresh_has_any_dur();
+        sp.mana = -(sp.mana_drains[side as usize].min(127) as i8);
+        sp.mana_drains[side as usize] = 0;
+        sp.inf_mana = false;
+
+        if state.winner != 0 {
+            return;
+        }
+        if let Some(injected) = replay_draw {
+            let c = sp.cold_mut();
+            c.hands[side as usize][injected.index()] =
+                c.hands[side as usize][injected.index()].saturating_add(1);
+            c.offered = None;
+            return;
+        }
+        let offer_mode = sp.cold.offer_mode;
+        let c = sp.cold_mut();
+        if offer_mode {
+            // `W5` start tempo: Blue gets its 1 initial card at start of Turn 1.
+            if state.turn == 1 {
+                if let Some(init) = c.draw_one() {
+                    c.hands[side as usize][init.index()] =
+                        c.hands[side as usize][init.index()].saturating_add(1);
+                }
+            }
+            c.offered = c.draw_offer();
+        } else {
+            if let Some(card) = c.draw_one() {
+                c.hands[side as usize][card.index()] =
+                    c.hands[side as usize][card.index()].saturating_add(1);
+            }
+            c.offered = None;
+        }
+    }
+
+    /// End-of-turn sequence with optional replay hooks for `spell-diff` (`W5`):
+    /// - `replay_debt_discards`: if `Some(slice)`, settles residual `mana < 0` using exact cards;
+    ///   otherwise uses uniform random discard via `deck_seed`.
+    /// - `replay_next_draw`: if `Some(spell)`, injects `spell` directly into next side's hand
+    ///   instead of drawing from `deck_counts`.
+    pub fn end_turn_with_replay(
+        state: &mut MinionsState,
+        replay_debt_discards: Option<&[SpellId]>,
+        replay_next_draw: Option<SpellId>,
+    ) -> Result<()> {
+        let side = state.side;
+        if state.spells_enabled {
+            if let Some(sp) = state.spells.as_deref_mut() {
+                if let Some(discards) = replay_debt_discards {
+                    sp.settle_mana_debt_replay(side, discards)?;
+                } else if sp.mana < 0 {
+                    let _ = sp.settle_mana_debt_random(side);
+                }
+                // Auto-collapse identical 1-of-2 offer `(a, a)` if `EndPhase` was played directly.
+                let _ = sp.auto_collapse_identical_offer(side);
+            }
+        }
         state.pstate = [0; NUM_CELLS];
 
-        let side = state.side;
         let opp = 1 - side;
         state.spawn_locked = false;
         state.post_reset_same_turn = false;
@@ -2092,8 +2778,6 @@ impl Minions {
             }
         }
 
-        // Record this turn's balance before the cap is tested, so the window
-        // includes the turn that just finished.
         let diff = net_worth(state, 0) as i32 - net_worth(state, 1) as i32;
         state.nw_hist.rotate_left(1);
         state.nw_hist[ADJ_WINDOW - 1] = diff.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
@@ -2112,14 +2796,35 @@ impl Minions {
                     state.reinforcements[opp as usize][0].saturating_add(ez);
             }
         }
+        Self::start_turn_spells(state, opp, replay_next_draw);
+        Ok(())
     }
 
-    /// Resign the current board: collect active side's income, award opponent a
-    /// board point, and either finish the match or reset the board with opponent opening.
+    /// End-of-turn sequence: clear per-turn piece state, settle residual mana debt,
+    /// collect income, check graveyard-control win/reset, then hand over.
+    fn end_turn(state: &mut MinionsState) {
+        Self::end_turn_with_replay(state, None, None).expect("non-replay end_turn cannot fail");
+    }
+
+    /// Resign the current board: settle any residual mana debt, return unpicked offer to deck,
+    /// collect active side's income, award opponent a board point, and either finish or reset.
     fn resign_board(state: &mut MinionsState) {
+        let side = state.side;
+        if state.spells_enabled {
+            if let Some(sp) = state.spells.as_deref_mut() {
+                if sp.mana < 0 {
+                    let _ = sp.settle_mana_debt_random(side);
+                }
+                if let Some((a, b)) = sp.cold.offered {
+                    let c = sp.cold_mut();
+                    c.deck_counts[a.index()] = c.deck_counts[a.index()].saturating_add(1);
+                    c.deck_counts[b.index()] = c.deck_counts[b.index()].saturating_add(1);
+                    c.offered = None;
+                }
+            }
+        }
         state.pstate = [0; NUM_CELLS];
 
-        let side = state.side;
         let opp = 1 - side;
         state.spawn_locked = false;
         state.post_reset_same_turn = false;
@@ -2150,6 +2855,7 @@ impl Minions {
                     state.reinforcements[opp as usize][0].saturating_add(ez);
             }
         }
+        Self::start_turn_spells(state, opp, None);
     }
 }
 
@@ -2189,13 +2895,17 @@ impl Game for Minions {
         let side = state.side;
         if state.necro_pick_pending[side as usize] {
             let avail = state.avail_adv_necros_mask(side);
-            let mut out = Vec::with_capacity(N_ADV_NECROS);
-            for k in 0..N_ADV_NECROS as u8 {
+            let n_adv = state.adv_necro_count();
+            let mut out = Vec::with_capacity(n_adv);
+            for k in 0..n_adv as u8 {
                 if (avail & (1u8 << k)) != 0 {
                     out.push(MinionsMove::PickNecro(k));
                 }
             }
             return out;
+        }
+        if state.phase == PHASE_SETTLE {
+            return vec![MinionsMove::EndPhase];
         }
         // Sized to a typical mid-game branching factor (~30-50 moves) so the
         // per-action enumeration in `random_playout` stops reallocating.
@@ -2213,7 +2923,7 @@ impl Game for Minions {
                     }
                 }
                 let (_, unit) = state.piece_at(i).expect("own unit");
-                let st = state.stats_for(side, unit);
+                let st = state.effective_stats_at(i);
                 if state.can_attack_piece(i, unit) {
                     let near = enemies & attack_ring(i, st.range);
                     for to in cells(near) {
@@ -2260,8 +2970,68 @@ impl Game for Minions {
             }
         }
 
-        // Always available, so no position is ever stuck.
-        out.push(MinionsMove::EndPhase);
+        let mut must_pick_offer = false;
+        if state.spells_enabled {
+            if let Some(sp) = state.spells.as_deref() {
+                let c = &sp.cold;
+                let hand = &c.hands[side as usize];
+                let my_bb = state.side_bb(side);
+                let opp_bb = state.side_bb(1 - side);
+                for spell in SpellId::ALL {
+                    if hand[spell.index()] == 0 {
+                        continue;
+                    }
+                    if !spell.is_cantrip() {
+                        out.push(MinionsMove::DiscardSpell { spell });
+                    }
+                    if (c.active_mask & spell.bit()) == 0 {
+                        continue;
+                    }
+                    if spell.is_global() {
+                        if Self::can_cast_spell(state, spell, NO_CELL) {
+                            out.push(MinionsMove::CastSpell {
+                                spell,
+                                target: NO_CELL,
+                            });
+                        }
+                    } else if spell.is_friendly_target() {
+                        for cell in cells(my_bb) {
+                            if Self::can_cast_spell(state, spell, cell) {
+                                out.push(MinionsMove::CastSpell {
+                                    spell,
+                                    target: cell,
+                                });
+                            }
+                        }
+                    } else if spell.is_enemy_target() {
+                        for cell in cells(opp_bb) {
+                            if Self::can_cast_spell(state, spell, cell) {
+                                out.push(MinionsMove::CastSpell {
+                                    spell,
+                                    target: cell,
+                                });
+                            }
+                        }
+                    }
+                }
+                let final_phase = state.phase == PHASE_SPAWN || state.spawn_locked;
+                if final_phase {
+                    if let Some((a, b)) = c.offered {
+                        out.push(MinionsMove::PickSpell { idx: 0 });
+                        if a != b {
+                            out.push(MinionsMove::PickSpell { idx: 1 });
+                            must_pick_offer = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Always available (except when a distinct 1-of-2 offer must be picked first, in which case
+        // both `PickSpell { idx: 0 }` and `PickSpell { idx: 1 }` are legal).
+        if !must_pick_offer {
+            out.push(MinionsMove::EndPhase);
+        }
         out
     }
 
@@ -2273,39 +3043,58 @@ impl Game for Minions {
             return matches!(
                 *mv,
                 MinionsMove::PickNecro(slot)
-                    if (slot as usize) < N_ADV_NECROS
+                    if (slot as usize) < state.adv_necro_count()
                         && (state.avail_adv_necros_mask(state.side) & (1u8 << slot)) != 0
             );
         }
         if matches!(*mv, MinionsMove::PickNecro(_)) {
             return false;
         }
+        if state.phase == PHASE_SETTLE {
+            return matches!(
+                *mv,
+                MinionsMove::EndPhase | MinionsMove::Resign if !matches!(*mv, MinionsMove::Resign) || !state.post_reset_same_turn
+            );
+        }
         match mv {
             MinionsMove::Cycle { .. } => {
-                !Self::outcome(state).is_terminal()
-                    && state.phase == PHASE_ATTACK
-                    && state.cycle_ok(mv.cycle_cells())
+                state.phase == PHASE_ATTACK && state.cycle_ok(mv.cycle_cells())
             }
-            MinionsMove::Resign => {
-                !Self::outcome(state).is_terminal() && !state.post_reset_same_turn
-            }
-            MinionsMove::Exile { at } => {
-                !Self::outcome(state).is_terminal() && state.can_exile_piece(*at)
-            }
+            MinionsMove::Resign => !state.post_reset_same_turn,
+            MinionsMove::Exile { at } => state.can_exile_piece(*at),
             MinionsMove::AttackSplit { from, to, dmg } => {
-                !Self::outcome(state).is_terminal()
-                    && state.phase == PHASE_ATTACK
+                state.phase == PHASE_ATTACK
                     && (*from as usize) < NUM_CELLS
                     && (*to as usize) < NUM_CELLS
                     && *dmg >= 1
                     && matches!(state.piece_at(*from), Some((s, u)) if s == state.side && {
-                        let st = state.stats_for(s, u);
+                        let st = state.effective_stats_at(*from);
                         st.flurry
                             && matches!(st.attack, Attack::Damage(_))
                             && *dmg <= state.remaining_attack_capacity(*from, u)
                             && matches!(state.piece_at(*to), Some((es, _)) if es != state.side)
                             && dist(*from, *to) <= u32::from(st.range)
                     })
+            }
+            MinionsMove::CastSpell { spell, target } => {
+                Self::can_cast_spell(state, *spell, *target)
+            }
+            MinionsMove::DiscardSpell { spell } => {
+                state.spells_enabled
+                    && !spell.is_cantrip()
+                    && state
+                        .spells
+                        .as_deref()
+                        .is_some_and(|sp| sp.cold.hands[state.side as usize][spell.index()] > 0)
+            }
+            MinionsMove::PickSpell { idx } => {
+                state.spells_enabled
+                    && (state.phase == PHASE_SPAWN || state.spawn_locked)
+                    && *idx <= 1
+                    && state
+                        .spells
+                        .as_deref()
+                        .is_some_and(|sp| sp.cold.offered.is_some())
             }
             _ => Self::legal_moves(state).contains(mv),
         }
@@ -2321,17 +3110,26 @@ impl Game for Minions {
                     .iter()
                     .map(|&c| (next.cells[c as usize], next.pstate[c as usize]))
                     .collect();
+                let spell_snap: Option<Vec<(UnitDur, u16)>> = next.spells.as_deref().map(|sp| {
+                    cyc.iter()
+                        .map(|&c| (sp.unit_durs[c as usize], sp.dmg_hi[c as usize]))
+                        .collect()
+                });
                 for i in 0..n {
                     let to = cyc[(i + 1) % n] as usize;
                     next.cells[to] = units[i].0;
                     next.pstate[to] = units[i].1 | MOVED;
                 }
+                if let (Some(sp), Some(snap)) = (next.spells.as_deref_mut(), spell_snap) {
+                    for i in 0..n {
+                        let to = cyc[(i + 1) % n] as usize;
+                        sp.unit_durs[to] = snap[i].0;
+                        sp.dmg_hi[to] = snap[i].1;
+                    }
+                }
             }
             MinionsMove::Move { from, to } => {
-                next.cells[to as usize] = next.cells[from as usize];
-                next.pstate[to as usize] = next.pstate[from as usize] | MOVED;
-                next.cells[from as usize] = 0;
-                next.pstate[from as usize] = 0;
+                next.move_cell_in_place(from, to);
             }
             MinionsMove::Attack { from, to } => Self::resolve_attack(&mut next, from, to, None),
             MinionsMove::AttackSplit { from, to, dmg } => {
@@ -2348,6 +3146,7 @@ impl Game for Minions {
                 next.cells[at as usize] = encode_cell(next.side, unit);
                 // Spawned units are exhausted for the rest of the turn.
                 next.pstate[at as usize] = EXHAUSTED;
+                next.clear_cell_spell_state(at);
             }
             MinionsMove::EndPhase => {
                 // Spawn-locked opening turns have no spawn phase.
@@ -2363,14 +3162,15 @@ impl Game for Minions {
             }
             MinionsMove::PickNecro(slot) => {
                 let s = next.side as usize;
+                let mask = next.adv_necro_mask();
                 debug_assert!(next.necro_pick_pending[s]);
-                debug_assert!((slot as usize) < N_ADV_NECROS);
-                next.necros_used[s] &= ALL_ADV_NECROS_MASK;
-                if next.necros_used[s] == ALL_ADV_NECROS_MASK {
+                debug_assert!((slot as usize) < next.adv_necro_count());
+                next.necros_used[s] &= mask;
+                if next.necros_used[s] == mask {
                     next.necros_used[s] = 0;
                 }
                 debug_assert!((next.necros_used[s] & (1u8 << slot)) == 0);
-                let spec = ADV_NECROS[slot as usize];
+                let spec = ADV_NECROS_FULL[slot as usize];
                 next.necros[s] = spec;
                 next.necros_used[s] |= 1u8 << slot;
                 next.necro_pick_pending[s] = false;
@@ -2378,6 +3178,15 @@ impl Game for Minions {
                     next.reinforcements[s][0] =
                         next.reinforcements[s][0].saturating_add(spec.extra_zombies);
                 }
+            }
+            MinionsMove::CastSpell { spell, target } => {
+                Self::apply_cast_spell(&mut next, spell, target);
+            }
+            MinionsMove::DiscardSpell { spell } => {
+                Self::apply_discard_spell(&mut next, spell);
+            }
+            MinionsMove::PickSpell { idx } => {
+                Self::apply_pick_spell(&mut next, idx);
             }
         }
         next.ply += 1;
@@ -2446,7 +3255,9 @@ impl Game for Minions {
     }
 
     fn encode_state(state: &Self::State) -> Vec<u8> {
-        if state.can_encode_v4() {
+        if state.spells_enabled {
+            state.encode_state_v8()
+        } else if state.can_encode_v4() {
             let mut buf = [0u8; STATE_WORDS * 8];
             state.encode_into(&mut buf);
             buf[..STATE_BYTES].to_vec()
@@ -2460,17 +3271,23 @@ impl Game for Minions {
     }
 
     fn decode_state(bytes: &[u8]) -> Result<Self::State> {
-        let (has_map, has_turn_cap, has_mp, has_v5, has_v6, has_v7) = match bytes.len() {
-            LEGACY_STATE_BYTES => (false, false, false, false, false, false),
-            STATE_BYTES_V2 => (true, false, false, false, false, false),
-            STATE_BYTES_V3 => (true, true, false, false, false, false),
-            STATE_BYTES => (true, true, true, false, false, false),
-            STATE_BYTES_V5 => (true, true, true, true, false, false),
-            STATE_BYTES_V6 => (true, true, true, true, true, false),
-            STATE_BYTES_V7 => (true, true, true, true, true, true),
-            got => bail!(
-                "minions state: expected {STATE_BYTES_V7} (v7) / {STATE_BYTES_V6} (v6) / {STATE_BYTES_V5} (v5) / {STATE_BYTES} (v4) / {STATE_BYTES_V3} (v3) / {STATE_BYTES_V2} (v2) / {LEGACY_STATE_BYTES} (legacy) bytes, got {got}"
-            ),
+        let is_v8 = bytes.len() > STATE_BYTES_V7
+            && (bytes[STATE_BYTES_V6 + 2] & FLAG_SPELLS_ENABLED) != 0;
+        let (has_map, has_turn_cap, has_mp, has_v5, has_v6, has_v7) = if is_v8 {
+            (true, true, true, true, true, true)
+        } else {
+            match bytes.len() {
+                LEGACY_STATE_BYTES => (false, false, false, false, false, false),
+                STATE_BYTES_V2 => (true, false, false, false, false, false),
+                STATE_BYTES_V3 => (true, true, false, false, false, false),
+                STATE_BYTES => (true, true, true, false, false, false),
+                STATE_BYTES_V5 => (true, true, true, true, false, false),
+                STATE_BYTES_V6 => (true, true, true, true, true, false),
+                STATE_BYTES_V7 => (true, true, true, true, true, true),
+                got => bail!(
+                    "minions state: expected >{STATE_BYTES_V7} (v8) / {STATE_BYTES_V7} (v7) / {STATE_BYTES_V6} (v6) / {STATE_BYTES_V5} (v5) / {STATE_BYTES} (v4) / {STATE_BYTES_V3} (v3) / {STATE_BYTES_V2} (v2) / {LEGACY_STATE_BYTES} (legacy) bytes, got {got}"
+                ),
+            }
         };
         let mut s = MinionsState {
             cells: [0; NUM_CELLS],
@@ -2496,6 +3313,8 @@ impl Game for Minions {
             adv_necro_sel: false,
             necros_used: [0, 0],
             necro_pick_pending: [false, false],
+            spells_enabled: is_v8,
+            spells: None,
         };
         let mut o = 0;
         s.cells.copy_from_slice(&bytes[o..o + NUM_CELLS]);
@@ -2601,13 +3420,23 @@ impl Game for Minions {
                     let used0 = bytes[STATE_BYTES_V6];
                     let used1 = bytes[STATE_BYTES_V6 + 1];
                     let pflags = bytes[STATE_BYTES_V6 + 2];
-                    if (used0 & !ALL_ADV_NECROS_MASK) != 0 || (used1 & !ALL_ADV_NECROS_MASK) != 0 {
+                    let adv_mask = if is_v8 {
+                        ALL_ADV_NECROS_WAVE1_MASK
+                    } else {
+                        ALL_ADV_NECROS_MASK
+                    };
+                    let valid_pflags = if is_v8 {
+                        FLAG_V8_VALID_MASK
+                    } else {
+                        FLAG_V7_VALID_MASK
+                    };
+                    if (used0 & !adv_mask) != 0 || (used1 & !adv_mask) != 0 {
                         bail!(
-                            "minions state: invalid v7 necros_used masks [{used0:#04x}, {used1:#04x}]"
+                            "minions state: invalid v7/v8 necros_used masks [{used0:#04x}, {used1:#04x}]"
                         );
                     }
-                    if (pflags & !FLAG_V7_VALID_MASK) != 0 {
-                        bail!("minions state: reserved v7 pending_flags bits set ({pflags:#04x})");
+                    if (pflags & !valid_pflags) != 0 {
+                        bail!("minions state: reserved v7/v8 pending_flags bits set ({pflags:#04x})");
                     }
                     s.necros_used = [used0, used1];
                     s.necro_pick_pending = [
@@ -2619,23 +3448,146 @@ impl Game for Minions {
                         if s.necro_pick_pending[side] {
                             if s.necros[side] != NECRO_BASIC {
                                 bail!(
-                                    "minions state: v7 side {side} has necro_pick_pending=true with non-basic necro {:?}",
+                                    "minions state: v7/v8 side {side} has necro_pick_pending=true with non-basic necro {:?}",
                                     s.necros[side]
                                 );
                             }
-                            if s.necros_used[side] == ALL_ADV_NECROS_MASK {
+                            if s.necros_used[side] == adv_mask {
                                 bail!(
-                                    "minions state: v7 side {side} has necro_pick_pending=true with unwrapped necros_used=0x3F"
+                                    "minions state: v7/v8 side {side} has necro_pick_pending=true with unwrapped necros_used={adv_mask:#04x}"
                                 );
                             }
-                        } else if let Some(k) = s.necros[side].adv_slot() {
+                        } else if let Some(k) = s.necro_adv_slot(s.necros[side]) {
                             if (s.necros_used[side] & (1u8 << k)) == 0 {
                                 bail!(
-                                    "minions state: v7 side {side} active advanced necro slot {k} missing from necros_used={:#04x}",
+                                    "minions state: v7/v8 side {side} active advanced necro slot {k} missing from necros_used={:#04x}",
                                     s.necros_used[side]
                                 );
                             }
                         }
+                    }
+                    if is_v8 {
+                        let mut cur = STATE_BYTES_V7;
+                        let fixed_min = 1 + 1 + 8 + 8 + 1 + 1 + 2 + 2 + 2 + 6 * NUM_SPELLS + 1 + 1;
+                        if bytes.len() < cur + fixed_min {
+                            bail!("minions state: truncated v8 spell trailer");
+                        }
+                        let spell_ver = bytes[cur];
+                        cur += 1;
+                        if spell_ver != SPELL_WIRE_VERSION {
+                            bail!("minions state: unsupported v8 spell_ver {spell_ver}");
+                        }
+                        let offer_mode_b = bytes[cur];
+                        cur += 1;
+                        if offer_mode_b > 1 {
+                            bail!("minions state: invalid v8 offer_mode {offer_mode_b}");
+                        }
+                        let offer_mode = offer_mode_b != 0;
+                        let active_mask =
+                            u64::from_le_bytes(bytes[cur..cur + 8].try_into().unwrap());
+                        cur += 8;
+                        let deck_seed =
+                            u64::from_le_bytes(bytes[cur..cur + 8].try_into().unwrap());
+                        cur += 8;
+                        let mana = bytes[cur] as i8;
+                        cur += 1;
+                        let inf_mana_b = bytes[cur];
+                        cur += 1;
+                        if inf_mana_b > 1 {
+                            bail!("minions state: invalid v8 inf_mana {inf_mana_b}");
+                        }
+                        let inf_mana = inf_mana_b != 0;
+                        let mana_drains = [bytes[cur], bytes[cur + 1]];
+                        cur += 2;
+                        let pub_passed_cnt = [bytes[cur], bytes[cur + 1]];
+                        cur += 2;
+                        let oa = bytes[cur];
+                        let ob = bytes[cur + 1];
+                        cur += 2;
+                        let offered = if oa == 0xFF && ob == 0xFF {
+                            None
+                        } else {
+                            let Some(sa) = SpellId::from_u8(oa) else {
+                                bail!("minions state: invalid v8 offered[0] {oa}");
+                            };
+                            let Some(sb) = SpellId::from_u8(ob) else {
+                                bail!("minions state: invalid v8 offered[1] {ob}");
+                            };
+                            Some((sa, sb))
+                        };
+                        let mut deck_counts = [0u8; NUM_SPELLS];
+                        deck_counts.copy_from_slice(&bytes[cur..cur + NUM_SPELLS]);
+                        cur += NUM_SPELLS;
+                        let mut hands = [[0u8; NUM_SPELLS]; 2];
+                        hands[0].copy_from_slice(&bytes[cur..cur + NUM_SPELLS]);
+                        cur += NUM_SPELLS;
+                        hands[1].copy_from_slice(&bytes[cur..cur + NUM_SPELLS]);
+                        cur += NUM_SPELLS;
+                        let mut pub_spent = [0u8; NUM_SPELLS];
+                        pub_spent.copy_from_slice(&bytes[cur..cur + NUM_SPELLS]);
+                        cur += NUM_SPELLS;
+                        let mut passed = [[0u8; NUM_SPELLS]; 2];
+                        passed[0].copy_from_slice(&bytes[cur..cur + NUM_SPELLS]);
+                        cur += NUM_SPELLS;
+                        passed[1].copy_from_slice(&bytes[cur..cur + NUM_SPELLS]);
+                        cur += NUM_SPELLS;
+
+                        let n_durs = bytes[cur] as usize;
+                        cur += 1;
+                        if bytes.len() < cur + n_durs * 9 + 1 {
+                            bail!("minions state: truncated v8 unit_durs trailer");
+                        }
+                        let mut unit_durs = [UnitDur::EMPTY; NUM_CELLS];
+                        for _ in 0..n_durs {
+                            let cell = bytes[cur] as usize;
+                            cur += 1;
+                            if cell >= NUM_CELLS {
+                                bail!("minions state: invalid v8 dur cell {cell}");
+                            }
+                            let raw: [u8; 8] = bytes[cur..cur + 8].try_into().unwrap();
+                            cur += 8;
+                            unit_durs[cell] = UnitDur::from_bytes(raw);
+                        }
+                        let n_dmg = bytes[cur] as usize;
+                        cur += 1;
+                        if bytes.len() != cur + n_dmg * 3 {
+                            bail!(
+                                "minions state: v8 trailer length mismatch (got {}, expected {})",
+                                bytes.len(),
+                                cur + n_dmg * 3
+                            );
+                        }
+                        let mut dmg_hi = [0u16; NUM_CELLS];
+                        for _ in 0..n_dmg {
+                            let cell = bytes[cur] as usize;
+                            cur += 1;
+                            if cell >= NUM_CELLS {
+                                bail!("minions state: invalid v8 dmg_hi cell {cell}");
+                            }
+                            dmg_hi[cell] = u16::from_le_bytes([bytes[cur], bytes[cur + 1]]);
+                            cur += 2;
+                        }
+                        let has_any_dur = unit_durs.iter().any(|d| !d.is_empty());
+                        let cold = SpellColdState {
+                            active_mask,
+                            offer_mode,
+                            deck_seed,
+                            deck_counts,
+                            hands,
+                            pub_spent,
+                            passed,
+                            pub_passed_cnt,
+                            offered,
+                        };
+                        s.spells = Some(Box::new(SpellState {
+                            unit_durs,
+                            dmg_hi,
+                            mana,
+                            inf_mana,
+                            mana_drains,
+                            has_any_dur,
+                            cold: Arc::new(cold),
+                        }));
                     }
                 } else {
                     for side in 0..2usize {
@@ -2670,7 +3622,7 @@ impl Game for Minions {
                         cell_name(i as u8)
                     );
                 }
-                if has(s.water, i as u8) && !s.stats_for(cell_side(c), u).flying {
+                if has(s.water, i as u8) && !s.effective_stats_at(i as u8).flying {
                     bail!(
                         "minions state: non-flying unit {:?} on water cell {}",
                         u,
@@ -2679,7 +3631,12 @@ impl Game for Minions {
                 }
             }
         }
-        if s.side > 1 || s.phase > PHASE_SPAWN || s.winner > 3 {
+        let max_phase = if s.spells_enabled {
+            PHASE_SETTLE
+        } else {
+            PHASE_SPAWN
+        };
+        if s.side > 1 || s.phase > max_phase || s.winner > 3 {
             bail!("minions state: bad side/phase/winner byte");
         }
 
@@ -2702,11 +3659,15 @@ impl Game for Minions {
             MinionsMove::Exile { at } => vec![7, at],
             MinionsMove::AttackSplit { from, to, dmg } => vec![8, from, to, dmg],
             MinionsMove::PickNecro(slot) => vec![9, slot],
+            MinionsMove::CastSpell { spell, target } => vec![10, spell as u8, target],
+            MinionsMove::DiscardSpell { spell } => vec![11, spell as u8],
+            MinionsMove::PickSpell { idx } => vec![12, idx],
         }
     }
 
     fn decode_move(bytes: &[u8]) -> Result<Self::Move> {
         let unit = |b: u8| Unit::from_index(b).ok_or_else(|| anyhow!("bad unit index {b}"));
+        let spell = |b: u8| SpellId::from_u8(b).ok_or_else(|| anyhow!("bad spell index {b}"));
         Ok(match *bytes {
             [0, from, to] => MinionsMove::Move { from, to },
             [1, from, to] => MinionsMove::Attack { from, to },
@@ -2719,7 +3680,13 @@ impl Game for Minions {
             [6] => MinionsMove::Resign,
             [7, at] => MinionsMove::Exile { at },
             [8, from, to, dmg] => MinionsMove::AttackSplit { from, to, dmg },
-            [9, slot] if (slot as usize) < N_ADV_NECROS => MinionsMove::PickNecro(slot),
+            [9, slot] if (slot as usize) < N_ADV_NECROS_FULL => MinionsMove::PickNecro(slot),
+            [10, sp, target] => MinionsMove::CastSpell {
+                spell: spell(sp)?,
+                target,
+            },
+            [11, sp] => MinionsMove::DiscardSpell { spell: spell(sp)? },
+            [12, idx] if idx <= 1 => MinionsMove::PickSpell { idx },
             _ => bail!("invalid minions move bytes (len={})", bytes.len()),
         })
     }
@@ -2775,8 +3742,14 @@ pub const FLAG_NECRO_PENDING_0: u8 = 0x01;
 pub const FLAG_NECRO_PENDING_1: u8 = 0x02;
 /// Flags bit in v7 wire suffix: board-reset advanced Necromancer selection is enabled.
 pub const FLAG_ADV_NECRO_SEL: u8 = 0x04;
-/// Valid bitmask for the v7 `pending_flags` byte.
+/// Flags bit in v8 wire suffix: Spell Era enabled (variable-length V8 spell trailer follows).
+pub const FLAG_SPELLS_ENABLED: u8 = 0x08;
+/// Valid bitmask for the v7 `pending_flags` byte (when `!spells_enabled`).
 pub const FLAG_V7_VALID_MASK: u8 = FLAG_NECRO_PENDING_0 | FLAG_NECRO_PENDING_1 | FLAG_ADV_NECRO_SEL;
+/// Valid bitmask for the v8 `pending_flags` byte (when `spells_enabled`).
+pub const FLAG_V8_VALID_MASK: u8 = FLAG_V7_VALID_MASK | FLAG_SPELLS_ENABLED;
+/// Version tag byte at the start of the V8 spell wire trailer.
+pub const SPELL_WIRE_VERSION: u8 = 1;
 
 /// Wire size of a v7 encoded state (append-only over v6):
 /// v6 layout plus `[necros_used[0], necros_used[1], pending_flags]` (`536 B` on board10 / `434 B` on 7x7).
@@ -5541,6 +6514,7 @@ mod necro_variant_tests {
     use crate::units::{
         NecroSpec, Unit, ALL_ADV_NECROS_MASK, NECRO_ARCANE, NECRO_BASIC, NECRO_DEADLY,
         NECRO_FLURRY, NECRO_MOUNTED, NECRO_RANGED, NECRO_ZOMBIE, NUM_BUYABLE, N_ADV_NECROS,
+        N_ADV_NECROS_FULL,
     };
 
     fn blank_necro_state(necros: [NecroSpec; 2]) -> MinionsState {
@@ -5837,7 +6811,7 @@ mod necro_variant_tests {
             assert_eq!(Minions::decode_move(&enc).unwrap(), mv);
             assert!(format!("{mv}").starts_with("pick_necro "));
         }
-        assert!(Minions::decode_move(&[9, N_ADV_NECROS as u8]).is_err());
+        assert!(Minions::decode_move(&[9, N_ADV_NECROS_FULL as u8]).is_err());
 
         // 2. Wire v7 round-trip, rotated() involution, and hash/same_position isolation.
         let s_pend = MinionsState::with_bid(2)
@@ -5931,6 +6905,10 @@ mod necro_variant_tests {
         ));
         assert!(!Minions::is_legal(&s_guard, &MinionsMove::EndPhase));
         assert!(!Minions::is_legal(&s_guard, &MinionsMove::PickNecro(0))); // already used
+        assert!(!Minions::is_legal(
+            &s_guard,
+            &MinionsMove::PickNecro(N_ADV_NECROS as u8)
+        )); // spell-only slot illegal when !spells_enabled
         assert!(Minions::is_legal(&s_guard, &MinionsMove::PickNecro(1)));
         assert_eq!(Minions::legal_moves(&s_guard).len(), 5);
 
@@ -5975,5 +6953,579 @@ mod necro_variant_tests {
         let classic_resign = Minions::apply(&s_wrap, &MinionsMove::Resign);
         assert_eq!(classic_resign.necros, [NECRO_MOUNTED, NECRO_ARCANE]);
         assert_eq!(classic_resign.necro_pick_pending, [false, false]);
+    }
+}
+
+#[cfg(test)]
+mod spell_wave1_tests {
+    use playground_core::Game;
+
+    use crate::bitboard::bit;
+    use crate::game::{
+        encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SETTLE, PHASE_SPAWN,
+    };
+    use crate::map::{idx, rot, NO_CELL, NUM_CELLS};
+    use crate::spells::{SpellId, UnitDur, WAVE1_SPELLS, WAVE1_SPELL_MASK};
+    use crate::units::{
+        Attack, Unit, UnitDef, UnitTable, ALL_ADV_NECROS_WAVE1_MASK, CAT_GARGOYLE, CAT_SORCERER,
+        CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON, CLASSIC_WARG, MAX_ROSTER_SLOTS,
+        NECRO_ARCANE, NECRO_BASIC, NECRO_MANA,
+    };
+
+    fn spell_sandbox() -> MinionsState {
+        let mut slots = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+        slots[0] = CLASSIC_SKELETON;
+        slots[1] = CLASSIC_SERPENT;
+        slots[2] = CLASSIC_WARG;
+        slots[3] = CLASSIC_GHOST.with_ward(true);
+        slots[4] = CAT_SORCERER;
+        slots[5] = CAT_GARGOYLE.with_ward(true);
+        let roster = UnitTable::intern(&slots);
+        let avail = roster.all_buyable_mask();
+        let mut s = MinionsState::with_bid(0)
+            .with_roster(roster, [avail, avail])
+            .with_spells_empty_hands(WAVE1_SPELL_MASK, false, 0xA11CE_CAFE);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.turn = 2;
+        s.spawn_locked = false;
+        s.phase = PHASE_ATTACK;
+        s.side = 0;
+        s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(6, 6) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s
+    }
+
+    fn give_cards(s: &mut MinionsState, side: u8, cards: &[SpellId]) {
+        let sp = s.spells.as_deref_mut().unwrap();
+        let c = sp.cold_mut();
+        for &card in cards {
+            c.hands[side as usize][card.index()] += 1;
+        }
+    }
+
+    #[test]
+    fn wave1_all_12_spells_targeting_expiration_and_rules() {
+        let mut s = spell_sandbox();
+        let my_m = idx(2, 2); // Skeleton (5/2, flying, pers)
+        let my_w = idx(2, 3); // Warg (1/1, spd 3, non-pers)
+        let en_f = idx(4, 4); // Enemy Skeleton (5/2, flying)
+        let en_g = idx(4, 3); // Enemy Serpent (3/1, spd 2, non-flying)
+        let en_s = idx(3, 4); // Enemy Sorcerer (**, def 3, spd 2, pers)
+        let en_water = idx(5, 4); // Enemy Skeleton on water
+        s.water = bit(en_water);
+        s.cells[my_m as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[my_w as usize] = encode_cell(0, Unit::WARG);
+        s.cells[en_f as usize] = encode_cell(1, Unit::SKELETON);
+        s.cells[en_g as usize] = encode_cell(1, Unit::SERPENT);
+        s.cells[en_s as usize] = encode_cell(1, Unit::slot(4)); // Sorcerer
+        s.cells[en_water as usize] = encode_cell(1, Unit::SKELETON);
+
+        // Give side 0 all 12 Wave-1 spells (+ extra Shield/Weaken/Nerf/Protection).
+        give_cards(&mut s, 0, &WAVE1_SPELLS);
+        give_cards(&mut s, 0, &[SpellId::Shield, SpellId::Protection, SpellId::Nerf]);
+
+        // Minion-only targeting: Necromancers rejected for all Cat 4a spells!
+        assert!(!Minions::is_legal(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Shield,
+                target: idx(0, 0),
+            }
+        ));
+        assert!(!Minions::is_legal(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Weaken,
+                target: idx(6, 6),
+            }
+        ));
+
+        // WingClip forbids targets on water, allows non-flying enemy minions (Cantrip cycling!).
+        assert!(!Minions::is_legal(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::WingClip,
+                target: en_water,
+            }
+        ));
+        assert!(Minions::is_legal(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::WingClip,
+                target: en_g,
+            }
+        ));
+        assert!(Minions::is_legal(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::WingClip,
+                target: en_f,
+            }
+        ));
+
+        // Protection then Shield on my_m (base def 2): (2 + 3) * 2 = 10, ward = 1.
+        s = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Protection,
+                target: my_m,
+            },
+        );
+        s = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Shield,
+                target: my_m,
+            },
+        );
+        assert_eq!(s.effective_stats_at(my_m).defense, 10);
+        assert_eq!(s.effective_stats_at(my_m).ward, 1);
+
+        // Shield then Protection on my_w (base def 1): 1 * 2 + 3 = 5, plus Persistent.
+        s = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Shield,
+                target: my_w,
+            },
+        );
+        s = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Protection,
+                target: my_w,
+            },
+        );
+        s = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Persistent,
+                target: my_w,
+            },
+        );
+        assert_eq!(s.effective_stats_at(my_w).defense, 5);
+        assert!(s.effective_stats_at(my_w).persistent);
+
+        // Enemy debuffs: Nerf + Weaken on en_g (atk 3 -> 1 -> 0); Ray + Lumbering + Shackle + WingClip on en_f;
+        // FreezeRay on symbolic en_s (`**` -> Damage(0)); Drain + ManaWell.
+        s = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Nerf,
+                target: en_g,
+            },
+        );
+        s = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Weaken,
+                target: en_g,
+            },
+        );
+        assert_eq!(s.effective_stats_at(en_g).attack, Attack::Damage(0));
+
+        // Nerf on 0-atk en_g raises attack back to 1!
+        s = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Nerf,
+                target: en_g,
+            },
+        );
+        assert_eq!(s.effective_stats_at(en_g).attack, Attack::Damage(1));
+
+        s = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::RayOfEnfeeblement,
+                target: en_f,
+            },
+        );
+        s = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Lumbering,
+                target: en_f,
+            },
+        );
+        s = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Shackle,
+                target: en_f,
+            },
+        );
+        s = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::WingClip,
+                target: en_f,
+            },
+        );
+        let eff_f = s.effective_stats_at(en_f);
+        assert_eq!(eff_f.attack, Attack::Damage(1));
+        assert!(eff_f.lumbering);
+        assert_eq!(eff_f.speed, 1);
+        assert_eq!(eff_f.range, 1);
+        assert!(!eff_f.flying);
+
+        s = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::ManaWell,
+                target: NO_CELL,
+            },
+        );
+        assert!(s.spells.as_deref().unwrap().inf_mana);
+        s = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::FreezeRay,
+                target: en_s,
+            },
+        );
+        assert_eq!(s.effective_stats_at(en_s).attack, Attack::Damage(0));
+        s = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Drain,
+                target: NO_CELL,
+            },
+        );
+        assert_eq!(s.spells.as_deref().unwrap().mana_drains[1], 1);
+
+        // End side 0's turn -> side 1's turn: side 0's buffs & debuffs STILL active, side 1 drained to -1!
+        s = Minions::apply(&s, &MinionsMove::EndPhase); // -> PHASE_SPAWN
+        s = Minions::apply(&s, &MinionsMove::EndPhase); // -> side 1
+        assert_eq!(s.side, 1);
+        assert_eq!(s.spells.as_deref().unwrap().mana, -1);
+        assert_eq!(s.effective_stats_at(my_m).defense, 10);
+        assert_eq!(s.effective_stats_at(en_s).attack, Attack::Damage(0));
+        // Frozen Sorcerer cannot attack!
+        assert_eq!(s.remaining_attack_capacity(en_s, Unit::slot(4)), 0);
+        assert!(s.attack_targets(en_s).is_empty());
+
+        // End side 1's turn -> side 0's turn: side 0's durations EXPIRE!
+        s = Minions::apply(&s, &MinionsMove::EndPhase);
+        s = Minions::apply(&s, &MinionsMove::EndPhase);
+        assert_eq!(s.side, 0);
+        assert_eq!(s.effective_stats_at(my_m).defense, 2);
+        assert_eq!(s.effective_stats_at(en_s).attack, Attack::Unsummon(2));
+        assert!(!s.spells.as_deref().unwrap().has_any_dur);
+    }
+
+    #[test]
+    fn ward_surcharge_cantrip_under_inf_mana_and_drain_debt() {
+        let mut s = spell_sandbox();
+        let en_garg = idx(4, 4); // Gargoyle with base ward=1
+        s.cells[en_garg as usize] = encode_cell(1, Unit::slot(5));
+        assert_eq!(s.effective_stats_at(en_garg).ward, 1);
+
+        // Stacking Shield on enemy Gargoyle raises ward to 2 (so Ray costs 0 + 2 = 2 mana!).
+        {
+            let base = s.stats_for(1, Unit::slot(5));
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.unit_durs[en_garg as usize].apply_spell(&base, SpellId::Shield);
+            sp.has_any_dur = true;
+        }
+        assert_eq!(s.effective_stats_at(en_garg).ward, 2);
+
+        // With 1 card in hand (RayOfEnfeeblement, cost 0, ward 2 => mana_after = -2 < -rem_cards(0)): ILLEGAL!
+        give_cards(&mut s, 0, &[SpellId::RayOfEnfeeblement]);
+        assert!(!Minions::is_legal(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::RayOfEnfeeblement,
+                target: en_garg,
+            }
+        ));
+        // Add 2 more cards so rem_cards = 2: now mana_after = -2 >= -2: LEGAL!
+        give_cards(&mut s, 0, &[SpellId::Shield, SpellId::Weaken]);
+        assert!(Minions::is_legal(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::RayOfEnfeeblement,
+                target: en_garg,
+            }
+        ));
+
+        // Cantrip +1 applies BEFORE ward charge, AND applies even under inf_mana + drain debt!
+        let mut s2 = spell_sandbox().with_necros([NECRO_MANA, NECRO_BASIC]);
+        s2.cells[en_garg as usize] = encode_cell(1, Unit::slot(5));
+        s2.spells.as_deref_mut().unwrap().mana = -2; // drained twice!
+        give_cards(&mut s2, 0, &[SpellId::Weaken, SpellId::Drain, SpellId::ManaWell]);
+        // ManaWell sets inf_mana without clearing negative mana!
+        s2 = Minions::apply(
+            &s2,
+            &MinionsMove::CastSpell {
+                spell: SpellId::ManaWell,
+                target: NO_CELL,
+            },
+        );
+        assert_eq!(s2.spells.as_deref().unwrap().mana, -2);
+        // Casting Weaken (Cantrip) under NECRO_MANA + ManaWell pays 0 cost and STILL grants +1 mana -> -1!
+        s2 = Minions::apply(
+            &s2,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Weaken,
+                target: en_garg,
+            },
+        );
+        assert_eq!(s2.spells.as_deref().unwrap().mana, -1);
+        // Casting Drain (Cantrip) brings mana from -1 -> 0!
+        s2 = Minions::apply(
+            &s2,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Drain,
+                target: NO_CELL,
+            },
+        );
+        assert_eq!(s2.spells.as_deref().unwrap().mana, 0);
+    }
+
+    #[test]
+    fn random_eot_debt_settlement_offer_pick_tempo_and_necro_mana_wrap() {
+        // 1. Start tempo (`W5`): Turn 0 Yellow gets 1 card + 1-of-2 offer; Turn 1 Blue gets 1 card + 1-of-2 offer.
+        let s0 = MinionsState::with_bid(0).with_spells_wave1(0x1357_2468);
+        {
+            let sp = s0.spells.as_deref().unwrap();
+            assert!(sp.cold.check_conservation());
+            assert_eq!(sp.cold.hand_size(0), 1);
+            assert_eq!(sp.cold.hand_size(1), 0);
+            assert!(sp.cold.offered.is_some());
+        }
+        // Finish Turn 0 (spawn_locked = true): pick offer if distinct, then EndPhase -> Turn 1 Blue.
+        let mut s1 = s0.clone();
+        if let Some((a, b)) = s1.spells.as_deref().unwrap().cold.offered {
+            if a != b {
+                assert!(!Minions::is_legal(&s1, &MinionsMove::EndPhase));
+                s1 = Minions::apply(&s1, &MinionsMove::PickSpell { idx: 0 });
+                assert_eq!(s1.phase, PHASE_SETTLE);
+            }
+        }
+        s1 = Minions::apply(&s1, &MinionsMove::EndPhase);
+        assert_eq!(s1.side, 1);
+        assert_eq!(s1.turn, 1);
+        {
+            let sp1 = s1.spells.as_deref().unwrap();
+            assert!(sp1.cold.check_conservation());
+            assert_eq!(sp1.cold.hand_size(0), 2); // initial 1 + picked 1
+            assert_eq!(sp1.cold.hand_size(1), 1); // Blue's Turn-1 initial card
+            assert!(sp1.cold.offered.is_some());
+        }
+
+        // 2. Debt settles BEFORE PickSpell adds kept card (and discards cantrips too!),
+        //    and empty hand clamps remaining debt to 0 without panicking.
+        let mut sd = spell_sandbox();
+        sd.phase = PHASE_SPAWN;
+        {
+            let sp = sd.spells.as_deref_mut().unwrap();
+            sp.mana = -2;
+            let c = sp.cold_mut();
+            c.offer_mode = true;
+            c.hands[0][SpellId::Weaken.index()] = 1; // only 1 cantrip in hand, debt is 2!
+            c.offered = Some((SpellId::Shield, SpellId::FreezeRay));
+        }
+        // Voluntary DiscardSpell rejects cantrip Weaken!
+        assert!(!Minions::is_legal(
+            &sd,
+            &MinionsMove::DiscardSpell {
+                spell: SpellId::Weaken,
+            }
+        ));
+        let after_pick = Minions::apply(&sd, &MinionsMove::PickSpell { idx: 1 }); // keep FreezeRay, pass Shield
+        {
+            let sp = after_pick.spells.as_deref().unwrap();
+            assert_eq!(sp.mana, 0, "debt settled (1 cantrip discarded + 1 clamped)");
+            assert_eq!(sp.cold.hands[0][SpellId::Weaken.index()], 0);
+            assert_eq!(sp.cold.pub_spent[SpellId::Weaken.index()], 1);
+            assert_eq!(
+                sp.cold.hands[0][SpellId::FreezeRay.index()],
+                1,
+                "newly picked card must NEVER be discarded to pay this turn's debt"
+            );
+            assert_eq!(sp.cold.passed[0][SpellId::Shield.index()], 1);
+            assert_eq!(sp.cold.pub_passed_cnt[0], 1);
+        }
+
+        // 3. `a == b` auto-collapse on direct EndPhase still increments hands, passed, pub_passed_cnt!
+        let mut s_dup = spell_sandbox();
+        s_dup.phase = PHASE_SPAWN;
+        {
+            let c = s_dup.spells.as_deref_mut().unwrap().cold_mut();
+            c.offer_mode = true;
+            c.offered = Some((SpellId::Shield, SpellId::Shield));
+        }
+        assert!(Minions::is_legal(&s_dup, &MinionsMove::EndPhase));
+        let after_dup = Minions::apply(&s_dup, &MinionsMove::EndPhase);
+        {
+            let c = &after_dup.spells.as_deref().unwrap().cold;
+            assert_eq!(c.hands[0][SpellId::Shield.index()], 1);
+            assert_eq!(c.passed[0][SpellId::Shield.index()], 1);
+            assert_eq!(c.pub_passed_cnt[0], 1);
+        }
+
+        // 4. Wave-1 adv_necro_sel uses 7-bit 0x7F mask and allows PickNecro(6) = NECRO_MANA!
+        let mut s_nm = MinionsState::with_bid(0)
+            .with_points_to_win(3)
+            .with_adv_necro_sel(true)
+            .with_spells_wave1(99)
+            .with_necros([NECRO_MANA, NECRO_ARCANE])
+            .with_necros_used([0b011_1111, 0b111_1110]); // + mana(6) => 0x7F; + arcane(0) => 0x7F
+        assert_eq!(s_nm.necros_used, [ALL_ADV_NECROS_WAVE1_MASK; 2]);
+        let after_resign = Minions::apply(&s_nm, &MinionsMove::Resign);
+        assert_eq!(after_resign.necros_used, [0, 0]);
+        assert!(after_resign.necro_pick_pending[1]);
+        let pick_moves = Minions::legal_moves(&after_resign);
+        assert_eq!(pick_moves.len(), 7);
+        assert!(pick_moves.contains(&MinionsMove::PickNecro(6)));
+        let picked = Minions::apply(&after_resign, &MinionsMove::PickNecro(6));
+        assert_eq!(picked.necros[1], NECRO_MANA);
+        assert!(picked.side_has_inf_mana(1));
+        // Wrap test: non-spell still has 6 choices.
+        s_nm.spells_enabled = false;
+        s_nm.spells = None;
+        assert_eq!(s_nm.adv_necro_count(), 6);
+    }
+
+    #[test]
+    fn dmg_hi_over_31_rotated_zero_leak_hash_and_v8_wire_roundtrip() {
+        let mut s = spell_sandbox();
+        let att1 = idx(3, 2);
+        let att2 = idx(3, 4);
+        let target = idx(3, 3);
+        s.cells[att1 as usize] = encode_cell(0, Unit::SKELETON); // 5 dmg
+        s.cells[att2 as usize] = encode_cell(0, Unit::SKELETON); // 5 dmg
+        s.cells[target as usize] = encode_cell(1, Unit::slot(5)); // Gargoyle def 7
+        // Stack 3 Shields on Gargoyle: def = 7 << 3 = 56 (> 31!).
+        let base_g = s.stats_for(1, Unit::slot(5));
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            for _ in 0..3 {
+                sp.unit_durs[target as usize].apply_spell(&base_g, SpellId::Shield);
+            }
+            sp.has_any_dur = true;
+            sp.dmg_hi[target as usize] = 48; // already took 48 dmg (> 31!)
+            sp.mana = -1;
+            sp.mana_drains = [1, 2];
+            let c = sp.cold_mut();
+            c.hands[0][SpellId::Shield.index()] = 2;
+            c.hands[1][SpellId::FreezeRay.index()] = 1;
+            c.passed[0][SpellId::Weaken.index()] = 1;
+            c.passed[1][SpellId::Drain.index()] = 1;
+            c.pub_passed_cnt = [1, 1];
+            c.offered = Some((SpellId::Protection, SpellId::Shackle));
+        }
+        assert_eq!(s.effective_stats_at(target).defense, 56);
+        assert_eq!(s.damage_on(target), 48);
+
+        // First Skeleton hits for 5 -> 53 < 56 (survives with dmg_hi = 53!).
+        let s1 = Minions::apply(
+            &s,
+            &MinionsMove::Attack {
+                from: att1,
+                to: target,
+            },
+        );
+        assert!(s1.piece_at(target).is_some());
+        assert_eq!(s1.damage_on(target), 53);
+
+        // Second Skeleton hits for 5 -> 58 >= 56 (kills Gargoyle and clears unit_durs/dmg_hi!).
+        let s2 = Minions::apply(
+            &s1,
+            &MinionsMove::Attack {
+                from: att2,
+                to: target,
+            },
+        );
+        assert!(s2.piece_at(target).is_none());
+        assert_eq!(s2.damage_on(target), 0);
+        assert_eq!(
+            s2.spells.as_deref().unwrap().unit_durs[target as usize],
+            UnitDur::EMPTY
+        );
+
+        // `rotated()` involution & exact field swapping/rotation!
+        let r1 = s1.rotated();
+        assert_eq!(r1.damage_on(rot(target as usize) as u8), 53);
+        {
+            let sp_orig = s1.spells.as_deref().unwrap();
+            let sp_rot = r1.spells.as_deref().unwrap();
+            assert_eq!(sp_rot.cold.hands[0], sp_orig.cold.hands[1]);
+            assert_eq!(sp_rot.cold.hands[1], sp_orig.cold.hands[0]);
+            assert_eq!(sp_rot.cold.passed[0], sp_orig.cold.passed[1]);
+            assert_eq!(sp_rot.cold.pub_passed_cnt, [sp_orig.cold.pub_passed_cnt[1], sp_orig.cold.pub_passed_cnt[0]]);
+            assert_eq!(sp_rot.mana_drains, [sp_orig.mana_drains[1], sp_orig.mana_drains[0]]);
+            assert_eq!(
+                sp_rot.unit_durs[rot(target as usize)],
+                sp_orig.unit_durs[target as usize]
+            );
+        }
+        assert_eq!(r1.rotated(), s1);
+
+        // Split hashing (`W4`): mutating hidden opponent fields does NOT change `obs_hash` or `pos_key`,
+        // DOES change full `key()`, and `spawn_phase_key` skips `dmg_hi`!
+        let mut s_hidden = s1.clone();
+        {
+            let c = s_hidden.spells.as_deref_mut().unwrap().cold_mut();
+            c.hands[1][SpellId::FreezeRay.index()] = 0;
+            c.hands[1][SpellId::Nerf.index()] = 1; // same opp_hand_size!
+            c.passed[1][SpellId::Drain.index()] = 0;
+            c.passed[1][SpellId::Weaken.index()] = 1; // same pub_passed_cnt[1]!
+            c.deck_seed ^= 0x5555_AAAA;
+        }
+        assert_eq!(s1.observable_spell_view(), s_hidden.observable_spell_view());
+        assert_eq!(s1.obs_hash(), s_hidden.obs_hash());
+        assert_eq!(s1.pos_key(), s_hidden.pos_key());
+        assert_ne!(s1.key(), s_hidden.key());
+
+        let mut s_dmg2 = s1.clone();
+        s_dmg2.spells.as_deref_mut().unwrap().dmg_hi[target as usize] = 55;
+        assert_eq!(s1.spawn_phase_key(), s_dmg2.spawn_phase_key());
+        assert_ne!(s1.key(), s_dmg2.key());
+
+        // V8 wire roundtrip + move encode/decode roundtrip!
+        let wire = Minions::encode_state(&s1);
+        let decoded = Minions::decode_state(&wire).expect("valid v8 state");
+        assert_eq!(decoded, s1);
+        assert_eq!(decoded.key(), s1.key());
+
+        for mv in [
+            MinionsMove::CastSpell {
+                spell: SpellId::Shield,
+                target,
+            },
+            MinionsMove::CastSpell {
+                spell: SpellId::ManaWell,
+                target: NO_CELL,
+            },
+            MinionsMove::DiscardSpell {
+                spell: SpellId::FreezeRay,
+            },
+            MinionsMove::PickSpell { idx: 0 },
+            MinionsMove::PickSpell { idx: 1 },
+            MinionsMove::PickNecro(6),
+        ] {
+            let b = Minions::encode_move(&mv);
+            assert_eq!(Minions::decode_move(&b).unwrap(), mv);
+            assert_eq!(mv.rotated().rotated(), mv);
+        }
+
+        // B2: `with_necros([NECRO_MANA, ...]).with_spells_wave1(...)` builder order must
+        // re-sync `necros_used` bit `1 << 6` and survive V8 encode/decode round-trip!
+        let s_builder = MinionsState::with_bid(0)
+            .with_necros([NECRO_MANA, NECRO_BASIC])
+            .with_spells_wave1(0xB2B2);
+        assert_eq!(s_builder.necros_used[0] & (1 << 6), 1 << 6);
+        let wire_b2 = Minions::encode_state(&s_builder);
+        assert_eq!(Minions::decode_state(&wire_b2).unwrap(), s_builder);
+
+        let s_builder_empty = MinionsState::with_bid(0)
+            .with_necros([NECRO_BASIC, NECRO_MANA])
+            .with_spells_empty_hands(WAVE1_SPELL_MASK, true, 0xB2B3);
+        assert_eq!(s_builder_empty.necros_used[1] & (1 << 6), 1 << 6);
+        let wire_b2e = Minions::encode_state(&s_builder_empty);
+        assert_eq!(Minions::decode_state(&wire_b2e).unwrap(), s_builder_empty);
     }
 }
