@@ -34,7 +34,7 @@ use crate::cdf::Dist;
 
 use crate::game::{match_equity_state, MinionsMove, MAX_TURNS};
 use crate::lattice::{
-    keep_sink_trunks, necro_kill_min_rebate, resign_pareto_frontier, set_nnue_walk_tl,
+    keep_sink_trunks_at, necro_kill_min_rebate, resign_pareto_frontier, set_nnue_walk_tl,
     set_spawn_inherit_tl, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut, NONE,
 };
 use crate::lview::{decl_state, NET_SLOTS_V46};
@@ -2480,10 +2480,8 @@ impl Tier1 {
                     nd.synth_necro_checked = false;
                     nd.synth_resign_checked = false;
                 }
-                if y == x {
-                    if let Some(l) = nd.lattice.as_mut() {
-                        l.set_root_lattice(true);
-                    }
+                if let Some(l) = nd.lattice.as_mut() {
+                    l.set_root_lattice(y == x);
                 }
                 nodes.push(nd);
             }
@@ -8362,6 +8360,7 @@ impl Tier1 {
                     rl
                 } else {
                     let mut il = Lattice::new_unpooled(nd.state.clone())?;
+                    il.set_root_lattice(false);
                     il.post_cache_cap = 128;
                     il
                 };
@@ -8958,7 +8957,6 @@ impl Tier1 {
             };
             let async_eval = self.params.async_eval;
             let (res, n_rows0, n_rows1, t_eval) = {
-                let keep_st = keep_sink_trunks();
                 let mut ex = Vec::with_capacity(slot_ranges.len() + decls.len());
                 let mut states = Vec::new();
                 let mut state_trunks = Vec::new();
@@ -8976,7 +8974,7 @@ impl Tier1 {
                         }
                         R::Sink(t, n) => {
                             states.push(self.lattice(t).nodes[n as usize].state());
-                            state_trunks.push(keep_st);
+                            state_trunks.push(keep_sink_trunks_at(t == 0));
                         }
                         R::Energy(_, _) => {}
                         R::Node(t) => {
@@ -9383,7 +9381,6 @@ impl Tier1 {
             Vec::new()
         };
         let (p, n_rows0, n_rows1) = {
-            let keep_st = keep_sink_trunks();
             let mut ex = Vec::with_capacity(slots.len());
             let mut states = Vec::new();
             let mut state_trunks = Vec::new();
@@ -9400,7 +9397,7 @@ impl Tier1 {
                     }
                     R::Sink(t, n) => {
                         states.push(self.lattice(t).nodes[n as usize].state());
-                        state_trunks.push(keep_st);
+                        state_trunks.push(keep_sink_trunks_at(t == 0));
                     }
                     R::Energy(_, _) => {}
                     R::Node(t) => {

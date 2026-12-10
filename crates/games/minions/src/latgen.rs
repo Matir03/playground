@@ -66,8 +66,9 @@ use crate::game::{
     STATE_BYTES_V6,
 };
 use crate::lattice::{
-    keep_sink_trunks, necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval,
-    Need, Pending, Rooted, RootedParams, T2Record, Trunk, Walk, WalkParams, NONE,
+    keep_sink_trunks, keep_sink_trunks_at, necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode,
+    Lattice, LatticeEval, Need, Pending, Rooted, RootedParams, T2Record, Trunk, Walk, WalkParams,
+    NONE,
 };
 use crate::lattice_ort::{eval_arb_roster, eval_lview_v2_opt};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
@@ -4537,8 +4538,9 @@ impl Worker<'_> {
                 if timed_out {
                     self.c.rooted_timed_out.fetch_add(1, Relaxed);
                     r.abandoned = true;
-                    // Recover valid descents already completed before timeout instead of discarding them.
-                    if r.record.is_none() && !r.sinks().is_empty() {
+                    // Recover valid descents already completed before timeout instead of discarding them
+                    // (require >= 16 completed descents so noisy low-sample partial records aren't emitted).
+                    if r.record.is_none() && r.sinks().len() >= 16 {
                         r.record = lat.rooted_record_from(r.at, r.sinks(), &self.cfg.rooted, false);
                         if self.cfg.rooted.mean_too && r.record_mean.is_none() {
                             r.record_mean =
@@ -4610,7 +4612,7 @@ impl Worker<'_> {
                     // The rank pass takes this search's slot and starts the
                     // next one when it ends (no pile-up of passes).
                     let mut next: Vec<Task> = Vec::new();
-                    if self.cfg.rank_visits == 0 || sinks.is_empty() {
+                    if timed_out || self.cfg.rank_visits == 0 || sinks.is_empty() {
                         next.extend(self.next_rooted_after(lat, group_keys, *group_witness)?);
                     } else {
                         if !group_keys.is_empty() {
@@ -7628,7 +7630,10 @@ impl Worker<'_> {
                     if n == NONE {
                         (s.nodes[t1 as usize].state(), true)
                     } else {
-                        (s.lattice(t1).nodes[n as usize].state(), keep_st)
+                        (
+                            s.lattice(t1).nodes[n as usize].state(),
+                            keep_sink_trunks_at(t1 == 0),
+                        )
                     }
                 }
                 (
