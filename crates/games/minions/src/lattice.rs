@@ -68,11 +68,13 @@ use crate::tally::{
     EAGE as TALLY_EAGE, LIVE as TALLY_LIVE, PROF as TALLY_PROF, WCLS as TALLY_WCLS,
     WINH as TALLY_WINH,
 };
+#[cfg(test)]
+use crate::turn::NO_NECRO_PICK;
 use crate::turn::{
     kill_damage_against, move_dest_opt, offset_index, TurnSpec, MOVE_EXILE, MOVE_OFF, NO_MOVE,
     N_MOVE_CHOICES, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
-use crate::units::{Attack, NecroSpec, Unit, BUYABLE, NUM_BUYABLE, NUM_UNITS};
+use crate::units::{Attack, NecroSpec, Unit, BUYABLE, NUM_BUYABLE, NUM_UNITS, N_ADV_NECROS};
 
 /// Time profile (ns) of the lattice's CPU work: prepare (children and
 /// witnesses), stats scans, child creation, the bridge's child views; and
@@ -1358,10 +1360,10 @@ fn spec_arr(t: &mut TurnSpec, a: usize) -> &mut [u8; NUM_CELLS] {
     }
 }
 
-/// (2026-11-16) A witness's bytes, for whole-spec compares (one memcmp instead of one per array).
+/// (2026-11-16) A witness's board-array bytes, for whole-spec compares (one memcmp instead of one per array).
 #[inline]
 fn spec_bytes(s: &TurnSpec) -> &[u8; 3 * NUM_CELLS] {
-    s.as_bytes()
+    s.board_bytes()
 }
 
 /// [`spec_diff`] against `base` with one byte overridden (`(array, cell, value)`; arrays moves, targets, spawns);
@@ -2922,8 +2924,30 @@ fn stage_code(s: Stage) -> u32 {
         Stage::Fates => 0,
         Stage::Moves => 1,
         Stage::Spawns => 2,
-        Stage::Terminal => 3,
+        Stage::Terminal | Stage::PickNecro => 3,
     }
+}
+
+/// Unified turn-sink predicate for a lattice rooted at `(start_stage, start_flipped)`.
+///
+/// A child state is a sink iff it is `Stage::Terminal`, the side to move flipped, or
+/// the lattice is a 1-level `Stage::PickNecro` micro-turn and the child advanced out
+/// of `Stage::PickNecro` (staying on the same side with the chosen advanced Necromancer).
+#[inline]
+pub(crate) fn is_turn_sink_parts(
+    start_stage: Stage,
+    start_flipped: bool,
+    stage: Stage,
+    flipped: bool,
+) -> bool {
+    stage == Stage::Terminal
+        || flipped != start_flipped
+        || (start_stage == Stage::PickNecro && stage != Stage::PickNecro)
+}
+
+#[inline]
+pub(crate) fn is_turn_sink(start_stage: Stage, start_flipped: bool, st: &StepState) -> bool {
+    is_turn_sink_parts(start_stage, start_flipped, st.stage, st.flipped)
 }
 
 /// Resettable bump arena backing [`CommitIndex`] and [`KidIndex`] posting lists (replaces
@@ -3939,7 +3963,7 @@ fn inherit_stage(st: Stage) -> bool {
         Stage::Fates => m[0],
         Stage::Moves => m[1],
         Stage::Spawns => m[2],
-        Stage::Terminal => false,
+        Stage::Terminal | Stage::PickNecro => false,
     }
 }
 
@@ -4134,6 +4158,7 @@ struct NecroKey {
     roster_hash: u64,
     avail: [u32; 2],
     necros: [NecroSpec; 2],
+    necro_pick_pending: [bool; 2],
 }
 
 impl NecroKey {
@@ -4151,6 +4176,7 @@ impl NecroKey {
             roster_hash: s.roster.hash64,
             avail: s.avail,
             necros: s.necros,
+            necro_pick_pending: s.necro_pick_pending,
         }
     }
 }
@@ -4353,7 +4379,10 @@ fn replay_necro_kill_on_probe(
 /// `necro_kill` / `exact_realize` stop immediately on Necromancer death, then replays
 /// the best action sequence on `base` to produce the exact post-reset state (`S_fresh`).
 pub fn necro_kill_min_rebate(base: &MinionsState) -> Option<ResetParetoPoint> {
-    if Minions::outcome(base).is_terminal() || base.phase != PHASE_ATTACK {
+    if Minions::outcome(base).is_terminal()
+        || base.phase != PHASE_ATTACK
+        || base.necro_pick_pending[base.side as usize]
+    {
         return None;
     }
     let flipped = base.side != 0;
@@ -4760,6 +4789,7 @@ pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
     let opp = 1 - base.side as usize;
     if Minions::outcome(base).is_terminal()
         || base.post_reset_same_turn
+        || base.necro_pick_pending[base.side as usize]
         || base.scores[opp] + 1 >= base.points_to_win
     {
         return Vec::new();
@@ -5485,6 +5515,24 @@ impl Lattice {
             l.terminal = Some(start.terminal_value());
             return Ok(l);
         }
+        if start.stage == Stage::PickNecro {
+            let c = start.friends[0];
+            l.var_of[c as usize] = 0;
+            l.cell_of[0] = c;
+            l.n_f = 0;
+            l.n_fm = 0;
+            l.pool_words = 1;
+            l.wit0 = TurnSpec::empty();
+            let root_key = Key::default();
+            l.idx_root_mask = root_key.mask;
+            l.idx_root_key = root_key;
+            let kind = l.classify(&start);
+            let node = LNode::new(root_key, PooledState::new(start), kind);
+            l.push_node(node);
+            tally_add_signed(TALLY_LIVE + 1, 1);
+            l.index.insert(&l.nodes, root_key, 0);
+            return Ok(l);
+        }
         let root = match necro_kill(&start) {
             Ok(end) => {
                 l.terminal = Some(for_root(&start, &end, end.terminal_value()));
@@ -5763,7 +5811,7 @@ impl Lattice {
     fn classify(&self, s: &StepState) -> Kind {
         if s.invalid {
             Kind::Dead
-        } else if s.is_terminal() || s.flipped != self.start.flipped {
+        } else if is_turn_sink(self.start.stage, self.start.flipped, s) {
             Kind::Sink
         } else {
             Kind::Inner
@@ -5851,6 +5899,17 @@ impl Lattice {
         let pn = &self.nodes[p as usize];
         let kid = pn.kids[k];
         let (wit, same_wit) = pn.kid_witness_and_same(k);
+        if pn.stage == Stage::PickNecro {
+            let key = pn.key.with(kid.var as usize, kid.choice);
+            let st = pn
+                .state()
+                .lattice_child_at_pooled_same(Some(kid.cell), kid.choice, &wit, same_wit);
+            debug_assert!(
+                is_turn_sink(self.start.stage, self.start.flipped, &st),
+                "Stage::PickNecro lattice must have depth 1"
+            );
+            return Ok((key, st));
+        }
         if self.canon_spawns {
             return canon_child_state(
                 pn.state(),
@@ -6021,7 +6080,7 @@ impl Lattice {
             // A complete turn keeps its state while it may still be read by Tier 1;
             // dead unreturned sinks (`lp_n == 0 && value.is_none()`, e.g. `TAKE_ON_ARRIVAL`)
             // were never handed to Tier 1 and are safe to evict.
-            let turn = nd.stage == Stage::Terminal || nd.flipped != self.start.flipped;
+            let turn = is_turn_sink_parts(self.start.stage, self.start.flipped, nd.stage, nd.flipped);
             let evict_turn = turn && nd.kind == Kind::Dead && nd.lp_n == 0 && nd.value.is_none();
             let ok = nd.st.is_some()
                 && (!turn || evict_turn)
@@ -6060,8 +6119,7 @@ impl Lattice {
             || !nd.expanded
             || nd.busy
             || nd.pinned()
-            || nd.stage == Stage::Terminal
-            || nd.flipped != self.start.flipped
+            || is_turn_sink_parts(self.start.stage, self.start.flipped, nd.stage, nd.flipped)
         {
             return;
         }
@@ -6120,7 +6178,12 @@ impl Lattice {
             let len = self.nodes.len() as u32;
             for n in 1..len {
                 let nd = &self.nodes[n as usize];
-                let turn = nd.stage == Stage::Terminal || nd.flipped != self.start.flipped;
+                let turn = is_turn_sink_parts(
+                    self.start.stage,
+                    self.start.flipped,
+                    nd.stage,
+                    nd.flipped,
+                );
                 let evict_turn =
                     turn && nd.kind == Kind::Dead && nd.lp_n == 0 && nd.value.is_none();
                 if nd.st.is_some()
@@ -6940,6 +7003,42 @@ impl Lattice {
                 };
                 Ok(alive)
             }
+            Stage::PickNecro => {
+                let c = st.friends[0];
+                let avail = st.base.avail_adv_necros_mask(0);
+                let n_kids = avail.count_ones() as usize;
+                let arena = &mut self.arena;
+                let mut kids_av = ArenaVec::with_capacity(arena, n_kids);
+                for ch in 0..N_ADV_NECROS as u8 {
+                    if (avail & (1u8 << ch)) != 0 {
+                        kids_av.push(
+                            arena,
+                            Kid {
+                                var: 0,
+                                choice: ch,
+                                cell: c,
+                                dead: false,
+                                logp: 0.0,
+                                v: 0.0,
+                                node: NONE,
+                            },
+                        );
+                    }
+                }
+                let node = &mut self.nodes[n as usize];
+                node.st = Some(st);
+                node.kids = kids_av;
+                node.kvars = if n_kids > 0 { kbit(0) } else { 0 };
+                node.wit_tbl = null_mut();
+                tally_add_signed(TALLY_LIVE + 2, n_kids as i64 - old_kids.len() as i64);
+                tally_add_signed(TALLY_LIVE + 3, -(old_wit_ex as i64));
+                let alive = if old_kids.is_empty() {
+                    n_kids > 0
+                } else {
+                    self.merge_partial_kids(n, &old_kids)
+                };
+                Ok(alive)
+            }
             Stage::Terminal => {
                 self.nodes[n as usize].st = Some(st);
                 Ok(false)
@@ -7580,6 +7679,7 @@ impl Lattice {
             kid,
             wit,
             same_wit,
+            start_stage: self.start.stage,
             start_flipped: self.start.flipped,
             var_of: self.var_of,
             n_fm: self.n_fm,
@@ -8777,8 +8877,12 @@ impl Lattice {
                             self.taken_nodes.contains(&k.node)
                                 || cn.lp_n > 0
                                 || (cn.kind == Kind::Dead
-                                    && (cn.stage == Stage::Terminal
-                                        || cn.flipped != self.start.flipped))
+                                    && is_turn_sink_parts(
+                                        self.start.stage,
+                                        self.start.flipped,
+                                        cn.stage,
+                                        cn.flipped,
+                                    ))
                         }));
                 if was_taken && self.nodes[x as usize].kind == Kind::Inner {
                     // Taken, not infeasible: no nogood; still walkable by
@@ -8809,7 +8913,12 @@ impl Lattice {
                 self.scache_remove(x);
                 if evict_level() >= 1 && !self.evict_off {
                     let nd = &self.nodes[x as usize];
-                    let turn = nd.stage == Stage::Terminal || nd.flipped != self.start.flipped;
+                    let turn = is_turn_sink_parts(
+                        self.start.stage,
+                        self.start.flipped,
+                        nd.stage,
+                        nd.flipped,
+                    );
                     let evict_turn = turn && nd.lp_n == 0 && nd.value.is_none();
                     if (!turn || evict_turn) && nd.st.is_some() {
                         self.evict_state(x);
@@ -9610,7 +9719,9 @@ impl Lattice {
                         continue;
                     }
                     let raw = touched[t];
-                    let need_stage = if mv < self.n_f {
+                    let need_stage = if self.start.stage == Stage::PickNecro {
+                        3u32
+                    } else if mv < self.n_f {
                         0u32
                     } else if mv < self.n_fm {
                         1u32
@@ -10149,7 +10260,9 @@ impl Lattice {
                         return;
                     }
                     let mv = miss.trailing_zeros() as usize;
-                    let need_stage = if mv < self.n_f {
+                    let need_stage = if self.start.stage == Stage::PickNecro {
+                        3u32
+                    } else if mv < self.n_f {
                         0u32
                     } else if mv < self.n_fm {
                         1u32
@@ -11200,7 +11313,7 @@ impl Lattice {
             Stage::Fates => 1,
             Stage::Moves => 2,
             Stage::Spawns => 4,
-            Stage::Terminal => 0,
+            Stage::Terminal | Stage::PickNecro => return false,
         };
         self.quick_stages == 0 || self.quick_stages & bit != 0
     }
@@ -11322,7 +11435,7 @@ impl Lattice {
                 return Ok(QuickStep::Missing);
             }
             Stage::Spawns if usize::from(var) < self.n_fm => return Ok(QuickStep::Missing),
-            Stage::Terminal => return Ok(QuickStep::Dead),
+            Stage::Terminal | Stage::PickNecro => return Ok(QuickStep::Dead),
             _ => {}
         }
         let fm = matches!(stage, Stage::Fates | Stage::Moves);
@@ -11761,7 +11874,7 @@ impl Lattice {
                 }
                 Ok(QuickStep::Kid(k))
             }
-            Stage::Terminal => Ok(QuickStep::Dead),
+            Stage::Terminal | Stage::PickNecro => Ok(QuickStep::Dead),
         }
     }
 
@@ -12424,7 +12537,7 @@ impl Lattice {
     /// In the spawn phase (moves all decided), picks by PUCT (with spawn MRV in take mode).
     fn follow_kid(&mut self, n: u32, c_puct: f32) -> Result<Option<usize>> {
         let stage = self.nodes[n as usize].stage;
-        if matches!(stage, Stage::Spawns | Stage::Terminal) {
+        if matches!(stage, Stage::Spawns | Stage::Terminal | Stage::PickNecro) {
             FEV.with(|c| c.set(4));
             if self.take_mode && stage == Stage::Spawns && follow_exclude() {
                 if self.follow_spawn_mrv && !self.canon_spawns {
@@ -14752,6 +14865,9 @@ impl Lattice {
     /// along `path` (backfilling all 3 slots in O(1) via `find` for mutant/burst
     /// sinks or reused descents whose `path` started past earlier boundaries).
     pub fn sink_prefixes(&self, path: &[(u32, u16)], sink: u32) -> [u32; 3] {
+        if self.start.stage == Stage::PickNecro {
+            return [NONE; 3];
+        }
         let mut out = [NONE; 3];
         for x in path.iter().map(|e| e.0).chain(once(sink)) {
             let st = self.nodes[x as usize].stage;
@@ -15051,7 +15167,7 @@ impl Lattice {
         if terminal && base.winner == 0 && !base.at_turn_cap() {
             return None;
         }
-        if !terminal && flipped == self.start.flipped {
+        if !terminal && flipped == self.start.flipped && self.start.stage != Stage::PickNecro {
             return None;
         }
         let base_key = base.key();
@@ -16325,7 +16441,7 @@ impl Lattice {
                     Stage::Fates => p.min_fates,
                     Stage::Moves => p.min_moves,
                     Stage::Spawns => p.min_spawns,
-                    Stage::Terminal => 0,
+                    Stage::Terminal | Stage::PickNecro => 0,
                 };
                 let min_k = if stage_min > 0 {
                     stage_min
@@ -16336,7 +16452,7 @@ impl Lattice {
                     Stage::Fates => p.cap_fates,
                     Stage::Moves => p.cap_moves,
                     Stage::Spawns => p.cap_spawns,
-                    Stage::Terminal => 0,
+                    Stage::Terminal | Stage::PickNecro => 0,
                 };
                 if p.cap_rotate
                     && stage_cap > 0
@@ -17124,6 +17240,7 @@ pub struct ChildJob {
     kid: Kid,
     wit: TurnSpec,
     same_wit: Option<bool>,
+    start_stage: Stage,
     start_flipped: bool,
     var_of: [u8; NUM_CELLS],
     n_fm: usize,
@@ -17146,7 +17263,17 @@ pub struct ChildNode {
 pub fn child_compute(j: &ChildJob) -> ChildOut {
     tally::tick();
     let kid = j.kid;
-    let (key, st) = if j.canon_spawns {
+    let (key, st) = if j.pst.stage == Stage::PickNecro {
+        let key = j.pkey.with(kid.var as usize, kid.choice);
+        let st = j
+            .pst
+            .lattice_child_at_pooled_same(Some(kid.cell), kid.choice, &j.wit, j.same_wit);
+        debug_assert!(
+            is_turn_sink(j.start_stage, j.start_flipped, &st),
+            "Stage::PickNecro child_compute must produce a turn sink"
+        );
+        (key, st)
+    } else if j.canon_spawns {
         canon_child_state(
             &j.pst,
             j.pkey,
@@ -17198,7 +17325,7 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
     };
     let kind = if st.invalid {
         Kind::Dead
-    } else if st.is_terminal() || st.flipped != j.start_flipped {
+    } else if is_turn_sink(j.start_stage, j.start_flipped, &st) {
         Kind::Sink
     } else {
         Kind::Inner
@@ -17672,6 +17799,17 @@ fn prep_compute_inner(
             }
             wits.push(w);
         }
+        Stage::PickNecro => {
+            let c = st.friends[0];
+            let avail = st.base.avail_adv_necros_mask(0);
+            for ch in 0..N_ADV_NECROS as u8 {
+                if (avail & (1u8 << ch)) != 0 {
+                    kids.push(kid(0, ch, c));
+                    wloc.push((0, SAME_WIT));
+                }
+            }
+            wits.push(Vec::new());
+        }
         Stage::Terminal => {}
     }
     PrepOut {
@@ -17705,7 +17843,12 @@ pub(crate) mod tests {
     /// Witness diffs round-trip at every array position (10x10 indices pass 255).
     #[test]
     fn spec_diff_roundtrip() {
-        let base = TurnSpec { moves: [0; NUM_CELLS], targets: [0; NUM_CELLS], spawns: [0; NUM_CELLS] };
+        let base = TurnSpec {
+            moves: [0; NUM_CELLS],
+            targets: [0; NUM_CELLS],
+            spawns: [0; NUM_CELLS],
+            necro_pick: NO_NECRO_PICK,
+        };
         for a in 0..3 {
             for c in 0..NUM_CELLS {
                 let mut w = base;
@@ -18212,7 +18355,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn check_stats(l: &mut Lattice) {
+    pub(crate) fn check_stats(l: &mut Lattice) {
         let ids: Vec<u32> = (0..l.nodes.len() as u32)
             .filter(|&i| l.nodes[i as usize].expanded && l.nodes[i as usize].kind != Kind::Dead)
             .collect();

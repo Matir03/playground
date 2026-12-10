@@ -6355,6 +6355,7 @@ pub fn query_of(root: &Root, s: &StepState) -> Query {
         Stage::Fates => (s.idx, 0),
         Stage::Moves => (s.enemies.len(), s.idx),
         Stage::Spawns | Stage::Terminal => (s.enemies.len(), s.friends.len()),
+        Stage::PickNecro => (0, 0),
     };
     for &c in &s.enemies[..nf] {
         let e = root.enemy_at[c as usize] as usize;
@@ -6407,6 +6408,9 @@ struct CtxBaseEntry {
     key: u128,
     side: u8,
     necros: [NecroSpec; 2],
+    adv_necro_sel: bool,
+    necros_used: [u8; 2],
+    necro_pick_pending: [bool; 2],
     avail: [u32; 2],
     roster_hash: u64,
     graveyards: Bb,
@@ -6420,6 +6424,9 @@ impl CtxBaseEntry {
     fn matches(&self, base: &MinionsState) -> bool {
         self.side == base.side
             && self.necros == base.necros
+            && self.adv_necro_sel == base.adv_necro_sel
+            && self.necros_used == base.necros_used
+            && self.necro_pick_pending == base.necro_pick_pending
             && self.avail == base.avail
             && self.roster_hash == base.roster.hash64
             && self.graveyards == base.graveyards
@@ -6434,6 +6441,9 @@ impl CtxBaseEntry {
             key,
             side: base.side,
             necros: base.necros,
+            adv_necro_sel: base.adv_necro_sel,
+            necros_used: base.necros_used,
+            necro_pick_pending: base.necro_pick_pending,
             avail: base.avail,
             roster_hash: base.roster.hash64,
             graveyards: base.graveyards,

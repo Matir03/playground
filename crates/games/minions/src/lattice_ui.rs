@@ -74,7 +74,7 @@ use crate::game::{encode_cell, ADJ_WINDOW, PHASE_SPAWN};
 use crate::game::{Minions, MinionsMove, MinionsState, BID_MAX, BID_MIN, MAX_TURNS, PHASE_ATTACK};
 #[cfg(test)]
 use crate::lattice::{necro_kill, ExpandOut, ExpandReq, Pending, ValueOut};
-use crate::lattice::{Key, Kind, LNode, Lattice, LatticeEval, NONE};
+use crate::lattice::{is_turn_sink_parts, Key, Kind, LNode, Lattice, LatticeEval, NONE};
 #[cfg(test)]
 use crate::lattice_ort::OrtLatticeEval;
 #[cfg(test)]
@@ -88,7 +88,7 @@ use crate::tier1::{
 };
 use crate::tier1::{edge_v, origin_str, SpecialTurn, T1Node, T1Params, Tier1};
 use crate::tree_save::{board_of, hex, unhex};
-use crate::units::Unit;
+use crate::units::{Unit, ADV_NECRO_NAMES};
 use playground_core::Game;
 
 /// The seat's player, set by `serve --lattice-net`.
@@ -715,6 +715,10 @@ fn format_actions_label(real: &MinionsState, actions: &[MinionsMove]) -> String 
                 let u = s.piece_at(at).map_or('?', |(sd, u)| letter(sd, u));
                 format!("✕{u}{}", cell_name(at))
             }
+            MinionsMove::PickNecro(slot) => {
+                let name = ADV_NECRO_NAMES.get(slot as usize).copied().unwrap_or("?");
+                format!("pick {name}")
+            }
         };
         if !t.is_empty() {
             out.push(t);
@@ -771,7 +775,8 @@ fn summary(s: &Search) -> Value {
 }
 
 fn is_sink_node(l: &Lattice, nd: &LNode) -> bool {
-    nd.kind == Kind::Sink || nd.stage == Stage::Terminal || nd.flipped != l.start.flipped
+    nd.kind == Kind::Sink
+        || is_turn_sink_parts(l.start.stage, l.start.flipped, nd.stage, nd.flipped)
 }
 
 fn taken_sink_keys(l: &Lattice) -> Vec<Key> {
@@ -988,6 +993,9 @@ fn t1_node(s: &Search, tn: u32, k: u32) -> Result<Value> {
         "points_to_win": rb.points_to_win,
         "spawn_locked": rb.spawn_locked,
         "post_reset_same_turn": rb.post_reset_same_turn,
+        "adv_necro_sel": rb.adv_necro_sel,
+        "necros_used": rb.necros_used,
+        "necro_pick_pending": rb.necro_pick_pending,
         "board": board_hex(&rb),
         "terminal": nd.terminal,
         "chosen": (tn == 0).then_some(s.chosen).flatten(),
@@ -1010,6 +1018,7 @@ fn stage_name(s: Stage) -> &'static str {
         Stage::Moves => "moves",
         Stage::Spawns => "spawns",
         Stage::Terminal => "complete",
+        Stage::PickNecro => "pick_necro",
     }
 }
 
@@ -1186,6 +1195,15 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
                 "mv_hex": mv_hex,
             })
         }
+        MinionsMove::PickNecro(slot) => {
+            let name = ADV_NECRO_NAMES.get(slot as usize).copied().unwrap_or("?");
+            json!({
+                "type": "pick_necro",
+                "slot": slot,
+                "necro": name,
+                "mv_hex": mv_hex,
+            })
+        }
     }
 }
 
@@ -1204,20 +1222,35 @@ fn plan_json_with_eval(s: &Search, eval_opt: Option<&dyn LatticeEval>) -> Result
         let ch_pick = &t.nodes[c as usize];
         let mut actions = node_turn_actions(&s.real, ch_pick)?;
         let mut label = turn_label_node(&t.nodes[0].state, ch_pick);
-        if ch_pick.same_side {
-            let mut s_fresh = s.real.clone();
-            for mv in &actions {
-                s_fresh = Minions::apply(&s_fresh, mv);
+        let fallback_step = |st: &MinionsState| -> (Vec<MinionsMove>, String) {
+            if st.necro_pick_pending[st.side as usize] {
+                let slot = st.first_avail_adv_necro(st.side);
+                let name = ADV_NECRO_NAMES.get(slot as usize).copied().unwrap_or("?");
+                (vec![MinionsMove::PickNecro(slot)], format!("pick {name}"))
+            } else {
+                (vec![MinionsMove::EndPhase], "pass".to_string())
             }
-            if !Minions::outcome(&s_fresh).is_terminal() && s_fresh.side == s.real.side {
-                let phase_b = if let Some(&c2) = ch_pick.children.iter().max_by(|&&a, &&b| {
+        };
+        let mut s_fresh = s.real.clone();
+        for mv in &actions {
+            s_fresh = Minions::apply(&s_fresh, mv);
+        }
+        let mut cur_in_t: Option<u32> = Some(c);
+        let mut hops = 0u8;
+        while !Minions::outcome(&s_fresh).is_terminal()
+            && s_fresh.side == s.real.side
+            && hops < 4
+        {
+            hops += 1;
+            let (hop_acts, hop_lbl, next_in_t) = if let Some(cid) = cur_in_t {
+                if let Some(&c2) = t.nodes[cid as usize].children.iter().max_by(|&&a, &&b| {
                     let (na, nb) = (&t.nodes[a as usize], &t.nodes[b as usize]);
                     na.n.cmp(&nb.n)
                         .then_with(|| na.q_for_parent().total_cmp(&nb.q_for_parent()))
                 }) {
                     let b_acts = node_turn_actions(&s_fresh, &t.nodes[c2 as usize])?;
                     let b_lbl = format_actions_label(&s_fresh, &b_acts);
-                    (b_acts, b_lbl)
+                    (b_acts, b_lbl, Some(c2))
                 } else if let Some(ev) = eval_opt {
                     let st_b = StepState::begin(&s_fresh, 0);
                     let mut tb = Tier1::new(st_b, s.params.clone());
@@ -1226,9 +1259,10 @@ fn plan_json_with_eval(s: &Search, eval_opt: Option<&dyn LatticeEval>) -> Result
                     if let Some(c2) = tb.best_child() {
                         let b_acts = node_turn_actions(&s_fresh, &tb.nodes[c2 as usize])?;
                         let b_lbl = format_actions_label(&s_fresh, &b_acts);
-                        (b_acts, b_lbl)
+                        (b_acts, b_lbl, None)
                     } else {
-                        (vec![MinionsMove::EndPhase], "pass".to_string())
+                        let (fb_a, fb_l) = fallback_step(&s_fresh);
+                        (fb_a, fb_l, None)
                     }
                 } else if is_configured() {
                     let b_budget = Budget {
@@ -1241,16 +1275,54 @@ fn plan_json_with_eval(s: &Search, eval_opt: Option<&dyn LatticeEval>) -> Result
                     if let (Some(tb), Some(c2)) = (sb.t.as_ref(), sb.chosen) {
                         let b_acts = node_turn_actions(&s_fresh, &tb.nodes[c2 as usize])?;
                         let b_lbl = format_actions_label(&s_fresh, &b_acts);
-                        (b_acts, b_lbl)
+                        (b_acts, b_lbl, None)
                     } else {
-                        (vec![MinionsMove::EndPhase], "pass".to_string())
+                        let (fb_a, fb_l) = fallback_step(&s_fresh);
+                        (fb_a, fb_l, None)
                     }
                 } else {
-                    (vec![MinionsMove::EndPhase], "pass".to_string())
+                    let (fb_a, fb_l) = fallback_step(&s_fresh);
+                    (fb_a, fb_l, None)
+                }
+            } else if let Some(ev) = eval_opt {
+                let st_b = StepState::begin(&s_fresh, 0);
+                let mut tb = Tier1::new(st_b, s.params.clone());
+                let b_n1 = s.n1.clamp(4, 64);
+                tb.run_inflight(ev, b_n1, 1)?;
+                if let Some(c2) = tb.best_child() {
+                    let b_acts = node_turn_actions(&s_fresh, &tb.nodes[c2 as usize])?;
+                    let b_lbl = format_actions_label(&s_fresh, &b_acts);
+                    (b_acts, b_lbl, None)
+                } else {
+                    let (fb_a, fb_l) = fallback_step(&s_fresh);
+                    (fb_a, fb_l, None)
+                }
+            } else if is_configured() {
+                let b_budget = Budget {
+                    n1: s.n1.clamp(4, 64),
+                    secs: 0.0,
+                    inflight: 1,
                 };
-                actions.extend(phase_b.0);
-                label = format!("{label}  |  {}", phase_b.1);
+                let sb = search_with(&s_fresh, b_budget, s.params.clone())?;
+                let sb = sb.lock().unwrap();
+                if let (Some(tb), Some(c2)) = (sb.t.as_ref(), sb.chosen) {
+                    let b_acts = node_turn_actions(&s_fresh, &tb.nodes[c2 as usize])?;
+                    let b_lbl = format_actions_label(&s_fresh, &b_acts);
+                    (b_acts, b_lbl, None)
+                } else {
+                    let (fb_a, fb_l) = fallback_step(&s_fresh);
+                    (fb_a, fb_l, None)
+                }
+            } else {
+                let (fb_a, fb_l) = fallback_step(&s_fresh);
+                (fb_a, fb_l, None)
+            };
+            for mv in &hop_acts {
+                s_fresh = Minions::apply(&s_fresh, mv);
             }
+            actions.extend(hop_acts);
+            label = format!("{label}  |  {hop_lbl}");
+            cur_in_t = next_in_t;
         }
         let value = t.root_value();
         let root = &t.nodes[0];
@@ -1890,7 +1962,7 @@ pub fn serve_http(addr: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    struct DummyEval;
+    pub(super) struct DummyEval;
 
     impl LatticeEval for DummyEval {
         fn both(
@@ -2546,11 +2618,19 @@ mod tests {
         assert!((sink_json["energy"].as_f64().unwrap() - 1.75).abs() < 1e-5);
         assert!(sink_json["ret_n"].as_u64().is_some());
 
-        // `lat_node` on root exposes `own_v`, and any taken kid has `taken: true, dead: false`.
+        // `lat_node` on root is inner/untaken, and an expanded inner node exposes `own_v`
+        // (note: Turn 0's all-forced Stage::Fates root may be CPU auto-stepped without GPU expand).
         let root_lat = lat_node(&mut s, 0, 0).unwrap();
         assert_eq!(root_lat["kind"], json!("inner"));
         assert_eq!(root_lat["taken"], json!(false));
-        assert!(root_lat["own_v"].as_f64().is_some());
+        let exp_id = {
+            let l = s.t.as_ref().unwrap().lattice(0);
+            (0..l.nodes.len() as u32)
+                .find(|&i| l.nodes[i as usize].kind == Kind::Inner && l.nodes[i as usize].expanded)
+                .expect("at least one expanded inner lattice node")
+        };
+        let exp_lat = lat_node(&mut s, 0, exp_id).unwrap();
+        assert!(exp_lat["own_v"].as_f64().is_some());
 
         // Find a parent in the lattice that links directly to `first_sink` and check its `LatKid` flags.
         let parent_id = {
@@ -2909,13 +2989,17 @@ mod tests {
 #[cfg(test)]
 mod exile_tests {
     use std::collections::HashMap;
+    use std::sync::Mutex;
 
     use playground_core::Game;
     use serde_json::json;
 
-    use super::{format_actions_label, handle, hex, move_json};
+    use super::tests::DummyEval;
+    use super::{format_actions_label, handle, hex, move_json, plan_json_with_eval, Search};
     use crate::game::{Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SPAWN};
-    use crate::map::{cell_name, idx, N};
+    use crate::map::{cell_name, idx, N, NEIGHBORS};
+    use crate::steps::StepState;
+    use crate::tier1::{T1Params, Tier1};
     use crate::units::{Unit, NUM_UNITS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
@@ -2969,5 +3053,111 @@ mod exile_tests {
                 .collect();
             assert_eq!(exiles, vec![cell_name(c_z0), cell_name(c_r0)]);
         }
+    }
+
+    #[test]
+    fn pick_necro_move_json_label_and_plan_fallback() {
+        let mut s = MinionsState::with_bid(0)
+            .with_points_to_win(2)
+            .with_adv_necro_sel(true)
+            .with_necro_pick_pending([true, true])
+            .with_necros_used([0b00_0011, 0]); // slots 0, 1 used -> first avail is slot 2 ("deadly")
+        s.scores = [1, 0];
+        s.prime_nw_hist();
+
+        let mv = MinionsMove::PickNecro(2);
+        let mj = move_json(&s, &mv);
+        assert_eq!(mj["type"], json!("pick_necro"));
+        assert_eq!(mj["slot"], json!(2));
+        assert_eq!(mj["necro"], json!("deadly"));
+        assert_eq!(mj["mv_hex"], json!(hex(&[9, 2])));
+        assert_eq!(format_actions_label(&s, &[mv]), "pick deadly");
+
+        // Unconfigured fallback on pending state must chain PickNecro(first_avail) -> Phase B (EndPhase),
+        // never emitting illegal EndPhase while necro_pick_pending is true.
+        // Build a real Tier1 search on a Stage::PickNecro root, and verify:
+        // (a) plan_json_with_eval with eval_opt=None emits a legal PickNecro + Phase B EndPhase;
+        // (b) a Resign-triggered reset whose child has necro_pick_pending=true and no expanded children
+        //     falls back to PickNecro(first_avail=2) instead of illegal EndPhase.
+        let mut t = Tier1::new(StepState::begin(&s, 0), T1Params::default());
+        t.run(&DummyEval, 4).unwrap();
+        let chosen = t.best_child().expect("best pick_necro child");
+        let search = Search {
+            id: 1,
+            real: s.clone(),
+            t: Some(t),
+            chosen: Some(chosen),
+            kill: None,
+            n1: 4,
+            ms: 1,
+            params: T1Params::default(),
+            deep: None,
+            refuted_dead: Mutex::new(HashMap::new()),
+        };
+        let plan = plan_json_with_eval(&search, None).expect("plan_json_with_eval");
+        let acts = plan["actions"].as_array().expect("actions array");
+        assert_eq!(acts[0]["type"], json!("pick_necro"));
+        assert!(
+            acts.len() >= 2 && acts.last().unwrap()["type"] == json!("end_phase"),
+            "PickNecro plan must chain through Phase B to EndPhase: {acts:?}"
+        );
+
+        // Now verify the unconfigured fallback directly on a same-side post-reset state
+        // (Necromancer kill in multi-point adv_necro_sel match) where the chosen child
+        // has no expanded sub-children yet and `s_fresh.necro_pick_pending[side] == true`.
+        let mut s_pre_kill = MinionsState::with_bid(0)
+            .with_points_to_win(2)
+            .with_adv_necro_sel(true)
+            .with_necros_used([0b00_0011, 0]);
+        s_pre_kill.cells.fill(0);
+        s_pre_kill.pstate.fill(0);
+        s_pre_kill.turn = 2;
+        s_pre_kill.side = 0;
+        s_pre_kill.phase = PHASE_ATTACK;
+        s_pre_kill.spawn_locked = false;
+        put(&mut s_pre_kill, idx(0, 0), 0, Unit::NECROMANCER);
+        let enemy_nc = idx(3, 4);
+        put(&mut s_pre_kill, enemy_nc, 1, Unit::NECROMANCER);
+        for &nb in NEIGHBORS[enemy_nc as usize].iter().take(2) {
+            put(&mut s_pre_kill, nb, 0, Unit::SKELETON);
+        }
+        s_pre_kill.prime_nw_hist();
+        let mut t_kill = Tier1::new(StepState::begin(&s_pre_kill, 0), T1Params::default());
+        t_kill.run(&DummyEval, 4).unwrap();
+        let kill_cid = t_kill.nodes[0]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| {
+                let cn = &t_kill.nodes[c as usize];
+                cn.same_side && cn.state.base.necro_pick_pending[0]
+            })
+            .expect("NecroReset child must trigger same-side board reset with necro_pick_pending");
+        t_kill.nodes[kill_cid as usize].children.clear();
+        let search_kill = Search {
+            id: 2,
+            real: s_pre_kill,
+            t: Some(t_kill),
+            chosen: Some(kill_cid),
+            kill: None,
+            n1: 4,
+            ms: 1,
+            params: T1Params::default(),
+            deep: None,
+            refuted_dead: Mutex::new(HashMap::new()),
+        };
+        let plan2 = plan_json_with_eval(&search_kill, None).expect("necro-kill fallback plan");
+        let acts2 = plan2["actions"].as_array().expect("actions2 array");
+        assert!(
+            acts2
+                .iter()
+                .any(|a| a["type"] == json!("pick_necro") && a["slot"] == json!(2)),
+            "unconfigured fallback after same-side reset must emit PickNecro(first_avail=2), got {acts2:?}"
+        );
+        assert_eq!(
+            acts2.last().unwrap()["type"],
+            json!("end_phase"),
+            "fallback must chain PickNecro(2) -> Phase B EndPhase, got {acts2:?}"
+        );
     }
 }

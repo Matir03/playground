@@ -27,7 +27,7 @@ use minions_engine::latgen::{
 use minions_engine::lattice::RootedParams;
 use minions_engine::stepsp::{
     apply_t1x, money_probe, parse_eval_necros, parse_eval_rosters, parse_t1x_pairs,
-    play_match_with_rosters_necros_screened, EvalScreenConfig, Player,
+    play_match_with_rosters_necros_screened, set_match_adv_necro_sel, EvalScreenConfig, Player,
 };
 use minions_engine::tier1::T1Params;
 use minions_engine::units::{NecroSpec, NECRO_BASIC};
@@ -1180,6 +1180,9 @@ enum Cmd {
         /// Optional fixed P1 Necromancer variant name (defaults to `basic` when only `--necro-p0` is set).
         #[arg(long)]
         necro_p1: Option<String>,
+        /// Enable board-reset advanced Necromancer selection (`s36/k73` models only).
+        #[arg(long, default_value_t = false)]
+        adv_necro_sel: bool,
         /// Pre-screen max `|bid - baseline|` in `steps-match --even-bid` (`0` = off).
         #[arg(long, default_value_t = 0)]
         eval_bid_max: i16,
@@ -2227,6 +2230,17 @@ struct LatticeGenArgs {
     /// (default `"basic:1"`; Track 2 balanced preset: `"basic:0.25,arcane:0.15,sym_specialist:0.20,asym:0.40"`).
     #[arg(long, default_value = DEFAULT_NECRO_MIX)]
     necro_mix: String,
+    /// Enable board-reset advanced Necromancer selection (`s36/k73` models only).
+    #[arg(long, default_value_t = false)]
+    adv_necro_sel: bool,
+    /// Probability (`0.0..=1.0`, default `0.0`) of starting directly on a fresh post-reset
+    /// `Stage::PickNecro` board with `open_turns = 0`.
+    #[arg(long, default_value_t = 0.0)]
+    necro_pick_start_prob: f64,
+    /// Probability (`0.0..=1.0`) of sampling artificial `necros_used` subsets on advanced-Necro
+    /// starts (defaults to `0.5` when `--adv-necro-sel` is enabled, else `0.0`).
+    #[arg(long)]
+    necro_used_sample_prob: Option<f64>,
 }
 
 /// A match spec naming a lattice net directory (tier1.onnx + tier2.onnx):
@@ -3392,7 +3406,8 @@ async fn main() -> anyhow::Result<()> {
                 minions_engine::pickbench::pick(&pos, &lp, &cfg, std::path::Path::new(&out), std::path::Path::new(&refs))?;
             }
         }
-        Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings, random_maps, water_maps, std_map_frac, turn_cap, points_to_win, eval_rosters, eval_necros, necro_p0, necro_p1, eval_bid_max, eval_bid_tol, eval_screen_n1, eval_screen_tol, eval_screen_tries } => {
+        Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings, random_maps, water_maps, std_map_frac, turn_cap, points_to_win, eval_rosters, eval_necros, necro_p0, necro_p1, adv_necro_sel, eval_bid_max, eval_bid_tol, eval_screen_n1, eval_screen_tol, eval_screen_tries } => {
+            set_match_adv_necro_sel(adv_necro_sel);
             ensure!(
                 points_to_win >= 1,
                 "--points-to-win must be >= 1, got {points_to_win}"
@@ -3581,7 +3596,7 @@ async fn main() -> anyhow::Result<()> {
             let LatticeGenArgs {
             out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
             temp1, temp1_min_frac, phase5, explore, pcr_prob, pcr_n1, pcr_fast_value, decided_n1, decided_margin, decided_spread, decided_skip_rooted, turn_cap, points_to_win, mp_probs, decided_min_turn, decided_skip_quota, t1_early_n1, t1_early_turns, pick_lcb_c, pick_lcb_min_n, latgen_core_pool_burst, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, open_turns_spread, open_turns_zero_frac, turns_left_median, open_money_jitter, t1_final, drain_games, carryover, carryover_in, carryover_out, var_out, var_per_turn, var_early_mult, var_t1_prob, var_t1_temp, var_t2_temp, var_dir_alpha, var_dir_frac, var_no_chosen, random_start_parity, free_root_widen, early_widen_stop, deep_workers, deep_games, deep_n1, deep_backup_p, deep_t2_backfill, even_open_tau, even_open_tol, secs,
-            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, keep_tree_protect_top, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_fates, rooted_cap_moves, rooted_cap_spawns, rooted_nodes_max, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to, random_map_frac, water_frac, std_map_frac, arb_roster, roster_mix, necro_mix,
+            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, keep_tree_protect_top, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_fates, rooted_cap_moves, rooted_cap_spawns, rooted_nodes_max, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to, random_map_frac, water_frac, std_map_frac, arb_roster, roster_mix, necro_mix, adv_necro_sel, necro_pick_start_prob, necro_used_sample_prob,
             } = *lg;
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
             if cuda_graph {
@@ -3806,6 +3821,10 @@ async fn main() -> anyhow::Result<()> {
                 arb_roster,
                 roster_mix,
                 necro_mix,
+                adv_necro_sel,
+                necro_pick_start_prob,
+                necro_used_sample_prob: necro_used_sample_prob
+                    .unwrap_or(if adv_necro_sel { 0.5 } else { 0.0 }),
                 open_workers: if open_workers > 0 { open_workers } else { std::thread::available_parallelism().map_or(8, |n| n.get()) },
             };
             let t_gen = std::time::Instant::now();
@@ -4997,5 +5016,57 @@ mod tests {
         };
         assert_eq!(lg_set.rooted_cap_fates, 384);
         assert_eq!(lg_set.rooted_nodes_max, 10240);
+    }
+
+    #[test]
+    fn adv_necro_sel_cli_flags_parse_across_latgen_and_steps_match() {
+        let cli_def = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/o",
+            "--onnx",
+            "/tmp/m",
+        ]);
+        let Cmd::LatticeGen(lg_def) = cli_def.cmd else {
+            panic!("expected LatticeGen");
+        };
+        assert!(!lg_def.adv_necro_sel);
+        assert_eq!(lg_def.necro_pick_start_prob, 0.0);
+        assert!(lg_def.necro_used_sample_prob.is_none());
+
+        let cli_on = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/o",
+            "--onnx",
+            "/tmp/m",
+            "--adv-necro-sel",
+            "--necro-pick-start-prob",
+            "0.3",
+            "--necro-used-sample-prob",
+            "0.4",
+        ]);
+        let Cmd::LatticeGen(lg_on) = cli_on.cmd else {
+            panic!("expected LatticeGen");
+        };
+        assert!(lg_on.adv_necro_sel);
+        assert_eq!(lg_on.necro_pick_start_prob, 0.3);
+        assert_eq!(lg_on.necro_used_sample_prob, Some(0.4));
+
+        let cli_sm = parse_cli(&[
+            "minions-engine",
+            "steps-match",
+            "--a",
+            "/tmp/a",
+            "--b",
+            "/tmp/b",
+            "--adv-necro-sel",
+        ]);
+        let Cmd::StepsMatch { adv_necro_sel, .. } = cli_sm.cmd else {
+            panic!("expected StepsMatch");
+        };
+        assert!(adv_necro_sel);
     }
 }

@@ -43,7 +43,7 @@ use crate::turn::{
 };
 use crate::units::{
     RosterRef, Unit, BUYABLE, D_UNIT, LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, MAX_ROSTER_SLOTS,
-    NUM_BUYABLE, NUM_UNITS,
+    NUM_BUYABLE, NUM_UNITS, N_ADV_NECROS,
 };
 
 pub const LV_UNITS: usize = 0;
@@ -111,12 +111,24 @@ pub const NET_SLOTS: usize = NET_SLOTS_V46 + 1;
 pub const SPAWN_SLOTS_ARB: usize = 2 + MAX_ROSTER_SLOTS;
 /// Arbitrary-roster (`arb24`) exile output slot (`3 + 37 + 26 = 66`).
 pub const EXILE_SLOT_ARB: usize = FATE_SLOTS + MOVE_SLOTS + SPAWN_SLOTS_ARB;
-/// Arbitrary-roster (`arb24`) output slots per cell (`67 = 3 fates + 37 moves + 26 spawns + 1 exile`).
-pub const NET_SLOTS_ARB: usize = EXILE_SLOT_ARB + 1;
+/// Legacy arbitrary-roster (`arb24`) output slots per cell (`67 = 3 fates + 37 moves + 26 spawns + 1 exile`).
+pub const NET_SLOTS_ARB_K67: usize = EXILE_SLOT_ARB + 1;
+/// Base output slot for `Stage::PickNecro` advanced Necromancer choices (`slots 67..73`).
+pub const PICK_NECRO_OFF: usize = NET_SLOTS_ARB_K67;
+/// Number of `Stage::PickNecro` output slots (`6` advanced Necromancers).
+pub const PICK_NECRO_SLOTS: usize = N_ADV_NECROS;
+/// Extended arbitrary-roster (`arb24` + `adv_necro_sel`) output slots per cell (`73 = 67 + 6`).
+pub const NET_SLOTS_ARB_K73: usize = PICK_NECRO_OFF + PICK_NECRO_SLOTS;
+/// Current maximum arbitrary-roster (`arb24`) output slots per cell (`k73`).
+pub const NET_SLOTS_ARB: usize = NET_SLOTS_ARB_K73;
 /// Legacy arbitrary-roster global scalar vector width (`s18`).
 pub const N_GLOBAL_SCALARS_S18: usize = 18;
-/// Arbitrary-roster global scalar vector width (`rscal` / `nscal`, `s22` with 4 Necro economy scalars).
-pub const N_GLOBAL_SCALARS: usize = 22;
+/// Legacy arbitrary-roster global scalar vector width (`s22` with 4 Necro economy scalars).
+pub const N_GLOBAL_SCALARS_S22: usize = 22;
+/// Extended arbitrary-roster global scalar vector width (`s36` = `s22` + `used_me[6]` + `used_opp[6]` + `pending[2]`).
+pub const N_GLOBAL_SCALARS_S36: usize = 36;
+/// Current arbitrary-roster global scalar vector width (`rscal` / `nscal`, `s36`).
+pub const N_GLOBAL_SCALARS: usize = N_GLOBAL_SCALARS_S36;
 /// Static per-slot input width for `RosterT0Net` (`[stat_vec(15), can_buy_me, can_buy_opp]`).
 pub const ROSTER_STATIC_DIM: usize = D_UNIT + 2;
 /// Arbitrary-roster (`arb24`) turn-start board planes (`2 * D_UNIT + 2 = 32`).
@@ -147,11 +159,11 @@ pub const NFLAG_SPAWNED: u8 = 1 << 4;
 pub const NFLAG_SPAWN_SKIP: u8 = 1 << 5;
 
 /// The output slot of `choice` for a variable decided at stage `stage` under a
-/// specific output-slot layout (`46` legacy, `47` classic+exile, `67` `arb24`).
+/// specific output-slot layout (`46` legacy, `47` classic+exile, `67` `arb24` k67, `73` `arb24` k73).
 #[inline]
 pub fn net_slot_for(lv_slots: usize, stage: Stage, choice: u8) -> u8 {
     if stage == Stage::Moves && choice == MOVE_EXILE {
-        return if lv_slots == NET_SLOTS_ARB {
+        return if lv_slots >= NET_SLOTS_ARB_K67 {
             EXILE_SLOT_ARB as u8
         } else {
             EXILE_SLOT as u8
@@ -161,6 +173,7 @@ pub fn net_slot_for(lv_slots: usize, stage: Stage, choice: u8) -> u8 {
         Stage::Fates => FATE_OFF,
         Stage::Moves => MOVE_OFF,
         Stage::Spawns | Stage::Terminal => SPAWN_OFF,
+        Stage::PickNecro => PICK_NECRO_OFF,
     };
     (off + choice as usize) as u8
 }
@@ -191,6 +204,7 @@ fn decided_of(s: &StepState) -> Decided<'_> {
             all(&s.spawn_cells[..s.idx]),
         ),
         Stage::Terminal => (all(&s.enemies), all(&s.friends), all(&s.spawn_cells)),
+        Stage::PickNecro => (0, 0, 0),
     };
     Decided {
         spec: &s.spec,
@@ -1200,6 +1214,12 @@ fn write_arb_necro_scalars(base: &MinionsState, sc: &mut [f32; N_GLOBAL_SCALARS]
     sc[19] = f32::from(base.base_income(1)) / 3.0;
     sc[20] = f32::from(base.extra_zombies(0));
     sc[21] = f32::from(base.extra_zombies(1));
+    for k in 0..N_ADV_NECROS {
+        sc[22 + k] = f32::from((base.necros_used[0] >> k) & 1);
+        sc[28 + k] = f32::from((base.necros_used[1] >> k) & 1);
+    }
+    sc[34] = f32::from(u8::from(base.necro_pick_pending[0]));
+    sc[35] = f32::from(u8::from(base.necro_pick_pending[1]));
 }
 
 #[inline]
@@ -3307,7 +3327,7 @@ mod tests {
 
     #[test]
     fn arb_net_slot_for_layouts() {
-        for lv in [NET_SLOTS_V46, NET_SLOTS, NET_SLOTS_ARB] {
+        for lv in [NET_SLOTS_V46, NET_SLOTS, NET_SLOTS_ARB_K67, NET_SLOTS_ARB_K73] {
             for f in 0..FATE_SLOTS as u8 {
                 assert_eq!(net_slot_for(lv, Stage::Fates, f), f);
             }
@@ -3319,7 +3339,14 @@ mod tests {
             }
         }
         assert_eq!(net_slot_for(NET_SLOTS, Stage::Moves, MOVE_EXILE), EXILE_SLOT as u8);
-        assert_eq!(net_slot_for(NET_SLOTS_ARB, Stage::Moves, MOVE_EXILE), EXILE_SLOT_ARB as u8);
+        assert_eq!(net_slot_for(NET_SLOTS_ARB_K67, Stage::Moves, MOVE_EXILE), EXILE_SLOT_ARB as u8);
+        assert_eq!(net_slot_for(NET_SLOTS_ARB_K73, Stage::Moves, MOVE_EXILE), EXILE_SLOT_ARB as u8);
+        for k in 0..N_ADV_NECROS as u8 {
+            assert_eq!(
+                net_slot_for(NET_SLOTS_ARB_K73, Stage::PickNecro, k),
+                (PICK_NECRO_OFF + k as usize) as u8
+            );
+        }
         // High-slot spawns: ch = 2..=25 -> slot 42..=65.
         for s in 0..MAX_ROSTER_SLOTS as u8 {
             assert_eq!(
@@ -3329,7 +3356,9 @@ mod tests {
         }
         assert_eq!(NET_SLOTS_V46, 46);
         assert_eq!(NET_SLOTS, 47);
-        assert_eq!(NET_SLOTS_ARB, 67);
+        assert_eq!(NET_SLOTS_ARB_K67, 67);
+        assert_eq!(NET_SLOTS_ARB_K73, 73);
+        assert_eq!(NET_SLOTS_ARB, 73);
         assert_eq!(EXILE_SLOT_ARB, 66);
     }
 
@@ -3877,7 +3906,9 @@ mod tests {
     fn necro_variants_s22_scalars_vecs_rotation_and_flying_escape() {
         // 1. All 7 Necros: sc[18..22] and necro_vecs_of match Python contract exactly.
         assert_eq!(N_GLOBAL_SCALARS_S18, 18);
-        assert_eq!(N_GLOBAL_SCALARS, 22);
+        assert_eq!(N_GLOBAL_SCALARS_S22, 22);
+        assert_eq!(N_GLOBAL_SCALARS_S36, 36);
+        assert_eq!(N_GLOBAL_SCALARS, 36);
         for cat in &NECRO_CATALOG {
             let mut st = MinionsState::with_bid(3);
             st.necros = [cat.spec, NECRO_BASIC];
@@ -3991,16 +4022,17 @@ mod tests {
 mod exile_tests {
     use super::tests::{ref_encode_ver, ref_scalars_ver};
     use super::{
-        decided_of, net_slot, node_features_ver, precompute_base, v2_board_scalars,
+        arb_node_inputs, arb_node_inputs_with_base, arb_turn_inputs, decided_of, net_slot,
+        net_slot_for, node_features_ver, precompute_arb_base, precompute_base, v2_board_scalars,
         v2_board_scalars_from_summary, EXILE_SLOT, LV_DECIDED, LV_FINAL, LV_PLANES_V2, NET_SLOTS,
-        NET_SLOTS_V46,
+        NET_SLOTS_ARB_K67, NET_SLOTS_ARB_K73, NET_SLOTS_V46,
     };
     use crate::bitboard::bit;
     use crate::game::{MinionsState, PHASE_ATTACK};
     use crate::map::{idx, N, NUM_CELLS};
     use crate::steps::{Stage, StepState, N_SCALARS};
     use crate::turn::MOVE_EXILE;
-    use crate::units::{Unit, NUM_UNITS};
+    use crate::units::{Unit, NUM_UNITS, N_ADV_NECROS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
         s.cells[c as usize] = 1 + u.0 + NUM_UNITS as u8 * side;
@@ -4132,5 +4164,43 @@ mod exile_tests {
         let final_idx = (LV_FINAL * NUM_CELLS + exiled_cell as usize) as u16;
         assert!(act_fast.contains(&decided_idx), "LV_DECIDED must be set for exiled unit");
         assert!(!act_fast.contains(&final_idx), "LV_FINAL must NOT be set for exiled unit");
+    }
+
+    #[test]
+    fn s36_k73_scalars_rotation_and_pick_necro_node() {
+        let st = MinionsState::with_bid(3)
+            .with_points_to_win(3)
+            .with_adv_necro_sel(true)
+            .with_necro_pick_pending([true, false])
+            .with_necros_used([0b01_0101, 0b10_1000]);
+        let ss = StepState::begin(&st, 99);
+        assert_eq!(ss.stage, Stage::PickNecro);
+
+        let turn = arb_turn_inputs(&st);
+        let node = arb_node_inputs(&ss);
+        let pre = precompute_arb_base(&ss.base);
+        let node_pre = arb_node_inputs_with_base(&ss, &pre);
+        assert_eq!(node.nscal.map(f32::to_bits), node_pre.nscal.map(f32::to_bits));
+        assert_eq!(node.nfinal, [0u8; NUM_CELLS]);
+        assert_eq!(node.nflags, [0u8; NUM_CELLS]);
+        assert_eq!(&node.nscal[9..12], &[0.0, 0.0, 0.0]);
+        assert_eq!(&turn.rscal[22..28], &[1.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
+        assert_eq!(&turn.rscal[28..34], &[0.0, 0.0, 0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(&turn.rscal[34..36], &[1.0, 0.0]);
+        assert_eq!(&node.nscal[22..36], &turn.rscal[22..36]);
+
+        // Rotation swaps used_me <-> used_opp and pending_me <-> pending_opp.
+        let rot_turn = arb_turn_inputs(&st.rotated());
+        assert_eq!(&rot_turn.rscal[22..28], &turn.rscal[28..34]);
+        assert_eq!(&rot_turn.rscal[28..34], &turn.rscal[22..28]);
+        assert_eq!(rot_turn.rscal[34], turn.rscal[35]);
+        assert_eq!(rot_turn.rscal[35], turn.rscal[34]);
+
+        // Dual-width slot mapping: exile stays 66 on BOTH k67 and k73; PickNecro maps 67..73.
+        assert_eq!(net_slot_for(NET_SLOTS_ARB_K67, Stage::Moves, MOVE_EXILE), 66);
+        assert_eq!(net_slot_for(NET_SLOTS_ARB_K73, Stage::Moves, MOVE_EXILE), 66);
+        for k in 0..N_ADV_NECROS as u8 {
+            assert_eq!(net_slot_for(NET_SLOTS_ARB_K73, Stage::PickNecro, k), 67 + k);
+        }
     }
 }

@@ -59,7 +59,9 @@
 
 use std::cmp::Reverse;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::mem::{align_of, size_of};
 
+use anyhow::{bail, Result};
 use rand::Rng;
 
 use crate::assign::{
@@ -73,12 +75,16 @@ use crate::game::{
     byte_mask, Minions, MinionsMove, MinionsState, ATTACKED, MAX_CYCLE, MOVED, PHASE_ATTACK,
     PHASE_SPAWN,
 };
-use crate::map::{cell_name, dist, NO_CELL, NUM_CELLS};
-use crate::units::{Attack, Unit, BUYABLE};
+use crate::map::{cell_name, dist, rot, NO_CELL, NUM_CELLS};
+use crate::units::{Attack, Unit, ADV_NECRO_NAMES, BUYABLE, N_ADV_NECROS};
 use playground_core::{Game, Outcome};
 
 /// No declared move for this cell.
 pub const NO_MOVE: u8 = 255;
+/// Sentinel value of [`TurnSpec::necro_pick`] for a normal (non-`PickNecro`) turn.
+pub const NO_NECRO_PICK: u8 = 0xFF;
+/// Full byte width of [`TurnSpec`] (`3 * NUM_CELLS` board arrays + 1-byte `necro_pick`).
+pub const TURN_SPEC_BYTES: usize = 3 * NUM_CELLS + 1;
 
 /// Node budget for the complete assignment search. Generous relative to how
 /// rarely it runs (greedy leaves work undone on the order of 1e-6 of kills), but
@@ -218,8 +224,8 @@ const fn build_move_dest() -> [[u8; N_OFFSETS]; NUM_CELLS] {
 
 // ── The declaration ───────────────────────────────────────────────────────────
 
-/// (2026-11-16) `repr(C)`: the arrays in declaration order, so a spec's bytes are moves, targets, spawns (the lattice's
-/// witness diffs index them as `array * NUM_CELLS + cell`).
+/// (2026-11-16) `repr(C)`: the arrays in declaration order, so a spec's bytes are moves, targets, spawns, necro_pick
+/// (the lattice's witness diffs index the first `3 * NUM_CELLS` bytes as `array * NUM_CELLS + cell`).
 #[derive(Clone, Copy, Eq)]
 #[repr(C)]
 pub struct TurnSpec {
@@ -229,14 +235,25 @@ pub struct TurnSpec {
     pub targets: [u8; NUM_CELLS],
     /// 0 = nothing, else `unit as u8` (1..=5) to create here.
     pub spawns: [u8; NUM_CELLS],
+    /// Selected advanced Necromancer slot `0..6` for a `Stage::PickNecro` micro-turn, or [`NO_NECRO_PICK`].
+    pub necro_pick: u8,
 }
 
 impl TurnSpec {
-    /// (2026-11-16) The spec's bytes: moves, targets, spawns (`repr(C)`, three u8 arrays, no padding).
+    /// Full bytes of the spec: moves, targets, spawns, `necro_pick` (`repr(C)`, no padding).
     #[inline]
-    pub fn as_bytes(&self) -> &[u8; 3 * NUM_CELLS] {
-        const _: () = assert!(std::mem::size_of::<TurnSpec>() == 3 * NUM_CELLS && std::mem::align_of::<TurnSpec>() == 1);
-        // SAFETY: three u8 arrays in declaration order (repr(C); size and alignment asserted): every byte initialized.
+    pub fn as_bytes(&self) -> &[u8; TURN_SPEC_BYTES] {
+        const _: () = assert!(
+            size_of::<TurnSpec>() == TURN_SPEC_BYTES && align_of::<TurnSpec>() == 1
+        );
+        // SAFETY: three u8 arrays + one u8 field in declaration order (repr(C); size and alignment asserted): every byte initialized.
+        unsafe { &*(self as *const TurnSpec as *const [u8; TURN_SPEC_BYTES]) }
+    }
+
+    /// Board-only bytes of the spec (`moves`, `targets`, `spawns`, excluding `necro_pick`) for witness diffs.
+    #[inline]
+    pub fn board_bytes(&self) -> &[u8; 3 * NUM_CELLS] {
+        // SAFETY: first `3 * NUM_CELLS` bytes of `self.as_bytes()`.
         unsafe { &*(self as *const TurnSpec as *const [u8; 3 * NUM_CELLS]) }
     }
 }
@@ -288,7 +305,7 @@ impl TurnSpec {
     pub fn rotated(&self) -> Self {
         let mut out = Self::empty();
         for i in 0..NUM_CELLS {
-            let j = crate::map::rot(i);
+            let j = rot(i);
             out.moves[j] = match self.moves[i] {
                 NO_MOVE => NO_MOVE,
                 k if (k as usize) < N_OFFSETS => NEG_OFFSET[k as usize],
@@ -297,6 +314,7 @@ impl TurnSpec {
             out.targets[j] = self.targets[i];
             out.spawns[j] = self.spawns[i];
         }
+        out.necro_pick = self.necro_pick;
         out
     }
 }
@@ -307,30 +325,58 @@ impl TurnSpec {
             moves: [NO_MOVE; NUM_CELLS],
             targets: [TARGET_STAY; NUM_CELLS],
             spawns: [0; NUM_CELLS],
+            necro_pick: NO_NECRO_PICK,
         }
     }
 
-    /// Wire form: three bytes per cell. Used for replay records and dedupe keys.
+    /// Construct a `Stage::PickNecro` micro-turn spec choosing advanced Necromancer slot `slot` (`0..6`).
+    #[inline]
+    pub const fn pick_necro(slot: u8) -> Self {
+        let mut s = Self::empty();
+        s.necro_pick = slot;
+        s
+    }
+
+    /// Wire form: `3 * NUM_CELLS` bytes for normal turns (`necro_pick == NO_NECRO_PICK`), or
+    /// `TURN_SPEC_BYTES` (`3 * NUM_CELLS + 1`) when `necro_pick` is set.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(3 * NUM_CELLS);
+        let cap = if self.necro_pick == NO_NECRO_PICK {
+            3 * NUM_CELLS
+        } else {
+            TURN_SPEC_BYTES
+        };
+        let mut v = Vec::with_capacity(cap);
         v.extend_from_slice(&self.moves);
         v.extend_from_slice(&self.targets);
         v.extend_from_slice(&self.spawns);
+        if self.necro_pick != NO_NECRO_PICK {
+            v.push(self.necro_pick);
+        }
         v
     }
 
-    pub fn from_bytes(b: &[u8]) -> anyhow::Result<Self> {
-        if b.len() != 3 * NUM_CELLS {
-            anyhow::bail!(
-                "turn spec: expected {} bytes, got {}",
+    /// Decode a wire-encoded [`TurnSpec`], accepting both legacy `3 * NUM_CELLS` and extended
+    /// `TURN_SPEC_BYTES` (`3 * NUM_CELLS + 1`) formats.
+    pub fn from_bytes(b: &[u8]) -> Result<Self> {
+        if b.len() != 3 * NUM_CELLS && b.len() != TURN_SPEC_BYTES {
+            bail!(
+                "turn spec: expected {} or {} bytes, got {}",
                 3 * NUM_CELLS,
+                TURN_SPEC_BYTES,
                 b.len()
             );
         }
         let mut s = Self::empty();
         s.moves.copy_from_slice(&b[..NUM_CELLS]);
         s.targets.copy_from_slice(&b[NUM_CELLS..2 * NUM_CELLS]);
-        s.spawns.copy_from_slice(&b[2 * NUM_CELLS..]);
+        s.spawns.copy_from_slice(&b[2 * NUM_CELLS..3 * NUM_CELLS]);
+        if b.len() == TURN_SPEC_BYTES {
+            let pk = b[3 * NUM_CELLS];
+            if pk != NO_NECRO_PICK && (pk as usize) >= N_ADV_NECROS {
+                bail!("turn spec: invalid necro_pick slot {pk}");
+            }
+            s.necro_pick = pk;
+        }
         Ok(s)
     }
 
@@ -479,6 +525,10 @@ impl TurnSpec {
                         spec.spawns[at as usize] = 0;
                     }
                 }
+                MinionsMove::PickNecro(slot) => {
+                    spec.necro_pick = slot;
+                    break;
+                }
                 MinionsMove::Buy(_) | MinionsMove::EndPhase | MinionsMove::Resign => {}
             }
             cur = Minions::apply(&cur, &mv);
@@ -566,6 +616,13 @@ impl TurnSpec {
 impl Debug for TurnSpec {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         writeln!(f, "TurnSpec {{")?;
+        if self.necro_pick != NO_NECRO_PICK {
+            let name = ADV_NECRO_NAMES
+                .get(self.necro_pick as usize)
+                .copied()
+                .unwrap_or("?");
+            writeln!(f, "  pick_necro {name}")?;
+        }
         for (c, &m) in self.moves.iter().enumerate() {
             let (t, sp) = (self.targets[c], self.spawns[c]);
             if m == NO_MOVE && t == TARGET_STAY && sp == 0 {
@@ -3151,16 +3208,17 @@ mod arb_turn_tests {
     use playground_core::Game;
 
     use super::{
-        offset_index, realize, Realized, TurnSpec, MOVE_EXILE, TARGET_KILL, TARGET_UNSUMMON,
+        offset_index, realize, Realized, TurnSpec, MOVE_EXILE, NO_NECRO_PICK, TARGET_KILL,
+        TARGET_UNSUMMON, TURN_SPEC_BYTES,
     };
     use crate::bitboard::bit;
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
-    use crate::map::{idx, NEIGHBORS, NO_CELL};
+    use crate::map::{idx, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::units::{
         asym4_kw_vs_rg_roster, NecroSpec, Unit, UnitDef, UnitTable, CAT_SORCERER, CAT_WIGHT,
         CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON, CLASSIC_WARG, MAX_ROSTER_SLOTS,
         NECRO_ARCANE, NECRO_BASIC, NECRO_DEADLY, NECRO_FLURRY, NECRO_MOUNTED, NECRO_RANGED,
-        NUM_BUYABLE,
+        NUM_BUYABLE, N_ADV_NECROS,
     };
 
     fn assert_all_legal(state: &MinionsState, r: &Realized) {
@@ -3506,5 +3564,28 @@ mod arb_turn_tests {
         assert_eq!(r_mt.fidelity.done_kills, 0, "lumbering blocks move+attack");
         assert_eq!(r_mt.fidelity.done_spawns, 1, "lumbering allows move+spawn");
         assert_eq!(r_mt.next.piece_at(spawn_at), Some((0, Unit::ZOMBIE)));
+    }
+
+    #[test]
+    fn turn_spec_necro_pick_equality_and_wire_roundtrip() {
+        let empty = TurnSpec::empty();
+        assert_eq!(empty.necro_pick, NO_NECRO_PICK);
+        assert_eq!(empty.to_bytes().len(), 3 * NUM_CELLS);
+        assert_eq!(TurnSpec::from_bytes(&empty.to_bytes()).unwrap(), empty);
+
+        let picks: Vec<TurnSpec> = (0..N_ADV_NECROS as u8).map(TurnSpec::pick_necro).collect();
+        for i in 0..picks.len() {
+            assert_ne!(picks[i], empty);
+            assert_eq!(picks[i].rotated(), picks[i]);
+            let b = picks[i].to_bytes();
+            assert_eq!(b.len(), TURN_SPEC_BYTES);
+            assert_eq!(TurnSpec::from_bytes(&b).unwrap(), picks[i]);
+            for j in (i + 1)..picks.len() {
+                assert_ne!(picks[i], picks[j], "pick_necro({i}) and ({j}) must not compare equal");
+            }
+        }
+        let mut bad = picks[0].to_bytes();
+        bad[3 * NUM_CELLS] = N_ADV_NECROS as u8;
+        assert!(TurnSpec::from_bytes(&bad).is_err());
     }
 }

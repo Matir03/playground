@@ -55,12 +55,15 @@ use serde_json::{from_str, Value};
 use crate::game::MinionsState;
 use crate::latgen::t2_view;
 use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, Pending, Trunk, ValueOut};
+#[cfg(test)]
+use crate::lview::N_GLOBAL_SCALARS;
 use crate::lview::{
     arb_node_inputs_with_base, net_slot_for, node_features_ver,
     node_features_with_base, precompute_arb_base, precompute_base, roster_static_of, roster_tbl_of,
     ArbBasePrecomp, ArbNodeInputs, ArbTurnInputs, BasePrecomp, EXILE_SLOT_ARB, MOVE_OFF,
-    MOVE_SLOTS, NET_SLOTS, NET_SLOTS_ARB, NET_SLOTS_V46, N_GLOBAL_SCALARS, N_GLOBAL_SCALARS_S18,
-    ROSTER_STATIC_DIM, SPAWN_OFF, T0_CTX_DIM, T0_SLOT_DIM,
+    MOVE_SLOTS, NET_SLOTS, NET_SLOTS_ARB, NET_SLOTS_ARB_K67, NET_SLOTS_ARB_K73, NET_SLOTS_V46,
+    N_GLOBAL_SCALARS_S18, N_GLOBAL_SCALARS_S22, N_GLOBAL_SCALARS_S36, ROSTER_STATIC_DIM, SPAWN_OFF,
+    T0_CTX_DIM, T0_SLOT_DIM,
 };
 use crate::map::{N as MAPN, NO_CELL, NUM_CELLS as CELLS};
 use crate::ort_net::{
@@ -68,7 +71,7 @@ use crate::ort_net::{
     trt_timing_cache_dir_for_arch, TrtBuildOpts,
 };
 use crate::steps::{
-    StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16, SPARSE_DIM, SPARSE_PLANES,
+    Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16, SPARSE_DIM, SPARSE_PLANES,
 };
 use crate::turn::MOVE_DEST;
 use crate::units::{NecroSpec, RosterRef, UnitDef, D_UNIT, MAX_ROSTER_SLOTS, NECRO_BASIC, NUM_BUYABLE};
@@ -1147,9 +1150,9 @@ impl PackedKid {
     }
 
     #[inline]
-    fn from_flat(cs: i32) -> Self {
+    fn from_flat(cs: i32, lv_slots: usize) -> Self {
         let cs = cs as usize;
-        Self::pack(cs / NET_SLOTS_ARB, cs % NET_SLOTS_ARB)
+        Self::pack(cs / lv_slots, cs % lv_slots)
     }
 
     /// Branchlessly unpack into the 6 `V3b` UltraSparse inputs
@@ -3181,10 +3184,12 @@ enum FoldedKidsSrc<'a> {
         packed: &'a [PackedKid],
         flat: &'a [i32],
         k0: usize,
+        slots: usize,
     },
     SingleRow {
         packed: &'a [PackedKid],
         flat: &'a [i32],
+        slots: usize,
     },
 }
 
@@ -3200,6 +3205,7 @@ impl<'a> FoldedKidsSrc<'a> {
             packed,
             flat: &b.kids_flat,
             k0,
+            slots: b.slots,
         }
     }
 
@@ -3209,10 +3215,12 @@ impl<'a> FoldedKidsSrc<'a> {
             Some(a) if !a.packed_kids.is_empty() => FoldedKidsSrc::SingleRow {
                 packed: &a.packed_kids[off..end],
                 flat: &[],
+                slots: b.slots,
             },
             _ => FoldedKidsSrc::SingleRow {
                 packed: &[],
                 flat: &b.kids_flat[off..end],
+                slots: b.slots,
             },
         }
     }
@@ -3221,7 +3229,7 @@ impl<'a> FoldedKidsSrc<'a> {
     fn total_kids(&self) -> usize {
         match self {
             FoldedKidsSrc::Rows { kids_len, .. } => kids_len.iter().map(|&l| l as usize).sum(),
-            FoldedKidsSrc::SingleRow { packed, flat } => {
+            FoldedKidsSrc::SingleRow { packed, flat, .. } => {
                 if !packed.is_empty() {
                     packed.len()
                 } else {
@@ -3246,6 +3254,7 @@ fn prepare_t2_folded_kids_from_src(
             packed,
             flat,
             k0,
+            slots,
         } => {
             let mut src_off = k0;
             if !packed.is_empty() {
@@ -3267,7 +3276,7 @@ fn prepare_t2_folded_kids_from_src(
                     let len = len_u32 as usize;
                     for &cs_i32 in &flat[src_off..src_off + len] {
                         let (ks, ksrc, kdst, kmv, kspi, kspm) =
-                            PackedKid::from_flat(cs_i32).unpack(local_r);
+                            PackedKid::from_flat(cs_i32, slots).unpack(local_r);
                         scratch.k_slot.push(ks);
                         scratch.k_src.push(ksrc);
                         scratch.k_dst.push(kdst);
@@ -3279,7 +3288,11 @@ fn prepare_t2_folded_kids_from_src(
                 }
             }
         }
-        FoldedKidsSrc::SingleRow { packed, flat } => {
+        FoldedKidsSrc::SingleRow {
+            packed,
+            flat,
+            slots,
+        } => {
             if !packed.is_empty() {
                 for &pk in packed {
                     let (ks, ksrc, kdst, kmv, kspi, kspm) = pk.unpack(0);
@@ -3292,7 +3305,8 @@ fn prepare_t2_folded_kids_from_src(
                 }
             } else {
                 for &cs_i32 in flat {
-                    let (ks, ksrc, kdst, kmv, kspi, kspm) = PackedKid::from_flat(cs_i32).unpack(0);
+                    let (ks, ksrc, kdst, kmv, kspi, kspm) =
+                        PackedKid::from_flat(cs_i32, slots).unpack(0);
                     scratch.k_slot.push(ks);
                     scratch.k_src.push(ksrc);
                     scratch.k_dst.push(kdst);
@@ -3336,6 +3350,7 @@ fn prepare_t2_folded_kids_slice(
         FoldedKidsSrc::SingleRow {
             packed: &[],
             flat: kids_slice,
+            slots: NET_SLOTS_ARB,
         },
         pad_to,
         scratch,
@@ -3527,6 +3542,7 @@ fn prepare_t2_compact_kids_from_src(src: FoldedKidsSrc<'_>, scratch: &mut RunScr
             packed,
             flat,
             k0,
+            slots,
         } => {
             let mut src_off = k0;
             if !packed.is_empty() {
@@ -3543,21 +3559,27 @@ fn prepare_t2_compact_kids_from_src(src: FoldedKidsSrc<'_>, scratch: &mut RunScr
                     let len = len_u32 as usize;
                     let row_base = (local_r as i32) << 14;
                     for &cs_i32 in &flat[src_off..src_off + len] {
-                        let pk = PackedKid::from_flat(cs_i32);
+                        let pk = PackedKid::from_flat(cs_i32, slots);
                         scratch.k_pack.push(row_base | pk.cell_slot_14());
                     }
                     src_off += len;
                 }
             }
         }
-        FoldedKidsSrc::SingleRow { packed, flat } => {
+        FoldedKidsSrc::SingleRow {
+            packed,
+            flat,
+            slots,
+        } => {
             if !packed.is_empty() {
                 for &pk in packed {
                     scratch.k_pack.push(pk.cell_slot_14());
                 }
             } else {
                 for &cs_i32 in flat {
-                    scratch.k_pack.push(PackedKid::from_flat(cs_i32).cell_slot_14());
+                    scratch
+                        .k_pack
+                        .push(PackedKid::from_flat(cs_i32, slots).cell_slot_14());
                 }
             }
         }
@@ -5955,6 +5977,7 @@ unsafe fn pack_compact_kids_to_slab(
             packed,
             flat,
             k0,
+            slots,
         } => {
             let mut src_off = k0;
             if !packed.is_empty() {
@@ -5972,14 +5995,19 @@ unsafe fn pack_compact_kids_to_slab(
                     let len = len_u32 as usize;
                     let row_base = (local_r as i32) << 14;
                     for &cs_i32 in &flat[src_off..src_off + len] {
-                        *p_kp.add(out_i) = row_base | PackedKid::from_flat(cs_i32).cell_slot_14();
+                        *p_kp.add(out_i) =
+                            row_base | PackedKid::from_flat(cs_i32, slots).cell_slot_14();
                         out_i += 1;
                     }
                     src_off += len;
                 }
             }
         }
-        FoldedKidsSrc::SingleRow { packed, flat } => {
+        FoldedKidsSrc::SingleRow {
+            packed,
+            flat,
+            slots,
+        } => {
             if !packed.is_empty() {
                 for &pk in packed {
                     *p_kp.add(out_i) = pk.cell_slot_14();
@@ -5987,7 +6015,7 @@ unsafe fn pack_compact_kids_to_slab(
                 }
             } else {
                 for &cs_i32 in flat {
-                    *p_kp.add(out_i) = PackedKid::from_flat(cs_i32).cell_slot_14();
+                    *p_kp.add(out_i) = PackedKid::from_flat(cs_i32, slots).cell_slot_14();
                     out_i += 1;
                 }
             }
@@ -6030,6 +6058,7 @@ unsafe fn pack_folded_kids_to_slab(
             packed,
             flat,
             k0,
+            slots,
         } => {
             let mut src_off = k0;
             if !packed.is_empty() {
@@ -6052,7 +6081,7 @@ unsafe fn pack_folded_kids_to_slab(
                     let len = len_u32 as usize;
                     for &cs_i32 in &flat[src_off..src_off + len] {
                         let (ks, ksrc, kdst, kmv, kspi, kspm) =
-                            PackedKid::from_flat(cs_i32).unpack(local_r);
+                            PackedKid::from_flat(cs_i32, slots).unpack(local_r);
                         *p_slot.add(out_i) = ks;
                         *p_src.add(out_i) = ksrc;
                         *p_dst.add(out_i) = kdst;
@@ -6065,7 +6094,11 @@ unsafe fn pack_folded_kids_to_slab(
                 }
             }
         }
-        FoldedKidsSrc::SingleRow { packed, flat } => {
+        FoldedKidsSrc::SingleRow {
+            packed,
+            flat,
+            slots,
+        } => {
             if !packed.is_empty() {
                 for &pk in packed {
                     let (ks, ksrc, kdst, kmv, kspi, kspm) = pk.unpack(0);
@@ -6079,7 +6112,8 @@ unsafe fn pack_folded_kids_to_slab(
                 }
             } else {
                 for &cs_i32 in flat {
-                    let (ks, ksrc, kdst, kmv, kspi, kspm) = PackedKid::from_flat(cs_i32).unpack(0);
+                    let (ks, ksrc, kdst, kmv, kspi, kspm) =
+                        PackedKid::from_flat(cs_i32, slots).unpack(0);
                     *p_slot.add(out_i) = ks;
                     *p_src.add(out_i) = ksrc;
                     *p_dst.add(out_i) = kdst;
@@ -11012,8 +11046,11 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
             .map(|v| v as usize)
             .unwrap_or(N_GLOBAL_SCALARS_S18);
         ensure!(
-            ns == N_GLOBAL_SCALARS_S18 || ns == N_GLOBAL_SCALARS,
-            "unsupported arb_roster n_global_scalars {ns} in {} (supported: {N_GLOBAL_SCALARS_S18} or {N_GLOBAL_SCALARS})",
+            matches!(
+                ns,
+                N_GLOBAL_SCALARS_S18 | N_GLOBAL_SCALARS_S22 | N_GLOBAL_SCALARS_S36
+            ),
+            "unsupported arb_roster n_global_scalars {ns} in {} (supported: {N_GLOBAL_SCALARS_S18}, {N_GLOBAL_SCALARS_S22}, or {N_GLOBAL_SCALARS_S36})",
             dir.display()
         );
         let psn = meta["per_side_necro"]
@@ -11021,18 +11058,28 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
             .or_else(|| full_meta.as_ref().and_then(|m| m["per_side_necro"].as_bool()))
             .unwrap_or(false);
         ensure!(
-            psn == (ns == N_GLOBAL_SCALARS),
-            "arb_roster per_side_necro ({psn}) must equal (n_global_scalars == {N_GLOBAL_SCALARS}) for n_global_scalars={ns} in {}",
+            psn == (ns >= N_GLOBAL_SCALARS_S22),
+            "arb_roster per_side_necro ({psn}) must equal (n_global_scalars >= {N_GLOBAL_SCALARS_S22}) for n_global_scalars={ns} in {}",
             dir.display()
         );
+        let default_ls = if ns == N_GLOBAL_SCALARS_S36 {
+            NET_SLOTS_ARB_K73
+        } else {
+            NET_SLOTS_ARB_K67
+        };
         let ls = meta["lv_slots"]
             .as_u64()
             .or_else(|| full_meta.as_ref().and_then(|m| m["lv_slots"].as_u64()))
             .map(|v| v as usize)
-            .unwrap_or(NET_SLOTS_ARB);
+            .unwrap_or(default_ls);
         ensure!(
-            ls == NET_SLOTS_ARB,
-            "unsupported arb_roster lv_slots {ls} in {} (expected {NET_SLOTS_ARB})",
+            matches!(
+                (ns, ls),
+                (N_GLOBAL_SCALARS_S18, NET_SLOTS_ARB_K67)
+                    | (N_GLOBAL_SCALARS_S22, NET_SLOTS_ARB_K67)
+                    | (N_GLOBAL_SCALARS_S36, NET_SLOTS_ARB_K73)
+            ),
+            "unsupported arb_roster (n_global_scalars={ns}, lv_slots={ls}) in {} (supported: (18, 67), (22, 67), (36, 73))",
             dir.display()
         );
         (ns, ls, psn)
@@ -11432,6 +11479,9 @@ struct ArbBaseId {
     roster_hash64: u64,
     avail: [u32; 2],
     necros: [NecroSpec; 2],
+    adv_necro_sel: bool,
+    necros_used: [u8; 2],
+    necro_pick_pending: [bool; 2],
 }
 
 impl ArbBaseId {
@@ -11454,6 +11504,9 @@ impl ArbBaseId {
             roster_hash64: base.roster.hash64,
             avail: base.avail,
             necros: base.necros,
+            adv_necro_sel: base.adv_necro_sel,
+            necros_used: base.necros_used,
+            necro_pick_pending: base.necro_pick_pending,
         }
     }
 
@@ -11462,6 +11515,9 @@ impl ArbBaseId {
         self.roster_hash64 == base.roster.hash64
             && self.avail == base.avail
             && self.necros == base.necros
+            && self.adv_necro_sel == base.adv_necro_sel
+            && self.necros_used == base.necros_used
+            && self.necro_pick_pending == base.necro_pick_pending
             && self.turn == base.turn
             && self.turn_cap == base.turn_cap
             && self.side == base.side
@@ -11484,6 +11540,9 @@ fn arb_base_hash(base: &MinionsState) -> u64 {
     base.roster.hash64.hash(&mut h);
     base.avail.hash(&mut h);
     base.necros.hash(&mut h);
+    base.adv_necro_sel.hash(&mut h);
+    base.necros_used.hash(&mut h);
+    base.necro_pick_pending.hash(&mut h);
     base.turn.hash(&mut h);
     base.turn_cap.hash(&mut h);
     base.side.hash(&mut h);
@@ -12158,6 +12217,35 @@ impl OrtLatticeEval {
     }
 }
 
+/// Fail-fast guard (`S7`): an `s18` or `s22` (`< s36`) `arb_roster` model cannot evaluate
+/// states with `adv_necro_sel == true`, pending Necromancer picks, `Stage::PickNecro`, or
+/// historical `necros_used` bits beyond each side's currently active advanced Necromancer.
+pub(crate) fn check_arb_necro_sel_compat(
+    n_scalars: usize,
+    base: &MinionsState,
+    stage: Stage,
+) -> Result<()> {
+    if n_scalars < N_GLOBAL_SCALARS_S36 {
+        let active = base.active_necro_bits();
+        let extra_used =
+            (base.necros_used[0] & !active[0]) != 0 || (base.necros_used[1] & !active[1]) != 0;
+        ensure!(
+            !base.adv_necro_sel
+                && base.necro_pick_pending == [false, false]
+                && stage != Stage::PickNecro
+                && !extra_used,
+            "arb_roster s{n_scalars} model cannot evaluate adv_necro_sel / PickNecro / used-history state \
+             (adv_necro_sel={}, pending={:?}, used={:?}, active={:?}, stage={:?}); requires s36/k73",
+            base.adv_necro_sel,
+            base.necro_pick_pending,
+            base.necros_used,
+            active,
+            stage,
+        );
+    }
+    Ok(())
+}
+
 impl LatticeEval for OrtLatticeEval {
     fn use_match_equity_wrapper(&self) -> bool {
         if self.arb_roster {
@@ -12217,26 +12305,37 @@ impl LatticeEval for OrtLatticeEval {
                     r.root.base.avail
                 );
             }
-        } else if !self.per_side_necro {
-            for s in states {
-                ensure!(
-                    s.base.has_basic_necros(),
-                    "legacy s18 arb_roster model cannot evaluate non-basic Necromancers \
-                     (me={}, opp={})",
-                    s.base.necros[0].name(),
-                    s.base.necros[1].name(),
-                );
+        } else {
+            if !self.per_side_necro {
+                for s in states {
+                    ensure!(
+                        s.base.has_basic_necros(),
+                        "legacy s18 arb_roster model cannot evaluate non-basic Necromancers \
+                         (me={}, opp={})",
+                        s.base.necros[0].name(),
+                        s.base.necros[1].name(),
+                    );
+                }
+                for r in reqs {
+                    ensure!(
+                        r.root.base.has_basic_necros() && r.node.base.has_basic_necros(),
+                        "legacy s18 arb_roster model cannot evaluate non-basic Necromancers \
+                         (root=({}, {}), node=({}, {}))",
+                        r.root.base.necros[0].name(),
+                        r.root.base.necros[1].name(),
+                        r.node.base.necros[0].name(),
+                        r.node.base.necros[1].name(),
+                    );
+                }
             }
-            for r in reqs {
-                ensure!(
-                    r.root.base.has_basic_necros() && r.node.base.has_basic_necros(),
-                    "legacy s18 arb_roster model cannot evaluate non-basic Necromancers \
-                     (root=({}, {}), node=({}, {}))",
-                    r.root.base.necros[0].name(),
-                    r.root.base.necros[1].name(),
-                    r.node.base.necros[0].name(),
-                    r.node.base.necros[1].name(),
-                );
+            if self.n_scalars < N_GLOBAL_SCALARS_S36 {
+                for s in states {
+                    check_arb_necro_sel_compat(self.n_scalars, &s.base, s.stage)?;
+                }
+                for r in reqs {
+                    check_arb_necro_sel_compat(self.n_scalars, &r.root.base, r.root.stage)?;
+                    check_arb_necro_sel_compat(self.n_scalars, &r.node.base, r.node.stage)?;
+                }
             }
         }
         let cache = self.cache.clone().filter(|_| T2_CACHE_ON.load(Relaxed));
@@ -14409,7 +14508,7 @@ mod tests {
                 let opts = cur.options();
                 let cell = match cur.stage {
                     Stage::Fates => cur.enemies[cur.idx],
-                    Stage::Moves => cur.friends[cur.idx],
+                    Stage::Moves | Stage::PickNecro => cur.friends[cur.idx],
                     Stage::Spawns => cur.spawn_cells[cur.idx],
                     Stage::Terminal => 0,
                 };
@@ -16556,7 +16655,7 @@ mod tests {
         assert!(meta.arb_roster);
         assert!(meta.lview);
         assert!(meta.lview_v2);
-        assert_eq!(meta.lv_slots, NET_SLOTS_ARB);
+        assert_eq!(meta.lv_slots, NET_SLOTS_ARB_K67);
         assert_eq!(meta.n_scalars, N_GLOBAL_SCALARS_S18);
         assert!(!meta.per_side_necro);
         assert!(!meta.bootstrap_match_equity);
@@ -17202,7 +17301,7 @@ mod tests {
             "tier1_st_b256_i8",
             SPARSE_PLANES,
             N_GLOBAL_SCALARS_S18,
-            NET_SLOTS_ARB,
+            NET_SLOTS_ARB_K67,
             true,
             true,
             48,
@@ -17372,7 +17471,7 @@ mod tests {
                     );
                     // Also check `from_flat` round-trip.
                     assert_eq!(
-                        PackedKid::from_flat((cell * NET_SLOTS_ARB + slot) as i32),
+                        PackedKid::from_flat((cell * NET_SLOTS_ARB + slot) as i32, NET_SLOTS_ARB),
                         pk
                     );
                 }
@@ -17797,7 +17896,7 @@ mod tests {
             "tier2_cg_u4096",
             SPARSE_PLANES,
             N_GLOBAL_SCALARS_S18,
-            NET_SLOTS_ARB,
+            NET_SLOTS_ARB_K67,
             true,
             true,
             48,
@@ -17807,7 +17906,7 @@ mod tests {
             "tier2_cg_u4096",
             SPARSE_PLANES,
             N_GLOBAL_SCALARS_S18,
-            NET_SLOTS_ARB,
+            NET_SLOTS_ARB_K67,
             true,
             true,
             48,
@@ -17817,7 +17916,7 @@ mod tests {
             "tier2",
             SPARSE_PLANES,
             N_GLOBAL_SCALARS_S18,
-            NET_SLOTS_ARB,
+            NET_SLOTS_ARB_K67,
             true,
             false,
             128,
@@ -17827,7 +17926,7 @@ mod tests {
             "tier2",
             SPARSE_PLANES,
             N_GLOBAL_SCALARS_S18,
-            NET_SLOTS_ARB,
+            NET_SLOTS_ARB_K67,
             true,
             false,
             128,
@@ -17837,7 +17936,7 @@ mod tests {
             "tier1_st_b256_i8",
             SPARSE_PLANES,
             N_GLOBAL_SCALARS_S18,
-            NET_SLOTS_ARB,
+            NET_SLOTS_ARB_K67,
             true,
             true,
             48,
@@ -18000,7 +18099,7 @@ mod tests {
                 }
                 let cell = match cur.stage {
                     Stage::Fates => cur.enemies[cur.idx],
-                    Stage::Moves => cur.friends[cur.idx],
+                    Stage::Moves | Stage::PickNecro => cur.friends[cur.idx],
                     Stage::Spawns => cur.spawn_cells[cur.idx],
                     Stage::Terminal => break,
                 };
@@ -18137,7 +18236,8 @@ mod tests {
         )
         .unwrap();
         let m_s22 = parse_model_meta(&d_s22).unwrap();
-        assert_eq!(m_s22.n_scalars, N_GLOBAL_SCALARS);
+        assert_eq!(m_s22.n_scalars, N_GLOBAL_SCALARS_S22);
+        assert_eq!(m_s22.lv_slots, NET_SLOTS_ARB_K67);
         assert!(m_s22.per_side_necro);
 
         for (tag, body) in [
@@ -18170,7 +18270,7 @@ mod tests {
             "tier1",
             SPARSE_PLANES,
             N_GLOBAL_SCALARS_S18,
-            NET_SLOTS_ARB,
+            NET_SLOTS_ARB_K67,
             true,
             true,
             64,
@@ -18179,8 +18279,8 @@ mod tests {
         let c_s22_f = trt_cache_name_with_folded(
             "tier1",
             SPARSE_PLANES,
-            N_GLOBAL_SCALARS,
-            NET_SLOTS_ARB,
+            N_GLOBAL_SCALARS_S22,
+            NET_SLOTS_ARB_K67,
             true,
             true,
             64,
@@ -18191,19 +18291,19 @@ mod tests {
         assert!(c_s22_f.contains("_s22_"));
 
         let p1_s18 = tier1_profile_str_arb(32, N_GLOBAL_SCALARS_S18, D_UNIT, false);
-        let p1_s22 = tier1_profile_str_arb(32, N_GLOBAL_SCALARS, D_UNIT, true);
+        let p1_s22 = tier1_profile_str_arb(32, N_GLOBAL_SCALARS_S22, D_UNIT, true);
         assert!(!p1_s18.contains("rnecro:"));
         assert!(p1_s18.contains("rscal:32x18"));
         assert!(p1_s22.contains("rscal:32x22"));
         assert!(p1_s22.contains(&format!(",rnecro:32x2x{D_UNIT}")));
 
         let p2_u_s18 = tier2_profile_str_arb(64, 512, 8, 128, N_GLOBAL_SCALARS_S18, D_UNIT, false);
-        let p2_u_s22 = tier2_profile_str_arb(64, 512, 8, 128, N_GLOBAL_SCALARS, D_UNIT, true);
+        let p2_u_s22 = tier2_profile_str_arb(64, 512, 8, 128, N_GLOBAL_SCALARS_S22, D_UNIT, true);
         assert!(!p2_u_s18.contains("unecro:"));
         assert!(p2_u_s22.contains(&format!(",unecro:8x2x{D_UNIT}")));
         assert!(p2_u_s22.contains("nscal:64x22"));
 
-        let p2_f_s22 = tier2_profile_str_arb_folded(64, 512, 8, 64, N_GLOBAL_SCALARS);
+        let p2_f_s22 = tier2_profile_str_arb_folded(64, 512, 8, 64, N_GLOBAL_SCALARS_S22);
         assert!(p2_f_s22.contains("nscal:64x22"));
         assert!(!p2_f_s22.contains("unecro:"));
 
@@ -18323,7 +18423,7 @@ mod tests {
         assert!(!eval_s18.per_side_necro());
         assert_eq!(eval_s18.n_scalars, N_GLOBAL_SCALARS_S18);
         assert!(eval_s22.per_side_necro());
-        assert_eq!(eval_s22.n_scalars, N_GLOBAL_SCALARS);
+        assert_eq!(eval_s22.n_scalars, N_GLOBAL_SCALARS_S22);
 
         let mut rng = ChaCha8Rng::seed_from_u64(0x518_5220_CAFE);
         let mut max_v1_diff = 0.0f32;
@@ -18364,7 +18464,7 @@ mod tests {
                 }
                 let cell = match cur.stage {
                     Stage::Fates => cur.enemies[cur.idx],
-                    Stage::Moves => cur.friends[cur.idx],
+                    Stage::Moves | Stage::PickNecro => cur.friends[cur.idx],
                     Stage::Spawns => cur.spawn_cells[cur.idx],
                     Stage::Terminal => break,
                 };
@@ -18651,15 +18751,19 @@ mod tests {
     #[test]
     fn trt_arch_sig_and_parallel_timing_copy() {
         assert_eq!(
-            trt_arch_sig(25, N_GLOBAL_SCALARS, NET_SLOTS_ARB, true, true, 48, D_UNIT, false),
+            trt_arch_sig(25, N_GLOBAL_SCALARS_S22, NET_SLOTS_ARB_K67, true, true, 48, D_UNIT, false),
             "arbf48_s22_k67_d15"
         );
         assert_eq!(
-            trt_arch_sig(25, N_GLOBAL_SCALARS, NET_SLOTS_ARB, true, true, 48, D_UNIT, true),
+            trt_arch_sig(25, N_GLOBAL_SCALARS_S22, NET_SLOTS_ARB_K67, true, true, 48, D_UNIT, true),
             "arbf48_s22_k67_d15_i8"
         );
         assert_eq!(
-            trt_arch_sig(25, N_GLOBAL_SCALARS_S18, NET_SLOTS_ARB, true, false, 128, D_UNIT_LEGACY, false),
+            trt_arch_sig(25, N_GLOBAL_SCALARS_S36, NET_SLOTS_ARB_K73, true, true, 48, D_UNIT, false),
+            "arbf48_s36_k73_d15"
+        );
+        assert_eq!(
+            trt_arch_sig(25, N_GLOBAL_SCALARS_S18, NET_SLOTS_ARB_K67, true, false, 128, D_UNIT_LEGACY, false),
             "arb_s18_k67"
         );
 
@@ -18963,7 +19067,7 @@ mod tests {
             let kids = root.children();
             let cell = match root.stage {
                 Stage::Fates => root.enemies[root.idx],
-                Stage::Moves => root.friends[root.idx],
+                Stage::Moves | Stage::PickNecro => root.friends[root.idx],
                 Stage::Spawns => root.spawn_cells[root.idx],
                 Stage::Terminal => continue,
             };
@@ -19017,16 +19121,20 @@ mod exile_tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        parse_model_meta, prepare_batch_with_planes, trt_cache_name, OrtLatticeEval, Queue,
+        check_arb_necro_sel_compat, parse_model_meta, prepare_batch_with_planes, trt_cache_name,
+        trt_cache_name_ext, ArbBaseLru, OrtLatticeEval, PackedKid, Queue, CELLS, D_UNIT,
         D_UNIT_LEGACY, SPARSE_PLANES,
     };
     use crate::game::{MinionsState, PHASE_ATTACK};
     use crate::lattice::{ExpandReq, LatticeEval};
-    use crate::lview::{EXILE_SLOT, NET_SLOTS, NET_SLOTS_V46};
+    use crate::lview::{
+        EXILE_SLOT, NET_SLOTS, NET_SLOTS_ARB_K67, NET_SLOTS_ARB_K73, NET_SLOTS_V46,
+        N_GLOBAL_SCALARS_S22, N_GLOBAL_SCALARS_S36,
+    };
     use crate::map::{idx, N};
     use crate::steps::{Stage, StepState, N_SCALARS, N_SCALARS_S16};
     use crate::turn::MOVE_EXILE;
-    use crate::units::{Unit, NUM_UNITS};
+    use crate::units::{Unit, NECRO_DEADLY, NECRO_RANGED, NUM_UNITS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
         s.cells[c as usize] = 1 + u.0 + NUM_UNITS as u8 * side;
@@ -19227,5 +19335,135 @@ mod exile_tests {
                 (c_z0 as usize * 47 + EXILE_SLOT) as i32,
             ]
         );
+    }
+
+    #[test]
+    fn s36_k73_meta_packing_lru_and_s22_fail_fast() {
+        let base_dir = tmp_dir("s36_k73");
+        let _ = remove_dir_all(&base_dir);
+        create_dir_all(&base_dir).unwrap();
+
+        // 1. parse_model_meta accepts (18,67), (22,67), (36,73) and rejects invalid combos.
+        for (tag, body, want_ns, want_ls, want_psn) in [
+            (
+                "s18_k67",
+                r#"{"c_trunk":128,"arb_roster":true,"n_global_scalars":18,"lv_slots":67}"#,
+                18usize,
+                67usize,
+                false,
+            ),
+            (
+                "s22_k67",
+                r#"{"c_trunk":128,"arb_roster":true,"n_global_scalars":22,"per_side_necro":true,"lv_slots":67}"#,
+                22usize,
+                67usize,
+                true,
+            ),
+            (
+                "s36_k73",
+                r#"{"c_trunk":128,"arb_roster":true,"n_global_scalars":36,"per_side_necro":true,"lv_slots":73,"adv_necro_sel":true}"#,
+                36usize,
+                73usize,
+                true,
+            ),
+        ] {
+            let d = base_dir.join(tag);
+            create_dir_all(&d).unwrap();
+            write(d.join("lattice.json"), body).unwrap();
+            let m = parse_model_meta(&d).unwrap();
+            assert_eq!(m.n_scalars, want_ns, "{tag}");
+            assert_eq!(m.lv_slots, want_ls, "{tag}");
+            assert_eq!(m.per_side_necro, want_psn, "{tag}");
+        }
+        for (tag, body) in [
+            (
+                "bad_s22_k73",
+                r#"{"c_trunk":128,"arb_roster":true,"n_global_scalars":22,"per_side_necro":true,"lv_slots":73}"#,
+            ),
+            (
+                "bad_s36_k67",
+                r#"{"c_trunk":128,"arb_roster":true,"n_global_scalars":36,"per_side_necro":true,"lv_slots":67}"#,
+            ),
+            (
+                "bad_s36_no_psn",
+                r#"{"c_trunk":128,"arb_roster":true,"n_global_scalars":36,"per_side_necro":false,"lv_slots":73}"#,
+            ),
+        ] {
+            let d = base_dir.join(tag);
+            create_dir_all(&d).unwrap();
+            write(d.join("lattice.json"), body).unwrap();
+            assert!(parse_model_meta(&d).is_err(), "{tag} must be rejected");
+        }
+        let _ = remove_dir_all(&base_dir);
+
+        // 2. TRT cache isolation for _s36_k73_ vs _s22_k67_.
+        let c22 = trt_cache_name_ext(
+            "tier2",
+            SPARSE_PLANES,
+            N_GLOBAL_SCALARS_S22,
+            NET_SLOTS_ARB_K67,
+            true,
+            true,
+            true,
+            48,
+            D_UNIT,
+        );
+        let c36 = trt_cache_name_ext(
+            "tier2",
+            SPARSE_PLANES,
+            N_GLOBAL_SCALARS_S36,
+            NET_SLOTS_ARB_K73,
+            true,
+            true,
+            true,
+            48,
+            D_UNIT,
+        );
+        assert_ne!(c22, c36);
+        assert!(c22.contains("_s22_k67_"), "{c22}");
+        assert!(c36.contains("_s36_k73_"), "{c36}");
+
+        // 3. PackedKid::from_flat dual-width k67 vs k73 and zero MoveGather/SpawnGather on PickNecro slots 67..73.
+        for cell in [0usize, 17, CELLS - 1] {
+            let pk_ex67 = PackedKid::from_flat((cell * NET_SLOTS_ARB_K67 + 66) as i32, NET_SLOTS_ARB_K67);
+            let pk_ex73 = PackedKid::from_flat((cell * NET_SLOTS_ARB_K73 + 66) as i32, NET_SLOTS_ARB_K73);
+            assert_eq!(pk_ex67, pk_ex73);
+            assert_eq!(pk_ex73.unpack(0).0, 66);
+            for slot in 67..73usize {
+                let pk = PackedKid::from_flat((cell * NET_SLOTS_ARB_K73 + slot) as i32, NET_SLOTS_ARB_K73);
+                let (ks, ksrc, kdst, kmv, _kspi, kspm) = pk.unpack(2);
+                assert_eq!(ks, slot as i32);
+                assert_eq!(ksrc, (2 * CELLS + cell) as i32);
+                assert_eq!(kdst, ksrc);
+                assert_eq!(kmv, 0.0);
+                assert_eq!(kspm, 0.0);
+            }
+        }
+
+        // 4. ArbBaseLru isolates adv_necro_sel, necros_used, and necro_pick_pending.
+        let mut lru = ArbBaseLru::default();
+        let s0 = MinionsState::with_bid(2).with_points_to_win(2);
+        let s1 = s0.clone().with_adv_necro_sel(true);
+        let s2 = s1.clone().with_necro_pick_pending([true, false]);
+        let s3 = s2.clone().with_necros_used([0b00_0010, 0]);
+        assert!(!lru.get_or_insert(&s0).1);
+        assert!(!lru.get_or_insert(&s1).1);
+        assert!(!lru.get_or_insert(&s2).1);
+        assert!(!lru.get_or_insert(&s3).1);
+        assert!(lru.get_or_insert(&s0).1);
+        assert!(lru.get_or_insert(&s3).1);
+
+        // 5. S7 strict fail-fast on s18/s22 vs allowed 1-pt --eval-necros vs s36.
+        let ok_eval_necros = MinionsState::with_bid(1).with_necros([NECRO_DEADLY, NECRO_RANGED]);
+        assert!(check_arb_necro_sel_compat(N_GLOBAL_SCALARS_S22, &ok_eval_necros, Stage::Fates).is_ok());
+        assert!(check_arb_necro_sel_compat(N_GLOBAL_SCALARS_S22, &s1, Stage::Fates).is_err());
+        assert!(check_arb_necro_sel_compat(N_GLOBAL_SCALARS_S22, &s2, Stage::PickNecro).is_err());
+        let extra_hist = ok_eval_necros
+            .clone()
+            .with_necros_used([(1 << 2) | (1 << 0), 1 << 3]);
+        assert!(check_arb_necro_sel_compat(N_GLOBAL_SCALARS_S22, &extra_hist, Stage::Fates).is_err());
+        assert!(check_arb_necro_sel_compat(N_GLOBAL_SCALARS_S36, &s1, Stage::Fates).is_ok());
+        assert!(check_arb_necro_sel_compat(N_GLOBAL_SCALARS_S36, &s2, Stage::PickNecro).is_ok());
+        assert!(check_arb_necro_sel_compat(N_GLOBAL_SCALARS_S36, &extra_hist, Stage::Fates).is_ok());
     }
 }

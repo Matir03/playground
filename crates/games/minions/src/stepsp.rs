@@ -132,7 +132,7 @@ pub fn encode_record(v: &View, target: f32, prior: f32, visits: u32, out: &mut V
         Stage::Fates => 0,
         Stage::Moves => 1,
         Stage::Spawns => 2,
-        Stage::Terminal => 3,
+        Stage::Terminal | Stage::PickNecro => 3,
     });
     out.extend_from_slice(&(visits.min(u16::MAX as u32) as u16).to_le_bytes());
     out.extend_from_slice(&target.to_le_bytes());
@@ -1029,7 +1029,11 @@ pub fn greedy_turn(
 ) -> anyhow::Result<crate::game::MinionsState> {
     let mut s = StepState::begin(real, salt);
     let f0 = s.flipped;
-    while !s.is_terminal() && s.flipped == f0 {
+    let start_stage = s.stage;
+    while !s.is_terminal()
+        && s.flipped == f0
+        && !(start_stage == Stage::PickNecro && s.stage != Stage::PickNecro)
+    {
         let opts = s.options();
         if opts.is_empty() {
             anyhow::bail!("dead end in a greedy turn");
@@ -2012,6 +2016,18 @@ pub fn set_match_shadow(on: bool) {
     MATCH_SHADOW.store(on, Ordering::Relaxed);
 }
 
+/// `steps-match --adv-necro-sel`: enable board-reset advanced Necromancer selection (`s36/k73`).
+static MATCH_ADV_NECRO_SEL: AtomicBool = AtomicBool::new(false);
+
+pub fn set_match_adv_necro_sel(on: bool) {
+    MATCH_ADV_NECRO_SEL.store(on, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn match_adv_necro_sel() -> bool {
+    MATCH_ADV_NECRO_SEL.load(Ordering::Relaxed)
+}
+
 /// `steps-match --openings`: pair i starts from entry i.
 static MATCH_STARTS: std::sync::OnceLock<Vec<crate::game::MinionsState>> =
     std::sync::OnceLock::new();
@@ -2623,6 +2639,7 @@ fn plan_pair_maps(
 #[inline]
 fn stamp_opening_turn_cap(mut s: MinionsState, turn_cap: u16, points_to_win: u8) -> MinionsState {
     s.points_to_win = points_to_win.max(1);
+    s.adv_necro_sel = match_adv_necro_sel();
     s.turn_cap = if turn_cap == 0 {
         0
     } else {
@@ -3072,6 +3089,7 @@ fn resolve_match_start(
             let base0 = MinionsState::with_map_and_bid(0, *graveyards, *water)
                 .with_roster(*roster, *avail)
                 .with_necros(*necros)
+                .with_adv_necro_sel(match_adv_necro_sel())
                 .with_turn_cap(turn_cap)
                 .with_points_to_win(points_to_win);
             let compute_bid = || -> Result<i16> {
@@ -3112,6 +3130,7 @@ fn resolve_match_start(
             Ok(MinionsState::with_map_and_bid(x, *graveyards, *water)
                 .with_roster(*roster, *avail)
                 .with_necros(*necros)
+                .with_adv_necro_sel(match_adv_necro_sel())
                 .with_turn_cap(turn_cap)
                 .with_points_to_win(points_to_win))
         }

@@ -48,6 +48,22 @@
 //! Games that reach [`MAX_TURNS`] are decided by [`adjudicate`] rather than
 //! played out — the full game has no draws, but two passive players can shuffle
 //! forever, and self-play needs a bound.
+//!
+//! ## Board-reset advanced Necromancer selection (`adv_necro_sel`, S9)
+//!
+//! When [`MinionsState::adv_necro_sel`] is enabled on a multi-point match, each
+//! board reset sets `necro_pick_pending = [true, true]` and resets both sides to
+//! the neutral [`crate::units::NECRO_BASIC`] placeholder until each player picks
+//! an unused advanced Necromancer ([`MinionsMove::PickNecro`]) at the start of
+//! their first turn on the new board. Intentional divergences from upstream
+//! `minions-python`:
+//! - Uses the 6 spell/terrain-less advanced Necromancers (`0x3F -> 0x00`
+//!   wrap-around) rather than `minions-python`'s 8 types (including `terrain`
+//!   and `mana`).
+//! - Enforces pick-first at turn start with a neutral `NECRO_BASIC` placeholder,
+//!   fixing `minions-python`'s provisional-`available[0]` double-zombie quirk.
+//! - Leaves an unpicked side's `necros_used` bitmask unchanged if a board ends
+//!   before their first turn.
 
 use std::cmp::Ordering;
 use std::fmt::{Display, Formatter, Result as FmtResult};
@@ -67,9 +83,10 @@ use crate::map::{GRAVEYARD_XY, NEIGHBORS, NO_CELL};
 use crate::net_seat::choose as net_seat_choose;
 use crate::solver::greedy_move;
 use crate::units::{
-    Attack, NecroSpec, RosterRef, Unit, UnitDef, UnitStats, UnitTable, BUYABLE, CLASSIC_AVAIL,
-    CLASSIC_UNIT_TABLE, LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, MAX_ROSTER_SLOTS, NECRO_BASIC,
-    NUM_BUYABLE, NUM_UNITS,
+    Attack, NecroSpec, RosterRef, Unit, UnitDef, UnitStats, UnitTable, ADV_NECROS,
+    ADV_NECRO_NAMES, ALL_ADV_NECROS_MASK, BUYABLE, CLASSIC_AVAIL, CLASSIC_UNIT_TABLE,
+    LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, MAX_ROSTER_SLOTS, NECRO_BASIC, NUM_BUYABLE, NUM_UNITS,
+    N_ADV_NECROS,
 };
 
 pub use crate::map::GRAVEYARDS_TO_WIN;
@@ -513,6 +530,13 @@ pub struct MinionsState {
     pub roster: RosterRef,
     /// Per-side Necromancer specs (`[side 0, side 1]`; defaults to `[NECRO_BASIC; 2]`).
     pub necros: [NecroSpec; 2],
+    /// Opt-in flag enabling board-reset advanced Necromancer selection (`false` by default).
+    pub adv_necro_sel: bool,
+    /// Per-side 6-bit mask of advanced Necromancers already used in the current cycle (`0..6`).
+    pub necros_used: [u8; 2],
+    /// Per-side flag indicating that side must execute [`MinionsMove::PickNecro`] at the start of
+    /// its first turn on a freshly reset board.
+    pub necro_pick_pending: [bool; 2],
 }
 
 impl MinionsState {
@@ -576,6 +600,49 @@ impl MinionsState {
         self.necros == [NECRO_BASIC; 2]
     }
 
+    /// Per-side bitmask of the currently active advanced Necromancer (`0` for `NECRO_BASIC`/custom).
+    #[inline]
+    pub fn active_necro_bits(&self) -> [u8; 2] {
+        [
+            self.necros[0].adv_slot().map_or(0, |k| 1u8 << k),
+            self.necros[1].adv_slot().map_or(0, |k| 1u8 << k),
+        ]
+    }
+
+    /// True if board-reset advanced Necromancer selection is disabled and no used/pending state is set.
+    #[inline]
+    pub fn has_default_necro_sel(&self) -> bool {
+        !self.adv_necro_sel
+            && self.necros_used == [0, 0]
+            && self.necro_pick_pending == [false, false]
+    }
+
+    /// True if this state carries non-default `adv_necro_sel` / `necro_pick_pending` / `necros_used`
+    /// state that cannot be losslessly represented in v4..v6 wire encoding.
+    #[inline]
+    pub fn needs_v7_encoding(&self) -> bool {
+        self.adv_necro_sel
+            || self.necro_pick_pending != [false, false]
+            || self.necros_used != self.active_necro_bits()
+    }
+
+    /// 6-bit mask of advanced Necromancer slots selectable by `side` (auto-wraps `0x3F -> 0x3F`).
+    #[inline]
+    pub fn avail_adv_necros_mask(&self, side: u8) -> u8 {
+        let used = self.necros_used[side as usize] & ALL_ADV_NECROS_MASK;
+        if used == ALL_ADV_NECROS_MASK {
+            ALL_ADV_NECROS_MASK
+        } else {
+            (!used) & ALL_ADV_NECROS_MASK
+        }
+    }
+
+    /// Lowest-index selectable advanced Necromancer slot (`0..6`) for `side`.
+    #[inline]
+    pub fn first_avail_adv_necro(&self, side: u8) -> u8 {
+        self.avail_adv_necros_mask(side).trailing_zeros() as u8
+    }
+
     /// Whether `side` is allowed to buy `u` into reinforcements under `self.avail`.
     #[inline]
     pub fn can_buy(&self, side: u8, u: Unit) -> bool {
@@ -583,12 +650,13 @@ impl MinionsState {
     }
 
     /// O(1) check whether this state uses the canonical classic-4 table, symmetric classic availability,
-    /// and canonical Basic Necromancers on both sides.
+    /// canonical Basic Necromancers on both sides, and default (disabled) necro-selection state.
     #[inline]
     pub fn is_canonical_classic(&self) -> bool {
         ptr_eq(self.roster, &CLASSIC_UNIT_TABLE)
             && self.avail == [CLASSIC_AVAIL, CLASSIC_AVAIL]
             && self.has_basic_necros()
+            && self.has_default_necro_sel()
     }
 
     /// Whether this state can be losslessly represented in the legacy 273B v4 wire format.
@@ -621,16 +689,66 @@ impl MinionsState {
 
     /// Return a copy of `self` using explicit per-side `[side 0, side 1]` Necromancer specs.
     ///
+    /// Auto-marks any active advanced Necromancer in `necros_used` (preserving Invariant 2).
     /// On a fresh Turn-0 opening (`turn == 0 && ply == 0 && spawn_locked`), idempotently
     /// sets the opener's starting Zombie reinforcement count to `1 + extra_zombies(side)`
     /// and re-primes `nw_hist`.
     pub fn with_necros(mut self, necros: [NecroSpec; 2]) -> Self {
         self.necros = necros;
+        for side in 0..2usize {
+            if !self.necro_pick_pending[side] {
+                if let Some(k) = necros[side].adv_slot() {
+                    self.necros_used[side] |= 1u8 << k;
+                }
+            }
+        }
         if self.turn == 0 && self.ply == 0 && self.spawn_locked {
             let side = self.side as usize;
             self.reinforcements[side][0] =
                 START_REINFORCEMENTS[0].saturating_add(necros[side].extra_zombies);
             self.prime_nw_hist();
+        }
+        self
+    }
+
+    /// Return a copy of `self` with board-reset advanced Necromancer selection enabled/disabled.
+    #[inline]
+    pub fn with_adv_necro_sel(mut self, on: bool) -> Self {
+        self.adv_necro_sel = on;
+        self
+    }
+
+    /// Return a copy of `self` with explicit per-side `necros_used` 6-bit masks, enforcing
+    /// canonical wrap-around (`0x3F -> 0` when pending) and Invariant 2 (active advanced necro marked).
+    pub fn with_necros_used(mut self, mut used: [u8; 2]) -> Self {
+        for side in 0..2usize {
+            used[side] &= ALL_ADV_NECROS_MASK;
+            if self.necro_pick_pending[side] {
+                if used[side] == ALL_ADV_NECROS_MASK {
+                    used[side] = 0;
+                }
+            } else if let Some(k) = self.necros[side].adv_slot() {
+                used[side] |= 1u8 << k;
+            }
+        }
+        self.necros_used = used;
+        self
+    }
+
+    /// Return a copy of `self` with explicit `necro_pick_pending` flags, enforcing Invariant 3
+    /// (`NECRO_BASIC` placeholder and canonical `0x3F -> 0` wrap-around while pending).
+    pub fn with_necro_pick_pending(mut self, pending: [bool; 2]) -> Self {
+        self.necro_pick_pending = pending;
+        for side in 0..2usize {
+            self.necros_used[side] &= ALL_ADV_NECROS_MASK;
+            if pending[side] {
+                self.necros[side] = NECRO_BASIC;
+                if self.necros_used[side] == ALL_ADV_NECROS_MASK {
+                    self.necros_used[side] = 0;
+                }
+            } else if let Some(k) = self.necros[side].adv_slot() {
+                self.necros_used[side] |= 1u8 << k;
+            }
         }
         self
     }
@@ -681,7 +799,22 @@ impl MinionsState {
         }
         self.pstate = [0; NUM_CELLS];
         self.reinforcements = [START_REINFORCEMENTS; 2];
-        if same_turn {
+        if self.adv_necro_sel {
+            for side in 0..2usize {
+                if !self.necro_pick_pending[side] {
+                    if let Some(k) = self.necros[side].adv_slot() {
+                        self.necros_used[side] |= 1u8 << k;
+                    }
+                }
+                self.necros_used[side] &= ALL_ADV_NECROS_MASK;
+                if self.necros_used[side] == ALL_ADV_NECROS_MASK {
+                    self.necros_used[side] = 0;
+                }
+                self.necros[side] = NECRO_BASIC;
+                self.necro_pick_pending[side] = true;
+            }
+        }
+        if same_turn && !self.necro_pick_pending[opener as usize] {
             let ez = self.extra_zombies(opener);
             if ez > 0 {
                 self.reinforcements[opener as usize][0] =
@@ -851,6 +984,40 @@ impl MinionsState {
         buf.to_vec()
     }
 
+    #[inline]
+    fn v7_pending_flags(&self) -> u8 {
+        (if self.necro_pick_pending[0] {
+            FLAG_NECRO_PENDING_0
+        } else {
+            0
+        }) | (if self.necro_pick_pending[1] {
+            FLAG_NECRO_PENDING_1
+        } else {
+            0
+        }) | (if self.adv_necro_sel {
+            FLAG_ADV_NECRO_SEL
+        } else {
+            0
+        })
+    }
+
+    /// Fixed-size append-only v7 encoding (`STATE_BYTES_V6 + 3`):
+    /// v6 layout followed by `[necros_used[0], necros_used[1], pending_flags]`.
+    pub fn encode_v7_into(&self, out: &mut [u8; STATE_BYTES_V7]) {
+        let v6: &mut [u8; STATE_BYTES_V6] = (&mut out[..STATE_BYTES_V6]).try_into().unwrap();
+        self.encode_v6_into(v6);
+        out[STATE_BYTES_V6] = self.necros_used[0] & ALL_ADV_NECROS_MASK;
+        out[STATE_BYTES_V6 + 1] = self.necros_used[1] & ALL_ADV_NECROS_MASK;
+        out[STATE_BYTES_V6 + 2] = self.v7_pending_flags();
+    }
+
+    /// Fixed-size v7 encoded state bytes (uniform stride across rosters, Necromancers, and board-reset selection).
+    pub fn encode_state_v7(&self) -> Vec<u8> {
+        let mut buf = [0u8; STATE_BYTES_V7];
+        self.encode_v7_into(&mut buf);
+        buf.to_vec()
+    }
+
     fn hash_v5(&self, zero_pstate: bool, zero_ply: bool) -> u128 {
         let fmix = |mut k: u64| {
             k ^= k >> 33;
@@ -899,6 +1066,18 @@ impl MinionsState {
                     .rotate_left(27);
             }
             let w = STATE_BYTES_V6 as u64;
+            a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
+            b = (b ^ w.rotate_left(29))
+                .wrapping_mul(0x4cf5ad432745937f)
+                .rotate_left(27);
+        }
+        if self.needs_v7_encoding() {
+            let w = u64::from(u32::from_le_bytes([
+                self.necros_used[0] & ALL_ADV_NECROS_MASK,
+                self.necros_used[1] & ALL_ADV_NECROS_MASK,
+                self.v7_pending_flags(),
+                0,
+            ])) ^ ((STATE_BYTES_V7 as u64) << 32);
             a = (a ^ w).wrapping_mul(0x87c37b91114253d5).rotate_left(31);
             b = (b ^ w.rotate_left(29))
                 .wrapping_mul(0x4cf5ad432745937f)
@@ -1079,6 +1258,9 @@ impl MinionsState {
             && self.avail == other.avail
             && self.roster == other.roster
             && self.necros == other.necros
+            && self.adv_necro_sel == other.adv_necro_sel
+            && self.necros_used == other.necros_used
+            && self.necro_pick_pending == other.necro_pick_pending
     }
 
     pub fn canonical(&self) -> Self {
@@ -1124,6 +1306,8 @@ impl MinionsState {
         out.scores.swap(0, 1);
         out.avail.swap(0, 1);
         out.necros.swap(0, 1);
+        out.necros_used.swap(0, 1);
+        out.necro_pick_pending.swap(0, 1);
         out
     }
 
@@ -1208,6 +1392,9 @@ impl Default for MinionsState {
             avail: [CLASSIC_AVAIL, CLASSIC_AVAIL],
             roster: &CLASSIC_UNIT_TABLE,
             necros: [NECRO_BASIC; 2],
+            adv_necro_sel: false,
+            necros_used: [0, 0],
+            necro_pick_pending: [false, false],
         };
         me.prime_nw_hist();
         me
@@ -1699,6 +1886,9 @@ pub enum MinionsMove {
     /// Any phase: sacrifice a friendly non-necromancer minion ($0 rebate, not
     /// returned to reinforcements, immediately vacating `at`).
     Exile { at: u8 },
+    /// Start of a player's first turn on a reset board (`necro_pick_pending[side]`):
+    /// select an unused advanced Necromancer slot `0..6` into [`ADV_NECROS`].
+    PickNecro(u8),
 }
 
 impl MinionsMove {
@@ -1765,6 +1955,7 @@ impl MinionsMove {
             MinionsMove::EndPhase => MinionsMove::EndPhase,
             MinionsMove::Resign => MinionsMove::Resign,
             MinionsMove::Exile { at } => MinionsMove::Exile { at: r(at) },
+            MinionsMove::PickNecro(slot) => MinionsMove::PickNecro(slot),
         }
     }
 }
@@ -1795,6 +1986,13 @@ impl Display for MinionsMove {
             MinionsMove::EndPhase => write!(f, "end"),
             MinionsMove::Resign => write!(f, "resign"),
             MinionsMove::Exile { at } => write!(f, "exile {}", cell_name(*at)),
+            MinionsMove::PickNecro(slot) => {
+                let name = ADV_NECRO_NAMES
+                    .get(*slot as usize)
+                    .copied()
+                    .unwrap_or("?");
+                write!(f, "pick_necro {name}")
+            }
         }
     }
 }
@@ -1907,7 +2105,7 @@ impl Minions {
 
         state.side = opp;
         state.phase = PHASE_ATTACK;
-        if state.winner == 0 {
+        if state.winner == 0 && !state.necro_pick_pending[opp as usize] {
             let ez = state.extra_zombies(opp);
             if ez > 0 {
                 state.reinforcements[opp as usize][0] =
@@ -1945,7 +2143,7 @@ impl Minions {
 
         state.side = opp;
         state.phase = PHASE_ATTACK;
-        if state.winner == 0 {
+        if state.winner == 0 && !state.necro_pick_pending[opp as usize] {
             let ez = state.extra_zombies(opp);
             if ez > 0 {
                 state.reinforcements[opp as usize][0] =
@@ -1989,6 +2187,16 @@ impl Game for Minions {
             return Vec::new();
         }
         let side = state.side;
+        if state.necro_pick_pending[side as usize] {
+            let avail = state.avail_adv_necros_mask(side);
+            let mut out = Vec::with_capacity(N_ADV_NECROS);
+            for k in 0..N_ADV_NECROS as u8 {
+                if (avail & (1u8 << k)) != 0 {
+                    out.push(MinionsMove::PickNecro(k));
+                }
+            }
+            return out;
+        }
         // Sized to a typical mid-game branching factor (~30-50 moves) so the
         // per-action enumeration in `random_playout` stops reallocating.
         let mut out = Vec::with_capacity(64);
@@ -2058,6 +2266,20 @@ impl Game for Minions {
     }
 
     fn is_legal(state: &Self::State, mv: &Self::Move) -> bool {
+        if Self::outcome(state).is_terminal() {
+            return false;
+        }
+        if state.necro_pick_pending[state.side as usize] {
+            return matches!(
+                *mv,
+                MinionsMove::PickNecro(slot)
+                    if (slot as usize) < N_ADV_NECROS
+                        && (state.avail_adv_necros_mask(state.side) & (1u8 << slot)) != 0
+            );
+        }
+        if matches!(*mv, MinionsMove::PickNecro(_)) {
+            return false;
+        }
         match mv {
             MinionsMove::Cycle { .. } => {
                 !Self::outcome(state).is_terminal()
@@ -2139,6 +2361,24 @@ impl Game for Minions {
             MinionsMove::Exile { at } => {
                 next.exile_cell_in_place(at);
             }
+            MinionsMove::PickNecro(slot) => {
+                let s = next.side as usize;
+                debug_assert!(next.necro_pick_pending[s]);
+                debug_assert!((slot as usize) < N_ADV_NECROS);
+                next.necros_used[s] &= ALL_ADV_NECROS_MASK;
+                if next.necros_used[s] == ALL_ADV_NECROS_MASK {
+                    next.necros_used[s] = 0;
+                }
+                debug_assert!((next.necros_used[s] & (1u8 << slot)) == 0);
+                let spec = ADV_NECROS[slot as usize];
+                next.necros[s] = spec;
+                next.necros_used[s] |= 1u8 << slot;
+                next.necro_pick_pending[s] = false;
+                if spec.extra_zombies > 0 {
+                    next.reinforcements[s][0] =
+                        next.reinforcements[s][0].saturating_add(spec.extra_zombies);
+                }
+            }
         }
         next.ply += 1;
         next
@@ -2210,6 +2450,8 @@ impl Game for Minions {
             let mut buf = [0u8; STATE_WORDS * 8];
             state.encode_into(&mut buf);
             buf[..STATE_BYTES].to_vec()
+        } else if state.needs_v7_encoding() {
+            state.encode_state_v7()
         } else if state.has_basic_necros() {
             state.encode_state_v5()
         } else {
@@ -2218,15 +2460,16 @@ impl Game for Minions {
     }
 
     fn decode_state(bytes: &[u8]) -> Result<Self::State> {
-        let (has_map, has_turn_cap, has_mp, has_v5, has_v6) = match bytes.len() {
-            LEGACY_STATE_BYTES => (false, false, false, false, false),
-            STATE_BYTES_V2 => (true, false, false, false, false),
-            STATE_BYTES_V3 => (true, true, false, false, false),
-            STATE_BYTES => (true, true, true, false, false),
-            STATE_BYTES_V5 => (true, true, true, true, false),
-            STATE_BYTES_V6 => (true, true, true, true, true),
+        let (has_map, has_turn_cap, has_mp, has_v5, has_v6, has_v7) = match bytes.len() {
+            LEGACY_STATE_BYTES => (false, false, false, false, false, false),
+            STATE_BYTES_V2 => (true, false, false, false, false, false),
+            STATE_BYTES_V3 => (true, true, false, false, false, false),
+            STATE_BYTES => (true, true, true, false, false, false),
+            STATE_BYTES_V5 => (true, true, true, true, false, false),
+            STATE_BYTES_V6 => (true, true, true, true, true, false),
+            STATE_BYTES_V7 => (true, true, true, true, true, true),
             got => bail!(
-                "minions state: expected {STATE_BYTES_V6} (v6) / {STATE_BYTES_V5} (v5) / {STATE_BYTES} (v4) / {STATE_BYTES_V3} (v3) / {STATE_BYTES_V2} (v2) / {LEGACY_STATE_BYTES} (legacy) bytes, got {got}"
+                "minions state: expected {STATE_BYTES_V7} (v7) / {STATE_BYTES_V6} (v6) / {STATE_BYTES_V5} (v5) / {STATE_BYTES} (v4) / {STATE_BYTES_V3} (v3) / {STATE_BYTES_V2} (v2) / {LEGACY_STATE_BYTES} (legacy) bytes, got {got}"
             ),
         };
         let mut s = MinionsState {
@@ -2250,6 +2493,9 @@ impl Game for Minions {
             avail: [CLASSIC_AVAIL, CLASSIC_AVAIL],
             roster: &CLASSIC_UNIT_TABLE,
             necros: [NECRO_BASIC; 2],
+            adv_necro_sel: false,
+            necros_used: [0, 0],
+            necro_pick_pending: [false, false],
         };
         let mut o = 0;
         s.cells.copy_from_slice(&bytes[o..o + NUM_CELLS]);
@@ -2351,6 +2597,53 @@ impl Game for Minions {
                     }
                     s.necros[side] = spec;
                 }
+                if has_v7 {
+                    let used0 = bytes[STATE_BYTES_V6];
+                    let used1 = bytes[STATE_BYTES_V6 + 1];
+                    let pflags = bytes[STATE_BYTES_V6 + 2];
+                    if (used0 & !ALL_ADV_NECROS_MASK) != 0 || (used1 & !ALL_ADV_NECROS_MASK) != 0 {
+                        bail!(
+                            "minions state: invalid v7 necros_used masks [{used0:#04x}, {used1:#04x}]"
+                        );
+                    }
+                    if (pflags & !FLAG_V7_VALID_MASK) != 0 {
+                        bail!("minions state: reserved v7 pending_flags bits set ({pflags:#04x})");
+                    }
+                    s.necros_used = [used0, used1];
+                    s.necro_pick_pending = [
+                        (pflags & FLAG_NECRO_PENDING_0) != 0,
+                        (pflags & FLAG_NECRO_PENDING_1) != 0,
+                    ];
+                    s.adv_necro_sel = (pflags & FLAG_ADV_NECRO_SEL) != 0;
+                    for side in 0..2usize {
+                        if s.necro_pick_pending[side] {
+                            if s.necros[side] != NECRO_BASIC {
+                                bail!(
+                                    "minions state: v7 side {side} has necro_pick_pending=true with non-basic necro {:?}",
+                                    s.necros[side]
+                                );
+                            }
+                            if s.necros_used[side] == ALL_ADV_NECROS_MASK {
+                                bail!(
+                                    "minions state: v7 side {side} has necro_pick_pending=true with unwrapped necros_used=0x3F"
+                                );
+                            }
+                        } else if let Some(k) = s.necros[side].adv_slot() {
+                            if (s.necros_used[side] & (1u8 << k)) == 0 {
+                                bail!(
+                                    "minions state: v7 side {side} active advanced necro slot {k} missing from necros_used={:#04x}",
+                                    s.necros_used[side]
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    for side in 0..2usize {
+                        if let Some(k) = s.necros[side].adv_slot() {
+                            s.necros_used[side] |= 1u8 << k;
+                        }
+                    }
+                }
             }
         } else {
             // Remap legacy v1..v4 side-1 cell bytes `7..=12` -> `27..=32`.
@@ -2408,6 +2701,7 @@ impl Game for Minions {
             MinionsMove::Resign => vec![6],
             MinionsMove::Exile { at } => vec![7, at],
             MinionsMove::AttackSplit { from, to, dmg } => vec![8, from, to, dmg],
+            MinionsMove::PickNecro(slot) => vec![9, slot],
         }
     }
 
@@ -2425,6 +2719,7 @@ impl Game for Minions {
             [6] => MinionsMove::Resign,
             [7, at] => MinionsMove::Exile { at },
             [8, from, to, dmg] => MinionsMove::AttackSplit { from, to, dmg },
+            [9, slot] if (slot as usize) < N_ADV_NECROS => MinionsMove::PickNecro(slot),
             _ => bail!("invalid minions move bytes (len={})", bytes.len()),
         })
     }
@@ -2473,6 +2768,19 @@ pub const STATE_V5_WORDS: usize = STATE_BYTES_V5.div_ceil(8);
 /// Wire size of a v6 encoded state (append-only over v5):
 /// v5 layout plus `2 * 10B` per-side [`NecroSpec`] (`533 B` on board10 / `431 B` on 7x7).
 pub const STATE_BYTES_V6: usize = STATE_BYTES_V5 + 20;
+
+/// Flags bit in v7 wire suffix: side 0 must pick an advanced Necromancer before acting.
+pub const FLAG_NECRO_PENDING_0: u8 = 0x01;
+/// Flags bit in v7 wire suffix: side 1 must pick an advanced Necromancer before acting.
+pub const FLAG_NECRO_PENDING_1: u8 = 0x02;
+/// Flags bit in v7 wire suffix: board-reset advanced Necromancer selection is enabled.
+pub const FLAG_ADV_NECRO_SEL: u8 = 0x04;
+/// Valid bitmask for the v7 `pending_flags` byte.
+pub const FLAG_V7_VALID_MASK: u8 = FLAG_NECRO_PENDING_0 | FLAG_NECRO_PENDING_1 | FLAG_ADV_NECRO_SEL;
+
+/// Wire size of a v7 encoded state (append-only over v6):
+/// v6 layout plus `[necros_used[0], necros_used[1], pending_flags]` (`536 B` on board10 / `434 B` on 7x7).
+pub const STATE_BYTES_V7: usize = STATE_BYTES_V6 + 3;
 
 impl Solver for Minions {
     fn choose_move(state: &Self::State) -> SearchOutcome<Self::Move> {
@@ -5224,15 +5532,15 @@ mod necro_variant_tests {
     use playground_core::Game;
 
     use super::{
-        encode_cell, net_worth, Minions, MinionsMove, MinionsState, GRAVEYARDS_TO_WIN,
-        PHASE_ATTACK, PHASE_SPAWN, START_REINFORCEMENTS, STATE_BYTES, STATE_BYTES_V5,
-        STATE_BYTES_V6,
+        encode_cell, net_worth, Minions, MinionsMove, MinionsState, FLAG_NECRO_PENDING_0,
+        GRAVEYARDS_TO_WIN, PHASE_ATTACK, PHASE_SPAWN, START_REINFORCEMENTS, STATE_BYTES,
+        STATE_BYTES_V5, STATE_BYTES_V6, STATE_BYTES_V7,
     };
     use crate::bitboard::{bit, cells};
     use crate::map::{idx, DEFAULT_GRAVEYARD_BB, NECRO_START};
     use crate::units::{
-        NecroSpec, Unit, NECRO_ARCANE, NECRO_BASIC, NECRO_DEADLY, NECRO_FLURRY, NECRO_MOUNTED,
-        NECRO_RANGED, NECRO_ZOMBIE, NUM_BUYABLE,
+        NecroSpec, Unit, ALL_ADV_NECROS_MASK, NECRO_ARCANE, NECRO_BASIC, NECRO_DEADLY,
+        NECRO_FLURRY, NECRO_MOUNTED, NECRO_RANGED, NECRO_ZOMBIE, NUM_BUYABLE, N_ADV_NECROS,
     };
 
     fn blank_necro_state(necros: [NecroSpec; 2]) -> MinionsState {
@@ -5516,5 +5824,156 @@ mod necro_variant_tests {
         assert_ne!(a.pos_key(), b.pos_key());
         assert_ne!(a.spawn_phase_key(), b.spawn_phase_key());
         assert!(!a.same_position(&b));
+    }
+
+    #[test]
+    fn adv_necro_sel_wire_v7_wraparound_resets_and_is_legal_guard() {
+        // 1. Move encode/decode tag 9, rotated(), Display.
+        for slot in 0..N_ADV_NECROS as u8 {
+            let mv = MinionsMove::PickNecro(slot);
+            assert_eq!(mv.rotated(), mv);
+            let enc = Minions::encode_move(&mv);
+            assert_eq!(enc, vec![9, slot]);
+            assert_eq!(Minions::decode_move(&enc).unwrap(), mv);
+            assert!(format!("{mv}").starts_with("pick_necro "));
+        }
+        assert!(Minions::decode_move(&[9, N_ADV_NECROS as u8]).is_err());
+
+        // 2. Wire v7 round-trip, rotated() involution, and hash/same_position isolation.
+        let s_pend = MinionsState::with_bid(2)
+            .with_points_to_win(3)
+            .with_adv_necro_sel(true)
+            .with_necro_pick_pending([true, false])
+            .with_necros_used([0b00_0101, 0b00_1000]);
+        assert!(s_pend.has_basic_necros() || s_pend.necros[0] == NECRO_BASIC);
+        assert!(!s_pend.has_default_necro_sel());
+        assert!(!s_pend.is_canonical_classic());
+        let enc7 = Minions::encode_state(&s_pend);
+        assert_eq!(enc7.len(), STATE_BYTES_V7);
+        assert_eq!(Minions::decode_state(&enc7).unwrap(), s_pend);
+        assert_eq!(s_pend.rotated().necros_used, [0b00_1000, 0b00_0101]);
+        assert_eq!(s_pend.rotated().necro_pick_pending, [false, true]);
+        assert_eq!(s_pend.rotated().rotated(), s_pend);
+
+        // Distinct necros_used / adv_necro_sel / pending must differ in key(), pos_key(), same_position().
+        let s_basic_off = MinionsState::with_bid(2).with_points_to_win(3);
+        let s_basic_on = s_basic_off.clone().with_adv_necro_sel(true);
+        assert_ne!(s_basic_off.key(), s_basic_on.key());
+        assert_ne!(s_basic_off.pos_key(), s_basic_on.pos_key());
+        assert!(!s_basic_off.same_position(&s_basic_on));
+        assert_eq!(Minions::encode_state(&s_basic_on).len(), STATE_BYTES_V7);
+
+        let s_u1 = s_pend.clone().with_necros_used([0b00_0111, 0b00_1000]);
+        assert_ne!(s_pend.key(), s_u1.key());
+        assert_ne!(s_pend.pos_key(), s_u1.pos_key());
+        assert!(!s_pend.same_position(&s_u1));
+
+        // 3. Reject invalid v7 wire invariants: reserved flag, high used bit, pending+non-basic, pending+0x3F, missing active bit.
+        let mut bad_flag = enc7.clone();
+        bad_flag[STATE_BYTES_V6 + 2] |= 0x80;
+        assert!(Minions::decode_state(&bad_flag).is_err());
+
+        let mut bad_used_hi = enc7.clone();
+        bad_used_hi[STATE_BYTES_V6] |= 0x40;
+        assert!(Minions::decode_state(&bad_used_hi).is_err());
+
+        let mut bad_unwrap = enc7.clone();
+        bad_unwrap[STATE_BYTES_V6] = ALL_ADV_NECROS_MASK;
+        assert!(Minions::decode_state(&bad_unwrap).is_err());
+
+        let mut bad_non_basic = MinionsState::with_bid(2)
+            .with_necros([NECRO_ARCANE, NECRO_BASIC])
+            .with_adv_necro_sel(true)
+            .encode_state_v7();
+        bad_non_basic[STATE_BYTES_V6 + 2] |= FLAG_NECRO_PENDING_0;
+        assert!(Minions::decode_state(&bad_non_basic).is_err());
+
+        let mut bad_missing_active = MinionsState::with_bid(2)
+            .with_necros([NECRO_ARCANE, NECRO_BASIC])
+            .with_adv_necro_sel(true)
+            .encode_state_v7();
+        bad_missing_active[STATE_BYTES_V6] = 0; // slot 0 missing while NECRO_ARCANE is active
+        assert!(Minions::decode_state(&bad_missing_active).is_err());
+
+        // Legacy v6 decode auto-populates necros_used from active advanced necros.
+        let v6_only = MinionsState::with_bid(1)
+            .with_necros([NECRO_DEADLY, NECRO_MOUNTED])
+            .encode_state_v6();
+        let dec_v6 = Minions::decode_state(&v6_only).unwrap();
+        assert_eq!(dec_v6.necros_used, [1 << 2, 1 << 5]);
+        assert!(!dec_v6.adv_necro_sel);
+        assert_eq!(dec_v6.necro_pick_pending, [false, false]);
+
+        // 4. is_legal guard blocks fast-path arms (Cycle, Resign, Exile, AttackSplit) + EndPhase when pending!
+        let mut s_guard = MinionsState::with_bid(0)
+            .with_points_to_win(2)
+            .with_adv_necro_sel(true)
+            .with_necro_pick_pending([true, true])
+            .with_necros_used([0b00_0001, 0]);
+        s_guard.post_reset_same_turn = false;
+        let mut zs = s_guard
+            .cells
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| (c == encode_cell(0, Unit::ZOMBIE)).then_some(i as u8));
+        let z0 = zs.next().unwrap();
+        let z1 = zs.next().unwrap();
+        assert!(!Minions::is_legal(&s_guard, &MinionsMove::Resign));
+        assert!(!Minions::is_legal(&s_guard, &MinionsMove::Exile { at: z0 }));
+        assert!(!Minions::is_legal(&s_guard, &MinionsMove::cycle(&[z0, z1])));
+        assert!(!Minions::is_legal(
+            &s_guard,
+            &MinionsMove::AttackSplit {
+                from: z0,
+                to: NECRO_START[1],
+                dmg: 1,
+            }
+        ));
+        assert!(!Minions::is_legal(&s_guard, &MinionsMove::EndPhase));
+        assert!(!Minions::is_legal(&s_guard, &MinionsMove::PickNecro(0))); // already used
+        assert!(Minions::is_legal(&s_guard, &MinionsMove::PickNecro(1)));
+        assert_eq!(Minions::legal_moves(&s_guard).len(), 5);
+
+        // After PickNecro(1) (Zombie), PickNecro is illegal and +1 Zombie is granted immediately.
+        let after_pick = Minions::apply(&s_guard, &MinionsMove::PickNecro(1));
+        assert!(!after_pick.necro_pick_pending[0]);
+        assert!(after_pick.necro_pick_pending[1]);
+        assert_eq!(after_pick.necros[0], NECRO_ZOMBIE);
+        assert_eq!(after_pick.necros_used[0], 0b00_0011);
+        assert_eq!(after_pick.reinforcements[0][0], START_REINFORCEMENTS[0] + 1);
+        assert!(!Minions::is_legal(&after_pick, &MinionsMove::PickNecro(2)));
+        assert!(Minions::is_legal(&after_pick, &MinionsMove::EndPhase));
+
+        // End opener's spawn-locked turn -> opponent is still pending, so opponent gets +0 extra zombie until picking!
+        let opp_turn = Minions::apply(&after_pick, &MinionsMove::EndPhase);
+        assert_eq!(opp_turn.side, 1);
+        assert!(opp_turn.necro_pick_pending[1]);
+        assert_eq!(opp_turn.reinforcements[1][0], START_REINFORCEMENTS[0]);
+        let opp_picked = Minions::apply(&opp_turn, &MinionsMove::PickNecro(1));
+        assert_eq!(opp_picked.necros[1], NECRO_ZOMBIE);
+        assert_eq!(opp_picked.reinforcements[1][0], START_REINFORCEMENTS[0] + 1);
+        assert!(!opp_picked.necro_pick_pending[1]);
+
+        // 5. Canonical wrap-around 0x3F -> 0x00 on reset_board (and Resign path).
+        let mut s_wrap = MinionsState::with_bid(0)
+            .with_points_to_win(3)
+            .with_adv_necro_sel(true)
+            .with_necros([NECRO_MOUNTED, NECRO_ARCANE])
+            .with_necros_used([0b01_1111, 0b11_1110]); // adding mounted (bit 5) => 0x3F; arcane (bit 0) => 0x3F
+        assert_eq!(s_wrap.necros_used, [ALL_ADV_NECROS_MASK, ALL_ADV_NECROS_MASK]);
+        let after_resign = Minions::apply(&s_wrap, &MinionsMove::Resign);
+        assert_eq!(after_resign.scores, [0, 1]);
+        assert_eq!(after_resign.necros, [NECRO_BASIC; 2]);
+        assert_eq!(after_resign.necro_pick_pending, [true, true]);
+        assert_eq!(after_resign.necros_used, [0, 0]);
+        assert_eq!(Minions::legal_moves(&after_resign).len(), N_ADV_NECROS);
+        let picked_after_wrap = Minions::apply(&after_resign, &MinionsMove::PickNecro(3));
+        assert_eq!(picked_after_wrap.necros_used[1], 1 << 3);
+
+        // 6. When adv_necro_sel == false, reset_board preserves existing persist-necros behavior.
+        s_wrap.adv_necro_sel = false;
+        let classic_resign = Minions::apply(&s_wrap, &MinionsMove::Resign);
+        assert_eq!(classic_resign.necros, [NECRO_MOUNTED, NECRO_ARCANE]);
+        assert_eq!(classic_resign.necro_pick_pending, [false, false]);
     }
 }

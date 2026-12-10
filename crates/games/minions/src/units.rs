@@ -743,6 +743,40 @@ pub struct NecroCatalogEntry {
     pub spec: NecroSpec,
 }
 
+/// Number of selectable advanced Necromancer variants on board reset.
+///
+/// ## Intentional `minions-python` divergences (S9)
+/// - Playground `arb24` uses the 6 spell/terrain-less advanced Necromancers
+///   (`arcane`, `zombie`, `deadly`, `ranged`, `flurry`, `mounted`) with 6-bit
+///   wrap-around (`0x3F -> 0x00`), whereas upstream `minions-python` has 8
+///   types (adding `terrain` and `mana`) wrapping at 8.
+/// - Selection is enforced pick-first at the start of each player's first turn
+///   on a reset board with `NECRO_BASIC` as a neutral placeholder while pending
+///   (avoiding `minions-python`'s provisional `available[0]` double-zombie quirk
+///   where keeping provisional `"zombie"` across turn 1 granted 3 zombies vs 2).
+/// - If a reset board ends before an unpicked player acts, that player's
+///   outgoing `necros_used` mask is unchanged.
+pub const N_ADV_NECROS: usize = 6;
+
+/// 6-bit mask covering all [`N_ADV_NECROS`] advanced Necromancer slots (`0..6`).
+pub const ALL_ADV_NECROS_MASK: u8 = 0x3F;
+
+/// The 6 selectable advanced Necromancer specs in slot order `0..6`
+/// (`0: arcane`, `1: zombie`, `2: deadly`, `3: ranged`, `4: flurry`, `5: mounted`).
+pub const ADV_NECROS: [NecroSpec; N_ADV_NECROS] = [
+    NECRO_ARCANE,
+    NECRO_ZOMBIE,
+    NECRO_DEADLY,
+    NECRO_RANGED,
+    NECRO_FLURRY,
+    NECRO_MOUNTED,
+];
+
+/// Canonical lowercase names of the 6 advanced Necromancers in slot order `0..6`.
+pub const ADV_NECRO_NAMES: [&str; N_ADV_NECROS] = [
+    "arcane", "zombie", "deadly", "ranged", "flurry", "mounted",
+];
+
 /// All 7 canonical Necromancer variants (exact parity with `NECRO_SPECS` in `python/minions_lattice_learner.py`).
 pub const NECRO_CATALOG: [NecroCatalogEntry; 7] = [
     NecroCatalogEntry { name: "basic", spec: NECRO_BASIC },
@@ -839,6 +873,20 @@ const fn necro_eq(a: NecroSpec, b: NecroSpec) -> bool {
 }
 
 impl NecroSpec {
+    /// Slot index `0..6` if `self` is one of the 6 selectable advanced Necromancers
+    /// (`ADV_NECROS`), or `None` for `NECRO_BASIC` / custom specs.
+    #[inline]
+    pub const fn adv_slot(self) -> Option<u8> {
+        let mut i = 0;
+        while i < N_ADV_NECROS {
+            if necro_eq(self, ADV_NECROS[i]) {
+                return Some(i as u8);
+            }
+            i += 1;
+        }
+        None
+    }
+
     #[inline]
     pub const fn to_bytes(self) -> [u8; 10] {
         let d = self.def.to_bytes();

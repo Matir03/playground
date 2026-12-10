@@ -93,6 +93,7 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
         MinionsMove::EndPhase => 0,
         MinionsMove::Resign => -10_000,
         MinionsMove::Exile { .. } => -1,
+        MinionsMove::PickNecro(_) => 0,
 
         // The greedy bot never cycles (its scores are per unit), so it plays
         // as it did before cyclic moves existed.

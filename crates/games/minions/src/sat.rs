@@ -1133,6 +1133,7 @@ pub fn fixes_of(s: &crate::steps::StepState) -> Vec<Fix> {
         Stage::Fates => (s.idx, 0),
         Stage::Moves => (s.enemies.len(), s.idx),
         Stage::Spawns | Stage::Terminal => (s.enemies.len(), s.friends.len()),
+        Stage::PickNecro => (0, 0),
     };
     let mut out = Vec::with_capacity(nf + nm);
     for &e in &s.enemies[..nf] {

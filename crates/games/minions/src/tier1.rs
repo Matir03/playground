@@ -6061,6 +6061,9 @@ impl Tier1 {
     /// when `core_pool && (core_pool_ew != 0.0 || core_pool_ew_rel != 0.0) && core_pool_deep_min > 0`.
     #[inline]
     pub fn wants_energy_node(&self, t: u32) -> bool {
+        if self.nodes[t as usize].state.stage == Stage::PickNecro {
+            return false;
+        }
         self.params.wants_energy_at(t)
             || (t > 0
                 && self.params.core_pool
@@ -6075,7 +6078,7 @@ impl Tier1 {
     /// Whether `CorePool[C]` progressive parking/promotion is active at tier-1 node `t`.
     #[inline]
     fn core_pool_active_at(&self, t: u32) -> bool {
-        if !self.params.core_pool {
+        if !self.params.core_pool || self.nodes[t as usize].state.stage == Stage::PickNecro {
             return false;
         }
         if t == 0 {
@@ -6634,6 +6637,9 @@ impl Tier1 {
     /// has changed since the last check (and no CorePool burst/drain invalidated it).
     #[inline]
     fn maybe_queue_core_pool_burst_gated(&mut self) {
+        if self.nodes[0].state.stage == Stage::PickNecro {
+            return;
+        }
         let key = (self.nodes[0].n, self.nodes[0].children.len() as u32);
         if key != self.last_burst_check {
             self.maybe_queue_core_pool_burst();
@@ -6649,6 +6655,7 @@ impl Tier1 {
             || count == 0
             || self.root_at != 0
             || self.focus != NONE
+            || self.nodes[0].state.stage == Stage::PickNecro
             || self.nodes[0].lattice.is_none()
             || self.nodes[0].children.is_empty()
         {
@@ -7226,10 +7233,11 @@ impl Tier1 {
         let lat_descents = l.stats.descents;
         let prefix = l.sink_prefixes(&[], sink);
         let core = l.sink_core_info(&[], sink);
-        let v = 1.0 - value;
-        let id = self.nodes.len() as u32;
         let mut state = sn.state().clone();
         state.ensure_turn_lists();
+        let same_side = state.flipped == self.nodes[t as usize].state.flipped;
+        let v = edge_v(same_side, f64::from(value)) as f32;
+        let id = self.nodes.len() as u32;
         let node = T1Node {
             state: BoxedState::new(state),
             parent: t,
@@ -7272,7 +7280,7 @@ impl Tier1 {
             compacted: false,
             origin: ORIGIN_LATTICE,
             burst_promoted: 0,
-            same_side: false,
+            same_side,
             special_turn: None,
             synth_necro_checked: false,
             synth_resign_checked: false,
@@ -7590,7 +7598,11 @@ impl Tier1 {
         }
         let (ptw, scores, post_reset, necro_done, resign_done, done_n, flipped, salt, root_turn) = {
             let nd = &self.nodes[t as usize];
-            if nd.terminal.is_some() || nd.state.base.points_to_win <= 1 {
+            if nd.terminal.is_some()
+                || nd.state.base.points_to_win <= 1
+                || nd.state.stage == Stage::PickNecro
+                || nd.state.base.necro_pick_pending[0]
+            {
                 return;
             }
             (
@@ -8484,7 +8496,8 @@ impl Tier1 {
                 };
                 vis.wstart = NONE;
                 vis.worigin = ORIGIN_LATTICE;
-                let free = !(t == 0 && (self.root_at != 0 || self.focus != NONE));
+                let free = !(t == 0 && (self.root_at != 0 || self.focus != NONE))
+                    && self.nodes[t as usize].state.stage != Stage::PickNecro;
                 // rp first (its share of widenings is unchanged, user
                 // 2026-10-25); the frontier replaces only root starts.
                 let mut chosen = None;
@@ -8528,7 +8541,8 @@ impl Tier1 {
                 && self.short_of_turns(t)
                 && !self.lattice_full(t)
             {
-                let free = !(t == 0 && (self.root_at != 0 || self.focus != NONE));
+                let free = !(t == 0 && (self.root_at != 0 || self.focus != NONE))
+                    && self.nodes[t as usize].state.stage != Stage::PickNecro;
                 let mut_blocked = (t > 0 && self.params.mutant_p_deep == 0.0)
                     || (t == 0
                         && self.params.mutant_warmup > 0
@@ -10819,7 +10833,9 @@ mod tests {
     use super::*;
     use crate::game::MinionsState;
     use crate::lattice::tests::HashLatticeEval;
-    use crate::lattice::{necro_kill, ExpandOut, LNode, PROF, SCANS, SCAN_VISITED, SCAN_WHY, ST_EVICT};
+    use crate::lattice::{
+        necro_kill, ExpandOut, LNode, PROF, SCANS, SCAN_VISITED, SCAN_WHY, ST_EVICT,
+    };
     use crate::selfplay::random_opening;
     use crate::tally;
     use rand::SeedableRng;
@@ -17093,18 +17109,23 @@ mod mp_tier1_tests {
 mod stall_fix_tests {
     use std::mem::size_of;
 
+    use anyhow::Result;
+
     use super::{Need1, SmallLog, T1Node, T1Params, Tier1, Visit, Wake, ORIGIN_LATTICE};
     use crate::bitboard::cells;
-    use crate::game::MinionsState;
-    use crate::lattice::tests::HashLatticeEval;
+    use crate::game::{MinionsMove, MinionsState};
+    use crate::lattice::tests::{check_stats, HashLatticeEval};
     use crate::lattice::{
-        Cursor, Kind, Lattice, LatticeEval, Need, ValueOut, NONFOLLOW_TAKEN_BURST, NONE,
+        necro_kill_min_rebate, resign_pareto_frontier, Cursor, ExpandOut, ExpandReq, Kind, Lattice,
+        LatticeEval, Need, ValueOut, NONFOLLOW_TAKEN_BURST, NONE,
     };
     use crate::lview::{
         arb_decl_inputs, arb_node_inputs, decl_features_ver, decl_state, node_features_ver,
+        NET_SLOTS_ARB_K73,
     };
-    use crate::steps::{StepState, N_SCALARS};
+    use crate::steps::{turn_actions, Stage, StepState, N_SCALARS};
     use crate::turn::{TurnSpec, TARGET_STAY};
+    use crate::units::NECRO_FLURRY;
 
     #[test]
     fn interior_widen_skips_follow_sat_clears_sat_and_stops_siblings() {
@@ -17525,6 +17546,148 @@ mod stall_fix_tests {
             t.feed_sink_value(0, sink, &ValueOut { v: 0.65, trunk: None });
             let need2 = t.advance(&mut vis).expect("finish visit with stale cursor path");
             assert!(matches!(need2, Need1::Done));
+        }
+    }
+
+    #[test]
+    fn pick_necro_lattice_check_stats_and_tier1_same_side_sign_chain() {
+        struct PickNecroMockEval;
+        impl LatticeEval for PickNecroMockEval {
+            fn lv_slots(&self) -> usize {
+                NET_SLOTS_ARB_K73
+            }
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let exps = reqs
+                    .iter()
+                    .map(|r| {
+                        let m = r.slots.len();
+                        let mut logits = vec![0.0f32; m];
+                        let mut values = vec![0.5f32; m];
+                        if r.node.stage == Stage::PickNecro {
+                            for (i, &(_, ch)) in r.slots.iter().enumerate() {
+                                // Prefer slot 4 (Flurry) strongly so search explores it first.
+                                logits[i] = if ch == 4 { 2.0 } else { 0.0 };
+                                values[i] = if ch == 4 { 0.85 } else { 0.30 };
+                            }
+                        }
+                        ExpandOut {
+                            logits,
+                            values,
+                            value: 0.55,
+                            energy: 0.0,
+                            trunk: None,
+                        }
+                    })
+                    .collect();
+                let vals = states
+                    .iter()
+                    .map(|s| {
+                        // Give slot 4 (Flurry) a high mover-POV value (0.88), other necros low (0.25).
+                        let v = if s.base.necros[0] == NECRO_FLURRY {
+                            0.88
+                        } else if s.stage == Stage::PickNecro {
+                            0.55
+                        } else {
+                            0.25
+                        };
+                        ValueOut { v, trunk: None }
+                    })
+                    .collect();
+                Ok((exps, vals))
+            }
+        }
+
+        let mut base = MinionsState::with_bid(2)
+            .with_points_to_win(2)
+            .with_adv_necro_sel(true)
+            .with_necro_pick_pending([true, true])
+            .with_necros_used([0b00_0101, 0b00_0010]);
+        base.scores = [1, 0];
+        base.prime_nw_hist();
+
+        // S4: necro_kill_min_rebate and resign_pareto_frontier must be disabled while pending.
+        assert!(necro_kill_min_rebate(&base).is_none());
+        assert!(resign_pareto_frontier(&base).is_empty());
+
+        // S2 + S3: 1-level Lattice with both random_order=false and random_order=true + check_stats().
+        for random_order in [false, true] {
+            let start = StepState::begin(&base, 7);
+            assert_eq!(start.stage, Stage::PickNecro);
+            let mut lat = Lattice::new(start).unwrap();
+            lat.random_order = random_order;
+            lat.use_match_equity = false;
+            let eval = PickNecroMockEval;
+            for _ in 0..8 {
+                let mut cur = Cursor::at(0, 0.0);
+                loop {
+                    match lat.advance(&mut cur, 1.5).unwrap() {
+                        Need::Expand(n) => {
+                            let (slots, node) = lat.request(n);
+                            let req = ExpandReq {
+                                root: &lat.start,
+                                node,
+                                slots: &slots,
+                                trunk: None,
+                            };
+                            let (ex, _) = eval.both(&[req], &[]).unwrap();
+                            lat.feed_expand(n, &ex[0]);
+                        }
+                        Need::Value(n) => {
+                            let (_, vs) = eval.both(&[], &[lat.nodes[n as usize].state()]).unwrap();
+                            lat.feed_value(n, &vs[0]);
+                        }
+                        Need::Done { sink, .. } => {
+                            let sn = &lat.nodes[sink as usize];
+                            assert_eq!(sn.kind, Kind::Sink);
+                            assert_eq!(sn.flipped, lat.start.flipped);
+                            assert_ne!(sn.stage, Stage::PickNecro);
+                            let acts = turn_actions(&base, sn.state().done()).unwrap();
+                            assert!(matches!(acts.as_slice(), [MinionsMove::PickNecro(_)]));
+                            break;
+                        }
+                        Need::Dead => break,
+                        _ => panic!("unexpected async Need in sync PickNecro lattice"),
+                    }
+                }
+            }
+            // S3 critical check: stats_incr must match full stats_with (need_stage == 3).
+            check_stats(&mut lat);
+            assert_eq!(lat.nodes[0].kids.len(), 4); // 6 - 2 used = 4 choices
+        }
+
+        // S2 + S4: Full Tier1 search on Stage::PickNecro verifies same_side = true,
+        // wants_energy_node == false, core_pool_active_at == false, zero synthetics,
+        // and un-flipped backup sign chain (both sync and inflight).
+        let mut p = T1Params::default();
+        p.core_pool = true;
+        p.core_pool_burst = 2;
+        p.energy_prior = true;
+        for inflight in [1usize, 4] {
+            let mut t1 = Tier1::new(StepState::begin(&base, 11), p.clone());
+            assert!(!t1.wants_energy_node(0));
+            assert!(!t1.core_pool_active_at(0));
+            t1.run_inflight(&PickNecroMockEval, 32, inflight).unwrap();
+            assert!(!t1.nodes[0].children.is_empty());
+            for &c in &t1.nodes[0].children {
+                let cn = &t1.nodes[c as usize];
+                assert!(cn.same_side, "PickNecro -> Turn 0 child must have same_side=true");
+                assert_eq!(
+                    cn.origin, ORIGIN_LATTICE,
+                    "no synthetic/mutant/corepool origins on PickNecro"
+                );
+                assert!(cn.special_turn.is_none());
+            }
+            let best = t1.best_child().expect("best child");
+            assert_eq!(t1.nodes[best as usize].state.base.necros[0], NECRO_FLURRY);
+            assert!(
+                t1.root_value() > 0.70,
+                "same_side backup must preserve high Flurry value without sign-flip (inflight={inflight}): {}",
+                t1.root_value()
+            );
         }
     }
 }

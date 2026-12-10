@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail, Result};
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -65,7 +65,7 @@ use crate::steps::cand_log::{
     NOGOOD as CL_NOGOOD, OWN as CL_OWN, PENDING as CL_PENDING, POOL as CL_POOL,
     RELAXED as CL_RELAXED,
 };
-use crate::map::{cell_name, dist, NO_CELL, NUM_CELLS};
+use crate::map::{cell_name, dist, rot, NECRO_START, NO_CELL, NUM_CELLS};
 use crate::sat::{verify as sat_verify, Fix, SatResult, TurnSat};
 use crate::tally::{
     add as tally_add, COMBAT as TALLY_COMBAT, INC as TALLY_INC, LAZY as TALLY_LAZY,
@@ -73,11 +73,12 @@ use crate::tally::{
 };
 use crate::turn::{
     declared_cycles, kill_damage_against, move_dest_opt, offset_index, realize, realize_attack,
-    realize_attack_quiet, TurnSpec, MOVE_DEST, MOVE_EXILE, MOVE_OFF, NO_MOVE, N_MOVE_CHOICES,
-    N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+    realize_attack_quiet, TurnSpec, MOVE_DEST, MOVE_EXILE, MOVE_OFF, NO_MOVE, NO_NECRO_PICK,
+    N_MOVE_CHOICES, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{
-    Attack, Unit, BUYABLE, LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, NUM_UNITS,
+    Attack, Unit, ADV_NECRO_NAMES, BUYABLE, LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, NUM_UNITS,
+    N_ADV_NECROS,
 };
 use playground_core::Game;
 
@@ -92,6 +93,23 @@ pub enum Stage {
     Spawns,
     /// The game is over.
     Terminal,
+    /// 1-level micro-turn selecting an unused advanced Necromancer on a freshly reset board.
+    PickNecro,
+}
+
+/// Canonical cell of side 0's Necromancer (for anchoring `Stage::PickNecro` variable 0).
+#[inline]
+pub(crate) fn my_necro_cell(base: &MinionsState) -> u8 {
+    let start = NECRO_START[0];
+    if matches!(base.piece_at(start), Some((0, u)) if base.stats_for(0, u).necromancer) {
+        return start;
+    }
+    for c in cells(side_bb(base, 0)) {
+        if matches!(base.piece_at(c), Some((0, u)) if base.stats_for(0, u).necromancer) {
+            return c;
+        }
+    }
+    start
 }
 
 /// `STEPS_NC=1`: non-combat units' move options from the witness without a replay ([`StepState::move_options`]);
@@ -718,20 +736,27 @@ impl StepState {
         root_turn: u16,
     ) -> Self {
         let terminal = Minions::outcome(&base).is_terminal();
-        let has_enemies = !terminal && side_bb(&base, 1) != 0;
+        let pick_necro = !terminal && base.necro_pick_pending[0];
+        let has_enemies = !terminal && !pick_necro && side_bb(&base, 1) != 0;
+        let mut friends = CellList::new();
+        if pick_necro {
+            friends.push(my_necro_cell(&base));
+        }
         let mut s = Self {
             base: Arc::new(TurnBase::new(base, done, base_key)),
             flipped,
             allow_exile: true,
-            lists_ready: terminal,
+            lists_ready: terminal || pick_necro,
             invalid: false,
             root_turn,
             spec: TurnSpec::empty(),
             enemies: CellList::new(),
-            friends: CellList::new(),
+            friends,
             spawn_cells: CellList::new(),
             stage: if terminal {
                 Stage::Terminal
+            } else if pick_necro {
+                Stage::PickNecro
             } else {
                 Stage::Fates
             },
@@ -743,7 +768,7 @@ impl StepState {
             witness: TurnSpec::empty(),
             ictx: None,
         };
-        if !terminal && !has_enemies {
+        if !terminal && !pick_necro && !has_enemies {
             // Synthetic board with 0 enemies: `settle()` advances past `Stage::Fates`.
             s.ensure_turn_lists();
         }
@@ -774,6 +799,12 @@ impl StepState {
     fn populate_turn_lists(&mut self) {
         self.lists_ready = true;
         if self.stage == Stage::Terminal {
+            return;
+        }
+        if self.stage == Stage::PickNecro {
+            if self.friends.is_empty() {
+                self.friends.push(my_necro_cell(&self.base));
+            }
             return;
         }
         let k = self.base.base_key();
@@ -852,6 +883,11 @@ impl StepState {
             }
             match self.stage {
                 Stage::Terminal => return,
+                Stage::PickNecro if self.idx >= 1 => {
+                    let slot = self.spec.necro_pick;
+                    let next = Minions::apply(&self.base, &MinionsMove::PickNecro(slot));
+                    self.next_turn(next, lazy_next);
+                }
                 Stage::Fates if self.idx >= self.enemies.len() => {
                     self.stage = Stage::Moves;
                     self.idx = 0;
@@ -1076,7 +1112,10 @@ impl StepState {
                 return o;
             }
             let t = self.child(o[0]);
-            if t.flipped != self.flipped || t.is_terminal() {
+            if t.flipped != self.flipped
+                || t.is_terminal()
+                || (self.stage == Stage::PickNecro && t.stage != Stage::PickNecro)
+            {
                 return o; // the forced step ends the turn: keep it as a child
             }
             *self = t;
@@ -1089,11 +1128,11 @@ impl StepState {
         debug_assert!(!self.is_lazy_turn(), "step_label called on lazy StepState");
         let cell = |c: u8| {
             let r = if self.flipped {
-                crate::map::rot(c as usize) as u8
+                rot(c as usize) as u8
             } else {
                 c
             };
-            crate::map::cell_name(r)
+            cell_name(r)
         };
         let unit = |c: u8| {
             self.base
@@ -1137,6 +1176,10 @@ impl StepState {
                 }
             }
             Stage::Terminal => String::new(),
+            Stage::PickNecro => {
+                let name = ADV_NECRO_NAMES.get(v as usize).copied().unwrap_or("?");
+                format!("pick {name}")
+            }
         }
     }
 
@@ -1144,6 +1187,9 @@ impl StepState {
     /// them (fates, then moves, then spawns; "spare" fates and "no spawn"s
     /// included), for analysis views.
     pub fn decided_labels(&self) -> Vec<String> {
+        if self.stage == Stage::PickNecro {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let mut s = self.bare_clone();
         let stages = [Stage::Fates, Stage::Moves, Stage::Spawns];
@@ -1275,6 +1321,25 @@ impl StepState {
         };
         match self.stage {
             Stage::Terminal => (OptList::new(), Vec::new()),
+            Stage::PickNecro => {
+                let avail = self.base.avail_adv_necros_mask(0);
+                let mut o = OptList::new();
+                for k in 0..N_ADV_NECROS as u8 {
+                    if (avail & (1u8 << k)) != 0 {
+                        o.push(k);
+                    }
+                }
+                match same {
+                    Some(m) => {
+                        m.same = (1u64 << o.len()) - 1;
+                        (o, Vec::new())
+                    }
+                    None => {
+                        let w = vec![TurnSpec::empty(); o.len()];
+                        (o, w)
+                    }
+                }
+            }
             Stage::Fates => {
                 let e = cur_cell.unwrap_or_else(|| self.enemies[self.idx]);
                 self.fate_options_at(e, allow_exile, wit, oracle, same, node_ctx)
@@ -1319,7 +1384,7 @@ impl StepState {
         debug_assert!(!self.is_lazy_turn(), "undecided called on lazy StepState");
         match self.stage {
             Stage::Fates => &self.enemies[self.idx..],
-            Stage::Moves => &self.friends[self.idx..],
+            Stage::Moves | Stage::PickNecro => &self.friends[self.idx..],
             Stage::Spawns => &self.spawn_cells[self.idx..],
             Stage::Terminal => &[],
         }
@@ -1333,7 +1398,7 @@ impl StepState {
         let i = s.idx;
         let list = match s.stage {
             Stage::Fates => &mut s.enemies,
-            Stage::Moves => &mut s.friends,
+            Stage::Moves | Stage::PickNecro => &mut s.friends,
             Stage::Spawns => &mut s.spawn_cells,
             Stage::Terminal => return s,
         };
@@ -1389,7 +1454,7 @@ impl StepState {
             } else {
                 self.enemies[self.idx]
             }),
-            Stage::Moves => Some(if self.friends[self.idx..].contains(&h) {
+            Stage::Moves | Stage::PickNecro => Some(if self.friends[self.idx..].contains(&h) {
                 h
             } else {
                 self.friends[self.idx]
@@ -1576,7 +1641,7 @@ impl StepState {
         known_same: Option<bool>,
     ) -> Option<Arc<MinionsState>> {
         if !inc_on()
-            || matches!(self.stage, Stage::Spawns | Stage::Terminal)
+            || matches!(self.stage, Stage::Spawns | Stage::Terminal | Stage::PickNecro)
             || (self.stage == Stage::Moves && self.idx + 1 >= self.friends.len())
             || is_pending(w)
             || is_pending(&self.witness)
@@ -1644,6 +1709,7 @@ impl StepState {
             t.moves.hash(&mut h);
             t.targets.hash(&mut h);
             t.spawns.hash(&mut h);
+            t.necro_pick.hash(&mut h);
         }
         self.enemies.hash(&mut h);
         self.friends.hash(&mut h);
@@ -1883,7 +1949,7 @@ impl StepState {
     fn cur_at(&self, h: Option<u8>) -> u8 {
         let list = match self.stage {
             Stage::Fates => &self.enemies,
-            Stage::Moves => &self.friends,
+            Stage::Moves | Stage::PickNecro => &self.friends,
             _ => &self.spawn_cells,
         };
         match h {
@@ -2022,7 +2088,7 @@ impl StepState {
             let i = self.idx;
             let list = match self.stage {
                 Stage::Fates => Some(&mut self.enemies),
-                Stage::Moves => Some(&mut self.friends),
+                Stage::Moves | Stage::PickNecro => Some(&mut self.friends),
                 Stage::Spawns => Some(&mut self.spawn_cells),
                 Stage::Terminal => None,
             };
@@ -2095,6 +2161,10 @@ impl StepState {
                 self.idx += 1;
             }
             Stage::Terminal => {}
+            Stage::PickNecro => {
+                self.spec.necro_pick = v;
+                self.idx += 1;
+            }
         }
     }
 
@@ -3980,6 +4050,12 @@ impl StepState {
             }
             Stage::Spawns => self.spawn_options(),
             Stage::Terminal => Vec::new(),
+            Stage::PickNecro => {
+                let avail = self.base.avail_adv_necros_mask(0);
+                (0..N_ADV_NECROS as u8)
+                    .filter(|&k| (avail & (1u8 << k)) != 0)
+                    .collect()
+            }
         }
     }
 
@@ -4012,6 +4088,7 @@ impl StepState {
                     self.idx = 0;
                 }
                 Stage::Spawns if self.idx >= self.spawn_cells.len() => return RawStep::Leaf,
+                Stage::PickNecro if self.idx >= 1 => return RawStep::Leaf,
                 Stage::Terminal => return RawStep::Leaf,
                 _ => return RawStep::More,
             }
@@ -4096,6 +4173,7 @@ impl StepState {
                     self.idx = 0;
                 }
                 Stage::Spawns if self.idx >= self.spawn_cells.len() => return RawStep::Leaf,
+                Stage::PickNecro if self.idx >= 1 => return RawStep::Leaf,
                 Stage::Terminal => return RawStep::Leaf,
                 _ => return RawStep::More,
             }
@@ -4141,13 +4219,19 @@ impl StepState {
     /// Whether the turn that led to this state (its `done` spec, in the
     /// parent's frame) realizes from `parent`, the turn start it was declared at.
     pub fn turn_realizes_from(&self, parent: &StepState) -> bool {
-        attack_part(&parent.base, self.done()).is_some()
+        let done = self.done();
+        if done.necro_pick != NO_NECRO_PICK {
+            return parent.base.necro_pick_pending[0]
+                && (done.necro_pick as usize) < N_ADV_NECROS
+                && (parent.base.avail_adv_necros_mask(0) & (1u8 << done.necro_pick)) != 0;
+        }
+        attack_part(&parent.base, done).is_some()
     }
 
     /// A turn completed by [`Self::raw_step_assumed`] counted its attack
     /// phase as one action: set `ply` to the real realization's count.
     pub fn fix_assumed_ply(&mut self, parent: &StepState) {
-        if parent.base.spawn_locked || self.is_terminal() {
+        if self.done().necro_pick != NO_NECRO_PICK || parent.base.spawn_locked || self.is_terminal() {
             return;
         }
         if let Some(real) = attack_part(&parent.base, self.done()) {
@@ -4198,7 +4282,7 @@ impl StepState {
         // Fated enemies, from the start-of-turn position (the spawn stage's
         // board has already removed them).
         let n_fated = match self.stage {
-            Stage::Terminal => 0,
+            Stage::Terminal | Stage::PickNecro => 0,
             Stage::Fates => self.idx,
             Stage::Moves | Stage::Spawns => self.enemies.len(),
         };
@@ -4218,6 +4302,9 @@ impl StepState {
         }
         match self.stage {
             Stage::Terminal => {}
+            Stage::PickNecro => {
+                v.next = self.friends.get(self.idx).map_or(0, |&f| bit(f));
+            }
             Stage::Fates | Stage::Moves => {
                 let b = &mut v.board;
                 let n_fates = if self.stage == Stage::Fates {
@@ -4931,7 +5018,13 @@ fn attack_part_fast_inner(base: &MinionsState, spec: &TurnSpec) -> Option<Minion
 /// The atomic moves that play `done` -- a complete declaration in the
 /// canonical frame of `real`'s mover, as [`StepState::done`] holds it -- from
 /// the real position `real`, the way the step tree realized it.
-pub fn turn_actions(real: &MinionsState, done: &TurnSpec) -> anyhow::Result<Vec<MinionsMove>> {
+pub fn turn_actions(real: &MinionsState, done: &TurnSpec) -> Result<Vec<MinionsMove>> {
+    if done.necro_pick != NO_NECRO_PICK {
+        if (done.necro_pick as usize) >= N_ADV_NECROS {
+            bail!("invalid necro_pick slot {}", done.necro_pick);
+        }
+        return Ok(vec![MinionsMove::PickNecro(done.necro_pick)]);
+    }
     let base = real.canonical();
     let mut sp = *done;
     sp.spawns = [0; NUM_CELLS];
