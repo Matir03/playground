@@ -1321,6 +1321,7 @@ fn encode_root_spell_tensors(
     [[u8; NUM_SPELLS]; RSPELL_CHANNELS],
     [[u8; RDUR_CHANNELS]; NUM_CELLS],
 ) {
+    debug_assert_eq!(base.side, 0, "encode_root_spell_tensors expects canonical mover side 0");
     let Some(obs) = base.observable_spell_view() else {
         return ([[0; NUM_SPELLS]; RSPELL_CHANNELS], [[0; RDUR_CHANNELS]; NUM_CELLS]);
     };
@@ -1350,6 +1351,7 @@ fn project_node_spells(
     nspell: &mut [[u8; NUM_SPELLS]; RSPELL_CHANNELS],
     ndur: &mut [[u8; RDUR_CHANNELS]; NUM_CELLS],
 ) {
+    debug_assert_eq!(base.side, 0, "project_node_spells expects canonical mover side 0");
     sc[46] = f32::from(u8::from(stage == Stage::EndDurations));
     sc[47] = f32::from(u8::from(stage == Stage::CardSettlement));
     let Some(obs) = base.observable_spell_view() else {
@@ -2236,6 +2238,17 @@ pub(crate) fn arb_node_inputs_with_base(s: &StepState, pre: &ArbBasePrecomp) -> 
             &mut nscal,
         );
         arb_stage_scalars(s, &mut nscal);
+        if s.stage == Stage::Terminal && s.base.spells_enabled {
+            project_terminal_decl_spells(
+                &s.base,
+                &nfinal,
+                &nflags,
+                &s.spec.spells,
+                &mut nscal,
+                &mut nspell,
+                &mut ndur,
+            );
+        }
     }
     ArbNodeInputs {
         nfinal,
@@ -2288,6 +2301,17 @@ pub fn arb_node_inputs(s: &StepState) -> ArbNodeInputs {
             &mut nscal,
         );
         arb_stage_scalars(s, &mut nscal);
+        if s.stage == Stage::Terminal && s.base.spells_enabled {
+            project_terminal_decl_spells(
+                &s.base,
+                &nfinal,
+                &nflags,
+                &s.spec.spells,
+                &mut nscal,
+                &mut nspell,
+                &mut ndur,
+            );
+        }
     }
     ArbNodeInputs {
         nfinal,
@@ -2297,6 +2321,44 @@ pub fn arb_node_inputs(s: &StepState) -> ArbNodeInputs {
         nspell,
         ndur,
     }
+}
+
+/// Shared terminal-declaration spell projection for `arb_decl_inputs` (`MLAE` v2) and
+/// `decl_state` (`Stage::Terminal`, `post = None`) runtime `tier2_energy.onnx` queries.
+#[allow(clippy::too_many_arguments)]
+fn project_terminal_decl_spells(
+    base: &MinionsState,
+    nfinal: &[u8; NUM_CELLS],
+    nflags: &[u8; NUM_CELLS],
+    spells: &SpellTurnSpec,
+    nscal: &mut [f32; N_GLOBAL_SCALARS],
+    nspell: &mut [[u8; NUM_SPELLS]; RSPELL_CHANNELS],
+    ndur: &mut [[u8; RDUR_CHANNELS]; NUM_CELLS],
+) {
+    // Build lightweight post-move/spawn board projection for closed-form canonical `ndur`
+    // (spells target surviving enemy minions or final friendly minions/spawns).
+    let mut proj = base.clone();
+    for c in 0..NUM_CELLS {
+        let nf = nfinal[c];
+        if nf != 0 {
+            proj.cells[c] = nf;
+        } else if proj.cells[c] != 0 && proj.cells[c] <= NUM_UNITS as u8 {
+            proj.cells[c] = 0;
+        } else if (nflags[c] & (NFLAG_KILL | NFLAG_UNSUMMON)) != 0 {
+            proj.cells[c] = 0;
+        }
+    }
+    project_node_spells(
+        base,
+        &proj,
+        spells,
+        Stage::Terminal,
+        true,
+        true,
+        nscal,
+        nspell,
+        ndur,
+    );
 }
 
 /// Build mover-relative [`ArbNodeInputs`] for a complete declaration `spec` from `start` (`MLAE` child).
@@ -2332,26 +2394,11 @@ pub fn arb_decl_inputs(start: &StepState, spec: &TurnSpec) -> ArbNodeInputs {
         &mut nscal,
     );
     if start.base.spells_enabled {
-        // Build lightweight post-move/spawn board projection for closed-form canonical `ndur`
-        // (spells target surviving enemy minions or final friendly minions/spawns).
-        let mut proj = start.base.state.clone();
-        for c in 0..NUM_CELLS {
-            let nf = nfinal[c];
-            if nf != 0 {
-                proj.cells[c] = nf;
-            } else if proj.cells[c] != 0 && proj.cells[c] <= NUM_UNITS as u8 {
-                proj.cells[c] = 0;
-            } else if (nflags[c] & (NFLAG_KILL | NFLAG_UNSUMMON)) != 0 {
-                proj.cells[c] = 0;
-            }
-        }
-        project_node_spells(
+        project_terminal_decl_spells(
             &start.base,
-            &proj,
+            &nfinal,
+            &nflags,
             &spec.spells,
-            Stage::Terminal,
-            true,
-            true,
             &mut nscal,
             &mut nspell,
             &mut ndur,
@@ -4308,19 +4355,22 @@ mod tests {
 
 #[cfg(test)]
 mod exile_tests {
+    use std::sync::Arc;
+
     use super::tests::{ref_encode_ver, ref_scalars_ver};
     use super::{
-        arb_node_inputs, arb_node_inputs_with_base, arb_turn_inputs, decided_of, net_slot,
-        net_slot_for, node_features_ver, precompute_arb_base, precompute_base, v2_board_scalars,
-        v2_board_scalars_from_summary, EXILE_SLOT, LV_DECIDED, LV_FINAL, LV_PLANES_V2, NET_SLOTS,
-        NET_SLOTS_ARB_K67, NET_SLOTS_ARB_K73, NET_SLOTS_ARB_K98, NET_SLOTS_V46,
+        arb_decl_inputs, arb_node_inputs, arb_node_inputs_with_base, arb_turn_inputs, decided_of,
+        decl_state, net_slot, net_slot_for, node_features_ver, precompute_arb_base,
+        precompute_base, v2_board_scalars, v2_board_scalars_from_summary, EXILE_SLOT, LV_DECIDED,
+        LV_FINAL, LV_PLANES_V2, NET_SLOTS, NET_SLOTS_ARB_K67, NET_SLOTS_ARB_K73,
+        NET_SLOTS_ARB_K98, NET_SLOTS_V46,
     };
     use crate::bitboard::bit;
     use crate::game::{MinionsState, PHASE_ATTACK};
     use crate::map::{idx, N, NUM_CELLS};
-    use crate::spells::{SpellId, NUM_SPELLS};
-    use crate::steps::{Stage, StepState, N_SCALARS};
-    use crate::turn::MOVE_EXILE;
+    use crate::spells::{DurCast, SpellId, NUM_SPELLS};
+    use crate::steps::{Stage, StepState, N_SCALARS, SPELL_PHASE_S1_WELL};
+    use crate::turn::{TurnSpec, MOVE_EXILE};
     use crate::units::{Unit, NECRO_BASIC, NECRO_MANA, NUM_UNITS, N_ADV_NECROS};
 
     fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
@@ -4560,5 +4610,91 @@ mod exile_tests {
         assert_eq!(net_slot_for(NET_SLOTS_ARB_K98, Stage::CardSettlement, 1), 94);
         assert_eq!(net_slot_for(NET_SLOTS_ARB_K98, Stage::CardSettlement, 2), 95);
         assert_eq!(net_slot_for(NET_SLOTS_ARB_K98, Stage::CardSettlement, 3), 96);
+    }
+
+    #[test]
+    fn decl_state_matches_arb_decl_inputs_with_spells_and_zero_leak_on_spell_stages() {
+        // Carbon B1 + Helper N3 regression test: runtime `decl_state` (`Stage::Terminal`, `post=None`)
+        // MUST match `arb_decl_inputs` (`MLAE` v2) bit-for-bit across `nscal`, `nspell`, and `ndur`,
+        // and `EndDurations` / `CardSettlement` / `arb_decl_inputs` must have zero hidden-info leak.
+        let mut s1 = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_necros([NECRO_BASIC, NECRO_BASIC])
+            .with_spells_wave1(0x55AA_1234);
+        s1.cells = [0; NUM_CELLS];
+        s1.pstate = [0; NUM_CELLS];
+        s1.water = 0;
+        s1.side = 0;
+        s1.phase = PHASE_ATTACK;
+        s1.spawn_locked = true;
+        let f_z = idx(0, 1);
+        let e_g = idx(4, 3);
+        put(&mut s1, idx(0, 0), 0, Unit::NECROMANCER);
+        put(&mut s1, f_z, 0, Unit::ZOMBIE);
+        put(&mut s1, idx(4, 4), 1, Unit::NECROMANCER);
+        put(&mut s1, e_g, 1, Unit::GHOST);
+        {
+            let sp = s1.spells.as_deref_mut().unwrap();
+            sp.mana = -1;
+            let c = sp.cold_mut();
+            c.hands[0] = [0; NUM_SPELLS];
+            c.hands[0][SpellId::Shield as usize] = 1;
+            c.hands[0][SpellId::Weaken as usize] = 1;
+            c.hands[0][SpellId::ManaWell as usize] = 1;
+            c.hands[0][SpellId::Lumbering as usize] = 1;
+            c.hands[1] = [0; NUM_SPELLS];
+            c.hands[1][SpellId::FreezeRay as usize] = 2;
+            c.passed[1] = [0; NUM_SPELLS];
+            c.passed[1][SpellId::Drain as usize] = 1;
+            c.offered = Some((SpellId::Shield, SpellId::Weaken));
+        }
+
+        let mut spec = TurnSpec::empty();
+        assert!(spec.spells.push_dur(DurCast::new(SpellId::Shield, f_z)));
+        assert!(spec.spells.push_dur(DurCast::new(SpellId::Weaken, e_g)));
+        spec.spells.use_mana_well = 1;
+        assert!(spec.spells.push_discard(SpellId::Lumbering));
+        spec.spells.pick_offer = 1;
+
+        let start = StepState::begin(&s1, 7);
+        let pre = precompute_arb_base(&start.base);
+        let d_st = decl_state(&start, &spec);
+        let got_pre = arb_node_inputs_with_base(&d_st, &pre);
+        let got_direct = arb_node_inputs(&d_st);
+        let expected = arb_decl_inputs(&start, &spec);
+        assert_eq!(got_pre, expected, "decl_state + precompute must equal arb_decl_inputs");
+        assert_eq!(got_direct, expected, "decl_state direct must equal arb_decl_inputs");
+        // Verify durations, offer clearing, and mana_well actually populated `ndur`, `nspell`, `nscal`.
+        assert_ne!(got_pre.ndur[f_z as usize], [0; 4]);
+        assert_eq!(got_pre.nspell[3], [0u8; NUM_SPELLS], "offer_mask cleared after pick_offer");
+        assert_eq!(got_pre.nscal[41], 1.0, "mana_well sets turn-local inf_mana");
+
+        // Zero-leak on EndDurations, CardSettlement, and arb_decl_inputs.
+        let mut s2 = s1.clone();
+        {
+            let c2 = s2.spells.as_deref_mut().unwrap().cold_mut();
+            c2.hands[1] = [0; NUM_SPELLS];
+            c2.hands[1][SpellId::Shackle as usize] = 2;
+            c2.passed[1] = [0; NUM_SPELLS];
+            c2.passed[1][SpellId::WingClip as usize] = 1;
+            c2.deck_counts = [0; NUM_SPELLS];
+            c2.deck_counts[SpellId::Protection as usize] = 5;
+            c2.deck_seed = 0x1122_3344_5566_7788;
+        }
+        let start2 = StepState::begin(&s2, 7);
+        assert_eq!(arb_decl_inputs(&start, &spec), arb_decl_inputs(&start2, &spec));
+        for (stage, phase) in [
+            (Stage::EndDurations, 0),
+            (Stage::CardSettlement, SPELL_PHASE_S1_WELL),
+        ] {
+            let mut n1 = start.clone();
+            n1.stage = stage;
+            n1.spell_phase = phase;
+            n1.post = Some(Arc::new(s1.clone()));
+            let mut n2 = start2.clone();
+            n2.stage = stage;
+            n2.spell_phase = phase;
+            n2.post = Some(Arc::new(s2.clone()));
+            assert_eq!(arb_node_inputs(&n1), arb_node_inputs(&n2));
+        }
     }
 }

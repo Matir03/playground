@@ -2739,8 +2739,20 @@ fn eval_roster_for_pair(kind: RosterKind, rng: &mut ChaCha8Rng) -> (RosterRef, [
                 sample_roster(rng, RosterKind::TechlineVar)
             }
         }
-        RosterKind::Classic => classic_roster(),
-        RosterKind::Asym4 => asym4_kw_vs_rg_roster(),
+        RosterKind::Classic => {
+            if spells {
+                sample_roster_spells(rng, RosterKind::Classic)
+            } else {
+                classic_roster()
+            }
+        }
+        RosterKind::Asym4 => {
+            if spells {
+                sample_roster_spells(rng, RosterKind::Asym4)
+            } else {
+                asym4_kw_vs_rg_roster()
+            }
+        }
         RosterKind::Catalog => {
             if spells {
                 sample_roster_spells(rng, RosterKind::Catalog)

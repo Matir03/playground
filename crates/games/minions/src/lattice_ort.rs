@@ -2586,6 +2586,16 @@ fn ensure_tier1_d_unit_matches(
         rspell_in.is_some(),
         rdur_in.is_some()
     );
+    for (name, inp) in [("rspell", rspell_in), ("rdur", rdur_in)] {
+        if let Some(i) = inp {
+            if let ValueType::Tensor { ty, .. } = i.dtype() {
+                ensure!(
+                    *ty == TensorElementType::Uint8,
+                    "tier1.onnx {name} dtype {ty:?} != Uint8"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2672,6 +2682,16 @@ fn ensure_tier2_folded_matches(
             nspell_in.is_some(),
             ndur_in.is_some()
         );
+        for (name, inp) in [("nspell", nspell_in), ("ndur", ndur_in)] {
+            if let Some(i) = inp {
+                if let ValueType::Tensor { ty, .. } = i.dtype() {
+                    ensure!(
+                        *ty == TensorElementType::Uint8,
+                        "compact tier2.onnx {name} dtype {ty:?} != Uint8"
+                    );
+                }
+            }
+        }
         let klv = sess
             .outputs()
             .iter()
@@ -2745,6 +2765,16 @@ fn ensure_tier2_folded_matches(
             nspell_in.is_some(),
             ndur_in.is_some()
         );
+        for (name, inp) in [("udur", udur_in), ("nspell", nspell_in), ("ndur", ndur_in)] {
+            if let Some(i) = inp {
+                if let ValueType::Tensor { ty, .. } = i.dtype() {
+                    ensure!(
+                        *ty == TensorElementType::Uint8,
+                        "unfolded tier2.onnx {name} dtype {ty:?} != Uint8"
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2765,6 +2795,16 @@ fn ensure_tier2_energy_matches(sess: &Session, c_hs: usize, n_scalars: usize) ->
         nspell_in.is_some(),
         ndur_in.is_some()
     );
+    for (name, inp) in [("nspell", nspell_in), ("ndur", ndur_in)] {
+        if let Some(i) = inp {
+            if let ValueType::Tensor { ty, .. } = i.dtype() {
+                ensure!(
+                    *ty == TensorElementType::Uint8,
+                    "tier2_energy.onnx {name} dtype {ty:?} != Uint8"
+                );
+            }
+        }
+    }
     for req in ["v2", "energy"] {
         ensure!(
             sess.outputs().iter().any(|o| o.name() == req),
@@ -11655,6 +11695,11 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
                 "s50/k98 spells model requires d_unit={D_UNIT_SPELLS} in {} (got {d_unit})",
                 dir.display()
             );
+            ensure!(
+                arb_compact,
+                "s50/k98 spells model requires arb_compact=true in {}",
+                dir.display()
+            );
         } else {
             ensure!(
                 d_unit != D_UNIT_SPELLS,
@@ -12039,14 +12084,15 @@ const ARB_LRU_SETS: usize = 16;
 const ARB_LRU_WAYS: usize = 4;
 const ARB_LRU_CAP: usize = ARB_LRU_SETS * ARB_LRU_WAYS;
 
-/// Full turn-start identity for cross-round `ArbBasePrecomp` + `Arc<ArbTurnMeta>` TLS LRU
-/// (zero hash-collision risk: fast `u64` tag checked by exact field equality).
 #[derive(Clone, PartialEq, Eq)]
 struct ArbBaseSpellId {
     obs: ObservableSpellView,
     dmg_hi: [u16; CELLS],
 }
 
+/// Full turn-start identity for cross-round `ArbBasePrecomp` + `Arc<ArbTurnMeta>` TLS LRU
+/// (zero hash-collision risk: fast `u64` tag checked by exact field equality).
+#[derive(Clone, PartialEq, Eq)]
 struct ArbBaseId {
     cells: [u8; CELLS],
     pstate: [u8; CELLS],

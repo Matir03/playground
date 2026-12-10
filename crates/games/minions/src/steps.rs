@@ -9058,10 +9058,7 @@ fn dp_realize_outcome_bounded(
                     continue;
                 }
                 let mv = MinionsMove::Move { from: o, to: d };
-                s.cells[d as usize] = s.cells[o as usize];
-                s.pstate[d as usize] = s.pstate[o as usize] | MOVED;
-                s.cells[o as usize] = 0;
-                s.pstate[o as usize] = 0;
+                s.move_cell_in_place(o, d);
                 s.ply += 1;
                 log.push(mv);
                 want[o as usize] = NO_CELL;
@@ -9944,10 +9941,7 @@ fn dp_realize_outcome_bounded(
                     let dmark = log.len();
                     let mut s2 = s.clone();
                     let mv = MinionsMove::Move { from: o, to: d };
-                    s2.cells[d as usize] = s2.cells[o as usize];
-                    s2.pstate[d as usize] = s2.pstate[o as usize] | MOVED;
-                    s2.cells[o as usize] = 0;
-                    s2.pstate[o as usize] = 0;
+                    s2.move_cell_in_place(o, d);
                     s2.ply += 1;
                     log.push(mv);
                     let mut want2 = want;
@@ -16756,14 +16750,16 @@ mod spells_wave1_tests {
     use std::sync::Arc;
 
     use super::{
-        Stage, StepState, END_DUR_DONE_CHOICE, END_DUR_DRAIN_CHOICE, SETTLE_DISCARD_CHOICE,
-        SETTLE_PICK_OFFER_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE, SETTLE_USE_WELL_CHOICE,
-        SPELL_PHASE_S1_WELL, SPELL_PHASE_S3_OFFER,
+        dp_realize_outcome_bounded, DpOutcome, Stage, StepState, END_DUR_DONE_CHOICE,
+        END_DUR_DRAIN_CHOICE, SETTLE_DISCARD_CHOICE, SETTLE_PICK_OFFER_CHOICE,
+        SETTLE_SKIP_OR_RANDOM_CHOICE, SETTLE_USE_WELL_CHOICE, SPELL_PHASE_S1_WELL,
+        SPELL_PHASE_S3_OFFER,
     };
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NUM_CELLS};
-    use crate::spells::{SpellId, SpellState, WAVE1_SPELL_MASK};
-    use crate::units::{Unit, NECRO_BASIC, NECRO_MANA};
+    use crate::spells::{SpellId, SpellState, UnitDur, WAVE1_SPELL_MASK};
+    use crate::turn::{TurnSpec, MOVE_OFF, TARGET_KILL, TARGET_STAY};
+    use crate::units::{Attack, Unit, NECRO_BASIC, NECRO_MANA};
 
     fn spell_post_state(mana: i8, hand: &[SpellId], water_cell: Option<u8>) -> MinionsState {
         let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
@@ -16906,5 +16902,66 @@ mod spells_wave1_tests {
         let st_pn = StepState::begin(&s_pn, 5);
         assert_eq!(st_pn.stage, Stage::PickNecro);
         assert_eq!(st_pn.raw_options(), vec![0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn dp_realize_moves_unit_durs_and_dmg_hi_with_unit() {
+        // Opus B1 regression test: friendly Serpent (base atk 3, spd 2) weakened to atk 2 with 1 damage
+        // moves from `o` to `d` and attacks enemy at `e` via `dp_realize_outcome_bounded`.
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = true;
+        let o = idx(1, 1);
+        let d = idx(2, 1);
+        let e = idx(3, 1);
+        s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(4, 4) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[o as usize] = encode_cell(0, Unit::SERPENT);
+        s.cells[e as usize] = encode_cell(1, Unit::GHOST); // def 4 -> with 1 pre-damage needs 3; weakened Serpent deals 2!
+        let mut sp = SpellState::empty_hands(WAVE1_SPELL_MASK, false, 19);
+        let mut dur = UnitDur::EMPTY;
+        let base_serp = s.stats_for(0, Unit::SERPENT);
+        dur.apply_spell(&base_serp, SpellId::Weaken);
+        sp.unit_durs[o as usize] = dur;
+        sp.has_any_dur = true;
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s.set_damage_on(o, 1);
+        s.set_damage_on(e, 1);
+
+        let mut spec = TurnSpec::empty();
+        spec.moves[idx(0, 0) as usize] = 0;
+        spec.moves[o as usize] = MOVE_OFF[o as usize][d as usize];
+        spec.targets[idx(4, 4) as usize] = TARGET_STAY;
+        spec.targets[e as usize] = TARGET_KILL;
+
+        // 1. Enemy Ghost (def 4, dmg 1 -> need 3) cannot be killed by weakened (atk 2) Serpent after DP moves `o -> d`.
+        let mut log = Vec::new();
+        let res_no = dp_realize_outcome_bounded(&s, &spec, 4096, &mut log);
+        assert!(
+            matches!(res_no, DpOutcome::Impossible),
+            "weakened Serpent moving in DP must keep atk=2 and fail to kill 3-HP enemy, got {res_no:?}"
+        );
+
+        // 2. Def-2 enemy (Skeleton, dmg 0 -> need 2) IS killed, and `post` has moved `unit_durs` + `dmg_hi` from `o` to `d`!
+        s.cells[e as usize] = encode_cell(1, Unit::SKELETON);
+        s.set_damage_on(e, 0);
+        log.clear();
+        let res_ok = dp_realize_outcome_bounded(&s, &spec, 4096, &mut log);
+        let DpOutcome::Realized(post) = res_ok else {
+            panic!("expected Realized against def-2 Skeleton, got {res_ok:?}");
+        };
+        assert!(post.piece_at(e).is_none());
+        assert_eq!(post.effective_stats_at(d).attack, Attack::Damage(2));
+        assert_eq!(post.damage_on(d), 1);
+        let post_sp = post.spells.as_deref().expect("spell state");
+        assert_eq!(post_sp.unit_durs[d as usize], dur);
+        assert_eq!(post_sp.unit_durs[o as usize], UnitDur::EMPTY);
+        assert_eq!(post_sp.dmg_hi[o as usize], 0);
+        assert_eq!(post_sp.dmg_hi[d as usize], 1);
     }
 }

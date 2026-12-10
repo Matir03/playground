@@ -6027,8 +6027,24 @@ impl Lattice {
             })
     }
 
+    /// Exact `W3` check: is spell-keyed node `ancestor` an ancestor of (or equal to) `desc_id`?
+    pub fn spell_node_is_ancestor(&self, ancestor: u32, desc_id: u32) -> bool {
+        let pn = &self.nodes[ancestor as usize];
+        let dn = &self.nodes[desc_id as usize];
+        if dn.key != pn.key {
+            return false;
+        }
+        let (Some(&p_id), Some(&d_id)) = (
+            self.spell_key_of.get(&ancestor),
+            self.spell_key_of.get(&desc_id),
+        ) else {
+            return false;
+        };
+        self.spell_keys[p_id as usize].is_ancestor_of(&self.spell_keys[d_id as usize])
+    }
+
     /// Exact `W3` check: does descendant node `desc_id` match kid `(choice, cell)` of spell node `at`?
-    fn spell_kid_matches_node(&self, at: u32, choice: u8, cell: u8, desc_id: u32) -> bool {
+    pub fn spell_kid_matches_node(&self, at: u32, choice: u8, cell: u8, desc_id: u32) -> bool {
         let pn = &self.nodes[at as usize];
         let dn = &self.nodes[desc_id as usize];
         if dn.key != pn.key {
@@ -14236,6 +14252,46 @@ impl Lattice {
             }
             self.ensure_state(at);
             let nd = &self.nodes[at as usize];
+            if nd.stage.is_spell_stage() {
+                let ((n, w), per) = self.turn_marginals(at, turns);
+                if n <= 0.0 {
+                    break;
+                }
+                let kids: Vec<(u8, u8, f32, f32, f32)> = nd
+                    .kids
+                    .iter()
+                    .zip(&per)
+                    .filter_map(|(k, &(kn, kw))| {
+                        if k.dead && kn <= 0.0 {
+                            return None;
+                        }
+                        Some((k.cell, k.choice, kn as f32, ret_mean(kn, kw), kn as f32))
+                    })
+                    .collect();
+                out.push(T2Record {
+                    node: nd.state().clone(),
+                    kids,
+                    n: n as f32,
+                    q: ret_mean(n, w),
+                    ns: n as f32,
+                });
+                let cands: Vec<usize> = nd
+                    .kids
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, k)| {
+                        (!k.dead || per[i].0 > 0.0)
+                            && self.spell_kid_matches_node(at, k.choice, k.cell, target)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if cands.is_empty() {
+                    break;
+                }
+                let k = cands[rng.gen_range(0..cands.len())];
+                at = self.child(at, k)?;
+                continue;
+            }
             let (n, w) = sum(&nd.key);
             if n <= 0.0 {
                 break;
@@ -14305,6 +14361,26 @@ impl Lattice {
         at: u32,
         turns: &[(u32, f64, f64)],
     ) -> ((f64, f64), Vec<(f64, f64)>) {
+        let nd = &self.nodes[at as usize];
+        if nd.stage.is_spell_stage() {
+            let tot = turns
+                .iter()
+                .filter(|&&(s, _, _)| self.spell_node_is_ancestor(at, s))
+                .fold((0.0, 0.0), |a, &(_, n, w)| (a.0 + n, a.1 + w));
+            let per = nd
+                .kids
+                .iter()
+                .map(|k| {
+                    turns
+                        .iter()
+                        .filter(|&&(s, _, _)| {
+                            self.spell_kid_matches_node(at, k.choice, k.cell, s)
+                        })
+                        .fold((0.0, 0.0), |a, &(_, n, w)| (a.0 + n, a.1 + w))
+                })
+                .collect();
+            return (tot, per);
+        }
         let keys: Vec<(Key, f64, f64)> = turns
             .iter()
             .map(|&(s, n, w)| (self.nodes[s as usize].key, n, w))
@@ -14314,7 +14390,6 @@ impl Lattice {
                 .filter(|t| t.0.includes(k))
                 .fold((0.0, 0.0), |a, t| (a.0 + t.1, a.1 + t.2))
         };
-        let nd = &self.nodes[at as usize];
         let per = nd
             .kids
             .iter()
@@ -14762,12 +14837,22 @@ impl Lattice {
         }
         atoms.clear();
         atoms.reserve(done.len() + curs.len());
+        let mut spell_atoms: Vec<(u32, f32)> = Vec::new();
+        if self.start.base.spells_enabled {
+            spell_atoms.reserve(done.len() + curs.len());
+        }
         for &(s, v) in done {
             atoms.push((self.nodes[s as usize].key, v));
+            if self.start.base.spells_enabled {
+                spell_atoms.push((s, v));
+            }
         }
         for (j, c) in curs.iter().enumerate() {
             if j != i {
                 atoms.push((self.nodes[c.at as usize].key, 0.0));
+                if self.start.base.spells_enabled {
+                    spell_atoms.push((c.at, 0.0));
+                }
             }
         }
         let cur = &mut curs[i];
@@ -14848,10 +14933,26 @@ impl Lattice {
                 }
                 Kind::Inner => {
                     if node.stage.is_spell_stage() {
-                        let st = self.stats_spell(n);
-                        let sq = st.n.max(1.0).sqrt();
-                        let nd = &self.nodes[n as usize];
-                        let best = self.pick_fresh_kid(nd, &st.kids, sq, c_puct, true);
+                        kid_stats.clear();
+                        kid_stats.resize(node.kids.len(), (0.0f64, 0.0f64));
+                        let mut tot_n = 0.0f64;
+                        for &(x_id, xv) in &spell_atoms {
+                            if !self.spell_node_is_ancestor(n, x_id) {
+                                continue;
+                            }
+                            tot_n += 1.0;
+                            let v64 = f64::from(xv);
+                            for (k, kid) in node.kids.iter().enumerate() {
+                                if !kid.dead
+                                    && self.spell_kid_matches_node(n, kid.choice, kid.cell, x_id)
+                                {
+                                    kid_stats[k].0 += 1.0;
+                                    kid_stats[k].1 += v64;
+                                }
+                            }
+                        }
+                        let sq = tot_n.max(1.0).sqrt();
+                        let best = self.pick_fresh_kid(node, kid_stats, sq, c_puct, true);
                         match best {
                             None => {
                                 KSITE.with(|c| c.set(2));
@@ -15039,11 +15140,11 @@ impl Lattice {
                 .filter(|&k| !nd.kids[k].dead && w.sd_best[k].is_finite())
                 .collect();
             if !live.is_empty() {
+                let is_spell = nd.stage.is_spell_stage();
                 let mut cell_best: HashMap<u8, f32> = HashMap::new();
                 for &k in &live {
-                    let b = cell_best
-                        .entry(nd.kids[k].cell)
-                        .or_insert(f32::NEG_INFINITY);
+                    let grp = if is_spell { 0 } else { nd.kids[k].cell };
+                    let b = cell_best.entry(grp).or_insert(f32::NEG_INFINITY);
                     *b = b.max(w.sd_best[k]);
                 }
                 let kids = live
@@ -15051,7 +15152,8 @@ impl Lattice {
                     .map(|&k| {
                         let kid = &nd.kids[k];
                         let v = w.sd_best[k];
-                        let wt = (f64::from(v - cell_best[&kid.cell]) / p.sd_tau).exp() as f32;
+                        let grp = if is_spell { 0 } else { kid.cell };
+                        let wt = (f64::from(v - cell_best[&grp]) / p.sd_tau).exp() as f32;
                         (kid.cell, kid.choice, wt, v, 1.0)
                     })
                     .collect();
@@ -28335,6 +28437,8 @@ mod opt4_cpu_lattice_tests {
 #[cfg(test)]
 mod spells_wave1_tests {
     use anyhow::Result;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
 
     use super::{Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Stage, ValueOut};
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
@@ -28454,5 +28558,76 @@ mod spells_wave1_tests {
         let mut t1 = Tier1::new(StepState::begin(&det, 99), T1Params::default());
         t1.run(&TestSpellEval, 8).unwrap();
         assert!(t1.nodes[0].n >= 8);
+    }
+
+    #[test]
+    fn turn_marginals_and_tier1_records_pick_offer_non_degenerate() {
+        // Carbon B3 regression test: on a CardSettlement S3 PickOffer node (2 kids sharing `var=0, choice=3`,
+        // differing only in `cell = spell_id`), `turn_marginals` and `tier1_records` MUST attribute visits
+        // and Q separately to each offer kid instead of overwriting board variable 0.
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = true;
+        s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(4, 4) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp = SpellState::empty_hands(WAVE1_SPELL_MASK, true, 321);
+        sp.mana = 2;
+        sp.cold_mut().offered = Some((SpellId::Shield, SpellId::Weaken));
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+
+        let start = StepState::begin(&s, 17);
+        let mut lat = Lattice::new(start).unwrap();
+        let (_first_sink, _, _) = lat
+            .descend(&TestSpellEval, Cursor::at(0, 0.0), 1.5)
+            .unwrap();
+
+        // Locate the CardSettlement S3 PickOffer node whose kids are `(3, Shield)` and `(3, Weaken)`
+        // and materialize BOTH offer sinks directly under this same board key.
+        let cs_node = (0..lat.nodes.len() as u32)
+            .find(|&id| {
+                let nd = &lat.nodes[id as usize];
+                nd.stage == Stage::CardSettlement && nd.kids.len() == 2
+            })
+            .expect("expected 2-kid CardSettlement PickOffer node");
+        let s0 = lat.child(cs_node, 0).unwrap();
+        let s1 = lat.child(cs_node, 1).unwrap();
+        assert_ne!(s0, s1);
+        assert_eq!(lat.nodes[s0 as usize].kind, Kind::Sink);
+        assert_eq!(lat.nodes[s1 as usize].kind, Kind::Sink);
+        assert_eq!(lat.nodes[s0 as usize].key, lat.nodes[s1 as usize].key);
+        assert!(lat.spell_node_is_ancestor(cs_node, s0));
+        assert!(lat.spell_node_is_ancestor(cs_node, s1));
+
+        let turns = [(s0, 10.0f64, 8.0f64), (s1, 2.0f64, 0.4f64)];
+        let ((tot_n, tot_w), per) = lat.turn_marginals(cs_node, &turns);
+        assert!((tot_n - 12.0).abs() < 1e-6, "expected tot_n=12, got {tot_n}");
+        assert!((tot_w - 8.4).abs() < 1e-6, "expected tot_w=8.4, got {tot_w}");
+        assert_eq!(per.len(), 2);
+        let mut counts = [per[0].0, per[1].0];
+        counts.sort_by(f64::total_cmp);
+        assert!(
+            (counts[0] - 2.0).abs() < 1e-6 && (counts[1] - 10.0).abs() < 1e-6,
+            "PickOffer kids must receive exact distinct marginals [2, 10], got {per:?}"
+        );
+
+        let mut rng = ChaCha8Rng::seed_from_u64(5);
+        let recs = lat.tier1_records(&turns, s0, &mut rng).unwrap();
+        let cs_rec = recs
+            .iter()
+            .find(|r| r.node.stage == Stage::CardSettlement)
+            .expect("tier1_records must emit CardSettlement record along path to s0");
+        assert_eq!(cs_rec.kids.len(), 2);
+        let mut rec_counts = [cs_rec.kids[0].2, cs_rec.kids[1].2];
+        rec_counts.sort_by(f32::total_cmp);
+        assert!(
+            (rec_counts[0] - 2.0).abs() < 1e-5 && (rec_counts[1] - 10.0).abs() < 1e-5,
+            "tier1_records CardSettlement kids must be [2, 10], got {:?}",
+            cs_rec.kids
+        );
     }
 }

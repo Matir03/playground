@@ -5773,7 +5773,7 @@ impl Worker<'_> {
         if t1.nodes[0].children.len() < 2 {
             return Ok(());
         }
-        let turns: Vec<(Key, f32, f32)> = t1.nodes[0]
+        let turns: Vec<(u32, Key, f32, f32)> = t1.nodes[0]
             .children
             .iter()
             .filter_map(|&c| {
@@ -5782,6 +5782,7 @@ impl Worker<'_> {
                     return None;
                 }
                 Some((
+                    ch.sink,
                     t1.lattice(0).nodes[ch.sink as usize].key,
                     ch.q_for_parent() as f32,
                     ch.ne() as f32,
@@ -5790,17 +5791,24 @@ impl Worker<'_> {
             .collect();
         let l = t1.lattice(0);
         // deep games: each record's n is its share of the root's visits (GenConfig::deep_t2_backfill)
-        let ntot: f32 = turns.iter().map(|t| t.2).sum();
+        let ntot: f32 = turns.iter().map(|t| t.3).sum();
         // (visits below, node) for expanded inner nodes with a turn below.
         let mut cand: Vec<(f32, u32)> = Vec::new();
         for (j, nd) in l.nodes.iter().enumerate() {
             if nd.kind != Kind::Inner || !nd.expanded || nd.kids.len() < 2 {
                 continue;
             }
+            let is_spell = nd.stage.is_spell_stage();
             let n: f32 = turns
                 .iter()
-                .filter(|t| t.0.includes(&nd.key))
-                .map(|t| t.2)
+                .filter(|t| {
+                    if is_spell {
+                        l.spell_node_is_ancestor(j as u32, t.0)
+                    } else {
+                        t.1.includes(&nd.key)
+                    }
+                })
+                .map(|t| t.3)
                 .sum();
             if n > 0.0 {
                 cand.push((n, j as u32));
@@ -5812,9 +5820,18 @@ impl Worker<'_> {
             t1.lattice_mut(0).ensure_state(j);
             let l = t1.lattice(0);
             let nd = &l.nodes[j as usize];
-            let below: Vec<&(Key, f32, f32)> =
-                turns.iter().filter(|t| t.0.includes(&nd.key)).collect();
-            let q = below.iter().map(|t| t.1).fold(f32::NEG_INFINITY, f32::max);
+            let is_spell = nd.stage.is_spell_stage();
+            let below: Vec<&(u32, Key, f32, f32)> = turns
+                .iter()
+                .filter(|t| {
+                    if is_spell {
+                        l.spell_node_is_ancestor(j, t.0)
+                    } else {
+                        t.1.includes(&nd.key)
+                    }
+                })
+                .collect();
+            let q = below.iter().map(|t| t.2).fold(f32::NEG_INFINITY, f32::max);
             let kids = nd
                 .kids
                 .iter()
@@ -5822,9 +5839,14 @@ impl Worker<'_> {
                 .map(|kd| {
                     let (mut kn, mut kq, mut ks) = (0f32, f32::NEG_INFINITY, 0f32);
                     for t in &below {
-                        if t.0.mask >> kd.var & 1 == 1 && t.0.get(kd.var as usize) == kd.choice {
-                            kn += t.2;
-                            kq = kq.max(t.1);
+                        let matched = if is_spell {
+                            l.spell_kid_matches_node(j, kd.choice, kd.cell, t.0)
+                        } else {
+                            t.1.mask >> kd.var & 1 == 1 && t.1.get(kd.var as usize) == kd.choice
+                        };
+                        if matched {
+                            kn += t.3;
+                            kq = kq.max(t.2);
                             ks += 1.0;
                         }
                     }
@@ -6906,6 +6928,10 @@ impl Worker<'_> {
 
     /// Play the turn of root child `pick`: the next search, or a new game.
     fn play_turn(&mut self, t1: &mut Tier1, pick: u32) -> Result<Next> {
+        ensure!(
+            !t1.nodes[0].state.base.spells_enabled,
+            "lattice-gen: --stepwise play_turn is forbidden under spells_enabled (W4 ground-truth isolation)"
+        );
         let ended = {
             let child = &t1.nodes[pick as usize];
             child.terminal.is_some() || child.state.is_terminal()
@@ -7142,8 +7168,42 @@ impl Worker<'_> {
 
     /// Harvest post-turn variations (`source=0` chosen, `1` T1 noisy root pick, `2` T2 noisy sink
     /// pick from `t1.nodes[0].lattice`) with zero extra GPU calls and zero RNG work when off.
+    /// Apply a chosen `TurnSpec` (or synthetic `SpecialTurn`) onto ground-truth `real` (`W4`),
+    /// returning the post-turn state in the original seat frame.
+    fn realize_onto_real(
+        real: &MinionsState,
+        spec: &TurnSpec,
+        special: Option<&SpecialTurn>,
+    ) -> MinionsState {
+        if let Some(sp) = special {
+            let actions = match sp {
+                SpecialTurn::NecroReset(a) | SpecialTurn::Resign(a) => a,
+            };
+            let mut cur = real.canonical();
+            for mv in actions {
+                cur = Minions::apply(&cur, mv);
+            }
+            if real.side == 1 {
+                cur.rotated()
+            } else {
+                cur
+            }
+        } else {
+            let mut cur = realize_turn(&real.canonical(), spec).next;
+            if real.side == 1 {
+                cur = cur.rotated();
+            }
+            cur
+        }
+    }
+
     /// Must run BEFORE `t1.nodes[0].lattice.take()`.
-    fn harvest_variations(&mut self, t1: &Tier1, pick: u32) {
+    fn harvest_variations(
+        &mut self,
+        t1: &Tier1,
+        real_state: Option<&MinionsState>,
+        pick: u32,
+    ) {
         if self.var_buf.is_none() {
             return;
         }
@@ -7168,6 +7228,14 @@ impl Worker<'_> {
             };
             if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 }
         };
+        let t1_child_real = |child_idx: u32| -> MinionsState {
+            let ch = &t1.nodes[child_idx as usize];
+            if let Some(real) = real_state {
+                Self::realize_onto_real(real, ch.state.done(), ch.special_turn.as_ref())
+            } else {
+                ch.state.real_base()
+            }
+        };
 
         // 0. Chosen move (`source = 0`), unless `--var-no-chosen` or terminal.
         let pick_node = &t1.nodes[pick as usize];
@@ -7176,7 +7244,7 @@ impl Worker<'_> {
             && pick_node.terminal.is_none()
             && !pick_node.state.is_terminal()
         {
-            let post_real = pick_node.state.real_base();
+            let post_real = t1_child_real(pick);
             if post_real.winner == 0 && !post_real.at_turn_cap() {
                 let bytes = Minions::encode_state(&post_real);
                 if seen.insert(bytes.clone()) {
@@ -7294,7 +7362,7 @@ impl Worker<'_> {
                         &mut self.var_rng,
                     );
                     let (child_idx, _) = t1_cands.swap_remove(j);
-                    let post_real = t1.nodes[child_idx as usize].state.real_base();
+                    let post_real = t1_child_real(child_idx);
                     if post_real.winner == 0 && !post_real.at_turn_cap() {
                         let bytes = Minions::encode_state(&post_real);
                         if seen.insert(bytes.clone()) {
@@ -7337,7 +7405,15 @@ impl Worker<'_> {
                             &mut self.var_rng,
                         );
                         let (sink_idx, _, val) = t2_cands.swap_remove(j);
-                        let post_real = lat.nodes[sink_idx as usize].state().real_base();
+                        let post_real = if let Some(real) = real_state {
+                            Self::realize_onto_real(
+                                real,
+                                lat.nodes[sink_idx as usize].state().done(),
+                                None,
+                            )
+                        } else {
+                            lat.nodes[sink_idx as usize].state().real_base()
+                        };
                         if post_real.winner == 0 && !post_real.at_turn_cap() {
                             let bytes = Minions::encode_state(&post_real);
                             if seen.insert(bytes.clone()) {
@@ -7366,7 +7442,7 @@ impl Worker<'_> {
                         &mut self.var_rng,
                     );
                     let (child_idx, _) = t1_cands.swap_remove(j);
-                    let post_real = t1.nodes[child_idx as usize].state.real_base();
+                    let post_real = t1_child_real(child_idx);
                     if post_real.winner == 0 && !post_real.at_turn_cap() {
                         let bytes = Minions::encode_state(&post_real);
                         if seen.insert(bytes.clone()) {
@@ -7536,7 +7612,7 @@ impl Worker<'_> {
             && !first_turn_only()
             && t1.nodes[pick as usize].terminal.is_none()
             && !t1.nodes[pick as usize].state.is_terminal();
-        self.harvest_variations(t1, pick);
+        self.harvest_variations(t1, real_state, pick);
         let mut out = Vec::with_capacity(2);
         self.log_turn(t1, pick, !full_turn);
         if full_turn {
@@ -7656,26 +7732,11 @@ impl Worker<'_> {
             // ground-truth `real_state`, never reading opponent's determinized world.
             let prev_scores = real.scores;
             let chosen_spec = *t1.nodes[pick as usize].state.done();
-            let mut next_real = if let Some(special) = &t1.nodes[pick as usize].special_turn {
-                let actions = match special {
-                    SpecialTurn::NecroReset(a) | SpecialTurn::Resign(a) => a,
-                };
-                let mut cur = real.canonical();
-                for mv in actions {
-                    cur = Minions::apply(&cur, mv);
-                }
-                if real.side == 1 {
-                    cur.rotated()
-                } else {
-                    cur
-                }
-            } else {
-                let mut cur = realize_turn(&real.canonical(), &chosen_spec).next;
-                if real.side == 1 {
-                    cur = cur.rotated();
-                }
-                cur
-            };
+            let mut next_real = Self::realize_onto_real(
+                real,
+                &chosen_spec,
+                t1.nodes[pick as usize].special_turn.as_ref(),
+            );
             let next_step = StepState::begin_after(&next_real, salt, chosen_spec);
             if next_real.winner != 0 || next_real.at_turn_cap() {
                 let v = next_step.terminal_value();
@@ -9373,6 +9434,10 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     if cfg.mask_explore_dq >= 0.0 && cfg.t1_final {
         bail!("lattice-gen: --mask-explore-dq cannot be combined with --t1-final");
     }
+    ensure!(
+        !(cfg.stepwise && cfg.spells_wave >= 1),
+        "lattice-gen: --stepwise cannot be combined with --spells-wave >= 1 (violates W4 determinized ground-truth isolation)"
+    );
     if !cfg.mp_probs.is_empty() {
         let sum: f64 = cfg.mp_probs.iter().map(|&(_, w)| w).sum();
         ensure!(
