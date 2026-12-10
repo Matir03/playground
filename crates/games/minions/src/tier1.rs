@@ -13337,10 +13337,17 @@ mod tests {
                 assert!(td.core_pool_active_at(i as u32));
                 checked_above = true;
                 if let Some(l) = nd.lattice.as_ref() {
-                    if nd.children.iter().any(|&c| {
+                    let child_has_e = nd.children.iter().any(|&c| {
                         let s = td.nodes[c as usize].sink;
                         s != NONE && l.nodes[s as usize].energy.is_some()
-                    }) {
+                    });
+                    let parked_has_e = td.deep_core_pools.get(&(i as u32)).is_some_and(|pool| {
+                        pool.by_core
+                            .values()
+                            .flatten()
+                            .any(|c| c.energy.is_some())
+                    });
+                    if child_has_e || parked_has_e {
                         deep_with_energy += 1;
                     }
                 }

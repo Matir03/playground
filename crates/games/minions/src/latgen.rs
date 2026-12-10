@@ -67,8 +67,8 @@ use crate::game::{
 };
 use crate::lattice::{
     keep_sink_trunks, keep_sink_trunks_at, necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode,
-    Lattice, LatticeEval, Need, Pending, Rooted, RootedParams, T2Record, Trunk, Walk, WalkParams,
-    NONE,
+    Lattice, LatticeEval, Need, Pending, Rooted, RootedParams, SinkTrunks, T2Record, Trunk, Walk,
+    WalkParams, NONE,
 };
 use crate::lattice_ort::{eval_arb_roster, eval_lview_v2_opt};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
@@ -4685,9 +4685,25 @@ impl Worker<'_> {
         }
     }
 
+    /// Whether `Task::Rooted` sink value queries need their tier-1 trunk image cached.
+    /// Normal rooted searches never read `sink_trunk()`; only `--kth-cdf` (`kth_targets`) and
+    /// `--rooted-keep` rank passes (which hand the rooted lattice to `Tier1` as a root) use them.
+    #[inline]
+    fn rooted_needs_sink_trunks(&self) -> bool {
+        (self.kth_head.is_some() && keep_sink_trunks())
+            || (self.cfg.rooted_keep > 0 && self.cfg.rank_visits > 0 && keep_sink_trunks_at(true))
+    }
+
     /// Build a fresh rooted lattice for `s` with all configured tier-2 search flags and optional cached `trunk`.
     fn make_rooted_lattice(&self, s: StepState, trunk: Option<Trunk>) -> Result<Lattice> {
         let mut lat = Lattice::new(s)?;
+        if self.cfg.rooted_keep > 0 && self.cfg.rank_visits > 0 {
+            lat.set_root_lattice(true);
+        } else if self.kth_head.is_some() {
+            lat.set_root_lattice(false);
+        } else {
+            lat.set_sink_trunks_override(Some(SinkTrunks::Off));
+        }
         lat.use_match_equity = self.use_match_equity;
         lat.allow_exile = self.allow_exile;
         lat.quick = self.cfg.t1.quick;
@@ -6256,6 +6272,7 @@ impl Worker<'_> {
         }
         // From scratch, as the rooted phase searches.
         let mut fresh = self.make_rooted_lattice(lat.start.clone(), lat.trunk.clone())?;
+        fresh.set_sink_trunks_override(Some(SinkTrunks::Off));
         if fresh.terminal.is_some() {
             return Ok(None);
         }
@@ -6951,6 +6968,7 @@ impl Worker<'_> {
                         let f = self.cfg.sd_frac;
                         nodes.retain(|_| self.rng.gen::<f64>() < f);
                         if !nodes.is_empty() {
+                            lat.set_sink_trunks_override(Some(SinkTrunks::Off));
                             out.push(Task::Walk {
                                 lat: *lat,
                                 walk: Walk::self_distill(&self.cfg.walk, nodes),
@@ -6970,7 +6988,8 @@ impl Worker<'_> {
                         self.c.t2_records.fetch_add(recs.len() as u64, Relaxed);
                     }
                 }
-            } else if let Some(lat) = t1.nodes[0].lattice.take() {
+            } else if let Some(mut lat) = t1.nodes[0].lattice.take() {
+                lat.set_sink_trunks_override(Some(SinkTrunks::Off));
                 out.push(Task::Walk {
                     lat: *lat,
                     walk: Walk::new(&self.cfg.walk),
@@ -7620,7 +7639,7 @@ impl Worker<'_> {
                 trunk: l.trunk.clone(),
             });
         }
-        let keep_st = keep_sink_trunks();
+        let rooted_st = self.rooted_needs_sink_trunks();
         let mut states: Vec<&StepState> = Vec::with_capacity(val_idx.len());
         self.state_trunks_buf.clear();
         for &k in &val_idx {
@@ -7636,10 +7655,12 @@ impl Worker<'_> {
                         )
                     }
                 }
-                (
-                    Req::LatValue { n },
-                    Task::Walk { lat, .. } | Task::Rooted { lat, .. } | Task::Anchor { lat, .. },
-                ) => (lat.nodes[n as usize].state(), keep_st),
+                (Req::LatValue { n }, Task::Rooted { lat, .. }) => {
+                    (lat.nodes[n as usize].state(), rooted_st)
+                }
+                (Req::LatValue { n }, Task::Walk { lat, .. } | Task::Anchor { lat, .. }) => {
+                    (lat.nodes[n as usize].state(), false)
+                }
                 (Req::EvenBidValue, Task::EvenBid { probe_state, .. }) => (probe_state, false),
                 _ => unreachable!("request and task disagree"),
             };
@@ -7706,29 +7727,31 @@ impl Worker<'_> {
                 let l = lat_of(&tasks[ti], t1);
                 let o = &outs[j];
                 let slots = l.request(n).0;
-                let tau = self.cfg.distill_tau;
-                let mut best: HashMap<u8, f32> = HashMap::new();
-                for (&(cell, _), &v) in slots.iter().zip(&o.values) {
-                    let b = best.entry(cell).or_insert(v);
-                    *b = b.max(v);
+                if !slots.is_empty() {
+                    let tau = self.cfg.distill_tau;
+                    let mut best: HashMap<u8, f32> = HashMap::new();
+                    for (&(cell, _), &v) in slots.iter().zip(&o.values) {
+                        let b = best.entry(cell).or_insert(v);
+                        *b = b.max(v);
+                    }
+                    let kids = slots
+                        .iter()
+                        .zip(&o.values)
+                        .map(|(&(cell, slot), &v)| {
+                            let w = (f64::from(v - best[&cell]) / tau).exp() as f32;
+                            (cell, slot, w, v, 1.0)
+                        })
+                        .collect();
+                    let rec = T2Record {
+                        node: l.nodes[n as usize].state().clone(),
+                        kids,
+                        n: 1.0,
+                        q: o.value,
+                        ns: 1.0,
+                    };
+                    encode_t2(&l.start, &rec, &mut self.t2w, self.cfg.lview, self.lview_v2)?;
+                    self.c.t2_records.fetch_add(1, Relaxed);
                 }
-                let kids = slots
-                    .iter()
-                    .zip(&o.values)
-                    .map(|(&(cell, slot), &v)| {
-                        let w = (f64::from(v - best[&cell]) / tau).exp() as f32;
-                        (cell, slot, w, v, 1.0)
-                    })
-                    .collect();
-                let rec = T2Record {
-                    node: l.nodes[n as usize].state().clone(),
-                    kids,
-                    n: 1.0,
-                    q: o.value,
-                    ns: 1.0,
-                };
-                encode_t2(&l.start, &rec, &mut self.t2w, self.cfg.lview, self.lview_v2)?;
-                self.c.t2_records.fetch_add(1, Relaxed);
             }
             match &mut tasks[ti] {
                 Task::Search { t1: s, .. } => s.feed_expand(t1, n, &outs[j]),
@@ -9964,8 +9987,8 @@ mod tests {
     };
     use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{
-        noisy_pick, ExpandOut, ExpandReq, Key, Lattice, LatticeEval, Need, Pending, Rooted,
-        RootedParams, ValueOut, WalkParams, INHERIT_STATS, NONE,
+        keep_sink_trunks_at, noisy_pick, ExpandOut, ExpandReq, Key, Lattice, LatticeEval, Need,
+        Pending, Rooted, RootedParams, Trunk, ValueOut, Walk, WalkParams, INHERIT_STATS, NONE,
     };
     use crate::lattice_ort::{
         eval_lview_v2, eval_lview_v2_opt, set_probe_arb_roster, set_probe_lview_v2,
@@ -16681,5 +16704,201 @@ mod tests {
         let mut wk = make_worker(&cfg, 3, false, 0, &cfg.out.join("t1"), &cfg.out.join("t2"), &cnt);
         let st_wk = wk.start_state(3, 123);
         assert_eq!(st_wk.real_base().necros, [NECRO_DEADLY, NECRO_ZOMBIE]);
+    }
+
+    #[test]
+    fn sink_trunks_disabled_for_rooted_walk_anchor_tasks() {
+        struct TrunkSpyEval {
+            recorded: Mutex<Vec<Vec<bool>>>,
+            dummy_trunk: Trunk,
+        }
+        impl LatticeEval for TrunkSpyEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let (outs, mut vals) = HashLatticeEval.both(reqs, states)?;
+                for v in &mut vals {
+                    v.trunk = Some(Arc::clone(&self.dummy_trunk));
+                }
+                Ok((outs, vals))
+            }
+            fn submit_with_trunks(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+                state_trunks: &[bool],
+            ) -> Result<Pending> {
+                if !states.is_empty() {
+                    self.recorded.lock().unwrap().push(state_trunks.to_vec());
+                }
+                let (outs, mut vals) = HashLatticeEval.both(reqs, states)?;
+                for (i, v) in vals.iter_mut().enumerate() {
+                    if state_trunks.is_empty() || state_trunks.get(i).copied().unwrap_or(false) {
+                        v.trunk = Some(Arc::clone(&self.dummy_trunk));
+                    } else {
+                        // Even when a non-ORT evaluator supplies a trunk anyway, `Lattice::feed_value`
+                        // must drop it via `set_sink_trunks_override(Some(SinkTrunks::Off))`.
+                        v.trunk = Some(Arc::clone(&self.dummy_trunk));
+                    }
+                }
+                Ok(Pending::ready(Ok((outs, vals))))
+            }
+        }
+
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.rooted.n = 4;
+        cfg.rooted.min_per_kid = 1;
+        cfg.rooted.inflight = 2;
+        cfg.walk.n2 = 4;
+        cfg.walk.inflight = 2;
+        create_dir_all(cfg.out.join("t1")).unwrap();
+        create_dir_all(cfg.out.join("t2")).unwrap();
+        let cnt = GenCounters::default();
+        let mut wk = make_worker(&cfg, 0, false, 0, &cfg.out.join("t1"), &cfg.out.join("t2"), &cnt);
+        let spy = TrunkSpyEval {
+            recorded: Mutex::new(Vec::new()),
+            dummy_trunk: Arc::from(vec![f16::from_f32(1.0); 8]),
+        };
+
+        let st = StepState::begin(&MinionsState::with_bid(3), 0x51A0_0001);
+
+        // 1. `Task::Rooted` (default: no `--kth-cdf`, `rooted_keep == 0`): every `LatValue`
+        //    must pass `state_trunks == false` AND store 0 sink trunks even when eval returns Some(trunk).
+        assert!(!wk.rooted_needs_sink_trunks());
+        let lat_r = wk.make_rooted_lattice(st.clone(), None).unwrap();
+        let mut tasks = vec![Task::Rooted {
+            lat: lat_r,
+            r: Rooted::new(0),
+            tw: None,
+            group_keys: Vec::new(),
+            group_witness: None,
+            started_at: Instant::now(),
+        }];
+        let mut def = Vec::new();
+        let mut saw_valued_sink = false;
+        for _ in 0..200 {
+            if tasks.is_empty() {
+                break;
+            }
+            let inf = wk.submit_round(&mut tasks, &mut def, &spy).unwrap();
+            if !inf.val_idx.is_empty() {
+                saw_valued_sink = true;
+            }
+            wk.feed(&mut tasks, inf).unwrap();
+            if let Some(Task::Rooted { lat, .. }) = tasks.first() {
+                for (nid, nd) in lat.nodes.iter().enumerate() {
+                    if nd.value.is_some() {
+                        assert!(
+                            lat.sink_trunk(nid as u32).is_none(),
+                            "Task::Rooted must never cache sink_trunk"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(saw_valued_sink, "Task::Rooted must evaluate >=1 sink");
+        {
+            let rec = spy.recorded.lock().unwrap();
+            assert!(!rec.is_empty());
+            assert!(
+                rec.iter().all(|v| v.iter().all(|&b| !b)),
+                "Task::Rooted must pass need_tr=false for all LatValue queries: {rec:?}"
+            );
+        }
+
+        // 2. `Task::Walk`: every `LatValue` must pass `state_trunks == false`.
+        spy.recorded.lock().unwrap().clear();
+        let mut lat_w = wk.make_rooted_lattice(st.clone(), None).unwrap();
+        lat_w.set_root_lattice(true);
+        let mut walk_tasks = vec![Task::Walk {
+            lat: lat_w,
+            walk: Walk::new(&cfg.walk),
+        }];
+        let mut saw_walk_val = false;
+        for _ in 0..200 {
+            if walk_tasks.is_empty() {
+                break;
+            }
+            let inf = wk.submit_round(&mut walk_tasks, &mut def, &spy).unwrap();
+            if !inf.val_idx.is_empty() {
+                saw_walk_val = true;
+            }
+            wk.feed(&mut walk_tasks, inf).unwrap();
+        }
+        assert!(saw_walk_val, "Task::Walk must evaluate >=1 sink");
+        {
+            let rec = spy.recorded.lock().unwrap();
+            assert!(
+                rec.iter().all(|v| v.iter().all(|&b| !b)),
+                "Task::Walk must pass need_tr=false for all LatValue queries: {rec:?}"
+            );
+        }
+
+        // 3. `Task::Anchor`: every `LatValue` must pass `state_trunks == false`.
+        spy.recorded.lock().unwrap().clear();
+        let mut lat_a = wk.make_rooted_lattice(st.clone(), None).unwrap();
+        lat_a.set_root_lattice(true);
+        let mut anchor_tasks = vec![Task::Anchor {
+            lat: lat_a,
+            r: Rooted::new(0),
+            fallback: (st.clone(), None),
+        }];
+        let mut saw_anchor_val = false;
+        for _ in 0..200 {
+            if anchor_tasks.is_empty()
+                || matches!(anchor_tasks.first(), Some(Task::Search { .. }))
+            {
+                break;
+            }
+            let inf = wk.submit_round(&mut anchor_tasks, &mut def, &spy).unwrap();
+            if !inf.val_idx.is_empty() {
+                let rec = spy.recorded.lock().unwrap();
+                let last = rec.last().expect("recorded state_trunks");
+                for (j, &k) in inf.val_idx.iter().enumerate() {
+                    if matches!(inf.reqs[k].1, Req::LatValue { .. }) {
+                        assert!(
+                            !last[j],
+                            "Task::Anchor must pass need_tr=false for all LatValue queries"
+                        );
+                        saw_anchor_val = true;
+                    }
+                }
+            }
+            wk.feed(&mut anchor_tasks, inf).unwrap();
+        }
+        assert!(saw_anchor_val, "Task::Anchor must evaluate >=1 sink");
+
+        // 4. `Task::Search`: root sink obeys `keep_sink_trunks_at(true)` and root node is `true`.
+        spy.recorded.lock().unwrap().clear();
+        let mut search_tasks = vec![wk.search(st, None)];
+        let mut saw_search_sink = false;
+        for _ in 0..40 {
+            let inf = wk.submit_round(&mut search_tasks, &mut def, &spy).unwrap();
+            if !inf.val_idx.is_empty() {
+                let rec = spy.recorded.lock().unwrap();
+                let last = rec.last().expect("recorded state_trunks");
+                for (j, &k) in inf.val_idx.iter().enumerate() {
+                    if let (_, Req::T1Value { t1, n }) = inf.reqs[k] {
+                        let expected = if n == NONE {
+                            true
+                        } else {
+                            keep_sink_trunks_at(t1 == 0)
+                        };
+                        assert_eq!(last[j], expected);
+                        if n != NONE {
+                            saw_search_sink = true;
+                        }
+                    }
+                }
+            }
+            wk.feed(&mut search_tasks, inf).unwrap();
+            if saw_search_sink {
+                break;
+            }
+        }
+        assert!(saw_search_sink, "Task::Search must evaluate >=1 sink");
     }
 }

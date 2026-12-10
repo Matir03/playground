@@ -3500,6 +3500,22 @@ fn canon_open_vars(kids: &[Kid]) -> Vec<(u8, u8)> {
     out
 }
 
+/// Total kids belonging to non-forced (`>= 2` choices) variables on a non-canonical prepared node.
+#[inline]
+fn non_forced_kid_count(kids: &[Kid]) -> usize {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i < kids.len() {
+        let var = kids[i].var;
+        let j = i + kids[i..].iter().take_while(|k| k.var == var).count();
+        if j - i >= 2 {
+            n += j - i;
+        }
+        i = j;
+    }
+    n
+}
+
 /// (Item 3b) The open cells of a canonical spawn-stage node, ascending.
 fn canon_open_cells(kids: &[Kid]) -> Vec<u8> {
     canon_open_vars(kids).into_iter().map(|(_, c)| c).collect()
@@ -7747,7 +7763,10 @@ impl Lattice {
         if node.kind != Kind::Inner || node.expanded {
             return Ok(None);
         }
-        if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
+        if (node.prepared || self.prepare(n)?)
+            && self.prune_dead_kids(n)?
+            && !self.has_dead_var(n)
+        {
             self.ensure_state(n);
             return Ok(Some(Need::Expand(n)));
         }
@@ -7803,6 +7822,9 @@ impl Lattice {
     /// [`Lattice::feed_expand`] folds into the stop's prior and value (with one open cell this is one slot per kid).
     /// Append the `(cell, slot)` pairs of prepared node `n` into `out` (zero inner-Vec allocation),
     /// returning the appended range inside `out`.
+    /// On non-canonical nodes, 1-choice forced variables (`j - i == 1` total kids for `var`) are
+    /// omitted from the GPU request because their exact prior is `logp = 0.0` (`p = 1.0`) and
+    /// [`Self::feed_expand_slices`] fills their value from the node's own `v2` on CPU.
     pub fn push_request_slots(&self, n: u32, out: &mut Vec<(u8, u8)>) -> Range<usize> {
         let start = out.len();
         let node = &self.nodes[n as usize];
@@ -7819,8 +7841,19 @@ impl Lattice {
                 out.extend(open.iter().map(|&c| (c, 0)));
                 return start..out.len();
             }
+            out.extend(node.kids.iter().map(|k| (k.cell, k.choice)));
+            return start..out.len();
         }
-        out.extend(node.kids.iter().map(|k| (k.cell, k.choice)));
+        let kids = &node.kids[..];
+        let mut i = 0;
+        while i < kids.len() {
+            let var = kids[i].var;
+            let j = i + kids[i..].iter().take_while(|k| k.var == var).count();
+            if j - i >= 2 {
+                out.extend(kids[i..j].iter().map(|k| (k.cell, k.choice)));
+            }
+            i = j;
+        }
         start..out.len()
     }
 
@@ -7889,7 +7922,13 @@ impl Lattice {
         let node = &mut self.nodes[n as usize];
         debug_assert!(node.prepared);
         let canon = self.canon_spawns && node.stage == Stage::Spawns;
-        debug_assert!(canon || raw_logits.len() == node.kids.len());
+        let compact = !canon && raw_logits.len() != node.kids.len();
+        debug_assert!(
+            canon
+                || !compact
+                || (raw_logits.len() == non_forced_kid_count(&node.kids)
+                    && raw_values.len() == raw_logits.len())
+        );
         let vp: Vec<f32>;
         let logits: &[f32] = if self.value_prior_tau > 0.0 {
             vp = raw_values
@@ -7906,6 +7945,11 @@ impl Lattice {
         let root_scores = self.start.base.state.scores;
         let root_ptw = self.start.base.state.points_to_win;
         let map_me = self.use_match_equity && root_ptw > 1 && !inherited;
+        let own_mv = if map_me {
+            match_equity(root_scores, root_ptw, f64::from(own_value)) as f32
+        } else {
+            own_value
+        };
         let mut kw = 0.0;
         let mut values_len = raw_values.len();
         if canon {
@@ -7928,6 +7972,45 @@ impl Lattice {
                 }
             });
             values_len = nk;
+        } else if compact {
+            // Compact layout from `push_request_slots`: 1-choice forced vars (`j - i == 1`) were
+            // omitted from GPU slots and receive exact `logp = 0.0` and `v = own_mv` on CPU.
+            let mut i = 0;
+            let mut ri = 0;
+            while i < node.kids.len() {
+                let var = node.kids[i].var;
+                let j = i + node.kids[i..].iter().take_while(|k| k.var == var).count();
+                let len = j - i;
+                if len == 1 {
+                    let k = &mut node.kids[i];
+                    k.logp = 0.0;
+                    k.v = own_mv;
+                    kw += f64::from(own_mv);
+                } else {
+                    let rj = ri + len;
+                    let ls = &logits[ri..rj];
+                    let m = ls.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+                    let lse = m + ls.iter().map(|&l| (l - m).exp()).sum::<f32>().ln();
+                    for ((k, &l), &v) in node.kids[i..j]
+                        .iter_mut()
+                        .zip(ls)
+                        .zip(&raw_values[ri..rj])
+                    {
+                        k.logp = l - lse;
+                        let mv = if map_me {
+                            match_equity(root_scores, root_ptw, f64::from(v)) as f32
+                        } else {
+                            v
+                        };
+                        k.v = mv;
+                        kw += f64::from(mv);
+                    }
+                    ri = rj;
+                }
+                i = j;
+            }
+            debug_assert_eq!(ri, raw_logits.len());
+            values_len = node.kids.len();
         } else {
             // Log-softmax within each variable's offered choices.
             let mut i = 0;
@@ -8106,11 +8189,6 @@ impl Lattice {
             node.kid_w = v_exp;
             kid_w0 = v_exp;
         }
-        let own_mv = if map_me {
-            match_equity(root_scores, root_ptw, f64::from(own_value)) as f32
-        } else {
-            own_value
-        };
         let (kid_n_val, kid_w_val) = (node.kid_n, node.kid_w);
         node.own_v = own_mv;
         node.expanded = true;
@@ -8556,7 +8634,23 @@ impl Lattice {
             pn.kid_w -= v;
         }
         // Only kill `p` when fully prepared; a lazy quick-chain intermediate may still have unexplored legal kids.
-        let all_dead = pn.prepared && pn.kids.iter().all(|k| k.dead);
+        // On non-canonical nodes, every offered variable in `pn.kvars` must be assigned on every complete turn,
+        // so once `var`'s contiguous kid group is all-dead `p` has 0 remaining legal completions (O(m) cascade).
+        let canon = self.canon_spawns && pn.stage == Stage::Spawns;
+        let all_dead = pn.prepared
+            && if canon {
+                pn.kids.iter().all(|kid| kid.dead)
+            } else {
+                let mut lo = k;
+                while lo > 0 && pn.kids[lo - 1].var == var {
+                    lo -= 1;
+                }
+                let mut hi = k + 1;
+                while hi < pn.kids.len() && pn.kids[hi].var == var {
+                    hi += 1;
+                }
+                pn.kids[lo..hi].iter().all(|kid| kid.dead)
+            };
         if all_dead {
             stack.push(p);
         }
@@ -8621,7 +8715,21 @@ impl Lattice {
                         KILLS[4 + usize::from(self.taking)].fetch_add(1, Relaxed);
                     }
                 }
-                if self.taking && self.nodes[x as usize].kind == Kind::Inner {
+                let was_taken = self.taking
+                    || (self.taken_any
+                        && self.nodes[x as usize].kind == Kind::Inner
+                        && self.nodes[x as usize].kids.iter().any(|k| {
+                            if k.node == NONE {
+                                return false;
+                            }
+                            let cn = &self.nodes[k.node as usize];
+                            self.taken_nodes.contains(&k.node)
+                                || cn.lp_n > 0
+                                || (cn.kind == Kind::Dead
+                                    && (cn.stage == Stage::Terminal
+                                        || cn.flipped != self.start.flipped))
+                        }));
+                if was_taken && self.nodes[x as usize].kind == Kind::Inner {
                     // Taken, not infeasible: no nogood; still walkable by
                     // `path_to` (inner nodes only -- the target sink ends a path).
                     self.taken_nodes.insert(x);
@@ -8632,7 +8740,7 @@ impl Lattice {
                 if undecided {
                     self.no_nogood = None;
                 }
-                if !self.taking
+                if !was_taken
                     && !undecided
                     && nd.kind == Kind::Inner
                     && matches!(nd.stage, Stage::Fates | Stage::Moves)
@@ -10346,10 +10454,15 @@ impl Lattice {
     }
 
     /// Pick a single live variable's contiguous kid range `(lo, hi)` according to `self.var_order` (1..=4).
+    /// Prefers non-forced variables (`>= 2` live kids), falling back to 1-live-kid variables only when all
+    /// remaining live variables are forced.
     fn pick_var_range(&self, p: u32, pn: &LNode, extra_n: f64) -> Option<(usize, usize)> {
-        let mut chosen: Option<(usize, usize)> = None;
-        let mut best_score = f64::NEG_INFINITY;
-        let mut best_hash = 0u64;
+        let mut chosen_nf: Option<(usize, usize)> = None;
+        let mut best_nf_score = f64::NEG_INFINITY;
+        let mut best_nf_hash = 0u64;
+        let mut chosen_forced: Option<(usize, usize)> = None;
+        let mut best_forced_score = f64::NEG_INFINITY;
+        let mut best_forced_hash = 0u64;
         let mut i = 0;
         while i < pn.kids.len() {
             let var = pn.kids[i].var;
@@ -10368,19 +10481,18 @@ impl Lattice {
                     }
                 }
             }
-            if live_cnt > 0 {
+            if live_cnt >= 2 {
                 match self.var_order {
                     1 | 2 => {
-                        // Shannon entropy over live kids of `var` (renormalized).
-                        let h = if live_cnt <= 1 || sum_p <= 0.0 {
+                        let h = if sum_p <= 0.0 {
                             0.0
                         } else {
                             (sum_p.ln() - sum_plogp / sum_p).max(0.0)
                         };
                         let score = if self.var_order == 1 { h } else { -h };
-                        if score > best_score {
-                            best_score = score;
-                            chosen = Some((i, j));
+                        if score > best_nf_score {
+                            best_nf_score = score;
+                            chosen_nf = Some((i, j));
                         }
                     }
                     3 | 4 => {
@@ -10393,9 +10505,34 @@ impl Lattice {
                         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
                         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
                         z ^= z >> 31;
-                        if chosen.is_none() || z > best_hash {
-                            best_hash = z;
-                            chosen = Some((i, j));
+                        if chosen_nf.is_none() || z > best_nf_hash {
+                            best_nf_hash = z;
+                            chosen_nf = Some((i, j));
+                        }
+                    }
+                    _ => {}
+                }
+            } else if live_cnt == 1 && chosen_nf.is_none() {
+                match self.var_order {
+                    1 | 2 => {
+                        if 0.0 > best_forced_score {
+                            best_forced_score = 0.0;
+                            chosen_forced = Some((i, j));
+                        }
+                    }
+                    3 | 4 => {
+                        let seed = if self.var_order == 4 {
+                            (u64::from(p) << 32) ^ extra_n.to_bits() ^ u64::from(var)
+                        } else {
+                            (u64::from(p) << 8) ^ u64::from(var)
+                        };
+                        let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                        z ^= z >> 31;
+                        if chosen_forced.is_none() || z > best_forced_hash {
+                            best_forced_hash = z;
+                            chosen_forced = Some((i, j));
                         }
                     }
                     _ => {}
@@ -10403,7 +10540,7 @@ impl Lattice {
             }
             i = j;
         }
-        chosen
+        chosen_nf.or(chosen_forced)
     }
 
     /// Core PUCT selection over `pn.kids`, applying optional `var_order`, `puct_temp`, and `puct_cool`.
@@ -10452,8 +10589,10 @@ impl Lattice {
         } else {
             (0, pn.kids.len())
         };
-        let mut best = None;
-        let mut best_u = f64::NEG_INFINITY;
+        let mut best_nf = None;
+        let mut best_nf_u = f64::NEG_INFINITY;
+        let mut best_forced = None;
+        let mut best_forced_u = f64::NEG_INFINITY;
         let r_syn = f64::from(self.r_synergy);
         let r_p = pn.energy;
         let use_r = r_syn != 0.0 && r_p.is_some();
@@ -10464,19 +10603,51 @@ impl Lattice {
         };
         if (eff_t - 1.0).abs() < 1e-12 && !use_r {
             if eta == 0.0 {
-                for idx in lo..hi {
-                    let k = &pn.kids[idx];
-                    if k.dead {
-                        continue;
+                let mut i = lo;
+                while i < hi {
+                    let var = pn.kids[i].var;
+                    let j = if joint {
+                        hi
+                    } else {
+                        i + pn.kids[i..hi].iter().take_while(|k| k.var == var).count()
+                    };
+                    let mut live_count = 0usize;
+                    let mut first_live = 0usize;
+                    for idx in i..j {
+                        if !pn.kids[idx].dead {
+                            if live_count == 0 {
+                                first_live = idx;
+                            }
+                            live_count += 1;
+                        }
                     }
-                    let (n, w) = kid_stats[idx];
-                    let q = self.kid_q(p, idx, k.v, n, w);
-                    let prior = f64::from(k.logp).exp();
-                    let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
-                    if u > best_u {
-                        best_u = u;
-                        best = Some(idx);
+                    if live_count >= 2 {
+                        for idx in i..j {
+                            let k = &pn.kids[idx];
+                            if k.dead {
+                                continue;
+                            }
+                            let (n, w) = kid_stats[idx];
+                            let q = self.kid_q(p, idx, k.v, n, w);
+                            let prior = f64::from(k.logp).exp();
+                            let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
+                            if u > best_nf_u {
+                                best_nf_u = u;
+                                best_nf = Some(idx);
+                            }
+                        }
+                    } else if live_count == 1 && best_nf.is_none() {
+                        let k = &pn.kids[first_live];
+                        let (n, w) = kid_stats[first_live];
+                        let q = self.kid_q(p, first_live, k.v, n, w);
+                        let prior = f64::from(k.logp).exp();
+                        let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
+                        if u > best_forced_u {
+                            best_forced_u = u;
+                            best_forced = Some(first_live);
+                        }
                     }
+                    i = j;
                 }
             } else {
                 let one_minus_eta = 1.0 - eta;
@@ -10489,14 +10660,19 @@ impl Lattice {
                         i + pn.kids[i..hi].iter().take_while(|k| k.var == var).count()
                     };
                     let mut live_count = 0usize;
+                    let mut first_live = 0usize;
                     let mut m = f64::NEG_INFINITY;
-                    for k in &pn.kids[i..j] {
+                    for idx in i..j {
+                        let k = &pn.kids[idx];
                         if !k.dead {
+                            if live_count == 0 {
+                                first_live = idx;
+                            }
                             live_count += 1;
                             m = m.max(f64::from(k.logp));
                         }
                     }
-                    if live_count > 0 {
+                    if live_count >= 2 {
                         let mut z = 0.0f64;
                         for k in &pn.kids[i..j] {
                             if !k.dead {
@@ -10515,10 +10691,19 @@ impl Lattice {
                             let p_norm = (f64::from(k.logp) - m).exp() * inv_z;
                             let prior = one_minus_eta * p_norm + unif;
                             let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
-                            if u > best_u {
-                                best_u = u;
-                                best = Some(idx);
+                            if u > best_nf_u {
+                                best_nf_u = u;
+                                best_nf = Some(idx);
                             }
+                        }
+                    } else if live_count == 1 && best_nf.is_none() {
+                        let k = &pn.kids[first_live];
+                        let (n, w) = kid_stats[first_live];
+                        let q = self.kid_q(p, first_live, k.v, n, w);
+                        let u = q + f64::from(c_puct) * sq / (1.0 + n);
+                        if u > best_forced_u {
+                            best_forced_u = u;
+                            best_forced = Some(first_live);
                         }
                     }
                     i = j;
@@ -10543,39 +10728,74 @@ impl Lattice {
                 let var = pn.kids[i].var;
                 let j = if joint { hi } else { i + pn.kids[i..hi].iter().take_while(|k| k.var == var).count() };
                 if eta == 0.0 {
-                    let mut m = f64::NEG_INFINITY;
-                    for k in &pn.kids[i..j] {
-                        m = m.max(eff_logit(k));
-                    }
-                    let mut z = 0.0f64;
-                    for k in &pn.kids[i..j] {
-                        z += (eff_logit(k) - m).exp();
-                    }
-                    let inv_z = 1.0 / z;
+                    let mut live_count = 0usize;
+                    let mut first_live = 0usize;
                     for idx in i..j {
-                        let k = &pn.kids[idx];
-                        if k.dead {
-                            continue;
+                        if !pn.kids[idx].dead {
+                            if live_count == 0 {
+                                first_live = idx;
+                            }
+                            live_count += 1;
                         }
-                        let (n, w) = kid_stats[idx];
-                        let q = self.kid_q(p, idx, k.v, n, w);
-                        let prior = (eff_logit(k) - m).exp() * inv_z;
+                    }
+                    if live_count >= 2 {
+                        let mut m = f64::NEG_INFINITY;
+                        for k in &pn.kids[i..j] {
+                            m = m.max(eff_logit(k));
+                        }
+                        let mut z = 0.0f64;
+                        for k in &pn.kids[i..j] {
+                            z += (eff_logit(k) - m).exp();
+                        }
+                        let inv_z = 1.0 / z;
+                        for idx in i..j {
+                            let k = &pn.kids[idx];
+                            if k.dead {
+                                continue;
+                            }
+                            let (n, w) = kid_stats[idx];
+                            let q = self.kid_q(p, idx, k.v, n, w);
+                            let prior = (eff_logit(k) - m).exp() * inv_z;
+                            let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
+                            if u > best_nf_u {
+                                best_nf_u = u;
+                                best_nf = Some(idx);
+                            }
+                        }
+                    } else if live_count == 1 && best_nf.is_none() {
+                        let mut m = f64::NEG_INFINITY;
+                        for k in &pn.kids[i..j] {
+                            m = m.max(eff_logit(k));
+                        }
+                        let mut z = 0.0f64;
+                        for k in &pn.kids[i..j] {
+                            z += (eff_logit(k) - m).exp();
+                        }
+                        let k = &pn.kids[first_live];
+                        let (n, w) = kid_stats[first_live];
+                        let q = self.kid_q(p, first_live, k.v, n, w);
+                        let prior = (eff_logit(k) - m).exp() / z;
                         let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
-                        if u > best_u {
-                            best_u = u;
-                            best = Some(idx);
+                        if u > best_forced_u {
+                            best_forced_u = u;
+                            best_forced = Some(first_live);
                         }
                     }
                 } else {
                     let mut live_count = 0usize;
+                    let mut first_live = 0usize;
                     let mut m = f64::NEG_INFINITY;
-                    for k in &pn.kids[i..j] {
+                    for idx in i..j {
+                        let k = &pn.kids[idx];
                         if !k.dead {
+                            if live_count == 0 {
+                                first_live = idx;
+                            }
                             live_count += 1;
                             m = m.max(eff_logit(k));
                         }
                     }
-                    if live_count > 0 {
+                    if live_count >= 2 {
                         let mut z = 0.0f64;
                         for k in &pn.kids[i..j] {
                             if !k.dead {
@@ -10594,17 +10814,26 @@ impl Lattice {
                             let p_norm = (eff_logit(k) - m).exp() * inv_z;
                             let prior = one_minus_eta * p_norm + unif;
                             let u = q + f64::from(c_puct) * prior * sq / (1.0 + n);
-                            if u > best_u {
-                                best_u = u;
-                                best = Some(idx);
+                            if u > best_nf_u {
+                                best_nf_u = u;
+                                best_nf = Some(idx);
                             }
+                        }
+                    } else if live_count == 1 && best_nf.is_none() {
+                        let k = &pn.kids[first_live];
+                        let (n, w) = kid_stats[first_live];
+                        let q = self.kid_q(p, first_live, k.v, n, w);
+                        let u = q + f64::from(c_puct) * sq / (1.0 + n);
+                        if u > best_forced_u {
+                            best_forced_u = u;
+                            best_forced = Some(first_live);
                         }
                     }
                 }
                 i = j;
             }
         }
-        best
+        best_nf.or(best_forced)
     }
 
     /// PUCT over the live kids of expanded node `p`. Each variable's kids
@@ -11807,15 +12036,18 @@ impl Lattice {
                     }
                     if node.value.is_none() && self.sink_from_kid && !node.busy {
                         if let Some(&(p, k)) = cur.path.last() {
-                            let pkids = &self.nodes[p as usize].kids;
-                            let v = pkids
-                                .get(k as usize)
-                                .filter(|kid| kid.node == n)
-                                .or_else(|| pkids.iter().find(|kid| kid.node == n))
-                                .map(|kid| kid.v);
-                            if let Some(v) = v {
-                                self.nodes[n as usize].value = Some(v);
-                                continue;
+                            let pn = &self.nodes[p as usize];
+                            if pn.expanded {
+                                let pkids = &pn.kids;
+                                let v = pkids
+                                    .get(k as usize)
+                                    .filter(|kid| kid.node == n)
+                                    .or_else(|| pkids.iter().find(|kid| kid.node == n))
+                                    .map(|kid| kid.v);
+                                if let Some(v) = v {
+                                    self.nodes[n as usize].value = Some(v);
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -11949,7 +12181,22 @@ impl Lattice {
                         nd.prep_wait = true;
                         return Ok(Need::Prepare(n));
                     }
-                    if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
+                    if (node.prepared || self.prepare(n)?)
+                        && self.prune_dead_kids(n)?
+                        && !self.has_dead_var(n)
+                    {
+                        if let Some(k) = self.forced_only_live_kid(n) {
+                            if !(self.async_prep
+                                && self.async_child
+                                && self.nodes[n as usize].kids[k].node == NONE)
+                            {
+                                self.nodes[n as usize].kids[k].logp = 0.0;
+                                let c = self.child(n, k)?;
+                                cur.push_step(n, k as u16, 0.0);
+                                cur.at = c;
+                                continue;
+                            }
+                        }
                         self.ensure_state(n);
                         self.nodes[n as usize].busy = true;
                         cur.nexp += 1;
@@ -12559,8 +12806,8 @@ impl Lattice {
         self.sink_trunks_root = Some(is_root);
     }
 
-    #[cfg(test)]
-    fn set_sink_trunks_override(&mut self, mode: Option<SinkTrunks>) {
+    /// Explicitly override whether this lattice caches sink trunks on [`Self::feed_value`].
+    pub fn set_sink_trunks_override(&mut self, mode: Option<SinkTrunks>) {
         self.sink_trunks_override = mode;
     }
 
@@ -13267,6 +13514,73 @@ impl Lattice {
         Ok(Some(c))
     }
 
+    /// Whether prepared inner node `n` has 0 remaining live completions:
+    /// under `canon_spawns`, all kids dead; otherwise, empty kids or any offered variable
+    /// in `nd.kvars` has 0 live kids left.
+    #[inline]
+    fn has_dead_var(&self, n: u32) -> bool {
+        let nd = &self.nodes[n as usize];
+        if nd.kids.is_empty() {
+            return true;
+        }
+        if self.canon_at(nd) {
+            return nd.kids.iter().all(|k| k.dead);
+        }
+        let mut live_vars: KMask = 0;
+        for k in &nd.kids {
+            if !k.dead {
+                live_vars |= kbit(k.var);
+            }
+        }
+        live_vars != nd.kvars
+    }
+
+    /// If prepared inner node `n` has at least one live kid, every offered variable in `nd.kvars`
+    /// still has a live kid, and NO variable has `>= 2` live kids (or exactly 1 live kid total under
+    /// `canon_spawns`), return the index of its first live kid so descents can step through the
+    /// forced choice on CPU without a GPU tier-2 expansion.
+    fn forced_only_live_kid(&self, n: u32) -> Option<usize> {
+        let nd = &self.nodes[n as usize];
+        if self.canon_at(nd) {
+            let mut live_idx = None;
+            for (idx, k) in nd.kids.iter().enumerate() {
+                if !k.dead {
+                    if live_idx.is_some() {
+                        return None;
+                    }
+                    live_idx = Some(idx);
+                }
+            }
+            return live_idx;
+        }
+        let mut first_live = None;
+        let mut live_vars: KMask = 0;
+        let mut prev_var = u8::MAX;
+        let mut var_live = 0u32;
+        for (idx, k) in nd.kids.iter().enumerate() {
+            if k.dead {
+                continue;
+            }
+            if first_live.is_none() {
+                first_live = Some(idx);
+            }
+            live_vars |= kbit(k.var);
+            if k.var == prev_var {
+                var_live += 1;
+                if var_live >= 2 {
+                    return None;
+                }
+            } else {
+                prev_var = k.var;
+                var_live = 1;
+            }
+        }
+        if live_vars != nd.kvars {
+            return None;
+        }
+        first_live
+    }
+
     /// Whether prepared node `n` has at least one non-forced decision (`>= 2` alive kids
     /// for some variable, or `>= 2` alive kids total under `canon_spawns`).
     pub fn has_non_forced_var(&self, n: u32) -> bool {
@@ -13406,25 +13720,62 @@ impl Lattice {
         } else {
             0.0
         };
-        let mut best = None;
-        let mut best_u = f64::NEG_INFINITY;
+        let mut best_nf = None;
+        let mut best_nf_u = f64::NEG_INFINITY;
+        let mut best_forced = None;
+        let mut best_forced_u = f64::NEG_INFINITY;
+        let hi = node.kids.len();
         if eta == 0.0 {
-            for (k, kid) in node.kids.iter().enumerate() {
-                if kid.dead {
-                    continue;
+            let mut i = 0usize;
+            while i < hi {
+                let var = node.kids[i].var;
+                let j = if joint {
+                    hi
+                } else {
+                    i + node.kids[i..hi]
+                        .iter()
+                        .take_while(|k| k.var == var)
+                        .count()
+                };
+                let mut live_count = 0usize;
+                let mut first_live = 0usize;
+                for idx in i..j {
+                    if !node.kids[idx].dead {
+                        if live_count == 0 {
+                            first_live = idx;
+                        }
+                        live_count += 1;
+                    }
                 }
-                let (kn, kw) = kid_stats[k];
-                let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
-                let u = q + f64::from(c_puct) * f64::from(kid.logp).exp() * sq / (1.0 + kn);
-                if u > best_u {
-                    best_u = u;
-                    best = Some(k);
+                if live_count >= 2 {
+                    for idx in i..j {
+                        let kid = &node.kids[idx];
+                        if kid.dead {
+                            continue;
+                        }
+                        let (kn, kw) = kid_stats[idx];
+                        let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
+                        let u = q + f64::from(c_puct) * f64::from(kid.logp).exp() * sq / (1.0 + kn);
+                        if u > best_nf_u {
+                            best_nf_u = u;
+                            best_nf = Some(idx);
+                        }
+                    }
+                } else if live_count == 1 && best_nf.is_none() {
+                    let kid = &node.kids[first_live];
+                    let (kn, kw) = kid_stats[first_live];
+                    let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
+                    let u = q + f64::from(c_puct) * f64::from(kid.logp).exp() * sq / (1.0 + kn);
+                    if u > best_forced_u {
+                        best_forced_u = u;
+                        best_forced = Some(first_live);
+                    }
                 }
+                i = j;
             }
-            return best;
+            return best_nf.or(best_forced);
         }
         let one_minus_eta = 1.0 - eta;
-        let hi = node.kids.len();
         let mut i = 0usize;
         while i < hi {
             let var = node.kids[i].var;
@@ -13437,14 +13788,19 @@ impl Lattice {
                     .count()
             };
             let mut live_count = 0usize;
+            let mut first_live = 0usize;
             let mut m = f64::NEG_INFINITY;
-            for kid in &node.kids[i..j] {
+            for idx in i..j {
+                let kid = &node.kids[idx];
                 if !kid.dead {
+                    if live_count == 0 {
+                        first_live = idx;
+                    }
                     live_count += 1;
                     m = m.max(f64::from(kid.logp));
                 }
             }
-            if live_count > 0 {
+            if live_count >= 2 {
                 let mut z = 0.0f64;
                 for kid in &node.kids[i..j] {
                     if !kid.dead {
@@ -13463,15 +13819,24 @@ impl Lattice {
                     let p_norm = (f64::from(kid.logp) - m).exp() * inv_z;
                     let prior = one_minus_eta * p_norm + unif;
                     let u = q + f64::from(c_puct) * prior * sq / (1.0 + kn);
-                    if u > best_u {
-                        best_u = u;
-                        best = Some(idx);
+                    if u > best_nf_u {
+                        best_nf_u = u;
+                        best_nf = Some(idx);
                     }
+                }
+            } else if live_count == 1 && best_nf.is_none() {
+                let kid = &node.kids[first_live];
+                let (kn, kw) = kid_stats[first_live];
+                let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
+                let u = q + f64::from(c_puct) * sq / (1.0 + kn);
+                if u > best_forced_u {
+                    best_forced_u = u;
+                    best_forced = Some(first_live);
                 }
             }
             i = j;
         }
-        best
+        best_nf.or(best_forced)
     }
 
     fn advance_fresh_with(
@@ -13543,7 +13908,17 @@ impl Lattice {
                     if node.busy {
                         return Ok(Need::Wait);
                     }
-                    if (node.prepared || self.prepare(n)?) && self.prune_dead_kids(n)? {
+                    if (node.prepared || self.prepare(n)?)
+                        && self.prune_dead_kids(n)?
+                        && !self.has_dead_var(n)
+                    {
+                        if let Some(k) = self.forced_only_live_kid(n) {
+                            self.nodes[n as usize].kids[k].logp = 0.0;
+                            let c = self.child(n, k)?;
+                            cur.push_step(n, k as u16, 0.0);
+                            cur.at = c;
+                            continue;
+                        }
                         self.ensure_state(n);
                         self.nodes[n as usize].busy = true;
                         return Ok(Need::Expand(n));
@@ -13745,6 +14120,7 @@ impl Lattice {
                 continue;
             }
             // Every descent from this node is in: record it.
+            self.ensure_state(at);
             let nd = &self.nodes[at as usize];
             let live: Vec<usize> = (0..nd.kids.len())
                 .filter(|&k| !nd.kids[k].dead && w.sd_best[k].is_finite())
@@ -16501,7 +16877,8 @@ impl Lattice {
             // A descent ends at a complete turn, which takes exactly one
             // choice per variable, so each variable's kid visits sum to n2.
             let at = w.at;
-            let sinks: Vec<(Key, f32)> = std::mem::take(&mut w.ply_sinks)
+            self.ensure_state(at);
+            let sinks: Vec<(Key, f32)> = take(&mut w.ply_sinks)
                 .into_iter()
                 .map(|(s, v)| (self.nodes[s as usize].key, v))
                 .collect();
@@ -17255,7 +17632,7 @@ pub(crate) mod tests {
     use crate::game::{MinionsState, PHASE_ATTACK};
     use crate::selfplay::random_opening;
     use crate::steps::turn_actions;
-    use crate::steps::{exact_realize, Exact};
+    use crate::steps::{attack_part, exact_realize, Exact};
     use crate::tier1::{T1Params, Tier1};
     use crate::turn::offset_index;
     use crate::units::NUM_UNITS;
@@ -20653,8 +21030,8 @@ pub(crate) mod tests {
                         se,
                     )
                     .expect("O(1) fc_post apply on burst mutant");
-                    let mref = attack_part_fast(&l.start.base.state, &mspec)
-                        .expect("attack_part_fast on burst mutant");
+                    let mref = attack_part(&l.start.base.state, &mspec)
+                        .expect("attack_part on burst mutant");
                     assert_eq!(
                         mfast, mref,
                         "bit-exact parity mismatch on burst mutant game {g}"
@@ -20985,6 +21362,7 @@ pub(crate) mod tests {
             let giveups0 = FOLLOW_GIVEUP.load(Relaxed);
             // Drive follow mode directly from `spawns_node` repeatedly (taking every sink found).
             let mut taken_here = 0usize;
+            let mut exhausted_here = false;
             while l.nodes[spawns_node as usize].kind == Kind::Inner && taken_here < 64 {
                 let mut fcur = Cursor::at(spawns_node, 0.0);
                 fcur.follow = true;
@@ -21019,6 +21397,14 @@ pub(crate) mod tests {
                             );
                             let _ = l.take(sink).unwrap();
                             taken_here += 1;
+                            if l.nodes[spawns_node as usize].kind == Kind::Dead {
+                                assert_eq!(
+                                    FOLLOW_GIVEUP.load(Relaxed),
+                                    giveups0,
+                                    "Stage::Spawns take cascade must exhaust node without give-up"
+                                );
+                                exhausted_here = true;
+                            }
                             break;
                         }
                         Need::Dead => {
@@ -21028,12 +21414,15 @@ pub(crate) mod tests {
                                 "Stage::Spawns follow must kill exhausted node without give-up"
                             );
                             assert_eq!(l.nodes[spawns_node as usize].kind, Kind::Dead);
-                            tested_exhausted += 1;
+                            exhausted_here = true;
                             break;
                         }
                         Need::Wait | Need::Prepare(_) | Need::Child(_, _) => unreachable!(),
                     }
                 }
+            }
+            if exhausted_here {
+                tested_exhausted += 1;
             }
             if taken_here > 0 {
                 tested_one_left += 1;
@@ -21660,31 +22049,50 @@ pub(crate) mod tests {
                 }
                 let pk = node.key;
                 let canon_here = lat.canon_at(node);
-                // Naive O(kids * atoms) reference.
+                // Naive O(kids * atoms) reference (preferring non-forced vars with >= 2 live kids).
                 let ref_tot = atoms.iter().filter(|a| a.0.includes(&pk)).count() as f64;
                 let ref_sq = ref_tot.max(1.0).sqrt();
-                let mut ref_best = None;
-                let mut ref_best_u = f64::NEG_INFINITY;
-                for (k, kid) in node.kids.iter().enumerate() {
-                    if kid.dead {
-                        continue;
-                    }
-                    let kk = if canon_here {
-                        canon_kid_key(pk, &node.kids[..], kid)
+                let mut ref_best_nf = None;
+                let mut ref_best_nf_u = f64::NEG_INFINITY;
+                let mut ref_best_forced = None;
+                let mut ref_best_forced_u = f64::NEG_INFINITY;
+                let mut i = 0usize;
+                while i < node.kids.len() {
+                    let var = node.kids[i].var;
+                    let j = if canon_here {
+                        node.kids.len()
                     } else {
-                        pk.with(kid.var as usize, kid.choice)
+                        i + node.kids[i..].iter().take_while(|k| k.var == var).count()
                     };
-                    let (kn, kw) = atoms
-                        .iter()
-                        .filter(|a| a.0.includes(&kk))
-                        .fold((0.0f64, 0.0f64), |s, a| (s.0 + 1.0, s.1 + f64::from(a.1)));
-                    let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
-                    let u = q + 1.5 * f64::from(kid.logp).exp() * ref_sq / (1.0 + kn);
-                    if u > ref_best_u {
-                        ref_best_u = u;
-                        ref_best = Some(k);
+                    let live_cnt = node.kids[i..j].iter().filter(|k| !k.dead).count();
+                    for (k, kid) in node.kids[i..j].iter().enumerate().map(|(o, kid)| (i + o, kid)) {
+                        if kid.dead {
+                            continue;
+                        }
+                        let kk = if canon_here {
+                            canon_kid_key(pk, &node.kids[..], kid)
+                        } else {
+                            pk.with(kid.var as usize, kid.choice)
+                        };
+                        let (kn, kw) = atoms
+                            .iter()
+                            .filter(|a| a.0.includes(&kk))
+                            .fold((0.0f64, 0.0f64), |s, a| (s.0 + 1.0, s.1 + f64::from(a.1)));
+                        let q = if kn > 0.0 { kw / kn } else { f64::from(kid.v) };
+                        let u = q + 1.5 * f64::from(kid.logp).exp() * ref_sq / (1.0 + kn);
+                        if live_cnt >= 2 {
+                            if u > ref_best_nf_u {
+                                ref_best_nf_u = u;
+                                ref_best_nf = Some(k);
+                            }
+                        } else if u > ref_best_forced_u {
+                            ref_best_forced_u = u;
+                            ref_best_forced = Some(k);
+                        }
                     }
+                    i = j;
                 }
+                let ref_best = ref_best_nf.or(ref_best_forced);
                 // Run `advance_fresh` starting from `p` (one step pushes `(p, k)` onto `cur.path`).
                 let mut curs = vec![Cursor::at(p, 0.0)];
                 let _ = lat.advance_fresh(&mut curs, 0, &done, None, 1.5).unwrap();
@@ -24184,9 +24592,9 @@ mod stall_fix_tests {
         let st = StepState::begin(&pos, 19);
         let mut l = Lattice::new(st).unwrap();
         l.take_mode = true;
-        // Expand root so advance enters Kind::Inner follow branch immediately.
-        let mut init = Cursor::at(0, 0.0);
-        if let Need::Expand(0) = l.advance(&mut init, 1.5).unwrap() {
+        // Expand root explicitly so advance enters Kind::Inner follow branch immediately
+        // even when Turn 0's Fates root is all-forced (auto-stepped by `advance()`).
+        if let Some(Need::Expand(0)) = l.ensure_expanded(0).unwrap() {
             let (slots, node) = l.request(0);
             let req = ExpandReq {
                 root: &l.start,
@@ -24197,7 +24605,6 @@ mod stall_fix_tests {
             let out = HashLatticeEval.expand(&[req]).unwrap().pop().unwrap();
             l.feed_expand(0, &out);
         }
-        l.abandon(&mut init);
 
         // 1) Hitting FOLLOW_TAKEN_MAX (`fev[7] >= 32`) gives up immediately.
         let mut cur_taken = Cursor::at(0, 0.0);
@@ -24441,30 +24848,41 @@ mod stall_fix_tests {
         l.incremental = true;
         l.take_mode = true;
 
-        // Expand root so it has live kids with concrete witnesses.
+        // Expand the first non-forced node (skipping any all-forced Fates prefix on board10)
+        // so it has live kids with concrete witnesses.
         let mut cur = Cursor::at(0, 0.0);
-        if let Need::Expand(0) = l.advance(&mut cur, 1.5).unwrap() {
-            let (slots, node) = l.request(0);
-            let req = ExpandReq {
-                root: &l.start,
-                node,
-                slots: &slots,
-                trunk: l.trunk.clone(),
-            };
-            let out = HashLatticeEval.expand(&[req]).unwrap().pop().unwrap();
-            l.feed_expand(0, &out);
-        }
+        let root_n = match l.advance(&mut cur, 1.5).unwrap() {
+            Need::Expand(en) => {
+                let (slots, node) = l.request(en);
+                let req = ExpandReq {
+                    root: &l.start,
+                    node,
+                    slots: &slots,
+                    trunk: l.trunk.clone(),
+                };
+                let out = HashLatticeEval.expand(&[req]).unwrap().pop().unwrap();
+                l.feed_expand(en, &out);
+                en
+            }
+            _ => panic!("expected first non-forced Need::Expand"),
+        };
         l.abandon(&mut cur);
 
         // Tier 0: own concrete witness agrees with a live kid -> 0 fallback calls.
-        let k0 = l.follow_kid(0, 1.5).unwrap().expect("Tier 0 must pick a live kid");
+        let k0 = l
+            .follow_kid(root_n, 1.5)
+            .unwrap()
+            .expect("Tier 0 must pick a live kid");
         assert_eq!(l.stats.sat_calls, 0, "Tier 0 must use 0 fallback solver calls");
 
         // Kill the Tier-0 agreeing kid so Tier 0 misses: Tier 1 must pick another live kid
         // carrying a concrete witness with 0 fallback solver calls!
         let mut dead_stack = Vec::new();
-        l.drop_kid(0, k0, &mut dead_stack);
-        let k1 = l.follow_kid(0, 1.5).unwrap().expect("Tier 1 must pick another live kid");
+        l.drop_kid(root_n, k0, &mut dead_stack);
+        let k1 = l
+            .follow_kid(root_n, 1.5)
+            .unwrap()
+            .expect("Tier 1 must pick another live kid");
         assert_ne!(k1, k0);
         assert_eq!(
             l.stats.sat_calls, 0,
@@ -25549,19 +25967,24 @@ mod necro_variant_tests {
 
 #[cfg(test)]
 mod opt4_cpu_lattice_tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use half::f16;
     use rand::rngs::SmallRng;
     use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
 
     use super::tests::HashLatticeEval;
     use super::{
-        build_rooted_todo, parse_sink_trunks, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need,
-        Rooted, RootedParams, SinkTrunks, Stats, Trunk, ValueOut, MAX_VARS, SLOT,
+        build_rooted_todo, non_forced_kid_count, parse_sink_trunks, Cursor, ExpandOut, ExpandReq,
+        Kind, Lattice, LatticeEval, Need, Rooted, RootedParams, SinkTrunks, Stats, Trunk, ValueOut,
+        MAX_VARS, SLOT,
     };
-    use crate::game::{encode_cell, Minions, MinionsState};
-    use crate::map::idx;
+    use crate::bitboard::{cells, FULL};
+    use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
+    use crate::map::{dist, idx, NUM_CELLS};
+    use crate::selfplay::random_opening;
     use crate::steps::{Stage, StepState};
     use crate::turn::{TurnSpec, TARGET_KILL};
     use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
@@ -26015,5 +26438,567 @@ mod opt4_cpu_lattice_tests {
                 "mode={mode:?} is_root={is_root:?} trunk caching mismatch"
             );
         }
+    }
+
+    #[test]
+    fn forced_var_cpu_step_compact_slots_and_puct_skip() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0xF0C5_ED01);
+
+        // 1. Compact `push_request_slots` + `feed_expand` bit-exact parity on mixed forced/non-forced nodes.
+        let mut checked_compact = 0usize;
+        let mut checked_puct_skip = false;
+        let mut checked_all_forced_cpu = false;
+        let mut checked_rooted_invariants = false;
+        for g in 0..24u64 {
+            let mut board = if g == 0 {
+                rich_fates_state()
+            } else {
+                random_opening(16, 1.0884, &mut rng).0
+            };
+            if g == 1 {
+                board = board.with_points_to_win(2);
+                board.scores = [1, 0];
+            }
+            let st = StepState::begin(&board, 700 + g);
+            let Ok(mut l_scan) = Lattice::new(st.clone()) else {
+                continue;
+            };
+            if l_scan.terminal.is_some() {
+                continue;
+            }
+            let mut cur = Cursor::at(0, 0.0);
+            cur.follow = true;
+            let (sink, _, _) = l_scan.descend(&HashLatticeEval, cur, 1.5).unwrap();
+            let path = l_scan.path_to(sink, &mut rng).unwrap();
+
+            for &n in &path {
+                let nd = &l_scan.nodes[n as usize];
+                if nd.kind != Kind::Inner || !nd.prepared {
+                    continue;
+                }
+                let total_kids = nd.kids.len();
+                let nf_kids = non_forced_kid_count(&nd.kids);
+                if nf_kids > 0 && nf_kids < total_kids && checked_compact < 6 {
+                    // Build two identical lattices reaching `nd.key`: one fed compactly from
+                    // `push_request_slots`, one fed with full-length `ExpandOut` where forced
+                    // 1-choice vars carry `v = own_value` and arbitrary finite logit.
+                    for use_me in [false, true] {
+                        for vp_tau in [0.0f32, 0.25f32] {
+                            let mut la = Lattice::new(st.clone()).unwrap();
+                            let mut lb = Lattice::new(st.clone()).unwrap();
+                            la.use_match_equity = use_me;
+                            lb.use_match_equity = use_me;
+                            la.value_prior_tau = vp_tau;
+                            lb.value_prior_tau = vp_tau;
+                            let Some(na) = la.reach(nd.key).unwrap() else {
+                                continue;
+                            };
+                            let nb = lb.reach(nd.key).unwrap().unwrap();
+                            assert!(la.prepare(na).unwrap());
+                            assert!(lb.prepare(nb).unwrap());
+                            let mut slots = Vec::new();
+                            let rng_s = la.push_request_slots(na, &mut slots);
+                            assert_eq!(rng_s.len(), nf_kids);
+                            assert!(rng_s.len() < total_kids);
+                            let (req_slots, _) = la.request(na);
+                            assert_eq!(&slots[rng_s.clone()], &req_slots[..]);
+
+                            let own_val = 0.63f32;
+                            let compact_logits: Vec<f32> = (0..nf_kids)
+                                .map(|i| -1.2 + 0.37 * (i as f32))
+                                .collect();
+                            let compact_values: Vec<f32> = (0..nf_kids)
+                                .map(|i| 0.25 + 0.03 * ((i % 15) as f32))
+                                .collect();
+                            let mut full_logits = Vec::with_capacity(total_kids);
+                            let mut full_values = Vec::with_capacity(total_kids);
+                            let mut ci = 0usize;
+                            let mut i = 0usize;
+                            let kids_b = &lb.nodes[nb as usize].kids[..];
+                            while i < kids_b.len() {
+                                let var = kids_b[i].var;
+                                let j = i + kids_b[i..]
+                                    .iter()
+                                    .take_while(|k| k.var == var)
+                                    .count();
+                                if j - i == 1 {
+                                    // Arbitrary finite logit must normalize to exact logp == 0.0.
+                                    full_logits.push(4.25);
+                                    full_values.push(own_val);
+                                } else {
+                                    for _ in i..j {
+                                        full_logits.push(compact_logits[ci]);
+                                        full_values.push(compact_values[ci]);
+                                        ci += 1;
+                                    }
+                                }
+                                i = j;
+                            }
+                            assert_eq!(ci, nf_kids);
+
+                            la.feed_expand(
+                                na,
+                                &ExpandOut {
+                                    logits: compact_logits,
+                                    values: compact_values,
+                                    value: own_val,
+                                    energy: 0.4,
+                                    trunk: None,
+                                },
+                            );
+                            lb.feed_expand(
+                                nb,
+                                &ExpandOut {
+                                    logits: full_logits,
+                                    values: full_values,
+                                    value: own_val,
+                                    energy: 0.4,
+                                    trunk: None,
+                                },
+                            );
+                            let nda = &la.nodes[na as usize];
+                            let ndb = &lb.nodes[nb as usize];
+                            assert_eq!(nda.kid_n, ndb.kid_n);
+                            assert_eq!(nda.kid_w.to_bits(), ndb.kid_w.to_bits());
+                            assert_eq!(nda.own_v.to_bits(), ndb.own_v.to_bits());
+                            for (ka, kb) in nda.kids.iter().zip(ndb.kids.iter()) {
+                                assert_eq!(ka.logp.to_bits(), kb.logp.to_bits());
+                                assert_eq!(ka.v.to_bits(), kb.v.to_bits());
+                            }
+                        }
+                    }
+                    checked_compact += 1;
+
+                    // 2. Verify PUCT skips 1-choice forced vars while any >=2-choice var is alive,
+                    //    and falls back cleanly when only 1-choice vars remain.
+                    if !checked_puct_skip {
+                        let mut lp = Lattice::new(st.clone()).unwrap();
+                        let np = lp.reach(nd.key).unwrap().unwrap();
+                        assert!(lp.prepare(np).unwrap());
+                        let nk = lp.nodes[np as usize].kids.len();
+                        let mut logits = vec![0.0f32; nk];
+                        let mut values = vec![0.20f32; nk];
+                        let mut forced_vars = HashSet::new();
+                        let mut nf_indices = Vec::new();
+                        let mut i = 0usize;
+                        while i < nk {
+                            let var = lp.nodes[np as usize].kids[i].var;
+                            let j = i + lp.nodes[np as usize].kids[i..]
+                                .iter()
+                                .take_while(|k| k.var == var)
+                                .count();
+                            if j - i == 1 {
+                                forced_vars.insert(var);
+                                // Give forced kid extreme value (0.99) + prior 1.0 to verify it is still skipped.
+                                values[i] = 0.99;
+                            } else {
+                                for idx in i..j {
+                                    logits[idx] = -0.1 * ((idx - i) as f32);
+                                    nf_indices.push(idx);
+                                }
+                            }
+                            i = j;
+                        }
+                        lp.feed_expand(
+                            np,
+                            &ExpandOut {
+                                logits,
+                                values,
+                                value: 0.5,
+                                energy: 0.0,
+                                trunk: None,
+                            },
+                        );
+                        let ks = vec![(0.0f64, 0.0f64); nk];
+                        for pf in [0.0f32, 0.05f32] {
+                            lp.prior_floor = pf;
+                            for pt in [1.0f32, 1.25f32] {
+                                lp.puct_temp = pt;
+                                let pick = lp
+                                    .select_over_kids_range(
+                                        np,
+                                        &lp.nodes[np as usize],
+                                        &ks,
+                                        4.0,
+                                        16.0,
+                                        1.5,
+                                        None,
+                                    )
+                                    .expect("non-forced pick");
+                                assert!(
+                                    !forced_vars.contains(&lp.nodes[np as usize].kids[pick].var),
+                                    "PUCT must skip 1-choice forced var (pf={pf} pt={pt})"
+                                );
+                            }
+                            let fpick = lp
+                                .pick_fresh_kid(&lp.nodes[np as usize], &ks, 4.0, 1.5, false)
+                                .expect("fresh non-forced pick");
+                            assert!(
+                                !forced_vars.contains(&lp.nodes[np as usize].kids[fpick].var),
+                                "pick_fresh_kid must skip 1-choice forced var (pf={pf})"
+                            );
+                        }
+                        lp.prior_floor = 0.0;
+                        lp.puct_temp = 1.0;
+                        for vo in 1..=4u8 {
+                            lp.var_order = vo;
+                            let (lo, hi) = lp
+                                .pick_var_range(np, &lp.nodes[np as usize], 5.0)
+                                .expect("var_order range");
+                            assert!(
+                                hi - lo >= 2,
+                                "pick_var_range(vo={vo}) must pick a >=2-choice var when available"
+                            );
+                        }
+                        lp.var_order = 0;
+
+                        // Kill all but 1 live kid per non-forced var -> every live var now has live_count == 1.
+                        let mut seen_v = HashSet::new();
+                        for k in lp.nodes[np as usize].kids.iter_mut() {
+                            if !k.dead && !seen_v.insert(k.var) {
+                                k.dead = true;
+                            }
+                        }
+                        for pf in [0.0f32, 0.05f32] {
+                            lp.prior_floor = pf;
+                            for pt in [1.0f32, 1.25f32] {
+                                lp.puct_temp = pt;
+                                let pick = lp
+                                    .select_over_kids_range(
+                                        np,
+                                        &lp.nodes[np as usize],
+                                        &ks,
+                                        4.0,
+                                        16.0,
+                                        1.5,
+                                        None,
+                                    )
+                                    .expect("fallback must pick live forced kid");
+                                assert!(!lp.nodes[np as usize].kids[pick].dead);
+                            }
+                            let fpick = lp
+                                .pick_fresh_kid(&lp.nodes[np as usize], &ks, 4.0, 1.5, false)
+                                .expect("fresh fallback must pick live forced kid");
+                            assert!(!lp.nodes[np as usize].kids[fpick].dead);
+                        }
+                        checked_puct_skip = true;
+                    }
+
+                    // 3. Verify MLA2 / T2Record and `--rooted-skip-forced` invariants + zero GPU expands on all-forced descendants.
+                    if !checked_rooted_invariants && total_kids <= 24 {
+                        for skip_forced in [false, true] {
+                            let mut lr = Lattice::new(st.clone()).unwrap();
+                            let ar = lr.reach(nd.key).unwrap().unwrap();
+                            let rp = RootedParams {
+                                n: 0,
+                                min_per_kid: 2,
+                                skip_forced,
+                                inflight: 2,
+                                ..RootedParams::default()
+                            };
+                            let mut r = Rooted::new(ar);
+                            let mut needs = Vec::new();
+                            loop {
+                                needs.clear();
+                                if lr.advance_rooted(&mut r, &rp, &mut needs).unwrap() {
+                                    break;
+                                }
+                                for need in &needs {
+                                    match *need {
+                                        Need::Expand(en) => {
+                                            assert!(
+                                                lr.forced_only_live_kid(en).is_none(),
+                                                "all-forced node {en} must NEVER request Need::Expand"
+                                            );
+                                            let (sl, node_st) = lr.request(en);
+                                            let req = ExpandReq {
+                                                root: &lr.start,
+                                                node: node_st,
+                                                slots: &sl,
+                                                trunk: lr.trunk.clone(),
+                                            };
+                                            let out = HashLatticeEval.expand(&[req]).unwrap();
+                                            lr.feed_expand(en, &out[0]);
+                                        }
+                                        Need::Value(vn) => {
+                                            let (_, vals) = HashLatticeEval
+                                                .both(&[], &[lr.nodes[vn as usize].state()])
+                                                .unwrap();
+                                            lr.feed_value(vn, &vals[0]);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            let rec = r.record.expect("rooted T2Record must be emitted");
+                            assert_eq!(
+                                rec.kids.len(),
+                                total_kids,
+                                "T2Record must still include all forced + non-forced live kids (skip_forced={skip_forced})"
+                            );
+                            let n_sinks = r.sinks.len() as f32;
+                            for &(cell, choice, wt, _v, cnt) in &rec.kids {
+                                if nd
+                                    .kids
+                                    .iter()
+                                    .filter(|k| k.cell == cell)
+                                    .count()
+                                    == 1
+                                {
+                                    assert_eq!(cnt, n_sinks, "forced kid ({cell},{choice}) must appear in every sink");
+                                    assert!((wt - 1.0).abs() < 1e-5, "forced kid weight must be 1.0");
+                                }
+                            }
+                        }
+                        checked_rooted_invariants = true;
+                    }
+                }
+
+                // 4. All-forced node CPU auto-stepping in `advance` and `advance_fresh` (0 GPU expands).
+                if nf_kids == 0 && total_kids > 0 && !checked_all_forced_cpu {
+                    let mut lf = Lattice::new(st.clone()).unwrap();
+                    if let Some(af) = lf.reach(nd.key).unwrap() {
+                        let mut c = Cursor::at(af, 0.0);
+                        let need = lf.advance(&mut c, 1.5).unwrap();
+                        assert!(
+                            !matches!(need, Need::Expand(en) if en == af),
+                            "all-forced node must auto-step on CPU without Need::Expand"
+                        );
+                        assert!(
+                            !lf.nodes[af as usize].expanded,
+                            "all-forced node must stay unexpanded (no bogus own_v visit)"
+                        );
+                        assert_eq!(c.lp, 0.0, "forced CPU steps must keep exact logp == 0.0");
+                        assert!(!c.path.is_empty(), "cursor must advance past all-forced node");
+
+                        let mut lf2 = Lattice::new(st.clone()).unwrap();
+                        let af2 = lf2.reach(nd.key).unwrap().unwrap();
+                        let mut curs = vec![Cursor::at(af2, 0.0)];
+                        let fneed = lf2.advance_fresh(&mut curs, 0, &[], None, 1.5).unwrap();
+                        assert!(
+                            !matches!(fneed, Need::Expand(en) if en == af2),
+                            "advance_fresh must auto-step all-forced node on CPU"
+                        );
+                        assert!(!lf2.nodes[af2 as usize].expanded);
+                        assert_eq!(curs[0].lp, 0.0);
+                        checked_all_forced_cpu = true;
+                    }
+                }
+            }
+            if checked_compact >= 4
+                && checked_puct_skip
+                && checked_all_forced_cpu
+                && checked_rooted_invariants
+            {
+                break;
+            }
+        }
+        assert!(checked_compact >= 2, "must check compact slots parity on >=2 mixed nodes");
+        assert!(checked_puct_skip, "must check PUCT forced-var skipping");
+        assert!(checked_all_forced_cpu, "must check all-forced CPU auto-step");
+        assert!(checked_rooted_invariants, "must check rooted T2Record invariants");
+    }
+
+    #[test]
+    fn forced_chain_exhaustion_in_take_mode_is_linear_no_false_nogoods() {
+        // 1. Construct a position with `m >= 19` 1-choice forced enemies in `Stage::Fates`
+        //    and a tiny post-forced move space (`<= 4` legal turns, `spawn_locked = true`).
+        //    Without `live_vars == nd.kvars` + 0-live-kid-var cascade in `drop_kid`, exhausting
+        //    the post-forced subtree in `take_mode = true` would explore all `2^m` variable
+        //    subsets and crash with `bail!("lattice descent made no progress in 1e6 steps")`.
+        let mut s = MinionsState::default();
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = true;
+        s.money = [0, 0];
+        s.water = 0;
+        s.graveyards = 0;
+        let n0 = idx(0, 0);
+        let n1 = (NUM_CELLS - 1) as u8;
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut placed_enemies = 1usize;
+        for c in cells(FULL) {
+            if c == n0 || c == n1 || dist(n0, c) < 3 {
+                continue;
+            }
+            s.cells[c as usize] = encode_cell(1, Unit::SKELETON);
+            placed_enemies += 1;
+            if placed_enemies >= 20 {
+                break;
+            }
+        }
+        assert!(placed_enemies >= 19, "must place >= 19 unreachable enemies");
+
+        let st = StepState::begin(&s, 0xCA7B_0019);
+        let mut l = Lattice::new(st.clone()).unwrap();
+        l.take_mode = true;
+        l.quick = true;
+        l.quick_visited_plain = true;
+        l.incremental = true;
+
+        assert!(l.prepare(0).unwrap());
+        assert_eq!(l.nodes[0].stage, Stage::Fates);
+        let m = l.nodes[0].kvars.count_ones() as usize;
+        assert!(m >= 19, "expected >= 19 forced Fates vars, got {m}");
+        assert_eq!(
+            non_forced_kid_count(&l.nodes[0].kids),
+            0,
+            "all {m} Fates vars must be 1-choice forced"
+        );
+
+        let mut taken_sinks = Vec::new();
+        let mut exhausted = false;
+        let ng_after_prep = l.nogoods.len();
+        for _ in 0..32 {
+            let mut cur = Cursor::at(0, 0.0);
+            loop {
+                match l.advance(&mut cur, 1.5).unwrap() {
+                    Need::Expand(en) => {
+                        assert!(
+                            l.forced_only_live_kid(en).is_none(),
+                            "all-forced node {en} must never request Need::Expand"
+                        );
+                        let (slots, node) = l.request(en);
+                        let req = ExpandReq {
+                            root: &l.start,
+                            node,
+                            slots: &slots,
+                            trunk: l.trunk.clone(),
+                        };
+                        let out = HashLatticeEval.expand(&[req]).unwrap();
+                        l.feed_expand(en, &out[0]);
+                    }
+                    Need::Value(vn) => {
+                        let (_, vals) = HashLatticeEval
+                            .both(&[], &[l.nodes[vn as usize].state()])
+                            .unwrap();
+                        l.feed_value(vn, &vals[0]);
+                    }
+                    Need::Done { sink, .. } => {
+                        taken_sinks.push(sink);
+                        if l.take(sink).unwrap() {
+                            exhausted = true;
+                        }
+                        break;
+                    }
+                    Need::Dead => {
+                        exhausted = true;
+                        break;
+                    }
+                    Need::Wait | Need::Prepare(_) | Need::Child(_, _) => {
+                        panic!("unexpected async Need in single-cursor loop")
+                    }
+                }
+            }
+            if exhausted {
+                break;
+            }
+        }
+        assert!(exhausted, "tiny move space must exhaust cleanly");
+        let taken = taken_sinks.len();
+        assert!(taken >= 2 && taken <= 10, "expected 2..=10 legal turns, got {taken}");
+        assert_eq!(l.nodes[0].kind, Kind::Dead, "exhausted root must be Kind::Dead");
+        assert!(
+            l.nodes.len() < 500,
+            "forced chain exhaustion must be O(m), not O(2^m); created {} nodes for m={m}",
+            l.nodes.len()
+        );
+        assert_eq!(
+            l.nogoods.len(),
+            ng_after_prep,
+            "taking all legal turns under a forced chain must record 0 new nogoods"
+        );
+        for &sk in &taken_sinks {
+            let sk_key = l.nodes[sk as usize].key;
+            for &ng in &l.nogoods {
+                assert!(
+                    !sk_key.includes(&ng),
+                    "false nogood subsumes legal taken turn sink {sk}"
+                );
+            }
+        }
+
+        // 2. Direct `forced_only_live_kid` & `has_dead_var` guard: marking one forced var's sole
+        //    kid dead while other forced vars remain alive must return `None` / `has_dead_var == true`.
+        let mut l_guard = Lattice::new(st.clone()).unwrap();
+        assert!(l_guard.prepare(0).unwrap());
+        assert!(l_guard.forced_only_live_kid(0).is_some());
+        assert!(!l_guard.has_dead_var(0));
+        l_guard.nodes[0].kids[0].dead = true;
+        assert!(
+            l_guard.has_dead_var(0),
+            "0-live-kid variable must trigger has_dead_var"
+        );
+        assert!(
+            l_guard.forced_only_live_kid(0).is_none(),
+            "forced_only_live_kid must return None when any variable in kvars has 0 live kids"
+        );
+
+        // 3. Mixed taken + infeasible variable on an inner node `x != 0`:
+        //    when 1 choice is taken and the remaining choice(s) of that variable die with
+        //    `taking == false`, `kill_all` must mark `x` in `taken_nodes` and record 0 false nogoods.
+        let mut l_mix = Lattice::new(st).unwrap();
+        l_mix.take_mode = true;
+        let mut cur = Cursor::at(0, 0.0);
+        let moves_n = loop {
+            match l_mix.advance(&mut cur, 1.5).unwrap() {
+                Need::Expand(en) => {
+                    let (slots, node) = l_mix.request(en);
+                    let req = ExpandReq {
+                        root: &l_mix.start,
+                        node,
+                        slots: &slots,
+                        trunk: l_mix.trunk.clone(),
+                    };
+                    let out = HashLatticeEval.expand(&[req]).unwrap();
+                    l_mix.feed_expand(en, &out[0]);
+                    if en != 0 && l_mix.nodes[en as usize].stage == Stage::Moves {
+                        break en;
+                    }
+                }
+                Need::Value(vn) => {
+                    let (_, vals) = HashLatticeEval
+                        .both(&[], &[l_mix.nodes[vn as usize].state()])
+                        .unwrap();
+                    l_mix.feed_value(vn, &vals[0]);
+                }
+                _ => panic!("expected Stage::Moves node below forced Fates"),
+            }
+        };
+        l_mix.abandon(&mut cur);
+        let var0 = l_mix.nodes[moves_n as usize].kids[0].var;
+        let var0_kids: Vec<usize> = l_mix.nodes[moves_n as usize]
+            .kids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| (!k.dead && k.var == var0).then_some(i))
+            .collect();
+        assert!(var0_kids.len() >= 2, "Moves node must have >= 2 choices for var0");
+        // Take the legal sink through `var0_kids[0]`.
+        let c0 = l_mix.child(moves_n, var0_kids[0]).unwrap();
+        let (sink0, _, _) = l_mix.descend(&HashLatticeEval, Cursor::at(c0, 0.0), 1.5).unwrap();
+        assert!(!l_mix.take(sink0).unwrap());
+        assert!(l_mix.taken_any);
+        // Simulate all remaining choices of `var0` proving infeasible (`taking == false`).
+        for &ki in &var0_kids[1..] {
+            let ck = l_mix.child(moves_n, ki).unwrap();
+            if l_mix.nodes[ck as usize].kind != Kind::Dead {
+                l_mix.kill(ck).unwrap();
+            }
+        }
+        assert_eq!(l_mix.nodes[moves_n as usize].kind, Kind::Dead);
+        assert!(
+            l_mix.taken_nodes.contains(&moves_n),
+            "mixed taken+infeasible node must be recorded in taken_nodes"
+        );
+        let moves_key = l_mix.nodes[moves_n as usize].key;
+        assert!(
+            !l_mix.nogoods.contains(&moves_key),
+            "mixed taken+infeasible node must NOT record a false nogood"
+        );
     }
 }
