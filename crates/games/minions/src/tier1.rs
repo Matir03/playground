@@ -2480,6 +2480,11 @@ impl Tier1 {
                     nd.synth_necro_checked = false;
                     nd.synth_resign_checked = false;
                 }
+                if y == x {
+                    if let Some(l) = nd.lattice.as_mut() {
+                        l.set_root_lattice(true);
+                    }
+                }
                 nodes.push(nd);
             }
             for idx in 0..old_len {
@@ -7700,6 +7705,7 @@ impl Tier1 {
         set_t1_nnue_tl(self.params.t1_nnue);
         if self.nodes[0].lattice.is_none() {
             let mut l = Lattice::new(self.nodes[0].state.clone())?;
+            l.set_root_lattice(true);
             l.random_order = self.params.random_order;
             l.quick = self.params.quick;
             l.value_prior_tau = self.params.t2_value_prior_tau;
@@ -8351,7 +8357,9 @@ impl Tier1 {
             if nd.lattice.is_none() {
                 crate::lattice::T1_LATTICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut l = if t == 0 {
-                    Lattice::new(nd.state.clone())?
+                    let mut rl = Lattice::new(nd.state.clone())?;
+                    rl.set_root_lattice(true);
+                    rl
                 } else {
                     let mut il = Lattice::new_unpooled(nd.state.clone())?;
                     il.post_cache_cap = 128;

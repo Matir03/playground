@@ -10,6 +10,7 @@ mod soak;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::env::{self, var as env_var};
+use std::io::{stderr, stdout, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,6 +32,19 @@ use minions_engine::stepsp::{
 use minions_engine::tier1::T1Params;
 use minions_engine::units::{NecroSpec, NECRO_BASIC};
 use playground_model_client::RemoteModelClient;
+
+extern "C" {
+    fn _exit(code: i32) -> !;
+}
+
+/// Flush stdout/stderr and exit immediately without running TensorRT/CUDA
+/// destructors (which can hang or abort after all work is written).
+fn exit_now(code: i32) -> ! {
+    let _ = stdout().flush();
+    let _ = stderr().flush();
+    // SAFETY: plain process exit; no Rust teardown is needed after flushing streams.
+    unsafe { _exit(code) }
+}
 
 #[derive(Parser)]
 #[command(name = "minions-engine", version)]
@@ -2073,9 +2087,14 @@ struct LatticeGenArgs {
     rooted_min_spawns: u32,
     /// Stage-adaptive max total descents per rooted node (`0` = uncapped).
     #[arg(long, default_value_t = 0)]
+    rooted_cap_fates: u32,
+    #[arg(long, default_value_t = 0)]
     rooted_cap_moves: u32,
     #[arg(long, default_value_t = 0)]
     rooted_cap_spawns: u32,
+    /// Per-rooted-search lattice node ceiling (`0` = env/default `LATTICE_ROOTED_NODES_MAX`).
+    #[arg(long, default_value_t = 0)]
+    rooted_nodes_max: usize,
     /// Debias `Stage::Spawns` `skip` (`choice == 0`) max returns via matched-sample-size U-statistic (`RootedParams::spawn_debias`).
     #[arg(long)]
     rooted_spawn_debias: bool,
@@ -3489,6 +3508,9 @@ async fn main() -> anyhow::Result<()> {
                 }
                 eprintln!("{}", minions_engine::lattice_ort::runner_report(t.elapsed().as_secs_f64()));
             }
+            // All match output and game logs are written; bypass TensorRT/CUDA
+            // teardown hangs/aborts just like `LatticeGen`.
+            exit_now(0);
         }
         Cmd::StepsVsMcts { a, old, pairs, ep, seed, expansions, heads, sims, candidates, t_steps, resample_every, threads, equal_time, n1, lattice_inflight } => {
             let (a_eval, lattice) = lattice_play(&a, n1, lattice_inflight)?;
@@ -3559,7 +3581,7 @@ async fn main() -> anyhow::Result<()> {
             let LatticeGenArgs {
             out, onnx, ep, batcher, workers, games, n1, inflight, n2, c1, c2, pw_c, pw_alpha, backup_p, backup_p_deep, widen_option, widen_weight, frac_visits, frac_temp, mutant_p, mutant_fast, mutant_cap, mutant_guide_temp, var_priors_skip_inherit, mutant_p_deep, mutant_warmup, shrink_n0, shrink_kappa, shrink_n0_deep, shrink_est_min, pw_c_deep, pw_alpha_deep, retries,
             temp1, temp1_min_frac, phase5, explore, pcr_prob, pcr_n1, pcr_fast_value, decided_n1, decided_margin, decided_spread, decided_skip_rooted, turn_cap, points_to_win, mp_probs, decided_min_turn, decided_skip_quota, t1_early_n1, t1_early_turns, pick_lcb_c, pick_lcb_min_n, latgen_core_pool_burst, anchor, game_log, game_log_t2_every, from_start, random_handicap, handicap_std, handicap, ramp_secs, stepwise, step_search, step_n1, step_temp, step_dir_alpha, step_dir_frac, step_uniform_frac, dir1_alpha, dir1_frac, temp2, dir2_alpha, dir2_frac, from_end_mean, from_end_median, start_turn_mean, start_turn_max, open_turns_median, open_turns_spread, open_turns_zero_frac, turns_left_median, open_money_jitter, t1_final, drain_games, carryover, carryover_in, carryover_out, var_out, var_per_turn, var_early_mult, var_t1_prob, var_t1_temp, var_t2_temp, var_dir_alpha, var_dir_frac, var_no_chosen, random_start_parity, free_root_widen, early_widen_stop, deep_workers, deep_games, deep_n1, deep_backup_p, deep_t2_backfill, even_open_tau, even_open_tol, secs,
-            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, keep_tree_protect_top, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_moves, rooted_cap_spawns, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to, random_map_frac, water_frac, std_map_frac, arb_roster, roster_mix, necro_mix,
+            target_t2, target_t1, rooted_per_t1, seed, chunk_records, no_lazy_witness, lattice_ep, lattice_sessions, cuda_graph, t2_cache_mb, t1_min_visits, t2_backfill, harvest_min, harvest_turn_min, harvest_kids, harvest_prior, harvest_t2like, harvest_t2desc, harvest_exhausted, harvest_kid_turns, harvest_implicit, keep_tree, keep_tree_protect_top, harvest_t1, target_shrink, kid_floor, t1_turn_min, view_min_visits, t2_from_t1, distill_tau, distill_frac, sd_frac, sd_descents, sd_tau, rooted_frac, rooted_n, rooted_min, rooted_skip_forced, rooted_min_fates, rooted_min_moves, rooted_min_spawns, rooted_cap_fates, rooted_cap_moves, rooted_cap_spawns, rooted_nodes_max, rooted_spawn_debias, rooted_tau, rooted_mean_too, rooted_energy_temp, rooted_secs, rooted_tasks, rooted_keep, rank_visits, rank_orders, rank_lcb_c, kth_cdf, kth_own, rooted_inflight, rooted_budget, walk_accumulated, sink_values, walk_inflight, walk_marginal, walk_cq, lview, energy_min_visits, teacher_view, energy_prior, energy_temp, value_prior_tau, t2_value_prior_tau, t2_puct_temp, t2_puct_cool, t2_prior_floor, t2_var_order, combat_split, t2_r_synergy, t2_exp_credit, ply_dedup, kill_reuse_dead, t2_spawn_buy_eval, t2_keep_taken_returns, canon_spawns, pri_denom_cap, quick, quick_stages, quick_visited_plain, t2_inhibit, t2_take, reuse_p, reuse_level, core_thompson, ts_a, ts_b, fmut_followup, core_pool, core_pool_c, core_pool_burst, core_pool_ew, core_pool_ew_rel, core_pool_revisit_cap, core_pool_max_park, core_pool_burst_min_revisits, core_pool_burst_screen, core_pool_deep_min, core_pool_burst_cap, core_bandit, core_c, core_pdc, energy_1n, energy_1n_core, energy_1n_core_strict, sib_reprice, sib_reprice_scale, sib_reprice_nu, sib_reprice_mode, sib_reprice_core_min, sib_reprice_min_evidence, sib_reprice_beta, sib_reprice_interior, sib_reprice_mut, sib_escape_k, sib_escape_min, sib_escape_const, pipeline, openings, open_workers, pool, refill_to, random_map_frac, water_frac, std_map_frac, arb_roster, roster_mix, necro_mix,
             } = *lg;
             minions_engine::steps::LAZY_WITNESS.store(!no_lazy_witness, std::sync::atomic::Ordering::Relaxed);
             if cuda_graph {
@@ -3759,8 +3781,10 @@ async fn main() -> anyhow::Result<()> {
                     min_fates: rooted_min_fates,
                     min_moves: rooted_min_moves,
                     min_spawns: rooted_min_spawns,
+                    cap_fates: rooted_cap_fates,
                     cap_moves: rooted_cap_moves,
                     cap_spawns: rooted_cap_spawns,
+                    nodes_max: rooted_nodes_max,
                     spawn_debias: rooted_spawn_debias,
                     cap_rotate: explore.rooted_cap_rotate,
                     ..RootedParams::default()
@@ -3795,16 +3819,7 @@ async fn main() -> anyhow::Result<()> {
             // complete generation), and the cycle takes a non-zero status
             // for a failed generation and regenerates it: leave without
             // running destructors.
-            {
-                use std::io::Write;
-                let _ = std::io::stdout().flush();
-                let _ = std::io::stderr().flush();
-                extern "C" {
-                    fn _exit(code: i32) -> !;
-                }
-                // SAFETY: plain process exit; no Rust state is needed after.
-                unsafe { _exit(0) }
-            }
+            exit_now(0);
         }
         Cmd::VarPool {
             inputs,
@@ -4947,5 +4962,40 @@ mod tests {
         assert!(eval_necros.is_none());
         assert_eq!(necro_p0.as_deref(), Some("deadly"));
         assert_eq!(necro_p1.as_deref(), Some("zombie"));
+    }
+
+    #[test]
+    fn rooted_cap_fates_and_nodes_max_cli_flags() {
+        let cli_def = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/o",
+            "--onnx",
+            "/tmp/m",
+        ]);
+        let Cmd::LatticeGen(lg_def) = cli_def.cmd else {
+            panic!("expected LatticeGen");
+        };
+        assert_eq!(lg_def.rooted_cap_fates, 0);
+        assert_eq!(lg_def.rooted_nodes_max, 0);
+
+        let cli_set = parse_cli(&[
+            "minions-engine",
+            "lattice-gen",
+            "--out",
+            "/tmp/o",
+            "--onnx",
+            "/tmp/m",
+            "--rooted-cap-fates",
+            "384",
+            "--rooted-nodes-max",
+            "10240",
+        ]);
+        let Cmd::LatticeGen(lg_set) = cli_set.cmd else {
+            panic!("expected LatticeGen");
+        };
+        assert_eq!(lg_set.rooted_cap_fates, 384);
+        assert_eq!(lg_set.rooted_nodes_max, 10240);
     }
 }

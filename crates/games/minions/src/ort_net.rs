@@ -519,9 +519,24 @@ pub(crate) fn build_trt_profile(
     build_trt_profile_graph(path, fp16, cache_dir, min, opt, max, false)
 }
 
+/// Optional TensorRT build overrides passed from `lattice_ort.rs`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TrtBuildOpts<'a> {
+    /// Optional arch-keyed subdirectory appended under `trt_timing_cache/`
+    /// (e.g. `arbf48_s22_k67_d15`) so timing caches stay compact per arch.
+    pub(crate) timing_subdir: Option<&'a str>,
+    /// Explicit timing-cache directory override (used by parallel cold builds
+    /// to give each builder thread a race-free private copy).
+    pub(crate) timing_dir_override: Option<&'a Path>,
+    /// Optional TensorRT builder workspace cap in bytes (e.g. 256 MiB when
+    /// running parallel cold engine builds).
+    pub(crate) max_workspace_bytes: Option<usize>,
+}
+
 /// [`build_trt_profile`] with optional Q/DQ INT8 enabled (`int8 = true` sets
 /// `trt_int8_enable=1` without a calibration table so ORT compiles Q/DQ ONNX
 /// directly to INT8 TensorRT engines).
+#[allow(dead_code)]
 pub(crate) fn build_trt_profile_int8(
     path: &Path,
     fp16: bool,
@@ -531,7 +546,33 @@ pub(crate) fn build_trt_profile_int8(
     opt: &str,
     max: &str,
 ) -> AnyResult<Session> {
-    build_trt_profile_stream_with_int8(path, fp16, int8, cache_dir, min, opt, max, false, None)
+    build_trt_profile_int8_with_opts(
+        path,
+        fp16,
+        int8,
+        cache_dir,
+        min,
+        opt,
+        max,
+        TrtBuildOpts::default(),
+    )
+}
+
+/// [`build_trt_profile_int8`] with explicit [`TrtBuildOpts`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_trt_profile_int8_with_opts(
+    path: &Path,
+    fp16: bool,
+    int8: bool,
+    cache_dir: &str,
+    min: &str,
+    opt: &str,
+    max: &str,
+    opts: TrtBuildOpts<'_>,
+) -> AnyResult<Session> {
+    build_trt_profile_stream_with_opts(
+        path, fp16, int8, cache_dir, min, opt, max, false, None, opts,
+    )
 }
 
 /// `build_trt_profile` with TensorRT's CUDA-graph capture on or off. With it
@@ -576,12 +617,55 @@ fn trt_timing_cache_dir_with_env(model_path: &Path, env_val: Option<&str>) -> Op
     model_dir.parent().map(|p| p.join("trt_timing_cache"))
 }
 
-fn apply_trt_timing_cache(trt: TensorRT, model_path: &Path) -> TensorRT {
-    let env_val = env::var("LATTICE_TRT_TIMING_CACHE").ok();
-    let Some(timing_dir) = trt_timing_cache_dir_with_env(model_path, env_val.as_deref()) else {
+fn trt_timing_cache_dir_for_arch_with_env(
+    model_path: &Path,
+    env_val: Option<&str>,
+    arch_sig: Option<&str>,
+) -> Option<PathBuf> {
+    let base = trt_timing_cache_dir_with_env(model_path, env_val)?;
+    match arch_sig.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sig) => Some(base.join(sig)),
+        None => Some(base),
+    }
+}
+
+/// Resolve the shared TensorRT timing-cache directory, optionally scoped to an
+/// architecture signature subdirectory `trt_timing_cache/<arch_sig>/`.
+pub(crate) fn trt_timing_cache_dir_for_arch(
+    model_path: &Path,
+    arch_sig: Option<&str>,
+) -> Option<PathBuf> {
+    let env_val = env_var("LATTICE_TRT_TIMING_CACHE").ok();
+    trt_timing_cache_dir_for_arch_with_env(model_path, env_val.as_deref(), arch_sig)
+}
+
+fn parse_trt_opt_level(val: Option<&str>) -> Option<u8> {
+    val.and_then(|s| s.trim().parse::<u8>().ok())
+}
+
+fn parse_trt_tactic_sources(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn parse_trt_aux_streams(val: Option<&str>) -> Option<i8> {
+    val.and_then(|s| s.trim().parse::<i8>().ok())
+}
+
+fn apply_trt_timing_cache_opts(
+    trt: TensorRT,
+    model_path: &Path,
+    opts: &TrtBuildOpts<'_>,
+) -> TensorRT {
+    let timing_dir = match opts.timing_dir_override {
+        Some(d) => Some(d.to_path_buf()),
+        None => trt_timing_cache_dir_for_arch(model_path, opts.timing_subdir),
+    };
+    let Some(timing_dir) = timing_dir else {
         return trt;
     };
-    if fs::create_dir_all(&timing_dir).is_ok() {
+    if create_dir_all(&timing_dir).is_ok() {
         trt.with_timing_cache(true)
             .with_timing_cache_path(timing_dir.to_string_lossy())
     } else {
@@ -589,9 +673,32 @@ fn apply_trt_timing_cache(trt: TensorRT, model_path: &Path) -> TensorRT {
     }
 }
 
+fn apply_trt_timing_cache(trt: TensorRT, model_path: &Path) -> TensorRT {
+    apply_trt_timing_cache_opts(trt, model_path, &TrtBuildOpts::default())
+}
+
+fn apply_lattice_trt_env_opts(mut trt: TensorRT, max_workspace_bytes: Option<usize>) -> TensorRT {
+    if let Some(lvl) = parse_trt_opt_level(env_var("LATTICE_TRT_OPT_LEVEL").ok().as_deref()) {
+        trt = trt.with_builder_optimization_level(lvl);
+    }
+    if let Some(src) =
+        parse_trt_tactic_sources(env_var("LATTICE_TRT_TACTIC_SOURCES").ok().as_deref())
+    {
+        trt = trt.with_tactic_sources(src);
+    }
+    if let Some(streams) = parse_trt_aux_streams(env_var("LATTICE_TRT_AUX_STREAMS").ok().as_deref())
+    {
+        trt = trt.with_auxiliary_streams(streams);
+    }
+    if let Some(ws) = max_workspace_bytes {
+        trt = trt.with_max_workspace_size(ws);
+    }
+    trt
+}
+
 /// [`build_trt_profile_graph`] running on `stream` (a CUDA stream handle) when given: TensorRT's work and the
 /// caller's copies on that stream are then ordered without host synchronization between them.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn build_trt_profile_stream(
     path: &Path,
     fp16: bool,
@@ -610,7 +717,7 @@ pub(crate) fn build_trt_profile_stream(
 /// [`build_trt_profile_stream`] with explicit Q/DQ INT8 support (`int8 = true`
 /// enables TensorRT INT8 without a calibration table, keeping the legacy
 /// `LATTICE_T2_INT8=1` calibration-table branch for `tier2.onnx` separate).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn build_trt_profile_stream_with_int8(
     path: &Path,
     fp16: bool,
@@ -621,6 +728,36 @@ pub(crate) fn build_trt_profile_stream_with_int8(
     max: &str,
     cuda_graph: bool,
     stream: Option<usize>,
+) -> AnyResult<Session> {
+    build_trt_profile_stream_with_opts(
+        path,
+        fp16,
+        int8,
+        cache_dir,
+        min,
+        opt,
+        max,
+        cuda_graph,
+        stream,
+        TrtBuildOpts::default(),
+    )
+}
+
+/// [`build_trt_profile_stream_with_int8`] with explicit [`TrtBuildOpts`] and
+/// optional `LATTICE_TRT_OPT_LEVEL` / `LATTICE_TRT_TACTIC_SOURCES` /
+/// `LATTICE_TRT_AUX_STREAMS` env knobs (all unset = default TRT behavior).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_trt_profile_stream_with_opts(
+    path: &Path,
+    fp16: bool,
+    int8: bool,
+    cache_dir: &str,
+    min: &str,
+    opt: &str,
+    max: &str,
+    cuda_graph: bool,
+    stream: Option<usize>,
+    opts: TrtBuildOpts<'_>,
 ) -> AnyResult<Session> {
     create_dir_all(cache_dir).ok();
     // LATTICE_T2_INT8=1 (an experiment): tier2.onnx in INT8 with the ranges
@@ -636,16 +773,20 @@ pub(crate) fn build_trt_profile_stream_with_int8(
     } else if int8 {
         trt = trt.with_int8(true);
     }
-    let trt = apply_trt_timing_cache(
-        trt.with_device_id(0)
-            .with_fp16(fp16)
-            .with_cuda_graph(cuda_graph)
-            .with_engine_cache(true)
-            .with_engine_cache_path(cache_dir.to_string())
-            .with_profile_min_shapes(min)
-            .with_profile_opt_shapes(opt)
-            .with_profile_max_shapes(max),
-        path,
+    let trt = apply_lattice_trt_env_opts(
+        apply_trt_timing_cache_opts(
+            trt.with_device_id(0)
+                .with_fp16(fp16)
+                .with_cuda_graph(cuda_graph)
+                .with_engine_cache(true)
+                .with_engine_cache_path(cache_dir.to_string())
+                .with_profile_min_shapes(min)
+                .with_profile_opt_shapes(opt)
+                .with_profile_max_shapes(max),
+            path,
+            &opts,
+        ),
+        opts.max_workspace_bytes,
     );
     // SAFETY: the stream belongs to the runner that owns this session and outlives it.
     let trt = match stream {
@@ -2852,5 +2993,43 @@ mod native_f16_tests {
             trt_timing_cache_dir_with_env(Path::new("tier1.onnx"), Some("/tmp/shared_tc")),
             Some(PathBuf::from("/tmp/shared_tc"))
         );
+
+        // Arch-keyed timing cache subdirectories isolate per-arch tactics cleanly.
+        assert_eq!(
+            trt_timing_cache_dir_for_arch_with_env(p, None, Some("arbf48_s22_k67_d15")),
+            Some(PathBuf::from(
+                "data/models/minions/board10/nets/trt_timing_cache/arbf48_s22_k67_d15"
+            ))
+        );
+        assert_eq!(
+            trt_timing_cache_dir_for_arch_with_env(
+                p,
+                Some("/var/cache/trt_tc"),
+                Some("arbf48_s22_k67_d15")
+            ),
+            Some(PathBuf::from("/var/cache/trt_tc/arbf48_s22_k67_d15"))
+        );
+        assert_eq!(
+            trt_timing_cache_dir_for_arch_with_env(p, Some("0"), Some("arbf48_s22_k67_d15")),
+            None
+        );
+        assert_eq!(
+            trt_timing_cache_dir_for_arch_with_env(p, None, Some("  ")),
+            Some(PathBuf::from("data/models/minions/board10/nets/trt_timing_cache"))
+        );
+
+        // TRT env knob parsers: unset/blank -> None, valid values -> Some(..).
+        assert_eq!(parse_trt_opt_level(None), None);
+        assert_eq!(parse_trt_opt_level(Some(" 2 ")), Some(2));
+        assert_eq!(parse_trt_opt_level(Some("bad")), None);
+        assert_eq!(parse_trt_tactic_sources(None), None);
+        assert_eq!(parse_trt_tactic_sources(Some("  ")), None);
+        assert_eq!(
+            parse_trt_tactic_sources(Some(" -CUDNN,-CUBLAS ")),
+            Some("-CUDNN,-CUBLAS".to_string())
+        );
+        assert_eq!(parse_trt_aux_streams(None), None);
+        assert_eq!(parse_trt_aux_streams(Some("0")), Some(0));
+        assert_eq!(parse_trt_aux_streams(Some("-1")), Some(-1));
     }
 }

@@ -15,13 +15,17 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::env::{self, var as env_var};
+use std::env::{self, temp_dir, var as env_var};
 use std::ffi::c_void;
 use std::fmt::Debug;
-use std::fs::{self, read_dir, read_to_string};
+use std::fs::{
+    self, copy as copy_file, create_dir_all, read_dir, read_to_string, remove_dir_all,
+    rename as rename_file,
+};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem::{align_of, forget, size_of, size_of_val, swap};
 use std::path::{Path, PathBuf};
+use std::process::id as process_id;
 use std::ptr::{copy_nonoverlapping, eq as ptr_eq, null_mut, write_bytes, NonNull};
 use std::slice::{from_raw_parts, from_raw_parts_mut};
 use std::sync::atomic::{
@@ -30,7 +34,7 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{scope as thread_scope, spawn, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, ensure, Error, Result};
 use foldhash::fast::FixedState as FastFixedState;
@@ -46,10 +50,11 @@ use ort::value::{DynValue, PrimitiveTensorElementType, Tensor, TensorRef, ValueT
 use ort::{AsPointer, Error as OrtError};
 use serde_json::{from_str, Value};
 
+use crate::game::MinionsState;
 use crate::latgen::t2_view;
 use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, Pending, Trunk, ValueOut};
 use crate::lview::{
-    arb_node_inputs_with_base, arb_turn_inputs, net_slot_for, node_features_ver,
+    arb_node_inputs_with_base, net_slot_for, node_features_ver,
     node_features_with_base, precompute_arb_base, precompute_base, roster_static_of, roster_tbl_of,
     ArbBasePrecomp, ArbNodeInputs, ArbTurnInputs, BasePrecomp, EXILE_SLOT_ARB, MOVE_OFF,
     MOVE_SLOTS, NET_SLOTS, NET_SLOTS_ARB, NET_SLOTS_V46, N_GLOBAL_SCALARS, N_GLOBAL_SCALARS_S18,
@@ -57,14 +62,14 @@ use crate::lview::{
 };
 use crate::map::{N as MAPN, NO_CELL, NUM_CELLS as CELLS};
 use crate::ort_net::{
-    build as build_ort, build_trt_profile_int8, build_trt_profile_stream,
-    build_trt_profile_stream_with_int8,
+    build as build_ort, build_trt_profile_int8_with_opts, build_trt_profile_stream_with_opts,
+    trt_timing_cache_dir_for_arch, TrtBuildOpts,
 };
 use crate::steps::{
     StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16, SPARSE_DIM, SPARSE_PLANES,
 };
 use crate::turn::MOVE_DEST;
-use crate::units::{NecroSpec, RosterRef, UnitDef, D_UNIT, MAX_ROSTER_SLOTS, NECRO_BASIC};
+use crate::units::{NecroSpec, RosterRef, UnitDef, D_UNIT, MAX_ROSTER_SLOTS, NECRO_BASIC, NUM_BUYABLE};
 
 const DEFAULT_SPARSE_PLANES: usize = 25;
 /// Legacy `arb24` unit stat vector width (`gen569` checkpoints before Track B).
@@ -104,6 +109,49 @@ fn trt_cache_name(
         format!("_k{lv_slots}")
     };
     format!("{stem}{p_part}{s_part}{k_part}.trt_cache")
+}
+
+/// Compact per-architecture tag used to scope `trt_timing_cache/<arch_sig>/`
+/// so TensorRT timing caches stay small (<1.5 MB) and never mix legacy tactics.
+#[allow(clippy::too_many_arguments)]
+fn trt_arch_sig(
+    sparse_planes: usize,
+    n_scalars: usize,
+    lv_slots: usize,
+    arb_roster: bool,
+    arb_folded: bool,
+    c_hs: usize,
+    d_unit: usize,
+    t1_int8: bool,
+) -> String {
+    let d_part = if d_unit == D_UNIT_LEGACY {
+        String::new()
+    } else {
+        format!("_d{d_unit}")
+    };
+    let i8_part = if t1_int8 { "_i8" } else { "" };
+    if arb_roster && arb_folded {
+        format!("arbf{c_hs}_s{n_scalars}_k{lv_slots}{d_part}{i8_part}")
+    } else if arb_roster {
+        format!("arb_s{n_scalars}_k{lv_slots}{d_part}{i8_part}")
+    } else {
+        let p_part = if sparse_planes == DEFAULT_SPARSE_PLANES {
+            String::new()
+        } else {
+            format!("_p{sparse_planes}")
+        };
+        let s_part = if n_scalars == N_SCALARS_S16 {
+            String::new()
+        } else {
+            format!("_s{n_scalars}")
+        };
+        let k_part = if lv_slots == NET_SLOTS_V46 {
+            String::new()
+        } else {
+            format!("_k{lv_slots}")
+        };
+        format!("classic{p_part}{s_part}{k_part}{i8_part}")
+    }
 }
 
 fn trt_cache_name_with_folded(
@@ -1533,27 +1581,49 @@ struct Job {
     batch: Batch,
     out: Outs,
     tx: ReplySender,
+    enqueued_at: Instant,
 }
 
 struct QueueInner {
-    jobs: VecDeque<Job>,
+    /// Jobs with `batch.n1 > 0` (coalesced up to `LATTICE_T1_COALESCE_TARGET` / `LATTICE_T1_GATHER_US`).
+    t1_jobs: VecDeque<Job>,
+    /// Pure tier-2 jobs (`batch.n1 == 0`) — never stalled behind tier-1 coalescing.
+    t2_jobs: VecDeque<Job>,
+    queued_n1: usize,
+    queued_t2_only: usize,
     queued_rows: usize,
-    /// Runners parked waiting for `jobs` to become non-empty.
+    /// Runners parked waiting for any queue to become non-empty.
     idle_waiters: usize,
-    /// Runners currently inside the gather wait loop.
+    /// Runners currently inside the pure-T2 gather wait loop.
     gather_waiters: usize,
-    /// Smallest row threshold any gathering runner is waiting to reach (`usize::MAX` if none).
+    /// Smallest T2 row threshold any gathering runner is waiting to reach (`usize::MAX` if none).
     gather_target: usize,
+    /// Runners parked waiting for `t1_jobs` to reach target or gather window.
+    t1_waiters: usize,
+    /// Smallest T1 row threshold any T1-waiting runner is waiting to reach (`usize::MAX` if none).
+    t1_gather_target: usize,
+}
+
+impl QueueInner {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.t1_jobs.is_empty() && self.t2_jobs.is_empty()
+    }
 }
 
 impl Default for QueueInner {
     fn default() -> Self {
         QueueInner {
-            jobs: VecDeque::new(),
+            t1_jobs: VecDeque::new(),
+            t2_jobs: VecDeque::new(),
+            queued_n1: 0,
+            queued_t2_only: 0,
             queued_rows: 0,
             idle_waiters: 0,
             gather_waiters: 0,
             gather_target: usize::MAX,
+            t1_waiters: 0,
+            t1_gather_target: usize::MAX,
         }
     }
 }
@@ -1571,6 +1641,70 @@ struct Queue {
     enq_rows: AtomicU64,
     /// Runner sessions sharing the queue.
     sessions: AtomicUsize,
+    /// Largest tier-1 CUDA-graph bucket rows (`0` = uncapped / `MAX_ROWS`).
+    t1_max_b: AtomicUsize,
+    /// Sorted `(rows, kids)` tier-2 CUDA-graph buckets for bucket-aligned popping.
+    t2_buckets: OnceLock<Vec<(usize, usize)>>,
+}
+
+/// Target T1 rows to coalesce before firing a tier-1 batch (`LATTICE_T1_COALESCE_TARGET`, default `192`).
+fn t1_coalesce_target() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("LATTICE_T1_COALESCE_TARGET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(192)
+    })
+}
+
+/// Max micro-wait for coalescing `n1 > 0` jobs (`LATTICE_T1_GATHER_US`, default `2500` us; `0` = off).
+fn t1_gather_us() -> u64 {
+    static V: OnceLock<u64> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("LATTICE_T1_GATHER_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2500)
+    })
+}
+
+/// Bucket-aligned tier-2 popping (`LATTICE_T2_BUCKET_ALIGN`, default `1`): stop popping
+/// when already `>= 85%` of a hot T2 CUDA-graph bucket (`b192`/`b256`/`b384`) and the
+/// next job would overflow into a larger bucket.
+fn t2_bucket_align_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_var("LATTICE_T2_BUCKET_ALIGN").map_or(true, |v| v != "0"))
+}
+
+#[inline]
+fn should_stop_t2_bucket_align(
+    cur_rows: usize,
+    cur_kids: usize,
+    next_rows: usize,
+    next_kids: usize,
+    buckets: &[(usize, usize)],
+) -> bool {
+    if buckets.is_empty() {
+        return false;
+    }
+    let Some(&(br, bk)) = buckets
+        .iter()
+        .find(|&&(r, k)| cur_rows <= r && cur_kids <= k)
+    else {
+        return false;
+    };
+    let min_snap = if buckets.iter().any(|&(r, _)| r >= 192) {
+        192
+    } else {
+        buckets.last().map_or(0, |&(r, _)| r)
+    };
+    if br < min_snap {
+        return false;
+    }
+    let near_full = cur_rows * 100 >= br * 85 || cur_kids * 100 >= bk * 85;
+    let would_overflow = cur_rows + next_rows > br || cur_kids + next_kids > bk;
+    near_full && would_overflow
 }
 
 /// `LATTICE_PIPE` (default ON since 2026-11-04 03:25: in-process flip vs the old wait-for-1024 policy, adaptive per-session
@@ -2212,10 +2346,32 @@ fn build_plain_session(
         .to_string_lossy()
         .into_owned();
     if cfg.ep == "trt" {
+        let arch_sig = trt_arch_sig(
+            cfg.sparse_planes,
+            cfg.n_scalars,
+            lv_slots,
+            cfg.arb_roster,
+            cfg.arb_folded,
+            cfg.c,
+            cfg.d_unit,
+            use_int8,
+        );
         // One engine for every shape. The CUDA EP returned wrong
         // values (NaN, or another row's) for some shapes of the
         // one-graph export whose inputs were fine on the CPU EP.
-        build_trt_profile_int8(&p, cfg.fp16, use_int8, &cache, &min, &opt, &max)
+        build_trt_profile_int8_with_opts(
+            &p,
+            cfg.fp16,
+            use_int8,
+            &cache,
+            &min,
+            &opt,
+            &max,
+            TrtBuildOpts {
+                timing_subdir: Some(&arch_sig),
+                ..TrtBuildOpts::default()
+            },
+        )
     } else {
         build_ort(&p, &cfg.ep, cfg.fp16, &cache)
     }
@@ -5342,7 +5498,7 @@ fn parse_bucket_list(raw: &str, dedup_sorted: bool) -> Vec<usize> {
 fn default_cg_buckets(var: &str, static_trt: bool) -> Vec<usize> {
     if static_trt {
         if var == "LATTICE_CG2" {
-            vec![32, 64, 128, 192, 256, 384]
+            vec![64, 128, 192, 256, 384]
         } else {
             vec![32, 64, 128, 256]
         }
@@ -5356,7 +5512,7 @@ fn default_cg_buckets(var: &str, static_trt: bool) -> Vec<usize> {
 /// `LATTICE_CG1` / `LATTICE_CG2`: the buckets' row counts (comma-separated;
 /// in dynamic mode: tier 1 16..256, tier 2 16..512 with a 96-row bucket;
 /// in `LATTICE_STATIC_TRT` mode: compact hot ladders `[32, 64, 128, 256]` and
-/// `[32, 64, 128, 192, 256, 384]` avoiding the 8 GiB VRAM cliff with `SESSIONS=2`).
+/// `[64, 128, 192, 256, 384]` avoiding the 8 GiB VRAM cliff with `SESSIONS=2`).
 fn cg_buckets_for(var: &str, static_trt: bool) -> Vec<usize> {
     env_var(var)
         .ok()
@@ -5402,7 +5558,7 @@ pub fn cuda_graph_on() -> bool {
 /// (lattice-gen `--t2-cache-mb`; 0 or unset: off).
 struct T2Cache {
     shards: Vec<Mutex<CacheShard>>,
-    /// Floats per shard per generation.
+    /// `u16` arena elements per shard per generation (`f16` kids + exact `f32` value/energy).
     cap: usize,
 }
 
@@ -5412,11 +5568,24 @@ struct CacheShard {
     old: CacheGen,
 }
 
-/// Entries at (offset, kids) in `arena`: value, energy, the kids' values,
-/// then their logits unless derived from the values.
+/// Entries at `(offset, kids)` in `arena`: exact `f32` `value` (2 `u16`s),
+/// exact `f32` `energy` (2 `u16`s), `kids` IEEE-754 `f16` values (`u16` bits),
+/// then `kids` `f16` logits unless derived from the values (`tau > 0.0`).
 struct CacheGen {
     map: HashMap<u128, (u32, u32), FastFixedState>,
-    arena: Vec<f32>,
+    arena: Vec<u16>,
+}
+
+#[inline]
+fn push_f32_as_u16s(arena: &mut Vec<u16>, x: f32) {
+    let bits = x.to_bits();
+    arena.push(bits as u16);
+    arena.push((bits >> 16) as u16);
+}
+
+#[inline]
+fn read_f32_from_u16s(a: &[u16], at: usize) -> f32 {
+    f32::from_bits(u32::from(a[at]) | (u32::from(a[at + 1]) << 16))
 }
 
 impl Default for CacheGen {
@@ -5438,19 +5607,22 @@ pub static T2_CACHE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 const CACHE_SHARDS: usize = 64;
 
 impl T2Cache {
+    fn with_mb(mb: usize) -> Arc<Self> {
+        // ~80% of the budget is `u16` arenas (2 bytes/elem, 2 gens per shard);
+        // the rest covers `HashMap` slots (~28 B/entry).
+        Arc::new(T2Cache {
+            shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
+            cap: ((mb << 20) * 4 / 5 / size_of::<u16>() / 2 / CACHE_SHARDS)
+                .min(u32::MAX as usize),
+        })
+    }
+
     fn from_env() -> Option<Arc<Self>> {
-        let mb: usize = env::var("LATTICE_T2_CACHE_MB")
+        let mb: usize = env_var("LATTICE_T2_CACHE_MB")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        // ~80% of the budget is arenas (two per shard), the rest the maps'
-        // slots (~30 bytes an entry, ~1/6 of an entry's floats).
-        (mb > 0).then(|| {
-            Arc::new(T2Cache {
-                shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
-                cap: ((mb << 20) * 4 / 5 / 4 / 2 / CACHE_SHARDS).min(u32::MAX as usize),
-            })
-        })
+        (mb > 0).then(|| Self::with_mb(mb))
     }
 
     fn shard(&self, k: u128) -> MutexGuard<'_, CacheShard> {
@@ -5469,13 +5641,23 @@ impl T2Cache {
                 .find_map(|x| x.map.get(&k).map(|e| (x, e)))?;
             let (at, n) = (at as usize, n as usize);
             let a = &gen.arena;
-            let values = a[at + 2..at + 2 + n].to_vec();
+            let value = read_f32_from_u16s(a, at);
+            let energy = read_f32_from_u16s(a, at + 2);
+            let values: Vec<f32> = a[at + 4..at + 4 + n]
+                .iter()
+                .map(|&bits| f16::from_bits(bits).to_f32())
+                .collect();
             let logits_opt = if tau > 0.0 {
                 None
             } else {
-                Some(a[at + 2 + n..at + 2 + 2 * n].to_vec())
+                Some(
+                    a[at + 4 + n..at + 4 + 2 * n]
+                        .iter()
+                        .map(|&bits| f16::from_bits(bits).to_f32())
+                        .collect(),
+                )
             };
-            (a[at], a[at + 1], values, logits_opt)
+            (value, energy, values, logits_opt)
         };
         let logits = match logits_opt {
             Some(l) => l,
@@ -5493,7 +5675,7 @@ impl T2Cache {
 
     fn put(&self, k: u128, o: &ExpandOut, tau: f32) {
         let n = o.values.len();
-        let len = 2 + if tau > 0.0 { n } else { 2 * n };
+        let len = 4 + if tau > 0.0 { n } else { 2 * n };
         if len > self.cap {
             return;
         }
@@ -5513,11 +5695,13 @@ impl T2Cache {
             new.arena.reserve_exact(self.cap);
         }
         let at = new.arena.len() as u32;
-        new.arena.push(o.value);
-        new.arena.push(o.energy);
-        new.arena.extend_from_slice(&o.values);
+        push_f32_as_u16s(&mut new.arena, o.value);
+        push_f32_as_u16s(&mut new.arena, o.energy);
+        new.arena
+            .extend(o.values.iter().map(|&v| f16::from_f32(v).to_bits()));
         if tau <= 0.0 {
-            new.arena.extend_from_slice(&o.logits);
+            new.arena
+                .extend(o.logits.iter().map(|&l| f16::from_f32(l).to_bits()));
         }
         new.map.insert(k, (at, n as u32));
         T2_CACHE[2].fetch_add(1, Relaxed);
@@ -5677,6 +5861,208 @@ fn trt_load_threads() -> usize {
         .and_then(|v| v.parse().ok())
         .unwrap_or(4)
         .max(1)
+}
+
+/// Parallel cold static TRT engine build threads (`LATTICE_TRT_BUILD_THREADS`, default `2`; `1` = serial).
+fn trt_build_threads() -> usize {
+    env_var("LATTICE_TRT_BUILD_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2)
+        .max(1)
+}
+
+const COLD_PARALLEL_MAX_WORKSPACE_BYTES: usize = 256 << 20;
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = remove_dir_all(&self.0);
+    }
+}
+
+fn dir_has_timing_file(dir: &Path) -> bool {
+    read_dir(dir).ok().is_some_and(|rd| {
+        rd.flatten().any(|entry| {
+            let p = entry.path();
+            p.extension().is_some_and(|ext| ext == "timing")
+                && entry.metadata().is_ok_and(|m| m.len() > 0)
+        })
+    })
+}
+
+fn copy_timing_files(src_dir: &Path, dst_dir: &Path) {
+    let Ok(rd) = read_dir(src_dir) else {
+        return;
+    };
+    let _ = create_dir_all(dst_dir);
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().is_some_and(|ext| ext == "timing") {
+            if let Some(name) = p.file_name() {
+                let _ = copy_file(&p, dst_dir.join(name));
+            }
+        }
+    }
+}
+
+fn merge_timing_files_back(worker_dirs: &[TempDirGuard], shared_dir: &Path) {
+    if create_dir_all(shared_dir).is_err() {
+        return;
+    }
+    let mut best: HashMap<String, (u64, PathBuf), FastFixedState> =
+        HashMap::with_hasher(FastFixedState::with_seed(0x7472_745f_7463_6d31));
+    for wd in worker_dirs {
+        let Ok(rd) = read_dir(&wd.0) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|ext| ext == "timing") {
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let sz = entry.metadata().map_or(0, |m| m.len());
+                if sz == 0 {
+                    continue;
+                }
+                let replace = best.get(name).is_none_or(|&(prev, _)| sz > prev);
+                if replace {
+                    best.insert(name.to_string(), (sz, p));
+                }
+            }
+        }
+    }
+    let pid = process_id();
+    for (name, (sz, src)) in best {
+        let dst = shared_dir.join(&name);
+        let cur_sz = dst.metadata().map_or(0, |m| m.len());
+        if sz <= cur_sz {
+            continue;
+        }
+        let tmp = shared_dir.join(format!(".{name}.tmp.{pid}"));
+        if copy_file(&src, &tmp).is_ok() {
+            let _ = rename_file(&tmp, &dst);
+        }
+    }
+}
+
+/// Build `n1` tier-1 sessions and `n2` tier-2 sessions across up to `max_threads`
+/// workers, giving each worker thread a private copy of `shared_timing_dir` to
+/// eliminate concurrent timing-cache writes and merging the largest `.timing`
+/// file back when done.
+fn build_cold_static_parallel<T, F1, F2>(
+    n1: usize,
+    mk1: &F1,
+    n2: usize,
+    mk2: &F2,
+    max_threads: usize,
+    shared_timing_dir: Option<&Path>,
+) -> Result<(Vec<T>, Vec<T>)>
+where
+    T: Send,
+    F1: Fn(usize, Option<&Path>) -> Result<T> + Sync,
+    F2: Fn(usize, Option<&Path>) -> Result<T> + Sync,
+{
+    let total = n1 + n2;
+    if total == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let n_threads = total.min(max_threads.max(1));
+    if n_threads == 1 {
+        let mut s1 = Vec::with_capacity(n1);
+        for i in 0..n1 {
+            s1.push(mk1(i, None)?);
+        }
+        let mut s2 = Vec::with_capacity(n2);
+        for j in 0..n2 {
+            s2.push(mk2(j, None)?);
+        }
+        return Ok((s1, s2));
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = process_id();
+    let mut worker_dirs: Vec<TempDirGuard> = Vec::with_capacity(n_threads);
+    for tid in 0..n_threads {
+        let d = temp_dir().join(format!("minions_trt_tc_{pid}_{stamp}_{tid}"));
+        let _ = create_dir_all(&d);
+        if let Some(shared) = shared_timing_dir {
+            copy_timing_files(shared, &d);
+        }
+        worker_dirs.push(TempDirGuard(d));
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let out1: Mutex<Vec<Option<T>>> = Mutex::new((0..n1).map(|_| None).collect());
+    let out2: Mutex<Vec<Option<T>>> = Mutex::new((0..n2).map(|_| None).collect());
+    let first_err: Mutex<Option<Error>> = Mutex::new(None);
+    let next_ref = &next;
+    let failed_ref = &failed;
+    let out1_ref = &out1;
+    let out2_ref = &out2;
+    let first_err_ref = &first_err;
+    thread_scope(|sc| {
+        for wd in &worker_dirs {
+            let td_opt = shared_timing_dir.map(|_| wd.0.as_path());
+            sc.spawn(move || loop {
+                if failed_ref.load(Acquire) {
+                    return;
+                }
+                let idx = next_ref.fetch_add(1, Relaxed);
+                if idx >= total {
+                    return;
+                }
+                if idx < n1 {
+                    match mk1(idx, td_opt) {
+                        Ok(s) => out1_ref.lock().unwrap()[idx] = Some(s),
+                        Err(err) => {
+                            failed_ref.store(true, Release);
+                            let mut g = first_err_ref.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(err);
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    let j = idx - n1;
+                    match mk2(j, td_opt) {
+                        Ok(s) => out2_ref.lock().unwrap()[j] = Some(s),
+                        Err(err) => {
+                            failed_ref.store(true, Release);
+                            let mut g = first_err_ref.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(err);
+                            }
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    if let Some(shared) = shared_timing_dir {
+        merge_timing_files_back(&worker_dirs, shared);
+    }
+    let s1 = out1
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.expect("tier1 session"))
+        .collect();
+    let s2 = out2
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.expect("tier2 session"))
+        .collect();
+    Ok((s1, s2))
 }
 
 /// Deserialize `n1` indexed tier-1 sessions and `n2` indexed tier-2 sessions in parallel
@@ -5906,15 +6292,42 @@ impl Graphs {
                 d_unit,
             ))
         };
-        let mk1_idx = |idx: usize| -> Result<Session> {
+        let arch_sig_t1 = trt_arch_sig(
+            sparse_planes,
+            n_scalars,
+            t1_lv,
+            arb_roster,
+            arb_folded,
+            c,
+            d_unit,
+            t1_int8,
+        );
+        let arch_sig_t2 = trt_arch_sig(
+            sparse_planes,
+            n_scalars,
+            lv_slots,
+            arb_roster,
+            arb_folded,
+            c,
+            d_unit,
+            false,
+        );
+        let mk1_idx_opts = |idx: usize, timing_override: Option<&Path>, max_ws: Option<usize>| -> Result<Session> {
             let b = b1[idx];
             let p = dir.join("tier1.onnx");
             let cache = t1_cache_path(b).to_string_lossy().into_owned();
+            let opts = TrtBuildOpts {
+                timing_subdir: Some(&arch_sig_t1),
+                timing_dir_override: timing_override,
+                max_workspace_bytes: max_ws,
+            };
             let sess = if static_trt {
                 let s = p1(b);
-                build_trt_profile_stream_with_int8(&p, fp16, t1_int8, &cache, &s, &s, &s, true, st)?
+                build_trt_profile_stream_with_opts(
+                    &p, fp16, t1_int8, &cache, &s, &s, &s, true, st, opts,
+                )?
             } else {
-                build_trt_profile_stream_with_int8(
+                build_trt_profile_stream_with_opts(
                     &p,
                     fp16,
                     t1_int8,
@@ -5924,19 +6337,27 @@ impl Graphs {
                     &p1(m1),
                     true,
                     st,
+                    opts,
                 )?
             };
             ensure_tier1_d_unit_matches(&sess, arb_roster, d_unit, n_scalars, per_side_necro)?;
             Ok(sess)
         };
-        let mk2_idx = |idx: usize| -> Result<Session> {
+        let mk2_idx_opts = |idx: usize, timing_override: Option<&Path>, max_ws: Option<usize>| -> Result<Session> {
             let b = b2[idx];
             let p = dir.join("tier2.onnx");
             let cache = t2_cache_path(b).to_string_lossy().into_owned();
+            let opts = TrtBuildOpts {
+                timing_subdir: Some(&arch_sig_t2),
+                timing_dir_override: timing_override,
+                max_workspace_bytes: max_ws,
+            };
             let sess = if static_trt {
                 let u = if hs_slots > 0 { hs_slots } else { b };
                 let s = p2(b, b * kpr, u);
-                build_trt_profile_stream(&p, fp16, &cache, &s, &s, &s, true, st)?
+                build_trt_profile_stream_with_opts(
+                    &p, fp16, false, &cache, &s, &s, &s, true, st, opts,
+                )?
             } else {
                 let opt_b = m2.min(256);
                 let (u_min, u_opt, u_max) = if hs_slots > 0 {
@@ -5944,15 +6365,17 @@ impl Graphs {
                 } else {
                     (1, opt_b, m2)
                 };
-                build_trt_profile_stream(
+                build_trt_profile_stream_with_opts(
                     &p,
                     fp16,
+                    false,
                     &cache,
                     &p2(1, 1, u_min),
                     &p2(opt_b, opt_b * kpr, u_opt),
                     &p2(m2, m2 * kpr, u_max),
                     true,
                     st,
+                    opts,
                 )?
             };
             ensure_tier2_folded_matches(
@@ -5965,22 +6388,70 @@ impl Graphs {
             )?;
             Ok(sess)
         };
+        let mk1_idx = |idx: usize| -> Result<Session> { mk1_idx_opts(idx, None, None) };
+        let mk2_idx = |idx: usize| -> Result<Session> { mk2_idx_opts(idx, None, None) };
         let static_cold = static_trt
             && !caches_warm
             && !(b1.iter().all(|&b| trt_cache_has_engine(&t1_cache_path(b)))
                 && b2.iter().all(|&b| trt_cache_has_engine(&t2_cache_path(b))));
         let (s1_list, s2_list) = if static_cold {
-            // Build cold static engines sequentially so only one TRT compilation runs at a
-            // time and each bucket warms the shared `<nets>/trt_timing_cache` for the next.
-            let mut s1 = Vec::with_capacity(b1.len());
-            for i in 0..b1.len() {
-                s1.push(mk1_idx(i)?);
+            let build_threads = trt_build_threads();
+            let shared_tc = trt_timing_cache_dir_for_arch(
+                &dir.join(if !b1.is_empty() {
+                    "tier1.onnx"
+                } else {
+                    "tier2.onnx"
+                }),
+                Some(if !b1.is_empty() {
+                    &arch_sig_t1
+                } else {
+                    &arch_sig_t2
+                }),
+            );
+            // When the arch timing cache has not been populated yet, build serially once
+            // so all static buckets write into a single complete `.timing` file; on every
+            // subsequent generation (`tc_warm == true`), build `b1[0]` serially and fan out
+            // the remaining buckets across `LATTICE_TRT_BUILD_THREADS`.
+            let tc_warm = shared_tc.as_deref().is_some_and(dir_has_timing_file);
+            if build_threads <= 1 || !tc_warm {
+                let mut s1 = Vec::with_capacity(b1.len());
+                for i in 0..b1.len() {
+                    s1.push(mk1_idx(i)?);
+                }
+                let mut s2 = Vec::with_capacity(b2.len());
+                for i in 0..b2.len() {
+                    s2.push(mk2_idx(i)?);
+                }
+                (s1, s2)
+            } else if !b1.is_empty() {
+                let first1 = mk1_idx(0)?;
+                let rem1 = b1.len().saturating_sub(1);
+                let ws_cap = Some(COLD_PARALLEL_MAX_WORKSPACE_BYTES);
+                let (rest1, s2) = build_cold_static_parallel(
+                    rem1,
+                    &|i, td| mk1_idx_opts(i + 1, td, ws_cap),
+                    b2.len(),
+                    &|j, td| mk2_idx_opts(j, td, ws_cap),
+                    build_threads,
+                    shared_tc.as_deref(),
+                )?;
+                let s1: Vec<Session> = Some(first1).into_iter().chain(rest1).collect();
+                (s1, s2)
+            } else {
+                let first2 = mk2_idx(0)?;
+                let rem2 = b2.len().saturating_sub(1);
+                let ws_cap = Some(COLD_PARALLEL_MAX_WORKSPACE_BYTES);
+                let (_, rest2) = build_cold_static_parallel(
+                    0,
+                    &|_, _| unreachable!(),
+                    rem2,
+                    &|j, td| mk2_idx_opts(j + 1, td, ws_cap),
+                    build_threads,
+                    shared_tc.as_deref(),
+                )?;
+                let s2: Vec<Session> = Some(first2).into_iter().chain(rest2).collect();
+                (Vec::new(), s2)
             }
-            let mut s2 = Vec::with_capacity(b2.len());
-            for i in 0..b2.len() {
-                s2.push(mk2_idx(i)?);
-            }
-            (s1, s2)
         } else {
             // Deserialize/build the first session of each tier serially before parallel workers run:
             // - In dynamic mode, this warms `tier*_cg*.trt_cache` once without racing.
@@ -8176,14 +8647,47 @@ fn split_outputs_single(mut j: Job, scratch: &mut RunScratch) {
 /// Wait for and pop a non-empty batch of jobs from `q`, incrementing `q.busy`.
 /// Returns `false` when the queue is closed and drained.
 fn pop_batch_from_queue(q: &Queue, jobs: &mut Vec<Job>) -> bool {
-    pop_batch_from_queue_with(q, jobs, pipe_single_us())
+    pop_batch_from_queue_cfg(
+        q,
+        jobs,
+        pipe_single_us(),
+        t1_coalesce_target(),
+        t1_gather_us(),
+        t2_bucket_align_on(),
+    )
 }
 
+#[cfg(test)]
 fn pop_batch_from_queue_with(q: &Queue, jobs: &mut Vec<Job>, single_us: u64) -> bool {
+    pop_batch_from_queue_cfg(
+        q,
+        jobs,
+        single_us,
+        t1_coalesce_target(),
+        t1_gather_us(),
+        t2_bucket_align_on(),
+    )
+}
+
+fn pop_batch_from_queue_cfg(
+    q: &Queue,
+    jobs: &mut Vec<Job>,
+    single_us: u64,
+    t1_target: usize,
+    t1_gather_us: u64,
+    bucket_align: bool,
+) -> bool {
     jobs.clear();
+    let t1_cap = {
+        let mb = q.t1_max_b.load(Relaxed);
+        if mb > 0 { mb.min(MAX_ROWS) } else { MAX_ROWS }
+    };
+    let eff_t1_target = t1_target.max(1).min(t1_cap);
+    let t1_gather = Duration::from_micros(t1_gather_us);
+    let t2_buckets = q.t2_buckets.get().map(Vec::as_slice).unwrap_or(&[]);
     let mut g = q.q.lock().unwrap_or_else(|p| p.into_inner());
     loop {
-        while g.jobs.is_empty() {
+        while g.is_empty() {
             if q.closed.load(Acquire) {
                 return false;
             }
@@ -8191,84 +8695,163 @@ fn pop_batch_from_queue_with(q: &Queue, jobs: &mut Vec<Job>, single_us: u64) -> 
             g = q.cv.wait(g).unwrap_or_else(|p| p.into_inner());
             g.idle_waiters -= 1;
         }
-        let pipe = pipe_on();
-        let single_gather = pipe && single_us > 0 && q.sessions.load(Relaxed) <= 1;
-        let wait_cap = if single_gather {
-            pipe_cap().min(Duration::from_micros(single_us))
-        } else if pipe {
-            pipe_cap()
-        } else {
-            batch_wait()
-        };
-        let deadline = Instant::now() + wait_cap;
-        loop {
-            if g.jobs.is_empty() {
-                break;
-            }
-            let queued = g.queued_rows;
-            let now = Instant::now();
-            let wait_target = if pipe {
-                let busy = q.busy.load(Acquire);
-                let target = pipe_target(q, if single_gather { busy.max(1) } else { busy });
-                let why = if busy == 0 && !single_gather {
-                    // the GPU is idle: fire whatever is here
-                    Some(0)
-                } else if queued >= MAX_ROWS {
-                    Some(3)
-                } else if queued >= target {
-                    Some(1)
-                } else if now >= deadline {
-                    Some(2)
-                } else {
-                    None
-                };
-                if let Some(i) = why {
-                    PIPE_FIRES[i].fetch_add(1, Relaxed);
-                    break;
-                }
-                target
-            } else {
-                let target = min_rows();
-                if queued >= target || now >= deadline {
-                    break;
-                }
-                target
+        let now = Instant::now();
+        let t1_is_ready = |g: &QueueInner, now: Instant| -> bool {
+            let Some(front) = g.t1_jobs.front() else {
+                return false;
             };
-            g.gather_waiters += 1;
-            g.gather_target = g.gather_target.min(wait_target);
-            g = q
-                .cv
-                .wait_timeout(g, deadline - now)
-                .unwrap_or_else(|p| p.into_inner())
-                .0;
-            g.gather_waiters -= 1;
-            if g.gather_waiters == 0 {
-                g.gather_target = usize::MAX;
+            t1_gather_us == 0
+                || q.closed.load(Acquire)
+                || g.queued_n1 >= eff_t1_target
+                || now.saturating_duration_since(front.enqueued_at) >= t1_gather
+        };
+        if t1_is_ready(&g, now) {
+            let (mut t1, mut t2) = (0usize, 0usize);
+            while let Some(j) = g.t1_jobs.front() {
+                if !jobs.is_empty()
+                    && (t1 + j.batch.n1 > t1_cap || t2 + j.batch.n2() > MAX_ROWS)
+                {
+                    break;
+                }
+                let popped = g.t1_jobs.pop_front().expect("t1 front");
+                t1 += popped.batch.n1;
+                t2 += popped.batch.n2();
+                g.queued_n1 -= popped.batch.n1;
+                g.queued_rows -= popped.batch.rows();
+                jobs.push(popped);
             }
-        }
-        let (mut t1, mut t2) = (0, 0);
-        while let Some(j) = g.jobs.front() {
-            if !jobs.is_empty()
-                && (t1 + j.batch.n1 > MAX_ROWS || t2 + j.batch.n2() > MAX_ROWS)
-            {
-                break;
+            if jobs.is_empty() {
+                continue;
             }
-            t1 += j.batch.n1;
-            t2 += j.batch.n2();
-            let popped = g.jobs.pop_front().expect("front");
-            g.queued_rows -= popped.batch.rows();
-            jobs.push(popped);
+            q.busy.fetch_add(1, AcqRel);
+            let wake_more = !g.is_empty()
+                && (g.idle_waiters > 0 || g.gather_waiters > 0 || g.t1_waiters > 0);
+            drop(g);
+            if wake_more {
+                q.cv.notify_one();
+            }
+            return true;
         }
-        if jobs.is_empty() {
+        if !g.t2_jobs.is_empty() {
+            let pipe = pipe_on();
+            let single_gather = pipe && single_us > 0 && q.sessions.load(Relaxed) <= 1;
+            let wait_cap = if single_gather {
+                pipe_cap().min(Duration::from_micros(single_us))
+            } else if pipe {
+                pipe_cap()
+            } else {
+                batch_wait()
+            };
+            let deadline = now + wait_cap;
+            loop {
+                let now = Instant::now();
+                if g.t2_jobs.is_empty() || t1_is_ready(&g, now) {
+                    break;
+                }
+                let queued = g.queued_t2_only;
+                let wait_target = if pipe {
+                    let busy = q.busy.load(Acquire);
+                    let target = pipe_target(q, if single_gather { busy.max(1) } else { busy });
+                    let why = if (busy == 0 && !single_gather) || q.closed.load(Acquire) {
+                        Some(0)
+                    } else if queued >= MAX_ROWS {
+                        Some(3)
+                    } else if queued >= target {
+                        Some(1)
+                    } else if now >= deadline {
+                        Some(2)
+                    } else {
+                        None
+                    };
+                    if let Some(i) = why {
+                        PIPE_FIRES[i].fetch_add(1, Relaxed);
+                        break;
+                    }
+                    target
+                } else {
+                    let target = min_rows();
+                    if queued >= target || now >= deadline || q.closed.load(Acquire) {
+                        break;
+                    }
+                    target
+                };
+                let mut wait_dur = deadline.saturating_duration_since(now);
+                if let Some(front) = g.t1_jobs.front() {
+                    let t1_rem = t1_gather.saturating_sub(now.saturating_duration_since(front.enqueued_at));
+                    wait_dur = wait_dur.min(t1_rem);
+                }
+                if wait_dur.is_zero() {
+                    break;
+                }
+                g.gather_waiters += 1;
+                g.gather_target = g.gather_target.min(wait_target);
+                g = q
+                    .cv
+                    .wait_timeout(g, wait_dur)
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0;
+                g.gather_waiters -= 1;
+                if g.gather_waiters == 0 {
+                    g.gather_target = usize::MAX;
+                }
+            }
+            if t1_is_ready(&g, Instant::now()) {
+                continue;
+            }
+            let (mut t2, mut t2_kids) = (0usize, 0usize);
+            while let Some(j) = g.t2_jobs.front() {
+                let j_rows = j.batch.n2();
+                let j_kids = j.batch.total_kids();
+                if !jobs.is_empty() {
+                    if t2 + j_rows > MAX_ROWS {
+                        break;
+                    }
+                    if bucket_align
+                        && should_stop_t2_bucket_align(t2, t2_kids, j_rows, j_kids, t2_buckets)
+                    {
+                        break;
+                    }
+                }
+                let popped = g.t2_jobs.pop_front().expect("t2 front");
+                t2 += j_rows;
+                t2_kids += j_kids;
+                g.queued_t2_only -= j_rows;
+                g.queued_rows -= popped.batch.rows();
+                jobs.push(popped);
+            }
+            if jobs.is_empty() {
+                continue;
+            }
+            q.busy.fetch_add(1, AcqRel);
+            let wake_more = !g.is_empty()
+                && (g.idle_waiters > 0 || g.gather_waiters > 0 || g.t1_waiters > 0);
+            drop(g);
+            if wake_more {
+                q.cv.notify_one();
+            }
+            return true;
+        }
+        // Only `t1_jobs` is non-empty and not yet ready: micro-wait up to `t1_gather`
+        // for additional `n1 > 0` jobs, waking immediately on target hit, pure-T2 arrival,
+        // or queue close.
+        let Some(front) = g.t1_jobs.front() else {
+            continue;
+        };
+        let rem = t1_gather.saturating_sub(now.saturating_duration_since(front.enqueued_at));
+        if rem.is_zero() {
             continue;
         }
-        q.busy.fetch_add(1, AcqRel);
-        let wake_more = !g.jobs.is_empty() && (g.idle_waiters > 0 || g.gather_waiters > 0);
-        drop(g);
-        if wake_more {
-            q.cv.notify_one();
+        g.t1_waiters += 1;
+        g.t1_gather_target = g.t1_gather_target.min(eff_t1_target);
+        g = q
+            .cv
+            .wait_timeout(g, rem)
+            .unwrap_or_else(|p| p.into_inner())
+            .0;
+        g.t1_waiters -= 1;
+        if g.t1_waiters == 0 {
+            g.t1_gather_target = usize::MAX;
         }
-        return true;
     }
 }
 
@@ -8292,9 +8875,9 @@ fn finish_batch_on_queue(q: &Queue, enq0: u64) {
                 let busy = q.busy.load(Acquire);
                 let target = pipe_target(q, busy);
                 g.gather_target = g.gather_target.min(target);
-                busy == 0 || g.queued_rows >= target
+                busy == 0 || g.queued_t2_only >= target
             } else {
-                prev_busy == 1 && !g.jobs.is_empty() && g.idle_waiters > 0
+                prev_busy == 1 && !g.is_empty() && g.idle_waiters > 0
             }
         };
         if wake {
@@ -8924,26 +9507,255 @@ fn prepare_batch_with_planes(
 
 type ArbTurnKey = (usize, u64, [u32; 2], [NecroSpec; 2]);
 
+const ARB_LRU_SETS: usize = 16;
+const ARB_LRU_WAYS: usize = 4;
+const ARB_LRU_CAP: usize = ARB_LRU_SETS * ARB_LRU_WAYS;
+
+/// Full turn-start identity for cross-round `ArbBasePrecomp` + `Arc<ArbTurnMeta>` TLS LRU
+/// (zero hash-collision risk: fast `u64` tag checked by exact field equality).
+#[derive(Clone, PartialEq, Eq)]
+struct ArbBaseId {
+    cells: [u8; CELLS],
+    pstate: [u8; CELLS],
+    money: [u16; 2],
+    reinforcements: [[u8; NUM_BUYABLE]; 2],
+    side: u8,
+    phase: u8,
+    turn: u16,
+    turn_cap: u16,
+    graveyards: u128,
+    water: u128,
+    scores: [u8; 2],
+    points_to_win: u8,
+    spawn_locked: bool,
+    roster_hash64: u64,
+    avail: [u32; 2],
+    necros: [NecroSpec; 2],
+}
+
+impl ArbBaseId {
+    #[inline]
+    fn from_state(base: &MinionsState) -> Self {
+        ArbBaseId {
+            cells: base.cells,
+            pstate: base.pstate,
+            money: base.money,
+            reinforcements: base.reinforcements,
+            side: base.side,
+            phase: base.phase,
+            turn: base.turn,
+            turn_cap: base.turn_cap,
+            graveyards: base.graveyards,
+            water: base.water,
+            scores: base.scores,
+            points_to_win: base.points_to_win,
+            spawn_locked: base.spawn_locked,
+            roster_hash64: base.roster.hash64,
+            avail: base.avail,
+            necros: base.necros,
+        }
+    }
+
+    #[inline]
+    fn matches(&self, base: &MinionsState) -> bool {
+        self.roster_hash64 == base.roster.hash64
+            && self.avail == base.avail
+            && self.necros == base.necros
+            && self.turn == base.turn
+            && self.turn_cap == base.turn_cap
+            && self.side == base.side
+            && self.phase == base.phase
+            && self.money == base.money
+            && self.scores == base.scores
+            && self.points_to_win == base.points_to_win
+            && self.spawn_locked == base.spawn_locked
+            && self.graveyards == base.graveyards
+            && self.water == base.water
+            && self.reinforcements == base.reinforcements
+            && self.cells == base.cells
+            && self.pstate == base.pstate
+    }
+}
+
+#[inline]
+fn arb_base_hash(base: &MinionsState) -> u64 {
+    let mut h = FastFixedState::with_seed(0x6172_625f_6c72_7531).build_hasher();
+    base.roster.hash64.hash(&mut h);
+    base.avail.hash(&mut h);
+    base.necros.hash(&mut h);
+    base.turn.hash(&mut h);
+    base.turn_cap.hash(&mut h);
+    base.side.hash(&mut h);
+    base.phase.hash(&mut h);
+    base.money.hash(&mut h);
+    base.scores.hash(&mut h);
+    base.points_to_win.hash(&mut h);
+    base.spawn_locked.hash(&mut h);
+    base.graveyards.hash(&mut h);
+    base.water.hash(&mut h);
+    base.reinforcements.hash(&mut h);
+    base.cells.hash(&mut h);
+    base.pstate.hash(&mut h);
+    h.finish()
+}
+
+struct ArbBaseLruSlot {
+    tag: u64,
+    stamp: u64,
+    id: ArbBaseId,
+    pre: ArbBasePrecomp,
+    fp_ns: usize,
+    root_fp: u128,
+    meta_key: Option<(u64, bool)>,
+    meta: Option<Arc<ArbTurnMeta>>,
+}
+
+/// 64-entry (16-set × 4-way) thread-local LRU persisting `ArbBasePrecomp`, `root_fp`,
+/// and `Arc<ArbTurnMeta>` across `prepare_batch_arb` rounds to avoid redundant
+/// bitboard precomputations and `T0Cache` mutex locks.
+struct ArbBaseLru {
+    slots: Vec<Option<ArbBaseLruSlot>>,
+    clock: u64,
+}
+
+impl Default for ArbBaseLru {
+    fn default() -> Self {
+        let mut slots = Vec::with_capacity(ARB_LRU_CAP);
+        for _ in 0..ARB_LRU_CAP {
+            slots.push(None);
+        }
+        ArbBaseLru { slots, clock: 0 }
+    }
+}
+
+impl ArbBaseLru {
+    fn get_or_insert(&mut self, base: &MinionsState) -> (usize, bool) {
+        let tag = arb_base_hash(base);
+        let set_base = (tag as usize & (ARB_LRU_SETS - 1)) * ARB_LRU_WAYS;
+        self.clock = self.clock.wrapping_add(1);
+        let clk = self.clock;
+        let mut victim = set_base;
+        let mut min_stamp = u64::MAX;
+        for w in 0..ARB_LRU_WAYS {
+            let idx = set_base + w;
+            match &mut self.slots[idx] {
+                Some(slot) if slot.tag == tag && slot.id.matches(base) => {
+                    slot.stamp = clk;
+                    return (idx, true);
+                }
+                Some(slot) => {
+                    if slot.stamp < min_stamp {
+                        min_stamp = slot.stamp;
+                        victim = idx;
+                    }
+                }
+                None => {
+                    victim = idx;
+                    break;
+                }
+            }
+        }
+        self.slots[victim] = Some(ArbBaseLruSlot {
+            tag,
+            stamp: clk,
+            id: ArbBaseId::from_state(base),
+            pre: precompute_arb_base(base),
+            fp_ns: 0,
+            root_fp: 0,
+            meta_key: None,
+            meta: None,
+        });
+        (victim, false)
+    }
+
+    #[inline]
+    fn slot(&self, idx: usize) -> &ArbBaseLruSlot {
+        self.slots[idx].as_ref().expect("occupied lru slot")
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, idx: usize) -> &mut ArbBaseLruSlot {
+        self.slots[idx].as_mut().expect("occupied lru slot")
+    }
+
+    fn root_fp_at(&mut self, idx: usize, base: &MinionsState, n_scalars: usize) -> u128 {
+        let slot = self.slot_mut(idx);
+        if slot.fp_ns == n_scalars {
+            return slot.root_fp;
+        }
+        let fp = arb_root_fp(
+            base.roster.hash64,
+            base.avail,
+            base.necros,
+            &slot.pre.turn,
+            n_scalars,
+        );
+        slot.fp_ns = n_scalars;
+        slot.root_fp = fp;
+        fp
+    }
+
+    fn meta_at(
+        &mut self,
+        idx: usize,
+        base: &MinionsState,
+        arb_folded: bool,
+        t0_cache: &T0Cache,
+    ) -> Result<Arc<ArbTurnMeta>> {
+        let want = (t0_cache.id, arb_folded);
+        {
+            let slot = self.slot(idx);
+            if slot.meta_key == Some(want) {
+                if let Some(ref m) = slot.meta {
+                    return Ok(Arc::clone(m));
+                }
+            }
+        }
+        let t0 = t0_cache.get_or_eval(
+            base.roster,
+            base.avail[0],
+            base.avail[1],
+            base.necros[0].def,
+            base.necros[1].def,
+        )?;
+        let slot = self.slot_mut(idx);
+        let unfolded = if arb_folded {
+            None
+        } else {
+            Some(Box::new(ArbTurnUnfolded {
+                rboard: slot.pre.turn.rboard.map(i32::from),
+                rterr: slot.pre.turn.rterr.map(i32::from),
+            }))
+        };
+        let m = Arc::new(ArbTurnMeta {
+            unfolded,
+            t0,
+            roster_hash64: base.roster.hash64,
+            avail: base.avail,
+            necros: base.necros,
+        });
+        slot.meta_key = Some(want);
+        slot.meta = Some(Arc::clone(&m));
+        Ok(m)
+    }
+}
+
 struct ArbPrepScratch {
-    base_pre: HashMap<ArbTurnKey, ArbBasePrecomp, FastFixedState>,
-    root_fp_map: HashMap<ArbTurnKey, u128, FastFixedState>,
-    root_meta_map: HashMap<ArbTurnKey, Arc<ArbTurnMeta>, FastFixedState>,
+    lru: ArbBaseLru,
     root_row_map: HashMap<ArbTurnKey, usize, FastFixedState>,
 }
 
 impl Default for ArbPrepScratch {
     fn default() -> Self {
         ArbPrepScratch {
-            base_pre: HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_7072_6531)),
-            root_fp_map: HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_6670_3232)),
-            root_meta_map: HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_6d65_7433)),
+            lru: ArbBaseLru::default(),
             root_row_map: HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_726f_7734)),
         }
     }
 }
 
 thread_local! {
-    /// Per-worker reusable scratch maps for [`prepare_batch_arb`] (zero per-submit `HashMap` allocs).
+    /// Per-worker reusable scratch + 64-entry persistent turn-start LRU for [`prepare_batch_arb`].
     static ARB_PREP_SCRATCH: RefCell<ArbPrepScratch> = RefCell::new(ArbPrepScratch::default());
 }
 
@@ -9013,40 +9825,36 @@ fn prepare_batch_arb(
         )
     };
 
-    for &i in &live_trunk {
-        let s = states[i];
-        let turn = arb_turn_inputs(&s.base);
-        let t0 = t0_cache.get_or_eval(
-            s.base.roster,
-            s.base.avail[0],
-            s.base.avail[1],
-            s.base.necros[0].def,
-            s.base.necros[1].def,
-        )?;
-        arb.push_t1_row(&turn, t0, &mut b.rscal, n_scalars);
-        b.n1 += 1;
-    }
     T1_SRC[0].fetch_add((live_trunk.len() + live_val_only.len()) as u64, Relaxed);
     T1_SRC[3].fetch_add(1, Relaxed);
 
     ARB_PREP_SCRATCH.with(|cell| -> Result<()> {
         let mut ps = cell.borrow_mut();
         let ps = &mut *ps;
-        ps.base_pre.clear();
-        ps.root_fp_map.clear();
-        ps.root_meta_map.clear();
         ps.root_row_map.clear();
 
         let res = (|| -> Result<()> {
+            for &i in &live_trunk {
+                let s = states[i];
+                let (idx, _) = ps.lru.get_or_insert(&s.base);
+                let meta = ps.lru.meta_at(idx, &s.base, arb_folded, t0_cache)?;
+                arb.push_t1_row(
+                    &ps.lru.slot(idx).pre.turn,
+                    Arc::clone(&meta.t0),
+                    &mut b.rscal,
+                    n_scalars,
+                );
+                b.n1 += 1;
+            }
             for r in reqs {
                 let rk = turn_key_of(r.root);
                 let nk = turn_key_of(r.node);
-                let node_in = {
-                    let pre = ps
-                        .base_pre
-                        .entry(nk)
-                        .or_insert_with(|| precompute_arb_base(&r.node.base));
-                    arb_node_inputs_with_base(r.node, pre)
+                let (node_idx, _) = ps.lru.get_or_insert(&r.node.base);
+                let node_in = arb_node_inputs_with_base(r.node, &ps.lru.slot(node_idx).pre);
+                let root_idx = if rk == nk {
+                    node_idx
+                } else {
+                    ps.lru.get_or_insert(&r.root.base).0
                 };
                 let st = r.node.stage;
                 let kid_count = if arb_folded {
@@ -9061,19 +9869,7 @@ fn prepare_batch_arb(
                     }));
                     let key = match (cache, &r.trunk) {
                         (Some(c), Some(_)) => {
-                            let fp = *ps.root_fp_map.entry(rk).or_insert_with(|| {
-                                let pre = ps
-                                    .base_pre
-                                    .entry(rk)
-                                    .or_insert_with(|| precompute_arb_base(&r.root.base));
-                                arb_root_fp(
-                                    r.root.base.roster.hash64,
-                                    r.root.base.avail,
-                                    r.root.base.necros,
-                                    &pre.turn,
-                                    n_scalars,
-                                )
-                            });
+                            let fp = ps.lru.root_fp_at(root_idx, &r.root.base, n_scalars);
                             let k = arb_t2_key(
                                 fp,
                                 &node_in,
@@ -9105,19 +9901,7 @@ fn prepare_batch_arb(
                     }));
                     let key = match (cache, &r.trunk) {
                         (Some(c), Some(_)) => {
-                            let fp = *ps.root_fp_map.entry(rk).or_insert_with(|| {
-                                let pre = ps
-                                    .base_pre
-                                    .entry(rk)
-                                    .or_insert_with(|| precompute_arb_base(&r.root.base));
-                                arb_root_fp(
-                                    r.root.base.roster.hash64,
-                                    r.root.base.avail,
-                                    r.root.base.necros,
-                                    &pre.turn,
-                                    n_scalars,
-                                )
-                            });
+                            let fp = ps.lru.root_fp_at(root_idx, &r.root.base, n_scalars);
                             let k = arb_t2_key(fp, &node_in, n_scalars, &b.kids_flat[kid_start..]);
                             if let Some(h) = c.get(k, value_prior_tau) {
                                 b.kids_flat.truncate(kid_start);
@@ -9132,38 +9916,7 @@ fn prepare_batch_arb(
                     keys.push(key);
                     b.kids_flat.len() - kid_start
                 };
-                let meta = if let Some(m) = ps.root_meta_map.get(&rk) {
-                    Arc::clone(m)
-                } else {
-                    let t0 = t0_cache.get_or_eval(
-                        r.root.base.roster,
-                        r.root.base.avail[0],
-                        r.root.base.avail[1],
-                        r.root.base.necros[0].def,
-                        r.root.base.necros[1].def,
-                    )?;
-                    let unfolded = if arb_folded {
-                        None
-                    } else {
-                        let pre = ps
-                            .base_pre
-                            .entry(rk)
-                            .or_insert_with(|| precompute_arb_base(&r.root.base));
-                        Some(Box::new(ArbTurnUnfolded {
-                            rboard: pre.turn.rboard.map(i32::from),
-                            rterr: pre.turn.rterr.map(i32::from),
-                        }))
-                    };
-                    let m = Arc::new(ArbTurnMeta {
-                        unfolded,
-                        t0,
-                        roster_hash64: r.root.base.roster.hash64,
-                        avail: r.root.base.avail,
-                        necros: r.root.base.necros,
-                    });
-                    ps.root_meta_map.insert(rk, Arc::clone(&m));
-                    m
-                };
+                let meta = ps.lru.meta_at(root_idx, &r.root.base, arb_folded, t0_cache)?;
                 let src = match &r.trunk {
                     Some(t) => {
                         computed.push(None);
@@ -9175,12 +9928,8 @@ fn prepare_batch_arb(
                             row
                         } else {
                             T1_SRC[1].fetch_add(1, Relaxed);
-                            let pre = ps
-                                .base_pre
-                                .entry(rk)
-                                .or_insert_with(|| precompute_arb_base(&r.root.base));
                             arb.push_t1_row(
-                                &pre.turn,
+                                &ps.lru.slot(root_idx).pre.turn,
                                 Arc::clone(&meta.t0),
                                 &mut b.rscal,
                                 n_scalars,
@@ -9198,29 +9947,25 @@ fn prepare_batch_arb(
                 arb.push_t2_row(meta, &node_in, &mut b.nscal, n_scalars);
                 b.kids_len.push(kid_count as u32);
             }
+            for &i in &live_val_only {
+                let s = states[i];
+                let (idx, _) = ps.lru.get_or_insert(&s.base);
+                let meta = ps.lru.meta_at(idx, &s.base, arb_folded, t0_cache)?;
+                arb.push_t1_row(
+                    &ps.lru.slot(idx).pre.turn,
+                    Arc::clone(&meta.t0),
+                    &mut b.rscal,
+                    n_scalars,
+                );
+                b.n1 += 1;
+            }
             Ok(())
         })();
 
-        ps.base_pre.clear();
-        ps.root_fp_map.clear();
-        ps.root_meta_map.clear();
         ps.root_row_map.clear();
         res
     })?;
 
-    for &i in &live_val_only {
-        let s = states[i];
-        let turn = arb_turn_inputs(&s.base);
-        let t0 = t0_cache.get_or_eval(
-            s.base.roster,
-            s.base.avail[0],
-            s.base.avail[1],
-            s.base.necros[0].def,
-            s.base.necros[1].def,
-        )?;
-        arb.push_t1_row(&turn, t0, &mut b.rscal, n_scalars);
-        b.n1 += 1;
-    }
     b.n1_val_only = live_val_only.len();
     b.arb = Some(arb);
 
@@ -9244,19 +9989,53 @@ fn enqueue_on(q: &Queue, batch: Batch, out: Outs) -> Arc<ReplySlot> {
 fn enqueue_on_with(q: &Queue, batch: Batch, out: Outs, single_us: u64) -> Arc<ReplySlot> {
     let (tx, slot) = ReplySlot::new();
     let rows = batch.rows();
+    let n1 = batch.n1;
+    let n2 = batch.n2();
     let single_gather = single_us > 0 && q.sessions.load(Relaxed) <= 1;
+    let now = Instant::now();
+    let t1_cap = {
+        let mb = q.t1_max_b.load(Relaxed);
+        if mb > 0 { mb.min(MAX_ROWS) } else { MAX_ROWS }
+    };
+    let eff_t1_target = t1_coalesce_target().max(1).min(t1_cap);
     let wake = {
         let mut g = q.q.lock().unwrap_or_else(|p| p.into_inner());
         q.enq_rows.fetch_add(rows as u64, Relaxed);
         g.queued_rows += rows;
-        g.jobs.push_back(Job { batch, out, tx });
-        if g.gather_waiters > 0 {
-            let busy = q.busy.load(Acquire);
-            (pipe_on() && busy == 0 && !single_gather)
-                || g.queued_rows >= g.gather_target
-                || g.queued_rows >= MAX_ROWS
+        if n1 > 0 {
+            g.queued_n1 += n1;
+            g.t1_jobs.push_back(Job {
+                batch,
+                out,
+                tx,
+                enqueued_at: now,
+            });
+            if g.t1_waiters > 0 {
+                g.queued_n1 >= g.t1_gather_target || t1_gather_us() == 0
+            } else if g.gather_waiters > 0 {
+                t1_gather_us() == 0 || g.queued_n1 >= eff_t1_target || g.idle_waiters > 0
+            } else {
+                g.idle_waiters > 0
+            }
         } else {
-            g.idle_waiters > 0
+            g.queued_t2_only += n2;
+            g.t2_jobs.push_back(Job {
+                batch,
+                out,
+                tx,
+                enqueued_at: now,
+            });
+            if g.t1_waiters > 0 {
+                // Pure-T2 never stalls behind a runner waiting on T1 coalescing.
+                true
+            } else if g.gather_waiters > 0 {
+                let busy = q.busy.load(Acquire);
+                (pipe_on() && busy == 0 && !single_gather)
+                    || g.queued_t2_only >= g.gather_target
+                    || g.queued_t2_only >= MAX_ROWS
+            } else {
+                g.idle_waiters > 0
+            }
         }
     };
     if wake {
@@ -9404,6 +10183,14 @@ impl OrtLatticeEval {
                 )?;
                 if shared_hs.is_none() {
                     shared_hs = sh;
+                }
+                if runner_idx == 0 {
+                    if let Some(&max_b1) = gr.g1_rows.last() {
+                        queue.t1_max_b.store(max_b1, Relaxed);
+                    }
+                    let buckets: Vec<(usize, usize)> =
+                        gr.g2.iter().map(|g| (g.rows, g.kids)).collect();
+                    let _ = queue.t2_buckets.set(buckets);
                 }
                 (PlainSessions::lazy(plain_cfg.clone()), Some(gr))
             } else {
@@ -11806,6 +12593,7 @@ mod tests {
                                 batch: pb.batch,
                                 out: pb.out,
                                 tx,
+                                enqueued_at: Instant::now(),
                             });
                         } else {
                             // On pass 1 every trunk-bearing req must hit cache!
@@ -11995,7 +12783,12 @@ mod tests {
         assert_eq!(Arc::strong_count(&tr), 2);
 
         let (tx, slot) = ReplySlot::new();
-        let mut jobs = vec![Job { batch, out, tx }];
+        let mut jobs = vec![Job {
+            batch,
+            out,
+            tx,
+            enqueued_at: Instant::now(),
+        }];
         let mut sizes = Vec::new();
         let mut txs = Vec::new();
         let mut recycled = Vec::new();
@@ -12796,6 +13589,7 @@ mod tests {
                 batch: pb.batch,
                 out: pb.out,
                 tx,
+                enqueued_at: Instant::now(),
             });
         }
 
@@ -12996,6 +13790,7 @@ mod tests {
                 batch: take(&mut pool[w].0),
                 out: take(&mut pool[w].1),
                 tx,
+                enqueued_at: Instant::now(),
             });
         }
         merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
@@ -13090,7 +13885,12 @@ mod tests {
                         fill_opt_job(&mut b, w, round);
                         let (tx, sl) = ReplySlot::new();
                         opt_slots.push(sl);
-                        jobs.push(Job { batch: b, out: o, tx });
+                        jobs.push(Job {
+                            batch: b,
+                            out: o,
+                            tx,
+                            enqueued_at: Instant::now(),
+                        });
                     }
                     let tm = Instant::now();
                     merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
@@ -13259,7 +14059,12 @@ mod tests {
                         fill_opt_job(&mut b, w, round);
                         let (tx, sl) = ReplySlot::new();
                         opt_slots.push(sl);
-                        jobs.push(Job { batch: b, out: o, tx });
+                        jobs.push(Job {
+                            batch: b,
+                            out: o,
+                            tx,
+                            enqueued_at: Instant::now(),
+                        });
                     }
                     let tm = Instant::now();
                     merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut recycled, &mut all);
@@ -13745,6 +14550,7 @@ mod tests {
             batch: pb16.batch,
             out: pb16.out,
             tx,
+            enqueued_at: Instant::now(),
         }];
         let mut sizes = Vec::new();
         let mut txs = Vec::new();
@@ -14171,7 +14977,7 @@ mod tests {
         assert_eq!(default_cg_buckets("LATTICE_CG1", true), vec![32, 64, 128, 256]);
         assert_eq!(
             default_cg_buckets("LATTICE_CG2", true),
-            vec![32, 64, 128, 192, 256, 384]
+            vec![64, 128, 192, 256, 384]
         );
         assert_eq!(
             default_cg_buckets("LATTICE_CG2", false),
@@ -14845,6 +15651,7 @@ mod tests {
                     batch: b,
                     out: Outs::default(),
                     tx,
+                    enqueued_at: Instant::now(),
                 },
                 sl,
             )
@@ -15677,6 +16484,246 @@ mod tests {
             necro_delta > 1e-4,
             "s22 model must respond to non-basic Necro stat differences (got {necro_delta})"
         );
+    }
+
+    #[test]
+    fn t2_cache_f16_roundtrip_and_parity() {
+        let cache = T2Cache::with_mb(4);
+        assert_eq!(
+            cache.cap,
+            ((4usize << 20) * 4 / 5 / size_of::<u16>() / 2 / CACHE_SHARDS).min(u32::MAX as usize)
+        );
+        let mut rng = ChaCha8Rng::seed_from_u64(0x7432_6631);
+        let values: Vec<f32> = (0..128).map(|_| rng.gen::<f32>()).collect();
+        let logits: Vec<f32> = (0..128).map(|_| rng.gen_range(-8.0f32..8.0f32)).collect();
+        let src = ExpandOut {
+            logits: logits.clone(),
+            values: values.clone(),
+            value: 0.612_345_67,
+            energy: -3.251_234_5,
+            trunk: None,
+        };
+        let k4 = 0x1111_2222_3333_4444_5555_6666_7777_8888u128;
+        assert!(cache.get(k4, 0.0).is_none());
+        cache.put(k4, &src, 0.0);
+        let got4 = cache.get(k4, 0.0).expect("cache hit (tau=0)");
+        assert_eq!(got4.value.to_bits(), src.value.to_bits());
+        assert_eq!(got4.energy.to_bits(), src.energy.to_bits());
+        assert_eq!(got4.values.len(), values.len());
+        assert_eq!(got4.logits.len(), logits.len());
+        let max_v_err = got4
+            .values
+            .iter()
+            .zip(&values)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_v_err < 5e-4,
+            "f16 round-trip value error {max_v_err} >= 5e-4 on [0, 1]"
+        );
+        let max_l_err = got4
+            .logits
+            .iter()
+            .zip(&logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_l_err < 5e-3, "f16 round-trip logit error {max_l_err}");
+
+        // With `tau > 0`, only `values` are stored (4x denser) and `logits = values / tau`,
+        // plus NaN energy round-trips cleanly.
+        let src_nan = ExpandOut {
+            logits: Vec::new(),
+            values: values.clone(),
+            value: 0.42,
+            energy: f32::NAN,
+            trunk: None,
+        };
+        let kvp = 0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000u128;
+        cache.put(kvp, &src_nan, 100.0);
+        let got_vp = cache.get(kvp, 100.0).expect("cache hit (tau=100)");
+        assert_eq!(got_vp.value.to_bits(), src_nan.value.to_bits());
+        assert!(got_vp.energy.is_nan());
+        for (&v, &l) in got_vp.values.iter().zip(&got_vp.logits) {
+            assert_eq!(l.to_bits(), (v / 100.0).to_bits());
+        }
+    }
+
+    #[test]
+    fn t1_coalescing_and_pure_t2_bypass() {
+        let q = Arc::new(Queue::default());
+        q.sessions.store(2, Relaxed);
+        q.t1_max_b.store(256, Relaxed);
+
+        let mk_t1 = |rows: usize| {
+            let mut b = Batch::default();
+            b.n1 = rows;
+            b
+        };
+        let mk_t2 = |rows: usize, kids: usize| {
+            let mut b = Batch::default();
+            b.kids_len.resize(rows, (kids / rows.max(1)) as u32);
+            b.kids_flat.resize(kids, 0);
+            b
+        };
+
+        // 1. Sub-target T1 job held in queue while pure-T2 job dispatches immediately!
+        let _s_t1_a = enqueue_on(&q, mk_t1(40), Outs::default());
+        let _s_t2 = enqueue_on(&q, mk_t2(64, 1024), Outs::default());
+        let mut popped = Vec::new();
+        assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 50_000, true));
+        assert_eq!(popped.len(), 1);
+        assert_eq!(popped[0].batch.n1, 0, "pure-T2 must bypass T1 coalescing");
+        assert_eq!(popped[0].batch.n2(), 64);
+        finish_batch_on_queue(&q, 0);
+
+        // 2. Additional T1 jobs reaching target (40 + 80 + 80 = 200 >= 192) coalesce & fire immediately.
+        let _s_t1_b = enqueue_on(&q, mk_t1(80), Outs::default());
+        let _s_t1_c = enqueue_on(&q, mk_t1(80), Outs::default());
+        let t0 = Instant::now();
+        assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 50_000, true));
+        assert!(t0.elapsed() < Duration::from_millis(20));
+        let sum_n1: usize = popped.iter().map(|j| j.batch.n1).sum();
+        assert_eq!(sum_n1, 200);
+        finish_batch_on_queue(&q, 0);
+
+        // 3. Queue close wakes a sub-target T1 job immediately with zero hang.
+        let _s_t1_tail = enqueue_on(&q, mk_t1(12), Outs::default());
+        {
+            let _g = q.q.lock().unwrap();
+            q.closed.store(true, Release);
+        }
+        q.cv.notify_all();
+        let t1 = Instant::now();
+        assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 50_000, true));
+        assert!(t1.elapsed() < Duration::from_millis(20));
+        assert_eq!(popped.len(), 1);
+        assert_eq!(popped[0].batch.n1, 12);
+        finish_batch_on_queue(&q, 0);
+        assert!(!pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 50_000, true));
+    }
+
+    #[test]
+    fn t2_bucket_aligned_popping() {
+        let buckets = [(64, 4096), (128, 8192), (192, 12288), (256, 16384), (384, 24576)];
+        // Small b64/b128 buckets must NOT prematurely chop multi-job waves.
+        assert!(!should_stop_t2_bucket_align(58, 2000, 58, 2000, &buckets));
+        assert!(!should_stop_t2_bucket_align(116, 4000, 58, 2000, &buckets));
+        // At >=85% of b192 (174 >= 163.2), pushing to 232 > 192 stops cleanly.
+        assert!(should_stop_t2_bucket_align(174, 6000, 58, 2000, &buckets));
+        // Below 85% of b192 (150 < 163.2), pushing to 200 still allowed.
+        assert!(!should_stop_t2_bucket_align(150, 6000, 50, 2000, &buckets));
+        // Kid-based >=85% of b256 (14000 >= 13926.4), pushing over 16384 stops cleanly.
+        assert!(should_stop_t2_bucket_align(180, 14_000, 40, 3_000, &buckets));
+
+        // End-to-end queue test: four 58-row T2 jobs split as [174] (3 jobs -> b192) + [58] (1 job).
+        let q = Arc::new(Queue::default());
+        q.sessions.store(2, Relaxed);
+        let _ = q.t2_buckets.set(buckets.to_vec());
+        let mk_t2 = |rows: usize, kids: usize| {
+            let mut b = Batch::default();
+            b.kids_len.resize(rows, (kids / rows) as u32);
+            b.kids_flat.resize(kids, 0);
+            b
+        };
+        let _s1 = enqueue_on(&q, mk_t2(58, 2000), Outs::default());
+        let _s2 = enqueue_on(&q, mk_t2(58, 2000), Outs::default());
+        let _s3 = enqueue_on(&q, mk_t2(58, 2000), Outs::default());
+        let _s4 = enqueue_on(&q, mk_t2(58, 2000), Outs::default());
+        let mut popped = Vec::new();
+        assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 0, true));
+        assert_eq!(popped.len(), 3, "should stop at 174 rows (b192) before spilling to b256");
+        finish_batch_on_queue(&q, 0);
+        assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 0, true));
+        assert_eq!(popped.len(), 1);
+        assert_eq!(popped[0].batch.n2(), 58);
+    }
+
+    #[test]
+    fn arb_base_lru_identity_and_isolation() {
+        let mut lru = ArbBaseLru::default();
+        let s0 = MinionsState::with_bid(3);
+        let (idx0, hit0) = lru.get_or_insert(&s0);
+        assert!(!hit0);
+        let (idx1, hit1) = lru.get_or_insert(&s0);
+        assert!(hit1 && idx0 == idx1);
+        let fp0 = lru.root_fp_at(idx0, &s0, N_GLOBAL_SCALARS);
+        assert_eq!(lru.root_fp_at(idx0, &s0, N_GLOBAL_SCALARS), fp0);
+
+        // Mutating any turn-start state field must miss rather than alias.
+        let mut s_money = s0.clone();
+        s_money.money[0] += 1;
+        assert!(!lru.get_or_insert(&s_money).1);
+
+        let mut s_turn = s0.clone();
+        s_turn.turn += 1;
+        assert!(!lru.get_or_insert(&s_turn).1);
+
+        let mut s_water = s0.clone();
+        s_water.water |= 1u128 << 5;
+        assert!(!lru.get_or_insert(&s_water).1);
+
+        let mut s_necro = s0.clone();
+        s_necro.necros[0] = NECRO_ARCANE;
+        assert!(!lru.get_or_insert(&s_necro).1);
+
+        let mut s_avail = s0.clone();
+        s_avail.avail[0] ^= 1u32 << 2;
+        assert!(!lru.get_or_insert(&s_avail).1);
+
+        // Original `s0` still hits cleanly in the 64-entry LRU.
+        assert!(lru.get_or_insert(&s0).1);
+    }
+
+    #[test]
+    fn trt_arch_sig_and_parallel_timing_copy() {
+        assert_eq!(
+            trt_arch_sig(25, N_GLOBAL_SCALARS, NET_SLOTS_ARB, true, true, 48, D_UNIT, false),
+            "arbf48_s22_k67_d15"
+        );
+        assert_eq!(
+            trt_arch_sig(25, N_GLOBAL_SCALARS, NET_SLOTS_ARB, true, true, 48, D_UNIT, true),
+            "arbf48_s22_k67_d15_i8"
+        );
+        assert_eq!(
+            trt_arch_sig(25, N_GLOBAL_SCALARS_S18, NET_SLOTS_ARB, true, false, 128, D_UNIT_LEGACY, false),
+            "arb_s18_k67"
+        );
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = temp_dir().join(format!("lattice_ort_tc_merge_{}_{stamp}", process_id()));
+        let shared = root.join("shared");
+        create_dir_all(&shared).unwrap();
+        assert!(!dir_has_timing_file(&shared));
+        write_file(shared.join("cache_sm89.timing"), b"seed").unwrap();
+        assert!(dir_has_timing_file(&shared));
+
+        let (s1, s2) = build_cold_static_parallel(
+            2,
+            &|i, td| {
+                let d = td.expect("temp timing dir");
+                assert!(d.join("cache_sm89.timing").is_file());
+                if i == 1 {
+                    write_file(d.join("cache_sm89.timing"), b"larger_timing_blob_12345")?;
+                }
+                Ok(i)
+            },
+            2,
+            &|j, td| {
+                let d = td.expect("temp timing dir");
+                assert!(d.join("cache_sm89.timing").is_file());
+                Ok(j + 10)
+            },
+            2,
+            Some(&shared),
+        )
+        .unwrap();
+        assert_eq!(s1, vec![0, 1]);
+        assert_eq!(s2, vec![10, 11]);
+        let merged = read_to_string(shared.join("cache_sm89.timing")).unwrap();
+        assert_eq!(merged, "larger_timing_blob_12345");
+        let _ = remove_dir_all(&root);
     }
 }
 

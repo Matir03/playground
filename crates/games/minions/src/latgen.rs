@@ -90,6 +90,7 @@ use crate::stepsp::{
 use crate::t2route;
 use crate::tally::flush as flush_tally;
 use crate::tier1::{edge_v, Need1, T1Params, Tier1, Visit};
+use crate::turn::TurnSpec;
 use crate::units::{
     sample_roster, NecroKind, NecroSpec, RosterKind, RosterRef, MAX_ROSTER_SLOTS, NECRO_ARCANE,
     NECRO_BASIC, NECRO_CATALOG,
@@ -2240,6 +2241,8 @@ enum Task {
         /// Remaining queued keys for the same turn start (`lat.start`), run sequentially in this slot
         /// so `lat.trunk` and `T2Cache` entries stay hot without concurrent miss races.
         group_keys: Vec<Key>,
+        /// Optional complete `TurnSpec` witness shared across keys of this turn start (`reach_with_witness`).
+        group_witness: Option<TurnSpec>,
         /// Wall-clock start time for the per-search `rooted_search_max_secs` straggler cap.
         started_at: Instant,
     },
@@ -2886,10 +2889,13 @@ fn lat_of(task: &Task, t1: u32) -> &Lattice {
 /// to reuse the turn start's Tier-1 `Trunk` and keep `T2Cache` entries hot. When the shared pool runs low
 /// near the tail of the phase, remaining keys are split back into the pool carrying `trunk` so stealing
 /// workers reuse the computed Tier-1 trunk with zero duplicate trunk evals.
+type RootedQueued = (StepState, Key, Stage, Option<TurnSpec>);
+
 struct RootedGroup {
     start: StepState,
     keys: Vec<Key>,
     trunk: Option<Trunk>,
+    witness: Option<TurnSpec>,
 }
 
 /// Shared rooted-phase work queue with lock-free queue-length and remaining-key counters for
@@ -2983,9 +2989,9 @@ struct Worker<'a> {
     collect: Option<Vec<StepState>>,
     /// The search phase: games start from these.
     pool: Option<&'a Mutex<Vec<StepState>>>,
-    /// The tier-2 phase's queue `(turn start, node key, node stage)`, and when it stops
-    /// starting searches.
-    rooted_q: Option<&'a Mutex<Vec<(StepState, Key, Stage)>>>,
+    /// The tier-2 phase's queue `(turn start, node key, node stage, optional TurnSpec witness)`,
+    /// and when it stops starting searches.
+    rooted_q: Option<&'a Mutex<Vec<RootedQueued>>>,
     /// Grouped rooted pool (by turn start) used by `rooted_phase` for trunk + `T2Cache` locality
     /// and tail work-stealing.
     rooted_pool: Option<&'a RootedPool>,
@@ -4494,47 +4500,51 @@ impl Worker<'_> {
                 r,
                 tw,
                 group_keys,
+                group_witness,
                 started_at,
             } => {
-                if self.cfg.rooted_search_max_secs > 0.0
-                    && started_at.elapsed().as_secs_f64() >= self.cfg.rooted_search_max_secs
-                {
-                    self.c.rooted_done.fetch_add(1, Relaxed);
-                    self.c.rooted_abandoned.fetch_add(1, Relaxed);
-                    self.c.rooted_timed_out.fetch_add(1, Relaxed);
-                    let next = self.next_rooted_after(lat, group_keys)?;
-                    return Ok(Next::Replace(next.into_iter().collect()));
-                }
-                let mut needs = Vec::new();
-                let twin_params = tw.filter(|t| t.1 != self.cfg.rooted.inflight).map(|t| {
-                    let mut p = self.cfg.rooted.clone();
-                    p.inflight = t.1;
-                    p
-                });
-                if !lat.advance_rooted(
-                    r,
-                    twin_params.as_ref().unwrap_or(&self.cfg.rooted),
-                    &mut needs,
-                )? {
-                    if self.cfg.rooted_search_max_secs > 0.0
-                        && started_at.elapsed().as_secs_f64() >= self.cfg.rooted_search_max_secs
-                    {
-                        self.c.rooted_done.fetch_add(1, Relaxed);
-                        self.c.rooted_abandoned.fetch_add(1, Relaxed);
-                        self.c.rooted_timed_out.fetch_add(1, Relaxed);
-                        let next = self.next_rooted_after(lat, group_keys)?;
-                        return Ok(Next::Replace(next.into_iter().collect()));
+                let mut timed_out = self.cfg.rooted_search_max_secs > 0.0
+                    && started_at.elapsed().as_secs_f64() >= self.cfg.rooted_search_max_secs;
+                if !timed_out {
+                    let mut needs = Vec::new();
+                    let twin_params = tw.filter(|t| t.1 != self.cfg.rooted.inflight).map(|t| {
+                        let mut p = self.cfg.rooted.clone();
+                        p.inflight = t.1;
+                        p
+                    });
+                    if !lat.advance_rooted(
+                        r,
+                        twin_params.as_ref().unwrap_or(&self.cfg.rooted),
+                        &mut needs,
+                    )? {
+                        timed_out = self.cfg.rooted_search_max_secs > 0.0
+                            && started_at.elapsed().as_secs_f64()
+                                >= self.cfg.rooted_search_max_secs;
+                        if !timed_out {
+                            return Ok(Next::Wait(
+                                needs
+                                    .into_iter()
+                                    .map(|n| match n {
+                                        Need::Expand(n) => Req::Expand { t1: NONE, n },
+                                        Need::Value(n) => Req::LatValue { n },
+                                        _ => unreachable!("searches only hand out requests"),
+                                    })
+                                    .collect(),
+                            ));
+                        }
                     }
-                    return Ok(Next::Wait(
-                        needs
-                            .into_iter()
-                            .map(|n| match n {
-                                Need::Expand(n) => Req::Expand { t1: NONE, n },
-                                Need::Value(n) => Req::LatValue { n },
-                                _ => unreachable!("searches only hand out requests"),
-                            })
-                            .collect(),
-                    ));
+                }
+                if timed_out {
+                    self.c.rooted_timed_out.fetch_add(1, Relaxed);
+                    r.abandoned = true;
+                    // Recover valid descents already completed before timeout instead of discarding them.
+                    if r.record.is_none() && !r.sinks().is_empty() {
+                        r.record = lat.rooted_record_from(r.at, r.sinks(), &self.cfg.rooted, false);
+                        if self.cfg.rooted.mean_too && r.record_mean.is_none() {
+                            r.record_mean =
+                                lat.rooted_record_from(r.at, r.sinks(), &self.cfg.rooted, true);
+                        }
+                    }
                 }
                 if let (Some((id, inf)), Some(w)) = (*tw, self.twin_w.as_mut()) {
                     let rec = r.record.as_ref();
@@ -4550,7 +4560,7 @@ impl Worker<'_> {
                     writeln!(w, "{j}")?;
                     if inf != self.cfg.rooted.inflight {
                         // a twin: only its log line, no training records
-                        let next = self.next_rooted_after(lat, group_keys)?;
+                        let next = self.next_rooted_after(lat, group_keys, *group_witness)?;
                         return Ok(Next::Replace(next.into_iter().collect()));
                     }
                 }
@@ -4601,14 +4611,15 @@ impl Worker<'_> {
                     // next one when it ends (no pile-up of passes).
                     let mut next: Vec<Task> = Vec::new();
                     if self.cfg.rank_visits == 0 || sinks.is_empty() {
-                        next.extend(self.next_rooted_after(lat, group_keys)?);
+                        next.extend(self.next_rooted_after(lat, group_keys, *group_witness)?);
                     } else {
                         if !group_keys.is_empty() {
                             if let Some(pool) = self.rooted_pool {
                                 pool.push_one(RootedGroup {
                                     start: lat.start.clone(),
-                                    keys: mem::take(group_keys),
+                                    keys: take(group_keys),
                                     trunk: lat.trunk.clone(),
+                                    witness: *group_witness,
                                 });
                             }
                         }
@@ -4666,7 +4677,7 @@ impl Worker<'_> {
                 if let (Some(rec), Some(w)) = (r.record_mean.take(), self.t2m.as_mut()) {
                     encode_t2(&lat.start, &rec, w, self.cfg.lview, self.lview_v2)?;
                 }
-                let next = self.next_rooted_after(lat, group_keys)?;
+                let next = self.next_rooted_after(lat, group_keys, *group_witness)?;
                 Ok(Next::Replace(next.into_iter().collect()))
             }
         }
@@ -4707,12 +4718,13 @@ impl Worker<'_> {
         &mut self,
         lat: &mut Lattice,
         group_keys: &mut Vec<Key>,
+        group_witness: Option<TurnSpec>,
     ) -> Result<Option<Task>> {
         if !group_keys.is_empty() {
             let start = lat.start.clone();
             let trunk = lat.trunk.take();
-            let keys = mem::take(group_keys);
-            if let Some(t) = self.start_rooted_from_group(start, keys, trunk)? {
+            let keys = take(group_keys);
+            if let Some(t) = self.start_rooted_from_group(start, keys, trunk, group_witness)? {
                 return Ok(Some(t));
             }
         }
@@ -4725,6 +4737,7 @@ impl Worker<'_> {
         start: StepState,
         mut group_keys: Vec<Key>,
         trunk: Option<Trunk>,
+        witness: Option<TurnSpec>,
     ) -> Result<Option<Task>> {
         while let Some(key) = group_keys.pop() {
             if self.deadline.is_some_and(|d| Instant::now() >= d) {
@@ -4737,7 +4750,7 @@ impl Worker<'_> {
             if lat.terminal.is_some() {
                 continue;
             }
-            match lat.reach(key)? {
+            match lat.reach_with_witness(&key, witness.as_ref())? {
                 Some(at) => {
                     let mut tw = None;
                     if let Some(infs) = rooted_twin() {
@@ -4746,12 +4759,13 @@ impl Worker<'_> {
                         tw = Some((id, self.cfg.rooted.inflight));
                         for &inf in infs {
                             let mut l2 = self.make_rooted_lattice(start.clone(), trunk.clone())?;
-                            if let Some(at2) = l2.reach(key)? {
+                            if let Some(at2) = l2.reach_with_witness(&key, witness.as_ref())? {
                                 self.twin.push(Task::Rooted {
                                     lat: l2,
                                     r: Rooted::new(at2),
                                     tw: Some((id, inf)),
                                     group_keys: Vec::new(),
+                                    group_witness: None,
                                     started_at: Instant::now(),
                                 });
                             }
@@ -4762,6 +4776,7 @@ impl Worker<'_> {
                         r: Rooted::new(at),
                         tw,
                         group_keys,
+                        group_witness: witness,
                         started_at: Instant::now(),
                     }));
                 }
@@ -4798,6 +4813,7 @@ impl Worker<'_> {
                 lat,
                 r,
                 group_keys,
+                group_witness,
                 ..
             } = t
             {
@@ -4812,11 +4828,13 @@ impl Worker<'_> {
                 }
                 let start = lat.start.clone();
                 let trunk = lat.trunk.clone();
+                let witness = *group_witness;
                 for key in group_keys.drain(..) {
                     donated.push(RootedGroup {
                         start: start.clone(),
                         keys: vec![key],
                         trunk: trunk.clone(),
+                        witness,
                     });
                 }
             }
@@ -4840,7 +4858,9 @@ impl Worker<'_> {
                 let Some(grp) = pool.pop() else {
                     return Ok(None);
                 };
-                if let Some(t) = self.start_rooted_from_group(grp.start, grp.keys, grp.trunk)? {
+                if let Some(t) =
+                    self.start_rooted_from_group(grp.start, grp.keys, grp.trunk, grp.witness)?
+                {
                     return Ok(Some(t));
                 }
             }
@@ -4852,14 +4872,14 @@ impl Worker<'_> {
             if self.deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
-            let Some((s, key, _stage)) = q.lock().unwrap().pop() else {
+            let Some((s, key, _stage, witness)) = q.lock().unwrap().pop() else {
                 return Ok(None);
             };
             let mut lat = self.make_rooted_lattice(s, None)?;
             if lat.terminal.is_some() {
                 continue;
             }
-            match lat.reach(key)? {
+            match lat.reach_with_witness(&key, witness.as_ref())? {
                 Some(at) => {
                     let mut tw = None;
                     if let Some(infs) = rooted_twin() {
@@ -4868,12 +4888,13 @@ impl Worker<'_> {
                         tw = Some((id, self.cfg.rooted.inflight));
                         for &inf in infs {
                             let mut l2 = self.make_rooted_lattice(lat.start.clone(), None)?;
-                            if let Some(at2) = l2.reach(key)? {
+                            if let Some(at2) = l2.reach_with_witness(&key, witness.as_ref())? {
                                 self.twin.push(Task::Rooted {
                                     lat: l2,
                                     r: Rooted::new(at2),
                                     tw: Some((id, inf)),
                                     group_keys: Vec::new(),
+                                    group_witness: None,
                                     started_at: Instant::now(),
                                 });
                             }
@@ -4884,6 +4905,7 @@ impl Worker<'_> {
                         r: Rooted::new(at),
                         tw,
                         group_keys: Vec::new(),
+                        group_witness: None,
                         started_at: Instant::now(),
                     }));
                 }
@@ -6149,11 +6171,12 @@ impl Worker<'_> {
                 .filter(|&&(_, d)| d && self.rng.gen::<f64>() < f)
                 .map(|&(n, _)| n)
                 .collect();
+            let wit = Some(*lat.nodes[at as usize].state().done());
             self.c.rooted_queued.fetch_add(nodes.len() as u64, Relaxed);
             let mut q = q.lock().unwrap();
             for n in nodes {
                 let nd = &lat.nodes[n as usize];
-                q.push((lat.start.clone(), nd.key, nd.stage));
+                q.push((lat.start.clone(), nd.key, nd.stage, wit));
             }
         }
         if let Some(c) = t1.nodes[0]
@@ -6213,6 +6236,7 @@ impl Worker<'_> {
         }
         let a = self.rng.gen_range(0..nodes.len());
         let key = lat.nodes[nodes[a] as usize].key;
+        let wit = Some(*lat.nodes[target as usize].state().done());
         if let (true, Some(q)) = (self.cfg.rooted_frac > 0.0, self.rooted_q) {
             let f = self.cfg.rooted_frac;
             let rest: Vec<u32> = nodes
@@ -6225,7 +6249,7 @@ impl Worker<'_> {
             let mut q = q.lock().unwrap();
             for n in rest {
                 let nd = &lat.nodes[n as usize];
-                q.push((lat.start.clone(), nd.key, nd.stage));
+                q.push((lat.start.clone(), nd.key, nd.stage, wit));
             }
         }
         // From scratch, as the rooted phase searches.
@@ -6233,7 +6257,7 @@ impl Worker<'_> {
         if fresh.terminal.is_some() {
             return Ok(None);
         }
-        let Some(at) = fresh.reach(key)? else {
+        let Some(at) = fresh.reach_with_witness(&key, wit.as_ref())? else {
             self.c.rooted_unreached.fetch_add(1, Relaxed);
             return Ok(None);
         };
@@ -6907,11 +6931,12 @@ impl Worker<'_> {
                             )?;
                             let f = self.cfg.rooted_frac;
                             nodes.retain(|_| self.rng.gen::<f64>() < f);
+                            let wit = Some(*lat.nodes[target as usize].state().done());
                             self.c.rooted_queued.fetch_add(nodes.len() as u64, Relaxed);
                             let mut q = q.lock().unwrap();
                             for n in nodes {
                                 let nd = &lat.nodes[n as usize];
-                                q.push((lat.start.clone(), nd.key, nd.stage));
+                                q.push((lat.start.clone(), nd.key, nd.stage, wit));
                             }
                         }
                     }
@@ -8080,10 +8105,17 @@ fn req_is_t1(tasks: &[Task], ti: usize, r: &Req, all: bool, trunks: bool) -> boo
         Req::T1Value { n, .. } => all || *n != NONE,
         Req::T1Energy { .. } => false,
         Req::LatValue { .. } | Req::EvenBidValue => all,
-        // Only defer `Task::Search` (`t1 != NONE`) trunk-less expands, where Tier1 sets
-        // `busy = true`; `Task::Opening` (`t1 == NONE`) uses `ensure_expanded` without
-        // `busy` and would otherwise re-emit duplicate expands every round until overflow.
-        Req::Expand { t1, .. } => trunks && *t1 != NONE && lat_of(&tasks[ti], *t1).trunk.is_none(),
+        // Defer trunk-less expands for Search (`t1 != NONE`) and Rooted/Walk/Anchor
+        // (all of which set `node.busy = true` on `Need::Expand`). Only `Task::Opening`
+        // uses `ensure_expanded` without `busy` and would otherwise re-emit duplicate expands.
+        Req::Expand { t1, .. } => {
+            trunks
+                && match &tasks[ti] {
+                    Task::Opening { .. } => false,
+                    Task::Search { .. } => *t1 != NONE && lat_of(&tasks[ti], *t1).trunk.is_none(),
+                    _ => lat_of(&tasks[ti], *t1).trunk.is_none(),
+                }
+        }
     }
 }
 
@@ -8768,7 +8800,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         cfg.carryover_out.as_ref().map(|_| Mutex::new(Vec::new()));
     let carryover_out_ref = carryover_out.as_ref();
     let pool = &pool;
-    let rooted_q: Mutex<Vec<(StepState, Key, Stage)>> = Mutex::new(Vec::new());
+    let rooted_q: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
     let rooted_q = &rooted_q;
     let stop = Arc::new(AtomicBool::new(false));
     let t0 = Instant::now();
@@ -9575,7 +9607,7 @@ fn rooted_phase(
     lview_v2: bool,
     eval: Arc<dyn LatticeEval>,
     c: &GenCounters,
-    q: &Mutex<Vec<(StepState, Key, Stage)>>,
+    q: &Mutex<Vec<RootedQueued>>,
     t1_dir: &Path,
     t2_dir: &Path,
 ) -> Result<()> {
@@ -9590,20 +9622,22 @@ fn rooted_phase_with(
     arb_data: bool,
     eval: Arc<dyn LatticeEval>,
     c: &GenCounters,
-    q: &Mutex<Vec<(StepState, Key, Stage)>>,
+    q: &Mutex<Vec<RootedQueued>>,
     t1_dir: &Path,
     t2_dir: &Path,
 ) -> Result<()> {
     let (n, groups_vec) = {
         let mut raw = q.lock().unwrap();
         raw.shuffle(&mut ChaCha8Rng::seed_from_u64(cfg.seed ^ 0x7007));
-        let mut v: Vec<(StepState, Key)> = if cfg.rooted_per_t1 > 0.0 {
+        let mut v: Vec<(StepState, Key, Option<TurnSpec>)> = if cfg.rooted_per_t1 > 0.0 {
             let t1 = c.t1_records.load(Relaxed);
             let want = (cfg.rooted_per_t1 * t1 as f64).round() as usize;
             let queued_len = raw.len();
             if cfg.rooted_stage_balance {
-                let items: Vec<((StepState, Key), Stage)> =
-                    raw.drain(..).map(|(s, k, st)| ((s, k), st)).collect();
+                let items: Vec<((StepState, Key, Option<TurnSpec>), Stage)> = raw
+                    .drain(..)
+                    .map(|(s, k, st, wit)| ((s, k, wit), st))
+                    .collect();
                 let (selected, take, avail) = select_stage_balanced(items, want);
                 eprintln!(
                     "  tier-2 phase: target {want} nodes ({} per tier-1 record x {t1}) of {queued_len} queued [stage-balanced: fates {}/{}, moves {}/{}, spawns {}/{}]",
@@ -9622,10 +9656,10 @@ fn rooted_phase_with(
                     cfg.rooted_per_t1,
                 );
                 raw.truncate(want);
-                raw.drain(..).map(|(s, k, _)| (s, k)).collect()
+                raw.drain(..).map(|(s, k, _, wit)| (s, k, wit)).collect()
             }
         } else {
-            raw.drain(..).map(|(s, k, _)| (s, k)).collect()
+            raw.drain(..).map(|(s, k, _, wit)| (s, k, wit)).collect()
         };
         raw.shrink_to_fit();
         drop(raw);
@@ -9633,7 +9667,7 @@ fn rooted_phase_with(
         // so each worker slot runs a turn start's nodes sequentially: reusing `lat.trunk` across all
         // searches of that turn start and keeping `T2Cache` entries hot without concurrent miss races.
         let hasher = FixedState::with_seed(cfg.seed);
-        v.sort_by_cached_key(|(s, _)| {
+        v.sort_by_cached_key(|(s, _, _)| {
             let bk = s.base.key();
             let mut h = hasher.build_hasher();
             bk.hash(&mut h);
@@ -9643,19 +9677,24 @@ fn rooted_phase_with(
         });
         let total = v.len();
         let mut groups: Vec<RootedGroup> = Vec::new();
-        for (s, key) in v.drain(..) {
+        for (s, key, wit) in v.drain(..) {
             let same = groups.last().is_some_and(|g| {
                 g.start.flipped == s.flipped
                     && g.start.salt == s.salt
                     && g.start.base.key() == s.base.key()
             });
             if same {
-                groups.last_mut().expect("nonempty").keys.push(key);
+                let grp = groups.last_mut().expect("nonempty");
+                grp.keys.push(key);
+                if grp.witness.is_none() {
+                    grp.witness = wit;
+                }
             } else {
                 groups.push(RootedGroup {
                     start: s,
                     keys: vec![key],
                     trunk: None,
+                    witness: wit,
                 });
             }
         }
@@ -9906,7 +9945,7 @@ mod tests {
         select_stage_balanced, t1_batch_should_send, t1_quota_progress, terminal_winner_turn,
         var_early_mult_at, var_pool_quotas, CarriedGame, CarryoverMeta, ChunkWriter, DecidedState,
         EvenBidScreen, GenConfig, GenCounters, NecroMixRegime, Next, Req, RootedGroup, RootedPool,
-        Task, VarPoolConfig, VarRec, Worker, WorkerAbortGuard, ARB_BIN_VERSION,
+        Task, VarPoolConfig, VarRec, Worker, WorkerAbortGuard, RootedQueued, ARB_BIN_VERSION,
         CARRYOVER_FLAG_ARB_ROSTER, CARRYOVER_MAGIC, CARRYOVER_VERSION, DEFAULT_NECRO_MIX,
         DEFAULT_ROSTER_MIX, E_REC_BYTES, E_REC_BYTES_S16, HANDICAP_MEAN, MLA2_MAGIC,
         MLA2_REC_BYTES, MLAE_MAGIC, MLAE_REC_BYTES, MLRS_MAGIC, MLRS_REC_BYTES, MLRS_V1_REC_BYTES,
@@ -9920,8 +9959,8 @@ mod tests {
     };
     use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{
-        noisy_pick, ExpandOut, ExpandReq, Key, Lattice, LatticeEval, Pending, Rooted, RootedParams,
-        ValueOut, WalkParams, INHERIT_STATS, NONE,
+        noisy_pick, ExpandOut, ExpandReq, Key, Lattice, LatticeEval, Need, Pending, Rooted,
+        RootedParams, ValueOut, WalkParams, INHERIT_STATS, NONE,
     };
     use crate::lattice_ort::{
         eval_lview_v2, eval_lview_v2_opt, set_probe_arb_roster, set_probe_lview_v2,
@@ -10360,7 +10399,7 @@ mod tests {
         fs::create_dir_all(&t2_dir).unwrap();
         let c = GenCounters::default();
         let start = StepState::begin(&MinionsState::with_bid(3), 77);
-        let q = Mutex::new(vec![(start.clone(), Key::default(), start.stage)]);
+        let q = Mutex::new(vec![(start.clone(), Key::default(), start.stage, None)]);
         let mut wk = make_worker(&cfg, 3, true, 0, &t1_dir, &t2_dir, &c);
         wk.rooted_q = Some(&q);
         match wk.next_rooted().unwrap().expect("queued root") {
@@ -10435,6 +10474,7 @@ mod tests {
                 start: start.clone(),
                 keys: vec![Key::default(), Key::default(), Key::default(), Key::default()],
                 trunk: None,
+                witness: None,
             }],
             4,
         );
@@ -10449,10 +10489,13 @@ mod tests {
             "default match T1Params must skip root fv=2 energy under bp > 0"
         );
 
-        let (mut lat1, mut gk1) = match wk.next_rooted().unwrap().expect("first rooted task") {
+        let (mut lat1, mut gk1, gw1) = match wk.next_rooted().unwrap().expect("first rooted task") {
             Task::Rooted {
-                lat, group_keys, ..
-            } => (lat, group_keys),
+                lat,
+                group_keys,
+                group_witness,
+                ..
+            } => (lat, group_keys, group_witness),
             _ => panic!("expected Task::Rooted"),
         };
         assert!(lat1.spawn_inherit_buy_eval);
@@ -10466,7 +10509,7 @@ mod tests {
         let fake_trunk: Arc<[f16]> = Arc::from([f16::from_f32(1.0); 4]);
         lat1.trunk = Some(fake_trunk.clone());
         let task2 = wk
-            .next_rooted_after(&mut lat1, &mut gk1)
+            .next_rooted_after(&mut lat1, &mut gk1, gw1)
             .unwrap()
             .expect("second rooted task in same group");
         assert_eq!(pool.left(), 2);
@@ -10558,7 +10601,7 @@ mod tests {
 
         let start = StepState::begin(&MinionsState::with_bid(3), 91);
         let stage = start.stage;
-        let q = Mutex::new(vec![(start, Key::default(), stage); 6]);
+        let q = Mutex::new(vec![(start, Key::default(), stage, None); 6]);
         let eval = Arc::new(TrunkReuseEval {
             trunk: Arc::from([f16::from_f32(0.5); 8]),
             missing_trunk: AtomicUsize::new(0),
@@ -10749,9 +10792,35 @@ mod tests {
         let ex = Req::Expand { t1: 0, n: 0 };
         assert!(!req_is_t1(&tasks, 0, &ex, true, false));
         assert!(req_is_t1(&tasks, 0, &ex, true, true));
-        // Non-Search tasks (`t1 == NONE`, e.g. Task::Opening refill) must never be deferred.
-        let open_ex = Req::Expand { t1: NONE, n: 0 };
-        assert!(!req_is_t1(&tasks, 0, &open_ex, true, true));
+        // Task::Search with t1 == NONE must not defer; Task::Opening must never defer;
+        // Task::Rooted without trunk MUST defer when `trunks == true` (and stop once trunk arrives).
+        let none_ex = Req::Expand { t1: NONE, n: 0 };
+        assert!(!req_is_t1(&tasks, 0, &none_ex, true, true));
+        let st_open = StepState::begin(&MinionsState::with_bid(3), 506);
+        let lat_open = Lattice::new(st_open.clone()).unwrap();
+        let lat_rooted = Lattice::new(st_open).unwrap();
+        tasks.push(Task::Opening {
+            lat: lat_open,
+            at: 0,
+            left: 1,
+            v: 0.5,
+            even_bid: None,
+        });
+        tasks.push(Task::Rooted {
+            lat: lat_rooted,
+            r: Rooted::new(0),
+            tw: None,
+            group_keys: Vec::new(),
+            group_witness: None,
+            started_at: Instant::now(),
+        });
+        assert!(!req_is_t1(&tasks, 1, &none_ex, true, true));
+        assert!(!req_is_t1(&tasks, 2, &none_ex, true, false));
+        assert!(req_is_t1(&tasks, 2, &none_ex, true, true));
+        if let Task::Rooted { lat, .. } = &mut tasks[2] {
+            lat.trunk = Some(Arc::from([f16::from_f32(0.0); 4]));
+        }
+        assert!(!req_is_t1(&tasks, 2, &none_ex, true, true));
         if let Task::Search { t1, .. } = &mut tasks[0] {
             t1.lattice_mut(0).trunk = Some(Arc::from([f16::from_f32(0.0); 4]));
         }
@@ -10830,7 +10899,7 @@ mod tests {
         fs::create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(cfg.out.join("t1e")).unwrap();
 
-        let rooted_q: Mutex<Vec<(StepState, Key, Stage)>> = Mutex::new(Vec::new());
+        let rooted_q: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
         let c = GenCounters::default();
         let mut wk = make_worker(&cfg, 9, false, 0, &t1_dir, &t2_dir, &c);
         wk.rooted_q = Some(&rooted_q);
@@ -12808,7 +12877,7 @@ mod tests {
         fs::create_dir_all(cfg_dec.out.join("t2")).unwrap();
         fs::create_dir_all(cfg_dec.out.join("t1e")).unwrap();
         let c_dec = GenCounters::default();
-        let rq_dec: Mutex<Vec<(StepState, Key, Stage)>> = Mutex::new(Vec::new());
+        let rq_dec: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
         let mut wk_dec = make_worker(
             &cfg_dec,
             3,
@@ -12892,7 +12961,7 @@ mod tests {
             fs::create_dir_all(cfg_g.out.join("t2")).unwrap();
             fs::create_dir_all(cfg_g.out.join("t1e")).unwrap();
             let c_g = GenCounters::default();
-            let rq_g: Mutex<Vec<(StepState, Key, Stage)>> = Mutex::new(Vec::new());
+            let rq_g: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
             cfg_g.seed = 500 + seed;
             let mut wk_g = make_worker(
                 &cfg_g,
@@ -12945,7 +13014,7 @@ mod tests {
         fs::create_dir_all(cfg_cmp.out.join("t2")).unwrap();
         fs::create_dir_all(cfg_cmp.out.join("t1e")).unwrap();
         let c_cmp = GenCounters::default();
-        let rq_cmp: Mutex<Vec<(StepState, Key, Stage)>> = Mutex::new(Vec::new());
+        let rq_cmp: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
         let mut wk_cmp = make_worker(
             &cfg_cmp,
             3,
@@ -13179,7 +13248,7 @@ mod tests {
             fs::create_dir_all(cfg.out.join("t1")).unwrap();
             fs::create_dir_all(cfg.out.join("t2")).unwrap();
             let c = GenCounters::default();
-            let rq: Mutex<Vec<(StepState, Key, Stage)>> = Mutex::new(Vec::new());
+            let rq: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
             let mut wk = make_worker(
                 &cfg,
                 3,
@@ -13228,7 +13297,7 @@ mod tests {
         fs::create_dir_all(cfg.out.join("t1")).unwrap();
         fs::create_dir_all(cfg.out.join("t2")).unwrap();
         let c = GenCounters::default();
-        let rq: Mutex<Vec<(StepState, Key, Stage)>> = Mutex::new(Vec::new());
+        let rq: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
         let mut wk = make_worker(&cfg, 3, false, 0, &cfg.out.join("t1"), &cfg.out.join("t2"), &c);
         wk.rooted_q = Some(&rq);
         let mut t1 = Tier1::new(StepState::begin(&pos_early, 73), wk.t1_params());
@@ -16237,6 +16306,7 @@ mod tests {
             r: Rooted::new(0),
             tw: None,
             group_keys: Vec::new(),
+            group_witness: None,
             started_at: Instant::now() - Duration::from_secs(1),
         };
         let next = wk.advance(&mut task).unwrap();
@@ -16247,7 +16317,61 @@ mod tests {
         assert_eq!(c.rooted_done.load(Relaxed), 1);
         assert_eq!(c.rooted_abandoned.load(Relaxed), 1);
         assert_eq!(c.rooted_timed_out.load(Relaxed), 1);
-        assert_eq!(c.t2_records.load(Relaxed), 0, "abandoned straggler must not write partial T2 record");
+        assert_eq!(c.t2_records.load(Relaxed), 0, "0-sink timed-out straggler must not write T2 record");
+
+        // When >= 1 descent already completed before timeout, recover & emit `r.record`.
+        let mut lat2 = Lattice::new(StepState::begin(&MinionsState::with_bid(3), 0x71E0_0002)).unwrap();
+        let mut r2 = Rooted::new(0);
+        let mut rp_big = cfg.rooted.clone();
+        rp_big.n = 1000;
+        rp_big.budget = 100_000;
+        rp_big.inflight = 1;
+        let mut needs = Vec::new();
+        while r2.sinks().is_empty() {
+            needs.clear();
+            if lat2.advance_rooted(&mut r2, &rp_big, &mut needs).unwrap() {
+                break;
+            }
+            for nd in &needs {
+                match *nd {
+                    Need::Expand(n) => {
+                        let (slots, node) = lat2.request(n);
+                        let req = ExpandReq {
+                            root: &lat2.start,
+                            node,
+                            slots: &slots,
+                            trunk: lat2.trunk.clone(),
+                        };
+                        let out = HashLatticeEval.expand(&[req]).unwrap();
+                        lat2.feed_expand(n, &out[0]);
+                    }
+                    Need::Value(n) => {
+                        let out = HashLatticeEval.value1(lat2.nodes[n as usize].state()).unwrap();
+                        lat2.feed_value(n, &out);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        assert!(!r2.sinks().is_empty(), "expected >= 1 completed descent before timeout");
+        let mut task2 = Task::Rooted {
+            lat: lat2,
+            r: r2,
+            tw: None,
+            group_keys: Vec::new(),
+            group_witness: None,
+            started_at: Instant::now() - Duration::from_secs(1),
+        };
+        let next2 = wk.advance(&mut task2).unwrap();
+        assert!(matches!(next2, Next::Replace(ref v) if v.is_empty()));
+        assert_eq!(c.rooted_done.load(Relaxed), 2);
+        assert_eq!(c.rooted_abandoned.load(Relaxed), 2);
+        assert_eq!(c.rooted_timed_out.load(Relaxed), 2);
+        assert_eq!(
+            c.t2_records.load(Relaxed),
+            1,
+            "timed-out rooted search with >= 1 completed descent must recover and emit its T2 record"
+        );
     }
 
     #[test]
