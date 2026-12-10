@@ -2244,8 +2244,11 @@ enum Task {
         group_keys: Vec<Key>,
         /// Optional complete `TurnSpec` witness shared across keys of this turn start (`reach_with_witness`).
         group_witness: Option<TurnSpec>,
-        /// Wall-clock start time for the per-search `rooted_search_max_secs` straggler cap.
+        /// Wall-clock start time for the generous `4x` deadlock safety cap.
         started_at: Instant,
+        /// Per-task active CPU time (ns) accumulated only during this task's own `advance_rooted`
+        /// calls, decoupling sibling tasks from another task's stall or transient host load.
+        active_ns: u64,
     },
     /// Anchored turn choice: the rooted search whose turns the played turn
     /// is drawn from; `fallback` (the turn picked from the full search,
@@ -4503,9 +4506,22 @@ impl Worker<'_> {
                 group_keys,
                 group_witness,
                 started_at,
+                active_ns,
             } => {
-                let mut timed_out = self.cfg.rooted_search_max_secs > 0.0
-                    && started_at.elapsed().as_secs_f64() >= self.cfg.rooted_search_max_secs;
+                const ROOTED_WALL_SAFETY_MULT: f64 = 4.0;
+                let max_secs = self.cfg.rooted_search_max_secs;
+                let max_active_ns = if max_secs > 0.0 {
+                    (max_secs * 1e9) as u64
+                } else {
+                    u64::MAX
+                };
+                let wall_cap_secs = max_secs * ROOTED_WALL_SAFETY_MULT;
+                let is_timed_out = |active: u64, started: Instant| -> bool {
+                    max_secs > 0.0
+                        && (active >= max_active_ns
+                            || started.elapsed().as_secs_f64() >= wall_cap_secs)
+                };
+                let mut timed_out = is_timed_out(*active_ns, *started_at);
                 if !timed_out {
                     let mut needs = Vec::new();
                     let twin_params = tw.filter(|t| t.1 != self.cfg.rooted.inflight).map(|t| {
@@ -4513,14 +4529,15 @@ impl Worker<'_> {
                         p.inflight = t.1;
                         p
                     });
-                    if !lat.advance_rooted(
+                    let step_t0 = Instant::now();
+                    let done = lat.advance_rooted(
                         r,
                         twin_params.as_ref().unwrap_or(&self.cfg.rooted),
                         &mut needs,
-                    )? {
-                        timed_out = self.cfg.rooted_search_max_secs > 0.0
-                            && started_at.elapsed().as_secs_f64()
-                                >= self.cfg.rooted_search_max_secs;
+                    )?;
+                    *active_ns = active_ns.saturating_add(step_t0.elapsed().as_nanos() as u64);
+                    if !done {
+                        timed_out = is_timed_out(*active_ns, *started_at);
                         if !timed_out {
                             return Ok(Next::Wait(
                                 needs
@@ -4785,6 +4802,7 @@ impl Worker<'_> {
                                     group_keys: Vec::new(),
                                     group_witness: None,
                                     started_at: Instant::now(),
+                                    active_ns: 0,
                                 });
                             }
                         }
@@ -4796,6 +4814,7 @@ impl Worker<'_> {
                         group_keys,
                         group_witness: witness,
                         started_at: Instant::now(),
+                        active_ns: 0,
                     }));
                 }
                 None => {
@@ -4914,6 +4933,7 @@ impl Worker<'_> {
                                     group_keys: Vec::new(),
                                     group_witness: None,
                                     started_at: Instant::now(),
+                                    active_ns: 0,
                                 });
                             }
                         }
@@ -4925,6 +4945,7 @@ impl Worker<'_> {
                         group_keys: Vec::new(),
                         group_witness: None,
                         started_at: Instant::now(),
+                        active_ns: 0,
                     }));
                 }
                 None => {
@@ -7414,8 +7435,11 @@ impl Worker<'_> {
                 Next::Wait(mut r) => {
                     // Resolve CPU-satisfied expansions (`LATTICE_SPAWN_INHERIT=1` / NNUE router)
                     // immediately in an inner loop before calling `eval.submit`: collapses
-                    // multi-step spawn chains to 0 GPU rounds and eliminates empty submits.
+                    // multi-step spawn chains to 0 GPU rounds and eliminates empty submits,
+                    // capped at 8 iterations before yielding to the next sibling task.
+                    const SUBMIT_CPU_FED_MAX_ITERS: usize = 8;
                     let mut kept = take(&mut self.kept_buf);
+                    let mut cpu_iters = 0usize;
                     loop {
                         let mut cpu_fed = false;
                         kept.clear();
@@ -7463,9 +7487,16 @@ impl Worker<'_> {
                             i += 1;
                             break;
                         }
+                        cpu_iters += 1;
                         match self.advance(&mut tasks[i])? {
                             Next::Wait(more) => {
                                 kept.extend(more);
+                                if cpu_iters >= SUBMIT_CPU_FED_MAX_ITERS {
+                                    reqs.extend(kept.drain(..).map(|req| (i, req)));
+                                    self.kept_buf = kept;
+                                    i += 1;
+                                    break;
+                                }
                                 swap(&mut r, &mut kept);
                             }
                             Next::Replace(v) => {
@@ -10841,6 +10872,7 @@ mod tests {
             group_keys: Vec::new(),
             group_witness: None,
             started_at: Instant::now(),
+            active_ns: 0,
         });
         assert!(!req_is_t1(&tasks, 1, &none_ex, true, true));
         assert!(!req_is_t1(&tasks, 2, &none_ex, true, false));
@@ -16336,6 +16368,7 @@ mod tests {
             group_keys: Vec::new(),
             group_witness: None,
             started_at: Instant::now() - Duration::from_secs(1),
+            active_ns: 0,
         };
         let next = wk.advance(&mut task).unwrap();
         assert!(
@@ -16389,6 +16422,7 @@ mod tests {
             group_keys: Vec::new(),
             group_witness: None,
             started_at: Instant::now() - Duration::from_secs(1),
+            active_ns: 0,
         };
         let next2 = wk.advance(&mut task2).unwrap();
         assert!(matches!(next2, Next::Replace(ref v) if v.is_empty()));
@@ -16400,6 +16434,76 @@ mod tests {
             1,
             "timed-out rooted search with >= 16 completed descents must recover and emit its T2 record"
         );
+    }
+
+    #[test]
+    fn rooted_active_ns_isolates_sibling_from_wall_clock_stall() {
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.rooted_search_max_secs = 0.5;
+        create_dir_all(cfg.out.join("t1")).unwrap();
+        create_dir_all(cfg.out.join("t2")).unwrap();
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 3, false, 0, &cfg.out.join("t1"), &cfg.out.join("t2"), &c);
+
+        // 1. Innocent sibling task: wall-clock elapsed (800ms) > max_secs (500ms) because another
+        //    task stalled the worker or host had transient compile load, but active_ns == 0 and
+        //    wall-clock < 4x safety cap (2.0s) -> must NOT time out!
+        let st_a = StepState::begin(&MinionsState::with_bid(3), 0x71E0_0101);
+        let lat_a = Lattice::new(st_a).unwrap();
+        let mut task_a = Task::Rooted {
+            lat: lat_a,
+            r: Rooted::new(0),
+            tw: None,
+            group_keys: Vec::new(),
+            group_witness: None,
+            started_at: Instant::now() - Duration::from_millis(800),
+            active_ns: 0,
+        };
+        let next_a = wk.advance(&mut task_a).unwrap();
+        assert!(
+            matches!(next_a, Next::Wait(ref reqs) if !reqs.is_empty()),
+            "innocent sibling with low active_ns must wait for eval instead of timing out"
+        );
+        assert_eq!(c.rooted_timed_out.load(Relaxed), 0);
+        if let Task::Rooted { active_ns, .. } = task_a {
+            assert!(
+                active_ns > 0 && active_ns < 500_000_000,
+                "active_ns={active_ns} must record only this task's own advance_rooted CPU time"
+            );
+        }
+
+        // 2. Genuinely stalling task: active_ns >= max_secs (600ms >= 500ms) -> must time out!
+        let st_b = StepState::begin(&MinionsState::with_bid(3), 0x71E0_0102);
+        let lat_b = Lattice::new(st_b).unwrap();
+        let mut task_b = Task::Rooted {
+            lat: lat_b,
+            r: Rooted::new(0),
+            tw: None,
+            group_keys: Vec::new(),
+            group_witness: None,
+            started_at: Instant::now(),
+            active_ns: 600_000_000,
+        };
+        let next_b = wk.advance(&mut task_b).unwrap();
+        assert!(matches!(next_b, Next::Replace(ref v) if v.is_empty()));
+        assert_eq!(c.rooted_timed_out.load(Relaxed), 1);
+
+        // 3. Generous 4x wall-clock safety net (2.5s >= 2.0s) still abandons genuine deadlocks.
+        let st_c = StepState::begin(&MinionsState::with_bid(3), 0x71E0_0103);
+        let lat_c = Lattice::new(st_c).unwrap();
+        let mut task_c = Task::Rooted {
+            lat: lat_c,
+            r: Rooted::new(0),
+            tw: None,
+            group_keys: Vec::new(),
+            group_witness: None,
+            started_at: Instant::now() - Duration::from_millis(2500),
+            active_ns: 0,
+        };
+        let next_c = wk.advance(&mut task_c).unwrap();
+        assert!(matches!(next_c, Next::Replace(ref v) if v.is_empty()));
+        assert_eq!(c.rooted_timed_out.load(Relaxed), 2);
     }
 
     #[test]
@@ -16776,6 +16880,7 @@ mod tests {
             group_keys: Vec::new(),
             group_witness: None,
             started_at: Instant::now(),
+            active_ns: 0,
         }];
         let mut def = Vec::new();
         let mut saw_valued_sink = false;

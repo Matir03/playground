@@ -27,7 +27,7 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
-use std::env;
+use std::env::{self, var as env_var};
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::hash::{Hash, Hasher};
 use std::iter::once;
@@ -36,7 +36,7 @@ use std::ops::{Deref, DerefMut};
 use std::ptr::{addr_of_mut, drop_in_place, eq as ptr_eq};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use rand::seq::SliceRandom;
@@ -4385,6 +4385,7 @@ pub fn attack_part_exile(
     spec: &TurnSpec,
     allow_exile: bool,
 ) -> Option<MinionsState> {
+    let _suspend = DeadlineSuspendGuard::suspend();
     if let Some(s) = attack_part_fast(base, spec) {
         return Some(s);
     }
@@ -4490,11 +4491,16 @@ fn exact_complete(base: &MinionsState, spec: &TurnSpec) -> Option<Vec<MinionsMov
     exact_complete_exile(base, spec, true)
 }
 
+/// Escalated DP node cap for complete-declaration realization in [`exact_complete_exile`]
+/// before falling back to atomic DFS or `TurnSat`.
+const COMPLETE_DP_MAX_NODES: u32 = 32_768;
+
 fn exact_complete_exile(
     base: &MinionsState,
     spec: &TurnSpec,
     allow_exile: bool,
 ) -> Option<Vec<MinionsMove>> {
+    let _suspend = DeadlineSuspendGuard::suspend();
     if let Some(p) = exact_cache_get(base, spec) {
         return Some(p);
     }
@@ -4512,8 +4518,20 @@ fn exact_complete_exile(
             None => {}
         }
     }
+    if dp_on() {
+        let mut log = Vec::new();
+        match dp_decide_outcome_bounded(base, &sp, COMPLETE_DP_MAX_NODES, &mut log) {
+            DpOutcome::Realized(_) => {
+                exact_cache_put(base, spec, &log);
+                return Some(log);
+            }
+            DpOutcome::Impossible => return None,
+            DpOutcome::Unsupported | DpOutcome::BudgetExhausted => {}
+        }
+    }
     let t0 = Instant::now();
-    let r = exact_realize_exile(
+    // Skip redundant 4096-node `dp_decide_log` inside `exact_realize_exile`: escalated DP above already ran.
+    let r = exact_realize_no_dp_exile(
         base,
         &sp,
         side_bb(base, 0),
@@ -4537,7 +4555,10 @@ fn exact_complete_exile(
             }
             if !dp_on() {
                 let mut log = Vec::new();
-                if matches!(dp_decide_log(base, &sp, &mut log), Some(Some(_))) {
+                if matches!(
+                    dp_decide_outcome_bounded(base, &sp, COMPLETE_DP_MAX_NODES, &mut log),
+                    DpOutcome::Realized(_)
+                ) {
                     exact_cache_put(base, spec, &log);
                     return Some(log);
                 }
@@ -5074,14 +5095,39 @@ fn no_handoff() -> bool {
         .unwrap_or_else(no_handoff_env)
 }
 
+fn no_handoff_env_opt() -> Option<bool> {
+    static V: OnceLock<Option<bool>> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("STEPS_PLAN_NO_HANDOFF")
+            .ok()
+            .and_then(|v| match v.as_str() {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            })
+    })
+}
+
 /// `STEPS_PLAN_NO_HANDOFF=1`.
 pub fn no_handoff_env() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("STEPS_PLAN_NO_HANDOFF").is_ok_and(|v| v == "1"))
+    no_handoff_env_opt().unwrap_or(false)
+}
+
+/// Default no-handoff setting for rooted Tier-2 partial queries (`STEPS_PLAN_NO_HANDOFF` if set,
+/// else `STEPS_ROOTED_NO_HANDOFF`, defaulting to `true` to avoid 94%-wasted atomic-DFS handoffs).
+fn rooted_no_handoff() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| {
+        if let Some(v) = no_handoff_env_opt() {
+            v
+        } else {
+            env_var("STEPS_ROOTED_NO_HANDOFF").map_or(true, |v| v != "0")
+        }
+    })
 }
 
 thread_local! {
-    static NO_HANDOFF_TL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static NO_HANDOFF_TL: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// This thread's override of [`no_handoff`] (a player's `t1x=nh=`), set at each entry into its tier-1 search.
@@ -5092,6 +5138,101 @@ pub fn set_no_handoff_tl(v: Option<bool>) {
 /// This thread's current override (see [`set_no_handoff_tl`]).
 pub fn get_no_handoff_tl() -> Option<bool> {
     NO_HANDOFF_TL.with(|c| c.get())
+}
+
+/// Default per-query exact deadline (microseconds) inside rooted Tier-2 `prepare`/`follow_kid`
+/// when `STEPS_EXACT_DEADLINE_US` is not explicitly set in the environment.
+pub const ROOTED_EXACT_DEADLINE_US: u64 = 2500;
+
+fn exact_deadline_env() -> Option<u64> {
+    static V: OnceLock<Option<u64>> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("STEPS_EXACT_DEADLINE_US")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+    })
+}
+
+thread_local! {
+    static EXACT_DEADLINE_US_TL: Cell<Option<u64>> = const { Cell::new(None) };
+    static DEADLINE_SUSPENDED: Cell<bool> = const { Cell::new(false) };
+    static EXACT_QUERIES_TL: Cell<u64> = const { Cell::new(0) };
+    static EXACT_UNKNOWNS_TL: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Per-thread counts of uncached top-level `exact_realize_exile` calls and `Exact::Unknown`
+/// outcomes (used by `advance_rooted` to cap per-lattice exact query churn without counting
+/// cheap `XMEMO` hits).
+pub fn thread_exact_counts() -> (u64, u64) {
+    (
+        EXACT_QUERIES_TL.with(Cell::get),
+        EXACT_UNKNOWNS_TL.with(Cell::get),
+    )
+}
+
+/// Scoped guard for rooted Tier-2 search (`advance_rooted`): arms the default per-query exact
+/// deadline (`ROOTED_EXACT_DEADLINE_US = 2500` µs, overridden by `STEPS_EXACT_DEADLINE_US` if set)
+/// and skips wasted atomic-DFS handoffs on partial queries (overridden by `STEPS_PLAN_NO_HANDOFF` /
+/// `STEPS_ROOTED_NO_HANDOFF`). Complete-declaration realization (`attack_part_exile` /
+/// `exact_complete_exile`) suspends the deadline automatically.
+pub struct RootedExactGuard {
+    prev_deadline_us: Option<u64>,
+    prev_no_handoff: Option<bool>,
+}
+
+impl RootedExactGuard {
+    pub fn enter() -> Self {
+        let prev_deadline_us = EXACT_DEADLINE_US_TL.with(|c| {
+            let prev = c.get();
+            if prev.is_none() {
+                c.set(Some(ROOTED_EXACT_DEADLINE_US));
+            }
+            prev
+        });
+        let prev_no_handoff = NO_HANDOFF_TL.with(|c| {
+            let prev = c.get();
+            if prev.is_none() {
+                c.set(Some(rooted_no_handoff()));
+            }
+            prev
+        });
+        Self {
+            prev_deadline_us,
+            prev_no_handoff,
+        }
+    }
+}
+
+impl Drop for RootedExactGuard {
+    fn drop(&mut self) {
+        EXACT_DEADLINE_US_TL.with(|c| c.set(self.prev_deadline_us));
+        NO_HANDOFF_TL.with(|c| c.set(self.prev_no_handoff));
+    }
+}
+
+/// Temporarily suspends any active exact query deadline so complete-declaration realization
+/// (`finish_moves` / `attack_part_exile` / `exact_complete_exile`) always runs unbounded.
+struct DeadlineSuspendGuard {
+    prev_suspended: bool,
+    prev_deadline: Option<Instant>,
+}
+
+impl DeadlineSuspendGuard {
+    fn suspend() -> Self {
+        let prev_suspended = DEADLINE_SUSPENDED.with(|c| c.replace(true));
+        let prev_deadline = DEADLINE.with(|c| c.replace(None));
+        Self {
+            prev_suspended,
+            prev_deadline,
+        }
+    }
+}
+
+impl Drop for DeadlineSuspendGuard {
+    fn drop(&mut self) {
+        DEADLINE.with(|c| c.set(self.prev_deadline));
+        DEADLINE_SUSPENDED.with(|c| c.set(self.prev_suspended));
+    }
 }
 
 /// Queries the plan-space search handed on, by the atomic search's outcome (found, impossible, unknown): count,
@@ -5115,30 +5256,28 @@ fn full_moves() -> bool {
 }
 
 /// Wall-clock cap on one top-level exact query, plan search and nested
-/// verifications included (`STEPS_EXACT_DEADLINE_US`, default 0 = none). A
+/// verifications included (`STEPS_EXACT_DEADLINE_US`, default 0 = none outside
+/// rooted T2, `ROOTED_EXACT_DEADLINE_US` inside [`RootedExactGuard`]). A
 /// query past it ends unknown, which is a dead end like an exhausted budget.
 /// Self-play waits for the slowest leaf of each wave, and 1% of queries took
 /// 35% of the solver's time (gen 146 corpus).
-fn exact_deadline() -> Option<std::time::Duration> {
-    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let us = *V.get_or_init(|| {
-        std::env::var("STEPS_EXACT_DEADLINE_US")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-    });
-    (us > 0).then(|| std::time::Duration::from_micros(us))
+fn exact_deadline() -> Option<Duration> {
+    if DEADLINE_SUSPENDED.with(Cell::get) {
+        return None;
+    }
+    let us = exact_deadline_env()
+        .unwrap_or_else(|| EXACT_DEADLINE_US_TL.with(Cell::get).unwrap_or(0));
+    (us > 0).then(|| Duration::from_micros(us))
 }
 
-thread_local!(static DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
-    const { std::cell::Cell::new(None) });
+thread_local!(static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) });
 
 /// Top-level exact queries that ended unknown because of the deadline.
-pub static DEADLINE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DEADLINE_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the current top-level query is past its deadline.
 pub(crate) fn past_deadline() -> bool {
-    DEADLINE.with(|d| d.get().is_some_and(|t| std::time::Instant::now() >= t))
+    DEADLINE.with(|d| d.get().is_some_and(|t| Instant::now() >= t))
 }
 
 /// Arms the deadline for a top-level query (nested calls inherit it) and
@@ -5154,7 +5293,7 @@ impl DeadlineGuard {
             if c.get().is_some() {
                 Self(false)
             } else {
-                c.set(Some(std::time::Instant::now() + d));
+                c.set(Some(Instant::now() + d));
                 Self(true)
             }
         })
@@ -6305,6 +6444,8 @@ fn exact_query_key(
     fated.hash(&mut h);
     budget.hash(&mut h);
     allow_exile.hash(&mut h);
+    exact_deadline().map_or(0u64, |d| d.as_micros() as u64).hash(&mut h);
+    no_handoff().hash(&mut h);
     for o in cells(decided) {
         spec.moves[o as usize].hash(&mut h);
     }
@@ -6358,7 +6499,14 @@ fn exact_realize_with_dp(
     allow_exile: bool,
 ) -> Exact {
     if !exact_memo_on() {
-        return exact_realize_inner(base, spec, decided, fated, budget, try_dp, allow_exile);
+        if try_dp {
+            EXACT_QUERIES_TL.with(|c| c.set(c.get().wrapping_add(1)));
+        }
+        let e = exact_realize_inner(base, spec, decided, fated, budget, try_dp, allow_exile);
+        if try_dp && matches!(e, Exact::Unknown) {
+            EXACT_UNKNOWNS_TL.with(|c| c.set(c.get().wrapping_add(1)));
+        }
+        return e;
     }
     thread_local! {
         static XMEMO: RefCell<HashMap<u64, Exact, KeyBuild>> =
@@ -6370,7 +6518,13 @@ fn exact_realize_with_dp(
         return e;
     }
     XMEMO_STATS[1].fetch_add(1, Ordering::Relaxed);
+    if try_dp {
+        EXACT_QUERIES_TL.with(|c| c.set(c.get().wrapping_add(1)));
+    }
     let e = exact_realize_inner(base, spec, decided, fated, budget, try_dp, allow_exile);
+    if try_dp && matches!(e, Exact::Unknown) {
+        EXACT_UNKNOWNS_TL.with(|c| c.set(c.get().wrapping_add(1)));
+    }
     XMEMO.with(|m| {
         let mut m = m.borrow_mut();
         if m.len() >= XMEMO_MAX {
@@ -7709,6 +7863,7 @@ fn dp_realize_outcome_bounded(
         fu: [Unit; 64],
         fu_dmg: [u8; 64],
         fu_range: [u8; 64],
+        ex_reach_relaxed: [Bb; 64],
         combat_exile_mask: u64,
         multi_mask: u64,
         is_flurry_mask: u64,
@@ -7726,6 +7881,58 @@ fn dp_realize_outcome_bounded(
         nodes: u32,
         max: u32,
         out: bool,
+    }
+    #[inline]
+    fn exile_relay_bb_except(
+        dp: &Dp,
+        dead: u32,
+        used: u64,
+        ex_at: &[u8; 64],
+        skip_i: usize,
+    ) -> Bb {
+        let mut rem = dp.combat_exile_mask & !used;
+        if skip_i < 64 {
+            rem &= !(1u64 << skip_i);
+        }
+        if rem == 0 {
+            return 0;
+        }
+        let mut bb: Bb = 0;
+        while rem != 0 {
+            let i = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            if ex_at[i] != NO_CELL {
+                continue;
+            }
+            let mut tring: Bb = 0;
+            for ti in 0..dp.nt {
+                if dead & (1u32 << ti) == 0 && dp.hit_mask[ti] & (1u64 << i) != 0 {
+                    tring |= attack_ring(dp.tg[ti], dp.fu_range[i]);
+                }
+            }
+            bb |= dp.ex_reach_relaxed[i] & tring;
+        }
+        bb
+    }
+    #[inline]
+    fn exile_relay_bb(dp: &Dp, dead: u32, used: u64, ex_at: &[u8; 64]) -> Bb {
+        exile_relay_bb_except(dp, dead, used, ex_at, usize::MAX)
+    }
+    #[inline]
+    fn can_move_reach(s: &MinionsState, o: u8, d: u8, u: Unit, enemy: Bb) -> bool {
+        let st = s.stats_for(0, u);
+        if st.flying && (st.speed as usize) < REACH_BALL[0].len() {
+            has(REACH_BALL[o as usize][st.speed as usize], d)
+        } else if st.speed == 1 {
+            !has(s.water, d) && has(REACH_BALL[o as usize][1], d)
+        } else {
+            let pass = if st.flying {
+                FULL
+            } else {
+                FULL & !(enemy | s.water)
+            };
+            has(reachable(bit(o), st.speed, pass), d)
+        }
     }
     #[inline]
     fn attacker_pos(dp: &Dp, pending: Bb, ex_at: &[u8; 64], i: usize) -> u8 {
@@ -7785,13 +7992,17 @@ fn dp_realize_outcome_bounded(
         let cand = reach & s.empty_bb() & attack_ring(target, st.range);
         (cand != 0).then(|| cand.trailing_zeros() as u8)
     }
-    fn exile_strike_hex_multi(
+    /// Enumerate representative strike hexes for a multi-attacker combat exile `i` hitting `ti`,
+    /// deduplicated by `(targets_in_range(h) & alive_other)` cover signature (preferring uncontested
+    /// hexes over contested ones, highest cover count first).
+    fn exile_strike_hexes_multi(
         dp: &Dp,
         s: &MinionsState,
         i: usize,
         ti: usize,
         dead: u32,
-    ) -> Option<u8> {
+        contested: Bb,
+    ) -> ([u8; 32], usize) {
         let orig = dp.fo[i];
         let u = dp.fu[i];
         let t = dp.tg[ti];
@@ -7809,14 +8020,17 @@ fn dp_realize_outcome_bounded(
             let reach = reachable(bit(orig), st.speed, pass);
             cand |= reach & s.empty_bb() & attack_ring(t, st.range);
         }
+        let mut out = [0u8; 32];
         if cand == 0 {
-            return None;
+            return (out, 0);
         }
         if cand & (cand - 1) == 0 {
-            return Some(cand.trailing_zeros() as u8);
+            out[0] = cand.trailing_zeros() as u8;
+            return (out, 1);
         }
-        let mut best_h = cand.trailing_zeros() as u8;
-        let mut best_score = (0u32, false);
+        // (h, cover_mask, is_contested, is_orig)
+        let mut raw = [(0u8, 0u32, false, false); 64];
+        let mut n_raw = 0usize;
         for h in cells(cand) {
             let mut cover = 0u32;
             for tj in 0..dp.nt {
@@ -7825,16 +8039,55 @@ fn dp_realize_outcome_bounded(
                     && dp.hit_mask[tj] & (1u64 << i) != 0
                     && dist(h, dp.tg[tj]) <= u32::from(st.range)
                 {
-                    cover += 1;
+                    cover |= 1u32 << tj;
                 }
             }
-            let score = (cover, h == orig);
-            if score > best_score {
-                best_score = score;
-                best_h = h;
+            if n_raw < raw.len() {
+                raw[n_raw] = (h, cover, has(contested, h), h == orig);
+                n_raw += 1;
             }
         }
-        Some(best_h)
+        raw[..n_raw].sort_unstable_by_key(|&(_, cov, cont, is_orig)| {
+            (Reverse(cov.count_ones()), cont, !is_orig, cov)
+        });
+        let mut n_out = 0usize;
+        let mut uncontested_covers = [0u32; 32];
+        let mut n_unc = 0usize;
+        for &(h, cov, cont, _) in &raw[..n_raw] {
+            if n_out >= out.len() {
+                break;
+            }
+            if !cont {
+                if uncontested_covers[..n_unc].contains(&cov) {
+                    continue;
+                }
+                if n_unc < uncontested_covers.len() {
+                    uncontested_covers[n_unc] = cov;
+                    n_unc += 1;
+                }
+                out[n_out] = h;
+                n_out += 1;
+            } else {
+                // An uncontested hex with the exact same cover strictly dominates a contested hex.
+                if uncontested_covers[..n_unc].contains(&cov) {
+                    continue;
+                }
+                out[n_out] = h;
+                n_out += 1;
+            }
+        }
+        (out, n_out)
+    }
+    fn exile_strike_hex_multi(
+        dp: &Dp,
+        s: &MinionsState,
+        i: usize,
+        ti: usize,
+        dead: u32,
+        contested: Bb,
+    ) -> Option<u8> {
+        let (hexes, n) = exile_strike_hexes_multi(dp, s, i, ti, dead, contested);
+        (n > 0).then(|| hexes[0])
     }
     #[allow(clippy::too_many_arguments)]
     fn apply_attack_spend(
@@ -7928,6 +8181,7 @@ fn dp_realize_outcome_bounded(
         s: &mut MinionsState,
         want: &mut [u8; NUM_CELLS],
         pending: &mut Bb,
+        reserved: Bb,
         log: &mut Vec<MinionsMove>,
     ) {
         while *pending != 0 {
@@ -7935,26 +8189,16 @@ fn dp_realize_outcome_bounded(
             let enemy = side_bb(s, 1);
             for o in cells(*pending) {
                 let d = want[o as usize];
+                if has(reserved, d) {
+                    continue;
+                }
                 let Some((sd, u)) = s.piece_at(o) else {
                     continue;
                 };
                 if sd != 0 || !s.can_move_piece(o) || s.piece_at(d).is_some() {
                     continue;
                 }
-                let st = s.stats_for(0, u);
-                let can_reach = if st.flying && (st.speed as usize) < REACH_BALL[0].len() {
-                    has(REACH_BALL[o as usize][st.speed as usize], d)
-                } else if st.speed == 1 {
-                    !has(s.water, d) && has(REACH_BALL[o as usize][1], d)
-                } else {
-                    let pass = if st.flying {
-                        FULL
-                    } else {
-                        FULL & !(enemy | s.water)
-                    };
-                    has(reachable(bit(o), st.speed, pass), d)
-                };
-                if !can_reach {
+                if !can_move_reach(s, o, d, u, enemy) {
                     continue;
                 }
                 let mv = MinionsMove::Move { from: o, to: d };
@@ -7985,6 +8229,217 @@ fn dp_realize_outcome_bounded(
         }
     }
     #[allow(clippy::too_many_arguments)]
+    fn exec_group_finish(
+        dp: &mut Dp,
+        mut s2: MinionsState,
+        want: [u8; NUM_CELLS],
+        pending: Bb,
+        next_ex_at: [u8; 64],
+        next_dead: u32,
+        mut next_used: u64,
+        ti: usize,
+        picks: &[(usize, u8, u8)],
+        log: &mut Vec<MinionsMove>,
+    ) -> Option<MinionsState> {
+        let t = dp.tg[ti];
+        let is_unsummon = dp.unsummon_mask & (1u32 << ti) != 0;
+        let gmark = log.len();
+        // Pass 2: non-exiled single-attackers first, then non-exiled multi-attackers.
+        for &want_multi in &[false, true] {
+            for &(i, a, spend) in picks {
+                if dp.combat_exile_mask & (1u64 << i) != 0 {
+                    continue;
+                }
+                let is_multi = dp.multi_mask & (1u64 << i) != 0;
+                if is_multi != want_multi {
+                    continue;
+                }
+                let is_flurry = dp.is_flurry_mask & (1u64 << i) != 0;
+                apply_attack_spend(
+                    &mut s2,
+                    a,
+                    t,
+                    dp.fu[i],
+                    is_flurry,
+                    is_multi,
+                    is_unsummon,
+                    spend,
+                    log,
+                );
+                if s2.winner != 0 {
+                    return Some(s2);
+                }
+                if !is_multi || s2.remaining_attack_capacity(a, dp.fu[i]) == 0 {
+                    next_used |= 1u64 << i;
+                }
+            }
+        }
+        if s2.piece_at(t).is_some_and(|(sd, _)| sd != 0) {
+            log.truncate(gmark);
+            return None;
+        }
+        if let Some(r) = go(
+            dp, s2, want, pending, next_ex_at, next_dead, next_used, log,
+        ) {
+            return Some(r);
+        }
+        log.truncate(gmark);
+        None
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn exec_group_exiles(
+        dp: &mut Dp,
+        s: &MinionsState,
+        want: [u8; NUM_CELLS],
+        pending: Bb,
+        ex_at: [u8; 64],
+        dead: u32,
+        used: u64,
+        ti: usize,
+        picks: &[(usize, u8, u8)],
+        mut pick_idx: usize,
+        contested: Bb,
+        log: &mut Vec<MinionsMove>,
+    ) -> Option<MinionsState> {
+        while pick_idx < picks.len()
+            && dp.combat_exile_mask & (1u64 << picks[pick_idx].0) == 0
+        {
+            pick_idx += 1;
+        }
+        let next_dead = dead | (1u32 << ti);
+        if pick_idx >= picks.len() {
+            return exec_group_finish(
+                dp,
+                s.clone(),
+                want,
+                pending,
+                ex_at,
+                next_dead,
+                used,
+                ti,
+                picks,
+                log,
+            );
+        }
+        let (i, a, spend) = picks[pick_idx];
+        let t = dp.tg[ti];
+        let orig = dp.fo[i];
+        let is_unsummon = dp.unsummon_mask & (1u32 << ti) != 0;
+        let is_multi = dp.multi_mask & (1u64 << i) != 0;
+        let is_flurry = dp.is_flurry_mask & (1u64 << i) != 0;
+        let (cands, n_cands) = if ex_at[i] != NO_CELL {
+            let mut arr = [0u8; 32];
+            arr[0] = ex_at[i];
+            (arr, 1)
+        } else if is_multi {
+            let rem_cap = s.remaining_attack_capacity(orig, dp.fu[i]);
+            let rem_need_t = if is_unsummon {
+                1
+            } else {
+                dp.t_def[ti].saturating_sub(s.damage_on(t))
+            };
+            let will_spend = if is_unsummon {
+                1
+            } else {
+                spend.min(rem_cap).min(rem_need_t)
+            };
+            let has_other_alive = (0..dp.nt).any(|tj| {
+                tj != ti
+                    && next_dead & (1u32 << tj) == 0
+                    && dp.hit_mask[tj] & (1u64 << i) != 0
+            });
+            if rem_cap > will_spend && has_other_alive {
+                exile_strike_hexes_multi(dp, s, i, ti, dead, contested)
+            } else if a == orig || s.piece_at(a).is_none() {
+                let mut arr = [0u8; 32];
+                arr[0] = a;
+                (arr, 1)
+            } else if let Some(h2) = exile_strike_hex(s, orig, dp.fu[i], t) {
+                let mut arr = [0u8; 32];
+                arr[0] = h2;
+                (arr, 1)
+            } else {
+                ([0u8; 32], 0)
+            }
+        } else if a == orig || s.piece_at(a).is_none() {
+            let mut arr = [0u8; 32];
+            arr[0] = a;
+            (arr, 1)
+        } else if let Some(h2) = exile_strike_hex(s, orig, dp.fu[i], t) {
+            let mut arr = [0u8; 32];
+            arr[0] = h2;
+            (arr, 1)
+        } else {
+            ([0u8; 32], 0)
+        };
+        for &h in &cands[..n_cands] {
+            if dp.out {
+                return None;
+            }
+            let hmark = log.len();
+            let mut s2 = s.clone();
+            if ex_at[i] == NO_CELL && h != orig {
+                let mv = MinionsMove::Move { from: orig, to: h };
+                s2 = Minions::apply(&s2, &mv);
+                log.push(mv);
+            }
+            apply_attack_spend(
+                &mut s2,
+                h,
+                t,
+                dp.fu[i],
+                is_flurry,
+                is_multi,
+                is_unsummon,
+                spend,
+                log,
+            );
+            if s2.winner != 0 {
+                return Some(s2);
+            }
+            let rem_after = if is_multi {
+                s2.remaining_attack_capacity(h, dp.fu[i])
+            } else {
+                0
+            };
+            let keep_on_hex = rem_after > 0
+                && (0..dp.nt).any(|tj| {
+                    next_dead & (1u32 << tj) == 0
+                        && dp.hit_mask[tj] & (1u64 << i) != 0
+                        && dist(h, dp.tg[tj]) <= u32::from(dp.fu_range[i])
+                });
+            let mut next_ex_at = ex_at;
+            let mut next_used = used;
+            if keep_on_hex {
+                next_ex_at[i] = h;
+            } else {
+                let ex_mv = MinionsMove::Exile { at: h };
+                s2 = Minions::apply(&s2, &ex_mv);
+                log.push(ex_mv);
+                next_ex_at[i] = NO_CELL;
+                next_used |= 1u64 << i;
+            }
+            if let Some(r) = exec_group_exiles(
+                dp,
+                &s2,
+                want,
+                pending,
+                next_ex_at,
+                dead,
+                next_used,
+                ti,
+                picks,
+                pick_idx + 1,
+                contested,
+                log,
+            ) {
+                return Some(r);
+            }
+            log.truncate(hmark);
+        }
+        None
+    }
+    #[allow(clippy::too_many_arguments)]
     fn exec_group(
         dp: &mut Dp,
         s: &MinionsState,
@@ -7997,125 +8452,31 @@ fn dp_realize_outcome_bounded(
         picks: &[(usize, u8, u8)],
         log: &mut Vec<MinionsMove>,
     ) -> Option<MinionsState> {
-        let t = dp.tg[ti];
-        let is_unsummon = dp.unsummon_mask & (1u32 << ti) != 0;
         let next_dead = dead | (1u32 << ti);
-        let mut s2 = s.clone();
-        let gmark = log.len();
-        let mut next_used = used;
-        let mut next_ex_at = ex_at;
-        let mut ok_group = true;
-        // Pass 1: combat-exiled attackers first (move to relay hex if not already there -> attack -> exile
-        // unless multi-attacker still has capacity and another alive target within range of `h`).
-        if dp.combat_exile_mask != 0 {
-            for &(i, a, spend) in picks {
-                if dp.combat_exile_mask & (1u64 << i) == 0 {
-                    continue;
-                }
-                let orig = dp.fo[i];
-                let is_multi = dp.multi_mask & (1u64 << i) != 0;
-                let is_flurry = dp.is_flurry_mask & (1u64 << i) != 0;
-                let mut h = if next_ex_at[i] != NO_CELL {
-                    next_ex_at[i]
-                } else {
-                    a
-                };
-                if next_ex_at[i] == NO_CELL && h != orig {
-                    if s2.piece_at(h).is_some() {
-                        let h2 = if is_multi {
-                            exile_strike_hex_multi(dp, &s2, i, ti, dead)
-                        } else {
-                            exile_strike_hex(&s2, orig, dp.fu[i], t)
-                        };
-                        let Some(h2) = h2 else {
-                            ok_group = false;
-                            break;
-                        };
-                        h = h2;
-                    }
-                    if h != orig {
-                        let mv = MinionsMove::Move { from: orig, to: h };
-                        s2 = Minions::apply(&s2, &mv);
-                        log.push(mv);
-                    }
-                }
-                apply_attack_spend(
-                    &mut s2,
-                    h,
-                    t,
-                    dp.fu[i],
-                    is_flurry,
-                    is_multi,
-                    is_unsummon,
-                    spend,
-                    log,
-                );
-                if s2.winner != 0 {
-                    return Some(s2);
-                }
-                let rem_after = if is_multi {
-                    s2.remaining_attack_capacity(h, dp.fu[i])
-                } else {
-                    0
-                };
-                let keep_on_hex = rem_after > 0
-                    && (0..dp.nt).any(|tj| {
-                        next_dead & (1u32 << tj) == 0
-                            && dp.hit_mask[tj] & (1u64 << i) != 0
-                            && dist(h, dp.tg[tj]) <= u32::from(dp.fu_range[i])
-                    });
-                if keep_on_hex {
-                    next_ex_at[i] = h;
-                } else {
-                    let ex_mv = MinionsMove::Exile { at: h };
-                    s2 = Minions::apply(&s2, &ex_mv);
-                    log.push(ex_mv);
-                    next_ex_at[i] = NO_CELL;
-                    next_used |= 1u64 << i;
-                }
+        if dp.combat_exile_mask == 0 {
+            return exec_group_finish(
+                dp,
+                s.clone(),
+                want,
+                pending,
+                ex_at,
+                next_dead,
+                used,
+                ti,
+                picks,
+                log,
+            );
+        }
+        let mut contested: Bb = exile_relay_bb(dp, dead, used, &ex_at);
+        for o in cells(pending) {
+            let d = want[o as usize];
+            if d != NO_CELL {
+                contested |= bit(d);
             }
         }
-        // Pass 2: non-exiled single-attackers first, then non-exiled multi-attackers.
-        if ok_group {
-            for &want_multi in &[false, true] {
-                for &(i, a, spend) in picks {
-                    if dp.combat_exile_mask & (1u64 << i) != 0 {
-                        continue;
-                    }
-                    let is_multi = dp.multi_mask & (1u64 << i) != 0;
-                    if is_multi != want_multi {
-                        continue;
-                    }
-                    let is_flurry = dp.is_flurry_mask & (1u64 << i) != 0;
-                    apply_attack_spend(
-                        &mut s2,
-                        a,
-                        t,
-                        dp.fu[i],
-                        is_flurry,
-                        is_multi,
-                        is_unsummon,
-                        spend,
-                        log,
-                    );
-                    if s2.winner != 0 {
-                        return Some(s2);
-                    }
-                    if !is_multi || s2.remaining_attack_capacity(a, dp.fu[i]) == 0 {
-                        next_used |= 1u64 << i;
-                    }
-                }
-            }
-        }
-        if !ok_group || s2.piece_at(t).is_some_and(|(sd, _)| sd != 0) {
-            log.truncate(gmark);
-            return None;
-        }
-        if let Some(r) = go(dp, s2, want, pending, next_ex_at, next_dead, next_used, log) {
-            return Some(r);
-        }
-        log.truncate(gmark);
-        None
+        exec_group_exiles(
+            dp, s, want, pending, ex_at, dead, used, ti, picks, 0, contested, log,
+        )
     }
     #[allow(clippy::too_many_arguments)]
     fn alloc_ov(
@@ -8195,7 +8556,8 @@ fn dp_realize_outcome_bounded(
             return None;
         }
         let mark = log.len();
-        close(&mut s, &mut want, &mut pending, log);
+        let reserved = exile_relay_bb(dp, dead, used, &ex_at);
+        close(&mut s, &mut want, &mut pending, reserved, log);
         if s.winner != 0 {
             return Some(s);
         }
@@ -8233,7 +8595,7 @@ fn dp_realize_outcome_bounded(
                         log.push(mv);
                     }
                 }
-                close(&mut s, &mut want, &mut pending, log);
+                close(&mut s, &mut want, &mut pending, 0, log);
             }
             if pending == 0 {
                 log.push(MinionsMove::EndPhase);
@@ -8254,10 +8616,39 @@ fn dp_realize_outcome_bounded(
                 u32::from(dp.t_def[ti].saturating_sub(s.damage_on(dp.tg[ti])))
             }
         };
+        let mut pending_dests: Bb = 0;
+        let mut unblock_bb: Bb = 0;
+        if pending != 0 {
+            let mut alive_targets_bb: Bb = 0;
+            for ti in 0..dp.nt {
+                if dead & (1u32 << ti) == 0 {
+                    alive_targets_bb |= bit(dp.tg[ti]);
+                }
+            }
+            for o in cells(pending) {
+                let d = want[o as usize];
+                if d != NO_CELL {
+                    pending_dests |= bit(d);
+                    unblock_bb |= bit(d);
+                    if let Some((_, u)) = s.piece_at(o) {
+                        let st = s.stats_for(0, u);
+                        if !st.flying && st.speed >= 2 {
+                            let spd = u32::from(st.speed);
+                            for t in cells(alive_targets_bb) {
+                                if dist(o, t) + dist(t, d) <= spd {
+                                    unblock_bb |= bit(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // When the necromancer is not a target, every alive target must die:
         // (1) prune immediately if any alive target lacks total unused live damage (arrived + pending);
-        // (2) if all moves are already done (`pending == 0`) and no combat exiles remain, attacks
-        //     commute, so branching on a single most-constrained alive target is exact.
+        // (2) any alive target whose unused hit_mask uses no pending mover or combat exile and whose
+        //     cell unblocks no pending mover commutes with all moves and exiles, so forcing one such
+        //     most-constrained target via MRV is exact even when `pending != 0`.
         let mut mrv_ti = dp.nt;
         let mut mrv_key = (usize::MAX, u32::MAX);
         if !dp.has_necro_target {
@@ -8270,14 +8661,19 @@ fn dp_realize_outcome_bounded(
                 let mut m = dp.hit_mask[ti] & !used;
                 let mut total_all = 0u32;
                 let mut na_all = 0usize;
+                let mut uses_pending_or_exile = false;
                 while m != 0 {
                     let i = m.trailing_zeros() as usize;
                     m &= m - 1;
-                    if dp.combat_exile_mask & (1u64 << i) != 0
-                        && ex_at[i] != NO_CELL
-                        && dist(ex_at[i], dp.tg[ti]) > u32::from(dp.fu_range[i])
-                    {
-                        continue;
+                    if dp.combat_exile_mask & (1u64 << i) != 0 {
+                        uses_pending_or_exile = true;
+                        if ex_at[i] != NO_CELL
+                            && dist(ex_at[i], dp.tg[ti]) > u32::from(dp.fu_range[i])
+                        {
+                            continue;
+                        }
+                    } else if has(pending, dp.fo[i]) {
+                        uses_pending_or_exile = true;
                     }
                     let d = live_dmg(dp, &s, pending, &ex_at, i, is_unsummon);
                     if d > 0 {
@@ -8296,7 +8692,7 @@ fn dp_realize_outcome_bounded(
                     log.truncate(mark);
                     return None;
                 }
-                if pending == 0 && (dp.combat_exile_mask & !used) == 0 {
+                if !uses_pending_or_exile && !has(unblock_bb, dp.tg[ti]) {
                     let key = (na_all, total_all - need);
                     if key < mrv_key {
                         mrv_key = key;
@@ -8340,7 +8736,7 @@ fn dp_realize_outcome_bounded(
                         h
                     } else {
                         let h_opt = if is_multi {
-                            exile_strike_hex_multi(dp, &s, i, ti, dead)
+                            exile_strike_hex_multi(dp, &s, i, ti, dead, pending_dests | reserved)
                         } else {
                             exile_strike_hex(&s, dp.fo[i], dp.fu[i], t)
                         };
@@ -8526,17 +8922,12 @@ fn dp_realize_outcome_bounded(
                 }
             }
         }
-        // Combat-exile relay leading blows & early exiles when pending movers still need hexes freed
-        // (or a partially-spent combat-exile multi-attacker sits on a needed hex).
-        let mut rem_ex = dp.combat_exile_mask & !used;
-        if rem_ex != 0 && !dp.out {
-            let mut pending_dests: Bb = 0;
-            for o in cells(pending) {
-                let d = want[o as usize];
-                if d != NO_CELL {
-                    pending_dests |= bit(d);
-                }
-            }
+        // Combat-exile relay leading blows, early exiles, and deferred contested moves
+        // (skipped when an independent MRV target was forced: it commutes with all moves/exiles).
+        if mrv_ti == dp.nt && !dp.out {
+            let rem_ex_all = dp.combat_exile_mask & !used;
+            let rem_ex_count = rem_ex_all.count_ones();
+            let mut rem_ex = rem_ex_all;
             while rem_ex != 0 && !dp.out {
                 let i = rem_ex.trailing_zeros() as usize;
                 rem_ex &= rem_ex - 1;
@@ -8568,7 +8959,7 @@ fn dp_realize_outcome_bounded(
                     }
                     continue;
                 }
-                if pending == 0 {
+                if pending == 0 && rem_ex_count <= 1 {
                     continue;
                 }
                 let dmg = live_dmg(dp, &s, pending, &ex_at, i, false);
@@ -8623,8 +9014,12 @@ fn dp_realize_outcome_bounded(
                     }
                     log.truncate(emark);
                 }
-                // Early non-attack exile to free `orig` for a pending mover whose destination is `orig`.
-                if !dp.out && has(pending_dests, orig) && s.can_exile_piece(orig) {
+                // Early non-attack exile to free `orig` for a pending mover or another combat exile.
+                let other_ex_relay = exile_relay_bb_except(dp, dead, used, &ex_at, i);
+                if !dp.out
+                    && has(pending_dests | other_ex_relay, orig)
+                    && s.can_exile_piece(orig)
+                {
                     let emark = log.len();
                     let emv = MinionsMove::Exile { at: orig };
                     let s2 = Minions::apply(&s, &emv);
@@ -8644,6 +9039,59 @@ fn dp_realize_outcome_bounded(
                     log.truncate(emark);
                 }
             }
+            // Explicit branch for non-exiled moves deferred by `reserved` (`exile_relay_bb`):
+            // allow `o -> want[o]` when `o` is needed as a non-exiled attacker or vacates a hex
+            // wanted by a combat exile or another pending mover.
+            if reserved != 0 && pending != 0 && !dp.out {
+                let mut live_atk_origs: Bb = 0;
+                for ti in 0..dp.nt {
+                    if dead & (1u32 << ti) != 0 {
+                        continue;
+                    }
+                    let mut m = dp.hit_mask[ti] & !used & !dp.combat_exile_mask;
+                    while m != 0 {
+                        let i = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        live_atk_origs |= bit(dp.fo[i]);
+                    }
+                }
+                let need_move_origs = live_atk_origs | reserved | pending_dests;
+                let enemy = side_bb(&s, 1);
+                for o in cells(pending) {
+                    if dp.out {
+                        break;
+                    }
+                    let d = want[o as usize];
+                    if d == NO_CELL || !has(reserved, d) || !has(need_move_origs, o) {
+                        continue;
+                    }
+                    let Some((sd, u)) = s.piece_at(o) else {
+                        continue;
+                    };
+                    if sd != 0 || !s.can_move_piece(o) || s.piece_at(d).is_some() {
+                        continue;
+                    }
+                    if !can_move_reach(&s, o, d, u, enemy) {
+                        continue;
+                    }
+                    let dmark = log.len();
+                    let mut s2 = s.clone();
+                    let mv = MinionsMove::Move { from: o, to: d };
+                    s2.cells[d as usize] = s2.cells[o as usize];
+                    s2.pstate[d as usize] = s2.pstate[o as usize] | MOVED;
+                    s2.cells[o as usize] = 0;
+                    s2.pstate[o as usize] = 0;
+                    s2.ply += 1;
+                    log.push(mv);
+                    let mut want2 = want;
+                    want2[o as usize] = NO_CELL;
+                    let pending2 = pending & !bit(o);
+                    if let Some(r) = go(dp, s2, want2, pending2, ex_at, dead, used, log) {
+                        return Some(r);
+                    }
+                    log.truncate(dmark);
+                }
+            }
         }
         if dp.use_memo && !dp.out {
             if dp.use_ex_memo {
@@ -8657,6 +9105,8 @@ fn dp_realize_outcome_bounded(
     }
     let use_memo = nt > 1 || combat_exile_mask != 0;
     let use_ex_memo = combat_exile_mask != 0 || multi_mask != 0;
+    // Keep `can_prove_impossible` strictly gated on `combat_exiles == 0` (Option A, #1516):
+    // 100% sound with zero risk of false `Impossible` on multi-attacker/cycle/exile-chain edge cases.
     let can_prove_impossible = combat_exiles == 0;
     let mut dp = Dp {
         fo,
@@ -8664,6 +9114,7 @@ fn dp_realize_outcome_bounded(
         fu,
         fu_dmg,
         fu_range,
+        ex_reach_relaxed,
         combat_exile_mask,
         multi_mask,
         is_flurry_mask,
@@ -13450,9 +13901,19 @@ mod exile_tests {
         let mut log = Vec::new();
         let dp_r = dp_realize_log_bounded(&s, &spec, 4096, &mut log);
         assert!(
-            dp_r.is_none(),
-            "dp_realize_log_bounded must return None (never Some(None) false Impossible), got {:?}",
+            matches!(dp_r, Some(Some(_))),
+            "reserved-hex close_uncontested must realize B2 combat-exile relay directly in DP, got {:?}",
             dp_r.map(|o| o.is_some())
+        );
+        let mut cur_dp = s.clone();
+        for mv in &log {
+            assert!(Minions::is_legal(&cur_dp, mv), "DP B2 move must be legal: {mv:?}");
+            cur_dp = Minions::apply(&cur_dp, mv);
+        }
+        assert!(cur_dp.piece_at(c_t).is_none(), "DP B2 must kill Ghost");
+        assert!(
+            matches!(cur_dp.piece_at(c_h1), Some((0, Unit::ZOMBIE))),
+            "DP B2 must finish with Zombie M on h1"
         );
 
         let decided = bit(c_n0) | bit(c_h2) | bit(c_m) | bit(c_x);
@@ -15081,5 +15542,344 @@ mod necro_variant_tests {
             exact_realize(&s_m, &sp_m, 0, bit(z_far) | bit(idx(5, 5)), 2000),
             Exact::Impossible
         ));
+    }
+}
+
+#[cfg(test)]
+mod realizer_zero_tests {
+    use std::sync::atomic::Ordering;
+
+    use playground_core::Game;
+
+    use super::{
+        attack_part_exile, dp_realize_outcome_bounded, exact_complete_exile, exact_deadline,
+        no_handoff, DpOutcome, RootedExactGuard, DP_STATS, EXACT_SAT_FALLBACK,
+        ROOTED_EXACT_DEADLINE_US,
+    };
+    use crate::bitboard::bit;
+    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, N, NEIGHBORS, NO_CELL};
+    use crate::turn::{
+        offset_index, TurnSpec, MOVE_EXILE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+    };
+    use crate::units::{
+        NecroSpec, Unit, UnitDef, UnitTable, NECRO_BASIC, NECRO_FLURRY, NUM_BUYABLE,
+    };
+
+    fn blank_state() -> MinionsState {
+        let mut s = MinionsState::with_bid(0);
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.graveyards = 0;
+        s.water = 0;
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s
+    }
+
+    fn put(s: &mut MinionsState, c: u8, side: u8, u: Unit) {
+        s.cells[c as usize] = encode_cell(side, u);
+    }
+
+    fn replay_path(s: &MinionsState, path: &[MinionsMove]) -> MinionsState {
+        let mut cur = s.clone();
+        for mv in path {
+            assert!(Minions::is_legal(&cur, mv), "illegal move {mv:?}");
+            cur = Minions::apply(&cur, mv);
+        }
+        cur
+    }
+
+    #[test]
+    fn dp_gap_a_deferred_contested_attacker_and_uncontested_impossible() {
+        // Subcase 1 (deferred contested move): Non-exiled Warg M(atk 1, spd 3) moves onto h1=(2,3),
+        // which is in combat exile X's relay ring for Ghost T1=(1,3) (def 4). M MUST take the
+        // explicit deferred-move branch to h1 so M + staying Serpent A=(1,4) (atk 3) kill T1,
+        // freeing T1=(1,3) for combat exile X=(2,2) (Serpent, MOVE_EXILE) to relay onto T1 and
+        // kill Zombie T2=(0,3)!
+        let mut s = blank_state();
+        let n = N as u8;
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(n - 1, n - 1);
+        let c_t1 = idx(1, 3); // Ghost (def 4)
+        let c_t2 = idx(0, 3); // Zombie (def 1), reachable only after T1 dies via (1,3)!
+        let c_h1 = idx(2, 3); // M moves here from (3,3); also in X's relay ring for T1!
+        let c_h2 = idx(1, 4); // staying Serpent A (atk 3)
+        let c_m = idx(3, 3); // moving Warg M (atk 1, non-lumbering)
+        let c_x = idx(2, 2); // Serpent (spd 2, atk 3), MOVE_EXILE
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_t1, 1, Unit::GHOST);
+        put(&mut s, c_t2, 1, Unit::ZOMBIE);
+        put(&mut s, c_h2, 0, Unit::SERPENT);
+        put(&mut s, c_m, 0, Unit::WARG);
+        put(&mut s, c_x, 0, Unit::SERPENT);
+        // Flood neighbors of T2 except T1 so only T1's hex can strike T2.
+        for &nb in &NEIGHBORS[c_t2 as usize] {
+            if nb != NO_CELL && nb != c_t1 {
+                s.water |= bit(nb);
+            }
+        }
+        let witness_seq = [
+            MinionsMove::Move { from: c_m, to: c_h1 },
+            MinionsMove::Attack { from: c_h1, to: c_t1 },
+            MinionsMove::Attack { from: c_h2, to: c_t1 },
+            MinionsMove::Move { from: c_x, to: c_t1 },
+            MinionsMove::Attack { from: c_t1, to: c_t2 },
+            MinionsMove::Exile { at: c_t1 },
+            MinionsMove::EndPhase,
+        ];
+        let _ = replay_path(&s, &witness_seq);
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[c_t1 as usize] = TARGET_KILL;
+        spec.targets[c_t2 as usize] = TARGET_KILL;
+        spec.targets[c_n1 as usize] = TARGET_STAY;
+        spec.moves[c_n0 as usize] = 0;
+        spec.moves[c_h2 as usize] = 0;
+        spec.moves[c_m as usize] = offset_index(c_m, c_h1).unwrap();
+        spec.moves[c_x as usize] = MOVE_EXILE;
+
+        let mut log = Vec::new();
+        let res = dp_realize_outcome_bounded(&s, &spec, 4096, &mut log);
+        assert!(
+            matches!(res, DpOutcome::Realized(_)),
+            "deferred-move branch must allow M->h1 to kill T1 so X can relay onto T1 to kill T2, got {res:?}"
+        );
+        let end = replay_path(&s, &log);
+        assert!(end.piece_at(c_t1).is_none());
+        assert!(end.piece_at(c_t2).is_none());
+        assert!(matches!(end.piece_at(c_h1), Some((0, Unit::WARG))));
+
+        // Subcase 2 (conservative `can_prove_impossible = combat_exiles == 0`, Option A #1516):
+        // An unsolvable combat-exile declaration returns `DpOutcome::Unsupported` (never falsely
+        // accepted, and never claiming `Impossible` when `combat_exiles != 0`), while `exact_complete_exile`
+        // proves it unrealizable with 0 `sat_fallback`.
+        let mut s3 = blank_state();
+        let c_z1 = idx(1, 3);
+        let c_z2 = idx(3, 1);
+        let c_sx = idx(2, 2); // Serpent (spd 2, atk 3, single attack): can kill T1 OR T2, never both!
+        put(&mut s3, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s3, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s3, c_z1, 1, Unit::ZOMBIE);
+        put(&mut s3, c_z2, 1, Unit::ZOMBIE);
+        put(&mut s3, c_sx, 0, Unit::SERPENT);
+        let mut sp3 = TurnSpec::empty();
+        sp3.targets[c_z1 as usize] = TARGET_KILL;
+        sp3.targets[c_z2 as usize] = TARGET_KILL;
+        sp3.targets[c_n1 as usize] = TARGET_STAY;
+        sp3.moves[c_n0 as usize] = 0;
+        sp3.moves[c_sx as usize] = MOVE_EXILE;
+        let sat0 = EXACT_SAT_FALLBACK.load(Ordering::Relaxed);
+        let mut log3 = Vec::new();
+        let r3 = dp_realize_outcome_bounded(&s3, &sp3, 4096, &mut log3);
+        assert!(
+            matches!(r3, DpOutcome::Unsupported),
+            "combat-exile non-realizable spec must stay conservatively DpOutcome::Unsupported, got {r3:?}"
+        );
+        assert!(exact_complete_exile(&s3, &sp3, true).is_none());
+        assert_eq!(EXACT_SAT_FALLBACK.load(Ordering::Relaxed), sat0);
+    }
+
+    #[test]
+    fn dp_gap_b_multi_combat_exile_cover_signature_branching() {
+        // Multi-attacker combat exile (spd 1, range 2, Unsummon(2)) must choose between
+        // distinct cover-signature relay hexes:
+        // From orig=(3,2), it covers {T1=(2,3), T2=(5,1)} (cover count 2 + `h==orig`).
+        // From h_good=(2,2), it covers {T1=(2,3), T3=(0,3)} (needed so Necro at (5,2) unsummons T2=(5,1)).
+        let multi_r2 = UnitDef::new_unsummon_k(5, 2, 2, 3, 1, 2, false, false, false, false, false);
+        let roster = UnitTable::from_slice(&[multi_r2]);
+        let mask = roster.all_buyable_mask();
+        let mut s = blank_state().with_roster(roster, [mask, mask]);
+        let n = N as u8;
+        let c_n1 = idx(n - 1, n - 1);
+        let c_sorc = idx(3, 2); // slot(0): spd 1, range 2, Unsummon(2), MOVE_EXILE
+        let c_t1 = idx(2, 3); // Zombie T1 (dist 1 from (3,2) and (2,2))
+        let c_n0 = idx(5, 2);
+        let c_t2 = idx(5, 1);
+        let c_t3 = idx(0, 3);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_sorc, 0, Unit::slot(0));
+        put(&mut s, c_t1, 1, Unit::ZOMBIE);
+        put(&mut s, c_t2, 1, Unit::ZOMBIE);
+        put(&mut s, c_t3, 1, Unit::ZOMBIE);
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[c_t1 as usize] = TARGET_UNSUMMON;
+        spec.targets[c_t2 as usize] = TARGET_UNSUMMON;
+        spec.targets[c_t3 as usize] = TARGET_UNSUMMON;
+        spec.targets[c_n1 as usize] = TARGET_STAY;
+        spec.moves[c_n0 as usize] = 0;
+        spec.moves[c_sorc as usize] = MOVE_EXILE;
+
+        let mut log = Vec::new();
+        let res = dp_realize_outcome_bounded(&s, &spec, 4096, &mut log);
+        assert!(
+            matches!(res, DpOutcome::Realized(_)),
+            "cover-signature branching must try h=(2,2) covering {{T1,T3}} instead of greedy orig=(3,2), got {res:?}"
+        );
+        let end = replay_path(&s, &log);
+        assert!(end.piece_at(c_t1).is_none());
+        assert!(end.piece_at(c_t2).is_none());
+        assert!(end.piece_at(c_t3).is_none());
+    }
+
+    #[test]
+    fn dp_gap_c_two_combat_exile_chain_leading_blow_pending_zero() {
+        // `pending == 0` (no non-exiled movers at all!). Ghost T=(1,3) (def 4) has ONLY ONE land
+        // neighbor h1=(2,3), currently occupied by combat exile R1=(2,3) (Serpent, atk 3, MOVE_EXILE).
+        // Combat exile R2=(3,3) (Serpent, spd 2, atk 3, non-lumbering, MOVE_EXILE) can ONLY strike T
+        // by moving onto h1 AFTER R1 delivers a leading blow (3 < 4) on T and exiles!
+        let mut s = blank_state();
+        let n = N as u8;
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(n - 1, n - 1);
+        let c_t = idx(1, 3);
+        let c_r1 = idx(2, 3);
+        let c_r2 = idx(3, 3);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+        put(&mut s, c_t, 1, Unit::GHOST);
+        put(&mut s, c_r1, 0, Unit::SERPENT);
+        put(&mut s, c_r2, 0, Unit::SERPENT);
+        for &nb in &NEIGHBORS[c_t as usize] {
+            if nb != NO_CELL && nb != c_r1 {
+                s.water |= bit(nb);
+            }
+        }
+        let witness_seq = [
+            MinionsMove::Attack { from: c_r1, to: c_t },
+            MinionsMove::Exile { at: c_r1 },
+            MinionsMove::Move { from: c_r2, to: c_r1 },
+            MinionsMove::Attack { from: c_r1, to: c_t },
+            MinionsMove::Exile { at: c_r1 },
+            MinionsMove::EndPhase,
+        ];
+        let _ = replay_path(&s, &witness_seq);
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[c_t as usize] = TARGET_KILL;
+        spec.targets[c_n1 as usize] = TARGET_STAY;
+        spec.moves[c_n0 as usize] = 0;
+        spec.moves[c_r1 as usize] = MOVE_EXILE;
+        spec.moves[c_r2 as usize] = MOVE_EXILE;
+
+        let sat0 = EXACT_SAT_FALLBACK.load(Ordering::Relaxed);
+        let mut log = Vec::new();
+        let res = dp_realize_outcome_bounded(&s, &spec, 4096, &mut log);
+        assert!(
+            matches!(res, DpOutcome::Realized(_)),
+            "2-exile chain with pending==0 must allow R1 leading blow + exile so R2 relays onto h1, got {res:?}"
+        );
+        let end = replay_path(&s, &log);
+        assert!(end.piece_at(c_t).is_none());
+        assert!(end.piece_at(c_r1).is_none());
+        assert!(end.piece_at(c_r2).is_none());
+
+        let path = exact_complete_exile(&s, &spec, true).expect("complete spec must realize");
+        let _ = replay_path(&s, &path);
+        assert_eq!(
+            EXACT_SAT_FALLBACK.load(Ordering::Relaxed),
+            sat0,
+            "2-exile chain must not trigger sat_fallback"
+        );
+    }
+
+    #[test]
+    fn dp_gap_d_independent_mrv_with_pending_and_complete_escalation() {
+        // 1. Independent-target MRV while `pending != 0`:
+        // One blocked pending mover M=(0,2) wants to land on T_dep=(1,2) (so `pending != 0` until
+        // T_dep dies), PLUS 6 independent targets T1..T6 each adjacent to a staying friendly unit
+        // whose cell unblocks nothing. Without independent-target MRV, `pending != 0` would cause
+        // 7! = 5040 target-order branches (hitting DP_MAX_NODES=4096). With independent-target MRV,
+        // DP forces each independent target in O(1) nodes!
+        let mut s = blank_state();
+        let n = N as u8;
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(n - 1, n - 1);
+        put(&mut s, c_n0, 0, Unit::NECROMANCER);
+        put(&mut s, c_n1, 1, Unit::NECROMANCER);
+
+        // Dependent target & blocked pending mover (Zombie at (0,2) wants (1,2); staying Zombie at (1,3) kills (1,2)).
+        let c_m = idx(0, 2);
+        let c_tdep = idx(1, 2);
+        let c_dep_atk = idx(1, 3);
+        put(&mut s, c_m, 0, Unit::ZOMBIE);
+        put(&mut s, c_tdep, 1, Unit::ZOMBIE);
+        put(&mut s, c_dep_atk, 0, Unit::ZOMBIE);
+
+        // 5 independent (target, staying-attacker) pairs far from M -> T_dep.
+        let pairs = [
+            (idx(4, 0), idx(3, 0)),
+            (idx(5, 1), idx(4, 1)),
+            (idx(5, 3), idx(4, 3)),
+            (idx(4, 5), idx(3, 5)),
+            (idx(2, 5), idx(2, 4)),
+        ];
+        let mut spec = TurnSpec::empty();
+        spec.targets[c_n1 as usize] = TARGET_STAY;
+        spec.targets[c_tdep as usize] = TARGET_KILL;
+        spec.moves[c_n0 as usize] = 0;
+        spec.moves[c_m as usize] = offset_index(c_m, c_tdep).unwrap();
+        spec.moves[c_dep_atk as usize] = 0;
+        for &(t, a) in &pairs {
+            put(&mut s, t, 1, Unit::ZOMBIE);
+            put(&mut s, a, 0, Unit::ZOMBIE);
+            spec.targets[t as usize] = TARGET_KILL;
+            spec.moves[a as usize] = 0;
+        }
+
+        let nodes0 = DP_STATS[1].load(Ordering::Relaxed);
+        let mut log = Vec::new();
+        let res = dp_realize_outcome_bounded(&s, &spec, 4096, &mut log);
+        let used_nodes = DP_STATS[1].load(Ordering::Relaxed) - nodes0;
+        assert!(
+            matches!(res, DpOutcome::Realized(_)),
+            "independent MRV with pending != 0 must realize cleanly, got {res:?}"
+        );
+        assert!(
+            used_nodes < 64,
+            "independent MRV must avoid target-order blowup (used_nodes={used_nodes})"
+        );
+        let end = replay_path(&s, &log);
+        assert!(end.piece_at(c_tdep).is_some_and(|(sd, _)| sd == 0));
+        for &(t, _) in &pairs {
+            assert!(end.piece_at(t).is_none());
+        }
+
+        // 2. RootedExactGuard arms 2500us default deadline + no_handoff, while `attack_part_exile`
+        // suspends the deadline so complete-declaration realization always runs unbounded.
+        let _g = RootedExactGuard::enter();
+        assert_eq!(
+            exact_deadline().map(|d| d.as_micros() as u64),
+            Some(ROOTED_EXACT_DEADLINE_US)
+        );
+        assert!(no_handoff());
+        let sat0 = EXACT_SAT_FALLBACK.load(Ordering::Relaxed);
+        let mut sf = blank_state().with_necros([NECRO_FLURRY, NECRO_BASIC]);
+        let fn0 = idx(2, 2);
+        let (fe1, fe2, fe3) = (idx(3, 2), idx(2, 3), idx(1, 3));
+        put(&mut sf, fn0, 0, Unit::NECROMANCER);
+        put(&mut sf, c_n1, 1, Unit::NECROMANCER);
+        put(&mut sf, fe1, 1, Unit::ZOMBIE);
+        put(&mut sf, fe2, 1, Unit::ZOMBIE);
+        put(&mut sf, fe3, 1, Unit::ZOMBIE);
+        let mut spf = TurnSpec::empty();
+        spf.moves[fn0 as usize] = 0;
+        spf.targets[fe1 as usize] = TARGET_UNSUMMON;
+        spf.targets[fe2 as usize] = TARGET_UNSUMMON;
+        spf.targets[fe3 as usize] = TARGET_UNSUMMON;
+        spf.targets[c_n1 as usize] = TARGET_STAY;
+        let post = attack_part_exile(&sf, &spf, true)
+            .expect("attack_part_exile must realize complete spec under RootedExactGuard");
+        assert!(post.piece_at(fe1).is_none());
+        assert!(post.piece_at(fe2).is_none());
+        assert!(post.piece_at(fe3).is_none());
+        assert_eq!(EXACT_SAT_FALLBACK.load(Ordering::Relaxed), sat0);
+        let _: NecroSpec = NECRO_FLURRY;
     }
 }
