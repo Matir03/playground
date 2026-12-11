@@ -15,6 +15,7 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 
 use crate::bitboard::{bit, Bb};
+use crate::game::MinionsMove;
 use crate::map::{rot, rot_bb, NO_CELL, NUM_CELLS};
 use crate::units::{Attack, TerrainKind, UnitStats, NUM_TERRAINS};
 
@@ -48,6 +49,20 @@ pub const BLOCKADE_SPELL_MASK: u64 = 1u64 << 43;
 /// Deck size: `54 + 14 = 68` cards.
 pub const WAVE3_SPELL_MASK: u64 = WAVE2_SPELL_MASK | CAT2B_SPELL_MASK | BLOCKADE_SPELL_MASK;
 
+/// Category 1 offensive combat spell bitmask (8 spells, bits `0..=7`):
+/// Cat 1a (`Fester=0`, `Dismember=1`, `Unsummon=2`),
+/// Cat 1b (`CriticalHit=3`), and
+/// Cat 1c (`Cleave=4`, `Sunder=5`, `IntoTheVoid=6`, `UnholyMight=7`).
+/// Deck size: `10 + 2 + 10 + 5 * 2 = 32` cards.
+pub const CAT1_SPELL_MASK: u64 = (1u64 << 8) - 1;
+
+/// Wave-4 newly added spell bitmask (9 spells = 8 Cat 1 + `Repeat=45`, `34` cards).
+pub const WAVE4_ADDED_MASK: u64 = CAT1_SPELL_MASK | (1u64 << (SpellId::Repeat as u8));
+
+/// Active spell bitmask for Wave 4 (35 spells = 26 Wave 3 + 8 Cat 1 + `Repeat`).
+/// Deck size: `68 + 34 = 102` cards.
+pub const WAVE4_SPELL_MASK: u64 = WAVE3_SPELL_MASK | WAVE4_ADDED_MASK;
+
 /// Active spell bitmask covering all 46 taxonomy spells (`132` cards total).
 pub const FULL_46_SPELL_MASK: u64 = (1u64 << NUM_SPELLS) - 1;
 
@@ -73,10 +88,15 @@ pub const SPELL_TURN_SPEC_BYTES_W1: usize = MAX_DUR_CASTS * 2 + 1 + 1 + MAX_VOLU
 /// 45B Wave-1 prefix + `pcb_mode` (1B) + `pcb_cards` (7B) + `pcb_money_spent` (2B) + `pcb_exiled_mask` (4B).
 pub const SPELL_TURN_SPEC_BYTES_W2: usize = SPELL_TURN_SPEC_BYTES_W1 + 1 + 7 + 2 + 4;
 
-/// Fixed Wave-3 byte width of [`SpellTurnSpec`] (`101B`, `repr(C)`, align 1):
+/// Legacy Wave-3 fixed byte width of [`SpellTurnSpec`] (`101B`, `repr(C)`, align 1):
 /// 59B Wave-2 prefix + `cs_terrain_ops` (16B) + `n_cs_terrain` (1B) + `end_terrain_ops` (24B) + `n_end_terrain` (1B).
-pub const SPELL_TURN_SPEC_BYTES: usize =
+pub const SPELL_TURN_SPEC_BYTES_W3: usize =
     SPELL_TURN_SPEC_BYTES_W2 + MAX_CS_TERRAIN_OPS * 4 + 1 + MAX_END_TERRAIN_OPS * 4 + 1;
+
+/// Fixed Wave-4 byte width of [`SpellTurnSpec`] (`113B`, `repr(C)`, align 1):
+/// 101B Wave-3 prefix + `combat_cards` (8B) + `repeat_spent` (1B)
+/// + `repeat_bounced_plus1` (2B) + `combat_ward_mana` (1B).
+pub const SPELL_TURN_SPEC_BYTES: usize = SPELL_TURN_SPEC_BYTES_W3 + 8 + 1 + 2 + 1;
 
 /// Number of channels in `rspell` / `nspell` (`[my_hand, pub_spent, my_passed, offer_mask]`).
 pub const RSPELL_CHANNELS: usize = 4;
@@ -335,6 +355,45 @@ pub const WAVE3_SPELLS: [SpellId; 26] = [
     SpellId::ManaWell,
 ];
 
+/// All 35 Wave-4 spells (8 Cat 1 + 26 Wave 3 + `Repeat`) in canonical ID order.
+pub const WAVE4_SPELLS: [SpellId; 35] = [
+    SpellId::Fester,
+    SpellId::Dismember,
+    SpellId::Unsummon,
+    SpellId::CriticalHit,
+    SpellId::Cleave,
+    SpellId::Sunder,
+    SpellId::IntoTheVoid,
+    SpellId::UnholyMight,
+    SpellId::Normalize,
+    SpellId::Firestorm,
+    SpellId::Earthquake,
+    SpellId::Flood,
+    SpellId::Whirlwind,
+    SpellId::Terraform,
+    SpellId::Reposition,
+    SpellId::Portal,
+    SpellId::Retreat,
+    SpellId::Spawn,
+    SpellId::LesserSpawn,
+    SpellId::Farspawn,
+    SpellId::RaiseZombie,
+    SpellId::Shield,
+    SpellId::Protection,
+    SpellId::Persistent,
+    SpellId::Weaken,
+    SpellId::Nerf,
+    SpellId::RayOfEnfeeblement,
+    SpellId::FreezeRay,
+    SpellId::Lumbering,
+    SpellId::Shackle,
+    SpellId::WingClip,
+    SpellId::Drain,
+    SpellId::Blockade,
+    SpellId::ManaWell,
+    SpellId::Repeat,
+];
+
 impl SpellId {
     /// All 46 spells in canonical index order.
     pub const ALL: [SpellId; NUM_SPELLS] = {
@@ -449,6 +508,32 @@ impl SpellId {
     #[inline]
     pub const fn is_wave3(self) -> bool {
         (WAVE3_SPELL_MASK & self.bit()) != 0
+    }
+
+    #[inline]
+    pub const fn is_cat1(self) -> bool {
+        (CAT1_SPELL_MASK & self.bit()) != 0
+    }
+
+    #[inline]
+    pub const fn is_cat1a(self) -> bool {
+        matches!(
+            self,
+            SpellId::Fester | SpellId::Dismember | SpellId::Unsummon
+        )
+    }
+
+    #[inline]
+    pub const fn is_cat1c(self) -> bool {
+        matches!(
+            self,
+            SpellId::Cleave | SpellId::Sunder | SpellId::IntoTheVoid | SpellId::UnholyMight
+        )
+    }
+
+    #[inline]
+    pub const fn is_wave4(self) -> bool {
+        (WAVE4_SPELL_MASK & self.bit()) != 0
     }
 
     /// Matching singleton [`TerrainKind`] for the 4 single-terrain placement spells
@@ -1069,6 +1154,12 @@ pub struct SpellState {
     pub blockades: [Bb; 2],
     /// Per-side flag set on the turn `PickNecro(7)` (`NECRO_TERRAIN`) was chosen (blocks native `SpawnTerrain` on that turn only).
     pub terrain_necro_just_picked: [bool; 2],
+    /// Turn-local `Repeat` armed flag (`game.py:455`): next non-duration cast bounces back to hand.
+    pub repeat_spell: bool,
+    /// Turn-local `CriticalHit` stacks on enemy minions (`0..=255`; 1 stack consumed per strike -> `2x`).
+    pub crit_stacks: [u8; NUM_CELLS],
+    /// Turn-local most recent attack/Cat-1c target cell per friendly unit (`NO_CELL` = none or left play).
+    pub last_attack_target: [u8; NUM_CELLS],
     /// Copy-on-write cold deck/hand state (`Arc::make_mut` on mutation).
     pub cold: Arc<SpellColdState>,
 }
@@ -1090,6 +1181,9 @@ impl PartialEq for SpellState {
             && self.terrains == other.terrains
             && self.blockades == other.blockades
             && self.terrain_necro_just_picked == other.terrain_necro_just_picked
+            && self.repeat_spell == other.repeat_spell
+            && self.crit_stacks == other.crit_stacks
+            && self.last_attack_target == other.last_attack_target
             && self.cold == other.cold
     }
 }
@@ -1132,6 +1226,9 @@ impl SpellState {
             terrains: [NO_CELL; NUM_TERRAINS],
             blockades: [0; 2],
             terrain_necro_just_picked: [false; 2],
+            repeat_spell: false,
+            crit_stacks: [0; NUM_CELLS],
+            last_attack_target: [NO_CELL; NUM_CELLS],
             cold: Arc::new(cold),
         }
     }
@@ -1164,6 +1261,9 @@ impl SpellState {
             terrains: [NO_CELL; NUM_TERRAINS],
             blockades: [0; 2],
             terrain_necro_just_picked: [false; 2],
+            repeat_spell: false,
+            crit_stacks: [0; NUM_CELLS],
+            last_attack_target: [NO_CELL; NUM_CELLS],
             cold: Arc::new(cold),
         }
     }
@@ -1241,6 +1341,53 @@ impl SpellState {
         self.next_grant_order = 0;
     }
 
+    /// Zero turn-local Wave-4 combat state (`crit_stacks` and `last_attack_target`),
+    /// optionally clearing `repeat_spell` (`clear_repeat = false` on mid-turn `same_turn` reset).
+    #[inline]
+    pub fn clear_turn_local_combat(&mut self, clear_repeat: bool) {
+        if clear_repeat {
+            self.repeat_spell = false;
+        }
+        self.crit_stacks = [0; NUM_CELLS];
+        self.last_attack_target = [NO_CELL; NUM_CELLS];
+    }
+
+    /// Clear Wave-4 per-cell combat state when a unit leaves `cell`, sweeping any
+    /// `last_attack_target` pointing to `cell` back to `NO_CELL` (`#1617 M1.3`).
+    #[inline]
+    pub fn clear_cell_combat_state(&mut self, cell: u8) {
+        let idx = cell as usize;
+        self.crit_stacks[idx] = 0;
+        self.last_attack_target[idx] = NO_CELL;
+        for x in &mut self.last_attack_target {
+            if *x == cell {
+                *x = NO_CELL;
+            }
+        }
+    }
+
+    /// Relocate Wave-4 per-cell combat state when a single friendly unit moves from `from` to `to`.
+    /// Note: Wave-6 enemy displacement spells (e.g. `Stumble`/`ForceBack`) MUST ALSO remap
+    /// `for x in &mut self.last_attack_target { if *x == from { *x = to; } }` (`#1617 M1.3`).
+    #[inline]
+    pub fn relocate_cell_combat_state(&mut self, from: u8, to: u8) {
+        let f = from as usize;
+        let t = to as usize;
+        self.crit_stacks[t] = self.crit_stacks[f];
+        self.crit_stacks[f] = 0;
+        self.last_attack_target[t] = self.last_attack_target[f];
+        self.last_attack_target[f] = NO_CELL;
+    }
+
+    /// Swap Wave-4 per-cell combat state for two friendly units swapped by `Portal`.
+    #[inline]
+    pub fn swap_cell_combat_state(&mut self, a: u8, b: u8) {
+        let ai = a as usize;
+        let bi = b as usize;
+        self.crit_stacks.swap(ai, bi);
+        self.last_attack_target.swap(ai, bi);
+    }
+
     /// Active slice of single-use spawn grants (`spawn_grants[..n_spawn_grants]`).
     #[inline]
     pub fn spawn_grants_slice(&self) -> &[SpawnGrant] {
@@ -1314,16 +1461,25 @@ impl SpellState {
         }
     }
 
-    /// Rotate board-indexed arrays (`unit_durs`, `dmg_hi`, `turn_spawn_grant`, `spawn_grants`)
-    /// by 180 degrees via `rot(i)` / `rot_bb` and swap per-side arrays (`hands`, `passed`,
-    /// `pub_passed_cnt`, `mana_drains`).
+    /// Rotate board-indexed arrays (`unit_durs`, `dmg_hi`, `crit_stacks`, `last_attack_target`,
+    /// `turn_spawn_grant`, `spawn_grants`) by 180 degrees via `rot(i)` / `rot_bb` and swap
+    /// per-side arrays (`hands`, `passed`, `pub_passed_cnt`, `mana_drains`).
     pub fn rotated(&self) -> Self {
         let mut unit_durs = [UnitDur::EMPTY; NUM_CELLS];
         let mut dmg_hi = [0u16; NUM_CELLS];
+        let mut crit_stacks = [0u8; NUM_CELLS];
+        let mut last_attack_target = [NO_CELL; NUM_CELLS];
         for i in 0..NUM_CELLS {
             let j = rot(i);
             unit_durs[j] = self.unit_durs[i];
             dmg_hi[j] = self.dmg_hi[i];
+            crit_stacks[j] = self.crit_stacks[i];
+            let lat = self.last_attack_target[i];
+            last_attack_target[j] = if lat != NO_CELL && (lat as usize) < NUM_CELLS {
+                rot(lat as usize) as u8
+            } else {
+                NO_CELL
+            };
         }
         let n = (self.n_spawn_grants as usize).min(MAX_SPAWN_GRANTS);
         let mut spawn_grants = [SpawnGrant::default(); MAX_SPAWN_GRANTS];
@@ -1372,6 +1528,9 @@ impl SpellState {
             terrains,
             blockades,
             terrain_necro_just_picked,
+            repeat_spell: self.repeat_spell,
+            crit_stacks,
+            last_attack_target,
             cold: Arc::new(cold),
         }
     }
@@ -1475,6 +1634,9 @@ pub struct ObservableSpellView {
     pub terrains: [u8; NUM_TERRAINS],
     pub blockades: [Bb; 2], // [me, opp]
     pub terrain_necro_just_picked: [bool; 2], // [me, opp]
+    pub repeat_spell: bool,
+    pub crit_stacks: [u8; NUM_CELLS],
+    pub last_attack_target: [u8; NUM_CELLS],
 }
 
 impl PartialEq for ObservableSpellView {
@@ -1499,6 +1661,9 @@ impl PartialEq for ObservableSpellView {
             && self.terrains == other.terrains
             && self.blockades == other.blockades
             && self.terrain_necro_just_picked == other.terrain_necro_just_picked
+            && self.repeat_spell == other.repeat_spell
+            && self.crit_stacks == other.crit_stacks
+            && self.last_attack_target == other.last_attack_target
     }
 }
 
@@ -1534,6 +1699,9 @@ impl ObservableSpellView {
                 sp.terrain_necro_just_picked[me],
                 sp.terrain_necro_just_picked[opp],
             ],
+            repeat_spell: sp.repeat_spell,
+            crit_stacks: sp.crit_stacks,
+            last_attack_target: sp.last_attack_target,
         }
     }
 
@@ -1638,6 +1806,29 @@ impl ObservableSpellView {
             mix(a, b, (self.blockades[1] as u64) ^ 0xB10C_0003_u64);
             mix(a, b, ((self.blockades[1] >> 64) as u64) ^ 0xB10C_0004_u64);
         }
+        // `#1617 M1.4`: mix Wave-4 turn-local fields ONLY when non-default so
+        // spell-less and Wave 1-3 hashes stay 100% bit-identical.
+        if self.repeat_spell {
+            mix(a, b, 0x5245_5045_4154_0001_u64);
+        }
+        for (i, &cs) in self.crit_stacks.iter().enumerate() {
+            if cs != 0 {
+                mix(
+                    a,
+                    b,
+                    u64::from(cs) | ((i as u64) << 8) | (0x4352_4954_u64 << 32),
+                );
+            }
+        }
+        for (i, &lat) in self.last_attack_target.iter().enumerate() {
+            if lat != NO_CELL {
+                mix(
+                    a,
+                    b,
+                    u64::from(lat) | ((i as u64) << 8) | (0x4C41_5447_u64 << 32),
+                );
+            }
+        }
     }
 }
 
@@ -1728,6 +1919,9 @@ pub fn determinize_for_mover(sp: &SpellState, mover: u8, seed: u64) -> SpellStat
         terrains: sp.terrains,
         blockades: sp.blockades,
         terrain_necro_just_picked: sp.terrain_necro_just_picked,
+        repeat_spell: sp.repeat_spell,
+        crit_stacks: sp.crit_stacks,
+        last_attack_target: sp.last_attack_target,
         cold: Arc::new(cold),
     }
 }
@@ -1826,8 +2020,107 @@ impl TerrainOp {
     }
 }
 
+/// Canonicalize `repeat_bounced_plus1: [u8; 2]` so non-zero entries are sorted ascending
+/// first with trailing zeros (`[x, 0]` or `[min, max]`), never `[0, x]` (`#1617 M8.2`).
+#[inline]
+pub const fn canonicalize_repeat_bounced(arr: [u8; 2]) -> [u8; 2] {
+    match arr {
+        [0, 0] => [0, 0],
+        [0, y] => [y, 0],
+        [x, 0] => [x, 0],
+        [x, y] if x <= y => [x, y],
+        [x, y] => [y, x],
+    }
+}
+
+/// Frozen Wave-4 combat spell plan shared across `w4-combat-solver` and `w4-search` (`#1617 M10.1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CombatSpellPlan {
+    /// Net-spent Cat 1 combat cards `[Fester..=UnholyMight]` (`SpellId 0..=7`).
+    pub combat_cards: [u8; 8],
+    /// Number of `SpellId::Repeat` cards spent during combat (`0..=2`).
+    pub repeat_spent: u8,
+    /// Canonically sorted bounced non-duration spells stored as `spell_id + 1` (`0` = unused).
+    pub repeat_bounced_plus1: [u8; 2],
+    /// Total raw enemy Ward mana paid across all Cat 1 combat casts (incl. bounced casts).
+    pub combat_ward_mana: u8,
+    /// Total raw printed mana cost paid in combat (incl. `Repeat`'s 1M each and bounced casts).
+    pub sorcery_mana: u8,
+    /// True iff the last combat bounce has `Delta_after_combat == 0` (requires post-combat headroom).
+    pub needs_bounce_headroom: bool,
+    /// Bitboard of surviving friendly minions with `ATTACKED` set after this plan (`#1617 M6.3`,
+    /// required for exact `Retreat` legality in `PostCombatBoard`).
+    pub attacked_mask: Bb,
+    /// Replay-verified atomic combat action trace from turn-start `base`.
+    pub actions: Arc<[MinionsMove]>,
+}
+
+impl CombatSpellPlan {
+    /// Construct a 0-spell combat plan with the given surviving `attacked_mask` and trace.
+    #[inline]
+    pub fn empty(attacked_mask: Bb, actions: Arc<[MinionsMove]>) -> Self {
+        Self {
+            combat_cards: [0; 8],
+            repeat_spent: 0,
+            repeat_bounced_plus1: [0; 2],
+            combat_ward_mana: 0,
+            sorcery_mana: 0,
+            needs_bounce_headroom: false,
+            attacked_mask,
+            actions,
+        }
+    }
+
+    /// Total raw mana cost paid in combat without `ManaWell` (`sorcery_mana + combat_ward_mana`).
+    #[inline]
+    pub const fn total_mana_no_well(&self) -> u16 {
+        (self.sorcery_mana as u16) + (self.combat_ward_mana as u16)
+    }
+
+    /// 9-tuple `[combat_cards[0..8], repeat_spent]` used by `S0_ALT_CARD` (`#1617 M9`).
+    #[inline]
+    pub const fn net_spent_all(&self) -> [u8; 9] {
+        [
+            self.combat_cards[0],
+            self.combat_cards[1],
+            self.combat_cards[2],
+            self.combat_cards[3],
+            self.combat_cards[4],
+            self.combat_cards[5],
+            self.combat_cards[6],
+            self.combat_cards[7],
+            self.repeat_spent,
+        ]
+    }
+
+    /// Total net cards spent in combat (`sum(combat_cards) + repeat_spent`).
+    #[inline]
+    pub const fn total_net_cards(&self) -> u8 {
+        self.combat_cards[0]
+            + self.combat_cards[1]
+            + self.combat_cards[2]
+            + self.combat_cards[3]
+            + self.combat_cards[4]
+            + self.combat_cards[5]
+            + self.combat_cards[6]
+            + self.combat_cards[7]
+            + self.repeat_spent
+    }
+
+    /// Deterministic canonical sort key (`#1617 M4.2`).
+    #[inline]
+    pub const fn canonical_sort_key(&self) -> ([u8; 8], u8, u16, [u8; 2]) {
+        (
+            self.combat_cards,
+            self.repeat_spent,
+            self.total_mana_no_well(),
+            self.repeat_bounced_plus1,
+        )
+    }
+}
+
 /// Whole-turn spell declaration appended to [`crate::turn::TurnSpec`] (`repr(C)`, align 1,
-/// 101 bytes, all-zero default for spell-less turns).
+/// 113 bytes, all-zero default for spell-less turns).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct SpellTurnSpec {
@@ -1861,10 +2154,21 @@ pub struct SpellTurnSpec {
     pub end_terrain_ops: [TerrainOp; MAX_END_TERRAIN_OPS],
     /// Number of active entries in `end_terrain_ops` (`0..=MAX_END_TERRAIN_OPS`).
     pub n_end_terrain: u8,
+    /// Wave 4 (`#1617 M8`): net-spent Cat 1 combat cards `[Fester..=UnholyMight]` (`SpellId 0..=7`).
+    pub combat_cards: [u8; 8],
+    /// Wave 4 (`#1617 M8`): number of `SpellId::Repeat` cards spent this turn (`0..=2`).
+    pub repeat_spent: u8,
+    /// Wave 4 (`#1617 M8.2`): canonically sorted bounced non-duration spells stored as `spell_id + 1`
+    /// (`0` = unused; non-zero entries ascending first with trailing zeros).
+    pub repeat_bounced_plus1: [u8; 2],
+    /// Wave 4 (`#1617 M8`): total raw enemy Ward mana paid across all Cat 1 combat casts.
+    pub combat_ward_mana: u8,
 }
 
 const _: () = assert!(
-    size_of::<SpellTurnSpec>() == SPELL_TURN_SPEC_BYTES && align_of::<SpellTurnSpec>() == 1
+    size_of::<SpellTurnSpec>() == 113
+        && size_of::<SpellTurnSpec>() == SPELL_TURN_SPEC_BYTES
+        && align_of::<SpellTurnSpec>() == 1
 );
 
 impl Default for SpellTurnSpec {
@@ -1894,6 +2198,10 @@ impl SpellTurnSpec {
         n_cs_terrain: 0,
         end_terrain_ops: [TerrainOp::EMPTY; MAX_END_TERRAIN_OPS],
         n_end_terrain: 0,
+        combat_cards: [0; 8],
+        repeat_spent: 0,
+        repeat_bounced_plus1: [0; 2],
+        combat_ward_mana: 0,
     };
 
     #[inline]
@@ -1939,6 +2247,69 @@ impl SpellTurnSpec {
             && self.pcb_exiled_mask_le[3] == 0
             && self.n_cs_terrain == 0
             && self.n_end_terrain == 0
+            && self.combat_cards[0] == 0
+            && self.combat_cards[1] == 0
+            && self.combat_cards[2] == 0
+            && self.combat_cards[3] == 0
+            && self.combat_cards[4] == 0
+            && self.combat_cards[5] == 0
+            && self.combat_cards[6] == 0
+            && self.combat_cards[7] == 0
+            && self.repeat_spent == 0
+            && self.repeat_bounced_plus1[0] == 0
+            && self.repeat_bounced_plus1[1] == 0
+            && self.combat_ward_mana == 0
+    }
+
+    /// True if any Wave-4 combat spell or `Repeat` field is non-zero.
+    #[inline]
+    pub const fn has_combat_spells(&self) -> bool {
+        self.combat_cards[0] != 0
+            || self.combat_cards[1] != 0
+            || self.combat_cards[2] != 0
+            || self.combat_cards[3] != 0
+            || self.combat_cards[4] != 0
+            || self.combat_cards[5] != 0
+            || self.combat_cards[6] != 0
+            || self.combat_cards[7] != 0
+            || self.repeat_spent != 0
+            || self.repeat_bounced_plus1[0] != 0
+            || self.repeat_bounced_plus1[1] != 0
+            || self.combat_ward_mana != 0
+    }
+
+    /// Total net-spent Cat 1 combat cards (`sum(combat_cards[0..8])`).
+    #[inline]
+    pub const fn combat_cards_total(&self) -> u8 {
+        self.combat_cards[0]
+            + self.combat_cards[1]
+            + self.combat_cards[2]
+            + self.combat_cards[3]
+            + self.combat_cards[4]
+            + self.combat_cards[5]
+            + self.combat_cards[6]
+            + self.combat_cards[7]
+    }
+
+    /// Append a bounced non-duration `spell` into `repeat_bounced_plus1` in canonical
+    /// non-zero-first ascending order (`#1617 M8.2`). Returns `false` if `spell.is_duration()`
+    /// or both slots are already occupied.
+    pub fn push_repeat_bounced(&mut self, spell: SpellId) -> bool {
+        if spell.is_duration() {
+            return false;
+        }
+        self.repeat_bounced_plus1 = canonicalize_repeat_bounced(self.repeat_bounced_plus1);
+        let enc = (spell as u8) + 1;
+        if self.repeat_bounced_plus1[0] == 0 {
+            self.repeat_bounced_plus1[0] = enc;
+            true
+        } else if self.repeat_bounced_plus1[1] == 0 {
+            self.repeat_bounced_plus1[1] = enc;
+            self.repeat_bounced_plus1 = canonicalize_repeat_bounced(self.repeat_bounced_plus1);
+            true
+        } else {
+            false
+        }
     }
 
     #[inline]
@@ -2077,9 +2448,10 @@ impl SpellTurnSpec {
         for op in &mut self.end_terrain_ops[n_end..] {
             *op = TerrainOp::EMPTY;
         }
+        self.repeat_bounced_plus1 = canonicalize_repeat_bounced(self.repeat_bounced_plus1);
     }
 
-    /// Serialize to fixed `SPELL_TURN_SPEC_BYTES` (101B) raw little-endian bytes.
+    /// Serialize to fixed `SPELL_TURN_SPEC_BYTES` (113B) raw little-endian bytes.
     #[inline]
     pub fn to_bytes(&self) -> [u8; SPELL_TURN_SPEC_BYTES] {
         let mut out = [0u8; SPELL_TURN_SPEC_BYTES];
@@ -2127,20 +2499,30 @@ impl SpellTurnSpec {
         }
         out[at] = self.n_end_terrain;
         at += 1;
+        debug_assert_eq!(at, SPELL_TURN_SPEC_BYTES_W3);
+        out[at..at + 8].copy_from_slice(&self.combat_cards);
+        at += 8;
+        out[at] = self.repeat_spent;
+        at += 1;
+        out[at..at + 2].copy_from_slice(&self.repeat_bounced_plus1);
+        at += 2;
+        out[at] = self.combat_ward_mana;
+        at += 1;
         debug_assert_eq!(at, SPELL_TURN_SPEC_BYTES);
         out
     }
 
     /// Deserialize from Wave-1 (`SPELL_TURN_SPEC_BYTES_W1` = 45B), Wave-2
-    /// (`SPELL_TURN_SPEC_BYTES_W2` = 59B), or Wave-3 (`SPELL_TURN_SPEC_BYTES` = 101B)
-    /// raw bytes with validation.
+    /// (`SPELL_TURN_SPEC_BYTES_W2` = 59B), Wave-3 (`SPELL_TURN_SPEC_BYTES_W3` = 101B),
+    /// or Wave-4 (`SPELL_TURN_SPEC_BYTES` = 113B) raw bytes with validation.
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
         if b.len() != SPELL_TURN_SPEC_BYTES_W1
             && b.len() != SPELL_TURN_SPEC_BYTES_W2
+            && b.len() != SPELL_TURN_SPEC_BYTES_W3
             && b.len() != SPELL_TURN_SPEC_BYTES
         {
             bail!(
-                "spell turn spec: expected {SPELL_TURN_SPEC_BYTES_W1}, {SPELL_TURN_SPEC_BYTES_W2}, or {SPELL_TURN_SPEC_BYTES} bytes, got {}",
+                "spell turn spec: expected {SPELL_TURN_SPEC_BYTES_W1}, {SPELL_TURN_SPEC_BYTES_W2}, {SPELL_TURN_SPEC_BYTES_W3}, or {SPELL_TURN_SPEC_BYTES} bytes, got {}",
                 b.len()
             );
         }
@@ -2175,7 +2557,7 @@ impl SpellTurnSpec {
             s.pcb_exiled_mask_le.copy_from_slice(&b[at..at + 4]);
             at += 4;
         }
-        if b.len() == SPELL_TURN_SPEC_BYTES {
+        if b.len() >= SPELL_TURN_SPEC_BYTES_W3 {
             for op in &mut s.cs_terrain_ops {
                 op.kind = b[at];
                 op.op = b[at + 1];
@@ -2193,6 +2575,16 @@ impl SpellTurnSpec {
                 at += 4;
             }
             s.n_end_terrain = b[at];
+            at += 1;
+        }
+        if b.len() == SPELL_TURN_SPEC_BYTES {
+            s.combat_cards.copy_from_slice(&b[at..at + 8]);
+            at += 8;
+            s.repeat_spent = b[at];
+            at += 1;
+            s.repeat_bounced_plus1.copy_from_slice(&b[at..at + 2]);
+            at += 2;
+            s.combat_ward_mana = b[at];
         }
         if (s.n_durs as usize) > MAX_DUR_CASTS {
             bail!("spell turn spec: n_durs {} > {MAX_DUR_CASTS}", s.n_durs);
@@ -2249,13 +2641,25 @@ impl SpellTurnSpec {
                 bail!("spell turn spec: invalid terrain op anchor {}", op.anchor);
             }
         }
+        for &v in &s.repeat_bounced_plus1 {
+            if v != 0 {
+                let Some(sp) = SpellId::from_u8(v - 1) else {
+                    bail!("spell turn spec: invalid repeat_bounced_plus1 entry {v}");
+                };
+                if sp.is_duration() {
+                    bail!(
+                        "spell turn spec: repeat_bounced_plus1 entry {sp} cannot be a duration spell"
+                    );
+                }
+            }
+        }
         Ok(s)
     }
 }
 
-// ── Exact O(1) Deferred-ManaWell Potential `Phi` Helpers (`#1538` §2.2 + `W5`)
+// ── Exact O(1) Deferred-ManaWell Potential `Phi` Helpers (`#1538` §2.2 + `W5` + `W4 M5.1`)
 
-/// Summary of the exact O(1) `Phi` potential for a candidate duration multiset `S`.
+/// Summary of the exact O(1) `Phi` potential for a candidate turn spell multiset `S`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhiEval {
     /// Potential without casting `ManaWell`: `m_0 + H_0 - |S| + K(S) - C(S)`.
@@ -2264,10 +2668,14 @@ pub struct PhiEval {
     pub phi_well: i32,
     /// Resulting mana after casting `S` without `ManaWell`: `m_0 + K(S) - C(S)`.
     pub mana_no_well: i32,
-    /// Resulting mana after casting `ManaWell` + `S`: `m_0 + K(S)`.
+    /// Resulting mana after casting `ManaWell` + `S`: `m_0 + K(S)` (or `-1` if `Repeat` bounced `ManaWell`).
     pub mana_with_well: i32,
     /// Whether `ManaWell` is available (`!base_inf_mana && rem_mana_well > 0`).
     pub can_use_well: bool,
+    /// Whether `Repeat` headroom (`game.py:7965`) holds on the no-`ManaWell` path (`#1617 M5.1`).
+    pub no_well_headroom_ok: bool,
+    /// Whether `Repeat` headroom (`game.py:7965`) holds on the with-`ManaWell` path (`#1617 M5.1`).
+    pub with_well_headroom_ok: bool,
 }
 
 impl PhiEval {
@@ -2299,34 +2707,105 @@ impl PhiEval {
             mana_no_well,
             mana_with_well,
             can_use_well,
+            no_well_headroom_ok: true,
+            with_well_headroom_ok: true,
         }
     }
 
-    /// Exact legality predicate (`W5` / Opus `B5`):
-    /// - Empty `S` (`count_s == 0`, i.e., `Done`) is ALWAYS legal, even when `Phi_0 < 0`
-    ///   (e.g., double-drained with empty hand; EOT debt settlement clamps to `0`).
-    /// - Non-empty `S` is legal iff `phi_no >= 0 || (can_use_well && phi_well >= 0)`.
+    /// Wave-4 exact O(1) `Phi` + `Repeat` headroom evaluation (`#1608` §2.3 + `#1617 M5.1`):
+    ///
+    /// Computes separate `delta_after_no_well` and `delta_after_with_well` headroom checks so
+    /// warded Cantrips (`Weaken(ward=1)`) under `ManaWell` vs no-`ManaWell` are never conflated,
+    /// and models `Repeat -> ManaWell` (`mw_bounced`: `Repeat` pays `1M` before `inf_mana` activates,
+    /// while `ManaWell` itself bounces back to hand).
     #[inline]
-    pub const fn is_legal(self, count_s: i32) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    pub const fn compute_with_repeat(
+        m0: i32,
+        h0: i32,
+        base_inf_mana: bool,
+        rem_mana_well: u8,
+        count_net_non_mw: i32,
+        cantrips_k: i32,
+        total_cost_c: i32,
+        has_repeat: bool,
+        mw_bounced: bool,
+        delta_after_no_well: i32,
+        delta_after_with_well: i32,
+    ) -> Self {
+        let eff_cost_no = if base_inf_mana { 0 } else { total_cost_c };
+        let mana_no_well = m0 + cantrips_k - eff_cost_no;
+        let rem_cards_no = h0 - count_net_non_mw;
+        let phi_no = mana_no_well + rem_cards_no;
+
+        let mw_repeat_cost = if mw_bounced && !base_inf_mana { 1 } else { 0 };
+        let mana_with_well = m0 + cantrips_k - mw_repeat_cost;
+        let rem_cards_well = h0 - count_net_non_mw - if mw_bounced { 0 } else { 1 };
+        let phi_well = mana_with_well + rem_cards_well;
+
+        let can_use_well = !base_inf_mana && rem_mana_well > 0;
+        let no_well_headroom_ok = !mw_bounced && (!has_repeat || phi_no + delta_after_no_well >= 1);
+        let with_well_headroom_ok =
+            (!has_repeat && !mw_bounced) || phi_well + delta_after_with_well >= 1;
+        Self {
+            phi_no,
+            phi_well,
+            mana_no_well,
+            mana_with_well,
+            can_use_well,
+            no_well_headroom_ok,
+            with_well_headroom_ok,
+        }
+    }
+
+    /// True if the no-`ManaWell` path is prefix-legal (`#1617 M5.1` + `M6.2`).
+    #[inline]
+    pub const fn no_well_ok(self, count_s: i32) -> bool {
         if count_s == 0 {
             true
         } else {
-            self.phi_no >= 0 || (self.can_use_well && self.phi_well >= 0)
+            self.phi_no >= 0 && self.no_well_headroom_ok
         }
     }
 
-    /// True when `ManaWell` is strictly required to legally pay for `S` (`phi_no < 0` and
-    /// `can_use_well && phi_well >= 0`).
+    /// True if the with-`ManaWell` path is available and prefix-legal (`#1617 M5.1` + `M6.2`).
+    #[inline]
+    pub const fn with_well_ok(self, count_s: i32) -> bool {
+        if !self.can_use_well {
+            return false;
+        }
+        if count_s == 0 {
+            true
+        } else {
+            self.phi_well >= 0 && self.with_well_headroom_ok
+        }
+    }
+
+    /// Exact legality predicate (`W5` / Opus `B5` / Wave-4 `M5.1`):
+    /// - Empty `S` (`count_s == 0`, i.e., `Done`) is ALWAYS legal, even when `Phi_0 < 0`
+    ///   (e.g., double-drained with empty hand; EOT debt settlement clamps to `0`).
+    /// - Non-empty `S` is legal iff `no_well_ok(count_s) || with_well_ok(count_s)`.
+    #[inline]
+    pub const fn is_legal(self, count_s: i32) -> bool {
+        self.no_well_ok(count_s) || self.with_well_ok(count_s)
+    }
+
+    /// True when `ManaWell` is strictly required to legally pay for `S`.
     #[inline]
     pub const fn mana_well_forced(self, count_s: i32) -> bool {
-        count_s > 0 && self.phi_no < 0 && self.can_use_well && self.phi_well >= 0
+        count_s > 0 && !self.no_well_ok(count_s) && self.with_well_ok(count_s)
     }
 
     /// True when `CardSettlement` S1 should expose the binary `{UseManaWell, SkipManaWell}`
     /// choice (both paths are legal and `mana_no_well < 0` so `ManaWell` saves debt).
     #[inline]
     pub const fn mana_well_optional(self) -> bool {
-        self.can_use_well && self.mana_no_well < 0 && self.phi_no >= 0 && self.phi_well >= 0
+        self.can_use_well
+            && self.mana_no_well < 0
+            && self.phi_no >= 0
+            && self.no_well_headroom_ok
+            && self.phi_well >= 0
+            && self.with_well_headroom_ok
     }
 }
 
@@ -2351,15 +2830,18 @@ pub fn is_canonical_noop_cast(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{
-        determinize_for_mover, encode_rdur_cell, encode_rdur_cell_with_terrain, full_deck_counts,
-        is_canonical_noop_cast, multiset_total, pack_terrain_blockade_nibble, DurCast,
-        ObservableSpellView, PhiEval, SpawnGrant, SpellId, SpellState, SpellTurnSpec, TerrainOp,
-        UnitDur, BLOCKADE_SPELL_MASK, CAT2B_SPELL_MASK, CAT3_SPELL_MASK, FULL_46_SPELL_MASK,
+        canonicalize_repeat_bounced, determinize_for_mover, encode_rdur_cell,
+        encode_rdur_cell_with_terrain, full_deck_counts, is_canonical_noop_cast, multiset_total,
+        pack_terrain_blockade_nibble, CombatSpellPlan, DurCast, ObservableSpellView, PhiEval,
+        SpawnGrant, SpellId, SpellState, SpellTurnSpec, TerrainOp, UnitDur, BLOCKADE_SPELL_MASK,
+        CAT1_SPELL_MASK, CAT2B_SPELL_MASK, CAT3_SPELL_MASK, FULL_46_SPELL_MASK, NUM_SPELLS,
         SPELL_META, SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1, SPELL_TURN_SPEC_BYTES_W2,
-        TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
-        WAVE1_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELLS, WAVE2_SPELL_MASK, WAVE3_SPELLS,
-        WAVE3_SPELL_MASK,
+        SPELL_TURN_SPEC_BYTES_W3, TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
+        TERRAIN_OP_TERRAFORM, WAVE1_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELLS, WAVE2_SPELL_MASK,
+        WAVE3_SPELLS, WAVE3_SPELL_MASK, WAVE4_ADDED_MASK, WAVE4_SPELLS, WAVE4_SPELL_MASK,
     };
     use crate::bitboard::bit;
     use crate::map::{rot, rot_bb, NO_CELL};
@@ -2612,10 +3094,11 @@ mod tests {
         assert_eq!(r.spawn_grants[1].cell, rot(9) as u8);
         assert_eq!(r.spawn_grants[1].reach, 2);
 
-        // SpellTurnSpec 45B W1 + 59B W2 + 101B W3 wire compatibility & is_empty().
+        // SpellTurnSpec 45B W1 + 59B W2 + 101B W3 + 113B W4 wire compatibility & is_empty().
         assert_eq!(SPELL_TURN_SPEC_BYTES_W1, 45);
         assert_eq!(SPELL_TURN_SPEC_BYTES_W2, 59);
-        assert_eq!(SPELL_TURN_SPEC_BYTES, 101);
+        assert_eq!(SPELL_TURN_SPEC_BYTES_W3, 101);
+        assert_eq!(SPELL_TURN_SPEC_BYTES, 113);
         let mut spec = SpellTurnSpec::EMPTY;
         assert!(spec.is_empty());
         spec.pcb_mode = 1;
@@ -2623,12 +3106,15 @@ mod tests {
         spec.set_pcb_money_spent(7);
         spec.set_pcb_exiled_mask(0b10101);
         assert!(!spec.is_empty());
-        let raw101 = spec.to_bytes();
-        let dec101 = SpellTurnSpec::from_bytes(&raw101).expect("101B roundtrip");
+        let raw113 = spec.to_bytes();
+        let dec113 = SpellTurnSpec::from_bytes(&raw113).expect("113B roundtrip");
+        assert_eq!(dec113, spec);
+        assert_eq!(dec113.pcb_money_spent(), 7);
+        assert_eq!(dec113.pcb_exiled_mask(), 0b10101);
+        let raw101 = &raw113[..SPELL_TURN_SPEC_BYTES_W3];
+        let dec101 = SpellTurnSpec::from_bytes(raw101).expect("101B W3 compat");
         assert_eq!(dec101, spec);
-        assert_eq!(dec101.pcb_money_spent(), 7);
-        assert_eq!(dec101.pcb_exiled_mask(), 0b10101);
-        let raw59 = &raw101[..SPELL_TURN_SPEC_BYTES_W2];
+        let raw59 = &raw113[..SPELL_TURN_SPEC_BYTES_W2];
         let dec59 = SpellTurnSpec::from_bytes(raw59).expect("59B W2 compat");
         assert_eq!(dec59, spec);
 
@@ -2760,13 +3246,128 @@ mod tests {
         assert!(!s3.is_empty());
         s3.canonicalize();
         let raw = s3.to_bytes();
-        assert_eq!(raw.len(), 101);
+        assert_eq!(raw.len(), 113);
         assert_eq!(SpellTurnSpec::from_bytes(&raw).unwrap(), s3);
+        assert_eq!(
+            SpellTurnSpec::from_bytes(&raw[..SPELL_TURN_SPEC_BYTES_W3]).unwrap(),
+            s3
+        );
         let sr = s3.rotated();
         assert_eq!(sr.cs_terrain_ops[0].dst, rot(12) as u8);
         assert_eq!(sr.cs_terrain_ops[0].anchor, NO_CELL);
         assert_eq!(sr.end_terrain_ops[0].dst, rot(20) as u8);
         assert_eq!(sr.end_terrain_ops[0].anchor, rot(19) as u8);
         assert_eq!(sr.rotated(), s3);
+    }
+
+    #[test]
+    fn wave4_masks_combat_state_113b_spec_and_repeat_phi() {
+        assert_eq!(CAT1_SPELL_MASK.count_ones(), 8);
+        assert_eq!(WAVE4_ADDED_MASK.count_ones(), 9);
+        assert_eq!(WAVE4_SPELL_MASK.count_ones(), 35);
+        assert_eq!(multiset_total(&full_deck_counts(CAT1_SPELL_MASK)), 32);
+        assert_eq!(multiset_total(&full_deck_counts(WAVE4_ADDED_MASK)), 34);
+        assert_eq!(multiset_total(&full_deck_counts(WAVE4_SPELL_MASK)), 102);
+        for sp in WAVE4_SPELLS {
+            assert!(sp.is_wave4());
+        }
+        assert!(SpellId::Fester.is_cat1() && SpellId::Fester.is_cat1a());
+        assert!(SpellId::UnholyMight.is_cat1() && SpellId::UnholyMight.is_cat1c());
+        assert!(!SpellId::Repeat.is_cat1() && SpellId::Repeat.is_wave4());
+
+        // Turn-local Wave-4 state: rotation (both key & value for last_attack_target),
+        // ObservableSpellView hashing (M1.4), determinizer preservation, and sweep on clear.
+        let mut sp = SpellState::new(WAVE4_SPELL_MASK, true, 0x4444);
+        let obs_default = ObservableSpellView::from_spell_state(&sp, 0);
+        let (mut ha0, mut hb0) = (17u64, 29u64);
+        obs_default.mix_into_hash(&mut ha0, &mut hb0);
+
+        sp.repeat_spell = true;
+        sp.crit_stacks[15] = 2;
+        sp.last_attack_target[4] = 15;
+        let obs_w4 = ObservableSpellView::from_spell_state(&sp, 0);
+        let (mut ha1, mut hb1) = (17u64, 29u64);
+        obs_w4.mix_into_hash(&mut ha1, &mut hb1);
+        assert_ne!((ha0, hb0), (ha1, hb1));
+
+        let det = determinize_for_mover(&sp, 0, 0x7777);
+        assert_eq!(det.repeat_spell, true);
+        assert_eq!(det.crit_stacks[15], 2);
+        assert_eq!(det.last_attack_target[4], 15);
+
+        let r = sp.rotated();
+        assert!(r.repeat_spell);
+        assert_eq!(r.crit_stacks[rot(15)], 2);
+        assert_eq!(r.last_attack_target[rot(4)], rot(15) as u8);
+        assert_eq!(r.rotated(), sp);
+
+        // Sweeping dead target 15 clears crit_stacks[15] AND resets last_attack_target[4] to NO_CELL.
+        sp.clear_cell_combat_state(15);
+        assert_eq!(sp.crit_stacks[15], 0);
+        assert_eq!(sp.last_attack_target[4], NO_CELL);
+
+        // M8.2 repeat_bounced_plus1 canonicalization: NEVER `[0, x]`!
+        assert_eq!(canonicalize_repeat_bounced([0, 0]), [0, 0]);
+        assert_eq!(canonicalize_repeat_bounced([0, 5]), [5, 0]);
+        assert_eq!(canonicalize_repeat_bounced([5, 0]), [5, 0]);
+        assert_eq!(canonicalize_repeat_bounced([7, 3]), [3, 7]);
+
+        // 113B SpellTurnSpec roundtrip, is_empty(), and M8.2 validation.
+        let mut s4 = SpellTurnSpec::EMPTY;
+        assert!(s4.is_empty());
+        assert!(!s4.has_combat_spells());
+        s4.combat_cards[SpellId::Fester.index()] = 2;
+        s4.repeat_spent = 1;
+        assert!(s4.push_repeat_bounced(SpellId::Dismember));
+        assert!(!s4.push_repeat_bounced(SpellId::Shield)); // duration rejected
+        s4.combat_ward_mana = 1;
+        assert!(!s4.is_empty());
+        assert!(s4.has_combat_spells());
+        assert_eq!(s4.combat_cards_total(), 2);
+        assert_eq!(
+            s4.repeat_bounced_plus1,
+            [(SpellId::Dismember as u8) + 1, 0]
+        );
+        let raw113 = s4.to_bytes();
+        assert_eq!(raw113.len(), 113);
+        assert_eq!(SpellTurnSpec::from_bytes(&raw113).unwrap(), s4);
+
+        // Reject invalid spell id (> NUM_SPELLS) or duration spell in repeat_bounced_plus1.
+        let mut bad_id = raw113;
+        bad_id[110] = (NUM_SPELLS as u8) + 1;
+        assert!(SpellTurnSpec::from_bytes(&bad_id).is_err());
+        let mut bad_dur = raw113;
+        bad_dur[110] = (SpellId::Shield as u8) + 1;
+        assert!(SpellTurnSpec::from_bytes(&bad_dur).is_err());
+
+        // M10.1 CombatSpellPlan helper check.
+        let empty_plan = CombatSpellPlan::empty(bit(3), Arc::from([]));
+        assert_eq!(empty_plan.total_mana_no_well(), 0);
+        assert_eq!(empty_plan.total_net_cards(), 0);
+        assert_eq!(empty_plan.attacked_mask, bit(3));
+
+        // M5.1 PhiEval::compute_with_repeat exact headroom checks:
+        // Case A: m=0, H=2, [Repeat, Fester], bare Repeat->Fester (delta_after=0): phi_no=0 < 1 -> illegal!
+        let p_bare = PhiEval::compute_with_repeat(0, 2, false, 0, 1, 0, 1, true, false, 0, 0);
+        assert_eq!(p_bare.phi_no, 0);
+        assert!(!p_bare.no_well_ok(1));
+        assert!(!p_bare.is_legal(1));
+
+        // Case B: m=0, H=2, [Repeat, Fester], Repeat->Fester->Fester (2nd Fester gives delta_after=1): legal!
+        let p_dbl = PhiEval::compute_with_repeat(0, 2, false, 0, 2, 0, 1, true, false, 1, 1);
+        assert_eq!(p_dbl.phi_no, -1);
+        assert!(!p_dbl.no_well_ok(2));
+        // With m=1: phi_no = 0, phi_no + delta_after = 1 >= 1 -> legal!
+        let p_dbl_m1 = PhiEval::compute_with_repeat(1, 2, false, 0, 2, 0, 1, true, false, 1, 1);
+        assert_eq!(p_dbl_m1.phi_no, 0);
+        assert!(p_dbl_m1.no_well_ok(2));
+
+        // Case C: Repeat->ManaWell with m=0, H=2, bare (delta_after=0) -> phi_well=0 < 1 -> illegal;
+        // with Shield after (H=3, delta_after_with_well=1) -> phi_well=0, 0+1>=1 -> legal!
+        let p_mw_bare = PhiEval::compute_with_repeat(0, 2, false, 1, 1, 0, 1, true, true, 0, 0);
+        assert!(!p_mw_bare.with_well_ok(1));
+        let p_mw_shield = PhiEval::compute_with_repeat(0, 3, false, 1, 2, 0, 1, true, true, 1, 1);
+        assert!(p_mw_shield.with_well_ok(2));
+        assert!(p_mw_shield.mana_well_forced(2));
     }
 }

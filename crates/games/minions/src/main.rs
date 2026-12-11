@@ -33,6 +33,7 @@ use minions_engine::lattice::RootedParams;
 use minions_engine::map::{idx, N as MAP_N, NO_CELL, NUM_CELLS};
 use minions_engine::spells::{
     SpellId, SpellState, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
+    WAVE4_SPELL_MASK,
 };
 use minions_engine::stepsp::{
     apply_t1x, money_probe, parse_eval_necros, parse_eval_rosters, parse_t1x_pairs,
@@ -4575,7 +4576,9 @@ fn build_diff_state(case: &JsonValue) -> Result<(MinionsState, DiffUnitMeta)> {
     let init = &case["init"];
     let seed = case["seed"].as_u64().unwrap_or(0);
     let wave = case["wave"].as_u64().unwrap_or(1);
-    let active_mask = if wave >= 3 {
+    let active_mask = if wave >= 4 {
+        WAVE4_SPELL_MASK
+    } else if wave >= 3 {
         WAVE3_SPELL_MASK
     } else if wave >= 2 {
         WAVE2_SPELL_MASK
@@ -4654,6 +4657,9 @@ fn build_diff_state(case: &JsonValue) -> Result<(MinionsState, DiffUnitMeta)> {
         .with_roster(roster, [avail_mask, avail_mask])
         .with_necros(necros)
         .with_adv_necro_sel(adv_necro);
+    if let Some(ptw) = case["points_to_win"].as_u64() {
+        state = state.with_points_to_win(ptw as u8);
+    }
     state.cells = [0; NUM_CELLS];
     state.pstate = [0; NUM_CELLS];
     state.side = side;
@@ -4721,6 +4727,14 @@ fn build_diff_state(case: &JsonValue) -> Result<(MinionsState, DiffUnitMeta)> {
     let mut sp = SpellState::empty_hands(active_mask, false, seed);
     sp.mana = init["mana"][active_col].as_i64().unwrap_or(0) as i8;
     sp.inf_mana = init["infinite_mana"][active_col].as_bool().unwrap_or(false);
+    if let Some(rs_obj) = init["repeat_spell"].as_object() {
+        sp.repeat_spell = rs_obj
+            .get(active_col)
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+    } else if let Some(rs_b) = init["repeat_spell"].as_bool() {
+        sp.repeat_spell = rs_b;
+    }
     sp.mana_drains = [
         init["mana_drains"]["yellow"].as_u64().unwrap_or(0) as u8,
         init["mana_drains"]["blue"].as_u64().unwrap_or(0) as u8,
@@ -4972,6 +4986,27 @@ fn parse_diff_move(
             )?;
             Ok(MinionsMove::Attack { from, to })
         }
+        "attack_split" => {
+            let from = parse_diff_hex(
+                aval["from_hex"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing from_hex"))?,
+            )?;
+            let to = parse_diff_hex(
+                aval["to_hex"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing to_hex"))?,
+            )?;
+            let dmg = aval["dmg"]
+                .as_u64()
+                .or_else(|| aval["amount"].as_u64())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "case {case_id} turn {t_idx} act {a_idx}: missing dmg/amount for attack_split"
+                    )
+                })? as u8;
+            Ok(MinionsMove::AttackSplit { from, to, dmg })
+        }
         "buy" => {
             let tpl = aval["template_id"]
                 .as_str()
@@ -5041,6 +5076,21 @@ fn verify_diff_snapshot(
         "case {case_id} {label}: active inf_mana mismatch rust={} py={exp_inf}",
         sp.inf_mana
     );
+    if let Some(rs_obj) = snap["repeat_spell"].as_object() {
+        if let Some(exp_rs) = rs_obj.get(active_col).and_then(JsonValue::as_bool) {
+            ensure!(
+                sp.repeat_spell == exp_rs,
+                "case {case_id} {label}: active repeat_spell mismatch rust={} py={exp_rs}",
+                sp.repeat_spell
+            );
+        }
+    } else if let Some(exp_rs) = snap["repeat_spell"].as_bool() {
+        ensure!(
+            sp.repeat_spell == exp_rs,
+            "case {case_id} {label}: active repeat_spell mismatch rust={} py={exp_rs}",
+            sp.repeat_spell
+        );
+    }
     if let Some(m_obj) = snap["money"].as_object() {
         for (s_idx, col) in [(0usize, "yellow"), (1usize, "blue")] {
             if let Some(exp_m) = m_obj.get(col).and_then(JsonValue::as_u64) {
@@ -5157,6 +5207,13 @@ fn verify_diff_snapshot(
                 eff.spawn == exp_spwn,
                 "case {case_id} {label}: spawn stat mismatch at {hex_str} rust={} py={exp_spwn}",
                 eff.spawn
+            );
+        }
+        if let Some(exp_cs) = uval["crit_stacks"].as_u64() {
+            ensure!(
+                u64::from(sp.crit_stacks[cell as usize]) == exp_cs,
+                "case {case_id} {label}: crit_stacks mismatch at {hex_str} rust={} py={exp_cs}",
+                sp.crit_stacks[cell as usize]
             );
         }
         if side == state.side {

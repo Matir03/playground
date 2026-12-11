@@ -381,20 +381,15 @@ impl TurnSpec {
     }
 
     /// Decode a wire-encoded [`TurnSpec`], accepting legacy `3 * NUM_CELLS`, `TURN_SPEC_BYTES`,
-    /// Wave-1 `TURN_SPEC_FULL_BYTES_W1`, Wave-2 `TURN_SPEC_FULL_BYTES_W2`, and Wave-3
-    /// `TURN_SPEC_FULL_BYTES` formats.
+    /// and any supported [`SpellTurnSpec`] tier (`45B` W1, `59B` W2, `101B` W3, `113B` W4).
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
-        let is_full_spell = b.len() == TURN_SPEC_FULL_BYTES_W1
-            || b.len() == TURN_SPEC_FULL_BYTES_W2
-            || b.len() == TURN_SPEC_FULL_BYTES;
+        let is_full_spell = b.len() > TURN_SPEC_BYTES;
         if b.len() != 3 * NUM_CELLS && b.len() != TURN_SPEC_BYTES && !is_full_spell {
             bail!(
-                "turn spec: expected {}, {}, {}, {}, or {} bytes, got {}",
+                "turn spec: expected {}, {}, or >{} bytes, got {}",
                 3 * NUM_CELLS,
                 TURN_SPEC_BYTES,
-                TURN_SPEC_FULL_BYTES_W1,
-                TURN_SPEC_FULL_BYTES_W2,
-                TURN_SPEC_FULL_BYTES,
+                TURN_SPEC_BYTES,
                 b.len()
             );
         }

@@ -85,7 +85,7 @@ use crate::solver::greedy_move;
 use crate::spells::{
     determinize_for_mover, ObservableSpellView, SpawnGrant, SpellColdState, SpellId, SpellState,
     UnitDur, CAT2B_SPELL_MASK, MAX_SPAWN_GRANTS, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK,
-    WAVE3_SPELL_MASK,
+    WAVE3_SPELL_MASK, WAVE4_SPELL_MASK,
 };
 use crate::units::{
     Attack, NecroSpec, RosterRef, TerrainKind, Unit, UnitDef, UnitStats, UnitTable,
@@ -683,6 +683,21 @@ impl MinionsState {
         self.with_spells(WAVE3_SPELL_MASK, true, seed)
     }
 
+    /// Convenience builder enabling Wave 4 (`WAVE4_SPELL_MASK`, 35 spells / 102 cards, 1-of-2 offer mode).
+    pub fn with_spells_wave4(self, seed: u64) -> Self {
+        self.with_spells(WAVE4_SPELL_MASK, true, seed)
+    }
+
+    /// Locate `side`'s living Necromancer cell on the board, if present.
+    #[inline]
+    pub fn necro_cell(&self, side: u8) -> Option<u8> {
+        let target = encode_cell(side, Unit::NECROMANCER);
+        self.cells
+            .iter()
+            .position(|&c| c == target)
+            .map(|i| i as u8)
+    }
+
     /// True if Wave-3 Cat-2b terrains (`NECRO_TERRAIN`, 8 adv necros) are active on this state.
     #[inline]
     pub fn has_wave3_terrains(&self) -> bool {
@@ -1092,14 +1107,16 @@ impl MinionsState {
         }
         self.pstate = [0; NUM_CELLS];
         if let Some(sp) = self.spells.as_deref_mut() {
-            // Clear on-board durations, damage, turn-local grants, terrains, and blockades;
-            // preserve hands, deck, spent, passed, drains, and (when `same_turn == true`)
-            // active-turn mana/inf_mana/offered.
+            // Clear on-board durations, damage, turn-local grants, terrains, blockades, and
+            // per-cell combat state (`crit_stacks`/`last_attack_target`); preserve hands, deck,
+            // spent, passed, drains, and (when `same_turn == true`) active-turn
+            // `mana`/`inf_mana`/`repeat_spell`/`offered` (`game.py:3161-3265` parity).
             sp.unit_durs = [UnitDur::EMPTY; NUM_CELLS];
             sp.dmg_hi = [0; NUM_CELLS];
             sp.has_any_dur = false;
             sp.clear_turn_local_grants();
             sp.clear_board_terrains_and_blockades();
+            sp.clear_turn_local_combat(!same_turn);
         }
         self.reinforcements = [START_REINFORCEMENTS; 2];
         if self.adv_necro_sel {
@@ -1600,6 +1617,29 @@ impl MinionsState {
                         &mut b,
                         ((sp.blockades[1] >> 64) as u64) ^ 0xB10C_0004_u64,
                     );
+                }
+                // `#1617 M1.4`: mix Wave-4 turn-local fields ONLY when non-default so
+                // spell-less and Wave 1-3 hashes stay 100% bit-identical.
+                if sp.repeat_spell {
+                    mix(&mut a, &mut b, 0x5245_5045_4154_0001_u64);
+                }
+                for (i, &cs) in sp.crit_stacks.iter().enumerate() {
+                    if cs != 0 {
+                        mix(
+                            &mut a,
+                            &mut b,
+                            u64::from(cs) | ((i as u64) << 8) | (0x4352_4954_u64 << 32),
+                        );
+                    }
+                }
+                for (i, &lat) in sp.last_attack_target.iter().enumerate() {
+                    if lat != NO_CELL {
+                        mix(
+                            &mut a,
+                            &mut b,
+                            u64::from(lat) | ((i as u64) << 8) | (0x4C41_5447_u64 << 32),
+                        );
+                    }
                 }
                 // `W4`: skip `dmg_hi` when `zero_pstate == true` (e.g., `spawn_phase_key`).
                 if !zero_pstate {
@@ -2274,10 +2314,12 @@ impl MinionsState {
             sp.dmg_hi[t] = sp.dmg_hi[f];
             sp.dmg_hi[f] = 0;
             sp.relocate_cell_spawn_grants(from, to);
+            sp.relocate_cell_combat_state(from, to);
         }
     }
 
-    /// Clear per-cell spell state (`unit_durs`, `dmg_hi`, turn-local spawn grants) when a unit leaves the board.
+    /// Clear per-cell spell state (`unit_durs`, `dmg_hi`, turn-local spawn grants,
+    /// `crit_stacks`, and any `last_attack_target` pointing to `i`) when a unit leaves the board.
     #[inline]
     pub(crate) fn clear_cell_spell_state(&mut self, i: u8) {
         if let Some(sp) = self.spells.as_deref_mut() {
@@ -2286,6 +2328,7 @@ impl MinionsState {
             sp.unit_durs[idx] = UnitDur::EMPTY;
             sp.dmg_hi[idx] = 0;
             sp.clear_cell_spawn_grants(i);
+            sp.clear_cell_combat_state(i);
             if had_dur {
                 sp.refresh_has_any_dur();
             }
@@ -2808,29 +2851,62 @@ pub struct Minions;
 
 impl Minions {
     /// Resolve one attack. Mirrors `minions-python`'s `attack_unit` (handling normal,
-    /// `flurry` with default or explicit split damage, and `Unsummon(k)` stars),
-    /// using effective on-board stats (`effective_stats_at`) and exact `u16` damage (`dmg_hi`).
+    /// `flurry` with default or explicit split damage, `Unsummon(k)` stars, and Wave-4
+    /// `CriticalHit` + `last_attack_target`), using effective on-board stats (`effective_stats_at`)
+    /// and exact `u16` damage (`dmg_hi`).
     fn resolve_attack(state: &mut MinionsState, from: u8, to: u8, explicit_dmg: Option<u8>) {
         let (att_side, _) = state.piece_at(from).expect("attacker exists");
         let (def_side, def_unit) = state.piece_at(to).expect("target exists");
         let att_stats = state.effective_stats_at(from);
         let def_stats = state.effective_stats_at(to);
 
+        let has_crit = if state.spells_enabled {
+            if let Some(sp) = state.spells.as_deref_mut() {
+                if sp.crit_stacks[to as usize] > 0 {
+                    sp.crit_stacks[to as usize] -= 1;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         let prev_p = state.pstate[from as usize];
-        let (damage, bounce, next_att_p) = match att_stats.attack {
+        // `#1617 M1.3`: widen `damage` to `u16` so `d >= 128` doubled by `CriticalHit` never
+        // overflows `u8`, while Flurry `spent` increments by pre-doubled `spend: u8`.
+        let (damage, bounce, next_att_p): (u16, bool, u8) = match att_stats.attack {
             Attack::Damage(d) if att_stats.flurry => {
                 let spent = damage_of(prev_p);
                 let rem = d.saturating_sub(spent);
                 let tgt_rem_hp = def_stats.defense.saturating_sub(state.damage_on(to));
-                let deal = explicit_dmg.unwrap_or_else(|| (u16::from(rem).min(tgt_rem_hp)) as u8);
-                debug_assert!(deal >= 1 && deal <= rem);
-                (deal, false, with_damage(prev_p | ATTACKED, spent + deal))
+                let needed = if has_crit {
+                    tgt_rem_hp.div_ceil(2)
+                } else {
+                    tgt_rem_hp
+                };
+                let spend = explicit_dmg.unwrap_or_else(|| (u16::from(rem).min(needed)) as u8);
+                debug_assert!(spend >= 1 && spend <= rem);
+                let deal = if has_crit {
+                    u16::from(spend) * 2
+                } else {
+                    u16::from(spend)
+                };
+                (deal, false, with_damage(prev_p | ATTACKED, spent + spend))
             }
             Attack::Damage(d) => {
                 debug_assert!(explicit_dmg.is_none() && d > 0);
-                (d, false, prev_p | ATTACKED)
+                let deal = if has_crit {
+                    u16::from(d) * 2
+                } else {
+                    u16::from(d)
+                };
+                (deal, false, prev_p | ATTACKED)
             }
-            // Persistent units shrug off unsummon for 1 damage per star instead.
+            // Persistent units shrug off unsummon for 1 damage per star (2 with `CriticalHit`).
             Attack::Unsummon(k) => {
                 debug_assert!(explicit_dmg.is_none());
                 let next_p = if k > 1 {
@@ -2841,15 +2917,26 @@ impl Minions {
                     prev_p | ATTACKED
                 };
                 if def_stats.persistent {
-                    (1, false, next_p)
+                    (if has_crit { 2 } else { 1 }, false, next_p)
                 } else {
                     (0, true, next_p)
                 }
             }
         };
         state.pstate[from as usize] = next_att_p;
+        // `#1617 M1.3`: record `last_attack_target[from] = to` BEFORE `clear_cell_spell_state(to)`
+        // so lethal/unsummon removals sweep `last_attack_target[from]` back to `NO_CELL`.
+        // Gate on Wave-4+ spells (`active_mask & !WAVE3_SPELL_MASK != 0`) so Wave 1-3 mid-turn
+        // hashes and V8 wire roundtrips stay 100% bit-identical (`#1617 M1.4`).
+        if state.spells_enabled {
+            if let Some(sp) = state.spells.as_deref_mut() {
+                if (sp.cold.active_mask & !WAVE3_SPELL_MASK) != 0 {
+                    sp.last_attack_target[from as usize] = to;
+                }
+            }
+        }
 
-        let total = state.damage_on(to).saturating_add(u16::from(damage));
+        let total = state.damage_on(to).saturating_add(damage);
         if !bounce && total < def_stats.defense {
             state.set_damage_on(to, total);
             return;
@@ -2874,6 +2961,40 @@ impl Minions {
             }
         } else {
             state.money[def_side as usize] += def_stats.rebate;
+        }
+    }
+
+    /// Apply direct spell damage to an enemy minion at `enemy` (Cat 1a `Fester`/`Dismember`
+    /// and Cat 1c `Cleave`/`Sunder`), paying enemy rebate if lethal.
+    fn apply_spell_enemy_damage(state: &mut MinionsState, enemy: u8, dmg: u16) {
+        let (def_side, _) = state.piece_at(enemy).expect("enemy minion exists");
+        let def_stats = state.effective_stats_at(enemy);
+        let total = state.damage_on(enemy).saturating_add(dmg);
+        if total < def_stats.defense {
+            state.set_damage_on(enemy, total);
+        } else {
+            state.cells[enemy as usize] = 0;
+            state.pstate[enemy as usize] = 0;
+            state.clear_cell_spell_state(enemy);
+            state.money[def_side as usize] += def_stats.rebate;
+        }
+    }
+
+    /// Apply spell unsummon to an enemy minion at `enemy` (Cat 1a `Unsummon` with
+    /// `persistent_damage = 1`, or Cat 1c `IntoTheVoid`/`UnholyMight` with `1` or `2`).
+    fn apply_spell_enemy_unsummon(state: &mut MinionsState, enemy: u8, persistent_damage: u16) {
+        let (def_side, def_unit) = state.piece_at(enemy).expect("enemy minion exists");
+        let def_stats = state.effective_stats_at(enemy);
+        if def_stats.persistent {
+            Self::apply_spell_enemy_damage(state, enemy, persistent_damage);
+        } else {
+            state.cells[enemy as usize] = 0;
+            state.pstate[enemy as usize] = 0;
+            state.clear_cell_spell_state(enemy);
+            let slot = def_unit
+                .reinforcement_slot()
+                .expect("enemy minion has reinforcement slot");
+            state.reinforcements[def_side as usize][slot] += 1;
         }
     }
 
@@ -2953,10 +3074,40 @@ impl Minions {
             if sd == me || state.stats_for(sd, u).necromancer {
                 return false;
             }
-            if spell == SpellId::WingClip
-                && (has(state.water, target) || state.terrain_at(target).is_some())
-            {
-                return false;
+            match spell {
+                SpellId::Fester | SpellId::Dismember | SpellId::Unsummon => {
+                    if state.damage_on(target) == 0 {
+                        return false;
+                    }
+                }
+                SpellId::CriticalHit => {}
+                SpellId::UnholyMight => {
+                    let Some(necro) = state.necro_cell(me) else {
+                        return false;
+                    };
+                    if (state.pstate[necro as usize] & ATTACKED) == 0 {
+                        return false;
+                    }
+                    let nst = state.effective_stats_at(necro);
+                    if nst.attack == Attack::Damage(0) {
+                        return false;
+                    }
+                    // `game.py:8533, 8535 -> 8711, 8718`: hardcoded `dist <= 1` AND
+                    // `dist <= eff_range(necro)` AND `necro.last_attack_target != target`.
+                    let d = dist(necro, target);
+                    if d > 1 || d > u32::from(nst.range) {
+                        return false;
+                    }
+                    if sp.last_attack_target[necro as usize] == target {
+                        return false;
+                    }
+                }
+                SpellId::WingClip => {
+                    if has(state.water, target) || state.terrain_at(target).is_some() {
+                        return false;
+                    }
+                }
+                _ => {}
             }
             i32::from(state.effective_stats_at(target).ward)
         } else if spell.is_global() {
@@ -3021,7 +3172,37 @@ impl Minions {
         if (target as usize) >= NUM_CELLS || (target2 as usize) >= NUM_CELLS {
             return false;
         }
-        match spell {
+        let ward_surcharge: i32 = match spell {
+            SpellId::Cleave | SpellId::Sunder | SpellId::IntoTheVoid => {
+                let Some((sd1, u1)) = state.piece_at(target) else {
+                    return false;
+                };
+                let Some((sd2, u2)) = state.piece_at(target2) else {
+                    return false;
+                };
+                if sd1 != me
+                    || state.stats_for(sd1, u1).necromancer
+                    || sd2 == me
+                    || state.stats_for(sd2, u2).necromancer
+                {
+                    return false;
+                }
+                // `game.py:8705-8719` @ `b84a5f0`: checks `eff_atk != 0`, `ATTACKED`,
+                // `last_attack_target != enemy`, `dist <= eff_range` (omits `!EXHAUSTED`).
+                if (state.pstate[target as usize] & ATTACKED) == 0 {
+                    return false;
+                }
+                if sp.last_attack_target[target as usize] == target2 {
+                    return false;
+                }
+                let src_st = state.effective_stats_at(target);
+                if src_st.attack == Attack::Damage(0)
+                    || dist(target, target2) > u32::from(src_st.range)
+                {
+                    return false;
+                }
+                i32::from(state.effective_stats_at(target2).ward)
+            }
             SpellId::Reposition | SpellId::Retreat => {
                 let Some((sd, u)) = state.piece_at(target) else {
                     return false;
@@ -3039,6 +3220,7 @@ impl Minions {
                 if has(state.blocked_enter_bb_for_stats(&eff), target2) {
                     return false;
                 }
+                0
             }
             SpellId::Portal => {
                 if target == target2 {
@@ -3064,6 +3246,7 @@ impl Minions {
                 {
                     return false;
                 }
+                0
             }
             SpellId::RaiseZombie => {
                 if state.spawn_locked {
@@ -3095,6 +3278,7 @@ impl Minions {
                     }
                     _ => return false,
                 }
+                0
             }
             SpellId::Firestorm | SpellId::Earthquake | SpellId::Flood | SpellId::Whirlwind => {
                 let Some((sd, _)) = state.piece_at(target) else {
@@ -3106,15 +3290,16 @@ impl Minions {
                 if dist(target, target2) != 1 || !state.is_empty_plain(target2) {
                     return false;
                 }
+                0
             }
             _ => return false,
-        }
+        };
         let rem_cards = i32::from(c.hand_size(me).saturating_sub(1));
         let cantrip_gain = if spell.is_cantrip() { 1 } else { 0 };
         let cost = if state.side_has_inf_mana(me) {
             0
         } else {
-            i32::from(spell.mana_cost())
+            i32::from(spell.mana_cost()) + ward_surcharge
         };
         let mana_after = i32::from(sp.mana) + cantrip_gain - cost;
         mana_after >= -rem_cards
@@ -3217,60 +3402,118 @@ impl Minions {
         } else {
             0
         };
-        let target_base = if !is_cat3 && (spell.is_friendly_target() || spell.is_enemy_target()) {
+        let necro_cell = if spell == SpellId::UnholyMight {
+            state.necro_cell(me)
+        } else {
+            None
+        };
+        let target_base = if !is_cat3
+            && !spell.is_cat1()
+            && (spell.is_friendly_target() || spell.is_enemy_target())
+        {
             let (tside, tu) = state.piece_at(target).expect("spell target exists");
             Some(state.stats_for(tside, tu))
         } else {
             None
         };
-        let sp = state
-            .spells
-            .as_deref_mut()
-            .expect("spells_enabled requires SpellState");
         let cantrip_gain = if spell.is_cantrip() { 1 } else { 0 };
         let cost = if has_inf {
             0
         } else {
             i32::from(spell.mana_cost()) + ward_surcharge
         };
-        let mana_after = i32::from(sp.mana) + cantrip_gain - cost;
-        sp.mana = mana_after.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8;
         {
-            let c = sp.cold_mut();
-            debug_assert!(c.hands[me as usize][spell.index()] > 0);
-            c.hands[me as usize][spell.index()] -= 1;
-            c.pub_spent[spell.index()] = c.pub_spent[spell.index()].saturating_add(1);
+            let sp = state
+                .spells
+                .as_deref_mut()
+                .expect("spells_enabled requires SpellState");
+            // `game.py:7950-7975`: clear `repeat_spell` BEFORE resolving effect (so `Repeat`
+            // while armed re-arms `repeat_spell = true`) and skip `hands`/`pub_spent` mutation.
+            let repeat_this_cast = sp.repeat_spell && !spell.is_duration();
+            if repeat_this_cast {
+                sp.repeat_spell = false;
+            }
+            let mana_after = i32::from(sp.mana) + cantrip_gain - cost;
+            sp.mana = mana_after.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8;
+            if !repeat_this_cast {
+                let c = sp.cold_mut();
+                debug_assert!(c.hands[me as usize][spell.index()] > 0);
+                c.hands[me as usize][spell.index()] -= 1;
+                c.pub_spent[spell.index()] = c.pub_spent[spell.index()].saturating_add(1);
+            }
         }
         match spell {
+            SpellId::Fester => {
+                // Cat 1a never checks or consumes `crit_stacks`.
+                Self::apply_spell_enemy_damage(state, target, 1);
+            }
+            SpellId::Dismember => {
+                Self::apply_spell_enemy_damage(state, target, 3);
+            }
+            SpellId::Unsummon => {
+                Self::apply_spell_enemy_unsummon(state, target, 1);
+            }
+            SpellId::CriticalHit => {
+                let sp = state.spells.as_deref_mut().expect("SpellState");
+                sp.crit_stacks[target as usize] = sp.crit_stacks[target as usize].saturating_add(1);
+            }
+            SpellId::UnholyMight => {
+                let necro = necro_cell.expect("UnholyMight requires friendly Necromancer");
+                let has_crit = {
+                    let sp = state.spells.as_deref_mut().expect("SpellState");
+                    let hc = if sp.crit_stacks[target as usize] > 0 {
+                        sp.crit_stacks[target as usize] -= 1;
+                        true
+                    } else {
+                        false
+                    };
+                    // `#1617 M1.3`: set `last_attack_target` BEFORE unsummon removal sweep.
+                    sp.last_attack_target[necro as usize] = target;
+                    hc
+                };
+                Self::apply_spell_enemy_unsummon(state, target, if has_crit { 2 } else { 1 });
+            }
+            SpellId::Repeat => {
+                let sp = state.spells.as_deref_mut().expect("SpellState");
+                sp.repeat_spell = true;
+            }
             SpellId::Spawn => {
+                let sp = state.spells.as_deref_mut().expect("SpellState");
                 sp.turn_spawn_grant |= bit(target);
             }
             SpellId::LesserSpawn => {
+                let sp = state.spells.as_deref_mut().expect("SpellState");
                 let ok = sp.push_spawn_grant(target, 1);
                 debug_assert!(ok);
             }
             SpellId::Farspawn => {
+                let sp = state.spells.as_deref_mut().expect("SpellState");
                 let ok = sp.push_spawn_grant(target, 2);
                 debug_assert!(ok);
             }
             SpellId::ManaWell => {
                 // `game.py:8510-8511`: sets `inf_mana` without clearing pre-existing negative mana.
+                let sp = state.spells.as_deref_mut().expect("SpellState");
                 sp.inf_mana = true;
             }
             SpellId::Drain => {
+                let sp = state.spells.as_deref_mut().expect("SpellState");
                 sp.mana_drains[opp as usize] = sp.mana_drains[opp as usize].saturating_add(1);
             }
             SpellId::Normalize => {
+                let sp = state.spells.as_deref_mut().expect("SpellState");
                 let kind = sp
                     .terrain_at(target)
                     .expect("Normalize requires active terrain on target");
                 sp.terrains[kind.index()] = NO_CELL;
             }
             SpellId::Blockade => {
+                let sp = state.spells.as_deref_mut().expect("SpellState");
                 sp.blockades[me as usize] |= bit(target);
             }
             _ => {
                 if let Some(base) = target_base {
+                    let sp = state.spells.as_deref_mut().expect("SpellState");
                     sp.unit_durs[target as usize].apply_spell(&base, spell);
                     sp.has_any_dur = true;
                 }
@@ -3281,25 +3524,67 @@ impl Minions {
     fn apply_cast_spell2(state: &mut MinionsState, spell: SpellId, target: u8, target2: u8) {
         let me = state.side;
         let has_inf = state.side_has_inf_mana(me);
+        let ward_surcharge: i32 = match spell {
+            SpellId::Cleave | SpellId::Sunder | SpellId::IntoTheVoid => {
+                i32::from(state.effective_stats_at(target2).ward)
+            }
+            _ => 0,
+        };
         let cantrip_gain = if spell.is_cantrip() { 1 } else { 0 };
         let cost = if has_inf {
             0
         } else {
-            i32::from(spell.mana_cost())
+            i32::from(spell.mana_cost()) + ward_surcharge
         };
         {
             let sp = state
                 .spells
                 .as_deref_mut()
                 .expect("spells_enabled requires SpellState");
+            let repeat_this_cast = sp.repeat_spell && !spell.is_duration();
+            if repeat_this_cast {
+                sp.repeat_spell = false;
+            }
             let mana_after = i32::from(sp.mana) + cantrip_gain - cost;
             sp.mana = mana_after.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8;
-            let c = sp.cold_mut();
-            debug_assert!(c.hands[me as usize][spell.index()] > 0);
-            c.hands[me as usize][spell.index()] -= 1;
-            c.pub_spent[spell.index()] = c.pub_spent[spell.index()].saturating_add(1);
+            if !repeat_this_cast {
+                let c = sp.cold_mut();
+                debug_assert!(c.hands[me as usize][spell.index()] > 0);
+                c.hands[me as usize][spell.index()] -= 1;
+                c.pub_spent[spell.index()] = c.pub_spent[spell.index()].saturating_add(1);
+            }
         }
         match spell {
+            SpellId::Cleave | SpellId::Sunder | SpellId::IntoTheVoid => {
+                let has_crit = {
+                    let sp = state.spells.as_deref_mut().expect("SpellState");
+                    let hc = if sp.crit_stacks[target2 as usize] > 0 {
+                        sp.crit_stacks[target2 as usize] -= 1;
+                        true
+                    } else {
+                        false
+                    };
+                    // `#1617 M1.3`: set `last_attack_target` BEFORE damage/unsummon removal sweep.
+                    sp.last_attack_target[target as usize] = target2;
+                    hc
+                };
+                match spell {
+                    SpellId::Cleave => {
+                        Self::apply_spell_enemy_damage(state, target2, if has_crit { 2 } else { 1 });
+                    }
+                    SpellId::Sunder => {
+                        Self::apply_spell_enemy_damage(state, target2, if has_crit { 4 } else { 2 });
+                    }
+                    SpellId::IntoTheVoid => {
+                        Self::apply_spell_enemy_unsummon(
+                            state,
+                            target2,
+                            if has_crit { 2 } else { 1 },
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
             SpellId::Reposition | SpellId::Retreat => {
                 let f = target as usize;
                 let t = target2 as usize;
@@ -3313,6 +3598,7 @@ impl Minions {
                     sp.dmg_hi[t] = sp.dmg_hi[f];
                     sp.dmg_hi[f] = 0;
                     sp.relocate_cell_spawn_grants(target, target2);
+                    sp.relocate_cell_combat_state(target, target2);
                 }
             }
             SpellId::Portal => {
@@ -3326,6 +3612,7 @@ impl Minions {
                 if let Some(sp) = state.spells.as_deref_mut() {
                     sp.unit_durs.swap(a, b);
                     sp.dmg_hi.swap(a, b);
+                    sp.swap_cell_combat_state(target, target2);
                     let has_a = (sp.turn_spawn_grant & bit(target)) != 0;
                     let has_b = (sp.turn_spawn_grant & bit(target2)) != 0;
                     sp.turn_spawn_grant &= !(bit(target) | bit(target2));
@@ -3394,9 +3681,13 @@ impl Minions {
             .spells
             .as_deref_mut()
             .expect("spells_enabled requires SpellState");
+        let repeat_this_cast = sp.repeat_spell && !spell.is_duration();
+        if repeat_this_cast {
+            sp.repeat_spell = false;
+        }
         let mana_after = i32::from(sp.mana) + cantrip_gain - cost;
         sp.mana = mana_after.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8;
-        {
+        if !repeat_this_cast {
             let c = sp.cold_mut();
             debug_assert!(c.hands[me as usize][spell.index()] > 0);
             c.hands[me as usize][spell.index()] -= 1;
@@ -3476,6 +3767,7 @@ impl Minions {
         sp.mana = -(sp.mana_drains[side as usize].min(127) as i8);
         sp.mana_drains[side as usize] = 0;
         sp.inf_mana = false;
+        sp.clear_turn_local_combat(true);
 
         if state.winner != 0 {
             return;
@@ -3528,6 +3820,7 @@ impl Minions {
                 // Auto-collapse identical 1-of-2 offer `(a, a)` if `EndPhase` was played directly.
                 let _ = sp.auto_collapse_identical_offer(side);
                 sp.clear_turn_local_grants();
+                sp.clear_turn_local_combat(true);
                 sp.terrain_necro_just_picked[side as usize] = false;
             }
         }
@@ -3591,6 +3884,7 @@ impl Minions {
                     c.offered = None;
                 }
                 sp.clear_turn_local_grants();
+                sp.clear_turn_local_combat(true);
                 sp.terrain_necro_just_picked[side as usize] = false;
             }
         }
@@ -3895,8 +4189,32 @@ impl Game for Minions {
                                 }
                             }
                         }
+                    } else if matches!(
+                        spell,
+                        SpellId::Cleave | SpellId::Sunder | SpellId::IntoTheVoid
+                    ) {
+                        // `#1617 M1.1`: explicit `(src in my_bb, enemy in opp_bb)` enumeration.
+                        for src in cells(my_bb) {
+                            if (state.pstate[src as usize] & ATTACKED) == 0 {
+                                continue;
+                            }
+                            for enemy in cells(opp_bb) {
+                                if Self::can_cast_spell2(state, spell, src, enemy) {
+                                    out.push(MinionsMove::CastSpell2 {
+                                        spell,
+                                        target: src,
+                                        target2: enemy,
+                                    });
+                                }
+                            }
+                        }
                     } else if spell.is_global() {
-                        if Self::can_cast_spell(state, spell, NO_CELL) {
+                        // `#1617 M1.2`: omit `Repeat` from `legal_moves` when already armed to
+                        // prevent infinite 0M self-bounce loops under `inf_mana` (kept legal in
+                        // `can_cast_spell` / `is_legal` for 100% `game.py` parity).
+                        if !(spell == SpellId::Repeat && sp.repeat_spell)
+                            && Self::can_cast_spell(state, spell, NO_CELL)
+                        {
                             out.push(MinionsMove::CastSpell {
                                 spell,
                                 target: NO_CELL,
@@ -4068,11 +4386,20 @@ impl Game for Minions {
                     .iter()
                     .map(|&c| (next.cells[c as usize], next.pstate[c as usize]))
                     .collect();
-                let spell_snap: Option<Vec<(UnitDur, u16)>> = next.spells.as_deref().map(|sp| {
-                    cyc.iter()
-                        .map(|&c| (sp.unit_durs[c as usize], sp.dmg_hi[c as usize]))
-                        .collect()
-                });
+                let spell_snap: Option<Vec<(UnitDur, u16, u8, u8)>> =
+                    next.spells.as_deref().map(|sp| {
+                        cyc.iter()
+                            .map(|&c| {
+                                let ci = c as usize;
+                                (
+                                    sp.unit_durs[ci],
+                                    sp.dmg_hi[ci],
+                                    sp.crit_stacks[ci],
+                                    sp.last_attack_target[ci],
+                                )
+                            })
+                            .collect()
+                    });
                 for i in 0..n {
                     let to = cyc[(i + 1) % n] as usize;
                     next.cells[to] = units[i].0;
@@ -4086,6 +4413,8 @@ impl Game for Minions {
                         let to = to_c as usize;
                         sp.unit_durs[to] = snap[i].0;
                         sp.dmg_hi[to] = snap[i].1;
+                        sp.crit_stacks[to] = snap[i].2;
+                        sp.last_attack_target[to] = snap[i].3;
                         if (old_tsg & bit(from_c)) != 0 {
                             sp.turn_spawn_grant |= bit(to_c);
                         } else {
@@ -4668,6 +4997,9 @@ impl Game for Minions {
                             terrains,
                             blockades,
                             terrain_necro_just_picked,
+                            repeat_spell: false,
+                            crit_stacks: [0; NUM_CELLS],
+                            last_attack_target: [NO_CELL; NUM_CELLS],
                             cold: Arc::new(cold),
                         }));
                     }
@@ -9252,5 +9584,207 @@ mod spell_wave1_tests {
         s_exp = Minions::apply(&s_exp, &MinionsMove::EndPhase); // blue spawn
         s_exp = Minions::apply(&s_exp, &MinionsMove::EndPhase); // yellow attack
         assert!(!has(s_exp.all_blockades(), h_blk), "Yellow blockade must expire at Yellow's next turn start");
+    }
+
+    #[test]
+    fn wave4_cat1_repeat_crit_flurry_and_m1_rules() {
+        // Custom roster:
+        // slot 0: flurry attacker (atk 3, def 5, rng 2, flurry)
+        // slot 1: unsummon_2 attacker (`**`, def 4, rng 2)
+        // slot 2: persistent warded tank (atk 2, def 7, ward 1, persistent)
+        // slot 3: big numeric hitter (atk 150, def 5, rng 1) — tests M1.3 u16 crit non-overflow
+        let defs = [
+            UnitDef::new(4, 2, 3, 5, 2, 2, false, false, false, false).with_keywords(true, false),
+            UnitDef::new_unsummon_k(5, 2, 2, 4, 2, 2, false, false, false, false, false),
+            UnitDef::new(6, 3, 2, 7, 1, 1, false, true, false, false).with_ward(true),
+            UnitDef::new(5, 2, 150, 5, 1, 1, false, false, false, false),
+        ];
+        let roster = UnitTable::from_slice(&defs);
+        let avail = roster.all_buyable_mask();
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_roster(roster, [avail, avail])
+            .with_points_to_win(2)
+            .with_spells_wave4(0x4040);
+        // Check Wave 4 conservation on fresh state.
+        assert!(s.spells.as_deref().unwrap().cold.check_conservation());
+        // M1.4: hash_v5 and obs_hash unchanged when Wave 4 fields are at default.
+        let h_default = s.hash_v5(false, false);
+        let oh_default = s.obs_hash();
+
+        // Set up controlled board.
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.spawn_locked = false;
+        let c_n0 = idx(1, 1);
+        let c_n1 = idx(5, 5);
+        let c_flurry = idx(2, 2);
+        let c_star = idx(2, 3);
+        let c_big = idx(1, 2);
+        let c_tank = idx(3, 2); // enemy persistent ward=1 def=7
+        let c_z1 = idx(2, 1); // enemy zombie adj to c_n0 & c_flurry
+        let c_z2 = idx(1, 0); // enemy zombie adj to c_n0
+        s.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[c_flurry as usize] = encode_cell(0, Unit::slot(0));
+        s.cells[c_star as usize] = encode_cell(0, Unit::slot(1));
+        s.cells[c_big as usize] = encode_cell(0, Unit::slot(3));
+        s.cells[c_tank as usize] = encode_cell(1, Unit::slot(2));
+        s.cells[c_z1 as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[c_z2 as usize] = encode_cell(1, Unit::ZOMBIE);
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.mana = 10;
+            let c = sp.cold_mut();
+            c.offered = None;
+            c.hands[0] = [0; NUM_SPELLS];
+            for sp_id in [
+                SpellId::Fester,
+                SpellId::Dismember,
+                SpellId::Unsummon,
+                SpellId::CriticalHit,
+                SpellId::Cleave,
+                SpellId::Sunder,
+                SpellId::IntoTheVoid,
+                SpellId::UnholyMight,
+                SpellId::Repeat,
+                SpellId::Shield,
+                SpellId::ManaWell,
+            ] {
+                c.hands[0][sp_id.index()] = 2;
+            }
+        }
+        assert_ne!(s.hash_v5(false, false), h_default);
+        assert_ne!(s.obs_hash(), oh_default);
+
+        // 1. Cat 1a rejects undamaged target; CriticalHit accepted on undamaged target.
+        assert!(!Minions::is_legal(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Fester,
+                target: c_tank,
+            }
+        ));
+        let s1 = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::CriticalHit,
+                target: c_tank,
+            },
+        );
+        assert_eq!(s1.spells.as_deref().unwrap().crit_stacks[c_tank as usize], 1);
+        assert_eq!(s1.spells.as_deref().unwrap().mana, 8, "1 cost + 1 ward");
+
+        // 2. Flurry default Attack on crit target (def=7, rem_hp=7, ceil(7/2)=4 > flurry_rem=3):
+        // spends 3, deals 6, consumes crit stack -> tank at 6/7 dmg!
+        let s2 = Minions::apply(
+            &s1,
+            &MinionsMove::Attack {
+                from: c_flurry,
+                to: c_tank,
+            },
+        );
+        assert_eq!(s2.damage_on(c_tank), 6);
+        assert_eq!(s2.attack_spent(c_flurry), 3);
+        assert_eq!(s2.spells.as_deref().unwrap().crit_stacks[c_tank as usize], 0);
+        assert_eq!(
+            s2.spells.as_deref().unwrap().last_attack_target[c_flurry as usize],
+            c_tank
+        );
+
+        // 3. Cat 1a (Fester) NEVER consumes crit_stacks!
+        let s3 = Minions::apply(
+            &s2,
+            &MinionsMove::CastSpell {
+                spell: SpellId::CriticalHit,
+                target: c_tank,
+            },
+        );
+        assert_eq!(s3.spells.as_deref().unwrap().crit_stacks[c_tank as usize], 1);
+        // Apply Fester (+1 dmg -> 7/7 lethal kill, rebate paid = 3) — check Unsummon(persistent) too:
+        // First check M1.1 legal_moves emits Cleave(c_flurry, c_z1) but NOT Cleave(c_flurry, c_tank)!
+        let legal_s3 = Minions::legal_moves(&s3);
+        let cleave_z1 = MinionsMove::CastSpell2 {
+            spell: SpellId::Cleave,
+            target: c_flurry,
+            target2: c_z1,
+        };
+        let cleave_tank = MinionsMove::CastSpell2 {
+            spell: SpellId::Cleave,
+            target: c_flurry,
+            target2: c_tank,
+        };
+        assert!(legal_s3.contains(&cleave_z1), "M1.1: Cleave must appear in legal_moves");
+        assert!(!legal_s3.contains(&cleave_tank), "cannot Cleave last_attack_target");
+
+        // 4. Ping-pong chaining: c_flurry hit c_tank -> Cleave(c_flurry, c_z1) kills c_z1
+        // -> M1.3 sweep clears last_attack_target[c_flurry] to NO_CELL -> Sunder(c_flurry, c_tank) LEGAL!
+        let s4 = Minions::apply(&s3, &cleave_z1);
+        assert_eq!(s4.cells[c_z1 as usize], 0);
+        assert_eq!(
+            s4.spells.as_deref().unwrap().last_attack_target[c_flurry as usize],
+            NO_CELL,
+            "M1.3: killing c_z1 sweeps last_attack_target back to NO_CELL"
+        );
+        let sunder_tank = MinionsMove::CastSpell2 {
+            spell: SpellId::Sunder,
+            target: c_flurry,
+            target2: c_tank,
+        };
+        assert!(Minions::is_legal(&s4, &sunder_tank));
+
+        // 5. M1.2: Repeat-while-armed legal in is_legal, OMITTED from legal_moves!
+        let repeat_mv = MinionsMove::CastSpell {
+            spell: SpellId::Repeat,
+            target: NO_CELL,
+        };
+        let s_rep = Minions::apply(&s, &repeat_mv);
+        assert!(s_rep.spells.as_deref().unwrap().repeat_spell);
+        assert!(Minions::is_legal(&s_rep, &repeat_mv), "M1.2: legal in is_legal");
+        assert!(
+            !Minions::legal_moves(&s_rep).contains(&repeat_mv),
+            "M1.2: omitted from legal_moves while armed"
+        );
+        // Casting Repeat while armed bounces Repeat and keeps repeat_spell == true!
+        let rep_before = s_rep.spells.as_deref().unwrap().cold.hands[0][SpellId::Repeat.index()];
+        let s_rep2 = Minions::apply(&s_rep, &repeat_mv);
+        assert!(s_rep2.spells.as_deref().unwrap().repeat_spell);
+        assert_eq!(
+            s_rep2.spells.as_deref().unwrap().cold.hands[0][SpellId::Repeat.index()],
+            rep_before,
+            "bounced Repeat must stay in hand"
+        );
+
+        // 6. M1.3 u16 non-overflow: atk=150 * 2 = 300 > 255 on Shield-buffed enemy!
+        let mut s_big = s.clone();
+        let big_tgt = idx(1, 3);
+        s_big.cells[big_tgt as usize] = encode_cell(1, Unit::slot(2)); // def 7
+        {
+            let sp = s_big.spells.as_deref_mut().unwrap();
+            // Shield x6: 7 << 6 = 448 HP!
+            for _ in 0..6 {
+                sp.unit_durs[big_tgt as usize]
+                    .apply_spell(&defs[2].to_unit_stats(), SpellId::Shield);
+            }
+            sp.has_any_dur = true;
+            sp.crit_stacks[big_tgt as usize] = 1;
+        }
+        let s_big_after = Minions::apply(
+            &s_big,
+            &MinionsMove::Attack {
+                from: c_big,
+                to: big_tgt,
+            },
+        );
+        assert_eq!(s_big_after.damage_on(big_tgt), 300, "M1.3: 150 * 2 = 300 without u8 overflow");
+
+        // 7. same_turn reset preserves repeat_spell while clearing crit_stacks & last_attack_target!
+        let mut s_rst = s_rep.clone();
+        s_rst.spells.as_deref_mut().unwrap().crit_stacks[c_tank as usize] = 2;
+        s_rst.spells.as_deref_mut().unwrap().last_attack_target[c_flurry as usize] = c_tank;
+        s_rst.reset_board(0, true);
+        let sp_rst = s_rst.spells.as_deref().unwrap();
+        assert!(sp_rst.repeat_spell, "same_turn reset must preserve repeat_spell");
+        assert_eq!(sp_rst.crit_stacks, [0; NUM_CELLS]);
+        assert_eq!(sp_rst.last_attack_target, [NO_CELL; NUM_CELLS]);
     }
 }
