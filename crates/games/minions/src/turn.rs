@@ -75,9 +75,11 @@ use crate::game::{
     byte_mask, Minions, MinionsMove, MinionsState, ATTACKED, MAX_CYCLE, PHASE_ATTACK, PHASE_SPAWN,
 };
 use crate::map::{cell_name, dist, rot, NO_CELL, NUM_CELLS};
+use crate::pcb::{pcb_enumerate_pareto, pcb_realize_to_moves, PcbCtx, PcbRealization};
 use crate::spells::{
     DurCast, SpellId, SpellTurnSpec, SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1,
 };
+use crate::steps::{apply_spell_turn_spec, combat_core_masks, turn_actions};
 use crate::units::{
     Attack, Unit, ADV_NECRO_FULL_NAMES, BUYABLE, N_ADV_NECROS, N_ADV_NECROS_FULL,
 };
@@ -1068,6 +1070,20 @@ pub fn kernel(state: &MinionsState, a: &TurnSpec, b: &TurnSpec, sigma: f32) -> f
 /// search played a turn the nets never saw. Pinning the frame to the mover
 /// makes `realize` commute with the rotation exactly.
 pub fn realize(state: &MinionsState, spec: &TurnSpec) -> Realized {
+    if spec.spells.pcb_mode == 1 {
+        if let Ok(actions) = realize_pcb_turn(state, spec, true) {
+            let mut next = state.clone();
+            for mv in &actions {
+                next = Minions::apply(&next, mv);
+            }
+            return Realized {
+                actions,
+                next,
+                spec: *spec,
+                fidelity: Fidelity::default(),
+            };
+        }
+    }
     if state.side == 0 {
         return realize_canonical(state, spec);
     }
@@ -1078,6 +1094,187 @@ pub fn realize(state: &MinionsState, spec: &TurnSpec) -> Realized {
         spec: r.spec.rotated(),
         fidelity: r.fidelity,
     }
+}
+
+/// Realize only the `(Fates, CombatMoves)` attack phase of `spec` from `base`, stopping
+/// BEFORE the trailing `EndPhase` so `s_cs.phase == PHASE_ATTACK` (unless the enemy
+/// Necromancer was killed / board reset mid-turn, in which case it returns immediately).
+///
+/// Used by `Stage::PostCombatBoard` (`M2`) and [`realize_pcb_turn`] (`M3`).
+pub fn attack_part_combat_only(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    allow_exile: bool,
+) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
+    if base.side == 1 {
+        let (s_rot, acts_rot) = attack_part_combat_only(&base.rotated(), &spec.rotated(), allow_exile)?;
+        return Ok((
+            s_rot.rotated(),
+            acts_rot.iter().map(MinionsMove::rotated).collect(),
+        ));
+    }
+
+    let mut fc = *spec;
+    fc.spawns = [0; NUM_CELLS];
+    fc.spells = SpellTurnSpec::EMPTY;
+    if spec.spells.pcb_mode == 1 {
+        let (combat_mask, _, _, _) = combat_core_masks(base, spec);
+        for c in 0..NUM_CELLS {
+            if !has(combat_mask, c as u8) {
+                fc.moves[c] = NO_MOVE;
+            }
+        }
+    }
+    if !allow_exile && fc.moves.iter().any(|&k| k == MOVE_EXILE) {
+        return Err("combat exile disallowed");
+    }
+
+    let start_post_reset = base.post_reset_same_turn;
+    let start_scores = base.scores;
+
+    // Fast path: `realize_canonical_into` with `stop_at_spawn = true`, stripping any trailing `EndPhase`.
+    let mut fast_acts = Vec::with_capacity(32);
+    let (mut s_fast, out_fast, fid_fast) = realize_canonical_into(base, &fc, true, &mut fast_acts);
+    let fast_reset =
+        (!start_post_reset && s_fast.post_reset_same_turn) || s_fast.scores != start_scores;
+    if s_fast.winner != 0 || fast_reset {
+        return Ok((s_fast, fast_acts));
+    }
+    if fid_fast.done_moves == fid_fast.declared_moves
+        && fid_fast.done_kills == fid_fast.declared_kills
+        && out_fast.targets == fc.targets
+    {
+        if matches!(fast_acts.last(), Some(MinionsMove::EndPhase))
+            && s_fast.phase == PHASE_SPAWN
+            && !s_fast.spawn_locked
+        {
+            fast_acts.pop();
+            s_fast.phase = PHASE_ATTACK;
+            s_fast.ply = s_fast.ply.saturating_sub(1);
+        }
+        return Ok((s_fast, fast_acts));
+    }
+
+    // Complete fallback via `steps::turn_actions` (runs DP, sequential, exact DFS, and SAT),
+    // stopping strictly before the first `EndPhase` / spell action so `s_cs` stays in `PHASE_ATTACK`.
+    let full_acts = turn_actions(base, &fc).map_err(|_| "combat attack part failed to realize")?;
+    let mut s = base.clone();
+    let mut kept = Vec::with_capacity(full_acts.len());
+    for mv in full_acts {
+        if matches!(
+            mv,
+            MinionsMove::EndPhase
+                | MinionsMove::Buy(_)
+                | MinionsMove::Spawn { .. }
+                | MinionsMove::CastSpell { .. }
+                | MinionsMove::CastSpell2 { .. }
+                | MinionsMove::DiscardSpell { .. }
+                | MinionsMove::PickSpell { .. }
+        ) {
+            break;
+        }
+        if !allow_exile && matches!(mv, MinionsMove::Exile { .. }) {
+            return Err("combat exile disallowed");
+        }
+        if !Minions::is_legal(&s, &mv) {
+            return Err("illegal combat move");
+        }
+        s = Minions::apply(&s, &mv);
+        kept.push(mv);
+        let reset = (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
+        if s.winner != 0 || reset {
+            break;
+        }
+    }
+    Ok((s, kept))
+}
+
+/// Realize a complete Wave-2 `pcb_mode == 1` [`TurnSpec`] from `base` (`M2` + `M3` single source
+/// of truth): runs [`attack_part_combat_only`], guards mid-turn Necro kill / board reset,
+/// compiles the post-combat board via [`pcb_realize_to_moves`], applies `EndDurations` &
+/// `CardSettlement` via [`apply_spell_turn_spec`], and closes the turn with `EndPhase`.
+pub fn realize_pcb_turn(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    allow_exile: bool,
+) -> Result<Vec<MinionsMove>, &'static str> {
+    if spec.necro_pick != NO_NECRO_PICK {
+        let mv = MinionsMove::PickNecro(spec.necro_pick);
+        if Minions::is_legal(base, &mv) {
+            return Ok(vec![mv]);
+        }
+        return Err("illegal necro pick");
+    }
+    if base.side == 1 {
+        let acts_rot = realize_pcb_turn(&base.rotated(), &spec.rotated(), allow_exile)?;
+        return Ok(acts_rot.iter().map(MinionsMove::rotated).collect());
+    }
+
+    let (_, committed_combat_dests, _, _) = combat_core_masks(base, spec);
+    let (mut s_cs, mut acts) = attack_part_combat_only(base, spec, allow_exile)?;
+
+    let board_reset =
+        (!base.post_reset_same_turn && s_cs.post_reset_same_turn) || s_cs.scores != base.scores;
+    if s_cs.winner != 0 || board_reset {
+        return Ok(acts);
+    }
+
+    let combat_units_alive = committed_combat_dests & s_cs.side_bb(0);
+    let ctx = PcbCtx::new(base, &s_cs, combat_units_alive, allow_exile);
+    let mut necro_move = if ctx.necro_orig != NO_CELL {
+        spec.moves[ctx.necro_orig as usize]
+    } else {
+        NO_MOVE
+    };
+    if necro_move == NO_MOVE && ctx.forced_necro_move != NO_MOVE {
+        necro_move = ctx.forced_necro_move;
+    }
+
+    // Match declared `(pcb_cards, pcb_money_spent, pcb_exiled_mask)` against `pcb_enumerate_pareto`
+    // (or construct target directly if caller declared a non-Pareto valid realization).
+    let declared_cards = spec.spells.pcb_cards;
+    let declared_gold = spec.spells.pcb_money_spent();
+    let declared_exiled = spec.spells.pcb_exiled_mask();
+    let pareto = pcb_enumerate_pareto(&ctx, necro_move, &spec.spawns);
+    let target = pareto
+        .iter()
+        .find(|r| {
+            r.counts == declared_cards
+                && r.gold_spent == declared_gold
+                && r.exiled_mask == declared_exiled
+        })
+        .or_else(|| {
+            pareto
+                .iter()
+                .find(|r| r.counts == declared_cards && r.gold_spent == declared_gold)
+        })
+        .or_else(|| pareto.iter().find(|r| r.counts == declared_cards))
+        .cloned()
+        .unwrap_or_else(|| {
+            PcbRealization::from_parts(declared_cards, declared_gold, ctx.reinf_0, declared_exiled)
+        });
+
+    let pcb_moves = pcb_realize_to_moves(&s_cs, &ctx, necro_move, &spec.spawns, &target)?;
+    for mv in pcb_moves {
+        if !Minions::is_legal(&s_cs, &mv) {
+            return Err("illegal pcb move");
+        }
+        s_cs = Minions::apply(&s_cs, &mv);
+        acts.push(mv);
+    }
+
+    if s_cs.winner == 0 && s_cs.side == 0 {
+        if s_cs.spells_enabled {
+            apply_spell_turn_spec(&mut s_cs, &spec.spells, Some(&mut acts));
+        }
+        if s_cs.winner == 0 && s_cs.side == 0 {
+            if !Minions::is_legal(&s_cs, &MinionsMove::EndPhase) {
+                return Err("final EndPhase illegal");
+            }
+            acts.push(MinionsMove::EndPhase);
+        }
+    }
+    Ok(acts)
 }
 
 /// [`realize`] for a position whose mover is side 0.
@@ -3874,5 +4071,220 @@ mod arb_turn_tests {
             .actions
             .iter()
             .all(|mv| !matches!(mv, MinionsMove::PickSpell { .. } | MinionsMove::EndPhase)));
+    }
+}
+
+#[cfg(test)]
+mod pcb_turn_tests {
+    use playground_core::{Game, Outcome};
+
+    use super::{
+        attack_part_combat_only, offset_index, realize, realize_pcb_turn, TurnSpec, TARGET_KILL,
+    };
+    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NEIGHBORS, NO_CELL, NUM_CELLS};
+    use crate::pcb::{CAT3_REPO, CAT3_RETREAT};
+    use crate::spells::{DurCast, SpellId, SpellState, WAVE2_SPELL_MASK};
+    use crate::units::{Unit, NUM_BUYABLE};
+
+    fn assert_legal_seq(base: &MinionsState, acts: &[MinionsMove]) -> MinionsState {
+        let mut s = base.clone();
+        for mv in acts {
+            assert!(
+                Minions::is_legal(&s, mv),
+                "illegal move {mv} in:\n{}",
+                s.render()
+            );
+            s = Minions::apply(&s, mv);
+        }
+        s
+    }
+
+    #[test]
+    fn attack_part_combat_only_keeps_phase_attack() {
+        let mut s = MinionsState::default();
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(SpellState::empty_hands(
+            WAVE2_SPELL_MASK,
+            false,
+            0x1234,
+        )));
+
+        let n0 = idx(1, 1);
+        let sk = idx(3, 3);
+        let ez = idx(3, 4);
+        let en = idx(6, 6);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[sk as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[ez as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[en as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[ez as usize] = TARGET_KILL;
+        spec.moves[sk as usize] = 0;
+
+        let (s_cs, acts) = attack_part_combat_only(&s, &spec, true).expect("combat part ok");
+        let replayed = assert_legal_seq(&s, &acts);
+        assert_eq!(replayed.phase, PHASE_ATTACK);
+        assert_eq!(s_cs.phase, PHASE_ATTACK);
+        assert!(replayed.piece_at(ez).is_none());
+        assert!(acts.iter().all(|m| !matches!(m, MinionsMove::EndPhase)));
+    }
+
+    #[test]
+    fn realize_pcb_turn_end_to_end_both_sides() {
+        // Side 0 kills enemy Zombie with Skeleton at (3,3), then in PCB Retreats Skeleton (3,3)->(3,2),
+        // spawns fresh Warg at (2,1) adj to Necro, casts Shield on Warg at (2,1), picks offer card 1, ends turn!
+        let mut s = MinionsState::default();
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.money = [10, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.spells_enabled = true;
+        let mut sp = SpellState::empty_hands(WAVE2_SPELL_MASK, true, 0x5555);
+        {
+            let c = sp.cold_mut();
+            c.deck_counts[SpellId::Retreat.index()] -= 1;
+            c.hands[0][SpellId::Retreat.index()] += 1;
+            c.deck_counts[SpellId::Shield.index()] -= 1;
+            c.hands[0][SpellId::Shield.index()] += 1;
+            c.deck_counts[SpellId::Reposition.index()] -= 1;
+            c.deck_counts[SpellId::Drain.index()] -= 1;
+            c.offered = Some((SpellId::Reposition, SpellId::Drain));
+        }
+        s.spells = Some(Box::new(sp));
+
+        let n0 = idx(1, 1);
+        let sk = idx(3, 3);
+        let sk_dst = idx(3, 2);
+        let warg_dst = idx(2, 1);
+        let ez = idx(3, 4);
+        let en = idx(6, 6);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[sk as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[ez as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[en as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[ez as usize] = TARGET_KILL;
+        spec.moves[sk as usize] = 0;
+        spec.moves[n0 as usize] = offset_index(n0, n0).unwrap();
+        spec.spawns[sk_dst as usize] = Unit::SKELETON.0;
+        spec.spawns[warg_dst as usize] = Unit::WARG.0;
+        spec.spells.pcb_mode = 1;
+        spec.spells.pcb_cards[CAT3_RETREAT] = 1;
+        spec.spells.set_pcb_money_spent(s.buyable_stats(Unit::WARG).cost);
+        assert!(spec.spells.push_dur(DurCast::new(SpellId::Shield, warg_dst)));
+        spec.spells.pick_offer = 2; // pick Drain
+        spec.spells.canonicalize();
+
+        // Side 0 via `realize` (routes to `realize_pcb_turn` automatically!).
+        let r0 = realize(&s, &spec);
+        let end0 = assert_legal_seq(&s, &r0.actions);
+        assert_eq!(end0.side, 1, "turn must hand over to side 1");
+        assert_eq!(end0.piece_at(sk_dst), Some((0, Unit::SKELETON)));
+        assert_eq!(end0.piece_at(warg_dst), Some((0, Unit::WARG)));
+        assert!(end0.piece_at(ez).is_none());
+        assert_eq!(
+            end0.effective_stats_at(warg_dst).defense,
+            end0.buyable_stats(Unit::WARG).defense * 2,
+            "Shield duration must double Warg's defense"
+        );
+        assert_eq!(
+            end0.spells.as_deref().unwrap().cold.hands[0][SpellId::Drain.index()],
+            1,
+            "picked Drain offer card must be in side 0's hand"
+        );
+
+        // Side 1 (180°-rotated state & spec) via `realize` — exact rotation commutativity!
+        let s1 = s.rotated();
+        let spec1 = spec.rotated();
+        assert_eq!(s1.side, 1);
+        let r1 = realize(&s1, &spec1);
+        let end1 = assert_legal_seq(&s1, &r1.actions);
+        assert_eq!(end1.side, 0);
+        assert_eq!(
+            Minions::encode_state(&end1.rotated()),
+            Minions::encode_state(&end0),
+            "side-1 rotated pcb realize must match side-0 canonical exactly"
+        );
+    }
+
+    #[test]
+    fn realize_pcb_turn_mid_turn_necro_kill_and_board_reset_bypass() {
+        // Case 1: Single-point game win via enemy Necro kill in combat -> immediate stop, no PCB/EndPhase!
+        let mut s_win = MinionsState::default();
+        s_win.cells = [0; NUM_CELLS];
+        s_win.pstate = [0; NUM_CELLS];
+        s_win.side = 0;
+        s_win.phase = PHASE_ATTACK;
+        s_win.spawn_locked = false;
+        s_win.points_to_win = 1;
+        s_win.spells_enabled = true;
+        s_win.spells = Some(Box::new(SpellState::empty_hands(
+            WAVE2_SPELL_MASK,
+            true,
+            0x7777,
+        )));
+
+        let n0 = idx(0, 0);
+        let en = idx(3, 3);
+        s_win.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_win.cells[en as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut nbs = Vec::new();
+        for &nb in &NEIGHBORS[en as usize] {
+            if nb != NO_CELL && nb != n0 && nbs.len() < 2 {
+                s_win.cells[nb as usize] = encode_cell(0, Unit::SKELETON); // 5 + 5 >= 7
+                nbs.push(nb);
+            }
+        }
+        let mut spec = TurnSpec::empty();
+        spec.targets[en as usize] = TARGET_KILL;
+        spec.spells.pcb_mode = 1;
+        spec.spells.pcb_cards[CAT3_REPO] = 1; // intentionally stale/unneeded if Necro dies!
+
+        let acts_win = realize_pcb_turn(&s_win, &spec, true).expect("necro kill bypass ok");
+        let end_win = assert_legal_seq(&s_win, &acts_win);
+        assert_eq!(Minions::outcome(&end_win), Outcome::FirstWins);
+        assert!(acts_win.iter().all(|m| !matches!(m, MinionsMove::EndPhase)));
+
+        // Case 2: Multi-point board reset (`points_to_win = 2`, `adv_necro_sel = true`) -> stops cleanly!
+        let mut s_rst = MinionsState::with_bid(0)
+            .with_points_to_win(2)
+            .with_adv_necro_sel(true)
+            .with_spells_wave2(0x8888);
+        s_rst.turn = 2;
+        s_rst.spawn_locked = false;
+        s_rst.water = 0;
+        s_rst.cells.fill(0);
+        s_rst.pstate.fill(0);
+        s_rst.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_rst.cells[en as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut placed = 0usize;
+        for &nb in &NEIGHBORS[en as usize] {
+            if nb != NO_CELL && nb != n0 && placed < 4 {
+                s_rst.cells[nb as usize] = encode_cell(0, Unit::SERPENT);
+                placed += 1;
+            }
+        }
+        assert_eq!(placed, 4);
+        let r_rst = realize(&s_rst, &spec);
+        let end_rst = assert_legal_seq(&s_rst, &r_rst.actions);
+        assert_eq!(end_rst.winner, 0);
+        assert_eq!(end_rst.scores, [1, 0]);
+        assert!(end_rst.post_reset_same_turn);
+        assert!(end_rst.necro_pick_pending[0]);
+        assert!(r_rst
+            .actions
+            .iter()
+            .all(|m| !matches!(m, MinionsMove::EndPhase | MinionsMove::PickSpell { .. })));
     }
 }

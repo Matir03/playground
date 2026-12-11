@@ -40,6 +40,7 @@ pub mod net_seat;
 pub mod nnue;
 pub mod nnue8;
 pub mod ort_net;
+pub mod pcb;
 pub mod pickbench;
 pub mod randwiden;
 pub mod sampler;
