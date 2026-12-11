@@ -10,3 +10,12 @@ import MinionsRealize.Contract
 import MinionsRealize.Legal
 import MinionsRealize.CombatSplit
 import MinionsRealize.Convergence
+import MinionsRealize.RealizerNarrow
+import MinionsRealize.SpellCombat
+import MinionsRealize.SpellTerrainOrder
+import MinionsRealize.SpellPipelineModel
+import MinionsRealize.SpellPipelinePCB
+import MinionsRealize.SpellPipelineBase
+import MinionsRealize.SpellPipelineCommute
+import MinionsRealize.SpellPipelineCommuteExt
+import MinionsRealize.SpellPipelineComplete
