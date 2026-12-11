@@ -80,6 +80,7 @@ use crate::lattice_ort::OrtLatticeEval;
 #[cfg(test)]
 use crate::map::{idx, NUM_CELLS};
 use crate::map::{cell_name, cell_x, cell_y, rot, N, NO_CELL};
+use crate::spells::{SpellId, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON};
 use crate::steps::{turn_actions, Stage, StepState};
 use crate::stepsp::LatticePlay;
 #[cfg(test)]
@@ -730,7 +731,15 @@ fn format_actions_label(real: &MinionsState, actions: &[MinionsMove]) -> String 
                 spell,
                 target,
                 target2,
-            } => format!("cast2 {spell}@{}->{}", cell_name(target), cell_name(target2)),
+            } => {
+                if spell == SpellId::WildCard && target2 == WILD_CARD_MODE_DAMAGE {
+                    format!("cast2 {spell}@{}->damage", cell_name(target))
+                } else if spell == SpellId::WildCard && target2 == WILD_CARD_MODE_UNSUMMON {
+                    format!("cast2 {spell}@{}->unsummon", cell_name(target))
+                } else {
+                    format!("cast2 {spell}@{}->{}", cell_name(target), cell_name(target2))
+                }
+            }
             MinionsMove::SpawnTerrain { unit, terrain, dst } => {
                 let tname = TerrainKind::from_u8(terrain).map_or("?", TerrainKind::name);
                 format!("terrain {tname}@{}->{}", cell_name(unit), cell_name(dst))
@@ -1244,13 +1253,24 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
             spell,
             target,
             target2,
-        } => json!({
-            "type": "cast_spell2",
-            "spell": spell.name(),
-            "target": if target == NO_CELL { None } else { Some(cell_name(target)) },
-            "target2": if target2 == NO_CELL { None } else { Some(cell_name(target2)) },
-            "mv_hex": mv_hex,
-        }),
+        } => {
+            let target2_json = if target2 == NO_CELL {
+                None
+            } else if spell == SpellId::WildCard && target2 == WILD_CARD_MODE_DAMAGE {
+                Some("damage".to_string())
+            } else if spell == SpellId::WildCard && target2 == WILD_CARD_MODE_UNSUMMON {
+                Some("unsummon".to_string())
+            } else {
+                Some(cell_name(target2))
+            };
+            json!({
+                "type": "cast_spell2",
+                "spell": spell.name(),
+                "target": if target == NO_CELL { None } else { Some(cell_name(target)) },
+                "target2": target2_json,
+                "mv_hex": mv_hex,
+            })
+        }
         MinionsMove::SpawnTerrain { unit, terrain, dst } => json!({
             "type": "spawn_terrain",
             "unit": if unit == NO_CELL { None } else { Some(cell_name(unit)) },

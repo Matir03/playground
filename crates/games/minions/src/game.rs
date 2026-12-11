@@ -84,8 +84,9 @@ use crate::net_seat::choose as net_seat_choose;
 use crate::solver::greedy_move;
 use crate::spells::{
     determinize_for_mover, ObservableSpellView, SpawnGrant, SpellColdState, SpellId, SpellState,
-    UnitDur, CAT2B_SPELL_MASK, MAX_SPAWN_GRANTS, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK,
-    WAVE3_SPELL_MASK, WAVE4_SPELL_MASK, WAVE5_SPELL_MASK,
+    UnitDur, CAT2B_SPELL_MASK, FULL_46_SPELL_MASK, MAX_SPAWN_GRANTS, NUM_SPELLS, WAVE1_SPELL_MASK,
+    WAVE2_SPELL_MASK, WAVE3_SPELL_MASK, WAVE4_SPELL_MASK, WAVE5_SPELL_MASK, WAVE6_SPELL_MASK,
+    WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
 };
 use crate::units::{
     Attack, NecroSpec, RosterRef, TerrainKind, Unit, UnitDef, UnitStats, UnitTable,
@@ -644,6 +645,18 @@ impl MinionsState {
         taunters == 0 || has(taunters, to)
     }
 
+    /// True if enemy cell `cell` is currently protected from attacks (normal `Attack`,
+    /// `AttackSplit`, and Cat 1c additional attacks) by `ForceBack` until EOT (`game.py:7715, 8713`).
+    #[inline]
+    pub fn is_force_backed(&self, cell: u8) -> bool {
+        self.spells_enabled
+            && (cell as usize) < NUM_CELLS
+            && self
+                .spells
+                .as_deref()
+                .is_some_and(|sp| has(sp.force_backed, cell))
+    }
+
     /// True if any opponent (`1 - self.side`) piece on the board carries any active Wave-5
     /// defender trigger/aura banner (`Taunt`, `Sticky`, `Absorb`, `Undying`, `SoulCatcher`).
     #[inline]
@@ -837,6 +850,16 @@ impl MinionsState {
     /// Convenience builder enabling Wave 5 (`WAVE5_SPELL_MASK`, 41 spells / 114 cards, 1-of-2 offer mode).
     pub fn with_spells_wave5(self, seed: u64) -> Self {
         self.with_spells(WAVE5_SPELL_MASK, true, seed)
+    }
+
+    /// Convenience builder enabling Wave 6 (`WAVE6_SPELL_MASK == FULL_46_SPELL_MASK`, 46 spells / 132 cards, 1-of-2 offer mode).
+    pub fn with_spells_wave6(self, seed: u64) -> Self {
+        self.with_spells(WAVE6_SPELL_MASK, true, seed)
+    }
+
+    /// Convenience builder enabling all 46 taxonomy spells (`FULL_46_SPELL_MASK`, 46 spells / 132 cards, 1-of-2 offer mode).
+    pub fn with_spells_full(self, seed: u64) -> Self {
+        self.with_spells(FULL_46_SPELL_MASK, true, seed)
     }
 
     /// Locate `side`'s living Necromancer cell on the board, if present.
@@ -1792,7 +1815,8 @@ impl MinionsState {
                         );
                     }
                 }
-                // `W4`: skip `dmg_hi` when `zero_pstate == true` (e.g., `spawn_phase_key`).
+                // `W4` & `#1618 M1.3`: skip `dmg_hi` and `force_backed` when `zero_pstate == true`
+                // (e.g., `spawn_phase_key`) while hashing them in `key()` and `pos_key()`.
                 if !zero_pstate {
                     for (i, &d) in sp.dmg_hi.iter().enumerate() {
                         if d != 0 {
@@ -1802,6 +1826,14 @@ impl MinionsState {
                                 (u64::from(d) << 16) | (i as u64) | (1u64 << 48),
                             );
                         }
+                    }
+                    if sp.force_backed != 0 {
+                        mix(&mut a, &mut b, (sp.force_backed as u64) ^ 0xF0BC_0001_u64);
+                        mix(
+                            &mut a,
+                            &mut b,
+                            ((sp.force_backed >> 64) as u64) ^ 0xF0BC_0002_u64,
+                        );
                     }
                 }
             }
@@ -2512,6 +2544,45 @@ impl MinionsState {
         }
     }
 
+    /// Atomically displace an enemy unit from `from` to `to` (`#1602` §1.1 + `#1618 M1.1` / Opus A6):
+    /// moves `cells`, exact `pstate` (WITHOUT `| MOVED` — enemy bits `3..=7` hold damage!),
+    /// `unit_durs`, `dmg_hi`, `crit_stacks`, and `force_backed` bit in lockstep, AND remaps every
+    /// friendly `sp.last_attack_target[k] == from as u8` to `to as u8` so Cat 1c identity tracks
+    /// the relocated enemy.
+    #[inline]
+    pub fn displace_enemy_in_place(&mut self, from: usize, to: usize) {
+        debug_assert!(from < NUM_CELLS && to < NUM_CELLS);
+        if from == to {
+            return;
+        }
+        self.cells[to] = self.cells[from];
+        self.pstate[to] = self.pstate[from];
+        self.cells[from] = 0;
+        self.pstate[from] = 0;
+        if let Some(sp) = self.spells.as_deref_mut() {
+            let from_u8 = from as u8;
+            let to_u8 = to as u8;
+            sp.unit_durs[to] = sp.unit_durs[from];
+            sp.unit_durs[from] = UnitDur::EMPTY;
+            sp.dmg_hi[to] = sp.dmg_hi[from];
+            sp.dmg_hi[from] = 0;
+            sp.crit_stacks[to] = sp.crit_stacks[from];
+            sp.crit_stacks[from] = 0;
+            let was_fb = has(sp.force_backed, from_u8);
+            sp.force_backed &= !bit(from_u8);
+            if was_fb {
+                sp.force_backed |= bit(to_u8);
+            } else {
+                sp.force_backed &= !bit(to_u8);
+            }
+            for lat in &mut sp.last_attack_target {
+                if *lat == from_u8 {
+                    *lat = to_u8;
+                }
+            }
+        }
+    }
+
     /// Clear per-cell spell state (`unit_durs`, `dmg_hi`, turn-local spawn grants,
     /// `crit_stacks`, and any `last_attack_target` pointing to `i`) when a unit leaves the board.
     #[inline]
@@ -2771,7 +2842,7 @@ impl MinionsState {
             if self.can_attack_piece(i, unit) {
                 let near = enemies & attack_ring(i, self.effective_stats_at(i).range);
                 for to in cells(near) {
-                    if keep_attack(to) && self.taunt_allows(i, to) {
+                    if keep_attack(to) && !self.is_force_backed(to) && self.taunt_allows(i, to) {
                         out.push(MinionsMove::Attack { from: i, to });
                     }
                 }
@@ -2815,7 +2886,7 @@ impl MinionsState {
         let near = self.side_bb(1 - side) & attack_ring(from, self.effective_stats_at(from).range);
         let mut out = Vec::with_capacity(near.count_ones() as usize);
         for to in cells(near) {
-            if self.taunt_allows(from, to) {
+            if !self.is_force_backed(to) && self.taunt_allows(from, to) {
                 out.push(to);
             }
         }
@@ -3116,7 +3187,20 @@ impl Display for MinionsMove {
                 spell,
                 target,
                 target2,
-            } => write!(f, "cast2 {spell} {} {}", cell_name(*target), cell_name(*target2)),
+            } => {
+                if *spell == SpellId::WildCard && *target2 == WILD_CARD_MODE_DAMAGE {
+                    write!(f, "cast2 {spell} {} damage", cell_name(*target))
+                } else if *spell == SpellId::WildCard && *target2 == WILD_CARD_MODE_UNSUMMON {
+                    write!(f, "cast2 {spell} {} unsummon", cell_name(*target))
+                } else {
+                    write!(
+                        f,
+                        "cast2 {spell} {} {}",
+                        cell_name(*target),
+                        cell_name(*target2)
+                    )
+                }
+            }
             MinionsMove::SpawnTerrain { unit, terrain, dst } => {
                 let tname = TerrainKind::from_u8(*terrain).map_or("?", TerrainKind::name);
                 write!(f, "spawn_terrain {tname} {} {}", cell_name(*unit), cell_name(*dst))
@@ -3407,6 +3491,9 @@ impl Minions {
                     if sp.last_attack_target[necro as usize] == target {
                         return false;
                     }
+                    if has(sp.force_backed, target) {
+                        return false;
+                    }
                 }
                 SpellId::WingClip => {
                     if has(state.water, target) || state.terrain_at(target).is_some() {
@@ -3444,6 +3531,22 @@ impl Minions {
                 return false;
             }
             0
+        } else if spell == SpellId::Trap {
+            // Canonical lethal Trap (`#1602` & `#1618 M1.2`): legal ONLY when `damage + 1 >= eff_def`.
+            if (target as usize) >= NUM_CELLS {
+                return false;
+            }
+            let Some((sd, u)) = state.piece_at(target) else {
+                return false;
+            };
+            if sd == me || state.stats_for(sd, u).necromancer || state.damage_on(target) == 0 {
+                return false;
+            }
+            let eff = state.effective_stats_at(target);
+            if state.damage_on(target).saturating_add(1) < eff.defense {
+                return false;
+            }
+            i32::from(eff.ward)
         } else {
             return false;
         };
@@ -3480,11 +3583,14 @@ impl Minions {
         if c.hands[me as usize][spell.index()] == 0 {
             return false;
         }
-        if (target as usize) >= NUM_CELLS || (target2 as usize) >= NUM_CELLS {
+        if (target as usize) >= NUM_CELLS {
             return false;
         }
         let ward_surcharge: i32 = match spell {
             SpellId::Cleave | SpellId::Sunder | SpellId::IntoTheVoid => {
+                if (target2 as usize) >= NUM_CELLS {
+                    return false;
+                }
                 let Some((sd1, u1)) = state.piece_at(target) else {
                     return false;
                 };
@@ -3499,11 +3605,14 @@ impl Minions {
                     return false;
                 }
                 // `game.py:8705-8719` @ `b84a5f0`: checks `eff_atk != 0`, `ATTACKED`,
-                // `last_attack_target != enemy`, `dist <= eff_range` (omits `!EXHAUSTED`).
+                // `last_attack_target != enemy`, `!force_backed`, `dist <= eff_range` (omits `!EXHAUSTED`).
                 if (state.pstate[target as usize] & ATTACKED) == 0 {
                     return false;
                 }
                 if sp.last_attack_target[target as usize] == target2 {
+                    return false;
+                }
+                if has(sp.force_backed, target2) {
                     return false;
                 }
                 if !state.taunt_allows(target, target2) {
@@ -3517,7 +3626,82 @@ impl Minions {
                 }
                 i32::from(state.effective_stats_at(target2).ward)
             }
+            SpellId::Stumble | SpellId::DoubleStumble | SpellId::ForceBack => {
+                if (target2 as usize) >= NUM_CELLS {
+                    return false;
+                }
+                let Some((sd, u)) = state.piece_at(target) else {
+                    return false;
+                };
+                if sd == me || state.stats_for(sd, u).necromancer || state.damage_on(target) == 0 {
+                    return false;
+                }
+                if state.cells[target2 as usize] != 0 {
+                    return false;
+                }
+                let d = dist(target, target2);
+                let max_d = if spell == SpellId::DoubleStumble {
+                    2
+                } else {
+                    1
+                };
+                if d == 0 || d > max_d {
+                    return false;
+                }
+                let eff = state.effective_stats_at(target);
+                if has(state.blocked_enter_bb_for_stats(&eff), target2) {
+                    return false;
+                }
+                i32::from(eff.ward)
+            }
+            SpellId::WildCard => {
+                let Some((sd, u)) = state.piece_at(target) else {
+                    return false;
+                };
+                if sd == me || state.stats_for(sd, u).necromancer || state.damage_on(target) == 0 {
+                    return false;
+                }
+                let eff = state.effective_stats_at(target);
+                if target2 != WILD_CARD_MODE_DAMAGE && target2 != WILD_CARD_MODE_UNSUMMON {
+                    if (target2 as usize) >= NUM_CELLS {
+                        return false;
+                    }
+                    if state.cells[target2 as usize] != 0 || dist(target, target2) != 1 {
+                        return false;
+                    }
+                    if has(state.blocked_enter_bb_for_stats(&eff), target2) {
+                        return false;
+                    }
+                }
+                i32::from(eff.ward)
+            }
+            SpellId::Trap => {
+                // Canonical non-lethal Trap (`#1602` & `#1618 M1.2`): legal ONLY when `damage + 1 < eff_def`.
+                if (target2 as usize) >= NUM_CELLS {
+                    return false;
+                }
+                let Some((sd, u)) = state.piece_at(target) else {
+                    return false;
+                };
+                if sd == me || state.stats_for(sd, u).necromancer || state.damage_on(target) == 0 {
+                    return false;
+                }
+                let eff = state.effective_stats_at(target);
+                if state.damage_on(target).saturating_add(1) >= eff.defense {
+                    return false;
+                }
+                if state.cells[target2 as usize] != 0 || dist(target, target2) != 1 {
+                    return false;
+                }
+                if has(state.blocked_enter_bb_for_stats(&eff), target2) {
+                    return false;
+                }
+                i32::from(eff.ward)
+            }
             SpellId::Reposition | SpellId::Retreat => {
+                if (target2 as usize) >= NUM_CELLS {
+                    return false;
+                }
                 let Some((sd, u)) = state.piece_at(target) else {
                     return false;
                 };
@@ -3537,7 +3721,7 @@ impl Minions {
                 0
             }
             SpellId::Portal => {
-                if target == target2 {
+                if (target2 as usize) >= NUM_CELLS || target == target2 {
                     return false;
                 }
                 let Some((sd1, u1)) = state.piece_at(target) else {
@@ -3563,7 +3747,7 @@ impl Minions {
                 0
             }
             SpellId::RaiseZombie => {
-                if state.spawn_locked {
+                if (target2 as usize) >= NUM_CELLS || state.spawn_locked {
                     return false;
                 }
                 let Some((sd, u)) = state.piece_at(target) else {
@@ -3595,6 +3779,9 @@ impl Minions {
                 0
             }
             SpellId::Firestorm | SpellId::Earthquake | SpellId::Flood | SpellId::Whirlwind => {
+                if (target2 as usize) >= NUM_CELLS {
+                    return false;
+                }
                 let Some((sd, _)) = state.piece_at(target) else {
                     return false;
                 };
@@ -3711,7 +3898,8 @@ impl Minions {
         let opp = 1 - me;
         let has_inf = state.side_has_inf_mana(me);
         let is_cat3 = spell.is_cat3();
-        let ward_surcharge: i32 = if !is_cat3 && spell.is_enemy_target() {
+        let ward_surcharge: i32 = if (!is_cat3 && spell.is_enemy_target()) || spell == SpellId::Trap
+        {
             i32::from(state.effective_stats_at(target).ward)
         } else {
             0
@@ -3766,6 +3954,11 @@ impl Minions {
             }
             SpellId::Unsummon => {
                 Self::apply_spell_enemy_unsummon(state, target, 1);
+            }
+            SpellId::Trap => {
+                // Canonical lethal Trap: deals +1 dmg and calls `kill_unit_in_place` with NO move
+                // even if `Undying` revives the target in place (`game.py:8575-8585`).
+                Self::apply_spell_enemy_damage(state, target, 1);
             }
             SpellId::CriticalHit => {
                 let sp = state.spells.as_deref_mut().expect("SpellState");
@@ -3848,6 +4041,11 @@ impl Minions {
             SpellId::Cleave | SpellId::Sunder | SpellId::IntoTheVoid => {
                 i32::from(state.effective_stats_at(target2).ward)
             }
+            SpellId::Stumble
+            | SpellId::DoubleStumble
+            | SpellId::ForceBack
+            | SpellId::WildCard
+            | SpellId::Trap => i32::from(state.effective_stats_at(target).ward),
             _ => 0,
         };
         let cantrip_gain = if spell.is_cantrip() { 1 } else { 0 };
@@ -3918,6 +4116,30 @@ impl Minions {
                         _ => unreachable!(),
                     }
                 }
+            }
+            SpellId::Stumble | SpellId::DoubleStumble => {
+                state.displace_enemy_in_place(target as usize, target2 as usize);
+            }
+            SpellId::ForceBack => {
+                state.displace_enemy_in_place(target as usize, target2 as usize);
+                if let Some(sp) = state.spells.as_deref_mut() {
+                    sp.force_backed |= bit(target2);
+                }
+            }
+            SpellId::WildCard => {
+                if target2 == WILD_CARD_MODE_DAMAGE {
+                    Self::apply_spell_enemy_damage(state, target, 1);
+                } else if target2 == WILD_CARD_MODE_UNSUMMON {
+                    Self::apply_spell_enemy_unsummon(state, target, 1);
+                } else {
+                    state.displace_enemy_in_place(target as usize, target2 as usize);
+                }
+            }
+            SpellId::Trap => {
+                // Canonical non-lethal Trap: deal +1 dmg, then displace 1 hex.
+                let next_dmg = state.damage_on(target).saturating_add(1);
+                state.set_damage_on(target, next_dmg);
+                state.displace_enemy_in_place(target as usize, target2 as usize);
             }
             SpellId::Reposition | SpellId::Retreat => {
                 let f = target as usize;
@@ -4356,7 +4578,7 @@ impl Minions {
             let Some((def_sd, _)) = sim.piece_at(target) else {
                 return false;
             };
-            if def_sd == sim.side {
+            if def_sd == sim.side || sim.is_force_backed(target) {
                 return false;
             }
             let def_stats = sim.effective_stats_at(target);
@@ -4550,7 +4772,7 @@ impl Game for Minions {
                 if state.can_attack_piece(i, unit) {
                     let near = enemies & attack_ring(i, st.range);
                     for to in cells(near) {
-                        if state.taunt_allows(i, to) {
+                        if !state.is_force_backed(to) && state.taunt_allows(i, to) {
                             out.push(MinionsMove::Attack { from: i, to });
                         }
                     }
@@ -4767,6 +4989,98 @@ impl Game for Minions {
                                 }
                             }
                         }
+                    } else if spell.is_cat2a_disp() {
+                        for enemy in cells(opp_bb) {
+                            if state.damage_on(enemy) == 0 {
+                                continue;
+                            }
+                            let Some((sd, u)) = state.piece_at(enemy) else {
+                                continue;
+                            };
+                            if state.stats_for(sd, u).necromancer {
+                                continue;
+                            }
+                            match spell {
+                                SpellId::Stumble | SpellId::ForceBack => {
+                                    for dst in cells(dilate(bit(enemy)) & empty_bb) {
+                                        if Self::can_cast_spell2(state, spell, enemy, dst) {
+                                            out.push(MinionsMove::CastSpell2 {
+                                                spell,
+                                                target: enemy,
+                                                target2: dst,
+                                            });
+                                        }
+                                    }
+                                }
+                                SpellId::DoubleStumble => {
+                                    for dst in cells(
+                                        (REACH_BALL[enemy as usize][2] & !bit(enemy)) & empty_bb,
+                                    ) {
+                                        if Self::can_cast_spell2(state, spell, enemy, dst) {
+                                            out.push(MinionsMove::CastSpell2 {
+                                                spell,
+                                                target: enemy,
+                                                target2: dst,
+                                            });
+                                        }
+                                    }
+                                }
+                                SpellId::WildCard => {
+                                    if Self::can_cast_spell2(
+                                        state,
+                                        spell,
+                                        enemy,
+                                        WILD_CARD_MODE_DAMAGE,
+                                    ) {
+                                        out.push(MinionsMove::CastSpell2 {
+                                            spell,
+                                            target: enemy,
+                                            target2: WILD_CARD_MODE_DAMAGE,
+                                        });
+                                    }
+                                    if Self::can_cast_spell2(
+                                        state,
+                                        spell,
+                                        enemy,
+                                        WILD_CARD_MODE_UNSUMMON,
+                                    ) {
+                                        out.push(MinionsMove::CastSpell2 {
+                                            spell,
+                                            target: enemy,
+                                            target2: WILD_CARD_MODE_UNSUMMON,
+                                        });
+                                    }
+                                    for dst in cells(dilate(bit(enemy)) & empty_bb) {
+                                        if Self::can_cast_spell2(state, spell, enemy, dst) {
+                                            out.push(MinionsMove::CastSpell2 {
+                                                spell,
+                                                target: enemy,
+                                                target2: dst,
+                                            });
+                                        }
+                                    }
+                                }
+                                SpellId::Trap => {
+                                    if Self::can_cast_spell(state, spell, enemy) {
+                                        out.push(MinionsMove::CastSpell {
+                                            spell,
+                                            target: enemy,
+                                        });
+                                    } else {
+                                        for dst in cells(dilate(bit(enemy)) & empty_bb) {
+                                            if Self::can_cast_spell2(state, spell, enemy, dst) {
+                                                out.push(MinionsMove::CastSpell2 {
+                                                    spell,
+                                                    target: enemy,
+                                                    target2: dst,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                     } else if spell.is_global() {
                         // `#1617 M1.2`: omit `Repeat` from `legal_moves` when already armed to
                         // prevent infinite 0M self-bounce loops under `inf_mana` (kept legal in
@@ -4895,6 +5209,7 @@ impl Game for Minions {
                             && *dmg <= state.remaining_attack_capacity(*from, u)
                             && matches!(state.piece_at(*to), Some((es, _)) if es != state.side)
                             && dist(*from, *to) <= u32::from(st.range)
+                            && !state.is_force_backed(*to)
                             && state.taunt_allows(*from, *to)
                     })
             }
@@ -5560,6 +5875,7 @@ impl Game for Minions {
                             repeat_spell: false,
                             crit_stacks: [0; NUM_CELLS],
                             last_attack_target: [NO_CELL; NUM_CELLS],
+                            force_backed: 0,
                             cold: Arc::new(cold),
                         }));
                     }
@@ -8996,13 +9312,13 @@ mod spell_wave1_tests {
 
     use crate::bitboard::{bit, has};
     use crate::game::{
-        encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, PHASE_ATTACK,
+        encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MOVED, PHASE_ATTACK,
         PHASE_SETTLE, PHASE_SPAWN, SPELL_WIRE_VERSION_V1, SPELL_WIRE_VERSION_V2, STATE_BYTES_V7,
     };
     use crate::map::{dist, idx, rot, NO_CELL, NUM_CELLS};
     use crate::spells::{
-        SpellId, UnitDur, NUM_SPELLS, WAVE1_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK,
-        WAVE3_SPELL_MASK,
+        SpellId, UnitDur, FULL_46_SPELL_MASK, NUM_SPELLS, WAVE1_SPELLS, WAVE1_SPELL_MASK,
+        WAVE2_SPELL_MASK, WAVE3_SPELL_MASK, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
     };
     use crate::units::{
         Attack, TerrainKind, Unit, UnitDef, UnitTable, ALL_ADV_NECROS_WAVE1_MASK,
@@ -9010,6 +9326,19 @@ mod spell_wave1_tests {
         CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON, CLASSIC_WARG, MAX_ROSTER_SLOTS,
         NECRO_ARCANE, NECRO_BASIC, NECRO_MANA, NECRO_TERRAIN,
     };
+
+    fn play(state: &MinionsState, mvs: &[MinionsMove]) -> MinionsState {
+        let mut s = state.clone();
+        for mv in mvs {
+            assert!(
+                Minions::is_legal(&s, mv),
+                "illegal move {mv} in\n{}",
+                s.render()
+            );
+            s = Minions::apply(&s, mv);
+        }
+        s
+    }
 
     fn spell_sandbox() -> MinionsState {
         let mut slots = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
@@ -10768,5 +11097,317 @@ mod spell_wave1_tests {
 
         // Def=1 zombie is unchippable (non-lethal chip impossible).
         assert!(Minions::choose_doom_chips(&s, &[c_zomb]).is_none());
+    }
+
+    #[test]
+    fn wave6_cat2a_spells_force_back_wild_card_trap_and_m1_invariants() {
+        // Roster:
+        // slot 0: flurry attacker (atk 3, def 5, spd 2, rng 2)
+        // slot 1: ground tank with ward 1 (atk 2, def 6, spd 2, rng 1, ward 1)
+        // slot 2: persistent minion (atk 2, def 4, spd 2, rng 1, persistent)
+        let defs = [
+            UnitDef::new(4, 2, 3, 5, 2, 2, false, false, false, false).with_keywords(true, false),
+            UnitDef::new(5, 2, 2, 6, 2, 1, false, false, false, false).with_ward(true),
+            UnitDef::new(4, 2, 2, 4, 2, 1, false, true, false, false),
+        ];
+        let roster = UnitTable::from_slice(&defs);
+        let avail = roster.all_buyable_mask();
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_roster(roster, [avail, avail])
+            .with_spells_wave6(0x6060);
+        assert!(s.spells.as_deref().unwrap().cold.check_conservation());
+        assert_eq!(
+            s.spells.as_deref().unwrap().cold.active_mask,
+            FULL_46_SPELL_MASK
+        );
+        // Also verify with_spells_full builder.
+        let s_full = MinionsState::with_map_and_bid(0, 0, 0).with_spells_full(0x6161);
+        assert_eq!(
+            s_full.spells.as_deref().unwrap().cold.active_mask,
+            FULL_46_SPELL_MASK
+        );
+
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        let c_water = idx(3, 2); // water hex adj to (2,2), directly between (2,2) and (4,2)!
+        s.water = bit(c_water);
+        s.graveyards = bit(idx(0, 6)) | bit(idx(6, 0));
+        s.spawn_locked = false;
+
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(6, 6);
+        let c_att = idx(2, 1); // friendly flurry (adj to (2,2) and (3,1))
+        let c_sticky_ally = idx(1, 2); // friendly sticky anchor adj to (2,2)
+        let c_e1 = idx(2, 2); // enemy tank (def 6, ward 1, spd 2 -> sticky pins to 0!)
+        let c_e2 = idx(1, 3); // enemy persistent (def 4)
+        let c_eq = idx(2, 3); // Earthquake hex adj to (2,2)!
+        let c_plain = idx(3, 1); // plain empty hex adj to (2,2) & (2,1)
+        let c_jump = idx(4, 2); // dist 2 from (2,2) across water (3,2)!
+
+        s.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[c_att as usize] = encode_cell(0, Unit::slot(0));
+        s.cells[c_sticky_ally as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[c_e1 as usize] = encode_cell(1, Unit::slot(1));
+        s.cells[c_e2 as usize] = encode_cell(1, Unit::slot(2));
+
+        let z_st = s.stats_for(0, Unit::ZOMBIE);
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.mana = 0;
+            sp.terrains[TerrainKind::Earthquake.index()] = c_eq;
+            sp.unit_durs[c_sticky_ally as usize].apply_spell(&z_st, SpellId::Sticky);
+            sp.unit_durs[c_e1 as usize].apply_spell(&defs[1].to_unit_stats(), SpellId::Undying);
+            sp.has_any_dur = true;
+            let c = sp.cold_mut();
+            c.offered = None;
+            c.hands[0] = [0; NUM_SPELLS];
+            c.hands[0][SpellId::ForceBack.index()] = 1;
+            c.hands[0][SpellId::Stumble.index()] = 2;
+            c.hands[0][SpellId::DoubleStumble.index()] = 1;
+            c.hands[0][SpellId::WildCard.index()] = 3;
+            c.hands[0][SpellId::Trap.index()] = 2;
+            c.hands[0][SpellId::Cleave.index()] = 1;
+            c.hands[0][SpellId::Fester.index()] = 1;
+            c.hands[0][SpellId::Repeat.index()] = 1;
+        }
+
+        // 1. Undamaged enemy rejected for all 5 Wave-6 spells.
+        assert!(!Minions::is_legal(
+            &s,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::Stumble,
+                target: c_e1,
+                target2: c_plain,
+            }
+        ));
+        assert!(!Minions::is_legal(
+            &s,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::WildCard,
+                target: c_e1,
+                target2: WILD_CARD_MODE_DAMAGE,
+            }
+        ));
+
+        // Chip c_e1 by 1 via AttackSplit(1) from c_att -> c_e1 dmg=1/6, last_attack_target[c_att] = c_e1.
+        let s1 = play(
+            &s,
+            &[MinionsMove::AttackSplit {
+                from: c_att,
+                to: c_e1,
+                dmg: 1,
+            }],
+        );
+        assert_eq!(s1.damage_on(c_e1), 1);
+        assert_eq!(
+            s1.spells.as_deref().unwrap().last_attack_target[c_att as usize],
+            c_e1
+        );
+
+        // 2. Sticky-pinned c_e1 (speed=0 at origin) CANNOT be displaced onto Earthquake (c_eq),
+        //    even though base speed is 2; CAN be displaced onto plain hex (c_plain)!
+        assert!(!Minions::is_legal(
+            &s1,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::Stumble,
+                target: c_e1,
+                target2: c_eq,
+            }
+        ));
+        // DoubleStumble jumps directly over water(3,3) from (2,2) to (4,4)!
+        assert!(Minions::is_legal(
+            &s1,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::DoubleStumble,
+                target: c_e1,
+                target2: c_jump,
+            }
+        ));
+        // Cannot land on water itself.
+        assert!(!Minions::is_legal(
+            &s1,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::Stumble,
+                target: c_e1,
+                target2: c_water,
+            }
+        ));
+
+        // 3. ForceBack Cantrip (+1M) pays Ward 1 on self-cast (mana 0 -> 0!), moves c_e1 -> c_plain,
+        //    sets force_backed[c_plain], remaps last_attack_target[c_att] = c_plain (M1.1),
+        //    keeps pstate WITHOUT MOVED, and preserves spawn_phase_key (M1.3)!
+        let mut s_stumble_cmp = s1.clone();
+        s_stumble_cmp.spells.as_deref_mut().unwrap().mana = 1;
+        let s_stumbled = play(
+            &s_stumble_cmp,
+            &[MinionsMove::CastSpell2 {
+                spell: SpellId::Stumble,
+                target: c_e1,
+                target2: c_plain,
+            }],
+        );
+        let s_fb = play(
+            &s1,
+            &[MinionsMove::CastSpell2 {
+                spell: SpellId::ForceBack,
+                target: c_e1,
+                target2: c_plain,
+            }],
+        );
+        assert_eq!(s_fb.spells.as_deref().unwrap().mana, 0);
+        assert!(s_fb.is_force_backed(c_plain));
+        assert!(!s_fb.is_force_backed(c_e1));
+        assert_eq!(s_fb.damage_on(c_plain), 1);
+        assert_eq!(s_fb.pstate[c_plain as usize] & MOVED, 0);
+        assert_eq!(
+            s_fb.spells.as_deref().unwrap().last_attack_target[c_att as usize],
+            c_plain,
+            "M1.1: last_attack_target must remap from -> to on enemy displacement"
+        );
+        // M1.3: spawn_phase_key (hash_v5(true, true)) ignores force_backed, while pos_key/key/obs_hash include it!
+        let mut s_fb_no_flag = s_fb.clone();
+        s_fb_no_flag.spells.as_deref_mut().unwrap().force_backed = 0;
+        assert_eq!(s_fb.spawn_phase_key(), s_fb_no_flag.spawn_phase_key());
+        assert_ne!(s_fb.key(), s_fb_no_flag.key());
+        assert_ne!(s_fb.pos_key(), s_fb_no_flag.pos_key());
+        assert_ne!(s_fb.obs_hash(), s_fb_no_flag.obs_hash());
+
+        // M1.1: Stumbled enemy at c_plain is STILL blocked from Cleave by c_att (last_attack_target == c_plain)!
+        assert!(!Minions::is_legal(
+            &s_stumbled,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::Cleave,
+                target: c_att,
+                target2: c_plain,
+            }
+        ));
+
+        // ForceBack blocks Attack, AttackSplit, attack_targets, attack_moves_filtered, Cat 1c Cleave,
+        // and choose_doom_chips, while ALLOWING Fester / WildCard / Trap / Stumble!
+        assert!(!Minions::is_legal(
+            &s_fb,
+            &MinionsMove::Attack {
+                from: c_att,
+                to: c_plain,
+            }
+        ));
+        assert!(!Minions::is_legal(
+            &s_fb,
+            &MinionsMove::AttackSplit {
+                from: c_att,
+                to: c_plain,
+                dmg: 1,
+            }
+        ));
+        assert!(!s_fb.attack_targets(c_att).contains(&c_plain));
+        let mut filt = Vec::new();
+        s_fb.attack_moves_filtered(|_, _| false, |_| true, &mut filt);
+        assert!(!filt.contains(&MinionsMove::Attack {
+            from: c_att,
+            to: c_plain,
+        }));
+        assert!(!Minions::is_legal(
+            &s_fb,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::Cleave,
+                target: c_att,
+                target2: c_plain,
+            }
+        ));
+        // Fester & WildCard modes ARE legal on force_backed target!
+        let wc_dmg = MinionsMove::CastSpell2 {
+            spell: SpellId::WildCard,
+            target: c_plain,
+            target2: WILD_CARD_MODE_DAMAGE,
+        };
+        let wc_uns = MinionsMove::CastSpell2 {
+            spell: SpellId::WildCard,
+            target: c_plain,
+            target2: WILD_CARD_MODE_UNSUMMON,
+        };
+        assert!(Minions::is_legal(&s_fb, &wc_dmg));
+        assert!(Minions::is_legal(&s_fb, &wc_uns));
+        assert!(Minions::legal_moves(&s_fb).contains(&wc_dmg));
+        assert!(Minions::legal_moves(&s_fb).contains(&wc_uns));
+        // rotated() preserves 0xFE / 0xFD and Display doesn't panic!
+        assert_eq!(
+            wc_dmg.rotated(),
+            MinionsMove::CastSpell2 {
+                spell: SpellId::WildCard,
+                target: rot(c_plain as usize) as u8,
+                target2: WILD_CARD_MODE_DAMAGE,
+            }
+        );
+        assert_eq!(
+            wc_uns.rotated(),
+            MinionsMove::CastSpell2 {
+                spell: SpellId::WildCard,
+                target: rot(c_plain as usize) as u8,
+                target2: WILD_CARD_MODE_UNSUMMON,
+            }
+        );
+        assert!(format!("{wc_dmg}").contains("damage"));
+        assert!(format!("{wc_uns}").contains("unsummon"));
+
+        // 4. Trap canonical dual encoding + Undying revive-in-place without moving + ForceBack survival!
+        let mut s_trap = s_fb.clone();
+        s_trap.set_damage_on(c_plain, 5); // 5/6 -> Trap is LETHAL (5+1 >= 6) with Undying!
+        s_trap.spells.as_deref_mut().unwrap().mana = 5;
+        let trap_lethal = MinionsMove::CastSpell {
+            spell: SpellId::Trap,
+            target: c_plain,
+        };
+        let trap_nonlethal = MinionsMove::CastSpell2 {
+            spell: SpellId::Trap,
+            target: c_plain,
+            target2: c_e1,
+        };
+        assert!(Minions::is_legal(&s_trap, &trap_lethal));
+        assert!(!Minions::is_legal(&s_trap, &trap_nonlethal));
+        assert!(Minions::legal_moves(&s_trap).contains(&trap_lethal));
+        let s_after_lethal_trap = play(&s_trap, &[trap_lethal]);
+        // Undying revived c_plain IN PLACE (did NOT move!), damage reset to 0, force_backed SURVIVED!
+        assert!(s_after_lethal_trap.piece_at(c_plain).is_some());
+        assert!(s_after_lethal_trap.piece_at(c_e1).is_none());
+        assert_eq!(s_after_lethal_trap.damage_on(c_plain), 0);
+        assert!(s_after_lethal_trap.is_force_backed(c_plain));
+        // choose_doom_chips must respect force_backed on undamaged c_plain!
+        assert!(Minions::choose_doom_chips(&s_after_lethal_trap, &[c_plain]).is_none());
+
+        // Non-lethal Trap: CastSpell rejected, CastSpell2 deals +1 dmg and displaces!
+        let mut s_trap_nl = s_fb.clone();
+        s_trap_nl.spells.as_deref_mut().unwrap().mana = 5;
+        assert!(!Minions::is_legal(&s_trap_nl, &trap_lethal));
+        assert!(Minions::is_legal(&s_trap_nl, &trap_nonlethal));
+        assert!(Minions::legal_moves(&s_trap_nl).contains(&trap_nonlethal));
+        let s_after_nl_trap = play(&s_trap_nl, &[trap_nonlethal]);
+        assert!(s_after_nl_trap.piece_at(c_plain).is_none());
+        assert_eq!(s_after_nl_trap.damage_on(c_e1), 2);
+        assert!(s_after_nl_trap.is_force_backed(c_e1));
+
+        // 5. Repeat bounces Wave-6 non-duration spell back to hand!
+        let mut s_rep = s_fb.clone();
+        s_rep.spells.as_deref_mut().unwrap().mana = 5;
+        let hand_wc_before = s_rep.spells.as_deref().unwrap().cold.hands[0][SpellId::WildCard.index()];
+        let s_rep_after = play(
+            &s_rep,
+            &[
+                MinionsMove::CastSpell {
+                    spell: SpellId::Repeat,
+                    target: NO_CELL,
+                },
+                wc_dmg,
+            ],
+        );
+        assert_eq!(
+            s_rep_after.spells.as_deref().unwrap().cold.hands[0][SpellId::WildCard.index()],
+            hand_wc_before
+        );
+        assert_eq!(s_rep_after.damage_on(c_plain), 2);
+
+        // 6. ForceBack clears at EOT!
+        let s_eot = play(&s_fb, &[MinionsMove::EndPhase, MinionsMove::EndPhase]);
+        assert_eq!(s_eot.spells.as_deref().unwrap().force_backed, 0);
     }
 }

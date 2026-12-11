@@ -58,8 +58,8 @@ fn objective_distance(state: &MinionsState, side: u8, cell: u8) -> u32 {
 }
 
 /// What an attack from `from` onto `to` would do: `(damage, bounces, kills)`.
-/// Accounts for Wave-4 `CriticalHit` and Wave-5 `Taunt`, `Absorb`, `SoulCatcher`,
-/// `Undying`, and leave-play `ImpendingDoom`.
+/// Accounts for Wave-4 `CriticalHit`, Wave-5 `Taunt`/`Absorb`/`SoulCatcher`/
+/// `Undying`/`ImpendingDoom`, and Wave-6 `ForceBack`.
 fn attack_effect(
     state: &MinionsState,
     from: u8,
@@ -69,7 +69,7 @@ fn attack_effect(
     let (_, att) = state.piece_at(from).expect("attacker exists");
     let att_stats = state.effective_stats_at(from);
     let def_stats = state.effective_stats_at(to);
-    if !state.taunt_allows(from, to) {
+    if state.is_force_backed(to) || !state.taunt_allows(from, to) {
         return (0, false, false);
     }
     let dur = state.unit_dur_at(to);

@@ -71,8 +71,30 @@ pub const WAVE5_ONLY_SPELL_MASK: u64 = (1u64 << 13) | (((1u64 << 5) - 1) << 38);
 /// Deck size: `102 + 12 = 114` cards.
 pub const WAVE5_SPELL_MASK: u64 = WAVE4_SPELL_MASK | WAVE5_ONLY_SPELL_MASK;
 
+/// Category 2a mid-turn enemy displacement spell bitmask (5 spells, bits `8..=12`):
+/// `Stumble=8`, `DoubleStumble=9`, `ForceBack=10`, `WildCard=11`, `Trap=12`.
+/// Deck size: `10 (stumble) + 4 * 2 = 18` cards.
+pub const CAT2A_SPELL_MASK: u64 = ((1u64 << 5) - 1) << 8;
+
 /// Active spell bitmask covering all 46 taxonomy spells (`132` cards total).
 pub const FULL_46_SPELL_MASK: u64 = (1u64 << NUM_SPELLS) - 1;
+
+/// Active spell bitmask for Wave 6 (Full 46 spells = 41 Wave 5 + 5 Cat 2a, `132` cards total).
+pub const WAVE6_SPELL_MASK: u64 = FULL_46_SPELL_MASK;
+
+const _: () = assert!(
+    (WAVE5_SPELL_MASK | CAT2A_SPELL_MASK) == FULL_46_SPELL_MASK
+        && (WAVE5_SPELL_MASK & CAT2A_SPELL_MASK) == 0
+        && FULL_46_SPELL_MASK == (1u64 << NUM_SPELLS) - 1
+);
+
+/// Sentinel `target2` value for `MinionsMove::CastSpell2 { spell: WildCard, .. }` choosing
+/// the `+1` direct damage mode (preserved untouched by `MinionsMove::rotated()`).
+pub const WILD_CARD_MODE_DAMAGE: u8 = 0xFE;
+
+/// Sentinel `target2` value for `MinionsMove::CastSpell2 { spell: WildCard, .. }` choosing
+/// the `*` unsummon mode (preserved untouched by `MinionsMove::rotated()`).
+pub const WILD_CARD_MODE_UNSUMMON: u8 = 0xFD;
 
 /// Maximum duration casts tracked in one [`SpellTurnSpec`].
 pub const MAX_DUR_CASTS: usize = 16;
@@ -88,6 +110,9 @@ pub const MAX_CS_TERRAIN_OPS: usize = 4;
 
 /// Maximum post-PCB `EndDurations` terrain ops in one [`SpellTurnSpec`] (up to 2 normalizes + 4 places).
 pub const MAX_END_TERRAIN_OPS: usize = 6;
+
+/// Maximum mid-turn Cat 2a enemy displacements tracked in one [`SpellTurnSpec`].
+pub const MAX_ENEMY_DISPS: usize = 8;
 
 /// Legacy Wave-1 fixed byte width of [`SpellTurnSpec`] (`45B`, `repr(C)`, align 1).
 pub const SPELL_TURN_SPEC_BYTES_W1: usize = MAX_DUR_CASTS * 2 + 1 + 1 + MAX_VOLUNTARY_DISCARDS + 3;
@@ -106,9 +131,13 @@ pub const SPELL_TURN_SPEC_BYTES_W3: usize =
 /// + `repeat_bounced_plus1` (2B) + `combat_ward_mana` (1B).
 pub const SPELL_TURN_SPEC_BYTES_W4: usize = SPELL_TURN_SPEC_BYTES_W3 + 8 + 1 + 2 + 1;
 
-/// Fixed Wave-5 byte width of [`SpellTurnSpec`] (`115B`, `repr(C)`, align 1):
+/// Legacy Wave-5 fixed byte width of [`SpellTurnSpec`] (`115B`, `repr(C)`, align 1):
 /// 113B Wave-4 prefix + `combat_dooms` (1B) + `combat_doom_ward_mana` (1B).
-pub const SPELL_TURN_SPEC_BYTES: usize = SPELL_TURN_SPEC_BYTES_W4 + 2;
+pub const SPELL_TURN_SPEC_BYTES_W5: usize = SPELL_TURN_SPEC_BYTES_W4 + 2;
+
+/// Fixed Wave-6 byte width of [`SpellTurnSpec`] (`137B`, `repr(C)`, align 1):
+/// 115B Wave-5 prefix + `disps` (`[EnemyDisp; 8]`, 16B) + `n_disps` (1B) + `cat2a_cards` (`[u8; 5]`, 5B).
+pub const SPELL_TURN_SPEC_BYTES: usize = SPELL_TURN_SPEC_BYTES_W5 + MAX_ENEMY_DISPS * 2 + 1 + 5;
 
 /// Number of channels in `rspell` / `nspell` (`[my_hand, pub_spent, my_passed, offer_mask]`).
 pub const RSPELL_CHANNELS: usize = 4;
@@ -602,6 +631,16 @@ impl SpellId {
     #[inline]
     pub const fn is_wave5(self) -> bool {
         (WAVE5_SPELL_MASK & self.bit()) != 0
+    }
+
+    #[inline]
+    pub const fn is_cat2a_disp(self) -> bool {
+        (CAT2A_SPELL_MASK & self.bit()) != 0
+    }
+
+    #[inline]
+    pub const fn is_wave6(self) -> bool {
+        (WAVE6_SPELL_MASK & self.bit()) != 0
     }
 
     /// Matching singleton [`TerrainKind`] for the 4 single-terrain placement spells
@@ -1467,6 +1506,8 @@ pub struct SpellState {
     pub crit_stacks: [u8; NUM_CELLS],
     /// Turn-local most recent attack/Cat-1c target cell per friendly unit (`NO_CELL` = none or left play).
     pub last_attack_target: [u8; NUM_CELLS],
+    /// Turn-local bitboard of enemy cells currently unattackable by the active side due to `ForceBack` until EOT.
+    pub force_backed: Bb,
     /// Copy-on-write cold deck/hand state (`Arc::make_mut` on mutation).
     pub cold: Arc<SpellColdState>,
 }
@@ -1491,6 +1532,7 @@ impl PartialEq for SpellState {
             && self.repeat_spell == other.repeat_spell
             && self.crit_stacks == other.crit_stacks
             && self.last_attack_target == other.last_attack_target
+            && self.force_backed == other.force_backed
             && self.cold == other.cold
     }
 }
@@ -1536,6 +1578,7 @@ impl SpellState {
             repeat_spell: false,
             crit_stacks: [0; NUM_CELLS],
             last_attack_target: [NO_CELL; NUM_CELLS],
+            force_backed: 0,
             cold: Arc::new(cold),
         }
     }
@@ -1571,6 +1614,7 @@ impl SpellState {
             repeat_spell: false,
             crit_stacks: [0; NUM_CELLS],
             last_attack_target: [NO_CELL; NUM_CELLS],
+            force_backed: 0,
             cold: Arc::new(cold),
         }
     }
@@ -1648,7 +1692,7 @@ impl SpellState {
         self.next_grant_order = 0;
     }
 
-    /// Zero turn-local Wave-4 combat state (`crit_stacks` and `last_attack_target`),
+    /// Zero turn-local Wave-4/6 combat state (`crit_stacks`, `last_attack_target`, `force_backed`),
     /// optionally clearing `repeat_spell` (`clear_repeat = false` on mid-turn `same_turn` reset).
     #[inline]
     pub fn clear_turn_local_combat(&mut self, clear_repeat: bool) {
@@ -1657,15 +1701,18 @@ impl SpellState {
         }
         self.crit_stacks = [0; NUM_CELLS];
         self.last_attack_target = [NO_CELL; NUM_CELLS];
+        self.force_backed = 0;
     }
 
-    /// Clear Wave-4 per-cell combat state when a unit leaves `cell`, sweeping any
-    /// `last_attack_target` pointing to `cell` back to `NO_CELL` (`#1617 M1.3`).
+    /// Clear Wave-4/6 per-cell combat state when a unit leaves `cell`, sweeping any
+    /// `last_attack_target` pointing to `cell` back to `NO_CELL` (`#1617 M1.3`) and
+    /// clearing its `force_backed` bit (never called on `Undying` revive).
     #[inline]
     pub fn clear_cell_combat_state(&mut self, cell: u8) {
         let idx = cell as usize;
         self.crit_stacks[idx] = 0;
         self.last_attack_target[idx] = NO_CELL;
+        self.force_backed &= !bit(cell);
         for x in &mut self.last_attack_target {
             if *x == cell {
                 *x = NO_CELL;
@@ -1838,6 +1885,7 @@ impl SpellState {
             repeat_spell: self.repeat_spell,
             crit_stacks,
             last_attack_target,
+            force_backed: rot_bb(self.force_backed),
             cold: Arc::new(cold),
         }
     }
@@ -1944,6 +1992,7 @@ pub struct ObservableSpellView {
     pub repeat_spell: bool,
     pub crit_stacks: [u8; NUM_CELLS],
     pub last_attack_target: [u8; NUM_CELLS],
+    pub force_backed: Bb,
 }
 
 impl PartialEq for ObservableSpellView {
@@ -1971,6 +2020,7 @@ impl PartialEq for ObservableSpellView {
             && self.repeat_spell == other.repeat_spell
             && self.crit_stacks == other.crit_stacks
             && self.last_attack_target == other.last_attack_target
+            && self.force_backed == other.force_backed
     }
 }
 
@@ -2009,6 +2059,7 @@ impl ObservableSpellView {
             repeat_spell: sp.repeat_spell,
             crit_stacks: sp.crit_stacks,
             last_attack_target: sp.last_attack_target,
+            force_backed: sp.force_backed,
         }
     }
 
@@ -2136,6 +2187,11 @@ impl ObservableSpellView {
                 );
             }
         }
+        // Wave 6: skip default `0` so Wave 1-5 hashes stay 100% bit-identical.
+        if self.force_backed != 0 {
+            mix(a, b, (self.force_backed as u64) ^ 0xF0BC_0001_u64);
+            mix(a, b, ((self.force_backed >> 64) as u64) ^ 0xF0BC_0002_u64);
+        }
     }
 }
 
@@ -2229,6 +2285,7 @@ pub fn determinize_for_mover(sp: &SpellState, mover: u8, seed: u64) -> SpellStat
         repeat_spell: sp.repeat_spell,
         crit_stacks: sp.crit_stacks,
         last_attack_target: sp.last_attack_target,
+        force_backed: sp.force_backed,
         cold: Arc::new(cold),
     }
 }
@@ -2426,8 +2483,43 @@ impl CombatSpellPlan {
     }
 }
 
+/// One declared mid-turn Cat 2a enemy displacement `src -> dst` in [`SpellTurnSpec`] (`2B`, `repr(C)`, align 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub struct EnemyDisp {
+    pub src: u8,
+    pub dst: u8,
+}
+
+const _: () = assert!(size_of::<EnemyDisp>() == 2 && align_of::<EnemyDisp>() == 1);
+
+impl EnemyDisp {
+    pub const EMPTY: EnemyDisp = EnemyDisp { src: 0, dst: 0 };
+
+    #[inline]
+    pub const fn new(src: u8, dst: u8) -> Self {
+        Self { src, dst }
+    }
+
+    #[inline]
+    pub fn rotated(self) -> Self {
+        Self {
+            src: if self.src != NO_CELL && (self.src as usize) < NUM_CELLS {
+                rot(self.src as usize) as u8
+            } else {
+                self.src
+            },
+            dst: if self.dst != NO_CELL && (self.dst as usize) < NUM_CELLS {
+                rot(self.dst as usize) as u8
+            } else {
+                self.dst
+            },
+        }
+    }
+}
+
 /// Whole-turn spell declaration appended to [`crate::turn::TurnSpec`] (`repr(C)`, align 1,
-/// 115 bytes, all-zero default for spell-less turns).
+/// 137 bytes, all-zero default for spell-less turns).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct SpellTurnSpec {
@@ -2475,10 +2567,16 @@ pub struct SpellTurnSpec {
     pub combat_dooms: u8,
     /// Wave 5 (`#1620 M6.2, M8`): total raw enemy Ward mana paid across combat `ImpendingDoom` casts.
     pub combat_doom_ward_mana: u8,
+    /// Wave 6 (`#1618 M10`): declared mid-turn enemy displacements `src -> dst` (`0..n_disps`).
+    pub disps: [EnemyDisp; MAX_ENEMY_DISPS],
+    /// Number of active entries in `disps` (`0..=MAX_ENEMY_DISPS`).
+    pub n_disps: u8,
+    /// Wave 6 (`#1618 M10`): net-spent Cat 2a cards `[Stumble, DoubleStumble, ForceBack, WildCard, Trap]` (`SpellId 8..=12`).
+    pub cat2a_cards: [u8; 5],
 }
 
 const _: () = assert!(
-    size_of::<SpellTurnSpec>() == 115
+    size_of::<SpellTurnSpec>() == 137
         && size_of::<SpellTurnSpec>() == SPELL_TURN_SPEC_BYTES
         && align_of::<SpellTurnSpec>() == 1
 );
@@ -2516,6 +2614,9 @@ impl SpellTurnSpec {
         combat_ward_mana: 0,
         combat_dooms: 0,
         combat_doom_ward_mana: 0,
+        disps: [EnemyDisp::EMPTY; MAX_ENEMY_DISPS],
+        n_disps: 0,
+        cat2a_cards: [0; 5],
     };
 
     #[inline]
@@ -2575,9 +2676,15 @@ impl SpellTurnSpec {
             && self.combat_ward_mana == 0
             && self.combat_dooms == 0
             && self.combat_doom_ward_mana == 0
+            && self.n_disps == 0
+            && self.cat2a_cards[0] == 0
+            && self.cat2a_cards[1] == 0
+            && self.cat2a_cards[2] == 0
+            && self.cat2a_cards[3] == 0
+            && self.cat2a_cards[4] == 0
     }
 
-    /// True if any Wave-4 combat spell, `Repeat`, or Wave-5 combat `ImpendingDoom` field is non-zero.
+    /// True if any Wave-4 combat spell, `Repeat`, Wave-5 combat `ImpendingDoom`, or Wave-6 Cat 2a field is non-zero.
     #[inline]
     pub const fn has_combat_spells(&self) -> bool {
         self.combat_cards[0] != 0
@@ -2594,6 +2701,22 @@ impl SpellTurnSpec {
             || self.combat_ward_mana != 0
             || self.combat_dooms != 0
             || self.combat_doom_ward_mana != 0
+            || self.n_disps != 0
+            || self.cat2a_cards[0] != 0
+            || self.cat2a_cards[1] != 0
+            || self.cat2a_cards[2] != 0
+            || self.cat2a_cards[3] != 0
+            || self.cat2a_cards[4] != 0
+    }
+
+    /// Total net-spent Cat 2a cards (`sum(cat2a_cards[0..5])`).
+    #[inline]
+    pub const fn cat2a_cards_total(&self) -> u8 {
+        self.cat2a_cards[0]
+            + self.cat2a_cards[1]
+            + self.cat2a_cards[2]
+            + self.cat2a_cards[3]
+            + self.cat2a_cards[4]
     }
 
     /// Total net-spent Cat 1 combat cards (`sum(combat_cards[0..8])`).
@@ -2648,6 +2771,22 @@ impl SpellTurnSpec {
     #[inline]
     pub fn end_terrain_ops_slice(&self) -> &[TerrainOp] {
         &self.end_terrain_ops[..(self.n_end_terrain as usize).min(MAX_END_TERRAIN_OPS)]
+    }
+
+    #[inline]
+    pub fn disps_slice(&self) -> &[EnemyDisp] {
+        &self.disps[..(self.n_disps as usize).min(MAX_ENEMY_DISPS)]
+    }
+
+    /// Append a declared mid-turn enemy displacement `src -> dst` (capped at [`MAX_ENEMY_DISPS`]).
+    pub fn push_disp(&mut self, disp: EnemyDisp) -> bool {
+        let n = self.n_disps as usize;
+        if n >= MAX_ENEMY_DISPS {
+            return false;
+        }
+        self.disps[n] = disp;
+        self.n_disps += 1;
+        true
     }
 
     /// Append a pre-PCB `CombatSpells` terrain op (capped at [`MAX_CS_TERRAIN_OPS`]).
@@ -2714,6 +2853,10 @@ impl SpellTurnSpec {
         for op in &mut out.end_terrain_ops[..n_end] {
             *op = op.rotated();
         }
+        let n_d = (out.n_disps as usize).min(MAX_ENEMY_DISPS);
+        for d in &mut out.disps[..n_d] {
+            *d = d.rotated();
+        }
         out
     }
 
@@ -2767,9 +2910,14 @@ impl SpellTurnSpec {
             *op = TerrainOp::EMPTY;
         }
         self.repeat_bounced_plus1 = canonicalize_repeat_bounced(self.repeat_bounced_plus1);
+        let n_d = (self.n_disps as usize).min(MAX_ENEMY_DISPS);
+        self.n_disps = n_d as u8;
+        for d in &mut self.disps[n_d..] {
+            *d = EnemyDisp::EMPTY;
+        }
     }
 
-    /// Serialize to fixed `SPELL_TURN_SPEC_BYTES` (115B) raw little-endian bytes.
+    /// Serialize to fixed `SPELL_TURN_SPEC_BYTES` (137B) raw little-endian bytes.
     #[inline]
     pub fn to_bytes(&self) -> [u8; SPELL_TURN_SPEC_BYTES] {
         let mut out = [0u8; SPELL_TURN_SPEC_BYTES];
@@ -2830,21 +2978,32 @@ impl SpellTurnSpec {
         out[at] = self.combat_dooms;
         out[at + 1] = self.combat_doom_ward_mana;
         at += 2;
+        debug_assert_eq!(at, SPELL_TURN_SPEC_BYTES_W5);
+        for d in &self.disps {
+            out[at] = d.src;
+            out[at + 1] = d.dst;
+            at += 2;
+        }
+        out[at] = self.n_disps;
+        at += 1;
+        out[at..at + 5].copy_from_slice(&self.cat2a_cards);
+        at += 5;
         debug_assert_eq!(at, SPELL_TURN_SPEC_BYTES);
         out
     }
 
     /// Deserialize from Wave-1 (`45B`), Wave-2 (`59B`), Wave-3 (`101B`), Wave-4 (`113B`),
-    /// or Wave-5 (`SPELL_TURN_SPEC_BYTES` = `115B`) raw bytes with validation.
+    /// Wave-5 (`115B`), or Wave-6 (`SPELL_TURN_SPEC_BYTES` = `137B`) raw bytes with validation.
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
         if b.len() != SPELL_TURN_SPEC_BYTES_W1
             && b.len() != SPELL_TURN_SPEC_BYTES_W2
             && b.len() != SPELL_TURN_SPEC_BYTES_W3
             && b.len() != SPELL_TURN_SPEC_BYTES_W4
+            && b.len() != SPELL_TURN_SPEC_BYTES_W5
             && b.len() != SPELL_TURN_SPEC_BYTES
         {
             bail!(
-                "spell turn spec: expected {SPELL_TURN_SPEC_BYTES_W1}, {SPELL_TURN_SPEC_BYTES_W2}, {SPELL_TURN_SPEC_BYTES_W3}, {SPELL_TURN_SPEC_BYTES_W4}, or {SPELL_TURN_SPEC_BYTES} bytes, got {}",
+                "spell turn spec: expected {SPELL_TURN_SPEC_BYTES_W1}, {SPELL_TURN_SPEC_BYTES_W2}, {SPELL_TURN_SPEC_BYTES_W3}, {SPELL_TURN_SPEC_BYTES_W4}, {SPELL_TURN_SPEC_BYTES_W5}, or {SPELL_TURN_SPEC_BYTES} bytes, got {}",
                 b.len()
             );
         }
@@ -2909,9 +3068,20 @@ impl SpellTurnSpec {
             s.combat_ward_mana = b[at];
             at += 1;
         }
-        if b.len() >= SPELL_TURN_SPEC_BYTES {
+        if b.len() >= SPELL_TURN_SPEC_BYTES_W5 {
             s.combat_dooms = b[at];
             s.combat_doom_ward_mana = b[at + 1];
+            at += 2;
+        }
+        if b.len() >= SPELL_TURN_SPEC_BYTES {
+            for d in &mut s.disps {
+                d.src = b[at];
+                d.dst = b[at + 1];
+                at += 2;
+            }
+            s.n_disps = b[at];
+            at += 1;
+            s.cat2a_cards.copy_from_slice(&b[at..at + 5]);
         }
         if (s.n_durs as usize) > MAX_DUR_CASTS {
             bail!("spell turn spec: n_durs {} > {MAX_DUR_CASTS}", s.n_durs);
@@ -2935,6 +3105,12 @@ impl SpellTurnSpec {
             bail!(
                 "spell turn spec: n_end_terrain {} > {MAX_END_TERRAIN_OPS}",
                 s.n_end_terrain
+            );
+        }
+        if (s.n_disps as usize) > MAX_ENEMY_DISPS {
+            bail!(
+                "spell turn spec: n_disps {} > {MAX_ENEMY_DISPS}",
+                s.n_disps
             );
         }
         for dc in s.durs_slice() {
@@ -2978,6 +3154,15 @@ impl SpellTurnSpec {
                         "spell turn spec: repeat_bounced_plus1 entry {sp} cannot be a duration spell"
                     );
                 }
+            }
+        }
+        for d in s.disps_slice() {
+            if (d.src as usize) >= NUM_CELLS || (d.dst as usize) >= NUM_CELLS {
+                bail!(
+                    "spell turn spec: invalid enemy disp ({}, {})",
+                    d.src,
+                    d.dst
+                );
             }
         }
         Ok(s)
@@ -3166,15 +3351,16 @@ mod tests {
     use super::{
         canonicalize_repeat_bounced, determinize_for_mover, encode_rdur_cell,
         encode_rdur_cell_with_terrain, full_deck_counts, is_canonical_noop_cast, multiset_total,
-        pack_terrain_blockade_nibble, CombatSpellPlan, DurCast, ObservableSpellView, PhiEval,
-        SpawnGrant, SpellId, SpellState, SpellTurnSpec, TerrainOp, UnitDur, BLOCKADE_SPELL_MASK,
-        CAT1_SPELL_MASK, CAT2B_SPELL_MASK, CAT3_SPELL_MASK, FULL_46_SPELL_MASK, NUM_SPELLS,
-        SPELL_META, SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1, SPELL_TURN_SPEC_BYTES_W2,
-        SPELL_TURN_SPEC_BYTES_W3, SPELL_TURN_SPEC_BYTES_W4, TERRAIN_OP_NATIVE,
+        pack_terrain_blockade_nibble, CombatSpellPlan, DurCast, EnemyDisp, ObservableSpellView,
+        PhiEval, SpawnGrant, SpellId, SpellState, SpellTurnSpec, TerrainOp, UnitDur,
+        BLOCKADE_SPELL_MASK, CAT1_SPELL_MASK, CAT2A_SPELL_MASK, CAT2B_SPELL_MASK, CAT3_SPELL_MASK,
+        FULL_46_SPELL_MASK, NUM_SPELLS, SPELL_META, SPELL_TURN_SPEC_BYTES,
+        SPELL_TURN_SPEC_BYTES_W1, SPELL_TURN_SPEC_BYTES_W2, SPELL_TURN_SPEC_BYTES_W3,
+        SPELL_TURN_SPEC_BYTES_W4, SPELL_TURN_SPEC_BYTES_W5, TERRAIN_OP_NATIVE,
         TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM, WAVE1_SPELLS,
         WAVE1_SPELL_MASK, WAVE2_SPELLS, WAVE2_SPELL_MASK, WAVE3_SPELLS, WAVE3_SPELL_MASK,
         WAVE4_ADDED_MASK, WAVE4_SPELLS, WAVE4_SPELL_MASK, WAVE5_ONLY_SPELL_MASK, WAVE5_SPELLS,
-        WAVE5_SPELL_MASK,
+        WAVE5_SPELL_MASK, WAVE6_SPELL_MASK, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
     };
     use crate::bitboard::bit;
     use crate::map::{rot, rot_bb, NO_CELL};
@@ -3427,12 +3613,13 @@ mod tests {
         assert_eq!(r.spawn_grants[1].cell, rot(9) as u8);
         assert_eq!(r.spawn_grants[1].reach, 2);
 
-        // SpellTurnSpec 45B W1 + 59B W2 + 101B W3 + 113B W4 + 115B W5 wire compatibility & is_empty().
+        // SpellTurnSpec 45B W1 + 59B W2 + 101B W3 + 113B W4 + 115B W5 + 137B W6 wire compatibility & is_empty().
         assert_eq!(SPELL_TURN_SPEC_BYTES_W1, 45);
         assert_eq!(SPELL_TURN_SPEC_BYTES_W2, 59);
         assert_eq!(SPELL_TURN_SPEC_BYTES_W3, 101);
         assert_eq!(SPELL_TURN_SPEC_BYTES_W4, 113);
-        assert_eq!(SPELL_TURN_SPEC_BYTES, 115);
+        assert_eq!(SPELL_TURN_SPEC_BYTES_W5, 115);
+        assert_eq!(SPELL_TURN_SPEC_BYTES, 137);
         let mut spec = SpellTurnSpec::EMPTY;
         assert!(spec.is_empty());
         spec.pcb_mode = 1;
@@ -3812,8 +3999,12 @@ mod tests {
         assert!(!s5.is_empty());
         assert!(s5.has_combat_spells());
         let raw = s5.to_bytes();
-        assert_eq!(raw.len(), 115);
+        assert_eq!(raw.len(), SPELL_TURN_SPEC_BYTES);
         assert_eq!(SpellTurnSpec::from_bytes(&raw).unwrap(), s5);
+        assert_eq!(
+            SpellTurnSpec::from_bytes(&raw[..SPELL_TURN_SPEC_BYTES_W5]).unwrap(),
+            s5
+        );
         // Legacy 45B/59B/101B/113B tiers decode cleanly with combat_dooms == 0.
         let mut s4_only = SpellTurnSpec::EMPTY;
         s4_only.combat_ward_mana = 1;
@@ -3822,5 +4013,105 @@ mod tests {
             SpellTurnSpec::from_bytes(&raw_s4[..SPELL_TURN_SPEC_BYTES_W4]).unwrap(),
             s4_only
         );
+    }
+
+    #[test]
+    fn wave6_full46_masks_force_backed_and_137b_spec() {
+        assert_eq!(CAT2A_SPELL_MASK.count_ones(), 5);
+        assert_eq!(WAVE6_SPELL_MASK, FULL_46_SPELL_MASK);
+        assert_eq!(WAVE6_SPELL_MASK.count_ones(), 46);
+        assert_eq!(WAVE5_SPELL_MASK | CAT2A_SPELL_MASK, FULL_46_SPELL_MASK);
+        assert_eq!(WAVE5_SPELL_MASK & CAT2A_SPELL_MASK, 0);
+        assert_eq!(multiset_total(&full_deck_counts(CAT2A_SPELL_MASK)), 18);
+        assert_eq!(multiset_total(&full_deck_counts(WAVE6_SPELL_MASK)), 132);
+        assert_eq!(WILD_CARD_MODE_DAMAGE, 0xFE);
+        assert_eq!(WILD_CARD_MODE_UNSUMMON, 0xFD);
+
+        for sp in [
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::ForceBack,
+            SpellId::WildCard,
+            SpellId::Trap,
+        ] {
+            assert!(sp.is_cat2a_disp());
+            assert!(sp.is_wave6());
+            assert!(!sp.is_duration());
+        }
+        for sp in SpellId::ALL {
+            assert!(sp.is_wave6());
+        }
+
+        // SpellState::force_backed: rotation, obs hash (skip default 0), determinizer, clear_cell, clear_turn_local.
+        let mut sp = SpellState::new(WAVE6_SPELL_MASK, true, 0x6666);
+        assert!(sp.cold.check_conservation());
+        let obs_def = ObservableSpellView::from_spell_state(&sp, 0);
+        let (mut ha0, mut hb0) = (11u64, 23u64);
+        obs_def.mix_into_hash(&mut ha0, &mut hb0);
+
+        sp.force_backed = bit(14) | bit(21);
+        let obs_fb = ObservableSpellView::from_spell_state(&sp, 0);
+        let (mut ha1, mut hb1) = (11u64, 23u64);
+        obs_fb.mix_into_hash(&mut ha1, &mut hb1);
+        assert_ne!((ha0, hb0), (ha1, hb1));
+
+        let det = determinize_for_mover(&sp, 0, 0x8888);
+        assert_eq!(det.force_backed, sp.force_backed);
+
+        let r = sp.rotated();
+        assert_eq!(r.force_backed, rot_bb(bit(14) | bit(21)));
+        assert_eq!(r.rotated(), sp);
+
+        sp.clear_cell_combat_state(14);
+        assert_eq!(sp.force_backed, bit(21));
+        sp.clear_turn_local_combat(false);
+        assert_eq!(sp.force_backed, 0);
+
+        // 137B SpellTurnSpec: EnemyDisp, cat2a_cards, rotated(), canonicalize(), all 6 tiers!
+        let mut s6 = SpellTurnSpec::EMPTY;
+        assert!(s6.is_empty());
+        assert!(!s6.has_combat_spells());
+        assert!(s6.push_disp(EnemyDisp::new(10, 11)));
+        assert!(s6.push_disp(EnemyDisp::new(11, 21)));
+        s6.cat2a_cards = [1, 1, 0, 0, 1];
+        assert!(!s6.is_empty());
+        assert!(s6.has_combat_spells());
+        assert_eq!(s6.cat2a_cards_total(), 3);
+        assert_eq!(s6.disps_slice().len(), 2);
+        s6.canonicalize();
+
+        let raw137 = s6.to_bytes();
+        assert_eq!(raw137.len(), 137);
+        assert_eq!(SpellTurnSpec::from_bytes(&raw137).unwrap(), s6);
+
+        let sr = s6.rotated();
+        assert_eq!(sr.disps[0], EnemyDisp::new(rot(10) as u8, rot(11) as u8));
+        assert_eq!(sr.disps[1], EnemyDisp::new(rot(11) as u8, rot(21) as u8));
+        assert_eq!(sr.rotated(), s6);
+
+        // All 6 append-only tiers decode cleanly: 45B, 59B, 101B, 113B, 115B, 137B!
+        let base = SpellTurnSpec::EMPTY.to_bytes();
+        for &tier in &[
+            SPELL_TURN_SPEC_BYTES_W1,
+            SPELL_TURN_SPEC_BYTES_W2,
+            SPELL_TURN_SPEC_BYTES_W3,
+            SPELL_TURN_SPEC_BYTES_W4,
+            SPELL_TURN_SPEC_BYTES_W5,
+            SPELL_TURN_SPEC_BYTES,
+        ] {
+            assert_eq!(
+                SpellTurnSpec::from_bytes(&base[..tier]).unwrap(),
+                SpellTurnSpec::EMPTY
+            );
+        }
+        assert!(SpellTurnSpec::from_bytes(&base[..100]).is_err());
+
+        // Reject invalid n_disps or out-of-range disp cells.
+        let mut bad_n = raw137;
+        bad_n[131] = 9;
+        assert!(SpellTurnSpec::from_bytes(&bad_n).is_err());
+        let mut bad_dst = raw137;
+        bad_dst[116] = 250;
+        assert!(SpellTurnSpec::from_bytes(&bad_dst).is_err());
     }
 }

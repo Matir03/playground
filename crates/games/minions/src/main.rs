@@ -32,8 +32,9 @@ use minions_engine::latgen::{
 use minions_engine::lattice::RootedParams;
 use minions_engine::map::{idx, N as MAP_N, NO_CELL, NUM_CELLS};
 use minions_engine::spells::{
-    SpellId, SpellState, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
-    WAVE4_SPELL_MASK, WAVE5_SPELL_MASK,
+    SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK,
+    WAVE3_SPELL_MASK, WAVE4_SPELL_MASK, WAVE5_SPELL_MASK, WILD_CARD_MODE_DAMAGE,
+    WILD_CARD_MODE_UNSUMMON,
 };
 use minions_engine::stepsp::{
     apply_t1x, money_probe, parse_eval_necros, parse_eval_rosters, parse_t1x_pairs,
@@ -4576,7 +4577,9 @@ fn build_diff_state(case: &JsonValue) -> Result<(MinionsState, DiffUnitMeta)> {
     let init = &case["init"];
     let seed = case["seed"].as_u64().unwrap_or(0);
     let wave = case["wave"].as_u64().unwrap_or(1);
-    let active_mask = if wave >= 5 {
+    let active_mask = if wave >= 6 {
+        FULL_46_SPELL_MASK
+    } else if wave >= 5 {
         WAVE5_SPELL_MASK
     } else if wave >= 4 {
         WAVE4_SPELL_MASK
@@ -4774,6 +4777,19 @@ fn build_diff_state(case: &JsonValue) -> Result<(MinionsState, DiffUnitMeta)> {
             obj.get("blue").and_then(JsonValue::as_bool).unwrap_or(false),
         ];
     }
+    if let Some(fb_arr) = init["force_back"]
+        .as_object()
+        .and_then(|o| o.get(active_col))
+        .and_then(JsonValue::as_array)
+        .or_else(|| init["force_back"].as_array())
+    {
+        for hv in fb_arr {
+            let hs = hv
+                .as_str()
+                .ok_or_else(|| anyhow!("expected force_back hex string"))?;
+            sp.force_backed |= bit(parse_diff_hex(hs)?);
+        }
+    }
     {
         let c = sp.cold_mut();
         c.hands[0] = parse_diff_hand(&init["hands"]["yellow"])?;
@@ -4854,13 +4870,36 @@ fn parse_diff_move(
                     .as_str()
                     .ok_or_else(|| anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing target_hex"))?,
             )?;
-            let target2_str = aval["target2_hex"]
-                .as_str()
-                .or_else(|| aval["dest_hex"].as_str())
-                .ok_or_else(|| {
-                    anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing target2_hex/dest_hex")
-                })?;
-            let target2 = parse_diff_hex(target2_str)?;
+            let target2 = if sp == SpellId::WildCard {
+                match aval["choice"].as_str() {
+                    Some("damage") => WILD_CARD_MODE_DAMAGE,
+                    Some("unsummon") => WILD_CARD_MODE_UNSUMMON,
+                    Some("move") | None => {
+                        let target2_str = aval["target2_hex"]
+                            .as_str()
+                            .or_else(|| aval["dest_hex"].as_str())
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "case {case_id} turn {t_idx} act {a_idx}: missing target2_hex/dest_hex for wild_card"
+                                )
+                            })?;
+                        match target2_str {
+                            "damage" => WILD_CARD_MODE_DAMAGE,
+                            "unsummon" => WILD_CARD_MODE_UNSUMMON,
+                            _ => parse_diff_hex(target2_str)?,
+                        }
+                    }
+                    Some(_) => NO_CELL,
+                }
+            } else {
+                let target2_str = aval["target2_hex"]
+                    .as_str()
+                    .or_else(|| aval["dest_hex"].as_str())
+                    .ok_or_else(|| {
+                        anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing target2_hex/dest_hex")
+                    })?;
+                parse_diff_hex(target2_str)?
+            };
             Ok(MinionsMove::CastSpell2 {
                 spell: sp,
                 target,
@@ -5293,6 +5332,13 @@ fn verify_diff_snapshot(
                     dur.doom_count()
                 );
             }
+            if let Some(exp_fb) = uval["force_backed"].as_bool() {
+                ensure!(
+                    state.is_force_backed(cell) == exp_fb,
+                    "case {case_id} {label}: force_backed mismatch at {hex_str} rust={} py={exp_fb}",
+                    state.is_force_backed(cell)
+                );
+            }
             if side == state.side {
                 let ps = state.pstate[cell as usize];
                 if let Some(exp_exh) = uval["exhausted"].as_bool() {
@@ -5371,6 +5417,26 @@ fn verify_diff_snapshot(
             );
         }
     }
+    if let Some(fb_arr) = snap["force_back"]
+        .as_object()
+        .and_then(|o| o.get(active_col))
+        .and_then(JsonValue::as_array)
+        .or_else(|| snap["force_back"].as_array())
+    {
+        let mut exp_fb = 0u128;
+        for hv in fb_arr {
+            let hs = hv
+                .as_str()
+                .ok_or_else(|| anyhow!("case {case_id} {label}: bad force_back hex"))?;
+            exp_fb |= bit(parse_diff_hex(hs)?);
+        }
+        ensure!(
+            sp.force_backed == exp_fb,
+            "case {case_id} {label}: force_back mismatch rust={:#x} py={:#x}",
+            sp.force_backed,
+            exp_fb
+        );
+    }
     Ok(())
 }
 
@@ -5431,6 +5497,18 @@ fn run_spell_diff() -> Result<()> {
                     state.spells.as_deref().map_or(0, |s| s.mana),
                     state.spells.as_deref().is_some_and(|s| s.inf_mana),
                 );
+                if case["wave"].as_u64().unwrap_or(1) >= 6 {
+                    let mv_rot = mv.rotated();
+                    ensure!(
+                        mv_rot.rotated() == mv,
+                        "case {case_id} turn {t_idx} act {a_idx}: move rotated().rotated() != mv for {mv}"
+                    );
+                    let st_rot = state.rotated();
+                    ensure!(
+                        Minions::is_legal(&st_rot, &mv_rot),
+                        "case {case_id} turn {t_idx} act {a_idx}: rotated state rejected rotated move {mv_rot}"
+                    );
+                }
                 state = Minions::apply(&state, &mv);
                 if kind == "cast" || kind == "cast2" || kind == "cast3" {
                     if let Some(exp_m) = aval["mana_after"].as_i64() {
