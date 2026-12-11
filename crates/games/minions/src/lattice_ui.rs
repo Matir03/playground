@@ -88,7 +88,7 @@ use crate::tier1::{
 };
 use crate::tier1::{edge_v, origin_str, SpecialTurn, T1Node, T1Params, Tier1};
 use crate::tree_save::{board_of, hex, unhex};
-use crate::units::{Unit, ADV_NECRO_NAMES};
+use crate::units::{TerrainKind, Unit, ADV_NECRO_FULL_NAMES};
 use playground_core::Game;
 
 /// The seat's player, set by `serve --lattice-net`.
@@ -716,7 +716,7 @@ fn format_actions_label(real: &MinionsState, actions: &[MinionsMove]) -> String 
                 format!("✕{u}{}", cell_name(at))
             }
             MinionsMove::PickNecro(slot) => {
-                let name = ADV_NECRO_NAMES.get(slot as usize).copied().unwrap_or("?");
+                let name = ADV_NECRO_FULL_NAMES.get(slot as usize).copied().unwrap_or("?");
                 format!("pick {name}")
             }
             MinionsMove::CastSpell { spell, target } => {
@@ -731,6 +731,20 @@ fn format_actions_label(real: &MinionsState, actions: &[MinionsMove]) -> String 
                 target,
                 target2,
             } => format!("cast2 {spell}@{}->{}", cell_name(target), cell_name(target2)),
+            MinionsMove::SpawnTerrain { unit, terrain, dst } => {
+                let tname = TerrainKind::from_u8(terrain).map_or("?", TerrainKind::name);
+                format!("terrain {tname}@{}->{}", cell_name(unit), cell_name(dst))
+            }
+            MinionsMove::CastSpell3 {
+                spell,
+                target,
+                target2,
+                arg,
+            } => format!(
+                "cast3 {spell}@{}->{}({arg})",
+                cell_name(target),
+                cell_name(target2)
+            ),
             MinionsMove::DiscardSpell { spell } => format!("discard {spell}"),
             MinionsMove::PickSpell { idx } => format!("pick_spell {idx}"),
         };
@@ -1212,7 +1226,7 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
             })
         }
         MinionsMove::PickNecro(slot) => {
-            let name = ADV_NECRO_NAMES.get(slot as usize).copied().unwrap_or("?");
+            let name = ADV_NECRO_FULL_NAMES.get(slot as usize).copied().unwrap_or("?");
             json!({
                 "type": "pick_necro",
                 "slot": slot,
@@ -1235,6 +1249,26 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
             "spell": spell.name(),
             "target": if target == NO_CELL { None } else { Some(cell_name(target)) },
             "target2": if target2 == NO_CELL { None } else { Some(cell_name(target2)) },
+            "mv_hex": mv_hex,
+        }),
+        MinionsMove::SpawnTerrain { unit, terrain, dst } => json!({
+            "type": "spawn_terrain",
+            "unit": if unit == NO_CELL { None } else { Some(cell_name(unit)) },
+            "terrain": TerrainKind::from_u8(terrain).map(TerrainKind::name),
+            "dst": if dst == NO_CELL { None } else { Some(cell_name(dst)) },
+            "mv_hex": mv_hex,
+        }),
+        MinionsMove::CastSpell3 {
+            spell,
+            target,
+            target2,
+            arg,
+        } => json!({
+            "type": "cast_spell3",
+            "spell": spell.name(),
+            "target": if target == NO_CELL { None } else { Some(cell_name(target)) },
+            "target2": if target2 == NO_CELL { None } else { Some(cell_name(target2)) },
+            "arg": arg,
             "mv_hex": mv_hex,
         }),
         MinionsMove::DiscardSpell { spell } => json!({
@@ -1268,7 +1302,7 @@ fn plan_json_with_eval(s: &Search, eval_opt: Option<&dyn LatticeEval>) -> Result
         let fallback_step = |st: &MinionsState| -> (Vec<MinionsMove>, String) {
             if st.necro_pick_pending[st.side as usize] {
                 let slot = st.first_avail_adv_necro(st.side);
-                let name = ADV_NECRO_NAMES.get(slot as usize).copied().unwrap_or("?");
+                let name = ADV_NECRO_FULL_NAMES.get(slot as usize).copied().unwrap_or("?");
                 (vec![MinionsMove::PickNecro(slot)], format!("pick {name}"))
             } else {
                 (vec![MinionsMove::EndPhase], "pass".to_string())

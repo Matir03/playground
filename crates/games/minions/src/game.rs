@@ -84,13 +84,15 @@ use crate::net_seat::choose as net_seat_choose;
 use crate::solver::greedy_move;
 use crate::spells::{
     determinize_for_mover, ObservableSpellView, SpawnGrant, SpellColdState, SpellId, SpellState,
-    UnitDur, MAX_SPAWN_GRANTS, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK,
+    UnitDur, CAT2B_SPELL_MASK, MAX_SPAWN_GRANTS, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK,
+    WAVE3_SPELL_MASK,
 };
 use crate::units::{
-    Attack, NecroSpec, RosterRef, Unit, UnitDef, UnitStats, UnitTable, ADV_NECROS_FULL,
-    ADV_NECRO_FULL_NAMES, ALL_ADV_NECROS_MASK, ALL_ADV_NECROS_WAVE1_MASK, BUYABLE, CLASSIC_AVAIL,
-    CLASSIC_UNIT_TABLE, LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, MAX_ROSTER_SLOTS, NECRO_BASIC,
-    NUM_BUYABLE, NUM_UNITS, N_ADV_NECROS, N_ADV_NECROS_FULL,
+    Attack, NecroSpec, RosterRef, TerrainKind, Unit, UnitDef, UnitStats, UnitTable,
+    ADV_NECROS_FULL, ADV_NECRO_FULL_NAMES, ALL_ADV_NECROS_MASK, ALL_ADV_NECROS_WAVE1_MASK,
+    ALL_ADV_NECROS_WAVE3_MASK, BUYABLE, CLASSIC_AVAIL, CLASSIC_UNIT_TABLE, LEGACY_NUM_BUYABLE,
+    LEGACY_NUM_UNITS, MAX_ROSTER_SLOTS, NECRO_BASIC, NECRO_TERRAIN, NUM_BUYABLE, NUM_TERRAINS,
+    NUM_UNITS, N_ADV_NECROS, N_ADV_NECROS_FULL,
 };
 
 pub use crate::map::GRAVEYARDS_TO_WIN;
@@ -676,6 +678,123 @@ impl MinionsState {
         self.with_spells(WAVE2_SPELL_MASK, true, seed)
     }
 
+    /// Convenience builder enabling Wave 3 (`WAVE3_SPELL_MASK`, 26 spells / 68 cards, 1-of-2 offer mode).
+    pub fn with_spells_wave3(self, seed: u64) -> Self {
+        self.with_spells(WAVE3_SPELL_MASK, true, seed)
+    }
+
+    /// True if Wave-3 Cat-2b terrains (`NECRO_TERRAIN`, 8 adv necros) are active on this state.
+    #[inline]
+    pub fn has_wave3_terrains(&self) -> bool {
+        self.spells_enabled
+            && self
+                .spells
+                .as_deref()
+                .is_some_and(|sp| (sp.cold.active_mask & CAT2B_SPELL_MASK) != 0)
+    }
+
+    /// Active singleton terrain cells (`[NO_CELL; 4]` when `!spells_enabled`).
+    #[inline]
+    pub fn terrains(&self) -> [u8; NUM_TERRAINS] {
+        if !self.spells_enabled {
+            return [NO_CELL; NUM_TERRAINS];
+        }
+        self.spells
+            .as_deref()
+            .map_or([NO_CELL; NUM_TERRAINS], |sp| sp.terrains)
+    }
+
+    /// Singleton [`TerrainKind`] occupying `cell`, if any.
+    #[inline]
+    pub fn terrain_at(&self, cell: u8) -> Option<TerrainKind> {
+        if !self.spells_enabled {
+            return None;
+        }
+        self.spells.as_deref().and_then(|sp| sp.terrain_at(cell))
+    }
+
+    /// Bitboard of all currently placed singleton terrain hexes (`0` when `!spells_enabled`).
+    #[inline]
+    pub fn terrains_bb(&self) -> Bb {
+        if !self.spells_enabled {
+            return 0;
+        }
+        self.spells.as_deref().map_or(0, SpellState::terrains_bb)
+    }
+
+    /// Per-side active `Blockade` bitboards (`[0, 0]` when `!spells_enabled`).
+    #[inline]
+    pub fn blockades(&self) -> [Bb; 2] {
+        if !self.spells_enabled {
+            return [0; 2];
+        }
+        self.spells.as_deref().map_or([0; 2], |sp| sp.blockades)
+    }
+
+    /// Union of both sides' active `Blockade` bitboards (`0` when `!spells_enabled`).
+    #[inline]
+    pub fn all_blockades(&self) -> Bb {
+        if !self.spells_enabled {
+            return 0;
+        }
+        self.spells.as_deref().map_or(0, SpellState::all_blockades)
+    }
+
+    /// O(1) fast-path guard: `true` iff any persistent terrain or blockade is active on the board.
+    #[inline]
+    pub fn has_any_terrain_or_blockade(&self) -> bool {
+        self.spells_enabled
+            && self
+                .spells
+                .as_deref()
+                .is_some_and(SpellState::has_any_terrain_or_blockade)
+    }
+
+    /// Exact `minions-python` `is_empty` (`game.py:6610-6617`): empty non-water, non-graveyard,
+    /// non-terrain hex. Intentionally ignores `blockades` (E1: terrain may be placed onto a
+    /// blockaded empty plain hex; `Blockade` additionally checks `!has(all_blockades(), cell)`).
+    #[inline]
+    pub fn is_empty_plain(&self, cell: u8) -> bool {
+        let idx = cell as usize;
+        idx < NUM_CELLS
+            && self.cells[idx] == 0
+            && !has(self.water | self.graveyards | self.terrains_bb(), cell)
+    }
+
+    /// Canonical bitboard of hexes a unit with stats `st` cannot enter (neither pass through
+    /// nor land on): `all_blockades() | (!st.flying -> water) | impassable_terrains(st)`.
+    /// O(1) zero-branch fast path when no terrain or blockade is active.
+    #[inline]
+    pub fn blocked_enter_bb_for_stats(&self, st: &UnitStats) -> Bb {
+        let mut blocked = if st.flying { 0 } else { self.water };
+        if !self.spells_enabled {
+            return blocked;
+        }
+        let Some(sp) = self.spells.as_deref() else {
+            return blocked;
+        };
+        blocked |= sp.all_blockades();
+        for (i, &cell) in sp.terrains.iter().enumerate() {
+            if (cell as usize) < NUM_CELLS && !TerrainKind::ALL[i].allows(st) {
+                blocked |= bit(cell);
+            }
+        }
+        blocked
+    }
+
+    /// Canonical passable-step bitboard for a unit with stats `st` given `enemies` bitboard:
+    /// flying units pass through enemies, while BOTH flying and ground units are blocked by
+    /// `all_blockades()` and terrains failing `allows(st)`.
+    #[inline]
+    pub fn passable_bb_for_stats(&self, st: &UnitStats, enemies: Bb) -> Bb {
+        let blocked = self.blocked_enter_bb_for_stats(st);
+        if st.flying {
+            FULL & !blocked
+        } else {
+            FULL & !(enemies | blocked)
+        }
+    }
+
     /// Mover-observable-ONLY spell view (`None` when `!spells_enabled`).
     /// Structurally excludes `hands[opp]`, `passed[opp]`, `deck_counts`, and `deck_seed`.
     #[inline]
@@ -733,20 +852,24 @@ impl MinionsState {
         self.necros == [NECRO_BASIC; 2]
     }
 
-    /// Selectable advanced Necromancer bitmask (`0x3F` spell-less, `0x7F` Wave-1 spells).
+    /// Selectable advanced Necromancer bitmask (`0x3F` spell-less, `0x7F` Wave 1/2, `0xFF` Wave 3+).
     #[inline]
-    pub const fn adv_necro_mask(&self) -> u8 {
-        if self.spells_enabled {
+    pub fn adv_necro_mask(&self) -> u8 {
+        if self.has_wave3_terrains() {
+            ALL_ADV_NECROS_WAVE3_MASK
+        } else if self.spells_enabled {
             ALL_ADV_NECROS_WAVE1_MASK
         } else {
             ALL_ADV_NECROS_MASK
         }
     }
 
-    /// Number of selectable advanced Necromancers (`6` spell-less, `7` Wave-1 spells).
+    /// Number of selectable advanced Necromancers (`6` spell-less, `7` Wave 1/2, `8` Wave 3+).
     #[inline]
-    pub const fn adv_necro_count(&self) -> usize {
-        if self.spells_enabled {
+    pub fn adv_necro_count(&self) -> usize {
+        if self.has_wave3_terrains() {
+            N_ADV_NECROS_FULL
+        } else if self.spells_enabled {
             7
         } else {
             N_ADV_NECROS
@@ -754,7 +877,7 @@ impl MinionsState {
     }
 
     #[inline]
-    const fn necro_adv_slot(&self, spec: NecroSpec) -> Option<u8> {
+    fn necro_adv_slot(&self, spec: NecroSpec) -> Option<u8> {
         if self.spells_enabled {
             match spec.adv_slot_full() {
                 Some(k) if (self.adv_necro_mask() & (1u8 << k)) != 0 => Some(k),
@@ -969,12 +1092,14 @@ impl MinionsState {
         }
         self.pstate = [0; NUM_CELLS];
         if let Some(sp) = self.spells.as_deref_mut() {
-            // Clear on-board durations, damage, and turn-local grants; preserve hands, deck,
-            // spent, passed, drains, and (when `same_turn == true`) active-turn mana/inf_mana/offered.
+            // Clear on-board durations, damage, turn-local grants, terrains, and blockades;
+            // preserve hands, deck, spent, passed, drains, and (when `same_turn == true`)
+            // active-turn mana/inf_mana/offered.
             sp.unit_durs = [UnitDur::EMPTY; NUM_CELLS];
             sp.dmg_hi = [0; NUM_CELLS];
             sp.has_any_dur = false;
             sp.clear_turn_local_grants();
+            sp.clear_board_terrains_and_blockades();
         }
         self.reinforcements = [START_REINFORCEMENTS; 2];
         if self.adv_necro_sel {
@@ -1203,8 +1328,9 @@ impl MinionsState {
     }
 
     /// Variable-length V8 wire encoding (`spells_enabled == true`):
-    /// v7 header (with `FLAG_SPELLS_ENABLED` set in `v7_pending_flags`) + spell trailer
-    /// (exact `#1538` §1.4 layout; never emitted when `!spells_enabled`).
+    /// v7 header (with `FLAG_SPELLS_ENABLED` set in `v7_pending_flags`) + spell trailer.
+    /// Emits `SPELL_WIRE_VERSION_V1` (100% bit-identical to Wave 1/2) when no terrain,
+    /// blockade, or `terrain_necro_just_picked` is active, else `SPELL_WIRE_VERSION_V2`.
     pub fn encode_state_v8(&self) -> Vec<u8> {
         debug_assert!(self.spells_enabled);
         let sp = self
@@ -1214,6 +1340,18 @@ impl MinionsState {
         let c = &sp.cold;
         let n_durs = sp.unit_durs.iter().filter(|d| !d.is_empty()).count();
         let n_dmg = sp.dmg_hi.iter().filter(|&&d| d != 0).count();
+        let needs_v2 =
+            sp.has_any_terrain_or_blockade() || sp.terrain_necro_just_picked != [false; 2];
+        let n_blk = if needs_v2 {
+            (sp.blockades[0].count_ones() + sp.blockades[1].count_ones()) as usize
+        } else {
+            0
+        };
+        let v2_extra = if needs_v2 {
+            NUM_TERRAINS + 1 + 1 + n_blk * 2
+        } else {
+            0
+        };
         let trailer_len = 1
             + 1
             + 8
@@ -1227,12 +1365,17 @@ impl MinionsState {
             + 1
             + n_durs * 9
             + 1
-            + n_dmg * 3;
+            + n_dmg * 3
+            + v2_extra;
         let mut out = Vec::with_capacity(STATE_BYTES_V7 + trailer_len);
         let mut v7 = [0u8; STATE_BYTES_V7];
         self.encode_v7_into(&mut v7);
         out.extend_from_slice(&v7);
-        out.push(SPELL_WIRE_VERSION);
+        out.push(if needs_v2 {
+            SPELL_WIRE_VERSION_V2
+        } else {
+            SPELL_WIRE_VERSION_V1
+        });
         out.push(u8::from(c.offer_mode));
         out.extend_from_slice(&c.active_mask.to_le_bytes());
         out.extend_from_slice(&c.deck_seed.to_le_bytes());
@@ -1268,6 +1411,19 @@ impl MinionsState {
             if d != 0 {
                 out.push(i as u8);
                 out.extend_from_slice(&d.to_le_bytes());
+            }
+        }
+        if needs_v2 {
+            out.extend_from_slice(&sp.terrains);
+            let just_b = u8::from(sp.terrain_necro_just_picked[0])
+                | (u8::from(sp.terrain_necro_just_picked[1]) << 1);
+            out.push(just_b);
+            out.push(n_blk as u8);
+            for owner in 0..2u8 {
+                for cell in cells(sp.blockades[owner as usize]) {
+                    out.push(owner);
+                    out.push(cell);
+                }
             }
         }
         debug_assert_eq!(out.len(), STATE_BYTES_V7 + trailer_len);
@@ -1415,6 +1571,35 @@ impl MinionsState {
                             | (0x51A0_u64 << 48);
                         mix(&mut a, &mut b, w);
                     }
+                }
+                if sp.terrains != [NO_CELL; NUM_TERRAINS]
+                    || sp.terrain_necro_just_picked != [false; 2]
+                {
+                    let w = u64::from_le_bytes([
+                        sp.terrains[0],
+                        sp.terrains[1],
+                        sp.terrains[2],
+                        sp.terrains[3],
+                        u8::from(sp.terrain_necro_just_picked[0]),
+                        u8::from(sp.terrain_necro_just_picked[1]),
+                        0x7E,
+                        0x31,
+                    ]);
+                    mix(&mut a, &mut b, w);
+                }
+                if sp.blockades[0] != 0 || sp.blockades[1] != 0 {
+                    mix(&mut a, &mut b, (sp.blockades[0] as u64) ^ 0xB10C_0001_u64);
+                    mix(
+                        &mut a,
+                        &mut b,
+                        ((sp.blockades[0] >> 64) as u64) ^ 0xB10C_0002_u64,
+                    );
+                    mix(&mut a, &mut b, (sp.blockades[1] as u64) ^ 0xB10C_0003_u64);
+                    mix(
+                        &mut a,
+                        &mut b,
+                        ((sp.blockades[1] >> 64) as u64) ^ 0xB10C_0004_u64,
+                    );
                 }
                 // `W4`: skip `dmg_hi` when `zero_pstate == true` (e.g., `spawn_phase_key`).
                 if !zero_pstate {
@@ -1882,29 +2067,27 @@ impl MinionsState {
                 }
             }
         }
-        out
+        out & !self.all_blockades()
     }
 
-    /// Whether `unit` may legally be spawned on cell `at` (terrain check only:
-    /// non-flying units cannot spawn on water).
+    /// Whether `unit` may legally be spawned on cell `at` (hex-filter-only: water, blockades,
+    /// and singleton terrains against base buyable stats; does NOT check occupancy `cells[at] == 0`
+    /// so `lattice.rs` can query vacated hexes on `base`).
     #[inline]
     pub fn can_spawn_at(&self, unit: Unit, at: u8) -> bool {
-        !has(self.water, at) || self.buyable_stats(unit).flying
+        let st = self.buyable_stats(unit);
+        !has(self.blocked_enter_bb_for_stats(&st), at)
     }
 
-    /// Spawnable empty cells for `side` filtered by `unit`'s terrain legality.
+    /// Spawnable empty cells for `side` filtered by `unit`'s terrain/blockade/water legality.
     #[inline]
     pub fn spawn_bb_for(&self, side: u8, unit: Unit) -> Bb {
-        let bb = self.spawn_bb(side);
-        if self.buyable_stats(unit).flying {
-            bb
-        } else {
-            bb & !self.water
-        }
+        let st = self.buyable_stats(unit);
+        self.spawn_bb(side) & !self.blocked_enter_bb_for_stats(&st)
     }
 
     /// Cells a piece at `from` may move to: empty, and reachable within its
-    /// speed through cells that are empty or friendly (or anything, if flying).
+    /// speed through cells that are empty or friendly (or anything unblocked, if flying).
     pub fn move_targets(&self, from: u8) -> Vec<u8> {
         cells(self.move_target_bb(from)).collect()
     }
@@ -1916,7 +2099,7 @@ impl MinionsState {
             return 0;
         };
         let stats = self.effective_stats_at(from);
-        if stats.flying {
+        if stats.flying && !self.has_any_terrain_or_blockade() {
             return flying_reach_ball(from, stats.speed) & self.empty_bb();
         }
         self.move_target_bb_in(from, self.side_bb(1 - side), self.empty_bb())
@@ -1929,10 +2112,10 @@ impl MinionsState {
             return 0;
         };
         let stats = self.effective_stats_at(from);
-        if stats.flying {
+        if stats.flying && !self.has_any_terrain_or_blockade() {
             return flying_reach_ball(from, stats.speed);
         }
-        let pass = !(self.side_bb(1 - side) | self.water);
+        let pass = self.passable_bb_for_stats(&stats, self.side_bb(1 - side));
         if stats.speed == 1 {
             return bit(from) | (REACH_BALL[from as usize][1] & pass);
         }
@@ -1940,7 +2123,7 @@ impl MinionsState {
     }
 
     /// [`Self::move_target_bb`] given the mover's enemies and the empty cells.
-    /// A flood fill through cells that are empty or friendly (anything, if
+    /// A flood fill through cells that are empty or friendly (anything unblocked, if
     /// flying) -- the breadth-first search it replaced, three bitboard
     /// dilations at most.
     #[inline]
@@ -1949,10 +2132,10 @@ impl MinionsState {
             return 0;
         }
         let stats = self.effective_stats_at(from);
-        if stats.flying {
+        if stats.flying && !self.has_any_terrain_or_blockade() {
             return flying_reach_ball(from, stats.speed) & empty;
         }
-        let pass = !(enemies | self.water);
+        let pass = self.passable_bb_for_stats(&stats, enemies);
         if stats.speed == 1 {
             return (bit(from) | (REACH_BALL[from as usize][1] & pass)) & empty;
         }
@@ -1963,16 +2146,17 @@ impl MinionsState {
     /// units it can reach within its speed (the edges of a cyclic move).
     pub fn cycle_edges(&self, side: u8) -> Vec<(u8, Bb)> {
         let enemies = self.side_bb(1 - side);
+        let has_tb = self.has_any_terrain_or_blockade();
         let movable: Bb = cells(self.side_bb(side))
             .filter(|&i| self.can_move_piece(i))
             .fold(0, |b, i| b | bit(i));
         cells(movable)
             .map(|i| {
                 let st = self.effective_stats_at(i);
-                let r = if st.flying {
+                let r = if st.flying && !has_tb {
                     flying_reach_ball(i, st.speed)
                 } else {
-                    let pass = !(enemies | self.water);
+                    let pass = self.passable_bb_for_stats(&st, enemies);
                     if st.speed == 1 {
                         bit(i) | (REACH_BALL[i as usize][1] & pass)
                     } else {
@@ -2017,6 +2201,7 @@ impl MinionsState {
         }
         let mut seen: Bb = 0;
         let enemies = self.side_bb(1 - self.side);
+        let has_tb = self.has_any_terrain_or_blockade();
         for i in 0..n {
             let (c, to) = (cyc[i], cyc[(i + 1) % n]);
             if c as usize >= NUM_CELLS || has(seen, c) {
@@ -2030,10 +2215,10 @@ impl MinionsState {
                 return false;
             }
             let st = self.effective_stats_at(c);
-            let r = if st.flying {
+            let r = if st.flying && !has_tb {
                 flying_reach_ball(c, st.speed)
             } else {
-                let pass = !(enemies | self.water);
+                let pass = self.passable_bb_for_stats(&st, enemies);
                 if st.speed == 1 {
                     bit(c) | (REACH_BALL[c as usize][1] & pass)
                 } else {
@@ -2397,11 +2582,23 @@ pub enum MinionsMove {
     /// `NO_CELL` for global spells like `Drain` and `ManaWell`).
     CastSpell { spell: SpellId, target: u8 },
     /// Spell Era: cast 2-target `spell` from hand (`Reposition`/`Retreat`: `(minion, dst)`,
-    /// `Portal`: `(minion1, minion2)`, `RaiseZombie`: `(anchor, dst)`). Wire tag `13`.
+    /// `Portal`: `(minion1, minion2)`, `RaiseZombie`: `(anchor, dst)`,
+    /// `Firestorm`/`Earthquake`/`Flood`/`Whirlwind`: `(anchor, dst)`). Wire tag `13`.
     CastSpell2 {
         spell: SpellId,
         target: u8,
         target2: u8,
+    },
+    /// Spell Era Wave 3: native `terrain_spawn` action (`via_spell = false`, 0 cards, 0 mana).
+    /// Wire tag `14`.
+    SpawnTerrain { unit: u8, terrain: u8, dst: u8 },
+    /// Spell Era Wave 3: cast 3-arg `spell` from hand (`Terraform`: `(anchor, dst, terrain_kind)`).
+    /// Wire tag `15`.
+    CastSpell3 {
+        spell: SpellId,
+        target: u8,
+        target2: u8,
+        arg: u8,
     },
     /// Spell Era: voluntarily discard a non-cantrip `spell` from hand for `+1` mana.
     DiscardSpell { spell: SpellId },
@@ -2500,6 +2697,38 @@ impl MinionsMove {
                     r(target2)
                 },
             },
+            MinionsMove::SpawnTerrain { unit, terrain, dst } => MinionsMove::SpawnTerrain {
+                unit: if unit == NO_CELL || (unit as usize) >= NUM_CELLS {
+                    unit
+                } else {
+                    r(unit)
+                },
+                terrain,
+                dst: if dst == NO_CELL || (dst as usize) >= NUM_CELLS {
+                    dst
+                } else {
+                    r(dst)
+                },
+            },
+            MinionsMove::CastSpell3 {
+                spell,
+                target,
+                target2,
+                arg,
+            } => MinionsMove::CastSpell3 {
+                spell,
+                target: if target == NO_CELL || (target as usize) >= NUM_CELLS {
+                    target
+                } else {
+                    r(target)
+                },
+                target2: if target2 == NO_CELL || (target2 as usize) >= NUM_CELLS {
+                    target2
+                } else {
+                    r(target2)
+                },
+                arg,
+            },
             MinionsMove::DiscardSpell { spell } => MinionsMove::DiscardSpell { spell },
             MinionsMove::PickSpell { idx } => MinionsMove::PickSpell { idx },
         }
@@ -2551,6 +2780,22 @@ impl Display for MinionsMove {
                 target,
                 target2,
             } => write!(f, "cast2 {spell} {} {}", cell_name(*target), cell_name(*target2)),
+            MinionsMove::SpawnTerrain { unit, terrain, dst } => {
+                let tname = TerrainKind::from_u8(*terrain).map_or("?", TerrainKind::name);
+                write!(f, "spawn_terrain {tname} {} {}", cell_name(*unit), cell_name(*dst))
+            }
+            MinionsMove::CastSpell3 {
+                spell,
+                target,
+                target2,
+                arg,
+            } => write!(
+                f,
+                "cast3 {spell} {} {} {}",
+                cell_name(*target),
+                cell_name(*target2),
+                arg
+            ),
             MinionsMove::DiscardSpell { spell } => write!(f, "discard {spell}"),
             MinionsMove::PickSpell { idx } => write!(f, "pick_spell {idx}"),
         }
@@ -2708,12 +2953,32 @@ impl Minions {
             if sd == me || state.stats_for(sd, u).necromancer {
                 return false;
             }
-            if spell == SpellId::WingClip && has(state.water, target) {
+            if spell == SpellId::WingClip
+                && (has(state.water, target) || state.terrain_at(target).is_some())
+            {
                 return false;
             }
             i32::from(state.effective_stats_at(target).ward)
         } else if spell.is_global() {
             if target != NO_CELL {
+                return false;
+            }
+            0
+        } else if spell == SpellId::Normalize {
+            if (target as usize) >= NUM_CELLS || state.terrain_at(target).is_none() {
+                return false;
+            }
+            0
+        } else if spell == SpellId::Blockade {
+            if (target as usize) >= NUM_CELLS
+                || !state.is_empty_plain(target)
+                || has(sp.all_blockades(), target)
+            {
+                return false;
+            }
+            let adj_friendly = dilate(bit(target)) & state.side_bb(me);
+            let has_ready_adj = cells(adj_friendly).any(|c| (state.pstate[c as usize] & EXHAUSTED) == 0);
+            if !has_ready_adj {
                 return false;
             }
             0
@@ -2770,7 +3035,8 @@ impl Minions {
                 if state.cells[target2 as usize] != 0 || dist(target, target2) != 1 {
                     return false;
                 }
-                if has(state.water, target2) && !state.effective_stats_at(target).flying {
+                let eff = state.effective_stats_at(target);
+                if has(state.blocked_enter_bb_for_stats(&eff), target2) {
                     return false;
                 }
             }
@@ -2791,10 +3057,11 @@ impl Minions {
                 {
                     return false;
                 }
-                if has(state.water, target2) && !state.effective_stats_at(target).flying {
-                    return false;
-                }
-                if has(state.water, target) && !state.effective_stats_at(target2).flying {
+                let eff1 = state.effective_stats_at(target);
+                let eff2 = state.effective_stats_at(target2);
+                if has(state.blocked_enter_bb_for_stats(&eff1), target2)
+                    || has(state.blocked_enter_bb_for_stats(&eff2), target)
+                {
                     return false;
                 }
             }
@@ -2811,7 +3078,8 @@ impl Minions {
                 {
                     return false;
                 }
-                if state.cells[target2 as usize] != 0 || has(state.water, target2) {
+                if state.cells[target2 as usize] != 0 || !state.can_spawn_at(Unit::ZOMBIE, target2)
+                {
                     return false;
                 }
                 match dist(target, target2) {
@@ -2828,6 +3096,17 @@ impl Minions {
                     _ => return false,
                 }
             }
+            SpellId::Firestorm | SpellId::Earthquake | SpellId::Flood | SpellId::Whirlwind => {
+                let Some((sd, _)) = state.piece_at(target) else {
+                    return false;
+                };
+                if sd != me || (state.pstate[target as usize] & EXHAUSTED) != 0 {
+                    return false;
+                }
+                if dist(target, target2) != 1 || !state.is_empty_plain(target2) {
+                    return false;
+                }
+            }
             _ => return false,
         }
         let rem_cards = i32::from(c.hand_size(me).saturating_sub(1));
@@ -2839,6 +3118,93 @@ impl Minions {
         };
         let mana_after = i32::from(sp.mana) + cantrip_gain - cost;
         mana_after >= -rem_cards
+    }
+
+    /// Check legality of `MinionsMove::CastSpell3 { spell, target, target2, arg }`
+    /// (`Terraform`: `target = anchor`, `target2 = dst`, `arg = terrain_kind 0..4`).
+    pub fn can_cast_spell3(
+        state: &MinionsState,
+        spell: SpellId,
+        target: u8,
+        target2: u8,
+        arg: u8,
+    ) -> bool {
+        if !state.spells_enabled || state.phase == PHASE_SETTLE {
+            return false;
+        }
+        if spell != SpellId::Terraform {
+            return false;
+        }
+        let Some(sp) = state.spells.as_deref() else {
+            return false;
+        };
+        let c = &sp.cold;
+        if (c.active_mask & spell.bit()) == 0 {
+            return false;
+        }
+        let me = state.side;
+        if c.hands[me as usize][spell.index()] == 0 {
+            return false;
+        }
+        if (target as usize) >= NUM_CELLS
+            || (target2 as usize) >= NUM_CELLS
+            || TerrainKind::from_u8(arg).is_none()
+        {
+            return false;
+        }
+        let Some((sd, _)) = state.piece_at(target) else {
+            return false;
+        };
+        if (state.pstate[target as usize] & EXHAUSTED) != 0 {
+            return false;
+        }
+        if dist(target, target2) != 1 || !state.is_empty_plain(target2) {
+            return false;
+        }
+        let ward_surcharge = if sd != me {
+            i32::from(state.effective_stats_at(target).ward)
+        } else {
+            0
+        };
+        let rem_cards = i32::from(c.hand_size(me).saturating_sub(1));
+        let cantrip_gain = if spell.is_cantrip() { 1 } else { 0 };
+        let cost = if state.side_has_inf_mana(me) {
+            0
+        } else {
+            i32::from(spell.mana_cost()) + ward_surcharge
+        };
+        let mana_after = i32::from(sp.mana) + cantrip_gain - cost;
+        mana_after >= -rem_cards
+    }
+
+    /// Check legality of native `MinionsMove::SpawnTerrain { unit, terrain, dst }`
+    /// (`via_spell = false`, 0 cards, 0 mana, enforcing E8 `NECRO_TERRAIN` selection-turn ban).
+    pub fn can_spawn_terrain(state: &MinionsState, unit: u8, terrain: u8, dst: u8) -> bool {
+        if !state.spells_enabled || state.phase == PHASE_SETTLE {
+            return false;
+        }
+        let Some(sp) = state.spells.as_deref() else {
+            return false;
+        };
+        if (unit as usize) >= NUM_CELLS || (dst as usize) >= NUM_CELLS {
+            return false;
+        }
+        let Some(kind) = TerrainKind::from_u8(terrain) else {
+            return false;
+        };
+        let Some((sd, u)) = state.piece_at(unit) else {
+            return false;
+        };
+        if sd != state.side || (state.pstate[unit as usize] & EXHAUSTED) != 0 {
+            return false;
+        }
+        if !state.unit_def_for(sd, u).can_spawn_terrain(kind) {
+            return false;
+        }
+        if u == Unit::NECROMANCER && sp.terrain_necro_just_picked[sd as usize] {
+            return false;
+        }
+        dist(unit, dst) == 1 && state.is_empty_plain(dst)
     }
 
     fn apply_cast_spell(state: &mut MinionsState, spell: SpellId, target: u8) {
@@ -2893,6 +3259,15 @@ impl Minions {
             }
             SpellId::Drain => {
                 sp.mana_drains[opp as usize] = sp.mana_drains[opp as usize].saturating_add(1);
+            }
+            SpellId::Normalize => {
+                let kind = sp
+                    .terrain_at(target)
+                    .expect("Normalize requires active terrain on target");
+                sp.terrains[kind.index()] = NO_CELL;
+            }
+            SpellId::Blockade => {
+                sp.blockades[me as usize] |= bit(target);
             }
             _ => {
                 if let Some(base) = target_base {
@@ -2986,7 +3361,53 @@ impl Minions {
                 state.pstate[target2 as usize] = EXHAUSTED;
                 state.clear_cell_spell_state(target2);
             }
+            SpellId::Firestorm | SpellId::Earthquake | SpellId::Flood | SpellId::Whirlwind => {
+                let kind = spell.terrain_kind().expect("terrain spell");
+                if let Some(sp) = state.spells.as_deref_mut() {
+                    sp.terrains[kind.index()] = target2;
+                }
+            }
             _ => unreachable!("apply_cast_spell2 called with non-2-target spell {spell}"),
+        }
+    }
+
+    fn apply_cast_spell3(
+        state: &mut MinionsState,
+        spell: SpellId,
+        target: u8,
+        target2: u8,
+        arg: u8,
+    ) {
+        let me = state.side;
+        let has_inf = state.side_has_inf_mana(me);
+        let ward_surcharge: i32 = match state.piece_at(target) {
+            Some((sd, _)) if sd != me => i32::from(state.effective_stats_at(target).ward),
+            _ => 0,
+        };
+        let cantrip_gain = if spell.is_cantrip() { 1 } else { 0 };
+        let cost = if has_inf {
+            0
+        } else {
+            i32::from(spell.mana_cost()) + ward_surcharge
+        };
+        let sp = state
+            .spells
+            .as_deref_mut()
+            .expect("spells_enabled requires SpellState");
+        let mana_after = i32::from(sp.mana) + cantrip_gain - cost;
+        sp.mana = mana_after.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8;
+        {
+            let c = sp.cold_mut();
+            debug_assert!(c.hands[me as usize][spell.index()] > 0);
+            c.hands[me as usize][spell.index()] -= 1;
+            c.pub_spent[spell.index()] = c.pub_spent[spell.index()].saturating_add(1);
+        }
+        match spell {
+            SpellId::Terraform => {
+                let kind = TerrainKind::from_u8(arg).expect("valid TerrainKind for Terraform");
+                sp.terrains[kind.index()] = target2;
+            }
+            _ => unreachable!("apply_cast_spell3 called with non-3-arg spell {spell}"),
         }
     }
 
@@ -3050,6 +3471,8 @@ impl Minions {
             }
         }
         sp.refresh_has_any_dur();
+        sp.blockades[side as usize] = 0;
+        sp.terrain_necro_just_picked[side as usize] = false;
         sp.mana = -(sp.mana_drains[side as usize].min(127) as i8);
         sp.mana_drains[side as usize] = 0;
         sp.inf_mana = false;
@@ -3105,6 +3528,7 @@ impl Minions {
                 // Auto-collapse identical 1-of-2 offer `(a, a)` if `EndPhase` was played directly.
                 let _ = sp.auto_collapse_identical_offer(side);
                 sp.clear_turn_local_grants();
+                sp.terrain_necro_just_picked[side as usize] = false;
             }
         }
         state.pstate = [0; NUM_CELLS];
@@ -3167,6 +3591,7 @@ impl Minions {
                     c.offered = None;
                 }
                 sp.clear_turn_local_grants();
+                sp.terrain_necro_just_picked[side as usize] = false;
             }
         }
         state.pstate = [0; NUM_CELLS];
@@ -3293,11 +3718,8 @@ impl Game for Minions {
                     {
                         continue;
                     }
-                    let allowed = if state.buyable_stats(unit).flying {
-                        all_spawn
-                    } else {
-                        all_spawn & !state.water
-                    };
+                    let allowed =
+                        all_spawn & !state.blocked_enter_bb_for_stats(&state.buyable_stats(unit));
                     for at in cells(allowed) {
                         out.push(MinionsMove::Spawn { unit, at });
                     }
@@ -3375,7 +3797,10 @@ impl Game for Minions {
                             }
                             SpellId::RaiseZombie => {
                                 if !state.spawn_locked {
-                                    let empty_land = empty_bb & !state.water;
+                                    let zombie_ok = empty_bb
+                                        & !state.blocked_enter_bb_for_stats(
+                                            &state.buyable_stats(Unit::ZOMBIE),
+                                        );
                                     for anchor in cells(my_bb) {
                                         if (state.pstate[anchor as usize] & EXHAUSTED) != 0 {
                                             continue;
@@ -3391,7 +3816,7 @@ impl Game for Minions {
                                         };
                                         for dst in cells(
                                             (REACH_BALL[anchor as usize][max_r] & !bit(anchor))
-                                                & empty_land,
+                                                & zombie_ok,
                                         ) {
                                             if Self::can_cast_spell2(state, spell, anchor, dst) {
                                                 out.push(MinionsMove::CastSpell2 {
@@ -3405,6 +3830,70 @@ impl Game for Minions {
                                 }
                             }
                             _ => {}
+                        }
+                    } else if spell == SpellId::Normalize {
+                        for &tcell in &sp.terrains {
+                            if tcell != NO_CELL && Self::can_cast_spell(state, spell, tcell) {
+                                out.push(MinionsMove::CastSpell {
+                                    spell,
+                                    target: tcell,
+                                });
+                            }
+                        }
+                    } else if spell == SpellId::Blockade {
+                        let empty_plain = empty_bb
+                            & !(state.water
+                                | state.graveyards
+                                | sp.terrains_bb()
+                                | sp.all_blockades());
+                        let mut ready_my: Bb = 0;
+                        for cell in cells(my_bb) {
+                            if (state.pstate[cell as usize] & EXHAUSTED) == 0 {
+                                ready_my |= bit(cell);
+                            }
+                        }
+                        for dst in cells(dilate(ready_my) & empty_plain) {
+                            if Self::can_cast_spell(state, spell, dst) {
+                                out.push(MinionsMove::CastSpell { spell, target: dst });
+                            }
+                        }
+                    } else if spell.terrain_kind().is_some() {
+                        let empty_plain =
+                            empty_bb & !(state.water | state.graveyards | sp.terrains_bb());
+                        for anchor in cells(my_bb) {
+                            if (state.pstate[anchor as usize] & EXHAUSTED) != 0 {
+                                continue;
+                            }
+                            for dst in cells(dilate(bit(anchor)) & empty_plain) {
+                                if Self::can_cast_spell2(state, spell, anchor, dst) {
+                                    out.push(MinionsMove::CastSpell2 {
+                                        spell,
+                                        target: anchor,
+                                        target2: dst,
+                                    });
+                                }
+                            }
+                        }
+                    } else if spell == SpellId::Terraform {
+                        let empty_plain =
+                            empty_bb & !(state.water | state.graveyards | sp.terrains_bb());
+                        for anchor in cells(my_bb | opp_bb) {
+                            if (state.pstate[anchor as usize] & EXHAUSTED) != 0 {
+                                continue;
+                            }
+                            for dst in cells(dilate(bit(anchor)) & empty_plain) {
+                                for kind in TerrainKind::ALL {
+                                    let arg = kind as u8;
+                                    if Self::can_cast_spell3(state, spell, anchor, dst, arg) {
+                                        out.push(MinionsMove::CastSpell3 {
+                                            spell,
+                                            target: anchor,
+                                            target2: dst,
+                                            arg,
+                                        });
+                                    }
+                                }
+                            }
                         }
                     } else if spell.is_global() {
                         if Self::can_cast_spell(state, spell, NO_CELL) {
@@ -3429,6 +3918,42 @@ impl Game for Minions {
                                     spell,
                                     target: cell,
                                 });
+                            }
+                        }
+                    }
+                }
+                // Native `SpawnTerrain` actions (0 cards, 0 mana, ready friendly unit with FLAG2_TERRAIN_*).
+                let empty_plain = empty_bb & !(state.water | state.graveyards | sp.terrains_bb());
+                if empty_plain != 0 {
+                    for unit_cell in cells(my_bb) {
+                        if (state.pstate[unit_cell as usize] & EXHAUSTED) != 0 {
+                            continue;
+                        }
+                        let Some((sd, u)) = state.piece_at(unit_cell) else {
+                            continue;
+                        };
+                        let ts_mask = state.unit_def_for(sd, u).terrain_spawn_mask();
+                        if ts_mask == 0 {
+                            continue;
+                        }
+                        if u == Unit::NECROMANCER && sp.terrain_necro_just_picked[sd as usize] {
+                            continue;
+                        }
+                        let adj = dilate(bit(unit_cell)) & empty_plain;
+                        if adj == 0 {
+                            continue;
+                        }
+                        for kind in TerrainKind::ALL {
+                            if (ts_mask & kind.flag2_bit()) != 0 {
+                                for dst in cells(adj) {
+                                    if Self::can_spawn_terrain(state, unit_cell, kind as u8, dst) {
+                                        out.push(MinionsMove::SpawnTerrain {
+                                            unit: unit_cell,
+                                            terrain: kind as u8,
+                                            dst,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -3503,6 +4028,15 @@ impl Game for Minions {
                 target,
                 target2,
             } => Self::can_cast_spell2(state, *spell, *target, *target2),
+            MinionsMove::SpawnTerrain { unit, terrain, dst } => {
+                Self::can_spawn_terrain(state, *unit, *terrain, *dst)
+            }
+            MinionsMove::CastSpell3 {
+                spell,
+                target,
+                target2,
+                arg,
+            } => Self::can_cast_spell3(state, *spell, *target, *target2, *arg),
             MinionsMove::DiscardSpell { spell } => {
                 state.spells_enabled
                     && !spell.is_cantrip()
@@ -3656,6 +4190,11 @@ impl Game for Minions {
                     next.reinforcements[s][0] =
                         next.reinforcements[s][0].saturating_add(spec.extra_zombies);
                 }
+                if spec == NECRO_TERRAIN {
+                    if let Some(sp) = next.spells.as_deref_mut() {
+                        sp.terrain_necro_just_picked[s] = true;
+                    }
+                }
             }
             MinionsMove::CastSpell { spell, target } => {
                 Self::apply_cast_spell(&mut next, spell, target);
@@ -3666,6 +4205,24 @@ impl Game for Minions {
                 target2,
             } => {
                 Self::apply_cast_spell2(&mut next, spell, target, target2);
+            }
+            MinionsMove::SpawnTerrain {
+                unit: _,
+                terrain,
+                dst,
+            } => {
+                let kind = TerrainKind::from_u8(terrain).expect("valid TerrainKind");
+                if let Some(sp) = next.spells.as_deref_mut() {
+                    sp.terrains[kind.index()] = dst;
+                }
+            }
+            MinionsMove::CastSpell3 {
+                spell,
+                target,
+                target2,
+                arg,
+            } => {
+                Self::apply_cast_spell3(&mut next, spell, target, target2, arg);
             }
             MinionsMove::DiscardSpell { spell } => {
                 Self::apply_discard_spell(&mut next, spell);
@@ -3905,21 +4462,11 @@ impl Game for Minions {
                     let used0 = bytes[STATE_BYTES_V6];
                     let used1 = bytes[STATE_BYTES_V6 + 1];
                     let pflags = bytes[STATE_BYTES_V6 + 2];
-                    let adv_mask = if is_v8 {
-                        ALL_ADV_NECROS_WAVE1_MASK
-                    } else {
-                        ALL_ADV_NECROS_MASK
-                    };
                     let valid_pflags = if is_v8 {
                         FLAG_V8_VALID_MASK
                     } else {
                         FLAG_V7_VALID_MASK
                     };
-                    if (used0 & !adv_mask) != 0 || (used1 & !adv_mask) != 0 {
-                        bail!(
-                            "minions state: invalid v7/v8 necros_used masks [{used0:#04x}, {used1:#04x}]"
-                        );
-                    }
                     if (pflags & !valid_pflags) != 0 {
                         bail!("minions state: reserved v7/v8 pending_flags bits set ({pflags:#04x})");
                     }
@@ -3929,28 +4476,6 @@ impl Game for Minions {
                         (pflags & FLAG_NECRO_PENDING_1) != 0,
                     ];
                     s.adv_necro_sel = (pflags & FLAG_ADV_NECRO_SEL) != 0;
-                    for side in 0..2usize {
-                        if s.necro_pick_pending[side] {
-                            if s.necros[side] != NECRO_BASIC {
-                                bail!(
-                                    "minions state: v7/v8 side {side} has necro_pick_pending=true with non-basic necro {:?}",
-                                    s.necros[side]
-                                );
-                            }
-                            if s.necros_used[side] == adv_mask {
-                                bail!(
-                                    "minions state: v7/v8 side {side} has necro_pick_pending=true with unwrapped necros_used={adv_mask:#04x}"
-                                );
-                            }
-                        } else if let Some(k) = s.necro_adv_slot(s.necros[side]) {
-                            if (s.necros_used[side] & (1u8 << k)) == 0 {
-                                bail!(
-                                    "minions state: v7/v8 side {side} active advanced necro slot {k} missing from necros_used={:#04x}",
-                                    s.necros_used[side]
-                                );
-                            }
-                        }
-                    }
                     if is_v8 {
                         let mut cur = STATE_BYTES_V7;
                         let fixed_min = 1 + 1 + 8 + 8 + 1 + 1 + 2 + 2 + 2 + 6 * NUM_SPELLS + 1 + 1;
@@ -3959,7 +4484,8 @@ impl Game for Minions {
                         }
                         let spell_ver = bytes[cur];
                         cur += 1;
-                        if spell_ver != SPELL_WIRE_VERSION {
+                        if spell_ver != SPELL_WIRE_VERSION_V1 && spell_ver != SPELL_WIRE_VERSION_V2
+                        {
                             bail!("minions state: unsupported v8 spell_ver {spell_ver}");
                         }
                         let offer_mode_b = bytes[cur];
@@ -4035,12 +4561,8 @@ impl Game for Minions {
                         }
                         let n_dmg = bytes[cur] as usize;
                         cur += 1;
-                        if bytes.len() != cur + n_dmg * 3 {
-                            bail!(
-                                "minions state: v8 trailer length mismatch (got {}, expected {})",
-                                bytes.len(),
-                                cur + n_dmg * 3
-                            );
+                        if bytes.len() < cur + n_dmg * 3 {
+                            bail!("minions state: truncated v8 dmg_hi trailer");
                         }
                         let mut dmg_hi = [0u16; NUM_CELLS];
                         for _ in 0..n_dmg {
@@ -4051,6 +4573,74 @@ impl Game for Minions {
                             }
                             dmg_hi[cell] = u16::from_le_bytes([bytes[cur], bytes[cur + 1]]);
                             cur += 2;
+                        }
+                        let mut terrains = [NO_CELL; NUM_TERRAINS];
+                        let mut blockades = [0 as Bb; 2];
+                        let mut terrain_necro_just_picked = [false; 2];
+                        if spell_ver == SPELL_WIRE_VERSION_V1 {
+                            if bytes.len() != cur {
+                                bail!(
+                                    "minions state: v8 v1 trailer length mismatch (got {}, expected {})",
+                                    bytes.len(),
+                                    cur
+                                );
+                            }
+                        } else {
+                            if bytes.len() < cur + NUM_TERRAINS + 2 {
+                                bail!("minions state: truncated v8 v2 terrain/blockade trailer");
+                            }
+                            terrains.copy_from_slice(&bytes[cur..cur + NUM_TERRAINS]);
+                            cur += NUM_TERRAINS;
+                            let just_b = bytes[cur];
+                            cur += 1;
+                            if just_b > 3 {
+                                bail!("minions state: invalid v8 v2 terrain_necro_just_picked {just_b}");
+                            }
+                            terrain_necro_just_picked = [(just_b & 1) != 0, (just_b & 2) != 0];
+                            let n_blk = bytes[cur] as usize;
+                            cur += 1;
+                            if bytes.len() != cur + n_blk * 2 {
+                                bail!(
+                                    "minions state: v8 v2 trailer length mismatch (got {}, expected {})",
+                                    bytes.len(),
+                                    cur + n_blk * 2
+                                );
+                            }
+                            let mut seen_terr: Bb = 0;
+                            for (ti, &tcell) in terrains.iter().enumerate() {
+                                if tcell == NO_CELL {
+                                    continue;
+                                }
+                                if (tcell as usize) >= NUM_CELLS {
+                                    bail!("minions state: invalid v8 v2 terrain[{ti}] cell {tcell}");
+                                }
+                                if has(s.water | s.graveyards, tcell) {
+                                    bail!(
+                                        "minions state: v8 v2 terrain[{ti}] on water/graveyard cell {tcell}"
+                                    );
+                                }
+                                if has(seen_terr, tcell) {
+                                    bail!("minions state: duplicate v8 v2 terrain cell {tcell}");
+                                }
+                                seen_terr |= bit(tcell);
+                            }
+                            for _ in 0..n_blk {
+                                let owner = bytes[cur];
+                                let cell = bytes[cur + 1];
+                                cur += 2;
+                                if owner > 1 || (cell as usize) >= NUM_CELLS {
+                                    bail!("minions state: invalid v8 v2 blockade ({owner}, {cell})");
+                                }
+                                if s.cells[cell as usize] != 0
+                                    || has(s.water | s.graveyards, cell)
+                                    || has(blockades[0] | blockades[1], cell)
+                                {
+                                    bail!(
+                                        "minions state: invalid v8 v2 blockade placement on cell {cell}"
+                                    );
+                                }
+                                blockades[owner as usize] |= bit(cell);
+                            }
                         }
                         let has_any_dur = unit_durs.iter().any(|d| !d.is_empty());
                         let cold = SpellColdState {
@@ -4075,8 +4665,41 @@ impl Game for Minions {
                             spawn_grants: [SpawnGrant::default(); MAX_SPAWN_GRANTS],
                             n_spawn_grants: 0,
                             next_grant_order: 0,
+                            terrains,
+                            blockades,
+                            terrain_necro_just_picked,
                             cold: Arc::new(cold),
                         }));
+                    }
+                    // M1 fix: validate `necros_used` AFTER decoding V8 `s.spells` (`active_mask`),
+                    // so Wave-3 states validate against `0xFF` (8 adv necros) while Wave 1/2 use `0x7F` (7).
+                    let adv_mask = s.adv_necro_mask();
+                    if (used0 & !adv_mask) != 0 || (used1 & !adv_mask) != 0 {
+                        bail!(
+                            "minions state: invalid v7/v8 necros_used masks [{used0:#04x}, {used1:#04x}] for adv_mask={adv_mask:#04x}"
+                        );
+                    }
+                    for side in 0..2usize {
+                        if s.necro_pick_pending[side] {
+                            if s.necros[side] != NECRO_BASIC {
+                                bail!(
+                                    "minions state: v7/v8 side {side} has necro_pick_pending=true with non-basic necro {:?}",
+                                    s.necros[side]
+                                );
+                            }
+                            if s.necros_used[side] == adv_mask {
+                                bail!(
+                                    "minions state: v7/v8 side {side} has necro_pick_pending=true with unwrapped necros_used={adv_mask:#04x}"
+                                );
+                            }
+                        } else if let Some(k) = s.necro_adv_slot(s.necros[side]) {
+                            if (s.necros_used[side] & (1u8 << k)) == 0 {
+                                bail!(
+                                    "minions state: v7/v8 side {side} active advanced necro slot {k} missing from necros_used={:#04x}",
+                                    s.necros_used[side]
+                                );
+                            }
+                        }
                     }
                 } else {
                     for side in 0..2usize {
@@ -4154,6 +4777,13 @@ impl Game for Minions {
                 target,
                 target2,
             } => vec![13, spell as u8, target, target2],
+            MinionsMove::SpawnTerrain { unit, terrain, dst } => vec![14, unit, terrain, dst],
+            MinionsMove::CastSpell3 {
+                spell,
+                target,
+                target2,
+                arg,
+            } => vec![15, spell as u8, target, target2, arg],
             MinionsMove::DiscardSpell { spell } => vec![11, spell as u8],
             MinionsMove::PickSpell { idx } => vec![12, idx],
         }
@@ -4185,6 +4815,13 @@ impl Game for Minions {
                 spell: spell(sp)?,
                 target,
                 target2,
+            },
+            [14, unit, terrain, dst] => MinionsMove::SpawnTerrain { unit, terrain, dst },
+            [15, sp, target, target2, arg] => MinionsMove::CastSpell3 {
+                spell: spell(sp)?,
+                target,
+                target2,
+                arg,
             },
             _ => bail!("invalid minions move bytes (len={})", bytes.len()),
         })
@@ -4247,8 +4884,12 @@ pub const FLAG_SPELLS_ENABLED: u8 = 0x08;
 pub const FLAG_V7_VALID_MASK: u8 = FLAG_NECRO_PENDING_0 | FLAG_NECRO_PENDING_1 | FLAG_ADV_NECRO_SEL;
 /// Valid bitmask for the v8 `pending_flags` byte (when `spells_enabled`).
 pub const FLAG_V8_VALID_MASK: u8 = FLAG_V7_VALID_MASK | FLAG_SPELLS_ENABLED;
-/// Version tag byte at the start of the V8 spell wire trailer.
+/// Version tag byte at the start of the V8 spell wire trailer (Wave 1/2 compatible).
 pub const SPELL_WIRE_VERSION: u8 = 1;
+/// Alias for Wave 1/2 V8 spell wire trailer version (`1`).
+pub const SPELL_WIRE_VERSION_V1: u8 = 1;
+/// Wave-3+ V8 spell wire trailer version (`2`), appending terrains, `terrain_necro_just_picked`, and blockades.
+pub const SPELL_WIRE_VERSION_V2: u8 = 2;
 
 /// Wire size of a v7 encoded state (append-only over v6):
 /// v6 layout plus `[necros_used[0], necros_used[1], pending_flags]` (`536 B` on board10 / `434 B` on 7x7).
@@ -7461,17 +8102,21 @@ mod spell_wave1_tests {
 
     use playground_core::Game;
 
-    use crate::bitboard::bit;
+    use crate::bitboard::{bit, has};
     use crate::game::{
         encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, PHASE_ATTACK,
-        PHASE_SETTLE, PHASE_SPAWN,
+        PHASE_SETTLE, PHASE_SPAWN, SPELL_WIRE_VERSION_V1, SPELL_WIRE_VERSION_V2, STATE_BYTES_V7,
     };
     use crate::map::{dist, idx, rot, NO_CELL, NUM_CELLS};
-    use crate::spells::{SpellId, UnitDur, WAVE1_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK};
+    use crate::spells::{
+        SpellId, UnitDur, NUM_SPELLS, WAVE1_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK,
+        WAVE3_SPELL_MASK,
+    };
     use crate::units::{
-        Attack, Unit, UnitDef, UnitTable, ALL_ADV_NECROS_WAVE1_MASK, CAT_GARGOYLE, CAT_SORCERER,
+        Attack, TerrainKind, Unit, UnitDef, UnitTable, ALL_ADV_NECROS_WAVE1_MASK,
+        ALL_ADV_NECROS_WAVE3_MASK, CATALOG_SPELLS_WAVE3, CAT_GARGOYLE, CAT_SORCERER,
         CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON, CLASSIC_WARG, MAX_ROSTER_SLOTS,
-        NECRO_ARCANE, NECRO_BASIC, NECRO_MANA,
+        NECRO_ARCANE, NECRO_BASIC, NECRO_MANA, NECRO_TERRAIN,
     };
 
     fn spell_sandbox() -> MinionsState {
@@ -8304,5 +8949,308 @@ mod spell_wave1_tests {
         assert_eq!(sp_eot.turn_spawn_grant, 0);
         assert_eq!(sp_eot.n_spawn_grants, 0);
         assert_eq!(sp_eot.next_grant_order, 0);
+    }
+
+    #[test]
+    fn wave3_engine_terrain_blockade_necro_and_wire_v2() {
+        // MinionsMove stays 18B; tags 14/15 decode any u8 terrain/arg and reject >= 4 in is_legal.
+        assert_eq!(size_of::<MinionsMove>(), 18);
+        let mv_st = MinionsMove::SpawnTerrain {
+            unit: idx(2, 2),
+            terrain: TerrainKind::Flood as u8,
+            dst: idx(2, 3),
+        };
+        assert_eq!(Minions::decode_move(&Minions::encode_move(&mv_st)).unwrap(), mv_st);
+        assert_eq!(mv_st.rotated().rotated(), mv_st);
+        let mv_st_bad = MinionsMove::SpawnTerrain {
+            unit: idx(2, 2),
+            terrain: 99,
+            dst: idx(2, 3),
+        };
+        assert_eq!(
+            Minions::decode_move(&Minions::encode_move(&mv_st_bad)).unwrap(),
+            mv_st_bad
+        );
+        let mv_c3 = MinionsMove::CastSpell3 {
+            spell: SpellId::Terraform,
+            target: idx(2, 2),
+            target2: idx(2, 3),
+            arg: TerrainKind::Firestorm as u8,
+        };
+        assert_eq!(Minions::decode_move(&Minions::encode_move(&mv_c3)).unwrap(), mv_c3);
+        assert_eq!(mv_c3.rotated().rotated(), mv_c3);
+        let mv_c3_bad = MinionsMove::CastSpell3 {
+            spell: SpellId::Terraform,
+            target: idx(2, 2),
+            target2: idx(2, 3),
+            arg: 4,
+        };
+        assert_eq!(
+            Minions::decode_move(&Minions::encode_move(&mv_c3_bad)).unwrap(),
+            mv_c3_bad
+        );
+
+        // Wave-3 sandbox with native terrain_spawn units from CATALOG_SPELLS_WAVE3.
+        let mut slots = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+        slots[0] = CLASSIC_SKELETON; // def 2, spd 1, fly, pers
+        slots[1] = CLASSIC_SERPENT; // def 1, spd 2, ground
+        slots[2] = CLASSIC_WARG; // def 1, spd 3, ground
+        slots[3] = CATALOG_SPELLS_WAVE3[14].def; // ghost: def 4, spd 1, fly, pers, ward, Flood
+        slots[4] = CATALOG_SPELLS_WAVE3[19].def; // haunt: def 2, spd 2, Earth
+        slots[5] = CATALOG_SPELLS_WAVE3[21].def; // cerberus: def 3, spd 3, pers, Fire
+        slots[6] = CATALOG_SPELLS_WAVE3[17].def; // gargoyle: def 7, spd 1, fly, ward
+        let roster = UnitTable::intern(&slots);
+        let avail = roster.all_buyable_mask();
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_roster(roster, [avail, avail])
+            .with_adv_necro_sel(true)
+            .with_spells_empty_hands(WAVE3_SPELL_MASK, false, 0x3030);
+        assert_eq!(s.adv_necro_mask(), ALL_ADV_NECROS_WAVE3_MASK);
+        assert_eq!(s.adv_necro_count(), 8);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.turn = 2;
+        s.spawn_locked = false;
+        s.phase = PHASE_ATTACK;
+
+        let yn = idx(0, 0);
+        let bn = idx(5, 5);
+        let yg = idx(2, 2); // ghost (Flood native, def 4, fly, pers)
+        let yw = idx(2, 1); // warg (spd 3, def 1)
+        let ys = idx(3, 1); // skeleton (spd 1, def 2, fly, pers)
+        let eg = idx(3, 3); // enemy gargoyle (ward 1, fly, def 7)
+        s.cells[yn as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[bn as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[yg as usize] = encode_cell(0, Unit::slot(3)); // ghost
+        s.cells[yw as usize] = encode_cell(0, Unit::slot(2)); // warg
+        s.cells[ys as usize] = encode_cell(0, Unit::slot(0)); // skeleton
+        s.cells[eg as usize] = encode_cell(1, Unit::slot(6)); // enemy gargoyle
+        s.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 2;
+        s.reinforcements[0][Unit::slot(2).reinforcement_slot().unwrap()] = 1; // warg
+        s.reinforcements[0][Unit::slot(3).reinforcement_slot().unwrap()] = 1; // ghost
+
+        // Out-of-range terrain/arg rejected by is_legal.
+        assert!(!Minions::is_legal(&s, &mv_st_bad));
+        assert!(!Minions::is_legal(&s, &mv_c3_bad));
+
+        // Conditional V8 V1 encoding when no terrain/blockade/just_picked is active.
+        let enc_v1 = Minions::encode_state(&s);
+        assert_eq!(enc_v1[STATE_BYTES_V7], SPELL_WIRE_VERSION_V1);
+        assert_eq!(Minions::decode_state(&enc_v1).unwrap(), s);
+
+        // E8: PickNecro(7) (`NECRO_TERRAIN`) sets terrain_necro_just_picked, blocking native
+        // SpawnTerrain from NECRO_TERRAIN on selection turn, while allowing terrain spells &
+        // allowing native SpawnTerrain from Ghost, and clearing after end_turn.
+        let mut s_pick = s.clone().with_necro_pick_pending([true, false]);
+        assert!(Minions::is_legal(&s_pick, &MinionsMove::PickNecro(7)));
+        s_pick = Minions::apply(&s_pick, &MinionsMove::PickNecro(7));
+        assert_eq!(s_pick.necros[0], NECRO_TERRAIN);
+        assert_eq!(s_pick.necros_used[0], 1 << 7);
+        assert!(s_pick.spells.as_deref().unwrap().terrain_necro_just_picked[0]);
+        // V8 V2 roundtrip with NECRO_TERRAIN bit 7 in necros_used[0] (M1 decode_state fix!).
+        let enc_nt = Minions::encode_state(&s_pick);
+        assert_eq!(enc_nt[STATE_BYTES_V7], SPELL_WIRE_VERSION_V2);
+        assert_eq!(Minions::decode_state(&enc_nt).unwrap(), s_pick);
+
+        let adj_yn = idx(1, 0);
+        // Native from NECRO_TERRAIN rejected on selection turn:
+        assert!(!Minions::is_legal(
+            &s_pick,
+            &MinionsMove::SpawnTerrain {
+                unit: yn,
+                terrain: TerrainKind::Firestorm as u8,
+                dst: adj_yn,
+            }
+        ));
+        // Native from Ghost SUCCEEDS on same turn:
+        let adj_yg = idx(2, 3);
+        assert!(Minions::is_legal(
+            &s_pick,
+            &MinionsMove::SpawnTerrain {
+                unit: yg,
+                terrain: TerrainKind::Flood as u8,
+                dst: adj_yg,
+            }
+        ));
+        // Terrain spell anchored on NECRO_TERRAIN SUCCEEDS on selection turn:
+        s_pick.spells.as_deref_mut().unwrap().cold_mut().hands[0][SpellId::Firestorm.index()] = 1;
+        assert!(Minions::is_legal(
+            &s_pick,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::Firestorm,
+                target: yn,
+                target2: adj_yn,
+            }
+        ));
+        // After Yellow ends turn and Blue ends turn, NECRO_TERRAIN native SpawnTerrain SUCCEEDS:
+        let mut s_next = Minions::apply(&s_pick, &MinionsMove::EndPhase); // -> spawn
+        s_next = Minions::apply(&s_next, &MinionsMove::EndPhase); // -> blue attack
+        s_next = Minions::apply(&s_next, &MinionsMove::EndPhase); // -> blue spawn
+        s_next = Minions::apply(&s_next, &MinionsMove::EndPhase); // -> yellow attack
+        assert!(!s_next.spells.as_deref().unwrap().terrain_necro_just_picked[0]);
+        assert!(Minions::is_legal(
+            &s_next,
+            &MinionsMove::SpawnTerrain {
+                unit: yn,
+                terrain: TerrainKind::Firestorm as u8,
+                dst: adj_yn,
+            }
+        ));
+
+        // E1 & Opus R4: Blockade on plain hex -> Terrain CAN be placed ONTO that blockaded hex;
+        // conversely Blockade CANNOT be placed onto a terrain hex or already-blockaded hex!
+        let h_blk = idx(2, 3); // adj to yg(2,2)
+        let h_ter = idx(3, 2); // adj to yg(2,2), ys(3,1), eg(3,3)
+        {
+            let c = s.spells.as_deref_mut().unwrap().cold_mut();
+            c.hands[0][SpellId::Blockade.index()] = 2;
+            c.hands[0][SpellId::Firestorm.index()] = 1;
+            c.hands[0][SpellId::Normalize.index()] = 2;
+            c.hands[0][SpellId::WingClip.index()] = 1;
+            c.hands[0][SpellId::Terraform.index()] = 2;
+            c.hands[0][SpellId::RaiseZombie.index()] = 1;
+            c.hands[0][SpellId::ManaWell.index()] = 1;
+        }
+        let s_blk = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Blockade,
+                target: h_blk,
+            },
+        );
+        // Duplicate blockade rejected:
+        assert!(!Minions::is_legal(
+            &s_blk,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Blockade,
+                target: h_blk,
+            }
+        ));
+        // Blockade blocks flying unit entry & pass-through (E5 / M1 all 5 reach helpers):
+        assert!(!has(s_blk.move_target_bb(yg), h_blk));
+        assert!(!has(s_blk.move_reach_raw(yg), h_blk));
+        assert!(!has(s_blk.move_target_bb_in(yg, s_blk.side_bb(1), s_blk.empty_bb()), h_blk));
+        assert!(!s_blk.can_spawn_at(Unit::slot(3), h_blk));
+        // E1: Placing Flood ONTO blockaded h_blk SUCCEEDS (both coexist)!
+        let s_both = Minions::apply(
+            &s_blk,
+            &MinionsMove::SpawnTerrain {
+                unit: yg,
+                terrain: TerrainKind::Flood as u8,
+                dst: h_blk,
+            },
+        );
+        assert_eq!(s_both.terrain_at(h_blk), Some(TerrainKind::Flood));
+        assert!(has(s_both.all_blockades(), h_blk));
+        // E2: Self-relocation onto h_blk rejected:
+        assert!(!Minions::is_legal(
+            &s_both,
+            &MinionsMove::SpawnTerrain {
+                unit: yg,
+                terrain: TerrainKind::Flood as u8,
+                dst: h_blk,
+            }
+        ));
+        // V8 V2 roundtrip preserves same-hex Blockade + Terrain!
+        let enc_both = Minions::encode_state(&s_both);
+        assert_eq!(enc_both[STATE_BYTES_V7], SPELL_WIRE_VERSION_V2);
+        assert_eq!(Minions::decode_state(&enc_both).unwrap(), s_both);
+        assert_eq!(s_both.rotated().rotated(), s_both);
+
+        // Place Firestorm on h_ter -> Blockade on h_ter REJECTED (E1 asymmetry),
+        // RaiseZombie on h_ter REJECTED (E6), can_spawn_at stays hex-filter-only on occupied cell!
+        let s_fire = Minions::apply(
+            &s_both,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::Firestorm,
+                target: yg,
+                target2: h_ter,
+            },
+        );
+        assert!(!Minions::is_legal(
+            &s_fire,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Blockade,
+                target: h_ter,
+            }
+        ));
+        assert!(!Minions::is_legal(
+            &s_fire,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::RaiseZombie,
+                target: yg,
+                target2: h_ter,
+            }
+        ));
+        // M1 invariant: can_spawn_at is strictly hex-filter-only (true on occupied plain cell yg).
+        assert!(s_fire.cells[yg as usize] != 0);
+        assert!(s_fire.can_spawn_at(Unit::ZOMBIE, yg));
+        assert!(!s_fire.can_spawn_at(Unit::ZOMBIE, h_ter)); // Firestorm blocks def 1 Zombie
+        assert!(s_fire.can_spawn_at(Unit::slot(3), h_ter)); // Ghost def 4 >= 4 allowed on Firestorm
+
+        // E4: WingClip rejected when enemy stands on terrain, accepted after Normalize!
+        let mut s_wc = s.clone();
+        s_wc.spells.as_deref_mut().unwrap().terrains[TerrainKind::Firestorm.index()] = eg;
+        assert!(!Minions::is_legal(
+            &s_wc,
+            &MinionsMove::CastSpell {
+                spell: SpellId::WingClip,
+                target: eg,
+            }
+        ));
+        let s_wc_norm = Minions::apply(
+            &s_wc,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Normalize,
+                target: eg,
+            },
+        );
+        assert_eq!(s_wc_norm.terrain_at(eg), None);
+        assert_eq!(s_wc_norm.spells.as_deref().unwrap().mana, 1, "Normalize cantrip +1M");
+        assert!(Minions::is_legal(
+            &s_wc_norm,
+            &MinionsMove::CastSpell {
+                spell: SpellId::WingClip,
+                target: eg,
+            }
+        ));
+
+        // E6-E8: Terraform on warded enemy costs 1 + ward = 2, waived by ManaWell.
+        let mut s_tf = s.clone();
+        {
+            let sp = s_tf.spells.as_deref_mut().unwrap();
+            sp.mana = 0;
+            let c = sp.cold_mut();
+            c.hands[0] = [0; NUM_SPELLS];
+            c.hands[0][SpellId::Terraform.index()] = 1;
+            c.hands[0][SpellId::ManaWell.index()] = 1;
+        }
+        let tf_enemy = MinionsMove::CastSpell3 {
+            spell: SpellId::Terraform,
+            target: eg, // enemy gargoyle with ward 1 => cost 2; rem_cards = 1 => -2 < -1 => ILLEGAL!
+            target2: h_ter,
+            arg: TerrainKind::Earthquake as u8,
+        };
+        assert!(!Minions::is_legal(&s_tf, &tf_enemy));
+        // Casting ManaWell first waives cost (0) => LEGAL!
+        let s_tf_well = Minions::apply(
+            &s_tf,
+            &MinionsMove::CastSpell {
+                spell: SpellId::ManaWell,
+                target: NO_CELL,
+            },
+        );
+        assert!(Minions::is_legal(&s_tf_well, &tf_enemy));
+        let s_tf_done = Minions::apply(&s_tf_well, &tf_enemy);
+        assert_eq!(s_tf_done.terrain_at(h_ter), Some(TerrainKind::Earthquake));
+        assert_eq!(s_tf_done.spells.as_deref().unwrap().mana, 0);
+
+        // Blockade expiry: persists through opponent's turn, expires at caster's next turn start.
+        let mut s_exp = Minions::apply(&s_blk, &MinionsMove::EndPhase); // yellow spawn
+        s_exp = Minions::apply(&s_exp, &MinionsMove::EndPhase); // blue attack
+        assert!(has(s_exp.all_blockades(), h_blk), "Yellow blockade must persist on Blue's turn");
+        s_exp = Minions::apply(&s_exp, &MinionsMove::EndPhase); // blue spawn
+        s_exp = Minions::apply(&s_exp, &MinionsMove::EndPhase); // yellow attack
+        assert!(!has(s_exp.all_blockades(), h_blk), "Yellow blockade must expire at Yellow's next turn start");
     }
 }

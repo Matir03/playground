@@ -97,7 +97,10 @@ fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {
         MinionsMove::Resign => -10_000,
         MinionsMove::Exile { .. } => -1,
         MinionsMove::PickNecro(_) => 0,
-        MinionsMove::CastSpell { .. } | MinionsMove::CastSpell2 { .. } => -1,
+        MinionsMove::CastSpell { .. }
+        | MinionsMove::CastSpell2 { .. }
+        | MinionsMove::SpawnTerrain { .. }
+        | MinionsMove::CastSpell3 { .. } => -1,
         MinionsMove::DiscardSpell { .. } => -1,
         MinionsMove::PickSpell { .. } => 0,
 
@@ -223,7 +226,8 @@ pub fn greedy_move(state: &MinionsState) -> SearchOutcome<MinionsMove> {
             .map(|u| reinf[u.reinforcement_slot().expect("buyable")] as u32)
             .sum();
         let all_spawn = state.spawn_bb(state.side);
-        let land_spawn = all_spawn & !state.water;
+        let land_spawn =
+            all_spawn & !state.blocked_enter_bb_for_stats(&state.buyable_stats(Unit::ZOMBIE));
         (
             all_spawn.count_ones().saturating_sub(held_total),
             land_spawn.count_ones().saturating_sub(held_ground),
