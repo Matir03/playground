@@ -77,6 +77,7 @@ use crate::game::{
 use crate::map::{cell_name, dist, rot, NO_CELL, NUM_CELLS};
 use crate::spells::{
     DurCast, SpellId, SpellTurnSpec, SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1,
+    SPELL_TURN_SPEC_BYTES_W2,
 };
 use crate::units::{
     Attack, Unit, ADV_NECRO_FULL_NAMES, BUYABLE, N_ADV_NECROS, N_ADV_NECROS_FULL,
@@ -91,7 +92,9 @@ pub const NO_NECRO_PICK: u8 = 0xFF;
 pub const TURN_SPEC_BYTES: usize = 3 * NUM_CELLS + 1;
 /// Legacy Wave-1 full byte width of [`TurnSpec`] including 45B [`SpellTurnSpec`].
 pub const TURN_SPEC_FULL_BYTES_W1: usize = TURN_SPEC_BYTES + SPELL_TURN_SPEC_BYTES_W1;
-/// Full Wave-2 byte width of [`TurnSpec`] including 59B [`SpellTurnSpec`].
+/// Legacy Wave-2 full byte width of [`TurnSpec`] including 59B [`SpellTurnSpec`].
+pub const TURN_SPEC_FULL_BYTES_W2: usize = TURN_SPEC_BYTES + SPELL_TURN_SPEC_BYTES_W2;
+/// Full Wave-3 byte width of [`TurnSpec`] including 101B [`SpellTurnSpec`].
 pub const TURN_SPEC_FULL_BYTES: usize = TURN_SPEC_BYTES + SPELL_TURN_SPEC_BYTES;
 
 /// Node budget for the complete assignment search. Generous relative to how
@@ -378,16 +381,19 @@ impl TurnSpec {
     }
 
     /// Decode a wire-encoded [`TurnSpec`], accepting legacy `3 * NUM_CELLS`, `TURN_SPEC_BYTES`,
-    /// Wave-1 `TURN_SPEC_FULL_BYTES_W1`, and Wave-2 `TURN_SPEC_FULL_BYTES` formats.
+    /// Wave-1 `TURN_SPEC_FULL_BYTES_W1`, Wave-2 `TURN_SPEC_FULL_BYTES_W2`, and Wave-3
+    /// `TURN_SPEC_FULL_BYTES` formats.
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
-        let is_full_spell =
-            b.len() == TURN_SPEC_FULL_BYTES_W1 || b.len() == TURN_SPEC_FULL_BYTES;
+        let is_full_spell = b.len() == TURN_SPEC_FULL_BYTES_W1
+            || b.len() == TURN_SPEC_FULL_BYTES_W2
+            || b.len() == TURN_SPEC_FULL_BYTES;
         if b.len() != 3 * NUM_CELLS && b.len() != TURN_SPEC_BYTES && !is_full_spell {
             bail!(
-                "turn spec: expected {}, {}, {}, or {} bytes, got {}",
+                "turn spec: expected {}, {}, {}, {}, or {} bytes, got {}",
                 3 * NUM_CELLS,
                 TURN_SPEC_BYTES,
                 TURN_SPEC_FULL_BYTES_W1,
+                TURN_SPEC_FULL_BYTES_W2,
                 TURN_SPEC_FULL_BYTES,
                 b.len()
             );
@@ -564,11 +570,13 @@ impl TurnSpec {
                 MinionsMove::CastSpell { spell, target } => {
                     if spell == SpellId::ManaWell {
                         spec.spells.use_mana_well = 1;
-                    } else if !spell.is_cat3() {
+                    } else if spell.is_duration() {
                         let _ = spec.spells.push_dur(DurCast::new(spell, target));
                     }
                 }
-                MinionsMove::CastSpell2 { .. } => {}
+                MinionsMove::CastSpell2 { .. }
+                | MinionsMove::SpawnTerrain { .. }
+                | MinionsMove::CastSpell3 { .. } => {}
                 MinionsMove::DiscardSpell { spell } => {
                     let _ = spec.spells.push_discard(spell);
                 }

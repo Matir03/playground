@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::ptr::eq as ptr_eq;
 use std::sync::{Mutex, OnceLock};
 
@@ -35,6 +36,14 @@ pub const D_UNIT: usize = 15;
 /// activating the 16th slot for `ward`).
 pub const D_UNIT_SPELLS: usize = 16;
 
+/// Dimensionality of a unit's Wave-3+ Spell-Era neural stat vector (`UnitDef::to_stat_vec_20`,
+/// appending the 4 native `terrain_spawn` flags `[firestorm, earthquake, flood, whirlwind]`
+/// after `ward`).
+pub const D_UNIT_SPELLS_W3: usize = 20;
+
+/// Number of persistent ordinary-deck terrain types (`Firestorm`, `Earthquake`, `Flood`, `Whirlwind`).
+pub const NUM_TERRAINS: usize = 4;
+
 /// Availability bitmask for canonical classic-4 (`Zombie` + slots `0..4`, bits `1..=5`).
 pub const CLASSIC_AVAIL: u32 = 0b0011_1110;
 
@@ -53,7 +62,93 @@ pub const FLAG2_FLURRY: u8 = 1 << 0;
 pub const FLAG2_BLINK: u8 = 1 << 1;
 pub const FLAG2_WARD: u8 = 1 << 2;
 pub const FLAG2_INF_MANA: u8 = 1 << 3;
-const FLAG2_VALID_MASK: u8 = FLAG2_FLURRY | FLAG2_BLINK | FLAG2_WARD | FLAG2_INF_MANA;
+pub const FLAG2_TERRAIN_FIRESTORM: u8 = 1 << 4;
+pub const FLAG2_TERRAIN_EARTHQUAKE: u8 = 1 << 5;
+pub const FLAG2_TERRAIN_FLOOD: u8 = 1 << 6;
+pub const FLAG2_TERRAIN_WHIRLWIND: u8 = 1 << 7;
+pub const FLAG2_TERRAIN_MASK: u8 = FLAG2_TERRAIN_FIRESTORM
+    | FLAG2_TERRAIN_EARTHQUAKE
+    | FLAG2_TERRAIN_FLOOD
+    | FLAG2_TERRAIN_WHIRLWIND;
+const FLAG2_VALID_MASK: u8 =
+    FLAG2_FLURRY | FLAG2_BLINK | FLAG2_WARD | FLAG2_INF_MANA | FLAG2_TERRAIN_MASK;
+
+/// Canonical persistent singleton terrain kinds (`minions-python/minions/rules/maps.py:37-41, 248-261`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum TerrainKind {
+    Firestorm = 0,
+    Earthquake = 1,
+    Flood = 2,
+    Whirlwind = 3,
+}
+
+impl TerrainKind {
+    pub const ALL: [TerrainKind; NUM_TERRAINS] = [
+        TerrainKind::Firestorm,
+        TerrainKind::Earthquake,
+        TerrainKind::Flood,
+        TerrainKind::Whirlwind,
+    ];
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<TerrainKind> {
+        match v {
+            0 => Some(TerrainKind::Firestorm),
+            1 => Some(TerrainKind::Earthquake),
+            2 => Some(TerrainKind::Flood),
+            3 => Some(TerrainKind::Whirlwind),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            TerrainKind::Firestorm => "firestorm",
+            TerrainKind::Earthquake => "earthquake",
+            TerrainKind::Flood => "flood",
+            TerrainKind::Whirlwind => "whirlwind",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<TerrainKind> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "firestorm" => Some(TerrainKind::Firestorm),
+            "earthquake" => Some(TerrainKind::Earthquake),
+            "flood" => Some(TerrainKind::Flood),
+            "whirlwind" => Some(TerrainKind::Whirlwind),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn flag2_bit(self) -> u8 {
+        1u8 << (4 + (self as u8))
+    }
+
+    /// Exact entry predicate (`maps.py:248-261`): evaluated against live effective stats.
+    #[inline]
+    pub const fn allows(self, st: &UnitStats) -> bool {
+        match self {
+            TerrainKind::Firestorm => st.defense >= 4,
+            TerrainKind::Earthquake => st.speed >= 2,
+            TerrainKind::Flood => st.flying,
+            TerrainKind::Whirlwind => st.persistent,
+        }
+    }
+}
+
+impl Display for TerrainKind {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str(self.name())
+    }
+}
 
 /// What an attack does when it lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +507,32 @@ impl UnitDef {
         self
     }
 
+    /// Return a copy with native `terrain_spawn` bitmask (`FLAG2_TERRAIN_*`) set in `flags2`.
+    #[inline]
+    pub const fn with_terrain_mask(mut self, mask: u8) -> Self {
+        self.flags2 = (self.flags2 & !FLAG2_TERRAIN_MASK) | (mask & FLAG2_TERRAIN_MASK);
+        self
+    }
+
+    /// Return a copy with native `terrain_spawn` enabled for `kind` in `flags2`.
+    #[inline]
+    pub const fn with_terrain(mut self, kind: TerrainKind) -> Self {
+        self.flags2 |= kind.flag2_bit();
+        self
+    }
+
+    /// Bitmask of native `terrain_spawn` flags (`flags2 & FLAG2_TERRAIN_MASK`).
+    #[inline]
+    pub const fn terrain_spawn_mask(self) -> u8 {
+        self.flags2 & FLAG2_TERRAIN_MASK
+    }
+
+    /// Whether this unit definition natively spawns `kind`.
+    #[inline]
+    pub const fn can_spawn_terrain(self, kind: TerrainKind) -> bool {
+        (self.flags2 & kind.flag2_bit()) != 0
+    }
+
     #[inline]
     pub const fn is_occupied(self) -> bool {
         self.flags & FLAG_OCCUPIED != 0
@@ -625,6 +746,39 @@ impl UnitDef {
         out
     }
 
+    /// Wave-3+ Spell-Era 20-dim neural stat vector (`D_UNIT_SPELLS_W3 = 20`):
+    /// identical prefix to [`Self::to_stat_vec_16`], appending native `terrain_spawn` flags
+    /// `[firestorm, earthquake, flood, whirlwind]` at indices `16..20`.
+    #[inline]
+    pub fn to_stat_vec_20(self) -> [f32; D_UNIT_SPELLS_W3] {
+        let base = self.to_stat_vec_16();
+        let mut out = [0.0f32; D_UNIT_SPELLS_W3];
+        out[..D_UNIT_SPELLS].copy_from_slice(&base);
+        if self.is_occupied() {
+            out[16] = if self.can_spawn_terrain(TerrainKind::Firestorm) {
+                1.0
+            } else {
+                0.0
+            };
+            out[17] = if self.can_spawn_terrain(TerrainKind::Earthquake) {
+                1.0
+            } else {
+                0.0
+            };
+            out[18] = if self.can_spawn_terrain(TerrainKind::Flood) {
+                1.0
+            } else {
+                0.0
+            };
+            out[19] = if self.can_spawn_terrain(TerrainKind::Whirlwind) {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        out
+    }
+
     /// Neural stat vector (`D_UNIT = 15`), exact parity with `python/minions_lattice_learner.py`:
     /// `[present, is_necro, attack_dmg/10, unsummon_count, defense/10, speed/3, range/3, cost/10, rebate/10, lumbering, flying, persistent, spawn, flurry, blink]`
     #[inline]
@@ -806,12 +960,13 @@ pub const NECRO_MANA: NecroSpec = NecroSpec {
     extra_zombies: 0,
 };
 
-/// 9. Terrain Necromancer (Wave 3 placeholder): `*`, def 10, s1 r1, pers, spawn, `$2/turn`, `+0Z`.
+/// 9. Terrain Necromancer (Spell Era Wave 3): `*`, def 10, s1 r1, pers, spawn, `$2/turn`, `+0Z`,
+/// native `terrain_spawn` for all 4 ordinary terrains (`FLAG2_TERRAIN_MASK = 0xF0`).
 ///
 /// Note on ordering vs `minions-python`:
 /// Upstream `minions-python`'s `ADVANCED_NECROMANCER_TYPES` ends with `terrain (6), mana (7)`
 /// and cycles after 8 types. Rust's [`ADV_NECROS_FULL`] places `mana` at slot `6` and `terrain`
-/// at slot `7` so Wave 1 (`0x7F`, slots `0..7`) is a lossless prefix of the existing 6-necro
+/// at slot `7` so Wave 1/2 (`0x7F`, slots `0..7`) is a lossless prefix of the existing 6-necro
 /// `0x3F` layout (`0..6`) and Wave 3 unlocks `0xFF` (`0..8`).
 pub const NECRO_TERRAIN: NecroSpec = NecroSpec {
     def: UnitDef {
@@ -822,7 +977,7 @@ pub const NECRO_TERRAIN: NecroSpec = NecroSpec {
         cost: 0,
         rebate: 0,
         flags: NECRO_BASE_FLAGS | FLAG_UNSUMMON,
-        flags2: 0,
+        flags2: FLAG2_TERRAIN_MASK,
     },
     base_income: 2,
     extra_zombies: 0,
@@ -866,6 +1021,9 @@ pub const ALL_ADV_NECROS_WAVE1_MASK: u8 = 0x7F;
 /// 8-bit mask covering all 8 Spell-Era advanced Necromancers (`0..8`, Wave 3+).
 pub const ALL_ADV_NECROS_FULL_MASK: u8 = 0xFF;
 
+/// Alias for [`ALL_ADV_NECROS_FULL_MASK`] (`0xFF`, Wave 3+ selectable advanced Necromancers).
+pub const ALL_ADV_NECROS_WAVE3_MASK: u8 = ALL_ADV_NECROS_FULL_MASK;
+
 /// The 6 selectable advanced Necromancer specs in slot order `0..6`
 /// (`0: arcane`, `1: zombie`, `2: deadly`, `3: ranged`, `4: flurry`, `5: mounted`).
 pub const ADV_NECROS: [NecroSpec; N_ADV_NECROS] = [
@@ -899,7 +1057,7 @@ pub const ADV_NECRO_FULL_NAMES: [&str; N_ADV_NECROS_FULL] = [
     "arcane", "zombie", "deadly", "ranged", "flurry", "mounted", "mana", "terrain",
 ];
 
-/// All 8 Wave-1 Necromancer variants (`basic` + 7 Wave-1 advanced variants incl. `mana`).
+/// All 8 Wave-1/2 Necromancer variants (`basic` + 7 Wave-1/2 advanced variants incl. `mana`).
 pub const NECRO_CATALOG_WAVE1: [NecroCatalogEntry; 8] = [
     NecroCatalogEntry { name: "basic", spec: NECRO_BASIC },
     NecroCatalogEntry { name: "arcane", spec: NECRO_ARCANE },
@@ -909,6 +1067,19 @@ pub const NECRO_CATALOG_WAVE1: [NecroCatalogEntry; 8] = [
     NecroCatalogEntry { name: "flurry", spec: NECRO_FLURRY },
     NecroCatalogEntry { name: "mounted", spec: NECRO_MOUNTED },
     NecroCatalogEntry { name: "mana", spec: NECRO_MANA },
+];
+
+/// All 9 Wave-3+ Necromancer variants (`basic` + all 8 Spell-Era advanced variants incl. `mana` and `terrain`).
+pub const NECRO_CATALOG_WAVE3: [NecroCatalogEntry; 9] = [
+    NecroCatalogEntry { name: "basic", spec: NECRO_BASIC },
+    NecroCatalogEntry { name: "arcane", spec: NECRO_ARCANE },
+    NecroCatalogEntry { name: "zombie", spec: NECRO_ZOMBIE },
+    NecroCatalogEntry { name: "deadly", spec: NECRO_DEADLY },
+    NecroCatalogEntry { name: "ranged", spec: NECRO_RANGED },
+    NecroCatalogEntry { name: "flurry", spec: NECRO_FLURRY },
+    NecroCatalogEntry { name: "mounted", spec: NECRO_MOUNTED },
+    NecroCatalogEntry { name: "mana", spec: NECRO_MANA },
+    NecroCatalogEntry { name: "terrain", spec: NECRO_TERRAIN },
 ];
 
 /// All 7 canonical Necromancer variants (exact parity with `NECRO_SPECS` in `python/minions_lattice_learner.py`).
@@ -1122,6 +1293,11 @@ impl NecroSpec {
         self.def.to_stat_vec_16()
     }
 
+    #[inline]
+    pub fn stat_vec_20(self) -> [f32; D_UNIT_SPELLS_W3] {
+        self.def.to_stat_vec_20()
+    }
+
     pub const fn name(self) -> &'static str {
         let mut i = 0;
         while i < NECRO_CATALOG.len() {
@@ -1288,6 +1464,51 @@ pub const CATALOG_SPELLS: [CatalogEntry; 22] = [
     CatalogEntry { name: "haunt", ch: 'U', def: CAT_HAUNT },
     CatalogEntry { name: "void", ch: 'D', def: CAT_VOID },
     CatalogEntry { name: "cerberus", ch: 'E', def: CAT_CERBERUS },
+];
+
+/// Spell-Era Wave-3+ 22-unit named catalog: extends [`CATALOG_SPELLS`] with native
+/// `terrain_spawn` flags on `ghost` (`Flood`), `haunt` (`Earthquake`), `void` (`Whirlwind`),
+/// and `cerberus` (`Firestorm`) matching `minions-python/minions/rules/units.py:333,335,344,345`.
+/// Leaves `CLASSIC_GHOST`, `ADOPTED_CATALOG`, and Wave 1/2 `CATALOG_SPELLS` untouched.
+pub const CATALOG_SPELLS_WAVE3: [CatalogEntry; 22] = [
+    CatalogEntry { name: "harpy", ch: 'H', def: CAT_HARPY },
+    CatalogEntry { name: "goblin", ch: 'O', def: CAT_GOBLIN },
+    CatalogEntry { name: "bat", ch: 'A', def: CAT_BAT },
+    CatalogEntry { name: "skeleton", ch: 'K', def: CAT_SKELETON },
+    CatalogEntry { name: "serpent", ch: 'R', def: CAT_SERPENT },
+    CatalogEntry { name: "warg", ch: 'W', def: CAT_WARG },
+    CatalogEntry { name: "shrieker", ch: 'S', def: CAT_SHRIEKER },
+    CatalogEntry { name: "specter", ch: 'P', def: CAT_SPECTER },
+    CatalogEntry { name: "rat", ch: 'T', def: CAT_RAT },
+    CatalogEntry { name: "witch", ch: 'C', def: CAT_WITCH },
+    CatalogEntry { name: "vampire", ch: 'V', def: CAT_VAMPIRE },
+    CatalogEntry { name: "lich", ch: 'L', def: CAT_LICH },
+    CatalogEntry { name: "wraith", ch: 'I', def: CAT_WRAITH },
+    CatalogEntry { name: "banshee", ch: 'B', def: CAT_BANSHEE },
+    CatalogEntry {
+        name: "ghost",
+        ch: 'G',
+        def: CLASSIC_GHOST.with_ward(true).with_terrain(TerrainKind::Flood),
+    },
+    CatalogEntry { name: "wight", ch: 'F', def: CAT_WIGHT },
+    CatalogEntry { name: "sorcerer", ch: 'Q', def: CAT_SORCERER },
+    CatalogEntry { name: "gargoyle", ch: 'Y', def: CAT_GARGOYLE.with_ward(true) },
+    CatalogEntry { name: "horror", ch: 'X', def: CAT_HORROR.with_ward(true) },
+    CatalogEntry {
+        name: "haunt",
+        ch: 'U',
+        def: CAT_HAUNT.with_terrain(TerrainKind::Earthquake),
+    },
+    CatalogEntry {
+        name: "void",
+        ch: 'D',
+        def: CAT_VOID.with_terrain(TerrainKind::Whirlwind),
+    },
+    CatalogEntry {
+        name: "cerberus",
+        ch: 'E',
+        def: CAT_CERBERUS.with_terrain(TerrainKind::Firestorm),
+    },
 ];
 
 // ── Curated Techline (19 units) + 3 Base Extras + Verified Variant Bank (107 UnitDefs) ──
@@ -1586,7 +1807,10 @@ const fn lookup_display(def: UnitDef, u: Unit) -> (&'static str, char) {
     }
     let mut i = 0;
     while i < ADOPTED_CATALOG.len() {
-        if defs_eq(def, ADOPTED_CATALOG[i].def) || defs_eq(def, CATALOG_SPELLS[i].def) {
+        if defs_eq(def, ADOPTED_CATALOG[i].def)
+            || defs_eq(def, CATALOG_SPELLS[i].def)
+            || defs_eq(def, CATALOG_SPELLS_WAVE3[i].def)
+        {
             return (ADOPTED_CATALOG[i].name, ADOPTED_CATALOG[i].ch);
         }
         i += 1;
@@ -1792,7 +2016,15 @@ pub fn unit_power(u: UnitDef) -> f64 {
         s + d + (d - 2.0) * persistent * 0.75
     };
     let core = (1.5 * a + (a - 1.0) * flurry + (1.0 + spawn * 0.5) * dur_term).max(0.1);
-    core * 3.0_f64.powi(r) * (2.0_f64 + 0.5 * blink).powf(s * (1.0 - lumbering) + 0.5 * flying)
+    let base_power =
+        core * 3.0_f64.powi(r) * (2.0_f64 + 0.5 * blink).powf(s * (1.0 - lumbering) + 0.5 * flying);
+    let ts_mask = u.terrain_spawn_mask();
+    if ts_mask != 0 {
+        let n_ts = f64::from((ts_mask >> 4).count_ones());
+        base_power * (1.0 + 0.05 * n_ts)
+    } else {
+        base_power
+    }
 }
 
 #[inline]
@@ -1953,6 +2185,11 @@ pub fn unit_design_similarity(left: UnitDef, right: UnitDef) -> f64 {
     if left.ward() != right.ward() {
         let ward_delta = f64::from(i32::from(left.ward()) - i32::from(right.ward()));
         distance += 0.06 * ward_delta * ward_delta;
+    }
+
+    let ts_diff = left.terrain_spawn_mask() ^ right.terrain_spawn_mask();
+    if ts_diff != 0 {
+        distance += 0.06 * f64::from((ts_diff >> 4).count_ones());
     }
 
     if left.is_persistent() != right.is_persistent() {
@@ -2358,6 +2595,253 @@ pub fn sample_roster_spells<R: Rng + ?Sized>(
     }
 }
 
+fn generate_random_unit_candidate_spells_wave3<R: Rng + ?Sized>(
+    rng: &mut R,
+    turn_number: u32,
+) -> UnitDef {
+    let progress = unit_generation_progress(turn_number);
+    let raw_attack = sample_stat(rng, progress, 0.75, 0.35);
+    let defense = sample_stat(rng, progress, 0.70, 0.33);
+    let speed = sample_weighted_1_to_3(rng, [0.72, 0.23, 0.05], [0.28, 0.42, 0.30], progress);
+    let range = sample_weighted_1_to_3(rng, [0.82, 0.15, 0.03], [0.45, 0.35, 0.20], progress);
+
+    let keyword_chance = lerp(0.08, 0.30, progress);
+    let terrain_chance = lerp(0.03, 0.18, progress);
+    let mut spawn = rng.gen::<f64>() < keyword_chance;
+    let persistent = rng.gen::<f64>() < keyword_chance;
+    let mut blink = rng.gen::<f64>() < keyword_chance;
+    if spawn && blink {
+        if rng.gen::<f64>() < 0.5 {
+            blink = false;
+        } else {
+            spawn = false;
+        }
+    }
+    let mut flurry = rng.gen::<f64>() < keyword_chance;
+    let ward = rng.gen::<f64>() < keyword_chance;
+    let flying = rng.gen::<f64>() < keyword_chance;
+
+    let mut lumbering_chance = lerp(0.30, 0.08, progress);
+    if speed == 1 && range == 1 {
+        lumbering_chance /= 2.0;
+    }
+    let lumbering = rng.gen::<f64>() < lumbering_chance;
+
+    // Exact `minions-python/minions/rules/units.py:1212-1216` terrain_spawn roll.
+    let terrain_mask = if rng.gen::<f64>() < terrain_chance {
+        TerrainKind::ALL[rng.gen_range(0..NUM_TERRAINS)].flag2_bit()
+    } else {
+        0
+    };
+
+    let special_attack_chance = lerp(0.10, 0.30, progress);
+    let stars: u8 = if raw_attack >= 3 && rng.gen::<f64>() < special_attack_chance {
+        1
+    } else if raw_attack >= 6 && flurry && rng.gen::<f64>() < special_attack_chance {
+        2
+    } else {
+        0
+    };
+    if stars == 1 || (stars == 0 && raw_attack == 1) {
+        flurry = false;
+    }
+
+    let make = |cost: u8, rebate: u8| {
+        let def = if stars > 0 {
+            UnitDef::new_unsummon_k(
+                cost, rebate, stars, defense, speed, range, lumbering, flying, persistent, spawn,
+                blink,
+            )
+        } else {
+            UnitDef::new(
+                cost, rebate, raw_attack, defense, speed, range, lumbering, flying, persistent,
+                spawn,
+            )
+            .with_keywords(flurry, blink)
+        };
+        def.with_ward(ward).with_terrain_mask(terrain_mask)
+    };
+
+    let draft = make(1, 0);
+    let target = GEN_ALPHA * unit_power(draft) * unit_generation_power_multiplier(turn_number);
+    let (cost, rebate) = sample_cost_rebate(target, rng);
+    make(cost, rebate)
+}
+
+fn generate_accepted_random_unit_candidate_spells_wave3<R: Rng + ?Sized>(
+    rng: &mut R,
+    turn_number: u32,
+) -> UnitDef {
+    let mut best_fallback: Option<(f64, UnitDef)> = None;
+    for _ in 0..=MAX_RANDOM_UNIT_REROLLS {
+        let candidate = generate_random_unit_candidate_spells_wave3(rng, turn_number);
+        let reroll_prob =
+            random_unit_reroll_probability(candidate.cost, candidate.rebate, turn_number);
+        if rng.gen::<f64>() >= reroll_prob {
+            return candidate;
+        }
+        match best_fallback {
+            Some((best_p, _)) if reroll_prob >= best_p => {}
+            _ => best_fallback = Some((reroll_prob, candidate)),
+        }
+    }
+    best_fallback.expect("at least one candidate tried").1
+}
+
+fn generate_accepted_random_unit_candidate_capped_spells_wave3<R: Rng + ?Sized>(
+    rng: &mut R,
+    turn_number: u32,
+    max_cost: u8,
+) -> UnitDef {
+    if max_cost == u8::MAX {
+        return generate_accepted_random_unit_candidate_spells_wave3(rng, turn_number);
+    }
+    let mut best: Option<UnitDef> = None;
+    for _ in 0..8 {
+        let candidate = generate_accepted_random_unit_candidate_spells_wave3(rng, turn_number);
+        if candidate.cost <= max_cost {
+            return candidate;
+        }
+        if best.is_none_or(|b| candidate.cost < b.cost) {
+            best = Some(candidate);
+        }
+    }
+    for _ in 0..16 {
+        let candidate = generate_accepted_random_unit_candidate_spells_wave3(rng, 1);
+        if candidate.cost <= max_cost {
+            return candidate;
+        }
+        if best.is_none_or(|b| candidate.cost < b.cost) {
+            best = Some(candidate);
+        }
+    }
+    let mut fallback = best.expect("at least one candidate tried");
+    let capped_cost = max_cost.max(1);
+    if fallback.cost > capped_cost {
+        fallback.cost = capped_cost;
+        if fallback.rebate >= fallback.cost {
+            fallback.rebate = fallback.cost - 1;
+        }
+    }
+    fallback
+}
+
+/// Wave-3+ Spell-Era random unit generator with `ward` + `terrain_spawn` rolls
+/// (`units.py:1196, 1206, 1212-1216`) and `cost <= max_cost`.
+pub fn generate_random_unit_capped_spells_wave3<R: Rng + ?Sized>(
+    rng: &mut R,
+    turn_number: u32,
+    existing: &[UnitDef],
+    max_cost: u8,
+) -> UnitDef {
+    if existing.is_empty() {
+        return generate_accepted_random_unit_candidate_capped_spells_wave3(
+            rng,
+            turn_number,
+            max_cost,
+        );
+    }
+    let mut candidates = [UnitDef::EMPTY; NOVELTY_CANDIDATE_COUNT];
+    for c in candidates.iter_mut() {
+        *c = generate_accepted_random_unit_candidate_capped_spells_wave3(
+            rng,
+            turn_number,
+            max_cost,
+        );
+    }
+    select_least_similar_unit_design(&candidates, existing)
+}
+
+/// Wave-3+ Spell-Era random unit generator with `ward` + `terrain_spawn` rolls.
+pub fn generate_random_unit_spells_wave3<R: Rng + ?Sized>(
+    rng: &mut R,
+    turn_number: u32,
+    existing: &[UnitDef],
+) -> UnitDef {
+    generate_random_unit_capped_spells_wave3(rng, turn_number, existing, u8::MAX)
+}
+
+/// Wave-3+ Spell-Era roster sampler using [`CATALOG_SPELLS_WAVE3`] and
+/// [`generate_random_unit_capped_spells_wave3`], upgrading classic/techline
+/// `ghost`/`haunt`/`void`/`cerberus` with native `terrain_spawn` bits without
+/// mutating `CLASSIC_GHOST` or Wave 1/2 rosters.
+pub fn sample_roster_spells_wave3<R: Rng + ?Sized>(
+    rng: &mut R,
+    kind: RosterKind,
+) -> (RosterRef, [u32; 2]) {
+    match kind {
+        RosterKind::Catalog => {
+            let k = rng.gen_range(4..=12usize);
+            let mut pool: Vec<UnitDef> = CATALOG_SPELLS_WAVE3.iter().map(|e| e.def).collect();
+            shuffle_slice(rng, &mut pool);
+            pool.truncate(k);
+            pool.sort_by(|a, b| {
+                unit_power(*a)
+                    .total_cmp(&unit_power(*b))
+                    .then_with(|| a.cost.cmp(&b.cost))
+            });
+            let (roster, assigned) = place_shuffled(rng, &pool);
+            let avail = sample_avail_stratified(rng, &assigned);
+            (roster, avail)
+        }
+        RosterKind::Random => {
+            let r: f64 = rng.gen();
+            let k = if r < 0.80 {
+                rng.gen_range(4..=10usize)
+            } else if r < 0.90 {
+                rng.gen_range(2..=3usize)
+            } else {
+                rng.gen_range(11..=12usize)
+            };
+            let base_turn = rng.gen_range(1..=24u32);
+            let mut chosen = Vec::with_capacity(k);
+            for _ in 0..k {
+                let turn_number = rng.gen_range(base_turn..=(base_turn + 6).min(30));
+                let u = generate_random_unit_capped_spells_wave3(rng, turn_number, &chosen, 8);
+                chosen.push(u);
+            }
+            chosen.sort_by(|a, b| {
+                unit_power(*a)
+                    .total_cmp(&unit_power(*b))
+                    .then_with(|| a.cost.cmp(&b.cost))
+            });
+            let (roster, assigned) = place_shuffled(rng, &chosen);
+            let avail = sample_avail_stratified(rng, &assigned);
+            (roster, avail)
+        }
+        _ => {
+            let (roster, avail) = sample_roster(rng, kind);
+            let mut slots = [UnitDef::EMPTY; MAX_ROSTER_SLOTS];
+            let mut upgraded = false;
+            for (i, dst) in slots.iter_mut().enumerate() {
+                let d = roster.stats[2 + i];
+                let up = if d == CLASSIC_GHOST {
+                    d.with_ward(true).with_terrain(TerrainKind::Flood)
+                } else if d == CAT_GARGOYLE || d == CAT_HORROR {
+                    d.with_ward(true)
+                } else if d == CAT_HAUNT {
+                    d.with_terrain(TerrainKind::Earthquake)
+                } else if d == CAT_VOID {
+                    d.with_terrain(TerrainKind::Whirlwind)
+                } else if d == CAT_CERBERUS {
+                    d.with_terrain(TerrainKind::Firestorm)
+                } else {
+                    d
+                };
+                if up != d {
+                    upgraded = true;
+                }
+                *dst = up;
+            }
+            if upgraded {
+                (UnitTable::intern(&slots), avail)
+            } else {
+                (roster, avail)
+            }
+        }
+    }
+}
+
 // ── Roster sampling (#1228 §5, #1375 §1) ─────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2698,18 +3182,21 @@ mod tests {
 
     use super::{
         asym4_kw_vs_rg_roster, classic_roster, generate_random_unit, generate_random_unit_capped,
-        generate_random_unit_spells, price_expression, sample_avail_stratified, sample_necros,
-        sample_roster, sample_roster_spells, select_least_similar_unit_design,
-        unit_design_similarity, unit_power, Attack, NecroKind, NecroSpec, RosterKind, Unit,
-        UnitDef, UnitTable, ADOPTED_CATALOG, ADV_NECROS_FULL, ALL_ADV_NECROS_WAVE1_MASK,
-        BASE_EXTRA_UNITS, CATALOG_SPELLS, CAT_CERBERUS, CAT_GARGOYLE, CAT_HAUNT, CAT_HORROR,
-        CAT_SORCERER, CAT_VOID, CAT_WIGHT, CLASSIC_AVAIL, CLASSIC_GHOST, CLASSIC_SERPENT,
-        CLASSIC_SKELETON, CLASSIC_UNIT_TABLE, CLASSIC_WARG, DEF_NECROMANCER, DEF_ZOMBIE, D_UNIT,
-        D_UNIT_SPELLS, FLAG2_BLINK, FLAG2_FLURRY, FLAG2_INF_MANA, FLAG2_WARD, FLAG_FLYING,
-        FLAG_LUMBERING, FLAG_NECRO, FLAG_OCCUPIED, FLAG_PERSISTENT, FLAG_SPAWN, FLAG_UNSUMMON,
-        MAX_ROSTER_SLOTS, NECRO_ARCANE, NECRO_BASE_FLAGS, NECRO_BASIC, NECRO_CATALOG, NECRO_DEADLY,
-        NECRO_FLURRY, NECRO_MANA, NECRO_MOUNTED, NECRO_RANGED, NECRO_TERRAIN, NECRO_ZOMBIE,
-        NUM_BUYABLE, NUM_UNITS, N_ADV_NECROS_FULL, TECHLINE_UNITS,
+        generate_random_unit_spells, generate_random_unit_spells_wave3, price_expression,
+        sample_avail_stratified, sample_necros, sample_roster, sample_roster_spells,
+        sample_roster_spells_wave3, select_least_similar_unit_design, unit_design_similarity,
+        unit_power, Attack, NecroKind, NecroSpec, RosterKind, TerrainKind, Unit, UnitDef,
+        UnitTable, ADOPTED_CATALOG, ADV_NECROS_FULL, ALL_ADV_NECROS_WAVE1_MASK,
+        ALL_ADV_NECROS_WAVE3_MASK, BASE_EXTRA_UNITS, CATALOG_SPELLS, CATALOG_SPELLS_WAVE3,
+        CAT_CERBERUS, CAT_GARGOYLE, CAT_HAUNT, CAT_HORROR, CAT_SORCERER, CAT_VOID, CAT_WIGHT,
+        CLASSIC_AVAIL, CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON, CLASSIC_UNIT_TABLE,
+        CLASSIC_WARG, DEF_NECROMANCER, DEF_ZOMBIE, D_UNIT, D_UNIT_SPELLS, D_UNIT_SPELLS_W3,
+        FLAG2_BLINK, FLAG2_FLURRY, FLAG2_INF_MANA, FLAG2_TERRAIN_EARTHQUAKE,
+        FLAG2_TERRAIN_FIRESTORM, FLAG2_TERRAIN_FLOOD, FLAG2_TERRAIN_MASK, FLAG2_TERRAIN_WHIRLWIND,
+        FLAG2_WARD, FLAG_FLYING, FLAG_LUMBERING, FLAG_NECRO, FLAG_OCCUPIED, FLAG_PERSISTENT,
+        FLAG_SPAWN, FLAG_UNSUMMON, MAX_ROSTER_SLOTS, NECRO_ARCANE, NECRO_BASE_FLAGS, NECRO_BASIC,
+        NECRO_CATALOG, NECRO_DEADLY, NECRO_FLURRY, NECRO_MANA, NECRO_MOUNTED, NECRO_RANGED,
+        NECRO_TERRAIN, NECRO_ZOMBIE, NUM_BUYABLE, NUM_UNITS, N_ADV_NECROS_FULL, TECHLINE_UNITS,
     };
 
     #[test]
@@ -2951,8 +3438,10 @@ mod tests {
         assert!(!bad_spawn_blink.is_valid_slot(), "spawn + blink must be rejected");
 
         let mut bad_flags2 = CAT_WIGHT;
-        bad_flags2.flags2 |= 1 << 7;
-        assert!(!bad_flags2.is_valid_slot(), "reserved flags2 bits must be rejected");
+        bad_flags2.flags2 |= FLAG2_INF_MANA;
+        assert!(!bad_flags2.is_valid_slot(), "FLAG2_INF_MANA must be rejected on non-necro slots");
+        let ts_wight = CAT_WIGHT.with_terrain(TerrainKind::Whirlwind);
+        assert!(ts_wight.is_valid_slot(), "FLAG2_TERRAIN_* bits must be accepted on slots");
     }
 
     #[test]
@@ -3484,6 +3973,94 @@ mod tests {
         assert!(
             asym_sp.stats[2..].iter().any(|d| d.is_ward()),
             "Asym4 spell roster must upgrade Ghost to Ward"
+        );
+    }
+
+    #[test]
+    fn wave3_terrain_kind_necro_terrain_catalog_and_stat_vec_20() {
+        assert_eq!(D_UNIT_SPELLS_W3, 20);
+        assert_eq!(ALL_ADV_NECROS_WAVE3_MASK, 0xFF);
+        assert_eq!(
+            FLAG2_TERRAIN_MASK,
+            FLAG2_TERRAIN_FIRESTORM
+                | FLAG2_TERRAIN_EARTHQUAKE
+                | FLAG2_TERRAIN_FLOOD
+                | FLAG2_TERRAIN_WHIRLWIND
+        );
+        assert_eq!(NECRO_TERRAIN.def.flags2, FLAG2_TERRAIN_MASK);
+        assert!(NECRO_TERRAIN.is_valid());
+        assert_eq!(NECRO_TERRAIN.name(), "terrain");
+        assert_eq!(NecroSpec::from_name("terrain"), Some(NECRO_TERRAIN));
+        assert_eq!(NECRO_TERRAIN.adv_slot_full(), Some(7));
+        let nt20 = NECRO_TERRAIN.stat_vec_20();
+        assert_eq!(&nt20[16..20], &[1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(&NECRO_BASIC.stat_vec_20()[16..20], &[0.0, 0.0, 0.0, 0.0]);
+
+        // Opus R3 / Carbon M1: CLASSIC_GHOST and CATALOG_SPELLS remain untouched (no terrain_spawn).
+        assert_eq!(CLASSIC_GHOST.terrain_spawn_mask(), 0);
+        assert!(!CLASSIC_GHOST.is_ward());
+        assert!(CLASSIC_UNIT_TABLE.is_canonical_classic);
+        for entry in &CATALOG_SPELLS {
+            assert_eq!(entry.def.terrain_spawn_mask(), 0);
+        }
+
+        // CATALOG_SPELLS_WAVE3 grants exact native terrain_spawn bits to ghost/haunt/void/cerberus.
+        for entry in &CATALOG_SPELLS_WAVE3 {
+            assert!(entry.def.is_valid_slot());
+            let want = match entry.name {
+                "ghost" => FLAG2_TERRAIN_FLOOD,
+                "haunt" => FLAG2_TERRAIN_EARTHQUAKE,
+                "void" => FLAG2_TERRAIN_WHIRLWIND,
+                "cerberus" => FLAG2_TERRAIN_FIRESTORM,
+                _ => 0,
+            };
+            assert_eq!(
+                entry.def.terrain_spawn_mask(),
+                want,
+                "CATALOG_SPELLS_WAVE3 terrain mask mismatch on {}",
+                entry.name
+            );
+        }
+
+        // TerrainKind::allows predicates.
+        let ghost_st = CLASSIC_GHOST.to_unit_stats();
+        assert!(TerrainKind::Firestorm.allows(&ghost_st)); // def 4 >= 4
+        assert!(!TerrainKind::Earthquake.allows(&ghost_st)); // spd 1 < 2
+        assert!(TerrainKind::Flood.allows(&ghost_st)); // flying
+        assert!(TerrainKind::Whirlwind.allows(&ghost_st)); // persistent
+
+        let warg_st = CLASSIC_WARG.to_unit_stats();
+        assert!(!TerrainKind::Firestorm.allows(&warg_st)); // def 1 < 4
+        assert!(TerrainKind::Earthquake.allows(&warg_st)); // spd 3 >= 2
+        assert!(!TerrainKind::Flood.allows(&warg_st));
+        assert!(!TerrainKind::Whirlwind.allows(&warg_st));
+
+        // to_stat_vec_20 preserves to_stat_vec_16 prefix and appends 4 terrain bits.
+        let w3_ghost = CATALOG_SPELLS_WAVE3[14].def;
+        let v16 = w3_ghost.to_stat_vec_16();
+        let v20 = w3_ghost.to_stat_vec_20();
+        assert_eq!(&v20[..16], &v16[..]);
+        assert_eq!(&v20[16..20], &[0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(UnitDef::EMPTY.to_stat_vec_20(), [0.0; 20]);
+
+        // Random Wave-3 generator produces valid terrain_spawn units without touching Wave-1/2 generator.
+        let mut rng_w3 = ChaCha8Rng::seed_from_u64(0x5EED_0003);
+        let mut saw_ts = false;
+        for t in 1..=200u32 {
+            let u = generate_random_unit_spells_wave3(&mut rng_w3, (t % 30) + 1, &[]);
+            assert!(u.is_valid_slot());
+            if u.terrain_spawn_mask() != 0 {
+                saw_ts = true;
+            }
+        }
+        assert!(saw_ts, "expected terrain_spawn units in generate_random_unit_spells_wave3");
+
+        let (classic_w3, _) = sample_roster_spells_wave3(&mut rng_w3, RosterKind::Classic);
+        assert!(
+            classic_w3.stats[2..]
+                .iter()
+                .any(|d| d.can_spawn_terrain(TerrainKind::Flood) && d.is_ward()),
+            "Wave-3 Classic roster must upgrade Ghost to Ward + Flood"
         );
     }
 }

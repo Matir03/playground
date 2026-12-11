@@ -16,7 +16,7 @@ use anyhow::{bail, Result};
 
 use crate::bitboard::{bit, Bb};
 use crate::map::{rot, rot_bb, NO_CELL, NUM_CELLS};
-use crate::units::{Attack, UnitStats};
+use crate::units::{Attack, TerrainKind, UnitStats, NUM_TERRAINS};
 
 /// Total number of canonical Minions spells in the taxonomy (`0..46`).
 pub const NUM_SPELLS: usize = 46;
@@ -36,6 +36,18 @@ pub const CAT3_SPELL_MASK: u64 = ((1u64 << 7) - 1) << 20;
 /// Deck size: `32 + 22 = 54` cards.
 pub const WAVE2_SPELL_MASK: u64 = WAVE1_SPELL_MASK | CAT3_SPELL_MASK;
 
+/// Category 2b terrain spell bitmask (6 spells, bits `14..=19`):
+/// `Normalize=14`, `Firestorm=15`, `Earthquake=16`, `Flood=17`, `Whirlwind=18`, `Terraform=19`.
+/// Deck size: `6 * 2 = 12` cards.
+pub const CAT2B_SPELL_MASK: u64 = ((1u64 << 6) - 1) << 14;
+
+/// `Blockade` spell bitmask (1 spell, bit `43`, `2` cards).
+pub const BLOCKADE_SPELL_MASK: u64 = 1u64 << 43;
+
+/// Active spell bitmask for Wave 3 (26 spells = 19 Wave 2 + 6 Cat 2b + Blockade).
+/// Deck size: `54 + 14 = 68` cards.
+pub const WAVE3_SPELL_MASK: u64 = WAVE2_SPELL_MASK | CAT2B_SPELL_MASK | BLOCKADE_SPELL_MASK;
+
 /// Active spell bitmask covering all 46 taxonomy spells (`132` cards total).
 pub const FULL_46_SPELL_MASK: u64 = (1u64 << NUM_SPELLS) - 1;
 
@@ -48,12 +60,23 @@ pub const MAX_VOLUNTARY_DISCARDS: usize = 8;
 /// Maximum concurrent turn-local single-use spawn grants (`LesserSpawn` / `Farspawn`).
 pub const MAX_SPAWN_GRANTS: usize = 16;
 
+/// Maximum pre-PCB `CombatSpells` terrain ops in one [`SpellTurnSpec`].
+pub const MAX_CS_TERRAIN_OPS: usize = 4;
+
+/// Maximum post-PCB `EndDurations` terrain ops in one [`SpellTurnSpec`] (up to 2 normalizes + 4 places).
+pub const MAX_END_TERRAIN_OPS: usize = 6;
+
 /// Legacy Wave-1 fixed byte width of [`SpellTurnSpec`] (`45B`, `repr(C)`, align 1).
 pub const SPELL_TURN_SPEC_BYTES_W1: usize = MAX_DUR_CASTS * 2 + 1 + 1 + MAX_VOLUNTARY_DISCARDS + 3;
 
-/// Fixed Wave-2 byte width of [`SpellTurnSpec`] (`59B`, `repr(C)`, align 1):
+/// Legacy Wave-2 fixed byte width of [`SpellTurnSpec`] (`59B`, `repr(C)`, align 1):
 /// 45B Wave-1 prefix + `pcb_mode` (1B) + `pcb_cards` (7B) + `pcb_money_spent` (2B) + `pcb_exiled_mask` (4B).
-pub const SPELL_TURN_SPEC_BYTES: usize = SPELL_TURN_SPEC_BYTES_W1 + 1 + 7 + 2 + 4;
+pub const SPELL_TURN_SPEC_BYTES_W2: usize = SPELL_TURN_SPEC_BYTES_W1 + 1 + 7 + 2 + 4;
+
+/// Fixed Wave-3 byte width of [`SpellTurnSpec`] (`101B`, `repr(C)`, align 1):
+/// 59B Wave-2 prefix + `cs_terrain_ops` (16B) + `n_cs_terrain` (1B) + `end_terrain_ops` (24B) + `n_end_terrain` (1B).
+pub const SPELL_TURN_SPEC_BYTES: usize =
+    SPELL_TURN_SPEC_BYTES_W2 + MAX_CS_TERRAIN_OPS * 4 + 1 + MAX_END_TERRAIN_OPS * 4 + 1;
 
 /// Number of channels in `rspell` / `nspell` (`[my_hand, pub_spent, my_passed, offer_mask]`).
 pub const RSPELL_CHANNELS: usize = 4;
@@ -282,6 +305,36 @@ pub const WAVE2_SPELLS: [SpellId; 19] = [
     SpellId::ManaWell,
 ];
 
+/// All 26 Wave-3 spells (6 Cat 2b + 7 Cat 3 + 12 Wave 1 + Blockade) in canonical ID order.
+pub const WAVE3_SPELLS: [SpellId; 26] = [
+    SpellId::Normalize,
+    SpellId::Firestorm,
+    SpellId::Earthquake,
+    SpellId::Flood,
+    SpellId::Whirlwind,
+    SpellId::Terraform,
+    SpellId::Reposition,
+    SpellId::Portal,
+    SpellId::Retreat,
+    SpellId::Spawn,
+    SpellId::LesserSpawn,
+    SpellId::Farspawn,
+    SpellId::RaiseZombie,
+    SpellId::Shield,
+    SpellId::Protection,
+    SpellId::Persistent,
+    SpellId::Weaken,
+    SpellId::Nerf,
+    SpellId::RayOfEnfeeblement,
+    SpellId::FreezeRay,
+    SpellId::Lumbering,
+    SpellId::Shackle,
+    SpellId::WingClip,
+    SpellId::Drain,
+    SpellId::Blockade,
+    SpellId::ManaWell,
+];
+
 impl SpellId {
     /// All 46 spells in canonical index order.
     pub const ALL: [SpellId; NUM_SPELLS] = {
@@ -386,6 +439,40 @@ impl SpellId {
     #[inline]
     pub const fn is_wave2(self) -> bool {
         (WAVE2_SPELL_MASK & self.bit()) != 0
+    }
+
+    #[inline]
+    pub const fn is_cat2b(self) -> bool {
+        (CAT2B_SPELL_MASK & self.bit()) != 0
+    }
+
+    #[inline]
+    pub const fn is_wave3(self) -> bool {
+        (WAVE3_SPELL_MASK & self.bit()) != 0
+    }
+
+    /// Matching singleton [`TerrainKind`] for the 4 single-terrain placement spells
+    /// (`Firestorm`, `Earthquake`, `Flood`, `Whirlwind`), or `None` for all other spells.
+    #[inline]
+    pub const fn terrain_kind(self) -> Option<TerrainKind> {
+        match self {
+            SpellId::Firestorm => Some(TerrainKind::Firestorm),
+            SpellId::Earthquake => Some(TerrainKind::Earthquake),
+            SpellId::Flood => Some(TerrainKind::Flood),
+            SpellId::Whirlwind => Some(TerrainKind::Whirlwind),
+            _ => None,
+        }
+    }
+
+    /// Single-terrain placement [`SpellId`] corresponding to `kind`.
+    #[inline]
+    pub const fn from_terrain_kind(kind: TerrainKind) -> SpellId {
+        match kind {
+            TerrainKind::Firestorm => SpellId::Firestorm,
+            TerrainKind::Earthquake => SpellId::Earthquake,
+            TerrainKind::Flood => SpellId::Flood,
+            TerrainKind::Whirlwind => SpellId::Whirlwind,
+        }
     }
 
     /// Canonical lookup from snake_case spell id (exact `minions-python` names).
@@ -813,6 +900,37 @@ pub fn encode_rdur_cell(base: &UnitStats, dur: &UnitDur) -> [u8; RDUR_CHANNELS] 
     [dur.def_shift, dur.def_add.min(255) as u8, atk_red, flags]
 }
 
+/// Pack `(terrain, blockaded)` into a 4-bit code `0..=9` for the high nibble of `rdur[c][0]`
+/// (`#1621 M5.3` `dur21`): `tb_code = terrain_0_to_4 + 5 * u8::from(blockaded)`.
+#[inline]
+pub const fn pack_terrain_blockade_nibble(terrain: Option<TerrainKind>, blockaded: bool) -> u8 {
+    let t = match terrain {
+        None => 0u8,
+        Some(kind) => (kind as u8) + 1,
+    };
+    t + 5 * (blockaded as u8)
+}
+
+/// Wave-3+ `dur21` cell encoder (`#1621 M5.3`): packs `(def_shift & 0x0F) | (tb_code << 4)`
+/// into Byte 0 where `tb_code = terrain_0_to_4 + 5 * u8::from(blockaded)` (`0..=9`).
+/// Bit-identical to [`encode_rdur_cell`] when `terrain.is_none() && !blockaded`, and supports
+/// empty cells (`base == None`) carrying a terrain and/or blockade.
+#[inline]
+pub fn encode_rdur_cell_with_terrain(
+    base: Option<&UnitStats>,
+    dur: &UnitDur,
+    terrain: Option<TerrainKind>,
+    blockaded: bool,
+) -> [u8; RDUR_CHANNELS] {
+    let mut out = match base {
+        Some(b) => encode_rdur_cell(b, dur),
+        None => [0; RDUR_CHANNELS],
+    };
+    let tb_code = pack_terrain_blockade_nibble(terrain, blockaded);
+    out[0] = (out[0] & 0x0F) | (tb_code << 4);
+    out
+}
+
 // ── Split Hot / Cold SpellState (`Opus N14`) ─────────────────────────────────
 
 /// Cold spell state held behind `Arc<SpellColdState>` for copy-on-write sharing
@@ -945,6 +1063,12 @@ pub struct SpellState {
     pub n_spawn_grants: u8,
     /// Monotonic counter (`1..=255`) assigned to newly cast `LesserSpawn`/`Farspawn` grants.
     pub next_grant_order: u8,
+    /// Persistent singleton terrain cell per [`TerrainKind`] (`[Firestorm, Earthquake, Flood, Whirlwind]`; `NO_CELL` when absent).
+    pub terrains: [u8; NUM_TERRAINS],
+    /// Active `Blockade` hex bitboards indexed by caster side (`[side 0, side 1]`; cleared at start of caster's next turn).
+    pub blockades: [Bb; 2],
+    /// Per-side flag set on the turn `PickNecro(7)` (`NECRO_TERRAIN`) was chosen (blocks native `SpawnTerrain` on that turn only).
+    pub terrain_necro_just_picked: [bool; 2],
     /// Copy-on-write cold deck/hand state (`Arc::make_mut` on mutation).
     pub cold: Arc<SpellColdState>,
 }
@@ -963,6 +1087,9 @@ impl PartialEq for SpellState {
             && self.n_spawn_grants == other.n_spawn_grants
             && self.next_grant_order == other.next_grant_order
             && self.spawn_grants[..n] == other.spawn_grants[..m]
+            && self.terrains == other.terrains
+            && self.blockades == other.blockades
+            && self.terrain_necro_just_picked == other.terrain_necro_just_picked
             && self.cold == other.cold
     }
 }
@@ -1002,6 +1129,9 @@ impl SpellState {
             spawn_grants: [SpawnGrant::default(); MAX_SPAWN_GRANTS],
             n_spawn_grants: 0,
             next_grant_order: 0,
+            terrains: [NO_CELL; NUM_TERRAINS],
+            blockades: [0; 2],
+            terrain_necro_just_picked: [false; 2],
             cold: Arc::new(cold),
         }
     }
@@ -1031,8 +1161,64 @@ impl SpellState {
             spawn_grants: [SpawnGrant::default(); MAX_SPAWN_GRANTS],
             n_spawn_grants: 0,
             next_grant_order: 0,
+            terrains: [NO_CELL; NUM_TERRAINS],
+            blockades: [0; 2],
+            terrain_necro_just_picked: [false; 2],
             cold: Arc::new(cold),
         }
+    }
+
+    /// Union of both sides' active `Blockade` hex bitboards.
+    #[inline]
+    pub const fn all_blockades(&self) -> Bb {
+        self.blockades[0] | self.blockades[1]
+    }
+
+    /// Bitboard of all currently placed singleton terrain hexes.
+    #[inline]
+    pub fn terrains_bb(&self) -> Bb {
+        let mut bb: Bb = 0;
+        for &c in &self.terrains {
+            if (c as usize) < NUM_CELLS {
+                bb |= bit(c);
+            }
+        }
+        bb
+    }
+
+    /// Which singleton terrain occupies `cell`, if any.
+    #[inline]
+    pub const fn terrain_at(&self, cell: u8) -> Option<TerrainKind> {
+        if (cell as usize) >= NUM_CELLS {
+            return None;
+        }
+        let mut i = 0;
+        while i < NUM_TERRAINS {
+            if self.terrains[i] == cell {
+                return Some(TerrainKind::ALL[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// O(1) check whether any persistent terrain or blockade is currently on the board.
+    #[inline]
+    pub const fn has_any_terrain_or_blockade(&self) -> bool {
+        self.all_blockades() != 0
+            || self.terrains[0] != NO_CELL
+            || self.terrains[1] != NO_CELL
+            || self.terrains[2] != NO_CELL
+            || self.terrains[3] != NO_CELL
+    }
+
+    /// Clear all board-scoped terrains, blockades, and selection-turn terrain-necro flags
+    /// (called on `reset_board`).
+    #[inline]
+    pub fn clear_board_terrains_and_blockades(&mut self) {
+        self.terrains = [NO_CELL; NUM_TERRAINS];
+        self.blockades = [0; 2];
+        self.terrain_necro_just_picked = [false; 2];
     }
 
     #[inline]
@@ -1159,6 +1345,19 @@ impl SpellState {
         cold.pub_passed_cnt.swap(0, 1);
         let mut mana_drains = self.mana_drains;
         mana_drains.swap(0, 1);
+        let mut terrains = [NO_CELL; NUM_TERRAINS];
+        for (dst, &c) in terrains.iter_mut().zip(self.terrains.iter()) {
+            *dst = if c != NO_CELL && (c as usize) < NUM_CELLS {
+                rot(c as usize) as u8
+            } else {
+                c
+            };
+        }
+        let blockades = [rot_bb(self.blockades[1]), rot_bb(self.blockades[0])];
+        let terrain_necro_just_picked = [
+            self.terrain_necro_just_picked[1],
+            self.terrain_necro_just_picked[0],
+        ];
         Self {
             unit_durs,
             dmg_hi,
@@ -1170,6 +1369,9 @@ impl SpellState {
             spawn_grants,
             n_spawn_grants: n as u8,
             next_grant_order: self.next_grant_order,
+            terrains,
+            blockades,
+            terrain_necro_just_picked,
             cold: Arc::new(cold),
         }
     }
@@ -1270,6 +1472,9 @@ pub struct ObservableSpellView {
     pub turn_spawn_grant: Bb,
     pub spawn_grants: [SpawnGrant; MAX_SPAWN_GRANTS],
     pub n_spawn_grants: u8,
+    pub terrains: [u8; NUM_TERRAINS],
+    pub blockades: [Bb; 2], // [me, opp]
+    pub terrain_necro_just_picked: [bool; 2], // [me, opp]
 }
 
 impl PartialEq for ObservableSpellView {
@@ -1291,6 +1496,9 @@ impl PartialEq for ObservableSpellView {
             && self.turn_spawn_grant == other.turn_spawn_grant
             && self.n_spawn_grants == other.n_spawn_grants
             && self.spawn_grants[..n] == other.spawn_grants[..m]
+            && self.terrains == other.terrains
+            && self.blockades == other.blockades
+            && self.terrain_necro_just_picked == other.terrain_necro_just_picked
     }
 }
 
@@ -1320,6 +1528,12 @@ impl ObservableSpellView {
             turn_spawn_grant: sp.turn_spawn_grant,
             spawn_grants,
             n_spawn_grants: n as u8,
+            terrains: sp.terrains,
+            blockades: [sp.blockades[me], sp.blockades[opp]],
+            terrain_necro_just_picked: [
+                sp.terrain_necro_just_picked[me],
+                sp.terrain_necro_just_picked[opp],
+            ],
         }
     }
 
@@ -1403,6 +1617,26 @@ impl ObservableSpellView {
                     | (0x51A0_u64 << 48);
                 mix(a, b, w);
             }
+        }
+        if self.terrains != [NO_CELL; NUM_TERRAINS] || self.terrain_necro_just_picked != [false; 2]
+        {
+            let w = u64::from_le_bytes([
+                self.terrains[0],
+                self.terrains[1],
+                self.terrains[2],
+                self.terrains[3],
+                u8::from(self.terrain_necro_just_picked[0]),
+                u8::from(self.terrain_necro_just_picked[1]),
+                0x7E,
+                0x31,
+            ]);
+            mix(a, b, w);
+        }
+        if self.blockades[0] != 0 || self.blockades[1] != 0 {
+            mix(a, b, (self.blockades[0] as u64) ^ 0xB10C_0001_u64);
+            mix(a, b, ((self.blockades[0] >> 64) as u64) ^ 0xB10C_0002_u64);
+            mix(a, b, (self.blockades[1] as u64) ^ 0xB10C_0003_u64);
+            mix(a, b, ((self.blockades[1] >> 64) as u64) ^ 0xB10C_0004_u64);
         }
     }
 }
@@ -1491,6 +1725,9 @@ pub fn determinize_for_mover(sp: &SpellState, mover: u8, seed: u64) -> SpellStat
         spawn_grants,
         n_spawn_grants: n_grants as u8,
         next_grant_order: sp.next_grant_order,
+        terrains: sp.terrains,
+        blockades: sp.blockades,
+        terrain_necro_just_picked: sp.terrain_necro_just_picked,
         cold: Arc::new(cold),
     }
 }
@@ -1522,8 +1759,75 @@ impl DurCast {
     }
 }
 
+/// Operation tag for [`TerrainOp::op`]: `Normalize` spell removing a terrain.
+pub const TERRAIN_OP_NORMALIZE: u8 = 0;
+/// Operation tag for [`TerrainOp::op`]: native `SpawnTerrain` (0 cards, 0 mana).
+pub const TERRAIN_OP_NATIVE: u8 = 1;
+/// Operation tag for [`TerrainOp::op`]: matching single-terrain spell (`Firestorm`/`Earthquake`/`Flood`/`Whirlwind`).
+pub const TERRAIN_OP_SPELL: u8 = 2;
+/// Operation tag for [`TerrainOp::op`]: `Terraform` spell (`CastSpell3`).
+pub const TERRAIN_OP_TERRAFORM: u8 = 3;
+
+/// One declared terrain clear/placement operation in [`SpellTurnSpec`] (`4B`, `repr(C)`, align 1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(C)]
+pub struct TerrainOp {
+    /// `TerrainKind` (`0..=3`).
+    pub kind: u8,
+    /// `0 = Normalize`, `1 = NativeSpawnTerrain`, `2 = TerrainSpell`, `3 = Terraform`.
+    pub op: u8,
+    /// Destination hex `h_new` (or `h_old` for `Normalize`).
+    pub dst: u8,
+    /// Anchor unit cell (`NO_CELL` for `Normalize`).
+    pub anchor: u8,
+}
+
+const _: () = assert!(size_of::<TerrainOp>() == 4 && align_of::<TerrainOp>() == 1);
+
+impl TerrainOp {
+    pub const EMPTY: TerrainOp = TerrainOp {
+        kind: 0,
+        op: 0,
+        dst: 0,
+        anchor: 0,
+    };
+
+    #[inline]
+    pub const fn new(kind: TerrainKind, op: u8, dst: u8, anchor: u8) -> Self {
+        Self {
+            kind: kind as u8,
+            op,
+            dst,
+            anchor,
+        }
+    }
+
+    #[inline]
+    pub const fn terrain_kind(self) -> Option<TerrainKind> {
+        TerrainKind::from_u8(self.kind)
+    }
+
+    #[inline]
+    pub fn rotated(self) -> Self {
+        Self {
+            kind: self.kind,
+            op: self.op,
+            dst: if self.dst != NO_CELL && (self.dst as usize) < NUM_CELLS {
+                rot(self.dst as usize) as u8
+            } else {
+                self.dst
+            },
+            anchor: if self.anchor != NO_CELL && (self.anchor as usize) < NUM_CELLS {
+                rot(self.anchor as usize) as u8
+            } else {
+                self.anchor
+            },
+        }
+    }
+}
+
 /// Whole-turn spell declaration appended to [`crate::turn::TurnSpec`] (`repr(C)`, align 1,
-/// 59 bytes, all-zero default for spell-less turns).
+/// 101 bytes, all-zero default for spell-less turns).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct SpellTurnSpec {
@@ -1549,6 +1853,14 @@ pub struct SpellTurnSpec {
     pub pcb_money_spent_le: [u8; 2],
     /// Wave 2 (`M6`): little-endian `u32` bitmask of `start`'s friendly minions exiled during PCB.
     pub pcb_exiled_mask_le: [u8; 4],
+    /// Wave 3 (`#1605` §1.5): pre-PCB `CombatSpells` terrain ops (`0..n_cs_terrain`).
+    pub cs_terrain_ops: [TerrainOp; MAX_CS_TERRAIN_OPS],
+    /// Number of active entries in `cs_terrain_ops` (`0..=MAX_CS_TERRAIN_OPS`).
+    pub n_cs_terrain: u8,
+    /// Wave 3 (`#1605` §1.5): post-PCB `EndDurations` terrain ops (`0..n_end_terrain`).
+    pub end_terrain_ops: [TerrainOp; MAX_END_TERRAIN_OPS],
+    /// Number of active entries in `end_terrain_ops` (`0..=MAX_END_TERRAIN_OPS`).
+    pub n_end_terrain: u8,
 }
 
 const _: () = assert!(
@@ -1578,6 +1890,10 @@ impl SpellTurnSpec {
         pcb_cards: [0; 7],
         pcb_money_spent_le: [0; 2],
         pcb_exiled_mask_le: [0; 4],
+        cs_terrain_ops: [TerrainOp::EMPTY; MAX_CS_TERRAIN_OPS],
+        n_cs_terrain: 0,
+        end_terrain_ops: [TerrainOp::EMPTY; MAX_END_TERRAIN_OPS],
+        n_end_terrain: 0,
     };
 
     #[inline]
@@ -1621,6 +1937,8 @@ impl SpellTurnSpec {
             && self.pcb_exiled_mask_le[1] == 0
             && self.pcb_exiled_mask_le[2] == 0
             && self.pcb_exiled_mask_le[3] == 0
+            && self.n_cs_terrain == 0
+            && self.n_end_terrain == 0
     }
 
     #[inline]
@@ -1631,6 +1949,38 @@ impl SpellTurnSpec {
     #[inline]
     pub fn discards_slice(&self) -> &[u8] {
         &self.discards[..(self.n_discards as usize).min(MAX_VOLUNTARY_DISCARDS)]
+    }
+
+    #[inline]
+    pub fn cs_terrain_ops_slice(&self) -> &[TerrainOp] {
+        &self.cs_terrain_ops[..(self.n_cs_terrain as usize).min(MAX_CS_TERRAIN_OPS)]
+    }
+
+    #[inline]
+    pub fn end_terrain_ops_slice(&self) -> &[TerrainOp] {
+        &self.end_terrain_ops[..(self.n_end_terrain as usize).min(MAX_END_TERRAIN_OPS)]
+    }
+
+    /// Append a pre-PCB `CombatSpells` terrain op (capped at [`MAX_CS_TERRAIN_OPS`]).
+    pub fn push_cs_terrain_op(&mut self, op: TerrainOp) -> bool {
+        let n = self.n_cs_terrain as usize;
+        if n >= MAX_CS_TERRAIN_OPS {
+            return false;
+        }
+        self.cs_terrain_ops[n] = op;
+        self.n_cs_terrain += 1;
+        true
+    }
+
+    /// Append a post-PCB `EndDurations` terrain op (capped at [`MAX_END_TERRAIN_OPS`]).
+    pub fn push_end_terrain_op(&mut self, op: TerrainOp) -> bool {
+        let n = self.n_end_terrain as usize;
+        if n >= MAX_END_TERRAIN_OPS {
+            return false;
+        }
+        self.end_terrain_ops[n] = op;
+        self.n_end_terrain += 1;
+        true
     }
 
     /// Append a duration cast (capped at [`MAX_DUR_CASTS`]) and maintain canonical sorted order.
@@ -1667,6 +2017,14 @@ impl SpellTurnSpec {
             }
         }
         out.durs[..n].sort();
+        let n_cs = (out.n_cs_terrain as usize).min(MAX_CS_TERRAIN_OPS);
+        for op in &mut out.cs_terrain_ops[..n_cs] {
+            *op = op.rotated();
+        }
+        let n_end = (out.n_end_terrain as usize).min(MAX_END_TERRAIN_OPS);
+        for op in &mut out.end_terrain_ops[..n_end] {
+            *op = op.rotated();
+        }
         out
     }
 
@@ -1709,9 +2067,19 @@ impl SpellTurnSpec {
         if self.pick_offer > 2 {
             self.pick_offer = 0;
         }
+        let n_cs = (self.n_cs_terrain as usize).min(MAX_CS_TERRAIN_OPS);
+        self.n_cs_terrain = n_cs as u8;
+        for op in &mut self.cs_terrain_ops[n_cs..] {
+            *op = TerrainOp::EMPTY;
+        }
+        let n_end = (self.n_end_terrain as usize).min(MAX_END_TERRAIN_OPS);
+        self.n_end_terrain = n_end as u8;
+        for op in &mut self.end_terrain_ops[n_end..] {
+            *op = TerrainOp::EMPTY;
+        }
     }
 
-    /// Serialize to fixed `SPELL_TURN_SPEC_BYTES` (59B) raw little-endian bytes.
+    /// Serialize to fixed `SPELL_TURN_SPEC_BYTES` (101B) raw little-endian bytes.
     #[inline]
     pub fn to_bytes(&self) -> [u8; SPELL_TURN_SPEC_BYTES] {
         let mut out = [0u8; SPELL_TURN_SPEC_BYTES];
@@ -1740,16 +2108,39 @@ impl SpellTurnSpec {
         at += 2;
         out[at..at + 4].copy_from_slice(&self.pcb_exiled_mask_le);
         at += 4;
+        debug_assert_eq!(at, SPELL_TURN_SPEC_BYTES_W2);
+        for op in &self.cs_terrain_ops {
+            out[at] = op.kind;
+            out[at + 1] = op.op;
+            out[at + 2] = op.dst;
+            out[at + 3] = op.anchor;
+            at += 4;
+        }
+        out[at] = self.n_cs_terrain;
+        at += 1;
+        for op in &self.end_terrain_ops {
+            out[at] = op.kind;
+            out[at + 1] = op.op;
+            out[at + 2] = op.dst;
+            out[at + 3] = op.anchor;
+            at += 4;
+        }
+        out[at] = self.n_end_terrain;
+        at += 1;
         debug_assert_eq!(at, SPELL_TURN_SPEC_BYTES);
         out
     }
 
-    /// Deserialize from Wave-1 (`SPELL_TURN_SPEC_BYTES_W1` = 45B) or Wave-2
-    /// (`SPELL_TURN_SPEC_BYTES` = 59B) raw bytes with validation.
+    /// Deserialize from Wave-1 (`SPELL_TURN_SPEC_BYTES_W1` = 45B), Wave-2
+    /// (`SPELL_TURN_SPEC_BYTES_W2` = 59B), or Wave-3 (`SPELL_TURN_SPEC_BYTES` = 101B)
+    /// raw bytes with validation.
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
-        if b.len() != SPELL_TURN_SPEC_BYTES_W1 && b.len() != SPELL_TURN_SPEC_BYTES {
+        if b.len() != SPELL_TURN_SPEC_BYTES_W1
+            && b.len() != SPELL_TURN_SPEC_BYTES_W2
+            && b.len() != SPELL_TURN_SPEC_BYTES
+        {
             bail!(
-                "spell turn spec: expected {SPELL_TURN_SPEC_BYTES_W1} or {SPELL_TURN_SPEC_BYTES} bytes, got {}",
+                "spell turn spec: expected {SPELL_TURN_SPEC_BYTES_W1}, {SPELL_TURN_SPEC_BYTES_W2}, or {SPELL_TURN_SPEC_BYTES} bytes, got {}",
                 b.len()
             );
         }
@@ -1771,7 +2162,7 @@ impl SpellTurnSpec {
         s.pick_offer = b[at + 1];
         s.settle_random = b[at + 2];
         at += 3;
-        if b.len() == SPELL_TURN_SPEC_BYTES {
+        if b.len() >= SPELL_TURN_SPEC_BYTES_W2 {
             s.pcb_mode = b[at];
             at += 1;
             if s.pcb_mode > 1 {
@@ -1782,6 +2173,26 @@ impl SpellTurnSpec {
             s.pcb_money_spent_le.copy_from_slice(&b[at..at + 2]);
             at += 2;
             s.pcb_exiled_mask_le.copy_from_slice(&b[at..at + 4]);
+            at += 4;
+        }
+        if b.len() == SPELL_TURN_SPEC_BYTES {
+            for op in &mut s.cs_terrain_ops {
+                op.kind = b[at];
+                op.op = b[at + 1];
+                op.dst = b[at + 2];
+                op.anchor = b[at + 3];
+                at += 4;
+            }
+            s.n_cs_terrain = b[at];
+            at += 1;
+            for op in &mut s.end_terrain_ops {
+                op.kind = b[at];
+                op.op = b[at + 1];
+                op.dst = b[at + 2];
+                op.anchor = b[at + 3];
+                at += 4;
+            }
+            s.n_end_terrain = b[at];
         }
         if (s.n_durs as usize) > MAX_DUR_CASTS {
             bail!("spell turn spec: n_durs {} > {MAX_DUR_CASTS}", s.n_durs);
@@ -1795,6 +2206,18 @@ impl SpellTurnSpec {
         if s.pick_offer > 2 {
             bail!("spell turn spec: invalid pick_offer {}", s.pick_offer);
         }
+        if (s.n_cs_terrain as usize) > MAX_CS_TERRAIN_OPS {
+            bail!(
+                "spell turn spec: n_cs_terrain {} > {MAX_CS_TERRAIN_OPS}",
+                s.n_cs_terrain
+            );
+        }
+        if (s.n_end_terrain as usize) > MAX_END_TERRAIN_OPS {
+            bail!(
+                "spell turn spec: n_end_terrain {} > {MAX_END_TERRAIN_OPS}",
+                s.n_end_terrain
+            );
+        }
         for dc in s.durs_slice() {
             if SpellId::from_u8(dc.spell).is_none() {
                 bail!("spell turn spec: invalid dur spell id {}", dc.spell);
@@ -1806,6 +2229,24 @@ impl SpellTurnSpec {
         for &d in s.discards_slice() {
             if SpellId::from_u8(d).is_none() {
                 bail!("spell turn spec: invalid discard spell id {d}");
+            }
+        }
+        for op in s
+            .cs_terrain_ops_slice()
+            .iter()
+            .chain(s.end_terrain_ops_slice().iter())
+        {
+            if TerrainKind::from_u8(op.kind).is_none() {
+                bail!("spell turn spec: invalid terrain op kind {}", op.kind);
+            }
+            if op.op > TERRAIN_OP_TERRAFORM {
+                bail!("spell turn spec: invalid terrain op tag {}", op.op);
+            }
+            if (op.dst as usize) >= NUM_CELLS {
+                bail!("spell turn spec: invalid terrain op dst {}", op.dst);
+            }
+            if op.anchor != NO_CELL && (op.anchor as usize) >= NUM_CELLS {
+                bail!("spell turn spec: invalid terrain op anchor {}", op.anchor);
             }
         }
         Ok(s)
@@ -1911,15 +2352,18 @@ pub fn is_canonical_noop_cast(
 #[cfg(test)]
 mod tests {
     use super::{
-        determinize_for_mover, encode_rdur_cell, full_deck_counts, is_canonical_noop_cast,
-        multiset_total, DurCast, ObservableSpellView, PhiEval, SpawnGrant, SpellId, SpellState,
-        SpellTurnSpec, UnitDur, CAT3_SPELL_MASK, FULL_46_SPELL_MASK, SPELL_META,
-        SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1, WAVE1_SPELLS, WAVE1_SPELL_MASK,
-        WAVE2_SPELLS, WAVE2_SPELL_MASK,
+        determinize_for_mover, encode_rdur_cell, encode_rdur_cell_with_terrain, full_deck_counts,
+        is_canonical_noop_cast, multiset_total, pack_terrain_blockade_nibble, DurCast,
+        ObservableSpellView, PhiEval, SpawnGrant, SpellId, SpellState, SpellTurnSpec, TerrainOp,
+        UnitDur, BLOCKADE_SPELL_MASK, CAT2B_SPELL_MASK, CAT3_SPELL_MASK, FULL_46_SPELL_MASK,
+        SPELL_META, SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1, SPELL_TURN_SPEC_BYTES_W2,
+        TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
+        WAVE1_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELLS, WAVE2_SPELL_MASK, WAVE3_SPELLS,
+        WAVE3_SPELL_MASK,
     };
     use crate::bitboard::bit;
-    use crate::map::{rot, rot_bb};
-    use crate::units::{Attack, UnitDef};
+    use crate::map::{rot, rot_bb, NO_CELL};
+    use crate::units::{Attack, TerrainKind, UnitDef};
 
     #[test]
     fn taxonomy_46_counts_and_wave1_mask() {
@@ -2168,9 +2612,10 @@ mod tests {
         assert_eq!(r.spawn_grants[1].cell, rot(9) as u8);
         assert_eq!(r.spawn_grants[1].reach, 2);
 
-        // SpellTurnSpec 45B W1 + 59B W2 wire compatibility & is_empty().
+        // SpellTurnSpec 45B W1 + 59B W2 + 101B W3 wire compatibility & is_empty().
         assert_eq!(SPELL_TURN_SPEC_BYTES_W1, 45);
-        assert_eq!(SPELL_TURN_SPEC_BYTES, 59);
+        assert_eq!(SPELL_TURN_SPEC_BYTES_W2, 59);
+        assert_eq!(SPELL_TURN_SPEC_BYTES, 101);
         let mut spec = SpellTurnSpec::EMPTY;
         assert!(spec.is_empty());
         spec.pcb_mode = 1;
@@ -2178,13 +2623,16 @@ mod tests {
         spec.set_pcb_money_spent(7);
         spec.set_pcb_exiled_mask(0b10101);
         assert!(!spec.is_empty());
-        let raw59 = spec.to_bytes();
-        let dec59 = SpellTurnSpec::from_bytes(&raw59).expect("59B roundtrip");
+        let raw101 = spec.to_bytes();
+        let dec101 = SpellTurnSpec::from_bytes(&raw101).expect("101B roundtrip");
+        assert_eq!(dec101, spec);
+        assert_eq!(dec101.pcb_money_spent(), 7);
+        assert_eq!(dec101.pcb_exiled_mask(), 0b10101);
+        let raw59 = &raw101[..SPELL_TURN_SPEC_BYTES_W2];
+        let dec59 = SpellTurnSpec::from_bytes(raw59).expect("59B W2 compat");
         assert_eq!(dec59, spec);
-        assert_eq!(dec59.pcb_money_spent(), 7);
-        assert_eq!(dec59.pcb_exiled_mask(), 0b10101);
 
-        // Legacy 45B W1 slice decodes cleanly with zeroed PCB fields.
+        // Legacy 45B W1 slice decodes cleanly with zeroed PCB/terrain fields.
         let mut w1 = SpellTurnSpec::EMPTY;
         w1.use_mana_well = 1;
         w1.push_dur(DurCast::new(SpellId::Shield, 3));
@@ -2195,5 +2643,130 @@ mod tests {
         assert_eq!(dec45.pcb_cards, [0; 7]);
         assert_eq!(dec45.pcb_money_spent(), 0);
         assert_eq!(dec45.pcb_exiled_mask(), 0);
+        assert_eq!(dec45.n_cs_terrain, 0);
+        assert_eq!(dec45.n_end_terrain, 0);
+    }
+
+    #[test]
+    fn wave3_masks_terrains_blockades_dur21_and_101b_spec() {
+        assert_eq!(CAT2B_SPELL_MASK.count_ones(), 6);
+        assert_eq!(BLOCKADE_SPELL_MASK.count_ones(), 1);
+        assert_eq!(WAVE3_SPELL_MASK.count_ones(), 26);
+        assert_eq!(multiset_total(&full_deck_counts(CAT2B_SPELL_MASK)), 12);
+        assert_eq!(multiset_total(&full_deck_counts(BLOCKADE_SPELL_MASK)), 2);
+        assert_eq!(multiset_total(&full_deck_counts(WAVE3_SPELL_MASK)), 68);
+        for sp in WAVE3_SPELLS {
+            assert!(sp.is_wave3());
+        }
+        assert_eq!(SpellId::Firestorm.terrain_kind(), Some(TerrainKind::Firestorm));
+        assert_eq!(SpellId::Earthquake.terrain_kind(), Some(TerrainKind::Earthquake));
+        assert_eq!(SpellId::Flood.terrain_kind(), Some(TerrainKind::Flood));
+        assert_eq!(SpellId::Whirlwind.terrain_kind(), Some(TerrainKind::Whirlwind));
+        assert_eq!(SpellId::Normalize.terrain_kind(), None);
+        assert_eq!(SpellId::Terraform.terrain_kind(), None);
+
+        // dur21 Byte 0 packing (#1621 M5.3): tb_code = terrain_0_to_4 + 5 * blockaded (0..=9).
+        assert_eq!(pack_terrain_blockade_nibble(None, false), 0);
+        assert_eq!(pack_terrain_blockade_nibble(Some(TerrainKind::Firestorm), false), 1);
+        assert_eq!(pack_terrain_blockade_nibble(Some(TerrainKind::Whirlwind), false), 4);
+        assert_eq!(pack_terrain_blockade_nibble(None, true), 5);
+        assert_eq!(pack_terrain_blockade_nibble(Some(TerrainKind::Firestorm), true), 6);
+        assert_eq!(pack_terrain_blockade_nibble(Some(TerrainKind::Whirlwind), true), 9);
+
+        let base = UnitDef::new(4, 2, 5, 5, 2, 2, false, true, false, false).to_unit_stats();
+        let mut dur = UnitDur::EMPTY;
+        dur.apply_spell(&base, SpellId::Shield);
+        let plain = encode_rdur_cell(&base, &dur);
+        let no_tb = encode_rdur_cell_with_terrain(Some(&base), &dur, None, false);
+        assert_eq!(no_tb, plain, "bit-identical when no terrain/blockade");
+        let on_fire = encode_rdur_cell_with_terrain(
+            Some(&base),
+            &dur,
+            Some(TerrainKind::Firestorm),
+            false,
+        );
+        assert_eq!(on_fire[0], 0x11, "Shield(1) + Firestorm(1<<4) = 0x11");
+        assert_eq!(&on_fire[1..], &plain[1..]);
+        let empty_both = encode_rdur_cell_with_terrain(
+            None,
+            &UnitDur::EMPTY,
+            Some(TerrainKind::Flood),
+            true,
+        );
+        assert_eq!(empty_both, [(3 + 5) << 4, 0, 0, 0]);
+
+        // SpellState terrains, blockades, terrain_necro_just_picked: rotation, obs hash, determinizer.
+        let mut sp = SpellState::new(WAVE3_SPELL_MASK, true, 0x3333);
+        let obs0 = ObservableSpellView::from_spell_state(&sp, 0);
+        let (mut ha0, mut hb0) = (7u64, 13u64);
+        obs0.mix_into_hash(&mut ha0, &mut hb0);
+
+        sp.terrains[TerrainKind::Firestorm.index()] = 12;
+        sp.terrains[TerrainKind::Flood.index()] = 25;
+        sp.blockades[0] = bit(12); // E1: same hex as Firestorm!
+        sp.blockades[1] = bit(30);
+        sp.terrain_necro_just_picked = [true, false];
+        assert_eq!(sp.terrain_at(12), Some(TerrainKind::Firestorm));
+        assert_eq!(sp.terrain_at(25), Some(TerrainKind::Flood));
+        assert_eq!(sp.terrain_at(30), None);
+        assert_eq!(sp.terrains_bb(), bit(12) | bit(25));
+        assert_eq!(sp.all_blockades(), bit(12) | bit(30));
+
+        let obs1 = ObservableSpellView::from_spell_state(&sp, 0);
+        let (mut ha1, mut hb1) = (7u64, 13u64);
+        obs1.mix_into_hash(&mut ha1, &mut hb1);
+        assert_ne!((ha0, hb0), (ha1, hb1));
+
+        let det = determinize_for_mover(&sp, 0, 0x9999);
+        assert_eq!(det.terrains, sp.terrains);
+        assert_eq!(det.blockades, sp.blockades);
+        assert_eq!(det.terrain_necro_just_picked, sp.terrain_necro_just_picked);
+
+        let r = sp.rotated();
+        assert_eq!(r.terrains[TerrainKind::Firestorm.index()], rot(12) as u8);
+        assert_eq!(r.terrains[TerrainKind::Flood.index()], rot(25) as u8);
+        assert_eq!(r.terrains[TerrainKind::Earthquake.index()], NO_CELL);
+        assert_eq!(r.blockades, [rot_bb(bit(30)), rot_bb(bit(12))]);
+        assert_eq!(r.terrain_necro_just_picked, [false, true]);
+        assert_eq!(r.rotated(), sp);
+
+        // 101B SpellTurnSpec with cs_terrain_ops and end_terrain_ops roundtrips and rotates.
+        let mut s3 = SpellTurnSpec::EMPTY;
+        assert!(s3.is_empty());
+        assert!(s3.push_cs_terrain_op(TerrainOp::new(
+            TerrainKind::Firestorm,
+            TERRAIN_OP_NORMALIZE,
+            12,
+            NO_CELL,
+        )));
+        assert!(s3.push_end_terrain_op(TerrainOp::new(
+            TerrainKind::Flood,
+            TERRAIN_OP_NATIVE,
+            20,
+            19,
+        )));
+        assert!(s3.push_end_terrain_op(TerrainOp::new(
+            TerrainKind::Earthquake,
+            TERRAIN_OP_SPELL,
+            22,
+            21,
+        )));
+        assert!(s3.push_end_terrain_op(TerrainOp::new(
+            TerrainKind::Whirlwind,
+            TERRAIN_OP_TERRAFORM,
+            24,
+            23,
+        )));
+        assert!(!s3.is_empty());
+        s3.canonicalize();
+        let raw = s3.to_bytes();
+        assert_eq!(raw.len(), 101);
+        assert_eq!(SpellTurnSpec::from_bytes(&raw).unwrap(), s3);
+        let sr = s3.rotated();
+        assert_eq!(sr.cs_terrain_ops[0].dst, rot(12) as u8);
+        assert_eq!(sr.cs_terrain_ops[0].anchor, NO_CELL);
+        assert_eq!(sr.end_terrain_ops[0].dst, rot(20) as u8);
+        assert_eq!(sr.end_terrain_ops[0].anchor, rot(19) as u8);
+        assert_eq!(sr.rotated(), s3);
     }
 }

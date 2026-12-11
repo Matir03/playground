@@ -32,7 +32,7 @@ use minions_engine::latgen::{
 use minions_engine::lattice::RootedParams;
 use minions_engine::map::{idx, N as MAP_N, NO_CELL, NUM_CELLS};
 use minions_engine::spells::{
-    SpellId, SpellState, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK,
+    SpellId, SpellState, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
 };
 use minions_engine::stepsp::{
     apply_t1x, money_probe, parse_eval_necros, parse_eval_rosters, parse_t1x_pairs,
@@ -41,8 +41,8 @@ use minions_engine::stepsp::{
 };
 use minions_engine::tier1::T1Params;
 use minions_engine::units::{
-    Attack, NecroSpec, Unit, UnitDef, UnitTable, BUYABLE, MAX_ROSTER_SLOTS, NECRO_BASIC,
-    NUM_BUYABLE,
+    Attack, NecroSpec, TerrainKind, Unit, UnitDef, UnitTable, ADV_NECRO_FULL_NAMES, BUYABLE,
+    MAX_ROSTER_SLOTS, NECRO_BASIC, NUM_BUYABLE,
 };
 use playground_core::Game;
 use playground_model_client::RemoteModelClient;
@@ -4497,14 +4497,26 @@ fn parse_diff_unit_def(uval: &JsonValue) -> Result<UnitDef> {
     let spwn = uval["spawn"].as_bool().unwrap_or(false);
     let flurry = uval["flurry"].as_bool().unwrap_or(false);
     let blink = uval["blink"].as_bool().unwrap_or(false);
+    let mut ts_mask = 0u8;
+    if let Some(arr) = uval["terrain_spawn"].as_array() {
+        for tv in arr {
+            if let Some(name) = tv.as_str() {
+                if let Some(kind) = TerrainKind::from_name(name) {
+                    ts_mask |= kind.flag2_bit();
+                }
+            }
+        }
+    }
     let atk = parse_diff_attack(&uval["attack"])?;
     Ok(match atk {
         Attack::Damage(d) => UnitDef::new(cost, rebate, d, def, spd, rng, lumb, fly, pers, spwn)
             .with_keywords(flurry, blink)
-            .with_ward(ward),
+            .with_ward(ward)
+            .with_terrain_mask(ts_mask),
         Attack::Unsummon(k) => {
             UnitDef::new_unsummon_k(cost, rebate, k, def, spd, rng, lumb, fly, pers, spwn, blink)
                 .with_ward(ward)
+                .with_terrain_mask(ts_mask)
         }
     })
 }
@@ -4563,7 +4575,9 @@ fn build_diff_state(case: &JsonValue) -> Result<(MinionsState, DiffUnitMeta)> {
     let init = &case["init"];
     let seed = case["seed"].as_u64().unwrap_or(0);
     let wave = case["wave"].as_u64().unwrap_or(1);
-    let active_mask = if wave >= 2 {
+    let active_mask = if wave >= 3 {
+        WAVE3_SPELL_MASK
+    } else if wave >= 2 {
         WAVE2_SPELL_MASK
     } else {
         WAVE1_SPELL_MASK
@@ -4711,6 +4725,39 @@ fn build_diff_state(case: &JsonValue) -> Result<(MinionsState, DiffUnitMeta)> {
         init["mana_drains"]["yellow"].as_u64().unwrap_or(0) as u8,
         init["mana_drains"]["blue"].as_u64().unwrap_or(0) as u8,
     ];
+    if let Some(t_obj) = init
+        .get("terrain")
+        .or_else(|| init.get("terrains"))
+        .and_then(JsonValue::as_object)
+    {
+        for kind in TerrainKind::ALL {
+            if let Some(hv) = t_obj.get(kind.name()) {
+                if let Some(hs) = hv.as_str() {
+                    sp.terrains[kind.index()] = parse_diff_hex(hs)?;
+                }
+            }
+        }
+    }
+    if let Some(b_obj) = init["blockades"].as_object() {
+        for (s_idx, col) in [(0usize, "yellow"), (1usize, "blue")] {
+            if let Some(arr) = b_obj.get(col).and_then(JsonValue::as_array) {
+                for hv in arr {
+                    let hs = hv
+                        .as_str()
+                        .ok_or_else(|| anyhow!("expected blockade hex string"))?;
+                    sp.blockades[s_idx] |= bit(parse_diff_hex(hs)?);
+                }
+            }
+        }
+    }
+    if let Some(b) = init["terrain_necro_just_picked"].as_bool() {
+        sp.terrain_necro_just_picked[side as usize] = b;
+    } else if let Some(obj) = init["terrain_necro_just_picked"].as_object() {
+        sp.terrain_necro_just_picked = [
+            obj.get("yellow").and_then(JsonValue::as_bool).unwrap_or(false),
+            obj.get("blue").and_then(JsonValue::as_bool).unwrap_or(false),
+        ];
+    }
     {
         let c = sp.cold_mut();
         c.hands[0] = parse_diff_hand(&init["hands"]["yellow"])?;
@@ -4718,6 +4765,22 @@ fn build_diff_state(case: &JsonValue) -> Result<(MinionsState, DiffUnitMeta)> {
     }
     state.spells_enabled = true;
     state.spells = Some(Box::new(sp));
+    if let Some(np_obj) = init["necro_pick_pending"].as_object() {
+        let p0 = np_obj
+            .get("yellow")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let p1 = np_obj
+            .get("blue")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        state = state.with_necro_pick_pending([p0, p1]);
+    }
+    if let Some(nu_obj) = init["necros_used"].as_object() {
+        let u0 = nu_obj.get("yellow").and_then(JsonValue::as_u64).unwrap_or(0) as u8;
+        let u1 = nu_obj.get("blue").and_then(JsonValue::as_u64).unwrap_or(0) as u8;
+        state = state.with_necros_used([u0, u1]);
+    }
 
     for (cell, team, unit, dmg, exhausted, attacked, moved) in placed {
         state.cells[cell as usize] = encode_cell(team, unit);
@@ -4786,6 +4849,83 @@ fn parse_diff_move(
                 target2,
             })
         }
+        "cast3" => {
+            let sp_name = aval["spell"].as_str().unwrap_or("");
+            let sp = SpellId::from_name(sp_name).ok_or_else(|| {
+                anyhow!("case {case_id} turn {t_idx} act {a_idx}: unknown spell '{sp_name}'")
+            })?;
+            let target = parse_diff_hex(
+                aval["target_hex"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing target_hex"))?,
+            )?;
+            let target2_str = aval["target2_hex"]
+                .as_str()
+                .or_else(|| aval["dest_hex"].as_str())
+                .ok_or_else(|| {
+                    anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing target2_hex/dest_hex")
+                })?;
+            let target2 = parse_diff_hex(target2_str)?;
+            let arg = if let Some(tname) = aval["terrain"].as_str() {
+                TerrainKind::from_name(tname).ok_or_else(|| {
+                    anyhow!("case {case_id} turn {t_idx} act {a_idx}: unknown terrain '{tname}'")
+                })? as u8
+            } else {
+                aval["arg"].as_u64().ok_or_else(|| {
+                    anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing terrain/arg for cast3")
+                })? as u8
+            };
+            Ok(MinionsMove::CastSpell3 {
+                spell: sp,
+                target,
+                target2,
+                arg,
+            })
+        }
+        "spawn_terrain" => {
+            let unit_str = aval["unit_hex"]
+                .as_str()
+                .or_else(|| aval["source_hex"].as_str())
+                .or_else(|| aval["from_hex"].as_str())
+                .ok_or_else(|| {
+                    anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing unit_hex/source_hex")
+                })?;
+            let unit = parse_diff_hex(unit_str)?;
+            let dst_str = aval["dest_hex"]
+                .as_str()
+                .or_else(|| aval["dst_hex"].as_str())
+                .or_else(|| aval["to_hex"].as_str())
+                .ok_or_else(|| {
+                    anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing dest_hex/dst_hex")
+                })?;
+            let dst = parse_diff_hex(dst_str)?;
+            let terrain = if let Some(tname) = aval["terrain"].as_str() {
+                TerrainKind::from_name(tname).ok_or_else(|| {
+                    anyhow!("case {case_id} turn {t_idx} act {a_idx}: unknown terrain '{tname}'")
+                })? as u8
+            } else {
+                aval["terrain"].as_u64().ok_or_else(|| {
+                    anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing terrain")
+                })? as u8
+            };
+            Ok(MinionsMove::SpawnTerrain { unit, terrain, dst })
+        }
+        "pick_necro" => {
+            let slot = if let Some(s) = aval["slot"].as_u64() {
+                s as u8
+            } else if let Some(name) = aval["necro"].as_str() {
+                let lower = name.trim().to_ascii_lowercase();
+                ADV_NECRO_FULL_NAMES
+                    .iter()
+                    .position(|&n| n == lower)
+                    .ok_or_else(|| {
+                        anyhow!("case {case_id} turn {t_idx} act {a_idx}: unknown necro '{name}'")
+                    })? as u8
+            } else {
+                bail!("case {case_id} turn {t_idx} act {a_idx}: missing slot/necro for pick_necro");
+            };
+            Ok(MinionsMove::PickNecro(slot))
+        }
         "discard" => {
             let sp_name = aval["spell"].as_str().unwrap_or("");
             let sp = SpellId::from_name(sp_name).ok_or_else(|| {
@@ -4805,6 +4945,19 @@ fn parse_diff_move(
                     .ok_or_else(|| anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing to_hex"))?,
             )?;
             Ok(MinionsMove::Move { from, to })
+        }
+        "cycle" => {
+            let arr = aval["cells"]
+                .as_array()
+                .ok_or_else(|| anyhow!("case {case_id} turn {t_idx} act {a_idx}: missing cells"))?;
+            let mut cyc = Vec::with_capacity(arr.len());
+            for hv in arr {
+                let hs = hv.as_str().ok_or_else(|| {
+                    anyhow!("case {case_id} turn {t_idx} act {a_idx}: bad cycle hex")
+                })?;
+                cyc.push(parse_diff_hex(hs)?);
+            }
+            Ok(MinionsMove::cycle(&cyc))
         }
         "attack" => {
             let from = parse_diff_hex(
@@ -5037,6 +5190,45 @@ fn verify_diff_snapshot(
         rust_units == seen_cells,
         "case {case_id} {label}: unit count mismatch rust={rust_units} py={seen_cells}"
     );
+    if let Some(t_obj) = snap
+        .get("terrain")
+        .or_else(|| snap.get("terrains"))
+        .and_then(JsonValue::as_object)
+    {
+        for kind in TerrainKind::ALL {
+            let exp_cell = match t_obj.get(kind.name()).and_then(JsonValue::as_str) {
+                Some(hs) => parse_diff_hex(hs)?,
+                None => NO_CELL,
+            };
+            let got_cell = sp.terrains[kind.index()];
+            ensure!(
+                got_cell == exp_cell,
+                "case {case_id} {label}: terrain[{}] mismatch rust={} py={}",
+                kind.name(),
+                got_cell,
+                exp_cell
+            );
+        }
+    }
+    if let Some(b_obj) = snap["blockades"].as_object() {
+        for (s_idx, col) in [(0usize, "yellow"), (1usize, "blue")] {
+            let mut exp_bb = 0u128;
+            if let Some(arr) = b_obj.get(col).and_then(JsonValue::as_array) {
+                for hv in arr {
+                    let hs = hv
+                        .as_str()
+                        .ok_or_else(|| anyhow!("case {case_id} {label}: bad blockade hex"))?;
+                    exp_bb |= bit(parse_diff_hex(hs)?);
+                }
+            }
+            ensure!(
+                sp.blockades[s_idx] == exp_bb,
+                "case {case_id} {label}: blockades[{col}] mismatch rust={:#x} py={:#x}",
+                sp.blockades[s_idx],
+                exp_bb
+            );
+        }
+    }
     Ok(())
 }
 
@@ -5098,7 +5290,7 @@ fn run_spell_diff() -> Result<()> {
                     state.spells.as_deref().is_some_and(|s| s.inf_mana),
                 );
                 state = Minions::apply(&state, &mv);
-                if kind == "cast" || kind == "cast2" {
+                if kind == "cast" || kind == "cast2" || kind == "cast3" {
                     if let Some(exp_m) = aval["mana_after"].as_i64() {
                         let got_m = state.spells.as_deref().map_or(0, |s| s.mana);
                         ensure!(
