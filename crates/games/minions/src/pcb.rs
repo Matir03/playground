@@ -12,7 +12,7 @@
 use std::array::from_fn;
 use std::collections::VecDeque;
 
-use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
+use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
 use crate::game::{
     Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MAX_CYCLE, PHASE_ATTACK, PHASE_SPAWN,
     REACH_BALL,
@@ -91,12 +91,16 @@ pub struct PcbUnit {
     pub native_spawn: bool,
     pub flying: bool,
     pub banner_ok: bool,
+    /// True iff this friendly unit carries `ImpendingDoom` (`doom_count() > 0`), which triggers
+    /// `destroy_doomed_leaving_unit` on `Exile` (death + enemy rebate / `Undying` revive) instead
+    /// of silent exile/blink refund (`#1655` Merge Advisory + `#1620 M9`).
+    pub doomed: bool,
     pub can_move: bool,
     /// True iff this unit is forced to stay at `pos` (cannot move, shift, portal, or exile).
     pub forced_stay: bool,
     /// Walk-reachable hexes in `PHASE_ATTACK` (excluding `e_keep`). `bit(pos)` if `in_combat || !can_move`.
     pub reach_0: Bb,
-    /// Hexes this unit may enter via shift or portal (`FULL & !e_keep` if flying else `FULL & !(e_keep | water)`).
+    /// Hexes this unit may enter via shift or portal (`FULL & !(e_keep | blocked_enter_bb_for_stats(&eff))`).
     pub enter_bb: Bb,
 }
 
@@ -105,6 +109,7 @@ pub struct PcbUnit {
 pub struct PcbCtx {
     pub e_keep: Bb,
     pub water: Bb,
+    pub blockades: Bb,
     pub units: Vec<PcbUnit>,
     pub necro_idx: Option<usize>,
     pub necro_orig: u8,
@@ -119,6 +124,11 @@ pub struct PcbCtx {
     pub avail_0: u32,
     pub unit_cost: [u16; NUM_BUYABLE],
     pub type_flying: [bool; NUM_UNITS],
+    /// Hexes a freshly spawned unit of type `t` may legally spawn/enter (`filter_spawn_bb_for`).
+    pub type_spawn_enter_bb: [Bb; NUM_UNITS],
+    /// Hexes any unit of type `t` (fresh OR existing, incl. E3 staying on terrain after buff
+    /// expiry and buffed movers) may legally occupy on the final post-combat board (`#1621 M1.3`).
+    pub type_allowed_final_bb: [Bb; NUM_UNITS],
     pub type_occupied: [bool; NUM_UNITS],
     pub can_buy: [bool; NUM_BUYABLE],
     pub forced_spawns: [u8; NUM_CELLS],
@@ -145,6 +155,8 @@ impl PcbCtx {
         let me = s_cs.side;
         let e_keep = s_cs.side_bb(1 - me);
         let water = s_cs.water;
+        let blockades = s_cs.all_blockades();
+        let has_tb = s_cs.has_any_terrain_or_blockade();
         let allow_spawn = !s_cs.spawn_locked;
 
         // Collect `base`'s friendly minions in ascending cell order for `pcb_exiled_mask`.
@@ -233,14 +245,23 @@ impl PcbCtx {
             let attacked = (p & ATTACKED) != 0;
             let exhausted = (p & EXHAUSTED) != 0;
             let can_move = s_cs.can_move_piece(pos);
-            let enter_bb = if eff.flying { fly_enter } else { ground_enter };
+            let enter_bb = if !has_tb {
+                if eff.flying {
+                    fly_enter
+                } else {
+                    ground_enter
+                }
+            } else {
+                FULL & !(e_keep | s_cs.blocked_enter_bb_for_stats(&eff))
+            };
             let reach_0 = if in_combat || !can_move {
                 bit(pos)
             } else {
-                let pass = if eff.flying { FULL } else { ground_enter };
-                reachable(bit(pos), eff.speed, pass) & !e_keep
+                s_cs.move_reach_raw(pos) & !e_keep
             };
             let banner_ok = s_cs.banner_count_at(pos as usize) < 3;
+            let doomed = s_cs.spells_enabled && s_cs.unit_dur_at(pos).doom_count() > 0;
+            let can_exile_u = allow_exile && !is_necro && !doomed;
             let forced_stay = if is_necro {
                 in_combat || !can_move
             } else {
@@ -248,7 +269,7 @@ impl PcbCtx {
                     && eff_repo == 0
                     && (budget.c_retreat == 0 || !attacked)
                     && eff_portal == 0
-                    && !allow_exile
+                    && !can_exile_u
             };
 
             let u_idx = units.len();
@@ -266,10 +287,11 @@ impl PcbCtx {
                 in_combat,
                 attacked,
                 exhausted,
-                has_blink: eff.blink,
+                has_blink: eff.blink && !doomed,
                 native_spawn: eff.spawn,
                 flying: eff.flying,
                 banner_ok,
+                doomed,
                 can_move,
                 forced_stay,
                 reach_0,
@@ -352,11 +374,15 @@ impl PcbCtx {
 
         let mut unit_cost = [0u16; NUM_BUYABLE];
         let mut type_flying = [false; NUM_UNITS];
+        let mut type_spawn_enter_bb = [0 as Bb; NUM_UNITS];
         let mut type_occupied = [false; NUM_UNITS];
         let mut can_buy = [false; NUM_BUYABLE];
         type_occupied[0] = true;
         if let Some(ni) = necro_idx {
             type_flying[0] = units[ni].flying;
+            type_spawn_enter_bb[0] = units[ni].enter_bb;
+        } else {
+            type_spawn_enter_bb[0] = FULL & !(e_keep | water | blockades);
         }
         for u in BUYABLE {
             let slot = u.reinforcement_slot().unwrap();
@@ -366,13 +392,27 @@ impl PcbCtx {
                 let st = s_cs.buyable_stats(u);
                 unit_cost[slot] = st.cost;
                 type_flying[u.index()] = st.flying;
+                type_spawn_enter_bb[u.index()] = if !has_tb {
+                    if st.flying {
+                        fly_enter
+                    } else {
+                        ground_enter
+                    }
+                } else {
+                    s_cs.filter_spawn_bb_for(me, u, FULL & !e_keep)
+                };
                 can_buy[slot] = s_cs.can_buy(me, u);
             }
+        }
+        let mut type_allowed_final_bb = type_spawn_enter_bb;
+        for u in &units {
+            type_allowed_final_bb[u.utype.index()] |= bit(u.pos) | u.enter_bb;
         }
 
         Self {
             e_keep,
             water,
+            blockades,
             units,
             necro_idx,
             necro_orig,
@@ -387,6 +427,8 @@ impl PcbCtx {
             avail_0: s_cs.avail[me as usize],
             unit_cost,
             type_flying,
+            type_spawn_enter_bb,
+            type_allowed_final_bb,
             type_occupied,
             can_buy,
             forced_spawns,
@@ -446,11 +488,12 @@ impl PcbCtx {
 
     #[inline]
     fn spawn_enter_bb(&self, utype: Unit) -> Bb {
-        if self.type_flying[utype.index()] {
-            FULL & !self.e_keep
-        } else {
-            FULL & !(self.e_keep | self.water)
-        }
+        self.type_spawn_enter_bb[utype.index()]
+    }
+
+    #[inline]
+    fn can_exile_unit(&self, i: usize) -> bool {
+        self.allow_exile && !self.units[i].is_necro && !self.units[i].doomed
     }
 
     #[inline]
@@ -832,7 +875,7 @@ fn compile_plan_to_moves(
             }
             let anchor_hex = actor_pos_e[ai];
             let d = dist(anchor_hex, f.spawn_hex);
-            if has(ctx.water, f.spawn_hex) || has(ctx.e_keep, f.spawn_hex) {
+            if !has(ctx.spawn_enter_bb(Unit::ZOMBIE), f.spawn_hex) {
                 return Err("pre-walk raise zombie terrain illegal");
             }
             match f.cover {
@@ -900,7 +943,7 @@ fn compile_plan_to_moves(
             // Early exile in Phase A (only if this unit anchors no spawns).
             if ep.exiled && ep.pre_shifts.len == 0 && ep.post_shifts.len == 0 && anchor_rem[i] == 0
             {
-                if !ctx.allow_exile {
+                if !ctx.can_exile_unit(i) {
                     return Err("exile disallowed");
                 }
                 let not_in_portal = plan
@@ -1231,7 +1274,7 @@ fn compile_plan_to_moves(
             {
                 continue;
             }
-            if !ctx.allow_exile || ctx.units[i].is_necro {
+            if !ctx.can_exile_unit(i) {
                 return Err("illegal exile");
             }
             let cur = actor_pos_e[i];
@@ -1539,7 +1582,7 @@ fn compile_plan_to_moves(
                     if !has(ctx.spawn_enter_bb(f.utype), f.spawn_hex) {
                         return Err("spawn terrain illegal");
                     }
-                } else if has(ctx.water, f.spawn_hex) || has(ctx.e_keep, f.spawn_hex) {
+                } else if !has(ctx.spawn_enter_bb(Unit::ZOMBIE), f.spawn_hex) {
                     return Err("raise zombie terrain illegal");
                 }
 
@@ -2054,8 +2097,8 @@ fn compute_cover_masks(
     exclude_unit: Option<usize>,
 ) -> CoverMasks {
     let mut m = CoverMasks::default();
-    let non_enemy = FULL & !ctx.e_keep;
-    let non_enemy_land = non_enemy & !ctx.water;
+    let non_enemy = FULL & !(ctx.e_keep | ctx.blockades);
+    let raise_enter = ctx.spawn_enter_bb(Unit::ZOMBIE);
 
     for (i, u) in ctx.units.iter().enumerate() {
         if u.exhausted || exclude_unit == Some(i) {
@@ -2080,7 +2123,7 @@ fn compute_cover_masks(
         }
         adj &= non_enemy;
         d2_all &= non_enemy;
-        d2_only &= non_enemy_land;
+        d2_only &= raise_enter;
         if is_free_spawner {
             m.free_all |= adj;
             if fp != NO_CELL {
@@ -2097,11 +2140,11 @@ fn compute_cover_masks(
             }
         }
         if !u.is_necro {
-            let pre_adj = (REACH_BALL[u.pos as usize][1] & !bit(u.pos)) & non_enemy_land;
-            m.raise_d1 |= (adj & non_enemy_land) | pre_adj;
+            let pre_adj = (REACH_BALL[u.pos as usize][1] & !bit(u.pos)) & raise_enter;
+            m.raise_d1 |= (adj & raise_enter) | pre_adj;
             if u.banner_ok {
                 let pre_d2 =
-                    (REACH_BALL[u.pos as usize][2] & !REACH_BALL[u.pos as usize][1]) & non_enemy_land;
+                    (REACH_BALL[u.pos as usize][2] & !REACH_BALL[u.pos as usize][1]) & raise_enter;
                 m.raise_d2 |= pre_d2;
             }
         }
@@ -2117,7 +2160,7 @@ fn compute_cover_masks(
         let is_free_spawner = u.native_spawn || ((spawn_grant_mask & (1u128 << i)) != 0);
         let b1 = (REACH_BALL[ah as usize][1] & !bit(ah)) & non_enemy;
         let b2 = (REACH_BALL[ah as usize][2] & !bit(ah)) & non_enemy;
-        let b2_only = (REACH_BALL[ah as usize][2] & !REACH_BALL[ah as usize][1]) & non_enemy_land;
+        let b2_only = (REACH_BALL[ah as usize][2] & !REACH_BALL[ah as usize][1]) & raise_enter;
         if is_free_spawner {
             m.free_all |= b1;
             m.free_fixed |= b1;
@@ -2132,7 +2175,7 @@ fn compute_cover_masks(
             }
         }
         if !u.is_necro {
-            m.raise_d1 |= b1 & non_enemy_land;
+            m.raise_d1 |= b1 & raise_enter;
         }
     }
     m
@@ -2304,7 +2347,7 @@ fn solve_single_type(
     let mut blink_pot = 0u8;
     for &wi in w_indices {
         let u = &ctx.units[wi];
-        if u.has_blink && !u.exhausted && ctx.allow_exile && !u.forced_stay {
+        if u.has_blink && !u.exhausted && ctx.can_exile_unit(wi) && !u.forced_stay {
             blink_pot = blink_pot.saturating_add(1);
         }
     }
@@ -2400,7 +2443,7 @@ fn solve_single_type(
         if weights.allow_blink_respawn
             && u.has_blink
             && !u.exhausted
-            && ctx.allow_exile
+            && ctx.can_exile_unit(wi)
             && ctx.allow_spawn
             && !u.forced_stay
         {
@@ -2488,7 +2531,7 @@ fn solve_single_type(
 
         // Unmatched edge `U(i) -> unm_snk`: exile (complete) or uncommitted stay / exile (partial).
         if is_complete {
-            if !u.forced_stay && ctx.allow_exile {
+            if !u.forced_stay && ctx.can_exile_unit(wi) {
                 let bb = u.has_blink && !u.exhausted;
                 let ex_cost = if bb { 5 } else { 15 };
                 mcmf.add_edge(
@@ -2533,7 +2576,7 @@ fn solve_single_type(
                     },
                 );
                 non_forced_unmatched_cap += 1;
-            } else if ctx.allow_exile {
+            } else if ctx.can_exile_unit(wi) {
                 let bb = u.has_blink && !u.exhausted;
                 mcmf.add_edge(
                     u_base + i,
@@ -3163,7 +3206,7 @@ fn build_and_compile_plans(
                         }
                     }
                     if !found_esc {
-                        if ctx.allow_exile && !ctx.units[i].forced_stay && !ctx.units[i].is_necro {
+                        if ctx.can_exile_unit(i) && !ctx.units[i].forced_stay {
                             existing[i].exiled = true;
                             existing[i].uncommitted = false;
                             existing[i].blink_bounced =
@@ -3946,7 +3989,7 @@ fn solve_zero_portal_fixed(
             }
             r |= u.reach_0 & back;
         }
-        if !is_complete || ctx.allow_exile {
+        if !is_complete || ctx.can_exile_unit(i) {
             r |= u.reach_0;
         }
         if r.count_ones() == 1 {
@@ -5129,6 +5172,7 @@ fn solve_spawn_existing_portal(
             native_spawn: false,
             flying: ctx.type_flying[t1.index()],
             banner_ok: false,
+            doomed: false,
             can_move: false,
             forced_stay: false,
             reach_0: bit(hb),
@@ -5276,7 +5320,7 @@ fn relocate_uncommitted_conflicts(
             let esc = free.trailing_zeros() as u8;
             ep.walk_hex = esc;
             claimed |= bit(esc);
-        } else if ctx.allow_exile && !ctx.units[i].forced_stay && !ctx.units[i].is_necro {
+        } else if ctx.can_exile_unit(i) && !ctx.units[i].forced_stay {
             ep.exiled = true;
             ep.uncommitted = false;
             ep.blink_bounced = ctx.units[i].has_blink && !ctx.units[i].exhausted;
@@ -5300,7 +5344,7 @@ fn can_fresh_spawn_type(ctx: &PcbCtx, t: Unit) -> bool {
     }
     ctx.allow_exile
         && ctx.units.iter().any(|u| {
-            !u.is_necro && u.utype == t && u.has_blink && !u.exhausted && !u.forced_stay
+            !u.is_necro && !u.doomed && u.utype == t && u.has_blink && !u.exhausted && !u.forced_stay
         })
 }
 
@@ -5399,8 +5443,8 @@ fn fast_validate(
         if necro_final == Some(c) {
             return Err("spawn overlaps necro");
         }
-        if has(ctx.water, c) && !ctx.type_flying[code as usize] {
-            return Err("ground unit on water");
+        if !has(ctx.type_allowed_final_bb[code as usize], c) {
+            return Err("unit cannot occupy terrain/water/blockade");
         }
         s_mask |= bit(c);
         s_cnt[code as usize] = s_cnt[code as usize].saturating_add(1);
@@ -5416,11 +5460,16 @@ fn fast_validate(
 
     // Forced pre-commit units must not be contradicted.
     let mut w_cnt = [0u8; NUM_UNITS];
-    for u in &ctx.units {
+    let mut non_exilable_cnt = [0u8; NUM_UNITS];
+    for (i, u) in ctx.units.iter().enumerate() {
         if u.is_necro {
             continue;
         }
         w_cnt[u.utype.index()] = w_cnt[u.utype.index()].saturating_add(1);
+        if !ctx.can_exile_unit(i) {
+            non_exilable_cnt[u.utype.index()] =
+                non_exilable_cnt[u.utype.index()].saturating_add(1);
+        }
         if u.forced_stay {
             if is_complete {
                 if spawns[u.pos as usize] != u.utype.0 {
@@ -5437,8 +5486,8 @@ fn fast_validate(
     for t in 1..NUM_UNITS {
         let s = s_cnt[t];
         let w = w_cnt[t];
-        if is_complete && !ctx.allow_exile && s < w {
-            return Err("cannot reduce unit count without exile");
+        if is_complete && s < non_exilable_cnt[t] {
+            return Err("cannot reduce non-exilable unit count");
         }
         if s > w {
             if !ctx.allow_spawn {
@@ -5845,9 +5894,11 @@ mod tests {
         PHASE_SPAWN,
     };
     use crate::map::{dist, idx, N, NUM_CELLS};
-    use crate::spells::{SpellId, SpellState, WAVE2_SPELL_MASK};
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK};
     use crate::turn::{offset_index, NO_MOVE};
-    use crate::units::{Unit, UnitDef, UnitTable, FLAG2_BLINK, NECRO_MOUNTED, NUM_BUYABLE};
+    use crate::units::{
+        TerrainKind, Unit, UnitDef, UnitTable, FLAG2_BLINK, NECRO_MOUNTED, NUM_BUYABLE,
+    };
 
     /// Build a clean canonical (`side = 0`, `PHASE_ATTACK`, `!spawn_locked`) Wave-2 test board.
     fn make_wave2_state(money: u16, reinf_z: u8, hand: &[(SpellId, u8)], mana: i8) -> MinionsState {
@@ -6756,7 +6807,7 @@ mod tests {
                     let cand = rng.gen_range(0..NUM_CELLS as u8);
                     if !has(ctx.e_keep, cand) && cand != nf && sp[cand as usize] == 0 {
                         let u = Unit(rng.gen_range(1..=5u8));
-                        if !has(ctx.water, cand) || ctx.type_flying[u.index()] {
+                        if has(ctx.spawn_enter_bb(u), cand) {
                             sp[cand as usize] = u.0;
                         }
                     }
@@ -6953,5 +7004,288 @@ mod tests {
             "X2 regression: infeasible partial pcb_feasible with NECRO_MOUNTED + 8 minions + 2x Portal/Spawn/Repo took {dt_ms:.2} ms (limit < 10 ms)"
         );
         eprintln!("[x2_bench] infeasible partial 2-portal mounted-necro: {dt_ms:.2} ms");
+    }
+
+    /// Build a clean Full-46 test state (`side = 0`, `PHASE_ATTACK`, `!spawn_locked`).
+    fn make_full46_state(
+        active_mask: u64,
+        money: u16,
+        reinf_z: u8,
+        hand: &[(SpellId, u8)],
+        mana: i8,
+    ) -> MinionsState {
+        let mut s = make_wave2_state(money, reinf_z, hand, mana);
+        if let Some(sp) = s.spells.as_deref_mut() {
+            sp.cold_mut().active_mask = active_mask;
+        }
+        s
+    }
+
+    /// Wave 3 `pcb.rs`: all 4 terrain entry filters (`Firestorm`, `Earthquake`, `Flood`, `Whirlwind`)
+    /// AND `Blockade` (blocking BOTH ground & flying walk/shift/spawn/`RaiseZombie`)!
+    #[test]
+    fn w3_pcb_all_four_terrains_and_blockade_filters() {
+        let mut s = make_full46_state(
+            WAVE3_SPELL_MASK,
+            10,
+            4,
+            &[(SpellId::Reposition, 2), (SpellId::RaiseZombie, 2)],
+            4,
+        );
+        let mut defs = [UnitDef::EMPTY; 24];
+        // UnitDef::new(cost, rebate, attack_dmg, defense, speed, range, lumbering, flying, persistent, spawn)
+        defs[0] = UnitDef::new(2, 1, 2, 4, 1, 1, false, false, false, false); // def>=4 -> Firestorm ok
+        defs[1] = UnitDef::new(2, 1, 2, 2, 2, 1, false, false, false, false); // spd>=2 -> Earthquake ok
+        defs[2] = UnitDef::new(2, 1, 2, 2, 2, 1, false, true, false, false); // flying -> Flood ok
+        defs[3] = UnitDef::new(2, 1, 2, 2, 1, 1, false, false, true, false); // persistent -> Whirlwind ok
+        s.roster = UnitTable::intern(&defs);
+        s.avail[0] = u32::MAX;
+        s.water = 0;
+
+        let n0 = idx(3, 3);
+        let n1 = idx(6, 6);
+        let c_fire = idx(4, 3);
+        let c_eq = idx(3, 4);
+        let c_flood = idx(2, 3);
+        let c_whirl = idx(3, 2);
+        let c_blk = idx(4, 2);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, n1);
+        place(&mut s, 0, Unit::ZOMBIE, idx(2, 2)); // RaiseZombie anchor adj to c_flood & c_whirl
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.terrains[TerrainKind::Firestorm.index()] = c_fire;
+            sp.terrains[TerrainKind::Earthquake.index()] = c_eq;
+            sp.terrains[TerrainKind::Flood.index()] = c_flood;
+            sp.terrains[TerrainKind::Whirlwind.index()] = c_whirl;
+            sp.blockades[1] |= bit(c_blk);
+        }
+
+        let ctx = PcbCtx::new(&s, &s, 0, false);
+        let nm = offset_index(n0, n0).unwrap();
+
+        // Matching unit types CAN spawn onto their matching terrains!
+        for (cell, u) in [
+            (c_fire, Unit::slot(0)),
+            (c_eq, Unit::slot(1)),
+            (c_flood, Unit::slot(2)),
+            (c_whirl, Unit::slot(3)),
+        ] {
+            let mut sp = [0u8; NUM_CELLS];
+            sp[idx(2, 2) as usize] = Unit::ZOMBIE.0;
+            sp[cell as usize] = u.0;
+            assert!(
+                pcb_feasible_complete_checked(&s, &ctx, nm, &sp),
+                "expected {u:?} to legally spawn onto terrain cell {cell}"
+            );
+        }
+
+        // Zombie (def=1, spd=1, !flying, !persistent) CANNOT spawn or RaiseZombie onto ANY of the 4 terrains or Blockade!
+        for bad_cell in [c_fire, c_eq, c_flood, c_whirl, c_blk] {
+            let mut sp = [0u8; NUM_CELLS];
+            sp[idx(2, 2) as usize] = Unit::ZOMBIE.0;
+            sp[bad_cell as usize] = Unit::ZOMBIE.0;
+            assert!(
+                !pcb_feasible(&ctx, nm, &sp, true),
+                "Zombie must be rejected on terrain/blockade cell {bad_cell}"
+            );
+        }
+
+        // Even a FLYING unit CANNOT spawn onto `Blockade`!
+        let mut sp_fly_blk = [0u8; NUM_CELLS];
+        sp_fly_blk[idx(2, 2) as usize] = Unit::ZOMBIE.0;
+        sp_fly_blk[c_blk as usize] = Unit::slot(2).0;
+        assert!(!pcb_feasible(&ctx, nm, &sp_fly_blk, true));
+    }
+
+    /// `#1621 M1.3`: E3 (existing unit standing on terrain after buff expiry stays & leaves cleanly)
+    /// AND buffed mover (`Shield` unlocking `Firestorm` for a `def=1` Zombie!).
+    #[test]
+    fn w3_pcb_e3_staying_on_terrain_and_buffed_mover() {
+        let mut s = make_full46_state(WAVE3_SPELL_MASK, 6, 2, &[(SpellId::Reposition, 1)], 2);
+        s.water = 0;
+        let n0 = idx(1, 1);
+        let n1 = idx(6, 6);
+        let c_fire = idx(3, 3);
+        let c_adj = idx(2, 3);
+        let c_exit = idx(4, 3);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, n1);
+        place(&mut s, 0, Unit::ZOMBIE, c_fire); // E3: Zombie (def=1) already on Firestorm!
+        s.spells.as_deref_mut().unwrap().terrains[TerrainKind::Firestorm.index()] = c_fire;
+
+        let ctx = PcbCtx::new(&s, &s, 0, false);
+        let nm = offset_index(n0, n0).unwrap();
+
+        // 1. E3: staying on Firestorm is LEGAL!
+        let mut sp_stay = [0u8; NUM_CELLS];
+        sp_stay[c_fire as usize] = Unit::ZOMBIE.0;
+        assert!(pcb_feasible_complete_checked(&s, &ctx, nm, &sp_stay));
+
+        // 2. E3: walking OUT of Firestorm onto plain `c_exit` is LEGAL!
+        let mut sp_exit = [0u8; NUM_CELLS];
+        sp_exit[c_exit as usize] = Unit::ZOMBIE.0;
+        assert!(pcb_feasible_complete_checked(&s, &ctx, nm, &sp_exit));
+
+        // 3. Buffed mover: Skeleton (`def = 2`) at `c_adj` with `Shield` (`+2 -> def = 4`) CAN enter `Firestorm`!
+        let mut s_buf = make_full46_state(WAVE3_SPELL_MASK, 6, 0, &[], 0);
+        s_buf.water = 0;
+        place(&mut s_buf, 0, Unit::NECROMANCER, n0);
+        place(&mut s_buf, 1, Unit::NECROMANCER, n1);
+        place(&mut s_buf, 0, Unit::SKELETON, c_adj);
+        let sk_base = s_buf.stats_for(0, Unit::SKELETON);
+        {
+            let sp = s_buf.spells.as_deref_mut().unwrap();
+            sp.terrains[TerrainKind::Firestorm.index()] = c_fire;
+            sp.unit_durs[c_adj as usize].apply_spell(&sk_base, SpellId::Shield);
+            sp.refresh_has_any_dur();
+        }
+        assert!(s_buf.effective_stats_at(c_adj).defense >= 4);
+        let ctx_buf = PcbCtx::new(&s_buf, &s_buf, 0, false);
+        let mut sp_enter = [0u8; NUM_CELLS];
+        sp_enter[c_fire as usize] = Unit::SKELETON.0;
+        assert!(pcb_feasible_complete_checked(&s_buf, &ctx_buf, nm, &sp_enter));
+    }
+
+    /// Wave 5 `Sticky` in `pcb.rs`: surviving enemy `Sticky` pins `reach_0` to `bit(pos)` (while
+    /// permitting `Reposition` to plain, NOT onto `Earthquake`), and bans spawning onto
+    /// `Earthquake & dilate(enemy_sticky_bb)` (`game.rs:2325`)!
+    #[test]
+    fn w5_pcb_sticky_pin_and_sticky_earthquake_spawn_ban() {
+        let mut s = make_full46_state(FULL_46_SPELL_MASK, 10, 2, &[(SpellId::Reposition, 1)], 2);
+        s.water = 0;
+        let n1 = idx(6, 6);
+        let c_warg = idx(2, 3);
+        let c_sticky_e = idx(3, 3);
+        // Find a cell adjacent to BOTH `c_warg` and `c_sticky_e`, and place `n0` adjacent to `c_eq`!
+        let common_nb = dilate(bit(c_warg)) & dilate(bit(c_sticky_e));
+        let mut nb_iter = cells(common_nb);
+        let c_eq = nb_iter.next().expect("common neighbor 1");
+        let c_plain = nb_iter.next().expect("common neighbor 2");
+        let n0 = cells(dilate(bit(c_eq)) & !(bit(c_warg) | bit(c_sticky_e) | bit(c_plain) | bit(n1)))
+            .next()
+            .expect("necro adj to c_eq");
+        assert_eq!(dist(c_warg, c_sticky_e), 1);
+        assert_eq!(dist(c_eq, c_sticky_e), 1);
+        assert_eq!(dist(n0, c_eq), 1);
+        assert_eq!(dist(c_warg, c_plain), 1);
+
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, n1);
+        place(&mut s, 0, Unit::WARG, c_warg);
+        place(&mut s, 1, Unit::ZOMBIE, c_sticky_e);
+        let e_base = s.stats_for(1, Unit::ZOMBIE);
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.terrains[TerrainKind::Earthquake.index()] = c_eq;
+            sp.unit_durs[c_sticky_e as usize].apply_spell(&e_base, SpellId::Sticky);
+            sp.refresh_has_any_dur();
+        }
+
+        let ctx = PcbCtx::new(&s, &s, 0, false);
+        let wi = ctx.units.iter().position(|u| u.pos == c_warg).unwrap();
+        // Sticky enemy pins Warg's `reach_0` to `bit(c_warg)`!
+        assert_eq!(ctx.units[wi].reach_0, bit(c_warg));
+
+        let nm = offset_index(n0, n0).unwrap();
+        // 1. Warg CAN `Reposition` onto plain `c_plain` (1 Repo card)!
+        let mut sp_plain = [0u8; NUM_CELLS];
+        sp_plain[c_plain as usize] = Unit::WARG.0;
+        let par = pcb_enumerate_pareto(&s, &ctx, nm, &sp_plain);
+        assert_eq!(par.len(), 1);
+        assert_eq!(par[0].counts[CAT3_REPO], 1);
+
+        // 2. Warg CANNOT `Reposition` onto `Earthquake` while pinned (`speed = 0 < 2`)!
+        let mut sp_eq_move = [0u8; NUM_CELLS];
+        sp_eq_move[c_eq as usize] = Unit::WARG.0;
+        assert!(!pcb_feasible(&ctx, nm, &sp_eq_move, true));
+
+        // 3. Fresh `Warg` (`base speed = 3 >= 2`) CANNOT spawn onto `Earthquake` adjacent to enemy `Sticky`!
+        let mut sp_eq_spawn = [0u8; NUM_CELLS];
+        sp_eq_spawn[c_warg as usize] = Unit::WARG.0;
+        sp_eq_spawn[c_eq as usize] = Unit::WARG.0;
+        assert!(!pcb_feasible(&ctx, nm, &sp_eq_spawn, true));
+
+        // 4. Once enemy `Sticky` is dead (absent from `s_cs`), Warg is un-pinned AND fresh Warg CAN spawn onto `Earthquake`!
+        let mut s_killed = s.clone();
+        s_killed.cells[c_sticky_e as usize] = 0;
+        s_killed.spells.as_deref_mut().unwrap().unit_durs[c_sticky_e as usize].clear_friendly();
+        let ctx_k = PcbCtx::new(&s_killed, &s_killed, 0, false);
+        assert!(pcb_feasible_complete_checked(&s_killed, &ctx_k, nm, &sp_eq_spawn));
+    }
+
+    /// Wave 5 `ImpendingDoom` & 3-banner cap in `pcb.rs` (`#1655` Merge Advisory + `#1620 M9`):
+    /// - Doomed friendly minion (even with `blink`!) CANNOT be exiled/blink-bounced in PCB.
+    /// - Minion carrying 3 Wave-5 banners (`Taunt` + `Sticky` + `Undying`) has `banner_ok == false`.
+    #[test]
+    fn w5_pcb_doomed_unit_exile_blink_guard_and_banner_cap() {
+        let mut s = make_full46_state(
+            FULL_46_SPELL_MASK,
+            0,
+            0,
+            &[(SpellId::LesserSpawn, 1), (SpellId::Farspawn, 1)],
+            4,
+        );
+        let mut defs = [UnitDef::EMPTY; 24];
+        // Slot 0 = blink minion; Slot 1 = non-spawner minion (for 3-banner test)!
+        defs[0] = UnitDef::new(3, 1, 2, 2, 1, 1, false, false, false, false).with_keywords(false, true);
+        defs[1] = UnitDef::new(2, 1, 2, 2, 1, 1, false, false, false, false);
+        s.roster = UnitTable::intern(&defs);
+        s.avail[0] = u32::MAX;
+        s.water = 0;
+
+        let n0 = idx(1, 1);
+        let n1 = idx(6, 6);
+        let c_doom = idx(0, 5);
+        let c_b3 = idx(4, 3);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, n1);
+        place(&mut s, 0, Unit::slot(0), c_doom);
+        place(&mut s, 0, Unit::slot(1), c_b3);
+        let st0 = s.stats_for(0, Unit::slot(0));
+        let st1 = s.stats_for(0, Unit::slot(1));
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.unit_durs[c_doom as usize].apply_spell(&st0, SpellId::ImpendingDoom);
+            sp.unit_durs[c_b3 as usize].apply_spell(&st1, SpellId::Taunt);
+            sp.unit_durs[c_b3 as usize].apply_spell(&st1, SpellId::Sticky);
+            sp.unit_durs[c_b3 as usize].apply_spell(&st1, SpellId::Undying);
+            sp.refresh_has_any_dur();
+        }
+        assert_eq!(s.banner_count_at(c_b3 as usize), 3);
+
+        let ctx = PcbCtx::new(&s, &s, 0, true);
+        let di = ctx.units.iter().position(|u| u.pos == c_doom).unwrap();
+        let bi = ctx.units.iter().position(|u| u.pos == c_b3).unwrap();
+        assert!(ctx.units[di].doomed);
+        assert!(!ctx.units[di].has_blink);
+        assert!(!ctx.units[bi].banner_ok);
+
+        let nm = offset_index(n0, n0).unwrap();
+        // Attempting to exile the doomed unit (leaving only `c_b3` on board) MUST be rejected!
+        let mut sp_exiled = [0u8; NUM_CELLS];
+        sp_exiled[c_b3 as usize] = Unit::slot(1).0;
+        assert!(!pcb_feasible(&ctx, nm, &sp_exiled, true));
+
+        // Attempting to blink-respawn the doomed unit next to `n0` MUST ALSO be rejected!
+        let mut sp_blink = [0u8; NUM_CELLS];
+        sp_blink[idx(2, 1) as usize] = Unit::slot(0).0;
+        sp_blink[c_b3 as usize] = Unit::slot(1).0;
+        assert!(!pcb_feasible(&ctx, nm, &sp_blink, true));
+
+        // Keeping the doomed unit on board IS legal!
+        let mut sp_keep = [0u8; NUM_CELLS];
+        sp_keep[c_doom as usize] = Unit::slot(0).0;
+        sp_keep[c_b3 as usize] = Unit::slot(1).0;
+        assert!(pcb_feasible_complete_checked(&s, &ctx, nm, &sp_keep));
+
+        // `c_b3` has 3 Wave-5 banners and is NOT a native spawner -> CANNOT anchor `LesserSpawn` / `Farspawn` onto `idx(5, 3)`!
+        // (Pin `c_doom` in combat so `c_doom` cannot walk to `c_b3` and anchor `idx(5, 3)`!)
+        let mut s_reinf = s.clone();
+        s_reinf.reinforcements[0][0] = 1;
+        let ctx_r = PcbCtx::new(&s_reinf, &s_reinf, bit(c_doom), false);
+        let mut sp_far = sp_keep;
+        sp_far[idx(5, 3) as usize] = Unit::ZOMBIE.0;
+        assert!(!pcb_feasible(&ctx_r, nm, &sp_far, true));
     }
 }

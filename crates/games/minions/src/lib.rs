@@ -56,6 +56,7 @@ pub mod sweep;
 pub mod t2nnue;
 pub mod t2route;
 pub mod tally;
+pub mod terrain_solve;
 pub mod tier1;
 pub mod tree_save;
 pub mod tree_serve;

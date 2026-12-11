@@ -1,0 +1,3134 @@
+//! Wave 3 Combat Terrain Solver (`|T_0| <= 4` Bounded-FPT), Pareto Terrain Card Source Selection,
+//! and Unified `EndDurations` Topological Ordering (`#1605` §2 + Carbon FINAL JUDGE `#1621 M2, M3, M6, M7`).
+//!
+//! ## Paradigm-1 Scope Note (`#1621 M7`)
+//! Per `SpellTerrainOrder.lean` Theorem F2c (`L41`, multi-pre-act placement is NP-hard),
+//! `Stage::EndDurations` `Blockade`/`TerrainPlace` casts are kept strictly post-PCB ready-anchor
+//! (`O(1)`, 100% sound per Theorem F1 `L31`), without backward coupling into `CombatMoves`/`pcb.rs`.
+//! `SpellPipelineComplete.lean` Hooks `(c)` (`L13007`), `(d)` (`L13178`), and `(f)` (`L13597`) are
+//! explicitly bounded completeness approximations outside Wave-3 Paradigm-1 scope.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::bitboard::{bit, cells, has, reachable, Bb, FULL};
+use crate::game::{Minions, MinionsMove, MinionsState, EXHAUSTED};
+use crate::legal::{decide, DestCommit, Fate, Plan, Query, Reason, Root, Verdict};
+use crate::map::{dist, rot, NEIGHBORS, NO_CELL, NUM_CELLS};
+use crate::spells::{
+    DurCast, SpellId, SpellTurnSpec, TerrainOp, NUM_SPELLS, TERRAIN_OP_NATIVE,
+    TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
+};
+use crate::turn::{
+    attack_part_combat_only, combat_fixpoint_step, init_combat_tracker, offset_index,
+    CombatFixpointTracker, TurnSpec, MOVE_DEST, MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY,
+    TARGET_UNSUMMON,
+};
+use crate::units::{Attack, TerrainKind, Unit, NUM_TERRAINS};
+use playground_core::Game;
+
+pub use crate::turn::realize_combat_with_cspell;
+
+// ── M6: Pareto Terrain Card Source Selection ──────────────────────────────────
+
+/// Canonical source to place or relocate terrain `kind` onto empty plain `dst`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TerrainSource {
+    /// `TERRAIN_OP_NATIVE` (1), `TERRAIN_OP_SPELL` (2), or `TERRAIN_OP_TERRAFORM` (3).
+    pub op: u8,
+    /// Anchor unit cell (`dist(anchor, dst) == 1`).
+    pub anchor: u8,
+    /// Cards spent (`0` for `Native`, `1` for `MatchingSpell` or `Terraform`).
+    pub cards: u8,
+    /// Raw mana cost without `ManaWell` (`0` for `Native`/`MatchingSpell`, `1 + ward` for `Terraform`).
+    pub raw_mana: u8,
+    /// Effective `Phi` drop (`0` for `Native`, `1` for `MatchingSpell` or under `inf_mana`,
+    /// `2 + ward` for `Terraform` without `inf_mana`).
+    pub phi_cost: u8,
+    /// True iff `anchor` is an enemy unit (relevant for `Terraform` Ward surcharge).
+    pub enemy_anchor: bool,
+    /// True iff this source requires hoisting `ManaWell` to `t = 0` to be `Phi`-affordable.
+    pub needs_mana_well: bool,
+}
+
+impl TerrainSource {
+    /// Convert this source into a concrete [`TerrainOp`] for `(kind, dst)`.
+    #[inline]
+    pub const fn to_terrain_op(self, kind: TerrainKind, dst: u8) -> TerrainOp {
+        TerrainOp::new(kind, self.op, dst, self.anchor)
+    }
+}
+
+/// Pareto-minimal card/native source(s) for placing terrain `kind` at `dst` (`#1621 M6`).
+///
+/// Dominance rules:
+/// - `Native` (`0` cards, `0M`) strictly dominates spending any card -> `primary = Some(Native)`,
+///   `alt_terraform = None`.
+/// - Friendly `Terraform` (`1` card, `1M`) strictly dominates enemy-Ward `Terraform`.
+/// - When BOTH `MatchingSpell(kind)` (`1` card, `0M`) AND friendly `Terraform` (`1` card, `1M`)
+///   are in hand and `Phi`-affordable, BOTH Pareto alternatives are returned
+///   (`primary = Some(MatchingSpell)`, `alt_terraform = Some(Terraform)`) for `S0_ALT_CARD` (`slot 97`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TerrainSourcePareto {
+    pub primary: Option<TerrainSource>,
+    pub alt_terraform: Option<TerrainSource>,
+}
+
+impl TerrainSourcePareto {
+    /// Return all Pareto-minimal sources (`0`, `1`, or `2` items).
+    pub fn as_vec(&self) -> Vec<TerrainSource> {
+        let mut out = Vec::with_capacity(2);
+        if let Some(p) = self.primary {
+            out.push(p);
+        }
+        if let Some(a) = self.alt_terraform {
+            out.push(a);
+        }
+        out
+    }
+}
+
+/// Convert a concrete [`TerrainOp`] into its atomic [`MinionsMove`].
+#[inline]
+pub fn terrain_op_to_move(op: TerrainOp) -> Result<MinionsMove, &'static str> {
+    let kind = op.terrain_kind().ok_or("invalid terrain kind")?;
+    match op.op {
+        TERRAIN_OP_NORMALIZE => Ok(MinionsMove::CastSpell {
+            spell: SpellId::Normalize,
+            target: op.dst,
+        }),
+        TERRAIN_OP_NATIVE => Ok(MinionsMove::SpawnTerrain {
+            unit: op.anchor,
+            terrain: kind as u8,
+            dst: op.dst,
+        }),
+        TERRAIN_OP_SPELL => Ok(MinionsMove::CastSpell2 {
+            spell: SpellId::from_terrain_kind(kind),
+            target: op.anchor,
+            target2: op.dst,
+        }),
+        TERRAIN_OP_TERRAFORM => Ok(MinionsMove::CastSpell3 {
+            spell: SpellId::Terraform,
+            target: op.anchor,
+            target2: op.dst,
+            arg: kind as u8,
+        }),
+        _ => Err("invalid terrain op tag"),
+    }
+}
+
+/// Select Pareto-minimal source(s) to place terrain `kind` at `dst` on `state` given explicit
+/// remaining hand counts, current `Phi` budget (`mana + rem_hand_size`), `inf_mana` flag, and
+/// whether `ManaWell` can be hoisted (`#1621 M6`).
+pub fn select_terrain_sources(
+    state: &MinionsState,
+    kind: TerrainKind,
+    dst: u8,
+    rem_hand: &[u8; NUM_SPELLS],
+    phi_budget: i32,
+    has_inf_mana: bool,
+    can_hoist_mana_well: bool,
+) -> TerrainSourcePareto {
+    if !state.spells_enabled || !state.is_empty_plain(dst) {
+        return TerrainSourcePareto::default();
+    }
+    let Some(sp) = state.spells.as_deref() else {
+        return TerrainSourcePareto::default();
+    };
+    let me = state.side;
+    let active = sp.cold.active_mask;
+    let necro_banned = sp.terrain_necro_just_picked[me as usize];
+
+    let mut native_anchor = NO_CELL;
+    let mut friendly_anchor = NO_CELL;
+    let mut enemy_anchor: Option<(u8, u8)> = None; // (ward, cell)
+
+    for &nb in &NEIGHBORS[dst as usize] {
+        if nb == NO_CELL {
+            continue;
+        }
+        let Some((sd, u)) = state.piece_at(nb) else {
+            continue;
+        };
+        if (state.pstate[nb as usize] & EXHAUSTED) != 0 {
+            continue;
+        }
+        if sd == me {
+            if friendly_anchor == NO_CELL || nb < friendly_anchor {
+                friendly_anchor = nb;
+            }
+            let native_ok = state.unit_def_for(me, u).can_spawn_terrain(kind)
+                && !(u == Unit::NECROMANCER && necro_banned);
+            if native_ok && (native_anchor == NO_CELL || nb < native_anchor) {
+                native_anchor = nb;
+            }
+        } else {
+            let w = state.effective_stats_at(nb).ward;
+            if enemy_anchor.is_none_or(|(bw, bc)| (w, nb) < (bw, bc)) {
+                enemy_anchor = Some((w, nb));
+            }
+        }
+    }
+
+    // 1. Native (`0` cards, `0M`) strictly dominates spending any card.
+    if native_anchor != NO_CELL {
+        return TerrainSourcePareto {
+            primary: Some(TerrainSource {
+                op: TERRAIN_OP_NATIVE,
+                anchor: native_anchor,
+                cards: 0,
+                raw_mana: 0,
+                phi_cost: 0,
+                enemy_anchor: false,
+                needs_mana_well: false,
+            }),
+            alt_terraform: None,
+        };
+    }
+
+    // 2. Matching single-terrain spell (`1` card, `0M`, requires ready friendly anchor).
+    let match_spell = SpellId::from_terrain_kind(kind);
+    let has_match_spell =
+        (active & match_spell.bit()) != 0 && rem_hand[match_spell.index()] > 0;
+    let matching_opt = if has_match_spell && friendly_anchor != NO_CELL && phi_budget >= 1 {
+        Some(TerrainSource {
+            op: TERRAIN_OP_SPELL,
+            anchor: friendly_anchor,
+            cards: 1,
+            raw_mana: 0,
+            phi_cost: 1,
+            enemy_anchor: false,
+            needs_mana_well: false,
+        })
+    } else {
+        None
+    };
+
+    // 3. `Terraform` (`1` card, `1M` friendly or `1+ward M` enemy; friendly dominates enemy-Ward).
+    let has_tf = (active & SpellId::Terraform.bit()) != 0
+        && rem_hand[SpellId::Terraform.index()] > 0;
+    let mut tf_opt: Option<TerrainSource> = None;
+    if has_tf {
+        // Choose canonical best anchor for Terraform: friendly (ward 0) beats enemy.
+        let chosen_anchor: Option<(u8, u8, bool)> = if friendly_anchor != NO_CELL {
+            Some((friendly_anchor, 0, false))
+        } else {
+            enemy_anchor.map(|(w, c)| (c, w, true))
+        };
+        if let Some((anchor, ward, is_enemy)) = chosen_anchor {
+            let raw_mana = 1u8.saturating_add(ward);
+            let phi_no_well = if has_inf_mana {
+                1
+            } else {
+                1u8.saturating_add(raw_mana)
+            };
+            if i32::from(phi_no_well) <= phi_budget {
+                tf_opt = Some(TerrainSource {
+                    op: TERRAIN_OP_TERRAFORM,
+                    anchor,
+                    cards: 1,
+                    raw_mana,
+                    phi_cost: phi_no_well,
+                    enemy_anchor: is_enemy,
+                    needs_mana_well: false,
+                });
+            } else if !has_inf_mana && can_hoist_mana_well && phi_budget >= 2 {
+                // Hoisting `ManaWell` (`1` card, `0M`) waives `raw_mana`: `ManaWell + Terraform`
+                // drops `Phi` by `2` total (`1` for `ManaWell` + `1` for `Terraform`).
+                tf_opt = Some(TerrainSource {
+                    op: TERRAIN_OP_TERRAFORM,
+                    anchor,
+                    cards: 1,
+                    raw_mana,
+                    phi_cost: 1,
+                    enemy_anchor: is_enemy,
+                    needs_mana_well: true,
+                });
+            }
+        }
+    }
+
+    // Combine under M6 Pareto rules:
+    // - If `MatchingSpell` is available AND friendly `Terraform` is affordable without hoisting
+    //   `ManaWell` (or already under `inf_mana`), return BOTH Pareto alternatives!
+    if let Some(ms) = matching_opt {
+        let alt = tf_opt.filter(|tf| !tf.enemy_anchor && !tf.needs_mana_well);
+        TerrainSourcePareto {
+            primary: Some(ms),
+            alt_terraform: alt,
+        }
+    } else {
+        TerrainSourcePareto {
+            primary: tf_opt,
+            alt_terraform: None,
+        }
+    }
+}
+
+/// Convenience wrapper reading `rem_hand`, `Phi`, `inf_mana`, and `ManaWell` availability directly
+/// from `state`.
+#[inline]
+pub fn select_terrain_sources_on_state(
+    state: &MinionsState,
+    kind: TerrainKind,
+    dst: u8,
+) -> TerrainSourcePareto {
+    let Some(sp) = state.spells.as_deref() else {
+        return TerrainSourcePareto::default();
+    };
+    let me = state.side;
+    let hand = &sp.cold.hands[me as usize];
+    let phi = i32::from(sp.mana) + i32::from(sp.cold.hand_size(me));
+    let has_inf = state.side_has_inf_mana(me);
+    let can_well = !has_inf
+        && (sp.cold.active_mask & SpellId::ManaWell.bit()) != 0
+        && hand[SpellId::ManaWell.index()] > 0;
+    select_terrain_sources(state, kind, dst, hand, phi, has_inf, can_well)
+}
+
+// ── M3: Unified EndDurations Topological Sort ─────────────────────────────────
+
+/// One node in the unified `(EndTerrainPlace ∪ Blockade)` topological realization order (`#1621 M3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EndTerrainStep {
+    Blockade(u8),
+    Place(TerrainOp),
+}
+
+/// Compute the exact `#1621 M3` unified topological order over `(EndTerrainPlace ∪ Blockade)`
+/// given the terrain positions `cur_terrains` *after* `EndDurations Normalize` casts:
+///
+/// Precedence edges:
+/// - `Place(p_i) < Place(p_j)` if `p_i.old == p_j.dst`,
+/// - `Place(p_i) < Blockade(h)` if `p_i.old == h`,
+/// - `Blockade(h) < Place(p_j)` if `p_j.dst == h`!
+///
+/// Cleanly supports Opus R4 same-hex `Blockade(h)` + `TerrainPlace(τ, h)` declared in either order,
+/// `TerrainPlace(h_old -> h_new)` + `Blockade(h_old)`, and multi-terrain relocation chains.
+/// Returns `None` iff the precedence graph has a cycle or contains duplicate/self-relocation ops.
+pub fn end_terrain_topo_sort(
+    cur_terrains: [u8; NUM_TERRAINS],
+    end_terrain_places: &[TerrainOp],
+    end_blockades: &[u8],
+) -> Option<Vec<EndTerrainStep>> {
+    let n_places = end_terrain_places.len();
+    let n_blk = end_blockades.len();
+    let n = n_places + n_blk;
+    if n == 0 {
+        return Some(Vec::new());
+    }
+
+    // Validate distinct kinds, valid dsts, no self-relocation (`E2`), and distinct blockade/place dsts.
+    let mut seen_kind = 0u8;
+    let mut old_of: Vec<u8> = Vec::with_capacity(n_places);
+    for (i, p) in end_terrain_places.iter().enumerate() {
+        let kind = p.terrain_kind()?;
+        if p.op == TERRAIN_OP_NORMALIZE || (p.dst as usize) >= NUM_CELLS {
+            return None;
+        }
+        let kbit = 1u8 << kind.index();
+        if (seen_kind & kbit) != 0 {
+            return None;
+        }
+        seen_kind |= kbit;
+        let old = cur_terrains[kind.index()];
+        if old == p.dst {
+            return None; // E2: cannot relocate terrain onto its own hex.
+        }
+        for prev in &end_terrain_places[..i] {
+            if prev.dst == p.dst {
+                return None; // Two terrains cannot land on the same hex.
+            }
+        }
+        old_of.push(old);
+    }
+    for (i, &h) in end_blockades.iter().enumerate() {
+        if (h as usize) >= NUM_CELLS {
+            return None;
+        }
+        if end_blockades[..i].contains(&h) {
+            return None; // Duplicate blockade on same hex.
+        }
+    }
+
+    // Build canonical node list: `0..n_places` are `Place`, `n_places..n` are `Blockade`.
+    let mut nodes: Vec<EndTerrainStep> = Vec::with_capacity(n);
+    for &p in end_terrain_places {
+        nodes.push(EndTerrainStep::Place(p));
+    }
+    for &h in end_blockades {
+        nodes.push(EndTerrainStep::Blockade(h));
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_deg: Vec<u8> = vec![0; n];
+    let mut add_edge = |u: usize, v: usize| {
+        if u != v && !adj[u].contains(&v) {
+            adj[u].push(v);
+            in_deg[v] = in_deg[v].saturating_add(1);
+        }
+    };
+
+    // Rule 1: `p_i < p_j` if `p_i.old == p_j.dst`.
+    for i in 0..n_places {
+        let old_i = old_of[i];
+        if old_i == NO_CELL {
+            continue;
+        }
+        for j in 0..n_places {
+            if i != j && old_i == end_terrain_places[j].dst {
+                add_edge(i, j);
+            }
+        }
+    }
+    // Rule 2 & 3: `p_i < Blockade(h)` if `p_i.old == h`; `Blockade(h) < p_j` if `p_j.dst == h`.
+    for (bi, &h) in end_blockades.iter().enumerate() {
+        let b_node = n_places + bi;
+        for i in 0..n_places {
+            if old_of[i] == h {
+                add_edge(i, b_node);
+            }
+            if end_terrain_places[i].dst == h {
+                add_edge(b_node, i);
+            }
+        }
+    }
+
+    // Deterministic Kahn topological sort (smallest `EndTerrainStep` key first).
+    let mut emitted = vec![false; n];
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let best = (0..n)
+            .filter(|&i| !emitted[i] && in_deg[i] == 0)
+            .min_by_key(|&i| nodes[i])?;
+        emitted[best] = true;
+        out.push(nodes[best]);
+        for &nxt in &adj[best] {
+            in_deg[nxt] -= 1;
+        }
+    }
+    Some(out)
+}
+
+/// Partition `spec`'s `EndDurations` casts into canonical `#1621 M3` execution stages:
+/// 1. `end_normalizes`: `EndDurations Normalize` casts (`+1M` Cantrip, vacates `h_old`),
+/// 2. `topo_steps`: `(EndTerrainPlace ∪ Blockade)` in unified topological order (`end_terrain_topo_sort`),
+/// 3. `unit_durs`: all Cat 4a/4b/4c unit durations (`durs_in_realization_order` excluding `Blockade`,
+///    including `WingClip`!) executed **AFTER** terrain clears/relocations!
+pub fn plan_end_durations_order(
+    state: &MinionsState,
+    spec: &SpellTurnSpec,
+) -> Option<(Vec<TerrainOp>, Vec<EndTerrainStep>, Vec<DurCast>)> {
+    let mut end_normalizes = Vec::new();
+    let mut end_places = Vec::new();
+    let mut cur_terrains = state.terrains();
+
+    for &op in spec.end_terrain_ops_slice() {
+        if op.op == TERRAIN_OP_NORMALIZE {
+            end_normalizes.push(op);
+            if let Some(kind) = state.terrain_at(op.dst).or_else(|| op.terrain_kind()) {
+                if cur_terrains[kind.index()] == op.dst {
+                    cur_terrains[kind.index()] = NO_CELL;
+                }
+            }
+        } else {
+            end_places.push(op);
+        }
+    }
+
+    let mut end_blockades = Vec::new();
+    let mut unit_durs = Vec::new();
+    for dc in spec.durs_in_realization_order() {
+        if dc.spell_id() == Some(SpellId::Blockade) {
+            end_blockades.push(dc.target);
+        } else {
+            unit_durs.push(dc);
+        }
+    }
+
+    let topo_steps = end_terrain_topo_sort(cur_terrains, &end_places, &end_blockades)?;
+    Some((end_normalizes, topo_steps, unit_durs))
+}
+
+// ── |T_0| <= 4 Bounded-FPT Terrain Clearability & Causal Schedules ────────────
+
+/// Resource-level clearability summary for all `<= 16` subsets `M ⊆ T_0` on `base` (`#1605 §2.1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerrainClearInfo {
+    /// On-board singleton terrain hexes at turn start (`NO_CELL` when absent).
+    pub t0: [u8; NUM_TERRAINS],
+    /// 4-bit bitmask of terrains currently on `base` (`0..16`).
+    pub t0_mask: u8,
+    /// Mover's `Normalize` copies in hand.
+    pub c_normalize: u8,
+    /// Mover's single-terrain spell counts `[Firestorm, Earthquake, Flood, Whirlwind]`.
+    pub c_terrain_spell: [u8; NUM_TERRAINS],
+    /// Mover's `Terraform` copies in hand.
+    pub c_terraform: u8,
+    /// True iff `ManaWell` is in mover's hand (active) and `inf_mana` is not yet active.
+    pub has_mana_well: bool,
+    /// True iff mover already has `inf_mana` active.
+    pub has_inf_mana: bool,
+    /// 4-bit bitmask of terrains natively spawnable by at least one ready friendly unit on `base`
+    /// (respecting `E8` `NECRO_TERRAIN` selection-turn ban!).
+    pub native_mask: u8,
+    /// Initial `Phi = mana + hand_size`.
+    pub phi_0: i32,
+    /// 16-bit subset bitmask: bit `m` is `1` iff `m ⊆ t0_mask` is resource-clearable within hand +
+    /// native `terrain_spawn` + `Phi` budget (including optional `ManaWell` hoisting).
+    pub clearable_masks: u16,
+    /// Minimum cards needed to clear mask `m` (`u8::MAX` if infeasible).
+    pub min_cards_for_mask: [u8; 16],
+    /// Minimum `Phi` drop needed to clear mask `m` (`u8::MAX` if infeasible).
+    pub min_phi_for_mask: [u8; 16],
+}
+
+impl TerrainClearInfo {
+    /// Compute resource-clearable subsets `M ⊆ T_0` (`<= 16`) for `base`'s mover (`base.side`).
+    pub fn compute(base: &MinionsState) -> Self {
+        let t0 = base.terrains();
+        let mut t0_mask = 0u8;
+        for (i, &c) in t0.iter().enumerate() {
+            if c != NO_CELL && (c as usize) < NUM_CELLS {
+                t0_mask |= 1u8 << i;
+            }
+        }
+        let mut info = Self {
+            t0,
+            t0_mask,
+            c_normalize: 0,
+            c_terrain_spell: [0; NUM_TERRAINS],
+            c_terraform: 0,
+            has_mana_well: false,
+            has_inf_mana: false,
+            native_mask: 0,
+            phi_0: 0,
+            clearable_masks: 1u16, // mask 0 is always clearable at 0 cost.
+            min_cards_for_mask: [u8::MAX; 16],
+            min_phi_for_mask: [u8::MAX; 16],
+        };
+        info.min_cards_for_mask[0] = 0;
+        info.min_phi_for_mask[0] = 0;
+
+        if !base.spells_enabled || t0_mask == 0 {
+            return info;
+        }
+        let Some(sp) = base.spells.as_deref() else {
+            return info;
+        };
+        let me = base.side;
+        let active = sp.cold.active_mask;
+        let hand = &sp.cold.hands[me as usize];
+        let cnt = |id: SpellId| -> u8 {
+            if (active & id.bit()) != 0 {
+                hand[id.index()]
+            } else {
+                0
+            }
+        };
+
+        info.c_normalize = cnt(SpellId::Normalize);
+        for (i, &k) in TerrainKind::ALL.iter().enumerate() {
+            info.c_terrain_spell[i] = cnt(SpellId::from_terrain_kind(k));
+        }
+        info.c_terraform = cnt(SpellId::Terraform);
+        info.has_inf_mana = base.side_has_inf_mana(me);
+        info.has_mana_well = !info.has_inf_mana && cnt(SpellId::ManaWell) > 0;
+        info.phi_0 = i32::from(sp.mana) + i32::from(sp.cold.hand_size(me));
+
+        let necro_banned = sp.terrain_necro_just_picked[me as usize];
+        let mut has_ready_friendly = false;
+        let mut min_enemy_ward: Option<u8> = None;
+
+        for c in cells(base.side_bb(me)) {
+            if (base.pstate[c as usize] & EXHAUSTED) != 0 {
+                continue;
+            }
+            has_ready_friendly = true;
+            if let Some((_, u)) = base.piece_at(c) {
+                if u == Unit::NECROMANCER && necro_banned {
+                    continue;
+                }
+                info.native_mask |= base.unit_def_for(me, u).terrain_spawn_mask() >> 4;
+            }
+        }
+        if !has_ready_friendly {
+            for c in cells(base.side_bb(1 - me)) {
+                if (base.pstate[c as usize] & EXHAUSTED) == 0 {
+                    let w = base.effective_stats_at(c).ward;
+                    min_enemy_ward = Some(min_enemy_ward.map_or(w, |bw| bw.min(w)));
+                }
+            }
+        }
+        let tf_min_ward = if has_ready_friendly {
+            Some(0u8)
+        } else {
+            min_enemy_ward
+        };
+
+        for m in 1u8..16 {
+            if (m & !t0_mask) != 0 {
+                continue;
+            }
+            let mut bits = [0usize; NUM_TERRAINS];
+            let mut k = 0usize;
+            for i in 0..NUM_TERRAINS {
+                if (m & (1u8 << i)) != 0 {
+                    bits[k] = i;
+                    k += 1;
+                }
+            }
+            let mut best_cards = u8::MAX;
+            let mut best_phi = u8::MAX;
+
+            // Search all assignments of `{Native, Normalize, MatchingSpell, Terraform}` to `bits[..k]`,
+            // both without and (if `has_mana_well`) with hoisted `ManaWell`.
+            let well_modes: &[bool] = if info.has_mana_well {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for &use_well in well_modes {
+                let inf = info.has_inf_mana || use_well;
+                let base_cards = u8::from(use_well);
+                let base_phi = u8::from(use_well);
+                if i32::from(base_phi) > info.phi_0 {
+                    continue;
+                }
+                eval_mask_assign(
+                    &info,
+                    &bits[..k],
+                    0,
+                    info.c_normalize,
+                    info.c_terraform,
+                    has_ready_friendly,
+                    tf_min_ward,
+                    inf,
+                    base_cards,
+                    base_phi,
+                    &mut best_cards,
+                    &mut best_phi,
+                );
+            }
+
+            if best_cards != u8::MAX {
+                info.clearable_masks |= 1u16 << m;
+                info.min_cards_for_mask[m as usize] = best_cards;
+                info.min_phi_for_mask[m as usize] = best_phi;
+            }
+        }
+
+        info
+    }
+
+    /// Return all clearable non-zero masks sorted in ascending `(min_cards, min_phi, popcount, mask)` order.
+    pub fn sorted_nonzero_clearable_masks(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(15);
+        for m in 1u8..16 {
+            if (self.clearable_masks & (1u16 << m)) != 0 {
+                out.push(m);
+            }
+        }
+        out.sort_by_key(|&m| {
+            (
+                self.min_cards_for_mask[m as usize],
+                self.min_phi_for_mask[m as usize],
+                m.count_ones(),
+                m,
+            )
+        });
+        out
+    }
+
+    /// True iff `mask` requires at least one relocation (cannot be cleared purely by `Normalize` alone).
+    #[inline]
+    pub fn mask_requires_reloc(&self, mask: u8) -> bool {
+        (mask.count_ones() as u8) > self.c_normalize || self.phi_0 < 0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_mask_assign(
+    info: &TerrainClearInfo,
+    bits: &[usize],
+    idx: usize,
+    rem_norm: u8,
+    rem_tf: u8,
+    has_ready_friendly: bool,
+    tf_min_ward: Option<u8>,
+    inf_mana: bool,
+    cards_so_far: u8,
+    phi_so_far: u8,
+    best_cards: &mut u8,
+    best_phi: &mut u8,
+) {
+    if i32::from(phi_so_far) > info.phi_0 {
+        return;
+    }
+    if (cards_so_far, phi_so_far) >= (*best_cards, *best_phi) {
+        return;
+    }
+    if idx == bits.len() {
+        *best_cards = cards_so_far;
+        *best_phi = phi_so_far;
+        return;
+    }
+    let ti = bits[idx];
+    // Option 1: Native (`0` cards, `0` Phi).
+    if (info.native_mask & (1u8 << ti)) != 0 {
+        eval_mask_assign(
+            info,
+            bits,
+            idx + 1,
+            rem_norm,
+            rem_tf,
+            has_ready_friendly,
+            tf_min_ward,
+            inf_mana,
+            cards_so_far,
+            phi_so_far,
+            best_cards,
+            best_phi,
+        );
+    }
+    // Option 2: `Normalize` (`1` card, `0` net Phi; requires `phi_0 >= 0`).
+    if rem_norm > 0 && info.phi_0 >= 0 {
+        eval_mask_assign(
+            info,
+            bits,
+            idx + 1,
+            rem_norm - 1,
+            rem_tf,
+            has_ready_friendly,
+            tf_min_ward,
+            inf_mana,
+            cards_so_far + 1,
+            phi_so_far,
+            best_cards,
+            best_phi,
+        );
+    }
+    // Option 3: Matching terrain spell (`1` card, `1` Phi; requires ready friendly unit).
+    if has_ready_friendly && info.c_terrain_spell[ti] > 0 {
+        eval_mask_assign(
+            info,
+            bits,
+            idx + 1,
+            rem_norm,
+            rem_tf,
+            has_ready_friendly,
+            tf_min_ward,
+            inf_mana,
+            cards_so_far + 1,
+            phi_so_far.saturating_add(1),
+            best_cards,
+            best_phi,
+        );
+    }
+    // Option 4: `Terraform` (`1` card, `1` Phi if `inf_mana` else `2 + ward`).
+    if rem_tf > 0 {
+        if let Some(w) = tf_min_ward {
+            let dp = if inf_mana { 1 } else { 2u8.saturating_add(w) };
+            eval_mask_assign(
+                info,
+                bits,
+                idx + 1,
+                rem_norm,
+                rem_tf - 1,
+                has_ready_friendly,
+                tf_min_ward,
+                inf_mana,
+                cards_so_far + 1,
+                phi_so_far.saturating_add(dp),
+                best_cards,
+                best_phi,
+            );
+        }
+    }
+}
+
+/// Return a clone of `base` with all singleton terrains in bitmask `mask` (`bit i` = `TerrainKind::ALL[i]`)
+/// removed (`NO_CELL`). Zero-overhead clone when `mask == 0` or `!base.spells_enabled`.
+pub fn clear_mask_state(base: &MinionsState, mask: u8) -> MinionsState {
+    let mut s = base.clone();
+    if mask != 0 && s.spells_enabled {
+        if let Some(sp) = s.spells.as_deref_mut() {
+            for i in 0..NUM_TERRAINS {
+                if (mask & (1u8 << i)) != 0 {
+                    sp.terrains[i] = NO_CELL;
+                }
+            }
+        }
+    }
+    s
+}
+
+/// Verified causal pre-PCB terrain clearing & relocation schedule for `mask ⊆ T_0` (`#1621 M2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerrainRelocSchedule {
+    /// Bitmask of terrains cleared (subset of `T_0`).
+    pub mask: u8,
+    /// True iff `ManaWell` must be hoisted to `t = 0` before `CombatSpells`.
+    pub needs_mana_well: bool,
+    /// Ordered sequence of `Normalize` (at `t = 0`) followed by causal relocation [`TerrainOp`]s.
+    pub ops: Vec<TerrainOp>,
+    /// Optional Pareto alternative (`Terraform` instead of `MatchingSpell`, `#1621 M6`) per op.
+    pub alt_ops: Vec<Option<TerrainOp>>,
+    /// Total cards spent by `ops` (excluding hoisted `ManaWell`).
+    pub cards_spent: u8,
+    /// Total raw mana spent by `ops` without `ManaWell`.
+    pub raw_mana_spent: u8,
+    /// Possibly patched witness `TurnSpec` (includes any mid-turn relocator assist move for partial queries).
+    pub witness: TurnSpec,
+    /// Step-by-step `Minions::is_legal`-verified interleaved combat + terrain action trace from `base`.
+    pub actions: Vec<MinionsMove>,
+    /// Post-combat state `s_cs` after executing `actions` (in `PHASE_ATTACK`, or win/board reset).
+    pub end_state: MinionsState,
+}
+
+impl TerrainRelocSchedule {
+    /// Rotate this schedule 180 degrees (for side-1 canonicalization).
+    pub fn rotated(&self) -> Self {
+        Self {
+            mask: self.mask,
+            needs_mana_well: self.needs_mana_well,
+            ops: self.ops.iter().map(|op| op.rotated()).collect(),
+            alt_ops: self
+                .alt_ops
+                .iter()
+                .map(|o| o.map(TerrainOp::rotated))
+                .collect(),
+            cards_spent: self.cards_spent,
+            raw_mana_spent: self.raw_mana_spent,
+            witness: self.witness.rotated(),
+            actions: self.actions.iter().map(MinionsMove::rotated).collect(),
+            end_state: self.end_state.rotated(),
+        }
+    }
+}
+
+/// Generate all permutations of `items` (`items.len() <= 4` -> at most `24` permutations).
+fn all_permutations<T: Copy>(items: &[T]) -> Vec<Vec<T>> {
+    let mut out = Vec::new();
+    let mut cur = items.to_vec();
+    fn heap_gen<T: Copy>(k: usize, a: &mut [T], out: &mut Vec<Vec<T>>) {
+        if k <= 1 {
+            out.push(a.to_vec());
+            return;
+        }
+        heap_gen(k - 1, a, out);
+        for i in 0..(k - 1) {
+            if k % 2 == 0 {
+                a.swap(i, k - 1);
+            } else {
+                a.swap(0, k - 1);
+            }
+            heap_gen(k - 1, a, out);
+        }
+    }
+    heap_gen(cur.len(), &mut cur, &mut out);
+    out
+}
+
+/// Bitboard of hexes that `wit`'s remaining moves/targets prefer NOT to receive a relocated terrain.
+fn witness_avoid_bb(s: &MinionsState, wit: &TurnSpec, pending: Bb) -> Bb {
+    let mut avoid: Bb = 0;
+    let me = s.side;
+    for o in cells(pending) {
+        let k = wit.moves[o as usize];
+        if k != NO_MOVE && k != MOVE_EXILE && (k as usize) < MOVE_DEST[o as usize].len() {
+            let d = MOVE_DEST[o as usize][k as usize];
+            if d != NO_CELL {
+                avoid |= bit(d);
+            }
+        }
+    }
+    for e in cells(s.side_bb(1 - me)) {
+        if wit.targets[e as usize] != TARGET_STAY {
+            avoid |= bit(e);
+        }
+    }
+    avoid
+}
+
+/// Find ranked candidate `(TerrainOp, Option<TerrainOp>, TerrainSource)` relocations for `kind` on
+/// live state `s` (prioritizing destinations outside `avoid_bb`, then cheapest `(cards, raw_mana)`).
+fn candidate_relocs_on_state(
+    s: &MinionsState,
+    kind: TerrainKind,
+    avoid_bb: Bb,
+    allow_hoist_well: bool,
+) -> Vec<(TerrainOp, Option<TerrainOp>, TerrainSource)> {
+    let Some(sp) = s.spells.as_deref() else {
+        return Vec::new();
+    };
+    let me = s.side;
+    let hand = &sp.cold.hands[me as usize];
+    let phi = i32::from(sp.mana) + i32::from(sp.cold.hand_size(me));
+    let has_inf = s.side_has_inf_mana(me);
+    let can_well = allow_hoist_well
+        && !has_inf
+        && (sp.cold.active_mask & SpellId::ManaWell.bit()) != 0
+        && hand[SpellId::ManaWell.index()] > 0;
+
+    let mut cands: Vec<(u8, u8, u8, u8, TerrainOp, Option<TerrainOp>, TerrainSource)> = Vec::new();
+    let plain_mask = FULL & !(s.water | s.graveyards | s.terrains_bb() | s.side_bb(0) | s.side_bb(1));
+
+    for dst in cells(plain_mask) {
+        let par = select_terrain_sources(s, kind, dst, hand, phi, has_inf, can_well);
+        let Some(src) = par.primary else {
+            continue;
+        };
+        if src.needs_mana_well {
+            // Handled at outer `use_well = true` loop so `ManaWell` is already cast at `t = 0`.
+            continue;
+        }
+        let op = src.to_terrain_op(kind, dst);
+        let Ok(mv) = terrain_op_to_move(op) else {
+            continue;
+        };
+        if !Minions::is_legal(s, &mv) {
+            continue;
+        }
+        let alt_op = par.alt_terraform.map(|a| a.to_terrain_op(kind, dst));
+        let bad_dst = u8::from(has(avoid_bb, dst));
+        cands.push((bad_dst, src.cards, src.raw_mana, dst, op, alt_op, src));
+    }
+    cands.sort_by_key(|&(bad, cards, mana, dst, _, _, _)| (bad, cards, mana, dst));
+    // Keep up to 4 top distinct candidates (preferring distinct `bad_dst` / source classes).
+    let mut out = Vec::with_capacity(4);
+    for (_, _, _, _, op, alt, src) in cands.into_iter().take(4) {
+        out.push((op, alt, src));
+    }
+    out
+}
+
+/// Check if an uncommitted friendly unit (`open_mask`) on live state `s` can legally move to an
+/// empty hex adjacent to an empty plain `dst` to unlock relocating `kind` (captures `midturnInst`
+/// on partial queries where `legal::decide` on `clear_mask_state` left the relocator stationary!).
+fn find_open_relocator_assist(
+    s: &MinionsState,
+    kind: TerrainKind,
+    open_mask: Bb,
+    avoid_bb: Bb,
+) -> Option<(u8, u8, MinionsMove)> {
+    let me = s.side;
+    let enemy = s.side_bb(1 - me);
+    let empty = s.empty_bb();
+    let plain_mask = FULL & !(s.water | s.graveyards | s.terrains_bb() | s.side_bb(0) | enemy);
+    let sp = s.spells.as_deref()?;
+    let active = sp.cold.active_mask;
+    let hand = &sp.cold.hands[me as usize];
+    let has_match =
+        (active & SpellId::from_terrain_kind(kind).bit()) != 0 && hand[SpellId::from_terrain_kind(kind).index()] > 0;
+    let has_tf = (active & SpellId::Terraform.bit()) != 0 && hand[SpellId::Terraform.index()] > 0;
+    let necro_banned = sp.terrain_necro_just_picked[me as usize];
+
+    for u_cell in cells(open_mask & s.side_bb(me)) {
+        if (s.pstate[u_cell as usize] & EXHAUSTED) != 0 || !s.can_move_piece(u_cell) {
+            continue;
+        }
+        let Some((_, u)) = s.piece_at(u_cell) else {
+            continue;
+        };
+        let can_anchor = has_match
+            || has_tf
+            || (s.unit_def_for(me, u).can_spawn_terrain(kind)
+                && !(u == Unit::NECROMANCER && necro_banned));
+        if !can_anchor {
+            continue;
+        }
+        let st = s.effective_stats_at(u_cell);
+        let reach = reachable(bit(u_cell), st.speed, s.passable_bb_for_stats(&st, enemy)) & empty;
+        // Prefer stepping onto a hex outside `avoid_bb` adjacent to a plain hex outside `avoid_bb`.
+        for prefer_clean in [true, false] {
+            for to in cells(reach) {
+                if prefer_clean && has(avoid_bb, to) {
+                    continue;
+                }
+                let mv = MinionsMove::Move { from: u_cell, to };
+                if !Minions::is_legal(s, &mv) {
+                    continue;
+                }
+                let mut adj_plain = false;
+                for &nb in &NEIGHBORS[to as usize] {
+                    if nb != NO_CELL && has(plain_mask, nb) && (!prefer_clean || !has(avoid_bb, nb)) {
+                        adj_plain = true;
+                        break;
+                    }
+                }
+                if adj_plain {
+                    return Some((u_cell, to, mv));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Verify whether `wit`'s combat core is complete (or enemy Necromancer killed / board reset) on `s`.
+fn combat_witness_complete(
+    start_post_reset: bool,
+    start_scores: [u8; 2],
+    s: &MinionsState,
+    wit: &TurnSpec,
+    pending: Bb,
+    exile_pending: Bb,
+    done_kills: u32,
+    declared_kills: u32,
+) -> bool {
+    let reset = (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
+    if s.winner != 0 || reset {
+        return true;
+    }
+    if pending != 0 || exile_pending != 0 || done_kills < declared_kills {
+        return false;
+    }
+    // Verify every declared kill/unsummon enemy is gone.
+    let me = s.side;
+    for e in cells(s.side_bb(1 - me)) {
+        if wit.targets[e as usize] != TARGET_STAY {
+            return false;
+        }
+    }
+    true
+}
+
+/// Check if there exists a valid causal terrain clearing/relocation schedule (`<= |M_reloc|! <= 24`
+/// permutations) realizing `wit` from `base` while clearing `mask ⊆ T_0` (`#1621 M2`).
+///
+/// Handles `t = 0` `Normalize`, `t = 0` relocation, mid-turn move-then-relocate (`midturnInst`),
+/// enemy-Ward `Terraform` with `ManaWell` hoisting, and step-by-step `Minions::is_legal` verification.
+pub fn has_valid_reloc_schedule(
+    base: &MinionsState,
+    wit: &TurnSpec,
+    mask: u8,
+) -> Option<TerrainRelocSchedule> {
+    has_valid_reloc_schedule_in(base, wit, mask, None, true)
+}
+
+/// Extended variant of [`has_valid_reloc_schedule`] taking optional partial [`Query`] (so uncommitted
+/// `DestCommit::Open` friendly units may perform mid-turn relocator assists on partial `Stage::Moves`
+/// nodes) and explicit `allow_exile`.
+pub fn has_valid_reloc_schedule_with_query(
+    base: &MinionsState,
+    q: &Query,
+    wit: &TurnSpec,
+    mask: u8,
+) -> Option<TerrainRelocSchedule> {
+    has_valid_reloc_schedule_in(base, wit, mask, Some(q), q.allow_exile)
+}
+
+fn has_valid_reloc_schedule_in(
+    base: &MinionsState,
+    wit: &TurnSpec,
+    mask: u8,
+    query_opt: Option<&Query>,
+    allow_exile: bool,
+) -> Option<TerrainRelocSchedule> {
+    if base.side == 1 {
+        let base_r = base.rotated();
+        let wit_r = wit.rotated();
+        let q_rot_storage;
+        let q_r = if let Some(q) = query_opt {
+            q_rot_storage = rotate_query(base, q);
+            Some(&q_rot_storage)
+        } else {
+            None
+        };
+        return has_valid_reloc_schedule_in(&base_r, &wit_r, mask, q_r, allow_exile)
+            .map(|sched| sched.rotated());
+    }
+
+    let info = TerrainClearInfo::compute(base);
+    let eff_mask = mask & info.t0_mask;
+    if eff_mask == 0 {
+        let mut fc = *wit;
+        fc.spells = SpellTurnSpec::EMPTY;
+        let (end_state, actions) = attack_part_combat_only(base, &fc, allow_exile).ok()?;
+        return Some(TerrainRelocSchedule {
+            mask: 0,
+            needs_mana_well: false,
+            ops: Vec::new(),
+            alt_ops: Vec::new(),
+            cards_spent: 0,
+            raw_mana_spent: 0,
+            witness: fc,
+            actions,
+            end_state,
+        });
+    }
+    if (info.clearable_masks & (1u16 << eff_mask)) == 0 {
+        return None;
+    }
+
+    // Build bitboard of uncommitted (`DestCommit::Open`) friendly units that `wit` left stationary.
+    let mut open_reloc_mask: Bb = 0;
+    if let Some(q) = query_opt {
+        let mut fi = 0usize;
+        for c in 0..NUM_CELLS as u8 {
+            if let Some((sd, _)) = base.piece_at(c) {
+                if sd == 0 {
+                    if fi < q.dest.len()
+                        && q.dest[fi] == DestCommit::Open
+                        && (wit.moves[c as usize] == NO_MOVE || wit.moves[c as usize] == 0)
+                    {
+                        open_reloc_mask |= bit(c);
+                    }
+                    fi += 1;
+                }
+            }
+        }
+    }
+
+    let mut mask_kinds: Vec<TerrainKind> = Vec::with_capacity(NUM_TERRAINS);
+    for (i, &k) in TerrainKind::ALL.iter().enumerate() {
+        if (eff_mask & (1u8 << i)) != 0 {
+            mask_kinds.push(k);
+        }
+    }
+    let m_len = mask_kinds.len();
+
+    // Enumerate subsets `norm_sub` of `mask_kinds` cleared via `Normalize` (size <= c_normalize),
+    // ordered so cheaper-card plans (e.g. Native 0-card before Normalize 1-card, Normalize before
+    // MatchingSpell/Terraform) are tried first.
+    let mut norm_subs: Vec<(u8, u8, u8)> = Vec::new(); // (est_cards, norm_cnt, sub_bits)
+    for sub in 0u8..(1u8 << m_len) {
+        let n_norm = sub.count_ones() as u8;
+        if n_norm > info.c_normalize {
+            continue;
+        }
+        let mut est_cards = n_norm;
+        for (bit_i, &k) in mask_kinds.iter().enumerate() {
+            if (sub & (1u8 << bit_i)) == 0 && (info.native_mask & (1u8 << k.index())) == 0 {
+                est_cards = est_cards.saturating_add(1);
+            }
+        }
+        norm_subs.push((est_cards, n_norm, sub));
+    }
+    norm_subs.sort_by_key(|&(c, nn, sb)| (c, nn, sb));
+
+    let well_modes: &[bool] = if info.has_mana_well {
+        &[false, true]
+    } else {
+        &[false]
+    };
+
+    for &use_well in well_modes {
+        for &(_, _, sub) in &norm_subs {
+            let mut s0 = base.clone();
+            let mut acts0 = Vec::with_capacity(16);
+            let mut ops0 = Vec::with_capacity(m_len);
+            let mut alt0 = Vec::with_capacity(m_len);
+            let mut norm_cards = 0u8;
+
+            if use_well {
+                let mv = MinionsMove::CastSpell {
+                    spell: SpellId::ManaWell,
+                    target: NO_CELL,
+                };
+                if !Minions::is_legal(&s0, &mv) {
+                    continue;
+                }
+                s0 = Minions::apply(&s0, &mv);
+                acts0.push(mv);
+            }
+
+            let mut norm_ok = true;
+            let mut reloc_kinds: Vec<TerrainKind> = Vec::with_capacity(m_len);
+            for (bit_i, &k) in mask_kinds.iter().enumerate() {
+                if (sub & (1u8 << bit_i)) != 0 {
+                    let h_old = s0.terrains()[k.index()];
+                    let mv = MinionsMove::CastSpell {
+                        spell: SpellId::Normalize,
+                        target: h_old,
+                    };
+                    if h_old == NO_CELL || !Minions::is_legal(&s0, &mv) {
+                        norm_ok = false;
+                        break;
+                    }
+                    s0 = Minions::apply(&s0, &mv);
+                    acts0.push(mv);
+                    ops0.push(TerrainOp::new(k, TERRAIN_OP_NORMALIZE, h_old, NO_CELL));
+                    alt0.push(None);
+                    norm_cards += 1;
+                } else {
+                    reloc_kinds.push(k);
+                }
+            }
+            if !norm_ok {
+                continue;
+            }
+
+            // Pure Normalize case (`reloc_kinds.is_empty()`): run combat on `s0` directly!
+            if reloc_kinds.is_empty() {
+                let mut fc = *wit;
+                fc.spells = SpellTurnSpec::EMPTY;
+                if let Ok((end_state, combat_acts)) = attack_part_combat_only(&s0, &fc, allow_exile)
+                {
+                    let mut all_acts = acts0;
+                    all_acts.extend(combat_acts);
+                    return Some(TerrainRelocSchedule {
+                        mask: eff_mask,
+                        needs_mana_well: use_well,
+                        ops: ops0,
+                        alt_ops: alt0,
+                        cards_spent: norm_cards,
+                        raw_mana_spent: 0,
+                        witness: fc,
+                        actions: all_acts,
+                        end_state,
+                    });
+                }
+                continue;
+            }
+
+            // Relocation case (`1 <= reloc_kinds.len() <= 4`): test `<= r! <= 24` causal permutations!
+            for perm in all_permutations(&reloc_kinds) {
+                if let Some(sched) = search_reloc_perm(
+                    base,
+                    &s0,
+                    &acts0,
+                    &ops0,
+                    &alt0,
+                    norm_cards,
+                    use_well,
+                    eff_mask,
+                    wit,
+                    &perm,
+                    0,
+                    open_reloc_mask,
+                    allow_exile,
+                ) {
+                    return Some(sched);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_reloc_perm(
+    base: &MinionsState,
+    s_cur: &MinionsState,
+    acts_cur: &[MinionsMove],
+    ops_cur: &[TerrainOp],
+    alt_cur: &[Option<TerrainOp>],
+    cards_cur: u8,
+    use_well: bool,
+    eff_mask: u8,
+    wit: &TurnSpec,
+    perm: &[TerrainKind],
+    step_idx: usize,
+    open_reloc_mask: Bb,
+    allow_exile: bool,
+) -> Option<TerrainRelocSchedule> {
+    let start_post_reset = base.post_reset_same_turn;
+    let start_scores = base.scores;
+
+    let mut tracker = init_combat_tracker(s_cur, wit, allow_exile);
+    // Replay tracker state only for remaining unexecuted moves/targets of `wit` on `s_cur`.
+    // Helper closure to test remaining suffix from a given `(state, acts, ops, alts, cards, wit_cur)`.
+    if step_idx == perm.len() {
+        let mut fc = *wit;
+        fc.spells = SpellTurnSpec::EMPTY;
+        let mut s_fin = s_cur.clone();
+        let mut fin_acts = acts_cur.to_vec();
+        combat_fixpoint_step(
+            &mut s_fin,
+            &fc,
+            &mut tracker,
+            &mut fin_acts,
+            start_post_reset,
+            start_scores,
+            true,
+        );
+        if combat_witness_complete(
+            start_post_reset,
+            start_scores,
+            &s_fin,
+            &fc,
+            tracker.pending,
+            tracker.exile_pending,
+            tracker.fid.done_kills,
+            tracker.fid.declared_kills,
+        ) {
+            let raw_mana: u8 = ops_cur
+                .iter()
+                .map(|op| match op.op {
+                    TERRAIN_OP_TERRAFORM => {
+                        let w = base
+                            .piece_at(op.anchor)
+                            .filter(|&(sd, _)| sd != base.side)
+                            .map_or(0, |_| base.effective_stats_at(op.anchor).ward);
+                        1u8.saturating_add(w)
+                    }
+                    _ => 0,
+                })
+                .sum();
+            return Some(TerrainRelocSchedule {
+                mask: eff_mask,
+                needs_mana_well: use_well,
+                ops: ops_cur.to_vec(),
+                alt_ops: alt_cur.to_vec(),
+                cards_spent: cards_cur,
+                raw_mana_spent: raw_mana,
+                witness: fc,
+                actions: fin_acts,
+                end_state: s_fin,
+            });
+        }
+        // Complete fallback via `attack_part_combat_only` on the residual `TurnSpec`!
+        let rem_spec = build_residual_combat_spec(&s_fin, &fc, &tracker);
+        if let Ok((end_state, rem_acts)) = attack_part_combat_only(&s_fin, &rem_spec, allow_exile) {
+            let mut all_acts = fin_acts;
+            all_acts.extend(rem_acts);
+            if verify_actions_legal(base, &all_acts) {
+                let raw_mana: u8 = ops_cur
+                    .iter()
+                    .map(|op| match op.op {
+                        TERRAIN_OP_TERRAFORM => {
+                            let w = base
+                                .piece_at(op.anchor)
+                                .filter(|&(sd, _)| sd != base.side)
+                                .map_or(0, |_| base.effective_stats_at(op.anchor).ward);
+                            1u8.saturating_add(w)
+                        }
+                        _ => 0,
+                    })
+                    .sum();
+                return Some(TerrainRelocSchedule {
+                    mask: eff_mask,
+                    needs_mana_well: use_well,
+                    ops: ops_cur.to_vec(),
+                    alt_ops: alt_cur.to_vec(),
+                    cards_spent: cards_cur,
+                    raw_mana_spent: raw_mana,
+                    witness: fc,
+                    actions: all_acts,
+                    end_state,
+                });
+            }
+        }
+        return None;
+    }
+
+    let kind = perm[step_idx];
+    // Try both: (phase 0) relocate BEFORE advancing combat prefix (preserves t=0 anchors!),
+    // and (phase 1) advance live combat prefix FIRST (enables mid-turn move-then-relocate like `midturnInst`!).
+    for advance_first in [false, true] {
+        let mut s_step = s_cur.clone();
+        let mut acts_step = acts_cur.to_vec();
+        let mut wit_step = *wit;
+        let mut tr = init_combat_tracker(&s_step, &wit_step, allow_exile);
+
+        if advance_first {
+            let before_len = acts_step.len();
+            combat_fixpoint_step(
+                &mut s_step,
+                &wit_step,
+                &mut tr,
+                &mut acts_step,
+                start_post_reset,
+                start_scores,
+                false,
+            );
+            // Update `wit_step` to residual unexecuted combat actions so later steps don't re-try completed moves.
+            wit_step = build_residual_combat_spec(&s_step, &wit_step, &tr);
+            let reset =
+                (!start_post_reset && s_step.post_reset_same_turn) || s_step.scores != start_scores;
+            if s_step.winner != 0 || reset {
+                return Some(TerrainRelocSchedule {
+                    mask: eff_mask,
+                    needs_mana_well: use_well,
+                    ops: ops_cur.to_vec(),
+                    alt_ops: alt_cur.to_vec(),
+                    cards_spent: cards_cur,
+                    raw_mana_spent: 0,
+                    witness: *wit,
+                    actions: acts_step,
+                    end_state: s_step,
+                });
+            }
+            if acts_step.len() == before_len && open_reloc_mask == 0 {
+                continue; // Advancing made no change; already tried `advance_first == false`.
+            }
+        }
+
+        let avoid = witness_avoid_bb(&s_step, &wit_step, tr.pending);
+        let mut cands = candidate_relocs_on_state(&s_step, kind, avoid, false);
+
+        // On partial queries (`open_reloc_mask != 0`), if no relocation is legal yet after advancing
+        // committed moves, check whether an uncommitted `Open` friendly unit can move into anchor range!
+        let mut patched_wit = wit_step;
+        let mut patched_open = open_reloc_mask;
+        if cands.is_empty() && advance_first && open_reloc_mask != 0 {
+            if let Some((from, to, mv)) =
+                find_open_relocator_assist(&s_step, kind, open_reloc_mask, avoid)
+            {
+                s_step = Minions::apply(&s_step, &mv);
+                acts_step.push(mv);
+                patched_open &= !bit(from);
+                if let Some(k) = offset_index(from, to) {
+                    patched_wit.moves[from as usize] = k;
+                }
+                cands = candidate_relocs_on_state(&s_step, kind, avoid, false);
+            }
+        }
+
+        for (op, alt_op, src) in cands {
+            let Ok(mv) = terrain_op_to_move(op) else {
+                continue;
+            };
+            if !Minions::is_legal(&s_step, &mv) {
+                continue;
+            }
+            let s_next = Minions::apply(&s_step, &mv);
+            let mut next_acts = acts_step.clone();
+            next_acts.push(mv);
+            let mut next_ops = ops_cur.to_vec();
+            next_ops.push(op);
+            let mut next_alts = alt_cur.to_vec();
+            next_alts.push(alt_op);
+            let next_cards = cards_cur.saturating_add(src.cards);
+
+            // Preserve original witness moves (plus any relocator assist patch) in final witness.
+            let mut full_wit = *wit;
+            if patched_wit != wit_step {
+                for c in 0..NUM_CELLS {
+                    if patched_wit.moves[c] != wit_step.moves[c] {
+                        full_wit.moves[c] = patched_wit.moves[c];
+                    }
+                }
+            }
+            if let Some(mut res) = search_reloc_perm(
+                base,
+                &s_next,
+                &next_acts,
+                &next_ops,
+                &next_alts,
+                next_cards,
+                use_well,
+                eff_mask,
+                &wit_step,
+                perm,
+                step_idx + 1,
+                patched_open,
+                allow_exile,
+            ) {
+                res.witness = full_wit;
+                return Some(res);
+            }
+        }
+    }
+
+    None
+}
+
+/// Build a residual combat `TurnSpec` containing only the moves, exiles, and targets not yet
+/// completed in `tracker` on `s`.
+fn build_residual_combat_spec(
+    s: &MinionsState,
+    orig: &TurnSpec,
+    tracker: &CombatFixpointTracker,
+) -> TurnSpec {
+    let mut rem = TurnSpec::empty();
+    let me = s.side;
+    for o in cells(tracker.pending) {
+        let d = tracker.want[o as usize];
+        if d != NO_CELL && s.piece_at(o).is_some_and(|(sd, _)| sd == me) {
+            if let Some(k) = offset_index(o, d) {
+                rem.moves[o as usize] = k;
+            }
+        }
+    }
+    for o in cells(tracker.exile_pending) {
+        let cur = tracker.exile_at[o as usize];
+        if cur != NO_CELL && s.piece_at(cur).is_some_and(|(sd, _)| sd == me) {
+            rem.moves[cur as usize] = MOVE_EXILE;
+        }
+    }
+    for e in cells(s.side_bb(1 - me)) {
+        if orig.targets[e as usize] != TARGET_STAY {
+            rem.targets[e as usize] = orig.targets[e as usize];
+        }
+    }
+    rem
+}
+
+/// Replay `actions` from `base` and return `true` iff every single move satisfies `Minions::is_legal`.
+pub fn verify_actions_legal(base: &MinionsState, actions: &[MinionsMove]) -> bool {
+    let mut s = base.clone();
+    for mv in actions {
+        if !Minions::is_legal(&s, mv) {
+            return false;
+        }
+        s = Minions::apply(&s, mv);
+    }
+    true
+}
+
+/// Rotate a `Query` 180 degrees to match `base.rotated()`.
+fn rotate_query(base: &MinionsState, q: &Query) -> Query {
+    let me = base.side;
+    let mut orig_f: Vec<(u8, DestCommit)> = Vec::new();
+    let mut orig_e: Vec<(u8, Fate)> = Vec::new();
+    let mut fi = 0usize;
+    let mut ei = 0usize;
+    for c in 0..NUM_CELLS as u8 {
+        if let Some((sd, _)) = base.piece_at(c) {
+            if sd == me {
+                let d = match q.dest[fi] {
+                    DestCommit::At(h) => DestCommit::At(rot(h as usize) as u8),
+                    other => other,
+                };
+                orig_f.push((rot(c as usize) as u8, d));
+                fi += 1;
+            } else {
+                orig_e.push((rot(c as usize) as u8, q.fate[ei]));
+                ei += 1;
+            }
+        }
+    }
+    orig_f.sort_by_key(|&(c, _)| c);
+    orig_e.sort_by_key(|&(c, _)| c);
+    Query {
+        fate: orig_e.into_iter().map(|(_, f)| f).collect(),
+        dest: orig_f.into_iter().map(|(_, d)| d).collect(),
+        allow_exile: q.allow_exile,
+    }
+}
+
+// ── Cached TerrainClearCtx & combat_decide_with_terrain ───────────────────────
+
+/// Per-turn cached terrain-clearing solver context (`#1605 §2.1`, `#1621 M2`).
+/// Lazily constructs `Root`s for each tested subset `M ⊆ T_0` (`<= 16`).
+pub struct TerrainClearCtx {
+    pub base: MinionsState,
+    pub info: TerrainClearInfo,
+    roots: RefCell<[Option<Rc<Root>>; 16]>,
+}
+
+impl TerrainClearCtx {
+    /// Create a new cached terrain combat context for canonical turn-start state `base`.
+    pub fn new(base: &MinionsState) -> Self {
+        let info = TerrainClearInfo::compute(base);
+        Self {
+            base: base.clone(),
+            info,
+            roots: RefCell::new(Default::default()),
+        }
+    }
+
+    /// Lazily fetch or build `Rc<Root>` for static state `clear_mask_state(&self.base, mask)`.
+    pub fn root_for_mask(&self, mask: u8) -> Rc<Root> {
+        let idx = (mask & 0x0F) as usize;
+        let mut arr = self.roots.borrow_mut();
+        if let Some(r) = arr[idx].as_ref() {
+            return Rc::clone(r);
+        }
+        let s_m = clear_mask_state(&self.base, mask & 0x0F);
+        let r = Rc::new(Root::new(&s_m));
+        arr[idx] = Some(Rc::clone(&r));
+        r
+    }
+}
+
+/// Outcome of [`combat_decide_with_terrain`].
+#[derive(Clone, Debug)]
+pub enum TerrainCombatVerdict {
+    /// Accepted with minimal cleared terrain mask `mask` (`0` = no terrain clearing needed).
+    /// Whenever `mask != 0`, `schedule` is `Some(sched)` with a verified causal schedule
+    /// (preventing partial-`Moves` dead ends per Carbon `#1621 M2` / Opus `A3`).
+    Accept {
+        mask: u8,
+        plan: Box<Plan>,
+        schedule: Option<TerrainRelocSchedule>,
+    },
+    /// Proven infeasible across `M = 0` and all clearable subsets `M ⊆ T_0`.
+    Reject(Reason),
+    /// Could not be decided on at least one feasible mask.
+    Undecided(Reason),
+}
+
+/// Decide combat legality of `q` on `ctx` with bounded-FPT terrain clearing (`|T_0| <= 4`, `#1621 M2`):
+/// 1. Tests `M = 0` first (0-cost fast path).
+/// 2. Only if `M = 0` does not accept, iterates clearable subsets `M ⊆ T_0` in ascending
+///    `(cards_needed, phi_needed)` order.
+/// 3. For any mask requiring `>= 1` clearing/relocation (and crucially BEFORE returning `Accept`
+///    whenever `|M| > c_normalize`), verifies [`has_valid_reloc_schedule_with_query`] so partial
+///    `Stage::Moves` nodes never hit dead ends entering `Stage::CombatSpells`!
+pub fn combat_decide_with_terrain(ctx: &TerrainClearCtx, q: &Query) -> TerrainCombatVerdict {
+    // 1. Fast path: test `M = 0` first!
+    let v0 = static_decide_on_mask(ctx, 0, q);
+    match v0 {
+        Verdict::Accept(plan) => {
+            return TerrainCombatVerdict::Accept {
+                mask: 0,
+                plan,
+                schedule: None,
+            };
+        }
+        Verdict::Reject(r0) => {
+            if ctx.info.t0_mask == 0 || (ctx.info.clearable_masks & !1u16) == 0 {
+                return TerrainCombatVerdict::Reject(r0);
+            }
+            return try_cleared_masks(ctx, q, r0, false);
+        }
+        Verdict::Undecided(r0) => {
+            if ctx.info.t0_mask == 0 || (ctx.info.clearable_masks & !1u16) == 0 {
+                return TerrainCombatVerdict::Undecided(r0);
+            }
+            return try_cleared_masks(ctx, q, r0, true);
+        }
+    }
+}
+
+fn try_cleared_masks(
+    ctx: &TerrainClearCtx,
+    q: &Query,
+    fallback_reason: Reason,
+    had_undecided: bool,
+) -> TerrainCombatVerdict {
+    let mut saw_undecided = had_undecided;
+    let mut last_reason = fallback_reason;
+
+    for m in ctx.info.sorted_nonzero_clearable_masks() {
+        match static_decide_on_mask(ctx, m, q) {
+            Verdict::Accept(plan) => {
+                // CRITICAL `#1621 M2` / Opus `A3`: verify causal clearing/relocation schedule
+                // BEFORE returning `Accept`!
+                if let Some(sched) = has_valid_reloc_schedule_with_query(&ctx.base, q, &plan.spec, m)
+                {
+                    let mut out_plan = plan;
+                    out_plan.spec = sched.witness;
+                    out_plan.actions = sched.actions.clone();
+                    out_plan.end = sched.end_state.clone();
+                    return TerrainCombatVerdict::Accept {
+                        mask: m,
+                        plan: out_plan,
+                        schedule: Some(sched),
+                    };
+                }
+                // Static `clear_mask` succeeded, but no valid causal relocation schedule exists!
+                last_reason = Reason::NoPlan("no valid terrain relocation schedule");
+            }
+            Verdict::Reject(r) => {
+                last_reason = r;
+            }
+            Verdict::Undecided(r) => {
+                saw_undecided = true;
+                last_reason = r;
+            }
+        }
+    }
+
+    if saw_undecided {
+        TerrainCombatVerdict::Undecided(last_reason)
+    } else {
+        TerrainCombatVerdict::Reject(last_reason)
+    }
+}
+
+/// Static terrain/blockade-aware decision for a single mask `m` (`clear_mask_state(&ctx.base, m)`).
+/// Guarantees 100% soundness (`verify_actions_legal`) even when `legal.rs::Root::new` does not yet
+/// encode terrain/blockade reachability, and runs zero extra work when `!s_m.has_any_terrain_or_blockade()`.
+fn static_decide_on_mask(ctx: &TerrainClearCtx, mask: u8, q: &Query) -> Verdict {
+    let root = ctx.root_for_mask(mask);
+    let s_m = &root.base;
+    if !s_m.has_any_terrain_or_blockade() {
+        return decide(&root, q);
+    }
+
+    // Fast exact static terrain/blockade necessary filter before calling `legal::decide`.
+    if let Some(reason) = static_terrain_necessary_reject(&root, q) {
+        return Verdict::Reject(reason);
+    }
+
+    match decide(&root, q) {
+        Verdict::Accept(plan) => {
+            if verify_actions_legal(s_m, &plan.actions) {
+                Verdict::Accept(plan)
+            } else if let Some(alt_plan) = try_build_static_terrain_plan(&root, q) {
+                Verdict::Accept(Box::new(alt_plan))
+            } else {
+                Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
+            }
+        }
+        Verdict::Reject(r) => Verdict::Reject(r),
+        Verdict::Undecided(r) => {
+            if let Some(alt_plan) = try_build_static_terrain_plan(&root, q) {
+                Verdict::Accept(Box::new(alt_plan))
+            } else if q.dest.iter().all(|d| !matches!(d, DestCommit::Open)) {
+                Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
+            } else {
+                Verdict::Undecided(r)
+            }
+        }
+    }
+}
+
+/// Exact O(F + E) necessary check on static `s_m` respecting `all_blockades()` and all 4 terrains.
+fn static_terrain_necessary_reject(root: &Root, q: &Query) -> Option<Reason> {
+    let s = &root.base;
+    let mut stay_enemies: Bb = 0;
+    for (ei, e) in root.enemies.iter().enumerate() {
+        if q.fate[ei] == Fate::Stay {
+            stay_enemies |= bit(e.cell);
+        }
+    }
+
+    let mut friend_opt_reach: Vec<Bb> = Vec::with_capacity(root.friends.len());
+    for (fi, f) in root.friends.iter().enumerate() {
+        let st = s.effective_stats_at(f.cell);
+        let pass = s.passable_bb_for_stats(&st, stay_enemies);
+        let reach = if s.can_move_piece(f.cell) {
+            reachable(bit(f.cell), st.speed, pass)
+        } else {
+            bit(f.cell)
+        };
+        match q.dest[fi] {
+            DestCommit::At(c) => {
+                if c != f.cell && (!has(reach, c) || has(stay_enemies, c)) {
+                    return Some(Reason::MoverUnreachable(fi));
+                }
+                friend_opt_reach.push(bit(c));
+            }
+            DestCommit::Exiled => {
+                if !q.allow_exile || st.necromancer {
+                    return Some(Reason::MoverUnreachable(fi));
+                }
+                friend_opt_reach.push(reach);
+            }
+            DestCommit::Open => {
+                friend_opt_reach.push(reach);
+            }
+        }
+    }
+
+    // Check every committed target has at least enough optimistic damage / unsummon reach.
+    for (ei, e) in root.enemies.iter().enumerate() {
+        if !matches!(q.fate[ei], Fate::Kill | Fate::Unsummon) {
+            continue;
+        }
+        let est = s.effective_stats_at(e.cell);
+        let need_dmg = u32::from(est.defense.saturating_sub(s.damage_on(e.cell)));
+        let mut total_dmg = 0u32;
+        let mut any_unsummon = false;
+        for (fi, f) in root.friends.iter().enumerate() {
+            let fst = s.effective_stats_at(f.cell);
+            let atk_cells = if fst.lumbering {
+                bit(f.cell)
+            } else {
+                friend_opt_reach[fi]
+            };
+            let in_range = (atk_cells & reachable(bit(e.cell), fst.range, FULL) & !bit(e.cell)) != 0;
+            if !in_range {
+                continue;
+            }
+            match fst.attack {
+                Attack::Damage(d) => total_dmg += u32::from(d),
+                Attack::Unsummon(k) => {
+                    if !est.persistent {
+                        any_unsummon = true;
+                    } else {
+                        total_dmg += u32::from(k);
+                    }
+                }
+            }
+        }
+        match q.fate[ei] {
+            Fate::Kill if total_dmg < need_dmg => return Some(Reason::Unremovable(ei)),
+            Fate::Unsummon if !any_unsummon => return Some(Reason::Unremovable(ei)),
+            _ => {}
+        }
+    }
+
+    None
+}
+
+/// Terrain/blockade-aware witness builder for static `root.base` when `legal::decide` returns
+/// `Undecided` (e.g. a ground unit detouring around a `Flood` hex before `legal.rs::Root::new`
+/// includes terrain obstacles).
+fn try_build_static_terrain_plan(root: &Root, q: &Query) -> Option<Plan> {
+    let s = &root.base;
+    let me = s.side;
+    let mut stay_enemies: Bb = 0;
+    let mut spec = TurnSpec::empty();
+    let mut claimed: Bb = 0;
+
+    for (ei, e) in root.enemies.iter().enumerate() {
+        match q.fate[ei] {
+            Fate::Stay => stay_enemies |= bit(e.cell),
+            Fate::Kill => spec.targets[e.cell as usize] = TARGET_KILL,
+            Fate::Unsummon => spec.targets[e.cell as usize] = TARGET_UNSUMMON,
+            Fate::Open => {}
+        }
+    }
+
+    for (fi, f) in root.friends.iter().enumerate() {
+        match q.dest[fi] {
+            DestCommit::At(c) => {
+                spec.moves[f.cell as usize] = offset_index(f.cell, c)?;
+                claimed |= bit(c);
+            }
+            DestCommit::Exiled => {
+                if !q.allow_exile || s.stats_for(me, f.unit).necromancer {
+                    return None;
+                }
+                spec.moves[f.cell as usize] = MOVE_EXILE;
+            }
+            DestCommit::Open => {
+                claimed |= bit(f.cell);
+            }
+        }
+    }
+
+    // Greedily route uncommitted (`Open`) friends into attack range of committed targets if needed.
+    for (ei, e) in root.enemies.iter().enumerate() {
+        if !matches!(q.fate[ei], Fate::Kill | Fate::Unsummon) {
+            continue;
+        }
+        let est = s.effective_stats_at(e.cell);
+        for (fi, f) in root.friends.iter().enumerate() {
+            if q.dest[fi] != DestCommit::Open {
+                continue;
+            }
+            if spec.moves[f.cell as usize] != NO_MOVE {
+                continue;
+            }
+            let fst = s.effective_stats_at(f.cell);
+            if fst.lumbering || !s.can_move_piece(f.cell) {
+                continue;
+            }
+            let useful = match q.fate[ei] {
+                Fate::Kill => matches!(fst.attack, Attack::Damage(d) if d > 0)
+                    || (est.persistent && matches!(fst.attack, Attack::Unsummon(k) if k > 0)),
+                Fate::Unsummon => !est.persistent && matches!(fst.attack, Attack::Unsummon(_)),
+                _ => false,
+            };
+            if !useful || dist(f.cell, e.cell) <= u32::from(fst.range) {
+                continue;
+            }
+            let pass = s.passable_bb_for_stats(&fst, stay_enemies);
+            let ring = reachable(bit(e.cell), fst.range, FULL) & !bit(e.cell);
+            let cands = reachable(bit(f.cell), fst.speed, pass) & ring & !claimed & !stay_enemies;
+            if let Some(dst) = cells(cands).next() {
+                if let Some(k) = offset_index(f.cell, dst) {
+                    spec.moves[f.cell as usize] = k;
+                    claimed = (claimed & !bit(f.cell)) | bit(dst);
+                }
+            }
+        }
+    }
+
+    let (end, actions) = attack_part_combat_only(s, &spec, q.allow_exile).ok()?;
+    if !verify_actions_legal(s, &actions) {
+        return None;
+    }
+    let won = end.winner != 0
+        || (!s.post_reset_same_turn && end.post_reset_same_turn)
+        || end.scores != s.scores;
+    if !won {
+        // Verify all committed targets and moves were honored.
+        for (ei, e) in root.enemies.iter().enumerate() {
+            match q.fate[ei] {
+                Fate::Kill | Fate::Unsummon if end.piece_at(e.cell).is_some() => return None,
+                Fate::Stay if end.piece_at(e.cell).is_none() => return None,
+                _ => {}
+            }
+        }
+        for (fi, f) in root.friends.iter().enumerate() {
+            if let DestCommit::At(c) = q.dest[fi] {
+                if end.piece_at(c) != Some((me, f.unit)) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(Plan {
+        actions,
+        spec,
+        won,
+        end,
+    })
+}
+
+/// Realize `EndDurations` in exact `#1621 M3` unified topological order on `s` (canonical or side-1):
+/// 1. Hoisted `ManaWell` (if `spec.use_mana_well != 0` and not already active),
+/// 2. `EndDurations Normalize` casts (`+1M` Cantrip, vacates `h_old`),
+/// 3. `(EndTerrainPlace ∪ Blockade)` in unified topological order (`end_terrain_topo_sort`),
+/// 4. All Cat 4a/4b/4c unit durations (`durs_in_realization_order` excl. `Blockade`, incl. `WingClip`!)
+///    AFTER terrain clears/relocations,
+/// 5. Voluntary non-cantrip `discards`,
+/// 6. `PickSpell` (1-of-2 offer).
+pub fn apply_end_durations_and_settlement(
+    s: &mut MinionsState,
+    spec: &SpellTurnSpec,
+    mut out: Option<&mut SpellTurnSpec>,
+    mut actions: Option<&mut Vec<MinionsMove>>,
+) -> Result<(), &'static str> {
+    if !s.spells_enabled {
+        return Ok(());
+    }
+    if spec.use_mana_well != 0 && !s.side_has_inf_mana(s.side) {
+        let mv = MinionsMove::CastSpell {
+            spell: SpellId::ManaWell,
+            target: NO_CELL,
+        };
+        if Minions::is_legal(s, &mv) {
+            *s = Minions::apply(s, &mv);
+            if let Some(ref mut a) = actions {
+                a.push(mv);
+            }
+            if let Some(ref mut o) = out {
+                o.use_mana_well = 1;
+            }
+        }
+    }
+
+    let (end_norms, topo_steps, unit_durs) =
+        plan_end_durations_order(s, spec).ok_or("cyclic or invalid end_terrain_ops")?;
+
+    // Step 2: `EndDurations Normalize` (`+1M` Cantrip, vacates `h_old`).
+    for op in end_norms {
+        let mv = terrain_op_to_move(op)?;
+        if Minions::is_legal(s, &mv) {
+            *s = Minions::apply(s, &mv);
+            if let Some(ref mut a) = actions {
+                a.push(mv);
+            }
+            if let Some(ref mut o) = out {
+                let _ = o.push_end_terrain_op(op);
+            }
+        }
+    }
+
+    // Step 3: `(EndTerrainPlace ∪ Blockade)` in unified topological order!
+    for step in topo_steps {
+        match step {
+            EndTerrainStep::Blockade(h) => {
+                let mv = MinionsMove::CastSpell {
+                    spell: SpellId::Blockade,
+                    target: h,
+                };
+                if Minions::is_legal(s, &mv) {
+                    *s = Minions::apply(s, &mv);
+                    if let Some(ref mut a) = actions {
+                        a.push(mv);
+                    }
+                    if let Some(ref mut o) = out {
+                        let _ = o.push_dur(DurCast::new(SpellId::Blockade, h));
+                    }
+                }
+            }
+            EndTerrainStep::Place(op) => {
+                let mv = terrain_op_to_move(op)?;
+                if Minions::is_legal(s, &mv) {
+                    *s = Minions::apply(s, &mv);
+                    if let Some(ref mut a) = actions {
+                        a.push(mv);
+                    }
+                    if let Some(ref mut o) = out {
+                        let _ = o.push_end_terrain_op(op);
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 4: All Cat 4a/4b/4c unit durations (including `WingClip`!) AFTER terrain clears/relocations!
+    for dc in unit_durs {
+        let Some(spell) = dc.spell_id() else {
+            continue;
+        };
+        let mv = MinionsMove::CastSpell {
+            spell,
+            target: dc.target,
+        };
+        if Minions::is_legal(s, &mv) {
+            *s = Minions::apply(s, &mv);
+            if let Some(ref mut a) = actions {
+                a.push(mv);
+            }
+            if let Some(ref mut o) = out {
+                let _ = o.push_dur(dc);
+            }
+        }
+    }
+
+    // Step 5: Voluntary non-cantrip discards.
+    for &d_id in spec.discards_slice() {
+        let Some(spell) = SpellId::from_u8(d_id) else {
+            continue;
+        };
+        let mv = MinionsMove::DiscardSpell { spell };
+        if Minions::is_legal(s, &mv) {
+            *s = Minions::apply(s, &mv);
+            if let Some(ref mut a) = actions {
+                a.push(mv);
+            }
+            if let Some(ref mut o) = out {
+                let _ = o.push_discard(spell);
+            }
+        }
+    }
+
+    if spec.settle_random != 0 {
+        if let Some(ref mut o) = out {
+            o.settle_random = 1;
+        }
+    }
+
+    // Step 6: `PickSpell` (1-of-2 offer).
+    if let Some((a, b)) = s.spells.as_deref().and_then(|sp| sp.cold.offered) {
+        if a != b || spec.pick_offer != 0 {
+            let idx = if spec.pick_offer == 2 { 1u8 } else { 0u8 };
+            let mv = MinionsMove::PickSpell { idx };
+            if Minions::is_legal(s, &mv) {
+                *s = Minions::apply(s, &mv);
+                if let Some(ref mut acts) = actions {
+                    acts.push(mv);
+                }
+                if let Some(ref mut o) = out {
+                    o.pick_offer = idx + 1;
+                }
+            }
+        }
+    }
+
+    if let Some(o) = out {
+        o.canonicalize();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use playground_core::Game;
+    use rand::Rng;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        apply_end_durations_and_settlement, clear_mask_state, combat_decide_with_terrain,
+        end_terrain_topo_sort, has_valid_reloc_schedule, plan_end_durations_order,
+        realize_combat_with_cspell, select_terrain_sources_on_state, verify_actions_legal,
+        EndTerrainStep, TerrainClearCtx, TerrainClearInfo, TerrainCombatVerdict,
+    };
+    use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
+    use crate::game::{
+        encode_cell, Minions, MinionsMove, MinionsState, EXHAUSTED, PHASE_ATTACK, PHASE_SPAWN,
+    };
+    use crate::legal::{DestCommit, Fate, Query};
+    use crate::map::{dist, idx, NEIGHBORS, NO_CELL, NUM_CELLS};
+    use crate::pcb::{pcb_enumerate_pareto, PcbCtx};
+    use crate::spells::{
+        DurCast, SpellId, SpellState, TerrainOp, FULL_46_SPELL_MASK, TERRAIN_OP_NATIVE,
+        TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM, WAVE3_SPELL_MASK,
+    };
+    use crate::turn::{offset_index, realize_pcb_turn, TurnSpec, NO_MOVE, TARGET_KILL};
+    use crate::units::{
+        TerrainKind, Unit, UnitDef, UnitTable, NECRO_TERRAIN, NUM_BUYABLE, NUM_TERRAINS,
+    };
+
+    /// Build a clean canonical (`side = 0`, `PHASE_ATTACK`, `!spawn_locked`) Wave-3/Full-46 board.
+    fn make_w3_state(
+        active_mask: u64,
+        hand: &[(SpellId, u8)],
+        mana: i8,
+        money: u16,
+    ) -> MinionsState {
+        let mut s = MinionsState::with_bid(0);
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.water = 0;
+        s.graveyards = 0;
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.money = [money, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.spells_enabled = true;
+        let mut sp = SpellState::new(active_mask, false, 0x5EED);
+        sp.mana = mana;
+        {
+            let c = sp.cold_mut();
+            c.hands = [[0; 46]; 2];
+            for &(id, cnt) in hand {
+                c.hands[0][id.index()] = cnt;
+            }
+            c.offered = None;
+        }
+        s.spells = Some(Box::new(sp));
+        s
+    }
+
+    fn place(s: &mut MinionsState, side: u8, u: Unit, cell: u8) {
+        s.cells[cell as usize] = encode_cell(side, u);
+        s.pstate[cell as usize] = 0;
+    }
+
+    fn set_terrain(s: &mut MinionsState, kind: TerrainKind, cell: u8) {
+        s.spells.as_deref_mut().unwrap().terrains[kind.index()] = cell;
+    }
+
+    fn assert_legal_replay(base: &MinionsState, acts: &[MinionsMove]) -> MinionsState {
+        let mut s = base.clone();
+        for mv in acts {
+            assert!(
+                Minions::is_legal(&s, mv),
+                "illegal move {mv} in:\n{}",
+                s.render()
+            );
+            s = Minions::apply(&s, mv);
+        }
+        s
+    }
+
+    /// Lean witness 1: `bridgeInst` (`SpellTerrainOrder.lean:3294`):
+    /// Linear corridor `3 - 0 - 1 - 2` (rest water), Flood at `1`, ground attacker at `0`,
+    /// 1-HP enemy Necromancer at `2`, empty plain hex `3` adjacent to `0`.
+    #[test]
+    fn lean_witness_bridge_inst() {
+        let c3 = idx(1, 3);
+        let c0 = idx(2, 3);
+        let c1 = idx(3, 3);
+        let c2 = idx(4, 3);
+        assert_eq!(dist(c3, c0), 1);
+        assert_eq!(dist(c0, c1), 1);
+        assert_eq!(dist(c1, c2), 1);
+        let corridor = bit(c3) | bit(c0) | bit(c1) | bit(c2);
+
+        let build = |hand: &[(SpellId, u8)]| -> MinionsState {
+            let mut s = make_w3_state(WAVE3_SPELL_MASK, hand, 1, 0);
+            let mut defs = [UnitDef::EMPTY; 24];
+            // Attacker with atk=7 (>= enemy Necro's 7 defense!), def=2, spd=1, range=1, ground.
+            defs[0] = UnitDef::new(2, 1, 7, 2, 1, 1, false, false, false, false);
+            s.roster = UnitTable::intern(&defs);
+            s.water = FULL & !corridor;
+            place(&mut s, 0, Unit::slot(0), c0);
+            place(&mut s, 1, Unit::NECROMANCER, c2);
+            set_terrain(&mut s, TerrainKind::Flood, c1);
+            s
+        };
+
+        // 1. Empty hand -> M=0 blocked by Flood, no clearable non-zero masks -> Reject!
+        let s_none = build(&[]);
+        let ctx_none = TerrainClearCtx::new(&s_none);
+        assert_eq!(ctx_none.info.t0_mask, 1u8 << TerrainKind::Flood.index());
+        assert_eq!(ctx_none.info.clearable_masks, 1u16);
+        let q = Query {
+            fate: vec![Fate::Kill],
+            dest: vec![DestCommit::At(c1)],
+            allow_exile: false,
+        };
+        assert!(matches!(
+            combat_decide_with_terrain(&ctx_none, &q),
+            TerrainCombatVerdict::Reject(_)
+        ));
+
+        // 2. Hand with `Normalize` -> Accept with Normalize(Flood @ c1), kills enemy Necro!
+        let s_norm = build(&[(SpellId::Normalize, 1)]);
+        let ctx_norm = TerrainClearCtx::new(&s_norm);
+        match combat_decide_with_terrain(&ctx_norm, &q) {
+            TerrainCombatVerdict::Accept {
+                mask,
+                schedule: Some(sched),
+                ..
+            } => {
+                assert_eq!(mask, 1u8 << TerrainKind::Flood.index());
+                assert_eq!(sched.ops.len(), 1);
+                assert_eq!(sched.ops[0].op, TERRAIN_OP_NORMALIZE);
+                let end = assert_legal_replay(&s_norm, &sched.actions);
+                assert_eq!(end.winner, 1);
+
+                // Roundtrip via `realize_combat_with_cspell`:
+                let mut spec = sched.witness;
+                let _ = spec.spells.push_cs_terrain_op(sched.ops[0]);
+                let (end2, acts2) = realize_combat_with_cspell(&s_norm, &spec, false)
+                    .expect("realize_combat_with_cspell Normalize ok");
+                assert!(verify_actions_legal(&s_norm, &acts2));
+                assert_eq!(end2.winner, 1);
+            }
+            other => panic!("expected Accept with Normalize on bridgeInst, got {other:?}"),
+        }
+
+        // 3. Hand with `Flood` spell (relocation 1 -> 3!) -> Accept with relocation schedule!
+        let s_reloc = build(&[(SpellId::Flood, 1)]);
+        let ctx_reloc = TerrainClearCtx::new(&s_reloc);
+        match combat_decide_with_terrain(&ctx_reloc, &q) {
+            TerrainCombatVerdict::Accept {
+                mask,
+                schedule: Some(sched),
+                ..
+            } => {
+                assert_eq!(mask, 1u8 << TerrainKind::Flood.index());
+                assert_eq!(sched.ops.len(), 1);
+                assert_eq!(sched.ops[0].op, TERRAIN_OP_SPELL);
+                assert_eq!(sched.ops[0].dst, c3);
+                let end = assert_legal_replay(&s_reloc, &sched.actions);
+                assert_eq!(end.winner, 1);
+
+                let mut spec = sched.witness;
+                let _ = spec.spells.push_cs_terrain_op(sched.ops[0]);
+                let (end2, acts2) = realize_combat_with_cspell(&s_reloc, &spec, false)
+                    .expect("realize_combat_with_cspell Flood reloc ok");
+                assert!(verify_actions_legal(&s_reloc, &acts2));
+                assert_eq!(end2.winner, 1);
+            }
+            other => panic!("expected Accept with Flood reloc on bridgeInst, got {other:?}"),
+        }
+    }
+
+    /// Lean witness 2: `deadEndInst` (`SpellTerrainOrder.lean:3640`):
+    /// Disjoint corridors `0-1-2` (Firestorm at `1`) and `3-4-5` (Flood at `4`); only 1 `Normalize`
+    /// in hand. Each mover alone succeeds, BOTH together MUST reject!
+    #[test]
+    fn lean_witness_dead_end_inst() {
+        let a0 = idx(1, 1);
+        let a1 = idx(2, 1);
+        let a2 = idx(3, 1);
+        let b0 = idx(1, 5);
+        let b1 = idx(2, 5);
+        let b2 = idx(3, 5);
+        let land = bit(a0) | bit(a1) | bit(a2) | bit(b0) | bit(b1) | bit(b2);
+
+        let build = |n_norm: u8| -> MinionsState {
+            let mut s = make_w3_state(WAVE3_SPELL_MASK, &[(SpellId::Normalize, n_norm)], 0, 0);
+            s.water = FULL & !land;
+            // Two speed-2 ground units with def < 4 (Serpent: def=2, spd=2, !flying).
+            place(&mut s, 0, Unit::SERPENT, a0);
+            place(&mut s, 0, Unit::SERPENT, b0);
+            set_terrain(&mut s, TerrainKind::Firestorm, a1);
+            set_terrain(&mut s, TerrainKind::Flood, b1);
+            s
+        };
+
+        let s1 = build(1);
+        let ctx1 = TerrainClearCtx::new(&s1);
+        let f_order: Vec<u8> = cells(s1.side_bb(0)).collect();
+        let ia = f_order.iter().position(|&c| c == a0).unwrap();
+        let ib = f_order.iter().position(|&c| c == b0).unwrap();
+
+        // Mover A alone -> Accept!
+        let mut qa = Query {
+            fate: vec![],
+            dest: vec![DestCommit::Open; 2],
+            allow_exile: false,
+        };
+        qa.dest[ia] = DestCommit::At(a2);
+        assert!(matches!(
+            combat_decide_with_terrain(&ctx1, &qa),
+            TerrainCombatVerdict::Accept { .. }
+        ));
+
+        // Mover B alone -> Accept!
+        let mut qb = Query {
+            fate: vec![],
+            dest: vec![DestCommit::Open; 2],
+            allow_exile: false,
+        };
+        qb.dest[ib] = DestCommit::At(b2);
+        assert!(matches!(
+            combat_decide_with_terrain(&ctx1, &qb),
+            TerrainCombatVerdict::Accept { .. }
+        ));
+
+        // BOTH movers together with only 1 Normalize -> MUST Reject!
+        let mut qboth = Query {
+            fate: vec![],
+            dest: vec![DestCommit::Open; 2],
+            allow_exile: false,
+        };
+        qboth.dest[ia] = DestCommit::At(a2);
+        qboth.dest[ib] = DestCommit::At(b2);
+        assert!(matches!(
+            combat_decide_with_terrain(&ctx1, &qboth),
+            TerrainCombatVerdict::Reject(_)
+        ));
+
+        // With 2 Normalizes -> BOTH movers together -> Accept!
+        let s2 = build(2);
+        let ctx2 = TerrainClearCtx::new(&s2);
+        match combat_decide_with_terrain(&ctx2, &qboth) {
+            TerrainCombatVerdict::Accept {
+                schedule: Some(sched),
+                ..
+            } => {
+                let end = assert_legal_replay(&s2, &sched.actions);
+                assert_eq!(end.piece_at(a2), Some((0, Unit::SERPENT)));
+                assert_eq!(end.piece_at(b2), Some((0, Unit::SERPENT)));
+            }
+            other => panic!("expected Accept with 2 Normalizes on deadEndInst, got {other:?}"),
+        }
+    }
+
+    /// Lean witness 3: `midturnInst` (`SpellTerrainOrder.lean:3980`):
+    /// - Component A: `0 - 1 - 2` where `1` is water, `2` is the ONLY empty plain hex on the board,
+    ///   flying unit `0` starts at `0`.
+    /// - Component B: `3 - 4 - 5` where `Flood` sits at `4`, ground attacker `1` starts at `3`,
+    ///   exhausted enemy Necromancer sits at `5`.
+    /// At `t = 0`, ZERO `PlaceTerrain` actions are legal; yet `[Move(0->1), Flood(1->2), Move(3->4), Attack(4->5)]` WINS!
+    #[test]
+    fn lean_witness_midturn_inst() {
+        let c0 = idx(1, 1);
+        let c1 = idx(2, 1);
+        let c2 = idx(3, 1);
+        let c3 = idx(1, 5);
+        let c4 = idx(2, 5);
+        let c5 = idx(3, 5);
+        assert_eq!(dist(c0, c1), 1);
+        assert_eq!(dist(c1, c2), 1);
+        assert_eq!(dist(c3, c4), 1);
+        assert_eq!(dist(c4, c5), 1);
+
+        let mut s = make_w3_state(WAVE3_SPELL_MASK, &[(SpellId::Flood, 1)], 1, 0);
+        // UnitDef::new(cost, rebate, attack_dmg, defense, speed, range, lumbering, flying, persistent, spawn)
+        let mut defs = [UnitDef::EMPTY; 24];
+        defs[0] = UnitDef::new(2, 1, 1, 2, 1, 1, false, true, false, false); // flying relocator
+        defs[1] = UnitDef::new(2, 1, 7, 2, 1, 1, false, false, false, false); // ground killer (atk 7 >= Necro def 7)
+        s.roster = UnitTable::intern(&defs);
+        let fly_u = Unit::slot(0);
+        let grd_u = Unit::slot(1);
+
+        // `c2` is the ONLY empty plain hex on the entire board! `c0` and `c1` are water (flying unit
+        // starts on water `c0` and moves to water `c1`), `c3`/`c4`/`c5` are occupied/Flood!
+        let non_water = bit(c2) | bit(c3) | bit(c4) | bit(c5);
+        s.water = FULL & !non_water;
+        place(&mut s, 0, fly_u, c0);
+        place(&mut s, 0, grd_u, c3);
+        place(&mut s, 1, Unit::NECROMANCER, c5);
+        s.pstate[c5 as usize] |= EXHAUSTED;
+        set_terrain(&mut s, TerrainKind::Flood, c4);
+
+        // Verify at `t = 0`: ZERO `Flood` casts are legal anywhere on the board!
+        for anchor in 0..NUM_CELLS as u8 {
+            for dst in 0..NUM_CELLS as u8 {
+                assert!(!Minions::is_legal(
+                    &s,
+                    &MinionsMove::CastSpell2 {
+                        spell: SpellId::Flood,
+                        target: anchor,
+                        target2: dst,
+                    }
+                ));
+            }
+        }
+
+        let ctx = TerrainClearCtx::new(&s);
+        let friends: Vec<u8> = cells(s.side_bb(0)).collect();
+        let i_fly = friends.iter().position(|&c| c == c0).unwrap();
+        let i_grd = friends.iter().position(|&c| c == c3).unwrap();
+
+        // 1. Pinning flying unit at `c0` -> NO causal relocation schedule exists -> MUST Reject!
+        let mut q_pinned = Query {
+            fate: vec![Fate::Kill],
+            dest: vec![DestCommit::Open; 2],
+            allow_exile: false,
+        };
+        q_pinned.dest[i_fly] = DestCommit::At(c0);
+        q_pinned.dest[i_grd] = DestCommit::At(c4);
+        assert!(matches!(
+            combat_decide_with_terrain(&ctx, &q_pinned),
+            TerrainCombatVerdict::Reject(_)
+        ));
+
+        // 2. Partial query (`fly = Open`, `grd = At(c4)`) -> Accept via mid-turn relocator assist!
+        let mut q_partial = Query {
+            fate: vec![Fate::Kill],
+            dest: vec![DestCommit::Open; 2],
+            allow_exile: false,
+        };
+        q_partial.dest[i_grd] = DestCommit::At(c4);
+        match combat_decide_with_terrain(&ctx, &q_partial) {
+            TerrainCombatVerdict::Accept {
+                schedule: Some(sched),
+                ..
+            } => {
+                let end = assert_legal_replay(&s, &sched.actions);
+                assert_eq!(end.winner, 1);
+                assert_eq!(end.terrain_at(c2), Some(TerrainKind::Flood));
+            }
+            other => panic!("expected Accept on partial midturnInst, got {other:?}"),
+        }
+
+        // 3. Complete query (`fly = At(c1)`, `grd = At(c4)`) -> Accept + `realize_combat_with_cspell` + `realize_pcb_turn`!
+        let mut q_full = Query {
+            fate: vec![Fate::Kill],
+            dest: vec![DestCommit::Open; 2],
+            allow_exile: false,
+        };
+        q_full.dest[i_fly] = DestCommit::At(c1);
+        q_full.dest[i_grd] = DestCommit::At(c4);
+        match combat_decide_with_terrain(&ctx, &q_full) {
+            TerrainCombatVerdict::Accept {
+                schedule: Some(sched),
+                ..
+            } => {
+                let end = assert_legal_replay(&s, &sched.actions);
+                assert_eq!(end.winner, 1);
+
+                let mut spec = TurnSpec::empty();
+                spec.moves[c0 as usize] = offset_index(c0, c1).unwrap();
+                spec.moves[c3 as usize] = offset_index(c3, c4).unwrap();
+                spec.targets[c5 as usize] = TARGET_KILL;
+                spec.spells.pcb_mode = 1;
+                let _ = spec.spells.push_cs_terrain_op(TerrainOp::new(
+                    TerrainKind::Flood,
+                    TERRAIN_OP_SPELL,
+                    c2,
+                    c1,
+                ));
+                let (end2, acts2) = realize_combat_with_cspell(&s, &spec, false)
+                    .expect("realize_combat_with_cspell midturnInst ok");
+                assert!(verify_actions_legal(&s, &acts2));
+                assert_eq!(end2.winner, 1);
+
+                let pcb_acts =
+                    realize_pcb_turn(&s, &spec, false).expect("realize_pcb_turn midturnInst ok");
+                let end3 = assert_legal_replay(&s, &pcb_acts);
+                assert_eq!(end3.winner, 1);
+            }
+            other => panic!("expected Accept on complete midturnInst, got {other:?}"),
+        }
+    }
+
+    /// Lean witness 4: `deadlockInst` (`SpellTerrainOrder.lean:1187`):
+    /// Exact Theorem F2a deadlock on a 5-hex corridor `h1 - h2 - h3 - h4` + side pocket `h_side`
+    /// (rest water):
+    /// - Enemy `0` at `h1` (`def = 1`, `dist(h1, h3) == 2`).
+    /// - Unit `0` (`speed = 1, atk = 2`) starts at `h2` (adj to `h3`) -> moves `h2 -> h_side`
+    ///   (non-adj to `h3`) and kills enemy at `h1`!
+    /// - Unit `1` (`speed = 3`) starts at `h4` (adj to `h3`) -> moves `h4 -> h3 -> h2 -> h1`
+    ///   (landing on `h1`, non-adj to `h3`)!
+    /// Verifies exact Theorem F2a: `Moves` alone succeeds, `Blockade(h3)` at `t=0` is legal,
+    /// yet post-`Moves` `Blockade(h3)` is illegal AND pre-`Moves` `Blockade(h3)` makes `Moves` reject!
+    #[test]
+    fn lean_witness_deadlock_inst() {
+        let h1 = idx(1, 3);
+        let h2 = idx(2, 3);
+        let h3 = idx(3, 3);
+        let h4 = idx(4, 3);
+        assert_eq!(dist(h1, h2), 1);
+        assert_eq!(dist(h2, h3), 1);
+        assert_eq!(dist(h3, h4), 1);
+        assert_eq!(dist(h1, h3), 2);
+        // Common neighbor of `h1` and `h2` at distance 2 from `h3`:
+        let h_side = cells(dilate(bit(h1)) & dilate(bit(h2)) & !dilate(bit(h3)))
+            .next()
+            .expect("side pocket adj to h1 & h2, non-adj to h3");
+        assert_eq!(dist(h2, h_side), 1);
+        assert_eq!(dist(h_side, h1), 1);
+        assert!(dist(h_side, h3) >= 2);
+        let land: Bb = bit(h1) | bit(h2) | bit(h3) | bit(h4) | bit(h_side);
+
+        let mut s = make_w3_state(WAVE3_SPELL_MASK, &[(SpellId::Blockade, 1)], 0, 0);
+        let mut defs = [UnitDef::EMPTY; 24];
+        defs[0] = UnitDef::new(2, 1, 2, 2, 1, 1, false, false, false, false); // u0: speed 1, atk 2
+        defs[1] = UnitDef::new(2, 1, 1, 2, 3, 1, false, false, false, false); // u1: speed 3
+        defs[2] = UnitDef::new(1, 1, 1, 1, 1, 1, false, false, false, false); // enemy: def 1
+        s.roster = UnitTable::intern(&defs);
+        s.water = FULL & !land;
+        place(&mut s, 1, Unit::slot(2), h1);
+        place(&mut s, 0, Unit::slot(0), h2);
+        place(&mut s, 0, Unit::slot(1), h4);
+
+        // 1. `Blockade(h3)` is legal at `t = 0` (`u0` at `h2` and `u1` at `h4` are adj to `h3`).
+        let blk_mv = MinionsMove::CastSpell {
+            spell: SpellId::Blockade,
+            target: h3,
+        };
+        assert!(Minions::is_legal(&s, &blk_mv));
+
+        // 2. `Moves` alone IS realizable (`u0: move h2->h_side, atk h_side->h1`, `u1: move h4->h1`)!
+        let friends: Vec<u8> = cells(s.side_bb(0)).collect();
+        let i0 = friends.iter().position(|&c| c == h2).unwrap();
+        let i1 = friends.iter().position(|&c| c == h4).unwrap();
+        let mut q = Query {
+            fate: vec![Fate::Kill],
+            dest: vec![DestCommit::Open; 2],
+            allow_exile: false,
+        };
+        q.dest[i0] = DestCommit::At(h_side);
+        q.dest[i1] = DestCommit::At(h1);
+
+        let ctx_ok = TerrainClearCtx::new(&s);
+        let s_after = match combat_decide_with_terrain(&ctx_ok, &q) {
+            TerrainCombatVerdict::Accept { mask: 0, plan, .. } => {
+                assert_legal_replay(&s, &plan.actions)
+            }
+            other => panic!("expected Accept for Moves alone on deadlockInst, got {other:?}"),
+        };
+        // After `Moves`, `u0` is at `h_side` and `u1` is at `h1` -> NEITHER adjacent to `h3` -> `Blockade(h3)` ILLEGAL!
+        assert!(!Minions::is_legal(&s_after, &blk_mv));
+
+        // 3. Casting `Blockade(h3)` BEFORE `Moves` causes `u1` (`h4 -> h1`) to be blocked -> `combat_decide_with_terrain` REJECTS!
+        let s_blk = Minions::apply(&s, &blk_mv);
+        let ctx_blk = TerrainClearCtx::new(&s_blk);
+        assert!(matches!(
+            combat_decide_with_terrain(&ctx_blk, &q),
+            TerrainCombatVerdict::Reject(_)
+        ));
+    }
+
+    /// Opus R4 + `#1621 M3`: same-hex `Blockade(h)` + `TerrainPlace(τ, h)` declared in EITHER order
+    /// always orders `Blockade(h)` BEFORE `Place(τ, h)` and executes 100% legally in `realize_pcb_turn`!
+    #[test]
+    fn m3_opus_r4_same_hex_blockade_and_terrain_place_both_orders() {
+        let anchor = idx(2, 2);
+        let h = idx(3, 2);
+        let en = idx(5, 5);
+        assert_eq!(dist(anchor, h), 1);
+
+        let base_state = || {
+            let mut s = make_w3_state(
+                WAVE3_SPELL_MASK,
+                &[(SpellId::Blockade, 1), (SpellId::Firestorm, 1)],
+                2,
+                0,
+            );
+            place(&mut s, 0, Unit::NECROMANCER, anchor);
+            place(&mut s, 1, Unit::NECROMANCER, en);
+            s
+        };
+
+        let op_place = TerrainOp::new(TerrainKind::Firestorm, TERRAIN_OP_SPELL, h, anchor);
+        let cur_t = [NO_CELL; NUM_TERRAINS];
+        // Direct topo-sort check: Blockade(h) MUST precede Place(Firestorm, h).
+        let ord = end_terrain_topo_sort(cur_t, &[op_place], &[h]).expect("topo sort ok");
+        assert_eq!(
+            ord,
+            vec![EndTerrainStep::Blockade(h), EndTerrainStep::Place(op_place)]
+        );
+
+        // Full `realize_pcb_turn` check in both declaration orders (with Blockade in `durs` and
+        // TerrainPlace in `end_terrain_ops`, and verifying state after `apply_end_durations_and_settlement`).
+        for order_idx in 0..2 {
+            let mut s = base_state();
+            let mut spec = TurnSpec::empty();
+            spec.moves[anchor as usize] = 0;
+            spec.spells.pcb_mode = 1;
+            if order_idx == 0 {
+                let _ = spec.spells.push_dur(DurCast::new(SpellId::Blockade, h));
+                let _ = spec.spells.push_end_terrain_op(op_place);
+            } else {
+                let _ = spec.spells.push_end_terrain_op(op_place);
+                let _ = spec.spells.push_dur(DurCast::new(SpellId::Blockade, h));
+            }
+            let acts = realize_pcb_turn(&s, &spec, false).expect("realize_pcb_turn Opus R4 ok");
+            let end = assert_legal_replay(&s, &acts);
+            // Blockade persists on side 0 (expires at side 0's NEXT turn start, not opponent's!)
+            assert!(has(end.all_blockades(), h));
+            assert_eq!(end.terrain_at(h), Some(TerrainKind::Firestorm));
+
+            // Also verify direct `apply_end_durations_and_settlement` in `PHASE_SPAWN`.
+            s.phase = PHASE_SPAWN;
+            let mut eot_acts = Vec::new();
+            apply_end_durations_and_settlement(&mut s, &spec.spells, None, Some(&mut eot_acts))
+                .expect("eot apply ok");
+            assert_eq!(
+                eot_acts[0],
+                MinionsMove::CastSpell {
+                    spell: SpellId::Blockade,
+                    target: h
+                }
+            );
+            assert_eq!(
+                eot_acts[1],
+                MinionsMove::CastSpell2 {
+                    spell: SpellId::Firestorm,
+                    target: anchor,
+                    target2: h
+                }
+            );
+        }
+    }
+
+    /// `#1621 M3` case (a): `TerrainPlace(h_old -> h_new)` + `Blockade(h_old)` -> `Place` MUST run
+    /// BEFORE `Blockade(h_old)` so `h_old` is vacated first!
+    #[test]
+    fn m3_relocate_vacate_then_blockade_old_hex() {
+        let anchor = idx(2, 2);
+        let h_old = idx(3, 2);
+        let h_new = idx(2, 3);
+        let en = idx(5, 5);
+        assert_eq!(dist(anchor, h_old), 1);
+        assert_eq!(dist(anchor, h_new), 1);
+
+        let mut s = make_w3_state(
+            WAVE3_SPELL_MASK,
+            &[(SpellId::Firestorm, 1), (SpellId::Blockade, 1)],
+            2,
+            0,
+        );
+        place(&mut s, 0, Unit::NECROMANCER, anchor);
+        place(&mut s, 1, Unit::NECROMANCER, en);
+        set_terrain(&mut s, TerrainKind::Firestorm, h_old);
+
+        let op_reloc = TerrainOp::new(TerrainKind::Firestorm, TERRAIN_OP_SPELL, h_new, anchor);
+        let ord =
+            end_terrain_topo_sort(s.terrains(), &[op_reloc], &[h_old]).expect("topo sort ok");
+        assert_eq!(
+            ord,
+            vec![
+                EndTerrainStep::Place(op_reloc),
+                EndTerrainStep::Blockade(h_old)
+            ]
+        );
+
+        let mut spec = TurnSpec::empty();
+        spec.moves[anchor as usize] = 0;
+        spec.spells.pcb_mode = 1;
+        let _ = spec.spells.push_dur(DurCast::new(SpellId::Blockade, h_old));
+        let _ = spec.spells.push_end_terrain_op(op_reloc);
+
+        let acts = realize_pcb_turn(&s, &spec, false).expect("reloc then blockade ok");
+        let end = assert_legal_replay(&s, &acts);
+        assert_eq!(end.terrain_at(h_new), Some(TerrainKind::Firestorm));
+        assert_eq!(end.terrain_at(h_old), None);
+        assert!(has(end.all_blockades(), h_old));
+    }
+
+    /// `#1621 M3` case (b): `TerrainPlace(h_old -> h_new)` + `WingClip(enemy @ h_old)` ->
+    /// `Place` MUST run BEFORE `WingClip(h_old)` (since `WingClip` rejects enemies on terrain per E4)!
+    #[test]
+    fn m3_relocate_vacate_then_wing_clip_old_hex() {
+        let anchor = idx(2, 2);
+        let h_new = idx(2, 3);
+        let h_old = idx(4, 4);
+        let en_necro = idx(5, 5);
+        assert_eq!(dist(anchor, h_new), 1);
+
+        let mut s = make_w3_state(
+            WAVE3_SPELL_MASK,
+            &[(SpellId::Firestorm, 1), (SpellId::WingClip, 1)],
+            2,
+            0,
+        );
+        // Custom enemy flying minion with def=4 so it legitimately stands on Firestorm.
+        let mut defs = [UnitDef::EMPTY; 24];
+        defs[0] = UnitDef::new(3, 1, 2, 4, 2, 1, false, true, false, false);
+        s.roster = UnitTable::intern(&defs);
+        place(&mut s, 0, Unit::NECROMANCER, anchor);
+        place(&mut s, 1, Unit::slot(0), h_old);
+        place(&mut s, 1, Unit::NECROMANCER, en_necro);
+        set_terrain(&mut s, TerrainKind::Firestorm, h_old);
+
+        // Verify E4: WingClip on `h_old` is ILLEGAL while Firestorm is on `h_old`!
+        let wc_mv = MinionsMove::CastSpell {
+            spell: SpellId::WingClip,
+            target: h_old,
+        };
+        assert!(!Minions::is_legal(&s, &wc_mv));
+
+        let op_reloc = TerrainOp::new(TerrainKind::Firestorm, TERRAIN_OP_SPELL, h_new, anchor);
+        let mut spec = TurnSpec::empty();
+        spec.moves[anchor as usize] = 0;
+        spec.spells.pcb_mode = 1;
+        let _ = spec.spells.push_end_terrain_op(op_reloc);
+        let _ = spec.spells.push_dur(DurCast::new(SpellId::WingClip, h_old));
+
+        let (norms, topo, unit_durs) =
+            plan_end_durations_order(&s, &spec.spells).expect("plan ok");
+        assert!(norms.is_empty());
+        assert_eq!(topo, vec![EndTerrainStep::Place(op_reloc)]);
+        assert_eq!(unit_durs.len(), 1);
+        assert_eq!(unit_durs[0].spell_id(), Some(SpellId::WingClip));
+
+        let acts = realize_pcb_turn(&s, &spec, false).expect("reloc then wing_clip ok");
+        let end = assert_legal_replay(&s, &acts);
+        assert_eq!(end.terrain_at(h_new), Some(TerrainKind::Firestorm));
+        assert_eq!(end.terrain_at(h_old), None);
+        assert!(!end.effective_stats_at(h_old).flying);
+    }
+
+    #[test]
+    fn m3_cyclic_relocation_rejected() {
+        let h1 = idx(1, 1);
+        let h2 = idx(3, 3);
+        let a1 = idx(1, 2);
+        let a2 = idx(3, 2);
+        let mut cur = [NO_CELL; NUM_TERRAINS];
+        cur[TerrainKind::Firestorm.index()] = h1;
+        cur[TerrainKind::Flood.index()] = h2;
+        let p1 = TerrainOp::new(TerrainKind::Firestorm, TERRAIN_OP_SPELL, h2, a2);
+        let p2 = TerrainOp::new(TerrainKind::Flood, TERRAIN_OP_SPELL, h1, a1);
+        assert!(end_terrain_topo_sort(cur, &[p1, p2], &[]).is_none());
+    }
+
+    /// `ManaWell` hoisting with enemy-Ward `Terraform` (`#1605 §2.2`, `#1621 M2`):
+    /// `mana = 0`, hand = `[Terraform, ManaWell]` (`Phi = 2`), only anchor is an enemy with `ward = 1`
+    /// (`Terraform` costs `1 + 1 = 2M` -> `Phi_drop = 3 > 2` without `ManaWell`, `2 <= 2` WITH `ManaWell`).
+    #[test]
+    fn manawell_hoisting_enemy_ward_terraform() {
+        let c0 = idx(1, 3);
+        let c1 = idx(2, 3);
+        let c2 = idx(3, 3);
+        let e_ward = idx(5, 1);
+        let c_plain = idx(5, 2);
+        assert_eq!(dist(c0, c1), 1);
+        assert_eq!(dist(c1, c2), 1);
+        assert_eq!(dist(e_ward, c_plain), 1);
+
+        let mut s = make_w3_state(
+            WAVE3_SPELL_MASK,
+            &[(SpellId::Terraform, 1), (SpellId::ManaWell, 2)],
+            0,
+            0,
+        );
+        // Put 1 ManaWell first to verify exact Phi = 2 boundary!
+        s.spells.as_deref_mut().unwrap().cold_mut().hands[0][SpellId::ManaWell.index()] = 1;
+        let mut defs = [UnitDef::EMPTY; 24];
+        defs[0] = UnitDef::new(3, 1, 2, 3, 1, 1, false, false, false, false).with_ward(true);
+        defs[1] = UnitDef::new(2, 1, 7, 2, 1, 1, false, false, false, false); // ground killer (atk 7 >= Necro def 7)
+        s.roster = UnitTable::intern(&defs);
+
+        // Only `c_plain` is an empty plain hex, adjacent ONLY to enemy ward unit `e_ward`!
+        let non_water = bit(c0) | bit(c1) | bit(c2) | bit(e_ward) | bit(c_plain);
+        s.water = FULL & !non_water;
+        place(&mut s, 0, Unit::slot(1), c0);
+        place(&mut s, 1, Unit::NECROMANCER, c2);
+        place(&mut s, 1, Unit::slot(0), e_ward);
+        set_terrain(&mut s, TerrainKind::Flood, c1);
+
+        // Without ManaWell, Terraform on `e_ward` is ILLEGAL (`mana=0, rem_cards=1, cost=2 -> -2 < -1`).
+        let tf_mv = MinionsMove::CastSpell3 {
+            spell: SpellId::Terraform,
+            target: e_ward,
+            target2: c_plain,
+            arg: TerrainKind::Flood as u8,
+        };
+        assert!(!Minions::is_legal(&s, &tf_mv));
+
+        let ctx = TerrainClearCtx::new(&s);
+        let enemies: Vec<u8> = cells(s.side_bb(1)).collect();
+        let i_necro = enemies.iter().position(|&c| c == c2).unwrap();
+        let mut q = Query {
+            fate: vec![Fate::Open; enemies.len()],
+            dest: vec![DestCommit::At(c1)],
+            allow_exile: false,
+        };
+        q.fate[i_necro] = Fate::Kill;
+
+        match combat_decide_with_terrain(&ctx, &q) {
+            TerrainCombatVerdict::Accept {
+                mask,
+                schedule: Some(sched),
+                ..
+            } => {
+                assert_eq!(mask, 1u8 << TerrainKind::Flood.index());
+                assert!(sched.needs_mana_well);
+                assert_eq!(
+                    sched.actions[0],
+                    MinionsMove::CastSpell {
+                        spell: SpellId::ManaWell,
+                        target: NO_CELL
+                    }
+                );
+                assert_eq!(sched.ops[0].op, TERRAIN_OP_TERRAFORM);
+                assert_eq!(sched.ops[0].anchor, e_ward);
+                assert_eq!(sched.ops[0].dst, c_plain);
+                let end = assert_legal_replay(&s, &sched.actions);
+                assert_eq!(end.winner, 1);
+
+                // Also verify with 2 copies of ManaWell in hand: `realize_pcb_turn` casts ManaWell ONLY ONCE!
+                let mut s2 = s.clone();
+                s2.spells.as_deref_mut().unwrap().cold_mut().hands[0][SpellId::ManaWell.index()] = 2;
+                let mut spec = TurnSpec::empty();
+                spec.moves[c0 as usize] = offset_index(c0, c1).unwrap();
+                spec.targets[c2 as usize] = TARGET_KILL;
+                spec.spells.pcb_mode = 1;
+                spec.spells.use_mana_well = 1;
+                let _ = spec.spells.push_cs_terrain_op(sched.ops[0]);
+                let acts = realize_pcb_turn(&s2, &spec, false).expect("realize_pcb_turn ok");
+                let well_casts = acts
+                    .iter()
+                    .filter(|m| {
+                        matches!(
+                            m,
+                            MinionsMove::CastSpell {
+                                spell: SpellId::ManaWell,
+                                ..
+                            }
+                        )
+                    })
+                    .count();
+                assert_eq!(well_casts, 1, "ManaWell must never be double-cast");
+                let end2 = assert_legal_replay(&s2, &acts);
+                assert_eq!(end2.winner, 1);
+            }
+            other => panic!("expected Accept with hoisted ManaWell, got {other:?}"),
+        }
+    }
+
+    /// `#1621 M6` Pareto terrain source selection:
+    /// - `Native` strictly dominates spending any card,
+    /// - Friendly `Terraform` strictly dominates enemy-Ward `Terraform`,
+    /// - BOTH `MatchingSpell(τ)` AND friendly `Terraform` returned when both in hand & Phi-affordable,
+    /// - `NECRO_TERRAIN` selection-turn ban (`terrain_necro_just_picked`) skips `Native` cleanly!
+    #[test]
+    fn m6_pareto_terrain_source_selection_and_necro_ban() {
+        let u_cell = idx(2, 2);
+        let dst = idx(3, 2);
+        let e_cell = idx(4, 2);
+        assert_eq!(dist(u_cell, dst), 1);
+        assert_eq!(dist(e_cell, dst), 1);
+
+        // 1. Native `Ghost` (`Flood`) dominates `Flood` spell + `Terraform`.
+        let mut s = make_w3_state(
+            WAVE3_SPELL_MASK,
+            &[(SpellId::Flood, 1), (SpellId::Terraform, 1)],
+            2,
+            0,
+        );
+        let mut defs = [UnitDef::EMPTY; 24];
+        defs[0] = UnitDef::new(2, 1, 1, 2, 1, 1, false, true, false, false)
+            .with_terrain(TerrainKind::Flood);
+        defs[1] = UnitDef::new(2, 1, 1, 2, 1, 1, false, false, false, false).with_ward(true);
+        s.roster = UnitTable::intern(&defs);
+        place(&mut s, 0, Unit::slot(0), u_cell);
+        place(&mut s, 1, Unit::slot(1), e_cell);
+
+        let par_nat = select_terrain_sources_on_state(&s, TerrainKind::Flood, dst);
+        assert_eq!(par_nat.primary.unwrap().op, TERRAIN_OP_NATIVE);
+        assert_eq!(par_nat.primary.unwrap().cards, 0);
+        assert!(par_nat.alt_terraform.is_none());
+
+        // 2. Non-native unit + BOTH `Firestorm` spell (`0M`) AND friendly `Terraform` (`1M`) -> BOTH returned!
+        s.spells.as_deref_mut().unwrap().cold_mut().hands[0][SpellId::Firestorm.index()] = 1;
+        let par_both = select_terrain_sources_on_state(&s, TerrainKind::Firestorm, dst);
+        let p = par_both.primary.expect("primary matching spell");
+        let a = par_both.alt_terraform.expect("alt friendly terraform");
+        assert_eq!(p.op, TERRAIN_OP_SPELL);
+        assert_eq!(p.raw_mana, 0);
+        assert_eq!(a.op, TERRAIN_OP_TERRAFORM);
+        assert_eq!(a.raw_mana, 1);
+        assert!(!a.enemy_anchor);
+        assert_eq!(par_both.as_vec().len(), 2);
+
+        // 3. Friendly `Terraform` dominates enemy-Ward `Terraform`.
+        s.spells.as_deref_mut().unwrap().cold_mut().hands[0][SpellId::Firestorm.index()] = 0;
+        let par_tf = select_terrain_sources_on_state(&s, TerrainKind::Firestorm, dst);
+        let tf = par_tf.primary.expect("friendly terraform");
+        assert_eq!(tf.op, TERRAIN_OP_TERRAFORM);
+        assert_eq!(tf.anchor, u_cell);
+        assert!(!tf.enemy_anchor);
+        assert_eq!(tf.raw_mana, 1);
+
+        // 4. `NECRO_TERRAIN` selection-turn ban (`E8`): skips `Native` on turn picked, allows `MatchingSpell`!
+        let mut s_nt = make_w3_state(
+            WAVE3_SPELL_MASK,
+            &[(SpellId::Earthquake, 1), (SpellId::Terraform, 1)],
+            2,
+            0,
+        );
+        s_nt.necros[0] = NECRO_TERRAIN;
+        s_nt.spells.as_deref_mut().unwrap().terrain_necro_just_picked[0] = true;
+        place(&mut s_nt, 0, Unit::NECROMANCER, u_cell);
+        let par_banned = select_terrain_sources_on_state(&s_nt, TerrainKind::Earthquake, dst);
+        assert_eq!(par_banned.primary.unwrap().op, TERRAIN_OP_SPELL);
+        assert_eq!(par_banned.alt_terraform.unwrap().op, TERRAIN_OP_TERRAFORM);
+        // Clear selection-turn ban -> `Native` immediately dominates!
+        s_nt.spells.as_deref_mut().unwrap().terrain_necro_just_picked[0] = false;
+        let par_unbanned = select_terrain_sources_on_state(&s_nt, TerrainKind::Earthquake, dst);
+        assert_eq!(par_unbanned.primary.unwrap().op, TERRAIN_OP_NATIVE);
+        assert!(par_unbanned.alt_terraform.is_none());
+    }
+
+    /// 520 randomized terrain + PCB boards verifying `combat_decide_with_terrain` +
+    /// `realize_combat_with_cspell` + `realize_pcb_turn` step-by-step `Minions::is_legal`!
+    #[test]
+    fn randomized_520_terrain_plus_pcb_boards_step_by_step_is_legal() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0xCAFE_BEEF_3333);
+        let mut defs = [UnitDef::EMPTY; 24];
+        // Diverse roster covering all 4 terrain predicates + native terrain_spawn + ward + blink:
+        defs[0] = UnitDef::new(2, 1, 2, 4, 1, 1, false, false, false, false); // def>=4 (Firestorm)
+        defs[1] = UnitDef::new(2, 1, 2, 2, 2, 1, false, false, false, false); // spd>=2 (Earthquake)
+        defs[2] = UnitDef::new(3, 1, 2, 2, 2, 1, false, true, false, false)
+            .with_terrain(TerrainKind::Flood); // flying + native Flood
+        defs[3] = UnitDef::new(3, 1, 2, 2, 1, 1, false, false, true, false)
+            .with_terrain(TerrainKind::Firestorm); // persistent + native Firestorm
+        defs[4] = UnitDef::new(2, 1, 1, 2, 1, 1, false, false, false, false).with_ward(true);
+        let table = UnitTable::intern(&defs);
+        let pool = [
+            Unit::ZOMBIE,
+            Unit::slot(0),
+            Unit::slot(1),
+            Unit::slot(2),
+            Unit::slot(3),
+        ];
+
+        let mut accepted_total = 0usize;
+        let mut accepted_nonzero_mask = 0usize;
+        let mut realized_full_pcb = 0usize;
+
+        for case_idx in 0..520usize {
+            let side = (case_idx % 2) as u8;
+            let mut s = make_w3_state(FULL_46_SPELL_MASK, &[], rng.gen_range(0..=3i8), rng.gen_range(2..=6));
+            s.roster = table;
+            s.side = 0; // Build canonically, then rotate for side == 1!
+
+            // Random hand of Wave-3 + Cat-3 + EndDurations spells.
+            {
+                let sp = s.spells.as_deref_mut().unwrap();
+                let spell_pool = [
+                    SpellId::Normalize,
+                    SpellId::Firestorm,
+                    SpellId::Earthquake,
+                    SpellId::Flood,
+                    SpellId::Whirlwind,
+                    SpellId::Terraform,
+                    SpellId::Blockade,
+                    SpellId::ManaWell,
+                    SpellId::Reposition,
+                    SpellId::Spawn,
+                    SpellId::LesserSpawn,
+                    SpellId::RaiseZombie,
+                    SpellId::Shield,
+                    SpellId::WingClip,
+                ];
+                let n_cards = rng.gen_range(2..=6usize);
+                let c = sp.cold_mut();
+                for _ in 0..n_cards {
+                    let id = spell_pool[rng.gen_range(0..spell_pool.len())];
+                    if c.hands[0][id.index()] < 2 {
+                        c.hands[0][id.index()] += 1;
+                    }
+                }
+            }
+
+            let mut occ: Bb = 0;
+            let pick_free = |rng: &mut ChaCha8Rng, occ: &mut Bb| -> u8 {
+                loop {
+                    let q = rng.gen_range(0..7u8);
+                    let r = rng.gen_range(0..7u8);
+                    let c = idx(q, r);
+                    if !has(*occ, c) {
+                        *occ |= bit(c);
+                        return c;
+                    }
+                }
+            };
+
+            // 1–4 water hexes.
+            for _ in 0..rng.gen_range(0..=4usize) {
+                let w = pick_free(&mut rng, &mut occ);
+                s.water |= bit(w);
+            }
+
+            // Friendly & enemy Necros + 2–4 friendly minions + 1–3 enemy minions.
+            let n0 = pick_free(&mut rng, &mut occ);
+            let n1 = pick_free(&mut rng, &mut occ);
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+
+            let mut f_cells = vec![n0];
+            for _ in 0..rng.gen_range(2..=4usize) {
+                let c = pick_free(&mut rng, &mut occ);
+                let u = pool[rng.gen_range(0..pool.len())];
+                place(&mut s, 0, u, c);
+                f_cells.push(c);
+            }
+            let mut e_cells = vec![n1];
+            for _ in 0..rng.gen_range(1..=3usize) {
+                let c = pick_free(&mut rng, &mut occ);
+                let u = if rng.gen_bool(0.35) {
+                    Unit::slot(4)
+                } else {
+                    Unit::ZOMBIE
+                };
+                place(&mut s, 1, u, c);
+                e_cells.push(c);
+            }
+
+            // Place 1–3 random terrains on empty plain hexes (often adjacent to a friendly unit!).
+            let n_terr = rng.gen_range(1..=3usize);
+            for t_i in 0..n_terr {
+                let kind = TerrainKind::ALL[t_i];
+                let mut placed_c = NO_CELL;
+                if rng.gen_bool(0.65) {
+                    let fc = f_cells[rng.gen_range(0..f_cells.len())];
+                    for &nb in &NEIGHBORS[fc as usize] {
+                        if nb != NO_CELL && s.is_empty_plain(nb) && !has(occ, nb) {
+                            placed_c = nb;
+                            occ |= bit(nb);
+                            break;
+                        }
+                    }
+                }
+                if placed_c == NO_CELL {
+                    for _ in 0..16 {
+                        let c = idx(rng.gen_range(0..7u8), rng.gen_range(0..7u8));
+                        if s.is_empty_plain(c) {
+                            placed_c = c;
+                            occ |= bit(c);
+                            break;
+                        }
+                    }
+                }
+                if placed_c != NO_CELL {
+                    set_terrain(&mut s, kind, placed_c);
+                }
+            }
+
+            // Optional 0–1 Blockade on an empty plain hex.
+            if rng.gen_bool(0.35) {
+                for _ in 0..16 {
+                    let c = idx(rng.gen_range(0..7u8), rng.gen_range(0..7u8));
+                    if s.is_empty_plain(c) && !has(s.all_blockades(), c) {
+                        s.spells.as_deref_mut().unwrap().blockades[1] |= bit(c);
+                        break;
+                    }
+                }
+            }
+
+            // Build a combat query on `s`: pick 1 friendly unit to move 1 step (possibly onto a terrain!).
+            let friends_sorted: Vec<u8> = cells(s.side_bb(0)).collect();
+            let enemies_sorted: Vec<u8> = cells(s.side_bb(1)).collect();
+            let mut q = Query {
+                fate: vec![Fate::Open; enemies_sorted.len()],
+                dest: vec![DestCommit::Open; friends_sorted.len()],
+                allow_exile: false,
+            };
+            let pick_fi = rng.gen_range(0..friends_sorted.len());
+            let f_from = friends_sorted[pick_fi];
+            let mut target_dst = f_from;
+            for &nb in &NEIGHBORS[f_from as usize] {
+                if nb != NO_CELL && s.cells[nb as usize] == 0 && !has(s.water, nb) {
+                    target_dst = nb;
+                    if s.terrain_at(nb).is_some() {
+                        break;
+                    }
+                }
+            }
+            q.dest[pick_fi] = DestCommit::At(target_dst);
+
+            let ctx = TerrainClearCtx::new(&s);
+            let info_check = TerrainClearInfo::compute(&s);
+            assert_eq!(ctx.info, info_check);
+            assert_eq!(clear_mask_state(&s, 0).terrains(), s.terrains());
+
+            if let TerrainCombatVerdict::Accept {
+                mask,
+                plan,
+                schedule,
+            } = combat_decide_with_terrain(&ctx, &q)
+            {
+                accepted_total += 1;
+                if mask != 0 {
+                    accepted_nonzero_mask += 1;
+                }
+                let mut spec = plan.spec;
+                spec.spells.pcb_mode = 1;
+                if let Some(sched) = schedule {
+                    assert!(
+                        verify_actions_legal(&s, &sched.actions),
+                        "case {case_idx}: schedule actions illegal"
+                    );
+                    if sched.needs_mana_well {
+                        spec.spells.use_mana_well = 1;
+                    }
+                    for &op in &sched.ops {
+                        let _ = spec.spells.push_cs_terrain_op(op);
+                    }
+                    // Also check direct `has_valid_reloc_schedule` on `sched.witness`!
+                    assert!(has_valid_reloc_schedule(&s, &sched.witness, mask).is_some());
+                }
+
+                // Verify `realize_combat_with_cspell` (on side 0 or rotated side 1!).
+                let (test_s, test_spec) = if side == 1 {
+                    (s.rotated(), spec.rotated())
+                } else {
+                    (s.clone(), spec)
+                };
+                let (s_cs, cs_acts) = realize_combat_with_cspell(&test_s, &test_spec, false)
+                    .expect("realize_combat_with_cspell must succeed on accepted witness");
+                assert!(
+                    verify_actions_legal(&test_s, &cs_acts),
+                    "case {case_idx}: realize_combat_with_cspell illegal"
+                );
+
+                // Now build a complete PCB + optional EndDurations spec and verify `realize_pcb_turn`!
+                let mut full_spec = test_spec;
+                let mut spawns = [0u8; NUM_CELLS];
+                let mut necro_move = NO_MOVE;
+                let pcb_ctx = PcbCtx::new(&test_s, &s_cs, s_cs.side_bb(test_s.side), false);
+                for u in &pcb_ctx.units {
+                    if u.is_necro {
+                        necro_move = offset_index(pcb_ctx.necro_orig, u.pos).unwrap_or(0);
+                    } else {
+                        spawns[u.pos as usize] = u.utype.0;
+                    }
+                }
+                // Try adding 1 legal fresh Zombie spawn next to a native spawner if affordable.
+                if !s_cs.spawn_locked && s_cs.money[test_s.side as usize] >= 1 {
+                    let sb = s_cs.spawn_bb_for(test_s.side, Unit::ZOMBIE);
+                    if let Some(sh) = cells(sb).next() {
+                        spawns[sh as usize] = Unit::ZOMBIE.0;
+                    }
+                }
+                let pareto = pcb_enumerate_pareto(&s_cs, &pcb_ctx, necro_move, &spawns);
+                if let Some(best) = pareto.first() {
+                    full_spec.spawns = spawns;
+                    if pcb_ctx.necro_orig != NO_CELL && necro_move != NO_MOVE {
+                        full_spec.moves[pcb_ctx.necro_orig as usize] = necro_move;
+                    }
+                    full_spec.spells.pcb_cards = best.counts;
+                    full_spec.spells.set_pcb_money_spent(best.gold_spent);
+                    full_spec.spells.set_pcb_exiled_mask(best.exiled_mask);
+
+                    // Optionally add a legal EndDurations `Blockade` or `Normalize` if in hand!
+                    let post_sp = s_cs.spells.as_deref().unwrap();
+                    let rem_blk = post_sp.cold.hands[test_s.side as usize][SpellId::Blockade.index()];
+                    let phi_rem = i32::from(post_sp.mana)
+                        + i32::from(post_sp.cold.hand_size(test_s.side))
+                        - i32::from(best.phi_drop);
+                    if rem_blk > 0 && phi_rem >= 1 {
+                        'find_blk: for u in &pcb_ctx.units {
+                            if u.exhausted {
+                                continue;
+                            }
+                            for &nb in &NEIGHBORS[u.pos as usize] {
+                                if nb != NO_CELL
+                                    && spawns[nb as usize] == 0
+                                    && s_cs.is_empty_plain(nb)
+                                    && !has(s_cs.all_blockades(), nb)
+                                {
+                                    let _ = full_spec
+                                        .spells
+                                        .push_dur(DurCast::new(SpellId::Blockade, nb));
+                                    break 'find_blk;
+                                }
+                            }
+                        }
+                    }
+
+                    let full_acts = realize_pcb_turn(&test_s, &full_spec, false)
+                        .expect("realize_pcb_turn must succeed on verified PCB+terrain board");
+                    assert!(
+                        verify_actions_legal(&test_s, &full_acts),
+                        "case {case_idx}: realize_pcb_turn illegal"
+                    );
+                    realized_full_pcb += 1;
+                }
+            }
+        }
+
+        assert!(
+            accepted_total >= 350,
+            "expected rich accepted coverage across 520 boards, got {accepted_total}"
+        );
+        assert!(
+            accepted_nonzero_mask >= 40,
+            "expected non-zero terrain clearing coverage across 520 boards, got {accepted_nonzero_mask}"
+        );
+        assert!(
+            realized_full_pcb >= 350,
+            "expected full PCB+terrain realization coverage, got {realized_full_pcb}"
+        );
+    }
+}

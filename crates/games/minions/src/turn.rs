@@ -57,6 +57,7 @@
 //! dropped and reported back through [`Realized::spec`], which is what the nets
 //! train on.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::mem::{align_of, size_of};
@@ -77,12 +78,16 @@ use crate::game::{
 use crate::map::{cell_name, dist, rot, NO_CELL, NUM_CELLS};
 use crate::pcb::{pcb_enumerate_pareto, pcb_realize_to_moves, PcbCtx, PcbRealization};
 use crate::spells::{
-    DurCast, SpellId, SpellTurnSpec, SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1,
-    SPELL_TURN_SPEC_BYTES_W2,
+    DurCast, SpellId, SpellTurnSpec, TerrainOp, SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1,
+    SPELL_TURN_SPEC_BYTES_W2, TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
+    TERRAIN_OP_TERRAFORM,
 };
-use crate::steps::{apply_spell_turn_spec, combat_core_masks, turn_actions};
+use crate::steps::{combat_core_masks, turn_actions};
+use crate::terrain_solve::{
+    apply_end_durations_and_settlement, terrain_op_to_move, verify_actions_legal,
+};
 use crate::units::{
-    Attack, Unit, ADV_NECRO_FULL_NAMES, BUYABLE, N_ADV_NECROS, N_ADV_NECROS_FULL,
+    Attack, TerrainKind, Unit, ADV_NECRO_FULL_NAMES, BUYABLE, N_ADV_NECROS, N_ADV_NECROS_FULL,
 };
 use playground_core::{Game, Outcome};
 
@@ -496,6 +501,11 @@ impl TurnSpec {
         }
 
         let mut cur = state.clone();
+        // Track terrain ops `(op, had_later_combat, post_combat)` so `PHASE_ATTACK` terrain clears
+        // followed by combat moves/attacks go into `cs_terrain_ops` while post-combat/EOT terrain
+        // ops go into `end_terrain_ops` cleanly (even on `spawn_locked` turns!).
+        let mut terrain_log: Vec<(TerrainOp, bool, bool)> = Vec::new();
+        let mut entered_post_combat = cur.phase == PHASE_SPAWN;
         // Each unit moves at most once and attacks at most once, plus spawns and
         // two phase closes; the cap is a guard against a rules change making this
         // unbounded, not an expected limit.
@@ -509,8 +519,16 @@ impl TurnSpec {
                 break;
             }
             let Some(mv) = choose(&cur) else { break };
+            if cur.phase == PHASE_SPAWN {
+                entered_post_combat = true;
+            }
             match mv {
                 MinionsMove::Move { .. } | MinionsMove::Cycle { .. } => {
+                    for entry in &mut terrain_log {
+                        if !entry.2 {
+                            entry.1 = true;
+                        }
+                    }
                     // All at once: a cycle's members trade cells.
                     let moved: Vec<(u8, u8)> = mv
                         .relocations()
@@ -528,27 +546,34 @@ impl TurnSpec {
                         origin[to as usize] = o;
                     }
                 }
-                MinionsMove::Attack { from, to } | MinionsMove::AttackSplit { from, to, .. } => {
+                MinionsMove::Attack { from: _, to }
+                | MinionsMove::AttackSplit { from: _, to, .. } => {
+                    for entry in &mut terrain_log {
+                        if !entry.2 {
+                            entry.1 = true;
+                        }
+                    }
                     // Record the *outcome*, not the blow: a strike that only
                     // chips is worth nothing (damage clears at end of turn) and
                     // must stay `TARGET_STAY`.
                     let before = cur.piece_at(to);
                     let after = Minions::apply(&cur, &mv);
-                    if before.is_some() && after.piece_at(to) != before {
-                        let unsummon = !cur.effective_stats_at(to).persistent
-                            && cur.piece_at(from).is_some_and(|_| {
-                                matches!(cur.effective_stats_at(from).attack, Attack::Unsummon(_))
-                            });
-                        spec.targets[to as usize] = if unsummon {
-                            TARGET_UNSUMMON
-                        } else {
-                            TARGET_KILL
-                        };
+                    if let Some((def_side, _)) = before {
+                        if after.piece_at(to) != before {
+                            let unsummon = after.reinforcements[def_side as usize]
+                                != cur.reinforcements[def_side as usize];
+                            spec.targets[to as usize] = if unsummon {
+                                TARGET_UNSUMMON
+                            } else {
+                                TARGET_KILL
+                            };
+                        }
                     }
                     cur = after;
                     continue;
                 }
                 MinionsMove::Spawn { unit, at } => {
+                    entered_post_combat = true;
                     spec.spawns[at as usize] = unit.0;
                 }
                 MinionsMove::Exile { at } => {
@@ -567,22 +592,78 @@ impl TurnSpec {
                 MinionsMove::CastSpell { spell, target } => {
                     if spell == SpellId::ManaWell {
                         spec.spells.use_mana_well = 1;
+                    } else if spell == SpellId::Normalize {
+                        if let Some(kind) = cur.terrain_at(target) {
+                            terrain_log.push((
+                                TerrainOp::new(kind, TERRAIN_OP_NORMALIZE, target, NO_CELL),
+                                false,
+                                entered_post_combat,
+                            ));
+                        }
                     } else if spell.is_duration() {
+                        entered_post_combat = true;
                         let _ = spec.spells.push_dur(DurCast::new(spell, target));
                     }
                 }
-                MinionsMove::CastSpell2 { .. }
-                | MinionsMove::SpawnTerrain { .. }
-                | MinionsMove::CastSpell3 { .. } => {}
+                MinionsMove::CastSpell2 {
+                    spell,
+                    target,
+                    target2,
+                } => {
+                    if let Some(kind) = spell.terrain_kind() {
+                        terrain_log.push((
+                            TerrainOp::new(kind, TERRAIN_OP_SPELL, target2, target),
+                            false,
+                            entered_post_combat,
+                        ));
+                    }
+                }
+                MinionsMove::SpawnTerrain { unit, terrain, dst } => {
+                    if let Some(kind) = TerrainKind::from_u8(terrain) {
+                        terrain_log.push((
+                            TerrainOp::new(kind, TERRAIN_OP_NATIVE, dst, unit),
+                            false,
+                            entered_post_combat,
+                        ));
+                    }
+                }
+                MinionsMove::CastSpell3 {
+                    spell,
+                    target,
+                    target2,
+                    arg,
+                } => {
+                    if spell == SpellId::Terraform {
+                        if let Some(kind) = TerrainKind::from_u8(arg) {
+                            terrain_log.push((
+                                TerrainOp::new(kind, TERRAIN_OP_TERRAFORM, target2, target),
+                                false,
+                                entered_post_combat,
+                            ));
+                        }
+                    }
+                }
                 MinionsMove::DiscardSpell { spell } => {
+                    entered_post_combat = true;
                     let _ = spec.spells.push_discard(spell);
                 }
                 MinionsMove::PickSpell { idx } => {
+                    entered_post_combat = true;
                     spec.spells.pick_offer = idx + 1;
                 }
-                MinionsMove::Buy(_) | MinionsMove::EndPhase | MinionsMove::Resign => {}
+                MinionsMove::EndPhase => {
+                    entered_post_combat = true;
+                }
+                MinionsMove::Buy(_) | MinionsMove::Resign => {}
             }
             cur = Minions::apply(&cur, &mv);
+        }
+        for (op, had_later_combat, post_combat) in terrain_log {
+            if had_later_combat && !post_combat {
+                let _ = spec.spells.push_cs_terrain_op(op);
+            } else {
+                let _ = spec.spells.push_end_terrain_op(op);
+            }
         }
         spec.spells.canonicalize();
         spec
@@ -602,11 +683,7 @@ impl TurnSpec {
                 continue;
             }
             let st = state.effective_stats_at(c);
-            let pass = if st.flying {
-                FULL
-            } else {
-                FULL & !(enemy | state.water)
-            };
+            let pass = state.passable_bb_for_stats(&st, enemy);
             // Destination must be empty and unclaimed, so declarations don't
             // collide — the same masking the diffusion sampler will do.
             let open = reachable(bit(c), st.speed, pass) & empty_bb(state) & !claimed;
@@ -636,18 +713,14 @@ impl TurnSpec {
 
         let mut purse = state.money[me as usize];
         for at in state.spawn_cells(me) {
-            let is_water = has(state.water, at);
             let affordable: Vec<Unit> = BUYABLE
                 .iter()
                 .copied()
                 .filter(|&u| {
-                    if !state.roster.is_occupied(u) {
+                    if !state.roster.is_occupied(u) || !state.can_spawn_at(u, at) {
                         return false;
                     }
                     let st = state.buyable_stats(u);
-                    if is_water && !st.flying {
-                        return false;
-                    }
                     let slot = u.reinforcement_slot().expect("buyable");
                     state.reinforcements[me as usize][slot] > 0
                         || (state.can_buy(me, u) && st.cost <= purse)
@@ -1121,7 +1194,7 @@ pub fn attack_part_combat_only(
     fc.spawns = [0; NUM_CELLS];
     fc.spells = SpellTurnSpec::EMPTY;
     if spec.spells.pcb_mode == 1 {
-        let (combat_mask, _, _, _) = combat_core_masks(base, spec);
+        let (combat_mask, _) = combat_mask_with_cspell_relocators(base, spec);
         for c in 0..NUM_CELLS {
             if !has(combat_mask, c as u8) {
                 fc.moves[c] = NO_MOVE;
@@ -1171,6 +1244,8 @@ pub fn attack_part_combat_only(
                 | MinionsMove::Spawn { .. }
                 | MinionsMove::CastSpell { .. }
                 | MinionsMove::CastSpell2 { .. }
+                | MinionsMove::CastSpell3 { .. }
+                | MinionsMove::SpawnTerrain { .. }
                 | MinionsMove::DiscardSpell { .. }
                 | MinionsMove::PickSpell { .. }
         ) {
@@ -1192,10 +1267,755 @@ pub fn attack_part_combat_only(
     Ok((s, kept))
 }
 
-/// Realize a complete Wave-2 `pcb_mode == 1` [`TurnSpec`] from `base` (`M2` + `M3` single source
-/// of truth): runs [`attack_part_combat_only`], guards mid-turn Necro kill / board reset,
-/// compiles the post-combat board via [`pcb_realize_to_moves`], applies `EndDurations` &
-/// `CardSettlement` via [`apply_spell_turn_spec`], and closes the turn with `EndPhase`.
+/// Extend `combat_core_masks` with any friendly relocator unit whose declared destination is the
+/// anchor of a non-`Normalize` `cs_terrain_ops` relocation (capturing `midturnInst` in `pcb_mode == 1`).
+fn combat_mask_with_cspell_relocators(base: &MinionsState, spec: &TurnSpec) -> (Bb, Bb) {
+    let (mut combat_mask, mut committed_combat_dests, _, _) = combat_core_masks(base, spec);
+    let cs_ops = spec.spells.cs_terrain_ops_slice();
+    if !cs_ops.is_empty() {
+        let mut anchors: Bb = 0;
+        for op in cs_ops {
+            if op.op != TERRAIN_OP_NORMALIZE && (op.anchor as usize) < NUM_CELLS {
+                anchors |= bit(op.anchor);
+            }
+        }
+        if anchors != 0 {
+            let all_friends = side_bb(base, 0);
+            for f in cells(all_friends) {
+                let k = spec.moves[f as usize];
+                if k == NO_MOVE || k == MOVE_EXILE || (k as usize) >= N_OFFSETS {
+                    continue;
+                }
+                let d = MOVE_DEST[f as usize][k as usize];
+                if d != NO_CELL && has(anchors, d) && !has(combat_mask, f) {
+                    combat_mask |= bit(f);
+                    committed_combat_dests |= bit(d);
+                }
+            }
+            loop {
+                let mut added: Bb = 0;
+                for f in cells(combat_mask) {
+                    let k = spec.moves[f as usize];
+                    if k == NO_MOVE || k == 0 || k == MOVE_EXILE || (k as usize) >= N_OFFSETS {
+                        continue;
+                    }
+                    let d = MOVE_DEST[f as usize][k as usize];
+                    if d != NO_CELL && has(all_friends, d) && !has(combat_mask, d) {
+                        added |= bit(d);
+                        let kd = spec.moves[d as usize];
+                        let dd = if kd == NO_MOVE || kd == 0 {
+                            d
+                        } else if (kd as usize) < N_OFFSETS {
+                            MOVE_DEST[d as usize][kd as usize]
+                        } else {
+                            NO_CELL
+                        };
+                        if dd != NO_CELL {
+                            committed_combat_dests |= bit(dd);
+                        }
+                    }
+                }
+                if added == 0 {
+                    break;
+                }
+                combat_mask |= added;
+            }
+        }
+    }
+    (combat_mask, committed_combat_dests)
+}
+
+/// Live combat-fixpoint progress state shared by [`realize_canonical_into`],
+/// [`realize_combat_with_cspell`], and `terrain_solve::has_valid_reloc_schedule`.
+pub(crate) struct CombatFixpointTracker {
+    pub want: [u8; NUM_CELLS],
+    pub pending: Bb,
+    pub exile_pending: Bb,
+    pub exile_at: [u8; NUM_CELLS],
+    pub out: TurnSpec,
+    pub fid: Fidelity,
+}
+
+/// Initialize a [`CombatFixpointTracker`] from live canonical state `s` and declared `spec`.
+pub(crate) fn init_combat_tracker(
+    s: &MinionsState,
+    spec: &TurnSpec,
+    allow_exile: bool,
+) -> CombatFixpointTracker {
+    let me = s.side;
+    let mut want = [NO_CELL; NUM_CELLS];
+    let mut pending: Bb = 0;
+    let mut exile_pending: Bb = 0;
+    let mut exile_at = [NO_CELL; NUM_CELLS];
+    let mut out = TurnSpec::empty();
+    let mut fid = Fidelity::default();
+
+    for c in cells(side_bb(s, me)) {
+        let k = spec.moves[c as usize];
+        if k == MOVE_EXILE {
+            if allow_exile && s.can_exile_piece(c) {
+                exile_pending |= bit(c);
+                exile_at[c as usize] = c;
+                fid.declared_moves += 1;
+            }
+            continue;
+        }
+        if k == NO_MOVE || k as usize >= N_OFFSETS {
+            continue;
+        }
+        let d = MOVE_DEST[c as usize][k as usize];
+        if d != NO_CELL && d != c {
+            want[c as usize] = d;
+            pending |= bit(c);
+            fid.declared_moves += 1;
+        } else if k == 0 {
+            out.moves[c as usize] = 0;
+        }
+    }
+    for c in cells(side_bb(s, 1 - me)) {
+        if spec.targets[c as usize] != TARGET_STAY {
+            fid.declared_kills += 1;
+        }
+    }
+    CombatFixpointTracker {
+        want,
+        pending,
+        exile_pending,
+        exile_at,
+        out,
+        fid,
+    }
+}
+
+/// Execute the greedy `E1 / M / A / C / E2` combat fixpoint on live state `s` (canonical side 0),
+/// using `s.passable_bb_for_stats(&st, enemy)` so terrains and blockades are honored exactly
+/// (`#1621 M1.2`). When `flush_exiles` is true, also flushes remaining `exile_pending` at the end.
+pub(crate) fn combat_fixpoint_step(
+    s: &mut MinionsState,
+    spec: &TurnSpec,
+    tr: &mut CombatFixpointTracker,
+    actions: &mut Vec<MinionsMove>,
+    start_post_reset: bool,
+    start_scores: [u8; 2],
+    flush_exiles: bool,
+) {
+    let me = s.side;
+    loop {
+        tr.fid.iterations += 1;
+        let mut progress = false;
+
+        // ── E1: exile any pending-exile unit that has already attacked, and execute
+        // attack-exile / move-attack-exile relays for declared kill targets before
+        // non-exiling movers occupy the relay hex.
+        if tr.exile_pending != 0 && s.winner == 0 {
+            for o in cells(tr.exile_pending) {
+                let cur = tr.exile_at[o as usize];
+                if cur == NO_CELL || !s.can_exile_piece(cur) {
+                    tr.exile_pending &= !bit(o);
+                    tr.exile_at[o as usize] = NO_CELL;
+                    continue;
+                }
+                if let Some((_, u)) = s.piece_at(cur) {
+                    if s.pstate[cur as usize] & ATTACKED != 0 && !s.can_attack_piece(cur, u) {
+                        let mv = MinionsMove::Exile { at: cur };
+                        s.exile_cell_in_place(cur);
+                        s.ply += 1;
+                        actions.push(mv);
+                        tr.out.moves[o as usize] = MOVE_EXILE;
+                        tr.exile_pending &= !bit(o);
+                        tr.exile_at[o as usize] = NO_CELL;
+                        tr.fid.done_moves += 1;
+                        progress = true;
+                    }
+                }
+            }
+            if tr.exile_pending != 0 && tr.fid.done_kills < tr.fid.declared_kills {
+                let enemies = side_bb(s, 1 - me);
+                let mut tgt_bb: Bb = 0;
+                for e in cells(enemies) {
+                    let want_t = spec.targets[e as usize];
+                    if want_t == TARGET_KILL
+                        || (want_t == TARGET_UNSUMMON
+                            && s.piece_at(e)
+                                .is_some_and(|_| !s.effective_stats_at(e).persistent))
+                    {
+                        tgt_bb |= bit(e);
+                    }
+                }
+                if tgt_bb != 0 {
+                    let mut non_exile_kill_cover: Bb = 0;
+                    let mut non_exile_unsummon_cover: Bb = 0;
+                    for f in cells(side_bb(s, me)) {
+                        if has(tr.exile_pending, f) {
+                            continue;
+                        }
+                        let Some((_, fu)) = s.piece_at(f) else {
+                            continue;
+                        };
+                        if !s.can_attack_piece(f, fu) {
+                            continue;
+                        }
+                        let fst = s.effective_stats_at(f);
+                        let dest = if tr.want[f as usize] != NO_CELL {
+                            tr.want[f as usize]
+                        } else {
+                            f
+                        };
+                        if dest != f && (fst.lumbering || !s.can_move_piece(f)) {
+                            continue;
+                        }
+                        let cover = reachable(bit(dest), fst.range, FULL) & !bit(dest);
+                        non_exile_kill_cover |= cover;
+                        if matches!(fst.attack, Attack::Unsummon(_)) {
+                            non_exile_unsummon_cover |= cover;
+                        }
+                    }
+                    let mut prio_tgt_bb: Bb = 0;
+                    for e in cells(tgt_bb) {
+                        let covered = if spec.targets[e as usize] == TARGET_UNSUMMON {
+                            has(non_exile_unsummon_cover, e)
+                        } else {
+                            has(non_exile_kill_cover, e)
+                        };
+                        if !covered {
+                            prio_tgt_bb |= bit(e);
+                        }
+                    }
+                    for o in cells(tr.exile_pending) {
+                        let cur = tr.exile_at[o as usize];
+                        let Some((_, u)) = s.piece_at(cur) else {
+                            continue;
+                        };
+                        if !s.can_attack_piece(cur, u) {
+                            continue;
+                        }
+                        let mut struck = false;
+                        while s.winner == 0 && s.can_attack_piece(cur, u) {
+                            let adj = tgt_bb
+                                & reachable(bit(cur), s.effective_stats_at(cur).range, FULL);
+                            let mut best_e = NO_CELL;
+                            for cand_bb in [adj & prio_tgt_bb, adj] {
+                                for e in cells(cand_bb) {
+                                    if s.piece_at(e).is_some()
+                                        && can_exile_hit(s, cur, e, spec.targets[e as usize])
+                                    {
+                                        best_e = e;
+                                        break;
+                                    }
+                                }
+                                if best_e != NO_CELL {
+                                    break;
+                                }
+                            }
+                            if best_e == NO_CELL {
+                                break;
+                            }
+                            let atk = MinionsMove::Attack {
+                                from: cur,
+                                to: best_e,
+                            };
+                            *s = Minions::apply(s, &atk);
+                            actions.push(atk);
+                            struck = true;
+                            if s.piece_at(best_e).is_none() {
+                                tr.out.targets[best_e as usize] = spec.targets[best_e as usize];
+                                tr.fid.done_kills += 1;
+                                tgt_bb &= !bit(best_e);
+                                prio_tgt_bb &= !bit(best_e);
+                            }
+                        }
+                        if struck {
+                            if s.winner == 0 && s.can_exile_piece(cur) {
+                                let ex = MinionsMove::Exile { at: cur };
+                                s.exile_cell_in_place(cur);
+                                s.ply += 1;
+                                actions.push(ex);
+                                tr.out.moves[o as usize] = MOVE_EXILE;
+                                tr.exile_pending &= !bit(o);
+                                tr.exile_at[o as usize] = NO_CELL;
+                                tr.fid.done_moves += 1;
+                            }
+                            progress = true;
+                            if s.winner != 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if s.winner == 0 && tr.exile_pending != 0 && tgt_bb != 0 {
+                        // Next try move -> attack -> exile relays onto empty attack-ring hexes.
+                        let enemy = side_bb(s, 1 - me);
+                        let empty = empty_bb(s);
+                        for o in cells(tr.exile_pending) {
+                            let cur = tr.exile_at[o as usize];
+                            let Some((_, u)) = s.piece_at(cur) else {
+                                continue;
+                            };
+                            let st = s.effective_stats_at(cur);
+                            if st.lumbering || !s.can_move_piece(cur) || !s.can_attack_piece(cur, u)
+                            {
+                                continue;
+                            }
+                            let pass = s.passable_bb_for_stats(&st, enemy);
+                            let reach_base = reachable(bit(cur), st.speed, pass) & empty;
+                            let mut relay: Option<(u8, u8)> = None;
+                            'find_relay: for cand_tgt_bb in [prio_tgt_bb, tgt_bb] {
+                                if cand_tgt_bb == 0 {
+                                    continue;
+                                }
+                                let hit_ring = reachable(cand_tgt_bb, st.range, FULL);
+                                for m in cells(reach_base & hit_ring) {
+                                    for e in cells(cand_tgt_bb & reachable(bit(m), st.range, FULL)) {
+                                        if s.piece_at(e).is_some()
+                                            && can_exile_hit(s, cur, e, spec.targets[e as usize])
+                                        {
+                                            relay = Some((m, e));
+                                            break 'find_relay;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((m, first_e)) = relay {
+                                let mv = MinionsMove::Move { from: cur, to: m };
+                                s.move_cell_in_place(cur, m);
+                                s.ply += 1;
+                                actions.push(mv);
+                                let mut next_e = first_e;
+                                while s.winner == 0 && s.can_attack_piece(m, u) {
+                                    let atk = MinionsMove::Attack {
+                                        from: m,
+                                        to: next_e,
+                                    };
+                                    *s = Minions::apply(s, &atk);
+                                    actions.push(atk);
+                                    if s.piece_at(next_e).is_none() {
+                                        tr.out.targets[next_e as usize] =
+                                            spec.targets[next_e as usize];
+                                        tr.fid.done_kills += 1;
+                                        tgt_bb &= !bit(next_e);
+                                        prio_tgt_bb &= !bit(next_e);
+                                    }
+                                    if s.winner != 0 || !s.can_attack_piece(m, u) {
+                                        break;
+                                    }
+                                    let adj = tgt_bb & reachable(bit(m), st.range, FULL);
+                                    next_e = NO_CELL;
+                                    for cand_bb in [adj & prio_tgt_bb, adj] {
+                                        for e in cells(cand_bb) {
+                                            if s.piece_at(e).is_some()
+                                                && can_exile_hit(s, m, e, spec.targets[e as usize])
+                                            {
+                                                next_e = e;
+                                                break;
+                                            }
+                                        }
+                                        if next_e != NO_CELL {
+                                            break;
+                                        }
+                                    }
+                                    if next_e == NO_CELL {
+                                        break;
+                                    }
+                                }
+                                if s.winner == 0 && s.can_exile_piece(m) {
+                                    let ex = MinionsMove::Exile { at: m };
+                                    s.exile_cell_in_place(m);
+                                    s.ply += 1;
+                                    actions.push(ex);
+                                    tr.out.moves[o as usize] = MOVE_EXILE;
+                                    tr.exile_pending &= !bit(o);
+                                    tr.exile_at[o as usize] = NO_CELL;
+                                    tr.fid.done_moves += 1;
+                                }
+                                progress = true;
+                                if s.winner != 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── M: every pending move whose destination is now free and reachable.
+        if s.winner == 0 && tr.pending != 0 {
+            let enemy = side_bb(s, 1 - me);
+            let mut empty = empty_bb(s);
+            for o in cells(tr.pending) {
+                let d = tr.want[o as usize];
+                let Some((sd, _)) = s.piece_at(o) else {
+                    tr.want[o as usize] = NO_CELL;
+                    tr.pending &= !bit(o);
+                    continue;
+                };
+                if sd != me || !s.can_move_piece(o) {
+                    continue;
+                }
+                if !has(empty, d) {
+                    continue;
+                }
+                let st = s.effective_stats_at(o);
+                let pass = s.passable_bb_for_stats(&st, enemy);
+                if !has(reachable(bit(o), st.speed, pass), d) {
+                    continue;
+                }
+                let mv = MinionsMove::Move { from: o, to: d };
+                s.move_cell_in_place(o, d);
+                s.ply += 1;
+                actions.push(mv);
+                empty = (empty | bit(o)) & !bit(d);
+                tr.out.moves[o as usize] = spec.moves[o as usize];
+                tr.want[o as usize] = NO_CELL;
+                tr.pending &= !bit(o);
+                tr.fid.done_moves += 1;
+                progress = true;
+            }
+        }
+
+        // ── A: every declared kill/unsummon that can now be completed.
+        if s.winner == 0 && tr.fid.done_kills < tr.fid.declared_kills {
+            progress |= attack_pass(
+                s,
+                spec,
+                &mut tr.out,
+                actions,
+                &mut tr.fid,
+                &tr.want,
+                me,
+                start_post_reset,
+                start_scores,
+            );
+        }
+
+        let board_reset =
+            (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
+        if s.winner != 0 || board_reset {
+            break;
+        }
+
+        // ── C: when nothing else moves, the declared cycles.
+        if !progress && tr.pending != 0 {
+            for mv in declared_cycles(s, &tr.want, me) {
+                *s = Minions::apply(s, &mv);
+                actions.push(mv);
+                for (o, _) in mv.relocations() {
+                    tr.out.moves[o as usize] = spec.moves[o as usize];
+                    tr.want[o as usize] = NO_CELL;
+                    tr.pending &= !bit(o);
+                    tr.fid.done_moves += 1;
+                }
+                progress = true;
+            }
+        }
+
+        // ── E2: bare exile to free a hex for pending movers / relays when nothing else progressed.
+        if !progress && s.winner == 0 && tr.exile_pending != 0 {
+            let mut wanted: Bb = 0;
+            for p in cells(tr.pending) {
+                let d = tr.want[p as usize];
+                if d != NO_CELL {
+                    wanted |= bit(d);
+                }
+            }
+            let pick = cells(tr.exile_pending)
+                .find(|&o| {
+                    let cur = tr.exile_at[o as usize];
+                    cur != NO_CELL && s.can_exile_piece(cur) && has(wanted, cur)
+                })
+                .or_else(|| {
+                    cells(tr.exile_pending).find(|&o| {
+                        let cur = tr.exile_at[o as usize];
+                        cur != NO_CELL && s.can_exile_piece(cur)
+                    })
+                });
+            if let Some(o) = pick {
+                let cur = tr.exile_at[o as usize];
+                let ex = MinionsMove::Exile { at: cur };
+                s.exile_cell_in_place(cur);
+                s.ply += 1;
+                actions.push(ex);
+                tr.out.moves[o as usize] = MOVE_EXILE;
+                tr.exile_pending &= !bit(o);
+                tr.exile_at[o as usize] = NO_CELL;
+                tr.fid.done_moves += 1;
+                progress = true;
+            }
+        }
+
+        if !progress || s.winner != 0 {
+            break;
+        }
+    }
+
+    let board_reset = (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
+    if flush_exiles && s.winner == 0 && !board_reset && tr.exile_pending != 0 {
+        for o in cells(tr.exile_pending) {
+            let cur = tr.exile_at[o as usize];
+            if cur != NO_CELL && s.can_exile_piece(cur) {
+                let ex = MinionsMove::Exile { at: cur };
+                s.exile_cell_in_place(cur);
+                s.ply += 1;
+                actions.push(ex);
+                tr.out.moves[o as usize] = MOVE_EXILE;
+                tr.exile_pending &= !bit(o);
+                tr.exile_at[o as usize] = NO_CELL;
+                tr.fid.done_moves += 1;
+            }
+        }
+    }
+}
+
+/// Generate all permutations of `0..n` (`n <= 4` -> at most 24 permutations).
+fn index_permutations(n: usize) -> Vec<Vec<usize>> {
+    let mut cur: Vec<usize> = (0..n).collect();
+    let mut out = Vec::new();
+    fn gen(k: usize, a: &mut [usize], out: &mut Vec<Vec<usize>>) {
+        if k <= 1 {
+            out.push(a.to_vec());
+            return;
+        }
+        gen(k - 1, a, out);
+        for i in 0..(k - 1) {
+            if k % 2 == 0 {
+                a.swap(i, k - 1);
+            } else {
+                a.swap(0, k - 1);
+            }
+            gen(k - 1, a, out);
+        }
+    }
+    gen(n, &mut cur, &mut out);
+    out
+}
+
+/// Realize the pre-PCB combat + `CombatSpells` terrain clearing/relocation phase (`#1605 §2.1.3`,
+/// `#1621 M2`):
+/// 1. Hoists `ManaWell` to `t = 0` if `spec.spells.use_mana_well != 0` (waiving enemy-Ward
+///    `Terraform` surcharges!).
+/// 2. Applies all `Normalize` ops in `spec.spells.cs_terrain_ops` at `t = 0` (`normalize_commutes_to_t0`).
+/// 3. If no non-`Normalize` relocations exist, delegates directly to [`attack_part_combat_only`].
+/// 4. Otherwise searches `<= k! <= 24` causal permutations interleaving `relocs[π[j]]` with the
+///    live greedy combat fixpoint [`combat_fixpoint_step`], verifying every emitted move via
+///    `Minions::is_legal`!
+pub fn realize_combat_with_cspell(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    allow_exile: bool,
+) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
+    if base.side == 1 {
+        let (s_rot, acts_rot) =
+            realize_combat_with_cspell(&base.rotated(), &spec.rotated(), allow_exile)?;
+        return Ok((
+            s_rot.rotated(),
+            acts_rot.iter().map(MinionsMove::rotated).collect(),
+        ));
+    }
+
+    let cs_ops = spec.spells.cs_terrain_ops_slice();
+    let hoist_well = base.spells_enabled
+        && spec.spells.use_mana_well != 0
+        && !base.side_has_inf_mana(0);
+
+    // Zero-overhead fast path when no pre-PCB terrain ops and no ManaWell hoisting needed.
+    if cs_ops.is_empty() && !hoist_well {
+        return attack_part_combat_only(base, spec, allow_exile);
+    }
+
+    let mut s0 = base.clone();
+    let mut acts0: Vec<MinionsMove> = Vec::with_capacity(cs_ops.len() + 1);
+
+    // Step 0a: Hoist `ManaWell` to `t = 0` when `spec.spells.use_mana_well != 0`.
+    if hoist_well {
+        let mv = MinionsMove::CastSpell {
+            spell: SpellId::ManaWell,
+            target: NO_CELL,
+        };
+        if Minions::is_legal(&s0, &mv) {
+            s0 = Minions::apply(&s0, &mv);
+            acts0.push(mv);
+        }
+    }
+
+    // Step 0b: Apply all `Normalize` ops at `t = 0` (`normalize_commutes_to_t0`).
+    let mut relocs: Vec<TerrainOp> = Vec::with_capacity(cs_ops.len());
+    for &op in cs_ops {
+        if op.op == TERRAIN_OP_NORMALIZE {
+            let mv = terrain_op_to_move(op)?;
+            if !Minions::is_legal(&s0, &mv) {
+                return Err("illegal combat Normalize");
+            }
+            s0 = Minions::apply(&s0, &mv);
+            acts0.push(mv);
+        } else {
+            relocs.push(op);
+        }
+    }
+
+    // Build combat-core spec (honoring `pcb_mode == 1` + relocator anchor units).
+    let mut fc = *spec;
+    fc.spawns = [0; NUM_CELLS];
+    fc.spells = SpellTurnSpec::EMPTY;
+    if spec.spells.pcb_mode == 1 {
+        let (combat_mask, _) = combat_mask_with_cspell_relocators(base, spec);
+        for c in 0..NUM_CELLS {
+            if !has(combat_mask, c as u8) {
+                fc.moves[c] = NO_MOVE;
+            }
+        }
+    }
+    if !allow_exile && fc.moves.iter().any(|&k| k == MOVE_EXILE) {
+        return Err("combat exile disallowed");
+    }
+
+    // Fast path: no relocations (only `ManaWell` / `Normalize`).
+    if relocs.is_empty() {
+        let (s_after, combat_acts) = attack_part_combat_only(&s0, &fc, allow_exile)?;
+        acts0.extend(combat_acts);
+        if !verify_actions_legal(base, &acts0) {
+            return Err("combat cspell trace failed is_legal");
+        }
+        return Ok((s_after, acts0));
+    }
+
+    // Sub-fast-path: try applying all `relocs` at `t = 0` in declared order.
+    {
+        let mut s_batch = s0.clone();
+        let mut batch_acts = acts0.clone();
+        let mut all_ok = true;
+        for &op in &relocs {
+            let Ok(mv) = terrain_op_to_move(op) else {
+                all_ok = false;
+                break;
+            };
+            if !Minions::is_legal(&s_batch, &mv) {
+                all_ok = false;
+                break;
+            }
+            s_batch = Minions::apply(&s_batch, &mv);
+            batch_acts.push(mv);
+        }
+        if all_ok {
+            if let Ok((s_after, combat_acts)) = attack_part_combat_only(&s_batch, &fc, allow_exile) {
+                batch_acts.extend(combat_acts);
+                if verify_actions_legal(base, &batch_acts) {
+                    return Ok((s_after, batch_acts));
+                }
+            }
+        }
+    }
+
+    // General causal permutation search (`<= k! <= 24`): interleave `relocs[π[j]]` with
+    // `combat_fixpoint_step` on live state `s` and verify every move via `Minions::is_legal`!
+    let start_post_reset = base.post_reset_same_turn;
+    let start_scores = base.scores;
+    for perm in index_permutations(relocs.len()) {
+        // Try both `advance_before_legal = false` (apply reloc immediately when legal) and `true`
+        // (advance combat before applying reloc).
+        for advance_before_legal in [false, true] {
+            let mut cur = s0.clone();
+            let mut cur_acts = acts0.clone();
+            let mut tr = init_combat_tracker(&cur, &fc, allow_exile);
+            let mut perm_ok = true;
+
+            for &idx in &perm {
+                let op = relocs[idx];
+                let Ok(mv) = terrain_op_to_move(op) else {
+                    perm_ok = false;
+                    break;
+                };
+                if advance_before_legal || !Minions::is_legal(&cur, &mv) {
+                    combat_fixpoint_step(
+                        &mut cur,
+                        &fc,
+                        &mut tr,
+                        &mut cur_acts,
+                        start_post_reset,
+                        start_scores,
+                        false,
+                    );
+                    let reset = (!start_post_reset && cur.post_reset_same_turn)
+                        || cur.scores != start_scores;
+                    if cur.winner != 0 || reset {
+                        break;
+                    }
+                }
+                if !Minions::is_legal(&cur, &mv) {
+                    perm_ok = false;
+                    break;
+                }
+                cur = Minions::apply(&cur, &mv);
+                cur_acts.push(mv);
+            }
+            if !perm_ok {
+                continue;
+            }
+            // Finish remaining combat moves/attacks/exiles after all relocations fired.
+            let reset_now =
+                (!start_post_reset && cur.post_reset_same_turn) || cur.scores != start_scores;
+            if cur.winner == 0 && !reset_now {
+                combat_fixpoint_step(
+                    &mut cur,
+                    &fc,
+                    &mut tr,
+                    &mut cur_acts,
+                    start_post_reset,
+                    start_scores,
+                    true,
+                );
+            }
+            let reset_after =
+                (!start_post_reset && cur.post_reset_same_turn) || cur.scores != start_scores;
+            if cur.winner != 0 || reset_after {
+                if verify_actions_legal(base, &cur_acts) {
+                    return Ok((cur, cur_acts));
+                }
+                continue;
+            }
+            let done_all = tr.pending == 0
+                && tr.exile_pending == 0
+                && tr.fid.done_kills == tr.fid.declared_kills
+                && cells(side_bb(&cur, 1)).all(|e| fc.targets[e as usize] == TARGET_STAY);
+            if done_all && verify_actions_legal(base, &cur_acts) {
+                return Ok((cur, cur_acts));
+            }
+            // Residual complete fallback via `attack_part_combat_only`.
+            let mut rem = TurnSpec::empty();
+            for o in cells(tr.pending) {
+                let d = tr.want[o as usize];
+                if d != NO_CELL && cur.piece_at(o).is_some_and(|(sd, _)| sd == 0) {
+                    if let Some(k) = offset_index(o, d) {
+                        rem.moves[o as usize] = k;
+                    }
+                }
+            }
+            for o in cells(tr.exile_pending) {
+                let c_ex = tr.exile_at[o as usize];
+                if c_ex != NO_CELL && cur.piece_at(c_ex).is_some_and(|(sd, _)| sd == 0) {
+                    rem.moves[c_ex as usize] = MOVE_EXILE;
+                }
+            }
+            for e in cells(side_bb(&cur, 1)) {
+                if fc.targets[e as usize] != TARGET_STAY {
+                    rem.targets[e as usize] = fc.targets[e as usize];
+                }
+            }
+            if let Ok((s_fin, rem_acts)) = attack_part_combat_only(&cur, &rem, allow_exile) {
+                cur_acts.extend(rem_acts);
+                if verify_actions_legal(base, &cur_acts) {
+                    return Ok((s_fin, cur_acts));
+                }
+            }
+        }
+    }
+
+    Err("combat terrain relocation schedule failed")
+}
+
+/// Realize a complete Wave-2/3 `pcb_mode == 1` [`TurnSpec`] from `base` (`M2` + `M3` single source
+/// of truth): runs [`realize_combat_with_cspell`] (hoisted `ManaWell` + pre-PCB `cs_terrain_ops`
+/// interleaved with combat), guards mid-turn Necro kill / board reset, compiles the post-combat
+/// board via [`pcb_realize_to_moves`], applies `EndDurations` in unified `#1621 M3` topological
+/// order + `CardSettlement` via [`apply_end_durations_and_settlement`], and closes with `EndPhase`.
 pub fn realize_pcb_turn(
     base: &MinionsState,
     spec: &TurnSpec,
@@ -1213,8 +2033,8 @@ pub fn realize_pcb_turn(
         return Ok(acts_rot.iter().map(MinionsMove::rotated).collect());
     }
 
-    let (_, committed_combat_dests, _, _) = combat_core_masks(base, spec);
-    let (mut s_cs, mut acts) = attack_part_combat_only(base, spec, allow_exile)?;
+    let (_, committed_combat_dests) = combat_mask_with_cspell_relocators(base, spec);
+    let (mut s_cs, mut acts) = realize_combat_with_cspell(base, spec, allow_exile)?;
 
     let board_reset =
         (!base.post_reset_same_turn && s_cs.post_reset_same_turn) || s_cs.scores != base.scores;
@@ -1268,7 +2088,7 @@ pub fn realize_pcb_turn(
 
     if s_cs.winner == 0 && s_cs.side == 0 {
         if s_cs.spells_enabled {
-            apply_spell_turn_spec(&mut s_cs, &spec.spells, Some(&mut acts));
+            apply_end_durations_and_settlement(&mut s_cs, &spec.spells, None, Some(&mut acts))?;
         }
         if s_cs.winner == 0 && s_cs.side == 0 {
             if !Minions::is_legal(&s_cs, &MinionsMove::EndPhase) {
@@ -1298,7 +2118,7 @@ pub fn realize_attack(state: &MinionsState, spec: &TurnSpec) -> Realized {
 pub fn realize_attack_quiet(state: &MinionsState, spec: &TurnSpec) -> Realized {
     debug_assert_eq!(state.side, 0);
     thread_local! {
-        static BUF: std::cell::RefCell<Vec<MinionsMove>> = std::cell::RefCell::new(Vec::with_capacity(64));
+        static BUF: RefCell<Vec<MinionsMove>> = RefCell::new(Vec::with_capacity(64));
     }
     BUF.with(|b| {
         let mut b = b.borrow_mut();
@@ -1358,401 +2178,51 @@ fn realize_canonical_into(
     let start_post_reset = s.post_reset_same_turn;
     let start_scores = s.scores;
 
-    // Pending declared moves, indexed by *origin*: each unit moves at most once,
-    // so the origin identifies it for the whole turn.
-    let mut want = [NO_CELL; NUM_CELLS];
-    let mut pending: Bb = 0;
-    let mut exile_pending: Bb = 0;
-    let mut exile_at = [NO_CELL; NUM_CELLS];
-    for c in cells(side_bb(&s, me)) {
-        let k = spec.moves[c as usize];
-        if k == MOVE_EXILE {
-            if s.can_exile_piece(c) {
-                exile_pending |= bit(c);
-                exile_at[c as usize] = c;
-                fid.declared_moves += 1;
+    // Pre-combat `CombatSpells` terrain ops (if declared in legacy non-PCB mode):
+    // hoist `ManaWell` (if requested) and execute `cs_terrain_ops` via `realize_combat_with_cspell`.
+    let mut tr = init_combat_tracker(&s, spec, true);
+    if s.spells_enabled && !spec.spells.cs_terrain_ops_slice().is_empty() {
+        if let Ok((s_after, cs_acts)) = realize_combat_with_cspell(&s, spec, true) {
+            s = s_after;
+            actions.extend(cs_acts);
+            out.moves = spec.moves;
+            out.targets = spec.targets;
+            out.spells.use_mana_well = spec.spells.use_mana_well;
+            for &op in spec.spells.cs_terrain_ops_slice() {
+                let _ = out.spells.push_cs_terrain_op(op);
             }
-            continue;
-        }
-        if k == NO_MOVE || k as usize >= N_OFFSETS {
-            continue;
-        }
-        let d = MOVE_DEST[c as usize][k as usize];
-        if d != NO_CELL && d != c {
-            want[c as usize] = d;
-            pending |= bit(c);
-            fid.declared_moves += 1;
-        } else if k == 0 {
-            out.moves[c as usize] = 0; // an honoured "stay"
-        }
-    }
-    for c in cells(side_bb(&s, 1 - me)) {
-        if spec.targets[c as usize] != TARGET_STAY {
-            fid.declared_kills += 1;
-        }
-    }
-
-    loop {
-        fid.iterations += 1;
-        let mut progress = false;
-
-        // ── E1: exile any pending-exile unit that has already attacked, and execute
-        // attack-exile / move-attack-exile relays for declared kill targets before
-        // non-exiling movers occupy the relay hex.
-        if exile_pending != 0 && s.winner == 0 {
-            for o in cells(exile_pending) {
-                let cur = exile_at[o as usize];
-                if cur == NO_CELL || !s.can_exile_piece(cur) {
-                    exile_pending &= !bit(o);
-                    exile_at[o as usize] = NO_CELL;
-                    continue;
-                }
-                if let Some((_, u)) = s.piece_at(cur) {
-                    if s.pstate[cur as usize] & ATTACKED != 0 && !s.can_attack_piece(cur, u) {
-                        let mv = MinionsMove::Exile { at: cur };
-                        s.exile_cell_in_place(cur);
-                        s.ply += 1;
-                        actions.push(mv);
-                        out.moves[o as usize] = MOVE_EXILE;
-                        exile_pending &= !bit(o);
-                        exile_at[o as usize] = NO_CELL;
-                        fid.done_moves += 1;
-                        progress = true;
-                    }
-                }
-            }
-            if exile_pending != 0 && fid.done_kills < fid.declared_kills {
-                let enemies = side_bb(&s, 1 - me);
-                let mut tgt_bb: Bb = 0;
-                for e in cells(enemies) {
-                    let want_t = spec.targets[e as usize];
-                    if want_t == TARGET_KILL
-                        || (want_t == TARGET_UNSUMMON
-                            && s.piece_at(e)
-                                .is_some_and(|_| !s.effective_stats_at(e).persistent))
-                    {
-                        tgt_bb |= bit(e);
-                    }
-                }
-                if tgt_bb != 0 {
-                    // Prefer targets no non-exiled friendly unit can hit from its declared final cell,
-                    // so exiled relay attackers do not steal kills/unsummons already covered by regular units.
-                    let mut non_exile_kill_cover: Bb = 0;
-                    let mut non_exile_unsummon_cover: Bb = 0;
-                    for f in cells(side_bb(&s, me)) {
-                        if has(exile_pending, f) {
-                            continue;
-                        }
-                        let Some((_, fu)) = s.piece_at(f) else {
-                            continue;
-                        };
-                        if !s.can_attack_piece(f, fu) {
-                            continue;
-                        }
-                        let fst = s.effective_stats_at(f);
-                        let dest = if want[f as usize] != NO_CELL {
-                            want[f as usize]
-                        } else {
-                            f
-                        };
-                        if dest != f && (fst.lumbering || !s.can_move_piece(f)) {
-                            continue;
-                        }
-                        let cover = reachable(bit(dest), fst.range, FULL) & !bit(dest);
-                        non_exile_kill_cover |= cover;
-                        if matches!(fst.attack, Attack::Unsummon(_)) {
-                            non_exile_unsummon_cover |= cover;
-                        }
-                    }
-                    let mut prio_tgt_bb: Bb = 0;
-                    for e in cells(tgt_bb) {
-                        let covered = if spec.targets[e as usize] == TARGET_UNSUMMON {
-                            has(non_exile_unsummon_cover, e)
-                        } else {
-                            has(non_exile_kill_cover, e)
-                        };
-                        if !covered {
-                            prio_tgt_bb |= bit(e);
-                        }
-                    }
-                    // First try in-place attack + exile (handles lumbering units and multi-attackers).
-                    for o in cells(exile_pending) {
-                        let cur = exile_at[o as usize];
-                        let Some((_, u)) = s.piece_at(cur) else {
-                            continue;
-                        };
-                        if !s.can_attack_piece(cur, u) {
-                            continue;
-                        }
-                        let mut struck = false;
-                        while s.winner == 0 && s.can_attack_piece(cur, u) {
-                            let adj = tgt_bb & reachable(bit(cur), s.effective_stats_at(cur).range, FULL);
-                            let mut best_e = NO_CELL;
-                            for cand_bb in [adj & prio_tgt_bb, adj] {
-                                for e in cells(cand_bb) {
-                                    if s.piece_at(e).is_some()
-                                        && can_exile_hit(&s, cur, e, spec.targets[e as usize])
-                                    {
-                                        best_e = e;
-                                        break;
-                                    }
-                                }
-                                if best_e != NO_CELL {
-                                    break;
-                                }
-                            }
-                            if best_e == NO_CELL {
-                                break;
-                            }
-                            let atk = MinionsMove::Attack { from: cur, to: best_e };
-                            s = Minions::apply(&s, &atk);
-                            actions.push(atk);
-                            struck = true;
-                            if s.piece_at(best_e).is_none() {
-                                out.targets[best_e as usize] = spec.targets[best_e as usize];
-                                fid.done_kills += 1;
-                                tgt_bb &= !bit(best_e);
-                                prio_tgt_bb &= !bit(best_e);
-                            }
-                        }
-                        if struck {
-                            if s.winner == 0 && s.can_exile_piece(cur) {
-                                let ex = MinionsMove::Exile { at: cur };
-                                s.exile_cell_in_place(cur);
-                                s.ply += 1;
-                                actions.push(ex);
-                                out.moves[o as usize] = MOVE_EXILE;
-                                exile_pending &= !bit(o);
-                                exile_at[o as usize] = NO_CELL;
-                                fid.done_moves += 1;
-                            }
-                            progress = true;
-                            if s.winner != 0 {
-                                break;
-                            }
-                        }
-                    }
-                    if s.winner == 0 && exile_pending != 0 && tgt_bb != 0 {
-                        // Next try move -> attack -> exile relays onto empty attack-ring hexes.
-                        let enemy = side_bb(&s, 1 - me);
-                        let ground_pass = FULL & !(enemy | s.water);
-                        let empty = empty_bb(&s);
-                        for o in cells(exile_pending) {
-                            let cur = exile_at[o as usize];
-                            let Some((_, u)) = s.piece_at(cur) else {
-                                continue;
-                            };
-                            let st = s.effective_stats_at(cur);
-                            if st.lumbering || !s.can_move_piece(cur) || !s.can_attack_piece(cur, u) {
-                                continue;
-                            }
-                            let pass = if st.flying { FULL } else { ground_pass };
-                            let reach_base = reachable(bit(cur), st.speed, pass) & empty;
-                            let mut relay: Option<(u8, u8)> = None;
-                            'find_relay: for cand_tgt_bb in [prio_tgt_bb, tgt_bb] {
-                                if cand_tgt_bb == 0 {
-                                    continue;
-                                }
-                                let hit_ring = reachable(cand_tgt_bb, st.range, FULL);
-                                for m in cells(reach_base & hit_ring) {
-                                    for e in cells(cand_tgt_bb & reachable(bit(m), st.range, FULL)) {
-                                        if s.piece_at(e).is_some()
-                                            && can_exile_hit(&s, cur, e, spec.targets[e as usize])
-                                        {
-                                            relay = Some((m, e));
-                                            break 'find_relay;
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some((m, first_e)) = relay {
-                                let mv = MinionsMove::Move { from: cur, to: m };
-                                s.move_cell_in_place(cur, m);
-                                s.ply += 1;
-                                actions.push(mv);
-                                let mut next_e = first_e;
-                                while s.winner == 0 && s.can_attack_piece(m, u) {
-                                    let atk = MinionsMove::Attack { from: m, to: next_e };
-                                    s = Minions::apply(&s, &atk);
-                                    actions.push(atk);
-                                    if s.piece_at(next_e).is_none() {
-                                        out.targets[next_e as usize] = spec.targets[next_e as usize];
-                                        fid.done_kills += 1;
-                                        tgt_bb &= !bit(next_e);
-                                        prio_tgt_bb &= !bit(next_e);
-                                    }
-                                    if s.winner != 0 || !s.can_attack_piece(m, u) {
-                                        break;
-                                    }
-                                    let adj = tgt_bb & reachable(bit(m), st.range, FULL);
-                                    next_e = NO_CELL;
-                                    for cand_bb in [adj & prio_tgt_bb, adj] {
-                                        for e in cells(cand_bb) {
-                                            if s.piece_at(e).is_some()
-                                                && can_exile_hit(&s, m, e, spec.targets[e as usize])
-                                            {
-                                                next_e = e;
-                                                break;
-                                            }
-                                        }
-                                        if next_e != NO_CELL {
-                                            break;
-                                        }
-                                    }
-                                    if next_e == NO_CELL {
-                                        break;
-                                    }
-                                }
-                                if s.winner == 0 && s.can_exile_piece(m) {
-                                    let ex = MinionsMove::Exile { at: m };
-                                    s.exile_cell_in_place(m);
-                                    s.ply += 1;
-                                    actions.push(ex);
-                                    out.moves[o as usize] = MOVE_EXILE;
-                                    exile_pending &= !bit(o);
-                                    exile_at[o as usize] = NO_CELL;
-                                    fid.done_moves += 1;
-                                }
-                                progress = true;
-                                if s.winner != 0 {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // ── M: every pending move whose destination is now free and reachable.
-        // `enemy` is fixed for this pass (only kills change it), so the movement
-        // mask is computed once; only emptiness shifts as units move.
-        if s.winner == 0 && pending != 0 {
-            let enemy = side_bb(&s, 1 - me);
-            let ground_pass = FULL & !(enemy | s.water);
-            let mut empty = empty_bb(&s);
-            for o in cells(pending) {
-                let d = want[o as usize];
-                let Some((sd, _)) = s.piece_at(o) else {
-                    want[o as usize] = NO_CELL; // died before it could move
-                    pending &= !bit(o);
-                    continue;
-                };
-                if sd != me || !s.can_move_piece(o) {
-                    continue;
-                }
-                if !has(empty, d) {
-                    continue; // occupied for now; a later iteration may free it
-                }
-                let st = s.effective_stats_at(o);
-                let pass = if st.flying { FULL } else { ground_pass };
-                if !has(reachable(bit(o), st.speed, pass), d) {
-                    continue; // blocked; killing the blocker may open it later
-                }
-                let mv = MinionsMove::Move { from: o, to: d };
-                s.move_cell_in_place(o, d);
-                s.ply += 1;
-                actions.push(mv);
-                empty = (empty | bit(o)) & !bit(d);
-                out.moves[o as usize] = spec.moves[o as usize];
-                want[o as usize] = NO_CELL;
-                pending &= !bit(o);
-                fid.done_moves += 1;
-                progress = true;
-            }
-        }
-
-        // ── A: every declared kill/unsummon that can now be completed.
-        if s.winner == 0 && fid.done_kills < fid.declared_kills {
-            progress |= attack_pass(
+            fid.declared_moves = tr.fid.declared_moves;
+            fid.done_moves = tr.fid.declared_moves;
+            fid.declared_kills = tr.fid.declared_kills;
+            fid.done_kills = tr.fid.declared_kills;
+        } else {
+            combat_fixpoint_step(
                 &mut s,
                 spec,
-                &mut out,
+                &mut tr,
                 actions,
-                &mut fid,
-                &want,
-                me,
                 start_post_reset,
                 start_scores,
+                true,
             );
+            out = tr.out;
+            fid = tr.fid;
         }
-
-        let board_reset = (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
-        if s.winner != 0 || board_reset {
-            break;
-        }
-
-        // ── C: when nothing else moves, the declared cycles (each unit's
-        // destination the origin of the next, still standing there).
-        if !progress && pending != 0 {
-            for mv in declared_cycles(&s, &want, me) {
-                s = Minions::apply(&s, &mv);
-                actions.push(mv);
-                for (o, _) in mv.relocations() {
-                    out.moves[o as usize] = spec.moves[o as usize];
-                    want[o as usize] = NO_CELL;
-                    pending &= !bit(o);
-                    fid.done_moves += 1;
-                }
-                progress = true;
-            }
-        }
-
-        // ── E2: bare exile to free a hex for pending movers / relays when nothing else progressed.
-        if !progress && s.winner == 0 && exile_pending != 0 {
-            let mut wanted: Bb = 0;
-            for p in cells(pending) {
-                let d = want[p as usize];
-                if d != NO_CELL {
-                    wanted |= bit(d);
-                }
-            }
-            let pick = cells(exile_pending)
-                .find(|&o| {
-                    let cur = exile_at[o as usize];
-                    cur != NO_CELL && s.can_exile_piece(cur) && has(wanted, cur)
-                })
-                .or_else(|| {
-                    cells(exile_pending).find(|&o| {
-                        let cur = exile_at[o as usize];
-                        cur != NO_CELL && s.can_exile_piece(cur)
-                    })
-                });
-            if let Some(o) = pick {
-                let cur = exile_at[o as usize];
-                let ex = MinionsMove::Exile { at: cur };
-                s.exile_cell_in_place(cur);
-                s.ply += 1;
-                actions.push(ex);
-                out.moves[o as usize] = MOVE_EXILE;
-                exile_pending &= !bit(o);
-                exile_at[o as usize] = NO_CELL;
-                fid.done_moves += 1;
-                progress = true;
-            }
-        }
-
-        if !progress || s.winner != 0 {
-            break;
-        }
+    } else {
+        combat_fixpoint_step(
+            &mut s,
+            spec,
+            &mut tr,
+            actions,
+            start_post_reset,
+            start_scores,
+            true,
+        );
+        out = tr.out;
+        fid = tr.fid;
     }
 
     let board_reset = (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
-
-    // Flush any remaining non-combat pending exiles before EndPhase (e.g. spawn-hex clearing).
-    if s.winner == 0 && !board_reset && exile_pending != 0 {
-        for o in cells(exile_pending) {
-            let cur = exile_at[o as usize];
-            if cur != NO_CELL && s.can_exile_piece(cur) {
-                let ex = MinionsMove::Exile { at: cur };
-                s.exile_cell_in_place(cur);
-                s.ply += 1;
-                actions.push(ex);
-                out.moves[o as usize] = MOVE_EXILE;
-                fid.done_moves += 1;
-            }
-        }
-    }
 
     // ── Close the attack phase. When spawn-locked this ends the turn outright
     // (after realizing Spell Era durations/settlement when `spells_enabled`).
@@ -1793,7 +2263,7 @@ fn realize_canonical_into(
             let Some(unit) = Unit::from_index(code) else {
                 continue;
             };
-            if has(s.water, at) && !s.buyable_stats(unit).flying {
+            if !s.can_spawn_at(unit, at) {
                 continue;
             }
             let Some(slot) = unit.reinforcement_slot() else {
@@ -1823,66 +2293,17 @@ fn realize_canonical_into(
     (s, out, fid)
 }
 
-/// Realize `SpellTurnSpec` in exact canonical optimal order (`W5`):
-/// `ManaWell` (if requested) -> `EndDurations` in canonical order (`Protection* -> Shield* -> Persistent`,
-/// `Nerf* -> Ray* -> Weaken* -> FreezeRay* -> keywords`, `Drain`) -> voluntary `DiscardSpell`s -> `PickSpell`.
+/// Realize `SpellTurnSpec` in exact `#1621 M3` unified topological order:
+/// `ManaWell` (if requested & not already active) -> `EndDurations Normalize` ->
+/// `(EndTerrainPlace ∪ Blockade)` in unified topological order -> Cat 4a/4b/4c unit durations
+/// (including `WingClip`!) -> voluntary `DiscardSpell`s -> `PickSpell`.
 fn realize_spells(
     s: &mut MinionsState,
     spec: &SpellTurnSpec,
     out: &mut SpellTurnSpec,
     actions: &mut Vec<MinionsMove>,
 ) {
-    if spec.use_mana_well != 0 {
-        let mv = MinionsMove::CastSpell {
-            spell: SpellId::ManaWell,
-            target: NO_CELL,
-        };
-        if Minions::is_legal(s, &mv) {
-            *s = Minions::apply(s, &mv);
-            actions.push(mv);
-            out.use_mana_well = 1;
-        }
-    }
-    for dc in spec.durs_in_realization_order() {
-        let Some(spell) = dc.spell_id() else {
-            continue;
-        };
-        let mv = MinionsMove::CastSpell {
-            spell,
-            target: dc.target,
-        };
-        if Minions::is_legal(s, &mv) {
-            *s = Minions::apply(s, &mv);
-            actions.push(mv);
-            let _ = out.push_dur(dc);
-        }
-    }
-    for &d_id in spec.discards_slice() {
-        let Some(spell) = SpellId::from_u8(d_id) else {
-            continue;
-        };
-        let mv = MinionsMove::DiscardSpell { spell };
-        if Minions::is_legal(s, &mv) {
-            *s = Minions::apply(s, &mv);
-            actions.push(mv);
-            let _ = out.push_discard(spell);
-        }
-    }
-    if spec.settle_random != 0 {
-        out.settle_random = 1;
-    }
-    if let Some((a, b)) = s.spells.as_deref().and_then(|sp| sp.cold.offered) {
-        if a != b || spec.pick_offer != 0 {
-            let idx = if spec.pick_offer == 2 { 1u8 } else { 0u8 };
-            let mv = MinionsMove::PickSpell { idx };
-            if Minions::is_legal(s, &mv) {
-                *s = Minions::apply(s, &mv);
-                actions.push(mv);
-                out.pick_offer = idx + 1;
-            }
-        }
-    }
-    out.canonicalize();
+    let _ = apply_end_durations_and_settlement(s, spec, Some(out), Some(actions));
 }
 
 /// The cyclic moves among the pending declared moves `want` (by origin;
@@ -4084,11 +4505,15 @@ mod pcb_turn_tests {
     use super::{
         attack_part_combat_only, offset_index, realize, realize_pcb_turn, TurnSpec, TARGET_KILL,
     };
+    use crate::bitboard::{bit, has};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::pcb::{CAT3_REPO, CAT3_RETREAT};
-    use crate::spells::{DurCast, SpellId, SpellState, WAVE2_SPELL_MASK};
-    use crate::units::{Unit, NUM_BUYABLE};
+    use crate::spells::{
+        DurCast, SpellId, SpellState, TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_TERRAFORM,
+        WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
+    };
+    use crate::units::{TerrainKind, Unit, UnitDef, UnitTable, NUM_BUYABLE};
 
     fn assert_legal_seq(base: &MinionsState, acts: &[MinionsMove]) -> MinionsState {
         let mut s = base.clone();
@@ -4289,5 +4714,124 @@ mod pcb_turn_tests {
             .actions
             .iter()
             .all(|m| !matches!(m, MinionsMove::EndPhase | MinionsMove::PickSpell { .. })));
+    }
+
+    /// `#1621 M1.2` + `TurnSpec::from_play`:
+    /// - `realize` / `attack_part_combat_only` honor `passable_bb_for_stats` (blocking flying on
+    ///   `Blockade` and ground on `Flood`)!
+    /// - `TurnSpec::from_play` records `Normalize` (cs), `SpawnTerrain` (end), `CastSpell3`
+    ///   (`Terraform`, end), and `Blockade` (durs) accurately and round-trips legally!
+    #[test]
+    fn w3_turn_passable_bb_and_from_play_roundtrip() {
+        let mut s = MinionsState::with_bid(0);
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.water = 0;
+        s.graveyards = 0;
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        s.money = [0, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.spells_enabled = true;
+        let mut sp = SpellState::new(WAVE3_SPELL_MASK, false, 0x7777);
+        sp.mana = 2;
+        {
+            let c = sp.cold_mut();
+            c.hands = [[0; 46]; 2];
+            c.hands[0][SpellId::Normalize.index()] = 1;
+            c.hands[0][SpellId::Terraform.index()] = 1;
+            c.hands[0][SpellId::Blockade.index()] = 1;
+            c.offered = None;
+        }
+
+        let mut defs = [UnitDef::EMPTY; 24];
+        defs[0] = UnitDef::new(2, 2, 2, 2, 1, 1, false, true, false, false)
+            .with_terrain(TerrainKind::Firestorm);
+        s.roster = UnitTable::intern(&defs);
+
+        let c_fly = idx(1, 2);
+        let c_blk = idx(2, 2);
+        let c_n0 = idx(1, 4);
+        let c_flood = idx(2, 4);
+        let c_n1 = idx(5, 5);
+        let c_fire = idx(1, 1);
+        let c_tf = idx(2, 5);
+        let c_end_blk = idx(1, 5);
+
+        s.cells[c_fly as usize] = encode_cell(0, Unit::slot(0));
+        s.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        sp.blockades[1] |= bit(c_blk);
+        sp.terrains[TerrainKind::Flood.index()] = c_flood;
+        s.spells = Some(Box::new(sp));
+
+        // 1. Flying unit MUST NOT step onto `Blockade` via `realize`!
+        let mut bad_spec = TurnSpec::empty();
+        bad_spec.moves[c_fly as usize] = offset_index(c_fly, c_blk).unwrap();
+        let r_bad = realize(&s, &bad_spec);
+        let end_bad = assert_legal_replay_turn(&s, &r_bad.actions);
+        assert_eq!(end_bad.piece_at(c_fly), Some((0, Unit::slot(0))));
+        assert_eq!(end_bad.piece_at(c_blk), None);
+
+        // 2. `TurnSpec::from_play` records pre-combat `Normalize`, then `Move`, then post-combat
+        // `Blockade` + `SpawnTerrain` + `Terraform` cleanly!
+        let play_moves = vec![
+            MinionsMove::CastSpell {
+                spell: SpellId::Normalize,
+                target: c_flood,
+            },
+            MinionsMove::Move {
+                from: c_n0,
+                to: c_flood,
+            },
+            MinionsMove::EndPhase,
+            MinionsMove::CastSpell {
+                spell: SpellId::Blockade,
+                target: c_end_blk,
+            },
+            MinionsMove::SpawnTerrain {
+                unit: c_fly,
+                terrain: TerrainKind::Firestorm as u8,
+                dst: c_fire,
+            },
+            MinionsMove::CastSpell3 {
+                spell: SpellId::Terraform,
+                target: c_flood,
+                target2: c_tf,
+                arg: TerrainKind::Earthquake as u8,
+            },
+            MinionsMove::EndPhase,
+        ];
+        let _ = assert_legal_seq(&s, &play_moves);
+
+        let mut iter = play_moves.into_iter();
+        let rec = TurnSpec::from_play(&s, |_| iter.next());
+        assert_eq!(rec.spells.cs_terrain_ops_slice().len(), 1);
+        assert_eq!(rec.spells.cs_terrain_ops_slice()[0].op, TERRAIN_OP_NORMALIZE);
+        assert_eq!(rec.spells.cs_terrain_ops_slice()[0].dst, c_flood);
+        assert_eq!(rec.spells.end_terrain_ops_slice().len(), 2);
+        assert_eq!(rec.spells.end_terrain_ops_slice()[0].op, TERRAIN_OP_NATIVE);
+        assert_eq!(
+            rec.spells.end_terrain_ops_slice()[1].op,
+            TERRAIN_OP_TERRAFORM
+        );
+        assert_eq!(rec.spells.durs_slice().len(), 1);
+        assert_eq!(
+            rec.spells.durs_slice()[0],
+            DurCast::new(SpellId::Blockade, c_end_blk)
+        );
+
+        // Round-trip recovered `TurnSpec` through `realize`!
+        let r_rt = realize(&s, &rec);
+        let end_rt = assert_legal_seq(&s, &r_rt.actions);
+        assert_eq!(end_rt.terrain_at(c_fire), Some(TerrainKind::Firestorm));
+        assert_eq!(end_rt.terrain_at(c_tf), Some(TerrainKind::Earthquake));
+        assert!(has(end_rt.all_blockades(), c_end_blk));
+    }
+
+    fn assert_legal_replay_turn(base: &MinionsState, acts: &[MinionsMove]) -> MinionsState {
+        assert_legal_seq(base, acts)
     }
 }
