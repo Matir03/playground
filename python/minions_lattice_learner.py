@@ -214,7 +214,9 @@ ARB_NUM_BUYABLE = 25
 D_UNIT = 15
 D_UNIT_LEGACY = 13
 D_UNIT_SPELLS = 16
+D_UNIT_SPELLS_FULL = 20
 D_UNIT_PAD = 16
+D_UNIT_PAD_FULL = 24
 ROSTER_STATIC_DIM = D_UNIT + 2  # 17: [stat_vec(15), can_buy_me, can_buy_opp]
 T0_DIM = 64
 T0_HEADS = 4
@@ -261,6 +263,10 @@ LV_SETTLE_SKIP_MANA_WELL_SLOT = 94  # global (also SETTLE_RANDOM_DEBT)
 LV_SETTLE_DISCARD_SPELL_SLOT = 95   # global + cell = spell_id in 0..46
 LV_SETTLE_PICK_OFFER_SLOT = 96      # global + cell = spell_id in 0..46
 LV_SETTLE_ALT_CARD_SLOT = 97        # global + cell = spell_id in 0..46 (reserved Wave 2/4)
+LV_TERRAIN_NORMALIZE_SLOT = 98      # spatial SpellGather slot: Normalize (SpellId 14)
+LV_TERRAIN_PLACE_BASE = 99          # 99..103: spatial Firestorm/Earthquake/Flood/Whirlwind (SpellId 15..19)
+LV_IMPENDING_DOOM_SLOT = 103        # spatial SpellGather slot: ImpendingDoom (SpellId 13)
+K104_EXTRA_SPELL_IDS = (14, 15, 16, 17, 18, 13)
 GLOBAL_SPELL_SLOTS = (
     LV_END_DUR_DONE_SLOT,
     LV_END_DUR_DRAIN_SLOT,
@@ -274,9 +280,12 @@ LV_SLOTS_ARB_K67 = 67
 LV_SLOTS_ARB_K73 = 73
 LV_SLOTS_SPELLS_K98 = 98
 LV_SLOTS_ARB_K98 = LV_SLOTS_SPELLS_K98
+LV_SLOTS_SPELLS_K104 = 104
+LV_SLOTS_ARB_K104 = LV_SLOTS_SPELLS_K104
 LV_SLOTS_ARB = LV_SLOTS_ARB_K67
-assert LV_SLOTS_SPELLS_K98 <= 128, "7-bit k_pack requires lv_slots <= 128"
-VALID_ARB_LV_SLOTS = (LV_SLOTS_ARB_K67, LV_SLOTS_ARB_K73, LV_SLOTS_SPELLS_K98)
+assert LV_SLOTS_SPELLS_K104 <= 128, "7-bit k_pack requires lv_slots <= 128"
+SPELL_LV_SLOTS = (LV_SLOTS_SPELLS_K98, LV_SLOTS_SPELLS_K104)
+VALID_ARB_LV_SLOTS = (LV_SLOTS_ARB_K67, LV_SLOTS_ARB_K73, LV_SLOTS_SPELLS_K98, LV_SLOTS_SPELLS_K104)
 
 # Canonical 46-spell enum (exact SpellPipelineComplete.lean:64-136 & minions_spells_t2_taxonomy.md order):
 NUM_SPELLS = 46
@@ -284,9 +293,14 @@ SPELL_CHANNELS = 4  # [my_hand, pub_spent, my_passed, offer_mask] -> uint8[B, 4,
 SPELL_EMB_DIM = 24
 SPELL_H_DIM = 32
 SPELL_CTX_DIM = 32
-DUR_BYTES = 4       # [def_shift, def_add.min(255), atk_reduction.min(255), ward_and_dur_flags] -> uint8[B, CELLS, 4]
-DUR_FEAT_DIM = 10   # 3 scaled numeric + 6 binary dur flags + ward_bonus/3
+DUR_BYTES = 4       # [def_shift(+tb_code), def_add.min(255), atk_red(+doom)/w5_banners, ward_and_dur_flags] -> uint8[B, CELLS, 4]
+DUR_FEAT_DIM = 10   # Legacy W1/W2: 3 scaled numeric + 6 binary dur flags + ward_bonus/3
+DUR_FEAT_DIM_FULL = 21  # Full-46: [0..10] W1/W2 identical + [10..15] W3 terrain/blockade + [15..21] W5 banners/doom
+VALID_DUR_FEAT_DIMS = (DUR_FEAT_DIM, DUR_FEAT_DIM_FULL)
 DUR_NUM_SCALE = (0.25, 0.1, 0.1)
+FLAGS_DIM_LEGACY = 6
+FLAGS_DIM_FULL = 8
+VALID_FLAGS_DIMS = (FLAGS_DIM_LEGACY, FLAGS_DIM_FULL)
 
 SPELL_NAMES = (
     # 0..3 Cat 1a: Damaged-Enemy Finishers (3)
@@ -321,6 +335,23 @@ CAT3_SPELL_IDS = tuple(range(20, 27))  # 7 Cat 3 spells: reposition..raise_zombi
 CAT3_SPELL_MASK = sum(1 << i for i in CAT3_SPELL_IDS)
 WAVE2_SPELL_IDS = CAT3_SPELL_IDS + WAVE1_SPELL_IDS  # 19 spells (54 cards) in canonical ID order
 WAVE2_SPELL_MASK = WAVE1_SPELL_MASK | CAT3_SPELL_MASK
+CAT2B_SPELL_IDS = tuple(range(14, 20))  # 6 Cat 2b terrain spells: normalize..terraform (14..=19)
+CAT2B_SPELL_MASK = sum(1 << i for i in CAT2B_SPELL_IDS)
+BLOCKADE_SPELL_ID = 43
+BLOCKADE_SPELL_MASK = 1 << BLOCKADE_SPELL_ID
+WAVE3_SPELL_IDS = tuple(sorted(WAVE2_SPELL_IDS + CAT2B_SPELL_IDS + (BLOCKADE_SPELL_ID,)))  # 26 spells (68 cards)
+WAVE3_SPELL_MASK = sum(1 << i for i in WAVE3_SPELL_IDS)
+CAT1_SPELL_IDS = tuple(range(0, 8))  # 8 Cat 1 combat spells: fester..unholy_might (0..=7)
+CAT1_SPELL_MASK = sum(1 << i for i in CAT1_SPELL_IDS)
+REPEAT_SPELL_ID = 45
+WAVE4_ADDED_IDS = CAT1_SPELL_IDS + (REPEAT_SPELL_ID,)  # 9 Wave 4 spells (34 cards)
+WAVE4_SPELL_IDS = tuple(sorted(WAVE3_SPELL_IDS + WAVE4_ADDED_IDS))  # 35 spells (102 cards)
+WAVE4_SPELL_MASK = sum(1 << i for i in WAVE4_SPELL_IDS)
+WAVE5_ADDED_IDS = (13, 38, 39, 40, 41, 42)  # 6 Wave 5 spells: impending_doom + taunt..soul_catcher (12 cards)
+WAVE5_SPELL_IDS = tuple(sorted(WAVE4_SPELL_IDS + WAVE5_ADDED_IDS))  # 41 spells (114 cards)
+WAVE5_SPELL_MASK = sum(1 << i for i in WAVE5_SPELL_IDS)
+WAVE6_ADDED_IDS = (8, 9, 10, 11, 12)  # 5 Wave 6 spells: stumble..trap (18 cards)
+FULL_46_SPELL_IDS = tuple(range(NUM_SPELLS))  # 46 spells (132 cards)
 FULL_46_SPELL_MASK = (1 << NUM_SPELLS) - 1
 
 # Exact per-spell static metadata matching minions-python/minions/rules/spells.py:
@@ -419,6 +450,11 @@ FLAG2_FLURRY = 1 << 0
 FLAG2_BLINK = 1 << 1
 FLAG2_WARD = 1 << 2
 FLAG2_INF_MANA = 1 << 3
+FLAG2_TERRAIN_FIRESTORM = 1 << 4
+FLAG2_TERRAIN_EARTHQUAKE = 1 << 5
+FLAG2_TERRAIN_FLOOD = 1 << 6
+FLAG2_TERRAIN_WHIRLWIND = 1 << 7
+FLAG2_TERRAIN_MASK = 0xF0
 
 NFLAG_STAY = 1 << 0
 NFLAG_KILL = 1 << 1
@@ -426,6 +462,8 @@ NFLAG_UNSUMMON = 1 << 2
 NFLAG_DECIDED = 1 << 3
 NFLAG_SPAWNED = 1 << 4
 NFLAG_SPAWN_SKIP = 1 << 5
+NFLAG_ENEMY_DISPLACED_FROM = 1 << 6
+NFLAG_ENEMY_DISPLACED_TO = 1 << 7
 
 NECRO_STAT_VEC = (1.0, 1.0, 0.0, 1.0, 0.7, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
 ZOMBIE_STAT_VEC = (1.0, 0.0, 0.1, 0.0, 0.1, 1.0 / 3.0, 1.0 / 3.0, 0.2, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
@@ -486,8 +524,10 @@ NECRO_SPECS = {
 }
 # Spell-Era extended Necromancer specs (keeps `NECRO_SPECS` at the 7 legacy keys for spell-less tests):
 # `mana` = NECRO_MANA (def 10, *, s1 r1, pers, spawn, base_income=2, extra_zombies=0, FLAG2_INF_MANA).
+# `terrain` = NECRO_TERRAIN (def 10, *, s1 r1, pers, spawn, base_income=2, extra_zombies=0, FLAG2_TERRAIN_MASK).
 NECRO_SPECS_SPELLS = dict(NECRO_SPECS) | {
     "mana": ((0, 10, 1, 1, 0, 0, _NECRO_BASE_FLAGS | UNIT_FLAG_UNSUMMON, FLAG2_INF_MANA), 2, 0),
+    "terrain": ((0, 10, 1, 1, 0, 0, _NECRO_BASE_FLAGS | UNIT_FLAG_UNSUMMON, FLAG2_TERRAIN_MASK), 2, 0),
 }
 # Exact (UnitDef_bytes, base_income, extra_zombies) -> adv slot 0..5 (disambiguates arcane vs zombie!)
 _NECRO_KEY_TO_ADV_SLOT = {
@@ -744,18 +784,30 @@ def resolve_arb_scalar_cfg(n_global_scalars=None, per_side_necro=None):
     return ns, psn
 
 
+def d_unit_pad_for(d_unit):
+    """Padded unit stat width for folded T0/T2 export: 16 for legacy `d_unit <= 16`, 24 for Full-46 `d_unit > 16`."""
+    d = int(d_unit)
+    if d <= D_UNIT_PAD:
+        return D_UNIT_PAD
+    if d <= D_UNIT_PAD_FULL:
+        return D_UNIT_PAD_FULL
+    raise ValueError(f"unsupported d_unit={d} > D_UNIT_PAD_FULL={D_UNIT_PAD_FULL}")
+
+
 def resolve_arb_lv_slots(n_global_scalars, lv_slots=None):
     """Validate and normalize `lv_slots` paired with `n_global_scalars`:
-    `(ns, ls) in {(18, 67), (22, 67), (36, 73), (50, 98)}`."""
+    `(ns, ls) in {(18, 67), (22, 67), (36, 73), (50, 98), (50, 104)}`."""
     ns = int(n_global_scalars)
     if ns not in VALID_ARB_N_SCALARS:
         raise ValueError(f"unsupported arb n_global_scalars={ns}; expected one of {VALID_ARB_N_SCALARS}")
     if ns == N_GLOBAL_SCALARS_S50:
-        expected = LV_SLOTS_SPELLS_K98
-    elif ns == N_GLOBAL_SCALARS_S36:
-        expected = LV_SLOTS_ARB_K73
-    else:
-        expected = LV_SLOTS_ARB_K67
+        ls = LV_SLOTS_SPELLS_K98 if lv_slots is None else int(lv_slots)
+        if ls not in SPELL_LV_SLOTS:
+            raise ValueError(
+                f"unsupported arb (n_global_scalars={ns}, lv_slots={ls}); expected lv_slots in {SPELL_LV_SLOTS}"
+            )
+        return ls
+    expected = LV_SLOTS_ARB_K73 if ns == N_GLOBAL_SCALARS_S36 else LV_SLOTS_ARB_K67
     ls = expected if lv_slots is None else int(lv_slots)
     if ls != expected:
         raise ValueError(
@@ -765,7 +817,7 @@ def resolve_arb_lv_slots(n_global_scalars, lv_slots=None):
 
 
 def infer_arb_lv_slots(t2_sd=None, meta=None, lat=None, n_global_scalars=None):
-    """Infer and validate `lv_slots in {67, 73, 98}` from `t2.pt` and/or `meta.json`/`lattice.json`."""
+    """Infer and validate `lv_slots in {67, 73, 98, 104}` from `t2.pt` and/or `meta.json`/`lattice.json`."""
     ls_sd = None
     if t2_sd is not None and "kid.weight" in t2_sd:
         out_ch = int(t2_sd["kid.weight"].shape[0])
@@ -789,7 +841,7 @@ def infer_arb_lv_slots(t2_sd=None, meta=None, lat=None, n_global_scalars=None):
     for src in (lat, meta):
         if src and src.get("adv_necro_sel") is not None:
             ans = bool(src["adv_necro_sel"])
-            expected_ans = (ls in (LV_SLOTS_ARB_K73, LV_SLOTS_SPELLS_K98)) and (
+            expected_ans = (ls in (LV_SLOTS_ARB_K73, LV_SLOTS_SPELLS_K98, LV_SLOTS_SPELLS_K104)) and (
                 n_global_scalars is None or int(n_global_scalars) in (N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50)
             )
             if ans != expected_ans:
@@ -800,7 +852,7 @@ def infer_arb_lv_slots(t2_sd=None, meta=None, lat=None, n_global_scalars=None):
     for src in (lat, meta):
         if src and src.get("spells_enabled") is not None:
             se = bool(src["spells_enabled"])
-            expected_se = (ls == LV_SLOTS_SPELLS_K98) and (
+            expected_se = (ls >= LV_SLOTS_SPELLS_K98) and (
                 n_global_scalars is None or int(n_global_scalars) == N_GLOBAL_SCALARS_S50
             )
             if se != expected_se:
@@ -811,7 +863,81 @@ def infer_arb_lv_slots(t2_sd=None, meta=None, lat=None, n_global_scalars=None):
     return ls
 
 
-def infer_arb_scalar_cfg(t2_sd=None, n1_sd=None, d_unit=D_UNIT, hex_planes=False, meta=None, lat=None):
+def infer_arb_flags_dim(t2_sd=None, n1_sd=None, d_unit=D_UNIT, hex_planes=False, meta=None, lat=None, lv_slots=None):
+    """Infer `flags_dim in {6, 8}` (`flags6` legacy/W1/W2 vs `flags8` Full-46) from `t2.pt`/`net.pt`/meta."""
+    d = int(d_unit)
+    h_p = HEX_PLANES_COUNT if hex_planes else 0
+    c_trunk = None
+    ns_from_n1 = None
+    if n1_sd is not None and "stem.0.weight" in n1_sd:
+        w1 = n1_sd["stem.0.weight"]
+        c_trunk = int(w1.shape[0])
+        in1 = int(w1.shape[1])
+        ns_from_n1 = in1 - (4 * d + 3 + h_p + T0_CTX_DIM + ARB_REINF_ORD_DIM) + 3
+    if c_trunk is None:
+        for src in (lat, meta):
+            if src and "c_trunk" in src:
+                c_trunk = int(src["c_trunk"])
+                break
+    fl_sd = None
+    if t2_sd is not None and "inp.0.weight" in t2_sd and c_trunk is not None:
+        in2 = int(t2_sd["inp.0.weight"].shape[1])
+        rem = in2 - c_trunk - 5 * d
+        if ns_from_n1 is not None:
+            diff = rem - ns_from_n1
+            if diff == 8:
+                fl_sd = FLAGS_DIM_LEGACY
+            elif diff == 10:
+                fl_sd = FLAGS_DIM_FULL
+        else:
+            # VALID_ARB_N_SCALARS = (18, 22, 36, 50) have min gap 4 while flags8 - flags6 = 2 -> uniquely identifiable!
+            if (rem - 8) in VALID_ARB_N_SCALARS:
+                fl_sd = FLAGS_DIM_LEGACY
+            elif (rem - 10) in VALID_ARB_N_SCALARS:
+                fl_sd = FLAGS_DIM_FULL
+    meta_fl = None
+    for src in (lat, meta):
+        if src and src.get("flags_dim") is not None:
+            meta_fl = int(src["flags_dim"])
+            break
+    if fl_sd is not None and meta_fl is not None and fl_sd != meta_fl:
+        raise ValueError(f"flags_dim mismatch: meta/lattice={meta_fl} vs state_dict={fl_sd}")
+    fl = fl_sd if fl_sd is not None else meta_fl
+    if fl is None:
+        is_full = (d >= D_UNIT_SPELLS_FULL) or (lv_slots is not None and int(lv_slots) >= LV_SLOTS_SPELLS_K104)
+        fl = FLAGS_DIM_FULL if is_full else FLAGS_DIM_LEGACY
+    if fl not in VALID_FLAGS_DIMS:
+        raise ValueError(f"unsupported arb flags_dim={fl}; expected one of {VALID_FLAGS_DIMS}")
+    return fl
+
+
+def infer_arb_dur_feat_dim(t2_sd=None, n1_sd=None, meta=None, lat=None, lv_slots=None, d_unit=None):
+    """Infer `dur_feat_dim in {10, 21}` (`dur10` W1/W2 vs `dur21` Full-46) from `t2.pt`/`net.pt`/meta."""
+    dur_n1 = int(n1_sd["rdur_proj.weight"].shape[1]) if (n1_sd is not None and "rdur_proj.weight" in n1_sd) else None
+    dur_t2 = int(t2_sd["rdur_to_inp.weight"].shape[1]) if (t2_sd is not None and "rdur_to_inp.weight" in t2_sd) else None
+    if dur_n1 is not None and dur_t2 is not None and dur_n1 != dur_t2:
+        raise ValueError(f"inconsistent dur_feat_dim: net.pt implies {dur_n1}, t2.pt implies {dur_t2}")
+    dur_sd = dur_t2 if dur_t2 is not None else dur_n1
+    meta_dur = None
+    for src in (lat, meta):
+        if src and src.get("dur_feat_dim") is not None:
+            meta_dur = int(src["dur_feat_dim"])
+            break
+    if dur_sd is not None and meta_dur is not None and dur_sd != meta_dur:
+        raise ValueError(f"dur_feat_dim mismatch: meta/lattice={meta_dur} vs state_dict={dur_sd}")
+    dur = dur_sd if dur_sd is not None else meta_dur
+    if dur is None:
+        is_full = (
+            (lv_slots is not None and int(lv_slots) >= LV_SLOTS_SPELLS_K104)
+            or (d_unit is not None and int(d_unit) >= D_UNIT_SPELLS_FULL)
+        )
+        dur = DUR_FEAT_DIM_FULL if is_full else DUR_FEAT_DIM
+    if dur not in VALID_DUR_FEAT_DIMS:
+        raise ValueError(f"unsupported arb dur_feat_dim={dur}; expected one of {VALID_DUR_FEAT_DIMS}")
+    return dur
+
+
+def infer_arb_scalar_cfg(t2_sd=None, n1_sd=None, d_unit=D_UNIT, hex_planes=False, meta=None, lat=None, flags_dim=None):
     """Infer `(n_global_scalars, per_side_necro)` from `t2.pt`/`net.pt` shapes and/or `meta.json`/`lattice.json`."""
     d = int(d_unit)
     h_p = HEX_PLANES_COUNT if hex_planes else 0
@@ -831,7 +957,12 @@ def infer_arb_scalar_cfg(t2_sd=None, n1_sd=None, d_unit=D_UNIT, hex_planes=False
     ns_from_t2 = None
     if t2_sd is not None and "inp.0.weight" in t2_sd and c_trunk is not None:
         in2 = int(t2_sd["inp.0.weight"].shape[1])
-        ns_from_t2 = in2 - c_trunk - (5 * d + 8)
+        fl_d = (
+            int(flags_dim)
+            if flags_dim is not None
+            else infer_arb_flags_dim(t2_sd=t2_sd, n1_sd=n1_sd, d_unit=d, hex_planes=hex_planes, meta=meta, lat=lat)
+        )
+        ns_from_t2 = in2 - c_trunk - (5 * d + (10 if fl_d == FLAGS_DIM_FULL else 8))
     if ns_from_n1 is not None and ns_from_t2 is not None and ns_from_n1 != ns_from_t2:
         raise ValueError(
             f"inconsistent arb scalar width: net.pt implies {ns_from_n1}, t2.pt implies {ns_from_t2}"
@@ -855,13 +986,13 @@ def infer_arb_scalar_cfg(t2_sd=None, n1_sd=None, d_unit=D_UNIT, hex_planes=False
 
 
 def parse_stage_weights(spec):
-    """Parse --t2-stage-weights 'w_fates,w_moves,w_spawns[,w_pick_necro[,w_end_dur,w_card_settle[,w_pcb]]]' -> tuple or None."""
+    """Parse --t2-stage-weights 'w_fates,w_moves,w_spawns[,w_pick_necro[,w_end_dur,w_card_settle[,w_pcb[,w_cs]]]]' -> tuple or None."""
     if not spec:
         return None
     parts = [p.strip() for p in spec.split(",")]
-    if len(parts) not in (3, 4, 6, 7):
+    if len(parts) not in (3, 4, 6, 7, 8):
         raise ValueError(
-            f"--t2-stage-weights must have 3, 4, 6, or 7 comma-separated floats (Fates,Moves,Spawns[,PickNecro[,EndDurations,CardSettlement[,PostCombatBoard]]]), got {spec!r}"
+            f"--t2-stage-weights must have 3, 4, 6, 7, or 8 comma-separated floats (Fates,Moves,Spawns[,PickNecro[,EndDurations,CardSettlement[,PostCombatBoard[,CombatSpells]]]]), got {spec!r}"
         )
     vals = []
     for p in parts:
@@ -871,9 +1002,19 @@ def parse_stage_weights(spec):
         vals.append(v)
     if sum(vals) <= 0.0:
         raise ValueError(f"--t2-stage-weights must have at least one positive weight, got {spec!r}")
-    if len(vals) in (6, 7):
+    if len(vals) in (6, 7, 8):
         return tuple(vals)
     return (vals[0], vals[1], vals[2], vals[3] if len(vals) == 4 else 1.0)
+
+
+_LVIEW_FATE_OFF_BY_PLANES = {
+    3 * D_UNIT_LEGACY + 8: 2 * D_UNIT_LEGACY + 2,             # 47 -> 28
+    3 * D_UNIT + 8: 2 * D_UNIT + 2,                           # 53 -> 32
+    3 * D_UNIT_SPELLS + 8: 2 * D_UNIT_SPELLS + 2,             # 56 -> 34
+    3 * D_UNIT_SPELLS + 10: 2 * D_UNIT_SPELLS + 2,            # 58 -> 34
+    3 * D_UNIT_SPELLS_FULL + 8: 2 * D_UNIT_SPELLS_FULL + 2,   # 68 -> 42
+    3 * D_UNIT_SPELLS_FULL + 10: 2 * D_UNIT_SPELLS_FULL + 2,  # 70 -> 42
+}
 
 
 def _lview_fates_key(planes):
@@ -881,16 +1022,10 @@ def _lview_fates_key(planes):
       - legacy 26-plane lview: planes 13..16 (`LV_FATE = 13`)
       - arb24 d_unit=13 47-plane lview: planes 28..31
       - arb24 d_unit=15 53-plane lview: planes 32..35 (`LV_FATE_ARB = 32`)
-      - arb24 d_unit=16 56-plane lview: planes 34..37 (`2 * 16 + 2 = 34`)
+      - arb24 d_unit=16 56/58-plane lview: planes 34..37 (`2 * 16 + 2 = 34`)
+      - arb24 d_unit=20 68/70-plane lview: planes 42..45 (`2 * 20 + 2 = 42`)
     Bits: b0=TARGET_STAY, b1=TARGET_KILL, b2=TARGET_UNSUMMON."""
-    if planes.shape[1] == T2_ARB_PLANES:
-        fate_off = LV_FATE_ARB
-    elif planes.shape[1] == 3 * D_UNIT_SPELLS + 8:
-        fate_off = 2 * D_UNIT_SPELLS + 2
-    elif planes.shape[1] == 3 * D_UNIT_LEGACY + 8:
-        fate_off = 2 * D_UNIT_LEGACY + 2
-    else:
-        fate_off = LV_FATE
+    fate_off = _LVIEW_FATE_OFF_BY_PLANES.get(int(planes.shape[1]), LV_FATE)
     p = planes[:, fate_off : fate_off + LV_FATE_PLANES] > 0.5
     return (
         p[:, 0].to(torch.uint8)
@@ -2700,11 +2835,16 @@ def export_onnx(trunk, t2, out, dev, value_prior_tau=0.0, t1_from_t2=False, t1_n
 # =============================================================================
 
 
-def _make_flags_lut():
-    """Static [64, 6] LUT decoding 6-bit `nflags` bitmask -> [stay, kill, unsummon, decided, spawned, spawn_skip]."""
-    lut = torch.zeros(64, 6, dtype=torch.float32)
-    for m in range(64):
-        for j in range(6):
+def _make_flags_lut(flags_dim=FLAGS_DIM_LEGACY):
+    """Static LUT decoding `nflags` bitmask:
+      - `flags_dim == 6`: `[64, 6]` -> `[stay, kill, unsummon, decided, spawned, spawn_skip]`
+      - `flags_dim == 8`: `[256, 8]` -> `+ [enemy_displaced_from, enemy_displaced_to]`."""
+    fd = int(flags_dim)
+    assert fd in VALID_FLAGS_DIMS, fd
+    n_ent = 1 << fd
+    lut = torch.zeros(n_ent, fd, dtype=torch.float32)
+    for m in range(n_ent):
+        for j in range(fd):
             if (m >> j) & 1:
                 lut[m, j] = 1.0
     return lut
@@ -2716,7 +2856,7 @@ def _make_terr_lut():
 
 
 def _pad_stat_vec(vec, d_unit):
-    """Slice or zero-pad a canonical unit stat vector (len 15) to `d_unit` (e.g. 13, 15, or 16)."""
+    """Slice or zero-pad a canonical unit stat vector (len 15) to `d_unit` (e.g. 13, 15, 16, or 20)."""
     d = int(d_unit)
     if d <= len(vec):
         return tuple(vec[:d])
@@ -2735,20 +2875,88 @@ def _make_dur_flags_lut():
     return torch.from_numpy(lut)
 
 
-def encode_dur_cells(dur_u8, dur_flags_lut, dur_num_scale, dtype=torch.float32):
-    """Decode `uint8[B, CELLS, 4]` (`[def_shift, def_add.min(255), atk_reduction.min(255), ward_and_dur_flags]`)
-    into `[B, CELLS, DUR_FEAT_DIM]` (`10` features).
+def _make_dur_b0_lut():
+    """Static [256, 6] float32 LUT decoding Full-46 `rdur`/`ndur` byte 0:
+      `byte0 = (def_shift & 0x0F) | (tb_code << 4)`, `tb_code = terrain_0_to_4 + 5 * blockaded in 0..9`
+      -> `[def_shift (raw 0..15, scaled by DUR_NUM_SCALE[0] in encode_dur_cells), firestorm, earthquake, flood, whirlwind, blockaded]`.
+    Keeping col 0 as exact integer `def_shift` and applying `dur_num_scale` in `encode_dur_cells` guarantees
+    0-ULP bit-for-bit parity with legacy W1/W2 `dur10` in both FP32 and FP64."""
+    lut = np.zeros((256, 6), dtype=np.float32)
+    for v in range(256):
+        lut[v, 0] = float(v & 0x0F)
+        tb = (v >> 4) & 0x0F
+        if tb < 10:
+            terr = tb % 5
+            if 1 <= terr <= 4:
+                lut[v, terr] = 1.0
+            if tb >= 5:
+                lut[v, 5] = 1.0
+    return torch.from_numpy(lut)
+
+
+def _make_dur_b2_lut():
+    """Static [256, 7] float32 LUT decoding Full-46 `rdur`/`ndur` byte 2:
+      - `bit 7 == 0`: `(atk_red.min(31)) | (doom_cnt.min(3) << 5)`
+      - `bit 7 == 1`: `taunt | (sticky << 1) | (undying << 2) | (soul_catcher_cnt.min(3) << 3) | (absorb_cnt.min(3) << 5) | 0x80`
+      -> `[atk_red (raw 0..31, scaled by DUR_NUM_SCALE[2] in encode_dur_cells), taunt, sticky, absorb/3.0, undying, soul_catcher/3.0, doom/2.0]`.
+    Keeping col 0 as exact integer `atk_red` and applying `dur_num_scale` in `encode_dur_cells` guarantees
+    0-ULP bit-for-bit parity with legacy W1/W2 `dur10` in both FP32 and FP64."""
+    lut = np.zeros((256, 7), dtype=np.float32)
+    for v in range(256):
+        if (v & 0x80) == 0:
+            atk_red = v & 0x1F
+            doom_cnt = (v >> 5) & 0x03
+            lut[v, 0] = float(atk_red)
+            lut[v, 6] = float(doom_cnt) / 2.0
+        else:
+            taunt = v & 0x01
+            sticky = (v >> 1) & 0x01
+            undying = (v >> 2) & 0x01
+            sc_cnt = (v >> 3) & 0x03
+            abs_cnt = (v >> 5) & 0x03
+            lut[v, 1] = float(taunt)
+            lut[v, 2] = float(sticky)
+            lut[v, 3] = float(abs_cnt) / 3.0
+            lut[v, 4] = float(undying)
+            lut[v, 5] = float(sc_cnt) / 3.0
+    return torch.from_numpy(lut)
+
+
+def encode_dur_cells(
+    dur_u8, dur_flags_lut, dur_num_scale, dtype=torch.float32, dur_b0_lut=None, dur_b2_lut=None
+):
+    """Decode `uint8[B, CELLS, 4]` into `[B, CELLS, 10]` (legacy W1/W2 `dur10`) or `[B, CELLS, 21]` (Full-46 `dur21`).
+    Output order for `dur21`:
+      `[0..10]`  bit-identical to W1/W2 `dur10` (`def_shift*0.25, def_add*0.1, atk_red*0.1, dur_flags[7]`)
+      `[10..15]` W3 `[firestorm, earthquake, flood, whirlwind, blockaded]`
+      `[15..21]` W5 `[taunt, sticky, absorb/3.0, undying, soul_catcher/3.0, doom/2.0]`.
     TRT-10 UINT8 rule (`10d3855`, W2): Casts `dur_u8.long()` as OP #1 BEFORE any Slice/Reshape/Gather!"""
     dur_i = dur_u8.long()  # OP #1: Cast UINT8 -> INT64 before any Slice/Reshape/Gather
-    d_num = dur_i[:, :, :3].to(dtype=dtype) * dur_num_scale.to(dtype=dtype)
-    d_fl_idx = dur_i[:, :, 3].reshape(-1)
-    d_fl = dur_flags_lut.to(dtype=dtype).index_select(0, d_fl_idx).reshape(-1, CELLS, 7)
-    return torch.cat([d_num, d_fl], dim=2)
+    if dur_b0_lut is None or dur_b2_lut is None:
+        d_num = dur_i[:, :, :3].to(dtype=dtype) * dur_num_scale.to(dtype=dtype)
+        d_fl_idx = dur_i[:, :, 3].reshape(-1)
+        d_fl = dur_flags_lut.to(dtype=dtype).index_select(0, d_fl_idx).reshape(-1, CELLS, 7)
+        return torch.cat([d_num, d_fl], dim=2)
+    b0_f = dur_b0_lut.to(dtype=dtype).index_select(0, dur_i[:, :, 0].reshape(-1)).reshape(-1, CELLS, 6)
+    b1_f = dur_i[:, :, 1:2].to(dtype=dtype)
+    b2_f = dur_b2_lut.to(dtype=dtype).index_select(0, dur_i[:, :, 2].reshape(-1)).reshape(-1, CELLS, 7)
+    b3_f = dur_flags_lut.to(dtype=dtype).index_select(0, dur_i[:, :, 3].reshape(-1)).reshape(-1, CELLS, 7)
+    d_num = torch.cat([b0_f[:, :, 0:1], b1_f, b2_f[:, :, 0:1]], dim=2) * dur_num_scale.to(dtype=dtype)
+    return torch.cat([d_num, b3_f, b0_f[:, :, 1:6], b2_f[:, :, 1:7]], dim=2)
 
 
-def encode_dur_planes(dur_u8, dur_flags_lut, dur_num_scale, dtype=torch.float32):
-    """Decode `uint8[B, CELLS, 4]` into spatial feature map `[B, DUR_FEAT_DIM, N, N]`."""
-    return encode_dur_cells(dur_u8, dur_flags_lut, dur_num_scale, dtype=dtype).transpose(1, 2).reshape(-1, DUR_FEAT_DIM, N, N)
+def encode_dur_planes(
+    dur_u8, dur_flags_lut, dur_num_scale, dtype=torch.float32, dur_b0_lut=None, dur_b2_lut=None
+):
+    """Decode `uint8[B, CELLS, 4]` into spatial feature map `[B, dur_feat_dim, N, N]` (`10` or `21`)."""
+    feat_dim = DUR_FEAT_DIM_FULL if (dur_b0_lut is not None and dur_b2_lut is not None) else DUR_FEAT_DIM
+    return (
+        encode_dur_cells(
+            dur_u8, dur_flags_lut, dur_num_scale, dtype=dtype, dur_b0_lut=dur_b0_lut, dur_b2_lut=dur_b2_lut
+        )
+        .transpose(1, 2)
+        .reshape(-1, feat_dim, N, N)
+    )
 
 
 class SpellEncoder(nn.Module):
@@ -2812,8 +3020,9 @@ class SpellGather(nn.Module):
         nn.init.zeros_(self.q_disc.weight)
         nn.init.zeros_(self.q_pick.weight)
         nn.init.zeros_(self.q_alt.weight)
+        self.register_buffer("k104_ids", torch.tensor(K104_EXTRA_SPELL_IDS, dtype=torch.int64), persistent=False)
 
-    def forward(self, y, g_y, spell_h):
+    def forward(self, y, g_y, spell_h, extra_spatial=False):
         d = self.dim
         scale = d ** -0.5
         dt = y.dtype
@@ -2844,6 +3053,12 @@ class SpellGather(nn.Module):
                 s_c = s_46
             card_modes.append(s_c)
         d_card = torch.stack(card_modes, dim=3)  # [B, 2, CELLS, 3]
+        if extra_spatial:
+            # 3. Full-46 k104 spatial slots 98..104 -> SpellIds [14, 15, 16, 17, 18, 13] via q_dur_y + b_sp[:, ids, 0, :]
+            k_cs = k_sp.index_select(1, self.k104_ids).permute(0, 2, 3, 1)  # [B, 2, d, 6]
+            b_cs = b_sp.index_select(1, self.k104_ids)[:, :, 0, :].transpose(1, 2).unsqueeze(2)  # [B, 2, 1, 6]
+            d_cs = torch.matmul(q_dur_y, k_cs) * scale + b_cs  # [B, 2, CELLS, 6]
+            return d_dur[:, 0], d_dur[:, 1], d_card[:, 0], d_card[:, 1], d_cs[:, 0], d_cs[:, 1]
         return d_dur[:, 0], d_dur[:, 1], d_card[:, 0], d_card[:, 1]
 
 
@@ -2885,45 +3100,48 @@ def _arb_expand_base_planes(
 
 
 def _arb_expand_child_planes(
-    rtbl_roots, grp, nfinal, nflags, flags_lut, necro_vec, zombie_vec, d_unit=D_UNIT, rnecro_roots=None
+    rtbl_roots, grp, nfinal, nflags, flags_lut, necro_vec, zombie_vec, d_unit=D_UNIT, rnecro_roots=None, flags_dim=None
 ):
-    """Direct LUT gather of child-only T2 planes `[M, d_unit + 6, N, N]`
+    """Direct LUT gather of child-only T2 planes `[M, d_unit + flags_dim, N, N]`
     (`fl[:, :4]`, `final_stats[d_unit]`, `fl[:, 4:]`) for M children sharing G roots via `grp`."""
     d = int(d_unit)
     dt = rtbl_roots.dtype
+    fl_dim = int(flags_dim) if flags_dim is not None else int(flags_lut.shape[1])
     necro_me = rnecro_roots.to(dtype=dt)[:, 0:1, :] if rnecro_roots is not None else None
     u26_my, z1 = _arb_build_u26(rtbl_roots, necro_vec, zombie_vec, necro_override=necro_me)
     final_lut = torch.cat([z1, u26_my], dim=1)  # [G, 27, d]
     m = nfinal.shape[0]
     flat_idx = (grp.long()[:, None] * 27 + nfinal.long()).reshape(-1)
     final_stats = final_lut.reshape(-1, d).index_select(0, flat_idx).reshape(m, CELLS, d).transpose(1, 2).reshape(m, d, N, N)
-    fl = flags_lut.to(dtype=dt).index_select(0, nflags.reshape(-1).long()).reshape(m, CELLS, 6).transpose(1, 2).reshape(m, 6, N, N)
+    fl = flags_lut.to(dtype=dt).index_select(0, nflags.reshape(-1).long()).reshape(m, CELLS, fl_dim).transpose(1, 2).reshape(m, fl_dim, N, N)
     return torch.cat([fl[:, :4], final_stats, fl[:, 4:]], dim=1)
 
 
 def _arb_expand_t2_planes_from_base(
-    base_p, rtbl, nfinal, nflags, flags_lut, necro_vec, zombie_vec, d_unit=D_UNIT, rnecro=None
+    base_p, rtbl, nfinal, nflags, flags_lut, necro_vec, zombie_vec, d_unit=D_UNIT, rnecro=None, flags_dim=None
 ):
-    """Expand child planes `[B, d_unit + 6, N, N]` via direct LUT gather and concat onto precomputed `base_p`."""
+    """Expand child planes `[B, d_unit + flags_dim, N, N]` via direct LUT gather and concat onto precomputed `base_p`."""
     d = int(d_unit)
     dt = rtbl.dtype
+    fl_dim = int(flags_dim) if flags_dim is not None else int(flags_lut.shape[1])
     necro_me = rnecro.to(dtype=dt)[:, 0:1, :] if rnecro is not None else None
     u26_my, z1 = _arb_build_u26(rtbl, necro_vec, zombie_vec, necro_override=necro_me)
     final_lut = torch.cat([z1, u26_my], dim=1)  # [B, 27, d]
     b_sz = nfinal.shape[0]
     flat_idx = (torch.arange(b_sz, device=nfinal.device, dtype=torch.int64)[:, None] * 27 + nfinal.long()).reshape(-1)
     final_stats = final_lut.reshape(-1, d).index_select(0, flat_idx).reshape(b_sz, CELLS, d).transpose(1, 2).reshape(b_sz, d, N, N)
-    fl = flags_lut.to(dtype=dt).index_select(0, nflags.reshape(-1).long()).reshape(b_sz, CELLS, 6).transpose(1, 2).reshape(b_sz, 6, N, N)
+    fl = flags_lut.to(dtype=dt).index_select(0, nflags.reshape(-1).long()).reshape(b_sz, CELLS, fl_dim).transpose(1, 2).reshape(b_sz, fl_dim, N, N)
     return torch.cat([base_p.to(dtype=dt), fl[:, :4], final_stats, fl[:, 4:]], dim=1)
 
 
 def _arb_expand_t2_planes(
-    rboard, rterr, rtbl, nfinal, nflags, eye53, eye27, terr_lut, flags_lut, necro_vec, zombie_vec, d_unit=D_UNIT, rnecro=None
+    rboard, rterr, rtbl, nfinal, nflags, eye53, eye27, terr_lut, flags_lut, necro_vec, zombie_vec, d_unit=D_UNIT, rnecro=None, flags_dim=None
 ):
-    """Expand T2 arb node into `[B, 3*d_unit+8, N, N]`:
-    `0..2d+2` base, `2d+2..2d+5` fates, `2d+5` decided, `2d+6..3d+6` final friendly stats, `3d+6` spawned, `3d+7` spawn_skip.
+    """Expand T2 arb node into `[B, 3*d_unit + 2 + flags_dim, N, N]`:
+    `0..2d+2` base, `2d+2..2d+5` fates, `2d+5` decided, `2d+6..3d+6` final friendly stats, `3d+6..3d+2+flags_dim` post-final flags.
     Uses direct LUT `index_select` in eager mode and preserves static `EYE53/EYE27 + bmm` during ONNX export."""
     d = int(d_unit)
+    fl_dim = int(flags_dim) if flags_dim is not None else int(flags_lut.shape[1])
     base_p, u26_my, z1 = _arb_expand_base_planes(
         rboard, rterr, rtbl, eye53, terr_lut, necro_vec, zombie_vec, d_unit=d, rnecro=rnecro
     )
@@ -2935,7 +3153,7 @@ def _arb_expand_t2_planes(
         b_sz = nfinal.shape[0]
         flat_idx = (torch.arange(b_sz, device=nfinal.device, dtype=torch.int64)[:, None] * 27 + nfinal.long()).reshape(-1)
         final_stats = final_lut.reshape(-1, d).index_select(0, flat_idx).reshape(b_sz, CELLS, d).transpose(1, 2).reshape(b_sz, d, N, N)
-    fl = flags_lut.to(dtype=rtbl.dtype).index_select(0, nflags.reshape(-1).long()).reshape(-1, CELLS, 6).transpose(1, 2).reshape(-1, 6, N, N)
+    fl = flags_lut.to(dtype=rtbl.dtype).index_select(0, nflags.reshape(-1).long()).reshape(-1, CELLS, fl_dim).transpose(1, 2).reshape(-1, fl_dim, N, N)
     return torch.cat([base_p, fl[:, :4], final_stats, fl[:, 4:]], dim=1)
 
 
@@ -3050,6 +3268,7 @@ class PosNetArb(nn.Module):
         d_unit=D_UNIT,
         n_global_scalars=N_GLOBAL_SCALARS,
         per_side_necro=None,
+        dur_feat_dim=None,
     ):
         super().__init__()
         self.ch = int(ch)
@@ -3063,6 +3282,12 @@ class PosNetArb(nn.Module):
         self.n_scalars, self.per_side_necro = resolve_arb_scalar_cfg(n_global_scalars, per_side_necro)
         self.pos_scalars = self.n_scalars - 3
         self.spells_enabled = (self.n_scalars == N_GLOBAL_SCALARS_S50)
+        if dur_feat_dim is None:
+            self.dur_feat_dim = DUR_FEAT_DIM_FULL if self.d_unit >= D_UNIT_SPELLS_FULL else DUR_FEAT_DIM
+        else:
+            self.dur_feat_dim = int(dur_feat_dim)
+            if self.dur_feat_dim not in VALID_DUR_FEAT_DIMS:
+                raise ValueError(f"unsupported dur_feat_dim={self.dur_feat_dim}; expected one of {VALID_DUR_FEAT_DIMS}")
         # Stem input channel layout (d = self.d_unit, P = self.pos_scalars = 19/33/47):
         #   0..2d+2            : board planes (d my, d opp, grave, water)
         #   2d+2..2d+2+P       : P pos global scalars (rscal[0..9] + rscal[12..n_scalars])
@@ -3090,14 +3315,22 @@ class PosNetArb(nn.Module):
             self.spell_film = nn.Linear(SPELL_CTX_DIM, 2 * self.ch)
             nn.init.zeros_(self.spell_film.weight)
             nn.init.zeros_(self.spell_film.bias)
-            self.rdur_proj = nn.Conv2d(DUR_FEAT_DIM, self.ch, 1, bias=False)
+            self.rdur_proj = nn.Conv2d(self.dur_feat_dim, self.ch, 1, bias=False)
             nn.init.zeros_(self.rdur_proj.weight)
             self.register_buffer("dur_flags_lut", _make_dur_flags_lut(), persistent=False)
             self.register_buffer("dur_num_scale", torch.tensor(DUR_NUM_SCALE, dtype=torch.float32).view(1, 1, 3), persistent=False)
+            if self.dur_feat_dim == DUR_FEAT_DIM_FULL:
+                self.register_buffer("dur_b0_lut", _make_dur_b0_lut(), persistent=False)
+                self.register_buffer("dur_b2_lut", _make_dur_b2_lut(), persistent=False)
+            else:
+                self.dur_b0_lut = None
+                self.dur_b2_lut = None
         else:
             self.spell_enc = None
             self.spell_film = None
             self.rdur_proj = None
+            self.dur_b0_lut = None
+            self.dur_b2_lut = None
 
         self.blocks = init_trunk(
             nn.Sequential(*[TfBlock(self.ch, self.heads) if self.heads else ResBlock(self.ch) for _ in range(self.n_blocks)]),
@@ -3155,7 +3388,12 @@ class PosNetArb(nn.Module):
             sgb = self.spell_film(sp_ctx)
             g = g + sgb[:, : self.ch].reshape(-1, self.ch, 1, 1)
             b = b + sgb[:, self.ch :].reshape(-1, self.ch, 1, 1)
-            y_rdur = self.rdur_proj(encode_dur_planes(rdur, self.dur_flags_lut, self.dur_num_scale, dtype=h.dtype))
+            y_rdur = self.rdur_proj(
+                encode_dur_planes(
+                    rdur, self.dur_flags_lut, self.dur_num_scale, dtype=h.dtype,
+                    dur_b0_lut=self.dur_b0_lut, dur_b2_lut=self.dur_b2_lut,
+                )
+            )
             h = h * (1.0 + torch.tanh(g)) + b + y_rdur
         else:
             h = h * (1.0 + torch.tanh(g)) + b
@@ -3275,28 +3513,50 @@ class T2NetArb(nn.Module):
         n_global_scalars=N_GLOBAL_SCALARS,
         per_side_necro=None,
         lv_slots=None,
+        dur_feat_dim=None,
+        flags_dim=None,
     ):
         super().__init__()
         assert lview, "T2NetArb requires lview=True"
         self.c_trunk = int(c_trunk)
         self.ch = int(ch)
         self.d_unit = int(d_unit)
-        self.board_planes = 2 * self.d_unit + 2
-        self.t2_planes = 3 * self.d_unit + 8
         self.n_scalars, self.per_side_necro = resolve_arb_scalar_cfg(n_global_scalars, per_side_necro)
         self.lv_slots = resolve_arb_lv_slots(self.n_scalars, lv_slots)
         self.slots = self.lv_slots
-        self.spells_enabled = (self.n_scalars == N_GLOBAL_SCALARS_S50 and self.lv_slots == LV_SLOTS_SPELLS_K98)
+        self.spells_enabled = (self.n_scalars == N_GLOBAL_SCALARS_S50 and self.lv_slots >= LV_SLOTS_SPELLS_K98)
         self.adv_necro_sel = (
             self.n_scalars in (N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50)
-            and self.lv_slots in (LV_SLOTS_ARB_K73, LV_SLOTS_SPELLS_K98)
+            and self.lv_slots in (LV_SLOTS_ARB_K73, LV_SLOTS_SPELLS_K98, LV_SLOTS_SPELLS_K104)
         )
+        if flags_dim is None:
+            self.flags_dim = (
+                FLAGS_DIM_FULL
+                if (self.lv_slots >= LV_SLOTS_SPELLS_K104 or self.d_unit >= D_UNIT_SPELLS_FULL)
+                else FLAGS_DIM_LEGACY
+            )
+        else:
+            self.flags_dim = int(flags_dim)
+            if self.flags_dim not in VALID_FLAGS_DIMS:
+                raise ValueError(f"unsupported flags_dim={self.flags_dim}; expected one of {VALID_FLAGS_DIMS}")
+        if dur_feat_dim is None:
+            self.dur_feat_dim = (
+                DUR_FEAT_DIM_FULL
+                if (self.lv_slots >= LV_SLOTS_SPELLS_K104 or self.d_unit >= D_UNIT_SPELLS_FULL)
+                else DUR_FEAT_DIM
+            )
+        else:
+            self.dur_feat_dim = int(dur_feat_dim)
+            if self.dur_feat_dim not in VALID_DUR_FEAT_DIMS:
+                raise ValueError(f"unsupported dur_feat_dim={self.dur_feat_dim}; expected one of {VALID_DUR_FEAT_DIMS}")
+        self.board_planes = 2 * self.d_unit + 2
+        self.t2_planes = 3 * self.d_unit + 2 + self.flags_dim
         self.lview = True
         self.energy_arch = energy_arch
         self.kid_adv = bool(kid_adv)
         self.n_scalar = 3
 
-        # inp[0] channels: h(c_trunk) + planes(3*d_unit+8) + nscal(n_scalars) + reinf_stat(2*d_unit)
+        # inp[0] channels: h(c_trunk) + planes(3*d_unit + 2 + flags_dim) + nscal(n_scalars) + reinf_stat(2*d_unit)
         in_ch = self.c_trunk + self.t2_planes + self.n_scalars + 2 * self.d_unit
         self.inp = nn.Sequential(
             nn.Conv2d(in_ch, self.ch, 1, bias=False), norm2d(self.ch), nn.ReLU()
@@ -3307,8 +3567,8 @@ class T2NetArb(nn.Module):
         nn.init.zeros_(self.ctx_to_inp.weight)
 
         if self.spells_enabled:
-            self.rdur_to_inp = nn.Conv2d(DUR_FEAT_DIM, self.ch, 1, bias=False)
-            self.ndur_to_inp = nn.Conv2d(DUR_FEAT_DIM, self.ch, 1, bias=False)
+            self.rdur_to_inp = nn.Conv2d(self.dur_feat_dim, self.ch, 1, bias=False)
+            self.ndur_to_inp = nn.Conv2d(self.dur_feat_dim, self.ch, 1, bias=False)
             nn.init.zeros_(self.rdur_to_inp.weight)
             nn.init.zeros_(self.ndur_to_inp.weight)
             self.spell_enc = SpellEncoder()
@@ -3317,12 +3577,20 @@ class T2NetArb(nn.Module):
             self.spell_gather = SpellGather(self.ch, spell_dim=SPELL_H_DIM, dim=16)
             self.register_buffer("dur_flags_lut", _make_dur_flags_lut(), persistent=False)
             self.register_buffer("dur_num_scale", torch.tensor(DUR_NUM_SCALE, dtype=torch.float32).view(1, 1, 3), persistent=False)
+            if self.dur_feat_dim == DUR_FEAT_DIM_FULL:
+                self.register_buffer("dur_b0_lut", _make_dur_b0_lut(), persistent=False)
+                self.register_buffer("dur_b2_lut", _make_dur_b2_lut(), persistent=False)
+            else:
+                self.dur_b0_lut = None
+                self.dur_b2_lut = None
         else:
             self.rdur_to_inp = None
             self.ndur_to_inp = None
             self.spell_enc = None
             self.spell_to_inp = None
             self.spell_gather = None
+            self.dur_b0_lut = None
+            self.dur_b2_lut = None
 
         self.blocks = init_trunk(
             nn.Sequential(*[TfBlock(self.ch, heads) if heads else ResBlock(self.ch) for _ in range(blocks)]),
@@ -3355,7 +3623,7 @@ class T2NetArb(nn.Module):
         self.register_buffer("eye53", torch.eye(53, dtype=torch.float32), persistent=False)
         self.register_buffer("eye27", torch.eye(27, dtype=torch.float32), persistent=False)
         self.register_buffer("terr_lut", _make_terr_lut(), persistent=False)
-        self.register_buffer("flags_lut", _make_flags_lut(), persistent=False)
+        self.register_buffer("flags_lut", _make_flags_lut(self.flags_dim), persistent=False)
         self.register_buffer("necro_vec", torch.tensor(_pad_stat_vec(NECRO_STAT_VEC, self.d_unit), dtype=torch.float32).view(1, 1, self.d_unit), persistent=False)
         self.register_buffer("zombie_vec", torch.tensor(_pad_stat_vec(ZOMBIE_STAT_VEC, self.d_unit), dtype=torch.float32).view(1, 1, self.d_unit), persistent=False)
         root_mask = torch.ones(1, self.n_scalars, dtype=torch.float32)
@@ -3389,7 +3657,7 @@ class T2NetArb(nn.Module):
         return _arb_expand_t2_planes(
             rboard, rterr, rtbl, nfinal, nflags,
             self.eye53, self.eye27, self.terr_lut, self.flags_lut, self.necro_vec, self.zombie_vec,
-            d_unit=self.d_unit, rnecro=rn,
+            d_unit=self.d_unit, rnecro=rn, flags_dim=self.flags_dim,
         )
 
     def _forward_features_from_planes_with_spell(
@@ -3404,9 +3672,19 @@ class T2NetArb(nn.Module):
         if self.spells_enabled:
             bsz = h.shape[0]
             if rdur is not None:
-                pre_bn = pre_bn + self.rdur_to_inp(encode_dur_planes(rdur, self.dur_flags_lut, self.dur_num_scale, dtype=dt))
+                pre_bn = pre_bn + self.rdur_to_inp(
+                    encode_dur_planes(
+                        rdur, self.dur_flags_lut, self.dur_num_scale, dtype=dt,
+                        dur_b0_lut=self.dur_b0_lut, dur_b2_lut=self.dur_b2_lut,
+                    )
+                )
             if ndur is not None:
-                pre_bn = pre_bn + self.ndur_to_inp(encode_dur_planes(ndur, self.dur_flags_lut, self.dur_num_scale, dtype=dt))
+                pre_bn = pre_bn + self.ndur_to_inp(
+                    encode_dur_planes(
+                        ndur, self.dur_flags_lut, self.dur_num_scale, dtype=dt,
+                        dur_b0_lut=self.dur_b0_lut, dur_b2_lut=self.dur_b2_lut,
+                    )
+                )
             if nspell is None:
                 nspell = torch.zeros((bsz, SPELL_CHANNELS, NUM_SPELLS), dtype=torch.uint8, device=h.device)
             spell_ctx, spell_h = self.spell_enc(nspell, dtype=dt)
@@ -3429,7 +3707,7 @@ class T2NetArb(nn.Module):
             rn = rnecro if (self.per_side_necro and rnecro is not None) else None
             planes47 = _arb_expand_t2_planes_from_base(
                 base_p, rtbl_d, nfinal, nflags, self.flags_lut, self.necro_vec, self.zombie_vec,
-                d_unit=self.d_unit, rnecro=rn,
+                d_unit=self.d_unit, rnecro=rn, flags_dim=self.flags_dim,
             )
         else:
             planes47 = self.expand_planes(rboard, rterr, rtbl_d, nfinal, nflags, rnecro=rnecro)
@@ -3486,7 +3764,12 @@ class T2NetArb(nn.Module):
             dt = h_roots.dtype
             yh = F.conv2d(h_roots, w[:, :c])
             if self.spells_enabled and rdur_roots is not None:
-                yh = yh + self.rdur_to_inp(encode_dur_planes(rdur_roots, self.dur_flags_lut, self.dur_num_scale, dtype=dt))
+                yh = yh + self.rdur_to_inp(
+                    encode_dur_planes(
+                        rdur_roots, self.dur_flags_lut, self.dur_num_scale, dtype=dt,
+                        dur_b0_lut=self.dur_b0_lut, dur_b2_lut=self.dur_b2_lut,
+                    )
+                )
             yp = F.conv2d(planes47.to(dtype=dt), w[:, c : c + self.t2_planes])
             reinf_stat = _arb_reinf_stat(nreinf.to(dtype=dt), tbl.to(dtype=dt), d_unit=self.d_unit)
             sc_all = torch.cat([nscal.to(dtype=dt), reinf_stat], dim=1)
@@ -3495,7 +3778,12 @@ class T2NetArb(nn.Module):
             pre = yh[grp] + yp + ys + yc
             if self.spells_enabled:
                 if ndur is not None:
-                    pre = pre + self.ndur_to_inp(encode_dur_planes(ndur, self.dur_flags_lut, self.dur_num_scale, dtype=dt))
+                    pre = pre + self.ndur_to_inp(
+                        encode_dur_planes(
+                            ndur, self.dur_flags_lut, self.dur_num_scale, dtype=dt,
+                            dur_b0_lut=self.dur_b0_lut, dur_b2_lut=self.dur_b2_lut,
+                        )
+                    )
                 if nspell is None:
                     nspell = torch.zeros((pre.shape[0], SPELL_CHANNELS, NUM_SPELLS), dtype=torch.uint8, device=pre.device)
                 sp_ctx, _ = self.spell_enc(nspell, dtype=dt)
@@ -3531,12 +3819,15 @@ class T2NetArb(nn.Module):
             yh_roots = yh_h + yh_base + yh_ctx  # [G, ch, N, N]
             if self.spells_enabled and rdur_roots is not None:
                 yh_roots = yh_roots + self.rdur_to_inp(
-                    encode_dur_planes(rdur_roots, self.dur_flags_lut, self.dur_num_scale, dtype=dt)
+                    encode_dur_planes(
+                        rdur_roots, self.dur_flags_lut, self.dur_num_scale, dtype=dt,
+                        dur_b0_lut=self.dur_b0_lut, dur_b2_lut=self.dur_b2_lut,
+                    )
                 )
 
             child_p = _arb_expand_child_planes(
                 rtbl_r, grp, nfinal, nflags, self.flags_lut, self.necro_vec, self.zombie_vec,
-                d_unit=self.d_unit, rnecro_roots=rn_r,
+                d_unit=self.d_unit, rnecro_roots=rn_r, flags_dim=self.flags_dim,
             )
             yp_child = F.conv2d(child_p, w[:, c + self.board_planes : c + self.t2_planes])
 
@@ -3552,7 +3843,10 @@ class T2NetArb(nn.Module):
             if self.spells_enabled:
                 if ndur is not None:
                     pre = pre + self.ndur_to_inp(
-                        encode_dur_planes(ndur, self.dur_flags_lut, self.dur_num_scale, dtype=dt)
+                        encode_dur_planes(
+                            ndur, self.dur_flags_lut, self.dur_num_scale, dtype=dt,
+                            dur_b0_lut=self.dur_b0_lut, dur_b2_lut=self.dur_b2_lut,
+                        )
                     )
                 if nspell is None:
                     nspell = torch.zeros((pre.shape[0], SPELL_CHANNELS, NUM_SPELLS), dtype=torch.uint8, device=pre.device)
@@ -3616,7 +3910,13 @@ class T2NetArb(nn.Module):
             # matching `Tier2ExportArbCompact`'s virtual cell `y_ext[:, CELLS]` to < 1e-6 and
             # guaranteeing exact Offer A/B permutation symmetry in BOTH training and inference!
             g_y = y.mean(dim=(2, 3))  # [B, ch]
-            dur_p, dur_v, card_p, card_v = self.spell_gather(y, g_y, spell_h)
+            if SLOTS > LV_SLOTS_SPELLS_K98:
+                dur_p, dur_v, card_p, card_v, cs_dur_p, cs_dur_v = self.spell_gather(
+                    y, g_y, spell_h, extra_spatial=True
+                )
+            else:
+                dur_p, dur_v, card_p, card_v = self.spell_gather(y, g_y, spell_h)
+                cs_dur_p = cs_dur_v = None
             # 67..75: PickNecro(0..8) — spatial, zero MoveGather/SpawnGather/SpellGather residual
             logit_parts.append(logit[:, :, LV_EXILE_SLOT_ARB + 1 : LV_END_DUR_DONE_SLOT])
             vlog_parts.append(vlog[:, :, LV_EXILE_SLOT_ARB + 1 : LV_END_DUR_DONE_SLOT])
@@ -3642,14 +3942,19 @@ class T2NetArb(nn.Module):
             logit_parts.append(logit[:, :, LV_SETTLE_USE_MANA_WELL_SLOT:LV_SETTLE_DISCARD_SPELL_SLOT].mean(dim=1, keepdim=True).expand(-1, CELLS, -1))
             vlog_parts.append(vlog[:, :, LV_SETTLE_USE_MANA_WELL_SLOT:LV_SETTLE_DISCARD_SPELL_SLOT].mean(dim=1, keepdim=True).expand(-1, CELLS, -1))
             # 95..98: DISCARD_SPELL, PICK_OFFER, ALT_CARD (global + SpellGather card[0..3])
+            card_end = LV_SETTLE_ALT_CARD_SLOT + 1
             logit_parts.append(
-                logit[:, :, LV_SETTLE_DISCARD_SPELL_SLOT:SLOTS].mean(dim=1, keepdim=True).expand(-1, CELLS, -1)
+                logit[:, :, LV_SETTLE_DISCARD_SPELL_SLOT:card_end].mean(dim=1, keepdim=True).expand(-1, CELLS, -1)
                 + card_p
             )
             vlog_parts.append(
-                vlog[:, :, LV_SETTLE_DISCARD_SPELL_SLOT:SLOTS].mean(dim=1, keepdim=True).expand(-1, CELLS, -1)
+                vlog[:, :, LV_SETTLE_DISCARD_SPELL_SLOT:card_end].mean(dim=1, keepdim=True).expand(-1, CELLS, -1)
                 + card_v
             )
+            if SLOTS > LV_SLOTS_SPELLS_K98:
+                # 98..104: Normalize(14), Firestorm..Whirlwind(15..18), ImpendingDoom(13) — spatial + SpellGather cs_dur
+                logit_parts.append(logit[:, :, LV_SLOTS_SPELLS_K98:SLOTS] + cs_dur_p)
+                vlog_parts.append(vlog[:, :, LV_SLOTS_SPELLS_K98:SLOTS] + cs_dur_v)
         elif SLOTS > LV_EXILE_SLOT_ARB + 1:
             # PickNecro slots 67..73: zero MoveGather / SpawnGather residual
             logit_parts.append(logit[:, :, LV_EXILE_SLOT_ARB + 1 : SLOTS])
@@ -3801,20 +4106,23 @@ def fold_t2_arb_weights(t2):
     c = int(t2.c_trunk)
     d = int(t2.d_unit)
     ns = int(t2.n_scalars)
+    flags_dim = int(getattr(t2, "flags_dim", FLAGS_DIM_LEGACY))
+    post_fl = flags_dim - 4
     pos_board = 2 * d + 2
-    t2_planes = 3 * d + 8
+    t2_planes = int(t2.t2_planes)
     w_h = w_eff[:, 0:c]
     w_base = w_eff[:, c : c + pos_board]
     off = c + pos_board
     w_fl0 = w_eff[:, off : off + 4]
     w_final = w_eff[:, off + 4 : off + 4 + d]
-    w_fl1 = w_eff[:, off + 4 + d : off + 6 + d]
+    w_fl1 = w_eff[:, off + 4 + d : off + 4 + d + post_fl]
     off2 = c + t2_planes
+    assert off + 4 + d + post_fl == off2, (off, d, post_fl, off2)
     w_scal = w_eff[:, off2 : off2 + ns]
     w_reinf_stat = w_eff[:, off2 + ns : off2 + ns + 2 * d]
 
-    w_flags = torch.cat([w_fl0, w_fl1], dim=1)  # [ch, 6]
-    flags_48_lut = t2.flags_lut.detach().float().to(w.device) @ w_flags.T  # [64, ch]
+    w_flags = torch.cat([w_fl0, w_fl1], dim=1)  # [ch, 6] or [ch, 8]
+    flags_48_lut = t2.flags_lut.detach().float().to(w.device) @ w_flags.T  # [64, ch] or [256, ch]
 
     w_ctx_all = t2.ctx_to_inp.weight.detach().float() * scale[:, None]  # [ch, 48]
     w_t0_ctx = w_ctx_all[:, :T0_CTX_DIM]  # [ch, 32]
@@ -3907,7 +4215,8 @@ class T0ExportFolded(nn.Module):
         self.ch = int(t2.ch)
         self.d_unit = int(t0_net.d_unit)
         assert self.d_unit == int(t2.d_unit), (self.d_unit, t2.d_unit)
-        assert self.d_unit <= D_UNIT_PAD, (self.d_unit, D_UNIT_PAD)
+        self.d_unit_pad = d_unit_pad_for(self.d_unit)
+        assert self.d_unit <= self.d_unit_pad, (self.d_unit, self.d_unit_pad)
         self.per_side_necro = bool(t2.per_side_necro) if per_side_necro is None else bool(per_side_necro)
         assert self.per_side_necro == bool(t2.per_side_necro), (self.per_side_necro, t2.per_side_necro)
         self.fp16_out = bool(fp16_out)
@@ -3947,10 +4256,10 @@ class T0ExportFolded(nn.Module):
         m_stat = torch.stack([m_my, m_opp], dim=2).reshape(-1, MAX_ROSTER_SLOTS * 2, self.ch)
         r_reinf48 = m_stat + self.w_reinf_ord_t  # [B, 48, ch]
 
-        pad_w = D_UNIT_PAD - self.d_unit
+        pad_w = self.d_unit_pad - self.d_unit
         if pad_w > 0:
-            pad_z = tbl[:, :, :pad_w] * 0.0  # [B, 24, D_UNIT_PAD - d_unit]
-            r_tbl16 = torch.cat([tbl, pad_z], dim=2)  # [B, 24, 16]
+            pad_z = tbl[:, :, :pad_w] * 0.0  # [B, 24, d_unit_pad - d_unit]
+            r_tbl16 = torch.cat([tbl, pad_z], dim=2)  # [B, 24, d_unit_pad]
         else:
             r_tbl16 = tbl
 
@@ -4067,9 +4376,11 @@ def fuse_resblocks_for_export(module, board_n=N):
     return cloned
 
 
-def ut0_pack_dim(ch):
-    """Total `f16` elements per `HsCache` slot in coalesced `ut0_pack: f16[U, D]`."""
-    return (27 + MAX_ROSTER_SLOTS * 2) * int(ch) + MAX_ROSTER_SLOTS * (D_UNIT_PAD + T0_SLOT_DIM + 2)
+def ut0_pack_dim(ch, d_unit=None):
+    """Total `f16` elements per `HsCache` slot in coalesced `ut0_pack: f16[U, D]`
+    (`75 * ch + 1200` for legacy `d_unit <= 16`, `75 * ch + 1392` for Full-46 `d_unit > 16`)."""
+    d_pad = D_UNIT_PAD if d_unit is None else d_unit_pad_for(d_unit)
+    return (27 + MAX_ROSTER_SLOTS * 2) * int(ch) + MAX_ROSTER_SLOTS * (d_pad + T0_SLOT_DIM + 2)
 
 
 def pack_ut0_tensors(r_final48, r_reinf48, r_tbl16, r_slot_fc, r_stat_b):
@@ -4132,7 +4443,7 @@ def _build_k_pack_luts(lv_slots, dev):
     Out-of-range cell entries (`cell >= CELLS`) stay zero so even unreferenced entries are valid."""
     ls = int(lv_slots)
     assert 1 <= ls <= 128 and CELLS <= 128, (ls, CELLS)
-    spells = (ls == LV_SLOTS_SPELLS_K98)
+    spells = (ls >= LV_SLOTS_SPELLS_K98)
     mv_flat, mv_valid = build_move_dest(N)
     mv_flat_np = mv_flat.cpu().numpy()
     mv_valid_np = mv_valid.cpu().numpy()
@@ -4146,6 +4457,7 @@ def _build_k_pack_luts(lv_slots, dev):
         is_sp = LV_SPAWN_SLOT0_ARB <= slot < LV_EXILE_SLOT_ARB
         is_glob = slot in global_set
         is_dur = spells and (LV_END_DUR_CAT4A_BASE <= slot < LV_SETTLE_USE_MANA_WELL_SLOT)
+        is_cs_dur = spells and (LV_TERRAIN_NORMALIZE_SLOT <= slot < LV_SLOTS_SPELLS_K104)
         is_disc = spells and (slot == LV_SETTLE_DISCARD_SPELL_SLOT)
         is_pick = spells and (slot == LV_SETTLE_PICK_OFFER_SLOT)
         is_alt = spells and (slot == LV_SETTLE_ALT_CARD_SLOT)
@@ -4169,6 +4481,9 @@ def _build_k_pack_luts(lv_slots, dev):
             if spells:
                 if is_dur:
                     lut_i[idx, 4] = 27 + (slot - LV_END_DUR_CAT4A_BASE)
+                    lut_f[idx, 2] = 1.0
+                elif is_cs_dur:
+                    lut_i[idx, 4] = K104_EXTRA_SPELL_IDS[slot - LV_TERRAIN_NORMALIZE_SLOT]
                     lut_f[idx, 2] = 1.0
                 elif (is_disc or is_pick or is_alt) and cell < NUM_SPELLS:
                     lut_i[idx, 4] = cell
@@ -4324,6 +4639,7 @@ class Tier1ExportArbFolded(nn.Module):
         self.n_scalars = int(trunk.net.n_scalars)
         self.per_side_necro = bool(trunk.net.per_side_necro)
         self.spells_enabled = bool(getattr(trunk.net, "spells_enabled", False))
+        self.dur_feat_dim = int(getattr(trunk.net, "dur_feat_dim", DUR_FEAT_DIM))
         self.d_unit = int(trunk.net.d_unit)
         self.trunk_ch = int(trunk.net.ch)
         if t2 is not None:
@@ -4331,6 +4647,10 @@ class Tier1ExportArbFolded(nn.Module):
                 self.n_scalars, self.per_side_necro, t2.n_scalars, t2.per_side_necro
             )
             assert bool(getattr(t2, "spells_enabled", False)) == self.spells_enabled
+            if self.spells_enabled:
+                assert int(getattr(t2, "dur_feat_dim", DUR_FEAT_DIM)) == self.dur_feat_dim, (
+                    self.dur_feat_dim, getattr(t2, "dur_feat_dim", DUR_FEAT_DIM)
+                )
         self.has_folded = t2 is not None or folded is not None
         self.use_t2_value = bool(use_t2_value) and (t2 is not None)
         sf = fold_posnet_arb_stem(trunk.net)
@@ -4349,6 +4669,15 @@ class Tier1ExportArbFolded(nn.Module):
         if self.spells_enabled:
             self.register_buffer("dur_flags_lut", _make_dur_flags_lut().to(dev), persistent=False)
             self.register_buffer("dur_num_scale", torch.tensor(DUR_NUM_SCALE, dtype=torch.float32, device=dev).view(1, 1, 3), persistent=False)
+            if self.dur_feat_dim == DUR_FEAT_DIM_FULL:
+                self.register_buffer("dur_b0_lut", _make_dur_b0_lut().to(dev), persistent=False)
+                self.register_buffer("dur_b2_lut", _make_dur_b2_lut().to(dev), persistent=False)
+            else:
+                self.dur_b0_lut = None
+                self.dur_b2_lut = None
+        else:
+            self.dur_b0_lut = None
+            self.dur_b2_lut = None
         if self.has_folded:
             f = fold_t2_arb_weights(t2) if folded is None else folded
             self.ch = int(f["w_h"].shape[0])
@@ -4417,7 +4746,7 @@ class Tier1ExportArbFolded(nn.Module):
             sgb = self.trunk.net.spell_film(sp_ctx)
             g = g + sgb[:, : self.trunk_ch].reshape(-1, self.trunk_ch, 1, 1)
             b = b + sgb[:, self.trunk_ch :].reshape(-1, self.trunk_ch, 1, 1)
-            rdur_p = rdur_cells.transpose(1, 2).reshape(-1, DUR_FEAT_DIM, N, N)
+            rdur_p = rdur_cells.transpose(1, 2).reshape(-1, self.dur_feat_dim, N, N)
             h = h * (1.0 + torch.tanh(g)) + b + self.trunk.net.rdur_proj(rdur_p)
         else:
             h = h * (1.0 + torch.tanh(g)) + b
@@ -4429,7 +4758,10 @@ class Tier1ExportArbFolded(nn.Module):
     def forward(self, rboard, rterr, rscal, rreinf, rtbl, rt0_ctx, rnecro=None, rspell=None, rdur=None):
         rn = rnecro if self.per_side_necro else None
         rdur_cells = (
-            encode_dur_cells(rdur, self.dur_flags_lut, self.dur_num_scale, dtype=rscal.dtype)
+            encode_dur_cells(
+                rdur, self.dur_flags_lut, self.dur_num_scale, dtype=rscal.dtype,
+                dur_b0_lut=self.dur_b0_lut, dur_b2_lut=self.dur_b2_lut,
+            )
             if self.spells_enabled
             else None
         )
@@ -4503,15 +4835,17 @@ class Tier2ExportArbFolded(nn.Module):
         self.register_buffer("w_kid", torch.stack([w_k[:ls], w_k[ls:]], dim=1), persistent=False)
         self.register_buffer("b_kid", torch.stack([b_k[:ls], b_k[ls:]], dim=1), persistent=False)
 
-        # Pad SpawnGather.stat_q from d_unit -> D_UNIT_PAD=16 (trailing zeros matching utbl16)
+        # Pad SpawnGather.stat_q from d_unit -> d_unit_pad (16 or 24) (trailing zeros matching utbl16)
         d = int(t2.d_unit)
-        assert d <= D_UNIT_PAD, (d, D_UNIT_PAD)
+        self.d_unit_pad = d_unit_pad_for(d)
+        d_pad = self.d_unit_pad
+        assert d <= d_pad, (d, d_pad)
         sq_w = t2.spawn_gather.stat_q.weight.detach().float().to(dev)[:, :, 0, 0].reshape(2, d, self.ch)
-        if D_UNIT_PAD > d:
-            sq_pad = torch.zeros(2, D_UNIT_PAD - d, self.ch, dtype=torch.float32, device=dev)
-            sq_w16 = torch.cat([sq_w, sq_pad], dim=1).reshape(2 * D_UNIT_PAD, self.ch)  # [32, ch]
+        if d_pad > d:
+            sq_pad = torch.zeros(2, d_pad - d, self.ch, dtype=torch.float32, device=dev)
+            sq_w16 = torch.cat([sq_w, sq_pad], dim=1).reshape(2 * d_pad, self.ch)
         else:
-            sq_w16 = sq_w.reshape(2 * D_UNIT_PAD, self.ch)
+            sq_w16 = sq_w.reshape(2 * d_pad, self.ch)
 
         if t2.move_gather is not None:
             mv_q_w = t2.move_gather.q.weight.detach().float().to(dev)[:, :, 0, 0]  # [32, ch]
@@ -4522,8 +4856,8 @@ class Tier2ExportArbFolded(nn.Module):
 
         sp_q_w = t2.spawn_gather.q_proj.weight.detach().float().to(dev)[:, :, 0, 0]  # [2 * sp_dim, ch]
 
-        # Single fused linear for y_src: [2*mv_dim (32) + 2*16 (32) + 2*sp_dim (32) = 96, ch]
-        self.w_src = nn.Linear(self.ch, 2 * self.mv_dim + 2 * D_UNIT_PAD + 2 * self.sp_dim, bias=False).to(dev)
+        # Single fused linear for y_src: [2*mv_dim + 2*d_pad + 2*sp_dim, ch]
+        self.w_src = nn.Linear(self.ch, 2 * self.mv_dim + 2 * d_pad + 2 * self.sp_dim, bias=False).to(dev)
         self.w_dst = nn.Linear(self.ch, 2 * self.mv_dim, bias=False).to(dev)
         with torch.no_grad():
             self.w_src.weight.copy_(torch.cat([mv_q_w, sq_w16, sp_q_w], dim=0))
@@ -4596,11 +4930,11 @@ class Tier2ExportArbFolded(nn.Module):
         bk = self.b_kid.index_select(0, sl)
         base = (y_src.unsqueeze(1) * wk).sum(dim=-1) + bk
 
-        # Sparse MoveGather + SpawnGather (16-aligned!)
+        # Sparse MoveGather + SpawnGather (d_unit_pad-aligned!)
         ps_k = self.w_src(y_src)
         pd_k = self.w_dst(y_dst)
         m2 = 2 * self.mv_dim
-        s2 = m2 + 2 * D_UNIT_PAD
+        s2 = m2 + 2 * self.d_unit_pad
         mv_dot = (
             ps_k[:, :m2].reshape(-1, 2, self.mv_dim) * pd_k.reshape(-1, 2, self.mv_dim)
         ).sum(dim=-1) * k_mv_scale.unsqueeze(1)
@@ -4609,14 +4943,14 @@ class Tier2ExportArbFolded(nn.Module):
         slot_h = F.silu(uslot_fc.index_select(0, hi).float() + F.linear(nreinf, self.fc_reinf_w))
         k_sp = self.k_proj(slot_h).reshape(-1, 2 * self.sp_dim)
         b_sp = self.b_proj(slot_h).reshape(-1, 2) + ustat_b.index_select(0, hi).float().reshape(-1, 2)
-        tbl_flat = rtbl16.reshape(-1, D_UNIT_PAD)
+        tbl_flat = rtbl16.reshape(-1, self.d_unit_pad)
 
         sp_i = k_sp_idx.long()
         tbl_k = tbl_flat.index_select(0, sp_i)
         ksp_k = k_sp.index_select(0, sp_i).reshape(-1, 2, self.sp_dim)
         bsp_k = b_sp.index_select(0, sp_i)
         sp_dot = (
-            (ps_k[:, m2:s2].reshape(-1, 2, D_UNIT_PAD) * tbl_k.unsqueeze(1)).sum(dim=-1)
+            (ps_k[:, m2:s2].reshape(-1, 2, self.d_unit_pad) * tbl_k.unsqueeze(1)).sum(dim=-1)
             + (ps_k[:, s2:].reshape(-1, 2, self.sp_dim) * ksp_k).sum(dim=-1) * self.sp_scale
             + bsp_k
         ) * k_sp_mask.unsqueeze(1)
@@ -4646,9 +4980,11 @@ class T2CompactStem(nn.Module):
         super().__init__()
         self.ch = int(t2.ch)
         self.n_scalars = int(t2.n_scalars)
+        self.d_unit_pad = d_unit_pad_for(t2.d_unit)
         self.spells_enabled = bool(getattr(t2, "spells_enabled", False))
+        self.dur_feat_dim = int(getattr(t2, "dur_feat_dim", DUR_FEAT_DIM))
         self.fp16_io = bool(fp16_io)
-        self.pack_dim = ut0_pack_dim(self.ch)
+        self.pack_dim = ut0_pack_dim(self.ch, d_unit=t2.d_unit)
         f = fold_t2_arb_weights(t2) if folded is None else folded
         dev = f["w_scal"].device
         self.register_buffer("flags_48_lut", f["flags_48_lut"].clone(), persistent=False)
@@ -4656,20 +4992,28 @@ class T2CompactStem(nn.Module):
         self.register_buffer("row_iota", torch.arange(4096, dtype=torch.int64, device=dev), persistent=False)
         if self.spells_enabled:
             self.spell_enc = copy.deepcopy(t2.spell_enc).to(dev)
-            self.register_buffer("w_ndur_t", f["w_ndur"].T.clone(), persistent=False)  # [DUR_FEAT_DIM, ch]
+            self.register_buffer("w_ndur_t", f["w_ndur"].T.clone(), persistent=False)  # [dur_feat_dim, ch]
             self.register_buffer("w_spell_ctx", f["w_spell_ctx"].clone(), persistent=False)  # [ch, SPELL_CTX_DIM]
             self.register_buffer("dur_flags_lut", _make_dur_flags_lut().to(dev), persistent=False)
             self.register_buffer("dur_num_scale", torch.tensor(DUR_NUM_SCALE, dtype=torch.float32, device=dev).view(1, 1, 3), persistent=False)
+            if self.dur_feat_dim == DUR_FEAT_DIM_FULL:
+                self.register_buffer("dur_b0_lut", _make_dur_b0_lut().to(dev), persistent=False)
+                self.register_buffer("dur_b2_lut", _make_dur_b2_lut().to(dev), persistent=False)
+            else:
+                self.dur_b0_lut = None
+                self.dur_b2_lut = None
         else:
             self.spell_enc = None
+            self.dur_b0_lut = None
+            self.dur_b2_lut = None
 
     def forward(self, yh_base, ut0_pack, hidx, nfinal, nflags, nreinf, nscal, nspell=None, ndur=None):
         hi = hidx.long()
         ch = self.ch
         b_idx = self.row_iota[: hidx.shape[0]]
-        u_t0 = ut0_pack.index_select(0, hi)  # [B, 75*ch + 1200]
+        u_t0 = ut0_pack.index_select(0, hi)  # [B, 75*ch + 1200 or 1392]
         u_final_raw, u_reinf_raw, u_rest = torch.split(
-            u_t0, [27 * ch, MAX_ROSTER_SLOTS * 2 * ch, MAX_ROSTER_SLOTS * (D_UNIT_PAD + T0_SLOT_DIM + 2)], dim=1
+            u_t0, [27 * ch, MAX_ROSTER_SLOTS * 2 * ch, MAX_ROSTER_SLOTS * (self.d_unit_pad + T0_SLOT_DIM + 2)], dim=1
         )
         u_final = u_final_raw.reshape(-1, ch)
         fidx = (b_idx.unsqueeze(1) * 27 + nfinal.long()).reshape(-1)
@@ -4677,7 +5021,10 @@ class T2CompactStem(nn.Module):
         yfl = self.flags_48_lut.index_select(0, nflags.long().reshape(-1)).reshape(-1, CELLS, ch)
         y_sum_cell = yf + yfl
         if self.spells_enabled:
-            ndur_feat = encode_dur_cells(ndur, self.dur_flags_lut, self.dur_num_scale, dtype=torch.float32)
+            ndur_feat = encode_dur_cells(
+                ndur, self.dur_flags_lut, self.dur_num_scale, dtype=torch.float32,
+                dur_b0_lut=self.dur_b0_lut, dur_b2_lut=self.dur_b2_lut,
+            )
             y_sum_cell = y_sum_cell + torch.matmul(ndur_feat, self.w_ndur_t)
         y_cell = y_sum_cell.transpose(1, 2).reshape(-1, ch, N, N)
         yh_cell = yh_base.index_select(0, hi).float() + y_cell
@@ -4732,18 +5079,20 @@ class Tier2ExportArbCompact(nn.Module):
         bk_s = torch.stack([b_k[:ls], b_k[ls:]], dim=1).unsqueeze(-1)  # [ls, 2, 1]
         self.register_buffer("wb_kid", torch.cat([wk_s, bk_s], dim=-1).contiguous(), persistent=False)
 
-        # Pad SpawnGather.stat_q from d_unit -> D_UNIT_PAD=16 and interleave per head with sp_q_w
-        # so spawn dot products collapse into 1 single ReduceSum over [K, 2, D_UNIT_PAD + sp_dim]!
+        # Pad SpawnGather.stat_q from d_unit -> d_unit_pad (16 or 24) and interleave per head with sp_q_w
+        # so spawn dot products collapse into 1 single ReduceSum over [K, 2, d_unit_pad + sp_dim]!
         d = int(t2.d_unit)
-        assert d <= D_UNIT_PAD, (d, D_UNIT_PAD)
+        self.d_unit_pad = d_unit_pad_for(d)
+        d_pad = self.d_unit_pad
+        assert d <= d_pad, (d, d_pad)
         sq_w = t2.spawn_gather.stat_q.weight.detach().float().to(dev)[:, :, 0, 0].reshape(2, d, self.ch)
-        if D_UNIT_PAD > d:
-            sq_pad = torch.zeros(2, D_UNIT_PAD - d, self.ch, dtype=torch.float32, device=dev)
-            sq_w16 = torch.cat([sq_w, sq_pad], dim=1)  # [2, 16, ch]
+        if d_pad > d:
+            sq_pad = torch.zeros(2, d_pad - d, self.ch, dtype=torch.float32, device=dev)
+            sq_w16 = torch.cat([sq_w, sq_pad], dim=1)  # [2, d_pad, ch]
         else:
             sq_w16 = sq_w
         sp_q_w = t2.spawn_gather.q_proj.weight.detach().float().to(dev)[:, :, 0, 0].reshape(2, self.sp_dim, self.ch)
-        sp_src_w = torch.cat([sq_w16, sp_q_w], dim=1).reshape(2 * (D_UNIT_PAD + self.sp_dim), self.ch)
+        sp_src_w = torch.cat([sq_w16, sp_q_w], dim=1).reshape(2 * (d_pad + self.sp_dim), self.ch)
 
         if t2.move_gather is not None:
             mv_q_w = t2.move_gather.q.weight.detach().float().to(dev)[:, :, 0, 0]  # [32, ch]
@@ -4752,7 +5101,7 @@ class Tier2ExportArbCompact(nn.Module):
             mv_q_w = torch.zeros(2 * self.mv_dim, self.ch, dtype=torch.float32, device=dev)
             mv_k_w = torch.zeros(2 * self.mv_dim, self.ch, dtype=torch.float32, device=dev)
 
-        self.w_src = nn.Linear(self.ch, 2 * self.mv_dim + 2 * (D_UNIT_PAD + self.sp_dim), bias=False).to(dev)
+        self.w_src = nn.Linear(self.ch, 2 * self.mv_dim + 2 * (d_pad + self.sp_dim), bias=False).to(dev)
         self.w_dst = nn.Linear(self.ch, 2 * self.mv_dim, bias=False).to(dev)
         with torch.no_grad():
             self.w_src.weight.copy_(torch.cat([mv_q_w, sp_src_w], dim=0))
@@ -4879,17 +5228,17 @@ class Tier2ExportArbCompact(nn.Module):
         ps_k = self.w_src(y_src)
         pd_k = self.w_dst(y_dst)
         m2 = 2 * self.mv_dim
-        sp_tot = D_UNIT_PAD + self.sp_dim
+        sp_tot = self.d_unit_pad + self.sp_dim
         ps_mv, ps_sp = torch.split(ps_k, [m2, 2 * sp_tot], dim=1)
         mv_dot = (
             ps_mv.reshape(-1, 2, self.mv_dim) * pd_k.reshape(-1, 2, self.mv_dim)
         ).sum(dim=-1) * k_mv_scale
 
-        n_tbl16 = MAX_ROSTER_SLOTS * D_UNIT_PAD
+        n_tbl16 = MAX_ROSTER_SLOTS * self.d_unit_pad
         n_sfc = MAX_ROSTER_SLOTS * T0_SLOT_DIM
         n_stb = MAX_ROSTER_SLOTS * 2
         u_tbl_raw, u_sfc_raw, u_stb_raw = torch.split(u_rest.float(), [n_tbl16, n_sfc, n_stb], dim=1)
-        tbl_flat = u_tbl_raw.reshape(-1, D_UNIT_PAD)
+        tbl_flat = u_tbl_raw.reshape(-1, self.d_unit_pad)
         usfc = u_sfc_raw.reshape(-1, MAX_ROSTER_SLOTS, T0_SLOT_DIM)
         ustb_flat = u_stb_raw.reshape(-1, 2)
 
@@ -5098,6 +5447,7 @@ def export_tier2_onnx_arb_folded(t2, out_path, dev, folded=None):
     u, b, k = 8, 16, 24
     ch = int(t2.ch)
     ns = int(t2.n_scalars)
+    d_pad = d_unit_pad_for(t2.d_unit)
     k_tot = b * k
     torch.onnx.export(
         Tier2ExportArbFolded(t2, folded=folded).to(dev).eval(),
@@ -5105,7 +5455,7 @@ def export_tier2_onnx_arb_folded(t2, out_path, dev, folded=None):
             torch.zeros(u, ch, N, N, dtype=torch.float16, device=dev),
             torch.zeros(u, 27, ch, dtype=torch.float16, device=dev),
             torch.zeros(u, MAX_ROSTER_SLOTS * 2, ch, dtype=torch.float16, device=dev),
-            torch.zeros(u, MAX_ROSTER_SLOTS, D_UNIT_PAD, dtype=torch.float16, device=dev),
+            torch.zeros(u, MAX_ROSTER_SLOTS, d_pad, dtype=torch.float16, device=dev),
             torch.zeros(u, MAX_ROSTER_SLOTS, 32, dtype=torch.float16, device=dev),
             torch.zeros(u, MAX_ROSTER_SLOTS, 2, dtype=torch.float16, device=dev),
             torch.zeros(b, dtype=torch.int32, device=dev),
@@ -5166,7 +5516,7 @@ def export_tier2_onnx_arb_compact(t2, out_path, dev, folded=None, include_ehead=
     ns = int(t2.n_scalars)
     spells = bool(getattr(t2, "spells_enabled", False))
     k_tot = b * k
-    p_dim = ut0_pack_dim(ch)
+    p_dim = ut0_pack_dim(ch, d_unit=t2.d_unit)
     out_names = ["v2", "kid_lv", "energy"] if include_ehead else ["v2", "kid_lv"]
     args_in = [
         torch.zeros(u, ch, N, N, dtype=torch.float16, device=dev),
@@ -5219,7 +5569,7 @@ def export_tier2_energy_onnx_arb_folded(t2, out_path, dev, folded=None):
     ch = int(t2.ch)
     ns = int(t2.n_scalars)
     spells = bool(getattr(t2, "spells_enabled", False))
-    p_dim = ut0_pack_dim(ch)
+    p_dim = ut0_pack_dim(ch, d_unit=t2.d_unit)
     args_in = [
         torch.zeros(u, ch, N, N, dtype=torch.float16, device=dev),
         torch.zeros(u, p_dim, dtype=torch.float16, device=dev),
@@ -5563,11 +5913,14 @@ def export_onnx_arb(
         trunk.net.n_scalars, trunk.net.per_side_necro, n_global_scalars, per_side_necro
     )
     lv_slots = resolve_arb_lv_slots(n_global_scalars, int(t2.kid.out_channels // 2))
-    spells_enabled = (n_global_scalars == N_GLOBAL_SCALARS_S50 and lv_slots == LV_SLOTS_SPELLS_K98)
+    spells_enabled = (n_global_scalars == N_GLOBAL_SCALARS_S50 and lv_slots >= LV_SLOTS_SPELLS_K98)
     adv_necro_sel = (
         n_global_scalars in (N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50)
-        and lv_slots in (LV_SLOTS_ARB_K73, LV_SLOTS_SPELLS_K98)
+        and lv_slots in (LV_SLOTS_ARB_K73, LV_SLOTS_SPELLS_K98, LV_SLOTS_SPELLS_K104)
     )
+    d_pad = d_unit_pad_for(d_unit)
+    flags_dim = int(getattr(t2, "flags_dim", FLAGS_DIM_LEGACY))
+    dur_feat_dim = int(getattr(t2, "dur_feat_dim", DUR_FEAT_DIM))
     c = trunk.net.stem[0].out_channels
     b = 16
     t1_inputs = [
@@ -5663,7 +6016,7 @@ def export_onnx_arb(
         "n_global_scalars": int(n_global_scalars),
         "per_side_necro": bool(per_side_necro),
         "d_unit": int(d_unit),
-        "d_unit_pad": int(D_UNIT_PAD),
+        "d_unit_pad": int(d_pad),
         "max_roster_slots": MAX_ROSTER_SLOTS,
         "max_kids": ARB_MAX_KIDS,
         "lview": True,
@@ -5674,14 +6027,17 @@ def export_onnx_arb(
     if spells_enabled:
         meta["spells_enabled"] = True
         meta["num_spells"] = NUM_SPELLS
+        meta["dur_feat_dim"] = int(dur_feat_dim)
+    if flags_dim != FLAGS_DIM_LEGACY or spells_enabled:
+        meta["flags_dim"] = int(flags_dim)
     if folded:
         meta["arb_folded"] = True
         meta["c_hs"] = int(t2.ch)
-        meta["d_unit_pad"] = int(D_UNIT_PAD)
+        meta["d_unit_pad"] = int(d_pad)
     if eff_compact:
         meta["arb_compact"] = True
         meta["split_ehead"] = bool(eff_split_ehead)
-        meta["ut0_pack_dim"] = ut0_pack_dim(int(t2.ch))
+        meta["ut0_pack_dim"] = ut0_pack_dim(int(t2.ch), d_unit=d_unit)
     if t1_int8:
         meta["t1_int8"] = True
     if value_prior_tau > 0:
@@ -5725,13 +6081,14 @@ def resolve_t0_path(t0_arg="", init_arg="", t1_arg=""):
 
 def build_t1_arb(
     arch, hex_planes=False, rich_head=False, pos_tf=0, d_unit=D_UNIT,
-    n_global_scalars=N_GLOBAL_SCALARS, per_side_necro=None,
+    n_global_scalars=N_GLOBAL_SCALARS, per_side_necro=None, dur_feat_dim=None,
 ):
     body = arch[4:] if arch.startswith("pos:") else arch[4:] if arch.startswith("res:") else arch
     ch, blocks, heads = parse_arch(body)
     return PosNetArb(
         ch, blocks, hex_planes=hex_planes, rich_head=rich_head, pos_tf=pos_tf, heads=heads,
         d_unit=d_unit, n_global_scalars=n_global_scalars, per_side_necro=per_side_necro,
+        dur_feat_dim=dur_feat_dim,
     )
 
 
@@ -7730,7 +8087,17 @@ def unit_defs_to_stat_vecs(slots_arr, d_unit=None):
         out[..., 14] = ((flags2 & FLAG2_BLINK) != 0).astype(np.float32) * occ_f
     if d >= 16:
         out[..., 15] = ((flags2 & FLAG2_WARD) != 0).astype(np.float32) * occ_f
+    if d >= 20:
+        out[..., 16] = ((flags2 & FLAG2_TERRAIN_FIRESTORM) != 0).astype(np.float32) * occ_f
+        out[..., 17] = ((flags2 & FLAG2_TERRAIN_EARTHQUAKE) != 0).astype(np.float32) * occ_f
+        out[..., 18] = ((flags2 & FLAG2_TERRAIN_FLOOD) != 0).astype(np.float32) * occ_f
+        out[..., 19] = ((flags2 & FLAG2_TERRAIN_WHIRLWIND) != 0).astype(np.float32) * occ_f
     return out
+
+
+def to_stat_vec_20(slots_arr):
+    """Full-46 `d20` unit stat extractor appending the 4 native `terrain_spawn` bits (`flags2[4..8]`) after `ward`."""
+    return unit_defs_to_stat_vecs(slots_arr, d_unit=D_UNIT_SPELLS_FULL)
 
 
 def mlrs_entry_to_roster_static(entry, side, d_unit=None):
@@ -8697,8 +9064,8 @@ def losses_arb(t0_net, trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=
     flat = ds.kflat[kid].long()
     lg = logit[rec_of, flat]
     vl = vlog[rec_of, flat]
-    # W1 [SHOWSTOPPER FIX]: Stages 4 (EndDurations) & 5 (CardSettlement) are single-variable joint decisions:
-    # collapse kcell -> 0 so Offer A vs Offer B, DiscardSpell cards, and EndDurations hexes + Done compete in 1 softmax!
+    # W1 [SHOWSTOPPER FIX]: Stages 4 (EndDurations), 5 (CardSettlement), 6 (PostCombatBoard), 7 (CombatSpells)
+    # are single-variable joint decisions: collapse kcell -> 0 so all kids compete in 1 softmax!
     stage_b_u8 = ds.stage_t[idx]
     group_cell = torch.where(stage_b_u8[rec_of] >= 4, 0, ds.kcell[kid].long())
     group = rec_of * CELLS + group_cell
@@ -8733,8 +9100,8 @@ def losses_arb(t0_net, trunk, t2, ds, idx, grad_trunk=False, counts=False, cdf2=
                     sw_tbl = sw_cache[1]
                 else:
                     sw_vals = list(sw_spec)
-                    if len(sw_vals) < 7:
-                        sw_vals = sw_vals + [1.0] * (7 - len(sw_vals))
+                    if len(sw_vals) < 8:
+                        sw_vals = sw_vals + [1.0] * (8 - len(sw_vals))
                     sw_tbl = torch.tensor(sw_vals, device=lg.device, dtype=torch.float32)
                     ds._sw_tbl_cache = (sw_key, sw_tbl)
                 sw = sw_tbl[stage_b.clamp(0, sw_tbl.numel() - 1)]
@@ -9643,43 +10010,65 @@ def _run_arb_roster_main(
     probe_n1 = sd1 if sd1 is not None else (torch.load(avg_last_n1, map_location="cpu", weights_only=False) if avg_last_n1 and os.path.exists(avg_last_n1) else None)
     probe_t2 = sd2 if sd2 is not None else (torch.load(avg_last_t2, map_location="cpu", weights_only=False) if avg_last_t2 and os.path.exists(avg_last_t2) else None)
     t0_sd = torch.load(t0_path, map_location=dev, weights_only=False) if t0_path else None
-    want_spells_arg = bool(getattr(args, "spells_enabled", False))
-    d_unit = (int(t0_sd["in_proj.weight"].shape[1]) - 2) if t0_sd is not None else (D_UNIT_SPELLS if want_spells_arg else D_UNIT)
-    if probe_t2 is None and probe_n1 is None and want_spells_arg:
+    want_full46_arg = bool(getattr(args, "spells_full46", False))
+    want_spells_arg = bool(getattr(args, "spells_enabled", False)) or want_full46_arg
+    if t0_sd is not None:
+        d_unit = int(t0_sd["in_proj.weight"].shape[1]) - 2
+    elif want_full46_arg:
+        d_unit = D_UNIT_SPELLS_FULL
+    elif want_spells_arg:
+        d_unit = D_UNIT_SPELLS
+    else:
+        d_unit = D_UNIT
+    if probe_t2 is None and probe_n1 is None and want_full46_arg:
+        n_global_scalars, per_side_necro = resolve_arb_scalar_cfg(N_GLOBAL_SCALARS_S50, True)
+        lv_slots = LV_SLOTS_SPELLS_K104
+        flags_dim = FLAGS_DIM_FULL
+        dur_feat_dim = DUR_FEAT_DIM_FULL
+    elif probe_t2 is None and probe_n1 is None and want_spells_arg:
         n_global_scalars, per_side_necro = resolve_arb_scalar_cfg(N_GLOBAL_SCALARS_S50, True)
         lv_slots = LV_SLOTS_SPELLS_K98
+        flags_dim = FLAGS_DIM_LEGACY
+        dur_feat_dim = DUR_FEAT_DIM
     elif probe_t2 is None and probe_n1 is None and getattr(args, "adv_necro_sel", False):
         n_global_scalars, per_side_necro = resolve_arb_scalar_cfg(N_GLOBAL_SCALARS_S36, True)
         lv_slots = LV_SLOTS_ARB_K73
+        flags_dim = FLAGS_DIM_LEGACY
+        dur_feat_dim = DUR_FEAT_DIM
     else:
+        flags_dim = infer_arb_flags_dim(t2_sd=probe_t2, n1_sd=probe_n1, d_unit=d_unit, hex_planes=hex_planes)
         n_global_scalars, per_side_necro = infer_arb_scalar_cfg(
-            t2_sd=probe_t2, n1_sd=probe_n1, d_unit=d_unit, hex_planes=hex_planes
+            t2_sd=probe_t2, n1_sd=probe_n1, d_unit=d_unit, hex_planes=hex_planes, flags_dim=flags_dim
         )
         lv_slots = infer_arb_lv_slots(t2_sd=probe_t2, n_global_scalars=n_global_scalars)
+        dur_feat_dim = infer_arb_dur_feat_dim(
+            t2_sd=probe_t2, n1_sd=probe_n1, lv_slots=lv_slots, d_unit=d_unit
+        )
         if want_spells_arg and not (
-            n_global_scalars == N_GLOBAL_SCALARS_S50 and lv_slots == LV_SLOTS_SPELLS_K98
+            n_global_scalars == N_GLOBAL_SCALARS_S50 and lv_slots >= LV_SLOTS_SPELLS_K98
         ):
             raise ValueError(
-                f"--spells-enabled requires an s50/k98 checkpoint (got n_global_scalars={n_global_scalars}, lv_slots={lv_slots}); "
+                f"--spells-enabled requires an s50/k98 or s50/k104 checkpoint (got n_global_scalars={n_global_scalars}, lv_slots={lv_slots}); "
                 "run python/upgrade_to_spells.py first."
             )
         if getattr(args, "adv_necro_sel", False) and not (
             n_global_scalars in (N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50)
-            and lv_slots in (LV_SLOTS_ARB_K73, LV_SLOTS_SPELLS_K98)
+            and lv_slots in (LV_SLOTS_ARB_K73, LV_SLOTS_SPELLS_K98, LV_SLOTS_SPELLS_K104)
         ):
             raise ValueError(
-                f"--adv-necro-sel requires an s36/k73 or s50/k98 checkpoint (got n_global_scalars={n_global_scalars}, lv_slots={lv_slots}); "
+                f"--adv-necro-sel requires an s36/k73 or s50/k98|k104 checkpoint (got n_global_scalars={n_global_scalars}, lv_slots={lv_slots}); "
                 "run python/upgrade_necro_sel.py first."
             )
-    spells_enabled = (n_global_scalars == N_GLOBAL_SCALARS_S50 and lv_slots == LV_SLOTS_SPELLS_K98)
+    spells_enabled = (n_global_scalars == N_GLOBAL_SCALARS_S50 and lv_slots >= LV_SLOTS_SPELLS_K98)
     adv_necro_sel = (
         n_global_scalars in (N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50)
-        and lv_slots in (LV_SLOTS_ARB_K73, LV_SLOTS_SPELLS_K98)
+        and lv_slots in (LV_SLOTS_ARB_K73, LV_SLOTS_SPELLS_K98, LV_SLOTS_SPELLS_K104)
     )
     print(
         f"arb_roster: enabled (D_UNIT={d_unit}, MAX_ROSTER_SLOTS={MAX_ROSTER_SLOTS}, "
         f"LV_SLOTS_ARB={lv_slots}, N_GLOBAL_SCALARS={n_global_scalars}, "
-        f"per_side_necro={per_side_necro}, adv_necro_sel={adv_necro_sel}, spells_enabled={spells_enabled})"
+        f"per_side_necro={per_side_necro}, adv_necro_sel={adv_necro_sel}, "
+        f"spells_enabled={spells_enabled}, dur_feat_dim={dur_feat_dim}, flags_dim={flags_dim})"
     )
     t0_net = RosterT0Net(d_unit=d_unit).to(dev)
     if t0_sd is not None:
@@ -9690,6 +10079,7 @@ def _run_arb_roster_main(
     net1 = build_t1_arb(
         args.t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf,
         d_unit=d_unit, n_global_scalars=n_global_scalars, per_side_necro=per_side_necro,
+        dur_feat_dim=dur_feat_dim,
     ).to(dev)
     if sd1 is not None:
         load_lenient(net1, sd1, "tier 1 (arb)", allow_fresh_head=t1_rich_head)
@@ -9701,6 +10091,7 @@ def _run_arb_roster_main(
         c_trunk, ch, blocks, lview=True, heads=heads,
         energy_arch=energy_arch, vhead_res=vhead_res, kid_move_gather=kid_move_gather, kid_adv=kid_adv,
         d_unit=d_unit, n_global_scalars=n_global_scalars, per_side_necro=per_side_necro, lv_slots=lv_slots,
+        dur_feat_dim=dur_feat_dim, flags_dim=flags_dim,
     ).to(dev)
     fresh_ehead = not bool(args.init) and not bool(args.average)
     if sd2 is not None:
@@ -9754,7 +10145,7 @@ def _run_arb_roster_main(
             "n_global_scalars": int(n_global_scalars),
             "per_side_necro": bool(per_side_necro),
             "d_unit": int(d_unit),
-            "d_unit_pad": int(D_UNIT_PAD),
+            "d_unit_pad": int(d_unit_pad_for(d_unit)),
             "max_roster_slots": MAX_ROSTER_SLOTS,
             "max_kids": ARB_MAX_KIDS,
             "lview_v2": True,
@@ -9768,6 +10159,9 @@ def _run_arb_roster_main(
         if spells_enabled:
             extra_meta["spells_enabled"] = True
             extra_meta["num_spells"] = NUM_SPELLS
+            extra_meta["dur_feat_dim"] = int(dur_feat_dim)
+        if flags_dim != FLAGS_DIM_LEGACY or spells_enabled:
+            extra_meta["flags_dim"] = int(flags_dim)
         if args.t1_trunk:
             extra_meta["t1_trunk"] = True
         if args.t1_node:
@@ -9984,6 +10378,7 @@ def _run_arb_roster_main(
                     4: [0, 0.0, 0.0, 0, 0.0, 0.0, 0],  # recs, prior_sum, h_sum, prior_cells, val_exc, val_mse, n_val
                     5: [0, 0.0, 0.0, 0, 0.0, 0.0, 0],
                     6: [0, 0.0, 0.0, 0, 0.0, 0.0, 0],
+                    7: [0, 0.0, 0.0, 0, 0.0, 0.0, 0],
                 }
                 if ds is not None and len(ho):
                     has_sp_ds = bool(getattr(ds, "has_spells", False))
@@ -10069,7 +10464,7 @@ def _run_arb_roster_main(
                                 pn_node_exc += pne
                                 pn_node_mse += pnm
                                 pn_n_node += n_qm_pn
-                        for st_code in (4, 5, 6):
+                        for st_code in (4, 5, 6, 7):
                             is_st = ds.stage_t[b] == st_code
                             if bool(is_st.any()):
                                 st_acc = sp_stage_stats[st_code]
@@ -10159,7 +10554,7 @@ def _run_arb_roster_main(
                     if pn_n_node > 0:
                         ex["pick_necro_node_excess"] = pn_node_exc / pn_n_node
                         ex["pick_necro_node_mse"] = pn_node_mse / pn_n_node
-                for st_code, st_pfx in ((4, "end_dur"), (5, "card_settle"), (6, "pcb")):
+                for st_code, st_pfx in ((4, "end_dur"), (5, "card_settle"), (6, "pcb"), (7, "cs")):
                     st_acc = sp_stage_stats[st_code]
                     if st_acc[0] > 0:
                         ex[f"{st_pfx}_t2_n"] = st_acc[0]
@@ -10719,7 +11114,8 @@ def main():
     ap.add_argument("--t0", default="", help="arb24 tier-0 RosterT0Net weights (t0.pt); auto-discovered from dirname(--init)/t0.pt when --arb-roster is active")
     ap.add_argument("--arb-roster", action="store_true", help="enable Arbitrary Units / 24-slot variable roster + T0 -> T1 -> T2 architecture and MSTA/MLA2/MLAE/MLRS loaders")
     ap.add_argument("--adv-necro-sel", action="store_true", help="enable Board-Reset Advanced Necromancer Selection (s36/k73) when initializing an arb24 net from scratch")
-    ap.add_argument("--spells-enabled", action="store_true", help="enable Spell Era Wave 1 (s50/k98/d16 + v2 MSTA/MLA2/MLAE + SpellEncoder/SpellGather) when initializing an arb24 net from scratch")
+    ap.add_argument("--spells-enabled", action="store_true", help="enable Spell Era (s50/k98/d16 or Full-46 s50/k104/d20 + v2 MSTA/MLA2/MLAE + SpellEncoder/SpellGather)")
+    ap.add_argument("--spells-full46", action="store_true", help="initialize Spell Era Full-46 schema (s50/k104/d20/dur21/flags8) when training an arb24 net from scratch")
     ap.add_argument("--t1-arch", default="res:32x4")
     ap.add_argument("--arch", default="32x2", help="tier-2 CHANNELSxBLOCKS")
     ap.add_argument("--init", help="tier-2 weights to start from (t2.pt)")
@@ -11423,7 +11819,7 @@ def main():
         f"t1: {len(r1)} records ({nf1} chunks, visits median {int(np.median(r1_stat['visits'])) if len(r1_stat) else 0}), "
         f"target mean {r1_stat['target'].mean() if len(r1_stat) else 0.0:.3f} std {r1_stat['target'].std() if len(r1_stat) else 0.0:.3f}; load {time.time() - t0:.0f}s"
     )
-    print("t2 stages:", np.bincount(ds.stage, minlength=7).tolist())
+    print("t2 stages:", np.bincount(ds.stage, minlength=8).tolist())
     print(
         f"value targets: {ds.qok.float().mean().item():.3f} of records, "
         f"{ds.kqok_frac:.3f} of kids (sink-return records {(recs['sink'] == 1).mean():.3f})"

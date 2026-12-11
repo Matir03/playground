@@ -150,14 +150,20 @@ def load_arb24_models(src_dir, dev="cpu"):
     t1_trunk = bool(meta.get("t1_trunk", False))
 
     d_unit = int(t0_sd["in_proj.weight"].shape[1]) - 2
-    assert 1 <= d_unit <= L.D_UNIT_PAD, f"invalid inferred d_unit={d_unit} from t0.in_proj.weight"
+    assert 1 <= d_unit <= L.D_UNIT_PAD_FULL, f"invalid inferred d_unit={d_unit} from t0.in_proj.weight"
     meta_d = lat.get("d_unit", meta.get("d_unit"))
     if meta_d is not None:
         assert int(meta_d) == d_unit, f"d_unit mismatch: meta/lattice={meta_d} vs t0.in_proj.weight={d_unit}"
-    n_global_scalars, per_side_necro = L.infer_arb_scalar_cfg(
+    flags_dim = L.infer_arb_flags_dim(
         t2_sd=t2_sd, n1_sd=n1_sd, d_unit=d_unit, hex_planes=hex_planes, meta=meta, lat=lat
     )
+    n_global_scalars, per_side_necro = L.infer_arb_scalar_cfg(
+        t2_sd=t2_sd, n1_sd=n1_sd, d_unit=d_unit, hex_planes=hex_planes, meta=meta, lat=lat, flags_dim=flags_dim
+    )
     lv_slots = L.infer_arb_lv_slots(t2_sd=t2_sd, meta=meta, lat=lat, n_global_scalars=n_global_scalars)
+    dur_feat_dim = L.infer_arb_dur_feat_dim(
+        t2_sd=t2_sd, n1_sd=n1_sd, meta=meta, lat=lat, lv_slots=lv_slots, d_unit=d_unit
+    )
 
     t0_net = L.RosterT0Net(d_unit=d_unit).to(dev)
     t0_net.load_state_dict(t0_sd, strict=True)
@@ -166,6 +172,7 @@ def load_arb24_models(src_dir, dev="cpu"):
     net1 = L.build_t1_arb(
         t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf,
         d_unit=d_unit, n_global_scalars=n_global_scalars, per_side_necro=per_side_necro,
+        dur_feat_dim=dur_feat_dim,
     ).to(dev)
     net1.load_state_dict(n1_sd, strict=True)
     net1.eval()
@@ -187,6 +194,8 @@ def load_arb24_models(src_dir, dev="cpu"):
         n_global_scalars=n_global_scalars,
         per_side_necro=per_side_necro,
         lv_slots=lv_slots,
+        dur_feat_dim=dur_feat_dim,
+        flags_dim=flags_dim,
     ).to(dev)
     t2.load_state_dict(t2_sd, strict=True)
     t2.eval()
@@ -196,7 +205,9 @@ def load_arb24_models(src_dir, dev="cpu"):
         "n_global_scalars": n_global_scalars,
         "per_side_necro": per_side_necro,
         "lv_slots": lv_slots,
-        "spells_enabled": bool(n_global_scalars == L.N_GLOBAL_SCALARS_S50 and lv_slots == L.LV_SLOTS_SPELLS_K98),
+        "dur_feat_dim": dur_feat_dim,
+        "flags_dim": flags_dim,
+        "spells_enabled": bool(n_global_scalars == L.N_GLOBAL_SCALARS_S50 and lv_slots >= L.LV_SLOTS_SPELLS_K98),
         "t1_node": t1_node,
         "t1_trunk": t1_trunk,
         "value_prior_tau": float(lat.get("value_prior_tau", meta.get("value_prior_tau", 0.0))),
@@ -205,14 +216,22 @@ def load_arb24_models(src_dir, dev="cpu"):
     return t0_net, trunk, t2, meta, lat, cfg
 
 
-def _build_parity_batch(rng, batch=8, d_unit=None, n_scalars=None, lv_slots=None):
+def _build_parity_batch(rng, batch=8, d_unit=None, n_scalars=None, lv_slots=None, flags_dim=None, dur_feat_dim=None):
     """Build a realistic arb24 batch covering ALL kid slot families:
     Fates (0..2), Moves (3..39, both in-bounds and out-of-bounds from corner/edge cells),
-    Spawn-skip/Zombie (40..41), Spawns (42..65), Exile (66), PickNecro (67..72 when k73), plus padded dummy kids."""
+    Spawn-skip/Zombie (40..41), Spawns (42..65), Exile (66), PickNecro (67..72/74),
+    Spell slots (75..97, plus 98..103 for k104), plus padded dummy kids."""
     B = int(batch)
     d = L.D_UNIT if d_unit is None else int(d_unit)
     ns = L.N_GLOBAL_SCALARS if n_scalars is None else int(n_scalars)
     ls = L.resolve_arb_lv_slots(ns, lv_slots)
+    fl_dim = (
+        L.FLAGS_DIM_FULL if (ls >= L.LV_SLOTS_SPELLS_K104 or d >= L.D_UNIT_SPELLS_FULL) else L.FLAGS_DIM_LEGACY
+    ) if flags_dim is None else int(flags_dim)
+    dur_dim = (
+        L.DUR_FEAT_DIM_FULL if (ls >= L.LV_SLOTS_SPELLS_K104 or d >= L.D_UNIT_SPELLS_FULL) else L.DUR_FEAT_DIM
+    ) if dur_feat_dim is None else int(dur_feat_dim)
+    nflags_hi = 1 << fl_dim
     rs = np.zeros((B, L.MAX_ROSTER_SLOTS, d + 2), dtype=np.float32)
     for b in range(B):
         n_occ = int(rng.integers(6, 14))
@@ -234,7 +253,7 @@ def _build_parity_batch(rng, batch=8, d_unit=None, n_scalars=None, lv_slots=None
         fin_c = rng.choice(SL.CELLS, size=10, replace=False)
         nfinal[b, fin_c] = rng.integers(1, 27, size=len(fin_c), dtype=np.int32)
         fl_c = rng.choice(SL.CELLS, size=14, replace=False)
-        nflags[b, fl_c] = rng.integers(1, 64, size=len(fl_c), dtype=np.int32)
+        nflags[b, fl_c] = rng.integers(1, nflags_hi, size=len(fl_c), dtype=np.int32)
     rterr = rng.choice([0, 0, 0, 1, 2, 3], size=(B, SL.CELLS)).astype(np.int32)
     rreinf = np.zeros((B, L.MAX_ROSTER_SLOTS, 2), dtype=np.float32)
     nreinf = np.zeros((B, L.MAX_ROSTER_SLOTS, 2), dtype=np.float32)
@@ -250,36 +269,47 @@ def _build_parity_batch(rng, batch=8, d_unit=None, n_scalars=None, lv_slots=None
         rscal[:, 46:48] = 0.0
     nscal = rng.uniform(0.0, 0.8, size=(B, ns)).astype(np.float32)
 
-    spells = (ns == L.N_GLOBAL_SCALARS_S50 and ls == L.LV_SLOTS_SPELLS_K98)
+    spells = (ns == L.N_GLOBAL_SCALARS_S50 and ls >= L.LV_SLOTS_SPELLS_K98)
     rspell = np.zeros((B, L.SPELL_CHANNELS, L.NUM_SPELLS), dtype=np.uint8)
     nspell = np.zeros((B, L.SPELL_CHANNELS, L.NUM_SPELLS), dtype=np.uint8)
     rdur = np.zeros((B, SL.CELLS, L.DUR_BYTES), dtype=np.uint8)
     ndur = np.zeros((B, SL.CELLS, L.DUR_BYTES), dtype=np.uint8)
     if spells:
+        sp_pool = L.FULL_46_SPELL_IDS if ls >= L.LV_SLOTS_SPELLS_K104 else L.WAVE1_SPELL_IDS
         for b in range(B):
-            h_ids = rng.choice(L.WAVE1_SPELL_IDS, size=3, replace=True)
+            h_ids = rng.choice(sp_pool, size=4, replace=True)
             for s in h_ids:
                 rspell[b, 0, s] += 1
                 nspell[b, 0, s] += 1
-            rspell[b, 1, rng.choice(L.WAVE1_SPELL_IDS, size=2, replace=True)] += 1
-            nspell[b, 1, rng.choice(L.WAVE1_SPELL_IDS, size=2, replace=True)] += 1
-            rspell[b, 2, rng.choice(L.WAVE1_SPELL_IDS)] += 1
-            nspell[b, 2, rng.choice(L.WAVE1_SPELL_IDS)] += 1
-            off_a, off_b = rng.choice(L.WAVE1_SPELL_IDS, size=2, replace=False)
+            rspell[b, 1, rng.choice(sp_pool, size=2, replace=True)] += 1
+            nspell[b, 1, rng.choice(sp_pool, size=2, replace=True)] += 1
+            rspell[b, 2, rng.choice(sp_pool)] += 1
+            nspell[b, 2, rng.choice(sp_pool)] += 1
+            off_a, off_b = rng.choice(sp_pool, size=2, replace=False)
             rspell[b, 3, off_a] += 1
             rspell[b, 3, off_b] += 1
             nspell[b, 3, off_a] += 1
             nspell[b, 3, off_b] += 1
             dc = rng.choice(SL.CELLS, size=4, replace=False)
-            rdur[b, dc, 0] = rng.integers(0, 4, size=4, dtype=np.uint8)
-            rdur[b, dc, 1] = rng.integers(0, 12, size=4, dtype=np.uint8)
-            rdur[b, dc, 2] = rng.integers(0, 6, size=4, dtype=np.uint8)
-            rdur[b, dc, 3] = rng.integers(0, 256, size=4, dtype=np.uint8)
             dc2 = rng.choice(SL.CELLS, size=3, replace=False)
-            ndur[b, dc2, 0] = rng.integers(0, 4, size=3, dtype=np.uint8)
-            ndur[b, dc2, 1] = rng.integers(0, 12, size=3, dtype=np.uint8)
-            ndur[b, dc2, 2] = rng.integers(0, 6, size=3, dtype=np.uint8)
-            ndur[b, dc2, 3] = rng.integers(0, 256, size=3, dtype=np.uint8)
+            if dur_dim == L.DUR_FEAT_DIM_FULL:
+                rdur[b, dc, 0] = (rng.integers(0, 4, size=4) | (rng.integers(0, 10, size=4) << 4)).astype(np.uint8)
+                rdur[b, dc, 1] = rng.integers(0, 12, size=4, dtype=np.uint8)
+                rdur[b, dc, 2] = rng.integers(0, 256, size=4, dtype=np.uint8)
+                rdur[b, dc, 3] = rng.integers(0, 256, size=4, dtype=np.uint8)
+                ndur[b, dc2, 0] = (rng.integers(0, 4, size=3) | (rng.integers(0, 10, size=3) << 4)).astype(np.uint8)
+                ndur[b, dc2, 1] = rng.integers(0, 12, size=3, dtype=np.uint8)
+                ndur[b, dc2, 2] = rng.integers(0, 256, size=3, dtype=np.uint8)
+                ndur[b, dc2, 3] = rng.integers(0, 256, size=3, dtype=np.uint8)
+            else:
+                rdur[b, dc, 0] = rng.integers(0, 4, size=4, dtype=np.uint8)
+                rdur[b, dc, 1] = rng.integers(0, 12, size=4, dtype=np.uint8)
+                rdur[b, dc, 2] = rng.integers(0, 6, size=4, dtype=np.uint8)
+                rdur[b, dc, 3] = rng.integers(0, 256, size=4, dtype=np.uint8)
+                ndur[b, dc2, 0] = rng.integers(0, 4, size=3, dtype=np.uint8)
+                ndur[b, dc2, 1] = rng.integers(0, 12, size=3, dtype=np.uint8)
+                ndur[b, dc2, 2] = rng.integers(0, 6, size=3, dtype=np.uint8)
+                ndur[b, dc2, 3] = rng.integers(0, 256, size=3, dtype=np.uint8)
 
     necro_names = list((L.NECRO_SPECS_SPELLS if spells else L.NECRO_SPECS).keys())
     rnecro = np.empty((B, 2, d), dtype=np.float32)
@@ -358,7 +388,12 @@ def verify_folded_parity(
     per_side_necro = bool(t2.per_side_necro)
     spells_enabled = bool(getattr(t2, "spells_enabled", False))
     lv_slots = int(t2.kid.out_channels // 2)
-    case = _build_parity_batch(rng, batch=batch, d_unit=int(t0_net.d_unit), n_scalars=n_scalars, lv_slots=lv_slots)
+    flags_dim = int(getattr(t2, "flags_dim", L.FLAGS_DIM_LEGACY))
+    dur_feat_dim = int(getattr(t2, "dur_feat_dim", L.DUR_FEAT_DIM))
+    case = _build_parity_batch(
+        rng, batch=batch, d_unit=int(t0_net.d_unit), n_scalars=n_scalars, lv_slots=lv_slots,
+        flags_dim=flags_dim, dur_feat_dim=dur_feat_dim,
+    )
     B = batch
     K_real = len(case["kid"])
     K_pad = 16
@@ -780,7 +815,12 @@ def verify_t1_int8_export(
     # Also verify untouched t0.onnx + tier2.onnx load & run cleanly with exact FP32 parity
     rng = np.random.default_rng(seed)
     lv_slots = int(t2.kid.out_channels // 2)
-    case = _build_parity_batch(rng, batch=4, d_unit=int(t0_net.d_unit), n_scalars=n_scalars, lv_slots=lv_slots)
+    flags_dim = int(getattr(t2, "flags_dim", L.FLAGS_DIM_LEGACY))
+    dur_feat_dim = int(getattr(t2, "dur_feat_dim", L.DUR_FEAT_DIM))
+    case = _build_parity_batch(
+        rng, batch=4, d_unit=int(t0_net.d_unit), n_scalars=n_scalars, lv_slots=lv_slots,
+        flags_dim=flags_dim, dur_feat_dim=dur_feat_dim,
+    )
     B = 4
     k_slot, k_src, k_dst, k_mv_scale, k_sp_idx, k_sp_mask = L.pack_arb_sparse_kids(case["kid"], lv_slots=lv_slots)
     t0_feed = {"roster_static": case["roster_static"]}
@@ -943,7 +983,8 @@ def reexport_dir(
         f"re-exported {src_dir} -> {dst_dir} "
         f"(arb_folded=true, lever_c=true, t1_int8={str(bool(t1_int8)).lower()}, "
         f"n_global_scalars={cfg['n_global_scalars']}, lv_slots={cfg['lv_slots']}, "
-        f"c_hs={t2.ch}, d_unit={t0_net.d_unit}, d_unit_pad={L.D_UNIT_PAD})"
+        f"c_hs={t2.ch}, d_unit={t0_net.d_unit}, d_unit_pad={L.d_unit_pad_for(t0_net.d_unit)}, "
+        f"dur_feat_dim={cfg['dur_feat_dim']}, flags_dim={cfg['flags_dim']})"
     )
     return res
 
