@@ -501,11 +501,12 @@ impl TurnSpec {
         }
 
         let mut cur = state.clone();
-        // Track terrain ops `(op, had_later_combat, post_combat)` so `PHASE_ATTACK` terrain clears
-        // followed by combat moves/attacks go into `cs_terrain_ops` while post-combat/EOT terrain
-        // ops go into `end_terrain_ops` cleanly (even on `spawn_locked` turns!).
-        let mut terrain_log: Vec<(TerrainOp, bool, bool)> = Vec::new();
-        let mut entered_post_combat = cur.phase == PHASE_SPAWN;
+        // Track terrain ops `(op, vacated_old_hex, must_be_cs, in_spawn_phase)` (`X5`):
+        // - `PHASE_ATTACK` terrain ops followed by `Move`/`Cycle`/`Attack`/`AttackSplit` -> `cs_terrain_ops`.
+        // - Any `Normalize(h)` (even in `PHASE_SPAWN`, since `Normalize` commutes to `t = 0`) OR any
+        //   `PHASE_ATTACK` relocation vacating `h_old` followed by `Spawn` or Cat-3 `CastSpell2`
+        //   targeting `h`/`h_old` -> `cs_terrain_ops`.
+        let mut terrain_log: Vec<(TerrainOp, u8, bool, bool)> = Vec::new();
         // Each unit moves at most once and attacks at most once, plus spawns and
         // two phase closes; the cap is a guard against a rules change making this
         // unbounded, not an expected limit.
@@ -519,14 +520,12 @@ impl TurnSpec {
                 break;
             }
             let Some(mv) = choose(&cur) else { break };
-            if cur.phase == PHASE_SPAWN {
-                entered_post_combat = true;
-            }
+            let in_spawn = cur.phase == PHASE_SPAWN;
             match mv {
                 MinionsMove::Move { .. } | MinionsMove::Cycle { .. } => {
                     for entry in &mut terrain_log {
-                        if !entry.2 {
-                            entry.1 = true;
+                        if !entry.3 {
+                            entry.2 = true;
                         }
                     }
                     // All at once: a cycle's members trade cells.
@@ -549,8 +548,8 @@ impl TurnSpec {
                 MinionsMove::Attack { from: _, to }
                 | MinionsMove::AttackSplit { from: _, to, .. } => {
                     for entry in &mut terrain_log {
-                        if !entry.2 {
-                            entry.1 = true;
+                        if !entry.3 {
+                            entry.2 = true;
                         }
                     }
                     // Record the *outcome*, not the blow: a strike that only
@@ -558,10 +557,18 @@ impl TurnSpec {
                     // must stay `TARGET_STAY`.
                     let before = cur.piece_at(to);
                     let after = Minions::apply(&cur, &mv);
-                    if let Some((def_side, _)) = before {
+                    if let Some((def_side, def_unit)) = before {
                         if after.piece_at(to) != before {
-                            let unsummon = after.reinforcements[def_side as usize]
-                                != cur.reinforcements[def_side as usize];
+                            // Guard multi-point Necro kill `reset_board` (`X4` / Opus `B1`):
+                            // compare only `def_unit`'s own reinforcement slot when no reset/score occurred.
+                            let board_reset = (!start_post_reset && after.post_reset_same_turn)
+                                || after.scores != cur.scores;
+                            let unsummon = after.winner == 0
+                                && !board_reset
+                                && def_unit.reinforcement_slot().is_some_and(|slot| {
+                                    after.reinforcements[def_side as usize][slot]
+                                        > cur.reinforcements[def_side as usize][slot]
+                                });
                             spec.targets[to as usize] = if unsummon {
                                 TARGET_UNSUMMON
                             } else {
@@ -573,7 +580,11 @@ impl TurnSpec {
                     continue;
                 }
                 MinionsMove::Spawn { unit, at } => {
-                    entered_post_combat = true;
+                    for entry in &mut terrain_log {
+                        if entry.1 == at && (entry.0.op == TERRAIN_OP_NORMALIZE || !entry.3) {
+                            entry.2 = true;
+                        }
+                    }
                     spec.spawns[at as usize] = unit.0;
                 }
                 MinionsMove::Exile { at } => {
@@ -596,12 +607,12 @@ impl TurnSpec {
                         if let Some(kind) = cur.terrain_at(target) {
                             terrain_log.push((
                                 TerrainOp::new(kind, TERRAIN_OP_NORMALIZE, target, NO_CELL),
+                                target,
                                 false,
-                                entered_post_combat,
+                                in_spawn,
                             ));
                         }
                     } else if spell.is_duration() {
-                        entered_post_combat = true;
                         let _ = spec.spells.push_dur(DurCast::new(spell, target));
                     }
                 }
@@ -611,19 +622,32 @@ impl TurnSpec {
                     target2,
                 } => {
                     if let Some(kind) = spell.terrain_kind() {
+                        let vacated = cur.terrains()[kind.index()];
                         terrain_log.push((
                             TerrainOp::new(kind, TERRAIN_OP_SPELL, target2, target),
+                            vacated,
                             false,
-                            entered_post_combat,
+                            in_spawn,
                         ));
+                    } else if spell.is_cat3() {
+                        for entry in &mut terrain_log {
+                            let hit = entry.1 != NO_CELL
+                                && (entry.1 == target2
+                                    || (spell == SpellId::Portal && entry.1 == target));
+                            if hit && (entry.0.op == TERRAIN_OP_NORMALIZE || !entry.3) {
+                                entry.2 = true;
+                            }
+                        }
                     }
                 }
                 MinionsMove::SpawnTerrain { unit, terrain, dst } => {
                     if let Some(kind) = TerrainKind::from_u8(terrain) {
+                        let vacated = cur.terrains()[kind.index()];
                         terrain_log.push((
                             TerrainOp::new(kind, TERRAIN_OP_NATIVE, dst, unit),
+                            vacated,
                             false,
-                            entered_post_combat,
+                            in_spawn,
                         ));
                     }
                 }
@@ -635,31 +659,28 @@ impl TurnSpec {
                 } => {
                     if spell == SpellId::Terraform {
                         if let Some(kind) = TerrainKind::from_u8(arg) {
+                            let vacated = cur.terrains()[kind.index()];
                             terrain_log.push((
                                 TerrainOp::new(kind, TERRAIN_OP_TERRAFORM, target2, target),
+                                vacated,
                                 false,
-                                entered_post_combat,
+                                in_spawn,
                             ));
                         }
                     }
                 }
                 MinionsMove::DiscardSpell { spell } => {
-                    entered_post_combat = true;
                     let _ = spec.spells.push_discard(spell);
                 }
                 MinionsMove::PickSpell { idx } => {
-                    entered_post_combat = true;
                     spec.spells.pick_offer = idx + 1;
                 }
-                MinionsMove::EndPhase => {
-                    entered_post_combat = true;
-                }
-                MinionsMove::Buy(_) | MinionsMove::Resign => {}
+                MinionsMove::Buy(_) | MinionsMove::EndPhase | MinionsMove::Resign => {}
             }
             cur = Minions::apply(&cur, &mv);
         }
-        for (op, had_later_combat, post_combat) in terrain_log {
-            if had_later_combat && !post_combat {
+        for (op, _, must_be_cs, _) in terrain_log {
+            if must_be_cs {
                 let _ = spec.spells.push_cs_terrain_op(op);
             } else {
                 let _ = spec.spells.push_end_terrain_op(op);
@@ -1904,26 +1925,26 @@ pub fn realize_combat_with_cspell(
         }
     }
 
-    // General causal permutation search (`<= k! <= 24`): interleave `relocs[π[j]]` with
-    // `combat_fixpoint_step` on live state `s` and verify every move via `Minions::is_legal`!
+    // General causal permutation search (`<= k! <= 24`, per-step advance bitmask `0..(1<<k)`
+    // matching `search_reloc_perm`, `X2`): interleave `relocs[π[j]]` with `combat_fixpoint_step`
+    // on live state `s` and verify every move via `Minions::is_legal`!
     let start_post_reset = base.post_reset_same_turn;
     let start_scores = base.scores;
     for perm in index_permutations(relocs.len()) {
-        // Try both `advance_before_legal = false` (apply reloc immediately when legal) and `true`
-        // (advance combat before applying reloc).
-        for advance_before_legal in [false, true] {
+        for advance_mask in 0usize..(1usize << relocs.len()) {
             let mut cur = s0.clone();
             let mut cur_acts = acts0.clone();
             let mut tr = init_combat_tracker(&cur, &fc, allow_exile);
             let mut perm_ok = true;
 
-            for &idx in &perm {
+            for (step_pos, &idx) in perm.iter().enumerate() {
                 let op = relocs[idx];
                 let Ok(mv) = terrain_op_to_move(op) else {
                     perm_ok = false;
                     break;
                 };
-                if advance_before_legal || !Minions::is_legal(&cur, &mv) {
+                let advance_before = ((advance_mask >> step_pos) & 1) != 0;
+                if advance_before || !Minions::is_legal(&cur, &mv) {
                     combat_fixpoint_step(
                         &mut cur,
                         &fc,
@@ -4510,8 +4531,8 @@ mod pcb_turn_tests {
     use crate::map::{idx, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::pcb::{CAT3_REPO, CAT3_RETREAT};
     use crate::spells::{
-        DurCast, SpellId, SpellState, TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_TERRAFORM,
-        WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
+        DurCast, SpellId, SpellState, TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
+        TERRAIN_OP_TERRAFORM, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
     };
     use crate::units::{TerrainKind, Unit, UnitDef, UnitTable, NUM_BUYABLE};
 
@@ -4833,5 +4854,185 @@ mod pcb_turn_tests {
 
     fn assert_legal_replay_turn(base: &MinionsState, acts: &[MinionsMove]) -> MinionsState {
         assert_legal_seq(base, acts)
+    }
+
+    /// `X4` (Opus `B1`) regression: in a `points_to_win = 2` game where enemy mid-board
+    /// `reinforcements` differ from `START_REINFORCEMENTS`, killing the enemy Necromancer triggers
+    /// `reset_board` — `TurnSpec::from_play` MUST record `TARGET_KILL` (NOT `TARGET_UNSUMMON`)
+    /// so replaying via `realize` reproduces the Necromancer kill and score!
+    #[test]
+    fn x4_from_play_multipoint_necro_kill_reset_records_target_kill() {
+        let mut s = MinionsState::with_bid(0)
+            .with_points_to_win(2)
+            .with_adv_necro_sel(true)
+            .with_spells_wave2(0x8888);
+        s.turn = 2;
+        s.spawn_locked = false;
+        s.water = 0;
+        s.cells.fill(0);
+        s.pstate.fill(0);
+        // Make enemy reinforcements differ from START_REINFORCEMENTS so `reset_board` changes them!
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let n0 = idx(0, 0);
+        let en = idx(3, 3);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[en as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut attackers = Vec::new();
+        for &nb in &NEIGHBORS[en as usize] {
+            if nb != NO_CELL && nb != n0 && attackers.len() < 2 {
+                s.cells[nb as usize] = encode_cell(0, Unit::SKELETON); // 5 + 5 >= 7
+                attackers.push(nb);
+            }
+        }
+        assert_eq!(attackers.len(), 2);
+        let play = vec![
+            MinionsMove::Attack {
+                from: attackers[0],
+                to: en,
+            },
+            MinionsMove::Attack {
+                from: attackers[1],
+                to: en,
+            },
+        ];
+        let _ = assert_legal_seq(&s, &play);
+
+        let mut iter = play.into_iter();
+        let rec = TurnSpec::from_play(&s, |_| iter.next());
+        assert_eq!(
+            rec.targets[en as usize], TARGET_KILL,
+            "Necromancer kill triggering reset_board must record TARGET_KILL, not TARGET_UNSUMMON"
+        );
+        let r = realize(&s, &rec);
+        let end = assert_legal_seq(&s, &r.actions);
+        assert_eq!(end.scores, [1, 0]);
+        assert!(end.post_reset_same_turn);
+    }
+
+    /// `X5` (Opus `B2` + Carbon) regression: `TurnSpec::from_play` terrain op bucketing for:
+    /// (a) `EndPhase -> Normalize(h) -> Spawn(Zombie, h) -> EndPhase` (`Normalize` promoted to cs!),
+    /// (b) `Shield(u) -> Normalize(h) -> Move(u -> h)` (`is_duration` must NOT force `Normalize` to end!),
+    /// (c) `PHASE_ATTACK` relocation vacating `h_old` with no combat moves followed by `Spawn(Zombie, h_old)`.
+    #[test]
+    fn x5_from_play_spawn_phase_normalize_and_pre_combat_dur_bucketing() {
+        let base_fn = |hand: &[(SpellId, u8)]| -> MinionsState {
+            let mut s = MinionsState::with_bid(0);
+            s.turn = 2;
+            s.side = 0;
+            s.phase = PHASE_ATTACK;
+            s.spawn_locked = false;
+            s.water = 0;
+            s.graveyards = 0;
+            s.cells.fill(0);
+            s.pstate.fill(0);
+            s.money = [5, 0];
+            s.reinforcements = [[0; NUM_BUYABLE]; 2];
+            s.reinforcements[0][0] = 2;
+            s.spells_enabled = true;
+            let mut sp = SpellState::new(WAVE3_SPELL_MASK, false, 0x5555);
+            sp.mana = 3;
+            {
+                let c = sp.cold_mut();
+                c.hands = [[0; 46]; 2];
+                for &(id, cnt) in hand {
+                    c.hands[0][id.index()] = cnt;
+                }
+                c.offered = None;
+            }
+            s.spells = Some(Box::new(sp));
+            s
+        };
+
+        let n0 = idx(2, 2);
+        let h_flood = idx(3, 2);
+        let h_new = idx(2, 3);
+        let n1 = idx(6, 6);
+
+        // (a) `EndPhase -> Normalize(h_flood) -> Spawn(Zombie, h_flood) -> EndPhase`
+        let mut s_a = base_fn(&[(SpellId::Normalize, 1)]);
+        s_a.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_a.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s_a.spells.as_deref_mut().unwrap().terrains[TerrainKind::Flood.index()] = h_flood;
+        let play_a = vec![
+            MinionsMove::EndPhase,
+            MinionsMove::CastSpell {
+                spell: SpellId::Normalize,
+                target: h_flood,
+            },
+            MinionsMove::Spawn {
+                unit: Unit::ZOMBIE,
+                at: h_flood,
+            },
+            MinionsMove::EndPhase,
+        ];
+        let _ = assert_legal_seq(&s_a, &play_a);
+        let mut it_a = play_a.into_iter();
+        let rec_a = TurnSpec::from_play(&s_a, |_| it_a.next());
+        assert_eq!(rec_a.spells.cs_terrain_ops_slice().len(), 1);
+        assert_eq!(rec_a.spells.cs_terrain_ops_slice()[0].op, TERRAIN_OP_NORMALIZE);
+        assert!(rec_a.spells.end_terrain_ops_slice().is_empty());
+        let r_a = realize(&s_a, &rec_a);
+        let end_a = assert_legal_seq(&s_a, &r_a.actions);
+        assert_eq!(end_a.piece_at(h_flood), Some((0, Unit::ZOMBIE)));
+
+        // (b) `Shield(u) -> Normalize(h_flood) -> Move(u -> h_flood) -> EndPhase -> EndPhase`
+        let mut s_b = base_fn(&[(SpellId::Shield, 1), (SpellId::Normalize, 1)]);
+        let u0 = idx(3, 3);
+        s_b.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_b.cells[u0 as usize] = encode_cell(0, Unit::ZOMBIE);
+        s_b.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s_b.spells.as_deref_mut().unwrap().terrains[TerrainKind::Flood.index()] = h_flood;
+        let play_b = vec![
+            MinionsMove::CastSpell {
+                spell: SpellId::Shield,
+                target: u0,
+            },
+            MinionsMove::CastSpell {
+                spell: SpellId::Normalize,
+                target: h_flood,
+            },
+            MinionsMove::Move {
+                from: u0,
+                to: h_flood,
+            },
+            MinionsMove::EndPhase,
+            MinionsMove::EndPhase,
+        ];
+        let _ = assert_legal_seq(&s_b, &play_b);
+        let mut it_b = play_b.into_iter();
+        let rec_b = TurnSpec::from_play(&s_b, |_| it_b.next());
+        assert_eq!(rec_b.spells.cs_terrain_ops_slice().len(), 1);
+        assert_eq!(rec_b.spells.cs_terrain_ops_slice()[0].op, TERRAIN_OP_NORMALIZE);
+        let r_b = realize(&s_b, &rec_b);
+        let end_b = assert_legal_seq(&s_b, &r_b.actions);
+        assert_eq!(end_b.piece_at(h_flood), Some((0, Unit::ZOMBIE)));
+
+        // (c) `PHASE_ATTACK` relocation `Flood(n0 -> h_new)` vacating `h_flood` -> `EndPhase` -> `Spawn(Zombie, h_flood)`!
+        let mut s_c = base_fn(&[(SpellId::Flood, 1)]);
+        s_c.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_c.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s_c.spells.as_deref_mut().unwrap().terrains[TerrainKind::Flood.index()] = h_flood;
+        let play_c = vec![
+            MinionsMove::CastSpell2 {
+                spell: SpellId::Flood,
+                target: n0,
+                target2: h_new,
+            },
+            MinionsMove::EndPhase,
+            MinionsMove::Spawn {
+                unit: Unit::ZOMBIE,
+                at: h_flood,
+            },
+            MinionsMove::EndPhase,
+        ];
+        let _ = assert_legal_seq(&s_c, &play_c);
+        let mut it_c = play_c.into_iter();
+        let rec_c = TurnSpec::from_play(&s_c, |_| it_c.next());
+        assert_eq!(rec_c.spells.cs_terrain_ops_slice().len(), 1);
+        assert_eq!(rec_c.spells.cs_terrain_ops_slice()[0].op, TERRAIN_OP_SPELL);
+        let r_c = realize(&s_c, &rec_c);
+        let end_c = assert_legal_seq(&s_c, &r_c.actions);
+        assert_eq!(end_c.piece_at(h_flood), Some((0, Unit::ZOMBIE)));
+        assert_eq!(end_c.terrain_at(h_new), Some(TerrainKind::Flood));
     }
 }

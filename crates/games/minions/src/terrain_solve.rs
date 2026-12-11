@@ -1362,8 +1362,8 @@ fn search_reloc_perm(
 
         // On partial queries (`open_reloc_mask != 0`), if no relocation is legal yet after advancing
         // committed moves, check whether an uncommitted `Open` friendly unit can move into anchor range!
-        let mut patched_wit = wit_step;
         let mut patched_open = open_reloc_mask;
+        let mut assist_patch: Option<(u8, u8)> = None;
         if cands.is_empty() && advance_first && open_reloc_mask != 0 {
             if let Some((from, to, mv)) =
                 find_open_relocator_assist(&s_step, kind, open_reloc_mask, avoid)
@@ -1372,7 +1372,7 @@ fn search_reloc_perm(
                 acts_step.push(mv);
                 patched_open &= !bit(from);
                 if let Some(k) = offset_index(from, to) {
-                    patched_wit.moves[from as usize] = k;
+                    assist_patch = Some((from, k));
                 }
                 cands = candidate_relocs_on_state(&s_step, kind, avoid, false);
             }
@@ -1394,15 +1394,6 @@ fn search_reloc_perm(
             next_alts.push(alt_op);
             let next_cards = cards_cur.saturating_add(src.cards);
 
-            // Preserve original witness moves (plus any relocator assist patch) in final witness.
-            let mut full_wit = *wit;
-            if patched_wit != wit_step {
-                for c in 0..NUM_CELLS {
-                    if patched_wit.moves[c] != wit_step.moves[c] {
-                        full_wit.moves[c] = patched_wit.moves[c];
-                    }
-                }
-            }
             if let Some(mut res) = search_reloc_perm(
                 base,
                 &s_next,
@@ -1418,7 +1409,21 @@ fn search_reloc_perm(
                 patched_open,
                 allow_exile,
             ) {
-                res.witness = full_wit;
+                // Merge original committed moves + deeper relocator-assist patches + this step's
+                // assist patch without overwriting deeper steps' assists (`X2` / Opus `N2`).
+                for c in 0..NUM_CELLS {
+                    if (res.witness.moves[c] == NO_MOVE || res.witness.moves[c] == 0)
+                        && wit.moves[c] != NO_MOVE
+                    {
+                        res.witness.moves[c] = wit.moves[c];
+                    }
+                    if res.witness.targets[c] == TARGET_STAY && wit.targets[c] != TARGET_STAY {
+                        res.witness.targets[c] = wit.targets[c];
+                    }
+                }
+                if let Some((from, k)) = assist_patch {
+                    res.witness.moves[from as usize] = k;
+                }
                 return Some(res);
             }
         }
@@ -1647,12 +1652,17 @@ fn static_decide_on_mask(ctx: &TerrainClearCtx, mask: u8, q: &Query) -> Verdict 
         return Verdict::Reject(reason);
     }
 
+    let has_open = q.dest.iter().any(|d| matches!(d, DestCommit::Open))
+        || q.fate.iter().any(|f| matches!(f, Fate::Open));
+
     match decide(&root, q) {
         Verdict::Accept(plan) => {
             if verify_actions_legal(s_m, &plan.actions) {
                 Verdict::Accept(plan)
             } else if let Some(alt_plan) = try_build_static_terrain_plan(&root, q) {
                 Verdict::Accept(Box::new(alt_plan))
+            } else if has_open {
+                Verdict::Undecided(Reason::NoPlan("blocked by terrain or blockade"))
             } else {
                 Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
             }
@@ -1661,7 +1671,7 @@ fn static_decide_on_mask(ctx: &TerrainClearCtx, mask: u8, q: &Query) -> Verdict 
         Verdict::Undecided(r) => {
             if let Some(alt_plan) = try_build_static_terrain_plan(&root, q) {
                 Verdict::Accept(Box::new(alt_plan))
-            } else if q.dest.iter().all(|d| !matches!(d, DestCommit::Open)) {
+            } else if !has_open {
                 Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
             } else {
                 Verdict::Undecided(r)
@@ -1670,7 +1680,8 @@ fn static_decide_on_mask(ctx: &TerrainClearCtx, mask: u8, q: &Query) -> Verdict 
     }
 }
 
-/// Exact O(F + E) necessary check on static `s_m` respecting `all_blockades()` and all 4 terrains.
+/// Exact O(F + E) necessary check on static `s_m` respecting `all_blockades()`, all 4 terrains,
+/// post-fates `Sticky` un-pinning (`#1620 M3.3`), `SoulCatcher`, and `CriticalHit` (`X1`).
 fn static_terrain_necessary_reject(root: &Root, q: &Query) -> Option<Reason> {
     let s = &root.base;
     let mut stay_enemies: Bb = 0;
@@ -1682,7 +1693,7 @@ fn static_terrain_necessary_reject(root: &Root, q: &Query) -> Option<Reason> {
 
     let mut friend_opt_reach: Vec<Bb> = Vec::with_capacity(root.friends.len());
     for (fi, f) in root.friends.iter().enumerate() {
-        let st = s.effective_stats_at(f.cell);
+        let st = s.post_fates_move_stats_at(f.cell, stay_enemies);
         let pass = s.passable_bb_for_stats(&st, stay_enemies);
         let reach = if s.can_move_piece(f.cell) {
             reachable(bit(f.cell), st.speed, pass)
@@ -1714,9 +1725,19 @@ fn static_terrain_necessary_reject(root: &Root, q: &Query) -> Option<Reason> {
             continue;
         }
         let est = s.effective_stats_at(e.cell);
+        let e_dur = s.unit_dur_at(e.cell);
+        let has_sc = e_dur.soul_catcher_count() > 0;
+        let has_crit = s
+            .spells
+            .as_deref()
+            .is_some_and(|sp| sp.crit_stacks[e.cell as usize] > 0);
+        let dmg_mult: u32 = if has_crit { 2 } else { 1 };
+        let strippable_pers_unsummon =
+            e_dur.has_undying() && !s.stats_for(1 - s.side, e.unit).persistent;
         let need_dmg = u32::from(est.defense.saturating_sub(s.damage_on(e.cell)));
         let mut total_dmg = 0u32;
         let mut any_unsummon = false;
+        let mut any_star_in_range = false;
         for (fi, f) in root.friends.iter().enumerate() {
             let fst = s.effective_stats_at(f.cell);
             let atk_cells = if fst.lumbering {
@@ -1729,8 +1750,9 @@ fn static_terrain_necessary_reject(root: &Root, q: &Query) -> Option<Reason> {
                 continue;
             }
             match fst.attack {
-                Attack::Damage(d) => total_dmg += u32::from(d),
+                Attack::Damage(d) => total_dmg += u32::from(d) * dmg_mult,
                 Attack::Unsummon(k) => {
+                    any_star_in_range = true;
                     if !est.persistent {
                         any_unsummon = true;
                     } else {
@@ -1741,7 +1763,13 @@ fn static_terrain_necessary_reject(root: &Root, q: &Query) -> Option<Reason> {
         }
         match q.fate[ei] {
             Fate::Kill if total_dmg < need_dmg => return Some(Reason::Unremovable(ei)),
-            Fate::Unsummon if !any_unsummon => return Some(Reason::Unremovable(ei)),
+            Fate::Unsummon
+                if !any_unsummon
+                    && !(has_sc && total_dmg >= need_dmg)
+                    && !(strippable_pers_unsummon && any_star_in_range && total_dmg >= need_dmg) =>
+            {
+                return Some(Reason::Unremovable(ei));
+            }
             _ => {}
         }
     }
@@ -1799,7 +1827,7 @@ fn try_build_static_terrain_plan(root: &Root, q: &Query) -> Option<Plan> {
             if spec.moves[f.cell as usize] != NO_MOVE {
                 continue;
             }
-            let fst = s.effective_stats_at(f.cell);
+            let fst = s.post_fates_move_stats_at(f.cell, stay_enemies);
             if fst.lumbering || !s.can_move_piece(f.cell) {
                 continue;
             }
@@ -1889,43 +1917,16 @@ pub fn apply_end_durations_and_settlement(
         }
     }
 
-    let (end_norms, topo_steps, unit_durs) =
-        plan_end_durations_order(s, spec).ok_or("cyclic or invalid end_terrain_ops")?;
-
-    // Step 2: `EndDurations Normalize` (`+1M` Cantrip, vacates `h_old`).
-    for op in end_norms {
-        let mv = terrain_op_to_move(op)?;
-        if Minions::is_legal(s, &mv) {
-            *s = Minions::apply(s, &mv);
-            if let Some(ref mut a) = actions {
-                a.push(mv);
-            }
-            if let Some(ref mut o) = out {
-                let _ = o.push_end_terrain_op(op);
-            }
-        }
-    }
-
-    // Step 3: `(EndTerrainPlace ∪ Blockade)` in unified topological order!
-    for step in topo_steps {
-        match step {
-            EndTerrainStep::Blockade(h) => {
-                let mv = MinionsMove::CastSpell {
-                    spell: SpellId::Blockade,
-                    target: h,
+    let strict = out.is_none();
+    let unit_durs = match plan_end_durations_order(s, spec) {
+        Some((end_norms, topo_steps, unit_durs)) => {
+            // Step 2: `EndDurations Normalize` (`+1M` Cantrip, vacates `h_old`).
+            for op in end_norms {
+                let mv = match terrain_op_to_move(op) {
+                    Ok(m) => m,
+                    Err(e) if strict => return Err(e),
+                    Err(_) => continue,
                 };
-                if Minions::is_legal(s, &mv) {
-                    *s = Minions::apply(s, &mv);
-                    if let Some(ref mut a) = actions {
-                        a.push(mv);
-                    }
-                    if let Some(ref mut o) = out {
-                        let _ = o.push_dur(DurCast::new(SpellId::Blockade, h));
-                    }
-                }
-            }
-            EndTerrainStep::Place(op) => {
-                let mv = terrain_op_to_move(op)?;
                 if Minions::is_legal(s, &mv) {
                     *s = Minions::apply(s, &mv);
                     if let Some(ref mut a) = actions {
@@ -1936,8 +1937,105 @@ pub fn apply_end_durations_and_settlement(
                     }
                 }
             }
+
+            // Step 3: `(EndTerrainPlace ∪ Blockade)` in unified topological order!
+            for step in topo_steps {
+                match step {
+                    EndTerrainStep::Blockade(h) => {
+                        let mv = MinionsMove::CastSpell {
+                            spell: SpellId::Blockade,
+                            target: h,
+                        };
+                        if Minions::is_legal(s, &mv) {
+                            *s = Minions::apply(s, &mv);
+                            if let Some(ref mut a) = actions {
+                                a.push(mv);
+                            }
+                            if let Some(ref mut o) = out {
+                                let _ = o.push_dur(DurCast::new(SpellId::Blockade, h));
+                            }
+                        }
+                    }
+                    EndTerrainStep::Place(op) => {
+                        let mv = match terrain_op_to_move(op) {
+                            Ok(m) => m,
+                            Err(e) if strict => return Err(e),
+                            Err(_) => continue,
+                        };
+                        if Minions::is_legal(s, &mv) {
+                            *s = Minions::apply(s, &mv);
+                            if let Some(ref mut a) = actions {
+                                a.push(mv);
+                            }
+                            if let Some(ref mut o) = out {
+                                let _ = o.push_end_terrain_op(op);
+                            }
+                        }
+                    }
+                }
+            }
+            unit_durs
         }
-    }
+        None if strict => return Err("cyclic or invalid end_terrain_ops"),
+        None => {
+            // Best-effort (`realize_spells` / `turn::realize`): never skip Steps 4–6 (`unit_durs`,
+            // `discards`, `PickSpell`) when a noisy/duplicate `end_terrain_ops` fails topo sort (`X3`).
+            for &op in spec.end_terrain_ops_slice() {
+                if op.op != TERRAIN_OP_NORMALIZE {
+                    continue;
+                }
+                if let Ok(mv) = terrain_op_to_move(op) {
+                    if Minions::is_legal(s, &mv) {
+                        *s = Minions::apply(s, &mv);
+                        if let Some(ref mut a) = actions {
+                            a.push(mv);
+                        }
+                        if let Some(ref mut o) = out {
+                            let _ = o.push_end_terrain_op(op);
+                        }
+                    }
+                }
+            }
+            for dc in spec.durs_in_realization_order() {
+                if dc.spell_id() != Some(SpellId::Blockade) {
+                    continue;
+                }
+                let mv = MinionsMove::CastSpell {
+                    spell: SpellId::Blockade,
+                    target: dc.target,
+                };
+                if Minions::is_legal(s, &mv) {
+                    *s = Minions::apply(s, &mv);
+                    if let Some(ref mut a) = actions {
+                        a.push(mv);
+                    }
+                    if let Some(ref mut o) = out {
+                        let _ = o.push_dur(dc);
+                    }
+                }
+            }
+            for &op in spec.end_terrain_ops_slice() {
+                if op.op == TERRAIN_OP_NORMALIZE {
+                    continue;
+                }
+                if let Ok(mv) = terrain_op_to_move(op) {
+                    if Minions::is_legal(s, &mv) {
+                        *s = Minions::apply(s, &mv);
+                        if let Some(ref mut a) = actions {
+                            a.push(mv);
+                        }
+                        if let Some(ref mut o) = out {
+                            let _ = o.push_end_terrain_op(op);
+                        }
+                    }
+                }
+            }
+            spec.durs_in_realization_order()
+                .into_iter()
+                .filter(|dc| dc.spell_id() != Some(SpellId::Blockade))
+                .collect()
+        }
+    };
 
     // Step 4: All Cat 4a/4b/4c unit durations (including `WingClip`!) AFTER terrain clears/relocations!
     for dc in unit_durs {
@@ -2015,8 +2113,9 @@ mod tests {
     use super::{
         apply_end_durations_and_settlement, clear_mask_state, combat_decide_with_terrain,
         end_terrain_topo_sort, has_valid_reloc_schedule, plan_end_durations_order,
-        realize_combat_with_cspell, select_terrain_sources_on_state, verify_actions_legal,
-        EndTerrainStep, TerrainClearCtx, TerrainClearInfo, TerrainCombatVerdict,
+        realize_combat_with_cspell, select_terrain_sources_on_state,
+        static_terrain_necessary_reject, verify_actions_legal, EndTerrainStep, TerrainClearCtx,
+        TerrainClearInfo, TerrainCombatVerdict,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
     use crate::game::{
@@ -2029,7 +2128,7 @@ mod tests {
         DurCast, SpellId, SpellState, TerrainOp, FULL_46_SPELL_MASK, TERRAIN_OP_NATIVE,
         TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM, WAVE3_SPELL_MASK,
     };
-    use crate::turn::{offset_index, realize_pcb_turn, TurnSpec, NO_MOVE, TARGET_KILL};
+    use crate::turn::{offset_index, realize, realize_pcb_turn, TurnSpec, NO_MOVE, TARGET_KILL};
     use crate::units::{
         TerrainKind, Unit, UnitDef, UnitTable, NECRO_TERRAIN, NUM_BUYABLE, NUM_TERRAINS,
     };
@@ -3130,5 +3229,244 @@ mod tests {
             realized_full_pcb >= 350,
             "expected full PCB+terrain realization coverage, got {realized_full_pcb}"
         );
+    }
+
+    /// `X1` regression: `static_terrain_necessary_reject` must NOT false-reject Full-46 turns
+    /// with active terrain/blockade when (a) a `Sticky` enemy is killed/un-pinning a mover,
+    /// (b) an enemy has `SoulCatcher` (`Fate::Unsummon` via lethal damage), or (c) an enemy has
+    /// `CriticalHit` (`2x` damage).
+    #[test]
+    fn x1_static_terrain_sticky_soulcatcher_criticalhit_no_false_reject() {
+        let blk_cell = idx(0, 0);
+
+        // (a) Killed `Sticky` enemy un-pins adjacent friendly mover!
+        let mut s_st = make_w3_state(FULL_46_SPELL_MASK, &[], 0, 0);
+        let mut defs = [UnitDef::EMPTY; 24];
+        defs[0] = UnitDef::new(2, 1, 3, 2, 2, 1, false, false, false, false); // atk 3, spd 2
+        defs[1] = UnitDef::new(2, 1, 1, 2, 1, 1, false, false, false, false); // def 2
+        s_st.roster = UnitTable::intern(&defs);
+        let c_killer = idx(2, 2);
+        let c_sticky = idx(3, 2);
+        let c_mover = idx(4, 2);
+        let c_dst = idx(5, 2);
+        assert_eq!(dist(c_killer, c_sticky), 1);
+        assert_eq!(dist(c_mover, c_sticky), 1);
+        assert_eq!(dist(c_mover, c_dst), 1);
+        place(&mut s_st, 0, Unit::slot(0), c_killer);
+        place(&mut s_st, 0, Unit::slot(0), c_mover);
+        place(&mut s_st, 1, Unit::slot(1), c_sticky);
+        let est_st = s_st.stats_for(1, Unit::slot(1));
+        {
+            let sp = s_st.spells.as_deref_mut().unwrap();
+            sp.blockades[1] |= bit(blk_cell);
+            sp.unit_durs[c_sticky as usize].apply_spell(&est_st, SpellId::Sticky);
+            sp.refresh_has_any_dur();
+        }
+        let friends: Vec<u8> = cells(s_st.side_bb(0)).collect();
+        let im = friends.iter().position(|&c| c == c_mover).unwrap();
+        let mut q_st = Query {
+            fate: vec![Fate::Kill],
+            dest: vec![DestCommit::Open; 2],
+            allow_exile: false,
+        };
+        q_st.dest[im] = DestCommit::At(c_dst);
+        let ctx_st = TerrainClearCtx::new(&s_st);
+        let root_st = ctx_st.root_for_mask(0);
+        assert!(
+            static_terrain_necessary_reject(&root_st, &q_st).is_none(),
+            "killed Sticky enemy must un-pin mover in static_terrain_necessary_reject"
+        );
+
+        // (b) `SoulCatcher` enemy with `Fate::Unsummon` and only damage attacker (no `*` unit)!
+        let mut s_sc = make_w3_state(FULL_46_SPELL_MASK, &[], 0, 0);
+        s_sc.roster = UnitTable::intern(&defs);
+        place(&mut s_sc, 0, Unit::slot(0), c_killer);
+        place(&mut s_sc, 1, Unit::slot(1), c_sticky);
+        {
+            let sp = s_sc.spells.as_deref_mut().unwrap();
+            sp.blockades[1] |= bit(blk_cell);
+            sp.unit_durs[c_sticky as usize].apply_spell(&est_st, SpellId::SoulCatcher);
+            sp.refresh_has_any_dur();
+        }
+        let q_sc = Query {
+            fate: vec![Fate::Unsummon],
+            dest: vec![DestCommit::At(c_killer)],
+            allow_exile: false,
+        };
+        let ctx_sc = TerrainClearCtx::new(&s_sc);
+        let root_sc = ctx_sc.root_for_mask(0);
+        assert!(
+            static_terrain_necessary_reject(&root_sc, &q_sc).is_none(),
+            "SoulCatcher enemy with damage killer must not be false-rejected for Fate::Unsummon"
+        );
+
+        // (c) `CriticalHit` enemy (`def = 4`, `crit_stacks = 1`) killed by single `atk = 2` unit (`2 * 2 = 4`)!
+        let mut s_cr = make_w3_state(FULL_46_SPELL_MASK, &[], 0, 0);
+        let mut defs_cr = [UnitDef::EMPTY; 24];
+        defs_cr[0] = UnitDef::new(2, 1, 2, 2, 1, 1, false, false, false, false); // atk 2
+        defs_cr[1] = UnitDef::new(2, 1, 1, 4, 1, 1, false, false, false, false); // def 4
+        s_cr.roster = UnitTable::intern(&defs_cr);
+        place(&mut s_cr, 0, Unit::slot(0), c_killer);
+        place(&mut s_cr, 1, Unit::slot(1), c_sticky);
+        {
+            let sp = s_cr.spells.as_deref_mut().unwrap();
+            sp.blockades[1] |= bit(blk_cell);
+            sp.crit_stacks[c_sticky as usize] = 1;
+        }
+        let q_cr = Query {
+            fate: vec![Fate::Kill],
+            dest: vec![DestCommit::At(c_killer)],
+            allow_exile: false,
+        };
+        let ctx_cr = TerrainClearCtx::new(&s_cr);
+        let root_cr = ctx_cr.root_for_mask(0);
+        assert!(
+            static_terrain_necessary_reject(&root_cr, &q_cr).is_none(),
+            "CriticalHit 2x damage must not be false-rejected in static_terrain_necessary_reject"
+        );
+    }
+
+    /// `X2` regression: `realize_combat_with_cspell` must test per-step `advance_mask` (`0..(1<<k)`):
+    /// - `reloc_0` (`Firestorm`) MUST fire at `t = 0` (`advance = false` on step 0) before its sole
+    ///   anchor `u0` walks away from `dst_0`;
+    /// - `reloc_1` (`Flood`) IS legal at `t = 0` onto `dst_1`, yet `u1` MUST cross `dst_1` FIRST
+    ///   (`advance = true` on step 1) before `reloc_1` places `Flood` onto `dst_1`!
+    #[test]
+    fn x2_realize_combat_with_cspell_mixed_per_step_advance_mask() {
+        let mut s = make_w3_state(
+            WAVE3_SPELL_MASK,
+            &[(SpellId::Firestorm, 1), (SpellId::Flood, 1)],
+            4,
+            0,
+        );
+        // Component A: `u0` (ground, def=2, spd=2) at `a0` -> moves to `a2` across `a1` (`Firestorm`!),
+        // with `dst_0` adjacent ONLY to `a0` (so `reloc_0` MUST fire at `t=0` before `u0` leaves `a0`!).
+        // Component B: `u1` (ground, def=2, spd=2) at `b0` -> moves `b0 -> dst_1 -> b2` across `dst_1`
+        // (and `b2` is blocked by `Flood`? No: `u2` at `b_anc` is adjacent to `dst_1`, and `Flood` sits
+        // on `c_old` while `dst_1` is the corridor hex between `b0` and `b2`!).
+        let a0 = idx(1, 1);
+        let a1 = idx(2, 1);
+        let a2 = idx(3, 1);
+        let dst0 = idx(0, 1); // adj ONLY to a0 in Component A!
+        let b0 = idx(1, 5);
+        let dst1 = idx(2, 5); // corridor hex between b0 and b2!
+        let b2 = idx(3, 5);
+        let b_anc = idx(2, 4); // stationary anchor adj to dst1 (dist(b_anc, dst1) == 1)
+        let flood_old = idx(5, 5);
+        assert_eq!(dist(dst0, a0), 1);
+        assert_eq!(dist(a0, a1), 1);
+        assert_eq!(dist(a1, a2), 1);
+        assert_eq!(dist(b0, dst1), 1);
+        assert_eq!(dist(dst1, b2), 1);
+        assert_eq!(dist(b_anc, dst1), 1);
+        // Surround everything else with water so `b0 -> dst1 -> b2` is the ONLY path!
+        let land = bit(dst0)
+            | bit(a0)
+            | bit(a1)
+            | bit(a2)
+            | bit(b0)
+            | bit(dst1)
+            | bit(b2)
+            | bit(b_anc)
+            | bit(flood_old);
+        s.water = FULL & !land;
+
+        place(&mut s, 0, Unit::SERPENT, a0); // u0: spd 2, def 2 (!Firestorm)
+        place(&mut s, 0, Unit::SERPENT, b0); // u1: spd 2, def 2 (!Flood)
+        place(&mut s, 0, Unit::ZOMBIE, b_anc); // u2: stays at b_anc to anchor reloc_1 onto dst1
+        set_terrain(&mut s, TerrainKind::Firestorm, a1);
+        set_terrain(&mut s, TerrainKind::Flood, flood_old);
+
+        let mut spec = TurnSpec::empty();
+        spec.moves[a0 as usize] = offset_index(a0, a2).unwrap();
+        spec.moves[b0 as usize] = offset_index(b0, b2).unwrap();
+        // `reloc_0`: Firestorm `a1 -> dst0` (anchor `a0` — MUST run BEFORE `u0` leaves `a0`!).
+        let _ = spec.spells.push_cs_terrain_op(TerrainOp::new(
+            TerrainKind::Firestorm,
+            TERRAIN_OP_SPELL,
+            dst0,
+            a0,
+        ));
+        // `reloc_1`: Flood `flood_old -> dst1` (anchor `b_anc` — ALREADY legal at `t=0`, but MUST
+        // run AFTER `u1` crosses `dst1` to `b2`, otherwise `Flood` blocks `u1`!).
+        let _ = spec.spells.push_cs_terrain_op(TerrainOp::new(
+            TerrainKind::Flood,
+            TERRAIN_OP_SPELL,
+            dst1,
+            b_anc,
+        ));
+
+        let (end, acts) = realize_combat_with_cspell(&s, &spec, false)
+            .expect("X2: mixed per-step advance_mask must succeed");
+        let end_check = assert_legal_replay(&s, &acts);
+        assert_eq!(end_check.piece_at(a2), Some((0, Unit::SERPENT)));
+        assert_eq!(end_check.piece_at(b2), Some((0, Unit::SERPENT)));
+        assert_eq!(end.terrain_at(dst0), Some(TerrainKind::Firestorm));
+        assert_eq!(end.terrain_at(dst1), Some(TerrainKind::Flood));
+    }
+
+    /// `X3` regression: best-effort `realize` (`pcb_mode == 0`) with cyclic/invalid `end_terrain_ops`
+    /// MUST still execute `unit_durs`, `discards`, and `PickSpell` so final `EndPhase` is 100% legal,
+    /// while strict `apply_end_durations_and_settlement(..., None, ...)` still returns `Err`.
+    #[test]
+    fn x3_realize_spells_best_effort_invalid_end_terrain_still_picks_offer() {
+        let mut s = make_w3_state(
+            WAVE3_SPELL_MASK,
+            &[(SpellId::Shield, 1), (SpellId::Firestorm, 1), (SpellId::Flood, 1)],
+            2,
+            0,
+        );
+        let n0 = idx(2, 2);
+        let u0 = idx(3, 2);
+        let n1 = idx(6, 6);
+        let h1 = idx(2, 3);
+        let h2 = idx(3, 3);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 0, Unit::ZOMBIE, u0);
+        place(&mut s, 1, Unit::NECROMANCER, n1);
+        set_terrain(&mut s, TerrainKind::Firestorm, h1);
+        set_terrain(&mut s, TerrainKind::Flood, h2);
+        s.spells.as_deref_mut().unwrap().cold_mut().offered =
+            Some((SpellId::Shield, SpellId::Nerf));
+
+        let mut spec = TurnSpec::empty();
+        // Cyclic `end_terrain_ops` (`Firestorm: h1->h2`, `Flood: h2->h1`):
+        let _ = spec.spells.push_end_terrain_op(TerrainOp::new(
+            TerrainKind::Firestorm,
+            TERRAIN_OP_SPELL,
+            h2,
+            n0,
+        ));
+        let _ = spec.spells.push_end_terrain_op(TerrainOp::new(
+            TerrainKind::Flood,
+            TERRAIN_OP_SPELL,
+            h1,
+            u0,
+        ));
+        let _ = spec.spells.push_dur(DurCast::new(SpellId::Shield, u0));
+        spec.spells.pick_offer = 1;
+
+        // 1. Strict mode (`out = None`, used by `realize_pcb_turn`) rejects cyclic `end_terrain_ops`!
+        let mut s_strict = s.clone();
+        s_strict.phase = PHASE_SPAWN;
+        assert!(apply_end_durations_and_settlement(&mut s_strict, &spec.spells, None, None).is_err());
+
+        // 2. Best-effort `realize` (`pcb_mode = 0`) STILL executes `Shield` + `PickSpell` + legal `EndPhase`!
+        let r = realize(&s, &spec);
+        let end = assert_legal_replay(&s, &r.actions);
+        assert_eq!(end.side, 1, "turn must close cleanly with legal EndPhase");
+        assert!(r
+            .actions
+            .iter()
+            .any(|m| matches!(m, MinionsMove::PickSpell { idx: 0 })));
+        assert!(r.actions.iter().any(|m| {
+            matches!(
+                m,
+                MinionsMove::CastSpell {
+                    spell: SpellId::Shield,
+                    ..
+                }
+            )
+        }));
     }
 }
