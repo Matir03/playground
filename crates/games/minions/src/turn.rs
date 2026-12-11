@@ -1235,7 +1235,7 @@ pub fn realize_pcb_turn(
     let declared_cards = spec.spells.pcb_cards;
     let declared_gold = spec.spells.pcb_money_spent();
     let declared_exiled = spec.spells.pcb_exiled_mask();
-    let pareto = pcb_enumerate_pareto(&ctx, necro_move, &spec.spawns);
+    let pareto = pcb_enumerate_pareto(&s_cs, &ctx, necro_move, &spec.spawns);
     let target = pareto
         .iter()
         .find(|r| {
