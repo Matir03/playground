@@ -68,15 +68,15 @@ use crate::game::{
 };
 use crate::lattice::{
     keep_sink_trunks, keep_sink_trunks_at, necro_kill, noisy_pick, ExpandReq, Key, Kind, KthMode,
-    Lattice, LatticeEval, Need, Pending, Rooted, RootedParams, SinkTrunks, SpellNodeKey, T2Record,
-    Trunk, Walk, WalkParams, KTH_KID_BYTES, NONE,
+    Lattice, LatticeEval, Need, PcbNodeKey, Pending, Rooted, RootedParams, SinkTrunks,
+    SpellNodeKey, T2Record, Trunk, Walk, WalkParams, KTH_KID_BYTES, NONE,
 };
 use crate::lattice_ort::{eval_arb_roster, eval_lview_v2_opt};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
 use crate::lview::{
     arb_decl_inputs, arb_node_inputs, arb_turn_inputs, decl_features_ver, decl_state,
     net_slot_for, node_features_ver, push_features, ArbNodeInputs, ArbTurnInputs, NET_SLOTS,
-    NET_SLOTS_ARB_K73, NET_SLOTS_ARB_K98, N_GLOBAL_SCALARS, N_GLOBAL_SCALARS_S18,
+    NET_SLOTS_ARB_K104, NET_SLOTS_ARB_K73, N_GLOBAL_SCALARS, N_GLOBAL_SCALARS_S18,
     N_GLOBAL_SCALARS_S22, N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50,
 };
 use crate::map::{
@@ -3047,6 +3047,8 @@ fn stage_code(s: Stage) -> u8 {
         Stage::Terminal | Stage::PickNecro => 3,
         Stage::EndDurations => 4,
         Stage::CardSettlement => 5,
+        Stage::PostCombatBoard => 6,
+        Stage::CombatSpells => 7,
     }
 }
 
@@ -3113,7 +3115,7 @@ fn encode_t2(
         let (kid_tag, kid_tag2) = (w.kid_tag, w.kid_tag2);
         let side_buf = &mut w.side.as_mut().expect("kids file").1;
         let lv_slots = if is_v2 {
-            NET_SLOTS_ARB_K98
+            NET_SLOTS_ARB_K104
         } else {
             NET_SLOTS_ARB_K73
         };
@@ -3207,8 +3209,15 @@ fn lat_of(task: &Task, t1: u32) -> &Lattice {
 /// to reuse the turn start's Tier-1 `Trunk` and keep `T2Cache` entries hot. When the shared pool runs low
 /// near the tail of the phase, remaining keys are split back into the pool carrying `trunk` so stealing
 /// workers reuse the computed Tier-1 trunk with zero duplicate trunk evals.
-type RootedKey = (Key, Option<SpellNodeKey>);
-type RootedQueued = (StepState, Key, Option<SpellNodeKey>, Stage, Option<TurnSpec>);
+type RootedKey = (Key, Option<PcbNodeKey>, Option<SpellNodeKey>);
+type RootedQueued = (
+    StepState,
+    Key,
+    Option<PcbNodeKey>,
+    Option<SpellNodeKey>,
+    Stage,
+    Option<TurnSpec>,
+);
 
 struct RootedGroup {
     start: StepState,
@@ -5304,7 +5313,7 @@ impl Worker<'_> {
         trunk: Option<Trunk>,
         witness: Option<TurnSpec>,
     ) -> Result<Option<Task>> {
-        while let Some((key, spell_key)) = group_keys.pop() {
+        while let Some((key, pcb_key, spell_key)) = group_keys.pop() {
             if self.deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
@@ -5315,7 +5324,12 @@ impl Worker<'_> {
             if lat.terminal.is_some() {
                 continue;
             }
-            match lat.reach_with_witness_spell(&key, spell_key.as_ref(), witness.as_ref())? {
+            match lat.reach_with_witness_joint(
+                &key,
+                pcb_key.as_ref(),
+                spell_key.as_ref(),
+                witness.as_ref(),
+            )? {
                 Some(at) => {
                     let mut tw = None;
                     if let Some(infs) = rooted_twin() {
@@ -5324,8 +5338,9 @@ impl Worker<'_> {
                         tw = Some((id, self.cfg.rooted.inflight));
                         for &inf in infs {
                             let mut l2 = self.make_rooted_lattice(start.clone(), trunk.clone())?;
-                            if let Some(at2) = l2.reach_with_witness_spell(
+                            if let Some(at2) = l2.reach_with_witness_joint(
                                 &key,
+                                pcb_key.as_ref(),
                                 spell_key.as_ref(),
                                 witness.as_ref(),
                             )? {
@@ -5443,14 +5458,19 @@ impl Worker<'_> {
             if self.deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
-            let Some((s, key, spell_key, _stage, witness)) = q.lock().unwrap().pop() else {
+            let Some((s, key, pcb_key, spell_key, _stage, witness)) = q.lock().unwrap().pop() else {
                 return Ok(None);
             };
             let mut lat = self.make_rooted_lattice(s, None)?;
             if lat.terminal.is_some() {
                 continue;
             }
-            match lat.reach_with_witness_spell(&key, spell_key.as_ref(), witness.as_ref())? {
+            match lat.reach_with_witness_joint(
+                &key,
+                pcb_key.as_ref(),
+                spell_key.as_ref(),
+                witness.as_ref(),
+            )? {
                 Some(at) => {
                     let mut tw = None;
                     if let Some(infs) = rooted_twin() {
@@ -5459,8 +5479,9 @@ impl Worker<'_> {
                         tw = Some((id, self.cfg.rooted.inflight));
                         for &inf in infs {
                             let mut l2 = self.make_rooted_lattice(lat.start.clone(), None)?;
-                            if let Some(at2) = l2.reach_with_witness_spell(
+                            if let Some(at2) = l2.reach_with_witness_joint(
                                 &key,
+                                pcb_key.as_ref(),
                                 spell_key.as_ref(),
                                 witness.as_ref(),
                             )? {
@@ -5798,12 +5819,12 @@ impl Worker<'_> {
             if nd.kind != Kind::Inner || !nd.expanded || nd.kids.len() < 2 {
                 continue;
             }
-            let is_spell = nd.stage.is_spell_stage();
+            let is_spell = nd.stage.is_joint_stage();
             let n: f32 = turns
                 .iter()
                 .filter(|t| {
                     if is_spell {
-                        l.spell_node_is_ancestor(j as u32, t.0)
+                        l.joint_node_is_ancestor(j as u32, t.0)
                     } else {
                         t.1.includes(&nd.key)
                     }
@@ -5820,12 +5841,12 @@ impl Worker<'_> {
             t1.lattice_mut(0).ensure_state(j);
             let l = t1.lattice(0);
             let nd = &l.nodes[j as usize];
-            let is_spell = nd.stage.is_spell_stage();
+            let is_spell = nd.stage.is_joint_stage();
             let below: Vec<&(u32, Key, f32, f32)> = turns
                 .iter()
                 .filter(|t| {
                     if is_spell {
-                        l.spell_node_is_ancestor(j, t.0)
+                        l.joint_node_is_ancestor(j, t.0)
                     } else {
                         t.1.includes(&nd.key)
                     }
@@ -5840,7 +5861,7 @@ impl Worker<'_> {
                     let (mut kn, mut kq, mut ks) = (0f32, f32::NEG_INFINITY, 0f32);
                     for t in &below {
                         let matched = if is_spell {
-                            l.spell_kid_matches_node(j, kd.choice, kd.cell, t.0)
+                            l.joint_kid_matches_node(j, kd.choice, kd.cell, t.0)
                         } else {
                             t.1.mask >> kd.var & 1 == 1 && t.1.get(kd.var as usize) == kd.choice
                         };
@@ -6821,7 +6842,14 @@ impl Worker<'_> {
             let mut q = q.lock().unwrap();
             for n in nodes {
                 let nd = &lat.nodes[n as usize];
-                q.push((lat.start.clone(), nd.key, lat.node_spell_key(n), nd.stage, wit));
+                q.push((
+                    lat.start.clone(),
+                    nd.key,
+                    lat.node_pcb_key(n),
+                    lat.node_spell_key(n),
+                    nd.stage,
+                    wit,
+                ));
             }
         }
         if let Some(c) = t1.nodes[0]
@@ -6881,6 +6909,7 @@ impl Worker<'_> {
         }
         let a = self.rng.gen_range(0..nodes.len());
         let key = lat.nodes[nodes[a] as usize].key;
+        let pcb_key = lat.node_pcb_key(nodes[a]);
         let spell_key = lat.node_spell_key(nodes[a]);
         let wit = Some(*lat.nodes[target as usize].state().done());
         if let (true, Some(q)) = (self.cfg.rooted_frac > 0.0, self.rooted_q) {
@@ -6897,7 +6926,14 @@ impl Worker<'_> {
             let mut q = q.lock().unwrap();
             for n in rest {
                 let nd = &lat.nodes[n as usize];
-                q.push((lat.start.clone(), nd.key, lat.node_spell_key(n), nd.stage, wit));
+                q.push((
+                    lat.start.clone(),
+                    nd.key,
+                    lat.node_pcb_key(n),
+                    lat.node_spell_key(n),
+                    nd.stage,
+                    wit,
+                ));
             }
         }
         // From scratch, as the rooted phase searches.
@@ -6906,7 +6942,12 @@ impl Worker<'_> {
         if fresh.terminal.is_some() {
             return Ok(None);
         }
-        let Some(at) = fresh.reach_with_witness_spell(&key, spell_key.as_ref(), wit.as_ref())? else {
+        let Some(at) = fresh.reach_with_witness_joint(
+            &key,
+            pcb_key.as_ref(),
+            spell_key.as_ref(),
+            wit.as_ref(),
+        )? else {
             self.c.rooted_unreached.fetch_add(1, Relaxed);
             return Ok(None);
         };
@@ -7658,7 +7699,14 @@ impl Worker<'_> {
                             let mut q = q.lock().unwrap();
                             for n in nodes {
                                 let nd = &lat.nodes[n as usize];
-                                q.push((lat.start.clone(), nd.key, lat.node_spell_key(n), nd.stage, wit));
+                                q.push((
+                                    lat.start.clone(),
+                                    nd.key,
+                                    lat.node_pcb_key(n),
+                                    lat.node_spell_key(n),
+                                    nd.stage,
+                                    wit,
+                                ));
                             }
                         }
                     }
@@ -10480,8 +10528,8 @@ fn select_stage_balanced_5<T>(
         match stage {
             Stage::PickNecro => pick_necro.push(item),
             Stage::Fates => buckets[0].push(item),
-            Stage::Moves => buckets[1].push(item),
-            Stage::Spawns => buckets[2].push(item),
+            Stage::Moves | Stage::CombatSpells => buckets[1].push(item),
+            Stage::Spawns | Stage::PostCombatBoard => buckets[2].push(item),
             Stage::EndDurations => buckets[3].push(item),
             Stage::CardSettlement => buckets[4].push(item),
             Stage::Terminal => other.push(item),
@@ -10589,7 +10637,7 @@ fn rooted_phase_with(
             if cfg.rooted_stage_balance {
                 let items: Vec<((StepState, RootedKey, Option<TurnSpec>), Stage)> = raw
                     .drain(..)
-                    .map(|(s, k, sk, st, wit)| ((s, (k, sk), wit), st))
+                    .map(|(s, k, pk, sk, st, wit)| ((s, (k, pk, sk), wit), st))
                     .collect();
                 let (selected, take, avail) = select_stage_balanced_5(items, want);
                 eprintln!(
@@ -10615,7 +10663,7 @@ fn rooted_phase_with(
                 let mut pn_first: Vec<RootedQueued> = Vec::new();
                 let mut rest_q: Vec<RootedQueued> = Vec::new();
                 for item in raw.drain(..) {
-                    if item.3 == Stage::PickNecro {
+                    if item.4 == Stage::PickNecro {
                         pn_first.push(item);
                     } else {
                         rest_q.push(item);
@@ -10625,12 +10673,12 @@ fn rooted_phase_with(
                 pn_first.truncate(want);
                 pn_first
                     .into_iter()
-                    .map(|(s, k, sk, _, wit)| (s, (k, sk), wit))
+                    .map(|(s, k, pk, sk, _, wit)| (s, (k, pk, sk), wit))
                     .collect()
             }
         } else {
             raw.drain(..)
-                .map(|(s, k, sk, _, wit)| (s, (k, sk), wit))
+                .map(|(s, k, pk, sk, _, wit)| (s, (k, pk, sk), wit))
                 .collect()
         };
         raw.shrink_to_fit();
@@ -11376,7 +11424,7 @@ mod tests {
         fs::create_dir_all(&t2_dir).unwrap();
         let c = GenCounters::default();
         let start = StepState::begin(&MinionsState::with_bid(3), 77);
-        let q = Mutex::new(vec![(start.clone(), Key::default(), None, start.stage, None)]);
+        let q = Mutex::new(vec![(start.clone(), Key::default(), None, None, start.stage, None)]);
         let mut wk = make_worker(&cfg, 3, true, 0, &t1_dir, &t2_dir, &c);
         wk.rooted_q = Some(&q);
         match wk.next_rooted().unwrap().expect("queued root") {
@@ -11449,7 +11497,7 @@ mod tests {
         let pool = RootedPool::new(
             vec![RootedGroup {
                 start: start.clone(),
-                keys: vec![(Key::default(), None); 4],
+                keys: vec![(Key::default(), None, None); 4],
                 trunk: None,
                 witness: None,
             }],
@@ -11578,7 +11626,7 @@ mod tests {
 
         let start = StepState::begin(&MinionsState::with_bid(3), 91);
         let stage = start.stage;
-        let q = Mutex::new(vec![(start, Key::default(), None, stage, None); 6]);
+        let q = Mutex::new(vec![(start, Key::default(), None, None, stage, None); 6]);
         let eval = Arc::new(TrunkReuseEval {
             trunk: Arc::from([f16::from_f32(0.5); 8]),
             missing_trunk: AtomicUsize::new(0),
@@ -18082,16 +18130,27 @@ mod spells_wave1_tests {
     use std::fs::{create_dir_all, read as fs_read, remove_dir_all};
     use std::process::id as process_id;
 
+    use playground_core::Game;
+
     use super::tests::base_cfg;
     use super::{
         encode_mla2_record_v2, encode_mlae_record_v2, encode_msta_record_v2, make_worker,
-        ChunkWriter, GenCounters, Task, ARB_BIN_VERSION_V2, MLA2_MAGIC, MLA2_REC_BYTES_V2,
-        MLAE_MAGIC, MLAE_REC_BYTES_V2, MSTA_MAGIC, MSTA_REC_BYTES_V2,
+        select_stage_balanced_5, stage_code, ChunkWriter, GenCounters, Task, Worker,
+        ARB_BIN_VERSION_V2, MLA2_MAGIC, MLA2_REC_BYTES_V2, MLAE_MAGIC, MLAE_REC_BYTES_V2,
+        MSTA_MAGIC, MSTA_REC_BYTES_V2,
     };
-    use crate::game::MinionsState;
+    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::lattice::{Key, PcbNodeKey, SpellNodeKey};
     use crate::lview::{arb_node_inputs_with_base, arb_turn_inputs, precompute_arb_base};
-    use crate::spells::{SpellId, NUM_SPELLS};
-    use crate::steps::StepState;
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, NUM_SPELLS, WAVE2_SPELL_MASK};
+    use crate::steps::{
+        Stage, StepState, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE,
+        SETTLE_SKIP_OR_RANDOM_CHOICE,
+    };
+    use crate::stepsp::encode_record as stepsp_encode_record;
+    use crate::turn::NO_MOVE;
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
 
     #[test]
     fn v2_record_sizes_headers_and_w4_ground_truth_isolation() {
@@ -18212,5 +18271,102 @@ mod spells_wave1_tests {
             _ => panic!("expected Task::Search"),
         }
         let _ = remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_stage_codes_balanced_5_and_realize_onto_real_pcb() {
+        // 1. M1 stage codes: PostCombatBoard => 6, CombatSpells => 7 in both latgen and stepsp.
+        assert_eq!(stage_code(Stage::PostCombatBoard), 6);
+        assert_eq!(stage_code(Stage::CombatSpells), 7);
+        let dummy_st = StepState::begin(&MinionsState::with_bid(2), 1);
+        let mut dummy_view = dummy_st.view();
+        dummy_view.stage = Stage::PostCombatBoard;
+        let mut sp_buf = Vec::new();
+        stepsp_encode_record(&dummy_view, 0.5, 0.5, 1, &mut sp_buf);
+        assert_eq!(sp_buf[1], 6);
+        dummy_view.stage = Stage::CombatSpells;
+        sp_buf.clear();
+        stepsp_encode_record(&dummy_view, 0.5, 0.5, 1, &mut sp_buf);
+        assert_eq!(sp_buf[1], 7);
+
+        // 2. select_stage_balanced_5 routes PostCombatBoard into bucket 2 (Spawns) cleanly.
+        let dummy_key = Key::default();
+        let dummy_pk = Some(PcbNodeKey {
+            mask: 0,
+            necro_move: NO_MOVE,
+            pcb_done: 0,
+            spawns: [0; NUM_CELLS],
+        });
+        let dummy_sk: Option<SpellNodeKey> = None;
+        let items = vec![
+            ((dummy_key, dummy_pk.clone(), dummy_sk.clone()), Stage::Fates),
+            ((dummy_key, dummy_pk.clone(), dummy_sk.clone()), Stage::Moves),
+            (
+                (dummy_key, dummy_pk.clone(), dummy_sk.clone()),
+                Stage::PostCombatBoard,
+            ),
+            (
+                (dummy_key, dummy_pk.clone(), dummy_sk.clone()),
+                Stage::EndDurations,
+            ),
+            (
+                (dummy_key, dummy_pk.clone(), dummy_sk.clone()),
+                Stage::CardSettlement,
+            ),
+        ];
+        let (picked, by_stage, picked_by_stage) = select_stage_balanced_5(items, 5);
+        assert_eq!(picked.len(), 5);
+        assert_eq!(by_stage[2], 1);
+        assert_eq!(picked_by_stage[2], 1);
+        assert!(picked.iter().all(|x| x.1.is_some()));
+
+        // 3. realize_onto_real works end-to-end on Wave 2 pcb_mode == 1 turns (both side 0 and side 1).
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.money = [2, 2];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(1, 0) as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[idx(4, 4) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp = SpellState::empty_hands(WAVE2_SPELL_MASK, false, 909);
+        sp.mana = 1;
+        sp.cold_mut().hands[0][SpellId::RaiseZombie as usize] = 1;
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+
+        let mut st = StepState::begin(&s, 33);
+        st.allow_exile = true;
+        while st.stage == Stage::Fates {
+            let c = st.undecided()[0];
+            let w = *st.witness();
+            st = st.lattice_child_at(Some(c), 0, w);
+        }
+        assert_eq!(st.stage, Stage::PostCombatBoard);
+        let st_sp = st
+            .spell_child(PCB_NECRO_BASE_CHOICE, idx(0, 0))
+            .spell_child(Unit::SKELETON.0, idx(1, 0))
+            .spell_child(Unit::ZOMBIE.0, idx(0, 1));
+        let st_s0 = st_sp.spell_child(PCB_DONE_CHOICE, 0);
+        assert_eq!(st_s0.stage, Stage::CardSettlement);
+        let sink_buy = st_s0.spell_child(SETTLE_SKIP_OR_RANDOM_CHOICE, 0);
+        let sink_raise = st_s0.spell_child(SETTLE_ALT_CARD_CHOICE, SpellId::RaiseZombie as u8);
+        assert_ne!(sink_buy.done().spells.pcb_cards, sink_raise.done().spells.pcb_cards);
+        for sink in [&sink_buy, &sink_raise] {
+            let next = Worker::realize_onto_real(&s, sink.done(), None);
+            assert_eq!(next.canonical().cells, sink.base.cells);
+            assert_eq!(next.canonical().money, sink.base.money);
+            assert_eq!(next.side, 1);
+            // Also verify side-1 rotated board replays cleanly via realize_onto_real!
+            let s1 = s.rotated();
+            let next1 = Worker::realize_onto_real(&s1, sink.done(), None);
+            assert_eq!(next1.cells, sink.base.cells);
+            assert_eq!(next1.side, 0);
+            assert!(Minions::is_legal(&s1, &MinionsMove::EndPhase) || next1.side == 0);
+        }
     }
 }

@@ -59,12 +59,13 @@ use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, Pending, Trunk, ValueOut
 use crate::lview::N_GLOBAL_SCALARS;
 use crate::lview::{
     arb_node_inputs_with_base, net_slot_for, node_features_ver, node_features_with_base,
-    precompute_arb_base, precompute_base, roster_static_of, roster_static_of_16, roster_tbl_of,
-    roster_tbl_of_16, ArbBasePrecomp, ArbNodeInputs, ArbTurnInputs, BasePrecomp, EXILE_SLOT_ARB,
-    MOVE_OFF, MOVE_SLOTS, NET_SLOTS, NET_SLOTS_ARB, NET_SLOTS_ARB_K67, NET_SLOTS_ARB_K73,
-    NET_SLOTS_ARB_K98, NET_SLOTS_V46, N_GLOBAL_SCALARS_S18, N_GLOBAL_SCALARS_S22,
-    N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50, ROSTER_STATIC_DIM, SPAWN_OFF, T0_CTX_DIM,
-    T0_SLOT_DIM,
+    precompute_arb_base, precompute_base, roster_static_of, roster_static_of_16,
+    roster_static_of_20, roster_tbl_of, roster_tbl_of_16, roster_tbl_of_20, ArbBasePrecomp,
+    ArbNodeInputs, ArbTurnInputs, BasePrecomp, D_UNIT_PAD_FULL, D_UNIT_SPELLS_FULL, EXILE_SLOT_ARB,
+    MOVE_OFF, MOVE_SLOTS, NET_SLOTS, NET_SLOTS_ARB, NET_SLOTS_ARB_K104, NET_SLOTS_ARB_K67,
+    NET_SLOTS_ARB_K73, NET_SLOTS_ARB_K98, NET_SLOTS_V46, N_GLOBAL_SCALARS_S18,
+    N_GLOBAL_SCALARS_S22, N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50, ROSTER_STATIC_DIM,
+    SPAWN_OFF, T0_CTX_DIM, T0_SLOT_DIM,
 };
 use crate::map::{N as MAPN, NO_CELL, NUM_CELLS as CELLS};
 use crate::ort_net::{
@@ -133,11 +134,29 @@ fn trt_cache_name(
 /// Default static TRT `tier2_energy.onnx` bucket row counts (`LATTICE_CG2E`).
 const DEFAULT_CG2E_BUCKETS: [usize; 2] = [32, 64];
 
-/// Total `f16` elements per `HsCache` slot in coalesced `ut0_pack: f16[U, D]`.
+/// Padded unit stat width for folded T0/T2 export: `16` for legacy `d_unit <= 16`, `24` for Full-46 `d_unit > 16`.
 #[inline]
-const fn ut0_pack_len(c_hs: usize) -> usize {
+const fn d_unit_pad_for(d_unit: usize) -> usize {
+    if d_unit > D_UNIT_PAD {
+        D_UNIT_PAD_FULL
+    } else {
+        D_UNIT_PAD
+    }
+}
+
+/// Total `f16` elements per `HsCache` slot in coalesced `ut0_pack: f16[U, D]` for `d_unit`
+/// (`75 * c_hs + 1200` when `d_unit <= 16`, `75 * c_hs + 1392` when `d_unit > 16`).
+#[inline]
+const fn ut0_pack_len_for(c_hs: usize, d_unit: usize) -> usize {
     (ARB_FINAL_LUT_ROWS + ARB_REINF_LUT_ROWS) * c_hs
-        + MAX_ROSTER_SLOTS * (D_UNIT_PAD + T0_SLOT_DIM + 2)
+        + MAX_ROSTER_SLOTS * (d_unit_pad_for(d_unit) + T0_SLOT_DIM + 2)
+}
+
+/// Legacy `ut0_pack_len` for `d_unit <= 16` (`75 * c_hs + 1200`).
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+const fn ut0_pack_len(c_hs: usize) -> usize {
+    ut0_pack_len_for(c_hs, D_UNIT)
 }
 
 /// Min-cost surrogate for decoupled `(rows, kids)` Tier-2 CUDA-graph bucket selection.
@@ -359,6 +378,7 @@ fn tier2_profile_str_arb(
     s
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn tier2_profile_str_arb_folded(
     b: usize,
     t: usize,
@@ -366,11 +386,23 @@ fn tier2_profile_str_arb_folded(
     c_hs: usize,
     n_scalars: usize,
 ) -> String {
+    tier2_profile_str_arb_folded_for(b, t, u, c_hs, n_scalars, D_UNIT)
+}
+
+fn tier2_profile_str_arb_folded_for(
+    b: usize,
+    t: usize,
+    u: usize,
+    c_hs: usize,
+    n_scalars: usize,
+    d_unit: usize,
+) -> String {
+    let d_pad = d_unit_pad_for(d_unit);
     format!(
         "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
          ufinal48:{u}x{ARB_FINAL_LUT_ROWS}x{c_hs},\
          ureinf48:{u}x{ARB_REINF_LUT_ROWS}x{c_hs},\
-         utbl16:{u}x{MAX_ROSTER_SLOTS}x{D_UNIT_PAD},\
+         utbl16:{u}x{MAX_ROSTER_SLOTS}x{d_pad},\
          uslot_fc:{u}x{MAX_ROSTER_SLOTS}x{T0_SLOT_DIM},\
          ustat_b:{u}x{MAX_ROSTER_SLOTS}x2,\
          hidx:{b},nfinal:{b}x{CELLS},nflags:{b}x{CELLS},\
@@ -379,6 +411,7 @@ fn tier2_profile_str_arb_folded(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn tier2_profile_str_arb_compact(
     b: usize,
     t: usize,
@@ -386,7 +419,18 @@ fn tier2_profile_str_arb_compact(
     c_hs: usize,
     n_scalars: usize,
 ) -> String {
-    let pack_dim = ut0_pack_len(c_hs);
+    tier2_profile_str_arb_compact_for(b, t, u, c_hs, n_scalars, D_UNIT)
+}
+
+fn tier2_profile_str_arb_compact_for(
+    b: usize,
+    t: usize,
+    u: usize,
+    c_hs: usize,
+    n_scalars: usize,
+    d_unit: usize,
+) -> String {
+    let pack_dim = ut0_pack_len_for(c_hs, d_unit);
     if is_spells_model(n_scalars) {
         format!(
             "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
@@ -407,8 +451,19 @@ fn tier2_profile_str_arb_compact(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn tier2_energy_profile_str(b: usize, u: usize, c_hs: usize, n_scalars: usize) -> String {
-    let pack_dim = ut0_pack_len(c_hs);
+    tier2_energy_profile_str_for(b, u, c_hs, n_scalars, D_UNIT)
+}
+
+fn tier2_energy_profile_str_for(
+    b: usize,
+    u: usize,
+    c_hs: usize,
+    n_scalars: usize,
+    d_unit: usize,
+) -> String {
+    let pack_dim = ut0_pack_len_for(c_hs, d_unit);
     if is_spells_model(n_scalars) {
         format!(
             "yh_base:{u}x{c_hs}x{MAPN}x{MAPN},\
@@ -686,9 +741,19 @@ fn pack_rtbl_for_d_unit(
 
 /// Pack `[necro_me, necro_opp]` stat vectors into `2 * d_unit` floats (`[necro_me[..d_unit], necro_opp[..d_unit]]`).
 fn pack_rnecro_for_d_unit(necro_me: UnitDef, necro_opp: UnitDef, d_unit: usize) -> Box<[f32]> {
-    debug_assert!(d_unit == D_UNIT_LEGACY || d_unit == D_UNIT || d_unit == D_UNIT_SPELLS);
+    debug_assert!(
+        d_unit == D_UNIT_LEGACY
+            || d_unit == D_UNIT
+            || d_unit == D_UNIT_SPELLS
+            || d_unit == D_UNIT_SPELLS_FULL
+    );
     let mut out = vec![0.0f32; 2 * d_unit];
-    if d_unit == D_UNIT_SPELLS {
+    if d_unit == D_UNIT_SPELLS_FULL {
+        let v0 = necro_me.to_stat_vec_20();
+        let v1 = necro_opp.to_stat_vec_20();
+        out[..d_unit].copy_from_slice(&v0);
+        out[d_unit..].copy_from_slice(&v1);
+    } else if d_unit == D_UNIT_SPELLS {
         let v0 = necro_me.to_stat_vec_16();
         let v1 = necro_opp.to_stat_vec_16();
         out[..d_unit].copy_from_slice(&v0);
@@ -702,9 +767,16 @@ fn pack_rnecro_for_d_unit(necro_me: UnitDef, necro_opp: UnitDef, d_unit: usize) 
     out.into_boxed_slice()
 }
 
-/// Pack `roster_tbl` into `MAX_ROSTER_SLOTS * d_unit` floats (`d_unit ∈ {13, 15, 16}`).
+/// Pack `roster_tbl` into `MAX_ROSTER_SLOTS * d_unit` floats (`d_unit ∈ {13, 15, 16, 20}`).
 fn pack_rtbl_for_roster(roster: RosterRef, d_unit: usize) -> Box<[f32]> {
-    if d_unit == D_UNIT_SPELLS {
+    if d_unit == D_UNIT_SPELLS_FULL {
+        let tbl20 = roster_tbl_of_20(roster);
+        let mut out = vec![0.0f32; MAX_ROSTER_SLOTS * D_UNIT_SPELLS_FULL];
+        for (s, row) in tbl20.iter().enumerate() {
+            out[s * D_UNIT_SPELLS_FULL..(s + 1) * D_UNIT_SPELLS_FULL].copy_from_slice(row);
+        }
+        out.into_boxed_slice()
+    } else if d_unit == D_UNIT_SPELLS {
         let tbl16 = roster_tbl_of_16(roster);
         let mut out = vec![0.0f32; MAX_ROSTER_SLOTS * D_UNIT_SPELLS];
         for (s, row) in tbl16.iter().enumerate() {
@@ -717,7 +789,7 @@ fn pack_rtbl_for_roster(roster: RosterRef, d_unit: usize) -> Box<[f32]> {
     }
 }
 
-/// Pack `roster_static` into `MAX_ROSTER_SLOTS * (d_unit + 2)` floats (`d_unit ∈ {13, 15, 16}`).
+/// Pack `roster_static` into `MAX_ROSTER_SLOTS * (d_unit + 2)` floats (`d_unit ∈ {13, 15, 16, 20}`).
 fn pack_roster_static_for_roster(
     roster: RosterRef,
     avail_me: u32,
@@ -725,7 +797,14 @@ fn pack_roster_static_for_roster(
     d_unit: usize,
     dst: &mut [f32],
 ) {
-    if d_unit == D_UNIT_SPELLS {
+    if d_unit == D_UNIT_SPELLS_FULL {
+        let rs20 = roster_static_of_20(roster, avail_me, avail_opp);
+        let width = D_UNIT_SPELLS_FULL + 2;
+        debug_assert_eq!(dst.len(), MAX_ROSTER_SLOTS * width);
+        for (s, row) in rs20.iter().enumerate() {
+            dst[s * width..(s + 1) * width].copy_from_slice(row);
+        }
+    } else if d_unit == D_UNIT_SPELLS {
         let rs16 = roster_static_of_16(roster, avail_me, avail_opp);
         let width = D_UNIT_SPELLS + 2;
         debug_assert_eq!(dst.len(), MAX_ROSTER_SLOTS * width);
@@ -853,8 +932,11 @@ impl T0Cache {
     ) -> Result<Self> {
         ensure!(path.is_file(), "missing T0 ONNX model: {}", path.display());
         ensure!(
-            d_unit == D_UNIT_LEGACY || d_unit == D_UNIT || d_unit == D_UNIT_SPELLS,
-            "unsupported T0 d_unit {d_unit} (supported: {D_UNIT_LEGACY}, {D_UNIT}, or {D_UNIT_SPELLS})"
+            d_unit == D_UNIT_LEGACY
+                || d_unit == D_UNIT
+                || d_unit == D_UNIT_SPELLS
+                || d_unit == D_UNIT_SPELLS_FULL,
+            "unsupported T0 d_unit {d_unit} (supported: {D_UNIT_LEGACY}, {D_UNIT}, {D_UNIT_SPELLS}, or {D_UNIT_SPELLS_FULL})"
         );
         let session = Session::builder()
             .map_err(|err| anyhow!("{err}"))?
@@ -1062,7 +1144,7 @@ impl T0Cache {
             let folded_slices = if self.arb_folded {
                 let n_final = ARB_FINAL_LUT_ROWS * self.c_hs;
                 let n_reinf = ARB_REINF_LUT_ROWS * self.c_hs;
-                let n_tbl16 = MAX_ROSTER_SLOTS * D_UNIT_PAD;
+                let n_tbl16 = MAX_ROSTER_SLOTS * d_unit_pad_for(self.d_unit);
                 let n_slot_fc = MAX_ROSTER_SLOTS * T0_SLOT_DIM;
                 let n_stat_b = MAX_ROSTER_SLOTS * 2;
                 let (_, f48) = outs["r_final48"].try_extract_tensor::<f16>().map_err(e)?;
@@ -2652,10 +2734,10 @@ fn ensure_tier2_folded_matches(
             .ok_or_else(|| anyhow!("compact tier2.onnx missing ut0_pack input"))?;
         if let ValueType::Tensor { shape, .. } = ut0.dtype() {
             if shape.len() == 2 && shape[1] > 0 {
-                let exp = ut0_pack_len(c_hs);
+                let exp = ut0_pack_len_for(c_hs, d_unit);
                 ensure!(
                     shape[1] as usize == exp,
-                    "compact tier2.onnx ut0_pack dim {} != expected {exp} for c_hs={c_hs}",
+                    "compact tier2.onnx ut0_pack dim {} != expected {exp} for c_hs={c_hs} d_unit={d_unit}",
                     shape[1]
                 );
             }
@@ -2711,9 +2793,10 @@ fn ensure_tier2_folded_matches(
         if let Some(utbl16_in) = sess.inputs().iter().find(|i| i.name() == "utbl16") {
             if let ValueType::Tensor { shape, .. } = utbl16_in.dtype() {
                 if shape.len() == 3 && shape[2] > 0 {
+                    let d_pad = d_unit_pad_for(d_unit);
                     ensure!(
-                        shape[2] as usize == D_UNIT_PAD,
-                        "tier2.onnx utbl16 feature dim {} != D_UNIT_PAD ({D_UNIT_PAD})",
+                        shape[2] as usize == d_pad,
+                        "tier2.onnx utbl16 feature dim {} != d_unit_pad ({d_pad})",
                         shape[2]
                     );
                 }
@@ -2779,7 +2862,12 @@ fn ensure_tier2_folded_matches(
     Ok(())
 }
 
-fn ensure_tier2_energy_matches(sess: &Session, c_hs: usize, n_scalars: usize) -> Result<()> {
+fn ensure_tier2_energy_matches(
+    sess: &Session,
+    c_hs: usize,
+    d_unit: usize,
+    n_scalars: usize,
+) -> Result<()> {
     for req in ["yh_base", "ut0_pack", "hidx", "nfinal", "nflags", "nreinf", "nscal"] {
         ensure!(
             sess.inputs().iter().any(|i| i.name() == req),
@@ -2814,7 +2902,7 @@ fn ensure_tier2_energy_matches(sess: &Session, c_hs: usize, n_scalars: usize) ->
     if let Some(ut0) = sess.inputs().iter().find(|i| i.name() == "ut0_pack") {
         if let ValueType::Tensor { shape, .. } = ut0.dtype() {
             if shape.len() == 2 && shape[1] > 0 {
-                let exp = ut0_pack_len(c_hs);
+                let exp = ut0_pack_len_for(c_hs, d_unit);
                 ensure!(
                     shape[1] as usize == exp,
                     "tier2_energy.onnx ut0_pack dim {} != expected {exp}",
@@ -2947,7 +3035,9 @@ fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
     let ns = cfg.n_scalars;
     let psn = cfg.per_side_necro;
     let sess = if cfg.arb_roster && cfg.arb_compact {
-        let p2 = |b: usize, t: usize, u: usize| tier2_profile_str_arb_compact(b, t, u, c, ns);
+        let p2 = |b: usize, t: usize, u: usize| {
+            tier2_profile_str_arb_compact_for(b, t, u, c, ns, d_unit)
+        };
         build_plain_session(
             cfg,
             "tier2.onnx",
@@ -2957,7 +3047,9 @@ fn build_plain_s2(cfg: &PlainSessionCfg) -> Result<Session> {
             p2(MAX_ROWS, MAX_TOTAL_KIDS, MAX_ROWS),
         )?
     } else if cfg.arb_roster && cfg.arb_folded {
-        let p2 = |b: usize, t: usize, u: usize| tier2_profile_str_arb_folded(b, t, u, c, ns);
+        let p2 = |b: usize, t: usize, u: usize| {
+            tier2_profile_str_arb_folded_for(b, t, u, c, ns, d_unit)
+        };
         build_plain_session(
             cfg,
             "tier2.onnx",
@@ -3007,8 +3099,9 @@ fn build_plain_s2e(cfg: &PlainSessionCfg) -> Result<Session> {
         "tier2_energy.onnx requested but model does not have split ehead"
     );
     let c = cfg.c;
+    let d_unit = cfg.d_unit;
     let ns = cfg.n_scalars;
-    let pe = |b: usize, u: usize| tier2_energy_profile_str(b, u, c, ns);
+    let pe = |b: usize, u: usize| tier2_energy_profile_str_for(b, u, c, ns, d_unit);
     let sess = build_plain_session(
         cfg,
         "tier2_energy.onnx",
@@ -3017,7 +3110,7 @@ fn build_plain_s2e(cfg: &PlainSessionCfg) -> Result<Session> {
         pe(64, 64),
         pe(MAX_ROWS, MAX_ROWS),
     )?;
-    ensure_tier2_energy_matches(&sess, cfg.c, cfg.n_scalars)?;
+    ensure_tier2_energy_matches(&sess, cfg.c, cfg.d_unit, cfg.n_scalars)?;
     Ok(sess)
 }
 
@@ -3688,12 +3781,23 @@ fn materialize_t2_arb_meta(
 
 /// Materialize gathered unique-turn `V3b` folded `f16` buffers (`ufinal48`, `ureinf48`,
 /// `utbl16`, `uslot_fc`, `ustat_b`) for `scratch.uniq_pos` when running without `HsCache`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn materialize_t2_arb_folded_meta(
     arb: &ArbBatch,
     c_hs: usize,
     scratch: &mut RunScratch,
 ) -> Result<()> {
+    materialize_t2_arb_folded_meta_for(arb, c_hs, D_UNIT, scratch)
+}
+
+fn materialize_t2_arb_folded_meta_for(
+    arb: &ArbBatch,
+    c_hs: usize,
+    d_unit: usize,
+    scratch: &mut RunScratch,
+) -> Result<()> {
     let nh = scratch.uniq_pos.len();
+    let d_pad = d_unit_pad_for(d_unit);
     let prep = |v: &mut Vec<f16>, need: usize| {
         v.clear();
         if v.capacity() < need {
@@ -3702,7 +3806,7 @@ fn materialize_t2_arb_folded_meta(
     };
     prep(&mut scratch.arb_ufinal48, nh * ARB_FINAL_LUT_ROWS * c_hs);
     prep(&mut scratch.arb_ureinf48, nh * ARB_REINF_LUT_ROWS * c_hs);
-    prep(&mut scratch.arb_utbl16, nh * MAX_ROSTER_SLOTS * D_UNIT_PAD);
+    prep(&mut scratch.arb_utbl16, nh * MAX_ROSTER_SLOTS * d_pad);
     prep(&mut scratch.arb_uslot_fc, nh * MAX_ROSTER_SLOTS * T0_SLOT_DIM);
     prep(&mut scratch.arb_ustat_b, nh * MAX_ROSTER_SLOTS * 2);
     for &pos in &scratch.uniq_pos {
@@ -3720,15 +3824,16 @@ fn materialize_t2_arb_folded_meta(
     Ok(())
 }
 
-/// Materialize gathered unique-turn Wave-1 compact `ut0_pack` buffer (`U * ut0_pack_len(c_hs)`)
+/// Materialize gathered unique-turn Wave-1 compact `ut0_pack` buffer (`U * ut0_pack_len_for(c_hs, d_unit)`)
 /// for `scratch.uniq_pos` when running without `HsCache` (or plain/CPU `s2`/`s2e`).
-fn materialize_t2_arb_compact_meta(
+fn materialize_t2_arb_compact_meta_for(
     arb: &ArbBatch,
     c_hs: usize,
+    d_unit: usize,
     scratch: &mut RunScratch,
 ) -> Result<()> {
     let nh = scratch.uniq_pos.len();
-    let need = nh * ut0_pack_len(c_hs);
+    let need = nh * ut0_pack_len_for(c_hs, d_unit);
     scratch.arb_ut0_pack.clear();
     if scratch.arb_ut0_pack.capacity() < need {
         scratch
@@ -3840,9 +3945,9 @@ fn run_plain_s2_arb_range(
     };
     materialize_t2_h(b, c, true, scratch);
     if arb_compact {
-        materialize_t2_arb_compact_meta(arb, c, scratch)?;
+        materialize_t2_arb_compact_meta_for(arb, c, d_unit, scratch)?;
     } else if arb_folded {
-        materialize_t2_arb_folded_meta(arb, c, scratch)?;
+        materialize_t2_arb_folded_meta_for(arb, c, d_unit, scratch)?;
     } else {
         materialize_t2_arb_meta(arb, d_unit, per_side_necro, spells, scratch);
     }
@@ -3857,7 +3962,7 @@ fn run_plain_s2_arb_range(
         ))
         .map_err(e)?;
         let ut0_pack = TensorRef::from_array_view((
-            [u, ut0_pack_len(c) as i64],
+            [u, ut0_pack_len_for(c, d_unit) as i64],
             scratch.arb_ut0_pack.as_slice(),
         ))
         .map_err(e)?;
@@ -3954,7 +4059,7 @@ fn run_plain_s2_arb_range(
             ))
             .map_err(e)?;
             let utbl16 = TensorRef::from_array_view((
-                [u, MAX_ROSTER_SLOTS as i64, D_UNIT_PAD as i64],
+                [u, MAX_ROSTER_SLOTS as i64, d_unit_pad_for(d_unit) as i64],
                 scratch.arb_utbl16.as_slice(),
             ))
             .map_err(e)?;
@@ -4134,6 +4239,7 @@ fn run_plain_s2_arb_range(
 fn run_plain_s2e_arb_range(
     s2e: &mut Session,
     c: usize,
+    d_unit: usize,
     b: &Batch,
     arb: &ArbBatch,
     r0: usize,
@@ -4145,7 +4251,7 @@ fn run_plain_s2e_arb_range(
     let ns = b.stride_scalars();
     let (nh, _, _) = prepare_t2_range_trunks_only(b, r0, r1, 0, scratch);
     materialize_t2_h(b, c, true, scratch);
-    materialize_t2_arb_compact_meta(arb, c, scratch)?;
+    materialize_t2_arb_compact_meta_for(arb, c, d_unit, scratch)?;
     f32_to_f16_vec(&b.nscal[r0 * ns..r1 * ns], &mut scratch.nscal_f16);
     let n = cn as i64;
     let u = nh as i64;
@@ -4155,7 +4261,7 @@ fn run_plain_s2e_arb_range(
     ))
     .map_err(e)?;
     let ut0_pack = TensorRef::from_array_view((
-        [u, ut0_pack_len(c) as i64],
+        [u, ut0_pack_len_for(c, d_unit) as i64],
         scratch.arb_ut0_pack.as_slice(),
     ))
     .map_err(e)?;
@@ -4241,9 +4347,9 @@ fn run_plain_s2_arb_split_row(
     scratch.hidx.push(0);
     materialize_t2_h(b, c, true, scratch);
     if arb_compact {
-        materialize_t2_arb_compact_meta(arb, c, scratch)?;
+        materialize_t2_arb_compact_meta_for(arb, c, d_unit, scratch)?;
     } else if arb_folded {
-        materialize_t2_arb_folded_meta(arb, c, scratch)?;
+        materialize_t2_arb_folded_meta_for(arb, c, d_unit, scratch)?;
     } else {
         materialize_t2_arb_meta(arb, d_unit, per_side_necro, spells, scratch);
     }
@@ -4281,7 +4387,7 @@ fn run_plain_s2_arb_split_row(
             ))
             .map_err(e)?;
             let ut0_pack = TensorRef::from_array_view((
-                [1i64, ut0_pack_len(c) as i64],
+                [1i64, ut0_pack_len_for(c, d_unit) as i64],
                 scratch.arb_ut0_pack.as_slice(),
             ))
             .map_err(e)?;
@@ -4386,7 +4492,7 @@ fn run_plain_s2_arb_split_row(
                 ))
                 .map_err(e)?;
                 let utbl16 = TensorRef::from_array_view((
-                    [1i64, MAX_ROSTER_SLOTS as i64, D_UNIT_PAD as i64],
+                    [1i64, MAX_ROSTER_SLOTS as i64, d_unit_pad_for(d_unit) as i64],
                     scratch.arb_utbl16.as_slice(),
                 ))
                 .map_err(e)?;
@@ -4644,6 +4750,7 @@ fn run_t2_arb_energy(
     plain: &mut PlainSessions,
     mut g: Option<&mut Graphs>,
     c: usize,
+    d_unit: usize,
     b: &Batch,
     arb: &ArbBatch,
     scratch: &mut RunScratch,
@@ -4669,7 +4776,7 @@ fn run_t2_arb_energy(
     let mut r0 = 0usize;
     while r0 < n2 {
         let r1 = (r0 + MAX_ROWS).min(n2);
-        run_plain_s2e_arb_range(s2e, c, b, arb, r0, r1, scratch)?;
+        run_plain_s2e_arb_range(s2e, c, d_unit, b, arb, r0, r1, scratch)?;
         r0 = r1;
     }
     Ok(())
@@ -4736,9 +4843,9 @@ fn run_t2_arb_expand(
     } else if single_fits {
         materialize_t2_h(b, c, true, scratch);
         if arb_compact {
-            materialize_t2_arb_compact_meta(arb, c, scratch)?;
+            materialize_t2_arb_compact_meta_for(arb, c, d_unit, scratch)?;
         } else if arb_folded {
-            materialize_t2_arb_folded_meta(arb, c, scratch)?;
+            materialize_t2_arb_folded_meta_for(arb, c, d_unit, scratch)?;
         } else {
             materialize_t2_arb_meta(arb, d_unit, per_side_necro, is_spells_model(b.stride_scalars()), scratch);
         }
@@ -5042,7 +5149,7 @@ fn run_batch(
                     ensure_len(&mut scratch.out_logit, 0, 0.0);
                     ensure_len(&mut scratch.out_value, 0, 0.0);
                     let t_run = Instant::now();
-                    run_t2_arb_energy(plain, g, c, b, arb, scratch)?;
+                    run_t2_arb_energy(plain, g, c, d_unit, b, arb, scratch)?;
                     RUN_PROF[7].fetch_add(t_run.elapsed().as_nanos() as u64, Relaxed);
                 } else if !b.kids_len.contains(&0) {
                     // 100% expand batch: route exclusively to kid-only `tier2.onnx`.
@@ -5086,7 +5193,7 @@ fn run_batch(
                     let sub_en = extract_arb_t2_sub_batch(b, arb, &energy_rows, false);
                     let sub_en_arb = sub_en.arb.as_ref().expect("sub energy arb");
                     let t_e = Instant::now();
-                    let res_e = run_t2_arb_energy(plain, g.as_deref_mut(), c, &sub_en, sub_en_arb, scratch);
+                    let res_e = run_t2_arb_energy(plain, g.as_deref_mut(), c, d_unit, &sub_en, sub_en_arb, scratch);
                     RUN_PROF[7].fetch_add(t_e.elapsed().as_nanos() as u64, Relaxed);
                     if let Err(err) = res_e {
                         swap(&mut energy_rows, &mut scratch.split_energy_rows);
@@ -7890,16 +7997,16 @@ impl Graphs {
         };
         let p2 = |b: usize, t: usize, u: usize| {
             if arb_roster && arb_compact {
-                tier2_profile_str_arb_compact(b, t, u, c, n_scalars)
+                tier2_profile_str_arb_compact_for(b, t, u, c, n_scalars, d_unit)
             } else if arb_roster && arb_folded {
-                tier2_profile_str_arb_folded(b, t, u, c, n_scalars)
+                tier2_profile_str_arb_folded_for(b, t, u, c, n_scalars, d_unit)
             } else if arb_roster {
                 tier2_profile_str_arb(b, t, u, c, n_scalars, d_unit, per_side_necro)
             } else {
                 tier2_profile_str(b, t, u, c, true, n_scalars)
             }
         };
-        let p2e = |b: usize, u: usize| tier2_energy_profile_str(b, u, c, n_scalars);
+        let p2e = |b: usize, u: usize| tier2_energy_profile_str_for(b, u, c, n_scalars, d_unit);
         let cuda = Cuda::load()?;
         let one = one_stream();
         let st = one.then_some(cuda.stream as usize);
@@ -8117,7 +8224,7 @@ impl Graphs {
                     opts,
                 )?
             };
-            ensure_tier2_energy_matches(&sess, c, n_scalars)?;
+            ensure_tier2_energy_matches(&sess, c, d_unit, n_scalars)?;
             Ok(sess)
         };
         let mk1_idx = |idx: usize| -> Result<Session> { mk1_idx_opts(idx, None, None) };
@@ -8273,7 +8380,7 @@ impl Graphs {
                 off += take;
             }
             let arb_shared = if arb_roster && arb_compact {
-                let pack_dim = ut0_pack_len(c);
+                let pack_dim = ut0_pack_len_for(c, d_unit);
                 let mut ut0_pack =
                     Tensor::<f16>::new(&sh_alloc, [hs_slots, pack_dim]).map_err(e)?;
                 let ut0_pack_ptr = ut0_pack.data_ptr_mut() as usize;
@@ -8295,7 +8402,8 @@ impl Graphs {
             } else if arb_roster && arb_folded {
                 let n_final = ARB_FINAL_LUT_ROWS * c;
                 let n_reinf = ARB_REINF_LUT_ROWS * c;
-                let n_tbl16 = MAX_ROSTER_SLOTS * D_UNIT_PAD;
+                let d_pad = d_unit_pad_for(d_unit);
+                let n_tbl16 = MAX_ROSTER_SLOTS * d_pad;
                 let n_slot_fc = MAX_ROSTER_SLOTS * T0_SLOT_DIM;
                 let n_stat_b = MAX_ROSTER_SLOTS * 2;
                 let mut ufinal48 =
@@ -8303,7 +8411,7 @@ impl Graphs {
                 let mut ureinf48 =
                     Tensor::<f16>::new(&sh_alloc, [hs_slots, ARB_REINF_LUT_ROWS, c]).map_err(e)?;
                 let mut utbl16 =
-                    Tensor::<f16>::new(&sh_alloc, [hs_slots, MAX_ROSTER_SLOTS, D_UNIT_PAD])
+                    Tensor::<f16>::new(&sh_alloc, [hs_slots, MAX_ROSTER_SLOTS, d_pad])
                         .map_err(e)?;
                 let mut uslot_fc =
                     Tensor::<f16>::new(&sh_alloc, [hs_slots, MAX_ROSTER_SLOTS, T0_SLOT_DIM])
@@ -8683,19 +8791,20 @@ impl Graphs {
                 keep.push(hs.into_dyn());
                 dev.hs = hs_ptr;
                 if arb_roster && arb_compact {
-                    let pack_dim = ut0_pack_len(c);
+                    let pack_dim = ut0_pack_len_for(c, d_unit);
                     let mut ut0_pack = Tensor::<f16>::new(&alloc, [b, pack_dim]).map_err(e)?;
                     dev.ut0_pack = ut0_pack.data_ptr_mut() as usize;
                     cuda.h2d(dev.ut0_pack, &vec![f16::ZERO; b * pack_dim])?;
                     bind.bind_input("ut0_pack", &ut0_pack).map_err(e)?;
                     keep.push(ut0_pack.into_dyn());
                 } else if arb_roster && arb_folded {
+                    let d_pad = d_unit_pad_for(d_unit);
                     let mut ufinal48 =
                         Tensor::<f16>::new(&alloc, [b, ARB_FINAL_LUT_ROWS, c]).map_err(e)?;
                     let mut ureinf48 =
                         Tensor::<f16>::new(&alloc, [b, ARB_REINF_LUT_ROWS, c]).map_err(e)?;
                     let mut utbl16 =
-                        Tensor::<f16>::new(&alloc, [b, MAX_ROSTER_SLOTS, D_UNIT_PAD]).map_err(e)?;
+                        Tensor::<f16>::new(&alloc, [b, MAX_ROSTER_SLOTS, d_pad]).map_err(e)?;
                     let mut uslot_fc =
                         Tensor::<f16>::new(&alloc, [b, MAX_ROSTER_SLOTS, T0_SLOT_DIM])
                             .map_err(e)?;
@@ -8708,7 +8817,7 @@ impl Graphs {
                     dev.ustat_b = ustat_b.data_ptr_mut() as usize;
                     cuda.h2d(dev.ufinal48, &vec![f16::ZERO; b * ARB_FINAL_LUT_ROWS * c])?;
                     cuda.h2d(dev.ureinf48, &vec![f16::ZERO; b * ARB_REINF_LUT_ROWS * c])?;
-                    cuda.h2d(dev.utbl16, &vec![f16::ZERO; b * MAX_ROSTER_SLOTS * D_UNIT_PAD])?;
+                    cuda.h2d(dev.utbl16, &vec![f16::ZERO; b * MAX_ROSTER_SLOTS * d_pad])?;
                     cuda.h2d(
                         dev.uslot_fc,
                         &vec![f16::ZERO; b * MAX_ROSTER_SLOTS * T0_SLOT_DIM],
@@ -8976,7 +9085,7 @@ impl Graphs {
                 }
                 sh_buf.cap
             } else {
-                let pack_dim = ut0_pack_len(c);
+                let pack_dim = ut0_pack_len_for(c, d_unit);
                 let mut hs = Tensor::<f16>::new(&alloc, [b, c, MAPN, MAPN]).map_err(e)?;
                 let mut ut0_pack = Tensor::<f16>::new(&alloc, [b, pack_dim]).map_err(e)?;
                 dev.hs = hs.data_ptr_mut() as usize;
@@ -9916,6 +10025,7 @@ impl Graphs {
         dev: &GraphDev,
         hw: usize,
         c_hs: usize,
+        d_unit: usize,
         b: &Batch,
         arb: &ArbBatch,
         t1_h: &[Trunk],
@@ -9944,7 +10054,7 @@ impl Graphs {
             cu,
             ups,
             dev.utbl16,
-            MAX_ROSTER_SLOTS * D_UNIT_PAD,
+            MAX_ROSTER_SLOTS * d_unit_pad_for(d_unit),
             |pos| folded_of(pos).tbl16.as_slice(),
         )?;
         Self::upload_f16_runs(
@@ -9970,6 +10080,7 @@ impl Graphs {
         dev: &GraphDev,
         hw: usize,
         c_hs: usize,
+        d_unit: usize,
         b: &Batch,
         arb: &ArbBatch,
         t1_h: &[Trunk],
@@ -9981,7 +10092,7 @@ impl Graphs {
             );
         }
         Self::upload_hs_misses(cu, ups, dev.hs, hw, b, t1_h)?;
-        let pack_dim = ut0_pack_len(c_hs);
+        let pack_dim = ut0_pack_len_for(c_hs, d_unit);
         Self::upload_f16_runs(cu, ups, dev.ut0_pack, pack_dim, |pos| {
             arb.turn_meta[pos]
                 .t0
@@ -10252,6 +10363,7 @@ impl Graphs {
                             &g.dev,
                             hw,
                             c_hs,
+                            self.d_unit,
                             b,
                             arb,
                             &scratch.out_h,
@@ -10289,7 +10401,7 @@ impl Graphs {
             } else {
                 let _ = prepare_t2_range_trunks_only(b, r0, r1, 0, scratch);
                 materialize_t2_h(b, c_hs, true, scratch);
-                materialize_t2_arb_compact_meta(arb, c_hs, scratch)?;
+                materialize_t2_arb_compact_meta_for(arb, c_hs, self.d_unit, scratch)?;
                 let g = &mut self.g2e[idx];
                 let cu = &self.cuda;
                 cu.h2d(g.dev.hs, &scratch.h)?;
@@ -10460,6 +10572,7 @@ impl Graphs {
                         &g.dev,
                         hw,
                         c_hs,
+                        d_unit,
                         b,
                         arb,
                         &scratch.out_h,
@@ -10471,6 +10584,7 @@ impl Graphs {
                         &g.dev,
                         hw,
                         c_hs,
+                        d_unit,
                         b,
                         arb,
                         &scratch.out_h,
@@ -10779,9 +10893,9 @@ impl Graphs {
                 }
                 materialize_t2_h(b, self.c, true, scratch);
                 if self.arb_compact {
-                    materialize_t2_arb_compact_meta(arb, self.c, scratch)?;
+                    materialize_t2_arb_compact_meta_for(arb, self.c, self.d_unit, scratch)?;
                 } else if self.arb_folded {
-                    materialize_t2_arb_folded_meta(arb, self.c, scratch)?;
+                    materialize_t2_arb_folded_meta_for(arb, self.c, self.d_unit, scratch)?;
                 } else {
                     materialize_t2_arb_meta(
                         arb,
@@ -10806,9 +10920,9 @@ impl Graphs {
             scratch.hidx.push(0);
             materialize_t2_h(b, self.c, true, scratch);
             if self.arb_compact {
-                materialize_t2_arb_compact_meta(arb, self.c, scratch)?;
+                materialize_t2_arb_compact_meta_for(arb, self.c, self.d_unit, scratch)?;
             } else if self.arb_folded {
-                materialize_t2_arb_folded_meta(arb, self.c, scratch)?;
+                materialize_t2_arb_folded_meta_for(arb, self.c, self.d_unit, scratch)?;
             } else {
                 materialize_t2_arb_meta(
                     arb,
@@ -11608,8 +11722,11 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         .map(|v| v as usize)
         .unwrap_or(D_UNIT_LEGACY);
     ensure!(
-        d_unit == D_UNIT_LEGACY || d_unit == D_UNIT || d_unit == D_UNIT_SPELLS,
-        "unsupported d_unit {d_unit} in {} (supported: {D_UNIT_LEGACY}, {D_UNIT}, or {D_UNIT_SPELLS})",
+        d_unit == D_UNIT_LEGACY
+            || d_unit == D_UNIT
+            || d_unit == D_UNIT_SPELLS
+            || d_unit == D_UNIT_SPELLS_FULL,
+        "unsupported d_unit {d_unit} in {} (supported: {D_UNIT_LEGACY}, {D_UNIT}, {D_UNIT_SPELLS}, or {D_UNIT_SPELLS_FULL})",
         dir.display()
     );
     let lview_v2 = arb_roster
@@ -11667,7 +11784,11 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
             dir.display()
         );
         let default_ls = if ns == N_GLOBAL_SCALARS_S50 {
-            NET_SLOTS_ARB_K98
+            if d_unit >= D_UNIT_SPELLS_FULL {
+                NET_SLOTS_ARB_K104
+            } else {
+                NET_SLOTS_ARB_K98
+            }
         } else if ns == N_GLOBAL_SCALARS_S36 {
             NET_SLOTS_ARB_K73
         } else {
@@ -11685,25 +11806,26 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
                     | (N_GLOBAL_SCALARS_S22, NET_SLOTS_ARB_K67)
                     | (N_GLOBAL_SCALARS_S36, NET_SLOTS_ARB_K73)
                     | (N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K98)
+                    | (N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K104)
             ),
-            "unsupported arb_roster (n_global_scalars={ns}, lv_slots={ls}) in {} (supported: (18, 67), (22, 67), (36, 73), (50, 98))",
+            "unsupported arb_roster (n_global_scalars={ns}, lv_slots={ls}) in {} (supported: (18, 67), (22, 67), (36, 73), (50, 98), (50, 104))",
             dir.display()
         );
         if ns == N_GLOBAL_SCALARS_S50 {
             ensure!(
-                d_unit == D_UNIT_SPELLS,
-                "s50/k98 spells model requires d_unit={D_UNIT_SPELLS} in {} (got {d_unit})",
+                d_unit == D_UNIT_SPELLS || d_unit == D_UNIT_SPELLS_FULL,
+                "s50 spells model requires d_unit in {{{D_UNIT_SPELLS}, {D_UNIT_SPELLS_FULL}}} in {} (got {d_unit})",
                 dir.display()
             );
             ensure!(
                 arb_compact,
-                "s50/k98 spells model requires arb_compact=true in {}",
+                "s50 spells model requires arb_compact=true in {}",
                 dir.display()
             );
         } else {
             ensure!(
-                d_unit != D_UNIT_SPELLS,
-                "d_unit={D_UNIT_SPELLS} requires n_global_scalars={N_GLOBAL_SCALARS_S50} in {} (got {ns})",
+                d_unit != D_UNIT_SPELLS && d_unit != D_UNIT_SPELLS_FULL,
+                "d_unit={d_unit} requires n_global_scalars={N_GLOBAL_SCALARS_S50} in {} (got {ns})",
                 dir.display()
             );
         }
@@ -12905,11 +13027,11 @@ pub(crate) fn check_arb_spells_compat(
     if n_scalars < N_GLOBAL_SCALARS_S50 {
         ensure!(
             !base.spells_enabled
-                && !stage.is_spell_stage()
+                && !stage.is_joint_stage()
                 && !base.necros[0].def.is_inf_mana()
                 && !base.necros[1].def.is_inf_mana(),
             "model s{n_scalars} cannot evaluate spells_enabled / spell-stage / inf_mana state \
-             (spells_enabled={}, stage={:?}, necros=({}, {})); requires s50/k98/d16",
+             (spells_enabled={}, stage={:?}, necros=({}, {})); requires s50/k98|k104",
             base.spells_enabled,
             stage,
             base.necros[0].name(),
@@ -15224,7 +15346,11 @@ mod tests {
                     Stage::Fates => cur.enemies[cur.idx],
                     Stage::Moves | Stage::PickNecro => cur.friends[cur.idx],
                     Stage::Spawns => cur.spawn_cells[cur.idx],
-                    Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => 0,
+                    Stage::Terminal
+            | Stage::EndDurations
+            | Stage::CardSettlement
+            | Stage::PostCombatBoard
+            | Stage::CombatSpells => 0,
                 };
                 // Mix normal multi-kid rows and 0-kid decl rows (fv=2).
                 let slots: Vec<(u8, u8)> = if ni % 7 == 6 {
@@ -18817,7 +18943,11 @@ mod tests {
                     Stage::Fates => cur.enemies[cur.idx],
                     Stage::Moves | Stage::PickNecro => cur.friends[cur.idx],
                     Stage::Spawns => cur.spawn_cells[cur.idx],
-                    Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => break,
+                    Stage::Terminal
+                    | Stage::EndDurations
+                    | Stage::CardSettlement
+                    | Stage::PostCombatBoard
+                    | Stage::CombatSpells => break,
                 };
                 let slots: Vec<(u8, u8)> = kids.iter().map(|&ch| (cell, ch)).collect();
                 let req13 = ExpandReq {
@@ -19182,7 +19312,11 @@ mod tests {
                     Stage::Fates => cur.enemies[cur.idx],
                     Stage::Moves | Stage::PickNecro => cur.friends[cur.idx],
                     Stage::Spawns => cur.spawn_cells[cur.idx],
-                    Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => break,
+                    Stage::Terminal
+                    | Stage::EndDurations
+                    | Stage::CardSettlement
+                    | Stage::PostCombatBoard
+                    | Stage::CombatSpells => break,
                 };
                 let slots: Vec<(u8, u8)> = kids.iter().take(8).map(|&ch| (cell, ch)).collect();
                 let req18 = ExpandReq {
@@ -19785,7 +19919,11 @@ mod tests {
                 Stage::Fates => root.enemies[root.idx],
                 Stage::Moves | Stage::PickNecro => root.friends[root.idx],
                 Stage::Spawns => root.spawn_cells[root.idx],
-                Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => continue,
+                Stage::Terminal
+                | Stage::EndDurations
+                | Stage::CardSettlement
+                | Stage::PostCombatBoard
+                | Stage::CombatSpells => continue,
             };
             let slots: Vec<(u8, u8)> = kids.iter().take(6).map(|&ch| (cell, ch)).collect();
             let reqs_leg = [
@@ -20292,7 +20430,11 @@ mod spells_wave1_tests {
             Stage::Fates => root.enemies[root.idx],
             Stage::Moves | Stage::PickNecro => root.friends[root.idx],
             Stage::Spawns => root.spawn_cells[root.idx],
-            Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => 0,
+            Stage::Terminal
+            | Stage::EndDurations
+            | Stage::CardSettlement
+            | Stage::PostCombatBoard
+            | Stage::CombatSpells => 0,
         };
         let slots: Vec<(u8, u8)> = opts.iter().take(6).map(|&ch| (cell, ch)).collect();
         let reqs36 = [
@@ -20387,5 +20529,547 @@ mod spells_wave1_tests {
             ed_slots.len(),
             cs_slots.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod spells_full46_tests {
+    use std::env::{set_var, temp_dir, var as env_var};
+    use std::fs::{create_dir_all, read_to_string, remove_dir_all, write as fs_write};
+    use std::path::PathBuf;
+    use std::process::{id as process_id, Command};
+
+    use serde_json::{from_str as json_from_str, json, Value as JsonValue};
+
+    use super::{
+        check_arb_spells_compat, parse_model_meta, trt_cache_name_ext, ut0_pack_len_for,
+        ArbBaseLru, OrtLatticeEval, D_UNIT_SPELLS, D_UNIT_SPELLS_FULL, NET_SLOTS_ARB_K104,
+        NET_SLOTS_ARB_K98, N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50,
+    };
+    use crate::bitboard::bit;
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::lattice::{ExpandReq, LatticeEval};
+    use crate::lview::{
+        arb_node_inputs, arb_turn_inputs, necro_vecs_of_20, net_slot_for, roster_static_of_20,
+        roster_tbl_of_20,
+    };
+    use crate::map::{idx, N, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, WAVE2_SPELL_MASK};
+    use crate::steps::{
+        Stage, StepState, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SPELL_PHASE_S0_ALT_CARD,
+    };
+    use crate::units::{TerrainKind, Unit, NECRO_BASIC, NECRO_MANA, NUM_BUYABLE};
+
+    #[test]
+    fn s50_k104_d20_meta_trt_key_ut0_pack_terrain_lru_and_fail_fast() {
+        let td = temp_dir().join(format!("minions_full46_meta_{}", process_id()));
+        let _ = remove_dir_all(&td);
+        create_dir_all(&td).unwrap();
+        let meta_json = r#"{
+            "c_trunk": 128,
+            "arb_roster": true,
+            "arb_folded": true,
+            "arb_compact": true,
+            "per_side_necro": true,
+            "adv_necro_sel": true,
+            "lview": true,
+            "lview_v2": true,
+            "c_hs": 48,
+            "n_global_scalars": 50,
+            "lv_slots": 104,
+            "d_unit": 20,
+            "spells_enabled": true,
+            "sparse_planes": 26
+        }"#;
+        fs_write(td.join("lattice.json"), meta_json).unwrap();
+        let meta = parse_model_meta(&td).unwrap();
+        assert!(meta.arb_roster && meta.arb_compact);
+        assert_eq!(meta.n_scalars, N_GLOBAL_SCALARS_S50);
+        assert_eq!(meta.lv_slots, NET_SLOTS_ARB_K104);
+        assert_eq!(meta.d_unit, D_UNIT_SPELLS_FULL);
+        let _ = remove_dir_all(&td);
+
+        // Isolated TRT cache key includes `_s50_k104_d20`.
+        let k98 = trt_cache_name_ext(
+            "tier2",
+            26,
+            N_GLOBAL_SCALARS_S50,
+            NET_SLOTS_ARB_K98,
+            true,
+            false,
+            true,
+            48,
+            D_UNIT_SPELLS,
+        );
+        let k104 = trt_cache_name_ext(
+            "tier2",
+            26,
+            N_GLOBAL_SCALARS_S50,
+            NET_SLOTS_ARB_K104,
+            true,
+            false,
+            true,
+            48,
+            D_UNIT_SPELLS_FULL,
+        );
+        assert_ne!(k98, k104);
+        assert!(k104.contains("_s50_k104_d20"), "got {k104}");
+
+        // ut0_pack_len_for switches cleanly between 1200 (d<=16) and 1392 (d>16).
+        assert_eq!(ut0_pack_len_for(48, D_UNIT_SPELLS), 75 * 48 + 1200);
+        assert_eq!(ut0_pack_len_for(48, D_UNIT_SPELLS_FULL), 75 * 48 + 1392);
+
+        // Fail-fast rejects PostCombatBoard & CombatSpells on s36 and accepts on s50.
+        let s_plain = MinionsState::with_bid(2);
+        let s_spells = MinionsState::with_bid(2).with_spells_wave1(11);
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, &s_plain, Stage::PostCombatBoard).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, &s_plain, Stage::CombatSpells).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, &s_spells, Stage::PostCombatBoard).is_ok());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, &s_spells, Stage::CombatSpells).is_ok());
+
+        // ArbBaseLru isolates differing (terrains, blockades).
+        let mut lru = ArbBaseLru::default();
+        let mut s_a = MinionsState::with_bid(2).with_spells_wave1(17);
+        let mut s_b = s_a.clone();
+        s_b.spells.as_deref_mut().unwrap().terrains[TerrainKind::Firestorm as usize] = idx(1, 1);
+        let mut s_c = s_a.clone();
+        s_c.spells.as_deref_mut().unwrap().blockades[0] |= bit(idx(2, 2));
+        assert!(!lru.get_or_insert(&s_a).1);
+        assert!(!lru.get_or_insert(&s_b).1);
+        assert!(!lru.get_or_insert(&s_c).1);
+        assert!(lru.get_or_insert(&s_a).1);
+        assert!(lru.get_or_insert(&s_b).1);
+        assert!(lru.get_or_insert(&s_c).1);
+        // Keep s_a mutable check clean.
+        s_a.spells.as_deref_mut().unwrap().blockades[0] |= bit(idx(2, 2));
+        assert!(lru.get_or_insert(&s_a).1);
+    }
+
+    #[test]
+    fn cpu_ort_full46_s50_k104_d20_dur21_flags8_parity() {
+        // Export a small Full-46 (s50/k104/d20/dur21/flags8) model via python/minions_lattice_learner.py
+        // and verify Rust CPU ORT (`OrtLatticeEval`) matches PyTorch eager within `< 1e-4` across
+        // `t0`, `tier1`, `tier2` (including `PostCombatBoard`, `EndDurations`, `S0_ALT_CARD`, `k104`,
+        // `dur21` with terrains/blockades), and `tier2_energy`!
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .expect("repo root")
+            .to_path_buf();
+        let venv_candidates = [
+            repo_root.join("python/.venv/bin/python"),
+            PathBuf::from("/home/matir/playground/python/.venv/bin/python"),
+        ];
+        let py_bin = venv_candidates
+            .into_iter()
+            .find(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from("python3"));
+        let td = temp_dir().join(format!("minions_full46_ort_parity_{}", process_id()));
+        let _ = remove_dir_all(&td);
+        create_dir_all(&td).unwrap();
+
+        // Build a rich Wave-2 position with terrains, blockades, NECRO_MANA, and S0_ALT_CARD.
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_MANA, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.money = [3, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(1, 0) as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[idx(4, 4) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[idx(4, 3) as usize] = encode_cell(1, Unit::GHOST);
+        let mut sp = SpellState::empty_hands(WAVE2_SPELL_MASK, false, 0x1357);
+        sp.mana = 1;
+        sp.terrains[TerrainKind::Firestorm as usize] = idx(2, 2);
+        sp.terrains[TerrainKind::Flood as usize] = idx(3, 2);
+        sp.blockades[0] |= bit(idx(2, 2)) | bit(idx(2, 3));
+        {
+            let c = sp.cold_mut();
+            c.hands[0][SpellId::RaiseZombie as usize] = 1;
+            c.hands[0][SpellId::Shield as usize] = 1;
+            c.hands[0][SpellId::Weaken as usize] = 1;
+            c.hands[1][SpellId::Drain as usize] = 1;
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+
+        let mut root = StepState::begin(&s, 17);
+        root.allow_exile = true;
+        let mut st_pcb = root.clone();
+        while st_pcb.stage == Stage::Fates {
+            let c = st_pcb.undecided()[0];
+            let w = *st_pcb.witness();
+            st_pcb = st_pcb.lattice_child_at(Some(c), 0, w);
+        }
+        assert_eq!(st_pcb.stage, Stage::PostCombatBoard);
+        let pcb_slots: Vec<(u8, u8)> = st_pcb
+            .spell_options()
+            .into_iter()
+            .take(8)
+            .map(|(ch, c)| (c, ch))
+            .collect();
+        let st_ed = st_pcb
+            .spell_child(PCB_NECRO_BASE_CHOICE, idx(0, 0))
+            .spell_child(Unit::SKELETON.0, idx(1, 0))
+            .spell_child(Unit::ZOMBIE.0, idx(0, 1))
+            .spell_child(PCB_DONE_CHOICE, 0);
+        assert_eq!(st_ed.stage, Stage::EndDurations);
+        let ed_slots: Vec<(u8, u8)> = st_ed
+            .spell_options()
+            .into_iter()
+            .take(6)
+            .map(|(ch, c)| (c, ch))
+            .collect();
+        let st_s0 = st_ed.spell_child(0, 0);
+        assert_eq!(st_s0.stage, Stage::CardSettlement);
+        assert_eq!(st_s0.spell_phase, SPELL_PHASE_S0_ALT_CARD);
+        let s0_slots: Vec<(u8, u8)> = st_s0
+            .spell_options()
+            .into_iter()
+            .map(|(ch, c)| (c, ch))
+            .collect();
+        let mut st_cs = st_pcb.clone();
+        st_cs.stage = Stage::CombatSpells;
+        // Exercise Full-46 k104 extra slots 98..=103 (`choice = 1..=6` on CombatSpells) + slot 75.
+        let cs_slots: Vec<(u8, u8)> = vec![
+            (0, 0),
+            (idx(2, 2), 1),
+            (idx(2, 2), 2),
+            (idx(3, 2), 3),
+            (idx(3, 3), 4),
+            (idx(1, 2), 5),
+            (idx(4, 3), 6),
+        ];
+
+        // Serialize the exact Rust-encoded inputs so Python evaluates the identical tensors in PyTorch!
+        let ti = arb_turn_inputs(&root.base);
+        let rstat = roster_static_of_20(root.base.roster, root.base.avail[0], root.base.avail[1]);
+        let rtbl = roster_tbl_of_20(root.base.roster);
+        let rnecro = necro_vecs_of_20(&root.base);
+        let ni_pcb = arb_node_inputs(&st_pcb);
+        let ni_ed = arb_node_inputs(&st_ed);
+        let ni_s0 = arb_node_inputs(&st_s0);
+        let ni_cs = arb_node_inputs(&st_cs);
+        let enc_slots = |stage: Stage, slots: &[(u8, u8)]| -> Vec<(usize, usize)> {
+            slots
+                .iter()
+                .map(|&(cell, ch)| {
+                    (
+                        cell as usize,
+                        net_slot_for(NET_SLOTS_ARB_K104, stage, ch) as usize,
+                    )
+                })
+                .collect()
+        };
+        let payload = json!({
+            "board_n": N,
+            "rstat": rstat,
+            "rtbl": rtbl,
+            "rnecro": rnecro,
+            "rboard": ti.rboard.to_vec(),
+            "rterr": ti.rterr.to_vec(),
+            "rscal": ti.rscal.to_vec(),
+            "rreinf": ti.rreinf.to_vec(),
+            "rspell": ti.rspell.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+            "rdur": ti.rdur.iter().map(|c| c.to_vec()).collect::<Vec<_>>(),
+            "nodes": [
+                {
+                    "nfinal": ni_pcb.nfinal.to_vec(),
+                    "nflags": ni_pcb.nflags.to_vec(),
+                    "nscal": ni_pcb.nscal.to_vec(),
+                    "nreinf": ni_pcb.nreinf.to_vec(),
+                    "nspell": ni_pcb.nspell.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "ndur": ni_pcb.ndur.iter().map(|c| c.to_vec()).collect::<Vec<_>>(),
+                    "kids": enc_slots(st_pcb.stage, &pcb_slots),
+                },
+                {
+                    "nfinal": ni_ed.nfinal.to_vec(),
+                    "nflags": ni_ed.nflags.to_vec(),
+                    "nscal": ni_ed.nscal.to_vec(),
+                    "nreinf": ni_ed.nreinf.to_vec(),
+                    "nspell": ni_ed.nspell.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "ndur": ni_ed.ndur.iter().map(|c| c.to_vec()).collect::<Vec<_>>(),
+                    "kids": enc_slots(st_ed.stage, &ed_slots),
+                },
+                {
+                    "nfinal": ni_s0.nfinal.to_vec(),
+                    "nflags": ni_s0.nflags.to_vec(),
+                    "nscal": ni_s0.nscal.to_vec(),
+                    "nreinf": ni_s0.nreinf.to_vec(),
+                    "nspell": ni_s0.nspell.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "ndur": ni_s0.ndur.iter().map(|c| c.to_vec()).collect::<Vec<_>>(),
+                    "kids": enc_slots(st_s0.stage, &s0_slots),
+                },
+                {
+                    "nfinal": ni_cs.nfinal.to_vec(),
+                    "nflags": ni_cs.nflags.to_vec(),
+                    "nscal": ni_cs.nscal.to_vec(),
+                    "nreinf": ni_cs.nreinf.to_vec(),
+                    "nspell": ni_cs.nspell.iter().map(|r| r.to_vec()).collect::<Vec<_>>(),
+                    "ndur": ni_cs.ndur.iter().map(|c| c.to_vec()).collect::<Vec<_>>(),
+                    "kids": enc_slots(st_cs.stage, &cs_slots),
+                },
+            ]
+        });
+        let req_path = td.join("inputs.json");
+        let ref_path = td.join("ref.json");
+        let model_dir = td.join("model");
+        create_dir_all(&model_dir).unwrap();
+        fs_write(&req_path, payload.to_string()).unwrap();
+
+        let py_script = r#"
+import json, os, sys
+import torch
+sys.path.insert(0, os.path.join(sys.argv[1], "python"))
+with open(sys.argv[2]) as f:
+    inp = json.load(f)
+os.environ["MINIONS_N"] = str(inp["board_n"])
+import minions_lattice_learner as mll
+
+torch.manual_seed(12345)
+dev = torch.device("cpu")
+t0 = mll.RosterT0Net(d_unit=20).to(dev)
+pos = mll.PosNetArb(ch=32, blocks=2, d_unit=20, n_global_scalars=50, per_side_necro=True, dur_feat_dim=21).to(dev)
+trunk = mll.TrunkArb(pos).to(dev)
+t2 = mll.T2NetArb(
+    c_trunk=32, ch=24, blocks=2, lview=True, kid_move_gather=True,
+    d_unit=20, n_global_scalars=50, per_side_necro=True, lv_slots=104,
+    dur_feat_dim=21, flags_dim=8,
+).to(dev)
+# Perturb zero-init weights slightly so every Full-46 branch (d20, k104, dur21, flags8) is active.
+with torch.no_grad():
+    for m in (t0, trunk, t2):
+        for p in m.parameters():
+            if p.numel() > 0 and p.abs().max().item() == 0.0:
+                p.normal_(0.0, 0.05)
+t0.eval(); trunk.eval(); t2.eval()
+mll.export_onnx_arb(t0, trunk, t2, sys.argv[3], dev, folded=True, compact=True, split_ehead=True)
+
+with torch.no_grad():
+    rstat = torch.tensor([inp["rstat"]], dtype=torch.float32, device=dev)
+    rtbl = torch.tensor([inp["rtbl"]], dtype=torch.float32, device=dev)
+    rnecro = torch.tensor([inp["rnecro"]], dtype=torch.float32, device=dev)
+    rboard = torch.tensor([inp["rboard"]], dtype=torch.int32, device=dev)
+    rterr = torch.tensor([inp["rterr"]], dtype=torch.int32, device=dev)
+    rscal = torch.tensor([inp["rscal"]], dtype=torch.float32, device=dev)
+    rreinf = torch.tensor([inp["rreinf"]], dtype=torch.float32, device=dev)
+    rspell = torch.tensor([inp["rspell"]], dtype=torch.uint8, device=dev)
+    rdur = torch.tensor([inp["rdur"]], dtype=torch.uint8, device=dev)
+
+    f_w = mll.fold_t2_arb_weights(t2)
+    t0_mod = mll.T0ExportFolded(t0, t2, folded=f_w).to(dev).eval()
+    t1_mod = mll.Tier1ExportArbFolded(trunk, t2, use_t2_value=True, pos_value=True, folded=f_w).to(dev).eval()
+    t2_mod = mll.Tier2ExportArbCompact(t2, folded=f_w, include_ehead=False).to(dev).eval()
+    t2e_mod = mll.Tier2EnergyExportArbFolded(t2, folded=f_w).to(dev).eval()
+
+    t0_ctx, t0_slot, r_final48, r_reinf48, r_tbl16, r_slot_fc, r_stat_b = t0_mod(rstat, rnecro)
+    ut0_pack = mll.pack_ut0_tensors(r_final48, r_reinf48, r_tbl16, r_slot_fc, r_stat_b)
+    v1_f, h_f = t1_mod(rboard, rterr, rscal, rreinf, rtbl, t0_ctx, rnecro, rspell, rdur)
+    h_eager, _ = trunk(rboard, rterr, rscal, rreinf, rtbl, t0_ctx, rnecro=rnecro, rspell=rspell, rdur=rdur)
+    _, v1_eager = t2.forward_root(
+        h_eager, rboard, rterr, rtbl, t0_ctx, rreinf, rscal, rnecro=rnecro, rspell=rspell, rdur=rdur
+    )
+    out = {
+        "v1": float(v1_f[0].item()),
+        "v1_eager": float(torch.sigmoid(v1_eager[0]).item()),
+        "nodes": [],
+    }
+    hidx = torch.zeros(1, dtype=torch.int32, device=dev)
+    for nd in inp["nodes"]:
+        nfinal = torch.tensor([nd["nfinal"]], dtype=torch.int32, device=dev)
+        nflags = torch.tensor([nd["nflags"]], dtype=torch.uint8, device=dev)
+        nscal = torch.tensor([nd["nscal"]], dtype=torch.float32, device=dev)
+        nreinf = torch.tensor([nd["nreinf"]], dtype=torch.float32, device=dev)
+        nspell = torch.tensor([nd["nspell"]], dtype=torch.uint8, device=dev)
+        ndur = torch.tensor([nd["ndur"]], dtype=torch.uint8, device=dev)
+        k_pack = torch.tensor([(sl << 7) | cell for (cell, sl) in nd["kids"]], dtype=torch.int32, device=dev)
+        nv_f, kid_lv_f = t2_mod(h_f, ut0_pack, hidx, nfinal, nflags, nreinf, nscal, nspell, ndur, k_pack)
+        _, en_f = t2e_mod(h_f, ut0_pack, hidx, nfinal, nflags, nreinf, nscal, nspell, ndur)
+        lp_f = kid_lv_f[:, 0].float()
+        kv_f = kid_lv_f[:, 1].float()
+        lp_e, kv_e_log, nv_e_log, aux_e = t2(
+            h_eager, rboard, rterr, rtbl, t0_ctx, t0_slot, nfinal, nflags, nreinf, nscal,
+            rnecro=rnecro, rdur=rdur, ndur=ndur, nspell=nspell,
+        )
+        kv_e = torch.sigmoid(kv_e_log)
+        nv_e = torch.sigmoid(nv_e_log)
+        out["nodes"].append({
+            "logits": [float(x) for x in lp_f.tolist()],
+            "values": [float(x) for x in kv_f.tolist()],
+            "value": float(nv_f[0].item()),
+            "energy": float(en_f[0].item()),
+            "logits_eager": [float(lp_e[0, cell * 104 + sl].item()) for (cell, sl) in nd["kids"]],
+            "values_eager": [float(kv_e[0, cell * 104 + sl].item()) for (cell, sl) in nd["kids"]],
+            "value_eager": float(nv_e[0].item()),
+            "energy_eager": float(aux_e[0, 1].item()),
+        })
+with open(sys.argv[4], "w") as f:
+    json.dump(out, f)
+"#;
+        let out = Command::new(&py_bin)
+            .arg("-c")
+            .arg(py_script)
+            .arg(&repo_root)
+            .arg(&req_path)
+            .arg(&model_dir)
+            .arg(&ref_path)
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .output()
+            .expect("spawn python for Full-46 ONNX export");
+        assert!(
+            out.status.success(),
+            "python Full-46 export failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Locate ORT shared lib if not already set in env.
+        if env_var("ORT_DYLIB_PATH").is_err() {
+            let candidates = [
+                repo_root.join("python/.venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.1.26.0"),
+                repo_root.join("python/.venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so"),
+                PathBuf::from("/home/matir/playground/python/.venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.1.26.0"),
+            ];
+            for c in &candidates {
+                if c.exists() {
+                    set_var("ORT_DYLIB_PATH", c);
+                    break;
+                }
+            }
+        }
+
+        let ref_json: JsonValue = json_from_str(&read_to_string(&ref_path).unwrap()).unwrap();
+        let ev = OrtLatticeEval::load(&model_dir, "cpu", false, 1).unwrap();
+        let (_, v_rust) = ev.both(&[], &[&root]).unwrap();
+        let v1_ref = ref_json["v1"].as_f64().unwrap() as f32;
+        let dv1 = (v_rust[0].v - v1_ref).abs();
+        assert!(
+            dv1 < 1e-4,
+            "Full-46 T1 value parity mismatch: rust={} py={} diff={dv1}",
+            v_rust[0].v,
+            v1_ref
+        );
+
+        let reqs = [
+            ExpandReq {
+                root: &root,
+                node: &st_pcb,
+                slots: &pcb_slots,
+                trunk: v_rust[0].trunk.clone(),
+            },
+            ExpandReq {
+                root: &root,
+                node: &st_ed,
+                slots: &ed_slots,
+                trunk: v_rust[0].trunk.clone(),
+            },
+            ExpandReq {
+                root: &root,
+                node: &st_s0,
+                slots: &s0_slots,
+                trunk: v_rust[0].trunk.clone(),
+            },
+            ExpandReq {
+                root: &root,
+                node: &st_cs,
+                slots: &cs_slots,
+                trunk: v_rust[0].trunk.clone(),
+            },
+            ExpandReq {
+                root: &root,
+                node: &st_pcb,
+                slots: &[],
+                trunk: v_rust[0].trunk.clone(),
+            },
+            ExpandReq {
+                root: &root,
+                node: &st_ed,
+                slots: &[],
+                trunk: v_rust[0].trunk.clone(),
+            },
+            ExpandReq {
+                root: &root,
+                node: &st_s0,
+                slots: &[],
+                trunk: v_rust[0].trunk.clone(),
+            },
+            ExpandReq {
+                root: &root,
+                node: &st_cs,
+                slots: &[],
+                trunk: v_rust[0].trunk.clone(),
+            },
+        ];
+        let (exp_rust, _) = ev.both(&reqs, &[]).unwrap();
+        let mut max_lp = 0.0f32;
+        let mut max_kv = 0.0f32;
+        let mut max_nv = 0.0f32;
+        let mut max_en = 0.0f32;
+        let mut max_eager = 0.0f32;
+        for i in 0..4 {
+            let ref_nd = &ref_json["nodes"][i];
+            let lp_ref: Vec<f32> = ref_nd["logits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap() as f32)
+                .collect();
+            let kv_ref: Vec<f32> = ref_nd["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap() as f32)
+                .collect();
+            let lp_e: Vec<f32> = ref_nd["logits_eager"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap() as f32)
+                .collect();
+            let kv_e: Vec<f32> = ref_nd["values_eager"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap() as f32)
+                .collect();
+            let nv_ref = ref_nd["value"].as_f64().unwrap() as f32;
+            let en_ref = ref_nd["energy"].as_f64().unwrap() as f32;
+            let nv_e = ref_nd["value_eager"].as_f64().unwrap() as f32;
+            let en_e = ref_nd["energy_eager"].as_f64().unwrap() as f32;
+            assert_eq!(exp_rust[i].logits.len(), lp_ref.len());
+            for (&a, &b) in exp_rust[i].logits.iter().zip(lp_ref.iter()) {
+                max_lp = max_lp.max((a - b).abs());
+            }
+            for (&a, &b) in exp_rust[i].values.iter().zip(kv_ref.iter()) {
+                max_kv = max_kv.max((a - b).abs());
+            }
+            for (&a, &b) in exp_rust[i].logits.iter().zip(lp_e.iter()) {
+                max_eager = max_eager.max((a - b).abs());
+            }
+            for (&a, &b) in exp_rust[i].values.iter().zip(kv_e.iter()) {
+                max_eager = max_eager.max((a - b).abs());
+            }
+            max_nv = max_nv.max((exp_rust[i].value - nv_ref).abs());
+            max_en = max_en.max((exp_rust[i + 4].energy - en_ref).abs());
+            max_eager = max_eager
+                .max((exp_rust[i].value - nv_e).abs())
+                .max((exp_rust[i + 4].energy - en_e).abs());
+        }
+        // `kid_lv` is exported in FP16 (`fp16_io=True`), where 1 ULP near 0.5 is 2^-11 = 0.00048828125;
+        // `v1`, `v2` (`nv`), and `energy` (`en`) are FP32 (< 1e-4).
+        assert!(max_lp <= 5e-4, "Full-46 T2 folded logits diff={max_lp}");
+        assert!(max_kv <= 5e-4, "Full-46 T2 folded kid values diff={max_kv}");
+        assert!(max_nv < 1e-4, "Full-46 T2 folded node value diff={max_nv}");
+        assert!(max_en < 1e-4, "Full-46 T2 folded energy diff={max_en}");
+        assert!(max_eager < 1e-3, "Full-46 T2 eager FP32 diff={max_eager}");
+        eprintln!(
+            "CPU ORT Full-46 s50/k104/d20/dur21/flags8 parity OK: dv1={dv1:.3e} max_lp={max_lp:.3e} max_kv={max_kv:.3e} max_nv={max_nv:.3e} max_en={max_en:.3e} max_fp32_eager={max_eager:.3e}"
+        );
+        let _ = remove_dir_all(&td);
     }
 }
