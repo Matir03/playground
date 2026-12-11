@@ -85,7 +85,7 @@ use crate::solver::greedy_move;
 use crate::spells::{
     determinize_for_mover, ObservableSpellView, SpawnGrant, SpellColdState, SpellId, SpellState,
     UnitDur, CAT2B_SPELL_MASK, MAX_SPAWN_GRANTS, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK,
-    WAVE3_SPELL_MASK, WAVE4_SPELL_MASK,
+    WAVE3_SPELL_MASK, WAVE4_SPELL_MASK, WAVE5_SPELL_MASK,
 };
 use crate::units::{
     Attack, NecroSpec, RosterRef, TerrainKind, Unit, UnitDef, UnitStats, UnitTable,
@@ -580,14 +580,119 @@ impl MinionsState {
         Some((side, unit, self.stats_for(side, unit)))
     }
 
-    /// Look up effective on-board [`UnitStats`] for the piece occupying `cell`,
-    /// applying active EOT durations and turn-local `Spawn` grants when `spells_enabled == true`
-    /// (zero-overhead fast-path when `!spells_enabled`).
+    /// Read the active [`UnitDur`] at `cell` (returns `UnitDur::EMPTY` when spells are disabled
+    /// or `cell` is out of bounds).
     #[inline]
-    pub fn effective_stats_at(&self, cell: u8) -> UnitStats {
+    pub fn unit_dur_at(&self, cell: u8) -> UnitDur {
+        if !self.spells_enabled || (cell as usize) >= NUM_CELLS {
+            return UnitDur::EMPTY;
+        }
+        self.spells
+            .as_deref()
+            .map_or(UnitDur::EMPTY, |sp| sp.unit_durs[cell as usize])
+    }
+
+    /// True if any enemy (`1 - side`) unit adjacent to `cell` carries an active `Sticky` banner
+    /// (`game.py:814-820`). O(1) zero-branch fast path when `!has_any_dur`.
+    #[inline]
+    pub fn has_adjacent_enemy_sticky(&self, cell: u8, side: u8) -> bool {
+        if !self.spells_enabled || (cell as usize) >= NUM_CELLS {
+            return false;
+        }
+        let Some(sp) = self.spells.as_deref() else {
+            return false;
+        };
+        if !sp.has_any_dur {
+            return false;
+        }
+        let adj_opp = dilate(bit(cell)) & self.side_bb(1 - side);
+        for c in cells(adj_opp) {
+            if sp.unit_durs[c as usize].has_sticky() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True if an attacker at `from` is permitted by `Taunt` (`game.py:8651-8661`) to attack `to`:
+    /// Necromancers are exempt; for attacking minions, if any adjacent enemy has `Taunt`,
+    /// `to` must be one of those adjacent taunters. O(1) fast path when `!has_any_dur`.
+    #[inline]
+    pub fn taunt_allows(&self, from: u8, to: u8) -> bool {
+        if !self.spells_enabled || (from as usize) >= NUM_CELLS || (to as usize) >= NUM_CELLS {
+            return true;
+        }
+        let Some(sp) = self.spells.as_deref() else {
+            return true;
+        };
+        if !sp.has_any_dur {
+            return true;
+        }
+        let Some((att_side, att_unit)) = self.piece_at(from) else {
+            return true;
+        };
+        if self.stats_for(att_side, att_unit).necromancer {
+            return true;
+        }
+        let adj_opp = dilate(bit(from)) & self.side_bb(1 - att_side);
+        let mut taunters: Bb = 0;
+        for c in cells(adj_opp) {
+            if sp.unit_durs[c as usize].has_taunt() {
+                taunters |= bit(c);
+            }
+        }
+        taunters == 0 || has(taunters, to)
+    }
+
+    /// True if any opponent (`1 - self.side`) piece on the board carries any active Wave-5
+    /// defender trigger/aura banner (`Taunt`, `Sticky`, `Absorb`, `Undying`, `SoulCatcher`).
+    #[inline]
+    pub fn has_any_enemy_w5_trigger(&self) -> bool {
+        if !self.spells_enabled {
+            return false;
+        }
+        let Some(sp) = self.spells.as_deref() else {
+            return false;
+        };
+        if !sp.has_any_dur {
+            return false;
+        }
+        for c in cells(self.side_bb(1 - self.side)) {
+            if sp.unit_durs[c as usize].has_friendly_w5_banners() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Exact Wave-5 predicate (`#1620 M3.1`) for whether enemy cell `cell` can legally be
+    /// assigned `TARGET_UNSUMMON` (including `Persistent + SoulCatcher` via lethal damage, and
+    /// `Undying + Persistent-dur` on a non-base-persistent minion via Life-1 kill + Life-2 `*`).
+    #[inline]
+    pub fn can_enemy_have_unsummon_fate(&self, cell: u8) -> bool {
+        let Some((sd, u)) = self.piece_at(cell) else {
+            return false;
+        };
+        let base_st = self.stats_for(sd, u);
+        if base_st.necromancer {
+            return false;
+        }
+        let eff = self.effective_stats_at(cell);
+        if !eff.persistent {
+            return true;
+        }
+        let dur = self.unit_dur_at(cell);
+        dur.soul_catcher_count() > 0 || (dur.has_undying() && !base_st.persistent)
+    }
+
+    /// Effective on-board [`UnitStats`] for the piece occupying `cell`, applying active EOT
+    /// durations and turn-local `Spawn` grants WITHOUT enemy `Sticky` aura (used by combat
+    /// solvers to know a sticky-pinned unit's reach once the adjacent sticky enemy is removed).
+    #[inline]
+    pub fn unsticky_stats_at(&self, cell: u8) -> UnitStats {
         let (side, unit) = self
             .piece_at(cell)
-            .expect("effective_stats_at called on empty cell");
+            .expect("unsticky_stats_at called on empty cell");
         let mut st = self.stats_for(side, unit);
         if !self.spells_enabled {
             return st;
@@ -602,6 +707,47 @@ impl MinionsState {
             if has(sp.turn_spawn_grant, cell) {
                 st.spawn = true;
             }
+        }
+        st
+    }
+
+    /// Post-`Stage::Fates` movement stats for active-side piece `cell` given the bitboard of
+    /// `staying_enemies` (`#1620 M3.3`): un-stickies `cell` unless an adjacent staying enemy
+    /// has `Sticky` without strippable `Undying`.
+    #[inline]
+    pub fn post_fates_move_stats_at(&self, cell: u8, staying_enemies: Bb) -> UnitStats {
+        let mut st = self.unsticky_stats_at(cell);
+        if !self.spells_enabled || st.necromancer {
+            return st;
+        }
+        let Some(sp) = self.spells.as_deref() else {
+            return st;
+        };
+        if !sp.has_any_dur {
+            return st;
+        }
+        let adj = dilate(bit(cell)) & staying_enemies;
+        for c in cells(adj) {
+            let dur = sp.unit_durs[c as usize];
+            if dur.has_sticky() && !dur.has_undying() {
+                st.speed = 0;
+                break;
+            }
+        }
+        st
+    }
+
+    /// Look up effective on-board [`UnitStats`] for the piece occupying `cell`,
+    /// applying active EOT durations, turn-local `Spawn` grants, and live enemy `Sticky` aura
+    /// (`game.py:814-820`) when `spells_enabled == true` (zero-overhead fast-path when disabled).
+    #[inline]
+    pub fn effective_stats_at(&self, cell: u8) -> UnitStats {
+        let (side, _) = self
+            .piece_at(cell)
+            .expect("effective_stats_at called on empty cell");
+        let mut st = self.unsticky_stats_at(cell);
+        if self.spells_enabled && !st.necromancer && self.has_adjacent_enemy_sticky(cell, side) {
+            st.speed = 0;
         }
         st
     }
@@ -686,6 +832,11 @@ impl MinionsState {
     /// Convenience builder enabling Wave 4 (`WAVE4_SPELL_MASK`, 35 spells / 102 cards, 1-of-2 offer mode).
     pub fn with_spells_wave4(self, seed: u64) -> Self {
         self.with_spells(WAVE4_SPELL_MASK, true, seed)
+    }
+
+    /// Convenience builder enabling Wave 5 (`WAVE5_SPELL_MASK`, 41 spells / 114 cards, 1-of-2 offer mode).
+    pub fn with_spells_wave5(self, seed: u64) -> Self {
+        self.with_spells(WAVE5_SPELL_MASK, true, seed)
     }
 
     /// Locate `side`'s living Necromancer cell on the board, if present.
@@ -2110,20 +2261,48 @@ impl MinionsState {
         out & !self.all_blockades()
     }
 
-    /// Whether `unit` may legally be spawned on cell `at` (hex-filter-only: water, blockades,
-    /// and singleton terrains against base buyable stats; does NOT check occupancy `cells[at] == 0`
+    /// Whether `unit` may legally be spawned on cell `at` for `side` (hex-filter-only: water,
+    /// blockades, and singleton terrains against preview buyable stats including M2.4 enemy
+    /// `Sticky` aura -> `speed = 0` on `Earthquake`; does NOT check occupancy `cells[at] == 0`
     /// so `lattice.rs` can query vacated hexes on `base`).
     #[inline]
-    pub fn can_spawn_at(&self, unit: Unit, at: u8) -> bool {
-        let st = self.buyable_stats(unit);
+    pub fn can_spawn_at_for_side(&self, side: u8, unit: Unit, at: u8) -> bool {
+        let mut st = self.buyable_stats(unit);
+        if !st.necromancer && self.has_adjacent_enemy_sticky(at, side) {
+            st.speed = 0;
+        }
         !has(self.blocked_enter_bb_for_stats(&st), at)
     }
 
-    /// Spawnable empty cells for `side` filtered by `unit`'s terrain/blockade/water legality.
+    /// Whether `unit` may legally be spawned on cell `at` for `self.side` (hex-filter-only:
+    /// water, blockades, and singleton terrains against preview stats; does NOT check occupancy).
+    #[inline]
+    pub fn can_spawn_at(&self, unit: Unit, at: u8) -> bool {
+        self.can_spawn_at_for_side(self.side, unit, at)
+    }
+
+    /// Filter a candidate spawn bitboard `cand` by `unit`'s terrain/blockade/water legality for
+    /// `side`, including M2.4 (`game.py:7379-7381, 814-820`) rejecting `Earthquake` adjacent to
+    /// an enemy `Sticky` minion.
+    #[inline]
+    pub fn filter_spawn_bb_for(&self, side: u8, unit: Unit, cand: Bb) -> Bb {
+        let st = self.buyable_stats(unit);
+        let mut out = cand & !self.blocked_enter_bb_for_stats(&st);
+        if !st.necromancer && self.spells_enabled {
+            if let Some(sp) = self.spells.as_deref() {
+                let eq = sp.terrains[TerrainKind::Earthquake.index()];
+                if eq != NO_CELL && has(out, eq) && self.has_adjacent_enemy_sticky(eq, side) {
+                    out &= !bit(eq);
+                }
+            }
+        }
+        out
+    }
+
+    /// Spawnable empty cells for `side` filtered by `unit`'s terrain/blockade/water/sticky legality.
     #[inline]
     pub fn spawn_bb_for(&self, side: u8, unit: Unit) -> Bb {
-        let st = self.buyable_stats(unit);
-        self.spawn_bb(side) & !self.blocked_enter_bb_for_stats(&st)
+        self.filter_spawn_bb_for(side, unit, self.spawn_bb(side))
     }
 
     /// Cells a piece at `from` may move to: empty, and reachable within its
@@ -2139,6 +2318,9 @@ impl MinionsState {
             return 0;
         };
         let stats = self.effective_stats_at(from);
+        if stats.speed == 0 {
+            return 0;
+        }
         if stats.flying && !self.has_any_terrain_or_blockade() {
             return flying_reach_ball(from, stats.speed) & self.empty_bb();
         }
@@ -2152,6 +2334,9 @@ impl MinionsState {
             return 0;
         };
         let stats = self.effective_stats_at(from);
+        if stats.speed == 0 {
+            return bit(from);
+        }
         if stats.flying && !self.has_any_terrain_or_blockade() {
             return flying_reach_ball(from, stats.speed);
         }
@@ -2172,6 +2357,9 @@ impl MinionsState {
             return 0;
         }
         let stats = self.effective_stats_at(from);
+        if stats.speed == 0 {
+            return 0;
+        }
         if stats.flying && !self.has_any_terrain_or_blockade() {
             return flying_reach_ball(from, stats.speed) & empty;
         }
@@ -2193,6 +2381,9 @@ impl MinionsState {
         cells(movable)
             .map(|i| {
                 let st = self.effective_stats_at(i);
+                if st.speed == 0 {
+                    return (i, 0);
+                }
                 let r = if st.flying && !has_tb {
                     flying_reach_ball(i, st.speed)
                 } else {
@@ -2255,6 +2446,9 @@ impl MinionsState {
                 return false;
             }
             let st = self.effective_stats_at(c);
+            if st.speed == 0 {
+                return false;
+            }
             let r = if st.flying && !has_tb {
                 flying_reach_ball(c, st.speed)
             } else {
@@ -2346,11 +2540,107 @@ impl MinionsState {
         damage_of(self.pstate[i as usize])
     }
 
+    /// Leave-play `ImpendingDoom` hook (`game.py:7559-7567`): called before a minion leaves the
+    /// board via `SoulCatcher`, non-persistent unsummon, `Blink`, or `Exile`. If `doom_count() > 0`,
+    /// strips ALL doom stacks and calls `kill_unit_in_place`, returning `true`.
+    pub(crate) fn destroy_doomed_leaving_unit(&mut self, cell: u8) -> bool {
+        if !self.spells_enabled {
+            return false;
+        }
+        let Some((def_side, _)) = self.piece_at(cell) else {
+            return false;
+        };
+        let had_doom = self
+            .spells
+            .as_deref_mut()
+            .is_some_and(|sp| sp.unit_durs[cell as usize].clear_all_doom());
+        if !had_doom {
+            return false;
+        }
+        if let Some(sp) = self.spells.as_deref_mut() {
+            sp.refresh_has_any_dur();
+        }
+        self.kill_unit_in_place(cell, 1 - def_side);
+        true
+    }
+
+    /// Unified unit-kill resolver (`game.py:7513-7556`):
+    /// 1. Necromancer -> score / board reset / win.
+    /// 2. `SoulCatcher` -> pop 1 stack; if doomed -> `destroy_doomed_leaving_unit`, else bounce to reinforcements ($0 rebate).
+    /// 3. `Undying` -> revive in place with 0 damage (`#1620 M2.1`: preserve active-side `pstate` bits 3..=7!) and strip friendly `duration=True` effects via `clear_friendly()`.
+    /// 4. Ordinary minion death -> collect rebate and remove from board.
+    pub(crate) fn kill_unit_in_place(&mut self, cell: u8, killer: u8) {
+        let Some((def_side, def_unit)) = self.piece_at(cell) else {
+            return;
+        };
+        let def_stats = self.effective_stats_at(cell);
+        if def_stats.necromancer {
+            self.cells[cell as usize] = 0;
+            self.pstate[cell as usize] = 0;
+            self.clear_cell_spell_state(cell);
+            self.scores[killer as usize] = self.scores[killer as usize].saturating_add(1);
+            if self.scores[killer as usize] >= self.points_to_win {
+                self.winner = killer + 1;
+            } else {
+                self.reset_board(killer, true);
+            }
+            return;
+        }
+        if self.spells_enabled {
+            let popped_sc = self
+                .spells
+                .as_deref_mut()
+                .is_some_and(|sp| sp.unit_durs[cell as usize].pop_soul_catcher());
+            if popped_sc {
+                if let Some(sp) = self.spells.as_deref_mut() {
+                    sp.refresh_has_any_dur();
+                }
+                if self.destroy_doomed_leaving_unit(cell) {
+                    return;
+                }
+                self.cells[cell as usize] = 0;
+                self.pstate[cell as usize] = 0;
+                self.clear_cell_spell_state(cell);
+                if let Some(slot) = def_unit.reinforcement_slot() {
+                    self.reinforcements[def_side as usize][slot] =
+                        self.reinforcements[def_side as usize][slot].saturating_add(1);
+                }
+                return;
+            }
+            let has_undying = self
+                .spells
+                .as_deref()
+                .is_some_and(|sp| sp.unit_durs[cell as usize].has_undying());
+            if has_undying {
+                // `#1620 M2.1`: On an active-side piece, `pstate[cell]` bits `3..=7` store
+                // `attack_spent` (Flurry / multi-star), NOT damage! Only touch `pstate` on enemy cells.
+                if def_side != self.side {
+                    self.set_damage_on(cell, 0);
+                } else if let Some(sp) = self.spells.as_deref_mut() {
+                    sp.dmg_hi[cell as usize] = 0;
+                }
+                if let Some(sp) = self.spells.as_deref_mut() {
+                    sp.unit_durs[cell as usize].clear_friendly();
+                    sp.refresh_has_any_dur();
+                }
+                return;
+            }
+        }
+        self.cells[cell as usize] = 0;
+        self.pstate[cell as usize] = 0;
+        self.clear_cell_spell_state(cell);
+        self.money[def_side as usize] += def_stats.rebate;
+    }
+
     /// Exile the piece on `at` in place, clearing its cell, turn state, and spell durations.
-    /// If the piece has `blink` and is not `EXHAUSTED`, return it to its owner's
-    /// reinforcements (`minions-python`'s `blink_unit` semantics).
+    /// If the piece has `ImpendingDoom`, leave-play doom converts Blink/Exile into `kill_unit_in_place`
+    /// (`game.py:7831, 7849`). Otherwise, if the piece has `blink` and is not `EXHAUSTED`,
+    /// return it to its owner's reinforcements (`minions-python`'s `blink_unit` semantics).
     #[inline]
     pub fn exile_cell_in_place(&mut self, at: u8) {
+        if self.destroy_doomed_leaving_unit(at) {
+            return;
+        }
         let idx = at as usize;
         let old_pstate = self.pstate[idx];
         if let Some((sd, u)) = self.piece_at(at) {
@@ -2481,7 +2771,7 @@ impl MinionsState {
             if self.can_attack_piece(i, unit) {
                 let near = enemies & attack_ring(i, self.effective_stats_at(i).range);
                 for to in cells(near) {
-                    if keep_attack(to) {
+                    if keep_attack(to) && self.taunt_allows(i, to) {
                         out.push(MinionsMove::Attack { from: i, to });
                     }
                 }
@@ -2524,7 +2814,11 @@ impl MinionsState {
         }
         let near = self.side_bb(1 - side) & attack_ring(from, self.effective_stats_at(from).range);
         let mut out = Vec::with_capacity(near.count_ones() as usize);
-        out.extend(cells(near));
+        for to in cells(near) {
+            if self.taunt_allows(from, to) {
+                out.push(to);
+            }
+        }
         out
     }
 
@@ -2936,58 +3230,67 @@ impl Minions {
             }
         }
 
+        // Wave 5 `Absorb` (`game.py:7724-7806`): negates damage/unsummon AFTER spending
+        // attacker budget, setting `ATTACKED`, consuming 1 `CriticalHit`, and updating
+        // `last_attack_target`.
+        if state.spells_enabled {
+            let absorbed = state
+                .spells
+                .as_deref_mut()
+                .is_some_and(|sp| sp.unit_durs[to as usize].pop_absorb());
+            if absorbed {
+                if let Some(sp) = state.spells.as_deref_mut() {
+                    sp.refresh_has_any_dur();
+                }
+                return;
+            }
+        }
+
+        if bounce {
+            if !state.destroy_doomed_leaving_unit(to) {
+                state.cells[to as usize] = 0;
+                state.pstate[to as usize] = 0;
+                state.clear_cell_spell_state(to);
+                let slot = def_unit
+                    .reinforcement_slot()
+                    .expect("necromancers are persistent");
+                state.reinforcements[def_side as usize][slot] += 1;
+            }
+            return;
+        }
+
         let total = state.damage_on(to).saturating_add(damage);
-        if !bounce && total < def_stats.defense {
+        if total < def_stats.defense {
             state.set_damage_on(to, total);
             return;
         }
 
-        // The target leaves the board.
-        state.cells[to as usize] = 0;
-        state.pstate[to as usize] = 0;
-        state.clear_cell_spell_state(to);
-
-        if bounce {
-            let slot = def_unit
-                .reinforcement_slot()
-                .expect("necromancers are persistent");
-            state.reinforcements[def_side as usize][slot] += 1;
-        } else if def_stats.necromancer {
-            state.scores[att_side as usize] = state.scores[att_side as usize].saturating_add(1);
-            if state.scores[att_side as usize] >= state.points_to_win {
-                state.winner = att_side + 1;
-            } else {
-                state.reset_board(att_side, true);
-            }
-        } else {
-            state.money[def_side as usize] += def_stats.rebate;
-        }
+        state.kill_unit_in_place(to, att_side);
     }
 
     /// Apply direct spell damage to an enemy minion at `enemy` (Cat 1a `Fester`/`Dismember`
-    /// and Cat 1c `Cleave`/`Sunder`), paying enemy rebate if lethal.
+    /// and Cat 1c `Cleave`/`Sunder`), routing lethal damage through `kill_unit_in_place`
+    /// (`SoulCatcher` -> `Undying` -> rebate).
     fn apply_spell_enemy_damage(state: &mut MinionsState, enemy: u8, dmg: u16) {
-        let (def_side, _) = state.piece_at(enemy).expect("enemy minion exists");
         let def_stats = state.effective_stats_at(enemy);
         let total = state.damage_on(enemy).saturating_add(dmg);
         if total < def_stats.defense {
             state.set_damage_on(enemy, total);
         } else {
-            state.cells[enemy as usize] = 0;
-            state.pstate[enemy as usize] = 0;
-            state.clear_cell_spell_state(enemy);
-            state.money[def_side as usize] += def_stats.rebate;
+            let killer = state.side;
+            state.kill_unit_in_place(enemy, killer);
         }
     }
 
     /// Apply spell unsummon to an enemy minion at `enemy` (Cat 1a `Unsummon` with
-    /// `persistent_damage = 1`, or Cat 1c `IntoTheVoid`/`UnholyMight` with `1` or `2`).
+    /// `persistent_damage = 1`, or Cat 1c `IntoTheVoid`/`UnholyMight` with `1` or `2`),
+    /// routing non-persistent leave-play through `destroy_doomed_leaving_unit`.
     fn apply_spell_enemy_unsummon(state: &mut MinionsState, enemy: u8, persistent_damage: u16) {
         let (def_side, def_unit) = state.piece_at(enemy).expect("enemy minion exists");
         let def_stats = state.effective_stats_at(enemy);
         if def_stats.persistent {
             Self::apply_spell_enemy_damage(state, enemy, persistent_damage);
-        } else {
+        } else if !state.destroy_doomed_leaving_unit(enemy) {
             state.cells[enemy as usize] = 0;
             state.pstate[enemy as usize] = 0;
             state.clear_cell_spell_state(enemy);
@@ -3059,8 +3362,11 @@ impl Minions {
             let Some((sd, u)) = state.piece_at(target) else {
                 return false;
             };
-            // `_target_minion` (`game.py:7857`) rejects Necromancers for all Cat 4a spells.
+            // `_target_minion` (`game.py:7857`) rejects Necromancers for all Cat 4a/4c spells.
             if sd != me || state.stats_for(sd, u).necromancer {
+                return false;
+            }
+            if spell.is_banner() && state.banner_count_at(target as usize) >= 3 {
                 return false;
             }
             0
@@ -3104,6 +3410,11 @@ impl Minions {
                 }
                 SpellId::WingClip => {
                     if has(state.water, target) || state.terrain_at(target).is_some() {
+                        return false;
+                    }
+                }
+                SpellId::ImpendingDoom => {
+                    if state.damage_on(target) == 0 || state.banner_count_at(target as usize) >= 3 {
                         return false;
                     }
                 }
@@ -3193,6 +3504,9 @@ impl Minions {
                     return false;
                 }
                 if sp.last_attack_target[target as usize] == target2 {
+                    return false;
+                }
+                if !state.taunt_allows(target, target2) {
                     return false;
                 }
                 let src_st = state.effective_stats_at(target);
@@ -3459,7 +3773,7 @@ impl Minions {
             }
             SpellId::UnholyMight => {
                 let necro = necro_cell.expect("UnholyMight requires friendly Necromancer");
-                let has_crit = {
+                let (has_crit, absorbed) = {
                     let sp = state.spells.as_deref_mut().expect("SpellState");
                     let hc = if sp.crit_stacks[target as usize] > 0 {
                         sp.crit_stacks[target as usize] -= 1;
@@ -3469,9 +3783,15 @@ impl Minions {
                     };
                     // `#1617 M1.3`: set `last_attack_target` BEFORE unsummon removal sweep.
                     sp.last_attack_target[necro as usize] = target;
-                    hc
+                    let abs = sp.unit_durs[target as usize].pop_absorb();
+                    if abs {
+                        sp.refresh_has_any_dur();
+                    }
+                    (hc, abs)
                 };
-                Self::apply_spell_enemy_unsummon(state, target, if has_crit { 2 } else { 1 });
+                if !absorbed {
+                    Self::apply_spell_enemy_unsummon(state, target, if has_crit { 2 } else { 1 });
+                }
             }
             SpellId::Repeat => {
                 let sp = state.spells.as_deref_mut().expect("SpellState");
@@ -3556,7 +3876,7 @@ impl Minions {
         }
         match spell {
             SpellId::Cleave | SpellId::Sunder | SpellId::IntoTheVoid => {
-                let has_crit = {
+                let (has_crit, absorbed) = {
                     let sp = state.spells.as_deref_mut().expect("SpellState");
                     let hc = if sp.crit_stacks[target2 as usize] > 0 {
                         sp.crit_stacks[target2 as usize] -= 1;
@@ -3566,23 +3886,37 @@ impl Minions {
                     };
                     // `#1617 M1.3`: set `last_attack_target` BEFORE damage/unsummon removal sweep.
                     sp.last_attack_target[target as usize] = target2;
-                    hc
+                    let abs = sp.unit_durs[target2 as usize].pop_absorb();
+                    if abs {
+                        sp.refresh_has_any_dur();
+                    }
+                    (hc, abs)
                 };
-                match spell {
-                    SpellId::Cleave => {
-                        Self::apply_spell_enemy_damage(state, target2, if has_crit { 2 } else { 1 });
+                if !absorbed {
+                    match spell {
+                        SpellId::Cleave => {
+                            Self::apply_spell_enemy_damage(
+                                state,
+                                target2,
+                                if has_crit { 2 } else { 1 },
+                            );
+                        }
+                        SpellId::Sunder => {
+                            Self::apply_spell_enemy_damage(
+                                state,
+                                target2,
+                                if has_crit { 4 } else { 2 },
+                            );
+                        }
+                        SpellId::IntoTheVoid => {
+                            Self::apply_spell_enemy_unsummon(
+                                state,
+                                target2,
+                                if has_crit { 2 } else { 1 },
+                            );
+                        }
+                        _ => unreachable!(),
                     }
-                    SpellId::Sunder => {
-                        Self::apply_spell_enemy_damage(state, target2, if has_crit { 4 } else { 2 });
-                    }
-                    SpellId::IntoTheVoid => {
-                        Self::apply_spell_enemy_unsummon(
-                            state,
-                            target2,
-                            if has_crit { 2 } else { 1 },
-                        );
-                    }
-                    _ => unreachable!(),
                 }
             }
             SpellId::Reposition | SpellId::Retreat => {
@@ -3799,6 +4133,39 @@ impl Minions {
         }
     }
 
+    /// Resolve Wave-5 `ImpendingDoom` end-of-turn triggers (`game.py:9650-9665`, `#1620 M2.3`):
+    /// called FIRST in both `end_turn_with_replay` and `resign_board_with_replay` (BEFORE
+    /// mana-debt discards, `pstate` clear, graveyard income, win check, and `start_turn_spells`).
+    /// For each active-side (`side`) unit with `doom_count() > 0`, pops ONLY ONE doom stack and
+    /// calls `kill_unit_in_place(cell, 1 - side)`.
+    fn resolve_end_turn_doom(state: &mut MinionsState, side: u8) {
+        if !state.spells_enabled {
+            return;
+        }
+        if !state.spells.as_deref().is_some_and(|sp| sp.has_any_dur) {
+            return;
+        }
+        let opp = 1 - side;
+        for cell in 0..NUM_CELLS as u8 {
+            let Some((sd, _)) = state.piece_at(cell) else {
+                continue;
+            };
+            if sd != side {
+                continue;
+            }
+            let popped = state
+                .spells
+                .as_deref_mut()
+                .is_some_and(|sp| sp.unit_durs[cell as usize].pop_one_doom());
+            if popped {
+                if let Some(sp) = state.spells.as_deref_mut() {
+                    sp.refresh_has_any_dur();
+                }
+                state.kill_unit_in_place(cell, opp);
+            }
+        }
+    }
+
     /// End-of-turn sequence with optional replay hooks for `spell-diff` (`W5`):
     /// - `replay_debt_discards`: if `Some(slice)`, settles residual `mana < 0` using exact cards;
     ///   otherwise uses uniform random discard via `deck_seed`.
@@ -3810,6 +4177,7 @@ impl Minions {
         replay_next_draw: Option<SpellId>,
     ) -> Result<()> {
         let side = state.side;
+        Self::resolve_end_turn_doom(state, side);
         if state.spells_enabled {
             if let Some(sp) = state.spells.as_deref_mut() {
                 if let Some(discards) = replay_debt_discards {
@@ -3868,13 +4236,22 @@ impl Minions {
         Self::end_turn_with_replay(state, None, None).expect("non-replay end_turn cannot fail");
     }
 
-    /// Resign the current board: settle any residual mana debt, return unpicked offer to deck,
-    /// collect active side's income, award opponent a board point, and either finish or reset.
-    fn resign_board(state: &mut MinionsState) {
+    /// Resign the current board with optional replay hooks (`#1620 M2.3`): resolves EOT
+    /// `ImpendingDoom` FIRST (paying rebates and vacating graveyards before income), settles
+    /// residual mana debt, returns unpicked offer to deck, collects active side's income,
+    /// awards opponent a board point, and either finishes or resets.
+    pub fn resign_board_with_replay(
+        state: &mut MinionsState,
+        replay_debt_discards: Option<&[SpellId]>,
+        replay_next_draw: Option<SpellId>,
+    ) -> Result<()> {
         let side = state.side;
+        Self::resolve_end_turn_doom(state, side);
         if state.spells_enabled {
             if let Some(sp) = state.spells.as_deref_mut() {
-                if sp.mana < 0 {
+                if let Some(discards) = replay_debt_discards {
+                    sp.settle_mana_debt_replay(side, discards)?;
+                } else if sp.mana < 0 {
                     let _ = sp.settle_mana_debt_random(side);
                 }
                 if let Some((a, b)) = sp.cold.offered {
@@ -3920,7 +4297,188 @@ impl Minions {
                     state.reinforcements[opp as usize][0].saturating_add(ez);
             }
         }
-        Self::start_turn_spells(state, opp, None);
+        Self::start_turn_spells(state, opp, replay_next_draw);
+        Ok(())
+    }
+
+    /// Resign the current board: resolves EOT doom, settles residual mana debt, returns unpicked
+    /// offer to deck, collects active side's income, awards opponent a board point, and resets/ends.
+    fn resign_board(state: &mut MinionsState) {
+        Self::resign_board_with_replay(state, None, None)
+            .expect("non-replay resign_board cannot fail");
+    }
+
+    /// Deterministic Hook (b) chip planner (`#1620 M7`) shared across `PHASE_ATTACK` and
+    /// `PHASE_SPAWN`: finds a deterministic sequence of `Attack` / `AttackSplit { dmg: 1 }` moves
+    /// so every distinct undamaged enemy minion in `doom_targets` ends up alive with `damage_on > 0`.
+    ///
+    /// Deduplicates `doom_targets` to distinct undamaged cells (`2x ImpendingDoom` on one enemy
+    /// needs only 1 chip), allows any legal strike to pop `Absorb`, requires the final unabsorbed
+    /// chip to be strictly non-lethal accounting for `crit_stacks`, and enforces `!EXHAUSTED`,
+    /// `!(lumbering && MOVED)`, and `taunt_allows`.
+    pub fn choose_doom_chips(
+        state: &MinionsState,
+        doom_targets: &[u8],
+    ) -> Option<Vec<MinionsMove>> {
+        let me = state.side;
+        let mut need: Vec<u8> = Vec::with_capacity(doom_targets.len());
+        for &c in doom_targets {
+            if (c as usize) >= NUM_CELLS {
+                return None;
+            }
+            let (sd, u) = state.piece_at(c)?;
+            if sd == me || state.stats_for(sd, u).necromancer {
+                return None;
+            }
+            if state.damage_on(c) == 0 && !need.contains(&c) {
+                need.push(c);
+            }
+        }
+        need.sort_unstable();
+        if need.is_empty() {
+            return Some(Vec::new());
+        }
+
+        fn dfs(
+            sim: &MinionsState,
+            need: &[u8],
+            out: &mut Vec<MinionsMove>,
+            budget: &mut usize,
+        ) -> bool {
+            let Some(&target) = need.iter().find(|&&t| sim.damage_on(t) == 0) else {
+                return true;
+            };
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+
+            let Some((def_sd, _)) = sim.piece_at(target) else {
+                return false;
+            };
+            if def_sd == sim.side {
+                return false;
+            }
+            let def_stats = sim.effective_stats_at(target);
+            let cur_dmg = sim.damage_on(target);
+            let rem_hp = def_stats.defense.saturating_sub(cur_dmg);
+            let abs_cnt = sim.unit_dur_at(target).absorb_count();
+            let rem_crit = sim
+                .spells
+                .as_deref()
+                .map_or(0, |sp| sp.crit_stacks[target as usize]);
+            let crit_mult = if rem_crit > 0 { 2u16 } else { 1u16 };
+
+            // Collect candidate legal strikes sorted deterministically weakest/cheapest first:
+            // `(priority, from, explicit_dmg)`
+            let mut cands: Vec<(u16, u8, Option<u8>)> = Vec::new();
+            for from in cells(sim.side_bb(sim.side)) {
+                let Some((_, att_u)) = sim.piece_at(from) else {
+                    continue;
+                };
+                if !sim.can_attack_piece(from, att_u) {
+                    continue;
+                }
+                let att_st = sim.effective_stats_at(from);
+                if dist(from, target) > u32::from(att_st.range) {
+                    continue;
+                }
+                if !sim.taunt_allows(from, target) {
+                    continue;
+                }
+                if abs_cnt > 0 {
+                    // Any legal strike pops 1 Absorb (`0` damage); prefer Flurry AttackSplit(1)
+                    // then weakest numeric attacker, then symbolic star attacker.
+                    match att_st.attack {
+                        Attack::Damage(0) => {}
+                        Attack::Damage(_) if att_st.flurry => {
+                            cands.push((0, from, Some(1)));
+                        }
+                        Attack::Damage(d) => {
+                            cands.push((u16::from(d), from, None));
+                        }
+                        Attack::Unsummon(_) => {
+                            cands.push((300, from, None));
+                        }
+                    }
+                } else {
+                    // Final unabsorbed chip must deal `>= 1` and strictly `< rem_hp`.
+                    match att_st.attack {
+                        Attack::Damage(0) => {}
+                        Attack::Damage(_) if att_st.flurry => {
+                            if crit_mult < rem_hp {
+                                cands.push((0, from, Some(1)));
+                            }
+                        }
+                        Attack::Damage(d) => {
+                            let deal = u16::from(d).saturating_mul(crit_mult);
+                            if deal >= 1 && deal < rem_hp {
+                                cands.push((deal, from, None));
+                            }
+                        }
+                        Attack::Unsummon(_) => {
+                            if def_stats.persistent && crit_mult < rem_hp {
+                                cands.push((200 + crit_mult, from, None));
+                            }
+                        }
+                    }
+                }
+            }
+            cands.sort_unstable();
+
+            for (_, from, explicit_dmg) in cands {
+                let mut next = sim.clone();
+                Minions::resolve_attack(&mut next, from, target, explicit_dmg);
+                // Guard: target must remain on the board as the enemy minion.
+                if next.piece_at(target).is_none_or(|(s, _)| s == next.side) {
+                    continue;
+                }
+                let mv = match explicit_dmg {
+                    Some(dmg) => MinionsMove::AttackSplit {
+                        from,
+                        to: target,
+                        dmg,
+                    },
+                    None => MinionsMove::Attack { from, to: target },
+                };
+                out.push(mv);
+                if dfs(&next, need, out, budget) {
+                    return true;
+                }
+                out.pop();
+            }
+            false
+        }
+
+        let mut out = Vec::new();
+        let mut budget = 256usize;
+        if dfs(state, &need, &mut out, &mut budget) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    /// Apply the deterministic Hook (b) chip sequence returned by [`Self::choose_doom_chips`]
+    /// directly in place via `resolve_attack` (works identically in `PHASE_ATTACK` and
+    /// `PHASE_SPAWN`, `#1620 M7`). Returns `Some(moves)` on success, `None` if unchippable.
+    pub fn apply_doom_chips_in_place(
+        state: &mut MinionsState,
+        doom_targets: &[u8],
+    ) -> Option<Vec<MinionsMove>> {
+        let moves = Self::choose_doom_chips(state, doom_targets)?;
+        for &mv in &moves {
+            match mv {
+                MinionsMove::Attack { from, to } => {
+                    Self::resolve_attack(state, from, to, None);
+                }
+                MinionsMove::AttackSplit { from, to, dmg } => {
+                    Self::resolve_attack(state, from, to, Some(dmg));
+                }
+                _ => unreachable!("choose_doom_chips only emits Attack / AttackSplit"),
+            }
+        }
+        Some(moves)
     }
 }
 
@@ -3992,7 +4550,9 @@ impl Game for Minions {
                 if state.can_attack_piece(i, unit) {
                     let near = enemies & attack_ring(i, st.range);
                     for to in cells(near) {
-                        out.push(MinionsMove::Attack { from: i, to });
+                        if state.taunt_allows(i, to) {
+                            out.push(MinionsMove::Attack { from: i, to });
+                        }
                     }
                 }
                 if st.blink && !st.necromancer && (state.pstate[i as usize] & EXHAUSTED == 0) {
@@ -4012,8 +4572,7 @@ impl Game for Minions {
                     {
                         continue;
                     }
-                    let allowed =
-                        all_spawn & !state.blocked_enter_bb_for_stats(&state.buyable_stats(unit));
+                    let allowed = state.filter_spawn_bb_for(side, unit, all_spawn);
                     for at in cells(allowed) {
                         out.push(MinionsMove::Spawn { unit, at });
                     }
@@ -4336,6 +4895,7 @@ impl Game for Minions {
                             && *dmg <= state.remaining_attack_capacity(*from, u)
                             && matches!(state.piece_at(*to), Some((es, _)) if es != state.side)
                             && dist(*from, *to) <= u32::from(st.range)
+                            && state.taunt_allows(*from, *to)
                     })
             }
             MinionsMove::CastSpell { spell, target } => {
@@ -9786,5 +10346,427 @@ mod spell_wave1_tests {
         assert!(sp_rst.repeat_spell, "same_turn reset must preserve repeat_spell");
         assert_eq!(sp_rst.crit_stacks, [0; NUM_CELLS]);
         assert_eq!(sp_rst.last_attack_target, [NO_CELL; NUM_CELLS]);
+    }
+
+    #[test]
+    fn wave5_taunt_sticky_absorb_undying_soul_catcher_doom_and_m2_rules() {
+        // Custom roster:
+        // slot 0: flurry attacker (atk 3, def 5, spd 2, rng 2, flurry, cost 4, rebate 2)
+        // slot 1: unsummon_2 attacker (`**`, def 4, spd 2, rng 2, cost 5, rebate 2)
+        // slot 2: flying fast minion (atk 2, def 4, spd 2, rng 1, flying, cost 4, rebate 2)
+        // slot 3: spawner minion (atk 1, def 4, spd 2, rng 1, spawn, cost 4, rebate 2)
+        let defs = [
+            UnitDef::new(4, 2, 3, 5, 2, 2, false, false, false, false).with_keywords(true, false),
+            UnitDef::new_unsummon_k(5, 2, 2, 4, 2, 2, false, false, false, false, false),
+            UnitDef::new(4, 2, 2, 4, 2, 1, true, false, false, false),
+            UnitDef::new(4, 2, 1, 4, 2, 1, false, false, false, true),
+        ];
+        let roster = UnitTable::from_slice(&defs);
+        let avail = roster.all_buyable_mask();
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_roster(roster, [avail, avail])
+            .with_points_to_win(2)
+            .with_spells_wave5(0x5050);
+        assert!(s.spells.as_deref().unwrap().cold.check_conservation());
+
+        // Set up controlled board.
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.graveyards = bit(idx(1, 2));
+        s.spawn_locked = false;
+        let c_n0 = idx(1, 1);
+        let c_n1 = idx(5, 5);
+        let c_flurry = idx(2, 2);
+        let c_fly = idx(1, 2); // on graveyard!
+        let c_spawner = idx(0, 4); // adj to Earthquake(0,3)
+        let c_taunter = idx(2, 1); // enemy adj to c_flurry, c_n0, c_fly
+        let c_other = idx(3, 2); // enemy adj to c_flurry (dist 1), NOT taunting
+        let c_sticky = idx(0, 2); // enemy adj to c_fly & c_spawner & c_n0
+        s.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[c_flurry as usize] = encode_cell(0, Unit::slot(0));
+        s.cells[c_fly as usize] = encode_cell(0, Unit::slot(2));
+        s.cells[c_spawner as usize] = encode_cell(0, Unit::slot(3));
+        s.cells[c_taunter as usize] = encode_cell(1, Unit::slot(2)); // def 4, rebate 2
+        s.cells[c_other as usize] = encode_cell(1, Unit::slot(1)); // def 4, rebate 2
+        s.cells[c_sticky as usize] = encode_cell(1, Unit::slot(3)); // def 4, rebate 2
+        s.reinforcements[0][Unit::slot(2).reinforcement_slot().unwrap()] = 2;
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.mana = 12;
+            sp.unit_durs[c_taunter as usize].apply_spell(&defs[2].to_unit_stats(), SpellId::Taunt);
+            sp.unit_durs[c_sticky as usize].apply_spell(&defs[3].to_unit_stats(), SpellId::Sticky);
+            sp.terrains[TerrainKind::Earthquake.index()] = idx(0, 3); // adj to c_spawner AND c_sticky!
+            sp.has_any_dur = true;
+            let c = sp.cold_mut();
+            c.offered = None;
+            c.hands[0] = [0; NUM_SPELLS];
+            for sp_id in [
+                SpellId::Taunt,
+                SpellId::Sticky,
+                SpellId::Absorb,
+                SpellId::Undying,
+                SpellId::SoulCatcher,
+                SpellId::ImpendingDoom,
+                SpellId::Cleave,
+                SpellId::Fester,
+                SpellId::CriticalHit,
+                SpellId::Reposition,
+                SpellId::UnholyMight,
+                SpellId::LesserSpawn,
+                SpellId::Repeat,
+            ] {
+                c.hands[0][sp_id.index()] = 3;
+            }
+        }
+
+        // 1. Taunt: c_flurry (ranged minion) adj to c_taunter MUST attack c_taunter, NOT c_other;
+        //    Necromancer (c_n0) is EXEMPT from Taunt!
+        assert!(s.taunt_allows(c_flurry, c_taunter));
+        assert!(!s.taunt_allows(c_flurry, c_other));
+        assert!(Minions::is_legal(
+            &s,
+            &MinionsMove::AttackSplit {
+                from: c_flurry,
+                to: c_taunter,
+                dmg: 1
+            }
+        ));
+        assert!(!Minions::is_legal(
+            &s,
+            &MinionsMove::AttackSplit {
+                from: c_flurry,
+                to: c_other,
+                dmg: 1
+            }
+        ));
+        assert!(s.taunt_allows(c_n0, c_sticky)); // Necro exempt even though adj to c_taunter!
+
+        // 2. Sticky: flying minion c_fly adj to c_sticky has speed=0 (Move & Cycle rejected);
+        //    Necro c_n0 adj to c_sticky is EXEMPT (speed > 0)!
+        //    M2.4: spawning flying spd=2 unit onto Earthquake(0,3) adj to c_sticky is REJECTED!
+        assert_eq!(s.effective_stats_at(c_fly).speed, 0);
+        assert_eq!(s.unsticky_stats_at(c_fly).speed, 2);
+        assert_eq!(s.move_target_bb(c_fly), 0);
+        assert!(!s.cycle_ok(&[c_fly, c_flurry]));
+        assert!(s.effective_stats_at(c_n0).speed > 0);
+        assert!(!s.can_spawn_at(Unit::slot(2), idx(0, 3)), "M2.4: Sticky+Earthquake spawn ban");
+        let s_spawn_phase = Minions::apply(&s, &MinionsMove::EndPhase);
+        assert!(!Minions::is_legal(
+            &s_spawn_phase,
+            &MinionsMove::Spawn {
+                unit: Unit::slot(2),
+                at: idx(0, 3)
+            }
+        ));
+        // Reposition still works on sticky-pinned minion to a plain hex (not Earthquake)!
+        assert!(Minions::is_legal(
+            &s,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::Reposition,
+                target: c_fly,
+                target2: idx(1, 3)
+            }
+        ));
+
+        // 3. Absorb (1x/2x) + Flurry Attack vs AttackSplit(1) + CriticalHit + Cat 1c + Cat 1a bypass.
+        let mut s_abs = s.clone();
+        {
+            let sp = s_abs.spells.as_deref_mut().unwrap();
+            sp.unit_durs[c_taunter as usize].apply_spell(&defs[2].to_unit_stats(), SpellId::Absorb);
+            sp.unit_durs[c_taunter as usize].apply_spell(&defs[2].to_unit_stats(), SpellId::Absorb);
+            sp.crit_stacks[c_taunter as usize] = 1;
+            sp.has_any_dur = true;
+        }
+        // AttackSplit(1) pops 1 Absorb AND consumes CriticalHit while spending only 1 Flurry!
+        let s_abs1 = Minions::apply(
+            &s_abs,
+            &MinionsMove::AttackSplit {
+                from: c_flurry,
+                to: c_taunter,
+                dmg: 1,
+            },
+        );
+        assert_eq!(s_abs1.unit_dur_at(c_taunter).absorb_count(), 1);
+        assert_eq!(s_abs1.damage_on(c_taunter), 0);
+        assert_eq!(s_abs1.attack_spent(c_flurry), 1);
+        assert_eq!(s_abs1.spells.as_deref().unwrap().crit_stacks[c_taunter as usize], 0);
+        assert_eq!(
+            s_abs1.spells.as_deref().unwrap().last_attack_target[c_flurry as usize],
+            c_taunter
+        );
+        // Default unsplit Flurry Attack computes spend = min(rem=2, tgt_rem=4) = 2 BEFORE Absorb!
+        let s_abs2 = Minions::apply(
+            &s_abs1,
+            &MinionsMove::Attack {
+                from: c_flurry,
+                to: c_taunter,
+            },
+        );
+        assert_eq!(s_abs2.unit_dur_at(c_taunter).absorb_count(), 0);
+        assert_eq!(s_abs2.damage_on(c_taunter), 0);
+        assert_eq!(s_abs2.attack_spent(c_flurry), 3);
+        // Cat 1c Cleave blocked on c_other by Taunt!
+        assert!(!Minions::is_legal(
+            &s_abs1,
+            &MinionsMove::CastSpell2 {
+                spell: SpellId::Cleave,
+                target: c_flurry,
+                target2: c_other,
+            }
+        ));
+        // Cat 1a Fester bypasses Absorb when target is already damaged!
+        let mut s_fest = s_abs.clone();
+        s_fest.set_damage_on(c_taunter, 1);
+        let s_fest2 = Minions::apply(
+            &s_fest,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Fester,
+                target: c_taunter,
+            },
+        );
+        assert_eq!(s_fest2.damage_on(c_taunter), 2);
+        assert_eq!(s_fest2.unit_dur_at(c_taunter).absorb_count(), 2, "Fester bypasses Absorb");
+
+        // 4. M2.1 Active-side Undying + ImpendingDoom + Exile preserves Flurry attack_spent!
+        let mut s_m21 = s.clone();
+        {
+            let sp = s_m21.spells.as_deref_mut().unwrap();
+            sp.unit_durs[c_flurry as usize]
+                .apply_spell(&defs[0].to_unit_stats(), SpellId::Undying);
+            sp.unit_durs[c_flurry as usize]
+                .apply_spell(&defs[0].to_unit_stats(), SpellId::ImpendingDoom);
+            sp.has_any_dur = true;
+        }
+        let s_m21_a = Minions::apply(
+            &s_m21,
+            &MinionsMove::AttackSplit {
+                from: c_flurry,
+                to: c_taunter,
+                dmg: 1,
+            },
+        );
+        assert_eq!(s_m21_a.attack_spent(c_flurry), 1);
+        let s_m21_b = Minions::apply(&s_m21_a, &MinionsMove::Exile { at: c_flurry });
+        // Leave-play doom stripped all doom -> kill_unit_in_place -> Undying revived in place!
+        assert_eq!(s_m21_b.piece_at(c_flurry), Some((0, Unit::slot(0))));
+        assert_eq!(
+            s_m21_b.attack_spent(c_flurry),
+            1,
+            "M2.1: active-side Undying revive must preserve Flurry attack_spent"
+        );
+        assert!(!s_m21_b.unit_dur_at(c_flurry).has_undying());
+        assert_eq!(s_m21_b.unit_dur_at(c_flurry).doom_count(), 0);
+
+        // 5. EOT ImpendingDoom + SoulCatcher:
+        //    1x Doom + 1x SC -> saved to reinforcements ($0 rebate)!
+        //    2x Doom + 1x SC -> dies (+rebate)!
+        let mut s_eot1 = s.clone();
+        {
+            let sp = s_eot1.spells.as_deref_mut().unwrap();
+            sp.unit_durs[c_fly as usize].apply_spell(&defs[2].to_unit_stats(), SpellId::SoulCatcher);
+            sp.unit_durs[c_fly as usize]
+                .apply_spell(&defs[2].to_unit_stats(), SpellId::ImpendingDoom);
+            sp.has_any_dur = true;
+        }
+        let m0_before = s_eot1.money[0];
+        let bi = s_eot1.base_income(0);
+        let r0_before = s_eot1.reinforcements[0][Unit::slot(2).reinforcement_slot().unwrap()];
+        Minions::end_turn_with_replay(&mut s_eot1, Some(&[]), None).unwrap();
+        assert_eq!(s_eot1.piece_at(c_fly), None);
+        assert_eq!(
+            s_eot1.reinforcements[0][Unit::slot(2).reinforcement_slot().unwrap()],
+            r0_before + 1,
+            "1x Doom + 1x SC at EOT -> saved to reinforcements"
+        );
+        assert_eq!(
+            s_eot1.money[0], m0_before + bi, // 0 rebate, 0 graveyard (vacated before income!)
+            "1x Doom + 1x SC vacates graveyard BEFORE income with $0 rebate"
+        );
+
+        let mut s_eot2 = s.clone();
+        {
+            let sp = s_eot2.spells.as_deref_mut().unwrap();
+            sp.unit_durs[c_fly as usize].apply_spell(&defs[2].to_unit_stats(), SpellId::SoulCatcher);
+            sp.unit_durs[c_fly as usize]
+                .apply_spell(&defs[2].to_unit_stats(), SpellId::ImpendingDoom);
+            sp.unit_durs[c_fly as usize]
+                .apply_spell(&defs[2].to_unit_stats(), SpellId::ImpendingDoom);
+            sp.has_any_dur = true;
+        }
+        let m0_b2 = s_eot2.money[0];
+        let r0_b2 = s_eot2.reinforcements[0][Unit::slot(2).reinforcement_slot().unwrap()];
+        Minions::end_turn_with_replay(&mut s_eot2, Some(&[]), None).unwrap();
+        assert_eq!(s_eot2.piece_at(c_fly), None);
+        assert_eq!(
+            s_eot2.reinforcements[0][Unit::slot(2).reinforcement_slot().unwrap()],
+            r0_b2,
+            "2x Doom + 1x SC at EOT -> dies, NOT returned to reinforcements"
+        );
+        assert_eq!(
+            s_eot2.money[0], m0_b2 + 2 + bi, // rebate=2 + base_income, 0 graveyard (vacated!)
+            "2x Doom + 1x SC pays rebate and vacates graveyard before income"
+        );
+
+        // 6. M2.3 Resign with doomed unit on graveyard in points_to_win=2:
+        let mut s_res = s.clone();
+        {
+            let sp = s_res.spells.as_deref_mut().unwrap();
+            sp.unit_durs[c_fly as usize]
+                .apply_spell(&defs[2].to_unit_stats(), SpellId::ImpendingDoom);
+            sp.has_any_dur = true;
+        }
+        let m0_res = s_res.money[0];
+        let s_res_after = Minions::apply(&s_res, &MinionsMove::Resign);
+        // Doomed c_fly on graveyard dies BEFORE income -> +2 rebate, 0 graveyard, +base_income!
+        assert_eq!(s_res_after.money[0], m0_res + 2 + bi, "M2.3: Resign resolves EOT doom before income");
+        assert_eq!(s_res_after.scores, [0, 1]);
+        assert_eq!(s_res_after.winner, 0);
+
+        // 7. M6.1 SoulCatcher(1) + 1x Doom + `*` unsummon -> reinforcements vs lethal damage -> death!
+        let mut s_sc_star = s.clone();
+        let c_star_att = idx(3, 3); // adj to c_other
+        s_sc_star.cells[c_star_att as usize] = encode_cell(0, Unit::slot(1)); // `**`
+        {
+            let sp = s_sc_star.spells.as_deref_mut().unwrap();
+            sp.unit_durs[c_other as usize]
+                .apply_spell(&defs[1].to_unit_stats(), SpellId::SoulCatcher);
+            sp.unit_durs[c_other as usize]
+                .apply_spell(&defs[1].to_unit_stats(), SpellId::ImpendingDoom);
+            sp.has_any_dur = true;
+        }
+        let r1_before = s_sc_star.reinforcements[1][Unit::slot(1).reinforcement_slot().unwrap()];
+        let s_sc_star_after = Minions::apply(
+            &s_sc_star,
+            &MinionsMove::Attack {
+                from: c_star_att,
+                to: c_other,
+            },
+        );
+        assert_eq!(
+            s_sc_star_after.reinforcements[1][Unit::slot(1).reinforcement_slot().unwrap()],
+            r1_before + 1,
+            "M6.1: SC(1) + 1x Doom + `*` -> reinforcements (doom stripped first, SC saves!)"
+        );
+
+        // 8. 3-banner cap across friendly banners + LesserSpawn + ImpendingDoom, Repeat never bounces, V8 roundtrip!
+        let s_b1 = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::LesserSpawn,
+                target: c_flurry,
+            },
+        );
+        let s_b2 = Minions::apply(
+            &s_b1,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Taunt,
+                target: c_flurry,
+            },
+        );
+        let s_b3 = Minions::apply(
+            &s_b2,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Taunt,
+                target: c_flurry,
+            },
+        );
+        assert_eq!(s_b3.banner_count_at(c_flurry as usize), 3);
+        assert!(!Minions::is_legal(
+            &s_b3,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Absorb,
+                target: c_flurry
+            }
+        ));
+        // V8 wire roundtrip (on turn-boundary persistent Wave-5 banners) & rotated() parity!
+        let mut s_v8 = Minions::apply(
+            &s,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Taunt,
+                target: c_flurry,
+            },
+        );
+        s_v8 = Minions::apply(
+            &s_v8,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Taunt,
+                target: c_flurry,
+            },
+        );
+        s_v8 = Minions::apply(
+            &s_v8,
+            &MinionsMove::CastSpell {
+                spell: SpellId::Absorb,
+                target: c_flurry,
+            },
+        );
+        let v8 = s_v8.encode_state_v8();
+        assert_eq!(Minions::decode_state(&v8).unwrap(), s_v8);
+        assert_eq!(s_v8.rotated().rotated(), s_v8);
+        assert_eq!(s_b3.rotated().rotated(), s_b3);
+    }
+
+    #[test]
+    fn wave5_choose_doom_chips_m7_and_phase_parity() {
+        let defs = [
+            UnitDef::new(4, 2, 3, 5, 2, 2, false, false, false, false).with_keywords(true, false),
+            UnitDef::new(4, 2, 2, 5, 2, 1, false, false, false, false),
+            UnitDef::new(5, 2, 5, 5, 1, 1, false, true, false, false), // persistent def=5
+        ];
+        let roster = UnitTable::from_slice(&defs);
+        let avail = roster.all_buyable_mask();
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_roster(roster, [avail, avail])
+            .with_spells_wave5(0x7070);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.spawn_locked = false;
+
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(6, 6);
+        let c_flurry = idx(2, 2); // atk 3 flurry rng 2
+        let c_heavy = idx(2, 3); // atk 5 rng 1 (lethal alone, legal to pop Absorb!)
+        let c_tgt = idx(3, 2); // enemy persistent def 5, 2x Absorb, 1x CriticalHit
+        let c_zomb = idx(1, 2); // enemy zombie def 1 (unchippable!)
+        s.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[c_flurry as usize] = encode_cell(0, Unit::slot(0));
+        s.cells[c_heavy as usize] = encode_cell(0, Unit::slot(2));
+        s.cells[c_tgt as usize] = encode_cell(1, Unit::slot(2));
+        s.cells[c_zomb as usize] = encode_cell(1, Unit::ZOMBIE);
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.unit_durs[c_tgt as usize].apply_spell(&defs[2].to_unit_stats(), SpellId::Absorb);
+            sp.unit_durs[c_tgt as usize].apply_spell(&defs[2].to_unit_stats(), SpellId::Absorb);
+            sp.crit_stacks[c_tgt as usize] = 1;
+            sp.has_any_dur = true;
+            sp.cold_mut().offered = None;
+        }
+
+        // Duplicate target `[c_tgt, c_tgt]` deduplicated to 1 chip sequence (2 Absorb pops + 1 chip)!
+        let moves = Minions::choose_doom_chips(&s, &[c_tgt, c_tgt]).expect("chippable");
+        assert_eq!(moves.len(), 3);
+        let mut s_atk = s.clone();
+        for mv in &moves {
+            assert!(Minions::is_legal(&s_atk, mv), "chip move {mv} must be legal in PHASE_ATTACK");
+            s_atk = Minions::apply(&s_atk, mv);
+        }
+        assert!(s_atk.damage_on(c_tgt) > 0 && s_atk.damage_on(c_tgt) < 5);
+        assert_eq!(s_atk.unit_dur_at(c_tgt).absorb_count(), 0);
+
+        // Exact parity with `apply_doom_chips_in_place` in PHASE_SPAWN!
+        let mut s_spawn = Minions::apply(&s, &MinionsMove::EndPhase);
+        assert_eq!(s_spawn.phase, PHASE_SPAWN);
+        let moves_sp = Minions::apply_doom_chips_in_place(&mut s_spawn, &[c_tgt, c_tgt])
+            .expect("chippable in PHASE_SPAWN");
+        assert_eq!(moves_sp, moves);
+        let s_atk_spawn = Minions::apply(&s_atk, &MinionsMove::EndPhase);
+        s_spawn.ply = s_atk_spawn.ply;
+        assert_eq!(s_spawn, s_atk_spawn, "M7: PHASE_ATTACK vs PHASE_SPAWN chip parity");
+
+        // Def=1 zombie is unchippable (non-lethal chip impossible).
+        assert!(Minions::choose_doom_chips(&s, &[c_zomb]).is_none());
     }
 }

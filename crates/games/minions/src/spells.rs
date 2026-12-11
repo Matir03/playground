@@ -63,6 +63,14 @@ pub const WAVE4_ADDED_MASK: u64 = CAT1_SPELL_MASK | (1u64 << (SpellId::Repeat as
 /// Deck size: `68 + 34 = 102` cards.
 pub const WAVE4_SPELL_MASK: u64 = WAVE3_SPELL_MASK | WAVE4_ADDED_MASK;
 
+/// Wave-5 newly added spell bitmask (6 spells, `12` cards):
+/// `ImpendingDoom=13`, `Taunt=38`, `Sticky=39`, `Absorb=40`, `Undying=41`, `SoulCatcher=42`.
+pub const WAVE5_ONLY_SPELL_MASK: u64 = (1u64 << 13) | (((1u64 << 5) - 1) << 38);
+
+/// Active spell bitmask for Wave 5 (41 spells = 35 Wave 4 + 6 Wave 5).
+/// Deck size: `102 + 12 = 114` cards.
+pub const WAVE5_SPELL_MASK: u64 = WAVE4_SPELL_MASK | WAVE5_ONLY_SPELL_MASK;
+
 /// Active spell bitmask covering all 46 taxonomy spells (`132` cards total).
 pub const FULL_46_SPELL_MASK: u64 = (1u64 << NUM_SPELLS) - 1;
 
@@ -93,10 +101,14 @@ pub const SPELL_TURN_SPEC_BYTES_W2: usize = SPELL_TURN_SPEC_BYTES_W1 + 1 + 7 + 2
 pub const SPELL_TURN_SPEC_BYTES_W3: usize =
     SPELL_TURN_SPEC_BYTES_W2 + MAX_CS_TERRAIN_OPS * 4 + 1 + MAX_END_TERRAIN_OPS * 4 + 1;
 
-/// Fixed Wave-4 byte width of [`SpellTurnSpec`] (`113B`, `repr(C)`, align 1):
+/// Legacy Wave-4 fixed byte width of [`SpellTurnSpec`] (`113B`, `repr(C)`, align 1):
 /// 101B Wave-3 prefix + `combat_cards` (8B) + `repeat_spent` (1B)
 /// + `repeat_bounced_plus1` (2B) + `combat_ward_mana` (1B).
-pub const SPELL_TURN_SPEC_BYTES: usize = SPELL_TURN_SPEC_BYTES_W3 + 8 + 1 + 2 + 1;
+pub const SPELL_TURN_SPEC_BYTES_W4: usize = SPELL_TURN_SPEC_BYTES_W3 + 8 + 1 + 2 + 1;
+
+/// Fixed Wave-5 byte width of [`SpellTurnSpec`] (`115B`, `repr(C)`, align 1):
+/// 113B Wave-4 prefix + `combat_dooms` (1B) + `combat_doom_ward_mana` (1B).
+pub const SPELL_TURN_SPEC_BYTES: usize = SPELL_TURN_SPEC_BYTES_W4 + 2;
 
 /// Number of channels in `rspell` / `nspell` (`[my_hand, pub_spent, my_passed, offer_mask]`).
 pub const RSPELL_CHANNELS: usize = 4;
@@ -394,6 +406,52 @@ pub const WAVE4_SPELLS: [SpellId; 35] = [
     SpellId::Repeat,
 ];
 
+/// All 41 Wave-5 spells (35 Wave 4 + `ImpendingDoom`, `Taunt`, `Sticky`, `Absorb`,
+/// `Undying`, `SoulCatcher`) in canonical ID order.
+pub const WAVE5_SPELLS: [SpellId; 41] = [
+    SpellId::Fester,
+    SpellId::Dismember,
+    SpellId::Unsummon,
+    SpellId::CriticalHit,
+    SpellId::Cleave,
+    SpellId::Sunder,
+    SpellId::IntoTheVoid,
+    SpellId::UnholyMight,
+    SpellId::ImpendingDoom,
+    SpellId::Normalize,
+    SpellId::Firestorm,
+    SpellId::Earthquake,
+    SpellId::Flood,
+    SpellId::Whirlwind,
+    SpellId::Terraform,
+    SpellId::Reposition,
+    SpellId::Portal,
+    SpellId::Retreat,
+    SpellId::Spawn,
+    SpellId::LesserSpawn,
+    SpellId::Farspawn,
+    SpellId::RaiseZombie,
+    SpellId::Shield,
+    SpellId::Protection,
+    SpellId::Persistent,
+    SpellId::Weaken,
+    SpellId::Nerf,
+    SpellId::RayOfEnfeeblement,
+    SpellId::FreezeRay,
+    SpellId::Lumbering,
+    SpellId::Shackle,
+    SpellId::WingClip,
+    SpellId::Drain,
+    SpellId::Taunt,
+    SpellId::Sticky,
+    SpellId::Absorb,
+    SpellId::Undying,
+    SpellId::SoulCatcher,
+    SpellId::Blockade,
+    SpellId::ManaWell,
+    SpellId::Repeat,
+];
+
 impl SpellId {
     /// All 46 spells in canonical index order.
     pub const ALL: [SpellId; NUM_SPELLS] = {
@@ -536,6 +594,16 @@ impl SpellId {
         (WAVE4_SPELL_MASK & self.bit()) != 0
     }
 
+    #[inline]
+    pub const fn is_wave5_only(self) -> bool {
+        (WAVE5_ONLY_SPELL_MASK & self.bit()) != 0
+    }
+
+    #[inline]
+    pub const fn is_wave5(self) -> bool {
+        (WAVE5_SPELL_MASK & self.bit()) != 0
+    }
+
     /// Matching singleton [`TerrainKind`] for the 4 single-terrain placement spells
     /// (`Firestorm`, `Earthquake`, `Flood`, `Whirlwind`), or `None` for all other spells.
     #[inline]
@@ -573,6 +641,7 @@ impl SpellId {
     /// - Friendly: `Protection* -> Shield* -> Persistent`
     /// - Enemy: `Nerf* -> RayOfEnfeeblement* -> Weaken* -> FreezeRay* -> Lumbering -> Shackle -> WingClip`
     /// - Global: `Drain`
+    /// - Wave 5 banners: `Taunt -> Sticky -> Absorb -> Undying -> SoulCatcher -> ImpendingDoom`
     #[inline]
     pub const fn realization_rank(self) -> u8 {
         match self {
@@ -587,7 +656,13 @@ impl SpellId {
             SpellId::Shackle => 8,
             SpellId::WingClip => 9,
             SpellId::Drain => 10,
-            _ => 11 + (self as u8),
+            SpellId::Taunt => 11,
+            SpellId::Sticky => 12,
+            SpellId::Absorb => 13,
+            SpellId::Undying => 14,
+            SpellId::SoulCatcher => 15,
+            SpellId::ImpendingDoom => 16,
+            _ => 17 + (self as u8),
         }
     }
 }
@@ -666,22 +741,48 @@ pub const DUR_WING_CLIP: u8 = 1 << 3;
 pub const DUR_ATK_MOD: u8 = 1 << 4;
 /// Enemy duration flag: symbolic (`*`/`**`/`***`) attack frozen to `0` by `FreezeRay`.
 pub const DUR_FROZEN_SYM: u8 = 1 << 5;
+/// Enemy duration bit shift for `ImpendingDoom` stack count (`0..=3`) inside `UnitDur::flags[6..=7]`.
+pub const DUR_DOOM_SHIFT: u8 = 6;
+/// Enemy duration mask for `ImpendingDoom` stack count (`0..=3`) inside `UnitDur::flags[6..=7]`.
+pub const DUR_DOOM_MASK: u8 = 0xC0;
 
 /// Bitmask of all friendly-caster duration flags (cleared on unit owner's turn start).
 pub const DUR_FRIENDLY_FLAGS: u8 = DUR_PERSISTENT;
-/// Bitmask of all enemy-caster duration flags (cleared on opponent's turn start).
+/// Bitmask of all enemy-caster duration flags (cleared on opponent's turn start, incl. `ImpendingDoom`).
 pub const DUR_ENEMY_FLAGS: u8 =
-    DUR_LUMBERING | DUR_SHACKLE | DUR_WING_CLIP | DUR_ATK_MOD | DUR_FROZEN_SYM;
+    DUR_LUMBERING | DUR_SHACKLE | DUR_WING_CLIP | DUR_ATK_MOD | DUR_FROZEN_SYM | DUR_DOOM_MASK;
+
+/// Low-nibble mask for `Shield` shift (`0..=15`) inside `UnitDur::def_shift[0..=3]`.
+pub const DEF_SHIFT_MASK: u8 = 0x0F;
+/// Bit shift for extra duplicate friendly banners (`0..=2` for `{Taunt, Sticky, Undying}`)
+/// inside `UnitDur::def_shift[4..=5]`.
+pub const FRIENDLY_DUP_SHIFT: u8 = 4;
+/// Bitmask for extra duplicate friendly banners inside `UnitDur::def_shift[4..=5]`.
+pub const FRIENDLY_DUP_MASK: u8 = 0x30;
+
+/// Friendly Wave-5 banner mask: `Absorb` stacks (`0..=3`) in `UnitDur::banners[0..=1]`.
+pub const BANNER_ABSORB_MASK: u8 = 0x03;
+/// Friendly Wave-5 banner shift: `SoulCatcher` stacks (`0..=3`) in `UnitDur::banners[2..=3]`.
+pub const BANNER_SOUL_CATCHER_SHIFT: u8 = 2;
+/// Friendly Wave-5 banner mask: `SoulCatcher` stacks (`0..=3`) in `UnitDur::banners[2..=3]`.
+pub const BANNER_SOUL_CATCHER_MASK: u8 = 0x0C;
+/// Friendly Wave-5 banner bit: `Taunt` in `UnitDur::banners[4]`.
+pub const BANNER_TAUNT: u8 = 1 << 4;
+/// Friendly Wave-5 banner bit: `Sticky` in `UnitDur::banners[5]`.
+pub const BANNER_STICKY: u8 = 1 << 5;
+/// Friendly Wave-5 banner bit: `Undying` in `UnitDur::banners[6]`.
+pub const BANNER_UNDYING: u8 = 1 << 6;
 
 /// Compact 8-byte per-cell active EOT duration record.
 ///
-/// Friendly buffs (`def_shift`, `ward_bonus`, `def_add`, `DUR_PERSISTENT`) and
-/// enemy debuffs (`atk_val`, `DUR_LUMBERING | DUR_SHACKLE | DUR_WING_CLIP | DUR_ATK_MOD | DUR_FROZEN_SYM`)
+/// Friendly buffs (`def_shift`, `ward_bonus`, `def_add`, `DUR_PERSISTENT`, `banners`) and
+/// enemy debuffs (`atk_val`, `DUR_LUMBERING | DUR_SHACKLE | DUR_WING_CLIP | DUR_ATK_MOD | DUR_FROZEN_SYM | DUR_DOOM_MASK`)
 /// are strictly disjoint, matching `game.py:9595-9599` expiration without heap allocation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct UnitDur {
-    /// Friendly `Shield` stacks (`0..=15`); `eff_def = (base_def << def_shift) + def_add`.
+    /// Low nibble `b0..=b3`: friendly `Shield` stacks (`0..=15`);
+    /// bits `b4..=b5`: extra duplicate counter (`0..=2`) for friendly `{Taunt, Sticky, Undying}`.
     pub def_shift: u8,
     /// Friendly bonus Ward (`+1` per `Shield`).
     pub ward_bonus: u8,
@@ -689,10 +790,11 @@ pub struct UnitDur {
     pub def_add: u16,
     /// Enemy unclamped running numeric attack when `DUR_ATK_MOD` is set.
     pub atk_val: i16,
-    /// Duration flag bitmask (`b0` friendly, `b1..b5` enemy).
+    /// Duration flag bitmask (`b0` friendly, `b1..=b5` enemy flags, `b6..=b7` enemy `doom_cnt` `0..=3`).
     pub flags: u8,
-    /// Reserved for Wave 5 banners.
-    pub _pad: u8,
+    /// Friendly Wave-5 banners: `b0..=b1` `absorb_cnt`, `b2..=b3` `soul_catcher_cnt`,
+    /// `b4` `taunt`, `b5` `sticky`, `b6` `undying`.
+    pub banners: u8,
 }
 
 const _: () = assert!(size_of::<UnitDur>() == 8);
@@ -704,7 +806,7 @@ impl UnitDur {
         def_add: 0,
         atk_val: 0,
         flags: 0,
-        _pad: 0,
+        banners: 0,
     };
 
     #[inline]
@@ -714,26 +816,145 @@ impl UnitDur {
             && self.def_add == 0
             && self.atk_val == 0
             && self.flags == 0
-            && self._pad == 0
+            && self.banners == 0
     }
 
-    /// Number of persistent spell banners stored inside this `UnitDur` (`0` in Wave 2;
-    /// extended in Wave 5 for Cat 4c banners).
+    /// Friendly `Shield` stack count (`0..=15`), masking out duplicate-banner bits `b4..=b5`.
+    #[inline]
+    pub const fn def_shift_val(self) -> u8 {
+        self.def_shift & DEF_SHIFT_MASK
+    }
+
+    /// Extra duplicate banner count (`0..=2`) for friendly `{Taunt, Sticky, Undying}`.
+    #[inline]
+    pub const fn extra_friendly_banner_dups(self) -> u8 {
+        (self.def_shift & FRIENDLY_DUP_MASK) >> FRIENDLY_DUP_SHIFT
+    }
+
+    #[inline]
+    pub const fn has_taunt(self) -> bool {
+        (self.banners & BANNER_TAUNT) != 0
+    }
+
+    #[inline]
+    pub const fn has_sticky(self) -> bool {
+        (self.banners & BANNER_STICKY) != 0
+    }
+
+    #[inline]
+    pub const fn has_undying(self) -> bool {
+        (self.banners & BANNER_UNDYING) != 0
+    }
+
+    #[inline]
+    pub const fn absorb_count(self) -> u8 {
+        self.banners & BANNER_ABSORB_MASK
+    }
+
+    #[inline]
+    pub const fn soul_catcher_count(self) -> u8 {
+        (self.banners & BANNER_SOUL_CATCHER_MASK) >> BANNER_SOUL_CATCHER_SHIFT
+    }
+
+    #[inline]
+    pub const fn doom_count(self) -> u8 {
+        (self.flags & DUR_DOOM_MASK) >> DUR_DOOM_SHIFT
+    }
+
+    /// True if any friendly Wave-5 banner (`Taunt`/`Sticky`/`Absorb`/`Undying`/`SoulCatcher`) is active.
+    #[inline]
+    pub const fn has_friendly_w5_banners(self) -> bool {
+        self.banners != 0
+    }
+
+    /// Pop 1 `Absorb` stack; returns `true` if a stack was consumed.
+    #[inline]
+    pub fn pop_absorb(&mut self) -> bool {
+        let cnt = self.absorb_count();
+        if cnt == 0 {
+            return false;
+        }
+        self.banners = (self.banners & !BANNER_ABSORB_MASK) | (cnt - 1);
+        true
+    }
+
+    /// Pop 1 `SoulCatcher` stack; returns `true` if a stack was consumed.
+    #[inline]
+    pub fn pop_soul_catcher(&mut self) -> bool {
+        let cnt = self.soul_catcher_count();
+        if cnt == 0 {
+            return false;
+        }
+        self.banners =
+            (self.banners & !BANNER_SOUL_CATCHER_MASK) | ((cnt - 1) << BANNER_SOUL_CATCHER_SHIFT);
+        true
+    }
+
+    /// Pop 1 `ImpendingDoom` stack (used by EOT doom resolution); returns `true` if consumed.
+    #[inline]
+    pub fn pop_one_doom(&mut self) -> bool {
+        let cnt = self.doom_count();
+        if cnt == 0 {
+            return false;
+        }
+        self.flags = (self.flags & !DUR_DOOM_MASK) | ((cnt - 1) << DUR_DOOM_SHIFT);
+        true
+    }
+
+    /// Clear ALL `ImpendingDoom` stacks (used by leave-play doom hook); returns `true` if any cleared.
+    #[inline]
+    pub fn clear_all_doom(&mut self) -> bool {
+        if self.doom_count() == 0 {
+            return false;
+        }
+        self.flags &= !DUR_DOOM_MASK;
+        true
+    }
+
+    /// Exact number of persistent spell banners stored inside this `UnitDur` across all 6
+    /// Wave-5 banner spells (`Taunt`, `Sticky`, `Absorb`, `Undying`, `SoulCatcher`, `ImpendingDoom`),
+    /// including duplicate stacks (`game.py:7871-7878`).
     #[inline]
     pub const fn banner_count(self) -> u8 {
-        0
+        self.absorb_count()
+            + self.soul_catcher_count()
+            + self.doom_count()
+            + (self.has_taunt() as u8)
+            + (self.has_sticky() as u8)
+            + (self.has_undying() as u8)
+            + self.extra_friendly_banner_dups()
     }
 
-    /// Expire friendly-caster durations (called at start of the unit owner's turn).
+    /// Canonical Wave-5 state key for `is_canonical_noop_cast` (`#1620 M4`): includes full
+    /// `doom_count` and `banner_count` so 3-banner cap blocking (`3x ImpendingDoom` or 3 friendly
+    /// banners blocking opponent Doom) is never pruned as a no-op.
+    #[inline]
+    pub const fn effective_wave5_key(self) -> (u8, u8, u8, bool, bool, bool, u8) {
+        (
+            self.absorb_count(),
+            self.soul_catcher_count(),
+            self.doom_count(),
+            self.has_taunt(),
+            self.has_sticky(),
+            self.has_undying(),
+            self.banner_count(),
+        )
+    }
+
+    /// Expire ALL friendly-caster `duration=True` effects (called at start of unit owner's turn
+    /// AND on `Undying` revival: strips `Shield`/`Protection`/`Persistent`/`Taunt`/`Sticky`/
+    /// `Absorb`/`Undying`/`SoulCatcher` + duplicate counter, while KEEPING enemy debuffs
+    /// including `ImpendingDoom`).
     #[inline]
     pub fn clear_friendly(&mut self) {
         self.def_shift = 0;
         self.ward_bonus = 0;
         self.def_add = 0;
         self.flags &= !DUR_FRIENDLY_FLAGS;
+        self.banners = 0;
     }
 
-    /// Expire enemy-caster durations (called at start of the opponent's turn).
+    /// Expire enemy-caster durations including `ImpendingDoom` (called at start of opponent's turn).
     #[inline]
     pub fn clear_enemy(&mut self) {
         self.atk_val = 0;
@@ -753,7 +974,7 @@ impl UnitDur {
             av[0],
             av[1],
             self.flags,
-            self._pad,
+            self.banners,
         ]
     }
 
@@ -766,16 +987,18 @@ impl UnitDur {
             def_add: u16::from_le_bytes([b[2], b[3]]),
             atk_val: i16::from_le_bytes([b[4], b[5]]),
             flags: b[6],
-            _pad: b[7],
+            banners: b[7],
         }
     }
 
-    /// Apply one Cat 4a duration spell in exact `minions-python/minions/rules/units.py:1346-1389`
-    /// operational order.
+    /// Apply one duration spell (Cat 4a + Wave 5 Cat 4c/`ImpendingDoom`) in exact
+    /// `minions-python/minions/rules/units.py:1346-1389` operational order.
     pub fn apply_spell(&mut self, base: &UnitStats, spell: SpellId) {
         match spell {
             SpellId::Shield => {
-                self.def_shift = self.def_shift.saturating_add(1).min(15);
+                // `#1620 M2.2`: mask write to low nibble so `FRIENDLY_DUP_MASK` is never clobbered.
+                let s = (self.def_shift & DEF_SHIFT_MASK).saturating_add(1).min(15);
+                self.def_shift = (self.def_shift & !DEF_SHIFT_MASK) | s;
                 self.def_add = self.def_add.saturating_mul(2);
                 self.ward_bonus = self.ward_bonus.saturating_add(1);
             }
@@ -827,6 +1050,46 @@ impl UnitDur {
             SpellId::WingClip => {
                 self.flags |= DUR_WING_CLIP;
             }
+            SpellId::Taunt => {
+                if (self.banners & BANNER_TAUNT) != 0 {
+                    let d = self.extra_friendly_banner_dups().saturating_add(1).min(2);
+                    self.def_shift =
+                        (self.def_shift & !FRIENDLY_DUP_MASK) | (d << FRIENDLY_DUP_SHIFT);
+                } else {
+                    self.banners |= BANNER_TAUNT;
+                }
+            }
+            SpellId::Sticky => {
+                if (self.banners & BANNER_STICKY) != 0 {
+                    let d = self.extra_friendly_banner_dups().saturating_add(1).min(2);
+                    self.def_shift =
+                        (self.def_shift & !FRIENDLY_DUP_MASK) | (d << FRIENDLY_DUP_SHIFT);
+                } else {
+                    self.banners |= BANNER_STICKY;
+                }
+            }
+            SpellId::Undying => {
+                if (self.banners & BANNER_UNDYING) != 0 {
+                    let d = self.extra_friendly_banner_dups().saturating_add(1).min(2);
+                    self.def_shift =
+                        (self.def_shift & !FRIENDLY_DUP_MASK) | (d << FRIENDLY_DUP_SHIFT);
+                } else {
+                    self.banners |= BANNER_UNDYING;
+                }
+            }
+            SpellId::Absorb => {
+                let cnt = self.absorb_count().saturating_add(1).min(3);
+                self.banners = (self.banners & !BANNER_ABSORB_MASK) | cnt;
+            }
+            SpellId::SoulCatcher => {
+                let cnt = self.soul_catcher_count().saturating_add(1).min(3);
+                self.banners = (self.banners & !BANNER_SOUL_CATCHER_MASK)
+                    | (cnt << BANNER_SOUL_CATCHER_SHIFT);
+            }
+            SpellId::ImpendingDoom => {
+                let cnt = self.doom_count().saturating_add(1).min(3);
+                self.flags = (self.flags & !DUR_DOOM_MASK) | (cnt << DUR_DOOM_SHIFT);
+            }
             _ => {}
         }
     }
@@ -838,7 +1101,7 @@ impl UnitDur {
             return base;
         }
         let shifted = u32::from(base.defense)
-            .checked_shl(u32::from(self.def_shift))
+            .checked_shl(u32::from(self.def_shift_val()))
             .unwrap_or(u32::MAX);
         base.defense = shifted
             .saturating_add(u32::from(self.def_add))
@@ -869,9 +1132,9 @@ impl UnitDur {
 
     /// Closed-form canonical optimal evaluation (`W5`) of a multiset of duration casts
     /// targeting `cell` on top of `existing` durations:
-    /// - Friendly: `Protection* -> Shield* -> Persistent` (maximizes defense `(d + 3p) * 2^s`)
+    /// - Friendly: `Protection* -> Shield* -> Persistent` + Wave 5 friendly banners
     /// - Enemy: `Nerf* -> RayOfEnfeeblement* -> Weaken* -> FreezeRay* -> Lumbering -> Shackle -> WingClip`
-    ///   (minimizes attack; handles `nerf` on 0-atk numeric units -> `1` and `freeze_ray` zeroing `*`/`**`/`***`).
+    ///   + Wave 5 `ImpendingDoom*`
     pub fn eval_canonical_multiset(
         base: &UnitStats,
         existing: UnitDur,
@@ -888,6 +1151,12 @@ impl UnitDur {
         let mut has_lumb = false;
         let mut has_shackle = false;
         let mut has_wing_clip = false;
+        let mut n_taunt = 0u16;
+        let mut n_sticky = 0u16;
+        let mut n_absorb = 0u16;
+        let mut n_undying = 0u16;
+        let mut n_soul_catcher = 0u16;
+        let mut n_doom = 0u16;
 
         for dc in casts {
             if dc.target != cell {
@@ -907,12 +1176,18 @@ impl UnitDur {
                 SpellId::Lumbering => has_lumb = true,
                 SpellId::Shackle => has_shackle = true,
                 SpellId::WingClip => has_wing_clip = true,
+                SpellId::Taunt => n_taunt += 1,
+                SpellId::Sticky => n_sticky += 1,
+                SpellId::Absorb => n_absorb += 1,
+                SpellId::Undying => n_undying += 1,
+                SpellId::SoulCatcher => n_soul_catcher += 1,
+                SpellId::ImpendingDoom => n_doom += 1,
                 _ => {}
             }
         }
 
         let mut out = existing;
-        // Friendly canonical order: Protection* -> Shield* -> Persistent.
+        // Friendly canonical order: Protection* -> Shield* -> Persistent -> Wave 5 banners.
         for _ in 0..n_prot {
             out.apply_spell(base, SpellId::Protection);
         }
@@ -922,8 +1197,23 @@ impl UnitDur {
         if has_pers {
             out.apply_spell(base, SpellId::Persistent);
         }
+        for _ in 0..n_taunt {
+            out.apply_spell(base, SpellId::Taunt);
+        }
+        for _ in 0..n_sticky {
+            out.apply_spell(base, SpellId::Sticky);
+        }
+        for _ in 0..n_absorb {
+            out.apply_spell(base, SpellId::Absorb);
+        }
+        for _ in 0..n_undying {
+            out.apply_spell(base, SpellId::Undying);
+        }
+        for _ in 0..n_soul_catcher {
+            out.apply_spell(base, SpellId::SoulCatcher);
+        }
 
-        // Enemy canonical order: Nerf* -> Ray* -> Weaken* -> FreezeRay* -> keywords.
+        // Enemy canonical order: Nerf* -> Ray* -> Weaken* -> FreezeRay* -> keywords -> ImpendingDoom*.
         for _ in 0..n_nerf {
             out.apply_spell(base, SpellId::Nerf);
         }
@@ -945,22 +1235,28 @@ impl UnitDur {
         if has_wing_clip {
             out.apply_spell(base, SpellId::WingClip);
         }
+        for _ in 0..n_doom {
+            out.apply_spell(base, SpellId::ImpendingDoom);
+        }
         out
     }
 }
 
-/// Non-overflowing 4-byte neural encoding of a cell's active duration (`W6`),
-/// bit-exact with `python/minions_lattice_learner.py` & `python/test_spells_wave1_diff.py`:
-/// - `[0]`: `def_shift` (`0..=15`)
+/// Non-overflowing 4-byte neural encoding of a cell's active duration (`dur21` `#1621 M5.3`),
+/// bit-exact with `python/minions_lattice_learner.py::_make_dur_b2_lut`:
+/// - `[0]`: `def_shift_val()` (`0..=15`; high nibble reserved for terrain/blockade via `encode_rdur_cell_with_terrain`)
 /// - `[1]`: `def_add.min(255) as u8`
-/// - `[2]`: `atk_red.min(255) as u8` (numeric attack reduction; `0` for symbolic attacks)
-/// - `[3]`: `ward_and_dur_flags`:
+/// - `[2]`:
+///   - `bit 7 == 0` (no friendly Wave-5 banners): `(atk_red.min(31)) | (doom_cnt.min(3) << 5)`
+///   - `bit 7 == 1` (friendly Wave-5 banners present):
+///     `taunt | (sticky << 1) | (undying << 2) | (soul_catcher_cnt.min(3) << 3) | (absorb_cnt.min(3) << 5) | 0x80`
+/// - `[3]`: `ward_and_dur_flags` (`doom_cnt` bits `6..=7` of `dur.flags` are masked out):
 ///   - bit 0: `persistent`
 ///   - bit 1: `lumbering`
 ///   - bit 2: `shackle`
 ///   - bit 3: `wing_clip`
 ///   - bit 4: `zero_atk` (effective attack is `Attack::Damage(0)`)
-///   - bit 5: `has_shield` (`dur.def_shift > 0`)
+///   - bit 5: `has_shield` (`dur.def_shift_val() > 0`)
 ///   - bits 6..=7: `dur.ward_bonus.min(3) << 6`
 ///
 /// Always `[0, 0, 0, 0]` when `dur.is_empty()`.
@@ -974,15 +1270,26 @@ pub fn encode_rdur_cell(base: &UnitStats, dur: &UnitDur) -> [u8; RDUR_CHANNELS] 
         (Attack::Damage(b), Attack::Damage(e)) => b.saturating_sub(e),
         _ => 0,
     };
+    let def_shift = dur.def_shift_val();
     let mut flags = (dur.flags & (DUR_PERSISTENT | DUR_LUMBERING | DUR_SHACKLE | DUR_WING_CLIP))
         | ((dur.ward_bonus.min(3)) << 6);
     if matches!(eff.attack, Attack::Damage(0)) {
         flags |= 1 << 4;
     }
-    if dur.def_shift > 0 {
+    if def_shift > 0 {
         flags |= 1 << 5;
     }
-    [dur.def_shift, dur.def_add.min(255) as u8, atk_red, flags]
+    let byte2 = if dur.has_friendly_w5_banners() {
+        (dur.has_taunt() as u8)
+            | ((dur.has_sticky() as u8) << 1)
+            | ((dur.has_undying() as u8) << 2)
+            | (dur.soul_catcher_count().min(3) << 3)
+            | (dur.absorb_count().min(3) << 5)
+            | 0x80
+    } else {
+        (atk_red.min(31)) | (dur.doom_count().min(3) << 5)
+    };
+    [def_shift, dur.def_add.min(255) as u8, byte2, flags]
 }
 
 /// Pack `(terrain, blockaded)` into a 4-bit code `0..=9` for the high nibble of `rdur[c][0]`
@@ -2120,7 +2427,7 @@ impl CombatSpellPlan {
 }
 
 /// Whole-turn spell declaration appended to [`crate::turn::TurnSpec`] (`repr(C)`, align 1,
-/// 113 bytes, all-zero default for spell-less turns).
+/// 115 bytes, all-zero default for spell-less turns).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub struct SpellTurnSpec {
@@ -2163,10 +2470,15 @@ pub struct SpellTurnSpec {
     pub repeat_bounced_plus1: [u8; 2],
     /// Wave 4 (`#1617 M8`): total raw enemy Ward mana paid across all Cat 1 combat casts.
     pub combat_ward_mana: u8,
+    /// Wave 5 (`#1620 M6.2, M8`): combat-consumed `ImpendingDoom` casts resolved mid-combat
+    /// (separate from `durs` so `EndDurations` never double-deducts).
+    pub combat_dooms: u8,
+    /// Wave 5 (`#1620 M6.2, M8`): total raw enemy Ward mana paid across combat `ImpendingDoom` casts.
+    pub combat_doom_ward_mana: u8,
 }
 
 const _: () = assert!(
-    size_of::<SpellTurnSpec>() == 113
+    size_of::<SpellTurnSpec>() == 115
         && size_of::<SpellTurnSpec>() == SPELL_TURN_SPEC_BYTES
         && align_of::<SpellTurnSpec>() == 1
 );
@@ -2202,6 +2514,8 @@ impl SpellTurnSpec {
         repeat_spent: 0,
         repeat_bounced_plus1: [0; 2],
         combat_ward_mana: 0,
+        combat_dooms: 0,
+        combat_doom_ward_mana: 0,
     };
 
     #[inline]
@@ -2259,9 +2573,11 @@ impl SpellTurnSpec {
             && self.repeat_bounced_plus1[0] == 0
             && self.repeat_bounced_plus1[1] == 0
             && self.combat_ward_mana == 0
+            && self.combat_dooms == 0
+            && self.combat_doom_ward_mana == 0
     }
 
-    /// True if any Wave-4 combat spell or `Repeat` field is non-zero.
+    /// True if any Wave-4 combat spell, `Repeat`, or Wave-5 combat `ImpendingDoom` field is non-zero.
     #[inline]
     pub const fn has_combat_spells(&self) -> bool {
         self.combat_cards[0] != 0
@@ -2276,6 +2592,8 @@ impl SpellTurnSpec {
             || self.repeat_bounced_plus1[0] != 0
             || self.repeat_bounced_plus1[1] != 0
             || self.combat_ward_mana != 0
+            || self.combat_dooms != 0
+            || self.combat_doom_ward_mana != 0
     }
 
     /// Total net-spent Cat 1 combat cards (`sum(combat_cards[0..8])`).
@@ -2451,7 +2769,7 @@ impl SpellTurnSpec {
         self.repeat_bounced_plus1 = canonicalize_repeat_bounced(self.repeat_bounced_plus1);
     }
 
-    /// Serialize to fixed `SPELL_TURN_SPEC_BYTES` (113B) raw little-endian bytes.
+    /// Serialize to fixed `SPELL_TURN_SPEC_BYTES` (115B) raw little-endian bytes.
     #[inline]
     pub fn to_bytes(&self) -> [u8; SPELL_TURN_SPEC_BYTES] {
         let mut out = [0u8; SPELL_TURN_SPEC_BYTES];
@@ -2508,21 +2826,25 @@ impl SpellTurnSpec {
         at += 2;
         out[at] = self.combat_ward_mana;
         at += 1;
+        debug_assert_eq!(at, SPELL_TURN_SPEC_BYTES_W4);
+        out[at] = self.combat_dooms;
+        out[at + 1] = self.combat_doom_ward_mana;
+        at += 2;
         debug_assert_eq!(at, SPELL_TURN_SPEC_BYTES);
         out
     }
 
-    /// Deserialize from Wave-1 (`SPELL_TURN_SPEC_BYTES_W1` = 45B), Wave-2
-    /// (`SPELL_TURN_SPEC_BYTES_W2` = 59B), Wave-3 (`SPELL_TURN_SPEC_BYTES_W3` = 101B),
-    /// or Wave-4 (`SPELL_TURN_SPEC_BYTES` = 113B) raw bytes with validation.
+    /// Deserialize from Wave-1 (`45B`), Wave-2 (`59B`), Wave-3 (`101B`), Wave-4 (`113B`),
+    /// or Wave-5 (`SPELL_TURN_SPEC_BYTES` = `115B`) raw bytes with validation.
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
         if b.len() != SPELL_TURN_SPEC_BYTES_W1
             && b.len() != SPELL_TURN_SPEC_BYTES_W2
             && b.len() != SPELL_TURN_SPEC_BYTES_W3
+            && b.len() != SPELL_TURN_SPEC_BYTES_W4
             && b.len() != SPELL_TURN_SPEC_BYTES
         {
             bail!(
-                "spell turn spec: expected {SPELL_TURN_SPEC_BYTES_W1}, {SPELL_TURN_SPEC_BYTES_W2}, {SPELL_TURN_SPEC_BYTES_W3}, or {SPELL_TURN_SPEC_BYTES} bytes, got {}",
+                "spell turn spec: expected {SPELL_TURN_SPEC_BYTES_W1}, {SPELL_TURN_SPEC_BYTES_W2}, {SPELL_TURN_SPEC_BYTES_W3}, {SPELL_TURN_SPEC_BYTES_W4}, or {SPELL_TURN_SPEC_BYTES} bytes, got {}",
                 b.len()
             );
         }
@@ -2577,7 +2899,7 @@ impl SpellTurnSpec {
             s.n_end_terrain = b[at];
             at += 1;
         }
-        if b.len() == SPELL_TURN_SPEC_BYTES {
+        if b.len() >= SPELL_TURN_SPEC_BYTES_W4 {
             s.combat_cards.copy_from_slice(&b[at..at + 8]);
             at += 8;
             s.repeat_spent = b[at];
@@ -2585,6 +2907,11 @@ impl SpellTurnSpec {
             s.repeat_bounced_plus1.copy_from_slice(&b[at..at + 2]);
             at += 2;
             s.combat_ward_mana = b[at];
+            at += 1;
+        }
+        if b.len() >= SPELL_TURN_SPEC_BYTES {
+            s.combat_dooms = b[at];
+            s.combat_doom_ward_mana = b[at + 1];
         }
         if (s.n_durs as usize) > MAX_DUR_CASTS {
             bail!("spell turn spec: n_durs {} > {MAX_DUR_CASTS}", s.n_durs);
@@ -2809,9 +3136,12 @@ impl PhiEval {
     }
 }
 
-/// Check if casting `spell` on `cell` is a no-op relative to canonical stats on `cell` (`W5`).
+/// Check if casting `spell` on `cell` is a no-op relative to canonical stats and Wave-5
+/// banners/banner-cap on `cell` (`W5` + `#1620 M4`).
 ///
-/// Note: `Nerf` on a `0`-attack numeric unit raises attack to `1`, so it is NOT a no-op!
+/// Note: `Nerf` on a `0`-attack numeric unit raises attack to `1`, and Wave-5 banner casts
+/// that change `effective_wave5_key` (including `banner_count` up to 3 for 3-banner cap blocking)
+/// are NOT no-ops!
 #[inline]
 pub fn is_canonical_noop_cast(
     base: &UnitStats,
@@ -2820,12 +3150,13 @@ pub fn is_canonical_noop_cast(
     spell: SpellId,
     cell: u8,
 ) -> bool {
-    let before = UnitDur::eval_canonical_multiset(base, existing, durs_so_far, cell).apply_to(*base);
+    let dur_before = UnitDur::eval_canonical_multiset(base, existing, durs_so_far, cell);
     let mut extended = Vec::with_capacity(durs_so_far.len() + 1);
     extended.extend_from_slice(durs_so_far);
     extended.push(DurCast::new(spell, cell));
-    let after = UnitDur::eval_canonical_multiset(base, existing, &extended, cell).apply_to(*base);
-    before == after
+    let dur_after = UnitDur::eval_canonical_multiset(base, existing, &extended, cell);
+    dur_before.apply_to(*base) == dur_after.apply_to(*base)
+        && dur_before.effective_wave5_key() == dur_after.effective_wave5_key()
 }
 
 #[cfg(test)]
@@ -2839,9 +3170,11 @@ mod tests {
         SpawnGrant, SpellId, SpellState, SpellTurnSpec, TerrainOp, UnitDur, BLOCKADE_SPELL_MASK,
         CAT1_SPELL_MASK, CAT2B_SPELL_MASK, CAT3_SPELL_MASK, FULL_46_SPELL_MASK, NUM_SPELLS,
         SPELL_META, SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1, SPELL_TURN_SPEC_BYTES_W2,
-        SPELL_TURN_SPEC_BYTES_W3, TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
-        TERRAIN_OP_TERRAFORM, WAVE1_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELLS, WAVE2_SPELL_MASK,
-        WAVE3_SPELLS, WAVE3_SPELL_MASK, WAVE4_ADDED_MASK, WAVE4_SPELLS, WAVE4_SPELL_MASK,
+        SPELL_TURN_SPEC_BYTES_W3, SPELL_TURN_SPEC_BYTES_W4, TERRAIN_OP_NATIVE,
+        TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM, WAVE1_SPELLS,
+        WAVE1_SPELL_MASK, WAVE2_SPELLS, WAVE2_SPELL_MASK, WAVE3_SPELLS, WAVE3_SPELL_MASK,
+        WAVE4_ADDED_MASK, WAVE4_SPELLS, WAVE4_SPELL_MASK, WAVE5_ONLY_SPELL_MASK, WAVE5_SPELLS,
+        WAVE5_SPELL_MASK,
     };
     use crate::bitboard::bit;
     use crate::map::{rot, rot_bb, NO_CELL};
@@ -3094,11 +3427,12 @@ mod tests {
         assert_eq!(r.spawn_grants[1].cell, rot(9) as u8);
         assert_eq!(r.spawn_grants[1].reach, 2);
 
-        // SpellTurnSpec 45B W1 + 59B W2 + 101B W3 + 113B W4 wire compatibility & is_empty().
+        // SpellTurnSpec 45B W1 + 59B W2 + 101B W3 + 113B W4 + 115B W5 wire compatibility & is_empty().
         assert_eq!(SPELL_TURN_SPEC_BYTES_W1, 45);
         assert_eq!(SPELL_TURN_SPEC_BYTES_W2, 59);
         assert_eq!(SPELL_TURN_SPEC_BYTES_W3, 101);
-        assert_eq!(SPELL_TURN_SPEC_BYTES, 113);
+        assert_eq!(SPELL_TURN_SPEC_BYTES_W4, 113);
+        assert_eq!(SPELL_TURN_SPEC_BYTES, 115);
         let mut spec = SpellTurnSpec::EMPTY;
         assert!(spec.is_empty());
         spec.pcb_mode = 1;
@@ -3246,7 +3580,7 @@ mod tests {
         assert!(!s3.is_empty());
         s3.canonicalize();
         let raw = s3.to_bytes();
-        assert_eq!(raw.len(), 113);
+        assert_eq!(raw.len(), SPELL_TURN_SPEC_BYTES);
         assert_eq!(SpellTurnSpec::from_bytes(&raw).unwrap(), s3);
         assert_eq!(
             SpellTurnSpec::from_bytes(&raw[..SPELL_TURN_SPEC_BYTES_W3]).unwrap(),
@@ -3328,15 +3662,19 @@ mod tests {
             s4.repeat_bounced_plus1,
             [(SpellId::Dismember as u8) + 1, 0]
         );
-        let raw113 = s4.to_bytes();
-        assert_eq!(raw113.len(), 113);
-        assert_eq!(SpellTurnSpec::from_bytes(&raw113).unwrap(), s4);
+        let raw115 = s4.to_bytes();
+        assert_eq!(raw115.len(), SPELL_TURN_SPEC_BYTES);
+        assert_eq!(SpellTurnSpec::from_bytes(&raw115).unwrap(), s4);
+        assert_eq!(
+            SpellTurnSpec::from_bytes(&raw115[..SPELL_TURN_SPEC_BYTES_W4]).unwrap(),
+            s4
+        );
 
         // Reject invalid spell id (> NUM_SPELLS) or duration spell in repeat_bounced_plus1.
-        let mut bad_id = raw113;
+        let mut bad_id = raw115;
         bad_id[110] = (NUM_SPELLS as u8) + 1;
         assert!(SpellTurnSpec::from_bytes(&bad_id).is_err());
-        let mut bad_dur = raw113;
+        let mut bad_dur = raw115;
         bad_dur[110] = (SpellId::Shield as u8) + 1;
         assert!(SpellTurnSpec::from_bytes(&bad_dur).is_err());
 
@@ -3369,5 +3707,120 @@ mod tests {
         let p_mw_shield = PhiEval::compute_with_repeat(0, 3, false, 1, 2, 0, 1, true, true, 1, 1);
         assert!(p_mw_shield.with_well_ok(2));
         assert!(p_mw_shield.mana_well_forced(2));
+    }
+
+    #[test]
+    fn wave5_masks_unit_dur_dur21_m4_and_115b_spec() {
+        assert_eq!(WAVE5_ONLY_SPELL_MASK.count_ones(), 6);
+        assert_eq!(WAVE5_SPELL_MASK.count_ones(), 41);
+        assert_eq!(multiset_total(&full_deck_counts(WAVE5_ONLY_SPELL_MASK)), 12);
+        assert_eq!(multiset_total(&full_deck_counts(WAVE5_SPELL_MASK)), 114);
+        for sp in WAVE5_SPELLS {
+            assert!(sp.is_wave5());
+        }
+        for sp in [
+            SpellId::ImpendingDoom,
+            SpellId::Taunt,
+            SpellId::Sticky,
+            SpellId::Absorb,
+            SpellId::Undying,
+            SpellId::SoulCatcher,
+        ] {
+            assert!(sp.is_wave5_only());
+            assert!(sp.is_duration());
+            assert!(sp.is_banner());
+        }
+
+        // 8B UnitDur: Shield M2.2 masked write + duplicate friendly banners + enemy doom coexistence.
+        let base = UnitDef::new(4, 2, 2, 3, 2, 1, false, false, false, false).to_unit_stats();
+        let mut d = UnitDur::EMPTY;
+        d.apply_spell(&base, SpellId::Taunt);
+        d.apply_spell(&base, SpellId::Taunt); // dup #1 -> def_shift[4..=5] = 1
+        d.apply_spell(&base, SpellId::ImpendingDoom);
+        assert_eq!(d.banner_count(), 3);
+        assert!(d.has_taunt());
+        assert_eq!(d.extra_friendly_banner_dups(), 1);
+        assert_eq!(d.doom_count(), 1);
+        assert_eq!(d.def_shift_val(), 0);
+        // Shield must not clobber FRIENDLY_DUP_MASK, and dup bits must not inflate defense or has_shield!
+        assert_eq!(d.apply_to(base).defense, base.defense);
+        let enc_no_shield = encode_rdur_cell(&base, &d);
+        assert_eq!(enc_no_shield[0], 0);
+        assert_eq!(enc_no_shield[3] & (1 << 5), 0, "has_shield must be 0");
+        d.apply_spell(&base, SpellId::Shield);
+        assert_eq!(d.def_shift_val(), 1);
+        assert_eq!(d.extra_friendly_banner_dups(), 1);
+        assert_eq!(d.apply_to(base).defense, base.defense * 2);
+        // V8 8-byte roundtrip.
+        assert_eq!(UnitDur::from_bytes(d.to_bytes()), d);
+        // clear_friendly strips Shield + Taunt + dup counter, KEEPS doom_cnt!
+        d.clear_friendly();
+        assert_eq!(d.def_shift_val(), 0);
+        assert_eq!(d.extra_friendly_banner_dups(), 0);
+        assert!(!d.has_taunt());
+        assert_eq!(d.doom_count(), 1);
+        assert_eq!(d.banner_count(), 1);
+        // clear_enemy strips doom_cnt.
+        d.clear_enemy();
+        assert!(d.is_empty());
+
+        // `#1621 M5.3` dur21 Byte 2 encoding parity with `_make_dur_b2_lut`:
+        // (a) Enemy debuffs + doom (bit 7 == 0): `(atk_red.min(31)) | (doom_cnt << 5)`.
+        let mut d_enemy = UnitDur::EMPTY;
+        d_enemy.apply_spell(&base, SpellId::Weaken); // atk 2 -> 1 (atk_red = 1)
+        d_enemy.apply_spell(&base, SpellId::ImpendingDoom);
+        d_enemy.apply_spell(&base, SpellId::ImpendingDoom); // doom_cnt = 2
+        let enc_e = encode_rdur_cell(&base, &d_enemy);
+        assert_eq!(enc_e[2], 1 | (2 << 5));
+        assert_eq!(enc_e[2] & 0x80, 0);
+        assert_eq!(enc_e[3] & 0xC0, 0, "doom_cnt must NOT leak into ward_bonus bits");
+
+        // (b) Friendly Wave-5 banners (bit 7 == 1):
+        // `taunt | (sticky<<1) | (undying<<2) | (sc_cnt<<3) | (abs_cnt<<5) | 0x80`.
+        let mut d_fr = UnitDur::EMPTY;
+        d_fr.apply_spell(&base, SpellId::Taunt);
+        d_fr.apply_spell(&base, SpellId::Sticky);
+        d_fr.apply_spell(&base, SpellId::Undying);
+        d_fr.apply_spell(&base, SpellId::SoulCatcher);
+        d_fr.apply_spell(&base, SpellId::SoulCatcher); // sc = 2
+        d_fr.apply_spell(&base, SpellId::Absorb); // abs = 1
+        let enc_f = encode_rdur_cell(&base, &d_fr);
+        assert_eq!(enc_f[2], 1 | (1 << 1) | (1 << 2) | (2 << 3) | (1 << 5) | 0x80);
+
+        // M4 is_canonical_noop_cast: 3x ImpendingDoom and 3 friendly banners are NOT pruned!
+        let c0 = [];
+        let c1 = [DurCast::new(SpellId::ImpendingDoom, 5)];
+        let c2 = [
+            DurCast::new(SpellId::ImpendingDoom, 5),
+            DurCast::new(SpellId::ImpendingDoom, 5),
+        ];
+        assert!(!is_canonical_noop_cast(&base, UnitDur::EMPTY, &c0, SpellId::ImpendingDoom, 5));
+        assert!(!is_canonical_noop_cast(&base, UnitDur::EMPTY, &c1, SpellId::ImpendingDoom, 5));
+        assert!(!is_canonical_noop_cast(&base, UnitDur::EMPTY, &c2, SpellId::ImpendingDoom, 5));
+        // Duplicate Taunt up to 3 banners is NOT pruned (blocks enemy ImpendingDoom!).
+        let t1 = [DurCast::new(SpellId::Taunt, 5)];
+        let t2 = [DurCast::new(SpellId::Taunt, 5), DurCast::new(SpellId::Taunt, 5)];
+        assert!(!is_canonical_noop_cast(&base, UnitDur::EMPTY, &t1, SpellId::Taunt, 5));
+        assert!(!is_canonical_noop_cast(&base, UnitDur::EMPTY, &t2, SpellId::Taunt, 5));
+
+        // 115B SpellTurnSpec roundtrip + is_empty + has_combat_spells.
+        let mut s5 = SpellTurnSpec::EMPTY;
+        assert!(s5.is_empty());
+        assert!(!s5.has_combat_spells());
+        s5.combat_dooms = 1;
+        s5.combat_doom_ward_mana = 2;
+        assert!(!s5.is_empty());
+        assert!(s5.has_combat_spells());
+        let raw = s5.to_bytes();
+        assert_eq!(raw.len(), 115);
+        assert_eq!(SpellTurnSpec::from_bytes(&raw).unwrap(), s5);
+        // Legacy 45B/59B/101B/113B tiers decode cleanly with combat_dooms == 0.
+        let mut s4_only = SpellTurnSpec::EMPTY;
+        s4_only.combat_ward_mana = 1;
+        let raw_s4 = s4_only.to_bytes();
+        assert_eq!(
+            SpellTurnSpec::from_bytes(&raw_s4[..SPELL_TURN_SPEC_BYTES_W4]).unwrap(),
+            s4_only
+        );
     }
 }

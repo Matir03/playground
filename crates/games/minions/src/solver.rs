@@ -58,6 +58,8 @@ fn objective_distance(state: &MinionsState, side: u8, cell: u8) -> u32 {
 }
 
 /// What an attack from `from` onto `to` would do: `(damage, bounces, kills)`.
+/// Accounts for Wave-4 `CriticalHit` and Wave-5 `Taunt`, `Absorb`, `SoulCatcher`,
+/// `Undying`, and leave-play `ImpendingDoom`.
 fn attack_effect(
     state: &MinionsState,
     from: u8,
@@ -67,27 +69,79 @@ fn attack_effect(
     let (_, att) = state.piece_at(from).expect("attacker exists");
     let att_stats = state.effective_stats_at(from);
     let def_stats = state.effective_stats_at(to);
+    if !state.taunt_allows(from, to) {
+        return (0, false, false);
+    }
+    let dur = state.unit_dur_at(to);
+    if dur.absorb_count() > 0 {
+        return (0, false, false);
+    }
+    let has_crit = state
+        .spells
+        .as_deref()
+        .is_some_and(|sp| sp.crit_stacks[to as usize] > 0);
     let (damage, bounce) = match att_stats.attack {
         Attack::Damage(0) => (0, false),
         Attack::Damage(_) if att_stats.flurry => {
             let rem = state.remaining_attack_capacity(from, att);
             let tgt_rem = def_stats.defense.saturating_sub(state.damage_on(to));
-            (
-                explicit_dmg.unwrap_or_else(|| (u16::from(rem).min(tgt_rem)) as u8),
-                false,
-            )
+            let needed = if has_crit {
+                tgt_rem.div_ceil(2)
+            } else {
+                tgt_rem
+            };
+            let spend = explicit_dmg.unwrap_or_else(|| (u16::from(rem).min(needed)) as u8);
+            let deal = if has_crit {
+                spend.saturating_mul(2)
+            } else {
+                spend
+            };
+            (deal, false)
         }
-        Attack::Damage(d) => (d, false),
+        Attack::Damage(d) => (if has_crit { d.saturating_mul(2) } else { d }, false),
         Attack::Unsummon(_) => {
             if def_stats.persistent {
-                (1, false)
+                (if has_crit { 2 } else { 1 }, false)
             } else {
                 (0, true)
             }
         }
     };
-    let kills = !bounce && state.damage_on(to).saturating_add(u16::from(damage)) >= def_stats.defense;
-    (damage, bounce, kills)
+    if bounce {
+        if dur.doom_count() > 0 {
+            if dur.soul_catcher_count() > 0 {
+                return (0, true, false);
+            }
+            if dur.has_undying() {
+                return (0, false, false);
+            }
+            return (0, false, true);
+        }
+        return (0, true, false);
+    }
+    let lethal = state.damage_on(to).saturating_add(u16::from(damage)) >= def_stats.defense;
+    if !lethal {
+        return (damage, false, false);
+    }
+    if def_stats.necromancer {
+        return (damage, false, true);
+    }
+    if dur.soul_catcher_count() > 0 {
+        if dur.doom_count() > 0 {
+            if dur.soul_catcher_count() >= 2 {
+                return (damage, true, false);
+            }
+            if dur.has_undying() {
+                return (damage, false, false);
+            }
+            return (damage, false, true);
+        }
+        return (damage, true, false);
+    }
+    if dur.has_undying() {
+        return (damage, false, false);
+    }
+    (damage, false, true)
 }
 
 fn score(state: &MinionsState, mv: &MinionsMove) -> i32 {

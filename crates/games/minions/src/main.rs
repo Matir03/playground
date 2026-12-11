@@ -33,7 +33,7 @@ use minions_engine::lattice::RootedParams;
 use minions_engine::map::{idx, N as MAP_N, NO_CELL, NUM_CELLS};
 use minions_engine::spells::{
     SpellId, SpellState, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
-    WAVE4_SPELL_MASK,
+    WAVE4_SPELL_MASK, WAVE5_SPELL_MASK,
 };
 use minions_engine::stepsp::{
     apply_t1x, money_probe, parse_eval_necros, parse_eval_rosters, parse_t1x_pairs,
@@ -4576,7 +4576,9 @@ fn build_diff_state(case: &JsonValue) -> Result<(MinionsState, DiffUnitMeta)> {
     let init = &case["init"];
     let seed = case["seed"].as_u64().unwrap_or(0);
     let wave = case["wave"].as_u64().unwrap_or(1);
-    let active_mask = if wave >= 4 {
+    let active_mask = if wave >= 5 {
+        WAVE5_SPELL_MASK
+    } else if wave >= 4 {
         WAVE4_SPELL_MASK
     } else if wave >= 3 {
         WAVE3_SPELL_MASK
@@ -4779,6 +4781,8 @@ fn build_diff_state(case: &JsonValue) -> Result<(MinionsState, DiffUnitMeta)> {
     }
     state.spells_enabled = true;
     state.spells = Some(Box::new(sp));
+    let nu = state.necros_used;
+    state = state.with_necros_used(nu);
     if let Some(np_obj) = init["necro_pick_pending"].as_object() {
         let p0 = np_obj
             .get("yellow")
@@ -5038,6 +5042,7 @@ fn parse_diff_move(
             Ok(MinionsMove::Exile { at })
         }
         "end_phase" => Ok(MinionsMove::EndPhase),
+        "resign" => Ok(MinionsMove::Resign),
         other => bail!("case {case_id} turn {t_idx} act {a_idx}: unknown kind '{other}'"),
     }
 }
@@ -5144,109 +5149,189 @@ fn verify_diff_snapshot(
             hand_to_sorted_names(&exp_hand),
         );
     }
-    let units = snap["units"]
-        .as_object()
-        .ok_or_else(|| anyhow!("case {case_id} {label}: missing units"))?;
-    let mut seen_cells = 0usize;
-    for (hex_str, uval) in units {
-        let cell = parse_diff_hex(hex_str)?;
-        let (side, unit) = state
-            .piece_at(cell)
-            .ok_or_else(|| anyhow!("case {case_id} {label}: missing Rust unit at {hex_str}"))?;
-        let exp_team = parse_diff_side(uval["team"].as_str().unwrap_or(""))?;
-        ensure!(
-            side == exp_team,
-            "case {case_id} {label}: team mismatch at {hex_str} rust={side} py={exp_team}"
-        );
-        if let Some(tpl) = uval["template_id"].as_str() {
-            if let Ok(exp_u) = umeta.lookup(tpl) {
+    if let Some(sc_obj) = snap["scores"].as_object() {
+        for (s_idx, col) in [(0usize, "yellow"), (1usize, "blue")] {
+            if let Some(exp_sc) = sc_obj.get(col).and_then(JsonValue::as_u64) {
                 ensure!(
-                    unit == exp_u,
-                    "case {case_id} {label}: unit mismatch at {hex_str} rust={unit:?} py={exp_u:?} ({tpl})"
+                    u64::from(state.scores[s_idx]) == exp_sc,
+                    "case {case_id} {label}: scores[{col}] mismatch rust={} py={exp_sc}",
+                    state.scores[s_idx]
                 );
             }
         }
-        let eff = state.effective_stats_at(cell);
-        let exp_def = uval["defense"].as_u64().unwrap_or(0) as u16;
-        let exp_atk = parse_diff_attack(&uval["attack"])?;
-        let exp_ward = uval["ward"].as_u64().unwrap_or(0) as u8;
-        let exp_spd = uval["speed"].as_u64().unwrap_or(0) as u8;
-        let exp_rng = uval["range"].as_u64().unwrap_or(0) as u8;
-        let exp_fly = uval["flying"].as_bool().unwrap_or(false);
-        let exp_lumb = uval["lumbering"].as_bool().unwrap_or(false);
-        let exp_pers = uval["persistent"].as_bool().unwrap_or(false);
-        let exp_dmg = uval["damage"].as_u64().unwrap_or(0) as u16;
-        let got_dmg = if side == state.side {
-            0
-        } else {
-            state.damage_on(cell)
+    }
+    if let Some(exp_w) = snap["winner"].as_str() {
+        let exp_code = match exp_w {
+            "yellow" => 1u8,
+            "blue" => 2u8,
+            "draw" => 3u8,
+            _ => 0u8,
         };
         ensure!(
-            eff.defense == exp_def
-                && eff.attack == exp_atk
-                && eff.ward == exp_ward
-                && eff.speed == exp_spd
-                && eff.range == exp_rng
-                && eff.flying == exp_fly
-                && eff.lumbering == exp_lumb
-                && eff.persistent == exp_pers
-                && got_dmg == exp_dmg,
-            "case {case_id} {label}: unit stat mismatch at {hex_str}: rust=(def={}, atk={:?}, ward={}, spd={}, rng={}, fly={}, lumb={}, pers={}, dmg={}) py=(def={exp_def}, atk={exp_atk:?}, ward={exp_ward}, spd={exp_spd}, rng={exp_rng}, fly={exp_fly}, lumb={exp_lumb}, pers={exp_pers}, dmg={exp_dmg})",
-            eff.defense,
-            eff.attack,
-            eff.ward,
-            eff.speed,
-            eff.range,
-            eff.flying,
-            eff.lumbering,
-            eff.persistent,
-            got_dmg,
+            state.winner == exp_code,
+            "case {case_id} {label}: winner mismatch rust={} py={exp_w}({exp_code})",
+            state.winner
         );
-        if let Some(exp_spwn) = uval["spawn"].as_bool() {
-            ensure!(
-                eff.spawn == exp_spwn,
-                "case {case_id} {label}: spawn stat mismatch at {hex_str} rust={} py={exp_spwn}",
-                eff.spawn
-            );
-        }
-        if let Some(exp_cs) = uval["crit_stacks"].as_u64() {
-            ensure!(
-                u64::from(sp.crit_stacks[cell as usize]) == exp_cs,
-                "case {case_id} {label}: crit_stacks mismatch at {hex_str} rust={} py={exp_cs}",
-                sp.crit_stacks[cell as usize]
-            );
-        }
-        if side == state.side {
-            let ps = state.pstate[cell as usize];
-            if let Some(exp_exh) = uval["exhausted"].as_bool() {
-                ensure!(
-                    (ps & EXHAUSTED != 0) == exp_exh,
-                    "case {case_id} {label}: exhausted mismatch at {hex_str} rust={} py={exp_exh}",
-                    ps & EXHAUSTED != 0
-                );
-            }
-            if let Some(exp_atk_f) = uval["attacked"].as_bool() {
-                ensure!(
-                    (ps & ATTACKED != 0) == exp_atk_f,
-                    "case {case_id} {label}: attacked mismatch at {hex_str} rust={} py={exp_atk_f}",
-                    ps & ATTACKED != 0
-                );
-            }
-            if let Some(exp_mov) = uval["moved"].as_bool() {
-                ensure!(
-                    (ps & MOVED != 0) == exp_mov,
-                    "case {case_id} {label}: moved mismatch at {hex_str} rust={} py={exp_mov}",
-                    ps & MOVED != 0
-                );
-            }
-        }
-        seen_cells += 1;
     }
-    let rust_units = state.cells.iter().filter(|&&c| c != 0).count();
-    ensure!(
-        rust_units == seen_cells,
-        "case {case_id} {label}: unit count mismatch rust={rust_units} py={seen_cells}"
-    );
+    if let Some(units) = snap["units"].as_object() {
+        let mut seen_cells = 0usize;
+        for (hex_str, uval) in units {
+            let cell = parse_diff_hex(hex_str)?;
+            let (side, unit) = state
+                .piece_at(cell)
+                .ok_or_else(|| anyhow!("case {case_id} {label}: missing Rust unit at {hex_str}"))?;
+            let exp_team = parse_diff_side(uval["team"].as_str().unwrap_or(""))?;
+            ensure!(
+                side == exp_team,
+                "case {case_id} {label}: team mismatch at {hex_str} rust={side} py={exp_team}"
+            );
+            if let Some(tpl) = uval["template_id"].as_str() {
+                if let Ok(exp_u) = umeta.lookup(tpl) {
+                    ensure!(
+                        unit == exp_u,
+                        "case {case_id} {label}: unit mismatch at {hex_str} rust={unit:?} py={exp_u:?} ({tpl})"
+                    );
+                }
+            }
+            let eff = state.effective_stats_at(cell);
+            let exp_def = uval["defense"].as_u64().unwrap_or(0) as u16;
+            let exp_atk = parse_diff_attack(&uval["attack"])?;
+            let exp_ward = uval["ward"].as_u64().unwrap_or(0) as u8;
+            let exp_spd = uval["speed"].as_u64().unwrap_or(0) as u8;
+            let exp_rng = uval["range"].as_u64().unwrap_or(0) as u8;
+            let exp_fly = uval["flying"].as_bool().unwrap_or(false);
+            let exp_lumb = uval["lumbering"].as_bool().unwrap_or(false);
+            let exp_pers = uval["persistent"].as_bool().unwrap_or(false);
+            let exp_dmg = uval["damage"].as_u64().unwrap_or(0) as u16;
+            let got_dmg = if side == state.side {
+                0
+            } else {
+                state.damage_on(cell)
+            };
+            ensure!(
+                eff.defense == exp_def
+                    && eff.attack == exp_atk
+                    && eff.ward == exp_ward
+                    && eff.speed == exp_spd
+                    && eff.range == exp_rng
+                    && eff.flying == exp_fly
+                    && eff.lumbering == exp_lumb
+                    && eff.persistent == exp_pers
+                    && got_dmg == exp_dmg,
+                "case {case_id} {label}: unit stat mismatch at {hex_str}: rust=(def={}, atk={:?}, ward={}, spd={}, rng={}, fly={}, lumb={}, pers={}, dmg={}) py=(def={exp_def}, atk={exp_atk:?}, ward={exp_ward}, spd={exp_spd}, rng={exp_rng}, fly={exp_fly}, lumb={exp_lumb}, pers={exp_pers}, dmg={exp_dmg})",
+                eff.defense,
+                eff.attack,
+                eff.ward,
+                eff.speed,
+                eff.range,
+                eff.flying,
+                eff.lumbering,
+                eff.persistent,
+                got_dmg,
+            );
+            if let Some(exp_spwn) = uval["spawn"].as_bool() {
+                ensure!(
+                    eff.spawn == exp_spwn,
+                    "case {case_id} {label}: spawn stat mismatch at {hex_str} rust={} py={exp_spwn}",
+                    eff.spawn
+                );
+            }
+            if let Some(exp_cs) = uval["crit_stacks"].as_u64() {
+                ensure!(
+                    u64::from(sp.crit_stacks[cell as usize]) == exp_cs,
+                    "case {case_id} {label}: crit_stacks mismatch at {hex_str} rust={} py={exp_cs}",
+                    sp.crit_stacks[cell as usize]
+                );
+            }
+            let dur = state.unit_dur_at(cell);
+            if let Some(exp_b) = uval["banner_count"].as_u64() {
+                let got_b = state.banner_count_at(cell as usize);
+                ensure!(
+                    u64::from(got_b) == exp_b,
+                    "case {case_id} {label}: banner_count mismatch at {hex_str} rust={got_b} py={exp_b}"
+                );
+            }
+            if let Some(exp_t) = uval["taunt"].as_bool() {
+                ensure!(
+                    dur.has_taunt() == exp_t,
+                    "case {case_id} {label}: taunt mismatch at {hex_str} rust={} py={exp_t}",
+                    dur.has_taunt()
+                );
+            }
+            if let Some(exp_st) = uval["sticky"].as_bool() {
+                ensure!(
+                    dur.has_sticky() == exp_st,
+                    "case {case_id} {label}: sticky mismatch at {hex_str} rust={} py={exp_st}",
+                    dur.has_sticky()
+                );
+            }
+            if let Some(exp_u) = uval["undying"].as_bool() {
+                ensure!(
+                    dur.has_undying() == exp_u,
+                    "case {case_id} {label}: undying mismatch at {hex_str} rust={} py={exp_u}",
+                    dur.has_undying()
+                );
+            }
+            if let Some(exp_a) = uval["absorb"].as_u64() {
+                ensure!(
+                    u64::from(dur.absorb_count()) == exp_a,
+                    "case {case_id} {label}: absorb mismatch at {hex_str} rust={} py={exp_a}",
+                    dur.absorb_count()
+                );
+            }
+            if let Some(exp_sc) = uval["soul_catcher"].as_u64() {
+                ensure!(
+                    u64::from(dur.soul_catcher_count()) == exp_sc,
+                    "case {case_id} {label}: soul_catcher mismatch at {hex_str} rust={} py={exp_sc}",
+                    dur.soul_catcher_count()
+                );
+            }
+            if let Some(exp_d) = uval["impending_doom"].as_u64() {
+                ensure!(
+                    u64::from(dur.doom_count()) == exp_d,
+                    "case {case_id} {label}: impending_doom mismatch at {hex_str} rust={} py={exp_d}",
+                    dur.doom_count()
+                );
+            }
+            if side == state.side {
+                let ps = state.pstate[cell as usize];
+                if let Some(exp_exh) = uval["exhausted"].as_bool() {
+                    ensure!(
+                        (ps & EXHAUSTED != 0) == exp_exh,
+                        "case {case_id} {label}: exhausted mismatch at {hex_str} rust={} py={exp_exh}",
+                        ps & EXHAUSTED != 0
+                    );
+                }
+                if let Some(exp_atk_f) = uval["attacked"].as_bool() {
+                    ensure!(
+                        (ps & ATTACKED != 0) == exp_atk_f,
+                        "case {case_id} {label}: attacked mismatch at {hex_str} rust={} py={exp_atk_f}",
+                        ps & ATTACKED != 0
+                    );
+                }
+                if let Some(exp_mov) = uval["moved"].as_bool() {
+                    ensure!(
+                        (ps & MOVED != 0) == exp_mov,
+                        "case {case_id} {label}: moved mismatch at {hex_str} rust={} py={exp_mov}",
+                        ps & MOVED != 0
+                    );
+                }
+                if let Some(exp_rem) = uval["flurry_remaining"].as_u64() {
+                    let got_rem = state.remaining_attack_capacity(cell, unit);
+                    ensure!(
+                        u64::from(got_rem) == exp_rem,
+                        "case {case_id} {label}: flurry_remaining mismatch at {hex_str} rust={got_rem} py={exp_rem}"
+                    );
+                }
+            }
+            seen_cells += 1;
+        }
+        let rust_units = state.cells.iter().filter(|&&c| c != 0).count();
+        ensure!(
+            rust_units == seen_cells,
+            "case {case_id} {label}: unit count mismatch rust={rust_units} py={seen_cells}"
+        );
+    }
     if let Some(t_obj) = snap
         .get("terrain")
         .or_else(|| snap.get("terrains"))
@@ -5423,7 +5508,11 @@ fn run_spell_diff() -> Result<()> {
                 })
                 .transpose()?;
 
-            Minions::end_turn_with_replay(&mut state, Some(&replay_discards), replay_draw)?;
+            if tval["resigned"].as_bool().unwrap_or(false) {
+                Minions::resign_board_with_replay(&mut state, Some(&replay_discards), replay_draw)?;
+            } else {
+                Minions::end_turn_with_replay(&mut state, Some(&replay_discards), replay_draw)?;
+            }
             verify_diff_snapshot(
                 case_id,
                 &format!("post_turn_{t_idx}"),
@@ -5434,6 +5523,18 @@ fn run_spell_diff() -> Result<()> {
         }
 
         verify_diff_snapshot(case_id, "final", &state, &case["final"], &umeta)?;
+        if case["wave"].as_u64().unwrap_or(1) >= 5 {
+            let enc = state.encode_state_v8();
+            let dec = Minions::decode_state(&enc)?;
+            ensure!(
+                dec == state,
+                "case {case_id}: V8 wire roundtrip mismatch on final state"
+            );
+            ensure!(
+                state.rotated().rotated() == state,
+                "case {case_id}: rotated().rotated() != state on final state"
+            );
+        }
         total += 1;
     }
     ensure!(total > 0, "spell-diff received 0 test cases on stdin");
