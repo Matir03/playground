@@ -13,16 +13,20 @@ use std::rc::Rc;
 
 use crate::bitboard::{bit, cells, has, reachable, Bb, FULL};
 use crate::game::{Minions, MinionsMove, MinionsState, EXHAUSTED};
-use crate::legal::{decide, DestCommit, Fate, Plan, Query, Reason, Root, Verdict};
+use crate::legal::{
+    decide, disp_tier2_may_help, DestCommit, Fate, Plan, Query, Reason, Root, Verdict,
+};
 use crate::map::{dist, rot, NEIGHBORS, NO_CELL, NUM_CELLS};
+use crate::sat::has_combat_spells;
 use crate::spells::{
     DurCast, SpellId, SpellTurnSpec, TerrainOp, NUM_SPELLS, TERRAIN_OP_NATIVE,
     TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
+use crate::steps::spell_hall_feasible_query;
 use crate::turn::{
-    attack_part_combat_only, combat_fixpoint_step, init_combat_tracker, offset_index,
-    CombatFixpointTracker, TurnSpec, MOVE_DEST, MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY,
-    TARGET_UNSUMMON,
+    attack_part_combat_only, attack_part_combat_only_fast, attack_part_combat_only_no_spell_sat,
+    combat_fixpoint_step, init_combat_tracker, offset_index, CombatFixpointTracker, TurnSpec,
+    MOVE_DEST, MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{Attack, TerrainKind, Unit, NUM_TERRAINS};
 use playground_core::Game;
@@ -1280,9 +1284,18 @@ fn search_reloc_perm(
                 end_state: s_fin,
             });
         }
-        // Complete fallback via `attack_part_combat_only` on the residual `TurnSpec`!
+        // Complete fallback on the residual `TurnSpec`: try fast pure-unit -> no-SAT -> spell SAT!
         let rem_spec = build_residual_combat_spec(&s_fin, &fc, &tracker);
-        if let Ok((end_state, rem_acts)) = attack_part_combat_only(&s_fin, &rem_spec, allow_exile) {
+        let rem_res = attack_part_combat_only_fast(&s_fin, &rem_spec, allow_exile)
+            .or_else(|_| attack_part_combat_only_no_spell_sat(&s_fin, &rem_spec, allow_exile))
+            .or_else(|e| {
+                if has_combat_spells(&s_fin) {
+                    attack_part_combat_only(&s_fin, &rem_spec, allow_exile)
+                } else {
+                    Err(e)
+                }
+            });
+        if let Ok((end_state, rem_acts)) = rem_res {
             let mut all_acts = fin_acts;
             all_acts.extend(rem_acts);
             if verify_actions_legal(base, &all_acts) {
@@ -1658,7 +1671,13 @@ fn try_cleared_masks(
                         schedule: Some(sched),
                     };
                 }
-                // Static `clear_mask` succeeded, but no valid causal relocation schedule exists!
+                // Static `clear_mask` succeeded, but no valid causal relocation schedule exists for
+                // this particular plan; when combat/disp spells are present, another plan might
+                // exist, so mark undecided rather than hard-rejecting.
+                let root_m = ctx.root_for_mask(m);
+                if root_m.has_combat_spells || root_m.has_disp_spells {
+                    saw_undecided = true;
+                }
                 last_reason = Reason::NoPlan("no valid terrain relocation schedule");
             }
             Verdict::Reject(r) => {
@@ -1696,13 +1715,14 @@ fn static_decide_on_mask(ctx: &TerrainClearCtx, mask: u8, q: &Query) -> Verdict 
     let has_open = q.dest.iter().any(|d| matches!(d, DestCommit::Open))
         || q.fate.iter().any(|f| matches!(f, Fate::Open));
 
+    let disp_may_help = root.has_disp_spells && disp_tier2_may_help(&root, q);
     match decide(&root, q) {
         Verdict::Accept(plan) => {
             if verify_actions_legal(s_m, &plan.actions) {
                 Verdict::Accept(plan)
             } else if let Some(alt_plan) = try_build_static_terrain_plan(&root, q) {
                 Verdict::Accept(Box::new(alt_plan))
-            } else if has_open {
+            } else if has_open || disp_may_help {
                 Verdict::Undecided(Reason::NoPlan("blocked by terrain or blockade"))
             } else {
                 Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
@@ -1712,7 +1732,7 @@ fn static_decide_on_mask(ctx: &TerrainClearCtx, mask: u8, q: &Query) -> Verdict 
         Verdict::Undecided(r) => {
             if let Some(alt_plan) = try_build_static_terrain_plan(&root, q) {
                 Verdict::Accept(Box::new(alt_plan))
-            } else if !has_open {
+            } else if !has_open && !disp_may_help {
                 Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
             } else {
                 Verdict::Undecided(r)
@@ -1722,100 +1742,10 @@ fn static_decide_on_mask(ctx: &TerrainClearCtx, mask: u8, q: &Query) -> Verdict 
 }
 
 /// Exact O(F + E) necessary check on static `s_m` respecting `all_blockades()`, all 4 terrains,
-/// post-fates `Sticky` un-pinning (`#1620 M3.3`), `SoulCatcher`, and `CriticalHit` (`X1`).
+/// post-fates `Sticky` un-pinning (`#1620 M3.3`), `SoulCatcher`, and Full-46 combat/disp spells
+/// via [`spell_hall_feasible_query`] (`clearable_masks = 1`).
 fn static_terrain_necessary_reject(root: &Root, q: &Query) -> Option<Reason> {
-    let s = &root.base;
-    let mut stay_enemies: Bb = 0;
-    for (ei, e) in root.enemies.iter().enumerate() {
-        if q.fate[ei] == Fate::Stay {
-            stay_enemies |= bit(e.cell);
-        }
-    }
-
-    let mut friend_opt_reach: Vec<Bb> = Vec::with_capacity(root.friends.len());
-    for (fi, f) in root.friends.iter().enumerate() {
-        let st = s.post_fates_move_stats_at(f.cell, stay_enemies);
-        let pass = s.passable_bb_for_stats(&st, stay_enemies);
-        let reach = if s.can_move_piece(f.cell) {
-            reachable(bit(f.cell), st.speed, pass)
-        } else {
-            bit(f.cell)
-        };
-        match q.dest[fi] {
-            DestCommit::At(c) => {
-                if c != f.cell && (!has(reach, c) || has(stay_enemies, c)) {
-                    return Some(Reason::MoverUnreachable(fi));
-                }
-                friend_opt_reach.push(bit(c));
-            }
-            DestCommit::Exiled => {
-                if !q.allow_exile || st.necromancer {
-                    return Some(Reason::MoverUnreachable(fi));
-                }
-                friend_opt_reach.push(reach);
-            }
-            DestCommit::Open => {
-                friend_opt_reach.push(reach);
-            }
-        }
-    }
-
-    // Check every committed target has at least enough optimistic damage / unsummon reach.
-    for (ei, e) in root.enemies.iter().enumerate() {
-        if !matches!(q.fate[ei], Fate::Kill | Fate::Unsummon) {
-            continue;
-        }
-        let est = s.effective_stats_at(e.cell);
-        let e_dur = s.unit_dur_at(e.cell);
-        let has_sc = e_dur.soul_catcher_count() > 0;
-        let has_crit = s
-            .spells
-            .as_deref()
-            .is_some_and(|sp| sp.crit_stacks[e.cell as usize] > 0);
-        let dmg_mult: u32 = if has_crit { 2 } else { 1 };
-        let strippable_pers_unsummon =
-            e_dur.has_undying() && !s.stats_for(1 - s.side, e.unit).persistent;
-        let need_dmg = u32::from(est.defense.saturating_sub(s.damage_on(e.cell)));
-        let mut total_dmg = 0u32;
-        let mut any_unsummon = false;
-        let mut any_star_in_range = false;
-        for (fi, f) in root.friends.iter().enumerate() {
-            let fst = s.effective_stats_at(f.cell);
-            let atk_cells = if fst.lumbering {
-                bit(f.cell)
-            } else {
-                friend_opt_reach[fi]
-            };
-            let in_range = (atk_cells & reachable(bit(e.cell), fst.range, FULL) & !bit(e.cell)) != 0;
-            if !in_range {
-                continue;
-            }
-            match fst.attack {
-                Attack::Damage(d) => total_dmg += u32::from(d) * dmg_mult,
-                Attack::Unsummon(k) => {
-                    any_star_in_range = true;
-                    if !est.persistent {
-                        any_unsummon = true;
-                    } else {
-                        total_dmg += u32::from(k);
-                    }
-                }
-            }
-        }
-        match q.fate[ei] {
-            Fate::Kill if total_dmg < need_dmg => return Some(Reason::Unremovable(ei)),
-            Fate::Unsummon
-                if !any_unsummon
-                    && !(has_sc && total_dmg >= need_dmg)
-                    && !(strippable_pers_unsummon && any_star_in_range && total_dmg >= need_dmg) =>
-            {
-                return Some(Reason::Unremovable(ei));
-            }
-            _ => {}
-        }
-    }
-
-    None
+    spell_hall_feasible_query(root, q, 1)
 }
 
 /// Terrain/blockade-aware witness builder for static `root.base` when `legal::decide` returns
@@ -1893,7 +1823,16 @@ fn try_build_static_terrain_plan(root: &Root, q: &Query) -> Option<Plan> {
         }
     }
 
-    let (end, actions) = attack_part_combat_only(s, &spec, q.allow_exile).ok()?;
+    let (end, actions) = attack_part_combat_only_fast(s, &spec, q.allow_exile)
+        .or_else(|_| attack_part_combat_only_no_spell_sat(s, &spec, q.allow_exile))
+        .or_else(|e| {
+            if has_combat_spells(s) {
+                attack_part_combat_only(s, &spec, q.allow_exile)
+            } else {
+                Err(e)
+            }
+        })
+        .ok()?;
     if !verify_actions_legal(s, &actions) {
         return None;
     }

@@ -30,7 +30,8 @@ use super::*;
 use crate::assign::{hall_violated, Attacker};
 use crate::map::cell_name;
 use crate::sat::{
-    has_any_combat_or_disp_spell, has_combat_spells, verify as sat_verify, Fix, SatResult, TurnSat,
+    has_any_combat_or_disp_spell, has_combat_spells, spell_sat_complete, verify as sat_verify, Fix,
+    SatResult,
 };
 use crate::turn::{move_dest_opt, offset_index, MOVE_EXILE};
 
@@ -308,8 +309,7 @@ pub(super) fn plan_realize_scaled_exile(
                     });
                 }
             }
-            let mut sat = TurnSat::new_with_spells(base, allow_exile);
-            if let SatResult::Witness(w, order) = sat.complete(&fixes) {
+            if let SatResult::Witness(w, order) = spell_sat_complete(base, &fixes, allow_exile) {
                 if sat_verify(base, &w, &order).is_ok() {
                     exact_cache_put(base, &w, &order);
                     return Plan::Found(w);

@@ -1832,7 +1832,7 @@ fn combat_spell_intent(sp: &SpellTurnSpec) -> (u8, [u8; 2], u8) {
 }
 
 #[inline]
-fn wants_combat_spells(sp: &SpellTurnSpec) -> bool {
+pub(crate) fn wants_combat_spells(sp: &SpellTurnSpec) -> bool {
     let (combat_rep, _, combat_cat2a_casts) = combat_spell_intent(sp);
     sp.combat_cards_total() > 0
         || sp.combat_dooms > 0

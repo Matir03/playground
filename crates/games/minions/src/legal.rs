@@ -53,8 +53,9 @@ use crate::sat::{
 use crate::spells::{
     EnemyDisp, PhiEval, SpellId, UnitDur, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
 };
-use crate::steps::{Stage, StepState};
+use crate::steps::{spell_hall_feasible_query, terrain_clear_masks, Stage, StepState};
 use crate::tally::{add, DIS, INC, LEGAL, MOVE_PASS as TALLY_MOVE_PASS};
+use crate::terrain_solve::in_terrain_solve;
 use crate::turn::{
     kill_damage_against_cells, move_dest_opt, offset_index, TurnSpec, MOVE_EXILE, NO_MOVE,
     TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
@@ -204,14 +205,18 @@ impl CombatSpellCap {
         ev.is_legal(net_cards)
     }
 
-    /// True if combat `ImpendingDoom` can legally convert `SoulCatcher(1)` enemy at `ec` to `Kill`.
+    /// True if combat `ImpendingDoom` (or pre-existing `doom_count > 0`, `#135` A2) can legally
+    /// convert `SoulCatcher(1)` enemy at `ec` to `Kill`.
     #[inline]
     fn can_doom_kill(&self, base: &MinionsState, ec: u8) -> bool {
-        if self.hand_doom == 0 {
-            return false;
-        }
         let dur = base.unit_dur_at(ec);
         if dur.soul_catcher_count() != 1 {
+            return false;
+        }
+        if dur.doom_count() > 0 {
+            return true;
+        }
+        if self.hand_doom == 0 {
             return false;
         }
         if base
@@ -347,8 +352,8 @@ pub struct Root {
     max_friend_range: u8,
     /// Wave 4/5/6 fast-path gates (all `false` on classic / Wave 1–3 turns -> zero overhead).
     has_w5_enemy_triggers: bool,
-    has_combat_spells: bool,
-    has_disp_spells: bool,
+    pub(crate) has_combat_spells: bool,
+    pub(crate) has_disp_spells: bool,
     combat_cap: CombatSpellCap,
     /// (2026-11-15) Per friend: `reach` index of each hex (`u8::MAX`: none), and the hexes it reaches with no enemy
     /// removed (a blocker set is empty).
@@ -5180,13 +5185,20 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
                     total_strikes += usize::from(root.friend_multi_cap[fi]);
                 }
             }
+            let mut b3_strikes = 0usize;
             if root.has_combat_spells {
-                // B3 can also contribute pre-displacement strikes if any attacker can arm.
+                // B3 can also contribute pre-displacement strikes if any attacker can arm,
+                // plus `Repeat` / `repeat_armed` bounces when at least one B3 spell is in hand.
                 for s in 4..8usize {
                     if root.combat_cap.hand_cat1[s] > 0 {
-                        total_strikes += usize::from(root.combat_cap.hand_cat1[s]);
+                        b3_strikes += usize::from(root.combat_cap.hand_cat1[s]);
                     }
                 }
+                if b3_strikes > 0 {
+                    b3_strikes += usize::from(root.combat_cap.hand_rep)
+                        + usize::from(root.combat_cap.repeat_armed);
+                }
+                total_strikes += b3_strikes;
             }
             total_strikes > abs_cnt
         };
@@ -5209,7 +5221,8 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
                 }
                 false
             } else if has_any_committed_mover || q.fate.iter().any(|&f| matches!(f, Fate::Kill | Fate::Unsummon)) {
-                ds.iter().any(|d| d.blockers.iter().any(|&b| has(b, h1)))
+                ds.iter()
+                    .any(|d| d.cell == h1 || d.blockers.iter().any(|&b| has(b, h1)))
             } else {
                 false
             }
@@ -5238,6 +5251,23 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
         }
     }
     false
+}
+
+/// Fast cached wrapper around [`disp_tier2_may_help`] for `steps.rs` (`resolve_witness_with_end`,
+/// `fate_options_at`, `verify_complete_combat_spec`).
+pub(crate) fn disp_tier2_may_help_spec(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    fated: &[u8],
+    moved: &[u8],
+    allow_exile: bool,
+) -> bool {
+    if !has_disp_spells(base) {
+        return false;
+    }
+    let root = root_of(base);
+    let q = query_from_exile(&root, spec, fated, moved, allow_exile);
+    disp_tier2_may_help(&root, &q)
 }
 
 /// Fast sound universal rejections valid even with Wave 4/5/6 combat & displacement spells.
@@ -5273,7 +5303,9 @@ fn disprove_universal_spells(root: &Root, q: &Query) -> Option<Reason> {
             Fate::Kill => {
                 let dur = base.unit_dur_at(ec);
                 if dur.soul_catcher_count() > 0
-                    && !(root.has_combat_spells && root.combat_cap.can_doom_kill(base, ec))
+                    && !(dur.soul_catcher_count() == 1
+                        && (dur.doom_count() > 0
+                            || (root.has_combat_spells && root.combat_cap.can_doom_kill(base, ec))))
                 {
                     return Some(Reason::Unremovable(e));
                 }
@@ -5338,7 +5370,12 @@ fn disprove_universal_spells(root: &Root, q: &Query) -> Option<Reason> {
             }
         }
     }
-    None
+    let clearable_masks = if in_terrain_solve() {
+        1
+    } else {
+        terrain_clear_masks(base)
+    };
+    spell_hall_feasible_query(root, q, clearable_masks)
 }
 
 /// Replay-verified check that an action trace `actions` from `root.base` satisfies every
@@ -8177,12 +8214,32 @@ pub fn ctx_of(base: &MinionsState, wit: &TurnSpec) -> Option<MinionsState> {
     let q = query_from(&root, wit, &fated, &moved);
     match decide(&root, &q) {
         Verdict::Accept(p) if !p.won => {
-            crate::tally::add(crate::tally::INC + 1, 1);
+            if base.spells_enabled {
+                let is_zero_spell = p.actions.iter().all(|m| {
+                    !matches!(
+                        m,
+                        MinionsMove::CastSpell { .. }
+                            | MinionsMove::CastSpell2 { .. }
+                            | MinionsMove::CastSpell3 { .. }
+                    )
+                });
+                if !is_zero_spell {
+                    add(INC + 2, 1);
+                    return None;
+                }
+                if base.has_any_terrain_or_blockade()
+                    && sat_verify(base, &p.spec, &p.actions).is_err()
+                {
+                    add(INC + 2, 1);
+                    return None;
+                }
+            }
+            add(INC + 1, 1);
             ctx_put(key, p.end.clone());
             Some(p.end)
         }
         _ => {
-            crate::tally::add(crate::tally::INC + 2, 1);
+            add(INC + 2, 1);
             None
         }
     }
@@ -8203,6 +8260,9 @@ struct FateMover {
 
 #[inline]
 fn move_reach_raw_fast(end: &MinionsState, p: u8, enemies: Bb, flying: bool, speed: u8) -> Bb {
+    if end.has_any_terrain_or_blockade() {
+        return end.move_reach_raw(p);
+    }
     if flying {
         flying_reach_ball(p, speed)
     } else {
