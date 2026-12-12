@@ -29,19 +29,98 @@
 //! declaration, and one landing on a dead unit is simply not made.
 //! [`verify`] replays a witness's schedule through the game rules.
 
+use std::array::from_fn;
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::env::{var as env_var, var_os as env_var_os};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::mem::take;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Once, OnceLock};
+use std::thread::{sleep as thread_sleep, spawn as spawn_thread};
+use std::time::{Duration, Instant};
+
+use cadical::{Solver, Timeout};
+use playground_core::Game;
+use serde_json::{json, Value};
 
 use crate::bitboard::{bit, cells, dilate, has, Bb};
-use crate::game::{Minions, MinionsMove, MinionsState, EXHAUSTED};
-use crate::steps::{Stage, StepState};
+use crate::game::{Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MAX_CYCLE, MOVED};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
+use crate::spells::{
+    canonicalize_repeat_bounced, CombatSpellPlan, SpellId, CAT1_SPELL_MASK, CAT2A_SPELL_MASK,
+    NUM_SPELLS, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
+};
+use crate::steps::{Stage, StepState};
 use crate::turn::{
     move_dest_opt, offset_index, TurnSpec, MOVE_DEST, MOVE_EXILE, N_OFFSETS, TARGET_KILL,
     TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{Attack, Unit, NUM_BUYABLE};
-use cadical::Solver;
-use playground_core::Game;
+
+/// Maximum Pareto-minimal combat spell plans enumerated before keep-in-hand bounce expansion (`#1617 M4.2`).
+pub const MAX_COMBAT_PARETO: usize = 16;
+
+/// Maximum chronological Cat 1c B3 strike slots allocated in `TurnSat::new_with_spells`.
+const MAX_B3_SLOTS: usize = 6;
+
+/// True iff side `base.side` holds at least one active combat spell (`Fester..=UnholyMight`,
+/// `WildCard`, `Trap`, or `ImpendingDoom`) in hand.
+#[inline]
+pub fn has_combat_spells(base: &MinionsState) -> bool {
+    if !base.spells_enabled {
+        return false;
+    }
+    let Some(sp) = base.spells.as_deref() else {
+        return false;
+    };
+    let mask = sp.cold.active_mask
+        & (CAT1_SPELL_MASK
+            | SpellId::WildCard.bit()
+            | SpellId::Trap.bit()
+            | SpellId::ImpendingDoom.bit());
+    if mask == 0 {
+        return false;
+    }
+    let hand = &sp.cold.hands[base.side as usize];
+    for id in [0usize, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13] {
+        if (mask & (1u64 << id)) != 0 && hand[id] > 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// True iff side `base.side` holds at least one active Cat 2a enemy-displacement spell
+/// (`Stumble`, `DoubleStumble`, `ForceBack`, `WildCard`, `Trap`).
+#[inline]
+pub fn has_disp_spells(base: &MinionsState) -> bool {
+    if !base.spells_enabled {
+        return false;
+    }
+    let Some(sp) = base.spells.as_deref() else {
+        return false;
+    };
+    let mask = sp.cold.active_mask & CAT2A_SPELL_MASK;
+    if mask == 0 {
+        return false;
+    }
+    let hand = &sp.cold.hands[base.side as usize];
+    for id in 8usize..=12 {
+        if (mask & (1u64 << id)) != 0 && hand[id] > 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// True iff side `base.side` holds any active Wave 4/5/6 combat or displacement spell
+/// (`SpellId 0..=13` or `Repeat=45` alongside a repeatable combat spell).
+#[inline]
+pub fn has_any_combat_or_disp_spell(base: &MinionsState) -> bool {
+    has_combat_spells(base) || has_disp_spells(base)
+}
 
 /// A decided variable of a partial declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,23 +149,52 @@ pub enum SatResult {
 /// Seconds per `complete` call before giving up (`SAT_SECS`, default 10; 0 = no time cap): the conflict cap alone never
 /// fired on the late 10x10 calls that hung (25 min without an answer, 2026-11-11).
 pub fn sat_secs() -> f32 {
-    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("SAT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0))
+    static V: OnceLock<f32> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("SAT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10.0)
+    })
 }
 
 /// (2026-11-11) Calls that hit the conflict cap (unknown), process-wide.
-pub static SAT_UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// `complete` models dropped for a simultaneous ring longer than [`crate::game::MAX_CYCLE`] (returned as `Unknown`).
-pub static SAT_LONG_RING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SAT_UNKNOWN: AtomicU64 = AtomicU64::new(0);
+/// `complete` models dropped for a simultaneous ring longer than [`MAX_CYCLE`] (returned as `Unknown`).
+pub static SAT_LONG_RING: AtomicU64 = AtomicU64::new(0);
 thread_local! {
-    static LONG_RING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LONG_RING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Conflicts per `complete` call before giving up (`SAT_CONFLICTS`, default 50000; 0 = no cap). Uncapped, 10x10 late-game
 /// positions from random openings kept CaDiCaL busy for 25+ minutes per call (2026-11-11).
 pub fn sat_conflicts() -> i32 {
-    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("SAT_CONFLICTS").ok().and_then(|v| v.parse().ok()).unwrap_or(50_000))
+    static V: OnceLock<i32> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("SAT_CONFLICTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(50_000)
+    })
+}
+
+/// Per-`(friend, enemy)` Wave-5/Wave-4 strike decomposition when `has_w5 || use_spells`.
+#[derive(Clone)]
+struct AttSplit {
+    ei: usize,
+    /// Per thermometer/attack var `r`: `(abs_v, l1_v, l2_v)` (0 if impossible/unused).
+    per_var: Vec<(i32, i32, i32)>,
+    /// Sub-event indices `(ev_abs_s, ev_l1_s, ev_l2_s)` used by this `(fi, ei)` pair.
+    ev_abs_s: usize,
+    ev_l1_s: usize,
+    ev_l2_s: usize,
+    /// Optional `CriticalHit` vars for flurry Life-1 / Life-2 splits (`0` if unused).
+    crit_flurry_l1: i32,
+    crit_flurry_l2: i32,
+    /// Optional Flurry pre-`ImpendingDoom` 1-damage chip var (`0` if unused).
+    flurry_doom_chip: i32,
+    /// Optional per-hit `CriticalHit` vars `(crit_l1, crit_l2)` for single-attack / multi-star hits.
+    crit_per_var: Vec<(i32, i32)>,
 }
 
 struct Friend {
@@ -100,10 +208,19 @@ struct Friend {
     /// Single-attackers and non-persistent unsummon targets have `vars.len() == 1`;
     /// `flurry` damage and `Unsummon(k >= 2)` vs persistent use unary thermometer vars.
     att: Vec<(usize, Vec<i32>)>,
+    /// Wave-5/Wave-4 per-target strike splits (empty when `!has_w5 && !use_spells`).
+    att_split: Vec<AttSplit>,
+    /// True iff this friend is a multi-attacker (`flurry` or `Unsummon(k >= 2)`).
+    is_multi: bool,
+    /// True iff this friend is `flurry` damage.
+    is_flurry_dmg: bool,
     /// Exile variable (0 for necromancer, which cannot be exiled).
     exiled: i32,
     ev_move: usize,
     ev_att: usize,
+    /// Unified 4-sub-event attack slots (`#1620 M5.4`); all equal to `ev_att` when `!is_multi || !has_w5`.
+    ev_att_sub: [usize; 4],
+    ev_att_last: usize,
     ev_exile: usize,
 }
 
@@ -114,11 +231,76 @@ struct Enemy {
     /// Fate variables (stay, kill, unsummon); 0: impossible.
     fate: [i32; 3],
     ev_rem: usize,
+    /// Wave-5 defender triggers (`0` / `false` / `usize::MAX` on classic turns).
+    absorb_cnt: u8,
+    ev_abs: usize,
+    sc_cnt: u8,
+    two_life: bool,
+    ev_pop: usize,
+    popped: i32,
+    /// For `two_life`: `stripped <-> (popped || uns)` (`#1620 M5.3`). `0` otherwise.
+    stripped: i32,
+    has_sticky: bool,
+    has_taunt: bool,
+    /// Combat `ImpendingDoom` event (`usize::MAX` if unused).
+    ev_doom: usize,
+}
+
+/// One candidate `(fi, ei, spell)` action inside a chronological Cat 1c B3 slot.
+struct B3Act {
+    fi: usize,
+    ei: usize,
+    spell: SpellId,
+    var: i32,
+    crit_l1: i32,
+    crit_l2: i32,
+    abs: i32,
+    l1: i32,
+    l2: i32,
+}
+
+struct B3Slot {
+    ev: usize,
+    acts: Vec<B3Act>,
+}
+
+/// Per-enemy B1 / combat `ImpendingDoom` variables in `SpellEnc`.
+#[derive(Default)]
+struct EnemySpellEnc {
+    fester_l1: Vec<i32>,
+    dismember_l1: Vec<i32>,
+    unsummon_l1: Vec<i32>,
+    wc_dmg_l1: Vec<i32>,
+    wc_uns_l1: i32,
+    trap_l1: i32,
+    fester_l2: Vec<i32>,
+    dismember_l2: Vec<i32>,
+    unsummon_l2: Vec<i32>,
+    wc_dmg_l2: Vec<i32>,
+    wc_uns_l2: i32,
+    trap_l2: i32,
+    doom: i32,
+}
+
+/// Optional Wave 4/5/6 spell-combat encoding state (allocated ONLY for `TurnSat::new_with_spells`).
+struct SpellEnc {
+    use_mw: i32,
+    used_cat1: [Vec<i32>; 8],
+    used_wc: Vec<i32>,
+    used_trap: Vec<i32>,
+    used_doom: Vec<i32>,
+    rep_used: Vec<i32>,
+    /// All individual spell-cast activation literals for exact-model blocking (`B6`).
+    all_spell_cast_lits: Vec<i32>,
+    /// Raw printed mana + enemy Ward mana terms (without `ManaWell`) for `#1617 M4.1` blocking.
+    mana_terms: Vec<(i32, usize)>,
+    b3_slots: Vec<B3Slot>,
+    per_enemy: Vec<EnemySpellEnc>,
 }
 
 /// Calls in flight under `SAT_DUMP`: start, their dump line, already dumped.
-static INFLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, (std::time::Instant, String, bool)>>> =
-    std::sync::LazyLock::new(Default::default);
+static INFLIGHT: LazyLock<Mutex<HashMap<u64, (Instant, String, bool)>>> =
+    LazyLock::new(Default::default);
 
 struct InFlight(u64);
 
@@ -133,6 +315,7 @@ pub struct TurnSat {
     nv: i32,
     base: MinionsState,
     allow_exile: bool,
+    has_w5: bool,
     friends: Vec<Friend>,
     enemies: Vec<Enemy>,
     /// `before[x * n_ev + y]`: event x happens before event y.
@@ -146,16 +329,18 @@ pub struct TurnSat {
     /// The `tie` variables of pairs of friends' moves (indices, lower first).
     ties: Vec<(usize, usize, i32)>,
     pub calls: u64,
+    spell_enc: Option<Box<SpellEnc>>,
 }
 
-/// Two-tier lazy SAT holder: builds the compact exile-free `TurnSat` (`2*nf + ne`
-/// events) first, and only allocates the larger exile-capable `TurnSat` (`3*nf - 1 + ne`
-/// events) when `allow_exile` is `true` AND either `fixes` commits a `MOVE_EXILE`
-/// or the exile-free solver returns `SatResult::Refuted`.
+/// Three-tier lazy SAT holder: builds the compact exile-free `TurnSat` (`2*nf + ne`
+/// events) first, escalates to the exile-capable `TurnSat` when `allow_exile` is `true`,
+/// and escalates to the Wave 4/5/6 spell-combat `TurnSat::new_with_spells` when `base`
+/// holds combat spells and pure-unit combat is refuted.
 #[derive(Default)]
 pub struct LazyTurnSat {
     no_exile: Option<Box<TurnSat>>,
     exile: Option<Box<TurnSat>>,
+    with_spells: Option<Box<TurnSat>>,
 }
 
 impl LazyTurnSat {
@@ -164,12 +349,13 @@ impl LazyTurnSat {
     pub fn clear(&mut self) {
         self.no_exile = None;
         self.exile = None;
+        self.with_spells = None;
     }
 
     /// Whether any solver is currently allocated.
     #[inline]
     pub fn is_some(&self) -> bool {
-        self.no_exile.is_some() || self.exile.is_some()
+        self.no_exile.is_some() || self.exile.is_some() || self.with_spells.is_some()
     }
 
     /// Total clauses held across allocated solvers.
@@ -177,6 +363,7 @@ impl LazyTurnSat {
     pub fn n_clauses(&self) -> u64 {
         self.no_exile.as_ref().map_or(0, |s| s.n_clauses)
             + self.exile.as_ref().map_or(0, |s| s.n_clauses)
+            + self.with_spells.as_ref().map_or(0, |s| s.n_clauses)
     }
 
     /// Force-allocate the compact exile-free solver (for tests).
@@ -185,12 +372,42 @@ impl LazyTurnSat {
             .get_or_insert_with(|| Box::new(TurnSat::new_with_exile(base, false)));
     }
 
-    /// Complete `fixes` on `base`, using the compact exile-free encoding first
-    /// whenever possible and escalating to the exile-capable encoding only when
-    /// `allow_exile` is `true` and required. Once the exile-capable solver is
-    /// built for this board, the exile-free copy is dropped to avoid holding
-    /// two solvers or ping-ponging.
+    /// Complete `fixes` on `base`, using pure-unit compact encoding first, escalating
+    /// to exile-capable encoding when `allow_exile`, and finally escalating to
+    /// `TurnSat::new_with_spells` when `has_combat_spells(base)`.
     pub fn complete(
+        &mut self,
+        base: &MinionsState,
+        fixes: &[Fix],
+        allow_exile: bool,
+    ) -> SatResult {
+        let combat_sp = has_combat_spells(base);
+        let disp_sp = has_disp_spells(base);
+        let pure_res = self.complete_pure(base, fixes, allow_exile);
+        match pure_res {
+            SatResult::Refuted(_) if combat_sp => {
+                let sp_res = self
+                    .with_spells
+                    .get_or_insert_with(|| Box::new(TurnSat::new_with_spells(base, allow_exile)))
+                    .complete(fixes);
+                match sp_res {
+                    SatResult::Witness(spec, order) => {
+                        if verify(base, &spec, &order).is_ok() {
+                            SatResult::Witness(spec, order)
+                        } else {
+                            SatResult::Unknown
+                        }
+                    }
+                    SatResult::Refuted(_) if disp_sp => SatResult::Unknown,
+                    other => other,
+                }
+            }
+            SatResult::Refuted(_) if disp_sp => SatResult::Unknown,
+            other => other,
+        }
+    }
+
+    fn complete_pure(
         &mut self,
         base: &MinionsState,
         fixes: &[Fix],
@@ -265,16 +482,112 @@ impl TurnSat {
     }
 
     /// Encode the attack phase of the turn starting at `base` (canonical:
-    /// the mover is side 0, nothing moved or attacked yet).
-    /// When `allow_exile` is `false`, no `ev_exile` events or exile variables are
-    /// allocated (`2*nf + ne` events instead of `3*nf - 1 + ne`, ~3x fewer clauses).
+    /// the mover is side 0, nothing moved or attacked yet), honoring Wave-5
+    /// defender triggers with zero overhead when none are present.
     pub fn new_with_exile(base: &MinionsState, allow_exile: bool) -> Self {
+        Self::new_inner(base, allow_exile, false)
+    }
+
+    /// Encode the attack phase with Wave 4/5/6 combat spells (`Fester..=UnholyMight`,
+    /// `WildCard` dmg/uns, lethal `Trap`, combat `ImpendingDoom`, `Repeat`, `ManaWell`)
+    /// plus Wave-5 defender triggers (`Sticky`/`Taunt`/`Absorb`/`Undying`/`SoulCatcher`).
+    pub fn new_with_spells(base: &MinionsState, allow_exile: bool) -> Self {
+        let use_sp = has_combat_spells(base);
+        Self::new_inner(base, allow_exile, use_sp)
+    }
+    fn or_var(&mut self, lits: &[i32]) -> i32 {
+        if lits.is_empty() {
+            let f = self.var();
+            self.clause(&[-f]);
+            return f;
+        }
+        if lits.len() == 1 {
+            return lits[0];
+        }
+        let v = self.var();
+        let mut c = Vec::with_capacity(lits.len() + 1);
+        c.push(-v);
+        for &l in lits {
+            self.clause(&[-l, v]);
+            c.push(l);
+        }
+        self.clause(&c);
+        v
+    }
+
+    fn and2(&mut self, a: i32, b: i32) -> i32 {
+        let v = self.var();
+        self.clause(&[-v, a]);
+        self.clause(&[-v, b]);
+        self.clause(&[v, -a, -b]);
+        v
+    }
+
+    fn new_inner(base: &MinionsState, allow_exile: bool, use_spells: bool) -> Self {
         debug_assert_eq!(base.side, 0);
+        let has_w5 = base.has_any_enemy_w5_trigger();
+        let extended = has_w5 || use_spells;
+
+        let mut hand_cat1 = [0u8; 8];
+        let mut hand_wc = 0u8;
+        let mut hand_trap = 0u8;
+        let mut hand_doom = 0u8;
+        let mut hand_rep = 0u8;
+        let mut hand_mw = 0u8;
+        let base_inf = base.side_has_inf_mana(0);
+        let mut m0 = 0i32;
+        let mut h0 = 0i32;
+        if use_spells {
+            if let Some(sp) = base.spells.as_deref() {
+                let active = sp.cold.active_mask;
+                let hand = &sp.cold.hands[0];
+                for s in 0..8usize {
+                    if (active & (1u64 << s)) != 0 {
+                        hand_cat1[s] = hand[s];
+                    }
+                }
+                if (active & SpellId::WildCard.bit()) != 0 {
+                    hand_wc = hand[SpellId::WildCard.index()];
+                }
+                if (active & SpellId::Trap.bit()) != 0 {
+                    hand_trap = hand[SpellId::Trap.index()];
+                }
+                if (active & SpellId::ImpendingDoom.bit()) != 0 {
+                    hand_doom = hand[SpellId::ImpendingDoom.index()];
+                }
+                if (active & SpellId::Repeat.bit()) != 0 {
+                    hand_rep = hand[SpellId::Repeat.index()].min(2);
+                }
+                if (active & SpellId::ManaWell.bit()) != 0 {
+                    hand_mw = hand[SpellId::ManaWell.index()];
+                }
+                m0 = i32::from(sp.mana);
+                h0 = i32::from(sp.cold.hand_size(0));
+            }
+        }
+        let rep_cap = hand_rep as usize;
+        let cap_for = |h: u8, repeatable: bool| -> usize {
+            if h == 0 {
+                0
+            } else if repeatable {
+                (h as usize) + rep_cap
+            } else {
+                h as usize
+            }
+        };
+        let total_b3_cap: usize = (4..8).map(|s| cap_for(hand_cat1[s], true)).sum();
+        let n_b3_slots = if use_spells {
+            total_b3_cap.min(MAX_B3_SLOTS)
+        } else {
+            0
+        };
+
         let mut t = TurnSat {
             s: Solver::new(),
             nv: 0,
             base: base.clone(),
             allow_exile,
+            has_w5,
             friends: Vec::new(),
             enemies: Vec::new(),
             before: Vec::new(),
@@ -283,51 +596,146 @@ impl TurnSat {
             n_clauses: 0,
             ties: Vec::new(),
             calls: 0,
+            spell_enc: None,
         };
         let mut enemy_at = [usize::MAX; NUM_CELLS];
         for c in 0..NUM_CELLS as u8 {
             match base.piece_at(c) {
-                Some((0, unit)) => t.friends.push(Friend {
-                    cell: c,
-                    unit,
-                    dest: Vec::new(),
-                    final_at: Vec::new(),
-                    att: Vec::new(),
-                    exiled: 0,
-                    ev_move: 0,
-                    ev_att: 0,
-                    ev_exile: usize::MAX,
-                }),
+                Some((0, unit)) => {
+                    let st = base.unsticky_stats_at(c);
+                    let is_flurry_dmg = st.flurry && matches!(st.attack, Attack::Damage(_));
+                    let is_multi = is_flurry_dmg
+                        || matches!(st.attack, Attack::Unsummon(k) if k > 1);
+                    t.friends.push(Friend {
+                        cell: c,
+                        unit,
+                        dest: Vec::new(),
+                        final_at: Vec::new(),
+                        att: Vec::new(),
+                        att_split: Vec::new(),
+                        is_multi,
+                        is_flurry_dmg,
+                        exiled: 0,
+                        ev_move: 0,
+                        ev_att: 0,
+                        ev_att_sub: [0; 4],
+                        ev_att_last: 0,
+                        ev_exile: usize::MAX,
+                    });
+                }
                 Some((_, unit)) => {
                     enemy_at[c as usize] = t.enemies.len();
+                    let dur = base.unit_dur_at(c);
+                    let est = base.effective_stats_at(c);
+                    let absorb_cnt = if has_w5 { dur.absorb_count() } else { 0 };
+                    let has_undying = has_w5 && dur.has_undying();
+                    let sc_cnt = if has_w5 { dur.soul_catcher_count() } else { 0 };
+                    let can_doom_e = use_spells
+                        && hand_doom > 0
+                        && !est.necromancer
+                        && base.banner_count_at(c as usize).saturating_sub(absorb_cnt) < 3;
+                    let two_life =
+                        has_undying && (sc_cnt == 0 || (can_doom_e && sc_cnt == 1));
                     t.enemies.push(Enemy {
                         cell: c,
                         unit,
                         fate: [0; 3],
                         ev_rem: 0,
+                        absorb_cnt,
+                        ev_abs: usize::MAX,
+                        sc_cnt,
+                        two_life,
+                        ev_pop: usize::MAX,
+                        popped: 0,
+                        stripped: 0,
+                        has_sticky: has_w5 && dur.has_sticky(),
+                        has_taunt: has_w5 && dur.has_taunt(),
+                        ev_doom: usize::MAX,
                     });
                 }
                 None => {}
             }
         }
-        // Events.
+
+        // Events allocation.
         let (nf, ne) = (t.friends.len(), t.enemies.len());
-        for (i, f) in t.friends.iter_mut().enumerate() {
-            f.ev_move = 2 * i;
-            f.ev_att = 2 * i + 1;
-        }
-        for (i, e) in t.enemies.iter_mut().enumerate() {
-            e.ev_rem = 2 * nf + i;
-        }
-        let mut next_ev = 2 * nf + ne;
-        if allow_exile {
+        let mut next_ev = 0usize;
+        if !extended {
+            for (i, f) in t.friends.iter_mut().enumerate() {
+                f.ev_move = 2 * i;
+                f.ev_att = 2 * i + 1;
+                f.ev_att_sub = [f.ev_att; 4];
+                f.ev_att_last = f.ev_att;
+            }
+            for (i, e) in t.enemies.iter_mut().enumerate() {
+                e.ev_rem = 2 * nf + i;
+            }
+            next_ev = 2 * nf + ne;
+            if allow_exile {
+                for f in t.friends.iter_mut() {
+                    if !base.stats_for(0, f.unit).necromancer {
+                        f.ev_exile = next_ev;
+                        next_ev += 1;
+                    }
+                }
+            }
+        } else {
             for f in t.friends.iter_mut() {
-                if !base.stats_for(0, f.unit).necromancer {
-                    f.ev_exile = next_ev;
+                f.ev_move = next_ev;
+                next_ev += 1;
+                if f.is_multi && has_w5 {
+                    let a0 = next_ev;
+                    let a1 = next_ev + 1;
+                    let a2 = next_ev + 2;
+                    let a3 = next_ev + 3;
+                    next_ev += 4;
+                    f.ev_att = a0;
+                    f.ev_att_sub = [a0, a1, a2, a3];
+                    f.ev_att_last = a3;
+                } else {
+                    let a = next_ev;
+                    next_ev += 1;
+                    f.ev_att = a;
+                    f.ev_att_sub = [a; 4];
+                    f.ev_att_last = a;
+                }
+            }
+            for e in t.enemies.iter_mut() {
+                e.ev_rem = next_ev;
+                next_ev += 1;
+                if e.absorb_cnt > 0 {
+                    e.ev_abs = next_ev;
+                    next_ev += 1;
+                }
+                if e.two_life {
+                    e.ev_pop = next_ev;
+                    next_ev += 1;
+                }
+                let est = base.effective_stats_at(e.cell);
+                let can_doom_e = use_spells
+                    && hand_doom > 0
+                    && !est.necromancer
+                    && base
+                        .banner_count_at(e.cell as usize)
+                        .saturating_sub(e.absorb_cnt)
+                        < 3;
+                if can_doom_e {
+                    e.ev_doom = next_ev;
                     next_ev += 1;
                 }
             }
+            if allow_exile {
+                for f in t.friends.iter_mut() {
+                    if !base.stats_for(0, f.unit).necromancer {
+                        f.ev_exile = next_ev;
+                        next_ev += 1;
+                    }
+                }
+            }
         }
+        let b3_ev_base = next_ev;
+        next_ev += n_b3_slots;
+
         t.n_ev = next_ev;
         let n = t.n_ev;
         t.before = vec![0; n * n];
@@ -354,24 +762,85 @@ impl TurnSat {
                 }
             }
         }
-        // Fates.
+
+        // Fixed chronological order across multi-attacker 4 sub-events (`#1620 M5.4`)
+        // and B3 strike slots.
+        if has_w5 {
+            for fi in 0..nf {
+                if t.friends[fi].is_multi {
+                    let sub = t.friends[fi].ev_att_sub;
+                    let b01 = t.b(sub[0], sub[1]);
+                    let b12 = t.b(sub[1], sub[2]);
+                    let b23 = t.b(sub[2], sub[3]);
+                    t.clause(&[b01]);
+                    t.clause(&[b12]);
+                    t.clause(&[b23]);
+                }
+            }
+        }
+        for s in 1..n_b3_slots {
+            let b_prev = t.b(b3_ev_base + s - 1, b3_ev_base + s);
+            t.clause(&[b_prev]);
+        }
+
+        // Enemy fates (honoring `#1620 M3.1` `can_enemy_have_unsummon_fate` & `M6.1` `SoulCatcher`).
         for i in 0..ne {
-            let st = base.effective_stats_at(t.enemies[i].cell);
+            let ec = t.enemies[i].cell;
+            let st = base.effective_stats_at(ec);
             let stay = t.var();
-            // The enemy necromancer is never killed in a lattice: a turn that
-            // can kill it is terminal and has none.
-            let kill = if st.necromancer { 0 } else { t.var() };
-            let uns = if st.persistent { 0 } else { t.var() };
+            let can_kill = if st.necromancer {
+                false
+            } else if t.enemies[i].sc_cnt > 0 {
+                use_spells && t.enemies[i].sc_cnt == 1 && t.enemies[i].ev_doom != usize::MAX
+            } else {
+                true
+            };
+            let kill = if can_kill { t.var() } else { 0 };
+            let uns = if base.can_enemy_have_unsummon_fate(ec) {
+                t.var()
+            } else {
+                0
+            };
             let fs: Vec<i32> = [stay, kill, uns].into_iter().filter(|&v| v != 0).collect();
             t.clause(&fs);
             t.amo(&fs);
             t.enemies[i].fate = [stay, kill, uns];
+            if t.enemies[i].two_life {
+                let popped = t.var();
+                t.enemies[i].popped = popped;
+                let stripped = if uns != 0 {
+                    t.or_var(&[popped, uns])
+                } else {
+                    popped
+                };
+                t.enemies[i].stripped = stripped;
+                let ev_p = t.enemies[i].ev_pop;
+                let ev_r = t.enemies[i].ev_rem;
+                let b_pr = t.b(ev_p, ev_r);
+                t.clause(&[-popped, stay, b_pr]);
+            }
         }
-        // Friends: final cells, paths, attacks.
+
+        // Precompute enemy Life-2 stats for `two_life` enemies.
+        let mut l2_def = vec![0usize; ne];
+        let mut l2_pers = vec![false; ne];
+        for i in 0..ne {
+            let ec = t.enemies[i].cell;
+            let base_st = base.stats_for(1, t.enemies[i].unit);
+            let mut dur = base.unit_dur_at(ec);
+            dur.clear_friendly();
+            let st2 = dur.apply_to(base_st);
+            l2_def[i] = st2.defense as usize;
+            l2_pers[i] = st2.persistent;
+        }
+
+        // Friends: final cells, paths, sticky constraints, attacks.
         let enemies_bb = base.side_bb(1);
+        let has_tb = base.spells_enabled && base.has_any_terrain_or_blockade();
+        let mut friend_normal_a0: Vec<Vec<(usize, i32)>> = vec![Vec::new(); nf];
         for fi in 0..nf {
             let o = t.friends[fi].cell;
-            let st = base.effective_stats_at(o);
+            let st = base.unsticky_stats_at(o);
             let stay = t.var();
             let exiled = if allow_exile && !st.necromancer {
                 t.var()
@@ -380,37 +849,70 @@ impl TurnSat {
             };
             t.friends[fi].exiled = exiled;
             t.friends[fi].dest.push((o, stay));
+            let impassable = if has_tb {
+                base.blocked_enter_bb_for_stats(&st)
+            } else if st.flying {
+                0
+            } else {
+                base.water
+            };
             let mut cand: Vec<(u8, Vec<u128>)> = Vec::new();
-            for k in 1..N_OFFSETS {
-                let d = MOVE_DEST[o as usize][k];
-                if d as usize >= NUM_CELLS {
-                    continue;
-                }
-                if !st.flying && has(base.water, d) {
-                    continue;
-                }
-                let sets = blocker_sets(
-                    o,
-                    d,
-                    st.speed,
-                    if st.flying { 0 } else { enemies_bb },
-                    if st.flying { 0 } else { base.water },
-                    &enemy_at,
-                );
-                if !sets.is_empty() {
-                    cand.push((d, sets));
+            if (base.pstate[o as usize] & (MOVED | ATTACKED | EXHAUSTED)) == 0 {
+                for k in 1..N_OFFSETS {
+                    let d = MOVE_DEST[o as usize][k];
+                    if d as usize >= NUM_CELLS {
+                        continue;
+                    }
+                    if has(impassable, d) {
+                        continue;
+                    }
+                    let sets = blocker_sets(
+                        o,
+                        d,
+                        st.speed,
+                        if st.flying { 0 } else { enemies_bb },
+                        impassable,
+                        &enemy_at,
+                    );
+                    if !sets.is_empty() {
+                        cand.push((d, sets));
+                    }
                 }
             }
+            let adj_sticky: Vec<usize> = if has_w5 && !st.necromancer {
+                (0..ne)
+                    .filter(|&ei| t.enemies[ei].has_sticky && dist(o, t.enemies[ei].cell) == 1)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut dvars = vec![stay];
             for (d, sets) in cand {
                 let x = t.var();
                 dvars.push(x);
                 t.friends[fi].dest.push((d, x));
                 let ev_m = t.friends[fi].ev_move;
+                // Wave-5 `Sticky` pin (`#1620 M5.3`): non-Necro must wait for every adjacent
+                // `Sticky` enemy to be stripped (`ev_pop` or `ev_rem`) before moving away.
+                for &si in &adj_sticky {
+                    if t.enemies[si].two_life {
+                        let str_v = t.enemies[si].stripped;
+                        let pop_v = t.enemies[si].popped;
+                        let b_pm = t.b(t.enemies[si].ev_pop, ev_m);
+                        let b_rm = t.b(t.enemies[si].ev_rem, ev_m);
+                        t.clause(&[-x, str_v]);
+                        t.clause(&[-x, -pop_v, b_pm]);
+                        t.clause(&[-x, pop_v, b_rm]);
+                    } else {
+                        let st_e = t.enemies[si].fate[0];
+                        let b_rm = t.b(t.enemies[si].ev_rem, ev_m);
+                        t.clause(&[-x, -st_e]);
+                        t.clause(&[-x, b_rm]);
+                    }
+                }
                 // The destination's occupant leaves first.
                 match base.piece_at(d) {
                     Some((0, _)) => {
-                        // That friend may not have its variables yet: tied below.
                         let v = t.friends.iter().position(|f| f.cell == d).unwrap();
                         t.pending_vacate.push((x, fi, v));
                     }
@@ -423,7 +925,6 @@ impl TurnSat {
                     }
                     None => {}
                 }
-                // A path whose enemies are all removed first.
                 if sets.iter().any(|&s| s == 0) {
                     continue;
                 }
@@ -459,16 +960,13 @@ impl TurnSat {
                 };
                 t.friends[fi].final_at.push((d, fv));
             }
-            // Attacks: an enemy within `st.range` of the operating cell.
-            // Single-attackers use 1 var per reachable enemy + pairwise AMO.
-            // Flurry damage (`d >= 2`) and multi-unsummon (`k*`, `k >= 2`) use unary
-            // thermometer vars per reachable enemy capped by `-counter(&att_terms, budget + 1)`.
-            let is_flurry_dmg = st.flurry && matches!(st.attack, Attack::Damage(_));
+            // Attacks: widened thermometer counts under Wave-5 Absorb / 2-life Undying (`#1620 M5.2`).
+            let is_flurry_dmg = t.friends[fi].is_flurry_dmg;
             let multi_stars = match st.attack {
                 Attack::Unsummon(k) if k > 1 => k as usize,
                 _ => 0,
             };
-            let is_multi = is_flurry_dmg || multi_stars > 0;
+            let is_multi = t.friends[fi].is_multi;
             let budget = if is_flurry_dmg {
                 match st.attack {
                     Attack::Damage(d) => d as usize,
@@ -484,6 +982,9 @@ impl TurnSat {
             if !matches!(st.attack, Attack::Damage(0)) {
                 for ei in 0..ne {
                     let ec = t.enemies[ei].cell;
+                    if base.is_force_backed(ec) {
+                        continue;
+                    }
                     let near: Vec<i32> = t.friends[fi]
                         .dest
                         .iter()
@@ -494,10 +995,17 @@ impl TurnSat {
                         continue;
                     }
                     let est = base.effective_stats_at(ec);
+                    let a = t.enemies[ei].absorb_cnt as usize;
+                    let eff_def1 = est.defense as usize;
+                    let two_life = t.enemies[ei].two_life;
                     let count = if is_flurry_dmg {
-                        budget.min(est.defense as usize)
-                    } else if multi_stars > 0 && est.persistent {
-                        multi_stars.min(est.defense as usize)
+                        let cap_e = a + eff_def1 + if two_life { l2_def[ei] } else { 0 };
+                        budget.min(cap_e.max(1))
+                    } else if multi_stars > 0 {
+                        let l1_stars = if est.persistent { eff_def1 } else { 1 };
+                        let l2_stars = if l2_pers[ei] { l2_def[ei] } else { 1 };
+                        let cap_e = a + l1_stars + if two_life { l2_stars } else { 0 };
+                        multi_stars.min(cap_e.max(1))
                     } else {
                         1
                     };
@@ -510,6 +1018,7 @@ impl TurnSat {
                     }
                     let a0 = vars[0];
                     first_avars.push(a0);
+                    friend_normal_a0[fi].push((ei, a0));
                     if is_multi {
                         for &v in &vars {
                             att_terms.push((v, 1));
@@ -519,7 +1028,7 @@ impl TurnSat {
                     let mut c = vec![-a0];
                     c.extend(near);
                     t.clause(&c);
-                    let (ev_m, ev_a, ev_r) = (
+                    let (ev_m, ev_a0, ev_r) = (
                         t.friends[fi].ev_move,
                         t.friends[fi].ev_att,
                         t.enemies[ei].ev_rem,
@@ -527,12 +1036,14 @@ impl TurnSat {
                     if st.lumbering {
                         t.clause(&[-a0, stay]);
                     } else {
-                        let bb = t.b(ev_m, ev_a);
+                        let bb = t.b(ev_m, ev_a0);
                         t.clause(&[-a0, stay, bb]);
                     }
-                    let st_e = t.enemies[ei].fate[0];
-                    let bb = t.b(ev_a, ev_r);
-                    t.clause(&[-a0, st_e, bb]);
+                    if !extended {
+                        let st_e = t.enemies[ei].fate[0];
+                        let bb = t.b(ev_a0, ev_r);
+                        t.clause(&[-a0, st_e, bb]);
+                    }
                 }
             }
             if !is_multi {
@@ -541,29 +1052,30 @@ impl TurnSat {
                 let over = t.counter(&att_terms, budget + 1);
                 t.clause(&[-over]);
             }
-            // Exile timing and dominance: move before exile, attack before exile,
-            // and never move-without-attack just to exile elsewhere.
+            // Exile timing and dominance.
             if exiled != 0 {
-                let (ev_m, ev_a, ev_e) = (
+                let (ev_m, ev_al, ev_e) = (
                     t.friends[fi].ev_move,
-                    t.friends[fi].ev_att,
+                    t.friends[fi].ev_att_last,
                     t.friends[fi].ev_exile,
                 );
                 let b_me = t.b(ev_m, ev_e);
                 t.clause(&[-exiled, stay, b_me]);
-                let b_ae = t.b(ev_a, ev_e);
+                let b_ae = t.b(ev_al, ev_e);
                 for &a in &first_avars {
                     t.clause(&[-exiled, -a, b_ae]);
                 }
-                let mut dom = Vec::with_capacity(2 + first_avars.len());
-                dom.push(-exiled);
-                dom.push(stay);
-                dom.extend_from_slice(&first_avars);
-                t.clause(&dom);
+                if !use_spells {
+                    let mut dom = Vec::with_capacity(2 + first_avars.len());
+                    dom.push(-exiled);
+                    dom.push(stay);
+                    dom.extend_from_slice(&first_avars);
+                    t.clause(&dom);
+                }
             }
         }
-        // Destinations held by friends: that friend either moves away first
-        // (or at once in a tie/cycle), or stays and exiles before `fi` enters.
+
+        // Destinations held by friends: vacate/tie/exile.
         for (x, fi, v) in take(&mut t.pending_vacate) {
             let vstay = t.friends[v].dest[0].1;
             let vex = t.friends[v].exiled;
@@ -581,9 +1093,8 @@ impl TurnSat {
                 t.clause(&[-x, vstay, bb, tie]);
             }
         }
-        // Operating-hex sharing: at most one non-exiling occupant; two movers
-        // may share `c` iff the first one exiles at `c` before the second enters.
-        // A staying enemy excludes every friend from `c`.
+
+        // Operating-hex sharing.
         for c in 0..NUM_CELLS as u8 {
             let users: Vec<(usize, i32)> = t
                 .friends
@@ -607,8 +1118,6 @@ impl TurnSat {
                     let (u, xu) = users[i];
                     let (v, xv) = users[j];
                     if t.friends[u].cell == c || t.friends[v].cell == c {
-                        // Already constrained by `pending_vacate`: the initial
-                        // occupant must exile at `c` before the mover enters.
                         continue;
                     }
                     let u_ex = t.friends[u].exiled;
@@ -636,87 +1145,1528 @@ impl TurnSat {
                 }
             }
         }
-        // Damage and fates.
-        for ei in 0..ne {
-            let est = base.effective_stats_at(t.enemies[ei].cell);
-            let def = est.defense as usize;
-            let persistent = est.persistent;
-            let [stay, kill, uns] = t.enemies[ei].fate;
-            let mut dmg: Vec<(i32, usize)> = Vec::new();
-            let mut dmg_first: Vec<i32> = Vec::new();
-            let mut bounce: Vec<(i32, usize)> = Vec::new();
-            for fi in 0..nf {
-                let fst = base.effective_stats_at(t.friends[fi].cell);
-                for (e, vars) in &t.friends[fi].att {
-                    if *e != ei {
+
+        // Classic fast path: zero overhead when `!has_w5 && !use_spells`.
+        if !extended {
+            for ei in 0..ne {
+                let est = base.effective_stats_at(t.enemies[ei].cell);
+                let def = est.defense as usize;
+                let persistent = est.persistent;
+                let [stay, kill, uns] = t.enemies[ei].fate;
+                let mut dmg: Vec<(i32, usize)> = Vec::new();
+                let mut dmg_first: Vec<i32> = Vec::new();
+                let mut bounce: Vec<(i32, usize)> = Vec::new();
+                for fi in 0..nf {
+                    let fst = base.effective_stats_at(t.friends[fi].cell);
+                    for (e, vars) in &t.friends[fi].att {
+                        if *e != ei {
+                            continue;
+                        }
+                        match fst.attack {
+                            Attack::Damage(0) => {}
+                            Attack::Damage(_) if fst.flurry => {
+                                dmg_first.push(vars[0]);
+                                for &v in vars {
+                                    dmg.push((v, 1));
+                                }
+                            }
+                            Attack::Damage(d) => {
+                                dmg_first.push(vars[0]);
+                                dmg.push((vars[0], d as usize));
+                            }
+                            Attack::Unsummon(_) if persistent => {
+                                dmg_first.push(vars[0]);
+                                for &v in vars {
+                                    dmg.push((v, 1));
+                                }
+                            }
+                            Attack::Unsummon(_) => bounce.push((vars[0], fi)),
+                        }
+                    }
+                }
+                for &a0 in &dmg_first {
+                    t.clause(&[-stay, -a0]);
+                }
+                let max_dmg: usize = dmg.iter().map(|&(_, w)| w).sum();
+                let ge = if base.spells_enabled && max_dmg < def {
+                    let f = t.var();
+                    t.clause(&[-f]);
+                    f
+                } else {
+                    t.counter(&dmg, def)
+                };
+                for &(b, _) in &bounce {
+                    t.clause(&[-stay, -b]);
+                    if kill != 0 {
+                        t.clause(&[-kill, -b]);
+                    }
+                }
+                t.clause(&[-stay, -ge]);
+                if kill != 0 {
+                    t.clause(&[-kill, ge]);
+                }
+                if uns != 0 {
+                    let mut c = vec![-uns];
+                    c.extend(bounce.iter().map(|&(b, _)| b));
+                    t.clause(&c);
+                    t.clause(&[-uns, -ge]);
+                    for &a0 in &dmg_first {
+                        t.clause(&[-uns, -a0]);
+                    }
+                    for i in 0..bounce.len() {
+                        for j in i + 1..bounce.len() {
+                            t.clause(&[-uns, -bounce[i].0, -bounce[j].0]);
+                        }
+                    }
+                }
+            }
+            return t;
+        }
+
+        // ── Extended Wave 4 / 5 / 6 encoding ───────────────────────────────────────
+        // Per-friend `has_normal_att` and `uses_b3` (for `Stay` setup-hit relaxation).
+        let mut friend_has_normal: Vec<i32> = Vec::with_capacity(nf);
+        for fi in 0..nf {
+            let lits: Vec<i32> = friend_normal_a0[fi].iter().map(|&(_, a0)| a0).collect();
+            friend_has_normal.push(t.or_var(&lits));
+        }
+
+        // Helper closure: add Taunt strip constraints for non-Necro `fi` striking `ei` at `ev_s`
+        // gated by literal `s_lit`.
+        let emit_taunt_for = |t: &mut TurnSat, fi: usize, ei: usize, s_lit: i32, ev_s: usize| {
+            if !has_w5 {
+                return;
+            }
+            let fst = base.unsticky_stats_at(t.friends[fi].cell);
+            if fst.necromancer {
+                return;
+            }
+            let ec = t.enemies[ei].cell;
+            let dests: Vec<(u8, i32)> = t.friends[fi]
+                .dest
+                .iter()
+                .copied()
+                .filter(|&(d, _)| d != ec && dist(d, ec) <= u32::from(fst.range))
+                .collect();
+            for (d, x_d) in dests {
+                for ti in 0..ne {
+                    if ti == ei || !t.enemies[ti].has_taunt {
                         continue;
                     }
-                    match fst.attack {
-                        Attack::Damage(0) => {}
-                        Attack::Damage(_) if fst.flurry => {
-                            dmg_first.push(vars[0]);
-                            for &v in vars {
-                                dmg.push((v, 1));
-                            }
-                        }
-                        Attack::Damage(d) => {
-                            dmg_first.push(vars[0]);
-                            dmg.push((vars[0], d as usize));
-                        }
-                        Attack::Unsummon(_) if persistent => {
-                            dmg_first.push(vars[0]);
-                            for &v in vars {
-                                dmg.push((v, 1));
-                            }
-                        }
-                        Attack::Unsummon(_) => bounce.push((vars[0], fi)),
+                    if dist(d, t.enemies[ti].cell) != 1 {
+                        continue;
+                    }
+                    if t.enemies[ti].two_life {
+                        let str_v = t.enemies[ti].stripped;
+                        let pop_v = t.enemies[ti].popped;
+                        let b_ps = t.b(t.enemies[ti].ev_pop, ev_s);
+                        let b_rs = t.b(t.enemies[ti].ev_rem, ev_s);
+                        t.clause(&[-s_lit, -x_d, str_v]);
+                        t.clause(&[-s_lit, -x_d, -pop_v, b_ps]);
+                        t.clause(&[-s_lit, -x_d, pop_v, b_rs]);
+                    } else {
+                        let st_t = t.enemies[ti].fate[0];
+                        let b_rs = t.b(t.enemies[ti].ev_rem, ev_s);
+                        t.clause(&[-s_lit, -x_d, -st_t]);
+                        t.clause(&[-s_lit, -x_d, b_rs]);
                     }
                 }
             }
-            // A spared enemy is untouched (the declarations' convention:
-            // damage-only attacks never help, damage is wiped at turn end).
-            for &a0 in &dmg_first {
-                t.clause(&[-stay, -a0]);
-            }
-            // `W6`: High-HP `Shield` guard — short-circuit to a single false literal whenever
-            // total attacker damage `< def`, preventing `|dmg| * def` clause blowup.
-            // Gated on `base.spells_enabled` (`N1`) so spell-less `TurnSat` stays bit-identical.
-            let max_dmg: usize = dmg.iter().map(|&(_, w)| w).sum();
-            let ge = if base.spells_enabled && max_dmg < def {
-                let f = t.var();
-                t.clause(&[-f]);
-                f
-            } else {
-                t.counter(&dmg, def)
-            };
-            for &(b, _) in &bounce {
-                t.clause(&[-stay, -b]);
-                if kill != 0 {
-                    t.clause(&[-kill, -b]);
+        };
+
+        // Allocate Cat 1c B3 chronological slots (`use_spells && n_b3_slots > 0`).
+        let mut b3_slots: Vec<B3Slot> = Vec::with_capacity(n_b3_slots);
+        let mut b3_slot_active: Vec<i32> = Vec::with_capacity(n_b3_slots);
+        let mut friend_b3_lits: Vec<Vec<i32>> = vec![Vec::new(); nf];
+        // Per `(slot, fi, ei)` combined lit for ping-pong chaining.
+        let mut b3_sfe: Vec<Vec<Vec<i32>>> = vec![vec![vec![0; ne]; nf]; n_b3_slots];
+        let mut spell_cast_lits: [Vec<(i32, usize)>; NUM_SPELLS] = from_fn(|_| Vec::new());
+
+        for s in 0..n_b3_slots {
+            let ev = b3_ev_base + s;
+            let mut acts = Vec::new();
+            let mut slot_lits = Vec::new();
+            for fi in 0..nf {
+                let fc = t.friends[fi].cell;
+                let fst = base.unsticky_stats_at(fc);
+                if matches!(fst.attack, Attack::Damage(0)) {
+                    continue;
+                }
+                let allowed_spells: &[SpellId] = if fst.necromancer {
+                    &[SpellId::UnholyMight]
+                } else {
+                    &[SpellId::Cleave, SpellId::Sunder, SpellId::IntoTheVoid]
+                };
+                for ei in 0..ne {
+                    let ec = t.enemies[ei].cell;
+                    let est = base.effective_stats_at(ec);
+                    if est.necromancer || base.is_force_backed(ec) {
+                        continue;
+                    }
+                    let max_r = if fst.necromancer {
+                        u32::from(fst.range.min(1))
+                    } else {
+                        u32::from(fst.range)
+                    };
+                    let near: Vec<i32> = t.friends[fi]
+                        .dest
+                        .iter()
+                        .filter(|&&(d, _)| d != ec && dist(d, ec) <= max_r)
+                        .map(|&(_, v)| v)
+                        .collect();
+                    if near.is_empty() {
+                        continue;
+                    }
+                    let mut pair_lits = Vec::new();
+                    for &sp_id in allowed_spells {
+                        if hand_cat1[sp_id.index()] == 0 {
+                            continue;
+                        }
+                        let v = t.var();
+                        slot_lits.push(v);
+                        pair_lits.push(v);
+                        friend_b3_lits[fi].push(v);
+                        spell_cast_lits[sp_id.index()].push((v, ei));
+                        let mut rc = Vec::with_capacity(1 + near.len());
+                        rc.push(-v);
+                        rc.extend_from_slice(&near);
+                        t.clause(&rc);
+                        // Source must have normal-attacked before `ev`, and exile after `ev`.
+                        let hna = friend_has_normal[fi];
+                        t.clause(&[-v, hna]);
+                        let b_ab = t.b(t.friends[fi].ev_att_last, ev);
+                        t.clause(&[-v, b_ab]);
+                        if t.friends[fi].exiled != 0 {
+                            let ex = t.friends[fi].exiled;
+                            let b_be = t.b(ev, t.friends[fi].ev_exile);
+                            t.clause(&[-v, -ex, b_be]);
+                        }
+                        emit_taunt_for(&mut t, fi, ei, v, ev);
+                        acts.push(B3Act {
+                            fi,
+                            ei,
+                            spell: sp_id,
+                            var: v,
+                            crit_l1: 0,
+                            crit_l2: 0,
+                            abs: 0,
+                            l1: 0,
+                            l2: 0,
+                        });
+                    }
+                    if !pair_lits.is_empty() {
+                        b3_sfe[s][fi][ei] = t.or_var(&pair_lits);
+                    }
                 }
             }
-            t.clause(&[-stay, -ge]);
-            if kill != 0 {
-                t.clause(&[-kill, ge]);
+            t.amo(&slot_lits);
+            let act_v = t.or_var(&slot_lits);
+            if s > 0 {
+                t.clause(&[-act_v, b3_slot_active[s - 1]]);
             }
-            if uns != 0 {
-                let mut c = vec![-uns];
-                c.extend(bounce.iter().map(|&(b, _)| b));
-                t.clause(&c);
-                t.clause(&[-uns, -ge]);
-                // Forbid damage-only attackers from striking an unsummoned enemy
-                // (avoids spurious event-order cycles and wasted flurry budget).
-                for &a0 in &dmg_first {
-                    t.clause(&[-uns, -a0]);
-                }
-                // At most one unsummon strike lands on a non-persistent `TARGET_UNSUMMON` enemy.
-                for i in 0..bounce.len() {
-                    for j in i + 1..bounce.len() {
-                        t.clause(&[-uns, -bounce[i].0, -bounce[j].0]);
+            b3_slot_active.push(act_v);
+            b3_slots.push(B3Slot { ev, acts });
+        }
+
+        // B3 ping-pong consecutive guard (`#1608 §2.1`).
+        // (First-slot `last_attack_target` guard `#1617 M3.2` runs after `att_split` so Wave-5
+        // sub-events and premature-death safety are encoded exactly.)
+        for s in 0..n_b3_slots {
+            for fi in 0..nf {
+                for ei in 0..ne {
+                    let cur = b3_sfe[s][fi][ei];
+                    if cur == 0 {
+                        continue;
+                    }
+                    // Consecutive B3 by `fi` on the same `ei`: requires some intermediate `ej != ei`.
+                    for sp in 0..s {
+                        let prev = b3_sfe[sp][fi][ei];
+                        if prev == 0 {
+                            continue;
+                        }
+                        let mut cl = vec![-prev, -cur];
+                        for m in (sp + 1)..s {
+                            for ej in 0..ne {
+                                if ej != ei && b3_sfe[m][fi][ej] != 0 {
+                                    cl.push(b3_sfe[m][fi][ej]);
+                                }
+                            }
+                        }
+                        t.clause(&cl);
                     }
                 }
             }
         }
+
+        let mut uses_b3 = vec![0i32; nf];
+        for fi in 0..nf {
+            if !friend_b3_lits[fi].is_empty() {
+                uses_b3[fi] = t.or_var(&friend_b3_lits[fi]);
+            }
+        }
+        // Exile dominance when `use_spells`: don't move-without-attack-or-B3 just to exile.
+        if use_spells {
+            for fi in 0..nf {
+                let ex = t.friends[fi].exiled;
+                if ex != 0 {
+                    let stay = t.friends[fi].dest[0].1;
+                    let mut dom = vec![-ex, stay];
+                    for &(_, a0) in &friend_normal_a0[fi] {
+                        dom.push(a0);
+                    }
+                    if uses_b3[fi] != 0 {
+                        dom.push(uses_b3[fi]);
+                    }
+                    t.clause(&dom);
+                }
+            }
+        }
+
+        // Initialize per-enemy spell vars and strike decompositions.
+        let mut per_enemy: Vec<EnemySpellEnc> =
+            (0..ne).map(|_| EnemySpellEnc::default()).collect();
+        let can_crit_global = use_spells && hand_cat1[SpellId::CriticalHit.index()] > 0;
+        let mut enemy_l1_strikes: Vec<Vec<(i32, usize, usize)>> = vec![Vec::new(); ne];
+        let mut enemy_l1_bounces_all: Vec<Vec<(i32, usize)>> = vec![Vec::new(); ne];
+        let mut enemy_l2_strikes: Vec<Vec<(i32, usize, usize)>> = vec![Vec::new(); ne];
+        let mut enemy_l2_bounces_all: Vec<Vec<(i32, usize)>> = vec![Vec::new(); ne];
+        let mut enemy_need1 = vec![0usize; ne];
+
+        for ei in 0..ne {
+            let ec = t.enemies[ei].cell;
+            let est = base.effective_stats_at(ec);
+            let init_dmg = base.damage_on(ec) as usize;
+            let eff_def1 = est.defense as usize;
+            let pers_1 = est.persistent;
+            let base_def2 = l2_def[ei];
+            let base_pers = l2_pers[ei];
+            let [stay, kill, uns] = t.enemies[ei].fate;
+            let a = t.enemies[ei].absorb_cnt as usize;
+            let ev_abs = t.enemies[ei].ev_abs;
+            let ev_pop = t.enemies[ei].ev_pop;
+            let ev_rem = t.enemies[ei].ev_rem;
+            let ev_doom = t.enemies[ei].ev_doom;
+            let two_life = t.enemies[ei].two_life;
+            let popped = t.enemies[ei].popped;
+            let sc_cnt = t.enemies[ei].sc_cnt;
+            let can_crit_e = can_crit_global && !est.necromancer;
+
+            // Combat `ImpendingDoom` variable (if eligible on `ei`).
+            let doom = if ev_doom != usize::MAX {
+                let dv = t.var();
+                per_enemy[ei].doom = dv;
+                spell_cast_lits[SpellId::ImpendingDoom.index()].push((dv, ei));
+                t.clause(&[-dv, -stay]);
+                if a > 0 {
+                    let b_ad = t.b(ev_abs, ev_doom);
+                    t.clause(&[-dv, b_ad]);
+                }
+                let ev_after_l1 = if two_life { ev_pop } else { ev_rem };
+                let b_dr = t.b(ev_doom, ev_after_l1);
+                t.clause(&[-dv, b_dr]);
+                if init_dmg == 0 && eff_def1 <= 1 {
+                    t.clause(&[-dv]);
+                }
+                dv
+            } else {
+                0
+            };
+
+            let mut abs_terms: Vec<(i32, usize)> = Vec::new();
+            let mut l1_pre_b1_dmg: Vec<(i32, usize)> = Vec::new();
+            let mut l1_pre_b1_lits: Vec<i32> = Vec::new();
+            let mut l1_bounce: Vec<i32> = Vec::new();
+            let mut l1_bounce_evs: Vec<(i32, usize)> = Vec::new();
+            let mut l1_doom_chip_cands: Vec<i32> = Vec::new();
+            let mut l1_pre_doom_dmg: Vec<(i32, usize)> = Vec::new();
+
+            let mut l2_pre_b1_dmg: Vec<(i32, usize)> = Vec::new();
+            let mut l2_pre_b1_lits: Vec<i32> = Vec::new();
+            let mut l2_bounce: Vec<i32> = Vec::new();
+
+            // 1. Decompose normal strikes from every friend `fi` targeting `ei`.
+            for fi in 0..nf {
+                let fst = base.unsticky_stats_at(t.friends[fi].cell);
+                let Some(att_pos) = t.friends[fi].att.iter().position(|&(e, _)| e == ei) else {
+                    continue;
+                };
+                let vars = t.friends[fi].att[att_pos].1.clone();
+                let is_flurry_dmg = t.friends[fi].is_flurry_dmg;
+                let (ev_abs_s, ev_l1_s, ev_l2_s) = if t.friends[fi].is_multi && has_w5 {
+                    let sub = t.friends[fi].ev_att_sub;
+                    if t.enemies[ei].has_taunt {
+                        (sub[0], sub[1], sub[2])
+                    } else if !two_life {
+                        (sub[2], sub[3], sub[3])
+                    } else {
+                        (sub[1], sub[2], sub[3])
+                    }
+                } else {
+                    let ea = t.friends[fi].ev_att;
+                    (ea, ea, ea)
+                };
+
+                // Stay setup-hit rule: normal strikes on `stay` forbidden unless `uses_b3[fi]`
+                // (or `has_sticky || has_taunt` with `two_life` allowing `stay && popped`).
+                let allow_stay_pop = two_life && (t.enemies[ei].has_sticky || t.enemies[ei].has_taunt);
+                if !allow_stay_pop {
+                    if uses_b3[fi] != 0 {
+                        t.clause(&[-stay, -vars[0], uses_b3[fi]]);
+                    } else {
+                        t.clause(&[-stay, -vars[0]]);
+                    }
+                }
+
+                let mut per_var = Vec::with_capacity(vars.len());
+                let mut crit_per_var = Vec::with_capacity(vars.len());
+                let mut l1_vars_flurry = Vec::new();
+                let mut l2_vars_flurry = Vec::new();
+
+                for &v in &vars {
+                    let (abs_v, u_v) = if a > 0 {
+                        let av = t.var();
+                        let uv = t.var();
+                        t.clause(&[-av, v]);
+                        t.clause(&[-uv, v]);
+                        t.clause(&[-av, -uv]);
+                        t.clause(&[-v, av, uv]);
+                        let b_sa = t.b(ev_abs_s, ev_abs);
+                        t.clause(&[-av, b_sa]);
+                        emit_taunt_for(&mut t, fi, ei, av, ev_abs_s);
+                        abs_terms.push((av, 1));
+                        (av, uv)
+                    } else {
+                        (0, v)
+                    };
+                    let (l1_v, l2_v) = if two_life {
+                        let lv1 = t.var();
+                        let lv2 = t.var();
+                        t.clause(&[-lv1, u_v]);
+                        t.clause(&[-lv2, u_v]);
+                        t.clause(&[-lv1, -lv2]);
+                        t.clause(&[-u_v, lv1, lv2]);
+                        t.clause(&[-lv2, popped]);
+                        if a > 0 {
+                            let b_a1 = t.b(ev_abs, ev_l1_s);
+                            let b_a2 = t.b(ev_abs, ev_l2_s);
+                            t.clause(&[-lv1, b_a1]);
+                            t.clause(&[-lv2, b_a2]);
+                        }
+                        let b_1p = t.b(ev_l1_s, ev_pop);
+                        let b_p2 = t.b(ev_pop, ev_l2_s);
+                        let b_2r = t.b(ev_l2_s, ev_rem);
+                        t.clause(&[-lv1, b_1p]);
+                        t.clause(&[-lv2, b_p2]);
+                        t.clause(&[-lv2, stay, b_2r]);
+                        emit_taunt_for(&mut t, fi, ei, lv1, ev_l1_s);
+                        emit_taunt_for(&mut t, fi, ei, lv2, ev_l2_s);
+                        (lv1, lv2)
+                    } else {
+                        if a > 0 {
+                            let b_a1 = t.b(ev_abs, ev_l1_s);
+                            t.clause(&[-u_v, b_a1]);
+                        }
+                        let b_1r = t.b(ev_l1_s, ev_rem);
+                        t.clause(&[-u_v, stay, b_1r]);
+                        emit_taunt_for(&mut t, fi, ei, u_v, ev_l1_s);
+                        (u_v, 0)
+                    };
+                    per_var.push((abs_v, l1_v, l2_v));
+
+                    let mut c1 = 0i32;
+                    let mut c2 = 0i32;
+                    match fst.attack {
+                        Attack::Damage(0) => {}
+                        Attack::Damage(_) if is_flurry_dmg => {
+                            l1_vars_flurry.push(l1_v);
+                            l1_pre_b1_dmg.push((l1_v, 1));
+                            l1_pre_b1_lits.push(l1_v);
+                            if l2_v != 0 {
+                                l2_vars_flurry.push(l2_v);
+                                l2_pre_b1_dmg.push((l2_v, 1));
+                                l2_pre_b1_lits.push(l2_v);
+                            }
+                        }
+                        Attack::Damage(d) => {
+                            let dw = d as usize;
+                            l1_pre_b1_dmg.push((l1_v, dw));
+                            l1_pre_b1_lits.push(l1_v);
+                            enemy_l1_strikes[ei].push((l1_v, ev_l1_s, dw));
+                            if can_crit_e {
+                                c1 = t.var();
+                                t.clause(&[-c1, l1_v]);
+                                spell_cast_lits[SpellId::CriticalHit.index()].push((c1, ei));
+                                l1_pre_b1_dmg.push((c1, dw));
+                                enemy_l1_strikes[ei].push((c1, ev_l1_s, dw));
+                            }
+                            if doom != 0 && init_dmg == 0 {
+                                if dw < eff_def1 {
+                                    let pd = t.var();
+                                    t.clause(&[-pd, l1_v]);
+                                    t.clause(&[-pd, doom]);
+                                    let b_sd = t.b(ev_l1_s, ev_doom);
+                                    t.clause(&[-pd, b_sd]);
+                                    t.clause(&[-doom, -l1_v, -b_sd, pd]);
+                                    if c1 != 0 && dw * 2 >= eff_def1 {
+                                        t.clause(&[-pd, -c1]);
+                                    }
+                                    l1_doom_chip_cands.push(pd);
+                                    l1_pre_doom_dmg.push((pd, dw));
+                                    if c1 != 0 && dw * 2 < eff_def1 {
+                                        let pdc = t.and2(pd, c1);
+                                        l1_pre_doom_dmg.push((pdc, dw));
+                                    }
+                                } else {
+                                    let b_ds = t.b(ev_doom, ev_l1_s);
+                                    t.clause(&[-doom, -l1_v, b_ds]);
+                                }
+                            }
+                            if l2_v != 0 {
+                                l2_pre_b1_dmg.push((l2_v, dw));
+                                l2_pre_b1_lits.push(l2_v);
+                                enemy_l2_strikes[ei].push((l2_v, ev_l2_s, dw));
+                                if can_crit_e {
+                                    c2 = t.var();
+                                    t.clause(&[-c2, l2_v]);
+                                    spell_cast_lits[SpellId::CriticalHit.index()].push((c2, ei));
+                                    l2_pre_b1_dmg.push((c2, dw));
+                                    enemy_l2_strikes[ei].push((c2, ev_l2_s, dw));
+                                }
+                            }
+                        }
+                        Attack::Unsummon(_) => {
+                            if pers_1 {
+                                l1_pre_b1_dmg.push((l1_v, 1));
+                                l1_pre_b1_lits.push(l1_v);
+                                enemy_l1_strikes[ei].push((l1_v, ev_l1_s, 1));
+                                if can_crit_e {
+                                    c1 = t.var();
+                                    t.clause(&[-c1, l1_v]);
+                                    spell_cast_lits[SpellId::CriticalHit.index()].push((c1, ei));
+                                    l1_pre_b1_dmg.push((c1, 1));
+                                    enemy_l1_strikes[ei].push((c1, ev_l1_s, 1));
+                                }
+                                if doom != 0 && init_dmg == 0 {
+                                    if eff_def1 >= 2 {
+                                        let pd = t.var();
+                                        t.clause(&[-pd, l1_v]);
+                                        t.clause(&[-pd, doom]);
+                                        let b_sd = t.b(ev_l1_s, ev_doom);
+                                        t.clause(&[-pd, b_sd]);
+                                        t.clause(&[-doom, -l1_v, -b_sd, pd]);
+                                        if c1 != 0 && eff_def1 <= 2 {
+                                            t.clause(&[-pd, -c1]);
+                                        }
+                                        l1_doom_chip_cands.push(pd);
+                                        l1_pre_doom_dmg.push((pd, 1));
+                                        if c1 != 0 && eff_def1 >= 3 {
+                                            let pdc = t.and2(pd, c1);
+                                            l1_pre_doom_dmg.push((pdc, 1));
+                                        }
+                                    } else {
+                                        let b_ds = t.b(ev_doom, ev_l1_s);
+                                        t.clause(&[-doom, -l1_v, b_ds]);
+                                    }
+                                }
+                            } else {
+                                l1_bounce.push(l1_v);
+                                l1_bounce_evs.push((l1_v, ev_l1_s));
+                            }
+                            if l2_v != 0 {
+                                if base_pers {
+                                    l2_pre_b1_dmg.push((l2_v, 1));
+                                    l2_pre_b1_lits.push(l2_v);
+                                    enemy_l2_strikes[ei].push((l2_v, ev_l2_s, 1));
+                                    if can_crit_e {
+                                        c2 = t.var();
+                                        t.clause(&[-c2, l2_v]);
+                                        spell_cast_lits[SpellId::CriticalHit.index()]
+                                            .push((c2, ei));
+                                        l2_pre_b1_dmg.push((c2, 1));
+                                        enemy_l2_strikes[ei].push((c2, ev_l2_s, 1));
+                                    }
+                                } else {
+                                    l2_bounce.push(l2_v);
+                                    enemy_l2_bounces_all[ei].push((l2_v, ev_l2_s));
+                                }
+                            }
+                        }
+                    }
+                    crit_per_var.push((c1, c2));
+                }
+
+                // Flurry `CriticalHit` (single card doubles whole `AttackSplit(x)` on L1 or L2).
+                let mut crit_flurry_l1 = 0i32;
+                let mut crit_flurry_l2 = 0i32;
+                let mut flurry_doom_chip = 0i32;
+                if is_flurry_dmg && !l1_vars_flurry.is_empty() {
+                    let l1_any = t.or_var(&l1_vars_flurry);
+                    if can_crit_e {
+                        let cf1 = t.var();
+                        crit_flurry_l1 = cf1;
+                        t.clause(&[-cf1, l1_any]);
+                        spell_cast_lits[SpellId::CriticalHit.index()].push((cf1, ei));
+                        for &lv in &l1_vars_flurry {
+                            let bonus = t.and2(cf1, lv);
+                            l1_pre_b1_dmg.push((bonus, 1));
+                            enemy_l1_strikes[ei].push((bonus, ev_l1_s, 1));
+                        }
+                    }
+                    if doom != 0 && init_dmg == 0 && eff_def1 >= 2 {
+                        let pd = t.var();
+                        flurry_doom_chip = pd;
+                        t.clause(&[-pd, l1_any]);
+                        t.clause(&[-pd, doom]);
+                        let b_sd = t.b(ev_l1_s, ev_doom);
+                        t.clause(&[-pd, b_sd]);
+                        // If Flurry hits L1 while Doom is active, either `pd` splits 1 dmg before
+                        // `ev_doom` (no single-card crit doubling across the split, and `ev_doom < ev_exile`),
+                        // OR the whole L1 split runs strictly after `ev_doom`.
+                        let b_ds = t.b(ev_doom, ev_l1_s);
+                        t.clause(&[-doom, -l1_any, pd, b_ds]);
+                        if crit_flurry_l1 != 0 {
+                            t.clause(&[-pd, -crit_flurry_l1]);
+                        }
+                        if t.friends[fi].exiled != 0 {
+                            let b_de = t.b(ev_doom, t.friends[fi].ev_exile);
+                            t.clause(&[-pd, -t.friends[fi].exiled, b_de]);
+                        }
+                        l1_doom_chip_cands.push(pd);
+                        l1_pre_doom_dmg.push((pd, 1));
+                    }
+                }
+                if is_flurry_dmg && can_crit_e && !l2_vars_flurry.is_empty() {
+                    let l2_any = t.or_var(&l2_vars_flurry);
+                    let cf2 = t.var();
+                    crit_flurry_l2 = cf2;
+                    t.clause(&[-cf2, l2_any]);
+                    spell_cast_lits[SpellId::CriticalHit.index()].push((cf2, ei));
+                    for &lv in &l2_vars_flurry {
+                        let bonus = t.and2(cf2, lv);
+                        l2_pre_b1_dmg.push((bonus, 1));
+                        enemy_l2_strikes[ei].push((bonus, ev_l2_s, 1));
+                    }
+                }
+
+                t.friends[fi].att_split.push(AttSplit {
+                    ei,
+                    per_var,
+                    ev_abs_s,
+                    ev_l1_s,
+                    ev_l2_s,
+                    crit_flurry_l1,
+                    crit_flurry_l2,
+                    flurry_doom_chip,
+                    crit_per_var,
+                });
+            }
+
+            // 2. Decompose B3 slot strikes targeting `ei`.
+            for s in 0..n_b3_slots {
+                let ev_b = b3_slots[s].ev;
+                for act in &mut b3_slots[s].acts {
+                    if act.ei != ei {
+                        continue;
+                    }
+                    let v = act.var;
+                    if !(two_life && (t.enemies[ei].has_sticky || t.enemies[ei].has_taunt)) {
+                        t.clause(&[-stay, -v]);
+                    }
+                    let (abs_v, u_v) = if a > 0 {
+                        let av = t.var();
+                        let uv = t.var();
+                        t.clause(&[-av, v]);
+                        t.clause(&[-uv, v]);
+                        t.clause(&[-av, -uv]);
+                        t.clause(&[-v, av, uv]);
+                        let b_sa = t.b(ev_b, ev_abs);
+                        t.clause(&[-av, b_sa]);
+                        abs_terms.push((av, 1));
+                        (av, uv)
+                    } else {
+                        (0, v)
+                    };
+                    let (l1_v, l2_v) = if two_life {
+                        let lv1 = t.var();
+                        let lv2 = t.var();
+                        t.clause(&[-lv1, u_v]);
+                        t.clause(&[-lv2, u_v]);
+                        t.clause(&[-lv1, -lv2]);
+                        t.clause(&[-u_v, lv1, lv2]);
+                        t.clause(&[-lv2, popped]);
+                        if a > 0 {
+                            let b_a1 = t.b(ev_abs, ev_b);
+                            t.clause(&[-u_v, b_a1]);
+                        }
+                        let b_1p = t.b(ev_b, ev_pop);
+                        let b_p2 = t.b(ev_pop, ev_b);
+                        let b_2r = t.b(ev_b, ev_rem);
+                        t.clause(&[-lv1, b_1p]);
+                        t.clause(&[-lv2, b_p2]);
+                        t.clause(&[-lv2, stay, b_2r]);
+                        (lv1, lv2)
+                    } else {
+                        if a > 0 {
+                            let b_a1 = t.b(ev_abs, ev_b);
+                            t.clause(&[-u_v, b_a1]);
+                        }
+                        let b_1r = t.b(ev_b, ev_rem);
+                        t.clause(&[-u_v, stay, b_1r]);
+                        (u_v, 0)
+                    };
+                    act.abs = abs_v;
+                    act.l1 = l1_v;
+                    act.l2 = l2_v;
+                    match act.spell {
+                        SpellId::Cleave | SpellId::Sunder => {
+                            let dw = if act.spell == SpellId::Sunder { 2 } else { 1 };
+                            l1_pre_b1_dmg.push((l1_v, dw));
+                            l1_pre_b1_lits.push(l1_v);
+                            enemy_l1_strikes[ei].push((l1_v, ev_b, dw));
+                            if can_crit_e {
+                                let c1 = t.var();
+                                t.clause(&[-c1, l1_v]);
+                                spell_cast_lits[SpellId::CriticalHit.index()].push((c1, ei));
+                                l1_pre_b1_dmg.push((c1, dw));
+                                enemy_l1_strikes[ei].push((c1, ev_b, dw));
+                                act.crit_l1 = c1;
+                            }
+                            if doom != 0 && init_dmg == 0 {
+                                if dw < eff_def1 {
+                                    let pd = t.var();
+                                    t.clause(&[-pd, l1_v]);
+                                    t.clause(&[-pd, doom]);
+                                    let b_sd = t.b(ev_b, ev_doom);
+                                    t.clause(&[-pd, b_sd]);
+                                    t.clause(&[-doom, -l1_v, -b_sd, pd]);
+                                    if act.crit_l1 != 0 && dw * 2 >= eff_def1 {
+                                        t.clause(&[-pd, -act.crit_l1]);
+                                    }
+                                    l1_doom_chip_cands.push(pd);
+                                    l1_pre_doom_dmg.push((pd, dw));
+                                    if act.crit_l1 != 0 && dw * 2 < eff_def1 {
+                                        let pdc = t.and2(pd, act.crit_l1);
+                                        l1_pre_doom_dmg.push((pdc, dw));
+                                    }
+                                } else {
+                                    let b_ds = t.b(ev_doom, ev_b);
+                                    t.clause(&[-doom, -l1_v, b_ds]);
+                                }
+                            }
+                            if l2_v != 0 {
+                                l2_pre_b1_dmg.push((l2_v, dw));
+                                l2_pre_b1_lits.push(l2_v);
+                                enemy_l2_strikes[ei].push((l2_v, ev_b, dw));
+                                if can_crit_e {
+                                    let c2 = t.var();
+                                    t.clause(&[-c2, l2_v]);
+                                    spell_cast_lits[SpellId::CriticalHit.index()].push((c2, ei));
+                                    l2_pre_b1_dmg.push((c2, dw));
+                                    enemy_l2_strikes[ei].push((c2, ev_b, dw));
+                                    act.crit_l2 = c2;
+                                }
+                            }
+                        }
+                        SpellId::IntoTheVoid | SpellId::UnholyMight => {
+                            if pers_1 {
+                                l1_pre_b1_dmg.push((l1_v, 1));
+                                l1_pre_b1_lits.push(l1_v);
+                                enemy_l1_strikes[ei].push((l1_v, ev_b, 1));
+                                if can_crit_e {
+                                    let c1 = t.var();
+                                    t.clause(&[-c1, l1_v]);
+                                    spell_cast_lits[SpellId::CriticalHit.index()].push((c1, ei));
+                                    l1_pre_b1_dmg.push((c1, 1));
+                                    enemy_l1_strikes[ei].push((c1, ev_b, 1));
+                                    act.crit_l1 = c1;
+                                }
+                                if doom != 0 && init_dmg == 0 {
+                                    if eff_def1 >= 2 {
+                                        let pd = t.var();
+                                        t.clause(&[-pd, l1_v]);
+                                        t.clause(&[-pd, doom]);
+                                        let b_sd = t.b(ev_b, ev_doom);
+                                        t.clause(&[-pd, b_sd]);
+                                        t.clause(&[-doom, -l1_v, -b_sd, pd]);
+                                        if act.crit_l1 != 0 && eff_def1 <= 2 {
+                                            t.clause(&[-pd, -act.crit_l1]);
+                                        }
+                                        l1_doom_chip_cands.push(pd);
+                                        l1_pre_doom_dmg.push((pd, 1));
+                                        if act.crit_l1 != 0 && eff_def1 >= 3 {
+                                            let pdc = t.and2(pd, act.crit_l1);
+                                            l1_pre_doom_dmg.push((pdc, 1));
+                                        }
+                                    } else {
+                                        let b_ds = t.b(ev_doom, ev_b);
+                                        t.clause(&[-doom, -l1_v, b_ds]);
+                                    }
+                                }
+                            } else {
+                                l1_bounce.push(l1_v);
+                                l1_bounce_evs.push((l1_v, ev_b));
+                            }
+                            if l2_v != 0 {
+                                if base_pers {
+                                    l2_pre_b1_dmg.push((l2_v, 1));
+                                    l2_pre_b1_lits.push(l2_v);
+                                    enemy_l2_strikes[ei].push((l2_v, ev_b, 1));
+                                    if can_crit_e {
+                                        let c2 = t.var();
+                                        t.clause(&[-c2, l2_v]);
+                                        spell_cast_lits[SpellId::CriticalHit.index()]
+                                            .push((c2, ei));
+                                        l2_pre_b1_dmg.push((c2, 1));
+                                        enemy_l2_strikes[ei].push((c2, ev_b, 1));
+                                        act.crit_l2 = c2;
+                                    }
+                                } else {
+                                    l2_bounce.push(l2_v);
+                                    enemy_l2_bounces_all[ei].push((l2_v, ev_b));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // 3. Absorb exact count (`#1620 M5.1`): exact `a` absorbed when active, always `<= a`.
+            if a > 0 {
+                let abs_ge_a = t.counter(&abs_terms, a);
+                let abs_ge_ap1 = t.counter(&abs_terms, a + 1);
+                t.clause(&[-abs_ge_ap1]);
+                if two_life {
+                    if kill != 0 {
+                        t.clause(&[-kill, abs_ge_a]);
+                    }
+                    if uns != 0 {
+                        t.clause(&[-uns, abs_ge_a]);
+                    }
+                    t.clause(&[-popped, abs_ge_a]);
+                } else {
+                    t.clause(&[stay, abs_ge_a]);
+                }
+            }
+
+            // 4. Life-1 B1 spells + `ImpendingDoom` pre-chip gating (`#1617 M3.1`, `#1620 M6.1`).
+            let pre_b1_l1_ge1 = if init_dmg >= 1 {
+                let tr = t.var();
+                t.clause(&[tr]);
+                tr
+            } else {
+                t.or_var(&l1_pre_b1_lits)
+            };
+            let need1 = eff_def1.saturating_sub(init_dmg);
+            enemy_need1[ei] = need1;
+            enemy_l1_bounces_all[ei].extend_from_slice(&l1_bounce_evs);
+            if doom != 0 {
+                t.clause(&[-doom, pre_b1_l1_ge1]);
+                if init_dmg == 0 {
+                    let mut c = vec![-doom];
+                    c.extend_from_slice(&l1_doom_chip_cands);
+                    t.clause(&c);
+                    if eff_def1 > 0 && !l1_pre_doom_dmg.is_empty() {
+                        let pre_lethal = t.counter(&l1_pre_doom_dmg, eff_def1);
+                        t.clause(&[-doom, -pre_lethal]);
+                    }
+                }
+                for &(bv, ev_b) in &l1_bounce_evs {
+                    let b_db = t.b(ev_doom, ev_b);
+                    t.clause(&[-doom, -bv, b_db]);
+                }
+            }
+
+            let mut l1_dmg_no_trap = l1_pre_b1_dmg.clone();
+            let mut l1_b1_bounce_lits: Vec<i32> = Vec::new();
+            if use_spells && !est.necromancer {
+                let mut add_b1_copies =
+                    |t: &mut TurnSat, sp: SpellId, cap: usize, w: usize, out_vec: &mut Vec<i32>| {
+                        for k in 0..cap {
+                            let v = t.var();
+                            if k > 0 {
+                                t.clause(&[-v, out_vec[k - 1]]);
+                            }
+                            t.clause(&[-v, pre_b1_l1_ge1]);
+                            if !(two_life && (t.enemies[ei].has_sticky || t.enemies[ei].has_taunt))
+                            {
+                                t.clause(&[-v, -stay]);
+                            }
+                            out_vec.push(v);
+                            spell_cast_lits[sp.index()].push((v, ei));
+                            l1_dmg_no_trap.push((v, w));
+                        }
+                    };
+                let cf = cap_for(hand_cat1[SpellId::Fester.index()], true).min(need1);
+                add_b1_copies(&mut t, SpellId::Fester, cf, 1, &mut per_enemy[ei].fester_l1);
+                let cd = cap_for(hand_cat1[SpellId::Dismember.index()], true)
+                    .min(need1.div_ceil(3));
+                add_b1_copies(
+                    &mut t,
+                    SpellId::Dismember,
+                    cd,
+                    3,
+                    &mut per_enemy[ei].dismember_l1,
+                );
+                let cwc = cap_for(hand_wc, true).min(need1);
+                add_b1_copies(
+                    &mut t,
+                    SpellId::WildCard,
+                    cwc,
+                    1,
+                    &mut per_enemy[ei].wc_dmg_l1,
+                );
+
+                // `Unsummon` & `WildCard(unsummon)` on Life 1 (`B4a`: multi-copy vs `Persistent`).
+                if hand_cat1[SpellId::Unsummon.index()] > 0 {
+                    if pers_1 {
+                        let cu = cap_for(hand_cat1[SpellId::Unsummon.index()], true).min(need1);
+                        add_b1_copies(
+                            &mut t,
+                            SpellId::Unsummon,
+                            cu,
+                            1,
+                            &mut per_enemy[ei].unsummon_l1,
+                        );
+                    } else {
+                        let v = t.var();
+                        t.clause(&[-v, pre_b1_l1_ge1]);
+                        if !(two_life && (t.enemies[ei].has_sticky || t.enemies[ei].has_taunt)) {
+                            t.clause(&[-v, -stay]);
+                        }
+                        per_enemy[ei].unsummon_l1.push(v);
+                        spell_cast_lits[SpellId::Unsummon.index()].push((v, ei));
+                        l1_bounce.push(v);
+                        l1_b1_bounce_lits.push(v);
+                    }
+                }
+                if hand_wc > 0 {
+                    let v = t.var();
+                    t.clause(&[-v, pre_b1_l1_ge1]);
+                    if !(two_life && (t.enemies[ei].has_sticky || t.enemies[ei].has_taunt)) {
+                        t.clause(&[-v, -stay]);
+                    }
+                    per_enemy[ei].wc_uns_l1 = v;
+                    spell_cast_lits[SpellId::WildCard.index()].push((v, ei));
+                    if pers_1 {
+                        l1_dmg_no_trap.push((v, 1));
+                    } else {
+                        l1_bounce.push(v);
+                        l1_b1_bounce_lits.push(v);
+                    }
+                }
+            }
+
+            let l1_no_trap_ge = if need1 == 0 {
+                let tr = t.var();
+                t.clause(&[tr]);
+                tr
+            } else {
+                let max_d: usize = l1_dmg_no_trap.iter().map(|&(_, w)| w).sum();
+                if max_d < need1 {
+                    let f = t.var();
+                    t.clause(&[-f]);
+                    f
+                } else {
+                    t.counter(&l1_dmg_no_trap, need1)
+                }
+            };
+            // Non-persistent B1 `Unsummon` / `WildCard(uns)` requires target alive (`< def`) before cast!
+            for &bv in &l1_b1_bounce_lits {
+                t.clause(&[-bv, -l1_no_trap_ge]);
+            }
+
+            // Lethal-only `Trap` (`CastSpell(Trap, ei)`): valid iff `!l1_no_trap_ge` and `dmg + 1 >= def`.
+            let mut l1_all_dmg = l1_dmg_no_trap;
+            if use_spells && !est.necromancer && hand_trap > 0 && need1 >= 1 {
+                let tv = t.var();
+                t.clause(&[-tv, pre_b1_l1_ge1]);
+                t.clause(&[-tv, -l1_no_trap_ge]);
+                if !(two_life && (t.enemies[ei].has_sticky || t.enemies[ei].has_taunt)) {
+                    t.clause(&[-tv, -stay]);
+                }
+                per_enemy[ei].trap_l1 = tv;
+                spell_cast_lits[SpellId::Trap.index()].push((tv, ei));
+                l1_all_dmg.push((tv, 1));
+            }
+            let l1_ge = if need1 == 0 {
+                let tr = t.var();
+                t.clause(&[tr]);
+                tr
+            } else {
+                let max_d: usize = l1_all_dmg.iter().map(|&(_, w)| w).sum();
+                if max_d < need1 {
+                    let f = t.var();
+                    t.clause(&[-f]);
+                    f
+                } else {
+                    t.counter(&l1_all_dmg, need1)
+                }
+            };
+            if per_enemy[ei].trap_l1 != 0 {
+                t.clause(&[-per_enemy[ei].trap_l1, l1_ge]);
+            }
+            let l1_b = t.or_var(&l1_bounce);
+            if l1_bounce.len() > 1 {
+                t.amo(&l1_bounce);
+            }
+
+            // 5. Life-2 B1 spells & counters (when `two_life`).
+            let (l2_ge, l2_b) = if two_life {
+                let pre_b1_l2_ge1 = t.or_var(&l2_pre_b1_lits);
+                let mut l2_dmg_no_trap = l2_pre_b1_dmg.clone();
+                let mut l2_b1_bounce_lits: Vec<i32> = Vec::new();
+                if use_spells && !est.necromancer {
+                    let mut add_b1_l2 = |t: &mut TurnSat,
+                                         sp: SpellId,
+                                         cap: usize,
+                                         w: usize,
+                                         out_vec: &mut Vec<i32>| {
+                        for k in 0..cap {
+                            let v = t.var();
+                            if k > 0 {
+                                t.clause(&[-v, out_vec[k - 1]]);
+                            }
+                            t.clause(&[-v, popped]);
+                            t.clause(&[-v, pre_b1_l2_ge1]);
+                            t.clause(&[-v, -stay]);
+                            out_vec.push(v);
+                            spell_cast_lits[sp.index()].push((v, ei));
+                            l2_dmg_no_trap.push((v, w));
+                        }
+                    };
+                    let cf = cap_for(hand_cat1[SpellId::Fester.index()], true).min(base_def2);
+                    add_b1_l2(&mut t, SpellId::Fester, cf, 1, &mut per_enemy[ei].fester_l2);
+                    let cd = cap_for(hand_cat1[SpellId::Dismember.index()], true)
+                        .min(base_def2.div_ceil(3));
+                    add_b1_l2(
+                        &mut t,
+                        SpellId::Dismember,
+                        cd,
+                        3,
+                        &mut per_enemy[ei].dismember_l2,
+                    );
+                    let cwc = cap_for(hand_wc, true).min(base_def2);
+                    add_b1_l2(
+                        &mut t,
+                        SpellId::WildCard,
+                        cwc,
+                        1,
+                        &mut per_enemy[ei].wc_dmg_l2,
+                    );
+                    if hand_cat1[SpellId::Unsummon.index()] > 0 {
+                        if base_pers {
+                            let cu =
+                                cap_for(hand_cat1[SpellId::Unsummon.index()], true).min(base_def2);
+                            add_b1_l2(
+                                &mut t,
+                                SpellId::Unsummon,
+                                cu,
+                                1,
+                                &mut per_enemy[ei].unsummon_l2,
+                            );
+                        } else {
+                            let v = t.var();
+                            t.clause(&[-v, popped]);
+                            t.clause(&[-v, pre_b1_l2_ge1]);
+                            t.clause(&[-v, -stay]);
+                            per_enemy[ei].unsummon_l2.push(v);
+                            spell_cast_lits[SpellId::Unsummon.index()].push((v, ei));
+                            l2_bounce.push(v);
+                            l2_b1_bounce_lits.push(v);
+                        }
+                    }
+                    if hand_wc > 0 {
+                        let v = t.var();
+                        t.clause(&[-v, popped]);
+                        t.clause(&[-v, pre_b1_l2_ge1]);
+                        t.clause(&[-v, -stay]);
+                        per_enemy[ei].wc_uns_l2 = v;
+                        spell_cast_lits[SpellId::WildCard.index()].push((v, ei));
+                        if base_pers {
+                            l2_dmg_no_trap.push((v, 1));
+                        } else {
+                            l2_bounce.push(v);
+                            l2_b1_bounce_lits.push(v);
+                        }
+                    }
+                }
+                let l2_no_trap_ge = if base_def2 == 0 {
+                    let tr = t.var();
+                    t.clause(&[tr]);
+                    tr
+                } else {
+                    let max_d: usize = l2_dmg_no_trap.iter().map(|&(_, w)| w).sum();
+                    if max_d < base_def2 {
+                        let f = t.var();
+                        t.clause(&[-f]);
+                        f
+                    } else {
+                        t.counter(&l2_dmg_no_trap, base_def2)
+                    }
+                };
+                for &bv in &l2_b1_bounce_lits {
+                    t.clause(&[-bv, -l2_no_trap_ge]);
+                }
+                let mut l2_all_dmg = l2_dmg_no_trap;
+                if use_spells && !est.necromancer && hand_trap > 0 && base_def2 >= 1 {
+                    let tv = t.var();
+                    t.clause(&[-tv, popped]);
+                    t.clause(&[-tv, pre_b1_l2_ge1]);
+                    t.clause(&[-tv, -l2_no_trap_ge]);
+                    t.clause(&[-tv, -stay]);
+                    per_enemy[ei].trap_l2 = tv;
+                    spell_cast_lits[SpellId::Trap.index()].push((tv, ei));
+                    l2_all_dmg.push((tv, 1));
+                }
+                let l2g = if base_def2 == 0 {
+                    let tr = t.var();
+                    t.clause(&[tr]);
+                    tr
+                } else {
+                    let max_d: usize = l2_all_dmg.iter().map(|&(_, w)| w).sum();
+                    if max_d < base_def2 {
+                        let f = t.var();
+                        t.clause(&[-f]);
+                        f
+                    } else {
+                        t.counter(&l2_all_dmg, base_def2)
+                    }
+                };
+                if per_enemy[ei].trap_l2 != 0 {
+                    t.clause(&[-per_enemy[ei].trap_l2, l2g]);
+                }
+                let l2b = t.or_var(&l2_bounce);
+                if l2_bounce.len() > 1 {
+                    t.amo(&l2_bounce);
+                }
+                (l2g, l2b)
+            } else {
+                (0, 0)
+            };
+
+            // 6. Exact Fate Routing Clauses (`#1620 M5, M6.1`, `#1617 M3`).
+            if !two_life && sc_cnt == 0 {
+                t.clause(&[-stay, -l1_ge]);
+                t.clause(&[-stay, -l1_b]);
+                if kill != 0 {
+                    if doom == 0 {
+                        t.clause(&[-kill, l1_ge]);
+                        t.clause(&[-kill, -l1_b]);
+                    } else {
+                        t.clause(&[-kill, l1_ge, doom]);
+                        t.clause(&[-kill, l1_ge, l1_b]);
+                        t.clause(&[-kill, -l1_b, doom]);
+                        t.clause(&[-kill, -l1_ge, -l1_b]);
+                    }
+                }
+                if uns != 0 {
+                    t.clause(&[-uns, l1_b]);
+                    t.clause(&[-uns, -l1_ge]);
+                    if doom != 0 {
+                        t.clause(&[-uns, -doom]);
+                    }
+                }
+            } else if !two_life && sc_cnt > 0 {
+                // `SoulCatcher` (1-life): lethal dmg & `*` both route to `TARGET_UNSUMMON`
+                // unless `sc_cnt == 1 && doom && l1_ge` -> `TARGET_KILL` (`#1620 M6.1`).
+                t.clause(&[-stay, -l1_ge]);
+                t.clause(&[-stay, -l1_b]);
+                if kill != 0 {
+                    debug_assert!(doom != 0 && sc_cnt == 1);
+                    t.clause(&[-kill, doom]);
+                    t.clause(&[-kill, l1_ge]);
+                    t.clause(&[-kill, -l1_b]);
+                }
+                if uns != 0 {
+                    t.clause(&[-uns, l1_ge, l1_b]);
+                    if doom != 0 && sc_cnt == 1 {
+                        t.clause(&[-uns, -l1_ge, -doom]);
+                    }
+                }
+            } else {
+                // `two_life`: `Undying` (`sc_cnt == 0`) or `SC(1) + Undying + Doom`.
+                if sc_cnt == 0 {
+                    if doom == 0 {
+                        // `popped <-> l1_ge`, and `l1_b` bypasses `Undying` (never pops).
+                        t.clause(&[-popped, l1_ge]);
+                        t.clause(&[-l1_ge, popped]);
+                        t.clause(&[-popped, -l1_b]);
+                    } else {
+                        // `popped <-> (l1_ge || (doom && l1_b))`.
+                        let doom_b1 = t.and2(doom, l1_b);
+                        t.clause(&[-popped, l1_ge, doom_b1]);
+                        t.clause(&[-l1_ge, popped]);
+                        t.clause(&[-doom_b1, popped]);
+                        t.clause(&[-l1_ge, -l1_b]);
+                    }
+                    t.clause(&[-stay, -l2_ge]);
+                    t.clause(&[-stay, -l2_b]);
+                    if doom == 0 {
+                        t.clause(&[-stay, -l1_b]);
+                    } else {
+                        t.clause(&[-stay, -l1_b, doom]);
+                    }
+                    if !(t.enemies[ei].has_sticky || t.enemies[ei].has_taunt) {
+                        t.clause(&[-stay, -popped]);
+                    }
+                    if kill != 0 {
+                        t.clause(&[-kill, popped]);
+                        if doom == 0 {
+                            t.clause(&[-kill, l2_ge]);
+                            t.clause(&[-kill, -l2_b]);
+                        } else {
+                            // If `doom` was NOT consumed by `l1_b`, it persists into Life 2
+                            // so `l2_b` also destroys the unit!
+                            let doom_persists_l2 = t.and2(doom, -l1_b);
+                            let l2_doom_kill = t.and2(doom_persists_l2, l2_b);
+                            t.clause(&[-kill, l2_ge, l2_doom_kill]);
+                            t.clause(&[-kill, -l2_b, doom_persists_l2]);
+                            t.clause(&[-kill, -l2_ge, -l2_b]);
+                        }
+                    }
+                    if uns != 0 {
+                        t.clause(&[-uns, -l2_ge]);
+                        // Either L1 non-doomed `*` bypass (`!popped && l1_b`) OR L2 `*` (`popped && l2_b`).
+                        t.clause(&[-uns, popped, l1_b]);
+                        t.clause(&[-uns, -popped, l2_b]);
+                        if doom != 0 {
+                            // L1 bypass forbidden if doomed (doom turns it into Undying pop);
+                            // L2 `*` forbidden if doom persisted through L1.
+                            t.clause(&[-uns, popped, -doom]);
+                            t.clause(&[-uns, -popped, -doom, l1_b]);
+                        }
+                    }
+                } else {
+                    // `sc_cnt == 1 && has_undying && doom != 0`:
+                    // `popped <-> (doom && l1_ge)`.
+                    t.clause(&[-popped, doom]);
+                    t.clause(&[-popped, l1_ge]);
+                    t.clause(&[-doom, -l1_ge, popped]);
+                    t.clause(&[-stay, -l1_ge]);
+                    t.clause(&[-stay, -l1_b]);
+                    t.clause(&[-stay, -l2_ge]);
+                    t.clause(&[-stay, -l2_b]);
+                    if !(t.enemies[ei].has_sticky || t.enemies[ei].has_taunt) {
+                        t.clause(&[-stay, -popped]);
+                    }
+                    if kill != 0 {
+                        t.clause(&[-kill, popped]);
+                        t.clause(&[-kill, l2_ge]);
+                        t.clause(&[-kill, -l2_b]);
+                    }
+                    if uns != 0 {
+                        t.clause(&[-uns, -l2_ge]);
+                        // Either `!popped && (l1_ge || l1_b)` OR `popped && l2_b`.
+                        t.clause(&[-uns, popped, l1_ge, l1_b]);
+                        t.clause(&[-uns, -popped, l2_b]);
+                    }
+                }
+            }
+        }
+
+        // 6b. B3 `last_attack_target` first-slot guard (`#1617 M3.2`, `B5`):
+        // Supports Wave-5 4-sub-event ordering AND guarantees the clearing strike on `ej != ei`
+        // executes while `ej` is still alive on the board (not prematurely killed/bounced).
+        if n_b3_slots > 0 {
+            for fi in 0..nf {
+                if friend_b3_lits[fi].is_empty() {
+                    continue;
+                }
+                let is_multi_w5 = t.friends[fi].is_multi && has_w5;
+                let f_sub = t.friends[fi].ev_att_sub;
+                // Collect active strike literals `sub_hit[ej][k]` and event `ev_of_k(k)` for `fi`.
+                let mut sub_hit: Vec<[i32; 4]> = vec![[0; 4]; ne];
+                if is_multi_w5 {
+                    let splits = t.friends[fi].att_split.clone();
+                    for sp in &splits {
+                        let ej = sp.ei;
+                        let mut by_k: [Vec<i32>; 4] = from_fn(|_| Vec::new());
+                        let k_abs = f_sub.iter().position(|&e| e == sp.ev_abs_s).unwrap_or(0);
+                        let k_l1 = f_sub.iter().position(|&e| e == sp.ev_l1_s).unwrap_or(0);
+                        let k_l2 = f_sub.iter().position(|&e| e == sp.ev_l2_s).unwrap_or(0);
+                        for &(av, lv1, lv2) in &sp.per_var {
+                            if av != 0 {
+                                by_k[k_abs].push(av);
+                            }
+                            if lv1 != 0 {
+                                by_k[k_l1].push(lv1);
+                            }
+                            if lv2 != 0 {
+                                by_k[k_l2].push(lv2);
+                            }
+                        }
+                        for k in 0..4usize {
+                            if !by_k[k].is_empty() {
+                                sub_hit[ej][k] = t.or_var(&by_k[k]);
+                            }
+                        }
+                    }
+                } else {
+                    for &(ej, a0_ej) in &friend_normal_a0[fi] {
+                        sub_hit[ej][0] = a0_ej;
+                    }
+                }
+
+                // For each `(ej, k)` where `fi` can strike `ej` at `ev_clear`, build `clear_ok[ej][k]`
+                // ensuring `ej` is still alive at `ev_clear` (never prematurely killed/bounced).
+                let k_limit = if is_multi_w5 { 4 } else { 1 };
+                let mut clear_ok: Vec<[i32; 4]> = vec![[0; 4]; ne];
+                for ej in 0..ne {
+                    let stay_ej = t.enemies[ej].fate[0];
+                    let two_life_ej = t.enemies[ej].two_life;
+                    for k in 0..k_limit {
+                        let h = sub_hit[ej][k];
+                        if h == 0 {
+                            continue;
+                        }
+                        let ev_clear = if is_multi_w5 { f_sub[k] } else { t.friends[fi].ev_att };
+                        let cok = t.var();
+                        t.clause(&[-cok, h]);
+                        if !two_life_ej {
+                            for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
+                                if ev_b != ev_clear {
+                                    let b_cb = t.b(ev_clear, ev_b);
+                                    t.clause(&[-cok, stay_ej, -bv, b_cb]);
+                                }
+                            }
+                            let need_ej = enemy_need1[ej];
+                            if need_ej == 0 {
+                                t.clause(&[-cok, stay_ej]);
+                            } else {
+                                let mut pre_terms: Vec<(i32, usize)> = Vec::new();
+                                for &(v, ev_v, w) in &enemy_l1_strikes[ej] {
+                                    if ev_v != ev_clear {
+                                        let b_vc = t.b(ev_v, ev_clear);
+                                        let pv = t.and2(v, b_vc);
+                                        pre_terms.push((pv, w));
+                                    }
+                                }
+                                let max_pre: usize = pre_terms.iter().map(|&(_, w)| w).sum();
+                                if max_pre >= need_ej {
+                                    let pre_lethal = t.counter(&pre_terms, need_ej);
+                                    t.clause(&[-cok, stay_ej, -pre_lethal]);
+                                }
+                            }
+                        } else {
+                            for &(bv, ev_b) in &enemy_l2_bounces_all[ej] {
+                                if ev_b != ev_clear {
+                                    let b_cb = t.b(ev_clear, ev_b);
+                                    t.clause(&[-cok, stay_ej, -bv, b_cb]);
+                                }
+                            }
+                            let def2_ej = l2_def[ej];
+                            if def2_ej > 0 {
+                                let mut pre_terms: Vec<(i32, usize)> = Vec::new();
+                                for &(v, ev_v, w) in &enemy_l2_strikes[ej] {
+                                    if ev_v != ev_clear {
+                                        let b_vc = t.b(ev_v, ev_clear);
+                                        let pv = t.and2(v, b_vc);
+                                        pre_terms.push((pv, w));
+                                    }
+                                }
+                                let max_pre: usize = pre_terms.iter().map(|&(_, w)| w).sum();
+                                if max_pre >= def2_ej {
+                                    let pre_lethal = t.counter(&pre_terms, def2_ej);
+                                    t.clause(&[-cok, stay_ej, -pre_lethal]);
+                                }
+                            }
+                        }
+                        clear_ok[ej][k] = cok;
+                    }
+                }
+
+                for s in 0..n_b3_slots {
+                    for ei in 0..ne {
+                        let cur = b3_sfe[s][fi][ei];
+                        if cur == 0 {
+                            continue;
+                        }
+                        for k in 0..k_limit {
+                            let h_ei = sub_hit[ei][k];
+                            if h_ei == 0 {
+                                continue;
+                            }
+                            let mut cl = vec![-cur, -h_ei];
+                            for sp in 0..s {
+                                for ej in 0..ne {
+                                    let pv = b3_sfe[sp][fi][ej];
+                                    if pv != 0 {
+                                        cl.push(pv);
+                                    }
+                                }
+                            }
+                            for ej in 0..ne {
+                                if ej == ei {
+                                    continue;
+                                }
+                                for kp in k..k_limit {
+                                    let cok = clear_ok[ej][kp];
+                                    if cok != 0 {
+                                        cl.push(cok);
+                                    }
+                                }
+                            }
+                            t.clause(&cl);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7. Global Spell Inventory, `Repeat` Wildcards, and Exact `Phi` Budget (`use_spells`).
+        if use_spells {
+            let mut used_cat1: [Vec<i32>; 8] = from_fn(|_| Vec::new());
+            let mut used_wc = Vec::new();
+            let mut used_trap = Vec::new();
+            let mut used_doom = Vec::new();
+            let mut rep_overflow_terms: Vec<(i32, usize)> = Vec::new();
+            let mut card_terms: Vec<(i32, usize)> = Vec::new();
+            let mut mana_terms: Vec<(i32, usize)> = Vec::new();
+            let mut phi_no_terms: Vec<(i32, usize)> = Vec::new();
+
+            let mut encode_spell_pool = |t: &mut TurnSat,
+                                         sp_idx: usize,
+                                         hand_cnt: u8,
+                                         repeatable: bool,
+                                         out_used: &mut Vec<i32>| {
+                let lits_with_e = &spell_cast_lits[sp_idx];
+                if lits_with_e.is_empty() {
+                    return;
+                }
+                let cap = cap_for(hand_cnt, repeatable);
+                let sp_id = SpellId::from_u8(sp_idx as u8).expect("valid spell id");
+                let base_cost = sp_id.mana_cost() as usize;
+                let mut cnt_terms = Vec::with_capacity(lits_with_e.len());
+                for &(lit, ei) in lits_with_e {
+                    cnt_terms.push((lit, 1));
+                    let ward = base.effective_stats_at(t.enemies[ei].cell).ward as usize;
+                    let m_cost = base_cost + ward;
+                    card_terms.push((lit, 1));
+                    if m_cost > 0 {
+                        mana_terms.push((lit, m_cost));
+                    }
+                    phi_no_terms.push((lit, 1 + m_cost));
+                }
+                for k in 1..=cap {
+                    let u = t.counter(&cnt_terms, k);
+                    out_used.push(u);
+                    if repeatable && k > hand_cnt as usize {
+                        rep_overflow_terms.push((u, 1));
+                    }
+                }
+                if cnt_terms.len() > cap {
+                    let over = t.counter(&cnt_terms, cap + 1);
+                    t.clause(&[-over]);
+                }
+            };
+
+            for s in 0..8usize {
+                encode_spell_pool(&mut t, s, hand_cat1[s], true, &mut used_cat1[s]);
+            }
+            encode_spell_pool(
+                &mut t,
+                SpellId::WildCard.index(),
+                hand_wc,
+                true,
+                &mut used_wc,
+            );
+            encode_spell_pool(
+                &mut t,
+                SpellId::Trap.index(),
+                hand_trap,
+                true,
+                &mut used_trap,
+            );
+            encode_spell_pool(
+                &mut t,
+                SpellId::ImpendingDoom.index(),
+                hand_doom,
+                false,
+                &mut used_doom,
+            );
+
+            let mut rep_used = Vec::new();
+            if hand_rep > 0 && !rep_overflow_terms.is_empty() {
+                for k in 1..=(hand_rep as usize) {
+                    let rk = t.counter(&rep_overflow_terms, k);
+                    rep_used.push(rk);
+                    // Each Repeat wildcard costs +1 printed mana (card cost already counted
+                    // on the repeated cast literal since the bounced card returns to hand).
+                    mana_terms.push((rk, 1));
+                    phi_no_terms.push((rk, 1));
+                }
+                if rep_overflow_terms.len() > hand_rep as usize {
+                    let over = t.counter(&rep_overflow_terms, (hand_rep as usize) + 1);
+                    t.clause(&[-over]);
+                }
+            }
+
+            // Disjunctive `Phi` constraint (`no_well` OR `use_mw`; empty spell cast always legal).
+            let any_spell_lits: Vec<i32> = card_terms.iter().map(|&(l, _)| l).collect();
+            let any_spell = t.or_var(&any_spell_lits);
+            let phi_0 = m0 + h0;
+            let use_mw = if !base_inf && hand_mw > 0 && !card_terms.is_empty() {
+                t.var()
+            } else {
+                0
+            };
+
+            if !card_terms.is_empty() {
+                if base_inf {
+                    if phi_0 < 0 {
+                        t.clause(&[-any_spell]);
+                    } else if card_terms.len() > phi_0 as usize {
+                        let ex = t.counter(&card_terms, (phi_0 as usize) + 1);
+                        t.clause(&[-ex]);
+                    }
+                } else if use_mw == 0 {
+                    if phi_0 < 0 {
+                        t.clause(&[-any_spell]);
+                    } else {
+                        let max_p: usize = phi_no_terms.iter().map(|&(_, w)| w).sum();
+                        if max_p > phi_0 as usize {
+                            let ex = t.counter(&phi_no_terms, (phi_0 as usize) + 1);
+                            t.clause(&[-ex]);
+                        }
+                    }
+                } else {
+                    // `use_mw` available:
+                    // - `!use_mw`: `phi_no <= phi_0` (or `!any_spell` when `phi_0 < 0`).
+                    // - `use_mw`: `total_cards <= phi_0 - 1` (since ManaWell consumes 1 card).
+                    t.clause(&[-use_mw, any_spell]);
+                    if phi_0 < 0 {
+                        t.clause(&[use_mw, -any_spell]);
+                    } else {
+                        let max_p: usize = phi_no_terms.iter().map(|&(_, w)| w).sum();
+                        if max_p > phi_0 as usize {
+                            let ex_no = t.counter(&phi_no_terms, (phi_0 as usize) + 1);
+                            t.clause(&[use_mw, -ex_no]);
+                        }
+                    }
+                    if phi_0 <= 0 {
+                        t.clause(&[-use_mw]);
+                    } else if card_terms.len() >= phi_0 as usize {
+                        let ex_w = t.counter(&card_terms, phi_0 as usize);
+                        t.clause(&[-use_mw, -ex_w]);
+                    }
+                }
+            }
+
+            t.spell_enc = Some(Box::new(SpellEnc {
+                use_mw,
+                used_cat1,
+                used_wc,
+                used_trap,
+                used_doom,
+                rep_used,
+                all_spell_cast_lits: any_spell_lits,
+                mana_terms,
+                b3_slots,
+                per_enemy,
+            }));
+        }
+
         t
     }
 
@@ -843,7 +2793,7 @@ impl TurnSat {
                 None => return SatResult::Refuted(vec![f]),
             }
         }
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let _inflight = self.watch(fixes);
         let cap = sat_conflicts();
         if cap > 0 {
@@ -853,7 +2803,7 @@ impl TurnSat {
         let secs = sat_secs();
         if secs > 0.0 {
             // the terminate callback's clock restarts at each solve call
-            self.s.set_callbacks(Some(cadical::Timeout::new(secs)));
+            self.s.set_callbacks(Some(Timeout::new(secs)));
         }
         match self.s.solve_with(assume.iter().map(|&(l, _)| l)) {
             Some(true) => {
@@ -863,13 +2813,13 @@ impl TurnSat {
                 if LONG_RING.with(|c| c.get()) {
                     // (2026-11-12) the model moves a ring of more than MAX_CYCLE units at once: not an action the
                     // engine takes (gen 20 on 10x10 panicked on a ring of 17). Undecided, not a witness.
-                    SAT_LONG_RING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    SAT_LONG_RING.fetch_add(1, Ordering::Relaxed);
                     return SatResult::Unknown;
                 }
                 SatResult::Witness(spec, order)
             }
             None => {
-                SAT_UNKNOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                SAT_UNKNOWN.fetch_add(1, Ordering::Relaxed);
                 self.dump_slow(fixes, t0.elapsed().as_secs_f64(), "unknown");
                 SatResult::Unknown
             }
@@ -890,18 +2840,24 @@ impl TurnSat {
     /// still going after `SAT_SLOW_SECS` -- the stalled 10x10 calls never returned, caps or not, so a dump made on return
     /// never saw them. The guard unregisters it.
     fn watch(&self, fixes: &[Fix]) -> Option<InFlight> {
-        std::env::var_os("SAT_DUMP")?;
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        static STARTED: std::sync::Once = std::sync::Once::new();
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        env_var_os("SAT_DUMP")?;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        static STARTED: Once = Once::new();
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let line = self.dump_line(fixes, 0.0, "running");
-        INFLIGHT.lock().unwrap().insert(id, (std::time::Instant::now(), line, false));
+        INFLIGHT
+            .lock()
+            .unwrap()
+            .insert(id, (Instant::now(), line, false));
         STARTED.call_once(|| {
-            std::thread::spawn(|| {
-                let path = std::env::var("SAT_DUMP").unwrap();
-                let slow: f64 = std::env::var("SAT_SLOW_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0);
+            spawn_thread(|| {
+                let path = env_var("SAT_DUMP").unwrap();
+                let slow: f64 = env_var("SAT_SLOW_SECS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(2.0);
                 loop {
-                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    thread_sleep(Duration::from_millis(500));
                     let mut out = Vec::new();
                     for (_, (t, line, done)) in INFLIGHT.lock().unwrap().iter_mut() {
                         if !*done && t.elapsed().as_secs_f64() >= slow {
@@ -910,8 +2866,8 @@ impl TurnSat {
                         }
                     }
                     if !out.is_empty() {
-                        use std::io::Write;
-                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path)
+                        {
                             for l in out {
                                 let _ = writeln!(f, "{l}");
                             }
@@ -924,16 +2880,16 @@ impl TurnSat {
     }
 
     fn dump_line(&self, fixes: &[Fix], secs: f64, outcome: &str) -> String {
-        let fx: Vec<serde_json::Value> = fixes
+        let fx: Vec<Value> = fixes
             .iter()
             .map(|f| match *f {
-                Fix::Move { cell, k } => serde_json::json!(["m", cell, k]),
-                Fix::Fate { cell, t } => serde_json::json!(["f", cell, t]),
-                Fix::NotMove { cell, k } => serde_json::json!(["nm", cell, k]),
-                Fix::NotFate { cell, t } => serde_json::json!(["nf", cell, t]),
+                Fix::Move { cell, k } => json!(["m", cell, k]),
+                Fix::Fate { cell, t } => json!(["f", cell, t]),
+                Fix::NotMove { cell, k } => json!(["nm", cell, k]),
+                Fix::NotFate { cell, t } => json!(["nf", cell, t]),
             })
             .collect();
-        serde_json::json!({
+        json!({
             "base": Minions::encode_state(&self.base).iter().map(|b| format!("{b:02x}")).collect::<String>(),
             "fixes": fx,
             "friends": self.friends.len(),
@@ -954,10 +2910,13 @@ impl TurnSat {
     /// turn start (`Minions::encode_state`, hex), the fixes, the encoding's size and the outcome -- for offline replay
     /// ([`tests::sat_replay`]).
     fn dump_slow(&self, fixes: &[Fix], secs: f64, outcome: &str) {
-        static PATH: std::sync::OnceLock<Option<(String, f64)>> = std::sync::OnceLock::new();
+        static PATH: OnceLock<Option<(String, f64)>> = OnceLock::new();
         let Some((path, slow)) = PATH.get_or_init(|| {
-            std::env::var("SAT_DUMP").ok().map(|p| {
-                let slow = std::env::var("SAT_SLOW_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(2.0);
+            env_var("SAT_DUMP").ok().map(|p| {
+                let slow = env_var("SAT_SLOW_SECS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(2.0);
                 (p, slow)
             })
         }) else {
@@ -966,11 +2925,10 @@ impl TurnSat {
         if secs < *slow && outcome != "unknown" {
             return;
         }
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        static LOCK: Mutex<()> = Mutex::new(());
         let line = self.dump_line(fixes, secs, outcome);
         let _g = LOCK.lock();
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "{line}");
         }
     }
@@ -1018,13 +2976,126 @@ impl TurnSat {
                 root[a] = b;
             }
         }
-        // Events that happen, ordered by how many others precede them (a
-        // tied group's members all have the same count).
-        let mut evs: Vec<(usize, MinionsMove)> = Vec::new();
+
+        if !self.has_w5 && self.spell_enc.is_none() {
+            let mut evs: Vec<(usize, MinionsMove)> = Vec::new();
+            for (i, f) in self.friends.iter().enumerate() {
+                if fdest[i] == f.cell || find(&mut root, i) != i {
+                    // A tied group is played from its root, below.
+                } else {
+                    let group: Vec<usize> = (0..nf)
+                        .filter(|&j| fdest[j] != self.friends[j].cell && find(&mut root, j) == i)
+                        .collect();
+                    for m in group_moves(
+                        &group
+                            .iter()
+                            .map(|&j| (self.friends[j].cell, fdest[j]))
+                            .collect::<Vec<_>>(),
+                    ) {
+                        evs.push((f.ev_move, m));
+                    }
+                }
+                let fst = self.base.effective_stats_at(f.cell);
+                let is_flurry_dmg = fst.flurry && matches!(fst.attack, Attack::Damage(_));
+                for &(e, ref vars) in &f.att {
+                    let count = vars.iter().filter(|&&v| self.val(v)).count();
+                    if count == 0 {
+                        continue;
+                    }
+                    let to = self.enemies[e].cell;
+                    if is_flurry_dmg {
+                        evs.push((
+                            f.ev_att,
+                            MinionsMove::AttackSplit {
+                                from: fdest[i],
+                                to,
+                                dmg: count as u8,
+                            },
+                        ));
+                    } else {
+                        for _ in 0..count {
+                            evs.push((f.ev_att, MinionsMove::Attack { from: fdest[i], to }));
+                        }
+                    }
+                }
+                if f.exiled != 0 && self.val(f.exiled) {
+                    let double_exile = self.base.spells_enabled && {
+                        let d = self.base.unit_dur_at(f.cell);
+                        d.doom_count() > 0 && d.has_undying() && d.soul_catcher_count() == 0
+                    };
+                    evs.push((f.ev_exile, MinionsMove::Exile { at: fdest[i] }));
+                    if double_exile {
+                        evs.push((f.ev_exile, MinionsMove::Exile { at: fdest[i] }));
+                    }
+                }
+            }
+            for i in 0..nf {
+                let r = find(&mut root, i);
+                if r == i || fdest[r] != self.friends[r].cell || fdest[i] == self.friends[i].cell {
+                    continue;
+                }
+                let first = (0..nf)
+                    .find(|&j| find(&mut root, j) == r && fdest[j] != self.friends[j].cell)
+                    .expect("a mover");
+                if first != i {
+                    continue;
+                }
+                let group: Vec<usize> = (0..nf)
+                    .filter(|&j| fdest[j] != self.friends[j].cell && find(&mut root, j) == r)
+                    .collect();
+                for m in group_moves(
+                    &group
+                        .iter()
+                        .map(|&j| (self.friends[j].cell, fdest[j]))
+                        .collect::<Vec<_>>(),
+                ) {
+                    evs.push((self.friends[i].ev_move, m));
+                }
+            }
+            let mut keyed: Vec<(usize, MinionsMove)> = evs
+                .iter()
+                .map(|&(x, m)| {
+                    let k = (0..self.n_ev)
+                        .filter(|&y| y != x && self.val(self.b(y, x)))
+                        .count();
+                    (k, m)
+                })
+                .collect();
+            keyed.sort_by_key(|&(k, _)| k);
+            return (spec, keyed.into_iter().map(|(_, m)| m).collect());
+        }
+
+        // ── Extended Wave 4 / 5 / 6 schedule extraction ────────────────────────────
+        let ev_rank = |x: usize| -> usize {
+            (0..self.n_ev)
+                .filter(|&y| y != x && self.val(self.b(y, x)))
+                .count()
+        };
+
+        // For each friend `fi`, identify the enemy target `e_b3` of its first active B3 slot
+        // (`#1617 M3.2`: multi-attackers hitting >= 2 enemies must emit `ej != e_b3` LAST).
+        let mut first_b3_tgt: Vec<Option<usize>> = vec![None; nf];
+        if let Some(se) = self.spell_enc.as_deref() {
+            for slot in &se.b3_slots {
+                for act in &slot.acts {
+                    if self.val(act.var) && first_b3_tgt[act.fi].is_none() {
+                        first_b3_tgt[act.fi] = Some(act.ei);
+                    }
+                }
+            }
+        }
+
+        // Collect `(ev_rank, sub_prio, seq_tie, MinionsMove)`.
+        let mut raw: Vec<(usize, u8, usize, MinionsMove)> = Vec::new();
+        let mut seq_id = 0usize;
+        let mut push_ev = |ev: usize, sub: u8, mv: MinionsMove| {
+            raw.push((ev_rank(ev), sub, seq_id, mv));
+            seq_id += 1;
+        };
+
+        // 1. Moves and cycles.
         for (i, f) in self.friends.iter().enumerate() {
-            if fdest[i] == f.cell || find(&mut root, i) != i {
-                // A tied group is played from its root, below.
-            } else {
+            if fdest[i] != f.cell && find(&mut root, i) == i {
                 let group: Vec<usize> = (0..nf)
                     .filter(|&j| fdest[j] != self.friends[j].cell && find(&mut root, j) == i)
                     .collect();
@@ -1034,37 +3105,10 @@ impl TurnSat {
                         .map(|&j| (self.friends[j].cell, fdest[j]))
                         .collect::<Vec<_>>(),
                 ) {
-                    evs.push((f.ev_move, m));
+                    push_ev(f.ev_move, 0, m);
                 }
-            }
-            let fst = self.base.effective_stats_at(f.cell);
-            let is_flurry_dmg = fst.flurry && matches!(fst.attack, Attack::Damage(_));
-            for &(e, ref vars) in &f.att {
-                let count = vars.iter().filter(|&&v| self.val(v)).count();
-                if count == 0 {
-                    continue;
-                }
-                let to = self.enemies[e].cell;
-                if is_flurry_dmg {
-                    evs.push((
-                        f.ev_att,
-                        MinionsMove::AttackSplit {
-                            from: fdest[i],
-                            to,
-                            dmg: count as u8,
-                        },
-                    ));
-                } else {
-                    for _ in 0..count {
-                        evs.push((f.ev_att, MinionsMove::Attack { from: fdest[i], to }));
-                    }
-                }
-            }
-            if f.exiled != 0 && self.val(f.exiled) {
-                evs.push((f.ev_exile, MinionsMove::Exile { at: fdest[i] }));
             }
         }
-        // A group whose root stays: play it from its first mover.
         for i in 0..nf {
             let r = find(&mut root, i);
             if r == i || fdest[r] != self.friends[r].cell || fdest[i] == self.friends[i].cell {
@@ -1085,25 +3129,1047 @@ impl TurnSat {
                     .map(|&j| (self.friends[j].cell, fdest[j]))
                     .collect::<Vec<_>>(),
             ) {
-                evs.push((self.friends[i].ev_move, m));
+                push_ev(self.friends[i].ev_move, 0, m);
             }
         }
-        let mut keyed: Vec<(usize, MinionsMove)> = evs
-            .iter()
-            .map(|&(x, m)| {
-                let k = (0..self.n_ev)
-                    .filter(|&y| y != x && self.val(self.b(y, x)))
+
+        // 2. Normal strikes (abs, L1, L2) with multi-attacker last-target reordering (`#1617 M3.2`)
+        //    and separate `AttackSplit(1)` / L1 / L2 emissions (`#1620 M5.4`).
+        for (fi, f) in self.friends.iter().enumerate() {
+            let from = fdest[fi];
+            let mut per_ev_strikes: Vec<(usize, usize, Vec<MinionsMove>)> = Vec::new();
+            for sp in &f.att_split {
+                let ei = sp.ei;
+                let to = self.enemies[ei].cell;
+                let abs_cnt = sp
+                    .per_var
+                    .iter()
+                    .filter(|&&(av, _, _)| av != 0 && self.val(av))
                     .count();
-                (k, m)
-            })
-            .collect();
-        keyed.sort_by_key(|&(k, _)| k);
-        (spec, keyed.into_iter().map(|(_, m)| m).collect())
+                let l1_cnt = sp
+                    .per_var
+                    .iter()
+                    .filter(|&&(_, lv1, _)| lv1 != 0 && self.val(lv1))
+                    .count();
+                let l2_cnt = sp
+                    .per_var
+                    .iter()
+                    .filter(|&&(_, _, lv2)| lv2 != 0 && self.val(lv2))
+                    .count();
+
+                // Absorbed strikes: flurry emits individual `AttackSplit(1)` (`#1620 M5.4`).
+                if abs_cnt > 0 {
+                    let mut mvs = Vec::with_capacity(abs_cnt);
+                    for _ in 0..abs_cnt {
+                        if f.is_flurry_dmg {
+                            mvs.push(MinionsMove::AttackSplit { from, to, dmg: 1 });
+                        } else {
+                            mvs.push(MinionsMove::Attack { from, to });
+                        }
+                    }
+                    per_ev_strikes.push((sp.ev_abs_s, ei, mvs));
+                }
+
+                // Life-1 strikes.
+                if l1_cnt > 0 {
+                    if f.is_flurry_dmg {
+                        let crit1 = sp.crit_flurry_l1 != 0 && self.val(sp.crit_flurry_l1);
+                        if sp.flurry_doom_chip != 0
+                            && self.val(sp.flurry_doom_chip)
+                            && l1_cnt >= 2
+                            && self.enemies[ei].ev_doom != usize::MAX
+                        {
+                            // Split Flurry around `ImpendingDoom`: 1 dmg before Doom, rest after!
+                            per_ev_strikes.push((
+                                sp.ev_l1_s,
+                                ei,
+                                vec![MinionsMove::AttackSplit { from, to, dmg: 1 }],
+                            ));
+                            push_ev(
+                                self.enemies[ei].ev_doom,
+                                4,
+                                MinionsMove::AttackSplit {
+                                    from,
+                                    to,
+                                    dmg: (l1_cnt - 1) as u8,
+                                },
+                            );
+                        } else {
+                            let mut mvs = Vec::new();
+                            if crit1 {
+                                mvs.push(MinionsMove::CastSpell {
+                                    spell: SpellId::CriticalHit,
+                                    target: to,
+                                });
+                            }
+                            mvs.push(MinionsMove::AttackSplit {
+                                from,
+                                to,
+                                dmg: l1_cnt as u8,
+                            });
+                            per_ev_strikes.push((sp.ev_l1_s, ei, mvs));
+                        }
+                    } else {
+                        let mut mvs = Vec::new();
+                        for (idx_v, &(_, lv1, _)) in sp.per_var.iter().enumerate() {
+                            if lv1 == 0 || !self.val(lv1) {
+                                continue;
+                            }
+                            let c1 = sp.crit_per_var[idx_v].0;
+                            if c1 != 0 && self.val(c1) {
+                                mvs.push(MinionsMove::CastSpell {
+                                    spell: SpellId::CriticalHit,
+                                    target: to,
+                                });
+                            }
+                            mvs.push(MinionsMove::Attack { from, to });
+                        }
+                        per_ev_strikes.push((sp.ev_l1_s, ei, mvs));
+                    }
+                }
+
+                // Life-2 strikes (always separate from Life-1 `AttackSplit`, `#1620 M5.4`).
+                if l2_cnt > 0 {
+                    if f.is_flurry_dmg {
+                        let mut mvs = Vec::new();
+                        if sp.crit_flurry_l2 != 0 && self.val(sp.crit_flurry_l2) {
+                            mvs.push(MinionsMove::CastSpell {
+                                spell: SpellId::CriticalHit,
+                                target: to,
+                            });
+                        }
+                        mvs.push(MinionsMove::AttackSplit {
+                            from,
+                            to,
+                            dmg: l2_cnt as u8,
+                        });
+                        per_ev_strikes.push((sp.ev_l2_s, ei, mvs));
+                    } else {
+                        let mut mvs = Vec::new();
+                        for (idx_v, &(_, _, lv2)) in sp.per_var.iter().enumerate() {
+                            if lv2 == 0 || !self.val(lv2) {
+                                continue;
+                            }
+                            let c2 = sp.crit_per_var[idx_v].1;
+                            if c2 != 0 && self.val(c2) {
+                                mvs.push(MinionsMove::CastSpell {
+                                    spell: SpellId::CriticalHit,
+                                    target: to,
+                                });
+                            }
+                            mvs.push(MinionsMove::Attack { from, to });
+                        }
+                        per_ev_strikes.push((sp.ev_l2_s, ei, mvs));
+                    }
+                }
+            }
+
+            // `#1617 M3.2`: if `fi` sources a first B3 on `e_b3`, reorder strikes within `fi`'s
+            // last active normal-attack event so `e_b3` comes BEFORE `ej != e_b3`!
+            if let Some(e_b3) = first_b3_tgt[fi] {
+                if let Some(max_rank) = per_ev_strikes.iter().map(|&(ev, _, _)| ev_rank(ev)).max()
+                {
+                    let mut at_max: Vec<usize> = per_ev_strikes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &(ev, _, _))| ev_rank(ev) == max_rank)
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    if at_max.len() >= 2 {
+                        // Put `e_b3` strikes first (`sub = 1`) and `ej != e_b3` strikes last (`sub = 2`).
+                        at_max.sort_by_key(|&idx| per_ev_strikes[idx].1 != e_b3);
+                        for (pos, idx) in at_max.into_iter().enumerate() {
+                            let (ev, _, ref mvs) = per_ev_strikes[idx];
+                            let sub = if pos == 0 && per_ev_strikes[idx].1 == e_b3 {
+                                1
+                            } else {
+                                2
+                            };
+                            for &mv in mvs {
+                                push_ev(ev, sub, mv);
+                            }
+                        }
+                        for (ev, _, mvs) in per_ev_strikes {
+                            if ev_rank(ev) != max_rank {
+                                for mv in mvs {
+                                    push_ev(ev, 1, mv);
+                                }
+                            }
+                        }
+                    } else {
+                        for (ev, _, mvs) in per_ev_strikes {
+                            for mv in mvs {
+                                push_ev(ev, 1, mv);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (ev, _, mvs) in per_ev_strikes {
+                    for mv in mvs {
+                        push_ev(ev, 1, mv);
+                    }
+                }
+            }
+
+            if f.exiled != 0 && self.val(f.exiled) {
+                let double_exile = self.base.spells_enabled && {
+                    let d = self.base.unit_dur_at(f.cell);
+                    d.doom_count() > 0 && d.has_undying() && d.soul_catcher_count() == 0
+                };
+                push_ev(f.ev_exile, 6, MinionsMove::Exile { at: from });
+                if double_exile {
+                    push_ev(f.ev_exile, 6, MinionsMove::Exile { at: from });
+                }
+            }
+        }
+
+        // 3. Cat 1c B3 slots, combat `ImpendingDoom`, and B1 spells.
+        if let Some(se) = self.spell_enc.as_deref() {
+            for slot in &se.b3_slots {
+                for act in &slot.acts {
+                    if !self.val(act.var) {
+                        continue;
+                    }
+                    let from = fdest[act.fi];
+                    let to = self.enemies[act.ei].cell;
+                    let crit = (act.crit_l1 != 0 && self.val(act.crit_l1))
+                        || (act.crit_l2 != 0 && self.val(act.crit_l2));
+                    if crit {
+                        push_ev(
+                            slot.ev,
+                            2,
+                            MinionsMove::CastSpell {
+                                spell: SpellId::CriticalHit,
+                                target: to,
+                            },
+                        );
+                    }
+                    let mv = if act.spell == SpellId::UnholyMight {
+                        MinionsMove::CastSpell {
+                            spell: SpellId::UnholyMight,
+                            target: to,
+                        }
+                    } else {
+                        MinionsMove::CastSpell2 {
+                            spell: act.spell,
+                            target: from,
+                            target2: to,
+                        }
+                    };
+                    push_ev(slot.ev, 2, mv);
+                }
+            }
+
+            for (ei, esp) in se.per_enemy.iter().enumerate() {
+                let ec = self.enemies[ei].cell;
+                let ev_l1_end = if self.enemies[ei].two_life {
+                    self.enemies[ei].ev_pop
+                } else {
+                    self.enemies[ei].ev_rem
+                };
+                if esp.doom != 0 && self.val(esp.doom) {
+                    push_ev(
+                        self.enemies[ei].ev_doom,
+                        3,
+                        MinionsMove::CastSpell {
+                            spell: SpellId::ImpendingDoom,
+                            target: ec,
+                        },
+                    );
+                }
+                // Life-1 B1 spells at `ev_l1_end` (non-lethal damage first, then Trap/Unsummon).
+                for &v in &esp.fester_l1 {
+                    if self.val(v) {
+                        push_ev(
+                            ev_l1_end,
+                            4,
+                            MinionsMove::CastSpell {
+                                spell: SpellId::Fester,
+                                target: ec,
+                            },
+                        );
+                    }
+                }
+                for &v in &esp.dismember_l1 {
+                    if self.val(v) {
+                        push_ev(
+                            ev_l1_end,
+                            4,
+                            MinionsMove::CastSpell {
+                                spell: SpellId::Dismember,
+                                target: ec,
+                            },
+                        );
+                    }
+                }
+                for &v in &esp.wc_dmg_l1 {
+                    if self.val(v) {
+                        push_ev(
+                            ev_l1_end,
+                            4,
+                            MinionsMove::CastSpell2 {
+                                spell: SpellId::WildCard,
+                                target: ec,
+                                target2: WILD_CARD_MODE_DAMAGE,
+                            },
+                        );
+                    }
+                }
+                if esp.trap_l1 != 0 && self.val(esp.trap_l1) {
+                    push_ev(
+                        ev_l1_end,
+                        5,
+                        MinionsMove::CastSpell {
+                            spell: SpellId::Trap,
+                            target: ec,
+                        },
+                    );
+                }
+                let uns_l1_sub = if self.base.effective_stats_at(ec).persistent {
+                    4
+                } else {
+                    5
+                };
+                for &v in &esp.unsummon_l1 {
+                    if self.val(v) {
+                        push_ev(
+                            ev_l1_end,
+                            uns_l1_sub,
+                            MinionsMove::CastSpell {
+                                spell: SpellId::Unsummon,
+                                target: ec,
+                            },
+                        );
+                    }
+                }
+                if esp.wc_uns_l1 != 0 && self.val(esp.wc_uns_l1) {
+                    push_ev(
+                        ev_l1_end,
+                        5,
+                        MinionsMove::CastSpell2 {
+                            spell: SpellId::WildCard,
+                            target: ec,
+                            target2: WILD_CARD_MODE_UNSUMMON,
+                        },
+                    );
+                }
+                // Life-2 B1 spells at `ev_rem`.
+                if self.enemies[ei].two_life {
+                    let ev_r = self.enemies[ei].ev_rem;
+                    for &v in &esp.fester_l2 {
+                        if self.val(v) {
+                            push_ev(
+                                ev_r,
+                                4,
+                                MinionsMove::CastSpell {
+                                    spell: SpellId::Fester,
+                                    target: ec,
+                                },
+                            );
+                        }
+                    }
+                    for &v in &esp.dismember_l2 {
+                        if self.val(v) {
+                            push_ev(
+                                ev_r,
+                                4,
+                                MinionsMove::CastSpell {
+                                    spell: SpellId::Dismember,
+                                    target: ec,
+                                },
+                            );
+                        }
+                    }
+                    for &v in &esp.wc_dmg_l2 {
+                        if self.val(v) {
+                            push_ev(
+                                ev_r,
+                                4,
+                                MinionsMove::CastSpell2 {
+                                    spell: SpellId::WildCard,
+                                    target: ec,
+                                    target2: WILD_CARD_MODE_DAMAGE,
+                                },
+                            );
+                        }
+                    }
+                    if esp.trap_l2 != 0 && self.val(esp.trap_l2) {
+                        push_ev(
+                            ev_r,
+                            5,
+                            MinionsMove::CastSpell {
+                                spell: SpellId::Trap,
+                                target: ec,
+                            },
+                        );
+                    }
+                    let uns_l2_sub = if self.base.stats_for(1, self.enemies[ei].unit).persistent {
+                        4
+                    } else {
+                        5
+                    };
+                    for &v in &esp.unsummon_l2 {
+                        if self.val(v) {
+                            push_ev(
+                                ev_r,
+                                uns_l2_sub,
+                                MinionsMove::CastSpell {
+                                    spell: SpellId::Unsummon,
+                                    target: ec,
+                                },
+                            );
+                        }
+                    }
+                    if esp.wc_uns_l2 != 0 && self.val(esp.wc_uns_l2) {
+                        push_ev(
+                            ev_r,
+                            5,
+                            MinionsMove::CastSpell2 {
+                                spell: SpellId::WildCard,
+                                target: ec,
+                                target2: WILD_CARD_MODE_UNSUMMON,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        raw.sort_by_key(|&(rank, sub, seq, _)| (rank, sub, seq));
+
+        if self.spell_enc.is_none() {
+            return (spec, raw.into_iter().map(|(_, _, _, m)| m).collect());
+        }
+
+        // 4. Live spell replay wrapper: hoist `ManaWell` when needed, inject `Repeat` before
+        //    repeated non-duration casts, skip overkill attacks/spells, and populate `spec.spells`.
+        let mut rem_casts = [0u8; NUM_SPELLS];
+        for &(_, _, _, mv) in &raw {
+            if let Some(sp_id) = move_spell_id(mv) {
+                rem_casts[sp_id.index()] = rem_casts[sp_id.index()].saturating_add(1);
+            }
+        }
+        let mut sim = self.base.clone();
+        let mut out_acts: Vec<MinionsMove> = Vec::with_capacity(raw.len() + 4);
+        let se = self.spell_enc.as_deref().unwrap();
+        let want_mw = se.use_mw != 0 && self.val(se.use_mw);
+        if want_mw {
+            let mw_mv = MinionsMove::CastSpell {
+                spell: SpellId::ManaWell,
+                target: NO_CELL,
+            };
+            if Minions::is_legal(&sim, &mw_mv) {
+                sim = Minions::apply(&sim, &mw_mv);
+                out_acts.push(mw_mv);
+                spec.spells.use_mana_well = 1;
+            }
+        }
+
+        for (_, _, _, mv) in raw {
+            if let Some(sp_id) = move_spell_id(mv) {
+                let idx = sp_id.index();
+                let need_more = rem_casts[idx];
+                rem_casts[idx] = rem_casts[idx].saturating_sub(1);
+                // Skip spell targeting an enemy that already died (e.g. overkill B1/B2).
+                let target_dead = match mv {
+                    MinionsMove::CastSpell { target, .. }
+                        if target != NO_CELL && (target as usize) < NUM_CELLS =>
+                    {
+                        sim.piece_at(target).is_none_or(|(sd, _)| sd == 0)
+                    }
+                    MinionsMove::CastSpell2 {
+                        spell,
+                        target,
+                        target2,
+                    } => {
+                        let e_cell = if spell.is_cat1c() { target2 } else { target };
+                        (e_cell as usize) < NUM_CELLS
+                            && sim.piece_at(e_cell).is_none_or(|(sd, _)| sd == 0)
+                    }
+                    _ => false,
+                };
+                if target_dead {
+                    continue;
+                }
+                // Inject `Repeat` right before a repeatable cast if we're down to 1 copy in hand
+                // and still need more casts of this spell.
+                if !sp_id.is_duration() && sp_id != SpellId::Repeat && sp_id != SpellId::ManaWell {
+                    let hand_now = sim
+                        .spells
+                        .as_deref()
+                        .map_or(0, |sp| sp.cold.hands[0][idx]);
+                    let rep_armed = sim.spells.as_deref().is_some_and(|sp| sp.repeat_spell);
+                    if need_more > 1 && hand_now == 1 && !rep_armed {
+                        let rep_mv = MinionsMove::CastSpell {
+                            spell: SpellId::Repeat,
+                            target: NO_CELL,
+                        };
+                        if Minions::is_legal(&sim, &rep_mv) {
+                            sim = Minions::apply(&sim, &rep_mv);
+                            out_acts.push(rep_mv);
+                        }
+                    }
+                }
+                if !Minions::is_legal(&sim, &mv) {
+                    continue;
+                }
+                sim = Minions::apply(&sim, &mv);
+                out_acts.push(mv);
+            } else {
+                if let MinionsMove::Attack { to, .. } | MinionsMove::AttackSplit { to, .. } = mv {
+                    if sim.piece_at(to).is_none_or(|(sd, _)| sd == 0) {
+                        continue;
+                    }
+                }
+                if !Minions::is_legal(&sim, &mv) {
+                    continue;
+                }
+                sim = Minions::apply(&sim, &mv);
+                out_acts.push(mv);
+            }
+        }
+
+        // Populate `spec.spells` deterministically from the replayed `out_acts`.
+        populate_combat_spell_spec(&self.base, &out_acts, &mut spec);
+        (spec, out_acts)
     }
 
     pub fn base(&self) -> &MinionsState {
         &self.base
     }
+}
+
+#[inline]
+fn move_spell_id(mv: MinionsMove) -> Option<SpellId> {
+    match mv {
+        MinionsMove::CastSpell { spell, .. }
+        | MinionsMove::CastSpell2 { spell, .. }
+        | MinionsMove::CastSpell3 { spell, .. } => Some(spell),
+        _ => None,
+    }
+}
+
+/// Replay `actions` from `base` to populate `spec.spells` combat/repeat/doom/cat2a/ward fields.
+pub(crate) fn populate_combat_spell_spec(
+    base: &MinionsState,
+    actions: &[MinionsMove],
+    spec: &mut TurnSpec,
+) {
+    let mut s = base.clone();
+    for &mv in actions {
+        match mv {
+            MinionsMove::CastSpell { spell, target } => {
+                let rep = s.spells.as_deref().is_some_and(|sp| sp.repeat_spell)
+                    && !spell.is_duration();
+                if spell == SpellId::ManaWell {
+                    spec.spells.use_mana_well = 1;
+                    if rep {
+                        let _ = spec.spells.push_repeat_bounced(spell);
+                    }
+                } else if spell == SpellId::Repeat {
+                    spec.spells.repeat_spent = spec.spells.repeat_spent.saturating_add(1);
+                } else if spell.is_cat1() {
+                    let ward = if (target as usize) < NUM_CELLS && s.piece_at(target).is_some() {
+                        s.effective_stats_at(target).ward
+                    } else {
+                        0
+                    };
+                    spec.spells.combat_ward_mana =
+                        spec.spells.combat_ward_mana.saturating_add(ward);
+                    if rep {
+                        let _ = spec.spells.push_repeat_bounced(spell);
+                    } else {
+                        spec.spells.combat_cards[spell.index()] =
+                            spec.spells.combat_cards[spell.index()].saturating_add(1);
+                    }
+                } else if spell == SpellId::ImpendingDoom {
+                    let ward = if (target as usize) < NUM_CELLS && s.piece_at(target).is_some() {
+                        s.effective_stats_at(target).ward
+                    } else {
+                        0
+                    };
+                    spec.spells.combat_dooms = spec.spells.combat_dooms.saturating_add(1);
+                    spec.spells.combat_doom_ward_mana =
+                        spec.spells.combat_doom_ward_mana.saturating_add(ward);
+                } else if spell.is_cat2a_disp() {
+                    let ward = if (target as usize) < NUM_CELLS && s.piece_at(target).is_some() {
+                        s.effective_stats_at(target).ward
+                    } else {
+                        0
+                    };
+                    spec.spells.combat_ward_mana =
+                        spec.spells.combat_ward_mana.saturating_add(ward);
+                    if rep {
+                        let _ = spec.spells.push_repeat_bounced(spell);
+                    } else {
+                        let ci = spell.index() - SpellId::Stumble.index();
+                        spec.spells.cat2a_cards[ci] =
+                            spec.spells.cat2a_cards[ci].saturating_add(1);
+                    }
+                }
+            }
+            MinionsMove::CastSpell2 {
+                spell,
+                target,
+                target2,
+            } => {
+                let rep = s.spells.as_deref().is_some_and(|sp| sp.repeat_spell)
+                    && !spell.is_duration();
+                if spell.is_cat1() {
+                    let ward = if (target2 as usize) < NUM_CELLS && s.piece_at(target2).is_some() {
+                        s.effective_stats_at(target2).ward
+                    } else {
+                        0
+                    };
+                    spec.spells.combat_ward_mana =
+                        spec.spells.combat_ward_mana.saturating_add(ward);
+                    if rep {
+                        let _ = spec.spells.push_repeat_bounced(spell);
+                    } else {
+                        spec.spells.combat_cards[spell.index()] =
+                            spec.spells.combat_cards[spell.index()].saturating_add(1);
+                    }
+                } else if spell.is_cat2a_disp() {
+                    let ward = if (target as usize) < NUM_CELLS && s.piece_at(target).is_some() {
+                        s.effective_stats_at(target).ward
+                    } else {
+                        0
+                    };
+                    spec.spells.combat_ward_mana =
+                        spec.spells.combat_ward_mana.saturating_add(ward);
+                    if rep {
+                        let _ = spec.spells.push_repeat_bounced(spell);
+                    } else {
+                        let ci = spell.index() - SpellId::Stumble.index();
+                        spec.spells.cat2a_cards[ci] =
+                            spec.spells.cat2a_cards[ci].saturating_add(1);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if Minions::is_legal(&s, &mv) {
+            s = Minions::apply(&s, &mv);
+        }
+    }
+}
+
+/// Replay `actions` from `base`, verify every move is legal, and construct a [`CombatSpellPlan`]
+/// recording exact `combat_cards`, `repeat_spent`, `repeat_bounced_plus1`, `combat_ward_mana`,
+/// `sorcery_mana`, `needs_bounce_headroom`, and surviving friendly `attacked_mask` (`#1617 M6.3`).
+pub(crate) fn build_combat_spell_plan(
+    base: &MinionsState,
+    actions: Vec<MinionsMove>,
+) -> Option<CombatSpellPlan> {
+    let mut s = base.clone();
+    let mut combat_cards = [0u8; 8];
+    let mut repeat_spent = 0u8;
+    let mut bounced = [0u8; 2];
+    let mut n_bounced = 0usize;
+    let mut combat_ward_mana = 0u8;
+    let mut sorcery_mana = 0u8;
+    let mut last_bounce_idx: Option<usize> = None;
+
+    for (idx, &mv) in actions.iter().enumerate() {
+        if !Minions::is_legal(&s, &mv) {
+            return None;
+        }
+        match mv {
+            MinionsMove::CastSpell { spell, target } => {
+                let rep = s.spells.as_deref().is_some_and(|sp| sp.repeat_spell)
+                    && !spell.is_duration();
+                if spell == SpellId::Repeat {
+                    repeat_spent = repeat_spent.saturating_add(1);
+                    sorcery_mana = sorcery_mana.saturating_add(1);
+                } else if spell.is_cat1() {
+                    let ward = if (target as usize) < NUM_CELLS && s.piece_at(target).is_some() {
+                        s.effective_stats_at(target).ward
+                    } else {
+                        0
+                    };
+                    combat_ward_mana = combat_ward_mana.saturating_add(ward);
+                    sorcery_mana = sorcery_mana.saturating_add(spell.mana_cost());
+                    if rep {
+                        last_bounce_idx = Some(idx);
+                        if n_bounced < 2 {
+                            bounced[n_bounced] = (spell as u8) + 1;
+                            n_bounced += 1;
+                        }
+                    } else {
+                        combat_cards[spell.index()] =
+                            combat_cards[spell.index()].saturating_add(1);
+                    }
+                } else if spell == SpellId::ImpendingDoom || spell.is_cat2a_disp() {
+                    let ward = if (target as usize) < NUM_CELLS && s.piece_at(target).is_some() {
+                        s.effective_stats_at(target).ward
+                    } else {
+                        0
+                    };
+                    combat_ward_mana = combat_ward_mana.saturating_add(ward);
+                    sorcery_mana = sorcery_mana.saturating_add(spell.mana_cost());
+                    if rep {
+                        last_bounce_idx = Some(idx);
+                        if n_bounced < 2 {
+                            bounced[n_bounced] = (spell as u8) + 1;
+                            n_bounced += 1;
+                        }
+                    }
+                }
+            }
+            MinionsMove::CastSpell2 {
+                spell,
+                target,
+                target2,
+            } => {
+                let rep = s.spells.as_deref().is_some_and(|sp| sp.repeat_spell)
+                    && !spell.is_duration();
+                if spell.is_cat1() {
+                    let ward = if (target2 as usize) < NUM_CELLS && s.piece_at(target2).is_some() {
+                        s.effective_stats_at(target2).ward
+                    } else {
+                        0
+                    };
+                    combat_ward_mana = combat_ward_mana.saturating_add(ward);
+                    sorcery_mana = sorcery_mana.saturating_add(spell.mana_cost());
+                    if rep {
+                        last_bounce_idx = Some(idx);
+                        if n_bounced < 2 {
+                            bounced[n_bounced] = (spell as u8) + 1;
+                            n_bounced += 1;
+                        }
+                    } else {
+                        combat_cards[spell.index()] =
+                            combat_cards[spell.index()].saturating_add(1);
+                    }
+                } else if spell.is_cat2a_disp() {
+                    let ward = if (target as usize) < NUM_CELLS && s.piece_at(target).is_some() {
+                        s.effective_stats_at(target).ward
+                    } else {
+                        0
+                    };
+                    combat_ward_mana = combat_ward_mana.saturating_add(ward);
+                    sorcery_mana = sorcery_mana.saturating_add(spell.mana_cost());
+                    if rep {
+                        last_bounce_idx = Some(idx);
+                        if n_bounced < 2 {
+                            bounced[n_bounced] = (spell as u8) + 1;
+                            n_bounced += 1;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        s = Minions::apply(&s, &mv);
+    }
+
+    // `needs_bounce_headroom` is true iff there was a combat bounce AND no unrepeated
+    // non-cantrip spell executed after that last bounce (`#1608 §2.3`, `#1617 M5.1`).
+    let mut needs_bounce_headroom = false;
+    if let Some(bi) = last_bounce_idx {
+        let mut has_later_unrepeated_non_cantrip = false;
+        let mut s2 = base.clone();
+        for (idx, &mv) in actions.iter().enumerate() {
+            if idx > bi {
+                if let Some(sp_id) = move_spell_id(mv) {
+                    let rep = s2.spells.as_deref().is_some_and(|sp| sp.repeat_spell)
+                        && !sp_id.is_duration();
+                    if !rep
+                        && sp_id != SpellId::Repeat
+                        && sp_id != SpellId::ManaWell
+                        && !sp_id.is_cantrip()
+                    {
+                        has_later_unrepeated_non_cantrip = true;
+                    }
+                }
+            }
+            s2 = Minions::apply(&s2, &mv);
+        }
+        needs_bounce_headroom = !has_later_unrepeated_non_cantrip;
+    }
+
+    let mut attacked_mask: Bb = 0;
+    for c in cells(s.side_bb(0)) {
+        if let Some((_, u)) = s.piece_at(c) {
+            if !s.stats_for(0, u).necromancer && (s.pstate[c as usize] & ATTACKED) != 0 {
+                attacked_mask |= bit(c);
+            }
+        }
+    }
+
+    Some(CombatSpellPlan {
+        combat_cards,
+        repeat_spent,
+        repeat_bounced_plus1: canonicalize_repeat_bounced(bounced),
+        combat_ward_mana,
+        sorcery_mana,
+        needs_bounce_headroom,
+        attacked_mask,
+        actions: Arc::from(actions),
+    })
+}
+
+/// Enumerate Pareto-minimal combat spell plans for `fixes` on canonical `base` (`#1608 §2.2`,
+/// `#1617 M4.1, M4.2, M6.3`):
+/// 1. 0-spell fast exit first (strictly dominates every non-empty plan).
+/// 2. Fresh canonically-configured `TurnSat::new_with_spells` blocking-clause loop up to
+///    `MAX_COMBAT_PARETO = 16`, blocking `(combat_cards, repeat_spent, sorcery_mana + ward_mana)`.
+/// 3. Optional keep-in-hand `Repeat` bounce synthesis.
+/// 4. Canonical deterministic sort by `CombatSpellPlan::canonical_sort_key()`.
+pub fn enumerate_combat_pareto(
+    base: &MinionsState,
+    fixes: &[Fix],
+    allow_exile: bool,
+) -> Vec<CombatSpellPlan> {
+    // 1. 0-spell check first: dominates every spell-spending plan.
+    let mut pure = TurnSat::new_with_exile(base, allow_exile);
+    if let SatResult::Witness(spec, order) = pure.complete(fixes) {
+        if verify(base, &spec, &order).is_ok() {
+            if let Some(plan) = build_combat_spell_plan(base, order) {
+                return vec![plan];
+            }
+        }
+    }
+    if !has_combat_spells(base) {
+        return Vec::new();
+    }
+
+    // 2. Fresh/canonically-configured `TurnSat::new_with_spells` Pareto loop (`#1617 M4.2`, `B6`).
+    #[derive(Clone)]
+    struct ParetoEntry {
+        plan: CombatSpellPlan,
+        wc_spent: u8,
+        trap_spent: u8,
+        doom_spent: u8,
+        sat_total_m: usize,
+    }
+    let mut sat = TurnSat::new_with_spells(base, allow_exile);
+    let mut entries: Vec<ParetoEntry> = Vec::new();
+    let mut verify_retries = 0usize;
+
+    while entries.len() < MAX_COMBAT_PARETO {
+        let SatResult::Witness(spec, order) = sat.complete(fixes) else {
+            break;
+        };
+        let exact_model_block = |sat: &TurnSat| -> Vec<i32> {
+            let mut b = Vec::new();
+            if let Some(se) = sat.spell_enc.as_deref() {
+                for &l in &se.all_spell_cast_lits {
+                    if sat.val(l) {
+                        b.push(-l);
+                    }
+                }
+                if se.use_mw != 0 && sat.val(se.use_mw) {
+                    b.push(-se.use_mw);
+                }
+            }
+            b
+        };
+        if verify(base, &spec, &order).is_err() {
+            verify_retries += 1;
+            let b = exact_model_block(&sat);
+            if b.is_empty() || verify_retries >= 16 {
+                break;
+            }
+            sat.clause(&b);
+            continue;
+        }
+        let Some(plan) = build_combat_spell_plan(base, order) else {
+            let b = exact_model_block(&sat);
+            if b.is_empty() {
+                break;
+            }
+            sat.clause(&b);
+            continue;
+        };
+
+        let wc_spent = spec.spells.cat2a_cards[3];
+        let trap_spent = spec.spells.cat2a_cards[4];
+        let doom_spent = spec.spells.combat_dooms;
+        let sat_total_m: usize = sat
+            .spell_enc
+            .as_deref()
+            .map_or(plan.total_mana_no_well() as usize, |se| {
+                se.mana_terms
+                    .iter()
+                    .filter(|&&(l, _)| sat.val(l))
+                    .map(|&(_, w)| w)
+                    .sum()
+            });
+
+        // `#1617 M4.1` + `B6`:
+        // - When `needs_bounce_headroom == true`, block ONLY this exact active SAT spell-cast
+        //   conjunction so non-headroom / lower-mana orderings of the same cards are preserved!
+        // - Otherwise block `(combat_cards, repeat_spent, wc_spent, trap_spent, doom_spent, sat_total_m)`.
+        let block: Vec<i32> = if plan.needs_bounce_headroom {
+            exact_model_block(&sat)
+        } else {
+            let mut b: Vec<i32> = Vec::new();
+            if let Some(se) = sat.spell_enc.as_deref() {
+                for s in 0..8usize {
+                    let c = plan.combat_cards[s] as usize;
+                    if c > 0 && c <= se.used_cat1[s].len() {
+                        b.push(-se.used_cat1[s][c - 1]);
+                    }
+                }
+                let rc = plan.repeat_spent as usize;
+                if rc > 0 && rc <= se.rep_used.len() {
+                    b.push(-se.rep_used[rc - 1]);
+                }
+                let wcc = wc_spent as usize;
+                if wcc > 0 && wcc <= se.used_wc.len() {
+                    b.push(-se.used_wc[wcc - 1]);
+                }
+                let tc = trap_spent as usize;
+                if tc > 0 && tc <= se.used_trap.len() {
+                    b.push(-se.used_trap[tc - 1]);
+                }
+                let dc = doom_spent as usize;
+                if dc > 0 && dc <= se.used_doom.len() {
+                    b.push(-se.used_doom[dc - 1]);
+                }
+            }
+            if sat_total_m > 0 {
+                let mana_terms_snap = sat
+                    .spell_enc
+                    .as_deref()
+                    .map(|se| se.mana_terms.clone())
+                    .unwrap_or_default();
+                let max_m: usize = mana_terms_snap.iter().map(|&(_, w)| w).sum();
+                if max_m >= sat_total_m {
+                    let m_ge = sat.counter(&mana_terms_snap, sat_total_m);
+                    b.push(-m_ge);
+                }
+            }
+            b
+        };
+
+        entries.push(ParetoEntry {
+            plan,
+            wc_spent,
+            trap_spent,
+            doom_spent,
+            sat_total_m,
+        });
+
+        if block.is_empty() {
+            break;
+        }
+        sat.clause(&block);
+    }
+
+    // Remove strictly dominated plans across ALL spent card categories (`combat_cards`, `repeat`,
+    // `wc`, `trap`, `doom`), mana, `attacked_mask`, and `needs_bounce_headroom`.
+    let mut pruned: Vec<ParetoEntry> = Vec::with_capacity(entries.len());
+    for (i, p) in entries.iter().enumerate() {
+        let dominated = entries.iter().enumerate().any(|(j, q)| {
+            if i == j {
+                return false;
+            }
+            let cards_le = (0..8).all(|s| q.plan.combat_cards[s] <= p.plan.combat_cards[s])
+                && q.plan.repeat_spent <= p.plan.repeat_spent
+                && q.wc_spent <= p.wc_spent
+                && q.trap_spent <= p.trap_spent
+                && q.doom_spent <= p.doom_spent;
+            let mana_le = q.sat_total_m <= p.sat_total_m;
+            let atk_sup = (p.plan.attacked_mask & !q.plan.attacked_mask) == 0;
+            let hr_ok = !q.plan.needs_bounce_headroom || p.plan.needs_bounce_headroom;
+            let strictly_better = q.plan.combat_cards != p.plan.combat_cards
+                || q.plan.repeat_spent < p.plan.repeat_spent
+                || q.wc_spent < p.wc_spent
+                || q.trap_spent < p.trap_spent
+                || q.doom_spent < p.doom_spent
+                || q.sat_total_m < p.sat_total_m;
+            cards_le && mana_le && atk_sup && hr_ok && strictly_better
+        });
+        if !dominated {
+            pruned.push(p.clone());
+        }
+    }
+
+    // 3. Optional keep-in-hand `Repeat` bounce synthesis (`#1608 §2.2`).
+    let rep_0 = base
+        .spells
+        .as_deref()
+        .filter(|sp| (sp.cold.active_mask & SpellId::Repeat.bit()) != 0)
+        .map_or(0, |sp| sp.cold.hands[0][SpellId::Repeat.index()].min(2));
+    if rep_0 > 0 {
+        let seed = pruned.clone();
+        for pe in &seed {
+            let p = &pe.plan;
+            if p.repeat_spent >= rep_0 {
+                continue;
+            }
+            for s in 0..8usize {
+                if p.combat_cards[s] == 0 {
+                    continue;
+                }
+                let Some(sp_id) = SpellId::from_u8(s as u8) else {
+                    continue;
+                };
+                // Find the LAST cast of `sp_id` in `p.actions` not already preceded by `Repeat`.
+                let Some(last_pos) = p.actions.iter().rposition(|&mv| {
+                    move_spell_id(mv) == Some(sp_id)
+                }) else {
+                    continue;
+                };
+                if last_pos > 0
+                    && matches!(
+                        p.actions[last_pos - 1],
+                        MinionsMove::CastSpell {
+                            spell: SpellId::Repeat,
+                            ..
+                        }
+                    )
+                {
+                    continue;
+                }
+                let mut cand_acts = Vec::with_capacity(p.actions.len() + 1);
+                cand_acts.extend_from_slice(&p.actions[..last_pos]);
+                cand_acts.push(MinionsMove::CastSpell {
+                    spell: SpellId::Repeat,
+                    target: NO_CELL,
+                });
+                cand_acts.extend_from_slice(&p.actions[last_pos..]);
+                if let Some(b_plan) = build_combat_spell_plan(base, cand_acts) {
+                    let b_m = b_plan.total_mana_no_well() as usize;
+                    pruned.push(ParetoEntry {
+                        plan: b_plan,
+                        wc_spent: pe.wc_spent,
+                        trap_spent: pe.trap_spent,
+                        doom_spent: pe.doom_spent,
+                        sat_total_m: b_m,
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Canonical deterministic sort and deduplication (`#1617 M4.2`).
+    pruned.sort_by_key(|e| {
+        (
+            e.plan.canonical_sort_key(),
+            e.wc_spent,
+            e.trap_spent,
+            e.doom_spent,
+            e.plan.needs_bounce_headroom,
+            e.plan.attacked_mask,
+        )
+    });
+    pruned.dedup_by(|a, b| {
+        a.plan.combat_cards == b.plan.combat_cards
+            && a.plan.repeat_spent == b.plan.repeat_spent
+            && a.plan.repeat_bounced_plus1 == b.plan.repeat_bounced_plus1
+            && a.plan.combat_ward_mana == b.plan.combat_ward_mana
+            && a.plan.sorcery_mana == b.plan.sorcery_mana
+            && a.plan.needs_bounce_headroom == b.plan.needs_bounce_headroom
+            && a.plan.attacked_mask == b.plan.attacked_mask
+            && a.wc_spent == b.wc_spent
+            && a.trap_spent == b.trap_spent
+            && a.doom_spent == b.doom_spent
+    });
+    pruned.into_iter().map(|e| e.plan).collect()
 }
 
 /// Simultaneous moves `(origin, destination)` as legal actions: each one
@@ -1130,7 +4196,7 @@ fn group_moves(group: &[(u8, u8)]) -> Vec<MinionsMove> {
             x = left.iter().find(|&&(a, _)| a == x).expect("a ring").1;
         }
         left.retain(|&(a, _)| !ring.contains(&a));
-        if ring.len() > crate::game::MAX_CYCLE {
+        if ring.len() > MAX_CYCLE {
             LONG_RING.with(|c| c.set(true));
             continue;
         }
@@ -1150,9 +4216,7 @@ pub fn fixes_of(s: &StepState) -> Vec<Fix> {
         | Stage::EndDurations
         | Stage::CardSettlement
         | Stage::PostCombatBoard
-        | Stage::CombatSpells => {
-            (s.enemies.len(), s.friends.len())
-        }
+        | Stage::CombatSpells => (s.enemies.len(), s.friends.len()),
         Stage::PickNecro => (0, 0),
     };
     let mut out = Vec::with_capacity(nf + nm);
@@ -1219,7 +4283,17 @@ fn blocker_sets(
             }
         }
     }
-    walk(o, d, speed, 0, bit(o), blockers, impassable, enemy_at, &mut sets);
+    walk(
+        o,
+        d,
+        speed,
+        0,
+        bit(o),
+        blockers,
+        impassable,
+        enemy_at,
+        &mut sets,
+    );
     sets.sort_unstable();
     sets.dedup();
     let all = sets.clone();
@@ -1228,16 +4302,22 @@ fn blocker_sets(
 }
 
 /// Replay `order` from `base` through the game rules (skipping attacks on
-/// units already gone) and check it realizes `spec`'s moves and fates.
+/// units already gone) and check it realizes `spec`'s moves and fates
+/// (including Wave 4/5/6 combat spells and enemy displacements).
 pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Result<(), String> {
     let mut s = base.clone();
     let mut bounced = [0u8; NUM_BUYABLE];
     let mut blinked = [0u8; NUM_BUYABLE];
     let mut origin = [NO_CELL; NUM_CELLS];
+    let mut enemy_pos = [NO_CELL; NUM_CELLS];
     let mut exiled: Bb = 0;
     for c in 0..NUM_CELLS as u8 {
-        if let Some((0, _)) = base.piece_at(c) {
-            origin[c as usize] = c;
+        if let Some((sd, _)) = base.piece_at(c) {
+            if sd == 0 {
+                origin[c as usize] = c;
+            } else {
+                enemy_pos[c as usize] = c;
+            }
         }
     }
     for &m in order {
@@ -1267,8 +4347,23 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
                 if o == NO_CELL {
                     return Err(format!("exile at {at} has no friendly origin"));
                 }
-                exiled |= bit(o);
-                origin[at as usize] = NO_CELL;
+                s = Minions::apply(&s, &m);
+                if s.piece_at(at).is_none_or(|(sd, _)| sd != 0) {
+                    exiled |= bit(o);
+                    origin[at as usize] = NO_CELL;
+                }
+                continue;
+            }
+            MinionsMove::CastSpell2 {
+                spell,
+                target,
+                target2,
+            } if spell.is_cat2a_disp() && (target2 as usize) < NUM_CELLS => {
+                for cur in &mut enemy_pos {
+                    if *cur == target {
+                        *cur = target2;
+                    }
+                }
             }
             _ => {}
         }
@@ -1281,7 +4376,19 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
                 if !has(exiled, c) {
                     return Err(format!("friend from {c} not exiled"));
                 }
-                if base.effective_stats_at(c).blink && (base.pstate[c as usize] & EXHAUSTED == 0) {
+                let dur = base.unit_dur_at(c);
+                let blinks = if dur.doom_count() > 0 {
+                    if dur.soul_catcher_count() > 0 {
+                        true
+                    } else if dur.has_undying() {
+                        base.stats_for(0, u).blink && (base.pstate[c as usize] & EXHAUSTED == 0)
+                    } else {
+                        false
+                    }
+                } else {
+                    base.effective_stats_at(c).blink && (base.pstate[c as usize] & EXHAUSTED == 0)
+                };
+                if blinks {
                     if let Some(slot) = u.reinforcement_slot() {
                         blinked[slot] += 1;
                     }
@@ -1295,10 +4402,13 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
             }
         }
         if let Some((1, u)) = base.piece_at(c) {
-            let gone = s.piece_at(c).is_none_or(|(side, _)| side == 0);
+            let cur_e = enemy_pos[c as usize];
+            let gone = cur_e == NO_CELL || s.piece_at(cur_e).is_none_or(|(side, _)| side == 0);
             let want = spec.targets[c as usize];
             if gone != (want != TARGET_STAY) {
-                return Err(format!("enemy {u:?} at {c}: fate {want}, gone {gone}"));
+                return Err(format!(
+                    "enemy {u:?} at {c} (cur {cur_e}): fate {want}, gone {gone}"
+                ));
             }
             if want == TARGET_UNSUMMON {
                 if let Some(k) = u.reinforcement_slot() {
@@ -2306,5 +5416,983 @@ mod tests {
             ts_fr.complete(&[Fix::Fate { cell: def_plain, t: TARGET_KILL }]),
             SatResult::Refuted(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod w456_combat_sat_tests {
+    use rand::Rng;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{enumerate_combat_pareto, verify, Fix, SatResult, TurnSat};
+    use crate::bitboard::{bit, has};
+    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::legal::{decide, query_from_exile, Root, Verdict};
+    use crate::map::{idx, NO_CELL, NUM_CELLS};
+    use crate::spells::{SpellId, FULL_46_SPELL_MASK};
+    use crate::turn::{
+        offset_index, TurnSpec, MOVE_EXILE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+    };
+    use crate::units::{RosterRef, Unit, UnitDef, UnitTable, CAT_SORCERER, NUM_BUYABLE};
+    use playground_core::Game;
+
+    fn make_base(roster: RosterRef, hand: &[(SpellId, u8)], mana: i8) -> MinionsState {
+        let mask = roster.all_buyable_mask();
+        let mut s = MinionsState::with_bid(0)
+            .with_roster(roster, [mask, mask])
+            .with_spells_empty_hands(FULL_46_SPELL_MASK, false, 77);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 2;
+        s.spawn_locked = false;
+        if let Some(sp) = s.spells.as_deref_mut() {
+            sp.mana = mana;
+            let cold = sp.cold_mut();
+            for &(id, cnt) in hand {
+                cold.hands[0][id.index()] = cnt;
+            }
+        }
+        s
+    }
+
+    fn standard_w456_roster() -> RosterRef {
+        // slot 0: Grunt (atk 1, def 3, spd 1, r1)
+        // slot 1: Brute (atk 2, def 4, spd 1, r1)
+        // slot 2: Tank (atk 1, def 5, spd 1, r1)
+        // slot 3: Flurry4 (atk 4 flurry, def 3, spd 1, r1)
+        // slot 4: PersTank (atk 1, def 4, persistent)
+        // slot 5: Sorcerer (`**`, persistent)
+        // slot 6: Runner (atk 1, def 2, spd 2, r1)
+        let grunt = UnitDef::new(1, 1, 1, 3, 1, 1, false, false, false, false);
+        let brute = UnitDef::new(2, 1, 2, 4, 1, 1, false, false, false, false);
+        let tank = UnitDef::new(3, 1, 1, 5, 1, 1, false, false, false, false);
+        let flurry4 = UnitDef::new(4, 1, 4, 3, 1, 1, false, false, false, false)
+            .with_keywords(true, false);
+        let pers4 = UnitDef::new(4, 1, 1, 4, 1, 1, false, false, true, false);
+        let runner = UnitDef::new(2, 1, 1, 2, 2, 1, false, false, false, false);
+        UnitTable::from_slice(&[grunt, brute, tank, flurry4, pers4, CAT_SORCERER, runner])
+    }
+
+    #[test]
+    fn w4_b1_b2_b3_to_b1_chain_and_flurry_last_target_order() {
+        let roster = standard_w456_roster();
+        let u_grunt = Unit::slot(0); // atk 1, def 3
+        let u_tank = Unit::slot(2); // atk 1, def 5
+        let u_flurry = Unit::slot(3); // flurry 4
+        let u_pers4 = Unit::slot(4); // def 4, persistent
+        let u_sorc = Unit::slot(5); // `**`
+
+        // 1. `TARGET_UNSUMMON` via non-lethal chip + `SpellId::Unsummon`!
+        let mut s1 = make_base(roster, &[(SpellId::Unsummon, 1)], 1);
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+        let c_a = idx(3, 3);
+        let c_e = idx(3, 4);
+        s1.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s1.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s1.cells[c_a as usize] = encode_cell(0, u_grunt);
+        s1.cells[c_e as usize] = encode_cell(1, u_tank); // def 5, non-pers
+        let mut sat1 = TurnSat::new_with_spells(&s1, false);
+        let res1 = sat1.complete(&[Fix::Fate {
+            cell: c_e,
+            t: TARGET_UNSUMMON,
+        }]);
+        match res1 {
+            SatResult::Witness(spec, order) => {
+                verify(&s1, &spec, &order).expect("chip + B1 Unsummon must verify");
+                assert_eq!(spec.spells.combat_cards[SpellId::Unsummon.index()], 1);
+            }
+            _ => panic!("expected chip + B1 Unsummon witness"),
+        }
+
+        // 2. `#1617 M3.1`: `B3 -> B1` chain + `Stay` setup hit!
+        //    Grunt at (3,3) chips Stay enemy `e_stay` at (3,2), then `Cleave(3,3 -> 3,4)` deals 1
+        //    to `e_tgt` (def 4), then `Dismember(3,4)` deals 3 -> kills `e_tgt` (def 4)!
+        let mut s2 = make_base(
+            roster,
+            &[(SpellId::Cleave, 1), (SpellId::Dismember, 1)],
+            2,
+        );
+        let c_stay = idx(3, 2);
+        s2.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s2.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s2.cells[c_a as usize] = encode_cell(0, u_grunt);
+        s2.cells[c_stay as usize] = encode_cell(1, u_tank); // def 5, Stay
+        s2.cells[c_e as usize] = encode_cell(1, u_grunt); // def 3 -> Cleave(1)+Dismember(3)=4>=3
+        let mut sat2 = TurnSat::new_with_spells(&s2, false);
+        let res2 = sat2.complete(&[
+            Fix::Fate {
+                cell: c_stay,
+                t: TARGET_STAY,
+            },
+            Fix::Fate {
+                cell: c_e,
+                t: TARGET_KILL,
+            },
+            Fix::Move { cell: c_a, k: 0 },
+        ]);
+        match res2 {
+            SatResult::Witness(spec, order) => {
+                verify(&s2, &spec, &order).expect("Stay setup-hit + B3 Cleave -> B1 Dismember must verify");
+                assert!(order.iter().any(|m| matches!(
+                    m,
+                    MinionsMove::CastSpell2 {
+                        spell: SpellId::Cleave,
+                        ..
+                    }
+                )));
+                assert!(order.iter().any(|m| matches!(
+                    m,
+                    MinionsMove::CastSpell {
+                        spell: SpellId::Dismember,
+                        ..
+                    }
+                )));
+            }
+            _ => panic!("expected Stay setup-hit + B3 -> B1 witness"),
+        }
+
+        // 3. `#1617 M3.2`: Multi-attacker Flurry hits `X` (higher cell idx) AND `Y` (lower cell idx),
+        //    then casts `Cleave(flurry, X)`! `model()` MUST emit `Y` LAST so `last_attack_target == Y != X`!
+        let mut s3 = make_base(roster, &[(SpellId::Cleave, 1)], 1);
+        let c_y = idx(3, 2); // lower cell index, def 3 -> takes 3 dmg from flurry
+        let c_x = idx(3, 4); // higher cell index, def 2? Wait: tank has def 5, grunt def 3!
+        // Put Flurry4 at (3,3): Y at (3,2) = Grunt (def 3 -> flurry spends 3), X at (3,4) = Runner (def 2 -> flurry spends 1, Cleave finishes 1)!
+        let u_runner = Unit::slot(6); // def 2
+        s3.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s3.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s3.cells[c_a as usize] = encode_cell(0, u_flurry);
+        s3.cells[c_y as usize] = encode_cell(1, u_grunt); // def 3
+        s3.cells[c_x as usize] = encode_cell(1, u_runner); // def 2 (total hp = 5, flurry=4, Cleave=+1 -> MUST Cleave X!)
+        let mut sat3 = TurnSat::new_with_spells(&s3, false);
+        let res3 = sat3.complete(&[
+            Fix::Fate {
+                cell: c_y,
+                t: TARGET_KILL,
+            },
+            Fix::Fate {
+                cell: c_x,
+                t: TARGET_KILL,
+            },
+            Fix::Move { cell: c_a, k: 0 },
+        ]);
+        match res3 {
+            SatResult::Witness(spec, order) => {
+                verify(&s3, &spec, &order)
+                    .expect("Flurry multi-target + Cleave on higher-idx X must reorder strikes and verify");
+            }
+            _ => panic!("expected Flurry + Cleave strike-reordering witness"),
+        }
+
+        // 4. `#1617 M3.2`: `CriticalHit` on `Unsummon(2)` vs `Persistent` (def 4):
+        //    `2` crits turn `**` (1+1) into `2+2 = 4` (kills def-4 persistent!), while `1` crit only yields `2+1 = 3` (refuted!).
+        let mut s4 = make_base(roster, &[(SpellId::CriticalHit, 1)], 3);
+        s4.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s4.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s4.cells[c_a as usize] = encode_cell(0, u_sorc);
+        s4.cells[c_e as usize] = encode_cell(1, u_pers4);
+        let mut sat4_1 = TurnSat::new_with_spells(&s4, false);
+        assert!(
+            matches!(
+                sat4_1.complete(&[
+                    Fix::Fate {
+                        cell: c_e,
+                        t: TARGET_KILL
+                    },
+                    Fix::Move { cell: c_a, k: 0 }
+                ]),
+                SatResult::Refuted(_)
+            ),
+            "1 CriticalHit on `**` vs def-4 Persistent deals only 3 < 4"
+        );
+        s4.spells.as_deref_mut().unwrap().cold_mut().hands[0][SpellId::CriticalHit.index()] = 2;
+        let mut sat4_2 = TurnSat::new_with_spells(&s4, false);
+        match sat4_2.complete(&[
+            Fix::Fate {
+                cell: c_e,
+                t: TARGET_KILL,
+            },
+            Fix::Move { cell: c_a, k: 0 },
+        ]) {
+            SatResult::Witness(spec, order) => {
+                verify(&s4, &spec, &order).expect("2x CriticalHit on `**` vs def-4 Persistent must verify");
+            }
+            _ => panic!("expected 2x CriticalHit + `**` witness"),
+        }
+    }
+
+    #[test]
+    fn w4_pareto_sorcery_blocking_determinism_and_attacked_mask() {
+        // `#1617 M4.1, M4.2, M6.3`: `[Dismember (1M, +3), Cleave (0M, +1), Repeat (1M)]`:
+        // Brute (atk 2) attacks Stay enemy Z -> Cleave + Repeat->Cleave kills def-2 target at 1M,
+        // while Dismember + Repeat->Dismember costs 3M. Verify deterministic sorted Pareto front,
+        // non-blocking of lower sorcery_mana plans, and exact `attacked_mask`!
+        let roster = standard_w456_roster();
+        let u_grunt = Unit::slot(0); // atk 1, def 3
+        let u_tank = Unit::slot(2); // def 5
+        let u_runner = Unit::slot(6); // def 2
+        let mut s = make_base(
+            roster,
+            &[
+                (SpellId::Fester, 1),
+                (SpellId::Dismember, 1),
+                (SpellId::Repeat, 1),
+            ],
+            4,
+        );
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+        let c_a = idx(3, 3);
+        let c_e = idx(3, 4);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[c_a as usize] = encode_cell(0, u_grunt); // atk 1
+        s.cells[c_e as usize] = encode_cell(1, u_tank); // def 5 -> needs +4 dmg (Dismember+Fester = 1M, or Repeat->Dismember = 3M)
+        let _ = u_runner;
+        let fixes = [
+            Fix::Fate {
+                cell: c_e,
+                t: TARGET_KILL,
+            },
+            Fix::Move { cell: c_a, k: 0 },
+        ];
+        let p1 = enumerate_combat_pareto(&s, &fixes, false);
+        let p2 = enumerate_combat_pareto(&s, &fixes, false);
+        assert!(!p1.is_empty(), "must find combat Pareto plans");
+        assert_eq!(p1, p2, "enumerate_combat_pareto must be 100% deterministic");
+        // Both `[Fester:1, Dismember:1, Repeat:0]` (1M) and `[Fester:0, Dismember:1, Repeat:1]` (3M)
+        // are incomparable in `(combat_cards, repeat_spent)` and both must have `attacked_mask` containing `c_a`!
+        assert!(
+            p1.iter().any(|p| p.combat_cards[SpellId::Fester.index()] == 1
+                && p.combat_cards[SpellId::Dismember.index()] == 1
+                && p.repeat_spent == 0),
+            "must include 1M Fester+Dismember plan: {p1:?}"
+        );
+        for plan in &p1 {
+            assert!(
+                has(plan.attacked_mask, c_a),
+                "attacked_mask must record attacking survivor c_a"
+            );
+        }
+    }
+
+    #[test]
+    fn w5_absorb_causal_undying_strip_taunt_and_combat_doom_routing() {
+        let roster = standard_w456_roster();
+        let u_grunt = Unit::slot(0); // atk 1, def 3, spd 1
+        let u_brute = Unit::slot(1); // atk 2, def 4, spd 1
+        let u_flurry = Unit::slot(3); // flurry 4, def 3, spd 1
+        let u_runner = Unit::slot(6); // atk 1, def 2, spd 2
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+
+        // 1. `#1620 M5.1, M5.4`: Flurry4 vs 2x Absorb + def-2 Runner -> `AttackSplit(1)` x 2 + `AttackSplit(2)`!
+        let mut s_abs = make_base(roster, &[], 0);
+        let c_f = idx(3, 3);
+        let c_e = idx(3, 4);
+        s_abs.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_abs.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s_abs.cells[c_f as usize] = encode_cell(0, u_flurry);
+        s_abs.cells[c_e as usize] = encode_cell(1, u_runner); // def 2
+        {
+            let est = s_abs.stats_for(1, u_runner);
+            let sp = s_abs.spells.as_deref_mut().unwrap();
+            sp.unit_durs[c_e as usize].apply_spell(&est, SpellId::Absorb);
+            sp.unit_durs[c_e as usize].apply_spell(&est, SpellId::Absorb);
+            sp.has_any_dur = true;
+        }
+        let mut sat_abs = TurnSat::new_with_exile(&s_abs, false);
+        match sat_abs.complete(&[Fix::Fate {
+            cell: c_e,
+            t: TARGET_KILL,
+        }]) {
+            SatResult::Witness(spec, order) => {
+                verify(&s_abs, &spec, &order).expect("Flurry vs 2x Absorb must verify");
+                let split1_cnt = order
+                    .iter()
+                    .filter(|m| matches!(m, MinionsMove::AttackSplit { dmg: 1, .. }))
+                    .count();
+                assert_eq!(split1_cnt, 2, "must emit 2x AttackSplit(1) to pop 2x Absorb");
+            }
+            _ => panic!("expected Flurry vs 2x Absorb witness"),
+        }
+
+        // 2. `#1620 M5.3, M5.4`: 2-life `Undying + Sticky` enemy with `Fate::Stay` popped mid-turn
+        //    to un-stick adjacent mover! And Flurry emits SEPARATE Life-1 / Life-2 `AttackSplit`s!
+        let mut s_und = make_base(roster, &[], 0);
+        let c_pin = idx(4, 4); // adjacent to c_e=(3,4)
+        let c_dst = idx(5, 4);
+        s_und.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_und.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s_und.cells[c_f as usize] = encode_cell(0, u_flurry);
+        s_und.cells[c_pin as usize] = encode_cell(0, u_grunt);
+        s_und.cells[c_e as usize] = encode_cell(1, u_runner); // def 2
+        {
+            let est = s_und.stats_for(1, u_runner);
+            let sp = s_und.spells.as_deref_mut().unwrap();
+            sp.unit_durs[c_e as usize].apply_spell(&est, SpellId::Undying);
+            sp.unit_durs[c_e as usize].apply_spell(&est, SpellId::Sticky);
+            sp.has_any_dur = true;
+        }
+        let k_move = offset_index(c_pin, c_dst).unwrap();
+        let mut sat_und = TurnSat::new_with_exile(&s_und, false);
+        // `c_e` STAYS, yet `c_pin` moves to `c_dst` because `c_f` pops `Undying` (stripping `Sticky`)!
+        match sat_und.complete(&[
+            Fix::Fate {
+                cell: c_e,
+                t: TARGET_STAY,
+            },
+            Fix::Move {
+                cell: c_pin,
+                k: k_move,
+            },
+        ]) {
+            SatResult::Witness(spec, order) => {
+                verify(&s_und, &spec, &order)
+                    .expect("Stay + popped Undying+Sticky aura strip must verify");
+            }
+            _ => panic!("expected Stay+popped Undying+Sticky strip witness"),
+        }
+        // Killing 2-life `Undying` (def 2 + def 2 = 4) with Flurry4 emits two separate `AttackSplit`s!
+        match sat_und.complete(&[Fix::Fate {
+            cell: c_e,
+            t: TARGET_KILL,
+        }]) {
+            SatResult::Witness(spec, order) => {
+                verify(&s_und, &spec, &order).expect("Flurry 2-life Undying kill must verify");
+                let splits: Vec<u8> = order
+                    .iter()
+                    .filter_map(|m| match *m {
+                        MinionsMove::AttackSplit { dmg, .. } => Some(dmg),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(splits.len() >= 2, "must emit separate L1 and L2 AttackSplits: {splits:?}");
+            }
+            _ => panic!("expected 2-life Undying Flurry kill witness"),
+        }
+
+        // 3. `#1620 M6.1`: `SoulCatcher(1)` + `2x Absorb` + `ImpendingDoom` routing!
+        //    - Without Doom: `Kill` is REFUTED, `Unsummon` via lethal damage is SAT!
+        //    - With `ImpendingDoom` in hand: popping 2x Absorb frees banner cap (3 - 2 = 1 < 3),
+        //      chip -> ImpendingDoom -> lethal damage realizes `TARGET_KILL`!
+        let mut s_sc = make_base(roster, &[], 2);
+        s_sc.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_sc.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s_sc.cells[c_f as usize] = encode_cell(0, u_flurry); // flurry 4
+        s_sc.cells[c_e as usize] = encode_cell(1, u_runner); // def 2
+        {
+            let est = s_sc.stats_for(1, u_runner);
+            let sp = s_sc.spells.as_deref_mut().unwrap();
+            sp.unit_durs[c_e as usize].apply_spell(&est, SpellId::SoulCatcher);
+            sp.unit_durs[c_e as usize].apply_spell(&est, SpellId::Absorb);
+            sp.unit_durs[c_e as usize].apply_spell(&est, SpellId::Absorb);
+            sp.has_any_dur = true;
+        }
+        assert_eq!(s_sc.banner_count_at(c_e as usize), 3);
+        let mut sat_sc0 = TurnSat::new_with_exile(&s_sc, false);
+        assert!(matches!(
+            sat_sc0.complete(&[Fix::Fate {
+                cell: c_e,
+                t: TARGET_KILL
+            }]),
+            SatResult::Refuted(_)
+        ));
+        match sat_sc0.complete(&[Fix::Fate {
+            cell: c_e,
+            t: TARGET_UNSUMMON,
+        }]) {
+            SatResult::Witness(spec, order) => {
+                verify(&s_sc, &spec, &order)
+                    .expect("SoulCatcher lethal damage must verify as TARGET_UNSUMMON");
+            }
+            _ => panic!("expected SoulCatcher TARGET_UNSUMMON witness"),
+        }
+
+        // Now give side 0 `ImpendingDoom` (1M) + a 1-dmg chipper (Flurry4 already splits 1+1+1+1!):
+        // Wait: Flurry4 has 4 total: 2x AttackSplit(1) pop 2x Absorb, then AttackSplit(1) chips ->
+        // ImpendingDoom (banners now 1 < 3!) -> AttackSplit(1) deals lethal 2nd dmg -> TARGET_KILL!
+        s_sc.spells.as_deref_mut().unwrap().cold_mut().hands[0][SpellId::ImpendingDoom.index()] = 1;
+        let mut sat_sc1 = TurnSat::new_with_spells(&s_sc, false);
+        match sat_sc1.complete(&[Fix::Fate {
+            cell: c_e,
+            t: TARGET_KILL,
+        }]) {
+            SatResult::Witness(spec, order) => {
+                verify(&s_sc, &spec, &order)
+                    .expect("2x Absorb + SoulCatcher(1) + ImpendingDoom -> TARGET_KILL must verify");
+                assert_eq!(spec.spells.combat_dooms, 1);
+            }
+            _ => panic!("expected post-Absorb banner-cap ImpendingDoom TARGET_KILL witness"),
+        }
+
+        // 4. `#1620 M6.1` exactness: `SoulCatcher(1)` + `1x ImpendingDoom` + `*` ONLY (no lethal dmg):
+        //    MUST be REFUTED for `TARGET_KILL` (because `*` strips doom and SC bounces to reinforcements!).
+        let mut s_sc_star = make_base(roster, &[(SpellId::ImpendingDoom, 1)], 2);
+        let c_n0_adj = idx(1, 0);
+        let c_chip = idx(2, 0);
+        s_sc_star.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER); // `*` attacker
+        s_sc_star.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s_sc_star.cells[c_n0_adj as usize] = encode_cell(1, u_brute); // def 4, SC(1)
+        s_sc_star.cells[c_chip as usize] = encode_cell(0, u_grunt); // atk 1 (cannot deal 4!)
+        {
+            let est = s_sc_star.stats_for(1, u_brute);
+            let sp = s_sc_star.spells.as_deref_mut().unwrap();
+            sp.unit_durs[c_n0_adj as usize].apply_spell(&est, SpellId::SoulCatcher);
+            sp.has_any_dur = true;
+        }
+        let mut sat_star = TurnSat::new_with_spells(&s_sc_star, false);
+        assert!(
+            matches!(
+                sat_star.complete(&[Fix::Fate {
+                    cell: c_n0_adj,
+                    t: TARGET_KILL
+                }]),
+                SatResult::Refuted(_)
+            ),
+            "SoulCatcher(1) + 1x Doom + `*` routes to TARGET_UNSUMMON, NOT TARGET_KILL!"
+        );
+    }
+
+    /// Brute-force bounded atomic `Minions` DFS oracle for 3-way differential fuzzing (`#1617 M11.1`, `#1620 M10.7`).
+    fn dfs_can_realize(
+        base: &MinionsState,
+        want_enemy_fate: &[(u8, u8)],
+        want_friend_dest: &[(u8, u8)],
+        max_depth: usize,
+        node_budget: &mut usize,
+    ) -> bool {
+        fn check_done(
+            base: &MinionsState,
+            s: &MinionsState,
+            origin: &[u8; NUM_CELLS],
+            enemy_cur: &[u8; NUM_CELLS],
+            want_enemy_fate: &[(u8, u8)],
+            want_friend_dest: &[(u8, u8)],
+        ) -> bool {
+            for &(fc, want_d) in want_friend_dest {
+                if s.piece_at(want_d).is_none_or(|(sd, _)| sd != 0)
+                    || origin[want_d as usize] != fc
+                {
+                    return false;
+                }
+            }
+            let mut expected_uns = [0u8; NUM_BUYABLE];
+            for &(ec, want_f) in want_enemy_fate {
+                let cur_e = enemy_cur[ec as usize];
+                let alive = cur_e != NO_CELL && s.piece_at(cur_e).is_some_and(|(sd, _)| sd == 1);
+                match want_f {
+                    TARGET_STAY => {
+                        if !alive {
+                            return false;
+                        }
+                    }
+                    TARGET_KILL => {
+                        if alive {
+                            return false;
+                        }
+                    }
+                    TARGET_UNSUMMON => {
+                        if alive {
+                            return false;
+                        }
+                        if let Some((_, u)) = base.piece_at(ec) {
+                            if let Some(slot) = u.reinforcement_slot() {
+                                expected_uns[slot] += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for slot in 0..NUM_BUYABLE {
+                let got = s.reinforcements[1][slot].saturating_sub(base.reinforcements[1][slot]);
+                if got != expected_uns[slot] {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn rec(
+            base: &MinionsState,
+            s: &MinionsState,
+            origin: &[u8; NUM_CELLS],
+            enemy_cur: &[u8; NUM_CELLS],
+            want_enemy_fate: &[(u8, u8)],
+            want_friend_dest: &[(u8, u8)],
+            depth: usize,
+            budget: &mut usize,
+        ) -> bool {
+            if check_done(base, s, origin, enemy_cur, want_enemy_fate, want_friend_dest) {
+                return true;
+            }
+            if depth == 0 || *budget == 0 || s.winner != 0 {
+                return false;
+            }
+            *budget -= 1;
+            let moves = Minions::legal_moves(s);
+            for mv in moves {
+                match mv {
+                    MinionsMove::EndPhase
+                    | MinionsMove::Resign
+                    | MinionsMove::DiscardSpell { .. }
+                    | MinionsMove::PickSpell { .. }
+                    | MinionsMove::Exile { .. }
+                    | MinionsMove::Buy(_)
+                    | MinionsMove::Spawn { .. }
+                    | MinionsMove::SpawnTerrain { .. }
+                    | MinionsMove::PickNecro(_)
+                    | MinionsMove::CastSpell3 { .. } => continue,
+                    MinionsMove::CastSpell { spell, .. }
+                        if spell != SpellId::ManaWell
+                            && spell != SpellId::Repeat
+                            && !spell.is_cat1()
+                            && spell != SpellId::Trap
+                            && spell != SpellId::ImpendingDoom =>
+                    {
+                        continue;
+                    }
+                    MinionsMove::CastSpell2 { spell, .. }
+                        if !spell.is_cat1() && !spell.is_cat2a_disp() =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+                let mut next_origin = *origin;
+                let mut next_ecur = *enemy_cur;
+                match mv {
+                    MinionsMove::Move { .. } | MinionsMove::Cycle { .. } => {
+                        let moved: Vec<(u8, u8)> = mv
+                            .relocations()
+                            .map(|(f, t)| (origin[f as usize], t))
+                            .collect();
+                        for (f, _) in mv.relocations() {
+                            next_origin[f as usize] = NO_CELL;
+                        }
+                        for (o, t) in moved {
+                            next_origin[t as usize] = o;
+                        }
+                    }
+                    MinionsMove::CastSpell2 {
+                        spell,
+                        target,
+                        target2,
+                    } if spell.is_cat2a_disp() && (target2 as usize) < NUM_CELLS => {
+                        for cur in &mut next_ecur {
+                            if *cur == target {
+                                *cur = target2;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let next_s = Minions::apply(s, &mv);
+                if rec(
+                    base,
+                    &next_s,
+                    &next_origin,
+                    &next_ecur,
+                    want_enemy_fate,
+                    want_friend_dest,
+                    depth - 1,
+                    budget,
+                ) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let mut origin = [NO_CELL; NUM_CELLS];
+        let mut enemy_cur = [NO_CELL; NUM_CELLS];
+        for c in 0..NUM_CELLS as u8 {
+            if let Some((sd, _)) = base.piece_at(c) {
+                if sd == 0 {
+                    origin[c as usize] = c;
+                } else {
+                    enemy_cur[c as usize] = c;
+                }
+            }
+        }
+        rec(
+            base,
+            base,
+            &origin,
+            &enemy_cur,
+            want_enemy_fate,
+            want_friend_dest,
+            max_depth,
+            node_budget,
+        )
+    }
+
+    /// 3-Way Rust Differential Fuzz Suite (`#1617 M11.1` & `#1620 M10.7`):
+    /// compares `legal::decide` vs `TurnSat::new_with_spells` vs brute-force atomic `Minions` DFS
+    /// across randomized Wave 4 + Wave 5 + Wave 6 mini-boards, asserting **0 false Rejects** and
+    /// **100% `sat::verify` / `Minions::is_legal` soundness**!
+    #[test]
+    fn w456_three_way_diff_fuzz_legal_sat_vs_dfs() {
+        let roster = standard_w456_roster();
+        let mut rng = ChaCha8Rng::seed_from_u64(0x456F_0022);
+        let arena = [
+            idx(2, 2),
+            idx(3, 2),
+            idx(2, 3),
+            idx(3, 3),
+            idx(4, 3),
+            idx(3, 4),
+            idx(4, 4),
+        ];
+        let units_pool = [
+            Unit::slot(0), // grunt
+            Unit::slot(1), // brute
+            Unit::slot(3), // flurry4
+            Unit::slot(4), // pers4
+            Unit::slot(5), // sorc
+            Unit::slot(6), // runner
+        ];
+        let spells_pool = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::CriticalHit,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::IntoTheVoid,
+            SpellId::Repeat,
+            SpellId::ImpendingDoom,
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::ForceBack,
+            SpellId::WildCard,
+            SpellId::Trap,
+            SpellId::ManaWell,
+        ];
+        let w5_banners = [
+            SpellId::Taunt,
+            SpellId::Sticky,
+            SpellId::Absorb,
+            SpellId::Undying,
+            SpellId::SoulCatcher,
+        ];
+
+        let mut total_queries = 0usize;
+        let mut sat_accepts = 0usize;
+        let mut legal_accepts = 0usize;
+        let mut dfs_found = 0usize;
+
+        for case in 0..80usize {
+            let mut used = 0u128;
+            let n0 = idx(0, 0);
+            let n1 = idx(6, 6);
+            let mut hand_vec = Vec::new();
+            let n_cards = rng.gen_range(1..=3);
+            for _ in 0..n_cards {
+                let sp = spells_pool[rng.gen_range(0..spells_pool.len())];
+                if let Some(e) = hand_vec.iter_mut().find(|(s, _)| *s == sp) {
+                    e.1 += 1;
+                } else {
+                    hand_vec.push((sp, 1u8));
+                }
+            }
+            let mana = rng.gen_range(0..=3) as i8;
+            let mut s = make_base(roster, &hand_vec, mana);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+
+            let n_friends = rng.gen_range(1..=2);
+            let n_enemies = rng.gen_range(1..=2);
+            let mut f_cells = Vec::new();
+            let mut e_cells = Vec::new();
+
+            for _ in 0..n_friends {
+                let mut c = arena[rng.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                let u = units_pool[rng.gen_range(0..units_pool.len())];
+                s.cells[c as usize] = encode_cell(0, u);
+                f_cells.push(c);
+            }
+            for _ in 0..n_enemies {
+                let mut c = arena[rng.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                let u = units_pool[rng.gen_range(0..units_pool.len())];
+                s.cells[c as usize] = encode_cell(1, u);
+                // Randomly attach 0..=2 Wave-5 defender banners.
+                let nb = rng.gen_range(0..=2);
+                if nb > 0 {
+                    let est = s.stats_for(1, u);
+                    let sp = s.spells.as_deref_mut().unwrap();
+                    for _ in 0..nb {
+                        let b = w5_banners[rng.gen_range(0..w5_banners.len())];
+                        sp.unit_durs[c as usize].apply_spell(&est, b);
+                    }
+                    sp.has_any_dur = true;
+                }
+                e_cells.push(c);
+            }
+
+            let root = Root::new(&s);
+            let mut sat = TurnSat::new_with_spells(&s, false);
+
+            // Pick a target fate assignment for the arena enemies.
+            for &fate in &[TARGET_KILL, TARGET_UNSUMMON] {
+                total_queries += 1;
+                let target_e = e_cells[0];
+                let mut spec = TurnSpec::empty();
+                spec.targets[target_e as usize] = fate;
+                let fated = [target_e];
+                let q = query_from_exile(&root, &spec, &fated, &[], false);
+                let fixes = [Fix::Fate {
+                    cell: target_e,
+                    t: fate,
+                }];
+
+                let dec = decide(&root, &q);
+                let sat_res = sat.complete(&fixes);
+
+                // Soundness check 1: every `Verdict::Accept` must be 100% legal!
+                if let Verdict::Accept(ref p) = dec {
+                    legal_accepts += 1;
+                    let mut sim = s.clone();
+                    for mv in &p.actions {
+                        assert!(
+                            Minions::is_legal(&sim, mv),
+                            "case {case}: legal::decide emitted illegal move {mv:?}"
+                        );
+                        sim = Minions::apply(&sim, mv);
+                    }
+                }
+                // Soundness check 2: every `SatResult::Witness` must pass `sat::verify`!
+                if let SatResult::Witness(ref w, ref order) = sat_res {
+                    sat_accepts += 1;
+                    verify(&s, w, order).unwrap_or_else(|e| {
+                        panic!("case {case}: TurnSat::new_with_spells failed sat::verify: {e}")
+                    });
+                }
+
+                // Completeness check: if `legal::decide` returned `Reject`, brute-force DFS
+                // MUST NOT find a legal realization (0 false Rejects!).
+                if matches!(dec, Verdict::Reject(_)) {
+                    let mut budget = 600usize;
+                    let found = dfs_can_realize(&s, &[(target_e, fate)], &[], 5, &mut budget);
+                    assert!(
+                        !found,
+                        "case {case}: FALSE REJECT from legal::decide for fate={fate} on enemy {target_e}!"
+                    );
+                } else {
+                    let mut budget = 250usize;
+                    if dfs_can_realize(&s, &[(target_e, fate)], &[], 4, &mut budget) {
+                        dfs_found += 1;
+                    }
+                }
+            }
+        }
+        assert!(total_queries >= 160);
+        assert!(sat_accepts > 0 && legal_accepts > 0 && dfs_found > 0);
+    }
+
+    #[test]
+    fn w456_regression_b4_b5_b6_b10() {
+        let roster = standard_w456_roster();
+        let u_grunt = Unit::slot(0); // atk 1, def 3
+        let u_flurry = Unit::slot(3); // flurry 4, def 3
+        let u_pers4 = Unit::slot(4); // persistent, def 4
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+
+        // B4a: `2x Unsummon` kills a damaged `Persistent` enemy (def 4, init dmg 2 -> need 2).
+        {
+            let mut s = make_base(roster, &[(SpellId::Unsummon, 2)], 0);
+            let c_e = idx(3, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_e as usize] = encode_cell(1, u_pers4);
+            s.set_damage_on(c_e, 2); // 2 HP left
+            let mut sat = TurnSat::new_with_spells(&s, false);
+            let fixes = [Fix::Fate {
+                cell: c_e,
+                t: TARGET_KILL,
+            }];
+            match sat.complete(&fixes) {
+                SatResult::Witness(spec, order) => {
+                    verify(&s, &spec, &order).expect("B4a 2x Unsummon vs Persistent must verify");
+                    assert_eq!(spec.spells.combat_cards[SpellId::Unsummon.index()], 2);
+                }
+                _ => panic!("B4a: expected Witness for 2x Unsummon vs Persistent"),
+            }
+        }
+
+        // B4b: Undamaged `SoulCatcher(1)` (def 3) + Flurry(4) + CriticalHit + ImpendingDoom ->
+        // must produce a verified `TARGET_KILL` witness (no premature lethal or Flurry+Crit bug).
+        {
+            let mut s = make_base(
+                roster,
+                &[(SpellId::ImpendingDoom, 1), (SpellId::CriticalHit, 1)],
+                2,
+            );
+            let c_f = idx(3, 2);
+            let c_e = idx(3, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_f as usize] = encode_cell(0, u_flurry);
+            s.cells[c_e as usize] = encode_cell(1, u_grunt); // def 3
+            {
+                let est = s.stats_for(1, u_grunt);
+                let sp = s.spells.as_deref_mut().unwrap();
+                sp.unit_durs[c_e as usize].apply_spell(&est, SpellId::SoulCatcher);
+                sp.has_any_dur = true;
+            }
+            let mut sat = TurnSat::new_with_spells(&s, false);
+            let fixes = [Fix::Fate {
+                cell: c_e,
+                t: TARGET_KILL,
+            }];
+            match sat.complete(&fixes) {
+                SatResult::Witness(spec, order) => {
+                    verify(&s, &spec, &order).expect("B4b Flurry + Doom on SC(1) must verify");
+                    assert_eq!(spec.spells.combat_dooms, 1);
+                }
+                _ => panic!("B4b: expected Witness for Flurry+Doom SC(1)"),
+            }
+        }
+
+        // B5: Wave-5 Flurry(4) hitting a Taunt enemy (`sub[1]`, 1 HP) and non-taunt `e_b3`
+        // (`sub[3]`, 4 HP -> needs 3 flurry + 1 Cleave = 4!) CANNOT cast Cleave on `e_b3`
+        // because `e_b3` is its only non-taunt target -> must be Refuted!
+        {
+            let mut s = make_base(roster, &[(SpellId::Cleave, 1)], 1);
+            let c_f = idx(3, 3);
+            let c_taunt = idx(3, 2); // Taunt, 1 HP left -> 1 flurry dmg kills it (sub[1])
+            let c_eb3 = idx(4, 3); // non-taunt, def 4 -> needs 3 flurry + 1 Cleave = 4!
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_f as usize] = encode_cell(0, u_flurry); // flurry 4
+            s.cells[c_taunt as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(c_taunt, 2); // 1 HP left
+            s.cells[c_eb3 as usize] = encode_cell(1, u_pers4); // 4 HP left
+            {
+                let est = s.stats_for(1, u_grunt);
+                let sp = s.spells.as_deref_mut().unwrap();
+                sp.unit_durs[c_taunt as usize].apply_spell(&est, SpellId::Taunt);
+                sp.has_any_dur = true;
+            }
+            let mut sat = TurnSat::new_with_spells(&s, false);
+            let fixes = [
+                Fix::Fate {
+                    cell: c_taunt,
+                    t: TARGET_KILL,
+                },
+                Fix::Fate {
+                    cell: c_eb3,
+                    t: TARGET_KILL,
+                },
+            ];
+            match sat.complete(&fixes) {
+                SatResult::Witness(spec, order) => {
+                    verify(&s, &spec, &order)
+                        .expect("B5: if Witness returned, it MUST pass sat::verify");
+                    panic!("B5: Flurry must hit Taunt before non-taunt e_b3 so Cleave on e_b3 is illegal");
+                }
+                SatResult::Refuted(_) => {}
+                _ => panic!("B5: expected Refuted"),
+            }
+        }
+
+        // B6: `WildCard` / `Trap` in hand must NEVER falsely block or prune Cat-1 `[Dismember: 1]`
+        // in `enumerate_combat_pareto`!
+        {
+            let mut s = make_base(
+                roster,
+                &[(SpellId::Trap, 1), (SpellId::WildCard, 1), (SpellId::Dismember, 1)],
+                3,
+            );
+            let c_e = idx(3, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_e as usize] = encode_cell(1, u_grunt); // def 3
+            s.set_damage_on(c_e, 2); // 1 HP left: Trap(1M), WildCard(1M), Dismember(1M) all kill!
+            let fixes = [Fix::Fate {
+                cell: c_e,
+                t: TARGET_KILL,
+            }];
+            let plans = enumerate_combat_pareto(&s, &fixes, false);
+            let has_dismember = plans
+                .iter()
+                .any(|p| p.combat_cards[SpellId::Dismember.index()] == 1);
+            assert!(
+                has_dismember,
+                "B6: Trap/WildCard must NEVER falsely block or prune [Dismember: 1] from Pareto!"
+            );
+        }
+
+        // N1: Exiling plain, `SoulCatcher`, and `Undying` doomed friendly units in `TurnSat`
+        // must all return verified `Witness`es freeing the hex (emitting 2x Exile for `Undying`)!
+        for extra_banner in [None, Some(SpellId::SoulCatcher), Some(SpellId::Undying)] {
+            let mut s = make_base(roster, &[(SpellId::Fester, 1)], 0);
+            let c_f = idx(3, 2);
+            let c_a = idx(2, 2);
+            let c_e = idx(3, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_f as usize] = encode_cell(0, u_grunt);
+            s.cells[c_a as usize] = encode_cell(0, u_grunt);
+            s.cells[c_e as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(c_e, 1); // 2 HP left
+            for &nb in &[idx(2, 3), idx(4, 2), idx(4, 3), idx(2, 4), idx(3, 4)] {
+                s.water |= bit(nb);
+            }
+            {
+                let est = s.stats_for(0, u_grunt);
+                let sp = s.spells.as_deref_mut().unwrap();
+                sp.unit_durs[c_f as usize].apply_spell(&est, SpellId::ImpendingDoom);
+                if let Some(b) = extra_banner {
+                    sp.unit_durs[c_f as usize].apply_spell(&est, b);
+                }
+                sp.has_any_dur = true;
+            }
+            let mut sat = TurnSat::new_with_spells(&s, true);
+            let fixes = [
+                Fix::Fate {
+                    cell: c_e,
+                    t: TARGET_KILL,
+                },
+                Fix::Move {
+                    cell: c_f,
+                    k: MOVE_EXILE,
+                },
+                Fix::Move {
+                    cell: c_a,
+                    k: offset_index(c_a, c_f).unwrap(),
+                },
+            ];
+            match sat.complete(&fixes) {
+                SatResult::Witness(spec, order) => {
+                    verify(&s, &spec, &order).unwrap_or_else(|e| {
+                        panic!("N1 doomed exile ({extra_banner:?}) failed sat::verify: {e}")
+                    });
+                    let exile_cnt = order
+                        .iter()
+                        .filter(|m| matches!(m, MinionsMove::Exile { .. }))
+                        .count();
+                    if extra_banner == Some(SpellId::Undying) {
+                        assert_eq!(exile_cnt, 2, "N1: doomed Undying must emit 2 Exile moves");
+                    } else {
+                        assert_eq!(exile_cnt, 1);
+                    }
+                }
+                _ => panic!("N1: expected Witness for doomed friendly exile ({extra_banner:?})"),
+            }
+        }
     }
 }

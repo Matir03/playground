@@ -29,6 +29,9 @@ use std::sync::OnceLock;
 use super::*;
 use crate::assign::{hall_violated, Attacker};
 use crate::map::cell_name;
+use crate::sat::{
+    has_any_combat_or_disp_spell, has_combat_spells, verify as sat_verify, Fix, SatResult, TurnSat,
+};
 use crate::turn::{move_dest_opt, offset_index, MOVE_EXILE};
 
 pub(super) enum Plan {
@@ -165,6 +168,10 @@ pub(super) fn plan_realize_scaled_exile(
     scale: u32,
     allow_exile: bool,
 ) -> Plan {
+    // Wave 5 (`#1611 §4.3`, `#1620 M3`): delegate Wave-5 enemy trigger boards to `TurnSat`.
+    if base.has_any_enemy_w5_trigger() {
+        return Plan::Unknown;
+    }
     let mut friends = CellList::new();
     let mut enemies = CellList::new();
     for c in 0..NUM_CELLS as u8 {
@@ -186,7 +193,7 @@ pub(super) fn plan_realize_scaled_exile(
         }
         let _ = base.piece_at(f).expect("friend");
         if base.can_move_piece(f) {
-            let st = base.effective_stats_at(f);
+            let st = base.unsticky_stats_at(f);
             let pass = if st.flying { FULL } else { FULL & !base.water };
             reach_area |= reachable(bit(f), st.speed, pass);
         }
@@ -279,6 +286,38 @@ pub(super) fn plan_realize_scaled_exile(
             }
         }
     }
+    // Wave 4/5/6 (`#1617 M2.1`): when `base` holds any combat or displacement spell, NEVER prune
+    // from pure-unit impossibility; route through `TurnSat::new_with_spells` and downgrade any
+    // pure-unit `Impossible` to `Unknown`.
+    if has_any_combat_or_disp_spell(base) {
+        if has_combat_spells(base) {
+            let mut fixes: Vec<Fix> = Vec::with_capacity(enemies.len() + friends.len());
+            for &e in enemies.iter() {
+                if has(fated, e) {
+                    fixes.push(Fix::Fate {
+                        cell: e,
+                        t: spec.targets[e as usize],
+                    });
+                }
+            }
+            for &f in friends.iter() {
+                if has(decided, f) {
+                    fixes.push(Fix::Move {
+                        cell: f,
+                        k: spec.moves[f as usize],
+                    });
+                }
+            }
+            let mut sat = TurnSat::new_with_spells(base, allow_exile);
+            if let SatResult::Witness(w, order) = sat.complete(&fixes) {
+                if sat_verify(base, &w, &order).is_ok() {
+                    exact_cache_put(base, &w, &order);
+                    return Plan::Found(w);
+                }
+            }
+        }
+        return Plan::Unknown;
+    }
     if b.incomplete {
         Plan::Unknown
     } else {
@@ -336,7 +375,7 @@ fn kill_sets(
             let mut combos: usize = 1;
             for (j, &i) in idx.iter().enumerate() {
                 let e = filt_extras[i];
-                let uns = !base.effective_stats_at(e).persistent && unsummoner;
+                let uns = base.can_enemy_have_unsummon_fate(e) && unsummoner;
                 can_unsummon[j] = uns;
                 if uns {
                     combos = combos.saturating_mul(2);
@@ -1072,7 +1111,7 @@ fn relocate(
     }
     b.nodes -= 1;
     let f = displaced[pos];
-    let st = base.effective_stats_at(f);
+    let st = base.unsticky_stats_at(f);
     if base.can_move_piece(f) {
         let pass = if st.flying {
             FULL
@@ -1154,7 +1193,7 @@ fn relocate(
 /// marks the plan search incomplete.
 fn verify(
     base: &MinionsState,
-    w: &TurnSpec,
+    w: &mut TurnSpec,
     friends: &[u8],
     enemies: &[u8],
     b: &mut Budget,
@@ -1184,8 +1223,9 @@ fn verify(
                 return false;
             }
             b.legal_verifies += 1;
-            if let Some((_, path)) = construct_only_exile(base, w, enemies, friends, b.allow_exile)
+            if let Some((wit, path)) = construct_only_exile(base, w, enemies, friends, b.allow_exile)
             {
+                w.spells = wit.spells;
                 exact_cache_put(base, w, &path);
                 return true;
             }
@@ -1197,7 +1237,8 @@ fn verify(
     if legal_on() {
         if b.verified < caps.verify_deep {
             match legal_check_exile(base, w, enemies, friends, b.allow_exile) {
-                Some(Ok((_, path))) => {
+                Some(Ok((wit, path))) => {
+                    w.spells = wit.spells;
                     exact_cache_put(base, w, &path);
                     return true;
                 }
@@ -1206,8 +1247,9 @@ fn verify(
             }
         } else if b.legal_verifies < VERIFY_LEGAL_CAP {
             b.legal_verifies += 1;
-            if let Some((_, path)) = construct_only_exile(base, w, enemies, friends, b.allow_exile)
+            if let Some((wit, path)) = construct_only_exile(base, w, enemies, friends, b.allow_exile)
             {
+                w.spells = wit.spells;
                 exact_cache_put(base, w, &path);
                 return true;
             }
