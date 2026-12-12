@@ -2149,6 +2149,10 @@ const PFLAG_EVER: u8 = 1 << 2;
 /// `STEPS_DEFER`: the commitments are known to complete (a legal turn was reached through this
 /// node, or the exact prefix check passed), so dead-end resolution stops here.
 const PFLAG_VALID: u8 = 1 << 3;
+/// Node died undecided, invalid, or via a joint-stage failure (never a `Fates`/`Moves` SAT
+/// refutation): propagates across cascades and survives state eviction so no ancestor pushes a
+/// false nogood.
+const PFLAG_NO_NOGOOD: u8 = 1 << 4;
 
 pub struct LNode {
     pub key: Key,
@@ -2206,7 +2210,7 @@ pub struct LNode {
     pub stage: Stage,
     pub kind: Kind,
     pub flipped: bool,
-    /// Packed private flags: `PFLAG_WIT_SET | PFLAG_PINNED | PFLAG_EVER | PFLAG_VALID`.
+    /// Packed private flags: `PFLAG_WIT_SET | PFLAG_PINNED | PFLAG_EVER | PFLAG_VALID | PFLAG_NO_NOGOOD`.
     pflags: u8,
     /// (2026-11-09, async prepare) Its prepare is out on a worker ([`Need::Prepare`]): kids not filled yet.
     pub prep_wait: bool,
@@ -2500,6 +2504,20 @@ impl LNode {
             self.pflags |= PFLAG_VALID;
         } else {
             self.pflags &= !PFLAG_VALID;
+        }
+    }
+
+    #[inline]
+    fn no_nogood(&self) -> bool {
+        (self.pflags & PFLAG_NO_NOGOOD) != 0
+    }
+
+    #[inline]
+    fn set_no_nogood(&mut self, v: bool) {
+        if v {
+            self.pflags |= PFLAG_NO_NOGOOD;
+        } else {
+            self.pflags &= !PFLAG_NO_NOGOOD;
         }
     }
 
@@ -5335,6 +5353,18 @@ fn necro_kill_only(start: &StepState) -> Option<StepState> {
     necro_kill(start).ok()
 }
 
+/// Exact mover-POV terminal score for `s`, matching [`Lattice::new`] (`is_terminal()` or
+/// immediate match-point `necro_kill`, excluding `Stage::PickNecro`).
+pub(crate) fn step_terminal_value(s: &StepState) -> Option<f32> {
+    if s.is_terminal() {
+        Some(s.terminal_value())
+    } else if s.stage == Stage::PickNecro {
+        None
+    } else {
+        necro_kill_only(s).map(|end| for_root(s, &end, end.terminal_value()))
+    }
+}
+
 fn necro_kill_inner(start: &StepState) -> StdResult<StepState, StepState> {
     let owned;
     let s = if start.is_lazy_turn() {
@@ -7300,9 +7330,11 @@ impl Lattice {
         if s.is_terminal() {
             node.value = Some(for_root(&self.start, s, s.terminal_value()));
             node.terminal = true;
-        } else if let Some(end) = necro_kill_only(s) {
-            node.value = Some(for_root(&self.start, &end, end.terminal_value()));
-            node.terminal = true;
+        } else if !(self.spell_worlds.len() > 1 && s.has_pre_done()) {
+            if let Some(end) = necro_kill_only(s) {
+                node.value = Some(for_root(&self.start, &end, end.terminal_value()));
+                node.terminal = true;
+            }
         }
     }
 
@@ -7682,13 +7714,14 @@ impl Lattice {
         self.nodes[p as usize].kids[k].node = id;
         if self.nodes[id as usize].kind == Kind::Dead {
             // Reached another way and refuted already: this kid is dead too.
-            let is_invalid = self.nodes[id as usize]
-                .st
-                .as_ref()
-                .is_some_and(|s| s.invalid);
+            let is_no_ng = self.nodes[id as usize].no_nogood()
+                || self.nodes[id as usize]
+                    .st
+                    .as_ref()
+                    .is_some_and(|s| s.invalid);
             let mut stack = Vec::new();
             self.drop_kid(p, k, &mut stack);
-            if is_invalid && !stack.is_empty() {
+            if is_no_ng && !stack.is_empty() {
                 self.no_nogood = Some(p);
             }
             KSITE.with(|c| c.set(1));
@@ -7728,12 +7761,19 @@ impl Lattice {
         ));
         let pk_opt = PcbNodeKey::from_state(&st, kind, self.use_pcb, self.start_necro_orig);
         let sk_opt = SpellNodeKey::from_state(&st, kind, self.start.base.spells_enabled);
-        let existing = self.get_joint_node(&key, cs_id, pk_opt.as_ref(), sk_opt.as_ref());
+        let existing = if kind == Kind::Dead {
+            None
+        } else {
+            self.get_joint_node(&key, cs_id, pk_opt.as_ref(), sk_opt.as_ref())
+        };
         let id = match existing {
             Some(id) => id,
             None => {
                 let mut node = LNode::new(key, st, kind);
                 node.cs_id = cs_id;
+                if kind == Kind::Dead {
+                    node.set_no_nogood(true);
+                }
                 if kind == Kind::Sink {
                     self.sink_value(&mut node);
                     self.stats.sinks += 1;
@@ -7741,7 +7781,9 @@ impl Lattice {
                 let id = self.nodes.len() as u32;
                 self.push_node(node);
                 tally_add_signed(TALLY_LIVE + 1, 1);
-                self.register_node_index(id, key, cs_id, pk_opt, sk_opt);
+                if kind != Kind::Dead {
+                    self.register_node_index(id, key, cs_id, pk_opt, sk_opt);
+                }
                 id
             }
         };
@@ -9240,6 +9282,7 @@ impl Lattice {
             var_of: self.var_of,
             n_fm: self.n_fm,
             canon_spawns: self.canon_spawns,
+            multi_spell_worlds: self.spell_worlds.len() > 1,
         }))
     }
 
@@ -9267,12 +9310,19 @@ impl Lattice {
         ));
         let pk_opt = PcbNodeKey::from_state(&st, kind, self.use_pcb, self.start_necro_orig);
         let sk_opt = SpellNodeKey::from_state(&st, kind, self.start.base.spells_enabled);
-        let existing = self.get_joint_node(&key, cs_id, pk_opt.as_ref(), sk_opt.as_ref());
+        let existing = if kind == Kind::Dead {
+            None
+        } else {
+            self.get_joint_node(&key, cs_id, pk_opt.as_ref(), sk_opt.as_ref())
+        };
         let id = match existing {
             Some(id) => id,
             None => {
                 let mut node = LNode::new(key, st, kind);
                 node.cs_id = cs_id;
+                if kind == Kind::Dead {
+                    node.set_no_nogood(true);
+                }
                 if kind == Kind::Sink {
                     node.value = value;
                     node.terminal = terminal;
@@ -9281,7 +9331,9 @@ impl Lattice {
                 let id = self.nodes.len() as u32;
                 self.push_node(node);
                 tally_add_signed(TALLY_LIVE + 1, 1);
-                self.register_node_index(id, key, cs_id, pk_opt, sk_opt);
+                if kind != Kind::Dead {
+                    self.register_node_index(id, key, cs_id, pk_opt, sk_opt);
+                }
                 id
             }
         };
@@ -9290,13 +9342,14 @@ impl Lattice {
             .push(&mut self.arena, (p, k));
         self.nodes[p as usize].kids[k as usize].node = id;
         if self.nodes[id as usize].kind == Kind::Dead {
-            let is_invalid = self.nodes[id as usize]
-                .st
-                .as_ref()
-                .is_some_and(|s| s.invalid);
+            let is_no_ng = self.nodes[id as usize].no_nogood()
+                || self.nodes[id as usize]
+                    .st
+                    .as_ref()
+                    .is_some_and(|s| s.invalid);
             let mut stack = Vec::new();
             self.drop_kid(p, k as usize, &mut stack);
-            if is_invalid && !stack.is_empty() {
+            if is_no_ng && !stack.is_empty() {
                 self.no_nogood = Some(p);
             }
             KSITE.with(|c| c.set(1));
@@ -10025,6 +10078,20 @@ impl Lattice {
         if self.start.base.spells_enabled && worlds.len() > 1 {
             self.spell_worlds = worlds;
             self.keep_sink_worlds = keep_sinks;
+            if self.nodes.len() == 1
+                && self.nodes[0].kind == Kind::Sink
+                && self.nodes[0].terminal
+                && self.nodes[0]
+                    .st
+                    .as_deref()
+                    .is_some_and(|s| !s.is_terminal() && s.has_pre_done())
+            {
+                // Root collapsed directly to a forced `pre_done` sink inside `Lattice::new`
+                // before `spell_worlds` were attached; clear the single-world `w_0` `necro_kill`
+                // short-circuit so all `K` paired worlds are evaluated by `feed_value_multi`.
+                self.nodes[0].value = None;
+                self.nodes[0].terminal = false;
+            }
         } else {
             self.spell_worlds.clear();
             self.keep_sink_worlds = false;
@@ -10099,8 +10166,13 @@ impl Lattice {
         };
         let mut full_acc = 0u128;
         let mut pos_acc = 0u128;
+        let mut all_term = true;
         for (wi, (s_k, out_k)) in ws.iter().zip(outs.iter()).enumerate() {
-            let mv_k = if self.use_match_equity {
+            let term_k = step_terminal_value(s_k);
+            all_term &= term_k.is_some();
+            let mv_k = if let Some(tv) = term_k {
+                tv
+            } else if self.use_match_equity {
                 match_equity_state(&s_k.base.state, out_k.v)
             } else {
                 out_k.v
@@ -10133,6 +10205,9 @@ impl Lattice {
         node.busy = false;
         if node.value.is_none() {
             node.value = Some(v_mean);
+        }
+        if all_term {
+            node.terminal = true;
         }
         if !self.keep_sink_worlds {
             node.state_mut().clear_pre_done();
@@ -10691,12 +10766,23 @@ impl Lattice {
                     // `path_to` (inner nodes only -- the target sink ends a path).
                     self.taken_nodes.insert(x);
                 }
-                let nd = &self.nodes[x as usize];
                 // No completion: every node including these commitments is dead.
-                let undecided = self.no_nogood == Some(x);
-                if undecided {
+                let mut undecided = self.no_nogood == Some(x)
+                    || self.nodes[x as usize].no_nogood()
+                    || self.nodes[x as usize].stage.is_joint_stage();
+                if self.no_nogood == Some(x) {
                     self.no_nogood = None;
                 }
+                if !undecided && self.nodes[x as usize].kind == Kind::Inner {
+                    undecided = self.nodes[x as usize]
+                        .kids
+                        .iter()
+                        .any(|k| k.node != NONE && self.nodes[k.node as usize].no_nogood());
+                }
+                if undecided {
+                    self.nodes[x as usize].set_no_nogood(true);
+                }
+                let nd = &self.nodes[x as usize];
                 if !was_taken
                     && !undecided
                     && nd.kind == Kind::Inner
@@ -20243,6 +20329,7 @@ pub struct ChildJob {
     var_of: [u8; NUM_CELLS],
     n_fm: usize,
     canon_spawns: bool,
+    multi_spell_worlds: bool,
 }
 
 /// A kid's node as [`Lattice::make_child`] makes it: key, state, kind, and a sink's value and terminal flag.
@@ -20350,9 +20437,11 @@ pub fn child_compute(j: &ChildJob) -> ChildOut {
         if st.is_terminal() {
             value = Some(flip(&st, st.terminal_value()));
             terminal = true;
-        } else if let Some(end) = necro_kill_only(&st) {
-            value = Some(flip(&end, end.terminal_value()));
-            terminal = true;
+        } else if !(j.multi_spell_worlds && st.has_pre_done()) {
+            if let Some(end) = necro_kill_only(&st) {
+                value = Some(flip(&end, end.terminal_value()));
+                terminal = true;
+            }
         }
     }
     Ok(ChildNode {
@@ -31394,9 +31483,10 @@ mod spells_wave3456_lattice_tests {
 
 #[cfg(test)]
 mod spell_convergence_rooted_tests {
-    use super::{Kid, Kind, LNode, Lattice, Rooted, RootedParams};
-    use crate::game::{encode_cell, MinionsState};
+    use super::{ChildNode, Kid, Kind, LNode, Lattice, Rooted, RootedParams, NONE};
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, WAVE6_SPELL_MASK};
     use crate::steps::{PooledState, Stage, StepState};
     use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
 
@@ -31510,5 +31600,212 @@ mod spell_convergence_rooted_tests {
                 "stage {stage:?} total descents must equal stage_cap {expected_cap}"
             );
         }
+    }
+
+    #[test]
+    fn dead_joint_stage_child_never_poisons_index_or_kills_root() {
+        // Bug 2 regression: Wave 6 (use_pcb=true) board with 2 unkillable non-necro enemies
+        // (v0, v1 each only have TARGET_STAY) and 1 non-combat friend so K = {v0:0, v1:0} enters
+        // PostCombatBoard before all n_fm variables are set.
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 2;
+        s.spawn_locked = false;
+        s.money = [4, 4];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(1, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[idx(8, 9) as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[idx(9, 8) as usize] = encode_cell(1, Unit::ZOMBIE);
+        let mut sp = SpellState::empty_hands(WAVE6_SPELL_MASK, true, 0x1234_5678_9ABC_DEF0);
+        sp.mana = 2;
+        sp.cold_mut().hands[0][SpellId::Shield.index()] = 1;
+        sp.cold_mut().offered = None;
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+
+        let st = StepState::begin(&s, 77);
+        let mut lat = Lattice::new(st).unwrap();
+        assert!(lat.terminal.is_none());
+        assert!(lat.use_pcb);
+        assert!(lat.prepare(0).unwrap());
+        assert_eq!(lat.nodes[0].stage, Stage::Fates);
+        assert_eq!(lat.nodes[0].kids.len(), 2, "2 unkillable enemies -> 2 forced STAY kids");
+
+        // Path 1: root -> v0=STAY -> v1=STAY enters Stage::PostCombatBoard (`m`) with key K.
+        let a = lat.child(0, 0).unwrap();
+        assert!(lat.prepare(a).unwrap());
+        let m = lat.child(a, 0).unwrap();
+        assert_eq!(lat.nodes[m as usize].stage, Stage::PostCombatBoard);
+        assert!(lat.prepare(m).unwrap());
+        assert!(lat.nodes[m as usize].kids.len() >= 2);
+        let key_k = lat.nodes[m as usize].key;
+
+        // Simulate one invalid (Kind::Dead) child under joint-stage node `m` via `child_done`
+        // (same codepath as B9b / PCB invalid kid). It MUST NOT poison `lat.index[key_k]`.
+        let mut bad_st = lat.nodes[m as usize].state().clone();
+        bad_st.invalid = true;
+        let bad_kid_idx = (lat.nodes[m as usize].kids.len() - 1) as u16;
+        lat.child_done(
+            m,
+            bad_kid_idx,
+            Ok(ChildNode {
+                key: key_k,
+                st: PooledState::new(bad_st),
+                kind: Kind::Dead,
+                value: None,
+                terminal: false,
+            }),
+        )
+        .unwrap();
+        assert!(
+            lat.index.get(&lat.nodes, &key_k).is_none(),
+            "dead joint-stage child must never be registered in lat.index at ancestor key K"
+        );
+        assert_eq!(lat.nodes[0].kind, Kind::Inner);
+
+        // Path 2: root -> v1=STAY (`b`), then `prepare(b)` + `prune_dead_kids(b)` + `child(b, 0)`.
+        // Before the fix, `prune_dead_kids(b)` saw the poisoned Dead node at `key_k`, killed `b`,
+        // cascaded to root 0 with `!taken_any`, and failed with "the lattice's root is a dead end"!
+        let b = lat.child(0, 1).unwrap();
+        assert!(lat.prepare(b).unwrap());
+        assert!(
+            lat.prune_dead_kids(b).unwrap(),
+            "prune_dead_kids(b) must not kill legal Fates->PostCombatBoard transition"
+        );
+        assert_eq!(lat.nodes[0].kind, Kind::Inner);
+        let m2 = lat.child(b, 0).unwrap();
+        assert_eq!(
+            m2, m,
+            "second ordering to key K must transpose cleanly to the live PostCombatBoard node"
+        );
+        assert_eq!(lat.nodes[m2 as usize].kind, Kind::Inner);
+        for ng in &lat.nogoods {
+            assert!(
+                !key_k.includes(ng),
+                "no nogood may subsume the legal PostCombatBoard key K"
+            );
+        }
+    }
+
+    #[test]
+    fn undecided_no_nogood_propagates_across_cascade_and_eviction() {
+        // Construct a 2-enemy board where root -> a (v0=STAY) -> c (v1=STAY) and root -> b (v1=STAY)
+        // share child `c` in `lat.index`. Killing `c` as undecided (`no_nogood = Some(c)`) must:
+        // 1. Propagate `no_nogood` to cascaded parent `a` (zero nogoods pushed).
+        // 2. Survive `evict_state(c)` so attaching `b -> c` later also pushes zero nogoods.
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 2;
+        s.spawn_locked = false;
+        s.money = [0, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(1, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[idx(8, 9) as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[idx(9, 8) as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[idx(7, 9) as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.prime_nw_hist();
+
+        let st = StepState::begin(&s, 91);
+        let mut lat = Lattice::new(st).unwrap();
+        assert!(lat.prepare(0).unwrap());
+        assert_eq!(lat.nodes[0].stage, Stage::Fates);
+        // Add a second dummy live choice on root so killing `a` and `b` doesn't kill root 0.
+        let v0 = lat.nodes[0].kids[0].var;
+        let v1 = lat.nodes[0].kids[1].var;
+        let v2 = lat.nodes[0].kids[2].var;
+        let _ = v2;
+        let a = lat.child(0, 0).unwrap();
+        assert!(lat.prepare(a).unwrap());
+        let b = lat.child(0, 1).unwrap();
+        assert!(lat.prepare(b).unwrap());
+        // Make `c` = {v0: 0, v1: 0} (still Stage::Fates because v2 is undecided!).
+        let k_v1_in_a = lat.nodes[a as usize]
+            .kids
+            .iter()
+            .position(|k| k.var == v1)
+            .unwrap();
+        let c = lat.child(a, k_v1_in_a).unwrap();
+        assert_eq!(lat.nodes[c as usize].stage, Stage::Fates);
+        assert!(lat.nodes[c as usize].kind == Kind::Inner);
+
+        // Give root extra live choices for v0 and v1 (keeping kids sorted by `(var, choice)` as
+        // `drop_kid` requires) so cascading to `a` and `b` stops below root.
+        let mut sorted_kids: Vec<Kid> = lat.nodes[0].kids.iter().copied().collect();
+        for v in [v0, v1] {
+            sorted_kids.push(Kid {
+                var: v,
+                choice: 1,
+                cell: 0,
+                dead: false,
+                logp: 0.0,
+                v: 0.5,
+                node: NONE,
+            });
+        }
+        sorted_kids.sort_by_key(|k| (k.var, k.choice));
+        lat.nodes[0].kids.clear();
+        for kid in sorted_kids {
+            lat.nodes[0].kids.push(&mut lat.arena, kid);
+        }
+        let k_a = lat.nodes[0]
+            .kids
+            .iter()
+            .position(|k| k.node == a)
+            .unwrap() as u16;
+        let k_b = lat.nodes[0]
+            .kids
+            .iter()
+            .position(|k| k.node == b)
+            .unwrap() as u16;
+        lat.nodes[a as usize].parents[0] = (0, k_a);
+        lat.nodes[b as usize].parents[0] = (0, k_b);
+
+        // Kill `c` as undecided -> cascades to kill `a` (since `c` was v1's only kid in `a`).
+        let ng_before = lat.nogoods.len();
+        lat.no_nogood = Some(c);
+        lat.kill(c).unwrap();
+        assert_eq!(lat.nodes[c as usize].kind, Kind::Dead);
+        assert_eq!(lat.nodes[a as usize].kind, Kind::Dead);
+        assert!(lat.nodes[c as usize].no_nogood());
+        assert!(lat.nodes[a as usize].no_nogood());
+        assert_eq!(
+            lat.nogoods.len(),
+            ng_before,
+            "undecided cascade must push 0 new nogoods"
+        );
+
+        // Simulate `LATTICE_EVICT`: evict `c.st` so `c.st` is `None`.
+        lat.evict_state(c);
+        assert!(lat.nodes[c as usize].st.is_none());
+
+        // Now link `b` -> `c` via `child` (transposition fast-path -> `attach_child` on evicted
+        // dead `c`) -> kills `b`, STILL pushing 0 new nogoods!
+        let k_v0_in_b = lat.nodes[b as usize]
+            .kids
+            .iter()
+            .position(|k| k.var == v0)
+            .unwrap();
+        let c2 = lat.child(b, k_v0_in_b).unwrap();
+        assert_eq!(c2, c);
+        assert_eq!(lat.nodes[b as usize].kind, Kind::Dead);
+        assert!(lat.nodes[b as usize].no_nogood());
+        assert_eq!(
+            lat.nogoods.len(),
+            ng_before,
+            "evicted undecided child must still propagate no_nogood through attach_child"
+        );
     }
 }

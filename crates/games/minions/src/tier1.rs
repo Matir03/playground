@@ -38,8 +38,8 @@ use crate::cdf::Dist;
 use crate::game::{match_equity_state, Minions, MinionsMove, MAX_TURNS};
 use crate::lattice::{
     keep_sink_trunks_at, necro_kill_min_rebate, resign_pareto_frontier, set_nnue_walk_tl,
-    set_spawn_inherit_tl, Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut,
-    NONE, T1_LATTICES,
+    set_spawn_inherit_tl, step_terminal_value, Cursor, ExpandOut, ExpandReq, Kind, Lattice,
+    LatticeEval, Need, ValueOut, NONE, T1_LATTICES,
 };
 use crate::lview::{decl_state, NET_SLOTS_V46};
 use crate::spells::SpellColdState;
@@ -2576,9 +2576,9 @@ impl Tier1 {
         }
         if recompute_term {
             for idx in 0..nodes.len() {
-                if nodes[idx].terminal.is_some() {
-                    let updated = if nodes[idx].state.is_terminal() {
-                        Some(nodes[idx].state.terminal_value())
+                if nodes[idx].terminal.is_some() && !nodes[idx].is_chance {
+                    let updated = if let Some(v) = step_terminal_value(&nodes[idx].state) {
+                        Some(v)
                     } else if let Some(v) = nodes[idx].lattice.as_ref().and_then(|l| l.terminal) {
                         Some(v)
                     } else {
@@ -2599,6 +2599,24 @@ impl Tier1 {
                     if let Some(v) = updated {
                         nodes[idx].terminal = Some(v);
                     }
+                }
+            }
+            for idx in 0..nodes.len() {
+                if nodes[idx].terminal.is_some()
+                    && nodes[idx].is_chance
+                    && !nodes[idx].children.is_empty()
+                {
+                    let sum: f64 = nodes[idx]
+                        .children
+                        .iter()
+                        .map(|&wk| {
+                            let wn = &nodes[wk as usize];
+                            edge_v(wn.same_side, f64::from(wn.terminal.unwrap_or(wn.q() as f32)))
+                        })
+                        .sum();
+                    let mean = (sum / (nodes[idx].children.len() as f64)).clamp(0.0, 1.0);
+                    nodes[idx].terminal = Some(mean as f32);
+                    nodes[idx].pm = Some(mean);
                 }
             }
         }
@@ -7538,10 +7556,6 @@ impl Tier1 {
         } else {
             edge_v(same_side, f64::from(value)) as f32
         };
-        let all_worlds_term = chance_worlds.as_ref().is_some_and(|(ws, _, _)| {
-            ws.iter()
-                .all(|w| w.base.winner != 0 || w.base.at_turn_cap())
-        });
         let id = self.nodes.len() as u32;
         let mut world_nodes: Vec<T1Node> = Vec::new();
         let mut world_ids: Vec<u32> = Vec::new();
@@ -7558,7 +7572,8 @@ impl Tier1 {
                 wst.ensure_turn_lists();
                 let wid = id + 1 + wi as u32;
                 let w_same = wst.flipped == parent_flipped;
-                let w_term = (wst.base.winner != 0 || wst.base.at_turn_cap()).then_some(wv);
+                let w_term = step_terminal_value(&wst);
+                let wv = w_term.unwrap_or(wv);
                 world_ids.push(wid);
                 world_nodes.push(T1Node {
                     state: BoxedState::new(wst),
@@ -7612,13 +7627,24 @@ impl Tier1 {
                 });
             }
         }
+        let all_worlds_term =
+            !world_nodes.is_empty() && world_nodes.iter().all(|w| w.terminal.is_some());
         let chance_mean = if !world_nodes.is_empty() {
             let sum: f64 = world_nodes.iter().map(T1Node::q_for_parent).sum();
             Some((sum / (world_nodes.len() as f64)).clamp(0.0, 1.0))
         } else {
             None
         };
-        let node_v = chance_mean.map_or(v, |m| m as f32);
+        let single_term = if is_chance {
+            None
+        } else if sn.terminal {
+            Some(v)
+        } else if t == 0 && self.root_spell_worlds.len() > 1 {
+            step_terminal_value(&state)
+        } else {
+            None
+        };
+        let node_v = chance_mean.map_or_else(|| single_term.unwrap_or(v), |m| m as f32);
         let node = T1Node {
             state: BoxedState::new(state),
             parent: t,
@@ -7627,7 +7653,7 @@ impl Tier1 {
             terminal: if is_chance {
                 all_worlds_term.then_some(node_v)
             } else {
-                sn.terminal.then_some(node_v)
+                single_term
             },
             n: 1,
             w: f64::from(node_v),
@@ -7861,7 +7887,7 @@ impl Tier1 {
         } else {
             CORE_KEY_RESIGN
         };
-        let terminal = state.is_terminal().then(|| state.terminal_value());
+        let terminal = step_terminal_value(&state);
         let parent_world_idx = self.nodes[t as usize].world_idx;
         let id = self.nodes.len() as u32;
         self.nodes.push(T1Node {
@@ -8060,8 +8086,15 @@ impl Tier1 {
                         SpecialTurn::Resign(pt.actions),
                     );
                     let mut wids = Vec::with_capacity(wstates.len());
+                    let mut all_w_term = !wstates.is_empty();
+                    let mut sum_w_term = 0.0f64;
                     for (wi, wst) in wstates.into_iter().enumerate() {
-                        let w_term = wst.is_terminal().then(|| wst.terminal_value());
+                        let w_term = step_terminal_value(&wst);
+                        if let Some(tv) = w_term {
+                            sum_w_term += edge_v(false, f64::from(tv));
+                        } else {
+                            all_w_term = false;
+                        }
                         let wid = self.nodes.len() as u32;
                         wids.push(wid);
                         self.nodes.push(T1Node {
@@ -8115,10 +8148,22 @@ impl Tier1 {
                             chance_rr: 0,
                         });
                     }
+                    if all_w_term {
+                        for &wid in &wids {
+                            let wn = &mut self.nodes[wid as usize];
+                            let tv = wn.terminal.expect("all worlds terminal");
+                            wn.n = 1;
+                            wn.w = f64::from(tv);
+                            wn.log = SmallLog::single((self.visits_done + 1, tv));
+                        }
+                    }
+                    let cn_term = all_w_term
+                        .then(|| (sum_w_term / (wids.len() as f64)).clamp(0.0, 1.0));
                     let cn = &mut self.nodes[cid as usize];
                     cn.is_chance = true;
                     cn.widen_done = true;
-                    cn.terminal = None;
+                    cn.terminal = cn_term.map(|m| m as f32);
+                    cn.pm = cn_term;
                     cn.turns_found = wids.len() as u32;
                     cn.children = wids;
                     self.nodes[t as usize].pending_synth.push(cid);
@@ -18244,15 +18289,19 @@ mod spell_chance_node_tests {
     use half::f16;
 
     use super::{edge_v, T1Params, Tier1};
+    use crate::bitboard::bit;
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::lattice::{
-        ExpandOut, ExpandReq, Kind, LNode, Lattice, LatticeEval, Pending, SinkTrunks, Trunk, ValueOut,
+        necro_kill, ExpandOut, ExpandReq, Kind, LNode, Lattice, LatticeEval, Pending, SinkTrunks,
+        Trunk, ValueOut,
     };
     use crate::map::{idx, rot, NUM_CELLS};
-    use crate::spells::{SpellColdState, SpellId, SpellState, NUM_SPELLS, WAVE1_SPELL_MASK};
+    use crate::spells::{
+        SpellColdState, SpellId, SpellState, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE6_SPELL_MASK,
+    };
     use crate::steps::{Stage, StepState};
     use crate::turn::realize;
-    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+    use crate::units::{TerrainKind, Unit, NECRO_BASIC, NECRO_DEADLY, NUM_BUYABLE};
 
     fn make_spell_duel_base(mana: i8) -> MinionsState {
         let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
@@ -18670,5 +18719,154 @@ mod spell_chance_node_tests {
             old_per_sink_bytes as f64 / new_per_sink_bytes as f64,
             root_trunks_bytes / 1024.0,
         );
+    }
+
+    #[test]
+    fn k_world_chance_node_spell_necro_kill_worlds() {
+        // Bug 1 regression: our Necro at (0, 0) is walled off by water at (0, 1)/(1, 1) and an
+        // active Flood terrain at (1, 0), while enemy Necro sits at (2, 0):
+        // - Without Normalize: enemy Necro cannot cross Flood -> non-terminal.
+        // - With Normalize: enemy clears Flood at (1, 0), steps (2, 0)->(1, 0), and one-shots
+        //   our Necro at (0, 0) -> immediate opponent spell-assisted `necro_kill`!
+        let mut base =
+            MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_DEADLY]);
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.water = bit(idx(0, 1)) | bit(idx(1, 1));
+        base.side = 0;
+        base.phase = PHASE_ATTACK;
+        base.turn = 2;
+        base.spawn_locked = false;
+        base.money = [0, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[idx(2, 0) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp = SpellState::empty_hands(WAVE6_SPELL_MASK, true, 0x5555_6666_7777_8888);
+        sp.mana = 0;
+        sp.terrains[TerrainKind::Flood.index()] = idx(1, 0);
+        sp.cold_mut().offered = None;
+        base.spells_enabled = true;
+        base.spells = Some(Box::new(sp));
+        base.prime_nw_hist();
+
+        let make_worlds = |lethal_flags: [bool; 4]| -> Vec<Arc<SpellColdState>> {
+            let base_cold = &base.spells.as_deref().unwrap().cold;
+            lethal_flags
+                .iter()
+                .enumerate()
+                .map(|(k, &lethal)| {
+                    let mut c = (**base_cold).clone();
+                    c.hands[1] = [0; NUM_SPELLS];
+                    if lethal {
+                        c.hands[1][SpellId::Normalize.index()] = 1;
+                        c.hands[1][SpellId::Shield.index()] = 2;
+                    } else {
+                        c.hands[1][SpellId::Shield.index()] = 3;
+                    }
+                    c.deck_seed = 0xA000_0000_0000_0001u64
+                        .wrapping_add((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    Arc::new(c)
+                })
+                .collect()
+        };
+
+        struct UniformEval;
+        impl LatticeEval for UniformEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq<'_>],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let outs = reqs
+                    .iter()
+                    .map(|r| ExpandOut {
+                        value: 0.5,
+                        logits: vec![0.0; r.slots.len()],
+                        values: vec![0.5; r.slots.len()],
+                        trunk: None,
+                        energy: 0.0,
+                    })
+                    .collect();
+                let vals = states
+                    .iter()
+                    .map(|_| ValueOut {
+                        v: 0.5,
+                        trunk: None,
+                    })
+                    .collect();
+                Ok((outs, vals))
+            }
+        }
+
+        // Case A: w_0 safe, w_1 lethal, w_2 safe, w_3 lethal (exact gens1 Try-1 crash pattern!).
+        // Case B: w_0 lethal, w_1..w_3 safe (must NOT prematurely collapse sink via w_0 necro_kill!).
+        // Case C: all 4 worlds lethal (chance node itself must be marked terminal).
+        for (label, flags) in [
+            ("partial_w1_w3_lethal", [false, true, false, true]),
+            ("partial_w0_only_lethal", [true, false, false, false]),
+            ("all_worlds_lethal", [true, true, true, true]),
+        ] {
+            let worlds = make_worlds(flags);
+            let root_state = base.with_spell_cold(&worlds[0]);
+            let st = StepState::begin(&root_state, 2026);
+            let mut params = T1Params::default();
+            params.spells_det_k = 4;
+            params.backup_p = 16.0;
+            params.pw_c = 12.0;
+            params.pw_alpha = 0.5;
+            params.ply_dedup = true;
+            params.t2_take = true;
+
+            let mut t1 = Tier1::new(st, params);
+            t1.set_root_spell_worlds(worlds.clone());
+            t1.run_inflight(&UniformEval, 48, 4)
+                .unwrap_or_else(|e| panic!("{label}: Tier1 must never hit terminal-child error: {e}"));
+
+            assert!(!t1.nodes[0].children.is_empty(), "{label}: root must widen");
+            let cid = t1.nodes[0].children[0];
+            let cn = &t1.nodes[cid as usize];
+            assert!(cn.is_chance, "{label}: root child must be a K-world chance node");
+            assert_eq!(cn.children.len(), 4, "{label}: expected 4 world children");
+            let all_lethal = flags.iter().all(|&f| f);
+            assert_eq!(
+                cn.terminal.is_some(),
+                all_lethal,
+                "{label}: chance node terminal flag mismatch"
+            );
+            for (wi, (&wk, &is_lethal)) in cn.children.iter().zip(flags.iter()).enumerate() {
+                let wn = &t1.nodes[wk as usize];
+                assert_eq!(
+                    necro_kill(&wn.state).is_ok(),
+                    is_lethal,
+                    "{label}: test setup world {wi} necro_kill mismatch"
+                );
+                assert_eq!(
+                    wn.terminal.is_some(),
+                    is_lethal,
+                    "{label}: world {wi} terminal flag must match necro_kill"
+                );
+                if is_lethal {
+                    assert!(
+                        wn.lattice.is_none(),
+                        "{label}: terminal world {wi} must never build a Lattice"
+                    );
+                    assert!(
+                        wn.terminal.unwrap() > 0.5 && wn.q_for_parent() < 0.5,
+                        "{label}: lethal opponent world {wi} must score >0.5 for opponent and <0.5 for root"
+                    );
+                }
+            }
+            let expected_mean: f64 = cn
+                .children
+                .iter()
+                .map(|&wk| t1.nodes[wk as usize].q_for_parent())
+                .sum::<f64>()
+                / 4.0;
+            assert!(
+                (cn.q() - expected_mean).abs() < 1e-6,
+                "{label}: chance node Q={} must equal exact unweighted world mean {expected_mean}",
+                cn.q()
+            );
+        }
     }
 }
