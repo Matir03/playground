@@ -1151,6 +1151,10 @@ impl TurnSat {
             let can_leave = !est.necromancer && (init_dmg > 0 || enemy_reachable[ei]);
             if !can_leave {
                 t.enemies[ei].two_life = false;
+                if extended && t.enemies[ei].absorb_cnt > 0 && enemy_reachable[ei] {
+                    t.enemies[ei].ev_abs = next_ev;
+                    next_ev += 1;
+                }
                 continue;
             }
             t.enemies[ei].ev_rem = next_ev;
@@ -1411,7 +1415,11 @@ impl TurnSat {
                     let near: Vec<i32> = t.friends[fi]
                         .dest
                         .iter()
-                        .filter(|&&(d, _)| d != ec && dist(d, ec) <= u32::from(st.range))
+                        .filter(|&&(d, _)| {
+                            (!st.lumbering || d == o)
+                                && d != ec
+                                && dist(d, ec) <= u32::from(st.range)
+                        })
                         .map(|&(_, v)| v)
                         .collect();
                     if near.is_empty() {
@@ -1754,7 +1762,11 @@ impl TurnSat {
                     let near: Vec<i32> = t.friends[fi]
                         .dest
                         .iter()
-                        .filter(|&&(d, _)| d != ec && dist(d, ec) <= max_r)
+                        .filter(|&&(d, _)| {
+                            (!fst.lumbering || d == fc)
+                                && d != ec
+                                && dist(d, ec) <= max_r
+                        })
                         .map(|&(_, v)| v)
                         .collect();
                     if near.is_empty() {
@@ -6027,8 +6039,8 @@ mod w456_combat_sat_tests {
         offset_index, TurnSpec, MOVE_EXILE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
     };
     use crate::units::{
-        RosterRef, TerrainKind, Unit, UnitDef, UnitTable, CAT_SORCERER, NECRO_BASIC, NECRO_MOUNTED,
-        NUM_BUYABLE,
+        NecroSpec, RosterRef, TerrainKind, Unit, UnitDef, UnitTable, CAT_SORCERER, NECRO_BASIC,
+        NECRO_MOUNTED, NUM_BUYABLE,
     };
     use playground_core::Game;
 
@@ -7184,5 +7196,81 @@ mod w456_combat_sat_tests {
             t: TARGET_KILL,
         }]);
         assert!(matches!(r_no, SatResult::Refuted(_)));
+    }
+
+    #[test]
+    fn pruned_events_absorb_necro_and_lumbering_no_panic() {
+        let blank_w6 = |necros: [NecroSpec; 2]| {
+            let mut s = MinionsState::default()
+                .with_necros(necros)
+                .with_spells_wave(6, 1);
+            s.cells.fill(0);
+            s.pstate.fill(0);
+            s.reinforcements = [[0; NUM_BUYABLE]; 2];
+            s.turn = 2;
+            s.spawn_locked = false;
+            s
+        };
+
+        // 1. Enemy Necro with Absorb reachable by a friendly attacker must allocate `ev_abs`
+        //    and never panic on `self.before[usize::MAX * n_ev + y]`.
+        let mut s_necro = blank_w6([NECRO_BASIC, NECRO_BASIC]);
+        let f_cell = idx(2, 2);
+        let e_necro = idx(2, 3);
+        let e_z = idx(3, 2);
+        s_necro.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_necro.cells[f_cell as usize] = encode_cell(0, Unit::ZOMBIE);
+        s_necro.cells[e_necro as usize] = encode_cell(1, Unit::NECROMANCER);
+        s_necro.cells[e_z as usize] = encode_cell(1, Unit::ZOMBIE);
+        let nst = s_necro.effective_stats_at(e_necro);
+        {
+            let sp = s_necro.spells.as_deref_mut().unwrap();
+            sp.unit_durs[e_necro as usize].apply_spell(&nst, SpellId::Absorb);
+            sp.has_any_dur = true;
+            sp.cold_mut().hands[0][SpellId::Cleave.index()] = 1;
+        }
+        s_necro.money[0] = 20;
+        let mut sat_n = TurnSat::new_with_spells(&s_necro, false);
+        let en = sat_n.enemies.iter().find(|e| e.cell == e_necro).unwrap();
+        assert_ne!(en.ev_abs, usize::MAX);
+        assert!(matches!(
+            sat_n.complete(&[Fix::Fate {
+                cell: e_z,
+                t: TARGET_KILL,
+            }]),
+            SatResult::Witness(_, _)
+        ));
+
+        // 2. Lumbering friend able to attack enemy 1 from origin and move next to an
+        //    otherwise-unreachable Absorb-shielded enemy 2 must not emit impossible attacks on enemy 2.
+        let mut s_lumb = blank_w6([NECRO_MOUNTED, NECRO_BASIC]);
+        let f_mt = idx(2, 2);
+        let e_near = idx(2, 3);
+        let e_abs = idx(5, 2);
+        s_lumb.cells[f_mt as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_lumb.cells[e_near as usize] = encode_cell(1, Unit::ZOMBIE);
+        s_lumb.cells[e_abs as usize] = encode_cell(1, Unit::ZOMBIE);
+        s_lumb.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let est = s_lumb.effective_stats_at(e_abs);
+        {
+            let sp = s_lumb.spells.as_deref_mut().unwrap();
+            sp.unit_durs[e_abs as usize].apply_spell(&est, SpellId::Absorb);
+            sp.has_any_dur = true;
+        }
+        let mut sat_l = TurnSat::new_with_spells(&s_lumb, false);
+        assert!(matches!(
+            sat_l.complete(&[Fix::Fate {
+                cell: e_near,
+                t: TARGET_UNSUMMON,
+            }]),
+            SatResult::Witness(_, _)
+        ));
+        assert!(matches!(
+            sat_l.complete(&[Fix::Fate {
+                cell: e_abs,
+                t: TARGET_UNSUMMON,
+            }]),
+            SatResult::Refuted(_)
+        ));
     }
 }
