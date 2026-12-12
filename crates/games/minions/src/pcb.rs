@@ -9,6 +9,8 @@
 //! Event-DAG witness pipeline so that `pcb_feasible(..., true)`, `pcb_feasible_complete_checked`,
 //! `pcb_enumerate_pareto`, and `pcb_realize_to_moves` are 100% consistent.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::VecDeque;
@@ -2528,6 +2530,32 @@ fn hash_type_sol_key(k: &TypeSolKey) -> usize {
 thread_local! {
     static TYPE_SOL_CACHE: RefCell<Vec<Option<(TypeSolKey, Option<TypeSolution>)>>> =
         const { RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static TYPE_SOL_CACHE_ENABLED: Cell<bool> = const { Cell::new(true) };
+    #[cfg(test)]
+    static TYPE_SOL_CACHE_HITS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn type_sol_cache_enabled() -> bool {
+    TYPE_SOL_CACHE_ENABLED.with(Cell::get)
+}
+
+#[cfg(test)]
+fn set_type_sol_cache_enabled(enabled: bool) {
+    TYPE_SOL_CACHE_ENABLED.with(|c| c.set(enabled));
+}
+
+#[cfg(test)]
+fn clear_type_sol_cache() {
+    TYPE_SOL_CACHE.with(|cell| {
+        cell.borrow_mut().clear();
+    });
+}
+
+#[cfg(test)]
+fn take_type_sol_cache_hits() -> u64 {
+    TYPE_SOL_CACHE_HITS.with(|c| c.replace(0))
 }
 
 /// Solve per-type matching for unit type `utype` using `MiniMcmf` under weight profile `w`,
@@ -2929,7 +2957,12 @@ fn solve_single_type(
             }
         }
     }
-    let cache_key: Option<(usize, TypeSolKey)> = if !has_blink_respawn_u && nw <= 32 {
+    #[cfg(test)]
+    let cache_enabled = type_sol_cache_enabled();
+    #[cfg(not(test))]
+    let cache_enabled = true;
+
+    let cache_key: Option<(usize, TypeSolKey)> = if cache_enabled && !has_blink_respawn_u && nw <= 32 {
         let mut pinned_t = 0u64;
         let mut pin_shift = 0u32;
         let mut too_many_pins = false;
@@ -3032,6 +3065,8 @@ fn solve_single_type(
                 let cache = cell.borrow();
                 if let Some(Some((ck, cv))) = cache.get(idx) {
                     if *ck == key {
+                        #[cfg(test)]
+                        TYPE_SOL_CACHE_HITS.with(|c| c.set(c.get() + 1));
                         return Some(cv.clone());
                     }
                 }
@@ -7930,7 +7965,7 @@ fn is_pcb_move_legal(state: &MinionsState, mv: &MinionsMove) -> bool {
     }
     let side = state.side;
     if state.necro_pick_pending[side as usize] {
-        return false;
+        return Minions::is_legal(state, mv);
     }
     if state.phase == PHASE_SETTLE {
         return matches!(*mv, MinionsMove::EndPhase) || Minions::is_legal(state, mv);
@@ -8072,21 +8107,28 @@ mod tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        is_pcb_move_legal, pcb_enumerate_pareto, pcb_feasible, pcb_feasible_complete_checked,
-        pcb_partial_witness, pcb_realize_to_moves, solve_pcb_internal, solve_pcb_internal_counted,
-        verify_moves_on_state, PcbCtx, PcbRealization, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL,
-        CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3, SUBSOLVE_BUDGET_FEASIBLE,
+        clear_type_sol_cache, is_pcb_move_legal, pcb_enumerate_pareto, pcb_feasible,
+        pcb_feasible_complete_checked, pcb_partial_witness, pcb_realize_to_moves, prune_pareto,
+        set_type_sol_cache_enabled, solve_pcb_internal, solve_pcb_internal_counted,
+        take_type_sol_cache_hits, verify_moves_on_state, PcbCtx, PcbRealization, CAT3_FAR,
+        CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
+        SUBSOLVE_BUDGET_FEASIBLE,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb};
     use crate::game::{
-        encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, MOVED, PHASE_ATTACK,
-        PHASE_SPAWN,
+        encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MOVED, PHASE_ATTACK,
+        PHASE_SETTLE, PHASE_SPAWN,
     };
     use crate::map::{dist, idx, N, NO_CELL, NUM_CELLS};
-    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK};
+    use crate::spells::{
+        SpawnGrant, SpellId, SpellState, BANNER_STICKY, DUR_FROZEN_SYM, DUR_LUMBERING,
+        DUR_SHACKLE, DUR_WING_CLIP, FULL_46_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
+    };
     use crate::turn::{offset_index, NO_MOVE};
     use crate::units::{
-        TerrainKind, Unit, UnitDef, UnitTable, BUYABLE, FLAG2_BLINK, NECRO_MOUNTED, NUM_BUYABLE,
+        TerrainKind, Unit, UnitDef, UnitTable, BUYABLE, FLAG2_BLINK, NECRO_ARCANE, NECRO_BASIC,
+        NECRO_DEADLY, NECRO_FLURRY, NECRO_MANA, NECRO_MOUNTED, NECRO_RANGED, NECRO_TERRAIN,
+        NECRO_ZOMBIE, NUM_BUYABLE,
     };
 
     /// Build a clean canonical (`side = 0`, `PHASE_ATTACK`, `!spawn_locked`) Wave-2 test board.
@@ -10106,6 +10148,517 @@ mod tests {
             fast_hits / iters,
             slow_calls / iters,
             feasible_total / iters
+        );
+    }
+
+    /// Randomized Wave-6 differential test for `is_pcb_move_legal` vs `Minions::is_legal`:
+    /// 2000 random Wave-6 states (heavily covering `PHASE_SPAWN`, plus `PHASE_ATTACK`, `PHASE_SETTLE`,
+    /// `necro_pick_pending`, and terminal edge cases) with water, all 4 terrains, blockades,
+    /// `spawn_grants`, `turn_spawn_grant`, `spawn_locked`, Sticky adjacency, Lumbering/FreezeRay/
+    /// Shackle/WingClip durations, flying & ground units, all 9 mounted/specialist necros,
+    /// distinct/duplicate spell offers, and money/reinforcement/roster edge cases.
+    /// Asserts exact parity on ALL `Minions::legal_moves(&s)` plus 60 random Move/Spawn/Buy/EndPhase
+    /// candidates per state.
+    #[test]
+    fn is_pcb_move_legal_randomized_wave6_differential() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0xD1FF_1E6A_2026_0001);
+        let necros = [
+            NECRO_BASIC,
+            NECRO_ARCANE,
+            NECRO_ZOMBIE,
+            NECRO_DEADLY,
+            NECRO_RANGED,
+            NECRO_FLURRY,
+            NECRO_MOUNTED,
+            NECRO_MANA,
+            NECRO_TERRAIN,
+        ];
+        let all_units = [
+            Unit::NECROMANCER,
+            Unit::ZOMBIE,
+            Unit::SKELETON,
+            Unit::SERPENT,
+            Unit::WARG,
+            Unit::GHOST,
+            Unit::slot(6), // unoccupied roster slot probe
+        ];
+        let buy_types = [
+            Unit::ZOMBIE,
+            Unit::SKELETON,
+            Unit::SERPENT,
+            Unit::WARG,
+            Unit::GHOST,
+        ];
+        let mut states_checked = 0usize;
+        let mut legal_moves_checked = 0usize;
+        let mut random_probes_checked = 0usize;
+
+        for trial in 0..2000u32 {
+            let side = (trial & 1) as u8;
+            let money = rng.gen_range(0..=10u16);
+            let reinf_z = rng.gen_range(0..=2u8);
+            let mana = rng.gen_range(-1..=5i8);
+            let mut s = make_full46_state(
+                FULL_46_SPELL_MASK,
+                money,
+                reinf_z,
+                &[
+                    (SpellId::Reposition, rng.gen_range(0..=1)),
+                    (SpellId::LesserSpawn, rng.gen_range(0..=1)),
+                    (SpellId::Farspawn, rng.gen_range(0..=1)),
+                ],
+                mana,
+            );
+            s.side = side;
+            s.money[side as usize] = money;
+            s.necros[0] = necros[rng.gen_range(0..necros.len())];
+            s.necros[1] = necros[rng.gen_range(0..necros.len())];
+            // Bias heavily toward PHASE_SPAWN (65%), PHASE_ATTACK (30%), PHASE_SETTLE (5%).
+            let phase_roll = rng.gen_range(0..100u32);
+            s.phase = if phase_roll < 65 {
+                PHASE_SPAWN
+            } else if phase_roll < 95 {
+                PHASE_ATTACK
+            } else {
+                PHASE_SETTLE
+            };
+            s.spawn_locked = rng.gen_bool(0.2);
+            if rng.gen_bool(0.03) {
+                s.necro_pick_pending[side as usize] = true;
+            }
+            if rng.gen_bool(0.08) {
+                s.spells_enabled = false;
+                s.spells = None;
+            }
+            // Random avail bitmask + reinforcements across buyables.
+            s.avail[side as usize] = (1u32 << Unit::ZOMBIE.index())
+                | (if rng.gen_bool(0.7) { 1u32 << Unit::SKELETON.index() } else { 0 })
+                | (if rng.gen_bool(0.6) { 1u32 << Unit::SERPENT.index() } else { 0 })
+                | (if rng.gen_bool(0.7) { 1u32 << Unit::WARG.index() } else { 0 })
+                | (if rng.gen_bool(0.7) { 1u32 << Unit::GHOST.index() } else { 0 });
+            for &u in &buy_types {
+                let slot = u.reinforcement_slot().unwrap();
+                s.reinforcements[side as usize][slot] = rng.gen_range(0..=2u8);
+            }
+
+            // Random water hexes.
+            let mut water_bb: Bb = 0;
+            for _ in 0..rng.gen_range(0..=6usize) {
+                water_bb |= bit(rng.gen_range(0..NUM_CELLS as u8));
+            }
+            s.water = water_bb;
+
+            // Place necros (occasionally omit one to probe terminal state).
+            let mut used: Bb = 0;
+            let n0 = rng.gen_range(0..NUM_CELLS as u8);
+            if !rng.gen_bool(0.02) {
+                s.water &= !bit(n0);
+                place(&mut s, side, Unit::NECROMANCER, n0);
+                used |= bit(n0);
+            }
+            let n1 = rng.gen_range(0..NUM_CELLS as u8);
+            if !has(used, n1) && !rng.gen_bool(0.02) {
+                s.water &= !bit(n1);
+                place(&mut s, 1 - side, Unit::NECROMANCER, n1);
+                used |= bit(n1);
+            }
+
+            // Place 2..=6 friendly minions & 1..=4 enemy minions with varied pstate & durations.
+            let mut my_cells: Vec<u8> = if has(used, n0) { vec![n0] } else { Vec::new() };
+            let mut opp_cells: Vec<u8> = Vec::new();
+            for _ in 0..rng.gen_range(2..=6usize) {
+                let c = rng.gen_range(0..NUM_CELLS as u8);
+                if has(used, c) {
+                    continue;
+                }
+                let u = buy_types[rng.gen_range(0..buy_types.len())];
+                if !s.buyable_stats(u).flying {
+                    s.water &= !bit(c);
+                }
+                place(&mut s, side, u, c);
+                used |= bit(c);
+                my_cells.push(c);
+                let mut ps = 0u8;
+                if rng.gen_bool(0.25) {
+                    ps |= MOVED;
+                }
+                if rng.gen_bool(0.25) {
+                    ps |= ATTACKED;
+                }
+                if rng.gen_bool(0.25) {
+                    ps |= EXHAUSTED;
+                }
+                s.pstate[c as usize] = ps;
+            }
+            for _ in 0..rng.gen_range(1..=4usize) {
+                let c = rng.gen_range(0..NUM_CELLS as u8);
+                if has(used, c) {
+                    continue;
+                }
+                let u = buy_types[rng.gen_range(0..buy_types.len())];
+                if !s.buyable_stats(u).flying {
+                    s.water &= !bit(c);
+                }
+                place(&mut s, 1 - side, u, c);
+                used |= bit(c);
+                opp_cells.push(c);
+            }
+
+            if let Some(sp) = s.spells.as_deref_mut() {
+                // Random terrains (all 4 kinds) & blockades.
+                let mut ter_used = s.water;
+                for kind in TerrainKind::ALL {
+                    if rng.gen_bool(0.45) {
+                        let tc = rng.gen_range(0..NUM_CELLS as u8);
+                        if !has(ter_used, tc) {
+                            sp.terrains[kind.index()] = tc;
+                            ter_used |= bit(tc);
+                        }
+                    }
+                }
+                for bside in 0..2usize {
+                    let mut bbb: Bb = 0;
+                    for _ in 0..rng.gen_range(0..=3usize) {
+                        let bc = rng.gen_range(0..NUM_CELLS as u8);
+                        if !has(used | ter_used, bc) {
+                            bbb |= bit(bc);
+                        }
+                    }
+                    sp.blockades[bside] = bbb;
+                }
+
+                // Random Sticky banners on enemies (creates Sticky adjacency for movers!).
+                for &ec in &opp_cells {
+                    if rng.gen_bool(0.4) {
+                        sp.unit_durs[ec as usize].banners |= BANNER_STICKY;
+                        sp.has_any_dur = true;
+                    }
+                }
+                // Random Lumbering / FreezeRay / Shackle / WingClip durations on friendly units.
+                for &mc in &my_cells {
+                    let mut fl = 0u8;
+                    if rng.gen_bool(0.25) {
+                        fl |= DUR_LUMBERING;
+                    }
+                    if rng.gen_bool(0.25) {
+                        fl |= DUR_FROZEN_SYM;
+                    }
+                    if rng.gen_bool(0.25) {
+                        fl |= DUR_SHACKLE;
+                    }
+                    if rng.gen_bool(0.25) {
+                        fl |= DUR_WING_CLIP;
+                    }
+                    if fl != 0 {
+                        sp.unit_durs[mc as usize].flags |= fl;
+                        sp.has_any_dur = true;
+                    }
+                    if rng.gen_bool(0.25) {
+                        sp.turn_spawn_grant |= bit(mc);
+                    }
+                    if rng.gen_bool(0.25) && (sp.n_spawn_grants as usize) < sp.spawn_grants.len() {
+                        let reach = if rng.gen_bool(0.5) { 1 } else { 2 };
+                        let order = sp.next_grant_order.saturating_add(1).max(1);
+                        sp.next_grant_order = order;
+                        let idx_g = sp.n_spawn_grants as usize;
+                        sp.spawn_grants[idx_g] = SpawnGrant {
+                            cell: mc,
+                            reach,
+                            order,
+                        };
+                        sp.n_spawn_grants += 1;
+                    }
+                }
+                // Offered spell pair edge cases (None, identical, distinct).
+                match rng.gen_range(0..3u8) {
+                    1 => {
+                        sp.cold_mut().offered = Some((SpellId::Reposition, SpellId::Reposition));
+                    }
+                    2 => {
+                        sp.cold_mut().offered = Some((SpellId::Reposition, SpellId::Portal));
+                    }
+                    _ => {}
+                }
+            }
+
+            // 1. Assert exact parity on ALL legal moves enumerated by `Minions::legal_moves`.
+            let legal = Minions::legal_moves(&s);
+            for mv in &legal {
+                let fast = is_pcb_move_legal(&s, mv);
+                let slow = Minions::is_legal(&s, mv);
+                assert_eq!(
+                    fast, slow,
+                    "trial {trial}: legal move parity mismatch for {mv:?} (phase={}, spawn_locked={})",
+                    s.phase, s.spawn_locked
+                );
+                legal_moves_checked += 1;
+            }
+
+            // 2. Assert exact parity on 60 random Move/Spawn/Buy/EndPhase probes (including illegal & boundary).
+            let mut probes: Vec<MinionsMove> = Vec::with_capacity(60);
+            probes.push(MinionsMove::EndPhase);
+            for &u in &all_units {
+                probes.push(MinionsMove::Buy(u));
+            }
+            for _ in 0..26 {
+                let from = if !my_cells.is_empty() && rng.gen_bool(0.75) {
+                    my_cells[rng.gen_range(0..my_cells.len())]
+                } else {
+                    rng.gen_range(0..=NUM_CELLS as u8)
+                };
+                let to = if from < NUM_CELLS as u8 && rng.gen_bool(0.6) {
+                    let nb = dilate(bit(from));
+                    let list: Vec<u8> = cells(nb).collect();
+                    if !list.is_empty() {
+                        list[rng.gen_range(0..list.len())]
+                    } else {
+                        rng.gen_range(0..=NUM_CELLS as u8)
+                    }
+                } else {
+                    rng.gen_range(0..=NUM_CELLS as u8)
+                };
+                probes.push(MinionsMove::Move { from, to });
+            }
+            for _ in 0..26 {
+                let u = all_units[rng.gen_range(0..all_units.len())];
+                let at = if !my_cells.is_empty() && rng.gen_bool(0.7) {
+                    let anchor = my_cells[rng.gen_range(0..my_cells.len())];
+                    let ring = dilate(bit(anchor)) | dilate(dilate(bit(anchor)));
+                    let list: Vec<u8> = cells(ring).collect();
+                    if !list.is_empty() {
+                        list[rng.gen_range(0..list.len())]
+                    } else {
+                        rng.gen_range(0..=NUM_CELLS as u8)
+                    }
+                } else {
+                    rng.gen_range(0..=NUM_CELLS as u8)
+                };
+                probes.push(MinionsMove::Spawn { unit: u, at });
+            }
+            for mv in &probes {
+                let fast = is_pcb_move_legal(&s, mv);
+                let slow = Minions::is_legal(&s, mv);
+                assert_eq!(
+                    fast, slow,
+                    "trial {trial}: probe parity mismatch for {mv:?} (fast={fast}, slow={slow}, phase={}, spawn_locked={}, necro_pick={})",
+                    s.phase, s.spawn_locked, s.necro_pick_pending[side as usize]
+                );
+                random_probes_checked += 1;
+            }
+            states_checked += 1;
+        }
+        assert!(states_checked == 2000 && random_probes_checked >= 100_000);
+        eprintln!(
+            "[is_pcb_move_legal_diff] states={states_checked} legal_moves_checked={legal_moves_checked} random_probes_checked={random_probes_checked} (0 mismatches)"
+        );
+    }
+
+    /// Exactness differential test for `TYPE_SOL_CACHE` across 2000 randomized Wave-6 states:
+    /// tests partial mode (with incremental `(t, h)` queries reusing the same `PcbCtx`), complete
+    /// mode, anchor-pinning recursion, and portal recursion. Asserts identical `pcb_feasible`
+    /// results AND identical `pcb_enumerate_pareto` realization sets with cache ON vs OFF.
+    #[test]
+    fn type_sol_cache_exact_differential_2000() {
+        struct CacheGuard;
+        impl Drop for CacheGuard {
+            fn drop(&mut self) {
+                set_type_sol_cache_enabled(true);
+            }
+        }
+        let _guard = CacheGuard;
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0xCACE_E8AC_2026_0002);
+        let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+        let spells_pool = [
+            SpellId::Reposition,
+            SpellId::Portal,
+            SpellId::Retreat,
+            SpellId::Spawn,
+            SpellId::LesserSpawn,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+        ];
+
+        let mut feasible_checks = 0usize;
+        let mut pareto_checks = 0usize;
+        let mut total_hits = 0u64;
+
+        for trial in 0..2000u32 {
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            for &sid in &spells_pool {
+                let cnt = if sid == SpellId::Portal {
+                    if rng.gen_bool(0.35) { 1 } else { 0 }
+                } else {
+                    rng.gen_range(0..=2u8)
+                };
+                if cnt > 0 {
+                    hand.push((sid, cnt));
+                }
+            }
+            let money = rng.gen_range(0..=8u16);
+            let reinf_z = rng.gen_range(0..=2u8);
+            let mana = rng.gen_range(0..=4i8);
+            let mut s = make_full46_state(FULL_46_SPELL_MASK, money, reinf_z, &hand, mana);
+            s.water = 0;
+            if trial % 4 == 0 {
+                s.necros[0] = NECRO_MOUNTED;
+            }
+            if trial % 5 == 0 {
+                s.water |= bit(idx(rng.gen_range(1..=5), rng.gen_range(1..=5)));
+            }
+            s.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] =
+                rng.gen_range(0..=1u8);
+
+            let n0 = idx(rng.gen_range(1..=3), rng.gen_range(1..=3));
+            let n1 = idx(rng.gen_range(6..=8), rng.gen_range(6..=8));
+            s.water &= !(bit(n0) | bit(n1));
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let mut used = bit(n0) | bit(n1);
+
+            let mut combat_bb: Bb = 0;
+            let mut friend_cells: Vec<(u8, Unit)> = Vec::new();
+            for _ in 0..rng.gen_range(2..=5usize) {
+                let c = idx(rng.gen_range(0..=5), rng.gen_range(0..=5));
+                if has(used, c) {
+                    continue;
+                }
+                let u = types[rng.gen_range(0..types.len())];
+                if !s.buyable_stats(u).flying {
+                    s.water &= !bit(c);
+                }
+                place(&mut s, 0, u, c);
+                used |= bit(c);
+                friend_cells.push((c, u));
+                if rng.gen_bool(0.35) {
+                    combat_bb |= bit(c);
+                    if rng.gen_bool(0.5) {
+                        s.pstate[c as usize] |= ATTACKED;
+                    }
+                }
+            }
+            let c_enemy = idx(rng.gen_range(1..=6), rng.gen_range(1..=6));
+            if !has(used, c_enemy) {
+                s.water &= !bit(c_enemy);
+                place(&mut s, 1, Unit::SKELETON, c_enemy);
+                used |= bit(c_enemy);
+            }
+            if trial % 3 == 0 {
+                let c_ter = idx(rng.gen_range(0..=5), rng.gen_range(0..=5));
+                if !has(used | s.water, c_ter) {
+                    s.spells.as_deref_mut().unwrap().terrains[TerrainKind::Firestorm.index()] =
+                        c_ter;
+                }
+            }
+            if trial % 7 == 0 {
+                let c_blk = idx(rng.gen_range(0..=5), rng.gen_range(0..=5));
+                if !has(used | s.water, c_blk) {
+                    s.spells.as_deref_mut().unwrap().blockades[1] |= bit(c_blk);
+                }
+            }
+
+            let allow_exile = rng.gen_bool(0.4);
+            let ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let necro_move = if rng.gen_bool(0.5) {
+                NO_MOVE
+            } else {
+                offset_index(n0, n0).unwrap()
+            };
+
+            // Build a sequence of queries sharing this `ctx` (to heavily trigger `TYPE_SOL_CACHE`):
+            // - 3 incremental partial queries `(base + 1..2 targets)`
+            // - 1 complete board query (shifted/kept existing units + optional extra spawn)
+            let mut queries: Vec<([u8; NUM_CELLS], bool)> = Vec::with_capacity(4);
+            let mut partial = ctx.forced_spawns;
+            for _ in 0..3 {
+                let mut q = partial;
+                for _ in 0..rng.gen_range(1..=2usize) {
+                    let c = idx(rng.gen_range(0..=5), rng.gen_range(0..=5));
+                    if q[c as usize] == 0 && !has(ctx.e_keep, c) && c != n0 {
+                        q[c as usize] = types[rng.gen_range(0..types.len())].0;
+                    }
+                }
+                queries.push((q, false));
+                partial = q;
+            }
+            let mut complete = ctx.forced_spawns;
+            for &(fc, fu) in &friend_cells {
+                if complete[fc as usize] == 0 {
+                    // Keep or shift by 1 hex to exercise walks, shifts, portals, and anchor-pinning.
+                    if rng.gen_bool(0.65) {
+                        complete[fc as usize] = fu.0;
+                    } else {
+                        let nb: Vec<u8> = cells(dilate(bit(fc)) & !(ctx.e_keep | bit(n0)))
+                            .filter(|&c| complete[c as usize] == 0)
+                            .collect();
+                        if let Some(&dst) = nb.get(rng.gen_range(0..nb.len().max(1))) {
+                            complete[dst as usize] = fu.0;
+                        } else {
+                            complete[fc as usize] = fu.0;
+                        }
+                    }
+                }
+            }
+            if rng.gen_bool(0.6) {
+                let c = idx(rng.gen_range(0..=5), rng.gen_range(0..=5));
+                if complete[c as usize] == 0 && !has(ctx.e_keep, c) && c != n0 {
+                    complete[c as usize] = types[rng.gen_range(0..types.len())].0;
+                }
+            }
+            queries.push((complete, true));
+
+            // Run ALL queries on this `ctx` with cache OFF first.
+            set_type_sol_cache_enabled(false);
+            let mut off_feas = Vec::with_capacity(queries.len());
+            for &(ref q, is_comp) in &queries {
+                off_feas.push(pcb_feasible(&ctx, necro_move, q, is_comp));
+            }
+            let off_pareto_p: Vec<PcbRealization> =
+                prune_pareto(solve_pcb_internal(&ctx, necro_move, &queries[0].0, false, true))
+                    .into_iter()
+                    .map(|(r, _, _)| r)
+                    .collect();
+            let off_pareto_c: Vec<PcbRealization> =
+                pcb_enumerate_pareto(&s, &ctx, necro_move, &complete);
+
+            // Now run ALL queries on the SAME `ctx` with cache ON (starting clean per trial, then warm across queries).
+            clear_type_sol_cache();
+            let _ = take_type_sol_cache_hits();
+            set_type_sol_cache_enabled(true);
+            for (qi, &(ref q, is_comp)) in queries.iter().enumerate() {
+                let on_f = pcb_feasible(&ctx, necro_move, q, is_comp);
+                assert_eq!(
+                    on_f, off_feas[qi],
+                    "trial {trial} query {qi} (is_complete={is_comp}): pcb_feasible mismatch cache ON={on_f} vs OFF={}",
+                    off_feas[qi]
+                );
+                feasible_checks += 1;
+            }
+            let on_pareto_p: Vec<PcbRealization> =
+                prune_pareto(solve_pcb_internal(&ctx, necro_move, &queries[0].0, false, true))
+                    .into_iter()
+                    .map(|(r, _, _)| r)
+                    .collect();
+            assert_eq!(
+                on_pareto_p, off_pareto_p,
+                "trial {trial}: partial pcb_enumerate_pareto mismatch cache ON vs OFF"
+            );
+            let on_pareto_c: Vec<PcbRealization> =
+                pcb_enumerate_pareto(&s, &ctx, necro_move, &complete);
+            assert_eq!(
+                on_pareto_c, off_pareto_c,
+                "trial {trial}: complete pcb_enumerate_pareto mismatch cache ON vs OFF"
+            );
+            pareto_checks += 2;
+            total_hits += take_type_sol_cache_hits();
+        }
+
+        assert!(
+            total_hits >= 5000,
+            "expected heavy TYPE_SOL_CACHE reuse during differential test, got only {total_hits} hits"
+        );
+        eprintln!(
+            "[type_sol_cache_diff] trials=2000 feasible_checks={feasible_checks} pareto_checks={pareto_checks} cache_hits={total_hits} (0 mismatches)"
         );
     }
 }
