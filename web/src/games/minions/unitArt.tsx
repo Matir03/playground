@@ -11,7 +11,7 @@
  *  attack + sword, defense + anchor/shield) are driven dynamically from `UNITS`.
  */
 
-import type { UnitDef } from "./units";
+import { FALLBACK_UNIT_CHARS, formatUnitAttack, type UnitDef } from "./units";
 
 // ── hex tile geometry ───────────────────────────────────────────────────────
 
@@ -45,6 +45,8 @@ export function roundedHexPath(radius: number, corner = 1.8): string {
 
 export interface UnitGlyphProps {
   unit: number;
+  /** Optional unit definition for variable roster slots (`unit >= 6`) or specialized necromancers. */
+  def?: UnitDef | null;
   /** Primary flat silhouette fill color. */
   color: string;
   /** Cutout fill color for crisp negative-space details (tile fill on board, dark surface in UI). */
@@ -57,6 +59,7 @@ export interface UnitGlyphProps {
 /** Clean, minimal monochrome vector glyph for each unit, centered in `-12..12`. */
 export function UnitGlyph({
   unit,
+  def,
   color,
   cutout = "#181c24",
   scale = 1,
@@ -158,8 +161,39 @@ export function UnitGlyph({
         </g>
       );
 
-    default:
-      return null;
+    default: {
+      // Variable arb24 / Wave-3+ roster unit: iconic crest silhouette with unit letter.
+      const letter = def?.ch ?? FALLBACK_UNIT_CHARS[unit] ?? "?";
+      const isFly = !!def?.flying;
+      const isRanged = (def?.range ?? 1) >= 2;
+      return (
+        <g transform={tf} fill={color}>
+          {/* Heraldic crest / diamond body */}
+          <path d="M0,-9.2 L7.6,-3.8 L5.8,6.8 L0,9.4 L-5.8,6.8 L-7.6,-3.8 Z" />
+          {/* Wing flourishes for flying custom units */}
+          {isFly && (
+            <>
+              <path d="M-7.4,-3.4 L-11.2,-6.8 L-9.6,-0.2 Z" />
+              <path d="M7.4,-3.4 L11.2,-6.8 L9.6,-0.2 Z" />
+            </>
+          )}
+          {/* Top crosshair dot for ranged custom units */}
+          {isRanged && <circle cx={0} cy={-10.6} r={1.25} />}
+          <text
+            x={0}
+            y={0.6}
+            textAnchor="middle"
+            dy="0.35em"
+            fontSize={9.6}
+            fontWeight={900}
+            fill={cutout}
+            style={{ fontFamily: "ui-sans-serif, system-ui, sans-serif" }}
+          >
+            {letter}
+          </text>
+        </g>
+      );
+    }
   }
 }
 
@@ -268,6 +302,10 @@ export interface HexStatsOverlayProps {
   def: UnitDef;
   /** Hex tile radius (`r - 2.6`, ~18.4 at default `HEX_R = 21`). */
   tileR: number;
+  /** Optional effective attack display string (after spells like Weaken/FreezeRay). */
+  effAttack?: string;
+  /** Optional effective defense (after spells like Shield/Protection). */
+  effDefense?: number;
 }
 
 /** Physical-token-style stat overlay using flush translucent-white edge bands
@@ -276,9 +314,10 @@ export interface HexStatsOverlayProps {
  *  - Mid-left tab: `speed` + movement icon (footprints / wings / walker)
  *  - Mid-right tab (`def.spawn`): two-hex curved-arrow spawn emblem
  *  - Bottom band: `atk` + sword, base `def` + anchor/shield */
-export function HexStatsOverlay({ def, tileR }: HexStatsOverlayProps) {
+export function HexStatsOverlay({ def, tileR, effAttack, effDefense }: HexStatsOverlayProps) {
   const s = tileR / 18.4;
-  const atkStr = def.attack === "unsummon" ? "*" : String(def.damage);
+  const atkStr = effAttack ?? formatUnitAttack(def);
+  const defVal = effDefense ?? def.defense;
   const bothMoveIcons = !!def.flying && !!def.lumbering;
   const speedRight = bothMoveIcons ? -2.2 : -5.2;
 
@@ -368,12 +407,12 @@ export function HexStatsOverlay({ def, tileR }: HexStatsOverlayProps) {
           y={12.9}
           textAnchor="middle"
           dy="0.35em"
-          fontSize={5.15}
+          fontSize={defVal >= 10 ? 4.4 : 5.15}
           fontWeight={800}
-          fill={STAT_INK}
+          fill={effDefense !== undefined && effDefense !== def.defense ? "#0369a1" : STAT_INK}
           style={{ fontFamily: "ui-sans-serif, system-ui, sans-serif" }}
         >
-          {def.defense}
+          {defVal}
         </text>
         {def.persistent ? <AnchorIcon x={6.2} y={12.8} /> : <ShieldIcon x={6.2} y={12.8} />}
       </g>

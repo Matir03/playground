@@ -88,6 +88,7 @@ import {
   advanceCycleChain,
   applyStagedSpawns,
   attackTargets,
+  buyableUnitsFor,
   bytesToHex,
   canAttackPiece,
   canExilePiece,
@@ -134,9 +135,26 @@ import {
   summarizeBoard,
   tryDecodeBoard,
   unitAt,
+  unitDefFor,
   withStartingBid,
 } from "./boardModel";
 import { diffPositions, type PositionDiff } from "./diff";
+import {
+  type LegalMoveItem,
+  type LegalMovesResponse,
+  MAX_SPELLS_WAVE,
+  type NewGameApiResponse,
+  type SpellCatalogResponse,
+  type SpellStateJson,
+  TERRAINS,
+  setRuntimeSpellCatalog,
+} from "./spells";
+import {
+  SpellPanel,
+  type SpellCastSelection,
+  computeSpellTargeting,
+  resolveSpellCellClick,
+} from "./SpellPanel";
 import { marksOf } from "./turnLabels";
 import { BOARD_COLORS, HexBoard, Piece, UnitIcon } from "./TurnBoard";
 import { EconomyHud, EvalBar, ShortcutHelpButton, UnitInspectorCard } from "./InspectorHud";
@@ -323,7 +341,7 @@ function endReason(d: DecodedBoard, o: Outcome): string {
   }
   const loser = o === Outcome.FIRST_WINS ? 1 : 0;
   const winner = 1 - loser;
-  const necroAlive = d.cells.some((c) => c !== 0 && pieceSide(c) === loser && !!UNITS[pieceUnit(c)].necromancer);
+  const necroAlive = d.cells.some((c) => c !== 0 && pieceSide(c) === loser && !!unitDefFor(d, loser, pieceUnit(c)).necromancer);
   if (!necroAlive) return `${SIDE_LABEL[loser]}'s necromancer was destroyed${mpSuffix}`;
   const held = graveyardsHeld(d, winner);
   // A graveyard win is decided at the end of the loser's turn, so the winner is
@@ -823,6 +841,29 @@ export function MinionsBoard({
   // whenever that engine answers, unless hidden.
   const [latticeAvail, setLatticeAvail] = useState(false);
   const [latticeHidden, setLatticeHidden] = useState(false);
+  // Full-46 Spells Era state (synced with /latapi/spells/catalog, /latapi/config, /latapi/legal, /latapi/new).
+  const [spellsWave, setSpellsWave] = useState<number>(() => {
+    try {
+      const raw = window.localStorage.getItem("minions.spellsWave.v1");
+      const n = raw != null ? Number(raw) : NaN;
+      return Number.isInteger(n) && n >= 0 && n <= MAX_SPELLS_WAVE ? n : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [spellsDetK, setSpellsDetK] = useState<number>(() => {
+    try {
+      const raw = window.localStorage.getItem("minions.spellsDetK.v1");
+      const n = raw != null ? Number(raw) : NaN;
+      return Number.isInteger(n) && n >= 1 && n <= 64 ? n : 1;
+    } catch {
+      return 1;
+    }
+  });
+  const [spellReveal, setSpellReveal] = useState(false);
+  const [spellSelection, setSpellSelection] = useState<SpellCastSelection | null>(null);
+  const [spellLegalMoves, setSpellLegalMoves] = useState<LegalMoveItem[]>([]);
+  const [spellStateJson, setSpellStateJson] = useState<SpellStateJson | null>(null);
   useEffect(() => {
     const ac = new AbortController();
     fetch("/latapi/last", { signal: ac.signal })
@@ -830,18 +871,43 @@ export function MinionsBoard({
       .catch(() => {
         if (!ac.signal.aborted) setLatticeAvail(false);
       });
+    fetch("/latapi/spells/catalog", { cache: "no-store", signal: ac.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((cat: SpellCatalogResponse | null) => {
+        if (!ac.signal.aborted && cat?.spells?.length) {
+          setRuntimeSpellCatalog(cat.spells);
+        }
+      })
+      .catch(() => {});
     fetch("/latapi/config", { cache: "no-store", signal: ac.signal })
       .then((r) => (r.ok ? r.json() : null))
-      .then((cfg: { can_bid?: unknown; bid_min?: unknown; bid_max?: unknown; bid_target?: unknown } | null) => {
-        if (ac.signal.aborted || !cfg) return;
-        const canBid = cfg.can_bid === true;
-        const rawMin = typeof cfg.bid_min === "number" && Number.isFinite(cfg.bid_min) ? Math.trunc(cfg.bid_min) : BID_MIN;
-        const rawMax = typeof cfg.bid_max === "number" && Number.isFinite(cfg.bid_max) ? Math.trunc(cfg.bid_max) : BID_MAX;
-        const bidMin = rawMin <= rawMax ? rawMin : BID_MIN;
-        const bidMax = rawMin <= rawMax ? rawMax : BID_MAX;
-        const bidTarget = typeof cfg.bid_target === "number" && Number.isFinite(cfg.bid_target) ? cfg.bid_target : 0.5;
-        setBidConfig({ canBid, bidMin, bidMax, bidTarget });
-      })
+      .then(
+        (
+          cfg: {
+            can_bid?: unknown;
+            bid_min?: unknown;
+            bid_max?: unknown;
+            bid_target?: unknown;
+            spells_wave?: unknown;
+            spells_det_k?: unknown;
+          } | null,
+        ) => {
+          if (ac.signal.aborted || !cfg) return;
+          const canBid = cfg.can_bid === true;
+          const rawMin = typeof cfg.bid_min === "number" && Number.isFinite(cfg.bid_min) ? Math.trunc(cfg.bid_min) : BID_MIN;
+          const rawMax = typeof cfg.bid_max === "number" && Number.isFinite(cfg.bid_max) ? Math.trunc(cfg.bid_max) : BID_MAX;
+          const bidMin = rawMin <= rawMax ? rawMin : BID_MIN;
+          const bidMax = rawMin <= rawMax ? rawMax : BID_MAX;
+          const bidTarget = typeof cfg.bid_target === "number" && Number.isFinite(cfg.bid_target) ? cfg.bid_target : 0.5;
+          setBidConfig({ canBid, bidMin, bidMax, bidTarget });
+          if (typeof cfg.spells_wave === "number" && Number.isInteger(cfg.spells_wave) && cfg.spells_wave >= 0 && cfg.spells_wave <= MAX_SPELLS_WAVE) {
+            setSpellsWave(cfg.spells_wave);
+          }
+          if (typeof cfg.spells_det_k === "number" && Number.isInteger(cfg.spells_det_k) && cfg.spells_det_k >= 1 && cfg.spells_det_k <= 64) {
+            setSpellsDetK(cfg.spells_det_k);
+          }
+        },
+      )
       .catch(() => {
         if (!ac.signal.aborted) {
           setBidConfig({ canBid: false, bidMin: BID_MIN, bidMax: BID_MAX, bidTarget: 0.5 });
@@ -1141,6 +1207,7 @@ export function MinionsBoard({
   const clearSelection = useCallback(() => {
     setSelected(null);
     setCycleChain([]);
+    setSpellSelection(null);
   }, []);
 
   const newGame = useCallback(async (initialHex?: string | null, opts?: NewGameOpts) => {
@@ -2304,13 +2371,59 @@ export function MinionsBoard({
     }
     return counts;
   }, [implicitPhase, stagedPreview.applied]);
-  const slotOf = (u: number) => BUYABLE.indexOf(u);
+  const slotOf = (u: number) => (u >= 1 ? u - 1 : -1);
+  const activeBuyableUnits = useMemo(() => (d ? buyableUnitsFor(d, d.side) : BUYABLE), [d]);
   const spawnHeld = d && spawnUnit != null ? (d.reinforcements[d.side][slotOf(spawnUnit)] ?? 0) : 0;
   const canPlaceSpawn = !!d && !!baseD && (implicitPhase || baseD.phase !== PHASE_ATTACK) && !d.spawnLocked;
   const spawnSet = useMemo(
     () => new Set(d && canPlaceSpawn && spawnUnit != null && spawnHeld > 0 ? spawnCells(d, d.side, spawnUnit) : []),
     [d, canPlaceSpawn, spawnUnit, spawnHeld],
   );
+
+  // Fetch authoritative spell legal actions & spell state JSON whenever a spell/necro-pick board is shown.
+  const shownHex = useMemo(() => (shownState ? bytesToHex(shownState.payload) : null), [shownState]);
+  const needsSpellApi = Boolean(baseD && (baseD.spellsEnabled || baseD.necroPickPending?.some(Boolean)));
+  useEffect(() => {
+    if (!needsSpellApi || !shownHex || !latticeAvail) {
+      setSpellLegalMoves([]);
+      setSpellStateJson(null);
+      return;
+    }
+    const ac = new AbortController();
+    fetch(`/latapi/legal?state=${encodeURIComponent(shownHex)}&include_state=1&reveal=${spellReveal ? "1" : "0"}`, {
+      cache: "no-store",
+      signal: ac.signal,
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((res: LegalMovesResponse | null) => {
+        if (ac.signal.aborted || !res) return;
+        setSpellLegalMoves(Array.isArray(res.moves) ? res.moves : []);
+        setSpellStateJson(res.state_json?.spells ?? null);
+      })
+      .catch(() => {
+        if (!ac.signal.aborted) {
+          setSpellLegalMoves([]);
+        }
+      });
+    return () => ac.abort();
+  }, [needsSpellApi, shownHex, latticeAvail, spellReveal]);
+
+  const spellTargeting = useMemo(
+    () => (baseD ? computeSpellTargeting(spellSelection, spellLegalMoves, baseD.spec) : null),
+    [baseD, spellSelection, spellLegalMoves],
+  );
+
+  const executeSpellMove = useStableCallback((move: LegalMoveItem) => {
+    if (!canAct || !move.mv_hex) return;
+    try {
+      const bytes = hexToBytes(move.mv_hex);
+      clearSelection();
+      setSpawnUnit(null);
+      act(bytes);
+    } catch (e) {
+      setError(`Spell action decode failed: ${errText(e)}`);
+    }
+  });
 
   // Clear picked unit when the last copy of it has been placed.
   useEffect(() => {
@@ -2332,6 +2445,20 @@ export function MinionsBoard({
   const onCell = useStableCallback((i: number): boolean => {
     if (suppressClickRef.current) return true;
     if (!canAct || !d || !baseD) return false;
+    // Active interactive spell / native terrain target-selection takes top priority.
+    if (spellSelection) {
+      const res = resolveSpellCellClick(spellSelection, i, spellLegalMoves, baseD.spec);
+      if (res.kind === "execute") {
+        executeSpellMove(res.move);
+        return true;
+      }
+      if (res.kind === "advance") {
+        setSpellSelection(res.next);
+        return true;
+      }
+      setSpellSelection(null);
+      return false;
+    }
     // Staged or live spawn placement takes priority when a reinforcement unit is picked.
     if (spawnUnit != null && spawnSet.has(i)) {
       if (implicitPhase) {
@@ -2592,7 +2719,7 @@ export function MinionsBoard({
   const buy = (u: number) => {
     if (suppressClickRef.current) return;
     if (!canAct || !d || !baseD) return;
-    if (d.money[d.side] < UNITS[u].cost) return;
+    if (d.money[d.side] < unitDefFor(d, d.side, u).cost) return;
     if (implicitPhase) {
       setRedoStack([]);
       setStagedSpawns((prev) => [...prev, { kind: "buy", unit: u }]);
@@ -2793,7 +2920,7 @@ export function MinionsBoard({
 
   const beginShopDrag = useStableCallback((unit: number, needsBuy: boolean, e: ReactPointerEvent) => {
     if (e.button !== 0 || !canAct || !canPlaceSpawn || !d || !baseD) return;
-    if (needsBuy && d.money[d.side] < UNITS[unit].cost) return;
+    if (needsBuy && d.money[d.side] < unitDefFor(d, d.side, unit).cost) return;
     if (!needsBuy && (d.reinforcements[d.side][slotOf(unit)] ?? 0) <= 0) return;
     const legalSpawn = new Set(spawnCells(d, d.side, unit));
     if (legalSpawn.size === 0) return;
@@ -3252,11 +3379,20 @@ export function MinionsBoard({
     },
     {
       key: "Escape",
-      description: cycleChain.length >= 2 ? "Clear selection and cycle chain" : "Clear the selection",
+      description: spellSelection
+        ? "Cancel spell targeting"
+        : cycleChain.length >= 2
+          ? "Clear selection and cycle chain"
+          : "Clear the selection",
       group: "Live Play",
-      when: selected !== null || cycleChain.length > 0 || spawnUnit !== null || (!!compose && compose.moves.length === 0),
+      when:
+        spellSelection !== null ||
+        selected !== null ||
+        cycleChain.length > 0 ||
+        spawnUnit !== null ||
+        (!!compose && compose.moves.length === 0),
       handler: () => {
-        if (selected !== null || cycleChain.length > 0 || spawnUnit !== null) {
+        if (spellSelection !== null || selected !== null || cycleChain.length > 0 || spawnUnit !== null) {
           clearSelection();
           setSpawnUnit(null);
         } else setCompose(null);
@@ -3544,7 +3680,52 @@ export function MinionsBoard({
       }
     }
   };
+  const onChangeSpellsWave = (wave: number) => {
+    const clamped = Math.max(0, Math.min(MAX_SPELLS_WAVE, Math.trunc(wave)));
+    setSpellsWave(clamped);
+    try {
+      window.localStorage.setItem("minions.spellsWave.v1", String(clamped));
+    } catch {}
+    if (latticeAvail) {
+      void fetch(`/latapi/config?spells_wave=${clamped}`).catch(() => {});
+    }
+  };
+  const onChangeSpellsDetK = (k: number) => {
+    const clamped = Math.max(1, Math.min(64, Math.trunc(k)));
+    setSpellsDetK(clamped);
+    try {
+      window.localStorage.setItem("minions.spellsDetK.v1", String(clamped));
+    } catch {}
+    if (latticeAvail) {
+      void fetch(`/latapi/config?spells_det_k=${clamped}`).catch(() => {});
+    }
+  };
+  const startSpellGame = async (opts?: { roster?: string }) => {
+    const bid = Math.round(clampBid(fixedBidRef.current, bidConfig.bidMin, bidConfig.bidMax));
+    const q = new URLSearchParams({
+      spells_wave: String(spellsWave),
+      bid: String(bid),
+      points_to_win: String(selectedPointsToWin),
+      turn_cap: String(selectedTurnCap),
+      adv_necro_sel: selectedPointsToWin > 1 ? "1" : "0",
+      reveal: spellReveal ? "1" : "0",
+    });
+    if (opts?.roster) q.set("roster", opts.roster);
+    try {
+      const r = await fetch(`/latapi/new?${q.toString()}`, { cache: "no-store" });
+      const data = (await r.json()) as NewGameApiResponse & { error?: string };
+      if (!r.ok || !data.state) throw new Error(data.error ?? `HTTP ${r.status}`);
+      if (tcOn) resetClock();
+      void newGame(data.state, { openingGold: { mode: "fixed", bid } });
+    } catch (e) {
+      setError(`Failed to start spell game: ${errText(e)}`);
+    }
+  };
   const restart = () => {
+    if (spellsWave > 0 && latticeAvail) {
+      void startSpellGame();
+      return;
+    }
     const n = d?.n ?? DEFAULT_N;
     startMapWithGold(initialBoard(getBoardSpec(n), { turnCap: selectedTurnCap, pointsToWin: selectedPointsToWin }));
   };
@@ -3790,6 +3971,52 @@ export function MinionsBoard({
             onChangeMode={onChangeGoldMode}
             onChangeFixedBid={onChangeFixedBid}
           />
+          {latticeAvail && (
+            <label
+              className="btn btn--sm"
+              style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "0.1rem 0.35rem" }}
+              title="Spell Era wave for new games (0 = Off, 6 = Full-46 spells)"
+            >
+              <span style={{ opacity: 0.72, fontSize: "0.7rem" }}>✦</span>
+              <select
+                aria-label="Spells wave"
+                value={spellsWave}
+                disabled={controlsLocked}
+                onChange={(e) => onChangeSpellsWave(Number(e.target.value))}
+                style={{ font: "inherit", background: "transparent", color: "inherit", border: "none", padding: 0 }}
+              >
+                <option value={0}>No Spells</option>
+                <option value={1}>Wave 1 (12)</option>
+                <option value={2}>Wave 2 (19)</option>
+                <option value={3}>Wave 3 (26)</option>
+                <option value={4}>Wave 4 (35)</option>
+                <option value={5}>Wave 5 (41)</option>
+                <option value={6}>Wave 6 (Full-46)</option>
+              </select>
+            </label>
+          )}
+          {latticeAvail && (spellsWave > 0 || d?.spellsEnabled) && (
+            <label
+              className="btn btn--sm"
+              style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "0.1rem 0.35rem" }}
+              title="PIMC determinization worlds K for spell-era search (1..64)"
+            >
+              <span style={{ opacity: 0.72, fontSize: "0.7rem" }}>detK</span>
+              <select
+                aria-label="Spells determinization K"
+                value={spellsDetK}
+                disabled={controlsLocked}
+                onChange={(e) => onChangeSpellsDetK(Number(e.target.value))}
+                style={{ font: "inherit", background: "transparent", color: "inherit", border: "none", padding: 0 }}
+              >
+                {[1, 2, 4, 8, 16, 32, 64].map((k) => (
+                  <option key={k} value={k}>
+                    {k}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <button
             type="button"
             className="btn btn--sm btn--primary"
@@ -4075,6 +4302,8 @@ export function MinionsBoard({
               attackSet={attackSet}
               futureAttackMap={futureAttackMap}
               spawnSet={spawnSet}
+              spellTargetSet={spellTargeting?.targetCells}
+              spellSelectedCells={spellTargeting?.pickedCells}
               stagedCells={stagedPreview.stagedCells}
               cycleChain={cycleChain}
               cycleClosers={cycleCloserMap}
@@ -4127,6 +4356,27 @@ export function MinionsBoard({
               />
             )}
             {summary && <EconomyHud board={d} diff={diff} summary={summary} stacked />}
+            {(d.spellsEnabled || d.necroPickPending?.some(Boolean)) && (
+              <SpellPanel
+                board={d}
+                spellJson={spellStateJson}
+                legalMoves={spellLegalMoves}
+                canAct={canAct && !walk}
+                busy={busy}
+                selection={spellSelection}
+                onSelect={(next) => {
+                  if (next) {
+                    setSelected(null);
+                    setCycleChain([]);
+                    setSpawnUnit(null);
+                  }
+                  setSpellSelection(next);
+                }}
+                onExecuteMove={executeSpellMove}
+                reveal={spellReveal}
+                onToggleReveal={() => setSpellReveal((v) => !v)}
+              />
+            )}
             <LiveUnitInspector d={d} selected={selected} inspectStore={inspectStore} />
             <ClockPanel
               on={tcOn}
@@ -4292,8 +4542,8 @@ export function MinionsBoard({
                     ) : null}
                   </div>
                   <div className="shop-token-grid">
-                    {BUYABLE.map((u) => {
-                      const def = UNITS[u];
+                    {activeBuyableUnits.map((u) => {
+                      const def = unitDefFor(d, me, u);
                       const held = d.reinforcements[me][slotOf(u)] ?? 0;
                       const affordable = d.money[me] >= def.cost;
                       const stagedBuys = stagedBuyCounts.get(u) ?? 0;
@@ -4342,7 +4592,7 @@ export function MinionsBoard({
                                 </span>
                               )}
                               <svg viewBox="-19.5 -17 39 34" className="shop-token-svg" aria-hidden>
-                                <Piece cell={encodeCell(me, u)} pstate={0} showStats r={21} />
+                                <Piece cell={encodeCell(me, u)} def={def} pstate={0} showStats r={21} />
                               </svg>
                               {held > 0 && (
                                 <span className="shop-token-held" aria-label={`${held} in reinforcements`}>
@@ -4890,6 +5140,8 @@ interface BoardViewProps {
   /** Move-then-attack enemy cells mapped to minimal-step move origin cell. */
   futureAttackMap: Map<number, number>;
   spawnSet: Set<number>;
+  spellTargetSet?: ReadonlySet<number>;
+  spellSelectedCells?: readonly number[];
   stagedCells: Set<number>;
   cycleChain: readonly number[];
   cycleClosers: ReadonlyMap<number, readonly number[]>;
@@ -5104,12 +5356,12 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
     (i: number) => {
       const c = d.cells[i];
       const pstate = d.pstate[i];
-      const what = c ? `${pieceSide(c) === 0 ? "Yellow" : "Blue"} ${UNITS[pieceUnit(c)].name}` : "empty";
+      const what = c ? `${pieceSide(c) === 0 ? "Yellow" : "Blue"} ${unitDefFor(d, pieceSide(c), pieceUnit(c)).name}` : "empty";
       const exiledRef = c === 0 && !p.diffDone ? p.diff?.exiled.get(i) : undefined;
       const actState =
         c === 0
           ? exiledRef
-            ? ` · Exiled ${UNITS[exiledRef.unit]?.name ?? "Unit"} ($0 rebate${p.undoableExileCells.has(i) ? " · right-click to undo" : ""})`
+            ? ` · Exiled ${unitDefFor(d, exiledRef.side, exiledRef.unit).name} ($0 rebate${p.undoableExileCells.has(i) ? " · right-click to undo" : ""})`
             : ""
           : p.stagedCells.has(i)
             ? " · staged spawn (right-click to return)"
@@ -5126,7 +5378,11 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
       const cycleHint = closerCycle
         ? ` · click to ${closerCycle.length === 2 ? "swap" : "cycle"} (${closerCycle.map((cell) => spec.cellName(cell)).join(" → ")} → ${spec.cellName(closerCycle[0])})`
         : "";
-      return `${spec.cellName(i)} · ${what}${actState}${futureHint}${cycleHint}${d.isGraveyard[i] ? " · graveyard" : ""}${d.isWater[i] ? " · water (flyers only)" : ""}`;
+      const terr = d.spells?.terrainAt[i] ?? null;
+      const terrHint = terr !== null ? ` · ${TERRAINS[terr].name} (${TERRAINS[terr].rule})` : "";
+      const blkOwner = d.spells?.blockades.get(i);
+      const blkHint = blkOwner !== undefined ? ` · Blockade (${blkOwner === 0 ? "Yellow" : "Blue"})` : "";
+      return `${spec.cellName(i)} · ${what}${actState}${futureHint}${cycleHint}${d.isGraveyard[i] ? " · graveyard" : ""}${d.isWater[i] ? " · water (flyers only)" : ""}${terrHint}${blkHint}`;
     },
     [d, p.diff, p.diffDone, p.undoableExileCells, p.stagedCells, p.selected, p.futureAttackMap, p.cycleClosers, spec],
   );
@@ -5158,6 +5414,8 @@ const BoardView = memo(function BoardView(p: BoardViewProps) {
       attackSet={p.attackSet}
       futureAttackMap={p.futureAttackMap}
       spawnSet={p.spawnSet}
+      spellTargetSet={p.spellTargetSet}
+      spellSelectedCells={p.spellSelectedCells}
       cycleChain={p.cycleChain}
       cycleClosers={p.cycleClosers}
       extraDefs={DRAG_GHOST_FILTER}
@@ -5364,7 +5622,7 @@ const BoardDragLayer = memo(function BoardDragLayer({
 const ShopDragGhost = memo(function ShopDragGhost({ dragStore }: { dragStore: DragStore }) {
   const drag = useSyncExternalStore(dragStore.subscribe, dragStore.getSnapshot);
   if (!drag || drag.kind !== "shop" || drag.inBoard) return null;
-  const def = UNITS[drag.unit];
+  const def = UNITS[drag.unit] ?? { name: `unit ${drag.unit}`, cost: 0 };
   return (
     <div
       className="shop-drag-ghost"

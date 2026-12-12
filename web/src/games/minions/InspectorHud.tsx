@@ -27,22 +27,26 @@ import {
   attackersOfCell,
   canAttackPiece,
   canMovePiece,
-  damageOf,
+  damageOn,
+  effectiveUnitStatsAt,
   getBoardSpec,
   hasAttacked,
   hasMoved,
   isExhausted,
+  necroSpecFor,
   pieceSide,
   pieceUnit,
-  remainingHp,
+  remainingHpAt,
   spawnCells,
   summarizeBoard,
   unitCouldAttack,
+  unitDefFor,
 } from "./boardModel";
 import type { PositionDiff } from "./diff";
+import { TERRAINS, durationBadgesOf, formatSpellName } from "./spells";
 import { UnitIcon } from "./TurnBoard";
 import { parseTurnBreakdown, type TurnNonCombatMove } from "./turnLabels";
-import { BUYABLE, SIDE_FILL, SIDE_NAME, UNITS, UNIT_BY_CH } from "./units";
+import { SIDE_FILL, SIDE_NAME, UNITS, UNIT_BY_CH, formatUnitAttack, type UnitDef } from "./units";
 
 // ── small shared bits ───────────────────────────────────────────────────────
 
@@ -251,6 +255,10 @@ export function EconomyHud({ board, diff, compact = false, stacked = false, summ
         </span>
       ) : null;
     const reinf = board.reinforcements[s];
+    const necroSpec = board.necros?.[s];
+    const sp = board.spells;
+    const handCount = sp ? sp.hands[s].reduce((a, b) => a + b, 0) : 0;
+    const drain = sp ? sp.manaDrains[s] : 0;
     return (
       <div
         className="hud-side"
@@ -266,6 +274,11 @@ export function EconomyHud({ board, diff, compact = false, stacked = false, summ
           {SIDE_NAME[s]}
           {toMove && <span title="to move" style={{ fontSize: "0.7em", opacity: 0.7 }}>▶</span>}
         </span>
+        {necroSpec && necroSpec.name !== "basic" && (
+          <span className="badge badge--accent" title={necroSpec.label} style={{ fontSize: "0.68rem" }}>
+            {necroSpec.name}
+          </span>
+        )}
         <span title="Gold">
           ${ss.money} <Delta v={diff?.moneyDelta[s]} />
         </span>
@@ -276,6 +289,27 @@ export function EconomyHud({ board, diff, compact = false, stacked = false, summ
           † {held}/{toWin}
           {diff?.graveyardDelta[s] ? <Delta v={diff.graveyardDelta[s]} /> : null}
         </span>
+        {sp && (
+          <span
+            className="badge"
+            style={{ background: "rgba(139,92,246,0.18)", color: "#c4b5fd", border: "1px solid rgba(139,92,246,0.35)" }}
+            title={
+              toMove
+                ? `Active mana: ${sp.infMana ? "∞" : sp.mana}${sp.manaDebt > 0 ? ` (debt ${sp.manaDebt})` : ""} · ${handCount} spell(s) in hand`
+                : `${handCount} spell(s) in hand${drain > 0 ? ` · ${drain} mana drained next turn` : ""}`
+            }
+          >
+            ✦{handCount}
+            {toMove && (
+              <>
+                {" · "}
+                {sp.infMana ? "∞M" : `${sp.mana}M`}
+                {sp.manaDebt > 0 ? ` (−${sp.manaDebt})` : ""}
+              </>
+            )}
+            {drain > 0 && ` ↓${drain}`}
+          </span>
+        )}
         {threatBadge}
         {!compact && (
           <span title="Net worth (gold + units + reinforcements at cost)" style={MUTED}>
@@ -283,19 +317,22 @@ export function EconomyHud({ board, diff, compact = false, stacked = false, summ
           </span>
         )}
         {!compact &&
-          BUYABLE.map((u, slot) =>
-            reinf[slot] > 0 ? (
+          reinf.map((cnt, slot) => {
+            if (!cnt) return null;
+            const u = slot + 1;
+            const uDef = unitDefFor(board, s, u);
+            return (
               <span
                 key={u}
                 className="badge badge--muted"
-                title={`${reinf[slot]} ${UNITS[u].name}${reinf[slot] > 1 ? "s" : ""} in reinforcements`}
+                title={`${cnt} ${uDef.name}${cnt > 1 ? "s" : ""} in reinforcements`}
                 style={{ fontFamily: "var(--font-mono)", padding: "0.05rem 0.4rem" }}
               >
-                {UNITS[u].ch}×{reinf[slot]}
+                {uDef.ch}×{cnt}
                 {diff?.reinfDelta[s][slot] ? <Delta v={diff.reinfDelta[s][slot]} /> : null}
               </span>
-            ) : null,
-          )}
+            );
+          })}
       </div>
     );
   };
@@ -531,18 +568,39 @@ export function EvalBar({ value, prevValue, side }: EvalBarProps) {
 
 // ── UnitInspectorCard ───────────────────────────────────────────────────────
 
-type KeywordKey = "necromancer" | "flying" | "lumbering" | "persistent" | "spawn";
+type KeywordKey =
+  | "necromancer"
+  | "flying"
+  | "lumbering"
+  | "persistent"
+  | "spawn"
+  | "flurry"
+  | "blink"
+  | "ward"
+  | "infMana"
+  | "terrainSpawn";
 
-const KEYWORD_KEYS: readonly KeywordKey[] = ["necromancer", "flying", "lumbering", "persistent", "spawn"];
+const KEYWORD_KEYS: readonly KeywordKey[] = [
+  "necromancer",
+  "flying",
+  "lumbering",
+  "persistent",
+  "spawn",
+  "flurry",
+  "blink",
+  "ward",
+  "infMana",
+  "terrainSpawn",
+];
 
 const KEYWORD_GLOSSARY: Record<KeywordKey, { title: string; rule: string }> = {
   necromancer: {
     title: "Necromancer",
-    rule: "Leader unit — losing your Necromancer loses the game immediately. Attacks with Unsummon (bounces non-persistent targets to reinforcements; deals 1 damage to persistent units).",
+    rule: "Leader unit — losing your Necromancer loses the board immediately. Basic & most advanced Necromancers attack with Unsummon.",
   },
   flying: {
     title: "Flying",
-    rule: "Moves freely through enemy units and over water; may land on, stand on, or spawn onto water hexes.",
+    rule: "Moves freely through enemy units and over water/Flood; may land on, stand on, or spawn onto water hexes.",
   },
   lumbering: {
     title: "Lumbering",
@@ -550,13 +608,41 @@ const KEYWORD_GLOSSARY: Record<KeywordKey, { title: string; rule: string }> = {
   },
   persistent: {
     title: "Persistent",
-    rule: "Immune to Unsummon — takes 1 damage from a Necromancer's Unsummon instead of bouncing back to reinforcements.",
+    rule: "Immune to Unsummon — takes 1 damage per * instead of bouncing back to reinforcements. May enter Whirlwind.",
   },
   spawn: {
     title: "Spawn",
     rule: "Friendly reinforcements may spawn on adjacent empty hexes during the spawn phase (newly spawned units are exhausted and cannot spawn-chain).",
   },
+  flurry: {
+    title: "Flurry",
+    rule: "May split numeric damage (or multiple * stars) across multiple attacks and targets in the same turn.",
+  },
+  blink: {
+    title: "Blink",
+    rule: "Exiling this non-exhausted minion returns it to your reinforcements instead of losing it.",
+  },
+  ward: {
+    title: "Ward",
+    rule: "Opponent must pay +1 extra mana per Ward stack to target this unit with spells.",
+  },
+  infMana: {
+    title: "Infinite Mana",
+    rule: "Mana Necromancer: never runs out of mana for casting spells.",
+  },
+  terrainSpawn: {
+    title: "Terrain Spawn",
+    rule: "May natively place its associated elemental terrain on an empty hex without spending a spell card or mana.",
+  },
 };
+
+function keywordsOfUnitDef(def: UnitDef): KeywordKey[] {
+  return KEYWORD_KEYS.filter((k) => {
+    if (k === "ward") return (def.ward ?? 0) > 0;
+    if (k === "terrainSpawn") return (def.terrainSpawn?.length ?? 0) > 0;
+    return !!def[k];
+  });
+}
 
 function KeywordBadges({ keywords }: { keywords: readonly KeywordKey[] }) {
   const [open, setOpen] = useState<KeywordKey | null>(null);
@@ -713,9 +799,9 @@ function ThreatSummary({ board, cell, attackerSide }: { board: DecodedBoard; cel
       </div>
     );
   }
-  const hp = c ? remainingHp(c, board.pstate[cell]) : 0;
-  const dmg = c ? damageOf(board.pstate[cell]) : 0;
-  const def = c ? UNITS[pieceUnit(c)].defense : 0;
+  const hp = c ? remainingHpAt(board, cell) : 0;
+  const dmg = c ? damageOn(board, cell) : 0;
+  const def = c ? (effectiveUnitStatsAt(board, cell)?.defense ?? unitDefFor(board, pieceSide(c), pieceUnit(c)).defense) : 0;
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "0.25rem" }}>
       <div style={ROW}>
@@ -732,12 +818,15 @@ function ThreatSummary({ board, cell, attackerSide }: { board: DecodedBoard; cel
         {atk.lethal && <span className="badge badge--danger">LETHAL</span>}
       </div>
       <div style={ROW}>
-        {atk.attackers.map((a) => (
-          <span key={a.cell} className="breakdown-chip" title={`${capitalize(UNITS[a.unit].name)} on ${board.spec.cellName(a.cell)}`}>
-            {UNITS[a.unit].ch}@{board.spec.cellName(a.cell)}
-            {c !== 0 && <span style={{ opacity: 0.75 }}>{a.unsummon ? "unsummon" : `−${a.damage}`}</span>}
-          </span>
-        ))}
+        {atk.attackers.map((a) => {
+          const aDef = unitDefFor(board, attackerSide, a.unit);
+          return (
+            <span key={a.cell} className="breakdown-chip" title={`${capitalize(aDef.name)} on ${board.spec.cellName(a.cell)}`}>
+              {aDef.ch}@{board.spec.cellName(a.cell)}
+              {c !== 0 && <span style={{ opacity: 0.75 }}>{a.unsummon ? "unsummon" : `−${a.damage}`}</span>}
+            </span>
+          );
+        })}
       </div>
     </div>
   );
@@ -746,45 +835,57 @@ function ThreatSummary({ board, cell, attackerSide }: { board: DecodedBoard; cel
 function CompactUnitStats({
   def,
   hp,
+  effDefense,
+  effAttack,
+  effSpeed,
+  effRange,
   showDamage,
 }: {
-  def: (typeof UNITS)[number];
+  def: UnitDef;
   hp?: number;
+  effDefense?: number;
+  effAttack?: string;
+  effSpeed?: number;
+  effRange?: number;
   showDamage?: boolean;
 }) {
+  const maxDef = effDefense ?? def.defense;
+  const atkStr = effAttack ?? formatUnitAttack(def);
+  const spd = effSpeed ?? def.speed;
+  const rng = effRange ?? def.range;
   return (
     <div className="unit-inspector-stats--compact">
       <div
         className="unit-inspector-stat"
-        title={showDamage ? `HP: ${hp} remaining / ${def.defense} max defense` : `Defense: ${def.defense}`}
+        title={showDamage ? `HP: ${hp} remaining / ${maxDef} max defense` : `Defense: ${maxDef}`}
       >
         <span className="unit-inspector-stat-k">{showDamage ? "HP" : "DEF"}</span>
         <span className="unit-inspector-stat-v" style={showDamage ? { color: "var(--warn)" } : undefined}>
-          {showDamage ? `${hp}/${def.defense}` : def.defense}
+          {showDamage ? `${hp}/${maxDef}` : maxDef}
         </span>
       </div>
       <div
         className="unit-inspector-stat"
         title={
           def.attack === "unsummon"
-            ? "Unsummon: kills non-persistent units outright (back to reinforcements), 1 damage vs persistent"
-            : `Attack damage: ${def.damage}`
+            ? "Unsummon: kills non-persistent units outright (back to reinforcements), 1 damage per * vs persistent"
+            : `Attack damage: ${atkStr}`
         }
       >
         <span className="unit-inspector-stat-k">ATK</span>
         <span
           className={`unit-inspector-stat-v${def.attack === "unsummon" ? " unit-inspector-stat-v--word" : ""}`}
         >
-          {def.attack === "unsummon" ? "unsummon" : def.damage}
+          {atkStr === "*" ? "unsummon" : atkStr}
         </span>
       </div>
-      <div className="unit-inspector-stat" title={`Speed: ${def.speed} hex${def.speed === 1 ? "" : "es"}/turn`}>
+      <div className="unit-inspector-stat" title={`Speed: ${spd} hex${spd === 1 ? "" : "es"}/turn`}>
         <span className="unit-inspector-stat-k">SPD</span>
-        <span className="unit-inspector-stat-v">{def.speed}</span>
+        <span className="unit-inspector-stat-v">{spd}</span>
       </div>
-      <div className="unit-inspector-stat" title={`Attack range: ${def.range}`}>
+      <div className="unit-inspector-stat" title={`Attack range: ${rng}`}>
         <span className="unit-inspector-stat-k">RNG</span>
-        <span className="unit-inspector-stat-v">{def.range}</span>
+        <span className="unit-inspector-stat-v">{rng}</span>
       </div>
       <div className="unit-inspector-stat" title={def.necromancer ? "Leader (not buyable)" : `Cost: $${def.cost}`}>
         <span className="unit-inspector-stat-k">COST</span>
@@ -814,16 +915,16 @@ export function UnitInspectorCard({
   const rootClass = className ? `unit-inspector ${className}` : "unit-inspector";
   if (cell === null || cell < 0 || cell >= board.spec.cells) {
     if (cell === null && templateUnit) {
-      const def = UNITS[templateUnit.unit];
+      const side = templateUnit.side === 1 ? 1 : 0;
+      const def = unitDefFor(board, side, templateUnit.unit);
       if (def) {
-        const side = templateUnit.side === 1 ? 1 : 0;
-        const keywords = KEYWORD_KEYS.filter((k) => def[k]);
+        const keywords = keywordsOfUnitDef(def);
         if (compact) {
           return (
             <div className={rootClass} style={style}>
               <div className="unit-inspector-header--compact">
                 <div className="unit-inspector-title">
-                  <UnitIcon unit={templateUnit.unit} color={SIDE_FILL[side]} size={15} />
+                  <UnitIcon unit={templateUnit.unit} def={def} color={SIDE_FILL[side]} size={15} />
                   <span style={{ fontWeight: 700 }}>
                     {SIDE_NAME[side]} {def.name}
                   </span>
@@ -841,7 +942,7 @@ export function UnitInspectorCard({
           <div className={rootClass} style={style}>
             <div style={{ ...ROW, justifyContent: "space-between" }}>
               <div style={ROW}>
-                <UnitIcon unit={templateUnit.unit} color={SIDE_FILL[side]} size={18} />
+                <UnitIcon unit={templateUnit.unit} def={def} color={SIDE_FILL[side]} size={18} />
                 <span style={{ fontWeight: 700 }}>
                   {SIDE_NAME[side]} {def.name}
                 </span>
@@ -857,8 +958,8 @@ export function UnitInspectorCard({
               <Stat k="Defense">{def.defense}</Stat>
               <Stat k="Attack">
                 {def.attack === "unsummon" ? (
-                  <span title="Unsummon: kills non-persistent units outright (back to reinforcements), 1 damage vs persistent">
-                    unsummon
+                  <span title="Unsummon: kills non-persistent units outright (back to reinforcements), 1 damage per * vs persistent">
+                    {formatUnitAttack(def)}
                   </span>
                 ) : (
                   def.damage
@@ -887,8 +988,13 @@ export function UnitInspectorCard({
   const p = board.pstate[cell];
   const grave = board.isGraveyard[cell];
   const water = board.isWater[cell];
-  const def = c ? UNITS[pieceUnit(c)] : null;
+  const terr = board.spells?.terrainAt[cell] ?? null;
+  const tInfo = terr !== null ? TERRAINS[terr] : null;
+  const blkOwner = board.spells?.blockades.get(cell);
+  const eff = c ? effectiveUnitStatsAt(board, cell) : null;
+  const def = eff?.base ?? (c ? unitDefFor(board, pieceSide(c), pieceUnit(c)) : null);
   const side = c ? pieceSide(c) : null;
+  const durBadges = durationBadgesOf(eff?.dur);
 
   if (compact) {
     const compactHeader = (
@@ -902,7 +1008,7 @@ export function UnitInspectorCard({
             </span>
           ) : (
             <span className="unit-inspector-name" style={{ fontWeight: 600, opacity: 0.78 }}>
-              {water ? "Water hex" : grave ? "Graveyard" : "Empty hex"}
+              {tInfo ? tInfo.name : blkOwner !== undefined ? "Blockade" : water ? "Water hex" : grave ? "Graveyard" : "Empty hex"}
             </span>
           )}
           {grave && (
@@ -911,8 +1017,26 @@ export function UnitInspectorCard({
             </span>
           )}
           {water && (
-            <span className="unit-inspector-terrain unit-inspector-terrain--water" title="Water: flyers only (Skeleton, Ghost)">
+            <span className="unit-inspector-terrain unit-inspector-terrain--water" title="Water: flyers only">
               ≈
+            </span>
+          )}
+          {tInfo && (
+            <span
+              className="badge"
+              style={{ background: tInfo.badgeBg, color: tInfo.color, border: `1px solid ${tInfo.color}`, fontSize: "0.66rem", padding: "0 0.3rem" }}
+              title={`${tInfo.name}: ${tInfo.rule}`}
+            >
+              {tInfo.glyph} {tInfo.short}
+            </span>
+          )}
+          {blkOwner !== undefined && (
+            <span
+              className="badge"
+              style={{ border: `1px solid ${SIDE_FILL[blkOwner]}`, color: SIDE_FILL[blkOwner], fontSize: "0.66rem", padding: "0 0.3rem" }}
+              title={`Blockade (${SIDE_NAME[blkOwner]}): impassable until caster's next turn`}
+            >
+              ⊘ Blk
             </span>
           )}
         </div>
@@ -934,27 +1058,53 @@ export function UnitInspectorCard({
         <div className={rootClass} style={style}>
           {compactHeader}
           <div style={{ ...MUTED, fontSize: "0.74rem", lineHeight: 1.35 }}>
-            {water
-              ? "Flyers only (Skeleton, Ghost) · attacks ignore water."
-              : grave
-                ? "Unclaimed graveyard · +1 income/turn while held."
-                : "Empty land hex."}
+            {tInfo
+              ? `${tInfo.name}: ${tInfo.rule}`
+              : blkOwner !== undefined
+                ? `Blockade (${SIDE_NAME[blkOwner]}): blocks movement onto this hex.`
+                : water
+                  ? "Flyers only · attacks ignore water."
+                  : grave
+                    ? "Unclaimed graveyard · +1 income/turn while held."
+                    : "Empty land hex."}
           </div>
         </div>
       );
     }
 
-    const hp = remainingHp(c, p);
-    const dmg = damageOf(p);
-    const keywords = KEYWORD_KEYS.filter((k) => def[k]);
+    const hp = remainingHpAt(board, cell);
+    const dmg = damageOn(board, cell);
+    const keywords = keywordsOfUnitDef(def);
     const isMover = board.winner === 0 && side === board.side;
     const showEnemyDamage = !isMover && dmg > 0;
 
     return (
       <div className={rootClass} style={style}>
         {compactHeader}
-        <CompactUnitStats def={def} hp={hp} showDamage={showEnemyDamage} />
+        <CompactUnitStats
+          def={def}
+          hp={hp}
+          effDefense={eff?.defense}
+          effAttack={eff?.attackLabel}
+          effSpeed={eff?.speed}
+          effRange={eff?.range}
+          showDamage={showEnemyDamage}
+        />
         <CompactKeywordPills keywords={keywords} />
+        {durBadges.length > 0 && (
+          <div style={{ ...ROW, gap: "0.25rem", marginTop: "0.15rem" }}>
+            {durBadges.map((b) => (
+              <span
+                key={b.key}
+                className="badge"
+                title={b.detail}
+                style={{ fontSize: "0.66rem", padding: "0.02rem 0.35rem", border: `1px solid ${b.color}`, color: b.color }}
+              >
+                {b.label}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
     );
   }
@@ -973,9 +1123,27 @@ export function UnitInspectorCard({
         {water && (
           <span
             className="badge badge--water"
-            title="Water terrain: only flying units (Skeleton, Ghost) may enter, traverse, stand on, or spawn here. Attacks ignore water."
+            title="Water terrain: only flying units may enter, traverse, stand on, or spawn here. Attacks ignore water."
           >
             ≈ Water (flyers only)
+          </span>
+        )}
+        {tInfo && (
+          <span
+            className="badge"
+            style={{ background: tInfo.badgeBg, color: tInfo.color, border: `1px solid ${tInfo.color}` }}
+            title={tInfo.rule}
+          >
+            {tInfo.glyph} {tInfo.name}
+          </span>
+        )}
+        {blkOwner !== undefined && (
+          <span
+            className="badge"
+            style={{ border: `1px solid ${SIDE_FILL[blkOwner]}`, color: SIDE_FILL[blkOwner] }}
+            title={`Blockade (${SIDE_NAME[blkOwner]}): blocks entry until caster's next turn`}
+          >
+            ⊘ Blockade ({SIDE_NAME[blkOwner]})
           </span>
         )}
         {def && side !== null ? (
@@ -984,7 +1152,7 @@ export function UnitInspectorCard({
             {SIDE_NAME[side]} {def.name}
           </span>
         ) : (
-          <span style={{ fontWeight: 600, opacity: 0.75 }}>{water ? "Water hex" : "Empty hex"}</span>
+          <span style={{ fontWeight: 600, opacity: 0.75 }}>{tInfo ? tInfo.name : water ? "Water hex" : "Empty hex"}</span>
         )}
       </div>
       {pinned && (
@@ -1010,8 +1178,12 @@ export function UnitInspectorCard({
         {grave && <div style={MUTED}>Unclaimed graveyard: move or spawn a unit here to take it.</div>}
         {water && (
           <div style={MUTED}>
-            Water (flyers only): only flying units (Skeleton, Ghost) can traverse, land on, or spawn here; attacks ignore water.
+            Water (flyers only): only flying units can traverse, land on, or spawn here; attacks ignore water.
           </div>
+        )}
+        {tInfo && <div style={MUTED}>{tInfo.name}: {tInfo.rule}</div>}
+        {blkOwner !== undefined && (
+          <div style={MUTED}>Blockade placed by {SIDE_NAME[blkOwner]}: impassable until their next turn.</div>
         )}
         {spawnBy.length > 0 && (
           <div style={ROW}>
@@ -1029,9 +1201,10 @@ export function UnitInspectorCard({
     );
   }
 
-  const hp = remainingHp(c, p);
-  const dmg = damageOf(p);
-  const keywords = KEYWORD_KEYS.filter((k) => def[k]);
+  const hp = remainingHpAt(board, cell);
+  const dmg = damageOn(board, cell);
+  const maxDef = eff?.defense ?? def.defense;
+  const keywords = keywordsOfUnitDef(def);
   const isMover = board.winner === 0 && side === board.side;
   const attackPhase = board.phase === PHASE_ATTACK;
 
@@ -1054,7 +1227,7 @@ export function UnitInspectorCard({
           <span key="at" className="badge badge--ok">can attack</span>
         ) : (
           <span key="at" className="badge badge--muted">
-            {hasAttacked(p) ? "attacked" : def.lumbering && hasMoved(p) ? "lumbering: moved, no attack" : "can't attack"}
+            {hasAttacked(p) ? "attacked" : (eff?.lumbering ?? def.lumbering) && hasMoved(p) ? "lumbering: moved, no attack" : "can't attack"}
           </span>
         ),
       );
@@ -1070,6 +1243,7 @@ export function UnitInspectorCard({
   }
 
   const showEnemyDamage = !isMover && dmg > 0;
+  const necroInfo = def.necromancer ? necroSpecFor(board, side) : null;
 
   return (
     <div className={rootClass} style={style}>
@@ -1078,29 +1252,48 @@ export function UnitInspectorCard({
         {showEnemyDamage ? (
           <Stat k="HP">
             <span style={{ color: "var(--warn)" }}>
-              {hp}/{def.defense}
+              {hp}/{maxDef}
             </span>
-            {def.defense <= 8 && <HpPips hp={hp} max={def.defense} />}
+            {maxDef <= 8 && <HpPips hp={hp} max={maxDef} />}
           </Stat>
         ) : (
-          <Stat k="Defense">{def.defense}</Stat>
+          <Stat k="Defense">
+            {maxDef}
+            {maxDef !== def.defense && <span style={MUTED}> (base {def.defense})</span>}
+          </Stat>
         )}
         <Stat k="Attack">
-          {def.attack === "unsummon" ? (
-            <span title="Unsummon: kills non-persistent units outright (back to reinforcements), 1 damage vs persistent">
-              unsummon
-            </span>
-          ) : (
-            def.damage
-          )}
+          {eff ? eff.attackLabel : formatUnitAttack(def)}
         </Stat>
-        <Stat k="Speed">{def.speed}</Stat>
-        <Stat k="Range">{def.range}</Stat>
+        <Stat k="Speed">
+          {eff ? eff.speed : def.speed}
+        </Stat>
+        <Stat k="Range">
+          {eff ? eff.range : def.range}
+        </Stat>
         <Stat k="Cost / Rebate">
-          {def.necromancer ? "—" : `$${def.cost} / $${def.rebate}`}
+          {def.necromancer
+            ? necroInfo
+              ? `$${necroInfo.baseIncome}/t${necroInfo.extraZombies > 0 ? ` +${necroInfo.extraZombies}Z` : ""}`
+              : "—"
+            : `$${def.cost} / $${def.rebate}`}
         </Stat>
       </div>
       <KeywordBadges keywords={keywords} />
+      {durBadges.length > 0 && (
+        <div style={ROW}>
+          {durBadges.map((b) => (
+            <span
+              key={b.key}
+              className="badge"
+              title={b.detail}
+              style={{ border: `1px solid ${b.color}`, color: b.color }}
+            >
+              {b.label}
+            </span>
+          ))}
+        </div>
+      )}
       {status.length > 0 && <div style={ROW}>{status}</div>}
       <div style={SECTION_TITLE}>Threatened by</div>
       <ThreatSummary board={board} cell={cell} attackerSide={1 - side} />
@@ -1270,6 +1463,62 @@ export function TurnBreakdownCard({ labels, board, diff, title, compact = false,
     )),
   ];
 
+  const spellsChips: ReactNode[] = [
+    ...bd.spells.map((sp, k) => (
+      <span
+        key={`sp${k}`}
+        className="breakdown-chip"
+        style={{ borderLeft: "3px solid #a78bfa" }}
+      >
+        <strong style={{ color: "#c4b5fd" }}>✦ {sp.label}</strong>
+        {sp.targetName && (
+          <span>
+            @{sp.targetName}
+            {sp.target2Name ? `→${sp.target2Name}` : sp.mode ? `→${sp.mode}` : ""}
+            {sp.terrain ? ` (${sp.terrain})` : ""}
+          </span>
+        )}
+      </span>
+    )),
+    ...bd.terrainSpawns.map((ts, k) => (
+      <span
+        key={`ts${k}`}
+        className="breakdown-chip"
+        style={{ borderLeft: "3px solid #2dd4bf" }}
+      >
+        <strong style={{ color: "#5eead4" }}>⛰ {ts.terrain}</strong> {ts.unitName}→{ts.dstName}
+      </span>
+    )),
+    ...bd.discards.map((dc, k) => (
+      <span
+        key={`dc${k}`}
+        className="breakdown-chip"
+        style={{ borderLeft: "3px solid #f472b6" }}
+      >
+        −✦ {dc.label} (+1M)
+      </span>
+    )),
+    ...bd.spellPicks.map((pk, k) => (
+      <span
+        key={`pk${k}`}
+        className="breakdown-chip"
+        style={{ borderLeft: "3px solid #facc15" }}
+      >
+        pick offer #{pk.idx + 1}
+        {pk.spell ? ` (${formatSpellName(pk.spell)})` : ""}
+      </span>
+    )),
+    ...bd.necroPicks.map((np, k) => (
+      <span
+        key={`np${k}`}
+        className="breakdown-chip"
+        style={{ borderLeft: "3px solid #fbbf24" }}
+      >
+        pick necro <strong>{np}</strong>
+      </span>
+    )),
+  ];
+
   const g = bd.projectedGoldDelta;
   const gold =
     g.spent || g.rebates ? (
@@ -1304,7 +1553,16 @@ export function TurnBreakdownCard({ labels, board, diff, title, compact = false,
           )}
         </div>
       ))}
-      {!compact && (diff.killed.size || diff.unsummoned.size || diff.exiled.size || diff.spawned.size || diff.movedFrom.size) ? (
+      {!compact &&
+      (diff.killed.size ||
+        diff.unsummoned.size ||
+        diff.exiled.size ||
+        diff.spawned.size ||
+        diff.movedFrom.size ||
+        diff.terrainsChanged.length ||
+        diff.blockadesAdded.size ||
+        diff.blockadesRemoved.size ||
+        diff.durationsChanged.length) ? (
         <div style={{ ...ROW, ...MUTED }}>
           {diff.movedFrom.size > 0 && <span>{diff.movedFrom.size} moved</span>}
           {diff.killed.size > 0 && <span>{diff.killed.size} killed</span>}
@@ -1312,6 +1570,10 @@ export function TurnBreakdownCard({ labels, board, diff, title, compact = false,
           {diff.exiled.size > 0 && <span>{diff.exiled.size} exiled</span>}
           {diff.spawned.size > 0 && <span>{diff.spawned.size} spawned</span>}
           {diff.graveyardFlipped.size > 0 && <span>{diff.graveyardFlipped.size} graveyard(s) flipped</span>}
+          {diff.terrainsChanged.length > 0 && <span>{diff.terrainsChanged.length} terrain(s) changed</span>}
+          {diff.blockadesAdded.size > 0 && <span>+{diff.blockadesAdded.size} blockade</span>}
+          {diff.blockadesRemoved.size > 0 && <span>−{diff.blockadesRemoved.size} blockade</span>}
+          {diff.durationsChanged.length > 0 && <span>{diff.durationsChanged.length} duration(s)</span>}
         </div>
       ) : null}
     </div>
@@ -1340,13 +1602,14 @@ export function TurnBreakdownCard({ labels, board, diff, title, compact = false,
       )}
       {!hasLabels ? (
         <div style={MUTED}>No turn to break down.</div>
-      ) : bd.isPass && bd.fates.length === 0 && bd.nonCombatMoves.length === 0 && bd.exiles.length === 0 ? (
+      ) : bd.isPass && bd.fates.length === 0 && bd.nonCombatMoves.length === 0 && bd.exiles.length === 0 && spellsChips.length === 0 ? (
         <div style={ROW}>
           <span className="badge badge--muted">pass</span>
           {spawns.length > 0 && spawns}
         </div>
       ) : (
         <>
+          {section("Spells & picks", spellsChips)}
           {section("Fates", fates)}
           {section("Combat moves", combat)}
           {section("Non-combat moves", nonCombat)}

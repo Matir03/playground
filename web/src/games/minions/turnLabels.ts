@@ -21,13 +21,15 @@
 import {
   type BoardSize,
   type DecodedBoard,
-  damageOf,
+  damageOn,
   encodeCell,
   getBoardSpec,
   pieceSide,
   pieceUnit,
+  unitDefFor,
 } from "./boardModel";
-import { UNITS, UNIT_BY_CH, UNIT_BY_NAME } from "./units";
+import { TERRAINS, formatSpellName } from "./spells";
+import { FALLBACK_UNIT_CHARS, UNITS, UNIT_BY_CH, UNIT_BY_NAME } from "./units";
 
 export interface Marks {
   moves: [number, number][];
@@ -46,6 +48,18 @@ export interface Marks {
   exiles: number[];
   /** Cyclic moves, as their cells in ring order. Their relocations are in `moves` too. */
   cycles: number[][];
+  /** Single-cell spell targets (durations, finishers, normalize, blockade, farspawn). */
+  spellTargets: { spell: string; cell: number }[];
+  /** Two-cell spell vectors (reposition, portal, retreat, stumble, terrain placement, cleave, etc.). */
+  spellArrows: { spell: string; from: number; to: number }[];
+  /** Native terrain_spawn placements (`terrain kind@unit->dst`). */
+  terrainPlacements: { terrain: string; from: number; to: number }[];
+  /** Voluntarily discarded spells. */
+  discards: string[];
+  /** Offer-3 / 1-of-2 spell picks (`idx`). */
+  spellPicks: number[];
+  /** Advanced necromancer picks (`pick mana`, `pick terrain`, ...). */
+  necroPicks: string[];
 }
 
 export const emptyMarks = (): Marks => ({
@@ -60,6 +74,12 @@ export const emptyMarks = (): Marks => ({
   noSpawns: [],
   exiles: [],
   cycles: [],
+  spellTargets: [],
+  spellArrows: [],
+  terrainPlacements: [],
+  discards: [],
+  spellPicks: [],
+  necroPicks: [],
 });
 
 /** One action read off a label, in label order. Unit letters are uppercase
@@ -67,13 +87,25 @@ export const emptyMarks = (): Marks => ({
 export type TurnAction =
   | { kind: "move"; from: number; to: number; unit: string | null }
   | { kind: "cycle"; cells: number[] }
-  | { kind: "attack"; from: number; to: number }
+  | { kind: "attack"; from: number; to: number; dmg?: number }
   | { kind: "buy"; unit: string }
   | { kind: "spawn"; cell: number; unit: string }
   | { kind: "exile"; cell: number; unit: string | null }
   | { kind: "hold"; cell: number; unit: string | null }
   | { kind: "fate"; fate: "kill" | "unsummon" | "spare"; cell: number; unit: string | null }
   | { kind: "noSpawn"; cell: number }
+  | {
+      kind: "spell";
+      spell: string;
+      target?: number | null;
+      target2?: number | null;
+      mode?: "damage" | "unsummon" | null;
+      terrain?: string | null;
+    }
+  | { kind: "spawnTerrain"; terrain: string; unit: number; dst: number }
+  | { kind: "discardSpell"; spell: string }
+  | { kind: "pickSpell"; idx: number; spell?: string | null }
+  | { kind: "pickNecro"; necro: string }
   | { kind: "pass" };
 
 const SUFFIX = /\s*(?:✕\s*(?:impossible|dead)|⟶\s*end of turn|⟶\s*game over|◀\s*played)\s*/g;
@@ -88,13 +120,22 @@ const asList = (labels?: string | string[]): string[] => (typeof labels === "str
 /** A unit named by letter or full name, as its uppercase letter; null if unknown. */
 function unitLetter(s: string | undefined): string | null {
   if (!s) return null;
-  if (UNIT_BY_CH[s.toUpperCase()] && s.length === 1) return s.toUpperCase();
+  if (s.length === 1 && /^[A-Z]$/i.test(s)) {
+    const up = s.toUpperCase();
+    if (UNIT_BY_CH[up] || FALLBACK_UNIT_CHARS.includes(up)) return up;
+  }
   return UNIT_BY_NAME[s.toLowerCase()]?.def.ch ?? null;
+}
+
+function terrainLabelFromArg(arg: string): string {
+  const n = Number(arg);
+  if (Number.isInteger(n) && n >= 0 && n < TERRAINS.length) return TERRAINS[n].key;
+  return arg.toLowerCase();
 }
 
 const C = "([a-j]\\d)";
 const RE_STEP_MOVE = new RegExp(`^move (?:(\\S+) )?${C}${C}$`);
-const RE_STEP_ATTACK = new RegExp(`^attack (?:(\\S+) )?${C}${C}$`);
+const RE_STEP_ATTACK = new RegExp(`^attack (?:(\\S+) )?${C}${C}(?: \\((\\d+)\\))?$`);
 const RE_STEP_ONE = new RegExp(`^(hold|kill|unsummon|spare) (?:(\\S+) )?${C}$`);
 const RE_STEP_EXILE = new RegExp(`^exile (?:(\\S+) )?${C}$`);
 const RE_NO_SPAWN = new RegExp(`^no spawn ${C}$`);
@@ -102,10 +143,22 @@ const RE_SPAWN_LONG = new RegExp(`^spawn (\\S+) ${C}$`);
 const RE_BUY_LONG = /^buy (\S+)$/;
 const RE_CYCLE_LONG = /^cycle((?:\s+[a-j]\d)+)$/;
 const RE_TOK_MOVE = new RegExp(`^([A-Z])?${C}(?:→|–|->)${C}$`);
-const RE_TOK_ATTACK = new RegExp(`^${C}(?:✕|×)${C}$`);
+const RE_TOK_ATTACK = new RegExp(`^${C}(?:✕|×)${C}(?:\\((\\d+)\\))?$`);
 const RE_TOK_EXILE = new RegExp(`^(?:✕|×)([A-Z])?${C}$`);
 const RE_TOK_BUY = /^\+([A-Z])$/;
 const RE_TOK_SPAWN = new RegExp(`^([A-Z])@${C}$`);
+// Spell / terrain / necro label patterns (both `format_actions_label` & `Display` & `moveLabel`):
+const RE_CAST3_AT = new RegExp(`^([a-z_]+)@${C}(?:->|→)${C}\\(([^)]+)\\)$`);
+const RE_CAST2_AT = new RegExp(`^([a-z_]+)@${C}(?:->|→)(damage|unsummon|[a-j]\\d)$`);
+const RE_CAST1_AT = new RegExp(`^([a-z_]+)@${C}$`);
+const RE_TERRAIN_AT = new RegExp(`^([a-z_]+)@${C}(?:->|→)${C}$`);
+const RE_CAST_DISPLAY = new RegExp(`^cast ([a-z_]+)(?: ${C})?$`);
+const RE_CAST2_DISPLAY = new RegExp(`^cast2 ([a-z_]+) ${C} (damage|unsummon|[a-j]\\d)$`);
+const RE_CAST3_DISPLAY = new RegExp(`^cast3 ([a-z_]+) ${C} ${C} (\\S+)$`);
+const RE_SPAWN_TERRAIN_DISPLAY = new RegExp(`^spawn_terrain ([a-z_]+) ${C} ${C}$`);
+const RE_DISCARD_DISPLAY = /^discard ([a-z_]+)$/;
+const RE_PICK_SPELL_DISPLAY = /^pick_spell (\d+)(?: \(([a-z_]+)\))?$/;
+const RE_PICK_NECRO_DISPLAY = /^(?:pick_necro|pick) ([a-z_]+)$/;
 
 /** Every action in `labels`, in order. Cells off an `n`×`n` board drop the action. */
 export function parseActions(labels?: string | string[], n: BoardSize = 7): TurnAction[] {
@@ -127,7 +180,45 @@ export function parseActions(labels?: string | string[], n: BoardSize = 7): Turn
     }
     if ((x = RE_STEP_ATTACK.exec(l))) {
       const [a, b] = [cell(x[2]), cell(x[3])];
-      if (a !== null && b !== null) out.push({ kind: "attack", from: a, to: b });
+      if (a !== null && b !== null) out.push({ kind: "attack", from: a, to: b, ...(x[4] ? { dmg: Number(x[4]) } : null) });
+      continue;
+    }
+    if ((x = RE_CAST3_DISPLAY.exec(l))) {
+      const [a, b] = [cell(x[2]), cell(x[3])];
+      if (a !== null && b !== null) out.push({ kind: "spell", spell: x[1], target: a, target2: b, terrain: terrainLabelFromArg(x[4]) });
+      continue;
+    }
+    if ((x = RE_CAST2_DISPLAY.exec(l))) {
+      const a = cell(x[2]);
+      if (a !== null) {
+        if (x[3] === "damage" || x[3] === "unsummon") {
+          out.push({ kind: "spell", spell: x[1], target: a, mode: x[3] });
+        } else {
+          const b = cell(x[3]);
+          if (b !== null) out.push({ kind: "spell", spell: x[1], target: a, target2: b });
+        }
+      }
+      continue;
+    }
+    if ((x = RE_CAST_DISPLAY.exec(l))) {
+      out.push({ kind: "spell", spell: x[1], target: x[2] ? cell(x[2]) : null });
+      continue;
+    }
+    if ((x = RE_SPAWN_TERRAIN_DISPLAY.exec(l))) {
+      const [u, d] = [cell(x[2]), cell(x[3])];
+      if (u !== null && d !== null) out.push({ kind: "spawnTerrain", terrain: x[1], unit: u, dst: d });
+      continue;
+    }
+    if ((x = RE_DISCARD_DISPLAY.exec(l))) {
+      out.push({ kind: "discardSpell", spell: x[1] });
+      continue;
+    }
+    if ((x = RE_PICK_SPELL_DISPLAY.exec(l))) {
+      out.push({ kind: "pickSpell", idx: Number(x[1]), spell: x[2] ?? null });
+      continue;
+    }
+    if ((x = RE_PICK_NECRO_DISPLAY.exec(l))) {
+      out.push({ kind: "pickNecro", necro: x[1] });
       continue;
     }
     if ((x = RE_STEP_ONE.exec(l))) {
@@ -163,24 +254,90 @@ export function parseActions(labels?: string | string[], n: BoardSize = 7): Turn
       cycle(x[1].trim().split(/\s+/));
       continue;
     }
-    // Token form: pull out `(a0 b0 c0)` cycles in place, then whitespace tokens.
-    const parts = l.split(/(\([^)]*\))/);
+    // Token form: pull out `(a0 b0 ...)` cycles in place without tearing `(n)` / `(terrain)`
+    // suffixes off split-attack or CastSpell3 tokens, then split whitespace tokens.
+    const parts = l.split(/(\([a-j]\d(?:\s+[a-j]\d)+\))/);
     for (const part of parts) {
-      const cy = /^\(([^)]*)\)$/.exec(part);
+      const cy = /^\(([a-j]\d(?:\s+[a-j]\d)+)\)$/.exec(part);
       if (cy) {
         cycle(cy[1].trim().split(/\s+/));
         continue;
       }
-      for (const tok of part.split(/\s+/)) {
-        if (!tok) continue;
+      const toks = part.split(/\s+/).filter(Boolean);
+      for (let ti = 0; ti < toks.length; ti++) {
+        const tok = toks[ti];
         if (tok === "pass") {
           out.push({ kind: "pass" });
+        } else if ((tok === "cast" || tok === "cast2" || tok === "cast3") && ti + 1 < toks.length) {
+          const arg = toks[++ti];
+          let m: RegExpExecArray | null;
+          if ((m = RE_CAST3_AT.exec(arg))) {
+            const [a, b] = [cell(m[2]), cell(m[3])];
+            if (a !== null && b !== null) out.push({ kind: "spell", spell: m[1], target: a, target2: b, terrain: terrainLabelFromArg(m[4]) });
+          } else if ((m = RE_CAST2_AT.exec(arg))) {
+            const a = cell(m[2]);
+            if (a !== null) {
+              if (m[3] === "damage" || m[3] === "unsummon") out.push({ kind: "spell", spell: m[1], target: a, mode: m[3] });
+              else {
+                const b = cell(m[3]);
+                if (b !== null) out.push({ kind: "spell", spell: m[1], target: a, target2: b });
+              }
+            }
+          } else if ((m = RE_CAST1_AT.exec(arg))) {
+            const a = cell(m[2]);
+            if (a !== null) out.push({ kind: "spell", spell: m[1], target: a });
+          } else if (/^[a-z_]+$/.test(arg)) {
+            out.push({ kind: "spell", spell: arg, target: null });
+          }
+        } else if (tok === "terrain" && ti + 1 < toks.length) {
+          const arg = toks[++ti];
+          const m = RE_TERRAIN_AT.exec(arg);
+          if (m) {
+            const [u, d] = [cell(m[2]), cell(m[3])];
+            if (u !== null && d !== null) out.push({ kind: "spawnTerrain", terrain: m[1], unit: u, dst: d });
+          }
+        } else if (tok === "discard" && ti + 1 < toks.length) {
+          out.push({ kind: "discardSpell", spell: toks[++ti] });
+        } else if (tok === "pick_spell" && ti + 1 < toks.length) {
+          const idx = Number(toks[++ti]);
+          if (Number.isInteger(idx)) out.push({ kind: "pickSpell", idx });
+        } else if ((tok === "pick" || tok === "pick_necro") && ti + 1 < toks.length) {
+          out.push({ kind: "pickNecro", necro: toks[++ti] });
+        } else if (tok.startsWith("−✦") || tok.startsWith("-✦")) {
+          out.push({ kind: "discardSpell", spell: tok.slice(2) });
+        } else if (tok.startsWith("✦")) {
+          const body = tok.slice(1);
+          let m: RegExpExecArray | null;
+          if ((m = RE_CAST3_AT.exec(body))) {
+            const [a, b] = [cell(m[2]), cell(m[3])];
+            if (a !== null && b !== null) out.push({ kind: "spell", spell: m[1], target: a, target2: b, terrain: terrainLabelFromArg(m[4]) });
+          } else if ((m = RE_CAST2_AT.exec(body))) {
+            const a = cell(m[2]);
+            if (a !== null) {
+              if (m[3] === "damage" || m[3] === "unsummon") out.push({ kind: "spell", spell: m[1], target: a, mode: m[3] });
+              else {
+                const b = cell(m[3]);
+                if (b !== null) out.push({ kind: "spell", spell: m[1], target: a, target2: b });
+              }
+            }
+          } else if ((m = RE_CAST1_AT.exec(body))) {
+            const a = cell(m[2]);
+            if (a !== null) out.push({ kind: "spell", spell: m[1], target: a });
+          } else if (/^[a-z_]+$/.test(body)) {
+            out.push({ kind: "spell", spell: body, target: null });
+          }
+        } else if (tok.startsWith("⛰")) {
+          const m = RE_TERRAIN_AT.exec(tok.slice(1));
+          if (m) {
+            const [u, d] = [cell(m[2]), cell(m[3])];
+            if (u !== null && d !== null) out.push({ kind: "spawnTerrain", terrain: m[1], unit: u, dst: d });
+          }
         } else if ((x = RE_TOK_MOVE.exec(tok))) {
           const [a, b] = [cell(x[2]), cell(x[3])];
           if (a !== null && b !== null) out.push({ kind: "move", from: a, to: b, unit: unitLetter(x[1]) });
         } else if ((x = RE_TOK_ATTACK.exec(tok))) {
           const [a, b] = [cell(x[1]), cell(x[2])];
-          if (a !== null && b !== null) out.push({ kind: "attack", from: a, to: b });
+          if (a !== null && b !== null) out.push({ kind: "attack", from: a, to: b, ...(x[3] ? { dmg: Number(x[3]) } : null) });
         } else if ((x = RE_TOK_EXILE.exec(tok))) {
           const c = cell(x[2]);
           if (c !== null) out.push({ kind: "exile", cell: c, unit: unitLetter(x[1]) });
@@ -276,6 +433,25 @@ export function marksOf(labels?: string | string[], n: BoardSize = 7): Marks {
       case "noSpawn":
         m.noSpawns.push(a.cell);
         break;
+      case "spell":
+        if (a.target != null && a.target2 != null) {
+          m.spellArrows.push({ spell: a.spell, from: a.target, to: a.target2 });
+        } else if (a.target != null) {
+          m.spellTargets.push({ spell: a.spell, cell: a.target });
+        }
+        break;
+      case "spawnTerrain":
+        m.terrainPlacements.push({ terrain: a.terrain, from: a.unit, to: a.dst });
+        break;
+      case "discardSpell":
+        m.discards.push(a.spell);
+        break;
+      case "pickSpell":
+        m.spellPicks.push(a.idx);
+        break;
+      case "pickNecro":
+        m.necroPicks.push(a.necro);
+        break;
       case "pass":
         break;
     }
@@ -334,6 +510,25 @@ export interface TurnExile {
   unit: string;
 }
 
+export interface TurnSpellCast {
+  spell: string;
+  label: string;
+  target: number | null;
+  targetName: string | null;
+  target2: number | null;
+  target2Name: string | null;
+  mode: "damage" | "unsummon" | null;
+  terrain: string | null;
+}
+
+export interface TurnTerrainSpawn {
+  terrain: string;
+  unit: number;
+  unitName: string;
+  dst: number;
+  dstName: string;
+}
+
 export interface TurnBreakdown {
   fates: TurnFate[];
   /** Moves by units that then attack (or, for commitments, that end in range of a fate target). */
@@ -343,7 +538,12 @@ export interface TurnBreakdown {
   spawns: TurnSpawn[];
   buys: { unit: string; cost: number }[];
   noSpawns: number[];
-  /** Nothing moves, attacks, exiles, buys or spawns. */
+  spells: TurnSpellCast[];
+  discards: { spell: string; label: string }[];
+  spellPicks: { idx: number; spell: string | null }[];
+  necroPicks: string[];
+  terrainSpawns: TurnTerrainSpawn[];
+  /** Nothing moves, attacks, exiles, buys, spawns, or casts spells. */
   isPass: boolean;
   /** rebates: paid to the *opponent* for its killed units; spent: the mover's
    *  buys; net: the mover's own gold change from the turn's actions (-spent;
@@ -388,12 +588,13 @@ export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBo
   // read off the starting position rather than the partly-moved one.
   const commitments = !acts.some((a) => a.kind === "attack");
   const cells = board ? Uint8Array.from(board.cells) : null;
-  const dmg = board ? Array.from(board.pstate, damageOf) : null;
+  const dmg = board ? Array.from({ length: board.spec.cells }, (_, i) => damageOn(board, i)) : null;
   /** The piece that leaves `i` in a move. */
   const moverAt = (i: number) => (board && commitments ? board.cells[i] : cells ? cells[i] : 0);
+  const defOfCellByte = (c: number) => (board ? unitDefFor(board, pieceSide(c), pieceUnit(c)) : UNITS[pieceUnit(c)]);
   const letterAt = (i: number) => {
     const c = moverAt(i);
-    return c ? UNITS[pieceUnit(c)].ch : null;
+    return c ? (defOfCellByte(c)?.ch ?? "?") : null;
   };
   const ownerAt0 = (i: number) => (board && board.cells[i] ? pieceSide(board.cells[i]) : null);
 
@@ -406,6 +607,11 @@ export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBo
   const spawns: TurnSpawn[] = [];
   const buys: { unit: string; cost: number }[] = [];
   const noSpawns: number[] = [];
+  const spells: TurnSpellCast[] = [];
+  const discards: { spell: string; label: string }[] = [];
+  const spellPicks: { idx: number; spell: string | null }[] = [];
+  const necroPicks: string[] = [];
+  const terrainSpawns: TurnTerrainSpawn[] = [];
   let active = false;
 
   const claims = (from: number, to: number) => {
@@ -456,7 +662,7 @@ export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBo
     ks.forEach((k, i) => arrivedBy.set(ring[(i + 1) % len], k));
     if (cells && dmg) {
       const cs = ring.map((c) => moverAt(c));
-      const ds = ring.map((c) => (board && commitments ? damageOf(board.pstate[c]) : dmg[c]));
+      const ds = ring.map((c) => (board && commitments ? damageOn(board, c) : dmg[c]));
       cs.forEach((_, i) => {
         const to = ring[(i + 1) % len];
         cells[to] = cs[i];
@@ -490,7 +696,7 @@ export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBo
         arrivedBy.set(a.to, k);
         if (cells && dmg) {
           const piece = moverAt(a.from);
-          const d = board && commitments ? damageOf(board.pstate[a.from]) : dmg[a.from];
+          const d = board && commitments ? damageOn(board, a.from) : dmg[a.from];
           // Shuffled commitments: another unit may already have moved in.
           if (!(commitments && landed.has(a.from))) {
             cells[a.from] = 0;
@@ -519,27 +725,29 @@ export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBo
         const k = arrivedBy.get(a.from);
         if (k !== undefined) moves[k].combat = true;
         if (cells && dmg && cells[a.from] && cells[a.to]) {
-          const att = UNITS[pieceUnit(cells[a.from])];
-          const def = UNITS[pieceUnit(cells[a.to])];
-          let damage = att.damage;
-          let bounce = false;
-          if (att.attack === "unsummon") {
-            if (def.persistent) damage = 1;
-            else [damage, bounce] = [0, true];
-          }
-          f.totalDamage += damage;
-          const total = dmg[a.to] + damage;
-          if (bounce) {
-            f.kind = "unsummon";
-          } else if (total >= def.defense) {
-            f.kind = "kill";
-            f.rebate = def.necromancer ? 0 : def.rebate;
-          } else {
-            dmg[a.to] = total;
-          }
-          if (f.kind === "kill" || f.kind === "unsummon") {
-            cells[a.to] = 0;
-            dmg[a.to] = 0;
+          const att = defOfCellByte(cells[a.from]);
+          const def = defOfCellByte(cells[a.to]);
+          if (att && def) {
+            let damage = a.dmg ?? att.damage;
+            let bounce = false;
+            if (att.attack === "unsummon") {
+              if (def.persistent) damage = 1;
+              else [damage, bounce] = [0, true];
+            }
+            f.totalDamage += damage;
+            const total = dmg[a.to] + damage;
+            if (bounce) {
+              f.kind = "unsummon";
+            } else if (total >= def.defense) {
+              f.kind = "kill";
+              f.rebate = def.necromancer ? 0 : def.rebate;
+            } else {
+              dmg[a.to] = total;
+            }
+            if (f.kind === "kill" || f.kind === "unsummon") {
+              cells[a.to] = 0;
+              dmg[a.to] = 0;
+            }
           }
         }
         break;
@@ -587,6 +795,41 @@ export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBo
         break;
       case "noSpawn":
         noSpawns.push(a.cell);
+        break;
+      case "spell":
+        active = true;
+        spells.push({
+          spell: a.spell,
+          label: formatSpellName(a.spell),
+          target: a.target ?? null,
+          targetName: a.target != null ? spec.cellName(a.target) : null,
+          target2: a.target2 ?? null,
+          target2Name: a.target2 != null ? spec.cellName(a.target2) : null,
+          mode: a.mode ?? null,
+          terrain: a.terrain ?? null,
+        });
+        break;
+      case "spawnTerrain":
+        active = true;
+        terrainSpawns.push({
+          terrain: a.terrain,
+          unit: a.unit,
+          unitName: spec.cellName(a.unit),
+          dst: a.dst,
+          dstName: spec.cellName(a.dst),
+        });
+        break;
+      case "discardSpell":
+        active = true;
+        discards.push({ spell: a.spell, label: formatSpellName(a.spell) });
+        break;
+      case "pickSpell":
+        active = true;
+        spellPicks.push({ idx: a.idx, spell: a.spell ?? null });
+        break;
+      case "pickNecro":
+        active = true;
+        necroPicks.push(a.necro);
         break;
       case "pass":
         break;
@@ -639,6 +882,11 @@ export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBo
     spawns,
     buys,
     noSpawns,
+    spells,
+    discards,
+    spellPicks,
+    necroPicks,
+    terrainSpawns,
     isPass: !active,
     projectedGoldDelta: { rebates, spent, net: -spent },
   };

@@ -77,7 +77,14 @@ const CHIP: React.CSSProperties = {
   flex: "1 1 auto",
 };
 
-/** The actions of one turn, plus any branches off them. */
+function tokenColor(tok: string, here: boolean): string | undefined {
+  if (here) return undefined;
+  if (tok.startsWith("✦") || tok.startsWith("cast")) return "#c4b5fd";
+  if (tok.startsWith("−✦") || tok.startsWith("discard")) return "#f9a8d4";
+  if (tok.startsWith("⛰") || tok.startsWith("terrain") || tok.startsWith("spawn_terrain")) return "#5eead4";
+  if (tok.startsWith("pick_spell") || tok.startsWith("pick ")) return "#fde68a";
+  return undefined;
+}
 interface Block {
   turn: number;
   side: number;
@@ -202,7 +209,7 @@ function Line({
               }
             >
               {tokens.map((tok, i) => (
-                <span key={i} style={{ whiteSpace: "nowrap" }}>
+                <span key={i} style={{ whiteSpace: "nowrap", color: tokenColor(tok, here) }}>
                   {tok}
                 </span>
               ))}

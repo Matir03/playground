@@ -61,10 +61,30 @@ import {
   decodeGameState,
   detectBoardSize,
   effectiveGoldMode,
+  encodeAttackSplitMove,
   encodeBoard,
+  encodeCastSpell2Move,
+  encodeCastSpell3Move,
+  encodeCastSpellMove,
   encodeCell,
+  encodeDiscardSpellMove,
   encodeExileMove,
+  encodePickNecroMove,
+  encodePickSpellMove,
   encodeResignMove,
+  encodeSpawnTerrainMove,
+  effectiveUnitStatsAt,
+  remainingHpAt,
+  terrainAllowsEffective,
+  unitDefFor,
+  PHASE_SETTLE,
+  SPELL_WIRE_VERSION_V2,
+  STATE_BYTES_10_V5,
+  STATE_BYTES_10_V6,
+  STATE_BYTES_10_V7,
+  STATE_BYTES_7_V5,
+  STATE_BYTES_7_V6,
+  STATE_BYTES_7_V7,
   findStandardMapPreset,
   formatBidLabel,
   formatOpeningGold,
@@ -109,10 +129,40 @@ import {
 } from "./boardModel";
 import { diffPositions } from "./diff";
 import { marksOf, parseActions, parseTurnBreakdown, stripLabelSuffix, varCellOf } from "./turnLabels";
-import { BUYABLE, SIDE_FILL, SIDE_NAME, UNITS, UNIT_BY_CH } from "./units";
+import { BUYABLE, NECRO_CATALOG_WAVE3, SIDE_FILL, SIDE_NAME, UNITS, UNIT_BY_CH } from "./units";
 import { cellName, isBoundary, moveLabel, newHistory, push, pushAt } from "./history";
 import { BOARD_COLORS, computeCornerReinforcementsLayout } from "./TurnBoard";
 import { DEFAULT_N, N, CELLS, GRAVEYARDS_TO_WIN } from "./size";
+import {
+  BANNER_TAUNT,
+  BANNER_UNDYING,
+  DEFAULT_SPELL_CATALOG,
+  DUR_DOOM_SHIFT,
+  DUR_LUMBERING,
+  DUR_PERSISTENT,
+  DUR_SHACKLE,
+  DUR_WING_CLIP,
+  NO_CELL,
+  NUM_SPELLS,
+  TERRAINS,
+  WAVE1_SPELL_MASK,
+  WAVE6_SPELL_MASK,
+  WILD_CARD_MODE_DAMAGE,
+  WILD_CARD_MODE_UNSUMMON,
+  decodeUnitDurBytes,
+  durationBadgesOf,
+  effectiveDefense,
+  encodeUnitDurBytes,
+  getSpellCatalog,
+  setRuntimeSpellCatalog,
+  spellMaskForWave,
+  spellMetaById,
+  spellMetaByName,
+  waveFromActiveMask,
+  type LegalMoveItem,
+  type UnitDur,
+} from "./spells";
+import { computeSpellTargeting, resolveSpellCellClick } from "./SpellPanel";
 import type { GameState } from "../../gen/playground/game/game_pb";
 
 interface Assert {
@@ -354,7 +404,7 @@ test("decodeBoard 10x10 fields", () => {
 test("decodeBoard error cases", () => {
   assert.throws(
     () => decodeBoard(new Uint8Array(100)),
-    /expected 133\/165\/167\/171 \(7×7\) or 235\/267\/269\/273 \(10×10\) bytes, got 100/,
+    /expected 133\/165\/167\/171\/411\/431\/434\/v8 \(7×7\) or 235\/267\/269\/273\/513\/533\/536\/v8 \(10×10\) bytes, got 100/,
   );
   const good = encodeBoard(opening(7));
   const badCell = good.slice();
@@ -3456,4 +3506,367 @@ test("exile_unit: diffPositions same-unit-type relay & exile+buy same unit (CRIT
     [c7("a0"), { side: 0, unit: NEC }],
     [c7("d3"), { side: 0, unit: K }],
   ]);
+});
+
+// ── Full-46 Spell Era tests ──────────────────────────────────────────────────
+
+test("full-46 spell catalog, wave masks, 9 necromancers, and runtime hydration", () => {
+  assert.equal(DEFAULT_SPELL_CATALOG.length, NUM_SPELLS);
+  assert.equal(NUM_SPELLS, 46);
+  for (let i = 0; i < NUM_SPELLS; i++) {
+    assert.equal(DEFAULT_SPELL_CATALOG[i].id, i);
+    assert.ok(spellMetaById(i)?.name.length);
+    assert.equal(spellMetaByName(DEFAULT_SPELL_CATALOG[i].name)?.id, i);
+  }
+  assert.equal(waveFromActiveMask(0n), 0);
+  assert.equal(waveFromActiveMask(WAVE1_SPELL_MASK), 1);
+  assert.equal(waveFromActiveMask(spellMaskForWave(3)), 3);
+  assert.equal(waveFromActiveMask(WAVE6_SPELL_MASK), 6);
+  assert.equal(NECRO_CATALOG_WAVE3.length, 9);
+  assert.ok(NECRO_CATALOG_WAVE3.some((n) => n.name === "mana" && n.def.infMana));
+  assert.ok(NECRO_CATALOG_WAVE3.some((n) => n.name === "terrain" && (n.def.terrainSpawn?.length ?? 0) === 4));
+
+  // Runtime hydration from /latapi/spells/catalog overrides description cleanly and resets on null.
+  setRuntimeSpellCatalog([{ id: 27, name: "shield", display_name: "Shield!", description: "Hydrated shield" }]);
+  assert.equal(getSpellCatalog()[27].label, "Shield!");
+  assert.equal(getSpellCatalog()[27].description, "Hydrated shield");
+  setRuntimeSpellCatalog(null);
+  assert.equal(getSpellCatalog()[27].label, "Shield");
+});
+
+const c10 = (name: string): number => {
+  const i = getBoardSpec(10).parseCell(name);
+  if (i === null) throw new Error(`bad 10x10 cell ${name}`);
+  return i;
+};
+
+test("v8 spell state round-trip: extended units, terrains, blockades, durations, dmgHi, and offer", () => {
+  const base = initialBoard(10);
+  const spec = base.spec;
+  const cells = new Uint8Array(base.cells);
+  // Place extended Wave-3+ unit (slot4 = unit index 6) for Yellow at e4, Blue at f5.
+  cells[c10("e4")] = encodeCell(0, 6);
+  cells[c10("f5")] = encodeCell(1, 7);
+  assert.equal(pieceSide(cells[c10("e4")]), 0);
+  assert.equal(pieceUnit(cells[c10("e4")]), 6);
+  assert.equal(pieceSide(cells[c10("f5")]), 1);
+  assert.equal(pieceUnit(cells[c10("f5")]), 7);
+
+  // Build 192B raw roster (slots 0..23 -> units 2..25): occupy slot 4 (unit 6) with Ward+Flurry, slot 5 (unit 7) with Flood terrain_spawn.
+  const rawRoster = new Uint8Array(24 * 8);
+  // Classic slots 0..3 (K, R, W, G) + custom slots 4 & 5.
+  rawRoster.set([5, 2, 1, 1, 4, 2, 0x40 | 0x04 | 0x08, 0], 0 * 8);
+  rawRoster.set([3, 1, 2, 1, 4, 2, 0x40, 0], 1 * 8);
+  rawRoster.set([1, 1, 3, 1, 3, 1, 0x40, 0], 2 * 8);
+  rawRoster.set([1, 4, 1, 1, 3, 0, 0x40 | 0x04 | 0x08, 0], 3 * 8);
+  // slot 4 (unit 6): atk 4, def 5, spd 2, rng 1, cost 5, reb 2, occupied, flurry|ward
+  rawRoster.set([4, 5, 2, 1, 5, 2, 0x40, 0x01 | 0x04], 4 * 8);
+  // slot 5 (unit 7): atk 2, def 3, spd 1, rng 2, cost 4, reb 1, occupied|flying, terrain_flood
+  rawRoster.set([2, 3, 1, 2, 4, 1, 0x40 | 0x04, 0x40], 5 * 8);
+
+  // 20B necros: Yellow = Mana necro (def 10, inf_mana), Blue = Terrain necro (def 10, 4 terrains).
+  const rawNecros = new Uint8Array(20);
+  rawNecros.set([0, 10, 1, 1, 0, 0, 0x01 | 0x08 | 0x10 | 0x20 | 0x40, 0x08, 2, 0], 0);
+  rawNecros.set([0, 10, 1, 1, 0, 0, 0x01 | 0x08 | 0x10 | 0x20 | 0x40, 0xf0, 2, 0], 10);
+
+  const durE4: UnitDur = {
+    defShift: 1, // Shield x1 (2x def, +1 ward)
+    wardBonus: 1,
+    defAdd: 3, // Protection +3
+    atkVal: 0,
+    flags: DUR_PERSISTENT,
+    banners: BANNER_TAUNT | BANNER_UNDYING | 2, // 2 Absorb stacks + Taunt + Undying
+  };
+  const durF5: UnitDur = {
+    defShift: 0,
+    wardBonus: 0,
+    defAdd: 0,
+    atkVal: 1,
+    flags: DUR_WING_CLIP | DUR_SHACKLE | DUR_LUMBERING | (2 << DUR_DOOM_SHIFT),
+    banners: 0,
+  };
+  const unitDurs = new Map<number, UnitDur>([
+    [c10("e4"), durE4],
+    [c10("f5"), durF5],
+  ]);
+  const dmgHi = new Map<number, number>([[c10("e4"), 9]]);
+  const terrains: [number, number, number, number] = [c10("d4"), NO_CELL, c10("g4"), NO_CELL];
+  const terrainAt = new Array(spec.cells).fill(null);
+  terrainAt[c10("d4")] = 0; // Firestorm
+  terrainAt[c10("g4")] = 2; // Flood
+  const blockades = new Map<number, 0 | 1>([[c10("e5"), 0]]);
+
+  const deckCounts = new Uint8Array(NUM_SPELLS);
+  deckCounts[0] = 8;
+  deckCounts[27] = 7;
+  const hand0 = new Uint8Array(NUM_SPELLS);
+  hand0[27] = 2; // 2x Shield
+  hand0[11] = 1; // 1x WildCard
+  const hand1 = new Uint8Array(NUM_SPELLS);
+  hand1[19] = 1; // 1x Terraform
+  const pubSpent = new Uint8Array(NUM_SPELLS);
+  pubSpent[44] = 1; // ManaWell
+
+  const board: DecodedBoard = {
+    ...base,
+    cells,
+    phase: PHASE_SETTLE,
+    reinforcements: [new Array(25).fill(0), new Array(25).fill(0)],
+    wireVersion: 8,
+    rawRosterBytes: rawRoster,
+    rawNecroBytes: rawNecros,
+    avail: [0b1111_1110, 0b1111_1110],
+    advNecroSel: true,
+    necrosUsed: [0x01, 0x02],
+    necroPickPending: [false, false],
+    spellsEnabled: true,
+    spells: {
+      spellWireVersion: SPELL_WIRE_VERSION_V2,
+      offerMode: true,
+      activeMask: WAVE6_SPELL_MASK,
+      spellsWave: 6,
+      deckSeed: 0x1234_5678_9abc_def0n,
+      mana: -2,
+      manaDebt: 2,
+      infMana: true,
+      manaDrains: [1, 0],
+      pubPassedCnt: [0, 0],
+      offered: [27, 44],
+      deckCounts,
+      hands: [hand0, hand1],
+      pubSpent,
+      passed: [new Uint8Array(NUM_SPELLS), new Uint8Array(NUM_SPELLS)],
+      unitDurs,
+      dmgHi,
+      terrains,
+      terrainAt,
+      terrainNecroJustPicked: [false, true],
+      blockades,
+    },
+  };
+
+  const wire = encodeBoard(board);
+  assert.ok(wire.length > STATE_BYTES_10_V7);
+  assert.equal(detectBoardSize(STATE_BYTES_7_V5), 7);
+  assert.equal(detectBoardSize(STATE_BYTES_7_V6), 7);
+  assert.equal(detectBoardSize(STATE_BYTES_7_V7), 7);
+  assert.equal(detectBoardSize(STATE_BYTES_10_V5), 10);
+  assert.equal(detectBoardSize(STATE_BYTES_10_V6), 10);
+  assert.equal(detectBoardSize(STATE_BYTES_10_V7), 10);
+
+  const dec = decodeBoard(wire);
+  assert.equal(dec.n, 10);
+  assert.equal(dec.wireVersion, 8);
+  assert.equal(dec.phase, PHASE_SETTLE);
+  assert.equal(dec.spellsEnabled, true);
+  assert.equal(dec.necros?.[0].name, "mana");
+  assert.equal(dec.necros?.[1].name, "terrain");
+  assert.equal(unitDefFor(dec, 0, 6).ward, 1);
+  assert.equal(unitDefFor(dec, 0, 6).flurry, true);
+  assert.deepEqual(unitDefFor(dec, 1, 7).terrainSpawn, [2]);
+  assert.equal(dec.spells?.spellsWave, 6);
+  assert.equal(dec.spells?.mana, -2);
+  assert.equal(dec.spells?.manaDebt, 2);
+  assert.equal(dec.spells?.infMana, true);
+  assert.deepEqual(dec.spells?.offered, [27, 44]);
+  assert.equal(dec.spells?.terrainAt[c10("d4")], 0);
+  assert.equal(dec.spells?.terrainAt[c10("g4")], 2);
+  assert.equal(dec.spells?.blockades.get(c10("e5")), 0);
+  assert.equal(dec.spells?.terrainNecroJustPicked[1], true);
+
+  // Effective stats & duration badges: unit 6 base def 5 -> Shield (x2 = 10) + Protection (+3 = 13), dmgHi = 9 -> 4 HP left.
+  const effE4 = effectiveUnitStatsAt(dec, c10("e4"))!;
+  assert.equal(effE4.defense, 13);
+  assert.equal(effectiveDefense(5, durE4), 13);
+  assert.equal(effE4.ward, 2);
+  assert.equal(remainingHpAt(dec, c10("e4")), 4);
+  const badgesE4 = durationBadgesOf(dec.spells?.unitDurs.get(c10("e4")));
+  assert.ok(badgesE4.some((b) => b.key === "shield"));
+  assert.ok(badgesE4.some((b) => b.key === "protection"));
+  assert.ok(badgesE4.some((b) => b.key === "persistent"));
+  assert.ok(badgesE4.some((b) => b.key === "absorb" && b.short === "AB2"));
+  assert.ok(badgesE4.some((b) => b.key === "taunt"));
+  assert.ok(badgesE4.some((b) => b.key === "undying"));
+
+  const effF5 = effectiveUnitStatsAt(dec, c10("f5"))!;
+  assert.equal(effF5.flying, false, "WingClip strips flying");
+  assert.equal(effF5.range, 1, "Shackle clamps range 2 -> 1");
+  assert.equal(effF5.lumbering, true, "Lumbering duration applies");
+  const badgesF5 = durationBadgesOf(dec.spells?.unitDurs.get(c10("f5")));
+  assert.ok(badgesF5.some((b) => b.key === "impending_doom" && b.short === "DM2"));
+  assert.ok(badgesF5.some((b) => b.key === "wing_clip"));
+  assert.ok(badgesF5.some((b) => b.key === "shackle"));
+
+  // UnitDur encode/decode exact round-trip.
+  assert.deepEqual(decodeUnitDurBytes(encodeUnitDurBytes(durE4)), durE4);
+
+  // Terrain entry predicates & blockade movement blocking.
+  assert.equal(terrainAllowsEffective(0, effE4), true, "Firestorm allows def >= 4");
+  assert.equal(terrainAllowsEffective(2, effF5), false, "Flood blocks wing-clipped unit");
+  const decAttackPhase: DecodedBoard = { ...dec, phase: PHASE_ATTACK };
+  assert.ok(!moveTargets(decAttackPhase, c10("e4")).includes(c10("e5")), "Blockade blocks move onto e5");
+  assert.ok(sameBoardIgnoringPly(bytesToHex(wire), bytesToHex(encodeBoard(dec))));
+});
+
+test("spell move encoders & history moveLabel (tags 8..15)", () => {
+  assert.equal(moveLabel(encodeAttackSplitMove(c10("c2"), c10("c3"), 2), undefined, 10), "c2×c3(2)");
+  assert.equal(moveLabel(encodePickNecroMove(6), undefined, 10), "pick mana");
+  assert.equal(moveLabel(encodePickNecroMove(7), undefined, 10), "pick terrain");
+  assert.equal(moveLabel(encodeCastSpellMove(44, NO_CELL), undefined, 10), "✦mana_well");
+  assert.equal(moveLabel(encodeCastSpellMove(27, c10("e4")), undefined, 10), "✦shield@e4");
+  assert.equal(moveLabel(encodeDiscardSpellMove(0), undefined, 10), "−✦fester");
+  assert.equal(moveLabel(encodePickSpellMove(1), undefined, 10), "pick_spell 1");
+  assert.equal(moveLabel(encodeCastSpell2Move(20, c10("d3"), c10("d4")), undefined, 10), "✦reposition@d3→d4");
+  assert.equal(
+    moveLabel(encodeCastSpell2Move(11, c10("f5"), WILD_CARD_MODE_DAMAGE), undefined, 10),
+    "✦wild_card@f5→damage",
+  );
+  assert.equal(
+    moveLabel(encodeCastSpell2Move(11, c10("f5"), WILD_CARD_MODE_UNSUMMON), undefined, 10),
+    "✦wild_card@f5→unsummon",
+  );
+  assert.equal(moveLabel(encodeSpawnTerrainMove(c10("c2"), 0, c10("d3")), undefined, 10), "⛰firestorm@c2→d3");
+  assert.equal(moveLabel(encodeCastSpell3Move(19, c10("c2"), c10("d3"), 3), undefined, 10), "✦terraform@c2→d3(whirlwind)");
+});
+
+test("turnLabels: parseActions, marksOf, parseTurnBreakdown for Full-46 spells", () => {
+  const label =
+    "cast mana_well  cast shield@c3  cast2 wild_card@f5->damage  cast2 reposition@c3->d3  cast3 terraform@c2->e4(2)  terrain firestorm@c2->d4  discard fester  pick_spell 0  pick terrain";
+  const acts = parseActions(label, 10);
+  assert.equal(acts.length, 9);
+  const marks = marksOf(label, 10);
+  assert.equal(marks.spellTargets.length, 2); // shield@c3 + wild_card@f5->damage
+  assert.equal(marks.spellTargets[0].cell, c10("c3"));
+  assert.equal(marks.spellTargets[1].cell, c10("f5"));
+  assert.equal(marks.spellArrows.length, 2); // reposition + terraform
+  assert.equal(marks.terrainPlacements.length, 1);
+  assert.equal(marks.terrainPlacements[0].terrain, "firestorm");
+  assert.deepEqual(marks.discards, ["fester"]);
+  assert.deepEqual(marks.spellPicks, [0]);
+  assert.deepEqual(marks.necroPicks, ["terrain"]);
+
+  const bd = parseTurnBreakdown(label, undefined, 10);
+  assert.equal(bd.isPass, false);
+  assert.equal(bd.spells.length, 5);
+  assert.equal(bd.spells[2].mode, "damage");
+  assert.equal(bd.spells[4].terrain, "flood");
+  assert.equal(bd.terrainSpawns.length, 1);
+  assert.equal(bd.discards.length, 1);
+  assert.equal(bd.spellPicks.length, 1);
+  assert.deepEqual(bd.necroPicks, ["terrain"]);
+});
+
+test("diffPositions tracks terrains, blockades, durations, mana, and spent spells", () => {
+  const base = initialBoard(10);
+  const mkSpells = (overrides: Partial<NonNullable<DecodedBoard["spells"]>>): NonNullable<DecodedBoard["spells"]> => ({
+    spellWireVersion: SPELL_WIRE_VERSION_V2,
+    offerMode: true,
+    activeMask: WAVE6_SPELL_MASK,
+    spellsWave: 6,
+    deckSeed: 1n,
+    mana: 3,
+    manaDebt: 0,
+    infMana: false,
+    manaDrains: [0, 0],
+    pubPassedCnt: [0, 0],
+    offered: null,
+    deckCounts: new Uint8Array(NUM_SPELLS),
+    hands: [new Uint8Array(NUM_SPELLS), new Uint8Array(NUM_SPELLS)],
+    pubSpent: new Uint8Array(NUM_SPELLS),
+    passed: [new Uint8Array(NUM_SPELLS), new Uint8Array(NUM_SPELLS)],
+    unitDurs: new Map(),
+    dmgHi: new Map(),
+    terrains: [NO_CELL, NO_CELL, NO_CELL, NO_CELL],
+    terrainAt: new Array(100).fill(null),
+    terrainNecroJustPicked: [false, false],
+    blockades: new Map(),
+    ...overrides,
+  });
+
+  const prev: DecodedBoard = { ...base, spellsEnabled: true, spells: mkSpells({ mana: 3 }) };
+  const nextSpent = new Uint8Array(NUM_SPELLS);
+  nextSpent[15] = 1; // Firestorm
+  nextSpent[43] = 1; // Blockade
+  const nextTerrainAt = new Array(100).fill(null);
+  nextTerrainAt[c10("e4")] = 0;
+  const next: DecodedBoard = {
+    ...base,
+    spellsEnabled: true,
+    spells: mkSpells({
+      mana: 1,
+      pubSpent: nextSpent,
+      terrains: [c10("e4"), NO_CELL, NO_CELL, NO_CELL],
+      terrainAt: nextTerrainAt,
+      blockades: new Map([[c10("f4"), 0]]),
+      unitDurs: new Map([[c10("c2"), { defShift: 1, wardBonus: 1, defAdd: 0, atkVal: 0, flags: 0, banners: 0 }]]),
+    }),
+  };
+
+  const diff = diffPositions(prev, next)!;
+  assert.equal(diff.manaDelta, -2);
+  assert.deepEqual(diff.terrainsChanged, [{ kind: 0, prev: null, next: c10("e4") }]);
+  assert.equal(diff.blockadesAdded.get(c10("f4")), 0);
+  assert.equal(diff.blockadesRemoved.size, 0);
+  assert.deepEqual(diff.durationsChanged, [c10("c2")]);
+  assert.deepEqual(diff.spellsSpent, [
+    { id: 15, count: 1 },
+    { id: 43, count: 1 },
+  ]);
+});
+
+test("SpellPanel interactive targeting: single-hex, 2-hex, WildCard modes, Terraform, and native spawn_terrain", () => {
+  const spec = getBoardSpec(10);
+  const legal: LegalMoveItem[] = [
+    { type: "cast_spell", spell: "shield", spell_id: 27, target: "c3", target_xy: [2, 3], label: "cast shield@c3", mv_hex: "0a1b20" },
+    { type: "cast_spell2", spell: "reposition", spell_id: 20, target: "c3", target_xy: [2, 3], target2: "d3", target2_xy: [3, 3], label: "cast2 reposition@c3->d3", mv_hex: "0d142021" },
+    { type: "cast_spell2", spell: "wild_card", spell_id: 11, target: "f5", target_xy: [5, 5], target2: "e5", target2_xy: [4, 5], mode: null, label: "cast2 wild_card@f5->e5", mv_hex: "0d0b3736" },
+    { type: "cast_spell2", spell: "wild_card", spell_id: 11, target: "f5", target_xy: [5, 5], target2: "damage", target2_xy: null, mode: "damage", label: "cast2 wild_card@f5->damage", mv_hex: "0d0b37fe" },
+    { type: "cast_spell2", spell: "wild_card", spell_id: 11, target: "f5", target_xy: [5, 5], target2: "unsummon", target2_xy: null, mode: "unsummon", label: "cast2 wild_card@f5->unsummon", mv_hex: "0d0b37fd" },
+    { type: "cast_spell3", spell: "terraform", spell_id: 19, target: "c2", target_xy: [2, 2], target2: "d3", target2_xy: [3, 3], arg: 0, terrain: "firestorm", label: "cast3 terraform@c2->d3(0)", mv_hex: "0f13162100" },
+    { type: "cast_spell3", spell: "terraform", spell_id: 19, target: "c2", target_xy: [2, 2], target2: "d3", target2_xy: [3, 3], arg: 2, terrain: "flood", label: "cast3 terraform@c2->d3(2)", mv_hex: "0f13162102" },
+    { type: "spawn_terrain", unit: "c2", unit_xy: [2, 2], terrain: "firestorm", terrain_id: 0, dst: "d2", dst_xy: [3, 2], label: "terrain firestorm@c2->d2", mv_hex: "0e160017" },
+  ];
+
+  // 1. Single-target Shield -> executes immediately on target click.
+  const shieldSel = { kind: "spell" as const, spellId: 27, spellName: "shield", target1: null, target2: null };
+  assert.deepEqual([...computeSpellTargeting(shieldSel, legal, spec).targetCells], [c10("c3")]);
+  const rShield = resolveSpellCellClick(shieldSel, c10("c3"), legal, spec);
+  assert.equal(rShield.kind, "execute");
+  if (rShield.kind === "execute") assert.equal(rShield.move.mv_hex, "0a1b20");
+
+  // 2. WildCard -> click enemy f5 -> offers displacement hex e5 + damage/unsummon buttons!
+  const wcSel = { kind: "spell" as const, spellId: 11, spellName: "wild_card", target1: null, target2: null };
+  const rWc1 = resolveSpellCellClick(wcSel, c10("f5"), legal, spec);
+  assert.equal(rWc1.kind, "advance");
+  if (rWc1.kind === "advance") {
+    const view = computeSpellTargeting(rWc1.next, legal, spec);
+    assert.deepEqual([...view.targetCells], [c10("e5")]);
+    assert.equal(view.modeChoices.length, 2);
+    assert.ok(view.modeChoices.some((m) => m.move.mode === "damage"));
+    assert.ok(view.modeChoices.some((m) => m.move.mode === "unsummon"));
+    const rWc2 = resolveSpellCellClick(rWc1.next, c10("e5"), legal, spec);
+    assert.equal(rWc2.kind, "execute");
+    if (rWc2.kind === "execute") assert.equal(rWc2.move.mv_hex, "0d0b3736");
+  }
+
+  // 3. Terraform -> click anchor c2 -> click dst d3 -> offers Firestorm & Flood terrain choices!
+  const tfSel = { kind: "spell" as const, spellId: 19, spellName: "terraform", target1: null, target2: null };
+  const rTf1 = resolveSpellCellClick(tfSel, c10("c2"), legal, spec);
+  assert.equal(rTf1.kind, "advance");
+  if (rTf1.kind === "advance") {
+    const rTf2 = resolveSpellCellClick(rTf1.next, c10("d3"), legal, spec);
+    assert.equal(rTf2.kind, "advance");
+    if (rTf2.kind === "advance") {
+      const view = computeSpellTargeting(rTf2.next, legal, spec);
+      assert.equal(view.modeChoices.length, 2);
+      assert.ok(view.modeChoices[0].label.includes(TERRAINS[0].name));
+      assert.ok(view.modeChoices[1].label.includes(TERRAINS[2].name));
+    }
+  }
+
+  // 4. Native spawn_terrain -> single legal destination executes directly on anchor click.
+  const stSel = { kind: "spawn_terrain" as const, terrainId: 0 as const, unitCell: null };
+  const rSt = resolveSpellCellClick(stSel, c10("c2"), legal, spec);
+  assert.equal(rSt.kind, "execute");
+  if (rSt.kind === "execute") assert.equal(rSt.move.mv_hex, "0e160017");
 });

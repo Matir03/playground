@@ -22,8 +22,24 @@
  */
 
 import { type GameState, Outcome } from "../../gen/playground/game/game_pb";
-import { type BoardSize, MOVE_EXILE_TAG, MOVE_RESIGN_TAG, detectBoardSize, getBoardSpec, tryDecodeBoard } from "./boardModel";
-import { UNITS } from "./units";
+import {
+  type BoardSize,
+  MOVE_ATTACK_SPLIT_TAG,
+  MOVE_CAST_SPELL2_TAG,
+  MOVE_CAST_SPELL3_TAG,
+  MOVE_CAST_SPELL_TAG,
+  MOVE_DISCARD_SPELL_TAG,
+  MOVE_EXILE_TAG,
+  MOVE_PICK_NECRO_TAG,
+  MOVE_PICK_SPELL_TAG,
+  MOVE_RESIGN_TAG,
+  MOVE_SPAWN_TERRAIN_TAG,
+  detectBoardSize,
+  getBoardSpec,
+  tryDecodeBoard,
+} from "./boardModel";
+import { NO_CELL, TERRAINS, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON, spellMetaById } from "./spells";
+import { ADV_NECRO_FULL_NAMES, FALLBACK_UNIT_CHARS, UNITS } from "./units";
 
 export interface HNode {
   id: number;
@@ -301,7 +317,15 @@ export function cellName(i: number, n: BoardSize = 7): string {
  *  shifted every index above zombie by one, which the record then displayed
  *  as fact. */
 function unitCh(u: number): string {
-  return UNITS[u]?.ch ?? `?${u}`;
+  return UNITS[u]?.ch ?? FALLBACK_UNIT_CHARS[u] ?? `?${u}`;
+}
+
+function spellShortName(id: number): string {
+  return spellMetaById(id)?.name ?? `spell#${id}`;
+}
+
+function terrainShortName(id: number): string {
+  return TERRAINS[id]?.key ?? `terrain#${id}`;
 }
 
 /** A move as it should read in the record. Mirrors `MinionsMove` in game.rs;
@@ -327,10 +351,32 @@ export function moveLabel(m: Uint8Array | null, nNode?: HNode, boardN?: BoardSiz
     case 5:
       // A cyclic move: each unit to the next one's cell, in cycle notation.
       return `(${Array.from(m.subarray(1)).map(cell).join(" ")})`;
-    case 6:
+    case MOVE_RESIGN_TAG:
       return "resign";
     case MOVE_EXILE_TAG:
       return `✕${cell(m[1])}`;
+    case MOVE_ATTACK_SPLIT_TAG:
+      return `${cell(m[1])}×${cell(m[2])}(${m[3]})`;
+    case MOVE_PICK_NECRO_TAG:
+      return `pick ${ADV_NECRO_FULL_NAMES[m[1]] ?? `#${m[1]}`}`;
+    case MOVE_CAST_SPELL_TAG: {
+      const sp = spellShortName(m[1]);
+      return m[2] === NO_CELL || m.length < 3 ? `✦${sp}` : `✦${sp}@${cell(m[2])}`;
+    }
+    case MOVE_DISCARD_SPELL_TAG:
+      return `−✦${spellShortName(m[1])}`;
+    case MOVE_PICK_SPELL_TAG:
+      return `pick_spell ${m[1]}`;
+    case MOVE_CAST_SPELL2_TAG: {
+      const sp = spellShortName(m[1]);
+      if (m[1] === 11 && m[3] === WILD_CARD_MODE_DAMAGE) return `✦${sp}@${cell(m[2])}→damage`;
+      if (m[1] === 11 && m[3] === WILD_CARD_MODE_UNSUMMON) return `✦${sp}@${cell(m[2])}→unsummon`;
+      return `✦${sp}@${cell(m[2])}→${cell(m[3])}`;
+    }
+    case MOVE_SPAWN_TERRAIN_TAG:
+      return `⛰${terrainShortName(m[2])}@${cell(m[1])}→${cell(m[3])}`;
+    case MOVE_CAST_SPELL3_TAG:
+      return `✦${spellShortName(m[1])}@${cell(m[2])}→${cell(m[3])}(${terrainShortName(m[4])})`;
     default:
       return `[${Array.from(m).join(" ")}]`;
   }

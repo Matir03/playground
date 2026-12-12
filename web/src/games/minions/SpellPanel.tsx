@@ -1,0 +1,909 @@
+/** Interactive Full-46 Spell Panel & Target-Selection State Machine.
+ *
+ *  Driven directly from the Rust backend's authoritative `/latapi/legal` and
+ *  `/latapi/state` JSON contract (with binary V8 `DecodedBoard.spells` fallback
+ *  when viewing history or offline replays), so spell legality, target sets,
+ *  mana debt, Offer-3 picks, discards, WildCard modes, Terraform terrain kinds,
+ *  and native `spawn_terrain` actions stay 100% synchronized with `game.rs`.
+ */
+
+import { useMemo, useState } from "react";
+import { type BoardSpec, type DecodedBoard } from "./boardModel";
+import {
+  type LegalMoveItem,
+  SPELL_CATEGORY_STYLE,
+  type SpellStateJson,
+  TERRAINS,
+  type TerrainId,
+  formatSpellName,
+  spellMetaById,
+  spellMetaByName,
+} from "./spells";
+import { ADV_NECRO_FULL_NAMES, NECRO_CATALOG_WAVE3, SIDE_FILL, SIDE_NAME } from "./units";
+
+// ── Interactive Spell Selection State Machine (pure & testable) ──────────────
+
+export type SpellCastSelection =
+  | {
+      kind: "spell";
+      spellId: number;
+      spellName: string;
+      /** First selected hex (for 2-target / WildCard / Terraform). */
+      target1: number | null;
+      /** Second selected hex (for Terraform before choosing terrain kind). */
+      target2: number | null;
+    }
+  | {
+      kind: "spawn_terrain";
+      terrainId: TerrainId;
+      /** Selected unit anchor cell. */
+      unitCell: number | null;
+    };
+
+export interface SpellTargetingView {
+  /** Cells to highlight on the hex board as clickable legal targets right now. */
+  targetCells: Set<number>;
+  /** Cells already selected in a multi-step cast (rendered in amber/gold). */
+  pickedCells: number[];
+  /** Non-hex choices to render as action buttons in the prompt bar (e.g. WildCard damage/unsummon, Terraform terrain kinds, Trap single-target). */
+  modeChoices: { label: string; detail?: string; move: LegalMoveItem; color?: string }[];
+  /** Human-readable step instruction shown in the active-cast banner. */
+  prompt: string;
+}
+
+function cellOfLegal(spec: BoardSpec, name?: string | null, xy?: [number, number] | null): number | null {
+  if (xy && xy.length === 2) {
+    const idx = spec.cellIdx(xy[0], xy[1]);
+    return idx >= 0 ? idx : null;
+  }
+  if (name) return spec.parseCell(name);
+  return null;
+}
+
+function movesForSpell(legalMoves: readonly LegalMoveItem[], spellId: number, spellName: string): LegalMoveItem[] {
+  return legalMoves.filter(
+    (m) =>
+      (m.type === "cast_spell" || m.type === "cast_spell2" || m.type === "cast_spell3") &&
+      (m.spell_id === spellId || m.spell === spellName),
+  );
+}
+
+/** Pure projection from `(selection, legalMoves, spec)` to board highlights + prompt choices. */
+export function computeSpellTargeting(
+  selection: SpellCastSelection | null,
+  legalMoves: readonly LegalMoveItem[],
+  spec: BoardSpec,
+): SpellTargetingView {
+  const empty: SpellTargetingView = { targetCells: new Set(), pickedCells: [], modeChoices: [], prompt: "" };
+  if (!selection) return empty;
+
+  if (selection.kind === "spawn_terrain") {
+    const tInfo = TERRAINS[selection.terrainId];
+    const matching = legalMoves.filter(
+      (m) => m.type === "spawn_terrain" && (m.terrain_id === selection.terrainId || m.terrain === tInfo.key),
+    );
+    if (selection.unitCell === null) {
+      const units = new Set<number>();
+      for (const m of matching) {
+        const u = cellOfLegal(spec, m.unit, m.unit_xy);
+        if (u !== null) units.add(u);
+      }
+      return {
+        targetCells: units,
+        pickedCells: [],
+        modeChoices: [],
+        prompt: `${tInfo.glyph} Spawn ${tInfo.name}: select a unit with native terrain_spawn`,
+      };
+    }
+    const dsts = new Set<number>();
+    for (const m of matching) {
+      const u = cellOfLegal(spec, m.unit, m.unit_xy);
+      const dst = cellOfLegal(spec, m.dst, m.dst_xy);
+      if (u === selection.unitCell && dst !== null) dsts.add(dst);
+    }
+    return {
+      targetCells: dsts,
+      pickedCells: [selection.unitCell],
+      modeChoices: [],
+      prompt: `${tInfo.glyph} Spawn ${tInfo.name} from ${spec.cellName(selection.unitCell)}: select destination hex`,
+    };
+  }
+
+  const meta = spellMetaById(selection.spellId) ?? spellMetaByName(selection.spellName);
+  const label = meta?.label ?? formatSpellName(selection.spellName);
+  const moves = movesForSpell(legalMoves, selection.spellId, selection.spellName);
+  if (moves.length === 0) {
+    return { targetCells: new Set(), pickedCells: [], modeChoices: [], prompt: `${label}: no legal targets` };
+  }
+
+  // Step 1: no first target picked yet.
+  if (selection.target1 === null) {
+    const targetCells = new Set<number>();
+    const modeChoices: SpellTargetingView["modeChoices"] = [];
+    for (const m of moves) {
+      const c1 = cellOfLegal(spec, m.target, m.target_xy);
+      if (c1 !== null) {
+        targetCells.add(c1);
+      } else if (m.type === "cast_spell") {
+        modeChoices.push({ label: `Cast ${label}`, move: m, color: "#a78bfa" });
+      }
+    }
+    return {
+      targetCells,
+      pickedCells: [],
+      modeChoices,
+      prompt: `Cast ${label}: ${meta?.targetHint ?? "select target hex"}`,
+    };
+  }
+
+  const t1 = selection.target1;
+  const t1Name = spec.cellName(t1);
+  const afterT1 = moves.filter((m) => cellOfLegal(spec, m.target, m.target_xy) === t1);
+
+  // Step 2: first target picked, second target not yet picked.
+  if (selection.target2 === null) {
+    const targetCells = new Set<number>();
+    const modeChoices: SpellTargetingView["modeChoices"] = [];
+    for (const m of afterT1) {
+      if (m.type === "cast_spell") {
+        // e.g. Trap single-target option when Trap also has 2-target moves.
+        modeChoices.push({ label: `Cast ${label} on ${t1Name}`, move: m, color: "#c084fc" });
+      } else if (m.type === "cast_spell2") {
+        if (m.mode === "damage" || m.target2 === "damage") {
+          modeChoices.push({ label: "+1 Damage", detail: `Deal 1 damage to ${t1Name}`, move: m, color: "#f87171" });
+        } else if (m.mode === "unsummon" || m.target2 === "unsummon") {
+          modeChoices.push({ label: "Unsummon (*)", detail: `Unsummon ${t1Name}`, move: m, color: "#c084fc" });
+        } else {
+          const c2 = cellOfLegal(spec, m.target2, m.target2_xy);
+          if (c2 !== null) targetCells.add(c2);
+        }
+      } else if (m.type === "cast_spell3") {
+        const c2 = cellOfLegal(spec, m.target2, m.target2_xy);
+        if (c2 !== null) targetCells.add(c2);
+      }
+    }
+    const hint =
+      modeChoices.length > 0 && targetCells.size > 0
+        ? "click destination hex or choose a mode below"
+        : modeChoices.length > 0
+          ? "choose a mode below"
+          : "click destination / second hex";
+    return {
+      targetCells,
+      pickedCells: [t1],
+      modeChoices,
+      prompt: `${label} @${t1Name}: ${hint}`,
+    };
+  }
+
+  // Step 3: Terraform (anchor + dst picked -> choose terrain kind 0..3).
+  const t2 = selection.target2;
+  const t2Name = spec.cellName(t2);
+  const afterT2 = afterT1.filter(
+    (m) => m.type === "cast_spell3" && cellOfLegal(spec, m.target2, m.target2_xy) === t2,
+  );
+  const modeChoices: SpellTargetingView["modeChoices"] = afterT2.map((m) => {
+    const tid = (m.arg ?? 0) as TerrainId;
+    const ti = TERRAINS[tid];
+    return {
+      label: ti ? `${ti.glyph} ${ti.name}` : String(m.terrain ?? m.arg ?? "?"),
+      detail: ti?.rule,
+      move: m,
+      color: ti?.color ?? "#2dd4bf",
+    };
+  });
+  return {
+    targetCells: new Set(),
+    pickedCells: [t1, t2],
+    modeChoices,
+    prompt: `${label} @${t1Name}→${t2Name}: choose terrain`,
+  };
+}
+
+export type SpellCellClickResult =
+  | { kind: "execute"; move: LegalMoveItem }
+  | { kind: "advance"; next: SpellCastSelection }
+  | { kind: "noop" };
+
+/** Pure step transition when the user clicks hex `cell` while `selection` is active. */
+export function resolveSpellCellClick(
+  selection: SpellCastSelection,
+  cell: number,
+  legalMoves: readonly LegalMoveItem[],
+  spec: BoardSpec,
+): SpellCellClickResult {
+  if (selection.kind === "spawn_terrain") {
+    const tInfo = TERRAINS[selection.terrainId];
+    const matching = legalMoves.filter(
+      (m) => m.type === "spawn_terrain" && (m.terrain_id === selection.terrainId || m.terrain === tInfo.key),
+    );
+    if (selection.unitCell === null) {
+      const hasUnit = matching.some((m) => cellOfLegal(spec, m.unit, m.unit_xy) === cell);
+      if (!hasUnit) return { kind: "noop" };
+      const dsts = matching.filter((m) => cellOfLegal(spec, m.unit, m.unit_xy) === cell);
+      if (dsts.length === 1) return { kind: "execute", move: dsts[0] };
+      return { kind: "advance", next: { ...selection, unitCell: cell } };
+    }
+    const found = matching.find(
+      (m) =>
+        cellOfLegal(spec, m.unit, m.unit_xy) === selection.unitCell &&
+        cellOfLegal(spec, m.dst, m.dst_xy) === cell,
+    );
+    return found ? { kind: "execute", move: found } : { kind: "noop" };
+  }
+
+  const moves = movesForSpell(legalMoves, selection.spellId, selection.spellName);
+  if (selection.target1 === null) {
+    const matching = moves.filter((m) => cellOfLegal(spec, m.target, m.target_xy) === cell);
+    if (matching.length === 0) return { kind: "noop" };
+    if (matching.length === 1 && matching[0].type === "cast_spell") {
+      return { kind: "execute", move: matching[0] };
+    }
+    return { kind: "advance", next: { ...selection, target1: cell, target2: null } };
+  }
+
+  const afterT1 = moves.filter((m) => cellOfLegal(spec, m.target, m.target_xy) === selection.target1);
+  if (selection.target2 === null) {
+    const matching2 = afterT1.filter(
+      (m) =>
+        (m.type === "cast_spell2" || m.type === "cast_spell3") &&
+        m.mode == null &&
+        m.target2 !== "damage" &&
+        m.target2 !== "unsummon" &&
+        cellOfLegal(spec, m.target2, m.target2_xy) === cell,
+    );
+    if (matching2.length === 0) return { kind: "noop" };
+    if (matching2.length === 1 && matching2[0].type === "cast_spell2") {
+      return { kind: "execute", move: matching2[0] };
+    }
+    if (matching2.every((m) => m.type === "cast_spell3")) {
+      if (matching2.length === 1) return { kind: "execute", move: matching2[0] };
+      return { kind: "advance", next: { ...selection, target2: cell } };
+    }
+    return { kind: "execute", move: matching2[0] };
+  }
+
+  return { kind: "noop" };
+}
+
+// ── SpellPanel Component ─────────────────────────────────────────────────────
+
+export interface SpellPanelProps {
+  board: DecodedBoard;
+  /** Authoritative backend `/latapi/state` spell JSON when available; falls back to `board.spells`. */
+  spellJson?: SpellStateJson | null;
+  /** Legal moves returned by `/latapi/legal` for the active position. */
+  legalMoves: readonly LegalMoveItem[];
+  /** Whether the local user can submit interactive actions right now. */
+  canAct: boolean;
+  /** Whether an action RPC is currently in flight. */
+  busy?: boolean;
+  /** Currently active spell target-selection state (owned by parent `Board.tsx`). */
+  selection: SpellCastSelection | null;
+  onSelect: (next: SpellCastSelection | null) => void;
+  /** Execute a backend-validated move (`mv_hex` + display `label`). */
+  onExecuteMove: (move: LegalMoveItem) => void;
+  /** Analysis reveal toggle (`reveal=1` shows opponent hand & remaining deck counts). */
+  reveal: boolean;
+  onToggleReveal: () => void;
+}
+
+export function SpellPanel({
+  board,
+  spellJson,
+  legalMoves,
+  canAct,
+  busy = false,
+  selection,
+  onSelect,
+  onExecuteMove,
+  reveal,
+  onToggleReveal,
+}: SpellPanelProps) {
+  const [showDeck, setShowDeck] = useState(false);
+
+  const decodedSp = board.spells ?? null;
+  const activeSide = board.side;
+  const oppSide = 1 - activeSide;
+
+  // Merge backend SpellStateJson with decoded binary v8 fallback.
+  const view = useMemo(() => {
+    if (spellJson) {
+      return {
+        wave: spellJson.spells_wave,
+        mana: spellJson.mana,
+        manaDebt: spellJson.mana_debt,
+        infMana: spellJson.inf_mana,
+        manaWellUsed: spellJson.mana_well_used,
+        repeatSpell: spellJson.repeat_spell,
+        manaDrains: spellJson.mana_drains,
+        myHand: spellJson.spell_hand,
+        oppHandCount: spellJson.opp_hand_count,
+        oppHand: spellJson.opp_spell_hand,
+        deckTotal: spellJson.deck_total,
+        deckCounts: spellJson.spell_deck_counts,
+        discardTotal: spellJson.discard_total,
+        discardCounts: spellJson.spell_discard_counts,
+        offer: spellJson.spell_offer,
+        offerPending: spellJson.offer_pending,
+        offerMustPick: spellJson.offer_must_pick,
+        terrains: spellJson.terrains,
+        blockades: spellJson.blockades,
+      };
+    }
+    if (!decodedSp) return null;
+    const myCounts = decodedSp.hands[activeSide];
+    const oppCounts = decodedSp.hands[oppSide];
+    const myHand: { id: number; name: string; count: number }[] = [];
+    const oppHand: { id: number; name: string; count: number }[] = [];
+    let oppHandCount = 0;
+    let deckTotal = 0;
+    let discardTotal = 0;
+    for (let id = 0; id < myCounts.length; id++) {
+      const m = spellMetaById(id);
+      const name = m?.name ?? `spell_${id}`;
+      if (myCounts[id] > 0) myHand.push({ id, name, count: myCounts[id] });
+      if (oppCounts[id] > 0) {
+        oppHandCount += oppCounts[id];
+        oppHand.push({ id, name, count: oppCounts[id] });
+      }
+      deckTotal += decodedSp.deckCounts[id] ?? 0;
+      discardTotal += decodedSp.pubSpent[id] ?? 0;
+    }
+    const offer = decodedSp.offered
+      ? [
+          { id: decodedSp.offered[0], name: spellMetaById(decodedSp.offered[0])?.name ?? `spell_${decodedSp.offered[0]}` },
+          { id: decodedSp.offered[1], name: spellMetaById(decodedSp.offered[1])?.name ?? `spell_${decodedSp.offered[1]}` },
+        ]
+      : null;
+    const terrains = decodedSp.terrains
+      .map((cell, tid) =>
+        cell !== 0xff
+          ? {
+              kind: TERRAINS[tid].key,
+              kind_id: tid,
+              cell,
+              cell_name: board.spec.cellName(cell),
+              xy: [board.spec.cellX(cell), board.spec.cellY(cell)] as [number, number],
+              owner: null,
+            }
+          : null,
+      )
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+    const blockades = [...decodedSp.blockades.entries()].map(([cell, owner]) => ({
+      cell,
+      cell_name: board.spec.cellName(cell),
+      xy: [board.spec.cellX(cell), board.spec.cellY(cell)] as [number, number],
+      owner,
+    }));
+    return {
+      wave: decodedSp.spellsWave,
+      mana: decodedSp.mana,
+      manaDebt: decodedSp.manaDebt,
+      infMana: decodedSp.infMana,
+      manaWellUsed: false,
+      repeatSpell: false,
+      manaDrains: decodedSp.manaDrains,
+      myHand,
+      oppHandCount,
+      oppHand: reveal ? oppHand : null,
+      deckTotal,
+      deckCounts: reveal ? Array.from(decodedSp.deckCounts) : null,
+      discardTotal,
+      discardCounts: Array.from(decodedSp.pubSpent),
+      offer,
+      offerPending: !!offer,
+      offerMustPick: !!offer && board.phase === 2,
+      terrains,
+      blockades,
+    };
+  }, [spellJson, decodedSp, activeSide, oppSide, board.spec, board.phase, reveal]);
+
+  const targeting = useMemo(
+    () => computeSpellTargeting(selection, legalMoves, board.spec),
+    [selection, legalMoves, board.spec],
+  );
+
+  // Legal move indices by type for quick lookup.
+  const necroPicks = useMemo(() => legalMoves.filter((m) => m.type === "pick_necro"), [legalMoves]);
+  const offerPicks = useMemo(() => legalMoves.filter((m) => m.type === "pick_spell"), [legalMoves]);
+  const legalCastSpellIds = useMemo(() => {
+    const s = new Set<number>();
+    for (const m of legalMoves) {
+      if ((m.type === "cast_spell" || m.type === "cast_spell2" || m.type === "cast_spell3") && m.spell_id != null) {
+        s.add(m.spell_id);
+      }
+    }
+    return s;
+  }, [legalMoves]);
+  const legalDiscardBySpellId = useMemo(() => {
+    const map = new Map<number, LegalMoveItem>();
+    for (const m of legalMoves) {
+      if (m.type === "discard_spell" && m.spell_id != null) map.set(m.spell_id, m);
+    }
+    return map;
+  }, [legalMoves]);
+  const legalSpawnTerrainIds = useMemo(() => {
+    const s = new Set<TerrainId>();
+    for (const m of legalMoves) {
+      if (m.type === "spawn_terrain" && m.terrain_id != null && m.terrain_id >= 0 && m.terrain_id < 4) {
+        s.add(m.terrain_id as TerrainId);
+      }
+    }
+    return s;
+  }, [legalMoves]);
+
+  if (!view && necroPicks.length === 0) return null;
+
+  const handleCardClick = (spellId: number, spellName: string) => {
+    if (!canAct || busy) return;
+    if (selection?.kind === "spell" && selection.spellId === spellId) {
+      onSelect(null);
+      return;
+    }
+    const matching = movesForSpell(legalMoves, spellId, spellName);
+    if (matching.length === 0) return;
+    // Instant cast for 0-target global spells (Drain, ManaWell, Repeat).
+    if (matching.length === 1 && matching[0].type === "cast_spell" && matching[0].target == null && matching[0].target_xy == null) {
+      onSelect(null);
+      onExecuteMove(matching[0]);
+      return;
+    }
+    onSelect({ kind: "spell", spellId, spellName, target1: null, target2: null });
+  };
+
+  return (
+    <div
+      className="panel-card"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: "0.45rem",
+        padding: "0.55rem 0.65rem",
+        borderColor: "rgba(139, 92, 246, 0.35)",
+      }}
+    >
+      {/* Header: Wave, Mana, Deck/Discard, Opp Hand, Reveal toggle */}
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.4rem", flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "0.35rem", flexWrap: "wrap" }}>
+          <strong style={{ fontSize: "0.84rem", color: "#c4b5fd" }}>✦ Spells</strong>
+          {view && (
+            <>
+              <span className="badge badge--accent" title={`Active spell wave (1..6)`}>
+                W{view.wave}
+              </span>
+              <span
+                className="badge"
+                style={{
+                  background: view.manaDebt > 0 ? "rgba(239,68,68,0.18)" : "rgba(56,189,248,0.18)",
+                  color: view.manaDebt > 0 ? "#fca5a5" : "#7dd3fc",
+                  border: `1px solid ${view.manaDebt > 0 ? "rgba(239,68,68,0.4)" : "rgba(56,189,248,0.35)"}`,
+                  fontWeight: 700,
+                }}
+                title="Active player's mana available this turn"
+              >
+                {view.infMana ? "∞ Mana" : `Mana ${view.mana}`}
+                {view.manaDebt > 0 && ` (debt ${view.manaDebt})`}
+              </span>
+              {view.manaWellUsed && (
+                <span className="badge badge--warn" title="Mana Well already used this turn">
+                  Well used
+                </span>
+              )}
+              {view.repeatSpell && (
+                <span className="badge badge--ok" title="Repeat active this turn">
+                  Repeat
+                </span>
+              )}
+              {view.manaDrains[activeSide] > 0 && (
+                <span className="badge badge--danger" title="Mana drained on your next turn">
+                  Drained −{view.manaDrains[activeSide]}
+                </span>
+              )}
+            </>
+          )}
+        </div>
+        {view && (
+          <div style={{ display: "flex", alignItems: "center", gap: "0.35rem", fontSize: "0.73rem", flexWrap: "wrap" }}>
+            <span className="badge badge--muted" title="Cards remaining in shared spell deck">
+              Deck {view.deckTotal}
+            </span>
+            <span className="badge badge--muted" title="Publicly spent / discarded spell cards">
+              Disc {view.discardTotal}
+            </span>
+            <span className="badge badge--muted" title={`${SIDE_NAME[oppSide]}'s spell hand size`}>
+              Opp ✦{view.oppHandCount}
+            </span>
+            <button
+              type="button"
+              className={`btn btn--sm${reveal ? " btn--active" : " btn--subtle"}`}
+              style={{ padding: "0.08rem 0.38rem", fontSize: "0.69rem" }}
+              onClick={onToggleReveal}
+              title="Toggle analysis reveal (shows opponent's hidden spell hand & deck breakdown)"
+            >
+              {reveal ? "👁 Revealed" : "👁 Reveal"}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Advanced Necromancer Pick Prompt (9-necro support incl. mana & terrain) */}
+      {necroPicks.length > 0 && (
+        <div
+          style={{
+            padding: "0.45rem 0.55rem",
+            borderRadius: "var(--radius-sm)",
+            background: "rgba(250, 204, 21, 0.12)",
+            border: "1px solid rgba(250, 204, 21, 0.45)",
+            display: "flex",
+            flexDirection: "column",
+            gap: "0.35rem",
+          }}
+        >
+          <div style={{ fontSize: "0.78rem", fontWeight: 700, color: "#fde68a" }}>
+            Choose Advanced Necromancer ({SIDE_NAME[activeSide]})
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "0.3rem" }}>
+            {necroPicks.map((m) => {
+              const slotName = m.necro ?? (m.slot != null ? ADV_NECRO_FULL_NAMES[m.slot] : null) ?? m.label;
+              const spec = NECRO_CATALOG_WAVE3.find((n) => n.name === slotName);
+              return (
+                <button
+                  key={m.mv_hex}
+                  type="button"
+                  className="btn btn--sm"
+                  disabled={!canAct || busy}
+                  onClick={() => onExecuteMove(m)}
+                  title={
+                    spec
+                      ? `${spec.label}: Def ${spec.def.defense}, Spd ${spec.def.speed}, Rng ${spec.def.range}, $${spec.baseIncome}/t${spec.extraZombies ? `, +${spec.extraZombies}Z` : ""}${spec.def.infMana ? ", ∞ Mana" : ""}${spec.def.terrainSpawn ? ", 4 Terrains" : ""}`
+                      : m.label
+                  }
+                >
+                  <strong>{slotName}</strong>
+                  {spec && (
+                    <span style={{ opacity: 0.72, fontSize: "0.7rem", marginLeft: 4 }}>
+                      {spec.def.infMana
+                        ? "∞M"
+                        : spec.def.terrainSpawn
+                          ? "⛰×4"
+                          : spec.extraZombies
+                            ? "+1Z"
+                            : `D${spec.def.defense}`}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Offer-3 / 1-of-2 Spell Pick Prompt */}
+      {view && view.offerPending && view.offer && (
+        <div
+          style={{
+            padding: "0.45rem 0.55rem",
+            borderRadius: "var(--radius-sm)",
+            background: "rgba(167, 139, 250, 0.14)",
+            border: "1px solid rgba(167, 139, 250, 0.48)",
+            display: "flex",
+            flexDirection: "column",
+            gap: "0.35rem",
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.4rem" }}>
+            <strong style={{ fontSize: "0.78rem", color: "#ddd6fe" }}>
+              {view.offerMustPick ? "Settle Turn: Pick 1 of 2 Offered Spells" : "Offered Spells (Pick 1 to finish turn)"}
+            </strong>
+            {view.manaDebt > 0 && (
+              <span className="badge badge--danger" style={{ fontSize: "0.68rem" }}>
+                Pay {view.manaDebt} mana debt before picking
+              </span>
+            )}
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "0.35rem" }}>
+            {view.offer.map((item, idx) => {
+              const meta = spellMetaById(item.id);
+              const catStyle = meta ? SPELL_CATEGORY_STYLE[meta.category] : null;
+              const pickMove = offerPicks.find((m) => m.idx === idx);
+              return (
+                <button
+                  key={`${idx}-${item.id}`}
+                  type="button"
+                  className="btn btn--sm"
+                  disabled={!canAct || busy || !pickMove}
+                  onClick={() => pickMove && onExecuteMove(pickMove)}
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "flex-start",
+                    gap: "0.15rem",
+                    padding: "0.38rem 0.5rem",
+                    textAlign: "left",
+                    borderLeft: catStyle ? `3px solid ${catStyle.color}` : undefined,
+                  }}
+                  title={meta?.description ?? item.name}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", width: "100%", gap: "0.25rem" }}>
+                    <strong style={{ fontSize: "0.78rem" }}>{meta?.label ?? formatSpellName(item.name)}</strong>
+                    <span className="badge badge--muted" style={{ fontSize: "0.66rem" }}>
+                      {meta ? `${meta.cost}M` : ""}
+                    </span>
+                  </div>
+                  {meta && (
+                    <span style={{ fontSize: "0.69rem", opacity: 0.78, lineHeight: 1.25 }}>
+                      {meta.cantrip ? "Cantrip · " : ""}
+                      {meta.description}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Active Target-Selection Prompt Banner */}
+      {selection && (
+        <div
+          style={{
+            padding: "0.42rem 0.55rem",
+            borderRadius: "var(--radius-sm)",
+            background: "rgba(192, 132, 252, 0.16)",
+            border: "1px solid rgba(192, 132, 252, 0.55)",
+            display: "flex",
+            flexDirection: "column",
+            gap: "0.32rem",
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.4rem" }}>
+            <span style={{ fontSize: "0.76rem", fontWeight: 600, color: "#e9d5ff" }}>{targeting.prompt}</span>
+            <button
+              type="button"
+              className="btn btn--sm btn--subtle"
+              style={{ padding: "0.08rem 0.42rem", fontSize: "0.7rem" }}
+              onClick={() => onSelect(null)}
+            >
+              Cancel (Esc)
+            </button>
+          </div>
+          {targeting.modeChoices.length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "0.3rem" }}>
+              {targeting.modeChoices.map((mc) => (
+                <button
+                  key={mc.move.mv_hex}
+                  type="button"
+                  className="btn btn--sm btn--primary"
+                  disabled={!canAct || busy}
+                  onClick={() => {
+                    onSelect(null);
+                    onExecuteMove(mc.move);
+                  }}
+                  title={mc.detail}
+                  style={mc.color ? { borderColor: mc.color } : undefined}
+                >
+                  {mc.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Active Player's Spell Hand */}
+      {view && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.3rem" }}>
+          <div style={{ fontSize: "0.69rem", fontWeight: 700, letterSpacing: "0.05em", textTransform: "uppercase", opacity: 0.65 }}>
+            {SIDE_NAME[activeSide]} Hand ({view.myHand.reduce((s, c) => s + c.count, 0)})
+          </div>
+          {view.myHand.length === 0 ? (
+            <div style={{ fontSize: "0.74rem", opacity: 0.6 }}>No spells in hand.</div>
+          ) : (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(9.2rem, 1fr))", gap: "0.32rem" }}>
+              {view.myHand.map((item) => {
+                const meta = spellMetaById(item.id);
+                const catStyle = meta ? SPELL_CATEGORY_STYLE[meta.category] : null;
+                const canCast = canAct && legalCastSpellIds.has(item.id);
+                const discardMv = canAct ? legalDiscardBySpellId.get(item.id) : undefined;
+                const isSelected = selection?.kind === "spell" && selection.spellId === item.id;
+                return (
+                  <div
+                    key={item.id}
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "0.18rem",
+                      padding: "0.34rem 0.44rem",
+                      borderRadius: "var(--radius-sm)",
+                      background: isSelected
+                        ? "rgba(192, 132, 252, 0.22)"
+                        : canCast
+                          ? "var(--surface-subtle)"
+                          : "rgba(15, 23, 42, 0.25)",
+                      border: `1px solid ${isSelected ? "#c084fc" : canCast ? "rgba(167,139,250,0.45)" : "var(--border)"}`,
+                      borderLeft: catStyle ? `3px solid ${catStyle.color}` : undefined,
+                      opacity: canCast || discardMv ? 1 : 0.62,
+                    }}
+                    title={`${meta?.label ?? item.name} (${meta?.cost ?? 0}M${meta?.cantrip ? ", Cantrip" : ""}${meta?.duration ? ", Duration" : ""}${meta?.banner ? ", Banner" : ""})\n${meta?.targetHint ?? ""}\n${meta?.description ?? ""}`}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.2rem" }}>
+                      <button
+                        type="button"
+                        disabled={!canCast || busy}
+                        onClick={() => handleCardClick(item.id, item.name)}
+                        style={{
+                          background: "none",
+                          border: "none",
+                          padding: 0,
+                          color: "inherit",
+                          font: "inherit",
+                          fontWeight: 700,
+                          fontSize: "0.76rem",
+                          textAlign: "left",
+                          cursor: canCast && !busy ? "pointer" : "default",
+                          flex: "1 1 auto",
+                        }}
+                      >
+                        {meta?.label ?? formatSpellName(item.name)}
+                        {item.count > 1 && <span style={{ opacity: 0.72, marginLeft: 3 }}>×{item.count}</span>}
+                      </button>
+                      <span
+                        className="badge"
+                        style={{
+                          fontSize: "0.64rem",
+                          padding: "0 0.28rem",
+                          background: (meta?.cost ?? 0) > 0 ? "rgba(56,189,248,0.18)" : "rgba(148,163,184,0.16)",
+                          color: (meta?.cost ?? 0) > 0 ? "#7dd3fc" : "var(--text-muted)",
+                        }}
+                      >
+                        {meta?.cost ?? 0}M
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.25rem", fontSize: "0.66rem" }}>
+                      <span style={{ opacity: 0.72, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {meta?.cantrip ? "Cantrip · " : ""}
+                        {meta?.targetHint ?? ""}
+                      </span>
+                      {discardMv && (
+                        <button
+                          type="button"
+                          className="btn btn--sm btn--subtle"
+                          disabled={busy}
+                          onClick={() => {
+                            onSelect(null);
+                            onExecuteMove(discardMv);
+                          }}
+                          style={{ padding: "0 0.28rem", fontSize: "0.63rem", flex: "0 0 auto" }}
+                          title={`Discard ${meta?.label ?? item.name} for +1 mana`}
+                        >
+                          −✦ +1M
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Native Wave-3+ Terrain Spawn Actions (0M, 0 cards) */}
+      {canAct && legalSpawnTerrainIds.size > 0 && (
+        <div style={{ display: "flex", alignItems: "center", gap: "0.3rem", flexWrap: "wrap" }}>
+          <span style={{ fontSize: "0.68rem", fontWeight: 700, textTransform: "uppercase", opacity: 0.65 }}>
+            Native Terrain:
+          </span>
+          {TERRAINS.filter((t) => legalSpawnTerrainIds.has(t.id)).map((t) => {
+            const active = selection?.kind === "spawn_terrain" && selection.terrainId === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                className={`btn btn--sm${active ? " btn--active" : ""}`}
+                disabled={busy}
+                onClick={() => onSelect(active ? null : { kind: "spawn_terrain", terrainId: t.id, unitCell: null })}
+                style={{ fontSize: "0.7rem", borderColor: t.color, color: active ? "#fff" : t.color }}
+                title={`Place ${t.name} natively (free, no card/mana): ${t.rule}`}
+              >
+                {t.glyph} {t.short}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Active Board Terrains & Blockades strip */}
+      {view && (view.terrains.length > 0 || view.blockades.length > 0) && (
+        <div style={{ display: "flex", alignItems: "center", gap: "0.3rem", flexWrap: "wrap", fontSize: "0.7rem" }}>
+          {view.terrains.map((t) => {
+            const info = TERRAINS[t.kind_id];
+            return (
+              <span
+                key={`t-${t.kind_id}-${t.cell}`}
+                className="badge"
+                style={{ background: info?.badgeBg, color: info?.color, border: `1px solid ${info?.color ?? "#888"}` }}
+                title={`${info?.name ?? t.kind} at ${t.cell_name}: ${info?.rule ?? ""}`}
+              >
+                {info?.glyph ?? "⛰"} {info?.short ?? t.kind} @{t.cell_name}
+              </span>
+            );
+          })}
+          {view.blockades.map((b) => (
+            <span
+              key={`b-${b.cell}`}
+              className="badge"
+              style={{ border: `1px solid ${SIDE_FILL[b.owner]}`, color: SIDE_FILL[b.owner] }}
+              title={`Blockade (${SIDE_NAME[b.owner]}) at ${b.cell_name}`}
+            >
+              ⊘ Blk @{b.cell_name}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* Revealed Opponent Hand (when reveal=1) & Optional Deck/Discard Inspector */}
+      {view && reveal && view.oppHand && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.2rem", paddingTop: "0.2rem", borderTop: "1px solid var(--border)" }}>
+          <div style={{ fontSize: "0.68rem", fontWeight: 700, textTransform: "uppercase", opacity: 0.65 }}>
+            {SIDE_NAME[oppSide]} Hand (Revealed · {view.oppHandCount})
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "0.25rem" }}>
+            {view.oppHand.length === 0 ? (
+              <span style={{ fontSize: "0.72rem", opacity: 0.6 }}>Empty</span>
+            ) : (
+              view.oppHand.map((c) => (
+                <span key={c.id} className="badge badge--muted" style={{ fontSize: "0.69rem" }}>
+                  {formatSpellName(c.name)}
+                  {c.count > 1 ? ` ×${c.count}` : ""}
+                </span>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {view && (view.discardTotal > 0 || (reveal && view.deckCounts)) && (
+        <div>
+          <button
+            type="button"
+            className="btn btn--sm btn--subtle"
+            style={{ fontSize: "0.68rem", padding: "0.05rem 0.35rem" }}
+            onClick={() => setShowDeck((v) => !v)}
+          >
+            {showDeck ? "▾ Hide" : "▸ Show"} discard{reveal && view.deckCounts ? " & deck" : ""}
+          </button>
+          {showDeck && (
+            <div style={{ display: "flex", flexDirection: "column", gap: "0.25rem", marginTop: "0.3rem", fontSize: "0.69rem" }}>
+              {view.discardTotal > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "0.22rem", alignItems: "center" }}>
+                  <span style={{ opacity: 0.65, fontWeight: 700 }}>Spent/Disc:</span>
+                  {view.discardCounts.map((cnt, id) =>
+                    cnt > 0 ? (
+                      <span key={id} className="badge badge--muted" style={{ fontSize: "0.65rem" }}>
+                        {spellMetaById(id)?.label ?? id} ×{cnt}
+                      </span>
+                    ) : null,
+                  )}
+                </div>
+              )}
+              {reveal && view.deckCounts && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "0.22rem", alignItems: "center" }}>
+                  <span style={{ opacity: 0.65, fontWeight: 700 }}>Deck ({view.deckTotal}):</span>
+                  {view.deckCounts.map((cnt, id) =>
+                    cnt > 0 ? (
+                      <span key={id} className="badge badge--muted" style={{ fontSize: "0.65rem" }}>
+                        {spellMetaById(id)?.label ?? id} ×{cnt}
+                      </span>
+                    ) : null,
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

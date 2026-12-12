@@ -30,8 +30,9 @@ import {
   type DecodedBoard,
   HEX_R,
   canAttackPiece,
-  damageOf,
+  damageOn,
   decodeBoard,
+  effectiveUnitStatsAt,
   encodeCell,
   getBoardSpec,
   hasAttacked,
@@ -40,16 +41,18 @@ import {
   moveTargets,
   pieceSide,
   pieceUnit,
-  remainingHp,
+  remainingHpAt,
   spawnCells,
   summarizeBoard,
   threatCells,
+  unitDefFor,
 } from "./boardModel";
 import { diffPositions, type PositionDiff } from "./diff";
 import { EconomyHud, UnitInspectorCard, VariantBadge } from "./InspectorHud";
+import { TERRAINS, type TerrainId, type UnitDur, durationBadgesOf } from "./spells";
 import { marksOf, type Marks } from "./turnLabels";
 import { HexStatsOverlay, UnitGlyph, roundedHexPath } from "./unitArt";
-import { BUYABLE, SIDE_FILL, SIDE_NAME, UNITS } from "./units";
+import { SIDE_FILL, SIDE_NAME, UNITS, type UnitDef } from "./units";
 
 /** Backwards compatibility: `marksOf` / `Marks` used to live here. */
 export { marksOf, type Marks } from "./turnLabels";
@@ -111,9 +114,8 @@ type HeadIds = Record<HeadKind, string>;
 
 // ── Unit Icons (physical-token-inspired SVGs) ───────────────────────────────
 
-/** Crisp vector icon for each of the 6 Minions units, modeled on the physical
- *  Minions hex tiles (usable in shop buttons, inspector cards, and drag badges). */
-export function UnitIcon({ unit, color, size = 16 }: { unit: number; color: string; size?: number }) {
+/** Crisp vector icon for any Minions unit (classic 0..5 + Wave-3+ arb24 slots). */
+export function UnitIcon({ unit, def, color, size = 16 }: { unit: number; def?: UnitDef | null; color: string; size?: number }) {
   return (
     <svg
       width={size}
@@ -122,7 +124,7 @@ export function UnitIcon({ unit, color, size = 16 }: { unit: number; color: stri
       aria-hidden
       style={{ display: "inline-block", verticalAlign: "middle", flex: "0 0 auto" }}
     >
-      <UnitGlyph unit={unit} color={color} cutout="#181c24" scale={1} />
+      <UnitGlyph unit={unit} def={def} color={color} cutout="#181c24" scale={1} />
     </svg>
   );
 }
@@ -130,10 +132,20 @@ export function UnitIcon({ unit, color, size = 16 }: { unit: number; color: stri
 // ── Piece ───────────────────────────────────────────────────────────────────
 
 export interface PieceProps {
-  /** Cell byte (`1 + unit + 6*side`), non-zero. */
+  /** Cell byte (`1 + unit + 6*side` or extended `0x80` tagged), non-zero. */
   cell: number;
   /** pstate byte (moved / attacked / exhausted bits, damage). */
   pstate: number;
+  /** Optional unit definition (v5+ variable roster or specialized necromancer). */
+  def?: UnitDef | null;
+  /** Active EOT duration record on this cell (Shield, Protection, ImpendingDoom, etc.). */
+  dur?: UnitDur | null;
+  /** Exact damage override (`dmgHi` in v8). */
+  dmgOverride?: number;
+  /** Effective attack string override when modified by spells. */
+  effAttack?: string;
+  /** Effective defense override when modified by spells. */
+  effDefense?: number;
   /** Standing on a graveyard: draws the upper-left † medallion. */
   grave?: boolean;
   /** Spawned on the compared turn (post-turn reminder when `exhausted` was cleared at turn end). */
@@ -146,15 +158,14 @@ export interface PieceProps {
   r?: number;
 }
 
-/** One unit, drawn around (0, 0) as a rounded flat-top hex token modeled on the
- *  physical Minions pieces: side-coloured hex tile, real-life-inspired vector
- *  illustration, 4 distinct action states (fresh, moved, attacked, exhausted),
- *  optional physical-token stats overlay, damage badge when damaged,
- *  upper-left † medallion when holding a graveyard, and a pulsing `!` warning
- *  badge when a necromancer faces lethal threat. */
 export const Piece = memo(function Piece({
   cell,
   pstate,
+  def: givenDef,
+  dur,
+  dmgOverride,
+  effAttack,
+  effDefense,
   grave = false,
   spawned = false,
   showStats = false,
@@ -164,9 +175,9 @@ export const Piece = memo(function Piece({
   const clipId = useId();
   const side = pieceSide(cell);
   const unit = pieceUnit(cell);
-  const def = UNITS[unit];
+  const def = givenDef ?? UNITS[unit];
   if (!def || side > 1) return null;
-  const dmg = damageOf(pstate);
+  const dmg = dmgOverride ?? ((pstate >> 3) & 7);
   const exhausted = isExhausted(pstate);
   const attacked = !exhausted && hasAttacked(pstate);
   const movedOnly = !exhausted && !attacked && hasMoved(pstate);
@@ -195,8 +206,10 @@ export const Piece = memo(function Piece({
   const glyphScale = (showStats ? (unit === 0 ? 0.80 : 0.84) : unit === 0 ? 0.98 : 1.04) * s;
   const glyphY = (showStats ? (def.cost > 0 ? 0.0 : -1.2) : unit === 0 ? 0.8 : 0) * s;
   const showLethal = !!def.necromancer && lethal;
-
   const hasStateRing = exhausted || spawnReminder || attacked || movedOnly;
+  const durBadges = dur ? durationBadgesOf(dur) : [];
+  const totalWard = (def.ward ?? 0) + (dur?.wardBonus ?? 0);
+  const hasDoom = durBadges.some((b) => b.tone === "doom");
 
   return (
     <g style={{ pointerEvents: "none" }}>
@@ -215,8 +228,8 @@ export const Piece = memo(function Piece({
           strokeLinejoin="round"
         />
         <g clipPath={`url(#${clipId})`}>
-          <UnitGlyph unit={unit} color={glyphInk} cutout={tileFill} scale={glyphScale} y={glyphY} />
-          {showStats && <HexStatsOverlay def={def} tileR={tileR} />}
+          <UnitGlyph unit={unit} def={def} color={glyphInk} cutout={tileFill} scale={glyphScale} y={glyphY} />
+          {showStats && <HexStatsOverlay def={def} tileR={tileR} effAttack={effAttack} effDefense={effDefense} />}
         </g>
       </g>
 
@@ -232,6 +245,11 @@ export const Piece = memo(function Piece({
         />
       )}
 
+      {/* Subtle doom rim when targeted by Impending Doom */}
+      {hasDoom && !showLethal && (
+        <path d={outerPath} fill="none" stroke="#ef4444" strokeWidth={1.6 * s} strokeDasharray="3 2" opacity={0.9} />
+      )}
+
       {/* Pulsing red outer check rim (rendered behind corner medallions so it never slices across †, -dmg, or status pips) */}
       {showLethal && (
         <path d={outerPath} fill="none" stroke="#ef4444" strokeWidth={2.0 * s}>
@@ -239,8 +257,7 @@ export const Piece = memo(function Piece({
         </path>
       )}
 
-      {/* State corner pip on upper-right sloped edge (tucked strictly inside HEX_R boundary so adjacent hexes/pieces never clip):
-          cyan = moved, red = attacked, emerald '+' = newly spawned / post-turn spawn reminder */}
+      {/* State corner pip on upper-right sloped edge */}
       {movedOnly && (
         <circle cx={10.6 * s} cy={-9.8 * s} r={2.9 * s} fill="#38bdf8" stroke="#151921" strokeWidth={0.95 * s} />
       )}
@@ -256,18 +273,67 @@ export const Piece = memo(function Piece({
         </g>
       )}
 
-      {/* Damage badge on lower-right sloped edge (tucked inside hex boundary & clear of bottom stat ribbon) */}
+      {/* Native/bonus Ward pip on top-center when unit has Ward >= 1 (and not obscured by stats top band) */}
+      {totalWard > 0 && r >= 14 && (
+        <g transform={`translate(0,${-14.2 * s})`}>
+          <rect
+            x={-6.4 * s}
+            y={-3.1 * s}
+            width={12.8 * s}
+            height={6.2 * s}
+            rx={2.5 * s}
+            fill="#1e3a5f"
+            stroke="#60a5fa"
+            strokeWidth={0.75 * s}
+          />
+          <text textAnchor="middle" dy="0.35em" fontSize={4.6 * s} fontWeight={800} fill="#bae6fd">
+            W{totalWard}
+          </text>
+        </g>
+      )}
+
+      {/* Compact EOT duration & banner badges along bottom-left edge (up to 2 pills + overflow) */}
+      {durBadges.length > 0 && r >= 14 && (
+        <g transform={`translate(${-9.4 * s},${9.6 * s})`}>
+          {durBadges.slice(0, 2).map((b, idx) => (
+            <g key={b.key} transform={`translate(${(idx * 10.2) * s},0)`}>
+              <rect
+                x={-4.8 * s}
+                y={-3.2 * s}
+                width={9.6 * s}
+                height={6.4 * s}
+                rx={2.2 * s}
+                fill="#111827"
+                stroke={b.color}
+                strokeWidth={0.85 * s}
+              />
+              <text textAnchor="middle" dy="0.36em" fontSize={4.0 * s} fontWeight={800} fill={b.color}>
+                {b.short}
+              </text>
+            </g>
+          ))}
+          {durBadges.length > 2 && (
+            <g transform={`translate(${19.2 * s},0)`}>
+              <circle r={2.8 * s} fill="#111827" stroke="#e2e8f0" strokeWidth={0.7 * s} />
+              <text textAnchor="middle" dy="0.36em" fontSize={3.8 * s} fontWeight={800} fill="#f8fafc">
+                +{durBadges.length - 2}
+              </text>
+            </g>
+          )}
+        </g>
+      )}
+
+      {/* Damage badge on lower-right sloped edge */}
       {dmg > 0 && (
         <g transform={`translate(${(showStats ? 10.4 : 10.0) * s},${(showStats ? 9.5 : 9.2) * s})`}>
           <circle r={(showStats ? 3.8 : 4.5) * s} fill="#c0392b" stroke="#151921" strokeWidth={0.85 * s} />
-          <text textAnchor="middle" dy="0.35em" fontSize={(showStats ? 5.6 : 6.5) * s} fontWeight={800} fill="#fff">
+          <text textAnchor="middle" dy="0.35em" fontSize={(dmg >= 10 ? 4.8 : showStats ? 5.6 : 6.5) * s} fontWeight={800} fill="#fff">
             -{dmg}
           </text>
         </g>
       )}
 
-      {/* Orthogonal graveyard marker: crisp † medallion on upper-left (shifts lower-left if lethal '!' takes upper-left),
-          tucked inside hex boundary and leaving the hex border 100% dedicated to unit action status */}
+      {/* Orthogonal graveyard marker */}
       {grave && (
         <g transform={`translate(${-10.2 * s},${(showLethal ? 9.6 : -9.5) * s})`}>
           <circle r={3.9 * s} fill="#242019" stroke={GRAVE_RING} strokeWidth={1.0 * s} />
@@ -500,6 +566,43 @@ function MarksLayer({
             ∅
           </text>
         ))}
+      {m.spellArrows?.map((sa, k) => (
+        <BoardArrow
+          key={`sa${k}`}
+          x1={cx(sa.from)}
+          y1={cy(sa.from)}
+          x2={cx(sa.to)}
+          y2={cy(sa.to)}
+          color={c("#c084fc")}
+          head={hl ? heads.hl : heads.cycle}
+          dash="3 2.5"
+          width={hl ? 2.6 : 2.1}
+        />
+      ))}
+      {m.terrainPlacements?.map((tp, k) => (
+        <BoardArrow
+          key={`tp${k}`}
+          x1={cx(tp.from)}
+          y1={cy(tp.from)}
+          x2={cx(tp.to)}
+          y2={cy(tp.to)}
+          color={c("#2dd4bf")}
+          head={hl ? heads.hl : heads.move}
+          dash="2.5 2.5"
+          width={hl ? 2.5 : 2.0}
+        />
+      ))}
+      {m.spellTargets?.map((st, k) => (
+        <polygon
+          key={`st${k}`}
+          transform={`${at(st.cell)} scale(0.9)`}
+          points={spec.hexPoints}
+          fill={hl ? "rgba(255,204,51,0.14)" : "rgba(192,132,252,0.14)"}
+          stroke={c("#c084fc")}
+          strokeWidth={1.9}
+          strokeDasharray="3.5 2"
+        />
+      ))}
     </g>
   );
 }
@@ -623,15 +726,30 @@ function hexTooltip(d: DecodedBoard, i: number, diff?: PositionDiff | null, diff
   const parts = [d.spec.cellName(i)];
   const c = d.cells[i];
   if (c) {
-    const u = UNITS[pieceUnit(c)];
-    parts.push(`${SIDE_NAME[pieceSide(c)]} ${u.name} (${remainingHp(c, d.pstate[i])}/${u.defense} hp)`);
+    const eff = effectiveUnitStatsAt(d, i);
+    const u = eff?.base ?? unitDefFor(d, pieceSide(c), pieceUnit(c));
+    const maxHp = eff?.defense ?? u.defense;
+    parts.push(`${SIDE_NAME[pieceSide(c)]} ${u.name} (${remainingHpAt(d, i)}/${maxHp} hp)`);
+    if (eff?.dur) {
+      const badges = durationBadgesOf(eff.dur);
+      if (badges.length > 0) parts.push(`[${badges.map((b) => b.label).join(", ")}]`);
+    }
   } else {
     parts.push("empty");
     const ex = !diffDone ? diff?.exiled.get(i) : undefined;
-    if (ex) parts.push(`Exiled ${UNITS[ex.unit]?.name ?? "Unit"} ($0 rebate)`);
+    if (ex) parts.push(`Exiled ${unitDefFor(d, ex.side, ex.unit).name} ($0 rebate)`);
   }
   if (d.isGraveyard[i]) parts.push("graveyard");
   if (d.isWater[i]) parts.push("water (flyers only)");
+  const terr = d.spells?.terrainAt[i] ?? null;
+  if (terr !== null) {
+    const tInfo = TERRAINS[terr];
+    parts.push(`${tInfo.name} (${tInfo.rule})`);
+  }
+  const blkOwner = d.spells?.blockades.get(i);
+  if (blkOwner !== undefined) {
+    parts.push(`Blockade (${SIDE_NAME[blkOwner]})`);
+  }
   return parts.join(" · ");
 }
 
@@ -747,9 +865,9 @@ export function computeCornerReinforcementsLayout(
     const side: 0 | 1 = corner === "tl" ? (flipped ? 0 : 1) : flipped ? 1 : 0;
     const counts = reinforcements[side];
     const present: { unit: number; slot: number; count: number }[] = [];
-    for (let slot = 0; slot < BUYABLE.length; slot++) {
+    for (let slot = 0; slot < counts.length; slot++) {
       const count = counts[slot] ?? 0;
-      if (count > 0) present.push({ unit: BUYABLE[slot], slot, count });
+      if (count > 0) present.push({ unit: slot + 1, slot, count });
     }
 
     const row0Items = present.slice(0, 3);
@@ -911,6 +1029,10 @@ export interface HexBoardProps {
   attackSet?: Set<number>;
   futureAttackMap?: Map<number, number>;
   spawnSet?: Set<number>;
+  /** Legal target hexes for an active interactive spell cast. */
+  spellTargetSet?: ReadonlySet<number>;
+  /** Already-picked anchor/first-target cells during multi-target spell casting. */
+  spellSelectedCells?: readonly number[];
   /** Active successive-selection cycle chain (`length >= 2` shows subtle chain visuals). */
   cycleChain?: readonly number[];
   /** Closeable earlier chain cells mapped to the exact cycle clicking them executes. */
@@ -980,6 +1102,8 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
     attackSet,
     futureAttackMap,
     spawnSet,
+    spellTargetSet,
+    spellSelectedCells,
     cycleChain,
     cycleClosers,
     extraDefs,
@@ -1034,7 +1158,7 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
       const victimSide = 1 - threatSide;
       for (let i = 0; i < spec.cells; i++) {
         const c = d.cells[i];
-        if (c !== 0 && pieceSide(c) === victimSide && UNITS[pieceUnit(c)].necromancer && threatHit[i]) {
+        if (c !== 0 && pieceSide(c) === victimSide && unitDefFor(d, victimSide, pieceUnit(c)).necromancer && threatHit[i]) {
           necroThreatened = i;
         }
       }
@@ -1048,6 +1172,11 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
             const c = d.cells[i];
             const grave = d.isGraveyard[i];
             const water = d.isWater[i];
+            const terr: TerrainId | null = d.spells?.terrainAt[i] ?? null;
+            const tInfo = terr !== null ? TERRAINS[terr] : null;
+            const blkOwner = d.spells?.blockades.get(i);
+            const isSpellTarget = spellTargetSet?.has(i) ?? false;
+            const isSpellPicked = spellSelectedCells?.includes(i) ?? false;
             const isSpawn = spawnSet?.has(i) ?? false;
             const isSel = selected === i;
             const isAttack = attackSet?.has(i) ?? false;
@@ -1070,16 +1199,92 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
                   points={spec.hexPoints}
                   fill={baseFill}
                   stroke={
-                    isSel
-                      ? BOARD_COLORS.selectedStroke
-                      : isAttack
-                        ? BOARD_COLORS.attack
-                        : isFutureAttack
-                          ? BOARD_COLORS.attackFuture
-                          : BOARD_COLORS.cellStroke
+                    isSpellPicked
+                      ? "#fbbf24"
+                      : isSpellTarget
+                        ? "#c084fc"
+                        : isSel
+                          ? BOARD_COLORS.selectedStroke
+                          : isAttack
+                            ? BOARD_COLORS.attack
+                            : isFutureAttack
+                              ? BOARD_COLORS.attackFuture
+                              : BOARD_COLORS.cellStroke
                   }
-                  strokeWidth={isSel || isAttack || isFutureAttack ? 2.5 : 1}
+                  strokeWidth={isSpellPicked || isSpellTarget || isSel || isAttack || isFutureAttack ? 2.5 : 1}
                 />
+                {tInfo && (
+                  <>
+                    <polygon
+                      points={spec.hexPoints}
+                      transform="scale(0.92)"
+                      fill={tInfo.fill}
+                      stroke={tInfo.color}
+                      strokeWidth={1.6}
+                      strokeOpacity={0.85}
+                    />
+                    {c === 0 && !isMove && !isSpawn && (
+                      <g>
+                        <text
+                          textAnchor="middle"
+                          y={-2}
+                          dy="0.35em"
+                          fontSize={11}
+                          fill={tInfo.color}
+                          fontWeight={800}
+                        >
+                          {tInfo.glyph}
+                        </text>
+                        <text
+                          textAnchor="middle"
+                          y={8.8}
+                          fontSize={5.4}
+                          fontWeight={700}
+                          fill={tInfo.color}
+                          opacity={0.92}
+                        >
+                          {tInfo.short}
+                        </text>
+                      </g>
+                    )}
+                  </>
+                )}
+                {blkOwner !== undefined && (
+                  <>
+                    <polygon
+                      points={spec.hexPoints}
+                      transform="scale(0.86)"
+                      fill="rgba(15, 23, 42, 0.52)"
+                      stroke={SIDE_FILL[blkOwner]}
+                      strokeWidth={2.2}
+                      strokeDasharray="4 2"
+                    />
+                    {c === 0 && !isMove && !isSpawn && (
+                      <g>
+                        <circle r={6.5} fill="none" stroke={SIDE_FILL[blkOwner]} strokeWidth={1.6} />
+                        <line x1={-4.6} y1={-4.6} x2={4.6} y2={4.6} stroke={SIDE_FILL[blkOwner]} strokeWidth={1.7} />
+                      </g>
+                    )}
+                  </>
+                )}
+                {isSpellTarget && (
+                  <polygon
+                    points={spec.hexPoints}
+                    transform="scale(0.9)"
+                    fill="rgba(192, 132, 252, 0.22)"
+                    stroke="#d8b4fe"
+                    strokeWidth={1.5}
+                  />
+                )}
+                {isSpellPicked && (
+                  <polygon
+                    points={spec.hexPoints}
+                    transform="scale(0.92)"
+                    fill="rgba(251, 191, 36, 0.2)"
+                    stroke="#fbbf24"
+                    strokeWidth={2}
+                  />
+                )}
                 {isAttack && (
                   <polygon points={spec.hexPoints} transform="scale(0.92)" fill="rgba(239,107,85,0.18)" stroke="none" />
                 )}
@@ -1162,16 +1367,32 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
           {cells.map((i) => {
             const c = d.cells[i];
             if (c === 0) return null;
+            const eff = effectiveUnitStatsAt(d, i);
+            const terr = d.spells?.terrainAt[i] ?? null;
+            const tInfo = terr !== null ? TERRAINS[terr] : null;
             return (
               <g key={`p${i}`} transform={at(i)}>
                 <Piece
                   cell={c}
                   pstate={d.pstate[i]}
+                  def={eff?.base}
+                  dur={eff?.dur}
+                  dmgOverride={damageOn(d, i)}
+                  effAttack={eff?.attackLabel}
+                  effDefense={eff?.defense}
                   grave={d.isGraveyard[i]}
                   spawned={!!diff?.spawned.has(i)}
                   showStats={showStats}
                   lethal={d.winner === 0 && pieceUnit(c) === 0 && (necroLethal?.[pieceSide(c)] ?? false)}
                 />
+                {tInfo && (
+                  <g transform="translate(-10.2, 10.0)">
+                    <circle r={4.0} fill={tInfo.badgeBg} stroke={tInfo.color} strokeWidth={0.9} />
+                    <text textAnchor="middle" dy="0.36em" fontSize={5.5} fill={tInfo.color}>
+                      {tInfo.glyph}
+                    </text>
+                  </g>
+                )}
               </g>
             );
           })}
@@ -1264,6 +1485,8 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
     attackSet,
     futureAttackMap,
     moveSet,
+    spellTargetSet,
+    spellSelectedCells,
     cycleChain,
     cycleClosers,
     cx,
@@ -1284,15 +1507,17 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
     const c = d.cells[inspected];
     if (c === 0) return null;
     const fresh = d.winner !== 0 || pieceSide(c) !== d.side;
-    const u = UNITS[pieceUnit(c)];
+    const eff = effectiveUnitStatsAt(d, inspected);
+    const u = eff?.base ?? unitDefFor(d, pieceSide(c), pieceUnit(c));
+    const effRange = eff?.range ?? u.range;
     const threat = threatCells(d, inspected, { ignoreSpent: fresh });
     const moves = moveTargets(d, inspected, { ignoreSpent: fresh });
     const side = pieceSide(c);
-    const canImm = (fresh || canAttackPiece(d, inspected)) && u.range > 0;
+    const canImm = (fresh || canAttackPiece(d, inspected)) && effRange > 0;
     const immSet = new Set<number>();
     if (canImm) {
       for (const i of threat) {
-        if (spec.hexDist(inspected, i) <= u.range) immSet.add(i);
+        if (spec.hexDist(inspected, i) <= effRange) immSet.add(i);
       }
     }
     return (
@@ -1408,7 +1633,7 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
                 chips.map((chip) => {
                   const u = chip.unit;
                   const held = chip.count;
-                  const def = UNITS[u];
+                  const def = unitDefFor(d, side, u);
                   const stagedBuys = isActiveSide ? (stagedBuyCounts?.get(u) ?? 0) : 0;
                   const canSpawnChip = isLive && isActiveSide && canSpawnReinforcements && held > 0;
                   const canUnbuyChip = isLive && isActiveSide && stagedBuys > 0 && !!onContextMenuReinforcement;
@@ -1507,7 +1732,7 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
                         strokeWidth={chipStrokeWidth}
                       />
                       <g transform={`translate(${metrics.tokenR},${chip.height / 2})`} pointerEvents="none">
-                        <Piece cell={encodeCell(side, u)} pstate={0} showStats={false} r={metrics.tokenR} />
+                        <Piece cell={encodeCell(side, u)} def={def} pstate={0} showStats={false} r={metrics.tokenR} />
                       </g>
                       <text
                         x={metrics.countX}

@@ -32,9 +32,11 @@ import {
   sameBoardIgnoringPly,
   tryDecodeBoard,
   unitCouldAttack,
+  unitDefFor,
 } from "./boardModel";
 import { diffPositions } from "./diff";
 import { ErrorBoundary, TurnBreakdownCard } from "./InspectorHud";
+import type { NetCapabilities, SpellStateJson } from "./spells";
 import { TurnBoard } from "./TurnBoard";
 import { marksOf, varCellOf } from "./turnLabels";
 import { SIDE_FILL, SIDE_NAME, UNITS } from "./units";
@@ -74,6 +76,9 @@ interface Summary {
   points_to_win?: number;
   spawn_locked?: boolean;
   post_reset_same_turn?: boolean;
+  spells_enabled?: boolean;
+  spells_wave?: number;
+  spells_det_k?: number;
   stats?: T1SearchStats | null;
   /** A saved deep search re-run (`/deep`): its position, and how its root compares with the saved tree. */
   deep?: {
@@ -148,6 +153,9 @@ interface T1Node {
   points_to_win?: number;
   spawn_locked?: boolean;
   post_reset_same_turn?: boolean;
+  spells_enabled?: boolean;
+  spells_wave?: number;
+  spells?: SpellStateJson | null;
   lattice: T1LatticeStats | null;
   stats?: T1SearchStats | null;
   children: T1Child[];
@@ -173,7 +181,9 @@ interface T1Curves {
 interface LatKid {
   k: number;
   var: number;
-  cell: string;
+  cell: string | null;
+  spell?: string | null;
+  spell_id?: number | null;
   label: string;
   prior: number | null;
   v: number | null;
@@ -193,6 +203,9 @@ interface LatNode {
   kind: "inner" | "sink" | "dead";
   taken?: boolean;
   stage: string;
+  spell_phase?: "s0_alt_card" | "s1_well" | "s2_debt" | "s3_offer" | "done" | null;
+  spells_enabled?: boolean;
+  spells_wave?: number;
   expanded: boolean;
   decided: number;
   n: number | null;
@@ -206,6 +219,27 @@ interface LatNode {
   board: string;
   kids: LatKid[];
 }
+
+/** Human-readable display label & accent color for all classic + Full-46 T2 lattice stages. */
+const LATTICE_STAGE_META: Record<string, { label: string; color: string; bg: string; desc: string }> = {
+  pick_necro: { label: "Pick Necro", color: "#fde68a", bg: "rgba(250,204,21,0.18)", desc: "Choose unused advanced Necromancer on board reset" },
+  fates: { label: "Fates", color: "#fca5a5", bg: "rgba(239,68,68,0.18)", desc: "Enemy combat fates (kill / unsummon / spare)" },
+  moves: { label: "Moves", color: "#7dd3fc", bg: "rgba(56,189,248,0.18)", desc: "Combat & movement commitments" },
+  combat_spells: { label: "Combat Spells", color: "#fdba74", bg: "rgba(249,115,22,0.20)", desc: "Pre-PCB combat spells, Cat 2a displacements & terrain ops" },
+  post_combat_board: { label: "Post-Combat Board", color: "#6ee7b7", bg: "rgba(16,185,129,0.20)", desc: "Wave 2+ unified friendly positioning, spawns & buys" },
+  spawns: { label: "Spawns", color: "#86efac", bg: "rgba(34,197,94,0.18)", desc: "Reinforcement spawns & buys" },
+  end_durations: { label: "End Durations", color: "#c4b5fd", bg: "rgba(139,92,246,0.22)", desc: "EOT buffs, debuffs, banners, terrains & Blockade" },
+  card_settlement: { label: "Card Settlement", color: "#f0abfc", bg: "rgba(217,70,239,0.20)", desc: "S0_ALT_CARD, ManaWell, debt settlement & Offer-3 pick" },
+  complete: { label: "Complete", color: "#86efac", bg: "rgba(34,197,94,0.16)", desc: "Complete turn sink" },
+};
+
+const SPELL_PHASE_LABEL: Record<string, string> = {
+  s0_alt_card: "S0_ALT_CARD",
+  s1_well: "S1_WELL",
+  s2_debt: "S2_DEBT",
+  s3_offer: "S3_OFFER",
+  done: "DONE",
+};
 
 /** The tier-1 search's parameters (tier1.rs `T1Params`). */
 interface Params {
@@ -227,6 +261,10 @@ interface ConfigResp {
   n1: number;
   secs: number;
   inflight: number;
+  spells_wave?: number;
+  max_spells_wave?: number;
+  spells_det_k?: number;
+  net?: NetCapabilities | null;
   params?: Params;
   defaults?: Params;
   stats?: T1SearchStats | null;
@@ -2508,7 +2546,7 @@ const T2Section = memo(function T2Section({
         }
       }
 
-      const cell = sortedKs[0]?.cell ?? "?";
+      const cell = sortedKs[0]?.cell ?? sortedKs[0]?.spell ?? (lat.stage === "card_settlement" ? "cards" : "global");
       const cellIdx = t1Decoded
         ? (t1Decoded.spec.parseCell(cell) ?? varCellOf(sortedKs[0]?.label ?? "", t1Decoded.n)?.idx ?? null)
         : null;
@@ -2519,7 +2557,7 @@ const T2Section = memo(function T2Section({
         const cByte = t1Decoded.cells[cellIdx];
         if (cByte !== 0) {
           const uSide = pieceSide(cByte);
-          const uDef = UNITS[pieceUnit(cByte)];
+          const uDef = unitDefFor(t1Decoded, uSide, pieceUnit(cByte));
           unitBadge = { side: uSide, ch: uDef.ch, name: uDef.name };
           const isFriendlyMoveVar =
             uSide === t1Decoded.side &&
@@ -2669,9 +2707,34 @@ const T2Section = memo(function T2Section({
               <span className="variant-badge" style={{ padding: "0.05rem 0.4rem" }}>
                 node #{lat.node}
               </span>
-              <span className="badge badge--accent" style={{ textTransform: "uppercase", fontSize: "0.66rem" }}>
-                {lat.stage}
+              <span
+                className="badge"
+                style={{
+                  textTransform: "uppercase",
+                  fontSize: "0.66rem",
+                  background: LATTICE_STAGE_META[lat.stage]?.bg ?? "rgba(99,102,241,0.2)",
+                  color: LATTICE_STAGE_META[lat.stage]?.color ?? "#a5b4fc",
+                  border: `1px solid ${LATTICE_STAGE_META[lat.stage]?.color ?? "#818cf8"}55`,
+                }}
+                title={LATTICE_STAGE_META[lat.stage]?.desc ?? lat.stage}
+              >
+                {LATTICE_STAGE_META[lat.stage]?.label ?? lat.stage}
               </span>
+              {lat.spell_phase && (
+                <span
+                  className="badge"
+                  style={{
+                    fontSize: "0.65rem",
+                    background: "rgba(217,70,239,0.18)",
+                    color: "#f0abfc",
+                    border: "1px solid rgba(217,70,239,0.45)",
+                    fontFamily: "var(--font-mono)",
+                  }}
+                  title={`CardSettlement sub-phase: ${lat.spell_phase}`}
+                >
+                  {SPELL_PHASE_LABEL[lat.spell_phase] ?? lat.spell_phase}
+                </span>
+              )}
               {lat.taken && (
                 <span
                   className="badge"
@@ -3019,6 +3082,9 @@ function LatticePanelInner({
   const [params, setParams] = useState<Params | null>(null);
   const [defaults, setDefaults] = useState<Params | null>(null);
   const [showParams, setShowParams] = useState(false);
+  const [netCaps, setNetCaps] = useState<NetCapabilities | null>(null);
+  const [cfgSpellsWave, setCfgSpellsWave] = useState<number>(0);
+  const [cfgSpellsDetK, setCfgSpellsDetK] = useState<number>(1);
 
   /** Runtime board size reported by `/latapi` (`7` or `10`). */
   const [serverBoardN, setServerBoardN] = useState<BoardSize | null>(null);
@@ -3051,6 +3117,9 @@ function LatticePanelInner({
         }
         setParams(c.params ?? null);
         setDefaults(c.defaults ?? null);
+        setNetCaps(c.net ?? null);
+        if (typeof c.spells_wave === "number") setCfgSpellsWave(c.spells_wave);
+        if (typeof c.spells_det_k === "number") setCfgSpellsDetK(c.spells_det_k);
         setCfgLoaded(true);
       })
       .catch(() => {});
@@ -3968,6 +4037,23 @@ function LatticePanelInner({
       >
         <div style={{ display: "flex", alignItems: "center", gap: "0.55rem", flexWrap: "wrap" }}>
           <strong style={{ fontSize: "1.02rem" }}>Lattice Inspector</strong>
+          {netCaps && (
+            <span
+              className="badge"
+              style={{
+                background: netCaps.full46_capable ? "rgba(139,92,246,0.2)" : "rgba(148,163,184,0.15)",
+                color: netCaps.full46_capable ? "#c4b5fd" : "var(--text-muted)",
+                border: `1px solid ${netCaps.full46_capable ? "rgba(139,92,246,0.45)" : "var(--border)"}`,
+                fontSize: "0.68rem",
+                fontFamily: "var(--font-mono)",
+              }}
+              title={`Net: ${netCaps.dir} · lv=${netCaps.lv_slots} d=${netCaps.d_unit} s=${netCaps.n_scalars} dur21=${netCaps.dur21} flags8=${netCaps.flags8}`}
+            >
+              {netCaps.full46_capable ? "✦ Full-46" : netCaps.spells_capable ? "✦ Spells" : "Classic"} · k{netCaps.lv_slots}/d{netCaps.d_unit}
+              {cfgSpellsWave > 0 ? ` · W${cfgSpellsWave}` : ""}
+              {cfgSpellsDetK > 1 ? ` · K${cfgSpellsDetK}` : ""}
+            </span>
+          )}
           {hasVariantMismatch && (
             <span className="badge badge--danger" title="Server /latapi variant differs from live board">
               ⚠ server {serverBoardN}×{serverBoardN} ≠ board {liveBoardN}×{liveBoardN}

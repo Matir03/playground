@@ -3,10 +3,11 @@
  *  the training directories, read-only:
  *
  *  Under `/explorer-data`:
- *  - `/index`: the sources: self-play generations with a `games/` dir
- *    (lattice-gen --game-log) and match logs in `explorer/*.jsonl`
- *    (steps-match --game-log);
- *  - `/<src>/summary`: one row per game (setup, result, search stats);
+ *  - `/index`: the sources: self-play generations (`data/gen*` & `data/gens*`)
+ *    and match logs (`explorer/*.jsonl`) across `board10_spells`, `board10`, and
+ *    `lattice537` (or `$EXPLORER_ROOT` when explicitly set);
+ *  - `/checkpoints`: discovered `nets/gens*` and `nets/gen*` checkpoint dirs;
+ *  - `/<src>/summary`: one row per game (setup, result, search stats, board_n, spells_enabled);
  *  - `/<src>/game/<i>`: one game in full;
  *  - `/<src>/t2`: a self-play generation's sampled rooted tier-2 records.
  *
@@ -14,15 +15,38 @@
  *  - Read-only static serving from $TREES_ROOT (default:
  *    `../data/models/minions/steps/trees`) with strict path-traversal protection.
  *
- *  `<src>` is `sp<gen>` or `m<name>`. Root: $EXPLORER_ROOT, else the lattice537
- *  lineage. Parsed files are LRU-cached (max 64 files) by path and mtime, and
- *  summaries are memoized per (src, files-mtime-sig). */
+ *  Parsed files are LRU-cached (max 64 files) by path and mtime, and summaries
+ *  are memoized per (src, files-mtime-sig). */
 import fs from "node:fs";
 import path from "node:path";
 import type { Connect, Plugin } from "vite";
 
-const ROOT = process.env.EXPLORER_ROOT ?? path.resolve(__dirname, "../data/models/minions/lattice537");
+const MODELS_DIR = path.resolve(__dirname, "../data/models/minions");
+const EXPLICIT_ROOT = process.env.EXPLORER_ROOT ? path.resolve(process.env.EXPLORER_ROOT) : null;
 const TREES_ROOT = process.env.TREES_ROOT ?? path.resolve(__dirname, "../data/models/minions/steps/trees");
+
+const DEFAULT_LINEAGES = ["board10_spells", "board10", "lattice537"] as const;
+
+interface LineageRoot {
+  id: string;
+  dir: string;
+  spellsDefault: boolean;
+}
+
+function activeRoots(): LineageRoot[] {
+  if (EXPLICIT_ROOT) {
+    const id = path.basename(EXPLICIT_ROOT);
+    return [{ id, dir: EXPLICIT_ROOT, spellsDefault: /spells/i.test(id) }];
+  }
+  const out: LineageRoot[] = [];
+  for (const id of DEFAULT_LINEAGES) {
+    const dir = path.join(MODELS_DIR, id);
+    if (fs.existsSync(dir)) {
+      out.push({ id, dir, spellsDefault: id === "board10_spells" });
+    }
+  }
+  return out;
+}
 
 const CACHE_MAX = 64;
 const SUMMARY_CACHE_MAX = 64;
@@ -68,10 +92,6 @@ function readLines(file: string): Game[] {
   return games;
 }
 
-function spDir(gen: string) {
-  return path.join(ROOT, "data", `gen${gen}`, "games");
-}
-
 function workerFileSort(a: string, b: string): number {
   const na = /(\d+)/.exec(a);
   const nb = /(\d+)/.exec(b);
@@ -82,9 +102,41 @@ function workerFileSort(a: string, b: string): number {
   return a.localeCompare(b);
 }
 
+interface ParsedSource {
+  root: LineageRoot;
+  kind: "selfplay" | "match";
+  genDirName?: string;
+  matchName?: string;
+}
+
+function parseSource(src: string): ParsedSource | null {
+  const roots = activeRoots();
+  if (roots.length === 0) return null;
+  let root: LineageRoot | undefined;
+  let rest = src;
+  const colonIdx = src.indexOf(":");
+  if (colonIdx > 0) {
+    const lineage = src.slice(0, colonIdx);
+    rest = src.slice(colonIdx + 1);
+    root = roots.find((r) => r.id === lineage);
+  } else {
+    root = roots.find((r) => r.id === "lattice537") ?? roots[0];
+  }
+  if (!root) return null;
+  const spS = /^sps(\d+)$/.exec(rest);
+  if (spS) return { root, kind: "selfplay", genDirName: `gens${spS[1]}` };
+  const sp = /^sp(\d+)$/.exec(rest);
+  if (sp) return { root, kind: "selfplay", genDirName: `gen${sp[1]}` };
+  const mt = /^m([\w.-]+)$/.exec(rest);
+  if (mt) return { root, kind: "match", matchName: mt[1] };
+  return null;
+}
+
 function sourceFiles(src: string): string[] {
-  if (src.startsWith("sp")) {
-    const dir = spDir(src.slice(2));
+  const parsed = parseSource(src);
+  if (!parsed) return [];
+  if (parsed.kind === "selfplay" && parsed.genDirName) {
+    const dir = path.join(parsed.root.dir, "data", parsed.genDirName, "games");
     if (!fs.existsSync(dir)) return [];
     return fs
       .readdirSync(dir)
@@ -92,8 +144,8 @@ function sourceFiles(src: string): string[] {
       .sort()
       .map((f) => path.join(dir, f));
   }
-  if (src.startsWith("m")) {
-    const f = path.join(ROOT, "explorer", `${src.slice(1)}.jsonl`);
+  if (parsed.kind === "match" && parsed.matchName) {
+    const f = path.join(parsed.root.dir, "explorer", `${parsed.matchName}.jsonl`);
     return fs.existsSync(f) ? [f] : [];
   }
   return [];
@@ -122,8 +174,10 @@ function summariesOf(src: string): ReturnType<typeof summary>[] {
   return rows;
 }
 
-function sampledT2Of(gen: string): Game[] {
-  const dir = spDir(gen);
+function sampledT2Of(src: string): Game[] {
+  const parsed = parseSource(src);
+  if (!parsed || parsed.kind !== "selfplay" || !parsed.genDirName) return [];
+  const dir = path.join(parsed.root.dir, "data", parsed.genDirName, "games");
   if (!fs.existsSync(dir)) return [];
   const files = fs
     .readdirSync(dir)
@@ -167,6 +221,61 @@ function regretOf(s: Game, label: string): number | null {
   return Math.max(...qs.map((x: Game) => x.q)) - c.q;
 }
 
+function hexByte(hex: string, byteOff: number): number {
+  return parseInt(hex.slice(byteOff * 2, byteOff * 2 + 2), 16);
+}
+
+/** Detect board_n (7 or 10), turn_cap, and spells_enabled from a v1..v8 state hex string. */
+function inspectPosHex(posHex: string | undefined): {
+  board_n: 7 | 10 | null;
+  turn_cap: number;
+  spells_enabled: boolean;
+} {
+  if (!posHex) return { board_n: null, turn_cap: 30, spells_enabled: false };
+  const byteLen = Math.floor(posHex.length / 2);
+  let board_n: 7 | 10 | null = null;
+  let spells_enabled = false;
+  if (
+    byteLen === 133 ||
+    byteLen === 165 ||
+    byteLen === 167 ||
+    byteLen === 171 ||
+    byteLen === 411 ||
+    byteLen === 431 ||
+    byteLen === 434
+  ) {
+    board_n = 7;
+  } else if (
+    byteLen === 235 ||
+    byteLen === 267 ||
+    byteLen === 269 ||
+    byteLen === 273 ||
+    byteLen === 513 ||
+    byteLen === 533 ||
+    byteLen === 536
+  ) {
+    board_n = 10;
+  } else if (byteLen > 536 && (hexByte(posHex, 535) & 0x08) !== 0) {
+    board_n = 10;
+    spells_enabled = true;
+  } else if (byteLen > 434 && (hexByte(posHex, 433) & 0x08) !== 0) {
+    board_n = 7;
+    spells_enabled = true;
+  }
+
+  let turn_cap = 30;
+  if (board_n === 7 && byteLen >= 167) {
+    const lo = hexByte(posHex, 165);
+    const hi = hexByte(posHex, 166);
+    if (Number.isFinite(lo) && Number.isFinite(hi)) turn_cap = lo | (hi << 8);
+  } else if (board_n === 10 && byteLen >= 269) {
+    const lo = hexByte(posHex, 267);
+    const hi = hexByte(posHex, 268);
+    if (Number.isFinite(lo) && Number.isFinite(hi)) turn_cap = lo | (hi << 8);
+  }
+  return { board_n, turn_cap, spells_enabled };
+}
+
 function summary(g: Game, i: number) {
   const turns: Game[] = (g.turns ?? []).map(norm);
   const sh = turns.filter((t) => t.shadow && t.played && t.shadow.cands?.length);
@@ -174,20 +283,7 @@ function summary(g: Game, i: number) {
   const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
   const top = (t: Game) => t.cands.reduce((a: Game, b: Game) => (b.n > a.n ? b : a));
 
-  const posHex: string | undefined = turns[0]?.pos;
-  const posLen = posHex?.length;
-  const board_n: 7 | 10 | null =
-    posLen === 266 || posLen === 330 || posLen === 334
-      ? 7
-      : posLen === 470 || posLen === 534 || posLen === 538
-        ? 10
-        : null;
-  let turn_cap = 30;
-  if (posHex && (posLen === 334 || posLen === 538)) {
-    const lo = parseInt(posHex.slice(-4, -2), 16);
-    const hi = parseInt(posHex.slice(-2), 16);
-    if (Number.isFinite(lo) && Number.isFinite(hi)) turn_cap = lo | (hi << 8);
-  }
+  const { board_n, turn_cap, spells_enabled } = inspectPosHex(turns[0]?.pos);
 
   const playedQs: number[] = [];
   let refutedFav = 0;
@@ -220,6 +316,7 @@ function summary(g: Game, i: number) {
     pair: g.pair,
     board_n,
     turn_cap,
+    spells_enabled,
     start_turn: turns[0]?.turn ?? null,
     final_turn: g.final_turn ?? null,
     n_turns: turns.length,
@@ -234,13 +331,8 @@ function summary(g: Game, i: number) {
     anchored: turns.filter((t) => t.anchor).length,
     value_dev: mean(searched.map((t) => Math.abs((t.value ?? 0.5) - 0.5))),
     a_turns: turns.filter((t) => t.mover === "a").length,
-    // Featured games (steps-match --shadow): both nets searched every turn.
     shadowed: sh.length,
-    // The mover's turn among the other net's most-visited (ties count).
     agree: mean(sh.map((t) => (topSet(t.shadow).has(t.played) ? 1 : 0))),
-    // The other net's regret on the mover's turn: its best Q minus its Q of
-    // that turn (where it searched it), and how often it is outside the
-    // other's logged top turns.
     regret: mean(sh.map((t) => regretOf(t.shadow, t.played)).filter((x): x is number => x != null)),
     outside: mean(sh.map((t) => (t.shadow.cands.some((c: Game) => c.label === t.played) ? 0 : 1))),
     vdiff: mean(
@@ -252,26 +344,115 @@ function summary(g: Game, i: number) {
 }
 
 function listSources() {
-  const out: { src: string; kind: string; label: string; gen: number | null }[] = [];
-  const data = path.join(ROOT, "data");
-  if (fs.existsSync(data)) {
-    for (const d of fs.readdirSync(data)) {
-      const m = /^gen(\d+)$/.exec(d);
-      if (m && fs.existsSync(path.join(data, d, "games"))) {
-        out.push({ src: `sp${m[1]}`, kind: "selfplay", label: `self-play gen ${m[1]}`, gen: Number(m[1]) });
+  const roots = activeRoots();
+  const multi = roots.length > 1;
+  const out: {
+    src: string;
+    kind: "selfplay" | "match";
+    label: string;
+    gen: number | null;
+    lineage: string;
+    spells: boolean;
+  }[] = [];
+
+  for (const r of roots) {
+    const prefix = multi ? `${r.id}:` : "";
+    const tag = multi ? `[${r.id}] ` : "";
+    const data = path.join(r.dir, "data");
+    if (fs.existsSync(data)) {
+      for (const d of fs.readdirSync(data)) {
+        const ms = /^gens(\d+)$/.exec(d);
+        if (ms && fs.existsSync(path.join(data, d, "games"))) {
+          out.push({
+            src: `${prefix}sps${ms[1]}`,
+            kind: "selfplay",
+            label: `${tag}self-play gens${ms[1]}`,
+            gen: Number(ms[1]),
+            lineage: r.id,
+            spells: true,
+          });
+          continue;
+        }
+        const m = /^gen(\d+)$/.exec(d);
+        if (m && fs.existsSync(path.join(data, d, "games"))) {
+          out.push({
+            src: `${prefix}sp${m[1]}`,
+            kind: "selfplay",
+            label: `${tag}self-play gen ${m[1]}`,
+            gen: Number(m[1]),
+            lineage: r.id,
+            spells: r.spellsDefault,
+          });
+        }
+      }
+    }
+    const ex = path.join(r.dir, "explorer");
+    if (fs.existsSync(ex)) {
+      for (const f of fs.readdirSync(ex)) {
+        const m = /^(.*)\.jsonl$/.exec(f);
+        if (!m) continue;
+        const g = /gens?(\d+)/i.exec(m[1]) ?? /(\d+)/.exec(m[1]);
+        out.push({
+          src: `${prefix}m${m[1]}`,
+          kind: "match",
+          label: `${tag}${m[1]}`,
+          gen: g ? Number(g[1]) : null,
+          lineage: r.id,
+          spells: r.spellsDefault || /gens\d+|spells/i.test(m[1]),
+        });
       }
     }
   }
-  const ex = path.join(ROOT, "explorer");
-  if (fs.existsSync(ex)) {
-    for (const f of fs.readdirSync(ex)) {
-      const m = /^(.*)\.jsonl$/.exec(f);
+  const lineageRank = (l: string) => (l === "board10_spells" ? 0 : l === "board10" ? 1 : 2);
+  out.sort(
+    (x, y) =>
+      lineageRank(x.lineage) - lineageRank(y.lineage) ||
+      (y.gen ?? -1) - (x.gen ?? -1) ||
+      x.src.localeCompare(y.src),
+  );
+  return out;
+}
+
+function listCheckpoints() {
+  const roots = activeRoots();
+  const out: {
+    lineage: string;
+    name: string;
+    gen: number;
+    spells: boolean;
+    has_onnx: boolean;
+    has_meta: boolean;
+  }[] = [];
+  for (const r of roots) {
+    const nets = path.join(r.dir, "nets");
+    if (!fs.existsSync(nets)) continue;
+    for (const d of fs.readdirSync(nets)) {
+      const m = /^gen(s?)(\d+)$/.exec(d);
       if (!m) continue;
-      const g = /gen(\d+)/i.exec(m[1]) ?? /(\d+)/.exec(m[1]);
-      out.push({ src: `m${m[1]}`, kind: "match", label: m[1], gen: g ? Number(g[1]) : null });
+      const full = path.join(nets, d);
+      try {
+        if (!fs.statSync(full).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      const files = fs.readdirSync(full);
+      out.push({
+        lineage: r.id,
+        name: d,
+        gen: Number(m[2]),
+        spells: m[1] === "s" || r.spellsDefault,
+        has_onnx: files.some((f) => f.endsWith(".onnx")),
+        has_meta: files.includes("meta.json") || files.includes("spec.json"),
+      });
     }
   }
-  out.sort((x, y) => (y.gen ?? 0) - (x.gen ?? 0) || x.src.localeCompare(y.src));
+  const lineageRank = (l: string) => (l === "board10_spells" ? 0 : l === "board10" ? 1 : 2);
+  out.sort(
+    (a, b) =>
+      lineageRank(a.lineage) - lineageRank(b.lineage) ||
+      b.gen - a.gen ||
+      a.name.localeCompare(b.name),
+  );
   return out;
 }
 
@@ -285,16 +466,17 @@ function attachMiddlewares(middlewares: Connect.Server): void {
     try {
       const parts = (req.url ?? "/").split("?")[0].split("/").filter(Boolean).map(decodeURIComponent);
       if (parts[0] === "index") return send(listSources());
+      if (parts[0] === "checkpoints") return send(listCheckpoints());
       const [src, what, arg] = parts;
-      if (!src || !/^(sp\d+|m[\w.-]+)$/.test(src)) return send({ error: "bad source" }, 400);
+      if (!src || !/^(?:[\w-]+:)?(sps?\d+|m[\w.-]+)$/.test(src)) return send({ error: "bad source" }, 400);
       if (what === "summary") return send(summariesOf(src));
       if (what === "game") {
         const g = gamesOf(src)[Number(arg)];
         if (!g) return send({ error: "no such game" }, 404);
         return send({ ...g, turns: (g.turns ?? []).map(norm) });
       }
-      if (what === "t2" && src.startsWith("sp")) {
-        return send(sampledT2Of(src.slice(2)));
+      if (what === "t2") {
+        return send(sampledT2Of(src));
       }
       send({ error: "unknown request" }, 404);
     } catch (e) {

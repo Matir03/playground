@@ -19,7 +19,38 @@
  */
 
 import type { GameState } from "../../gen/playground/game/game_pb";
-import { BUYABLE, UNITS, type UnitDef } from "./units";
+import {
+  DUR_ATK_MOD,
+  DUR_FROZEN_SYM,
+  DUR_LUMBERING,
+  DUR_PERSISTENT,
+  DUR_SHACKLE,
+  DUR_WING_CLIP,
+  NO_CELL,
+  NUM_SPELLS,
+  NUM_TERRAINS,
+  type TerrainId,
+  type UnitDur,
+  decodeUnitDurBytes,
+  effectiveDefense,
+  effectiveWard,
+  encodeUnitDurBytes,
+  isUnitDurEmpty,
+  waveFromActiveMask,
+} from "./spells";
+import {
+  BUYABLE,
+  MAX_ROSTER_SLOTS,
+  NECRO_CATALOG_WAVE3,
+  NUM_BUYABLE_EXT,
+  NUM_UNITS_EXT,
+  type NecroSpec,
+  UNITS,
+  type UnitDef,
+  decodeNecroSpecBytes,
+  decodeUnitDefBytes,
+  formatUnitAttack,
+} from "./units";
 
 // ── constants ───────────────────────────────────────────────────────────────
 
@@ -48,9 +79,10 @@ export const MAX_CYCLE = 16;
 export const MAX_CYCLE_LEN = MAX_CYCLE;
 /** Largest valid cell byte (`2 * NUM_UNITS`). */
 export const MAX_CELL_BYTE = 2 * NUM_UNITS;
-/** game::PHASE_ATTACK / PHASE_SPAWN. */
+/** game::PHASE_ATTACK / PHASE_SPAWN / PHASE_SETTLE. */
 export const PHASE_ATTACK = 0;
 export const PHASE_SPAWN = 1;
+export const PHASE_SETTLE = 2;
 /** Size of each bitboard mask in the v2 wire suffix (u128 LE). */
 export const MAP_MASK_BYTES = 16;
 /** Total v2 wire suffix length: graveyards (16B) + water (16B). */
@@ -64,6 +96,15 @@ export const FLAG_SPAWN_LOCKED = 0x01;
 /** v4 flags bitmask: same turn continues on fresh board after a mid-turn Necromancer kill. */
 export const FLAG_POST_RESET_SAME_TURN = 0x02;
 const FLAG_VALID_MASK = FLAG_SPAWN_LOCKED | FLAG_POST_RESET_SAME_TURN;
+/** v7/v8 pending_flags bitmasks (game.rs). */
+export const FLAG_NECRO_PENDING_0 = 0x01;
+export const FLAG_NECRO_PENDING_1 = 0x02;
+export const FLAG_ADV_NECRO_SEL = 0x04;
+export const FLAG_SPELLS_ENABLED = 0x08;
+const FLAG_V7_VALID_MASK = FLAG_NECRO_PENDING_0 | FLAG_NECRO_PENDING_1 | FLAG_ADV_NECRO_SEL;
+const FLAG_V8_VALID_MASK = FLAG_V7_VALID_MASK | FLAG_SPELLS_ENABLED;
+export const SPELL_WIRE_VERSION_V1 = 1;
+export const SPELL_WIRE_VERSION_V2 = 2;
 /** Default board points required to win a match (single-board mode). */
 export const DEFAULT_POINTS_TO_WIN = 1;
 /** Starting reinforcements per side on Turn 0 and after any board reset (`+1 Zombie`). */
@@ -72,6 +113,22 @@ export const START_REINFORCEMENTS: readonly number[] = [1, 0, 0, 0, 0];
 export const MOVE_RESIGN_TAG = 6;
 /** Wire payload tag for `MinionsMove::Exile` (`[7, at]`, 2 bytes). */
 export const MOVE_EXILE_TAG = 7;
+/** Wire payload tag for `MinionsMove::AttackSplit` (`[8, from, to, dmg]`, 4 bytes). */
+export const MOVE_ATTACK_SPLIT_TAG = 8;
+/** Wire payload tag for `MinionsMove::PickNecro` (`[9, slot]`, 2 bytes). */
+export const MOVE_PICK_NECRO_TAG = 9;
+/** Wire payload tag for `MinionsMove::CastSpell` (`[10, spellId, target]`, 3 bytes). */
+export const MOVE_CAST_SPELL_TAG = 10;
+/** Wire payload tag for `MinionsMove::DiscardSpell` (`[11, spellId]`, 2 bytes). */
+export const MOVE_DISCARD_SPELL_TAG = 11;
+/** Wire payload tag for `MinionsMove::PickSpell` (`[12, idx]`, 2 bytes). */
+export const MOVE_PICK_SPELL_TAG = 12;
+/** Wire payload tag for `MinionsMove::CastSpell2` (`[13, spellId, target, target2]`, 4 bytes). */
+export const MOVE_CAST_SPELL2_TAG = 13;
+/** Wire payload tag for `MinionsMove::SpawnTerrain` (`[14, unitCell, terrainId, dst]`, 4 bytes). */
+export const MOVE_SPAWN_TERRAIN_TAG = 14;
+/** Wire payload tag for `MinionsMove::CastSpell3` (`[15, spellId, target, target2, arg]`, 5 bytes). */
+export const MOVE_CAST_SPELL3_TAG = 15;
 
 /** Encode a `Resign` move (`[6]`, 1 byte). */
 export function encodeResignMove(): Uint8Array {
@@ -81,6 +138,46 @@ export function encodeResignMove(): Uint8Array {
 /** Encode an `Exile` move (`[7, at]`, 2 bytes). */
 export function encodeExileMove(at: number): Uint8Array {
   return new Uint8Array([MOVE_EXILE_TAG, at]);
+}
+
+/** Encode an `AttackSplit` move (`[8, from, to, dmg]`, 4 bytes). */
+export function encodeAttackSplitMove(from: number, to: number, dmg: number): Uint8Array {
+  return new Uint8Array([MOVE_ATTACK_SPLIT_TAG, from, to, dmg]);
+}
+
+/** Encode a `PickNecro` move (`[9, slot]`, 2 bytes). */
+export function encodePickNecroMove(slot: number): Uint8Array {
+  return new Uint8Array([MOVE_PICK_NECRO_TAG, slot]);
+}
+
+/** Encode a `CastSpell` move (`[10, spellId, target]`, 3 bytes). */
+export function encodeCastSpellMove(spellId: number, target: number = NO_CELL): Uint8Array {
+  return new Uint8Array([MOVE_CAST_SPELL_TAG, spellId, target]);
+}
+
+/** Encode a `DiscardSpell` move (`[11, spellId]`, 2 bytes). */
+export function encodeDiscardSpellMove(spellId: number): Uint8Array {
+  return new Uint8Array([MOVE_DISCARD_SPELL_TAG, spellId]);
+}
+
+/** Encode a `PickSpell` move (`[12, idx]`, 2 bytes). */
+export function encodePickSpellMove(idx: 0 | 1): Uint8Array {
+  return new Uint8Array([MOVE_PICK_SPELL_TAG, idx]);
+}
+
+/** Encode a `CastSpell2` move (`[13, spellId, target, target2]`, 4 bytes). */
+export function encodeCastSpell2Move(spellId: number, target: number, target2: number): Uint8Array {
+  return new Uint8Array([MOVE_CAST_SPELL2_TAG, spellId, target, target2]);
+}
+
+/** Encode a `SpawnTerrain` move (`[14, unitCell, terrainId, dst]`, 4 bytes). */
+export function encodeSpawnTerrainMove(unitCell: number, terrainId: number, dst: number): Uint8Array {
+  return new Uint8Array([MOVE_SPAWN_TERRAIN_TAG, unitCell, terrainId, dst]);
+}
+
+/** Encode a `CastSpell3` move (`[15, spellId, target, target2, arg]`, 5 bytes). */
+export function encodeCastSpell3Move(spellId: number, target: number, target2: number, arg: number): Uint8Array {
+  return new Uint8Array([MOVE_CAST_SPELL3_TAG, spellId, target, target2, arg]);
 }
 
 /** Legacy (v1) wire size (no map suffix; standard map & default turnCap=30 implied). */
@@ -99,14 +196,34 @@ export function v3StateBytes(n: number): number {
 export function stateBytes(n: number): number {
   return v3StateBytes(n) + MP_SUFFIX_BYTES;
 }
+/** v5 wire size (arb24 roster + extra reinforcements + avail). */
+export function v5StateBytes(n: number): number {
+  return stateBytes(n) + 2 * (NUM_BUYABLE_EXT - BUYABLE.length) + 8 + MAX_ROSTER_SLOTS * 8;
+}
+/** v6 wire size (v5 + 2×10B NecroSpec). */
+export function v6StateBytes(n: number): number {
+  return v5StateBytes(n) + 20;
+}
+/** v7 wire size (v6 + necros_used[2] + pending_flags). */
+export function v7StateBytes(n: number): number {
+  return v6StateBytes(n) + 3;
+}
 export const STATE_BYTES_7_LEGACY = 133;
 export const STATE_BYTES_7_V2 = 165;
 export const STATE_BYTES_7_V3 = 167;
 export const STATE_BYTES_7 = 171;
+export const STATE_BYTES_7_V5 = 411;
+export const STATE_BYTES_7_V6 = 431;
+export const STATE_BYTES_7_V7 = 434;
 export const STATE_BYTES_10_LEGACY = 235;
 export const STATE_BYTES_10_V2 = 267;
 export const STATE_BYTES_10_V3 = 269;
 export const STATE_BYTES_10 = 273;
+export const STATE_BYTES_10_V5 = 513;
+export const STATE_BYTES_10_V6 = 533;
+export const STATE_BYTES_10_V7 = 536;
+/** Minimum length of a V8 spell trailer (`ver+offer+mask+seed+mana+inf+drains+pubPassed+offered+6*46+nDurs+nDmg`). */
+export const V8_TRAILER_MIN_BYTES = 1 + 1 + 8 + 8 + 1 + 1 + 2 + 2 + 2 + 6 * NUM_SPELLS + 1 + 1;
 
 /** Byte offsets of each field of an encoded state. */
 export interface StateOffsets {
@@ -185,13 +302,16 @@ export function bytesToHex(bytes: Uint8Array): string {
   return s;
 }
 
-/** Board size from an encoded state's length (v1 legacy, v2, v3, or v4), or null for any other length. */
+/** Board size from an encoded state's length (v1 legacy through v8), or null for any other length. */
 export function detectBoardSize(byteLen: number): BoardSize | null {
   if (
     byteLen === STATE_BYTES_7 ||
     byteLen === STATE_BYTES_7_V3 ||
     byteLen === STATE_BYTES_7_V2 ||
-    byteLen === STATE_BYTES_7_LEGACY
+    byteLen === STATE_BYTES_7_LEGACY ||
+    byteLen === STATE_BYTES_7_V5 ||
+    byteLen === STATE_BYTES_7_V6 ||
+    byteLen === STATE_BYTES_7_V7
   ) {
     return 7;
   }
@@ -199,10 +319,64 @@ export function detectBoardSize(byteLen: number): BoardSize | null {
     byteLen === STATE_BYTES_10 ||
     byteLen === STATE_BYTES_10_V3 ||
     byteLen === STATE_BYTES_10_V2 ||
-    byteLen === STATE_BYTES_10_LEGACY
+    byteLen === STATE_BYTES_10_LEGACY ||
+    byteLen === STATE_BYTES_10_V5 ||
+    byteLen === STATE_BYTES_10_V6 ||
+    byteLen === STATE_BYTES_10_V7
   ) {
     return 10;
   }
+  if (byteLen >= STATE_BYTES_10_V7 + V8_TRAILER_MIN_BYTES) return 10;
+  if (byteLen >= STATE_BYTES_7_V7 + V8_TRAILER_MIN_BYTES) return 7;
+  return null;
+}
+
+/** Validate whether `p` is a structurally consistent V8 payload for board size `n`. */
+function matchesV8Trailer(p: Uint8Array, n: BoardSize): boolean {
+  const v7Len = v7StateBytes(n);
+  if (p.length < v7Len + V8_TRAILER_MIN_BYTES) return false;
+  if ((p[v7Len - 1] & FLAG_SPELLS_ENABLED) === 0) return false;
+  const ver = p[v7Len];
+  if (ver !== SPELL_WIRE_VERSION_V1 && ver !== SPELL_WIRE_VERSION_V2) return false;
+  let cur = v7Len + 1 + 1 + 8 + 8 + 1 + 1 + 2 + 2 + 2 + 6 * NUM_SPELLS;
+  if (cur >= p.length) return false;
+  const nDurs = p[cur++];
+  cur += nDurs * 9;
+  if (cur >= p.length) return false;
+  const nDmg = p[cur++];
+  cur += nDmg * 3;
+  if (ver === SPELL_WIRE_VERSION_V1) {
+    return cur === p.length;
+  }
+  if (cur + NUM_TERRAINS + 2 > p.length) return false;
+  cur += NUM_TERRAINS + 1;
+  const nBlk = p[cur++];
+  return cur + nBlk * 2 === p.length;
+}
+
+/** Exact board size detection from full state bytes (handles overlapping v8 lengths unambiguously). */
+export function detectBoardSizeFromBytes(p: Uint8Array): BoardSize | null {
+  const exact =
+    p.length === STATE_BYTES_7 ||
+    p.length === STATE_BYTES_7_V3 ||
+    p.length === STATE_BYTES_7_V2 ||
+    p.length === STATE_BYTES_7_LEGACY ||
+    p.length === STATE_BYTES_7_V5 ||
+    p.length === STATE_BYTES_7_V6 ||
+    p.length === STATE_BYTES_7_V7
+      ? 7
+      : p.length === STATE_BYTES_10 ||
+          p.length === STATE_BYTES_10_V3 ||
+          p.length === STATE_BYTES_10_V2 ||
+          p.length === STATE_BYTES_10_LEGACY ||
+          p.length === STATE_BYTES_10_V5 ||
+          p.length === STATE_BYTES_10_V6 ||
+          p.length === STATE_BYTES_10_V7
+        ? 10
+        : null;
+  if (exact !== null) return exact;
+  if (matchesV8Trailer(p, 10)) return 10;
+  if (matchesV8Trailer(p, 7)) return 7;
   return null;
 }
 
@@ -415,13 +589,41 @@ export function getBoardSpec(n: BoardSize): BoardSpec {
 
 // ── decoding ────────────────────────────────────────────────────────────────
 
+export interface DecodedSpellState {
+  spellWireVersion: 1 | 2;
+  offerMode: boolean;
+  activeMask: bigint;
+  spellsWave: number;
+  deckSeed: bigint;
+  /** Signed mana (`i8`); negative values represent mana debt. */
+  mana: number;
+  manaDebt: number;
+  infMana: boolean;
+  manaDrains: [number, number];
+  pubPassedCnt: [number, number];
+  offered: [number, number] | null;
+  deckCounts: Uint8Array;
+  hands: [Uint8Array, Uint8Array];
+  pubSpent: Uint8Array;
+  passed: [Uint8Array, Uint8Array];
+  unitDurs: Map<number, UnitDur>;
+  dmgHi: Map<number, number>;
+  /** Cell index (or `NO_CELL = 0xff`) for each of the 4 persistent terrains `[Firestorm, Earthquake, Flood, Whirlwind]`. */
+  terrains: [number, number, number, number];
+  /** Per-cell terrain lookup (`0..3` or `null`). */
+  terrainAt: (TerrainId | null)[];
+  terrainNecroJustPicked: [boolean, boolean];
+  /** Active `Blockade` hexes: `cell -> owner (0 | 1)`. */
+  blockades: Map<number, 0 | 1>;
+}
+
 export interface DecodedBoard {
   n: BoardSize;
   spec: BoardSpec;
   cells: Uint8Array;
   pstate: Uint8Array;
   money: [number, number];
-  /** Per side, indexed by reinforcement slot (= BUYABLE index: Z, K, R, W, G). */
+  /** Per side, indexed by reinforcement slot (5 classic slots in v1..v4, 25 slots in v5..v8). */
   reinforcements: [number[], number[]];
   /** Net worth yellow minus blue at the end of each of the last ADJ_WINDOW turns, oldest first. */
   nwHist: number[];
@@ -453,6 +655,28 @@ export interface DecodedBoard {
   isWater: readonly boolean[];
   /** Water cell indices in ascending order (derived from `waterMask`). */
   waterCells: readonly number[];
+  /** Wire format version decoded (`1..8`), omitted for manually constructed v4 literals. */
+  wireVersion?: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+  /** v5+ variable unit roster (`[necro, zombie, slot0..slot23]`). */
+  roster?: (UnitDef | null)[];
+  /** v5+ raw 192B roster bytes for lossless round-trip encoding. */
+  rawRosterBytes?: Uint8Array;
+  /** v5+ per-side buyable unit bitmasks (`bit i = unit i buyable`). */
+  avail?: [number, number];
+  /** v6+ per-side Necromancer specs (`basic`, `arcane`, `zombie`, `deadly`, `ranged`, `flurry`, `mounted`, `mana`, `terrain`). */
+  necros?: [NecroSpec, NecroSpec];
+  /** v6+ raw 20B necromancer bytes for lossless round-trip encoding. */
+  rawNecroBytes?: Uint8Array;
+  /** v7+ board-reset advanced necromancer selection enabled. */
+  advNecroSel?: boolean;
+  /** v7+ used advanced necromancer bitmask per side. */
+  necrosUsed?: [number, number];
+  /** v7+ whether each side must pick an advanced necromancer before acting. */
+  necroPickPending?: [boolean, boolean];
+  /** v8 Spell Era enabled. */
+  spellsEnabled?: boolean;
+  /** v8 decoded Spell Era state (hands, mana, deck, offer, terrains, blockades, durations). */
+  spells?: DecodedSpellState | null;
 }
 
 export function isGraveyard(d: DecodedBoard, cell: number): boolean {
@@ -471,33 +695,55 @@ export function boardWaterCells(d: DecodedBoard): readonly number[] {
   return d.waterCells;
 }
 
-/** Decode an encoded state (bytes or hex, v1 legacy, v2, v3, or v4). Throws a
- *  descriptive Error on malformed payloads, out-of-bounds map masks,
- *  graveyard/water overlap, invalid v4 score/flag bytes, or non-flying units
- *  standing on water hexes (flyers K, G may occupy water). */
+/** Decode an encoded state (bytes or hex, v1 legacy through v8 Spell Era). */
 export function decodeBoard(input: Uint8Array | string): DecodedBoard {
   const p = typeof input === "string" ? hexToBytes(input) : input;
-  const n = detectBoardSize(p.length);
+  const n = detectBoardSizeFromBytes(p);
   if (n === null) {
     throw new Error(
-      `minions state: expected ${STATE_BYTES_7_LEGACY}/${STATE_BYTES_7_V2}/${STATE_BYTES_7_V3}/${STATE_BYTES_7} (7×7) or ${STATE_BYTES_10_LEGACY}/${STATE_BYTES_10_V2}/${STATE_BYTES_10_V3}/${STATE_BYTES_10} (10×10) bytes, got ${p.length}`,
+      `minions state: expected ${STATE_BYTES_7_LEGACY}/${STATE_BYTES_7_V2}/${STATE_BYTES_7_V3}/${STATE_BYTES_7}/${STATE_BYTES_7_V5}/${STATE_BYTES_7_V6}/${STATE_BYTES_7_V7}/v8 (7×7) or ${STATE_BYTES_10_LEGACY}/${STATE_BYTES_10_V2}/${STATE_BYTES_10_V3}/${STATE_BYTES_10}/${STATE_BYTES_10_V5}/${STATE_BYTES_10_V6}/${STATE_BYTES_10_V7}/v8 (10×10) bytes, got ${p.length}`,
     );
   }
   const spec = getBoardSpec(n);
   const o = spec.offsets;
+  const v5Len = v5StateBytes(n);
+  const v6Len = v6StateBytes(n);
+  const v7Len = v7StateBytes(n);
+  const hasV5 = p.length >= v5Len;
+  const hasV6 = p.length >= v6Len;
+  const hasV7 = p.length >= v7Len;
+  const isV8 = p.length > v7Len && (p[v7Len - 1] & FLAG_SPELLS_ENABLED) !== 0;
+
   const dv = new DataView(p.buffer, p.byteOffset, p.byteLength);
-  const cells = p.slice(0, spec.cells);
-  for (let i = 0; i < cells.length; i++) {
-    if (cells[i] > MAX_CELL_BYTE) {
-      throw new Error(`minions state: bad cell byte ${cells[i]} at ${spec.cellName(i)} (max ${MAX_CELL_BYTE})`);
+  const cells = new Uint8Array(spec.cells);
+  if (hasV5) {
+    const maxWireCell = 2 * NUM_UNITS_EXT;
+    for (let i = 0; i < spec.cells; i++) {
+      const raw = p[i];
+      if (raw > maxWireCell) {
+        throw new Error(`minions state: bad v5 cell byte ${raw} at ${spec.cellName(i)} (max ${maxWireCell})`);
+      }
+      if (raw !== 0) {
+        const wSide = raw > NUM_UNITS_EXT ? 1 : 0;
+        const wUnit = raw > NUM_UNITS_EXT ? raw - (NUM_UNITS_EXT + 1) : raw - 1;
+        cells[i] = encodeCell(wSide, wUnit);
+      }
+    }
+  } else {
+    cells.set(p.subarray(0, spec.cells));
+    for (let i = 0; i < cells.length; i++) {
+      if (cells[i] > MAX_CELL_BYTE) {
+        throw new Error(`minions state: bad cell byte ${cells[i]} at ${spec.cellName(i)} (max ${MAX_CELL_BYTE})`);
+      }
     }
   }
+
   const side = p[o.side];
   const phase = p[o.phase];
   const turn = dv.getUint16(o.turn, true);
   const winner = p[o.winner];
   if (side > 1) throw new Error(`minions state: bad side byte ${side}`);
-  if (phase > PHASE_SPAWN) throw new Error(`minions state: bad phase byte ${phase}`);
+  if (phase > (isV8 ? PHASE_SETTLE : PHASE_SPAWN)) throw new Error(`minions state: bad phase byte ${phase}`);
   if (winner > 3) throw new Error(`minions state: bad winner byte ${winner}`);
 
   let graveyardMask: bigint;
@@ -511,7 +757,9 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
   let pointsToWin = DEFAULT_POINTS_TO_WIN;
   let spawnLocked = turn === 0;
   let postResetSameTurn = false;
+  let wireVersion: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 = 1;
   if (p.length === o.legacyTotal) {
+    wireVersion = 1;
     graveyardMask = spec.defaultGraveyardMask;
     waterMask = 0n;
     isGy = spec.defaultIsGraveyard;
@@ -520,6 +768,7 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
     wtCells = [];
     turnCap = MAX_TURNS;
   } else {
+    wireVersion = p.length === o.v2Total ? 2 : p.length === o.v3Total ? 3 : 4;
     graveyardMask = readU128LE(dv, o.graveyards);
     waterMask = readU128LE(dv, o.water);
     if ((graveyardMask & ~spec.fullMask) !== 0n) {
@@ -540,18 +789,8 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
     }
     isWt = maskToBoolArray(waterMask, spec.cells);
     wtCells = waterMask === 0n ? [] : cellsFromMask(waterMask, spec.cells);
-    if (waterMask !== 0n) {
-      for (const i of wtCells) {
-        const c = cells[i];
-        if (c !== 0 && !UNITS[pieceUnit(c)].flying) {
-          throw new Error(
-            `minions state: non-flying ${UNITS[pieceUnit(c)].name} cannot stand on water at ${spec.cellName(i)}`,
-          );
-        }
-      }
-    }
     turnCap = p.length >= o.v3Total ? dv.getUint16(o.turnCap, true) : MAX_TURNS;
-    if (p.length === o.total) {
+    if (p.length >= o.total) {
       const s0 = p[o.scores];
       const s1 = p[o.scores + 1];
       const ptw = p[o.pointsToWin];
@@ -573,15 +812,194 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
   }
 
   const k = BUYABLE.length;
+  const reinf0 = Array.from(p.subarray(o.reinf, o.reinf + k));
+  const reinf1 = Array.from(p.subarray(o.reinf + k, o.reinf + 2 * k));
   const nwHist: number[] = [];
   for (let j = 0; j < ADJ_WINDOW; j++) nwHist.push(dv.getInt16(o.nwHist + 2 * j, true));
+
+  let roster: (UnitDef | null)[] | undefined;
+  let rawRosterBytes: Uint8Array | undefined;
+  let avail: [number, number] | undefined;
+  let necros: [NecroSpec, NecroSpec] | undefined;
+  let rawNecroBytes: Uint8Array | undefined;
+  let advNecroSel: boolean | undefined;
+  let necrosUsed: [number, number] | undefined;
+  let necroPickPending: [boolean, boolean] | undefined;
+  let spellsEnabled = false;
+  let spells: DecodedSpellState | null | undefined;
+
+  if (hasV5) {
+    wireVersion = 5;
+    let cur = o.total;
+    const extra = NUM_BUYABLE_EXT - k;
+    for (let j = 0; j < extra; j++) reinf0.push(p[cur++]);
+    for (let j = 0; j < extra; j++) reinf1.push(p[cur++]);
+    avail = [dv.getUint32(cur, true), dv.getUint32(cur + 4, true)];
+    cur += 8;
+    rawRosterBytes = p.slice(cur, cur + MAX_ROSTER_SLOTS * 8);
+    roster = new Array<UnitDef | null>(NUM_UNITS_EXT).fill(null);
+    roster[0] = { ...UNITS[0] };
+    roster[1] = { ...UNITS[1] };
+    for (let si = 0; si < MAX_ROSTER_SLOTS; si++) {
+      roster[2 + si] = decodeUnitDefBytes(p, cur + si * 8, 2 + si);
+    }
+    cur += MAX_ROSTER_SLOTS * 8;
+
+    if (hasV6) {
+      wireVersion = 6;
+      rawNecroBytes = p.slice(v5Len, v5Len + 20);
+      necros = [decodeNecroSpecBytes(p, v5Len), decodeNecroSpecBytes(p, v5Len + 10)];
+      if (hasV7) {
+        wireVersion = isV8 ? 8 : 7;
+        const used0 = p[v6Len];
+        const used1 = p[v6Len + 1];
+        const pflags = p[v6Len + 2];
+        const validMask = isV8 ? FLAG_V8_VALID_MASK : FLAG_V7_VALID_MASK;
+        if ((pflags & ~validMask) !== 0) {
+          throw new Error(`minions state: reserved v7/v8 pending_flags bits set (0x${pflags.toString(16)})`);
+        }
+        necrosUsed = [used0, used1];
+        necroPickPending = [(pflags & FLAG_NECRO_PENDING_0) !== 0, (pflags & FLAG_NECRO_PENDING_1) !== 0];
+        advNecroSel = (pflags & FLAG_ADV_NECRO_SEL) !== 0;
+        spellsEnabled = isV8;
+
+        if (isV8) {
+          let sc = v7Len;
+          const spellVer = p[sc++];
+          if (spellVer !== SPELL_WIRE_VERSION_V1 && spellVer !== SPELL_WIRE_VERSION_V2) {
+            throw new Error(`minions state: unsupported v8 spell_ver ${spellVer}`);
+          }
+          const offerModeB = p[sc++];
+          if (offerModeB > 1) throw new Error(`minions state: invalid v8 offer_mode ${offerModeB}`);
+          const offerMode = offerModeB !== 0;
+          const activeMaskLo = BigInt(dv.getUint32(sc, true));
+          const activeMaskHi = BigInt(dv.getUint32(sc + 4, true));
+          const activeMask = activeMaskLo | (activeMaskHi << 32n);
+          sc += 8;
+          const seedLo = BigInt(dv.getUint32(sc, true));
+          const seedHi = BigInt(dv.getUint32(sc + 4, true));
+          const deckSeed = seedLo | (seedHi << 32n);
+          sc += 8;
+          const mana = dv.getInt8(sc++);
+          const infManaB = p[sc++];
+          if (infManaB > 1) throw new Error(`minions state: invalid v8 inf_mana ${infManaB}`);
+          const infMana = infManaB !== 0;
+          const manaDrains: [number, number] = [p[sc], p[sc + 1]];
+          sc += 2;
+          const pubPassedCnt: [number, number] = [p[sc], p[sc + 1]];
+          sc += 2;
+          const oa = p[sc++];
+          const ob = p[sc++];
+          const offered: [number, number] | null = oa === 0xff && ob === 0xff ? null : [oa, ob];
+          const deckCounts = p.slice(sc, sc + NUM_SPELLS);
+          sc += NUM_SPELLS;
+          const hand0 = p.slice(sc, sc + NUM_SPELLS);
+          sc += NUM_SPELLS;
+          const hand1 = p.slice(sc, sc + NUM_SPELLS);
+          sc += NUM_SPELLS;
+          const pubSpent = p.slice(sc, sc + NUM_SPELLS);
+          sc += NUM_SPELLS;
+          const passed0 = p.slice(sc, sc + NUM_SPELLS);
+          sc += NUM_SPELLS;
+          const passed1 = p.slice(sc, sc + NUM_SPELLS);
+          sc += NUM_SPELLS;
+
+          const nDurs = p[sc++];
+          const unitDurs = new Map<number, UnitDur>();
+          for (let j = 0; j < nDurs; j++) {
+            const cell = p[sc++];
+            if (cell >= spec.cells) throw new Error(`minions state: invalid v8 dur cell ${cell}`);
+            unitDurs.set(cell, decodeUnitDurBytes(p, sc));
+            sc += 8;
+          }
+          const nDmg = p[sc++];
+          const dmgHi = new Map<number, number>();
+          for (let j = 0; j < nDmg; j++) {
+            const cell = p[sc++];
+            if (cell >= spec.cells) throw new Error(`minions state: invalid v8 dmg_hi cell ${cell}`);
+            dmgHi.set(cell, dv.getUint16(sc, true));
+            sc += 2;
+          }
+          const terrains: [number, number, number, number] = [NO_CELL, NO_CELL, NO_CELL, NO_CELL];
+          const terrainAt = new Array<TerrainId | null>(spec.cells).fill(null);
+          let terrainNecroJustPicked: [boolean, boolean] = [false, false];
+          const blockades = new Map<number, 0 | 1>();
+          if (spellVer === SPELL_WIRE_VERSION_V2) {
+            for (let ti = 0; ti < NUM_TERRAINS; ti++) {
+              const tc = p[sc++];
+              terrains[ti] = tc;
+              if (tc !== NO_CELL) {
+                if (tc >= spec.cells) throw new Error(`minions state: invalid v8 terrain[${ti}] cell ${tc}`);
+                terrainAt[tc] = ti as TerrainId;
+              }
+            }
+            const justB = p[sc++];
+            terrainNecroJustPicked = [(justB & 1) !== 0, (justB & 2) !== 0];
+            const nBlk = p[sc++];
+            for (let j = 0; j < nBlk; j++) {
+              const owner = p[sc++];
+              const cell = p[sc++];
+              if (owner > 1 || cell >= spec.cells) {
+                throw new Error(`minions state: invalid v8 blockade (${owner}, ${cell})`);
+              }
+              blockades.set(cell, owner as 0 | 1);
+            }
+          }
+          if (sc !== p.length) {
+            throw new Error(`minions state: v8 trailer length mismatch (parsed ${sc}, got ${p.length})`);
+          }
+          spells = {
+            spellWireVersion: spellVer as 1 | 2,
+            offerMode,
+            activeMask,
+            spellsWave: waveFromActiveMask(activeMask),
+            deckSeed,
+            mana,
+            manaDebt: Math.max(0, -mana),
+            infMana,
+            manaDrains,
+            pubPassedCnt,
+            offered,
+            deckCounts,
+            hands: [hand0, hand1],
+            pubSpent,
+            passed: [passed0, passed1],
+            unitDurs,
+            dmgHi,
+            terrains,
+            terrainAt,
+            terrainNecroJustPicked,
+            blockades,
+          };
+        }
+      }
+    }
+  }
+
+  // Validate non-flying units on water (using decoded roster / necros / WingClip awareness).
+  if (waterMask !== 0n) {
+    for (const i of wtCells) {
+      const c = cells[i];
+      if (c === 0) continue;
+      const uSide = pieceSide(c);
+      const uIdx = pieceUnit(c);
+      const uDef = uIdx === 0 && necros ? necros[uSide].def : (roster?.[uIdx] ?? UNITS[uIdx]);
+      // Note: in Spell Era, WingClip/Flood can temporarily strip flying on a unit already over water.
+      if (!spellsEnabled && uDef && !uDef.flying) {
+        throw new Error(
+          `minions state: non-flying ${uDef.name} cannot stand on water at ${spec.cellName(i)}`,
+        );
+      }
+    }
+  }
+
   return {
     n,
     spec,
     cells,
     pstate: p.slice(o.pstate, o.pstate + spec.cells),
     money: [dv.getUint16(o.money, true), dv.getUint16(o.money + 2, true)],
-    reinforcements: [Array.from(p.subarray(o.reinf, o.reinf + k)), Array.from(p.subarray(o.reinf + k, o.reinf + 2 * k))],
+    reinforcements: [reinf0, reinf1],
     nwHist,
     side,
     phase,
@@ -599,6 +1017,11 @@ export function decodeBoard(input: Uint8Array | string): DecodedBoard {
     graveyardCells: gyCells,
     isWater: isWt,
     waterCells: wtCells,
+    wireVersion,
+    ...(roster ? { roster, rawRosterBytes, avail } : null),
+    ...(necros ? { necros, rawNecroBytes } : null),
+    ...(necrosUsed ? { advNecroSel, necrosUsed, necroPickPending } : null),
+    ...(spellsEnabled ? { spellsEnabled, spells } : null),
   };
 }
 
@@ -648,27 +1071,171 @@ export function sameBoardIgnoringPly(aHex: string, bHex: string): boolean {
     if (a.cells[i] !== b.cells[i] || a.pstate[i] !== b.pstate[i]) return false;
   }
   for (let s = 0; s < 2; s++) {
-    for (let k = 0; k < BUYABLE.length; k++) {
-      if (a.reinforcements[s][k] !== b.reinforcements[s][k]) return false;
+    const len = Math.max(a.reinforcements[s].length, b.reinforcements[s].length);
+    for (let k = 0; k < len; k++) {
+      if ((a.reinforcements[s][k] ?? 0) !== (b.reinforcements[s][k] ?? 0)) return false;
     }
   }
   for (let j = 0; j < ADJ_WINDOW; j++) {
     if (a.nwHist[j] !== b.nwHist[j]) return false;
   }
+  if (!!a.spellsEnabled !== !!b.spellsEnabled) return false;
+  if (a.spells && b.spells) {
+    const as = a.spells;
+    const bs = b.spells;
+    if (
+      as.activeMask !== bs.activeMask ||
+      as.mana !== bs.mana ||
+      as.infMana !== bs.infMana ||
+      as.manaDrains[0] !== bs.manaDrains[0] ||
+      as.manaDrains[1] !== bs.manaDrains[1] ||
+      (as.offered?.[0] ?? -1) !== (bs.offered?.[0] ?? -1) ||
+      (as.offered?.[1] ?? -1) !== (bs.offered?.[1] ?? -1)
+    ) {
+      return false;
+    }
+    for (let i = 0; i < NUM_TERRAINS; i++) {
+      if (as.terrains[i] !== bs.terrains[i]) return false;
+    }
+    if (as.blockades.size !== bs.blockades.size) return false;
+    for (const [cell, owner] of as.blockades) {
+      if (bs.blockades.get(cell) !== owner) return false;
+    }
+    for (let i = 0; i < NUM_SPELLS; i++) {
+      if (
+        as.hands[0][i] !== bs.hands[0][i] ||
+        as.hands[1][i] !== bs.hands[1][i] ||
+        as.deckCounts[i] !== bs.deckCounts[i] ||
+        as.pubSpent[i] !== bs.pubSpent[i]
+      ) {
+        return false;
+      }
+    }
+  }
   return true;
 }
 
-/** Encode back to the v4 wire format (`171B` for 7×7, `273B` for 10×10). */
+/** Encode back to the wire format: v4 (`171B` / `273B`) for classic boards,
+ *  or v5..v8 when `d.wireVersion >= 5` / `d.spellsEnabled`. */
 export function encodeBoard(d: DecodedBoard): Uint8Array {
   const o = d.spec.offsets;
-  const p = new Uint8Array(o.total);
+  const v5 = (d.wireVersion ?? 4) >= 5 || !!d.spellsEnabled || !!d.roster;
+  const v6 = v5 && ((d.wireVersion ?? 4) >= 6 || !!d.necros || !!d.spellsEnabled);
+  const v7 = v6 && ((d.wireVersion ?? 4) >= 7 || !!d.necrosUsed || !!d.spellsEnabled);
+  const v8 = v7 && !!d.spellsEnabled && !!d.spells;
+
+  const baseLen = v7 ? v7StateBytes(d.n) : v6 ? v6StateBytes(d.n) : v5 ? v5StateBytes(d.n) : o.total;
+  let trailerBytes: Uint8Array | null = null;
+  if (v8 && d.spells) {
+    const sp = d.spells;
+    const activeDurs: [number, UnitDur][] = [];
+    for (const [cell, dur] of sp.unitDurs) {
+      if (!isUnitDurEmpty(dur)) activeDurs.push([cell, dur]);
+    }
+    activeDurs.sort((a, b) => a[0] - b[0]);
+    const activeDmg: [number, number][] = [];
+    for (const [cell, dmg] of sp.dmgHi) {
+      if (dmg > 0) activeDmg.push([cell, dmg]);
+    }
+    activeDmg.sort((a, b) => a[0] - b[0]);
+    const hasTerrainOrBlk =
+      sp.terrains.some((t) => t !== NO_CELL) ||
+      sp.blockades.size > 0 ||
+      sp.terrainNecroJustPicked[0] ||
+      sp.terrainNecroJustPicked[1];
+    const needsV2 = hasTerrainOrBlk || sp.spellWireVersion === SPELL_WIRE_VERSION_V2;
+    const blks: [0 | 1, number][] = [];
+    if (needsV2) {
+      for (let owner = 0; owner <= 1; owner++) {
+        const owned: number[] = [];
+        for (const [cell, own] of sp.blockades) {
+          if (own === owner) owned.push(cell);
+        }
+        owned.sort((a, b) => a - b);
+        for (const cell of owned) blks.push([owner as 0 | 1, cell]);
+      }
+    }
+    const tLen =
+      V8_TRAILER_MIN_BYTES +
+      activeDurs.length * 9 +
+      activeDmg.length * 3 +
+      (needsV2 ? NUM_TERRAINS + 2 + blks.length * 2 : 0);
+    trailerBytes = new Uint8Array(tLen);
+    const tdv = new DataView(trailerBytes.buffer);
+    let tc = 0;
+    trailerBytes[tc++] = needsV2 ? SPELL_WIRE_VERSION_V2 : SPELL_WIRE_VERSION_V1;
+    trailerBytes[tc++] = sp.offerMode ? 1 : 0;
+    tdv.setUint32(tc, Number(sp.activeMask & 0xffffffffn), true);
+    tdv.setUint32(tc + 4, Number((sp.activeMask >> 32n) & 0xffffffffn), true);
+    tc += 8;
+    tdv.setUint32(tc, Number(sp.deckSeed & 0xffffffffn), true);
+    tdv.setUint32(tc + 4, Number((sp.deckSeed >> 32n) & 0xffffffffn), true);
+    tc += 8;
+    tdv.setInt8(tc++, sp.mana);
+    trailerBytes[tc++] = sp.infMana ? 1 : 0;
+    trailerBytes[tc++] = sp.manaDrains[0] & 0xff;
+    trailerBytes[tc++] = sp.manaDrains[1] & 0xff;
+    trailerBytes[tc++] = sp.pubPassedCnt[0] & 0xff;
+    trailerBytes[tc++] = sp.pubPassedCnt[1] & 0xff;
+    if (sp.offered) {
+      trailerBytes[tc++] = sp.offered[0] & 0xff;
+      trailerBytes[tc++] = sp.offered[1] & 0xff;
+    } else {
+      trailerBytes[tc++] = 0xff;
+      trailerBytes[tc++] = 0xff;
+    }
+    trailerBytes.set(sp.deckCounts.subarray(0, NUM_SPELLS), tc);
+    tc += NUM_SPELLS;
+    trailerBytes.set(sp.hands[0].subarray(0, NUM_SPELLS), tc);
+    tc += NUM_SPELLS;
+    trailerBytes.set(sp.hands[1].subarray(0, NUM_SPELLS), tc);
+    tc += NUM_SPELLS;
+    trailerBytes.set(sp.pubSpent.subarray(0, NUM_SPELLS), tc);
+    tc += NUM_SPELLS;
+    trailerBytes.set(sp.passed[0].subarray(0, NUM_SPELLS), tc);
+    tc += NUM_SPELLS;
+    trailerBytes.set(sp.passed[1].subarray(0, NUM_SPELLS), tc);
+    tc += NUM_SPELLS;
+    trailerBytes[tc++] = activeDurs.length;
+    for (const [cell, dur] of activeDurs) {
+      trailerBytes[tc++] = cell;
+      trailerBytes.set(encodeUnitDurBytes(dur), tc);
+      tc += 8;
+    }
+    trailerBytes[tc++] = activeDmg.length;
+    for (const [cell, dmg] of activeDmg) {
+      trailerBytes[tc++] = cell;
+      tdv.setUint16(tc, dmg, true);
+      tc += 2;
+    }
+    if (needsV2) {
+      for (let ti = 0; ti < NUM_TERRAINS; ti++) trailerBytes[tc++] = sp.terrains[ti] & 0xff;
+      trailerBytes[tc++] = (sp.terrainNecroJustPicked[0] ? 1 : 0) | (sp.terrainNecroJustPicked[1] ? 2 : 0);
+      trailerBytes[tc++] = blks.length;
+      for (const [owner, cell] of blks) {
+        trailerBytes[tc++] = owner;
+        trailerBytes[tc++] = cell;
+      }
+    }
+  }
+
+  const p = new Uint8Array(baseLen + (trailerBytes?.length ?? 0));
   const dv = new DataView(p.buffer);
-  p.set(d.cells, 0);
+  if (v5) {
+    for (let i = 0; i < d.spec.cells; i++) {
+      const c = d.cells[i];
+      p[i] = c === 0 ? 0 : 1 + pieceUnit(c) + NUM_UNITS_EXT * pieceSide(c);
+    }
+  } else {
+    p.set(d.cells, 0);
+  }
   p.set(d.pstate, o.pstate);
   dv.setUint16(o.money, d.money[0], true);
   dv.setUint16(o.money + 2, d.money[1], true);
-  p.set(d.reinforcements[0], o.reinf);
-  p.set(d.reinforcements[1], o.reinf + BUYABLE.length);
+  for (let k = 0; k < BUYABLE.length; k++) {
+    p[o.reinf + k] = d.reinforcements[0][k] ?? 0;
+    p[o.reinf + BUYABLE.length + k] = d.reinforcements[1][k] ?? 0;
+  }
   for (let j = 0; j < ADJ_WINDOW; j++) dv.setInt16(o.nwHist + 2 * j, d.nwHist[j] ?? 0, true);
   p[o.side] = d.side;
   p[o.phase] = d.phase;
@@ -688,6 +1255,38 @@ export function encodeBoard(d: DecodedBoard): Uint8Array {
   p[o.scores + 1] = s1;
   p[o.pointsToWin] = ptw;
   p[o.flags] = (spawnLocked ? FLAG_SPAWN_LOCKED : 0) | (postResetSameTurn ? FLAG_POST_RESET_SAME_TURN : 0);
+
+  if (v5) {
+    let cur = o.total;
+    const extra = NUM_BUYABLE_EXT - BUYABLE.length;
+    for (let j = 0; j < extra; j++) p[cur++] = d.reinforcements[0][BUYABLE.length + j] ?? 0;
+    for (let j = 0; j < extra; j++) p[cur++] = d.reinforcements[1][BUYABLE.length + j] ?? 0;
+    dv.setUint32(cur, d.avail?.[0] ?? 0b0011_1110, true);
+    dv.setUint32(cur + 4, d.avail?.[1] ?? 0b0011_1110, true);
+    cur += 8;
+    if (d.rawRosterBytes) {
+      p.set(d.rawRosterBytes.subarray(0, MAX_ROSTER_SLOTS * 8), cur);
+    }
+    cur += MAX_ROSTER_SLOTS * 8;
+    if (v6) {
+      if (d.rawNecroBytes) {
+        p.set(d.rawNecroBytes.subarray(0, 20), cur);
+      }
+      cur += 20;
+      if (v7) {
+        p[cur++] = d.necrosUsed?.[0] ?? 0;
+        p[cur++] = d.necrosUsed?.[1] ?? 0;
+        p[cur++] =
+          (d.necroPickPending?.[0] ? FLAG_NECRO_PENDING_0 : 0) |
+          (d.necroPickPending?.[1] ? FLAG_NECRO_PENDING_1 : 0) |
+          (d.advNecroSel ? FLAG_ADV_NECRO_SEL : 0) |
+          (v8 ? FLAG_SPELLS_ENABLED : 0);
+        if (trailerBytes) {
+          p.set(trailerBytes, cur);
+        }
+      }
+    }
+  }
   return p;
 }
 
@@ -709,26 +1308,117 @@ export const MOVED = 1;
 export const ATTACKED = 2;
 export const EXHAUSTED = 4;
 
-/** Owner of a non-zero cell byte. */
-export const pieceSide = (c: number) => Math.floor((c - 1) / NUM_UNITS);
-/** Unit index of a non-zero cell byte. */
-export const pieceUnit = (c: number) => (c - 1) % NUM_UNITS;
-/** Cell byte for `side`'s `unit` (game::encode_cell). */
-export const encodeCell = (side: number, unit: number) => 1 + unit + NUM_UNITS * side;
+/** Owner of a non-zero cell byte (supports classic `1..12` and extended `0x80` tagged v5+ units). */
+export const pieceSide = (c: number) => ((c & 0x80) !== 0 ? (c >> 5) & 1 : Math.floor((c - 1) / NUM_UNITS));
+/** Unit index of a non-zero cell byte (`0..5` classic, `6..25` extended). */
+export const pieceUnit = (c: number) => ((c & 0x80) !== 0 ? c & 0x1f : (c - 1) % NUM_UNITS);
+/** Cell byte for `side`'s `unit`: `1 + unit + 6*side` for `unit < 6`, else `0x80 | (side << 5) | unit`. */
+export const encodeCell = (side: number, unit: number) =>
+  unit < NUM_UNITS ? 1 + unit + NUM_UNITS * side : 0x80 | ((side & 1) << 5) | (unit & 0x1f);
 export const hasMoved = (p: number) => (p & MOVED) !== 0;
 export const hasAttacked = (p: number) => (p & ATTACKED) !== 0;
 export const isExhausted = (p: number) => (p & EXHAUSTED) !== 0;
 export const damageOf = (p: number) => (p >> 3) & 7;
+
+/** Unit definition for `(side, unit)` on `d`, respecting v5+ rosters and v6+ per-side Necromancers. */
+export function unitDefFor(d: DecodedBoard, side: number, unit: number): UnitDef {
+  if (unit === 0 && d.necros?.[side]) return d.necros[side].def;
+  const fromRoster = d.roster?.[unit];
+  if (fromRoster) return fromRoster;
+  return UNITS[unit] ?? {
+    name: `unit${unit}`,
+    ch: "?",
+    attack: "1",
+    damage: 1,
+    defense: 1,
+    speed: 1,
+    range: 1,
+    cost: 0,
+    rebate: 0,
+  };
+}
+
+/** Exact damage currently on cell `i` (honoring v8 `dmgHi` when present). */
+export function damageOn(d: DecodedBoard, i: number): number {
+  const hi = d.spells?.dmgHi.get(i);
+  return hi !== undefined && hi > 0 ? hi : damageOf(d.pstate[i]);
+}
+
+/** Live effective stats for the unit on cell `i` after applying active `UnitDur`. */
+export interface EffectiveUnitStats {
+  base: UnitDef;
+  dur: UnitDur | null;
+  defense: number;
+  damage: number;
+  attackLabel: string;
+  speed: number;
+  range: number;
+  flying: boolean;
+  lumbering: boolean;
+  persistent: boolean;
+  ward: number;
+  frozenSym: boolean;
+}
+
+export function effectiveUnitStatsAt(d: DecodedBoard, i: number): EffectiveUnitStats | null {
+  const c = d.cells[i];
+  if (c === 0) return null;
+  const base = unitDefFor(d, pieceSide(c), pieceUnit(c));
+  const dur = d.spells?.unitDurs.get(i) ?? null;
+  const defense = effectiveDefense(base.defense, dur);
+  const ward = effectiveWard(base.ward ?? 0, dur);
+  const persistent = !!base.persistent || !!dur && (dur.flags & DUR_PERSISTENT) !== 0;
+  const lumbering = !!base.lumbering || !!dur && (dur.flags & DUR_LUMBERING) !== 0;
+  const flying = !!base.flying && !(dur && (dur.flags & DUR_WING_CLIP) !== 0);
+  const shackled = !!dur && (dur.flags & DUR_SHACKLE) !== 0;
+  const speed = shackled ? Math.min(base.speed, 1) : base.speed;
+  const range = shackled ? Math.min(base.range, 1) : base.range;
+  const frozenSym = !!dur && (dur.flags & DUR_FROZEN_SYM) !== 0;
+  let damage = base.damage;
+  let attackLabel = formatUnitAttack(base);
+  if (frozenSym) {
+    damage = 0;
+    attackLabel = "0";
+  } else if (dur && (dur.flags & DUR_ATK_MOD) !== 0) {
+    damage = Math.max(0, dur.atkVal);
+    attackLabel = String(damage);
+  }
+  return { base, dur, defense, damage, attackLabel, speed, range, flying, lumbering, persistent, ward, frozenSym };
+}
+
+/** Remaining HP on cell `i` (honoring v6 necromancers, v5 rosters, v8 durations & `dmgHi`). */
+export function remainingHpAt(d: DecodedBoard, i: number): number {
+  const eff = effectiveUnitStatsAt(d, i);
+  if (!eff) return 0;
+  return Math.max(0, eff.defense - damageOn(d, i));
+}
+
 /** Defense left on the piece `c` with state `p` (0 for an empty cell). */
 export function remainingHp(c: number, p: number): number {
   if (c === 0) return 0;
-  return UNITS[pieceUnit(c)].defense - damageOf(p);
+  return (UNITS[pieceUnit(c)]?.defense ?? 1) - damageOf(p);
+}
+
+/** Buyable unit indices available to `side` (respects v5 `avail`, defaults to classic `BUYABLE`). */
+export function buyableUnitsFor(d: DecodedBoard, side: number): number[] {
+  if (!d.avail) return BUYABLE;
+  const mask = d.avail[side] ?? 0;
+  const out: number[] = [];
+  for (let u = 1; u < NUM_UNITS_EXT; u++) {
+    if (((mask >>> u) & 1) !== 0) out.push(u);
+  }
+  return out.length > 0 ? out : BUYABLE;
+}
+
+/** Active necromancer spec for `side` (defaults to `NECRO_CATALOG_WAVE3[0]` = basic). */
+export function necroSpecFor(d: DecodedBoard, side: number): NecroSpec {
+  return d.necros?.[side] ?? NECRO_CATALOG_WAVE3[0];
 }
 
 /** The unit def on cell `i`, or null when empty. */
 export function unitAt(d: DecodedBoard, i: number): UnitDef | null {
   const c = d.cells[i];
-  return c ? UNITS[pieceUnit(c)] : null;
+  return c ? unitDefFor(d, pieceSide(c), pieceUnit(c)) : null;
 }
 
 /** game::can_move_piece: not moved, attacked or exhausted. */
@@ -738,11 +1428,12 @@ export function canMovePiece(d: DecodedBoard, i: number): boolean {
 
 /** game::can_attack_piece: not attacked or exhausted, and not a lumbering unit that moved. */
 export function canAttackPiece(d: DecodedBoard, i: number): boolean {
-  const c = d.cells[i];
-  if (c === 0) return false;
+  const eff = effectiveUnitStatsAt(d, i);
+  if (!eff) return false;
   const p = d.pstate[i];
   if (isExhausted(p) || hasAttacked(p)) return false;
-  return !(UNITS[pieceUnit(c)].lumbering && hasMoved(p));
+  if (eff.frozenSym || (eff.base.attack !== "unsummon" && eff.damage <= 0)) return false;
+  return !(eff.lumbering && hasMoved(p));
 }
 
 /** game::can_exile_piece: non-terminal board and friendly non-Necromancer minion.
@@ -752,7 +1443,7 @@ export function canExilePiece(d: DecodedBoard, cell: number): boolean {
   if (d.winner !== 0 || !Number.isInteger(cell) || cell < 0 || cell >= d.spec.cells) return false;
   const c = d.cells[cell];
   if (c === 0 || pieceSide(c) !== d.side) return false;
-  return !UNITS[pieceUnit(c)].necromancer;
+  return !unitDefFor(d, pieceSide(c), pieceUnit(c)).necromancer;
 }
 
 export function graveyardsHeld(d: DecodedBoard, side: number): number {
@@ -768,12 +1459,16 @@ export function netWorth(d: DecodedBoard, side: number): number {
 
 function boardValue(d: DecodedBoard, side: number): number {
   let t = 0;
-  for (const c of d.cells) if (c !== 0 && pieceSide(c) === side) t += UNITS[pieceUnit(c)].cost;
+  for (const c of d.cells) if (c !== 0 && pieceSide(c) === side) t += unitDefFor(d, side, pieceUnit(c)).cost;
   return t;
 }
 
 function reinfValue(d: DecodedBoard, side: number): number {
-  return d.reinforcements[side].reduce((t, k, slot) => t + k * UNITS[BUYABLE[slot]].cost, 0);
+  return d.reinforcements[side].reduce((t, k, slot) => {
+    if (!k) return t;
+    const unitIdx = slot + 1;
+    return t + k * unitDefFor(d, side, unitIdx).cost;
+  }, 0);
 }
 
 // ── tactics ─────────────────────────────────────────────────────────────────
@@ -784,26 +1479,52 @@ export interface TacticOpts {
   ignoreSpent?: boolean;
 }
 
+/** True when terrain `t` (0=Firestorm, 1=Earthquake, 2=Flood, 3=Whirlwind) allows a unit with `eff`. */
+export function terrainAllowsEffective(
+  t: TerrainId,
+  eff: { defense: number; speed: number; flying: boolean; persistent: boolean },
+): boolean {
+  switch (t) {
+    case 0: return eff.defense >= 4;
+    case 1: return eff.speed >= 2;
+    case 2: return eff.flying;
+    case 3: return eff.persistent;
+  }
+}
+
+function cellBlockedForMove(
+  d: DecodedBoard,
+  nb: number,
+  side: number,
+  eff: EffectiveUnitStats,
+): boolean {
+  if (!eff.flying && d.isWater[nb]) return true;
+  if (d.spells?.blockades.has(nb)) return true;
+  const terr = d.spells?.terrainAt[nb] ?? null;
+  if (terr !== null && !terrainAllowsEffective(terr, eff)) return true;
+  const occ = d.cells[nb];
+  if (occ !== 0 && !eff.flying && pieceSide(occ) !== side) return true;
+  return false;
+}
+
 /** Cells reached by the unit on `from` within its speed through empty or
- *  friendly non-water cells (anything, if flying), excluding `from`
- *  (bitboard::reachable with game.rs's pass mask). */
+ *  friendly non-water/non-blockaded/allowed-terrain cells, excluding `from`. */
 function reach(d: DecodedBoard, from: number): number[] {
   const c = d.cells[from];
   if (c === 0) return [];
   const side = pieceSide(c);
-  const u = UNITS[pieceUnit(c)];
+  const eff = effectiveUnitStatsAt(d, from);
+  if (!eff) return [];
   const seen = new Uint8Array(d.spec.cells);
   seen[from] = 1;
   let frontier = [from];
   const out: number[] = [];
-  for (let step = 0; step < u.speed && frontier.length; step++) {
+  for (let step = 0; step < eff.speed && frontier.length; step++) {
     const next: number[] = [];
     for (const cur of frontier) {
       for (const nb of d.spec.neighbors[cur]) {
         if (seen[nb]) continue;
-        if (!u.flying && d.isWater[nb]) continue;
-        const occ = d.cells[nb];
-        if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
+        if (cellBlockedForMove(d, nb, side, eff)) continue;
         seen[nb] = 1;
         out.push(nb);
         next.push(nb);
@@ -840,7 +1561,7 @@ export function attackTargets(d: DecodedBoard, from: number, opts?: TacticOpts):
   if (c === 0) return [];
   if (!opts?.ignoreSpent && !canAttackPiece(d, from)) return [];
   const side = pieceSide(c);
-  const range = UNITS[pieceUnit(c)].range;
+  const range = effectiveUnitStatsAt(d, from)?.range ?? 1;
   const out: number[] = [];
   for (let i = 0; i < d.spec.cells; i++) {
     const t = d.cells[i];
@@ -850,7 +1571,7 @@ export function attackTargets(d: DecodedBoard, from: number, opts?: TacticOpts):
 }
 
 /** BFS shortest legal hex-by-hex path `[from, ..., to]` respecting unit speed,
- *  water passability, friendly passability, flying enemy passability, and an
+ *  water/terrain/blockade passability, friendly passability, flying enemy passability, and an
  *  empty destination. Returns `null` when `from` cannot legally move to `to`. */
 export function shortestMovePath(d: DecodedBoard, from: number, to: number, opts?: TacticOpts): number[] | null {
   const nCells = d.spec.cells;
@@ -859,21 +1580,19 @@ export function shortestMovePath(d: DecodedBoard, from: number, to: number, opts
   if (c === 0 || d.cells[to] !== 0) return null;
   if (!opts?.ignoreSpent && !canMovePiece(d, from)) return null;
   const side = pieceSide(c);
-  const u = UNITS[pieceUnit(c)];
-  if (u.speed <= 0) return null;
-  if (!u.flying && d.isWater[to]) return null;
+  const eff = effectiveUnitStatsAt(d, from);
+  if (!eff || eff.speed <= 0) return null;
+  if (cellBlockedForMove(d, to, side, eff)) return null;
   const seen = new Uint8Array(nCells);
   const parent = new Int32Array(nCells).fill(-1);
   seen[from] = 1;
   let frontier = [from];
-  for (let step = 1; step <= u.speed && frontier.length > 0; step++) {
+  for (let step = 1; step <= eff.speed && frontier.length > 0; step++) {
     const next: number[] = [];
     for (const cur of frontier) {
       for (const nb of d.spec.neighbors[cur]) {
         if (seen[nb]) continue;
-        if (!u.flying && d.isWater[nb]) continue;
-        const occ = d.cells[nb];
-        if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
+        if (cellBlockedForMove(d, nb, side, eff)) continue;
         seen[nb] = 1;
         parent[nb] = cur;
         if (nb === to) {
@@ -904,8 +1623,8 @@ export function minimalMovementAttackOrigin(
   if (from < 0 || from >= nCells || target < 0 || target >= nCells || from === target) return null;
   const c = d.cells[from];
   if (c === 0) return null;
-  const u = UNITS[pieceUnit(c)];
-  if (u.lumbering || u.range <= 0 || u.speed <= 0) return null;
+  const eff = effectiveUnitStatsAt(d, from);
+  if (!eff || eff.lumbering || eff.range <= 0 || eff.speed <= 0) return null;
   if (!opts?.ignoreSpent && (!canMovePiece(d, from) || !canAttackPiece(d, from))) return null;
   const side = pieceSide(c);
   const tgt = d.cells[target];
@@ -913,20 +1632,19 @@ export function minimalMovementAttackOrigin(
   const seen = new Uint8Array(nCells);
   seen[from] = 1;
   let frontier = [from];
-  for (let step = 1; step <= u.speed && frontier.length > 0; step++) {
+  for (let step = 1; step <= eff.speed && frontier.length > 0; step++) {
     const next: number[] = [];
     let best = -1;
     for (const cur of frontier) {
       for (const nb of d.spec.neighbors[cur]) {
         if (seen[nb]) continue;
-        if (!u.flying && d.isWater[nb]) continue;
+        if (cellBlockedForMove(d, nb, side, eff)) continue;
         const occ = d.cells[nb];
-        if (occ !== 0 && !u.flying && pieceSide(occ) !== side) continue;
         seen[nb] = 1;
         next.push(nb);
         if (occ === 0) {
           const dist = d.spec.hexDist(nb, target);
-          if (dist >= 1 && dist <= u.range && (best === -1 || nb < best)) {
+          if (dist >= 1 && dist <= eff.range && (best === -1 || nb < best)) {
             best = nb;
           }
         }
@@ -946,8 +1664,8 @@ export function futureAttackTargets(d: DecodedBoard, from: number, opts?: Tactic
   if (from < 0 || from >= nCells) return [];
   const c = d.cells[from];
   if (c === 0) return [];
-  const u = UNITS[pieceUnit(c)];
-  if (u.lumbering || u.range <= 0 || u.speed <= 0) return [];
+  const eff = effectiveUnitStatsAt(d, from);
+  if (!eff || eff.lumbering || eff.range <= 0 || eff.speed <= 0) return [];
   if (!opts?.ignoreSpent && (!canMovePiece(d, from) || !canAttackPiece(d, from))) return [];
   const side = pieceSide(c);
   const immediate = new Set(attackTargets(d, from, opts));
@@ -959,7 +1677,7 @@ export function futureAttackTargets(d: DecodedBoard, from: number, opts?: Tactic
     if (t === 0 || pieceSide(t) === side || immediate.has(i)) continue;
     for (const m of destinations) {
       const dist = d.spec.hexDist(m, i);
-      if (dist >= 1 && dist <= u.range) {
+      if (dist >= 1 && dist <= eff.range) {
         out.push(i);
         break;
       }
@@ -1051,7 +1769,7 @@ export function advanceCycleChain(
     }
   }
 
-  if (canMovePiece(d, clicked) && UNITS[pieceUnit(c)].speed > 0) {
+  if (canMovePiece(d, clicked) && (effectiveUnitStatsAt(d, clicked)?.speed ?? 0) > 0) {
     return { kind: "select", selected: clicked, chain: [clicked] };
   }
   if (canAttackPiece(d, clicked)) {
@@ -1098,16 +1816,16 @@ export function threatCells(d: DecodedBoard, from: number, opts?: TacticOpts): n
   const fresh = !!opts?.ignoreSpent;
   if (!fresh && !canAttackPiece(d, from)) return [];
   const side = pieceSide(c);
-  const u = UNITS[pieceUnit(c)];
-  if (u.range <= 0) return [];
+  const eff = effectiveUnitStatsAt(d, from);
+  if (!eff || eff.range <= 0) return [];
   const origins = [from];
-  if (!u.lumbering && (fresh || canMovePiece(d, from))) origins.push(...moveTargets(d, from, opts));
+  if (!eff.lumbering && (fresh || canMovePiece(d, from))) origins.push(...moveTargets(d, from, opts));
   const hit = new Uint8Array(d.spec.cells);
   for (const o of origins) {
     for (let i = 0; i < d.spec.cells; i++) {
       if (hit[i] || i === from) continue;
       const dist = d.spec.hexDist(o, i);
-      if (dist < 1 || dist > u.range) continue;
+      if (dist < 1 || dist > eff.range) continue;
       const t = d.cells[i];
       if (t !== 0 && pieceSide(t) === side) continue;
       hit[i] = 1;
@@ -1122,13 +1840,30 @@ export function threatCells(d: DecodedBoard, from: number, opts?: TacticOpts): n
  *  this turn (game::spawn_bb: no spawn chaining). When `unit` is provided and
  *  is non-flying, water hexes are excluded (flyers K, G may spawn on water). */
 export function spawnCells(d: DecodedBoard, side: number, unit?: number | null): number[] {
-  const allowWater = unit == null || !!UNITS[unit]?.flying;
+  const uDef = unit != null ? unitDefFor(d, side, unit) : null;
+  const allowWater = uDef == null || !!uDef.flying;
   const seen = new Uint8Array(d.spec.cells);
   for (let i = 0; i < d.spec.cells; i++) {
     const c = d.cells[i];
-    if (c === 0 || pieceSide(c) !== side || !UNITS[pieceUnit(c)].spawn || isExhausted(d.pstate[i])) continue;
+    if (c === 0 || pieceSide(c) !== side || !unitDefFor(d, side, pieceUnit(c)).spawn || isExhausted(d.pstate[i])) continue;
     for (const nb of d.spec.neighbors[i]) {
-      if (d.cells[nb] === 0 && (allowWater || !d.isWater[nb])) seen[nb] = 1;
+      if (d.cells[nb] !== 0) continue;
+      if (!allowWater && d.isWater[nb]) continue;
+      if (d.spells?.blockades.has(nb)) continue;
+      const terr = d.spells?.terrainAt[nb] ?? null;
+      if (
+        terr !== null &&
+        uDef &&
+        !terrainAllowsEffective(terr, {
+          defense: uDef.defense,
+          speed: uDef.speed,
+          flying: !!uDef.flying,
+          persistent: !!uDef.persistent,
+        })
+      ) {
+        continue;
+      }
+      seen[nb] = 1;
     }
   }
   const out: number[] = [];
@@ -1144,25 +1879,25 @@ export function unitCouldAttack(d: DecodedBoard, from: number, opts?: TacticOpts
   if (c === 0) return false;
   const fresh = !!opts?.ignoreSpent;
   if (!fresh && !canAttackPiece(d, from)) return false;
-  const u = UNITS[pieceUnit(c)];
-  if (u.range === 0) return false;
+  const eff = effectiveUnitStatsAt(d, from);
+  if (!eff || eff.range === 0) return false;
   const side = pieceSide(c);
-  const canMoveFirst = !u.lumbering && (fresh || canMovePiece(d, from)) && u.speed > 0;
-  if (!canMoveFirst || u.flying || d.waterMask === 0n) {
-    const r = canMoveFirst ? u.speed + u.range : u.range;
+  const canMoveFirst = !eff.lumbering && (fresh || canMovePiece(d, from)) && eff.speed > 0;
+  if (!canMoveFirst || eff.flying || d.waterMask === 0n) {
+    const r = canMoveFirst ? eff.speed + eff.range : eff.range;
     for (let i = 0; i < d.spec.cells; i++) {
       const t = d.cells[i];
       if (t !== 0 && pieceSide(t) !== side && d.spec.hexDist(from, i) <= r) return true;
     }
     return false;
   }
-  // Non-flying unit on a map with water: BFS over non-water hexes up to `u.speed`
+  // Non-flying unit on a map with water: BFS over non-water hexes up to `eff.speed`
   // (optimistically ignoring unit blockers), then check attack range (ignoring water).
   const seen = new Uint8Array(d.spec.cells);
   seen[from] = 1;
   const origins = [from];
   let frontier = [from];
-  for (let step = 0; step < u.speed && frontier.length > 0; step++) {
+  for (let step = 0; step < eff.speed && frontier.length > 0; step++) {
     const next: number[] = [];
     for (const cur of frontier) {
       for (const nb of d.spec.neighbors[cur]) {
@@ -1178,7 +1913,7 @@ export function unitCouldAttack(d: DecodedBoard, from: number, opts?: TacticOpts
     const t = d.cells[i];
     if (t === 0 || pieceSide(t) === side) continue;
     for (const o of origins) {
-      if (d.spec.hexDist(o, i) <= u.range) return true;
+      if (d.spec.hexDist(o, i) <= eff.range) return true;
     }
   }
   return false;
@@ -1210,26 +1945,33 @@ export function attackersOfCell(
   opts?: TacticOpts,
 ): CellAttackers {
   const t = d.cells[targetCell];
-  const target = t ? UNITS[pieceUnit(t)] : null;
+  const targetEff = t ? effectiveUnitStatsAt(d, targetCell) : null;
   const attackers: CellAttacker[] = [];
   if (!(t !== 0 && pieceSide(t) === attackerSide)) {
     for (let i = 0; i < d.spec.cells; i++) {
       const c = d.cells[i];
       if (c === 0 || i === targetCell || pieceSide(c) !== attackerSide) continue;
       if (!threatCells(d, i, opts).includes(targetCell)) continue;
-      const u = UNITS[pieceUnit(c)];
-      let damage = u.damage;
+      const uEff = effectiveUnitStatsAt(d, i);
+      if (!uEff) continue;
+      let damage = uEff.damage;
       let unsummon = false;
-      if (u.attack === "unsummon") {
-        if (target?.persistent) damage = 1;
-        else [damage, unsummon] = [0, true];
+      if (uEff.base.attack === "unsummon") {
+        if (uEff.frozenSym) {
+          damage = 0;
+        } else if (targetEff?.persistent) {
+          damage = uEff.base.unsummonCount ?? 1;
+        } else {
+          damage = 0;
+          unsummon = true;
+        }
       }
       attackers.push({ cell: i, unit: pieceUnit(c), damage, unsummon });
     }
   }
   const totalDamage = attackers.reduce((s, a) => s + a.damage, 0);
   const hasUnsummon = attackers.some((a) => a.unsummon);
-  const lethal = t !== 0 && attackers.length > 0 && (hasUnsummon || totalDamage >= remainingHp(t, d.pstate[targetCell]));
+  const lethal = t !== 0 && attackers.length > 0 && (hasUnsummon || totalDamage >= remainingHpAt(d, targetCell));
   return { attackers, totalDamage, hasUnsummon, lethal };
 }
 
@@ -1273,14 +2015,17 @@ function summarizeSide(d: DecodedBoard, side: number): SideSummary {
     const c = d.cells[i];
     if (c === 0 || pieceSide(c) !== side) continue;
     unitCount++;
-    if (UNITS[pieceUnit(c)].necromancer) necroCell = i;
+    if (unitDefFor(d, side, pieceUnit(c)).necromancer) necroCell = i;
   }
   const bv = boardValue(d, side);
   const rv = reinfValue(d, side);
-  const necroMaxHp = UNITS[0].defense;
+  const necroSpec = necroSpecFor(d, side);
+  const necroMaxHp = necroCell !== null
+    ? (effectiveUnitStatsAt(d, necroCell)?.defense ?? necroSpec.def.defense)
+    : necroSpec.def.defense;
   return {
     money: d.money[side],
-    income: BASE_INCOME + graveyardCells.length,
+    income: necroSpec.baseIncome + graveyardCells.length,
     graveyards: graveyardCells.length,
     graveyardCells,
     boardValue: bv,
@@ -1288,7 +2033,7 @@ function summarizeSide(d: DecodedBoard, side: number): SideSummary {
     netWorth: d.money[side] + bv + rv,
     unitCount,
     necroCell,
-    necroHp: necroCell === null ? 0 : remainingHp(d.cells[necroCell], d.pstate[necroCell]),
+    necroHp: necroCell === null ? 0 : remainingHpAt(d, necroCell),
     necroMaxHp,
     necroThreats: necroCell === null ? null : attackersOfCell(d, necroCell, 1 - side),
   };

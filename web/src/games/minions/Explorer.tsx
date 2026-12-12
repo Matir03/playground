@@ -37,6 +37,17 @@ interface Source {
   kind: "selfplay" | "match";
   label: string;
   gen: number | null;
+  lineage?: string;
+  spells?: boolean;
+}
+
+interface CheckpointInfo {
+  lineage: string;
+  name: string;
+  gen: number;
+  spells: boolean;
+  has_onnx: boolean;
+  has_meta: boolean;
 }
 
 interface Summary {
@@ -50,6 +61,7 @@ interface Summary {
   pair?: number;
   board_n?: 7 | 10 | null;
   turn_cap?: number;
+  spells_enabled?: boolean;
   start_turn: number | null;
   final_turn: number | null;
   n_turns: number;
@@ -1425,7 +1437,9 @@ export function Explorer({ onBack }: { onBack: () => void }) {
     src && gameIdx != null ? `${src}/${gameIdx}` : null,
   );
 
-  // 1. Fetch source index (with AbortController, clears error, validates src/cmp after refresh).
+  // 1. Fetch source index & checkpoints (with AbortController, clears error, validates src/cmp after refresh).
+  const [checkpoints, setCheckpoints] = useState<CheckpointInfo[]>([]);
+  const [lineageFilter, setLineageFilter] = useState<string>("all");
   useEffect(() => {
     const ac = new AbortController();
     setError(null);
@@ -1442,8 +1456,34 @@ export function Explorer({ onBack }: { onBack: () => void }) {
       .catch((e) => {
         if (!isAbortError(e)) setError(String(e));
       });
+    getJson<CheckpointInfo[]>("/explorer-data/checkpoints", ac.signal)
+      .then((cps) => {
+        if (!ac.signal.aborted && Array.isArray(cps)) setCheckpoints(cps);
+      })
+      .catch(() => {});
     return () => ac.abort();
   }, [reloadTick]);
+
+  const lineages = useMemo(() => {
+    const s = new Set<string>();
+    for (const srcItem of sources ?? []) if (srcItem.lineage) s.add(srcItem.lineage);
+    for (const cp of checkpoints) if (cp.lineage) s.add(cp.lineage);
+    return [...s];
+  }, [sources, checkpoints]);
+
+  const visibleSources = useMemo(() => {
+    if (!sources) return null;
+    if (lineageFilter === "all") return sources;
+    return sources.filter((s) => s.lineage === lineageFilter);
+  }, [sources, lineageFilter]);
+
+  const visibleSpellCheckpoints = useMemo(
+    () =>
+      checkpoints.filter(
+        (cp) => cp.lineage === "board10_spells" && (lineageFilter === "all" || lineageFilter === "board10_spells"),
+      ),
+    [checkpoints, lineageFilter],
+  );
 
   // Prevent src === cmp duplicate column keys.
   useEffect(() => {
@@ -1523,9 +1563,13 @@ export function Explorer({ onBack }: { onBack: () => void }) {
     return () => ac.abort();
   }, [src, gameIdx]);
 
-  // 5. Fetch rooted tier-2 records on demand.
+  const cur = sources?.find((s) => s.src === src) ?? null;
+  const cmpSource = cmp && cmp !== src ? sources?.find((s) => s.src === cmp) ?? null : null;
+  const isMatch = cur?.kind === "match";
+
+  // 5. Fetch rooted tier-2 records on demand (works for both `sp*` and `<lineage>:sps*`).
   useEffect(() => {
-    if (tab !== "t2" || !src.startsWith("sp") || t2 !== null) return;
+    if (tab !== "t2" || cur?.kind !== "selfplay" || t2 !== null) return;
     const ac = new AbortController();
     setError(null);
     getJson<T2Rec[]>(`/explorer-data/${encodeURIComponent(src)}/t2`, ac.signal)
@@ -1538,11 +1582,7 @@ export function Explorer({ onBack }: { onBack: () => void }) {
         if (!isAbortError(e)) setError(String(e));
       });
     return () => ac.abort();
-  }, [tab, src, t2]);
-
-  const cur = sources?.find((s) => s.src === src) ?? null;
-  const cmpSource = cmp && cmp !== src ? sources?.find((s) => s.src === cmp) ?? null : null;
-  const isMatch = cur?.kind === "match";
+  }, [tab, src, cur?.kind, t2]);
 
   useEffect(() => {
     if (tab !== "t2" || isMatch) setT2TabHover(undefined);
@@ -1737,12 +1777,36 @@ export function Explorer({ onBack }: { onBack: () => void }) {
           fontSize: "0.86rem",
         }}
       >
+        {lineages.length > 1 && (
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <span style={{ color: "var(--text-muted)" }}>Lineage</span>
+            <div className="pill-toggle">
+              {["all", ...lineages].map((lin) => (
+                <button
+                  key={lin}
+                  type="button"
+                  aria-pressed={lineageFilter === lin}
+                  className={lineageFilter === lin ? "btn--active" : undefined}
+                  onClick={() => {
+                    setLineageFilter(lin);
+                    const nextList = lin === "all" ? sources : sources?.filter((s) => s.lineage === lin);
+                    if (nextList && nextList.length > 0 && !nextList.some((s) => s.src === src)) {
+                      setSrc(nextList[0].src);
+                    }
+                  }}
+                >
+                  {lin === "all" ? "All" : lin}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
           <span style={{ color: "var(--text-muted)" }}>Source</span>
           <select value={src} onChange={(e) => setSrc(e.target.value)}>
-            {sources?.map((s) => (
+            {visibleSources?.map((s) => (
               <option key={s.src} value={s.src}>
-                {s.label}
+                {s.spells ? `✦ ${s.label}` : s.label}
               </option>
             ))}
           </select>
@@ -1751,15 +1815,23 @@ export function Explorer({ onBack }: { onBack: () => void }) {
           <span style={{ color: "var(--text-muted)" }}>Compare with</span>
           <select value={cmp} onChange={(e) => setCmp(e.target.value)}>
             <option value="">—</option>
-            {sources
+            {visibleSources
               ?.filter((s) => s.src !== src)
               .map((s) => (
                 <option key={s.src} value={s.src}>
-                  {s.label}
+                  {s.spells ? `✦ ${s.label}` : s.label}
                 </option>
               ))}
           </select>
         </label>
+        {cur?.spells && (
+          <span
+            className="badge"
+            style={{ background: "rgba(139,92,246,0.2)", color: "#c4b5fd", border: "1px solid rgba(139,92,246,0.45)" }}
+          >
+            ✦ Spells Era
+          </span>
+        )}
         <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
           <input type="checkbox" checked={coords} onChange={(e) => setCoords(e.target.checked)} /> cell names
         </label>
@@ -1768,6 +1840,40 @@ export function Explorer({ onBack }: { onBack: () => void }) {
           no-spawn commitments
         </label>
       </div>
+
+      {visibleSpellCheckpoints.length > 0 && (
+        <div
+          className="panel-card"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: "0.45rem",
+            flexWrap: "wrap",
+            padding: "0.45rem 0.75rem",
+            marginBottom: "0.75rem",
+            fontSize: "0.78rem",
+            borderColor: "rgba(139,92,246,0.35)",
+          }}
+        >
+          <strong style={{ color: "#c4b5fd" }}>✦ board10_spells checkpoints:</strong>
+          {visibleSpellCheckpoints.slice(0, 12).map((cp) => (
+            <span
+              key={`${cp.lineage}:${cp.name}`}
+              className="badge"
+              style={{
+                background: "rgba(139,92,246,0.16)",
+                color: "#ddd6fe",
+                border: "1px solid rgba(139,92,246,0.4)",
+                fontFamily: "var(--font-mono)",
+              }}
+              title={`${cp.lineage}/nets/${cp.name} (onnx=${cp.has_onnx ? "yes" : "no"}, meta=${cp.has_meta ? "yes" : "no"})`}
+            >
+              {cp.name}
+              {cp.has_onnx ? " · onnx" : ""}
+            </span>
+          ))}
+        </div>
+      )}
 
       {sources?.length === 0 && (
         <div className="empty-state" style={{ marginBottom: "1rem" }}>

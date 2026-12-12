@@ -17,17 +17,19 @@
 
 import {
   type DecodedBoard,
-  damageOf,
+  damageOn,
   graveyardsHeld,
   hasMoved,
   isExhausted,
   netWorth,
   pieceSide,
   pieceUnit,
-  remainingHp,
+  remainingHpAt,
+  unitDefFor,
 } from "./boardModel";
+import { NO_CELL, NUM_SPELLS, NUM_TERRAINS, type TerrainId, type UnitDur } from "./spells";
 import type { Marks } from "./turnLabels";
-import { BUYABLE, UNITS, UNIT_BY_CH } from "./units";
+import { BUYABLE, UNIT_BY_CH } from "./units";
 
 export interface PieceRef {
   side: number;
@@ -59,12 +61,37 @@ export interface PositionDiff {
   necroHpDelta: [number, number];
   /** Per side, per reinforcement slot. */
   reinfDelta: [number[], number[]];
+  /** Spell-era terrain changes (placed, moved, or normalized). */
+  terrainsChanged: { kind: TerrainId; prev: number | null; next: number | null }[];
+  /** Blockade hexes added (`cell -> owner`). */
+  blockadesAdded: Map<number, 0 | 1>;
+  /** Blockade hexes removed (`cell -> owner`). */
+  blockadesRemoved: Map<number, 0 | 1>;
+  /** Cells whose active `UnitDur` changed between `prev` and `next`. */
+  durationsChanged: number[];
+  /** Signed mana change (`next.spells.mana - prev.spells.mana`), null when spells disabled. */
+  manaDelta: number | null;
+  /** Publicly spent spells added between `prev` and `next` (`{ id, count }`). */
+  spellsSpent: { id: number; count: number }[];
+}
+
+function durEqual(a: UnitDur | undefined, b: UnitDur | undefined): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    a.defShift === b.defShift &&
+    a.wardBonus === b.wardBonus &&
+    a.defAdd === b.defAdd &&
+    a.atkVal === b.atkVal &&
+    a.flags === b.flags &&
+    a.banners === b.banners
+  );
 }
 
 function necroHp(d: DecodedBoard, side: number): number {
   for (let i = 0; i < d.spec.cells; i++) {
     const c = d.cells[i];
-    if (c !== 0 && pieceSide(c) === side && UNITS[pieceUnit(c)].necromancer) return remainingHp(c, d.pstate[i]);
+    if (c !== 0 && pieceSide(c) === side && unitDefFor(d, side, pieceUnit(c)).necromancer) return remainingHpAt(d, i);
   }
   return 0;
 }
@@ -138,7 +165,7 @@ export function diffPositions(prev: DecodedBoard, next: DecodedBoard, marks?: Ma
   const arrivals = [...came].sort((x, y) => Number(hasMoved(next.pstate[y])) - Number(hasMoved(next.pstate[x])) || x - y);
   for (const b of arrivals) {
     const c = next.cells[b];
-    const speed = UNITS[pieceUnit(c)].speed;
+    const speed = unitDefFor(next, pieceSide(c), pieceUnit(c)).speed;
     let best = -1;
     let bestD = Infinity;
     for (const a of gone) {
@@ -161,27 +188,28 @@ export function diffPositions(prev: DecodedBoard, next: DecodedBoard, marks?: Ma
     next.scores[0] === prev.scores[0] &&
     next.scores[1] === prev.scores[1] &&
     ((next.turn === prev.turn && next.side === prev.side) || (next.turn === prev.turn + 1 && next.side !== prev.side));
+  const reinfLen = Math.max(prev.reinforcements[0].length, next.reinforcements[0].length, BUYABLE.length);
   const reinfDelta: [number[], number[]] = [
-    next.reinforcements[0].map((v, k) => v - prev.reinforcements[0][k]),
-    next.reinforcements[1].map((v, k) => v - prev.reinforcements[1][k]),
+    Array.from({ length: reinfLen }, (_, k) => (next.reinforcements[0][k] ?? 0) - (prev.reinforcements[0][k] ?? 0)),
+    Array.from({ length: reinfLen }, (_, k) => (next.reinforcements[1][k] ?? 0) - (prev.reinforcements[1][k] ?? 0)),
   ];
   // Spawns came out of reinforcements, so add them back to see what went in.
   const bounced: [number[], number[]] = [reinfDelta[0].slice(), reinfDelta[1].slice()];
   for (const p of spawned.values()) {
-    const slot = BUYABLE.indexOf(p.unit);
-    if (slot >= 0) bounced[p.side][slot]++;
+    const slot = p.unit >= 1 ? p.unit - 1 : -1;
+    if (slot >= 0 && slot < bounced[p.side].length) bounced[p.side][slot]++;
   }
   const saidUnsummon = new Set(marks?.unsummons ?? []);
   const saidKill = new Set(marks?.kills ?? []);
   for (const a of [...gone].sort((x, y) => x - y)) {
     const p = ref(prev.cells[a]);
-    const u = UNITS[p.unit];
+    const u = unitDefFor(prev, p.side, p.unit);
     if (saidExile.has(a) || (p.side === prev.side && !u.necromancer && singleTurnOfPrevSide)) {
       exiled.set(a, p);
       continue;
     }
-    const slot = BUYABLE.indexOf(p.unit);
-    const canBounce = !u.persistent && slot >= 0;
+    const slot = p.unit >= 1 ? p.unit - 1 : -1;
+    const canBounce = !u.persistent && slot >= 0 && slot < bounced[p.side].length;
     const bounce = canBounce && !saidKill.has(a) && (saidUnsummon.has(a) || bounced[p.side][slot] > 0);
     if (bounce) {
       unsummoned.set(a, p);
@@ -197,8 +225,45 @@ export function diffPositions(prev: DecodedBoard, next: DecodedBoard, marks?: Ma
     if (c === 0 || spawned.has(b)) continue;
     const a = movedTo.get(b) ?? b;
     if (prev.cells[a] !== c) continue;
-    const [pd, nd] = [damageOf(prev.pstate[a]), damageOf(next.pstate[b])];
+    const [pd, nd] = [damageOn(prev, a), damageOn(next, b)];
     if (nd > pd) damaged.set(b, { prev: pd, next: nd });
+  }
+
+  // Spell-era terrain, blockade, duration, mana, and spent-spell deltas.
+  const terrainsChanged: { kind: TerrainId; prev: number | null; next: number | null }[] = [];
+  const blockadesAdded = new Map<number, 0 | 1>();
+  const blockadesRemoved = new Map<number, 0 | 1>();
+  const durationsChanged: number[] = [];
+  let manaDelta: number | null = null;
+  const spellsSpent: { id: number; count: number }[] = [];
+  if (prev.spells || next.spells) {
+    const ps = prev.spells;
+    const ns = next.spells;
+    for (let ti = 0; ti < NUM_TERRAINS; ti++) {
+      const pc = ps && ps.terrains[ti] !== NO_CELL ? ps.terrains[ti] : null;
+      const nc = ns && ns.terrains[ti] !== NO_CELL ? ns.terrains[ti] : null;
+      if (pc !== nc) terrainsChanged.push({ kind: ti as TerrainId, prev: pc, next: nc });
+    }
+    if (ns) {
+      for (const [cell, owner] of ns.blockades) {
+        if (ps?.blockades.get(cell) !== owner) blockadesAdded.set(cell, owner);
+      }
+    }
+    if (ps) {
+      for (const [cell, owner] of ps.blockades) {
+        if (ns?.blockades.get(cell) !== owner) blockadesRemoved.set(cell, owner);
+      }
+    }
+    for (let i = 0; i < spec.cells; i++) {
+      if (!durEqual(ps?.unitDurs.get(i), ns?.unitDurs.get(i))) durationsChanged.push(i);
+    }
+    if (ps && ns) {
+      manaDelta = ns.mana - ps.mana;
+      for (let id = 0; id < NUM_SPELLS; id++) {
+        const delta = (ns.pubSpent[id] ?? 0) - (ps.pubSpent[id] ?? 0);
+        if (delta > 0) spellsSpent.push({ id, count: delta });
+      }
+    }
   }
 
   const holder = (d: DecodedBoard, g: number) => (d.cells[g] !== 0 ? pieceSide(d.cells[g]) : null);
@@ -225,5 +290,11 @@ export function diffPositions(prev: DecodedBoard, next: DecodedBoard, marks?: Ma
     graveyardDelta: per(graveyardsHeld),
     necroHpDelta: per(necroHp),
     reinfDelta,
+    terrainsChanged,
+    blockadesAdded,
+    blockadesRemoved,
+    durationsChanged,
+    manaDelta,
+    spellsSpent,
   };
 }

@@ -81,6 +81,13 @@ const GROUPS: { title: string; note?: string; fields: [string, string][] }[] = [
     ],
   },
   {
+    title: "spells",
+    fields: [
+      ["spells_wave", "Active Spell Era wave (0 = off, 1..6 = Wave 1..Full-46)."],
+      ["spells_det_k", "PIMC determinization worlds K for spell-era search (1..64)."],
+    ],
+  },
+  {
     title: "self-play only",
     note: "not used by analysis or the seat",
     fields: [["full_search_prob", "Share of self-play turns searched with the full search."]],
@@ -97,6 +104,8 @@ const INTEGER = new Set([
   "candidates",
   "draws",
   "t_steps",
+  "spells_wave",
+  "spells_det_k",
 ]);
 
 /** Settings that name a mode instead of measuring a quantity. Rendered as a
