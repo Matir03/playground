@@ -38,12 +38,13 @@ use crate::game::{byte_mask, cell_side, cell_unit, MinionsState, EXHAUSTED, MAX_
 use crate::map::{NO_CELL, NUM_CELLS};
 use crate::pcb::{PcbCtx, CAT3_RAISE, NUM_CAT3};
 use crate::spells::{
-    encode_rdur_cell_with_terrain, multiset_total, SpellId, SpellTurnSpec, UnitDur, NUM_SPELLS,
-    RDUR_CHANNELS, RSPELL_CHANNELS,
+    encode_rdur_cell_with_terrain, multiset_total, EnemyDisp, SpellId, SpellTurnSpec, UnitDur,
+    NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
+    TERRAIN_OP_TERRAFORM,
 };
 use crate::steps::{
-    write_mp_scalars, SpellEvalCtx, Stage, StepState, MAX_ACTIVE, N_SCALARS, PCB_DONE_CHOICE,
-    PCB_NECRO_BASE_CHOICE,
+    project_end_terrains_and_blockades, write_mp_scalars, SpellEvalCtx, Stage, StepState,
+    MAX_ACTIVE, N_SCALARS, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
 };
 use crate::turn::{
     move_dest_opt, TurnSpec, MOVE_EXILE, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY,
@@ -1450,12 +1451,7 @@ fn project_node_spells(
         return;
     };
     *nspell = obs.encode_rspell();
-    let (board_terrains, board_blk) = board_for_durs
-        .spells
-        .as_deref()
-        .map_or(([NO_CELL; NUM_TERRAINS], 0 as Bb), |sp| {
-            (sp.terrains, sp.blockades[0] | sp.blockades[1])
-        });
+    let (board_terrains, board_blk) = project_end_terrains_and_blockades(board_for_durs, sp_spec);
     let mut dirty: Bb = board_blk;
     for &tc in &board_terrains {
         if (tc as usize) < NUM_CELLS {
@@ -1483,6 +1479,45 @@ fn project_node_spells(
     let mut pub_spent = obs.pub_spent;
     let mut my_passed = obs.my_passed;
     let mut offer_mask = nspell[3];
+    for i in 0..8 {
+        let c = sp_spec.combat_cards[i];
+        if c > 0 {
+            pub_spent[i] = pub_spent[i].saturating_add(c);
+        }
+    }
+    if sp_spec.combat_dooms > 0 {
+        let idx = SpellId::ImpendingDoom.index();
+        pub_spent[idx] = pub_spent[idx].saturating_add(sp_spec.combat_dooms);
+    }
+    for i in 0..5 {
+        let c = sp_spec.cat2a_cards[i];
+        if c > 0 {
+            pub_spent[8 + i] = pub_spent[8 + i].saturating_add(c);
+        }
+    }
+    for &op in sp_spec
+        .cs_terrain_ops_slice()
+        .iter()
+        .chain(sp_spec.end_terrain_ops_slice().iter())
+    {
+        match op.op {
+            TERRAIN_OP_NORMALIZE => {
+                let idx = SpellId::Normalize.index();
+                pub_spent[idx] = pub_spent[idx].saturating_add(1);
+            }
+            TERRAIN_OP_TERRAFORM => {
+                let idx = SpellId::Terraform.index();
+                pub_spent[idx] = pub_spent[idx].saturating_add(1);
+            }
+            TERRAIN_OP_SPELL => {
+                if let Some(k) = op.terrain_kind() {
+                    let idx = SpellId::from_terrain_kind(k).index();
+                    pub_spent[idx] = pub_spent[idx].saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
     for i in 0..NUM_CAT3 {
         let c = sp_spec.pcb_cards[i];
         if c > 0 {
@@ -1498,8 +1533,12 @@ fn project_node_spells(
             }
         }
     }
+    if sp_spec.repeat_spent > 0 {
+        let idx = SpellId::Repeat.index();
+        pub_spent[idx] = pub_spent[idx].saturating_add(sp_spec.repeat_spent);
+    }
     if include_settlement {
-        if sp_spec.use_mana_well != 0 {
+        if sp_spec.use_mana_well != 0 && !ctx.mw_bounced {
             let mw = SpellId::ManaWell.index();
             pub_spent[mw] = pub_spent[mw].saturating_add(1);
         }
@@ -1523,7 +1562,8 @@ fn project_node_spells(
     }
     *nspell = [my_hand, pub_spent, my_passed, offer_mask];
 
-    let turn_local_inf = obs.inf_mana || (include_settlement && sp_spec.use_mana_well != 0);
+    let turn_local_inf =
+        obs.inf_mana || (include_settlement && (sp_spec.use_mana_well != 0 || ctx.mw_bounced));
     sc[40] = ctx.cur_mana as f32 / 5.0;
     sc[41] = f32::from(u8::from(turn_local_inf));
     sc[42] = f32::from(obs.mana_drains[0]) / 2.0;
@@ -1707,6 +1747,67 @@ pub fn arb_turn_inputs(base: &MinionsState) -> ArbTurnInputs {
     precompute_arb_base(base).turn
 }
 
+/// Compose `disps` into the surviving net enemy displacement map `orig_of[c_final] = c_orig`,
+/// setting `NFLAG_ENEMY_DISPLACED_FROM`, `NFLAG_ENEMY_DISPLACED_TO`, and `nfinal[c_final]` ONLY
+/// on net endpoints (`c_final != c_orig`) (`#1618 M7`). Also updates `opp_bb` / `opp_necro` when provided.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn apply_net_enemy_disps(
+    base: &MinionsState,
+    disps: &[EnemyDisp],
+    fated: Bb,
+    targets: &[u8; NUM_CELLS],
+    nfinal: &mut [u8; NUM_CELLS],
+    nflags: &mut [u8; NUM_CELLS],
+    mut opp_bb_opt: Option<&mut Bb>,
+    mut opp_necro_opt: Option<&mut Option<u8>>,
+) {
+    if disps.is_empty() {
+        return;
+    }
+    let mut cur_orig = [NO_CELL; NUM_CELLS];
+    for e in cells(base.side_bb(1)) {
+        let removed = has(fated, e)
+            && matches!(targets[e as usize], TARGET_KILL | TARGET_UNSUMMON);
+        if !removed {
+            cur_orig[e as usize] = e;
+        }
+    }
+    for &disp in disps {
+        let src = disp.src as usize;
+        let dst = disp.dst as usize;
+        if src < NUM_CELLS && dst < NUM_CELLS && cur_orig[src] != NO_CELL {
+            let orig = cur_orig[src];
+            cur_orig[src] = NO_CELL;
+            cur_orig[dst] = orig;
+        }
+    }
+    for c_final in 0..NUM_CELLS {
+        let orig = cur_orig[c_final];
+        if orig == NO_CELL {
+            continue;
+        }
+        let c_orig = orig as usize;
+        if c_final != c_orig {
+            nflags[c_orig] |= NFLAG_ENEMY_DISPLACED_FROM;
+            nflags[c_final] |= NFLAG_ENEMY_DISPLACED_TO;
+            let cell = base.cells[c_orig];
+            if cell != 0 {
+                nfinal[c_final] = 1 + cell_unit(cell).0;
+            }
+            if let Some(opp_bb) = opp_bb_opt.as_deref_mut() {
+                *opp_bb &= !bit(orig);
+                *opp_bb |= bit(c_final as u8);
+            }
+            if let Some(opp_necro) = opp_necro_opt.as_deref_mut() {
+                if *opp_necro == Some(orig) {
+                    *opp_necro = Some(c_final as u8);
+                }
+            }
+        }
+    }
+}
+
 fn arb_decided_arrays(
     base: &MinionsState,
     d: &Decided,
@@ -1749,6 +1850,16 @@ fn arb_decided_arrays(
                 nfinal[c] = 1 + code;
             }
         }
+        apply_net_enemy_disps(
+            base,
+            d.spec.spells.disps_slice(),
+            d.fated,
+            &d.spec.targets,
+            nfinal,
+            nflags,
+            None,
+            None,
+        );
         return;
     }
     for f in cells(d.movers) {
@@ -1779,6 +1890,16 @@ fn arb_decided_arrays(
         nfinal[c as usize] = 1 + code;
         nflags[c as usize] |= NFLAG_SPAWNED;
     }
+    apply_net_enemy_disps(
+        base,
+        d.spec.spells.disps_slice(),
+        d.fated,
+        &d.spec.targets,
+        nfinal,
+        nflags,
+        None,
+        None,
+    );
 }
 
 /// Single-pass fused computation of `nfinal`, `nflags`, `nreinf`, and `sc` for `arb24`.
@@ -1827,6 +1948,21 @@ fn arb_decided_and_scalars_with_board(
                 }
             }
         }
+        if !d.spec.spells.disps_slice().is_empty() {
+            // Re-apply net enemy displacement to `opp_bb` / `opp_necro` (`nfinal`/`nflags` already set by `arb_decided_arrays`).
+            let mut dummy_final = *nfinal;
+            let mut dummy_flags = *nflags;
+            apply_net_enemy_disps(
+                base,
+                d.spec.spells.disps_slice(),
+                d.fated,
+                &d.spec.targets,
+                &mut dummy_final,
+                &mut dummy_flags,
+                Some(&mut opp_bb),
+                Some(&mut opp_necro),
+            );
+        }
         let exiled_mask = d.spec.spells.pcb_exiled_mask();
         let mut start_surviving = [0u8; NUM_BUYABLE];
         let mut minion_idx = 0usize;
@@ -1854,7 +1990,7 @@ fn arb_decided_and_scalars_with_board(
         let mut my_board_nw: i32 = 0;
         for c in 0..NUM_CELLS {
             let nf = nfinal[c];
-            if nf == 0 {
+            if nf == 0 || (nflags[c] & NFLAG_ENEMY_DISPLACED_TO) != 0 {
                 continue;
             }
             my_bb |= bit(c as u8);
@@ -2035,6 +2171,17 @@ fn arb_decided_and_scalars_with_board(
                 my_bb |= bit(c);
             }
 
+            apply_net_enemy_disps(
+                base,
+                d.spec.spells.disps_slice(),
+                d.fated,
+                &d.spec.targets,
+                nfinal,
+                nflags,
+                Some(&mut opp_bb),
+                Some(&mut opp_necro),
+            );
+
             (nw, my_bb, opp_bb, my_necro, opp_necro)
         }
         _ => {
@@ -2159,6 +2306,17 @@ fn arb_decided_and_scalars_with_board(
                 nw[0] += cost as i32;
                 my_bb |= bit(c);
             }
+
+            apply_net_enemy_disps(
+                base,
+                d.spec.spells.disps_slice(),
+                d.fated,
+                &d.spec.targets,
+                nfinal,
+                nflags,
+                Some(&mut opp_bb),
+                Some(&mut opp_necro),
+            );
 
             (nw, my_bb, opp_bb, my_necro, opp_necro)
         }
@@ -2762,14 +2920,35 @@ fn project_terminal_decl_spells(
     // Build lightweight post-move/spawn board projection for closed-form canonical `ndur`
     // (spells target surviving enemy minions or final friendly minions/spawns).
     let mut proj = base.clone();
+    // 1. Replay `cs_terrain_ops` onto `proj.spells.terrains` before `project_node_spells` projects `end_terrain_ops`.
+    if let Some(sp) = proj.spells.as_mut() {
+        for &op in spells.cs_terrain_ops_slice() {
+            if op.op == TERRAIN_OP_NORMALIZE {
+                if let Some(k) = op.terrain_kind() {
+                    sp.terrains[k.index()] = NO_CELL;
+                }
+            } else if let Some(k) = op.terrain_kind() {
+                sp.terrains[k.index()] = op.dst;
+            }
+        }
+    }
+    // 2. Clear killed/unsummoned enemies and friendly origins, then replay `disps` in place
+    //    so enemy `unit_durs` (e.g. Shield +1 Ward) follow the enemy to `c_final` (`#1618 M7.3`).
     for c in 0..NUM_CELLS {
-        let nf = nfinal[c];
-        if nf != 0 {
-            proj.cells[c] = nf;
+        if (nflags[c] & (NFLAG_KILL | NFLAG_UNSUMMON)) != 0 {
+            proj.cells[c] = 0;
         } else if proj.cells[c] != 0 && proj.cells[c] <= NUM_UNITS as u8 {
             proj.cells[c] = 0;
-        } else if (nflags[c] & (NFLAG_KILL | NFLAG_UNSUMMON)) != 0 {
-            proj.cells[c] = 0;
+        }
+    }
+    for &disp in spells.disps_slice() {
+        proj.displace_enemy_in_place(disp.src as usize, disp.dst as usize);
+    }
+    // 3. Write friendly `nfinal` entries (skipping displaced enemies moved in step 2).
+    for c in 0..NUM_CELLS {
+        let nf = nfinal[c];
+        if nf != 0 && (nflags[c] & NFLAG_ENEMY_DISPLACED_TO) == 0 {
+            proj.cells[c] = nf;
         }
     }
     project_node_spells(
@@ -4790,20 +4969,22 @@ mod exile_tests {
         precompute_arb_base, precompute_base, roster_static_of_20, roster_tbl_of_16,
         roster_tbl_of_20, v2_board_scalars, v2_board_scalars_from_summary, EXILE_SLOT, LV_DECIDED,
         LV_FINAL, LV_PLANES_V2, NET_SLOTS, NET_SLOTS_ARB_K104, NET_SLOTS_ARB_K67,
-        NET_SLOTS_ARB_K73, NET_SLOTS_ARB_K98, NET_SLOTS_V46, ROSTER_STATIC_DIM_SPELLS_FULL,
+        NET_SLOTS_ARB_K73, NET_SLOTS_ARB_K98, NET_SLOTS_V46, NFLAG_ENEMY_DISPLACED_FROM,
+        NFLAG_ENEMY_DISPLACED_TO, ROSTER_STATIC_DIM_SPELLS_FULL,
     };
     use crate::bitboard::bit;
-    use crate::game::{MinionsState, PHASE_ATTACK};
-    use crate::map::{idx, N, NUM_CELLS};
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, N, NO_CELL, NUM_CELLS};
     use crate::spells::{
-        encode_rdur_cell_with_terrain, DurCast, SpellId, SpellState, UnitDur, NUM_SPELLS,
+        encode_rdur_cell_with_terrain, DurCast, EnemyDisp, SpellId, SpellState, TerrainOp,
+        UnitDur, FULL_46_SPELL_MASK, NUM_SPELLS, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
         WAVE2_SPELL_MASK,
     };
     use crate::steps::{
         Stage, StepState, END_DUR_DONE_CHOICE, N_SCALARS, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
         SETTLE_ALT_CARD_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE, SPELL_PHASE_S1_WELL,
     };
-    use crate::turn::{TurnSpec, MOVE_EXILE};
+    use crate::turn::{TurnSpec, MOVE_EXILE, MOVE_OFF, TARGET_STAY};
     use crate::units::{
         TerrainKind, Unit, MAX_ROSTER_SLOTS, NECRO_BASIC, NECRO_MANA, NUM_BUYABLE, NUM_UNITS,
         N_ADV_NECROS,
@@ -5296,6 +5477,146 @@ mod exile_tests {
             assert_eq!(got_dir, expected, "{label}: decl_state direct must equal arb_decl_inputs");
             // Zero-leak on arb_decl_inputs.
             assert_eq!(expected, arb_decl_inputs(&start2, spec), "{label}: zero leak");
+        }
+    }
+
+    #[test]
+    fn full46_net_displacement_multi_step_and_decl_state_parity_all_waves() {
+        // Multi-step enemy displacement c0 -> c1 -> c2 (plus friendly unit moving onto intermediate c1!),
+        // CS terrain op + End terrain op + Blockade + Cat 4c + Repeat->ManaWell, testing BOTH
+        // pcb_mode == 0 and pcb_mode == 1 for 100% bit-exact `decl_state == arb_decl_inputs` parity (#1618 M7).
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = true;
+        s.money = [4, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let f_nc = idx(0, 0);
+        let f_sk = idx(1, 0);
+        let c0 = idx(2, 0);
+        let c1 = idx(3, 0);
+        let c2 = idx(3, 1);
+        let e_nc = idx(4, 4);
+        s.cells[f_nc as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[f_sk as usize] = encode_cell(0, Unit::WARG);
+        s.cells[c0 as usize] = encode_cell(1, Unit::GHOST);
+        s.cells[e_nc as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 606);
+        sp.mana = 4;
+        sp.terrains[TerrainKind::Earthquake.index()] = idx(2, 1);
+        {
+            let mut ud = UnitDur::EMPTY;
+            ud.apply_spell(&s.stats_for(1, Unit::GHOST), SpellId::Shield);
+            sp.unit_durs[c0 as usize] = ud;
+            sp.refresh_has_any_dur();
+        }
+        {
+            let c = sp.cold_mut();
+            c.hands[0][SpellId::Stumble.index()] = 2;
+            c.hands[0][SpellId::Normalize.index()] = 1;
+            c.hands[0][SpellId::Firestorm.index()] = 1;
+            c.hands[0][SpellId::Blockade.index()] = 1;
+            c.hands[0][SpellId::SoulCatcher.index()] = 1;
+            c.hands[0][SpellId::ManaWell.index()] = 1;
+            c.hands[0][SpellId::Repeat.index()] = 1;
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+
+        let start = StepState::begin(&s, 707);
+        let pre = precompute_arb_base(&start.base);
+
+        // Build full TurnSpec exercising Waves 1-6 together in BOTH pcb_mode=0 and pcb_mode=1.
+        for pcb_mode in [0u8, 1u8] {
+            let mut spec = TurnSpec::empty();
+            spec.targets[c0 as usize] = TARGET_STAY;
+            spec.targets[e_nc as usize] = TARGET_STAY;
+            spec.moves[f_nc as usize] = 0;
+            // Friendly Skeleton moves onto vacated c0 (in pcb_mode=0) or spawns[c1] = Skeleton (in pcb_mode=1)!
+            spec.moves[f_sk as usize] = if pcb_mode == 0 {
+                MOVE_OFF[f_sk as usize][c0 as usize]
+            } else {
+                0
+            };
+            if pcb_mode == 1 {
+                spec.spawns[c1 as usize] = Unit::WARG.0;
+            }
+            spec.spells.pcb_mode = pcb_mode;
+            let _ = spec.spells.push_disp(EnemyDisp::new(c0, c1));
+            let _ = spec.spells.push_disp(EnemyDisp::new(c1, c2));
+            spec.spells.cat2a_cards[0] = 2; // 2x Stumble
+            let _ = spec.spells.push_cs_terrain_op(TerrainOp::new(
+                TerrainKind::Earthquake,
+                TERRAIN_OP_NORMALIZE,
+                idx(2, 1),
+                NO_CELL,
+            ));
+            let _ = spec.spells.push_end_terrain_op(TerrainOp::new(
+                TerrainKind::Firestorm,
+                TERRAIN_OP_SPELL,
+                idx(2, 2),
+                f_nc,
+            ));
+            let _ = spec.spells.push_dur(DurCast::new(SpellId::Blockade, idx(2, 2)));
+            let _ = spec.spells.push_dur(DurCast::new(SpellId::SoulCatcher, c2));
+            spec.spells.use_mana_well = 1;
+            spec.spells.repeat_spent = 1;
+            spec.spells.repeat_bounced_plus1 = [SpellId::ManaWell as u8 + 1, 0];
+
+            let d_st = decl_state(&start, &spec);
+            let got_pre = arb_node_inputs_with_base(&d_st, &pre);
+            let got_dir = arb_node_inputs(&d_st);
+            let expected = arb_decl_inputs(&start, &spec);
+
+            // Bit-exact parity across all 3 paths!
+            assert_eq!(got_pre, expected, "pcb_mode={pcb_mode}: decl_state+pre != arb_decl_inputs");
+            assert_eq!(got_dir, expected, "pcb_mode={pcb_mode}: decl_state direct != arb_decl_inputs");
+
+            // Net displacement flags: ONLY c0 (FROM) and c2 (TO), NEVER intermediate c1!
+            assert_ne!(
+                expected.nflags[c0 as usize] & NFLAG_ENEMY_DISPLACED_FROM,
+                0,
+                "c0 must carry NFLAG_ENEMY_DISPLACED_FROM"
+            );
+            assert_eq!(
+                expected.nflags[c1 as usize] & (NFLAG_ENEMY_DISPLACED_FROM | NFLAG_ENEMY_DISPLACED_TO),
+                0,
+                "intermediate hex c1 must NOT carry displacement flags!"
+            );
+            assert_ne!(
+                expected.nflags[c2 as usize] & NFLAG_ENEMY_DISPLACED_TO,
+                0,
+                "c2 must carry NFLAG_ENEMY_DISPLACED_TO"
+            );
+            assert_eq!(
+                expected.nfinal[c2 as usize],
+                1 + Unit::GHOST.0,
+                "c2 must carry displaced enemy unit code"
+            );
+            if pcb_mode == 0 {
+                assert_eq!(expected.nfinal[c0 as usize], 1 + Unit::WARG.0);
+            } else {
+                assert_eq!(expected.nfinal[c1 as usize], 1 + Unit::WARG.0);
+            }
+            // Projected end terrain + Blockade on (2,2) must appear in ndur!
+            assert_eq!(
+                expected.ndur[idx(2, 2) as usize],
+                encode_rdur_cell_with_terrain(
+                    None,
+                    &UnitDur::EMPTY,
+                    Some(TerrainKind::Firestorm),
+                    true
+                ),
+                "projected end Firestorm + Blockade must populate ndur[(2,2)]"
+            );
+            // Repeat->ManaWell keeps ManaWell in my_hand (channel 0) and does NOT add it to pub_spent (channel 1)!
+            assert_eq!(expected.nspell[0][SpellId::ManaWell.index()], 1);
+            assert_eq!(expected.nspell[1][SpellId::ManaWell.index()], 0);
+            assert_eq!(expected.nspell[1][SpellId::Repeat.index()], 1);
         }
     }
 }

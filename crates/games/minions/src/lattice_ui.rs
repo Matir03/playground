@@ -3097,6 +3097,9 @@ mod exile_tests {
     use super::{format_actions_label, handle, hex, move_json, plan_json_with_eval, Search};
     use crate::game::{Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SPAWN};
     use crate::map::{cell_name, idx, N, NEIGHBORS};
+    use crate::spells::{
+        SpellId, SpellState, FULL_46_SPELL_MASK, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
+    };
     use crate::steps::StepState;
     use crate::tier1::{T1Params, Tier1};
     use crate::units::{Unit, NUM_UNITS};
@@ -3258,5 +3261,37 @@ mod exile_tests {
             json!("end_phase"),
             "fallback must chain PickNecro(2) -> Phase B EndPhase, got {acts2:?}"
         );
+    }
+
+    #[test]
+    fn w6_wild_card_mode_sentinels_format_and_json_no_panic() {
+        let mut base = MinionsState::with_map_and_bid(0, 0, 0);
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 909);
+        sp.mana = 4;
+        sp.cold_mut().hands[0][SpellId::WildCard.index()] = 2;
+        base.spells_enabled = true;
+        base.spells = Some(Box::new(sp));
+        let tgt = idx(2, 2);
+        put(&mut base, tgt, 1, Unit::GHOST);
+        base.pstate[tgt as usize] = 1;
+        let mv_dmg = MinionsMove::CastSpell2 {
+            spell: SpellId::WildCard,
+            target: tgt,
+            target2: WILD_CARD_MODE_DAMAGE,
+        };
+        let mv_uns = MinionsMove::CastSpell2 {
+            spell: SpellId::WildCard,
+            target: tgt,
+            target2: WILD_CARD_MODE_UNSUMMON,
+        };
+        let lbl = format_actions_label(&base, &[mv_dmg, mv_uns]);
+        assert!(lbl.contains("damage"), "format_actions_label must show damage: {lbl}");
+        assert!(lbl.contains("unsummon"), "format_actions_label must show unsummon: {lbl}");
+        let j_dmg = move_json(&base, &mv_dmg);
+        let j_uns = move_json(&base, &mv_uns);
+        assert_eq!(j_dmg["type"], json!("cast_spell2"));
+        assert_eq!(j_dmg["target2"], json!("damage"));
+        assert_eq!(j_uns["type"], json!("cast_spell2"));
+        assert_eq!(j_uns["target2"], json!("unsummon"));
     }
 }

@@ -687,14 +687,13 @@ impl MinionsModel {
     /// destination the unit cannot reach.
     fn move_options(state: &MinionsState, live: &LiveMask) -> Vec<u64> {
         let enemy = live.targets;
-        let ground = FULL & !(enemy | state.water);
         let mut out = vec![0u64; NUM_CELLS];
         for c in bitboard::cells(live.moves) {
             if state.piece_at(c).is_none() {
                 continue;
             }
             let st = state.effective_stats_at(c);
-            let pass = if st.flying { FULL } else { ground };
+            let pass = state.passable_bb_for_stats(&st, enemy);
             // Empty *or* friendly-occupied: a hex whose occupant is itself
             // declared to move away is a legal destination, and the realizer's
             // fixed point sorts out the ordering. Enemy-held hexes are excluded
@@ -721,7 +720,7 @@ impl MinionsModel {
                 continue;
             }
             let mut m = 0b011; // stay, kill
-            if !state.effective_stats_at(c).persistent {
+            if state.can_enemy_have_unsummon_fate(c) {
                 m |= 1 << TARGET_UNSUMMON;
             }
             out[c as usize] = m;
