@@ -1759,8 +1759,8 @@ fn apply_net_enemy_disps(
     targets: &[u8; NUM_CELLS],
     nfinal: &mut [u8; NUM_CELLS],
     nflags: &mut [u8; NUM_CELLS],
-    mut opp_bb_opt: Option<&mut Bb>,
-    mut opp_necro_opt: Option<&mut Option<u8>>,
+    opp_bb_opt: Option<&mut Bb>,
+    opp_necro_opt: Option<&mut Option<u8>>,
 ) {
     if disps.is_empty() {
         return;
@@ -1782,6 +1782,10 @@ fn apply_net_enemy_disps(
             cur_orig[dst] = orig;
         }
     }
+    let mut clear_bb: Bb = 0;
+    let mut set_bb: Bb = 0;
+    let orig_opp_necro = opp_necro_opt.as_deref().copied().flatten();
+    let mut new_opp_necro = orig_opp_necro;
     for c_final in 0..NUM_CELLS {
         let orig = cur_orig[c_final];
         if orig == NO_CELL {
@@ -1795,16 +1799,18 @@ fn apply_net_enemy_disps(
             if cell != 0 {
                 nfinal[c_final] = 1 + cell_unit(cell).0;
             }
-            if let Some(opp_bb) = opp_bb_opt.as_deref_mut() {
-                *opp_bb &= !bit(orig);
-                *opp_bb |= bit(c_final as u8);
-            }
-            if let Some(opp_necro) = opp_necro_opt.as_deref_mut() {
-                if *opp_necro == Some(orig) {
-                    *opp_necro = Some(c_final as u8);
-                }
+            clear_bb |= bit(orig);
+            set_bb |= bit(c_final as u8);
+            if orig_opp_necro == Some(orig) {
+                new_opp_necro = Some(c_final as u8);
             }
         }
+    }
+    if let Some(opp_bb) = opp_bb_opt {
+        *opp_bb = (*opp_bb & !clear_bb) | set_bb;
+    }
+    if let Some(opp_necro) = opp_necro_opt {
+        *opp_necro = new_opp_necro;
     }
 }
 
@@ -5617,6 +5623,293 @@ mod exile_tests {
             assert_eq!(expected.nspell[0][SpellId::ManaWell.index()], 1);
             assert_eq!(expected.nspell[1][SpellId::ManaWell.index()], 0);
             assert_eq!(expected.nspell[1][SpellId::Repeat.index()], 1);
+        }
+    }
+
+    #[test]
+    fn w6_net_displacement_daisy_chain_and_swap_opp_bb_parity() {
+        // Carbon FINAL JUDGE B3 regression test:
+        // 1) Multi-enemy daisy-chain `[b -> c, a -> b]` with `a < b < c`,
+        // 2) 2-enemy swap `[a -> x, b -> a, x -> b]` with `a < b < x`,
+        // 3) Relocated `Shield` (`+1` Ward) on displaced enemy + `EndDurations` enemy cast on `c_final`,
+        // 4) `opp_necro` daisy-chain `[nb -> nc, na -> nb]` with `na < nb < nc` (ensuring `opp_necro`
+        //    is not overwritten in-place by later ascending `c_final` iterations).
+        // Verifies bit-exact `decl_state == arb_decl_inputs == arb_post_only_scalars` parity on
+        // `sc[6..=8]`, `sc[40]`, `nflags`, `nfinal`, and `ndur` in BOTH `pcb_mode = 0` and `pcb_mode = 1`.
+        let f_nc = idx(1, 1);
+        let a = idx(2, 0);
+        let b = idx(2, 1);
+        let c = idx(2, 2);
+        let e_nc = idx(3, 1);
+        assert!(a < b && b < c);
+
+        // ── 1. Multi-enemy daisy-chain `[b -> c, a -> b]` with relocated Shield + EndDurations ──
+        {
+            let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+                .with_necros([NECRO_BASIC, NECRO_BASIC]);
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.water = 0;
+            s.graveyards = bit(b);
+            s.side = 0;
+            s.phase = PHASE_ATTACK;
+            s.spawn_locked = true;
+            s.money = [4, 0];
+            s.reinforcements = [[0; NUM_BUYABLE]; 2];
+            s.cells[f_nc as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[a as usize] = encode_cell(1, Unit::ZOMBIE);
+            s.cells[b as usize] = encode_cell(1, Unit::SKELETON);
+            s.cells[e_nc as usize] = encode_cell(1, Unit::NECROMANCER);
+
+            let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 711);
+            sp.mana = 5;
+            {
+                let mut ud = UnitDur::EMPTY;
+                ud.apply_spell(&s.stats_for(1, Unit::ZOMBIE), SpellId::Shield);
+                sp.unit_durs[a as usize] = ud;
+                sp.refresh_has_any_dur();
+            }
+            {
+                let cold = sp.cold_mut();
+                cold.hands[0][SpellId::Stumble.index()] = 2;
+                cold.hands[0][SpellId::Shackle.index()] = 1;
+            }
+            s.spells_enabled = true;
+            s.spells = Some(Box::new(sp));
+
+            let start = StepState::begin(&s, 811);
+            let pre = precompute_arb_base(&start.base);
+
+            for pcb_mode in [0u8, 1u8] {
+                let mut spec = TurnSpec::empty();
+                spec.targets[a as usize] = TARGET_STAY;
+                spec.targets[b as usize] = TARGET_STAY;
+                spec.targets[e_nc as usize] = TARGET_STAY;
+                spec.moves[f_nc as usize] = 0;
+                spec.spells.pcb_mode = pcb_mode;
+                assert!(spec.spells.push_disp(EnemyDisp::new(b, c)));
+                assert!(spec.spells.push_disp(EnemyDisp::new(a, b)));
+                spec.spells.cat2a_cards[0] = 2; // 2x Stumble
+                assert!(spec.spells.push_dur(DurCast::new(SpellId::Shackle, b)));
+
+                let d_st = decl_state(&start, &spec);
+                let got_pre = arb_node_inputs_with_base(&d_st, &pre);
+                let got_dir = arb_node_inputs(&d_st);
+                let expected = arb_decl_inputs(&start, &spec);
+                assert_eq!(
+                    got_pre, expected,
+                    "daisy pcb_mode={pcb_mode}: decl_state+pre != arb_decl_inputs"
+                );
+                assert_eq!(
+                    got_dir, expected,
+                    "daisy pcb_mode={pcb_mode}: decl_state direct != arb_decl_inputs"
+                );
+
+                // Ground-truth post-displacement board parity via `arb_post_only_scalars`.
+                let mut post = s.clone();
+                for &disp in spec.spells.disps_slice() {
+                    post.displace_enemy_in_place(disp.src as usize, disp.dst as usize);
+                }
+                let mut st_post = start.clone();
+                st_post.ensure_turn_lists();
+                st_post.spec = spec;
+                st_post.stage = Stage::CardSettlement;
+                st_post.post = Some(Arc::new(post));
+                let post_ni = arb_node_inputs(&st_post);
+
+                // Exact sc[6..=8] (opp_bb retains b AND c, clears a) and sc[40] (relocated Shield Ward).
+                assert_eq!(expected.nscal[6].to_bits(), post_ni.nscal[6].to_bits());
+                assert_eq!(expected.nscal[7].to_bits(), post_ni.nscal[7].to_bits());
+                assert_eq!(expected.nscal[8].to_bits(), post_ni.nscal[8].to_bits());
+                assert_eq!(expected.nscal[40].to_bits(), post_ni.nscal[40].to_bits());
+                assert_eq!(expected.nscal[6].to_bits(), (5.0f32 / 6.0).to_bits());
+                assert_eq!(expected.nscal[7].to_bits(), (4.0f32 / 6.0).to_bits());
+                assert_eq!(expected.nscal[8].to_bits(), (-1.0f32 / 4.0).to_bits());
+                // Mana: 5 base - 1 Ward (disp a->b) - 1 Ward (Shackle on relocated Shield at b) = 3.
+                assert_eq!(expected.nscal[40].to_bits(), (3.0f32 / 5.0).to_bits());
+                assert_eq!(expected.ndur, post_ni.ndur);
+                assert_ne!(expected.ndur[b as usize], [0; 4]);
+
+                // Net flags and nfinal on daisy-chain endpoints.
+                let disp_mask = NFLAG_ENEMY_DISPLACED_FROM | NFLAG_ENEMY_DISPLACED_TO;
+                assert_eq!(expected.nflags[a as usize] & disp_mask, NFLAG_ENEMY_DISPLACED_FROM);
+                assert_eq!(expected.nflags[b as usize] & disp_mask, disp_mask);
+                assert_eq!(expected.nflags[c as usize] & disp_mask, NFLAG_ENEMY_DISPLACED_TO);
+                assert_eq!(expected.nfinal[b as usize], 1 + Unit::ZOMBIE.0);
+                assert_eq!(expected.nfinal[c as usize], 1 + Unit::SKELETON.0);
+            }
+        }
+
+        // ── 2. 2-enemy swap `[a -> x, b -> a, x -> b]` with relocated Shield + EndDurations ──
+        {
+            let x = c;
+            let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+                .with_necros([NECRO_BASIC, NECRO_BASIC]);
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.water = 0;
+            s.graveyards = bit(a) | bit(b);
+            s.side = 0;
+            s.phase = PHASE_ATTACK;
+            s.spawn_locked = true;
+            s.money = [4, 0];
+            s.reinforcements = [[0; NUM_BUYABLE]; 2];
+            s.cells[f_nc as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[a as usize] = encode_cell(1, Unit::ZOMBIE);
+            s.cells[b as usize] = encode_cell(1, Unit::SKELETON);
+            s.cells[e_nc as usize] = encode_cell(1, Unit::NECROMANCER);
+
+            let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 712);
+            sp.mana = 5;
+            {
+                let mut ud = UnitDur::EMPTY;
+                ud.apply_spell(&s.stats_for(1, Unit::ZOMBIE), SpellId::Shield);
+                sp.unit_durs[a as usize] = ud;
+                sp.refresh_has_any_dur();
+            }
+            {
+                let cold = sp.cold_mut();
+                cold.hands[0][SpellId::Stumble.index()] = 3;
+                cold.hands[0][SpellId::Shackle.index()] = 1;
+            }
+            s.spells_enabled = true;
+            s.spells = Some(Box::new(sp));
+
+            let start = StepState::begin(&s, 812);
+            let pre = precompute_arb_base(&start.base);
+
+            for pcb_mode in [0u8, 1u8] {
+                let mut spec = TurnSpec::empty();
+                spec.targets[a as usize] = TARGET_STAY;
+                spec.targets[b as usize] = TARGET_STAY;
+                spec.targets[e_nc as usize] = TARGET_STAY;
+                spec.moves[f_nc as usize] = 0;
+                spec.spells.pcb_mode = pcb_mode;
+                assert!(spec.spells.push_disp(EnemyDisp::new(a, x)));
+                assert!(spec.spells.push_disp(EnemyDisp::new(b, a)));
+                assert!(spec.spells.push_disp(EnemyDisp::new(x, b)));
+                spec.spells.cat2a_cards[0] = 3; // 3x Stumble
+                assert!(spec.spells.push_dur(DurCast::new(SpellId::Shackle, b)));
+
+                let d_st = decl_state(&start, &spec);
+                let got_pre = arb_node_inputs_with_base(&d_st, &pre);
+                let got_dir = arb_node_inputs(&d_st);
+                let expected = arb_decl_inputs(&start, &spec);
+                assert_eq!(
+                    got_pre, expected,
+                    "swap pcb_mode={pcb_mode}: decl_state+pre != arb_decl_inputs"
+                );
+                assert_eq!(
+                    got_dir, expected,
+                    "swap pcb_mode={pcb_mode}: decl_state direct != arb_decl_inputs"
+                );
+
+                let mut post = s.clone();
+                for &disp in spec.spells.disps_slice() {
+                    post.displace_enemy_in_place(disp.src as usize, disp.dst as usize);
+                }
+                let mut st_post = start.clone();
+                st_post.ensure_turn_lists();
+                st_post.spec = spec;
+                st_post.stage = Stage::CardSettlement;
+                st_post.post = Some(Arc::new(post));
+                let post_ni = arb_node_inputs(&st_post);
+
+                assert_eq!(expected.nscal[6].to_bits(), post_ni.nscal[6].to_bits());
+                assert_eq!(expected.nscal[7].to_bits(), post_ni.nscal[7].to_bits());
+                assert_eq!(expected.nscal[8].to_bits(), post_ni.nscal[8].to_bits());
+                assert_eq!(expected.nscal[40].to_bits(), post_ni.nscal[40].to_bits());
+                assert_eq!(expected.nscal[6].to_bits(), (4.0f32 / 6.0).to_bits());
+                assert_eq!(expected.nscal[7].to_bits(), (5.0f32 / 6.0).to_bits());
+                assert_eq!(expected.nscal[8].to_bits(), (-2.0f32 / 4.0).to_bits());
+                // Mana: 5 base - 2 Ward (2 disps of Shielded Zombie: a->x, x->b) - 1 Ward (Shackle at b) = 2.
+                assert_eq!(expected.nscal[40].to_bits(), (2.0f32 / 5.0).to_bits());
+                assert_eq!(expected.ndur, post_ni.ndur);
+                assert_ne!(expected.ndur[b as usize], [0; 4]);
+
+                // Both a and b carry FROM|TO; intermediate x carries neither; nfinal holds swapped units.
+                let disp_mask = NFLAG_ENEMY_DISPLACED_FROM | NFLAG_ENEMY_DISPLACED_TO;
+                assert_eq!(expected.nflags[a as usize] & disp_mask, disp_mask);
+                assert_eq!(expected.nflags[b as usize] & disp_mask, disp_mask);
+                assert_eq!(expected.nflags[x as usize] & disp_mask, 0);
+                assert_eq!(expected.nfinal[a as usize], 1 + Unit::SKELETON.0);
+                assert_eq!(expected.nfinal[b as usize], 1 + Unit::ZOMBIE.0);
+                assert_eq!(expected.nfinal[x as usize], 0);
+            }
+        }
+
+        // ── 3. `opp_necro` daisy-chain `[nb -> nc, na -> nb]` with `na < nb < nc` ──
+        {
+            let fn0 = idx(0, 0);
+            let na = idx(1, 0);
+            let nb = idx(2, 0);
+            let nc = idx(2, 1);
+            assert!(na < nb && nb < nc);
+
+            let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+                .with_necros([NECRO_BASIC, NECRO_BASIC]);
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.water = 0;
+            s.graveyards = 0;
+            s.side = 0;
+            s.phase = PHASE_ATTACK;
+            s.spawn_locked = true;
+            s.money = [4, 0];
+            s.reinforcements = [[0; NUM_BUYABLE]; 2];
+            s.cells[fn0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[na as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[nb as usize] = encode_cell(1, Unit::ZOMBIE);
+
+            let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 713);
+            sp.mana = 3;
+            sp.cold_mut().hands[0][SpellId::Stumble.index()] = 2;
+            s.spells_enabled = true;
+            s.spells = Some(Box::new(sp));
+
+            let start = StepState::begin(&s, 813);
+            let pre = precompute_arb_base(&start.base);
+
+            for pcb_mode in [0u8, 1u8] {
+                let mut spec = TurnSpec::empty();
+                spec.targets[na as usize] = TARGET_STAY;
+                spec.targets[nb as usize] = TARGET_STAY;
+                spec.moves[fn0 as usize] = 0;
+                spec.spells.pcb_mode = pcb_mode;
+                assert!(spec.spells.push_disp(EnemyDisp::new(nb, nc)));
+                assert!(spec.spells.push_disp(EnemyDisp::new(na, nb)));
+                spec.spells.cat2a_cards[0] = 2;
+
+                let d_st = decl_state(&start, &spec);
+                let got_pre = arb_node_inputs_with_base(&d_st, &pre);
+                let got_dir = arb_node_inputs(&d_st);
+                let expected = arb_decl_inputs(&start, &spec);
+                assert_eq!(
+                    got_pre, expected,
+                    "opp_necro daisy pcb_mode={pcb_mode}: decl_state+pre != arb_decl_inputs"
+                );
+                assert_eq!(
+                    got_dir, expected,
+                    "opp_necro daisy pcb_mode={pcb_mode}: decl_state direct != arb_decl_inputs"
+                );
+
+                let mut post = s.clone();
+                for &disp in spec.spells.disps_slice() {
+                    post.displace_enemy_in_place(disp.src as usize, disp.dst as usize);
+                }
+                let mut st_post = start.clone();
+                st_post.ensure_turn_lists();
+                st_post.spec = spec;
+                st_post.stage = Stage::CardSettlement;
+                st_post.post = Some(Arc::new(post));
+                let post_ni = arb_node_inputs(&st_post);
+
+                assert_eq!(expected.nscal[6].to_bits(), post_ni.nscal[6].to_bits());
+                assert_eq!(expected.nscal[7].to_bits(), post_ni.nscal[7].to_bits());
+                assert_eq!(expected.nscal[6].to_bits(), (2.0f32 / 6.0).to_bits());
+                // opp_necro ends at rim hex `nb=(2,0)` (4 neighbors, 1 occupied by Zombie at nc) => 3/6.
+                assert_eq!(expected.nscal[7].to_bits(), (3.0f32 / 6.0).to_bits());
+            }
         }
     }
 }

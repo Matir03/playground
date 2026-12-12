@@ -87,7 +87,7 @@ use crate::turn::{
     MOVE_DEST, MOVE_EXILE, MOVE_OFF, NO_MOVE, N_MOVE_CHOICES, N_OFFSETS, TARGET_KILL, TARGET_STAY,
     TARGET_UNSUMMON,
 };
-use crate::units::{Attack, NecroSpec, Unit, BUYABLE, NUM_BUYABLE, NUM_UNITS};
+use crate::units::{Attack, NecroSpec, Unit, BUYABLE, NUM_BUYABLE, NUM_TERRAINS, NUM_UNITS};
 
 /// Time profile (ns) of the lattice's CPU work: prepare (children and
 /// witnesses), stats scans, child creation, the bridge's child views; and
@@ -448,20 +448,42 @@ fn disp_conflicts(a: EnemyDisp, b: EnemyDisp) -> bool {
     a.src == b.src || a.src == b.dst || a.dst == b.src || a.dst == b.dst
 }
 
-/// Mazurkiewicz canonicalization of `<= 8` displacement steps: swap adjacent independent
-/// `(a, b)` where `{a.src, a.dst} ∩ {b.src, b.dst} == ∅` into ascending `(src, dst)` order.
+/// Mazurkiewicz canonicalization of `<= 8` displacement steps via lexicographical Kahn
+/// topological sort: repeatedly pick unused `k` in `0..n` with zero earlier unused conflicting
+/// `m < k` (where `disp_conflicts(src[m], src[k])` is true), minimizing `(src[k].src, src[k].dst)`.
 #[inline]
 fn canonicalize_disps(disps: &mut [EnemyDisp]) {
     let n = disps.len();
-    for i in 1..n {
-        let mut j = i;
-        while j > 0
-            && !disp_conflicts(disps[j - 1], disps[j])
-            && (disps[j].src, disps[j].dst) < (disps[j - 1].src, disps[j - 1].dst)
-        {
-            disps.swap(j - 1, j);
-            j -= 1;
+    if n <= 1 {
+        return;
+    }
+    debug_assert!(n <= MAX_ENEMY_DISPS);
+    let mut src = [EnemyDisp::EMPTY; MAX_ENEMY_DISPS];
+    src[..n].copy_from_slice(disps);
+    let mut used: u8 = 0;
+    for out_slot in disps.iter_mut() {
+        let mut best: Option<usize> = None;
+        for k in 0..n {
+            if (used & (1u8 << k)) != 0 {
+                continue;
+            }
+            let mut blocked = false;
+            for m in 0..k {
+                if (used & (1u8 << m)) == 0 && disp_conflicts(src[m], src[k]) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if blocked {
+                continue;
+            }
+            if best.is_none_or(|b| (src[k].src, src[k].dst) < (src[b].src, src[b].dst)) {
+                best = Some(k);
+            }
         }
+        let b = best.expect("Mazurkiewicz displacement DAG is acyclic");
+        used |= 1u8 << b;
+        *out_slot = src[b];
     }
 }
 
@@ -604,9 +626,36 @@ fn terrain_op_subset(sub: &[TerrainOp], sup: &[TerrainOp]) -> bool {
     true
 }
 
+/// Terrain kind currently occupying `cell` at `Stage::CombatSpells` node `p_ck`,
+/// derived from `base_terrains` after applying `p_ck.cs_terrain_ops`.
+#[inline]
+fn cs_terrain_kind_at(base_terrains: [u8; NUM_TERRAINS], p_ck: &CsNodeKey, cell: u8) -> Option<u8> {
+    let mut terrains = base_terrains;
+    for op in p_ck.cs_terrain_ops_slice() {
+        if op.op != TERRAIN_OP_NORMALIZE && (op.kind as usize) < NUM_TERRAINS {
+            terrains[op.kind as usize] = op.dst;
+        }
+    }
+    for op in p_ck.cs_terrain_ops_slice() {
+        if op.op == TERRAIN_OP_NORMALIZE && (op.kind as usize) < NUM_TERRAINS {
+            terrains[op.kind as usize] = NO_CELL;
+        }
+    }
+    terrains
+        .iter()
+        .position(|&tc| tc == cell)
+        .map(|ti| ti as u8)
+}
+
 /// Exact attribution test for a `Stage::CombatSpells` kid `(choice, cell)` against `desc`.
 #[inline]
-fn cs_kid_matches_key(p_ck: &CsNodeKey, choice: u8, cell: u8, desc: &CsNodeKey) -> bool {
+fn cs_kid_matches_key(
+    p_ck: &CsNodeKey,
+    choice: u8,
+    cell: u8,
+    desc: &CsNodeKey,
+    base_terrains: [u8; NUM_TERRAINS],
+) -> bool {
     if !p_ck.is_ancestor_of(desc) {
         return false;
     }
@@ -615,15 +664,18 @@ fn cs_kid_matches_key(p_ck: &CsNodeKey, choice: u8, cell: u8, desc: &CsNodeKey) 
             && desc.cs_terrain_ops_slice() == p_ck.cs_terrain_ops_slice()
             && desc.disps_slice() == p_ck.disps_slice()
     } else if choice == CS_NORMALIZE_CHOICE {
+        let Some(kind) = cs_terrain_kind_at(base_terrains, p_ck, cell) else {
+            return false;
+        };
         let already = p_ck
             .cs_terrain_ops_slice()
             .iter()
-            .filter(|op| op.op == TERRAIN_OP_NORMALIZE && op.dst == cell)
+            .filter(|op| op.op == TERRAIN_OP_NORMALIZE && op.kind == kind && op.dst == cell)
             .count();
         let have = desc
             .cs_terrain_ops_slice()
             .iter()
-            .filter(|op| op.op == TERRAIN_OP_NORMALIZE && op.dst == cell)
+            .filter(|op| op.op == TERRAIN_OP_NORMALIZE && op.kind == kind && op.dst == cell)
             .count();
         have > already
     } else if (CS_RELOCATE_BASE_CHOICE..CS_RELOCATE_BASE_CHOICE + 4).contains(&choice) {
@@ -2094,6 +2146,9 @@ impl WitTable {
 const PFLAG_WIT_SET: u8 = 1 << 0;
 const PFLAG_PINNED: u8 = 1 << 1;
 const PFLAG_EVER: u8 = 1 << 2;
+/// `STEPS_DEFER`: the commitments are known to complete (a legal turn was reached through this
+/// node, or the exact prefix check passed), so dead-end resolution stops here.
+const PFLAG_VALID: u8 = 1 << 3;
 
 pub struct LNode {
     pub key: Key,
@@ -2142,7 +2197,8 @@ pub struct LNode {
     /// mover; NaN before): the training target of its parent's kid value.
     pub own_v: f32,
     /// Interned `CombatSpells` sub-DAG key ID (`0` = empty `CombatSpells`, `#1618 M6`).
-    /// Fits in `LNode`'s existing alignment padding (0B struct size increase).
+    /// Fits in `LNode`'s existing size (`288B` release board10 / `216B` release 7x7) with `valid`
+    /// packed into `pflags`.
     pub cs_id: u16,
     /// (2026-11-16) [`low_sig`] of the key, set when the node joins the lattice (read per log entry).
     sig: u8,
@@ -2150,14 +2206,11 @@ pub struct LNode {
     pub stage: Stage,
     pub kind: Kind,
     pub flipped: bool,
-    /// Packed private flags: `PFLAG_WIT_SET | PFLAG_PINNED | PFLAG_EVER`.
+    /// Packed private flags: `PFLAG_WIT_SET | PFLAG_PINNED | PFLAG_EVER | PFLAG_VALID`.
     pflags: u8,
     /// (2026-11-09, async prepare) Its prepare is out on a worker ([`Need::Prepare`]): kids not filled yet.
     pub prep_wait: bool,
     pub prepared: bool,
-    /// `STEPS_DEFER`: the commitments are known to complete (a legal turn was reached through this node, or the
-    /// exact prefix check passed), so dead-end resolution stops here.
-    pub valid: bool,
     pub expanded: bool,
     /// A net request for this node (expansion or sink value) is in flight.
     pub busy: bool,
@@ -2437,6 +2490,20 @@ impl LNode {
     }
 
     #[inline]
+    pub fn valid(&self) -> bool {
+        (self.pflags & PFLAG_VALID) != 0
+    }
+
+    #[inline]
+    fn set_valid(&mut self, v: bool) {
+        if v {
+            self.pflags |= PFLAG_VALID;
+        } else {
+            self.pflags &= !PFLAG_VALID;
+        }
+    }
+
+    #[inline]
     fn wit_ex_len(&self) -> usize {
         if self.wit_tbl.is_null() {
             0
@@ -2533,7 +2600,6 @@ impl LNode {
             prep_wait: false,
             kind,
             prepared: false,
-            valid: false,
             expanded: false,
             born: 0,
             exp_at: 0,
@@ -5136,7 +5202,7 @@ fn can_possibly_kill_necro(base: &MinionsState, e: u8) -> bool {
         if !base.can_attack_piece(c, u) {
             continue;
         }
-        let st = base.effective_stats_at(c);
+        let st = base.unsticky_stats_at(c);
         let reach = if st.lumbering || !base.can_move_piece(c) {
             u32::from(st.range)
         } else {
@@ -5408,7 +5474,7 @@ pub fn necro_kill_min_rebate(base: &MinionsState) -> Option<ResetParetoPoint> {
     };
     let e_necro = cells(canon.side_bb(1))
         .find(|&c| canon.piece_at(c).is_some_and(|(sd, u)| canon.stats_for(sd, u).necromancer))?;
-    if !can_possibly_kill_necro(&canon, e_necro) {
+    if !canon.spells_enabled && !can_possibly_kill_necro(&canon, e_necro) {
         return None;
     }
 
@@ -5830,12 +5896,13 @@ pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
             let Some((_, u)) = canon.piece_at(c) else {
                 continue;
             };
-            let st = canon.effective_stats_at(c);
+            let st = canon.unsticky_stats_at(c);
             if !matches!(st.attack, Attack::Unsummon(_)) || !canon.can_attack_piece(c, u) {
                 continue;
             }
-            let mv_r = if canon.can_move_piece(c) && !st.lumbering {
-                canon.move_reach_raw(c)
+            let mv_r = if canon.can_move_piece(c) && !st.lumbering && st.speed > 0 {
+                let pass = canon.passable_bb_for_stats(&st, 0);
+                reachable(bit(c), st.speed, pass)
             } else {
                 bit(c)
             };
@@ -5846,6 +5913,10 @@ pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
             };
         }
 
+        let has_unsummon_spell = canon
+            .spells
+            .as_deref()
+            .is_some_and(|sp| sp.cold.hands[0][SpellId::Unsummon.index()] > 0);
         let mut zero_rem: Vec<(u8, u8)> = Vec::new();
         let mut pos_rem: Vec<(u8, u16, bool)> = Vec::new();
         for e in cells(enemies_bb) {
@@ -5864,7 +5935,11 @@ pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
             if st.rebate == 0 {
                 zero_rem.push((e, TARGET_KILL));
             } else {
-                if !st.persistent && has(unsummon_reach, e) {
+                if canon.can_enemy_have_unsummon_fate(e)
+                    && (has(unsummon_reach, e)
+                        || has_unsummon_spell
+                        || canon.unit_dur_at(e).soul_catcher_count() > 0)
+                {
                     zero_rem.push((e, TARGET_UNSUMMON));
                 }
                 pos_rem.push((e, st.rebate, on_gy));
@@ -5903,12 +5978,8 @@ pub fn resign_pareto_frontier(base: &MinionsState) -> Vec<ResetParetoPoint> {
                     let Some(_) = canon.piece_at(f) else {
                         continue;
                     };
-                    let st = canon.effective_stats_at(f);
-                    let pass = if st.flying {
-                        FULL
-                    } else {
-                        !(stay_enemies | canon.water)
-                    };
+                    let st = canon.post_fates_move_stats_at(f, stay_enemies);
+                    let pass = canon.passable_bb_for_stats(&st, stay_enemies);
                     if has(reachable(bit(f), st.speed, pass), e) {
                         if let Some(k) = offset_index(f, e) {
                             let dmg_rank = match st.attack {
@@ -6723,6 +6794,16 @@ impl Lattice {
         }
     }
 
+    /// Active terrain cell locations on `self.start.base` before `Stage::CombatSpells`.
+    #[inline]
+    fn base_terrains(&self) -> [u8; NUM_TERRAINS] {
+        self.start
+            .base
+            .spells
+            .as_deref()
+            .map_or([NO_CELL; NUM_TERRAINS], |sp| sp.terrains)
+    }
+
     /// Return the `PcbNodeKey` of node `n`, if it is a `PostCombatBoard` or PCB-mode descendant node.
     #[inline]
     pub fn node_pcb_key(&self, n: u32) -> Option<PcbNodeKey> {
@@ -6917,7 +6998,7 @@ impl Lattice {
             }
             let p_ck = &self.cs_keys[pn.cs_id as usize];
             let d_ck = &self.cs_keys[dn.cs_id as usize];
-            return cs_kid_matches_key(p_ck, choice, cell, d_ck);
+            return cs_kid_matches_key(p_ck, choice, cell, d_ck, self.base_terrains());
         }
         if dn.key != pn.key || dn.cs_id != pn.cs_id {
             return false;
@@ -9363,7 +9444,11 @@ impl Lattice {
     /// reached another way -- otherwise the descent finds it only after paying the expansion, one kid at a time.
     /// False (and `n` killed) when no kid is left (2026-11-03: 2.8M expanded nodes per 180 s died that way).
     fn prune_dead_kids(&mut self, n: u32) -> Result<bool> {
-        if !prune_dead_on() || self.nodes[n as usize].stage.is_joint_stage() {
+        let nd0 = &self.nodes[n as usize];
+        if !prune_dead_on()
+            || nd0.stage.is_joint_stage()
+            || (nd0.stage == Stage::Spawns && (nd0.cs_id != 0 || self.cs_keys.len() > 1))
+        {
             return Ok(true);
         }
         let mut stack = Vec::new();
@@ -9380,7 +9465,13 @@ impl Lattice {
                 nd.key.with(kid.var as usize, kid.choice)
             };
             if let Some(id) = self.index.get(&self.nodes, &key) {
-                if self.nodes[id as usize].kind == Kind::Dead {
+                let target_nd = &self.nodes[id as usize];
+                if target_nd.kind == Kind::Dead
+                    && target_nd.cs_id == nd.cs_id
+                    && !(self.start.base.spells_enabled
+                        && nd.stage == Stage::Moves
+                        && target_nd.stage == Stage::Spawns)
+                {
                     self.nodes[n as usize].kids[k].node = id;
                     self.drop_kid(n, k, &mut stack);
                     pruned += 1;
@@ -10202,17 +10293,17 @@ impl Lattice {
         for x in chain {
             let nd = &self.nodes[x as usize];
             if x == 0
-                || nd.valid
+                || nd.valid()
                 || nd.kind != Kind::Inner
                 || !matches!(nd.stage, Stage::Fates | Stage::Moves)
             {
                 break;
             }
-            DEFER_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            DEFER_STATS[0].fetch_add(1, Relaxed);
             self.ensure_state(x);
             let nd = &self.nodes[x as usize];
             if nd.state().prefix_feasible() {
-                self.nodes[x as usize].valid = true;
+                self.nodes[x as usize].set_valid(true);
                 break;
             }
             DEFER_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -10456,6 +10547,7 @@ impl Lattice {
             },
         };
         let p_ck = &self.cs_keys[pn.cs_id as usize];
+        let base_terrains = self.base_terrains();
         let vls = self.vls();
         let quick = self.quick;
         if let Some(bucket) = self.cs_touched_by_core.get(&pk.prefix(self.n_fm).hash64()) {
@@ -10531,7 +10623,7 @@ impl Lattice {
                         if kid.dead {
                             continue;
                         }
-                        if cs_kid_matches_key(p_ck, kid.choice, kid.cell, x_ck) {
+                        if cs_kid_matches_key(p_ck, kid.choice, kid.cell, x_ck, base_terrains) {
                             st.kids[i].0 += n0;
                             st.kids[i].1 += w0;
                             if do_k {
@@ -11444,7 +11536,12 @@ impl Lattice {
     /// or `LATTICE_CHECK_STATS` is active.
     #[inline]
     fn stats_cached_mode(&mut self, p: u32, need_full_kids: bool) -> Option<usize> {
-        if !self.incremental || check_stats() || self.nodes[p as usize].stage.is_joint_stage() {
+        let stage = self.nodes[p as usize].stage;
+        if !self.incremental
+            || check_stats()
+            || stage.is_joint_stage()
+            || (stage == Stage::Spawns && self.cs_keys.len() > 1)
+        {
             return None;
         }
         let t0 = Tick::now();
@@ -11995,7 +12092,9 @@ impl Lattice {
                         }
                     }
                     Tag::Drop => {
-                        let x = touched[t] & TNODE_MASK;
+                        let raw = touched[t];
+                        let x = raw & TNODE_MASK;
+                        let t_stage = (raw >> TSTAGE_SHIFT) & 3;
                         let k = &self.nodes[x as usize].kids[d.kid as usize];
                         if self.exp_credit == 0 {
                             let w = f64::from(k.v);
@@ -12003,7 +12102,8 @@ impl Lattice {
                             st.w -= w;
                             credit(&mut st.kids, -1.0, -w);
                         }
-                        if (!canon || x == p) && (allowed & kbit(k.var)) != 0 {
+                        if t_stage == p_stage && (!canon || x == p) && (allowed & kbit(k.var)) != 0
+                        {
                             let s = slot[(k.var as usize * 64 + k.choice as usize) & (SLOTS - 1)];
                             if let Some(slot_k) = st.kids.get_mut(s as usize) {
                                 slot_k.0 -= 1.0;
@@ -12012,9 +12112,12 @@ impl Lattice {
                         }
                     }
                     Tag::Unkid => {
-                        let x = touched[t] & TNODE_MASK;
+                        let raw = touched[t];
+                        let x = raw & TNODE_MASK;
+                        let t_stage = (raw >> TSTAGE_SHIFT) & 3;
                         let k = &self.nodes[x as usize].kids[d.kid as usize];
-                        if (!canon || x == p) && (allowed & kbit(k.var)) != 0 {
+                        if t_stage == p_stage && (!canon || x == p) && (allowed & kbit(k.var)) != 0
+                        {
                             let s = slot[(k.var as usize * 64 + k.choice as usize) & (SLOTS - 1)];
                             if let Some(slot_k) = st.kids.get_mut(s as usize) {
                                 slot_k.0 -= 1.0;
@@ -14327,11 +14430,11 @@ impl Lattice {
                         };
                         crate::tally::add(crate::tally::BRANCH + 5 + rel.min(4), 1);
                     }
-                    if fresh && crate::steps::defer_level() > 0 {
+                    if fresh && defer_level() > 0 {
                         // a legal turn through these commitments: every node on the path completes
-                        DEFER_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        DEFER_STATS[2].fetch_add(1, Relaxed);
                         for &(q, _) in &cur.path {
-                            self.nodes[q as usize].valid = true;
+                            self.nodes[q as usize].set_valid(true);
                         }
                     }
                     if !fresh {
@@ -15594,15 +15697,18 @@ impl Lattice {
         target: u32,
         rng: &mut impl rand::Rng,
     ) -> Result<Vec<T2Record>> {
-        let keys: Vec<(Key, f64, f64)> = turns
+        let keys: Vec<(Key, u16, f64, f64)> = turns
             .iter()
-            .map(|&(s, n, w)| (self.nodes[s as usize].key, n, w))
+            .map(|&(s, n, w)| {
+                let sn = &self.nodes[s as usize];
+                (sn.key, sn.cs_id, n, w)
+            })
             .collect();
         let tk = self.nodes[target as usize].key;
-        let sum = |k: &Key| {
+        let sum = |k: &Key, cs_filter: Option<u16>| {
             keys.iter()
-                .filter(|t| t.0.includes(k))
-                .fold((0.0, 0.0), |a, t| (a.0 + t.1, a.1 + t.2))
+                .filter(|t| t.0.includes(k) && cs_filter.is_none_or(|cid| t.1 == cid))
+                .fold((0.0, 0.0), |a, t| (a.0 + t.2, a.1 + t.3))
         };
         let mut out = Vec::new();
         let mut at = 0u32;
@@ -15652,7 +15758,8 @@ impl Lattice {
                 at = self.child(at, k)?;
                 continue;
             }
-            let (n, w) = sum(&nd.key);
+            let cs_filter = (nd.stage == Stage::Spawns).then_some(nd.cs_id);
+            let (n, w) = sum(&nd.key, cs_filter);
             if n <= 0.0 {
                 break;
             }
@@ -15660,7 +15767,7 @@ impl Lattice {
                 .kids
                 .iter()
                 .filter_map(|k| {
-                    let (kn, kw) = sum(&nd.key.with(k.var as usize, k.choice));
+                    let (kn, kw) = sum(&nd.key.with(k.var as usize, k.choice), cs_filter);
                     if k.dead && kn <= 0.0 {
                         return None;
                     }
@@ -15671,7 +15778,7 @@ impl Lattice {
             // open cells so every open cell has its full per-cell target group
             if self.canon_at(nd) {
                 for &(v, c) in canon_open_vars(&nd.kids[..]).iter().skip(1) {
-                    let (kn, kw) = sum(&nd.key.with(v as usize, 0));
+                    let (kn, kw) = sum(&nd.key.with(v as usize, 0), cs_filter);
                     kids.push((c, 0, kn as f32, ret_mean(kn, kw), kn as f32));
                 }
             }
@@ -15691,7 +15798,9 @@ impl Lattice {
                 let mut vars: Vec<u8> = nd
                     .kids
                     .iter()
-                    .filter(|k| !k.dead || sum(&nd.key.with(k.var as usize, k.choice)).0 > 0.0)
+                    .filter(|k| {
+                        !k.dead || sum(&nd.key.with(k.var as usize, k.choice), cs_filter).0 > 0.0
+                    })
                     .map(|k| k.var)
                     .collect();
                 vars.dedup();
@@ -15741,14 +15850,18 @@ impl Lattice {
                 .collect();
             return (tot, per);
         }
-        let keys: Vec<(Key, f64, f64)> = turns
+        let cs_filter = (nd.stage == Stage::Spawns).then_some(nd.cs_id);
+        let keys: Vec<(Key, u16, f64, f64)> = turns
             .iter()
-            .map(|&(s, n, w)| (self.nodes[s as usize].key, n, w))
+            .map(|&(s, n, w)| {
+                let sn = &self.nodes[s as usize];
+                (sn.key, sn.cs_id, n, w)
+            })
             .collect();
         let sum = |k: &Key| {
             keys.iter()
-                .filter(|t| t.0.includes(k))
-                .fold((0.0, 0.0), |a, t| (a.0 + t.1, a.1 + t.2))
+                .filter(|t| t.0.includes(k) && cs_filter.is_none_or(|cid| t.1 == cid))
+                .fold((0.0, 0.0), |a, t| (a.0 + t.2, a.1 + t.3))
         };
         let per = nd
             .kids
@@ -15788,16 +15901,20 @@ impl Lattice {
             .map(|(k, (kn, kw))| (k.cell, k.choice, kn as f32, ret_mean(kn, kw), kn as f32))
             .collect();
         if self.canon_at(nd) {
-            let keys: Vec<(Key, f64, f64)> = turns
+            let cs_filter = (nd.stage == Stage::Spawns).then_some(nd.cs_id);
+            let keys: Vec<(Key, u16, f64, f64)> = turns
                 .iter()
-                .map(|&(s, tn, tw)| (self.nodes[s as usize].key, tn, tw))
+                .map(|&(s, tn, tw)| {
+                    let sn = &self.nodes[s as usize];
+                    (sn.key, sn.cs_id, tn, tw)
+                })
                 .collect();
             for &(v, c) in canon_open_vars(&nd.kids[..]).iter().skip(1) {
                 let target = nd.key.with(v as usize, 0);
                 let (kn, kw) = keys
                     .iter()
-                    .filter(|t| t.0.includes(&target))
-                    .fold((0.0, 0.0), |a, t| (a.0 + t.1, a.1 + t.2));
+                    .filter(|t| t.0.includes(&target) && cs_filter.is_none_or(|cid| t.1 == cid))
+                    .fold((0.0, 0.0), |a, t| (a.0 + t.2, a.1 + t.3));
                 kids.push((c, 0, kn as f32, ret_mean(kn, kw), kn as f32));
             }
         }
@@ -16328,6 +16445,10 @@ impl Lattice {
                         continue;
                     }
                     let pk = node.key;
+                    let filter_cs = node.stage == Stage::Spawns
+                        && self.cs_keys.len() > 1
+                        && !spell_atoms.is_empty();
+                    let p_cs_id = node.cs_id;
                     let canon = self.canon_at(node);
                     let (pf_buf, lo, nw) = key_fields(pk.mask);
                     let (pf, pp) = (&pf_buf[lo..nw], &pk.packed[lo..nw]);
@@ -16354,7 +16475,11 @@ impl Lattice {
                         let slot: &[u16; SLOTS] =
                             (&slot_m[..SLOTS]).try_into().expect("slot table");
                         let mut tot_n = 0usize;
-                        for &(ak, av) in atoms.iter() {
+                        for (idx, &(ak, av)) in atoms.iter().enumerate() {
+                            if filter_cs && self.nodes[spell_atoms[idx].0 as usize].cs_id != p_cs_id
+                            {
+                                continue;
+                            }
                             if pk.mask & !ak.mask != 0
                                 || pf
                                     .iter()
@@ -16676,13 +16801,21 @@ impl Lattice {
             }
             let ki = if stage == Stage::CombatSpells {
                 let p_ck = self.cs_keys[self.nodes[at as usize].cs_id as usize];
+                let base_terrains = self.base_terrains();
                 if let Some(tck) = cs_target {
                     target_ck_for_walk = *tck;
                 }
                 let nd = &self.nodes[at as usize];
-                nd.kids
-                    .iter()
-                    .position(|k| !k.dead && cs_kid_matches_key(&p_ck, k.choice, k.cell, &target_ck_for_walk))
+                nd.kids.iter().position(|k| {
+                    !k.dead
+                        && cs_kid_matches_key(
+                            &p_ck,
+                            k.choice,
+                            k.cell,
+                            &target_ck_for_walk,
+                            base_terrains,
+                        )
+                })
             } else if stage == Stage::PostCombatBoard {
                 let Some(tpk) = pcb_target else {
                     return Ok(None);
@@ -16724,13 +16857,12 @@ impl Lattice {
     ) -> Result<Option<u32>> {
         let mut wit_fm = *witness;
         wit_fm.spawns = [0; NUM_CELLS];
-        // `#1617 M2.3`: preserve combat/repeat/CS-terrain/disp spell fields on `wit_fm`.
+        // `#1617 M2.3`: preserve combat/repeat/CS-terrain/disp/`use_mana_well` spell fields on `wit_fm`.
         wit_fm.spells.durs = SpellTurnSpec::EMPTY.durs;
         wit_fm.spells.n_durs = 0;
         wit_fm.spells.end_terrain_ops = [TerrainOp::EMPTY; MAX_END_TERRAIN_OPS];
         wit_fm.spells.n_end_terrain = 0;
         wit_fm.spells.pcb_cards = [0; NUM_CAT3];
-        wit_fm.spells.use_mana_well = 0;
         wit_fm.spells.discards = [0; MAX_VOLUNTARY_DISCARDS];
         wit_fm.spells.n_discards = 0;
         wit_fm.spells.settle_random = 0;
@@ -16809,10 +16941,11 @@ impl Lattice {
                 return Ok(None);
             };
             let opts = st.spell_options();
+            let base_terrains = self.base_terrains();
             let Some((ch, cell)) = opts
                 .iter()
                 .copied()
-                .find(|&(ch, cell)| cs_kid_matches_key(&p_ck, ch, cell, &replay_ck))
+                .find(|&(ch, cell)| cs_kid_matches_key(&p_ck, ch, cell, &replay_ck, base_terrains))
             else {
                 return Ok(None);
             };
@@ -26093,6 +26226,8 @@ pub(crate) mod tests {
         // 1) Compact LNode layout check (down from 336 B pre-optimization).
         #[cfg(not(debug_assertions))]
         assert!(size_of::<LNode>() <= 288, "LNode size regressed: {}", size_of::<LNode>());
+        #[cfg(all(not(debug_assertions), not(feature = "board10")))]
+        assert!(size_of::<LNode>() <= 216, "7x7 LNode size regressed: {}", size_of::<LNode>());
         #[cfg(debug_assertions)]
         assert!(size_of::<LNode>() <= 304, "LNode size regressed: {}", size_of::<LNode>());
 
@@ -30533,13 +30668,21 @@ mod spells_wave3456_lattice_tests {
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
-    use super::{Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Stage, ValueOut};
+    use super::{
+        canonicalize_disps, cs_kid_matches_key, disp_order_ideal_prefix, CsNodeKey, Cursor,
+        ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Stage, ValueOut,
+    };
     use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
     use crate::lview::{arb_decl_inputs, arb_node_inputs, decl_state};
-    use crate::map::{idx, NUM_CELLS};
-    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS};
-    use crate::steps::{finish_moves_fail_count, turn_actions, StepState};
-    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+    use crate::map::{idx, NO_CELL, NUM_CELLS};
+    use crate::spells::{
+        EnemyDisp, SpellId, SpellState, SpellTurnSpec, TerrainOp, FULL_46_SPELL_MASK, NUM_SPELLS,
+        TERRAIN_OP_NORMALIZE,
+    };
+    use crate::steps::{
+        finish_moves_fail_count, turn_actions, StepState, CS_DONE_CHOICE, CS_NORMALIZE_CHOICE,
+    };
+    use crate::units::{TerrainKind, Unit, NECRO_BASIC, NUM_BUYABLE, NUM_TERRAINS};
 
     struct UniformEval;
     impl LatticeEval for UniformEval {
@@ -30890,5 +31033,119 @@ mod spells_wave3456_lattice_tests {
             saw_pcb > 0 && saw_ed > 0,
             "soak must exercise joint stages (cs={saw_cs}, pcb={saw_pcb}, ed={saw_ed}, settle={saw_settle})"
         );
+    }
+
+    #[test]
+    fn w6_canonicalize_disps_kahn_unique_normal_form_and_cs_normalize_kind() {
+        let p = EnemyDisp::new(20, 21);
+        let q = EnemyDisp::new(13, 20);
+        let r = EnemyDisp::new(15, 16);
+
+        let mut seq_pqr = [p, q, r];
+        let mut seq_rpq = [r, p, q];
+        let mut seq_prq = [p, r, q];
+        canonicalize_disps(&mut seq_pqr);
+        canonicalize_disps(&mut seq_rpq);
+        canonicalize_disps(&mut seq_prq);
+        assert_eq!(seq_pqr, [r, p, q]);
+        assert_eq!(seq_rpq, [r, p, q]);
+        assert_eq!(seq_prq, [r, p, q]);
+
+        let make_spec = |steps: &[EnemyDisp]| {
+            let mut sp = SpellTurnSpec::EMPTY;
+            for &d in steps {
+                assert!(sp.push_disp(d));
+            }
+            sp
+        };
+        let ck_pqr_open = CsNodeKey::from_spell_spec(&make_spec(&[p, q, r]), 0);
+        let ck_rpq_open = CsNodeKey::from_spell_spec(&make_spec(&[r, p, q]), 0);
+        let ck_prq_open = CsNodeKey::from_spell_spec(&make_spec(&[p, r, q]), 0);
+        let ck_done = CsNodeKey::from_spell_spec(&make_spec(&[r, p, q]), 1);
+        assert_eq!(ck_pqr_open, ck_rpq_open);
+        assert_eq!(ck_prq_open, ck_rpq_open);
+        assert_eq!(ck_done.disps_slice(), &[r, p, q]);
+
+        // Causal order-ideal prefix consistency across every valid/invalid prefix.
+        for valid_pref in [
+            &[][..],
+            &[p][..],
+            &[r][..],
+            &[p, q][..],
+            &[r, p][..],
+            &[p, r][..],
+            &[p, q, r][..],
+            &[r, p, q][..],
+        ] {
+            assert!(
+                disp_order_ideal_prefix(valid_pref, ck_done.disps_slice()),
+                "valid causal prefix {valid_pref:?} must match canonical [r, p, q]"
+            );
+        }
+        for bad_pref in [&[q][..], &[r, q][..], &[q, p][..]] {
+            assert!(
+                !disp_order_ideal_prefix(bad_pref, ck_done.disps_slice()),
+                "non-causal prefix {bad_pref:?} must not match canonical [r, p, q]"
+            );
+        }
+
+        // CS_DONE_CHOICE matches completed canonical open key, rejects proper prefix.
+        let no_terrains = [NO_CELL; NUM_TERRAINS];
+        assert!(ck_pqr_open.is_ancestor_of(&ck_done));
+        assert!(cs_kid_matches_key(
+            &ck_pqr_open,
+            CS_DONE_CHOICE,
+            0,
+            &ck_done,
+            no_terrains,
+        ));
+        let ck_pq_open = CsNodeKey::from_spell_spec(&make_spec(&[p, q]), 0);
+        assert!(ck_pq_open.is_ancestor_of(&ck_done));
+        assert!(!cs_kid_matches_key(
+            &ck_pq_open,
+            CS_DONE_CHOICE,
+            0,
+            &ck_done,
+            no_terrains,
+        ));
+
+        // CS_NORMALIZE_CHOICE must match the terrain kind currently occupying `cell`.
+        let mut base_terrains = [NO_CELL; NUM_TERRAINS];
+        base_terrains[TerrainKind::Firestorm as usize] = 10;
+        base_terrains[TerrainKind::Flood as usize] = 12;
+        let p_empty_open = CsNodeKey::from_spell_spec(&SpellTurnSpec::EMPTY, 0);
+
+        let mut sp_norm_fire = SpellTurnSpec::EMPTY;
+        assert!(sp_norm_fire.push_cs_terrain_op(TerrainOp::new(
+            TerrainKind::Firestorm,
+            TERRAIN_OP_NORMALIZE,
+            10,
+            NO_CELL,
+        )));
+        let desc_fire = CsNodeKey::from_spell_spec(&sp_norm_fire, 1);
+
+        let mut sp_norm_flood = SpellTurnSpec::EMPTY;
+        assert!(sp_norm_flood.push_cs_terrain_op(TerrainOp::new(
+            TerrainKind::Flood,
+            TERRAIN_OP_NORMALIZE,
+            10,
+            NO_CELL,
+        )));
+        let desc_flood = CsNodeKey::from_spell_spec(&sp_norm_flood, 1);
+
+        assert!(cs_kid_matches_key(
+            &p_empty_open,
+            CS_NORMALIZE_CHOICE,
+            10,
+            &desc_fire,
+            base_terrains,
+        ));
+        assert!(!cs_kid_matches_key(
+            &p_empty_open,
+            CS_NORMALIZE_CHOICE,
+            10,
+            &desc_flood,
+            base_terrains,
+        ));
     }
 }
