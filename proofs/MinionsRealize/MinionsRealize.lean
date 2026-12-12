@@ -19,3 +19,4 @@ import MinionsRealize.SpellPipelineBase
 import MinionsRealize.SpellPipelineCommute
 import MinionsRealize.SpellPipelineCommuteExt
 import MinionsRealize.SpellPipelineComplete
+import MinionsRealize.SpellConvergence
