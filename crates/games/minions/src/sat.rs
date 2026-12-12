@@ -46,7 +46,7 @@ use playground_core::Game;
 use serde_json::{json, Value};
 
 use crate::bitboard::{bit, cells, dilate, has, Bb};
-use crate::game::{Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MAX_CYCLE};
+use crate::game::{Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MAX_CYCLE, MOVED};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::spells::{
     canonicalize_repeat_bounced, CombatSpellPlan, SpellId, CAT1_SPELL_MASK, CAT2A_SPELL_MASK,
@@ -673,9 +673,7 @@ impl TurnSat {
             next_ev = 2 * nf + ne;
             if allow_exile {
                 for f in t.friends.iter_mut() {
-                    if !base.stats_for(0, f.unit).necromancer
-                        && base.unit_dur_at(f.cell).doom_count() == 0
-                    {
+                    if !base.stats_for(0, f.unit).necromancer {
                         f.ev_exile = next_ev;
                         next_ev += 1;
                     }
@@ -728,9 +726,7 @@ impl TurnSat {
             }
             if allow_exile {
                 for f in t.friends.iter_mut() {
-                    if !base.stats_for(0, f.unit).necromancer
-                        && base.unit_dur_at(f.cell).doom_count() == 0
-                    {
+                    if !base.stats_for(0, f.unit).necromancer {
                         f.ev_exile = next_ev;
                         next_ev += 1;
                     }
@@ -846,7 +842,7 @@ impl TurnSat {
             let o = t.friends[fi].cell;
             let st = base.unsticky_stats_at(o);
             let stay = t.var();
-            let exiled = if allow_exile && !st.necromancer && base.unit_dur_at(o).doom_count() == 0 {
+            let exiled = if allow_exile && !st.necromancer {
                 t.var()
             } else {
                 0
@@ -861,24 +857,26 @@ impl TurnSat {
                 base.water
             };
             let mut cand: Vec<(u8, Vec<u128>)> = Vec::new();
-            for k in 1..N_OFFSETS {
-                let d = MOVE_DEST[o as usize][k];
-                if d as usize >= NUM_CELLS {
-                    continue;
-                }
-                if has(impassable, d) {
-                    continue;
-                }
-                let sets = blocker_sets(
-                    o,
-                    d,
-                    st.speed,
-                    if st.flying { 0 } else { enemies_bb },
-                    impassable,
-                    &enemy_at,
-                );
-                if !sets.is_empty() {
-                    cand.push((d, sets));
+            if (base.pstate[o as usize] & (MOVED | ATTACKED | EXHAUSTED)) == 0 {
+                for k in 1..N_OFFSETS {
+                    let d = MOVE_DEST[o as usize][k];
+                    if d as usize >= NUM_CELLS {
+                        continue;
+                    }
+                    if has(impassable, d) {
+                        continue;
+                    }
+                    let sets = blocker_sets(
+                        o,
+                        d,
+                        st.speed,
+                        if st.flying { 0 } else { enemies_bb },
+                        impassable,
+                        &enemy_at,
+                    );
+                    if !sets.is_empty() {
+                        cand.push((d, sets));
+                    }
                 }
             }
             let adj_sticky: Vec<usize> = if has_w5 && !st.necromancer {
@@ -3604,6 +3602,15 @@ impl TurnSat {
                 }
                 sim = Minions::apply(&sim, &mv);
                 out_acts.push(mv);
+                // `N1`: Doomed `Undying` revives in place on 1st `Exile { at }`; emit the 2nd
+                // `Exile { at }` immediately so the hex is freed and `MOVE_EXILE` completes.
+                if let MinionsMove::Exile { at } = mv {
+                    if sim.piece_at(at).is_some_and(|(sd, _)| sd == 0) && Minions::is_legal(&sim, &mv)
+                    {
+                        sim = Minions::apply(&sim, &mv);
+                        out_acts.push(mv);
+                    }
+                }
             } else {
                 if let MinionsMove::Attack { to, .. } | MinionsMove::AttackSplit { to, .. } = mv {
                     if sim.piece_at(to).is_none_or(|(sd, _)| sd == 0) {
@@ -3615,6 +3622,15 @@ impl TurnSat {
                 }
                 sim = Minions::apply(&sim, &mv);
                 out_acts.push(mv);
+                // `N1`: Doomed `Undying` revives in place on 1st `Exile { at }`; emit the 2nd
+                // `Exile { at }` immediately so the hex is freed and `MOVE_EXILE` completes.
+                if let MinionsMove::Exile { at } = mv {
+                    if sim.piece_at(at).is_some_and(|(sd, _)| sd == 0) && Minions::is_legal(&sim, &mv)
+                    {
+                        sim = Minions::apply(&sim, &mv);
+                        out_acts.push(mv);
+                    }
+                }
             }
         }
 
@@ -4330,8 +4346,12 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
                 if o == NO_CELL {
                     return Err(format!("exile at {at} has no friendly origin"));
                 }
-                exiled |= bit(o);
-                origin[at as usize] = NO_CELL;
+                s = Minions::apply(&s, &m);
+                if s.piece_at(at).is_none_or(|(sd, _)| sd != 0) {
+                    exiled |= bit(o);
+                    origin[at as usize] = NO_CELL;
+                }
+                continue;
             }
             MinionsMove::CastSpell2 {
                 spell,
@@ -4355,10 +4375,19 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
                 if !has(exiled, c) {
                     return Err(format!("friend from {c} not exiled"));
                 }
-                if base.effective_stats_at(c).blink
-                    && (base.pstate[c as usize] & EXHAUSTED == 0)
-                    && base.unit_dur_at(c).doom_count() == 0
-                {
+                let dur = base.unit_dur_at(c);
+                let blinks = if dur.doom_count() > 0 {
+                    if dur.soul_catcher_count() > 0 {
+                        true
+                    } else if dur.has_undying() {
+                        base.stats_for(0, u).blink && (base.pstate[c as usize] & EXHAUSTED == 0)
+                    } else {
+                        false
+                    }
+                } else {
+                    base.effective_stats_at(c).blink && (base.pstate[c as usize] & EXHAUSTED == 0)
+                };
+                if blinks {
                     if let Some(slot) = u.reinforcement_slot() {
                         blinked[slot] += 1;
                     }
@@ -6306,28 +6335,63 @@ mod w456_combat_sat_tests {
             );
         }
 
-        // B10: Doomed friendly minion cannot be exiled in `TurnSat`.
-        {
+        // N1: Exiling plain, `SoulCatcher`, and `Undying` doomed friendly units in `TurnSat`
+        // must all return verified `Witness`es freeing the hex (emitting 2x Exile for `Undying`)!
+        for extra_banner in [None, Some(SpellId::SoulCatcher), Some(SpellId::Undying)] {
             let mut s = make_base(roster, &[(SpellId::Fester, 1)], 0);
-            let c_f = idx(2, 3);
+            let c_f = idx(3, 2);
+            let c_a = idx(2, 2);
+            let c_e = idx(3, 3);
             s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
             s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
             s.cells[c_f as usize] = encode_cell(0, u_grunt);
+            s.cells[c_a as usize] = encode_cell(0, u_grunt);
+            s.cells[c_e as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(c_e, 1); // 2 HP left
+            for &nb in &[idx(2, 3), idx(4, 2), idx(4, 3), idx(2, 4), idx(3, 4)] {
+                s.water |= bit(nb);
+            }
             {
                 let est = s.stats_for(0, u_grunt);
                 let sp = s.spells.as_deref_mut().unwrap();
                 sp.unit_durs[c_f as usize].apply_spell(&est, SpellId::ImpendingDoom);
+                if let Some(b) = extra_banner {
+                    sp.unit_durs[c_f as usize].apply_spell(&est, b);
+                }
                 sp.has_any_dur = true;
             }
             let mut sat = TurnSat::new_with_spells(&s, true);
-            let fixes = [Fix::Move {
-                cell: c_f,
-                k: MOVE_EXILE,
-            }];
-            assert!(
-                matches!(sat.complete(&fixes), SatResult::Refuted(_)),
-                "B10: doomed friendly exile must be Refuted in TurnSat"
-            );
+            let fixes = [
+                Fix::Fate {
+                    cell: c_e,
+                    t: TARGET_KILL,
+                },
+                Fix::Move {
+                    cell: c_f,
+                    k: MOVE_EXILE,
+                },
+                Fix::Move {
+                    cell: c_a,
+                    k: offset_index(c_a, c_f).unwrap(),
+                },
+            ];
+            match sat.complete(&fixes) {
+                SatResult::Witness(spec, order) => {
+                    verify(&s, &spec, &order).unwrap_or_else(|e| {
+                        panic!("N1 doomed exile ({extra_banner:?}) failed sat::verify: {e}")
+                    });
+                    let exile_cnt = order
+                        .iter()
+                        .filter(|m| matches!(m, MinionsMove::Exile { .. }))
+                        .count();
+                    if extra_banner == Some(SpellId::Undying) {
+                        assert_eq!(exile_cnt, 2, "N1: doomed Undying must emit 2 Exile moves");
+                    } else {
+                        assert_eq!(exile_cnt, 1);
+                    }
+                }
+                _ => panic!("N1: expected Witness for doomed friendly exile ({extra_banner:?})"),
+            }
         }
     }
 }

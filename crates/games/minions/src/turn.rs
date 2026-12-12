@@ -1547,9 +1547,14 @@ fn chip_enemy_preferring(
             };
             if let Some(mv) = cand {
                 if Minions::is_legal(s, &mv) {
-                    *s = Minions::apply(s, &mv);
-                    actions.push(mv);
-                    return;
+                    let probe = Minions::apply(s, &mv);
+                    if probe.piece_at(target).is_some_and(|(sd, _)| sd != me)
+                        && probe.damage_on(target) > 0
+                    {
+                        *s = probe;
+                        actions.push(mv);
+                        return;
+                    }
                 }
             }
         }
@@ -1763,6 +1768,77 @@ fn realize_phase_attack_disps_and_doom_chips(
     emitted_durs
 }
 
+/// Extract strictly combat-phase `(combat_rep, combat_bounced_plus1, combat_cat2a_casts)` from
+/// a whole-turn `SpellTurnSpec` (`N3`), excluding post-combat/hoisted bounces (`ManaWell`,
+/// `Stumble`, `DoubleStumble`, `ForceBack`, `Normalize`, terrain/PCB spells) and Cat 2a cards
+/// accounted for by `spec.disps`.
+fn combat_spell_intent(sp: &SpellTurnSpec) -> (u8, [u8; 2], u8) {
+    let cat2a_sum: u8 = sp.cat2a_cards.iter().copied().sum();
+    let mut cat2a_bounced = 0u8;
+    for &code in &sp.repeat_bounced_plus1 {
+        if code > 0 {
+            if let Some(sid) = SpellId::from_u8(code - 1) {
+                if sid.is_cat2a_disp() {
+                    cat2a_bounced = cat2a_bounced.saturating_add(1);
+                }
+            }
+        }
+    }
+    let combat_cat2a_casts = cat2a_sum
+        .saturating_add(cat2a_bounced)
+        .saturating_sub(sp.n_disps);
+
+    let mut combat_bounced = [0u8; 2];
+    let mut n_cb = 0usize;
+    let mut rem_cat2a_budget = combat_cat2a_casts;
+    for &code in &sp.repeat_bounced_plus1 {
+        if code == 0 {
+            continue;
+        }
+        let Some(sid) = SpellId::from_u8(code - 1) else {
+            continue;
+        };
+        let is_combat_bounce = if sid.is_cat1() {
+            true
+        } else if matches!(sid, SpellId::WildCard | SpellId::Trap) && rem_cat2a_budget > 0 {
+            rem_cat2a_budget -= 1;
+            true
+        } else {
+            false
+        };
+        if is_combat_bounce && n_cb < 2 {
+            combat_bounced[n_cb] = code;
+            n_cb += 1;
+        }
+    }
+    if combat_bounced[0] > combat_bounced[1] && combat_bounced[1] != 0 {
+        combat_bounced.swap(0, 1);
+    }
+
+    let combat_rep = if sp.repeat_bounced_plus1 != [0; 2] {
+        (n_cb as u8).min(sp.repeat_spent)
+    } else if sp.n_disps == 0
+        && sp.pcb_cards == [0; 7]
+        && sp.use_mana_well == 0
+        && sp.cs_terrain_ops_slice().is_empty()
+        && sp.end_terrain_ops_slice().is_empty()
+    {
+        sp.repeat_spent
+    } else {
+        0
+    };
+    (combat_rep, combat_bounced, combat_cat2a_casts)
+}
+
+#[inline]
+fn wants_combat_spells(sp: &SpellTurnSpec) -> bool {
+    let (combat_rep, _, combat_cat2a_casts) = combat_spell_intent(sp);
+    sp.combat_cards_total() > 0
+        || sp.combat_dooms > 0
+        || combat_rep > 0
+        || combat_cat2a_casts > 0
+}
+
 /// Realize combat using `TurnSat::new_with_spells` / `enumerate_combat_pareto` when `spec`
 /// declares Wave 4/5/6 combat spells (`combat_cards`, `repeat_spent`, `combat_dooms`, or
 /// spell-assisted kills/unsummons that pure-unit combat cannot realize).
@@ -1795,53 +1871,61 @@ fn realize_combat_with_spells_sat(
         }
     }
 
-    // Prefer exact matching Pareto plan when specific combat cards / repeat were declared.
+    // Always consult `enumerate_combat_pareto` first (`N3`), matching ONLY combat-phase
+    // `(declared_cards, combat_rep, combat_bounced)` so non-combat `Repeat` / `WildCard` /
+    // `Trap` spends are never stolen in combat!
     let declared_cards = spec.spells.combat_cards;
-    let declared_rep = spec.spells.repeat_spent;
-    let has_specific_cards = declared_cards.iter().any(|&c| c > 0) || declared_rep > 0;
-    if has_specific_cards {
-        let pareto = enumerate_combat_pareto(base, &fixes, allow_exile);
-        let chosen = pareto
-            .iter()
-            .find(|p| {
-                p.combat_cards == declared_cards
-                    && p.repeat_spent == declared_rep
-                    && p.repeat_bounced_plus1 == spec.spells.repeat_bounced_plus1
-            })
-            .or_else(|| {
+    let (combat_rep, combat_bounced, _) = combat_spell_intent(&spec.spells);
+    let pareto = enumerate_combat_pareto(base, &fixes, allow_exile);
+    let chosen = pareto
+        .iter()
+        .find(|p| {
+            p.combat_cards == declared_cards
+                && p.repeat_spent == combat_rep
+                && p.repeat_bounced_plus1 == combat_bounced
+        })
+        .or_else(|| {
+            if combat_bounced == [0; 2] {
                 pareto
                     .iter()
-                    .find(|p| p.combat_cards == declared_cards && p.repeat_spent == declared_rep)
-            })
-            .or_else(|| pareto.first());
-        if let Some(plan) = chosen {
-            let mut s = base.clone();
-            let mut acts = Vec::with_capacity(plan.actions.len() + 1);
-            // Hoist ManaWell first if declared and not already in `plan.actions`.
-            let plan_has_mw = plan.actions.iter().any(|m| {
-                matches!(
-                    m,
-                    MinionsMove::CastSpell {
-                        spell: SpellId::ManaWell,
-                        ..
-                    }
-                )
-            });
-            if spec.spells.use_mana_well != 0 && !plan_has_mw {
-                maybe_hoist_mana_well(&mut s, &spec.spells, None, &mut acts);
+                    .find(|p| p.combat_cards == declared_cards && p.repeat_spent == combat_rep)
+            } else {
+                None
             }
-            let mut all_ok = true;
-            for &mv in plan.actions.iter() {
-                if !Minions::is_legal(&s, &mv) {
-                    all_ok = false;
-                    break;
+        })
+        .or_else(|| {
+            pareto
+                .iter()
+                .find(|p| p.combat_cards == declared_cards && p.repeat_spent == 0)
+        })
+        .or_else(|| pareto.first());
+    if let Some(plan) = chosen {
+        let mut s = base.clone();
+        let mut acts = Vec::with_capacity(plan.actions.len() + 1);
+        // Hoist ManaWell first if declared and not already in `plan.actions`.
+        let plan_has_mw = plan.actions.iter().any(|m| {
+            matches!(
+                m,
+                MinionsMove::CastSpell {
+                    spell: SpellId::ManaWell,
+                    ..
                 }
-                s = Minions::apply(&s, &mv);
-                acts.push(mv);
+            )
+        });
+        if spec.spells.use_mana_well != 0 && !plan_has_mw {
+            maybe_hoist_mana_well(&mut s, &spec.spells, None, &mut acts);
+        }
+        let mut all_ok = true;
+        for &mv in plan.actions.iter() {
+            if !Minions::is_legal(&s, &mv) {
+                all_ok = false;
+                break;
             }
-            if all_ok {
-                return Some((s, acts));
-            }
+            s = Minions::apply(&s, &mv);
+            acts.push(mv);
+        }
+        if all_ok {
+            return Some((s, acts));
         }
     }
 
@@ -1915,17 +1999,9 @@ pub fn attack_part_combat_only(
     let start_scores = base.scores;
 
     // Fast path: if `spec` declares Wave 4/5/6 combat spells (`combat_cards`, `combat_dooms`,
-    // `repeat_spent`, or combat `WildCard`/`Trap`), realize directly via `TurnSat::new_with_spells`
-    // / Pareto first, passing PCB-masked `fc_sp` (`B7a`, `B7c`).
-    let wants_spell_combat = base.spells_enabled
-        && (spec.spells.combat_cards_total() > 0
-            || spec.spells.combat_dooms > 0
-            || spec.spells.repeat_spent > 0
-            || spec.spells.cat2a_cards[3] > 0
-            || spec.spells.cat2a_cards[4] > 0
-            || (spec.spells.cat2a_cards.iter().any(|&c| c > 0)
-                && spec.spells.disps_slice().is_empty()));
-    if wants_spell_combat {
+    // combat `repeat_spent`, or non-disp `WildCard`/`Trap`), realize directly via
+    // `TurnSat::new_with_spells` / Pareto first, passing PCB-masked `fc_sp` (`B7a`, `N3`).
+    if base.spells_enabled && wants_combat_spells(&spec.spells) {
         if let Some((s_sp, sp_acts)) = realize_combat_with_spells_sat(base, &fc_sp, allow_exile) {
             return Ok((s_sp, sp_acts));
         }
@@ -2474,6 +2550,12 @@ pub(crate) fn combat_fixpoint_step(
                 s.exile_cell_in_place(cur);
                 s.ply += 1;
                 actions.push(ex);
+                // `N1`: Doomed `Undying` revives in place on 1st `Exile`; emit 2nd `Exile`.
+                if s.piece_at(cur).is_some_and(|(sd, _)| sd == me) && s.can_exile_piece(cur) {
+                    s.exile_cell_in_place(cur);
+                    s.ply += 1;
+                    actions.push(ex);
+                }
                 tr.out.moves[o as usize] = MOVE_EXILE;
                 tr.exile_pending &= !bit(o);
                 tr.exile_at[o as usize] = NO_CELL;
@@ -2496,6 +2578,11 @@ pub(crate) fn combat_fixpoint_step(
                 s.exile_cell_in_place(cur);
                 s.ply += 1;
                 actions.push(ex);
+                if s.piece_at(cur).is_some_and(|(sd, _)| sd == me) && s.can_exile_piece(cur) {
+                    s.exile_cell_in_place(cur);
+                    s.ply += 1;
+                    actions.push(ex);
+                }
                 tr.out.moves[o as usize] = MOVE_EXILE;
                 tr.exile_pending &= !bit(o);
                 tr.exile_at[o as usize] = NO_CELL;
@@ -2565,8 +2652,9 @@ pub fn realize_combat_with_cspell(
     let mut acts0: Vec<MinionsMove> = Vec::with_capacity(cs_ops.len() + 1);
 
     // Step 0a: Hoist `ManaWell` (supporting `Repeat -> ManaWell`, `#1617 M7`, `B7b`) to `t = 0`.
+    let mut hoisted_out = SpellTurnSpec::EMPTY;
     if hoist_well {
-        maybe_hoist_mana_well(&mut s0, &spec.spells, None, &mut acts0);
+        maybe_hoist_mana_well(&mut s0, &spec.spells, Some(&mut hoisted_out), &mut acts0);
     }
 
     // Step 0b: Apply all `Normalize` ops at `t = 0` (`normalize_commutes_to_t0`).
@@ -2584,14 +2672,36 @@ pub fn realize_combat_with_cspell(
         }
     }
 
-    // Build combat-core spec (honoring `pcb_mode == 1`, relocator anchor units, AND combat spells, `B7b`).
+    // Build combat-core spec (honoring `pcb_mode == 1`, relocator anchor units, combat spells,
+    // `cs_terrain_ops`, `disps`, and `pcb_cards`, `N2`).
     let mut fc = *spec;
     fc.spawns = [0; NUM_CELLS];
     fc.spells = SpellTurnSpec::EMPTY;
     fc.spells.pcb_mode = spec.spells.pcb_mode;
+    fc.spells.pcb_cards = spec.spells.pcb_cards;
+    for &op in spec.spells.cs_terrain_ops_slice() {
+        let _ = fc.spells.push_cs_terrain_op(op);
+    }
+    fc.spells.disps = spec.spells.disps;
+    fc.spells.n_disps = spec.spells.n_disps;
     fc.spells.combat_cards = spec.spells.combat_cards;
-    fc.spells.repeat_spent = spec.spells.repeat_spent;
+    fc.spells.repeat_spent = spec
+        .spells
+        .repeat_spent
+        .saturating_sub(hoisted_out.repeat_spent);
     fc.spells.repeat_bounced_plus1 = spec.spells.repeat_bounced_plus1;
+    if hoisted_out.repeat_spent > 0 {
+        let mw_code = (SpellId::ManaWell as u8) + 1;
+        for slot in &mut fc.spells.repeat_bounced_plus1 {
+            if *slot == mw_code {
+                *slot = 0;
+                break;
+            }
+        }
+        if fc.spells.repeat_bounced_plus1[0] == 0 && fc.spells.repeat_bounced_plus1[1] != 0 {
+            fc.spells.repeat_bounced_plus1.swap(0, 1);
+        }
+    }
     fc.spells.combat_ward_mana = spec.spells.combat_ward_mana;
     fc.spells.combat_dooms = spec.spells.combat_dooms;
     fc.spells.combat_doom_ward_mana = spec.spells.combat_doom_ward_mana;
@@ -2720,8 +2830,15 @@ pub fn realize_combat_with_cspell(
             if done_all && verify_actions_legal(base, &cur_acts) {
                 return Ok((cur, cur_acts));
             }
-            // Residual complete fallback via `attack_part_combat_only`.
+            // Residual complete fallback via `attack_part_combat_only`: pin every friendly unit
+            // already settled (not in `tr.pending` / `tr.exile_pending`) to `k = 0` so residual
+            // SAT does not move already-relocated or non-combat PCB units (`N2`).
             let mut rem = TurnSpec::empty();
+            rem.spells = fc.spells;
+            rem.spells.pcb_mode = 0;
+            for c in cells(side_bb(&cur, 0)) {
+                rem.moves[c as usize] = 0;
+            }
             for o in cells(tr.pending) {
                 let d = tr.want[o as usize];
                 if d != NO_CELL && cur.piece_at(o).is_some_and(|(sd, _)| sd == 0) {
@@ -2971,14 +3088,7 @@ fn realize_canonical_into(
     // Pre-combat `CombatSpells` terrain ops or Wave 4/5 spell-assisted combat:
     // hoist `ManaWell` (if requested) before any mid-turn combat/displacement spells (`#1618 M3.1`).
     let mut tr = init_combat_tracker(&s, spec, true);
-    let wants_spell_combat = s.spells_enabled
-        && (spec.spells.combat_cards_total() > 0
-            || spec.spells.combat_dooms > 0
-            || spec.spells.repeat_spent > 0
-            || spec.spells.cat2a_cards[3] > 0
-            || spec.spells.cat2a_cards[4] > 0
-            || (spec.spells.cat2a_cards.iter().any(|&c| c > 0)
-                && spec.spells.disps_slice().is_empty()));
+    let wants_spell_combat = s.spells_enabled && wants_combat_spells(&spec.spells);
     if s.spells_enabled && !spec.spells.cs_terrain_ops_slice().is_empty() {
         if let Ok((s_after, cs_acts)) = realize_combat_with_cspell(&s, spec, true) {
             s = s_after;
@@ -6079,12 +6189,16 @@ mod pcb_turn_tests {
 #[cfg(test)]
 mod w456_combat_turn_tests {
     use super::{
-        attack_part_combat_only, attack_pass, offset_index, realize, Fidelity, TurnSpec,
-        TARGET_KILL, TARGET_UNSUMMON,
+        attack_part_combat_only, attack_pass, chip_enemy_preferring, offset_index, realize,
+        realize_combat_with_cspell, wants_combat_spells, Fidelity, TurnSpec, TARGET_KILL,
+        TARGET_UNSUMMON,
     };
+    use crate::bitboard::bit;
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NO_CELL, NUM_CELLS};
-    use crate::spells::{DurCast, EnemyDisp, SpellId, FULL_46_SPELL_MASK};
+    use crate::spells::{
+        DurCast, EnemyDisp, SpellId, TerrainOp, FULL_46_SPELL_MASK, TERRAIN_OP_SPELL,
+    };
     use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable};
     use playground_core::Game;
 
@@ -6519,6 +6633,177 @@ mod w456_combat_turn_tests {
                 rec.spells.cs_terrain_ops_slice().len(),
                 1,
                 "B10: pre-displacement Normalize must be bucketed into cs_terrain_ops"
+            );
+        }
+    }
+
+    #[test]
+    fn w456_regression_n2_n3() {
+        let roster = w456_roster();
+        let u_grunt = Unit::slot(0); // atk 1, def 3, spd 1
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+
+        // N2: `realize_combat_with_cspell` with `pcb_mode == 1` + `cs_terrain_op` relocation +
+        // `ManaWell` hoist must preserve relocator-anchor unit moves (not wipe them to `k: 0`)!
+        {
+            let mut s = base_turn(
+                roster,
+                &[(SpellId::ManaWell, 1), (SpellId::Firestorm, 1), (SpellId::Fester, 1)],
+                1,
+            );
+            s.water = 0;
+            s.graveyards = 0;
+            let c_rel = idx(0, 3); // relocator far from c_e, moves to anchor c_anc = (1,3)
+            let c_anc = idx(1, 3);
+            let c_t_dst = idx(1, 4); // adj to c_anc!
+            let c_e = idx(5, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_rel as usize] = encode_cell(0, u_grunt);
+            s.cells[c_e as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(c_e, 2); // 1 HP left -> Fester kills
+            let mut spec = TurnSpec::empty();
+            spec.spells.pcb_mode = 1;
+            spec.spells.use_mana_well = 1;
+            spec.spells.combat_cards[SpellId::Fester.index()] = 1;
+            spec.targets[c_e as usize] = TARGET_KILL;
+            spec.moves[c_rel as usize] = offset_index(c_rel, c_anc).unwrap();
+            assert!(spec.spells.push_cs_terrain_op(TerrainOp::new(
+                TerrainKind::Firestorm,
+                TERRAIN_OP_SPELL,
+                c_t_dst,
+                c_anc,
+            )));
+            let (s_cs, acts) = realize_combat_with_cspell(&s, &spec, false)
+                .expect("N2: realize_combat_with_cspell must succeed");
+            let _ = assert_legal_seq(&s, &acts);
+            assert_eq!(
+                s_cs.piece_at(c_anc),
+                Some((0, u_grunt)),
+                "N2: relocator anchor unit must reach c_anc (not be pinned to k:0)"
+            );
+            assert_eq!(s_cs.terrain_at(c_t_dst), Some(TerrainKind::Firestorm));
+            assert!(s_cs.piece_at(c_e).is_none());
+        }
+
+        // N3a & N3c: Non-combat `Repeat -> Stumble` and `WildCard` used exclusively by `disps`
+        // must NOT trigger `wants_combat_spells` or steal `Repeat`/`WildCard` in combat!
+        {
+            let mut s = base_turn(
+                roster,
+                &[
+                    (SpellId::Fester, 1),
+                    (SpellId::Stumble, 1),
+                    (SpellId::Repeat, 1),
+                ],
+                2,
+            );
+            let c_a = idx(2, 3);
+            let c_e1 = idx(3, 3); // 1 HP left -> c_a kills without spells!
+            let h1 = idx(3, 5);
+            let h2 = idx(4, 5);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_a as usize] = encode_cell(0, u_grunt);
+            s.cells[c_e1 as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(c_e1, 2);
+            s.cells[h1 as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(h1, 1);
+
+            let mut spec = TurnSpec::empty();
+            spec.targets[c_e1 as usize] = TARGET_KILL;
+            spec.spells.push_disp(EnemyDisp::new(h1, h2));
+            spec.spells.repeat_spent = 1;
+            spec.spells.push_repeat_bounced(SpellId::Stumble);
+            assert!(
+                !wants_combat_spells(&spec.spells),
+                "N3a: post-combat Repeat->Stumble must not trigger wants_combat_spells"
+            );
+            let r = realize(&s, &spec);
+            let end = assert_legal_seq(&s, &r.actions);
+            assert!(end.piece_at(c_e1).is_none());
+            assert_eq!(end.piece_at(h2), Some((1, u_grunt)));
+            assert!(
+                !r.actions.iter().any(|m| matches!(
+                    m,
+                    MinionsMove::CastSpell {
+                        spell: SpellId::Fester,
+                        ..
+                    }
+                )),
+                "N3a: Fester must NOT be cast when Repeat belongs to Stumble"
+            );
+
+            // N3c: WildCard exclusively accounted for by `disps` (`n_disps == 1`) must not trigger combat SAT.
+            let mut sp_wc = TurnSpec::empty();
+            sp_wc.spells.push_disp(EnemyDisp::new(h1, h2));
+            sp_wc.spells.cat2a_cards[3] = 1; // WildCard
+            assert!(
+                !wants_combat_spells(&sp_wc.spells),
+                "N3c: WildCard belonging to disp must not trigger wants_combat_spells"
+            );
+        }
+
+        // N3b: `Repeat -> ManaWell` hoisted in `realize_combat_with_cspell` + `[Dismember: 1]`
+        // combat spell must pick `[Dismember: 1]` (not a wrong card due to un-decremented repeat_spent)!
+        {
+            let mut s = base_turn(
+                roster,
+                &[
+                    (SpellId::ManaWell, 1),
+                    (SpellId::Repeat, 1),
+                    (SpellId::Dismember, 1),
+                    (SpellId::Fester, 1),
+                ],
+                1,
+            );
+            let c_e = idx(3, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_e as usize] = encode_cell(1, u_grunt); // def 3
+            s.set_damage_on(c_e, 2); // 1 HP left: both Fester and Dismember kill
+            let mut spec = TurnSpec::empty();
+            spec.targets[c_e as usize] = TARGET_KILL;
+            spec.spells.use_mana_well = 1;
+            spec.spells.repeat_spent = 1;
+            spec.spells.push_repeat_bounced(SpellId::ManaWell);
+            spec.spells.combat_cards[SpellId::Dismember.index()] = 1;
+            let (s_after, acts) = realize_combat_with_cspell(&s, &spec, false)
+                .expect("N3b: realize_combat_with_cspell must succeed");
+            let _ = assert_legal_seq(&s, &acts);
+            assert!(s_after.piece_at(c_e).is_none());
+            assert!(
+                acts.iter().any(|m| matches!(
+                    m,
+                    MinionsMove::CastSpell {
+                        spell: SpellId::Dismember,
+                        ..
+                    }
+                )),
+                "N3b: must cast declared Dismember (not Fester) after Repeat->ManaWell hoist"
+            );
+        }
+
+        // N3d: `chip_enemy_preferring` probe guard prevents killing a `TARGET_STAY` enemy when
+        // `crit_stacks[target] > 0` doubles chip damage to lethal!
+        {
+            let mut s = base_turn(roster, &[(SpellId::Stumble, 1)], 1);
+            let c_a = idx(2, 3);
+            let c_e = idx(3, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_a as usize] = encode_cell(0, u_grunt); // atk 1
+            s.cells[c_e as usize] = encode_cell(1, u_grunt); // def 3
+            // Set 1 stack of CriticalHit + def reduced to 2 via Attack=1*2=2 -> lethal!
+            // Actually u_grunt has def 3; with crit_stacks = 2, 1 * 4 = 4 >= 3 (lethal!).
+            s.spells.as_deref_mut().unwrap().crit_stacks[c_e as usize] = 2;
+            let mut acts = Vec::new();
+            chip_enemy_preferring(&mut s, c_e, bit(c_a), &mut acts);
+            assert_eq!(
+                s.piece_at(c_e),
+                Some((1, u_grunt)),
+                "N3d: chip_enemy_preferring must NOT kill a TARGET_STAY enemy via crit_stacks!"
             );
         }
     }

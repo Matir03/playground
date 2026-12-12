@@ -1167,7 +1167,7 @@ fn relocate(
             }
         }
     }
-    if b.allow_exile && !st.necromancer && base.unit_dur_at(f).doom_count() == 0 {
+    if b.allow_exile && !st.necromancer {
         w.moves[f as usize] = MOVE_EXILE;
         if let Some(done) = relocate(
             base,

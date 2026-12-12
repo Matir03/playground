@@ -768,7 +768,6 @@ fn need(base: &MinionsState, e_cell: u8) -> u32 {
 fn can_exile_f(root: &Root, q: &Query, f: usize) -> bool {
     q.allow_exile
         && !root.base.stats_for(root.base.side, root.friends[f].unit).necromancer
-        && root.base.unit_dur_at(root.friends[f].cell).doom_count() == 0
         && !matches!(q.dest[f], DestCommit::At(_))
 }
 
@@ -5229,9 +5228,7 @@ fn disprove_universal_spells(root: &Root, q: &Query) -> Option<Reason> {
     let stays = stay_bb(root, q);
     for (f, dst) in q.dest.iter().enumerate() {
         if *dst == DestCommit::Exiled
-            && (!q.allow_exile
-                || base.stats_for(base.side, root.friends[f].unit).necromancer
-                || base.unit_dur_at(root.friends[f].cell).doom_count() > 0)
+            && (!q.allow_exile || base.stats_for(base.side, root.friends[f].unit).necromancer)
         {
             return Some(Reason::MoverUnreachable(f));
         }
@@ -5369,11 +5366,15 @@ fn verify_and_build_plan(
             }
             MinionsMove::Exile { at } => {
                 let o = origin[at as usize];
-                if o == NO_CELL || s.unit_dur_at(at).doom_count() > 0 {
+                if o == NO_CELL {
                     return None;
                 }
-                exiled |= bit(o);
-                origin[at as usize] = NO_CELL;
+                s = Minions::apply(&s, &mv);
+                if s.piece_at(at).is_none_or(|(sd, _)| sd != base.side) {
+                    exiled |= bit(o);
+                    origin[at as usize] = NO_CELL;
+                }
+                continue;
             }
             MinionsMove::CastSpell2 {
                 spell,
@@ -8098,9 +8099,22 @@ fn ctx_key(base: &MinionsState, wit: &TurnSpec) -> u64 {
     bk.hash(&mut h);
     wit.moves.hash(&mut h);
     wit.targets.hash(&mut h);
-    if wit.spells.combat_cards != [0; 8] || !wit.spells.disps_slice().is_empty() {
-        wit.spells.combat_cards.hash(&mut h);
-        wit.spells.disps_slice().hash(&mut h);
+    let sp = &wit.spells;
+    if sp.combat_cards != [0; 8]
+        || sp.cat2a_cards != [0; 5]
+        || sp.combat_dooms != 0
+        || sp.repeat_spent != 0
+        || sp.repeat_bounced_plus1 != [0; 2]
+        || sp.use_mana_well != 0
+        || !sp.disps_slice().is_empty()
+    {
+        sp.combat_cards.hash(&mut h);
+        sp.cat2a_cards.hash(&mut h);
+        sp.combat_dooms.hash(&mut h);
+        sp.repeat_spent.hash(&mut h);
+        sp.repeat_bounced_plus1.hash(&mut h);
+        sp.use_mana_well.hash(&mut h);
+        sp.disps_slice().hash(&mut h);
     }
     h.finish()
 }
@@ -12121,26 +12135,38 @@ mod w456_combat_legal_tests {
             assert!(disp_tier2_may_help(&root3, &q3), "B3.2: 3x Stumble must return true");
         }
 
-        // B10: `ctx_key` includes `disps`, and doomed friendly cannot be exiled!
+        // N1 & B10: Doomed friendly Exile is LEGAL (plain unit frees hex for relay attacker!),
+        // and `ctx_key` isolates `disps`, `combat_dooms`, `cat2a_cards`, `use_mana_well`!
         {
             let mut s = base_state(roster, &[(SpellId::Fester, 1)], 0);
-            let c_f = idx(2, 3);
+            let c_g = idx(3, 2); // doomed Grunt (atk 1) on sole attack hex `h`
+            let c_a = idx(2, 2); // second Grunt (atk 1) committed `At(c_g)`
+            let c_e = idx(3, 3); // enemy (def 2 left -> needs G atk + G exile + A step & atk!)
             s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
             s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
-            s.cells[c_f as usize] = encode_cell(0, u_grunt);
+            s.cells[c_g as usize] = encode_cell(0, u_grunt);
+            s.cells[c_a as usize] = encode_cell(0, u_grunt);
+            s.cells[c_e as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(c_e, 1); // 2 HP left
+            // Block all other neighbors of `c_e` with water so `c_g` is the sole attack hex.
+            for &nb in &[idx(2, 3), idx(4, 2), idx(4, 3), idx(2, 4), idx(3, 4)] {
+                s.water |= bit(nb);
+            }
             {
                 let est = s.stats_for(0, u_grunt);
                 let sp = s.spells.as_deref_mut().unwrap();
-                sp.unit_durs[c_f as usize].apply_spell(&est, SpellId::ImpendingDoom);
+                sp.unit_durs[c_g as usize].apply_spell(&est, SpellId::ImpendingDoom);
                 sp.has_any_dur = true;
             }
             let root = Root::new(&s);
             let mut q = Query::open(&root);
             q.allow_exile = true;
-            q.dest[root.friend_at[c_f as usize] as usize] = DestCommit::Exiled;
+            q.fate[root.enemy_at[c_e as usize] as usize] = Fate::Kill;
+            q.dest[root.friend_at[c_g as usize] as usize] = DestCommit::Exiled;
+            q.dest[root.friend_at[c_a as usize] as usize] = DestCommit::At(c_g);
             assert!(
-                disprove(&root, &q).is_some(),
-                "B10: doomed friendly must be rejected for DestCommit::Exiled"
+                disprove(&root, &q).is_none(),
+                "N1: plain doomed friendly Exile relay must NOT be falsely rejected"
             );
 
             let mut w1 = TurnSpec::empty();
@@ -12152,6 +12178,12 @@ mod w456_combat_legal_tests {
                 ctx_key(&s, &w2),
                 "B10: distinct disps must produce distinct ctx_key"
             );
+            let mut w3 = TurnSpec::empty();
+            w3.spells.combat_dooms = 1;
+            let mut w4 = TurnSpec::empty();
+            w4.spells.cat2a_cards[4] = 1;
+            assert_ne!(ctx_key(&s, &TurnSpec::empty()), ctx_key(&s, &w3));
+            assert_ne!(ctx_key(&s, &TurnSpec::empty()), ctx_key(&s, &w4));
         }
     }
 }
