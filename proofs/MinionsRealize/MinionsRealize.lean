@@ -20,3 +20,4 @@ import MinionsRealize.SpellPipelineCommute
 import MinionsRealize.SpellPipelineCommuteExt
 import MinionsRealize.SpellPipelineComplete
 import MinionsRealize.SpellConvergence
+import MinionsRealize.SpellTightness
