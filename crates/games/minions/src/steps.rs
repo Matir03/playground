@@ -68,9 +68,9 @@ use crate::steps::cand_log::{
 };
 use crate::map::{cell_name, dist, rot, NECRO_START, NO_CELL, NUM_CELLS};
 use crate::pcb::{
-    pcb_enumerate_pareto, pcb_feasible, pcb_feasible_complete_checked, pcb_realize_to_moves,
-    PcbCtx, PcbRealization, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO,
-    CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
+    pcb_enumerate_pareto, pcb_feasible, pcb_feasible_complete_checked, pcb_partial_witness,
+    pcb_realize_to_moves, PcbCtx, PcbRealization, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE,
+    CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
 };
 use crate::sat::{
     enumerate_combat_pareto, has_combat_spells, has_disp_spells, verify as sat_verify, Fix,
@@ -5705,6 +5705,37 @@ impl StepState {
             if pcb_feasible_complete_checked(post, ctx, necro_move, &self.spec.spawns) {
                 out.push((PCB_DONE_CHOICE, 0));
             }
+
+            // Hoist board invariants once per `PostCombatBoard` node.
+            let mut s_mask: Bb = 0;
+            let mut s_cnt = [0u8; NUM_UNITS];
+            let mut only_forced_spawns = true;
+            for c in 0..NUM_CELLS {
+                let code = self.spec.spawns[c];
+                if code != 0 {
+                    s_mask |= bit(c as u8);
+                    if (code as usize) < NUM_UNITS {
+                        s_cnt[code as usize] = s_cnt[code as usize].saturating_add(1);
+                    }
+                    if ctx.forced_spawns[c] != code {
+                        only_forced_spawns = false;
+                    }
+                }
+            }
+            let mut non_necro_pos_bb: Bb = 0;
+            let mut w_cnt = [0u8; NUM_UNITS];
+            let mut has_blink_t = [false; NUM_UNITS];
+            for u in &ctx.units {
+                if !u.is_necro {
+                    non_necro_pos_bb |= bit(u.pos);
+                    let ti = u.utype.index();
+                    w_cnt[ti] = w_cnt[ti].saturating_add(1);
+                    if u.has_blink && !u.exhausted {
+                        has_blink_t[ti] = true;
+                    }
+                }
+            }
+
             if let Some(ni) = ctx.necro_idx {
                 if necro_move == NO_MOVE {
                     let reach = ctx.units[ni].reach_0;
@@ -5717,101 +5748,238 @@ impl StepState {
                         {
                             continue;
                         }
-                        if pcb_feasible(ctx, k, &self.spec.spawns, false) {
+                        // O(1) sound fast-accept: when only forced-stay spawns are committed and
+                        // `dst` is Necro's own cell or empty, Necro walks cleanly with 0 spells.
+                        if (only_forced_spawns
+                            && (dst == ctx.necro_pos || !has(non_necro_pos_bb, dst)))
+                            || pcb_feasible(ctx, k, &self.spec.spawns, false)
+                        {
                             out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
                         }
                     }
                 }
             }
-            let mut occupied: Bb = ctx.e_keep;
-            for c in 0..NUM_CELLS {
-                if self.spec.spawns[c] != 0 {
-                    occupied |= bit(c as u8);
-                }
-            }
-            if ctx.necro_orig != NO_CELL
+
+            let necro_final: Option<u8> = if ctx.necro_pos == NO_CELL {
+                None
+            } else if ctx.necro_orig != NO_CELL
                 && necro_move != NO_MOVE
                 && (necro_move as usize) < N_OFFSETS
             {
                 let ndst = MOVE_DEST[ctx.necro_orig as usize][necro_move as usize];
                 if ndst != NO_CELL {
-                    occupied |= bit(ndst);
+                    Some(ndst)
+                } else {
+                    None
                 }
+            } else if ctx.necro_in_combat {
+                Some(ctx.necro_pos)
+            } else {
+                None
+            };
+
+            let mut occupied: Bb = ctx.e_keep | s_mask;
+            if let Some(nf) = necro_final {
+                occupied |= bit(nf);
             }
+
+            let uncommitted_necro_avail: Option<Bb> =
+                if necro_final.is_none() && ctx.necro_pos != NO_CELL {
+                    ctx.necro_idx.map(|ni| ctx.units[ni].reach_0 & !s_mask)
+                } else {
+                    None
+                };
+            if uncommitted_necro_avail == Some(0) {
+                out.sort_unstable();
+                return out;
+            }
+
             let has_portal = ctx.budget.c_portal > 0 && ctx.budget.phi_budget > 0;
             let repo_cap = if ctx.budget.phi_budget > 0 {
                 ctx.budget.c_repo.min(ctx.budget.phi_budget)
             } else {
                 0
             };
-            let mut anchor_bb: Bb = 0;
-            if ctx.allow_spawn {
-                for u in &ctx.units {
-                    if !u.exhausted {
-                        anchor_bb |= u.reach_0;
-                    }
-                }
-            }
-            let sp_d1 = if anchor_bb != 0 { dilate(anchor_bb) } else { 0 };
-            let sp_d2 = if sp_d1 != 0 && ctx.budget.c_far > 0 && ctx.budget.phi_budget > 0 {
-                dilate(sp_d1)
+            let eff_spawn = ctx.budget.c_spawn > 0 && ctx.budget.phi_budget > 0;
+            let eff_lesser = ctx.budget.c_lesser > 0;
+            let eff_far = ctx.budget.c_far > 0 && ctx.budget.phi_budget > 0;
+            let eff_raise = ctx.budget.c_raise > 0 && ctx.budget.phi_budget > 0;
+            let raise_cap = if eff_raise {
+                ctx.budget.c_raise.min(ctx.budget.phi_budget)
             } else {
                 0
             };
-            let sp_reach_raw = sp_d1 | sp_d2;
+
+            // Compute baseline mandatory gold across all types for O(1) incremental gold fast-reject.
+            let mut min_gold_base = 0u16;
+            for t in 1..NUM_UNITS {
+                let need = s_cnt[t].saturating_sub(w_cnt[t]);
+                if need > 0 {
+                    let slot = t - 1;
+                    let free_cap = ctx.reinf_0[slot].saturating_add(if t == Unit::ZOMBIE.index() {
+                        raise_cap
+                    } else {
+                        0
+                    });
+                    let rem = need.saturating_sub(free_cap);
+                    if rem > 0 {
+                        min_gold_base =
+                            min_gold_base.saturating_add(u16::from(rem) * ctx.unit_cost[slot]);
+                    }
+                }
+            }
+
+            // Compute exact 0-portal spawn reach bitboards (respecting committed `necro_final` and
+            // actual spawn-grant spell availability) + per-type existing unit reach in one pass.
+            let mut exist_cand_bb = [0 as Bb; NUM_UNITS];
+            let mut d1_norm: Bb = 0;
+            let mut d2_norm: Bb = 0;
+            let mut d1_raise: Bb = 0;
+            let mut d2_raise: Bb = 0;
+            for u in &ctx.units {
+                if !u.is_necro {
+                    let ti = u.utype.index();
+                    if has_portal {
+                        exist_cand_bb[ti] |= u.enter_bb | bit(u.pos);
+                    } else {
+                        let mut r = u.reach_0;
+                        let max_sh = repo_cap + if u.attacked { ctx.budget.c_retreat } else { 0 };
+                        for _ in 0..max_sh {
+                            r |= dilate(r) & u.enter_bb;
+                        }
+                        exist_cand_bb[ti] |= r | bit(u.pos);
+                    }
+                }
+                if ctx.allow_spawn && !u.exhausted {
+                    let anchor_r = if u.is_necro {
+                        if let Some(nf) = necro_final {
+                            bit(nf)
+                        } else {
+                            u.reach_0 & !s_mask
+                        }
+                    } else {
+                        u.reach_0
+                    };
+                    if u.native_spawn
+                        || (!u.is_necro && eff_spawn)
+                        || (!u.is_necro && u.banner_ok && eff_lesser)
+                        || (u.banner_ok && eff_far)
+                    {
+                        d1_norm |= anchor_r;
+                    }
+                    if u.banner_ok && eff_far {
+                        d2_norm |= anchor_r;
+                    }
+                    if !u.is_necro && eff_raise {
+                        d1_raise |= anchor_r;
+                        if u.banner_ok && eff_far && ctx.budget.phi_budget >= 2 {
+                            d2_raise |= anchor_r;
+                        }
+                    }
+                }
+            }
+            let non_enemy_blk = FULL & !(ctx.e_keep | ctx.blockades);
+            let sp_d2_norm = if d2_norm != 0 {
+                let s1 = dilate(d2_norm);
+                s1 | dilate(s1)
+            } else {
+                0
+            };
+            let sp_norm_raw = (dilate(d1_norm) | sp_d2_norm) & non_enemy_blk;
+            let sp_raise_raw = if eff_raise {
+                let r2 = if d2_raise != 0 {
+                    dilate(dilate(d2_raise))
+                } else {
+                    0
+                };
+                (dilate(d1_raise) | r2) & ctx.type_spawn_enter_bb[Unit::ZOMBIE.index()]
+            } else {
+                0
+            };
+
+            // Compute a single 100%-sound O(1) fast-accept witness for the current partial state.
+            let witness = pcb_partial_witness(ctx, necro_move, &self.spec.spawns);
+
             let mut next_spawns = self.spec.spawns;
             for t in 1..NUM_UNITS as u8 {
-                if !ctx.type_occupied[t as usize] {
+                let ti = t as usize;
+                if !ctx.type_occupied[ti] {
                     continue;
                 }
                 let unit = Unit(t);
                 let slot = unit.reinforcement_slot();
-                let can_spawn_t = ctx.allow_spawn
-                    && (slot.is_some_and(|sl| {
-                        ctx.reinf_0[sl] > 0 || (ctx.can_buy[sl] && ctx.unit_cost[sl] <= ctx.money_0)
-                    }) || (unit == Unit::ZOMBIE
-                        && ctx.budget.c_raise > 0
-                        && ctx.budget.phi_budget > 0));
-                let mut cand_bb: Bb = 0;
-                let mut has_existing = false;
-                for u in &ctx.units {
-                    if !u.is_necro && u.utype.0 == t {
-                        has_existing = true;
-                        if has_portal {
-                            cand_bb |= u.enter_bb | bit(u.pos);
+
+                // O(1) sound fast-reject: adding 1 more unit of type `t` beyond `w_cnt[t]`
+                // requires `allow_spawn`, buyability, and incremental gold within `money_0`.
+                let next_cnt = s_cnt[ti].saturating_add(1);
+                if next_cnt > w_cnt[ti] {
+                    if !ctx.allow_spawn {
+                        continue;
+                    }
+                    if let Some(sl) = slot {
+                        let need = next_cnt - w_cnt[ti];
+                        let free_cap = ctx.reinf_0[sl].saturating_add(if unit == Unit::ZOMBIE {
+                            raise_cap
                         } else {
-                            let mut r = u.reach_0;
-                            let max_sh = repo_cap + if u.attacked { ctx.budget.c_retreat } else { 0 };
-                            for _ in 0..max_sh {
-                                r |= dilate(r) & u.enter_bb;
+                            0
+                        });
+                        if need > free_cap {
+                            if !ctx.can_buy[sl]
+                                || min_gold_base.saturating_add(ctx.unit_cost[sl]) > ctx.money_0
+                            {
+                                continue;
                             }
-                            cand_bb |= r | bit(u.pos);
                         }
                     }
                 }
-                if !has_existing && !can_spawn_t {
+
+                let has_existing = w_cnt[ti] > 0;
+                let blink_reinf =
+                    has_existing && ctx.allow_spawn && ctx.allow_exile && has_blink_t[ti];
+                let can_norm_spawn_t = ctx.allow_spawn
+                    && (blink_reinf
+                        || slot.is_some_and(|sl| {
+                            ctx.reinf_0[sl] > 0
+                                || (ctx.can_buy[sl] && ctx.unit_cost[sl] <= ctx.money_0)
+                        }));
+                let can_raise_t = ctx.allow_spawn && unit == Unit::ZOMBIE && eff_raise;
+
+                let mut cand_bb = exist_cand_bb[ti];
+                if !has_existing && !can_norm_spawn_t && !can_raise_t {
                     continue;
                 }
-                let blink_reinf = has_existing
-                    && ctx.allow_spawn
-                    && ctx.allow_exile
-                    && ctx
-                        .units
-                        .iter()
-                        .any(|u| !u.is_necro && u.utype.0 == t && u.has_blink && !u.exhausted);
-                if can_spawn_t || blink_reinf {
-                    let enter_t = ctx.type_spawn_enter_bb[t as usize];
+                if can_norm_spawn_t || can_raise_t {
+                    let enter_t = ctx.type_spawn_enter_bb[ti];
                     if has_portal {
                         cand_bb |= enter_t;
                     } else {
-                        let mut sr = sp_reach_raw & enter_t;
+                        let mut sr: Bb = 0;
+                        if can_norm_spawn_t {
+                            sr |= sp_norm_raw;
+                        }
+                        if can_raise_t {
+                            sr |= sp_raise_raw;
+                        }
+                        sr &= enter_t;
                         for _ in 0..repo_cap {
                             sr |= dilate(sr) & enter_t;
                         }
                         cand_bb |= sr;
                     }
                 }
-                for h in cells(cand_bb & !occupied) {
+                cand_bb &= ctx.type_allowed_final_bb[ti] & !occupied;
+                if let Some(navail) = uncommitted_necro_avail {
+                    if navail.count_ones() == 1 {
+                        cand_bb &= !navail;
+                    }
+                }
+
+                let fast_ok_bb = witness.fast_accept_bb[ti];
+                for h in cells(cand_bb) {
+                    if has(fast_ok_bb, h) {
+                        out.push((t, h));
+                        continue;
+                    }
                     next_spawns[h as usize] = t;
                     if pcb_feasible(ctx, necro_move, &next_spawns, false) {
                         out.push((t, h));
@@ -21825,8 +21993,11 @@ mod spells_wave2_tests {
 #[cfg(test)]
 mod spells_wave3456_tests {
     use std::sync::Arc;
+    use std::time::Instant;
 
     use playground_core::Game;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
 
     use super::{
         combat_check_exile, combat_core_masks, dp_realize_outcome_bounded, exact_complete_exile,
@@ -21842,16 +22013,16 @@ mod spells_wave3456_tests {
     use crate::bitboard::{bit, cells, has};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NO_CELL, NUM_CELLS};
-    use crate::pcb::CAT3_RETREAT;
+    use crate::pcb::{pcb_feasible, pcb_feasible_complete_checked, CAT3_RETREAT};
     use crate::spells::{
         EnemyDisp, SpellId, SpellState, SpellTurnSpec, UnitDur, CAT3_SPELL_MASK, DUR_WING_CLIP,
         FULL_46_SPELL_MASK, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM, WILD_CARD_MODE_DAMAGE,
     };
     use crate::turn::{
-        attack_part_combat_only, realize_attack, TurnSpec, MOVE_EXILE, MOVE_OFF, TARGET_KILL,
-        TARGET_STAY, TARGET_UNSUMMON,
+        attack_part_combat_only, realize_attack, TurnSpec, MOVE_DEST, MOVE_EXILE, MOVE_OFF,
+        NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
     };
-    use crate::units::{TerrainKind, Unit, NECRO_BASIC, NUM_BUYABLE};
+    use crate::units::{TerrainKind, Unit, NECRO_BASIC, NECRO_MOUNTED, NUM_BUYABLE, NUM_UNITS};
 
     fn full46_board(mana: i8, money: u16, hand: &[SpellId], spawn_locked: bool) -> MinionsState {
         let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
@@ -23103,6 +23274,218 @@ mod spells_wave3456_tests {
         assert!(
             attack_part_combat_only(&s, &spec, true).is_err(),
             "attack_part_combat_only must not accept cached Normalize path from EXACT_CACHE"
+        );
+    }
+
+    /// Exactness & performance test for `StepState::spell_options` in `Stage::PostCombatBoard`:
+    /// verifies (1) every fast-accepted and fast-rejected `(choice, cell)` matches the brute-force
+    /// `pcb_feasible` reference oracle 100% across randomized Wave-6 PCB states and multi-step
+    /// child traversals, and (2) a pathological `2× Spawn + mounted Necro + Portal + Reposition`
+    /// node finishes `spell_options()` rapidly without hanging!
+    #[test]
+    fn spells_wave6_pcb_spell_options_exact_soundness_and_perf() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x9CB0_500D_0089);
+
+        // Helper: brute-force reference `spell_options` directly via `pcb_feasible` (no fast-accept/reject).
+        let brute_pcb_options = |st: &StepState| -> Vec<(u8, u8)> {
+            let post = st.post.as_deref().expect("post");
+            let ctx = st.pcb_ctx.as_deref().expect("pcb_ctx");
+            let necro_move = st.pcb_necro_move();
+            let mut ref_out = Vec::new();
+            if pcb_feasible_complete_checked(post, ctx, necro_move, &st.spec.spawns) {
+                ref_out.push((PCB_DONE_CHOICE, 0));
+            }
+            if let Some(ni) = ctx.necro_idx {
+                if necro_move == NO_MOVE {
+                    let reach = ctx.units[ni].reach_0;
+                    let n_orig = ctx.necro_orig;
+                    for k in 0..N_OFFSETS as u8 {
+                        let dst = MOVE_DEST[n_orig as usize][k as usize];
+                        if dst == NO_CELL
+                            || !has(reach, dst)
+                            || st.spec.spawns[dst as usize] != 0
+                        {
+                            continue;
+                        }
+                        if pcb_feasible(ctx, k, &st.spec.spawns, false) {
+                            ref_out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                        }
+                    }
+                }
+            }
+            let mut occ = ctx.e_keep;
+            for c in 0..NUM_CELLS {
+                if st.spec.spawns[c] != 0 {
+                    occ |= bit(c as u8);
+                }
+            }
+            if ctx.necro_orig != NO_CELL
+                && necro_move != NO_MOVE
+                && (necro_move as usize) < N_OFFSETS
+            {
+                let ndst = MOVE_DEST[ctx.necro_orig as usize][necro_move as usize];
+                if ndst != NO_CELL {
+                    occ |= bit(ndst);
+                }
+            }
+            let mut next = st.spec.spawns;
+            for t in 1..NUM_UNITS as u8 {
+                if !ctx.type_occupied[t as usize] {
+                    continue;
+                }
+                for h in 0..NUM_CELLS as u8 {
+                    if has(occ, h) {
+                        continue;
+                    }
+                    next[h as usize] = t;
+                    if pcb_feasible(ctx, necro_move, &next, false) {
+                        ref_out.push((t, h));
+                    }
+                    next[h as usize] = 0;
+                }
+            }
+            ref_out.sort_unstable();
+            ref_out
+        };
+
+        // 1. Randomized Wave-6 PCB states: verify 100% exact equality between fast `spell_options()`
+        //    and brute-force `pcb_feasible` across initial AND stepped PCB nodes!
+        let mut nodes_verified = 0usize;
+        for trial in 0..16u32 {
+            let pool = [
+                SpellId::Reposition,
+                SpellId::Retreat,
+                SpellId::Spawn,
+                SpellId::LesserSpawn,
+                SpellId::Farspawn,
+                SpellId::RaiseZombie,
+                SpellId::Portal,
+            ];
+            let mut hand = vec![SpellId::Reposition];
+            for &sid in &pool {
+                if rng.gen_bool(0.45) {
+                    hand.push(sid);
+                }
+            }
+            let mut s = full46_board(
+                rng.gen_range(0..=3),
+                rng.gen_range(0..=8),
+                &hand,
+                trial % 5 == 0,
+            );
+            if trial % 2 == 0 {
+                s.necros[0] = NECRO_MOUNTED;
+            }
+            s.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] =
+                rng.gen_range(0..=2);
+            s.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] =
+                rng.gen_range(0..=1);
+            let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+            let mut used = bit(idx(0, 0)) | bit(idx(4, 4));
+            for _ in 0..rng.gen_range(2..=4) {
+                let c = idx(rng.gen_range(0..=5), rng.gen_range(0..=5));
+                if !has(used, c) {
+                    used |= bit(c);
+                    s.cells[c as usize] = encode_cell(0, types[rng.gen_range(0..types.len())]);
+                }
+            }
+            if trial % 3 == 0 {
+                let c_ter = idx(rng.gen_range(1..=4), rng.gen_range(1..=4));
+                if !has(used, c_ter) {
+                    s.spells.as_deref_mut().unwrap().terrains
+                        [TerrainKind::Firestorm.index()] = c_ter;
+                }
+            }
+
+            let mut st = stay_all_to_joint(&s, 900 + u64::from(trial));
+            if st.stage == Stage::CombatSpells {
+                st = st.spell_child(CS_DONE_CHOICE, 0);
+            }
+            if st.stage != Stage::PostCombatBoard {
+                continue;
+            }
+
+            for step in 0..3usize {
+                if st.stage != Stage::PostCombatBoard {
+                    break;
+                }
+                let got = st.spell_options();
+                let expected = brute_pcb_options(&st);
+                assert_eq!(
+                    got, expected,
+                    "trial {trial} step {step}: spell_options mismatch vs brute-force pcb_feasible!"
+                );
+                nodes_verified += 1;
+
+                // Pick a random non-DONE option to step deeper into PCB (testing both Necro & spawn commits).
+                let non_done: Vec<(u8, u8)> = got
+                    .into_iter()
+                    .filter(|&(ch, _)| ch != PCB_DONE_CHOICE)
+                    .collect();
+                if non_done.is_empty() {
+                    break;
+                }
+                let (ch, cell) = non_done[rng.gen_range(0..non_done.len())];
+                st = st.spell_child(ch, cell);
+            }
+        }
+        assert!(
+            nodes_verified >= 20,
+            "expected >=20 Wave-6 PCB nodes verified, got {nodes_verified}"
+        );
+
+        // 2. Pathological `#89` soak node: `2× Spawn + 2× Reposition + Portal + LesserSpawn + Farspawn
+        //    + RaiseZombie` + uncommitted mounted Necro + 8 minions across 4 types.
+        let mut s_path = full46_board(
+            6,
+            6,
+            &[
+                SpellId::Spawn,
+                SpellId::Spawn,
+                SpellId::Reposition,
+                SpellId::Reposition,
+                SpellId::Portal,
+                SpellId::LesserSpawn,
+                SpellId::Farspawn,
+                SpellId::RaiseZombie,
+            ],
+            false,
+        );
+        s_path.necros[0] = NECRO_MOUNTED;
+        s_path.cells[idx(0, 0) as usize] = 0;
+        s_path.cells[idx(4, 4) as usize] = 0;
+        s_path.cells[idx(3, 3) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_path.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s_path.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 1;
+        for &(c, u) in &[
+            (idx(1, 2), Unit::ZOMBIE),
+            (idx(2, 2), Unit::ZOMBIE),
+            (idx(1, 4), Unit::SKELETON),
+            (idx(5, 3), Unit::SKELETON),
+            (idx(2, 5), Unit::WARG),
+            (idx(4, 5), Unit::WARG),
+            (idx(5, 5), Unit::GHOST),
+            (idx(6, 4), Unit::GHOST),
+        ] {
+            s_path.cells[c as usize] = encode_cell(0, u);
+        }
+        let mut st_path = stay_all_to_joint(&s_path, 1089);
+        if st_path.stage == Stage::CombatSpells {
+            st_path = st_path.spell_child(CS_DONE_CHOICE, 0);
+        }
+        assert_eq!(st_path.stage, Stage::PostCombatBoard);
+        let t_start = Instant::now();
+        let opts_path = st_path.spell_options();
+        let elapsed_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        assert!(!opts_path.is_empty());
+        assert!(
+            elapsed_ms < 250.0,
+            "pathological PCB spell_options took {elapsed_ms:.2} ms ({} options)",
+            opts_path.len()
+        );
+        eprintln!(
+            "[steps_pcb_perf] verified_nodes={nodes_verified} pathological_spell_options={elapsed_ms:.2}ms ({} options)",
+            opts_path.len()
         );
     }
 }
