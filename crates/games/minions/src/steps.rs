@@ -1874,6 +1874,17 @@ impl<'a> MoveDisprover<'a> {
     }
 }
 
+/// Snapshot captured right before `SPELL_PHASE_DONE` (`apply_spell_turn_spec` + `EndPhase`)
+/// so a root `Lattice` can realize the exact same mover turn across `K` paired PIMC worlds
+/// `w_0..w_{K-1}` without replaying combat/moves/PCB (`A1`).
+#[derive(Clone, Debug)]
+pub(crate) struct PreDoneSpellSink {
+    pub(crate) post: Arc<MinionsState>,
+    pub(crate) base: Arc<MinionsState>,
+    pub(crate) hook_f2: Bb,
+    pub(crate) parent_flipped: bool,
+}
+
 /// One turn under construction.
 #[derive(Clone, Debug)]
 pub struct StepState {
@@ -1916,6 +1927,8 @@ pub struct StepState {
     pub(crate) combat_pareto: Option<Arc<CombatParetoState>>,
     /// Wave-3/6 pre-PCB `CombatSpells` tracking (enemy trails, chippers, Terraform alts, Hook f2).
     pub(crate) cs_state: Option<Arc<CsState>>,
+    /// Pre-`SPELL_PHASE_DONE` snapshot on completed spell sinks for paired `K`-world realization (`A1`).
+    pub(crate) pre_done: Option<Arc<PreDoneSpellSink>>,
     /// Turn-order salt; the same salt and position give the same orders.
     pub salt: u64,
     /// The current step's options and, parallel, a witness for each: a
@@ -2035,6 +2048,7 @@ impl Drop for PooledState {
             pcb_pareto: _,
             combat_pareto: _,
             cs_state: _,
+            pre_done: _,
             salt: _,
             opts: _,
             witness: _,
@@ -2336,6 +2350,7 @@ impl StepState {
             pcb_pareto: None,
             combat_pareto: None,
             cs_state: None,
+            pre_done: None,
             salt,
             opts: None,
             witness: TurnSpec::empty(),
@@ -2346,6 +2361,52 @@ impl StepState {
             s.ensure_turn_lists();
         }
         s
+    }
+
+    /// Whether this completed sink carries a pre-`SPELL_PHASE_DONE` snapshot for `K`-world realization.
+    #[inline]
+    pub fn has_pre_done(&self) -> bool {
+        self.pre_done.is_some()
+    }
+
+    /// Release the pre-`SPELL_PHASE_DONE` snapshot once paired `K`-world states have been realized.
+    #[inline]
+    pub fn clear_pre_done(&mut self) {
+        self.pre_done = None;
+    }
+
+    /// Realize this completed spell sink against a paired PIMC world `world` (`SpellColdState`),
+    /// replaying ONLY `apply_spell_turn_spec` + `EndPhase` (zero combat/move/PCB replay).
+    /// Returns `self.clone()` if no `pre_done` snapshot is present (e.g., same-side reset / PickNecro).
+    pub fn realize_for_spell_world(&self, world: &SpellColdState, lazy: bool) -> StepState {
+        let Some(pre) = self.pre_done.as_deref() else {
+            return self.clone();
+        };
+        let mut s = (*pre.post).clone();
+        if let Some(sp) = s.spells.as_deref_mut() {
+            let c = Arc::make_mut(&mut sp.cold);
+            c.hands[1] = world.hands[1];
+            c.passed[1] = world.passed[1];
+            c.pub_passed_cnt[1] = world.pub_passed_cnt[1];
+            c.deck_counts = world.deck_counts;
+            c.deck_seed = world.deck_seed;
+        }
+        let done = *self.done();
+        if s.spells_enabled && s.winner == 0 {
+            apply_spell_turn_spec(&mut s, &done.spells, Some(&pre.base), pre.hook_f2, None);
+        }
+        let next = Minions::apply(&s, &MinionsMove::EndPhase);
+        let side_flipped = next.side == 1;
+        let flipped = side_flipped ^ pre.parent_flipped;
+        let base = if side_flipped { next.rotated() } else { next };
+        let use_lazy = lazy && side_flipped;
+        let mut out = if use_lazy {
+            StepState::begin_canonical_lazy(base, flipped, None, self.salt, done, self.root_turn)
+        } else {
+            StepState::begin_canonical(base, flipped, None, self.salt, done, self.root_turn)
+        };
+        out.allow_exile = self.allow_exile;
+        out
     }
 
     /// Whether this state became invalid due to a `finish_moves` failure.
@@ -4251,6 +4312,7 @@ impl StepState {
             pcb_pareto: self.pcb_pareto.clone(),
             combat_pareto: self.combat_pareto.clone(),
             cs_state: self.cs_state.clone(),
+            pre_done: self.pre_done.clone(),
             salt: self.salt,
             opts: None,
             witness: self.witness,
@@ -4558,6 +4620,7 @@ impl StepState {
             pcb_pareto: _,
             combat_pareto: _,
             cs_state: _,
+            pre_done: _,
             salt: _,
             opts: _,
             witness: _,
@@ -4585,6 +4648,7 @@ impl StepState {
             addr_of_mut!((*p).pcb_pareto).write(self.pcb_pareto.clone());
             addr_of_mut!((*p).combat_pareto).write(self.combat_pareto.clone());
             addr_of_mut!((*p).cs_state).write(self.cs_state.clone());
+            addr_of_mut!((*p).pre_done).write(self.pre_done.clone());
             addr_of_mut!((*p).salt).write(self.salt);
             addr_of_mut!((*p).opts).write(None);
             addr_of_mut!((*p).witness).write(*witness);
@@ -4638,6 +4702,7 @@ impl StepState {
             pcb_pareto: self.pcb_pareto.clone(),
             combat_pareto: self.combat_pareto.clone(),
             cs_state: self.cs_state.clone(),
+            pre_done: self.pre_done.clone(),
             salt: self.salt,
             opts: None,
             witness,
@@ -6599,6 +6664,16 @@ impl StepState {
                     .as_deref()
                     .map_or(0, |cs| cs.hook_f2_eligible);
                 let post = self.post.take().expect("spell phase state");
+                let pre_done = if post.spells_enabled && post.winner == 0 {
+                    Some(Arc::new(PreDoneSpellSink {
+                        post: Arc::clone(&post),
+                        base: Arc::new(self.base.state.clone()),
+                        hook_f2,
+                        parent_flipped: self.flipped,
+                    }))
+                } else {
+                    None
+                };
                 let mut s = (*post).clone();
                 if s.spells_enabled && s.winner == 0 {
                     apply_spell_turn_spec(
@@ -6611,6 +6686,7 @@ impl StepState {
                 }
                 let next = Minions::apply(&s, &MinionsMove::EndPhase);
                 self.next_turn(next, lazy_next);
+                self.pre_done = pre_done;
                 true
             }
         }

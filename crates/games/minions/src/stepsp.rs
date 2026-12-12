@@ -2062,16 +2062,11 @@ pub fn match_spells_det_k() -> usize {
     MATCH_SPELLS_DET_K.load(Ordering::Relaxed).max(1)
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum DetActionKey {
-    Spec(Vec<u8>),
-    Special(bool, Vec<u8>),
-}
-
-/// PIMC K-world root determinization for `spells_enabled` match play (`W4`):
-/// runs `K` independent determinized `Tier1` searches, aggregates root child `(visits, Q)`
-/// across worlds by canonical action identity (`TurnSpec` / `SpecialTurn`), and applies the
-/// winning action to ground-truth `real` via `turn::realize`.
+/// Paired-CRN `K`-world root chance-node search for `spells_enabled` match play (`A2`):
+/// runs ONE unified `Tier1` tree at the full `lp.n1` budget over `K` paired worlds
+/// `w_0..w_{K-1}` (exact unweighted `p=1` expectation across worlds, zero majority-vote
+/// bias, zero missing-world survival bias, zero `K×` duplicate root Lattice work), and
+/// applies the winning action to ground-truth `real` via `turn::realize`.
 fn lattice_turn_spells_det(
     real: &MinionsState,
     lp: &LatticePlay,
@@ -2079,94 +2074,51 @@ fn lattice_turn_spells_det(
 ) -> Result<(MinionsState, Option<Value>)> {
     let t0 = Instant::now();
     let k = match_spells_det_k().max(1);
-    let n_each = (lp.n1 / k as u32).max(1);
     let dl = (lp.secs > 0.0).then(|| t0 + Duration::from_secs_f64(lp.secs));
+    let det_seed = salt ^ 0x9E37_79B9_7F4A_7C15;
 
-    let run_one = |i: usize| -> Result<Tier1> {
-        let det_seed = salt ^ ((i as u64).wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let det_real = real.determinize_for_mover(det_seed);
-        let st = StepState::begin(&det_real, det_seed);
-        let mut t = Tier1::new(st.clone(), lp.params.clone());
-        if let Some(deadline) = dl {
-            t.run_until(lp.eval.as_ref(), u32::MAX, lp.inflight, Some(deadline))?;
+    let (det_real, worlds) = if k > 1 {
+        let canon = real.canonical();
+        let ws = canon.sample_spell_worlds(k, det_seed);
+        let det_canon = canon.with_spell_cold(&ws[0]);
+        let det_r = if real.side == 1 {
+            det_canon.rotated()
         } else {
-            t.run_inflight(lp.eval.as_ref(), n_each, lp.inflight)?;
-        }
-        if t.best_child().is_none() {
-            let mut p = lp.params.clone();
-            p.no_handoff = Some(false);
-            t = Tier1::new(st, p);
-            t.run_inflight(lp.eval.as_ref(), n_each, lp.inflight)?;
-        }
-        Ok(t)
-    };
-
-    let trees: Vec<Tier1> = if k == 1 {
-        vec![run_one(0)?]
+            det_canon
+        };
+        (det_r, ws)
     } else {
-        thread_scope(|sc| -> Result<Vec<Tier1>> {
-            let handles: Vec<_> = (1..k)
-                .map(|i| {
-                    let run = &run_one;
-                    sc.spawn(move || run(i))
-                })
-                .collect();
-            let mut out = Vec::with_capacity(k);
-            out.push(run_one(0)?);
-            for h in handles {
-                out.push(h.join().expect("spells determinization worker panicked")?);
-            }
-            Ok(out)
-        })?
+        (real.determinize_for_mover(det_seed), Vec::new())
     };
+    let st = StepState::begin(&det_real, det_seed);
+    let mut params = lp.params.clone();
+    params.spells_det_k = k;
 
-    // Aggregate `(visits, weighted_q, TurnSpec, Option<SpecialTurn>)` across all K determinizations.
-    let mut agg: HashMap<DetActionKey, (u64, f64, TurnSpec, Option<SpecialTurn>)> = HashMap::new();
-    for tt in &trees {
-        for &c in &tt.nodes[0].children {
-            let nd = &tt.nodes[c as usize];
-            let key = match &nd.special_turn {
-                Some(SpecialTurn::NecroReset(acts)) => {
-                    DetActionKey::Special(false, format!("{acts:?}").into_bytes())
-                }
-                Some(SpecialTurn::Resign(acts)) => {
-                    DetActionKey::Special(true, format!("{acts:?}").into_bytes())
-                }
-                None => DetActionKey::Spec(nd.state.done().as_bytes().to_vec()),
-            };
-            let e = agg
-                .entry(key)
-                .or_insert_with(|| (0, 0.0, *nd.state.done(), nd.special_turn.clone()));
-            e.0 += u64::from(nd.n);
-            e.1 += nd.q_for_parent() * f64::from(nd.n);
+    let mut t = Tier1::new(st.clone(), params.clone());
+    if !worlds.is_empty() {
+        t.set_root_spell_worlds(worlds.clone());
+    }
+    if let Some(deadline) = dl {
+        t.run_until(lp.eval.as_ref(), u32::MAX, lp.inflight, Some(deadline))?;
+    } else {
+        t.run_inflight(lp.eval.as_ref(), lp.n1, lp.inflight)?;
+    }
+    if t.best_child().is_none() {
+        let mut p = params;
+        p.no_handoff = Some(false);
+        t = Tier1::new(st, p);
+        if !worlds.is_empty() {
+            t.set_root_spell_worlds(worlds);
         }
+        t.run_inflight(lp.eval.as_ref(), lp.n1, lp.inflight)?;
     }
 
-    let picked = if lp.params.pick_lcb_c > 0.0 {
-        let c_lcb = f64::from(lp.params.pick_lcb_c);
-        let min_n = u64::from(lp.params.pick_lcb_min_n.max(1));
-        let score = |e: &(u64, f64, TurnSpec, Option<SpecialTurn>)| -> f64 {
-            let n = (e.0.max(1)) as f64;
-            (e.1 / n) - c_lcb / n.sqrt()
-        };
-        agg.values()
-            .filter(|e| e.0 >= min_n)
-            .max_by(|a, b| score(a).total_cmp(&score(b)).then_with(|| a.0.cmp(&b.0)))
-            .or_else(|| {
-                agg.values()
-                    .max_by(|a, b| score(a).total_cmp(&score(b)).then_with(|| a.0.cmp(&b.0)))
-            })
-    } else {
-        agg.values().max_by(|a, b| {
-            let qa = if a.0 > 0 { a.1 / a.0 as f64 } else { 0.0 };
-            let qb = if b.0 > 0 { b.1 / b.0 as f64 } else { 0.0 };
-            a.0.cmp(&b.0).then_with(|| qa.total_cmp(&qb))
-        })
-    };
-
-    let (_, _, chosen_spec, chosen_special) = picked
-        .cloned()
+    let picked_id = t
+        .best_child()
         .ok_or_else(|| anyhow!("spells determinized search found no legal turn\n{}", real.render()))?;
+    let chosen_node = &t.nodes[picked_id as usize];
+    let chosen_spec = *chosen_node.state.done();
+    let chosen_special = chosen_node.special_turn.clone();
 
     let next = if let Some(special) = chosen_special {
         let acts = match special {
@@ -2190,12 +2142,12 @@ fn lattice_turn_spells_det(
     };
 
     let log = match_logging().then(|| {
-        let root0 = &trees[0].nodes[0];
+        let root0 = &t.nodes[0];
         json!({
             "spells_det_k": k,
-            "visits": trees.iter().map(|t| t.nodes[0].n).sum::<u32>(),
-            "kids": agg.len(),
-            "value": trees.iter().map(|t| t.root_value()).sum::<f64>() / k as f64,
+            "visits": root0.n,
+            "kids": root0.children.len(),
+            "value": t.root_value(),
             "secs": t0.elapsed().as_secs_f64(),
             "played": format!("spells_det_k={k} turn={}", root0.state.base.turn),
         })

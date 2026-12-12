@@ -12,7 +12,7 @@
 //! it, normalized over the node's children. Values alternate perspective at
 //! every edge (each edge is a turn); backups are means.
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::env;
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
@@ -20,24 +20,29 @@ use std::mem::{self, size_of, take};
 use std::ops::{Deref, DerefMut, Index, IndexMut, Range};
 use std::ptr::{drop_in_place, eq as ptr_eq, read as ptr_read};
 use std::result::Result as StdResult;
-use std::slice::Iter as SliceIter;
+use std::slice::{from_ref, Iter as SliceIter};
+use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use anyhow::{bail, Result};
 use foldhash::fast::FixedState;
+use playground_core::Game;
 use rand::{Error as RngError, Rng, RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, StandardNormal};
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 use crate::cdf::Dist;
 
-use crate::game::{match_equity_state, MinionsMove, MAX_TURNS};
+use crate::game::{match_equity_state, Minions, MinionsMove, MAX_TURNS};
 use crate::lattice::{
     keep_sink_trunks_at, necro_kill_min_rebate, resign_pareto_frontier, set_nnue_walk_tl,
-    set_spawn_inherit_tl, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut, NONE,
+    set_spawn_inherit_tl, Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut,
+    NONE, T1_LATTICES,
 };
 use crate::lview::{decl_state, NET_SLOTS_V46};
+use crate::spells::SpellColdState;
 use crate::steps::{set_dp_tl, set_no_handoff_tl, PooledState, Stage, StepState};
 use crate::turn::TurnSpec;
 
@@ -652,6 +657,9 @@ pub struct T1Params {
     /// 2 in the replay simulator, policy_sim.py: the best child's P below
     /// v* stays near 0.5 however deep it is).
     pub bs_g: f32,
+    /// Number of paired-CRN PIMC root spell worlds (`K >= 2` activates batched `K`-world
+    /// `LatValue` sink averaging and root chance-node routing when `spells_enabled`; `1` = off).
+    pub spells_det_k: usize,
 }
 
 impl T1Params {
@@ -867,6 +875,7 @@ impl Default for T1Params {
             bs_pick_min: 4,
             bs_g: 1.0,
             ts_k0: 1.0,
+            spells_det_k: 1,
         }
     }
 }
@@ -1257,6 +1266,15 @@ pub struct T1Node {
     synth_resign_checked: bool,
     /// Synthetic children created for this node awaiting `Need1::NodeValue` before attachment.
     pending_synth: Vec<u32>,
+    /// True when this root child is a paired `K`-world spell chance node (`A2`):
+    /// visits stratify round-robin across its `K` world children `w_0..w_{K-1}` and its value
+    /// `pm` is ALWAYS their exact unweighted arithmetic mean (`p = 1`, never `backup_p`).
+    pub is_chance: bool,
+    /// Paired spell world index (`0..K`) for chance-world children and all their descendants
+    /// (Trap 3: keyed into `ply_dedup` so distinct worlds never alias at depth >= 2).
+    pub world_idx: u16,
+    /// Stratified round-robin cursor across `self.children` when `is_chance == true`.
+    chance_rr: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -2063,6 +2081,8 @@ pub struct Tier1 {
     core_stat_seen: HashSet<u32, FixedState>,
     /// Reusable value scratch buffer for `core_energy_z_stats_at` and `core_v0_std_at`.
     core_stat_vals: Vec<f64>,
+    /// Paired-CRN PIMC root spell worlds `w_0..w_{K-1}` (`K >= 2` when `spells_enabled && spells_det_k > 1`).
+    root_spell_worlds: Vec<Arc<SpellColdState>>,
 }
 
 /// Fast lock-free check for whether `LATTICE_DUMP_WIDEN` is enabled.
@@ -2243,6 +2263,13 @@ impl Tier1 {
         for (i, slot) in sd_lut.iter_mut().enumerate() {
             *slot = (ta / f64::from(i.max(1) as u32) + tb).sqrt();
         }
+        let root_spell_worlds = if root.base.spells_enabled && params.spells_det_k > 1 {
+            root.base
+                .state
+                .sample_spell_worlds(params.spells_det_k, root.salt ^ 0x51E1_1D37_0000_0001)
+        } else {
+            Vec::new()
+        };
         let mut nodes = Vec::with_capacity(64);
         nodes.push(T1Node {
             state: BoxedState::new(root),
@@ -2290,6 +2317,9 @@ impl Tier1 {
             synth_necro_checked: false,
             synth_resign_checked: false,
             pending_synth: Vec::new(),
+            is_chance: false,
+            world_idx: 0,
+            chance_rr: 0,
         });
         Tier1 {
             nodes,
@@ -2333,7 +2363,29 @@ impl Tier1 {
             burst_to_burst: Vec::new(),
             core_stat_seen: HashSet::with_hasher(FixedState::with_seed(0x636f_7265_7a73_7431)),
             core_stat_vals: Vec::new(),
+            root_spell_worlds,
         }
+    }
+
+    /// Override the paired-CRN PIMC root spell worlds `w_0..w_{K-1}` (call before first search visit).
+    pub fn set_root_spell_worlds(&mut self, worlds: Vec<Arc<SpellColdState>>) {
+        if self.nodes[0].state.base.spells_enabled && worlds.len() > 1 {
+            self.root_spell_worlds = worlds;
+            if let Some(l) = self.nodes[0].lattice.as_mut() {
+                l.set_spell_worlds(self.root_spell_worlds.clone(), true);
+            }
+        } else {
+            self.root_spell_worlds.clear();
+            if let Some(l) = self.nodes[0].lattice.as_mut() {
+                l.set_spell_worlds(Vec::new(), false);
+            }
+        }
+    }
+
+    /// Paired-CRN root spell worlds currently configured on this search (`len >= 2` when active).
+    #[inline]
+    pub fn root_spell_worlds(&self) -> &[Arc<SpellColdState>] {
+        &self.root_spell_worlds
     }
 
     /// Restrict the root's turns to those below its lattice's node `at`
@@ -2688,6 +2740,16 @@ impl Tier1 {
                 f64::from(t)
             } else if nd.children.is_empty() {
                 own
+            } else if nd.is_chance {
+                let sum: f64 = nd
+                    .children
+                    .iter()
+                    .map(|&c| {
+                        let cn = &self.nodes[c as usize];
+                        edge_v(cn.same_side, v[&c])
+                    })
+                    .sum();
+                sum / (nd.children.len() as f64)
             } else {
                 let kv: Vec<(f64, f64)> = nd
                     .children
@@ -2911,13 +2973,114 @@ impl Tier1 {
         self.lattice_mut(t).inherit_expand(n)
     }
 
-    pub fn feed_sink_value(&mut self, t: u32, n: u32, out: &ValueOut) {
-        crate::steps::set_no_handoff_tl(self.params.no_handoff);
-        crate::steps::set_dp_tl(self.params.dp);
-        crate::lattice::set_spawn_inherit_tl(self.params.spawn_inherit);
-        crate::lattice::set_nnue_walk_tl(self.params.nnue_walk);
+    /// Number of `ValueOut` rows expected by [`Self::feed_node_value_multi`] for node `t`.
+    #[inline]
+    pub fn node_value_count(&self, t: u32) -> usize {
+        let nd = &self.nodes[t as usize];
+        if nd.is_chance && !nd.children.is_empty() {
+            nd.children.len()
+        } else {
+            1
+        }
+    }
+
+    /// Push all `&StepState`s needed to evaluate `Need1::NodeValue { t }` (`K` world children
+    /// for a pending synthetic chance node, else `&self.nodes[t].state`).
+    pub fn push_node_value_states<'a>(
+        &'a self,
+        t: u32,
+        states: &mut Vec<&'a StepState>,
+        trunks: &mut Vec<bool>,
+    ) {
+        let nd = &self.nodes[t as usize];
+        if nd.is_chance && !nd.children.is_empty() {
+            for &wk in &nd.children {
+                states.push(&self.nodes[wk as usize].state);
+                trunks.push(true);
+            }
+        } else {
+            states.push(&nd.state);
+            trunks.push(true);
+        }
+    }
+
+    /// Feed batched `NodeValue` outputs for `t` (handles both normal single-state nodes and
+    /// pending synthetic `K`-world chance nodes like root `Resign`).
+    pub fn feed_node_value_multi(&mut self, t: u32, outs: &[ValueOut]) {
+        if outs.len() == 1 && !self.nodes[t as usize].is_chance {
+            self.feed_node_value(t, &outs[0]);
+            return;
+        }
+        let kids = self.nodes[t as usize].children.clone();
+        if kids.is_empty() || outs.len() != kids.len() {
+            self.feed_node_value(t, &outs[0]);
+            return;
+        }
+        set_no_handoff_tl(self.params.no_handoff);
+        set_dp_tl(self.params.dp);
+        set_spawn_inherit_tl(self.params.spawn_inherit);
+        set_nnue_walk_tl(self.params.nnue_walk);
         set_t1_nnue_tl(self.params.t1_nnue);
-        self.lattice_mut(t).feed_value(n, out);
+        let mut sum = 0.0f64;
+        for (&wk, out_k) in kids.iter().zip(outs.iter()) {
+            let mapped_v = if self.use_match_equity {
+                match_equity_state(&self.nodes[wk as usize].state.base.state, out_k.v)
+            } else {
+                out_k.v
+            };
+            let wn = &mut self.nodes[wk as usize];
+            let v_use = wn.terminal.unwrap_or(mapped_v);
+            wn.n = 1;
+            wn.w = f64::from(v_use);
+            wn.log = SmallLog::single((self.visits_done + 1, v_use));
+            if wn.trunk.is_none() && wn.lattice.is_none() {
+                wn.trunk.clone_from(&out_k.trunk);
+            }
+            sum += edge_v(wn.same_side, f64::from(v_use));
+        }
+        let mean = (sum / (kids.len() as f64)).clamp(0.0, 1.0) as f32;
+        let parent = self.nodes[t as usize].parent;
+        let nd = &mut self.nodes[t as usize];
+        nd.value_pending = false;
+        nd.fresh_v = Some(mean);
+        nd.pm = Some(f64::from(mean));
+        if parent == 0 {
+            self.last_burst_check = (u32::MAX, u32::MAX);
+        }
+    }
+
+    /// Materialize paired `K`-world sink states (if active at `t == 0`) before batching `SinkValue`.
+    #[inline]
+    pub fn ensure_sink_worlds(&mut self, t: u32, n: u32) {
+        if t == 0 {
+            self.lattice_mut(t).ensure_sink_worlds(n);
+        }
+    }
+
+    /// Slice of states to evaluate for `Need1::SinkValue { t, n }` (`K` states at root when active, else 1).
+    #[inline]
+    pub fn sink_value_states(&self, t: u32, n: u32) -> &[StepState] {
+        self.lattice(t).sink_value_states(n)
+    }
+
+    /// Number of `ValueOut` rows expected by [`Self::feed_sink_value_multi`] for `(t, n)`.
+    #[inline]
+    pub fn sink_value_count(&self, t: u32, n: u32) -> usize {
+        self.lattice(t).sink_value_count(n)
+    }
+
+    /// Feed batched `K`-world (or single-world) sink `LatValue` outputs into node `t`'s lattice.
+    pub fn feed_sink_value_multi(&mut self, t: u32, n: u32, outs: &[ValueOut]) {
+        set_no_handoff_tl(self.params.no_handoff);
+        set_dp_tl(self.params.dp);
+        set_spawn_inherit_tl(self.params.spawn_inherit);
+        set_nnue_walk_tl(self.params.nnue_walk);
+        set_t1_nnue_tl(self.params.t1_nnue);
+        self.lattice_mut(t).feed_value_multi(n, outs);
+    }
+
+    pub fn feed_sink_value(&mut self, t: u32, n: u32, out: &ValueOut) {
+        self.feed_sink_value_multi(t, n, from_ref(out));
     }
 
     pub fn lattice(&self, t: u32) -> &Lattice {
@@ -3021,12 +3184,8 @@ impl Tier1 {
             let c = self.nodes[t as usize].children[idx];
             let cn = &self.nodes[c as usize];
             sinks.insert(cn.sink);
-            let k = if self.params.ply_dedup {
-                cn.state.base.pos_key()
-            } else {
-                cn.state.base.key()
-            };
-            pos.insert((k, cn.state.flipped), c);
+            let pk = self.child_pos_key(c);
+            pos.insert(pk, c);
         }
         let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
         cache.sinks = sinks;
@@ -5057,8 +5216,11 @@ impl Tier1 {
                 self.raise_fracs(t);
             }
         }
-        if self.params.backup_p > 0.0 || self.params.backup_p_deep > 0.0 {
-            for &t in path.iter().rev() {
+        let pm_on = self.params.backup_p > 0.0 || self.params.backup_p_deep > 0.0;
+        for &t in path.iter().rev() {
+            if self.nodes[t as usize].is_chance {
+                self.update_chance_mean(t);
+            } else if pm_on {
                 self.power_mean(t);
             }
         }
@@ -5128,9 +5290,29 @@ impl Tier1 {
         }
     }
 
+    /// Recompute chance node `t`'s exact unweighted arithmetic mean (`p = 1`) over all
+    /// `K` paired world children (`(1/K) Σ_k edge_v(wk.same_side, wk.q())`), NEVER `backup_p`.
+    fn update_chance_mean(&mut self, t: u32) {
+        let nd = &self.nodes[t as usize];
+        if nd.children.is_empty() {
+            return;
+        }
+        let mut sum = 0.0f64;
+        for &wk in &nd.children {
+            sum += self.nodes[wk as usize].q_for_parent();
+        }
+        let mean = (sum / (nd.children.len() as f64)).clamp(0.0, 1.0);
+        self.nodes[t as usize].pm = Some(mean);
+        self.sync_child(t);
+    }
+
     /// Recompute node `t`'s power-mean value from its children's
     /// ([`T1Params::backup_p`]); leaves and terminal nodes keep the mean.
     fn power_mean(&mut self, t: u32) {
+        if self.nodes[t as usize].is_chance {
+            self.update_chance_mean(t);
+            return;
+        }
         let p = if t != 0 && self.params.backup_p_deep >= 0.0 {
             self.params.backup_p_deep
         } else {
@@ -6196,15 +6378,116 @@ impl Tier1 {
         core_pool_cap(self.params.core_pool_c, metric)
     }
 
-    /// Post-turn dedup key respecting `T1Params::ply_dedup`.
+    /// Post-turn dedup key respecting `T1Params::ply_dedup` and Trap 3 `world_idx`.
     #[inline]
-    fn state_pos_key(&self, st: &StepState) -> (u128, bool) {
+    fn state_pos_key_world(&self, st: &StepState, world_idx: u16) -> (u128, bool) {
         let k = if self.params.ply_dedup {
             st.base.pos_key()
         } else {
             st.base.key()
         };
-        (k, st.flipped)
+        let mixed = if world_idx == 0 {
+            k
+        } else {
+            let w = u128::from(world_idx);
+            k ^ (w << 64) ^ w.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        };
+        (mixed, st.flipped)
+    }
+
+    /// Post-turn dedup key respecting `T1Params::ply_dedup`.
+    #[inline]
+    fn state_pos_key(&self, st: &StepState) -> (u128, bool) {
+        self.state_pos_key_world(st, 0)
+    }
+
+    /// Dedup key for existing child `c` (combines all `K` world states for root chance children,
+    /// or keys on `(world_idx, pos_key)` for non-chance children).
+    fn child_pos_key(&self, c: u32) -> (u128, bool) {
+        let cn = &self.nodes[c as usize];
+        if cn.is_chance && cn.children.len() > 1 {
+            let mut acc = 0u128;
+            for (wi, &wk) in cn.children.iter().enumerate() {
+                let wst = &self.nodes[wk as usize].state;
+                let k = if self.params.ply_dedup {
+                    wst.base.pos_key()
+                } else {
+                    wst.base.key()
+                };
+                let salt = ((wi as u128).wrapping_add(1))
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15_9E37_79B9_7F4A_7C15);
+                acc = acc.rotate_left(17) ^ k ^ salt ^ u128::from(wst.flipped);
+            }
+            let f0 = self.nodes[cn.children[0] as usize].state.flipped;
+            return (acc, f0);
+        }
+        self.state_pos_key_world(&cn.state, cn.world_idx)
+    }
+
+    /// Dedup key for candidate sink `sink` under tier-1 node `wt`.
+    fn sink_pos_key(&self, wt: u32, sink: u32) -> (u128, bool) {
+        let l = self.lattice(wt);
+        if wt == 0 {
+            if let Some(ws) = l.sink_world_states.get(&sink) {
+                if ws.len() > 1 {
+                    let mut acc = 0u128;
+                    for (wi, wst) in ws.iter().enumerate() {
+                        let k = if self.params.ply_dedup {
+                            wst.base.pos_key()
+                        } else {
+                            wst.base.key()
+                        };
+                        let salt = ((wi as u128).wrapping_add(1))
+                            .wrapping_mul(0x9E37_79B9_7F4A_7C15_9E37_79B9_7F4A_7C15);
+                        acc = acc.rotate_left(17) ^ k ^ salt ^ u128::from(wst.flipped);
+                    }
+                    return (acc, ws[0].flipped);
+                }
+            }
+        }
+        let world_idx = self.nodes[wt as usize].world_idx;
+        let to = l.nodes[sink as usize].state();
+        self.state_pos_key_world(to, world_idx)
+    }
+
+    /// Exact structural equality check between existing child `c` and candidate sink `sink` under `wt`
+    /// (compares all `K` worlds for paired root chance nodes, and enforces `world_idx` match below root).
+    fn child_matches_sink(&self, wt: u32, c: u32, sink: u32) -> bool {
+        let cn = &self.nodes[c as usize];
+        if cn.sink == sink {
+            return true;
+        }
+        let ply_dedup = self.params.ply_dedup;
+        let l = self.lattice(wt);
+        if wt == 0 {
+            if let Some(ws) = l.sink_world_states.get(&sink) {
+                if ws.len() > 1 {
+                    if !cn.is_chance || cn.children.len() != ws.len() {
+                        return false;
+                    }
+                    return cn.children.iter().zip(ws.iter()).all(|(&wk, wst)| {
+                        let wn = &self.nodes[wk as usize];
+                        wn.state.flipped == wst.flipped
+                            && if ply_dedup {
+                                wn.state.base.state.same_position(&wst.base.state)
+                            } else {
+                                wn.state.base.state == wst.base.state
+                            }
+                    });
+                }
+            }
+        }
+        let parent_world = self.nodes[wt as usize].world_idx;
+        if cn.world_idx != parent_world {
+            return false;
+        }
+        let to = l.nodes[sink as usize].state();
+        cn.state.flipped == to.flipped
+            && if ply_dedup {
+                cn.state.base.state.same_position(&to.base.state)
+            } else {
+                cn.state.base.state == to.base.state
+            }
     }
 
     /// Check whether `sink` or post-turn state `to` is already present in `CorePool` at `t`.
@@ -7238,6 +7521,13 @@ impl Tier1 {
         pt.turns_found += 1;
         let found = pt.turns_found;
         let child_idx = pt.children.len() as u32;
+        let parent_flipped = pt.state.flipped;
+        let parent_world_idx = pt.world_idx;
+        let chance_worlds = if t == 0 {
+            self.lattice_mut(0).take_sink_worlds(sink)
+        } else {
+            None
+        };
         let l = self.lattice(t);
         let sn = &l.nodes[sink as usize];
         let sn_val = sn.value;
@@ -7247,30 +7537,126 @@ impl Tier1 {
         let lat_descents = l.stats.descents;
         let prefix = l.sink_prefixes(&[], sink);
         let core = l.sink_core_info(&[], sink);
-        let mut state = sn.state().clone();
+        let mut state = match chance_worlds.as_ref() {
+            Some((ws, _, _)) => ws[0].clone(),
+            None => sn.state().clone(),
+        };
         state.ensure_turn_lists();
-        let same_side = state.flipped == self.nodes[t as usize].state.flipped;
-        let v = edge_v(same_side, f64::from(value)) as f32;
+        let is_chance = chance_worlds.is_some();
+        let same_side = if is_chance {
+            true
+        } else {
+            state.flipped == parent_flipped
+        };
+        let v = if is_chance {
+            value
+        } else {
+            edge_v(same_side, f64::from(value)) as f32
+        };
+        let all_worlds_term = chance_worlds.as_ref().is_some_and(|(ws, _, _)| {
+            ws.iter()
+                .all(|w| w.base.winner != 0 || w.base.at_turn_cap())
+        });
         let id = self.nodes.len() as u32;
+        let mut world_nodes: Vec<T1Node> = Vec::new();
+        let mut world_ids: Vec<u32> = Vec::new();
+        if let Some((wstates, wvals, wtrunks)) = chance_worlds {
+            let k_len = wstates.len();
+            world_nodes.reserve(k_len);
+            world_ids.reserve(k_len);
+            for (wi, ((mut wst, wv), wtr)) in wstates
+                .into_iter()
+                .zip(wvals.into_iter())
+                .zip(wtrunks.into_iter())
+                .enumerate()
+            {
+                wst.ensure_turn_lists();
+                let wid = id + 1 + wi as u32;
+                let w_same = wst.flipped == parent_flipped;
+                let w_term = (wst.base.winner != 0 || wst.base.at_turn_cap()).then_some(wv);
+                world_ids.push(wid);
+                world_nodes.push(T1Node {
+                    state: BoxedState::new(wst),
+                    parent: id,
+                    sink: NONE,
+                    lattice: None,
+                    terminal: w_term,
+                    n: 1,
+                    w: f64::from(wv),
+                    short: 0.0,
+                    frac: 1.0,
+                    children: Vec::new(),
+                    widen_done: false,
+                    found: (wi + 1) as u32,
+                    found_visit: 1,
+                    turns_found: 0,
+                    log: SmallLog::single((self.visits_done + 1, wv)),
+                    widening: 0,
+                    trunk: wtr,
+                    option: false,
+                    pending: 0,
+                    inflight: 0,
+                    chose: 0,
+                    value_pending: false,
+                    fresh_v: None,
+                    prefix: [NONE; 3],
+                    core_key: 0,
+                    fates_key: 0,
+                    core_v2: None,
+                    trace: Vec::new(),
+                    pm: None,
+                    cdf: None,
+                    bs: None,
+                    child_idx: wi as u32,
+                    pm_contrib: (0.0, 0.0),
+                    lazy_p: 0.0,
+                    lazy_pow: 0.0,
+                    cache: None,
+                    last_visit: self.visits_done,
+                    compacted: false,
+                    origin: ORIGIN_LATTICE,
+                    burst_promoted: 0,
+                    same_side: w_same,
+                    special_turn: None,
+                    synth_necro_checked: false,
+                    synth_resign_checked: false,
+                    pending_synth: Vec::new(),
+                    is_chance: false,
+                    world_idx: wi as u16,
+                    chance_rr: 0,
+                });
+            }
+        }
+        let chance_mean = if !world_nodes.is_empty() {
+            let sum: f64 = world_nodes.iter().map(T1Node::q_for_parent).sum();
+            Some((sum / (world_nodes.len() as f64)).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        let node_v = chance_mean.map_or(v, |m| m as f32);
         let node = T1Node {
             state: BoxedState::new(state),
             parent: t,
             sink,
             lattice: None,
-            terminal: sn.terminal.then_some(v),
+            terminal: if is_chance {
+                all_worlds_term.then_some(node_v)
+            } else {
+                sn.terminal.then_some(node_v)
+            },
             n: 1,
-            w: f64::from(v),
+            w: f64::from(node_v),
             short: 0.0,
             frac: 1.0,
-            children: Vec::new(),
-            widen_done: false,
+            children: world_ids,
+            widen_done: is_chance,
             found,
             found_visit,
-            turns_found: 0,
+            turns_found: world_nodes.len() as u32,
             // Its creation is part of the visit backed up next.
-            log: SmallLog::single((self.visits_done + 1, v)),
+            log: SmallLog::single((self.visits_done + 1, node_v)),
             widening: 0,
-            trunk: sn_trunk,
+            trunk: if is_chance { None } else { sn_trunk },
             option: false,
             pending: 0,
             inflight: 0,
@@ -7282,7 +7668,7 @@ impl Tier1 {
             fates_key: core.fates_key,
             core_v2: core.core_v2,
             trace: Vec::new(),
-            pm: None,
+            pm: chance_mean,
             cdf: None,
             bs: None,
             child_idx,
@@ -7299,25 +7685,22 @@ impl Tier1 {
             synth_necro_checked: false,
             synth_resign_checked: false,
             pending_synth: Vec::new(),
+            is_chance,
+            world_idx: if is_chance { 0 } else { parent_world_idx },
+            chance_rr: 0,
         };
         let (sel_q_p, mut_q_p, mut_sd, denom) = self.child_sel_vals(&node);
         let need_pos = self.nodes[t as usize]
             .cache
             .as_ref()
             .is_some_and(|c| c.dedup_ready);
+        self.nodes.push(node);
+        self.nodes.extend(world_nodes);
         let pk = if need_pos {
-            Some(pos_key.unwrap_or_else(|| {
-                let k = if self.params.ply_dedup {
-                    node.state.base.pos_key()
-                } else {
-                    node.state.base.key()
-                };
-                (k, node.state.flipped)
-            }))
+            Some(pos_key.unwrap_or_else(|| self.child_pos_key(id)))
         } else {
             None
         };
-        self.nodes.push(node);
         self.nodes[t as usize].children.push(id);
         let value_prior_tau = self.params.value_prior_tau;
         let energy_prior = self.params.energy_prior;
@@ -7494,6 +7877,7 @@ impl Tier1 {
             CORE_KEY_RESIGN
         };
         let terminal = state.is_terminal().then(|| state.terminal_value());
+        let parent_world_idx = self.nodes[t as usize].world_idx;
         let id = self.nodes.len() as u32;
         self.nodes.push(T1Node {
             state: BoxedState::new(state),
@@ -7541,6 +7925,9 @@ impl Tier1 {
             synth_necro_checked: false,
             synth_resign_checked: false,
             pending_synth: Vec::new(),
+            is_chance: false,
+            world_idx: parent_world_idx,
+            chance_rr: 0,
         });
         id
     }
@@ -7560,6 +7947,9 @@ impl Tier1 {
             let cn = &mut self.nodes[id as usize];
             cn.n = 1;
             cn.w = f64::from(v_child);
+            if cn.is_chance {
+                cn.pm = Some(f64::from(v_child));
+            }
             cn.short = 0.0;
             cn.frac = 1.0;
             cn.found = found;
@@ -7576,13 +7966,7 @@ impl Tier1 {
             .as_ref()
             .is_some_and(|c| c.dedup_ready);
         let pk = if need_pos {
-            let cn = &self.nodes[id as usize];
-            let k = if self.params.ply_dedup {
-                cn.state.base.pos_key()
-            } else {
-                cn.state.base.key()
-            };
-            Some((k, cn.state.flipped))
+            Some(self.child_pos_key(id))
         } else {
             None
         };
@@ -7658,23 +8042,119 @@ impl Tier1 {
             self.nodes[t as usize].synth_resign_checked = true;
             let base = self.nodes[t as usize].state.base.state.clone();
             let frontier = resign_pareto_frontier(&base);
+            let root_worlds = if t == 0 && self.root_spell_worlds.len() > 1 {
+                self.root_spell_worlds.clone()
+            } else {
+                Vec::new()
+            };
             for pt in frontier {
-                let child_st = StepState::begin_canonical_lazy(
-                    pt.post_state.rotated(),
-                    !flipped,
-                    None,
-                    salt,
-                    TurnSpec::empty(),
-                    root_turn,
-                );
-                let cid = self.alloc_synthetic_node(
-                    t,
-                    child_st,
-                    false,
-                    ORIGIN_RESIGN,
-                    SpecialTurn::Resign(pt.actions),
-                );
-                self.nodes[t as usize].pending_synth.push(cid);
+                if root_worlds.len() > 1 {
+                    let mut wstates = Vec::with_capacity(root_worlds.len());
+                    for world in &root_worlds {
+                        let mut cur = base.with_spell_cold(world);
+                        for mv in &pt.actions {
+                            cur = Minions::apply(&cur, mv);
+                        }
+                        let mut wst = StepState::begin_canonical_lazy(
+                            cur.rotated(),
+                            !flipped,
+                            None,
+                            salt,
+                            TurnSpec::empty(),
+                            root_turn,
+                        );
+                        wst.allow_exile = self.allow_exile;
+                        wst.ensure_turn_lists();
+                        wstates.push(wst);
+                    }
+                    let cid = self.alloc_synthetic_node(
+                        t,
+                        wstates[0].clone(),
+                        true,
+                        ORIGIN_RESIGN,
+                        SpecialTurn::Resign(pt.actions),
+                    );
+                    let mut wids = Vec::with_capacity(wstates.len());
+                    for (wi, wst) in wstates.into_iter().enumerate() {
+                        let w_term = wst.is_terminal().then(|| wst.terminal_value());
+                        let wid = self.nodes.len() as u32;
+                        wids.push(wid);
+                        self.nodes.push(T1Node {
+                            state: BoxedState::new(wst),
+                            parent: cid,
+                            sink: NONE,
+                            lattice: None,
+                            terminal: w_term,
+                            n: 0,
+                            w: 0.0,
+                            short: 0.0,
+                            frac: 1.0,
+                            children: Vec::new(),
+                            widen_done: false,
+                            found: (wi + 1) as u32,
+                            found_visit: 1,
+                            turns_found: 0,
+                            log: SmallLog::new(),
+                            widening: 0,
+                            trunk: None,
+                            option: false,
+                            pending: 0,
+                            inflight: 0,
+                            chose: 0,
+                            value_pending: false,
+                            fresh_v: None,
+                            prefix: [NONE; 3],
+                            core_key: 0,
+                            fates_key: 0,
+                            core_v2: None,
+                            trace: Vec::new(),
+                            pm: None,
+                            cdf: None,
+                            bs: None,
+                            child_idx: wi as u32,
+                            pm_contrib: (0.0, 0.0),
+                            lazy_p: 0.0,
+                            lazy_pow: 0.0,
+                            cache: None,
+                            last_visit: self.visits_done,
+                            compacted: false,
+                            origin: ORIGIN_RESIGN,
+                            burst_promoted: 0,
+                            same_side: false,
+                            special_turn: None,
+                            synth_necro_checked: false,
+                            synth_resign_checked: false,
+                            pending_synth: Vec::new(),
+                            is_chance: false,
+                            world_idx: wi as u16,
+                            chance_rr: 0,
+                        });
+                    }
+                    let cn = &mut self.nodes[cid as usize];
+                    cn.is_chance = true;
+                    cn.widen_done = true;
+                    cn.terminal = None;
+                    cn.turns_found = wids.len() as u32;
+                    cn.children = wids;
+                    self.nodes[t as usize].pending_synth.push(cid);
+                } else {
+                    let child_st = StepState::begin_canonical_lazy(
+                        pt.post_state.rotated(),
+                        !flipped,
+                        None,
+                        salt,
+                        TurnSpec::empty(),
+                        root_turn,
+                    );
+                    let cid = self.alloc_synthetic_node(
+                        t,
+                        child_st,
+                        false,
+                        ORIGIN_RESIGN,
+                        SpecialTurn::Resign(pt.actions),
+                    );
+                    self.nodes[t as usize].pending_synth.push(cid);
+                }
             }
         }
     }
@@ -7731,6 +8211,9 @@ impl Tier1 {
         if self.nodes[0].lattice.is_none() {
             let mut l = Lattice::new(self.nodes[0].state.clone())?;
             l.set_root_lattice(true);
+            if !self.root_spell_worlds.is_empty() {
+                l.set_spell_worlds(self.root_spell_worlds.clone(), true);
+            }
             l.random_order = self.params.random_order;
             l.quick = self.params.quick;
             l.value_prior_tau = self.params.t2_value_prior_tau;
@@ -7992,7 +8475,7 @@ impl Tier1 {
                         }
                         // Tier-1 NNUE hybrid (2026-11-04): the new turn's value from the CPU leaf net, no trunk; the
                         // trunk is computed in the first tier-2 call of the turn's lattice, if one is ever built.
-                        if t1_nnue_on() {
+                        if t1_nnue_on() && self.lattice(wt).spell_worlds.len() <= 1 {
                             if let Some(rt) = crate::t2route::t1_global() {
                                 let v =
                                     rt.stack_value(&self.lattice(wt).nodes[n as usize].state(), 3);
@@ -8173,20 +8656,12 @@ impl Tier1 {
                         // never got a child). Nor a known position: turns that
                         // differ only in which of two identical units went
                         // where (a cyclic move of zombies, say) are one child.
-                        let ply_dedup = self.params.ply_dedup;
                         let (mut fresh, mut pos_key) = if self.nodes[wt as usize].children.len() < 8
                         {
-                            let to = self.lattice(wt).nodes[sink as usize].state();
-                            let dup = self.nodes[wt as usize].children.iter().any(|&c| {
-                                let cn = &self.nodes[c as usize];
-                                cn.sink == sink
-                                    || (cn.state.flipped == to.flipped
-                                        && if ply_dedup {
-                                            cn.state.base.state.same_position(&to.base.state)
-                                        } else {
-                                            cn.state.base.state == to.base.state
-                                        })
-                            });
+                            let dup = self.nodes[wt as usize]
+                                .children
+                                .iter()
+                                .any(|&c| self.child_matches_sink(wt, c, sink));
                             (!dup, None)
                         } else {
                             self.ensure_dedup_cache(wt);
@@ -8199,15 +8674,7 @@ impl Tier1 {
                             if sink_hit {
                                 (false, None)
                             } else {
-                                let to = self.lattice(wt).nodes[sink as usize].state();
-                                let pk = (
-                                    if ply_dedup {
-                                        to.base.pos_key()
-                                    } else {
-                                        to.base.key()
-                                    },
-                                    to.flipped,
-                                );
+                                let pk = self.sink_pos_key(wt, sink);
                                 let pos_hit = self.nodes[wt as usize]
                                     .cache
                                     .as_ref()
@@ -8218,31 +8685,13 @@ impl Tier1 {
                                 let dup = match pos_hit {
                                     None => false,
                                     Some(c) => {
-                                        let same = if ply_dedup {
-                                            self.nodes[c as usize]
-                                                .state
-                                                .base
-                                                .state
-                                                .same_position(&to.base.state)
-                                        } else {
-                                            self.nodes[c as usize].state.base.state
-                                                == to.base.state
-                                        };
-                                        if same {
+                                        if self.child_matches_sink(wt, c, sink) {
                                             true
                                         } else {
-                                            self.nodes[wt as usize].children.iter().any(|&x| {
-                                                let cn = &self.nodes[x as usize];
-                                                cn.state.flipped == to.flipped
-                                                    && if ply_dedup {
-                                                        cn.state
-                                                            .base
-                                                            .state
-                                                            .same_position(&to.base.state)
-                                                    } else {
-                                                        cn.state.base.state == to.base.state
-                                                    }
-                                            })
+                                            self.nodes[wt as usize]
+                                                .children
+                                                .iter()
+                                                .any(|&x| self.child_matches_sink(wt, x, sink))
                                         }
                                     }
                                 };
@@ -8251,7 +8700,7 @@ impl Tier1 {
                         };
                         if fresh && self.core_pool_ref(wt).is_some() {
                             let to = self.lattice(wt).nodes[sink as usize].state();
-                            let pk = pos_key.unwrap_or_else(|| self.state_pos_key(to));
+                            let pk = pos_key.unwrap_or_else(|| self.sink_pos_key(wt, sink));
                             pos_key = Some(pk);
                             if self.core_pool_contains_at(wt, sink, to, pk) {
                                 fresh = false;
@@ -8271,10 +8720,7 @@ impl Tier1 {
                                 let (cnt_c, n_c, r_c) = self.node_core_stats(wt, core.core_key);
                                 let cap_c = self.core_pool_cap_for(n_c, r_c);
                                 if cnt_c >= cap_c {
-                                    let pk = pos_key.unwrap_or_else(|| {
-                                        let to = self.lattice(wt).nodes[sink as usize].state();
-                                        self.state_pos_key(to)
-                                    });
+                                    let pk = pos_key.unwrap_or_else(|| self.sink_pos_key(wt, sink));
                                     self.core_pool_park_at(
                                         wt,
                                         CorePoolCand {
@@ -8379,11 +8825,35 @@ impl Tier1 {
                 }
                 return Ok(Need1::Done);
             }
+            if nd.is_chance {
+                let k_len = nd.children.len();
+                if k_len == 0 {
+                    bail!("chance node {t} has no world children");
+                }
+                let start_rr = (nd.chance_rr as usize) % k_len;
+                let mut best_wk = nd.children[start_rr];
+                let mut best_n = self.nodes[best_wk as usize].n;
+                for off in 1..k_len {
+                    let wk = nd.children[(start_rr + off) % k_len];
+                    let wn = self.nodes[wk as usize].n;
+                    if wn < best_n {
+                        best_n = wn;
+                        best_wk = wk;
+                    }
+                }
+                self.nodes[t as usize].chance_rr = self.nodes[t as usize].chance_rr.wrapping_add(1);
+                self.virtual_loss(best_wk, 1.0);
+                vis.path.push(best_wk);
+                continue;
+            }
             if nd.lattice.is_none() {
-                crate::lattice::T1_LATTICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                T1_LATTICES.fetch_add(1, AtomicOrdering::Relaxed);
                 let mut l = if t == 0 {
                     let mut rl = Lattice::new(nd.state.clone())?;
                     rl.set_root_lattice(true);
+                    if !self.root_spell_worlds.is_empty() {
+                        rl.set_spell_worlds(self.root_spell_worlds.clone(), true);
+                    }
                     rl
                 } else {
                     let mut il = Lattice::new_unpooled(nd.state.clone())?;
@@ -8697,8 +9167,14 @@ impl Tier1 {
                             let eo = eval.expand(&[ereq])?.pop().expect("one output");
                             self.lattice_mut(t).feed_energy(n, eo.energy);
                         }
-                        let o = eval.value1(self.lattice(t).nodes[n as usize].state())?;
-                        self.feed_sink_value(t, n, &o);
+                        self.ensure_sink_worlds(t, n);
+                        let outs = {
+                            let ws = self.sink_value_states(t, n);
+                            let refs: Vec<&StepState> = ws.iter().collect();
+                            let trs = vec![keep_sink_trunks_at(t == 0); refs.len()];
+                            eval.submit_with_trunks(&[], &refs, &trs)?.wait()?.1
+                        };
+                        self.feed_sink_value_multi(t, n, &outs);
                     }
                 }
                 self.ingest_core_pool_burst();
@@ -8736,12 +9212,23 @@ impl Tier1 {
                             self.lattice_mut(t).feed_energy(n, eo.energy);
                             self.invalidate_en_if_child(t, n);
                         }
-                        let o = eval.value1(&self.lattice(t).nodes[n as usize].state())?;
-                        self.feed_sink_value(t, n, &o);
+                        self.ensure_sink_worlds(t, n);
+                        let outs = {
+                            let ws = self.sink_value_states(t, n);
+                            let refs: Vec<&StepState> = ws.iter().collect();
+                            let trs = vec![keep_sink_trunks_at(t == 0); refs.len()];
+                            eval.submit_with_trunks(&[], &refs, &trs)?.wait()?.1
+                        };
+                        self.feed_sink_value_multi(t, n, &outs);
                     }
                     Need1::NodeValue { t } => {
-                        let o = eval.value1(&self.nodes[t as usize].state)?;
-                        self.feed_node_value(t, &o);
+                        let outs = {
+                            let mut refs = Vec::new();
+                            let mut trs = Vec::new();
+                            self.push_node_value_states(t, &mut refs, &mut trs);
+                            eval.submit_with_trunks(&[], &refs, &trs)?.wait()?.1
+                        };
+                        self.feed_node_value_multi(t, &outs);
                     }
                     Need1::Done => break,
                     Need1::Wait => bail!("a lone visit waited on itself"),
@@ -8986,6 +9473,11 @@ impl Tier1 {
             } else {
                 Vec::new()
             };
+            for r in &reqs {
+                if let R::Sink(t, n) = *r {
+                    self.ensure_sink_worlds(t, n);
+                }
+            }
             let async_eval = self.params.async_eval;
             let (res, n_rows0, n_rows1, t_eval) = {
                 let mut ex = Vec::with_capacity(slot_ranges.len() + decls.len());
@@ -9004,13 +9496,15 @@ impl Tier1 {
                             });
                         }
                         R::Sink(t, n) => {
-                            states.push(self.lattice(t).nodes[n as usize].state());
-                            state_trunks.push(keep_sink_trunks_at(t == 0));
+                            let need_tr = keep_sink_trunks_at(t == 0);
+                            for st in self.sink_value_states(t, n) {
+                                states.push(st);
+                                state_trunks.push(need_tr);
+                            }
                         }
                         R::Energy(_, _) => {}
                         R::Node(t) => {
-                            states.push(&self.nodes[t as usize].state);
-                            state_trunks.push(true);
+                            self.push_node_value_states(t, &mut states, &mut state_trunks);
                         }
                     }
                 }
@@ -9411,6 +9905,11 @@ impl Tier1 {
         } else {
             Vec::new()
         };
+        for r in &reqs {
+            if let R::Sink(t, n) = *r {
+                self.ensure_sink_worlds(t, n);
+            }
+        }
         let (p, n_rows0, n_rows1) = {
             let mut ex = Vec::with_capacity(slots.len());
             let mut states = Vec::new();
@@ -9427,13 +9926,15 @@ impl Tier1 {
                         });
                     }
                     R::Sink(t, n) => {
-                        states.push(self.lattice(t).nodes[n as usize].state());
-                        state_trunks.push(keep_sink_trunks_at(t == 0));
+                        let need_tr = keep_sink_trunks_at(t == 0);
+                        for st in self.sink_value_states(t, n) {
+                            states.push(st);
+                            state_trunks.push(need_tr);
+                        }
                     }
                     R::Energy(_, _) => {}
                     R::Node(t) => {
-                        states.push(&self.nodes[t as usize].state);
-                        state_trunks.push(true);
+                        self.push_node_value_states(t, &mut states, &mut state_trunks);
                     }
                 }
             }
@@ -9475,16 +9976,16 @@ impl Tier1 {
             self.lattice_mut(*t).feed_energy(*n, o.energy);
             self.invalidate_en_if_child(*t, *n);
         }
-        let tf = std::time::Instant::now();
-        let (mut e, mut v) = (outs.iter(), vals.iter());
+        let tf = Instant::now();
+        let mut e = outs.iter();
+        let mut vpos = 0usize;
         if self.params.par_lattice >= 2 {
             // `plat=W`: feed each lattice's outputs on a worker thread (in request order within the lattice)
             enum F<'a> {
-                X(u32, &'a crate::lattice::ExpandOut),
-                V(u32, &'a ValueOut),
+                X(u32, &'a ExpandOut),
+                V(u32, &'a [ValueOut]),
             }
-            let mut by_lat: std::collections::HashMap<u32, Vec<F>> =
-                std::collections::HashMap::new();
+            let mut by_lat: HashMap<u32, Vec<F>> = HashMap::new();
             let mut nodes_v = Vec::new();
             for r in reqs {
                 match r {
@@ -9492,13 +9993,20 @@ impl Tier1 {
                         .entry(t)
                         .or_default()
                         .push(F::X(n, e.next().expect("an output"))),
-                    R::Sink(t, n) => by_lat
-                        .entry(t)
-                        .or_default()
-                        .push(F::V(n, v.next().expect("a value"))),
+                    R::Sink(t, n) => {
+                        let cnt = self.sink_value_count(t, n);
+                        let slice = &vals[vpos..vpos + cnt];
+                        vpos += cnt;
+                        by_lat.entry(t).or_default().push(F::V(n, slice));
+                    }
                     R::Energy(0, n) => self.mark_burst_screen_done(n),
                     R::Energy(_, _) => {}
-                    R::Node(t) => nodes_v.push((t, v.next().expect("a value"))),
+                    R::Node(t) => {
+                        let cnt = self.node_value_count(t);
+                        let slice = &vals[vpos..vpos + cnt];
+                        vpos += cnt;
+                        nodes_v.push((t, slice));
+                    }
                 }
             }
             let w = self.params.par_lattice as usize;
@@ -9512,7 +10020,7 @@ impl Tier1 {
                     )
                 })
                 .collect();
-            jobs.sort_by_key(|j| std::cmp::Reverse(j.2.len()));
+            jobs.sort_by_key(|j| Reverse(j.2.len()));
             let nc = w.min(jobs.len()).max(1);
             let mut chunks: Vec<Vec<(u32, Box<Lattice>, Vec<F>)>> =
                 (0..nc).map(|_| Vec::new()).collect();
@@ -9525,7 +10033,7 @@ impl Tier1 {
                     for f in fs {
                         match f {
                             F::X(n, o) => l.feed_expand(n, o),
-                            F::V(n, o) => l.feed_value(n, o),
+                            F::V(n, o) => l.feed_value_multi(n, o),
                         }
                     }
                     out.push((t, l));
@@ -9534,23 +10042,22 @@ impl Tier1 {
             } else {
                 let p0 = self.params.clone();
                 lat_pool(w).install(|| {
-                    use rayon::prelude::*;
                     let hs: Vec<Vec<(u32, Box<Lattice>)>> = chunks
                         .into_par_iter()
                         .map(|chunk| {
                             let p = &p0;
                             {
-                                crate::steps::set_no_handoff_tl(p.no_handoff);
-                                crate::steps::set_dp_tl(p.dp);
-                                crate::lattice::set_spawn_inherit_tl(p.spawn_inherit);
-                                crate::lattice::set_nnue_walk_tl(p.nnue_walk);
+                                set_no_handoff_tl(p.no_handoff);
+                                set_dp_tl(p.dp);
+                                set_spawn_inherit_tl(p.spawn_inherit);
+                                set_nnue_walk_tl(p.nnue_walk);
                                 set_t1_nnue_tl(p.t1_nnue);
                                 let mut out = Vec::new();
                                 for (t, mut l, fs) in chunk {
                                     for f in fs {
                                         match f {
                                             F::X(n, o) => l.feed_expand(n, o),
-                                            F::V(n, o) => l.feed_value(n, o),
+                                            F::V(n, o) => l.feed_value_multi(n, o),
                                         }
                                     }
                                     out.push((t, l));
@@ -9566,16 +10073,26 @@ impl Tier1 {
                 self.nodes[t as usize].lattice = Some(l);
             }
             for (t, o) in nodes_v {
-                self.feed_node_value(t, o);
+                self.feed_node_value_multi(t, o);
             }
         } else {
             for r in reqs {
                 match r {
                     R::Expand(t, n) => self.feed_expand(t, n, e.next().expect("an output")),
-                    R::Sink(t, n) => self.feed_sink_value(t, n, v.next().expect("a value")),
+                    R::Sink(t, n) => {
+                        let cnt = self.sink_value_count(t, n);
+                        let slice = &vals[vpos..vpos + cnt];
+                        vpos += cnt;
+                        self.feed_sink_value_multi(t, n, slice);
+                    }
                     R::Energy(0, n) => self.mark_burst_screen_done(n),
                     R::Energy(_, _) => {}
-                    R::Node(t) => self.feed_node_value(t, v.next().expect("a value")),
+                    R::Node(t) => {
+                        let cnt = self.node_value_count(t);
+                        let slice = &vals[vpos..vpos + cnt];
+                        vpos += cnt;
+                        self.feed_node_value_multi(t, slice);
+                    }
                 }
             }
         }
@@ -10691,6 +11208,14 @@ impl Tier1 {
         let nd = &self.nodes[t as usize];
         if let Some(v) = nd.terminal {
             return f64::from(v);
+        }
+        if nd.is_chance && !nd.children.is_empty() {
+            let sum: f64 = nd
+                .children
+                .iter()
+                .map(|&c| edge_v(self.nodes[c as usize].same_side, self.filtered_max(c, m)))
+                .sum();
+            return (sum / (nd.children.len() as f64)).clamp(0.0, 1.0);
         }
         let best = nd
             .children
@@ -12583,6 +13108,9 @@ mod tests {
                 synth_necro_checked: false,
                 synth_resign_checked: false,
                 pending_synth: Vec::new(),
+                is_chance: false,
+                world_idx: 0,
+                chance_rr: 0,
             };
             nd.n = 1;
             let id = t.nodes.len() as u32;
@@ -14720,6 +15248,9 @@ mod tests {
                     synth_necro_checked: false,
                     synth_resign_checked: false,
                     pending_synth: Vec::new(),
+                    is_chance: false,
+                    world_idx: 0,
+                    chance_rr: 0,
                 });
                 t.nodes[0].children.push(id);
             }
@@ -15192,6 +15723,9 @@ mod tests {
                     synth_necro_checked: false,
                     synth_resign_checked: false,
                     pending_synth: Vec::new(),
+                    is_chance: false,
+                    world_idx: 0,
+                    chance_rr: 0,
                 });
                 t.nodes[0].children.push(id);
             }
@@ -15708,6 +16242,9 @@ mod tests {
                     synth_necro_checked: false,
                     synth_resign_checked: false,
                     pending_synth: Vec::new(),
+                    is_chance: false,
+                    world_idx: 0,
+                    chance_rr: 0,
                 });
                 t.nodes[0].children.push(id);
             }
@@ -17706,5 +18243,319 @@ mod stall_fix_tests {
                 t1.root_value()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod spell_chance_node_tests {
+    use std::sync::Arc;
+
+    use anyhow::Result;
+
+    use super::{edge_v, T1Params, Tier1};
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut};
+    use crate::map::{idx, rot, NUM_CELLS};
+    use crate::spells::{SpellColdState, SpellId, SpellState, NUM_SPELLS, WAVE1_SPELL_MASK};
+    use crate::steps::{Stage, StepState};
+    use crate::turn::realize;
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+
+    fn make_spell_duel_base(mana: i8) -> MinionsState {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 2;
+        s.spawn_locked = false;
+        s.money = [0, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp = SpellState::empty_hands(WAVE1_SPELL_MASK, true, 0x1010_2020_3030_4040);
+        sp.mana = mana;
+        sp.cold_mut().hands[0][SpellId::Shield.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Weaken.index()] = 1;
+        sp.cold_mut().hands[1][SpellId::Drain.index()] = 1;
+        sp.cold_mut().offered = None;
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+        s
+    }
+
+    fn make_signature_worlds(base: &MinionsState) -> Vec<Arc<SpellColdState>> {
+        let sigs = [
+            SpellId::Shield,
+            SpellId::Weaken,
+            SpellId::Drain,
+            SpellId::FreezeRay,
+        ];
+        let base_cold = &base.spells.as_deref().unwrap().cold;
+        sigs.iter()
+            .enumerate()
+            .map(|(k, &sig)| {
+                let mut c = (**base_cold).clone();
+                c.hands[1] = [0; NUM_SPELLS];
+                c.hands[1][sig.index()] = 1;
+                c.deck_seed = 0x9000_0000_0000_0001u64
+                    .wrapping_add((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                Arc::new(c)
+            })
+            .collect()
+    }
+
+    /// Deterministic mock evaluator where:
+    /// - Staying at `(1, 1)` (`hedge`) gives opponent `v_opp = 0.40` in ALL 4 worlds (`Q_mover = 0.60`),
+    ///   and at depth 2 opponent has responses giving mover `0.62` (`v_opp = 0.38`) vs `0.55` (`v_opp = 0.45`),
+    ///   so opponent maximizes per world via `backup_p = 16` toward `V_opp ≈ 0.45` (`Q_mover ≈ 0.55`).
+    /// - Moving away from `(1, 1)` (`risky`) gives opponent `0.05` (`Q_mover = 0.95`) in world 0 (Shield)
+    ///   and `0.85` (`Q_mover = 0.15`) in worlds 1, 2, 3 (`Q_mover_mean = 0.35`, whereas `p = 16` would be `~0.87`).
+    struct HedgingMockEval {
+        root_turn: u16,
+    }
+
+    impl HedgingMockEval {
+        fn world_of_opp_hand(st: &StepState) -> usize {
+            let Some(sp) = st.base.spells.as_deref() else {
+                return 0;
+            };
+            let h = &sp.cold.hands[0];
+            if h[SpellId::Shield.index()] > 0 {
+                0
+            } else if h[SpellId::Weaken.index()] > 0 {
+                1
+            } else if h[SpellId::Drain.index()] > 0 {
+                2
+            } else {
+                3
+            }
+        }
+    }
+
+    impl LatticeEval for HedgingMockEval {
+        fn both(&self, reqs: &[ExpandReq<'_>], states: &[&StepState]) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let outs = reqs
+                .iter()
+                .map(|r| {
+                    let n = r.slots.len();
+                    ExpandOut {
+                        value: 0.5,
+                        logits: vec![0.0; n],
+                        values: vec![0.5; n],
+                        trunk: None,
+                        energy: 0.0,
+                    }
+                })
+                .collect();
+            let vals = states
+                .iter()
+                .map(|s| {
+                    let v = if s.base.turn == self.root_turn {
+                        0.5
+                    } else if s.flipped {
+                        // Depth 1 (opponent to move): mover's stayed necromancer sits at `rot(idx(1, 1))`.
+                        let stay_cell = rot(usize::from(idx(1, 1)));
+                        let is_hedge = s.base.cells[stay_cell] == encode_cell(1, Unit::NECROMANCER);
+                        if is_hedge {
+                            0.40
+                        } else if Self::world_of_opp_hand(s) == 0 {
+                            0.05
+                        } else {
+                            0.85
+                        }
+                    } else {
+                        // Depth 2 (mover to move after opponent's response):
+                        // mover's stayed necromancer sits at `idx(1, 1)`, opponent's at `idx(8, 8)`.
+                        let is_hedge =
+                            s.base.cells[idx(1, 1) as usize] == encode_cell(0, Unit::NECROMANCER);
+                        if is_hedge {
+                            let opp_stayed = s.base.cells[idx(8, 8) as usize]
+                                == encode_cell(1, Unit::NECROMANCER);
+                            if opp_stayed {
+                                0.62 // opp POV = 0.38
+                            } else {
+                                0.55 // opp POV = 0.45 (better for opponent!)
+                            }
+                        } else {
+                            // Keep risky worlds' depth-2 consistent with their depth-1 payoffs.
+                            let opp_hand = &s.base.spells.as_deref().unwrap().cold.hands[1];
+                            if opp_hand[SpellId::Shield.index()] > 0 {
+                                0.95
+                            } else {
+                                0.15
+                            }
+                        }
+                    };
+                    ValueOut { v, trunk: None }
+                })
+                .collect();
+            Ok((outs, vals))
+        }
+    }
+
+    #[test]
+    fn spell_chance_node_unweighted_mean_beats_world_specific_under_backup_p16_and_zero_survival_bias() {
+        // 1. Verify PreDoneSpellSink::realize_for_spell_world matches full `realize()` bit-for-bit
+        //    across K=4 worlds INCLUDING S2_DEBT random discard and Offer-2 draw!
+        let debt_base = make_spell_duel_base(-1);
+        let debt_worlds = debt_base.sample_spell_worlds(4, 0xFACE_B00C);
+        let debt_root = debt_base.with_spell_cold(&debt_worlds[0]);
+        let mut cur = StepState::begin(&debt_root, 77);
+        while cur.base.turn == debt_base.turn && cur.stage != Stage::Terminal {
+            if cur.stage.is_joint_stage() {
+                let opts = cur.spell_options();
+                let (ch, cell) = opts[0];
+                cur = cur.spell_child(ch, cell);
+            } else {
+                let opts = cur.options();
+                cur = cur.child(opts[0]);
+            }
+        }
+        assert!(cur.has_pre_done(), "completed spell turn sink must capture pre_done");
+        let spec = *cur.done();
+        for (wi, world) in debt_worlds.iter().enumerate() {
+            let fast = cur.realize_for_spell_world(world, false);
+            let full = realize(&debt_base.with_spell_cold(world), &spec).next;
+            let full_canon = if full.side == 1 { full.rotated() } else { full };
+            assert_eq!(
+                fast.base.state, full_canon,
+                "realize_for_spell_world must be bit-identical to full realize() in world {wi}"
+            );
+        }
+
+        // 2. Test Tier1 root chance-node routing with backup_p = 16.0 and K = 4 worlds.
+        let base = make_spell_duel_base(0);
+        let worlds = make_signature_worlds(&base);
+        let root_state = base.with_spell_cold(&worlds[0]);
+        let st = StepState::begin(&root_state, 42);
+        let eval = HedgingMockEval {
+            root_turn: base.turn,
+        };
+
+        let mut params = T1Params::default();
+        params.spells_det_k = 4;
+        params.backup_p = 16.0;
+        params.pw_c = 12.0;
+        params.pw_alpha = 0.5;
+        params.ply_dedup = true;
+        params.t2_take = true;
+
+        // 2a. Zero survival bias at n = 1: run just enough visits to create the first root children
+        //     and verify every chance node ALREADY has all 4 worlds evaluated with exact p=1 mean.
+        let mut t_early = Tier1::new(st.clone(), params.clone());
+        t_early.set_root_spell_worlds(worlds.clone());
+        t_early.run_inflight(&eval, 6, 1).unwrap();
+        assert!(!t_early.nodes[0].children.is_empty());
+        for &cid in &t_early.nodes[0].children {
+            let cn = &t_early.nodes[cid as usize];
+            assert!(cn.is_chance, "root spell turn child must be a chance node");
+            assert!(cn.same_side, "chance node keeps mover perspective (single flip at root->w_k)");
+            assert_eq!(cn.children.len(), 4, "chance node must pre-create all K=4 world children");
+            for (wi, &wk) in cn.children.iter().enumerate() {
+                let wn = &t_early.nodes[wk as usize];
+                assert_eq!(wn.world_idx, wi as u16);
+                assert!(!wn.same_side, "opponent world child flips side exactly once");
+                assert!(wn.n >= 1, "zero survival bias: every world must have n >= 1 at creation");
+            }
+            let expected_mean: f64 = cn
+                .children
+                .iter()
+                .map(|&wk| edge_v(t_early.nodes[wk as usize].same_side, t_early.nodes[wk as usize].q()))
+                .sum::<f64>()
+                / 4.0;
+            assert!(
+                (cn.q_for_parent() - expected_mean).abs() < 1e-6,
+                "chance node Q={} must equal exact unweighted p=1 mean {}",
+                cn.q_for_parent(),
+                expected_mean
+            );
+        }
+
+        // 2b. Full search with backup_p = 16.0 and concurrent inflight=4:
+        //     hedging action (Q ≈ 0.55..0.60) MUST beat risky world-0 action (Q ≈ 0.35),
+        //     opponent maximizes per world, visits stratify across worlds, and Trap 3 separates worlds.
+        let mut t1 = Tier1::new(st, params);
+        t1.set_root_spell_worlds(worlds);
+        t1.run_inflight(&eval, 80, 4).unwrap();
+
+        let mut hedge_cid = None;
+        let mut risky_cids = Vec::new();
+        let stay_cell_rot = rot(usize::from(idx(1, 1)));
+        for &cid in &t1.nodes[0].children {
+            let cn = &t1.nodes[cid as usize];
+            assert!(cn.is_chance);
+            assert_eq!(cn.children.len(), 4);
+            let exact_mean: f64 = cn
+                .children
+                .iter()
+                .map(|&wk| t1.nodes[wk as usize].q_for_parent())
+                .sum::<f64>()
+                / 4.0;
+            assert!(
+                (cn.q_for_parent() - exact_mean).abs() < 1e-6,
+                "chance node must ALWAYS equal unweighted mean even under backup_p=16: got {} vs {}",
+                cn.q_for_parent(),
+                exact_mean
+            );
+            // Stratified round-robin routing keeps all K worlds within <= 1 visit of each other.
+            let min_wn = cn.children.iter().map(|&wk| t1.nodes[wk as usize].n).min().unwrap();
+            let max_wn = cn.children.iter().map(|&wk| t1.nodes[wk as usize].n).max().unwrap();
+            assert!(
+                max_wn - min_wn <= 1,
+                "chance node world visits must stay stratified within 1: min={min_wn} max={max_wn}"
+            );
+            if cn.state.base.cells[stay_cell_rot] == encode_cell(1, Unit::NECROMANCER) {
+                hedge_cid = Some(cid);
+            } else {
+                risky_cids.push(cid);
+            }
+        }
+        let hedge_id = hedge_cid.expect("hedging stay action must be discovered");
+        assert!(!risky_cids.is_empty(), "risky move actions must be discovered");
+        let q_hedge = t1.nodes[hedge_id as usize].q_for_parent();
+        let best_risky_q = risky_cids
+            .iter()
+            .map(|&c| t1.nodes[c as usize].q_for_parent())
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            q_hedge > 0.50 && best_risky_q < 0.40 && q_hedge > best_risky_q + 0.15,
+            "hedging action (Q={q_hedge:.4}) must decisively beat risky action (Q={best_risky_q:.4}) under backup_p=16"
+        );
+        assert_eq!(
+            t1.best_child(),
+            Some(hedge_id),
+            "best_child must select hedging action over world-specific risky action"
+        );
+
+        // Verify opponent maximizes via backup_p=16 inside each expanded world of the hedging action.
+        let mut saw_opp_max = false;
+        for &wk in &t1.nodes[hedge_id as usize].children {
+            let wn = &t1.nodes[wk as usize];
+            if wn.children.len() >= 2 {
+                assert!(
+                    wn.pm.is_some(),
+                    "expanded opponent world node must maintain backup_p=16 power-mean"
+                );
+                assert!(
+                    wn.q() > 0.41,
+                    "opponent in world {} must maximize toward 0.45 response (got {})",
+                    wn.world_idx,
+                    wn.q()
+                );
+                saw_opp_max = true;
+            }
+        }
+        assert!(saw_opp_max, "at least one opponent world under hedge must expand >= 2 responses");
+
+        // Trap 3: ply_dedup keys distinct world_idx values distinctly even for identical StepStates.
+        let sample_st = t1.nodes[t1.nodes[hedge_id as usize].children[0] as usize].state.clone();
+        assert_ne!(
+            t1.state_pos_key_world(&sample_st, 0),
+            t1.state_pos_key_world(&sample_st, 1),
+            "Trap 3: distinct world_idx must never alias in ply_dedup"
+        );
     }
 }

@@ -38,6 +38,7 @@ fi
 export MINIONS_N=10
 export SPELLS_WAVE=${SPELLS_WAVE:-6}
 export SPELLS_DET_K=${SPELLS_DET_K:-${SPELL_DETS_EVAL:-4}}
+export SPELLS_SP_DET_K=${SPELLS_SP_DET_K:-4}
 export OOM_ADJ=${OOM_ADJ:-300}
 export TMPDIR="${TMPDIR:-$D/tmp}"
 
@@ -47,6 +48,10 @@ if ! [[ "$SPELLS_WAVE" =~ ^[1-6]$ ]]; then
 fi
 if ! [[ "$SPELLS_DET_K" =~ ^[1-9][0-9]*$ ]]; then
   echo "ERROR: SPELLS_DET_K must be a positive integer (got '$SPELLS_DET_K')" >&2
+  exit 1
+fi
+if ! [[ "$SPELLS_SP_DET_K" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: SPELLS_SP_DET_K must be a positive integer (got '$SPELLS_SP_DET_K')" >&2
   exit 1
 fi
 
@@ -188,12 +193,13 @@ fi
 export T2_RECORDS="${T2_RECORDS:---target-t1 $TARGET_T1 --rooted-frac 1.0 --rooted-per-t1 $ROOTED_PER_T1 --rooted-secs 0 --rooted-min $ROOTED_MIN --rooted-n $ROOTED_N --rooted-budget $ROOTED_BUDGET --rooted-tasks $ROOTED_TASKS --rooted-inflight $ROOTED_INFLIGHT$ROOTED_EXTRA}"
 
 # Search recipe (qprp2 + validated board10 upgrades; '+' inside t1x= for steps-match)
+T2_PRIOR_FLOOR=${T2_PRIOR_FLOOR:-0.02}
 if [ "${SEARCH:-qprp2}" = qprp2 ]; then
-  SEARCH_FLAGS_DEFAULT="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take"
+  SEARCH_FLAGS_DEFAULT="--quick --quick-visited-plain --reuse-p 0.25 --reuse-level 2 --t2-take --t2-prior-floor $T2_PRIOR_FLOOR"
   SEARCH_SPEC="quickp:"
   SEARCH_T1X="+rp=0.25+rl=2+take=1"
 else
-  SEARCH_FLAGS_DEFAULT="--t2-take"
+  SEARCH_FLAGS_DEFAULT="--t2-take --t2-prior-floor $T2_PRIOR_FLOOR"
   SEARCH_SPEC=""
   SEARCH_T1X="+take=1"
 fi
@@ -908,7 +914,7 @@ while [ ! -f "$D/STOP" ]; do
       --n1 "${N1:-800}" --n2 "${N2:-20}" $T2_RECORDS --lview --value-prior-tau "$VPRIOR" \
       --arb-roster --roster-mix "$ROSTER_MIX" --necro-mix "$NECRO_MIX" \
       --adv-necro-sel --necro-pick-start-prob "$NECRO_PICK_START_PROB" \
-      --spells-wave "$SPELLS_WAVE" $GEN_FLAGS $(curr_flags) $SEARCH_FLAGS > "$D/data/gens$gen.log" 2>&1
+      --spells-wave "$SPELLS_WAVE" --spells-det-k "${SPELLS_SP_DET_K:-4}" $GEN_FLAGS $(curr_flags) $SEARCH_FLAGS > "$D/data/gens$gen.log" 2>&1
     st=$?
     ls "$D/data/gens$gen/t2/chunk_"*.bin > /dev/null 2>&1 && [ "$st" = 0 ] && break
     echo "generation failed (status $st, try $try)"; tail -5 "$D/data/gens$gen.log"

@@ -1020,6 +1020,8 @@ pub struct GenConfig {
     pub necro_used_sample_prob: f64,
     /// Spell Era wave (`0` = off / legacy v1 `s36`, `1..=6` = Waves 1..=6 + v2 binary records; `6` = Full 46 `s50/k104/d20`).
     pub spells_wave: u8,
+    /// Paired-CRN PIMC root determinization count `K` for Spell Era self-play & rooted T2 (`1` = legacy single-world).
+    pub spells_det_k: usize,
 }
 
 impl GenConfig {
@@ -4407,6 +4409,11 @@ impl Worker<'_> {
     fn t1_params(&self) -> T1Params {
         let mut p = self.cfg.t1.clone();
         p.fv2_root_energy = true;
+        p.spells_det_k = if self.cfg.spells_wave >= 1 {
+            self.cfg.spells_det_k.max(1)
+        } else {
+            1
+        };
         if self.cfg.keep_tree_protect_top > 0 {
             p.keep_tree_protect_top = self.cfg.keep_tree_protect_top;
         }
@@ -4468,15 +4475,30 @@ impl Worker<'_> {
     }
 
     fn search(&mut self, s: StepState, mut lat: Option<Box<Lattice>>) -> Task {
-        let (real_state, mut s) = if s.base.spells_enabled {
+        let (real_state, mut s, root_worlds) = if s.base.spells_enabled {
             let real = s.real_base();
             let det_seed: u64 = self.rng.gen();
-            let det_real = real.determinize_for_mover(det_seed);
-            let det_step = StepState::begin_after(&det_real, s.salt, *s.done());
-            lat = None;
-            (Some(real), det_step)
+            let k = self.cfg.spells_det_k.max(1);
+            if k > 1 {
+                let canon = real.canonical();
+                let worlds = canon.sample_spell_worlds(k, det_seed);
+                let det_canon = canon.with_spell_cold(&worlds[0]);
+                let det_real = if real.side == 1 {
+                    det_canon.rotated()
+                } else {
+                    det_canon
+                };
+                let det_step = StepState::begin_after(&det_real, s.salt, *s.done());
+                lat = None;
+                (Some(real), det_step, worlds)
+            } else {
+                let det_real = real.determinize_for_mover(det_seed);
+                let det_step = StepState::begin_after(&det_real, s.salt, *s.done());
+                lat = None;
+                (Some(real), det_step, Vec::new())
+            }
         } else {
-            (None, s)
+            (None, s, Vec::new())
         };
         let new_root_turn = s.base.turn;
         s.root_turn = new_root_turn;
@@ -4485,6 +4507,9 @@ impl Worker<'_> {
         }
         let full_turn = self.pcr_draw_full(&s);
         let mut t1 = Tier1::new(s, self.t1_params());
+        if !root_worlds.is_empty() {
+            t1.set_root_spell_worlds(root_worlds);
+        }
         t1.set_use_match_equity(self.use_match_equity);
         t1.set_allow_exile(self.allow_exile);
         // A lattice with taken turns (`--t2-take`) would hide the turns the
@@ -5312,6 +5337,19 @@ impl Worker<'_> {
         lat.canon_spawns = self.cfg.t1.canon_spawns;
         lat.incremental = true;
         lat.trunk = trunk;
+        if lat.start.base.spells_enabled && self.cfg.spells_det_k > 1 {
+            let seed = self.cfg.seed
+                ^ lat.start.salt
+                ^ u64::from(lat.start.base.turn).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ 0xA1A2_51E1_1D37_0001;
+            let worlds = lat
+                .start
+                .base
+                .state
+                .sample_spell_worlds(self.cfg.spells_det_k, seed);
+            let keep_sinks = self.cfg.rooted_keep > 0 && self.cfg.rank_visits > 0;
+            lat.set_spell_worlds(worlds, keep_sinks);
+        }
         Ok(lat)
     }
 
@@ -8210,17 +8248,20 @@ impl Worker<'_> {
         mut reqs: Vec<(usize, Req)>,
         mut ex_idx: Vec<usize>,
         mut val_idx: Vec<usize>,
+        mut val_counts: Vec<usize>,
         mut en_idx: Vec<usize>,
     ) {
         if self.inflight_pool.len() < 8 {
             reqs.clear();
             ex_idx.clear();
             val_idx.clear();
+            val_counts.clear();
             en_idx.clear();
             self.inflight_pool.push(InFlightBufs {
                 reqs,
                 ex_idx,
                 val_idx,
+                val_counts,
                 en_idx,
             });
         }
@@ -8240,6 +8281,7 @@ impl Worker<'_> {
         bufs.reqs.clear();
         bufs.ex_idx.clear();
         bufs.val_idx.clear();
+        bufs.val_counts.clear();
         bufs.en_idx.clear();
         let mut reqs = bufs.reqs;
         let mut i = 0;
@@ -8455,6 +8497,21 @@ impl Worker<'_> {
                 }
             }
         }
+        for &k in &val_idx {
+            let (ti, r) = reqs[k];
+            match (r, &mut tasks[ti]) {
+                (Req::T1Value { t1, n }, Task::Search { t1: s, .. }) if n != NONE => {
+                    s.ensure_sink_worlds(t1, n);
+                }
+                (
+                    Req::LatValue { n },
+                    Task::Rooted { lat, .. } | Task::Walk { lat, .. } | Task::Anchor { lat, .. },
+                ) => {
+                    lat.ensure_sink_worlds(n);
+                }
+                _ => {}
+            }
+        }
         let mut ex_reqs = Vec::with_capacity(ex_idx.len() + en_idx.len());
         for (j, &k) in ex_idx.iter().enumerate() {
             let (ti, Req::Expand { t1, n }) = reqs[k] else {
@@ -8485,31 +8542,43 @@ impl Worker<'_> {
         }
         let rooted_st = self.rooted_needs_sink_trunks();
         let mut states: Vec<&StepState> = Vec::with_capacity(val_idx.len());
+        let mut val_counts = bufs.val_counts;
+        val_counts.reserve(val_idx.len());
         self.state_trunks_buf.clear();
         for &k in &val_idx {
             let (ti, r) = reqs[k];
-            let (s, need_tr) = match (r, &tasks[ti]) {
+            let before = states.len();
+            match (r, &tasks[ti]) {
                 (Req::T1Value { t1, n }, Task::Search { t1: s, .. }) => {
                     if n == NONE {
-                        (s.nodes[t1 as usize].state(), true)
+                        s.push_node_value_states(t1, &mut states, &mut self.state_trunks_buf);
                     } else {
-                        (
-                            s.lattice(t1).nodes[n as usize].state(),
-                            keep_sink_trunks_at(t1 == 0),
-                        )
+                        let need_tr = keep_sink_trunks_at(t1 == 0);
+                        for st in s.sink_value_states(t1, n) {
+                            states.push(st);
+                            self.state_trunks_buf.push(need_tr);
+                        }
                     }
                 }
                 (Req::LatValue { n }, Task::Rooted { lat, .. }) => {
-                    (lat.nodes[n as usize].state(), rooted_st)
+                    for st in lat.sink_value_states(n) {
+                        states.push(st);
+                        self.state_trunks_buf.push(rooted_st);
+                    }
                 }
                 (Req::LatValue { n }, Task::Walk { lat, .. } | Task::Anchor { lat, .. }) => {
-                    (lat.nodes[n as usize].state(), false)
+                    for st in lat.sink_value_states(n) {
+                        states.push(st);
+                        self.state_trunks_buf.push(false);
+                    }
                 }
-                (Req::EvenBidValue, Task::EvenBid { probe_state, .. }) => (probe_state, false),
+                (Req::EvenBidValue, Task::EvenBid { probe_state, .. }) => {
+                    states.push(probe_state);
+                    self.state_trunks_buf.push(false);
+                }
                 _ => unreachable!("request and task disagree"),
-            };
-            states.push(s);
-            self.state_trunks_buf.push(need_tr);
+            }
+            val_counts.push(states.len() - before);
         }
         // Skip empty `eval.submit(&[], &[])` (either all work is held in `deferred`, or all
         // tasks completed on CPU/drain). Signal `idle` when work is waiting in `deferred`.
@@ -8522,6 +8591,7 @@ impl Worker<'_> {
                 reqs,
                 ex_idx,
                 val_idx,
+                val_counts,
                 en_idx,
                 kids: 0,
                 idle: !deferred.is_empty(),
@@ -8539,6 +8609,7 @@ impl Worker<'_> {
             reqs,
             ex_idx,
             val_idx,
+            val_counts,
             en_idx,
             kids,
             idle: false,
@@ -8552,12 +8623,13 @@ impl Worker<'_> {
             reqs,
             ex_idx,
             val_idx,
+            val_counts,
             en_idx,
             kids,
             idle,
         } = f;
         if idle || (ex_idx.is_empty() && val_idx.is_empty() && en_idx.is_empty()) {
-            self.recycle_inflight(reqs, ex_idx, val_idx, en_idx);
+            self.recycle_inflight(reqs, ex_idx, val_idx, val_counts, en_idx);
             return Ok(());
         }
         let t1 = Instant::now();
@@ -8622,22 +8694,26 @@ impl Worker<'_> {
                 _ => unreachable!("energy request and task disagree"),
             }
         }
+        let mut vpos = 0usize;
         for (j, &k) in val_idx.iter().enumerate() {
+            let cnt = val_counts[j];
+            let slice = &vals[vpos..vpos + cnt];
+            vpos += cnt;
             let (ti, r) = reqs[k];
             match (r, &mut tasks[ti]) {
                 (Req::T1Value { t1, n }, Task::Search { t1: s, .. }) => {
                     if n == NONE {
-                        s.feed_node_value(t1, &vals[j]);
+                        s.feed_node_value_multi(t1, slice);
                     } else {
-                        s.feed_sink_value(t1, n, &vals[j]);
+                        s.feed_sink_value_multi(t1, n, slice);
                     }
                 }
                 (
                     Req::LatValue { n },
                     Task::Walk { lat, .. } | Task::Rooted { lat, .. } | Task::Anchor { lat, .. },
-                ) => lat.feed_value(n, &vals[j]),
+                ) => lat.feed_value_multi(n, slice),
                 (Req::EvenBidValue, Task::EvenBid { probe_val, .. }) => {
-                    *probe_val = Some(vals[j].v);
+                    *probe_val = Some(slice[0].v);
                 }
                 _ => unreachable!(),
             }
@@ -8650,8 +8726,8 @@ impl Worker<'_> {
             }
         }
         let ex_len = ex_idx.len() as u64;
-        let val_len = val_idx.len() as u64;
-        self.recycle_inflight(reqs, ex_idx, val_idx, en_idx);
+        let val_len = vpos as u64;
+        self.recycle_inflight(reqs, ex_idx, val_idx, val_counts, en_idx);
         let c = self.c;
         c.rounds.fetch_add(1, Relaxed);
         c.expansions.fetch_add(ex_len, Relaxed);
@@ -9053,15 +9129,18 @@ struct InFlightBufs {
     reqs: Vec<(usize, Req)>,
     ex_idx: Vec<usize>,
     val_idx: Vec<usize>,
+    val_counts: Vec<usize>,
     en_idx: Vec<usize>,
 }
 
 /// A submitted round: the call, and which task asked for each result.
 struct InFlight {
-    pending: crate::lattice::Pending,
+    pending: Pending,
     reqs: Vec<(usize, Req)>,
     ex_idx: Vec<usize>,
     val_idx: Vec<usize>,
+    /// Number of batched `ValueOut` rows per entry in `val_idx` (`K` for paired spell sinks, else `1`).
+    val_counts: Vec<usize>,
     /// Sink value requests that also asked for their declaration's energy
     /// (outputs after the expansions').
     en_idx: Vec<usize>,
@@ -10560,23 +10639,32 @@ fn rooted_twin() -> Option<&'static [usize]> {
 }
 
 /// Select up to `want` rooted T2 candidates, retaining 100% of `Stage::PickNecro` items
-/// FIRST (up to `want`) and then balancing the remaining budget across the 3 normal stages
-/// (`Fates`, `Moves`, `Spawns`). Returns `(selected, taken_per_stage, avail_per_stage)`.
-fn select_stage_balanced_5<T>(
+/// FIRST (up to `want`) and then balancing the remaining budget across 6 stage buckets:
+/// `[0: Fates, 1: Moves, 2: Spawns|PostCombatBoard, 3: EndDurations, 4: CardSettlement, 5: CombatSpells]`.
+/// Returns `(selected, taken_per_stage, avail_per_stage)`.
+fn select_stage_balanced_6<T>(
     items: Vec<(T, Stage)>,
     want: usize,
-) -> (Vec<T>, [usize; 5], [usize; 5]) {
+) -> (Vec<T>, [usize; 6], [usize; 6]) {
     let mut pick_necro: Vec<T> = Vec::new();
-    let mut buckets: [Vec<T>; 5] = [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut buckets: [Vec<T>; 6] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
     let mut other: Vec<T> = Vec::new();
     for (item, stage) in items {
         match stage {
             Stage::PickNecro => pick_necro.push(item),
             Stage::Fates => buckets[0].push(item),
-            Stage::Moves | Stage::CombatSpells => buckets[1].push(item),
+            Stage::Moves => buckets[1].push(item),
             Stage::Spawns | Stage::PostCombatBoard => buckets[2].push(item),
             Stage::EndDurations => buckets[3].push(item),
             Stage::CardSettlement => buckets[4].push(item),
+            Stage::CombatSpells => buckets[5].push(item),
             Stage::Terminal => other.push(item),
         }
     }
@@ -10586,14 +10674,15 @@ fn select_stage_balanced_5<T>(
         buckets[2].len(),
         buckets[3].len(),
         buckets[4].len(),
+        buckets[5].len(),
     ];
     let pn_take = pick_necro.len().min(want);
-    let mut take = [0usize; 5];
+    let mut take = [0usize; 6];
     let mut rem = want - pn_take;
     while rem > 0 {
-        let mut active = [0usize; 5];
+        let mut active = [0usize; 6];
         let mut n_active = 0usize;
-        for i in 0..5 {
+        for i in 0..6 {
             if take[i] < avail[i] {
                 active[n_active] = i;
                 n_active += 1;
@@ -10635,11 +10724,11 @@ fn select_stage_balanced<T>(
     items: Vec<(T, Stage)>,
     want: usize,
 ) -> (Vec<T>, [usize; 3], [usize; 3]) {
-    let (out, take5, avail5) = select_stage_balanced_5(items, want);
+    let (out, take6, avail6) = select_stage_balanced_6(items, want);
     (
         out,
-        [take5[0], take5[1], take5[2]],
-        [avail5[0], avail5[1], avail5[2]],
+        [take6[0], take6[1], take6[2]],
+        [avail6[0], avail6[1], avail6[2]],
     )
 }
 
@@ -10684,9 +10773,9 @@ fn rooted_phase_with(
                     .drain(..)
                     .map(|(s, k, ck, pk, sk, st, wit)| ((s, (k, ck, pk, sk), wit), st))
                     .collect();
-                let (selected, take, avail) = select_stage_balanced_5(items, want);
+                let (selected, take, avail) = select_stage_balanced_6(items, want);
                 eprintln!(
-                    "  tier-2 phase: target {want} nodes ({} per tier-1 record x {t1}) of {queued_len} queued [stage-balanced: fates {}/{}, moves {}/{}, spawns {}/{}, end_dur {}/{}, settle {}/{}]",
+                    "  tier-2 phase: target {want} nodes ({} per tier-1 record x {t1}) of {queued_len} queued [stage-balanced: fates {}/{}, moves {}/{}, spawns {}/{}, end_dur {}/{}, settle {}/{}, combat_sp {}/{}]",
                     cfg.rooted_per_t1,
                     take[0],
                     avail[0],
@@ -10698,6 +10787,8 @@ fn rooted_phase_with(
                     avail[3],
                     take[4],
                     avail[4],
+                    take[5],
+                    avail[5],
                 );
                 selected
             } else {
@@ -11253,6 +11344,7 @@ mod tests {
             necro_pick_start_prob: 0.0,
             necro_used_sample_prob: 0.0,
             spells_wave: 0,
+            spells_det_k: 1,
         }
     }
 
@@ -18193,7 +18285,7 @@ mod spells_wave1_tests {
     use super::{
         encode_mla2_record_v2, encode_mlae_record_v2, encode_msta_record_v2, generate, make_worker,
         parse_necro_mix, sample_necro_mix_for_wave, sample_necros_used_subset_for_wave,
-        sample_necros_used_subset_spells, select_stage_balanced_5, stage_code, ChunkWriter,
+        sample_necros_used_subset_spells, select_stage_balanced_6, stage_code, ChunkWriter,
         GenCounters, Task, Worker, ARB_BIN_VERSION_V2, MLA2_MAGIC, MLA2_REC_BYTES_V2, MLAE_MAGIC,
         MLAE_REC_BYTES_V2, MSTA_MAGIC, MSTA_REC_BYTES_V2,
     };
@@ -18355,7 +18447,7 @@ mod spells_wave1_tests {
         stepsp_encode_record(&dummy_view, 0.5, 0.5, 1, &mut sp_buf);
         assert_eq!(sp_buf[1], 7);
 
-        // 2. select_stage_balanced_5 routes PostCombatBoard into bucket 2 (Spawns) cleanly.
+        // 2. select_stage_balanced_6 routes PostCombatBoard into bucket 2 (Spawns) cleanly.
         let dummy_key = Key::default();
         let dummy_pk = Some(PcbNodeKey {
             mask: 0,
@@ -18380,7 +18472,7 @@ mod spells_wave1_tests {
                 Stage::CardSettlement,
             ),
         ];
-        let (picked, by_stage, picked_by_stage) = select_stage_balanced_5(items, 5);
+        let (picked, by_stage, picked_by_stage) = select_stage_balanced_6(items, 5);
         assert_eq!(picked.len(), 5);
         assert_eq!(by_stage[2], 1);
         assert_eq!(picked_by_stage[2], 1);
@@ -18577,5 +18669,34 @@ mod spells_wave1_tests {
         );
 
         let _ = remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_stage_balanced_6_gives_combat_spells_dedicated_bucket() {
+        let mut items: Vec<(usize, Stage)> = Vec::new();
+        let mut next_id = 0usize;
+        let mut push_n = |st: Stage, n: usize| {
+            for _ in 0..n {
+                items.push((next_id, st));
+                next_id += 1;
+            }
+        };
+        push_n(Stage::PickNecro, 2);
+        push_n(Stage::Fates, 10);
+        push_n(Stage::Moves, 50);
+        push_n(Stage::PostCombatBoard, 10);
+        push_n(Stage::EndDurations, 10);
+        push_n(Stage::CardSettlement, 10);
+        push_n(Stage::CombatSpells, 10);
+
+        // want = 38 => 2 PickNecro retained first + 36 split evenly across 6 buckets = 6 each!
+        let (sel, take, avail) = select_stage_balanced_6(items, 38);
+        assert_eq!(sel.len(), 38);
+        assert_eq!(avail, [10, 50, 10, 10, 10, 10]);
+        assert_eq!(
+            take,
+            [6, 6, 6, 6, 6, 6],
+            "CombatSpells must occupy its own 6th bucket undiluted by Moves"
+        );
     }
 }

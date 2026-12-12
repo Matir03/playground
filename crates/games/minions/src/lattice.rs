@@ -33,7 +33,7 @@ use std::ptr::{
     copy, copy_nonoverlapping, drop_in_place, null_mut, slice_from_raw_parts_mut, NonNull,
 };
 use std::result::Result as StdResult;
-use std::slice::{from_raw_parts, from_raw_parts_mut};
+use std::slice::{from_raw_parts, from_raw_parts_mut, from_ref};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -54,9 +54,9 @@ use crate::lview::{NET_SLOTS, NET_SLOTS_V46};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::pcb::NUM_CAT3;
 use crate::spells::{
-    DurCast, EnemyDisp, SpellId, SpellTurnSpec, TerrainOp, MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS,
-    MAX_END_TERRAIN_OPS, MAX_ENEMY_DISPS, MAX_VOLUNTARY_DISCARDS, TERRAIN_OP_NORMALIZE,
-    TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
+    DurCast, EnemyDisp, SpellColdState, SpellId, SpellTurnSpec, TerrainOp, MAX_CS_TERRAIN_OPS,
+    MAX_DUR_CASTS, MAX_END_TERRAIN_OPS, MAX_ENEMY_DISPS, MAX_VOLUNTARY_DISCARDS,
+    TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
 use crate::steps::cand_log::{
     offers as cand_log_offers, on as cand_log_on, recycle as cand_log_recycle,
@@ -3493,6 +3493,18 @@ pub struct Lattice {
     sink_lp_sum: HashMap<u32, f64, FxBuild>,
     /// Sink-only `trunk` images (stays empty = 0 bytes under `LATTICE_SINK_TRUNKS=0`).
     sink_trunks: HashMap<u32, Trunk, FxBuild>,
+    /// Optional paired-CRN PIMC spell worlds `w_0..w_{K-1}` for unbiased root sink averaging (`A1`).
+    /// Empty when `!spells_enabled` or `K <= 1` or on interior Tier-1 lattices.
+    pub spell_worlds: Vec<Arc<SpellColdState>>,
+    /// Whether `feed_value_multi` retains per-world `(states, vals, trunks)` for Tier-1 chance-node
+    /// creation (`true` on root Tier-1 lattice, `false` on `Task::Rooted`/`Walk`/`Anchor`).
+    keep_sink_worlds: bool,
+    /// Per-sink realized `K`-world states `[next(o, w_0, a), ..., next(o, w_{K-1}, a)]` (out of `LNode`).
+    pub(crate) sink_world_states: HashMap<u32, Vec<StepState>, FxBuild>,
+    /// Per-sink evaluated `K`-world child-POV values (post-`match_equity`, out of `LNode`).
+    pub(crate) sink_world_vals: HashMap<u32, Vec<f32>, FxBuild>,
+    /// Per-sink evaluated `K`-world optional trunk images (out of `LNode`).
+    pub(crate) sink_world_trunks: HashMap<u32, Vec<Option<Trunk>>, FxBuild>,
     /// Optional explicit root-depth marker for `SinkTrunks::Root` (`None` = defer to caller's `out.trunk`).
     sink_trunks_root: Option<bool>,
     /// Optional per-lattice override of [`sink_trunks_mode`] (for unit tests / explicit control).
@@ -6618,6 +6630,11 @@ impl Lattice {
             seq: 0,
             sink_lp_sum: HashMap::default(),
             sink_trunks: HashMap::default(),
+            spell_worlds: Vec::new(),
+            keep_sink_worlds: false,
+            sink_world_states: HashMap::default(),
+            sink_world_vals: HashMap::default(),
+            sink_world_trunks: HashMap::default(),
             sink_trunks_root: None,
             sink_trunks_override: None,
             post_cache_cap: 4096,
@@ -9963,6 +9980,136 @@ impl Lattice {
         node.busy = false;
         if node.value.is_none() {
             node.value = Some(v);
+        }
+        node.state_mut().clear_pre_done();
+    }
+
+    /// Configure paired-CRN PIMC spell worlds `w_0..w_{K-1}` for root sink averaging (`A1`).
+    /// When `worlds.len() <= 1` or `!self.start.base.spells_enabled`, clears paired worlds.
+    pub fn set_spell_worlds(&mut self, worlds: Vec<Arc<SpellColdState>>, keep_sinks: bool) {
+        if self.start.base.spells_enabled && worlds.len() > 1 {
+            self.spell_worlds = worlds;
+            self.keep_sink_worlds = keep_sinks;
+        } else {
+            self.spell_worlds.clear();
+            self.keep_sink_worlds = false;
+        }
+    }
+
+    /// Materialize the `K` paired-world post-turn states for sink `n` (if `spell_worlds.len() > 1`
+    /// and sink `n` ended via `SPELL_PHASE_DONE` with a `pre_done` snapshot).
+    /// Same-side resets, `PickNecro`, terminal turns, and `K <= 1` stay single-state (`len == 1`).
+    pub fn ensure_sink_worlds(&mut self, n: u32) {
+        if self.spell_worlds.len() <= 1 || self.sink_world_states.contains_key(&n) {
+            return;
+        }
+        if !self.nodes[n as usize].state().has_pre_done() {
+            return;
+        }
+        let mut ws = Vec::with_capacity(self.spell_worlds.len());
+        {
+            let sink_st = self.nodes[n as usize].state();
+            for world in &self.spell_worlds {
+                ws.push(sink_st.realize_for_spell_world(world, true));
+            }
+        }
+        self.nodes[n as usize].state_mut().clear_pre_done();
+        self.sink_world_states.insert(n, ws);
+    }
+
+    /// Slice of post-turn states to evaluate in `LatValue` for sink `n` (`K` states when paired
+    /// spell worlds were realized via [`Self::ensure_sink_worlds`], else `&[sink_state]`).
+    #[inline]
+    pub fn sink_value_states(&self, n: u32) -> &[StepState] {
+        if let Some(ws) = self.sink_world_states.get(&n) {
+            ws.as_slice()
+        } else {
+            from_ref(self.nodes[n as usize].state())
+        }
+    }
+
+    /// Number of `ValueOut` rows expected by [`Self::feed_value_multi`] for sink `n`.
+    #[inline]
+    pub fn sink_value_count(&self, n: u32) -> usize {
+        self.sink_world_states.get(&n).map_or(1, Vec::len)
+    }
+
+    /// Record sink `n`'s batched `K`-world (or single-world) `LatValue` outputs:
+    /// computes the exact unweighted arithmetic mean `(1/K) Σ_k for_root(start, next_k, mv_k)`
+    /// across all `K` paired worlds and optionally retains per-world `(states, vals, trunks)`
+    /// for Tier-1 chance-node creation.
+    pub fn feed_value_multi(&mut self, n: u32, outs: &[ValueOut]) {
+        if outs.len() == 1 && !self.sink_world_states.contains_key(&n) {
+            self.feed_value(n, &outs[0]);
+            return;
+        }
+        let Some(ws) = self.sink_world_states.get(&n) else {
+            debug_assert!(!outs.is_empty());
+            self.feed_value(n, &outs[0]);
+            return;
+        };
+        let k = ws.len();
+        debug_assert_eq!(outs.len(), k);
+        let keep_tr = self.should_keep_sink_trunk();
+        let mut sum_root = 0.0f64;
+        let mut child_vals = if self.keep_sink_worlds {
+            Vec::with_capacity(k)
+        } else {
+            Vec::new()
+        };
+        let mut child_trunks = if self.keep_sink_worlds {
+            Vec::with_capacity(k)
+        } else {
+            Vec::new()
+        };
+        for (s_k, out_k) in ws.iter().zip(outs.iter()) {
+            let mv_k = if self.use_match_equity {
+                match_equity_state(&s_k.base.state, out_k.v)
+            } else {
+                out_k.v
+            };
+            sum_root += f64::from(for_root(&self.start, s_k, mv_k));
+            if self.keep_sink_worlds {
+                child_vals.push(mv_k);
+                child_trunks.push(if keep_tr { out_k.trunk.clone() } else { None });
+            }
+        }
+        if keep_tr {
+            if let Some(tr) = outs.first().and_then(|o| o.trunk.as_ref()) {
+                self.sink_trunks.insert(n, tr.clone());
+            }
+        }
+        if self.keep_sink_worlds {
+            self.sink_world_vals.entry(n).or_insert(child_vals);
+            self.sink_world_trunks.entry(n).or_insert(child_trunks);
+        } else {
+            self.sink_world_states.remove(&n);
+        }
+        let v_mean = (sum_root / (k as f64)).clamp(0.0, 1.0) as f32;
+        let node = &mut self.nodes[n as usize];
+        node.busy = false;
+        if node.value.is_none() {
+            node.value = Some(v_mean);
+        }
+        node.state_mut().clear_pre_done();
+    }
+
+    /// Take cached paired `K`-world `(states, child_vals, child_trunks)` for sink `n` when
+    /// promoting it into a root `Tier1` chance node (`None` if single-world).
+    pub(crate) fn take_sink_worlds(
+        &mut self,
+        n: u32,
+    ) -> Option<(Vec<StepState>, Vec<f32>, Vec<Option<Trunk>>)> {
+        let states = self.sink_world_states.remove(&n)?;
+        let vals = self.sink_world_vals.remove(&n)?;
+        let trunks = self
+            .sink_world_trunks
+            .remove(&n)
+            .unwrap_or_else(|| vec![None; states.len()]);
+        if states.len() >= 2 && states.len() == vals.len() {
+            Some((states, vals, trunks))
+        } else {
+            None
         }
     }
 
@@ -19130,15 +19277,10 @@ impl Lattice {
                 r.left = 0;
             } else {
                 let stage_min = match stage {
-                    Stage::Fates => p.min_fates,
-                    Stage::Moves => p.min_moves,
-                    Stage::Spawns => p.min_spawns,
-                    Stage::Terminal
-                    | Stage::PickNecro
-                    | Stage::PostCombatBoard
-                    | Stage::CombatSpells
-                    | Stage::EndDurations
-                    | Stage::CardSettlement => 0,
+                    Stage::Fates | Stage::CardSettlement | Stage::PickNecro => p.min_fates,
+                    Stage::Moves | Stage::CombatSpells | Stage::EndDurations => p.min_moves,
+                    Stage::Spawns | Stage::PostCombatBoard => p.min_spawns,
+                    Stage::Terminal => 0,
                 };
                 let min_k = if stage_min > 0 {
                     stage_min
@@ -19146,15 +19288,10 @@ impl Lattice {
                     p.min_per_kid
                 };
                 let stage_cap = match stage {
-                    Stage::Fates => p.cap_fates,
-                    Stage::Moves => p.cap_moves,
-                    Stage::Spawns => p.cap_spawns,
-                    Stage::Terminal
-                    | Stage::PickNecro
-                    | Stage::PostCombatBoard
-                    | Stage::CombatSpells
-                    | Stage::EndDurations
-                    | Stage::CardSettlement => 0,
+                    Stage::Fates | Stage::CardSettlement | Stage::PickNecro => p.cap_fates,
+                    Stage::Moves | Stage::CombatSpells | Stage::EndDurations => p.cap_moves,
+                    Stage::Spawns | Stage::PostCombatBoard => p.cap_spawns,
+                    Stage::Terminal => 0,
                 };
                 if p.cap_rotate
                     && stage_cap > 0
@@ -31147,5 +31284,126 @@ mod spells_wave3456_lattice_tests {
             &desc_flood,
             base_terrains,
         ));
+    }
+}
+
+#[cfg(test)]
+mod spell_convergence_rooted_tests {
+    use super::{Kid, Kind, LNode, Lattice, Rooted, RootedParams};
+    use crate::game::{encode_cell, MinionsState};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::steps::{PooledState, Stage, StepState};
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+
+    fn make_synthetic_stage_lattice(
+        stage: Stage,
+        n_kids: usize,
+        salt: u64,
+        prevalued: bool,
+    ) -> Lattice {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.money = [4, 4];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(1, 1) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let st = StepState::begin(&s, salt);
+        let mut lat = Lattice::new(st.clone()).unwrap();
+        let node = &mut lat.nodes[0];
+        node.kind = Kind::Inner;
+        node.stage = stage;
+        node.prepared = true;
+        node.expanded = true;
+        node.kids.clear();
+        for k in 0..n_kids {
+            let child_id = lat.nodes.len() as u32;
+            let mut cn = LNode::new(Default::default(), PooledState::new(st.clone()), Kind::Sink);
+            cn.value = prevalued.then_some(0.5);
+            lat.nodes.push(cn);
+            lat.nodes[0].kids.push(
+                &mut lat.arena,
+                Kid {
+                    var: 0,
+                    choice: (k % 63) as u8,
+                    cell: 0,
+                    dead: false,
+                    logp: -(n_kids as f32).ln(),
+                    v: 0.5,
+                    node: child_id,
+                },
+            );
+        }
+        lat
+    }
+
+    #[test]
+    fn advance_rooted_bounds_and_cap_rotate_active_for_all_spell_stages_and_pick_necro() {
+        let params = RootedParams {
+            n: 0,
+            c2: 1.5,
+            min_per_kid: 16,
+            skip_forced: false,
+            min_fates: 4,
+            min_moves: 3,
+            min_spawns: 2,
+            cap_fates: 12,
+            cap_moves: 10,
+            cap_spawns: 8,
+            nodes_max: 0,
+            spawn_debias: false,
+            cap_rotate: true,
+            tau: 0.02,
+            mean_too: false,
+            energy_temp: 0.0,
+            inflight: 1,
+            budget: 1000,
+        };
+        let cases = [
+            (Stage::PostCombatBoard, 8usize),
+            (Stage::CombatSpells, 10usize),
+            (Stage::EndDurations, 10usize),
+            (Stage::CardSettlement, 12usize),
+            (Stage::PickNecro, 12usize),
+        ];
+        for (stage, expected_cap) in cases {
+            let mut first_kids = Vec::new();
+            for salt in 1u64..=16u64 {
+                // 1. Unvalued sinks: stops on first kid so we inspect exact todo cap + rotated kid.
+                let mut lat = make_synthetic_stage_lattice(stage, 12, salt, false);
+                let mut r = Rooted::new(0);
+                let mut needs = Vec::new();
+                let done = lat.advance_rooted(&mut r, &params, &mut needs).unwrap();
+                assert!(!done, "unvalued first sink should request Need::Value");
+                assert_eq!(
+                    r.todo.len() + r.curs.len(),
+                    expected_cap,
+                    "stage {stage:?} must cap rooted descents at {expected_cap} (todo={} curs={})",
+                    r.todo.len(),
+                    r.curs.len()
+                );
+                let first_k = r.cur_kid[0];
+                first_kids.push(first_k);
+            }
+            let first0 = first_kids[0];
+            assert!(
+                first_kids.iter().any(|&k| k != first0),
+                "cap_rotate must rotate kid order across salts for {stage:?}, got {first_kids:?}"
+            );
+
+            // 2. Prevalued sinks: runs to completion and enforces exact bounded descent count.
+            let mut lat_full = make_synthetic_stage_lattice(stage, 12, 7, true);
+            let mut r_full = Rooted::new(0);
+            let mut needs_full = Vec::new();
+            let done = lat_full
+                .advance_rooted(&mut r_full, &params, &mut needs_full)
+                .unwrap();
+            assert!(done);
+            assert_eq!(
+                lat_full.stats.descents as usize, expected_cap,
+                "stage {stage:?} total descents must equal stage_cap {expected_cap}"
+            );
+        }
     }
 }

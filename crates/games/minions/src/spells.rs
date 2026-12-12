@@ -1924,16 +1924,21 @@ impl SpellState {
     /// Settle residual negative `self.mana` for `side` by uniform random discard over the
     /// entire `hands[side]` (cantrips included, matching `game.py:9870-9899`).
     /// If `hands[side]` becomes empty while `mana < 0`, clamps `mana` to `0` (`W5`).
+    /// Uses a domain-separated local RNG stream derived from `(deck_seed, side)` without
+    /// mutating `deck_seed`, so leaving mana debt can never shift subsequent deck/offer draws.
     /// Returns the list of discarded spells (in discard order).
     pub fn settle_mana_debt_random(&mut self, side: u8) -> Vec<SpellId> {
+        const SALT_DEBT_DISCARD: u64 = 0x5E77_1E0D_EB75_A171;
         let mut discarded = Vec::new();
         if self.mana >= 0 {
             return discarded;
         }
         let s = side as usize;
         let cold = Arc::make_mut(&mut self.cold);
+        let mut debt_rng = cold.deck_seed ^ SALT_DEBT_DISCARD ^ (u64::from(side) << 56);
+        let _ = splitmix64_next(&mut debt_rng);
         while self.mana < 0 {
-            let Some(sp) = draw_weighted_from_counts(&mut cold.hands[s], &mut cold.deck_seed)
+            let Some(sp) = draw_weighted_from_counts(&mut cold.hands[s], &mut debt_rng)
             else {
                 self.mana = 0;
                 break;
@@ -2319,6 +2324,28 @@ pub fn determinize_for_mover(sp: &SpellState, mover: u8, seed: u64) -> SpellStat
         force_backed: sp.force_backed,
         cold: Arc::new(cold),
     }
+}
+
+/// Sample `k` independent paired-CRN PIMC worlds `w_0..w_{k-1} ~ μ(· | o)` for `mover`,
+/// reading strictly from [`ObservableSpellView::from_spell_state`] (zero hidden leakage).
+/// Returns an empty `Vec` when `k <= 1`.
+pub fn sample_spell_worlds_for_mover(
+    sp: &SpellState,
+    mover: u8,
+    k: usize,
+    seed: u64,
+) -> Vec<Arc<SpellColdState>> {
+    if k <= 1 {
+        return Vec::new();
+    }
+    let mut rng = seed ^ 0xA24B_AED4_963E_E407;
+    let mut out = Vec::with_capacity(k);
+    for i in 0..k {
+        let wi_seed = splitmix64_next(&mut rng)
+            ^ ((i as u64).wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        out.push(determinize_for_mover(sp, mover, wi_seed).cold);
+    }
+    out
 }
 
 // ── SpellTurnSpec, O(1) Phi Legality, and Canonical Realization Order (`W5`) ─
@@ -3382,8 +3409,8 @@ mod tests {
     use super::{
         canonicalize_repeat_bounced, determinize_for_mover, encode_rdur_cell,
         encode_rdur_cell_with_terrain, full_deck_counts, is_canonical_noop_cast, multiset_total,
-        pack_terrain_blockade_nibble, spell_mask_for_wave, try_spell_mask_for_wave,
-        CombatSpellPlan, DurCast, EnemyDisp, ObservableSpellView,
+        pack_terrain_blockade_nibble, sample_spell_worlds_for_mover, spell_mask_for_wave,
+        try_spell_mask_for_wave, CombatSpellPlan, DurCast, EnemyDisp, ObservableSpellView,
         PhiEval, SpawnGrant, SpellId, SpellState, SpellTurnSpec, TerrainOp, UnitDur,
         BLOCKADE_SPELL_MASK, CAT1_SPELL_MASK, CAT2A_SPELL_MASK, CAT2B_SPELL_MASK, CAT3_SPELL_MASK,
         FULL_46_SPELL_MASK, MAX_SPELLS_WAVE, NUM_SPELLS, SPELL_META, SPELL_TURN_SPEC_BYTES,
@@ -4176,5 +4203,54 @@ mod tests {
     #[should_panic(expected = "unsupported spells wave")]
     fn spell_mask_for_wave_panics_on_invalid_wave() {
         let _ = spell_mask_for_wave(7);
+    }
+
+    #[test]
+    fn settle_mana_debt_random_decoupled_from_deck_seed_and_offer_draws() {
+        let mut sp_base = SpellState::new(FULL_46_SPELL_MASK, true, 0x1234_5678_9ABC_DEF0);
+        sp_base.cold_mut().hands[0][SpellId::Shield.index()] = 2;
+        sp_base.cold_mut().hands[0][SpellId::Weaken.index()] = 2;
+        sp_base.cold_mut().hands[0][SpellId::Drain.index()] = 1;
+        sp_base.cold_mut().hands[1][SpellId::Shield.index()] = 2;
+        let orig_seed = sp_base.cold.deck_seed;
+
+        let mut sp_no_debt = sp_base.clone();
+        sp_no_debt.mana = 0;
+        let offer_no_debt = sp_no_debt.cold_mut().draw_offer();
+        let seed_after_no_debt = sp_no_debt.cold.deck_seed;
+
+        let mut sp_with_debt = sp_base.clone();
+        sp_with_debt.mana = -2;
+        let discards = sp_with_debt.settle_mana_debt_random(0);
+        assert_eq!(discards.len(), 2);
+        assert_eq!(sp_with_debt.mana, 0);
+        // A0 invariant: deck_seed must never be mutated by random mana-debt discard.
+        assert_eq!(
+            sp_with_debt.cold.deck_seed, orig_seed,
+            "settle_mana_debt_random must not mutate deck_seed"
+        );
+        let offer_with_debt = sp_with_debt.cold_mut().draw_offer();
+        assert_eq!(
+            offer_with_debt, offer_no_debt,
+            "leaving mana debt must never shift opponent's Offer-2 draw"
+        );
+        assert_eq!(sp_with_debt.cold.deck_seed, seed_after_no_debt);
+
+        // Paired world sampler must be 100% invariant to hidden opponent/deck fields.
+        let mut sp_hidden_mut = sp_base.clone();
+        {
+            let c = sp_hidden_mut.cold_mut();
+            c.deck_seed ^= 0xDEAD_BEEF_CAFE_BABE;
+            c.hands[1] = [0; NUM_SPELLS];
+            c.hands[1][SpellId::Firestorm.index()] = 2;
+        }
+        let w_a = sample_spell_worlds_for_mover(&sp_base, 0, 4, 0xCAFE_1234);
+        let w_b = sample_spell_worlds_for_mover(&sp_hidden_mut, 0, 4, 0xCAFE_1234);
+        assert_eq!(w_a.len(), 4);
+        assert_eq!(w_a, w_b, "paired world sampler must ignore hidden opponent/deck fields");
+        assert!(
+            w_a.windows(2).any(|pair| pair[0].deck_seed != pair[1].deck_seed),
+            "paired worlds must have distinct deck_seeds"
+        );
     }
 }

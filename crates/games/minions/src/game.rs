@@ -83,10 +83,11 @@ use crate::map::{GRAVEYARD_XY, NEIGHBORS};
 use crate::net_seat::choose as net_seat_choose;
 use crate::solver::greedy_move;
 use crate::spells::{
-    determinize_for_mover, spell_mask_for_wave, ObservableSpellView, SpawnGrant, SpellColdState,
-    SpellId, SpellState, UnitDur, CAT2B_SPELL_MASK, FULL_46_SPELL_MASK, MAX_SPAWN_GRANTS,
-    NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK, WAVE4_SPELL_MASK,
-    WAVE5_SPELL_MASK, WAVE6_SPELL_MASK, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
+    determinize_for_mover, sample_spell_worlds_for_mover, spell_mask_for_wave, ObservableSpellView,
+    SpawnGrant, SpellColdState, SpellId, SpellState, UnitDur, CAT2B_SPELL_MASK, FULL_46_SPELL_MASK,
+    MAX_SPAWN_GRANTS, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
+    WAVE4_SPELL_MASK, WAVE5_SPELL_MASK, WAVE6_SPELL_MASK, WILD_CARD_MODE_DAMAGE,
+    WILD_CARD_MODE_UNSUMMON,
 };
 use crate::units::{
     Attack, NecroSpec, RosterRef, TerrainKind, Unit, UnitDef, UnitStats, UnitTable,
@@ -1018,6 +1019,27 @@ impl MinionsState {
             if let Some(sp) = out.spells.as_deref() {
                 out.spells = Some(Box::new(determinize_for_mover(sp, out.side, seed)));
             }
+        }
+        out
+    }
+
+    /// Sample `k` independent paired-CRN PIMC worlds `w_0..w_{k-1} ~ μ(· | o)` in `self.side`'s
+    /// frame (reading strictly from mover-observable state). Empty when `!spells_enabled || k <= 1`.
+    pub fn sample_spell_worlds(&self, k: usize, seed: u64) -> Vec<Arc<SpellColdState>> {
+        if !self.spells_enabled || k <= 1 {
+            return Vec::new();
+        }
+        self.spells
+            .as_deref()
+            .map(|sp| sample_spell_worlds_for_mover(sp, self.side, k, seed))
+            .unwrap_or_default()
+    }
+
+    /// Return a clone of `self` with its cold spell state replaced by `cold` (O(1) `Arc` clone).
+    pub fn with_spell_cold(&self, cold: &Arc<SpellColdState>) -> Self {
+        let mut out = self.clone();
+        if let Some(sp) = out.spells.as_deref_mut() {
+            sp.cold = Arc::clone(cold);
         }
         out
     }
