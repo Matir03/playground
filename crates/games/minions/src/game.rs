@@ -83,10 +83,10 @@ use crate::map::{GRAVEYARD_XY, NEIGHBORS};
 use crate::net_seat::choose as net_seat_choose;
 use crate::solver::greedy_move;
 use crate::spells::{
-    determinize_for_mover, ObservableSpellView, SpawnGrant, SpellColdState, SpellId, SpellState,
-    UnitDur, CAT2B_SPELL_MASK, FULL_46_SPELL_MASK, MAX_SPAWN_GRANTS, NUM_SPELLS, WAVE1_SPELL_MASK,
-    WAVE2_SPELL_MASK, WAVE3_SPELL_MASK, WAVE4_SPELL_MASK, WAVE5_SPELL_MASK, WAVE6_SPELL_MASK,
-    WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
+    determinize_for_mover, spell_mask_for_wave, ObservableSpellView, SpawnGrant, SpellColdState,
+    SpellId, SpellState, UnitDur, CAT2B_SPELL_MASK, FULL_46_SPELL_MASK, MAX_SPAWN_GRANTS,
+    NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK, WAVE4_SPELL_MASK,
+    WAVE5_SPELL_MASK, WAVE6_SPELL_MASK, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
 };
 use crate::units::{
     Attack, NecroSpec, RosterRef, TerrainKind, Unit, UnitDef, UnitStats, UnitTable,
@@ -860,6 +860,20 @@ impl MinionsState {
     /// Convenience builder enabling all 46 taxonomy spells (`FULL_46_SPELL_MASK`, 46 spells / 132 cards, 1-of-2 offer mode).
     pub fn with_spells_full(self, seed: u64) -> Self {
         self.with_spells(FULL_46_SPELL_MASK, true, seed)
+    }
+
+    /// Convenience builder enabling Spell Era for `wave` (`0` = no-op, `1..=6` = `WAVE1..=WAVE6`,
+    /// 1-of-2 offer mode).
+    ///
+    /// # Panics
+    /// Panics if `wave > MAX_SPELLS_WAVE` (`6`).
+    pub fn with_spells_wave(self, wave: u8, seed: u64) -> Self {
+        let mask = spell_mask_for_wave(wave);
+        if mask == 0 {
+            self
+        } else {
+            self.with_spells(mask, true, seed)
+        }
     }
 
     /// Locate `side`'s living Necromancer cell on the board, if present.
@@ -9317,8 +9331,9 @@ mod spell_wave1_tests {
     };
     use crate::map::{dist, idx, rot, NO_CELL, NUM_CELLS};
     use crate::spells::{
-        SpellId, UnitDur, FULL_46_SPELL_MASK, NUM_SPELLS, WAVE1_SPELLS, WAVE1_SPELL_MASK,
-        WAVE2_SPELL_MASK, WAVE3_SPELL_MASK, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
+        multiset_total, SpellId, UnitDur, FULL_46_SPELL_MASK, NUM_SPELLS, WAVE1_SPELLS,
+        WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK, WAVE4_SPELL_MASK, WAVE5_SPELL_MASK,
+        WAVE6_SPELL_MASK, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
     };
     use crate::units::{
         Attack, TerrainKind, Unit, UnitDef, UnitTable, ALL_ADV_NECROS_WAVE1_MASK,
@@ -11409,5 +11424,62 @@ mod spell_wave1_tests {
         // 6. ForceBack clears at EOT!
         let s_eot = play(&s_fb, &[MinionsMove::EndPhase, MinionsMove::EndPhase]);
         assert_eq!(s_eot.spells.as_deref().unwrap().force_backed, 0);
+    }
+
+    #[test]
+    fn with_spells_wave_deals_exact_wave_decks_and_full46_draws() {
+        // Wave 0 is a no-op (spells remain disabled).
+        let s0 = MinionsState::with_bid(0).with_spells_wave(0, 0x1234);
+        assert!(!s0.spells_enabled);
+        assert!(s0.spells.is_none());
+        assert_eq!(s0.adv_necro_count(), 6);
+
+        let expected: [(u8, u64, u16, usize); 6] = [
+            (1, WAVE1_SPELL_MASK, 32, 7),
+            (2, WAVE2_SPELL_MASK, 54, 7),
+            (3, WAVE3_SPELL_MASK, 68, 8),
+            (4, WAVE4_SPELL_MASK, 102, 8),
+            (5, WAVE5_SPELL_MASK, 114, 8),
+            (6, WAVE6_SPELL_MASK, 132, 8),
+        ];
+        for (wave, mask, total_cards, n_adv) in expected {
+            let s = MinionsState::with_bid(0).with_spells_wave(wave, 0x1000 + u64::from(wave));
+            assert!(s.spells_enabled);
+            assert_eq!(s.adv_necro_count(), n_adv);
+            let sp = s.spells.as_deref().unwrap();
+            assert_eq!(sp.cold.active_mask, mask);
+            assert!(sp.cold.offer_mode);
+            assert!(sp.cold.check_conservation());
+            let offered_cnt = u16::from(sp.cold.offered.is_some()) * 2;
+            let live_total = multiset_total(&sp.cold.deck_counts)
+                + multiset_total(&sp.cold.hands[0])
+                + multiset_total(&sp.cold.hands[1])
+                + offered_cnt;
+            assert_eq!(live_total, total_cards);
+        }
+
+        // Wave 6 deals Full-46 (132 cards) and draws non-Wave-1 spells across seeds.
+        let mut saw_non_wave1_hand = false;
+        let mut saw_non_wave1_offer = false;
+        for seed in 1u64..=64 {
+            let s6 = MinionsState::with_bid(0)
+                .with_spells_wave(6, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let cold = &s6.spells.as_deref().unwrap().cold;
+            assert_eq!(cold.active_mask, FULL_46_SPELL_MASK);
+            for (idx_sp, &cnt) in cold.hands[0].iter().enumerate() {
+                if cnt > 0 && ((1u64 << idx_sp) & WAVE1_SPELL_MASK) == 0 {
+                    saw_non_wave1_hand = true;
+                }
+            }
+            if let Some((a, b)) = cold.offered {
+                if ((a.bit() | b.bit()) & !WAVE1_SPELL_MASK) != 0 {
+                    saw_non_wave1_offer = true;
+                }
+            }
+        }
+        assert!(
+            saw_non_wave1_hand && saw_non_wave1_offer,
+            "wave 6 must draw non-Wave-1 spells into starting hand and offer"
+        );
     }
 }

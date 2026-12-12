@@ -32,9 +32,8 @@ use minions_engine::latgen::{
 use minions_engine::lattice::RootedParams;
 use minions_engine::map::{idx, N as MAP_N, NO_CELL, NUM_CELLS};
 use minions_engine::spells::{
-    SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS, WAVE1_SPELL_MASK, WAVE2_SPELL_MASK,
-    WAVE3_SPELL_MASK, WAVE4_SPELL_MASK, WAVE5_SPELL_MASK, WILD_CARD_MODE_DAMAGE,
-    WILD_CARD_MODE_UNSUMMON,
+    try_spell_mask_for_wave, SpellId, SpellState, MAX_SPELLS_WAVE, NUM_SPELLS,
+    WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
 };
 use minions_engine::stepsp::{
     apply_t1x, money_probe, parse_eval_necros, parse_eval_rosters, parse_t1x_pairs,
@@ -1200,7 +1199,7 @@ enum Cmd {
         /// Enable board-reset advanced Necromancer selection (`s36/k73` models only).
         #[arg(long, default_value_t = false)]
         adv_necro_sel: bool,
-        /// Spell Era wave (`0` = off, `1` = Wave 1 `s50/k98/d16`).
+        /// Spell Era wave (`0` = off, `1..=6` = Waves 1..=6; `6` = Full 46 `s50/k104/d20`).
         #[arg(long, default_value_t = 0)]
         spells_wave: u8,
         /// Number of PIMC root determinizations averaged per turn when `--spells-wave >= 1` (default `4`).
@@ -2267,7 +2266,7 @@ struct LatticeGenArgs {
     /// starts (defaults to `0.5` when `--adv-necro-sel` is enabled, else `0.0`).
     #[arg(long)]
     necro_used_sample_prob: Option<f64>,
-    /// Spell Era wave (`0` = off / legacy v1 `s36`, `1` = Wave 1 `s50/k98/d16` + v2 binary records).
+    /// Spell Era wave (`0` = off / legacy v1 `s36`, `1..=6` = Waves 1..=6 + v2 binary records; `6` = Full 46 `s50/k104/d20`).
     #[arg(long, default_value_t = 0)]
     spells_wave: u8,
 }
@@ -3436,6 +3435,10 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Cmd::StepsMatch { a, b, pairs, opening_turns, handicap, even_bid, opening_max, opening_decay, ep, seed, expansions, expansions_b, power, power_b, heads, threads, two_tier_a, two_tier_b, t2_c, t2_retries, t2_widen, n1, n1_b, lattice_inflight, lattice_inflight_b, no_lazy_witness, game_log, shadow, openings, random_maps, water_maps, std_map_frac, turn_cap, points_to_win, eval_rosters, eval_necros, necro_p0, necro_p1, adv_necro_sel, spells_wave, spells_det_k, eval_bid_max, eval_bid_tol, eval_screen_n1, eval_screen_tol, eval_screen_tries } => {
+            ensure!(
+                spells_wave <= MAX_SPELLS_WAVE,
+                "steps-match: --spells-wave must be in 0..={MAX_SPELLS_WAVE}, got {spells_wave}"
+            );
             set_match_adv_necro_sel(adv_necro_sel);
             set_match_spells_wave(spells_wave);
             set_match_spells_det_k(spells_det_k);
@@ -3663,6 +3666,10 @@ async fn main() -> anyhow::Result<()> {
             ensure!(
                 points_to_win >= 1,
                 "--points-to-win must be >= 1, got {points_to_win}"
+            );
+            ensure!(
+                spells_wave <= MAX_SPELLS_WAVE,
+                "lattice-gen: --spells-wave must be in 0..={MAX_SPELLS_WAVE}, got {spells_wave}"
             );
             let cfg = minions_engine::latgen::GenConfig {
                 out: out.into(),
@@ -4577,19 +4584,11 @@ fn build_diff_state(case: &JsonValue) -> Result<(MinionsState, DiffUnitMeta)> {
     let init = &case["init"];
     let seed = case["seed"].as_u64().unwrap_or(0);
     let wave = case["wave"].as_u64().unwrap_or(1);
-    let active_mask = if wave >= 6 {
-        FULL_46_SPELL_MASK
-    } else if wave >= 5 {
-        WAVE5_SPELL_MASK
-    } else if wave >= 4 {
-        WAVE4_SPELL_MASK
-    } else if wave >= 3 {
-        WAVE3_SPELL_MASK
-    } else if wave >= 2 {
-        WAVE2_SPELL_MASK
-    } else {
-        WAVE1_SPELL_MASK
-    };
+    let active_mask = u8::try_from(wave)
+        .ok()
+        .filter(|&w| w >= 1)
+        .and_then(try_spell_mask_for_wave)
+        .ok_or_else(|| anyhow!("invalid spell-diff wave {wave} (expected 1..={MAX_SPELLS_WAVE})"))?;
     let adv_necro = case["advanced_necromancers"].as_bool().unwrap_or(false);
     let side = parse_diff_side(
         init["turn"]

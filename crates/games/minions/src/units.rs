@@ -2842,6 +2842,24 @@ pub fn sample_roster_spells_wave3<R: Rng + ?Sized>(
     }
 }
 
+/// Wave-aware roster sampler:
+/// - `spells_wave == 0`: spell-less [`sample_roster`]
+/// - `spells_wave in 1..=2`: Wave 1/2 [`sample_roster_spells`] (`ward`)
+/// - `spells_wave >= 3`: Wave 3+ [`sample_roster_spells_wave3`] (`ward` + `terrain_spawn`)
+pub fn sample_roster_for_wave<R: Rng + ?Sized>(
+    rng: &mut R,
+    kind: RosterKind,
+    spells_wave: u8,
+) -> (RosterRef, [u32; 2]) {
+    if spells_wave >= 3 {
+        sample_roster_spells_wave3(rng, kind)
+    } else if spells_wave >= 1 {
+        sample_roster_spells(rng, kind)
+    } else {
+        sample_roster(rng, kind)
+    }
+}
+
 // ── Roster sampling (#1228 §5, #1375 §1) ─────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -82,6 +82,37 @@ pub const FULL_46_SPELL_MASK: u64 = (1u64 << NUM_SPELLS) - 1;
 /// Active spell bitmask for Wave 6 (Full 46 spells = 41 Wave 5 + 5 Cat 2a, `132` cards total).
 pub const WAVE6_SPELL_MASK: u64 = FULL_46_SPELL_MASK;
 
+/// Highest supported Spell Era wave (`6` = Full 46 taxonomy spells / `132` cards).
+pub const MAX_SPELLS_WAVE: u8 = 6;
+
+/// Active spell bitmask for Spell Era `wave` (`0` = off / `0`, `1..=6` = `WAVE1..=WAVE6`),
+/// or `None` if `wave > MAX_SPELLS_WAVE`.
+#[inline]
+pub const fn try_spell_mask_for_wave(wave: u8) -> Option<u64> {
+    match wave {
+        0 => Some(0),
+        1 => Some(WAVE1_SPELL_MASK),
+        2 => Some(WAVE2_SPELL_MASK),
+        3 => Some(WAVE3_SPELL_MASK),
+        4 => Some(WAVE4_SPELL_MASK),
+        5 => Some(WAVE5_SPELL_MASK),
+        6 => Some(WAVE6_SPELL_MASK),
+        _ => None,
+    }
+}
+
+/// Active spell bitmask for Spell Era `wave` (`0` = off / `0`, `1..=6` = `WAVE1..=WAVE6`).
+///
+/// # Panics
+/// Panics if `wave > MAX_SPELLS_WAVE`.
+#[inline]
+pub const fn spell_mask_for_wave(wave: u8) -> u64 {
+    match try_spell_mask_for_wave(wave) {
+        Some(mask) => mask,
+        None => panic!("unsupported spells wave (expected 0..=6)"),
+    }
+}
+
 const _: () = assert!(
     (WAVE5_SPELL_MASK | CAT2A_SPELL_MASK) == FULL_46_SPELL_MASK
         && (WAVE5_SPELL_MASK & CAT2A_SPELL_MASK) == 0
@@ -3351,10 +3382,11 @@ mod tests {
     use super::{
         canonicalize_repeat_bounced, determinize_for_mover, encode_rdur_cell,
         encode_rdur_cell_with_terrain, full_deck_counts, is_canonical_noop_cast, multiset_total,
-        pack_terrain_blockade_nibble, CombatSpellPlan, DurCast, EnemyDisp, ObservableSpellView,
+        pack_terrain_blockade_nibble, spell_mask_for_wave, try_spell_mask_for_wave,
+        CombatSpellPlan, DurCast, EnemyDisp, ObservableSpellView,
         PhiEval, SpawnGrant, SpellId, SpellState, SpellTurnSpec, TerrainOp, UnitDur,
         BLOCKADE_SPELL_MASK, CAT1_SPELL_MASK, CAT2A_SPELL_MASK, CAT2B_SPELL_MASK, CAT3_SPELL_MASK,
-        FULL_46_SPELL_MASK, NUM_SPELLS, SPELL_META, SPELL_TURN_SPEC_BYTES,
+        FULL_46_SPELL_MASK, MAX_SPELLS_WAVE, NUM_SPELLS, SPELL_META, SPELL_TURN_SPEC_BYTES,
         SPELL_TURN_SPEC_BYTES_W1, SPELL_TURN_SPEC_BYTES_W2, SPELL_TURN_SPEC_BYTES_W3,
         SPELL_TURN_SPEC_BYTES_W4, SPELL_TURN_SPEC_BYTES_W5, TERRAIN_OP_NATIVE,
         TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM, WAVE1_SPELLS,
@@ -4113,5 +4145,36 @@ mod tests {
         let mut bad_dst = raw137;
         bad_dst[116] = 250;
         assert!(SpellTurnSpec::from_bytes(&bad_dst).is_err());
+    }
+
+    #[test]
+    fn spell_mask_for_wave_maps_all_waves_and_rejects_invalid() {
+        assert_eq!(MAX_SPELLS_WAVE, 6);
+        assert_eq!(try_spell_mask_for_wave(0), Some(0));
+        assert_eq!(spell_mask_for_wave(0), 0);
+
+        let expected: [(u8, u64, u32, u16); 6] = [
+            (1, WAVE1_SPELL_MASK, 12, 32),
+            (2, WAVE2_SPELL_MASK, 19, 54),
+            (3, WAVE3_SPELL_MASK, 26, 68),
+            (4, WAVE4_SPELL_MASK, 35, 102),
+            (5, WAVE5_SPELL_MASK, 41, 114),
+            (6, WAVE6_SPELL_MASK, 46, 132),
+        ];
+        for (wave, mask, n_spells, n_cards) in expected {
+            assert_eq!(try_spell_mask_for_wave(wave), Some(mask));
+            assert_eq!(spell_mask_for_wave(wave), mask);
+            assert_eq!(mask.count_ones(), n_spells);
+            assert_eq!(multiset_total(&full_deck_counts(mask)), n_cards);
+        }
+        assert_eq!(spell_mask_for_wave(6), FULL_46_SPELL_MASK);
+        assert_eq!(try_spell_mask_for_wave(7), None);
+        assert_eq!(try_spell_mask_for_wave(u8::MAX), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported spells wave")]
+    fn spell_mask_for_wave_panics_on_invalid_wave() {
+        let _ = spell_mask_for_wave(7);
     }
 }

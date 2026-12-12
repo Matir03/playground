@@ -82,7 +82,7 @@ use crate::lview::{
 use crate::map::{
     generate_random_map, pick_standard_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS, STANDARD_MAPS,
 };
-use crate::spells::{NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS};
+use crate::spells::{MAX_SPELLS_WAVE, NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS};
 use crate::steps::{
     exact_sat_fallback_count, finish_moves_fail_count, Stage, StepState, View, MAX_ACTIVE,
     N_SCALARS, N_SCALARS_S16,
@@ -96,9 +96,10 @@ use crate::tally::flush as flush_tally;
 use crate::tier1::{edge_v, Need1, SpecialTurn, T1Params, Tier1, Visit};
 use crate::turn::{realize as realize_turn, TurnSpec};
 use crate::units::{
-    sample_roster, sample_roster_spells, NecroKind, NecroSpec, RosterKind, RosterRef,
-    ALL_ADV_NECROS_FULL_MASK, ALL_ADV_NECROS_MASK, MAX_ROSTER_SLOTS, NECRO_ARCANE, NECRO_BASIC,
-    NECRO_CATALOG, N_ADV_NECROS, N_ADV_NECROS_FULL,
+    sample_roster_for_wave, NecroKind, NecroSpec, RosterKind, RosterRef, ADV_NECROS_FULL,
+    ALL_ADV_NECROS_MASK, ALL_ADV_NECROS_WAVE1_MASK, ALL_ADV_NECROS_WAVE3_MASK, MAX_ROSTER_SLOTS,
+    NECRO_ARCANE, NECRO_BASIC, NECRO_CATALOG, NECRO_CATALOG_WAVE1, NECRO_CATALOG_WAVE3,
+    N_ADV_NECROS,
 };
 
 pub const T2_VERSION: u32 = 1;
@@ -302,22 +303,56 @@ pub fn sample_necros_used_subset<R: Rng + ?Sized>(rng: &mut R) -> u8 {
     mask & ALL_ADV_NECROS_MASK
 }
 
-/// Sample a random proper subset (`c ∈ 0..7`, never `0x7F`) of all 7 Wave-1 advanced Necromancers.
+/// Sample a random proper subset (`c ∈ 0..7`, never `0x7F`) of all 7 Wave-1/2 advanced Necromancers.
 pub fn sample_necros_used_subset_spells<R: Rng + ?Sized>(rng: &mut R) -> u8 {
-    let c = rng.gen_range(0..N_ADV_NECROS_FULL);
-    let mut slots = [0u8, 1, 2, 3, 4, 5, 6];
-    slots.shuffle(rng);
-    let mut mask = 0u8;
-    for &k in &slots[..c] {
-        mask |= 1u8 << k;
-    }
-    mask & ALL_ADV_NECROS_FULL_MASK
+    sample_necros_used_subset_for_wave(rng, 1)
 }
 
-/// Sample a `(P0, P1)` Necromancer pair from a normalized `--necro-mix`.
+/// Wave-aware proper subset sampler of selectable advanced Necromancers:
+/// - `spells_wave == 0`: `c ∈ 0..6` over slots `0..6` (`& 0x3F`, never `0x3F`)
+/// - `spells_wave in 1..=2`: `c ∈ 0..7` over slots `0..7` (`& 0x7F`, never `0x7F`)
+/// - `spells_wave >= 3`: `c ∈ 0..8` over slots `0..8` (`& 0xFF`, never `0xFF`)
+pub fn sample_necros_used_subset_for_wave<R: Rng + ?Sized>(rng: &mut R, spells_wave: u8) -> u8 {
+    if spells_wave == 0 {
+        return sample_necros_used_subset(rng);
+    }
+    if spells_wave >= 3 {
+        let c = rng.gen_range(0..8usize);
+        let mut slots = [0u8, 1, 2, 3, 4, 5, 6, 7];
+        slots.shuffle(rng);
+        let mut mask = 0u8;
+        for &k in &slots[..c] {
+            mask |= 1u8 << k;
+        }
+        mask & ALL_ADV_NECROS_WAVE3_MASK
+    } else {
+        let c = rng.gen_range(0..7usize);
+        let mut slots = [0u8, 1, 2, 3, 4, 5, 6];
+        slots.shuffle(rng);
+        let mut mask = 0u8;
+        for &k in &slots[..c] {
+            mask |= 1u8 << k;
+        }
+        mask & ALL_ADV_NECROS_WAVE1_MASK
+    }
+}
+
+/// Sample a `(P0, P1)` Necromancer pair from a normalized `--necro-mix` (spell-less 7-necro catalog).
 pub fn sample_necro_mix<R: Rng + ?Sized>(
     rng: &mut R,
     mix: &[(NecroMixRegime, f64)],
+) -> [NecroSpec; 2] {
+    sample_necro_mix_for_wave(rng, mix, 0)
+}
+
+/// Wave-aware `(P0, P1)` Necromancer pair sampler from a normalized `--necro-mix`:
+/// - `spells_wave == 0`: 7-necro [`NECRO_CATALOG`] / 5 specialists
+/// - `spells_wave in 1..=2`: 8-necro [`NECRO_CATALOG_WAVE1`] (`+mana`) / 6 specialists
+/// - `spells_wave >= 3`: 9-necro [`NECRO_CATALOG_WAVE3`] (`+mana`, `+terrain`) / 7 specialists
+pub fn sample_necro_mix_for_wave<R: Rng + ?Sized>(
+    rng: &mut R,
+    mix: &[(NecroMixRegime, f64)],
+    spells_wave: u8,
 ) -> [NecroSpec; 2] {
     if mix.is_empty() {
         return [NECRO_BASIC; 2];
@@ -331,27 +366,44 @@ pub fn sample_necro_mix<R: Rng + ?Sized>(
         }
         u -= w;
     }
+    let catalog = if spells_wave >= 3 {
+        &NECRO_CATALOG_WAVE3[..]
+    } else if spells_wave >= 1 {
+        &NECRO_CATALOG_WAVE1[..]
+    } else {
+        &NECRO_CATALOG[..]
+    };
     match chosen {
         NecroMixRegime::Basic => [NECRO_BASIC; 2],
         NecroMixRegime::Arcane => [NECRO_ARCANE; 2],
         NecroMixRegime::SymSpecialist => {
-            let idx = rng.gen_range(0..NecroKind::SPECIALISTS.len());
-            let spec = NecroKind::SPECIALISTS[idx].spec();
-            [spec, spec]
+            if spells_wave >= 3 {
+                let specs = &ADV_NECROS_FULL[1..8];
+                let spec = specs[rng.gen_range(0..specs.len())];
+                [spec, spec]
+            } else if spells_wave >= 1 {
+                let specs = &ADV_NECROS_FULL[1..7];
+                let spec = specs[rng.gen_range(0..specs.len())];
+                [spec, spec]
+            } else {
+                let idx = rng.gen_range(0..NecroKind::SPECIALISTS.len());
+                let spec = NecroKind::SPECIALISTS[idx].spec();
+                [spec, spec]
+            }
         }
         NecroMixRegime::SymAny => {
-            let idx = rng.gen_range(0..NECRO_CATALOG.len());
-            let spec = NECRO_CATALOG[idx].spec;
+            let idx = rng.gen_range(0..catalog.len());
+            let spec = catalog[idx].spec;
             [spec, spec]
         }
         NecroMixRegime::AsymAny => {
-            let n = NECRO_CATALOG.len();
+            let n = catalog.len();
             let i0 = rng.gen_range(0..n);
             let mut i1 = rng.gen_range(0..(n - 1));
             if i1 >= i0 {
                 i1 += 1;
             }
-            [NECRO_CATALOG[i0].spec, NECRO_CATALOG[i1].spec]
+            [catalog[i0].spec, catalog[i1].spec]
         }
         NecroMixRegime::Fixed(pair) => pair,
     }
@@ -966,7 +1018,7 @@ pub struct GenConfig {
     /// Probability (`0.0..=1.0`) of sampling artificial `necros_used` subsets on non-Board-1 /
     /// advanced-Necromancer starts (`--necro-used-sample-prob`).
     pub necro_used_sample_prob: f64,
-    /// Spell Era wave (`0` = off / legacy v1 `s36`, `1` = Wave 1 `s50/k98/d16` + v2 binary records).
+    /// Spell Era wave (`0` = off / legacy v1 `s36`, `1..=6` = Waves 1..=6 + v2 binary records; `6` = Full 46 `s50/k104/d20`).
     pub spells_wave: u8,
 }
 
@@ -3613,37 +3665,25 @@ impl Worker<'_> {
                 }
                 u -= w;
             }
-            let (roster, avail) = if self.cfg.spells_wave >= 1 {
-                sample_roster_spells(&mut self.rng, kind)
-            } else {
-                sample_roster(&mut self.rng, kind)
-            };
+            let (roster, avail) = sample_roster_for_wave(&mut self.rng, kind, self.cfg.spells_wave);
             s = s.with_roster(roster, avail);
         }
         if !self.necro_mix.is_empty() {
-            let necros = sample_necro_mix(&mut self.rng, &self.necro_mix);
+            let necros =
+                sample_necro_mix_for_wave(&mut self.rng, &self.necro_mix, self.cfg.spells_wave);
             s = s.with_necros(necros);
         }
         s.adv_necro_sel = self.cfg.adv_necro_sel;
         if self.cfg.spells_wave >= 1 {
             let sp_seed: u64 = self.rng.gen();
-            s = s.with_spells_wave1(sp_seed);
+            s = s.with_spells_wave(self.cfg.spells_wave, sp_seed);
         }
         if self.cfg.necro_used_sample_prob > 0.0
             && !s.has_basic_necros()
             && self.rng.gen::<f64>() < self.cfg.necro_used_sample_prob
         {
-            let (u0, u1) = if self.cfg.spells_wave >= 1 {
-                (
-                    sample_necros_used_subset_spells(&mut self.rng),
-                    sample_necros_used_subset_spells(&mut self.rng),
-                )
-            } else {
-                (
-                    sample_necros_used_subset(&mut self.rng),
-                    sample_necros_used_subset(&mut self.rng),
-                )
-            };
+            let u0 = sample_necros_used_subset_for_wave(&mut self.rng, self.cfg.spells_wave);
+            let u1 = sample_necros_used_subset_for_wave(&mut self.rng, self.cfg.spells_wave);
             s = s.with_necros_used([u0, u1]);
         }
         if self.cfg.random_start_parity && self.rng.gen::<bool>() {
@@ -3691,11 +3731,7 @@ impl Worker<'_> {
                 }
                 u -= w;
             }
-            let (roster, avail) = if self.cfg.spells_wave >= 1 {
-                sample_roster_spells(&mut self.rng, kind)
-            } else {
-                sample_roster(&mut self.rng, kind)
-            };
+            let (roster, avail) = sample_roster_for_wave(&mut self.rng, kind, self.cfg.spells_wave);
             s = s.with_roster(roster, avail);
         }
         // Sample realistic carried-over money pool on top of the bid differential.
@@ -3739,25 +3775,16 @@ impl Worker<'_> {
             }
         }
         s.scores = score_pairs[self.rng.gen_range(0..score_pairs.len())];
-        let (u0, u1) = if self.cfg.spells_wave >= 1 {
-            (
-                sample_necros_used_subset_spells(&mut self.rng),
-                sample_necros_used_subset_spells(&mut self.rng),
-            )
-        } else {
-            (
-                sample_necros_used_subset(&mut self.rng),
-                sample_necros_used_subset(&mut self.rng),
-            )
-        };
+        if self.cfg.spells_wave >= 1 {
+            let sp_seed: u64 = self.rng.gen();
+            s = s.with_spells_wave(self.cfg.spells_wave, sp_seed);
+        }
+        let u0 = sample_necros_used_subset_for_wave(&mut self.rng, self.cfg.spells_wave);
+        let u1 = sample_necros_used_subset_for_wave(&mut self.rng, self.cfg.spells_wave);
         s = s
             .with_adv_necro_sel(true)
             .with_necro_pick_pending([true, true])
             .with_necros_used([u0, u1]);
-        if self.cfg.spells_wave >= 1 {
-            let sp_seed: u64 = self.rng.gen();
-            s = s.with_spells_wave1(sp_seed);
-        }
         s.spawn_locked = true;
         s.turn = 0;
         s.turn_cap = 0;
@@ -9495,6 +9522,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
     if cfg.mask_explore_dq >= 0.0 && cfg.t1_final {
         bail!("lattice-gen: --mask-explore-dq cannot be combined with --t1-final");
     }
+    ensure!(
+        cfg.spells_wave <= MAX_SPELLS_WAVE,
+        "lattice-gen: --spells-wave must be in 0..={MAX_SPELLS_WAVE}, got {}",
+        cfg.spells_wave
+    );
     ensure!(
         !(cfg.stepwise && cfg.spells_wave >= 1),
         "lattice-gen: --stepwise cannot be combined with --spells-wave >= 1 (violates W4 determinized ground-truth isolation)"
@@ -18147,31 +18179,44 @@ mod tests {
 
 #[cfg(test)]
 mod spells_wave1_tests {
+    use std::collections::HashSet;
     use std::env::temp_dir;
     use std::fs::{create_dir_all, read as fs_read, remove_dir_all};
     use std::process::id as process_id;
+    use std::sync::Arc;
 
     use playground_core::Game;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
 
     use super::tests::base_cfg;
     use super::{
-        encode_mla2_record_v2, encode_mlae_record_v2, encode_msta_record_v2, make_worker,
-        select_stage_balanced_5, stage_code, ChunkWriter, GenCounters, Task, Worker,
-        ARB_BIN_VERSION_V2, MLA2_MAGIC, MLA2_REC_BYTES_V2, MLAE_MAGIC, MLAE_REC_BYTES_V2,
-        MSTA_MAGIC, MSTA_REC_BYTES_V2,
+        encode_mla2_record_v2, encode_mlae_record_v2, encode_msta_record_v2, generate, make_worker,
+        parse_necro_mix, sample_necro_mix_for_wave, sample_necros_used_subset_for_wave,
+        sample_necros_used_subset_spells, select_stage_balanced_5, stage_code, ChunkWriter,
+        GenCounters, Task, Worker, ARB_BIN_VERSION_V2, MLA2_MAGIC, MLA2_REC_BYTES_V2, MLAE_MAGIC,
+        MLAE_REC_BYTES_V2, MSTA_MAGIC, MSTA_REC_BYTES_V2,
     };
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{Key, PcbNodeKey, SpellNodeKey};
     use crate::lview::{arb_node_inputs_with_base, arb_turn_inputs, precompute_arb_base};
     use crate::map::{idx, NUM_CELLS};
-    use crate::spells::{SpellId, SpellState, NUM_SPELLS, WAVE2_SPELL_MASK};
+    use crate::spells::{
+        multiset_total, SpellId, SpellState, FULL_46_SPELL_MASK, NUM_SPELLS, WAVE1_SPELL_MASK,
+        WAVE2_SPELL_MASK, WAVE3_SPELL_MASK,
+    };
     use crate::steps::{
         Stage, StepState, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE,
         SETTLE_SKIP_OR_RANDOM_CHOICE,
     };
     use crate::stepsp::encode_record as stepsp_encode_record;
     use crate::turn::NO_MOVE;
-    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+    use crate::units::{
+        RosterKind, TerrainKind, Unit, ALL_ADV_NECROS_MASK, ALL_ADV_NECROS_WAVE1_MASK,
+        ALL_ADV_NECROS_WAVE3_MASK, NECRO_BASIC, NECRO_CATALOG_WAVE1, NECRO_CATALOG_WAVE3,
+        NECRO_MANA, NECRO_TERRAIN, NUM_BUYABLE,
+    };
 
     #[test]
     fn v2_record_sizes_headers_and_w4_ground_truth_isolation() {
@@ -18389,5 +18434,148 @@ mod spells_wave1_tests {
             assert_eq!(next1.side, 0);
             assert!(Minions::is_legal(&s1, &MinionsMove::EndPhase) || next1.side == 0);
         }
+    }
+
+    #[test]
+    fn wave6_latgen_starts_necros_rosters_and_pick_necro_wiring() {
+        let dir = temp_dir().join(format!("minions_spells_w6_latgen_{}", process_id()));
+        let _ = remove_dir_all(&dir);
+        create_dir_all(&dir).unwrap();
+        let t1_dir = dir.join("t1");
+        let t2_dir = dir.join("t2");
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
+
+        // 1. generate() rejects invalid spells_wave > 6 cleanly.
+        let mut bad_cfg = base_cfg(dir.clone());
+        bad_cfg.spells_wave = 7;
+        assert!(generate(&bad_cfg, Arc::new(HashLatticeEval)).is_err());
+
+        // 2. sample_necros_used_subset_for_wave enforces exact wave bit widths and proper-subset invariants.
+        let mut rng = ChaCha8Rng::seed_from_u64(0x6600_1234);
+        let mut saw_w1_bit6 = false;
+        let mut saw_w3_bit6 = false;
+        let mut saw_w3_bit7 = false;
+        for _ in 0..512 {
+            let m0 = sample_necros_used_subset_for_wave(&mut rng, 0);
+            assert_eq!(m0 & !ALL_ADV_NECROS_MASK, 0);
+            assert_ne!(m0, ALL_ADV_NECROS_MASK);
+
+            let m1 = sample_necros_used_subset_spells(&mut rng);
+            assert_eq!(m1 & !ALL_ADV_NECROS_WAVE1_MASK, 0);
+            assert_ne!(m1, ALL_ADV_NECROS_WAVE1_MASK);
+            saw_w1_bit6 |= (m1 & (1 << 6)) != 0;
+
+            let m6 = sample_necros_used_subset_for_wave(&mut rng, 6);
+            assert_eq!(m6 & !ALL_ADV_NECROS_WAVE3_MASK, 0);
+            assert_ne!(m6, ALL_ADV_NECROS_WAVE3_MASK);
+            saw_w3_bit6 |= (m6 & (1 << 6)) != 0;
+            saw_w3_bit7 |= (m6 & (1 << 7)) != 0;
+        }
+        assert!(saw_w1_bit6, "Wave 1/2 necros_used subset must include bit 6 (mana)");
+        assert!(saw_w3_bit6 && saw_w3_bit7, "Wave 3..6 necros_used subset must include bits 6 (mana) and 7 (terrain)");
+
+        // 3. sample_necro_mix_for_wave covers Wave-1 (8 necros +mana) and Wave-3+ (9 necros +mana +terrain).
+        let asym_mix = parse_necro_mix("sym_any:0.5,asym_any:0.5").unwrap();
+        let mut seen_w1 = HashSet::new();
+        let mut seen_w6 = HashSet::new();
+        for _ in 0..1000 {
+            for n in sample_necro_mix_for_wave(&mut rng, &asym_mix, 1) {
+                seen_w1.insert(n.name());
+            }
+            for n in sample_necro_mix_for_wave(&mut rng, &asym_mix, 6) {
+                seen_w6.insert(n.name());
+            }
+        }
+        assert_eq!(seen_w1.len(), NECRO_CATALOG_WAVE1.len());
+        assert!(seen_w1.contains(NECRO_MANA.name()));
+        assert!(!seen_w1.contains(NECRO_TERRAIN.name()));
+        assert_eq!(seen_w6.len(), NECRO_CATALOG_WAVE3.len());
+        assert!(seen_w6.contains(NECRO_MANA.name()));
+        assert!(seen_w6.contains(NECRO_TERRAIN.name()));
+
+        let spec_mix = parse_necro_mix("sym_specialist:1").unwrap();
+        let mut seen_spec_w6 = HashSet::new();
+        for _ in 0..500 {
+            let [n0, n1] = sample_necro_mix_for_wave(&mut rng, &spec_mix, 6);
+            assert_eq!(n0, n1);
+            seen_spec_w6.insert(n0.name());
+        }
+        assert!(seen_spec_w6.contains(NECRO_MANA.name()));
+        assert!(seen_spec_w6.contains(NECRO_TERRAIN.name()));
+
+        // 4. Worker::start_state and Worker::sample_necro_pick_start under spells_wave = 6:
+        //    - Full-46 deck (active_mask == FULL_46_SPELL_MASK, 132 cards)
+        //    - Non-Wave-1 cards drawn across starts
+        //    - Wave-3+ Classic Ghost upgraded with ward + Flood terrain_spawn
+        //    - PickNecro start preserves bits 6 & 7 in necros_used (builder-order fix!)
+        let mut cfg = base_cfg(dir.clone());
+        cfg.arb_roster = true;
+        cfg.adv_necro_sel = true;
+        cfg.spells_wave = 6;
+        cfg.roster_mix = vec![(RosterKind::Classic, 1.0)];
+        cfg.necro_mix = parse_necro_mix("asym_any:1").unwrap();
+        cfg.necro_used_sample_prob = 1.0;
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 3, true, 0, &t1_dir, &t2_dir, &c);
+
+        let mut saw_non_wave1 = false;
+        let mut saw_pick_bit6 = false;
+        let mut saw_pick_bit7 = false;
+        for i in 0..64u64 {
+            let st = wk.start_state(2, 100 + i);
+            let real = st.real_base();
+            assert!(real.spells_enabled);
+            assert_eq!(real.adv_necro_count(), 8);
+            let sp = real.spells.as_deref().unwrap();
+            assert_eq!(sp.cold.active_mask, FULL_46_SPELL_MASK);
+            assert!(sp.cold.check_conservation());
+            let total = multiset_total(&sp.cold.deck_counts)
+                + multiset_total(&sp.cold.hands[0])
+                + multiset_total(&sp.cold.hands[1])
+                + u16::from(sp.cold.offered.is_some()) * 2;
+            assert_eq!(total, 132);
+            // Classic Ghost slot must have Wave-3+ ward + Flood terrain_spawn.
+            let has_flood_ward = real
+                .roster
+                .stats
+                .iter()
+                .any(|d| d.is_ward() && d.can_spawn_terrain(TerrainKind::Flood));
+            assert!(has_flood_ward, "Wave-6 Classic roster must include ward+Flood Ghost");
+            for (idx_sp, &cnt) in sp.cold.hands[0].iter().enumerate() {
+                if cnt > 0 && ((1u64 << idx_sp) & WAVE1_SPELL_MASK) == 0 {
+                    saw_non_wave1 = true;
+                }
+            }
+
+            let pn = wk.sample_necro_pick_start(200 + i);
+            let pn_real = pn.real_base();
+            assert!(pn_real.spells_enabled);
+            assert_eq!(pn_real.adv_necro_count(), 8);
+            assert_eq!(
+                pn_real.spells.as_deref().unwrap().cold.active_mask,
+                FULL_46_SPELL_MASK
+            );
+            assert_ne!(pn_real.necros_used[0], ALL_ADV_NECROS_WAVE3_MASK);
+            assert_ne!(pn_real.necros_used[1], ALL_ADV_NECROS_WAVE3_MASK);
+            saw_pick_bit6 |= ((pn_real.necros_used[0] | pn_real.necros_used[1]) & (1 << 6)) != 0;
+            saw_pick_bit7 |= ((pn_real.necros_used[0] | pn_real.necros_used[1]) & (1 << 7)) != 0;
+        }
+        assert!(saw_non_wave1, "Wave-6 start_state must draw non-Wave-1 spells");
+        assert!(
+            saw_pick_bit6 && saw_pick_bit7,
+            "Wave-6 sample_necro_pick_start must preserve mana(bit6) and terrain(bit7) in necros_used"
+        );
+
+        // Also check intermediate wave (wave 3) routes to WAVE3_SPELL_MASK (68 cards).
+        cfg.spells_wave = 3;
+        let mut wk3 = make_worker(&cfg, 3, true, 1, &t1_dir, &t2_dir, &c);
+        let st3 = wk3.start_state(2, 999);
+        assert_eq!(
+            st3.real_base().spells.as_deref().unwrap().cold.active_mask,
+            WAVE3_SPELL_MASK
+        );
+
+        let _ = remove_dir_all(&dir);
     }
 }

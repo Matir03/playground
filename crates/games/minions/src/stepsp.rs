@@ -40,13 +40,15 @@ use crate::bfs::{Evaluator, Params, SearchStats, Tree};
 use crate::bitboard::Bb;
 use crate::game::{Minions, MinionsState, BID_MAX, BID_MIN, MAX_TURNS};
 use crate::latgen::{
-    lattice_bid_on_map_cap, parse_necro_mix, pick_ordinal, sample_necro_mix, NecroMixRegime,
+    lattice_bid_on_map_cap, parse_necro_mix, pick_ordinal, sample_necro_mix_for_wave,
+    NecroMixRegime,
 };
 use crate::lattice::{ExpandReq, Kind, Lattice, LatticeEval, Need};
 use crate::lattice_ui::{board_hex, turn_label_node};
 use crate::lview::NET_SLOTS;
 use crate::map::{generate_random_map, StandardMap, DEFAULT_GRAVEYARD_BB, STANDARD_MAPS};
 use crate::selfplay::random_opening_on_map;
+use crate::spells::MAX_SPELLS_WAVE;
 use crate::steps::{
     exact_sat_fallback_count, finish_moves_fail_count, Stage, StepState, View, MAX_ACTIVE,
     N_SCALARS, N_SCALARS_S16,
@@ -54,8 +56,8 @@ use crate::steps::{
 use crate::tier1::{SpecialTurn, T1Params, Tier1};
 use crate::turn::{realize, TurnSpec};
 use crate::units::{
-    asym4_kw_vs_rg_roster, classic_roster, sample_roster, sample_roster_spells, NecroSpec,
-    RosterKind, RosterRef, NECRO_BASIC, NECRO_CATALOG,
+    asym4_kw_vs_rg_roster, classic_roster, sample_roster, sample_roster_for_wave, NecroSpec,
+    RosterKind, RosterRef, NECRO_BASIC, NECRO_CATALOG_WAVE3,
 };
 
 pub const REC_BYTES_S16: usize = 16 + 2 * MAX_ACTIVE + 4 * N_SCALARS_S16; // 272 at 7x7
@@ -2032,10 +2034,14 @@ pub fn match_adv_necro_sel() -> bool {
     MATCH_ADV_NECRO_SEL.load(Ordering::Relaxed)
 }
 
-/// `steps-match --spells-wave`: Spell Era wave (`0` = off, `1` = Wave 1 `s50/k98/d16`).
+/// `steps-match --spells-wave`: Spell Era wave (`0` = off, `1..=6` = Waves 1..=6; `6` = Full 46).
 static MATCH_SPELLS_WAVE: AtomicU8 = AtomicU8::new(0);
 
 pub fn set_match_spells_wave(wave: u8) {
+    assert!(
+        wave <= MAX_SPELLS_WAVE,
+        "steps-match: --spells-wave must be in 0..={MAX_SPELLS_WAVE}, got {wave}"
+    );
     MATCH_SPELLS_WAVE.store(wave, Ordering::Relaxed);
 }
 
@@ -2731,45 +2737,27 @@ pub fn plan_pair_rosters(pairs: usize, spec: &[(RosterKind, f64)]) -> Vec<Roster
     plan
 }
 
-fn eval_roster_for_pair(kind: RosterKind, rng: &mut ChaCha8Rng) -> (RosterRef, [u32; 2]) {
-    let spells = match_spells_wave() >= 1;
-    match kind {
-        RosterKind::TechlineVar => {
-            if spells {
-                sample_roster_spells(rng, RosterKind::TechlineVar)
-            } else {
-                sample_roster(rng, RosterKind::TechlineVar)
-            }
-        }
-        RosterKind::Classic => {
-            if spells {
-                sample_roster_spells(rng, RosterKind::Classic)
-            } else {
-                classic_roster()
-            }
-        }
-        RosterKind::Asym4 => {
-            if spells {
-                sample_roster_spells(rng, RosterKind::Asym4)
-            } else {
-                asym4_kw_vs_rg_roster()
-            }
-        }
-        RosterKind::Catalog => {
-            if spells {
-                sample_roster_spells(rng, RosterKind::Catalog)
-            } else {
-                sample_roster(rng, RosterKind::Catalog)
-            }
-        }
-        RosterKind::Random => {
-            if spells {
-                sample_roster_spells(rng, RosterKind::Random)
-            } else {
-                sample_roster(rng, RosterKind::Random)
-            }
+fn eval_roster_for_pair_wave(
+    kind: RosterKind,
+    wave: u8,
+    rng: &mut ChaCha8Rng,
+) -> (RosterRef, [u32; 2]) {
+    if wave >= 1 {
+        sample_roster_for_wave(rng, kind, wave)
+    } else {
+        match kind {
+            RosterKind::TechlineVar => sample_roster(rng, RosterKind::TechlineVar),
+            RosterKind::Classic => classic_roster(),
+            RosterKind::Asym4 => asym4_kw_vs_rg_roster(),
+            RosterKind::Catalog => sample_roster(rng, RosterKind::Catalog),
+            RosterKind::Random => sample_roster(rng, RosterKind::Random),
         }
     }
+}
+
+#[cfg(test)]
+fn eval_roster_for_pair(kind: RosterKind, rng: &mut ChaCha8Rng) -> (RosterRef, [u32; 2]) {
+    eval_roster_for_pair_wave(kind, match_spells_wave(), rng)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2852,18 +2840,54 @@ fn plan_pair_maps(
 }
 
 #[inline]
-fn stamp_opening_turn_cap(mut s: MinionsState, turn_cap: u16, points_to_win: u8) -> MinionsState {
+fn stamp_opening_turn_cap_wave(
+    mut s: MinionsState,
+    turn_cap: u16,
+    points_to_win: u8,
+    wave: u8,
+) -> MinionsState {
     s.points_to_win = points_to_win.max(1);
     s.adv_necro_sel = match_adv_necro_sel();
-    if match_spells_wave() >= 1 && !s.spells_enabled {
+    if wave >= 1 && !s.spells_enabled {
         let seed = (s.key() as u64) ^ 0x5EED_59E1_1500_0001;
-        s = s.with_spells_wave1(seed);
+        s = s.with_spells_wave(wave, seed);
     }
     s.turn_cap = if turn_cap == 0 {
         0
     } else {
         s.turn.saturating_add(turn_cap)
     };
+    s
+}
+
+#[inline]
+fn stamp_opening_turn_cap(s: MinionsState, turn_cap: u16, points_to_win: u8) -> MinionsState {
+    stamp_opening_turn_cap_wave(s, turn_cap, points_to_win, match_spells_wave())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn resolve_bid_on_map_state_wave(
+    bid: i16,
+    graveyards: Bb,
+    water: Bb,
+    roster: RosterRef,
+    avail: [u32; 2],
+    necros: [NecroSpec; 2],
+    turn_cap: u16,
+    points_to_win: u8,
+    wave: u8,
+    sp_seed: u64,
+) -> MinionsState {
+    let mut s = MinionsState::with_map_and_bid(bid, graveyards, water)
+        .with_roster(roster, avail)
+        .with_necros(necros)
+        .with_adv_necro_sel(match_adv_necro_sel())
+        .with_turn_cap(turn_cap)
+        .with_points_to_win(points_to_win);
+    if wave >= 1 {
+        s = s.with_spells_wave(wave, sp_seed);
+    }
     s
 }
 
@@ -2894,18 +2918,25 @@ fn build_match_start(
         PairMapSpec::Random { with_water } => generate_random_map(rng, with_water),
         PairMapSpec::Default => (DEFAULT_GRAVEYARD_BB, 0),
     };
+    let sp_wave = match_spells_wave();
     let (roster, avail) = match roster_kind {
-        Some(kind) => eval_roster_for_pair(kind, rng),
+        Some(kind) => eval_roster_for_pair_wave(kind, sp_wave, rng),
+        None if sp_wave >= 1 => sample_roster_for_wave(rng, RosterKind::Classic, sp_wave),
         None => classic_roster(),
     };
     let necros = match necro_regime {
-        Some(regime) => sample_necro_mix(rng, &[(regime, 1.0)]),
+        Some(regime) => sample_necro_mix_for_wave(rng, &[(regime, 1.0)], sp_wave),
         None => [NECRO_BASIC; 2],
     };
     let label = map_spec.label();
-    let base = MinionsState::with_map_and_bid(handicap, gy, water)
+    let mut base = MinionsState::with_map_and_bid(handicap, gy, water)
         .with_roster(roster, avail)
-        .with_necros(necros);
+        .with_necros(necros)
+        .with_adv_necro_sel(match_adv_necro_sel());
+    if sp_wave >= 1 && (opening_turns > 0 || opening_max != 0) {
+        let sp_seed: u64 = rng.gen();
+        base = base.with_spells_wave(sp_wave, sp_seed);
+    }
     let start = if opening_turns > 0 {
         let s = match a.lattice.as_ref().or(b.lattice.as_ref()) {
             // Both sides' nets in turn, so neither picks every opening.
@@ -2998,12 +3029,14 @@ fn build_match_start_screened(
             PairMapSpec::Random { with_water } => generate_random_map(rng, with_water),
             PairMapSpec::Default => (DEFAULT_GRAVEYARD_BB, 0),
         };
+        let sp_wave = match_spells_wave();
         let (roster, avail) = match roster_kind {
-            Some(kind) => eval_roster_for_pair(kind, rng),
+            Some(kind) => eval_roster_for_pair_wave(kind, sp_wave, rng),
+            None if sp_wave >= 1 => sample_roster_for_wave(rng, RosterKind::Classic, sp_wave),
             None => classic_roster(),
         };
         let necros = match necro_regime {
-            Some(regime) => sample_necro_mix(rng, &[(regime, 1.0)]),
+            Some(regime) => sample_necro_mix_for_wave(rng, &[(regime, 1.0)], sp_wave),
             None => [NECRO_BASIC; 2],
         };
         let base_h = if opening_turns == 0 && opening_max == 0 {
@@ -3011,9 +3044,14 @@ fn build_match_start_screened(
         } else {
             handicap
         };
-        let base = MinionsState::with_map_and_bid(base_h, gy, water)
+        let mut base = MinionsState::with_map_and_bid(base_h, gy, water)
             .with_roster(roster, avail)
-            .with_necros(necros);
+            .with_necros(necros)
+            .with_adv_necro_sel(match_adv_necro_sel());
+        if sp_wave >= 1 {
+            let sp_seed: u64 = rng.gen();
+            base = base.with_spells_wave(sp_wave, sp_seed);
+        }
         let s = if opening_turns > 0 {
             let opened = match a.lattice.as_ref().or(b.lattice.as_ref()) {
                 Some(_) => {
@@ -3305,15 +3343,19 @@ fn resolve_match_start(
             avail,
             necros,
         } => {
-            let mut base0 = MinionsState::with_map_and_bid(0, *graveyards, *water)
-                .with_roster(*roster, *avail)
-                .with_necros(*necros)
-                .with_adv_necro_sel(match_adv_necro_sel())
-                .with_turn_cap(turn_cap)
-                .with_points_to_win(points_to_win);
-            if match_spells_wave() >= 1 {
-                base0 = base0.with_spells_wave1(salt ^ 0x5EED_59E1_1500_0002);
-            }
+            let sp_wave = match_spells_wave();
+            let base0 = resolve_bid_on_map_state_wave(
+                0,
+                *graveyards,
+                *water,
+                *roster,
+                *avail,
+                *necros,
+                turn_cap,
+                points_to_win,
+                sp_wave,
+                salt ^ 0x5EED_59E1_1500_0002,
+            );
             let compute_bid = || -> Result<i16> {
                 if base0.is_canonical_classic() {
                     let x = match (a.solver, b.solver) {
@@ -3349,15 +3391,18 @@ fn resolve_match_start(
             } else {
                 compute_bid()?
             };
-            let mut st = MinionsState::with_map_and_bid(x, *graveyards, *water)
-                .with_roster(*roster, *avail)
-                .with_necros(*necros)
-                .with_adv_necro_sel(match_adv_necro_sel())
-                .with_turn_cap(turn_cap)
-                .with_points_to_win(points_to_win);
-            if match_spells_wave() >= 1 {
-                st = st.with_spells_wave1(salt ^ 0x5EED_59E1_1500_0003);
-            }
+            let st = resolve_bid_on_map_state_wave(
+                x,
+                *graveyards,
+                *water,
+                *roster,
+                *avail,
+                *necros,
+                turn_cap,
+                points_to_win,
+                sp_wave,
+                salt ^ 0x5EED_59E1_1500_0003,
+            );
             Ok(st)
         }
     }
@@ -3908,7 +3953,7 @@ pub fn play_match_with_rosters_necros_screened(
     }
     if eval_necros.is_some() || saw_non_basic_necro {
         let mut parts = Vec::new();
-        for cat in &NECRO_CATALOG {
+        for cat in &NECRO_CATALOG_WAVE3 {
             if let Some(&(ns, nwdl, adj)) = necro_stats.get(cat.name) {
                 let g = nwdl[0] + nwdl[1] + nwdl[2];
                 if g > 0 {
@@ -4406,11 +4451,12 @@ mod rmap_match_tests {
 
     use super::{
         build_match_start, build_match_start_screened, build_starts_parallel,
-        eval_roster_for_pair, eval_roster_label, lattice_even_bid, lattice_even_bid_with_val,
-        parse_eval_necros, parse_eval_rosters, plan_pair_maps, plan_pair_necros,
-        plan_pair_rosters, play_match, play_match_with_rosters,
+        eval_roster_for_pair, eval_roster_for_pair_wave, eval_roster_label, lattice_even_bid,
+        lattice_even_bid_with_val, parse_eval_necros, parse_eval_rosters, plan_pair_maps,
+        plan_pair_necros, plan_pair_rosters, play_match, play_match_with_rosters,
         play_match_with_rosters_necros_screened, play_match_with_rosters_screened,
-        resolve_match_start, with_money_bid, EvalScreenConfig, LatticePlay, MatchStart,
+        resolve_bid_on_map_state_wave, resolve_match_start, short_opening_from,
+        stamp_opening_turn_cap_wave, with_money_bid, EvalScreenConfig, LatticePlay, MatchStart,
         NecroMixRegime, PairMapSpec, Player,
     };
     use crate::bfs::{Evaluator, Params};
@@ -4420,9 +4466,15 @@ mod rmap_match_tests {
     #[cfg(feature = "board10")]
     use crate::map::STANDARD_MAPS;
     use crate::map::DEFAULT_GRAVEYARD_BB;
+    use crate::spells::{
+        multiset_total, FULL_46_SPELL_MASK, WAVE1_SPELL_MASK, WAVE3_SPELL_MASK,
+    };
     use crate::steps::{StepState, View};
     use crate::tier1::T1Params;
-    use crate::units::{RosterKind, NECRO_ARCANE, NECRO_DEADLY, NECRO_FLURRY, NECRO_ZOMBIE};
+    use crate::units::{
+        RosterKind, TerrainKind, NECRO_ARCANE, NECRO_BASIC, NECRO_CATALOG_WAVE3, NECRO_DEADLY,
+        NECRO_FLURRY, NECRO_MANA, NECRO_TERRAIN, NECRO_ZOMBIE,
+    };
 
     /// Deterministic map-sensitive evaluator whose even-bid point depends on the graveyard layout
     /// so tests can prove Turn-0 and Turn-2 bidding inspect the pair's actual random map.
@@ -5425,5 +5477,102 @@ mod rmap_match_tests {
         .unwrap();
         assert!((0.0..=1.0).contains(&score));
         assert_eq!(wdl[0] + wdl[1] + wdl[2], 8);
+    }
+
+    #[test]
+    fn stepsp_wave_dispatch_routes_wave6_to_full46_and_wave3_rosters() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x57E9_6600);
+
+        // 1. eval_roster_for_pair_wave: Wave 0 = spell-less, Wave 1 = ward only, Wave 3/6 = ward + Flood Ghost.
+        let (r0, _) = eval_roster_for_pair_wave(RosterKind::Classic, 0, &mut rng);
+        assert!(!r0.stats.iter().any(|d| d.is_ward()));
+        let (r1, _) = eval_roster_for_pair_wave(RosterKind::Classic, 1, &mut rng);
+        assert!(r1.stats.iter().any(|d| d.is_ward()));
+        assert!(!r1
+            .stats
+            .iter()
+            .any(|d| d.can_spawn_terrain(TerrainKind::Flood)));
+        let (r6, avail6) = eval_roster_for_pair_wave(RosterKind::Classic, 6, &mut rng);
+        assert!(r6
+            .stats
+            .iter()
+            .any(|d| d.is_ward() && d.can_spawn_terrain(TerrainKind::Flood)));
+
+        // 2. stamp_opening_turn_cap_wave routes wave 1, 3, 6 to exact masks & preserves pre-enabled spells.
+        let base_plain = MinionsState::with_map_and_bid(0, DEFAULT_GRAVEYARD_BB, 0);
+        let s1 = stamp_opening_turn_cap_wave(base_plain.clone(), 40, 2, 1);
+        assert_eq!(
+            s1.spells.as_deref().unwrap().cold.active_mask,
+            WAVE1_SPELL_MASK
+        );
+        let s3 = stamp_opening_turn_cap_wave(base_plain.clone(), 40, 2, 3);
+        assert_eq!(
+            s3.spells.as_deref().unwrap().cold.active_mask,
+            WAVE3_SPELL_MASK
+        );
+        let s6 = stamp_opening_turn_cap_wave(base_plain.clone(), 40, 2, 6);
+        let sp6 = s6.spells.as_deref().unwrap();
+        assert_eq!(sp6.cold.active_mask, FULL_46_SPELL_MASK);
+        assert!(sp6.cold.check_conservation());
+        let total6 = multiset_total(&sp6.cold.deck_counts)
+            + multiset_total(&sp6.cold.hands[0])
+            + multiset_total(&sp6.cold.hands[1])
+            + u16::from(sp6.cold.offered.is_some()) * 2;
+        assert_eq!(total6, 132);
+        // Existing spells on an opened state are preserved verbatim (not overwritten by fallback).
+        let s6_preserved = stamp_opening_turn_cap_wave(s6.clone(), 40, 2, 6);
+        assert_eq!(
+            s6_preserved.spells.as_deref().unwrap().cold.deck_seed,
+            sp6.cold.deck_seed
+        );
+
+        // 3. resolve_bid_on_map_state_wave routes wave 6 to Full-46 (132 cards) and preserves NECRO_TERRAIN/NECRO_MANA.
+        let bid_st = resolve_bid_on_map_state_wave(
+            3,
+            DEFAULT_GRAVEYARD_BB,
+            0,
+            r6,
+            avail6,
+            [NECRO_MANA, NECRO_TERRAIN],
+            50,
+            2,
+            6,
+            0xBEEF_0006,
+        );
+        assert!(bid_st.spells_enabled);
+        assert_eq!(bid_st.adv_necro_count(), 8);
+        assert_eq!(
+            bid_st.spells.as_deref().unwrap().cold.active_mask,
+            FULL_46_SPELL_MASK
+        );
+        assert_eq!(bid_st.necros, [NECRO_MANA, NECRO_TERRAIN]);
+        assert_eq!(bid_st.necros_used, [1 << 6, 1 << 7]);
+
+        // Wave 0 stays spell-less.
+        let bid_st0 = resolve_bid_on_map_state_wave(
+            3,
+            DEFAULT_GRAVEYARD_BB,
+            0,
+            r0,
+            avail6,
+            [NECRO_BASIC, NECRO_BASIC],
+            50,
+            1,
+            0,
+            0xBEEF_0000,
+        );
+        assert!(!bid_st0.spells_enabled);
+        assert!(bid_st0.spells.is_none());
+
+        // 4. NECRO_CATALOG_WAVE3 includes mana & terrain for match reporting.
+        assert!(NECRO_CATALOG_WAVE3.iter().any(|c| c.name == "mana"));
+        assert!(NECRO_CATALOG_WAVE3.iter().any(|c| c.name == "terrain"));
+
+        // 5. Wave-6 opening play preserves Full-46 active_mask and deck conservation across 2 turns.
+        let opened6 = short_opening_from(&s6, 2, &mut rng);
+        assert!(opened6.spells_enabled);
+        let opened_sp6 = opened6.spells.as_deref().unwrap();
+        assert_eq!(opened_sp6.cold.active_mask, FULL_46_SPELL_MASK);
+        assert!(opened_sp6.cold.check_conservation());
     }
 }
