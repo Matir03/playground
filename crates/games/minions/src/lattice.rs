@@ -11164,15 +11164,11 @@ impl Lattice {
                 }
                 self.scache_remove(x);
                 if self.keep_pre_done_sinks {
-            for nd in &mut self.nodes {
-                if !nd.busy && nd.kind == Kind::Sink {
-                    if let Some(st) = nd.st.as_mut() {
+                    if let Some(st) = self.nodes[x as usize].st.as_mut() {
                         st.clear_pre_done();
                     }
                 }
-            }
-        }
-        if evict_level() >= 1 && !self.evict_off {
+                if evict_level() >= 1 && !self.evict_off {
                     let nd = &self.nodes[x as usize];
                     let turn = is_turn_sink_parts(
                         self.start.stage,
@@ -32225,7 +32221,7 @@ mod lattice_xworld_speedup_tests {
     use super::{
         can_possibly_kill_necro, is_own_choice, necro_kill, pending_swapped, prep_compute,
         set_spawn_inherit_tl, swapped, witness_is_pending, Cursor, ExpandOut, Kind, Lattice, Need,
-        StepState, TurnSpec,
+        StepState, TurnSpec, ValueOut,
     };
     use crate::bitboard::{bit, cells};
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
@@ -32688,5 +32684,99 @@ mod lattice_xworld_speedup_tests {
         }
 
         set_spawn_inherit_tl(None);
+    }
+
+    #[test]
+    fn keep_pre_done_sinks_kill_cascade_preserves_other_live_sinks() {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_spells_wave6(0x5052_4544);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = false;
+        s.money = [4, 4];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.reinforcements[0][0] = 2;
+        s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.prime_nw_hist();
+
+        let st = StepState::begin_canonical(s, true, None, 0x5052_4545, TurnSpec::empty(), 4);
+        let mut lat = Lattice::new_unpooled(st).unwrap();
+        lat.keep_pre_done_sinks = true;
+
+        let mut sinks: Vec<u32> = Vec::new();
+        for attempt in 0..20usize {
+            let mut cur = Cursor::at(0, 0.0);
+            for _ in 0..80 {
+                match lat.advance(&mut cur, 1.5).unwrap() {
+                    Need::Expand(n) => {
+                        let (slots, _) = lat.request(n);
+                        let mut logits = vec![-0.5f32; slots.len()];
+                        if !slots.is_empty() {
+                            logits[attempt % slots.len()] = 2.0;
+                        }
+                        lat.feed_expand(
+                            n,
+                            &ExpandOut {
+                                logits,
+                                values: vec![0.5; slots.len()],
+                                value: 0.5,
+                                energy: 0.0,
+                                trunk: None,
+                            },
+                        );
+                    }
+                    Need::Value(n) => {
+                        assert!(
+                            lat.nodes[n as usize].state().pre_done.is_some(),
+                            "live sink {n} must retain pre_done when keep_pre_done_sinks=true"
+                        );
+                        lat.feed_value(n, &ValueOut { v: 0.5, trunk: None });
+                        if !sinks.contains(&n) {
+                            sinks.push(n);
+                        }
+                        break;
+                    }
+                    Need::Done { sink: n, .. } => {
+                        if !sinks.contains(&n) {
+                            sinks.push(n);
+                        }
+                        break;
+                    }
+                    Need::Dead | Need::Wait | Need::Prepare(_) | Need::Child(_, _) => break,
+                }
+            }
+            if sinks.len() >= 2 {
+                break;
+            }
+        }
+        assert!(
+            sinks.len() >= 2,
+            "expected at least 2 distinct live sinks, got {}",
+            sinks.len()
+        );
+        let s0 = sinks[0];
+        let s1 = sinks[1];
+        assert!(lat.nodes[s0 as usize].state().pre_done.is_some());
+        assert!(lat.nodes[s1 as usize].state().pre_done.is_some());
+
+        // `take(s0)` triggers `kill_cascade` on `s0`: it MUST clear `s0`'s `pre_done`
+        // (or evict `s0`), while preserving `pre_done.is_some()` on sibling live sink `s1`!
+        let _ = lat.take(s0).unwrap();
+        assert!(
+            lat.nodes[s0 as usize]
+                .st
+                .as_ref()
+                .is_none_or(|st| st.pre_done.is_none()),
+            "taken sink {s0} must have pre_done cleared"
+        );
+        assert_eq!(lat.nodes[s1 as usize].kind, Kind::Sink);
+        assert!(
+            lat.nodes[s1 as usize].state().pre_done.is_some(),
+            "kill_cascade on sink {s0} must NOT wipe pre_done on sibling live sink {s1}!"
+        );
     }
 }

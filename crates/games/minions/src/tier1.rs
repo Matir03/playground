@@ -22,7 +22,7 @@ use std::ops::{Deref, DerefMut, Index, IndexMut, Range};
 use std::ptr::{drop_in_place, eq as ptr_eq, read as ptr_read};
 use std::result::Result as StdResult;
 use std::slice::{from_ref, Iter as SliceIter};
-use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -62,6 +62,14 @@ pub(crate) const ORIGIN_FRONTIER: u8 = 4;
 pub const ORIGIN_RESET_LETHAL: u8 = 5;
 pub const ORIGIN_RESIGN: u8 = 6;
 pub const ORIGIN_SHARED: u8 = 7;
+
+/// Process-wide cross-world shared opponent turn counters (`Option 1A+`):
+/// `[0]` = published into `ChanceTurnPool`, `[1]` = injected (`ORIGIN_SHARED`), `[2]` = rejected.
+pub static XWORLD_SHARED_STATS: [AtomicU64; 3] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 
 /// Distinct `core_key` constants for synthetic reset/resign children so they never
 /// collide with quiet Core `0` in `CorePool`, `select_core_bandit`, or `sib_reprice`.
@@ -1662,6 +1670,10 @@ pub struct T1Stats {
     pub escape_mult_sum: f64,
     pub theta_dc_sum: f64,
     pub escape_mult_n: u64,
+    /// Cross-world `ChanceTurnPool` (Option 1A+) telemetry: published, injected, rejected.
+    pub shared_pub: u64,
+    pub shared_inj: u64,
+    pub shared_rej: u64,
     /// Net calls made by `run_until`, their rows (tier-2 expansions; tier-1
     /// values of sinks and nodes) and the time inside them.
     pub eval_calls: u64,
@@ -7927,6 +7939,8 @@ impl Tier1 {
             tried_mask: 1u64 << wi,
             turn_key,
         });
+        self.stats.shared_pub += 1;
+        XWORLD_SHARED_STATS[0].fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     /// Own-hand non-starvation schedule (`#128` §2.4): inject from `ChanceTurnPool` iff the
@@ -8011,9 +8025,13 @@ impl Tier1 {
                     .map(|st| (st, core_key, fates_key))
             };
             let Some((mut st, core_key, fates_key)) = realized else {
+                self.stats.shared_rej += 1;
+                XWORLD_SHARED_STATS[2].fetch_add(1, AtomicOrdering::Relaxed);
                 continue;
             };
             if self.has_child_matching_state(wt, &st) {
+                self.stats.shared_rej += 1;
+                XWORLD_SHARED_STATS[2].fetch_add(1, AtomicOrdering::Relaxed);
                 continue;
             }
             st.ensure_turn_lists();
@@ -8072,6 +8090,8 @@ impl Tier1 {
             });
             self.nodes[wt as usize].last_visit = self.visits_done;
             self.stats.widenings += 1;
+            self.stats.shared_inj += 1;
+            XWORLD_SHARED_STATS[1].fetch_add(1, AtomicOrdering::Relaxed);
             if let Some(tv) = terminal {
                 let v_parent = edge_v(same_side, f64::from(tv)) as f32;
                 self.finish_shared_child(vis, wt, id, tv, v_parent);
@@ -20305,5 +20325,86 @@ mod cross_world_share_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cross_world_prod_t2_take_publishes_and_injects_origin_shared() {
+        // Production-flow regression (`#149`/`#150`): real `Tier1` with `t2_take = true`,
+        // `cross_world_share = true`, `K = 4`. Verify that `w_0`'s first widening publishes
+        // into `chance_pools[c]` (not wiped by `take()`/`kill_cascade`), that sibling worlds
+        // attach at least one `ORIGIN_SHARED` child, and that `T1Stats` counters fire.
+        let mut base = MinionsState::with_map_and_bid(0, 0, 0).with_spells_wave6(0x5052_4F44);
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.water = 0;
+        base.side = 0;
+        base.phase = PHASE_ATTACK;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.money = [4, 4];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.reinforcements[0][0] = 1;
+        base.reinforcements[1][0] = 1;
+        base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[idx(1, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[idx(8, 9) as usize] = encode_cell(1, Unit::ZOMBIE);
+        base.prime_nw_hist();
+
+        let worlds = base.sample_spell_worlds(4, 0x5052_4F46);
+        assert_eq!(worlds.len(), 4);
+
+        let mut p = T1Params::default();
+        p.t2_take = true;
+        p.cross_world_share = true;
+        p.spells_det_k = 4;
+        p.pw_c = 1.0;
+        p.pw_alpha = 0.0; // restrict root to 1 chance node so visits go straight into w_0..w_3!
+        p.pw_c_deep = 3.0;
+        p.pw_alpha_deep = 0.5;
+        p.widen_option = false;
+        p.value_prior_tau = 100.0;
+        p.frac_visits = 2;
+        p.core_pool = true;
+        p.core_pool_deep_min = 4;
+        p.ply_dedup = true;
+
+        let mut t1 = Tier1::new(StepState::begin(&base.with_spell_cold(&worlds[0]), 0x5052_4F45), p);
+        t1.set_root_spell_worlds(worlds);
+
+        // 1. After root creation (visit 1) + `w_0`'s first widening (visit 2), `w_0` must have
+        //    published into `chance_pools[c]` despite `t2_take = true`!
+        t1.run(&ConstEval, 2).unwrap();
+        let c = t1.nodes[0].children[0];
+        assert!(t1.nodes[c as usize].is_chance, "root child must be a K=4 chance node");
+        assert_eq!(t1.nodes[c as usize].children.len(), 4);
+        assert!(
+            t1.chance_pools.get(&c).is_some_and(|pool| !pool.entries.is_empty()),
+            "after w_0's first widening with t2_take=true, chance_pools[{c}].entries must be non-empty"
+        );
+        assert!(
+            t1.stats.shared_pub >= 1,
+            "expected stats.shared_pub >= 1 after w_0's first widening, got {}",
+            t1.stats.shared_pub
+        );
+
+        // 2. Continue visits into sibling worlds `w_1..w_3` and verify `ORIGIN_SHARED` injection.
+        t1.run(&ConstEval, 8).unwrap();
+        let mut sibling_shared_attached = 0usize;
+        for &wk in t1.nodes[c as usize].children.iter().skip(1) {
+            let wn = &t1.nodes[wk as usize];
+            if wn.children.iter().any(|&gc| t1.nodes[gc as usize].origin == ORIGIN_SHARED) {
+                sibling_shared_attached += 1;
+            }
+        }
+        assert!(
+            sibling_shared_attached >= 1,
+            "expected at least one sibling world to attach an ORIGIN_SHARED child under t2_take=true, K=4"
+        );
+        assert!(
+            t1.stats.shared_inj >= 1,
+            "expected stats.shared_inj >= 1, got {}",
+            t1.stats.shared_inj
+        );
     }
 }

@@ -93,7 +93,7 @@ use crate::stepsp::{
 };
 use crate::t2route;
 use crate::tally::flush as flush_tally;
-use crate::tier1::{edge_v, Need1, SpecialTurn, T1Params, Tier1, Visit};
+use crate::tier1::{edge_v, Need1, SpecialTurn, T1Params, Tier1, Visit, XWORLD_SHARED_STATS};
 use crate::turn::{realize as realize_turn, TurnSpec};
 use crate::units::{
     sample_roster_for_wave, NecroKind, NecroSpec, RosterKind, RosterRef, ADV_NECROS_FULL,
@@ -10367,6 +10367,12 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         "  fast-realizer memo: {} hits, {} misses",
         crate::steps::KR_MEMO[0].load(Relaxed),
         crate::steps::KR_MEMO[1].load(Relaxed)
+    );
+    eprintln!(
+        "  cross-world shared opp turns (1A+): published {}, injected {}, rejected {}",
+        XWORLD_SHARED_STATS[0].load(Relaxed),
+        XWORLD_SHARED_STATS[1].load(Relaxed),
+        XWORLD_SHARED_STATS[2].load(Relaxed)
     );
     eprintln!(
         "  expansions requested by descents: {}, by descents that ended at a new turn: {}; opening walk {}, played-turn pick {}",
