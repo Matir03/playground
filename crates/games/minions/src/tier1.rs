@@ -6062,7 +6062,7 @@ impl Tier1 {
     #[inline]
     pub fn wants_energy_node(&self, t: u32) -> bool {
         let st = self.nodes[t as usize].state.stage;
-        if st == Stage::PickNecro || st.is_spell_stage() {
+        if st == Stage::PickNecro || st.is_joint_stage() {
             return false;
         }
         if t == 0
@@ -6070,7 +6070,7 @@ impl Tier1 {
             && self.nodes[0]
                 .lattice
                 .as_ref()
-                .is_some_and(|l| l.nodes[self.root_at as usize].stage.is_spell_stage())
+                .is_some_and(|l| l.nodes[self.root_at as usize].stage.is_joint_stage())
         {
             return false;
         }
@@ -6089,7 +6089,7 @@ impl Tier1 {
     #[inline]
     fn core_pool_active_at(&self, t: u32) -> bool {
         let st = self.nodes[t as usize].state.stage;
-        if !self.params.core_pool || st == Stage::PickNecro || st.is_spell_stage() {
+        if !self.params.core_pool || st == Stage::PickNecro || st.is_joint_stage() {
             return false;
         }
         if t == 0 {
@@ -6649,7 +6649,7 @@ impl Tier1 {
     #[inline]
     fn maybe_queue_core_pool_burst_gated(&mut self) {
         let st = self.nodes[0].state.stage;
-        if st == Stage::PickNecro || st.is_spell_stage() {
+        if st == Stage::PickNecro || st.is_joint_stage() {
             return;
         }
         let key = (self.nodes[0].n, self.nodes[0].children.len() as u32);
@@ -6669,7 +6669,7 @@ impl Tier1 {
             || self.root_at != 0
             || self.focus != NONE
             || st0 == Stage::PickNecro
-            || st0.is_spell_stage()
+            || st0.is_joint_stage()
             || self.nodes[0].lattice.is_none()
             || self.nodes[0].children.is_empty()
         {
@@ -7615,7 +7615,7 @@ impl Tier1 {
             if nd.terminal.is_some()
                 || nd.state.base.points_to_win <= 1
                 || nd.state.stage == Stage::PickNecro
-                || nd.state.stage.is_spell_stage()
+                || nd.state.stage.is_joint_stage()
                 || nd.state.base.necro_pick_pending[0]
             {
                 return;
@@ -8513,7 +8513,7 @@ impl Tier1 {
                 vis.worigin = ORIGIN_LATTICE;
                 let free = !(t == 0 && (self.root_at != 0 || self.focus != NONE))
                     && self.nodes[t as usize].state.stage != Stage::PickNecro
-                    && !self.nodes[t as usize].state.stage.is_spell_stage();
+                    && !self.nodes[t as usize].state.stage.is_joint_stage();
                 // rp first (its share of widenings is unchanged, user
                 // 2026-10-25); the frontier replaces only root starts.
                 let mut chosen = None;
@@ -8559,7 +8559,7 @@ impl Tier1 {
             {
                 let free = !(t == 0 && (self.root_at != 0 || self.focus != NONE))
                     && self.nodes[t as usize].state.stage != Stage::PickNecro
-                    && !self.nodes[t as usize].state.stage.is_spell_stage();
+                    && !self.nodes[t as usize].state.stage.is_joint_stage();
                 let mut_blocked = (t > 0 && self.params.mutant_p_deep == 0.0)
                     || (t == 0
                         && self.params.mutant_warmup > 0

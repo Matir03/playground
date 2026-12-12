@@ -33,6 +33,7 @@ use std::mem::take;
 
 use crate::bitboard::{bit, cells, dilate, has, Bb};
 use crate::game::{Minions, MinionsMove, MinionsState, EXHAUSTED};
+use crate::steps::{Stage, StepState};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::turn::{
     move_dest_opt, offset_index, TurnSpec, MOVE_DEST, MOVE_EXILE, N_OFFSETS, TARGET_KILL,
@@ -1140,12 +1141,16 @@ fn group_moves(group: &[(u8, u8)]) -> Vec<MinionsMove> {
 
 /// The decided variables of a turn under construction (a lattice node):
 /// fates of the enemies, then moves of the friends, decided so far.
-pub fn fixes_of(s: &crate::steps::StepState) -> Vec<Fix> {
-    use crate::steps::Stage;
+pub fn fixes_of(s: &StepState) -> Vec<Fix> {
     let (nf, nm) = match s.stage {
         Stage::Fates => (s.idx, 0),
         Stage::Moves => (s.enemies.len(), s.idx),
-        Stage::Spawns | Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => {
+        Stage::Spawns
+        | Stage::Terminal
+        | Stage::EndDurations
+        | Stage::CardSettlement
+        | Stage::PostCombatBoard
+        | Stage::CombatSpells => {
             (s.enemies.len(), s.friends.len())
         }
         Stage::PickNecro => (0, 0),

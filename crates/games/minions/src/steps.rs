@@ -66,22 +66,29 @@ use crate::steps::cand_log::{
     RELAXED as CL_RELAXED,
 };
 use crate::map::{cell_name, dist, rot, NECRO_START, NO_CELL, NUM_CELLS};
+use crate::pcb::{
+    pcb_enumerate_pareto, pcb_feasible, pcb_feasible_complete_checked, pcb_realize_to_moves,
+    PcbCtx, PcbRealization, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO,
+    CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
+};
 use crate::sat::{verify as sat_verify, Fix, SatResult, TurnSat};
 use crate::spells::{
-    is_canonical_noop_cast, multiset_total, DurCast, PhiEval, SpellId, SpellTurnSpec,
-    UnitDur, MAX_DUR_CASTS, MAX_VOLUNTARY_DISCARDS, NUM_SPELLS,
+    is_canonical_noop_cast, multiset_total, DurCast, PhiEval, SpellId, SpellTurnSpec, UnitDur,
+    CAT3_SPELL_MASK, MAX_DUR_CASTS, MAX_VOLUNTARY_DISCARDS, NUM_SPELLS,
 };
 use crate::tally::{
     add as tally_add, COMBAT as TALLY_COMBAT, INC as TALLY_INC, LAZY as TALLY_LAZY,
     NC as TALLY_NC, NODECTX as TALLY_NODECTX,
 };
 use crate::turn::{
-    declared_cycles, kill_damage_against_cells, move_dest_opt, offset_index, realize,
-    realize_attack, realize_attack_quiet, TurnSpec, MOVE_DEST, MOVE_EXILE, MOVE_OFF, NO_MOVE,
-    NO_NECRO_PICK, N_MOVE_CHOICES, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+    attack_part_combat_only, declared_cycles, kill_damage_against_cells, move_dest_opt,
+    offset_index, realize, realize_attack, realize_attack_quiet, realize_pcb_turn, TurnSpec,
+    MOVE_DEST, MOVE_EXILE, MOVE_OFF, NO_MOVE, NO_NECRO_PICK, N_MOVE_CHOICES, N_OFFSETS,
+    TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{
-    Attack, Unit, ADV_NECRO_FULL_NAMES, BUYABLE, LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS, NUM_UNITS,
+    Attack, Unit, ADV_NECRO_FULL_NAMES, BUYABLE, LEGACY_NUM_BUYABLE, LEGACY_NUM_UNITS,
+    NUM_TERRAINS, NUM_UNITS,
 };
 use playground_core::Game;
 
@@ -100,25 +107,60 @@ pub enum Stage {
     PickNecro,
     /// Spell Era EOT unit-targeted (`4a`) and global (`4b` `drain`) duration multiset selection.
     EndDurations,
-    /// Spell Era EOT card settlement: S1 (`mana_well`), S2 (debt discards / random settle), S3 (1-of-2 offer pick).
+    /// Spell Era EOT card settlement: S0 (alt card), S1 (`mana_well`), S2 (debt discards), S3 (offer pick).
     CardSettlement,
+    /// Spell Era Wave 2+ unified post-combat board placement (non-combat moves + spawns + Cat 3).
+    PostCombatBoard,
+    /// Spell Era Wave 3+ combat-phase spells (terrain / doom / enemy displacement; stubbed in Wave 2).
+    CombatSpells,
 }
 
 impl Stage {
-    /// True for Spell Era stages (`EndDurations` or `CardSettlement`), which operate as
+    /// True for EOT Spell Era stages (`EndDurations` or `CardSettlement`), which operate as
     /// single-variable joint decisions (`var = 0`, keyed by `(choice, cell)`).
     #[inline]
     pub const fn is_spell_stage(self) -> bool {
         matches!(self, Stage::EndDurations | Stage::CardSettlement)
     }
+
+    /// True for all single-variable joint stages (`PostCombatBoard`, `CombatSpells`,
+    /// `EndDurations`, `CardSettlement`), all keyed by `(choice, cell)` with `var = 0`.
+    #[inline]
+    pub const fn is_joint_stage(self) -> bool {
+        matches!(
+            self,
+            Stage::PostCombatBoard
+                | Stage::CombatSpells
+                | Stage::EndDurations
+                | Stage::CardSettlement
+        )
+    }
 }
 
-/// Sub-phase of `StepState` within Spell Era stages (`0` before `CardSettlement`).
+/// True iff `base` runs the Wave 2+ unified `Stage::PostCombatBoard` pipeline.
+#[inline]
+pub fn use_pcb_for(base: &MinionsState) -> bool {
+    base.spells_enabled
+        && base
+            .spells
+            .as_deref()
+            .is_some_and(|sp| (sp.cold.active_mask & CAT3_SPELL_MASK) != 0)
+}
+
+/// Sub-phase of `StepState` within `Stage::CardSettlement` (`0` elsewhere).
 pub const SPELL_PHASE_NONE: u8 = 0;
-pub const SPELL_PHASE_S1_WELL: u8 = 1;
-pub const SPELL_PHASE_S2_DEBT: u8 = 2;
-pub const SPELL_PHASE_S3_OFFER: u8 = 3;
-pub const SPELL_PHASE_DONE: u8 = 4;
+pub const SPELL_PHASE_S0_ALT_CARD: u8 = 1;
+pub const SPELL_PHASE_S1_WELL: u8 = 2;
+pub const SPELL_PHASE_S2_DEBT: u8 = 3;
+pub const SPELL_PHASE_S3_OFFER: u8 = 4;
+pub const SPELL_PHASE_DONE: u8 = 5;
+
+/// Choice codes for `Stage::PostCombatBoard` (`var = 0`):
+/// - `0`: `PCB_DONE_CHOICE` (`slot 75`, `cell = 0`)
+/// - `1..=25`: place minion `Unit(choice)` at hex `cell` (`slot 40 + choice`)
+/// - `32..=68`: move Necromancer by offset `k = choice - 32` (`slot 3 + k`, `cell = necro_orig`)
+pub const PCB_DONE_CHOICE: u8 = 0;
+pub const PCB_NECRO_BASE_CHOICE: u8 = 32;
 
 /// Choice codes for `Stage::EndDurations` (`slot = 75 + choice`):
 /// - `0`: `END_DUR_DONE` (`slot 75`, `cell = 0`)
@@ -129,13 +171,27 @@ pub const END_DUR_DRAIN_CHOICE: u8 = 11;
 
 /// Choice codes for `Stage::CardSettlement` (`slot = 93 + choice`):
 /// - `0`: `SETTLE_USE_MANA_WELL` (`slot 93`, `cell = 0`)
-/// - `1`: `SETTLE_SKIP_MANA_WELL` (S1) or `SETTLE_RANDOM_DEBT` (S2) (`slot 94`, `cell = 0`)
-/// - `2`: `SETTLE_DISCARD_SPELL` (`slot 95`, `cell = spell_id`)
-/// - `3`: `SETTLE_PICK_OFFER` (`slot 96`, `cell = spell_id`)
+/// - `1`: `SETTLE_SKIP_OR_RANDOM_CHOICE` (S0 finalize / S1 skip / S2 random) (`slot 94`, `cell = 0`)
+/// - `2`: `SETTLE_DISCARD_CHOICE` (`slot 95`, `cell = spell_id`)
+/// - `3`: `SETTLE_PICK_OFFER_CHOICE` (`slot 96`, `cell = spell_id`)
+/// - `4`: `SETTLE_ALT_CARD_CHOICE` (S0 Cat 3 disambiguation) (`slot 97`, `cell = spell_id in 20..27`)
 pub const SETTLE_USE_WELL_CHOICE: u8 = 0;
 pub const SETTLE_SKIP_OR_RANDOM_CHOICE: u8 = 1;
 pub const SETTLE_DISCARD_CHOICE: u8 = 2;
 pub const SETTLE_PICK_OFFER_CHOICE: u8 = 3;
+pub const SETTLE_ALT_CARD_CHOICE: u8 = 4;
+
+/// Multi-realization Pareto frontier carried from `PCB_DONE` through `EndDurations` into
+/// `Stage::CardSettlement` `SPELL_PHASE_S0_ALT_CARD` (allocated only when `|M_pcb| > 1`).
+#[derive(Clone, Debug)]
+pub(crate) struct PcbParetoState {
+    /// Post-combat `PHASE_ATTACK` state from which `r*` is materialized once S0 resolves.
+    pub s_cs: MinionsState,
+    /// All Pareto-minimal realizations `M_pcb` (`|realizations| >= 2`).
+    pub realizations: Vec<PcbRealization>,
+    /// `min_phi_drop - forced_phi_drop`: subtracted from `phi_no`/`phi_well` in `EndDurations` (`M7`).
+    pub extra_phi_drop: u8,
+}
 
 /// Evaluated Spell Era context for `Stage::EndDurations` / `Stage::CardSettlement` and `lview.rs`.
 #[derive(Clone, Debug)]
@@ -146,25 +202,43 @@ pub(crate) struct SpellEvalCtx {
     pub count_s: i32,
     pub cantrips_k: i32,
     pub total_cost_c: i32,
+    pub extra_phi_drop: u8,
     pub rem_hand: [u8; NUM_SPELLS],
     pub phi: PhiEval,
     pub cur_mana: i32,
 }
 
 impl SpellEvalCtx {
-    pub(crate) fn from_post(
-        post: &MinionsState,
+    /// Evaluate exact `PhiEval`, remaining hand, and mana starting from pre-PCB start-of-turn
+    /// `base.spells` (deducting `spec.pcb_cards` once, plus `spec.durs`, plus settlement if
+    /// requested), reading enemy ward from `board_for_durs`, and applying `extra_phi_drop` (`M7`).
+    pub(crate) fn from_base_and_board(
+        base: &MinionsState,
+        board_for_durs: &MinionsState,
         spec: &SpellTurnSpec,
         include_settlement: bool,
+        extra_phi_drop: u8,
     ) -> Option<Self> {
-        let sp = post.spells.as_deref()?;
+        let sp = base.spells.as_deref()?;
         let base_m0 = i32::from(sp.mana);
         let mut rem_hand = sp.cold.hands[0];
         let h0 = i32::from(multiset_total(&rem_hand));
-        let base_inf_mana = sp.inf_mana || post.side_has_inf_mana(0);
+        let base_inf_mana = sp.inf_mana || base.side_has_inf_mana(0);
         let mut count_s = 0i32;
         let mut cantrips_k = 0i32;
         let mut total_cost_c = 0i32;
+        for i in 0..NUM_CAT3 {
+            let c = spec.pcb_cards[i];
+            if c == 0 {
+                continue;
+            }
+            let sid = 20 + i;
+            rem_hand[sid] = rem_hand[sid].saturating_sub(c);
+            count_s += i32::from(c);
+            if i == CAT3_RETREAT || i == CAT3_LESSER {
+                cantrips_k += i32::from(c);
+            }
+        }
         for dc in spec.durs_slice() {
             let Some(spell) = dc.spell_id() else {
                 continue;
@@ -177,16 +251,16 @@ impl SpellEvalCtx {
             if !base_inf_mana {
                 let ward = if spell.is_enemy_target()
                     && (dc.target as usize) < NUM_CELLS
-                    && post.piece_at(dc.target).is_some()
+                    && board_for_durs.piece_at(dc.target).is_some()
                 {
-                    post.effective_stats_at(dc.target).ward
+                    board_for_durs.effective_stats_at(dc.target).ward
                 } else {
                     0
                 };
                 total_cost_c += i32::from(spell.mana_cost()) + i32::from(ward);
             }
         }
-        let phi = PhiEval::compute(
+        let mut phi = PhiEval::compute(
             base_m0,
             h0,
             base_inf_mana,
@@ -195,6 +269,10 @@ impl SpellEvalCtx {
             cantrips_k,
             total_cost_c,
         );
+        if extra_phi_drop > 0 {
+            phi.phi_no -= i32::from(extra_phi_drop);
+            phi.phi_well -= i32::from(extra_phi_drop);
+        }
         if include_settlement {
             if spec.use_mana_well != 0 {
                 let mw = SpellId::ManaWell.index();
@@ -223,6 +301,7 @@ impl SpellEvalCtx {
             count_s,
             cantrips_k,
             total_cost_c,
+            extra_phi_drop,
             rem_hand,
             phi,
             cur_mana,
@@ -568,9 +647,13 @@ pub struct StepState {
     pub idx: usize,
     /// Destinations claimed by decided friendly moves.
     pub claimed: Bb,
-    /// During `Spawns`: the spawn-phase position with the spawns so far applied.
-    /// (2026-11-16) shared: children clone it per spawn-stage child, and a spawn replaces it whole
+    /// During `Spawns`/`PostCombatBoard`/`EndDurations`/`CardSettlement`: the active post-attack
+    /// or post-PCB state.
     pub post: Option<Arc<MinionsState>>,
+    /// Precomputed Wave 2+ `PostCombatBoard` context for the current `(Fates, CombatMoves)` core.
+    pub(crate) pcb_ctx: Option<Arc<PcbCtx>>,
+    /// Multi-realization Pareto frontier carried from `PCB_DONE` into `S0_ALT_CARD` (`None` when `|M_pcb| <= 1`).
+    pub(crate) pcb_pareto: Option<Arc<PcbParetoState>>,
     /// Turn-order salt; the same salt and position give the same orders.
     pub salt: u64,
     /// The current step's options and, parallel, a witness for each: a
@@ -686,6 +769,8 @@ impl Drop for PooledState {
             idx: _,
             claimed: _,
             post: _,
+            pcb_ctx: _,
+            pcb_pareto: _,
             salt: _,
             opts: _,
             witness: _,
@@ -720,7 +805,7 @@ struct FcPostEntry {
     combat_mask: Bb,
     fc_targets: [u8; NUM_CELLS],
     fc_moves: [u8; NUM_CELLS],
-    spell_sig: Option<Box<([UnitDur; NUM_CELLS], [u16; NUM_CELLS])>>,
+    spell_sig: Option<Box<([UnitDur; NUM_CELLS], [u16; NUM_CELLS], [u8; NUM_TERRAINS], [Bb; 2])>>,
     fc_post: MinionsState,
 }
 
@@ -981,6 +1066,8 @@ impl StepState {
             idx: 0,
             claimed: 0,
             post: None,
+            pcb_ctx: None,
+            pcb_pareto: None,
             salt,
             opts: None,
             witness: TurnSpec::empty(),
@@ -1110,16 +1197,57 @@ impl StepState {
                     self.stage = Stage::Moves;
                     self.idx = 0;
                 }
-                Stage::Moves if self.idx >= self.friends.len() => {
-                    if !self.finish_moves(lazy_next) {
-                        // Only reachable if the caller applied an unchecked
-                        // step; `children` never offers one.
-                        debug_assert!(false, "settled into an unrealizable declaration");
-                        FINISH_MOVES_FAIL.fetch_add(1, Ordering::Relaxed);
-                        self.invalid = true;
+                Stage::Moves => {
+                    if self.use_pcb() {
+                        let (_, open_combat, _, _) = self.combat_move_masks();
+                        if open_combat == 0 {
+                            if !self.finish_combat_for_pcb(lazy_next) {
+                                debug_assert!(false, "settled into an unrealizable combat core");
+                                FINISH_MOVES_FAIL.fetch_add(1, Ordering::Relaxed);
+                                self.invalid = true;
+                                return;
+                            }
+                        } else {
+                            if self.idx < self.friends.len()
+                                && !has(open_combat, self.friends[self.idx])
+                            {
+                                if let Some(rel) = self.friends[self.idx..]
+                                    .iter()
+                                    .position(|&f| has(open_combat, f))
+                                {
+                                    self.friends.swap(self.idx, self.idx + rel);
+                                }
+                            }
+                            return;
+                        }
+                    } else if self.idx >= self.friends.len() {
+                        if !self.finish_moves(lazy_next) {
+                            // Only reachable if the caller applied an unchecked
+                            // step; `children` never offers one.
+                            debug_assert!(false, "settled into an unrealizable declaration");
+                            FINISH_MOVES_FAIL.fetch_add(1, Ordering::Relaxed);
+                            self.invalid = true;
+                            return;
+                        }
+                    } else {
                         return;
                     }
                 }
+                Stage::PostCombatBoard => {
+                    let opts = self.spell_options();
+                    if opts.is_empty() {
+                        debug_assert!(false, "PostCombatBoard settled with 0 legal options");
+                        self.invalid = true;
+                        return;
+                    }
+                    if opts.len() == 1 {
+                        let (choice, cell) = opts[0];
+                        self.apply_pcb_choice_inner(choice, cell);
+                    } else {
+                        return;
+                    }
+                }
+                Stage::CombatSpells => return,
                 Stage::Spawns if self.idx >= self.spawn_cells.len() => {
                     if self.base.spells_enabled {
                         self.stage = Stage::EndDurations;
@@ -1134,7 +1262,11 @@ impl StepState {
                 Stage::EndDurations => {
                     if !self.has_non_done_end_duration_option() {
                         self.stage = Stage::CardSettlement;
-                        self.spell_phase = SPELL_PHASE_S1_WELL;
+                        self.spell_phase = if self.pcb_pareto.is_some() {
+                            SPELL_PHASE_S0_ALT_CARD
+                        } else {
+                            SPELL_PHASE_S1_WELL
+                        };
                         self.idx = 0;
                     } else {
                         return;
@@ -1167,6 +1299,68 @@ impl StepState {
         self.allow_exile = allow_exile;
     }
 
+    /// Whether this turn runs the Wave 2+ unified `Stage::PostCombatBoard` pipeline.
+    #[inline]
+    pub fn use_pcb(&self) -> bool {
+        use_pcb_for(&self.base)
+    }
+
+    /// Additional `Phi` drop from unresolved `|M_pcb| > 1` realizations during `Stage::EndDurations` (`M7`).
+    #[inline]
+    pub(crate) fn pcb_extra_phi_drop(&self) -> u8 {
+        if self.stage == Stage::EndDurations {
+            self.pcb_pareto.as_deref().map_or(0, |p| p.extra_phi_drop)
+        } else {
+            0
+        }
+    }
+
+    /// Current committed Necromancer move offset under `pcb_mode == 1` (or `NO_MOVE` if uncommitted / absent).
+    #[inline]
+    pub fn pcb_necro_move(&self) -> u8 {
+        let Some(ctx) = self.pcb_ctx.as_deref() else {
+            return NO_MOVE;
+        };
+        if ctx.necro_orig == NO_CELL {
+            return NO_MOVE;
+        }
+        self.spec.moves[ctx.necro_orig as usize]
+    }
+
+    /// Realize the `(Fates, CombatMoves)` core in `PHASE_ATTACK` and enter `Stage::PostCombatBoard`
+    /// (`M2` + `M6`: immediately calls `next_turn` if mid-turn Necro kill / board reset occurred).
+    fn finish_combat_for_pcb(&mut self, lazy_next: bool) -> bool {
+        let (_, committed_combat_dests, _, _) = combat_core_masks(&self.base, &self.spec);
+        let mut fc_spec = self.spec;
+        fc_spec.spawns = [0; NUM_CELLS];
+        fc_spec.spells = SpellTurnSpec::EMPTY;
+        fc_spec.spells.pcb_mode = 1;
+        let Ok((s_cs, _)) = attack_part_combat_only(&self.base, &fc_spec, self.allow_exile) else {
+            return false;
+        };
+        self.spec.spells.pcb_mode = 1;
+        let board_reset = (!self.base.post_reset_same_turn && s_cs.post_reset_same_turn)
+            || s_cs.scores != self.base.scores;
+        if s_cs.winner != 0 || board_reset || s_cs.side != 0 {
+            self.next_turn(s_cs, lazy_next);
+            return true;
+        }
+        let combat_units_alive = committed_combat_dests & s_cs.side_bb(0);
+        let ctx = PcbCtx::new(&self.base, &s_cs, combat_units_alive, self.allow_exile);
+        self.spec.spawns = ctx.forced_spawns;
+        if ctx.necro_orig != NO_CELL && ctx.forced_necro_move != NO_MOVE {
+            self.spec.moves[ctx.necro_orig as usize] = ctx.forced_necro_move;
+        }
+        self.spawn_cells = CellList::new();
+        self.post = Some(Arc::new(s_cs));
+        self.pcb_ctx = Some(Arc::new(ctx));
+        self.pcb_pareto = None;
+        self.stage = Stage::PostCombatBoard;
+        self.spell_phase = SPELL_PHASE_NONE;
+        self.idx = 0;
+        true
+    }
+
     /// Realize the fates and moves. On success moves to `Spawns` (or on to the
     /// next turn / `Terminal`); on failure returns false and leaves `self` as is.
     fn finish_moves(&mut self, lazy_next: bool) -> bool {
@@ -1197,8 +1391,11 @@ impl StepState {
                         return e.spell_sig.is_none();
                     }
                     match (e.spell_sig.as_deref(), self.base.spells.as_deref()) {
-                        (Some((durs, dmg)), Some(sp)) => {
-                            *durs == sp.unit_durs && *dmg == sp.dmg_hi
+                        (Some((durs, dmg, terr, blk)), Some(sp)) => {
+                            *durs == sp.unit_durs
+                                && *dmg == sp.dmg_hi
+                                && *terr == sp.terrains
+                                && *blk == sp.blockades
                         }
                         (None, None) => true,
                         _ => false,
@@ -1245,10 +1442,9 @@ impl StepState {
                                 staying_enemies,
                             );
                             let spell_sig = if self.base.spells_enabled {
-                                self.base
-                                    .spells
-                                    .as_deref()
-                                    .map(|sp| Box::new((sp.unit_durs, sp.dmg_hi)))
+                                self.base.spells.as_deref().map(|sp| {
+                                    Box::new((sp.unit_durs, sp.dmg_hi, sp.terrains, sp.blockades))
+                                })
                             } else {
                                 None
                             };
@@ -1454,7 +1650,10 @@ impl StepState {
                 let name = ADV_NECRO_FULL_NAMES.get(v as usize).copied().unwrap_or("?");
                 format!("pick {name}")
             }
-            Stage::EndDurations | Stage::CardSettlement => self.spell_step_label(v, 0),
+            Stage::EndDurations
+            | Stage::CardSettlement
+            | Stage::PostCombatBoard
+            | Stage::CombatSpells => self.spell_step_label(v, 0),
         }
     }
 
@@ -1615,7 +1814,10 @@ impl StepState {
                     }
                 }
             }
-            Stage::EndDurations | Stage::CardSettlement => (OptList::new(), Vec::new()),
+            Stage::EndDurations
+            | Stage::CardSettlement
+            | Stage::PostCombatBoard
+            | Stage::CombatSpells => (OptList::new(), Vec::new()),
             Stage::Fates => {
                 let e = cur_cell.unwrap_or_else(|| self.enemies[self.idx]);
                 self.fate_options_at(e, allow_exile, wit, oracle, same, node_ctx)
@@ -1662,7 +1864,11 @@ impl StepState {
             Stage::Fates => &self.enemies[self.idx..],
             Stage::Moves | Stage::PickNecro => &self.friends[self.idx..],
             Stage::Spawns => &self.spawn_cells[self.idx..],
-            Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => &[],
+            Stage::Terminal
+            | Stage::EndDurations
+            | Stage::CardSettlement
+            | Stage::PostCombatBoard
+            | Stage::CombatSpells => &[],
         }
     }
 
@@ -1676,7 +1882,11 @@ impl StepState {
             Stage::Fates => &mut s.enemies,
             Stage::Moves | Stage::PickNecro => &mut s.friends,
             Stage::Spawns => &mut s.spawn_cells,
-            Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => return s,
+            Stage::Terminal
+            | Stage::EndDurations
+            | Stage::CardSettlement
+            | Stage::PostCombatBoard
+            | Stage::CombatSpells => return s,
         };
         if let Some(j) = list[i..].iter().position(|&x| x == h) {
             list.swap(i, i + j);
@@ -1740,7 +1950,11 @@ impl StepState {
             } else {
                 self.spawn_cells[self.idx]
             }),
-            Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => None,
+            Stage::Terminal
+            | Stage::EndDurations
+            | Stage::CardSettlement
+            | Stage::PostCombatBoard
+            | Stage::CombatSpells => None,
         };
         self.compute_options_sparse_at(cur, allow_exile, oracle, same, false, node_ctx)
     }
@@ -1924,6 +2138,8 @@ impl StepState {
                     | Stage::PickNecro
                     | Stage::EndDurations
                     | Stage::CardSettlement
+                    | Stage::PostCombatBoard
+                    | Stage::CombatSpells
             )
             || (self.stage == Stage::Moves && self.idx + 1 >= self.friends.len())
             || is_pending(w)
@@ -2049,6 +2265,8 @@ impl StepState {
             idx: self.idx,
             claimed: self.claimed,
             post: self.post.clone(),
+            pcb_ctx: self.pcb_ctx.clone(),
+            pcb_pareto: self.pcb_pareto.clone(),
             salt: self.salt,
             opts: None,
             witness: self.witness,
@@ -2220,6 +2438,8 @@ impl StepState {
             (Some(d), Some(s)) => d.clone_from(s),
             (d, s) => *d = s.clone(),
         }
+        self.pcb_ctx.clone_from(&src.pcb_ctx);
+        self.pcb_pareto.clone_from(&src.pcb_pareto);
         self.salt = src.salt;
         self.opts = None;
         self.witness = src.witness;
@@ -2291,6 +2511,8 @@ impl StepState {
             idx: _,
             claimed: _,
             post: _,
+            pcb_ctx: _,
+            pcb_pareto: _,
             salt: _,
             opts: _,
             witness: _,
@@ -2314,6 +2536,8 @@ impl StepState {
             addr_of_mut!((*p).idx).write(self.idx);
             addr_of_mut!((*p).claimed).write(self.claimed);
             addr_of_mut!((*p).post).write(self.post.clone());
+            addr_of_mut!((*p).pcb_ctx).write(self.pcb_ctx.clone());
+            addr_of_mut!((*p).pcb_pareto).write(self.pcb_pareto.clone());
             addr_of_mut!((*p).salt).write(self.salt);
             addr_of_mut!((*p).opts).write(None);
             addr_of_mut!((*p).witness).write(*witness);
@@ -2363,6 +2587,8 @@ impl StepState {
             idx: self.idx,
             claimed: self.claimed,
             post: self.post.clone(),
+            pcb_ctx: self.pcb_ctx.clone(),
+            pcb_pareto: self.pcb_pareto.clone(),
             salt: self.salt,
             opts: None,
             witness,
@@ -2382,7 +2608,11 @@ impl StepState {
                 Stage::Fates => Some(&mut self.enemies),
                 Stage::Moves | Stage::PickNecro => Some(&mut self.friends),
                 Stage::Spawns => Some(&mut self.spawn_cells),
-                Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => None,
+                Stage::Terminal
+            | Stage::EndDurations
+            | Stage::CardSettlement
+            | Stage::PostCombatBoard
+            | Stage::CombatSpells => None,
             };
             if let Some(list) = list {
                 if let Some(j) = list[i..].iter().position(|&x| x == h) {
@@ -2453,7 +2683,11 @@ impl StepState {
                 }
                 self.idx += 1;
             }
-            Stage::Terminal | Stage::EndDurations | Stage::CardSettlement => {}
+            Stage::Terminal
+            | Stage::EndDurations
+            | Stage::CardSettlement
+            | Stage::PostCombatBoard
+            | Stage::CombatSpells => {}
             Stage::PickNecro => {
                 self.spec.necro_pick = v;
                 self.idx += 1;
@@ -2461,17 +2695,19 @@ impl StepState {
         }
     }
 
-    // ── Spell Era Wave 1 (`Stage::EndDurations` & `Stage::CardSettlement`) ───
+    // ── Spell Era (`Stage::PostCombatBoard`, `EndDurations`, `CardSettlement`) ───
 
     /// Evaluate exact remaining hand, `PhiEval`, effective mana, and `inf_mana`
-    /// for the current pre-spell `self.post` and `self.spec.spells`.
+    /// for the current pre-spell `self.base` / `self.post` and `self.spec.spells`.
     #[cfg(test)]
     pub(crate) fn spell_eval_ctx(&self) -> Option<SpellEvalCtx> {
         let post = self.post.as_deref()?;
-        SpellEvalCtx::from_post(
+        SpellEvalCtx::from_base_and_board(
+            &self.base,
             post,
             &self.spec.spells,
             self.stage == Stage::CardSettlement,
+            self.pcb_extra_phi_drop(),
         )
     }
 
@@ -2480,19 +2716,296 @@ impl StepState {
         self.spell_options().len() > 1
     }
 
-    /// Legal `(choice, cell)` options for `Stage::EndDurations` or `Stage::CardSettlement`,
-    /// sorted by `(choice, cell)` (`W1`: single joint 1-variable decision with `var = 0`).
+    /// Filter `self.pcb_pareto` realizations to those compatible with `self.spec.spells.pcb_cards`
+    /// and the committed `Stage::EndDurations` multiset `S_dur` (`#1575 §2.4`).
+    fn filtered_pcb_realizations(&self) -> Vec<PcbRealization> {
+        let Some(pareto) = self.pcb_pareto.as_deref() else {
+            return Vec::new();
+        };
+        let Some(post) = self.post.as_deref() else {
+            return Vec::new();
+        };
+        let committed = self.spec.spells.pcb_cards;
+        let has_durs = self.spec.spells.n_durs > 0;
+        let mut out = Vec::with_capacity(pareto.realizations.len());
+        for r in &pareto.realizations {
+            if (0..NUM_CAT3).any(|i| r.counts[i] < committed[i]) {
+                continue;
+            }
+            if has_durs {
+                let mut test_sp = self.spec.spells;
+                test_sp.pcb_cards = r.counts;
+                let ok = SpellEvalCtx::from_base_and_board(&self.base, post, &test_sp, false, 0)
+                    .is_some_and(|c| c.phi.is_legal(c.count_s));
+                if !ok {
+                    continue;
+                }
+            }
+            out.push(r.clone());
+        }
+        out
+    }
+
+    /// Materialize a selected unique `PcbRealization` `r*` into `self.spec.spells` and `self.post`
+    /// (`M6`), clearing `self.pcb_pareto`.
+    fn finalize_pcb_realization(&mut self, r: &PcbRealization) -> bool {
+        let Some(ctx) = self.pcb_ctx.as_deref() else {
+            return false;
+        };
+        let Some(pareto) = self.pcb_pareto.as_deref() else {
+            return false;
+        };
+        let necro_move = self.pcb_necro_move();
+        let Ok(moves) = pcb_realize_to_moves(&pareto.s_cs, ctx, necro_move, &self.spec.spawns, r)
+        else {
+            return false;
+        };
+        let mut s_post = pareto.s_cs.clone();
+        for mv in &moves {
+            if !Minions::is_legal(&s_post, mv) {
+                return false;
+            }
+            s_post = Minions::apply(&s_post, mv);
+        }
+        self.spec.spells.pcb_cards = r.counts;
+        self.spec.spells.set_pcb_money_spent(r.gold_spent);
+        self.spec.spells.set_pcb_exiled_mask(r.exiled_mask);
+        self.post = Some(Arc::new(s_post));
+        self.pcb_pareto = None;
+        true
+    }
+
+    /// Apply one `(choice, cell)` decision inside `Stage::PostCombatBoard` without settling.
+    fn apply_pcb_choice_inner(&mut self, choice: u8, cell: u8) {
+        if choice == PCB_DONE_CHOICE {
+            let Some(ctx) = self.pcb_ctx.as_deref() else {
+                self.invalid = true;
+                return;
+            };
+            let Some(s_cs_arc) = self.post.as_ref() else {
+                self.invalid = true;
+                return;
+            };
+            let necro_move = self.pcb_necro_move();
+            let m_pcb = pcb_enumerate_pareto(s_cs_arc, ctx, necro_move, &self.spec.spawns);
+            if m_pcb.is_empty() {
+                self.invalid = true;
+                return;
+            }
+            let mut forced = m_pcb[0].counts;
+            let mut min_phi_drop = m_pcb[0].phi_drop;
+            let mut min_gold = m_pcb[0].gold_spent;
+            for r in &m_pcb[1..] {
+                for i in 0..NUM_CAT3 {
+                    forced[i] = forced[i].min(r.counts[i]);
+                }
+                min_phi_drop = min_phi_drop.min(r.phi_drop);
+                min_gold = min_gold.min(r.gold_spent);
+            }
+            let forced_phi_drop = forced[CAT3_REPO]
+                + forced[CAT3_PORTAL]
+                + forced[CAT3_SPAWN]
+                + forced[CAT3_FAR]
+                + forced[CAT3_RAISE];
+            let extra_phi_drop = min_phi_drop.saturating_sub(forced_phi_drop);
+
+            let Ok(moves) =
+                pcb_realize_to_moves(s_cs_arc, ctx, necro_move, &self.spec.spawns, &m_pcb[0])
+            else {
+                self.invalid = true;
+                return;
+            };
+            let mut s_post = (**s_cs_arc).clone();
+            for mv in &moves {
+                if !Minions::is_legal(&s_post, mv) {
+                    self.invalid = true;
+                    return;
+                }
+                s_post = Minions::apply(&s_post, mv);
+            }
+            if m_pcb.len() == 1 {
+                let r = &m_pcb[0];
+                self.spec.spells.pcb_cards = r.counts;
+                self.spec.spells.set_pcb_money_spent(r.gold_spent);
+                self.spec.spells.set_pcb_exiled_mask(r.exiled_mask);
+                self.post = Some(Arc::new(s_post));
+                self.pcb_pareto = None;
+            } else {
+                let s_cs_owned = (**s_cs_arc).clone();
+                self.spec.spells.pcb_cards = forced;
+                self.spec.spells.set_pcb_money_spent(min_gold);
+                self.spec.spells.set_pcb_exiled_mask(m_pcb[0].exiled_mask);
+                self.post = Some(Arc::new(s_post));
+                self.pcb_pareto = Some(Arc::new(PcbParetoState {
+                    s_cs: s_cs_owned,
+                    realizations: m_pcb,
+                    extra_phi_drop,
+                }));
+            }
+            self.stage = Stage::EndDurations;
+            self.spell_phase = SPELL_PHASE_NONE;
+            self.idx = 0;
+        } else if (1..NUM_UNITS as u8).contains(&choice) {
+            if (cell as usize) < NUM_CELLS {
+                self.spec.spawns[cell as usize] = choice;
+            }
+        } else if choice >= PCB_NECRO_BASE_CHOICE
+            && ((choice - PCB_NECRO_BASE_CHOICE) as usize) < N_OFFSETS
+        {
+            if let Some(ctx) = self.pcb_ctx.as_deref() {
+                if ctx.necro_orig != NO_CELL {
+                    self.spec.moves[ctx.necro_orig as usize] = choice - PCB_NECRO_BASE_CHOICE;
+                }
+            }
+        }
+    }
+
+    /// Legal `(choice, cell)` options for `Stage::PostCombatBoard`, `Stage::EndDurations`, or
+    /// `Stage::CardSettlement`, sorted by `(choice, cell)` (single joint decision with `var = 0`).
     pub fn spell_options(&self) -> Vec<(u8, u8)> {
         let Some(post) = self.post.as_deref() else {
             return Vec::new();
         };
+        if self.stage == Stage::PostCombatBoard {
+            let Some(ctx) = self.pcb_ctx.as_deref() else {
+                return Vec::new();
+            };
+            let necro_move = self.pcb_necro_move();
+            let mut out = Vec::new();
+            if pcb_feasible_complete_checked(post, ctx, necro_move, &self.spec.spawns) {
+                out.push((PCB_DONE_CHOICE, 0));
+            }
+            if let Some(ni) = ctx.necro_idx {
+                if necro_move == NO_MOVE {
+                    let reach = ctx.units[ni].reach_0;
+                    let n_orig = ctx.necro_orig;
+                    for k in 0..N_OFFSETS as u8 {
+                        let dst = MOVE_DEST[n_orig as usize][k as usize];
+                        if dst == NO_CELL
+                            || !has(reach, dst)
+                            || self.spec.spawns[dst as usize] != 0
+                        {
+                            continue;
+                        }
+                        if pcb_feasible(ctx, k, &self.spec.spawns, false) {
+                            out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                        }
+                    }
+                }
+            }
+            let mut occupied: Bb = ctx.e_keep;
+            for c in 0..NUM_CELLS {
+                if self.spec.spawns[c] != 0 {
+                    occupied |= bit(c as u8);
+                }
+            }
+            if ctx.necro_orig != NO_CELL
+                && necro_move != NO_MOVE
+                && (necro_move as usize) < N_OFFSETS
+            {
+                let ndst = MOVE_DEST[ctx.necro_orig as usize][necro_move as usize];
+                if ndst != NO_CELL {
+                    occupied |= bit(ndst);
+                }
+            }
+            let has_portal = ctx.budget.c_portal > 0 && ctx.budget.phi_budget > 0;
+            let repo_cap = if ctx.budget.phi_budget > 0 {
+                ctx.budget.c_repo.min(ctx.budget.phi_budget)
+            } else {
+                0
+            };
+            let mut anchor_bb: Bb = 0;
+            if ctx.allow_spawn {
+                for u in &ctx.units {
+                    if !u.exhausted {
+                        anchor_bb |= u.reach_0;
+                    }
+                }
+            }
+            let sp_d1 = if anchor_bb != 0 { dilate(anchor_bb) } else { 0 };
+            let sp_d2 = if sp_d1 != 0 && ctx.budget.c_far > 0 && ctx.budget.phi_budget > 0 {
+                dilate(sp_d1)
+            } else {
+                0
+            };
+            let sp_reach_raw = sp_d1 | sp_d2;
+            let mut next_spawns = self.spec.spawns;
+            for t in 1..NUM_UNITS as u8 {
+                if !ctx.type_occupied[t as usize] {
+                    continue;
+                }
+                let unit = Unit(t);
+                let slot = unit.reinforcement_slot();
+                let can_spawn_t = ctx.allow_spawn
+                    && (slot.is_some_and(|sl| {
+                        ctx.reinf_0[sl] > 0 || (ctx.can_buy[sl] && ctx.unit_cost[sl] <= ctx.money_0)
+                    }) || (unit == Unit::ZOMBIE
+                        && ctx.budget.c_raise > 0
+                        && ctx.budget.phi_budget > 0));
+                let mut cand_bb: Bb = 0;
+                let mut has_existing = false;
+                for u in &ctx.units {
+                    if !u.is_necro && u.utype.0 == t {
+                        has_existing = true;
+                        if has_portal {
+                            cand_bb |= u.enter_bb | bit(u.pos);
+                        } else {
+                            let mut r = u.reach_0;
+                            let max_sh = repo_cap + if u.attacked { ctx.budget.c_retreat } else { 0 };
+                            for _ in 0..max_sh {
+                                r |= dilate(r) & u.enter_bb;
+                            }
+                            cand_bb |= r | bit(u.pos);
+                        }
+                    }
+                }
+                if !has_existing && !can_spawn_t {
+                    continue;
+                }
+                let blink_reinf = has_existing
+                    && ctx.allow_spawn
+                    && ctx.allow_exile
+                    && ctx
+                        .units
+                        .iter()
+                        .any(|u| !u.is_necro && u.utype.0 == t && u.has_blink && !u.exhausted);
+                if can_spawn_t || blink_reinf {
+                    let enter_t = if ctx.type_flying[t as usize] {
+                        FULL & !ctx.e_keep
+                    } else {
+                        FULL & !(ctx.e_keep | ctx.water)
+                    };
+                    if has_portal {
+                        cand_bb |= enter_t;
+                    } else {
+                        let mut sr = sp_reach_raw & enter_t;
+                        for _ in 0..repo_cap {
+                            sr |= dilate(sr) & enter_t;
+                        }
+                        cand_bb |= sr;
+                    }
+                }
+                for h in cells(cand_bb & !occupied) {
+                    next_spawns[h as usize] = t;
+                    if pcb_feasible(ctx, necro_move, &next_spawns, false) {
+                        out.push((t, h));
+                    }
+                    next_spawns[h as usize] = 0;
+                }
+            }
+            out.sort_unstable();
+            return out;
+        }
         let Some(sp) = post.spells.as_deref() else {
             return Vec::new();
         };
-        let Some(ctx) = SpellEvalCtx::from_post(
+        let extra_phi_drop = self.pcb_extra_phi_drop();
+        let Some(ctx) = SpellEvalCtx::from_base_and_board(
+            &self.base,
             post,
             &self.spec.spells,
             self.stage == Stage::CardSettlement,
+            extra_phi_drop,
         ) else {
             return Vec::new();
         };
@@ -2537,7 +3050,7 @@ impl StepState {
                         } else {
                             i32::from(spell.mana_cost()) + i32::from(ward)
                         };
-                        let next_phi = PhiEval::compute(
+                        let mut next_phi = PhiEval::compute(
                             ctx.base_m0,
                             ctx.h0,
                             ctx.base_inf_mana,
@@ -2546,6 +3059,10 @@ impl StepState {
                             ctx.cantrips_k + i32::from(spell.is_cantrip()),
                             ctx.total_cost_c + add_cost,
                         );
+                        if extra_phi_drop > 0 {
+                            next_phi.phi_no -= i32::from(extra_phi_drop);
+                            next_phi.phi_well -= i32::from(extra_phi_drop);
+                        }
                         if !next_phi.is_legal(ctx.count_s + 1) {
                             continue;
                         }
@@ -2574,7 +3091,7 @@ impl StepState {
                 }
                 // Cat 4b global `drain` (SpellId 37 -> choice 11, slot 86, cell 0).
                 if ctx.rem_hand[SpellId::Drain.index()] > 0 {
-                    let next_phi = PhiEval::compute(
+                    let mut next_phi = PhiEval::compute(
                         ctx.base_m0,
                         ctx.h0,
                         ctx.base_inf_mana,
@@ -2583,12 +3100,28 @@ impl StepState {
                         ctx.cantrips_k + 1,
                         ctx.total_cost_c,
                     );
+                    if extra_phi_drop > 0 {
+                        next_phi.phi_no -= i32::from(extra_phi_drop);
+                        next_phi.phi_well -= i32::from(extra_phi_drop);
+                    }
                     if next_phi.is_legal(ctx.count_s + 1) {
                         out.push((END_DUR_DRAIN_CHOICE, 0));
                     }
                 }
             }
             Stage::CardSettlement => match self.spell_phase {
+                SPELL_PHASE_S0_ALT_CARD => {
+                    let m_filt = self.filtered_pcb_realizations();
+                    let committed = self.spec.spells.pcb_cards;
+                    for i in 0..NUM_CAT3 {
+                        if m_filt.iter().any(|r| r.counts[i] > committed[i]) {
+                            out.push((SETTLE_ALT_CARD_CHOICE, 20 + i as u8));
+                        }
+                    }
+                    if m_filt.iter().any(|r| r.counts == committed) {
+                        out.push((SETTLE_SKIP_OR_RANDOM_CHOICE, 0));
+                    }
+                }
                 SPELL_PHASE_S1_WELL => {
                     if ctx.phi.mana_well_optional() {
                         out.push((SETTLE_USE_WELL_CHOICE, 0));
@@ -2638,7 +3171,7 @@ impl StepState {
         out
     }
 
-    /// Auto-advance forced micro-steps in `Stage::CardSettlement` (`S1 -> S2 -> S3 -> Sink`).
+    /// Auto-advance forced micro-steps in `Stage::CardSettlement` (`S0 -> S1 -> S2 -> S3 -> Sink`).
     /// Returns `true` if `self` advanced (caller should keep looping `settle_inner`),
     /// or `false` if stopped at a genuine multi-way `CardSettlement` choice.
     fn advance_card_settlement_step(&mut self, lazy_next: bool) -> bool {
@@ -2652,7 +3185,46 @@ impl StepState {
             self.next_turn(next, lazy_next);
             return true;
         };
-        let Some(ctx) = SpellEvalCtx::from_post(post, &self.spec.spells, true) else {
+        if self.spell_phase == SPELL_PHASE_S0_ALT_CARD {
+            if self.pcb_pareto.is_none() {
+                self.spell_phase = SPELL_PHASE_S1_WELL;
+                return true;
+            }
+            let m_filt = self.filtered_pcb_realizations();
+            if m_filt.is_empty() {
+                self.invalid = true;
+                return false;
+            }
+            let mut common = m_filt[0].counts;
+            for r in &m_filt[1..] {
+                for i in 0..NUM_CAT3 {
+                    common[i] = common[i].min(r.counts[i]);
+                }
+            }
+            self.spec.spells.pcb_cards = common;
+            let all_same_counts = m_filt.iter().all(|r| r.counts == common);
+            if m_filt.len() == 1 || all_same_counts {
+                let best = m_filt
+                    .iter()
+                    .min_by(|a, b| {
+                        a.gold_spent
+                            .cmp(&b.gold_spent)
+                            .then_with(|| b.reinf_after.cmp(&a.reinf_after))
+                    })
+                    .expect("non-empty filtered realizations")
+                    .clone();
+                if !self.finalize_pcb_realization(&best) {
+                    self.invalid = true;
+                    return false;
+                }
+                self.spell_phase = SPELL_PHASE_S1_WELL;
+                return true;
+            }
+            return false;
+        }
+        let Some(ctx) =
+            SpellEvalCtx::from_base_and_board(&self.base, post, &self.spec.spells, true, 0)
+        else {
             self.invalid = true;
             return false;
         };
@@ -2747,14 +3319,21 @@ impl StepState {
         }
     }
 
-    /// Apply one `(choice, cell)` decision within `Stage::EndDurations` or `Stage::CardSettlement`
-    /// and settle (auto-collapsing forced steps / transitioning to the next turn).
+    /// Apply one `(choice, cell)` decision within `Stage::PostCombatBoard`, `Stage::EndDurations`,
+    /// or `Stage::CardSettlement` and settle (auto-collapsing forced steps / transitioning turns).
     pub(crate) fn apply_spell_choice(&mut self, choice: u8, cell: u8, lazy_next: bool) {
         match self.stage {
+            Stage::PostCombatBoard => {
+                self.apply_pcb_choice_inner(choice, cell);
+            }
             Stage::EndDurations => {
                 if choice == END_DUR_DONE_CHOICE {
                     self.stage = Stage::CardSettlement;
-                    self.spell_phase = SPELL_PHASE_S1_WELL;
+                    self.spell_phase = if self.pcb_pareto.is_some() {
+                        SPELL_PHASE_S0_ALT_CARD
+                    } else {
+                        SPELL_PHASE_S1_WELL
+                    };
                     self.idx = 0;
                 } else if (1..=10).contains(&choice) {
                     let spell = SpellId::from_u8(27 + (choice - 1)).expect("cat4a spell");
@@ -2769,6 +3348,35 @@ impl StepState {
                 }
             }
             Stage::CardSettlement => match self.spell_phase {
+                SPELL_PHASE_S0_ALT_CARD => {
+                    if choice == SETTLE_ALT_CARD_CHOICE
+                        && (20..27).contains(&cell)
+                    {
+                        self.spec.spells.pcb_cards[(cell - 20) as usize] =
+                            self.spec.spells.pcb_cards[(cell - 20) as usize].saturating_add(1);
+                    } else if choice == SETTLE_SKIP_OR_RANDOM_CHOICE {
+                        let committed = self.spec.spells.pcb_cards;
+                        let m_filt = self.filtered_pcb_realizations();
+                        if let Some(best) = m_filt
+                            .iter()
+                            .filter(|r| r.counts == committed)
+                            .min_by(|a, b| {
+                                a.gold_spent
+                                    .cmp(&b.gold_spent)
+                                    .then_with(|| b.reinf_after.cmp(&a.reinf_after))
+                            })
+                            .cloned()
+                        {
+                            if !self.finalize_pcb_realization(&best) {
+                                self.invalid = true;
+                            } else {
+                                self.spell_phase = SPELL_PHASE_S1_WELL;
+                            }
+                        } else {
+                            self.invalid = true;
+                        }
+                    }
+                }
                 SPELL_PHASE_S1_WELL => {
                     self.spec.spells.use_mana_well = u8::from(choice == SETTLE_USE_WELL_CHOICE);
                     self.spell_phase = SPELL_PHASE_S2_DEBT;
@@ -2806,21 +3414,22 @@ impl StepState {
         self.settle_inner(lazy_next);
     }
 
-    /// Child state after taking `(choice, cell)` in `Stage::EndDurations` or `Stage::CardSettlement`.
+    /// Child state after taking `(choice, cell)` in a joint stage (`PostCombatBoard`, `EndDurations`,
+    /// or `CardSettlement`).
     pub fn spell_child(&self, choice: u8, cell: u8) -> StepState {
         let mut c = self.child_raw(self.witness);
         c.apply_spell_choice(choice, cell, false);
         c
     }
 
-    /// Pooled child state after taking `(choice, cell)` in `Stage::EndDurations` or `Stage::CardSettlement`.
+    /// Pooled child state after taking `(choice, cell)` in a joint stage.
     pub(crate) fn spell_child_pooled(&self, choice: u8, cell: u8) -> PooledState {
         let mut c = self.child_raw_pooled(&self.witness);
         c.apply_spell_choice(choice, cell, true);
         c
     }
 
-    /// Human-readable label for a `(choice, cell)` action in `Stage::EndDurations` / `Stage::CardSettlement`.
+    /// Human-readable label for a `(choice, cell)` action in a joint stage.
     pub fn spell_step_label(&self, choice: u8, cell: u8) -> String {
         let cell_str = |c: u8| {
             let r = if self.flipped {
@@ -2831,6 +3440,24 @@ impl StepState {
             cell_name(r)
         };
         match self.stage {
+            Stage::PostCombatBoard => {
+                if choice == PCB_DONE_CHOICE {
+                    "pcb done".to_string()
+                } else if (1..NUM_UNITS as u8).contains(&choice) {
+                    let ch = Unit::from_index(choice)
+                        .map_or('?', |u| self.base.buyable_stats(u).ch.to_ascii_uppercase());
+                    format!("pcb {ch}@{}", cell_str(cell))
+                } else if choice >= PCB_NECRO_BASE_CHOICE
+                    && ((choice - PCB_NECRO_BASE_CHOICE) as usize) < N_OFFSETS
+                {
+                    let k = choice - PCB_NECRO_BASE_CHOICE;
+                    let d = move_dest_opt(cell as usize, k).map_or(cell, |x| x as u8);
+                    format!("pcb necro {}->{}", cell_str(cell), cell_str(d))
+                } else {
+                    format!("pcb({choice},{cell})")
+                }
+            }
+            Stage::CombatSpells => format!("combat_spell({choice},{cell})"),
             Stage::EndDurations => {
                 if choice == END_DUR_DONE_CHOICE {
                     "end_durs done".to_string()
@@ -2847,7 +3474,9 @@ impl StepState {
             Stage::CardSettlement => match choice {
                 SETTLE_USE_WELL_CHOICE => "cast mana_well".to_string(),
                 SETTLE_SKIP_OR_RANDOM_CHOICE => {
-                    if self.spell_phase == SPELL_PHASE_S1_WELL {
+                    if self.spell_phase == SPELL_PHASE_S0_ALT_CARD {
+                        "pcb alt finalize".to_string()
+                    } else if self.spell_phase == SPELL_PHASE_S1_WELL {
                         "skip mana_well".to_string()
                     } else {
                         "settle debt random".to_string()
@@ -2860,6 +3489,10 @@ impl StepState {
                 SETTLE_PICK_OFFER_CHOICE => {
                     let name = SpellId::from_u8(cell).map_or("?", SpellId::name);
                     format!("pick {name}")
+                }
+                SETTLE_ALT_CARD_CHOICE => {
+                    let name = SpellId::from_u8(cell).map_or("?", SpellId::name);
+                    format!("pcb alt {name}")
                 }
                 _ => format!("settle({choice},{cell})"),
             },
@@ -4757,7 +5390,10 @@ impl StepState {
                     .filter(|&k| (avail & (1u8 << k)) != 0)
                     .collect()
             }
-            Stage::EndDurations | Stage::CardSettlement => Vec::new(),
+            Stage::EndDurations
+            | Stage::CardSettlement
+            | Stage::PostCombatBoard
+            | Stage::CombatSpells => Vec::new(),
         }
     }
 
@@ -4949,7 +5585,7 @@ impl StepState {
     /// that realizes: the exact search (`exact_budget`); unknown counts as
     /// feasible.
     pub fn prefix_feasible(&self) -> bool {
-        if self.stage.is_spell_stage() {
+        if self.stage.is_joint_stage() {
             return true;
         }
         let n_fated = if self.stage == Stage::Fates {
@@ -4989,7 +5625,12 @@ impl StepState {
         let n_fated = match self.stage {
             Stage::Terminal | Stage::PickNecro => 0,
             Stage::Fates => self.idx,
-            Stage::Moves | Stage::Spawns | Stage::EndDurations | Stage::CardSettlement => {
+            Stage::Moves
+            | Stage::Spawns
+            | Stage::PostCombatBoard
+            | Stage::CombatSpells
+            | Stage::EndDurations
+            | Stage::CardSettlement => {
                 self.enemies.len()
             }
         };
@@ -5095,7 +5736,10 @@ impl StepState {
                 }
                 v.next = bit(self.spawn_cells[self.idx]);
             }
-            Stage::EndDurations | Stage::CardSettlement => {
+            Stage::PostCombatBoard
+            | Stage::CombatSpells
+            | Stage::EndDurations
+            | Stage::CardSettlement => {
                 let post = self.post.as_ref().expect("spell phase state");
                 v.board = (**post).clone();
                 v.dec_friend = side_bb(post, 0);
@@ -5754,6 +6398,14 @@ pub fn turn_actions(real: &MinionsState, done: &TurnSpec) -> Result<Vec<MinionsM
         return Ok(vec![MinionsMove::PickNecro(done.necro_pick)]);
     }
     let base = real.canonical();
+    if done.spells.pcb_mode == 1 {
+        let mut acts = realize_pcb_turn(&base, done, true)
+            .map_err(|e| anyhow!("pcb turn realization failed: {e}"))?;
+        if real.side == 1 {
+            acts.iter_mut().for_each(|m| *m = m.rotated());
+        }
+        return Ok(acts);
+    }
     let mut sp = *done;
     sp.spawns = [0; NUM_CELLS];
     let dp_res = if dp_on() && try_move_only_fast(&base, &sp).is_none() {
@@ -11233,9 +11885,15 @@ fn realize_sequential(
             if got < need {
                 continue;
             }
+            let start_scores = base.scores;
+            let start_post_reset = base.post_reset_same_turn;
             for i in 0..n_use {
                 let a = atk_buf[i].0;
-                while s.winner == 0 && s.piece_at(t).is_some() {
+                while s.winner == 0
+                    && s.scores == start_scores
+                    && (start_post_reset || !s.post_reset_same_turn)
+                    && s.piece_at(t).is_some()
+                {
                     let Some((_, u)) = s.piece_at(a) else {
                         break;
                     };
@@ -11248,7 +11906,10 @@ fn realize_sequential(
                         l.push(mv);
                     }
                 }
-                if s.winner != 0 {
+                if s.winner != 0
+                    || s.scores != start_scores
+                    || (!start_post_reset && s.post_reset_same_turn)
+                {
                     return Some(s);
                 }
                 if s.piece_at(t).is_none() {
@@ -16962,5 +17623,243 @@ mod spells_wave1_tests {
         assert_eq!(post_sp.unit_durs[o as usize], UnitDur::EMPTY);
         assert_eq!(post_sp.dmg_hi[o as usize], 0);
         assert_eq!(post_sp.dmg_hi[d as usize], 1);
+    }
+}
+
+#[cfg(test)]
+mod spells_wave2_tests {
+    use playground_core::Game;
+
+    use super::{
+        turn_actions, Stage, StepState, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
+        PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
+        SPELL_PHASE_S0_ALT_CARD,
+    };
+    use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::pcb::CAT3_RAISE;
+    use crate::spells::{SpellId, SpellState, WAVE2_SPELL_MASK};
+    use crate::units::{Unit, NECRO_BASIC, NUM_BUYABLE};
+
+    fn wave2_board(mana: i8, money: u16, hand: &[SpellId], spawn_locked: bool) -> MinionsState {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = spawn_locked;
+        s.money = [money, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(4, 4) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp = SpellState::empty_hands(WAVE2_SPELL_MASK, false, 777);
+        sp.mana = mana;
+        {
+            let c = sp.cold_mut();
+            for &id in hand {
+                c.hands[0][id as usize] += 1;
+            }
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s
+    }
+
+    fn replay_and_assert_legal(base: &MinionsState, sink: &StepState) {
+        let acts = turn_actions(base, sink.done()).expect("turn_actions must succeed for pcb sink");
+        let mut cur = base.clone();
+        for mv in &acts {
+            assert!(
+                Minions::is_legal(&cur, mv),
+                "replayed move {mv:?} illegal on state side={} phase={}",
+                cur.side,
+                cur.phase
+            );
+            cur = Minions::apply(&cur, mv);
+        }
+        let cur_canon = cur.canonical();
+        assert_eq!(cur_canon.cells, sink.base.cells);
+        assert_eq!(cur_canon.money, sink.base.money);
+        assert_eq!(cur_canon.reinforcements, sink.base.reinforcements);
+        assert_eq!(cur_canon.winner, sink.base.winner);
+        assert_eq!(cur_canon.scores, sink.base.scores);
+        assert_eq!(cur_canon.side, sink.base.side);
+    }
+
+    fn enter_pcb(s: &MinionsState, seed: u64) -> StepState {
+        let mut st = StepState::begin(s, seed);
+        st.allow_exile = true;
+        while st.stage == Stage::Fates {
+            let c = st.undecided()[0];
+            let w = *st.witness();
+            st = st.lattice_child_at(Some(c), 0, w);
+        }
+        st
+    }
+
+    #[test]
+    fn wave2_pcb_activation_options_and_m2_midturn_necro_kill_bypass() {
+        // 1. use_pcb is false for plain and Wave 1, true when CAT3_SPELL_MASK bits are active.
+        let s_plain = MinionsState::with_bid(2);
+        let s_w1 = MinionsState::with_bid(2).with_spells_wave1(11);
+        let s_w2 = wave2_board(2, 4, &[SpellId::Reposition, SpellId::RaiseZombie], false);
+        assert!(!StepState::begin(&s_plain, 1).use_pcb());
+        assert!(!StepState::begin(&s_w1, 1).use_pcb());
+        assert!(StepState::begin(&s_w2, 1).use_pcb());
+
+        // 2. With 0 combat enemies (only enemy Necromancer staying), walking Fates settles directly
+        //    into Stage::PostCombatBoard and offers PCB_DONE + Necro moves + RaiseZombie placements.
+        let st = enter_pcb(&s_w2, 2);
+        assert_eq!(st.stage, Stage::PostCombatBoard);
+        assert_eq!(st.spec.spells.pcb_mode, 1);
+        let opts = st.spell_options();
+        assert!(
+            !opts.contains(&(PCB_DONE_CHOICE, 0)),
+            "PCB_DONE must NOT be offered before Necromancer move is committed"
+        );
+        assert!(opts.iter().any(|&(ch, cell)| ch >= PCB_NECRO_BASE_CHOICE && cell == idx(0, 0)));
+        assert!(opts.iter().any(|&(ch, _)| (1..=25).contains(&ch)));
+        assert!(opts.windows(2).all(|w| w[0] < w[1]), "PCB options must be strictly sorted");
+        let st_necro = st.spell_child(PCB_NECRO_BASE_CHOICE, idx(0, 0));
+        assert!(st_necro.spell_options().contains(&(PCB_DONE_CHOICE, 0)));
+
+        // 3. M2: mid-turn enemy Necro kill (both 1-pt game win AND 2-pt board reset) bypasses
+        //    PostCombatBoard completely and replays legally!
+        let mut s_kill = wave2_board(2, 4, &[SpellId::RaiseZombie], false);
+        let e_necro = idx(2, 2);
+        let f_killer = idx(2, 1);
+        s_kill.cells[idx(4, 4) as usize] = 0;
+        s_kill.cells[e_necro as usize] = encode_cell(1, Unit::NECROMANCER);
+        s_kill.cells[f_killer as usize] = encode_cell(0, Unit::SERPENT); // atk 3
+        // Enemy NECRO_BASIC has def 7 -> 5 pre-damage leaves 2 HP (> 0, <= Serpent atk 3).
+        s_kill.set_damage_on(e_necro, 5);
+        let mut st_k = StepState::begin(&s_kill, 3);
+        st_k.allow_exile = true;
+        assert_eq!(st_k.stage, Stage::Fates);
+        let f_opts = st_k.options();
+        assert!(f_opts.contains(&1), "TARGET_KILL on enemy Necro must be legal: {f_opts:?}");
+        let mut cur = st_k.child(1);
+        while cur.stage == Stage::Moves {
+            let m_opts = cur.options();
+            cur = cur.child(m_opts[0]);
+        }
+        assert_eq!(
+            cur.stage,
+            Stage::Terminal,
+            "M2: 1-pt killing enemy Necro must bypass PostCombatBoard and finish game"
+        );
+        assert_eq!(cur.base.winner, 1);
+        replay_and_assert_legal(&s_kill, &cur);
+
+        // 2-pt board reset mid-turn Necro kill: goes through finish_combat_for_pcb -> next_turn!
+        let s_reset = s_kill.clone().with_points_to_win(2);
+        let mut st_r = StepState::begin(&s_reset, 5);
+        st_r.allow_exile = true;
+        let mut cur_r = st_r.child(1);
+        while cur_r.stage == Stage::Moves {
+            let m_opts = cur_r.options();
+            cur_r = cur_r.child(m_opts[0]);
+        }
+        assert_ne!(
+            cur_r.stage,
+            Stage::PostCombatBoard,
+            "M2: 2-pt board reset Necro kill must NEVER enter PostCombatBoard"
+        );
+        assert_eq!(cur_r.base.scores, [1, 0]);
+        assert_eq!(cur_r.done().spells.pcb_mode, 1);
+        replay_and_assert_legal(&s_reset, &cur_r);
+    }
+
+    #[test]
+    fn wave2_s0_alt_card_multi_realization_and_m7_extra_phi_drop() {
+        // Case A: Friendly Skeleton at idx(1,0) + Necro at idx(0,0); spawning a new Zombie at
+        // idx(0,1) (adjacent to BOTH Necro and Skeleton) can be paid either by Buy+Spawn
+        // (gold=2, cards=[0;7]) OR by RaiseZombie on Skeleton (gold=0, cards[CAT3_RAISE]=1)
+        // -> |M_pcb| == 2 -> S0_ALT_CARD!
+        let mut s = wave2_board(1, 2, &[SpellId::RaiseZombie], false);
+        s.cells[idx(1, 0) as usize] = encode_cell(0, Unit::SKELETON);
+        let st = enter_pcb(&s, 11);
+        assert_eq!(st.stage, Stage::PostCombatBoard);
+        let adj = idx(0, 1);
+        let z_choice = Unit::ZOMBIE.0;
+        let opts = st.spell_options();
+        assert!(opts.contains(&(z_choice, adj)));
+        let st_necro = st
+            .spell_child(PCB_NECRO_BASE_CHOICE, idx(0, 0))
+            .spell_child(Unit::SKELETON.0, idx(1, 0));
+        let st_spawn = st_necro.spell_child(z_choice, adj);
+        assert_eq!(st_spawn.stage, Stage::PostCombatBoard);
+        let st_done = st_spawn.spell_child(PCB_DONE_CHOICE, 0);
+        // No EndDurations spells in hand -> auto-skips EndDurations into S0_ALT_CARD!
+        assert_eq!(st_done.stage, Stage::CardSettlement);
+        assert_eq!(st_done.spell_phase, SPELL_PHASE_S0_ALT_CARD);
+        let s0_opts = st_done.spell_options();
+        assert!(
+            s0_opts.contains(&(SETTLE_SKIP_OR_RANDOM_CHOICE, 0)),
+            "Buy+Spawn (committed=[0;7]) must be selectable via slot 94: {s0_opts:?}"
+        );
+        assert!(
+            s0_opts.contains(&(SETTLE_ALT_CARD_CHOICE, SpellId::RaiseZombie as u8)),
+            "RaiseZombie must be selectable via slot 97: {s0_opts:?}"
+        );
+        let sink_buy = st_done.spell_child(SETTLE_SKIP_OR_RANDOM_CHOICE, 0);
+        let sink_raise = st_done.spell_child(SETTLE_ALT_CARD_CHOICE, SpellId::RaiseZombie as u8);
+        assert_eq!(sink_buy.done().spells.pcb_cards[CAT3_RAISE], 0);
+        assert_eq!(sink_raise.done().spells.pcb_cards[CAT3_RAISE], 1);
+        assert!(sink_buy.done().spells.pcb_money_spent() > sink_raise.done().spells.pcb_money_spent());
+        replay_and_assert_legal(&s, &sink_buy);
+        replay_and_assert_legal(&s, &sink_raise);
+
+        // Case B (M7 extra_phi_drop): Friendly Skeleton at idx(2, 0) (dist 2 from Necro at (0,0));
+        // spawning a new Zombie at idx(3, 0) (dist 3 from Necro, dist 1 from Skeleton) requires
+        // EITHER Spawn (on Skeleton + reinf, phi_drop=1) OR RaiseZombie (on Skeleton, phi_drop=1)!
+        // Componentwise min forced_cards = [0; 7] (forced_phi_drop=0) while min_phi_drop=1 =>
+        // extra_phi_drop == 1! With mana=-2 and 3 cards in hand (Spawn, RaiseZombie, Shield ->
+        // Phi_0 = -2 + 3 = 1), after extra_phi_drop=1 we have phi_no == 0 during EndDurations,
+        // so Shield (non-cantrip, phi_drop=1) MUST be pruned in EndDurations!
+        let mut s_phi = wave2_board(
+            -2,
+            0,
+            &[SpellId::Spawn, SpellId::RaiseZombie, SpellId::Shield],
+            false,
+        );
+        s_phi.cells[idx(2, 0) as usize] = encode_cell(0, Unit::SKELETON);
+        s_phi.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 1;
+        let st_phi = enter_pcb(&s_phi, 19);
+        assert_eq!(st_phi.stage, Stage::PostCombatBoard);
+        let far_hex = idx(3, 0);
+        let st_far = st_phi
+            .spell_child(PCB_NECRO_BASE_CHOICE, idx(0, 0))
+            .spell_child(Unit::SKELETON.0, idx(2, 0))
+            .spell_child(Unit::ZOMBIE.0, far_hex);
+        let st_ed = st_far.spell_child(PCB_DONE_CHOICE, 0);
+        assert_eq!(st_ed.stage, Stage::CardSettlement);
+        assert_eq!(
+            st_ed.spell_phase, SPELL_PHASE_S0_ALT_CARD,
+            "M7: extra_phi_drop=1 leaves phi_no=0 so Shield is pruned and EndDurations auto-completes into S0_ALT_CARD"
+        );
+        let far_opts = st_ed.spell_options();
+        assert!(far_opts.contains(&(SETTLE_ALT_CARD_CHOICE, SpellId::Spawn as u8)));
+        assert!(far_opts.contains(&(SETTLE_ALT_CARD_CHOICE, SpellId::RaiseZombie as u8)));
+        assert!(!far_opts.contains(&(SETTLE_SKIP_OR_RANDOM_CHOICE, 0)));
+
+        // Increase mana by +1 (mana=-1, Phi_0 = 2): now extra_phi_drop=1 leaves phi_no=1, so EndDurations
+        // stays open with extra_phi_drop == 1 and allows Shield!
+        let mut s_phi2 = s_phi.clone();
+        s_phi2.spells.as_deref_mut().unwrap().mana = -1;
+        let st_phi2 = enter_pcb(&s_phi2, 23);
+        let st_ed2 = st_phi2
+            .spell_child(PCB_NECRO_BASE_CHOICE, idx(0, 0))
+            .spell_child(Unit::SKELETON.0, idx(2, 0))
+            .spell_child(Unit::ZOMBIE.0, far_hex)
+            .spell_child(PCB_DONE_CHOICE, 0);
+        assert_eq!(st_ed2.stage, Stage::EndDurations);
+        let ctx2 = st_ed2.spell_eval_ctx().expect("EndDurations SpellEvalCtx");
+        assert_eq!(ctx2.extra_phi_drop, 1);
+        assert_eq!(ctx2.phi.phi_no, 1);
+        let after_done = st_ed2.spell_child(END_DUR_DONE_CHOICE, 0);
+        assert_eq!(after_done.stage, Stage::CardSettlement);
+        assert_eq!(after_done.spell_phase, SPELL_PHASE_S0_ALT_CARD);
     }
 }
