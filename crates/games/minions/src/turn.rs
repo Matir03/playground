@@ -2179,6 +2179,34 @@ fn attack_part_combat_only_inner(
 /// anchor of a non-`Normalize` `cs_terrain_ops` relocation (capturing `midturnInst` in `pcb_mode == 1`).
 fn combat_mask_with_cspell_relocators(base: &MinionsState, spec: &TurnSpec) -> (Bb, Bb) {
     let (mut combat_mask, mut committed_combat_dests, _, _) = combat_core_masks(base, spec);
+    // In a complete `pcb_mode == 1` TurnSpec with zero `CombatSpells` displacements (e.g. a
+    // sibling-world turn shared into a world that holds `Stumble`), Hook (e) may promote a
+    // non-killing chipper into `combat_mask` even though `Stage::Moves` never moved it
+    // (`spec.moves[f] == NO_MOVE`) and `PostCombatBoard` moved it freely. Drop those unmoved
+    // Hook-(e) promotions so `PcbCtx::new` does not falsely pin them as `forced_stay`.
+    if spec.spells.pcb_mode == 1 && spec.spells.n_disps == 0 && combat_mask != 0 {
+        let mut filtered: Bb = 0;
+        let mut filtered_dests: Bb = 0;
+        for f in cells(combat_mask) {
+            let k = spec.moves[f as usize];
+            if k == NO_MOVE {
+                continue;
+            }
+            filtered |= bit(f);
+            let d = if k == 0 {
+                f
+            } else if (k as usize) < N_OFFSETS {
+                MOVE_DEST[f as usize][k as usize]
+            } else {
+                NO_CELL
+            };
+            if d != NO_CELL {
+                filtered_dests |= bit(d);
+            }
+        }
+        combat_mask = filtered;
+        committed_combat_dests = filtered_dests;
+    }
     let cs_ops = spec.spells.cs_terrain_ops_slice();
     if !cs_ops.is_empty() {
         let mut anchors: Bb = 0;

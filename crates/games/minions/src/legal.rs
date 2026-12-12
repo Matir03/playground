@@ -6863,9 +6863,22 @@ pub(crate) fn check_exile_with_end(
                 None
             } else {
                 add(LEGAL + 0, 1);
+                let is_zero_spell = !base.spells_enabled
+                    || actions.iter().all(|m| {
+                        !matches!(
+                            m,
+                            MinionsMove::CastSpell { .. }
+                                | MinionsMove::CastSpell2 { .. }
+                                | MinionsMove::CastSpell3 { .. }
+                        )
+                    });
+                let end_ok = is_zero_spell
+                    && (!base.spells_enabled
+                        || !base.has_any_terrain_or_blockade()
+                        || sat_verify(base, &p.spec, &actions).is_ok());
                 // the attack-phase path as the exact cache holds them: closed by the `EndPhase` into the spawn phase
                 actions.push(MinionsMove::EndPhase);
-                Some(p.end)
+                end_ok.then_some(p.end)
             };
             debug_assert!({
                 let mut s = base.clone();

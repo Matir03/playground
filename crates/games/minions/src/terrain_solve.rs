@@ -17,16 +17,15 @@ use crate::legal::{
     decide, disp_tier2_may_help, DestCommit, Fate, Plan, Query, Reason, Root, Verdict,
 };
 use crate::map::{dist, rot, NEIGHBORS, NO_CELL, NUM_CELLS};
-use crate::sat::has_combat_spells;
 use crate::spells::{
     DurCast, SpellId, SpellTurnSpec, TerrainOp, NUM_SPELLS, TERRAIN_OP_NATIVE,
     TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
 use crate::steps::spell_hall_feasible_query;
 use crate::turn::{
-    attack_part_combat_only, attack_part_combat_only_fast, attack_part_combat_only_no_spell_sat,
-    combat_fixpoint_step, init_combat_tracker, offset_index, CombatFixpointTracker, TurnSpec,
-    MOVE_DEST, MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+    attack_part_combat_only, combat_fixpoint_step, init_combat_tracker, offset_index,
+    CombatFixpointTracker, TurnSpec, MOVE_DEST, MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY,
+    TARGET_UNSUMMON,
 };
 use crate::units::{Attack, TerrainKind, Unit, NUM_TERRAINS};
 use playground_core::Game;
@@ -1284,17 +1283,10 @@ fn search_reloc_perm(
                 end_state: s_fin,
             });
         }
-        // Complete fallback on the residual `TurnSpec`: try fast pure-unit -> no-SAT -> spell SAT!
+        // Complete fallback on the residual `TurnSpec` (tries fast pure-unit, then silent
+        // direct `spell_sat_complete` when combat spells are held, before `turn_actions`).
         let rem_spec = build_residual_combat_spec(&s_fin, &fc, &tracker);
-        let rem_res = attack_part_combat_only_fast(&s_fin, &rem_spec, allow_exile)
-            .or_else(|_| attack_part_combat_only_no_spell_sat(&s_fin, &rem_spec, allow_exile))
-            .or_else(|e| {
-                if has_combat_spells(&s_fin) {
-                    attack_part_combat_only(&s_fin, &rem_spec, allow_exile)
-                } else {
-                    Err(e)
-                }
-            });
+        let rem_res = attack_part_combat_only(&s_fin, &rem_spec, allow_exile);
         if let Ok((end_state, rem_acts)) = rem_res {
             let mut all_acts = fin_acts;
             all_acts.extend(rem_acts);
@@ -1823,16 +1815,7 @@ fn try_build_static_terrain_plan(root: &Root, q: &Query) -> Option<Plan> {
         }
     }
 
-    let (end, actions) = attack_part_combat_only_fast(s, &spec, q.allow_exile)
-        .or_else(|_| attack_part_combat_only_no_spell_sat(s, &spec, q.allow_exile))
-        .or_else(|e| {
-            if has_combat_spells(s) {
-                attack_part_combat_only(s, &spec, q.allow_exile)
-            } else {
-                Err(e)
-            }
-        })
-        .ok()?;
+    let (end, actions) = attack_part_combat_only(s, &spec, q.allow_exile).ok()?;
     if !verify_actions_legal(s, &actions) {
         return None;
     }

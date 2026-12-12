@@ -1823,35 +1823,8 @@ impl TurnSat {
             b3_slots.push(B3Slot { ev, acts });
         }
 
-        // B3 ping-pong consecutive guard (`#1608 §2.1`).
-        // (First-slot `last_attack_target` guard `#1617 M3.2` runs after `att_split` so Wave-5
-        // sub-events and premature-death safety are encoded exactly.)
-        for s in 0..n_b3_slots {
-            for fi in 0..nf {
-                for ei in 0..ne {
-                    let cur = b3_sfe[s][fi][ei];
-                    if cur == 0 {
-                        continue;
-                    }
-                    // Consecutive B3 by `fi` on the same `ei`: requires some intermediate `ej != ei`.
-                    for sp in 0..s {
-                        let prev = b3_sfe[sp][fi][ei];
-                        if prev == 0 {
-                            continue;
-                        }
-                        let mut cl = vec![-prev, -cur];
-                        for m in (sp + 1)..s {
-                            for ej in 0..ne {
-                                if ej != ei && b3_sfe[m][fi][ej] != 0 {
-                                    cl.push(b3_sfe[m][fi][ej]);
-                                }
-                            }
-                        }
-                        t.clause(&cl);
-                    }
-                }
-            }
-        }
+        // (B3 ping-pong consecutive guard and first-slot `last_attack_target` guard both run
+        // after `att_split` / `enemy_l1_strikes` so premature-death liveness is encoded exactly.)
 
         let mut uses_b3 = vec![0i32; nf];
         for fi in 0..nf {
@@ -2053,6 +2026,9 @@ impl TurnSat {
                             if can_crit_e {
                                 c1 = t.var();
                                 t.clause(&[-c1, l1_v]);
+                                if !allow_stay_pop {
+                                    t.clause(&[-c1, -stay]);
+                                }
                                 spell_cast_lits[SpellId::CriticalHit.index()].push((c1, ei));
                                 l1_pre_b1_dmg.push((c1, dw));
                                 enemy_l1_strikes[ei].push((c1, ev_l1_s, dw));
@@ -2086,6 +2062,7 @@ impl TurnSat {
                                 if can_crit_e {
                                     c2 = t.var();
                                     t.clause(&[-c2, l2_v]);
+                                    t.clause(&[-c2, -stay]);
                                     spell_cast_lits[SpellId::CriticalHit.index()].push((c2, ei));
                                     l2_pre_b1_dmg.push((c2, dw));
                                     enemy_l2_strikes[ei].push((c2, ev_l2_s, dw));
@@ -2100,6 +2077,9 @@ impl TurnSat {
                                 if can_crit_e {
                                     c1 = t.var();
                                     t.clause(&[-c1, l1_v]);
+                                    if !allow_stay_pop {
+                                        t.clause(&[-c1, -stay]);
+                                    }
                                     spell_cast_lits[SpellId::CriticalHit.index()].push((c1, ei));
                                     l1_pre_b1_dmg.push((c1, 1));
                                     enemy_l1_strikes[ei].push((c1, ev_l1_s, 1));
@@ -2138,6 +2118,7 @@ impl TurnSat {
                                     if can_crit_e {
                                         c2 = t.var();
                                         t.clause(&[-c2, l2_v]);
+                                        t.clause(&[-c2, -stay]);
                                         spell_cast_lits[SpellId::CriticalHit.index()]
                                             .push((c2, ei));
                                         l2_pre_b1_dmg.push((c2, 1));
@@ -2227,7 +2208,9 @@ impl TurnSat {
                         continue;
                     }
                     let v = act.var;
-                    if !(two_life && (t.enemies[ei].has_sticky || t.enemies[ei].has_taunt)) {
+                    let allow_stay_pop =
+                        two_life && (t.enemies[ei].has_sticky || t.enemies[ei].has_taunt);
+                    if !allow_stay_pop {
                         t.clause(&[-stay, -v]);
                     }
                     let (abs_v, u_v) = if a > 0 {
@@ -2286,6 +2269,9 @@ impl TurnSat {
                             if can_crit_e {
                                 let c1 = t.var();
                                 t.clause(&[-c1, l1_v]);
+                                if !allow_stay_pop {
+                                    t.clause(&[-c1, -stay]);
+                                }
                                 spell_cast_lits[SpellId::CriticalHit.index()].push((c1, ei));
                                 l1_pre_b1_dmg.push((c1, dw));
                                 enemy_l1_strikes[ei].push((c1, ev_b, dw));
@@ -2320,6 +2306,7 @@ impl TurnSat {
                                 if can_crit_e {
                                     let c2 = t.var();
                                     t.clause(&[-c2, l2_v]);
+                                    t.clause(&[-c2, -stay]);
                                     spell_cast_lits[SpellId::CriticalHit.index()].push((c2, ei));
                                     l2_pre_b1_dmg.push((c2, dw));
                                     enemy_l2_strikes[ei].push((c2, ev_b, dw));
@@ -2903,8 +2890,11 @@ impl TurnSat {
                                 let mut pre_terms: Vec<(i32, usize)> = Vec::new();
                                 for &(v, ev_v, w) in &enemy_l1_strikes[ej] {
                                     if ev_v != ev_clear {
-                                        let b_vc = t.b(ev_v, ev_clear);
-                                        let pv = t.and2(v, b_vc);
+                                        // `t.before` is a strict partial order: use `-b(ev_clear, ev_v)`
+                                        // so any strike not strictly ordered AFTER `ev_clear` counts as
+                                        // potentially preceding `ev_clear` in topological sort.
+                                        let not_cv = -t.b(ev_clear, ev_v);
+                                        let pv = t.and2(v, not_cv);
                                         pre_terms.push((pv, w));
                                     }
                                 }
@@ -2926,8 +2916,8 @@ impl TurnSat {
                                 let mut pre_terms: Vec<(i32, usize)> = Vec::new();
                                 for &(v, ev_v, w) in &enemy_l2_strikes[ej] {
                                     if ev_v != ev_clear {
-                                        let b_vc = t.b(ev_v, ev_clear);
-                                        let pv = t.and2(v, b_vc);
+                                        let not_cv = -t.b(ev_clear, ev_v);
+                                        let pv = t.and2(v, not_cv);
                                         pre_terms.push((pv, w));
                                     }
                                 }
@@ -2942,11 +2932,42 @@ impl TurnSat {
                     }
                 }
 
+                let base_lat = base
+                    .spells
+                    .as_deref()
+                    .map_or(NO_CELL, |sp| sp.last_attack_target[t.friends[fi].cell as usize]);
+
                 for s in 0..n_b3_slots {
                     for ei in 0..ne {
                         let cur = b3_sfe[s][fi][ei];
                         if cur == 0 {
                             continue;
+                        }
+                        // Unconditional first-slot `last_attack_target` guard: if `s` is `fi`'s
+                        // first B3 slot and `base` has no pre-armed target != `ei`, `fi` MUST
+                        // have at least one live normal attack `clear_ok[ej][k]` on some `ej != ei`.
+                        if base_lat == NO_CELL || base_lat == t.enemies[ei].cell {
+                            let mut cl0 = vec![-cur];
+                            for sp in 0..s {
+                                for ej in 0..ne {
+                                    let pv = b3_sfe[sp][fi][ej];
+                                    if pv != 0 {
+                                        cl0.push(pv);
+                                    }
+                                }
+                            }
+                            for ej in 0..ne {
+                                if ej == ei {
+                                    continue;
+                                }
+                                for k in 0..k_limit {
+                                    let cok = clear_ok[ej][k];
+                                    if cok != 0 {
+                                        cl0.push(cok);
+                                    }
+                                }
+                            }
+                            t.clause(&cl0);
                         }
                         for k in 0..k_limit {
                             let h_ei = sub_hit[ei][k];
@@ -2970,6 +2991,101 @@ impl TurnSat {
                                     let cok = clear_ok[ej][kp];
                                     if cok != 0 {
                                         cl.push(cok);
+                                    }
+                                }
+                            }
+                            t.clause(&cl);
+                        }
+                    }
+                }
+            }
+
+            // B3 ping-pong consecutive guard (`#1608 §2.1`) with intermediate target liveness:
+            // if `fi` targets `ei` in slots `sp < s`, some intermediate slot `m in (sp+1)..s`
+            // must target `ej != ei` while `ej` is still alive at `b3_slots[m].ev`.
+            let mut b3_alive: Vec<Vec<i32>> = vec![vec![0; ne]; n_b3_slots];
+            for m in 0..n_b3_slots {
+                let ev_m = b3_slots[m].ev;
+                for ej in 0..ne {
+                    let any_m = (0..nf).any(|fi| b3_sfe[m][fi][ej] != 0);
+                    if !any_m {
+                        continue;
+                    }
+                    let stay_ej = t.enemies[ej].fate[0];
+                    let two_life_ej = t.enemies[ej].two_life;
+                    let alive_v = t.var();
+                    if !two_life_ej {
+                        for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
+                            if ev_b != ev_m {
+                                let b_mb = t.b(ev_m, ev_b);
+                                t.clause(&[-alive_v, stay_ej, -bv, b_mb]);
+                            }
+                        }
+                        let need_ej = enemy_need1[ej];
+                        if need_ej == 0 {
+                            t.clause(&[-alive_v, stay_ej]);
+                        } else {
+                            let mut pre_terms: Vec<(i32, usize)> = Vec::new();
+                            for &(v, ev_v, w) in &enemy_l1_strikes[ej] {
+                                if ev_v != ev_m {
+                                    let not_mv = -t.b(ev_m, ev_v);
+                                    let pv = t.and2(v, not_mv);
+                                    pre_terms.push((pv, w));
+                                }
+                            }
+                            let max_pre: usize = pre_terms.iter().map(|&(_, w)| w).sum();
+                            if max_pre >= need_ej {
+                                let pre_lethal = t.counter(&pre_terms, need_ej);
+                                t.clause(&[-alive_v, stay_ej, -pre_lethal]);
+                            }
+                        }
+                    } else {
+                        for &(bv, ev_b) in &enemy_l2_bounces_all[ej] {
+                            if ev_b != ev_m {
+                                let b_mb = t.b(ev_m, ev_b);
+                                t.clause(&[-alive_v, stay_ej, -bv, b_mb]);
+                            }
+                        }
+                        let def2_ej = l2_def[ej];
+                        if def2_ej > 0 {
+                            let mut pre_terms: Vec<(i32, usize)> = Vec::new();
+                            for &(v, ev_v, w) in &enemy_l2_strikes[ej] {
+                                if ev_v != ev_m {
+                                    let not_mv = -t.b(ev_m, ev_v);
+                                    let pv = t.and2(v, not_mv);
+                                    pre_terms.push((pv, w));
+                                }
+                            }
+                            let max_pre: usize = pre_terms.iter().map(|&(_, w)| w).sum();
+                            if max_pre >= def2_ej {
+                                let pre_lethal = t.counter(&pre_terms, def2_ej);
+                                t.clause(&[-alive_v, stay_ej, -pre_lethal]);
+                            }
+                        }
+                    }
+                    b3_alive[m][ej] = alive_v;
+                }
+            }
+            for s in 0..n_b3_slots {
+                for fi in 0..nf {
+                    for ei in 0..ne {
+                        let cur = b3_sfe[s][fi][ei];
+                        if cur == 0 {
+                            continue;
+                        }
+                        for sp in 0..s {
+                            let prev = b3_sfe[sp][fi][ei];
+                            if prev == 0 {
+                                continue;
+                            }
+                            let mut cl = vec![-prev, -cur];
+                            for m in (sp + 1)..s {
+                                for ej in 0..ne {
+                                    let mid = b3_sfe[m][fi][ej];
+                                    if ej != ei && mid != 0 {
+                                        let av = b3_alive[m][ej];
+                                        let live_mid = if av != 0 { t.and2(mid, av) } else { mid };
+                                        cl.push(live_mid);
                                     }
                                 }
                             }

@@ -4972,9 +4972,15 @@ fn try_anchor_pinning_refinement(
     rem_subsolves: &mut u32,
     out: &mut Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>,
 ) -> bool {
-    let Some((uncov_hsp, _uncov_cover, is_raise, raise_dist2)) =
-        find_first_uncovered_spawn(ctx, ref_sols, fixed_pos, spawn_grant_mask, necro_final)
-    else {
+    let Some((uncov_hsp, _uncov_cover, is_raise, raise_dist2)) = find_first_uncovered_spawn(
+        ctx,
+        ref_sols,
+        fixed_pos,
+        pinned_walk,
+        perm_occ,
+        spawn_grant_mask,
+        necro_final,
+    ) else {
         return false;
     };
     let max_try = if full_pareto {
@@ -5577,10 +5583,13 @@ fn combine_type_fronts(
 }
 
 /// Find the first fresh spawn hex in `sols` that is NOT covered by the current matching's actual `walk_hex`es.
+#[allow(clippy::too_many_arguments)]
 fn find_first_uncovered_spawn(
     ctx: &PcbCtx,
     sols: &[TypeSolution],
     fixed_pos: &[u8; MAX_UNITS],
+    pinned_walk: &[u8; MAX_UNITS],
+    perm_occ: Bb,
     spawn_grant_mask: u128,
     necro_final: u8,
 ) -> Option<(u8, CoverClass, bool, bool)> {
@@ -5606,6 +5615,7 @@ fn find_first_uncovered_spawn(
     }
     let zero_opt = [0 as Bb; MAX_UNITS];
     let cov = compute_cover_masks(ctx, spawn_grant_mask, &actual_pos, &zero_opt, None);
+    let mut best: Option<(u32, (u8, CoverClass, bool, bool))> = None;
     for ts in sols {
         for f in ts.fresh_spawns.as_slice() {
             let ok = if f.is_raise {
@@ -5622,11 +5632,60 @@ fn find_first_uncovered_spawn(
                 }
             };
             if !ok {
-                return Some((f.spawn_hex, f.cover, f.is_raise, f.raise_dist2));
+                let mut n_pins = 0u32;
+                for (wi, u) in ctx.units.iter().enumerate() {
+                    if u.is_necro
+                        || u.exhausted
+                        || fixed_pos[wi] != NO_CELL
+                        || pinned_walk[wi] != NO_CELL
+                    {
+                        continue;
+                    }
+                    let is_free_sp =
+                        u.native_spawn || ((spawn_grant_mask & (1u128 << wi)) != 0);
+                    let can_d2 = if f.is_raise {
+                        f.raise_dist2 && u.banner_ok
+                    } else {
+                        ctx.budget.c_far > 0 && ctx.budget.phi_budget > 0 && u.banner_ok
+                    };
+                    let can_d1 = if f.is_raise {
+                        !f.raise_dist2
+                    } else {
+                        is_free_sp
+                            || (u.banner_ok
+                                && (ctx.budget.c_lesser > 0
+                                    || (ctx.budget.c_far > 0 && ctx.budget.phi_budget > 0)))
+                    };
+                    if !can_d1 && !can_d2 {
+                        continue;
+                    }
+                    let ring = if can_d2 && can_d1 {
+                        REACH_BALL[f.spawn_hex as usize][2] & !bit(f.spawn_hex)
+                    } else if can_d2 {
+                        REACH_BALL[f.spawn_hex as usize][2] & !REACH_BALL[f.spawn_hex as usize][1]
+                    } else {
+                        dilate(bit(f.spawn_hex))
+                    };
+                    n_pins += ((u.reach_0 & ring) & !perm_occ).count_ones();
+                }
+                let key = if n_pins == 0 {
+                    return None;
+                } else {
+                    n_pins
+                };
+                if best.is_none_or(|(bc, _)| key < bc) {
+                    best = Some((key, (f.spawn_hex, f.cover, f.is_raise, f.raise_dist2)));
+                    if key == 1 {
+                        break;
+                    }
+                }
             }
         }
+        if best.is_some_and(|(bc, _)| bc == 1) {
+            break;
+        }
     }
-    None
+    best.map(|(_, item)| item)
 }
 
 // ── Portal Solver (`<= 2` Portals: Existing<->Existing, Spawn<->Existing, 2-Portal Chains) ──
@@ -7658,16 +7717,33 @@ pub fn pcb_partial_witness(
 
     let zero_spell_plan = real.counts == [0; NUM_CAT3];
     let rem_phi = ctx.budget.phi_budget.saturating_sub(real.phi_drop);
-    let rem_repo = ctx.budget.c_repo.saturating_sub(real.counts[CAT3_REPO]);
-    let rem_retreat = ctx
-        .budget
-        .c_retreat
-        .saturating_sub(real.counts[CAT3_RETREAT]);
-    let rem_lesser = ctx.budget.c_lesser.saturating_sub(real.counts[CAT3_LESSER]);
-    let rem_far = ctx.budget.c_far.saturating_sub(real.counts[CAT3_FAR]);
-    let rem_raise = ctx.budget.c_raise.saturating_sub(real.counts[CAT3_RAISE]);
-    let rem_spawn = if plan.spawn_grant_mask == 0 {
-        ctx.budget.c_spawn.saturating_sub(real.counts[CAT3_SPAWN])
+    let rem_repo = if zero_spell_plan {
+        ctx.budget.c_repo
+    } else {
+        0
+    };
+    let rem_retreat = if zero_spell_plan {
+        ctx.budget.c_retreat
+    } else {
+        0
+    };
+    let rem_lesser = if zero_spell_plan {
+        ctx.budget.c_lesser
+    } else {
+        0
+    };
+    let rem_far = if zero_spell_plan {
+        ctx.budget.c_far
+    } else {
+        0
+    };
+    let rem_raise = if zero_spell_plan {
+        ctx.budget.c_raise
+    } else {
+        0
+    };
+    let rem_spawn = if zero_spell_plan && plan.spawn_grant_mask == 0 {
+        ctx.budget.c_spawn
     } else {
         0
     };
