@@ -1450,7 +1450,24 @@ fn project_node_spells(
         return;
     };
     *nspell = obs.encode_rspell();
+    let (board_terrains, board_blk) = board_for_durs
+        .spells
+        .as_deref()
+        .map_or(([NO_CELL; NUM_TERRAINS], 0 as Bb), |sp| {
+            (sp.terrains, sp.blockades[0] | sp.blockades[1])
+        });
+    let mut dirty: Bb = board_blk;
+    for &tc in &board_terrains {
+        if (tc as usize) < NUM_CELLS {
+            dirty |= bit(tc);
+        }
+    }
     if sp_spec.is_empty() && !stage.is_joint_stage() {
+        for c in cells(dirty) {
+            let terr = terrain_kind_at_cells(&board_terrains, c);
+            let blk = has(board_blk, c);
+            ndur[c as usize] = encode_rdur_cell_with_terrain(None, &UnitDur::EMPTY, terr, blk);
+        }
         return;
     }
     let Some(ctx) = SpellEvalCtx::from_base_and_board(
@@ -1515,18 +1532,6 @@ fn project_node_spells(
     sc[45] = f32::from(multiset_total(&my_hand)) / 10.0;
 
     let durs = sp_spec.durs_slice();
-    let (board_terrains, board_blk) = board_for_durs
-        .spells
-        .as_deref()
-        .map_or(([NO_CELL; NUM_TERRAINS], 0 as Bb), |sp| {
-            (sp.terrains, sp.blockades[0] | sp.blockades[1])
-        });
-    let mut dirty: Bb = board_blk;
-    for &tc in &board_terrains {
-        if (tc as usize) < NUM_CELLS {
-            dirty |= bit(tc);
-        }
-    }
     for dc in durs {
         let c = dc.target;
         if c != NO_CELL && (c as usize) < NUM_CELLS {
@@ -2510,13 +2515,18 @@ fn arb_pcb_scalars(
     let mut opp_bb: Bb = 0;
     let mut my_necro: Option<u8> = None;
     let mut opp_necro: Option<u8> = None;
+    let mut w_cnt = [0u8; NUM_UNITS];
     for c in cells(byte_mask(&p.cells, 1, 2 * NUM_UNITS as u8)) {
         let cell = p.cells[c as usize];
         if cell <= NUM_UNITS as u8 {
             nw[0] += cell_cost(p, cell);
             my_bb |= bit(c);
-            if cell == 1 && my_necro.is_none() {
-                my_necro = Some(c);
+            if cell == 1 {
+                if my_necro.is_none() {
+                    my_necro = Some(c);
+                }
+            } else {
+                w_cnt[(cell - 1) as usize] = w_cnt[(cell - 1) as usize].saturating_add(1);
             }
         } else {
             nw[1] += cell_cost(p, cell);
@@ -2524,6 +2534,32 @@ fn arb_pcb_scalars(
             if cell == 1 + NUM_UNITS as u8 && opp_necro.is_none() {
                 opp_necro = Some(c);
             }
+        }
+    }
+    // Fold committed Necromancer move and committed `nfinal` spawn/reposition cells into
+    // `my_necro`, `my_bb`, and net-worth conservation (`X3b`).
+    if ctx.necro_orig != NO_CELL {
+        let nk = s.pcb_necro_move();
+        if nk != NO_MOVE {
+            if let Some(dst) = move_dest_opt(ctx.necro_orig as usize, nk) {
+                my_bb &= !bit(ctx.necro_orig);
+                my_bb |= bit(dst as u8);
+                my_necro = Some(dst as u8);
+            }
+        }
+    }
+    let mut s_cnt = [0u8; NUM_UNITS];
+    for c in 0..NUM_CELLS {
+        let code = s.spec.spawns[c];
+        if code > 0 && (code as usize) < NUM_UNITS {
+            s_cnt[code as usize] = s_cnt[code as usize].saturating_add(1);
+            my_bb |= bit(c as u8);
+        }
+    }
+    for &u in &BUYABLE {
+        let need = s_cnt[u.index()].saturating_sub(w_cnt[u.index()]);
+        if need > 0 {
+            nw[0] += i32::from(need) * p.buyable_stats(u).cost as i32;
         }
     }
     let my_esc = necro_escape_count(
@@ -5213,10 +5249,35 @@ mod exile_tests {
         assert_eq!(arb_node_inputs(&start), arb_node_inputs(&start2));
 
         // Walk two complete PCB turns (Buy+Spawn vs RaiseZombie via S0_ALT_CARD + Shield duration).
+        // Also check X3b net-worth conservation on PostCombatBoard when placing a bought/reinf Zombie
+        // (and C2 ndur terrain/blockade consistency on non-joint empty-spec stages).
+        let ni_before_spawn = arb_node_inputs(&start.spell_child(PCB_NECRO_BASE_CHOICE, idx(0, 0)).spell_child(Unit::SKELETON.0, idx(1, 0)));
         let st_spawn = start
             .spell_child(PCB_NECRO_BASE_CHOICE, idx(0, 0))
             .spell_child(Unit::SKELETON.0, idx(1, 0))
             .spell_child(Unit::ZOMBIE.0, idx(0, 1));
+        let ni_after_spawn = arb_node_inputs(&st_spawn);
+        assert!(
+            ni_after_spawn.nscal[5] >= ni_before_spawn.nscal[5] - 1e-6,
+            "X3b: placing a spawn in PostCombatBoard must conserve (or credit free RaiseZombie) net worth sc[5]: before={} after={}",
+            ni_before_spawn.nscal[5],
+            ni_after_spawn.nscal[5]
+        );
+        // C2: non-joint empty-spec stage (`Stage::Terminal` / `Stage::Spawns`) still populates `ndur`
+        // terrain/blockade bytes consistently.
+        let st_term_empty = decl_state(&StepState::begin(&s_t, 55), &TurnSpec::empty());
+        assert_eq!(st_term_empty.stage, Stage::Terminal);
+        let ni_term_empty = arb_node_inputs(&st_term_empty);
+        assert_eq!(
+            ni_term_empty.ndur[idx(2, 2) as usize],
+            encode_rdur_cell_with_terrain(None, &UnitDur::EMPTY, Some(TerrainKind::Firestorm), true),
+            "C2: non-joint empty-spec Terminal ndur must encode active terrains/blockades consistently"
+        );
+        assert_eq!(
+            ni_term_empty,
+            arb_decl_inputs(&StepState::begin(&s_t, 55), &TurnSpec::empty()),
+            "C2: decl_state == arb_decl_inputs parity with terrains/blockades on empty spec"
+        );
         let st_ed = st_spawn.spell_child(PCB_DONE_CHOICE, 0);
         let sh_ch = 1u8; // Shield
         let st_sh = st_ed.spell_child(sh_ch, idx(1, 0));

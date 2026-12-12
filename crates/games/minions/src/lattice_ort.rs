@@ -72,7 +72,9 @@ use crate::ort_net::{
     build as build_ort, build_trt_profile_int8_with_opts, build_trt_profile_stream_with_opts,
     trt_timing_cache_dir_for_arch, TrtBuildOpts,
 };
-use crate::spells::{ObservableSpellView, NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS};
+use crate::spells::{
+    ObservableSpellView, NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS, WAVE2_SPELL_MASK,
+};
 use crate::steps::{
     Stage, StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16, SPARSE_DIM, SPARSE_PLANES,
 };
@@ -137,6 +139,7 @@ const DEFAULT_CG2E_BUCKETS: [usize; 2] = [32, 64];
 /// Padded unit stat width for folded T0/T2 export: `16` for legacy `d_unit <= 16`, `24` for Full-46 `d_unit > 16`.
 #[inline]
 const fn d_unit_pad_for(d_unit: usize) -> usize {
+    debug_assert!(d_unit <= D_UNIT_PAD_FULL);
     if d_unit > D_UNIT_PAD {
         D_UNIT_PAD_FULL
     } else {
@@ -11812,9 +11815,11 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
             dir.display()
         );
         if ns == N_GLOBAL_SCALARS_S50 {
+            let valid_pair = (ls == NET_SLOTS_ARB_K98 && d_unit == D_UNIT_SPELLS)
+                || (ls == NET_SLOTS_ARB_K104 && d_unit == D_UNIT_SPELLS_FULL);
             ensure!(
-                d_unit == D_UNIT_SPELLS || d_unit == D_UNIT_SPELLS_FULL,
-                "s50 spells model requires d_unit in {{{D_UNIT_SPELLS}, {D_UNIT_SPELLS_FULL}}} in {} (got {d_unit})",
+                valid_pair,
+                "s50 spells model requires (lv_slots, d_unit) in {{({NET_SLOTS_ARB_K98}, {D_UNIT_SPELLS}), ({NET_SLOTS_ARB_K104}, {D_UNIT_SPELLS_FULL})}} in {} (got ({ls}, {d_unit}))",
                 dir.display()
             );
             ensure!(
@@ -13017,10 +13022,14 @@ impl OrtLatticeEval {
 }
 
 /// Fail-fast guard (`W7` / Wave-1): any `< s50` model (`s18`/`s22`/`s36`/classic)
-/// cannot evaluate a `spells_enabled` state, spell stage (`EndDurations`/`CardSettlement`),
-/// or `NECRO_MANA` (`inf_mana`) Necromancer.
+/// Fail-fast guard:
+/// - `< s50` models cannot evaluate `spells_enabled`, joint spell stages, or `NECRO_MANA`.
+/// - `s50/k98/d16` (`dur10`/`flags6`) models cannot evaluate Wave 3+ state (`Stage::CombatSpells`,
+///   active terrains/blockades, Wave-5 banner/doom `unit_durs`, `NECRO_TERRAIN`, or Wave-3+ `active_mask`).
 pub(crate) fn check_arb_spells_compat(
     n_scalars: usize,
+    lv_slots: usize,
+    d_unit: usize,
     base: &MinionsState,
     stage: Stage,
 ) -> Result<()> {
@@ -13036,6 +13045,27 @@ pub(crate) fn check_arb_spells_compat(
             stage,
             base.necros[0].name(),
             base.necros[1].name(),
+        );
+    } else if lv_slots < NET_SLOTS_ARB_K104 || d_unit < D_UNIT_SPELLS_FULL {
+        let has_w3_necro = base.necros[0].def.terrain_spawn_mask() != 0
+            || base.necros[1].def.terrain_spawn_mask() != 0;
+        let (has_w3_mask, has_tb, has_w5_dur) = base.spells.as_deref().map_or(
+            (false, false, false),
+            |sp| {
+                let w3_mask = (sp.cold.active_mask & !WAVE2_SPELL_MASK) != 0;
+                let tb = sp.terrains.iter().any(|&c| c != NO_CELL)
+                    || (sp.blockades[0] | sp.blockades[1]) != 0;
+                let w5_dur = sp
+                    .unit_durs
+                    .iter()
+                    .any(|u| u.banners != 0 || u.doom_count() > 0);
+                (w3_mask, tb, w5_dur)
+            },
+        );
+        ensure!(
+            stage != Stage::CombatSpells && !has_w3_necro && !has_w3_mask && !has_tb && !has_w5_dur,
+            "legacy s50/k{lv_slots}/d{d_unit} (dur10/flags6) model cannot evaluate Wave-3+ state \
+             (stage={stage:?}, w3_necro={has_w3_necro}, w3_mask={has_w3_mask}, terrain_or_blockade={has_tb}, w5_dur={has_w5_dur}); requires Full-46 s50/k104/d20",
         );
     }
     Ok(())
@@ -13112,7 +13142,13 @@ impl LatticeEval for OrtLatticeEval {
         }
         if !self.arb_roster {
             for s in states {
-                check_arb_spells_compat(self.n_scalars, &s.base, s.stage)?;
+                check_arb_spells_compat(
+                    self.n_scalars,
+                    self.lv_slots,
+                    self.d_unit,
+                    &s.base,
+                    s.stage,
+                )?;
                 ensure!(
                     s.base.is_canonical_classic(),
                     "legacy non-arb ONNX model cannot evaluate non-canonical-classic state \
@@ -13122,8 +13158,20 @@ impl LatticeEval for OrtLatticeEval {
                 );
             }
             for r in reqs {
-                check_arb_spells_compat(self.n_scalars, &r.root.base, r.root.stage)?;
-                check_arb_spells_compat(self.n_scalars, &r.node.base, r.node.stage)?;
+                check_arb_spells_compat(
+                    self.n_scalars,
+                    self.lv_slots,
+                    self.d_unit,
+                    &r.root.base,
+                    r.root.stage,
+                )?;
+                check_arb_spells_compat(
+                    self.n_scalars,
+                    self.lv_slots,
+                    self.d_unit,
+                    &r.node.base,
+                    r.node.stage,
+                )?;
                 ensure!(
                     r.root.base.is_canonical_classic() && r.node.base.is_canonical_classic(),
                     "legacy non-arb ONNX model cannot evaluate non-canonical-classic expand request \
@@ -13133,13 +13181,34 @@ impl LatticeEval for OrtLatticeEval {
                 );
             }
         } else {
-            if self.n_scalars < N_GLOBAL_SCALARS_S50 {
+            if self.n_scalars < N_GLOBAL_SCALARS_S50
+                || self.lv_slots < NET_SLOTS_ARB_K104
+                || self.d_unit < D_UNIT_SPELLS_FULL
+            {
                 for s in states {
-                    check_arb_spells_compat(self.n_scalars, &s.base, s.stage)?;
+                    check_arb_spells_compat(
+                        self.n_scalars,
+                        self.lv_slots,
+                        self.d_unit,
+                        &s.base,
+                        s.stage,
+                    )?;
                 }
                 for r in reqs {
-                    check_arb_spells_compat(self.n_scalars, &r.root.base, r.root.stage)?;
-                    check_arb_spells_compat(self.n_scalars, &r.node.base, r.node.stage)?;
+                    check_arb_spells_compat(
+                        self.n_scalars,
+                        self.lv_slots,
+                        self.d_unit,
+                        &r.root.base,
+                        r.root.stage,
+                    )?;
+                    check_arb_spells_compat(
+                        self.n_scalars,
+                        self.lv_slots,
+                        self.d_unit,
+                        &r.node.base,
+                        r.node.stage,
+                    )?;
                 }
             }
             if !self.per_side_necro {
@@ -20331,8 +20400,9 @@ mod spells_wave1_tests {
     use std::sync::Arc;
 
     use super::{
-        check_arb_spells_compat, parse_model_meta, trt_cache_name_ext, OrtLatticeEval,
-        D_UNIT_SPELLS, NET_SLOTS_ARB_K98, N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50,
+        check_arb_spells_compat, parse_model_meta, trt_cache_name_ext, OrtLatticeEval, D_UNIT,
+        D_UNIT_SPELLS, NET_SLOTS_ARB_K73, NET_SLOTS_ARB_K98, N_GLOBAL_SCALARS_S36,
+        N_GLOBAL_SCALARS_S50,
     };
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::lattice::{ExpandReq, LatticeEval};
@@ -20392,14 +20462,14 @@ mod spells_wave1_tests {
         let s_plain = MinionsState::with_bid(2);
         let s_spells = MinionsState::with_bid(2).with_spells_wave1(11);
         let s_mana = MinionsState::with_bid(2).with_necros([NECRO_MANA, NECRO_BASIC]);
-        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, &s_plain, Stage::Fates).is_ok());
-        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, &s_spells, Stage::Fates).is_err());
-        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, &s_plain, Stage::EndDurations).is_err());
-        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, &s_plain, Stage::CardSettlement).is_err());
-        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, &s_mana, Stage::Fates).is_err());
-        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, &s_spells, Stage::EndDurations).is_ok());
-        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, &s_spells, Stage::CardSettlement).is_ok());
-        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, &s_mana, Stage::Fates).is_ok());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, NET_SLOTS_ARB_K73, D_UNIT, &s_plain, Stage::Fates).is_ok());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, NET_SLOTS_ARB_K73, D_UNIT, &s_spells, Stage::Fates).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, NET_SLOTS_ARB_K73, D_UNIT, &s_plain, Stage::EndDurations).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, NET_SLOTS_ARB_K73, D_UNIT, &s_plain, Stage::CardSettlement).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, NET_SLOTS_ARB_K73, D_UNIT, &s_mana, Stage::Fates).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K98, D_UNIT_SPELLS, &s_spells, Stage::EndDurations).is_ok());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K98, D_UNIT_SPELLS, &s_spells, Stage::CardSettlement).is_ok());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K98, D_UNIT_SPELLS, &s_mana, Stage::Fates).is_ok());
     }
 
     #[test]
@@ -20543,8 +20613,8 @@ mod spells_full46_tests {
 
     use super::{
         check_arb_spells_compat, parse_model_meta, trt_cache_name_ext, ut0_pack_len_for,
-        ArbBaseLru, OrtLatticeEval, D_UNIT_SPELLS, D_UNIT_SPELLS_FULL, NET_SLOTS_ARB_K104,
-        NET_SLOTS_ARB_K98, N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50,
+        ArbBaseLru, OrtLatticeEval, D_UNIT, D_UNIT_SPELLS, D_UNIT_SPELLS_FULL, NET_SLOTS_ARB_K104,
+        NET_SLOTS_ARB_K73, NET_SLOTS_ARB_K98, N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50,
     };
     use crate::bitboard::bit;
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
@@ -20587,6 +20657,14 @@ mod spells_full46_tests {
         assert_eq!(meta.n_scalars, N_GLOBAL_SCALARS_S50);
         assert_eq!(meta.lv_slots, NET_SLOTS_ARB_K104);
         assert_eq!(meta.d_unit, D_UNIT_SPELLS_FULL);
+        // Reject mixed (s50, k98, d20) and (s50, k104, d16) per M5 freeze.
+        for bad in [
+            r#"{"c_trunk":128,"arb_roster":true,"arb_folded":true,"arb_compact":true,"per_side_necro":true,"adv_necro_sel":true,"lview":true,"lview_v2":true,"c_hs":48,"n_global_scalars":50,"lv_slots":98,"d_unit":20,"spells_enabled":true}"#,
+            r#"{"c_trunk":128,"arb_roster":true,"arb_folded":true,"arb_compact":true,"per_side_necro":true,"adv_necro_sel":true,"lview":true,"lview_v2":true,"c_hs":48,"n_global_scalars":50,"lv_slots":104,"d_unit":16,"spells_enabled":true}"#,
+        ] {
+            fs_write(td.join("lattice.json"), bad).unwrap();
+            assert!(parse_model_meta(&td).is_err(), "mixed k98/d20 or k104/d16 must be rejected");
+        }
         let _ = remove_dir_all(&td);
 
         // Isolated TRT cache key includes `_s50_k104_d20`.
@@ -20619,21 +20697,32 @@ mod spells_full46_tests {
         assert_eq!(ut0_pack_len_for(48, D_UNIT_SPELLS), 75 * 48 + 1200);
         assert_eq!(ut0_pack_len_for(48, D_UNIT_SPELLS_FULL), 75 * 48 + 1392);
 
-        // Fail-fast rejects PostCombatBoard & CombatSpells on s36 and accepts on s50.
+        // Fail-fast: s36 rejects PostCombatBoard/CombatSpells; legacy s50/k98/d16 rejects Wave-3+
+        // state (CombatSpells, terrains, blockades, W5 banners, W3+ active_mask); Full-46 s50/k104/d20 accepts all.
         let s_plain = MinionsState::with_bid(2);
         let s_spells = MinionsState::with_bid(2).with_spells_wave1(11);
-        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, &s_plain, Stage::PostCombatBoard).is_err());
-        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, &s_plain, Stage::CombatSpells).is_err());
-        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, &s_spells, Stage::PostCombatBoard).is_ok());
-        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, &s_spells, Stage::CombatSpells).is_ok());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, NET_SLOTS_ARB_K73, D_UNIT, &s_plain, Stage::PostCombatBoard).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S36, NET_SLOTS_ARB_K73, D_UNIT, &s_plain, Stage::CombatSpells).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K98, D_UNIT_SPELLS, &s_spells, Stage::PostCombatBoard).is_ok());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K98, D_UNIT_SPELLS, &s_spells, Stage::CombatSpells).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K104, D_UNIT_SPELLS_FULL, &s_spells, Stage::PostCombatBoard).is_ok());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K104, D_UNIT_SPELLS_FULL, &s_spells, Stage::CombatSpells).is_ok());
 
-        // ArbBaseLru isolates differing (terrains, blockades).
+        // ArbBaseLru isolates differing (terrains, blockades) + k98 rejects terrains/blockades/W5 banners.
         let mut lru = ArbBaseLru::default();
         let mut s_a = MinionsState::with_bid(2).with_spells_wave1(17);
         let mut s_b = s_a.clone();
         s_b.spells.as_deref_mut().unwrap().terrains[TerrainKind::Firestorm as usize] = idx(1, 1);
         let mut s_c = s_a.clone();
         s_c.spells.as_deref_mut().unwrap().blockades[0] |= bit(idx(2, 2));
+        let mut s_w5 = s_a.clone();
+        s_w5.spells.as_deref_mut().unwrap().unit_durs[idx(0, 0) as usize].banners = 1;
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K98, D_UNIT_SPELLS, &s_b, Stage::Fates).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K98, D_UNIT_SPELLS, &s_c, Stage::Fates).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K98, D_UNIT_SPELLS, &s_w5, Stage::Fates).is_err());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K104, D_UNIT_SPELLS_FULL, &s_b, Stage::Fates).is_ok());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K104, D_UNIT_SPELLS_FULL, &s_c, Stage::Fates).is_ok());
+        assert!(check_arb_spells_compat(N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K104, D_UNIT_SPELLS_FULL, &s_w5, Stage::Fates).is_ok());
         assert!(!lru.get_or_insert(&s_a).1);
         assert!(!lru.get_or_insert(&s_b).1);
         assert!(!lru.get_or_insert(&s_c).1);

@@ -209,15 +209,6 @@ pub(crate) struct SpellEvalCtx {
 }
 
 impl SpellEvalCtx {
-    #[allow(dead_code)]
-    pub(crate) fn from_post(
-        post: &MinionsState,
-        spec: &SpellTurnSpec,
-        include_settlement: bool,
-    ) -> Option<Self> {
-        Self::from_base_and_board(post, post, spec, include_settlement, 0)
-    }
-
     /// Evaluate exact `PhiEval`, remaining hand, and mana starting from pre-PCB start-of-turn
     /// `base.spells` (deducting `spec.pcb_cards` once, plus `spec.durs`, plus settlement if
     /// requested), reading enemy ward from `board_for_durs`, and applying `extra_phi_drop` (`M7`).
@@ -5594,7 +5585,7 @@ impl StepState {
     /// that realizes: the exact search (`exact_budget`); unknown counts as
     /// feasible.
     pub fn prefix_feasible(&self) -> bool {
-        if self.stage.is_spell_stage() {
+        if self.stage.is_joint_stage() {
             return true;
         }
         let n_fated = if self.stage == Stage::Fates {

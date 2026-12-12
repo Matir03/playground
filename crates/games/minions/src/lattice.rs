@@ -8173,7 +8173,7 @@ impl Lattice {
             n_f: self.n_f,
             n_fm: self.n_fm,
             wit0: self.wit0,
-            combat_split: self.combat_split,
+            combat_split: self.combat_split || self.use_pcb,
             canon_spawns: self.canon_spawns,
             allow_exile: self.allow_exile,
         }))
@@ -12799,14 +12799,14 @@ impl Lattice {
         let mut committed_dests: Bb = 0;
         let mut undecided_bb: Bb = 0;
         let mut nc_fast_ok = false;
-        if self.combat_split && stage == Stage::Moves {
+        if (self.combat_split || self.use_pcb) && stage == Stage::Moves {
             let node = &mut self.nodes[x as usize];
             let st = node.state();
             let (_, oc, cd, ub) = st.combat_move_masks();
             open_combat = oc;
             committed_dests = cd;
             undecided_bb = ub;
-            nc_fast_ok = oc == 0 && (cd & ub) == 0;
+            nc_fast_ok = !self.use_pcb && oc == 0 && (cd & ub) == 0;
             if nc_fast_ok && !witness_is_pending(st.witness()) {
                 let has_necro_kill = st.enemies.iter().any(|&e| {
                     matches!(st.spec.targets[e as usize], TARGET_KILL | TARGET_UNSUMMON)
@@ -13809,6 +13809,8 @@ impl Lattice {
             Stage::Spawns
                 | Stage::Terminal
                 | Stage::PickNecro
+                | Stage::PostCombatBoard
+                | Stage::CombatSpells
                 | Stage::EndDurations
                 | Stage::CardSettlement
         ) {
@@ -16445,7 +16447,7 @@ impl Lattice {
         } else {
             fc_key.prefix(self.n_f).hash64().max(1)
         };
-        if !self.combat_split {
+        if !self.combat_split && !self.use_pcb {
             return CoreInfo {
                 prefix_combat: NONE,
                 fc_key,
@@ -29268,6 +29270,7 @@ mod spells_wave2_tests {
     use playground_core::Game;
 
     use super::{Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Stage, ValueOut};
+    use crate::bitboard::has;
     use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NUM_CELLS};
     use crate::spells::{SpellId, SpellState, WAVE2_SPELL_MASK};
@@ -29385,8 +29388,8 @@ mod spells_wave2_tests {
         let root_kids: Vec<_> = lat.nodes[pcb_root as usize].kids.iter().copied().collect();
         let necro_k = root_kids
             .iter()
-            .position(|k| k.choice > PCB_NECRO_BASE_CHOICE)
-            .expect("expected non-stay Necro move kid at PCB root");
+            .position(|k| k.choice == PCB_NECRO_BASE_CHOICE)
+            .expect("expected stay Necro move kid at PCB root");
         let spawn_k = root_kids
             .iter()
             .position(|k| k.choice == Unit::ZOMBIE.0 && k.cell == idx(0, 1))
@@ -29395,22 +29398,22 @@ mod spells_wave2_tests {
         let n_after_spawn = lat.child(pcb_root, spawn_k).unwrap();
         lat.prepare(n_after_necro).unwrap();
         lat.prepare(n_after_spawn).unwrap();
-        let k_sp_from_necro = lat.nodes[n_after_necro as usize]
+        let ks = lat.nodes[n_after_necro as usize]
             .kids
             .iter()
-            .position(|k| k.choice == root_kids[spawn_k].choice && k.cell == root_kids[spawn_k].cell);
-        let k_nc_from_spawn = lat.nodes[n_after_spawn as usize]
+            .position(|k| k.choice == root_kids[spawn_k].choice && k.cell == root_kids[spawn_k].cell)
+            .expect("spawn kid must be legal after Necro stay");
+        let kn = lat.nodes[n_after_spawn as usize]
             .kids
             .iter()
-            .position(|k| k.choice == root_kids[necro_k].choice && k.cell == root_kids[necro_k].cell);
-        if let (Some(ks), Some(kn)) = (k_sp_from_necro, k_nc_from_spawn) {
-            let joint_a = lat.child(n_after_necro, ks).unwrap();
-            let joint_b = lat.child(n_after_spawn, kn).unwrap();
-            assert_eq!(
-                joint_a, joint_b,
-                "PcbNodeKey DAG dedup must merge commuted (necro_move, spawn) commitments"
-            );
-        }
+            .position(|k| k.choice == root_kids[necro_k].choice && k.cell == root_kids[necro_k].cell)
+            .expect("Necro stay kid must be legal after spawn");
+        let joint_a = lat.child(n_after_necro, ks).unwrap();
+        let joint_b = lat.child(n_after_spawn, kn).unwrap();
+        assert_eq!(
+            joint_a, joint_b,
+            "PcbNodeKey DAG dedup must merge commuted (necro_move, spawn) commitments"
+        );
 
         // 3. Verify PostCombatBoard, EndDurations, and CardSettlement nodes all carry keys,
         //    emit finite marginal_record + best_move_targets, AND are 100% reachable via
@@ -29451,5 +29454,166 @@ mod spells_wave2_tests {
         let mut t1 = Tier1::new(StepState::begin(&det, 91), T1Params::default());
         t1.run(&UniformEval, 6).unwrap();
         assert!(t1.nodes[0].n >= 6);
+    }
+
+    #[test]
+    fn wave2_x1_x2_open_combat_filter_quick_and_follow_sat_only() {
+        // X1 + X2 regression test: board with >= 1 reachable enemy kill (`open_combat != 0`),
+        // >= 1 non-combat friendly minion, and a non-combat Necromancer, with `combat_split = false`
+        // under `quick in [false, true]` AND `follow = true` (`follow_sat_only = true`).
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.money = [2, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let nc_necro = idx(0, 0);
+        let nc_minion = idx(0, 2);
+        let combat_serp = idx(3, 2);
+        let enemy_skel = idx(3, 3);
+        s.cells[nc_necro as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[nc_minion as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[combat_serp as usize] = encode_cell(0, Unit::SERPENT);
+        s.cells[idx(6, 6) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[enemy_skel as usize] = encode_cell(1, Unit::SKELETON);
+        let mut sp = SpellState::empty_hands(WAVE2_SPELL_MASK, false, 777);
+        sp.mana = 2;
+        {
+            let c = sp.cold_mut();
+            c.hands[0][SpellId::RaiseZombie as usize] = 1;
+            c.hands[0][SpellId::Shield as usize] = 1;
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+
+        let mut start = StepState::begin(&s, 101);
+        start.allow_exile = true;
+
+        // Prefer TARGET_KILL in Stage::Fates so `quick = true` commits a kill and exercises
+        // `quick_step_single` on `Stage::Moves` with `open_combat != 0`.
+        struct PreferKillEval;
+        impl LatticeEval for PreferKillEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let outs = reqs
+                    .iter()
+                    .map(|r| {
+                        let logits = r
+                            .slots
+                            .iter()
+                            .map(|&(_, ch)| {
+                                if r.node.stage == Stage::Fates && ch == 1 {
+                                    3.0
+                                } else {
+                                    0.0
+                                }
+                            })
+                            .collect();
+                        let n = r.slots.len();
+                        ExpandOut {
+                            logits,
+                            values: vec![0.25; n],
+                            value: 0.25,
+                            energy: 0.0,
+                            trunk: None,
+                        }
+                    })
+                    .collect();
+                let vals = states
+                    .iter()
+                    .map(|_| ValueOut { v: 0.25, trunk: None })
+                    .collect();
+                Ok((outs, vals))
+            }
+        }
+
+        // Test both `quick = false` and `quick = true` with `combat_split = false`.
+        for quick in [false, true] {
+            let mut lat = Lattice::new(start.clone()).unwrap();
+            assert!(lat.use_pcb);
+            assert!(!lat.combat_split);
+            lat.quick = quick;
+            let mut saw_moves = false;
+            let mut saw_pcb = false;
+            for _ in 0..24 {
+                let (sink, _, _) = lat
+                    .descend(&PreferKillEval, Cursor::at(0, 0.0), 1.5)
+                    .unwrap();
+                let info = lat.sink_core_info(&[], sink);
+                assert_ne!(
+                    info.core_key, 0,
+                    "X1: sink_core_info must populate core metadata under use_pcb even when !combat_split"
+                );
+                let sink_st = lat.nodes[sink as usize].state();
+                let acts = turn_actions(&s, sink_st.done()).expect("turn_actions legal");
+                let mut cur = s.clone();
+                for mv in &acts {
+                    assert!(Minions::is_legal(&cur, mv), "illegal move {mv:?}");
+                    cur = Minions::apply(&cur, mv);
+                }
+                assert_eq!(cur.canonical().cells, sink_st.base.cells);
+                let _ = lat.take(sink).unwrap();
+                if lat.nodes[0].kind == Kind::Dead {
+                    break;
+                }
+            }
+            for nd in &lat.nodes {
+                if nd.stage == Stage::Moves && nd.has_state() && !nd.kids.is_empty() {
+                    saw_moves = true;
+                    let (_, open_combat, _, _) = nd.state().combat_move_masks();
+                    assert_ne!(open_combat, 0);
+                    for kid in nd.kids.iter() {
+                        assert!(
+                            has(open_combat, kid.cell),
+                            "X1 (quick={quick}): Stage::Moves kid cell={} must be in open_combat (nc_necro={nc_necro}, nc_minion={nc_minion})",
+                            kid.cell
+                        );
+                    }
+                }
+                if nd.stage == Stage::PostCombatBoard && !nd.kids.is_empty() {
+                    saw_pcb = true;
+                }
+            }
+            assert!(saw_moves, "X1 (quick={quick}): must visit Stage::Moves with open_combat != 0");
+            assert!(saw_pcb, "X1 (quick={quick}): must visit Stage::PostCombatBoard");
+        }
+
+        // X2: `follow = true` + `follow_sat_only = true` descends through PostCombatBoard cleanly
+        // with zero bogus nogoods and zero killed legal PCB kids.
+        let mut lat_f = Lattice::new(start).unwrap();
+        lat_f.follow_sat_only = true;
+        let mut sinks = 0usize;
+        for _ in 0..16 {
+            let mut cur_f = Cursor::at(0, 0.0);
+            cur_f.follow = true;
+            let (sink, _, _) = lat_f.descend(&UniformEval, cur_f, 1.5).unwrap();
+            let sink_st = lat_f.nodes[sink as usize].state();
+            let acts = turn_actions(&s, sink_st.done()).expect("follow turn_actions legal");
+            let mut cur = s.clone();
+            for mv in &acts {
+                assert!(Minions::is_legal(&cur, mv), "follow illegal move {mv:?}");
+                cur = Minions::apply(&cur, mv);
+            }
+            assert_eq!(cur.canonical().cells, sink_st.base.cells);
+            sinks += 1;
+            let _ = lat_f.take(sink).unwrap();
+            if lat_f.nodes[0].kind == Kind::Dead {
+                break;
+            }
+        }
+        assert!(sinks >= 4);
+        assert!(
+            lat_f
+                .nodes
+                .iter()
+                .any(|nd| nd.stage == Stage::PostCombatBoard && !nd.kids.is_empty()),
+            "X2: follow_sat_only must expand and descend through PostCombatBoard cleanly"
+        );
     }
 }
