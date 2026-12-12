@@ -311,6 +311,7 @@ pub(super) fn plan_realize_scaled_exile(
             let mut sat = TurnSat::new_with_spells(base, allow_exile);
             if let SatResult::Witness(w, order) = sat.complete(&fixes) {
                 if sat_verify(base, &w, &order).is_ok() {
+                    exact_cache_put(base, &w, &order);
                     return Plan::Found(w);
                 }
             }
@@ -1166,7 +1167,7 @@ fn relocate(
             }
         }
     }
-    if b.allow_exile && !st.necromancer {
+    if b.allow_exile && !st.necromancer && base.unit_dur_at(f).doom_count() == 0 {
         w.moves[f as usize] = MOVE_EXILE;
         if let Some(done) = relocate(
             base,
@@ -1192,7 +1193,7 @@ fn relocate(
 /// marks the plan search incomplete.
 fn verify(
     base: &MinionsState,
-    w: &TurnSpec,
+    w: &mut TurnSpec,
     friends: &[u8],
     enemies: &[u8],
     b: &mut Budget,
@@ -1222,8 +1223,9 @@ fn verify(
                 return false;
             }
             b.legal_verifies += 1;
-            if let Some((_, path)) = construct_only_exile(base, w, enemies, friends, b.allow_exile)
+            if let Some((wit, path)) = construct_only_exile(base, w, enemies, friends, b.allow_exile)
             {
+                w.spells = wit.spells;
                 exact_cache_put(base, w, &path);
                 return true;
             }
@@ -1235,7 +1237,8 @@ fn verify(
     if legal_on() {
         if b.verified < caps.verify_deep {
             match legal_check_exile(base, w, enemies, friends, b.allow_exile) {
-                Some(Ok((_, path))) => {
+                Some(Ok((wit, path))) => {
+                    w.spells = wit.spells;
                     exact_cache_put(base, w, &path);
                     return true;
                 }
@@ -1244,8 +1247,9 @@ fn verify(
             }
         } else if b.legal_verifies < VERIFY_LEGAL_CAP {
             b.legal_verifies += 1;
-            if let Some((_, path)) = construct_only_exile(base, w, enemies, friends, b.allow_exile)
+            if let Some((wit, path)) = construct_only_exile(base, w, enemies, friends, b.allow_exile)
             {
+                w.spells = wit.spells;
                 exact_cache_put(base, w, &path);
                 return true;
             }

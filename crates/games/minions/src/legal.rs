@@ -144,6 +144,7 @@ struct CombatSpellCap {
     hand_doom: u8,
     hand_rep: u8,
     hand_mw: u8,
+    repeat_armed: bool,
     base_inf: bool,
     m0: i32,
     h0: i32,
@@ -183,6 +184,7 @@ impl CombatSpellCap {
         if (active & SpellId::ManaWell.bit()) != 0 {
             c.hand_mw = hand[SpellId::ManaWell.index()];
         }
+        c.repeat_armed = sp.repeat_spell;
         c.m0 = i32::from(sp.mana);
         c.h0 = i32::from(sp.cold.hand_size(base.side));
         c
@@ -226,84 +228,94 @@ impl CombatSpellCap {
         self.can_afford(1, 0, 1 + i32::from(est.ward))
     }
 
-    /// True if any Cat 2a 2-hex displacement (either `DoubleStumble` or a 2-cast 1-hex chain,
-    /// including `Repeat` + 1-hex disp) is affordable on enemy with `ward` (`#1618 M2.2`).
+    /// Upper bound on `(max_casts, max_hexes)` achievable via Cat 2a displacements (+ `Repeat`,
+    /// including pre-armed `sp.repeat_spell`) against targets with ward `>= ward`.
+    #[inline]
+    fn max_disp_casts_and_hexes(&self, ward: u8) -> (u8, u8) {
+        let w = i32::from(ward);
+        let c_st = self.hand_cat2a[0];
+        let c_ds = self.hand_cat2a[1];
+        let c_fb = self.hand_cat2a[2];
+        let c_wc = self.hand_cat2a[3];
+        let c_tr = self.hand_cat2a[4];
+        let any_disp = (c_st | c_ds | c_fb | c_wc | c_tr) > 0;
+        if !any_disp {
+            return (0, 0);
+        }
+        // Build candidate cast pool: `(net_cards, cantrips, mana, hexes)`.
+        let mut pool: Vec<(i32, i32, i32, u8)> = Vec::with_capacity(16);
+        let cheapest_dup = |for_hexes: bool| -> (i32, i32, u8) {
+            if for_hexes && c_ds > 0 {
+                (0, 1 + w, 2)
+            } else if c_fb > 0 {
+                (1, w, 1)
+            } else if c_st > 0 {
+                (0, w, 1)
+            } else if c_ds > 0 {
+                (0, 1 + w, 2)
+            } else {
+                (0, 1 + w, 1)
+            }
+        };
+        let eval_greedy = |for_hexes: bool, pool: &mut Vec<(i32, i32, i32, u8)>| -> (u8, u8) {
+            pool.clear();
+            if self.repeat_armed {
+                let (cant, mana, hx) = cheapest_dup(for_hexes);
+                pool.push((0, cant, mana, hx));
+            }
+            for _ in 0..self.hand_rep.min(4) {
+                let (cant, mana, hx) = cheapest_dup(for_hexes);
+                pool.push((1, cant, 1 + mana, hx));
+            }
+            for _ in 0..c_fb.min(4) {
+                pool.push((1, 1, w, 1));
+            }
+            for _ in 0..c_st.min(4) {
+                pool.push((1, 0, w, 1));
+            }
+            for _ in 0..c_ds.min(4) {
+                pool.push((1, 0, 1 + w, 2));
+            }
+            for _ in 0..c_wc.saturating_add(c_tr).min(4) {
+                pool.push((1, 0, 1 + w, 1));
+            }
+            if for_hexes {
+                pool.sort_by_key(|&(nc, cant, mana, hx)| (u8::MAX - hx, mana - cant, nc));
+            } else {
+                pool.sort_by_key(|&(nc, cant, mana, _)| (mana - cant, nc));
+            }
+            let mut sum_nc = 0i32;
+            let mut sum_cant = 0i32;
+            let mut sum_mana = 0i32;
+            let mut casts = 0u8;
+            let mut hexes = 0u8;
+            for &(nc, cant, mana, hx) in pool.iter() {
+                if self.can_afford(sum_nc + nc, sum_cant + cant, sum_mana + mana) {
+                    sum_nc += nc;
+                    sum_cant += cant;
+                    sum_mana += mana;
+                    casts = casts.saturating_add(1);
+                    hexes = hexes.saturating_add(hx);
+                }
+            }
+            (casts, hexes)
+        };
+        let (casts_a, hexes_a) = eval_greedy(false, &mut pool);
+        let (casts_b, hexes_b) = eval_greedy(true, &mut pool);
+        (casts_a.max(casts_b), hexes_a.max(hexes_b))
+    }
+
+    /// Maximum affordable displacement hex radius against an enemy with `ward` (`#1618 M2.2`).
     #[inline]
     fn max_disp_radius(&self, ward: u8) -> u8 {
-        let w = i32::from(ward);
-        // `DoubleStumble` (index 1 in `hand_cat2a`): cost 1 + ward, 1 card.
-        if self.hand_cat2a[1] > 0 && self.can_afford(1, 0, 1 + w) {
-            return 2;
-        }
-        // Any 2-cast 1-hex displacement chain (2 cards total; count cantrip `ForceBack` +1 mana).
-        let c1_st = self.hand_cat2a[0];
-        let c1_fb = self.hand_cat2a[2];
-        let c1_wc = self.hand_cat2a[3];
-        let c1_tr = self.hand_cat2a[4];
-        let total_1hex = c1_st
-            .saturating_add(c1_fb)
-            .saturating_add(c1_wc)
-            .saturating_add(c1_tr);
-        let can_chain = total_1hex >= 2 || (total_1hex >= 1 && self.hand_rep >= 1);
-        if can_chain {
-            // Best-case 2-cast mana/cantrip cost across held 1-hex displacements (+ Repeat).
-            let mut min_cost = i32::MAX;
-            let mut best_cantrips = 0i32;
-            let mut try_pair = |cost: i32, cant: i32| {
-                if cost - cant < min_cost - best_cantrips {
-                    min_cost = cost;
-                    best_cantrips = cant;
-                }
-            };
-            // Two `ForceBack` (0M, +2 cantrip) or `Repeat -> ForceBack` (1M, +2 cantrip)
-            if c1_fb >= 2 {
-                try_pair(2 * w, 2);
-            } else if c1_fb >= 1 && self.hand_rep >= 1 {
-                try_pair(1 + 2 * w, 2);
-            }
-            if c1_fb >= 1 && c1_st >= 1 {
-                try_pair(2 * w, 1);
-            }
-            if c1_fb >= 1 && (c1_wc >= 1 || c1_tr >= 1) {
-                try_pair(1 + 2 * w, 1);
-            }
-            if c1_st >= 2 {
-                try_pair(2 * w, 0);
-            } else if c1_st >= 1 && self.hand_rep >= 1 {
-                try_pair(1 + 2 * w, 0);
-            }
-            if c1_st >= 1 && (c1_wc >= 1 || c1_tr >= 1) {
-                try_pair(1 + 2 * w, 0);
-            }
-            if c1_wc.saturating_add(c1_tr) >= 2 {
-                try_pair(2 + 2 * w, 0);
-            } else if c1_wc.saturating_add(c1_tr) >= 1 && self.hand_rep >= 1 {
-                try_pair(3 + 2 * w, 0);
-            }
-            if min_cost < i32::MAX && self.can_afford(2, best_cantrips, min_cost) {
-                return 2;
-            }
-        }
-        1
+        self.max_disp_casts_and_hexes(ward).1.min(2)
     }
 
     /// True if at least one displacement card (`Stumble`/`DoubleStumble`/`ForceBack`/`WildCard`/`Trap`)
     /// is affordable against an enemy with `ward`.
     #[inline]
     fn can_afford_any_disp(&self, ward: u8) -> bool {
-        let w = i32::from(ward);
-        if self.hand_cat2a[2] > 0 && self.can_afford(1, 1, w) {
-            return true;
-        }
-        if self.hand_cat2a[0] > 0 && self.can_afford(1, 0, w) {
-            return true;
-        }
-        if (self.hand_cat2a[1] | self.hand_cat2a[3] | self.hand_cat2a[4]) > 0
-            && self.can_afford(1, 0, 1 + w)
-        {
-            return true;
-        }
-        false
+        self.max_disp_casts_and_hexes(ward).0 >= 1
     }
 }
 
@@ -756,6 +768,7 @@ fn need(base: &MinionsState, e_cell: u8) -> u32 {
 fn can_exile_f(root: &Root, q: &Query, f: usize) -> bool {
     q.allow_exile
         && !root.base.stats_for(root.base.side, root.friends[f].unit).necromancer
+        && root.base.unit_dur_at(root.friends[f].cell).doom_count() == 0
         && !matches!(q.dest[f], DestCommit::At(_))
 }
 
@@ -5066,11 +5079,12 @@ fn empty_targets_homes_ok(root: &Root, q: &Query, stays: Bb) -> bool {
     true
 }
 
-/// Hexes enemy minion at `h1` may legally be displaced onto (`final = true`, honoring
-/// `effective_stats_at(h1)` so `Sticky`-locked enemies cannot enter `Earthquake`, `#1602 §1.1`).
+/// Hexes enemy minion at `h1` may legally be displaced onto (`final = true`, using
+/// `unsticky_stats_at(h1)` so a friendly `Sticky` minion stepping away before displacement
+/// still allows `h1` to enter `Earthquake`, `#1602 §1.1`).
 #[inline]
 fn enemy_can_enter_final_bb(base: &MinionsState, h1: u8) -> Bb {
-    let est = base.effective_stats_at(h1);
+    let est = base.unsticky_stats_at(h1);
     FULL & !base.blocked_enter_bb_for_stats(&est)
 }
 
@@ -5082,7 +5096,21 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
         return false;
     }
     let base = &root.base;
-    let base_committed = committed_stay_bb(root, q) | stay_bb(root, q);
+    let friend_committed = committed_stay_bb(root, q);
+    let stays = stay_bb(root, q);
+    let necro_stay_bb = root
+        .enemy_necro
+        .filter(|&n| q.fate[n] == Fate::Stay)
+        .map_or(0, |n| bit(root.enemies[n].cell));
+    let base_committed = friend_committed | stays;
+    let min_non_necro_ward = root
+        .enemies
+        .iter()
+        .filter(|en| !base.effective_stats_at(en.cell).necromancer)
+        .map(|en| base.effective_stats_at(en.cell).ward)
+        .min()
+        .unwrap_or(0);
+    let (max_casts_global, _) = root.combat_cap.max_disp_casts_and_hexes(min_non_necro_ward);
     let has_any_committed_mover = q.dest.iter().enumerate().any(|(f, d)| {
         d.at().is_some_and(|c| c != root.friends[f].cell)
     });
@@ -5093,14 +5121,24 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
         if est.necromancer {
             continue;
         }
-        if !root.combat_cap.can_afford_any_disp(est.ward) {
+        let (max_casts_e, max_hexes_e) = root.combat_cap.max_disp_casts_and_hexes(est.ward);
+        if max_casts_e == 0 {
             continue;
         }
-        // `#1618 M2.2`: `max_r = 2` whenever `DoubleStumble` OR any 2-cast 1-hex chain
-        // (including `Repeat` + 1-hex disp) is affordable under `Phi`.
-        let max_r = root.combat_cap.max_disp_radius(est.ward);
-        // `#1618 M2.1`: `committed_stay_bb` excludes `bit(h1)` so `Fate::Stay` enemies can be displaced!
-        let committed_no_e = base_committed & !bit(h1);
+        // Sound escape hatch for `3+`-hex displacement chains (e.g., `3x Stumble` or `DoubleStumble + Stumble`
+        // or pre-armed `Repeat` chains) exceeding the radius-2 `REACH_BALL` bound.
+        if max_hexes_e >= 3 {
+            return true;
+        }
+        let max_r = max_hexes_e.min(2);
+        // `#1618 M2.1`: `committed_stay_bb` excludes `bit(h1)` so `Fate::Stay` enemies can be displaced;
+        // when `>= 2` displacement casts are affordable, exclude all non-Necro `Fate::Stay` enemies so
+        // 2-card `Stay -> Stay` relay chains are never falsely pruned!
+        let committed_no_e = if max_casts_global >= 2 {
+            friend_committed | necro_stay_bb
+        } else {
+            base_committed & !bit(h1)
+        };
         let enter_bb = enemy_can_enter_final_bb(base, h1);
         let ball = REACH_BALL[h1 as usize][max_r as usize] & !bit(h1);
         let b_r = ball & enter_bb & !committed_no_e;
@@ -5191,7 +5229,9 @@ fn disprove_universal_spells(root: &Root, q: &Query) -> Option<Reason> {
     let stays = stay_bb(root, q);
     for (f, dst) in q.dest.iter().enumerate() {
         if *dst == DestCommit::Exiled
-            && (!q.allow_exile || base.stats_for(base.side, root.friends[f].unit).necromancer)
+            && (!q.allow_exile
+                || base.stats_for(base.side, root.friends[f].unit).necromancer
+                || base.unit_dur_at(root.friends[f].cell).doom_count() > 0)
         {
             return Some(Reason::MoverUnreachable(f));
         }
@@ -5224,7 +5264,7 @@ fn disprove_universal_spells(root: &Root, q: &Query) -> Option<Reason> {
                 }
                 // Enemy Necromancer is 100% immune to all Cat 1 / Cat 2a spells (`game.py:7857`).
                 if base.stats_for(1 - base.side, en.unit).necromancer {
-                    let en_need = need(base, ec);
+                    let en_need = need(base, ec).saturating_sub(u32::from(base.damage_on(ec)));
                     let mut opt_dmg = 0u32;
                     for (fi, fr) in root.friends.iter().enumerate() {
                         let fst = base.unsticky_stats_at(fr.cell);
@@ -5236,7 +5276,7 @@ fn disprove_universal_spells(root: &Root, q: &Query) -> Option<Reason> {
                         let can_reach = root.reach[fi].iter().any(|d| {
                             has(ring, d.cell)
                                 && (!fst.lumbering || d.cell == fr.cell)
-                                && q.dest[fi].at().is_none_or(|c| c == d.cell)
+                                && (d.cell == fr.cell || q.dest[fi].at().is_none_or(|c| c == d.cell))
                         });
                         if can_reach {
                             opt_dmg = opt_dmg.saturating_add(kd);
@@ -5329,7 +5369,7 @@ fn verify_and_build_plan(
             }
             MinionsMove::Exile { at } => {
                 let o = origin[at as usize];
-                if o == NO_CELL {
+                if o == NO_CELL || s.unit_dur_at(at).doom_count() > 0 {
                     return None;
                 }
                 exiled |= bit(o);
@@ -6389,15 +6429,37 @@ fn disprove_layered(root: &Root, q: &Query) -> Option<Reason> {
     implied_reject(root, q, &targets, eff_dead, occ.as_ref())
 }
 
+/// Replay-verify that a winning (`p.won`) action sequence is 100% legal under `Minions::is_legal`
+/// until `s.winner == base.side + 1` or a 2-pt board reset occurs.
+fn verify_won_plan(base: &MinionsState, actions: &[MinionsMove]) -> bool {
+    let mut s = base.clone();
+    let start_post_reset = base.post_reset_same_turn;
+    let start_scores = base.scores;
+    for &mv in actions {
+        if !Minions::is_legal(&s, &mv) {
+            return false;
+        }
+        s = Minions::apply(&s, &mv);
+        let board_reset =
+            (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
+        if s.winner == base.side + 1 || board_reset {
+            return true;
+        }
+    }
+    false
+}
+
 /// Accept, reject or leave undecided the node `q` (see the module docs).
 pub fn decide(root: &Root, q: &Query) -> Verdict {
     if root.has_w5_enemy_triggers || root.has_combat_spells || root.has_disp_spells {
         if let Some(r) = disprove_universal_spells(root, q) {
             return Verdict::Reject(r);
         }
-        // 1. Try 0-spell static-`epos` fast path first (sound-by-replay via `sat_verify`).
+        // 1. Try 0-spell static-`epos` fast path first (sound-by-replay via `Minions::is_legal`/`sat_verify`).
         if let Verdict::Accept(p) = decide_static(root, q) {
-            if p.won || sat_verify(&root.base, &p.spec, &p.actions).is_ok() {
+            if (p.won && verify_won_plan(&root.base, &p.actions))
+                || (!p.won && sat_verify(&root.base, &p.spec, &p.actions).is_ok())
+            {
                 return Verdict::Accept(p);
             }
         }
@@ -6416,7 +6478,10 @@ pub fn decide(root: &Root, q: &Query) -> Verdict {
                 return Verdict::Undecided(Reason::NoPlan("disp_tier3_escalate"));
             }
             if !root.has_w5_enemy_triggers && !root.has_combat_spells {
-                return decide_static(root, q);
+                return match disprove_static(root, q) {
+                    Some(r) => Verdict::Reject(r),
+                    None => Verdict::Undecided(Reason::NoPlan("disp_static_undecided")),
+                };
             }
         }
         return Verdict::Undecided(Reason::NoPlan("spell_w456_escalate"));
@@ -7068,7 +7133,13 @@ impl NodeMoveDisproveCtx {
     }
 
     fn ensure_parent_cert(&mut self) {
-        if self.parent_tried || !self.fast_occ || self.targets.is_empty() {
+        if self.parent_tried
+            || !self.fast_occ
+            || self.targets.is_empty()
+            || self.root.has_w5_enemy_triggers
+            || self.root.has_combat_spells
+            || self.root.has_disp_spells
+        {
             return;
         }
         self.parent_tried = true;
@@ -7217,6 +7288,13 @@ impl NodeMoveCellCtx<'_> {
 
     fn disprove_move_inner(&mut self, k: u8, has_more_cands: bool) -> Option<Reason> {
         let commit = move_commit(self.c, k);
+        if self.node.root.has_w5_enemy_triggers
+            || self.node.root.has_combat_spells
+            || self.node.root.has_disp_spells
+        {
+            self.node.q.dest[self.f_c] = commit;
+            return disprove(&self.node.root, &self.node.q);
+        }
         if !self.node.fast_occ {
             self.node.q.dest[self.f_c] = commit;
             return disprove_layered(&self.node.root, &self.node.q);
@@ -7526,6 +7604,13 @@ impl MoveDisproveCtx {
 
     fn disprove_move_inner(&mut self, k: u8, has_more_cands: bool) -> Option<Reason> {
         let commit = move_commit(self.c, k);
+        if self.root.has_w5_enemy_triggers
+            || self.root.has_combat_spells
+            || self.root.has_disp_spells
+        {
+            self.q.dest[self.f_c] = commit;
+            return disprove(&self.root, &self.q);
+        }
         if !self.fast_occ {
             self.q.dest[self.f_c] = commit;
             return disprove_layered(&self.root, &self.q);
@@ -8013,6 +8098,10 @@ fn ctx_key(base: &MinionsState, wit: &TurnSpec) -> u64 {
     bk.hash(&mut h);
     wit.moves.hash(&mut h);
     wit.targets.hash(&mut h);
+    if wit.spells.combat_cards != [0; 8] || !wit.spells.disps_slice().is_empty() {
+        wit.spells.combat_cards.hash(&mut h);
+        wit.spells.disps_slice().hash(&mut h);
+    }
     h.finish()
 }
 
@@ -11745,13 +11834,15 @@ mod spell_wave1_legal_tests {
 #[cfg(test)]
 mod w456_combat_legal_tests {
     use super::{
-        ctx_key, decide, disp_tier2_may_help, DestCommit, Fate, Query, Root, Verdict, CTX_BASE,
+        ctx_key, decide, disp_tier2_may_help, disprove, verify_won_plan, DestCommit, Fate,
+        MoveDisproveCtx, NodeMoveDisproveCtx, Query, Root, Verdict, CTX_BASE,
     };
+    use crate::bitboard::bit;
     use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NUM_CELLS};
-    use crate::spells::{SpellId, FULL_46_SPELL_MASK};
-    use crate::turn::TurnSpec;
-    use crate::units::{RosterRef, Unit, UnitDef, UnitTable};
+    use crate::spells::{EnemyDisp, SpellId, FULL_46_SPELL_MASK};
+    use crate::turn::{offset_index, TurnSpec, TARGET_STAY};
+    use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable};
     use playground_core::Game;
 
     fn w6_roster() -> RosterRef {
@@ -11888,7 +11979,7 @@ mod w456_combat_legal_tests {
         }
         let root_a = Root::new(&s_aura);
         assert_eq!(
-            root_a.combat_cap.max_disp_radius(0),
+            root_a.combat_cap.max_disp_casts_and_hexes(0).1,
             2,
             "Repeat + Stumble must enable max_r = 2 in Tier 2"
         );
@@ -11899,5 +11990,168 @@ mod w456_combat_legal_tests {
             disp_tier2_may_help(&root_a, &q_a),
             "Sticky holder must satisfy Tier 2 unblock condition"
         );
+    }
+
+    #[test]
+    fn w456_regression_b1_b2_b3_b10() {
+        let roster = w6_roster();
+        let u_grunt = Unit::slot(0); // atk 1, def 3, spd 1
+        let u_brute = Unit::slot(1); // atk 3, def 4, spd 1
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+
+        // B1: `NodeMoveDisproveCtx` & `MoveDisproveCtx` must delegate to spell-aware `disprove`
+        // and never falsely reject a W6 Stay-choke move onto `c_stay`!
+        {
+            let mut s = base_state(roster, &[(SpellId::Stumble, 1)], 1);
+            let c_mover = idx(2, 3);
+            let c_chip = idx(3, 2);
+            let c_stay = idx(3, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_mover as usize] = encode_cell(0, u_grunt);
+            s.cells[c_chip as usize] = encode_cell(0, u_grunt);
+            s.cells[c_stay as usize] = encode_cell(1, u_grunt);
+            let mut spec = TurnSpec::empty();
+            spec.targets[c_stay as usize] = TARGET_STAY;
+            let fated = [c_stay, n1];
+            let k_onto = offset_index(c_mover, c_stay).unwrap();
+            let mut node_ctx = NodeMoveDisproveCtx::new(&s, &spec, &fated, &[], false);
+            assert!(
+                node_ctx.for_cell(c_mover).disprove_move(k_onto, false).is_none(),
+                "B1: NodeMoveDisproveCtx must not falsely reject W6 Stay-choke move"
+            );
+            let mut mv_ctx = MoveDisproveCtx::new(&s, &spec, &fated, &[], c_mover, false);
+            assert!(
+                mv_ctx.disprove_move(k_onto, false).is_none(),
+                "B1: MoveDisproveCtx must not falsely reject W6 Stay-choke move"
+            );
+        }
+
+        // B2a: `decide` must NOT accept an illegal Taunt-violating Necromancer kill (`p.won`).
+        {
+            let mut s = base_state(roster, &[(SpellId::Fester, 1)], 0);
+            let c_atk = idx(3, 3);
+            let c_taunt = idx(3, 4);
+            let c_enec = idx(4, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[c_enec as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.set_damage_on(c_enec, 7); // 1 HP left on Necro (def 8)
+            s.cells[c_atk as usize] = encode_cell(0, u_grunt); // atk 1, adj to both c_taunt & c_enec
+            s.cells[c_taunt as usize] = encode_cell(1, u_brute); // def 4 with Taunt!
+            {
+                let est = s.stats_for(1, u_brute);
+                let sp = s.spells.as_deref_mut().unwrap();
+                sp.unit_durs[c_taunt as usize].apply_spell(&est, SpellId::Taunt);
+                sp.has_any_dur = true;
+            }
+            let root = Root::new(&s);
+            let mut q = Query::open(&root);
+            q.fate[root.enemy_at[c_enec as usize] as usize] = Fate::Kill;
+            if let Verdict::Accept(p) = decide(&root, &q) {
+                assert!(
+                    verify_won_plan(&s, &p.actions),
+                    "B2a: accepted won plan must pass Minions::is_legal"
+                );
+                panic!("B2a: Grunt cannot legally bypass Taunt to kill Necro");
+            }
+        }
+
+        // B2b: `disprove_universal_spells` must subtract `damage_on(necro)` AND allow `d.cell == fr.cell`
+        // when `q.dest[fi]` is committed elsewhere on a winning Necromancer kill!
+        {
+            let mut s = base_state(roster, &[(SpellId::Fester, 1)], 0);
+            let c_atk = idx(3, 3);
+            let c_away = idx(2, 3);
+            let c_enec = idx(4, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[c_enec as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.set_damage_on(c_enec, 7); // 1 HP left
+            s.cells[c_atk as usize] = encode_cell(0, u_grunt); // atk 1 at c_atk, committed to c_away
+            let root = Root::new(&s);
+            let mut q = Query::open(&root);
+            q.fate[root.enemy_at[c_enec as usize] as usize] = Fate::Kill;
+            q.dest[root.friend_at[c_atk as usize] as usize] = DestCommit::At(c_away);
+            assert!(
+                disprove(&root, &q).is_none(),
+                "B2b: winning attack from origin must not be falsely rejected"
+            );
+        }
+
+        // B3: Friendly `Sticky` + `Earthquake`, `3+`-hex chain, and 2-card `Stay -> Stay` relay.
+        {
+            // B3.1: Friendly Sticky adj to enemy `h1`, enemy (speed 1 -> wait use speed 2 via Grunt?
+            // Actually Earthquake blocks speed == 0, unsticky_stats_at has speed >= 1!).
+            let mut s_eq = base_state(roster, &[(SpellId::Stumble, 1)], 1);
+            let c_fstick = idx(2, 3);
+            let c_e = idx(3, 3);
+            let c_eq = idx(4, 3);
+            s_eq.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s_eq.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s_eq.cells[c_fstick as usize] = encode_cell(0, u_grunt);
+            s_eq.cells[c_e as usize] = encode_cell(1, u_grunt);
+            s_eq.set_damage_on(c_e, 1);
+            // Surround `c_e` with water except `c_fstick` (committed stay? no, mover) & `c_eq` (Earthquake).
+            for &nb in &[idx(3, 2), idx(4, 2), idx(2, 4), idx(3, 4)] {
+                s_eq.water |= bit(nb);
+            }
+            {
+                let est = s_eq.stats_for(0, u_grunt);
+                let sp = s_eq.spells.as_deref_mut().unwrap();
+                sp.unit_durs[c_fstick as usize].apply_spell(&est, SpellId::Sticky);
+                sp.terrains[TerrainKind::Earthquake.index()] = c_eq;
+                sp.has_any_dur = true;
+            }
+            let root_eq = Root::new(&s_eq);
+            let mut q_eq = Query::open(&root_eq);
+            q_eq.fate[root_eq.enemy_at[c_e as usize] as usize] = Fate::Stay;
+            q_eq.dest[root_eq.friend_at[c_fstick as usize] as usize] = DestCommit::At(c_e);
+            assert!(
+                disp_tier2_may_help(&root_eq, &q_eq),
+                "B3.1: friendly Sticky + Earthquake must not prune Tier 2"
+            );
+
+            // B3.2: 3x Stumble (max_hexes >= 3) -> Tier 2 returns true.
+            let mut s3 = base_state(roster, &[(SpellId::Stumble, 3)], 0);
+            s3.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s3.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s3.cells[idx(3, 3) as usize] = encode_cell(1, u_grunt);
+            let root3 = Root::new(&s3);
+            let q3 = Query::open(&root3);
+            assert!(disp_tier2_may_help(&root3, &q3), "B3.2: 3x Stumble must return true");
+        }
+
+        // B10: `ctx_key` includes `disps`, and doomed friendly cannot be exiled!
+        {
+            let mut s = base_state(roster, &[(SpellId::Fester, 1)], 0);
+            let c_f = idx(2, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_f as usize] = encode_cell(0, u_grunt);
+            {
+                let est = s.stats_for(0, u_grunt);
+                let sp = s.spells.as_deref_mut().unwrap();
+                sp.unit_durs[c_f as usize].apply_spell(&est, SpellId::ImpendingDoom);
+                sp.has_any_dur = true;
+            }
+            let root = Root::new(&s);
+            let mut q = Query::open(&root);
+            q.allow_exile = true;
+            q.dest[root.friend_at[c_f as usize] as usize] = DestCommit::Exiled;
+            assert!(
+                disprove(&root, &q).is_some(),
+                "B10: doomed friendly must be rejected for DestCommit::Exiled"
+            );
+
+            let mut w1 = TurnSpec::empty();
+            let mut w2 = TurnSpec::empty();
+            w1.spells.push_disp(EnemyDisp::new(idx(3, 3), idx(4, 3)));
+            w2.spells.push_disp(EnemyDisp::new(idx(3, 3), idx(3, 4)));
+            assert_ne!(
+                ctx_key(&s, &w1),
+                ctx_key(&s, &w2),
+                "B10: distinct disps must produce distinct ctx_key"
+            );
+        }
     }
 }

@@ -78,7 +78,8 @@ use crate::game::{
 use crate::map::{cell_name, dist, rot, NO_CELL, NUM_CELLS};
 use crate::pcb::{pcb_enumerate_pareto, pcb_realize_to_moves, PcbCtx, PcbRealization};
 use crate::sat::{
-    enumerate_combat_pareto, has_combat_spells, verify as sat_verify, Fix, SatResult, TurnSat,
+    enumerate_combat_pareto, has_combat_spells, populate_combat_spell_spec, verify as sat_verify,
+    Fix, SatResult, TurnSat,
 };
 use crate::spells::{
     DurCast, EnemyDisp, PhiEval, SpellId, SpellTurnSpec, TerrainOp, MAX_DUR_CASTS,
@@ -513,6 +514,9 @@ impl TurnSpec {
         // Track `ImpendingDoom` casts `(orig_enemy_cell, ward)` so `#1620 M6.3` classifies
         // surviving targets into `spec.spells.durs` and combat-killed targets into `combat_dooms`.
         let mut doom_casts: Vec<(u8, u8)> = Vec::new();
+        // Track `(orig_enemy_cell, disp)` so EOT filters `spec.spells.disps` strictly to
+        // surviving `TARGET_STAY` enemies (`#1618 M2.1`).
+        let mut disp_log: Vec<(u8, EnemyDisp)> = Vec::new();
         let start_post_reset = state.post_reset_same_turn;
         let record_enemy_removal = |spec: &mut TurnSpec,
                                     enemy_orig_at: &mut [u8; NUM_CELLS],
@@ -600,12 +604,19 @@ impl TurnSpec {
                 }
                 MinionsMove::Exile { at } => {
                     let o = origin[at as usize];
-                    if o != NO_CELL {
-                        spec.moves[o as usize] = MOVE_EXILE;
-                        origin[at as usize] = NO_CELL;
-                    } else {
-                        spec.spawns[at as usize] = 0;
+                    let after = Minions::apply(&cur, &mv);
+                    // Doomed `Undying` revives in place at `at`; only mark `MOVE_EXILE` when
+                    // the unit actually left `at` (`B10`).
+                    if after.piece_at(at).is_none_or(|(sd, _)| sd != me) {
+                        if o != NO_CELL {
+                            spec.moves[o as usize] = MOVE_EXILE;
+                            origin[at as usize] = NO_CELL;
+                        } else {
+                            spec.spawns[at as usize] = 0;
+                        }
                     }
+                    cur = after;
+                    continue;
                 }
                 MinionsMove::PickNecro(slot) => {
                     spec.necro_pick = slot;
@@ -648,6 +659,13 @@ impl TurnSpec {
                         };
                         doom_casts.push((orig_e, ward));
                     } else if spell.is_cat1() {
+                        if !in_spawn {
+                            for entry in &mut terrain_log {
+                                if !entry.3 {
+                                    entry.2 = true;
+                                }
+                            }
+                        }
                         let ward = if (target as usize) < NUM_CELLS && cur.piece_at(target).is_some()
                         {
                             cur.effective_stats_at(target).ward
@@ -675,6 +693,13 @@ impl TurnSpec {
                         cur = after;
                         continue;
                     } else if spell == SpellId::Trap {
+                        if !in_spawn {
+                            for entry in &mut terrain_log {
+                                if !entry.3 {
+                                    entry.2 = true;
+                                }
+                            }
+                        }
                         let ward = if (target as usize) < NUM_CELLS && cur.piece_at(target).is_some()
                         {
                             cur.effective_stats_at(target).ward
@@ -724,6 +749,13 @@ impl TurnSpec {
                             let _ = spec.spells.push_repeat_bounced(spell);
                         }
                     } else if spell.is_cat1() {
+                        if !in_spawn {
+                            for entry in &mut terrain_log {
+                                if !entry.3 {
+                                    entry.2 = true;
+                                }
+                            }
+                        }
                         let ward =
                             if (target2 as usize) < NUM_CELLS && cur.piece_at(target2).is_some() {
                                 cur.effective_stats_at(target2).ward
@@ -751,6 +783,13 @@ impl TurnSpec {
                         cur = after;
                         continue;
                     } else if spell.is_cat2a_disp() {
+                        if !in_spawn {
+                            for entry in &mut terrain_log {
+                                if !entry.3 {
+                                    entry.2 = true;
+                                }
+                            }
+                        }
                         let ward = if (target as usize) < NUM_CELLS && cur.piece_at(target).is_some()
                         {
                             cur.effective_stats_at(target).ward
@@ -767,8 +806,8 @@ impl TurnSpec {
                                 spec.spells.cat2a_cards[ci].saturating_add(1);
                         }
                         if (target2 as usize) < NUM_CELLS {
-                            let _ = spec.spells.push_disp(EnemyDisp::new(target, target2));
                             let orig_e = enemy_orig_at[target as usize];
+                            disp_log.push((orig_e, EnemyDisp::new(target, target2)));
                             enemy_orig_at[target as usize] = NO_CELL;
                             enemy_orig_at[target2 as usize] = orig_e;
                         } else {
@@ -853,6 +892,18 @@ impl TurnSpec {
                 spec.spells.combat_dooms = spec.spells.combat_dooms.saturating_add(1);
                 spec.spells.combat_doom_ward_mana =
                     spec.spells.combat_doom_ward_mana.saturating_add(ward);
+            }
+        }
+        // `#1618 M2.1`: keep ONLY surviving `TARGET_STAY` enemy displacements in `spec.spells.disps`.
+        for (orig_e, disp) in disp_log {
+            if (orig_e as usize) < NUM_CELLS && spec.targets[orig_e as usize] == TARGET_STAY {
+                let survived = (0..NUM_CELLS as u8).any(|c| {
+                    enemy_orig_at[c as usize] == orig_e
+                        && cur.piece_at(c).is_some_and(|(sd, _)| sd != me)
+                });
+                if survived {
+                    let _ = spec.spells.push_disp(disp);
+                }
             }
         }
         for (op, _, must_be_cs, _) in terrain_log {
@@ -1393,28 +1444,37 @@ fn maybe_hoist_mana_well(
     if !s.spells_enabled || spec.use_mana_well == 0 || s.side_has_inf_mana(s.side) {
         return;
     }
+    let mw_mv = MinionsMove::CastSpell {
+        spell: SpellId::ManaWell,
+        target: NO_CELL,
+    };
     let mw_code = (SpellId::ManaWell as u8) + 1;
     let mw_bounced = spec.repeat_bounced_plus1.contains(&mw_code);
-    if mw_bounced {
+    let mut rep_cast = false;
+    if mw_bounced && !s.spells.as_deref().is_some_and(|sp| sp.repeat_spell) {
         let rep_mv = MinionsMove::CastSpell {
             spell: SpellId::Repeat,
             target: NO_CELL,
         };
         if Minions::is_legal(s, &rep_mv) {
-            *s = Minions::apply(s, &rep_mv);
-            actions.push(rep_mv);
+            let probe = Minions::apply(s, &rep_mv);
+            if Minions::is_legal(&probe, &mw_mv) {
+                *s = probe;
+                actions.push(rep_mv);
+                rep_cast = true;
+            }
         }
     }
-    let mw_mv = MinionsMove::CastSpell {
-        spell: SpellId::ManaWell,
-        target: NO_CELL,
-    };
     if Minions::is_legal(s, &mw_mv) {
+        let was_armed = s.spells.as_deref().is_some_and(|sp| sp.repeat_spell);
         *s = Minions::apply(s, &mw_mv);
         actions.push(mw_mv);
         if let Some(out) = out_spells {
             out.use_mana_well = 1;
-            if mw_bounced {
+            if rep_cast {
+                out.repeat_spent = out.repeat_spent.saturating_add(1);
+            }
+            if rep_cast || was_armed {
                 let _ = out.push_repeat_bounced(SpellId::ManaWell);
             }
         }
@@ -1442,6 +1502,68 @@ fn strip_emitted_durs(spec: &SpellTurnSpec, emitted: &[bool; MAX_DUR_CASTS]) -> 
     filtered
 }
 
+/// Try chipping undamaged enemy `target` using a legal non-lethal `Attack`/`AttackSplit(1)`
+/// from a friendly unit in `preferred_chippers` first (so PCB walkers are not frozen by
+/// `ATTACKED`), falling back to `Minions::choose_doom_chips(s, &[target])`.
+fn chip_enemy_preferring(
+    s: &mut MinionsState,
+    target: u8,
+    preferred_chippers: Bb,
+    actions: &mut Vec<MinionsMove>,
+) {
+    let me = s.side;
+    if s.piece_at(target).is_none_or(|(sd, _)| sd == me) || s.damage_on(target) > 0 {
+        return;
+    }
+    if preferred_chippers != 0 && s.unit_dur_at(target).absorb_count() == 0 {
+        let est_t = s.effective_stats_at(target);
+        let rem_hp = est_t.defense.saturating_sub(s.damage_on(target));
+        for from in cells(preferred_chippers & side_bb(s, me)) {
+            let Some((_, u)) = s.piece_at(from) else {
+                continue;
+            };
+            if !s.can_attack_piece(from, u) || !s.taunt_allows(from, target) {
+                continue;
+            }
+            let fst = s.effective_stats_at(from);
+            if dist(from, target) > u32::from(fst.range) {
+                continue;
+            }
+            let cand = match fst.attack {
+                Attack::Damage(d) if d > 0 && fst.flurry && rem_hp > 1 => {
+                    Some(MinionsMove::AttackSplit {
+                        from,
+                        to: target,
+                        dmg: 1,
+                    })
+                }
+                Attack::Damage(d) if d > 0 && u16::from(d) < rem_hp => {
+                    Some(MinionsMove::Attack { from, to: target })
+                }
+                Attack::Unsummon(_) if est_t.persistent && rem_hp > 1 => {
+                    Some(MinionsMove::Attack { from, to: target })
+                }
+                _ => None,
+            };
+            if let Some(mv) = cand {
+                if Minions::is_legal(s, &mv) {
+                    *s = Minions::apply(s, &mv);
+                    actions.push(mv);
+                    return;
+                }
+            }
+        }
+    }
+    if let Some(chips) = Minions::choose_doom_chips(s, &[target]) {
+        for cmv in chips {
+            if Minions::is_legal(s, &cmv) {
+                *s = Minions::apply(s, &cmv);
+                actions.push(cmv);
+            }
+        }
+    }
+}
+
 /// Realize mid-turn `PHASE_ATTACK` surviving-enemy Cat 2a displacements (`spec.spells.disps`)
 /// with Hook (f2) pre-displacement `WingClip` (`#1618 M3.2`) AND Wave-5 Hook (b) `choose_doom_chips`
 /// (`#1620 M7.3`), strictly BEFORE `EndPhase`.
@@ -1451,6 +1573,7 @@ fn strip_emitted_durs(spec: &SpellTurnSpec, emitted: &[bool; MAX_DUR_CASTS]) -> 
 fn realize_phase_attack_disps_and_doom_chips(
     s: &mut MinionsState,
     spec: &TurnSpec,
+    preferred_chippers: Bb,
     mut out_spells: Option<&mut SpellTurnSpec>,
     actions: &mut Vec<MinionsMove>,
 ) -> [bool; MAX_DUR_CASTS] {
@@ -1465,6 +1588,7 @@ fn realize_phase_attack_disps_and_doom_chips(
     if !disps.is_empty() {
         maybe_hoist_mana_well(s, &spec.spells, out_spells.as_deref_mut(), actions);
         let mut rem_cat2a = spec.spells.cat2a_cards;
+        let mut rem_bounced = spec.spells.repeat_bounced_plus1;
         for (di, &disp) in disps.iter().enumerate() {
             let h1 = disp.src;
             let h2 = disp.dst;
@@ -1481,18 +1605,16 @@ fn realize_phase_attack_disps_and_doom_chips(
                     h_final = next_d.dst;
                 }
             }
-            // Hook (f2) Pre-Displacement `WingClip`: if enemy starts on plain hex `h1` and lands on
-            // terrain (`h2` or `h_final`), cast declared `WingClip` while enemy is still at `h1`!
-            if s.terrain_at(h1).is_none()
-                && (s.terrain_at(h2).is_some() || s.terrain_at(h_final).is_some())
-            {
+            // Hook (f2) Pre-Displacement `WingClip`: cast strictly at the plain->terrain
+            // transition (`terrain_at(h1).is_none() && terrain_at(h2).is_some()`) matching
+            // `dc.target == h_final` so flyers aren't grounded before water hexes and another
+            // enemy's `WingClip` is never stolen (`B9`).
+            if s.terrain_at(h1).is_none() && s.terrain_at(h2).is_some() {
                 for (dur_idx, &dc) in spec.spells.durs_slice().iter().enumerate() {
                     if dur_idx >= MAX_DUR_CASTS || emitted_durs[dur_idx] {
                         continue;
                     }
-                    if dc.spell_id() == Some(SpellId::WingClip)
-                        && (dc.target == h_final || dc.target == h2 || dc.target == h1)
-                    {
+                    if dc.spell_id() == Some(SpellId::WingClip) && dc.target == h_final {
                         let wc_mv = MinionsMove::CastSpell {
                             spell: SpellId::WingClip,
                             target: h1,
@@ -1508,24 +1630,29 @@ fn realize_phase_attack_disps_and_doom_chips(
                     }
                 }
             }
-            // Keep -> Chip in `PHASE_ATTACK` if enemy is undamaged (`#1618 M3.2`).
+            // Keep -> Chip in `PHASE_ATTACK` if enemy is undamaged (`#1618 M3.2`), preferring
+            // committed combat chippers so non-combat PCB walkers stay mobile (`B9`).
             if s.damage_on(h1) == 0 {
-                if let Some(chips) = Minions::choose_doom_chips(s, &[h1]) {
-                    for cmv in chips {
-                        if Minions::is_legal(s, &cmv) {
-                            *s = Minions::apply(s, &cmv);
-                            actions.push(cmv);
-                        }
-                    }
-                }
+                chip_enemy_preferring(s, h1, preferred_chippers, actions);
             }
             if s.piece_at(h1).is_none_or(|(sd, _)| sd == me) || s.damage_on(h1) == 0 {
                 continue;
             }
-            // Select legal Cat 2a displacement card for `h1 -> h2` (preferring declared `cat2a_cards`).
+            // Select legal Cat 2a displacement card for `h1 -> h2` (preferring declared `cat2a_cards`
+            // / bounced cards, prioritizing `Trap` on non-lethal targets when `rem_cat2a[Trap] > 0`).
             let d12 = dist(h1, h2);
+            let trap_non_lethal =
+                u16::from(s.damage_on(h1)).saturating_add(1) < s.effective_stats_at(h1).defense;
             let order: &[SpellId] = if d12 == 2 {
                 &[SpellId::DoubleStumble]
+            } else if rem_cat2a[4] > 0 && trap_non_lethal {
+                &[
+                    SpellId::Trap,
+                    SpellId::ForceBack,
+                    SpellId::Stumble,
+                    SpellId::WildCard,
+                    SpellId::DoubleStumble,
+                ]
             } else {
                 &[
                     SpellId::ForceBack,
@@ -1539,7 +1666,9 @@ fn realize_phase_attack_disps_and_doom_chips(
             for pass_declared_first in [true, false] {
                 for &sp_id in order {
                     let ci = sp_id.index() - SpellId::Stumble.index();
-                    if pass_declared_first && rem_cat2a[ci] == 0 {
+                    let bounced_code = (sp_id as u8) + 1;
+                    let bounce_slot = rem_bounced.iter().position(|&c| c == bounced_code);
+                    if pass_declared_first && rem_cat2a[ci] == 0 && bounce_slot.is_none() {
                         continue;
                     }
                     let mv = MinionsMove::CastSpell2 {
@@ -1547,32 +1676,54 @@ fn realize_phase_attack_disps_and_doom_chips(
                         target: h1,
                         target2: h2,
                     };
-                    // Check if `Repeat` bounce was declared for this Cat 2a spell.
-                    let bounced_code = (sp_id as u8) + 1;
                     let hand_now = s
                         .spells
                         .as_deref()
                         .map_or(0, |sp| sp.cold.hands[me as usize][sp_id.index()]);
-                    if spec.spells.repeat_bounced_plus1.contains(&bounced_code)
-                        && hand_now == 1
-                        && !s.spells.as_deref().is_some_and(|sp| sp.repeat_spell)
-                    {
-                        let rmv = MinionsMove::CastSpell {
-                            spell: SpellId::Repeat,
-                            target: NO_CELL,
-                        };
-                        if Minions::is_legal(s, &rmv) {
-                            *s = Minions::apply(s, &rmv);
-                            actions.push(rmv);
+                    let already_armed = s.spells.as_deref().is_some_and(|sp| sp.repeat_spell);
+                    // Check target spell legality BEFORE casting `Repeat` so an illegal `mv`
+                    // never leaves `Repeat` armed (`B9`)!
+                    if let Some(bslot) = bounce_slot {
+                        if hand_now >= 1 && !already_armed {
+                            let rmv = MinionsMove::CastSpell {
+                                spell: SpellId::Repeat,
+                                target: NO_CELL,
+                            };
+                            if Minions::is_legal(s, &rmv) {
+                                let probe = Minions::apply(s, &rmv);
+                                if Minions::is_legal(&probe, &mv) {
+                                    *s = Minions::apply(&probe, &mv);
+                                    actions.push(rmv);
+                                    actions.push(mv);
+                                    rem_bounced[bslot] = 0;
+                                    if let Some(out) = out_spells.as_deref_mut() {
+                                        let _ = out.push_disp(disp);
+                                        out.repeat_spent = out.repeat_spent.saturating_add(1);
+                                        let _ = out.push_repeat_bounced(sp_id);
+                                    }
+                                    cast_done = true;
+                                    break;
+                                }
+                            }
                         }
                     }
                     if Minions::is_legal(s, &mv) {
                         *s = Minions::apply(s, &mv);
                         actions.push(mv);
-                        rem_cat2a[ci] = rem_cat2a[ci].saturating_sub(1);
-                        if let Some(out) = out_spells.as_deref_mut() {
-                            let _ = out.push_disp(disp);
-                            out.cat2a_cards[ci] = out.cat2a_cards[ci].saturating_add(1);
+                        if already_armed {
+                            if let Some(bslot) = bounce_slot {
+                                rem_bounced[bslot] = 0;
+                            }
+                            if let Some(out) = out_spells.as_deref_mut() {
+                                let _ = out.push_disp(disp);
+                                let _ = out.push_repeat_bounced(sp_id);
+                            }
+                        } else {
+                            rem_cat2a[ci] = rem_cat2a[ci].saturating_sub(1);
+                            if let Some(out) = out_spells.as_deref_mut() {
+                                let _ = out.push_disp(disp);
+                                out.cat2a_cards[ci] = out.cat2a_cards[ci].saturating_add(1);
+                            }
                         }
                         cast_done = true;
                         break;
@@ -1630,6 +1781,8 @@ fn realize_combat_with_spells_sat(
                 let k = spec.moves[c as usize];
                 if k != NO_MOVE {
                     fixes.push(Fix::Move { cell: c, k });
+                } else if spec.spells.pcb_mode == 1 {
+                    fixes.push(Fix::Move { cell: c, k: 0 });
                 }
             }
             Some((1, _)) => {
@@ -1755,17 +1908,25 @@ pub fn attack_part_combat_only(
         return Err("combat exile disallowed");
     }
 
+    let mut fc_sp = fc;
+    fc_sp.spells = spec.spells;
+
     let start_post_reset = base.post_reset_same_turn;
     let start_scores = base.scores;
 
-    // Fast path: if `spec` declares Wave 4/5 combat spells (`combat_cards`, `combat_dooms`,
-    // `repeat_spent`), realize directly via `TurnSat::new_with_spells` / Pareto first.
-    if base.spells_enabled
+    // Fast path: if `spec` declares Wave 4/5/6 combat spells (`combat_cards`, `combat_dooms`,
+    // `repeat_spent`, or combat `WildCard`/`Trap`), realize directly via `TurnSat::new_with_spells`
+    // / Pareto first, passing PCB-masked `fc_sp` (`B7a`, `B7c`).
+    let wants_spell_combat = base.spells_enabled
         && (spec.spells.combat_cards_total() > 0
             || spec.spells.combat_dooms > 0
-            || spec.spells.repeat_spent > 0)
-    {
-        if let Some((s_sp, sp_acts)) = realize_combat_with_spells_sat(base, spec, allow_exile) {
+            || spec.spells.repeat_spent > 0
+            || spec.spells.cat2a_cards[3] > 0
+            || spec.spells.cat2a_cards[4] > 0
+            || (spec.spells.cat2a_cards.iter().any(|&c| c > 0)
+                && spec.spells.disps_slice().is_empty()));
+    if wants_spell_combat {
+        if let Some((s_sp, sp_acts)) = realize_combat_with_spells_sat(base, &fc_sp, allow_exile) {
             return Ok((s_sp, sp_acts));
         }
     }
@@ -1795,29 +1956,39 @@ pub fn attack_part_combat_only(
 
     // Spell-combat SAT fallback when pure-unit realization fell short and combat spells are held.
     if base.spells_enabled && has_combat_spells(base) {
-        if let Some((s_sp, sp_acts)) = realize_combat_with_spells_sat(base, spec, allow_exile) {
+        if let Some((s_sp, sp_acts)) = realize_combat_with_spells_sat(base, &fc_sp, allow_exile) {
             return Ok((s_sp, sp_acts));
         }
     }
 
     // Complete fallback via `steps::turn_actions` (runs DP, sequential, exact DFS, and SAT),
-    // stopping strictly before the first `EndPhase` / spell action so `s_cs` stays in `PHASE_ATTACK`.
+    // stopping strictly before `EndPhase` / spawn / non-combat EOT spells so `s_cs` stays in
+    // `PHASE_ATTACK` without truncating `fpt_spell_lift` / `disp_tier3_search` combat traces (`B7c`).
     let full_acts = turn_actions(base, &fc).map_err(|_| "combat attack part failed to realize")?;
     let mut s = base.clone();
     let mut kept = Vec::with_capacity(full_acts.len());
     for mv in full_acts {
-        if matches!(
-            mv,
+        let stop_here = match mv {
             MinionsMove::EndPhase
-                | MinionsMove::Buy(_)
-                | MinionsMove::Spawn { .. }
-                | MinionsMove::CastSpell { .. }
-                | MinionsMove::CastSpell2 { .. }
-                | MinionsMove::CastSpell3 { .. }
-                | MinionsMove::SpawnTerrain { .. }
-                | MinionsMove::DiscardSpell { .. }
-                | MinionsMove::PickSpell { .. }
-        ) {
+            | MinionsMove::Buy(_)
+            | MinionsMove::Spawn { .. }
+            | MinionsMove::CastSpell3 { .. }
+            | MinionsMove::SpawnTerrain { .. }
+            | MinionsMove::DiscardSpell { .. }
+            | MinionsMove::PickSpell { .. } => true,
+            MinionsMove::CastSpell { spell, .. } => {
+                !(spell == SpellId::ManaWell
+                    || spell == SpellId::Repeat
+                    || spell.is_cat1()
+                    || spell == SpellId::ImpendingDoom
+                    || spell == SpellId::Trap)
+            }
+            MinionsMove::CastSpell2 { spell, .. } => {
+                !(spell.is_cat1() || spell.is_cat2a_disp())
+            }
+            _ => false,
+        };
+        if stop_here {
             break;
         }
         if !allow_exile && matches!(mv, MinionsMove::Exile { .. }) {
@@ -2393,16 +2564,9 @@ pub fn realize_combat_with_cspell(
     let mut s0 = base.clone();
     let mut acts0: Vec<MinionsMove> = Vec::with_capacity(cs_ops.len() + 1);
 
-    // Step 0a: Hoist `ManaWell` to `t = 0` when `spec.spells.use_mana_well != 0`.
+    // Step 0a: Hoist `ManaWell` (supporting `Repeat -> ManaWell`, `#1617 M7`, `B7b`) to `t = 0`.
     if hoist_well {
-        let mv = MinionsMove::CastSpell {
-            spell: SpellId::ManaWell,
-            target: NO_CELL,
-        };
-        if Minions::is_legal(&s0, &mv) {
-            s0 = Minions::apply(&s0, &mv);
-            acts0.push(mv);
-        }
+        maybe_hoist_mana_well(&mut s0, &spec.spells, None, &mut acts0);
     }
 
     // Step 0b: Apply all `Normalize` ops at `t = 0` (`normalize_commutes_to_t0`).
@@ -2420,10 +2584,19 @@ pub fn realize_combat_with_cspell(
         }
     }
 
-    // Build combat-core spec (honoring `pcb_mode == 1` + relocator anchor units).
+    // Build combat-core spec (honoring `pcb_mode == 1`, relocator anchor units, AND combat spells, `B7b`).
     let mut fc = *spec;
     fc.spawns = [0; NUM_CELLS];
     fc.spells = SpellTurnSpec::EMPTY;
+    fc.spells.pcb_mode = spec.spells.pcb_mode;
+    fc.spells.combat_cards = spec.spells.combat_cards;
+    fc.spells.repeat_spent = spec.spells.repeat_spent;
+    fc.spells.repeat_bounced_plus1 = spec.spells.repeat_bounced_plus1;
+    fc.spells.combat_ward_mana = spec.spells.combat_ward_mana;
+    fc.spells.combat_dooms = spec.spells.combat_dooms;
+    fc.spells.combat_doom_ward_mana = spec.spells.combat_doom_ward_mana;
+    fc.spells.cat2a_cards = spec.spells.cat2a_cards;
+    fc.spells.use_mana_well = if hoist_well { 0 } else { spec.spells.use_mana_well };
     if spec.spells.pcb_mode == 1 {
         let (combat_mask, _) = combat_mask_with_cspell_relocators(base, spec);
         for c in 0..NUM_CELLS {
@@ -2635,7 +2808,13 @@ pub fn realize_pcb_turn(
             }
         }
         s_tmp.spells = only_wc;
-        emitted_durs = realize_phase_attack_disps_and_doom_chips(&mut s_cs, &s_tmp, None, &mut acts);
+        emitted_durs = realize_phase_attack_disps_and_doom_chips(
+            &mut s_cs,
+            &s_tmp,
+            committed_combat_dests,
+            None,
+            &mut acts,
+        );
     }
 
     let combat_units_alive = committed_combat_dests & s_cs.side_bb(0);
@@ -2682,7 +2861,7 @@ pub fn realize_pcb_turn(
             doom_chipped = true;
             let mut doom_only = *spec;
             doom_only.spells.n_disps = 0;
-            let _ = realize_phase_attack_disps_and_doom_chips(&mut s_cs, &doom_only, None, &mut acts);
+            let _ = realize_phase_attack_disps_and_doom_chips(&mut s_cs, &doom_only, 0, None, &mut acts);
         }
         if !Minions::is_legal(&s_cs, &mv) {
             return Err("illegal pcb move");
@@ -2693,7 +2872,7 @@ pub fn realize_pcb_turn(
     if !doom_chipped && s_cs.phase == PHASE_ATTACK && s_cs.winner == 0 && s_cs.side == 0 {
         let mut doom_only = *spec;
         doom_only.spells.n_disps = 0;
-        let _ = realize_phase_attack_disps_and_doom_chips(&mut s_cs, &doom_only, None, &mut acts);
+        let _ = realize_phase_attack_disps_and_doom_chips(&mut s_cs, &doom_only, 0, None, &mut acts);
     }
 
     if s_cs.winner == 0 && s_cs.side == 0 {
@@ -2795,14 +2974,18 @@ fn realize_canonical_into(
     let wants_spell_combat = s.spells_enabled
         && (spec.spells.combat_cards_total() > 0
             || spec.spells.combat_dooms > 0
-            || spec.spells.repeat_spent > 0);
+            || spec.spells.repeat_spent > 0
+            || spec.spells.cat2a_cards[3] > 0
+            || spec.spells.cat2a_cards[4] > 0
+            || (spec.spells.cat2a_cards.iter().any(|&c| c > 0)
+                && spec.spells.disps_slice().is_empty()));
     if s.spells_enabled && !spec.spells.cs_terrain_ops_slice().is_empty() {
         if let Ok((s_after, cs_acts)) = realize_combat_with_cspell(&s, spec, true) {
             s = s_after;
+            populate_combat_spell_spec(state, &cs_acts, &mut out);
             actions.extend(cs_acts);
             out.moves = spec.moves;
             out.targets = spec.targets;
-            out.spells.use_mana_well = spec.spells.use_mana_well;
             for &op in spec.spells.cs_terrain_ops_slice() {
                 let _ = out.spells.push_cs_terrain_op(op);
             }
@@ -2826,16 +3009,10 @@ fn realize_canonical_into(
     } else if wants_spell_combat {
         if let Some((s_sp, sp_acts)) = realize_combat_with_spells_sat(&s, spec, true) {
             s = s_sp;
+            populate_combat_spell_spec(state, &sp_acts, &mut out);
             actions.extend(sp_acts);
             out.moves = spec.moves;
             out.targets = spec.targets;
-            out.spells.combat_cards = spec.spells.combat_cards;
-            out.spells.repeat_spent = spec.spells.repeat_spent;
-            out.spells.repeat_bounced_plus1 = spec.spells.repeat_bounced_plus1;
-            out.spells.combat_ward_mana = spec.spells.combat_ward_mana;
-            out.spells.combat_dooms = spec.spells.combat_dooms;
-            out.spells.combat_doom_ward_mana = spec.spells.combat_doom_ward_mana;
-            out.spells.use_mana_well = spec.spells.use_mana_well;
             fid.declared_moves = tr.fid.declared_moves;
             fid.done_moves = tr.fid.declared_moves;
             fid.declared_kills = tr.fid.declared_kills;
@@ -2871,15 +3048,46 @@ fn realize_canonical_into(
         fid = tr.fid;
     }
 
-    let board_reset = (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
+    let mut board_reset = (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
 
     // `#1618 M3.2` + `#1620 M7.3`: emit Wave-6 mid-turn displacements + Hook (f2) `WingClip`
     // AND Wave-5 Hook (b) `choose_doom_chips` strictly AFTER `exile_pending` flush and BEFORE `EndPhase`.
+    // When `disps` vacates a choke hex or breaks a `Taunt`/`Sticky` aura, run a follow-up
+    // `combat_fixpoint_step` pass so unblocked declared moves/attacks actually execute (`B7c`).
     let mut emitted_durs = [false; MAX_DUR_CASTS];
     if s.winner == 0 && !board_reset && s.spells_enabled && s.phase == PHASE_ATTACK && !stop_at_spawn
     {
-        emitted_durs =
-            realize_phase_attack_disps_and_doom_chips(&mut s, spec, Some(&mut out.spells), actions);
+        let mut pref_chippers: Bb = 0;
+        for c in cells(side_bb(&s, me)) {
+            if spec.moves[c as usize] == 0 {
+                pref_chippers |= bit(c);
+            }
+        }
+        emitted_durs = realize_phase_attack_disps_and_doom_chips(
+            &mut s,
+            spec,
+            pref_chippers,
+            Some(&mut out.spells),
+            actions,
+        );
+        if !spec.spells.disps_slice().is_empty()
+            && (fid.done_moves < fid.declared_moves || fid.done_kills < fid.declared_kills)
+        {
+            tr.out.spells = out.spells;
+            combat_fixpoint_step(
+                &mut s,
+                spec,
+                &mut tr,
+                actions,
+                start_post_reset,
+                start_scores,
+                true,
+            );
+            out = tr.out;
+            fid = tr.fid;
+            board_reset =
+                (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
+        }
     }
 
     // ── Close the attack phase. When spawn-locked this ends the turn outright
@@ -3109,52 +3317,14 @@ fn attack_pass(
                 actions.push(mv);
                 fired = true;
             }
-            // `#1620 M6.2`: combat `ImpendingDoom` on damaged `SoulCatcher(1)` `TARGET_KILL` target
-            // (hoisting `ManaWell` if `Phi_no < 0 && can_use_well`).
+            // `#1620 M6.2` (`B8`): combat `ImpendingDoom` on damaged `SoulCatcher(1)` `TARGET_KILL`
+            // target (respecting `out.spells.combat_dooms < spec.spells.combat_dooms`, hoisting
+            // `ManaWell` if `Phi_no < 0 && can_use_well`).
             if spec.targets[e as usize] == TARGET_KILL
-                && spec.spells.combat_dooms > 0
-                && s.unit_dur_at(e).soul_catcher_count() == 1
-                && s.unit_dur_at(e).doom_count() == 0
-                && s.damage_on(e) > 0
+                && out.spells.combat_dooms < spec.spells.combat_dooms
+                && try_cast_combat_doom(s, me, e, out, actions)
             {
-                let doom_mv = MinionsMove::CastSpell {
-                    spell: SpellId::ImpendingDoom,
-                    target: e,
-                };
-                if !Minions::is_legal(s, &doom_mv) {
-                    if let Some(sp) = s.spells.as_deref() {
-                        let ev = PhiEval::compute(
-                            i32::from(sp.mana),
-                            i32::from(sp.cold.hand_size(me)),
-                            s.side_has_inf_mana(me),
-                            sp.cold.hands[me as usize][SpellId::ManaWell.index()],
-                            1,
-                            0,
-                            1 + i32::from(s.effective_stats_at(e).ward),
-                        );
-                        if ev.phi_no < 0 && ev.can_use_well {
-                            let mw = MinionsMove::CastSpell {
-                                spell: SpellId::ManaWell,
-                                target: NO_CELL,
-                            };
-                            if Minions::is_legal(s, &mw) {
-                                *s = Minions::apply(s, &mw);
-                                actions.push(mw);
-                                out.spells.use_mana_well = 1;
-                                fired = true;
-                            }
-                        }
-                    }
-                }
-                if Minions::is_legal(s, &doom_mv) {
-                    let ward = s.effective_stats_at(e).ward;
-                    *s = Minions::apply(s, &doom_mv);
-                    actions.push(doom_mv);
-                    out.spells.combat_dooms = out.spells.combat_dooms.saturating_add(1);
-                    out.spells.combat_doom_ward_mana =
-                        out.spells.combat_doom_ward_mana.saturating_add(ward);
-                    fired = true;
-                }
+                fired = true;
             }
         }
     }
@@ -3273,12 +3443,18 @@ fn attack_pass(
         }
     }
 
+    let opp = 1 - me;
     for (ti, slot) in plan.iter().enumerate() {
         let Some(chosen) = slot else { continue };
         let e = target_cells[ti];
         let want_t = spec.targets[e as usize];
+        let reinf_before = s.reinforcements[opp as usize];
+        let needs_mid_doom = want_t == TARGET_KILL
+            && out.spells.combat_dooms < spec.spells.combat_dooms
+            && s.unit_dur_at(e).soul_catcher_count() == 1
+            && s.unit_dur_at(e).doom_count() == 0;
         // Aggregate per-attacker hit counts, emitting discrete attackers before flurry
-        // attackers so flurry can use compact `Attack` whenever `f == min(rem, rem_hp)`.
+        // attackers (or non-lethal chippers before lethal finishers when `needs_mid_doom`).
         let mut grouped: Vec<(usize, u8)> = Vec::new();
         for &ai in chosen {
             if let Some(entry) = grouped.iter_mut().find(|(x, _)| *x == ai) {
@@ -3287,12 +3463,25 @@ fn attack_pass(
                 grouped.push((ai, 1));
             }
         }
+        let rem_hp_init = s
+            .effective_stats_at(e)
+            .defense
+            .saturating_sub(s.damage_on(e));
         grouped.sort_by_key(|&(ai, _)| {
             let from = atk_cells[ai];
-            s.piece_at(from).is_some_and(|_| {
-                let st = s.effective_stats_at(from);
-                st.flurry && matches!(st.attack, Attack::Damage(_))
-            })
+            let st = s.effective_stats_at(from);
+            let is_flurry = st.flurry && matches!(st.attack, Attack::Damage(_));
+            if needs_mid_doom && s.damage_on(e) == 0 {
+                let non_lethal_chip = if is_flurry {
+                    rem_hp_init > 1
+                } else {
+                    let kd = u16::from(kill_damage_against_cells(s, from, e));
+                    kd > 0 && kd < rem_hp_init
+                };
+                (!non_lethal_chip, is_flurry)
+            } else {
+                (false, is_flurry)
+            }
         });
         for (ai, count) in grouped {
             if s.piece_at(e).is_none() {
@@ -3304,18 +3493,48 @@ fn attack_pass(
             };
             let st = s.effective_stats_at(from);
             if st.flurry && matches!(st.attack, Attack::Damage(_)) {
+                let mut rem_count = count;
+                // `B8`: split `chip(1) -> ImpendingDoom -> finish` when `SoulCatcher(1)` needs Doom!
+                if want_t == TARGET_KILL
+                    && out.spells.combat_dooms < spec.spells.combat_dooms
+                    && s.unit_dur_at(e).soul_catcher_count() == 1
+                    && s.unit_dur_at(e).doom_count() == 0
+                    && s.damage_on(e) == 0
+                {
+                    let rem_dmg = s.remaining_attack_capacity(from, u);
+                    let rem_hp = s
+                        .effective_stats_at(e)
+                        .defense
+                        .saturating_sub(s.damage_on(e));
+                    if rem_dmg > 0 && rem_count > 0 && rem_hp > 1 {
+                        let chip_mv = MinionsMove::AttackSplit {
+                            from,
+                            to: e,
+                            dmg: 1,
+                        };
+                        if Minions::is_legal(s, &chip_mv) {
+                            *s = Minions::apply(s, &chip_mv);
+                            actions.push(chip_mv);
+                            rem_count -= 1;
+                            fired = true;
+                            if try_cast_combat_doom(s, me, e, out, actions) {
+                                fired = true;
+                            }
+                        }
+                    }
+                }
+                if rem_count == 0 || s.piece_at(e).is_none() {
+                    continue;
+                }
                 let rem_dmg = s.remaining_attack_capacity(from, u);
                 if rem_dmg == 0 {
                     continue;
-                }
-                if s.piece_at(e).is_none() {
-                    break;
                 }
                 let rem_hp = s
                     .effective_stats_at(e)
                     .defense
                     .saturating_sub(s.damage_on(e));
-                let f = (u16::from(count.min(rem_dmg)).min(rem_hp)) as u8;
+                let f = (u16::from(rem_count.min(rem_dmg)).min(rem_hp)) as u8;
                 if f == 0 {
                     continue;
                 }
@@ -3330,6 +3549,7 @@ fn attack_pass(
                 };
                 *s = Minions::apply(s, &mv);
                 actions.push(mv);
+                fired = true;
                 if s.winner != 0
                     || (!start_post_reset && s.post_reset_same_turn)
                     || s.scores != start_scores
@@ -3346,6 +3566,7 @@ fn attack_pass(
                     let mv = MinionsMove::Attack { from, to: e };
                     *s = Minions::apply(s, &mv);
                     actions.push(mv);
+                    fired = true;
                     if s.winner != 0
                         || (!start_post_reset && s.post_reset_same_turn)
                         || s.scores != start_scores
@@ -3354,14 +3575,83 @@ fn attack_pass(
                         fid.done_kills += 1;
                         return true;
                     }
+                    if want_t == TARGET_KILL
+                        && out.spells.combat_dooms < spec.spells.combat_dooms
+                        && try_cast_combat_doom(s, me, e, out, actions)
+                    {
+                        fired = true;
+                    }
                 }
             }
         }
-        out.targets[e as usize] = want_t;
-        fid.done_kills += 1;
-        fired = true;
+        if s.piece_at(e).is_none() {
+            let bounced = s.reinforcements[opp as usize] > reinf_before;
+            let actual = if bounced { TARGET_UNSUMMON } else { TARGET_KILL };
+            out.targets[e as usize] = actual;
+            if actual == want_t {
+                fid.done_kills += 1;
+            }
+            fired = true;
+        }
     }
     fired
+}
+
+/// Cast combat `ImpendingDoom` on damaged `SoulCatcher(1)` target `e` (hoisting `ManaWell` if
+/// `Phi_no < 0 && can_use_well`), recording into `out.spells.combat_dooms` (`#1620 M6.2`, `B8`).
+fn try_cast_combat_doom(
+    s: &mut MinionsState,
+    me: u8,
+    e: u8,
+    out: &mut TurnSpec,
+    actions: &mut Vec<MinionsMove>,
+) -> bool {
+    if !s.spells_enabled
+        || s.piece_at(e).is_none_or(|(sd, _)| sd == me)
+        || s.unit_dur_at(e).soul_catcher_count() != 1
+        || s.unit_dur_at(e).doom_count() != 0
+        || s.damage_on(e) == 0
+    {
+        return false;
+    }
+    let doom_mv = MinionsMove::CastSpell {
+        spell: SpellId::ImpendingDoom,
+        target: e,
+    };
+    if !Minions::is_legal(s, &doom_mv) {
+        if let Some(sp) = s.spells.as_deref() {
+            let ev = PhiEval::compute(
+                i32::from(sp.mana),
+                i32::from(sp.cold.hand_size(me)),
+                s.side_has_inf_mana(me),
+                sp.cold.hands[me as usize][SpellId::ManaWell.index()],
+                1,
+                0,
+                1 + i32::from(s.effective_stats_at(e).ward),
+            );
+            if ev.phi_no < 0 && ev.can_use_well {
+                let mw = MinionsMove::CastSpell {
+                    spell: SpellId::ManaWell,
+                    target: NO_CELL,
+                };
+                if Minions::is_legal(s, &mw) {
+                    *s = Minions::apply(s, &mw);
+                    actions.push(mw);
+                    out.spells.use_mana_well = 1;
+                }
+            }
+        }
+    }
+    if Minions::is_legal(s, &doom_mv) {
+        let ward = s.effective_stats_at(e).ward;
+        *s = Minions::apply(s, &doom_mv);
+        actions.push(doom_mv);
+        out.spells.combat_dooms = out.spells.combat_dooms.saturating_add(1);
+        out.spells.combat_doom_ward_mana =
+            out.spells.combat_doom_ward_mana.saturating_add(ward);
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -5788,9 +6078,12 @@ mod pcb_turn_tests {
 
 #[cfg(test)]
 mod w456_combat_turn_tests {
-    use super::{realize, TurnSpec, TARGET_UNSUMMON};
+    use super::{
+        attack_part_combat_only, attack_pass, offset_index, realize, Fidelity, TurnSpec,
+        TARGET_KILL, TARGET_UNSUMMON,
+    };
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
-    use crate::map::{idx, NUM_CELLS};
+    use crate::map::{idx, NO_CELL, NUM_CELLS};
     use crate::spells::{DurCast, EnemyDisp, SpellId, FULL_46_SPELL_MASK};
     use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable};
     use playground_core::Game;
@@ -5811,7 +6104,9 @@ mod w456_combat_turn_tests {
     fn w456_roster() -> RosterRef {
         let grunt = UnitDef::new(1, 1, 1, 3, 1, 1, false, false, false, false);
         let flier = UnitDef::new(2, 1, 1, 4, 2, 1, false, true, false, false);
-        UnitTable::from_slice(&[grunt, flier])
+        let flurry = UnitDef::new(3, 1, 3, 3, 1, 1, false, false, false, false)
+            .with_keywords(true, false);
+        UnitTable::from_slice(&[grunt, flier, flurry])
     }
 
     fn base_turn(roster: RosterRef, hand: &[(SpellId, u8)], mana: i8) -> MinionsState {
@@ -6017,5 +6312,214 @@ mod w456_combat_turn_tests {
         assert!(disp_pos < first_end_phase, "Displacement must execute in PHASE_ATTACK before EndPhase");
         assert_eq!(end.piece_at(h2), Some((1, u_flier)));
         assert!(!end.effective_stats_at(h2).flying, "enemy flier must have WingClip applied");
+    }
+
+    #[test]
+    fn w456_regression_b7_b8_b9_b10() {
+        let roster = w456_roster();
+        let u_grunt = Unit::slot(0); // atk 1, def 3, spd 1
+        let u_flurry = Unit::slot(2); // flurry 3, def 3, spd 1
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+
+        // B7a: `attack_part_combat_only` with `pcb_mode == 1` + combat spell `Fester` must NOT
+        // move non-combat PCB walkers during `CombatMoves`!
+        {
+            let mut s = base_turn(roster, &[(SpellId::Fester, 1)], 1);
+            let c_e = idx(3, 3);
+            let c_pcb = idx(0, 3); // dist 3 > speed(1)+range(1) from c_e -> strictly non-combat PCB!
+            let c_pcb_dst = idx(0, 4);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_e as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(c_e, 2); // 1 HP left -> Fester kills it
+            s.cells[c_pcb as usize] = encode_cell(0, u_grunt);
+            let mut spec = TurnSpec::empty();
+            spec.spells.pcb_mode = 1;
+            spec.spells.combat_cards[SpellId::Fester.index()] = 1;
+            spec.targets[c_e as usize] = TARGET_KILL;
+            spec.moves[c_pcb as usize] = offset_index(c_pcb, c_pcb_dst).unwrap();
+            let (s_cs, acts) = attack_part_combat_only(&s, &spec, false)
+                .expect("B7a: attack_part_combat_only must succeed");
+            let _ = assert_legal_seq(&s, &acts);
+            assert_eq!(
+                s_cs.piece_at(c_pcb),
+                Some((0, u_grunt)),
+                "B7a: non-combat PCB walker must NOT move during CombatMoves"
+            );
+            assert!(s_cs.piece_at(c_e).is_none());
+        }
+
+        // B7c: Surviving `Fate::Stay` choke displacement in `realize` runs follow-up
+        // `combat_fixpoint_step` so the blocked mover steps onto `h1`!
+        {
+            let mut s = base_turn(roster, &[(SpellId::Stumble, 1)], 1);
+            let c_mover = idx(2, 3);
+            let c_chip = idx(3, 2);
+            let c_stay = idx(3, 3);
+            let c_dst = idx(4, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_mover as usize] = encode_cell(0, u_grunt);
+            s.cells[c_chip as usize] = encode_cell(0, u_grunt);
+            s.cells[c_stay as usize] = encode_cell(1, u_grunt);
+            let mut spec = TurnSpec::empty();
+            spec.moves[c_mover as usize] = offset_index(c_mover, c_stay).unwrap();
+            spec.spells.push_disp(EnemyDisp::new(c_stay, c_dst));
+            spec.spells.cat2a_cards[0] = 1;
+            let r = realize(&s, &spec);
+            let end = assert_legal_seq(&s, &r.actions);
+            assert_eq!(
+                end.piece_at(c_stay),
+                Some((0, u_grunt)),
+                "B7c: follow-up fixpoint must move blocked unit onto vacated Stay hex"
+            );
+            assert_eq!(end.piece_at(c_dst), Some((1, u_grunt)));
+        }
+
+        // B8: `attack_pass` splits `chip(1) -> ImpendingDoom -> finish` on undamaged `SoulCatcher(1)`!
+        {
+            let mut s = base_turn(roster, &[(SpellId::ImpendingDoom, 1)], 2);
+            let c_f = idx(3, 2);
+            let c_e = idx(3, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_f as usize] = encode_cell(0, u_flurry); // flurry 3
+            s.cells[c_e as usize] = encode_cell(1, u_grunt); // def 3, SC(1)
+            {
+                let est = s.stats_for(1, u_grunt);
+                let sp = s.spells.as_deref_mut().unwrap();
+                sp.unit_durs[c_e as usize].apply_spell(&est, SpellId::SoulCatcher);
+                sp.has_any_dur = true;
+            }
+            let reinf_before = s.reinforcements[1];
+            let mut spec = TurnSpec::empty();
+            spec.targets[c_e as usize] = TARGET_KILL;
+            spec.spells.combat_dooms = 1;
+            let mut out = TurnSpec::empty();
+            let mut fid = Fidelity::default();
+            let mut acts = Vec::new();
+            let want = [NO_CELL; NUM_CELLS];
+            let fired = attack_pass(
+                &mut s,
+                &spec,
+                &mut out,
+                &mut acts,
+                &mut fid,
+                &want,
+                0,
+                false,
+                [0, 0],
+            );
+            assert!(fired);
+            assert_eq!(s.reinforcements[1], reinf_before, "B8: SC(1) must be KILLED, not bounced");
+            assert_eq!(out.targets[c_e as usize], TARGET_KILL);
+            assert_eq!(out.spells.combat_dooms, 1);
+            assert!(acts.iter().any(|m| matches!(
+                m,
+                MinionsMove::CastSpell {
+                    spell: SpellId::ImpendingDoom,
+                    target
+                } if *target == c_e
+            )));
+        }
+
+        // B9: `Repeat -> Stumble` bounce accounting (2 copies in hand, `cat2a_cards == 0`) AND
+        // `Trap` priority over `ForceBack` on non-lethal vs 1-HP targets!
+        {
+            let mut s = base_turn(
+                roster,
+                &[(SpellId::Stumble, 2), (SpellId::Repeat, 1)],
+                2,
+            );
+            let h1 = idx(3, 3);
+            let h2 = idx(4, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[h1 as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(h1, 1);
+            let mut spec = TurnSpec::empty();
+            spec.spells.push_disp(EnemyDisp::new(h1, h2));
+            spec.spells.repeat_spent = 1;
+            spec.spells.push_repeat_bounced(SpellId::Stumble);
+            let r = realize(&s, &spec);
+            let _ = assert_legal_seq(&s, &r.actions);
+            assert_eq!(r.spec.spells.repeat_spent, 1, "B9: Repeat bounce must record repeat_spent");
+            assert_eq!(
+                r.spec.spells.cat2a_cards[0], 0,
+                "B9: bounced Stumble must NOT increment cat2a_cards"
+            );
+
+            // B9 Trap priority: e_A (rem_hp = 2, Trap legal) & e_B (rem_hp = 1, Trap illegal).
+            let mut s2 = base_turn(
+                roster,
+                &[(SpellId::ForceBack, 1), (SpellId::Trap, 1)],
+                2,
+            );
+            let e_a = idx(3, 3);
+            let dst_a = idx(4, 3);
+            let e_b = idx(3, 5);
+            let dst_b = idx(4, 5);
+            s2.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s2.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s2.cells[e_a as usize] = encode_cell(1, u_grunt);
+            s2.set_damage_on(e_a, 1); // rem_hp = 2 -> Trap legal!
+            s2.cells[e_b as usize] = encode_cell(1, u_grunt);
+            s2.set_damage_on(e_b, 2); // rem_hp = 1 -> Trap illegal, ForceBack legal!
+            let mut spec2 = TurnSpec::empty();
+            spec2.spells.push_disp(EnemyDisp::new(e_a, dst_a));
+            spec2.spells.push_disp(EnemyDisp::new(e_b, dst_b));
+            spec2.spells.cat2a_cards[2] = 1; // ForceBack
+            spec2.spells.cat2a_cards[4] = 1; // Trap
+            let r2 = realize(&s2, &spec2);
+            let end2 = assert_legal_seq(&s2, &r2.actions);
+            assert_eq!(end2.piece_at(dst_a), Some((1, u_grunt)), "B9: e_a must displace via Trap");
+            assert_eq!(end2.piece_at(dst_b), Some((1, u_grunt)), "B9: e_b must displace via ForceBack");
+        }
+
+        // B10: `TurnSpec::from_play` filters dead-enemy `disps` AND marks pre-disp terrain `must_be_cs`!
+        {
+            let mut s = base_turn(
+                roster,
+                &[(SpellId::Stumble, 1), (SpellId::Normalize, 1)],
+                2,
+            );
+            let c_a = idx(5, 3);
+            let h1 = idx(3, 3);
+            let h2 = idx(4, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_a as usize] = encode_cell(0, u_flurry); // flurry 3 adj to h2
+            s.cells[h1 as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(h1, 1); // 2 HP left
+            s.spells.as_deref_mut().unwrap().terrains[TerrainKind::Firestorm.index()] = h2;
+            let seq = vec![
+                MinionsMove::CastSpell {
+                    spell: SpellId::Normalize,
+                    target: h2,
+                },
+                MinionsMove::CastSpell2 {
+                    spell: SpellId::Stumble,
+                    target: h1,
+                    target2: h2,
+                },
+                MinionsMove::Attack { from: c_a, to: h2 },
+                MinionsMove::EndPhase,
+                MinionsMove::EndPhase,
+            ];
+            let _ = assert_legal_seq(&s, &seq);
+            let mut it = seq.into_iter();
+            let rec = TurnSpec::from_play(&s, |_| it.next());
+            assert_eq!(rec.targets[h1 as usize], TARGET_KILL);
+            assert!(
+                rec.spells.disps_slice().is_empty(),
+                "B10: killed enemy's Stumble must be filtered out of spec.spells.disps"
+            );
+            assert_eq!(
+                rec.spells.cs_terrain_ops_slice().len(),
+                1,
+                "B10: pre-displacement Normalize must be bucketed into cs_terrain_ops"
+            );
+        }
     }
 }
