@@ -55,7 +55,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::{self, scope as thread_scope};
+use std::thread::{scope as thread_scope, spawn as thread_spawn};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Result};
@@ -472,10 +472,16 @@ fn run_search_with_eval(
         } else {
             (n1 / k as u32).max(1)
         };
+        let worlds_real: Vec<MinionsState> = (0..k)
+            .map(|i| {
+                let det_seed =
+                    salt ^ ((i as u64).wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                real.determinize_for_mover(det_seed)
+            })
+            .collect();
         let run_world = |i: usize| -> Result<Tier1> {
             let det_seed = salt ^ ((i as u64).wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            let det_real = real.determinize_for_mover(det_seed);
-            let st = StepState::begin(&det_real, det_seed);
+            let st = StepState::begin(&worlds_real[i], det_seed);
             let mut t = Tier1::new(st.clone(), params.clone());
             if i == 0 && publish_live {
                 let mut shown = Instant::now();
@@ -516,9 +522,16 @@ fn run_search_with_eval(
             Ok(out)
         })?;
 
-        let mut agg: HashMap<DetActionKey, (u64, f64, usize, TurnSpec, Option<SpecialTurn>)> =
-            HashMap::new();
-        for tt in &trees {
+        let mut agg_map: HashMap<DetActionKey, usize> = HashMap::new();
+        let mut cands: Vec<(
+            DetActionKey,
+            u64,
+            usize,
+            Vec<Option<(u32, f64)>>,
+            TurnSpec,
+            Option<SpecialTurn>,
+        )> = Vec::new();
+        for (wi, tt) in trees.iter().enumerate() {
             for &c in &tt.nodes[0].children {
                 let nd = &tt.nodes[c as usize];
                 let key = match &nd.special_turn {
@@ -530,58 +543,140 @@ fn run_search_with_eval(
                     }
                     None => DetActionKey::Spec(nd.state.done().as_bytes().to_vec()),
                 };
-                let e = agg.entry(key).or_insert_with(|| {
-                    (0, 0.0, 0, *nd.state.done(), nd.special_turn.clone())
-                });
-                e.0 += u64::from(nd.n);
-                e.1 += nd.q_for_parent() * f64::from(nd.n);
-                e.2 += 1;
+                let idx = if let Some(&existing) = agg_map.get(&key) {
+                    existing
+                } else {
+                    let new_idx = cands.len();
+                    agg_map.insert(key.clone(), new_idx);
+                    cands.push((
+                        key,
+                        0,
+                        0,
+                        vec![None; k],
+                        *nd.state.done(),
+                        nd.special_turn.clone(),
+                    ));
+                    new_idx
+                };
+                let entry = &mut cands[idx];
+                entry.1 += u64::from(nd.n);
+                if entry.3[wi].is_none() {
+                    entry.2 += 1;
+                }
+                entry.3[wi] = Some((nd.n, nd.q_for_parent()));
             }
         }
 
-        let picked_key: Option<DetActionKey> = if params.pick_lcb_c > 0.0 {
+        // Complete missing `(candidate, world_i)` pairs across top candidates in one batched eval
+        // so every candidate's score is an unbiased unweighted mean over all `k` worlds.
+        cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+        cands.truncate(32);
+
+        let mut missing_steps: Vec<StepState> = Vec::new();
+        let mut missing_meta: Vec<(usize, usize, bool)> = Vec::new();
+        for (ci, cand) in cands.iter_mut().enumerate() {
+            for (wi, slot) in cand.3.iter_mut().enumerate() {
+                if slot.is_some() {
+                    continue;
+                }
+                let det_w = &worlds_real[wi];
+                if let Ok(acts) = spec_turn_actions(det_w, &cand.4, cand.5.as_ref()) {
+                    let mut next_w = det_w.clone();
+                    for mv in &acts {
+                        next_w = Minions::apply(&next_w, mv);
+                    }
+                    if Minions::outcome(&next_w).is_terminal() {
+                        let mover_win = if next_w.winner == 0 {
+                            0.5
+                        } else if (next_w.winner - 1) == det_w.side {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        *slot = Some((0, mover_win));
+                    } else {
+                        let same_side = next_w.side == det_w.side;
+                        missing_steps.push(StepState::begin(&next_w, 0));
+                        missing_meta.push((ci, wi, same_side));
+                    }
+                }
+            }
+        }
+        if !missing_steps.is_empty() {
+            let refs: Vec<&StepState> = missing_steps.iter().collect();
+            let trunks = vec![false; refs.len()];
+            let (_, outs) = eval.submit_with_trunks(&[], &refs, &trunks)?.wait()?;
+            ensure!(
+                outs.len() == missing_meta.len(),
+                "evaluator returned {} values for {} missing PIMC worlds",
+                outs.len(),
+                missing_meta.len()
+            );
+            for ((ci, wi, same_side), out) in missing_meta.into_iter().zip(outs.into_iter()) {
+                let q_i = if same_side {
+                    f64::from(out.v)
+                } else {
+                    1.0 - f64::from(out.v)
+                };
+                cands[ci].3[wi] = Some((0, q_i));
+            }
+        }
+
+        let cand_mean_q = |per_w: &[Option<(u32, f64)>]| -> f64 {
+            let sum: f64 = per_w.iter().map(|w| w.map_or(0.5, |(_, q)| q)).sum();
+            sum / k as f64
+        };
+        let scored: Vec<(usize, f64)> = cands
+            .iter()
+            .enumerate()
+            .map(|(ci, cand)| (ci, cand_mean_q(&cand.3)))
+            .collect();
+
+        let mut sorted_scored = scored;
+        sorted_scored.sort_by(|&(ia, ma), &(ib, mb)| {
+            mb.total_cmp(&ma)
+                .then_with(|| cands[ib].1.cmp(&cands[ia].1))
+        });
+
+        let picked_idx: Option<usize> = if params.pick_lcb_c > 0.0 {
             let c_lcb = f64::from(params.pick_lcb_c);
             let min_n = u64::from(params.pick_lcb_min_n.max(1));
-            let score = |e: &(u64, f64, usize, TurnSpec, Option<SpecialTurn>)| -> f64 {
-                let n = (e.0.max(1)) as f64;
-                (e.1 / n) - c_lcb / n.sqrt()
+            let lcb = |ci: usize, mq: f64| -> f64 {
+                mq - c_lcb / (cands[ci].1.max(1) as f64).sqrt()
             };
-            agg.iter()
-                .filter(|(_, e)| e.0 >= min_n)
-                .max_by(|(_, a), (_, b)| score(a).total_cmp(&score(b)).then_with(|| a.0.cmp(&b.0)))
+            sorted_scored
+                .iter()
+                .copied()
+                .filter(|&(ci, _)| cands[ci].1 >= min_n)
+                .max_by(|&(ia, ma), &(ib, mb)| {
+                    lcb(ia, ma)
+                        .total_cmp(&lcb(ib, mb))
+                        .then_with(|| cands[ia].1.cmp(&cands[ib].1))
+                })
                 .or_else(|| {
-                    agg.iter().max_by(|(_, a), (_, b)| {
-                        score(a).total_cmp(&score(b)).then_with(|| a.0.cmp(&b.0))
+                    sorted_scored.iter().copied().max_by(|&(ia, ma), &(ib, mb)| {
+                        lcb(ia, ma)
+                            .total_cmp(&lcb(ib, mb))
+                            .then_with(|| cands[ia].1.cmp(&cands[ib].1))
                     })
                 })
-                .map(|(k, _)| k.clone())
+                .map(|(ci, _)| ci)
         } else {
-            agg.iter()
-                .max_by(|(_, a), (_, b)| {
-                    let qa = if a.0 > 0 { a.1 / a.0 as f64 } else { 0.0 };
-                    let qb = if b.0 > 0 { b.1 / b.0 as f64 } else { 0.0 };
-                    a.0.cmp(&b.0).then_with(|| qa.total_cmp(&qb))
-                })
-                .map(|(k, _)| k.clone())
+            sorted_scored.first().map(|&(ci, _)| ci)
         };
+        let picked_key = picked_idx.map(|ci| cands[ci].0.clone());
 
         let mean_v = trees.iter().map(Tier1::root_value).sum::<f64>() / k as f64;
         let total_done: u32 = trees
             .iter()
             .map(|tt| tt.visits_done)
             .fold(0u32, u32::saturating_add);
-        let mut sorted_agg: Vec<(&DetActionKey, &(u64, f64, usize, TurnSpec, Option<SpecialTurn>))> =
-            agg.iter().collect();
-        sorted_agg.sort_by(|(_, a), (_, b)| {
-            let qa = if a.0 > 0 { a.1 / a.0 as f64 } else { 0.0 };
-            let qb = if b.0 > 0 { b.1 / b.0 as f64 } else { 0.0 };
-            b.0.cmp(&a.0).then_with(|| qb.total_cmp(&qa))
-        });
 
-        let det_cands: Vec<Value> = sorted_agg
+        let det_cands: Vec<Value> = sorted_scored
             .iter()
             .take(12)
-            .map(|(key, (tot_n, sum_q, worlds, spec, special))| {
+            .map(|&(ci, mean_q)| {
+                let (key, tot_n, worlds, _, spec, special) = &cands[ci];
                 let acts = spec_turn_actions(real, spec, special.as_ref()).ok();
                 let lbl = acts
                     .as_ref()
@@ -596,9 +691,9 @@ fn run_search_with_eval(
                 json!({
                     "label": lbl,
                     "n": tot_n,
-                    "q": (*tot_n > 0).then(|| *sum_q / *tot_n as f64),
+                    "q": mean_q,
                     "worlds": worlds,
-                    "chosen": picked_key.as_ref() == Some(*key),
+                    "chosen": picked_key.as_ref() == Some(key),
                     "board": post_hex,
                 })
             })
@@ -624,10 +719,8 @@ fn run_search_with_eval(
             })
             .or_else(|| tree0.best_child());
 
-        if let Some(pk) = picked_key.as_ref() {
-            if let Some((_, _, _, spec, special)) = agg.get(pk) {
-                s.det_chosen = Some((*spec, special.clone()));
-            }
+        if let Some(ci) = picked_idx {
+            s.det_chosen = Some((cands[ci].4, cands[ci].5.clone()));
         }
         s.det_value = Some(mean_v);
         s.det_candidates = Some(det_cands);
@@ -3592,7 +3685,7 @@ pub fn serve_http(addr: &str) -> Result<()> {
     eprintln!("lattice panel: http on {addr}");
     for s in listener.incoming() {
         let Ok(s) = s else { continue };
-        thread::spawn(move || serve_one(s));
+        thread_spawn(move || serve_one(s));
     }
     Ok(())
 }
@@ -4118,7 +4211,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let handle = thread::spawn(move || {
+        let handle = thread_spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             respond(stream, "200 OK", b"{\"ok\":true}");
         });
@@ -5381,10 +5474,21 @@ mod spell_ui_tests {
         assert_eq!(search.det_k, 2);
         assert!(search.det_chosen.is_some());
         assert!(search.det_value.is_some());
-        assert!(search
+        let det_cands = search
             .det_candidates
             .as_ref()
-            .is_some_and(|c| !c.is_empty()));
+            .expect("det_candidates present");
+        assert!(!det_cands.is_empty());
+        assert_eq!(
+            det_cands[0]["chosen"],
+            json!(true),
+            "highest unweighted mean-Q candidate must be chosen"
+        );
+        for w in det_cands.windows(2) {
+            let qa = w[0]["q"].as_f64().expect("finite q");
+            let qb = w[1]["q"].as_f64().expect("finite q");
+            assert!(qa >= qb - 1e-12, "det_candidates must be sorted by unweighted mean_q: {qa} < {qb}");
+        }
 
         // `t1_node_opts` exposes spells_enabled, spells_wave, and mover-observable spell state.
         let t1_v = t1_node_opts(&search, 0, u32::MAX, false).expect("t1_node_opts");

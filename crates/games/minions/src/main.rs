@@ -10,7 +10,7 @@ mod soak;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::collections::HashMap;
-use std::env::{self, var as env_var};
+use std::env::{self, set_var as env_set_var, var as env_var, var_os as env_var_os};
 use std::io::{stderr, stdin, stdout, BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -2555,8 +2555,8 @@ async fn main() -> anyhow::Result<()> {
             if let Some(spec) = lattice_net {
                 // CUDA graphs on unless set (2026-11-05: a single game is 3.3x faster with them; matches had them via
                 // chunked_match.py, the UI did not)
-                if env::var_os("LATTICE_CUDA_GRAPH").is_none() {
-                    env::set_var("LATTICE_CUDA_GRAPH", "1");
+                if env_var_os("LATTICE_CUDA_GRAPH").is_none() {
+                    env_set_var("LATTICE_CUDA_GRAPH", "1");
                 }
                 LAZY_WITNESS.store(true, Relaxed);
                 // A bare dir: the cycle's gate settings (start_cycle.sh's PW_SPEC, VPRIOR).
