@@ -9,14 +9,16 @@
 //! Event-DAG witness pipeline so that `pcb_feasible(..., true)`, `pcb_feasible_complete_checked`,
 //! `pcb_enumerate_pareto`, and `pcb_realize_to_moves` are 100% consistent.
 
-use std::array::from_fn;
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::VecDeque;
+use std::mem::take;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
 use crate::game::{
-    Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MAX_CYCLE, PHASE_ATTACK, PHASE_SPAWN,
-    REACH_BALL,
+    Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MAX_CYCLE, PHASE_ATTACK, PHASE_SETTLE,
+    PHASE_SPAWN, REACH_BALL,
 };
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::spells::SpellId;
@@ -47,6 +49,13 @@ const MAX_PORTALS: usize = 2;
 const INF_COST: i32 = 1_000_000_000;
 const SUBSOLVE_BUDGET_FEASIBLE: u32 = 512;
 const SUBSOLVE_BUDGET_PARETO: u32 = 4096;
+
+static NEXT_CTX_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_ctx_id() -> u64 {
+    NEXT_CTX_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Available Category-3 spell budget entering `Stage::PostCombatBoard`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -145,6 +154,8 @@ pub struct PcbCtx {
     /// coincide with a non-portaled unit's pre-walk `pos`; defers failed sub-compilations to
     /// the real `ctx` after stitching portals back in.
     virtual_portal_subctx: bool,
+    /// Monotonic context identifier used to safely key thread-local `TypeSolution` caches.
+    ctx_id: u64,
 }
 
 impl PcbCtx {
@@ -440,6 +451,7 @@ impl PcbCtx {
             pre_portal_anchors: [(0, NO_CELL); 4],
             n_pre_portal_anchors: 0,
             virtual_portal_subctx: false,
+            ctx_id: next_ctx_id(),
         }
     }
 
@@ -450,6 +462,7 @@ impl PcbCtx {
         if extra_attacked == 0 {
             return;
         }
+        self.ctx_id = next_ctx_id();
         let eff_repo = if self.budget.phi_budget > 0 {
             self.budget.c_repo
         } else {
@@ -757,6 +770,42 @@ struct PcbPlan {
     mid_shifts: Vec<(ActorId, SmallPath)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmitMode {
+    /// Only check feasibility (`pcb_feasible`): skip `Vec<MinionsMove>` and skip pushing to `out`.
+    FeasibleOnly,
+    /// Build witness `(PcbRealization, PcbPlan)` without allocating `Vec<MinionsMove>` (`pcb_partial_witness`).
+    WitnessNoMoves,
+    /// Full operational witness with `Vec<MinionsMove>` (`complete_checked`, `pareto`, `realize`).
+    FullWithMoves,
+}
+
+struct MoveSink {
+    emit: bool,
+    moves: Vec<MinionsMove>,
+}
+
+impl MoveSink {
+    #[inline]
+    fn new(emit: bool) -> Self {
+        Self {
+            emit,
+            moves: if emit {
+                Vec::with_capacity(32)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, mv: MinionsMove) {
+        if self.emit {
+            self.moves.push(mv);
+        }
+    }
+}
+
 /// Simulate and compile `plan` into an exact legal `Vec<MinionsMove>` + `PcbRealization`
 /// using only `ctx` (Phase A walks + Hook `(a)` pre-walk vacations, `EndPhase`, Phase C
 /// interleaved Event-DAG scheduler with hex-lifecycle precedence and Kahn-style deadlock check).
@@ -765,6 +814,7 @@ fn compile_plan_to_moves(
     plan: &PcbPlan,
     expected_spawns: &[u8; NUM_CELLS],
     is_complete: bool,
+    emit_moves: bool,
 ) -> Result<(Vec<MinionsMove>, PcbRealization), &'static str> {
     let n_exist = ctx.units.len();
     let n_fresh = plan.fresh.len();
@@ -824,7 +874,7 @@ fn compile_plan_to_moves(
     let mut money = ctx.money_0;
     let mut exiled_mask: u32 = 0;
 
-    let mut moves: Vec<MinionsMove> = Vec::with_capacity(32);
+    let mut moves = MoveSink::new(emit_moves);
 
     // Helper: check Cat-3 budget incrementally.
     let check_budget = |counts: &[u8; NUM_CAT3]| -> Result<(), &'static str> {
@@ -1783,30 +1833,52 @@ fn compile_plan_to_moves(
     }
 
     // Verify exact final board matches `(plan.necro_final, expected_spawns)`.
-    let mut actual_spawns = [0u8; NUM_CELLS];
-    for c in 0..NUM_CELLS {
-        if let Some(aid) = occ[c] {
-            if aid.is_existing() {
-                let u = &ctx.units[aid.index()];
-                if u.is_necro {
-                    if plan.necro_final != NO_CELL && c as u8 != plan.necro_final {
-                        return Err("necro final cell mismatch");
+    if is_complete {
+        let mut actual_spawns = [0u8; NUM_CELLS];
+        for (c, slot) in occ.iter().enumerate() {
+            if let Some(aid) = *slot {
+                if aid.is_existing() {
+                    let u = &ctx.units[aid.index()];
+                    if u.is_necro {
+                        if plan.necro_final != NO_CELL && c as u8 != plan.necro_final {
+                            return Err("necro final cell mismatch");
+                        }
+                    } else {
+                        actual_spawns[c] = u.utype.0;
                     }
                 } else {
-                    actual_spawns[c] = u.utype.0;
+                    actual_spawns[c] = plan.fresh[aid.index()].utype.0;
                 }
-            } else {
-                actual_spawns[c] = plan.fresh[aid.index()].utype.0;
             }
         }
-    }
-    if is_complete {
         if actual_spawns != *expected_spawns {
             return Err("final board does not match declared spawns");
         }
     } else {
-        for c in 0..NUM_CELLS {
-            if expected_spawns[c] != 0 && actual_spawns[c] != expected_spawns[c] {
+        if plan.necro_final != NO_CELL {
+            if let Some(ni) = ctx.necro_idx {
+                if actor_pos_e[ni] != plan.necro_final {
+                    return Err("necro final cell mismatch");
+                }
+            }
+        }
+        for (c, &want) in expected_spawns.iter().enumerate() {
+            if want == 0 {
+                continue;
+            }
+            let got = match occ[c] {
+                Some(aid) if aid.is_existing() => {
+                    let u = &ctx.units[aid.index()];
+                    if u.is_necro {
+                        0
+                    } else {
+                        u.utype.0
+                    }
+                }
+                Some(aid) => plan.fresh[aid.index()].utype.0,
+                None => 0,
+            };
+            if got != want {
                 return Err("partial board does not cover declared spawns");
             }
         }
@@ -1814,7 +1886,7 @@ fn compile_plan_to_moves(
 
     let gold_spent = ctx.money_0 - money;
     let real = PcbRealization::from_parts(counts, gold_spent, reinf, exiled_mask);
-    Ok((moves, real))
+    Ok((moves.moves, real))
 }
 
 // ── Compact Mini Min-Cost Max-Flow ────────────────────────────────────────────
@@ -1878,17 +1950,39 @@ struct MiniMcmf {
     head: [u32; MCMF_MAX_V],
     next: Vec<u32>,
     edges: Vec<FlowEdge>,
+    dist_v: [i32; MCMF_MAX_V],
+    parent_v: [u8; MCMF_MAX_V],
+    parent_e: [u32; MCMF_MAX_V],
+    in_q: [bool; MCMF_MAX_V],
+    q: [u8; MCMF_MAX_V * 4],
+}
+
+thread_local! {
+    static MCMF_SCRATCH: RefCell<MiniMcmf> = RefCell::new(MiniMcmf::new_scratch());
 }
 
 impl MiniMcmf {
-    fn new(n: usize) -> Self {
-        debug_assert!(n <= MCMF_MAX_V);
+    fn new_scratch() -> Self {
         Self {
-            n,
+            n: 0,
             head: [u32::MAX; MCMF_MAX_V],
-            next: Vec::with_capacity(128),
-            edges: Vec::with_capacity(128),
+            next: Vec::with_capacity(256),
+            edges: Vec::with_capacity(256),
+            dist_v: [INF_COST; MCMF_MAX_V],
+            parent_v: [0u8; MCMF_MAX_V],
+            parent_e: [u32::MAX; MCMF_MAX_V],
+            in_q: [false; MCMF_MAX_V],
+            q: [0u8; MCMF_MAX_V * 4],
         }
+    }
+
+    #[inline]
+    fn reset(&mut self, n: usize) {
+        debug_assert!(n <= MCMF_MAX_V);
+        self.n = n;
+        self.head[..n].fill(u32::MAX);
+        self.next.clear();
+        self.edges.clear();
     }
 
     #[inline]
@@ -1921,43 +2015,44 @@ impl MiniMcmf {
 
     /// Push augmenting paths while shortest path `src -> snk` has strictly negative cost.
     fn push_negative_cost_flows(&mut self, src: usize, snk: usize, max_iters: usize) {
-        let mut dist_v = [INF_COST; MCMF_MAX_V];
-        let mut parent_v = [0u8; MCMF_MAX_V];
-        let mut parent_e = [u32::MAX; MCMF_MAX_V];
-        let mut in_q = [false; MCMF_MAX_V];
-        let mut q = [0u8; MCMF_MAX_V * 4];
+        let n = self.n;
+        let q_len = self.q.len();
 
         for _ in 0..max_iters {
-            for i in 0..self.n {
-                dist_v[i] = INF_COST;
-                in_q[i] = false;
-            }
-            dist_v[src] = 0;
+            self.dist_v[..n].fill(INF_COST);
+            self.in_q[..n].fill(false);
+            self.dist_v[src] = 0;
             let mut qh = 0usize;
             let mut qt = 0usize;
-            q[qt] = src as u8;
+            self.q[qt] = src as u8;
             qt += 1;
-            in_q[src] = true;
+            self.in_q[src] = true;
 
             while qh != qt {
-                let u = q[qh] as usize;
-                qh = (qh + 1) % q.len();
-                in_q[u] = false;
-                let du = dist_v[u];
+                let u = self.q[qh] as usize;
+                qh += 1;
+                if qh == q_len {
+                    qh = 0;
+                }
+                self.in_q[u] = false;
+                let du = self.dist_v[u];
                 let mut e = self.head[u];
                 while e != u32::MAX {
                     let fe = self.edges[e as usize];
                     if fe.cap > 0 {
                         let v = fe.to as usize;
                         let nd = du + fe.cost;
-                        if nd < dist_v[v] {
-                            dist_v[v] = nd;
-                            parent_v[v] = u as u8;
-                            parent_e[v] = e;
-                            if !in_q[v] {
-                                in_q[v] = true;
-                                q[qt] = v as u8;
-                                qt = (qt + 1) % q.len();
+                        if nd < self.dist_v[v] {
+                            self.dist_v[v] = nd;
+                            self.parent_v[v] = u as u8;
+                            self.parent_e[v] = e;
+                            if !self.in_q[v] {
+                                self.in_q[v] = true;
+                                self.q[qt] = v as u8;
+                                qt += 1;
+                                if qt == q_len {
+                                    qt = 0;
+                                }
                             }
                         }
                     }
@@ -1965,17 +2060,17 @@ impl MiniMcmf {
                 }
             }
 
-            if dist_v[snk] >= 0 {
+            if self.dist_v[snk] >= 0 {
                 break;
             }
 
             let mut cur = snk;
             while cur != src {
-                let e = parent_e[cur] as usize;
+                let e = self.parent_e[cur] as usize;
                 let rev = self.edges[e].rev as usize;
                 self.edges[e].cap -= 1;
                 self.edges[rev].cap += 1;
-                cur = parent_v[cur] as usize;
+                cur = self.parent_v[cur] as usize;
             }
         }
     }
@@ -2220,7 +2315,7 @@ fn compute_cover_masks(
 
 // ── Per-Type Weight Profile & Matching ────────────────────────────────────────
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MatchWeights {
     w_repo: i32,
     w_retreat: i32,
@@ -2264,10 +2359,53 @@ impl MatchWeights {
 }
 
 #[derive(Clone, Debug)]
+enum SmallList<T: Copy, const N: usize> {
+    Inline { data: [T; N], len: u8 },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> SmallList<T, N> {
+    #[inline]
+    fn new(fill: T) -> Self {
+        Self::Inline {
+            data: [fill; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: T) {
+        match self {
+            Self::Inline { data, len } => {
+                let l = *len as usize;
+                if l < N {
+                    data[l] = item;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(N * 2);
+                    v.extend_from_slice(&data[..l]);
+                    v.push(item);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(item),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { data, len } => &data[..(*len as usize)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct TypeSolution {
     utype: Unit,
-    unit_actions: Vec<(usize, UnitChoice)>,
-    fresh_spawns: Vec<FreshNeed>,
+    unit_actions: SmallList<(u8, UnitChoice), 4>,
+    fresh_spawns: SmallList<FreshNeed, 4>,
     repo_steps: u8,
     retreat_steps: u8,
     adj_grants: u8,
@@ -2302,15 +2440,104 @@ struct FreshNeed {
     is_raise: bool,
     raise_dist2: bool,
     repo_steps: u8,
-    from_blink_unit: Option<usize>,
+    from_blink_unit: u8,
 }
 
-/// Solve per-type matching for unit type `utype` using `MiniMcmf` under weight profile `w`.
+impl FreshNeed {
+    const EMPTY: Self = Self {
+        dest: 0,
+        spawn_hex: 0,
+        cover: CoverClass::Free,
+        is_raise: false,
+        raise_dist2: false,
+        repo_steps: 0,
+        from_blink_unit: NO_CELL,
+    };
+}
+
+const TYPE_SOL_CACHE_SIZE: usize = 64;
+const TYPE_SOL_CACHE_MASK: usize = TYPE_SOL_CACHE_SIZE - 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TypeSolKey {
+    ctx_id: u64,
+    utype: u8,
+    is_complete: bool,
+    weights: MatchWeights,
+    s_bb_t: Bb,
+    perm_occ: Bb,
+    pinned_t: u64,
+    cover_free_fixed: Bb,
+    cover_free_all: Bb,
+    cover_adj_grant: Bb,
+    cover_far_grant: Bb,
+    cover_raise_d1: Bb,
+    cover_raise_d2: Bb,
+    unm_sig: u64,
+    rel_s_mask: Bb,
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn mix_bb(h: u64, bb: Bb) -> u64 {
+    let lo = bb as u64;
+    let hi = (bb >> 64) as u64;
+    mix64(h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ lo ^ hi.rotate_left(17))
+}
+
+#[inline]
+fn hash_type_sol_key(k: &TypeSolKey) -> usize {
+    let mut h = mix64(
+        k.ctx_id
+            ^ ((k.utype as u64) << 48)
+            ^ ((k.is_complete as u64) << 56)
+            ^ ((k.weights.max_repo_cap as u64) << 40)
+            ^ ((k.weights.w_gold_per_unit as u32 as u64) << 16)
+            ^ (k.weights.w_repo as u32 as u64),
+    );
+    h = mix64(
+        h ^ ((k.weights.w_reinf as u32 as u64) << 32)
+            ^ ((k.weights.w_retreat as u32 as u64) << 16)
+            ^ ((k.weights.allow_adj as u64) << 1)
+            ^ ((k.weights.allow_far as u64) << 2)
+            ^ ((k.weights.allow_raise as u64) << 3)
+            ^ ((k.weights.allow_retreat as u64) << 4)
+            ^ ((k.weights.allow_blink_respawn as u64) << 5),
+    );
+    h = mix64(h ^ k.pinned_t ^ k.unm_sig.rotate_left(13));
+    h = mix_bb(h, k.s_bb_t);
+    h = mix_bb(h, k.perm_occ);
+    h = mix_bb(h, k.cover_free_fixed);
+    h = mix_bb(h, k.cover_free_all);
+    h = mix_bb(h, k.cover_adj_grant);
+    h = mix_bb(h, k.cover_far_grant);
+    h = mix_bb(h, k.cover_raise_d1);
+    h = mix_bb(h, k.cover_raise_d2);
+    h = mix_bb(h, k.rel_s_mask);
+    (h as usize) & TYPE_SOL_CACHE_MASK
+}
+
+thread_local! {
+    static TYPE_SOL_CACHE: RefCell<Vec<Option<(TypeSolKey, Option<TypeSolution>)>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Solve per-type matching for unit type `utype` using `MiniMcmf` under weight profile `w`,
+/// with fast direct zero-MCMF paths for `ns == 0` and `(nw == 0, ns == 1)` and exact
+/// thread-local memoization across recursive branches and incremental queries.
 #[allow(clippy::too_many_arguments)]
 fn solve_single_type(
     ctx: &PcbCtx,
     utype: Unit,
-    w_indices: &[usize],
+    w_indices: &[u8],
     s_hexes: &[u8],
     cover: &CoverMasks,
     spawn_grant_mask: u128,
@@ -2327,8 +2554,8 @@ fn solve_single_type(
     if nw == 0 && ns == 0 {
         return Some(TypeSolution {
             utype,
-            unit_actions: Vec::new(),
-            fresh_spawns: Vec::new(),
+            unit_actions: SmallList::new((0, UnitChoice::UncommittedStay)),
+            fresh_spawns: SmallList::new(FreshNeed::EMPTY),
             repo_steps: 0,
             retreat_steps: 0,
             adj_grants: 0,
@@ -2342,21 +2569,481 @@ fn solve_single_type(
     }
 
     let slot = utype.reinforcement_slot()?;
-    let spawn_enter = ctx.spawn_enter_bb(utype);
-    let inter_pass = spawn_enter & !perm_occ;
     let c_repo = ctx.budget.c_repo.min(weights.max_repo_cap);
     let c_retreat = if weights.allow_retreat {
         ctx.budget.c_retreat
     } else {
         0
     };
-    let can_adj = weights.allow_adj && (ctx.budget.c_lesser + ctx.budget.c_far) > 0;
+
+    // Fast Path 1: `ns == 0` (no target hexes for this type — very common on partial boards!).
+    // Every existing unit independently takes its single unmatched edge (`Exile` or `UncommittedStay`).
+    if ns == 0 {
+        let mut unit_actions = SmallList::new((0, UnitChoice::UncommittedStay));
+        let mut repo_steps = 0u8;
+        let mut retreat_steps = 0u8;
+        let mut blink_exiles = 0u8;
+        let mut exiled_mask_t = 0u32;
+        let occ_now = s_mask_all | perm_occ;
+
+        for &wi_u8 in w_indices {
+            let wi = wi_u8 as usize;
+            let u = &ctx.units[wi];
+            if is_complete {
+                if u.forced_stay || !ctx.can_exile_unit(wi) {
+                    return None;
+                }
+                let bb = u.has_blink && !u.exhausted;
+                if bb {
+                    blink_exiles = blink_exiles.saturating_add(1);
+                }
+                if u.base_minion_idx < 32 {
+                    exiled_mask_t |= 1u32 << u.base_minion_idx;
+                }
+                unit_actions.push((wi_u8, UnitChoice::Exile { blink_bounce: bb }));
+            } else if u.forced_stay {
+                if has(s_mask_all, u.pos) {
+                    return None;
+                }
+                unit_actions.push((wi_u8, UnitChoice::UncommittedStay));
+            } else {
+                let raw_starts = if pinned_walk[wi] != NO_CELL {
+                    bit(pinned_walk[wi])
+                } else {
+                    u.reach_0
+                };
+                if (raw_starts & !occ_now) != 0 {
+                    unit_actions.push((wi_u8, UnitChoice::UncommittedStay));
+                } else if ctx.can_exile_unit(wi) {
+                    let bb = u.has_blink && !u.exhausted;
+                    if bb {
+                        blink_exiles = blink_exiles.saturating_add(1);
+                    }
+                    if u.base_minion_idx < 32 {
+                        exiled_mask_t |= 1u32 << u.base_minion_idx;
+                    }
+                    unit_actions.push((wi_u8, UnitChoice::Exile { blink_bounce: bb }));
+                } else {
+                    let max_sh = c_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
+                    if max_sh == 0 {
+                        return None;
+                    }
+                    let shift_starts = (raw_starts & !perm_occ) | (raw_starts & bit(u.pos));
+                    let u_inter_pass = u.enter_bb & !perm_occ;
+                    let mut front = shift_starts;
+                    let mut found_k = 0u8;
+                    for step in 1..=max_sh {
+                        let nxt = dilate(front) & u.enter_bb;
+                        if (nxt & !occ_now) != 0 {
+                            found_k = step;
+                            break;
+                        }
+                        front = nxt & u_inter_pass;
+                        if front == 0 {
+                            break;
+                        }
+                    }
+                    if found_k == 0 {
+                        return None;
+                    }
+                    if u.attacked && c_retreat > 0 {
+                        let r = found_k.min(c_retreat);
+                        retreat_steps = retreat_steps.saturating_add(r);
+                        repo_steps = repo_steps.saturating_add(found_k - r);
+                    } else {
+                        repo_steps = repo_steps.saturating_add(found_k);
+                    }
+                    unit_actions.push((wi_u8, UnitChoice::UncommittedStay));
+                }
+            }
+        }
+
+        return Some(TypeSolution {
+            utype,
+            unit_actions,
+            fresh_spawns: SmallList::new(FreshNeed::EMPTY),
+            repo_steps,
+            retreat_steps,
+            adj_grants: 0,
+            far_grants: 0,
+            raise_d1: 0,
+            raise_d2: 0,
+            gold_spent: 0,
+            reinf_after: ctx.reinf_0[slot].saturating_add(blink_exiles),
+            exiled_mask_t,
+        });
+    }
+
+    let spawn_enter = ctx.spawn_enter_bb(utype);
+    let inter_pass = spawn_enter & !perm_occ;
+    let can_adj = weights.allow_adj && ctx.budget.c_lesser > 0;
     let can_far = weights.allow_far && ctx.budget.c_far > 0 && ctx.budget.phi_budget > 0;
     let can_raise = weights.allow_raise
         && utype == Unit::ZOMBIE
         && ctx.allow_spawn
         && ctx.budget.c_raise > 0
         && ctx.budget.phi_budget > 0;
+
+    // Fast Path 2: `nw == 0 && ns == 1` (single fresh spawn with no existing units of this type).
+    if nw == 0 && ns == 1 {
+        if !ctx.allow_spawn {
+            return None;
+        }
+        let h = s_hexes[0];
+        if !has(spawn_enter, h) {
+            return None;
+        }
+        let reinf_c = if ctx.reinf_0[slot] > 0 {
+            Some(weights.w_reinf)
+        } else {
+            None
+        };
+        let buy_c = if ctx.can_buy[slot] && ctx.money_0 >= ctx.unit_cost[slot] {
+            Some(i32::from(ctx.unit_cost[slot]) * weights.w_gold_per_unit)
+        } else {
+            None
+        };
+        let norm_supply_cost = match (reinf_c, buy_c) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+
+        let mut best: Option<(i32, FreshNeed)> = None;
+        if let Some(sc) = norm_supply_cost {
+            let fixed_opt = best_spawn_hex_for_dest(
+                h,
+                cover.free_fixed,
+                spawn_enter,
+                inter_pass,
+                c_repo,
+                s_mask_all,
+            );
+            if let Some((hsp, k)) = fixed_opt {
+                let c = sc + i32::from(k) * weights.w_repo;
+                best = Some((
+                    c,
+                    FreshNeed {
+                        dest: h,
+                        spawn_hex: hsp,
+                        cover: CoverClass::Free,
+                        is_raise: false,
+                        raise_dist2: false,
+                        repo_steps: k,
+                        from_blink_unit: NO_CELL,
+                    },
+                ));
+            }
+            if let Some((hsp, k)) = best_spawn_hex_for_dest(
+                h,
+                cover.free_all,
+                spawn_enter,
+                inter_pass,
+                c_repo,
+                s_mask_all,
+            ) {
+                if fixed_opt.is_none_or(|(_, fk)| k < fk) {
+                    let c = sc + weights.w_opt_free_pen + i32::from(k) * weights.w_repo;
+                    if best.is_none_or(|(bc, _)| c < bc) {
+                        best = Some((
+                            c,
+                            FreshNeed {
+                                dest: h,
+                                spawn_hex: hsp,
+                                cover: CoverClass::Free,
+                                is_raise: false,
+                                raise_dist2: false,
+                                repo_steps: k,
+                                from_blink_unit: NO_CELL,
+                            },
+                        ));
+                    }
+                }
+            }
+            if can_adj {
+                let adj_only = cover.adj_grant & !cover.free_fixed;
+                if let Some((hsp, k)) = best_spawn_hex_for_dest(
+                    h,
+                    adj_only,
+                    spawn_enter,
+                    inter_pass,
+                    c_repo,
+                    s_mask_all,
+                ) {
+                    let c = sc + weights.w_adj_grant + i32::from(k) * weights.w_repo;
+                    if best.is_none_or(|(bc, _)| c < bc) {
+                        best = Some((
+                            c,
+                            FreshNeed {
+                                dest: h,
+                                spawn_hex: hsp,
+                                cover: CoverClass::AdjGrant,
+                                is_raise: false,
+                                raise_dist2: false,
+                                repo_steps: k,
+                                from_blink_unit: NO_CELL,
+                            },
+                        ));
+                    }
+                }
+            }
+            if can_far {
+                let far_only = cover.far_grant & !cover.free_fixed;
+                if let Some((hsp, k)) = best_spawn_hex_for_dest(
+                    h,
+                    far_only,
+                    spawn_enter,
+                    inter_pass,
+                    c_repo,
+                    s_mask_all,
+                ) {
+                    let c = sc + weights.w_far_grant + i32::from(k) * weights.w_repo;
+                    if best.is_none_or(|(bc, _)| c < bc) {
+                        best = Some((
+                            c,
+                            FreshNeed {
+                                dest: h,
+                                spawn_hex: hsp,
+                                cover: CoverClass::FarGrant,
+                                is_raise: false,
+                                raise_dist2: false,
+                                repo_steps: k,
+                                from_blink_unit: NO_CELL,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        if can_raise {
+            if let Some((hsp, k)) = best_spawn_hex_for_dest(
+                h,
+                cover.raise_d1,
+                spawn_enter,
+                inter_pass,
+                c_repo,
+                s_mask_all,
+            ) {
+                let c = weights.w_raise_d1 + i32::from(k) * weights.w_repo;
+                if best.is_none_or(|(bc, _)| c < bc) {
+                    best = Some((
+                        c,
+                        FreshNeed {
+                            dest: h,
+                            spawn_hex: hsp,
+                            cover: CoverClass::AdjGrant,
+                            is_raise: true,
+                            raise_dist2: false,
+                            repo_steps: k,
+                            from_blink_unit: NO_CELL,
+                        },
+                    ));
+                }
+            }
+            if can_far {
+                if let Some((hsp, k)) = best_spawn_hex_for_dest(
+                    h,
+                    cover.raise_d2,
+                    spawn_enter,
+                    inter_pass,
+                    c_repo,
+                    s_mask_all,
+                ) {
+                    let c = weights.w_raise_d2 + i32::from(k) * weights.w_repo;
+                    if best.is_none_or(|(bc, _)| c < bc) {
+                        best = Some((
+                            c,
+                            FreshNeed {
+                                dest: h,
+                                spawn_hex: hsp,
+                                cover: CoverClass::FarGrant,
+                                is_raise: true,
+                                raise_dist2: true,
+                                repo_steps: k,
+                                from_blink_unit: NO_CELL,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        let (_, fn_need) = best?;
+        let mut fresh_spawns = SmallList::new(FreshNeed::EMPTY);
+        fresh_spawns.push(fn_need);
+        let mut adj_grants = 0u8;
+        let mut far_grants = 0u8;
+        let mut raise_d1 = 0u8;
+        let mut raise_d2 = 0u8;
+        let norm_spawns = if fn_need.is_raise {
+            if fn_need.raise_dist2 {
+                raise_d2 = 1;
+                far_grants = 1;
+            } else {
+                raise_d1 = 1;
+            }
+            0u8
+        } else {
+            match fn_need.cover {
+                CoverClass::Free => {}
+                CoverClass::AdjGrant => adj_grants = 1,
+                CoverClass::FarGrant => far_grants = 1,
+            }
+            1u8
+        };
+        let total_r = ctx.reinf_0[slot];
+        let use_r = norm_spawns.min(total_r);
+        let buy_cnt = norm_spawns - use_r;
+        if buy_cnt > 0 && !ctx.can_buy[slot] {
+            return None;
+        }
+        let gold_spent = u16::from(buy_cnt) * ctx.unit_cost[slot];
+        if gold_spent > ctx.money_0 {
+            return None;
+        }
+        return Some(TypeSolution {
+            utype,
+            unit_actions: SmallList::new((0, UnitChoice::UncommittedStay)),
+            fresh_spawns,
+            repo_steps: fn_need.repo_steps,
+            retreat_steps: 0,
+            adj_grants,
+            far_grants,
+            raise_d1,
+            raise_d2,
+            gold_spent,
+            reinf_after: total_r - use_r,
+            exiled_mask_t: 0,
+        });
+    }
+
+    // Check exact thread-local cache eligibility (skip only if a blink-respawn-eligible unit is
+    // present, or >32 existing units of this type, or >4 pinned units of this type).
+    let mut has_blink_respawn_u = false;
+    if weights.allow_blink_respawn && ctx.allow_spawn {
+        for &wi_u8 in w_indices {
+            let wi = wi_u8 as usize;
+            let u = &ctx.units[wi];
+            if u.has_blink && !u.exhausted && ctx.can_exile_unit(wi) && !u.forced_stay {
+                has_blink_respawn_u = true;
+                break;
+            }
+        }
+    }
+    let cache_key: Option<(usize, TypeSolKey)> = if !has_blink_respawn_u && nw <= 32 {
+        let mut pinned_t = 0u64;
+        let mut pin_shift = 0u32;
+        let mut too_many_pins = false;
+        for (i, &wi_u8) in w_indices.iter().enumerate() {
+            let pw = pinned_walk[wi_u8 as usize];
+            if pw != NO_CELL {
+                if pin_shift >= 64 {
+                    too_many_pins = true;
+                    break;
+                }
+                let pair = ((i as u64) << 8) | (pw as u64);
+                pinned_t |= (pair + 1) << pin_shift;
+                pin_shift += 16;
+            }
+        }
+        if too_many_pins {
+            None
+        } else {
+            let mut s_bb_t: Bb = 0;
+            for &h in s_hexes {
+                s_bb_t |= bit(h);
+            }
+            let mut unm_sig = 0u64;
+            let mut needs_full_s_mask = false;
+            if !is_complete {
+                let occ_now = s_mask_all | perm_occ;
+                for (i, &wi_u8) in w_indices.iter().enumerate() {
+                    let wi = wi_u8 as usize;
+                    let u = &ctx.units[wi];
+                    let code: u64 = if u.forced_stay {
+                        if has(s_mask_all, u.pos) {
+                            0
+                        } else {
+                            1
+                        }
+                    } else {
+                        let raw_starts = if pinned_walk[wi] != NO_CELL {
+                            bit(pinned_walk[wi])
+                        } else {
+                            u.reach_0
+                        };
+                        if (raw_starts & !occ_now) != 0 {
+                            1
+                        } else if ctx.can_exile_unit(wi) {
+                            2
+                        } else {
+                            needs_full_s_mask = true;
+                            3
+                        }
+                    };
+                    unm_sig |= code << (2 * i);
+                }
+            }
+            let rel_s_mask: Bb = if needs_full_s_mask {
+                s_mask_all
+            } else if ctx.allow_spawn && c_repo > 0 {
+                if c_repo <= 4 {
+                    let mut zone = s_bb_t;
+                    for _ in 0..c_repo {
+                        zone |= dilate(zone) & inter_pass;
+                    }
+                    s_mask_all & (zone & !s_bb_t)
+                } else {
+                    s_mask_all
+                }
+            } else {
+                0
+            };
+            let key = TypeSolKey {
+                ctx_id: ctx.ctx_id,
+                utype: utype.0,
+                is_complete,
+                weights: *weights,
+                s_bb_t,
+                perm_occ,
+                pinned_t,
+                cover_free_fixed: if ctx.allow_spawn { cover.free_fixed } else { 0 },
+                cover_free_all: if ctx.allow_spawn { cover.free_all } else { 0 },
+                cover_adj_grant: if ctx.allow_spawn && can_adj {
+                    cover.adj_grant
+                } else {
+                    0
+                },
+                cover_far_grant: if ctx.allow_spawn && can_far {
+                    cover.far_grant
+                } else {
+                    0
+                },
+                cover_raise_d1: if can_raise { cover.raise_d1 } else { 0 },
+                cover_raise_d2: if can_raise && can_far {
+                    cover.raise_d2
+                } else {
+                    0
+                },
+                unm_sig,
+                rel_s_mask,
+            };
+            let idx = hash_type_sol_key(&key);
+            if let Some(hit) = TYPE_SOL_CACHE.with(|cell| {
+                let cache = cell.borrow();
+                if let Some(Some((ck, cv))) = cache.get(idx) {
+                    if *ck == key {
+                        return Some(cv.clone());
+                    }
+                }
+                None
+            }) {
+                return hit;
+            }
+            Some((idx, key))
+        }
+    } else {
+        None
+    };
 
     // Graph layout:
     // 0 = SRC
@@ -2378,26 +3065,21 @@ fn solve_single_type(
         return None;
     }
 
-    let mut mcmf = MiniMcmf::new(n_nodes);
+    const M_FORCE: i32 = 10_000_000;
 
-    // Count how many existing units could blink-bounce to expand `TypeSupply` capacity if needed.
-    let mut blink_pot = 0u8;
-    for &wi in w_indices {
-        let u = &ctx.units[wi];
-        if u.has_blink && !u.exhausted && ctx.can_exile_unit(wi) && !u.forced_stay {
-            blink_pot = blink_pot.saturating_add(1);
+    let result: Option<TypeSolution> = MCMF_SCRATCH.with(|cell| {
+        let mut mcmf = cell.borrow_mut();
+        mcmf.reset(n_nodes);
+
+        // Existing unit supplies: SRC -> U(i) (cap 1, forced with `-M_FORCE`, edge index `2 * i`).
+        for i in 0..nw {
+            mcmf.add_edge(src, u_base + i, 1, -M_FORCE, FlowTag::None);
         }
-    }
 
-    // Existing unit supplies: SRC -> U(i) (cap 1).
-    for i in 0..nw {
-        mcmf.add_edge(src, u_base + i, 1, 0, FlowTag::None);
-    }
-
-    // Target hex demands: H(j) -> SNK (cap 1).
-    for j in 0..ns {
-        mcmf.add_edge(h_base + j, snk, 1, 0, FlowTag::None);
-    }
+        // Target hex demands: H(j) -> SNK (cap 1, forced with `-M_FORCE`, edge index `2 * (nw + j)`).
+        for j in 0..ns {
+            mcmf.add_edge(h_base + j, snk, 1, -M_FORCE, FlowTag::None);
+        }
 
     // Fresh spawn supplies: SRC -> TypeSupply (Reinf then Buy).
     if ctx.allow_spawn && ns > 0 {
@@ -2424,7 +3106,8 @@ fn solve_single_type(
 
     // Edges from each existing unit `wi` to target hexes `h` (walk / shift / blink-respawn) and UnmatchedSink.
     let mut non_forced_unmatched_cap = 0u8;
-    for (i, &wi) in w_indices.iter().enumerate() {
+    for (i, &wi_u8) in w_indices.iter().enumerate() {
+        let wi = wi_u8 as usize;
         let u = &ctx.units[wi];
         let raw_starts = if pinned_walk[wi] != NO_CELL {
             bit(pinned_walk[wi])
@@ -2437,11 +3120,18 @@ fn solve_single_type(
 
         for (j, &h) in s_hexes.iter().enumerate() {
             if has(raw_starts, h) {
+                // Strictly prefer an immobile unit staying on its own hex over another same-type
+                // unit walking onto that immobile unit's hex (prevents Phase-A walk deadlocks!).
+                let walk_cost = if h == u.pos && u.reach_0 == bit(u.pos) {
+                    -1
+                } else {
+                    0
+                };
                 mcmf.add_edge(
                     u_base + i,
                     h_base + j,
                     1,
-                    0,
+                    walk_cost,
                     FlowTag::Walk {
                         unit: wi as u8,
                         dest: h,
@@ -2455,8 +3145,17 @@ fn solve_single_type(
                         let max_ret = if u.attacked { steps.min(c_retreat) } else { 0 };
                         let min_repo = steps - max_ret;
                         if min_repo <= c_repo {
+                            // Prefer shifting directly from `u.pos` (0 walk!) over walking onto
+                            // another hex (which may be occupied by an immobile same-type unit).
+                            let needs_walk = if steps == 1 {
+                                !has(dilate(bit(u.pos)), h)
+                            } else {
+                                min_shift_dist(bit(u.pos), h, steps, u.enter_bb, u_inter_pass)
+                                    != Some(steps)
+                            };
                             let c = i32::from(max_ret) * weights.w_retreat
-                                + i32::from(min_repo) * weights.w_repo;
+                                + i32::from(min_repo) * weights.w_repo
+                                + i32::from(needs_walk);
                             mcmf.add_edge(
                                 u_base + i,
                                 h_base + j,
@@ -2845,62 +3544,27 @@ fn solve_single_type(
     // - ZERO negative cycles (DAG from SRC -> {U, Spawn} -> {H, unm_snk} -> SNK)!
     // THAT IS TEXTBOOK-PERFECT!
 
-    let _ = blink_pot;
     if non_forced_unmatched_cap > 0 {
         mcmf.add_edge(unm_snk, snk, non_forced_unmatched_cap, 0, FlowTag::None);
     }
 
-    // Apply `-M_FORCE` to `SRC -> U(i)` and `H(j) -> SNK` edges we already added!
-    const M_FORCE: i32 = 10_000_000;
-    for ei in (0..mcmf.edges.len()).step_by(2) {
-        let to = mcmf.edges[ei].to as usize;
-        let rev = mcmf.edges[ei].rev as usize;
-        let from = mcmf.edges[rev].to as usize;
-        if (from == src && to >= u_base && to < h_base)
-            || (from >= h_base && from < unm_snk && to == snk)
-        {
-            mcmf.edges[ei].cost -= M_FORCE;
-            mcmf.edges[rev].cost += M_FORCE;
-        }
-    }
-
     mcmf.push_negative_cost_flows(src, snk, nw + ns + 2);
 
-    // Verify ALL `nw` existing units AND ALL `ns` target hexes are saturated!
+    // Verify ALL `nw` existing units AND ALL `ns` target hexes are saturated in O(nw + ns)!
     for i in 0..nw {
-        let mut sat = false;
-        let mut e = mcmf.head[src];
-        while e != u32::MAX {
-            let fe = mcmf.edges[e as usize];
-            if fe.to as usize == u_base + i && fe.cap == 0 {
-                sat = true;
-                break;
-            }
-            e = mcmf.next[e as usize];
-        }
-        if !sat {
+        if mcmf.edges[2 * i].cap != 0 {
             return None;
         }
     }
     for j in 0..ns {
-        let mut sat = false;
-        let mut e = mcmf.head[h_base + j];
-        while e != u32::MAX {
-            let fe = mcmf.edges[e as usize];
-            if fe.to as usize == snk && fe.cap == 0 {
-                sat = true;
-                break;
-            }
-            e = mcmf.next[e as usize];
-        }
-        if !sat {
+        if mcmf.edges[2 * (nw + j)].cap != 0 {
             return None;
         }
     }
 
     // Decode flow into `TypeSolution`.
-    let mut unit_actions = Vec::with_capacity(nw);
-    let mut fresh_spawns = Vec::with_capacity(ns);
+    let mut unit_actions = SmallList::new((0, UnitChoice::UncommittedStay));
+    let mut fresh_spawns = SmallList::new(FreshNeed::EMPTY);
     let mut repo_steps = 0u8;
     let mut retreat_steps = 0u8;
     let mut adj_grants = 0u8;
@@ -2919,7 +3583,7 @@ fn solve_single_type(
         match fe.tag {
             FlowTag::None => {}
             FlowTag::Walk { unit, dest } => {
-                unit_actions.push((unit as usize, UnitChoice::Walk(dest)));
+                unit_actions.push((unit, UnitChoice::Walk(dest)));
             }
             FlowTag::Shift {
                 unit,
@@ -2931,7 +3595,7 @@ fn solve_single_type(
                 repo_steps = repo_steps.saturating_add(repos);
                 retreat_steps = retreat_steps.saturating_add(retreats);
                 unit_actions.push((
-                    unit as usize,
+                    unit,
                     UnitChoice::Shift {
                         dest,
                         steps,
@@ -2958,7 +3622,7 @@ fn solve_single_type(
                 if ctx.units[wi].base_minion_idx < 32 {
                     exiled_mask_t |= 1u32 << ctx.units[wi].base_minion_idx;
                 }
-                unit_actions.push((wi, UnitChoice::BlinkRespawn));
+                unit_actions.push((unit, UnitChoice::BlinkRespawn));
                 fresh_spawns.push(FreshNeed {
                     dest,
                     spawn_hex,
@@ -2966,7 +3630,7 @@ fn solve_single_type(
                     is_raise: false,
                     raise_dist2: false,
                     repo_steps: rk,
-                    from_blink_unit: Some(wi),
+                    from_blink_unit: unit,
                 });
             }
             FlowTag::FreshSpawn {
@@ -2989,7 +3653,7 @@ fn solve_single_type(
                     is_raise: false,
                     raise_dist2: false,
                     repo_steps: rk,
-                    from_blink_unit: None,
+                    from_blink_unit: NO_CELL,
                 });
             }
             FlowTag::RaiseZombie {
@@ -3016,7 +3680,7 @@ fn solve_single_type(
                     is_raise: true,
                     raise_dist2: dist2,
                     repo_steps: rk,
-                    from_blink_unit: None,
+                    from_blink_unit: NO_CELL,
                 });
             }
             FlowTag::Exile { unit, blink_bounce } => {
@@ -3027,7 +3691,7 @@ fn solve_single_type(
                 if ctx.units[wi].base_minion_idx < 32 {
                     exiled_mask_t |= 1u32 << ctx.units[wi].base_minion_idx;
                 }
-                unit_actions.push((wi, UnitChoice::Exile { blink_bounce }));
+                unit_actions.push((unit, UnitChoice::Exile { blink_bounce }));
             }
             FlowTag::UncommittedStay { unit, shift_out } => {
                 let wi = unit as usize;
@@ -3040,7 +3704,7 @@ fn solve_single_type(
                         repo_steps = repo_steps.saturating_add(shift_out);
                     }
                 }
-                unit_actions.push((wi, UnitChoice::UncommittedStay));
+                unit_actions.push((unit, UnitChoice::UncommittedStay));
             }
         }
     }
@@ -3057,20 +3721,61 @@ fn solve_single_type(
     }
     let reinf_after = total_r - use_r;
 
-    Some(TypeSolution {
-        utype,
-        unit_actions,
-        fresh_spawns,
-        repo_steps,
-        retreat_steps,
-        adj_grants,
-        far_grants,
-        raise_d1,
-        raise_d2,
-        gold_spent,
-        reinf_after,
-        exiled_mask_t,
-    })
+        Some(TypeSolution {
+            utype,
+            unit_actions,
+            fresh_spawns,
+            repo_steps,
+            retreat_steps,
+            adj_grants,
+            far_grants,
+            raise_d1,
+            raise_d2,
+            gold_spent,
+            reinf_after,
+            exiled_mask_t,
+        })
+    });
+
+    if let Some((idx, key)) = cache_key {
+        TYPE_SOL_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.is_empty() {
+                cache.resize(TYPE_SOL_CACHE_SIZE, None);
+            }
+            cache[idx] = Some((key, result.clone()));
+        });
+    }
+    result
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompileOutcome {
+    Ok,
+    BudgetExceeded,
+    Failed,
+}
+
+struct CompileScratch {
+    existing: Vec<ExistingPlan>,
+    all_fresh_needs: Vec<(Unit, FreshNeed)>,
+    adj_indices: Vec<usize>,
+    fresh_plans: Vec<FreshSpawnPlan>,
+}
+
+impl CompileScratch {
+    const fn new() -> Self {
+        Self {
+            existing: Vec::new(),
+            all_fresh_needs: Vec::new(),
+            adj_indices: Vec::new(),
+            fresh_plans: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static COMPILE_SCRATCH: RefCell<CompileScratch> = const { RefCell::new(CompileScratch::new()) };
 }
 
 // ── Building Concrete `PcbPlan` from Per-Type Solutions ───────────────────────
@@ -3089,8 +3794,9 @@ fn build_and_compile_plans(
     s_mask_all: Bb,
     is_complete: bool,
     enumerate_all_splits: bool,
+    emit_mode: EmitMode,
     out: &mut Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>,
-) -> bool {
+) -> CompileOutcome {
     let n_exist = ctx.units.len();
 
     // Check aggregate budgets quickly first.
@@ -3121,7 +3827,7 @@ fn build_and_compile_plans(
         || sum_adj.saturating_add(sum_far) > ctx.budget.c_lesser.saturating_add(ctx.budget.c_far)
         || eff_repo > ctx.budget.c_repo
     {
-        return false;
+        return CompileOutcome::BudgetExceeded;
     }
     let min_far_total = sum_far.saturating_add(sum_adj.saturating_sub(ctx.budget.c_lesser));
     let min_phi = n_spawn_cards
@@ -3129,20 +3835,31 @@ fn build_and_compile_plans(
         .saturating_add(min_far_total)
         .saturating_add(sum_raise);
     if min_phi > ctx.budget.phi_budget {
-        return false;
+        return CompileOutcome::BudgetExceeded;
     }
 
-    // Build initial `existing` walk hexes and shift plans.
-    let mut existing: Vec<ExistingPlan> = (0..n_exist)
-        .map(|i| ExistingPlan {
-            walk_hex: ctx.units[i].pos,
-            pre_shifts: SmallPath::default(),
-            post_shifts: SmallPath::default(),
-            exiled: false,
-            blink_bounced: false,
-            uncommitted: false,
-        })
-        .collect();
+    // Reuse thread-local scratch buffers so `pcb_feasible` does ZERO heap allocations here!
+    COMPILE_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.existing.clear();
+        for i in 0..n_exist {
+            sc.existing.push(ExistingPlan {
+                walk_hex: ctx.units[i].pos,
+                pre_shifts: SmallPath::default(),
+                post_shifts: SmallPath::default(),
+                exiled: false,
+                blink_bounced: false,
+                uncommitted: false,
+            });
+        }
+        sc.all_fresh_needs.clear();
+        sc.adj_indices.clear();
+        let CompileScratch {
+            existing,
+            all_fresh_needs,
+            adj_indices,
+            fresh_plans,
+        } = &mut *sc;
 
     if let Some(ni) = ctx.necro_idx {
         existing[ni].walk_hex = if necro_final != NO_CELL {
@@ -3157,22 +3874,16 @@ fn build_and_compile_plans(
     if necro_final != NO_CELL {
         perm_occ |= bit(necro_final);
     }
-    let mut attacked_shift_units: Vec<usize> = Vec::new();
-    let mut all_fresh_needs: Vec<(Unit, FreshNeed)> = Vec::new();
 
     for ts in type_sols {
-        for &(wi, choice) in &ts.unit_actions {
+        for &(wi_u8, choice) in ts.unit_actions.as_slice() {
+            let wi = wi_u8 as usize;
             match choice {
                 UnitChoice::Walk(dest) => {
                     existing[wi].walk_hex = dest;
                     perm_occ |= bit(dest);
                 }
-                UnitChoice::Shift { dest, .. } => {
-                    if ctx.units[wi].attacked {
-                        attacked_shift_units.push(wi);
-                    }
-                    let _ = dest;
-                }
+                UnitChoice::Shift { .. } => {}
                 UnitChoice::BlinkRespawn => {
                     existing[wi].exiled = true;
                     existing[wi].blink_bounced = true;
@@ -3195,7 +3906,7 @@ fn build_and_compile_plans(
                 }
             }
         }
-        for &fn_need in &ts.fresh_spawns {
+        for &fn_need in ts.fresh_spawns.as_slice() {
             all_fresh_needs.push((ts.utype, fn_need));
         }
     }
@@ -3249,7 +3960,7 @@ fn build_and_compile_plans(
                             existing[i].blink_bounced =
                                 ctx.units[i].has_blink && !ctx.units[i].exhausted;
                         } else {
-                            return false;
+                            return CompileOutcome::Failed;
                         }
                     }
                 }
@@ -3264,7 +3975,8 @@ fn build_and_compile_plans(
     // uncommitted units in Phase A!).
     let mut used_walk_hexes = claimed_walks;
     for ts in type_sols {
-        for &(wi, choice) in &ts.unit_actions {
+        for &(wi_u8, choice) in ts.unit_actions.as_slice() {
+            let wi = wi_u8 as usize;
             if let UnitChoice::Shift {
                 dest,
                 steps,
@@ -3299,7 +4011,7 @@ fn build_and_compile_plans(
                 });
                 let (wh, path) = match found {
                     Some(x) => x,
-                    None => return false,
+                    None => return CompileOutcome::Failed,
                 };
                 existing[wi].walk_hex = wh;
                 used_walk_hexes |= bit(wh);
@@ -3311,7 +4023,7 @@ fn build_and_compile_plans(
                         rem_ret -= 1;
                     }
                     if !existing[wi].pre_shifts.push(cur, nxt, use_r) {
-                        return false;
+                        return CompileOutcome::Failed;
                     }
                     cur = nxt;
                 }
@@ -3319,14 +4031,13 @@ fn build_and_compile_plans(
         }
     }
     if !is_complete {
-        relocate_uncommitted_conflicts(ctx, &mut existing, necro_final, s_mask_all);
+        relocate_uncommitted_conflicts(ctx, existing, necro_final, s_mask_all);
     }
 
     // Now we have concrete `walk_hex` for every existing unit!
     // Check if any fresh spawn needs a concrete anchor at these `walk_hex`es.
     // Assign anchors + concrete post-spawn shift paths for each fresh spawn.
     // For Pareto enumeration, also loop over valid `use_lesser` and `use_retreat` splits!
-    let mut adj_indices: Vec<usize> = Vec::new();
     for (idx, &(_, ref fn_need)) in all_fresh_needs.iter().enumerate() {
         if !fn_need.is_raise && fn_need.cover == CoverClass::AdjGrant {
             adj_indices.push(idx);
@@ -3355,7 +4066,10 @@ fn build_and_compile_plans(
         max_ret_split
     };
 
+    let single_split = min_lesser == max_lesser && min_ret_split == max_ret_split;
     let mut any_ok = false;
+    let emit_moves = emit_mode == EmitMode::FullWithMoves;
+    let need_plan = emit_mode != EmitMode::FeasibleOnly || ctx.virtual_portal_subctx;
 
     for use_lesser in (min_lesser..=max_lesser).rev() {
         let extra_far = adj_indices.len() - use_lesser;
@@ -3382,8 +4096,12 @@ fn build_and_compile_plans(
                 continue;
             }
 
-            // Re-tag retreat vs repo on attacked units for this split.
-            let mut ex_cur = existing.clone();
+            // Re-tag retreat vs repo on attacked units for this split (move scratch without cloning on single split!).
+            let mut ex_cur = if single_split {
+                take(existing)
+            } else {
+                existing.clone()
+            };
             let mut rem_r = use_retreat;
             for i in 0..n_exist {
                 if ctx.units[i].attacked {
@@ -3407,12 +4125,16 @@ fn build_and_compile_plans(
                     walk_targets_bb |= bit(wh);
                 }
             }
-            let mut fresh_plans: Vec<FreshSpawnPlan> = Vec::with_capacity(all_fresh_needs.len());
+            fresh_plans.clear();
             let mut adj_seen = 0usize;
             let mut anchors_ok = true;
-            for &(utype, ref fn_need) in &all_fresh_needs {
+            for &(utype, ref fn_need) in all_fresh_needs.iter() {
                 let hsp = fn_need.spawn_hex;
-                let excl = fn_need.from_blink_unit;
+                let excl = if fn_need.from_blink_unit == NO_CELL {
+                    None
+                } else {
+                    Some(fn_need.from_blink_unit as usize)
+                };
                 let mut pre_walk_raise = false;
                 let (cover_kind, anchor_unit) = if fn_need.is_raise {
                     if fn_need.raise_dist2 {
@@ -3611,6 +4333,9 @@ fn build_and_compile_plans(
                 });
             }
             if !anchors_ok {
+                if single_split {
+                    *existing = ex_cur;
+                }
                 continue;
             }
 
@@ -3618,17 +4343,24 @@ fn build_and_compile_plans(
                 necro_final,
                 spawn_grant_mask,
                 existing: ex_cur,
-                fresh: fresh_plans,
+                fresh: take(fresh_plans),
                 portals: Vec::new(),
                 mid_shifts: Vec::new(),
             };
 
-            match compile_plan_to_moves(ctx, &plan, expected_spawns, is_complete) {
+            match compile_plan_to_moves(ctx, &plan, expected_spawns, is_complete, emit_moves) {
                 Ok((moves, real)) => {
-                    out.push((real, plan, moves));
+                    if need_plan {
+                        out.push((real, plan, moves));
+                    } else {
+                        if single_split {
+                            *existing = plan.existing;
+                        }
+                        *fresh_plans = plan.fresh;
+                    }
                     any_ok = true;
                     if !enumerate_all_splits {
-                        return true;
+                        return CompileOutcome::Ok;
                     }
                 }
                 Err(_) => {
@@ -3636,13 +4368,21 @@ fn build_and_compile_plans(
                     let mut rescued = false;
                     if try_break_shift_cycle(ctx, &mut plan, perm_occ) {
                         if let Ok((moves, real)) =
-                            compile_plan_to_moves(ctx, &plan, expected_spawns, is_complete)
+                            compile_plan_to_moves(ctx, &plan, expected_spawns, is_complete, emit_moves)
                         {
-                            out.push((real, plan.clone(), moves));
+                            if need_plan {
+                                out.push((real, plan.clone(), moves));
+                            }
                             any_ok = true;
                             rescued = true;
                             if !enumerate_all_splits {
-                                return true;
+                                if !need_plan {
+                                    if single_split {
+                                        *existing = plan.existing;
+                                    }
+                                    *fresh_plans = plan.fresh;
+                                }
+                                return CompileOutcome::Ok;
                             }
                         }
                     }
@@ -3655,13 +4395,23 @@ fn build_and_compile_plans(
                             plan,
                             Vec::new(),
                         ));
+                    } else {
+                        if single_split {
+                            *existing = plan.existing;
+                        }
+                        *fresh_plans = plan.fresh;
                     }
                 }
             }
         }
     }
 
-    any_ok
+    if any_ok {
+        CompileOutcome::Ok
+    } else {
+        CompileOutcome::Failed
+    }
+    })
 }
 
 /// Choose the best existing ready unit to anchor a spawn of `kind` at `spawn_hex`,
@@ -3808,11 +4558,27 @@ fn try_break_shift_cycle(ctx: &PcbCtx, plan: &mut PcbPlan, perm_occ: Bb) -> bool
 
 // ── Zero-Portal Solver (Anchor-Outer-Loop + Multi-Profile + Anchor Refinement) ─
 
-fn build_weight_profiles(ctx: &PcbCtx, full_pareto: bool) -> Vec<MatchWeights> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileKind {
+    Default,
+    GoldTight,
+    PhiTight,
+    NoRepoOnly,
+    NoRepoGold,
+    NoGrant,
+    NoFar,
+    NoRaise,
+    CantripMax,
+    NoBlink,
+    CapRepo1,
+    Other,
+}
+
+fn build_weight_profiles(ctx: &PcbCtx, full_pareto: bool) -> Vec<(ProfileKind, MatchWeights)> {
     let c_repo = ctx.budget.c_repo;
     let mut profs = Vec::with_capacity(if full_pareto { 24 } else { 9 });
     // Profile 0: default fast (minimizes Φ, cards, gold, reinf).
-    profs.push(MatchWeights::default_fast(c_repo));
+    profs.push((ProfileKind::Default, MatchWeights::default_fast(c_repo)));
     if !ctx.budget.has_any_cat3() && !full_pareto {
         return profs;
     }
@@ -3822,7 +4588,7 @@ fn build_weight_profiles(ctx: &PcbCtx, full_pareto: bool) -> Vec<MatchWeights> {
     p_gold.w_gold_per_unit = 3000;
     p_gold.w_raise_d1 = 200;
     p_gold.w_repo = 400;
-    profs.push(p_gold);
+    profs.push((ProfileKind::GoldTight, p_gold));
 
     // Profile 2: phi-tight (heavily penalize non-cantrips, prefer cantrips / gold / reinf).
     let mut p_phi = MatchWeights::default_fast(c_repo);
@@ -3832,14 +4598,14 @@ fn build_weight_profiles(ctx: &PcbCtx, full_pareto: bool) -> Vec<MatchWeights> {
     p_phi.w_raise_d2 = 10000;
     p_phi.w_retreat = 50;
     p_phi.w_adj_grant = 50;
-    profs.push(p_phi);
+    profs.push((ProfileKind::PhiTight, p_phi));
 
     // Profile 3: repo-tight (forbid or heavily penalize repo, prefer grants / retreat / gold).
     if c_repo > 0 {
         let mut p_norepo = MatchWeights::default_fast(0);
-        profs.push(p_norepo);
+        profs.push((ProfileKind::NoRepoOnly, p_norepo));
         p_norepo.w_gold_per_unit = 2000;
-        profs.push(p_norepo);
+        profs.push((ProfileKind::NoRepoGold, p_norepo));
     }
 
     // Profile 4: grant-tight (forbid adj/far grants, prefer repo / retreat / raise).
@@ -3847,67 +4613,77 @@ fn build_weight_profiles(ctx: &PcbCtx, full_pareto: bool) -> Vec<MatchWeights> {
         let mut p_nogrant = MatchWeights::default_fast(c_repo);
         p_nogrant.allow_adj = false;
         p_nogrant.allow_far = false;
-        profs.push(p_nogrant);
+        profs.push((ProfileKind::NoGrant, p_nogrant));
+        if c_repo > 0 {
+            // Soft grant-tight: prefer `Reposition` over consuming `LesserSpawn`/`Farspawn`
+            // so a hex that only has grant cover doesn't starve alongside a repo-reachable hex.
+            let mut p_repo_over_grant = MatchWeights::default_fast(c_repo);
+            p_repo_over_grant.w_repo = 200;
+            p_repo_over_grant.w_adj_grant = 1500;
+            p_repo_over_grant.w_far_grant = 2500;
+            profs.push((ProfileKind::Other, p_repo_over_grant));
+        }
     }
 
     // Profile 5: far-tight (forbid far grants, allow adj + repo).
     if ctx.budget.c_far > 0 {
         let mut p_nofar = MatchWeights::default_fast(c_repo);
         p_nofar.allow_far = false;
-        profs.push(p_nofar);
+        profs.push((ProfileKind::NoFar, p_nofar));
     }
 
     // Profile 6: raise-tight (forbid RaiseZombie, prefer Buy/Reinf).
     if ctx.budget.c_raise > 0 {
         let mut p_noraise = MatchWeights::default_fast(c_repo);
         p_noraise.allow_raise = false;
-        profs.push(p_noraise);
+        profs.push((ProfileKind::NoRaise, p_noraise));
     }
 
-    // Profile 7: reinf-preserving (prefer shifts / RaiseZombie / Buy over spending reinf).
-    let mut p_reinf = MatchWeights::default_fast(c_repo);
-    p_reinf.w_reinf = 4000;
-    p_reinf.w_gold_per_unit = 100;
-    p_reinf.w_repo = 300;
-    p_reinf.w_retreat = 100;
-    p_reinf.w_raise_d1 = 200;
-    profs.push(p_reinf);
-
-    // Profile 8: cantrip-maximizing (prefer Retreat / LesserSpawn over 0-card walk? No, over Repo/Buy).
+    // Profile 7: cantrip-maximizing (prefer Retreat / LesserSpawn over Repo/Buy).
     if ctx.budget.c_retreat > 0 || ctx.budget.c_lesser > 0 {
         let mut p_cant = MatchWeights::default_fast(c_repo);
         p_cant.w_retreat = 10;
         p_cant.w_adj_grant = 10;
         p_cant.w_gold_per_unit = 500;
-        profs.push(p_cant);
+        profs.push((ProfileKind::CantripMax, p_cant));
     }
 
     if full_pareto {
+        // Reinf-preserving (prefer shifts / RaiseZombie / Buy over spending reinf; per-type
+        // reinforcements never cause cross-type infeasibility in `!full_pareto` mode).
+        let mut p_reinf = MatchWeights::default_fast(c_repo);
+        p_reinf.w_reinf = 4000;
+        p_reinf.w_gold_per_unit = 100;
+        p_reinf.w_repo = 300;
+        p_reinf.w_retreat = 100;
+        p_reinf.w_raise_d1 = 200;
+        profs.push((ProfileKind::Other, p_reinf));
+
         // Extra profiles to capture every Pareto corner:
         // (a) No blink-respawn (preserve existing walk/shift or buy instead of blink exile).
         let mut p_noblink = MatchWeights::default_fast(c_repo);
         p_noblink.allow_blink_respawn = false;
-        profs.push(p_noblink);
+        profs.push((ProfileKind::NoBlink, p_noblink));
 
         // (b) Prefer exile+respawn-from-reinf over shifting (Opus B3 card-vs-reinf trade-off!).
         let mut p_ex_reinf = MatchWeights::default_fast(0);
         p_ex_reinf.w_reinf = 10;
         p_ex_reinf.w_gold_per_unit = 10;
-        profs.push(p_ex_reinf);
+        profs.push((ProfileKind::Other, p_ex_reinf));
 
         // (c) Prefer shifting over spending reinf (other side of Opus B3 trade-off!).
         let mut p_sh_reinf = MatchWeights::default_fast(c_repo);
         p_sh_reinf.w_reinf = 5000;
         p_sh_reinf.w_repo = 50;
         p_sh_reinf.w_retreat = 20;
-        profs.push(p_sh_reinf);
+        profs.push((ProfileKind::Other, p_sh_reinf));
 
         // (d) Cap repo at 1 if c_repo >= 2.
         if c_repo >= 2 {
             let mut p_r1 = MatchWeights::default_fast(1);
-            profs.push(p_r1);
+            profs.push((ProfileKind::CapRepo1, p_r1));
             p_r1.w_gold_per_unit = 2000;
-            profs.push(p_r1);
+            profs.push((ProfileKind::Other, p_r1));
         }
 
         // (e) Prefer RaiseZombie over Reinf & Buy (`Z` free raise saves reinf!).
@@ -3917,7 +4693,7 @@ fn build_weight_profiles(ctx: &PcbCtx, full_pareto: bool) -> Vec<MatchWeights> {
             p_rz.w_raise_d2 = 500;
             p_rz.w_reinf = 2000;
             p_rz.w_gold_per_unit = 2000;
-            profs.push(p_rz);
+            profs.push((ProfileKind::Other, p_rz));
         }
     }
     profs
@@ -4140,20 +4916,140 @@ fn build_spawn_anchor_subsets(
     out
 }
 
+/// Try exact anchor-pinning refinement on the first uncovered fresh spawn in `ref_sols`.
+#[allow(clippy::too_many_arguments)]
+fn try_anchor_pinning_refinement(
+    ctx: &PcbCtx,
+    necro_final: u8,
+    spawn_grant_mask: u128,
+    groups: &TypeGroups,
+    expected_spawns: &[u8; NUM_CELLS],
+    s_mask_all: Bb,
+    is_complete: bool,
+    full_pareto: bool,
+    emit_mode: EmitMode,
+    pinned_walk: &[u8; MAX_UNITS],
+    fixed_pos: &[u8; MAX_UNITS],
+    perm_occ: Bb,
+    ref_sols: &[TypeSolution],
+    refine_depth: u8,
+    seen_pins: &mut Vec<u64>,
+    rem_subsolves: &mut u32,
+    out: &mut Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>,
+) -> bool {
+    let Some((uncov_hsp, _uncov_cover, is_raise, raise_dist2)) =
+        find_first_uncovered_spawn(ctx, ref_sols, fixed_pos, spawn_grant_mask, necro_final)
+    else {
+        return false;
+    };
+    let max_try = if full_pareto {
+        12usize
+    } else if refine_depth >= 2 {
+        8usize
+    } else {
+        4usize
+    };
+    let mut any_ok = false;
+    let mut tried = 0usize;
+    for (wi, u) in ctx.units.iter().enumerate() {
+        if *rem_subsolves == 0 || tried >= max_try {
+            break;
+        }
+        if u.is_necro
+            || u.exhausted
+            || fixed_pos[wi] != NO_CELL
+            || pinned_walk[wi] != NO_CELL
+        {
+            continue;
+        }
+        let is_free_sp = u.native_spawn || ((spawn_grant_mask & (1u128 << wi)) != 0);
+        let can_d2 = if is_raise {
+            raise_dist2 && u.banner_ok
+        } else {
+            ctx.budget.c_far > 0 && ctx.budget.phi_budget > 0 && u.banner_ok
+        };
+        let can_d1 = if is_raise {
+            !raise_dist2
+        } else {
+            is_free_sp
+                || (u.banner_ok
+                    && (ctx.budget.c_lesser > 0
+                        || (ctx.budget.c_far > 0 && ctx.budget.phi_budget > 0)))
+        };
+        if !can_d1 && !can_d2 {
+            continue;
+        }
+        let ring = if can_d2 && can_d1 {
+            REACH_BALL[uncov_hsp as usize][2] & !bit(uncov_hsp)
+        } else if can_d2 {
+            REACH_BALL[uncov_hsp as usize][2] & !REACH_BALL[uncov_hsp as usize][1]
+        } else {
+            dilate(bit(uncov_hsp))
+        };
+        let cands = (u.reach_0 & ring) & !perm_occ;
+        if cands == 0 {
+            continue;
+        }
+        let st_bb = groups.s_bb[u.utype.index()];
+        for pass_bb in [cands & st_bb, cands & !st_bb] {
+            for ah in cells(pass_bb) {
+                if *rem_subsolves == 0 || tried >= max_try {
+                    break;
+                }
+                let mut next_pin = *pinned_walk;
+                next_pin[wi] = ah;
+                let pin_key = pack_pinned_walk_key(&next_pin);
+                if seen_pins.contains(&pin_key) {
+                    continue;
+                }
+                seen_pins.push(pin_key);
+                tried += 1;
+                if solve_zero_portal_fixed(
+                    ctx,
+                    necro_final,
+                    spawn_grant_mask,
+                    groups,
+                    expected_spawns,
+                    s_mask_all,
+                    is_complete,
+                    full_pareto,
+                    emit_mode,
+                    &next_pin,
+                    Some(wi),
+                    refine_depth - 1,
+                    true,
+                    seen_pins,
+                    rem_subsolves,
+                    out,
+                ) {
+                    any_ok = true;
+                    if !full_pareto {
+                        return true;
+                    }
+                }
+            }
+            if *rem_subsolves == 0 || tried >= max_try {
+                break;
+            }
+        }
+    }
+    any_ok
+}
+
 /// Core 0-portal solver for a fixed `(necro_final, spawn_grant_mask)`.
 #[allow(clippy::too_many_arguments)]
 fn solve_zero_portal_fixed(
     ctx: &PcbCtx,
     necro_final: u8,
     spawn_grant_mask: u128,
-    active_types: &[Unit],
-    w_by_type: &[Vec<usize>; NUM_UNITS],
-    s_by_type: &[Vec<u8>; NUM_UNITS],
+    groups: &TypeGroups,
     expected_spawns: &[u8; NUM_CELLS],
     s_mask_all: Bb,
     is_complete: bool,
     full_pareto: bool,
+    emit_mode: EmitMode,
     pinned_walk: &[u8; MAX_UNITS],
+    just_pinned_unit: Option<usize>,
     refine_depth: u8,
     is_refined: bool,
     seen_pins: &mut Vec<u64>,
@@ -4163,7 +5059,8 @@ fn solve_zero_portal_fixed(
     if *rem_subsolves == 0 {
         return false;
     }
-    let n_exist = ctx.units.len();
+    let active_types = groups.active_types();
+    let n_active = active_types.len();
 
     // Compute `fixed_pos` and exact `opt_reach` for each existing unit.
     let mut fixed_pos = [NO_CELL; MAX_UNITS];
@@ -4191,9 +5088,7 @@ fn solve_zero_portal_fixed(
             continue;
         }
         // Tight optimistic reach for `NC` unit `u`.
-        let st_bb: Bb = s_by_type[u.utype.index()]
-            .iter()
-            .fold(0 as Bb, |acc, &c| acc | bit(c));
+        let st_bb = groups.s_bb[u.utype.index()];
         let mut r = u.reach_0 & st_bb;
         let max_sh = ctx.budget.c_repo + if u.attacked { ctx.budget.c_retreat } else { 0 };
         if max_sh > 0 && st_bb != 0 {
@@ -4214,31 +5109,199 @@ fn solve_zero_portal_fixed(
     }
 
     let cover = compute_cover_masks(ctx, spawn_grant_mask, &fixed_pos, &opt_reach, None);
+
+    // Fail-fast type evaluation order: test `just_pinned_unit`'s type first, then types with
+    // target hexes (`ns > 0`), then `ns == 0` types.
+    let mut eval_order = [0usize; NUM_UNITS];
+    let mut ord_len = 0usize;
+    let pinned_ut = just_pinned_unit.map(|wi| ctx.units[wi].utype);
+    if let Some(put) = pinned_ut {
+        for (ti, &ut) in active_types.iter().enumerate() {
+            if ut == put {
+                eval_order[ord_len] = ti;
+                ord_len += 1;
+                break;
+            }
+        }
+    }
+    for (ti, &ut) in active_types.iter().enumerate() {
+        if Some(ut) != pinned_ut && !groups.s_slice(ut).is_empty() {
+            eval_order[ord_len] = ti;
+            ord_len += 1;
+        }
+    }
+    for (ti, &ut) in active_types.iter().enumerate() {
+        if Some(ut) != pinned_ut && groups.s_slice(ut).is_empty() {
+            eval_order[ord_len] = ti;
+            ord_len += 1;
+        }
+    }
+
+    // Fast path: run Profile 0 (`default_fast`) directly with ZERO profile/front/p0 allocations!
+    let p0_weights = MatchWeights::default_fast(ctx.budget.c_repo);
+    let mut p0_sols: Vec<TypeSolution> = Vec::with_capacity(n_active);
+    for &ti in &eval_order[..ord_len] {
+        let ut = active_types[ti];
+        if *rem_subsolves == 0 {
+            return false;
+        }
+        *rem_subsolves -= 1;
+        if let Some(ts) = solve_single_type(
+            ctx,
+            ut,
+            groups.w_slice(ut),
+            groups.s_slice(ut),
+            &cover,
+            spawn_grant_mask,
+            &fixed_pos,
+            &opt_reach,
+            pinned_walk,
+            perm_occ,
+            s_mask_all,
+            is_complete,
+            &p0_weights,
+        ) {
+            p0_sols.push(ts);
+        } else {
+            // Exact pruning: Profile 0 enables a superset of every other profile's edges.
+            return false;
+        }
+    }
+
+    let p0_outcome = build_and_compile_plans(
+        ctx,
+        necro_final,
+        spawn_grant_mask,
+        &p0_sols,
+        pinned_walk,
+        expected_spawns,
+        s_mask_all,
+        is_complete,
+        full_pareto,
+        emit_mode,
+        out,
+    );
+    let mut any_ok = p0_outcome == CompileOutcome::Ok;
+    if any_ok && !full_pareto {
+        return true;
+    }
+
+    // Exact anchor-pinning refinement on Profile 0 failure (when Profile 0 failed due to
+    // `BudgetExceeded`, defer refinement until a budget-feasible secondary profile fails!).
+    if p0_outcome == CompileOutcome::Failed && refine_depth > 0 && *rem_subsolves > 0 {
+        if try_anchor_pinning_refinement(
+            ctx,
+            necro_final,
+            spawn_grant_mask,
+            groups,
+            expected_spawns,
+            s_mask_all,
+            is_complete,
+            full_pareto,
+            emit_mode,
+            pinned_walk,
+            &fixed_pos,
+            perm_occ,
+            &p0_sols,
+            refine_depth,
+            seen_pins,
+            rem_subsolves,
+            out,
+        ) {
+            any_ok = true;
+            if !full_pareto {
+                return true;
+            }
+        }
+    }
+
+    // Only build secondary weight profiles and per-type Pareto fronts if Profile 0 failed or `full_pareto`.
     let mut profiles = build_weight_profiles(ctx, full_pareto);
     if is_refined {
-        // Inside recursive anchor-pinning branches, avoid re-running all ~10-20 profiles!
         let keep = if full_pareto {
             4
         } else if refine_depth == 0 {
-            1
+            if p0_outcome == CompileOutcome::BudgetExceeded {
+                3
+            } else {
+                1
+            }
         } else {
-            2
+            3
         };
         profiles.truncate(keep);
     }
+    if profiles.len() <= 1 || *rem_subsolves == 0 {
+        return any_ok;
+    }
 
-    let mut any_ok = false;
-    // Collect per-type solutions per profile, AND also collect per-type Pareto fronts for
-    // cross-type combination when multiple types compete for shared budgets!
-    let mut type_fronts: Vec<Vec<TypeSolution>> = vec![Vec::new(); active_types.len()];
+    let mut p0_sum_repo = 0u8;
+    let mut p0_sum_adj = 0u8;
+    let mut p0_sum_far = 0u8;
+    let mut p0_sum_raise = 0u8;
+    for ts in &p0_sols {
+        p0_sum_repo = p0_sum_repo.saturating_add(ts.repo_steps);
+        p0_sum_adj = p0_sum_adj.saturating_add(ts.adj_grants);
+        p0_sum_far = p0_sum_far.saturating_add(ts.far_grants);
+        p0_sum_raise = p0_sum_raise
+            .saturating_add(ts.raise_d1)
+            .saturating_add(ts.raise_d2);
+    }
 
-    for (p_idx, prof) in profiles.iter().enumerate() {
+    let mut type_fronts: Vec<Vec<TypeSolution>> = vec![Vec::new(); n_active];
+    for (ord_i, ts) in p0_sols.iter().enumerate() {
+        type_fronts[ord_i].push(ts.clone());
+    }
+
+    let mut fallback_pin_sols: Option<Vec<TypeSolution>> = None;
+    for &(kind, ref prof) in profiles.iter().skip(1) {
         if *rem_subsolves == 0 {
             break;
         }
-        let mut sols = Vec::with_capacity(active_types.len());
+        let skip_profile = match kind {
+            ProfileKind::Default | ProfileKind::Other => false,
+            ProfileKind::NoRepoOnly => p0_sum_repo == 0,
+            ProfileKind::NoGrant => p0_sum_adj == 0 && p0_sum_far == 0,
+            ProfileKind::NoFar => p0_sum_far == 0,
+            ProfileKind::NoRaise => p0_sum_raise == 0,
+            ProfileKind::CapRepo1 => p0_sols.iter().all(|ts| ts.repo_steps <= 1),
+            ProfileKind::NoBlink => p0_sols.iter().all(|ts| {
+                ts.unit_actions
+                    .as_slice()
+                    .iter()
+                    .all(|&(_, ch)| !matches!(ch, UnitChoice::BlinkRespawn))
+            }),
+            ProfileKind::GoldTight
+            | ProfileKind::PhiTight
+            | ProfileKind::NoRepoGold
+            | ProfileKind::CantripMax => false,
+        };
+        if skip_profile {
+            continue;
+        }
+
+        let mut sols = Vec::with_capacity(n_active);
         let mut all_solved = true;
-        for (ti, &ut) in active_types.iter().enumerate() {
+        for (ord_i, &ti) in eval_order[..ord_len].iter().enumerate() {
+            let ut = active_types[ti];
+            let p0_ts = &p0_sols[ord_i];
+            let reuse_p0 = match kind {
+                ProfileKind::NoRepoOnly => p0_ts.repo_steps == 0,
+                ProfileKind::NoGrant => p0_ts.adj_grants == 0 && p0_ts.far_grants == 0,
+                ProfileKind::NoFar => p0_ts.far_grants == 0,
+                ProfileKind::NoRaise => p0_ts.raise_d1 == 0 && p0_ts.raise_d2 == 0,
+                ProfileKind::CapRepo1 => p0_ts.repo_steps <= 1,
+                ProfileKind::NoBlink => p0_ts
+                    .unit_actions
+                    .as_slice()
+                    .iter()
+                    .all(|&(_, ch)| !matches!(ch, UnitChoice::BlinkRespawn)),
+                _ => false,
+            };
+            if reuse_p0 {
+                sols.push(p0_ts.clone());
+                continue;
+            }
             if *rem_subsolves == 0 {
                 all_solved = false;
                 break;
@@ -4247,8 +5310,8 @@ fn solve_zero_portal_fixed(
             if let Some(ts) = solve_single_type(
                 ctx,
                 ut,
-                &w_by_type[ut.index()],
-                &s_by_type[ut.index()],
+                groups.w_slice(ut),
+                groups.s_slice(ut),
                 &cover,
                 spawn_grant_mask,
                 &fixed_pos,
@@ -4259,7 +5322,7 @@ fn solve_zero_portal_fixed(
                 is_complete,
                 prof,
             ) {
-                push_unique_type_sol(&mut type_fronts[ti], &ts);
+                push_unique_type_sol(&mut type_fronts[ord_i], &ts);
                 sols.push(ts);
             } else {
                 all_solved = false;
@@ -4267,16 +5330,10 @@ fn solve_zero_portal_fixed(
             }
         }
         if !all_solved {
-            // Exact pruning: Profile 0 (`default_fast(c_repo)`) enables a superset of every other
-            // profile's edges. If any type has NO saturating flow under Profile 0, no other profile
-            // can possibly solve it either!
-            if p_idx == 0 {
-                break;
-            }
             continue;
         }
 
-        if build_and_compile_plans(
+        match build_and_compile_plans(
             ctx,
             necro_final,
             spawn_grant_mask,
@@ -4286,128 +5343,116 @@ fn solve_zero_portal_fixed(
             s_mask_all,
             is_complete,
             full_pareto,
+            emit_mode,
+            out,
+        ) {
+            CompileOutcome::Ok => {
+                any_ok = true;
+                if !full_pareto {
+                    return true;
+                }
+            }
+            CompileOutcome::Failed => {
+                if p0_outcome == CompileOutcome::BudgetExceeded
+                    && refine_depth > 0
+                    && fallback_pin_sols.is_none()
+                {
+                    fallback_pin_sols = Some(sols);
+                }
+            }
+            CompileOutcome::BudgetExceeded => {}
+        }
+    }
+
+    if (full_pareto || !any_ok)
+        && p0_outcome == CompileOutcome::BudgetExceeded
+        && refine_depth > 0
+        && *rem_subsolves > 0
+    {
+        let ref_sols = fallback_pin_sols.as_deref().unwrap_or(&p0_sols);
+        if try_anchor_pinning_refinement(
+            ctx,
+            necro_final,
+            spawn_grant_mask,
+            groups,
+            expected_spawns,
+            s_mask_all,
+            is_complete,
+            full_pareto,
+            emit_mode,
+            pinned_walk,
+            &fixed_pos,
+            perm_occ,
+            ref_sols,
+            refine_depth,
+            seen_pins,
+            rem_subsolves,
             out,
         ) {
             any_ok = true;
             if !full_pareto {
                 return true;
             }
-        } else if refine_depth > 0 && p_idx == 0 && *rem_subsolves > 0 {
-            // Exact anchor-pinning refinement: if a fresh spawn relied on an optimistic `NC` anchor
-            // that got matched to a different hex, branch on pinning that `NC` anchor's `walk_hex`!
-            if let Some(uncov_hsp) =
-                find_first_uncovered_spawn(ctx, &sols, &fixed_pos, spawn_grant_mask, necro_final)
-            {
-                let max_try = if full_pareto {
-                    12usize
-                } else if refine_depth >= 2 {
-                    8usize
-                } else {
-                    4usize
-                };
-                let mut tried = 0usize;
-                for (wi, u) in ctx.units.iter().enumerate() {
-                    if *rem_subsolves == 0 || tried >= max_try {
-                        break;
-                    }
-                    if u.is_necro
-                        || u.exhausted
-                        || fixed_pos[wi] != NO_CELL
-                        || pinned_walk[wi] != NO_CELL
-                    {
-                        continue;
-                    }
-                    let ring = if ctx.budget.c_far > 0 && u.banner_ok {
-                        REACH_BALL[uncov_hsp as usize][2] & !bit(uncov_hsp)
-                    } else {
-                        dilate(bit(uncov_hsp))
-                    };
-                    let cands = u.reach_0 & ring;
-                    if cands == 0 {
-                        continue;
-                    }
-                    // Prioritize hexes in `s_by_type[u.utype]` first.
-                    let st_bb: Bb = s_by_type[u.utype.index()]
-                        .iter()
-                        .fold(0 as Bb, |acc, &c| acc | bit(c));
-                    for pass_bb in [cands & st_bb, cands & !st_bb] {
-                        for ah in cells(pass_bb) {
-                            if *rem_subsolves == 0 || tried >= max_try {
-                                break;
-                            }
-                            let mut next_pin = *pinned_walk;
-                            next_pin[wi] = ah;
-                            let pin_key = pack_pinned_walk_key(&next_pin);
-                            if seen_pins.contains(&pin_key) {
-                                continue;
-                            }
-                            seen_pins.push(pin_key);
-                            tried += 1;
-                            if solve_zero_portal_fixed(
-                                ctx,
-                                necro_final,
-                                spawn_grant_mask,
-                                active_types,
-                                w_by_type,
-                                s_by_type,
-                                expected_spawns,
-                                s_mask_all,
-                                is_complete,
-                                full_pareto,
-                                &next_pin,
-                                refine_depth - 1,
-                                true,
-                                seen_pins,
-                                rem_subsolves,
-                                out,
-                            ) {
-                                any_ok = true;
-                                if !full_pareto {
-                                    return true;
-                                }
-                            }
-                        }
-                        if *rem_subsolves == 0 || tried >= max_try {
-                            break;
-                        }
-                    }
-                }
+        }
+    }
+
+    // Cross-type combination across `type_fronts` (with O(n_active) exact aggregate lower-bound
+    // pruning so impossible gold/spell totals skip combinatorics immediately!).
+    if (full_pareto || !any_ok)
+        && n_active >= 2
+        && type_fronts.iter().all(|f| !f.is_empty())
+        && type_fronts.iter().any(|f| f.len() > 1)
+    {
+        let mut lb_gold = 0u16;
+        let mut lb_repo = 0u8;
+        let mut lb_far = 0u8;
+        let mut lb_raise = 0u8;
+        for f in &type_fronts {
+            let mut mg = u16::MAX;
+            let mut mr = u8::MAX;
+            let mut mf = u8::MAX;
+            let mut mz = u8::MAX;
+            for ts in f {
+                mg = mg.min(ts.gold_spent);
+                mr = mr.min(ts.repo_steps);
+                mf = mf.min(ts.far_grants);
+                mz = mz.min(ts.raise_d1.saturating_add(ts.raise_d2));
+            }
+            lb_gold = lb_gold.saturating_add(mg);
+            lb_repo = lb_repo.saturating_add(mr);
+            lb_far = lb_far.saturating_add(mf);
+            lb_raise = lb_raise.saturating_add(mz);
+        }
+        if lb_gold <= ctx.money_0
+            && lb_repo <= ctx.budget.c_repo
+            && lb_far <= ctx.budget.c_far
+            && lb_raise <= ctx.budget.c_raise
+        {
+            let mut chosen: Vec<TypeSolution> = Vec::with_capacity(n_active);
+            let mut combos_tried = 0usize;
+            let combo_cap = if full_pareto { 128 } else { 32 };
+            if combine_type_fronts(
+                ctx,
+                necro_final,
+                spawn_grant_mask,
+                &type_fronts,
+                0,
+                &mut chosen,
+                pinned_walk,
+                expected_spawns,
+                s_mask_all,
+                is_complete,
+                full_pareto,
+                emit_mode,
+                &mut combos_tried,
+                combo_cap,
+                out,
+            ) {
+                any_ok = true;
             }
         }
     }
 
-    // Cross-type combination across `type_fronts` (handles cross-type budget trade-offs like
-    // Type A using 1 Repo so Type B can use 1 Gold, or Pareto combinations across types).
-    if (full_pareto || !any_ok)
-        && active_types.len() >= 2
-        && type_fronts.iter().all(|f| !f.is_empty())
-        && type_fronts.iter().any(|f| f.len() > 1)
-    {
-        let mut chosen: Vec<TypeSolution> = Vec::with_capacity(active_types.len());
-        let mut combos_tried = 0usize;
-        let combo_cap = if full_pareto { 128 } else { 32 };
-        combine_type_fronts(
-            ctx,
-            necro_final,
-            spawn_grant_mask,
-            &type_fronts,
-            0,
-            &mut chosen,
-            pinned_walk,
-            expected_spawns,
-            s_mask_all,
-            is_complete,
-            full_pareto,
-            &mut combos_tried,
-            combo_cap,
-            out,
-        );
-        if !out.is_empty() {
-            any_ok = true;
-        }
-    }
-
-    let _ = n_exist;
     any_ok
 }
 
@@ -4441,6 +5486,7 @@ fn combine_type_fronts(
     s_mask_all: Bb,
     is_complete: bool,
     full_pareto: bool,
+    emit_mode: EmitMode,
     combos_tried: &mut usize,
     combo_cap: usize,
     out: &mut Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>,
@@ -4460,8 +5506,9 @@ fn combine_type_fronts(
             s_mask_all,
             is_complete,
             full_pareto,
+            emit_mode,
             out,
-        );
+        ) == CompileOutcome::Ok;
     }
     let mut any = false;
     for ts in &fronts[idx] {
@@ -4478,6 +5525,7 @@ fn combine_type_fronts(
             s_mask_all,
             is_complete,
             full_pareto,
+            emit_mode,
             combos_tried,
             combo_cap,
             out,
@@ -4500,13 +5548,14 @@ fn find_first_uncovered_spawn(
     fixed_pos: &[u8; MAX_UNITS],
     spawn_grant_mask: u128,
     necro_final: u8,
-) -> Option<u8> {
+) -> Option<(u8, CoverClass, bool, bool)> {
     let mut actual_pos = *fixed_pos;
     if let Some(ni) = ctx.necro_idx {
         actual_pos[ni] = necro_final;
     }
     for ts in sols {
-        for &(wi, choice) in &ts.unit_actions {
+        for &(wi_u8, choice) in ts.unit_actions.as_slice() {
+            let wi = wi_u8 as usize;
             match choice {
                 UnitChoice::Walk(d) => actual_pos[wi] = d,
                 UnitChoice::Shift { .. }
@@ -4523,7 +5572,7 @@ fn find_first_uncovered_spawn(
     let zero_opt = [0 as Bb; MAX_UNITS];
     let cov = compute_cover_masks(ctx, spawn_grant_mask, &actual_pos, &zero_opt, None);
     for ts in sols {
-        for f in &ts.fresh_spawns {
+        for f in ts.fresh_spawns.as_slice() {
             let ok = if f.is_raise {
                 if f.raise_dist2 {
                     has(cov.raise_d2, f.spawn_hex)
@@ -4538,7 +5587,7 @@ fn find_first_uncovered_spawn(
                 }
             };
             if !ok {
-                return Some(f.spawn_hex);
+                return Some((f.spawn_hex, f.cover, f.is_raise, f.raise_dist2));
             }
         }
     }
@@ -4966,6 +6015,7 @@ fn solve_after_existing_portal(
 
     // Build transformed context `sub_ctx` where portaled units are at their post-portal hexes (`exhausted = true`).
     let mut sub_ctx = ctx.clone();
+    sub_ctx.ctx_id = next_ctx_id();
     sub_ctx.virtual_portal_subctx = true;
     sub_ctx.budget.c_portal -= n_portals;
     sub_ctx.budget.phi_budget -= n_portals;
@@ -5065,13 +6115,13 @@ fn solve_after_existing_portal(
     } else {
         None
     };
-    if !zero_portal_necessary_possible(&sub_ctx, nf_opt, expected_spawns) {
+    if !zero_portal_necessary_possible(&sub_ctx, nf_opt, expected_spawns, s_mask_all) {
         *portal_subsolves += 1;
         return false;
     }
 
     // Solve 0-portal on `sub_ctx`.
-    let (active_types, w_by_type, s_by_type) = group_types(&sub_ctx, expected_spawns);
+    let groups = group_types(&sub_ctx, expected_spawns, s_mask_all);
     let mut sub_out: Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)> = Vec::new();
     let pinned = [NO_CELL; MAX_UNITS];
     let spawn_subsets = if !full_pareto && sub_ctx.budget.c_spawn > 0 {
@@ -5109,14 +6159,14 @@ fn solve_after_existing_portal(
             &sub_ctx,
             necro_final,
             mask,
-            &active_types,
-            &w_by_type,
-            &s_by_type,
+            &groups,
             expected_spawns,
             s_mask_all,
             is_complete,
             full_pareto,
+            EmitMode::WitnessNoMoves,
             &pinned,
+            None,
             1,
             false,
             &mut seen_pins,
@@ -5162,7 +6212,7 @@ fn solve_after_existing_portal(
             relocate_uncommitted_conflicts(ctx, &mut sub_plan.existing, necro_final, extra);
         }
         if let Ok((moves, real)) =
-            compile_plan_to_moves(ctx, &sub_plan, expected_spawns, is_complete)
+            compile_plan_to_moves(ctx, &sub_plan, expected_spawns, is_complete, true)
         {
             out.push((real, sub_plan, moves));
             any_ok = true;
@@ -5430,6 +6480,7 @@ fn solve_spawn_existing_portal(
         }
 
         // In `sub_ctx`: unit `j` is now at `ha` (exhausted), and a synthetic exhausted unit `t1` sits at `hb`!
+        sub_ctx.ctx_id = next_ctx_id();
         sub_ctx.virtual_portal_subctx = true;
         sub_ctx.units[j].pos = ha;
         sub_ctx.units[j].in_combat = true;
@@ -5467,12 +6518,12 @@ fn solve_spawn_existing_portal(
         } else {
             None
         };
-        if !zero_portal_necessary_possible(&sub_ctx, nf_opt, expected_spawns) {
+        if !zero_portal_necessary_possible(&sub_ctx, nf_opt, expected_spawns, s_mask_all) {
             *portal_subsolves += 1;
             continue;
         }
 
-        let (active_types, w_by_type, s_by_type) = group_types(&sub_ctx, expected_spawns);
+        let groups = group_types(&sub_ctx, expected_spawns, s_mask_all);
         let mut sub_out = Vec::new();
         let pinned = [NO_CELL; MAX_UNITS];
         if *portal_subsolves >= portal_limit || *rem_subsolves == 0 {
@@ -5484,14 +6535,14 @@ fn solve_spawn_existing_portal(
             &sub_ctx,
             necro_final,
             0,
-            &active_types,
-            &w_by_type,
-            &s_by_type,
+            &groups,
             expected_spawns,
             s_mask_all,
             is_complete,
             full_pareto,
+            EmitMode::WitnessNoMoves,
             &pinned,
+            None,
             1,
             false,
             &mut seen_pins,
@@ -5558,7 +6609,7 @@ fn solve_spawn_existing_portal(
                 );
             }
             if let Ok((moves, real)) =
-                compile_plan_to_moves(ctx, &sub_plan, expected_spawns, is_complete)
+                compile_plan_to_moves(ctx, &sub_plan, expected_spawns, is_complete, true)
             {
                 out.push((real, sub_plan, moves));
                 any_ok = true;
@@ -5649,10 +6700,11 @@ fn zero_portal_necessary_possible(
     ctx: &PcbCtx,
     necro_final_opt: Option<u8>,
     spawns: &[u8; NUM_CELLS],
+    s_mask: Bb,
 ) -> bool {
     let mut s_bb = [0 as Bb; NUM_UNITS];
     let mut s_cnt = [0u8; NUM_UNITS];
-    for c in 0..NUM_CELLS as u8 {
+    for c in cells(s_mask) {
         let code = spawns[c as usize];
         if code != 0 && (code as usize) < NUM_UNITS {
             s_bb[code as usize] |= bit(c);
@@ -5770,6 +6822,7 @@ fn zero_portal_necessary_possible(
             continue;
         }
         let mut exist_reach: Bb = 0;
+        let mut useful_existing: u8 = 0;
         for u in &ctx.units {
             if u.is_necro || u.utype.index() != t_idx {
                 continue;
@@ -5779,12 +6832,15 @@ fn zero_portal_necessary_possible(
             for _ in 0..max_sh.min(6) {
                 bb |= dilate(bb) & u.enter_bb;
             }
+            if (bb & need) != 0 {
+                useful_existing = useful_existing.saturating_add(1);
+            }
             exist_reach |= bb;
         }
 
         let ut = Unit(t_idx as u8);
         if !can_fresh_spawn_type(ctx, ut) {
-            if (need & !exist_reach) != 0 {
+            if (need & !exist_reach) != 0 || s_cnt[t_idx] > useful_existing {
                 return false;
             }
             continue;
@@ -5809,7 +6865,8 @@ fn zero_portal_necessary_possible(
             return false;
         }
 
-        let must_fresh = (need & !exist_reach).count_ones() as u8;
+        let must_fresh = ((need & !exist_reach).count_ones() as u8)
+            .max(s_cnt[t_idx].saturating_sub(useful_existing));
         let need_net = s_cnt[t_idx].saturating_sub(w_cnt[t_idx]);
         if must_fresh > 0 || need_net > 0 {
             let raise_cap = if t_idx == Unit::ZOMBIE.index() && eff_raise {
@@ -5838,30 +6895,112 @@ fn zero_portal_necessary_possible(
 
 // ── Shared Top-Level Validation & Grouping ────────────────────────────────────
 
-fn group_types(
-    ctx: &PcbCtx,
-    spawns: &[u8; NUM_CELLS],
-) -> (Vec<Unit>, [Vec<usize>; NUM_UNITS], [Vec<u8>; NUM_UNITS]) {
-    let mut w_by_type: [Vec<usize>; NUM_UNITS] = from_fn(|_| Vec::new());
-    let mut s_by_type: [Vec<u8>; NUM_UNITS] = from_fn(|_| Vec::new());
-    for (i, u) in ctx.units.iter().enumerate() {
+/// Zero-allocation CSR grouping of existing units (`w`) and target hexes (`s`) by unit type.
+struct TypeGroups {
+    active_types: [Unit; NUM_UNITS],
+    n_active: usize,
+    w_buf: [u8; MAX_UNITS],
+    w_off: [u8; NUM_UNITS],
+    w_len: [u8; NUM_UNITS],
+    s_buf: [u8; NUM_CELLS],
+    s_off: [u8; NUM_UNITS],
+    s_len: [u8; NUM_UNITS],
+    s_bb: [Bb; NUM_UNITS],
+}
+
+impl TypeGroups {
+    #[inline]
+    fn active_types(&self) -> &[Unit] {
+        &self.active_types[..self.n_active]
+    }
+
+    #[inline]
+    fn w_slice(&self, ut: Unit) -> &[u8] {
+        let t = ut.index();
+        let off = self.w_off[t] as usize;
+        let len = self.w_len[t] as usize;
+        &self.w_buf[off..off + len]
+    }
+
+    #[inline]
+    fn s_slice(&self, ut: Unit) -> &[u8] {
+        let t = ut.index();
+        let off = self.s_off[t] as usize;
+        let len = self.s_len[t] as usize;
+        &self.s_buf[off..off + len]
+    }
+}
+
+fn group_types(ctx: &PcbCtx, spawns: &[u8; NUM_CELLS], s_mask: Bb) -> TypeGroups {
+    let mut w_len = [0u8; NUM_UNITS];
+    let mut s_len = [0u8; NUM_UNITS];
+    let mut s_bb = [0 as Bb; NUM_UNITS];
+
+    for u in &ctx.units {
         if !u.is_necro {
-            w_by_type[u.utype.index()].push(i);
+            w_len[u.utype.index()] += 1;
         }
     }
-    for c in 0..NUM_CELLS as u8 {
+    for c in cells(s_mask) {
         let code = spawns[c as usize];
         if code != 0 && (code as usize) < NUM_UNITS {
-            s_by_type[code as usize].push(c);
+            let ti = code as usize;
+            s_len[ti] += 1;
+            s_bb[ti] |= bit(c);
         }
     }
-    let mut active_types = Vec::with_capacity(8);
+
+    let mut w_off = [0u8; NUM_UNITS];
+    let mut s_off = [0u8; NUM_UNITS];
+    let mut active_types = [Unit(0); NUM_UNITS];
+    let mut n_active = 0usize;
+    let mut w_cur = 0u8;
+    let mut s_cur = 0u8;
     for t in 1..NUM_UNITS {
-        if !w_by_type[t].is_empty() || !s_by_type[t].is_empty() {
-            active_types.push(Unit(t as u8));
+        w_off[t] = w_cur;
+        w_cur += w_len[t];
+        s_off[t] = s_cur;
+        s_cur += s_len[t];
+        if w_len[t] > 0 || s_len[t] > 0 {
+            active_types[n_active] = Unit(t as u8);
+            n_active += 1;
         }
     }
-    (active_types, w_by_type, s_by_type)
+
+    let mut w_buf = [0u8; MAX_UNITS];
+    let mut w_pos = w_off;
+    for (i, u) in ctx.units.iter().enumerate() {
+        if !u.is_necro {
+            let ti = u.utype.index();
+            let p = w_pos[ti] as usize;
+            w_buf[p] = i as u8;
+            w_pos[ti] += 1;
+        }
+    }
+
+    let mut s_buf = [0u8; NUM_CELLS];
+    let mut s_pos = s_off;
+    for c in cells(s_mask) {
+        let code = spawns[c as usize];
+        if code != 0 && (code as usize) < NUM_UNITS {
+            let ti = code as usize;
+            let p = s_pos[ti] as usize;
+            s_buf[p] = c;
+            s_pos[ti] += 1;
+        }
+    }
+
+    TypeGroups {
+        active_types,
+        n_active,
+        w_buf,
+        w_off,
+        w_len,
+        s_buf,
+        s_off,
+        s_len,
+        s_bb,
+    }
 }
 
 /// Fast O(1) necessary-condition filter. Returns `Ok((necro_final_opt, s_mask))` if plausible.
@@ -5976,7 +7115,7 @@ fn build_dedup_necro_cands(
     necro_idx: usize,
     s_mask: Bb,
     spawnable_s_mask: Bb,
-    s_by_type: &[Vec<u8>; NUM_UNITS],
+    s_bb_by_type: &[Bb; NUM_UNITS],
     is_complete: bool,
     full_pareto: bool,
 ) -> (Vec<u8>, Vec<u8>) {
@@ -6008,9 +7147,7 @@ fn build_dedup_necro_cands(
         conflict_bb |= bit(u.pos) | u.reach_0;
         let max_sh = eff_repo + if u.attacked { ctx.budget.c_retreat } else { 0 };
         if max_sh > 0 {
-            let st_bb: Bb = s_by_type[u.utype.index()]
-                .iter()
-                .fold(0 as Bb, |acc, &c| acc | bit(c));
+            let st_bb = s_bb_by_type[u.utype.index()];
             if st_bb != 0 {
                 let mut fwd = u.reach_0;
                 let mut bwd = st_bb;
@@ -6143,28 +7280,29 @@ fn build_dedup_necro_cands(
     (necro_cands, portal_necro_cands)
 }
 
-/// Core internal solver unifying `pcb_feasible`, `pcb_enumerate_pareto`, and `pcb_realize_to_moves`,
-/// returning both compiled solutions and the number of `solve_single_type` calls consumed.
-fn solve_pcb_internal_counted(
+/// Core internal solver unifying `pcb_feasible`, `pcb_partial_witness`, `pcb_enumerate_pareto`,
+/// and `pcb_realize_to_moves`.
+fn solve_pcb_internal_mode(
     ctx: &PcbCtx,
     necro_move: u8,
     spawns: &[u8; NUM_CELLS],
     is_complete: bool,
     full_pareto: bool,
-) -> (Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>, u32) {
+    emit_mode: EmitMode,
+) -> (bool, Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>, u32) {
     let Ok((necro_final_opt, s_mask)) = fast_validate(ctx, necro_move, spawns, is_complete) else {
-        return (Vec::new(), 0);
+        return (false, Vec::new(), 0);
     };
 
-    let (active_types, w_by_type, s_by_type) = group_types(ctx, spawns);
-
     // O(1) necessary 0-portal pre-check across BOTH non-spawnable and spawnable types BEFORE
-    // enumerating `necro_cands × spawn_subsets`!
-    let zero_portal_possible = zero_portal_necessary_possible(ctx, necro_final_opt, spawns);
+    // building `TypeGroups` or enumerating `necro_cands × spawn_subsets`!
+    let zero_portal_possible = zero_portal_necessary_possible(ctx, necro_final_opt, spawns, s_mask);
     let has_portal = ctx.budget.c_portal > 0 && ctx.budget.phi_budget > 0;
     if !zero_portal_possible && !has_portal {
-        return (Vec::new(), 0);
+        return (false, Vec::new(), 0);
     }
+
+    let groups = group_types(ctx, spawns, s_mask);
 
     // Collect spawnable target hexes (excluding hexes locked by a same-type `forced_stay` unit).
     // Always compute this (even when `!zero_portal_possible`) so `build_dedup_necro_cands`
@@ -6176,31 +7314,37 @@ fn solve_pcb_internal_counted(
         }
     }
     let mut spawnable_s_mask: Bb = 0;
-    for &t in &active_types {
-        if !s_by_type[t.index()].is_empty() && can_fresh_spawn_type(ctx, t) {
-            for &h in &s_by_type[t.index()] {
-                spawnable_s_mask |= bit(h);
-            }
+    for &t in groups.active_types() {
+        let sbb = groups.s_bb[t.index()];
+        if sbb != 0 && can_fresh_spawn_type(ctx, t) {
+            spawnable_s_mask |= sbb;
         }
     }
     spawnable_s_mask &= !forced_same_bb;
 
-    // Build deduplicated candidate Necro final hexes (1 hex when committed; deduplicated by
-    // cover + conflict signature when uncommitted).
-    let (necro_cands, portal_necro_cands) = if let Some(d) = necro_final_opt {
-        (vec![d], vec![d])
+    // Build deduplicated candidate Necro final hexes (zero-alloc stack slice when committed!).
+    let necro_single: [u8; 1];
+    let necro_dyn: Vec<u8>;
+    let portal_necro_dyn: Vec<u8>;
+    let (necro_cands, portal_necro_cands): (&[u8], &[u8]) = if let Some(d) = necro_final_opt {
+        necro_single = [d];
+        (&necro_single, &necro_single)
     } else if ctx.necro_pos == NO_CELL {
-        (vec![NO_CELL], vec![NO_CELL])
+        necro_single = [NO_CELL];
+        (&necro_single, &necro_single)
     } else {
-        build_dedup_necro_cands(
+        let (nc, pnc) = build_dedup_necro_cands(
             ctx,
             ctx.necro_idx.unwrap(),
             s_mask,
             spawnable_s_mask,
-            &s_by_type,
+            &groups.s_bb,
             is_complete,
             full_pareto,
-        )
+        );
+        necro_dyn = nc;
+        portal_necro_dyn = pnc;
+        (&necro_dyn, &portal_necro_dyn)
     };
 
     let total_budget = if full_pareto {
@@ -6213,16 +7357,25 @@ fn solve_pcb_internal_counted(
 
     let pinned = [NO_CELL; MAX_UNITS];
     let mut raw: Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)> = Vec::new();
+    let has_spawn_spell =
+        ctx.allow_spawn && ctx.budget.c_spawn > 0 && ctx.budget.phi_budget > 0 && spawnable_s_mask != 0;
 
     // Pass 1: 0-portal solver across deduplicated `necro_cands` × pruned `spawn_subsets(nf)`.
     if zero_portal_possible {
-        'zero_outer: for &nf in &necro_cands {
+        let zero_subset = [0u128];
+        'zero_outer: for &nf in necro_cands {
             if zero_rem == 0 {
                 break 'zero_outer;
             }
-            let spawn_subsets =
-                build_spawn_anchor_subsets(ctx, nf, spawnable_s_mask, full_pareto);
-            for &mask in &spawn_subsets {
+            let spawn_subsets_dyn: Vec<u128>;
+            let spawn_subsets: &[u128] = if !has_spawn_spell {
+                &zero_subset
+            } else {
+                spawn_subsets_dyn =
+                    build_spawn_anchor_subsets(ctx, nf, spawnable_s_mask, full_pareto);
+                &spawn_subsets_dyn
+            };
+            for &mask in spawn_subsets {
                 if zero_rem == 0 {
                     break 'zero_outer;
                 }
@@ -6231,14 +7384,14 @@ fn solve_pcb_internal_counted(
                     ctx,
                     nf,
                     mask,
-                    &active_types,
-                    &w_by_type,
-                    &s_by_type,
+                    &groups,
                     spawns,
                     s_mask,
                     is_complete,
                     full_pareto,
+                    emit_mode,
                     &pinned,
+                    None,
                     2,
                     false,
                     &mut seen_pins,
@@ -6247,7 +7400,7 @@ fn solve_pcb_internal_counted(
                 ) && !full_pareto
                 {
                     let used = (total_budget - portal_reserve) - zero_rem;
-                    return (raw, used);
+                    return (true, raw, used);
                 }
             }
         }
@@ -6262,9 +7415,9 @@ fn solve_pcb_internal_counted(
         let mut portal_subsolves = 0usize;
         let portal_limit = if full_pareto { 256 } else { 64 };
         let portal_nfs: &[u8] = if full_pareto || necro_final_opt.is_some() {
-            &necro_cands
+            necro_cands
         } else {
-            &portal_necro_cands
+            portal_necro_cands
         };
         for &nf in portal_nfs {
             if portal_subsolves >= portal_limit || portal_rem == 0 {
@@ -6284,16 +7437,36 @@ fn solve_pcb_internal_counted(
             ) && !full_pareto
             {
                 let used = zero_used + (portal_rem_start - portal_rem);
-                return (raw, used);
+                return (true, raw, used);
             }
         }
     }
 
     let used = zero_used + (portal_rem_start - portal_rem);
+    let ok = !raw.is_empty();
+    (ok, raw, used)
+}
+
+#[cfg(test)]
+fn solve_pcb_internal_counted(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+    is_complete: bool,
+    full_pareto: bool,
+) -> (Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>, u32) {
+    let (_, raw, used) = solve_pcb_internal_mode(
+        ctx,
+        necro_move,
+        spawns,
+        is_complete,
+        full_pareto,
+        EmitMode::FullWithMoves,
+    );
     (raw, used)
 }
 
-/// Core internal solver unifying `pcb_feasible`, `pcb_enumerate_pareto`, and `pcb_realize_to_moves`.
+/// Core internal solver unifying `pcb_enumerate_pareto`, `pcb_feasible_complete_checked`, and `pcb_realize_to_moves`.
 fn solve_pcb_internal(
     ctx: &PcbCtx,
     necro_move: u8,
@@ -6301,7 +7474,15 @@ fn solve_pcb_internal(
     is_complete: bool,
     full_pareto: bool,
 ) -> Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)> {
-    solve_pcb_internal_counted(ctx, necro_move, spawns, is_complete, full_pareto).0
+    solve_pcb_internal_mode(
+        ctx,
+        necro_move,
+        spawns,
+        is_complete,
+        full_pareto,
+        EmitMode::FullWithMoves,
+    )
+    .1
 }
 
 /// Prune `raw` to Pareto-undominated `(PcbRealization, PcbPlan, Vec<MinionsMove>)` entries,
@@ -6353,7 +7534,14 @@ pub fn pcb_partial_witness(
     necro_move: u8,
     spawns: &[u8; NUM_CELLS],
 ) -> PcbFastWitness {
-    let sols = solve_pcb_internal(ctx, necro_move, spawns, false, false);
+    let (_, sols, _) = solve_pcb_internal_mode(
+        ctx,
+        necro_move,
+        spawns,
+        false,
+        false,
+        EmitMode::WitnessNoMoves,
+    );
     let Some((real, plan, _)) = sols.first() else {
         return PcbFastWitness {
             fast_accept_bb: [0; NUM_UNITS],
@@ -6379,12 +7567,22 @@ pub fn pcb_partial_witness(
 
     let mut used_as_anchor = [false; MAX_UNITS];
     let mut grant_spawn_hexes: Bb = 0;
+    let mut has_committed_of_type = [false; NUM_UNITS];
     let mut touched_bb: Bb = ctx.e_keep | ctx.blockades;
     for c in 0..NUM_CELLS as u8 {
-        if spawns[c as usize] != 0 {
+        let code = spawns[c as usize];
+        if code != 0 {
             touched_bb |= bit(c);
+            if (code as usize) < NUM_UNITS {
+                has_committed_of_type[code as usize] = true;
+            }
         }
     }
+    let uncomm_necro_reach: Bb = if necro_move == NO_MOVE {
+        ctx.necro_idx.map_or(0, |ni| ctx.units[ni].reach_0)
+    } else {
+        0
+    };
     if ctx.necro_pos != NO_CELL {
         touched_bb |= bit(ctx.necro_pos);
     }
@@ -6425,33 +7623,16 @@ pub fn pcb_partial_witness(
 
     let zero_spell_plan = real.counts == [0; NUM_CAT3];
     let rem_phi = ctx.budget.phi_budget.saturating_sub(real.phi_drop);
-    let rem_repo = if zero_spell_plan {
-        ctx.budget.c_repo
-    } else {
-        0
-    };
-    let rem_retreat = if zero_spell_plan {
-        ctx.budget.c_retreat
-    } else {
-        0
-    };
-    let rem_lesser = if zero_spell_plan {
-        ctx.budget.c_lesser
-    } else {
-        0
-    };
-    let rem_far = if zero_spell_plan {
-        ctx.budget.c_far
-    } else {
-        0
-    };
-    let rem_raise = if zero_spell_plan {
-        ctx.budget.c_raise
-    } else {
-        0
-    };
-    let rem_spawn = if zero_spell_plan {
-        ctx.budget.c_spawn
+    let rem_repo = ctx.budget.c_repo.saturating_sub(real.counts[CAT3_REPO]);
+    let rem_retreat = ctx
+        .budget
+        .c_retreat
+        .saturating_sub(real.counts[CAT3_RETREAT]);
+    let rem_lesser = ctx.budget.c_lesser.saturating_sub(real.counts[CAT3_LESSER]);
+    let rem_far = ctx.budget.c_far.saturating_sub(real.counts[CAT3_FAR]);
+    let rem_raise = ctx.budget.c_raise.saturating_sub(real.counts[CAT3_RAISE]);
+    let rem_spawn = if plan.spawn_grant_mask == 0 {
+        ctx.budget.c_spawn.saturating_sub(real.counts[CAT3_SPAWN])
     } else {
         0
     };
@@ -6555,7 +7736,10 @@ pub fn pcb_partial_witness(
             let is_stable = u.is_necro
                 || u.forced_stay
                 || u.reach_0 == bit(u.pos)
-                || !ep.uncommitted;
+                || !ep.uncommitted
+                || (ep.walk_hex == u.pos
+                    && !has_committed_of_type[u.utype.index()]
+                    && !has(uncomm_necro_reach, u.pos));
             if !zero_spell_plan && !is_stable {
                 continue;
             }
@@ -6574,7 +7758,10 @@ pub fn pcb_partial_witness(
                 if can_lesser && u.banner_ok && !used_as_anchor[i] {
                     lesser_cover |= d1;
                 }
-                if can_spawn_sp && (grant_adj_bb == 0 || !has(grant_adj_bb, ah)) {
+                if can_spawn_sp
+                    && !used_as_anchor[i]
+                    && (grant_adj_bb == 0 || !has(grant_adj_bb, ah))
+                {
                     spawn_spell_cover |= d1;
                 }
             }
@@ -6636,7 +7823,15 @@ pub fn pcb_feasible(
     spawns: &[u8; NUM_CELLS],
     is_complete: bool,
 ) -> bool {
-    !solve_pcb_internal(ctx, necro_move, spawns, is_complete, false).is_empty()
+    solve_pcb_internal_mode(
+        ctx,
+        necro_move,
+        spawns,
+        is_complete,
+        false,
+        EmitMode::FeasibleOnly,
+    )
+    .0
 }
 
 /// Complete-board feasibility check verified step-by-step against `Minions::is_legal` on `s_cs`
@@ -6725,7 +7920,67 @@ pub fn pcb_realize_to_moves(
     Err("no operational witness matches target PcbRealization")
 }
 
-/// Replay `moves` on `s_cs.clone()`, asserting every move passes `Minions::is_legal` and
+/// Fast O(1) direct legality check for moves emitted by `compile_plan_to_moves`,
+/// avoiding `Minions::legal_moves` enumeration inside `Minions::is_legal` for
+/// `Move`, `Spawn`, `Buy`, and `EndPhase`. 100% equivalent to `Minions::is_legal`.
+#[inline]
+fn is_pcb_move_legal(state: &MinionsState, mv: &MinionsMove) -> bool {
+    if Minions::outcome(state).is_terminal() {
+        return false;
+    }
+    let side = state.side;
+    if state.necro_pick_pending[side as usize] {
+        return false;
+    }
+    if state.phase == PHASE_SETTLE {
+        return matches!(*mv, MinionsMove::EndPhase) || Minions::is_legal(state, mv);
+    }
+    match *mv {
+        MinionsMove::Move { from, to } => {
+            state.phase == PHASE_ATTACK
+                && (from as usize) < NUM_CELLS
+                && (to as usize) < NUM_CELLS
+                && has(state.side_bb(side), from)
+                && state.can_move_piece(from)
+                && has(
+                    state.move_target_bb_in(from, state.side_bb(1 - side), state.empty_bb()),
+                    to,
+                )
+        }
+        MinionsMove::Spawn { unit, at } => {
+            state.phase == PHASE_SPAWN
+                && !state.spawn_locked
+                && (at as usize) < NUM_CELLS
+                && unit.reinforcement_slot().is_some_and(|slot| {
+                    state.roster.is_occupied(unit)
+                        && state.reinforcements[side as usize][slot] > 0
+                        && {
+                            let all_spawn = state.spawn_bb(side);
+                            all_spawn != 0
+                                && has(state.filter_spawn_bb_for(side, unit, all_spawn), at)
+                        }
+                })
+        }
+        MinionsMove::Buy(unit) => {
+            unit.reinforcement_slot().is_some()
+                && state.can_buy(side, unit)
+                && state.money[side as usize] >= state.buyable_stats(unit).cost
+        }
+        MinionsMove::EndPhase => {
+            let must_pick_offer = state.spells_enabled
+                && (state.phase == PHASE_SPAWN || state.spawn_locked)
+                && state
+                    .spells
+                    .as_deref()
+                    .is_some_and(|sp| matches!(sp.cold.offered, Some((a, b)) if a != b));
+            !must_pick_offer
+        }
+        // `CastSpell`, `CastSpell2`, `Cycle`, `Exile` already take O(1) direct arms in `Minions::is_legal`.
+        _ => Minions::is_legal(state, mv),
+    }
+}
+
+/// Replay `moves` on `s_cs.clone()`, asserting every move is legal and
 /// that the resulting state matches `(necro_move, spawns)` and `expected` (`counts`, `gold_spent`,
 /// `reinf_after`, `mana_delta`).
 fn verify_moves_on_state(
@@ -6742,8 +7997,8 @@ fn verify_moves_on_state(
     let mut used_counts = [0u8; NUM_CAT3];
 
     for mv in moves {
-        if !Minions::is_legal(&s, mv) {
-            return Err("emitted move failed Minions::is_legal");
+        if !is_pcb_move_legal(&s, mv) {
+            return Err("emitted move failed legality check");
         }
         match *mv {
             MinionsMove::CastSpell { spell, .. } | MinionsMove::CastSpell2 { spell, .. } => {
@@ -6817,17 +8072,17 @@ mod tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        pcb_enumerate_pareto, pcb_feasible, pcb_feasible_complete_checked, pcb_partial_witness,
-        pcb_realize_to_moves, solve_pcb_internal_counted, verify_moves_on_state, PcbCtx,
-        PcbRealization, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT,
-        CAT3_SPAWN, NUM_CAT3, SUBSOLVE_BUDGET_FEASIBLE,
+        is_pcb_move_legal, pcb_enumerate_pareto, pcb_feasible, pcb_feasible_complete_checked,
+        pcb_partial_witness, pcb_realize_to_moves, solve_pcb_internal, solve_pcb_internal_counted,
+        verify_moves_on_state, PcbCtx, PcbRealization, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL,
+        CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3, SUBSOLVE_BUDGET_FEASIBLE,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb};
     use crate::game::{
         encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, MOVED, PHASE_ATTACK,
         PHASE_SPAWN,
     };
-    use crate::map::{dist, idx, N, NUM_CELLS};
+    use crate::map::{dist, idx, N, NO_CELL, NUM_CELLS};
     use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK};
     use crate::turn::{offset_index, NO_MOVE};
     use crate::units::{
@@ -8499,6 +9754,358 @@ mod tests {
         assert!(
             total_fast_checked >= 100,
             "expected >=100 fast-accepted candidates checked, got {total_fast_checked}"
+        );
+    }
+
+    /// Verify 100% soundness of widened `pcb_partial_witness` specifically on **spell-using base
+    /// plans** (`real.counts != [0; NUM_CAT3]`) across randomized Wave-6 states:
+    /// - Confirms exact remaining-budget fast-accept produces hundreds of O(1) hits on spell-using
+    ///   base plans (where zeroing `rem_*` previously disabled all 1-spell extensions).
+    /// - Asserts ZERO false positives (`pcb_feasible == true` for every `fast_accept_bb` and
+    ///   `fast_necro_bb` hit!).
+    #[test]
+    fn pcb_partial_witness_spell_base_100pct_sound() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0xBADC_0FFE_2026);
+        let mut spell_base_trials = 0usize;
+        let mut total_fast_checked = 0usize;
+        let mut total_necro_checked = 0usize;
+
+        for trial in 0..160u32 {
+            let spells_pool = [
+                SpellId::Reposition,
+                SpellId::Retreat,
+                SpellId::Spawn,
+                SpellId::LesserSpawn,
+                SpellId::Farspawn,
+                SpellId::RaiseZombie,
+                SpellId::Portal,
+            ];
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            for &sid in &spells_pool {
+                let cnt = rng.gen_range(1..=2u8);
+                hand.push((sid, cnt));
+            }
+            let money = rng.gen_range(2..=12u16);
+            let reinf_z = rng.gen_range(1..=2u8);
+            let mana = rng.gen_range(1..=5i8);
+            let mut s = make_full46_state(FULL_46_SPELL_MASK, money, reinf_z, &hand, mana);
+            s.water = 0;
+            if trial % 2 == 0 {
+                s.necros[0] = NECRO_MOUNTED;
+            }
+            s.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] =
+                rng.gen_range(0..=2u8);
+
+            let n0 = idx(rng.gen_range(1..=3), rng.gen_range(1..=3));
+            let n1 = idx(rng.gen_range(7..=8), rng.gen_range(7..=8));
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let mut used = bit(n0) | bit(n1);
+
+            let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+            let n_friends = rng.gen_range(4..=7usize);
+            let mut combat_bb: Bb = 0;
+            let mut friend_cells: Vec<(u8, Unit)> = Vec::new();
+            for _ in 0..n_friends {
+                let c = idx(rng.gen_range(0..=7), rng.gen_range(0..=7));
+                if has(used, c) {
+                    continue;
+                }
+                used |= bit(c);
+                let u = types[rng.gen_range(0..types.len())];
+                place(&mut s, 0, u, c);
+                friend_cells.push((c, u));
+                if rng.gen_bool(0.4) {
+                    combat_bb |= bit(c);
+                    if rng.gen_bool(0.5) {
+                        s.pstate[c as usize] |= ATTACKED;
+                    }
+                }
+            }
+            // Pin Necro in combat on half of trials so base spells come from minion anchors/shifts.
+            if trial % 2 == 1 {
+                combat_bb |= bit(n0);
+            }
+            if trial % 4 == 0 {
+                let c_ter = idx(rng.gen_range(0..=7), rng.gen_range(0..=7));
+                if !has(used, c_ter) {
+                    s.spells.as_deref_mut().unwrap().terrains
+                        [TerrainKind::Firestorm.index()] = c_ter;
+                }
+            }
+
+            let allow_exile = rng.gen_bool(0.5);
+            let ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let necro_move = if rng.gen_bool(0.4) {
+                NO_MOVE
+            } else {
+                offset_index(n0, n0).unwrap()
+            };
+
+            // Commit a feasible target that specifically forces a Cat-3 spell on the base plan
+            // (e.g. fresh spawn adjacent to a far non-spawner minion, or 1-step shift of a combat unit).
+            let mut spawns = ctx.forced_spawns;
+            let mut found_spell_base = false;
+            for &(fc, _fu) in &friend_cells {
+                for adj in cells(dilate(bit(fc))) {
+                    if spawns[adj as usize] != 0
+                        || has(ctx.e_keep, adj)
+                        || adj == n0
+                        || has(dilate(bit(n0)), adj)
+                    {
+                        continue;
+                    }
+                    let u_try = types[rng.gen_range(0..types.len())];
+                    spawns[adj as usize] = u_try.0;
+                    let sols = solve_pcb_internal(&ctx, necro_move, &spawns, false, false);
+                    if let Some((real, plan, _)) = sols.first() {
+                        if real.counts != [0; NUM_CAT3]
+                            && plan.portals.is_empty()
+                            && plan.spawn_grant_mask == 0
+                        {
+                            found_spell_base = true;
+                            break;
+                        }
+                    }
+                    spawns[adj as usize] = 0;
+                }
+                if found_spell_base {
+                    break;
+                }
+            }
+            if !found_spell_base {
+                continue;
+            }
+            spell_base_trials += 1;
+
+            let witness = pcb_partial_witness(&ctx, necro_move, &spawns);
+            assert!(witness.has_witness);
+
+            for u in BUYABLE {
+                let ti = u.index();
+                for h in cells(witness.fast_accept_bb[ti]) {
+                    if spawns[h as usize] != 0 {
+                        continue;
+                    }
+                    let mut next = spawns;
+                    next[h as usize] = u.0;
+                    assert!(
+                        pcb_feasible(&ctx, necro_move, &next, false),
+                        "spell-base trial {trial}: fast_accept_bb accepted infeasible ({u:?}, {h}) (necro_move={necro_move}, budget={:?})",
+                        ctx.budget
+                    );
+                    total_fast_checked += 1;
+                }
+            }
+            if necro_move == NO_MOVE && ctx.necro_orig != NO_CELL {
+                for nf in cells(witness.fast_necro_bb) {
+                    if let Some(k) = offset_index(ctx.necro_orig, nf) {
+                        assert!(
+                            pcb_feasible(&ctx, k, &spawns, false),
+                            "spell-base trial {trial}: fast_necro_bb accepted infeasible nf={nf}"
+                        );
+                        total_necro_checked += 1;
+                    }
+                }
+            }
+        }
+
+        assert!(
+            spell_base_trials >= 40,
+            "expected >=40 spell-using base trials, got {spell_base_trials}"
+        );
+        assert!(
+            total_fast_checked >= 500,
+            "expected >=500 fast-accepted candidates on spell-using base plans, got {total_fast_checked}"
+        );
+        eprintln!(
+            "[pcb_spell_witness] spell_base_trials={spell_base_trials} fast_checked={total_fast_checked} necro_checked={total_necro_checked} (0 FP)"
+        );
+    }
+
+    /// Verify 100% exact equivalence between `is_pcb_move_legal` (O(1) direct check in
+    /// `verify_moves_on_state`) and `Minions::is_legal` across legal PCB replays AND illegal probes
+    /// (covering `Move`, `Buy`, `Spawn`, `EndPhase`, `Exile`, `Cycle`, `CastSpell`, `CastSpell2`).
+    #[test]
+    fn is_pcb_move_legal_matches_minions_is_legal() {
+        let mut s = make_full46_state(
+            FULL_46_SPELL_MASK,
+            6,
+            1,
+            &[
+                (SpellId::Reposition, 2),
+                (SpellId::Retreat, 1),
+                (SpellId::LesserSpawn, 1),
+                (SpellId::Farspawn, 1),
+                (SpellId::RaiseZombie, 1),
+                (SpellId::Portal, 1),
+                (SpellId::Spawn, 1),
+            ],
+            5,
+        );
+        s.water = bit(idx(0, 0));
+        let n0 = idx(1, 1);
+        let n1 = idx(7, 7);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, n1);
+        place(&mut s, 0, Unit::ZOMBIE, idx(2, 2));
+        place(&mut s, 0, Unit::SKELETON, idx(3, 2));
+        s.pstate[idx(3, 2) as usize] |= ATTACKED;
+        place(&mut s, 0, Unit::WARG, idx(2, 4));
+        let ctx = PcbCtx::new(&s, &s, bit(n0) | bit(idx(3, 2)), true);
+
+        let mut target = [0u8; NUM_CELLS];
+        target[idx(2, 1) as usize] = Unit::SKELETON.0;
+        target[idx(4, 2) as usize] = Unit::SKELETON.0;
+        target[idx(2, 2) as usize] = Unit::ZOMBIE.0;
+        target[idx(2, 4) as usize] = Unit::WARG.0;
+        let nm = offset_index(n0, n0).unwrap();
+
+        let sols = solve_pcb_internal(&ctx, nm, &target, true, true);
+        assert!(!sols.is_empty());
+
+        let mut checked = 0usize;
+        for (_, _, moves) in sols.iter().take(6) {
+            let mut cur = s.clone();
+            for mv in moves {
+                assert_eq!(
+                    is_pcb_move_legal(&cur, mv),
+                    Minions::is_legal(&cur, mv),
+                    "mismatch on legal move {mv:?}"
+                );
+                checked += 1;
+                // Also probe illegal variants at this exact intermediate state.
+                let probes = [
+                    MinionsMove::Move { from: idx(0, 0), to: idx(1, 0) },
+                    MinionsMove::Move { from: idx(2, 2), to: idx(0, 0) },
+                    MinionsMove::Move { from: idx(3, 2), to: idx(4, 2) },
+                    MinionsMove::Spawn { unit: Unit::ZOMBIE, at: idx(0, 0) },
+                    MinionsMove::Spawn { unit: Unit::ZOMBIE, at: idx(2, 1) },
+                    MinionsMove::Spawn { unit: Unit::GHOST, at: idx(2, 1) },
+                    MinionsMove::Buy(Unit::ZOMBIE),
+                    MinionsMove::Buy(Unit::GHOST),
+                    MinionsMove::Buy(Unit::NECROMANCER),
+                    MinionsMove::EndPhase,
+                ];
+                for p in &probes {
+                    assert_eq!(
+                        is_pcb_move_legal(&cur, p),
+                        Minions::is_legal(&cur, p),
+                        "mismatch on probe {p:?} in phase={}",
+                        cur.phase
+                    );
+                    checked += 1;
+                }
+                cur = Minions::apply(&cur, mv);
+            }
+            // Probe `EndPhase` blocked by distinct offered spell pair in `PHASE_SPAWN`.
+            if cur.phase == PHASE_SPAWN {
+                cur.spells.as_deref_mut().unwrap().cold_mut().offered =
+                    Some((SpellId::Reposition, SpellId::Portal));
+                assert_eq!(
+                    is_pcb_move_legal(&cur, &MinionsMove::EndPhase),
+                    Minions::is_legal(&cur, &MinionsMove::EndPhase)
+                );
+                assert!(!is_pcb_move_legal(&cur, &MinionsMove::EndPhase));
+                checked += 1;
+            }
+        }
+        assert!(checked >= 50);
+    }
+
+    /// End-to-end `StepState::spell_options_inner`-style micro-benchmark on a Wave-6 spell-using
+    /// partial board: measures `pcb_partial_witness` O(1) hit rate, full `(t, h)` scan latency,
+    /// and `pcb_feasible_complete_checked` (`verify_moves_on_state`) latency.
+    #[test]
+    fn pcb_spell_options_scan_benchmark() {
+        let mut s = make_full46_state(
+            FULL_46_SPELL_MASK,
+            6,
+            1,
+            &[
+                (SpellId::Reposition, 2),
+                (SpellId::Retreat, 1),
+                (SpellId::LesserSpawn, 1),
+                (SpellId::Farspawn, 1),
+                (SpellId::RaiseZombie, 1),
+                (SpellId::Spawn, 1),
+            ],
+            5,
+        );
+        s.necros[0] = NECRO_MOUNTED;
+        s.water = 0;
+        let n0 = idx(3, 3);
+        let n1 = idx(9, 9);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, n1);
+        place(&mut s, 0, Unit::ZOMBIE, idx(1, 2));
+        place(&mut s, 0, Unit::ZOMBIE, idx(4, 2));
+        place(&mut s, 0, Unit::SKELETON, idx(2, 4));
+        s.pstate[idx(2, 4) as usize] |= ATTACKED;
+        place(&mut s, 0, Unit::WARG, idx(4, 5));
+        place(&mut s, 0, Unit::GHOST, idx(6, 4));
+        let combat_bb = bit(n0) | bit(idx(2, 4));
+        let ctx = PcbCtx::new(&s, &s, combat_bb, true);
+        let nm = offset_index(n0, n0).unwrap();
+
+        // Spell-using base partial board: Skeleton at (7, 4) (next to Ghost@(6,4) -> uses LesserSpawn!).
+        let mut base_spawns = [0u8; NUM_CELLS];
+        base_spawns[idx(7, 4) as usize] = Unit::SKELETON.0;
+
+        let cand_types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+        let iters = 50usize;
+        let mut fast_hits = 0usize;
+        let mut slow_calls = 0usize;
+        let mut feasible_total = 0usize;
+
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let wit = pcb_partial_witness(&ctx, nm, &base_spawns);
+            assert!(wit.has_witness);
+            let mut next = base_spawns;
+            for &u in &cand_types {
+                let ti = u.index();
+                for c in 0..NUM_CELLS as u8 {
+                    if base_spawns[c as usize] != 0 || c == n0 || has(ctx.e_keep, c) {
+                        continue;
+                    }
+                    if has(wit.fast_accept_bb[ti], c) {
+                        fast_hits += 1;
+                        feasible_total += 1;
+                    } else {
+                        slow_calls += 1;
+                        next[c as usize] = u.0;
+                        if pcb_feasible(&ctx, nm, &next, false) {
+                            feasible_total += 1;
+                        }
+                        next[c as usize] = 0;
+                    }
+                }
+            }
+        }
+        let scan_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        // Also benchmark `pcb_feasible_complete_checked` (`verify_moves_on_state`).
+        let mut complete = [0u8; NUM_CELLS];
+        complete[idx(1, 2) as usize] = Unit::ZOMBIE.0;
+        complete[idx(4, 2) as usize] = Unit::ZOMBIE.0;
+        complete[idx(2, 4) as usize] = Unit::SKELETON.0;
+        complete[idx(4, 5) as usize] = Unit::WARG.0;
+        complete[idx(6, 4) as usize] = Unit::GHOST.0;
+        complete[idx(7, 4) as usize] = Unit::SKELETON.0;
+        let v_iters = 500usize;
+        let tv = Instant::now();
+        for _ in 0..v_iters {
+            assert!(pcb_feasible_complete_checked(&s, &ctx, nm, &complete));
+        }
+        let verify_us = tv.elapsed().as_secs_f64() * 1e6 / v_iters as f64;
+
+        assert!(fast_hits > 0 && feasible_total > 0);
+        eprintln!(
+            "[pcb_scan_bench] full_scan={scan_us:.1}us/node (fast_hits={}/iter, slow_calls={}/iter, feas={}/iter) complete_checked={verify_us:.2}us/call",
+            fast_hits / iters,
+            slow_calls / iters,
+            feasible_total / iters
         );
     }
 }
