@@ -440,6 +440,40 @@ impl PcbCtx {
         }
     }
 
+    /// Widen `attacked` eligibility across surviving friendly minions by the union `extra_attacked`
+    /// of `CombatSpellPlan::attacked_mask` (`#1617 M6.3`), relaxing `forced_stay` when `Retreat`
+    /// becomes available on a unit that attacked in some Pareto combat plan.
+    pub fn with_attacked_union(&mut self, extra_attacked: Bb) {
+        if extra_attacked == 0 {
+            return;
+        }
+        let eff_repo = if self.budget.phi_budget > 0 {
+            self.budget.c_repo
+        } else {
+            0
+        };
+        let eff_portal = if self.budget.phi_budget > 0 {
+            self.budget.c_portal
+        } else {
+            0
+        };
+        for u in &mut self.units {
+            if u.is_necro || !has(extra_attacked, u.pos) || u.attacked {
+                continue;
+            }
+            u.attacked = true;
+            let can_exile_u = self.allow_exile && !u.doomed;
+            u.forced_stay = u.in_combat
+                && eff_repo == 0
+                && self.budget.c_retreat == 0
+                && eff_portal == 0
+                && !can_exile_u;
+            if !u.forced_stay && self.forced_spawns[u.pos as usize] == u.utype.0 {
+                self.forced_spawns[u.pos as usize] = 0;
+            }
+        }
+    }
+
     /// O(1) lower bound on `(min_gold_spent, min_reinf_after, unmatched_existing)` for `lview.rs`
     /// during `Stage::PostCombatBoard`.
     pub fn pcb_lower_bound_resources(

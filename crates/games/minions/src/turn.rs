@@ -77,10 +77,13 @@ use crate::game::{
 };
 use crate::map::{cell_name, dist, rot, NO_CELL, NUM_CELLS};
 use crate::pcb::{pcb_enumerate_pareto, pcb_realize_to_moves, PcbCtx, PcbRealization};
+use crate::sat::{
+    enumerate_combat_pareto, has_combat_spells, verify as sat_verify, Fix, SatResult, TurnSat,
+};
 use crate::spells::{
-    DurCast, SpellId, SpellTurnSpec, TerrainOp, SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1,
-    SPELL_TURN_SPEC_BYTES_W2, TERRAIN_OP_NATIVE, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
-    TERRAIN_OP_TERRAFORM,
+    DurCast, EnemyDisp, PhiEval, SpellId, SpellTurnSpec, TerrainOp, MAX_DUR_CASTS,
+    SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1, SPELL_TURN_SPEC_BYTES_W2, TERRAIN_OP_NATIVE,
+    TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
 use crate::steps::{combat_core_masks, turn_actions};
 use crate::terrain_solve::{
@@ -492,25 +495,54 @@ impl TurnSpec {
         // Where each of our units started, tracked as they move so a declaration
         // can be written against the unit's *original* cell.
         let mut origin = [NO_CELL; NUM_CELLS];
+        // Turn-start cell of each enemy minion (remapped across Cat 2a displacements).
+        let mut enemy_orig_at = [NO_CELL; NUM_CELLS];
         for c in 0..NUM_CELLS {
             if let Some((side, _)) = state.piece_at(c as u8) {
                 if side == me {
                     origin[c] = c as u8;
+                } else {
+                    enemy_orig_at[c] = c as u8;
                 }
             }
         }
 
         let mut cur = state.clone();
         // Track terrain ops `(op, vacated_old_hex, must_be_cs, in_spawn_phase)` (`X5`):
-        // - `PHASE_ATTACK` terrain ops followed by `Move`/`Cycle`/`Attack`/`AttackSplit` -> `cs_terrain_ops`.
-        // - Any `Normalize(h)` (even in `PHASE_SPAWN`, since `Normalize` commutes to `t = 0`) OR any
-        //   `PHASE_ATTACK` relocation vacating `h_old` followed by `Spawn` or Cat-3 `CastSpell2`
-        //   targeting `h`/`h_old` -> `cs_terrain_ops`.
         let mut terrain_log: Vec<(TerrainOp, u8, bool, bool)> = Vec::new();
-        // Each unit moves at most once and attacks at most once, plus spawns and
-        // two phase closes; the cap is a guard against a rules change making this
-        // unbounded, not an expected limit.
+        // Track `ImpendingDoom` casts `(orig_enemy_cell, ward)` so `#1620 M6.3` classifies
+        // surviving targets into `spec.spells.durs` and combat-killed targets into `combat_dooms`.
+        let mut doom_casts: Vec<(u8, u8)> = Vec::new();
         let start_post_reset = state.post_reset_same_turn;
+        let record_enemy_removal = |spec: &mut TurnSpec,
+                                    enemy_orig_at: &mut [u8; NUM_CELLS],
+                                    cur_st: &MinionsState,
+                                    after_st: &MinionsState,
+                                    cell: u8| {
+            if let Some((def_side, def_unit)) = cur_st.piece_at(cell) {
+                if def_side != me && after_st.piece_at(cell) != Some((def_side, def_unit)) {
+                    let board_reset = (!start_post_reset && after_st.post_reset_same_turn)
+                        || after_st.scores != cur_st.scores;
+                    let unsummon = after_st.winner == 0
+                        && !board_reset
+                        && def_unit.reinforcement_slot().is_some_and(|slot| {
+                            after_st.reinforcements[def_side as usize][slot]
+                                > cur_st.reinforcements[def_side as usize][slot]
+                        });
+                    let orig_c = if enemy_orig_at[cell as usize] != NO_CELL {
+                        enemy_orig_at[cell as usize]
+                    } else {
+                        cell
+                    };
+                    spec.targets[orig_c as usize] = if unsummon {
+                        TARGET_UNSUMMON
+                    } else {
+                        TARGET_KILL
+                    };
+                    enemy_orig_at[cell as usize] = NO_CELL;
+                }
+            }
+        };
         let cap = 6 * NUM_CELLS;
         for _ in 0..cap {
             if cur.side != me
@@ -521,6 +553,7 @@ impl TurnSpec {
             }
             let Some(mv) = choose(&cur) else { break };
             let in_spawn = cur.phase == PHASE_SPAWN;
+            let repeat_armed = cur.spells.as_deref().is_some_and(|sp| sp.repeat_spell);
             match mv {
                 MinionsMove::Move { .. } | MinionsMove::Cycle { .. } => {
                     for entry in &mut terrain_log {
@@ -552,30 +585,8 @@ impl TurnSpec {
                             entry.2 = true;
                         }
                     }
-                    // Record the *outcome*, not the blow: a strike that only
-                    // chips is worth nothing (damage clears at end of turn) and
-                    // must stay `TARGET_STAY`.
-                    let before = cur.piece_at(to);
                     let after = Minions::apply(&cur, &mv);
-                    if let Some((def_side, def_unit)) = before {
-                        if after.piece_at(to) != before {
-                            // Guard multi-point Necro kill `reset_board` (`X4` / Opus `B1`):
-                            // compare only `def_unit`'s own reinforcement slot when no reset/score occurred.
-                            let board_reset = (!start_post_reset && after.post_reset_same_turn)
-                                || after.scores != cur.scores;
-                            let unsummon = after.winner == 0
-                                && !board_reset
-                                && def_unit.reinforcement_slot().is_some_and(|slot| {
-                                    after.reinforcements[def_side as usize][slot]
-                                        > cur.reinforcements[def_side as usize][slot]
-                                });
-                            spec.targets[to as usize] = if unsummon {
-                                TARGET_UNSUMMON
-                            } else {
-                                TARGET_KILL
-                            };
-                        }
-                    }
+                    record_enemy_removal(&mut spec, &mut enemy_orig_at, &cur, &after, to);
                     cur = after;
                     continue;
                 }
@@ -601,8 +612,14 @@ impl TurnSpec {
                     break;
                 }
                 MinionsMove::CastSpell { spell, target } => {
+                    let repeated = repeat_armed && !spell.is_duration();
                     if spell == SpellId::ManaWell {
                         spec.spells.use_mana_well = 1;
+                        if repeated {
+                            let _ = spec.spells.push_repeat_bounced(spell);
+                        }
+                    } else if spell == SpellId::Repeat {
+                        spec.spells.repeat_spent = spec.spells.repeat_spent.saturating_add(1);
                     } else if spell == SpellId::Normalize {
                         if let Some(kind) = cur.terrain_at(target) {
                             terrain_log.push((
@@ -612,6 +629,79 @@ impl TurnSpec {
                                 in_spawn,
                             ));
                         }
+                        if repeated {
+                            let _ = spec.spells.push_repeat_bounced(spell);
+                        }
+                    } else if spell == SpellId::ImpendingDoom {
+                        let ward = if (target as usize) < NUM_CELLS && cur.piece_at(target).is_some()
+                        {
+                            cur.effective_stats_at(target).ward
+                        } else {
+                            0
+                        };
+                        let orig_e = if (target as usize) < NUM_CELLS
+                            && enemy_orig_at[target as usize] != NO_CELL
+                        {
+                            enemy_orig_at[target as usize]
+                        } else {
+                            target
+                        };
+                        doom_casts.push((orig_e, ward));
+                    } else if spell.is_cat1() {
+                        let ward = if (target as usize) < NUM_CELLS && cur.piece_at(target).is_some()
+                        {
+                            cur.effective_stats_at(target).ward
+                        } else {
+                            0
+                        };
+                        spec.spells.combat_ward_mana =
+                            spec.spells.combat_ward_mana.saturating_add(ward);
+                        if repeated {
+                            let _ = spec.spells.push_repeat_bounced(spell);
+                        } else {
+                            spec.spells.combat_cards[spell.index()] =
+                                spec.spells.combat_cards[spell.index()].saturating_add(1);
+                        }
+                        let after = Minions::apply(&cur, &mv);
+                        if (target as usize) < NUM_CELLS {
+                            record_enemy_removal(
+                                &mut spec,
+                                &mut enemy_orig_at,
+                                &cur,
+                                &after,
+                                target,
+                            );
+                        }
+                        cur = after;
+                        continue;
+                    } else if spell == SpellId::Trap {
+                        let ward = if (target as usize) < NUM_CELLS && cur.piece_at(target).is_some()
+                        {
+                            cur.effective_stats_at(target).ward
+                        } else {
+                            0
+                        };
+                        spec.spells.combat_ward_mana =
+                            spec.spells.combat_ward_mana.saturating_add(ward);
+                        if repeated {
+                            let _ = spec.spells.push_repeat_bounced(spell);
+                        } else {
+                            let ci = spell.index() - SpellId::Stumble.index();
+                            spec.spells.cat2a_cards[ci] =
+                                spec.spells.cat2a_cards[ci].saturating_add(1);
+                        }
+                        let after = Minions::apply(&cur, &mv);
+                        if (target as usize) < NUM_CELLS {
+                            record_enemy_removal(
+                                &mut spec,
+                                &mut enemy_orig_at,
+                                &cur,
+                                &after,
+                                target,
+                            );
+                        }
+                        cur = after;
+                        continue;
                     } else if spell.is_duration() {
                         let _ = spec.spells.push_dur(DurCast::new(spell, target));
                     }
@@ -621,6 +711,7 @@ impl TurnSpec {
                     target,
                     target2,
                 } => {
+                    let repeated = repeat_armed && !spell.is_duration();
                     if let Some(kind) = spell.terrain_kind() {
                         let vacated = cur.terrains()[kind.index()];
                         terrain_log.push((
@@ -629,6 +720,71 @@ impl TurnSpec {
                             false,
                             in_spawn,
                         ));
+                        if repeated {
+                            let _ = spec.spells.push_repeat_bounced(spell);
+                        }
+                    } else if spell.is_cat1() {
+                        let ward =
+                            if (target2 as usize) < NUM_CELLS && cur.piece_at(target2).is_some() {
+                                cur.effective_stats_at(target2).ward
+                            } else {
+                                0
+                            };
+                        spec.spells.combat_ward_mana =
+                            spec.spells.combat_ward_mana.saturating_add(ward);
+                        if repeated {
+                            let _ = spec.spells.push_repeat_bounced(spell);
+                        } else {
+                            spec.spells.combat_cards[spell.index()] =
+                                spec.spells.combat_cards[spell.index()].saturating_add(1);
+                        }
+                        let after = Minions::apply(&cur, &mv);
+                        if (target2 as usize) < NUM_CELLS {
+                            record_enemy_removal(
+                                &mut spec,
+                                &mut enemy_orig_at,
+                                &cur,
+                                &after,
+                                target2,
+                            );
+                        }
+                        cur = after;
+                        continue;
+                    } else if spell.is_cat2a_disp() {
+                        let ward = if (target as usize) < NUM_CELLS && cur.piece_at(target).is_some()
+                        {
+                            cur.effective_stats_at(target).ward
+                        } else {
+                            0
+                        };
+                        spec.spells.combat_ward_mana =
+                            spec.spells.combat_ward_mana.saturating_add(ward);
+                        if repeated {
+                            let _ = spec.spells.push_repeat_bounced(spell);
+                        } else {
+                            let ci = spell.index() - SpellId::Stumble.index();
+                            spec.spells.cat2a_cards[ci] =
+                                spec.spells.cat2a_cards[ci].saturating_add(1);
+                        }
+                        if (target2 as usize) < NUM_CELLS {
+                            let _ = spec.spells.push_disp(EnemyDisp::new(target, target2));
+                            let orig_e = enemy_orig_at[target as usize];
+                            enemy_orig_at[target as usize] = NO_CELL;
+                            enemy_orig_at[target2 as usize] = orig_e;
+                        } else {
+                            let after = Minions::apply(&cur, &mv);
+                            if (target as usize) < NUM_CELLS {
+                                record_enemy_removal(
+                                    &mut spec,
+                                    &mut enemy_orig_at,
+                                    &cur,
+                                    &after,
+                                    target,
+                                );
+                            }
+                            cur = after;
+                            continue;
+                        }
                     } else if spell.is_cat3() {
                         for entry in &mut terrain_log {
                             let hit = entry.1 != NO_CELL
@@ -637,6 +793,9 @@ impl TurnSpec {
                             if hit && (entry.0.op == TERRAIN_OP_NORMALIZE || !entry.3) {
                                 entry.2 = true;
                             }
+                        }
+                        if repeated {
+                            let _ = spec.spells.push_repeat_bounced(spell);
                         }
                     }
                 }
@@ -678,6 +837,23 @@ impl TurnSpec {
                 MinionsMove::Buy(_) | MinionsMove::EndPhase | MinionsMove::Resign => {}
             }
             cur = Minions::apply(&cur, &mv);
+        }
+        // `#1620 M6.3`: classify each `ImpendingDoom` cast as EOT `durs` iff the target
+        // survived to EOT; otherwise record in `combat_dooms` + `combat_doom_ward_mana`.
+        for (orig_e, ward) in doom_casts {
+            let survived_at = (0..NUM_CELLS as u8).find(|&c| {
+                enemy_orig_at[c as usize] == orig_e
+                    && cur.piece_at(c).is_some_and(|(sd, _)| sd != me)
+            });
+            if let Some(cur_c) = survived_at {
+                let _ = spec
+                    .spells
+                    .push_dur(DurCast::new(SpellId::ImpendingDoom, cur_c));
+            } else {
+                spec.spells.combat_dooms = spec.spells.combat_dooms.saturating_add(1);
+                spec.spells.combat_doom_ward_mana =
+                    spec.spells.combat_doom_ward_mana.saturating_add(ward);
+            }
         }
         for (op, _, must_be_cs, _) in terrain_log {
             if must_be_cs {
@@ -1040,11 +1216,24 @@ pub(crate) fn kill_damage_against_cells(state: &MinionsState, att_cell: u8, def_
 
 #[inline]
 fn can_exile_hit(state: &MinionsState, att_cell: u8, def_cell: u8, want_target: u8) -> bool {
+    if state.is_force_backed(def_cell) || !state.taunt_allows(att_cell, def_cell) {
+        return false;
+    }
     match want_target {
         TARGET_KILL => kill_damage_against_cells(state, att_cell, def_cell) > 0,
         TARGET_UNSUMMON => {
-            !state.effective_stats_at(def_cell).persistent
-                && matches!(state.effective_stats_at(att_cell).attack, Attack::Unsummon(_))
+            if !state.can_enemy_have_unsummon_fate(def_cell) {
+                return false;
+            }
+            let sc = state.unit_dur_at(def_cell).soul_catcher_count() > 0;
+            if sc {
+                kill_damage_against_cells(state, att_cell, def_cell) > 0
+                    || (!state.effective_stats_at(def_cell).persistent
+                        && matches!(state.effective_stats_at(att_cell).attack, Attack::Unsummon(_)))
+            } else {
+                !state.effective_stats_at(def_cell).persistent
+                    && matches!(state.effective_stats_at(att_cell).attack, Attack::Unsummon(_))
+            }
         }
         _ => false,
     }
@@ -1193,6 +1382,346 @@ pub fn realize(state: &MinionsState, spec: &TurnSpec) -> Realized {
     }
 }
 
+/// Hoist `CastSpell(ManaWell, NO_CELL)` (or `Repeat -> ManaWell` if bounced) at `t_pre`
+/// before mid-turn combat/displacement/terrain spells (`#1617 M7`, `#1618 M3.1`).
+fn maybe_hoist_mana_well(
+    s: &mut MinionsState,
+    spec: &SpellTurnSpec,
+    out_spells: Option<&mut SpellTurnSpec>,
+    actions: &mut Vec<MinionsMove>,
+) {
+    if !s.spells_enabled || spec.use_mana_well == 0 || s.side_has_inf_mana(s.side) {
+        return;
+    }
+    let mw_code = (SpellId::ManaWell as u8) + 1;
+    let mw_bounced = spec.repeat_bounced_plus1.contains(&mw_code);
+    if mw_bounced {
+        let rep_mv = MinionsMove::CastSpell {
+            spell: SpellId::Repeat,
+            target: NO_CELL,
+        };
+        if Minions::is_legal(s, &rep_mv) {
+            *s = Minions::apply(s, &rep_mv);
+            actions.push(rep_mv);
+        }
+    }
+    let mw_mv = MinionsMove::CastSpell {
+        spell: SpellId::ManaWell,
+        target: NO_CELL,
+    };
+    if Minions::is_legal(s, &mw_mv) {
+        *s = Minions::apply(s, &mw_mv);
+        actions.push(mw_mv);
+        if let Some(out) = out_spells {
+            out.use_mana_well = 1;
+            if mw_bounced {
+                let _ = out.push_repeat_bounced(SpellId::ManaWell);
+            }
+        }
+    }
+}
+
+/// Remove already-emitted Hook (f2) `WingClip` entries from `spec.durs` so EOT `realize_spells`
+/// does not attempt to cast them a second time (`#1618 M3.2`).
+fn strip_emitted_durs(spec: &SpellTurnSpec, emitted: &[bool; MAX_DUR_CASTS]) -> SpellTurnSpec {
+    if !emitted.iter().any(|&b| b) {
+        return *spec;
+    }
+    let mut filtered = *spec;
+    filtered.n_durs = 0;
+    filtered.durs = [DurCast {
+        spell: 0,
+        target: 0,
+    }; MAX_DUR_CASTS];
+    for (idx, &dc) in spec.durs_slice().iter().enumerate() {
+        if idx < MAX_DUR_CASTS && emitted[idx] {
+            continue;
+        }
+        let _ = filtered.push_dur(dc);
+    }
+    filtered
+}
+
+/// Realize mid-turn `PHASE_ATTACK` surviving-enemy Cat 2a displacements (`spec.spells.disps`)
+/// with Hook (f2) pre-displacement `WingClip` (`#1618 M3.2`) AND Wave-5 Hook (b) `choose_doom_chips`
+/// (`#1620 M7.3`), strictly BEFORE `EndPhase`.
+///
+/// Returns `emitted_durs[idx] == true` for any `DurCast` in `spec.spells.durs` already cast via
+/// Hook (f2) so EOT `realize_spells` skips it.
+fn realize_phase_attack_disps_and_doom_chips(
+    s: &mut MinionsState,
+    spec: &TurnSpec,
+    mut out_spells: Option<&mut SpellTurnSpec>,
+    actions: &mut Vec<MinionsMove>,
+) -> [bool; MAX_DUR_CASTS] {
+    let mut emitted_durs = [false; MAX_DUR_CASTS];
+    if !s.spells_enabled || s.winner != 0 || s.phase != PHASE_ATTACK {
+        return emitted_durs;
+    }
+    let me = s.side;
+
+    // 1. Wave-6 mid-turn `PHASE_ATTACK` displacements + Hook (f2) `WingClip` (`#1618 M3.2`).
+    let disps = spec.spells.disps_slice();
+    if !disps.is_empty() {
+        maybe_hoist_mana_well(s, &spec.spells, out_spells.as_deref_mut(), actions);
+        let mut rem_cat2a = spec.spells.cat2a_cards;
+        for (di, &disp) in disps.iter().enumerate() {
+            let h1 = disp.src;
+            let h2 = disp.dst;
+            if (h1 as usize) >= NUM_CELLS || (h2 as usize) >= NUM_CELLS {
+                continue;
+            }
+            if s.piece_at(h1).is_none_or(|(sd, _)| sd == me) {
+                continue;
+            }
+            // Trace final resting cell of this enemy across subsequent `disps` for Hook (f2).
+            let mut h_final = h2;
+            for next_d in &disps[(di + 1)..] {
+                if next_d.src == h_final {
+                    h_final = next_d.dst;
+                }
+            }
+            // Hook (f2) Pre-Displacement `WingClip`: if enemy starts on plain hex `h1` and lands on
+            // terrain (`h2` or `h_final`), cast declared `WingClip` while enemy is still at `h1`!
+            if s.terrain_at(h1).is_none()
+                && (s.terrain_at(h2).is_some() || s.terrain_at(h_final).is_some())
+            {
+                for (dur_idx, &dc) in spec.spells.durs_slice().iter().enumerate() {
+                    if dur_idx >= MAX_DUR_CASTS || emitted_durs[dur_idx] {
+                        continue;
+                    }
+                    if dc.spell_id() == Some(SpellId::WingClip)
+                        && (dc.target == h_final || dc.target == h2 || dc.target == h1)
+                    {
+                        let wc_mv = MinionsMove::CastSpell {
+                            spell: SpellId::WingClip,
+                            target: h1,
+                        };
+                        if Minions::is_legal(s, &wc_mv) {
+                            *s = Minions::apply(s, &wc_mv);
+                            actions.push(wc_mv);
+                            emitted_durs[dur_idx] = true;
+                            if let Some(out) = out_spells.as_deref_mut() {
+                                let _ = out.push_dur(dc);
+                            }
+                        }
+                    }
+                }
+            }
+            // Keep -> Chip in `PHASE_ATTACK` if enemy is undamaged (`#1618 M3.2`).
+            if s.damage_on(h1) == 0 {
+                if let Some(chips) = Minions::choose_doom_chips(s, &[h1]) {
+                    for cmv in chips {
+                        if Minions::is_legal(s, &cmv) {
+                            *s = Minions::apply(s, &cmv);
+                            actions.push(cmv);
+                        }
+                    }
+                }
+            }
+            if s.piece_at(h1).is_none_or(|(sd, _)| sd == me) || s.damage_on(h1) == 0 {
+                continue;
+            }
+            // Select legal Cat 2a displacement card for `h1 -> h2` (preferring declared `cat2a_cards`).
+            let d12 = dist(h1, h2);
+            let order: &[SpellId] = if d12 == 2 {
+                &[SpellId::DoubleStumble]
+            } else {
+                &[
+                    SpellId::ForceBack,
+                    SpellId::Stumble,
+                    SpellId::WildCard,
+                    SpellId::Trap,
+                    SpellId::DoubleStumble,
+                ]
+            };
+            let mut cast_done = false;
+            for pass_declared_first in [true, false] {
+                for &sp_id in order {
+                    let ci = sp_id.index() - SpellId::Stumble.index();
+                    if pass_declared_first && rem_cat2a[ci] == 0 {
+                        continue;
+                    }
+                    let mv = MinionsMove::CastSpell2 {
+                        spell: sp_id,
+                        target: h1,
+                        target2: h2,
+                    };
+                    // Check if `Repeat` bounce was declared for this Cat 2a spell.
+                    let bounced_code = (sp_id as u8) + 1;
+                    let hand_now = s
+                        .spells
+                        .as_deref()
+                        .map_or(0, |sp| sp.cold.hands[me as usize][sp_id.index()]);
+                    if spec.spells.repeat_bounced_plus1.contains(&bounced_code)
+                        && hand_now == 1
+                        && !s.spells.as_deref().is_some_and(|sp| sp.repeat_spell)
+                    {
+                        let rmv = MinionsMove::CastSpell {
+                            spell: SpellId::Repeat,
+                            target: NO_CELL,
+                        };
+                        if Minions::is_legal(s, &rmv) {
+                            *s = Minions::apply(s, &rmv);
+                            actions.push(rmv);
+                        }
+                    }
+                    if Minions::is_legal(s, &mv) {
+                        *s = Minions::apply(s, &mv);
+                        actions.push(mv);
+                        rem_cat2a[ci] = rem_cat2a[ci].saturating_sub(1);
+                        if let Some(out) = out_spells.as_deref_mut() {
+                            let _ = out.push_disp(disp);
+                            out.cat2a_cards[ci] = out.cat2a_cards[ci].saturating_add(1);
+                        }
+                        cast_done = true;
+                        break;
+                    }
+                }
+                if cast_done {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Wave-5 Hook (b) `choose_doom_chips` (`#1620 M7.3`): emit real `Attack`/`AttackSplit`
+    //    moves in `PHASE_ATTACK` for every undamaged `ImpendingDoom` target in `spec.spells.durs`.
+    let mut doom_targets: Vec<u8> = Vec::new();
+    for &dc in spec.spells.durs_slice() {
+        if dc.spell_id() == Some(SpellId::ImpendingDoom)
+            && (dc.target as usize) < NUM_CELLS
+            && s.piece_at(dc.target).is_some_and(|(sd, _)| sd != me)
+            && s.damage_on(dc.target) == 0
+            && !doom_targets.contains(&dc.target)
+        {
+            doom_targets.push(dc.target);
+        }
+    }
+    if !doom_targets.is_empty() {
+        if let Some(chips) = Minions::choose_doom_chips(s, &doom_targets) {
+            for cmv in chips {
+                if Minions::is_legal(s, &cmv) {
+                    *s = Minions::apply(s, &cmv);
+                    actions.push(cmv);
+                }
+            }
+        }
+    }
+
+    emitted_durs
+}
+
+/// Realize combat using `TurnSat::new_with_spells` / `enumerate_combat_pareto` when `spec`
+/// declares Wave 4/5/6 combat spells (`combat_cards`, `repeat_spent`, `combat_dooms`, or
+/// spell-assisted kills/unsummons that pure-unit combat cannot realize).
+fn realize_combat_with_spells_sat(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    allow_exile: bool,
+) -> Option<(MinionsState, Vec<MinionsMove>)> {
+    if !base.spells_enabled || !has_combat_spells(base) {
+        return None;
+    }
+    let mut fixes: Vec<Fix> = Vec::new();
+    for c in 0..NUM_CELLS as u8 {
+        match base.piece_at(c) {
+            Some((0, _)) => {
+                let k = spec.moves[c as usize];
+                if k != NO_MOVE {
+                    fixes.push(Fix::Move { cell: c, k });
+                }
+            }
+            Some((1, _)) => {
+                fixes.push(Fix::Fate {
+                    cell: c,
+                    t: spec.targets[c as usize],
+                });
+            }
+            _ => {}
+        }
+    }
+
+    // Prefer exact matching Pareto plan when specific combat cards / repeat were declared.
+    let declared_cards = spec.spells.combat_cards;
+    let declared_rep = spec.spells.repeat_spent;
+    let has_specific_cards = declared_cards.iter().any(|&c| c > 0) || declared_rep > 0;
+    if has_specific_cards {
+        let pareto = enumerate_combat_pareto(base, &fixes, allow_exile);
+        let chosen = pareto
+            .iter()
+            .find(|p| {
+                p.combat_cards == declared_cards
+                    && p.repeat_spent == declared_rep
+                    && p.repeat_bounced_plus1 == spec.spells.repeat_bounced_plus1
+            })
+            .or_else(|| {
+                pareto
+                    .iter()
+                    .find(|p| p.combat_cards == declared_cards && p.repeat_spent == declared_rep)
+            })
+            .or_else(|| pareto.first());
+        if let Some(plan) = chosen {
+            let mut s = base.clone();
+            let mut acts = Vec::with_capacity(plan.actions.len() + 1);
+            // Hoist ManaWell first if declared and not already in `plan.actions`.
+            let plan_has_mw = plan.actions.iter().any(|m| {
+                matches!(
+                    m,
+                    MinionsMove::CastSpell {
+                        spell: SpellId::ManaWell,
+                        ..
+                    }
+                )
+            });
+            if spec.spells.use_mana_well != 0 && !plan_has_mw {
+                maybe_hoist_mana_well(&mut s, &spec.spells, None, &mut acts);
+            }
+            let mut all_ok = true;
+            for &mv in plan.actions.iter() {
+                if !Minions::is_legal(&s, &mv) {
+                    all_ok = false;
+                    break;
+                }
+                s = Minions::apply(&s, &mv);
+                acts.push(mv);
+            }
+            if all_ok {
+                return Some((s, acts));
+            }
+        }
+    }
+
+    let mut sat = TurnSat::new_with_spells(base, allow_exile);
+    if let SatResult::Witness(w, order) = sat.complete(&fixes) {
+        if sat_verify(base, &w, &order).is_ok() {
+            let mut s = base.clone();
+            let mut acts = Vec::with_capacity(order.len() + 1);
+            let order_has_mw = order.iter().any(|m| {
+                matches!(
+                    m,
+                    MinionsMove::CastSpell {
+                        spell: SpellId::ManaWell,
+                        ..
+                    }
+                )
+            });
+            if spec.spells.use_mana_well != 0 && !order_has_mw {
+                maybe_hoist_mana_well(&mut s, &spec.spells, None, &mut acts);
+            }
+            for mv in order {
+                if !Minions::is_legal(&s, &mv) {
+                    return None;
+                }
+                s = Minions::apply(&s, &mv);
+                acts.push(mv);
+            }
+            return Some((s, acts));
+        }
+    }
+    None
+}
+
 /// Realize only the `(Fates, CombatMoves)` attack phase of `spec` from `base`, stopping
 /// BEFORE the trailing `EndPhase` so `s_cs.phase == PHASE_ATTACK` (unless the enemy
 /// Necromancer was killed / board reset mid-turn, in which case it returns immediately).
@@ -1229,6 +1758,18 @@ pub fn attack_part_combat_only(
     let start_post_reset = base.post_reset_same_turn;
     let start_scores = base.scores;
 
+    // Fast path: if `spec` declares Wave 4/5 combat spells (`combat_cards`, `combat_dooms`,
+    // `repeat_spent`), realize directly via `TurnSat::new_with_spells` / Pareto first.
+    if base.spells_enabled
+        && (spec.spells.combat_cards_total() > 0
+            || spec.spells.combat_dooms > 0
+            || spec.spells.repeat_spent > 0)
+    {
+        if let Some((s_sp, sp_acts)) = realize_combat_with_spells_sat(base, spec, allow_exile) {
+            return Ok((s_sp, sp_acts));
+        }
+    }
+
     // Fast path: `realize_canonical_into` with `stop_at_spawn = true`, stripping any trailing `EndPhase`.
     let mut fast_acts = Vec::with_capacity(32);
     let (mut s_fast, out_fast, fid_fast) = realize_canonical_into(base, &fc, true, &mut fast_acts);
@@ -1250,6 +1791,13 @@ pub fn attack_part_combat_only(
             s_fast.ply = s_fast.ply.saturating_sub(1);
         }
         return Ok((s_fast, fast_acts));
+    }
+
+    // Spell-combat SAT fallback when pure-unit realization fell short and combat spells are held.
+    if base.spells_enabled && has_combat_spells(base) {
+        if let Some((s_sp, sp_acts)) = realize_combat_with_spells_sat(base, spec, allow_exile) {
+            return Ok((s_sp, sp_acts));
+        }
     }
 
     // Complete fallback via `steps::turn_actions` (runs DP, sequential, exact DFS, and SAT),
@@ -1458,7 +2006,7 @@ pub(crate) fn combat_fixpoint_step(
                     if want_t == TARGET_KILL
                         || (want_t == TARGET_UNSUMMON
                             && s.piece_at(e)
-                                .is_some_and(|_| !s.effective_stats_at(e).persistent))
+                                .is_some_and(|_| s.can_enemy_have_unsummon_fate(e)))
                     {
                         tgt_bb |= bit(e);
                     }
@@ -2063,6 +2611,33 @@ pub fn realize_pcb_turn(
         return Ok(acts);
     }
 
+    // Wave-6 mid-turn `CombatSpells` displacements + Hook (f2) pre-displacement `WingClip`
+    // run strictly between `CombatMoves` and `PostCombatBoard` (`#1618 M3.2`).
+    let mut emitted_durs = [false; MAX_DUR_CASTS];
+    if s_cs.spells_enabled && !spec.spells.disps_slice().is_empty() && s_cs.phase == PHASE_ATTACK {
+        let mut s_tmp = *spec;
+        // Run ONLY `disps` + Hook (f2) here; Hook (b) doom chips splice right before `EndPhase` below.
+        let mut only_wc = SpellTurnSpec::EMPTY;
+        only_wc.use_mana_well = spec.spells.use_mana_well;
+        only_wc.disps = spec.spells.disps;
+        only_wc.n_disps = spec.spells.n_disps;
+        only_wc.cat2a_cards = spec.spells.cat2a_cards;
+        only_wc.repeat_bounced_plus1 = spec.spells.repeat_bounced_plus1;
+        only_wc.durs = spec.spells.durs;
+        only_wc.n_durs = spec.spells.n_durs;
+        // Temporarily mask non-WingClip durs so Hook (b) runs after PCB walks.
+        for i in 0..(only_wc.n_durs as usize).min(MAX_DUR_CASTS) {
+            if only_wc.durs[i].spell_id() == Some(SpellId::ImpendingDoom) {
+                only_wc.durs[i] = DurCast {
+                    spell: 0,
+                    target: NO_CELL,
+                };
+            }
+        }
+        s_tmp.spells = only_wc;
+        emitted_durs = realize_phase_attack_disps_and_doom_chips(&mut s_cs, &s_tmp, None, &mut acts);
+    }
+
     let combat_units_alive = committed_combat_dests & s_cs.side_bb(0);
     let ctx = PcbCtx::new(base, &s_cs, combat_units_alive, allow_exile);
     let mut necro_move = if ctx.necro_orig != NO_CELL {
@@ -2099,17 +2674,32 @@ pub fn realize_pcb_turn(
         });
 
     let pcb_moves = pcb_realize_to_moves(&s_cs, &ctx, necro_move, &spec.spawns, &target)?;
+    let mut doom_chipped = false;
     for mv in pcb_moves {
+        // `#1620 M7.3`: splice Hook (b) `choose_doom_chips` strictly BEFORE `EndPhase`
+        // closes `PHASE_ATTACK`!
+        if !doom_chipped && mv == MinionsMove::EndPhase && s_cs.phase == PHASE_ATTACK {
+            doom_chipped = true;
+            let mut doom_only = *spec;
+            doom_only.spells.n_disps = 0;
+            let _ = realize_phase_attack_disps_and_doom_chips(&mut s_cs, &doom_only, None, &mut acts);
+        }
         if !Minions::is_legal(&s_cs, &mv) {
             return Err("illegal pcb move");
         }
         s_cs = Minions::apply(&s_cs, &mv);
         acts.push(mv);
     }
+    if !doom_chipped && s_cs.phase == PHASE_ATTACK && s_cs.winner == 0 && s_cs.side == 0 {
+        let mut doom_only = *spec;
+        doom_only.spells.n_disps = 0;
+        let _ = realize_phase_attack_disps_and_doom_chips(&mut s_cs, &doom_only, None, &mut acts);
+    }
 
     if s_cs.winner == 0 && s_cs.side == 0 {
         if s_cs.spells_enabled {
-            apply_end_durations_and_settlement(&mut s_cs, &spec.spells, None, Some(&mut acts))?;
+            let eot_spells = strip_emitted_durs(&spec.spells, &emitted_durs);
+            apply_end_durations_and_settlement(&mut s_cs, &eot_spells, None, Some(&mut acts))?;
         }
         if s_cs.winner == 0 && s_cs.side == 0 {
             if !Minions::is_legal(&s_cs, &MinionsMove::EndPhase) {
@@ -2199,9 +2789,13 @@ fn realize_canonical_into(
     let start_post_reset = s.post_reset_same_turn;
     let start_scores = s.scores;
 
-    // Pre-combat `CombatSpells` terrain ops (if declared in legacy non-PCB mode):
-    // hoist `ManaWell` (if requested) and execute `cs_terrain_ops` via `realize_combat_with_cspell`.
+    // Pre-combat `CombatSpells` terrain ops or Wave 4/5 spell-assisted combat:
+    // hoist `ManaWell` (if requested) before any mid-turn combat/displacement spells (`#1618 M3.1`).
     let mut tr = init_combat_tracker(&s, spec, true);
+    let wants_spell_combat = s.spells_enabled
+        && (spec.spells.combat_cards_total() > 0
+            || spec.spells.combat_dooms > 0
+            || spec.spells.repeat_spent > 0);
     if s.spells_enabled && !spec.spells.cs_terrain_ops_slice().is_empty() {
         if let Ok((s_after, cs_acts)) = realize_combat_with_cspell(&s, spec, true) {
             s = s_after;
@@ -2229,7 +2823,41 @@ fn realize_canonical_into(
             out = tr.out;
             fid = tr.fid;
         }
+    } else if wants_spell_combat {
+        if let Some((s_sp, sp_acts)) = realize_combat_with_spells_sat(&s, spec, true) {
+            s = s_sp;
+            actions.extend(sp_acts);
+            out.moves = spec.moves;
+            out.targets = spec.targets;
+            out.spells.combat_cards = spec.spells.combat_cards;
+            out.spells.repeat_spent = spec.spells.repeat_spent;
+            out.spells.repeat_bounced_plus1 = spec.spells.repeat_bounced_plus1;
+            out.spells.combat_ward_mana = spec.spells.combat_ward_mana;
+            out.spells.combat_dooms = spec.spells.combat_dooms;
+            out.spells.combat_doom_ward_mana = spec.spells.combat_doom_ward_mana;
+            out.spells.use_mana_well = spec.spells.use_mana_well;
+            fid.declared_moves = tr.fid.declared_moves;
+            fid.done_moves = tr.fid.declared_moves;
+            fid.declared_kills = tr.fid.declared_kills;
+            fid.done_kills = tr.fid.declared_kills;
+        } else {
+            maybe_hoist_mana_well(&mut s, &spec.spells, Some(&mut out.spells), actions);
+            combat_fixpoint_step(
+                &mut s,
+                spec,
+                &mut tr,
+                actions,
+                start_post_reset,
+                start_scores,
+                true,
+            );
+            out = tr.out;
+            fid = tr.fid;
+        }
     } else {
+        if s.spells_enabled && spec.spells.has_combat_spells() {
+            maybe_hoist_mana_well(&mut s, &spec.spells, Some(&mut out.spells), actions);
+        }
         combat_fixpoint_step(
             &mut s,
             spec,
@@ -2245,11 +2873,21 @@ fn realize_canonical_into(
 
     let board_reset = (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
 
+    // `#1618 M3.2` + `#1620 M7.3`: emit Wave-6 mid-turn displacements + Hook (f2) `WingClip`
+    // AND Wave-5 Hook (b) `choose_doom_chips` strictly AFTER `exile_pending` flush and BEFORE `EndPhase`.
+    let mut emitted_durs = [false; MAX_DUR_CASTS];
+    if s.winner == 0 && !board_reset && s.spells_enabled && s.phase == PHASE_ATTACK && !stop_at_spawn
+    {
+        emitted_durs =
+            realize_phase_attack_disps_and_doom_chips(&mut s, spec, Some(&mut out.spells), actions);
+    }
+
     // ── Close the attack phase. When spawn-locked this ends the turn outright
     // (after realizing Spell Era durations/settlement when `spells_enabled`).
     // Under `stop_at_spawn` (`realize_attack`) on a spawn-locked Spell Era turn
     // (Turn 0 or post-reset), leave the turn open so `EndDurations -> CardSettlement`
     // can run before `PickSpell`/`EndPhase` (`B3`).
+    let eot_spells = strip_emitted_durs(&spec.spells, &emitted_durs);
     if s.winner == 0 && !board_reset {
         if s.phase == PHASE_ATTACK && !s.spawn_locked {
             actions.push(MinionsMove::EndPhase);
@@ -2259,7 +2897,7 @@ fn realize_canonical_into(
             // Keep `s.side == me, s.phase == PHASE_ATTACK, s.spawn_locked == true`.
         } else {
             if s.spells_enabled && !stop_at_spawn {
-                realize_spells(&mut s, &spec.spells, &mut out.spells, actions);
+                realize_spells(&mut s, &eot_spells, &mut out.spells, actions);
             }
             actions.push(MinionsMove::EndPhase);
             s = Minions::apply(&s, &MinionsMove::EndPhase);
@@ -2305,7 +2943,7 @@ fn realize_canonical_into(
             fid.done_spawns += 1;
         }
         if s.spells_enabled && s.winner == 0 {
-            realize_spells(&mut s, &spec.spells, &mut out.spells, actions);
+            realize_spells(&mut s, &eot_spells, &mut out.spells, actions);
         }
         actions.push(MinionsMove::EndPhase);
         s = Minions::apply(&s, &MinionsMove::EndPhase);
@@ -2404,15 +3042,21 @@ fn attack_pass(
     let enemies = side_bb(s, 1 - me);
     let (mut tgt_buf, mut nt) = ([0u8; NUM_CELLS], 0usize);
     for e in cells(enemies) {
+        if s.is_force_backed(e) {
+            continue;
+        }
         if spec.targets[e as usize] == TARGET_UNSUMMON
             && s.piece_at(e)
-                .is_some_and(|(sd, _)| sd != me && !s.effective_stats_at(e).persistent)
+                .is_some_and(|(sd, _)| sd != me && s.can_enemy_have_unsummon_fate(e))
         {
             tgt_buf[nt] = e;
             nt += 1;
         }
     }
     for e in cells(enemies) {
+        if s.is_force_backed(e) {
+            continue;
+        }
         if spec.targets[e as usize] == TARGET_KILL && is_enemy(s, e, me) {
             tgt_buf[nt] = e;
             nt += 1;
@@ -2421,6 +3065,98 @@ fn attack_pass(
     let target_cells = &tgt_buf[..nt];
     if target_cells.is_empty() {
         return false;
+    }
+
+    // Wave-5 `Absorb` weakest-first stripping pass (flurry `AttackSplit(1)` -> min dmg -> stars)
+    // and combat `ImpendingDoom` (`#1620 M6.2`) for declared targets carrying `Absorb` / `SoulCatcher`.
+    if s.spells_enabled {
+        for &e in target_cells {
+            while s.unit_dur_at(e).absorb_count() > 0 {
+                // Pick weakest legal ready attacker in range respecting `taunt_allows`.
+                let mut best: Option<(u16, u8, Option<u8>)> = None;
+                for a in cells(side_bb(s, me)) {
+                    let Some((_, u)) = s.piece_at(a) else {
+                        continue;
+                    };
+                    if !s.can_attack_piece(a, u) {
+                        continue;
+                    }
+                    let st = s.effective_stats_at(a);
+                    if dist(a, e) > u32::from(st.range) || !s.taunt_allows(a, e) {
+                        continue;
+                    }
+                    let cand = match st.attack {
+                        Attack::Damage(0) => continue,
+                        Attack::Damage(_) if st.flurry => (0u16, a, Some(1u8)),
+                        Attack::Damage(d) => (u16::from(d), a, None),
+                        Attack::Unsummon(_) => (300u16, a, None),
+                    };
+                    if best.is_none_or(|b| cand < b) {
+                        best = Some(cand);
+                    }
+                }
+                let Some((_, from, split)) = best else {
+                    break;
+                };
+                let mv = match split {
+                    Some(dmg) => MinionsMove::AttackSplit { from, to: e, dmg },
+                    None => MinionsMove::Attack { from, to: e },
+                };
+                if !Minions::is_legal(s, &mv) {
+                    break;
+                }
+                *s = Minions::apply(s, &mv);
+                actions.push(mv);
+                fired = true;
+            }
+            // `#1620 M6.2`: combat `ImpendingDoom` on damaged `SoulCatcher(1)` `TARGET_KILL` target
+            // (hoisting `ManaWell` if `Phi_no < 0 && can_use_well`).
+            if spec.targets[e as usize] == TARGET_KILL
+                && spec.spells.combat_dooms > 0
+                && s.unit_dur_at(e).soul_catcher_count() == 1
+                && s.unit_dur_at(e).doom_count() == 0
+                && s.damage_on(e) > 0
+            {
+                let doom_mv = MinionsMove::CastSpell {
+                    spell: SpellId::ImpendingDoom,
+                    target: e,
+                };
+                if !Minions::is_legal(s, &doom_mv) {
+                    if let Some(sp) = s.spells.as_deref() {
+                        let ev = PhiEval::compute(
+                            i32::from(sp.mana),
+                            i32::from(sp.cold.hand_size(me)),
+                            s.side_has_inf_mana(me),
+                            sp.cold.hands[me as usize][SpellId::ManaWell.index()],
+                            1,
+                            0,
+                            1 + i32::from(s.effective_stats_at(e).ward),
+                        );
+                        if ev.phi_no < 0 && ev.can_use_well {
+                            let mw = MinionsMove::CastSpell {
+                                spell: SpellId::ManaWell,
+                                target: NO_CELL,
+                            };
+                            if Minions::is_legal(s, &mw) {
+                                *s = Minions::apply(s, &mw);
+                                actions.push(mw);
+                                out.spells.use_mana_well = 1;
+                                fired = true;
+                            }
+                        }
+                    }
+                }
+                if Minions::is_legal(s, &doom_mv) {
+                    let ward = s.effective_stats_at(e).ward;
+                    *s = Minions::apply(s, &doom_mv);
+                    actions.push(doom_mv);
+                    out.spells.combat_dooms = out.spells.combat_dooms.saturating_add(1);
+                    out.spells.combat_doom_ward_mana =
+                        out.spells.combat_doom_ward_mana.saturating_add(ward);
+                    fired = true;
+                }
+            }
+        }
     }
 
     let (mut atk_buf, mut na) = ([0u8; NUM_CELLS], 0usize);
@@ -2448,47 +3184,60 @@ fn attack_pass(
         .iter()
         .map(|&e| {
             let want_t = spec.targets[e as usize];
-            let (need, mut reach): (u32, Vec<(usize, u32)>) = if want_t == TARGET_UNSUMMON {
-                let r = atk_cells
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &a)| {
-                        let st = s.effective_stats_at(a);
-                        (matches!(st.attack, Attack::Unsummon(_))
-                            && dist(a, e) <= u32::from(st.range))
-                        .then_some((i, 1u32))
-                    })
-                    .collect();
-                (1, r)
-            } else {
-                let r = atk_cells
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &a)| {
-                        let st = s.effective_stats_at(a);
-                        if dist(a, e) > u32::from(st.range) {
-                            return None;
-                        }
-                        let d = match st.attack {
-                            Attack::Damage(0) => 0u32,
-                            Attack::Damage(_) if st.flurry => 1u32,
-                            Attack::Unsummon(k) if k > 1 => {
-                                u32::from(s.effective_stats_at(e).persistent)
-                            }
-                            _ => u32::from(kill_damage_against_cells(s, a, e)),
-                        };
-                        (d > 0).then_some((i, d))
-                    })
-                    .collect();
-                (
-                    u32::from(
+            let has_sc = s.unit_dur_at(e).soul_catcher_count() > 0;
+            let (need, mut reach): (u32, Vec<(usize, u32)>) =
+                if want_t == TARGET_UNSUMMON && !has_sc && !s.effective_stats_at(e).persistent {
+                    let r = atk_cells
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &a)| {
+                            let st = s.effective_stats_at(a);
+                            (matches!(st.attack, Attack::Unsummon(_))
+                                && dist(a, e) <= u32::from(st.range)
+                                && s.taunt_allows(a, e))
+                            .then_some((i, 1u32))
+                        })
+                        .collect();
+                    (1, r)
+                } else {
+                    let need_hp = u32::from(
                         s.effective_stats_at(e)
                             .defense
                             .saturating_sub(s.damage_on(e)),
-                    ),
-                    r,
-                )
-            };
+                    );
+                    let r = atk_cells
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &a)| {
+                            let st = s.effective_stats_at(a);
+                            if dist(a, e) > u32::from(st.range) || !s.taunt_allows(a, e) {
+                                return None;
+                            }
+                            let d = match st.attack {
+                                Attack::Damage(0) => 0u32,
+                                Attack::Damage(_) if st.flurry => 1u32,
+                                Attack::Unsummon(k) if k > 1 => {
+                                    if want_t == TARGET_UNSUMMON
+                                        && !s.effective_stats_at(e).persistent
+                                    {
+                                        need_hp
+                                    } else {
+                                        u32::from(s.effective_stats_at(e).persistent)
+                                    }
+                                }
+                                Attack::Unsummon(_)
+                                    if want_t == TARGET_UNSUMMON
+                                        && !s.effective_stats_at(e).persistent =>
+                                {
+                                    need_hp
+                                }
+                                _ => u32::from(kill_damage_against_cells(s, a, e)),
+                            };
+                            (d > 0).then_some((i, d))
+                        })
+                        .collect();
+                    (need_hp, r)
+                };
             // Preference order, honoured by the greedy tier: units with no
             // pending move first, since spending their attack costs nothing.
             reach.sort_by_key(|&(i, d)| (want[atk_cells[i] as usize] != NO_CELL, Reverse(d), i));
@@ -5034,5 +5783,239 @@ mod pcb_turn_tests {
         let end_c = assert_legal_seq(&s_c, &r_c.actions);
         assert_eq!(end_c.piece_at(h_flood), Some((0, Unit::ZOMBIE)));
         assert_eq!(end_c.terrain_at(h_new), Some(TerrainKind::Flood));
+    }
+}
+
+#[cfg(test)]
+mod w456_combat_turn_tests {
+    use super::{realize, TurnSpec, TARGET_UNSUMMON};
+    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{DurCast, EnemyDisp, SpellId, FULL_46_SPELL_MASK};
+    use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable};
+    use playground_core::Game;
+
+    fn assert_legal_seq(base: &MinionsState, acts: &[MinionsMove]) -> MinionsState {
+        let mut cur = base.clone();
+        for (i, mv) in acts.iter().enumerate() {
+            assert!(
+                Minions::is_legal(&cur, mv),
+                "step {i} illegal move {mv:?} in phase {}",
+                cur.phase
+            );
+            cur = Minions::apply(&cur, mv);
+        }
+        cur
+    }
+
+    fn w456_roster() -> RosterRef {
+        let grunt = UnitDef::new(1, 1, 1, 3, 1, 1, false, false, false, false);
+        let flier = UnitDef::new(2, 1, 1, 4, 2, 1, false, true, false, false);
+        UnitTable::from_slice(&[grunt, flier])
+    }
+
+    fn base_turn(roster: RosterRef, hand: &[(SpellId, u8)], mana: i8) -> MinionsState {
+        let mask = roster.all_buyable_mask();
+        let mut s = MinionsState::with_bid(0)
+            .with_roster(roster, [mask, mask])
+            .with_spells_empty_hands(FULL_46_SPELL_MASK, false, 123);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 2;
+        s.spawn_locked = false;
+        if let Some(sp) = s.spells.as_deref_mut() {
+            sp.mana = mana;
+            let cold = sp.cold_mut();
+            for &(id, cnt) in hand {
+                cold.hands[0][id.index()] = cnt;
+            }
+        }
+        s
+    }
+
+    /// `#1620 M6.3, M7.3`: Hook (b) `choose_doom_chips` emits real `Attack` in `PHASE_ATTACK`
+    /// BEFORE `EndPhase` for undamaged `ImpendingDoom` targets in `spec.spells.durs`, and
+    /// `TurnSpec::from_play` classifies surviving vs combat-killed `ImpendingDoom` + `SoulCatcher`!
+    #[test]
+    fn w5_hook_b_choose_doom_chips_and_from_play_classification() {
+        let roster = w456_roster();
+        let u_grunt = Unit::slot(0); // atk 1, def 3
+        let mut s = base_turn(roster, &[(SpellId::ImpendingDoom, 1)], 2);
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+        let c_a = idx(3, 3);
+        let c_e = idx(3, 4);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[c_a as usize] = encode_cell(0, u_grunt);
+        s.cells[c_e as usize] = encode_cell(1, u_grunt); // undamaged!
+
+        let mut spec = TurnSpec::empty();
+        assert!(spec
+            .spells
+            .push_dur(DurCast::new(SpellId::ImpendingDoom, c_e)));
+        let r = realize(&s, &spec);
+        let _end = assert_legal_seq(&s, &r.actions);
+        let atk_pos = r
+            .actions
+            .iter()
+            .position(|m| matches!(m, MinionsMove::Attack { from, to } if *from == c_a && *to == c_e))
+            .expect("Hook (b) must emit real Attack chip");
+        let first_end_phase = r
+            .actions
+            .iter()
+            .position(|m| matches!(m, MinionsMove::EndPhase))
+            .expect("must have EndPhase");
+        let doom_pos = r
+            .actions
+            .iter()
+            .position(|m| {
+                matches!(
+                    m,
+                    MinionsMove::CastSpell {
+                        spell: SpellId::ImpendingDoom,
+                        target
+                    } if *target == c_e
+                )
+            })
+            .expect("must cast ImpendingDoom");
+        assert!(
+            atk_pos < first_end_phase,
+            "Hook (b) Attack chip MUST run BEFORE EndPhase"
+        );
+        assert!(doom_pos > first_end_phase);
+
+        // `TurnSpec::from_play`: surviving ImpendingDoom -> `durs`, combat-killed -> `combat_dooms`,
+        // SoulCatcher lethal kill -> `TARGET_UNSUMMON`.
+        let mut it = r.actions.clone().into_iter();
+        let rec = TurnSpec::from_play(&s, |_| it.next());
+        assert_eq!(rec.spells.combat_dooms, 0);
+        assert!(rec
+            .spells
+            .durs_slice()
+            .contains(&DurCast::new(SpellId::ImpendingDoom, c_e)));
+
+        // SoulCatcher(1) killed by normal attack -> `TARGET_UNSUMMON` in `from_play`!
+        let mut s_sc = base_turn(roster, &[], 0);
+        s_sc.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s_sc.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s_sc.cells[c_a as usize] = encode_cell(0, u_grunt);
+        s_sc.cells[c_e as usize] = encode_cell(1, u_grunt);
+        s_sc.set_damage_on(c_e, 2); // 1 HP left
+        {
+            let est = s_sc.stats_for(1, u_grunt);
+            let sp = s_sc.spells.as_deref_mut().unwrap();
+            sp.unit_durs[c_e as usize].apply_spell(&est, SpellId::SoulCatcher);
+            sp.has_any_dur = true;
+        }
+        let play_sc = vec![
+            MinionsMove::Attack { from: c_a, to: c_e },
+            MinionsMove::EndPhase,
+            MinionsMove::EndPhase,
+        ];
+        let _ = assert_legal_seq(&s_sc, &play_sc);
+        let mut it_sc = play_sc.into_iter();
+        let rec_sc = TurnSpec::from_play(&s_sc, |_| it_sc.next());
+        assert_eq!(rec_sc.targets[c_e as usize], TARGET_UNSUMMON);
+    }
+
+    /// `#1618 M3.1, M3.2`: Hoist `CastSpell(ManaWell)` BEFORE mid-turn spells, emit
+    /// `[Hook (f2) CastSpell(WingClip, h1)] -> [Keep->Chip Attack] -> [CastSpell2(Stumble, h1, h2)]`
+    /// in `PHASE_ATTACK` BEFORE `EndPhase`, and skip already-emitted `WingClip` at EOT!
+    #[test]
+    fn w6_hook_f2_wing_clip_pre_displacement_and_mana_well_hoist() {
+        let roster = w456_roster();
+        let u_grunt = Unit::slot(0); // atk 1, def 3
+        let u_flier = Unit::slot(1); // flying, def 4 (can enter Firestorm!)
+        let mut s = base_turn(
+            roster,
+            &[
+                (SpellId::ManaWell, 1),
+                (SpellId::WingClip, 1),
+                (SpellId::Stumble, 1),
+            ],
+            0, // mana=0 with Ward 2 on enemy -> REQUIRES ManaWell hoist!
+        );
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+        let c_a = idx(3, 3);
+        let h1 = idx(3, 4); // plain hex
+        let h2 = idx(4, 4); // Firestorm terrain (dist(h1, h2) == 1)
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[c_a as usize] = encode_cell(0, u_grunt);
+        s.cells[h1 as usize] = encode_cell(1, u_flier);
+        {
+            let est = s.stats_for(1, u_flier);
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.terrains[TerrainKind::Firestorm.index()] = h2;
+            sp.unit_durs[h1 as usize].apply_spell(&est, SpellId::Shield);
+            sp.unit_durs[h1 as usize].apply_spell(&est, SpellId::Shield); // Ward 2!
+            sp.has_any_dur = true;
+        }
+
+        let mut spec = TurnSpec::empty();
+        spec.spells.use_mana_well = 1;
+        assert!(spec.spells.push_disp(EnemyDisp::new(h1, h2)));
+        spec.spells.cat2a_cards[0] = 1; // Stumble
+        assert!(spec
+            .spells
+            .push_dur(DurCast::new(SpellId::WingClip, h2)));
+
+        let r = realize(&s, &spec);
+        let end = assert_legal_seq(&s, &r.actions);
+
+        let mw_pos = r
+            .actions
+            .iter()
+            .position(|m| matches!(m, MinionsMove::CastSpell { spell: SpellId::ManaWell, .. }))
+            .expect("ManaWell must be hoisted");
+        let wc_positions: Vec<usize> = r
+            .actions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                matches!(m, MinionsMove::CastSpell { spell: SpellId::WingClip, .. }).then_some(i)
+            })
+            .collect();
+        assert_eq!(
+            wc_positions.len(),
+            1,
+            "Hook (f2) WingClip must be emitted ONCE (skipped at EOT)"
+        );
+        let wc_pos = wc_positions[0];
+        let atk_pos = r
+            .actions
+            .iter()
+            .position(|m| matches!(m, MinionsMove::Attack { from, to } if *from == c_a && *to == h1))
+            .expect("Keep->Chip Attack must be emitted");
+        let disp_pos = r
+            .actions
+            .iter()
+            .position(|m| {
+                matches!(
+                    m,
+                    MinionsMove::CastSpell2 {
+                        spell: SpellId::Stumble,
+                        target,
+                        target2
+                    } if *target == h1 && *target2 == h2
+                )
+            })
+            .expect("Stumble displacement must be emitted");
+        let first_end_phase = r
+            .actions
+            .iter()
+            .position(|m| matches!(m, MinionsMove::EndPhase))
+            .expect("must close PHASE_ATTACK");
+
+        assert!(mw_pos < wc_pos, "ManaWell hoist must precede Hook (f2) WingClip");
+        assert!(wc_pos < disp_pos, "Hook (f2) WingClip on plain h1 must precede displacement to terrain h2");
+        assert!(atk_pos < disp_pos, "Keep->Chip must precede Stumble");
+        assert!(disp_pos < first_end_phase, "Displacement must execute in PHASE_ATTACK before EndPhase");
+        assert_eq!(end.piece_at(h2), Some((1, u_flier)));
+        assert!(!end.effective_stats_at(h2).flying, "enemy flier must have WingClip applied");
     }
 }
