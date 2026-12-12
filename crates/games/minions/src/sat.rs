@@ -3019,7 +3019,14 @@ impl TurnSat {
                     }
                 }
                 if f.exiled != 0 && self.val(f.exiled) {
+                    let double_exile = self.base.spells_enabled && {
+                        let d = self.base.unit_dur_at(f.cell);
+                        d.doom_count() > 0 && d.has_undying() && d.soul_catcher_count() == 0
+                    };
                     evs.push((f.ev_exile, MinionsMove::Exile { at: fdest[i] }));
+                    if double_exile {
+                        evs.push((f.ev_exile, MinionsMove::Exile { at: fdest[i] }));
+                    }
                 }
             }
             for i in 0..nf {
@@ -3306,7 +3313,14 @@ impl TurnSat {
             }
 
             if f.exiled != 0 && self.val(f.exiled) {
+                let double_exile = self.base.spells_enabled && {
+                    let d = self.base.unit_dur_at(f.cell);
+                    d.doom_count() > 0 && d.has_undying() && d.soul_catcher_count() == 0
+                };
                 push_ev(f.ev_exile, 6, MinionsMove::Exile { at: from });
+                if double_exile {
+                    push_ev(f.ev_exile, 6, MinionsMove::Exile { at: from });
+                }
             }
         }
 
@@ -3602,15 +3616,6 @@ impl TurnSat {
                 }
                 sim = Minions::apply(&sim, &mv);
                 out_acts.push(mv);
-                // `N1`: Doomed `Undying` revives in place on 1st `Exile { at }`; emit the 2nd
-                // `Exile { at }` immediately so the hex is freed and `MOVE_EXILE` completes.
-                if let MinionsMove::Exile { at } = mv {
-                    if sim.piece_at(at).is_some_and(|(sd, _)| sd == 0) && Minions::is_legal(&sim, &mv)
-                    {
-                        sim = Minions::apply(&sim, &mv);
-                        out_acts.push(mv);
-                    }
-                }
             } else {
                 if let MinionsMove::Attack { to, .. } | MinionsMove::AttackSplit { to, .. } = mv {
                     if sim.piece_at(to).is_none_or(|(sd, _)| sd == 0) {
@@ -3622,15 +3627,6 @@ impl TurnSat {
                 }
                 sim = Minions::apply(&sim, &mv);
                 out_acts.push(mv);
-                // `N1`: Doomed `Undying` revives in place on 1st `Exile { at }`; emit the 2nd
-                // `Exile { at }` immediately so the hex is freed and `MOVE_EXILE` completes.
-                if let MinionsMove::Exile { at } = mv {
-                    if sim.piece_at(at).is_some_and(|(sd, _)| sd == 0) && Minions::is_legal(&sim, &mv)
-                    {
-                        sim = Minions::apply(&sim, &mv);
-                        out_acts.push(mv);
-                    }
-                }
             }
         }
 

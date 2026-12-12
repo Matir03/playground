@@ -3053,6 +3053,28 @@ fn finish_draft(
     schedule(root, q, d, win_only)
 }
 
+/// Apply `MinionsMove::Exile { at }` and, if a doomed `Undying` unit revived in place at `at`,
+/// immediately apply a 2nd `Exile { at }` so the hex is cleanly vacated (`N4`).
+#[inline]
+fn apply_clearing_exile(
+    s: &MinionsState,
+    at: u8,
+    mut actions: Option<&mut Vec<MinionsMove>>,
+) -> MinionsState {
+    let mv = MinionsMove::Exile { at };
+    let mut next = Minions::apply(s, &mv);
+    if let Some(acts) = actions.as_deref_mut() {
+        acts.push(mv);
+    }
+    if next.piece_at(at).is_some_and(|(sd, _)| sd == s.side) && next.can_exile_piece(at) {
+        next = Minions::apply(&next, &mv);
+        if let Some(acts) = actions {
+            acts.push(mv);
+        }
+    }
+    next
+}
+
 /// Play the draft: moves whenever possible (prioritizing exiled relays, and cycles when friends want each other's
 /// hexes), exiled attackers strike all their targets and exile immediately, and each target's remaining blows fire once ready.
 fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &'static str> {
@@ -3137,9 +3159,7 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
         // 1. Exiled non-attackers exile immediately (freeing their origins).
         for f in 0..nf {
             if d.is_exiled(f) && !d.has_attack(f) && !has(exiled_done, f as u8) && s.can_exile_piece(at[f]) {
-                let mv = MinionsMove::Exile { at: at[f] };
-                s = Minions::apply(&s, &mv);
-                actions.push(mv);
+                s = apply_clearing_exile(&s, at[f], Some(&mut actions));
                 exiled_done |= bit(f as u8);
                 progress = true;
             }
@@ -3177,9 +3197,7 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
                 break;
             }
             if (d.attack_mask[f] & !attacked_e[f]) == 0 && s.can_exile_piece(at[f]) {
-                let mv = MinionsMove::Exile { at: at[f] };
-                s = Minions::apply(&s, &mv);
-                actions.push(mv);
+                s = apply_clearing_exile(&s, at[f], Some(&mut actions));
                 exiled_done |= bit(f as u8);
                 progress = true;
             }
@@ -5749,8 +5767,7 @@ fn fpt_spell_lift(root: &Root, q: &Query) -> Option<Plan> {
                 } else if q.dest[fi] == DestCommit::Exiled {
                     let mv = MinionsMove::Exile { at: cur_fpos[fi] };
                     if Minions::is_legal(&cur, &mv) {
-                        cur = Minions::apply(&cur, &mv);
-                        cur_acts.push(mv);
+                        cur = apply_clearing_exile(&cur, cur_fpos[fi], Some(&mut cur_acts));
                     }
                 }
             }
@@ -6242,8 +6259,7 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                     if q.dest[fi] == DestCommit::Exiled {
                         let mv = MinionsMove::Exile { at: f_pos[fi] };
                         if Minions::is_legal(&s1, &mv) {
-                            s1 = Minions::apply(&s1, &mv);
-                            acts.push(mv);
+                            s1 = apply_clearing_exile(&s1, f_pos[fi], Some(&mut acts));
                         }
                     }
                 }
@@ -8797,7 +8813,7 @@ fn move_try_core<const STATE: bool>(base: &MinionsState, wit: &TurnSpec, end: &M
         }
         w.set(o, MOVE_EXILE);
         add(INC + 4, 1);
-        return Some(STATE.then(|| Minions::apply(end, &MinionsMove::Exile { at: p })));
+        return Some(STATE.then(|| apply_clearing_exile(end, p, None)));
     }
     let d = move_dest_opt(o as usize, k)? as u8;
     // (2026-11-15) the end position copied only once the try changes it (most tries fail on read-only checks)
@@ -8924,7 +8940,7 @@ fn move_try_core<const STATE: bool>(base: &MinionsState, wit: &TurnSpec, end: &M
                                 return None;
                             }
                             let s = STATE.then(|| {
-                                let st = Minions::apply(&s, &MinionsMove::Exile { at: d });
+                                let st = apply_clearing_exile(&s, d, None);
                                 Minions::apply(&st, &MinionsMove::Move { from: o, to: d })
                             });
                             w.set(x, MOVE_EXILE);
@@ -8932,7 +8948,7 @@ fn move_try_core<const STATE: bool>(base: &MinionsState, wit: &TurnSpec, end: &M
                             add(INC + 4, 1);
                             return Some(s);
                         }
-                        s = Cow::Owned(Minions::apply(&s, &MinionsMove::Exile { at: d }));
+                        s = Cow::Owned(apply_clearing_exile(&s, d, None));
                         w.set(x, MOVE_EXILE);
                     } else {
                         add(TALLY_MOVE_PASS + 2, 1);
@@ -11852,10 +11868,11 @@ mod w456_combat_legal_tests {
         MoveDisproveCtx, NodeMoveDisproveCtx, Query, Root, Verdict, CTX_BASE,
     };
     use crate::bitboard::bit;
-    use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
+    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NUM_CELLS};
+    use crate::sat::{verify as sat_verify, Fix, SatResult, TurnSat};
     use crate::spells::{EnemyDisp, SpellId, FULL_46_SPELL_MASK};
-    use crate::turn::{offset_index, TurnSpec, TARGET_STAY};
+    use crate::turn::{offset_index, realize, TurnSpec, MOVE_EXILE, TARGET_KILL, TARGET_STAY};
     use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable};
     use playground_core::Game;
 
@@ -12184,6 +12201,90 @@ mod w456_combat_legal_tests {
             w4.spells.cat2a_cards[4] = 1;
             assert_ne!(ctx_key(&s, &TurnSpec::empty()), ctx_key(&s, &w3));
             assert_ne!(ctx_key(&s, &TurnSpec::empty()), ctx_key(&s, &w4));
+        }
+
+        // N4: Non-spell-hand / 0-W5-enemy-banner board where friendly `G` carries `Undying` +
+        // enemy-cast `ImpendingDoom`, attacks `E`, exiles twice, and `A` steps onto `c_g` to kill `E`.
+        // Must succeed and verify across `legal::decide`, pure `TurnSat::new_with_exile`, and `turn::realize`!
+        {
+            let u_runner = Unit::slot(2); // def 2, canonical turn-start undamaged
+            let mut s = base_state(roster, &[], 0);
+            let c_g = idx(3, 2); // doomed Undying Grunt (atk 1) on sole attack hex
+            let c_a = idx(2, 2); // second Grunt (atk 1)
+            let c_e = idx(3, 3); // enemy Runner (def 2, 0 W5 banners)
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[c_g as usize] = encode_cell(0, u_grunt);
+            s.cells[c_a as usize] = encode_cell(0, u_grunt);
+            s.cells[c_e as usize] = encode_cell(1, u_runner);
+            for &nb in &[idx(2, 3), idx(4, 2), idx(4, 3), idx(2, 4), idx(3, 4)] {
+                s.water |= bit(nb);
+            }
+            {
+                let est = s.stats_for(0, u_grunt);
+                let sp = s.spells.as_deref_mut().unwrap();
+                sp.unit_durs[c_g as usize].apply_spell(&est, SpellId::Undying);
+                sp.unit_durs[c_g as usize].apply_spell(&est, SpellId::ImpendingDoom);
+                sp.has_any_dur = true;
+            }
+            let root = Root::new(&s);
+            assert!(!root.has_w5_enemy_triggers && !root.has_combat_spells && !root.has_disp_spells);
+            let mut q = Query::open(&root);
+            q.allow_exile = true;
+            q.fate[root.enemy_at[c_e as usize] as usize] = Fate::Kill;
+            q.dest[root.friend_at[c_g as usize] as usize] = DestCommit::Exiled;
+            q.dest[root.friend_at[c_a as usize] as usize] = DestCommit::At(c_g);
+            match decide(&root, &q) {
+                Verdict::Accept(p) => {
+                    sat_verify(&s, &p.spec, &p.actions)
+                        .expect("N4: legal::decide static Accept must pass sat::verify");
+                    let ex_cnt = p
+                        .actions
+                        .iter()
+                        .filter(|m| matches!(m, MinionsMove::Exile { .. }))
+                        .count();
+                    assert_eq!(ex_cnt, 2, "N4: legal::decide must emit 2x Exile for doomed Undying");
+                }
+                other => panic!("N4: expected Accept from legal::decide, got {other:?}"),
+            }
+
+            let mut pure_sat = TurnSat::new_with_exile(&s, true);
+            let k_step = offset_index(c_a, c_g).unwrap();
+            let fixes = [
+                Fix::Fate { cell: c_e, t: TARGET_KILL },
+                Fix::Move { cell: c_g, k: MOVE_EXILE },
+                Fix::Move { cell: c_a, k: k_step },
+            ];
+            match pure_sat.complete(&fixes) {
+                SatResult::Witness(w, order) => {
+                    sat_verify(&s, &w, &order)
+                        .expect("N4: pure TurnSat::new_with_exile must pass sat::verify");
+                    let ex_cnt = order
+                        .iter()
+                        .filter(|m| matches!(m, MinionsMove::Exile { .. }))
+                        .count();
+                    assert_eq!(ex_cnt, 2, "N4: pure TurnSat must emit 2x Exile for doomed Undying");
+                }
+                _ => panic!("N4: pure TurnSat::new_with_exile must find Witness"),
+            }
+
+            let mut spec = TurnSpec::empty();
+            spec.targets[c_e as usize] = TARGET_KILL;
+            spec.moves[c_g as usize] = MOVE_EXILE;
+            spec.moves[c_a as usize] = k_step;
+            let r = realize(&s, &spec);
+            let ex_cnt = r
+                .actions
+                .iter()
+                .filter(|m| matches!(m, MinionsMove::Exile { .. }))
+                .count();
+            assert_eq!(ex_cnt, 2, "N4: turn::realize must emit 2x Exile for doomed Undying");
+            let mut sim = s.clone();
+            for mv in &r.actions {
+                assert!(Minions::is_legal(&sim, mv), "N4: illegal realize move {mv:?}");
+                sim = Minions::apply(&sim, mv);
+            }
+            assert!(sim.piece_at(c_e).is_none(), "N4: turn::realize must kill E");
         }
     }
 }

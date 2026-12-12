@@ -2203,6 +2203,21 @@ pub(crate) fn init_combat_tracker(
     }
 }
 
+/// Exile the friendly unit on `at` and, if a doomed `Undying` unit revived in place at `at`,
+/// immediately emit a 2nd `Exile { at }` so the hex is cleanly vacated (`N4`).
+#[inline]
+fn emit_clearing_exile(s: &mut MinionsState, at: u8, me: u8, actions: &mut Vec<MinionsMove>) {
+    let ex = MinionsMove::Exile { at };
+    s.exile_cell_in_place(at);
+    s.ply += 1;
+    actions.push(ex);
+    if s.piece_at(at).is_some_and(|(sd, _)| sd == me) && s.can_exile_piece(at) {
+        s.exile_cell_in_place(at);
+        s.ply += 1;
+        actions.push(ex);
+    }
+}
+
 /// Execute the greedy `E1 / M / A / C / E2` combat fixpoint on live state `s` (canonical side 0),
 /// using `s.passable_bb_for_stats(&st, enemy)` so terrains and blockades are honored exactly
 /// (`#1621 M1.2`). When `flush_exiles` is true, also flushes remaining `exile_pending` at the end.
@@ -2233,10 +2248,7 @@ pub(crate) fn combat_fixpoint_step(
                 }
                 if let Some((_, u)) = s.piece_at(cur) {
                     if s.pstate[cur as usize] & ATTACKED != 0 && !s.can_attack_piece(cur, u) {
-                        let mv = MinionsMove::Exile { at: cur };
-                        s.exile_cell_in_place(cur);
-                        s.ply += 1;
-                        actions.push(mv);
+                        emit_clearing_exile(s, cur, me, actions);
                         tr.out.moves[o as usize] = MOVE_EXILE;
                         tr.exile_pending &= !bit(o);
                         tr.exile_at[o as usize] = NO_CELL;
@@ -2342,10 +2354,7 @@ pub(crate) fn combat_fixpoint_step(
                         }
                         if struck {
                             if s.winner == 0 && s.can_exile_piece(cur) {
-                                let ex = MinionsMove::Exile { at: cur };
-                                s.exile_cell_in_place(cur);
-                                s.ply += 1;
-                                actions.push(ex);
+                                emit_clearing_exile(s, cur, me, actions);
                                 tr.out.moves[o as usize] = MOVE_EXILE;
                                 tr.exile_pending &= !bit(o);
                                 tr.exile_at[o as usize] = NO_CELL;
@@ -2433,10 +2442,7 @@ pub(crate) fn combat_fixpoint_step(
                                     }
                                 }
                                 if s.winner == 0 && s.can_exile_piece(m) {
-                                    let ex = MinionsMove::Exile { at: m };
-                                    s.exile_cell_in_place(m);
-                                    s.ply += 1;
-                                    actions.push(ex);
+                                    emit_clearing_exile(s, m, me, actions);
                                     tr.out.moves[o as usize] = MOVE_EXILE;
                                     tr.exile_pending &= !bit(o);
                                     tr.exile_at[o as usize] = NO_CELL;
@@ -2546,16 +2552,7 @@ pub(crate) fn combat_fixpoint_step(
                 });
             if let Some(o) = pick {
                 let cur = tr.exile_at[o as usize];
-                let ex = MinionsMove::Exile { at: cur };
-                s.exile_cell_in_place(cur);
-                s.ply += 1;
-                actions.push(ex);
-                // `N1`: Doomed `Undying` revives in place on 1st `Exile`; emit 2nd `Exile`.
-                if s.piece_at(cur).is_some_and(|(sd, _)| sd == me) && s.can_exile_piece(cur) {
-                    s.exile_cell_in_place(cur);
-                    s.ply += 1;
-                    actions.push(ex);
-                }
+                emit_clearing_exile(s, cur, me, actions);
                 tr.out.moves[o as usize] = MOVE_EXILE;
                 tr.exile_pending &= !bit(o);
                 tr.exile_at[o as usize] = NO_CELL;
@@ -2574,15 +2571,7 @@ pub(crate) fn combat_fixpoint_step(
         for o in cells(tr.exile_pending) {
             let cur = tr.exile_at[o as usize];
             if cur != NO_CELL && s.can_exile_piece(cur) {
-                let ex = MinionsMove::Exile { at: cur };
-                s.exile_cell_in_place(cur);
-                s.ply += 1;
-                actions.push(ex);
-                if s.piece_at(cur).is_some_and(|(sd, _)| sd == me) && s.can_exile_piece(cur) {
-                    s.exile_cell_in_place(cur);
-                    s.ply += 1;
-                    actions.push(ex);
-                }
+                emit_clearing_exile(s, cur, me, actions);
                 tr.out.moves[o as usize] = MOVE_EXILE;
                 tr.exile_pending &= !bit(o);
                 tr.exile_at[o as usize] = NO_CELL;
