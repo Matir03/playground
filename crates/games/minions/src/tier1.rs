@@ -16,6 +16,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::env;
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem::{self, size_of, take};
 use std::ops::{Deref, DerefMut, Index, IndexMut, Range};
 use std::ptr::{drop_in_place, eq as ptr_eq, read as ptr_read};
@@ -33,17 +34,23 @@ use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, StandardNormal};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
+use crate::bitboard::Bb;
 use crate::cdf::Dist;
 
-use crate::game::{match_equity_state, Minions, MinionsMove, MAX_TURNS};
+use crate::game::{match_equity_state, Minions, MinionsMove, MinionsState, MAX_TURNS};
 use crate::lattice::{
     keep_sink_trunks_at, necro_kill_min_rebate, resign_pareto_frontier, set_nnue_walk_tl,
-    set_spawn_inherit_tl, step_terminal_value, Cursor, ExpandOut, ExpandReq, Kind, Lattice,
-    LatticeEval, Need, ValueOut, NONE, T1_LATTICES,
+    set_spawn_inherit_tl, step_can_possibly_kill_necro, step_terminal_value, Cursor, ExpandOut,
+    ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut, NONE, T1_LATTICES,
 };
 use crate::lview::{decl_state, NET_SLOTS_V46};
-use crate::spells::SpellColdState;
-use crate::steps::{set_dp_tl, set_no_handoff_tl, PooledState, Stage, StepState};
+use crate::spells::{
+    SpellColdState, SpellId, SpellTurnSpec, NUM_SPELLS, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
+    TERRAIN_OP_TERRAFORM,
+};
+use crate::steps::{
+    apply_spell_turn_spec, set_dp_tl, set_no_handoff_tl, PooledState, Stage, StepState, TurnBase,
+};
 use crate::turn::TurnSpec;
 
 /// Child node origin tags (`T1Node::origin`), always populated for UI diagnostics.
@@ -54,6 +61,7 @@ pub(crate) const ORIGIN_BURST: u8 = 3;
 pub(crate) const ORIGIN_FRONTIER: u8 = 4;
 pub const ORIGIN_RESET_LETHAL: u8 = 5;
 pub const ORIGIN_RESIGN: u8 = 6;
+pub const ORIGIN_SHARED: u8 = 7;
 
 /// Distinct `core_key` constants for synthetic reset/resign children so they never
 /// collide with quiet Core `0` in `CorePool`, `select_core_bandit`, or `sib_reprice`.
@@ -86,6 +94,7 @@ pub(crate) fn origin_str(origin: u8) -> &'static str {
         ORIGIN_FRONTIER => "front",
         ORIGIN_RESET_LETHAL => "reset_lethal",
         ORIGIN_RESIGN => "resign",
+        ORIGIN_SHARED => "shared",
         _ => "lat",
     }
 }
@@ -660,6 +669,9 @@ pub struct T1Params {
     /// Number of paired-CRN PIMC root spell worlds (`K >= 2` activates batched `K`-world
     /// `LatValue` sink averaging and root chance-node routing when `spells_enabled`; `1` = off).
     pub spells_det_k: usize,
+    /// Enable Option 1A+ depth-1 cross-world turn sharing (`ChanceTurnPool` + deferred depth-1
+    /// lattice) across paired PIMC sibling worlds under root chance nodes (`t1x cws=0|1`).
+    pub cross_world_share: bool,
 }
 
 impl T1Params {
@@ -876,6 +888,7 @@ impl Default for T1Params {
             bs_g: 1.0,
             ts_k0: 1.0,
             spells_det_k: 1,
+            cross_world_share: true,
         }
     }
 }
@@ -1308,6 +1321,7 @@ impl Ord for LazyFracItem {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PriMode {
     None,
+    Uniform,
     ValuePrior,
     EnergyPrior,
     SinkLogp,
@@ -1507,7 +1521,7 @@ impl T1Node {
     /// True when this node is a synthetic multi-point turn (`NecroReset` or `Resign`).
     #[inline]
     pub fn is_synthetic(&self) -> bool {
-        self.origin >= ORIGIN_RESET_LETHAL || self.special_turn.is_some()
+        matches!(self.origin, ORIGIN_RESET_LETHAL | ORIGIN_RESIGN) || self.special_turn.is_some()
     }
 
     /// Visits as evidence: `n` with each widening sample at
@@ -1691,6 +1705,8 @@ pub struct Visit {
     pub widened_root: bool,
     /// Origin tag (`ORIGIN_*`) of the widening currently in flight on this visit.
     worigin: u8,
+    /// In-flight shared child node injected from `ChanceTurnPool` awaiting `Need1::NodeValue` (`NONE` when idle).
+    shared_cid: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2083,6 +2099,258 @@ pub struct Tier1 {
     core_stat_vals: Vec<f64>,
     /// Paired-CRN PIMC root spell worlds `w_0..w_{K-1}` (`K >= 2` when `spells_enabled && spells_det_k > 1`).
     root_spell_worlds: Vec<Arc<SpellColdState>>,
+    /// Depth-1 sibling opponent turn pools keyed by root chance node id (`Option 1A+`, 0B added to `T1Node`).
+    chance_pools: HashMap<u32, ChanceTurnPool, FixedState>,
+}
+
+const MAX_SHARED_OPP_TURNS: usize = 32;
+
+/// One completed opponent turn published by a depth-1 world `w_i` into its parent chance node's
+/// [`ChanceTurnPool`] for exact zero-leakage reuse on sibling worlds `w_j`.
+pub(crate) struct SharedOppTurn {
+    pub(crate) spec: TurnSpec,
+    pub(crate) pre_post: Arc<MinionsState>,
+    pub(crate) base: Arc<TurnBase>,
+    pub(crate) hook_f2: Bb,
+    pub(crate) req_cards: [u8; NUM_SPELLS],
+    pub(crate) req_total: u16,
+    pub(crate) base_mana: i8,
+    pub(crate) base_inf_mana: bool,
+    pub(crate) base_hand_size: u16,
+    pub(crate) core_key: u64,
+    pub(crate) fates_key: u64,
+    pub(crate) best_opp_q: f32,
+    pub(crate) tried_mask: u64,
+    pub(crate) turn_key: u128,
+}
+
+struct ChanceTurnPool {
+    entries: Vec<SharedOppTurn>,
+    seen: HashSet<u128, FixedState>,
+}
+
+impl ChanceTurnPool {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            seen: HashSet::with_hasher(FixedState::with_seed(0x6368_616e_6365_706f)),
+        }
+    }
+}
+
+/// Exact non-`cold` board equality between two sibling depth-1 worlds (`#130` Condition 1).
+pub(crate) fn same_opp_board_base(a: &MinionsState, b: &MinionsState) -> bool {
+    if a.cells != b.cells
+        || a.pstate != b.pstate
+        || a.money != b.money
+        || a.reinforcements != b.reinforcements
+        || a.graveyards != b.graveyards
+        || a.water != b.water
+        || a.side != b.side
+        || a.phase != b.phase
+        || a.turn != b.turn
+        || a.winner != b.winner
+        || a.scores != b.scores
+        || a.points_to_win != b.points_to_win
+        || a.necros != b.necros
+        || a.necro_pick_pending != b.necro_pick_pending
+        || a.avail != b.avail
+        || a.post_reset_same_turn != b.post_reset_same_turn
+        || a.spawn_locked != b.spawn_locked
+        || a.nw_hist != b.nw_hist
+        || a.roster.hash64 != b.roster.hash64
+        || a.spells_enabled != b.spells_enabled
+    {
+        return false;
+    }
+    match (a.spells.as_deref(), b.spells.as_deref()) {
+        (Some(sa), Some(sb)) => {
+            sa.unit_durs == sb.unit_durs
+                && sa.dmg_hi == sb.dmg_hi
+                && sa.mana == sb.mana
+                && sa.inf_mana == sb.inf_mana
+                && sa.mana_drains == sb.mana_drains
+                && sa.has_any_dur == sb.has_any_dur
+                && sa.turn_spawn_grant == sb.turn_spawn_grant
+                && sa.n_spawn_grants == sb.n_spawn_grants
+                && sa.spawn_grants_slice() == sb.spawn_grants_slice()
+                && sa.next_grant_order == sb.next_grant_order
+                && sa.terrains == sb.terrains
+                && sa.blockades == sb.blockades
+                && sa.terrain_necro_just_picked == sb.terrain_necro_just_picked
+                && sa.repeat_spell == sb.repeat_spell
+                && sa.crit_stacks == sb.crit_stacks
+                && sa.last_attack_target == sb.last_attack_target
+                && sa.force_backed == sb.force_backed
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Exact card multiset required in turn-start `hands[0]` to legally execute `sp`
+/// (excluding `Repeat` / `settle_random`, which are not published into `ChanceTurnPool`).
+pub(crate) fn spell_turn_required_cards(sp: &SpellTurnSpec) -> ([u8; NUM_SPELLS], u16) {
+    let mut req = [0u8; NUM_SPELLS];
+    let mut total = 0u16;
+    let mut add = |sid: usize, cnt: u8| {
+        if cnt > 0 && sid < NUM_SPELLS {
+            req[sid] = req[sid].saturating_add(cnt);
+            total = total.saturating_add(u16::from(cnt));
+        }
+    };
+    for i in 0..8usize {
+        add(i, sp.combat_cards[i]);
+    }
+    for i in 0..5usize {
+        add(8 + i, sp.cat2a_cards[i]);
+    }
+    add(SpellId::ImpendingDoom.index(), sp.combat_dooms);
+    for &op in sp.cs_terrain_ops_slice() {
+        match op.op {
+            TERRAIN_OP_NORMALIZE => add(SpellId::Normalize.index(), 1),
+            TERRAIN_OP_SPELL => {
+                if let Some(k) = op.terrain_kind() {
+                    add(SpellId::from_terrain_kind(k).index(), 1);
+                }
+            }
+            TERRAIN_OP_TERRAFORM => add(SpellId::Terraform.index(), 1),
+            _ => {}
+        }
+    }
+    for i in 0..7usize {
+        add(20 + i, sp.pcb_cards[i]);
+    }
+    for &op in sp.end_terrain_ops_slice() {
+        match op.op {
+            TERRAIN_OP_NORMALIZE => add(SpellId::Normalize.index(), 1),
+            TERRAIN_OP_SPELL => {
+                if let Some(k) = op.terrain_kind() {
+                    add(SpellId::from_terrain_kind(k).index(), 1);
+                }
+            }
+            TERRAIN_OP_TERRAFORM => add(SpellId::Terraform.index(), 1),
+            _ => {}
+        }
+    }
+    for &dc in sp.durs_slice() {
+        add(dc.spell as usize, 1);
+    }
+    if sp.use_mana_well != 0 {
+        add(SpellId::ManaWell.index(), 1);
+    }
+    for &d_id in sp.discards_slice() {
+        add(d_id as usize, 1);
+    }
+    (req, total)
+}
+
+#[inline]
+fn shared_turn_key(spec: &TurnSpec, pre_post: &MinionsState) -> u128 {
+    let s1 = FixedState::with_seed(0x5348_4152_4544_0001);
+    let s2 = FixedState::with_seed(0x5348_4152_4544_0002);
+    let mut h1 = s1.build_hasher();
+    let mut h2 = s2.build_hasher();
+    spec.as_bytes().hash(&mut h1);
+    pre_post.pos_key().hash(&mut h1);
+    spec.as_bytes().hash(&mut h2);
+    pre_post.key().hash(&mut h2);
+    (u128::from(h1.finish()) << 64) | u128::from(h2.finish())
+}
+
+/// Realize a sibling world's published opponent turn `shared` strictly on `w_j_start`'s full
+/// turn-start `SpellColdState`, verifying exact card multiset legality, full board-base parity
+/// (`#130` Condition 1), and zero EOT mana debt (`#135` B3) before `PickSpell` / `EndPhase`.
+pub(crate) fn realize_shared_opp_turn(
+    w_j_start: &StepState,
+    shared: &SharedOppTurn,
+) -> Option<StepState> {
+    if !w_j_start.base.spells_enabled {
+        return None;
+    }
+    let sp_j = w_j_start.base.state.spells.as_deref()?;
+    if sp_j.mana != shared.base_mana
+        || sp_j.inf_mana != shared.base_inf_mana
+        || sp_j.cold.hand_size(0) != shared.base_hand_size
+    {
+        return None;
+    }
+    let board_eq = same_opp_board_base(&w_j_start.base.state, &shared.base.state);
+    debug_assert!(
+        board_eq,
+        "sibling world board-base mismatch under shared chance node"
+    );
+    if !board_eq {
+        return None;
+    }
+    if shared.req_total > 0 {
+        for sid in 0..NUM_SPELLS {
+            if sp_j.cold.hands[0][sid] < shared.req_cards[sid] {
+                return None;
+            }
+        }
+    }
+    let mut s = (*shared.pre_post).clone();
+    let offered_j = sp_j.cold.offered;
+    if let Some(st_sp) = s.spells.as_deref_mut() {
+        st_sp.cold = Arc::clone(&sp_j.cold);
+        let cold = Arc::make_mut(&mut st_sp.cold);
+        // Temporarily hide `offered` so `apply_spell_turn_spec` stops right before `PickSpell`
+        // and we can enforce `#135` B3 (`mana >= 0`) before any random debt settlement can run.
+        cold.offered = None;
+        for (i, &cnt) in shared.spec.spells.pcb_cards.iter().enumerate() {
+            if cnt > 0 {
+                let sid = 20 + i;
+                if cold.hands[0][sid] < cnt {
+                    return None;
+                }
+                cold.hands[0][sid] -= cnt;
+                cold.pub_spent[sid] = cold.pub_spent[sid].saturating_add(cnt);
+            }
+        }
+    }
+    let mut done = shared.spec;
+    done.spells.pick_offer = 0;
+    if s.spells_enabled && s.winner == 0 {
+        apply_spell_turn_spec(
+            &mut s,
+            &done.spells,
+            Some(&w_j_start.base.state),
+            shared.hook_f2,
+            None,
+        );
+    }
+    // `#135` B3 EOT debt guard: reject if any mana debt remains before `PickSpell` / `EndPhase`.
+    if !s.spells.as_deref().is_none_or(|sp| sp.mana >= 0) {
+        return None;
+    }
+    if let Some(off) = offered_j {
+        if let Some(st_sp) = s.spells.as_deref_mut() {
+            Arc::make_mut(&mut st_sp.cold).offered = Some(off);
+        }
+        if s.winner == 0 {
+            let pick_mv = MinionsMove::PickSpell { idx: 0 };
+            if !Minions::is_legal(&s, &pick_mv) {
+                return None;
+            }
+            s = Minions::apply(&s, &pick_mv);
+        }
+        done.spells.pick_offer = 1;
+    }
+    let next = Minions::apply(&s, &MinionsMove::EndPhase);
+    let side_flipped = next.side == 1;
+    let flipped = side_flipped ^ w_j_start.flipped;
+    let base = if side_flipped { next.rotated() } else { next };
+    let mut out = StepState::begin_canonical_lazy(
+        base,
+        flipped,
+        None,
+        w_j_start.salt,
+        done,
+        w_j_start.root_turn,
+    );
+    out.allow_exile = w_j_start.allow_exile;
+    Some(out)
 }
 
 /// Fast lock-free check for whether `LATTICE_DUMP_WIDEN` is enabled.
@@ -2364,6 +2632,7 @@ impl Tier1 {
             core_stat_seen: HashSet::with_hasher(FixedState::with_seed(0x636f_7265_7a73_7431)),
             core_stat_vals: Vec::new(),
             root_spell_worlds,
+            chance_pools: HashMap::with_hasher(FixedState::with_seed(0x6368_706f_6f6c_7331)),
         }
     }
 
@@ -2490,6 +2759,7 @@ impl Tier1 {
     pub fn reroot(&mut self, x: u32) {
         self.flush_all_lazy();
         self.clear_core_pool();
+        self.chance_pools.clear();
         let old_deep = take(&mut self.deep_core_pools);
         let old_len = self.nodes.len();
         let mut map = vec![NONE; old_len];
@@ -2534,6 +2804,7 @@ impl Tier1 {
                 }
                 if let Some(l) = nd.lattice.as_mut() {
                     l.set_root_lattice(y == x);
+                    l.keep_pre_done_sinks = false;
                 }
                 nodes.push(nd);
             }
@@ -2813,6 +3084,7 @@ impl Tier1 {
             wake: Wake::None,
             widened_root: false,
             worigin: ORIGIN_LATTICE,
+            shared_cid: NONE,
         }
     }
 
@@ -3018,7 +3290,7 @@ impl Tier1 {
             }
         } else {
             states.push(&nd.state);
-            trunks.push(true);
+            trunks.push(t == 0 || keep_sink_trunks_at(false));
         }
     }
 
@@ -3375,13 +3647,80 @@ impl Tier1 {
         }
         self.materialize_lazy_parent(t);
         let Some(l) = self.nodes[t as usize].lattice.as_ref() else {
+            if len == 0 {
+                let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
+                cache.pri_mode = PriMode::None;
+                cache.pri_valid = true;
+                cache.pri_exp.clear();
+                cache.pri_over_denom.clear();
+                cache.pri_sum = 0.0;
+                cache.pri_max = f64::NEG_INFINITY;
+                cache.pri_en_known_cnt = 0;
+                cache.pri_en_known_sum = 0.0;
+                cache.pri_en_miss_cnt = 0;
+                return;
+            }
+            let mut pri_exp = Vec::with_capacity(len);
+            let mut pri_over_denom = Vec::with_capacity(len);
+            let mut pri_max = f64::NEG_INFINITY;
+            let mut pri_sum = 0.0;
+            let use_vp = self.params.value_prior_tau != 0.0
+                && self.nodes[t as usize]
+                    .children
+                    .iter()
+                    .all(|&c| self.nodes[c as usize].log.first().is_some());
+            let pri_mode = if use_vp {
+                let tau = self.params.value_prior_tau;
+                for &c in &self.nodes[t as usize].children {
+                    let cn = &self.nodes[c as usize];
+                    let v = edge_v(cn.same_side, f64::from(cn.log.first().expect("log").1)) as f32;
+                    let x = f64::from(v / tau);
+                    if x > pri_max {
+                        pri_max = x;
+                    }
+                }
+                for (idx, &c) in self.nodes[t as usize].children.iter().enumerate() {
+                    let cn = &self.nodes[c as usize];
+                    let v = edge_v(cn.same_side, f64::from(cn.log.first().expect("log").1)) as f32;
+                    let e = (f64::from(v / tau) - pri_max).exp();
+                    pri_sum += e;
+                    pri_exp.push(e);
+                    let denom = self.nodes[t as usize]
+                        .cache
+                        .as_ref()
+                        .expect("cache")
+                        .sel_denom[idx];
+                    pri_over_denom.push(e / denom);
+                }
+                PriMode::ValuePrior
+            } else {
+                pri_max = 0.0;
+                pri_sum = len as f64;
+                for idx in 0..len {
+                    pri_exp.push(1.0);
+                    let denom = self.nodes[t as usize]
+                        .cache
+                        .as_ref()
+                        .expect("cache")
+                        .sel_denom[idx];
+                    pri_over_denom.push(1.0 / denom);
+                }
+                PriMode::Uniform
+            };
             let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
-            cache.pri_mode = PriMode::None;
+            cache.pri_mode = pri_mode;
             cache.pri_valid = true;
-            cache.pri_exp.clear();
-            cache.pri_over_denom.clear();
-            cache.pri_sum = 0.0;
-            cache.pri_max = f64::NEG_INFINITY;
+            cache.pri_descents = 0;
+            cache.pri_max = pri_max;
+            cache.pri_sum = pri_sum;
+            cache.pri_en_known_cnt = 0;
+            cache.pri_en_known_sum = 0.0;
+            cache.pri_en_miss_cnt = 0;
+            cache.pri_exp = pri_exp;
+            cache.pri_over_denom = pri_over_denom;
+            cache.frac_scale_done = 0.0;
+            cache.frac_dirty = true;
+            cache.frac_p_valid = false;
             return;
         };
         let mut pri_exp = Vec::with_capacity(len);
@@ -3557,6 +3896,9 @@ impl Tier1 {
                     en_exp.push(-1.0);
                 }
             }
+        } else {
+            en_exp.resize(len, -1.0);
+            en_miss_cnt = len as u32;
         }
         let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
         cache.en_valid = true;
@@ -3683,7 +4025,30 @@ impl Tier1 {
     pub fn priors(&self, t: u32) -> Vec<f64> {
         let nd = &self.nodes[t as usize];
         let Some(l) = nd.lattice.as_ref() else {
-            return Vec::new();
+            if nd.children.is_empty() {
+                return Vec::new();
+            }
+            if self.params.value_prior_tau != 0.0 {
+                let vals: Option<Vec<f64>> = nd
+                    .children
+                    .iter()
+                    .map(|&c| {
+                        let cn = &self.nodes[c as usize];
+                        cn.log.first().map(|e| {
+                            let v = edge_v(cn.same_side, f64::from(e.1)) as f32;
+                            f64::from(v / self.params.value_prior_tau)
+                        })
+                    })
+                    .collect();
+                if let Some(lp) = vals {
+                    let m = lp.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let e: Vec<f64> = lp.iter().map(|&x| (x - m).exp()).collect();
+                    let s: f64 = e.iter().sum();
+                    return e.into_iter().map(|x| x / s).collect();
+                }
+            }
+            let u = 1.0 / (nd.children.len() as f64);
+            return vec![u; nd.children.len()];
         };
         if let Some(cache) = nd.cache.as_ref() {
             if cache.pri_valid
@@ -6109,6 +6474,17 @@ impl Tier1 {
     /// drop their virtual losses, their paths' virtual losses go, and nothing is backed up.
     pub fn drop_visits(&mut self, vis: &mut Vec<Visit>) {
         for mut v in vis.drain(..) {
+            if v.shared_cid != NONE {
+                let cid = v.shared_cid;
+                v.shared_cid = NONE;
+                let wt = self.nodes[cid as usize].parent;
+                if wt != NONE {
+                    self.nodes[wt as usize].widening =
+                        self.nodes[wt as usize].widening.saturating_sub(1);
+                }
+                self.nodes[cid as usize].value_pending = false;
+                self.nodes[cid as usize].fresh_v = None;
+            }
             if let Some((wt, mut cur, _)) = v.widen.take() {
                 let l = self.nodes[wt as usize].lattice.as_mut().expect("lattice");
                 // a prefetched request is never made
@@ -6188,8 +6564,10 @@ impl Tier1 {
         if vis.counted {
             self.root_inflight -= 1;
         }
-        for &t in &vis.path[1..] {
-            self.virtual_loss(t, -1.0);
+        if vis.path.len() > 1 {
+            for &t in &vis.path[1..] {
+                self.virtual_loss(t, -1.0);
+            }
         }
     }
 
@@ -6300,7 +6678,7 @@ impl Tier1 {
                 return false;
             }
             let nd = &self.nodes[t as usize];
-            nd.n.saturating_sub(nd.inflight) >= dmin
+            nd.lattice.is_some() && nd.n.saturating_sub(nd.inflight) >= dmin
         }
     }
 
@@ -7397,6 +7775,465 @@ impl Tier1 {
 
     /// Complete a visit that added a fresh child (direct widening or `CorePool` promotion).
     #[allow(clippy::too_many_arguments)]
+    /// Apply `frac_visits` / `widen_weight` scaling to newly attached child `c` of `wt`,
+    /// returning the discovery weight `ww` for `backup_w`.
+    fn apply_new_child_weight(&mut self, wt: u32, c: u32) -> f64 {
+        let ww = if self.params.frac_visits > 0 {
+            let k = self.nodes[wt as usize].children.len() - 1;
+            let pi_k = self.pi_prime_at(wt, k);
+            (pi_k * f64::from(self.nodes[wt as usize].n + 1)).clamp(1e-6, 1.0)
+        } else {
+            self.params.widen_weight
+        };
+        self.nodes[c as usize].frac = ww;
+        if ww != 1.0 {
+            let cn = &mut self.nodes[c as usize];
+            cn.w *= ww;
+            cn.short = 1.0 - ww;
+            let v0 = f64::from(cn.log[0].1);
+            let same_side = cn.same_side;
+            let c_idx = cn.child_idx;
+            if self.params.frac_visits > 0 {
+                let use_fv2 = self.params.frac_visits == 2;
+                if let Some(cache) = self.nodes[wt as usize].cache.as_mut() {
+                    let pow_1mv0 = if cache.pm_p > 0.0 {
+                        powp(edge_v(same_side, v0).clamp(0.0, 1.0), cache.pm_p)
+                    } else {
+                        0.0
+                    };
+                    let p_exp = if use_fv2 && cache.en_valid && cache.en_known_cnt > 0 {
+                        let raw = cache.en_exp[c_idx as usize];
+                        if raw < 0.0 {
+                            cache.frac_p_valid = false;
+                            0.0
+                        } else {
+                            raw
+                        }
+                    } else if cache.pri_valid && (c_idx as usize) < cache.pri_exp.len() {
+                        let raw = cache.pri_exp[c_idx as usize];
+                        if raw < 0.0 {
+                            cache.frac_p_valid = false;
+                            0.0
+                        } else {
+                            raw
+                        }
+                    } else {
+                        cache.frac_p_valid = false;
+                        0.0
+                    };
+                    cache.frac_open.push(FracOpen {
+                        child: c,
+                        idx: c_idx,
+                        v0,
+                        pow_1mv0,
+                        p_exp,
+                        frac: ww,
+                        same_side,
+                    });
+                    cache.frac_dirty = true;
+                }
+            }
+            self.sync_child(c);
+        }
+        ww
+    }
+
+    /// Publish an eligible completed opponent turn from depth-1 world `wt` into its parent
+    /// chance node's [`ChanceTurnPool`] (`Option 1A+`), immediately dropping `pre_done` from `wt`'s lattice.
+    fn maybe_publish_shared_opp_turn(
+        &mut self,
+        wt: u32,
+        sink: u32,
+        value_opp_pov: f32,
+        core_key: u64,
+        fates_key: u64,
+    ) {
+        if wt == 0 || !self.params.cross_world_share {
+            return;
+        }
+        let (c, wi, same_side, stage, spells_enabled) = {
+            let wn = &self.nodes[wt as usize];
+            (
+                wn.parent,
+                wn.world_idx,
+                wn.same_side,
+                wn.state.stage,
+                wn.state.base.spells_enabled,
+            )
+        };
+        if c == NONE || !self.nodes[c as usize].is_chance || self.nodes[c as usize].children.len() <= 1 {
+            return;
+        }
+        let Some((pre_opt, done)) = self.nodes[wt as usize].lattice.as_mut().map(|l| {
+            let st = l.nodes[sink as usize].state_mut();
+            let pre = st.pre_done.take();
+            let done = *st.done();
+            (pre, done)
+        }) else {
+            return;
+        };
+        let Some(pre) = pre_opt else {
+            return;
+        };
+        if wi >= 64
+            || same_side
+            || stage == Stage::PickNecro
+            || !spells_enabled
+            || done.spells.repeat_spent != 0
+            || done.spells.repeat_bounced_plus1 != [0, 0]
+            || done.spells.settle_random != 0
+        {
+            return;
+        }
+        let Some(sp_i) = self.nodes[wt as usize].state.base.state.spells.as_deref() else {
+            return;
+        };
+        let base_mana = sp_i.mana;
+        let base_inf_mana = sp_i.inf_mana;
+        let base_hand_size = sp_i.cold.hand_size(0);
+        let mut spec = done;
+        spec.spells.pick_offer = 0;
+        let turn_key = shared_turn_key(&spec, &pre.post);
+        let pool = self
+            .chance_pools
+            .entry(c)
+            .or_insert_with(ChanceTurnPool::new);
+        if !pool.seen.insert(turn_key) {
+            if let Some(ent) = pool.entries.iter_mut().find(|e| e.turn_key == turn_key) {
+                ent.tried_mask |= 1u64 << wi;
+                if value_opp_pov > ent.best_opp_q {
+                    ent.best_opp_q = value_opp_pov;
+                }
+            }
+            return;
+        }
+        if pool.entries.len() >= MAX_SHARED_OPP_TURNS {
+            return;
+        }
+        let (req_cards, req_total) = spell_turn_required_cards(&spec.spells);
+        pool.entries.push(SharedOppTurn {
+            spec,
+            pre_post: Arc::clone(&pre.post),
+            base: Arc::clone(&pre.base),
+            hook_f2: pre.hook_f2,
+            req_cards,
+            req_total,
+            base_mana,
+            base_inf_mana,
+            base_hand_size,
+            core_key,
+            fates_key,
+            best_opp_q: value_opp_pov,
+            tried_mask: 1u64 << wi,
+            turn_key,
+        });
+    }
+
+    /// Own-hand non-starvation schedule (`#128` §2.4): inject from `ChanceTurnPool` iff the
+    /// world holds 0 cards OR its own-lattice child count has met `own_quota(tot) = (tot + 2) / 3`.
+    fn should_inject_shared(&self, wt: u32) -> bool {
+        let nd = &self.nodes[wt as usize];
+        let hand_size = nd
+            .state
+            .base
+            .state
+            .spells
+            .as_deref()
+            .map_or(0, |sp| sp.cold.hand_size(0));
+        if hand_size == 0 {
+            return true;
+        }
+        let tot = nd.children.len() + nd.widening as usize;
+        let own = nd
+            .children
+            .iter()
+            .filter(|&&c| self.nodes[c as usize].origin != ORIGIN_SHARED)
+            .count();
+        let own_quota = (tot + 2) / 3;
+        own >= own_quota
+    }
+
+    /// Check whether `wt` already has a child at the exact same post-turn position as `st`.
+    fn has_child_matching_state(&self, wt: u32, st: &StepState) -> bool {
+        let wi = self.nodes[wt as usize].world_idx;
+        let pk = self.state_pos_key_world(st, wi);
+        let ply_dedup = self.params.ply_dedup;
+        let same_st = |c: u32| -> bool {
+            let cn = &self.nodes[c as usize];
+            cn.world_idx == wi
+                && cn.state.flipped == st.flipped
+                && if ply_dedup {
+                    cn.state.base.state.same_position(&st.base.state)
+                } else {
+                    cn.state.base.state == st.base.state
+                }
+        };
+        if let Some(cache) = self.nodes[wt as usize].cache.as_ref() {
+            if cache.dedup_ready {
+                return cache.pos.get(&pk).is_some_and(|&c| same_st(c));
+            }
+        }
+        self.nodes[wt as usize].children.iter().any(|&c| same_st(c))
+    }
+
+    /// Attempt to start a 2us shared opponent turn injection from `ChanceTurnPool[parent]`
+    /// into depth-1 world `wt` without allocating `wt`'s own `Lattice`.
+    fn try_start_shared_inject(&mut self, vis: &mut Visit, wt: u32) -> Option<Need1> {
+        let (c, wi, wt_flipped) = {
+            let nd = &self.nodes[wt as usize];
+            (nd.parent, nd.world_idx, nd.state.flipped)
+        };
+        if c == NONE || wi >= 64 || !self.chance_pools.contains_key(&c) {
+            return None;
+        }
+        let wi_bit = 1u64 << wi;
+        loop {
+            let best_idx = {
+                let pool = self.chance_pools.get(&c)?;
+                let mut best: Option<(usize, f32)> = None;
+                for (i, e) in pool.entries.iter().enumerate() {
+                    if (e.tried_mask & wi_bit) != 0 {
+                        continue;
+                    }
+                    if best.is_none_or(|(_, q)| e.best_opp_q > q) {
+                        best = Some((i, e.best_opp_q));
+                    }
+                }
+                best?.0
+            };
+            let realized = {
+                let pool = self.chance_pools.get_mut(&c)?;
+                let ent = &mut pool.entries[best_idx];
+                ent.tried_mask |= wi_bit;
+                let core_key = ent.core_key;
+                let fates_key = ent.fates_key;
+                realize_shared_opp_turn(&self.nodes[wt as usize].state, ent)
+                    .map(|st| (st, core_key, fates_key))
+            };
+            let Some((mut st, core_key, fates_key)) = realized else {
+                continue;
+            };
+            if self.has_child_matching_state(wt, &st) {
+                continue;
+            }
+            st.ensure_turn_lists();
+            let same_side = st.flipped == wt_flipped;
+            let terminal = step_terminal_value(&st);
+            let id = self.nodes.len() as u32;
+            self.nodes.push(T1Node {
+                state: BoxedState::new(st),
+                parent: wt,
+                sink: NONE,
+                lattice: None,
+                terminal,
+                n: 0,
+                w: 0.0,
+                short: 0.0,
+                frac: 1.0,
+                children: Vec::new(),
+                widen_done: false,
+                found: 0,
+                found_visit: 0,
+                turns_found: 0,
+                log: SmallLog::new(),
+                widening: 0,
+                trunk: None,
+                option: false,
+                pending: 0,
+                inflight: 0,
+                chose: 0,
+                value_pending: false,
+                fresh_v: None,
+                prefix: [NONE; 3],
+                core_key,
+                fates_key,
+                core_v2: None,
+                trace: Vec::new(),
+                pm: None,
+                cdf: None,
+                bs: None,
+                child_idx: NONE,
+                pm_contrib: (0.0, 0.0),
+                lazy_p: 0.0,
+                lazy_pow: 0.0,
+                cache: None,
+                last_visit: self.visits_done,
+                compacted: false,
+                origin: ORIGIN_SHARED,
+                burst_promoted: 0,
+                same_side,
+                special_turn: None,
+                synth_necro_checked: false,
+                synth_resign_checked: false,
+                pending_synth: Vec::new(),
+                is_chance: false,
+                world_idx: wi,
+                chance_rr: 0,
+            });
+            self.nodes[wt as usize].last_visit = self.visits_done;
+            self.stats.widenings += 1;
+            if let Some(tv) = terminal {
+                let v_parent = edge_v(same_side, f64::from(tv)) as f32;
+                self.finish_shared_child(vis, wt, id, tv, v_parent);
+                return Some(Need1::Done);
+            }
+            self.nodes[wt as usize].widening += 1;
+            self.nodes[id as usize].value_pending = true;
+            vis.shared_cid = id;
+            return Some(Need1::NodeValue { t: id });
+        }
+    }
+
+    /// Complete an injected `ORIGIN_SHARED` child once its `NodeValue` (or terminal score) is ready.
+    fn finish_shared_child(
+        &mut self,
+        vis: &mut Visit,
+        wt: u32,
+        cid: u32,
+        v_child: f32,
+        v_parent: f32,
+    ) {
+        let dup = {
+            let st_ref = &self.nodes[cid as usize].state;
+            self.has_child_matching_state(wt, st_ref)
+        };
+        if dup {
+            self.nodes[cid as usize].value_pending = false;
+            self.nodes[cid as usize].fresh_v = None;
+            self.end_visit(vis);
+            let p = take(&mut vis.path);
+            self.backup(&p, f64::from(v_parent));
+            self.stats.visits += 1;
+            if self.root_inflight == 0 {
+                self.flush_all_lazy();
+            }
+            return;
+        }
+        self.attach_synthetic_child(wt, cid, v_child);
+        if self.params.t2_take && self.nodes[wt as usize].lattice.is_some() {
+            let (raw_k, flipped) = {
+                let st = &self.nodes[cid as usize].state;
+                let k = if self.params.ply_dedup {
+                    st.base.pos_key()
+                } else {
+                    st.base.key()
+                };
+                (k, st.flipped)
+            };
+            if let Some(l) = self.nodes[wt as usize].lattice.as_mut() {
+                l.seed_taken_pos(raw_k, flipped);
+            }
+        }
+        self.end_visit(vis);
+        if self.params.widen_option {
+            self.nodes[cid as usize].option = true;
+            for &a in &vis.path {
+                self.nodes[a as usize].pending += 1;
+            }
+            self.visits_done += 1;
+        } else {
+            let p = take(&mut vis.path);
+            let ww = self.apply_new_child_weight(wt, cid);
+            self.backup_w(&p, f64::from(v_parent), ww);
+        }
+        self.stats.visits += 1;
+        if self.root_inflight == 0 {
+            self.flush_all_lazy();
+        }
+    }
+
+    /// Lazily allocate `t`'s `Lattice`, configuring `keep_pre_done_sinks` and pre-seeding any
+    /// already-injected `ORIGIN_SHARED` children into `taken_pos` when `t2_take` is enabled.
+    fn ensure_node_lattice(&mut self, t: u32) -> Result<()> {
+        if self.nodes[t as usize].lattice.is_some() {
+            return Ok(());
+        }
+        T1_LATTICES.fetch_add(1, AtomicOrdering::Relaxed);
+        let nd = &self.nodes[t as usize];
+        let mut l = if t == 0 {
+            let mut rl = Lattice::new(nd.state.clone())?;
+            rl.set_root_lattice(true);
+            if !self.root_spell_worlds.is_empty() {
+                rl.set_spell_worlds(self.root_spell_worlds.clone(), true);
+            }
+            rl
+        } else {
+            let under_chance =
+                self.params.cross_world_share && self.nodes[nd.parent as usize].is_chance;
+            let mut il = Lattice::new_unpooled(nd.state.clone())?;
+            il.set_root_lattice(false);
+            il.post_cache_cap = 128;
+            il.keep_pre_done_sinks = under_chance;
+            il
+        };
+        l.random_order = self.params.random_order;
+        l.quick = self.params.quick;
+        l.value_prior_tau = self.params.t2_value_prior_tau;
+        l.puct_temp = self.params.t2_puct_temp;
+        l.puct_cool = self.params.t2_puct_cool;
+        l.prior_floor = if t == 0 {
+            self.params.t2_prior_floor
+        } else {
+            0.0
+        };
+        l.var_order = self.params.t2_var_order;
+        l.combat_split = self.params.combat_split;
+        l.fmut_followup = self.params.fmut_followup;
+        l.mutant_fast_hybrid = self.params.mutant_fast_hybrid;
+        l.r_synergy = self.params.t2_r_synergy;
+        l.exp_credit = self.params.t2_exp_credit;
+        l.ply_dedup = self.params.ply_dedup;
+        l.spawn_inherit_buy_eval = self.params.t2_spawn_buy_eval;
+        l.keep_taken_returns = self.params.t2_keep_taken_returns;
+        l.canon_spawns = self.params.canon_spawns;
+        l.q_mode = self.params.t2_q_mode;
+        l.q_alpha = self.params.t2_q_alpha;
+        l.quick_stages = self.params.quick_stages;
+        l.quick_visited_plain = self.params.quick_visited_plain;
+        l.inhibit_repeats = self.params.t2_inhibit;
+        l.take_mode = self.params.t2_take;
+        l.mutant_guide_temp = self.params.mutant_guide_temp;
+        l.var_priors_skip_inherit = self.params.var_priors_skip_inherit;
+        l.shadow_quick = self.params.shadow_quick;
+        l.vl_scale = self.params.vl_scale;
+        l.fresh_ret = self.params.fresh_ret;
+        l.fresh_div = self.params.fresh_div;
+        l.sink_from_kid = self.params.sink_from_kid;
+        l.async_prep = self.async_lat;
+        l.async_child = self.params.async_child;
+        l.use_match_equity = self.use_match_equity;
+        l.allow_exile = self.allow_exile;
+        if l.terminal.is_some() {
+            // The parent's lattice scores such turns itself, so a
+            // child is never a necromancer kill it missed.
+            bail!("tier-1 node {t} turned out terminal");
+        }
+        if t > 0 && self.params.t2_take && !self.nodes[t as usize].children.is_empty() {
+            let ply_dedup = self.params.ply_dedup;
+            for &c in &self.nodes[t as usize].children {
+                let st = &self.nodes[c as usize].state;
+                let k = if ply_dedup {
+                    st.base.pos_key()
+                } else {
+                    st.base.key()
+                };
+                l.seed_taken_pos(k, st.flipped);
+            }
+        }
+        l.trunk = self.nodes[t as usize].trunk.take();
+        self.nodes[t as usize].lattice = Some(Box::new(l));
+        self.nodes[t as usize].last_visit = self.visits_done;
+        self.nodes[t as usize].compacted = false;
+        if let Some(cache) = self.nodes[t as usize].cache.as_mut() {
+            cache.pri_valid = false;
+            cache.en_valid = false;
+            cache.frac_scale_done = 0.0;
+            cache.frac_dirty = true;
+            cache.frac_p_valid = false;
+        }
+        Ok(())
+    }
+
     fn finish_new_child(
         &mut self,
         vis: &mut Visit,
@@ -7412,6 +8249,7 @@ impl Tier1 {
         take_sink: bool,
         origin: u8,
     ) -> Result<()> {
+        self.maybe_publish_shared_opp_turn(wt, sink, value, core_key, fates_key);
         let c = self.add_child_with_pos(wt, sink, value, pos_key);
         vis.widened_root |= wt == 0;
         let cn = &mut self.nodes[c as usize];
@@ -7433,63 +8271,7 @@ impl Tier1 {
             self.visits_done += 1;
         } else {
             let p = take(&mut vis.path);
-            let ww = if self.params.frac_visits > 0 {
-                let k = self.nodes[wt as usize].children.len() - 1;
-                let pi_k = self.pi_prime_at(wt, k);
-                (pi_k * f64::from(self.nodes[wt as usize].n + 1)).clamp(1e-6, 1.0)
-            } else {
-                self.params.widen_weight
-            };
-            self.nodes[c as usize].frac = ww;
-            if ww != 1.0 {
-                let cn = &mut self.nodes[c as usize];
-                cn.w *= ww;
-                cn.short = 1.0 - ww;
-                let v0 = f64::from(cn.log[0].1);
-                let same_side = cn.same_side;
-                let c_idx = cn.child_idx;
-                if self.params.frac_visits > 0 {
-                    let use_fv2 = self.params.frac_visits == 2;
-                    if let Some(cache) = self.nodes[wt as usize].cache.as_mut() {
-                        let pow_1mv0 = if cache.pm_p > 0.0 {
-                            powp(edge_v(same_side, v0).clamp(0.0, 1.0), cache.pm_p)
-                        } else {
-                            0.0
-                        };
-                        let p_exp = if use_fv2 && cache.en_valid && cache.en_known_cnt > 0 {
-                            let raw = cache.en_exp[c_idx as usize];
-                            if raw < 0.0 {
-                                cache.frac_p_valid = false;
-                                0.0
-                            } else {
-                                raw
-                            }
-                        } else if cache.pri_valid && (c_idx as usize) < cache.pri_exp.len() {
-                            let raw = cache.pri_exp[c_idx as usize];
-                            if raw < 0.0 {
-                                cache.frac_p_valid = false;
-                                0.0
-                            } else {
-                                raw
-                            }
-                        } else {
-                            cache.frac_p_valid = false;
-                            0.0
-                        };
-                        cache.frac_open.push(FracOpen {
-                            child: c,
-                            idx: c_idx,
-                            v0,
-                            pow_1mv0,
-                            p_exp,
-                            frac: ww,
-                            same_side,
-                        });
-                        cache.frac_dirty = true;
-                    }
-                }
-                self.sync_child(c);
-            }
+            let ww = self.apply_new_child_weight(wt, c);
             self.backup_w(&p, f64::from(value), ww);
         }
         self.stats.visits += 1;
@@ -7561,6 +8343,7 @@ impl Tier1 {
         let mut world_ids: Vec<u32> = Vec::new();
         if let Some((wstates, wvals, wtrunks)) = chance_worlds {
             let k_len = wstates.len();
+            let can_necro_kill_any = wstates.first().is_some_and(step_can_possibly_kill_necro);
             world_nodes.reserve(k_len);
             world_ids.reserve(k_len);
             for (wi, ((mut wst, wv), wtr)) in wstates
@@ -7572,7 +8355,13 @@ impl Tier1 {
                 wst.ensure_turn_lists();
                 let wid = id + 1 + wi as u32;
                 let w_same = wst.flipped == parent_flipped;
-                let w_term = step_terminal_value(&wst);
+                let w_term = if wst.is_terminal() {
+                    Some(wst.terminal_value())
+                } else if can_necro_kill_any {
+                    step_terminal_value(&wst)
+                } else {
+                    None
+                };
                 let wv = w_term.unwrap_or(wv);
                 world_ids.push(wid);
                 world_nodes.push(T1Node {
@@ -7737,7 +8526,7 @@ impl Tier1 {
                             || !c.pri_max.is_finite()
                             || sn_logp / lp_temp > c.pri_max
                     }
-                    PriMode::None => true,
+                    PriMode::None | PriMode::Uniform => true,
                 };
             let en_r = c.en_valid
                 && sn_energy.is_some_and(|en| {
@@ -7824,7 +8613,7 @@ impl Tier1 {
                             }
                         }
                     }
-                    PriMode::None => {
+                    PriMode::None | PriMode::Uniform => {
                         cache.pri_valid = false;
                     }
                 }
@@ -8307,6 +9096,24 @@ impl Tier1 {
             }
         }
         loop {
+            if vis.shared_cid != NONE {
+                let cid = vis.shared_cid;
+                let ready_v = {
+                    let cn = &self.nodes[cid as usize];
+                    cn.terminal.or(cn.fresh_v)
+                };
+                let Some(v_child) = ready_v else {
+                    self.stats.wait_by[0] += 1;
+                    return Ok(Need1::Wait);
+                };
+                vis.shared_cid = NONE;
+                let wt = self.nodes[cid as usize].parent;
+                self.nodes[wt as usize].widening -= 1;
+                let same = self.nodes[cid as usize].same_side;
+                let v_parent = edge_v(same, f64::from(v_child)) as f32;
+                self.finish_shared_child(vis, wt, cid, v_child, v_parent);
+                return Ok(Need1::Done);
+            }
             if let Some((wt, cur, _)) = vis.widen.as_mut() {
                 let wt = *wt;
                 // Stop sibling in-flight pile-up: if an earlier visit already exhausted or
@@ -8876,67 +9683,11 @@ impl Tier1 {
                 vis.path.push(best_wk);
                 continue;
             }
-            if nd.lattice.is_none() {
-                T1_LATTICES.fetch_add(1, AtomicOrdering::Relaxed);
-                let mut l = if t == 0 {
-                    let mut rl = Lattice::new(nd.state.clone())?;
-                    rl.set_root_lattice(true);
-                    if !self.root_spell_worlds.is_empty() {
-                        rl.set_spell_worlds(self.root_spell_worlds.clone(), true);
-                    }
-                    rl
-                } else {
-                    let mut il = Lattice::new_unpooled(nd.state.clone())?;
-                    il.set_root_lattice(false);
-                    il.post_cache_cap = 128;
-                    il
-                };
-                l.random_order = self.params.random_order;
-                l.quick = self.params.quick;
-                l.value_prior_tau = self.params.t2_value_prior_tau;
-                l.puct_temp = self.params.t2_puct_temp;
-            l.puct_cool = self.params.t2_puct_cool;
-            l.prior_floor = if t == 0 {
-                self.params.t2_prior_floor
-            } else {
-                0.0
-            };
-            l.var_order = self.params.t2_var_order;
-            l.combat_split = self.params.combat_split;
-            l.fmut_followup = self.params.fmut_followup;
-            l.mutant_fast_hybrid = self.params.mutant_fast_hybrid;
-            l.r_synergy = self.params.t2_r_synergy;
-            l.exp_credit = self.params.t2_exp_credit;
-            l.ply_dedup = self.params.ply_dedup;
-            l.spawn_inherit_buy_eval = self.params.t2_spawn_buy_eval;
-            l.keep_taken_returns = self.params.t2_keep_taken_returns;
-            l.canon_spawns = self.params.canon_spawns;
-                l.q_mode = self.params.t2_q_mode;
-                l.q_alpha = self.params.t2_q_alpha;
-                l.quick_stages = self.params.quick_stages;
-                l.quick_visited_plain = self.params.quick_visited_plain;
-                l.inhibit_repeats = self.params.t2_inhibit;
-                l.take_mode = self.params.t2_take;
-                l.mutant_guide_temp = self.params.mutant_guide_temp;
-                l.var_priors_skip_inherit = self.params.var_priors_skip_inherit;
-                l.shadow_quick = self.params.shadow_quick;
-                l.vl_scale = self.params.vl_scale;
-                l.fresh_ret = self.params.fresh_ret;
-                l.fresh_div = self.params.fresh_div;
-                l.sink_from_kid = self.params.sink_from_kid;
-                l.async_prep = self.async_lat;
-                l.async_child = self.params.async_child;
-                l.use_match_equity = self.use_match_equity;
-                l.allow_exile = self.allow_exile;
-                if l.terminal.is_some() {
-                    // The parent's lattice scores such turns itself, so a
-                    // child is never a necromancer kill it missed.
-                    bail!("tier-1 node {t} turned out terminal");
-                }
-                l.trunk = self.nodes[t as usize].trunk.take();
-                self.nodes[t as usize].lattice = Some(Box::new(l));
-                self.nodes[t as usize].last_visit = self.visits_done;
-                self.nodes[t as usize].compacted = false;
+            let under_chance = t > 0
+                && self.params.cross_world_share
+                && self.nodes[nd.parent as usize].is_chance;
+            if !under_chance && nd.lattice.is_none() {
+                self.ensure_node_lattice(t)?;
             }
             self.ensure_synthetic_candidates(t);
             if let Some(need) = self.step_pending_synth(vis, t) {
@@ -9000,6 +9751,14 @@ impl Tier1 {
                 }
             };
             if widen && vis.aborted_at != t {
+                if under_chance && self.should_inject_shared(t) {
+                    if let Some(need) = self.try_start_shared_inject(vis, t) {
+                        return Ok(need);
+                    }
+                }
+                if self.nodes[t as usize].lattice.is_none() {
+                    self.ensure_node_lattice(t)?;
+                }
                 self.stats.widenings += 1;
                 self.nodes[t as usize].widening += 1;
                 let mut start = if t == 0 && self.focus != NONE {
@@ -9067,6 +9826,7 @@ impl Tier1 {
                             < self.params.mutant_warmup as usize);
                 if free
                     && !mut_blocked
+                    && self.nodes[t as usize].lattice.is_some()
                     && self.params.mutant_fast
                     && self.params.mutant_cap > 0
                     && self.nodes[t as usize].widening < self.params.mutant_cap
@@ -18116,6 +18876,7 @@ mod stall_fix_tests {
                 wake: Wake::None,
                 widened_root: false,
                 worigin: ORIGIN_LATTICE,
+                shared_cid: NONE,
             };
 
             let need1 = t.advance(&mut vis).expect("advance with stale cursor path");
@@ -18867,6 +19628,682 @@ mod spell_chance_node_tests {
                 "{label}: chance node Q={} must equal exact unweighted world mean {expected_mean}",
                 cn.q()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod cross_world_share_tests {
+    use std::sync::Arc;
+
+    use anyhow::Result;
+    use playground_core::Game;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        realize_shared_opp_turn, shared_turn_key, spell_turn_required_cards, ExpandOut, ExpandReq,
+        Lattice, LatticeEval, Need, Need1, SharedOppTurn, T1Params, Tier1, ValueOut, Visit,
+        ORIGIN_SHARED,
+    };
+    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::lattice::Cursor;
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, NUM_SPELLS, WAVE6_SPELL_MASK};
+    use crate::steps::{PreDoneSpellSink, StepState};
+    use crate::turn::{realize, TurnSpec};
+    use crate::units::{Unit, NECRO_BASIC, NECRO_DEADLY, NUM_BUYABLE};
+
+    struct ConstEval;
+    impl LatticeEval for ConstEval {
+        fn both(
+            &self,
+            reqs: &[ExpandReq<'_>],
+            states: &[&StepState],
+        ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+            let outs = reqs
+                .iter()
+                .map(|r| ExpandOut {
+                    value: 0.5,
+                    logits: vec![0.0; r.slots.len()],
+                    values: vec![0.5; r.slots.len()],
+                    trunk: None,
+                    energy: 0.0,
+                })
+                .collect();
+            let vals = states
+                .iter()
+                .map(|s| {
+                    let h = (s.base.pos_key() & 0xFFFF) as f32 / 65535.0;
+                    ValueOut {
+                        v: 0.35 + 0.3 * h,
+                        trunk: None,
+                    }
+                })
+                .collect();
+            Ok((outs, vals))
+        }
+    }
+
+    fn end_turn_for_side0(start: &MinionsState) -> MinionsState {
+        let mut s = start.clone();
+        if s.phase == PHASE_ATTACK && !s.spawn_locked {
+            s = Minions::apply(&s, &MinionsMove::EndPhase);
+        }
+        if s.spells_enabled
+            && s.winner == 0
+            && s.spells.as_deref().is_some_and(|sp| sp.cold.offered.is_some())
+        {
+            s = Minions::apply(&s, &MinionsMove::PickSpell { idx: 0 });
+        }
+        Minions::apply(&s, &MinionsMove::EndPhase)
+    }
+
+    fn walk_to_sink_with_pre_done(
+        st: &StepState,
+        rng: &mut ChaCha8Rng,
+    ) -> Option<(StepState, TurnSpec, Arc<PreDoneSpellSink>)> {
+        let mut lat = Lattice::new_unpooled(st.clone()).ok()?;
+        lat.keep_pre_done_sinks = true;
+        let mut cur = Cursor::at(0, 0.0);
+        for _ in 0..80 {
+            match lat.advance(&mut cur, 1.5).ok()? {
+                Need::Expand(n) => {
+                    let (slots, _) = lat.request(n);
+                    let logits: Vec<f32> = (0..slots.len())
+                        .map(|_| rng.gen_range(-1.5..1.5))
+                        .collect();
+                    let values = vec![0.5; slots.len()];
+                    lat.feed_expand(
+                        n,
+                        &ExpandOut {
+                            logits,
+                            values,
+                            value: 0.5,
+                            energy: 0.0,
+                            trunk: None,
+                        },
+                    );
+                }
+                Need::Value(n) => {
+                    let sink_st = lat.nodes[n as usize].state().clone();
+                    let done = *sink_st.done();
+                    let pre = sink_st.pre_done.clone()?;
+                    return Some((sink_st, done, pre));
+                }
+                Need::Done { sink: n, .. } => {
+                    let sink_st = lat.nodes[n as usize].state().clone();
+                    let done = *sink_st.done();
+                    let pre = sink_st.pre_done.clone()?;
+                    return Some((sink_st, done, pre));
+                }
+                Need::Dead | Need::Wait | Need::Prepare(_) | Need::Child(_, _) => return None,
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn realize_shared_opp_turn_exact_parity() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x5245_414C_495A_4531);
+        let units = [
+            Unit::ZOMBIE,
+            Unit::SKELETON,
+            Unit::SERPENT,
+            Unit::WARG,
+            Unit::GHOST,
+        ];
+        let mut checked = 0usize;
+        let mut checked_with_debt_diff = 0usize;
+        let mut checked_with_spells = 0usize;
+
+        for trial in 0..600usize {
+            let mut root = MinionsState::with_map_and_bid(0, 0, 0).with_spells_wave6(trial as u64 + 10);
+            root.cells = [0; NUM_CELLS];
+            root.pstate = [0; NUM_CELLS];
+            root.water = 0;
+            root.side = 0;
+            root.phase = PHASE_ATTACK;
+            root.turn = 4;
+            root.spawn_locked = false;
+            root.money = [rng.gen_range(0..=8), rng.gen_range(0..=8)];
+            root.reinforcements = [[0; NUM_BUYABLE]; 2];
+            root.reinforcements[0][0] = 1;
+            root.reinforcements[1][0] = 1;
+            root.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+            root.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+            for _ in 0..rng.gen_range(1..=3) {
+                let c = idx(rng.gen_range(1..5), rng.gen_range(1..5));
+                if root.cells[c as usize] == 0 {
+                    root.cells[c as usize] = encode_cell(0, units[rng.gen_range(0..units.len())]);
+                }
+            }
+            for _ in 0..rng.gen_range(1..=3) {
+                let c = idx(rng.gen_range(4..9), rng.gen_range(4..9));
+                if root.cells[c as usize] == 0 {
+                    let u = units[rng.gen_range(0..units.len())];
+                    root.cells[c as usize] = encode_cell(1, u);
+                }
+            }
+            // Give opponent 3 cards from deck_counts so opponent's depth-1 turn casts real spells,
+            // and on half the trials give hero 3 cards + mana debt so `EndPhase` runs per-world
+            // `settle_mana_debt_random`, making `hands[1]` & `pub_spent` differ across sibling worlds (`#130` Cond 1)!
+            let hero_debt = trial % 2 == 0;
+            if let Some(sp) = root.spells.as_deref_mut() {
+                let cold = Arc::make_mut(&mut sp.cold);
+                let mut opp_given = 0usize;
+                for off in 0..NUM_SPELLS {
+                    let sid = (trial * 7 + off) % NUM_SPELLS;
+                    if cold.deck_counts[sid] > 0 {
+                        cold.deck_counts[sid] -= 1;
+                        cold.hands[1][sid] += 1;
+                        opp_given += 1;
+                        if opp_given >= 3 {
+                            break;
+                        }
+                    }
+                }
+                if hero_debt {
+                    sp.mana = -1;
+                    let mut given = 0usize;
+                    for sid in 0..NUM_SPELLS {
+                        if cold.deck_counts[sid] > 0 && cold.hands[0][sid] == 0 {
+                            cold.deck_counts[sid] -= 1;
+                            cold.hands[0][sid] += 1;
+                            given += 1;
+                            if given >= 3 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            root.prime_nw_hist();
+
+            // Sample 2 sibling PIMC worlds from Hero's observable view, then end Hero's turn to
+            // enter opponent's depth-1 turn start (`w_0`, `w_1`).
+            let worlds = root.sample_spell_worlds(2, 0x7777_0000 + trial as u64);
+            if worlds.len() < 2 {
+                continue;
+            }
+            let next0 = end_turn_for_side0(&root.with_spell_cold(&worlds[0]));
+            let next1 = end_turn_for_side0(&root.with_spell_cold(&worlds[1]));
+            if next0.winner != 0 || next1.winner != 0 || next0.side != 1 || next1.side != 1 {
+                continue;
+            }
+            let opp0 = next0.rotated();
+            let mut opp1 = next1.rotated();
+            // Ensure w_1 holds a superset of w_0's hand in some trials (keeping exact conservation
+            // by transferring from deck_counts when available) so we exercise rich spell-turn sharing!
+            if let (Some(sp0), Some(sp1)) = (opp0.spells.as_deref(), opp1.spells.as_deref_mut()) {
+                let cold1 = Arc::make_mut(&mut sp1.cold);
+                if sp0.cold.hand_size(0) == cold1.hand_size(0) && trial % 3 == 0 {
+                    // Swap cards between cold1.hands[0] and cold1.deck_counts so w_1 can cast w_0's spells.
+                    for sid in 0..NUM_SPELLS {
+                        while cold1.hands[0][sid] < sp0.cold.hands[0][sid] && cold1.deck_counts[sid] > 0 {
+                            if let Some(drop_sid) = (0..NUM_SPELLS)
+                                .find(|&d| cold1.hands[0][d] > sp0.cold.hands[0][d])
+                            {
+                                cold1.hands[0][drop_sid] -= 1;
+                                cold1.deck_counts[drop_sid] += 1;
+                                cold1.deck_counts[sid] -= 1;
+                                cold1.hands[0][sid] += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let st0 = StepState::begin_canonical(
+                opp0.clone(),
+                true,
+                None,
+                trial as u64 + 100,
+                TurnSpec::empty(),
+                root.turn,
+            );
+            let st1 = StepState::begin_canonical(
+                opp1.clone(),
+                true,
+                None,
+                trial as u64 + 100,
+                TurnSpec::empty(),
+                root.turn,
+            );
+            let Some((_, done, pre)) = walk_to_sink_with_pre_done(&st0, &mut rng) else {
+                continue;
+            };
+            if done.spells.repeat_spent != 0
+                || done.spells.repeat_bounced_plus1 != [0, 0]
+                || done.spells.settle_random != 0
+            {
+                continue;
+            }
+            let Some(sp0) = opp0.spells.as_deref() else {
+                continue;
+            };
+            let mut spec = done;
+            spec.spells.pick_offer = 0;
+            let (req_cards, req_total) = spell_turn_required_cards(&spec.spells);
+            let shared = SharedOppTurn {
+                spec,
+                pre_post: Arc::clone(&pre.post),
+                base: Arc::clone(&pre.base),
+                hook_f2: pre.hook_f2,
+                req_cards,
+                req_total,
+                base_mana: sp0.mana,
+                base_inf_mana: sp0.inf_mana,
+                base_hand_size: sp0.cold.hand_size(0),
+                core_key: 0,
+                fates_key: 0,
+                best_opp_q: 0.5,
+                tried_mask: 1,
+                turn_key: shared_turn_key(&spec, &pre.post),
+            };
+
+            let Some(out1) = realize_shared_opp_turn(&st1, &shared) else {
+                continue;
+            };
+            let done1 = *out1.done();
+            let ref_real = realize(&st1.base.state, &done1);
+            let ref_next = if ref_real.next.side == 1 {
+                ref_real.next.rotated()
+            } else {
+                ref_real.next
+            };
+            assert!(
+                out1.base.state.same_position(&ref_next),
+                "trial {trial}: realize_shared_opp_turn must match turn::realize bit-for-bit (excluding ply)!\nleft:  {:?}\nright: {:?}",
+                out1.base.state,
+                ref_next
+            );
+            assert!(
+                out1.base
+                    .state
+                    .spells
+                    .as_deref()
+                    .unwrap()
+                    .cold
+                    .check_conservation(),
+                "trial {trial}: realized state violated card conservation!"
+            );
+            checked += 1;
+            if req_total > 0 {
+                checked_with_spells += 1;
+            }
+            if hero_debt {
+                let sp0_c = &opp0.spells.as_deref().unwrap().cold;
+                let sp1_c = &opp1.spells.as_deref().unwrap().cold;
+                if sp0_c.hands[1] != sp1_c.hands[1] || sp0_c.pub_spent != sp1_c.pub_spent {
+                    checked_with_debt_diff += 1;
+                }
+            }
+            if checked >= 210 && checked_with_debt_diff >= 10 && checked_with_spells >= 15 {
+                break;
+            }
+        }
+        assert!(
+            checked >= 200,
+            "expected >= 200 parity-checked Wave-6 states, got {checked}"
+        );
+        assert!(
+            checked_with_debt_diff >= 10,
+            "expected >= 10 parity checks where hero mana debt caused hands[1]/pub_spent to differ across sibling worlds, got {checked_with_debt_diff}"
+        );
+        assert!(
+            checked_with_spells >= 15,
+            "expected >= 15 parity checks with actual spells cast, got {checked_with_spells}"
+        );
+    }
+
+    #[test]
+    fn cross_world_zero_leak_illegal_card_rejected() {
+        // w_0 holds Shield and publishes a turn casting Shield; w_1 holds Drain (NO Shield).
+        // Verify w_1 rejects w_0's Shield turn, builds its own lattice, and never plays Shield!
+        let mut base = MinionsState::with_map_and_bid(0, 0, 0).with_spells_wave6(0x1EEE_0002);
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.water = 0;
+        base.side = 0;
+        base.phase = PHASE_ATTACK;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.money = [0, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[idx(8, 9) as usize] = encode_cell(1, Unit::ZOMBIE);
+        base.prime_nw_hist();
+
+        let mut sp0 = SpellState::empty_hands(WAVE6_SPELL_MASK, true, 11);
+        sp0.mana = 2;
+        sp0.cold_mut().offered = None;
+        sp0.cold_mut().hands[1][SpellId::Shield.index()] = 1;
+        let mut sp1 = SpellState::empty_hands(WAVE6_SPELL_MASK, true, 22);
+        sp1.mana = 2;
+        sp1.cold_mut().offered = None;
+        sp1.cold_mut().hands[1][SpellId::Drain.index()] = 1;
+
+        let opp0 = end_turn_for_side0(&base.with_spell_cold(&sp0.cold)).rotated();
+        let opp1 = end_turn_for_side0(&base.with_spell_cold(&sp1.cold)).rotated();
+        let st0 = StepState::begin(&opp0, 101);
+        let st1 = StepState::begin(&opp1, 101);
+
+        // Walk st0 until we find a sink that actually casts Shield.
+        let mut lat0 = Lattice::new_unpooled(st0.clone()).unwrap();
+        lat0.keep_pre_done_sinks = true;
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let mut shield_shared: Option<SharedOppTurn> = None;
+        for _ in 0..40 {
+            let mut cur = Cursor::at(0, 0.0);
+            loop {
+                match lat0.advance(&mut cur, 1.5).unwrap() {
+                    Need::Expand(n) => {
+                        let (slots, _) = lat0.request(n);
+                        let logits: Vec<f32> = (0..slots.len())
+                            .map(|_| rng.gen_range(-2.0..2.0))
+                            .collect();
+                        lat0.feed_expand(
+                            n,
+                            &ExpandOut {
+                                logits,
+                                values: vec![0.5; slots.len()],
+                                value: 0.5,
+                                energy: 0.0,
+                                trunk: None,
+                            },
+                        );
+                    }
+                    Need::Value(n) => {
+                        let done = *lat0.nodes[n as usize].state().done();
+                        let pre = lat0.nodes[n as usize].state().pre_done.clone().unwrap();
+                        lat0.feed_value(n, &ValueOut { v: 0.5, trunk: None });
+                        let (req, tot) = spell_turn_required_cards(&done.spells);
+                        if req[SpellId::Shield.index()] > 0 {
+                            let s0_sp = opp0.spells.as_deref().unwrap();
+                            let mut spec = done;
+                            spec.spells.pick_offer = 0;
+                            shield_shared = Some(SharedOppTurn {
+                                spec,
+                                pre_post: Arc::clone(&pre.post),
+                                base: Arc::clone(&pre.base),
+                                hook_f2: pre.hook_f2,
+                                req_cards: req,
+                                req_total: tot,
+                                base_mana: s0_sp.mana,
+                                base_inf_mana: s0_sp.inf_mana,
+                                base_hand_size: s0_sp.cold.hand_size(0),
+                                core_key: 0,
+                                fates_key: 0,
+                                best_opp_q: 0.9,
+                                tried_mask: 1,
+                                turn_key: shared_turn_key(&spec, &pre.post),
+                            });
+                            break;
+                        }
+                        if lat0.take(n).unwrap() {
+                            break;
+                        }
+                        break;
+                    }
+                    Need::Done { .. } | Need::Dead | Need::Wait | Need::Prepare(_) | Need::Child(_, _) => {
+                        break;
+                    }
+                }
+            }
+            if shield_shared.is_some() {
+                break;
+            }
+        }
+        let shared = shield_shared.expect("w_0 must find a turn casting Shield");
+        assert!(
+            realize_shared_opp_turn(&st1, &shared).is_none(),
+            "w_1 (which lacks Shield) MUST reject w_0's Shield turn!"
+        );
+
+        // Full Tier1 test: seed chance node with [w_0 (Shield), w_1 (Drain)] and verify w_1
+        // never receives a child that spent Shield AND builds its own lattice to play legally.
+        let root_worlds = vec![Arc::clone(&sp0.cold), Arc::clone(&sp1.cold)];
+        let mut params = T1Params::default();
+        params.spells_det_k = 2;
+        params.cross_world_share = true;
+        params.pw_c = 4.0;
+        params.pw_alpha = 0.5;
+        params.t2_take = true;
+        let mut t1 = Tier1::new(StepState::begin(&base.with_spell_cold(&root_worlds[0]), 9), params);
+        t1.set_root_spell_worlds(root_worlds);
+        t1.run(&ConstEval, 24).unwrap();
+        let cid = t1.nodes[0].children[0];
+        assert!(t1.nodes[cid as usize].is_chance);
+        let w1 = t1.nodes[cid as usize].children[1];
+        assert!(
+            !t1.nodes[w1 as usize].children.is_empty(),
+            "w_1 must widen its own legal turns when pool entries are illegal"
+        );
+        for &gc in &t1.nodes[w1 as usize].children {
+            let done = *t1.nodes[gc as usize].state.done();
+            let (req, _) = spell_turn_required_cards(&done.spells);
+            assert_eq!(
+                req[SpellId::Shield.index()],
+                0,
+                "w_1 must NEVER play illegal card Shield from w_0!"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_world_no_spell_starvation() {
+        // w_0 holds 0 combat spells (only board turns), while w_1 holds a winning hand
+        // (Stumble/Dismember/Shield). Verify w_1 builds its own lattice and widens its own
+        // spell-aware turn by visit 2 (`tot == 1`) under `own_quota(1) = 1`!
+        let mut base = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_DEADLY]);
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.water = 0;
+        base.side = 0;
+        base.phase = PHASE_ATTACK;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.money = [0, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[idx(5, 5) as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[idx(8, 8) as usize] = encode_cell(1, Unit::WARG);
+        base.prime_nw_hist();
+
+        let mut sp0 = SpellState::empty_hands(WAVE6_SPELL_MASK, true, 101);
+        sp0.cold_mut().offered = None;
+        sp0.cold_mut().hands[1][SpellId::Shield.index()] = 1;
+        let mut sp1 = SpellState::empty_hands(WAVE6_SPELL_MASK, true, 202);
+        sp1.cold_mut().offered = None;
+        sp1.cold_mut().hands[1][SpellId::Drain.index()] = 1;
+        base.spells_enabled = true;
+        base.spells = Some(Box::new(sp0.clone()));
+        base.prime_nw_hist();
+
+        let worlds = vec![Arc::clone(&sp0.cold), Arc::clone(&sp1.cold)];
+        let mut params = T1Params::default();
+        params.spells_det_k = 2;
+        params.cross_world_share = true;
+        params.pw_c = 1.0;
+        params.pw_alpha = 0.0; // restrict root to 1 child so all visits go into chance node 0!
+        params.pw_c_deep = 4.0;
+        params.pw_alpha_deep = 0.5;
+        params.t2_take = true;
+
+        let mut t1 = Tier1::new(StepState::begin(&base, 33), params);
+        t1.set_root_spell_worlds(worlds);
+        // Visit 1: root creates chance node; visits 2..3: w_0 widens, w_1 injects shared;
+        // visits 4..5: w_1 reaches tot=1 -> own_quota(1)=1 -> MUST allocate own lattice & widen own turn!
+        t1.run(&ConstEval, 10).unwrap();
+        let cid = t1.nodes[0].children[0];
+        assert!(t1.nodes[cid as usize].is_chance);
+        let w0 = t1.nodes[cid as usize].children[0];
+        let w1 = t1.nodes[cid as usize].children[1];
+        assert!(t1.nodes[w0 as usize].lattice.is_some());
+        assert!(
+            t1.nodes[w1 as usize].lattice.is_some(),
+            "w_1 must build its own lattice by visit 2 under own_quota(1)=1"
+        );
+        let w1_own_cnt = t1.nodes[w1 as usize]
+            .children
+            .iter()
+            .filter(|&&c| t1.nodes[c as usize].origin != ORIGIN_SHARED)
+            .count();
+        assert!(
+            w1_own_cnt >= 1,
+            "w_1 must discover at least 1 own-lattice turn (no spell starvation!), kids={}",
+            t1.nodes[w1 as usize].children.len()
+        );
+    }
+
+    #[test]
+    fn cross_world_chance_mean_exact_p1_and_inflight_safety() {
+        let mut base = MinionsState::with_map_and_bid(0, 0, 0).with_spells_wave6(0xC055_0004);
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.water = 0;
+        base.side = 0;
+        base.phase = PHASE_ATTACK;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.money = [4, 4];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.reinforcements[0][0] = 1;
+        base.reinforcements[1][0] = 1;
+        base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[idx(1, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[idx(8, 9) as usize] = encode_cell(1, Unit::ZOMBIE);
+        base.prime_nw_hist();
+
+        let worlds = base.sample_spell_worlds(4, 0xCAFE_1234);
+        assert_eq!(worlds.len(), 4);
+
+        for (label, vprior, frac_visits, core_deep_min) in [
+            ("vp100_fv2_cp4", 100.0f32, 2u8, 4u32),
+            ("vp0_fv2_cp4", 0.0f32, 2u8, 4u32),
+            ("vp0_fv0_cp0", 0.0f32, 0u8, 0u32),
+        ] {
+            let mut params = T1Params::default();
+            params.spells_det_k = 4;
+            params.cross_world_share = true;
+            params.backup_p = 16.0;
+            params.pw_c = 1.5;
+            params.pw_alpha = 0.5;
+            params.pw_c_deep = 3.0;
+            params.pw_alpha_deep = 0.5;
+            params.t2_take = true;
+            params.value_prior_tau = vprior;
+            params.frac_visits = frac_visits;
+            params.core_pool = core_deep_min > 0;
+            params.core_pool_deep_min = core_deep_min;
+            params.ply_dedup = true;
+
+            let mut t1 = Tier1::new(StepState::begin(&base.with_spell_cold(&worlds[0]), 55), params);
+            t1.set_root_spell_worlds(worlds.clone());
+
+            // 1a. Serial warmup (14 visits): exercises deferred depth-1 lattices (`w_1..w_3` inject
+            //     `ORIGIN_SHARED` while `lattice.is_none()`) and `priors(wk)` + `ensure_en_cache`
+            //     on a deferred lattice!
+            t1.run(&ConstEval, 14)
+                .unwrap_or_else(|e| panic!("{label}: serial warmup failed: {e}"));
+            let mut saw_deferred_priors = 0usize;
+            for &cid in &t1.nodes[0].children {
+                let cn = &t1.nodes[cid as usize];
+                if !cn.is_chance {
+                    continue;
+                }
+                for &wk in &cn.children {
+                    let wn = &t1.nodes[wk as usize];
+                    if wn.lattice.is_none() && !wn.children.is_empty() {
+                        let ps = t1.priors(wk);
+                        assert_eq!(ps.len(), wn.children.len());
+                        let sum: f64 = ps.iter().sum();
+                        assert!(
+                            (sum - 1.0).abs() < 1e-9,
+                            "{label}: priors({wk}) with deferred lattice summed to {sum}"
+                        );
+                        saw_deferred_priors += 1;
+                    }
+                }
+            }
+            assert!(
+                saw_deferred_priors >= 1,
+                "{label}: expected at least 1 deferred depth-1 world with shared children & valid priors"
+            );
+
+            // 1b. Run with inflight=16 and verify exact p=1 chance mean across all chance nodes.
+            t1.run_inflight(&ConstEval, 64, 16)
+                .unwrap_or_else(|e| panic!("{label}: run_inflight(16) failed: {e}"));
+
+            let mut saw_chance = 0usize;
+            let mut saw_shared = 0usize;
+            for &cid in &t1.nodes[0].children {
+                let cn = &t1.nodes[cid as usize];
+                if !cn.is_chance {
+                    continue;
+                }
+                saw_chance += 1;
+                assert_eq!(cn.children.len(), 4);
+                let expected_mean: f64 = cn
+                    .children
+                    .iter()
+                    .map(|&wk| t1.nodes[wk as usize].q_for_parent())
+                    .sum::<f64>()
+                    / 4.0;
+                assert!(
+                    (cn.q() - expected_mean).abs() < 1e-6,
+                    "{label}: chance node {cid} Q={} != exact p=1 unweighted mean {expected_mean}",
+                    cn.q()
+                );
+                for &wk in &cn.children {
+                    let wn = &t1.nodes[wk as usize];
+                    if wn.children.iter().any(|&gc| t1.nodes[gc as usize].origin == ORIGIN_SHARED) {
+                        saw_shared += 1;
+                    }
+                    if wn.lattice.is_none() && !wn.children.is_empty() {
+                        let ps = t1.priors(wk);
+                        assert_eq!(ps.len(), wn.children.len());
+                        let sum: f64 = ps.iter().sum();
+                        assert!(
+                            (sum - 1.0).abs() < 1e-9,
+                            "{label}: priors({wk}) with deferred lattice summed to {sum}"
+                        );
+                    }
+                }
+            }
+            assert!(saw_chance >= 1, "{label}: expected at least 1 chance node");
+            assert!(
+                saw_shared >= 1,
+                "{label}: expected ORIGIN_SHARED turns injected across sibling worlds"
+            );
+
+            // 2. Verify `drop_visits` cleans up in-flight `vis.shared_cid` cleanly with zero leaked widening!
+            let mut in_flight: Vec<Visit> = Vec::new();
+            for _ in 0..16 {
+                let mut v = t1.visit();
+                if !matches!(t1.advance(&mut v).unwrap(), Need1::Done) {
+                    in_flight.push(v);
+                }
+            }
+            t1.drop_visits(&mut in_flight);
+            assert_eq!(t1.root_inflight, 0, "{label}: root_inflight must return to 0 after drop_visits");
+            for (idx, nd) in t1.nodes.iter().enumerate() {
+                assert_eq!(
+                    nd.widening, 0,
+                    "{label}: node {idx} leaked widening={} after drop_visits",
+                    nd.widening
+                );
+                assert!(
+                    !nd.value_pending,
+                    "{label}: node {idx} leaked value_pending after drop_visits"
+                );
+            }
         }
     }
 }

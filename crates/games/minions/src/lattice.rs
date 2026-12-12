@@ -2042,6 +2042,8 @@ struct WitTable {
     diff_ptr: *mut u8,
     diff_len: u32,
     diff_cap: u32,
+    pend_ptr: *mut u64,
+    pend_words: u16,
 }
 
 impl WitTable {
@@ -2054,6 +2056,71 @@ impl WitTable {
             diff_ptr: NonNull::dangling().as_ptr(),
             diff_len: 0,
             diff_cap: 0,
+            pend_ptr: NonNull::dangling().as_ptr(),
+            pend_words: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.ex_len == 0 && self.pend_words == 0
+    }
+
+    #[inline]
+    fn is_pending(&self, k: usize) -> bool {
+        let wi = k >> 6;
+        if wi >= self.pend_words as usize {
+            return false;
+        }
+        // SAFETY: `pend_ptr` holds `pend_words` initialized `u64` words in the lattice arena.
+        let word = unsafe { *self.pend_ptr.add(wi) };
+        ((word >> (k & 63)) & 1) != 0
+    }
+
+    #[inline]
+    fn set_pending(&mut self, a: &mut Arena, k: usize) {
+        let wi = k >> 6;
+        if wi >= self.pend_words as usize {
+            let new_words = (wi + 1).next_power_of_two().max(1);
+            let p = a.alloc::<u64>(new_words);
+            // SAFETY: fresh room for `new_words`; copy existing words and zero the tail.
+            unsafe {
+                if self.pend_words > 0 {
+                    copy_nonoverlapping(self.pend_ptr, p, self.pend_words as usize);
+                }
+                for i in self.pend_words as usize..new_words {
+                    p.add(i).write(0);
+                }
+            }
+            self.pend_ptr = p;
+            self.pend_words = new_words as u16;
+        }
+        // SAFETY: `wi < self.pend_words`.
+        unsafe {
+            *self.pend_ptr.add(wi) |= 1u64 << (k & 63);
+        }
+    }
+
+    #[inline]
+    fn clear_pending(&mut self, k: usize) {
+        let wi = k >> 6;
+        if wi < self.pend_words as usize {
+            // SAFETY: `wi < self.pend_words`.
+            unsafe {
+                *self.pend_ptr.add(wi) &= !(1u64 << (k & 63));
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_ex(&mut self, k: u16) {
+        if let Ok(i) = self.ex().binary_search_by_key(&k, |x| x.0) {
+            // SAFETY: shifting `[i + 1, ex_len)` down by 1 stays within `ex_cap`.
+            unsafe {
+                let p = self.ex_ptr.add(i);
+                copy(p.add(1), p, self.ex_len as usize - i - 1);
+            }
+            self.ex_len -= 1;
         }
     }
 
@@ -2153,6 +2220,10 @@ const PFLAG_VALID: u8 = 1 << 3;
 /// refutation): propagates across cascades and survives state eviction so no ancestor pushes a
 /// false nogood.
 const PFLAG_NO_NOGOOD: u8 = 1 << 4;
+/// Fast-path witness flag: `wit_tbl` is null and every kid whose choice differs from the node's
+/// own witness (`own.targets[cell]` / `own.moves[cell]`) has canonical pending witness
+/// `pending(state.spec + (stage, cell, choice))` (0 `WitTable`, 0 `witness_exceptions`, 0 diff bytes).
+const PFLAG_NON_OWN_PENDING: u8 = 1 << 5;
 
 pub struct LNode {
     pub key: Key,
@@ -2235,6 +2306,36 @@ fn swapped(own: &TurnSpec, stage: Stage, cell: u8, v: u8) -> TurnSpec {
         _ => {}
     }
     w
+}
+
+/// True iff kid choice `v` at `cell` matches `own`'s choice for this stage.
+#[inline]
+fn is_own_choice(own: &TurnSpec, stage: Stage, cell: u8, v: u8) -> bool {
+    match stage {
+        Stage::Fates => own.targets[cell as usize] == v,
+        Stage::Moves => own.moves[cell as usize] == v,
+        _ => true,
+    }
+}
+
+/// Reconstruct the canonical pending witness `pending(spec + (stage, cell, v))`.
+#[inline]
+fn pending_swapped(spec: &TurnSpec, stage: Stage, cell: u8, v: u8) -> TurnSpec {
+    let mut w = swapped(spec, stage, cell, v);
+    w.spawns = [0; NUM_CELLS];
+    w.spawns[0] = u8::MAX;
+    w
+}
+
+/// True iff `w` is bit-identical to `pending_swapped(spec, stage, cell, v)` (requiring 0 diff
+/// bytes and 0 `witness_exceptions` in `WitTable`).
+#[inline]
+fn is_canonical_pending(spec: &TurnSpec, stage: Stage, cell: u8, v: u8, w: &TurnSpec) -> bool {
+    if !witness_is_pending(w) || !matches!(stage, Stage::Fates | Stage::Moves) {
+        return false;
+    }
+    let exp = pending_swapped(spec, stage, cell, v);
+    spec_bytes(&exp) == spec_bytes(w) && exp.spells == w.spells
 }
 
 /// `w`'s bytes that differ from `base`, as (index into the spec's three
@@ -2522,6 +2623,20 @@ impl LNode {
     }
 
     #[inline]
+    fn non_own_pending(&self) -> bool {
+        (self.pflags & PFLAG_NON_OWN_PENDING) != 0
+    }
+
+    #[inline]
+    fn set_non_own_pending(&mut self, v: bool) {
+        if v {
+            self.pflags |= PFLAG_NON_OWN_PENDING;
+        } else {
+            self.pflags &= !PFLAG_NON_OWN_PENDING;
+        }
+    }
+
+    #[inline]
     fn wit_ex_len(&self) -> usize {
         if self.wit_tbl.is_null() {
             0
@@ -2541,6 +2656,7 @@ impl LNode {
             size_of::<WitTable>()
                 + t.ex_cap as usize * size_of::<(u16, u16, u32)>()
                 + t.diff_cap as usize
+                + t.pend_words as usize * size_of::<u64>()
         }
     }
 
@@ -2554,13 +2670,23 @@ impl LNode {
     }
 
     fn kid_witness_and_same(&self, k: usize) -> (TurnSpec, Option<bool>) {
-        let own = self.state().witness();
+        let st = self.state();
+        let own = st.witness();
         let kid = &self.kids[k];
+        if self.non_own_pending() {
+            if is_own_choice(own, self.stage, kid.cell, kid.choice) {
+                return (*own, Some(true));
+            }
+            return (pending_swapped(&st.spec, self.stage, kid.cell, kid.choice), None);
+        }
         let mut w = swapped(own, self.stage, kid.cell, kid.choice);
         let mut patched = false;
         if !self.wit_tbl.is_null() {
             // SAFETY: non-null `wit_tbl` points into the owning lattice arena.
             let tbl = unsafe { &*self.wit_tbl };
+            if tbl.is_pending(k) {
+                return (pending_swapped(&st.spec, self.stage, kid.cell, kid.choice), None);
+            }
             if let Ok(i) = tbl.ex().binary_search_by_key(&(k as u16), |x| x.0) {
                 let (_, len, at) = tbl.ex()[i];
                 if len > 0 {
@@ -2575,24 +2701,64 @@ impl LNode {
         let same = if patched {
             None
         } else {
-            Some(match self.stage {
-                Stage::Fates => own.targets[kid.cell as usize] == kid.choice,
-                Stage::Moves => own.moves[kid.cell as usize] == kid.choice,
-                _ => true,
-            })
+            Some(is_own_choice(own, self.stage, kid.cell, kid.choice))
         };
         (w, same)
     }
 
     /// Kid `k`'s witness is `w`.
     fn set_kid_witness(&mut self, arena: &mut Arena, k: usize, w: &TurnSpec) {
+        if self.non_own_pending() {
+            self.set_non_own_pending(false);
+            let p = arena.alloc::<WitTable>(1);
+            // SAFETY: fresh arena allocation for one `WitTable`.
+            unsafe { p.write(WitTable::empty()) };
+            self.wit_tbl = p;
+            let own = *self.state().witness();
+            let stage = self.stage;
+            // SAFETY: `wit_tbl` is non-null and uniquely owned by this node.
+            let tbl = unsafe { &mut *self.wit_tbl };
+            for (j, kj) in self.kids.iter().enumerate() {
+                if j != k && !is_own_choice(&own, stage, kj.cell, kj.choice) {
+                    tbl.set_pending(arena, j);
+                }
+            }
+        }
+        let kid = self.kids[k];
+        let base = self.kid_base(k);
+        let canon_pend = is_canonical_pending(&self.state().spec, self.stage, kid.cell, kid.choice, w);
+        if canon_pend && spec_bytes(&base) != spec_bytes(w) {
+            if self.wit_tbl.is_null() {
+                let p = arena.alloc::<WitTable>(1);
+                // SAFETY: fresh arena allocation for one `WitTable`.
+                unsafe { p.write(WitTable::empty()) };
+                self.wit_tbl = p;
+            }
+            // SAFETY: `wit_tbl` is non-null and uniquely owned by this node.
+            let tbl = unsafe { &mut *self.wit_tbl };
+            tbl.remove_ex(k as u16);
+            tbl.set_pending(arena, k);
+            return;
+        }
+        if !self.wit_tbl.is_null() {
+            // SAFETY: `wit_tbl` is non-null and uniquely owned by this node.
+            let tbl = unsafe { &mut *self.wit_tbl };
+            tbl.clear_pending(k);
+        }
+        if spec_bytes(&base) == spec_bytes(w) {
+            if !self.wit_tbl.is_null() {
+                // SAFETY: `wit_tbl` is non-null and uniquely owned by this node.
+                let tbl = unsafe { &mut *self.wit_tbl };
+                tbl.remove_ex(k as u16);
+            }
+            return;
+        }
         if self.wit_tbl.is_null() {
             let p = arena.alloc::<WitTable>(1);
             // SAFETY: fresh arena allocation for one `WitTable`.
             unsafe { p.write(WitTable::empty()) };
             self.wit_tbl = p;
         }
-        let base = self.kid_base(k);
         // SAFETY: `wit_tbl` is non-null and uniquely owned by this node.
         let tbl = unsafe { &mut *self.wit_tbl };
         let at = tbl.diff_len as usize;
@@ -3517,6 +3683,9 @@ pub struct Lattice {
     /// Whether `feed_value_multi` retains per-world `(states, vals, trunks)` for Tier-1 chance-node
     /// creation (`true` on root Tier-1 lattice, `false` on `Task::Rooted`/`Walk`/`Anchor`).
     keep_sink_worlds: bool,
+    /// Retain `PreDoneSpellSink` on sinks of depth-1 world lattices until taken/compacted so
+    /// `Tier1` can publish completed opponent turns into `ChanceTurnPool` (`Option 1A+`).
+    pub keep_pre_done_sinks: bool,
     /// Transient in-flight `K`-world states `[next(o, w_0, a), ..., next(o, w_{K-1}, a)]`,
     /// held ONLY between `ensure_sink_worlds` and `feed_value_multi` (dropped immediately after
     /// evaluation so unpromoted sinks never pin `K` full `StepState`s in RAM).
@@ -5064,10 +5233,9 @@ fn inherit_stage(st: Stage) -> bool {
     match st {
         Stage::Fates => m[0],
         Stage::Moves => m[1],
-        Stage::Spawns => m[2],
+        Stage::Spawns | Stage::PostCombatBoard => m[2],
         Stage::Terminal
         | Stage::PickNecro
-        | Stage::PostCombatBoard
         | Stage::CombatSpells
         | Stage::EndDurations
         | Stage::CardSettlement => false,
@@ -5342,15 +5510,48 @@ fn necro_kill_only(start: &StepState) -> Option<StepState> {
                 .is_some_and(|(sd, u)| start.base.stats_for(sd, u).necromancer)
         })?
     };
-    if !start.base.spells_enabled {
-        if !can_possibly_kill_necro(&start.base, e) {
-            return None;
-        }
-        if no_necro_kill_has(&start.base.state) {
-            return None;
-        }
+    if !can_possibly_kill_necro(&start.base, e) {
+        return None;
+    }
+    if !start.base.spells_enabled && no_necro_kill_has(&start.base.state) {
+        return None;
     }
     necro_kill(start).ok()
+}
+
+/// Fast board-only necessary check for whether side 0 can possibly kill the enemy
+/// necromancer at turn start `s` (ignoring blockers/terrains, sound under Full-46 spells).
+pub(crate) fn step_can_possibly_kill_necro(s: &StepState) -> bool {
+    if s.is_terminal()
+        || s.stage != Stage::Fates
+        || s.idx != 0
+        || s.base.scores[0] + 1 < s.base.points_to_win
+    {
+        return false;
+    }
+    let e = if !s.is_lazy_turn() {
+        let Some(&e) = s.enemies.first() else {
+            return false;
+        };
+        if !s
+            .base
+            .piece_at(e)
+            .is_some_and(|(sd, u)| s.base.stats_for(sd, u).necromancer)
+        {
+            return false;
+        }
+        e
+    } else {
+        let Some(e) = cells(s.base.side_bb(1)).find(|&c| {
+            s.base
+                .piece_at(c)
+                .is_some_and(|(sd, u)| s.base.stats_for(sd, u).necromancer)
+        }) else {
+            return false;
+        };
+        e
+    };
+    can_possibly_kill_necro(&s.base, e)
 }
 
 /// Exact mover-POV terminal score for `s`, matching [`Lattice::new`] (`is_terminal()` or
@@ -5395,8 +5596,8 @@ fn necro_kill_inner(start: &StepState) -> StdResult<StepState, StepState> {
         };
         return Err(s.lattice_child(TARGET_STAY, w));
     }
-    if !s.base.spells_enabled
-        && (!can_possibly_kill_necro(&s.base, e) || no_necro_kill_has(&s.base.state))
+    if (!can_possibly_kill_necro(&s.base, e)
+        || (!s.base.spells_enabled && no_necro_kill_has(&s.base.state)))
         && stay_wit
     {
         return Err(s.lattice_child(TARGET_STAY, *s.witness()));
@@ -5519,7 +5720,7 @@ pub fn necro_kill_min_rebate(base: &MinionsState) -> Option<ResetParetoPoint> {
     };
     let e_necro = cells(canon.side_bb(1))
         .find(|&c| canon.piece_at(c).is_some_and(|(sd, u)| canon.stats_for(sd, u).necromancer))?;
-    if !canon.spells_enabled && !can_possibly_kill_necro(&canon, e_necro) {
+    if !can_possibly_kill_necro(&canon, e_necro) {
         return None;
     }
 
@@ -6689,6 +6890,7 @@ impl Lattice {
             sink_trunks: HashMap::default(),
             spell_worlds: Vec::new(),
             keep_sink_worlds: false,
+            keep_pre_done_sinks: false,
             sink_world_states: HashMap::default(),
             sink_world_vals: HashMap::default(),
             sink_world_pos_keys: HashMap::default(),
@@ -6814,7 +7016,10 @@ impl Lattice {
     }
 
     fn push_node(&mut self, mut node: LNode) {
-        if self.spell_worlds.len() <= 1 && !self.nodes.is_empty() {
+        if self.spell_worlds.len() <= 1
+            && !self.nodes.is_empty()
+            && !(self.keep_pre_done_sinks && node.kind == Kind::Sink)
+        {
             if let Some(st) = node.st.as_mut() {
                 st.clear_pre_done();
             }
@@ -7681,6 +7886,15 @@ impl Lattice {
         self.tsig.shrink_to_fit();
         self.texp_seq.shrink_to_fit();
         self.tstats.shrink_to_fit();
+        if self.keep_pre_done_sinks {
+            for nd in &mut self.nodes {
+                if !nd.busy && nd.kind == Kind::Sink {
+                    if let Some(st) = nd.st.as_mut() {
+                        st.clear_pre_done();
+                    }
+                }
+            }
+        }
         if evict_level() >= 1 && !self.evict_off {
             let len = self.nodes.len() as u32;
             for n in 1..len {
@@ -8012,8 +8226,12 @@ impl Lattice {
                 let want_same = pool_cap() > 0;
                 let mut same_flags: Vec<bool> = Vec::with_capacity(if want_same { total } else { 0 });
                 let own = *st.witness();
+                let st_spec = st.spec;
+                let own_is_pending = witness_is_pending(&own);
                 // Write `Kid`s directly into `self.arena` in final sorted `(var, choice)` order!
                 let mut wt = WitTable::empty();
+                let mut any_pending = false;
+                let mut all_non_own_pending = !own_is_pending;
                 let mut sw: Option<TurnSpec> = None;
                 let mut rep: Option<(u8, TurnSpec, u16, u32)> = None;
                 let mut rbuf: Vec<u8> = Vec::new();
@@ -8082,9 +8300,43 @@ impl Lattice {
                                 v: 0.0,
                                 node: NONE,
                             };
+                            let own_ch = is_own_choice(&own, stage, k.cell, k.choice);
+                            let break_fast_pend = |wt: &mut WitTable,
+                                                       arena: &mut Arena,
+                                                       all_non_own_pending: &mut bool,
+                                                       kids_out: &ArenaVec<Kid>| {
+                                if *all_non_own_pending {
+                                    *all_non_own_pending = false;
+                                    if any_pending {
+                                        for (prev, pk) in kids_out.iter().enumerate() {
+                                            if !is_own_choice(&own, stage, pk.cell, pk.choice) {
+                                                wt.set_pending(arena, prev);
+                                            }
+                                        }
+                                    }
+                                }
+                            };
                             if all_same_wit || loc == SAME_WIT {
+                                if !own_ch {
+                                    break_fast_pend(&mut wt, arena, &mut all_non_own_pending, &kids_out);
+                                }
                                 if want_same {
                                     same_flags.push(true);
+                                }
+                            } else if loc != SAME_WIT
+                                && (loc & EDITS) == 0
+                                && !own_is_pending
+                                && is_canonical_pending(&st_spec, stage, k.cell, k.choice, &p.3[loc as usize])
+                            {
+                                if own_ch {
+                                    break_fast_pend(&mut wt, arena, &mut all_non_own_pending, &kids_out);
+                                }
+                                any_pending = true;
+                                if !all_non_own_pending {
+                                    wt.set_pending(arena, kid_i);
+                                }
+                                if want_same {
+                                    same_flags.push(false);
                                 }
                             } else {
                                 let swap = match stage {
@@ -8163,6 +8415,9 @@ impl Lattice {
                                 if want_same {
                                     same_flags.push(!differs);
                                 }
+                                if differs || !own_ch {
+                                    break_fast_pend(&mut wt, arena, &mut all_non_own_pending, &kids_out);
+                                }
                                 if differs {
                                     wt.push_ex(arena, (kid_i as u16, len, at));
                                 }
@@ -8174,7 +8429,8 @@ impl Lattice {
                     debug_assert_eq!(kids_out.len(), total);
                     kids_out
                 };
-                let wit_tbl = if wt.ex_len == 0 {
+                let use_fast_pend = any_pending && all_non_own_pending && wt.ex_len == 0;
+                let wit_tbl = if use_fast_pend || wt.is_empty() {
                     null_mut()
                 } else {
                     let p = self.arena.alloc::<WitTable>(1);
@@ -8193,6 +8449,7 @@ impl Lattice {
                 node.kids = kids_av;
                 node.kvars = kvars;
                 node.wit_tbl = wit_tbl;
+                node.set_non_own_pending(use_fast_pend);
                 tally_add_signed(TALLY_LIVE + 2, total as i64 - old_kids.len() as i64);
                 tally_add_signed(TALLY_LIVE + 3, new_wit_ex as i64 - old_wit_ex as i64);
                 for g in new_nogoods {
@@ -8405,6 +8662,7 @@ impl Lattice {
                 node.kids = kids_av;
                 node.kvars = kvars;
                 node.wit_tbl = wit_tbl;
+                node.set_non_own_pending(false);
                 tally_add_signed(TALLY_LIVE + 2, n_kids as i64 - old_kids.len() as i64);
                 tally_add_signed(TALLY_LIVE + 3, new_wit_ex as i64 - old_wit_ex as i64);
                 let alive = if old_kids.is_empty() {
@@ -8530,6 +8788,7 @@ impl Lattice {
                 node.kids = kids_av;
                 node.kvars = kvars;
                 node.wit_tbl = wit_tbl;
+                node.set_non_own_pending(false);
                 tally_add_signed(TALLY_LIVE + 2, n_kids as i64 - old_kids.len() as i64);
                 tally_add_signed(TALLY_LIVE + 3, new_wit_ex as i64 - old_wit_ex as i64);
                 let alive = if old_kids.is_empty() {
@@ -8566,6 +8825,7 @@ impl Lattice {
                 node.kids = kids_av;
                 node.kvars = if n_kids > 0 { kbit(0) } else { 0 };
                 node.wit_tbl = null_mut();
+                node.set_non_own_pending(false);
                 tally_add_signed(TALLY_LIVE + 2, n_kids as i64 - old_kids.len() as i64);
                 tally_add_signed(TALLY_LIVE + 3, -(old_wit_ex as i64));
                 let alive = if old_kids.is_empty() {
@@ -8603,6 +8863,7 @@ impl Lattice {
                 // Keep `kvars = 0` so Fates/Moves/Spawns `miss == 1` never aliases spell `var = 0`.
                 node.kvars = 0;
                 node.wit_tbl = null_mut();
+                node.set_non_own_pending(false);
                 tally_add_signed(TALLY_LIVE + 2, n_kids as i64 - old_kids.len() as i64);
                 tally_add_signed(TALLY_LIVE + 3, -(old_wit_ex as i64));
                 let alive = if old_kids.is_empty() {
@@ -9016,21 +9277,29 @@ impl Lattice {
         };
         tally_add_signed(TALLY_LIVE + 2, kids.len() as i64 - old_kids.len() as i64);
         let stage = self.nodes[n as usize].stage;
-        let own = self.nodes[n as usize].state().witness();
+        let own = *self.nodes[n as usize].state().witness();
+        let st_spec = self.nodes[n as usize].state().spec;
+        let own_is_pending = witness_is_pending(&own);
         let arena = &mut self.arena;
         let mut wt = WitTable::empty();
+        let mut any_pending = false;
+        let mut all_non_own_pending =
+            matches!(stage, Stage::Fates | Stage::Moves) && !own_is_pending;
         let want_same = fm && pool_cap() > 0;
         let mut same: Vec<bool> = Vec::with_capacity(if want_same { ord.len() } else { 0 });
-        let all_same_wit = edits.is_empty() && wits.iter().all(Vec::is_empty);
+        let all_same_wit = edits.is_empty()
+            && wits.iter().all(Vec::is_empty)
+            && !wloc.iter().any(|&(_, b)| b == PENDING_WIT);
         let wit = |j: u32| {
             let (a, b) = wloc[j as usize];
-            if b & EDITS != 0 {
+            if b == SAME_WIT || b == PENDING_WIT || (b & EDITS) != 0 {
                 None
             } else {
                 Some(&wits[a as usize][b as usize])
             }
         };
         if all_same_wit {
+            all_non_own_pending = false;
             if want_same {
                 same.resize(ord.len(), true);
             }
@@ -9041,29 +9310,67 @@ impl Lattice {
             let mut rep: Option<(u8, TurnSpec, u16, u32)> = None;
             let mut rbuf: Vec<u8> = Vec::new();
             for (i, &j) in ord.iter().enumerate() {
-                if wloc[j as usize].1 == SAME_WIT {
+                let k = &kids[j as usize];
+                let own_ch = is_own_choice(&own, stage, k.cell, k.choice);
+                let break_fast_pend = |wt: &mut WitTable,
+                                           arena: &mut Arena,
+                                           all_non_own_pending: &mut bool| {
+                    if *all_non_own_pending {
+                        *all_non_own_pending = false;
+                        if any_pending {
+                            for (prev, &pj) in ord[..i].iter().enumerate() {
+                                let pk = &kids[pj as usize];
+                                if !is_own_choice(&own, stage, pk.cell, pk.choice) {
+                                    wt.set_pending(arena, prev);
+                                }
+                            }
+                        }
+                    }
+                };
+                let eb = wloc[j as usize].1;
+                if eb == SAME_WIT {
+                    if !own_ch {
+                        break_fast_pend(&mut wt, arena, &mut all_non_own_pending);
+                    }
                     if want_same {
                         same.push(true);
                     }
                     continue;
                 }
-                let (k, w) = (&kids[j as usize], wit(j));
+                let w = wit(j);
+                let is_pend = eb == PENDING_WIT
+                    || (!own_is_pending
+                        && w.is_some_and(|ws| {
+                            is_canonical_pending(&st_spec, stage, k.cell, k.choice, ws)
+                        }));
+                if is_pend {
+                    if own_ch {
+                        break_fast_pend(&mut wt, arena, &mut all_non_own_pending);
+                    }
+                    any_pending = true;
+                    if !all_non_own_pending {
+                        wt.set_pending(arena, i);
+                    }
+                    if want_same {
+                        same.push(false);
+                    }
+                    continue;
+                }
                 let swap = match stage {
                     Stage::Fates => Some((1, k.cell as usize, k.choice)),
                     Stage::Moves => Some((0, k.cell as usize, k.choice)),
                     _ => None,
                 };
-                let b = wloc[j as usize].1 as usize;
-                let eb = wloc[j as usize].1;
+                let b = eb as usize;
                 let (differs, len, at) = match (w, memo.get(b).copied().flatten()) {
-                    (None, _) if eb != SAME_WIT => {
+                    (None, _) if eb != SAME_WIT && eb != PENDING_WIT => {
                         let e = &edits[(eb & !EDITS) as usize];
                         let at = wt.diff_len as usize;
-                        let differs = edits_diff(own, k.cell, k.choice, e, &mut |x| wt.push_diff(arena, x));
+                        let differs = edits_diff(&own, k.cell, k.choice, e, &mut |x| wt.push_diff(arena, x));
                         #[cfg(debug_assertions)]
                         {
                             let mut chk = Vec::new();
-                            let (mut s2, mut w2) = (*own, *own);
+                            let (mut s2, mut w2) = (own, own);
                             s2.moves[k.cell as usize] = k.choice;
                             e.apply(&mut w2);
                             diff_spec(&s2, &w2, &mut |x| chk.push(x));
@@ -9093,7 +9400,7 @@ impl Lattice {
                                         #[cfg(debug_assertions)]
                                         {
                                             let mut chk = Vec::new();
-                                            let mut s2 = *own;
+                                            let mut s2 = own;
                                             spec_arr(&mut s2, a)[c] = v;
                                             diff_spec(&s2, w, &mut |x| chk.push(x));
                                             debug_assert_eq!(chk, rbuf, "reused witness diff");
@@ -9103,7 +9410,7 @@ impl Lattice {
                                     }
                                     None => {
                                         let mut push = |x| wt.push_diff(arena, x);
-                                        let sw = sw.get_or_insert_with(|| *own);
+                                        let sw = sw.get_or_insert_with(|| own);
                                         let old = replace(&mut spec_arr(sw, a)[c], v);
                                         let ne = spec_bytes(sw) != spec_bytes(w);
                                         if ne {
@@ -9117,7 +9424,7 @@ impl Lattice {
                                     }
                                 }
                             }
-                            None => spec_diff_swap(own, None, w, push),
+                            None => spec_diff_swap(&own, None, w, push),
                         };
                         let m = (differs, (wt.diff_len as usize - at) as u16, at as u32);
                         if let Some(slot) = memo.get_mut(b) {
@@ -9129,12 +9436,16 @@ impl Lattice {
                 if want_same {
                     same.push(!differs);
                 }
+                if differs || !own_ch {
+                    break_fast_pend(&mut wt, arena, &mut all_non_own_pending);
+                }
                 if differs {
                     wt.push_ex(arena, (i as u16, len, at));
                 }
             }
         }
-        let wit_tbl = if wt.ex_len == 0 {
+        let use_fast_pend = any_pending && all_non_own_pending && wt.ex_len == 0;
+        let wit_tbl = if use_fast_pend || wt.is_empty() {
             null_mut()
         } else {
             let p = arena.alloc::<WitTable>(1);
@@ -9144,6 +9455,7 @@ impl Lattice {
         };
         let node = &mut self.nodes[n as usize];
         node.wit_tbl = wit_tbl;
+        node.set_non_own_pending(use_fast_pend);
         tally_add_signed(TALLY_LIVE + 3, node.wit_ex_len() as i64 - old_wit_ex as i64);
         match &fast_runs {
             Some(runs) => {
@@ -9186,6 +9498,9 @@ impl Lattice {
                     let (k, w) = (&kids[j as usize], wit(j));
                     let wb;
                     let eb = wloc[j as usize].1;
+                    if eb == PENDING_WIT {
+                        continue;
+                    }
                     let w = if w.is_none() && eb != SAME_WIT {
                         let mut x = own;
                         edits[(eb & !EDITS) as usize].apply(&mut x);
@@ -9412,6 +9727,29 @@ impl Lattice {
         let pkids = &pn.kids[..];
         let nkids = &nd.kids[..];
         let mut pi = 0usize;
+        if nd.stage == Stage::PostCombatBoard {
+            for kid in nkids {
+                let target = (kid.choice, kid.cell);
+                while pi < pkids.len() && (pkids[pi].choice, pkids[pi].cell) < target {
+                    pi += 1;
+                }
+                let matched = if pi < pkids.len()
+                    && pkids[pi].choice == kid.choice
+                    && pkids[pi].cell == kid.cell
+                {
+                    let x = &pkids[pi];
+                    pi += 1;
+                    x
+                } else {
+                    pkids
+                        .iter()
+                        .find(|x| x.choice == kid.choice && x.cell == kid.cell)?
+                };
+                logits.push(matched.logp);
+                values.push(matched.v);
+            }
+            return Some(pn.kids[parent_k as usize].v);
+        }
         let mut stop_idx: Option<usize> = None;
         for kid in nkids {
             let matched = if canon && canon_is_stop(kid) {
@@ -9466,10 +9804,12 @@ impl Lattice {
             return None;
         };
         let pn = &self.nodes[p as usize];
+        let pch = pn.kids[k as usize].choice;
         if pn.stage != nd.stage
             || !pn.expanded
             || pn.flipped != nd.flipped
-            || (self.spawn_inherit_buy_eval && pn.kids[k as usize].choice != 0)
+            || (pn.stage == Stage::PostCombatBoard && pch >= PCB_NECRO_BASE_CHOICE)
+            || (self.spawn_inherit_buy_eval && pch != 0)
         {
             return None;
         }
@@ -9504,10 +9844,12 @@ impl Lattice {
                 return false;
             };
             let pn = &self.nodes[p as usize];
+            let pch = pn.kids[k as usize].choice;
             if pn.stage != nd.stage
                 || !pn.expanded
                 || pn.flipped != nd.flipped
-                || (self.spawn_inherit_buy_eval && pn.kids[k as usize].choice != 0)
+                || (pn.stage == Stage::PostCombatBoard && pch >= PCB_NECRO_BASE_CHOICE)
+                || (self.spawn_inherit_buy_eval && pch != 0)
             {
                 return false;
             }
@@ -10069,7 +10411,9 @@ impl Lattice {
         if node.value.is_none() {
             node.value = Some(v);
         }
-        node.state_mut().clear_pre_done();
+        if !self.keep_pre_done_sinks {
+            node.state_mut().clear_pre_done();
+        }
     }
 
     /// Configure paired-CRN PIMC spell worlds `w_0..w_{K-1}` for root sink averaging (`A1`).
@@ -10167,8 +10511,17 @@ impl Lattice {
         let mut full_acc = 0u128;
         let mut pos_acc = 0u128;
         let mut all_term = true;
+        // All K paired worlds share the exact same board state (`cells`, `pstate`, `unit_durs`,
+        // `necros`, `scores`), so `can_possibly_kill_necro` is checked ONCE across all K worlds.
+        let can_necro_kill_any = ws.first().is_some_and(step_can_possibly_kill_necro);
         for (wi, (s_k, out_k)) in ws.iter().zip(outs.iter()).enumerate() {
-            let term_k = step_terminal_value(s_k);
+            let term_k = if s_k.is_terminal() {
+                Some(s_k.terminal_value())
+            } else if can_necro_kill_any {
+                step_terminal_value(s_k)
+            } else {
+                None
+            };
             all_term &= term_k.is_some();
             let mv_k = if let Some(tv) = term_k {
                 tv
@@ -10506,6 +10859,14 @@ impl Lattice {
         }
     }
 
+    /// Pre-seed a post-turn position key as already taken (e.g., turns already injected via
+    /// `ChanceTurnPool` before this world's `Lattice` was lazily allocated).
+    #[inline]
+    pub(crate) fn seed_taken_pos(&mut self, pos_key: u128, flipped: bool) {
+        self.taken_pos.insert((pos_key, flipped));
+        self.taken_any = true;
+    }
+
     /// Take sink `n` (user 2026-10-30: hard exclusion of turns tier 1
     /// already has): it dies, so no descent reaches it again, and so does
     /// every node all of whose completions are taken -- the next descent
@@ -10515,6 +10876,9 @@ impl Lattice {
     pub fn take(&mut self, n: u32) -> Result<bool> {
         let ply_dedup = self.ply_dedup;
         if self.nodes[n as usize].kind == Kind::Sink {
+            if let Some(st) = self.nodes[n as usize].st.as_mut() {
+                st.clear_pre_done();
+            }
             let st = &self.nodes[n as usize].state();
             let k = if ply_dedup {
                 st.base.pos_key()
@@ -10799,7 +11163,16 @@ impl Lattice {
                     self.touched[tpos as usize] |= TDEAD_BIT;
                 }
                 self.scache_remove(x);
-                if evict_level() >= 1 && !self.evict_off {
+                if self.keep_pre_done_sinks {
+            for nd in &mut self.nodes {
+                if !nd.busy && nd.kind == Kind::Sink {
+                    if let Some(st) = nd.st.as_mut() {
+                        st.clear_pre_done();
+                    }
+                }
+            }
+        }
+        if evict_level() >= 1 && !self.evict_off {
                     let nd = &self.nodes[x as usize];
                     let turn = is_turn_sink_parts(
                         self.start.stage,
@@ -15296,7 +15669,12 @@ impl Lattice {
                         }
                     }
                     self.ensure_state(n);
+                    let before = self.nodes[n as usize].wit_ex_len();
                     self.nodes[n as usize].set_kid_witness(&mut self.arena, k, &w);
+                    let after = self.nodes[n as usize].wit_ex_len();
+                    if after != before {
+                        tally_add_signed(TALLY_LIVE + 3, after as i64 - before as i64);
+                    }
                     return Ok(Some(k));
                 }
                 Exact::Impossible => {
@@ -20541,6 +20919,8 @@ fn recycle_prep(mut kids: Vec<Kid>, mut wloc: Vec<(u32, u32)>, wits: Vec<Vec<Tur
 
 /// (2026-11-16) A [`PrepOut::wloc`] index meaning "the node's own witness with the kid's choice swapped in" (not stored).
 const SAME_WIT: u32 = u32::MAX;
+/// A [`PrepOut::wloc`] index meaning "canonical pending witness `pending(parent.spec + (stage, cell, choice))`" (not stored).
+const PENDING_WIT: u32 = u32::MAX - 1;
 /// (2026-11-16) A [`PrepOut::wloc`] index flag: the witness is the node's own with [`PrepOut::edits`]`[index]` applied
 /// (the low bits; not stored).
 const EDITS: u32 = 1 << 31;
@@ -20716,20 +21096,46 @@ fn prep_compute_inner(
             kids.reserve_exact(total);
             wloc.reserve_exact(total);
             wits.reserve_exact(parts.len());
-            for (v, c, o, w, same, ed, e0) in parts {
+            let own_is_pending = witness_is_pending(st.witness());
+            for (v, c, o, mut w, same, ed, e0) in parts {
                 let pi = wits.len() as u32;
                 let (mut b, mut e) = (0u32, e0);
+                let mut kept = 0usize;
                 for (i, &x) in o.iter().enumerate() {
                     let loc = if same | ed == 0 {
-                        (pi, i as u32)
+                        let wi = i;
+                        if !own_is_pending
+                            && is_canonical_pending(&st.spec, local.stage, c, x, &w[wi])
+                        {
+                            (pi, PENDING_WIT)
+                        } else {
+                            if kept != wi {
+                                w[kept] = w[wi];
+                            }
+                            let idx = kept as u32;
+                            kept += 1;
+                            (pi, idx)
+                        }
                     } else if same >> i & 1 != 0 {
                         (pi, SAME_WIT)
                     } else if ed >> i & 1 != 0 {
                         e += 1;
                         (pi, EDITS | (e - 1))
                     } else {
+                        let wi = b as usize;
                         b += 1;
-                        (pi, b - 1)
+                        if !own_is_pending
+                            && is_canonical_pending(&st.spec, local.stage, c, x, &w[wi])
+                        {
+                            (pi, PENDING_WIT)
+                        } else {
+                            if kept != wi {
+                                w[kept] = w[wi];
+                            }
+                            let idx = kept as u32;
+                            kept += 1;
+                            (pi, idx)
+                        }
                     };
                     if drop_exile && x == MOVE_EXILE {
                         continue;
@@ -20738,6 +21144,7 @@ fn prep_compute_inner(
                     wloc.push(loc);
                 }
                 debug_assert_eq!(w.len(), o.len() - (same | ed).count_ones() as usize);
+                w.truncate(kept);
                 wits.push(w);
             }
             cand_log::on(false);
@@ -31807,5 +32214,479 @@ mod spell_convergence_rooted_tests {
             ng_before,
             "evicted undecided child must still propagate no_nogood through attach_child"
         );
+    }
+}
+
+#[cfg(test)]
+mod lattice_xworld_speedup_tests {
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        can_possibly_kill_necro, is_own_choice, necro_kill, pending_swapped, prep_compute,
+        set_spawn_inherit_tl, swapped, witness_is_pending, Cursor, ExpandOut, Kind, Lattice, Need,
+        StepState, TurnSpec,
+    };
+    use crate::bitboard::{bit, cells};
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, WAVE6_SPELL_MASK};
+    use crate::steps::{Stage, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE};
+    use crate::units::{TerrainKind, Unit, NECRO_BASIC, NECRO_DEADLY, NUM_BUYABLE};
+
+    #[test]
+    fn can_possibly_kill_necro_sound_under_full46_spells() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x4E45_4352_4F5F_5350);
+        let units = [
+            Unit::ZOMBIE,
+            Unit::SKELETON,
+            Unit::SERPENT,
+            Unit::WARG,
+            Unit::GHOST,
+        ];
+        let spells = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::CriticalHit,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::IntoTheVoid,
+            SpellId::UnholyMight,
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::ForceBack,
+            SpellId::WildCard,
+            SpellId::Trap,
+            SpellId::ImpendingDoom,
+            SpellId::Normalize,
+            SpellId::Firestorm,
+            SpellId::Terraform,
+            SpellId::ManaWell,
+            SpellId::Repeat,
+        ];
+        let mut n_lethal = 0usize;
+        let mut n_non_lethal = 0usize;
+        let mut n_pruned = 0usize;
+
+        for trial in 0..220usize {
+            let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+                .with_necros([NECRO_DEADLY, NECRO_BASIC]);
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.water = 0;
+            s.side = 0;
+            s.phase = PHASE_ATTACK;
+            s.turn = 4;
+            s.spawn_locked = false;
+            s.money = [5, 5];
+            s.reinforcements = [[0; NUM_BUYABLE]; 2];
+            let my_necro = idx(rng.gen_range(0..4), rng.gen_range(0..4));
+            let en_necro = if trial % 2 == 0 {
+                idx(rng.gen_range(2..6), rng.gen_range(2..6))
+            } else {
+                idx(rng.gen_range(6..10), rng.gen_range(6..10))
+            };
+            if my_necro == en_necro {
+                continue;
+            }
+            s.cells[my_necro as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[en_necro as usize] = encode_cell(1, Unit::NECROMANCER);
+            if rng.gen_bool(0.4) {
+                let d = rng.gen_range(1..=6u8);
+                s.pstate[en_necro as usize] = d;
+            }
+            for _ in 0..rng.gen_range(1..=4) {
+                let c = idx(rng.gen_range(0..8), rng.gen_range(0..8));
+                if s.cells[c as usize] == 0 {
+                    let u = units[rng.gen_range(0..units.len())];
+                    s.cells[c as usize] = encode_cell(0, u);
+                }
+            }
+            for _ in 0..rng.gen_range(0..=3) {
+                let c = idx(rng.gen_range(1..9), rng.gen_range(1..9));
+                if s.cells[c as usize] == 0 {
+                    let u = units[rng.gen_range(0..units.len())];
+                    s.cells[c as usize] = encode_cell(1, u);
+                }
+            }
+            let mut sp = SpellState::empty_hands(WAVE6_SPELL_MASK, true, trial as u64 + 77);
+            sp.mana = rng.gen_range(0..=3);
+            sp.inf_mana = rng.gen_bool(0.15);
+            for _ in 0..rng.gen_range(1..=5) {
+                let sid = spells[rng.gen_range(0..spells.len())];
+                sp.cold_mut().hands[0][sid.index()] += 1;
+            }
+            // Optionally attach Sticky / Taunt / Weak / Shield durations on non-Necro units.
+            for c in cells(s.side_bb(1)) {
+                if c != en_necro && rng.gen_bool(0.25) {
+                    let (_, u) = s.piece_at(c).unwrap();
+                    let bst = s.stats_for(1, u);
+                    let dur_sp = if rng.gen_bool(0.5) {
+                        SpellId::Sticky
+                    } else {
+                        SpellId::Taunt
+                    };
+                    sp.unit_durs[c as usize].apply_spell(&bst, dur_sp);
+                }
+            }
+            for c in cells(s.side_bb(0)) {
+                if c != my_necro && rng.gen_bool(0.2) {
+                    let (_, u) = s.piece_at(c).unwrap();
+                    let bst = s.stats_for(0, u);
+                    sp.unit_durs[c as usize].apply_spell(&bst, SpellId::Weaken);
+                }
+            }
+            sp.refresh_has_any_dur();
+            if rng.gen_bool(0.3) {
+                let tc = idx(rng.gen_range(1..8), rng.gen_range(1..8));
+                if s.cells[tc as usize] == 0 {
+                    sp.terrains[TerrainKind::Flood.index()] = tc;
+                }
+            }
+            s.spells_enabled = true;
+            s.spells = Some(Box::new(sp));
+            s.prime_nw_hist();
+
+            let bound = can_possibly_kill_necro(&s, en_necro);
+            let st = StepState::begin(&s, trial as u64 + 1);
+            // Force exact check bypassing our fast path by checking `necro_kill` directly when
+            // bound is true, AND explicitly probing `s.lattice_options()` on `en_necro` when bound is false.
+            if !bound {
+                n_pruned += 1;
+                let mut probe = st.clone();
+                probe.allow_exile = true;
+                let (opts, wits) = probe.lattice_options();
+                for (&o, &w) in opts.iter().zip(&wits) {
+                    if o != 0 {
+                        let ch = probe.lattice_child(o, w);
+                        assert!(
+                            !ch.is_terminal(),
+                            "trial {trial}: can_possibly_kill_necro returned false on a lethal Wave-6 board!"
+                        );
+                    }
+                }
+                n_non_lethal += 1;
+            } else if necro_kill(&st).is_ok() {
+                n_lethal += 1;
+            } else {
+                n_non_lethal += 1;
+            }
+        }
+        assert!(n_lethal >= 15, "expected >= 15 lethal boards, got {n_lethal}");
+        assert!(
+            n_pruned >= 30,
+            "expected >= 30 boards fast-pruned by can_possibly_kill_necro, got {n_pruned}"
+        );
+        assert!(n_non_lethal >= 50);
+
+        // Cross-world NO_NECRO_KILL memo safety under spells:
+        // Same board with Flood blocking our Necro's attack path; world A lacks Normalize (no kill),
+        // world B holds Normalize (kills enemy Necro!). Must NOT poison world B via NO_NECRO_KILL.
+        let mut bw =
+            MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_DEADLY, NECRO_BASIC]);
+        bw.cells = [0; NUM_CELLS];
+        bw.pstate = [0; NUM_CELLS];
+        bw.water = bit(idx(0, 1)) | bit(idx(1, 1));
+        bw.side = 0;
+        bw.phase = PHASE_ATTACK;
+        bw.turn = 2;
+        bw.money = [0, 0];
+        bw.reinforcements = [[0; NUM_BUYABLE]; 2];
+        bw.cells[idx(2, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        bw.cells[idx(0, 0) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp_a = SpellState::empty_hands(WAVE6_SPELL_MASK, true, 1001);
+        sp_a.terrains[TerrainKind::Flood.index()] = idx(1, 0);
+        let mut sp_b = sp_a.clone();
+        sp_b.cold_mut().hands[0][SpellId::Normalize.index()] = 1;
+        let mut s_a = bw.clone();
+        s_a.spells_enabled = true;
+        s_a.spells = Some(Box::new(sp_a));
+        s_a.prime_nw_hist();
+        let mut s_b = bw;
+        s_b.spells_enabled = true;
+        s_b.spells = Some(Box::new(sp_b));
+        s_b.prime_nw_hist();
+
+        assert!(necro_kill(&StepState::begin(&s_a, 1)).is_err());
+        assert!(
+            necro_kill(&StepState::begin(&s_b, 1)).is_ok(),
+            "world A's failed spell necro_kill must NOT poison world B via NO_NECRO_KILL"
+        );
+    }
+
+    #[test]
+    fn pending_wit_zero_exceptions_roundtrip() {
+        // Construct a Wave-6 state with combat spells in hand so `prepare` emits pending kids
+        // while `own` witness is concrete.
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_spells_wave6(0xBEEF_0046);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = false;
+        s.money = [4, 4];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(2, 2) as usize] = encode_cell(0, Unit::WARG);
+        s.cells[idx(3, 2) as usize] = encode_cell(0, Unit::SERPENT);
+        s.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[idx(4, 3) as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[idx(5, 3) as usize] = encode_cell(1, Unit::SKELETON);
+        s.cells[idx(8, 8) as usize] = encode_cell(1, Unit::ZOMBIE);
+        if let Some(sp) = s.spells.as_deref_mut() {
+            sp.mana = 2;
+            sp.cold_mut().hands[0][SpellId::Stumble.index()] = 1;
+            sp.cold_mut().hands[0][SpellId::Cleave.index()] = 1;
+            sp.cold_mut().hands[0][SpellId::Fester.index()] = 1;
+        }
+        s.prime_nw_hist();
+
+        // 1. Inline `prepare` path.
+        let st = StepState::begin(&s, 777);
+        let mut lat_inline = Lattice::new(st.clone()).unwrap();
+        assert!(lat_inline.prepare(0).unwrap());
+        let nd_in = &lat_inline.nodes[0];
+        assert!(nd_in.kids.len() > 2, "expected multiple kids");
+        let own = *nd_in.state().witness();
+        assert!(!witness_is_pending(&own));
+        let mut saw_pending = 0usize;
+        let mut saw_own = 0usize;
+        let mut concrete_diff = 0usize;
+        for k in 0..nd_in.kids.len() {
+            let kid = nd_in.kids[k];
+            let w = nd_in.kid_witness(k);
+            if is_own_choice(&own, nd_in.stage, kid.cell, kid.choice) {
+                assert_eq!(w, own);
+                saw_own += 1;
+            } else if witness_is_pending(&w) {
+                let exp = pending_swapped(&nd_in.state().spec, nd_in.stage, kid.cell, kid.choice);
+                assert_eq!(w, exp, "pending kid {k} must round-trip bit-exact");
+                saw_pending += 1;
+            } else if w != swapped(&own, nd_in.stage, kid.cell, kid.choice) {
+                concrete_diff += 1;
+            }
+        }
+        assert!(saw_own >= 1, "expected own-choice kids");
+        assert!(saw_pending >= 2, "expected pending kids, got {saw_pending}");
+        assert_eq!(
+            nd_in.wit_ex_len(),
+            concrete_diff,
+            "pending kids must contribute 0 witness_exceptions (saw_pending={saw_pending}, concrete_diff={concrete_diff})"
+        );
+
+        // 2. Async `prep_compute` + `finalize_prep` path must match bit-for-bit with identical ex_len.
+        let mut lat_async = Lattice::new(st).unwrap();
+        lat_async.async_prep = true;
+        let mut cur = Cursor::at(0, 0.0);
+        let need = lat_async.advance(&mut cur, 1.5).unwrap();
+        assert!(matches!(need, Need::Prepare(0)));
+        let (ctx, st_job) = lat_async.prep_job(0).unwrap().expect("prep job");
+        let out = prep_compute(&st_job, &ctx);
+        lat_async.prep_done(0, ctx, out).unwrap();
+        let nd_as = &lat_async.nodes[0];
+        assert_eq!(
+            nd_as.wit_ex_len(),
+            concrete_diff,
+            "async prep_done must store 0 witness_exceptions for pending kids"
+        );
+        assert_eq!(nd_as.kids.len(), nd_in.kids.len());
+        for k in 0..nd_as.kids.len() {
+            assert_eq!(
+                nd_as.kid_witness(k),
+                nd_in.kid_witness(k),
+                "async vs inline kid_witness mismatch at kid {k}"
+            );
+        }
+
+        // 3. Pure-pending node (all enemies out of non-spell reach -> ALL non-own kids pending):
+        //    must hit the `PFLAG_NON_OWN_PENDING` fast path: 0 exceptions AND `wit_tbl.is_null()`!
+        let mut s_far = s.clone();
+        s_far.cells[idx(4, 3) as usize] = 0;
+        s_far.cells[idx(5, 3) as usize] = 0;
+        s_far.cells[idx(7, 8) as usize] = encode_cell(1, Unit::ZOMBIE);
+        s_far.cells[idx(8, 7) as usize] = encode_cell(1, Unit::SKELETON);
+        s_far.prime_nw_hist();
+        let mut lat_far = Lattice::new(StepState::begin(&s_far, 778)).unwrap();
+        assert!(lat_far.prepare(0).unwrap());
+        let nd_far = &lat_far.nodes[0];
+        assert_eq!(
+            nd_far.wit_ex_len(),
+            0,
+            "pure-pending node must have 0 witness_exceptions"
+        );
+        assert!(
+            nd_far.wit_tbl.is_null() && nd_far.non_own_pending(),
+            "pure-pending node must use PFLAG_NON_OWN_PENDING with 0 WitTable bytes"
+        );
+        let far_snap: Vec<TurnSpec> = (0..nd_far.kids.len())
+            .map(|k| nd_far.kid_witness(k))
+            .collect();
+        let far_pend_k = (0..nd_far.kids.len())
+            .find(|&k| witness_is_pending(&far_snap[k]))
+            .expect("pending kid on far board");
+        let mut resolved_far = TurnSpec::empty();
+        resolved_far.targets[lat_far.nodes[0].kids[far_pend_k].cell as usize] =
+            lat_far.nodes[0].kids[far_pend_k].choice;
+        resolved_far.moves[idx(2, 2) as usize] = 1;
+        lat_far.nodes[0].set_kid_witness(&mut lat_far.arena, far_pend_k, &resolved_far);
+        assert!(!lat_far.nodes[0].non_own_pending());
+        assert_eq!(lat_far.nodes[0].kid_witness(far_pend_k), resolved_far);
+        for k in 0..lat_far.nodes[0].kids.len() {
+            if k != far_pend_k {
+                assert_eq!(lat_far.nodes[0].kid_witness(k), far_snap[k]);
+            }
+        }
+
+        // 4. Mutating one pending kid via `set_kid_witness` (e.g. `follow_kid`) on the mixed node
+        //    must update only that kid while leaving all other pending kids bit-exact!
+        let target_k = (0..lat_inline.nodes[0].kids.len())
+            .find(|&k| witness_is_pending(&lat_inline.nodes[0].kid_witness(k)))
+            .expect("at least one pending kid");
+        let mut resolved = TurnSpec::empty();
+        resolved.targets[lat_inline.nodes[0].kids[target_k].cell as usize] =
+            lat_inline.nodes[0].kids[target_k].choice;
+        resolved.moves[idx(2, 2) as usize] = 1;
+        lat_inline.nodes[0].set_kid_witness(&mut lat_inline.arena, target_k, &resolved);
+        assert_eq!(lat_inline.nodes[0].kid_witness(target_k), resolved);
+        for k in 0..lat_inline.nodes[0].kids.len() {
+            if k == target_k {
+                continue;
+            }
+            assert_eq!(
+                lat_inline.nodes[0].kid_witness(k),
+                nd_as.kid_witness(k),
+                "set_kid_witness corrupted sibling kid {k}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_combat_board_spawn_inherit_parity() {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_spells_wave6(0x50CB_0001);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = false;
+        s.money = [10, 4];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.reinforcements[0][0] = 2;
+        s.reinforcements[0][1] = 2;
+        s.cells[idx(2, 2) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        if let Some(sp) = s.spells.as_deref_mut() {
+            sp.mana = 1;
+            sp.cold_mut().hands[0] = [0; 46];
+            sp.cold_mut().hands[0][SpellId::Shield.index()] = 1;
+        }
+        s.prime_nw_hist();
+
+        let st = StepState::begin(&s, 55);
+        let mut la = Lattice::new(st.clone()).unwrap();
+        let mut lb = Lattice::new(st).unwrap();
+        assert_eq!(la.nodes[0].stage, Stage::PostCombatBoard);
+        assert!(la.prepare(0).unwrap());
+        assert!(lb.prepare(0).unwrap());
+
+        let n_kids = la.nodes[0].kids.len();
+        let logits: Vec<f32> = (0..n_kids).map(|i| -0.05 * i as f32).collect();
+        let values: Vec<f32> = (0..n_kids)
+            .map(|i| 0.25 + 0.5 * ((i % 7) as f32 / 6.0))
+            .collect();
+        let exp0 = ExpandOut {
+            logits,
+            values,
+            value: 0.55,
+            energy: 0.0,
+            trunk: None,
+        };
+        la.feed_expand(0, &exp0);
+        lb.feed_expand(0, &exp0);
+
+        set_spawn_inherit_tl(Some(true));
+
+        // 1. Unit placement kid (`1..NUM_UNITS`) staying in `Stage::PostCombatBoard` MUST inherit
+        //    with bit-exact parity between `inherit_expand` and `inherit_out + feed_expand_inherited`.
+        let buy_k = (0..n_kids)
+            .find(|&k| {
+                let ch = la.nodes[0].kids[k].choice;
+                ch != PCB_DONE_CHOICE && ch < PCB_NECRO_BASE_CHOICE
+            })
+            .expect("expected a unit placement kid in PostCombatBoard");
+        let ca = la.child(0, buy_k).unwrap();
+        let cb = lb.child(0, buy_k).unwrap();
+        assert_eq!(la.nodes[ca as usize].stage, Stage::PostCombatBoard);
+        assert!(la.prepare(ca).unwrap());
+        assert!(lb.prepare(cb).unwrap());
+
+        let out_b = lb
+            .inherit_out(cb)
+            .expect("PostCombatBoard unit placement must inherit under LATTICE_SPAWN_INHERIT=1");
+        lb.feed_expand_inherited(cb, &out_b);
+        assert!(
+            la.inherit_expand(ca),
+            "inherit_expand must succeed whenever inherit_out succeeds"
+        );
+        assert_eq!(la.nodes[ca as usize].kids.len(), lb.nodes[cb as usize].kids.len());
+        for (ka, kb) in la.nodes[ca as usize]
+            .kids
+            .iter()
+            .zip(lb.nodes[cb as usize].kids.iter())
+        {
+            assert_eq!(ka.logp.to_bits(), kb.logp.to_bits());
+            assert_eq!(ka.v.to_bits(), kb.v.to_bits());
+        }
+        assert_eq!(
+            la.nodes[ca as usize].own_v.to_bits(),
+            lb.nodes[cb as usize].own_v.to_bits()
+        );
+
+        // 2. `spawn_inherit_buy_eval = true` must bypass unit placements (`choice != 0`).
+        la.spawn_inherit_buy_eval = true;
+        assert!(
+            la.inherit_out(ca).is_none(),
+            "spawn_inherit_buy_eval must bypass PostCombatBoard buy placement"
+        );
+        la.spawn_inherit_buy_eval = false;
+
+        // 3. Necromancer move kid (`choice >= PCB_NECRO_BASE_CHOICE`) must NOT inherit, and
+        //    `PCB_DONE_CHOICE` below it transitions out of `PostCombatBoard` and must NOT inherit.
+        let necro_k = (0..n_kids)
+            .find(|&k| la.nodes[0].kids[k].choice >= PCB_NECRO_BASE_CHOICE)
+            .expect("expected a Necromancer move kid in PostCombatBoard");
+        let na = la.child(0, necro_k).unwrap();
+        assert!(la.prepare(na).unwrap());
+        assert!(
+            la.inherit_out(na).is_none(),
+            "PostCombatBoard Necro move must NOT inherit parent priors"
+        );
+        assert!(!la.inherit_expand(na));
+        let na_kids = la.nodes[na as usize].kids.len();
+        la.feed_expand(
+            na,
+            &ExpandOut {
+                logits: vec![0.0; na_kids],
+                values: vec![0.5; na_kids],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        let done_k = (0..na_kids)
+            .find(|&k| la.nodes[na as usize].kids[k].choice == PCB_DONE_CHOICE)
+            .expect("PCB_DONE_CHOICE after Necro move");
+        let da = la.child(na, done_k).unwrap();
+        if la.nodes[da as usize].kind == Kind::Inner {
+            assert_ne!(la.nodes[da as usize].stage, Stage::PostCombatBoard);
+            assert!(la.prepare(da).unwrap());
+            assert!(la.inherit_out(da).is_none());
+        }
+
+        set_spawn_inherit_tl(None);
     }
 }
