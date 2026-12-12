@@ -13,8 +13,10 @@ use std::collections::HashMap;
 use std::env::{self, var as env_var};
 use std::io::{stderr, stdin, stdout, BufRead, BufReader, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
+use std::thread::spawn as thread_spawn;
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, ensure, Result};
@@ -30,15 +32,21 @@ use minions_engine::latgen::{
     VarPoolConfig, DEFAULT_NECRO_MIX, DEFAULT_ROSTER_MIX, HANDICAP_MEAN, HANDICAP_STD,
 };
 use minions_engine::lattice::RootedParams;
+use minions_engine::lattice_ort::OrtLatticeEval;
+use minions_engine::lattice_ui::{
+    configure_with_meta, serve_http as serve_lattice_http, set_spells_det_k, set_spells_wave,
+    NetMeta,
+};
 use minions_engine::map::{idx, N as MAP_N, NO_CELL, NUM_CELLS};
 use minions_engine::spells::{
     try_spell_mask_for_wave, SpellId, SpellState, MAX_SPELLS_WAVE, NUM_SPELLS,
     WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
 };
+use minions_engine::steps::LAZY_WITNESS;
 use minions_engine::stepsp::{
     apply_t1x, money_probe, parse_eval_necros, parse_eval_rosters, parse_t1x_pairs,
     play_match_with_rosters_necros_screened, set_match_adv_necro_sel, set_match_spells_det_k,
-    set_match_spells_wave, EvalScreenConfig, Player,
+    set_match_spells_wave, EvalScreenConfig, LatticePlay, Player,
 };
 use minions_engine::tier1::T1Params;
 use minions_engine::units::{
@@ -241,6 +249,12 @@ enum Cmd {
         /// Where the lattice panel's JSON is served (web: /latapi).
         #[arg(long, default_value = "127.0.0.1:7107")]
         lattice_http: String,
+        /// Default Spell Era wave (`0` = off, `1..=6` = Waves 1..6; `6` = Full 46 spells) for `/config` and `/new`.
+        #[arg(long, default_value_t = 0)]
+        spells_wave: u8,
+        /// Default PIMC root determinizations averaged per turn on spell-enabled positions (default `4`).
+        #[arg(long, default_value_t = 4)]
+        spells_det_k: usize,
     },
     SelfPlay {
         #[arg(long, default_value = "127.0.0.1:7105")]
@@ -2274,14 +2288,23 @@ struct LatticeGenArgs {
 /// A match spec naming a lattice net directory (tier1.onnx + tier2.onnx):
 /// its tier-1 net as a steps value net (for bids) and the lattice player.
 /// Anything else is a steps spec, passed through.
-fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String, Option<minions_engine::stepsp::LatticePlay>)> {
+fn lattice_play(spec: &str, n1: u32, inflight: usize) -> Result<(String, Option<LatticePlay>)> {
+    let (name, play, _meta) = lattice_play_with_meta(spec, n1, inflight)?;
+    Ok((name, play))
+}
+
+fn lattice_play_with_meta(
+    spec: &str,
+    n1: u32,
+    inflight: usize,
+) -> Result<(String, Option<LatticePlay>, Option<NetMeta>)> {
     // `bridge:<steps net>`: the lattice search on a steps value net (tier-1
     // values, tier-2 child values on partial turns, uniform priors).
     if let Some(net) = spec.strip_prefix("bridge:") {
         let eval: std::sync::Arc<dyn minions_engine::lattice::LatticeEval> =
             std::sync::Arc::new(minions_engine::lattice::StepsBridge { eval: load_step_eval_runners(net, "trt", 1)? });
-        let play = minions_engine::stepsp::LatticePlay { eval, n1, inflight, params: Default::default(), secs: 0.0, cheap: None };
-        return Ok((net.to_string(), Some(play)));
+        let play = LatticePlay { eval, n1, inflight, params: Default::default(), secs: 0.0, cheap: None };
+        return Ok((net.to_string(), Some(play), None));
     }
     // `secs=<s>:<spec>`: search s seconds a turn instead of n1 visits;
     // `pw=<c>,<alpha>:<spec>`: tier-1 widening k(N) = ceil(c * N^alpha).
@@ -2431,14 +2454,15 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
         }
         None => (spec, None),
     };
-    let dir = std::path::Path::new(spec);
+    let dir = Path::new(spec);
     if !dir.join("tier1.onnx").is_file() {
-        return Ok((spec.to_string(), None));
+        return Ok((spec.to_string(), None, None));
     }
     // LATTICE_SESSIONS: runner sessions for matches and tools (lattice-gen has --lattice-sessions).
-    let sessions = std::env::var("LATTICE_SESSIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-    let mut ev = minions_engine::lattice_ort::OrtLatticeEval::load(dir, "trt", true, sessions)?;
+    let sessions = env_var("LATTICE_SESSIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let mut ev = OrtLatticeEval::load(dir, "trt", true, sessions)?;
     ev.set_t2_prior(t2temp, t2vtau);
+    let meta = NetMeta::from_ort_eval(dir, &ev);
     let eval: std::sync::Arc<dyn minions_engine::lattice::LatticeEval> = match t2nnue {
         Some((tau, nnue)) => std::sync::Arc::new(minions_engine::t2nnue::NnueSplit { gpu: std::sync::Arc::new(ev), nnue, tau }),
         None => std::sync::Arc::new(ev),
@@ -2487,8 +2511,8 @@ fn lattice_play(spec: &str, n1: u32, inflight: usize) -> anyhow::Result<(String,
         c.pw_alpha = params.pw_alpha;
         c
     });
-    let play = minions_engine::stepsp::LatticePlay { eval, n1, inflight, params, secs, cheap };
-    Ok((dir.join("value_sparse.onnx").to_string_lossy().into_owned(), Some(play)))
+    let play = LatticePlay { eval, n1, inflight, params, secs, cheap };
+    Ok((dir.join("value_sparse.onnx").to_string_lossy().into_owned(), Some(play), Some(meta)))
 }
 
 #[tokio::main]
@@ -2515,23 +2539,37 @@ async fn main() -> anyhow::Result<()> {
             lattice_n1,
             lattice_inflight,
             lattice_http,
+            spells_wave,
+            spells_det_k,
         } => {
+            ensure!(
+                try_spell_mask_for_wave(spells_wave).is_some(),
+                "serve: --spells-wave must be in 0..={MAX_SPELLS_WAVE}, got {spells_wave}"
+            );
+            ensure!(
+                spells_det_k >= 1,
+                "serve: --spells-det-k must be >= 1, got {spells_det_k}"
+            );
+            set_spells_wave(spells_wave);
+            set_spells_det_k(spells_det_k);
             if let Some(spec) = lattice_net {
                 // CUDA graphs on unless set (2026-11-05: a single game is 3.3x faster with them; matches had them via
                 // chunked_match.py, the UI did not)
-                if std::env::var_os("LATTICE_CUDA_GRAPH").is_none() {
-                    std::env::set_var("LATTICE_CUDA_GRAPH", "1");
+                if env::var_os("LATTICE_CUDA_GRAPH").is_none() {
+                    env::set_var("LATTICE_CUDA_GRAPH", "1");
                 }
-                minions_engine::steps::LAZY_WITNESS.store(true, std::sync::atomic::Ordering::Relaxed);
+                LAZY_WITNESS.store(true, Relaxed);
                 // A bare dir: the cycle's gate settings (start_cycle.sh's PW_SPEC, VPRIOR).
                 let spec = if spec.contains(':') { spec } else { format!("pw=16/0.5:vprior=100:{spec}") };
-                let (name, play) = lattice_play(&spec, lattice_n1, lattice_inflight)?;
-                let play = play.ok_or_else(|| anyhow::anyhow!("{spec}: not a lattice player"))?;
-                eprintln!("net seat: lattice player {name}, n1 {lattice_n1}");
-                minions_engine::lattice_ui::configure(play);
+                let (name, play, meta) = lattice_play_with_meta(&spec, lattice_n1, lattice_inflight)?;
+                let play = play.ok_or_else(|| anyhow!("{spec}: not a lattice player"))?;
+                eprintln!(
+                    "net seat: lattice player {name}, n1 {lattice_n1}, spells_wave {spells_wave}, spells_det_k {spells_det_k}"
+                );
+                configure_with_meta(play, meta);
                 let addr = lattice_http.clone();
-                std::thread::spawn(move || {
-                    if let Err(e) = minions_engine::lattice_ui::serve_http(&addr) {
+                thread_spawn(move || {
+                    if let Err(e) = serve_lattice_http(&addr) {
                         eprintln!("lattice panel http: {e}");
                     }
                 });

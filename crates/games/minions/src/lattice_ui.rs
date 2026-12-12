@@ -44,44 +44,57 @@
 //!
 //! Values are win probabilities in [0, 1] for the mover of the node shown.
 
-#[cfg(test)]
-use std::env::var;
-#[cfg(test)]
-use std::path::Path;
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::env::var;
+use std::fs::{read_to_string, File};
 #[cfg(test)]
 use std::io::Read;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, scope as thread_scope};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Result};
+use playground_core::Game;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use serde_json::{json, to_vec, Value};
+use serde_json::{from_str as json_from_str, json, to_vec, Map as JsonMap, Value};
+use zstd::stream::decode_all as zstd_decode_all;
 
+use crate::bitboard::{bit, cells};
 #[cfg(test)]
-use crate::bitboard::bit;
-use crate::bitboard::cells;
+use crate::game::{encode_cell, ADJ_WINDOW};
+use crate::game::{
+    Minions, MinionsMove, MinionsState, ATTACKED, BID_MAX, BID_MIN, EXHAUSTED, MAX_TURNS, MOVED,
+    PHASE_ATTACK, PHASE_SETTLE, PHASE_SPAWN,
+};
+use crate::latgen::load_pool;
 #[cfg(test)]
-use crate::game::{encode_cell, ADJ_WINDOW, PHASE_SPAWN};
-use crate::game::{Minions, MinionsMove, MinionsState, BID_MAX, BID_MIN, MAX_TURNS, PHASE_ATTACK};
-#[cfg(test)]
-use crate::lattice::{necro_kill, ExpandOut, ExpandReq, Pending, ValueOut};
-use crate::lattice::{is_turn_sink_parts, Key, Kind, LNode, Lattice, LatticeEval, NONE};
-#[cfg(test)]
+use crate::lattice::{ExpandOut, ExpandReq, Pending, ValueOut};
+use crate::lattice::{is_turn_sink_parts, necro_kill, Key, Kind, LNode, Lattice, LatticeEval, NONE};
 use crate::lattice_ort::OrtLatticeEval;
+use crate::lview::{D_UNIT_SPELLS_FULL, NET_SLOTS_ARB_K104, N_GLOBAL_SCALARS_S50};
 #[cfg(test)]
-use crate::map::{idx, NUM_CELLS};
-use crate::map::{cell_name, cell_x, cell_y, rot, N, NO_CELL};
-use crate::spells::{SpellId, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON};
-use crate::steps::{turn_actions, Stage, StepState};
+use crate::map::idx;
+use crate::map::{cell_name, cell_x, cell_y, rot, N, NO_CELL, NUM_CELLS};
+use crate::pickbench::salt as pick_salt;
+use crate::spells::{
+    multiset_total, spell_mask_for_wave, try_spell_mask_for_wave, SpellCat, SpellId,
+    SpellTargetKind, UnitDur, DUR_ATK_MOD, DUR_FROZEN_SYM, DUR_LUMBERING, DUR_PERSISTENT,
+    DUR_SHACKLE, DUR_WING_CLIP, MAX_SPELLS_WAVE, NUM_SPELLS, SPELL_META, WAVE1_SPELL_MASK,
+    WAVE2_SPELL_MASK, WAVE3_SPELL_MASK, WAVE4_SPELL_MASK, WAVE5_SPELL_MASK, WAVE6_SPELL_MASK,
+    WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
+};
+use crate::steps::{
+    turn_actions, Stage, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, END_DUR_DRAIN_CHOICE,
+    PCB_DONE_CHOICE, SETTLE_ALT_CARD_CHOICE, SETTLE_DISCARD_CHOICE, SETTLE_PICK_OFFER_CHOICE,
+    SETTLE_USE_WELL_CHOICE, SPELL_PHASE_DONE, SPELL_PHASE_S0_ALT_CARD, SPELL_PHASE_S1_WELL,
+    SPELL_PHASE_S2_DEBT, SPELL_PHASE_S3_OFFER,
+};
 use crate::stepsp::LatticePlay;
 #[cfg(test)]
 use crate::tier1::{
@@ -89,17 +102,109 @@ use crate::tier1::{
 };
 use crate::tier1::{edge_v, origin_str, SpecialTurn, T1Node, T1Params, Tier1};
 use crate::tree_save::{board_of, hex, unhex};
-use crate::units::{TerrainKind, Unit, ADV_NECRO_FULL_NAMES};
-use playground_core::Game;
+use crate::turn::TurnSpec;
+use crate::units::{
+    sample_roster_for_wave, Attack, NecroSpec, RosterKind, TerrainKind, Unit, UnitStats,
+    ADV_NECRO_FULL_NAMES, BUYABLE, NECRO_CATALOG_WAVE3,
+};
 
 /// The seat's player, set by `serve --lattice-net`.
 static SEAT: Mutex<Option<Arc<LatticePlay>>> = Mutex::new(None);
+/// Metadata for the loaded lattice net, set by `serve --lattice-net`.
+static NET_META: Mutex<Option<NetMeta>> = Mutex::new(None);
+/// Default Spell Era wave (`0..=6`) used by `/config` and `/new`.
+static SPELLS_WAVE: AtomicU8 = AtomicU8::new(0);
+/// Default PIMC root determinization count (`K >= 1`) for `spells_enabled` turns.
+static SPELLS_DET_K: AtomicUsize = AtomicUsize::new(4);
+/// Maximum PIMC determinizations allowed from `/config`, `/plan`, or `/analyze`.
+const MAX_SPELLS_DET_K: usize = 64;
 /// The kept searches, oldest first, and the seat's latest.
 static KEPT: Mutex<VecDeque<Arc<Mutex<Search>>>> = Mutex::new(VecDeque::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static LAST_SEAT: AtomicU64 = AtomicU64::new(0);
 /// The search in progress (or the last one), as `/live` serves it.
 static LIVE: Mutex<Option<Value>> = Mutex::new(None);
+
+/// Capabilities & architecture metadata of the loaded lattice evaluator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetMeta {
+    pub dir: String,
+    pub n_scalars: usize,
+    pub lv_slots: usize,
+    pub d_unit: usize,
+    pub sparse_planes: usize,
+    pub arb_roster: bool,
+    pub arb_folded: bool,
+    pub per_side_necro: bool,
+}
+
+impl NetMeta {
+    pub fn from_ort_eval(dir: &Path, ev: &OrtLatticeEval) -> Self {
+        Self {
+            dir: dir.to_string_lossy().into_owned(),
+            n_scalars: ev.n_scalars(),
+            lv_slots: ev.lv_slots(),
+            d_unit: ev.d_unit(),
+            sparse_planes: ev.sparse_planes(),
+            arb_roster: ev.arb_roster(),
+            arb_folded: ev.arb_folded(),
+            per_side_necro: ev.per_side_necro(),
+        }
+    }
+
+    pub fn spells_capable(&self) -> bool {
+        self.n_scalars >= N_GLOBAL_SCALARS_S50
+    }
+
+    pub fn full46_capable(&self) -> bool {
+        self.spells_capable()
+            && self.lv_slots >= NET_SLOTS_ARB_K104
+            && self.d_unit >= D_UNIT_SPELLS_FULL
+    }
+
+    pub fn to_json(&self) -> Value {
+        let dur21 = self.lv_slots >= NET_SLOTS_ARB_K104 && self.d_unit >= D_UNIT_SPELLS_FULL;
+        let flags8 = self.d_unit >= D_UNIT_SPELLS_FULL;
+        json!({
+            "dir": self.dir,
+            "n_scalars": self.n_scalars,
+            "lv_slots": self.lv_slots,
+            "d_unit": self.d_unit,
+            "sparse_planes": self.sparse_planes,
+            "arb_roster": self.arb_roster,
+            "arb_folded": self.arb_folded,
+            "per_side_necro": self.per_side_necro,
+            "spells_capable": self.spells_capable(),
+            "full46_capable": self.full46_capable(),
+            "dur21": dur21,
+            "flags8": flags8,
+        })
+    }
+}
+
+pub fn set_spells_wave(wave: u8) {
+    SPELLS_WAVE.store(wave.min(MAX_SPELLS_WAVE), Relaxed);
+}
+
+pub fn spells_wave() -> u8 {
+    SPELLS_WAVE.load(Relaxed).min(MAX_SPELLS_WAVE)
+}
+
+pub fn set_spells_det_k(k: usize) {
+    SPELLS_DET_K.store(k.clamp(1, MAX_SPELLS_DET_K), Relaxed);
+}
+
+pub fn spells_det_k() -> usize {
+    SPELLS_DET_K.load(Relaxed).clamp(1, MAX_SPELLS_DET_K)
+}
+
+pub fn set_net_meta(meta: Option<NetMeta>) {
+    *NET_META.lock().unwrap() = meta;
+}
+
+pub fn net_meta() -> Option<NetMeta> {
+    NET_META.lock().unwrap().clone()
+}
 
 /// How the seat searches, set from the panel (`/config`): visits, or (secs
 /// > 0) a time per move, and tier-1 visits in flight. None: the command
@@ -116,7 +221,7 @@ static BUDGET: Mutex<Option<Budget>> = Mutex::new(None);
 /// line's.
 static PARAMS: Mutex<Option<T1Params>> = Mutex::new(None);
 
-fn params() -> anyhow::Result<T1Params> {
+fn params() -> Result<T1Params> {
     if let Some(p) = PARAMS.lock().unwrap().clone() {
         return Ok(p);
     }
@@ -224,7 +329,7 @@ fn set_params(p: &mut T1Params, q: &HashMap<String, String>) -> bool {
     set
 }
 
-fn budget() -> anyhow::Result<Budget> {
+fn budget() -> Result<Budget> {
     if let Some(b) = *BUDGET.lock().unwrap() {
         return Ok(b);
     }
@@ -236,6 +341,12 @@ fn budget() -> anyhow::Result<Budget> {
     })
 }
 const KEEP: usize = 8;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum DetActionKey {
+    Spec(Vec<u8>),
+    Special(bool, Vec<u8>),
+}
 
 pub struct Search {
     pub id: u64,
@@ -251,6 +362,14 @@ pub struct Search {
     pub kill: Option<StepState>,
     /// A deep search's position and its check against the saved tree.
     pub deep: Option<(usize, Value)>,
+    /// Number of PIMC root determinizations used (`1` for non-spell or single-world search).
+    pub det_k: usize,
+    /// Winning aggregated PIMC action when `det_k > 1` on a `spells_enabled` position.
+    pub det_chosen: Option<(TurnSpec, Option<SpecialTurn>)>,
+    /// Mean root value across all `det_k` determinized worlds when `det_k > 1`.
+    pub det_value: Option<f64>,
+    /// Top aggregated PIMC turn candidates across all `det_k` worlds when `det_k > 1`.
+    pub det_candidates: Option<Vec<Value>>,
     /// Cached `refuted_dead_count` per tier-1 node so `?k=K` slider drags
     /// never rescan `l.nodes × taken_sinks` under the search mutex.
     refuted_dead: Mutex<HashMap<u32, u64>>,
@@ -260,34 +379,73 @@ pub fn configure(play: LatticePlay) {
     *SEAT.lock().unwrap() = Some(Arc::new(play));
 }
 
+pub fn configure_with_meta(play: LatticePlay, meta: Option<NetMeta>) {
+    *SEAT.lock().unwrap() = Some(Arc::new(play));
+    *NET_META.lock().unwrap() = meta;
+}
+
 pub fn is_configured() -> bool {
     SEAT.lock().unwrap().is_some()
 }
 
-fn seat() -> anyhow::Result<Arc<LatticePlay>> {
+fn seat() -> Result<Arc<LatticePlay>> {
     SEAT.lock()
         .unwrap()
         .clone()
-        .ok_or_else(|| anyhow::anyhow!("no lattice net configured"))
+        .ok_or_else(|| anyhow!("no lattice net configured"))
 }
 
 /// Search `real` with budget `b` and the seat's parameters, and keep the
 /// search.
-pub fn search(real: &MinionsState, b: Budget) -> anyhow::Result<Arc<Mutex<Search>>> {
+pub fn search(real: &MinionsState, b: Budget) -> Result<Arc<Mutex<Search>>> {
     search_with(real, b, params()?)
 }
 
-fn search_with(
+fn search_with(real: &MinionsState, b: Budget, params: T1Params) -> Result<Arc<Mutex<Search>>> {
+    let k = if real.spells_enabled {
+        spells_det_k()
+    } else {
+        1
+    };
+    search_with_opts(real, b, params, k, real.spells_enabled)
+}
+
+fn search_with_opts(
     real: &MinionsState,
     b: Budget,
     params: T1Params,
-) -> anyhow::Result<Arc<Mutex<Search>>> {
+    det_k: usize,
+    use_det: bool,
+) -> Result<Arc<Mutex<Search>>> {
+    let play = seat()?;
+    let s = run_search_with_eval(play.eval.as_ref(), real, b, params, det_k, use_det, true)?;
+    let s = Arc::new(Mutex::new(s));
+    let mut kept = KEPT.lock().unwrap();
+    kept.push_back(s.clone());
+    while kept.len() > KEEP {
+        kept.pop_front();
+    }
+    Ok(s)
+}
+
+fn run_search_with_eval(
+    eval: &dyn LatticeEval,
+    real: &MinionsState,
+    b: Budget,
+    params: T1Params,
+    det_k: usize,
+    use_det: bool,
+    publish_live: bool,
+) -> Result<Search> {
     // A time budget runs until the clock (visits capped high).
     let n1 = if b.secs > 0.0 { 10_000_000 } else { b.n1 };
-    let play = seat()?;
     let salt = NEXT_ID.load(Relaxed);
-    let start = StepState::begin(real, salt);
-    let t0 = std::time::Instant::now();
+    let k = if real.spells_enabled && use_det {
+        det_k.clamp(1, MAX_SPELLS_DET_K)
+    } else {
+        1
+    };
+    let t0 = Instant::now();
     let mut s = Search {
         id: NEXT_ID.fetch_add(1, Relaxed),
         n1,
@@ -298,44 +456,228 @@ fn search_with(
         chosen: None,
         kill: None,
         deep: None,
+        det_k: k,
+        det_chosen: None,
+        det_value: None,
+        det_candidates: None,
         refuted_dead: Mutex::new(HashMap::new()),
     };
-    let kill = if start.is_terminal() {
-        None
-    } else {
-        crate::lattice::necro_kill(&start).ok()
-    };
-    if let Some(end) = kill {
-        s.kill = Some(end);
-    } else {
-        let mut t = Tier1::new(start, params);
-        // One run, publishing the search as it goes (`/live`) from the progress callback (2026-11-08: it ran in chunks
-        // of 4 x in flight, which drained the pipeline at every chunk and, with `t1x tail`, dropped each chunk's
-        // stragglers).
-        let inflight = b.inflight.max(1);
-        let mut shown = std::time::Instant::now();
-        // A time budget stops starting visits at the deadline (`t1x tail` > 0 then drops the visits in flight; without
-        // it they finish).
-        let deadline = (b.secs > 0.0).then(|| t0 + std::time::Duration::from_secs_f64(b.secs));
-        *LIVE.lock().unwrap() = Some(live_json(&t, &s, 0, true, t0, b));
-        let done = t.run_until_cb(play.eval.as_ref(), n1, inflight, deadline, &mut |t, started| {
-            if shown.elapsed().as_millis() >= 150 {
-                shown = std::time::Instant::now();
-                *LIVE.lock().unwrap() = Some(live_json(t, &s, started, true, t0, b));
+
+    let inflight = b.inflight.max(1);
+    let deadline = (b.secs > 0.0).then(|| t0 + Duration::from_secs_f64(b.secs));
+
+    if real.spells_enabled && use_det && k > 1 {
+        let n_each = if b.secs > 0.0 {
+            n1
+        } else {
+            (n1 / k as u32).max(1)
+        };
+        let run_world = |i: usize| -> Result<Tier1> {
+            let det_seed = salt ^ ((i as u64).wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let det_real = real.determinize_for_mover(det_seed);
+            let st = StepState::begin(&det_real, det_seed);
+            let mut t = Tier1::new(st.clone(), params.clone());
+            if i == 0 && publish_live {
+                let mut shown = Instant::now();
+                *LIVE.lock().unwrap() = Some(live_json(&t, &s, 0, true, t0, b));
+                let _ = t.run_until_cb(eval, n_each, inflight, deadline, &mut |t, started| {
+                    if shown.elapsed().as_millis() >= 150 {
+                        shown = Instant::now();
+                        *LIVE.lock().unwrap() = Some(live_json(t, &s, started, true, t0, b));
+                    }
+                })?;
+            } else {
+                let _ = t.run_until(eval, n_each, inflight, deadline)?;
             }
+            if t.best_child().is_none() {
+                let mut p_fb = params.clone();
+                p_fb.no_handoff = Some(false);
+                t = Tier1::new(st, p_fb);
+                let _ = t.run_inflight(eval, n_each, inflight)?;
+            }
+            Ok(t)
+        };
+
+        let mut trees: Vec<Tier1> = thread_scope(|sc| -> Result<Vec<Tier1>> {
+            let handles: Vec<_> = (1..k)
+                .map(|i| {
+                    let run = &run_world;
+                    sc.spawn(move || run(i))
+                })
+                .collect();
+            let mut out = Vec::with_capacity(k);
+            out.push(run_world(0)?);
+            for h in handles {
+                out.push(
+                    h.join()
+                        .map_err(|_| anyhow!("spells determinization worker panicked"))??,
+                );
+            }
+            Ok(out)
         })?;
-        s.n1 = done;
-        s.chosen = t.best_child();
-        *LIVE.lock().unwrap() = Some(live_json(&t, &s, done, false, t0, b));
-        s.t = Some(t);
+
+        let mut agg: HashMap<DetActionKey, (u64, f64, usize, TurnSpec, Option<SpecialTurn>)> =
+            HashMap::new();
+        for tt in &trees {
+            for &c in &tt.nodes[0].children {
+                let nd = &tt.nodes[c as usize];
+                let key = match &nd.special_turn {
+                    Some(SpecialTurn::NecroReset(acts)) => {
+                        DetActionKey::Special(false, format!("{acts:?}").into_bytes())
+                    }
+                    Some(SpecialTurn::Resign(acts)) => {
+                        DetActionKey::Special(true, format!("{acts:?}").into_bytes())
+                    }
+                    None => DetActionKey::Spec(nd.state.done().as_bytes().to_vec()),
+                };
+                let e = agg.entry(key).or_insert_with(|| {
+                    (0, 0.0, 0, *nd.state.done(), nd.special_turn.clone())
+                });
+                e.0 += u64::from(nd.n);
+                e.1 += nd.q_for_parent() * f64::from(nd.n);
+                e.2 += 1;
+            }
+        }
+
+        let picked_key: Option<DetActionKey> = if params.pick_lcb_c > 0.0 {
+            let c_lcb = f64::from(params.pick_lcb_c);
+            let min_n = u64::from(params.pick_lcb_min_n.max(1));
+            let score = |e: &(u64, f64, usize, TurnSpec, Option<SpecialTurn>)| -> f64 {
+                let n = (e.0.max(1)) as f64;
+                (e.1 / n) - c_lcb / n.sqrt()
+            };
+            agg.iter()
+                .filter(|(_, e)| e.0 >= min_n)
+                .max_by(|(_, a), (_, b)| score(a).total_cmp(&score(b)).then_with(|| a.0.cmp(&b.0)))
+                .or_else(|| {
+                    agg.iter().max_by(|(_, a), (_, b)| {
+                        score(a).total_cmp(&score(b)).then_with(|| a.0.cmp(&b.0))
+                    })
+                })
+                .map(|(k, _)| k.clone())
+        } else {
+            agg.iter()
+                .max_by(|(_, a), (_, b)| {
+                    let qa = if a.0 > 0 { a.1 / a.0 as f64 } else { 0.0 };
+                    let qb = if b.0 > 0 { b.1 / b.0 as f64 } else { 0.0 };
+                    a.0.cmp(&b.0).then_with(|| qa.total_cmp(&qb))
+                })
+                .map(|(k, _)| k.clone())
+        };
+
+        let mean_v = trees.iter().map(Tier1::root_value).sum::<f64>() / k as f64;
+        let total_done: u32 = trees
+            .iter()
+            .map(|tt| tt.visits_done)
+            .fold(0u32, u32::saturating_add);
+        let mut sorted_agg: Vec<(&DetActionKey, &(u64, f64, usize, TurnSpec, Option<SpecialTurn>))> =
+            agg.iter().collect();
+        sorted_agg.sort_by(|(_, a), (_, b)| {
+            let qa = if a.0 > 0 { a.1 / a.0 as f64 } else { 0.0 };
+            let qb = if b.0 > 0 { b.1 / b.0 as f64 } else { 0.0 };
+            b.0.cmp(&a.0).then_with(|| qb.total_cmp(&qa))
+        });
+
+        let det_cands: Vec<Value> = sorted_agg
+            .iter()
+            .take(12)
+            .map(|(key, (tot_n, sum_q, worlds, spec, special))| {
+                let acts = spec_turn_actions(real, spec, special.as_ref()).ok();
+                let lbl = acts
+                    .as_ref()
+                    .map_or_else(|| "?".to_string(), |a| format_actions_label(real, a));
+                let post_hex = acts.as_ref().map(|a| {
+                    let mut cur = real.clone();
+                    for m in a {
+                        cur = Minions::apply(&cur, m);
+                    }
+                    board_hex(&cur)
+                });
+                json!({
+                    "label": lbl,
+                    "n": tot_n,
+                    "q": (*tot_n > 0).then(|| *sum_q / *tot_n as f64),
+                    "worlds": worlds,
+                    "chosen": picked_key.as_ref() == Some(*key),
+                    "board": post_hex,
+                })
+            })
+            .collect();
+
+        let tree0 = trees.remove(0);
+        let chosen_in_0 = picked_key
+            .as_ref()
+            .and_then(|pk| {
+                tree0.nodes[0].children.iter().copied().find(|&c| {
+                    let nd = &tree0.nodes[c as usize];
+                    let k0 = match &nd.special_turn {
+                        Some(SpecialTurn::NecroReset(acts)) => {
+                            DetActionKey::Special(false, format!("{acts:?}").into_bytes())
+                        }
+                        Some(SpecialTurn::Resign(acts)) => {
+                            DetActionKey::Special(true, format!("{acts:?}").into_bytes())
+                        }
+                        None => DetActionKey::Spec(nd.state.done().as_bytes().to_vec()),
+                    };
+                    &k0 == pk
+                })
+            })
+            .or_else(|| tree0.best_child());
+
+        if let Some(pk) = picked_key.as_ref() {
+            if let Some((_, _, _, spec, special)) = agg.get(pk) {
+                s.det_chosen = Some((*spec, special.clone()));
+            }
+        }
+        s.det_value = Some(mean_v);
+        s.det_candidates = Some(det_cands);
+        s.n1 = total_done;
+        s.chosen = chosen_in_0;
+        if publish_live {
+            *LIVE.lock().unwrap() = Some(live_json(&tree0, &s, total_done, false, t0, b));
+        }
+        s.t = Some(tree0);
+    } else {
+        let search_real = if real.spells_enabled && use_det {
+            let det_seed = salt ^ 0x9E37_79B9_7F4A_7C15;
+            real.determinize_for_mover(det_seed)
+        } else {
+            real.clone()
+        };
+        let start = StepState::begin(&search_real, salt);
+        let kill = if start.is_terminal() || real.spells_enabled {
+            None
+        } else {
+            necro_kill(&start).ok()
+        };
+        if let Some(end) = kill {
+            s.kill = Some(end);
+        } else {
+            let mut t = Tier1::new(start, params);
+            // One run, publishing the search as it goes (`/live`) from the progress callback (2026-11-08: it ran in chunks
+            // of 4 x in flight, which drained the pipeline at every chunk and, with `t1x tail`, dropped each chunk's
+            // stragglers).
+            let mut shown = Instant::now();
+            // A time budget stops starting visits at the deadline (`t1x tail` > 0 then drops the visits in flight; without
+            // it they finish).
+            if publish_live {
+                *LIVE.lock().unwrap() = Some(live_json(&t, &s, 0, true, t0, b));
+            }
+            let done = t.run_until_cb(eval, n1, inflight, deadline, &mut |t, started| {
+                if publish_live && shown.elapsed().as_millis() >= 150 {
+                    shown = Instant::now();
+                    *LIVE.lock().unwrap() = Some(live_json(t, &s, started, true, t0, b));
+                }
+            })?;
+            s.n1 = done;
+            s.chosen = t.best_child();
+            if publish_live {
+                *LIVE.lock().unwrap() = Some(live_json(&t, &s, done, false, t0, b));
+            }
+            s.t = Some(t);
+        }
     }
     s.ms = t0.elapsed().as_millis() as u64;
-    let s = Arc::new(Mutex::new(s));
-    let mut kept = KEPT.lock().unwrap();
-    kept.push_back(s.clone());
-    while kept.len() > KEEP {
-        kept.pop_front();
-    }
     Ok(s)
 }
 
@@ -346,14 +688,14 @@ pub const DEEP_KEEP: usize = 1;
 const DEEP_MIN_AVAIL_MB: u64 = 10_000;
 
 fn mem_available_mb() -> Option<u64> {
-    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let m = read_to_string("/proc/meminfo").ok()?;
     let l = m.lines().find(|l| l.starts_with("MemAvailable:"))?;
     Some(l.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1024)
 }
 
 /// The saved deep run's directory and settings (`deep.json`).
 struct DeepRun {
-    dir: std::path::PathBuf,
+    dir: PathBuf,
     positions: Vec<StepState>,
     seed: u64,
     inflight: usize,
@@ -361,19 +703,19 @@ struct DeepRun {
     meta: Value,
 }
 
-fn deep_run() -> anyhow::Result<&'static DeepRun> {
-    static RUN: std::sync::OnceLock<DeepRun> = std::sync::OnceLock::new();
+fn deep_run() -> Result<&'static DeepRun> {
+    static RUN: OnceLock<DeepRun> = OnceLock::new();
     if let Some(r) = RUN.get() {
         return Ok(r);
     }
-    let dir = std::path::PathBuf::from(
-        std::env::var("LATTICE_DEEP_RUN")
+    let dir = PathBuf::from(
+        var("LATTICE_DEEP_RUN")
             .unwrap_or_else(|_| "data/models/minions/lattice537/deep/run32k".into()),
     );
-    let meta: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("deep.json"))?)?;
+    let meta: Value = json_from_str(&read_to_string(dir.join("deep.json"))?)?;
     let pos = dir.join(meta["positions"].as_str().unwrap_or("../positions.bin"));
     let run = DeepRun {
-        positions: crate::latgen::load_pool(&pos)?,
+        positions: load_pool(&pos)?,
         seed: meta["seed"].as_u64().unwrap_or(1),
         inflight: meta["inflight"].as_u64().unwrap_or(256) as usize,
         checkpoints: meta["checkpoints"]
@@ -388,15 +730,15 @@ fn deep_run() -> anyhow::Result<&'static DeepRun> {
         dir,
         meta,
     };
-    anyhow::ensure!(!run.checkpoints.is_empty(), "deep.json has no checkpoints");
+    ensure!(!run.checkpoints.is_empty(), "deep.json has no checkpoints");
     Ok(RUN.get_or_init(|| run))
 }
 
 /// A saved tree's root turns' visits, in the order found
 /// (`pickbench::save_tree`'s layout).
-fn saved_root_visits(path: &std::path::Path) -> anyhow::Result<(u32, Vec<u32>)> {
-    let b = zstd::stream::decode_all(std::fs::File::open(path)?)?;
-    anyhow::ensure!(b.len() > 32 && &b[..8] == b"T1TREE01", "not a saved tree");
+fn saved_root_visits(path: &Path) -> Result<(u32, Vec<u32>)> {
+    let b = zstd_decode_all(File::open(path)?)?;
+    ensure!(b.len() > 32 && &b[..8] == b"T1TREE01", "not a saved tree");
     let u = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     let nodes = u(8) as usize;
     let sl = u(28) as usize;
@@ -411,12 +753,12 @@ fn saved_root_visits(path: &std::path::Path) -> anyhow::Result<(u32, Vec<u32>)> 
     Ok((nodes as u32, root))
 }
 
-fn deep_list() -> anyhow::Result<Value> {
+fn deep_list() -> Result<Value> {
     let run = deep_run()?;
     let mut picks: HashMap<u64, Value> = HashMap::new();
-    if let Ok(f) = std::fs::read_to_string(run.dir.join("pick.jsonl")) {
+    if let Ok(f) = read_to_string(run.dir.join("pick.jsonl")) {
         for l in f.lines() {
-            if let Ok(v) = serde_json::from_str::<Value>(l) {
+            if let Ok(v) = json_from_str::<Value>(l) {
                 if let Some(i) = v["i"].as_u64() {
                     picks.insert(i, v);
                 }
@@ -448,7 +790,7 @@ fn deep_list() -> anyhow::Result<Value> {
 /// Position `i`'s deep search, re-run exactly as `lattice-pick` ran it: its
 /// salt, the seat's net and parameters, and the same checkpoints (each one
 /// drains the visits in flight, which shapes the tree).
-fn deep_search(i: usize) -> anyhow::Result<Arc<Mutex<Search>>> {
+fn deep_search(i: usize) -> Result<Arc<Mutex<Search>>> {
     if let Some(s) = KEPT
         .lock()
         .unwrap()
@@ -463,7 +805,7 @@ fn deep_search(i: usize) -> anyhow::Result<Arc<Mutex<Search>>> {
         .unwrap()
         .retain(|s| s.lock().unwrap().deep.is_none());
     if let Some(a) = mem_available_mb() {
-        anyhow::ensure!(
+        ensure!(
             a >= DEEP_MIN_AVAIL_MB,
             "only {a} MB of memory available (a deep search needs {DEEP_MIN_AVAIL_MB}); try again when the cycle is between phases or paused"
         );
@@ -471,15 +813,15 @@ fn deep_search(i: usize) -> anyhow::Result<Arc<Mutex<Search>>> {
     let s0 = run
         .positions
         .get(i)
-        .ok_or_else(|| anyhow::anyhow!("no position {i}"))?;
+        .ok_or_else(|| anyhow!("no position {i}"))?;
     let real = s0.real_base();
-    let start = StepState::begin(&real, crate::pickbench::salt(run.seed, i as u64));
-    anyhow::ensure!(
-        !start.is_terminal() && crate::lattice::necro_kill(&start).is_err(),
+    let start = StepState::begin(&real, pick_salt(run.seed, i as u64));
+    ensure!(
+        !start.is_terminal() && (real.spells_enabled || necro_kill(&start).is_err()),
         "position {i} has no search (terminal or a necromancer kill)"
     );
     let play = seat()?;
-    let t0 = std::time::Instant::now();
+    let t0 = Instant::now();
     let n1 = *run.checkpoints.iter().max().unwrap();
     let mut s = Search {
         id: NEXT_ID.fetch_add(1, Relaxed),
@@ -491,6 +833,10 @@ fn deep_search(i: usize) -> anyhow::Result<Arc<Mutex<Search>>> {
         chosen: None,
         kill: None,
         deep: None,
+        det_k: 1,
+        det_chosen: None,
+        det_value: None,
+        det_candidates: None,
         refuted_dead: Mutex::new(HashMap::new()),
     };
     let mut t = Tier1::new(start, play.params.clone());
@@ -542,10 +888,7 @@ fn deep_search(i: usize) -> anyhow::Result<Arc<Mutex<Search>>> {
 }
 
 /// The seat's turn from `real`: its actions, and the mover's value in [-1, 1].
-pub fn plan(
-    real: &MinionsState,
-    max_visits: Option<u32>,
-) -> anyhow::Result<(Vec<MinionsMove>, f64)> {
+pub fn plan(real: &MinionsState, max_visits: Option<u32>) -> Result<(Vec<MinionsMove>, f64)> {
     // The panel's budget when set; else the UI's visits, else the seat's.
     let mut b = budget()?;
     if BUDGET.lock().unwrap().is_none() {
@@ -557,12 +900,19 @@ pub fn plan(
     let s = s.lock().unwrap();
     LAST_SEAT.store(s.id, Relaxed);
     if let Some(end) = &s.kill {
-        return Ok((crate::steps::turn_actions(real, end.done())?, 1.0));
+        return Ok((turn_actions(real, end.done())?, 1.0));
+    }
+    if let Some((spec, special)) = &s.det_chosen {
+        let actions = spec_turn_actions(real, spec, special.as_ref())?;
+        let rv = s
+            .det_value
+            .unwrap_or_else(|| s.t.as_ref().map_or(0.5, Tier1::root_value));
+        return Ok((actions, 2.0 * rv - 1.0));
     }
     let t = s.t.as_ref().expect("searched");
     let c = s
         .chosen
-        .ok_or_else(|| anyhow::anyhow!("no turn found\n{}", real.render()))?;
+        .ok_or_else(|| anyhow!("no turn found\n{}", real.render()))?;
     let actions = node_turn_actions(real, &t.nodes[c as usize])?;
     Ok((actions, 2.0 * t.root_value() - 1.0))
 }
@@ -574,7 +924,7 @@ fn live_json(
     s: &Search,
     done: u32,
     running: bool,
-    t0: std::time::Instant,
+    t0: Instant,
     b: Budget,
 ) -> Value {
     let root = &t.nodes[0];
@@ -627,6 +977,9 @@ fn live_json(
         "ms": t0.elapsed().as_millis() as u64,
         "turn": s.real.turn,
         "side": s.real.side,
+        "spells_enabled": s.real.spells_enabled,
+        "spells_wave": state_spells_wave(&s.real),
+        "spells_det_k": s.det_k,
         "q": (root.n > 0).then(|| t.root_value()),
         "turns": root.children.len(),
         "t1_nodes": t.nodes.len(),
@@ -636,17 +989,34 @@ fn live_json(
     })
 }
 
-fn find(id: u64) -> anyhow::Result<Arc<Mutex<Search>>> {
+fn find(id: u64) -> Result<Arc<Mutex<Search>>> {
     KEPT.lock()
         .unwrap()
         .iter()
         .find(|s| s.lock().unwrap().id == id)
         .cloned()
-        .ok_or_else(|| anyhow::anyhow!("search {id} is no longer kept"))
+        .ok_or_else(|| anyhow!("search {id} is no longer kept"))
 }
 
 pub(crate) fn board_hex(s: &MinionsState) -> String {
     hex(&Minions::encode_state(s))
+}
+
+fn spec_turn_actions(
+    parent_real: &MinionsState,
+    spec: &TurnSpec,
+    special: Option<&SpecialTurn>,
+) -> Result<Vec<MinionsMove>> {
+    if let Some(st) = special {
+        let raw = match st {
+            SpecialTurn::NecroReset(acts) | SpecialTurn::Resign(acts) => acts,
+        };
+        if parent_real.side == 1 {
+            return Ok(raw.iter().map(MinionsMove::rotated).collect());
+        }
+        return Ok(raw.clone());
+    }
+    turn_actions(parent_real, spec)
 }
 
 /// A complete turn from `from` (a turn start) to `to`, compactly: moves
@@ -657,16 +1027,7 @@ pub(crate) fn node_turn_actions(
     parent_real: &MinionsState,
     ch: &T1Node,
 ) -> Result<Vec<MinionsMove>> {
-    if let Some(st) = &ch.special_turn {
-        let raw = match st {
-            SpecialTurn::NecroReset(acts) | SpecialTurn::Resign(acts) => acts,
-        };
-        if parent_real.side == 1 {
-            return Ok(raw.iter().map(MinionsMove::rotated).collect());
-        }
-        return Ok(raw.clone());
-    }
-    turn_actions(parent_real, ch.state.done())
+    spec_turn_actions(parent_real, ch.state.done(), ch.special_turn.as_ref())
 }
 
 pub(crate) fn post_position(from: &StepState, to: &StepState) -> Option<MinionsState> {
@@ -685,78 +1046,101 @@ pub(crate) fn post_position_node(from: &StepState, ch: &T1Node) -> Option<Minion
     Some(s)
 }
 
+fn format_single_action_label(s: &MinionsState, m: &MinionsMove) -> String {
+    let letter = |sd: u8, u: Unit| s.stats_for(sd, u).ch.to_ascii_uppercase();
+    let buy_letter = |u: Unit| s.buyable_stats(u).ch.to_ascii_uppercase();
+    match *m {
+        MinionsMove::Move { from, to } => {
+            let u = s.piece_at(from).map_or('?', |(sd, u)| letter(sd, u));
+            format!("{u}{}→{}", cell_name(from), cell_name(to))
+        }
+        MinionsMove::Cycle { .. } => m
+            .relocations()
+            .map(|(from, to)| {
+                let u = s.piece_at(from).map_or('?', |(sd, u)| letter(sd, u));
+                format!("{u}{}→{}", cell_name(from), cell_name(to))
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        MinionsMove::Attack { from, to } => format!("{}✕{}", cell_name(from), cell_name(to)),
+        MinionsMove::AttackSplit { from, to, dmg } => {
+            format!("{}✕{}({dmg})", cell_name(from), cell_name(to))
+        }
+        MinionsMove::Buy(u) => format!("+{}", buy_letter(u)),
+        MinionsMove::Spawn { unit, at } => format!("{}@{}", buy_letter(unit), cell_name(at)),
+        MinionsMove::EndPhase => String::new(),
+        MinionsMove::Resign => "resign".to_string(),
+        MinionsMove::Exile { at } => {
+            let u = s.piece_at(at).map_or('?', |(sd, u)| letter(sd, u));
+            format!("✕{u}{}", cell_name(at))
+        }
+        MinionsMove::PickNecro(slot) => {
+            let name = ADV_NECRO_FULL_NAMES.get(slot as usize).copied().unwrap_or("?");
+            format!("pick {name}")
+        }
+        MinionsMove::CastSpell { spell, target } => {
+            if target == NO_CELL {
+                format!("cast {spell}")
+            } else {
+                format!("cast {spell}@{}", cell_name(target))
+            }
+        }
+        MinionsMove::CastSpell2 {
+            spell,
+            target,
+            target2,
+        } => {
+            if spell == SpellId::WildCard && target2 == WILD_CARD_MODE_DAMAGE {
+                format!("cast2 {spell}@{}->damage", cell_name(target))
+            } else if spell == SpellId::WildCard && target2 == WILD_CARD_MODE_UNSUMMON {
+                format!("cast2 {spell}@{}->unsummon", cell_name(target))
+            } else {
+                format!("cast2 {spell}@{}->{}", cell_name(target), cell_name(target2))
+            }
+        }
+        MinionsMove::SpawnTerrain { unit, terrain, dst } => {
+            let tname = TerrainKind::from_u8(terrain).map_or("?", TerrainKind::name);
+            format!("terrain {tname}@{}->{}", cell_name(unit), cell_name(dst))
+        }
+        MinionsMove::CastSpell3 {
+            spell,
+            target,
+            target2,
+            arg,
+        } => {
+            if spell == SpellId::Terraform {
+                let tname = TerrainKind::from_u8(arg).map_or("?", TerrainKind::name);
+                format!(
+                    "cast3 {spell}@{}->{}({tname})",
+                    cell_name(target),
+                    cell_name(target2)
+                )
+            } else {
+                format!(
+                    "cast3 {spell}@{}->{}({arg})",
+                    cell_name(target),
+                    cell_name(target2)
+                )
+            }
+        }
+        MinionsMove::DiscardSpell { spell } => format!("discard {spell}"),
+        MinionsMove::PickSpell { idx } => {
+            let offered = s.spells.as_deref().and_then(|sp| sp.cold.offered);
+            if let Some((a, b)) = offered {
+                let picked = if idx == 0 { a } else { b };
+                format!("pick_spell {picked}")
+            } else {
+                format!("pick_spell {idx}")
+            }
+        }
+    }
+}
+
 fn format_actions_label(real: &MinionsState, actions: &[MinionsMove]) -> String {
-    let letter = |sd: u8, u: Unit| real.stats_for(sd, u).ch.to_ascii_uppercase();
-    let buy_letter = |u: Unit| real.buyable_stats(u).ch.to_ascii_uppercase();
     let mut s = real.clone();
     let mut out = Vec::new();
     for m in actions {
-        let t = match *m {
-            MinionsMove::Move { from, to } => {
-                let u = s.piece_at(from).map_or('?', |(sd, u)| letter(sd, u));
-                format!("{u}{}→{}", cell_name(from), cell_name(to))
-            }
-            MinionsMove::Cycle { .. } => m
-                .relocations()
-                .map(|(from, to)| {
-                    let u = s.piece_at(from).map_or('?', |(sd, u)| letter(sd, u));
-                    format!("{u}{}→{}", cell_name(from), cell_name(to))
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
-            MinionsMove::Attack { from, to } => format!("{}✕{}", cell_name(from), cell_name(to)),
-            MinionsMove::AttackSplit { from, to, dmg } => {
-                format!("{}✕{}({dmg})", cell_name(from), cell_name(to))
-            }
-            MinionsMove::Buy(u) => format!("+{}", buy_letter(u)),
-            MinionsMove::Spawn { unit, at } => format!("{}@{}", buy_letter(unit), cell_name(at)),
-            MinionsMove::EndPhase => String::new(),
-            MinionsMove::Resign => "resign".to_string(),
-            MinionsMove::Exile { at } => {
-                let u = s.piece_at(at).map_or('?', |(sd, u)| letter(sd, u));
-                format!("✕{u}{}", cell_name(at))
-            }
-            MinionsMove::PickNecro(slot) => {
-                let name = ADV_NECRO_FULL_NAMES.get(slot as usize).copied().unwrap_or("?");
-                format!("pick {name}")
-            }
-            MinionsMove::CastSpell { spell, target } => {
-                if target == NO_CELL {
-                    format!("cast {spell}")
-                } else {
-                    format!("cast {spell}@{}", cell_name(target))
-                }
-            }
-            MinionsMove::CastSpell2 {
-                spell,
-                target,
-                target2,
-            } => {
-                if spell == SpellId::WildCard && target2 == WILD_CARD_MODE_DAMAGE {
-                    format!("cast2 {spell}@{}->damage", cell_name(target))
-                } else if spell == SpellId::WildCard && target2 == WILD_CARD_MODE_UNSUMMON {
-                    format!("cast2 {spell}@{}->unsummon", cell_name(target))
-                } else {
-                    format!("cast2 {spell}@{}->{}", cell_name(target), cell_name(target2))
-                }
-            }
-            MinionsMove::SpawnTerrain { unit, terrain, dst } => {
-                let tname = TerrainKind::from_u8(terrain).map_or("?", TerrainKind::name);
-                format!("terrain {tname}@{}->{}", cell_name(unit), cell_name(dst))
-            }
-            MinionsMove::CastSpell3 {
-                spell,
-                target,
-                target2,
-                arg,
-            } => format!(
-                "cast3 {spell}@{}->{}({arg})",
-                cell_name(target),
-                cell_name(target2)
-            ),
-            MinionsMove::DiscardSpell { spell } => format!("discard {spell}"),
-            MinionsMove::PickSpell { idx } => format!("pick_spell {idx}"),
-        };
+        let t = format_single_action_label(&s, m);
         if !t.is_empty() {
             out.push(t);
         }
@@ -793,6 +1177,9 @@ fn summary(s: &Search) -> Value {
         "ms": s.ms,
         "turn": s.real.turn,
         "side": s.real.side,
+        "spells_enabled": s.real.spells_enabled,
+        "spells_wave": state_spells_wave(&s.real),
+        "spells_det_k": s.det_k,
         "board": board_hex(&s.real),
         "kill": s.kill.as_ref().map(|e| turn_label(&StepState::begin(&s.real, 0), e)),
         "root": s.t.as_ref().map(|_| 0),
@@ -802,6 +1189,7 @@ fn summary(s: &Search) -> Value {
         "t1_nodes": s.t.as_ref().map_or(0, |t| t.nodes.len()),
         "stats": s.t.as_ref().map(tier1_stats_json),
         "deep": s.deep.as_ref().map(|(i, v)| json!({"i": i, "check": v})),
+        "det_candidates": s.det_candidates,
         "lattice_nodes": s.t.as_ref().map_or(0, |t| t
             .nodes
             .iter()
@@ -809,6 +1197,895 @@ fn summary(s: &Search) -> Value {
             .map(|l| l.nodes.len())
             .sum::<usize>()),
     })
+}
+
+// ── Full-46 Spell Catalog, State JSON Serialization, & Game Creation ────────
+
+fn wave_for_spell_mask(mask: u64) -> u8 {
+    match mask {
+        0 => 0,
+        WAVE1_SPELL_MASK => 1,
+        WAVE2_SPELL_MASK => 2,
+        WAVE3_SPELL_MASK => 3,
+        WAVE4_SPELL_MASK => 4,
+        WAVE5_SPELL_MASK => 5,
+        WAVE6_SPELL_MASK => 6,
+        other => {
+            for w in 1..=MAX_SPELLS_WAVE {
+                if (other & !spell_mask_for_wave(w)) == 0 {
+                    return w;
+                }
+            }
+            MAX_SPELLS_WAVE
+        }
+    }
+}
+
+fn state_spells_wave(state: &MinionsState) -> u8 {
+    if !state.spells_enabled {
+        return 0;
+    }
+    state
+        .spells
+        .as_deref()
+        .map_or(0, |sp| wave_for_spell_mask(sp.cold.active_mask))
+}
+
+fn spell_wave_first(id: SpellId) -> u8 {
+    let b = id.bit();
+    for w in 1..=MAX_SPELLS_WAVE {
+        if (spell_mask_for_wave(w) & b) != 0 {
+            return w;
+        }
+    }
+    MAX_SPELLS_WAVE
+}
+
+const fn spell_cat_name(cat: SpellCat) -> &'static str {
+    match cat {
+        SpellCat::Cat1a => "cat1a",
+        SpellCat::Cat1b => "cat1b",
+        SpellCat::Cat1c => "cat1c",
+        SpellCat::Cat2a => "cat2a",
+        SpellCat::Cat2b => "cat2b",
+        SpellCat::Cat3a => "cat3a",
+        SpellCat::Cat3b => "cat3b",
+        SpellCat::Cat4a => "cat4a",
+        SpellCat::Cat4b => "cat4b",
+        SpellCat::Cat4c => "cat4c",
+        SpellCat::Cat4d => "cat4d",
+    }
+}
+
+const fn spell_target_kind_name(k: SpellTargetKind) -> &'static str {
+    match k {
+        SpellTargetKind::FriendlyMinion => "friendly_minion",
+        SpellTargetKind::EnemyMinion => "enemy_minion",
+        SpellTargetKind::Global => "global",
+        SpellTargetKind::Other => "other",
+    }
+}
+
+const fn spell_ui_spec(id: SpellId) -> (&'static str, &'static str, u8, &'static str) {
+    match id {
+        SpellId::Fester => (
+            "Fester",
+            "enemy_unit",
+            1,
+            "Deal +1 damage to a damaged enemy minion.",
+        ),
+        SpellId::Dismember => (
+            "Dismember",
+            "enemy_unit",
+            1,
+            "Deal +2 damage to a damaged enemy minion.",
+        ),
+        SpellId::Unsummon => (
+            "Unsummon",
+            "enemy_unit",
+            1,
+            "Unsummon (*) a damaged enemy minion.",
+        ),
+        SpellId::CriticalHit => (
+            "Critical Hit",
+            "enemy_unit",
+            1,
+            "Double the next damage dealt to target enemy minion this turn.",
+        ),
+        SpellId::Cleave => (
+            "Cleave",
+            "friendly_to_enemy",
+            2,
+            "A friendly unit that attacked deals its attack to another enemy in range.",
+        ),
+        SpellId::Sunder => (
+            "Sunder",
+            "friendly_to_enemy",
+            2,
+            "A friendly unit that attacked deals its attack again to its target or another enemy.",
+        ),
+        SpellId::IntoTheVoid => (
+            "Into the Void",
+            "friendly_to_enemy",
+            2,
+            "Unsummon (*) an enemy attacked by a friendly unit this turn.",
+        ),
+        SpellId::UnholyMight => (
+            "Unholy Might",
+            "enemy_unit",
+            1,
+            "Deal additional damage to an enemy minion attacked this turn.",
+        ),
+        SpellId::Stumble => (
+            "Stumble",
+            "enemy_to_empty",
+            2,
+            "Move a damaged enemy minion 1 hex to an adjacent empty hex.",
+        ),
+        SpellId::DoubleStumble => (
+            "Double Stumble",
+            "enemy_to_empty",
+            2,
+            "Move a damaged enemy minion up to 2 hexes to an empty hex.",
+        ),
+        SpellId::ForceBack => (
+            "Force Back",
+            "enemy_to_empty",
+            2,
+            "Cantrip. Push a damaged enemy minion 1 hex; it cannot be attacked again this turn.",
+        ),
+        SpellId::WildCard => (
+            "Wild Card",
+            "enemy_and_mode_or_empty",
+            2,
+            "Choose for a damaged enemy minion: deal +1 damage, unsummon (*), or stumble 1 hex.",
+        ),
+        SpellId::Trap => (
+            "Trap",
+            "enemy_or_enemy_to_empty",
+            2,
+            "Stumble a damaged enemy minion 1 hex and shackle it (or shackle in place if boxed in).",
+        ),
+        SpellId::ImpendingDoom => (
+            "Impending Doom",
+            "enemy_unit",
+            1,
+            "Duration banner. Target enemy minion dies at end of its owner's next turn.",
+        ),
+        SpellId::Normalize => (
+            "Normalize",
+            "terrain_hex",
+            1,
+            "Cantrip. Remove a persistent terrain hex from the board.",
+        ),
+        SpellId::Firestorm => (
+            "Firestorm",
+            "anchor_to_empty",
+            2,
+            "Place Firestorm terrain (requires defense >= 4) adjacent to a ready friendly unit.",
+        ),
+        SpellId::Earthquake => (
+            "Earthquake",
+            "anchor_to_empty",
+            2,
+            "Place Earthquake terrain (requires speed >= 2) adjacent to a ready friendly unit.",
+        ),
+        SpellId::Flood => (
+            "Flood",
+            "anchor_to_empty",
+            2,
+            "Place Flood terrain (requires flying) adjacent to a ready friendly unit.",
+        ),
+        SpellId::Whirlwind => (
+            "Whirlwind",
+            "anchor_to_empty",
+            2,
+            "Place Whirlwind terrain (requires persistent) adjacent to a ready friendly unit.",
+        ),
+        SpellId::Terraform => (
+            "Terraform",
+            "anchor_to_empty_and_terrain",
+            3,
+            "Place any of the 4 terrains adjacent to a ready unit.",
+        ),
+        SpellId::Reposition => (
+            "Reposition",
+            "friendly_to_empty",
+            2,
+            "Move a friendly unit 1 hex to an adjacent empty hex.",
+        ),
+        SpellId::Portal => (
+            "Portal",
+            "friendly_pair",
+            2,
+            "Swap the positions of two friendly units.",
+        ),
+        SpellId::Retreat => (
+            "Retreat",
+            "friendly_to_empty",
+            2,
+            "Cantrip. Move a friendly unit 1 hex to an adjacent empty hex.",
+        ),
+        SpellId::Spawn => (
+            "Spawn",
+            "friendly_unit",
+            1,
+            "Grant a friendly unit Spawn until end of turn.",
+        ),
+        SpellId::LesserSpawn => (
+            "Lesser Spawn",
+            "friendly_unit",
+            1,
+            "Cantrip banner. Grant a ready friendly unit a single-use adjacent spawn.",
+        ),
+        SpellId::Farspawn => (
+            "Farspawn",
+            "friendly_unit",
+            1,
+            "Banner. Grant a ready friendly unit a single-use spawn up to distance 2.",
+        ),
+        SpellId::RaiseZombie => (
+            "Raise Zombie",
+            "anchor_to_empty",
+            2,
+            "Spawn a free Zombie adjacent to a ready friendly unit.",
+        ),
+        SpellId::Shield => (
+            "Shield",
+            "friendly_unit",
+            1,
+            "Duration. Double target friendly minion's defense and grant +1 Ward until next turn.",
+        ),
+        SpellId::Protection => (
+            "Protection",
+            "friendly_unit",
+            1,
+            "Cantrip duration. Grant target friendly minion +3 defense until next turn.",
+        ),
+        SpellId::Persistent => (
+            "Persistent",
+            "friendly_unit",
+            1,
+            "Duration. Grant target friendly minion Persistent until next turn.",
+        ),
+        SpellId::Weaken => (
+            "Weaken",
+            "enemy_unit",
+            1,
+            "Cantrip duration. Reduce target enemy minion's numeric attack by 1 until next turn.",
+        ),
+        SpellId::Nerf => (
+            "Nerf",
+            "enemy_unit",
+            1,
+            "Cantrip duration. Reduce target enemy minion's numeric attack by 2 (min 1).",
+        ),
+        SpellId::RayOfEnfeeblement => (
+            "Ray of Enfeeblement",
+            "enemy_unit",
+            1,
+            "Duration. Set target enemy minion's numeric attack to 1 until next turn.",
+        ),
+        SpellId::FreezeRay => (
+            "Freeze Ray",
+            "enemy_unit",
+            1,
+            "Duration. Reduce target enemy minion's attack (including *) to 0 until next turn.",
+        ),
+        SpellId::Lumbering => (
+            "Lumbering",
+            "enemy_unit",
+            1,
+            "Duration. Target enemy minion gains Lumbering until next turn.",
+        ),
+        SpellId::Shackle => (
+            "Shackle",
+            "enemy_unit",
+            1,
+            "Duration. Clamp target enemy minion's speed and range to 1 until next turn.",
+        ),
+        SpellId::WingClip => (
+            "Wing Clip",
+            "enemy_unit",
+            1,
+            "Cantrip duration. Target enemy minion loses Flying until next turn.",
+        ),
+        SpellId::Drain => (
+            "Drain",
+            "global",
+            0,
+            "Cantrip duration. Opponent starts their next turn with -1 mana.",
+        ),
+        SpellId::Taunt => (
+            "Taunt",
+            "friendly_unit",
+            1,
+            "Duration banner. Adjacent enemies must attack this unit if able.",
+        ),
+        SpellId::Sticky => (
+            "Sticky",
+            "friendly_unit",
+            1,
+            "Duration banner. Enemies adjacent to this unit cannot move away.",
+        ),
+        SpellId::Absorb => (
+            "Absorb",
+            "friendly_unit",
+            1,
+            "Duration banner. Negate the next attack or spell damage targeting this unit.",
+        ),
+        SpellId::Undying => (
+            "Undying",
+            "friendly_unit",
+            1,
+            "Duration banner. If this unit dies before next turn, revive it in place.",
+        ),
+        SpellId::SoulCatcher => (
+            "Soul Catcher",
+            "friendly_unit",
+            1,
+            "Cantrip duration banner. Gain a card/rebate bonus when this unit dies.",
+        ),
+        SpellId::Blockade => (
+            "Blockade",
+            "empty_hex",
+            1,
+            "Duration. Block an empty plain hex adjacent to a ready friendly unit until next turn.",
+        ),
+        SpellId::ManaWell => (
+            "Mana Well",
+            "global",
+            0,
+            "Grant infinite mana for the rest of this turn (clears mana debt).",
+        ),
+        SpellId::Repeat => (
+            "Repeat",
+            "global",
+            0,
+            "Your next non-duration spell cast this turn returns to your hand.",
+        ),
+    }
+}
+
+fn attack_str(a: Attack) -> String {
+    match a {
+        Attack::Damage(d) => d.to_string(),
+        Attack::Unsummon(k) => "*".repeat(usize::from(k.max(1))),
+    }
+}
+
+fn terrain_spawn_names(mask: u8) -> Vec<&'static str> {
+    TerrainKind::ALL
+        .iter()
+        .filter(|&&k| (mask & k.flag2_bit()) != 0)
+        .map(|k| k.name())
+        .collect()
+}
+
+fn necro_adv_slot(name: &str) -> Option<usize> {
+    ADV_NECRO_FULL_NAMES.iter().position(|&n| n == name)
+}
+
+fn necro_min_wave(name: &str) -> u8 {
+    match name {
+        "mana" => 1,
+        "terrain" => 3,
+        _ => 0,
+    }
+}
+
+fn necro_json(spec: NecroSpec) -> Value {
+    let st = spec.to_unit_stats();
+    let name = spec.name();
+    json!({
+        "name": name,
+        "adv_slot": necro_adv_slot(name),
+        "min_wave": necro_min_wave(name),
+        "base_income": spec.base_income,
+        "extra_zombies": spec.extra_zombies,
+        "defense": st.defense,
+        "attack": attack_str(st.attack),
+        "speed": st.speed,
+        "range": st.range,
+        "ward": st.ward,
+        "inf_mana": spec.def.is_inf_mana(),
+        "terrain_spawn": terrain_spawn_names(spec.def.terrain_spawn_mask()),
+        "flurry": st.flurry,
+        "blink": st.blink,
+        "flying": st.flying,
+        "lumbering": st.lumbering,
+        "persistent": st.persistent,
+        "spawn": st.spawn,
+    })
+}
+
+fn unit_stats_json(st: &UnitStats, terrain_mask: u8) -> Value {
+    json!({
+        "attack": attack_str(st.attack),
+        "defense": st.defense,
+        "speed": st.speed,
+        "range": st.range,
+        "ward": st.ward,
+        "flying": st.flying,
+        "lumbering": st.lumbering,
+        "persistent": st.persistent,
+        "spawn": st.spawn,
+        "flurry": st.flurry,
+        "blink": st.blink,
+        "terrain_spawn": terrain_spawn_names(terrain_mask),
+    })
+}
+
+fn unit_dur_json(d: &UnitDur) -> Value {
+    json!({
+        "def_shift": d.def_shift_val(),
+        "def_add": d.def_add,
+        "ward_bonus": d.ward_bonus,
+        "atk_mod": ((d.flags & DUR_ATK_MOD) != 0).then_some(d.atk_val),
+        "frozen_sym": (d.flags & DUR_FROZEN_SYM) != 0,
+        "persistent": (d.flags & DUR_PERSISTENT) != 0,
+        "lumbering": (d.flags & DUR_LUMBERING) != 0,
+        "shackle": (d.flags & DUR_SHACKLE) != 0,
+        "wing_clip": (d.flags & DUR_WING_CLIP) != 0,
+        "taunt": d.has_taunt(),
+        "sticky": d.has_sticky(),
+        "undying": d.has_undying(),
+        "absorb": d.absorb_count(),
+        "soul_catcher": d.soul_catcher_count(),
+        "impending_doom": d.doom_count(),
+        "banner_count": d.banner_count(),
+    })
+}
+
+fn hand_entries(counts: &[u8; NUM_SPELLS]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (i, &c) in counts.iter().enumerate() {
+        if c > 0 {
+            if let Some(sp) = SpellId::from_u8(i as u8) {
+                out.push(json!({
+                    "id": i,
+                    "name": sp.name(),
+                    "count": c,
+                }));
+            }
+        }
+    }
+    out
+}
+
+fn spell_state_json(state: &MinionsState, reveal: bool) -> Option<Value> {
+    if !state.spells_enabled {
+        return None;
+    }
+    let sp = state.spells.as_deref()?;
+    let c = &sp.cold;
+    let me = state.side as usize;
+    let opp = 1 - me;
+    let wave = wave_for_spell_mask(c.active_mask);
+    let mana_debt = if sp.mana < 0 {
+        sp.mana.unsigned_abs()
+    } else {
+        0
+    };
+    let inf_mana = sp.inf_mana || state.necros[me].def.is_inf_mana();
+    let final_phase = state.phase == PHASE_SPAWN || state.spawn_locked;
+    let offer_must_pick = final_phase && matches!(c.offered, Some((a, b)) if a != b);
+    let spell_offer = c.offered.map(|(a, b)| {
+        json!([
+            { "id": a as u8, "name": a.name() },
+            { "id": b as u8, "name": b.name() },
+        ])
+    });
+
+    let mut terrains = Vec::new();
+    for (i, &cell) in sp.terrains.iter().enumerate() {
+        if cell != NO_CELL && (cell as usize) < NUM_CELLS {
+            let kind = TerrainKind::ALL[i];
+            terrains.push(json!({
+                "kind": kind.name(),
+                "kind_id": i,
+                "cell": cell,
+                "cell_name": cell_name(cell),
+                "xy": [cell_x(cell), cell_y(cell)],
+                "owner": Value::Null,
+            }));
+        }
+    }
+
+    let mut blockades = Vec::new();
+    for owner in 0..2u8 {
+        for cell in cells(sp.blockades[owner as usize]) {
+            blockades.push(json!({
+                "cell": cell,
+                "cell_name": cell_name(cell),
+                "xy": [cell_x(cell), cell_y(cell)],
+                "owner": owner,
+            }));
+        }
+    }
+
+    let mut durations = Vec::new();
+    for (i, dur) in sp.unit_durs.iter().enumerate() {
+        if !dur.is_empty() {
+            let cell = i as u8;
+            let mut dj = unit_dur_json(dur);
+            if let Some(obj) = dj.as_object_mut() {
+                obj.insert("cell".to_string(), json!(cell));
+                obj.insert("cell_name".to_string(), json!(cell_name(cell)));
+                obj.insert("xy".to_string(), json!([cell_x(cell), cell_y(cell)]));
+            }
+            durations.push(dj);
+        }
+    }
+
+    Some(json!({
+        "spells_wave": wave,
+        "active_mask": format!("0x{:x}", c.active_mask),
+        "active_mask_u64": c.active_mask,
+        "offer_mode": c.offer_mode,
+        "mana": sp.mana,
+        "mana_debt": mana_debt,
+        "inf_mana": inf_mana,
+        "mana_well_used": sp.inf_mana,
+        "mana_drains": sp.mana_drains,
+        "repeat_spell": sp.repeat_spell,
+        "terrain_necro_just_picked": sp.terrain_necro_just_picked,
+        "spell_hand": hand_entries(&c.hands[me]),
+        "spell_hand_counts": c.hands[me].to_vec(),
+        "opp_hand_count": c.hand_size(opp as u8),
+        "reveal": reveal,
+        "opp_spell_hand": reveal.then(|| hand_entries(&c.hands[opp])),
+        "hands": reveal.then(|| vec![c.hands[0].to_vec(), c.hands[1].to_vec()]),
+        "deck_total": multiset_total(&c.deck_counts),
+        "spell_deck_counts": reveal.then(|| c.deck_counts.to_vec()),
+        "spell_discard_counts": c.pub_spent.to_vec(),
+        "discard_total": multiset_total(&c.pub_spent),
+        "my_passed_counts": c.passed[me].to_vec(),
+        "pub_passed_cnt": c.pub_passed_cnt,
+        "spell_offer": spell_offer,
+        "offer_pending": c.offered.is_some(),
+        "offer_must_pick": offer_must_pick,
+        "terrains": terrains,
+        "blockades": blockades,
+        "durations": durations,
+    }))
+}
+
+fn phase_name(phase: u8) -> &'static str {
+    match phase {
+        PHASE_ATTACK => "attack",
+        PHASE_SPAWN => "spawn",
+        PHASE_SETTLE => "settle",
+        _ => "unknown",
+    }
+}
+
+pub(crate) fn state_json(state: &MinionsState, reveal: bool) -> Value {
+    let terminal = Minions::outcome(state).is_terminal();
+    let gy_cells: Vec<u8> = cells(state.graveyards).collect();
+    let gy_names: Vec<String> = gy_cells.iter().map(|&c| cell_name(c)).collect();
+    let water_cells: Vec<u8> = cells(state.water).collect();
+    let water_names: Vec<String> = water_cells.iter().map(|&c| cell_name(c)).collect();
+
+    let mut roster = Vec::new();
+    for unit in BUYABLE {
+        if !state.roster.is_occupied(unit) {
+            continue;
+        }
+        let st = state.buyable_stats(unit);
+        let def = state.unit_def_for(0, unit);
+        let rslot = unit.reinforcement_slot().expect("buyable slot");
+        let avail0 = (state.avail[0] & (1u32 << unit.0)) != 0;
+        let avail1 = (state.avail[1] & (1u32 << unit.0)) != 0;
+        roster.push(json!({
+            "unit_id": unit.0,
+            "slot": unit.roster_slot(),
+            "name": st.name,
+            "ch": st.ch.to_ascii_uppercase().to_string(),
+            "cost": st.cost,
+            "rebate": st.rebate,
+            "attack": attack_str(st.attack),
+            "defense": st.defense,
+            "speed": st.speed,
+            "range": st.range,
+            "lumbering": st.lumbering,
+            "flying": st.flying,
+            "persistent": st.persistent,
+            "spawn": st.spawn,
+            "flurry": st.flurry,
+            "blink": st.blink,
+            "ward": st.ward,
+            "terrain_spawn": terrain_spawn_names(def.terrain_spawn_mask()),
+            "avail": [avail0, avail1],
+            "reinforcements": [state.reinforcements[0][rslot], state.reinforcements[1][rslot]],
+        }));
+    }
+
+    let sp_opt = if state.spells_enabled {
+        state.spells.as_deref()
+    } else {
+        None
+    };
+
+    let mut pieces = Vec::new();
+    for cell_idx in 0..NUM_CELLS {
+        let cell = cell_idx as u8;
+        let Some((sd, u)) = state.piece_at(cell) else {
+            continue;
+        };
+        let ps = state.pstate[cell_idx];
+        let base_st = state.stats_for(sd, u);
+        let eff_st = state.effective_stats_at(cell);
+        let def = state.unit_def_for(sd, u);
+        let tmask = def.terrain_spawn_mask();
+        let dur = sp_opt
+            .map(|sp| sp.unit_durs[cell_idx])
+            .filter(|d| !d.is_empty());
+        let crit = sp_opt.map_or(0, |sp| sp.crit_stacks[cell_idx]);
+        let lat = sp_opt
+            .map(|sp| sp.last_attack_target[cell_idx])
+            .filter(|&c| c != NO_CELL && (c as usize) < NUM_CELLS)
+            .map(cell_name);
+        let turn_spawn_grant = sp_opt.is_some_and(|sp| (sp.turn_spawn_grant & bit(cell)) != 0);
+        let grants: Vec<Value> = sp_opt
+            .map(|sp| {
+                sp.spawn_grants_slice()
+                    .iter()
+                    .filter(|g| g.cell == cell)
+                    .map(|g| json!({ "reach": g.reach, "order": g.order }))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        pieces.push(json!({
+            "cell": cell,
+            "cell_name": cell_name(cell),
+            "xy": [cell_x(cell), cell_y(cell)],
+            "side": sd,
+            "unit_id": u.0,
+            "name": base_st.name,
+            "ch": base_st.ch.to_ascii_uppercase().to_string(),
+            "moved": (ps & MOVED) != 0,
+            "attacked": (ps & ATTACKED) != 0,
+            "exhausted": (ps & EXHAUSTED) != 0,
+            "damage": if sd == state.side { 0 } else { state.damage_on(cell) },
+            "base_stats": unit_stats_json(&base_st, tmask),
+            "effective_stats": unit_stats_json(&eff_st, tmask),
+            "crit_stacks": crit,
+            "force_backed": state.is_force_backed(cell),
+            "last_attack_target": lat,
+            "turn_spawn_grant": turn_spawn_grant,
+            "spawn_grants": grants,
+            "duration": dur.as_ref().map(unit_dur_json),
+        }));
+    }
+
+    json!({
+        "board_n": N,
+        "side": state.side,
+        "phase": state.phase,
+        "phase_name": phase_name(state.phase),
+        "turn": state.turn,
+        "ply": state.ply,
+        "winner": state.winner,
+        "terminal": terminal,
+        "money": state.money,
+        "scores": state.scores,
+        "points_to_win": state.points_to_win,
+        "turn_cap": state.turn_cap,
+        "spawn_locked": state.spawn_locked,
+        "post_reset_same_turn": state.post_reset_same_turn,
+        "adv_necro_sel": state.adv_necro_sel,
+        "necros_used": state.necros_used,
+        "necro_pick_pending": state.necro_pick_pending,
+        "necros": [necro_json(state.necros[0]), necro_json(state.necros[1])],
+        "graveyards": gy_names,
+        "graveyard_cells": gy_cells,
+        "water": water_names,
+        "water_cells": water_cells,
+        "roster": roster,
+        "pieces": pieces,
+        "spells_enabled": state.spells_enabled,
+        "spells_wave": state_spells_wave(state),
+        "spells": spell_state_json(state, reveal),
+    })
+}
+
+pub(crate) fn spell_catalog_json() -> Value {
+    let spells: Vec<Value> = SPELL_META
+        .iter()
+        .map(|m| {
+            let (display_name, target_mode, move_arity, description) = spell_ui_spec(m.id);
+            json!({
+                "id": m.id as u8,
+                "name": m.name,
+                "display_name": display_name,
+                "cost": m.cost,
+                "cantrip": m.cantrip,
+                "duration": m.duration,
+                "banner": m.banner,
+                "deck_count": m.copies,
+                "category": spell_cat_name(m.cat),
+                "wave": spell_wave_first(m.id),
+                "target_kind": spell_target_kind_name(m.target_kind),
+                "target_mode": target_mode,
+                "move_arity": move_arity,
+                "description": description,
+            })
+        })
+        .collect();
+
+    let necros: Vec<Value> = NECRO_CATALOG_WAVE3
+        .iter()
+        .map(|entry| necro_json(entry.spec))
+        .collect();
+
+    let terrains: Vec<Value> = TerrainKind::ALL
+        .iter()
+        .map(|&kind| {
+            let rule = match kind {
+                TerrainKind::Firestorm => "defense >= 4",
+                TerrainKind::Earthquake => "speed >= 2",
+                TerrainKind::Flood => "flying",
+                TerrainKind::Whirlwind => "persistent",
+            };
+            json!({
+                "id": kind as u8,
+                "name": kind.name(),
+                "spell_id": SpellId::from_terrain_kind(kind) as u8,
+                "rule": rule,
+            })
+        })
+        .collect();
+
+    let mut wave_masks = JsonMap::new();
+    for w in 0..=MAX_SPELLS_WAVE {
+        wave_masks.insert(w.to_string(), json!(format!("0x{:x}", spell_mask_for_wave(w))));
+    }
+
+    json!({
+        "board_n": N,
+        "num_spells": NUM_SPELLS,
+        "max_wave": MAX_SPELLS_WAVE,
+        "wave_masks": Value::Object(wave_masks),
+        "spells": spells,
+        "necros": necros,
+        "terrains": terrains,
+        "lattice_stages": [
+            "fates",
+            "combat_spells",
+            "moves",
+            "spawns",
+            "post_combat_board",
+            "end_durations",
+            "card_settlement",
+            "pick_necro",
+            "complete",
+        ],
+        "card_settlement_phases": [
+            "s0_alt_card",
+            "s1_well",
+            "s2_debt",
+            "s3_offer",
+            "done",
+        ],
+    })
+}
+
+fn parse_bool_param(q: &HashMap<String, String>, key: &str, default: bool) -> bool {
+    q.get(key)
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(default)
+}
+
+fn parse_necro_spec(name: &str, wave: u8) -> Result<NecroSpec> {
+    let lower = name.trim().to_ascii_lowercase();
+    let entry = NECRO_CATALOG_WAVE3
+        .iter()
+        .find(|e| e.name == lower)
+        .ok_or_else(|| anyhow!("unknown necromancer {name:?}"))?;
+    let min_w = necro_min_wave(entry.name);
+    ensure!(
+        wave >= min_w,
+        "necromancer {:?} requires spells_wave >= {min_w} (got {wave})",
+        entry.name
+    );
+    Ok(entry.spec)
+}
+
+fn parse_roster_kind(s: &str) -> Result<RosterKind> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "classic" => Ok(RosterKind::Classic),
+        "asym4" => Ok(RosterKind::Asym4),
+        "catalog" => Ok(RosterKind::Catalog),
+        "random" => Ok(RosterKind::Random),
+        "techline" | "techline_var" => Ok(RosterKind::TechlineVar),
+        _ => bail!("unknown roster kind {s:?}"),
+    }
+}
+
+fn new_game_from_query(q: &HashMap<String, String>) -> Result<Value> {
+    let wave = match q.get("spells_wave") {
+        Some(v) => {
+            let w = v.parse::<u8>().map_err(|e| anyhow!("spells_wave: {e}"))?;
+            ensure!(
+                try_spell_mask_for_wave(w).is_some(),
+                "spells_wave must be in 0..={MAX_SPELLS_WAVE}, got {w}"
+            );
+            w
+        }
+        None => spells_wave(),
+    };
+    let seed = match q.get("seed") {
+        Some(v) => v.parse::<u64>().map_err(|e| anyhow!("seed: {e}"))?,
+        None => ChaCha8Rng::from_entropy().gen::<u64>(),
+    };
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let bid = match q.get("bid") {
+        Some(v) => {
+            let b = v.parse::<i16>().map_err(|e| anyhow!("bid: {e}"))?;
+            ensure!(
+                (BID_MIN..=BID_MAX).contains(&b),
+                "bid ({b}) must be within [{BID_MIN}, {BID_MAX}]"
+            );
+            b
+        }
+        None => 3,
+    };
+    let points_to_win = match q.get("points_to_win") {
+        Some(v) => {
+            let p = v.parse::<u8>().map_err(|e| anyhow!("points_to_win: {e}"))?;
+            ensure!((1..=5).contains(&p), "points_to_win must be in 1..=5");
+            p
+        }
+        None => 1,
+    };
+    let turn_cap = match q.get("turn_cap") {
+        Some(v) => v.parse::<u16>().map_err(|e| anyhow!("turn_cap: {e}"))?,
+        None => MAX_TURNS,
+    };
+    let roster_kind = match q.get("roster") {
+        Some(v) => parse_roster_kind(v)?,
+        None => RosterKind::Classic,
+    };
+    let necro0 = match q.get("necro0") {
+        Some(v) => parse_necro_spec(v, wave)?,
+        None => NECRO_CATALOG_WAVE3[0].spec,
+    };
+    let necro1 = match q.get("necro1") {
+        Some(v) => parse_necro_spec(v, wave)?,
+        None => NECRO_CATALOG_WAVE3[0].spec,
+    };
+    let adv_necro_sel = parse_bool_param(q, "adv_necro_sel", false);
+    let offer_mode = parse_bool_param(q, "offer_mode", true);
+    let reveal = parse_bool_param(q, "reveal", false);
+
+    let (roster, avail) = sample_roster_for_wave(&mut rng, roster_kind, wave);
+    let mut state = MinionsState::default()
+        .with_roster(roster, avail)
+        .with_necros([necro0, necro1])
+        .with_points_to_win(points_to_win)
+        .with_turn_cap(turn_cap)
+        .with_adv_necro_sel(adv_necro_sel)
+        .with_starting_bid(bid);
+
+    if wave > 0 {
+        let mask = spell_mask_for_wave(wave);
+        let sp_seed = seed ^ 0x51A7_5EED_0000_0001u64;
+        if offer_mode {
+            state = state.with_spells_wave(wave, sp_seed);
+        } else {
+            state = state.with_spells(mask, false, sp_seed);
+        }
+    }
+
+    Ok(json!({
+        "board_n": N,
+        "seed": seed,
+        "spells_wave": wave,
+        "state": board_hex(&state),
+        "state_json": state_json(&state, reveal),
+    }))
 }
 
 fn is_sink_node(l: &Lattice, nd: &LNode) -> bool {
@@ -972,7 +2249,12 @@ fn t1_curves_from_tier1(t: &Tier1, tn: u32, chosen: Option<u32>) -> Result<Value
 /// first `k` visits (all: `u32::MAX`). `found_at` / `last_at`: which of this
 /// node's visits (0-based, completed ones) first and last went through the
 /// turn, by then.
+#[cfg(test)]
 fn t1_node(s: &Search, tn: u32, k: u32) -> Result<Value> {
+    t1_node_opts(s, tn, k, false)
+}
+
+fn t1_node_opts(s: &Search, tn: u32, k: u32, reveal: bool) -> Result<Value> {
     let t = s.t.as_ref().ok_or_else(|| anyhow!("no tier-1 search"))?;
     let nd = t
         .nodes
@@ -1033,6 +2315,10 @@ fn t1_node(s: &Search, tn: u32, k: u32) -> Result<Value> {
         "adv_necro_sel": rb.adv_necro_sel,
         "necros_used": rb.necros_used,
         "necro_pick_pending": rb.necro_pick_pending,
+        "spells_enabled": rb.spells_enabled,
+        "spells_wave": state_spells_wave(&rb),
+        "spells_det_k": s.det_k,
+        "spells": spell_state_json(&rb, reveal),
         "board": board_hex(&rb),
         "terminal": nd.terminal,
         "chosen": (tn == 0).then_some(s.chosen).flatten(),
@@ -1063,6 +2349,20 @@ fn stage_name(s: Stage) -> &'static str {
     }
 }
 
+fn spell_phase_name(stage: Stage, spell_phase: u8) -> Option<&'static str> {
+    if stage != Stage::CardSettlement {
+        return None;
+    }
+    match spell_phase {
+        SPELL_PHASE_S0_ALT_CARD => Some("s0_alt_card"),
+        SPELL_PHASE_S1_WELL => Some("s1_well"),
+        SPELL_PHASE_S2_DEBT => Some("s2_debt"),
+        SPELL_PHASE_S3_OFFER => Some("s3_offer"),
+        SPELL_PHASE_DONE => Some("done"),
+        _ => None,
+    }
+}
+
 fn lat_node(s: &mut Search, tn: u32, n: u32) -> Result<Value> {
     let t = s.t.as_mut().ok_or_else(|| anyhow!("no tier-1 search"))?;
     ensure!((tn as usize) < t.nodes.len(), "no tier-1 node {tn}");
@@ -1081,6 +2381,13 @@ fn lat_node(s: &mut Search, tn: u32, n: u32) -> Result<Value> {
     let node_taken = is_taken_node(l, &taken_sinks, n);
     let node = &l.nodes[n as usize];
     let state = node.state();
+    let is_spell_stage = matches!(
+        state.stage,
+        Stage::EndDurations
+            | Stage::CardSettlement
+            | Stage::PostCombatBoard
+            | Stage::CombatSpells
+    );
     // "turns": the tier-1 turns through each commitment, as generation
     // computes them (Lattice::turn_marginals).
     let ((mn, mw), marg) = l.turn_marginals(n, &turns);
@@ -1100,15 +2407,60 @@ fn lat_node(s: &mut Search, tn: u32, n: u32) -> Result<Value> {
                 taken_sinks.iter().any(|sk| sk.includes(&kk))
             };
             let kid_dead = kid.dead && !kid_taken;
-            json!({
-                "k": k,
-                "var": kid.var,
-                "cell": cell_name(if state.flipped {
+
+            let (cell_val, kid_spell_id, kid_spell) = if state.stage == Stage::CardSettlement {
+                let sp_opt = match kid.choice {
+                    SETTLE_DISCARD_CHOICE | SETTLE_PICK_OFFER_CHOICE | SETTLE_ALT_CARD_CHOICE => {
+                        SpellId::from_u8(kid.cell)
+                    }
+                    SETTLE_USE_WELL_CHOICE => Some(SpellId::ManaWell),
+                    _ => None,
+                };
+                (
+                    Value::Null,
+                    sp_opt.map(|sp| sp as u8),
+                    sp_opt.map(SpellId::name),
+                )
+            } else if (state.stage == Stage::EndDurations
+                && matches!(kid.choice, END_DUR_DONE_CHOICE | END_DUR_DRAIN_CHOICE))
+                || (state.stage == Stage::PostCombatBoard && kid.choice == PCB_DONE_CHOICE)
+                || (state.stage == Stage::CombatSpells && kid.choice == CS_DONE_CHOICE)
+                || (kid.cell as usize) >= NUM_CELLS
+            {
+                let sp_opt = if state.stage == Stage::EndDurations
+                    && kid.choice == END_DUR_DRAIN_CHOICE
+                {
+                    Some(SpellId::Drain)
+                } else {
+                    None
+                };
+                (
+                    Value::Null,
+                    sp_opt.map(|sp| sp as u8),
+                    sp_opt.map(SpellId::name),
+                )
+            } else {
+                let disp_cell = if state.flipped {
                     rot(kid.cell as usize) as u8
                 } else {
                     kid.cell
-                }),
-                "label": state.with_next(kid.cell).step_label(kid.choice),
+                };
+                (json!(cell_name(disp_cell)), None, None)
+            };
+
+            let label = if is_spell_stage {
+                state.spell_step_label(kid.choice, kid.cell)
+            } else {
+                state.with_next(kid.cell).step_label(kid.choice)
+            };
+
+            json!({
+                "k": k,
+                "var": kid.var,
+                "cell": cell_val,
+                "spell_id": kid_spell_id,
+                "spell": kid_spell,
+                "label": label,
                 "prior": node.expanded.then(|| f64::from(kid.logp).exp()),
                 "v": node.expanded.then_some(kid.v),
                 "n": kn,
@@ -1128,11 +2480,15 @@ fn lat_node(s: &mut Search, tn: u32, n: u32) -> Result<Value> {
     } else {
         "dead"
     };
+    let proj_board = board_of(state, false);
     Ok(json!({
         "node": n,
         "kind": kind_str,
         "taken": node_taken,
         "stage": stage_name(state.stage),
+        "spell_phase": spell_phase_name(state.stage, state.spell_phase),
+        "spells_enabled": proj_board.spells_enabled,
+        "spells_wave": state_spells_wave(&proj_board),
         "expanded": node.expanded,
         "decided": node.key.mask.count_ones(),
         "n": st.as_ref().map(|s| s.n),
@@ -1143,7 +2499,7 @@ fn lat_node(s: &mut Search, tn: u32, n: u32) -> Result<Value> {
         "value": node.value,
         "energy": node.energy.filter(|e| e.is_finite()),
         "ret_n": is_sink.then_some(node.ret_n),
-        "board": board_hex(&board_of(state, false)),
+        "board": board_hex(&proj_board),
         "kids": kids,
     }))
 }
@@ -1152,8 +2508,32 @@ fn unit_letter(state: &MinionsState, u: Unit) -> String {
     state.stats_for(state.side, u).ch.to_ascii_uppercase().to_string()
 }
 
+fn cell_xy_opt(c: u8) -> Option<[i32; 2]> {
+    if c == NO_CELL || (c as usize) >= NUM_CELLS {
+        None
+    } else {
+        Some([cell_x(c), cell_y(c)])
+    }
+}
+
+fn cell_name_opt(c: u8) -> Option<String> {
+    if c == NO_CELL || (c as usize) >= NUM_CELLS {
+        None
+    } else {
+        Some(cell_name(c))
+    }
+}
+
 fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
     let mv_hex = hex(&Minions::encode_move(mv));
+    let label = {
+        let l = format_single_action_label(state, mv);
+        if l.is_empty() {
+            "end_phase".to_string()
+        } else {
+            l
+        }
+    };
     match *mv {
         MinionsMove::Move { from, to } => {
             let unit = state.piece_at(from).map(|(_, u)| unit_letter(state, u));
@@ -1164,6 +2544,7 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
                 "from_xy": [cell_x(from), cell_y(from)],
                 "to_xy": [cell_x(to), cell_y(to)],
                 "unit": unit,
+                "label": label,
                 "mv_hex": mv_hex,
             })
         }
@@ -1178,6 +2559,7 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
                 "type": "cycle",
                 "cells": cells,
                 "cells_xy": cells_xy,
+                "label": label,
                 "mv_hex": mv_hex,
             })
         }
@@ -1190,6 +2572,7 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
                 "from_xy": [cell_x(from), cell_y(from)],
                 "to_xy": [cell_x(to), cell_y(to)],
                 "unit": unit,
+                "label": label,
                 "mv_hex": mv_hex,
             })
         }
@@ -1203,27 +2586,34 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
                 "to_xy": [cell_x(to), cell_y(to)],
                 "dmg": dmg,
                 "unit": unit,
+                "label": label,
                 "mv_hex": mv_hex,
             })
         }
         MinionsMove::Buy(u) => json!({
             "type": "buy",
             "unit": unit_letter(state, u),
+            "unit_id": u.0,
+            "label": label,
             "mv_hex": mv_hex,
         }),
         MinionsMove::Spawn { unit, at } => json!({
             "type": "spawn",
             "unit": unit_letter(state, unit),
+            "unit_id": unit.0,
             "at": cell_name(at),
             "at_xy": [cell_x(at), cell_y(at)],
+            "label": label,
             "mv_hex": mv_hex,
         }),
         MinionsMove::EndPhase => json!({
             "type": "end_phase",
+            "label": label,
             "mv_hex": mv_hex,
         }),
         MinionsMove::Resign => json!({
             "type": "resign",
+            "label": label,
             "mv_hex": mv_hex,
         }),
         MinionsMove::Exile { at } => {
@@ -1233,6 +2623,7 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
                 "at": cell_name(at),
                 "at_xy": [cell_x(at), cell_y(at)],
                 "unit": unit,
+                "label": label,
                 "mv_hex": mv_hex,
             })
         }
@@ -1242,13 +2633,17 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
                 "type": "pick_necro",
                 "slot": slot,
                 "necro": name,
+                "label": label,
                 "mv_hex": mv_hex,
             })
         }
         MinionsMove::CastSpell { spell, target } => json!({
             "type": "cast_spell",
             "spell": spell.name(),
-            "target": if target == NO_CELL { None } else { Some(cell_name(target)) },
+            "spell_id": spell as u8,
+            "target": cell_name_opt(target),
+            "target_xy": cell_xy_opt(target),
+            "label": label,
             "mv_hex": mv_hex,
         }),
         MinionsMove::CastSpell2 {
@@ -1256,28 +2651,37 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
             target,
             target2,
         } => {
-            let target2_json = if target2 == NO_CELL {
-                None
+            let (target2_json, target2_xy, mode) = if target2 == NO_CELL {
+                (None, None, None)
             } else if spell == SpellId::WildCard && target2 == WILD_CARD_MODE_DAMAGE {
-                Some("damage".to_string())
+                (Some("damage".to_string()), None, Some("damage"))
             } else if spell == SpellId::WildCard && target2 == WILD_CARD_MODE_UNSUMMON {
-                Some("unsummon".to_string())
+                (Some("unsummon".to_string()), None, Some("unsummon"))
             } else {
-                Some(cell_name(target2))
+                (cell_name_opt(target2), cell_xy_opt(target2), None)
             };
             json!({
                 "type": "cast_spell2",
                 "spell": spell.name(),
-                "target": if target == NO_CELL { None } else { Some(cell_name(target)) },
+                "spell_id": spell as u8,
+                "target": cell_name_opt(target),
+                "target_xy": cell_xy_opt(target),
                 "target2": target2_json,
+                "target2_xy": target2_xy,
+                "mode": mode,
+                "label": label,
                 "mv_hex": mv_hex,
             })
         }
         MinionsMove::SpawnTerrain { unit, terrain, dst } => json!({
             "type": "spawn_terrain",
-            "unit": if unit == NO_CELL { None } else { Some(cell_name(unit)) },
+            "unit": cell_name_opt(unit),
+            "unit_xy": cell_xy_opt(unit),
             "terrain": TerrainKind::from_u8(terrain).map(TerrainKind::name),
-            "dst": if dst == NO_CELL { None } else { Some(cell_name(dst)) },
+            "terrain_id": terrain,
+            "dst": cell_name_opt(dst),
+            "dst_xy": cell_xy_opt(dst),
+            "label": label,
             "mv_hex": mv_hex,
         }),
         MinionsMove::CastSpell3 {
@@ -1288,44 +2692,90 @@ fn move_json(state: &MinionsState, mv: &MinionsMove) -> Value {
         } => json!({
             "type": "cast_spell3",
             "spell": spell.name(),
-            "target": if target == NO_CELL { None } else { Some(cell_name(target)) },
-            "target2": if target2 == NO_CELL { None } else { Some(cell_name(target2)) },
+            "spell_id": spell as u8,
+            "target": cell_name_opt(target),
+            "target_xy": cell_xy_opt(target),
+            "target2": cell_name_opt(target2),
+            "target2_xy": cell_xy_opt(target2),
             "arg": arg,
+            "terrain": (spell == SpellId::Terraform)
+                .then(|| TerrainKind::from_u8(arg).map(TerrainKind::name))
+                .flatten(),
+            "label": label,
             "mv_hex": mv_hex,
         }),
         MinionsMove::DiscardSpell { spell } => json!({
             "type": "discard_spell",
             "spell": spell.name(),
+            "spell_id": spell as u8,
+            "label": label,
             "mv_hex": mv_hex,
         }),
-        MinionsMove::PickSpell { idx } => json!({
-            "type": "pick_spell",
-            "idx": idx,
-            "mv_hex": mv_hex,
-        }),
+        MinionsMove::PickSpell { idx } => {
+            let offered_sp = state
+                .spells
+                .as_deref()
+                .and_then(|sp| sp.cold.offered)
+                .map(|(a, b)| if idx == 0 { a } else { b });
+            json!({
+                "type": "pick_spell",
+                "idx": idx,
+                "spell": offered_sp.map(SpellId::name),
+                "spell_id": offered_sp.map(|sp| sp as u8),
+                "label": label,
+                "mv_hex": mv_hex,
+            })
+        }
     }
 }
 
+#[cfg(test)]
 fn plan_json(s: &Search) -> Result<Value> {
-    plan_json_with_eval(s, None)
+    plan_json_with_eval_opts(s, None, false)
 }
 
+#[cfg(test)]
 fn plan_json_with_eval(s: &Search, eval_opt: Option<&dyn LatticeEval>) -> Result<Value> {
+    plan_json_with_eval_opts(s, eval_opt, false)
+}
+
+fn plan_json_with_eval_opts(
+    s: &Search,
+    eval_opt: Option<&dyn LatticeEval>,
+    reveal: bool,
+) -> Result<Value> {
     let (raw_actions, label, value, candidates) = if let Some(end) = &s.kill {
         let actions = turn_actions(&s.real, end.done())?;
         let label = turn_label(&StepState::begin(&s.real, 0), end);
         (actions, label, 1.0f64, Vec::new())
     } else {
         let t = s.t.as_ref().ok_or_else(|| anyhow!("no tier-1 search"))?;
-        let c = s.chosen.ok_or_else(|| anyhow!("no turn found"))?;
-        let ch_pick = &t.nodes[c as usize];
-        let mut actions = node_turn_actions(&s.real, ch_pick)?;
-        let mut label = turn_label_node(&t.nodes[0].state, ch_pick);
+        let (mut actions, mut label, mut cur_in_t) = if let Some((spec, special)) = &s.det_chosen {
+            let acts = spec_turn_actions(&s.real, spec, special.as_ref())?;
+            let lbl = format_actions_label(&s.real, &acts);
+            (acts, lbl, s.chosen)
+        } else {
+            let c = s.chosen.ok_or_else(|| anyhow!("no turn found"))?;
+            let ch_pick = &t.nodes[c as usize];
+            let acts = node_turn_actions(&s.real, ch_pick)?;
+            let lbl = format_actions_label(&s.real, &acts);
+            (acts, lbl, Some(c))
+        };
         let fallback_step = |st: &MinionsState| -> (Vec<MinionsMove>, String) {
             if st.necro_pick_pending[st.side as usize] {
                 let slot = st.first_avail_adv_necro(st.side);
                 let name = ADV_NECRO_FULL_NAMES.get(slot as usize).copied().unwrap_or("?");
                 (vec![MinionsMove::PickNecro(slot)], format!("pick {name}"))
+            } else if st.spells_enabled
+                && (st.phase == PHASE_SPAWN || st.spawn_locked)
+                && st
+                    .spells
+                    .as_deref()
+                    .is_some_and(|sp| matches!(sp.cold.offered, Some((a, b)) if a != b))
+            {
+                let mv = MinionsMove::PickSpell { idx: 0 };
+                let lbl = format_single_action_label(st, &mv);
+                (vec![mv], lbl)
             } else {
                 (vec![MinionsMove::EndPhase], "pass".to_string())
             }
@@ -1334,7 +2784,6 @@ fn plan_json_with_eval(s: &Search, eval_opt: Option<&dyn LatticeEval>) -> Result
         for mv in &actions {
             s_fresh = Minions::apply(&s_fresh, mv);
         }
-        let mut cur_in_t: Option<u32> = Some(c);
         let mut hops = 0u8;
         while !Minions::outcome(&s_fresh).is_terminal()
             && s_fresh.side == s.real.side
@@ -1371,7 +2820,11 @@ fn plan_json_with_eval(s: &Search, eval_opt: Option<&dyn LatticeEval>) -> Result
                     };
                     let sb = search_with(&s_fresh, b_budget, s.params.clone())?;
                     let sb = sb.lock().unwrap();
-                    if let (Some(tb), Some(c2)) = (sb.t.as_ref(), sb.chosen) {
+                    if let Some((spec2, special2)) = &sb.det_chosen {
+                        let b_acts = spec_turn_actions(&s_fresh, spec2, special2.as_ref())?;
+                        let b_lbl = format_actions_label(&s_fresh, &b_acts);
+                        (b_acts, b_lbl, None)
+                    } else if let (Some(tb), Some(c2)) = (sb.t.as_ref(), sb.chosen) {
                         let b_acts = node_turn_actions(&s_fresh, &tb.nodes[c2 as usize])?;
                         let b_lbl = format_actions_label(&s_fresh, &b_acts);
                         (b_acts, b_lbl, None)
@@ -1404,7 +2857,11 @@ fn plan_json_with_eval(s: &Search, eval_opt: Option<&dyn LatticeEval>) -> Result
                 };
                 let sb = search_with(&s_fresh, b_budget, s.params.clone())?;
                 let sb = sb.lock().unwrap();
-                if let (Some(tb), Some(c2)) = (sb.t.as_ref(), sb.chosen) {
+                if let Some((spec2, special2)) = &sb.det_chosen {
+                    let b_acts = spec_turn_actions(&s_fresh, spec2, special2.as_ref())?;
+                    let b_lbl = format_actions_label(&s_fresh, &b_acts);
+                    (b_acts, b_lbl, None)
+                } else if let (Some(tb), Some(c2)) = (sb.t.as_ref(), sb.chosen) {
                     let b_acts = node_turn_actions(&s_fresh, &tb.nodes[c2 as usize])?;
                     let b_lbl = format_actions_label(&s_fresh, &b_acts);
                     (b_acts, b_lbl, None)
@@ -1423,7 +2880,7 @@ fn plan_json_with_eval(s: &Search, eval_opt: Option<&dyn LatticeEval>) -> Result
             label = format!("{label}  |  {hop_lbl}");
             cur_in_t = next_in_t;
         }
-        let value = t.root_value();
+        let value = s.det_value.unwrap_or_else(|| t.root_value());
         let root = &t.nodes[0];
         let lat = root.lattice.as_ref();
         let pri = t.priors(0);
@@ -1470,6 +2927,7 @@ fn plan_json_with_eval(s: &Search, eval_opt: Option<&dyn LatticeEval>) -> Result
         obj.insert("label".to_string(), json!(label));
         obj.insert("actions".to_string(), Value::Array(action_vals));
         obj.insert("post_board".to_string(), json!(board_hex(&cur)));
+        obj.insert("post_state_json".to_string(), state_json(&cur, reveal));
         obj.insert("post_winner".to_string(), json!(cur.winner));
         obj.insert("post_side".to_string(), json!(cur.side));
         obj.insert("post_turn".to_string(), json!(cur.turn));
@@ -1504,6 +2962,10 @@ fn config_json_with_stats(
         "bid_min": BID_MIN,
         "bid_max": BID_MAX,
         "bid_target": DEFAULT_BID_TARGET,
+        "spells_wave": spells_wave(),
+        "max_spells_wave": MAX_SPELLS_WAVE,
+        "spells_det_k": spells_det_k(),
+        "net": net_meta().map(|m| m.to_json()),
         "params": params_json(p),
         "defaults": params_json(defaults),
         "stats": stats,
@@ -1787,28 +3249,54 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
     match path {
         "/last" => Ok(json!({ "id": LAST_SEAT.load(Relaxed), "board_n": N })),
         "/live" => Ok(LIVE.lock().unwrap().clone().unwrap_or(Value::Null)),
+        "/spells/catalog" | "/catalog" => Ok(spell_catalog_json()),
+        "/new" => new_game_from_query(q),
+        "/state" => {
+            let raw = q.get("state").ok_or_else(|| anyhow!("missing state"))?;
+            let real = Minions::decode_state(&unhex(raw)?)?;
+            let reveal = parse_bool_param(q, "reveal", false);
+            Ok(state_json(&real, reveal))
+        }
         "/legal" => {
             let raw = q.get("state").ok_or_else(|| anyhow!("missing state"))?;
             let real = Minions::decode_state(&unhex(raw)?)?;
             let terminal = Minions::outcome(&real).is_terminal();
+            let include_state = parse_bool_param(q, "include_state", false);
+            let reveal = parse_bool_param(q, "reveal", false);
             let moves: Vec<Value> = if terminal {
                 Vec::new()
             } else {
-                let mut ms: Vec<Value> = Minions::legal_moves(&real)
-                    .iter()
-                    .map(|mv| move_json(&real, mv))
-                    .collect();
-                if !real.post_reset_same_turn {
-                    ms.push(move_json(&real, &MinionsMove::Resign));
+                let mut raw_moves = Minions::legal_moves(&real);
+                if Minions::is_legal(&real, &MinionsMove::Resign)
+                    && !raw_moves.contains(&MinionsMove::Resign)
+                {
+                    raw_moves.push(MinionsMove::Resign);
                 }
                 for at in cells(real.side_bb(real.side)) {
-                    if real.can_exile_piece(at) {
-                        ms.push(move_json(&real, &MinionsMove::Exile { at }));
+                    let exile = MinionsMove::Exile { at };
+                    if real.can_exile_piece(at)
+                        && Minions::is_legal(&real, &exile)
+                        && !raw_moves.contains(&exile)
+                    {
+                        raw_moves.push(exile);
                     }
                 }
-                ms
+                raw_moves
+                    .iter()
+                    .map(|mv| move_json(&real, mv))
+                    .collect()
             };
-            Ok(json!({
+            let offer_pending = real
+                .spells
+                .as_deref()
+                .is_some_and(|sp| real.spells_enabled && sp.cold.offered.is_some());
+            let offer_must_pick = real.spells_enabled
+                && (real.phase == PHASE_SPAWN || real.spawn_locked)
+                && real
+                    .spells
+                    .as_deref()
+                    .is_some_and(|sp| matches!(sp.cold.offered, Some((a, b)) if a != b));
+            let mut resp = json!({
                 "board_n": N,
                 "terminal": terminal,
                 "winner": real.winner,
@@ -1816,8 +3304,19 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
                 "phase": real.phase,
                 "turn": real.turn,
                 "ply": real.ply,
+                "spells_enabled": real.spells_enabled,
+                "spells_wave": state_spells_wave(&real),
+                "necro_pick_pending": real.necro_pick_pending,
+                "offer_pending": offer_pending,
+                "offer_must_pick": offer_must_pick,
                 "moves": moves,
-            }))
+            });
+            if include_state {
+                if let Some(obj) = resp.as_object_mut() {
+                    obj.insert("state_json".to_string(), state_json(&real, reveal));
+                }
+            }
+            Ok(resp)
         }
         "/apply" => {
             let raw = q.get("state").ok_or_else(|| anyhow!("missing state"))?;
@@ -1825,16 +3324,27 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
             let real = Minions::decode_state(&unhex(raw)?)?;
             let mv = Minions::decode_move(&unhex(mv_raw)?)?;
             ensure!(Minions::is_legal(&real, &mv), "illegal move");
+            let move_label = {
+                let l = format_single_action_label(&real, &mv);
+                if l.is_empty() {
+                    "end_phase".to_string()
+                } else {
+                    l
+                }
+            };
             let next = Minions::apply(&real, &mv);
+            let reveal = parse_bool_param(q, "reveal", false);
             Ok(json!({
                 "board_n": N,
                 "state": board_hex(&next),
+                "move_label": move_label,
                 "terminal": Minions::outcome(&next).is_terminal(),
                 "winner": next.winner,
                 "side": next.side,
                 "phase": next.phase,
                 "turn": next.turn,
                 "ply": next.ply,
+                "state_json": state_json(&next, reveal),
             }))
         }
         "/plan" => {
@@ -1860,15 +3370,21 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
             if let Some(v) = q.get("inflight").and_then(|v| v.parse::<usize>().ok()) {
                 b.inflight = v.clamp(1, 256);
             }
+            let det_k = q
+                .get("spells_det_k")
+                .and_then(|v| v.parse::<usize>().ok())
+                .map_or_else(spells_det_k, |k| k.clamp(1, MAX_SPELLS_DET_K));
+            let use_det = parse_bool_param(q, "det", real.spells_enabled);
+            let reveal = parse_bool_param(q, "reveal", false);
             let mut p = params()?;
             set_params(&mut p, q);
-            let s = search_with(&real, b, p)?;
+            let s = search_with_opts(&real, b, p, det_k, use_det)?;
             let s = s.lock().unwrap();
             LAST_SEAT.store(s.id, Relaxed);
-            plan_json(&s)
+            plan_json_with_eval_opts(&s, None, reveal)
         }
         "/config" => {
-            // Set any of n1, secs (0: visits), inflight; answer the budget.
+            // Set any of n1, secs (0: visits), inflight, spells_wave, spells_det_k; answer the budget.
             let mut b = budget()?;
             let mut set = false;
             if let Some(v) = q.get("n1").and_then(|v| v.parse::<u32>().ok()) {
@@ -1882,6 +3398,24 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
             if let Some(v) = q.get("inflight").and_then(|v| v.parse::<usize>().ok()) {
                 b.inflight = v.clamp(1, 256);
                 set = true;
+            }
+            if let Some(v) = q.get("spells_wave") {
+                let w = v.parse::<u8>().map_err(|e| anyhow!("spells_wave: {e}"))?;
+                ensure!(
+                    try_spell_mask_for_wave(w).is_some(),
+                    "spells_wave must be in 0..={MAX_SPELLS_WAVE}, got {w}"
+                );
+                set_spells_wave(w);
+            }
+            if let Some(v) = q.get("spells_det_k") {
+                let k = v
+                    .parse::<usize>()
+                    .map_err(|e| anyhow!("spells_det_k: {e}"))?;
+                ensure!(
+                    (1..=MAX_SPELLS_DET_K).contains(&k),
+                    "spells_det_k must be in 1..={MAX_SPELLS_DET_K}, got {k}"
+                );
+                set_spells_det_k(k);
             }
             if set {
                 *BUDGET.lock().unwrap() = Some(b);
@@ -1933,9 +3467,14 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
             if let Some(v) = q.get("inflight").and_then(|v| v.parse::<usize>().ok()) {
                 b.inflight = v.clamp(1, 256);
             }
+            let det_k = q
+                .get("spells_det_k")
+                .and_then(|v| v.parse::<usize>().ok())
+                .map_or_else(spells_det_k, |k| k.clamp(1, MAX_SPELLS_DET_K));
+            let use_det = parse_bool_param(q, "det", real.spells_enabled);
             let mut p = params()?;
             set_params(&mut p, q);
-            let s = search_with(&real, b, p)?;
+            let s = search_with_opts(&real, b, p, det_k, use_det)?;
             let s = s.lock().unwrap();
             Ok(summary(&s))
         }
@@ -1946,10 +3485,11 @@ fn handle(path: &str, q: &HashMap<String, String>) -> Result<Value> {
             let s = s.lock().unwrap();
             Ok(summary(&s))
         }
-        "/t1" => t1_node(
+        "/t1" => t1_node_opts(
             &find(num("id")?)?.lock().unwrap(),
             num("t")? as u32,
             num("k").map_or(u32::MAX, |k| k.min(u64::from(u32::MAX)) as u32),
+            parse_bool_param(q, "reveal", false),
         ),
         "/t1/curves" => {
             let s = find(num("id")?)?;
@@ -2655,6 +4195,10 @@ mod tests {
             chosen,
             kill: None,
             deep: None,
+            det_k: 1,
+            det_chosen: None,
+            det_value: None,
+            det_candidates: None,
             refuted_dead: Mutex::new(HashMap::new()),
         };
 
@@ -2822,6 +4366,10 @@ mod tests {
             chosen: None,
             kill: Some(kill_end),
             deep: None,
+            det_k: 1,
+            det_chosen: None,
+            det_value: None,
+            det_candidates: None,
             refuted_dead: Mutex::new(HashMap::new()),
         };
         let kill_planned = plan_json(&kill_search).unwrap();
@@ -2874,6 +4422,10 @@ mod tests {
             chosen: Some(c0),
             kill: None,
             deep: None,
+            det_k: 1,
+            det_chosen: None,
+            det_value: None,
+            det_candidates: None,
             refuted_dead: Mutex::new(HashMap::new()),
         };
 
@@ -2947,31 +4499,48 @@ mod tests {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(4);
-        let eval: Arc<dyn LatticeEval> = match var("MINIONS_CPU_SERVE_NET") {
-            Ok(dir) if !dir.trim().is_empty() => Arc::new(
-                OrtLatticeEval::load(Path::new(dir.trim()), "cpu", false, 1)
-                    .expect("load CPU OrtLatticeEval"),
-            ),
-            _ if var("MINIONS_TEST_BID_MOCK")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false) =>
-            {
-                Arc::new(MoneyBidEval::default())
+        if let Ok(w) = var("MINIONS_CPU_SERVE_SPELLS_WAVE") {
+            if let Ok(wave) = w.parse::<u8>() {
+                set_spells_wave(wave);
             }
-            _ => Arc::new(DummyEval),
-        };
+        }
+        if let Ok(k) = var("MINIONS_CPU_SERVE_SPELLS_DET_K") {
+            if let Ok(det_k) = k.parse::<usize>() {
+                set_spells_det_k(det_k);
+            }
+        }
+        let (eval, meta): (Arc<dyn LatticeEval>, Option<NetMeta>) =
+            match var("MINIONS_CPU_SERVE_NET") {
+                Ok(dir) if !dir.trim().is_empty() => {
+                    let p = Path::new(dir.trim());
+                    let ort = OrtLatticeEval::load(p, "cpu", false, 1)
+                        .expect("load CPU OrtLatticeEval");
+                    let m = NetMeta::from_ort_eval(p, &ort);
+                    (Arc::new(ort), Some(m))
+                }
+                _ if var("MINIONS_TEST_BID_MOCK")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false) =>
+                {
+                    (Arc::new(MoneyBidEval::default()), None)
+                }
+                _ => (Arc::new(DummyEval), None),
+            };
         let mut params = T1Params::default();
         params.pw_c = 16.0;
         params.pw_alpha = 0.5;
         params.value_prior_tau = 100.0;
-        configure(LatticePlay {
-            eval,
-            n1,
-            inflight,
-            params,
-            secs: 0.0,
-            cheap: None,
-        });
+        configure_with_meta(
+            LatticePlay {
+                eval,
+                n1,
+                inflight,
+                params,
+                secs: 0.0,
+                cheap: None,
+            },
+            meta,
+        );
         serve_http(&addr).expect("serve_http failed");
     }
 
@@ -3042,6 +4611,10 @@ mod tests {
             chosen: Some(reset_cid),
             kill: None,
             deep: None,
+            det_k: 1,
+            det_chosen: None,
+            det_value: None,
+            det_candidates: None,
             refuted_dead: Mutex::new(HashMap::new()),
         };
 
@@ -3116,6 +4689,7 @@ mod exile_tests {
         s.turn = 2;
         s.side = 0;
         s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
 
         let c_n0 = idx(0, 0);
         let c_z0 = idx(1, 0);
@@ -3194,6 +4768,10 @@ mod exile_tests {
             ms: 1,
             params: T1Params::default(),
             deep: None,
+            det_k: 1,
+            det_chosen: None,
+            det_value: None,
+            det_candidates: None,
             refuted_dead: Mutex::new(HashMap::new()),
         };
         let plan = plan_json_with_eval(&search, None).expect("plan_json_with_eval");
@@ -3246,6 +4824,10 @@ mod exile_tests {
             ms: 1,
             params: T1Params::default(),
             deep: None,
+            det_k: 1,
+            det_chosen: None,
+            det_value: None,
+            det_candidates: None,
             refuted_dead: Mutex::new(HashMap::new()),
         };
         let plan2 = plan_json_with_eval(&search_kill, None).expect("necro-kill fallback plan");
@@ -3291,7 +4873,633 @@ mod exile_tests {
         let j_uns = move_json(&base, &mv_uns);
         assert_eq!(j_dmg["type"], json!("cast_spell2"));
         assert_eq!(j_dmg["target2"], json!("damage"));
+        assert_eq!(j_dmg["mode"], json!("damage"));
         assert_eq!(j_uns["type"], json!("cast_spell2"));
         assert_eq!(j_uns["target2"], json!("unsummon"));
+        assert_eq!(j_uns["mode"], json!("unsummon"));
+    }
+}
+
+#[cfg(test)]
+mod spell_ui_tests {
+    use std::collections::{HashMap, HashSet};
+
+    use playground_core::Game;
+    use serde_json::{json, Value};
+
+    use super::tests::DummyEval;
+    use super::{
+        board_hex, handle, lat_node, plan_json_with_eval_opts, run_search_with_eval, t1_node_opts,
+        Budget, NetMeta,
+    };
+    use crate::bitboard::bit;
+    use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK, PHASE_SPAWN};
+    use crate::map::{cell_name, idx, N, NUM_CELLS};
+    use crate::spells::{
+        SpellId, SpellState, FULL_46_SPELL_MASK, MAX_SPELLS_WAVE, NUM_SPELLS, SPELL_META,
+    };
+    use crate::tier1::T1Params;
+    use crate::tree_save::unhex;
+    use crate::units::{
+        TerrainKind, Unit, NECRO_CATALOG_WAVE3, NECRO_MANA, NECRO_TERRAIN, NUM_TERRAINS,
+    };
+
+    #[test]
+    fn spell_catalog_endpoint_covers_all_46_spells_9_necros_and_4_terrains() {
+        let cat = handle("/spells/catalog", &HashMap::new()).expect("/spells/catalog ok");
+        let alias = handle("/catalog", &HashMap::new()).expect("/catalog alias ok");
+        assert_eq!(cat, alias);
+        assert_eq!(cat["board_n"], json!(N));
+        assert_eq!(cat["num_spells"], json!(NUM_SPELLS));
+        assert_eq!(cat["max_wave"], json!(MAX_SPELLS_WAVE));
+        assert_eq!(cat["wave_masks"]["0"], json!("0x0"));
+        assert_eq!(cat["wave_masks"]["6"], json!("0x3fffffffffff"));
+
+        let spells = cat["spells"].as_array().expect("spells array");
+        assert_eq!(spells.len(), NUM_SPELLS);
+        let mut seen_ids = HashSet::new();
+        for (i, item) in spells.iter().enumerate() {
+            let meta = &SPELL_META[i];
+            assert_eq!(item["id"], json!(i));
+            assert_eq!(item["name"], json!(meta.name));
+            assert_eq!(item["cost"], json!(meta.cost));
+            assert_eq!(item["cantrip"], json!(meta.cantrip));
+            assert_eq!(item["duration"], json!(meta.duration));
+            assert_eq!(item["banner"], json!(meta.banner));
+            assert_eq!(item["deck_count"], json!(meta.copies));
+            assert!(!item["display_name"].as_str().unwrap_or("").is_empty());
+            assert!(!item["target_mode"].as_str().unwrap_or("").is_empty());
+            assert!(!item["description"].as_str().unwrap_or("").is_empty());
+            let wave = item["wave"].as_u64().expect("wave u64");
+            assert!((1..=u64::from(MAX_SPELLS_WAVE)).contains(&wave));
+            assert!(seen_ids.insert(i));
+        }
+
+        let necros = cat["necros"].as_array().expect("necros array");
+        assert_eq!(necros.len(), NECRO_CATALOG_WAVE3.len());
+        let necro_names: Vec<&str> = necros
+            .iter()
+            .filter_map(|n| n["name"].as_str())
+            .collect();
+        assert!(necro_names.contains(&"mana"));
+        assert!(necro_names.contains(&"terrain"));
+        let mana_necro = necros.iter().find(|n| n["name"] == json!("mana")).unwrap();
+        assert_eq!(mana_necro["inf_mana"], json!(true));
+        assert_eq!(mana_necro["min_wave"], json!(1));
+        let terrain_necro = necros
+            .iter()
+            .find(|n| n["name"] == json!("terrain"))
+            .unwrap();
+        assert_eq!(terrain_necro["min_wave"], json!(3));
+        assert_eq!(
+            terrain_necro["terrain_spawn"].as_array().unwrap().len(),
+            NUM_TERRAINS
+        );
+
+        let terrains = cat["terrains"].as_array().expect("terrains array");
+        assert_eq!(terrains.len(), NUM_TERRAINS);
+
+        let stages = cat["lattice_stages"].as_array().expect("lattice_stages");
+        for expected in [
+            "fates",
+            "combat_spells",
+            "moves",
+            "spawns",
+            "post_combat_board",
+            "end_durations",
+            "card_settlement",
+            "pick_necro",
+            "complete",
+        ] {
+            assert!(
+                stages.iter().any(|s| s == &json!(expected)),
+                "missing stage {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_game_wave6_with_wave3_roster_and_9_necros_and_validation() {
+        let q = HashMap::from([
+            ("spells_wave".to_string(), "6".to_string()),
+            ("seed".to_string(), "4242".to_string()),
+            ("bid".to_string(), "2".to_string()),
+            ("points_to_win".to_string(), "2".to_string()),
+            ("roster".to_string(), "classic".to_string()),
+            ("necro0".to_string(), "mana".to_string()),
+            ("necro1".to_string(), "terrain".to_string()),
+            ("adv_necro_sel".to_string(), "1".to_string()),
+        ]);
+        let resp = handle("/new", &q).expect("/new wave 6 ok");
+        assert_eq!(resp["board_n"], json!(N));
+        assert_eq!(resp["spells_wave"], json!(6));
+        assert_eq!(resp["seed"], json!(4242));
+
+        let hex_state = resp["state"].as_str().expect("state hex");
+        let decoded = Minions::decode_state(&unhex(hex_state).unwrap()).expect("decode V8 state");
+        assert!(decoded.spells_enabled);
+        assert_eq!(decoded.necros[0], NECRO_MANA);
+        assert_eq!(decoded.necros[1], NECRO_TERRAIN);
+        assert_eq!(decoded.money, [0, 2]);
+        assert_eq!(decoded.points_to_win, 2);
+        assert!(decoded.adv_necro_sel);
+
+        let sj = &resp["state_json"];
+        assert_eq!(sj["spells_enabled"], json!(true));
+        assert_eq!(sj["spells_wave"], json!(6));
+        assert_eq!(sj["necros"][0]["name"], json!("mana"));
+        assert_eq!(sj["necros"][0]["inf_mana"], json!(true));
+        assert_eq!(sj["necros"][1]["name"], json!("terrain"));
+        assert_eq!(
+            sj["necros"][1]["terrain_spawn"].as_array().unwrap().len(),
+            NUM_TERRAINS
+        );
+
+        // Wave-3+ classic roster upgrades Ghost with ward + Flood terrain_spawn.
+        let ghost = sj["roster"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["unit_id"] == json!(Unit::GHOST.0))
+            .expect("ghost in roster");
+        assert_eq!(ghost["ward"], json!(1));
+        assert_eq!(ghost["terrain_spawn"], json!(["flood"]));
+
+        // Zero-leak by default (`reveal=false`).
+        let sp = &sj["spells"];
+        assert_eq!(sp["active_mask"], json!("0x3fffffffffff"));
+        assert_eq!(sp["offer_pending"], json!(true));
+        assert_eq!(sp["reveal"], json!(false));
+        assert!(sp["opp_spell_hand"].is_null());
+        assert!(sp["hands"].is_null());
+        assert!(sp["spell_deck_counts"].is_null());
+        assert_eq!(sp["spell_hand"].as_array().unwrap().len(), 1);
+        assert_eq!(sp["spell_offer"].as_array().unwrap().len(), 2);
+
+        // Reveal=1 exposes omniscient deck/hand counts for analysis.
+        let st_rev = handle(
+            "/state",
+            &HashMap::from([
+                ("state".to_string(), hex_state.to_string()),
+                ("reveal".to_string(), "1".to_string()),
+            ]),
+        )
+        .expect("/state reveal=1 ok");
+        assert_eq!(st_rev["spells"]["reveal"], json!(true));
+        assert!(st_rev["spells"]["opp_spell_hand"].is_array());
+        assert!(st_rev["spells"]["hands"].is_array());
+        assert_eq!(
+            st_rev["spells"]["spell_deck_counts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            NUM_SPELLS
+        );
+
+        // Validation guards: bad wave and wave-gated necros fail cleanly.
+        assert!(handle(
+            "/new",
+            &HashMap::from([("spells_wave".to_string(), "7".to_string())])
+        )
+        .is_err());
+        assert!(handle(
+            "/new",
+            &HashMap::from([
+                ("spells_wave".to_string(), "2".to_string()),
+                ("necro0".to_string(), "terrain".to_string()),
+            ])
+        )
+        .is_err());
+        assert!(handle(
+            "/new",
+            &HashMap::from([
+                ("spells_wave".to_string(), "0".to_string()),
+                ("necro1".to_string(), "mana".to_string()),
+            ])
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn full46_state_json_serializes_terrains_blockades_durations_and_mana_debt() {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_TERRAIN, NECRO_MANA]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.turn = 3;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+
+        let c_n0 = idx(1, 1);
+        let c_g0 = idx(2, 1);
+        let c_n1 = idx(5, 5);
+        let c_e1 = idx(3, 2);
+        s.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[c_g0 as usize] = encode_cell(0, Unit::GHOST);
+        s.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[c_e1 as usize] = encode_cell(1, Unit::SERPENT);
+
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 777);
+        sp.mana = -2;
+        sp.mana_drains = [1, 2];
+        sp.repeat_spell = true;
+        sp.terrains[TerrainKind::Firestorm.index()] = idx(0, 2);
+        sp.terrains[TerrainKind::Earthquake.index()] = idx(4, 3);
+        sp.blockades[0] |= bit(idx(1, 2));
+        sp.blockades[1] |= bit(idx(4, 4));
+        sp.turn_spawn_grant |= bit(c_g0);
+        sp.push_spawn_grant(c_g0, 2);
+        sp.crit_stacks[c_e1 as usize] = 2;
+        sp.force_backed |= bit(c_e1);
+
+        let g0_base = s.stats_for(0, Unit::GHOST);
+        sp.unit_durs[c_g0 as usize].apply_spell(&g0_base, SpellId::Protection);
+        sp.unit_durs[c_g0 as usize].apply_spell(&g0_base, SpellId::Shield);
+        sp.unit_durs[c_g0 as usize].apply_spell(&g0_base, SpellId::Persistent);
+        sp.unit_durs[c_g0 as usize].apply_spell(&g0_base, SpellId::Taunt);
+        sp.unit_durs[c_g0 as usize].apply_spell(&g0_base, SpellId::Sticky);
+        sp.unit_durs[c_g0 as usize].apply_spell(&g0_base, SpellId::Absorb);
+        sp.unit_durs[c_g0 as usize].apply_spell(&g0_base, SpellId::Undying);
+        sp.unit_durs[c_g0 as usize].apply_spell(&g0_base, SpellId::SoulCatcher);
+
+        let e1_base = s.stats_for(1, Unit::SERPENT);
+        sp.unit_durs[c_e1 as usize].apply_spell(&e1_base, SpellId::Weaken);
+        sp.unit_durs[c_e1 as usize].apply_spell(&e1_base, SpellId::Lumbering);
+        sp.unit_durs[c_e1 as usize].apply_spell(&e1_base, SpellId::Shackle);
+        sp.unit_durs[c_e1 as usize].apply_spell(&e1_base, SpellId::WingClip);
+        sp.unit_durs[c_e1 as usize].apply_spell(&e1_base, SpellId::ImpendingDoom);
+        sp.refresh_has_any_dur();
+
+        {
+            let cold = sp.cold_mut();
+            cold.hands[0][SpellId::ManaWell.index()] = 1;
+            cold.hands[1][SpellId::Fester.index()] = 2;
+            cold.pub_spent[SpellId::Shield.index()] = 3;
+            cold.offered = Some((SpellId::Shield, SpellId::Stumble));
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s = s.with_necros([NECRO_TERRAIN, NECRO_MANA]);
+
+        let resp = handle(
+            "/state",
+            &HashMap::from([("state".to_string(), board_hex(&s))]),
+        )
+        .expect("/state ok");
+
+        let spj = &resp["spells"];
+        assert_eq!(spj["mana"], json!(-2));
+        assert_eq!(spj["mana_debt"], json!(2));
+        assert_eq!(spj["mana_drains"], json!([1, 2]));
+        assert_eq!(spj["opp_hand_count"], json!(2));
+        assert_eq!(spj["discard_total"], json!(3));
+        assert_eq!(spj["offer_pending"], json!(true));
+        assert_eq!(spj["offer_must_pick"], json!(false));
+        assert_eq!(spj["terrains"].as_array().unwrap().len(), 2);
+        assert_eq!(spj["blockades"].as_array().unwrap().len(), 2);
+        assert_eq!(spj["durations"].as_array().unwrap().len(), 2);
+
+        let pieces = resp["pieces"].as_array().unwrap();
+        let g0_piece = pieces
+            .iter()
+            .find(|p| p["cell"] == json!(c_g0))
+            .expect("g0 piece");
+        let g0_dur = &g0_piece["duration"];
+        assert_eq!(g0_dur["def_shift"], json!(1));
+        assert_eq!(g0_dur["ward_bonus"], json!(1));
+        assert_eq!(g0_dur["persistent"], json!(true));
+        assert_eq!(g0_dur["taunt"], json!(true));
+        assert_eq!(g0_dur["sticky"], json!(true));
+        assert_eq!(g0_dur["undying"], json!(true));
+        assert_eq!(g0_dur["absorb"], json!(1));
+        assert_eq!(g0_dur["soul_catcher"], json!(1));
+        assert_eq!(g0_dur["banner_count"], json!(5));
+
+        let e1_piece = pieces
+            .iter()
+            .find(|p| p["cell"] == json!(c_e1))
+            .expect("e1 piece");
+        let e1_dur = &e1_piece["duration"];
+        assert_eq!(e1_dur["lumbering"], json!(true));
+        assert_eq!(e1_dur["shackle"], json!(true));
+        assert_eq!(e1_dur["wing_clip"], json!(true));
+        assert_eq!(e1_dur["impending_doom"], json!(1));
+        assert_eq!(e1_piece["effective_stats"]["flying"], json!(false));
+        assert_eq!(e1_piece["effective_stats"]["speed"], json!(1));
+        assert_eq!(e1_piece["effective_stats"]["lumbering"], json!(true));
+    }
+
+    #[test]
+    fn interactive_spell_legal_and_apply_flow() {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_TERRAIN, NECRO_MANA]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+
+        let c_n0 = idx(1, 1);
+        let c_z0 = idx(2, 1);
+        let c_n1 = idx(5, 5);
+        s.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[c_z0 as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 555);
+        sp.mana = 2;
+        {
+            let cold = sp.cold_mut();
+            cold.hands[0][SpellId::ManaWell.index()] = 1;
+            cold.hands[0][SpellId::Shield.index()] = 1;
+            cold.hands[0][SpellId::Firestorm.index()] = 1;
+            cold.hands[0][SpellId::Terraform.index()] = 1;
+            cold.offered = Some((SpellId::Shield, SpellId::Stumble));
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s = s.with_necros([NECRO_TERRAIN, NECRO_MANA]);
+
+        let mut cur_hex = board_hex(&s);
+        let legal0 = handle(
+            "/legal",
+            &HashMap::from([
+                ("state".to_string(), cur_hex.clone()),
+                ("include_state".to_string(), "1".to_string()),
+            ]),
+        )
+        .expect("/legal ok");
+        assert_eq!(legal0["spells_enabled"], json!(true));
+        assert_eq!(legal0["offer_pending"], json!(true));
+        assert!(legal0["state_json"].is_object());
+        let moves0 = legal0["moves"].as_array().unwrap();
+
+        // Cast ManaWell -> sets mana_well_used=true.
+        let mv_well = moves0
+            .iter()
+            .find(|m| m["type"] == json!("cast_spell") && m["spell"] == json!("mana_well"))
+            .expect("mana_well legal");
+        assert_eq!(mv_well["spell_id"], json!(SpellId::ManaWell as u8));
+        assert!(mv_well["target"].is_null());
+        let app1 = handle(
+            "/apply",
+            &HashMap::from([
+                ("state".to_string(), cur_hex),
+                ("mv".to_string(), mv_well["mv_hex"].as_str().unwrap().to_string()),
+            ]),
+        )
+        .expect("/apply mana_well ok");
+        assert_eq!(app1["state_json"]["spells"]["mana_well_used"], json!(true));
+        assert_eq!(app1["state_json"]["spells"]["inf_mana"], json!(true));
+        cur_hex = app1["state"].as_str().unwrap().to_string();
+
+        // Cast Shield on friendly Zombie -> duration appears in state_json.
+        let legal1 = handle("/legal", &HashMap::from([("state".to_string(), cur_hex.clone())]))
+            .expect("/legal 1 ok");
+        let mv_shield = legal1["moves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| {
+                m["type"] == json!("cast_spell")
+                    && m["spell"] == json!("shield")
+                    && m["target"] == json!(cell_name(c_z0))
+            })
+            .expect("shield@z0 legal");
+        let app2 = handle(
+            "/apply",
+            &HashMap::from([
+                ("state".to_string(), cur_hex),
+                (
+                    "mv".to_string(),
+                    mv_shield["mv_hex"].as_str().unwrap().to_string(),
+                ),
+            ]),
+        )
+        .expect("/apply shield ok");
+        assert_eq!(
+            app2["state_json"]["spells"]["durations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        cur_hex = app2["state"].as_str().unwrap().to_string();
+
+        // Cast Terraform (3-arg spell) and verify terrain appears + label shows terrain name.
+        let legal2 = handle("/legal", &HashMap::from([("state".to_string(), cur_hex.clone())]))
+            .expect("/legal 2 ok");
+        let mv_tf = legal2["moves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["type"] == json!("cast_spell3") && m["spell"] == json!("terraform"))
+            .expect("terraform legal");
+        assert!(mv_tf["terrain"].as_str().is_some());
+        let app3 = handle(
+            "/apply",
+            &HashMap::from([
+                ("state".to_string(), cur_hex),
+                ("mv".to_string(), mv_tf["mv_hex"].as_str().unwrap().to_string()),
+            ]),
+        )
+        .expect("/apply terraform ok");
+        assert_eq!(
+            app3["state_json"]["spells"]["terrains"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        cur_hex = app3["state"].as_str().unwrap().to_string();
+
+        // Advance to PHASE_SPAWN: distinct offer blocks EndPhase until PickSpell is chosen.
+        let legal3 = handle("/legal", &HashMap::from([("state".to_string(), cur_hex.clone())]))
+            .expect("/legal 3 ok");
+        let mv_end = legal3["moves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["type"] == json!("end_phase"))
+            .expect("end_phase to spawn");
+        let app4 = handle(
+            "/apply",
+            &HashMap::from([
+                ("state".to_string(), cur_hex),
+                ("mv".to_string(), mv_end["mv_hex"].as_str().unwrap().to_string()),
+            ]),
+        )
+        .expect("/apply end_phase ok");
+        assert_eq!(app4["phase"], json!(PHASE_SPAWN));
+        cur_hex = app4["state"].as_str().unwrap().to_string();
+
+        let legal4 = handle("/legal", &HashMap::from([("state".to_string(), cur_hex.clone())]))
+            .expect("/legal spawn ok");
+        assert_eq!(legal4["offer_must_pick"], json!(true));
+        let moves4 = legal4["moves"].as_array().unwrap();
+        assert!(
+            !moves4.iter().any(|m| m["type"] == json!("end_phase")),
+            "end_phase must be omitted while distinct offer is pending"
+        );
+        let mv_pick = moves4
+            .iter()
+            .find(|m| m["type"] == json!("pick_spell") && m["idx"] == json!(1))
+            .expect("pick_spell idx=1");
+        assert_eq!(mv_pick["spell"], json!("stumble"));
+        assert_eq!(mv_pick["spell_id"], json!(SpellId::Stumble as u8));
+        let app5 = handle(
+            "/apply",
+            &HashMap::from([
+                ("state".to_string(), cur_hex),
+                (
+                    "mv".to_string(),
+                    mv_pick["mv_hex"].as_str().unwrap().to_string(),
+                ),
+            ]),
+        )
+        .expect("/apply pick_spell ok");
+        assert_eq!(app5["state_json"]["spells"]["offer_pending"], json!(false));
+        assert_eq!(
+            app5["state_json"]["spells"]["spell_hand_counts"][SpellId::Stumble.index()],
+            json!(1)
+        );
+    }
+
+    #[test]
+    fn pimc_spells_det_k_search_and_lat_node_spell_stages_no_panic() {
+        let mut s = MinionsState::with_bid(0).with_spells_wave(6, 0xFACE_0006);
+        let mut params = T1Params::default();
+        params.pw_c = 4.0;
+        params.pw_alpha = 0.5;
+        let b = Budget {
+            n1: 12,
+            secs: 0.0,
+            inflight: 2,
+        };
+        let mut search =
+            run_search_with_eval(&DummyEval, &s, b, params, 2, true, false).expect("pimc search");
+        assert_eq!(search.det_k, 2);
+        assert!(search.det_chosen.is_some());
+        assert!(search.det_value.is_some());
+        assert!(search
+            .det_candidates
+            .as_ref()
+            .is_some_and(|c| !c.is_empty()));
+
+        // `t1_node_opts` exposes spells_enabled, spells_wave, and mover-observable spell state.
+        let t1_v = t1_node_opts(&search, 0, u32::MAX, false).expect("t1_node_opts");
+        assert_eq!(t1_v["spells_enabled"], json!(true));
+        assert_eq!(t1_v["spells_wave"], json!(6));
+        assert_eq!(t1_v["spells_det_k"], json!(2));
+        assert!(t1_v["spells"]["opp_spell_hand"].is_null());
+
+        // Inspect EVERY lattice node in root's lattice: no panics on any spell stage or NO_CELL/SpellId!
+        let n_lat_nodes = search
+            .t
+            .as_ref()
+            .unwrap()
+            .nodes[0]
+            .lattice
+            .as_ref()
+            .map_or(0, |l| l.nodes.len());
+        assert!(n_lat_nodes > 0, "expected root lattice nodes");
+        for nid in 0..n_lat_nodes as u32 {
+            let lv = lat_node(&mut search, 0, nid).expect("lat_node ok");
+            assert_eq!(lv["spells_enabled"], json!(true));
+            assert_eq!(lv["spells_wave"], json!(6));
+            if lv["stage"] == json!("card_settlement") {
+                for kid in lv["kids"].as_array().unwrap() {
+                    assert!(
+                        kid["cell"].is_null(),
+                        "card_settlement kid cell must be null: {kid}"
+                    );
+                }
+            }
+        }
+
+        // `plan_json_with_eval_opts` realizes the PIMC turn legally onto ground-truth `s`.
+        let planned =
+            plan_json_with_eval_opts(&search, Some(&DummyEval), false).expect("plan_json pimc");
+        assert_eq!(planned["spells_det_k"], json!(2));
+        assert!(planned["post_state_json"]["spells_enabled"] == json!(true));
+        let acts = planned["actions"].as_array().unwrap();
+        assert!(!acts.is_empty());
+        for a in acts {
+            let mv = Minions::decode_move(&unhex(a["mv_hex"].as_str().unwrap()).unwrap()).unwrap();
+            assert!(Minions::is_legal(&s, &mv), "illegal PIMC move {mv}");
+            s = Minions::apply(&s, &mv);
+        }
+        assert_eq!(board_hex(&s), planned["post_board"].as_str().unwrap());
+    }
+
+    #[test]
+    fn net_meta_detects_legacy_wave1_and_full46_capabilities() {
+        let legacy = NetMeta {
+            dir: "nets/legacy".to_string(),
+            n_scalars: 22,
+            lv_slots: 67,
+            d_unit: 15,
+            sparse_planes: 26,
+            arb_roster: true,
+            arb_folded: true,
+            per_side_necro: true,
+        }
+        .to_json();
+        assert_eq!(legacy["spells_capable"], json!(false));
+        assert_eq!(legacy["full46_capable"], json!(false));
+        assert_eq!(legacy["dur21"], json!(false));
+        assert_eq!(legacy["flags8"], json!(false));
+
+        let wave1 = NetMeta {
+            dir: "nets/w1".to_string(),
+            n_scalars: 50,
+            lv_slots: 98,
+            d_unit: 16,
+            sparse_planes: 26,
+            arb_roster: true,
+            arb_folded: true,
+            per_side_necro: true,
+        }
+        .to_json();
+        assert_eq!(wave1["spells_capable"], json!(true));
+        assert_eq!(wave1["full46_capable"], json!(false));
+        assert_eq!(wave1["dur21"], json!(false));
+        assert_eq!(wave1["flags8"], json!(false));
+
+        let full46 = NetMeta {
+            dir: "nets/gens0".to_string(),
+            n_scalars: 50,
+            lv_slots: 104,
+            d_unit: 20,
+            sparse_planes: 26,
+            arb_roster: true,
+            arb_folded: true,
+            per_side_necro: true,
+        }
+        .to_json();
+        assert_eq!(full46["spells_capable"], json!(true));
+        assert_eq!(full46["full46_capable"], json!(true));
+        assert_eq!(full46["dur21"], json!(true));
+        assert_eq!(full46["flags8"], json!(true));
+    }
+
+    #[test]
+    fn legal_endpoint_omits_resign_and_exile_when_necro_pick_pending() {
+        let s = MinionsState::with_bid(0)
+            .with_points_to_win(2)
+            .with_adv_necro_sel(true)
+            .with_necro_pick_pending([true, true]);
+        let resp = handle(
+            "/legal",
+            &HashMap::from([("state".to_string(), board_hex(&s))]),
+        )
+        .expect("/legal necro_pick_pending ok");
+        let moves = resp["moves"].as_array().unwrap();
+        assert!(!moves.is_empty());
+        assert!(
+            moves.iter().all(|m| m["type"] == json!("pick_necro")),
+            "only pick_necro moves must be emitted when necro_pick_pending: {moves:?}"
+        );
+        let _: Value = resp;
     }
 }
