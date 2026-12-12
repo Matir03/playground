@@ -561,6 +561,22 @@ export LATGEN_MEM=${LATGEN_MEM:-0}
 export MIMALLOC_PURGE_DELAY=${MIMALLOC_PURGE_DELAY:-10}
 export CUDA_CACHE_MAXSIZE=${CUDA_CACHE_MAXSIZE:-2147483648}
 
+_reject_board10_path() {
+  local label=$1 p=$2 rp
+  [ -n "$p" ] || return 0
+  rp=$(realpath -m -- "$p" 2>/dev/null || echo "$p")
+  case "$rp" in
+    /home/matir/playground/data/models/minions/board10|/home/matir/playground/data/models/minions/board10/*)
+      echo "ERROR: $label ($p -> $rp) must not target live data/models/minions/board10" >&2
+      exit 1
+      ;;
+  esac
+}
+_reject_board10_path D "$D"
+_reject_board10_path TMPDIR "$TMPDIR"
+_reject_board10_path OPENINGS_FILE "$OPENINGS_FILE"
+_reject_board10_path CARRYOVER_FILE "$CARRYOVER_FILE"
+
 mkdir -p "$D/data" "$D/nets" "$D/explorer" "$TMPDIR"
 
 # Single-instance guard so two board10_spells cycles can never collide on GPU or state files

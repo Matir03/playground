@@ -8,6 +8,13 @@ cd /home/matir/playground
 
 D=${D:-data/models/minions/board10_spells}
 S=${S:-scripts/minions/board10_spells}
+_rp=$(realpath -m -- "$D" 2>/dev/null || echo "$D")
+case "$_rp" in
+  /home/matir/playground/data/models/minions/board10|/home/matir/playground/data/models/minions/board10/*)
+    echo "ERROR: D ($D -> $_rp) must not target live data/models/minions/board10" >&2
+    exit 1
+    ;;
+esac
 mkdir -p "$D"
 
 if ps -eo args | grep -qE "^bash ($S|$D)/cycle\.sh"; then

@@ -18,6 +18,17 @@ SPELLS_DET_K=${SPELLS_DET_K:-${SPELL_DETS_EVAL:-4}}
 OOM_ADJ=${OOM_ADJ:-300}
 export TMPDIR="${TMPDIR:-$D/tmp}"
 
+for _kv in "D:$D" "TMPDIR:$TMPDIR"; do
+  _k=${_kv%%:*} _v=${_kv#*:}
+  _rp=$(realpath -m -- "$_v" 2>/dev/null || echo "$_v")
+  case "$_rp" in
+    /home/matir/playground/data/models/minions/board10|/home/matir/playground/data/models/minions/board10/*)
+      echo "ERROR: $_k ($_v -> $_rp) must not target live data/models/minions/board10" >&2
+      exit 1
+      ;;
+  esac
+done
+
 if [ -f scripts/ort-env.sh ] && [ -z "${ORT_DYLIB_PATH:-}" ]; then
   # shellcheck disable=SC1091
   source scripts/ort-env.sh > /dev/null
