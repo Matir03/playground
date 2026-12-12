@@ -43,17 +43,19 @@ use crate::latgen::{
     lattice_bid_on_map_cap, parse_necro_mix, pick_ordinal, sample_necro_mix_for_wave,
     NecroMixRegime,
 };
-use crate::lattice::{ExpandReq, Kind, Lattice, LatticeEval, Need};
-use crate::lattice_ui::{board_hex, turn_label_node};
+use crate::lattice::{
+    necro_kill, set_nnue_walk_tl, set_spawn_inherit_tl, ExpandReq, Kind, Lattice, LatticeEval, Need,
+};
+use crate::lattice_ui::{board_hex, turn_label, turn_label_node};
 use crate::lview::NET_SLOTS;
 use crate::map::{generate_random_map, StandardMap, DEFAULT_GRAVEYARD_BB, STANDARD_MAPS};
 use crate::selfplay::random_opening_on_map;
 use crate::spells::MAX_SPELLS_WAVE;
 use crate::steps::{
-    exact_sat_fallback_count, finish_moves_fail_count, Stage, StepState, View, MAX_ACTIVE,
-    N_SCALARS, N_SCALARS_S16,
+    exact_sat_fallback_count, finish_moves_fail_count, set_dp_tl, set_no_handoff_tl, Stage,
+    StepState, View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16,
 };
-use crate::tier1::{SpecialTurn, T1Params, Tier1};
+use crate::tier1::{set_t1_nnue_tl, SpecialTurn, T1Params, Tier1};
 use crate::turn::{realize, TurnSpec};
 use crate::units::{
     asym4_kw_vs_rg_roster, classic_roster, sample_roster, sample_roster_for_wave, NecroSpec,
@@ -2186,31 +2188,32 @@ pub fn lattice_turn(
 /// [`lattice_turn`], and (when match games are logged) its root search and
 /// the turn played, for the explorer.
 pub fn lattice_turn_logged(
-    real: &crate::game::MinionsState,
+    real: &MinionsState,
     lp: &LatticePlay,
     salt: u64,
-) -> anyhow::Result<(crate::game::MinionsState, Option<serde_json::Value>)> {
+) -> Result<(MinionsState, Option<Value>)> {
     let start = StepState::begin(real, salt);
     // This player's hand-off setting for everything below on this thread (2026-11-04: it leaked from the other player).
-    crate::steps::set_no_handoff_tl(lp.params.no_handoff);
-    crate::steps::set_dp_tl(lp.params.dp);
-    crate::lattice::set_spawn_inherit_tl(lp.params.spawn_inherit);
-    crate::lattice::set_nnue_walk_tl(lp.params.nnue_walk);
-    crate::tier1::set_t1_nnue_tl(lp.params.t1_nnue);
-    if real.spells_enabled {
-        return lattice_turn_spells_det(real, lp, salt);
-    }
-    // The mover kills the enemy necromancer: that ends the game.
+    set_no_handoff_tl(lp.params.no_handoff);
+    set_dp_tl(lp.params.dp);
+    set_spawn_inherit_tl(lp.params.spawn_inherit);
+    set_nnue_walk_tl(lp.params.nnue_walk);
+    set_t1_nnue_tl(lp.params.t1_nnue);
+    // The mover kills the enemy necromancer: that ends the game immediately in the mover's own
+    // Attack phase using only visible board + mover's hand (100% zero-leak for Spell Era too).
     if !start.is_terminal() {
-        if let Ok(end) = crate::lattice::necro_kill(&start) {
+        if let Ok(end) = necro_kill(&start) {
             let log = match_logging().then(|| {
-                serde_json::json!({
+                json!({
                     "necro_kill": true,
-                    "played": crate::lattice_ui::turn_label(&start, &end),
+                    "played": turn_label(&start, &end),
                 })
             });
             return Ok((end.real_base(), log));
         }
+    }
+    if real.spells_enabled {
+        return lattice_turn_spells_det(real, lp, salt);
     }
     if let Some(cc) = &lp.cheap {
         match crate::cheap::search(&start, cc, lp.eval.as_ref(), lp.n1, lp.inflight) {
@@ -4404,8 +4407,8 @@ mod rmap_match_tests {
     use super::{
         build_match_start, build_match_start_screened, build_starts_parallel,
         eval_roster_for_pair, eval_roster_for_pair_wave, eval_roster_label, lattice_even_bid,
-        lattice_even_bid_with_val, parse_eval_necros, parse_eval_rosters, plan_pair_maps,
-        plan_pair_necros, plan_pair_rosters, play_match, play_match_with_rosters,
+        lattice_even_bid_with_val, lattice_turn_logged, parse_eval_necros, parse_eval_rosters,
+        plan_pair_maps, plan_pair_necros, plan_pair_rosters, play_match, play_match_with_rosters,
         play_match_with_rosters_necros_screened, play_match_with_rosters_screened,
         resolve_bid_on_map_state_wave, resolve_match_start, short_opening_from,
         stamp_opening_turn_cap_wave, with_money_bid, EvalScreenConfig, LatticePlay, MatchStart,
@@ -4413,19 +4416,19 @@ mod rmap_match_tests {
     };
     use crate::bfs::{Evaluator, Params};
     use crate::bitboard::{cells, Bb};
-    use crate::game::{MinionsState, MAX_TURNS};
+    use crate::game::{encode_cell, MinionsState, MAX_TURNS};
     use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut};
     #[cfg(feature = "board10")]
     use crate::map::STANDARD_MAPS;
-    use crate::map::DEFAULT_GRAVEYARD_BB;
+    use crate::map::{idx, DEFAULT_GRAVEYARD_BB, NUM_CELLS};
     use crate::spells::{
         multiset_total, FULL_46_SPELL_MASK, WAVE1_SPELL_MASK, WAVE3_SPELL_MASK,
     };
     use crate::steps::{StepState, View};
     use crate::tier1::T1Params;
     use crate::units::{
-        RosterKind, TerrainKind, NECRO_ARCANE, NECRO_BASIC, NECRO_CATALOG_WAVE3, NECRO_DEADLY,
-        NECRO_FLURRY, NECRO_MANA, NECRO_TERRAIN, NECRO_ZOMBIE,
+        RosterKind, TerrainKind, Unit, NECRO_ARCANE, NECRO_BASIC, NECRO_CATALOG_WAVE3,
+        NECRO_DEADLY, NECRO_FLURRY, NECRO_MANA, NECRO_TERRAIN, NECRO_ZOMBIE,
     };
 
     /// Deterministic map-sensitive evaluator whose even-bid point depends on the graveyard layout
@@ -5526,5 +5529,61 @@ mod rmap_match_tests {
         let opened_sp6 = opened6.spells.as_deref().unwrap();
         assert_eq!(opened_sp6.cold.active_mask, FULL_46_SPELL_MASK);
         assert!(opened_sp6.cold.check_conservation());
+    }
+
+    #[test]
+    fn lattice_turn_logged_handles_spell_enabled_ptw1_necro_kill() {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_points_to_win(1)
+            .with_spells_wave(6, 0xDEAD_BEEF_0103);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.cells[idx(3, 3) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(3, 4) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[idx(4, 3) as usize] = encode_cell(0, Unit::WARG);
+        s.set_damage_on(idx(3, 4), 5);
+
+        let mut params = T1Params::default();
+        params.spells_det_k = 4;
+        struct DummyLatEval;
+        impl LatticeEval for DummyLatEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let exps = reqs
+                    .iter()
+                    .map(|r| ExpandOut {
+                        logits: vec![0.0; r.slots.len()],
+                        values: vec![0.5; r.slots.len()],
+                        value: 0.5,
+                        energy: 0.0,
+                        trunk: None,
+                    })
+                    .collect();
+                let vals = states
+                    .iter()
+                    .map(|_| ValueOut {
+                        v: 0.5,
+                        trunk: None,
+                    })
+                    .collect();
+                Ok((exps, vals))
+            }
+        }
+        let lp = LatticePlay {
+            eval: Arc::new(DummyLatEval),
+            n1: 16,
+            inflight: 1,
+            params,
+            secs: 0.0,
+            cheap: None,
+        };
+        let (next, _) = lattice_turn_logged(&s, &lp, 42)
+            .expect("ptw=1 spell-enabled immediate necro_kill must succeed without error");
+        assert_eq!(next.winner, 1, "side 0 must win immediately via necro_kill");
     }
 }

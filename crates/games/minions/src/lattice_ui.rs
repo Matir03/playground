@@ -466,7 +466,24 @@ fn run_search_with_eval(
     let inflight = b.inflight.max(1);
     let deadline = (b.secs > 0.0).then(|| t0 + Duration::from_secs_f64(b.secs));
 
-    if real.spells_enabled && use_det && k > 1 {
+    let direct_kill = {
+        let kill_real = if real.spells_enabled && use_det {
+            let det_seed = salt ^ 0x9E37_79B9_7F4A_7C15;
+            real.determinize_for_mover(det_seed)
+        } else {
+            real.clone()
+        };
+        let st0 = StepState::begin(&kill_real, salt);
+        if st0.is_terminal() {
+            None
+        } else {
+            necro_kill(&st0).ok()
+        }
+    };
+
+    if let Some(end) = direct_kill {
+        s.kill = Some(end);
+    } else if real.spells_enabled && use_det && k > 1 {
         let n_each = if b.secs > 0.0 {
             n1
         } else {
@@ -738,7 +755,7 @@ fn run_search_with_eval(
             real.clone()
         };
         let start = StepState::begin(&search_real, salt);
-        let kill = if start.is_terminal() || real.spells_enabled {
+        let kill = if start.is_terminal() {
             None
         } else {
             necro_kill(&start).ok()
@@ -910,7 +927,7 @@ fn deep_search(i: usize) -> Result<Arc<Mutex<Search>>> {
     let real = s0.real_base();
     let start = StepState::begin(&real, pick_salt(run.seed, i as u64));
     ensure!(
-        !start.is_terminal() && (real.spells_enabled || necro_kill(&start).is_err()),
+        !start.is_terminal() && necro_kill(&start).is_err(),
         "position {i} has no search (terminal or a necromancer kill)"
     );
     let play = seat()?;
@@ -5605,5 +5622,44 @@ mod spell_ui_tests {
             "only pick_necro moves must be emitted when necro_pick_pending: {moves:?}"
         );
         let _: Value = resp;
+    }
+
+    #[test]
+    fn search_handles_spell_enabled_ptw1_necro_kill_for_det_k4_and_k1() {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_points_to_win(1)
+            .with_spells_wave(6, 0xDEAD_BEEF_0105);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.cells[idx(3, 3) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(3, 4) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[idx(4, 3) as usize] = encode_cell(0, Unit::WARG);
+        s.set_damage_on(idx(3, 4), 5);
+
+        let budget = Budget {
+            n1: 16,
+            secs: 0.0,
+            inflight: 1,
+        };
+        let params = T1Params::default();
+        for &(det_k, use_det) in &[(4usize, true), (1usize, true), (1usize, false)] {
+            let srch = run_search_with_eval(
+                &DummyEval,
+                &s,
+                budget,
+                params.clone(),
+                det_k,
+                use_det,
+                false,
+            )
+            .expect("spell-enabled ptw=1 necro_kill search must succeed");
+            assert!(
+                srch.kill.is_some(),
+                "det_k={det_k} use_det={use_det}: immediate ptw=1 spell necro_kill must populate Search::kill"
+            );
+            assert_eq!(srch.kill.as_ref().unwrap().real_base().winner, 1);
+        }
     }
 }

@@ -78,8 +78,8 @@ use crate::game::{
 use crate::map::{cell_name, dist, rot, NO_CELL, NUM_CELLS};
 use crate::pcb::{pcb_enumerate_pareto, pcb_realize_to_moves, PcbCtx, PcbRealization};
 use crate::sat::{
-    enumerate_combat_pareto, has_combat_spells, populate_combat_spell_spec, verify as sat_verify,
-    Fix, SatResult, TurnSat,
+    enumerate_combat_pareto, has_combat_spells, populate_combat_spell_spec, spell_sat_complete,
+    verify as sat_verify, Fix, SatResult,
 };
 use crate::spells::{
     DurCast, EnemyDisp, PhiEval, SpellId, SpellTurnSpec, TerrainOp, MAX_DUR_CASTS,
@@ -1840,13 +1840,13 @@ fn wants_combat_spells(sp: &SpellTurnSpec) -> bool {
         || combat_cat2a_casts > 0
 }
 
-/// Realize combat using `TurnSat::new_with_spells` / `enumerate_combat_pareto` when `spec`
-/// declares Wave 4/5/6 combat spells (`combat_cards`, `repeat_spent`, `combat_dooms`, or
-/// spell-assisted kills/unsummons that pure-unit combat cannot realize).
+/// Realize combat using cached incremental `spell_sat_complete` (or `enumerate_combat_pareto`
+/// when `allow_pareto` is true to match explicit Wave 4/5/6 declared combat spells).
 fn realize_combat_with_spells_sat(
     base: &MinionsState,
     spec: &TurnSpec,
     allow_exile: bool,
+    allow_pareto: bool,
 ) -> Option<(MinionsState, Vec<MinionsMove>)> {
     if !base.spells_enabled || !has_combat_spells(base) {
         return None;
@@ -1872,66 +1872,66 @@ fn realize_combat_with_spells_sat(
         }
     }
 
-    // Always consult `enumerate_combat_pareto` first (`N3`), matching ONLY combat-phase
-    // `(declared_cards, combat_rep, combat_bounced)` so non-combat `Repeat` / `WildCard` /
-    // `Trap` spends are never stolen in combat!
-    let declared_cards = spec.spells.combat_cards;
-    let (combat_rep, combat_bounced, _) = combat_spell_intent(&spec.spells);
-    let pareto = enumerate_combat_pareto(base, &fixes, allow_exile);
-    let chosen = pareto
-        .iter()
-        .find(|p| {
-            p.combat_cards == declared_cards
-                && p.repeat_spent == combat_rep
-                && p.repeat_bounced_plus1 == combat_bounced
-        })
-        .or_else(|| {
-            if combat_bounced == [0; 2] {
+    // Consult `enumerate_combat_pareto` only when `allow_pareto` is requested (matching explicit
+    // declared `(declared_cards, combat_rep, combat_bounced)` so non-combat spends aren't stolen).
+    if allow_pareto {
+        let declared_cards = spec.spells.combat_cards;
+        let (combat_rep, combat_bounced, _) = combat_spell_intent(&spec.spells);
+        let pareto = enumerate_combat_pareto(base, &fixes, allow_exile);
+        let chosen = pareto
+            .iter()
+            .find(|p| {
+                p.combat_cards == declared_cards
+                    && p.repeat_spent == combat_rep
+                    && p.repeat_bounced_plus1 == combat_bounced
+            })
+            .or_else(|| {
+                if combat_bounced == [0; 2] {
+                    pareto
+                        .iter()
+                        .find(|p| p.combat_cards == declared_cards && p.repeat_spent == combat_rep)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
                 pareto
                     .iter()
-                    .find(|p| p.combat_cards == declared_cards && p.repeat_spent == combat_rep)
-            } else {
-                None
+                    .find(|p| p.combat_cards == declared_cards && p.repeat_spent == 0)
+            })
+            .or_else(|| pareto.first());
+        if let Some(plan) = chosen {
+            let mut s = base.clone();
+            let mut acts = Vec::with_capacity(plan.actions.len() + 1);
+            // Hoist ManaWell first if declared and not already in `plan.actions`.
+            let plan_has_mw = plan.actions.iter().any(|m| {
+                matches!(
+                    m,
+                    MinionsMove::CastSpell {
+                        spell: SpellId::ManaWell,
+                        ..
+                    }
+                )
+            });
+            if spec.spells.use_mana_well != 0 && !plan_has_mw {
+                maybe_hoist_mana_well(&mut s, &spec.spells, None, &mut acts);
             }
-        })
-        .or_else(|| {
-            pareto
-                .iter()
-                .find(|p| p.combat_cards == declared_cards && p.repeat_spent == 0)
-        })
-        .or_else(|| pareto.first());
-    if let Some(plan) = chosen {
-        let mut s = base.clone();
-        let mut acts = Vec::with_capacity(plan.actions.len() + 1);
-        // Hoist ManaWell first if declared and not already in `plan.actions`.
-        let plan_has_mw = plan.actions.iter().any(|m| {
-            matches!(
-                m,
-                MinionsMove::CastSpell {
-                    spell: SpellId::ManaWell,
-                    ..
+            let mut all_ok = true;
+            for &mv in plan.actions.iter() {
+                if !Minions::is_legal(&s, &mv) {
+                    all_ok = false;
+                    break;
                 }
-            )
-        });
-        if spec.spells.use_mana_well != 0 && !plan_has_mw {
-            maybe_hoist_mana_well(&mut s, &spec.spells, None, &mut acts);
-        }
-        let mut all_ok = true;
-        for &mv in plan.actions.iter() {
-            if !Minions::is_legal(&s, &mv) {
-                all_ok = false;
-                break;
+                s = Minions::apply(&s, &mv);
+                acts.push(mv);
             }
-            s = Minions::apply(&s, &mv);
-            acts.push(mv);
-        }
-        if all_ok {
-            return Some((s, acts));
+            if all_ok {
+                return Some((s, acts));
+            }
         }
     }
 
-    let mut sat = TurnSat::new_with_spells(base, allow_exile);
-    if let SatResult::Witness(w, order) = sat.complete(&fixes) {
+    if let SatResult::Witness(w, order) = spell_sat_complete(base, &fixes, allow_exile) {
         if sat_verify(base, &w, &order).is_ok() {
             let mut s = base.clone();
             let mut acts = Vec::with_capacity(order.len() + 1);
@@ -1960,6 +1960,70 @@ fn realize_combat_with_spells_sat(
     None
 }
 
+/// Fast pure-unit (`realize_canonical_into`) combat-only check with ZERO SAT and ZERO `turn_actions`.
+pub(crate) fn attack_part_combat_only_fast(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    allow_exile: bool,
+) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
+    if base.side == 1 {
+        let (s_rot, acts_rot) =
+            attack_part_combat_only_fast(&base.rotated(), &spec.rotated(), allow_exile)?;
+        return Ok((
+            s_rot.rotated(),
+            acts_rot.iter().map(MinionsMove::rotated).collect(),
+        ));
+    }
+    let mut fc = *spec;
+    fc.spawns = [0; NUM_CELLS];
+    fc.spells = SpellTurnSpec::EMPTY;
+    if spec.spells.pcb_mode == 1 {
+        let (combat_mask, _) = combat_mask_with_cspell_relocators(base, spec);
+        for c in 0..NUM_CELLS {
+            if !has(combat_mask, c as u8) {
+                fc.moves[c] = NO_MOVE;
+            }
+        }
+    }
+    if !allow_exile && fc.moves.iter().any(|&k| k == MOVE_EXILE) {
+        return Err("combat exile disallowed");
+    }
+    let start_post_reset = base.post_reset_same_turn;
+    let start_scores = base.scores;
+    let mut fast_acts = Vec::with_capacity(32);
+    let (mut s_fast, out_fast, fid_fast) = realize_canonical_into(base, &fc, true, &mut fast_acts);
+    let fast_reset =
+        (!start_post_reset && s_fast.post_reset_same_turn) || s_fast.scores != start_scores;
+    if s_fast.winner != 0 || fast_reset {
+        return Ok((s_fast, fast_acts));
+    }
+    if fid_fast.done_moves == fid_fast.declared_moves
+        && fid_fast.done_kills == fid_fast.declared_kills
+        && out_fast.targets == fc.targets
+    {
+        if matches!(fast_acts.last(), Some(MinionsMove::EndPhase))
+            && s_fast.phase == PHASE_SPAWN
+            && !s_fast.spawn_locked
+        {
+            fast_acts.pop();
+            s_fast.phase = PHASE_ATTACK;
+            s_fast.ply = s_fast.ply.saturating_sub(1);
+        }
+        return Ok((s_fast, fast_acts));
+    }
+    Err("fast pure-unit combat did not realize")
+}
+
+/// Complete combat-only realization skipping `realize_combat_with_spells_sat` (used when the
+/// caller has already queried cached `spell_sat_complete` or `enumerate_combat_pareto`).
+pub(crate) fn attack_part_combat_only_no_spell_sat(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    allow_exile: bool,
+) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
+    attack_part_combat_only_inner(base, spec, allow_exile, false)
+}
+
 /// Realize only the `(Fates, CombatMoves)` attack phase of `spec` from `base`, stopping
 /// BEFORE the trailing `EndPhase` so `s_cs.phase == PHASE_ATTACK` (unless the enemy
 /// Necromancer was killed / board reset mid-turn, in which case it returns immediately).
@@ -1970,8 +2034,22 @@ pub fn attack_part_combat_only(
     spec: &TurnSpec,
     allow_exile: bool,
 ) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
+    attack_part_combat_only_inner(base, spec, allow_exile, true)
+}
+
+fn attack_part_combat_only_inner(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    allow_exile: bool,
+    allow_spell_sat: bool,
+) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
     if base.side == 1 {
-        let (s_rot, acts_rot) = attack_part_combat_only(&base.rotated(), &spec.rotated(), allow_exile)?;
+        let (s_rot, acts_rot) = attack_part_combat_only_inner(
+            &base.rotated(),
+            &spec.rotated(),
+            allow_exile,
+            allow_spell_sat,
+        )?;
         return Ok((
             s_rot.rotated(),
             acts_rot.iter().map(MinionsMove::rotated).collect(),
@@ -2002,8 +2080,10 @@ pub fn attack_part_combat_only(
     // Fast path: if `spec` declares Wave 4/5/6 combat spells (`combat_cards`, `combat_dooms`,
     // combat `repeat_spent`, or non-disp `WildCard`/`Trap`), realize directly via
     // `TurnSat::new_with_spells` / Pareto first, passing PCB-masked `fc_sp` (`B7a`, `N3`).
-    if base.spells_enabled && wants_combat_spells(&spec.spells) {
-        if let Some((s_sp, sp_acts)) = realize_combat_with_spells_sat(base, &fc_sp, allow_exile) {
+    if allow_spell_sat && base.spells_enabled && wants_combat_spells(&spec.spells) {
+        if let Some((s_sp, sp_acts)) =
+            realize_combat_with_spells_sat(base, &fc_sp, allow_exile, true)
+        {
             return Ok((s_sp, sp_acts));
         }
     }
@@ -2031,9 +2111,12 @@ pub fn attack_part_combat_only(
         return Ok((s_fast, fast_acts));
     }
 
-    // Spell-combat SAT fallback when pure-unit realization fell short and combat spells are held.
-    if base.spells_enabled && has_combat_spells(base) {
-        if let Some((s_sp, sp_acts)) = realize_combat_with_spells_sat(base, &fc_sp, allow_exile) {
+    // Spell-combat SAT fallback when pure-unit realization fell short and combat spells are held
+    // (reuses cached incremental `spell_sat_complete` without Pareto enumeration).
+    if allow_spell_sat && base.spells_enabled && has_combat_spells(base) {
+        if let Some((s_sp, sp_acts)) =
+            realize_combat_with_spells_sat(base, &fc_sp, allow_exile, false)
+        {
             return Ok((s_sp, sp_acts));
         }
     }
@@ -3115,7 +3198,7 @@ fn realize_canonical_into(
             fid = tr.fid;
         }
     } else if wants_spell_combat {
-        if let Some((s_sp, sp_acts)) = realize_combat_with_spells_sat(&s, spec, true) {
+        if let Some((s_sp, sp_acts)) = realize_combat_with_spells_sat(&s, spec, true, true) {
             s = s_sp;
             populate_combat_spell_spec(state, &sp_acts, &mut out);
             actions.extend(sp_acts);

@@ -6428,21 +6428,8 @@ impl Tier1 {
     fn sink_pos_key(&self, wt: u32, sink: u32) -> (u128, bool) {
         let l = self.lattice(wt);
         if wt == 0 {
-            if let Some(ws) = l.sink_world_states.get(&sink) {
-                if ws.len() > 1 {
-                    let mut acc = 0u128;
-                    for (wi, wst) in ws.iter().enumerate() {
-                        let k = if self.params.ply_dedup {
-                            wst.base.pos_key()
-                        } else {
-                            wst.base.key()
-                        };
-                        let salt = ((wi as u128).wrapping_add(1))
-                            .wrapping_mul(0x9E37_79B9_7F4A_7C15_9E37_79B9_7F4A_7C15);
-                        acc = acc.rotate_left(17) ^ k ^ salt ^ u128::from(wst.flipped);
-                    }
-                    return (acc, ws[0].flipped);
-                }
+            if let Some(pk) = l.sink_world_pos_key(sink, self.params.ply_dedup) {
+                return pk;
             }
         }
         let world_idx = self.nodes[wt as usize].world_idx;
@@ -6460,21 +6447,19 @@ impl Tier1 {
         let ply_dedup = self.params.ply_dedup;
         let l = self.lattice(wt);
         if wt == 0 {
-            if let Some(ws) = l.sink_world_states.get(&sink) {
-                if ws.len() > 1 {
-                    if !cn.is_chance || cn.children.len() != ws.len() {
-                        return false;
-                    }
-                    return cn.children.iter().zip(ws.iter()).all(|(&wk, wst)| {
-                        let wn = &self.nodes[wk as usize];
-                        wn.state.flipped == wst.flipped
-                            && if ply_dedup {
-                                wn.state.base.state.same_position(&wst.base.state)
-                            } else {
-                                wn.state.base.state == wst.base.state
-                            }
-                    });
+            if let Some(ws) = l.realize_sink_world_states(sink) {
+                if !cn.is_chance || cn.children.len() != ws.len() {
+                    return false;
                 }
+                return cn.children.iter().zip(ws.iter()).all(|(&wk, wst)| {
+                    let wn = &self.nodes[wk as usize];
+                    wn.state.flipped == wst.flipped
+                        && if ply_dedup {
+                            wn.state.base.state.same_position(&wst.base.state)
+                        } else {
+                            wn.state.base.state == wst.base.state
+                        }
+                });
             }
         }
         let parent_world = self.nodes[wt as usize].world_idx;
@@ -9171,7 +9156,8 @@ impl Tier1 {
                         let outs = {
                             let ws = self.sink_value_states(t, n);
                             let refs: Vec<&StepState> = ws.iter().collect();
-                            let trs = vec![keep_sink_trunks_at(t == 0); refs.len()];
+                            let need_tr = refs.len() <= 1 && keep_sink_trunks_at(t == 0);
+                            let trs = vec![need_tr; refs.len()];
                             eval.submit_with_trunks(&[], &refs, &trs)?.wait()?.1
                         };
                         self.feed_sink_value_multi(t, n, &outs);
@@ -9216,7 +9202,8 @@ impl Tier1 {
                         let outs = {
                             let ws = self.sink_value_states(t, n);
                             let refs: Vec<&StepState> = ws.iter().collect();
-                            let trs = vec![keep_sink_trunks_at(t == 0); refs.len()];
+                            let need_tr = refs.len() <= 1 && keep_sink_trunks_at(t == 0);
+                            let trs = vec![need_tr; refs.len()];
                             eval.submit_with_trunks(&[], &refs, &trs)?.wait()?.1
                         };
                         self.feed_sink_value_multi(t, n, &outs);
@@ -9496,8 +9483,9 @@ impl Tier1 {
                             });
                         }
                         R::Sink(t, n) => {
-                            let need_tr = keep_sink_trunks_at(t == 0);
-                            for st in self.sink_value_states(t, n) {
+                            let ws = self.sink_value_states(t, n);
+                            let need_tr = ws.len() <= 1 && keep_sink_trunks_at(t == 0);
+                            for st in ws {
                                 states.push(st);
                                 state_trunks.push(need_tr);
                             }
@@ -18248,13 +18236,18 @@ mod stall_fix_tests {
 
 #[cfg(test)]
 mod spell_chance_node_tests {
+    use std::mem::size_of;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Arc;
 
     use anyhow::Result;
+    use half::f16;
 
     use super::{edge_v, T1Params, Tier1};
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
-    use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, ValueOut};
+    use crate::lattice::{
+        ExpandOut, ExpandReq, Kind, LNode, Lattice, LatticeEval, Pending, SinkTrunks, Trunk, ValueOut,
+    };
     use crate::map::{idx, rot, NUM_CELLS};
     use crate::spells::{SpellColdState, SpellId, SpellState, NUM_SPELLS, WAVE1_SPELL_MASK};
     use crate::steps::{Stage, StepState};
@@ -18556,6 +18549,126 @@ mod spell_chance_node_tests {
             t1.state_pos_key_world(&sample_st, 0),
             t1.state_pos_key_world(&sample_st, 1),
             "Trap 3: distinct world_idx must never alias in ply_dedup"
+        );
+    }
+
+    #[test]
+    fn hotspot3_k_world_sink_memory_dropped_and_compact_cold_frees_sink_trunks() {
+        let base = make_spell_duel_base(0);
+        let worlds = make_signature_worlds(&base);
+        let root_state = base.with_spell_cold(&worlds[0]);
+        let st = StepState::begin(&root_state, 103);
+
+        // Evaluator returning realistic board10 128ch f16 trunks (128 * 10 * 10 * 2B = 25.6 KB/trunk)
+        // ONLY when `need_tr` is true, verifying `Tier1` skips K-world D2H trunk copies completely!
+        struct TrunkTrackingEval {
+            root_turn: u16,
+            trunks_requested_multi: AtomicUsize,
+        }
+        impl LatticeEval for TrunkTrackingEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                self.submit_with_trunks(reqs, states, &vec![true; states.len()])?
+                    .wait()
+            }
+            fn submit_with_trunks(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+                need_trunks: &[bool],
+            ) -> Result<Pending> {
+                let inner = HedgingMockEval {
+                    root_turn: self.root_turn,
+                };
+                let (outs, mut vals) = inner.both(reqs, states)?;
+                let dummy_trunk: Trunk = Arc::from(vec![f16::from_f32(0.0); 128 * NUM_CELLS]);
+                for (st_i, &nt) in states.iter().zip(need_trunks.iter()) {
+                    if st_i.base.turn == self.root_turn + 1 && nt {
+                        self.trunks_requested_multi
+                            .fetch_add(1, AtomicOrdering::Relaxed);
+                    }
+                }
+                for (v, &nt) in vals.iter_mut().zip(need_trunks.iter()) {
+                    v.trunk = if nt { Some(Arc::clone(&dummy_trunk)) } else { None };
+                }
+                Ok(Pending::ready(Ok((outs, vals))))
+            }
+        }
+
+        let eval = TrunkTrackingEval {
+            root_turn: base.turn,
+            trunks_requested_multi: AtomicUsize::new(0),
+        };
+        let mut params = T1Params::default();
+        params.spells_det_k = 4;
+        params.backup_p = 16.0;
+        params.pw_c = 12.0;
+        params.pw_alpha = 0.5;
+        params.ply_dedup = true;
+        params.t2_take = true;
+
+        let mut t1 = Tier1::new(st.clone(), params);
+        t1.set_root_spell_worlds(worlds.clone());
+        t1.run_inflight(&eval, 60, 4).unwrap();
+
+        assert_eq!(
+            eval.trunks_requested_multi.load(AtomicOrdering::Relaxed),
+            0,
+            "K>1 paired spell-world sink evaluations must request 0 per-world trunks (skipping D2H + RSS)"
+        );
+
+        let root_lat = t1.lattice(0);
+        assert!(
+            root_lat.sink_world_states.is_empty(),
+            "root lattice must drop all transient K-world StepStates after feed_value_multi"
+        );
+        let mut mem_buckets = [0.0f64; 28];
+        root_lat.mem(&mut mem_buckets);
+        let root_trunks_bytes = mem_buckets[7];
+        assert!(
+            root_trunks_bytes <= (128 * NUM_CELLS * 2) as f64,
+            "root lattice must retain at most its own root trunk, not K-world sink trunks (got {root_trunks_bytes} B)"
+        );
+
+        // Verify `compact_cold()` clears `sink_trunks` on interior lattices.
+        let mut interior = Lattice::new_unpooled(st).unwrap();
+        interior.set_root_lattice(false);
+        interior.set_sink_trunks_override(Some(SinkTrunks::All));
+        let dummy_trunk: Trunk = Arc::from(vec![f16::from_f32(0.0); 128 * NUM_CELLS]);
+        let sink_id = interior
+            .nodes
+            .iter()
+            .position(|n| n.kind == Kind::Sink)
+            .unwrap_or(0) as u32;
+        interior.feed_value(
+            sink_id,
+            &ValueOut {
+                v: 0.5,
+                trunk: Some(Arc::clone(&dummy_trunk)),
+            },
+        );
+        assert!(interior.sink_trunk(sink_id).is_some());
+        interior.compact_cold();
+        assert!(
+            interior.sink_trunk(sink_id).is_none(),
+            "compact_cold() must drop sink_trunks on cold interior lattices"
+        );
+
+        // Compute exact before/after per-lattice memory for 200 evaluated K=4 sinks.
+        let old_per_sink_bytes =
+            4 * (size_of::<StepState>() + size_of::<MinionsState>() + 128 * NUM_CELLS * 2);
+        let new_per_sink_bytes = 4 * size_of::<f32>() + size_of::<(u128, u128, bool)>() + 128;
+        eprintln!(
+            "[hotspot3_rss_bench] sizeof(StepState)={}B sizeof(LNode)={}B | 200 K=4 sinks: old={:.2}MB/lattice vs new={:.2}MB/lattice ({:.1}x smaller), root_lat_trunks={:.1}KB",
+            size_of::<StepState>(),
+            size_of::<LNode>(),
+            (200 * old_per_sink_bytes) as f64 / (1024.0 * 1024.0),
+            (200 * new_per_sink_bytes) as f64 / (1024.0 * 1024.0),
+            old_per_sink_bytes as f64 / new_per_sink_bytes as f64,
+            root_trunks_bytes / 1024.0,
         );
     }
 }

@@ -8553,17 +8553,22 @@ impl Worker<'_> {
                     if n == NONE {
                         s.push_node_value_states(t1, &mut states, &mut self.state_trunks_buf);
                     } else {
-                        let need_tr = keep_sink_trunks_at(t1 == 0);
-                        for st in s.sink_value_states(t1, n) {
+                        let ws = s.sink_value_states(t1, n);
+                        let need_tr = ws.len() <= 1 && keep_sink_trunks_at(t1 == 0);
+                        for st in ws {
                             states.push(st);
                             self.state_trunks_buf.push(need_tr);
                         }
                     }
                 }
                 (Req::LatValue { n }, Task::Rooted { lat, .. }) => {
-                    for st in lat.sink_value_states(n) {
+                    let ws = lat.sink_value_states(n);
+                    let multi = ws.len() > 1;
+                    let kth_tr = self.kth_head.is_some() && keep_sink_trunks();
+                    for (wi, st) in ws.iter().enumerate() {
                         states.push(st);
-                        self.state_trunks_buf.push(rooted_st);
+                        self.state_trunks_buf
+                            .push(if multi { wi == 0 && kth_tr } else { rooted_st });
                     }
                 }
                 (Req::LatValue { n }, Task::Walk { lat, .. } | Task::Anchor { lat, .. }) => {

@@ -30,7 +30,7 @@
 //! [`verify`] replays a witness's schedule through the game rules.
 
 use std::array::from_fn;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::env::{var as env_var, var_os as env_var_os};
 use std::fs::OpenOptions;
@@ -58,6 +58,74 @@ use crate::turn::{
     TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{Attack, Unit, NUM_BUYABLE};
+
+/// Count of fresh `TurnSat::new_inner` (CaDiCaL solver) constructions across all threads.
+static SAT_SOLVER_BUILDS: AtomicU64 = AtomicU64::new(0);
+
+/// Total number of fresh `TurnSat::new_inner` constructions since process start.
+#[cfg(test)]
+#[inline]
+pub(crate) fn sat_solver_builds() -> u64 {
+    SAT_SOLVER_BUILDS.load(Ordering::Relaxed)
+}
+
+thread_local! {
+    static PURE_SAT_CACHE: RefCell<Option<(u128, u128, bool, TurnSat)>> =
+        const { RefCell::new(None) };
+    static SPELL_SAT_CACHE: RefCell<Option<(u128, u128, bool, TurnSat)>> =
+        const { RefCell::new(None) };
+}
+
+/// Reusable per-turn pure-unit `TurnSat::new_with_exile` lookup (builds CaDiCaL clauses once
+/// per `(base.key(), base.obs_hash(), allow_exile)` and solves incrementally via assumptions).
+pub(crate) fn pure_sat_complete(
+    base: &MinionsState,
+    fixes: &[Fix],
+    allow_exile: bool,
+) -> SatResult {
+    let bk = base.key();
+    let oh = if base.spells_enabled {
+        base.obs_hash()
+    } else {
+        0
+    };
+    PURE_SAT_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let reuse = slot
+            .as_ref()
+            .is_some_and(|(k, o, ex, _)| *k == bk && *o == oh && *ex == allow_exile);
+        if !reuse {
+            *slot = Some((bk, oh, allow_exile, TurnSat::new_with_exile(base, allow_exile)));
+        }
+        let (_, _, _, sat) = slot.as_mut().expect("pure sat");
+        sat.complete(fixes)
+    })
+}
+
+/// Reusable per-turn spell-aware `TurnSat::new_with_spells` lookup (builds CaDiCaL clauses once
+/// per `(base.key(), base.obs_hash(), allow_exile)` and solves incrementally via assumptions).
+pub(crate) fn spell_sat_complete(
+    base: &MinionsState,
+    fixes: &[Fix],
+    allow_exile: bool,
+) -> SatResult {
+    if !has_combat_spells(base) {
+        return pure_sat_complete(base, fixes, allow_exile);
+    }
+    let bk = base.key();
+    let oh = base.obs_hash();
+    SPELL_SAT_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let reuse = slot
+            .as_ref()
+            .is_some_and(|(k, o, ex, _)| *k == bk && *o == oh && *ex == allow_exile);
+        if !reuse {
+            *slot = Some((bk, oh, allow_exile, TurnSat::new_with_spells(base, allow_exile)));
+        }
+        let (_, _, _, sat) = slot.as_mut().expect("spell sat");
+        sat.complete(fixes)
+    })
+}
 
 /// Maximum Pareto-minimal combat spell plans enumerated before keep-in-hand bounce expansion (`#1617 M4.2`).
 pub const MAX_COMBAT_PARETO: usize = 16;
@@ -525,6 +593,7 @@ impl TurnSat {
 
     fn new_inner(base: &MinionsState, allow_exile: bool, use_spells: bool) -> Self {
         debug_assert_eq!(base.side, 0);
+        SAT_SOLVER_BUILDS.fetch_add(1, Ordering::Relaxed);
         let has_w5 = base.has_any_enemy_w5_trigger();
         let extended = has_w5 || use_spells;
 
@@ -3922,9 +3991,8 @@ pub fn enumerate_combat_pareto(
     fixes: &[Fix],
     allow_exile: bool,
 ) -> Vec<CombatSpellPlan> {
-    // 1. 0-spell check first: dominates every spell-spending plan.
-    let mut pure = TurnSat::new_with_exile(base, allow_exile);
-    if let SatResult::Witness(spec, order) = pure.complete(fixes) {
+    // 1. 0-spell check first (cached incremental solver): dominates every spell-spending plan.
+    if let SatResult::Witness(spec, order) = pure_sat_complete(base, fixes, allow_exile) {
         if verify(base, &spec, &order).is_ok() {
             if let Some(plan) = build_combat_spell_plan(base, order) {
                 return vec![plan];
@@ -3932,6 +4000,14 @@ pub fn enumerate_combat_pareto(
         }
     }
     if !has_combat_spells(base) {
+        return Vec::new();
+    }
+    // 1b. Fast UNSAT filter via cached incremental spell solver: avoids building a fresh
+    //     CaDiCaL instance for the blocking-clause Pareto loop when `fixes` is infeasible.
+    if matches!(
+        spell_sat_complete(base, fixes, allow_exile),
+        SatResult::Refuted(_)
+    ) {
         return Vec::new();
     }
 

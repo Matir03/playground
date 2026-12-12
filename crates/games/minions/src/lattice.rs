@@ -3499,12 +3499,15 @@ pub struct Lattice {
     /// Whether `feed_value_multi` retains per-world `(states, vals, trunks)` for Tier-1 chance-node
     /// creation (`true` on root Tier-1 lattice, `false` on `Task::Rooted`/`Walk`/`Anchor`).
     keep_sink_worlds: bool,
-    /// Per-sink realized `K`-world states `[next(o, w_0, a), ..., next(o, w_{K-1}, a)]` (out of `LNode`).
+    /// Transient in-flight `K`-world states `[next(o, w_0, a), ..., next(o, w_{K-1}, a)]`,
+    /// held ONLY between `ensure_sink_worlds` and `feed_value_multi` (dropped immediately after
+    /// evaluation so unpromoted sinks never pin `K` full `StepState`s in RAM).
     pub(crate) sink_world_states: HashMap<u32, Vec<StepState>, FxBuild>,
     /// Per-sink evaluated `K`-world child-POV values (post-`match_equity`, out of `LNode`).
     pub(crate) sink_world_vals: HashMap<u32, Vec<f32>, FxBuild>,
-    /// Per-sink evaluated `K`-world optional trunk images (out of `LNode`).
-    pub(crate) sink_world_trunks: HashMap<u32, Vec<Option<Trunk>>, FxBuild>,
+    /// Compact per-sink paired `K`-world dedup keys `(full_key_acc, pos_key_acc, flipped0)` so
+    /// root `Tier1` dedup (`sink_pos_key`) stays O(1) without retaining `K` `StepState`s.
+    pub(crate) sink_world_pos_keys: HashMap<u32, (u128, u128, bool), FxBuild>,
     /// Optional explicit root-depth marker for `SinkTrunks::Root` (`None` = defer to caller's `out.trunk`).
     sink_trunks_root: Option<bool>,
     /// Optional per-lattice override of [`sink_trunks_mode`] (for unit tests / explicit control).
@@ -6471,13 +6474,37 @@ impl Lattice {
             + self.kdeath.capacity() * (size_of::<(u32, u16)>() + 16);
         let post_caches = (self.post_cache.capacity() + self.fc_post_cache.capacity())
             * (size_of::<u64>() + size_of::<(Key, Option<MinionsState>)>() + 8);
+        let sw_states_bytes: usize = self
+            .sink_world_states
+            .values()
+            .map(|ws| {
+                ws.capacity() * size_of::<StepState>()
+                    + ws.iter()
+                        .map(|s| {
+                            let (v, o) = s.heap_bytes();
+                            v + o
+                        })
+                        .sum::<usize>()
+            })
+            .sum();
+        let sw_vals_bytes: usize = self
+            .sink_world_vals
+            .values()
+            .map(|v| v.capacity() * size_of::<f32>())
+            .sum();
         let misc = self.var_priors.as_ref().map_or(0, |vp| {
             size_of::<VarPriors>() + vp.fm_lp.capacity() * size_of::<[i16; 38]>()
         }) + self.wit_keep.capacity() * (size_of::<u32>() + size_of::<TurnSpec>() + 8)
             + self.taken_sinks.capacity() * (size_of::<u32>() + 8)
             + self.taken_nodes.capacity() * (size_of::<u32>() + 8)
             + self.sink_lp_sum.capacity() * (size_of::<u32>() + size_of::<f64>() + 8)
-            + self.sink_trunks.capacity() * (size_of::<u32>() + size_of::<Trunk>() + 8);
+            + self.sink_trunks.capacity() * (size_of::<u32>() + size_of::<Trunk>() + 8)
+            + self.sink_world_states.capacity() * (size_of::<u32>() + size_of::<Vec<StepState>>() + 8)
+            + sw_states_bytes
+            + self.sink_world_vals.capacity() * (size_of::<u32>() + size_of::<Vec<f32>>() + 8)
+            + sw_vals_bytes
+            + self.sink_world_pos_keys.capacity()
+                * (size_of::<u32>() + size_of::<(u128, u128, bool)>() + 8);
         [scache, dlog_all, post_caches, misc]
     }
 
@@ -6634,7 +6661,7 @@ impl Lattice {
             keep_sink_worlds: false,
             sink_world_states: HashMap::default(),
             sink_world_vals: HashMap::default(),
-            sink_world_trunks: HashMap::default(),
+            sink_world_pos_keys: HashMap::default(),
             sink_trunks_root: None,
             sink_trunks_override: None,
             post_cache_cap: 4096,
@@ -6757,6 +6784,11 @@ impl Lattice {
     }
 
     fn push_node(&mut self, mut node: LNode) {
+        if self.spell_worlds.len() <= 1 && !self.nodes.is_empty() {
+            if let Some(st) = node.st.as_mut() {
+                st.clear_pre_done();
+            }
+        }
         node.sig = low_sig(&node.key, self.sig_vars, self.sig_loc);
         node.born = self.next_seq();
         self.nodes.push(node);
@@ -7606,6 +7638,9 @@ impl Lattice {
         }
         if self.fc_post_cache.capacity() > 0 {
             self.fc_post_cache = HashMap::default();
+        }
+        if self.sink_trunks.capacity() > 0 {
+            self.sink_trunks = HashMap::default();
         }
         self.nodes.shrink_to_fit();
         self.touched.shrink_to_fit();
@@ -9996,9 +10031,11 @@ impl Lattice {
         }
     }
 
-    /// Materialize the `K` paired-world post-turn states for sink `n` (if `spell_worlds.len() > 1`
-    /// and sink `n` ended via `SPELL_PHASE_DONE` with a `pre_done` snapshot).
-    /// Same-side resets, `PickNecro`, terminal turns, and `K <= 1` stay single-state (`len == 1`).
+    /// Materialize the `K` paired-world post-turn states for sink `n` transiently for `LatValue`
+    /// evaluation (if `spell_worlds.len() > 1` and sink `n` ended via `SPELL_PHASE_DONE` with a
+    /// `pre_done` snapshot). When `keep_sink_worlds` is true, keeps the lightweight `pre_done`
+    /// snapshot so `feed_value_multi` can drop all `K` `StepState`s immediately and `take_sink_worlds`
+    /// can re-materialize only promoted sinks on demand.
     pub fn ensure_sink_worlds(&mut self, n: u32) {
         if self.spell_worlds.len() <= 1 || self.sink_world_states.contains_key(&n) {
             return;
@@ -10013,7 +10050,9 @@ impl Lattice {
                 ws.push(sink_st.realize_for_spell_world(world, true));
             }
         }
-        self.nodes[n as usize].state_mut().clear_pre_done();
+        if !self.keep_sink_worlds {
+            self.nodes[n as usize].state_mut().clear_pre_done();
+        }
         self.sink_world_states.insert(n, ws);
     }
 
@@ -10036,14 +10075,15 @@ impl Lattice {
 
     /// Record sink `n`'s batched `K`-world (or single-world) `LatValue` outputs:
     /// computes the exact unweighted arithmetic mean `(1/K) Σ_k for_root(start, next_k, mv_k)`
-    /// across all `K` paired worlds and optionally retains per-world `(states, vals, trunks)`
-    /// for Tier-1 chance-node creation.
+    /// across all `K` paired worlds, drops all `K` transient `StepState`s immediately, and
+    /// optionally retains only lightweight `(child_vals, world_pos_keys)` + `pre_done` for
+    /// on-demand Tier-1 chance-node creation (zero retained `sink_world_trunks`!).
     pub fn feed_value_multi(&mut self, n: u32, outs: &[ValueOut]) {
         if outs.len() == 1 && !self.sink_world_states.contains_key(&n) {
             self.feed_value(n, &outs[0]);
             return;
         }
-        let Some(ws) = self.sink_world_states.get(&n) else {
+        let Some(ws) = self.sink_world_states.remove(&n) else {
             debug_assert!(!outs.is_empty());
             self.feed_value(n, &outs[0]);
             return;
@@ -10057,12 +10097,9 @@ impl Lattice {
         } else {
             Vec::new()
         };
-        let mut child_trunks = if self.keep_sink_worlds {
-            Vec::with_capacity(k)
-        } else {
-            Vec::new()
-        };
-        for (s_k, out_k) in ws.iter().zip(outs.iter()) {
+        let mut full_acc = 0u128;
+        let mut pos_acc = 0u128;
+        for (wi, (s_k, out_k)) in ws.iter().zip(outs.iter()).enumerate() {
             let mv_k = if self.use_match_equity {
                 match_equity_state(&s_k.base.state, out_k.v)
             } else {
@@ -10071,7 +10108,12 @@ impl Lattice {
             sum_root += f64::from(for_root(&self.start, s_k, mv_k));
             if self.keep_sink_worlds {
                 child_vals.push(mv_k);
-                child_trunks.push(if keep_tr { out_k.trunk.clone() } else { None });
+                let salt = ((wi as u128).wrapping_add(1))
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15_9E37_79B9_7F4A_7C15);
+                let fk = s_k.base.key();
+                let pk = s_k.base.pos_key();
+                full_acc = full_acc.rotate_left(17) ^ fk ^ salt ^ u128::from(s_k.flipped);
+                pos_acc = pos_acc.rotate_left(17) ^ pk ^ salt ^ u128::from(s_k.flipped);
             }
         }
         if keep_tr {
@@ -10080,10 +10122,11 @@ impl Lattice {
             }
         }
         if self.keep_sink_worlds {
+            let f0 = ws[0].flipped;
             self.sink_world_vals.entry(n).or_insert(child_vals);
-            self.sink_world_trunks.entry(n).or_insert(child_trunks);
-        } else {
-            self.sink_world_states.remove(&n);
+            self.sink_world_pos_keys
+                .entry(n)
+                .or_insert((full_acc, pos_acc, f0));
         }
         let v_mean = (sum_root / (k as f64)).clamp(0.0, 1.0) as f32;
         let node = &mut self.nodes[n as usize];
@@ -10091,21 +10134,83 @@ impl Lattice {
         if node.value.is_none() {
             node.value = Some(v_mean);
         }
-        node.state_mut().clear_pre_done();
+        if !self.keep_sink_worlds {
+            node.state_mut().clear_pre_done();
+        }
+    }
+
+    /// Cached paired `K`-world dedup key for root sink `n`, if `n` has retained paired worlds.
+    #[inline]
+    pub(crate) fn sink_world_pos_key(&self, n: u32, ply_dedup: bool) -> Option<(u128, bool)> {
+        if let Some(&(fk, pk, f0)) = self.sink_world_pos_keys.get(&n) {
+            return Some((if ply_dedup { pk } else { fk }, f0));
+        }
+        if let Some(ws) = self.sink_world_states.get(&n) {
+            if ws.len() > 1 {
+                let mut acc = 0u128;
+                for (wi, wst) in ws.iter().enumerate() {
+                    let k = if ply_dedup {
+                        wst.base.pos_key()
+                    } else {
+                        wst.base.key()
+                    };
+                    let salt = ((wi as u128).wrapping_add(1))
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15_9E37_79B9_7F4A_7C15);
+                    acc = acc.rotate_left(17) ^ k ^ salt ^ u128::from(wst.flipped);
+                }
+                return Some((acc, ws[0].flipped));
+            }
+        }
+        None
+    }
+
+    /// Re-materialize paired `K`-world states for root sink `n` on demand from its `pre_done`
+    /// snapshot (called ONLY on rare 128-bit hash collisions or actual Tier-1 chance promotion).
+    pub(crate) fn realize_sink_world_states(&self, n: u32) -> Option<Vec<StepState>> {
+        if let Some(ws) = self.sink_world_states.get(&n) {
+            if ws.len() > 1 {
+                return Some(ws.clone());
+            }
+        }
+        if self.spell_worlds.len() <= 1 || !self.sink_world_vals.contains_key(&n) {
+            return None;
+        }
+        let sink_st = self.nodes[n as usize].state();
+        if !sink_st.has_pre_done() {
+            return None;
+        }
+        let mut ws = Vec::with_capacity(self.spell_worlds.len());
+        for world in &self.spell_worlds {
+            ws.push(sink_st.realize_for_spell_world(world, true));
+        }
+        Some(ws)
     }
 
     /// Take cached paired `K`-world `(states, child_vals, child_trunks)` for sink `n` when
     /// promoting it into a root `Tier1` chance node (`None` if single-world).
+    /// Materializes `states` on demand from `pre_done` and drops `pre_done` afterward; trunks are
+    /// always `None` (each promoted world child computes its own trunk once if ever expanded).
     pub(crate) fn take_sink_worlds(
         &mut self,
         n: u32,
     ) -> Option<(Vec<StepState>, Vec<f32>, Vec<Option<Trunk>>)> {
-        let states = self.sink_world_states.remove(&n)?;
         let vals = self.sink_world_vals.remove(&n)?;
-        let trunks = self
-            .sink_world_trunks
-            .remove(&n)
-            .unwrap_or_else(|| vec![None; states.len()]);
+        self.sink_world_pos_keys.remove(&n);
+        let states = if let Some(ws) = self.sink_world_states.remove(&n) {
+            ws
+        } else {
+            let sink_st = self.nodes[n as usize].state();
+            if self.spell_worlds.len() <= 1 || !sink_st.has_pre_done() {
+                return None;
+            }
+            let mut ws = Vec::with_capacity(self.spell_worlds.len());
+            for world in &self.spell_worlds {
+                ws.push(sink_st.realize_for_spell_world(world, true));
+            }
+            ws
+        };
+        self.nodes[n as usize].state_mut().clear_pre_done();
+        let trunks = vec![None; states.len()];
         if states.len() >= 2 && states.len() == vals.len() {
             Some((states, vals, trunks))
         } else {

@@ -6335,15 +6335,19 @@ fn prune_pareto(
 #[derive(Clone, Debug)]
 pub struct PcbFastWitness {
     /// For each unit code `t in 1..NUM_UNITS`, hexes `h` where adding `(t, h)` to `spawns` is
-    /// guaranteed feasible with zero additional spells or conflicts.
+    /// guaranteed feasible with zero additional conflicts (covering 0-spell walks/spawns AND
+    /// 1-spell `LesserSpawn`/`Farspawn`/`Spawn`/`RaiseZombie`/`Reposition`/`Retreat` extensions).
     pub fast_accept_bb: [Bb; NUM_UNITS],
+    /// When `necro_move == NO_MOVE`, Necromancer destination hexes guaranteed feasible on `plan`.
+    pub fast_necro_bb: Bb,
     /// True iff a valid partial witness plan exists for `(necro_move, spawns)`.
     pub has_witness: bool,
 }
 
 /// Compute a 100%-sound O(1) fast-accept witness for the current partial post-combat board
 /// `(necro_move, spawns)` in a single solver call, avoiding redundant `pcb_feasible` calls for
-/// trivially feasible uncommitted walks and static native spawns in `StepState::spell_options`.
+/// trivially feasible uncommitted walks, Necro moves, static native spawns, and 1-spell Cat-3
+/// extensions in `StepState::spell_options`.
 pub fn pcb_partial_witness(
     ctx: &PcbCtx,
     necro_move: u8,
@@ -6353,22 +6357,29 @@ pub fn pcb_partial_witness(
     let Some((real, plan, _)) = sols.first() else {
         return PcbFastWitness {
             fast_accept_bb: [0; NUM_UNITS],
+            fast_necro_bb: 0,
             has_witness: false,
         };
     };
     let mut fast_accept_bb = [0 as Bb; NUM_UNITS];
+    let mut fast_necro_bb: Bb = if plan.necro_final != NO_CELL {
+        bit(plan.necro_final)
+    } else {
+        0
+    };
     // Restrict O(1) fast-accept to clean 0-portal, 0-`Spawn`-grant witness plans so every
-    // fast-accepted `(t, h)` is guaranteed to extend `plan` with 0 additional spells/conflicts.
+    // fast-accepted extension preserves `plan` with zero actor conflicts.
     if !plan.portals.is_empty() || plan.spawn_grant_mask != 0 {
         return PcbFastWitness {
             fast_accept_bb,
+            fast_necro_bb,
             has_witness: true,
         };
     }
 
     let mut used_as_anchor = [false; MAX_UNITS];
     let mut grant_spawn_hexes: Bb = 0;
-    let mut touched_bb: Bb = ctx.e_keep;
+    let mut touched_bb: Bb = ctx.e_keep | ctx.blockades;
     for c in 0..NUM_CELLS as u8 {
         if spawns[c as usize] != 0 {
             touched_bb |= bit(c);
@@ -6412,8 +6423,79 @@ pub fn pcb_partial_witness(
         }
     }
 
-    // Case 1: Uncommitted existing unit stay at its current `walk_hex`, or free unoccupied walk
-    // into a hex untouched by any actor in `plan`.
+    let zero_spell_plan = real.counts == [0; NUM_CAT3];
+    let rem_phi = ctx.budget.phi_budget.saturating_sub(real.phi_drop);
+    let rem_repo = if zero_spell_plan {
+        ctx.budget.c_repo
+    } else {
+        0
+    };
+    let rem_retreat = if zero_spell_plan {
+        ctx.budget.c_retreat
+    } else {
+        0
+    };
+    let rem_lesser = if zero_spell_plan {
+        ctx.budget.c_lesser
+    } else {
+        0
+    };
+    let rem_far = if zero_spell_plan {
+        ctx.budget.c_far
+    } else {
+        0
+    };
+    let rem_raise = if zero_spell_plan {
+        ctx.budget.c_raise
+    } else {
+        0
+    };
+    let rem_spawn = if zero_spell_plan {
+        ctx.budget.c_spawn
+    } else {
+        0
+    };
+    let grant_adj_bb = if grant_spawn_hexes != 0 {
+        dilate(grant_spawn_hexes)
+    } else {
+        0
+    };
+
+    // Case 0: Uncommitted Necromancer destination fast-accept onto untouched reachable hexes
+    // preserving every fresh-spawn anchor constraint of `plan`.
+    if necro_move == NO_MOVE {
+        if let Some(ni) = ctx.necro_idx {
+            let nu = &ctx.units[ni];
+            let nep = &plan.existing[ni];
+            if !nu.forced_stay
+                && !nu.in_combat
+                && nu.can_move
+                && nep.pre_shifts.len == 0
+                && nep.post_shifts.len == 0
+            {
+                let mut req = FULL;
+                for f in &plan.fresh {
+                    if f.anchor_unit == ni {
+                        let d1 = dilate(bit(f.spawn_hex));
+                        if matches!(f.cover, SpawnCoverKind::Farspawn) {
+                            req &= d1 | dilate(d1);
+                        } else {
+                            req &= d1;
+                        }
+                    }
+                }
+                let mut nb = (nu.reach_0 & !touched_bb) & req;
+                if nu.native_spawn && grant_adj_bb != 0 {
+                    nb &= !grant_adj_bb;
+                }
+                fast_necro_bb |= nb;
+            }
+        }
+    }
+
+    // Case 1: Uncommitted existing unit stay at its current `walk_hex`, free unoccupied walk
+    // into an untouched hex, or 1-step `Reposition`/`Retreat` into an untouched enterable hex.
+    let can_one_repo = rem_repo >= 1 && rem_phi >= 1;
     for (wi, u) in ctx.units.iter().enumerate() {
         if u.is_necro {
             continue;
@@ -6423,51 +6505,90 @@ pub fn pcb_partial_witness(
             continue;
         }
         let t = u.utype.index();
-        if ep.walk_hex != NO_CELL
-            && spawns[ep.walk_hex as usize] == 0
-            && has(ctx.type_allowed_final_bb[t], ep.walk_hex)
-        {
+        let allowed_t = ctx.type_allowed_final_bb[t];
+        let stay_ok = ep.walk_hex != NO_CELL && spawns[ep.walk_hex as usize] == 0;
+        if stay_ok && !used_as_anchor[wi] && has(allowed_t, ep.walk_hex) {
             fast_accept_bb[t] |= bit(ep.walk_hex);
         }
+        let mut walk_bb: Bb = 0;
         if !u.forced_stay && !u.in_combat && u.can_move && !used_as_anchor[wi] {
-            let mut walk_bb = (u.reach_0 & !touched_bb) & ctx.type_allowed_final_bb[t];
-            if u.native_spawn && grant_spawn_hexes != 0 {
-                walk_bb &= !dilate(grant_spawn_hexes);
+            walk_bb = u.reach_0 & !touched_bb;
+            if u.native_spawn && grant_adj_bb != 0 {
+                walk_bb &= !grant_adj_bb;
             }
-            fast_accept_bb[t] |= walk_bb;
+            fast_accept_bb[t] |= walk_bb & allowed_t;
+        }
+        // 1-step `Reposition` (or `Retreat` on an attacked unit) from a clean start hex onto
+        // an untouched enterable hex.
+        if !u.forced_stay
+            && !used_as_anchor[wi]
+            && !(u.native_spawn && grant_adj_bb != 0)
+            && (can_one_repo || (u.attacked && rem_retreat >= 1))
+        {
+            let starts = walk_bb | if stay_ok { bit(ep.walk_hex) } else { 0 };
+            if starts != 0 {
+                let shift_bb = (dilate(starts) & !touched_bb) & u.enter_bb & allowed_t;
+                fast_accept_bb[t] |= shift_bb;
+            }
         }
     }
 
-    // Case 2: Free direct spawn onto an untouched hex covered by a stable ready native spawner
-    // with remaining uncontested reinforcements or gold.
+    // Case 2: Direct fresh spawn onto an untouched hex via native spawner OR 1 Cat-3 spell
+    // (`LesserSpawn`, `Spawn`, `Farspawn`, `RaiseZombie`, or free native spawn + 1 `Reposition`)
+    // using remaining uncontested reinforcements / gold / spell budget.
     if ctx.allow_spawn {
-        let mut fixed_free_cover: Bb = 0;
+        let mut free_cover: Bb = 0;
+        let mut lesser_cover: Bb = 0;
+        let mut spawn_spell_cover: Bb = 0;
+        let mut far_cover: Bb = 0;
+        let mut raise_cover: Bb = 0;
+        let can_lesser = rem_lesser >= 1;
+        let can_spawn_sp = rem_spawn >= 1 && rem_phi >= 1;
+        let can_far = rem_far >= 1 && rem_phi >= 1;
+        let can_raise = rem_raise >= 1 && rem_phi >= 1;
+
         for (i, u) in ctx.units.iter().enumerate() {
-            if !u.native_spawn
-                || u.exhausted
-                || plan.existing[i].exiled
-                || plan.existing[i].pre_shifts.len > 0
-                || plan.existing[i].post_shifts.len > 0
-            {
+            let ep = &plan.existing[i];
+            if u.exhausted || ep.exiled || ep.pre_shifts.len > 0 || ep.post_shifts.len > 0 {
                 continue;
             }
             let is_stable = u.is_necro
                 || u.forced_stay
                 || u.reach_0 == bit(u.pos)
-                || !plan.existing[i].uncommitted;
-            if !is_stable {
+                || !ep.uncommitted;
+            if !zero_spell_plan && !is_stable {
                 continue;
             }
             let ah = if u.is_necro {
                 plan.necro_final
             } else {
-                plan.existing[i].walk_hex
+                ep.walk_hex
             };
-            if ah != NO_CELL {
-                fixed_free_cover |= dilate(bit(ah));
+            if ah == NO_CELL {
+                continue;
+            }
+            let d1 = dilate(bit(ah));
+            if u.native_spawn {
+                free_cover |= d1;
+            } else if !u.is_necro {
+                if can_lesser && u.banner_ok && !used_as_anchor[i] {
+                    lesser_cover |= d1;
+                }
+                if can_spawn_sp && (grant_adj_bb == 0 || !has(grant_adj_bb, ah)) {
+                    spawn_spell_cover |= d1;
+                }
+            }
+            if can_far && u.banner_ok && !used_as_anchor[i] {
+                far_cover |= d1 | dilate(d1);
+            }
+            if can_raise && !u.is_necro {
+                raise_cover |= d1;
             }
         }
-        if fixed_free_cover != 0 {
+
+        let norm_cover = (free_cover | lesser_cover | spawn_spell_cover | far_cover) & !touched_bb;
+        let free_untouched = free_cover & !touched_bb;
+        if norm_cover != 0 {
             let rem_money = ctx.money_0.saturating_sub(real.gold_spent);
             let rem_reinf = real.reinf_after;
             for u_buy in BUYABLE {
@@ -6477,15 +6598,32 @@ pub fn pcb_partial_witness(
                     && (rem_reinf[slot] > 0
                         || (ctx.can_buy[slot] && rem_money >= ctx.unit_cost[slot]))
                 {
-                    fast_accept_bb[t] |=
-                        (fixed_free_cover & !touched_bb) & ctx.type_spawn_enter_bb[t];
+                    let sp_enter = ctx.type_spawn_enter_bb[t];
+                    let allowed_t = ctx.type_allowed_final_bb[t];
+                    fast_accept_bb[t] |= norm_cover & sp_enter & allowed_t;
+                    if can_one_repo && free_untouched != 0 {
+                        let base_sp = free_untouched & sp_enter;
+                        if base_sp != 0 {
+                            fast_accept_bb[t] |=
+                                (dilate(base_sp) & !touched_bb) & sp_enter & allowed_t;
+                        }
+                    }
                 }
+            }
+        }
+        if raise_cover != 0 {
+            let zt = Unit::ZOMBIE.index();
+            if ctx.type_occupied[zt] {
+                fast_accept_bb[zt] |= (raise_cover & !touched_bb)
+                    & ctx.type_spawn_enter_bb[zt]
+                    & ctx.type_allowed_final_bb[zt];
             }
         }
     }
 
     PcbFastWitness {
         fast_accept_bb,
+        fast_necro_bb,
         has_witness: true,
     }
 }
