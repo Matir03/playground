@@ -1977,6 +1977,7 @@ pub fn apply_t1x(params: &mut T1Params, t1x: &[(String, f32)]) -> Result<()> {
             "c" => params.c_puct = *v,
             "bsmc" => params.ts_min_children = *v as u32,
             "bsmw" => params.ts_max_widening = *v as u32,
+            "cws" => params.cross_world_share = *v != 0.0,
             _ => bail!("t1x: unknown key {k}"),
         }
     }
@@ -4268,6 +4269,13 @@ mod tests {
         assert_eq!(p.pw_flat_std, 0.0);
         assert!(!p.pick_proven_win);
         assert!(!p.mutant_fast_hybrid);
+
+        // `cws` defaults ON and toggles via `cws=0|1`.
+        assert!(p_def.cross_world_share);
+        apply_t1x_spec(&mut p, "cws=0").unwrap();
+        assert!(!p.cross_world_share);
+        apply_t1x_spec(&mut p, "cws=1").unwrap();
+        assert!(p.cross_world_share);
     }
 
     #[test]
