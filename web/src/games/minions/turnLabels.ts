@@ -757,7 +757,8 @@ export function parseTurnBreakdown(labels?: string | string[], board?: DecodedBo
         const f = fateOf(a.cell);
         f.kind = a.fate;
         if (f.targetUnit === null && a.unit) f.targetUnit = UNIT_BY_CH[a.unit]?.idx ?? null;
-        const def = f.targetUnit !== null ? UNITS[f.targetUnit] : null;
+        const def =
+          f.targetUnit !== null ? (board ? unitDefFor(board, 1 - board.side, f.targetUnit) : UNITS[f.targetUnit]) : null;
         if (a.fate === "kill" && def) {
           f.rebate = def.necromancer ? 0 : def.rebate;
           f.totalDamage = Math.max(f.totalDamage, def.defense - (dmg ? dmg[a.cell] : 0));

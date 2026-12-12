@@ -141,7 +141,7 @@ function sourceFiles(src: string): string[] {
     return fs
       .readdirSync(dir)
       .filter((f) => /^w\d+\.jsonl$/.test(f))
-      .sort()
+      .sort(workerFileSort)
       .map((f) => path.join(dir, f));
   }
   if (parsed.kind === "match" && parsed.matchName) {

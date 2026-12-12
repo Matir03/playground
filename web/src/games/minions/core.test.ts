@@ -96,6 +96,7 @@ import {
   resetBoardLocal,
   v3StateBytes,
   graveyardsHeld,
+  hasAdjacentEnemySticky,
   hexToBytes,
   initialBoard,
   initialRandomMapBoard,
@@ -121,6 +122,7 @@ import {
   spawnCells,
   stateBytes,
   summarizeBoard,
+  tauntAllows,
   threatCells,
   tryDecodeBoard,
   unitCouldAttack,
@@ -134,6 +136,7 @@ import { cellName, isBoundary, moveLabel, newHistory, push, pushAt } from "./his
 import { BOARD_COLORS, computeCornerReinforcementsLayout } from "./TurnBoard";
 import { DEFAULT_N, N, CELLS, GRAVEYARDS_TO_WIN } from "./size";
 import {
+  BANNER_STICKY,
   BANNER_TAUNT,
   BANNER_UNDYING,
   DEFAULT_SPELL_CATALOG,
@@ -3869,4 +3872,160 @@ test("SpellPanel interactive targeting: single-hex, 2-hex, WildCard modes, Terra
   const rSt = resolveSpellCellClick(stSel, c10("c2"), legal, spec);
   assert.equal(rSt.kind, "execute");
   if (rSt.kind === "execute") assert.equal(rSt.move.mv_hex, "0e160017");
+});
+
+test("arb24 units (u >= 6): applyStagedSpawns & applyMoveLocal buy/spawn/attack without cell corruption", () => {
+  const base = initialBoard(10);
+  const cells = new Uint8Array(base.cells);
+  cells.fill(0);
+  const pstate = new Uint8Array(base.pstate.length);
+  // Yellow Necromancer at c2, Blue enemy at e2 (within range 2 of d2).
+  cells[c10("c2")] = encodeCell(0, 0);
+  cells[c10("e2")] = encodeCell(1, 2); // Blue Skeleton (def 4)
+
+  // Raw roster [atk, def, spd, rng, cost, reb, flags, flags2]:
+  // slot 0 -> unit 2 (def=4), slot 4 -> unit 6 (atk=2, def=3, spd=2, rng=2, cost=3, reb=2, occupied).
+  const rawRoster = new Uint8Array(24 * 8);
+  rawRoster.set([2, 4, 1, 1, 5, 2, 0x40, 0], 0 * 8); // unit 2 (def=4)
+  rawRoster.set([2, 3, 2, 2, 3, 2, 0x40, 0], 4 * 8); // unit 6 (atk=2, cost=3)
+  const b: DecodedBoard = {
+    ...base,
+    wireVersion: 5,
+    cells,
+    pstate,
+    money: [10, 10],
+    reinforcements: [new Array(25).fill(0), new Array(25).fill(0)],
+    avail: [0b0111_1110, 0b0111_1110],
+    rawRosterBytes: rawRoster,
+    roster: decodeBoard(
+      encodeBoard({
+        ...base,
+        wireVersion: 5,
+        cells,
+        pstate,
+        money: [10, 10],
+        reinforcements: [new Array(25).fill(0), new Array(25).fill(0)],
+        avail: [0b0111_1110, 0b0111_1110],
+        rawRosterBytes: rawRoster,
+        spawnLocked: false,
+      }),
+    ).roster,
+    side: 0,
+    phase: PHASE_ATTACK,
+    turn: 2,
+    spawnLocked: false,
+  };
+
+  // Stage Buy(6) + Spawn(6, d2): must deduct cost=3, use slot 5, and encodeCell(0, 6) cleanly (NEVER 7 = Blue Necro!).
+  const staged = applyStagedSpawns(b, [
+    { kind: "buy", unit: 6 },
+    { kind: "spawn", unit: 6, cell: c10("d2") },
+  ]);
+  assert.equal(staged.applied.length, 2);
+  assert.equal(staged.board.money[0], 7);
+  assert.equal(staged.board.reinforcements[0][5], 0);
+  assert.equal(pieceSide(staged.board.cells[c10("d2")]), 0);
+  assert.equal(pieceUnit(staged.board.cells[c10("d2")]), 6);
+  assert.equal(staged.board.cells[c10("d2")], encodeCell(0, 6));
+
+  // applyMoveLocal: Buy(6) -> EndPhase -> Spawn(6, d2), then fresh Attack(d2 -> e2) with u=6.
+  const afterBuy = applyMoveLocal(b, new Uint8Array([2, 6]))!;
+  assert.ok(afterBuy);
+  assert.equal(afterBuy.money[0], 7);
+  assert.equal(afterBuy.reinforcements[0][5], 1);
+  const inSpawn = applyMoveLocal(afterBuy, new Uint8Array([4]))!;
+  assert.equal(inSpawn.phase, PHASE_SPAWN);
+  const afterSpawn = applyMoveLocal(inSpawn, new Uint8Array([3, 6, c10("d2")]))!;
+  assert.ok(afterSpawn);
+  assert.equal(pieceSide(afterSpawn.cells[c10("d2")]), 0);
+  assert.equal(pieceUnit(afterSpawn.cells[c10("d2")]), 6);
+
+  // Ready the arb24 unit on d2 and attack Blue Skeleton at e2 (distance 1 <= range 2, dmg 2).
+  const readyBoard: DecodedBoard = { ...afterSpawn, phase: PHASE_ATTACK, pstate: new Uint8Array(afterSpawn.pstate.length) };
+  const afterAtk = applyMoveLocal(readyBoard, new Uint8Array([1, c10("d2"), c10("e2")]))!;
+  assert.ok(afterAtk);
+  assert.equal(damageOf(afterAtk.pstate[c10("e2")]), 2);
+});
+
+test("Sticky and Taunt banners: speed=0, Necro exemption, Earthquake+Sticky spawn block, and forced Taunt targeting", () => {
+  const base = initialBoard(10);
+  const cells = new Uint8Array(base.cells);
+  cells.fill(0);
+  const pstate = new Uint8Array(base.pstate.length);
+  // Yellow Warg (speed 3, range 1) at d4, Yellow Necromancer (speed 1, range 1) at d5,
+  // Blue Sticky+Taunt Skeleton at e4 (adjacent to both d4 & d5!),
+  // Blue regular Zombie at c4 (adjacent to d4) and d6 (adjacent to d5).
+  cells[c10("d4")] = encodeCell(0, W);
+  cells[c10("d5")] = encodeCell(0, NEC);
+  cells[c10("e4")] = encodeCell(1, K);
+  cells[c10("c4")] = encodeCell(1, Z);
+  cells[c10("d6")] = encodeCell(1, Z);
+
+  const terrainAt: (0 | 1 | 2 | 3 | null)[] = new Array(100).fill(null);
+  terrainAt[c10("e5")] = 1; // Earthquake adjacent to Yellow Necro (d5) and Blue Sticky (e4)!
+
+  const d: DecodedBoard = {
+    ...base,
+    wireVersion: 8,
+    cells,
+    pstate,
+    side: 0,
+    phase: PHASE_ATTACK,
+    turn: 2,
+    spawnLocked: false,
+    spellsEnabled: true,
+    spells: {
+      spellWireVersion: SPELL_WIRE_VERSION_V2,
+      offerMode: true,
+      activeMask: WAVE6_SPELL_MASK,
+      spellsWave: 6,
+      deckSeed: 1n,
+      mana: 3,
+      manaDebt: 0,
+      infMana: false,
+      manaDrains: [0, 0],
+      pubPassedCnt: [0, 0],
+      offered: null,
+      deckCounts: new Uint8Array(NUM_SPELLS),
+      hands: [new Uint8Array(NUM_SPELLS), new Uint8Array(NUM_SPELLS)],
+      pubSpent: new Uint8Array(NUM_SPELLS),
+      passed: [new Uint8Array(NUM_SPELLS), new Uint8Array(NUM_SPELLS)],
+      unitDurs: new Map([
+        [c10("e4"), { defShift: 0, wardBonus: 0, defAdd: 0, atkVal: 0, flags: 0, banners: BANNER_STICKY | BANNER_TAUNT }],
+      ]),
+      dmgHi: new Map(),
+      terrains: [NO_CELL, c10("e5"), NO_CELL, NO_CELL],
+      terrainAt,
+      terrainNecroJustPicked: [false, false],
+      blockades: new Map(),
+    },
+  };
+
+  // Sticky: Warg at d4 is adjacent to Sticky enemy at e4 -> speed = 0, cannot move!
+  assert.equal(hasAdjacentEnemySticky(d, c10("d4"), 0), true);
+  assert.equal(effectiveUnitStatsAt(d, c10("d4"))?.speed, 0);
+  assert.deepEqual(moveTargets(d, c10("d4")), []);
+  assert.equal(shortestMovePath(d, c10("d4"), c10("d3")), null);
+
+  // Sticky exemption: Necromancer at d5 is adjacent to Sticky enemy at e4, yet keeps speed 1 and CAN move!
+  assert.equal(hasAdjacentEnemySticky(d, c10("d5"), 0), true);
+  assert.equal(effectiveUnitStatsAt(d, c10("d5"))?.speed, 1);
+  assert.ok(moveTargets(d, c10("d5")).length > 0);
+
+  // Earthquake + Sticky spawn block: Warg (base speed 3 >= 2) normally allowed on Earthquake,
+  // but e5 is adjacent to enemy Sticky (e4), so Warg speed becomes 0 there -> blocked from spawning on e5!
+  const wargSpawns = spawnCells(d, 0, W);
+  assert.equal(wargSpawns.includes(c10("e5")), false);
+
+  // Taunt: Warg at d4 is adjacent to both c4 (normal) and e4 (Taunt) -> MUST attack e4 only!
+  assert.equal(tauntAllows(d, c10("d4"), c10("e4")), true);
+  assert.equal(tauntAllows(d, c10("d4"), c10("c4")), false);
+  assert.deepEqual(attackTargets(d, c10("d4")), [c10("e4")]);
+
+  // Taunt exemption: Necromancer at d5 is adjacent to e4 (Taunt) and d6 (normal) -> may attack BOTH!
+  assert.equal(tauntAllows(d, c10("d5"), c10("e4")), true);
+  assert.equal(tauntAllows(d, c10("d5"), c10("d6")), true);
+  const necroTargets = attackTargets(d, c10("d5"));
+  assert.ok(necroTargets.includes(c10("e4")));
+  assert.ok(necroTargets.includes(c10("d6")));
 });

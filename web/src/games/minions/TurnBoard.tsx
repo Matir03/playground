@@ -614,6 +614,7 @@ function MarksLayer({
  *   - killed/unsummoned markers only show on still-empty cells (never on occupied
  *     hexes, and omitted when `diffDone` is set on a completed live turn). */
 function DiffLayer({
+  board,
   spec,
   cells,
   diff,
@@ -623,6 +624,7 @@ function DiffLayer({
   cx,
   cy,
 }: {
+  board?: DecodedBoard;
   spec: BoardSpec;
   cells: Uint8Array;
   diff: PositionDiff;
@@ -679,7 +681,7 @@ function DiffLayer({
         [...diff.exiled.entries()]
           .filter(([i]) => cells[i] === 0)
           .map(([i, p]) => {
-            const unitName = UNITS[p.unit]?.name ?? "Unit";
+            const unitName = board ? unitDefFor(board, p.side, p.unit).name : (UNITS[p.unit]?.name ?? `Unit ${p.unit}`);
             return (
               <g key={`x${i}`} transform={at(i)} opacity={0.92}>
                 <title>{`Exiled ${unitName} ($0 rebate)`}</title>
@@ -1556,9 +1558,9 @@ export const HexBoard = memo(function HexBoard(p: HexBoardProps) {
   const diffLayer = useMemo(
     () =>
       diff ? (
-        <DiffLayer spec={spec} cells={d.cells} diff={diff} diffDone={diffDone} marks={marks} heads={heads} cx={cx} cy={cy} />
+        <DiffLayer board={d} spec={spec} cells={d.cells} diff={diff} diffDone={diffDone} marks={marks} heads={heads} cx={cx} cy={cy} />
       ) : null,
-    [spec, diff, diffDone, d.cells, marks, heads, cx, cy],
+    [d, spec, diff, diffDone, marks, heads, cx, cy],
   );
 
   const marksLayer = useMemo(

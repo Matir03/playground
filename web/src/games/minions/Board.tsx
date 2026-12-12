@@ -65,7 +65,7 @@ import {
 import { useShortcuts } from "../../lib/shortcuts";
 import { getUrlParam } from "../../lib/urlState";
 import * as H from "./history";
-import { BUYABLE, SIDE_FILL, UNITS } from "./units";
+import { BUYABLE, FALLBACK_UNIT_NAMES, NUM_UNITS_EXT, SIDE_FILL, UNITS } from "./units";
 import { type LiveTurnDraft, MoveList } from "./MoveList";
 import { LatticePanel } from "./LatticePanel";
 import { DEFAULT_N } from "./size";
@@ -84,6 +84,8 @@ import {
   DEFAULT_POINTS_TO_WIN,
   MOVE_EXILE_TAG,
   PHASE_ATTACK,
+  PHASE_SETTLE,
+  PHASE_SPAWN,
   STANDARD_MAPS_10,
   advanceCycleChain,
   applyStagedSpawns,
@@ -1799,13 +1801,26 @@ export function MinionsBoard({
       const seq: Uint8Array[] = [];
       if (cur.outcome === Outcome.IN_PROGRESS && turnInfo(cur).side === side0) {
         const dec = safeDecode(cur);
+        const needOfferPick = Boolean(
+          dec?.spellsEnabled &&
+            dec.spells?.offered &&
+            dec.spells.offered[0] !== dec.spells.offered[1] &&
+            dec.phase !== PHASE_SETTLE,
+        );
         if (dec && dec.phase === PHASE_ATTACK) {
           if (!dec.spawnLocked) {
-            seq.push(new Uint8Array([4]), ...stagedPayloads, new Uint8Array([4]));
+            seq.push(new Uint8Array([4]), ...stagedPayloads);
+            if (needOfferPick) seq.push(new Uint8Array([12, 0]));
+            seq.push(new Uint8Array([4]));
           } else {
-            seq.push(...stagedPayloads, new Uint8Array([4]));
+            seq.push(...stagedPayloads);
+            if (needOfferPick) seq.push(new Uint8Array([12, 0]));
+            seq.push(new Uint8Array([4]));
           }
         } else {
+          if (dec && dec.phase === PHASE_SPAWN && needOfferPick) {
+            seq.push(new Uint8Array([12, 0]));
+          }
           seq.push(new Uint8Array([4]));
         }
       }
@@ -2371,13 +2386,44 @@ export function MinionsBoard({
     }
     return counts;
   }, [implicitPhase, stagedPreview.applied]);
-  const slotOf = (u: number) => (u >= 1 ? u - 1 : -1);
+  const slotOf = (u: number) => (u >= 1 && u < NUM_UNITS_EXT ? u - 1 : -1);
   const activeBuyableUnits = useMemo(() => (d ? buyableUnitsFor(d, d.side) : BUYABLE), [d]);
   const spawnHeld = d && spawnUnit != null ? (d.reinforcements[d.side][slotOf(spawnUnit)] ?? 0) : 0;
-  const canPlaceSpawn = !!d && !!baseD && (implicitPhase || baseD.phase !== PHASE_ATTACK) && !d.spawnLocked;
-  const spawnSet = useMemo(
-    () => new Set(d && canPlaceSpawn && spawnUnit != null && spawnHeld > 0 ? spawnCells(d, d.side, spawnUnit) : []),
-    [d, canPlaceSpawn, spawnUnit, spawnHeld],
+  const canPlaceSpawn = !!d && !!baseD && (implicitPhase || baseD.phase === PHASE_SPAWN) && !d.spawnLocked;
+  const spellGrantSpawnCells = useMemo(() => {
+    const byUnit = new Map<number, number[]>();
+    if (!baseD?.spellsEnabled || baseD.phase !== PHASE_SPAWN || spellLegalMoves.length === 0) return byUnit;
+    for (const m of spellLegalMoves) {
+      if (m.type !== "spawn" || !m.mv_hex) continue;
+      try {
+        const b = hexToBytes(m.mv_hex);
+        if (b.length === 3 && b[0] === 3) {
+          let arr = byUnit.get(b[1]);
+          if (!arr) {
+            arr = [];
+            byUnit.set(b[1], arr);
+          }
+          arr.push(b[2]);
+        }
+      } catch {
+        // ignore malformed mv_hex
+      }
+    }
+    return byUnit;
+  }, [baseD, spellLegalMoves]);
+  const spawnSet = useMemo(() => {
+    if (!d || !canPlaceSpawn || spawnUnit == null || spawnHeld <= 0) return new Set<number>();
+    const out = new Set(spawnCells(d, d.side, spawnUnit));
+    const extra = spellGrantSpawnCells.get(spawnUnit);
+    if (extra) for (const cell of extra) out.add(cell);
+    return out;
+  }, [d, canPlaceSpawn, spawnUnit, spawnHeld, spellGrantSpawnCells]);
+  const mustPickOffer = Boolean(
+    baseD?.spellsEnabled &&
+      (spellStateJson?.offer_must_pick ??
+        (!!baseD.spells?.offered &&
+          baseD.spells.offered[0] !== baseD.spells.offered[1] &&
+          (baseD.phase === PHASE_SPAWN || baseD.spawnLocked))),
   );
 
   // Fetch authoritative spell legal actions & spell state JSON whenever a spell/necro-pick board is shown.
@@ -2556,7 +2602,7 @@ export function MinionsBoard({
    *  atomically; on spawn-locked opener turns commits any staged buys before
    *  ending the turn directly. */
   const endPhase = useStableCallback(async () => {
-    if (!canAct || !baseD) return;
+    if (!canAct || !baseD || mustPickOffer) return;
     setConfirmResign(false);
     if (compose) {
       const c0 = composeRef.current;
@@ -2564,7 +2610,9 @@ export function MinionsBoard({
       const seq: Uint8Array[] =
         baseD.phase === PHASE_ATTACK
           ? !baseD.spawnLocked
-            ? [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
+            ? baseD.spellsEnabled
+              ? [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes)]
+              : [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
             : [...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
           : [new Uint8Array([4])];
       setStagedSpawns([]);
@@ -2624,7 +2672,9 @@ export function MinionsBoard({
     const gseq = gameSeq.current;
     const seq: Uint8Array[] =
       !baseD.spawnLocked
-        ? [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
+        ? baseD.spellsEnabled
+          ? [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes)]
+          : [new Uint8Array([4]), ...stagedPreview.applied.map(opToBytes), new Uint8Array([4])]
         : [...stagedPreview.applied.map(opToBytes), new Uint8Array([4])];
     setStagedSpawns([]);
     setUndoKinds([]);
@@ -2746,7 +2796,7 @@ export function MinionsBoard({
       }
       if (buyIdx < 0) return;
       const nextOps = [...ops.slice(0, buyIdx), ...ops.slice(buyIdx + 1)];
-      const slot = BUYABLE.indexOf(u);
+      const slot = slotOf(u);
       const baseHeld = slot >= 0 ? (baseD.reinforcements[baseD.side][slot] ?? 0) : 0;
       let buys = 0;
       let spawns = 0;
@@ -2923,6 +2973,8 @@ export function MinionsBoard({
     if (needsBuy && d.money[d.side] < unitDefFor(d, d.side, unit).cost) return;
     if (!needsBuy && (d.reinforcements[d.side][slotOf(unit)] ?? 0) <= 0) return;
     const legalSpawn = new Set(spawnCells(d, d.side, unit));
+    const extraSpellSpawns = spellGrantSpawnCells.get(unit);
+    if (extraSpellSpawns) for (const cell of extraSpellSpawns) legalSpawn.add(cell);
     if (legalSpawn.size === 0) return;
 
     dragCleanupRef.current?.();
@@ -3112,9 +3164,11 @@ export function MinionsBoard({
       if (target === null) return false;
       const res = removeUnitActionFromTurn(c0.moves, target);
       if (!res) return false;
+      const hasSpellOrExt = !!liveBaseD.spellsEnabled || c0.moves.some((m) => (m[0] ?? 0) >= 8);
+      if (hasSpellOrExt && res.keep.length > 0) return false;
       const startBoard = safeDecode(c0.start);
       if (!startBoard) return false;
-      const replayed = replayMovesLocal(startBoard, res.keep);
+      const replayed = res.keep.length === 0 ? { board: startBoard, steps: [] } : replayMovesLocal(startBoard, res.keep);
       const nextState = replayed.steps.length === 0 ? c0.start : gameStateFromDecoded(replayed.board);
       setRedoStack([]);
       clearSelection();
@@ -3143,17 +3197,20 @@ export function MinionsBoard({
     if (!res) return false;
 
     // Keep the unchanged prefix of this turn intact in `hist`; drop from the
-    // removed action onward and replay only the suffix locally in <0.1ms.
+    // removed action onward and replay only the suffix locally in <0.1ms (or
+    // via engine RPC when spells / tag>=8 moves are active so v8 state stays exact).
     const prefixEndId = res.removedIndex === 0 ? startId : turnEntries[res.removedIndex - 1].id;
     const dropId = turnEntries[res.removedIndex].id;
     const prefixBoard = safeDecode(H.node(h0, prefixEndId)?.state);
     if (!prefixBoard) return false;
     const suffixMoves = turnEntries.slice(res.removedIndex + 1).map((n) => n.move);
+    const hasSpellOrExt = !!liveBaseD.spellsEnabled || turnMoves.some((m) => (m[0] ?? 0) >= 8);
 
     let curHist = H.drop(h0, dropId);
     let parentId = prefixEndId;
     let keptSuffix = 0;
-    if (suffixMoves.length > 0) {
+    const replayViaRpc = suffixMoves.length > 0 && hasSpellOrExt;
+    if (suffixMoves.length > 0 && !replayViaRpc) {
       const replayed = replayMovesLocal(prefixBoard, suffixMoves);
       for (const step of replayed.steps) {
         curHist = H.pushAt(curHist, parentId, step.move, gameStateFromDecoded(step.board));
@@ -3183,6 +3240,9 @@ export function MinionsBoard({
     setRedoStack([]);
     clearSelection();
     setError(null);
+    if (replayViaRpc) {
+      void sendMoveSeq(suffixMoves, { keepRedo: false, recordUndo: true });
+    }
     return true;
   });
   /** Stop the engine seat's search in flight and forget it was started, so
@@ -3891,7 +3951,14 @@ export function MinionsBoard({
   const controlsLocked = busy || biddingBusy || !!pendingAuction?.submitting;
 
   const me = d?.side ?? 0;
-  const endLabel = d == null ? "End" : "End turn";
+  const endLabel =
+    d == null
+      ? "End"
+      : mustPickOffer
+        ? "Pick spell offer"
+        : baseD?.spellsEnabled && baseD.phase === PHASE_ATTACK && !baseD.spawnLocked
+          ? "Spawn & Spells →"
+          : "End turn";
   const hasRightCol = latticeOn || analysisOn;
   const inspectStore = useMemo(() => new InspectStore(), []);
   useEffect(() => {
@@ -4193,7 +4260,19 @@ export function MinionsBoard({
             <div className="minions-board-controls">
               {boardLive && (
                 <div className="turn-card-actions" role="group" aria-label="turn controls">
-                  <button type="button" className="btn btn--sm btn--primary" onClick={() => void endPhase()} disabled={!canAct}>
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--primary"
+                    onClick={() => void endPhase()}
+                    disabled={!canAct || mustPickOffer}
+                    title={
+                      mustPickOffer
+                        ? "Pick one of the two offered spells in the Spell Panel before ending the turn"
+                        : baseD?.spellsEnabled && baseD.phase === PHASE_ATTACK && !baseD.spawnLocked
+                          ? "Enter Spawn & Spells phase (commit staged buys/spawns, cast post-spawn spells, pick Offer-3 spell)"
+                          : undefined
+                    }
+                  >
                     {endLabel}
                   </button>
                   <button
@@ -4985,7 +5064,7 @@ export function MinionsBoard({
           <FlipShortcut key={latticeOn ? "flip-lat" : "flip-base"} onFlip={toggleFlip} />
         </div>
       )}
-      <ShopDragGhost dragStore={dragStore} />
+      <ShopDragGhost dragStore={dragStore} board={d} />
     </section>
   );
 }
@@ -5480,7 +5559,7 @@ const BoardDragLayer = memo(function BoardDragLayer({
         })}
         {drag.inBoard && (
           <g transform={`translate(${gx.toFixed(1)},${gy.toFixed(1)}) scale(1.06)`} opacity={0.9} filter="url(#drag-ghost-shadow)">
-            <Piece cell={ghostCell} pstate={0} grave={false} showStats={false} />
+            <Piece cell={ghostCell} pstate={0} grave={false} showStats={false} def={unitDefFor(baseD, drag.side, drag.unit)} />
           </g>
         )}
       </g>
@@ -5612,25 +5691,39 @@ const BoardDragLayer = memo(function BoardDragLayer({
       )}
       {/* Floating piece ghost following cursor */}
       <g transform={`translate(${drag.svgX.toFixed(1)},${drag.svgY.toFixed(1)}) scale(1.08)`} opacity={0.92} filter="url(#drag-ghost-shadow)">
-        <Piece cell={drag.cellByte} pstate={drag.pstate} grave={false} showStats={false} />
+        <Piece
+          cell={drag.cellByte}
+          pstate={drag.pstate}
+          grave={false}
+          showStats={false}
+          def={unitDefFor(baseD, pieceSide(drag.cellByte), pieceUnit(drag.cellByte))}
+        />
       </g>
     </g>
   );
 });
 
 /** Fixed floating cursor pill while dragging a Buy & spawn button toward the board. */
-const ShopDragGhost = memo(function ShopDragGhost({ dragStore }: { dragStore: DragStore }) {
+const ShopDragGhost = memo(function ShopDragGhost({
+  dragStore,
+  board,
+}: {
+  dragStore: DragStore;
+  board: DecodedBoard | null;
+}) {
   const drag = useSyncExternalStore(dragStore.subscribe, dragStore.getSnapshot);
   if (!drag || drag.kind !== "shop" || drag.inBoard) return null;
-  const def = UNITS[drag.unit] ?? { name: `unit ${drag.unit}`, cost: 0 };
+  const resolvedDef = board ? unitDefFor(board, drag.side, drag.unit) : UNITS[drag.unit];
+  const labelName = resolvedDef?.name ?? FALLBACK_UNIT_NAMES[drag.unit] ?? `unit ${drag.unit}`;
+  const cost = resolvedDef?.cost ?? 0;
   return (
     <div
       className="shop-drag-ghost"
       style={{ transform: `translate(${Math.round(drag.clientX + 12)}px, ${Math.round(drag.clientY - 14)}px)` }}
     >
-      <UnitIcon unit={drag.unit} color={SIDE_FILL[drag.side]} size={16} />
-      <span>{def.name}</span>
-      {drag.needsBuy && <span className="shop-drag-ghost-cost">${def.cost}</span>}
+      <UnitIcon unit={drag.unit} def={resolvedDef} color={SIDE_FILL[drag.side]} size={16} />
+      <span>{labelName}</span>
+      {drag.needsBuy && <span className="shop-drag-ghost-cost">${cost}</span>}
     </div>
   );
 });

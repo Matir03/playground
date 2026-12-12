@@ -20,6 +20,8 @@
 
 import type { GameState } from "../../gen/playground/game/game_pb";
 import {
+  BANNER_STICKY,
+  BANNER_TAUNT,
   DUR_ATK_MOD,
   DUR_FROZEN_SYM,
   DUR_LUMBERING,
@@ -1363,7 +1365,8 @@ export interface EffectiveUnitStats {
 export function effectiveUnitStatsAt(d: DecodedBoard, i: number): EffectiveUnitStats | null {
   const c = d.cells[i];
   if (c === 0) return null;
-  const base = unitDefFor(d, pieceSide(c), pieceUnit(c));
+  const side = pieceSide(c);
+  const base = unitDefFor(d, side, pieceUnit(c));
   const dur = d.spells?.unitDurs.get(i) ?? null;
   const defense = effectiveDefense(base.defense, dur);
   const ward = effectiveWard(base.ward ?? 0, dur);
@@ -1371,7 +1374,10 @@ export function effectiveUnitStatsAt(d: DecodedBoard, i: number): EffectiveUnitS
   const lumbering = !!base.lumbering || !!dur && (dur.flags & DUR_LUMBERING) !== 0;
   const flying = !!base.flying && !(dur && (dur.flags & DUR_WING_CLIP) !== 0);
   const shackled = !!dur && (dur.flags & DUR_SHACKLE) !== 0;
-  const speed = shackled ? Math.min(base.speed, 1) : base.speed;
+  let speed = shackled ? Math.min(base.speed, 1) : base.speed;
+  if (d.spellsEnabled && !base.necromancer && hasAdjacentEnemySticky(d, i, side)) {
+    speed = 0;
+  }
   const range = shackled ? Math.min(base.range, 1) : base.range;
   const frozenSym = !!dur && (dur.flags & DUR_FROZEN_SYM) !== 0;
   let damage = base.damage;
@@ -1479,6 +1485,45 @@ export interface TacticOpts {
   ignoreSpent?: boolean;
 }
 
+/** game::has_adjacent_enemy_sticky: true when any enemy adjacent to `cell`
+ *  carries an active `Sticky` banner. */
+export function hasAdjacentEnemySticky(d: DecodedBoard, cell: number, side: number): boolean {
+  if (!d.spellsEnabled || !d.spells || d.spells.unitDurs.size === 0) return false;
+  if (cell < 0 || cell >= d.spec.cells) return false;
+  const opp = 1 - side;
+  for (const nb of d.spec.neighbors[cell]) {
+    const occ = d.cells[nb];
+    if (occ === 0 || pieceSide(occ) !== opp) continue;
+    const dur = d.spells.unitDurs.get(nb);
+    if (dur && (dur.banners & BANNER_STICKY) !== 0) return true;
+  }
+  return false;
+}
+
+/** game::taunt_allows: Necromancers are exempt; non-Necromancer attackers adjacent
+ *  to one or more enemy `Taunt` minions may only attack one of those adjacent taunters. */
+export function tauntAllows(d: DecodedBoard, from: number, to: number): boolean {
+  if (!d.spellsEnabled || !d.spells || d.spells.unitDurs.size === 0) return true;
+  if (from < 0 || from >= d.spec.cells || to < 0 || to >= d.spec.cells) return true;
+  const att = d.cells[from];
+  if (att === 0) return true;
+  const attSide = pieceSide(att);
+  if (unitDefFor(d, attSide, pieceUnit(att)).necromancer) return true;
+  const opp = 1 - attSide;
+  let hasAnyTaunter = false;
+  let targetIsTaunter = false;
+  for (const nb of d.spec.neighbors[from]) {
+    const occ = d.cells[nb];
+    if (occ === 0 || pieceSide(occ) !== opp) continue;
+    const dur = d.spells.unitDurs.get(nb);
+    if (dur && (dur.banners & BANNER_TAUNT) !== 0) {
+      hasAnyTaunter = true;
+      if (nb === to) targetIsTaunter = true;
+    }
+  }
+  return !hasAnyTaunter || targetIsTaunter;
+}
+
 /** True when terrain `t` (0=Firestorm, 1=Earthquake, 2=Flood, 3=Whirlwind) allows a unit with `eff`. */
 export function terrainAllowsEffective(
   t: TerrainId,
@@ -1565,7 +1610,9 @@ export function attackTargets(d: DecodedBoard, from: number, opts?: TacticOpts):
   const out: number[] = [];
   for (let i = 0; i < d.spec.cells; i++) {
     const t = d.cells[i];
-    if (t !== 0 && pieceSide(t) !== side && d.spec.hexDist(from, i) <= range) out.push(i);
+    if (t !== 0 && pieceSide(t) !== side && d.spec.hexDist(from, i) <= range && tauntAllows(d, from, i)) {
+      out.push(i);
+    }
   }
   return out;
 }
@@ -1851,17 +1898,18 @@ export function spawnCells(d: DecodedBoard, side: number, unit?: number | null):
       if (!allowWater && d.isWater[nb]) continue;
       if (d.spells?.blockades.has(nb)) continue;
       const terr = d.spells?.terrainAt[nb] ?? null;
-      if (
-        terr !== null &&
-        uDef &&
-        !terrainAllowsEffective(terr, {
-          defense: uDef.defense,
-          speed: uDef.speed,
-          flying: !!uDef.flying,
-          persistent: !!uDef.persistent,
-        })
-      ) {
-        continue;
+      if (terr !== null && uDef) {
+        const effSpeed = !uDef.necromancer && d.spellsEnabled && hasAdjacentEnemySticky(d, nb, side) ? 0 : uDef.speed;
+        if (
+          !terrainAllowsEffective(terr, {
+            defense: uDef.defense,
+            speed: effSpeed,
+            flying: !!uDef.flying,
+            persistent: !!uDef.persistent,
+          })
+        ) {
+          continue;
+        }
       }
       seen[nb] = 1;
     }
@@ -2088,10 +2136,10 @@ export function applyStagedSpawns(base: DecodedBoard, ops: readonly StagedSpawnO
   const me = base.side;
   const applied: StagedSpawnOp[] = [];
   for (const op of ops) {
-    const slot = BUYABLE.indexOf(op.unit);
+    const slot = op.unit >= 1 && op.unit < NUM_UNITS_EXT ? op.unit - 1 : -1;
     if (slot < 0) continue;
     if (op.kind === "buy") {
-      const cost = UNITS[op.unit].cost;
+      const cost = unitDefFor(board, me, op.unit).cost;
       if (money[me] >= cost) {
         money[me] -= cost;
         reinforcements[me][slot] = (reinforcements[me][slot] ?? 0) + 1;
@@ -2108,7 +2156,7 @@ export function applyStagedSpawns(base: DecodedBoard, ops: readonly StagedSpawnO
         spawnCells(board, me, op.unit).includes(op.cell);
       if (legal) {
         reinforcements[me][slot] = held - 1;
-        cells[op.cell] = 1 + op.unit + NUM_UNITS * me;
+        cells[op.cell] = encodeCell(me, op.unit);
         // Bit 2 = EXHAUSTED (newly spawned units cannot spawn-chain or move/attack).
         pstate[op.cell] = 4;
         stagedCells.add(op.cell);
@@ -2258,23 +2306,28 @@ export function applyMoveLocal(board: DecodedBoard, payload: Uint8Array): Decode
     const def = board.cells[to];
     if (att === 0 || def === 0 || pieceSide(att) !== side || pieceSide(def) === side) return null;
     if (!canAttackPiece(board, from)) return null;
-    const attUnit = UNITS[pieceUnit(att)];
-    if (board.spec.hexDist(from, to) > attUnit.range) return null;
+    const attEff = effectiveUnitStatsAt(board, from);
+    if (!attEff) return null;
+    if (board.spec.hexDist(from, to) > attEff.range || !tauntAllows(board, from, to)) return null;
     let next = cloneBoard(board);
     next.pstate[from] |= ATTACKED;
     const defSide = pieceSide(def);
     const defUnitIdx = pieceUnit(def);
-    const defUnit = UNITS[defUnitIdx];
-    const bounce = attUnit.attack === "unsummon" && !defUnit.persistent;
-    const dmg = attUnit.attack === "unsummon" ? (defUnit.persistent ? 1 : 0) : attUnit.damage;
-    const total = damageOf(next.pstate[to]) + dmg;
-    if (!bounce && total < defUnit.defense) {
-      next.pstate[to] = (next.pstate[to] & ~(0b111 << 3)) | ((total & 0b111) << 3);
+    const defEff = effectiveUnitStatsAt(board, to);
+    const defUnit = defEff?.base ?? unitDefFor(board, defSide, defUnitIdx);
+    const defPersistent = defEff?.persistent ?? !!defUnit.persistent;
+    const defDefense = defEff?.defense ?? defUnit.defense;
+    const bounce = attEff.base.attack === "unsummon" && !defPersistent;
+    const dmg = attEff.base.attack === "unsummon" ? (defPersistent ? 1 : 0) : attEff.damage;
+    const total = damageOn(next, to) + dmg;
+    if (!bounce && total < defDefense) {
+      next.pstate[to] = (next.pstate[to] & ~(0b111 << 3)) | ((Math.min(7, total) & 0b111) << 3);
+      if (next.spells && total > 7) next.spells.dmgHi.set(to, total);
     } else {
       next.cells[to] = 0;
       next.pstate[to] = 0;
       if (bounce) {
-        const slot = BUYABLE.indexOf(defUnitIdx);
+        const slot = defUnitIdx >= 1 && defUnitIdx < NUM_UNITS_EXT ? defUnitIdx - 1 : -1;
         if (slot >= 0) next.reinforcements[defSide][slot] = Math.min(255, (next.reinforcements[defSide][slot] ?? 0) + 1);
       } else if (defUnit.necromancer) {
         next.scores[side] = Math.min(255, next.scores[side] + 1);
@@ -2295,9 +2348,9 @@ export function applyMoveLocal(board: DecodedBoard, payload: Uint8Array): Decode
     // Buy(unit) — legal on every turn and in either phase.
     if (payload.length !== 2) return null;
     const u = payload[1];
-    const slot = BUYABLE.indexOf(u);
+    const slot = u >= 1 && u < NUM_UNITS_EXT ? u - 1 : -1;
     if (slot < 0) return null;
-    const cost = UNITS[u].cost;
+    const cost = unitDefFor(board, side, u).cost;
     if (board.money[side] < cost) return null;
     const next = cloneBoard(board);
     next.money[side] -= cost;
@@ -2311,7 +2364,7 @@ export function applyMoveLocal(board: DecodedBoard, payload: Uint8Array): Decode
     if (payload.length !== 3 || board.phase !== PHASE_SPAWN || board.spawnLocked) return null;
     const u = payload[1];
     const at = payload[2];
-    const slot = BUYABLE.indexOf(u);
+    const slot = u >= 1 && u < NUM_UNITS_EXT ? u - 1 : -1;
     if (slot < 0 || at >= nCells) return null;
     if ((board.reinforcements[side][slot] ?? 0) <= 0 || board.cells[at] !== 0) return null;
     if (!spawnCells(board, side, u).includes(at)) return null;

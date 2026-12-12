@@ -46,7 +46,7 @@ import type { PositionDiff } from "./diff";
 import { TERRAINS, durationBadgesOf, formatSpellName } from "./spells";
 import { UnitIcon } from "./TurnBoard";
 import { parseTurnBreakdown, type TurnNonCombatMove } from "./turnLabels";
-import { SIDE_FILL, SIDE_NAME, UNITS, UNIT_BY_CH, formatUnitAttack, type UnitDef } from "./units";
+import { FALLBACK_UNIT_CHARS, FALLBACK_UNIT_NAMES, SIDE_FILL, SIDE_NAME, UNITS, UNIT_BY_CH, formatUnitAttack, type UnitDef } from "./units";
 
 // ── small shared bits ───────────────────────────────────────────────────────
 
@@ -1389,7 +1389,15 @@ export function TurnBreakdownCard({ labels, board, diff, title, compact = false,
     );
 
   const fates = bd.fates.map((f) => {
-    const u = f.targetUnit !== null ? UNITS[f.targetUnit] : null;
+    const u =
+      f.targetUnit !== null
+        ? board
+          ? unitDefFor(board, 1 - board.side, f.targetUnit)
+          : (UNITS[f.targetUnit] ?? {
+              ch: FALLBACK_UNIT_CHARS[f.targetUnit] ?? "?",
+              name: FALLBACK_UNIT_NAMES[f.targetUnit] ?? `Unit ${f.targetUnit}`,
+            })
+        : null;
     const from = f.attackers.map((a) => spec.cellName(a));
     return (
       <span
