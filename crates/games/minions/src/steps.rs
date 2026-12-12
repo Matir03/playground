@@ -34,6 +34,7 @@ use std::iter::once;
 use std::mem::{replace, size_of, take, ManuallyDrop, MaybeUninit};
 use std::ops::{Deref, DerefMut};
 use std::ptr::{addr_of_mut, drop_in_place, eq as ptr_eq};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -88,8 +89,8 @@ use crate::tally::{
 };
 use crate::terrain_solve::{
     apply_end_durations_and_settlement, combat_decide_with_terrain, end_terrain_topo_sort,
-    select_terrain_sources, TerrainClearCtx, TerrainClearInfo, TerrainCombatVerdict,
-    TerrainSourcePareto,
+    in_terrain_solve, select_terrain_sources, TerrainClearCtx, TerrainClearInfo,
+    TerrainCombatVerdict, TerrainSourcePareto,
 };
 use crate::turn::{
     attack_part_combat_only, declared_cycles, kill_damage_against_cells, move_dest_opt,
@@ -1601,7 +1602,7 @@ fn has_affordable_cat2a(base: &MinionsState) -> bool {
 }
 
 thread_local! {
-    static TERRAIN_CTX_CACHE: RefCell<Option<(u128, u128, TerrainClearCtx)>> =
+    static TERRAIN_CTX_CACHE: RefCell<Option<(u128, u128, Rc<TerrainClearCtx>)>> =
         const { RefCell::new(None) };
     static SPELL_SAT_CACHE: RefCell<Option<(u128, u128, bool, TurnSat)>> =
         const { RefCell::new(None) };
@@ -1625,8 +1626,41 @@ fn spell_sat_complete(base: &MinionsState, fixes: &[Fix], allow_exile: bool) -> 
     })
 }
 
+/// Fetch or initialize the cached per-turn `Rc<TerrainClearCtx>`, releasing `TERRAIN_CTX_CACHE`'s
+/// `RefCell` borrow before returning so nested calls can never trigger `RefCell already borrowed`.
+fn terrain_ctx_for(base: &MinionsState, bk: u128, oh: u128) -> Rc<TerrainClearCtx> {
+    TERRAIN_CTX_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let reuse = slot
+            .as_ref()
+            .is_some_and(|(k, o, _)| *k == bk && *o == oh);
+        if !reuse {
+            *slot = Some((bk, oh, Rc::new(TerrainClearCtx::new(base))));
+        }
+        Rc::clone(&slot.as_ref().expect("terrain ctx").2)
+    })
+}
+
+/// Cached [`combat_decide_with_terrain`] entry that drops `TERRAIN_CTX_CACHE`'s borrow strictly
+/// before invoking the terrain solver.
+fn decide_with_terrain_cached(
+    base: &MinionsState,
+    bk: u128,
+    oh: u128,
+    spec: &TurnSpec,
+    fated: &[u8],
+    moved: &[u8],
+    allow_exile: bool,
+) -> TerrainCombatVerdict {
+    let ctx = terrain_ctx_for(base, bk, oh);
+    let root0 = ctx.root_for_mask(0);
+    let q = query_from_exile(&root0, spec, fated, moved, allow_exile);
+    combat_decide_with_terrain(&ctx, &q)
+}
+
 /// Unified combat feasibility check routing through `combat_decide_with_terrain` whenever `base`
-/// has clearable terrains (`#1621 M2`), and `legal_check_exile` otherwise (zero overhead).
+/// has clearable terrains (`#1621 M2`), and `legal_check_exile` otherwise (or on re-entry from
+/// inside `combat_decide_with_terrain` / non-terrain combat fallbacks).
 fn combat_check_exile(
     base: &MinionsState,
     spec: &TurnSpec,
@@ -1634,37 +1668,25 @@ fn combat_check_exile(
     moved: &[u8],
     allow_exile: bool,
 ) -> Option<Result<(TurnSpec, Vec<MinionsMove>), Reason>> {
-    if terrain_clear_masks(base) <= 1 {
+    if in_terrain_solve() || terrain_clear_masks(base) <= 1 {
         return legal_check_exile(base, spec, fated, moved, allow_exile);
     }
     let bk = base.key();
     let oh = base.obs_hash();
-    TERRAIN_CTX_CACHE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let reuse = slot
-            .as_ref()
-            .is_some_and(|(k, o, _)| *k == bk && *o == oh);
-        if !reuse {
-            *slot = Some((bk, oh, TerrainClearCtx::new(base)));
-        }
-        let (_, _, ctx) = slot.as_ref().expect("terrain ctx");
-        let root0 = ctx.root_for_mask(0);
-        let q = query_from_exile(&root0, spec, fated, moved, allow_exile);
-        match combat_decide_with_terrain(ctx, &q) {
-            TerrainCombatVerdict::Accept { mut plan, .. } => {
-                let mut w = plan.spec;
-                w.spawns = spec.spawns;
-                if !plan.won
-                    && !matches!(plan.actions.last(), Some(MinionsMove::EndPhase))
-                {
-                    plan.actions.push(MinionsMove::EndPhase);
-                }
-                Some(Ok((w, plan.actions)))
+    match decide_with_terrain_cached(base, bk, oh, spec, fated, moved, allow_exile) {
+        TerrainCombatVerdict::Accept { mut plan, .. } => {
+            let mut w = plan.spec;
+            w.spawns = spec.spawns;
+            if !plan.won
+                && !matches!(plan.actions.last(), Some(MinionsMove::EndPhase))
+            {
+                plan.actions.push(MinionsMove::EndPhase);
             }
-            TerrainCombatVerdict::Reject(r) => Some(Err(r)),
-            TerrainCombatVerdict::Undecided(_) => None,
+            Some(Ok((w, plan.actions)))
         }
-    })
+        TerrainCombatVerdict::Reject(r) => Some(Err(r)),
+        TerrainCombatVerdict::Undecided(_) => None,
+    }
 }
 
 /// (2026-11-17) A turn's start position and the declaration that led to it ([`StepState::base`]); derefs to the
@@ -2920,22 +2942,20 @@ impl StepState {
         }
 
         // 3. Wave-3 terrain-clearing combat path (`#1621 M2`).
-        if s_cs_opt.is_none() && clearable_masks > 1 {
+        if s_cs_opt.is_none() && clearable_masks > 1 && !in_terrain_solve() {
             let fated: Vec<u8> = cells(side_bb(&self.base, 1)).collect();
             let moved: Vec<u8> = cells(combat_mask).collect();
             let bk = self.base.base_key();
             let oh = self.base.obs_hash();
-            let sched_res = TERRAIN_CTX_CACHE.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                let reuse = slot.as_ref().is_some_and(|(k, o, _)| *k == bk && *o == oh);
-                if !reuse {
-                    *slot = Some((bk, oh, TerrainClearCtx::new(&self.base)));
-                }
-                let (_, _, ctx) = slot.as_ref().expect("terrain ctx");
-                let root0 = ctx.root_for_mask(0);
-                let q = query_from_exile(&root0, &fc_spec, &fated, &moved, self.allow_exile);
-                combat_decide_with_terrain(ctx, &q)
-            });
+            let sched_res = decide_with_terrain_cached(
+                &self.base,
+                bk,
+                oh,
+                &fc_spec,
+                &fated,
+                &moved,
+                self.allow_exile,
+            );
             if let TerrainCombatVerdict::Accept {
                 schedule: Some(sched),
                 ..
@@ -3174,22 +3194,20 @@ impl StepState {
                 return false;
             }
         }
-        if post_opt.is_none() && clearable {
+        if post_opt.is_none() && clearable && !in_terrain_solve() {
             let fated: Vec<u8> = cells(side_bb(&self.base, 1)).collect();
             let moved: Vec<u8> = cells(side_bb(&self.base, 0)).collect();
             let bk = self.base.base_key();
             let oh = self.base.obs_hash();
-            let sched_res = TERRAIN_CTX_CACHE.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                let reuse = slot.as_ref().is_some_and(|(k, o, _)| *k == bk && *o == oh);
-                if !reuse {
-                    *slot = Some((bk, oh, TerrainClearCtx::new(&self.base)));
-                }
-                let (_, _, ctx) = slot.as_ref().expect("terrain ctx");
-                let root0 = ctx.root_for_mask(0);
-                let q = query_from_exile(&root0, &self.spec, &fated, &moved, self.allow_exile);
-                combat_decide_with_terrain(ctx, &q)
-            });
+            let sched_res = decide_with_terrain_cached(
+                &self.base,
+                bk,
+                oh,
+                &self.spec,
+                &fated,
+                &moved,
+                self.allow_exile,
+            );
             match sched_res {
                 TerrainCombatVerdict::Accept {
                     schedule: Some(sched),
@@ -7243,25 +7261,23 @@ impl StepState {
                 return Some(fc_spec);
             }
         }
-        if clearable_masks > 1 {
+        if clearable_masks > 1 && !in_terrain_solve() {
             let fated: Vec<u8> = cells(side_bb(&self.base, 1)).collect();
             let moved: Vec<u8> = cells(combat_mask).collect();
             let bk = self.base.base_key();
             let oh = self.base.obs_hash();
-            let accepted = TERRAIN_CTX_CACHE.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                let reuse = slot.as_ref().is_some_and(|(k, o, _)| *k == bk && *o == oh);
-                if !reuse {
-                    *slot = Some((bk, oh, TerrainClearCtx::new(&self.base)));
-                }
-                let (_, _, ctx) = slot.as_ref().expect("terrain ctx");
-                let root0 = ctx.root_for_mask(0);
-                let q = query_from_exile(&root0, &fc_spec, &fated, &moved, allow_exile);
-                matches!(
-                    combat_decide_with_terrain(ctx, &q),
-                    TerrainCombatVerdict::Accept { .. }
-                )
-            });
+            let accepted = matches!(
+                decide_with_terrain_cached(
+                    &self.base,
+                    bk,
+                    oh,
+                    &fc_spec,
+                    &fated,
+                    &moved,
+                    allow_exile,
+                ),
+                TerrainCombatVerdict::Accept { .. }
+            );
             if accepted {
                 return Some(fc_spec);
             }
@@ -9804,19 +9820,41 @@ fn exact_complete(base: &MinionsState, spec: &TurnSpec) -> Option<Vec<MinionsMov
 /// before falling back to atomic DFS or `TurnSat`.
 const COMPLETE_DP_MAX_NODES: u32 = 32_768;
 
+/// True when `path` contains a terrain-clearing or non-combat spell move (`SpawnTerrain`,
+/// `CastSpell3`, or any `CastSpell`/`CastSpell2` outside the combat-spell whitelist).
+#[inline]
+fn path_has_terrain_op(path: &[MinionsMove]) -> bool {
+    path.iter().any(|mv| match *mv {
+        MinionsMove::SpawnTerrain { .. } | MinionsMove::CastSpell3 { .. } => true,
+        MinionsMove::CastSpell { spell, .. } => {
+            !(spell == SpellId::ManaWell
+                || spell == SpellId::Repeat
+                || spell.is_cat1()
+                || spell == SpellId::ImpendingDoom
+                || spell == SpellId::Trap)
+        }
+        MinionsMove::CastSpell2 { spell, .. } => !(spell.is_cat1() || spell.is_cat2a_disp()),
+        _ => false,
+    })
+}
+
 fn exact_complete_exile(
     base: &MinionsState,
     spec: &TurnSpec,
     allow_exile: bool,
 ) -> Option<Vec<MinionsMove>> {
     let _suspend = DeadlineSuspendGuard::suspend();
+    let in_terrain = in_terrain_solve();
     if let Some(p) = exact_cache_get(base, spec) {
-        return Some(p);
+        if !in_terrain || !path_has_terrain_op(&p) {
+            return Some(p);
+        }
     }
     let mut sp = *spec;
     sp.spawns = [0; NUM_CELLS];
     let spell_assist = has_spell_combat_assist(base);
-    let spell_or_terrain_assist = spell_assist || terrain_clear_masks(base) > 1;
+    let terrain_assist = !in_terrain && terrain_clear_masks(base) > 1;
+    let spell_or_terrain_assist = spell_assist || terrain_assist;
     if legal_on() || spell_or_terrain_assist {
         let fated: Vec<u8> = cells(side_bb(base, 1)).collect();
         let moved: Vec<u8> = cells(side_bb(base, 0)).collect();
@@ -9892,7 +9930,7 @@ fn sat_complete_fallback(
     sp: &TurnSpec,
     allow_exile: bool,
 ) -> Option<Vec<MinionsMove>> {
-    if terrain_clear_masks(base) > 1 {
+    if !in_terrain_solve() && terrain_clear_masks(base) > 1 {
         let fated: Vec<u8> = cells(side_bb(base, 1)).collect();
         let moved: Vec<u8> = cells(side_bb(base, 0)).collect();
         if let Some(Ok((_, path))) = combat_check_exile(base, sp, &fated, &moved, allow_exile) {
@@ -21715,15 +21753,17 @@ mod spells_wave3456_tests {
     use playground_core::Game;
 
     use super::{
-        combat_core_masks, dp_realize_outcome_bounded, extract_combat_plan_spends,
-        realize_sequential, relaxed_dp, retreated_orig_bb_for_moves, turn_actions, DpOutcome,
-        SpellEvalCtx, Stage, StepState, CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, CS_NORMALIZE_CHOICE,
-        CS_RELOCATE_BASE_CHOICE, END_DUR_BLOCKADE_CHOICE, END_DUR_DONE_CHOICE, END_DUR_DOOM_CHOICE,
-        END_DUR_TERRAIN_BASE_CHOICE, END_DUR_W5_BASE_CHOICE, PCB_DONE_CHOICE,
-        PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
-        SETTLE_USE_WELL_CHOICE, SPELL_PHASE_S0_ALT_CARD, SPELL_PHASE_S1_WELL,
+        combat_check_exile, combat_core_masks, dp_realize_outcome_bounded, exact_complete_exile,
+        extract_combat_plan_spends, known_realizable_status, realize_sequential, relaxed_dp,
+        retreated_orig_bb_for_moves, side_bb, terrain_clear_masks, turn_actions, DpOutcome,
+        FastCheck, SpellEvalCtx, Stage, StepState, CS_DISP_BASE_CHOICE, CS_DONE_CHOICE,
+        CS_NORMALIZE_CHOICE, CS_RELOCATE_BASE_CHOICE, END_DUR_BLOCKADE_CHOICE,
+        END_DUR_DONE_CHOICE, END_DUR_DOOM_CHOICE, END_DUR_TERRAIN_BASE_CHOICE,
+        END_DUR_W5_BASE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE,
+        SETTLE_SKIP_OR_RANDOM_CHOICE, SETTLE_USE_WELL_CHOICE, SPELL_PHASE_S0_ALT_CARD,
+        SPELL_PHASE_S1_WELL,
     };
-    use crate::bitboard::{bit, has};
+    use crate::bitboard::{bit, cells, has};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NO_CELL, NUM_CELLS};
     use crate::pcb::CAT3_RETREAT;
@@ -21731,7 +21771,10 @@ mod spells_wave3456_tests {
         EnemyDisp, SpellId, SpellState, SpellTurnSpec, UnitDur, CAT3_SPELL_MASK, DUR_WING_CLIP,
         FULL_46_SPELL_MASK, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM, WILD_CARD_MODE_DAMAGE,
     };
-    use crate::turn::{TurnSpec, MOVE_OFF, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON};
+    use crate::turn::{
+        attack_part_combat_only, realize_attack, TurnSpec, MOVE_EXILE, MOVE_OFF, TARGET_KILL,
+        TARGET_STAY, TARGET_UNSUMMON,
+    };
     use crate::units::{TerrainKind, Unit, NECRO_BASIC, NUM_BUYABLE};
 
     fn full46_board(mana: i8, money: u16, hand: &[SpellId], spawn_locked: bool) -> MinionsState {
@@ -22816,6 +22859,174 @@ mod spells_wave3456_tests {
             st_r4.spec.spells.combat_cards[SpellId::Fester.index()],
             1,
             "R4: finish_moves must preserve combat_cards[Fester] without clobbering post_opt!"
+        );
+    }
+
+    /// Reproduces the exact re-entrancy call chain caught by Full-46 soak (`#27`):
+    /// `combat_check_exile` -> `combat_decide_with_terrain` -> `attack_part_combat_only` ->
+    /// `steps::turn_actions` -> `exact_complete_exile` -> `combat_check_exile` on a state with
+    /// multiple clearable terrains where `realize_attack` & `realize_sequential` fall short
+    /// (delayed move-attack-exile relay onto `b=(2,2)`: `f_2` at `b` moves to `d=(2,1)` and in
+    /// the same greedy `M` pass `f_3` at `e=(2,3)` (`32 > 22`) immediately plugs `b`, blocking
+    /// `f_ex` at `a=(3,2)` from staging at `b` to kill `e_tgt=(1,2)` and exile; meanwhile ground
+    /// `f_mover` must cross `Flood` cleared via `Normalize(Flood)` while unrelated `Earthquake`
+    /// remains clearable on `s0`).
+    /// Also verifies zero `EXACT_CACHE` reverse-poisoning and zero `MEMO`/`XMEMO` poisoning.
+    #[test]
+    fn terrain_reentry_combat_check_exile_no_panic_no_poison() {
+        // Two clearable terrains: `Flood` at (1,0) blocks ground Zombie f_mover (0,1)->(1,0);
+        // `Earthquake` at (4,0) stays clearable even AFTER `Normalize(Flood)` so
+        // `terrain_clear_masks(&s0) > 1` still holds inside `attack_part_combat_only(&s0, &fc, true)`!
+        let mut s = full46_board(4, 0, &[SpellId::Normalize, SpellId::Normalize], true);
+        let h_flood = idx(1, 0);
+        let h_eq = idx(4, 0);
+        let f_mover = idx(0, 1); // ground Zombie moving onto Flood (1,0)
+        let d = idx(2, 1); // destination of f_2 (cell 12)
+        let b = idx(2, 2); // sole common neighbor of a=(3,2) and e_tgt=(1,2) (cell 22)
+        let a = idx(3, 2); // f_ex (Skeleton, atk 5, speed 1, blink): moves 23->22, kills 21, exiles
+        let e_cell = idx(2, 3); // f_3 (Zombie, cell 32 > 22): declared to end on b=(2,2)
+        let e_tgt = idx(1, 2); // enemy Ghost (def 4) at (1,2), out of range of a=(3,2)
+        s.cells[f_mover as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[b as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[a as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[e_cell as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[e_tgt as usize] = encode_cell(1, Unit::GHOST);
+        {
+            let sp = s.spells.as_deref_mut().expect("spells");
+            sp.terrains[TerrainKind::Flood.index()] = h_flood;
+            sp.terrains[TerrainKind::Earthquake.index()] = h_eq;
+        }
+        assert!(terrain_clear_masks(&s) > 1, "base must have clearable terrains");
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[e_tgt as usize] = TARGET_KILL;
+        spec.moves[idx(0, 0) as usize] = 0;
+        spec.moves[f_mover as usize] = MOVE_OFF[f_mover as usize][h_flood as usize];
+        spec.moves[b as usize] = MOVE_OFF[b as usize][d as usize];
+        spec.moves[a as usize] = MOVE_EXILE;
+        spec.moves[e_cell as usize] = MOVE_OFF[e_cell as usize][b as usize];
+
+        let fated: Vec<u8> = cells(side_bb(&s, 1)).collect();
+        let moved: Vec<u8> = cells(side_bb(&s, 0)).collect();
+
+        // Confirm that even after `Normalize(Flood)`, pure `realize_attack` and
+        // `realize_sequential` fall short (greedy `M` plugs `b` with `f_3` before `f_ex` can
+        // relay), so `attack_part_combat_only(&s0, ...)` MUST fall through to
+        // `steps::turn_actions` -> `exact_complete_exile` -> re-entrant `combat_check_exile`!
+        let mv_norm = MinionsMove::CastSpell {
+            spell: SpellId::Normalize,
+            target: h_flood,
+        };
+        assert!(Minions::is_legal(&s, &mv_norm), "Normalize(Flood) must be legal");
+        let s0_norm = Minions::apply(&s, &mv_norm);
+        assert!(
+            terrain_clear_masks(&s0_norm) > 1,
+            "partial-clear s0 must still have clearable Earthquake"
+        );
+        let r_fast = realize_attack(&s0_norm, &spec);
+        assert!(
+            r_fast.next.winner == 0
+                && (r_fast.fidelity.done_kills < r_fast.fidelity.declared_kills
+                    || r_fast.fidelity.done_moves < r_fast.fidelity.declared_moves),
+            "fast realizer must fall short so attack_part_combat_only hits turn_actions fallback"
+        );
+        assert!(
+            realize_sequential(&s0_norm, &spec, 0, None).is_none(),
+            "realize_sequential must also fall short so turn_actions hits exact_complete"
+        );
+
+        // 1. Pre-check: `attack_part_combat_only` MUST reject `s` (Flood blocks f_mover; must not
+        //    silently truncate `Normalize` into `Ok((s, []))` or poison `MEMO`/`XMEMO`).
+        let r_pre = attack_part_combat_only(&s, &spec, true);
+        assert!(
+            r_pre.is_err(),
+            "attack_part_combat_only must reject when terrain blocks combat, got: {:?}",
+            r_pre.map(|(_, acts)| acts)
+        );
+        assert_ne!(
+            known_realizable_status(&s, &spec),
+            FastCheck::Impossible,
+            "in_terrain_solve must not poison MEMO with FastCheck::Impossible"
+        );
+
+        // 2. Top-level `combat_check_exile` enters `combat_decide_with_terrain`, clears Flood via
+        //    `Normalize(Flood)` -> `s0` (still has clearable Earthquake!), calls
+        //    `attack_part_combat_only(&s0, &fc, true)` -> `turn_actions` -> `exact_complete_exile`
+        //    -> re-entrant `combat_check_exile`: must NOT panic or recurse infinitely!
+        let res = combat_check_exile(&s, &spec, &fated, &moved, true)
+            .expect("combat_check_exile must decide")
+            .expect("combat_check_exile must accept via Normalize(Flood) + delayed exile relay");
+        let (_, acts) = res;
+        assert!(
+            acts.iter().any(|m| matches!(
+                m,
+                MinionsMove::CastSpell {
+                    spell: SpellId::Normalize,
+                    target,
+                } if *target == h_flood
+            )),
+            "realized actions must clear Flood via Normalize: {acts:?}"
+        );
+        assert!(
+            !acts.iter().any(|m| matches!(
+                m,
+                MinionsMove::CastSpell {
+                    spell: SpellId::Normalize,
+                    target,
+                } if *target == h_eq
+            )),
+            "re-entrant solve must NOT clear unrelated Earthquake: {acts:?}"
+        );
+        // Replay every realized action through `Minions::is_legal` and check final state.
+        let mut cur = s.clone();
+        for mv in &acts {
+            assert!(
+                Minions::is_legal(&cur, mv),
+                "replayed move {mv:?} illegal on state"
+            );
+            cur = Minions::apply(&cur, mv);
+        }
+        assert!(cur.piece_at(e_tgt).is_none(), "target enemy must be killed");
+        assert_eq!(
+            cur.piece_at(h_flood),
+            Some((0, Unit::ZOMBIE)),
+            "f_mover must reach cleared Flood hex"
+        );
+        assert_eq!(
+            cur.piece_at(d),
+            Some((0, Unit::ZOMBIE)),
+            "f_2 must vacate b to d"
+        );
+        assert_eq!(
+            cur.piece_at(b),
+            Some((0, Unit::ZOMBIE)),
+            "f_3 must move into b after f_ex exiles"
+        );
+        assert!(cur.piece_at(a).is_none(), "f_ex must be exiled");
+        assert_eq!(
+            cur.terrains()[TerrainKind::Earthquake.index()],
+            h_eq,
+            "Earthquake must remain untouched"
+        );
+
+        // 3. Top-level `exact_complete_exile` populates `EXACT_CACHE` with the `Normalize` path;
+        //    a subsequent `attack_part_combat_only` MUST still reject (no `EXACT_CACHE` reverse
+        //    poisoning!).
+        let cached_path =
+            exact_complete_exile(&s, &spec, true).expect("top-level exact_complete_exile ok");
+        assert!(
+            cached_path.iter().any(|m| matches!(
+                m,
+                MinionsMove::CastSpell {
+                    spell: SpellId::Normalize,
+                    ..
+                }
+            )),
+            "top-level path must use Normalize"
+        );
+        assert!(
+            attack_part_combat_only(&s, &spec, true).is_err(),
+            "attack_part_combat_only must not accept cached Normalize path from EXACT_CACHE"
         );
     }
 }

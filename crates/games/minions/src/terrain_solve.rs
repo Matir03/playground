@@ -8,7 +8,7 @@
 //! `SpellPipelineComplete.lean` Hooks `(c)` (`L13007`), `(d)` (`L13178`), and `(f)` (`L13597`) are
 //! explicitly bounded completeness approximations outside Wave-3 Paradigm-1 scope.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::bitboard::{bit, cells, has, reachable, Bb, FULL};
@@ -1558,6 +1558,46 @@ pub enum TerrainCombatVerdict {
     Undecided(Reason),
 }
 
+thread_local! {
+    /// Re-entrancy guard set for the dynamic extent of [`combat_decide_with_terrain`]
+    /// and non-terrain combat realization fallbacks (`attack_part_combat_only`).
+    static IN_TERRAIN_SOLVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// RAII guard marking the current thread as inside terrain-clearing combat resolution
+/// (or a non-terrain combat fallback) so nested `steps::turn_actions` / `combat_check_exile`
+/// calls solve combat strictly without re-entering [`combat_decide_with_terrain`] or clearing
+/// additional terrains.
+pub(crate) struct TerrainSolveGuard {
+    prev: bool,
+}
+
+impl TerrainSolveGuard {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        let prev = IN_TERRAIN_SOLVE.with(|c| {
+            let p = c.get();
+            c.set(true);
+            p
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for TerrainSolveGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IN_TERRAIN_SOLVE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Returns true while executing inside [`combat_decide_with_terrain`] or a non-terrain
+/// combat realization fallback.
+#[inline]
+pub(crate) fn in_terrain_solve() -> bool {
+    IN_TERRAIN_SOLVE.with(Cell::get)
+}
+
 /// Decide combat legality of `q` on `ctx` with bounded-FPT terrain clearing (`|T_0| <= 4`, `#1621 M2`):
 /// 1. Tests `M = 0` first (0-cost fast path).
 /// 2. Only if `M = 0` does not accept, iterates clearable subsets `M ⊆ T_0` in ascending
@@ -1566,6 +1606,7 @@ pub enum TerrainCombatVerdict {
 ///    whenever `|M| > c_normalize`), verifies [`has_valid_reloc_schedule_with_query`] so partial
 ///    `Stage::Moves` nodes never hit dead ends entering `Stage::CombatSpells`!
 pub fn combat_decide_with_terrain(ctx: &TerrainClearCtx, q: &Query) -> TerrainCombatVerdict {
+    let _terrain_guard = TerrainSolveGuard::enter();
     // 1. Fast path: test `M = 0` first!
     let v0 = static_decide_on_mask(ctx, 0, q);
     match v0 {

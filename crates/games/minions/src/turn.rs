@@ -89,6 +89,7 @@ use crate::spells::{
 use crate::steps::{combat_core_masks, turn_actions};
 use crate::terrain_solve::{
     apply_end_durations_and_settlement, terrain_op_to_move, verify_actions_legal,
+    TerrainSolveGuard,
 };
 use crate::units::{
     Attack, TerrainKind, Unit, ADV_NECRO_FULL_NAMES, BUYABLE, N_ADV_NECROS, N_ADV_NECROS_FULL,
@@ -2040,7 +2041,12 @@ pub fn attack_part_combat_only(
     // Complete fallback via `steps::turn_actions` (runs DP, sequential, exact DFS, and SAT),
     // stopping strictly before `EndPhase` / spawn / non-combat EOT spells so `s_cs` stays in
     // `PHASE_ATTACK` without truncating `fpt_spell_lift` / `disp_tier3_search` combat traces (`B7c`).
-    let full_acts = turn_actions(base, &fc).map_err(|_| "combat attack part failed to realize")?;
+    // Guarded by `TerrainSolveGuard` so `turn_actions` never re-enters `combat_decide_with_terrain`
+    // or clears additional terrains outside the caller's accounted terrain schedule.
+    let full_acts = {
+        let _no_terrain = TerrainSolveGuard::enter();
+        turn_actions(base, &fc).map_err(|_| "combat attack part failed to realize")?
+    };
     let mut s = base.clone();
     let mut kept = Vec::with_capacity(full_acts.len());
     for mv in full_acts {
@@ -2065,6 +2071,9 @@ pub fn attack_part_combat_only(
             _ => false,
         };
         if stop_here {
+            if !matches!(mv, MinionsMove::EndPhase) {
+                return Err("combat fallback emitted non-combat move");
+            }
             break;
         }
         if !allow_exile && matches!(mv, MinionsMove::Exile { .. }) {
