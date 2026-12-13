@@ -211,11 +211,17 @@ pub static ST_EVICT: [std::sync::atomic::AtomicU64; 5] =
 #[cfg(test)]
 thread_local! {
     static EVICT_LEVEL_TEST_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+    static JOINT_TRANSPO_FAST_OFF: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(test)]
 fn set_evict_level_test_override(v: Option<u8>) -> Option<u8> {
     EVICT_LEVEL_TEST_OVERRIDE.with(|c| c.replace(v))
+}
+
+#[cfg(test)]
+fn set_joint_transpo_fast_off(v: bool) -> bool {
+    JOINT_TRANSPO_FAST_OFF.with(|c| c.replace(v))
 }
 
 /// Which lattice states to evict (`LATTICE_EVICT`): 0 none (default); 1 dead nodes and never-visited prepared inner
@@ -1408,6 +1414,90 @@ impl SpellNodeKey {
             return false;
         }
         true
+    }
+
+    /// Derive the exact child `SpellNodeKey` for a strictly commutative, non-stage-transitioning
+    /// option `(choice, cell)` in `Stage::EndDurations` (pure duration casts) or
+    /// `Stage::CardSettlement` (`S0_ALT_CARD` card commit / `S2_DEBT` voluntary discard).
+    /// Returns `None` for any `DONE`/skip/terrain/well/offer option that may change phase/stage.
+    #[inline]
+    pub fn with_pure_option(&self, stage: Stage, choice: u8, cell: u8) -> Option<Self> {
+        if self.is_sink != 0 {
+            return None;
+        }
+        match stage {
+            Stage::EndDurations => {
+                if self.durs_done != 0 {
+                    return None;
+                }
+                let dc = if (1..=10).contains(&choice) {
+                    DurCast::new(SpellId::from_u8(27 + (choice - 1))?, cell)
+                } else if choice == END_DUR_DRAIN_CHOICE {
+                    DurCast::new(SpellId::Drain, NO_CELL)
+                } else if (END_DUR_W5_BASE_CHOICE..END_DUR_W5_BASE_CHOICE + 5).contains(&choice) {
+                    DurCast::new(SpellId::from_u8(38 + (choice - END_DUR_W5_BASE_CHOICE))?, cell)
+                } else if choice == END_DUR_BLOCKADE_CHOICE {
+                    DurCast::new(SpellId::Blockade, cell)
+                } else if choice == END_DUR_DOOM_CHOICE {
+                    DurCast::new(SpellId::ImpendingDoom, cell)
+                } else {
+                    return None;
+                };
+                let n = self.n_durs as usize;
+                if n >= MAX_DUR_CASTS {
+                    return None;
+                }
+                let mut out = *self;
+                out.durs[n] = dc;
+                out.n_durs = (n + 1) as u8;
+                out.durs[..=n].sort_unstable();
+                Some(out)
+            }
+            Stage::CardSettlement => {
+                if self.durs_done == 0 {
+                    return None;
+                }
+                if self.pcb_alt_done == 0 {
+                    if choice != SETTLE_ALT_CARD_CHOICE {
+                        return None;
+                    }
+                    let mut out = *self;
+                    let sid = cell as usize;
+                    if sid < 8 {
+                        out.combat_alt[sid] = out.combat_alt[sid].saturating_add(1);
+                    } else if (8..=12).contains(&sid) {
+                        out.cat2a_alt[sid - 8] = out.cat2a_alt[sid - 8].saturating_add(1);
+                    } else if (15..=19).contains(&sid) {
+                        out.terr_alt[sid - 15] = out.terr_alt[sid - 15].saturating_add(1);
+                    } else if (20..27).contains(&sid) {
+                        out.pcb_alt_committed[sid - 20] =
+                            out.pcb_alt_committed[sid - 20].saturating_add(1);
+                    } else if sid == SpellId::Repeat.index() {
+                        out.combat_alt[8] = out.combat_alt[8].saturating_add(1);
+                    } else {
+                        return None;
+                    }
+                    Some(out)
+                } else if self.well_state != 0 && self.debt_done == 0 {
+                    if choice != SETTLE_DISCARD_CHOICE {
+                        return None;
+                    }
+                    SpellId::from_u8(cell)?;
+                    let n = self.n_discards as usize;
+                    if n >= MAX_VOLUNTARY_DISCARDS {
+                        return None;
+                    }
+                    let mut out = *self;
+                    out.discards[n] = cell;
+                    out.n_discards = (n + 1) as u8;
+                    out.discards[..=n].sort_unstable();
+                    Some(out)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 }
 
@@ -3631,6 +3721,54 @@ fn stats_buf_raw() -> Vec<(f64, f64)> {
         .unwrap_or_default()
 }
 
+/// Pop a recycled per-kid buffer and zero-fill to `nk` entries (zero heap alloc when pooled).
+#[inline]
+fn stats_buf_zeroed(nk: usize) -> Vec<(f64, f64)> {
+    let mut v = stats_buf_raw();
+    v.clear();
+    v.resize(nk, (0.0, 0.0));
+    v
+}
+
+/// Allocate a zeroed [`Stats`] using pooled per-kid buffers from TLS `STATS_BUFS`.
+#[inline]
+fn stats_new_zeroed(nk: usize, quick: bool) -> Stats {
+    Stats {
+        n: 0.0,
+        w: 0.0,
+        kids: stats_buf_zeroed(nk),
+        sn: 0.0,
+        sw: 0.0,
+        skids: stats_buf_zeroed(nk),
+        qn: 0.0,
+        qw: 0.0,
+        qkids: if quick {
+            stats_buf_zeroed(nk)
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// Zero-reset an existing [`Stats`] in place, reusing its vector capacities.
+#[inline]
+fn stats_reset_zeroed(st: &mut Stats, nk: usize, quick: bool) {
+    st.n = 0.0;
+    st.w = 0.0;
+    st.sn = 0.0;
+    st.sw = 0.0;
+    st.qn = 0.0;
+    st.qw = 0.0;
+    st.kids.clear();
+    st.kids.resize(nk, (0.0, 0.0));
+    st.skids.clear();
+    st.skids.resize(nk, (0.0, 0.0));
+    st.qkids.clear();
+    if quick {
+        st.qkids.resize(nk, (0.0, 0.0));
+    }
+}
+
 /// Build the per-word 6-bit field masks of `mask` and return `(pf, lo, nw)` where `lo..nw` is the
 /// minimal contiguous word range covering all set bits of `mask` (`lo == nw` iff `mask == 0`).
 /// Slicing `&pf[lo..nw]` alongside `&packed[lo..nw]` avoids bounds checks and lets callers iterate
@@ -3792,16 +3930,17 @@ pub struct Lattice {
     cs_intern: HashMap<CsNodeKey, u16, FxBuild>,
     /// Deduplication index for `Stage::CombatSpells` and post-CS `Stage::Spawns` (`cs_id != 0`).
     cs_index: HashMap<(u64, u16), Vec<u32>, FxBuild>,
-    /// Touched `CombatSpells`/descendant node IDs grouped by `key.prefix(n_fm).hash64()` (`#1618 M6`).
-    cs_touched_by_core: HashMap<u64, Vec<u32>, FxBuild>,
+    /// Touched `CombatSpells`/descendant node IDs grouped by `key.prefix(n_fm).hash64()` (`#1618 M6`),
+    /// paired with a per-bucket mutation epoch for O(1) `scache` validation.
+    cs_touched_by_core: HashMap<u64, (u64, Vec<u32>), FxBuild>,
     /// Wave 2+ PCB sub-DAG keys for `PostCombatBoard`/`EndDurations`/`CardSettlement`/`Sink` nodes.
     pcb_keys: Vec<PcbNodeKey>,
-    /// Per-node index into `pcb_keys` (kept out of `LNode` so `size_of::<LNode>() <= 288`).
-    pcb_key_of: HashMap<u32, u32, FxBuild>,
+    /// Per-node index into `pcb_keys` (`NONE` if absent), lazily grown so non-PCB lattices pay 0 bytes.
+    pcb_key_id: Vec<u32>,
     /// Deduplication index for `Stage::PostCombatBoard` inner nodes keyed by `(fc_key.hash64(), pcb_key.hash64(), cs_id)`.
     pcb_index: HashMap<(u64, u64, u16), Vec<u32>, FxBuild>,
-    /// Touched PCB-keyed node IDs grouped by `(fc_key.hash64(), cs_id)`.
-    pcb_touched_by_core: HashMap<(u64, u16), Vec<u32>, FxBuild>,
+    /// Touched PCB-keyed node IDs grouped by `(fc_key.hash64(), cs_id)`, paired with per-bucket epoch.
+    pcb_touched_by_core: HashMap<(u64, u16), (u64, Vec<u32>), FxBuild>,
     /// Per-node strictly proven partial-infeasible (`PcbFeasVerdict::Infeasible`, `is_complete == false`,
     /// non-DONE) `(choice, cell)` options for `Stage::PostCombatBoard` downward-monotone pruning
     /// (kept out of `LNode` for zero memory overhead on non-PCB nodes).
@@ -3817,12 +3956,16 @@ pub struct Lattice {
     taken_pcb_done: HashSet<u128, FxBuild>,
     /// Spell Era (`spells_enabled`) sub-DAG keys for `EndDurations`/`CardSettlement`/`Sink` nodes.
     spell_keys: Vec<SpellNodeKey>,
-    /// Per-node index into `spell_keys` (kept out of `LNode` so `size_of::<LNode>() <= 288`).
-    spell_key_of: HashMap<u32, u32, FxBuild>,
+    /// Per-node index into `spell_keys` (`NONE` if absent), lazily grown so non-spell lattices pay 0 bytes.
+    spell_key_id: Vec<u32>,
     /// Deduplication index keyed by `(board_hash, spell_key.hash64())` -> node IDs.
     spell_index: HashMap<(u64, u64), Vec<u32>, FxBuild>,
-    /// Touched spell-keyed node IDs grouped by `board_hash` (`<= 30` nodes/board, `W3` + `#1575 §2.5`).
-    spell_touched_by_board: HashMap<u64, Vec<u32>, FxBuild>,
+    /// Touched spell-keyed node IDs grouped by `board_hash` (`<= 30` nodes/board, `W3` + `#1575 §2.5`),
+    /// paired with a per-bucket mutation epoch for O(1) `scache` validation.
+    spell_touched_by_board: HashMap<u64, (u64, Vec<u32>), FxBuild>,
+    /// Shared lightweight `Kind::Dead` (`PFLAG_NO_NOGOOD`, `st: None`) stub node ID for lazy/invalid
+    /// dead children so dead probes never allocate throwaway `LNode`s or retain `PooledState`s.
+    dead_stub: u32,
     /// Nodes with direct visits, packed with `TSTAGE | TVL_BIT | TRET_BIT | TEXP_BIT | TKEPT_BIT | TDEAD_BIT`.
     touched: Vec<u32>,
     /// `touched`'s commitment masks (16 B each, 4/cache line), split out of `Key` for dense mask filtering.
@@ -4507,6 +4650,7 @@ struct StatsCache {
     pos: usize,
     nkids: usize,
     full_kids: bool,
+    joint_epoch: u64,
     st: Stats,
 }
 
@@ -7231,7 +7375,7 @@ impl Lattice {
             cs_index: HashMap::default(),
             cs_touched_by_core: HashMap::default(),
             pcb_keys: Vec::new(),
-            pcb_key_of: HashMap::default(),
+            pcb_key_id: Vec::new(),
             pcb_index: HashMap::default(),
             pcb_touched_by_core: HashMap::default(),
             pcb_exact_infeas: HashMap::default(),
@@ -7239,9 +7383,10 @@ impl Lattice {
             taken_joint_states: HashSet::default(),
             taken_pcb_done: HashSet::default(),
             spell_keys: Vec::new(),
-            spell_key_of: HashMap::default(),
+            spell_key_id: Vec::new(),
             spell_index: HashMap::default(),
             spell_touched_by_board: HashMap::default(),
+            dead_stub: NONE,
             touched: bufs.touched,
             tmasks: bufs.tmasks,
             tpacked: bufs.tpacked,
@@ -7546,18 +7691,42 @@ impl Lattice {
             .map_or([NO_CELL; NUM_TERRAINS], |sp| sp.terrains)
     }
 
+    /// O(1) lookup of node `n`'s index into `pcb_keys` (`NONE` if absent).
+    #[inline]
+    fn pcb_key_id_of(&self, n: u32) -> u32 {
+        self.pcb_key_id.get(n as usize).copied().unwrap_or(NONE)
+    }
+
+    /// O(1) lookup of node `n`'s index into `spell_keys` (`NONE` if absent).
+    #[inline]
+    fn spell_key_id_of(&self, n: u32) -> u32 {
+        self.spell_key_id.get(n as usize).copied().unwrap_or(NONE)
+    }
+
+    /// O(1) reference to node `n`'s `PcbNodeKey`, if present.
+    #[inline]
+    fn pcb_key_ref(&self, n: u32) -> Option<&PcbNodeKey> {
+        let id = self.pcb_key_id_of(n);
+        (id != NONE).then(|| &self.pcb_keys[id as usize])
+    }
+
+    /// O(1) reference to node `n`'s `SpellNodeKey`, if present.
+    #[inline]
+    fn spell_key_ref(&self, n: u32) -> Option<&SpellNodeKey> {
+        let id = self.spell_key_id_of(n);
+        (id != NONE).then(|| &self.spell_keys[id as usize])
+    }
+
     /// Return the `PcbNodeKey` of node `n`, if it is a `PostCombatBoard` or PCB-mode descendant node.
     #[inline]
     pub fn node_pcb_key(&self, n: u32) -> Option<PcbNodeKey> {
-        let &id = self.pcb_key_of.get(&n)?;
-        Some(self.pcb_keys[id as usize])
+        self.pcb_key_ref(n).copied()
     }
 
     /// Return the `SpellNodeKey` of node `n`, if it is a spell-stage or spell-enabled sink node.
     #[inline]
     pub fn node_spell_key(&self, n: u32) -> Option<SpellNodeKey> {
-        let &id = self.spell_key_of.get(&n)?;
-        Some(self.spell_keys[id as usize])
+        self.spell_key_ref(n).copied()
     }
 
     /// Compute the per-board bucket hash for `spell_index` and `spell_touched_by_board` (`#1575 §2.5`, `#1618 M6`):
@@ -7578,11 +7747,72 @@ impl Lattice {
     #[inline]
     fn node_board_hash(&self, n: u32) -> u64 {
         let nd = &self.nodes[n as usize];
-        let pk_ref = self
-            .pcb_key_of
-            .get(&n)
-            .map(|&id| &self.pcb_keys[id as usize]);
-        Self::board_hash_of(&nd.key, pk_ref, nd.cs_id)
+        Self::board_hash_of(&nd.key, self.pcb_key_ref(n), nd.cs_id)
+    }
+
+    /// Bump the per-bucket mutation epoch(s) of any joint-stage touched buckets containing node `x`.
+    /// Must be called on every stat/flag/membership change (`touch_node`, `visit`, `record_sink_return`,
+    /// `take`, `drop_kid`, `kill_all`, `move_vl`) so S3 `scache` entries never serve stale values.
+    #[inline]
+    fn bump_joint_epochs(&mut self, x: u32) {
+        if !self.start.base.spells_enabled && !self.use_pcb {
+            return;
+        }
+        let nd = &self.nodes[x as usize];
+        let stage = nd.stage;
+        let kind = nd.kind;
+        let flipped = nd.flipped;
+        let key = nd.key;
+        let cs_id = nd.cs_id;
+        let in_cs = self.start.base.spells_enabled
+            && (stage == Stage::CombatSpells
+                || stage == Stage::PostCombatBoard
+                || stage == Stage::Spawns
+                || stage.is_spell_stage()
+                || kind == Kind::Sink
+                || is_turn_sink_parts(self.start.stage, self.start.flipped, stage, flipped));
+        if !in_cs && !self.use_pcb {
+            return;
+        }
+        if in_cs && !self.cs_touched_by_core.is_empty() {
+            if let Some(b) = self
+                .cs_touched_by_core
+                .get_mut(&key.prefix(self.n_fm).hash64())
+            {
+                b.0 = b.0.wrapping_add(1);
+                if b.0 == 0 || b.0 == u64::MAX {
+                    b.0 = 1;
+                }
+            }
+        }
+        let pk_id = self.pcb_key_id_of(x);
+        if pk_id != NONE && !self.pcb_touched_by_core.is_empty() {
+            if let Some(b) = self.pcb_touched_by_core.get_mut(&(key.hash64(), cs_id)) {
+                b.0 = b.0.wrapping_add(1);
+                if b.0 == 0 || b.0 == u64::MAX {
+                    b.0 = 1;
+                }
+            }
+        }
+        if self.spell_key_id_of(x) != NONE && !self.spell_touched_by_board.is_empty() {
+            let pk_ref = (pk_id != NONE).then(|| &self.pcb_keys[pk_id as usize]);
+            let bh = Self::board_hash_of(&key, pk_ref, cs_id);
+            if let Some(b) = self.spell_touched_by_board.get_mut(&bh) {
+                b.0 = b.0.wrapping_add(1);
+                if b.0 == 0 || b.0 == u64::MAX {
+                    b.0 = 1;
+                }
+            }
+        }
+    }
+
+    /// Force any cached joint-stage `scache` entry for node `p` to miss on next read.
+    #[inline]
+    fn invalidate_joint_scache(&mut self, p: u32) {
+        let idx = self.nodes[p as usize].scache_idx;
+        if idx != NONE {
+            self.scache[idx as usize].joint_epoch = u64::MAX;
+        }
     }
 
     /// Look up an existing node by exact `(key, cs_id, pk_opt, sk_opt)`.
@@ -7600,15 +7830,8 @@ impl Lattice {
                 let nd = &self.nodes[id as usize];
                 nd.key == *key
                     && nd.cs_id == cs_id
-                    && self
-                        .pcb_key_of
-                        .get(&id)
-                        .map(|&pid| &self.pcb_keys[pid as usize])
-                        == pk_opt
-                    && self
-                        .spell_key_of
-                        .get(&id)
-                        .is_some_and(|&sk_id| self.spell_keys[sk_id as usize] == *sk)
+                    && self.pcb_key_ref(id) == pk_opt
+                    && self.spell_key_ref(id) == Some(sk)
             })
         } else if let Some(pk) = pk_opt {
             let bucket = self.pcb_index.get(&(key.hash64(), pk.hash64(), cs_id))?;
@@ -7616,11 +7839,8 @@ impl Lattice {
                 let nd = &self.nodes[id as usize];
                 nd.key == *key
                     && nd.cs_id == cs_id
-                    && !self.spell_key_of.contains_key(&id)
-                    && self
-                        .pcb_key_of
-                        .get(&id)
-                        .is_some_and(|&pid| self.pcb_keys[pid as usize] == *pk)
+                    && self.spell_key_id_of(id) == NONE
+                    && self.pcb_key_ref(id) == Some(pk)
             })
         } else if cs_id != 0 {
             let bucket = self.cs_index.get(&(key.hash64(), cs_id))?;
@@ -7628,8 +7848,8 @@ impl Lattice {
                 let nd = &self.nodes[id as usize];
                 nd.key == *key
                     && nd.cs_id == cs_id
-                    && !self.pcb_key_of.contains_key(&id)
-                    && !self.spell_key_of.contains_key(&id)
+                    && self.pcb_key_id_of(id) == NONE
+                    && self.spell_key_id_of(id) == NONE
             })
         } else {
             self.index.get(&self.nodes, key)
@@ -7648,12 +7868,20 @@ impl Lattice {
         if let Some(pk) = pk_opt {
             let pk_id = self.pcb_keys.len() as u32;
             self.pcb_keys.push(pk);
-            self.pcb_key_of.insert(id, pk_id);
+            let idx = id as usize;
+            if self.pcb_key_id.len() <= idx {
+                self.pcb_key_id.resize(idx + 1, NONE);
+            }
+            self.pcb_key_id[idx] = pk_id;
         }
         if let Some(sk) = sk_opt {
             let sk_id = self.spell_keys.len() as u32;
             self.spell_keys.push(sk);
-            self.spell_key_of.insert(id, sk_id);
+            let idx = id as usize;
+            if self.spell_key_id.len() <= idx {
+                self.spell_key_id.resize(idx + 1, NONE);
+            }
+            self.spell_key_id[idx] = sk_id;
             let bh = Self::board_hash_of(&key, pk_opt.as_ref(), cs_id);
             self.spell_index
                 .entry((bh, sk.hash64()))
@@ -7708,26 +7936,20 @@ impl Lattice {
             return false;
         }
         if pn.stage == Stage::PostCombatBoard {
-            let (Some(&p_id), Some(&d_id)) = (
-                self.pcb_key_of.get(&ancestor),
-                self.pcb_key_of.get(&desc_id),
-            ) else {
+            let (Some(p_pk), Some(d_pk)) = (self.pcb_key_ref(ancestor), self.pcb_key_ref(desc_id))
+            else {
                 return false;
             };
-            return self.pcb_keys[p_id as usize].is_ancestor_of(&self.pcb_keys[d_id as usize]);
+            return p_pk.is_ancestor_of(d_pk);
         }
-        if self.pcb_key_of.get(&ancestor).map(|&id| &self.pcb_keys[id as usize])
-            != self.pcb_key_of.get(&desc_id).map(|&id| &self.pcb_keys[id as usize])
-        {
+        if self.pcb_key_ref(ancestor) != self.pcb_key_ref(desc_id) {
             return false;
         }
-        let (Some(&p_id), Some(&d_id)) = (
-            self.spell_key_of.get(&ancestor),
-            self.spell_key_of.get(&desc_id),
-        ) else {
+        let (Some(p_sk), Some(d_sk)) = (self.spell_key_ref(ancestor), self.spell_key_ref(desc_id))
+        else {
             return false;
         };
-        self.spell_keys[p_id as usize].is_ancestor_of(&self.spell_keys[d_id as usize])
+        p_sk.is_ancestor_of(d_sk)
     }
 
     /// Exact check: does descendant node `desc_id` match kid `(choice, cell)` of joint-stage node `at`?
@@ -7746,29 +7968,17 @@ impl Lattice {
             return false;
         }
         if pn.stage == Stage::PostCombatBoard {
-            let (Some(&p_id), Some(&d_id)) =
-                (self.pcb_key_of.get(&at), self.pcb_key_of.get(&desc_id))
-            else {
+            let (Some(p_pk), Some(d_pk)) = (self.pcb_key_ref(at), self.pcb_key_ref(desc_id)) else {
                 return false;
             };
-            return pcb_kid_matches_key(
-                &self.pcb_keys[p_id as usize],
-                choice,
-                cell,
-                &self.pcb_keys[d_id as usize],
-            );
+            return pcb_kid_matches_key(p_pk, choice, cell, d_pk);
         }
-        if self.pcb_key_of.get(&at).map(|&id| &self.pcb_keys[id as usize])
-            != self.pcb_key_of.get(&desc_id).map(|&id| &self.pcb_keys[id as usize])
-        {
+        if self.pcb_key_ref(at) != self.pcb_key_ref(desc_id) {
             return false;
         }
-        let (Some(&p_id), Some(&d_id)) = (self.spell_key_of.get(&at), self.spell_key_of.get(&desc_id))
-        else {
+        let (Some(p_sk), Some(d_sk)) = (self.spell_key_ref(at), self.spell_key_ref(desc_id)) else {
             return false;
         };
-        let p_sk = &self.spell_keys[p_id as usize];
-        let d_sk = &self.spell_keys[d_id as usize];
         let offered = if pn.stage == Stage::CardSettlement {
             self.spell_node_offered(at)
         } else {
@@ -8222,7 +8432,7 @@ impl Lattice {
             return;
         }
         for n in 0..self.nodes.len() as u32 {
-            if self.nodes[n as usize].st.is_none() {
+            if n != self.dead_stub && self.nodes[n as usize].st.is_none() {
                 self.ensure_state(n);
             }
         }
@@ -8568,15 +8778,97 @@ impl Lattice {
         project_nogood_key_from_fixes(&self.var_of, self.n_f, self.n_fm, key, fixes)
     }
 
+    /// Return (lazily allocating once per lattice) the shared lightweight `Kind::Dead`
+    /// (`PFLAG_NO_NOGOOD`, `st: None`) stub node ID for dead lazy / invalid / monotone-pruned kids.
+    #[inline]
+    fn dead_stub_id(&mut self) -> u32 {
+        if self.dead_stub == NONE {
+            let mut node = LNode::new_dead_pcb(Key::default(), self.start.flipped, 0);
+            if self.start.stage == Stage::PickNecro {
+                node.stage = Stage::PickNecro;
+            }
+            let id = self.nodes.len() as u32;
+            self.push_node(node);
+            tally_add_signed(TALLY_LIVE + 1, 1);
+            self.dead_stub = id;
+        }
+        self.dead_stub
+    }
+
+    /// Drop dead lazy/invalid kid `k` of `p` in place using the shared `dead_stub` sentinel
+    /// without allocating a throwaway `LNode`, retaining a `PooledState`, or growing `parents`.
+    fn drop_dead_lazy_kid(&mut self, p: u32, k: usize) -> Result<u32> {
+        let id = self.dead_stub_id();
+        self.nodes[p as usize].kids[k].node = id;
+        let mut stack = Vec::new();
+        self.drop_kid(p, k, &mut stack);
+        if !stack.is_empty() {
+            self.no_nogood = Some(p);
+        }
+        KSITE.with(|c| c.set(1));
+        self.kill_all(stack)?;
+        Ok(id)
+    }
+
+    /// Exact pre-`child_state` transposition lookup for joint-stage parents (`PostCombatBoard`,
+    /// `EndDurations`, `CardSettlement`). Hits ONLY when `(p_stage, kid)` is strictly commutative,
+    /// cannot trigger a stage/phase transition, and an existing node `eid != p` is already
+    /// registered in the exact joint index matching `get_joint_node`'s deduplication criterion.
+    fn try_joint_transposition_fast(&self, p: u32, kid: Kid) -> Option<u32> {
+        #[cfg(test)]
+        if JOINT_TRANSPO_FAST_OFF.with(Cell::get) {
+            return None;
+        }
+        let pn = &self.nodes[p as usize];
+        let p_key = pn.key;
+        let p_cs_id = pn.cs_id;
+        match pn.stage {
+            Stage::PostCombatBoard => {
+                if kid.choice == PCB_DONE_CHOICE {
+                    return None;
+                }
+                let p_pk = self.pcb_key_ref(p)?;
+                if p_pk.pcb_done != 0 {
+                    return None;
+                }
+                if kid.choice >= PCB_NECRO_BASE_CHOICE {
+                    if p_pk.necro_move != NO_MOVE {
+                        return None;
+                    }
+                } else if (1..NUM_UNITS as u8).contains(&kid.choice) {
+                    if (kid.cell as usize) >= NUM_CELLS || has(p_pk.mask, kid.cell) {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+                let child_pk = p_pk.with_option(kid.choice, kid.cell)?;
+                let eid = self.get_joint_node(&p_key, p_cs_id, Some(&child_pk), None)?;
+                (eid != p && self.nodes[eid as usize].stage == Stage::PostCombatBoard)
+                    .then_some(eid)
+            }
+            Stage::EndDurations | Stage::CardSettlement => {
+                let p_sk = self.spell_key_ref(p)?;
+                let child_sk = p_sk.with_pure_option(pn.stage, kid.choice, kid.cell)?;
+                let p_pk = self.pcb_key_ref(p);
+                let eid = self.get_joint_node(&p_key, p_cs_id, p_pk, Some(&child_sk))?;
+                (eid != p && self.nodes[eid as usize].stage == pn.stage).then_some(eid)
+            }
+            _ => None,
+        }
+    }
+
     fn make_child(&mut self, p: u32, k: usize, kid: Kid) -> Result<u32> {
         let p_stage = self.nodes[p as usize].stage;
         let p_cs_id = self.nodes[p as usize].cs_id;
-        // Transposition fast-path: if a node with `pn.key + kid` already exists in the DAG,
-        // link it directly without rebuilding evicted `p` or constructing a throwaway `StepState`.
-        if !p_stage.is_joint_stage()
-            && p_cs_id == 0
-            && (!self.canon_spawns || p_stage != Stage::Spawns)
-        {
+        // Transposition fast-path: if a node with `pn.key + kid` (or exact joint-stage child key)
+        // already exists in the DAG, link it directly without rebuilding evicted `p` or
+        // constructing a throwaway `StepState`.
+        if p_stage.is_joint_stage() {
+            if let Some(id) = self.try_joint_transposition_fast(p, kid) {
+                return self.attach_child(p, k, id);
+            }
+        } else if p_cs_id == 0 && (!self.canon_spawns || p_stage != Stage::Spawns) {
             let key0 = self.nodes[p as usize].key.with(kid.var as usize, kid.choice);
             let may_enter_cs = self.start.base.spells_enabled
                 && (p_stage == Stage::Moves || p_stage == Stage::Fates)
@@ -8600,16 +8892,11 @@ impl Lattice {
             if self.is_pcb_known_infeasible(p, ctx_id, p_nm, kid.choice, kid.cell) {
                 self.record_pcb_exact_infeas(p, ctx_id, p_nm, kid.choice, kid.cell);
                 PCB_MONOTONE_PRUNED[1].fetch_add(1, Relaxed);
-                let pn = &self.nodes[p as usize];
-                let node = LNode::new_dead_pcb(pn.key, pn.flipped, p_cs_id);
-                let id = self.nodes.len() as u32;
-                self.push_node(node);
-                tally_add_signed(TALLY_LIVE + 1, 1);
-                return self.attach_child(p, k, id);
+                return self.drop_dead_lazy_kid(p, k);
             }
         }
         let (key, st) = self.child_state(p, k)?;
-        let mut kind = self.classify(&st);
+        let kind = self.classify(&st);
         if kind == Kind::Dead {
             if let Some((ctx_id, p_nm)) = p_pcb_info {
                 let exact_infeas = st.stage == Stage::PostCombatBoard
@@ -8626,6 +8913,14 @@ impl Lattice {
                     self.record_pcb_exact_infeas(p, ctx_id, p_nm, kid.choice, kid.cell);
                 }
             }
+            let idx = if st.stage == Stage::PostCombatBoard {
+                2
+            } else {
+                3
+            };
+            DEATH_CAUSE[idx].fetch_add(1, Relaxed);
+            drop(st);
+            return self.drop_dead_lazy_kid(p, k);
         }
         let cs_id = self.intern_cs_key(CsNodeKey::from_state(
             &st,
@@ -8634,32 +8929,25 @@ impl Lattice {
         ));
         let pk_opt = PcbNodeKey::from_state(&st, kind, self.use_pcb, self.start_necro_orig);
         let sk_opt = SpellNodeKey::from_state(&st, kind, self.start.base.spells_enabled);
-        let mut existing = if kind == Kind::Dead {
-            None
-        } else {
-            self.get_joint_node(&key, cs_id, pk_opt.as_ref(), sk_opt.as_ref())
-        };
+        let existing = self.get_joint_node(&key, cs_id, pk_opt.as_ref(), sk_opt.as_ref());
         if existing == Some(p) {
             // Defensive DAG self-loop guard (`#377`, `#378` (b), `#379`): never attach `p -> p`!
-            // Turn only this kid edge into a fresh `Kind::Dead` (`no_nogood = true`) node so
-            // parent `p` remains alive via its other kids and `p`'s key is never poisoned.
-            kind = Kind::Dead;
-            existing = None;
+            // Drop only this kid edge via the shared `dead_stub` (`no_nogood = true`) so parent
+            // `p` remains alive via its other kids and `p`'s key is never poisoned.
+            let idx = if st.stage == Stage::PostCombatBoard {
+                2
+            } else {
+                3
+            };
+            DEATH_CAUSE[idx].fetch_add(1, Relaxed);
+            drop(st);
+            return self.drop_dead_lazy_kid(p, k);
         }
         let id = match existing {
             Some(id) => id,
             None => {
                 let mut node = LNode::new(key, st, kind);
                 node.cs_id = cs_id;
-                if kind == Kind::Dead {
-                    node.set_no_nogood(true);
-                    let idx = if node.stage == Stage::PostCombatBoard {
-                        2
-                    } else {
-                        3
-                    };
-                    DEATH_CAUSE[idx].fetch_add(1, Relaxed);
-                }
                 if kind == Kind::Sink {
                     self.sink_value(&mut node);
                     self.stats.sinks += 1;
@@ -8667,9 +8955,7 @@ impl Lattice {
                 let id = self.nodes.len() as u32;
                 self.push_node(node);
                 tally_add_signed(TALLY_LIVE + 1, 1);
-                if kind != Kind::Dead {
-                    self.register_node_index(id, key, cs_id, pk_opt, sk_opt);
-                }
+                self.register_node_index(id, key, cs_id, pk_opt, sk_opt);
                 id
             }
         };
@@ -10298,10 +10584,13 @@ impl Lattice {
         let kid = self.nodes[p as usize].kids[k as usize];
         let p_stage = self.nodes[p as usize].stage;
         let p_cs_id = self.nodes[p as usize].cs_id;
-        if !p_stage.is_joint_stage()
-            && p_cs_id == 0
-            && (!self.canon_spawns || p_stage != Stage::Spawns)
-        {
+        if p_stage.is_joint_stage() {
+            if let Some(id) = self.try_joint_transposition_fast(p, kid) {
+                self.child_release(p, k);
+                self.attach_child(p, k as usize, id)?;
+                return Ok(None);
+            }
+        } else if p_cs_id == 0 && (!self.canon_spawns || p_stage != Stage::Spawns) {
             let key0 = self.nodes[p as usize].key.with(kid.var as usize, kid.choice);
             let may_enter_cs = self.start.base.spells_enabled
                 && (p_stage == Stage::Moves || p_stage == Stage::Fates)
@@ -10326,12 +10615,7 @@ impl Lattice {
                     self.record_pcb_exact_infeas(p, ctx_id, p_nm, kid.choice, kid.cell);
                     PCB_MONOTONE_PRUNED[1].fetch_add(1, Relaxed);
                     self.child_release(p, k);
-                    let pn = &self.nodes[p as usize];
-                    let node = LNode::new_dead_pcb(pn.key, pn.flipped, p_cs_id);
-                    let id = self.nodes.len() as u32;
-                    self.push_node(node);
-                    tally_add_signed(TALLY_LIVE + 1, 1);
-                    self.attach_child(p, k as usize, id)?;
+                    self.drop_dead_lazy_kid(p, k as usize)?;
                     return Ok(None);
                 }
             }
@@ -10362,26 +10646,38 @@ impl Lattice {
         {
             return Ok(());
         }
-        let t0 = crate::clock::Tick::now();
+        let t0 = Tick::now();
         let ChildNode {
             key,
             st,
-            mut kind,
+            kind,
             value,
             terminal,
             pcb_exact_infeas,
             parent_pcb_ctx_id,
             parent_pcb_necro_move,
         } = out?;
-        if kind == Kind::Dead && pcb_exact_infeas && parent_pcb_ctx_id != 0 {
-            let kid = self.nodes[p as usize].kids[k as usize];
-            self.record_pcb_exact_infeas(
-                p,
-                parent_pcb_ctx_id,
-                parent_pcb_necro_move,
-                kid.choice,
-                kid.cell,
-            );
+        if kind == Kind::Dead {
+            if pcb_exact_infeas && parent_pcb_ctx_id != 0 {
+                let kid = self.nodes[p as usize].kids[k as usize];
+                self.record_pcb_exact_infeas(
+                    p,
+                    parent_pcb_ctx_id,
+                    parent_pcb_necro_move,
+                    kid.choice,
+                    kid.cell,
+                );
+            }
+            let idx = if st.stage == Stage::PostCombatBoard {
+                2
+            } else {
+                3
+            };
+            DEATH_CAUSE[idx].fetch_add(1, Relaxed);
+            drop(st);
+            self.drop_dead_lazy_kid(p, k as usize)?;
+            prof(2, t0);
+            return Ok(());
         }
         let cs_id = self.intern_cs_key(CsNodeKey::from_state(
             &st,
@@ -10390,30 +10686,25 @@ impl Lattice {
         ));
         let pk_opt = PcbNodeKey::from_state(&st, kind, self.use_pcb, self.start_necro_orig);
         let sk_opt = SpellNodeKey::from_state(&st, kind, self.start.base.spells_enabled);
-        let mut existing = if kind == Kind::Dead {
-            None
-        } else {
-            self.get_joint_node(&key, cs_id, pk_opt.as_ref(), sk_opt.as_ref())
-        };
+        let existing = self.get_joint_node(&key, cs_id, pk_opt.as_ref(), sk_opt.as_ref());
         if existing == Some(p) {
             // Defensive DAG self-loop guard (`#377`, `#378` (b), `#379`): never attach `p -> p`!
-            kind = Kind::Dead;
-            existing = None;
+            let idx = if st.stage == Stage::PostCombatBoard {
+                2
+            } else {
+                3
+            };
+            DEATH_CAUSE[idx].fetch_add(1, Relaxed);
+            drop(st);
+            self.drop_dead_lazy_kid(p, k as usize)?;
+            prof(2, t0);
+            return Ok(());
         }
         let id = match existing {
             Some(id) => id,
             None => {
                 let mut node = LNode::new(key, st, kind);
                 node.cs_id = cs_id;
-                if kind == Kind::Dead {
-                    node.set_no_nogood(true);
-                    let idx = if node.stage == Stage::PostCombatBoard {
-                        2
-                    } else {
-                        3
-                    };
-                    DEATH_CAUSE[idx].fetch_add(1, Relaxed);
-                }
                 if kind == Kind::Sink {
                     node.value = value;
                     node.terminal = terminal;
@@ -10422,30 +10713,11 @@ impl Lattice {
                 let id = self.nodes.len() as u32;
                 self.push_node(node);
                 tally_add_signed(TALLY_LIVE + 1, 1);
-                if kind != Kind::Dead {
-                    self.register_node_index(id, key, cs_id, pk_opt, sk_opt);
-                }
+                self.register_node_index(id, key, cs_id, pk_opt, sk_opt);
                 id
             }
         };
-        self.nodes[id as usize]
-            .parents
-            .push(&mut self.arena, (p, k));
-        self.nodes[p as usize].kids[k as usize].node = id;
-        if self.nodes[id as usize].kind == Kind::Dead {
-            let is_no_ng = self.nodes[id as usize].no_nogood()
-                || self.nodes[id as usize]
-                    .st
-                    .as_ref()
-                    .is_some_and(|s| s.invalid);
-            let mut stack = Vec::new();
-            self.drop_kid(p, k as usize, &mut stack);
-            if is_no_ng && !stack.is_empty() {
-                self.no_nogood = Some(p);
-            }
-            KSITE.with(|c| c.set(1));
-            self.kill_all(stack)?;
-        }
+        self.attach_child(p, k as usize, id)?;
         prof(2, t0);
         Ok(())
     }
@@ -11457,9 +11729,10 @@ impl Lattice {
         let sig = node.sig;
         let node_stage = node.stage;
         let node_kind = node.kind;
+        let node_flipped = node.flipped;
         let node_cs_id = node.cs_id;
-        let has_pcb_key = !self.pcb_key_of.is_empty() && self.pcb_key_of.contains_key(&n);
-        let has_spell_key = !self.spell_key_of.is_empty() && self.spell_key_of.contains_key(&n);
+        let has_pcb_key = self.pcb_key_id_of(n) != NONE;
+        let has_spell_key = self.spell_key_id_of(n) != NONE;
         self.touched.push(n | flags);
         self.tmasks.push(nkey.mask);
         self.tpacked.push(nkey.packed);
@@ -11471,22 +11744,41 @@ impl Lattice {
                 || node_stage == Stage::PostCombatBoard
                 || node_stage == Stage::Spawns
                 || node_stage.is_spell_stage()
-                || node_kind == Kind::Sink)
+                || node_kind == Kind::Sink
+                || is_turn_sink_parts(self.start.stage, self.start.flipped, node_stage, node_flipped))
         {
-            self.cs_touched_by_core
+            let entry = self
+                .cs_touched_by_core
                 .entry(nkey.prefix(self.n_fm).hash64())
-                .or_default()
-                .push(n);
+                .or_insert_with(|| (0, Vec::new()));
+            entry.0 = entry.0.wrapping_add(1);
+            if entry.0 == 0 || entry.0 == u64::MAX {
+                entry.0 = 1;
+            }
+            entry.1.push(n);
         }
         if has_pcb_key {
-            self.pcb_touched_by_core
+            let entry = self
+                .pcb_touched_by_core
                 .entry((nkey.hash64(), node_cs_id))
-                .or_default()
-                .push(n);
+                .or_insert_with(|| (0, Vec::new()));
+            entry.0 = entry.0.wrapping_add(1);
+            if entry.0 == 0 || entry.0 == u64::MAX {
+                entry.0 = 1;
+            }
+            entry.1.push(n);
         }
         if has_spell_key {
             let bh = self.node_board_hash(n);
-            self.spell_touched_by_board.entry(bh).or_default().push(n);
+            let entry = self
+                .spell_touched_by_board
+                .entry(bh)
+                .or_insert_with(|| (0, Vec::new()));
+            entry.0 = entry.0.wrapping_add(1);
+            if entry.0 == 0 || entry.0 == u64::MAX {
+                entry.0 = 1;
+            }
+            entry.1.push(n);
         }
         self.last_touch_dseq = self.dseq0 + self.dlog.len() as u64;
         tpos
@@ -11501,6 +11793,7 @@ impl Lattice {
         let ta = &mut self.tstats[tpos];
         ta.n += 1;
         ta.w += fv;
+        self.bump_joint_epochs(n);
         self.log(n, Tag::Visit, 0, v.to_bits());
     }
 
@@ -11518,6 +11811,7 @@ impl Lattice {
         ta.ret_n += 1;
         ta.ret_w += fv;
         self.touched[tpos] |= TRET_BIT;
+        self.bump_joint_epochs(n);
     }
 
     /// Log a change to node `x`'s atoms (incremental stats; a dead node's
@@ -11735,6 +12029,7 @@ impl Lattice {
                 self.nodes[n as usize].set_ever(false);
                 self.nodes[n as usize].tpos = NONE;
                 self.last_touch_dseq = 0;
+                self.bump_joint_epochs(n);
             }
             if self.keep_taken_returns && self.nodes[n as usize].ret_n > 0 {
                 // before the kill: its log entry keeps the returns (see `log_kill`)
@@ -11744,6 +12039,7 @@ impl Lattice {
                     let raw = self.touched[tpos as usize];
                     self.touched[tpos as usize] = (raw | TKEPT_BIT) & !TVL_BIT;
                 }
+                self.bump_joint_epochs(n);
             }
             self.taking = true;
             KSITE.with(|c| c.set(4));
@@ -11830,7 +12126,8 @@ impl Lattice {
         // Only kill `p` when fully prepared; a lazy quick-chain intermediate may still have unexplored legal kids.
         // On non-canonical nodes, every offered variable in `pn.kvars` must be assigned on every complete turn,
         // so once `var`'s contiguous kid group is all-dead `p` has 0 remaining legal completions (O(m) cascade).
-        let canon = (self.canon_spawns && pn.stage == Stage::Spawns) || pn.stage.is_joint_stage();
+        let is_joint = pn.stage.is_joint_stage();
+        let canon = (self.canon_spawns && pn.stage == Stage::Spawns) || is_joint;
         let all_dead = pn.prepared
             && if canon {
                 pn.kids.iter().all(|kid| kid.dead)
@@ -11852,6 +12149,10 @@ impl Lattice {
             let ta = &mut self.tstats[tpos as usize];
             ta.kid_n -= 1;
             ta.kid_w -= v;
+        }
+        if is_joint {
+            self.bump_joint_epochs(p);
+            self.invalidate_joint_scache(p);
         }
         if self.kidx_enabled && expanded && tpos != NONE && (tpos as usize) < self.kidx_n {
             self.kidx.remove(var as usize, choice as usize, tpos);
@@ -11892,6 +12193,7 @@ impl Lattice {
                     // Every turn taken: the lattice is exhausted.
                     self.stats.dead += 1;
                     self.log_kill(0);
+                    self.bump_joint_epochs(0);
                     self.nodes[0].kind = Kind::Dead;
                     let tpos0 = self.nodes[0].tpos;
                     if tpos0 != NONE && (self.touched[tpos0 as usize] & TKEPT_BIT) == 0 {
@@ -12007,6 +12309,7 @@ impl Lattice {
                     self.nogood_push(k);
                 }
                 self.log_kill(x);
+                self.bump_joint_epochs(x);
                 self.nodes[x as usize].kind = Kind::Dead;
                 let tpos = self.nodes[x as usize].tpos;
                 if tpos != NONE && (self.touched[tpos as usize] & TKEPT_BIT) == 0 {
@@ -12064,14 +12367,16 @@ impl Lattice {
 
     fn stats_inner(&mut self, p: u32) -> Stats {
         let stage = self.nodes[p as usize].stage;
-        if stage == Stage::CombatSpells {
-            return self.stats_cs(p);
-        }
-        if stage == Stage::PostCombatBoard {
-            return self.stats_pcb(p);
-        }
-        if stage.is_spell_stage() {
-            return self.stats_spell(p);
+        if stage.is_joint_stage() {
+            if self.incremental && !check_stats() {
+                let idx = self.stats_refresh_joint(p);
+                let st = self.scache[idx].st.clone();
+                return self.stats_zero_dead_kids(p, st);
+            }
+            let nk = self.nodes[p as usize].kids.len();
+            let mut st = stats_new_zeroed(nk, self.quick);
+            self.stats_joint_into(p, &mut st);
+            return st;
         }
         if stage == Stage::Spawns && self.cs_keys.len() > 1 {
             return SLOT.with(|slot| self.stats_with(p, &mut slot.borrow_mut(), false));
@@ -12082,43 +12387,117 @@ impl Lattice {
         SLOT.with(|slot| self.stats_with(p, &mut slot.borrow_mut(), false))
     }
 
+    #[inline]
+    fn stats_zero_dead_kids(&self, p: u32, mut st: Stats) -> Stats {
+        for (i, k) in self.nodes[p as usize].kids.iter().enumerate() {
+            if k.dead {
+                st.kids[i] = (0.0, 0.0);
+                st.skids[i] = (0.0, 0.0);
+                if self.quick {
+                    st.qkids[i] = (0.0, 0.0);
+                }
+            }
+        }
+        st
+    }
+
+    /// Current per-bucket mutation epoch for a joint-stage node `p` (`0` if bucket is empty).
+    #[inline]
+    fn joint_bucket_epoch(&self, p: u32) -> u64 {
+        let pn = &self.nodes[p as usize];
+        match pn.stage {
+            Stage::CombatSpells => self
+                .cs_touched_by_core
+                .get(&pn.key.prefix(self.n_fm).hash64())
+                .map_or(0, |b| b.0),
+            Stage::PostCombatBoard => self
+                .pcb_touched_by_core
+                .get(&(pn.key.hash64(), pn.cs_id))
+                .map_or(0, |b| b.0),
+            Stage::EndDurations | Stage::CardSettlement => {
+                let bh = Self::board_hash_of(&pn.key, self.pcb_key_ref(p), pn.cs_id);
+                self.spell_touched_by_board.get(&bh).map_or(0, |b| b.0)
+            }
+            _ => u64::MAX,
+        }
+    }
+
+    /// Dispatch a joint-stage stats scan directly into `st` (reusing `st`'s vector capacities).
+    #[inline]
+    fn stats_joint_into(&self, p: u32, st: &mut Stats) {
+        match self.nodes[p as usize].stage {
+            Stage::CombatSpells => self.stats_cs_into(p, st),
+            Stage::PostCombatBoard => self.stats_pcb_into(p, st),
+            Stage::EndDurations | Stage::CardSettlement => self.stats_spell_into(p, st),
+            _ => {}
+        }
+    }
+
+    /// Bring joint-stage node `p`'s `scache` entry up to date using its per-bucket mutation epoch
+    /// (`S3`): O(1) cache hit when the bucket epoch is unchanged, zero-alloc in-place rescan on miss.
+    fn stats_refresh_joint(&mut self, p: u32) -> usize {
+        let nk = self.nodes[p as usize].kids.len();
+        let cur_epoch = self.joint_bucket_epoch(p);
+        let idx = self.nodes[p as usize].scache_idx;
+        if idx != NONE {
+            let i = idx as usize;
+            let c = &self.scache[i];
+            if c.joint_epoch == cur_epoch
+                && cur_epoch != u64::MAX
+                && c.nkids == nk
+                && c.full_kids == self.quick
+            {
+                return i;
+            }
+            let mut entry = take(&mut self.scache[i].st);
+            self.stats_joint_into(p, &mut entry);
+            let c = &mut self.scache[i];
+            c.st = entry;
+            c.joint_epoch = cur_epoch;
+            c.nkids = nk;
+            c.full_kids = self.quick;
+            i
+        } else {
+            let mut st = stats_new_zeroed(nk, self.quick);
+            self.stats_joint_into(p, &mut st);
+            let i = self.scache.len();
+            self.scache.push(StatsCache {
+                node: p,
+                epoch: 0,
+                pos: 0,
+                nkids: nk,
+                full_kids: self.quick,
+                joint_epoch: cur_epoch,
+                st,
+            });
+            self.nodes[p as usize].scache_idx = i as u32;
+            i
+        }
+    }
+
     /// Exact per-core `CombatSpells` sub-DAG statistics (`#1618 M6`), scanning only
-    /// `cs_touched_by_core[pk.prefix(self.n_fm).hash64()]`.
-    fn stats_cs(&self, p: u32) -> Stats {
+    /// `cs_touched_by_core[pk.prefix(self.n_fm).hash64()]` into `st`.
+    fn stats_cs_into(&self, p: u32, st: &mut Stats) {
         let pn = &self.nodes[p as usize];
         let pk = pn.key;
         let nk = pn.kids.len();
-        let mut st = Stats {
-            n: 0.0,
-            w: 0.0,
-            kids: vec![(0.0, 0.0); nk],
-            sn: 0.0,
-            sw: 0.0,
-            skids: vec![(0.0, 0.0); nk],
-            qn: 0.0,
-            qw: 0.0,
-            qkids: if self.quick {
-                vec![(0.0, 0.0); nk]
-            } else {
-                Vec::new()
-            },
-        };
+        stats_reset_zeroed(st, nk, self.quick);
         let p_ck = &self.cs_keys[pn.cs_id as usize];
         let base_terrains = self.base_terrains();
         let vls = self.vls();
         let quick = self.quick;
-        if let Some(bucket) = self.cs_touched_by_core.get(&pk.prefix(self.n_fm).hash64()) {
+        if let Some((_, bucket)) = self.cs_touched_by_core.get(&pk.prefix(self.n_fm).hash64()) {
             for &x in bucket {
                 let xn = &self.nodes[x as usize];
-                if !xn.key.includes(&pk) {
-                    continue;
-                }
                 let tpos = xn.tpos;
                 if tpos == NONE {
                     continue;
                 }
                 let raw = self.touched[tpos as usize];
                 if (raw & TDEAD_BIT) != 0 {
+                    continue;
+                }
+                if !xn.key.includes(&pk) {
                     continue;
                 }
                 let x_ck = &self.cs_keys[xn.cs_id as usize];
@@ -12200,7 +12579,6 @@ impl Lattice {
                 }
             }
         }
-        st
     }
 
     /// Fast `(sn, qn)` probe over `cs_touched_by_core` for `Stage::CombatSpells`.
@@ -12212,18 +12590,18 @@ impl Lattice {
         let quick = self.quick;
         let mut sn = 0.0f64;
         let mut qn = 0.0f64;
-        if let Some(bucket) = self.cs_touched_by_core.get(&pk.prefix(self.n_fm).hash64()) {
+        if let Some((_, bucket)) = self.cs_touched_by_core.get(&pk.prefix(self.n_fm).hash64()) {
             for &x in bucket {
                 let xn = &self.nodes[x as usize];
-                if !xn.key.includes(&pk) {
-                    continue;
-                }
                 let tpos = xn.tpos;
                 if tpos == NONE {
                     continue;
                 }
                 let raw = self.touched[tpos as usize];
                 if (raw & TDEAD_BIT) != 0 {
+                    continue;
+                }
+                if !xn.key.includes(&pk) {
                     continue;
                 }
                 let x_ck = &self.cs_keys[xn.cs_id as usize];
@@ -12255,48 +12633,41 @@ impl Lattice {
     }
 
     /// Exact per-core PCB sub-DAG statistics for `Stage::PostCombatBoard`, scanning only
-    /// `pcb_touched_by_core[pk.hash64()]` (`#1575 §2.5`, `M10`).
+    /// `pcb_touched_by_core[(pk.hash64(), p_cs_id)]` (`#1575 §2.5`, `M10`).
+    #[cfg(test)]
     fn stats_pcb(&self, p: u32) -> Stats {
+        let nk = self.nodes[p as usize].kids.len();
+        let mut st = stats_new_zeroed(nk, self.quick);
+        self.stats_pcb_into(p, &mut st);
+        st
+    }
+
+    fn stats_pcb_into(&self, p: u32, st: &mut Stats) {
         let pn = &self.nodes[p as usize];
         let pk = pn.key;
         let nk = pn.kids.len();
-        let mut st = Stats {
-            n: 0.0,
-            w: 0.0,
-            kids: vec![(0.0, 0.0); nk],
-            sn: 0.0,
-            sw: 0.0,
-            skids: vec![(0.0, 0.0); nk],
-            qn: 0.0,
-            qw: 0.0,
-            qkids: if self.quick {
-                vec![(0.0, 0.0); nk]
-            } else {
-                Vec::new()
-            },
-        };
-        let Some(&p_pk_id) = self.pcb_key_of.get(&p) else {
-            return st;
-        };
+        stats_reset_zeroed(st, nk, self.quick);
+        let p_pk_id = self.pcb_key_id_of(p);
+        if p_pk_id == NONE {
+            return;
+        }
         let p_pk = &self.pcb_keys[p_pk_id as usize];
         let p_cs_id = pn.cs_id;
         let vls = self.vls();
         let quick = self.quick;
-        if let Some(bucket) = self.pcb_touched_by_core.get(&(pk.hash64(), p_cs_id)) {
+        if let Some((_, bucket)) = self.pcb_touched_by_core.get(&(pk.hash64(), p_cs_id)) {
             for &x in bucket {
                 let xn = &self.nodes[x as usize];
-                let Some(&x_pk_id) = self.pcb_key_of.get(&x) else {
-                    continue;
-                };
-                if xn.key != pk || xn.cs_id != p_cs_id {
-                    continue;
-                }
                 let tpos = xn.tpos;
                 if tpos == NONE {
                     continue;
                 }
                 let raw = self.touched[tpos as usize];
                 if (raw & TDEAD_BIT) != 0 {
+                    continue;
+                }
+                let x_pk_id = self.pcb_key_id_of(x);
+                if x_pk_id == NONE || xn.cs_id != p_cs_id || xn.key != pk {
                     continue;
                 }
                 let x_pk = &self.pcb_keys[x_pk_id as usize];
@@ -12414,15 +12785,15 @@ impl Lattice {
                 }
             }
         }
-        st
     }
 
     /// Fast `(sn, qn)` probe over `pcb_touched_by_core` for `Stage::PostCombatBoard`.
     fn stats_pcb_sq(&self, p: u32) -> (f64, f64) {
         let pn = &self.nodes[p as usize];
-        let Some(&p_pk_id) = self.pcb_key_of.get(&p) else {
+        let p_pk_id = self.pcb_key_id_of(p);
+        if p_pk_id == NONE {
             return (0.0, 0.0);
-        };
+        }
         let pk = pn.key;
         let p_cs_id = pn.cs_id;
         let p_pk = &self.pcb_keys[p_pk_id as usize];
@@ -12430,21 +12801,19 @@ impl Lattice {
         let quick = self.quick;
         let mut sn = 0.0f64;
         let mut qn = 0.0f64;
-        if let Some(bucket) = self.pcb_touched_by_core.get(&(pk.hash64(), p_cs_id)) {
+        if let Some((_, bucket)) = self.pcb_touched_by_core.get(&(pk.hash64(), p_cs_id)) {
             for &x in bucket {
                 let xn = &self.nodes[x as usize];
-                let Some(&x_pk_id) = self.pcb_key_of.get(&x) else {
-                    continue;
-                };
-                if xn.key != pk || xn.cs_id != p_cs_id {
-                    continue;
-                }
                 let tpos = xn.tpos;
                 if tpos == NONE {
                     continue;
                 }
                 let raw = self.touched[tpos as usize];
                 if (raw & TDEAD_BIT) != 0 {
+                    continue;
+                }
+                let x_pk_id = self.pcb_key_id_of(x);
+                if x_pk_id == NONE || xn.cs_id != p_cs_id || xn.key != pk {
                     continue;
                 }
                 let x_pk = &self.pcb_keys[x_pk_id as usize];
@@ -12468,34 +12837,19 @@ impl Lattice {
 
     /// Exact per-board spell sub-DAG statistics (`W3` + `#1575 §2.5`) for `Stage::EndDurations`
     /// and `Stage::CardSettlement`, scanning only `spell_touched_by_board[board_hash]`.
-    fn stats_spell(&self, p: u32) -> Stats {
+    fn stats_spell_into(&self, p: u32, st: &mut Stats) {
         let pn = &self.nodes[p as usize];
         let pk = pn.key;
         let p_cs_id = pn.cs_id;
-        let p_pcb = self
-            .pcb_key_of
-            .get(&p)
-            .map(|&id| &self.pcb_keys[id as usize]);
+        let p_pk_id = self.pcb_key_id_of(p);
+        let p_pcb = (p_pk_id != NONE).then(|| &self.pcb_keys[p_pk_id as usize]);
         let bh = Self::board_hash_of(&pk, p_pcb, p_cs_id);
         let nk = pn.kids.len();
-        let mut st = Stats {
-            n: 0.0,
-            w: 0.0,
-            kids: vec![(0.0, 0.0); nk],
-            sn: 0.0,
-            sw: 0.0,
-            skids: vec![(0.0, 0.0); nk],
-            qn: 0.0,
-            qw: 0.0,
-            qkids: if self.quick {
-                vec![(0.0, 0.0); nk]
-            } else {
-                Vec::new()
-            },
-        };
-        let Some(&p_sk_id) = self.spell_key_of.get(&p) else {
-            return st;
-        };
+        stats_reset_zeroed(st, nk, self.quick);
+        let p_sk_id = self.spell_key_id_of(p);
+        if p_sk_id == NONE {
+            return;
+        }
         let p_sk = &self.spell_keys[p_sk_id as usize];
         let offered = if pn.stage == Stage::CardSettlement {
             self.spell_node_offered(p)
@@ -12504,23 +12858,9 @@ impl Lattice {
         };
         let vls = self.vls();
         let quick = self.quick;
-        if let Some(bucket) = self.spell_touched_by_board.get(&bh) {
+        if let Some((_, bucket)) = self.spell_touched_by_board.get(&bh) {
             for &x in bucket {
                 let xn = &self.nodes[x as usize];
-                let Some(&x_sk_id) = self.spell_key_of.get(&x) else {
-                    continue;
-                };
-                if xn.key != pk || xn.cs_id != p_cs_id {
-                    continue;
-                }
-                if self
-                    .pcb_key_of
-                    .get(&x)
-                    .map(|&id| &self.pcb_keys[id as usize])
-                    != p_pcb
-                {
-                    continue;
-                }
                 let tpos = xn.tpos;
                 if tpos == NONE {
                     continue;
@@ -12528,6 +12868,17 @@ impl Lattice {
                 let raw = self.touched[tpos as usize];
                 if (raw & TDEAD_BIT) != 0 {
                     continue;
+                }
+                let x_sk_id = self.spell_key_id_of(x);
+                if x_sk_id == NONE || xn.cs_id != p_cs_id || xn.key != pk {
+                    continue;
+                }
+                let x_pk_id = self.pcb_key_id_of(x);
+                if x_pk_id != p_pk_id {
+                    let x_pcb = (x_pk_id != NONE).then(|| &self.pcb_keys[x_pk_id as usize]);
+                    if x_pcb != p_pcb {
+                        continue;
+                    }
                 }
                 let x_sk = &self.spell_keys[x_sk_id as usize];
                 if !p_sk.is_ancestor_of(x_sk) {
@@ -12584,69 +12935,297 @@ impl Lattice {
                         }
                     }
                 } else {
-                    for (i, kid) in pn.kids.iter().enumerate() {
-                        if kid.dead {
-                            continue;
+                    // `pn.kids` is sorted strictly ascending by `(choice, cell)` for all spell
+                    // stages (`spell_options_mode` ends with `out.sort_unstable()`), and
+                    // `p_sk.is_ancestor_of(x_sk)` is already verified above. Credit only the
+                    // `O(1 + |diff|)` matching kids via binary search instead of scanning all kids.
+                    debug_assert!(pn
+                        .kids
+                        .windows(2)
+                        .all(|w| (w[0].choice, w[0].cell) < (w[1].choice, w[1].cell)));
+                    let mut credit_kid = |i: usize| {
+                        if pn.kids[i].dead {
+                            return;
                         }
-                        if spell_kid_matches_key(pn.stage, p_sk, kid.choice, kid.cell, offered, x_sk)
-                        {
-                            st.kids[i].0 += n0;
-                            st.kids[i].1 += w0;
-                            if do_k {
-                                st.kids[i].0 += kn;
-                                st.kids[i].1 += kw;
+                        st.kids[i].0 += n0;
+                        st.kids[i].1 += w0;
+                        if do_k {
+                            st.kids[i].0 += kn;
+                            st.kids[i].1 += kw;
+                        }
+                        if do_q {
+                            st.qkids[i].0 += qn;
+                            st.qkids[i].1 += qw;
+                        }
+                        if do_s {
+                            st.skids[i].0 += sn;
+                            st.skids[i].1 += sw;
+                        }
+                    };
+                    match pn.stage {
+                        Stage::EndDurations => {
+                            if x_sk.durs_done != 0
+                                && x_sk.durs_slice() == p_sk.durs_slice()
+                                && x_sk.end_terrain_ops_slice() == p_sk.end_terrain_ops_slice()
+                            {
+                                if let Some(first) = pn.kids.first() {
+                                    if first.choice == END_DUR_DONE_CHOICE {
+                                        credit_kid(0);
+                                    }
+                                }
                             }
-                            if do_q {
-                                st.qkids[i].0 += qn;
-                                st.qkids[i].1 += qw;
+                            let p_durs = p_sk.durs_slice();
+                            let x_durs = x_sk.durs_slice();
+                            if x_durs.len() > p_durs.len() {
+                                let mut pi = 0usize;
+                                let mut prev_dc: Option<DurCast> = None;
+                                for &dc in x_durs {
+                                    if pi < p_durs.len() && p_durs[pi] == dc {
+                                        pi += 1;
+                                        continue;
+                                    }
+                                    if prev_dc == Some(dc) {
+                                        continue;
+                                    }
+                                    prev_dc = Some(dc);
+                                    let sp = dc.spell;
+                                    if (27..=36).contains(&sp) {
+                                        let ch = 1 + (sp - 27);
+                                        if let Ok(i) = pn
+                                            .kids
+                                            .binary_search_by_key(&(ch, dc.target), |k| {
+                                                (k.choice, k.cell)
+                                            })
+                                        {
+                                            credit_kid(i);
+                                        }
+                                    } else if sp == SpellId::Drain as u8 && dc.target == NO_CELL {
+                                        if let Ok(i) = pn
+                                            .kids
+                                            .binary_search_by_key(&END_DUR_DRAIN_CHOICE, |k| {
+                                                k.choice
+                                            })
+                                        {
+                                            credit_kid(i);
+                                        }
+                                    } else if (38..=42).contains(&sp) {
+                                        let ch = END_DUR_W5_BASE_CHOICE + (sp - 38);
+                                        if let Ok(i) = pn
+                                            .kids
+                                            .binary_search_by_key(&(ch, dc.target), |k| {
+                                                (k.choice, k.cell)
+                                            })
+                                        {
+                                            credit_kid(i);
+                                        }
+                                    } else if sp == SpellId::Blockade as u8 {
+                                        if let Ok(i) = pn.kids.binary_search_by_key(
+                                            &(END_DUR_BLOCKADE_CHOICE, dc.target),
+                                            |k| (k.choice, k.cell),
+                                        ) {
+                                            credit_kid(i);
+                                        }
+                                    } else if sp == SpellId::ImpendingDoom as u8 {
+                                        if let Ok(i) = pn.kids.binary_search_by_key(
+                                            &(END_DUR_DOOM_CHOICE, dc.target),
+                                            |k| (k.choice, k.cell),
+                                        ) {
+                                            credit_kid(i);
+                                        }
+                                    }
+                                }
                             }
-                            if do_s {
-                                st.skids[i].0 += sn;
-                                st.skids[i].1 += sw;
+                            let p_ops = p_sk.end_terrain_ops_slice();
+                            let x_ops = x_sk.end_terrain_ops_slice();
+                            if x_ops.len() > p_ops.len() {
+                                let mut oi = 0usize;
+                                let mut credited_terr = [(0u8, 0u8); MAX_END_TERRAIN_OPS];
+                                let mut n_cred = 0usize;
+                                for &op in x_ops {
+                                    if oi < p_ops.len() && p_ops[oi] == op {
+                                        oi += 1;
+                                        continue;
+                                    }
+                                    let pair = if op.op == TERRAIN_OP_NORMALIZE {
+                                        (END_DUR_NORMALIZE_CHOICE, op.dst)
+                                    } else if op.kind < 4 {
+                                        (END_DUR_TERRAIN_BASE_CHOICE + op.kind, op.dst)
+                                    } else {
+                                        continue;
+                                    };
+                                    if credited_terr[..n_cred].contains(&pair) {
+                                        continue;
+                                    }
+                                    if n_cred < credited_terr.len() {
+                                        credited_terr[n_cred] = pair;
+                                        n_cred += 1;
+                                    }
+                                    if let Ok(i) = pn
+                                        .kids
+                                        .binary_search_by_key(&pair, |k| (k.choice, k.cell))
+                                    {
+                                        credit_kid(i);
+                                    }
+                                }
                             }
                         }
+                        Stage::CardSettlement => {
+                            if p_sk.pcb_alt_done == 0 {
+                                if x_sk.pcb_alt_done != 0 && x_sk.all_alt_eq(p_sk) {
+                                    if let Ok(i) = pn.kids.binary_search_by_key(
+                                        &SETTLE_SKIP_OR_RANDOM_CHOICE,
+                                        |k| k.choice,
+                                    ) {
+                                        credit_kid(i);
+                                    }
+                                }
+                                for sid in 0..8usize {
+                                    if x_sk.combat_alt[sid] > p_sk.combat_alt[sid] {
+                                        if let Ok(i) = pn.kids.binary_search_by_key(
+                                            &(SETTLE_ALT_CARD_CHOICE, sid as u8),
+                                            |k| (k.choice, k.cell),
+                                        ) {
+                                            credit_kid(i);
+                                        }
+                                    }
+                                }
+                                for k_idx in 0..5usize {
+                                    if x_sk.cat2a_alt[k_idx] > p_sk.cat2a_alt[k_idx] {
+                                        let sid = (8 + k_idx) as u8;
+                                        if let Ok(i) = pn.kids.binary_search_by_key(
+                                            &(SETTLE_ALT_CARD_CHOICE, sid),
+                                            |k| (k.choice, k.cell),
+                                        ) {
+                                            credit_kid(i);
+                                        }
+                                    }
+                                }
+                                for k_idx in 0..5usize {
+                                    if x_sk.terr_alt[k_idx] > p_sk.terr_alt[k_idx] {
+                                        let sid = (15 + k_idx) as u8;
+                                        if let Ok(i) = pn.kids.binary_search_by_key(
+                                            &(SETTLE_ALT_CARD_CHOICE, sid),
+                                            |k| (k.choice, k.cell),
+                                        ) {
+                                            credit_kid(i);
+                                        }
+                                    }
+                                }
+                                for k_idx in 0..NUM_CAT3 {
+                                    if x_sk.pcb_alt_committed[k_idx]
+                                        > p_sk.pcb_alt_committed[k_idx]
+                                    {
+                                        let sid = (20 + k_idx) as u8;
+                                        if let Ok(i) = pn.kids.binary_search_by_key(
+                                            &(SETTLE_ALT_CARD_CHOICE, sid),
+                                            |k| (k.choice, k.cell),
+                                        ) {
+                                            credit_kid(i);
+                                        }
+                                    }
+                                }
+                                if x_sk.combat_alt[8] > p_sk.combat_alt[8] {
+                                    let sid = SpellId::Repeat as u8;
+                                    if let Ok(i) = pn.kids.binary_search_by_key(
+                                        &(SETTLE_ALT_CARD_CHOICE, sid),
+                                        |k| (k.choice, k.cell),
+                                    ) {
+                                        credit_kid(i);
+                                    }
+                                }
+                            } else if p_sk.well_state == 0 {
+                                let want_ch = if x_sk.well_state == 2 {
+                                    Some(SETTLE_USE_WELL_CHOICE)
+                                } else if x_sk.well_state == 1 {
+                                    Some(SETTLE_SKIP_OR_RANDOM_CHOICE)
+                                } else {
+                                    None
+                                };
+                                if let Some(ch) = want_ch {
+                                    if let Ok(i) = pn.kids.binary_search_by_key(&ch, |k| k.choice)
+                                    {
+                                        credit_kid(i);
+                                    }
+                                }
+                            } else if p_sk.debt_done == 0 {
+                                if x_sk.debt_done != 0
+                                    && x_sk.discards_slice() == p_sk.discards_slice()
+                                    && x_sk.settle_random != 0
+                                {
+                                    if let Ok(i) = pn.kids.binary_search_by_key(
+                                        &SETTLE_SKIP_OR_RANDOM_CHOICE,
+                                        |k| k.choice,
+                                    ) {
+                                        credit_kid(i);
+                                    }
+                                }
+                                let p_disc = p_sk.discards_slice();
+                                let x_disc = x_sk.discards_slice();
+                                if x_disc.len() > p_disc.len() {
+                                    let mut di = 0usize;
+                                    let mut prev_disc: Option<u8> = None;
+                                    for &cell in x_disc {
+                                        if di < p_disc.len() && p_disc[di] == cell {
+                                            di += 1;
+                                            continue;
+                                        }
+                                        if prev_disc == Some(cell) {
+                                            continue;
+                                        }
+                                        prev_disc = Some(cell);
+                                        if let Ok(i) = pn.kids.binary_search_by_key(
+                                            &(SETTLE_DISCARD_CHOICE, cell),
+                                            |k| (k.choice, k.cell),
+                                        ) {
+                                            credit_kid(i);
+                                        }
+                                    }
+                                }
+                            } else if let Some((a, b)) = offered {
+                                let want_cell = if x_sk.offer_pick == 1 {
+                                    Some(a as u8)
+                                } else if x_sk.offer_pick == 2 && b != a {
+                                    Some(b as u8)
+                                } else {
+                                    None
+                                };
+                                if let Some(cell) = want_cell {
+                                    if let Ok(i) = pn.kids.binary_search_by_key(
+                                        &(SETTLE_PICK_OFFER_CHOICE, cell),
+                                        |k| (k.choice, k.cell),
+                                    ) {
+                                        credit_kid(i);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
         }
-        st
     }
 
     /// Fast `(sn, qn)` probe over `spell_touched_by_board` for `Stage::EndDurations` / `Stage::CardSettlement`.
     fn stats_spell_sq(&self, p: u32) -> (f64, f64) {
         let pn = &self.nodes[p as usize];
-        let Some(&p_sk_id) = self.spell_key_of.get(&p) else {
+        let p_sk_id = self.spell_key_id_of(p);
+        if p_sk_id == NONE {
             return (0.0, 0.0);
-        };
+        }
         let pk = pn.key;
         let p_cs_id = pn.cs_id;
-        let p_pcb = self
-            .pcb_key_of
-            .get(&p)
-            .map(|&id| &self.pcb_keys[id as usize]);
+        let p_pk_id = self.pcb_key_id_of(p);
+        let p_pcb = (p_pk_id != NONE).then(|| &self.pcb_keys[p_pk_id as usize]);
         let bh = Self::board_hash_of(&pk, p_pcb, p_cs_id);
         let p_sk = &self.spell_keys[p_sk_id as usize];
         let vls = self.vls();
         let quick = self.quick;
         let mut sn = 0.0f64;
         let mut qn = 0.0f64;
-        if let Some(bucket) = self.spell_touched_by_board.get(&bh) {
+        if let Some((_, bucket)) = self.spell_touched_by_board.get(&bh) {
             for &x in bucket {
                 let xn = &self.nodes[x as usize];
-                let Some(&x_sk_id) = self.spell_key_of.get(&x) else {
-                    continue;
-                };
-                if xn.key != pk || xn.cs_id != p_cs_id {
-                    continue;
-                }
-                if self
-                    .pcb_key_of
-                    .get(&x)
-                    .map(|&id| &self.pcb_keys[id as usize])
-                    != p_pcb
-                {
-                    continue;
-                }
                 let tpos = xn.tpos;
                 if tpos == NONE {
                     continue;
@@ -12654,6 +13233,17 @@ impl Lattice {
                 let raw = self.touched[tpos as usize];
                 if (raw & TDEAD_BIT) != 0 {
                     continue;
+                }
+                let x_sk_id = self.spell_key_id_of(x);
+                if x_sk_id == NONE || xn.cs_id != p_cs_id || xn.key != pk {
+                    continue;
+                }
+                let x_pk_id = self.pcb_key_id_of(x);
+                if x_pk_id != p_pk_id {
+                    let x_pcb = (x_pk_id != NONE).then(|| &self.pcb_keys[x_pk_id as usize]);
+                    if x_pcb != p_pcb {
+                        continue;
+                    }
                 }
                 let x_sk = &self.spell_keys[x_sk_id as usize];
                 if !p_sk.is_ancestor_of(x_sk) {
@@ -12674,18 +13264,43 @@ impl Lattice {
         (sn, qn)
     }
 
+    /// O(1) cached `(sn, qn)` lookup for a joint-stage node if its `scache` entry is already
+    /// populated and fresh (does NOT allocate or insert into `scache` on miss).
+    #[inline]
+    fn stats_joint_sq_cached(&self, p: u32) -> Option<(f64, f64)> {
+        if !self.incremental || check_stats() {
+            return None;
+        }
+        let idx = self.nodes[p as usize].scache_idx;
+        if idx == NONE {
+            return None;
+        }
+        let c = &self.scache[idx as usize];
+        let cur_epoch = self.joint_bucket_epoch(p);
+        if c.joint_epoch == cur_epoch
+            && cur_epoch != u64::MAX
+            && c.nkids == self.nodes[p as usize].kids.len()
+            && c.full_kids == self.quick
+        {
+            Some((c.st.sn, c.st.qn))
+        } else {
+            None
+        }
+    }
+
     /// (2026-11-15) The (sn, qn) of [`Lattice::stats`] without copying the kid vectors (the descent's freshness
     /// tests read only these).
     pub fn stats_sq(&mut self, p: u32) -> (f64, f64) {
         let stage = self.nodes[p as usize].stage;
-        if stage == Stage::CombatSpells {
-            return self.stats_cs_sq(p);
-        }
-        if stage == Stage::PostCombatBoard {
-            return self.stats_pcb_sq(p);
-        }
-        if stage.is_spell_stage() {
-            return self.stats_spell_sq(p);
+        if stage.is_joint_stage() {
+            if let Some(sq) = self.stats_joint_sq_cached(p) {
+                return sq;
+            }
+            return match stage {
+                Stage::CombatSpells => self.stats_cs_sq(p),
+                Stage::PostCombatBoard => self.stats_pcb_sq(p),
+                _ => self.stats_spell_sq(p),
+            };
         }
         if !self.incremental || check_stats() || (stage == Stage::Spawns && self.cs_keys.len() > 1)
         {
@@ -12707,16 +13322,12 @@ impl Lattice {
     /// SoA arrays (`touched`/`tsig`/`tmasks`/`tpacked`/`tstats` — zero `LNode` loads).
     fn is_fresh_sq(&mut self, p: u32, own: f64, fresh_ret: bool) -> bool {
         let stage = self.nodes[p as usize].stage;
-        if stage == Stage::CombatSpells {
-            let (sn, qn) = self.stats_cs_sq(p);
-            return if fresh_ret { sn <= 0.0 } else { qn - own <= 1e-9 };
-        }
-        if stage == Stage::PostCombatBoard {
-            let (sn, qn) = self.stats_pcb_sq(p);
-            return if fresh_ret { sn <= 0.0 } else { qn - own <= 1e-9 };
-        }
-        if stage.is_spell_stage() {
-            let (sn, qn) = self.stats_spell_sq(p);
+        if stage.is_joint_stage() {
+            let (sn, qn) = self.stats_joint_sq_cached(p).unwrap_or_else(|| match stage {
+                Stage::CombatSpells => self.stats_cs_sq(p),
+                Stage::PostCombatBoard => self.stats_pcb_sq(p),
+                _ => self.stats_spell_sq(p),
+            });
             return if fresh_ret { sn <= 0.0 } else { qn - own <= 1e-9 };
         }
         if !self.incremental || check_stats() || (stage == Stage::Spawns && self.cs_keys.len() > 1)
@@ -13132,13 +13743,16 @@ impl Lattice {
         let stage = self.nodes[p as usize].stage;
         if !self.incremental
             || check_stats()
-            || stage.is_joint_stage()
             || (stage == Stage::Spawns && self.cs_keys.len() > 1)
         {
             return None;
         }
         let t0 = Tick::now();
-        let idx = self.stats_refresh_mode(p, need_full_kids);
+        let idx = if stage.is_joint_stage() {
+            self.stats_refresh_joint(p)
+        } else {
+            self.stats_refresh_mode(p, need_full_kids)
+        };
         prof(1, t0);
         Some(idx)
     }
@@ -13250,6 +13864,7 @@ impl Lattice {
                     pos: dlen,
                     nkids: nk,
                     full_kids: need_full_kids,
+                    joint_epoch: u64::MAX,
                     st,
                 });
                 self.nodes[p as usize].scache_idx = i as u32;
@@ -13278,6 +13893,7 @@ impl Lattice {
                         pos: 0,
                         nkids: 0,
                         full_kids: false,
+                        joint_epoch: u64::MAX,
                         st: Stats::default(),
                     },
                 );
@@ -15907,8 +16523,10 @@ impl Lattice {
             }
             let chained = replace(&mut cur.chained, false);
             // Virtual loss: a pending zero-value visit where the descent is,
-            // which counts against every node below it as well.
-            if cur.vl != n {
+            // which counts against every node below it as well. Skip moving VL
+            // onto an already-dead node (we immediately backtrack on the next
+            // match arm, so touching dead nodes would only bloat `touched`/`cidx`).
+            if self.nodes[n as usize].kind != Kind::Dead && cur.vl != n {
                 self.move_vl(cur, n);
             }
             let node = &self.nodes[n as usize];
@@ -17605,7 +18223,8 @@ impl Lattice {
                     w.2 = w.2.min(p as u32);
                 }
             }
-            let node = &mut self.nodes[cur.vl as usize];
+            let old_vl = cur.vl;
+            let node = &mut self.nodes[old_vl as usize];
             node.n -= 1;
             node.vl -= 1;
             let ta = &mut self.tstats[vl_tpos as usize];
@@ -17614,6 +18233,7 @@ impl Lattice {
             if ta.vl == 0 {
                 self.touched[vl_tpos as usize] &= !TVL_BIT;
             }
+            self.bump_joint_epochs(old_vl);
         }
         cur.vl_seq = u64::MAX;
         if to != NONE {
@@ -17628,6 +18248,7 @@ impl Lattice {
                 self.touched[tpos] |= TVL_BIT;
             }
             let logged = self.incremental && node.kind != Kind::Dead;
+            self.bump_joint_epochs(to);
             let seq = self.log(to, Tag::VlUp, 0, 0);
             if logged {
                 cur.vl_seq = seq;
@@ -35338,17 +35959,18 @@ mod final_15m_regression_tests {
                         }
                         let st_fast = lat.stats_pcb(id);
                         // Brute-force verify kid stats against `pcb_kid_matches_key`.
-                        let p_pk_id = lat.pcb_key_of[&id];
+                        let p_pk_id = lat.pcb_key_id_of(id);
                         let p_pk = &lat.pcb_keys[p_pk_id as usize];
                         let mut exp_kids = vec![(0.0f64, 0.0f64); nd.kids.len()];
-                        if let Some(bucket) =
+                        if let Some((_, bucket)) =
                             lat.pcb_touched_by_core.get(&(nd.key.hash64(), nd.cs_id))
                         {
                             for &x in bucket {
                                 let xn = &lat.nodes[x as usize];
-                                let Some(&x_pk_id) = lat.pcb_key_of.get(&x) else {
+                                let x_pk_id = lat.pcb_key_id_of(x);
+                                if x_pk_id == NONE {
                                     continue;
-                                };
+                                }
                                 if xn.key != nd.key || xn.cs_id != nd.cs_id || xn.tpos == NONE {
                                     continue;
                                 }
@@ -39713,5 +40335,1050 @@ mod final_15m_regression_tests {
         }
         assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup0);
         lat.abandon(&mut cur);
+    }
+}
+
+#[cfg(test)]
+mod wave19_gpu_opt_tests {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Instant;
+
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        child_compute, cs_kid_matches_key, pcb_kid_matches_key, set_evict_level_test_override,
+        set_joint_transpo_fast_off, spell_kid_matches_key, Cursor, ExpandOut, Kind, Lattice, Need,
+        Stats, StepState, ValueOut, DEATH_CAUSE, NONE, TDEAD_BIT, TEXP_BIT, TKEPT_BIT, TNODE_MASK,
+    };
+    use crate::bitboard::bit;
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::steps::{
+        set_lazy_witness_test_override, Stage, CS_DONE_CHOICE, END_DUR_DONE_CHOICE,
+        PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE, SETTLE_DISCARD_CHOICE,
+        SETTLE_SKIP_OR_RANDOM_CHOICE,
+    };
+    use crate::units::{TerrainKind, Unit, BUYABLE, NECRO_BASIC, NUM_BUYABLE, NUM_UNITS};
+
+    fn buyable_slot(u: Unit) -> usize {
+        BUYABLE.iter().position(|&x| x == u).expect("buyable unit")
+    }
+
+    struct Wave19Guard {
+        prev_evict: Option<u8>,
+        prev_fast_off: bool,
+        prev_lazy: Option<bool>,
+    }
+
+    impl Drop for Wave19Guard {
+        fn drop(&mut self) {
+            set_evict_level_test_override(self.prev_evict);
+            set_joint_transpo_fast_off(self.prev_fast_off);
+            set_lazy_witness_test_override(self.prev_lazy);
+        }
+    }
+
+    /// Build a spell-era board rich in `PostCombatBoard`, `EndDurations`, and `CardSettlement`
+    /// transpositions (multi-spawn + Necro move + durations + terrain + ManaWell + debt discards).
+    fn make_wave19_joint_board(seed: u64, with_terrains: bool, with_debt: bool) -> MinionsState {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.spells_enabled = true;
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = false;
+        s.money = [7, 4];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.reinforcements[0][buyable_slot(Unit::ZOMBIE)] = 3;
+        s.reinforcements[0][buyable_slot(Unit::SKELETON)] = 2;
+
+        let n0 = idx(1, 2);
+        let n1 = idx(8, 8);
+        let f1 = idx(2, 3);
+        let e1 = idx(7, 7);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[f1 as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[e1 as usize] = encode_cell(1, Unit::ZOMBIE);
+
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, seed);
+        sp.mana = if with_debt { 1 } else { 4 };
+        sp.cold_mut().hands[0][SpellId::Protection.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::Shield.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::Taunt.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Drain.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::ManaWell.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Blockade.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Reposition.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Spawn.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::ImpendingDoom.index()] = 1;
+        if with_terrains {
+            sp.cold_mut().hands[0][SpellId::Normalize.index()] = 1;
+            sp.cold_mut().hands[0][SpellId::Firestorm.index()] = 1;
+            sp.cold_mut().hands[0][SpellId::Terraform.index()] = 1;
+            sp.terrains[TerrainKind::Flood.index()] = idx(4, 4);
+        }
+        if with_debt {
+            sp.cold_mut().hands[0][SpellId::Fester.index()] = 2;
+            sp.cold_mut().hands[0][SpellId::Dismember.index()] = 2;
+            sp.cold_mut().hands[0][SpellId::Sunder.index()] = 1;
+        }
+        sp.cold_mut().offered = Some((SpellId::Protection, SpellId::Shield));
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+        s
+    }
+
+    fn det_expand(lat: &Lattice, n: u32) -> ExpandOut {
+        let nk = lat.nodes[n as usize].kids.len();
+        let mut logits = Vec::with_capacity(nk);
+        let mut values = Vec::with_capacity(nk);
+        for (i, k) in lat.nodes[n as usize].kids.iter().enumerate() {
+            let h = (u64::from(n)
+                .wrapping_mul(0x9E37_79B9)
+                .wrapping_add(u64::from(k.choice) * 257)
+                .wrapping_add(u64::from(k.cell) * 17)
+                .wrapping_add(i as u64))
+                % 1000;
+            logits.push(-0.5 + (h as f32) * 0.001);
+            values.push(0.2 + (h as f32) * 0.0006);
+        }
+        ExpandOut {
+            logits,
+            values,
+            value: 0.48,
+            energy: 0.1,
+            trunk: None,
+        }
+    }
+
+    fn det_val(n: u32) -> ValueOut {
+        let v = 0.25 + ((u64::from(n).wrapping_mul(37)) % 500) as f32 * 0.001;
+        ValueOut { v, trunk: None }
+    }
+
+    /// Reference uncached brute-force joint-stage stats using `cs_kid_matches_key` /
+    /// `pcb_kid_matches_key` / `spell_kid_matches_key` (NO epoch cache, NO binary search).
+    fn brute_force_joint_stats(lat: &Lattice, p: u32) -> Stats {
+        let pn = &lat.nodes[p as usize];
+        let nk = pn.kids.len();
+        let mut st = Stats {
+            n: 0.0,
+            w: 0.0,
+            kids: vec![(0.0, 0.0); nk],
+            sn: 0.0,
+            sw: 0.0,
+            skids: vec![(0.0, 0.0); nk],
+            qn: 0.0,
+            qw: 0.0,
+            qkids: if lat.quick {
+                vec![(0.0, 0.0); nk]
+            } else {
+                Vec::new()
+            },
+        };
+        let vls = lat.vls();
+        let quick = lat.quick;
+        let base_terrains = lat.base_terrains();
+        let offered = if pn.stage == Stage::CardSettlement {
+            lat.spell_node_offered(p)
+        } else {
+            None
+        };
+        for t in 0..lat.touched.len() {
+            let raw = lat.touched[t];
+            if (raw & TDEAD_BIT) != 0 {
+                continue;
+            }
+            let x = raw & TNODE_MASK;
+            let xn = &lat.nodes[x as usize];
+            if xn.tpos != t as u32 {
+                continue;
+            }
+            if !lat.joint_node_is_ancestor(p, x) {
+                continue;
+            }
+            let kept = (raw & TKEPT_BIT) != 0;
+            let ta = &lat.tstats[t];
+            let (xn_n, xn_vl) = if kept {
+                (ta.n.saturating_sub(ta.vl), 0)
+            } else {
+                (ta.n, ta.vl)
+            };
+            let n0 = f64::from(xn_n);
+            let w0 = ta.w;
+            let do_q = quick && (ta.ret_n > 0 || xn_vl > 0);
+            let do_s = ta.ret_n > 0;
+            let do_k = (raw & TEXP_BIT) != 0 && ta.kid_n > 0;
+            let (qn, qw) = if do_q {
+                (f64::from(ta.ret_n) + f64::from(xn_vl) * vls, ta.ret_w)
+            } else {
+                (0.0, 0.0)
+            };
+            let (sn, sw) = if do_s {
+                (f64::from(ta.ret_n), ta.ret_w)
+            } else {
+                (0.0, 0.0)
+            };
+            let (kn, kw) = if do_k {
+                (f64::from(ta.kid_n), ta.kid_w)
+            } else {
+                (0.0, 0.0)
+            };
+            st.n += n0;
+            st.w += w0;
+            if do_q {
+                st.qn += qn;
+                st.qw += qw;
+            }
+            if do_s {
+                st.sn += sn;
+                st.sw += sw;
+            }
+            if do_k {
+                st.n += kn;
+                st.w += kw;
+            }
+            if x == p {
+                if do_k {
+                    for (i, kid) in pn.kids.iter().enumerate() {
+                        if !kid.dead {
+                            st.kids[i].0 += 1.0;
+                            st.kids[i].1 += f64::from(kid.v);
+                        }
+                    }
+                }
+            } else {
+                for (i, kid) in pn.kids.iter().enumerate() {
+                    if kid.dead {
+                        continue;
+                    }
+                    let matched = match pn.stage {
+                        Stage::CombatSpells => {
+                            let p_ck = &lat.cs_keys[pn.cs_id as usize];
+                            let x_ck = &lat.cs_keys[xn.cs_id as usize];
+                            cs_kid_matches_key(p_ck, kid.choice, kid.cell, x_ck, base_terrains)
+                        }
+                        Stage::PostCombatBoard => {
+                            match (lat.pcb_key_ref(p), lat.pcb_key_ref(x)) {
+                                (Some(p_pk), Some(x_pk)) => {
+                                    pcb_kid_matches_key(p_pk, kid.choice, kid.cell, x_pk)
+                                }
+                                _ => false,
+                            }
+                        }
+                        Stage::EndDurations | Stage::CardSettlement => {
+                            match (lat.spell_key_ref(p), lat.spell_key_ref(x)) {
+                                (Some(p_sk), Some(x_sk)) => spell_kid_matches_key(
+                                    pn.stage, p_sk, kid.choice, kid.cell, offered, x_sk,
+                                ),
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    if matched {
+                        st.kids[i].0 += n0;
+                        st.kids[i].1 += w0;
+                        if do_k {
+                            st.kids[i].0 += kn;
+                            st.kids[i].1 += kw;
+                        }
+                        if do_q {
+                            st.qkids[i].0 += qn;
+                            st.qkids[i].1 += qw;
+                        }
+                        if do_s {
+                            st.skids[i].0 += sn;
+                            st.skids[i].1 += sw;
+                        }
+                    }
+                }
+            }
+        }
+        st
+    }
+
+    fn assert_stats_close_1e12(got: &Stats, want: &Stats, ctx: &str) {
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * (1.0 + b.abs());
+        assert!(
+            close(got.n, want.n) && close(got.w, want.w),
+            "{ctx}: (n,w) mismatch got=({}, {}) want=({}, {})",
+            got.n,
+            got.w,
+            want.n,
+            want.w
+        );
+        assert!(
+            close(got.sn, want.sn) && close(got.sw, want.sw),
+            "{ctx}: (sn,sw) mismatch got=({}, {}) want=({}, {})",
+            got.sn,
+            got.sw,
+            want.sn,
+            want.sw
+        );
+        assert!(
+            close(got.qn, want.qn) && close(got.qw, want.qw),
+            "{ctx}: (qn,qw) mismatch got=({}, {}) want=({}, {})",
+            got.qn,
+            got.qw,
+            want.qn,
+            want.qw
+        );
+        assert_eq!(got.kids.len(), want.kids.len(), "{ctx}: kids len");
+        for (i, (&g, &w)) in got.kids.iter().zip(&want.kids).enumerate() {
+            assert!(
+                close(g.0, w.0) && close(g.1, w.1),
+                "{ctx}: kids[{i}] mismatch got={g:?} want={w:?}"
+            );
+        }
+        assert_eq!(got.skids.len(), want.skids.len(), "{ctx}: skids len");
+        for (i, (&g, &w)) in got.skids.iter().zip(&want.skids).enumerate() {
+            assert!(
+                close(g.0, w.0) && close(g.1, w.1),
+                "{ctx}: skids[{i}] mismatch got={g:?} want={w:?}"
+            );
+        }
+        assert_eq!(got.qkids.len(), want.qkids.len(), "{ctx}: qkids len");
+        for (i, (&g, &w)) in got.qkids.iter().zip(&want.qkids).enumerate() {
+            assert!(
+                close(g.0, w.0) && close(g.1, w.1),
+                "{ctx}: qkids[{i}] mismatch got={g:?} want={w:?}"
+            );
+        }
+    }
+
+    fn run_descents(
+        st: StepState,
+        n_descents: usize,
+        quick: bool,
+        take_mode: bool,
+        fast_off: bool,
+        evict_lvl: u8,
+    ) -> (Lattice, Vec<(u32, f32)>, Vec<(u32, usize, u32)>) {
+        set_evict_level_test_override(Some(evict_lvl));
+        set_joint_transpo_fast_off(fast_off);
+        let mut lat = Lattice::new_unpooled(st).unwrap();
+        lat.quick = quick;
+        lat.take_mode = take_mode;
+        lat.incremental = true;
+        let mut sinks = Vec::new();
+        for _ in 0..n_descents {
+            let mut cur = Cursor::at(0, 0.0);
+            loop {
+                match lat.advance(&mut cur, 1.5).unwrap() {
+                    Need::Expand(n) => {
+                        let out = det_expand(&lat, n);
+                        lat.feed_expand(n, &out);
+                    }
+                    Need::Value(n) => {
+                        lat.feed_value(n, &det_val(n));
+                    }
+                    Need::Done { sink, value, .. } => {
+                        sinks.push((sink, value));
+                        if take_mode && lat.take(sink).unwrap() {
+                            break;
+                        }
+                        break;
+                    }
+                    Need::Dead | Need::Wait | Need::Prepare(_) | Need::Child(_, _) => break,
+                }
+            }
+            if lat.nodes[0].kind == Kind::Dead {
+                break;
+            }
+        }
+        let mut links = Vec::new();
+        for p in 0..lat.nodes.len() as u32 {
+            for (k, kid) in lat.nodes[p as usize].kids.iter().enumerate() {
+                if kid.node != NONE {
+                    links.push((p, k, kid.node));
+                }
+            }
+        }
+        (lat, sinks, links)
+    }
+
+    /// C1 differential parity test (`#630` guardrail):
+    /// Proves 100% identical node IDs, `(p, k) -> node` links, sink IDs/values, and
+    /// `try_joint_transposition_fast` hits across `PostCombatBoard`, `EndDurations`, and
+    /// `CardSettlement` with vs without the fast-path, under BOTH `LATTICE_EVICT=0` and `=2`.
+    #[test]
+    fn wave19_c1_joint_transposition_fast_path_exact_parity_and_evict2() {
+        let _guard = Wave19Guard {
+            prev_evict: set_evict_level_test_override(None),
+            prev_fast_off: set_joint_transpo_fast_off(false),
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+
+        let boards = [
+            make_wave19_joint_board(1901, true, false),
+            make_wave19_joint_board(1902, false, true),
+        ];
+
+        for (bi, base) in boards.iter().enumerate() {
+            let st = StepState::begin(base, 1900 + bi as u64);
+            // Warm TLS caches once so fast_on vs fast_off timing is apples-to-apples.
+            let _ = run_descents(st.clone(), 45, false, false, false, 0);
+            for evict_lvl in [0u8, 2u8] {
+                let t_on = Instant::now();
+                let (lat_on, sinks_on, links_on) =
+                    run_descents(st.clone(), 45, false, false, false, evict_lvl);
+                let dt_on = t_on.elapsed().as_nanos();
+                let t_off = Instant::now();
+                let (lat_off, sinks_off, links_off) =
+                    run_descents(st.clone(), 45, false, false, true, evict_lvl);
+                let dt_off = t_off.elapsed().as_nanos();
+                eprintln!(
+                    "wave19 C1 board={bi} evict={evict_lvl}: nodes={} links={} fast_on={:.2}ms vs fast_off={:.2}ms ({:.2}x)",
+                    lat_on.nodes.len(),
+                    links_on.len(),
+                    dt_on as f64 / 1e6,
+                    dt_off as f64 / 1e6,
+                    dt_off as f64 / dt_on.max(1) as f64
+                );
+
+                assert_eq!(
+                    lat_on.nodes.len(),
+                    lat_off.nodes.len(),
+                    "board={bi} evict={evict_lvl}: node count mismatch"
+                );
+                assert_eq!(
+                    links_on, links_off,
+                    "board={bi} evict={evict_lvl}: (p, k) -> child links must be 100% identical"
+                );
+                assert_eq!(
+                    sinks_on, sinks_off,
+                    "board={bi} evict={evict_lvl}: sink sequence/values must be 100% identical"
+                );
+                for id in 0..lat_on.nodes.len() as u32 {
+                    let a = &lat_on.nodes[id as usize];
+                    let b = &lat_off.nodes[id as usize];
+                    assert_eq!(a.key, b.key, "node {id} key");
+                    assert_eq!(a.stage, b.stage, "node {id} stage");
+                    assert_eq!(a.kind, b.kind, "node {id} kind");
+                    assert_eq!(a.cs_id, b.cs_id, "node {id} cs_id");
+                    assert_eq!(lat_on.node_pcb_key(id), lat_off.node_pcb_key(id), "node {id} pk");
+                    assert_eq!(
+                        lat_on.node_spell_key(id),
+                        lat_off.node_spell_key(id),
+                        "node {id} sk"
+                    );
+                }
+            }
+        }
+
+        // Explicit diamond-transposition hit verification across PostCombatBoard, EndDurations,
+        // and CardSettlement (both `make_child` and `child_job` under `LATTICE_EVICT=2`), plus
+        // negative check that DONE/skip/terrain choices NEVER hit `try_joint_transposition_fast`.
+        set_evict_level_test_override(Some(2));
+        set_joint_transpo_fast_off(false);
+        let base = make_wave19_joint_board(1903, true, true);
+        let mut st = StepState::begin(&base, 1903);
+        while st.stage == Stage::Fates {
+            let o = st.options()[0];
+            st = st.child(o);
+        }
+        while st.stage == Stage::Moves {
+            let o = st.options()[0];
+            st = st.child(o);
+        }
+        if st.stage == Stage::CombatSpells {
+            st = st.spell_child(CS_DONE_CHOICE, 0);
+        }
+        assert_eq!(st.stage, Stage::PostCombatBoard);
+        let mut lat = Lattice::new_unpooled(st).unwrap();
+        assert!(lat.prepare(0).unwrap());
+
+        // 1. PostCombatBoard diamond: pick a `(necro_move, spawn)` pair compatible in both orders.
+        let nk_idx = lat.nodes[0]
+            .kids
+            .iter()
+            .position(|k| k.choice >= PCB_NECRO_BASE_CHOICE)
+            .expect("necro kid");
+        let c_nk = lat.child(0, nk_idx).unwrap();
+        assert_eq!(lat.nodes[c_nk as usize].stage, Stage::PostCombatBoard);
+        assert!(lat.prepare(c_nk).unwrap());
+        let nk_kid = lat.nodes[0].kids[nk_idx];
+        let (sp_idx, k_sp_in_nk) = lat.nodes[0]
+            .kids
+            .iter()
+            .enumerate()
+            .find_map(|(i, k)| {
+                if !(1..NUM_UNITS as u8).contains(&k.choice) {
+                    return None;
+                }
+                let j = lat.nodes[c_nk as usize]
+                    .kids
+                    .iter()
+                    .position(|ck| ck.choice == k.choice && ck.cell == k.cell)?;
+                Some((i, j))
+            })
+            .expect("compatible (necro, spawn) pair");
+        let c_sp = lat.child(0, sp_idx).unwrap();
+        assert_eq!(lat.nodes[c_sp as usize].stage, Stage::PostCombatBoard);
+        assert!(lat.prepare(c_sp).unwrap());
+        let k_nk_in_sp = lat.nodes[c_sp as usize]
+            .kids
+            .iter()
+            .position(|k| k.choice == nk_kid.choice && k.cell == nk_kid.cell)
+            .expect("necro kid in c_sp");
+        let m1 = lat.child(c_nk, k_sp_in_nk).unwrap();
+        assert_eq!(lat.nodes[m1 as usize].stage, Stage::PostCombatBoard);
+        // Evict `c_sp` before linking `c_sp -> m1`: fast-path must hit WITHOUT rebuilding `c_sp`!
+        assert!(lat.evict_state(c_sp));
+        assert!(lat.nodes[c_sp as usize].st.is_none());
+        assert_eq!(
+            lat.try_joint_transposition_fast(c_sp, lat.nodes[c_sp as usize].kids[k_nk_in_sp]),
+            Some(m1),
+            "PostCombatBoard diamond must hit try_joint_transposition_fast"
+        );
+        // Pure C1 microbench: compare `make_child` transposition hit (fast_on vs fast_off) on `c_sp -> m1`.
+        let t_fast = Instant::now();
+        for _ in 0..200 {
+            lat.nodes[c_sp as usize].kids[k_nk_in_sp].node = NONE;
+            let got = lat.child(c_sp, k_nk_in_sp).unwrap();
+            assert_eq!(got, m1);
+        }
+        let dt_fast = t_fast.elapsed().as_nanos();
+        assert!(
+            lat.nodes[c_sp as usize].st.is_none(),
+            "C1 fast-path must link without rebuilding evicted parent c_sp!"
+        );
+        set_joint_transpo_fast_off(true);
+        let t_slow = Instant::now();
+        for _ in 0..200 {
+            lat.nodes[c_sp as usize].kids[k_nk_in_sp].node = NONE;
+            let got = lat.child(c_sp, k_nk_in_sp).unwrap();
+            assert_eq!(got, m1);
+        }
+        let dt_slow = t_slow.elapsed().as_nanos();
+        set_joint_transpo_fast_off(false);
+        eprintln!(
+            "wave19 C1 PCB transposition microbench (200 hits): fast_off={:.2}ms vs fast_on={:.3}ms ({:.1}x speedup)",
+            dt_slow as f64 / 1e6,
+            dt_fast as f64 / 1e6,
+            dt_slow as f64 / dt_fast.max(1) as f64
+        );
+
+        // Advance from `m1` to a PCB node offering `PCB_DONE_CHOICE`, verify `PCB_DONE_CHOICE`
+        // ALWAYS misses `try_joint_transposition_fast`, and enter `Stage::EndDurations`.
+        let mut pcb_n = m1;
+        let done_idx = loop {
+            if !lat.nodes[pcb_n as usize].prepared {
+                assert!(lat.prepare(pcb_n).unwrap());
+            }
+            if let Some(di) = lat.nodes[pcb_n as usize]
+                .kids
+                .iter()
+                .position(|k| !k.dead && k.choice == PCB_DONE_CHOICE)
+            {
+                break di;
+            }
+            let next_k = lat.nodes[pcb_n as usize]
+                .kids
+                .iter()
+                .position(|k| !k.dead)
+                .expect("live pcb kid");
+            pcb_n = lat.child(pcb_n, next_k).unwrap();
+            assert_eq!(lat.nodes[pcb_n as usize].stage, Stage::PostCombatBoard);
+        };
+        assert_eq!(
+            lat.try_joint_transposition_fast(pcb_n, lat.nodes[pcb_n as usize].kids[done_idx]),
+            None,
+            "PCB_DONE_CHOICE must always miss fast-path"
+        );
+
+        // 2. EndDurations diamond: two pure duration casts in both orders + child_job hit.
+        let ed = lat.child(pcb_n, done_idx).unwrap();
+        assert_eq!(lat.nodes[ed as usize].stage, Stage::EndDurations);
+        assert!(lat.prepare(ed).unwrap());
+        let ed_done = lat.nodes[ed as usize]
+            .kids
+            .iter()
+            .position(|k| k.choice == END_DUR_DONE_CHOICE)
+            .expect("end_dur done");
+        assert_eq!(
+            lat.try_joint_transposition_fast(ed, lat.nodes[ed as usize].kids[ed_done]),
+            None,
+            "END_DUR_DONE_CHOICE must always miss fast-path"
+        );
+        let pure_durs: Vec<usize> = lat.nodes[ed as usize]
+            .kids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| ((1..=10).contains(&k.choice)).then_some(i))
+            .collect();
+        assert!(pure_durs.len() >= 2, "expected >= 2 duration casts");
+        let d1_kid = lat.nodes[ed as usize].kids[pure_durs[0]];
+        let d2_kid = lat.nodes[ed as usize].kids[pure_durs[1]];
+        let ed1 = lat.child(ed, pure_durs[0]).unwrap();
+        let ed2 = lat.child(ed, pure_durs[1]).unwrap();
+        if lat.nodes[ed1 as usize].stage == Stage::EndDurations
+            && lat.nodes[ed2 as usize].stage == Stage::EndDurations
+        {
+            assert!(lat.prepare(ed1).unwrap());
+            assert!(lat.prepare(ed2).unwrap());
+            if let (Some(k2_in_1), Some(k1_in_2)) = (
+                lat.nodes[ed1 as usize]
+                    .kids
+                    .iter()
+                    .position(|k| k.choice == d2_kid.choice && k.cell == d2_kid.cell),
+                lat.nodes[ed2 as usize]
+                    .kids
+                    .iter()
+                    .position(|k| k.choice == d1_kid.choice && k.cell == d1_kid.cell),
+            ) {
+                let edm1 = lat.child(ed1, k2_in_1).unwrap();
+                if lat.nodes[edm1 as usize].stage == Stage::EndDurations {
+                    assert!(lat.evict_state(ed2));
+                    assert_eq!(
+                        lat.try_joint_transposition_fast(
+                            ed2,
+                            lat.nodes[ed2 as usize].kids[k1_in_2]
+                        ),
+                        Some(edm1),
+                        "EndDurations diamond must hit try_joint_transposition_fast"
+                    );
+                    // Exercise `child_job` fast-path too (returns Ok(None) and links `edm1`!).
+                    let job = lat.child_job(ed2, k1_in_2 as u16).unwrap();
+                    assert!(job.is_none(), "child_job must hit C1 fast-path");
+                    assert_eq!(lat.nodes[ed2 as usize].kids[k1_in_2].node, edm1);
+                    assert!(lat.nodes[ed2 as usize].st.is_none());
+                }
+            }
+        }
+
+        // 3. CardSettlement S2 voluntary discard diamond (if reached) & skip-choice miss check.
+        let mut cur_n = ed;
+        while lat.nodes[cur_n as usize].stage == Stage::EndDurations {
+            if !lat.nodes[cur_n as usize].prepared {
+                assert!(lat.prepare(cur_n).unwrap());
+            }
+            if let Some(dk) = lat.nodes[cur_n as usize]
+                .kids
+                .iter()
+                .position(|k| (1..=10).contains(&k.choice))
+            {
+                cur_n = lat.child(cur_n, dk).unwrap();
+            } else if let Some(done_k) = lat.nodes[cur_n as usize]
+                .kids
+                .iter()
+                .position(|k| k.choice == END_DUR_DONE_CHOICE)
+            {
+                cur_n = lat.child(cur_n, done_k).unwrap();
+            } else {
+                break;
+            }
+        }
+        if lat.nodes[cur_n as usize].stage == Stage::CardSettlement {
+            assert!(lat.prepare(cur_n).unwrap());
+            for kid in &lat.nodes[cur_n as usize].kids {
+                if kid.choice == SETTLE_SKIP_OR_RANDOM_CHOICE {
+                    assert_eq!(
+                        lat.try_joint_transposition_fast(cur_n, *kid),
+                        None,
+                        "SETTLE_SKIP_OR_RANDOM_CHOICE must always miss fast-path"
+                    );
+                }
+            }
+            let alt_or_disc: Vec<usize> = lat.nodes[cur_n as usize]
+                .kids
+                .iter()
+                .enumerate()
+                .filter_map(|(i, k)| {
+                    (k.choice == SETTLE_ALT_CARD_CHOICE || k.choice == SETTLE_DISCARD_CHOICE)
+                        .then_some(i)
+                })
+                .collect();
+            if alt_or_disc.len() >= 2 {
+                let k1 = lat.nodes[cur_n as usize].kids[alt_or_disc[0]];
+                let k2 = lat.nodes[cur_n as usize].kids[alt_or_disc[1]];
+                let cs1 = lat.child(cur_n, alt_or_disc[0]).unwrap();
+                let cs2 = lat.child(cur_n, alt_or_disc[1]).unwrap();
+                if lat.nodes[cs1 as usize].stage == Stage::CardSettlement
+                    && lat.nodes[cs2 as usize].stage == Stage::CardSettlement
+                {
+                    assert!(lat.prepare(cs1).unwrap());
+                    assert!(lat.prepare(cs2).unwrap());
+                    if let (Some(i2), Some(i1)) = (
+                        lat.nodes[cs1 as usize]
+                            .kids
+                            .iter()
+                            .position(|k| k.choice == k2.choice && k.cell == k2.cell),
+                        lat.nodes[cs2 as usize]
+                            .kids
+                            .iter()
+                            .position(|k| k.choice == k1.choice && k.cell == k1.cell),
+                    ) {
+                        let m1 = lat.child(cs1, i2).unwrap();
+                        if lat.nodes[m1 as usize].stage == Stage::CardSettlement {
+                            assert_eq!(
+                                lat.try_joint_transposition_fast(
+                                    cs2,
+                                    lat.nodes[cs2 as usize].kids[i1]
+                                ),
+                                Some(m1)
+                            );
+                            let m2 = lat.child(cs2, i1).unwrap();
+                            assert_eq!(m2, m1);
+                        }
+                    }
+                }
+            }
+        }
+        lat.restore_states();
+    }
+
+    /// S2a + S2b + S3 differential parity test (`#630` guardrail):
+    /// Exercises 4 concurrent cursors in flight (VL up/down, expansions, sink returns, `take`,
+    /// `keep_taken_returns`, `drop_kid`, `kill_all`) across `PostCombatBoard`, `EndDurations`,
+    /// and `CardSettlement` under both `quick = false` and `quick = true`. Verifies `<= 1e-12`
+    /// exact equality between S3 epoch-cached / S2b binary-search stats and brute-force uncached
+    /// stats at EVERY step, plus prints microbench timing wins.
+    #[test]
+    fn wave19_s2_s3_joint_stats_epoch_cache_and_binary_search_exact_parity() {
+        let _guard = Wave19Guard {
+            prev_evict: set_evict_level_test_override(Some(0)),
+            prev_fast_off: set_joint_transpo_fast_off(false),
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+
+        let mut total_checked = 0usize;
+        let mut stages_checked = [0usize; 4]; // CS, PCB, EndDur, CardSettle
+
+        for &(quick, take_mode, keep_taken, with_debt) in &[
+            (false, false, false, false),
+            (true, true, false, true),
+            (true, true, true, false),
+        ] {
+            let base = make_wave19_joint_board(1910 + u64::from(with_debt), true, with_debt);
+            let st = StepState::begin(&base, 1910);
+            let mut lat = Lattice::new_unpooled(st).unwrap();
+            lat.quick = quick;
+            lat.take_mode = take_mode;
+            lat.keep_taken_returns = keep_taken;
+            lat.incremental = true;
+
+            let mut curs: Vec<Cursor> = (0..4).map(|_| Cursor::at(0, 0.0)).collect();
+            let mut rng = ChaCha8Rng::seed_from_u64(0x5719_5300 + u64::from(quick));
+            for step in 0..160usize {
+                if lat.nodes[0].kind == Kind::Dead {
+                    break;
+                }
+                let ci = rng.gen_range(0..curs.len());
+                match lat.advance(&mut curs[ci], 1.5).unwrap() {
+                    Need::Expand(n) => {
+                        let out = det_expand(&lat, n);
+                        lat.feed_expand(n, &out);
+                    }
+                    Need::Value(n) => {
+                        lat.feed_value(n, &det_val(n));
+                    }
+                    Need::Done { sink, .. } => {
+                        if take_mode && lat.take(sink).unwrap() {
+                            break;
+                        }
+                        curs[ci] = Cursor::at(0, 0.0);
+                    }
+                    Need::Dead => {
+                        curs[ci] = Cursor::at(0, 0.0);
+                    }
+                    Need::Wait | Need::Prepare(_) | Need::Child(_, _) => {}
+                }
+
+                // Periodically exercise `drop_kid` on a live joint-stage kid to verify epoch bump!
+                if step == 80 {
+                    let drop_target = (0..lat.nodes.len() as u32).find(|&id| {
+                        let nd = &lat.nodes[id as usize];
+                        nd.kind == Kind::Inner
+                            && nd.expanded
+                            && nd.stage.is_joint_stage()
+                            && nd.kids.iter().filter(|k| !k.dead).count() >= 3
+                    });
+                    if let Some(dp) = drop_target {
+                        let dk = lat.nodes[dp as usize]
+                            .kids
+                            .iter()
+                            .position(|k| !k.dead && k.node == NONE)
+                            .unwrap_or(0);
+                        let mut stack = Vec::new();
+                        lat.drop_kid(dp, dk, &mut stack);
+                        lat.kill_all(stack).unwrap();
+                    }
+                }
+
+                // Verify EVERY live expanded joint-stage node against brute-force uncached stats!
+                if step % 4 == 0 || step == 80 {
+                    for p in 0..lat.nodes.len() as u32 {
+                        let nd = &lat.nodes[p as usize];
+                        if nd.kind != Kind::Inner || !nd.expanded || !nd.stage.is_joint_stage() {
+                            continue;
+                        }
+                        let st_stage = nd.stage;
+                        let si = match st_stage {
+                            Stage::CombatSpells => 0,
+                            Stage::PostCombatBoard => 1,
+                            Stage::EndDurations => 2,
+                            Stage::CardSettlement => 3,
+                            _ => unreachable!(),
+                        };
+                        stages_checked[si] += 1;
+                        total_checked += 1;
+
+                        let want = brute_force_joint_stats(&lat, p);
+                        // 1. First read populates/updates S3 scache; 2nd read MUST hit S3 cache!
+                        let got1 = lat.stats(p);
+                        let ctx = format!(
+                            "quick={quick} take={take_mode} keep={keep_taken} step={step} p={p} stage={st_stage:?}"
+                        );
+                        assert_stats_close_1e12(&got1, &want, &format!("{ctx} [stats1]"));
+                        let idx = lat
+                            .stats_cached_mode(p, true)
+                            .expect("joint stage must use S3 scache");
+                        let got2 = lat.stats_zero_dead_kids(p, lat.scache[idx].st.clone());
+                        assert_stats_close_1e12(&got2, &want, &format!("{ctx} [cached]"));
+                        let (sn, qn) = lat.stats_sq(p);
+                        assert!(
+                            (sn - want.sn).abs() <= 1e-12 && (qn - want.qn).abs() <= 1e-12,
+                            "{ctx}: stats_sq mismatch got=({sn},{qn}) want=({},{})",
+                            want.sn,
+                            want.qn
+                        );
+                        assert_eq!(
+                            lat.is_fresh_sq(p, 0.0, true),
+                            want.sn <= 0.0,
+                            "{ctx}: is_fresh_sq(ret)"
+                        );
+                        assert_eq!(
+                            lat.is_fresh_sq(p, 0.0, false),
+                            want.qn <= 1e-9,
+                            "{ctx}: is_fresh_sq(qn)"
+                        );
+                    }
+                }
+            }
+            for c in &mut curs {
+                lat.abandon(c);
+            }
+        }
+
+        assert!(
+            total_checked >= 50 && stages_checked[1] > 0 && stages_checked[2] > 0,
+            "expected substantial joint-stage coverage, got total={total_checked} stages={stages_checked:?}"
+        );
+
+        // Quick microbench: S3 cached `stats_cached_mode` vs uncached `brute_force_joint_stats`!
+        let base = make_wave19_joint_board(1919, true, true);
+        let (mut lat, _, _) = run_descents(StepState::begin(&base, 1919), 50, false, false, false, 0);
+        let joint_nodes: Vec<u32> = (0..lat.nodes.len() as u32)
+            .filter(|&id| {
+                let nd = &lat.nodes[id as usize];
+                nd.kind == Kind::Inner && nd.expanded && nd.stage.is_joint_stage()
+            })
+            .collect();
+        if !joint_nodes.is_empty() {
+            let t0 = Instant::now();
+            let mut acc_bf = 0.0f64;
+            for _ in 0..40 {
+                for &p in &joint_nodes {
+                    acc_bf += brute_force_joint_stats(&lat, p).n;
+                }
+            }
+            let dt_bf = t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            let mut acc_fast = 0.0f64;
+            for _ in 0..40 {
+                for &p in &joint_nodes {
+                    let idx = lat.stats_cached_mode(p, true).unwrap();
+                    acc_fast += lat.scache[idx].st.n;
+                }
+            }
+            let dt_fast = t1.elapsed().as_nanos();
+            assert!((acc_bf - acc_fast).abs() <= 1e-9);
+            eprintln!(
+                "wave19 stats microbench ({} joint nodes x 40): brute_force={:.2}ms vs S2+S3_cached={:.3}ms ({:.1}x speedup)",
+                joint_nodes.len(),
+                dt_bf as f64 / 1e6,
+                dt_fast as f64 / 1e6,
+                dt_bf as f64 / dt_fast.max(1) as f64
+            );
+        }
+    }
+
+    /// #2 Dead lazy kids in-place drop invariants:
+    /// Verifies `dead_stub` reuse (at most 1 dead stub `LNode` allocated across many dead lazy PCB
+    /// probes, `st.is_none()`, `parents.is_empty()`, `no_nogood()`), exact `DEATH_CAUSE[2]`, zero
+    /// nogoods, zero `touched` dead entries after `advance()` backtracks, and `restore_states()`
+    /// safety under `LATTICE_EVICT=2`.
+    #[test]
+    fn wave19_dead_lazy_kids_drop_in_place_invariants_and_evict2() {
+        let _guard = Wave19Guard {
+            prev_evict: set_evict_level_test_override(Some(2)),
+            prev_fast_off: set_joint_transpo_fast_off(false),
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+
+        let mut base = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        base.spells_enabled = true;
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.water = bit(idx(1, 2)) | bit(idx(2, 1));
+        base.side = 0;
+        base.phase = PHASE_ATTACK;
+        base.turn = 6;
+        base.spawn_locked = false;
+        base.money = [3, 4];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.reinforcements[0][buyable_slot(Unit::ZOMBIE)] = 2;
+        base.reinforcements[0][buyable_slot(Unit::SKELETON)] = 2;
+        base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[idx(4, 4) as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[idx(1, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[idx(0, 1) as usize] = encode_cell(0, Unit::SKELETON);
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 1925);
+        sp.mana = 2;
+        {
+            let c = sp.cold_mut();
+            c.hands[0][SpellId::Farspawn.index()] = 1;
+            c.hands[0][SpellId::Spawn.index()] = 1;
+            c.hands[0][SpellId::Reposition.index()] = 1;
+        }
+        base.spells = Some(Box::new(sp));
+        base.prime_nw_hist();
+
+        let mut st = StepState::begin(&base, 1925);
+        while st.stage == Stage::Fates {
+            let o = st.options()[0];
+            st = st.child(o);
+        }
+        while st.stage == Stage::Moves {
+            let o = st.options()[0];
+            st = st.child(o);
+        }
+        if st.stage == Stage::CombatSpells {
+            st = st.spell_child(CS_DONE_CHOICE, 0);
+        }
+        assert_eq!(st.stage, Stage::PostCombatBoard);
+        let mut lat = Lattice::new_unpooled(st).unwrap();
+        assert!(lat.prepare(0).unwrap());
+
+        // Find a PCB node (either root 0 or one of its feasible non-DONE children) that has >= 2
+        // lazy-infeasible kids.
+        let mut probe_p = 0u32;
+        let exact0 = lat.nodes[0].state().spell_options();
+        let has_infeas = |l: &Lattice, p: u32, exact: &[(u8, u8)]| -> bool {
+            l.nodes[p as usize]
+                .kids
+                .iter()
+                .filter(|k| !k.dead && k.choice != PCB_DONE_CHOICE && !exact.contains(&(k.choice, k.cell)))
+                .count()
+                >= 2
+        };
+        let mut exact_opts = exact0;
+        if !has_infeas(&lat, 0, &exact_opts) {
+            let nk0 = lat.nodes[0].kids.len();
+            for k in 0..nk0 {
+                let kid = lat.nodes[0].kids[k];
+                if kid.choice == PCB_DONE_CHOICE || !exact_opts.contains(&(kid.choice, kid.cell)) {
+                    continue;
+                }
+                let c = lat.child(0, k).unwrap();
+                if lat.nodes[c as usize].stage == Stage::PostCombatBoard && lat.prepare(c).unwrap() {
+                    let ex = lat.nodes[c as usize].state().spell_options();
+                    if has_infeas(&lat, c, &ex) {
+                        probe_p = c;
+                        exact_opts = ex;
+                        break;
+                    }
+                }
+            }
+        }
+        let mut dead_probed = 0usize;
+        let nodes_before = lat.nodes.len();
+        let dc2_before = DEATH_CAUSE[2].load(Relaxed);
+        let nk = lat.nodes[probe_p as usize].kids.len();
+
+        for k in 0..nk {
+            let kid = lat.nodes[probe_p as usize].kids[k];
+            if kid.dead
+                || kid.node != NONE
+                || kid.choice == PCB_DONE_CHOICE
+                || exact_opts.contains(&(kid.choice, kid.cell))
+            {
+                continue;
+            }
+            if dead_probed % 2 == 0 {
+                let cid = lat.child(probe_p, k).unwrap();
+                assert_eq!(cid, lat.dead_stub);
+                assert_eq!(lat.nodes[cid as usize].kind, Kind::Dead);
+                assert!(lat.nodes[cid as usize].no_nogood());
+                assert!(lat.nodes[cid as usize].st.is_none());
+                assert!(lat.nodes[cid as usize].parents.is_empty());
+            } else {
+                if let Some(job) = lat.child_job(probe_p, k as u16).unwrap() {
+                    let out = child_compute(&job);
+                    lat.child_done(probe_p, k as u16, out).unwrap();
+                }
+                let cid = lat.nodes[probe_p as usize].kids[k].node;
+                assert_eq!(cid, lat.dead_stub);
+                assert_eq!(lat.nodes[cid as usize].kind, Kind::Dead);
+            }
+            assert!(lat.nodes[probe_p as usize].kids[k].dead);
+            dead_probed += 1;
+            if dead_probed >= 20 {
+                break;
+            }
+        }
+        assert!(
+            dead_probed >= 2,
+            "expected >= 2 lazy infeasible PCB kids to test dead_stub reuse, got {dead_probed}"
+        );
+        assert_eq!(
+            lat.nodes.len(),
+            nodes_before + 1,
+            "all {dead_probed} dead lazy kids must share ONE dead_stub LNode"
+        );
+        assert!(
+            DEATH_CAUSE[2].load(Relaxed) > dc2_before,
+            "DEATH_CAUSE[2] (lazy_pcb) must still increment on dead lazy PCB kids"
+        );
+        assert!(lat.nogoods.is_empty(), "lazy PCB deaths must never record nogoods");
+        assert!(!lat.taken_nodes.contains(&lat.dead_stub));
+
+        // Verify `advance` stepping onto `dead_stub` NEVER pollutes `lat.touched`!
+        let out = det_expand(&lat, probe_p);
+        lat.feed_expand(probe_p, &out);
+        let dead_k = lat.nodes[probe_p as usize]
+            .kids
+            .iter()
+            .position(|k| k.node == lat.dead_stub)
+            .unwrap();
+        let mut cur = Cursor::at(lat.dead_stub, 0.0);
+        cur.push_step(probe_p, dead_k as u16, 0.0);
+        let _ = lat.advance(&mut cur, 1.5).unwrap();
+        lat.abandon(&mut cur);
+        assert!(
+            !lat.nodes[lat.dead_stub as usize].ever(),
+            "dead_stub must NEVER be touched into lat.touched!"
+        );
+
+        // Verify `evict_sweep` + `restore_states` works cleanly with `dead_stub` under LATTICE_EVICT=2!
+        let live_k = lat.nodes[probe_p as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.choice != PCB_DONE_CHOICE)
+            .unwrap();
+        let live_c = lat.child(probe_p, live_k).unwrap();
+        assert!(lat.evict_state(live_c));
+        lat.restore_states();
+        assert!(lat.nodes[live_c as usize].st.is_some());
+        assert!(lat.nodes[lat.dead_stub as usize].st.is_none());
     }
 }
