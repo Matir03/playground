@@ -2817,8 +2817,10 @@ fn sticky_pin_bb_for(
         return pin_bb;
     }
     // Conservatively treat `Sticky + Undying` as Life-1 poppable whenever any combat damage/crit/B3
-    // spell is castable from hand.
-    if prof.can_cast_any && prof.phi_0 >= 1 && (prof.k_1a > 0 || prof.k_1b > 0 || prof.k_1c > 0) {
+    // or `ImpendingDoom` (`Doom + *` pops `Undying`!) spell is in hand (dropping `phi_0` /
+    // `can_cast_any` gates per `#608`/`#609` so `ManaWell` mode B, `inf_mana`, and `Repeat` can
+    // never be falsely pinned).
+    if prof.k_1a > 0 || prof.k_1b > 0 || prof.k_1c > 0 || prof.hand_doom > 0 {
         return pin_bb;
     }
     let (atk_base, _) = compute_friend_atk_hexes(base, q, allow_exile, clearable_masks, 0, false);
@@ -15747,6 +15749,131 @@ mod tests {
             assert_eq!(
                 dfs_realize_fixes_conclusive(&s, &fixes, false, full_combat_dfs_depth(&s), 500_000, &mut Vec::new()),
                 DfsVerdict::ExhaustedUnsat
+            );
+        }
+
+        // Guardrail 9 (`#608` Carbon-3 soundness regression): `Sticky + Undying` `TARGET_STAY`
+        // non-persistent enemy (`def = 2, init_dmg = 1`) with `ImpendingDoom` in hand (`k_1a = k_1b = k_1c = 0`)
+        // and only `*` (`Attack::Unsummon`) attackers: `ImpendingDoom(e_su)` + `*` attack legally
+        // pops Life 1 `Undying`, stripping `Sticky` while `e_su` stays in Life 2 (`TARGET_STAY`)!
+        // MUST NOT refute (and both DFS + `TurnSat` confirm SAT!).
+        {
+            let mut s = make_base(roster, &[(SpellId::ImpendingDoom, 1)], 1);
+            let f_sorc = idx(4, 2);
+            let f_pin = idx(3, 3);
+            let dst = idx(2, 3);
+            let e_su = idx(4, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[f_sorc as usize] = encode_cell(0, Unit::GHOST); // Ghost `*` (single-star unsummon, 0 dmg contrib!)
+            s.cells[f_pin as usize] = encode_cell(0, Unit::GHOST); // Ghost `*` (0 dmg contrib!)
+            s.cells[e_su as usize] = encode_cell(1, Unit::slot(6)); // Runner def 2, non-persistent
+            s.set_damage_on(e_su, 1);
+            let est_b = s.stats_for(1, Unit::slot(6));
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.unit_durs[e_su as usize].apply_spell(&est_b, SpellId::Sticky);
+            sp.unit_durs[e_su as usize].apply_spell(&est_b, SpellId::Undying);
+            sp.has_any_dur = true;
+            let keep = bit(n0) | bit(n1) | bit(f_sorc) | bit(f_pin) | bit(dst) | bit(e_su);
+            s.water = FULL & !keep;
+            let fixes = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e_su, t: TARGET_STAY },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f_sorc, k: 0 },
+                Fix::Move { cell: f_pin, k: offset_index(f_pin, dst).unwrap() },
+            ];
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s, &fixes, false, full_combat_dfs_depth(&s), 500_000, &mut Vec::new()),
+                DfsVerdict::Found
+            );
+            match spell_sat_complete(&s, &fixes, false) {
+                SatResult::Witness(spec, acts) => {
+                    assert!(sat_verify(&s, &spec, &acts).is_ok());
+                    assert!(spec_matches_fixes(&spec, &fixes));
+                }
+                _ => panic!("G9: expected TurnSat Witness for ImpendingDoom+* Sticky+Undying pop"),
+            }
+            assert!(
+                !matches!(
+                    try_solve_direct_inner(&s, &fixes, false),
+                    DirectInnerOutcome::RefutedFull(_) | DirectInnerOutcome::RefutedStaticZeroDisp(_)
+                ),
+                "G9: ImpendingDoom + * pops Sticky+Undying TARGET_STAY -> MUST NOT refute!"
+            );
+        }
+
+        // Guardrail 10 (`#609` Opus-3 soundness regression): `ManaWell` mode B & `phi_0 == 0`
+        // `Sticky + Undying` `TARGET_STAY` pop boards MUST NOT refute!
+        {
+            let f_pin = idx(3, 3);
+            let dst = idx(2, 3);
+            let e_su = idx(4, 3);
+            let keep = bit(n0) | bit(n1) | bit(f_pin) | bit(dst) | bit(e_su);
+            let fixes = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e_su, t: TARGET_STAY },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f_pin, k: offset_index(f_pin, dst).unwrap() },
+            ];
+
+            // 10a: `ManaWell` mode B rescues `Dismember` on ward-1 `Sticky+Undying` WardTank
+            // (`mana = 0`, `phi_no = -1 < 0`, `phi_well = 0 >= 0`), popping Life 1 to free `f_pin`!
+            let mut s_mw = make_base(roster, &[(SpellId::ManaWell, 1), (SpellId::Dismember, 1)], 0);
+            s_mw.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s_mw.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s_mw.cells[f_pin as usize] = encode_cell(0, Unit::GHOST); // 0 dmg contrib
+            s_mw.cells[e_su as usize] = encode_cell(1, Unit::slot(9)); // WardTank def 5, ward 1
+            s_mw.set_damage_on(e_su, 2); // need1 = 3 -> Dismember(3) pops!
+            let est_b = s_mw.stats_for(1, Unit::slot(9));
+            {
+                let sp = s_mw.spells.as_deref_mut().unwrap();
+                sp.unit_durs[e_su as usize].apply_spell(&est_b, SpellId::Sticky);
+                sp.unit_durs[e_su as usize].apply_spell(&est_b, SpellId::Undying);
+                sp.has_any_dur = true;
+            }
+            s_mw.water = FULL & !keep;
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s_mw, &fixes, false, full_combat_dfs_depth(&s_mw), 500_000, &mut Vec::new()),
+                DfsVerdict::Found
+            );
+            match spell_sat_complete(&s_mw, &fixes, false) {
+                SatResult::Witness(spec, acts) => {
+                    assert!(sat_verify(&s_mw, &spec, &acts).is_ok());
+                    assert!(spec_matches_fixes(&spec, &fixes));
+                }
+                _ => panic!("G10a: expected TurnSat Witness for ManaWell+Dismember Sticky+Undying pop"),
+            }
+            assert!(
+                !matches!(
+                    try_solve_direct_inner(&s_mw, &fixes, false),
+                    DirectInnerOutcome::RefutedFull(_) | DirectInnerOutcome::RefutedStaticZeroDisp(_)
+                ),
+                "G10a: ManaWell mode B Dismember pops Sticky+Undying -> MUST NOT refute!"
+            );
+
+            // 10b: `phi_0 == 0` (`mana = -2`, hand = `[ManaWell(1), Fester(1)]`) with `Sticky+Undying`
+            // enemy: dropping `phi_0` gate in `sticky_pin_bb_for` ensures conservative non-pinning!
+            let mut s_phi0 = make_base(roster, &[(SpellId::ManaWell, 1), (SpellId::Fester, 1)], -2);
+            s_phi0.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s_phi0.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s_phi0.cells[f_pin as usize] = encode_cell(0, Unit::GHOST);
+            s_phi0.cells[e_su as usize] = encode_cell(1, Unit::slot(6)); // def 2
+            s_phi0.set_damage_on(e_su, 1);
+            let est_r = s_phi0.stats_for(1, Unit::slot(6));
+            {
+                let sp = s_phi0.spells.as_deref_mut().unwrap();
+                sp.unit_durs[e_su as usize].apply_spell(&est_r, SpellId::Sticky);
+                sp.unit_durs[e_su as usize].apply_spell(&est_r, SpellId::Undying);
+                sp.has_any_dur = true;
+            }
+            s_phi0.water = FULL & !keep;
+            assert!(
+                !matches!(
+                    try_solve_direct_inner(&s_phi0, &fixes, false),
+                    DirectInnerOutcome::RefutedFull(_) | DirectInnerOutcome::RefutedStaticZeroDisp(_)
+                ),
+                "G10b: phi_0 == 0 with ManaWell+Fester in hand must not pin Sticky+Undying!"
             );
         }
 
