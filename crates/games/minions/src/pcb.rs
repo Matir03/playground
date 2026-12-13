@@ -55,6 +55,10 @@ const SUBSOLVE_BUDGET_PARETO: u32 = 4096;
 const PARTIAL_PIN_BUDGET: u32 = 4;
 const LAZY_ESCALATE_PIN_BUDGET: u32 = 16;
 const PARTIAL_PORTAL_LIMIT: usize = 4;
+const PARTIAL_PER_PORTAL_SUBSOLVE_CAP: u32 = 24;
+const PARTIAL_PORTAL_WORK_LIMIT: u32 = 96;
+const COMPLETE_PORTAL_WORK_LIMIT: u32 = 512;
+const PARETO_PORTAL_WORK_LIMIT: u32 = 4096;
 
 static NEXT_CTX_ID: AtomicU64 = AtomicU64::new(1);
 static PCB_PARENT_FILTER_CHECKED_CANDS: AtomicU64 = AtomicU64::new(0);
@@ -1960,11 +1964,10 @@ enum FlowTag {
 
 #[derive(Clone, Copy)]
 struct FlowEdge {
-    to: u8,
-    rev: u32,
-    cap: u8,
     cost: i32,
-    tag: FlowTag,
+    next: u32,
+    to: u8,
+    cap: u8,
 }
 
 struct MiniMcmf {
@@ -1973,8 +1976,8 @@ struct MiniMcmf {
     layer1_max: usize,
     layer2_min: usize,
     head: [u32; MCMF_MAX_V],
-    next: Vec<u32>,
     edges: Vec<FlowEdge>,
+    tags: Vec<FlowTag>,
     pi: [i64; MCMF_MAX_V],
     dist_v: [i64; MCMF_MAX_V],
     parent_v: [u8; MCMF_MAX_V],
@@ -1996,8 +1999,8 @@ impl MiniMcmf {
             layer1_max: 0,
             layer2_min: usize::MAX,
             head: [u32::MAX; MCMF_MAX_V],
-            next: Vec::with_capacity(256),
-            edges: Vec::with_capacity(256),
+            edges: Vec::with_capacity(512),
+            tags: Vec::with_capacity(256),
             pi: [INF_COST_I64; MCMF_MAX_V],
             dist_v: [INF_COST_I64; MCMF_MAX_V],
             parent_v: [0u8; MCMF_MAX_V],
@@ -2016,8 +2019,8 @@ impl MiniMcmf {
         self.layer1_max = 0;
         self.layer2_min = usize::MAX;
         self.head[..n].fill(u32::MAX);
-        self.next.clear();
         self.edges.clear();
+        self.tags.clear();
     }
 
     #[inline]
@@ -2039,25 +2042,24 @@ impl MiniMcmf {
         }
         let fwd = self.edges.len() as u32;
         let rev = fwd + 1;
+        let head_u = self.head[u];
+        let head_v = self.head[v];
         self.edges.push(FlowEdge {
-            to: v as u8,
-            rev,
-            cap,
             cost,
-            tag,
+            next: head_u,
+            to: v as u8,
+            cap,
         });
-        self.next.push(self.head[u]);
         self.head[u] = fwd;
 
         self.edges.push(FlowEdge {
-            to: u as u8,
-            rev: fwd,
-            cap: 0,
             cost: -cost,
-            tag: FlowTag::None,
+            next: head_v,
+            to: u as u8,
+            cap: 0,
         });
-        self.next.push(self.head[v]);
         self.head[v] = rev;
+        self.tags.push(tag);
     }
 
     /// Push augmenting paths while shortest path `src -> snk` has strictly negative cost.
@@ -2088,7 +2090,7 @@ impl MiniMcmf {
                         self.parent_e[v] = e;
                     }
                 }
-                e = self.next[e as usize];
+                e = fe.next;
             }
             if self.layer1_max < self.layer2_min {
                 // Strictly 4-layer PCB graph (`0 -> [2..split) -> [split..n) -> 1`): relax each
@@ -2111,7 +2113,7 @@ impl MiniMcmf {
                                 self.parent_e[v] = e;
                             }
                         }
-                        e = self.next[e as usize];
+                        e = fe.next;
                     }
                 }
                 for u in (split..n).rev() {
@@ -2131,7 +2133,7 @@ impl MiniMcmf {
                                 self.parent_e[v] = e;
                             }
                         }
-                        e = self.next[e as usize];
+                        e = fe.next;
                     }
                 }
             } else {
@@ -2152,7 +2154,7 @@ impl MiniMcmf {
                                 self.parent_e[v] = e;
                             }
                         }
-                        e = self.next[e as usize];
+                        e = fe.next;
                     }
                 }
             }
@@ -2192,7 +2194,7 @@ impl MiniMcmf {
                             }
                         }
                     }
-                    e = self.next[e as usize];
+                    e = fe.next;
                 }
             }
         }
@@ -2203,9 +2205,8 @@ impl MiniMcmf {
         let mut cur = snk;
         while cur != src {
             let e = self.parent_e[cur] as usize;
-            let rev = self.edges[e].rev as usize;
             self.edges[e].cap -= 1;
-            self.edges[rev].cap += 1;
+            self.edges[e ^ 1].cap += 1;
             cur = self.parent_v[cur] as usize;
         }
 
@@ -2285,7 +2286,7 @@ impl MiniMcmf {
                                 }
                             }
                         }
-                        e = self.next[e as usize];
+                        e = fe.next;
                     }
                     if reached_snk {
                         break;
@@ -2316,9 +2317,8 @@ impl MiniMcmf {
                 let mut cur = snk;
                 while cur != src {
                     let e = self.parent_e[cur] as usize;
-                    let rev = self.edges[e].rev as usize;
                     self.edges[e].cap -= 1;
-                    self.edges[rev].cap += 1;
+                    self.edges[e ^ 1].cap += 1;
                     cur = self.parent_v[cur] as usize;
                 }
             }
@@ -2378,7 +2378,7 @@ impl MiniMcmf {
                                 }
                             }
                         }
-                        e = self.next[e as usize];
+                        e = fe.next;
                     }
                     if reached_snk {
                         break;
@@ -2408,9 +2408,8 @@ impl MiniMcmf {
                 let mut cur = snk;
                 while cur != src {
                     let e = self.parent_e[cur] as usize;
-                    let rev = self.edges[e].rev as usize;
                     self.edges[e].cap -= 1;
-                    self.edges[rev].cap += 1;
+                    self.edges[e ^ 1].cap += 1;
                     cur = self.parent_v[cur] as usize;
                 }
             }
@@ -2461,7 +2460,7 @@ impl MiniMcmf {
                             }
                         }
                     }
-                    e = self.next[e as usize];
+                    e = fe.next;
                 }
             }
 
@@ -2472,9 +2471,8 @@ impl MiniMcmf {
             let mut cur = snk;
             while cur != src {
                 let e = self.parent_e[cur] as usize;
-                let rev = self.edges[e].rev as usize;
                 self.edges[e].cap -= 1;
-                self.edges[rev].cap += 1;
+                self.edges[e ^ 1].cap += 1;
                 cur = self.parent_v[cur] as usize;
             }
         }
@@ -2881,7 +2879,7 @@ impl FreshNeed {
     };
 }
 
-const TYPE_SOL_CACHE_SETS: usize = 1024;
+const TYPE_SOL_CACHE_SETS: usize = 4096;
 const TYPE_SOL_CACHE_MASK: usize = TYPE_SOL_CACHE_SETS - 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2920,7 +2918,7 @@ fn mix_bb(h: u64, bb: Bb) -> u64 {
 }
 
 #[inline]
-fn hash_type_sol_key(k: &TypeSolKey) -> usize {
+fn hash_type_sol_key_u64(k: &TypeSolKey) -> u64 {
     let mut h = mix64(
         k.ctx_id
             ^ ((k.utype as u64) << 48)
@@ -2947,12 +2945,11 @@ fn hash_type_sol_key(k: &TypeSolKey) -> usize {
     h = mix_bb(h, k.cover_far_grant);
     h = mix_bb(h, k.cover_raise_d1);
     h = mix_bb(h, k.cover_raise_d2);
-    h = mix_bb(h, k.rel_s_mask);
-    (h as usize) & TYPE_SOL_CACHE_MASK
+    mix_bb(h, k.rel_s_mask)
 }
 
 thread_local! {
-    static TYPE_SOL_CACHE: RefCell<Vec<[Option<(TypeSolKey, Option<TypeSolution>)>; 2]>> =
+    static TYPE_SOL_CACHE: RefCell<Vec<[Option<(u64, TypeSolKey, Option<TypeSolution>)>; 2]>> =
         const { RefCell::new(Vec::new()) };
     #[cfg(test)]
     static TYPE_SOL_CACHE_ENABLED: Cell<bool> = const { Cell::new(true) };
@@ -3391,7 +3388,7 @@ fn solve_single_type(
     #[cfg(not(test))]
     let cache_enabled = true;
 
-    let cache_key: Option<(usize, TypeSolKey)> =
+    let cache_key: Option<(usize, u64, TypeSolKey)> =
         if cache_enabled && !has_cover_blink_respawn_u && nw <= 32 {
         let mut pinned_t = 0u64;
         let mut pin_shift = 0u32;
@@ -3542,19 +3539,20 @@ fn solve_single_type(
                 unm_sig,
                 rel_s_mask,
             };
-            let idx = hash_type_sol_key(&key);
+            let hash = hash_type_sol_key_u64(&key);
+            let idx = (hash as usize) & TYPE_SOL_CACHE_MASK;
             if let Some(hit) = TYPE_SOL_CACHE.with(|cell| {
                 let mut cache = cell.borrow_mut();
                 let set = cache.get_mut(idx)?;
-                if let Some((ck, cv)) = &set[0] {
-                    if *ck == key {
+                if let Some((ch, ck, cv)) = &set[0] {
+                    if *ch == hash && *ck == key {
                         #[cfg(test)]
                         TYPE_SOL_CACHE_HITS.with(|c| c.set(c.get() + 1));
                         return Some(cv.clone());
                     }
                 }
-                if let Some((ck, cv)) = &set[1] {
-                    if *ck == key {
+                if let Some((ch, ck, cv)) = &set[1] {
+                    if *ch == hash && *ck == key {
                         let res = cv.clone();
                         set.swap(0, 1);
                         #[cfg(test)]
@@ -3566,7 +3564,7 @@ fn solve_single_type(
             }) {
                 return hit;
             }
-            Some((idx, key))
+            Some((idx, hash, key))
         }
     } else {
         None
@@ -4119,7 +4117,7 @@ fn solve_single_type(
         if fe.cap != 0 {
             continue; // Unused forward edge (all tagged edges have cap 1).
         }
-        match fe.tag {
+        match mcmf.tags[ei >> 1] {
             FlowTag::None => {}
             FlowTag::Walk { unit, dest } => {
                 unit_actions.push((unit, UnitChoice::Walk(dest)));
@@ -4276,26 +4274,32 @@ fn solve_single_type(
         })
     });
 
-    if let Some((idx, key)) = cache_key {
+    if let Some((idx, hash, key)) = cache_key {
         TYPE_SOL_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
             if cache.is_empty() {
                 cache.resize_with(TYPE_SOL_CACHE_SETS, || [None, None]);
             }
             let set = &mut cache[idx];
-            if set[0].as_ref().is_some_and(|(ck, _)| *ck == key) {
-                set[0] = Some((key, result.clone()));
-            } else if set[1].as_ref().is_some_and(|(ck, _)| *ck == key) {
-                set[1] = Some((key, result.clone()));
+            if set[0]
+                .as_ref()
+                .is_some_and(|(ch, ck, _)| *ch == hash && *ck == key)
+            {
+                set[0] = Some((hash, key, result.clone()));
+            } else if set[1]
+                .as_ref()
+                .is_some_and(|(ch, ck, _)| *ch == hash && *ck == key)
+            {
+                set[1] = Some((hash, key, result.clone()));
                 set.swap(0, 1);
             } else if set[0].is_none() {
-                set[0] = Some((key, result.clone()));
+                set[0] = Some((hash, key, result.clone()));
             } else if set[1].is_none() {
-                set[1] = Some((key, result.clone()));
+                set[1] = Some((hash, key, result.clone()));
                 set.swap(0, 1);
             } else {
                 set[1] = set[0].take();
-                set[0] = Some((key, result.clone()));
+                set[0] = Some((hash, key, result.clone()));
             }
         });
     }
@@ -5083,7 +5087,7 @@ fn union_single_type_parent_reach(
                         qt += 1;
                     }
                 }
-                e = mcmf.next[e as usize];
+                e = fe.next;
             }
         }
 
@@ -6826,6 +6830,7 @@ fn try_anchor_pinning_refinement(
     rem_pins: &mut u32,
     rem_subsolves: &mut u32,
     capped: &mut bool,
+    escalatable: &mut bool,
     out: &mut Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>,
 ) -> bool {
     let Some((uncov_hsp, _uncov_cover, is_raise, raise_dist2)) = find_first_uncovered_spawn(
@@ -6964,6 +6969,9 @@ fn try_anchor_pinning_refinement(
                 for ah in cells(pass_bb) {
                     if *rem_subsolves == 0 || *rem_pins == 0 || tried >= max_try {
                         *capped = true;
+                        if *rem_subsolves == 0 || *rem_pins == 0 {
+                            *escalatable = true;
+                        }
                         break 'pin_passes;
                     }
                     let mut next_pin = *pinned_walk;
@@ -6993,6 +7001,7 @@ fn try_anchor_pinning_refinement(
                         rem_pins,
                         rem_subsolves,
                         capped,
+                        escalatable,
                         out,
                     ) {
                         any_ok = true;
@@ -7006,6 +7015,7 @@ fn try_anchor_pinning_refinement(
     }
     if !any_ok && refine_depth <= 1 && tried > 0 {
         *capped = true;
+        *escalatable = true;
     }
     any_ok
 }
@@ -7030,10 +7040,12 @@ fn solve_zero_portal_fixed(
     rem_pins: &mut u32,
     rem_subsolves: &mut u32,
     capped: &mut bool,
+    escalatable: &mut bool,
     out: &mut Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>,
 ) -> bool {
     if *rem_subsolves == 0 {
         *capped = true;
+        *escalatable = true;
         return false;
     }
     let active_types = groups.active_types();
@@ -7185,6 +7197,7 @@ fn solve_zero_portal_fixed(
         let ut = active_types[ti];
         if *rem_subsolves == 0 {
             *capped = true;
+            *escalatable = true;
             return false;
         }
         *rem_subsolves -= 1;
@@ -7233,6 +7246,7 @@ fn solve_zero_portal_fixed(
     if p0_outcome == CompileOutcome::Failed && refine_depth > 0 && *rem_subsolves > 0 {
         if *rem_pins == 0 {
             *capped = true;
+            *escalatable = true;
         } else if try_anchor_pinning_refinement(
             ctx,
             necro_final,
@@ -7253,6 +7267,7 @@ fn solve_zero_portal_fixed(
             rem_pins,
             rem_subsolves,
             capped,
+            escalatable,
             out,
         ) {
             any_ok = true;
@@ -7282,6 +7297,9 @@ fn solve_zero_portal_fixed(
         }
     }
     if profiles.len() <= 1 || *rem_subsolves == 0 {
+        if *rem_subsolves == 0 {
+            *escalatable = true;
+        }
         if !any_ok {
             *capped = true;
         }
@@ -7312,6 +7330,7 @@ fn solve_zero_portal_fixed(
     for &(kind, ref prof) in profiles.iter().skip(1) {
         if *rem_subsolves == 0 {
             *capped = true;
+            *escalatable = true;
             break;
         }
         let skip_profile = match kind {
@@ -7361,6 +7380,7 @@ fn solve_zero_portal_fixed(
             }
             if *rem_subsolves == 0 {
                 *capped = true;
+                *escalatable = true;
                 all_solved = false;
                 break;
             }
@@ -7429,6 +7449,7 @@ fn solve_zero_portal_fixed(
     {
         if *rem_pins == 0 {
             *capped = true;
+            *escalatable = true;
         } else {
             let ref_sols = fallback_pin_sols.as_deref().unwrap_or(&p0_sols);
             if try_anchor_pinning_refinement(
@@ -7451,6 +7472,7 @@ fn solve_zero_portal_fixed(
                 rem_pins,
                 rem_subsolves,
                 capped,
+                escalatable,
                 out,
             ) {
                 any_ok = true;
@@ -7737,28 +7759,24 @@ fn find_first_uncovered_spawn(
 
 // ── Portal Solver (`<= 2` Portals: Existing<->Existing, Spawn<->Existing, 2-Portal Chains) ──
 
-/// Run destination-guided `<= 2`-portal search on `ctx`, appending compiled plans to `out`.
-#[allow(clippy::too_many_arguments)]
-fn solve_with_portals(
-    ctx: &PcbCtx,
-    necro_final: u8,
-    expected_spawns: &[u8; NUM_CELLS],
-    s_mask_all: Bb,
-    is_complete: bool,
-    full_pareto: bool,
-    portal_subsolves: &mut usize,
-    portal_limit: usize,
-    rem_subsolves: &mut u32,
-    out: &mut Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>,
-) -> bool {
-    if ctx.budget.c_portal == 0
-        || ctx.budget.phi_budget == 0
-        || *portal_subsolves >= portal_limit
-        || *rem_subsolves == 0
-    {
-        return false;
-    }
+struct P1Pair {
+    prio: u8,
+    i: u8,
+    j: u8,
+    ha_all_ext: Bb,
+    hb_all_ext: Bb,
+    ha_good: Bb,
+    hb_good: Bb,
+}
 
+struct PortalP1Prep {
+    s_by_type_bb: [Bb; NUM_UNITS],
+    occ_0: Bb,
+    p1_pairs: Vec<P1Pair>,
+    prio_present: u8,
+}
+
+fn prepare_portal_p1(ctx: &PcbCtx, expected_spawns: &[u8; NUM_CELLS]) -> PortalP1Prep {
     let mut s_by_type_bb = [0 as Bb; NUM_UNITS];
     for c in 0..NUM_CELLS as u8 {
         let code = expected_spawns[c as usize];
@@ -7766,12 +7784,14 @@ fn solve_with_portals(
             s_by_type_bb[code as usize] |= bit(c);
         }
     }
-    let mut any_ok = false;
 
-    // Helper: expand a bitboard by `k` steps inside `enter_bb`.
     let expand = |mut bb: Bb, k: u8, enter_bb: Bb| -> Bb {
         for _ in 0..k.min(4) {
-            bb |= dilate(bb) & enter_bb;
+            let nxt = bb | (dilate(bb) & enter_bb);
+            if nxt == bb {
+                break;
+            }
+            bb = nxt;
         }
         bb
     };
@@ -7780,7 +7800,9 @@ fn solve_with_portals(
     // type can reach in 0 portals) so tight partial portal budgets (`PARTIAL_PORTAL_LIMIT = 4`)
     // try the exact rescuing swap first instead of wasting subsolves on already-reachable targets.
     let mut zero_portal_reach_by_type = [0 as Bb; NUM_UNITS];
+    let mut occ_0: Bb = ctx.e_keep;
     for u in &ctx.units {
+        occ_0 |= bit(u.pos);
         if !u.is_necro {
             let max_sh = ctx.budget.c_repo + if u.attacked { ctx.budget.c_retreat } else { 0 };
             zero_portal_reach_by_type[u.utype.index()] |= expand(u.reach_0, max_sh, u.enter_bb);
@@ -7792,22 +7814,8 @@ fn solve_with_portals(
     }
 
     let n_exist = ctx.units.len();
-    let mut occ_0: Bb = ctx.e_keep;
-    for u in &ctx.units {
-        occ_0 |= bit(u.pos);
-    }
-    // Reserve part of the portal budget for P2 (Fresh Spawn <-> Existing) when spawning is enabled
-    // so P1 (Existing <-> Existing) can never starve P2!
-    let p1_limit = if ctx.allow_spawn {
-        (*portal_subsolves + (portal_limit.saturating_sub(*portal_subsolves) * 5 + 7) / 8)
-            .min(portal_limit)
-    } else {
-        portal_limit
-    };
-
-    // ── P1: Existing <-> Existing Portal (1-portal and 2-portal chains / disjoint pairs) ──
-    // Collect candidate pairs and prioritize `both_good` (`ha_good != 0 && hb_good != 0`) first!
-    let mut p1_pairs: Vec<(u8, usize, usize, Bb, Bb, Bb, Bb)> = Vec::new();
+    let mut p1_pairs: Vec<P1Pair> = Vec::new();
+    let mut prio_present = 0u8;
     for i in 0..n_exist {
         let ui = &ctx.units[i];
         if ui.is_necro {
@@ -7867,142 +7875,242 @@ fn solve_with_portals(
                 2u8
             } else if hb_good != 0 || ha_good != 0 {
                 3u8
-            } else if ctx.budget.c_portal >= 2 {
+            } else if ctx.budget.c_portal >= 2 && ctx.budget.phi_budget >= 2 {
                 4u8
             } else {
                 continue;
             };
             let ha_pref = if ha_unmet != 0 { ha_unmet } else { ha_good };
             let hb_pref = if hb_unmet != 0 { hb_unmet } else { hb_good };
-            p1_pairs.push((prio, i, j, ha_all_ext, hb_all_ext, ha_pref, hb_pref));
+            prio_present |= 1u8 << prio;
+            p1_pairs.push(P1Pair {
+                prio,
+                i: i as u8,
+                j: j as u8,
+                ha_all_ext,
+                hb_all_ext,
+                ha_good: ha_pref,
+                hb_good: hb_pref,
+            });
         }
     }
-    p1_pairs.sort_by_key(|&(prio, i, j, ..)| (prio, i, j));
 
-    'p1_outer: for (prio, i, j, ha_all_ext, hb_all_ext, ha_good, hb_good) in p1_pairs {
-        if *portal_subsolves >= p1_limit || *rem_subsolves == 0 {
-            break 'p1_outer;
+    PortalP1Prep {
+        s_by_type_bb,
+        occ_0,
+        p1_pairs,
+        prio_present,
+    }
+}
+
+/// Run destination-guided `<= 2`-portal search on `ctx`, appending compiled plans to `out`.
+#[allow(clippy::too_many_arguments)]
+fn solve_with_portals(
+    ctx: &PcbCtx,
+    prep: &PortalP1Prep,
+    necro_final: u8,
+    expected_spawns: &[u8; NUM_CELLS],
+    s_mask_all: Bb,
+    is_complete: bool,
+    full_pareto: bool,
+    emit_mode: EmitMode,
+    portal_subsolves: &mut usize,
+    portal_limit: usize,
+    rem_subsolves: &mut u32,
+    portal_work_rem: &mut u32,
+    out: &mut Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>,
+) -> bool {
+    if ctx.budget.c_portal == 0
+        || ctx.budget.phi_budget == 0
+        || *portal_subsolves >= portal_limit
+        || *rem_subsolves == 0
+        || *portal_work_rem == 0
+    {
+        return false;
+    }
+
+    let s_by_type_bb = &prep.s_by_type_bb;
+    let occ_0 = prep.occ_0;
+    let mut any_ok = false;
+
+    // Helper: expand a bitboard by `k` steps inside `enter_bb`.
+    let expand = |mut bb: Bb, k: u8, enter_bb: Bb| -> Bb {
+        for _ in 0..k.min(4) {
+            let nxt = bb | (dilate(bb) & enter_bb);
+            if nxt == bb {
+                break;
+            }
+            bb = nxt;
         }
-        let ui = &ctx.units[i];
-        let uj = &ctx.units[j];
-        let useful_p1 = prio < 4;
-        let ha_cap = if ha_good != 0 { 6 } else { 2 };
-        let hb_cap = if hb_good != 0 { 6 } else { 2 };
-        let ha_cands = pick_portal_hex_cands(
-            ha_all_ext,
-            ha_good,
-            ui.pos,
-            s_by_type_bb[uj.utype.index()],
-            ha_cap,
-        );
-        let hb_cands = pick_portal_hex_cands(
-            hb_all_ext,
-            hb_good,
-            uj.pos,
-            s_by_type_bb[ui.utype.index()],
-            hb_cap,
-        );
+        bb
+    };
 
-        for &ha in &ha_cands {
-            if *portal_subsolves >= p1_limit || *rem_subsolves == 0 {
+    let n_exist = ctx.units.len();
+    // Reserve part of the portal budget for P2 (Fresh Spawn <-> Existing) when spawning is enabled
+    // so P1 (Existing <-> Existing) can never starve P2!
+    let p1_limit = if ctx.allow_spawn {
+        (*portal_subsolves + (portal_limit.saturating_sub(*portal_subsolves) * 5 + 7) / 8)
+            .min(portal_limit)
+    } else {
+        portal_limit
+    };
+    let p1_work_floor = if ctx.allow_spawn {
+        *portal_work_rem / 3
+    } else {
+        0
+    };
+
+    // ── P1: Existing <-> Existing Portal (1-portal and 2-portal chains / disjoint pairs) ──
+    // Iterate priority buckets `0..=4` directly (pairs are already in `(i, j)` order — zero sorting!).
+    'p1_outer: for target_prio in 0..=4u8 {
+        if (prep.prio_present & (1u8 << target_prio)) == 0 {
+            continue;
+        }
+        for pair in &prep.p1_pairs {
+            if pair.prio != target_prio {
+                continue;
+            }
+            if *portal_subsolves >= p1_limit
+                || *rem_subsolves == 0
+                || *portal_work_rem <= p1_work_floor
+            {
                 break 'p1_outer;
             }
-            let pre_i = if has(ui.reach_0, ha) {
-                None
-            } else {
-                let from_bb = dilate(bit(ha)) & ui.reach_0;
-                if from_bb == 0 {
-                    continue;
-                }
-                let free_bb = from_bb & !(occ_0 | s_mask_all);
-                let from_h = if has(from_bb, ui.pos) {
-                    ui.pos
-                } else if free_bb != 0 {
-                    free_bb.trailing_zeros() as u8
-                } else {
-                    from_bb.trailing_zeros() as u8
-                };
-                Some((from_h, ui.attacked && ctx.budget.c_retreat > 0))
-            };
-            for &hb in &hb_cands {
-                if *portal_subsolves >= p1_limit || *rem_subsolves == 0 {
+            let i = pair.i as usize;
+            let j = pair.j as usize;
+            let ui = &ctx.units[i];
+            let uj = &ctx.units[j];
+            let useful_p1 = pair.prio < 4;
+            let ha_cap = if pair.ha_good != 0 { 6 } else { 2 };
+            let hb_cap = if pair.hb_good != 0 { 6 } else { 2 };
+            let ha_cands = pick_portal_hex_cands(
+                pair.ha_all_ext,
+                pair.ha_good,
+                ui.pos,
+                s_by_type_bb[uj.utype.index()],
+                ha_cap,
+            );
+            let hb_cands = pick_portal_hex_cands(
+                pair.hb_all_ext,
+                pair.hb_good,
+                uj.pos,
+                s_by_type_bb[ui.utype.index()],
+                hb_cap,
+            );
+
+            for &ha in &ha_cands {
+                if *portal_subsolves >= p1_limit
+                    || *rem_subsolves == 0
+                    || *portal_work_rem <= p1_work_floor
+                {
                     break 'p1_outer;
                 }
-                if ha == hb {
-                    continue;
-                }
-                let pre_j = if has(uj.reach_0, hb) {
+                let pre_i = if has(ui.reach_0, ha) {
                     None
                 } else {
-                    let from_bb = dilate(bit(hb)) & uj.reach_0;
+                    let from_bb = dilate(bit(ha)) & ui.reach_0;
                     if from_bb == 0 {
                         continue;
                     }
                     let free_bb = from_bb & !(occ_0 | s_mask_all);
-                    let from_h = if has(from_bb, uj.pos) {
-                        uj.pos
+                    let from_h = if has(from_bb, ui.pos) {
+                        ui.pos
                     } else if free_bb != 0 {
                         free_bb.trailing_zeros() as u8
                     } else {
                         from_bb.trailing_zeros() as u8
                     };
-                    Some((from_h, uj.attacked && ctx.budget.c_retreat > 0))
+                    Some((from_h, ui.attacked && ctx.budget.c_retreat > 0))
                 };
-                if useful_p1
-                    && solve_after_existing_portal(
-                        ctx,
-                        necro_final,
-                        expected_spawns,
-                        s_mask_all,
-                        is_complete,
-                        full_pareto,
-                        i,
-                        ha,
-                        pre_i,
-                        j,
-                        hb,
-                        pre_j,
-                        None,
-                        portal_subsolves,
-                        p1_limit,
-                        rem_subsolves,
-                        out,
-                    )
-                {
-                    any_ok = true;
-                    if !full_pareto {
-                        return true;
+                for &hb in &hb_cands {
+                    if *portal_subsolves >= p1_limit
+                        || *rem_subsolves == 0
+                        || *portal_work_rem <= p1_work_floor
+                    {
+                        break 'p1_outer;
                     }
-                }
-
-                // 2-portal fallback (3-unit chain or 2 disjoint portals) when `c_portal >= 2 && phi >= 2`.
-                if pre_i.is_none()
-                    && pre_j.is_none()
-                    && ctx.budget.c_portal >= 2
-                    && ctx.budget.phi_budget >= 2
-                    && *portal_subsolves < p1_limit
-                    && *rem_subsolves > 0
-                {
-                    if solve_second_portal_after_p1(
-                        ctx,
-                        necro_final,
-                        expected_spawns,
-                        s_mask_all,
-                        is_complete,
-                        full_pareto,
-                        i,
-                        ha,
-                        j,
-                        hb,
-                        &s_by_type_bb,
-                        portal_subsolves,
-                        p1_limit,
-                        rem_subsolves,
-                        out,
-                    ) {
+                    if ha == hb {
+                        continue;
+                    }
+                    *portal_work_rem = portal_work_rem.saturating_sub(1);
+                    let pre_j = if has(uj.reach_0, hb) {
+                        None
+                    } else {
+                        let from_bb = dilate(bit(hb)) & uj.reach_0;
+                        if from_bb == 0 {
+                            continue;
+                        }
+                        let free_bb = from_bb & !(occ_0 | s_mask_all);
+                        let from_h = if has(from_bb, uj.pos) {
+                            uj.pos
+                        } else if free_bb != 0 {
+                            free_bb.trailing_zeros() as u8
+                        } else {
+                            from_bb.trailing_zeros() as u8
+                        };
+                        Some((from_h, uj.attacked && ctx.budget.c_retreat > 0))
+                    };
+                    if useful_p1
+                        && solve_after_existing_portal(
+                            ctx,
+                            necro_final,
+                            expected_spawns,
+                            s_mask_all,
+                            is_complete,
+                            full_pareto,
+                            emit_mode,
+                            i,
+                            ha,
+                            pre_i,
+                            j,
+                            hb,
+                            pre_j,
+                            None,
+                            portal_subsolves,
+                            p1_limit,
+                            rem_subsolves,
+                            out,
+                        )
+                    {
                         any_ok = true;
                         if !full_pareto {
                             return true;
+                        }
+                    }
+
+                    // 2-portal fallback (3-unit chain or 2 disjoint portals) when `c_portal >= 2 && phi >= 2`.
+                    if pre_i.is_none()
+                        && pre_j.is_none()
+                        && ctx.budget.c_portal >= 2
+                        && ctx.budget.phi_budget >= 2
+                        && *portal_subsolves < p1_limit
+                        && *rem_subsolves > 0
+                        && *portal_work_rem > p1_work_floor
+                    {
+                        if solve_second_portal_after_p1(
+                            ctx,
+                            necro_final,
+                            expected_spawns,
+                            s_mask_all,
+                            is_complete,
+                            full_pareto,
+                            emit_mode,
+                            i,
+                            ha,
+                            j,
+                            hb,
+                            s_by_type_bb,
+                            portal_subsolves,
+                            p1_limit,
+                            rem_subsolves,
+                            portal_work_rem,
+                            p1_work_floor,
+                            out,
+                        ) {
+                            any_ok = true;
+                            if !full_pareto {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -8011,7 +8119,7 @@ fn solve_with_portals(
     }
 
     // ── P2: Fresh Spawn <-> Existing Minion Portal ──
-    if ctx.allow_spawn {
+    if ctx.allow_spawn && *portal_subsolves < portal_limit && *rem_subsolves > 0 && *portal_work_rem > 0 {
         // Compute cover masks from current unit positions / reaches.
         let mut fixed_pos = [NO_CELL; MAX_UNITS];
         let mut opt_reach = [0 as Bb; MAX_UNITS];
@@ -8037,6 +8145,9 @@ fn solve_with_portals(
         }
 
         for t1_idx in 1..NUM_UNITS {
+            if *portal_subsolves >= portal_limit || *rem_subsolves == 0 || *portal_work_rem == 0 {
+                return any_ok;
+            }
             if !ctx.type_occupied[t1_idx] {
                 continue;
             }
@@ -8056,6 +8167,9 @@ fn solve_with_portals(
             }
 
             for j in 0..n_exist {
+                if *portal_subsolves >= portal_limit || *rem_subsolves == 0 || *portal_work_rem == 0 {
+                    return any_ok;
+                }
                 let uj = &ctx.units[j];
                 if uj.is_necro || uj.utype == t1 {
                     continue;
@@ -8092,12 +8206,16 @@ fn solve_with_portals(
 
                 for &ha in &ha_cands {
                     for &hb in &hb_cands {
-                        if *portal_subsolves >= portal_limit || *rem_subsolves == 0 {
+                        if *portal_subsolves >= portal_limit
+                            || *rem_subsolves == 0
+                            || *portal_work_rem == 0
+                        {
                             return any_ok;
                         }
                         if ha == hb {
                             continue;
                         }
+                        *portal_work_rem = portal_work_rem.saturating_sub(1);
                         if solve_spawn_existing_portal(
                             ctx,
                             necro_final,
@@ -8105,6 +8223,7 @@ fn solve_with_portals(
                             s_mask_all,
                             is_complete,
                             full_pareto,
+                            emit_mode,
                             t1,
                             ha,
                             j,
@@ -8158,6 +8277,7 @@ fn solve_after_existing_portal(
     s_mask_all: Bb,
     is_complete: bool,
     full_pareto: bool,
+    emit_mode: EmitMode,
     i1: usize,
     ha1: u8,
     pre_i1: Option<(u8, bool)>,
@@ -8336,9 +8456,16 @@ fn solve_after_existing_portal(
         *portal_subsolves += 1;
         let mut seen_pins = Vec::new();
         let mut sub_capped = false;
+        let mut sub_escalatable = false;
         let sub_refine_depth: u8 = if is_complete || full_pareto { 1 } else { 0 };
         let mut sub_rem_pins: u32 = if is_complete || full_pareto { u32::MAX } else { 0 };
-        if solve_zero_portal_fixed(
+        let mut sub_rem = if !is_complete && !full_pareto {
+            (*rem_subsolves).min(PARTIAL_PER_PORTAL_SUBSOLVE_CAP)
+        } else {
+            *rem_subsolves
+        };
+        let sub_rem_start = sub_rem;
+        let ok = solve_zero_portal_fixed(
             &sub_ctx,
             necro_final,
             mask,
@@ -8354,16 +8481,19 @@ fn solve_after_existing_portal(
             false,
             &mut seen_pins,
             &mut sub_rem_pins,
-            rem_subsolves,
+            &mut sub_rem,
             &mut sub_capped,
+            &mut sub_escalatable,
             &mut sub_out,
-        ) && !full_pareto
-        {
+        );
+        *rem_subsolves = rem_subsolves.saturating_sub(sub_rem_start - sub_rem);
+        if ok && !full_pareto {
             break;
         }
     }
 
     let mut any_ok = false;
+    let emit_moves = emit_mode == EmitMode::FullWithMoves;
     for (_, mut sub_plan, _) in sub_out {
         // Stitch portals back into `sub_plan`:
         // For each portaled unit `u`, its `pre_shifts` from `sub_plan` are actually `post_shifts`
@@ -8397,7 +8527,7 @@ fn solve_after_existing_portal(
             relocate_uncommitted_conflicts(ctx, &mut sub_plan.existing, necro_final, extra);
         }
         if let Ok((moves, real)) =
-            compile_plan_to_moves(ctx, &sub_plan, expected_spawns, is_complete, true)
+            compile_plan_to_moves(ctx, &sub_plan, expected_spawns, is_complete, emit_moves)
         {
             out.push((real, sub_plan, moves));
             any_ok = true;
@@ -8418,6 +8548,7 @@ fn solve_second_portal_after_p1(
     s_mask_all: Bb,
     is_complete: bool,
     full_pareto: bool,
+    emit_mode: EmitMode,
     i1: usize,
     ha1: u8,
     j1: usize,
@@ -8426,6 +8557,8 @@ fn solve_second_portal_after_p1(
     portal_subsolves: &mut usize,
     portal_limit: usize,
     rem_subsolves: &mut u32,
+    portal_work_rem: &mut u32,
+    work_floor: u32,
     out: &mut Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>,
 ) -> bool {
     let n_exist = ctx.units.len();
@@ -8436,7 +8569,10 @@ fn solve_second_portal_after_p1(
         let up = &ctx.units[pivot];
         let want_p = s_by_type_bb[up.utype.index()];
         for k in 0..n_exist {
-            if *portal_subsolves >= portal_limit || *rem_subsolves == 0 {
+            if *portal_subsolves >= portal_limit
+                || *rem_subsolves == 0
+                || *portal_work_rem <= work_floor
+            {
                 return any_ok;
             }
             if k == i1 || k == j1 {
@@ -8456,9 +8592,13 @@ fn solve_second_portal_after_p1(
             }
             let hk_cands = pick_portal_hex_cands(hk_pool, hk_good, uk.pos, want_p, 2);
             for &hk in &hk_cands {
-                if *portal_subsolves >= portal_limit || *rem_subsolves == 0 {
+                if *portal_subsolves >= portal_limit
+                    || *rem_subsolves == 0
+                    || *portal_work_rem <= work_floor
+                {
                     return any_ok;
                 }
+                *portal_work_rem = portal_work_rem.saturating_sub(1);
                 if solve_after_existing_portal(
                     ctx,
                     necro_final,
@@ -8466,6 +8606,7 @@ fn solve_second_portal_after_p1(
                     s_mask_all,
                     is_complete,
                     full_pareto,
+                    emit_mode,
                     i1,
                     ha1,
                     None,
@@ -8489,7 +8630,10 @@ fn solve_second_portal_after_p1(
 
     // 2. Two disjoint portals: `(i2, j2)` disjoint from `{i1, j1}` (`i2 > i1` to break symmetry).
     for i2 in (i1 + 1)..n_exist {
-        if *portal_subsolves >= portal_limit || *rem_subsolves == 0 {
+        if *portal_subsolves >= portal_limit
+            || *rem_subsolves == 0
+            || *portal_work_rem <= work_floor
+        {
             return any_ok;
         }
         if i2 == j1 {
@@ -8500,7 +8644,10 @@ fn solve_second_portal_after_p1(
             continue;
         }
         for j2 in (i2 + 1)..n_exist {
-            if *portal_subsolves >= portal_limit || *rem_subsolves == 0 {
+            if *portal_subsolves >= portal_limit
+                || *rem_subsolves == 0
+                || *portal_work_rem <= work_floor
+            {
                 return any_ok;
             }
             if j2 == j1 {
@@ -8521,12 +8668,16 @@ fn solve_second_portal_after_p1(
                 pick_portal_hex_cands(uj2.reach_0 & ui2.enter_bb, hb2_good, uj2.pos, hb2_good, 2);
             for &ha2 in &ha2_cands {
                 for &hb2 in &hb2_cands {
-                    if *portal_subsolves >= portal_limit || *rem_subsolves == 0 {
+                    if *portal_subsolves >= portal_limit
+                        || *rem_subsolves == 0
+                        || *portal_work_rem <= work_floor
+                    {
                         return any_ok;
                     }
                     if ha2 == hb2 || ha2 == ha1 || ha2 == hb1 || hb2 == ha1 || hb2 == hb1 {
                         continue;
                     }
+                    *portal_work_rem = portal_work_rem.saturating_sub(1);
                     if solve_after_existing_portal(
                         ctx,
                         necro_final,
@@ -8534,6 +8685,7 @@ fn solve_second_portal_after_p1(
                         s_mask_all,
                         is_complete,
                         full_pareto,
+                        emit_mode,
                         i1,
                         ha1,
                         None,
@@ -8567,6 +8719,7 @@ fn solve_spawn_existing_portal(
     s_mask_all: Bb,
     is_complete: bool,
     full_pareto: bool,
+    emit_mode: EmitMode,
     t1: Unit,
     ha: u8,
     j: usize,
@@ -8717,8 +8870,15 @@ fn solve_spawn_existing_portal(
         *portal_subsolves += 1;
         let mut seen_pins = Vec::new();
         let mut sub_capped = false;
+        let mut sub_escalatable = false;
         let sub_refine_depth: u8 = if is_complete || full_pareto { 1 } else { 0 };
         let mut sub_rem_pins: u32 = if is_complete || full_pareto { u32::MAX } else { 0 };
+        let mut sub_rem = if !is_complete && !full_pareto {
+            (*rem_subsolves).min(PARTIAL_PER_PORTAL_SUBSOLVE_CAP)
+        } else {
+            *rem_subsolves
+        };
+        let sub_rem_start = sub_rem;
         let _ = solve_zero_portal_fixed(
             &sub_ctx,
             necro_final,
@@ -8735,10 +8895,13 @@ fn solve_spawn_existing_portal(
             false,
             &mut seen_pins,
             &mut sub_rem_pins,
-            rem_subsolves,
+            &mut sub_rem,
             &mut sub_capped,
+            &mut sub_escalatable,
             &mut sub_out,
         );
+        *rem_subsolves = rem_subsolves.saturating_sub(sub_rem_start - sub_rem);
+        let emit_moves = emit_mode == EmitMode::FullWithMoves;
         for (_, mut sub_plan, _) in sub_out {
             let synth_ep = sub_plan.existing.pop().unwrap();
             let j_post = sub_plan.existing[j].pre_shifts;
@@ -8799,7 +8962,7 @@ fn solve_spawn_existing_portal(
                 );
             }
             if let Ok((moves, real)) =
-                compile_plan_to_moves(ctx, &sub_plan, expected_spawns, is_complete, true)
+                compile_plan_to_moves(ctx, &sub_plan, expected_spawns, is_complete, emit_moves)
             {
                 out.push((real, sub_plan, moves));
                 any_ok = true;
@@ -9653,6 +9816,25 @@ fn solve_pcb_internal_mode(
     full_pareto: bool,
     emit_mode: EmitMode,
 ) -> (PcbFeasVerdict, Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>, u32, bool) {
+    let (v, raw, used, t2e, _) =
+        solve_pcb_internal_mode_ex(ctx, necro_move, spawns, is_complete, full_pareto, emit_mode);
+    (v, raw, used, t2e)
+}
+
+fn solve_pcb_internal_mode_ex(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+    is_complete: bool,
+    full_pareto: bool,
+    emit_mode: EmitMode,
+) -> (
+    PcbFeasVerdict,
+    Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>,
+    u32,
+    bool,
+    bool,
+) {
     // Partial lazy PCB probes (`!is_complete && !full_pareto`) resolve uncommitted-unit anchor
     // walks in O(1) inside `build_and_compile_plans` (`try_walk_uncommitted_anchor`) so most
     // partial boards never enter `try_anchor_pinning_refinement`, and bound residual pinning
@@ -9668,7 +9850,7 @@ fn solve_pcb_internal_mode(
     } else {
         PARTIAL_PIN_BUDGET
     };
-    solve_pcb_internal_mode_depth(
+    solve_pcb_internal_mode_depth_ex(
         ctx,
         necro_move,
         spawns,
@@ -9678,6 +9860,7 @@ fn solve_pcb_internal_mode(
         init_refine_depth,
         pin_budget,
         0,
+        false,
     )
 }
 
@@ -9709,8 +9892,42 @@ fn solve_pcb_internal_mode_depth(
     pin_budget: u32,
     skip_necro_bb: Bb,
 ) -> (PcbFeasVerdict, Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>, u32, bool) {
+    let (v, raw, used, t2e, _) = solve_pcb_internal_mode_depth_ex(
+        ctx,
+        necro_move,
+        spawns,
+        is_complete,
+        full_pareto,
+        emit_mode,
+        init_refine_depth,
+        pin_budget,
+        skip_necro_bb,
+        false,
+    );
+    (v, raw, used, t2e)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_pcb_internal_mode_depth_ex(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+    is_complete: bool,
+    full_pareto: bool,
+    emit_mode: EmitMode,
+    init_refine_depth: u8,
+    pin_budget: u32,
+    skip_necro_bb: Bb,
+    skip_portals: bool,
+) -> (
+    PcbFeasVerdict,
+    Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>,
+    u32,
+    bool,
+    bool,
+) {
     let Ok((necro_final_opt, s_mask)) = fast_validate(ctx, necro_move, spawns, is_complete) else {
-        return (PcbFeasVerdict::Infeasible, Vec::new(), 0, true);
+        return (PcbFeasVerdict::Infeasible, Vec::new(), 0, true, true);
     };
 
     // O(1) necessary 0-portal pre-check across BOTH non-spawnable and spawnable types BEFORE
@@ -9719,10 +9936,11 @@ fn solve_pcb_internal_mode_depth(
         zero_portal_necessary_possible(ctx, necro_final_opt, spawns, s_mask);
     let has_portal = ctx.budget.c_portal > 0 && ctx.budget.phi_budget > 0;
     if !zero_portal_possible && !has_portal {
-        return (PcbFeasVerdict::Infeasible, Vec::new(), 0, true);
+        return (PcbFeasVerdict::Infeasible, Vec::new(), 0, true, true);
     }
 
     let mut capped = false;
+    let mut zero_escalatable = false;
     let mut skipped_any_necro = false;
     let groups = group_types(ctx, spawns, s_mask);
 
@@ -9797,7 +10015,7 @@ fn solve_pcb_internal_mode_depth(
     // Partial tier-0 probes (`!is_complete && !full_pareto && init_refine_depth <= 1`) use
     // `SUBSOLVE_BUDGET_PARTIAL` + `PARTIAL_PIN_BUDGET = 4` (with free-first global ordering +
     // disjunctive `ref_walk` pin branching, `combo_cap = 16` on refined partial leaves, and
-    // `sub_refine_depth = 0` inside portals); if `!zero_capped && (!has_portal || portal_rem > 0)`
+    // `sub_refine_depth = 0` inside portals); if `!zero_escalatable && (!has_portal || portal_done)`
     // they are 100% tier-2 equivalent and cache `verified_level = 2` to avoid duplicate escalation.
     //
     // Lazy exact single-pass monotone union-cover pre-check:
@@ -9820,6 +10038,7 @@ fn solve_pcb_internal_mode_depth(
             }
             if zero_rem == 0 {
                 capped = true;
+                zero_escalatable = true;
                 break 'zero_outer;
             }
             let spawn_subsets_dyn: Vec<u128>;
@@ -9838,6 +10057,7 @@ fn solve_pcb_internal_mode_depth(
             for (m_idx, &mask) in spawn_subsets.iter().enumerate() {
                 if zero_rem == 0 {
                     capped = true;
+                    zero_escalatable = true;
                     break 'zero_outer;
                 }
                 let mut seen_pins = Vec::new();
@@ -9859,11 +10079,12 @@ fn solve_pcb_internal_mode_depth(
                     &mut rem_pins,
                     &mut zero_rem,
                     &mut capped,
+                    &mut zero_escalatable,
                     &mut raw,
                 ) && !full_pareto
                 {
                     let used = (total_budget - portal_reserve) - zero_rem;
-                    return (PcbFeasVerdict::Feasible, raw, used, true);
+                    return (PcbFeasVerdict::Feasible, raw, used, true, true);
                 }
                 // After the first failed `(nf, mask)`, if enough combinations remain (or capping
                 // occurred), run the exact single-pass monotone union-cover pre-check once.
@@ -9917,6 +10138,7 @@ fn solve_pcb_internal_mode_depth(
                         all_spawn_mask,
                     ) {
                         capped = false;
+                        zero_escalatable = false;
                         #[cfg(test)]
                         PCB_UNION_PRUNED_0PORTAL.with(|c| c.set(c.get() + 1));
                         break 'zero_outer;
@@ -9926,16 +10148,21 @@ fn solve_pcb_internal_mode_depth(
         }
     }
 
-    let zero_capped = capped;
     let zero_used = (total_budget - portal_reserve) - zero_rem;
     let mut portal_rem = portal_reserve + zero_rem;
     let portal_rem_start = portal_rem;
+    let mut portal_ran = false;
 
     // Pass 2: Portal fallback (`<= 2` portals): runs if 0-portal failed OR in Pareto mode.
+    // Skipped on higher-tier escalations when `skip_portals == true` (Pass 2 already ran to
+    // completion on this exact partial state without exhausting `portal_rem`).
     if has_portal && (full_pareto || raw.is_empty()) {
-        if portal_rem == 0 {
+        if skip_portals && !full_pareto && !is_complete {
+            capped = true;
+        } else if portal_rem == 0 {
             capped = true;
         } else {
+            portal_ran = true;
             let mut portal_subsolves = 0usize;
             let portal_limit = if full_pareto {
                 256
@@ -9944,11 +10171,19 @@ fn solve_pcb_internal_mode_depth(
             } else {
                 PARTIAL_PORTAL_LIMIT
             };
+            let mut portal_work_rem = if full_pareto {
+                PARETO_PORTAL_WORK_LIMIT
+            } else if is_complete {
+                COMPLETE_PORTAL_WORK_LIMIT
+            } else {
+                PARTIAL_PORTAL_WORK_LIMIT
+            };
             let portal_nfs: &[u8] = if full_pareto || necro_final_opt.is_some() {
                 necro_cands
             } else {
                 portal_necro_cands
             };
+            let prep = prepare_portal_p1(ctx, spawns);
             for &nf in portal_nfs {
                 if necro_final_opt.is_none()
                     && skip_necro_bb != 0
@@ -9958,27 +10193,30 @@ fn solve_pcb_internal_mode_depth(
                     skipped_any_necro = true;
                     continue;
                 }
-                if portal_subsolves >= portal_limit || portal_rem == 0 {
+                if portal_subsolves >= portal_limit || portal_rem == 0 || portal_work_rem == 0 {
                     capped = true;
                     break;
                 }
                 if solve_with_portals(
                     ctx,
+                    &prep,
                     nf,
                     spawns,
                     s_mask,
                     is_complete,
                     full_pareto,
+                    emit_mode,
                     &mut portal_subsolves,
                     portal_limit,
                     &mut portal_rem,
+                    &mut portal_work_rem,
                     &mut raw,
                 ) && !full_pareto
                 {
                     let used = zero_used + (portal_rem_start - portal_rem);
                     #[cfg(test)]
                     PCB_LAST_PORTAL_SUBSOLVES.with(|c| c.set(portal_subsolves as u64));
-                    return (PcbFeasVerdict::Feasible, raw, used, true);
+                    return (PcbFeasVerdict::Feasible, raw, used, true, true);
                 }
             }
             #[cfg(test)]
@@ -9992,11 +10230,12 @@ fn solve_pcb_internal_mode_depth(
     }
 
     let used = zero_used + (portal_rem_start - portal_rem);
+    let portal_done = !has_portal || skip_portals || (portal_ran && portal_rem > 0);
     let tier2_exhausted = !is_complete
         && !full_pareto
         && !skipped_any_necro
-        && ((init_refine_depth >= 2 && pin_budget == u32::MAX)
-            || (!zero_capped && (!has_portal || portal_rem > 0)));
+        && ((init_refine_depth >= 2 && pin_budget == u32::MAX && portal_done)
+            || (!zero_escalatable && portal_done));
     let verdict = if !raw.is_empty() {
         PcbFeasVerdict::Feasible
     } else if capped || skipped_any_necro {
@@ -10004,7 +10243,7 @@ fn solve_pcb_internal_mode_depth(
     } else {
         PcbFeasVerdict::Infeasible
     };
-    (verdict, raw, used, tier2_exhausted)
+    (verdict, raw, used, tier2_exhausted, portal_done)
 }
 
 #[cfg(test)]
@@ -10211,17 +10450,21 @@ const PCB_FEAS_CACHE_MASK: usize = PCB_FEAS_CACHE_SETS - 1;
 struct PcbFeasEntry {
     /// `0` denotes an empty slot (`NEXT_CTX_ID` starts at `1`).
     ctx_id: u64,
+    key_hash: u64,
     necro_move: u8,
     is_complete: bool,
     /// Verification / escalation tier:
     /// - When `is_complete == true`: `>= 2` iff `verdict == Feasible` was verified step-by-step
     ///   via `verify_moves_on_state`.
     /// - When `is_complete == false`: `0` = bounded tier-0 (`SUBSOLVE_BUDGET_PARTIAL = 64`,
-    ///   `PARTIAL_PIN_BUDGET = 4`) that hit a cap,
+    ///   `PARTIAL_PIN_BUDGET = 4`) that hit an escalatable cap,
     ///   `1` = escalated tier-1 (`init_refine_depth = 1, LAZY_ESCALATE_PIN_BUDGET = 16, budget = 512`),
-    ///   `2` = tier-2 equivalent (`!zero_capped && (!has_portal || portal_rem > 0)`) or uncapped
+    ///   `2` = tier-2 equivalent (`!zero_escalatable && (!has_portal || portal_done)`) or uncapped
     ///   depth-2 (`init_refine_depth = 2, pin_budget = u32::MAX, budget = 512`).
     verified_level: u8,
+    /// True iff Pass 2 (`solve_with_portals`) already completed without exhausting `portal_rem`
+    /// on this partial state so higher-tier escalations need not re-run identical portal probes.
+    portal_done: bool,
     verdict: PcbFeasVerdict,
     spawns: [u8; NUM_CELLS],
 }
@@ -10229,9 +10472,11 @@ struct PcbFeasEntry {
 impl PcbFeasEntry {
     const EMPTY: Self = Self {
         ctx_id: 0,
+        key_hash: 0,
         necro_move: 0,
         is_complete: false,
         verified_level: 0,
+        portal_done: false,
         verdict: PcbFeasVerdict::Infeasible,
         spawns: [0; NUM_CELLS],
     };
@@ -10243,9 +10488,22 @@ const PCB_FAST_CACHE_MASK: usize = PCB_FAST_CACHE_SIZE - 1;
 #[derive(Clone)]
 struct PcbFastCacheEntry {
     ctx_id: u64,
+    key_hash: u64,
     necro_move: u8,
     spawns: [u8; NUM_CELLS],
     fast: PcbFastAccept,
+}
+
+const PCB_PARETO_CACHE_SETS: usize = 512;
+const PCB_PARETO_CACHE_MASK: usize = PCB_PARETO_CACHE_SETS - 1;
+
+#[derive(Clone)]
+struct PcbParetoCacheEntry {
+    ctx_id: u64,
+    key_hash: u64,
+    necro_move: u8,
+    spawns: [u8; NUM_CELLS],
+    items: Vec<(PcbRealization, Vec<MinionsMove>)>,
 }
 
 #[inline]
@@ -10293,6 +10551,8 @@ fn hash_pcb_board_key(
 thread_local! {
     static PCB_FEAS_CACHE: RefCell<Vec<[PcbFeasEntry; 2]>> = const { RefCell::new(Vec::new()) };
     static PCB_FAST_CACHE: RefCell<Vec<Option<PcbFastCacheEntry>>> =
+        const { RefCell::new(Vec::new()) };
+    static PCB_PARETO_CACHE: RefCell<Vec<[Option<PcbParetoCacheEntry>; 2]>> =
         const { RefCell::new(Vec::new()) };
     #[cfg(test)]
     static PCB_FEAS_CACHE_ENABLED: Cell<bool> = const { Cell::new(true) };
@@ -10349,6 +10609,9 @@ pub(crate) fn clear_pcb_feas_cache() {
     PCB_FEAS_CACHE.with(|cell| {
         cell.borrow_mut().clear();
     });
+    PCB_PARETO_CACHE.with(|cell| {
+        cell.borrow_mut().clear();
+    });
 }
 
 #[cfg(test)]
@@ -10394,6 +10657,49 @@ pub(crate) fn insert_pcb_feas_cache_for_test(
     pcb_feas_cache_insert(ctx.ctx_id, necro_move, spawns, is_complete, verdict);
 }
 
+/// Exact-keyed O(1) lookup in thread-local `PCB_FEAS_CACHE` returning
+/// `(verdict, verified_level, portal_done)`.
+#[inline]
+fn pcb_feasible_cached_lookup_ext(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+    is_complete: bool,
+) -> Option<(PcbFeasVerdict, u8, bool)> {
+    #[cfg(test)]
+    if !pcb_feas_cache_enabled() {
+        return None;
+    }
+    let key_hash = hash_pcb_board_key(ctx.ctx_id, necro_move, is_complete, spawns);
+    let set_idx = (key_hash as usize) & PCB_FEAS_CACHE_MASK;
+    PCB_FEAS_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let set = cache.get_mut(set_idx)?;
+        if set[0].key_hash == key_hash
+            && set[0].ctx_id == ctx.ctx_id
+            && set[0].necro_move == necro_move
+            && set[0].is_complete == is_complete
+            && set[0].spawns == *spawns
+        {
+            #[cfg(test)]
+            PCB_FEAS_CACHE_HITS.with(|c| c.set(c.get() + 1));
+            return Some((set[0].verdict, set[0].verified_level, set[0].portal_done));
+        }
+        if set[1].key_hash == key_hash
+            && set[1].ctx_id == ctx.ctx_id
+            && set[1].necro_move == necro_move
+            && set[1].is_complete == is_complete
+            && set[1].spawns == *spawns
+        {
+            set.swap(0, 1);
+            #[cfg(test)]
+            PCB_FEAS_CACHE_HITS.with(|c| c.set(c.get() + 1));
+            return Some((set[0].verdict, set[0].verified_level, set[0].portal_done));
+        }
+        None
+    })
+}
+
 /// Exact-keyed O(1) lookup in thread-local `PCB_FEAS_CACHE` returning `(verdict, verified_level)`.
 #[inline]
 fn pcb_feasible_cached_lookup_full(
@@ -10402,36 +10708,8 @@ fn pcb_feasible_cached_lookup_full(
     spawns: &[u8; NUM_CELLS],
     is_complete: bool,
 ) -> Option<(PcbFeasVerdict, u8)> {
-    #[cfg(test)]
-    if !pcb_feas_cache_enabled() {
-        return None;
-    }
-    let set_idx = (hash_pcb_board_key(ctx.ctx_id, necro_move, is_complete, spawns) as usize)
-        & PCB_FEAS_CACHE_MASK;
-    PCB_FEAS_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        let set = cache.get_mut(set_idx)?;
-        if set[0].ctx_id == ctx.ctx_id
-            && set[0].necro_move == necro_move
-            && set[0].is_complete == is_complete
-            && set[0].spawns == *spawns
-        {
-            #[cfg(test)]
-            PCB_FEAS_CACHE_HITS.with(|c| c.set(c.get() + 1));
-            return Some((set[0].verdict, set[0].verified_level));
-        }
-        if set[1].ctx_id == ctx.ctx_id
-            && set[1].necro_move == necro_move
-            && set[1].is_complete == is_complete
-            && set[1].spawns == *spawns
-        {
-            set.swap(0, 1);
-            #[cfg(test)]
-            PCB_FEAS_CACHE_HITS.with(|c| c.set(c.get() + 1));
-            return Some((set[0].verdict, set[0].verified_level));
-        }
-        None
-    })
+    pcb_feasible_cached_lookup_ext(ctx, necro_move, spawns, is_complete)
+        .map(|(v, lvl, _)| (v, lvl))
 }
 
 /// Exact-keyed O(1) lookup in thread-local `PCB_FEAS_CACHE` (returns `None` on miss).
@@ -10442,7 +10720,7 @@ pub fn pcb_feasible_cached_lookup(
     spawns: &[u8; NUM_CELLS],
     is_complete: bool,
 ) -> Option<PcbFeasVerdict> {
-    pcb_feasible_cached_lookup_full(ctx, necro_move, spawns, is_complete).map(|(v, _)| v)
+    pcb_feasible_cached_lookup_ext(ctx, necro_move, spawns, is_complete).map(|(v, _, _)| v)
 }
 
 #[inline]
@@ -10453,7 +10731,7 @@ fn pcb_feas_cache_insert(
     is_complete: bool,
     verdict: PcbFeasVerdict,
 ) {
-    pcb_feas_cache_insert_verified(ctx_id, necro_move, spawns, is_complete, verdict, 0);
+    pcb_feas_cache_insert_verified_ex(ctx_id, necro_move, spawns, is_complete, verdict, 0, false);
 }
 
 #[inline]
@@ -10465,17 +10743,40 @@ fn pcb_feas_cache_insert_verified(
     verdict: PcbFeasVerdict,
     verified_level: u8,
 ) {
+    pcb_feas_cache_insert_verified_ex(
+        ctx_id,
+        necro_move,
+        spawns,
+        is_complete,
+        verdict,
+        verified_level,
+        false,
+    );
+}
+
+#[inline]
+fn pcb_feas_cache_insert_verified_ex(
+    ctx_id: u64,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+    is_complete: bool,
+    verdict: PcbFeasVerdict,
+    verified_level: u8,
+    portal_done: bool,
+) {
     #[cfg(test)]
     if !pcb_feas_cache_enabled() {
         return;
     }
-    let set_idx = (hash_pcb_board_key(ctx_id, necro_move, is_complete, spawns) as usize)
-        & PCB_FEAS_CACHE_MASK;
+    let key_hash = hash_pcb_board_key(ctx_id, necro_move, is_complete, spawns);
+    let set_idx = (key_hash as usize) & PCB_FEAS_CACHE_MASK;
     let entry = PcbFeasEntry {
         ctx_id,
+        key_hash,
         necro_move,
         is_complete,
         verified_level,
+        portal_done,
         verdict,
         spawns: *spawns,
     };
@@ -10486,6 +10787,7 @@ fn pcb_feas_cache_insert_verified(
         }
         let set = &mut cache[set_idx];
         let update_slot = |slot: &mut PcbFeasEntry| {
+            slot.portal_done |= portal_done;
             // Never replace an exact verdict (`Feasible`/`Infeasible`) with `Capped` (except
             // demoting an unverified `is_complete == true` `Feasible` at `verified_level == 0`
             // when `verify_moves_on_state` fails in `pcb_feasible_complete_checked_with_witness`).
@@ -10510,13 +10812,15 @@ fn pcb_feas_cache_insert_verified(
                 slot.verified_level = verified_level;
             }
         };
-        if set[0].ctx_id == ctx_id
+        if set[0].key_hash == key_hash
+            && set[0].ctx_id == ctx_id
             && set[0].necro_move == necro_move
             && set[0].is_complete == is_complete
             && set[0].spawns == *spawns
         {
             update_slot(&mut set[0]);
-        } else if set[1].ctx_id == ctx_id
+        } else if set[1].key_hash == key_hash
+            && set[1].ctx_id == ctx_id
             && set[1].necro_move == necro_move
             && set[1].is_complete == is_complete
             && set[1].spawns == *spawns
@@ -10546,15 +10850,16 @@ pub fn pcb_fast_cache_insert(
     if !pcb_feas_cache_enabled() {
         return;
     }
-    let idx =
-        (hash_pcb_board_key(ctx.ctx_id, necro_move, false, spawns) as usize) & PCB_FAST_CACHE_MASK;
+    let key_hash = hash_pcb_board_key(ctx.ctx_id, necro_move, false, spawns);
+    let idx = (key_hash as usize) & PCB_FAST_CACHE_MASK;
     PCB_FAST_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if cache.is_empty() {
             cache.resize_with(PCB_FAST_CACHE_SIZE, || None);
         }
         if let Some(entry) = &mut cache[idx] {
-            if entry.ctx_id == ctx.ctx_id
+            if entry.key_hash == key_hash
+                && entry.ctx_id == ctx.ctx_id
                 && entry.necro_move == necro_move
                 && entry.spawns == *spawns
             {
@@ -10564,6 +10869,7 @@ pub fn pcb_fast_cache_insert(
         }
         cache[idx] = Some(PcbFastCacheEntry {
             ctx_id: ctx.ctx_id,
+            key_hash,
             necro_move,
             spawns: *spawns,
             fast,
@@ -10582,14 +10888,15 @@ pub fn pcb_fast_cache_lookup(
     if !pcb_feas_cache_enabled() {
         return None;
     }
-    let idx =
-        (hash_pcb_board_key(ctx.ctx_id, necro_move, false, spawns) as usize) & PCB_FAST_CACHE_MASK;
+    let key_hash = hash_pcb_board_key(ctx.ctx_id, necro_move, false, spawns);
+    let idx = (key_hash as usize) & PCB_FAST_CACHE_MASK;
     PCB_FAST_CACHE.with(|c| {
         let cache = c.borrow();
         let Some(Some(entry)) = cache.get(idx) else {
             return None;
         };
-        if entry.ctx_id == ctx.ctx_id
+        if entry.key_hash == key_hash
+            && entry.ctx_id == ctx.ctx_id
             && entry.necro_move == necro_move
             && entry.spawns == *spawns
         {
@@ -10609,14 +10916,15 @@ pub fn pcb_fast_cache_accepts_spawn(
     unit_code: u8,
     cell: u8,
 ) -> bool {
-    let idx =
-        (hash_pcb_board_key(ctx.ctx_id, necro_move, false, spawns) as usize) & PCB_FAST_CACHE_MASK;
+    let key_hash = hash_pcb_board_key(ctx.ctx_id, necro_move, false, spawns);
+    let idx = (key_hash as usize) & PCB_FAST_CACHE_MASK;
     PCB_FAST_CACHE.with(|c| {
         let cache = c.borrow();
         let Some(Some(entry)) = cache.get(idx) else {
             return false;
         };
-        entry.ctx_id == ctx.ctx_id
+        entry.key_hash == key_hash
+            && entry.ctx_id == ctx.ctx_id
             && entry.necro_move == necro_move
             && entry.spawns == *spawns
             && entry.fast.accepts_spawn(unit_code, cell)
@@ -10631,18 +10939,111 @@ pub fn pcb_fast_cache_accepts_necro(
     spawns: &[u8; NUM_CELLS],
     dst: u8,
 ) -> bool {
-    let idx =
-        (hash_pcb_board_key(ctx.ctx_id, necro_move, false, spawns) as usize) & PCB_FAST_CACHE_MASK;
+    let key_hash = hash_pcb_board_key(ctx.ctx_id, necro_move, false, spawns);
+    let idx = (key_hash as usize) & PCB_FAST_CACHE_MASK;
     PCB_FAST_CACHE.with(|c| {
         let cache = c.borrow();
         let Some(Some(entry)) = cache.get(idx) else {
             return false;
         };
-        entry.ctx_id == ctx.ctx_id
+        entry.key_hash == key_hash
+            && entry.ctx_id == ctx.ctx_id
             && entry.necro_move == necro_move
             && entry.spawns == *spawns
             && entry.fast.accepts_necro_dest(dst)
     })
+}
+
+#[inline]
+fn pcb_pareto_cache_lookup(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+) -> Option<Vec<(PcbRealization, Vec<MinionsMove>)>> {
+    #[cfg(test)]
+    if !pcb_feas_cache_enabled() {
+        return None;
+    }
+    let key_hash = hash_pcb_board_key(ctx.ctx_id, necro_move, true, spawns);
+    let set_idx = (key_hash as usize) & PCB_PARETO_CACHE_MASK;
+    PCB_PARETO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let set = cache.get_mut(set_idx)?;
+        if let Some(e) = &set[0] {
+            if e.key_hash == key_hash
+                && e.ctx_id == ctx.ctx_id
+                && e.necro_move == necro_move
+                && e.spawns == *spawns
+            {
+                return Some(e.items.clone());
+            }
+        }
+        if let Some(e) = &set[1] {
+            if e.key_hash == key_hash
+                && e.ctx_id == ctx.ctx_id
+                && e.necro_move == necro_move
+                && e.spawns == *spawns
+            {
+                let res = e.items.clone();
+                set.swap(0, 1);
+                return Some(res);
+            }
+        }
+        None
+    })
+}
+
+#[inline]
+fn pcb_pareto_cache_insert(
+    ctx_id: u64,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+    items: Vec<(PcbRealization, Vec<MinionsMove>)>,
+) {
+    #[cfg(test)]
+    if !pcb_feas_cache_enabled() {
+        return;
+    }
+    let key_hash = hash_pcb_board_key(ctx_id, necro_move, true, spawns);
+    let set_idx = (key_hash as usize) & PCB_PARETO_CACHE_MASK;
+    let entry = PcbParetoCacheEntry {
+        ctx_id,
+        key_hash,
+        necro_move,
+        spawns: *spawns,
+        items,
+    };
+    PCB_PARETO_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.is_empty() {
+            cache.resize_with(PCB_PARETO_CACHE_SETS, || [None, None]);
+        }
+        let set = &mut cache[set_idx];
+        if set[0].as_ref().is_some_and(|e| {
+            e.key_hash == key_hash
+                && e.ctx_id == ctx_id
+                && e.necro_move == necro_move
+                && e.spawns == *spawns
+        }) {
+            set[0] = Some(entry);
+        } else if set[1].as_ref().is_some_and(|e| {
+            e.key_hash == key_hash
+                && e.ctx_id == ctx_id
+                && e.necro_move == necro_move
+                && e.spawns == *spawns
+        }) {
+            set[1] = Some(entry);
+            set.swap(0, 1);
+        } else if set[0].is_none() {
+            set[0] = Some(entry);
+        } else if set[1].is_none() {
+            set[1] = Some(entry);
+            set.swap(0, 1);
+        } else {
+            set[1] = set[0].take();
+            set[0] = Some(entry);
+        }
+    });
 }
 
 /// Precomputed 100%-sound O(1) fast-accept bitboards derived from a single compiled 0-portal
@@ -10678,9 +11079,63 @@ fn build_fast_witness_from_plan(
         0
     };
     let zero_spell_plan = real.counts == [0; NUM_CAT3];
-    // Restrict O(1) fast-accept to clean 0-portal, 0-`Spawn`-grant witness plans so every
-    // fast-accepted extension preserves `plan` with zero actor conflicts (and on complete
-    // `PCB_DONE` plans, strictly require `zero_spell_plan`).
+    // Every non-exiled unit's exact final hex in the already-compiled `plan` is 100% realized by
+    // `plan` itself (even when `plan` uses portals, `Spawn` grants, or Cat-3 spells): committing
+    // any single `(utype, fin_h)` with `spawns[fin_h] == 0` preserves `plan` with zero changes!
+    if !is_complete_plan {
+        for (wi, u) in ctx.units.iter().enumerate() {
+            if u.is_necro {
+                continue;
+            }
+            let ep = &plan.existing[wi];
+            if ep.exiled || ep.blink_bounced {
+                continue;
+            }
+            let init_h = if ep.walk_hex != NO_CELL {
+                ep.walk_hex
+            } else {
+                u.pos
+            };
+            let fin_h = actor_final_hex(
+                plan,
+                ActorId::existing(wi),
+                init_h,
+                &ep.pre_shifts,
+                &ep.post_shifts,
+            );
+            if fin_h != NO_CELL
+                && fin_h != plan.necro_final
+                && !has(ctx.e_keep, fin_h)
+                && spawns[fin_h as usize] == 0
+                && has(ctx.type_allowed_final_bb[u.utype.index()], fin_h)
+            {
+                fast_accept_bb[u.utype.index()] |= bit(fin_h);
+            }
+        }
+        for (fi, fp) in plan.fresh.iter().enumerate() {
+            if fp.exiled_after {
+                continue;
+            }
+            let fin_h = actor_final_hex(
+                plan,
+                ActorId::fresh(fi),
+                fp.spawn_hex,
+                &fp.pre_shifts,
+                &fp.post_shifts,
+            );
+            if fin_h != NO_CELL
+                && fin_h != plan.necro_final
+                && !has(ctx.e_keep, fin_h)
+                && spawns[fin_h as usize] == 0
+                && has(ctx.type_allowed_final_bb[fp.utype.index()], fin_h)
+            {
+                fast_accept_bb[fp.utype.index()] |= bit(fin_h);
+            }
+        }
+    }
+    // Restrict O(1) extension synthesis (modifying `plan` with extra walks/shifts/spawns) to clean
+    // 0-portal, 0-`Spawn`-grant witness plans so every synthesized extension preserves `plan` with
+    // zero actor conflicts (and on complete `PCB_DONE` plans, strictly require `zero_spell_plan`).
     if !plan.portals.is_empty()
         || plan.spawn_grant_mask != 0
         || (is_complete_plan && !zero_spell_plan)
@@ -11017,7 +11472,7 @@ pub fn pcb_partial_witness_tri(
         );
         return (PcbFeasVerdict::Feasible, fa.to_witness());
     }
-    let (verdict, sols, _, tier2_exhausted) = solve_pcb_internal_mode(
+    let (verdict, sols, _, tier2_exhausted, portal_done) = solve_pcb_internal_mode_ex(
         ctx,
         necro_move,
         spawns,
@@ -11027,7 +11482,15 @@ pub fn pcb_partial_witness_tri(
     );
     if !cached_feasible || verdict == PcbFeasVerdict::Feasible {
         let level = if tier2_exhausted { 2 } else { 0 };
-        pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, verdict, level);
+        pcb_feas_cache_insert_verified_ex(
+            ctx.ctx_id,
+            necro_move,
+            spawns,
+            false,
+            verdict,
+            level,
+            portal_done,
+        );
     }
     let Some((real, plan, _)) = sols.first() else {
         if cached_feasible {
@@ -11065,8 +11528,9 @@ pub fn pcb_partial_witness_escalated(
         has_witness: false,
     };
     let mut cached_feasible = false;
-    if let Some((verdict, level)) =
-        pcb_feasible_cached_lookup_full(ctx, necro_move, spawns, false)
+    let mut cached_portal_done = false;
+    if let Some((verdict, level, p_done)) =
+        pcb_feasible_cached_lookup_ext(ctx, necro_move, spawns, false)
     {
         match verdict {
             PcbFeasVerdict::Feasible => {
@@ -11077,12 +11541,14 @@ pub fn pcb_partial_witness_escalated(
             }
             PcbFeasVerdict::Infeasible => return (PcbFeasVerdict::Infeasible, empty_wit),
             PcbFeasVerdict::Capped if level >= 1 => return (PcbFeasVerdict::Capped, empty_wit),
-            PcbFeasVerdict::Capped => {}
+            PcbFeasVerdict::Capped => {
+                cached_portal_done = p_done;
+            }
         }
     }
     #[cfg(test)]
     PCB_UNCAPPED_REPROBES.with(|c| c.set(c.get() + 1));
-    let (verdict, sols, _, tier2_exhausted) = solve_pcb_internal_mode_depth(
+    let (verdict, sols, _, tier2_exhausted, portal_done) = solve_pcb_internal_mode_depth_ex(
         ctx,
         necro_move,
         spawns,
@@ -11092,10 +11558,19 @@ pub fn pcb_partial_witness_escalated(
         1,
         LAZY_ESCALATE_PIN_BUDGET,
         0,
+        cached_portal_done,
     );
     if !cached_feasible || verdict == PcbFeasVerdict::Feasible {
         let level = if tier2_exhausted { 2 } else { 1 };
-        pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, verdict, level);
+        pcb_feas_cache_insert_verified_ex(
+            ctx.ctx_id,
+            necro_move,
+            spawns,
+            false,
+            verdict,
+            level,
+            portal_done,
+        );
     }
     let Some((real, plan, _)) = sols.first() else {
         if cached_feasible {
@@ -11319,7 +11794,7 @@ pub fn pcb_feasible_tri(
     if let Some(verdict) = pcb_feasible_cached_lookup(ctx, necro_move, spawns, is_complete) {
         return verdict;
     }
-    let (verdict, _, _, tier2_exhausted) = solve_pcb_internal_mode(
+    let (verdict, _, _, tier2_exhausted, portal_done) = solve_pcb_internal_mode_ex(
         ctx,
         necro_move,
         spawns,
@@ -11334,7 +11809,15 @@ pub fn pcb_feasible_tri(
     } else {
         0
     };
-    pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, is_complete, verdict, level);
+    pcb_feas_cache_insert_verified_ex(
+        ctx.ctx_id,
+        necro_move,
+        spawns,
+        is_complete,
+        verdict,
+        level,
+        portal_done,
+    );
     verdict
 }
 
@@ -11349,8 +11832,9 @@ pub fn pcb_feasible_uncapped_tri(
     spawns: &[u8; NUM_CELLS],
 ) -> PcbFeasVerdict {
     let mut cached_level = 0u8;
-    if let Some((verdict, level)) =
-        pcb_feasible_cached_lookup_full(ctx, necro_move, spawns, false)
+    let mut cached_portal_done = false;
+    if let Some((verdict, level, p_done)) =
+        pcb_feasible_cached_lookup_ext(ctx, necro_move, spawns, false)
     {
         match verdict {
             PcbFeasVerdict::Feasible => return PcbFeasVerdict::Feasible,
@@ -11358,13 +11842,14 @@ pub fn pcb_feasible_uncapped_tri(
             PcbFeasVerdict::Capped if level >= 2 => return PcbFeasVerdict::Capped,
             PcbFeasVerdict::Capped => {
                 cached_level = level;
+                cached_portal_done = p_done;
             }
         }
     }
     #[cfg(test)]
     PCB_UNCAPPED_REPROBES.with(|c| c.set(c.get() + 1));
     if cached_level < 1 {
-        let (v1, _, _, tier2_exhausted) = solve_pcb_internal_mode_depth(
+        let (v1, _, _, tier2_exhausted, portal_done) = solve_pcb_internal_mode_depth_ex(
             ctx,
             necro_move,
             spawns,
@@ -11374,14 +11859,32 @@ pub fn pcb_feasible_uncapped_tri(
             1,
             LAZY_ESCALATE_PIN_BUDGET,
             0,
+            cached_portal_done,
         );
+        cached_portal_done |= portal_done;
         if v1 != PcbFeasVerdict::Capped || tier2_exhausted {
-            pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, v1, 2);
+            pcb_feas_cache_insert_verified_ex(
+                ctx.ctx_id,
+                necro_move,
+                spawns,
+                false,
+                v1,
+                2,
+                cached_portal_done,
+            );
             return v1;
         }
-        pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, v1, 1);
+        pcb_feas_cache_insert_verified_ex(
+            ctx.ctx_id,
+            necro_move,
+            spawns,
+            false,
+            v1,
+            1,
+            cached_portal_done,
+        );
     }
-    let (verdict, _, _, _) = solve_pcb_internal_mode_depth(
+    let (verdict, _, _, _, portal_done) = solve_pcb_internal_mode_depth_ex(
         ctx,
         necro_move,
         spawns,
@@ -11391,8 +11894,17 @@ pub fn pcb_feasible_uncapped_tri(
         2,
         u32::MAX,
         0,
+        cached_portal_done,
     );
-    pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, verdict, 2);
+    pcb_feas_cache_insert_verified_ex(
+        ctx.ctx_id,
+        necro_move,
+        spawns,
+        false,
+        verdict,
+        2,
+        cached_portal_done | portal_done,
+    );
     verdict
 }
 
@@ -11498,11 +12010,41 @@ pub fn pcb_enumerate_pareto(
     necro_move: u8,
     spawns: &[u8; NUM_CELLS],
 ) -> Vec<PcbRealization> {
+    if let Some(cached) = pcb_pareto_cache_lookup(ctx, necro_move, spawns) {
+        return cached.into_iter().map(|(r, _)| r).collect();
+    }
+    if pcb_feasible_cached_lookup(ctx, necro_move, spawns, true) == Some(PcbFeasVerdict::Infeasible)
+    {
+        return Vec::new();
+    }
     let mut raw = solve_pcb_internal(ctx, necro_move, spawns, true, true);
     raw.retain(|(real, _, moves)| {
         verify_moves_on_state(s_cs, ctx, necro_move, spawns, real, moves).is_ok()
     });
-    prune_pareto(raw).into_iter().map(|(r, _, _)| r).collect()
+    let pruned: Vec<(PcbRealization, Vec<MinionsMove>)> = prune_pareto(raw)
+        .into_iter()
+        .map(|(r, _, m)| (r, m))
+        .collect();
+    if !pruned.is_empty() {
+        pcb_feas_cache_insert_verified(
+            ctx.ctx_id,
+            necro_move,
+            spawns,
+            true,
+            PcbFeasVerdict::Feasible,
+            2,
+        );
+        pcb_feas_cache_insert(
+            ctx.ctx_id,
+            necro_move,
+            spawns,
+            false,
+            PcbFeasVerdict::Feasible,
+        );
+    }
+    let out: Vec<PcbRealization> = pruned.iter().map(|(r, _)| r.clone()).collect();
+    pcb_pareto_cache_insert(ctx.ctx_id, necro_move, spawns, pruned);
+    out
 }
 
 /// Compile a completed post-combat board `(necro_move, spawns)` and target `PcbRealization`
@@ -11515,6 +12057,31 @@ pub fn pcb_realize_to_moves(
     spawns: &[u8; NUM_CELLS],
     target: &PcbRealization,
 ) -> Result<Vec<MinionsMove>, &'static str> {
+    if let Some(cached) = pcb_pareto_cache_lookup(ctx, necro_move, spawns) {
+        for (real, moves) in &cached {
+            if real == target {
+                return Ok(moves.clone());
+            }
+        }
+        for (real, moves) in &cached {
+            if real.counts == target.counts
+                && real.gold_spent == target.gold_spent
+                && real.reinf_after == target.reinf_after
+            {
+                return Ok(moves.clone());
+            }
+        }
+        for (real, moves) in &cached {
+            if real.counts == target.counts && real.gold_spent <= target.gold_spent {
+                return Ok(moves.clone());
+            }
+        }
+        for (real, moves) in &cached {
+            if real.dominates(target) {
+                return Ok(moves.clone());
+            }
+        }
+    }
     let raw = solve_pcb_internal(ctx, necro_move, spawns, true, true);
     if raw.is_empty() {
         return Err("pcb board is infeasible");
@@ -11711,24 +12278,26 @@ mod tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache, compute_portal_reserve,
-        is_pcb_move_legal, pcb_enumerate_pareto, pcb_fast_cache_accepts_spawn,
-        pcb_fast_cache_lookup, pcb_feas_cache_insert, pcb_feas_cache_insert_verified, pcb_feasible,
-        pcb_feasible_cached_lookup_full, pcb_feasible_complete_checked,
-        pcb_feasible_complete_checked_with_witness, pcb_feasible_tri, pcb_feasible_uncapped,
-        pcb_feasible_uncapped_tri, pcb_filter_parent_union_reachable, pcb_partial_witness,
-        pcb_partial_witness_escalated, pcb_partial_witness_tri, pcb_realize_to_moves,
-        pcb_witness_completion_steps, prune_pareto, set_pcb_feas_cache_enabled,
-        set_pcb_union_precheck_enabled, set_type_sol_cache_enabled, solve_pcb_internal,
-        solve_pcb_internal_counted, solve_pcb_internal_mode_depth, take_pcb_feas_cache_hits,
+        build_fast_witness_from_plan, clear_pcb_fast_cache, clear_pcb_feas_cache,
+        clear_type_sol_cache, compile_plan_to_moves, compute_portal_reserve, is_pcb_move_legal,
+        pcb_enumerate_pareto, pcb_fast_cache_accepts_spawn, pcb_fast_cache_lookup,
+        pcb_feas_cache_insert, pcb_feas_cache_insert_verified, pcb_feasible,
+        pcb_feasible_cached_lookup_ext, pcb_feasible_cached_lookup_full,
+        pcb_feasible_complete_checked, pcb_feasible_complete_checked_with_witness, pcb_feasible_tri,
+        pcb_feasible_uncapped, pcb_feasible_uncapped_tri, pcb_filter_parent_union_reachable,
+        pcb_partial_witness, pcb_partial_witness_escalated, pcb_partial_witness_tri,
+        pcb_realize_to_moves, pcb_witness_completion_steps, prune_pareto,
+        set_pcb_feas_cache_enabled, set_pcb_union_precheck_enabled, set_type_sol_cache_enabled,
+        solve_pcb_internal, solve_pcb_internal_counted, solve_pcb_internal_mode_depth,
+        take_pcb_feas_cache_hits,
         take_pcb_last_portal_subsolves, take_pcb_parent_filter_stats, take_pcb_uncapped_reprobes,
         take_pcb_union_checked_0portal, take_pcb_union_pruned_0portal,
         take_pcb_witness_completion_solves, take_type_sol_cache_hits, verify_moves_on_state,
-        EmitMode, FlowTag, MiniMcmf, PcbCtx, PcbFastCacheEntry, PcbFeasEntry, PcbFeasVerdict,
+        EmitMode, FlowEdge, FlowTag, MiniMcmf, PcbCtx, PcbFastCacheEntry, PcbFeasEntry, PcbFeasVerdict,
         PcbRealization, PcbWitnessSteps, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO,
         CAT3_RETREAT, CAT3_SPAWN, LAZY_ESCALATE_PIN_BUDGET, NUM_CAT3, PARTIAL_PIN_BUDGET,
         PARTIAL_PORTAL_LIMIT, PCB_FAST_CACHE_SIZE, PCB_FEAS_CACHE_SETS, SUBSOLVE_BUDGET_FEASIBLE,
-        SUBSOLVE_BUDGET_PARTIAL,
+        SUBSOLVE_BUDGET_PARTIAL, TYPE_SOL_CACHE_SETS,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb};
     use crate::game::{
@@ -16787,6 +17356,295 @@ mod tests {
         assert!(
             pruned_total > 0 && prune_pct > 20.0,
             "expected substantial candidate pruning from 16B filter, got {prune_pct:.1}%"
+        );
+    }
+
+    /// Wave-19 regression (`seed=4242` `solve_with_portals` outlier):
+    /// 1. Portal-required partial witness MUST seed non-empty `fast_accept_bb` from its own
+    ///    compiled final placements (`actor_final_hex`), with 100% soundness (0 false accepts).
+    /// 2. Pathological `c_portal = 2`, 12-unit, uncommitted-Necro infeasible portal board must
+    ///    finish bounded (`< 20ms`), NEVER falsely return `Infeasible`, and mark `portal_done` +
+    ///    `verified_level = 2` so Tier-1 (`pcb_partial_witness_escalated`) and Tier-2
+    ///    (`pcb_feasible_uncapped_tri`) incur 0 duplicate reprobes!
+    /// 3. `TYPE_SOL_CACHE_SETS == 4096` and `size_of::<FlowEdge>() == 12`.
+    #[test]
+    fn wave19_portal_fast_accept_and_bounded_two_portal_outlier() {
+        assert_eq!(TYPE_SOL_CACHE_SETS, 4096);
+        assert_eq!(size_of::<FlowEdge>(), 12);
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+
+        // 1) Portal-required partial board: Skeleton at (0, 2) cannot reach (7, 7) without
+        //    swapping with Ghost at (7, 7) via Portal; Warg at (4, 1) and Zombie at (2, 4)
+        //    are uncommitted existing units whose final hexes MUST be seeded into `fast_accept_bb`.
+        let mut s = make_full46_state(FULL_46_SPELL_MASK, 0, 0, &[(SpellId::Portal, 1)], 2);
+        s.water = 0;
+        let n0 = idx(0, 0);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, idx(9, 9));
+        place(&mut s, 0, Unit::SKELETON, idx(0, 2));
+        place(&mut s, 0, Unit::GHOST, idx(7, 7));
+        place(&mut s, 0, Unit::WARG, idx(4, 1));
+        place(&mut s, 0, Unit::ZOMBIE, idx(2, 4));
+        let combat_bb = bit(idx(0, 2)) | bit(idx(7, 7));
+        let ctx = PcbCtx::new(&s, &s, combat_bb, false);
+        let nm = offset_index(n0, n0).unwrap();
+        let mut sp = [0u8; NUM_CELLS];
+        sp[idx(7, 7) as usize] = Unit::SKELETON.0;
+
+        let (v, wit) = pcb_partial_witness_tri(&ctx, nm, &sp);
+        assert_eq!(v, PcbFeasVerdict::Feasible);
+        assert!(wit.has_witness);
+        let total_fast_bits: u32 = wit.fast_accept_bb.iter().map(|b| b.count_ones()).sum();
+        assert!(
+            total_fast_bits >= 3,
+            "portal witness must seed realized final placements (Ghost@(0,2), Warg, Zombie), got {total_fast_bits} bits"
+        );
+        assert!(
+            has(wit.fast_accept_bb[Unit::GHOST.index()], idx(0, 2)),
+            "portal partner Ghost's post-portal hex (0,2) must be fast-accepted"
+        );
+        // Every fast-accepted `(u, h)` must be genuinely feasible!
+        for u in BUYABLE {
+            for h in cells(wit.fast_accept_bb[u.index()]) {
+                let mut next = sp;
+                next[h as usize] = u.0;
+                assert!(
+                    pcb_feasible(&ctx, nm, &next, false),
+                    "portal witness fast_accept_bb accepted infeasible ({u:?}, {h})"
+                );
+            }
+        }
+
+        // 2) Pathological 2-portal, 12-unit, uncommitted Mounted Necro infeasible partial board
+        //    (previously triggered `O(n^4)` `solve_second_portal_after_p1` spin + 3x Tier-0/1/2
+        //    `solve_with_portals` repeats + `p1_pairs.sort_by_key`!).
+        let mut s2 = make_full46_state(
+            FULL_46_SPELL_MASK,
+            0,
+            0,
+            &[
+                (SpellId::Portal, 2),
+                (SpellId::Reposition, 1),
+                (SpellId::Spawn, 1),
+            ],
+            4,
+        );
+        s2.water = 0;
+        s2.necros[0] = NECRO_MOUNTED;
+        place(&mut s2, 0, Unit::NECROMANCER, idx(3, 3));
+        place(&mut s2, 1, Unit::NECROMANCER, idx(9, 9));
+        let unit_placements = [
+            (Unit::ZOMBIE, idx(1, 1)),
+            (Unit::SKELETON, idx(1, 3)),
+            (Unit::WARG, idx(1, 5)),
+            (Unit::GHOST, idx(2, 2)),
+            (Unit::ZOMBIE, idx(2, 4)),
+            (Unit::SKELETON, idx(2, 6)),
+            (Unit::WARG, idx(3, 1)),
+            (Unit::GHOST, idx(3, 5)),
+            (Unit::ZOMBIE, idx(4, 2)),
+            (Unit::SKELETON, idx(4, 4)),
+            (Unit::WARG, idx(5, 1)),
+            (Unit::GHOST, idx(5, 3)),
+        ];
+        for &(u, c) in &unit_placements {
+            place(&mut s2, 0, u, c);
+        }
+        let ctx2 = PcbCtx::new(&s2, &s2, 0, false);
+        // Unreachable Skeleton at (8, 8) (far from all 12 units' walk+repo reach, 0 gold/reinf):
+        let mut sp2 = [0u8; NUM_CELLS];
+        sp2[idx(8, 8) as usize] = Unit::SKELETON.0;
+
+        clear_pcb_feas_cache();
+        let t0 = Instant::now();
+        let v0 = pcb_feasible_tri(&ctx2, NO_MOVE, &sp2, false);
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            v0,
+            PcbFeasVerdict::Capped,
+            "portal board must NEVER return false Infeasible after fast_validate"
+        );
+        assert!(
+            dt_ms < 25.0,
+            "2-portal 12-unit pathological board took {dt_ms:.2}ms (expected < 25ms)"
+        );
+        let cached = pcb_feasible_cached_lookup_ext(&ctx2, NO_MOVE, &sp2, false);
+        assert_eq!(
+            cached,
+            Some((PcbFeasVerdict::Capped, 2, true)),
+            "0-portal impossible + portal_done must cache level=2, portal_done=true"
+        );
+        let _ = take_pcb_uncapped_reprobes();
+        assert_eq!(
+            pcb_partial_witness_escalated(&ctx2, NO_MOVE, &sp2).0,
+            PcbFeasVerdict::Capped
+        );
+        assert_eq!(
+            pcb_feasible_uncapped_tri(&ctx2, NO_MOVE, &sp2),
+            PcbFeasVerdict::Capped
+        );
+        assert_eq!(
+            take_pcb_uncapped_reprobes(),
+            0,
+            "Tier-1 and Tier-2 must short-circuit in O(1) with 0 duplicate reprobes"
+        );
+    }
+
+    /// Wave-19 regression: `PCB_PARETO_CACHE` exact parity for `pcb_enumerate_pareto` and
+    /// `pcb_realize_to_moves` across 100 randomized Wave-6 complete boards (with portals,
+    /// reposition, spawn, raise, etc.).
+    #[test]
+    fn wave19_pareto_cache_exact_parity_100() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x19CA_C4E0_2026);
+        let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+        let spells_pool = [
+            SpellId::Reposition,
+            SpellId::Portal,
+            SpellId::Retreat,
+            SpellId::Spawn,
+            SpellId::LesserSpawn,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+        ];
+        let mut tested_feas = 0usize;
+        for trial in 0..160u32 {
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            for &sid in &spells_pool {
+                let cnt = rng.gen_range(0..=1u8);
+                if cnt > 0 {
+                    hand.push((sid, cnt));
+                }
+            }
+            let money = rng.gen_range(0..=6u16);
+            let reinf_z = rng.gen_range(0..=2u8);
+            let mana = rng.gen_range(0..=4i8);
+            let mut s = make_full46_state(FULL_46_SPELL_MASK, money, reinf_z, &hand, mana);
+            s.water = 0;
+            let n0 = idx(rng.gen_range(1..=3), rng.gen_range(1..=3));
+            let n1 = idx(rng.gen_range(7..=8), rng.gen_range(7..=8));
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let mut used = bit(n0) | bit(n1);
+            let mut sp = [0u8; NUM_CELLS];
+            for _ in 0..rng.gen_range(2..=4usize) {
+                let c = idx(rng.gen_range(0..=5), rng.gen_range(0..=5));
+                if has(used, c) {
+                    continue;
+                }
+                let u = types[rng.gen_range(0..types.len())];
+                place(&mut s, 0, u, c);
+                used |= bit(c);
+                sp[c as usize] = u.0;
+            }
+            let ctx = PcbCtx::new(&s, &s, 0, rng.gen_bool(0.5));
+            let nm = offset_index(n0, n0).unwrap();
+
+            clear_pcb_feas_cache();
+            set_pcb_feas_cache_enabled(false);
+            let ref_pareto = pcb_enumerate_pareto(&s, &ctx, nm, &sp);
+
+            set_pcb_feas_cache_enabled(true);
+            clear_pcb_feas_cache();
+            let cached_p1 = pcb_enumerate_pareto(&s, &ctx, nm, &sp);
+            let cached_p2 = pcb_enumerate_pareto(&s, &ctx, nm, &sp);
+            assert_eq!(
+                cached_p1, ref_pareto,
+                "trial {trial}: first cached pareto mismatch"
+            );
+            assert_eq!(
+                cached_p2, ref_pareto,
+                "trial {trial}: second cached pareto hit mismatch"
+            );
+            for r in &cached_p1 {
+                let moves = pcb_realize_to_moves(&s, &ctx, nm, &sp, r)
+                    .expect("cached pcb_realize_to_moves must succeed");
+                verify_moves_on_state(&s, &ctx, nm, &sp, r, &moves)
+                    .expect("cached pcb_realize_to_moves must pass exact replay verification");
+            }
+            if !cached_p1.is_empty() {
+                tested_feas += 1;
+            }
+        }
+        assert!(tested_feas >= 100, "expected >= 100 feasible complete boards, got {tested_feas}");
+    }
+
+    /// Wave-19 regression: fuzz soundness of `build_fast_witness_from_plan` on portal and
+    /// `Spawn`-grant witness plans — every seeded `(u, h)` bit in `fast_accept_bb` must compile
+    /// legally with the exact same witness plan (0 false accepts!).
+    #[test]
+    fn wave19_portal_and_spawn_grant_witness_fast_accept_soundness() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x19F4_57A0_2026);
+        let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+        let mut portal_or_spawn_plans = 0usize;
+        let mut fast_bits_verified = 0usize;
+
+        for trial in 0..240u32 {
+            let mut s = make_full46_state(
+                FULL_46_SPELL_MASK,
+                4,
+                1,
+                &[
+                    (SpellId::Portal, 1),
+                    (SpellId::Spawn, 1),
+                    (SpellId::Reposition, 1),
+                ],
+                4,
+            );
+            s.water = 0;
+            let n0 = idx(rng.gen_range(0..=2), rng.gen_range(0..=2));
+            let n1 = idx(8, 8);
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let mut used = bit(n0) | bit(n1);
+            let mut combat_bb: Bb = 0;
+            let mut unit_cells = Vec::new();
+            for _ in 0..rng.gen_range(3..=5usize) {
+                let c = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+                if has(used, c) {
+                    continue;
+                }
+                let u = types[rng.gen_range(0..types.len())];
+                place(&mut s, 0, u, c);
+                used |= bit(c);
+                unit_cells.push((u, c));
+                if rng.gen_bool(0.5) {
+                    combat_bb |= bit(c);
+                }
+            }
+            if unit_cells.len() < 2 {
+                continue;
+            }
+            let ctx = PcbCtx::new(&s, &s, combat_bb, rng.gen_bool(0.4));
+            let nm = offset_index(n0, n0).unwrap();
+            // Request unit 0's type at unit 1's hex to frequently require a Portal or Spawn grant!
+            let mut sp = [0u8; NUM_CELLS];
+            sp[unit_cells[1].1 as usize] = unit_cells[0].0 .0;
+
+            let sols = solve_pcb_internal(&ctx, nm, &sp, false, false);
+            let Some((real, plan, _)) = sols.first() else {
+                continue;
+            };
+            if plan.portals.is_empty() && plan.spawn_grant_mask == 0 {
+                continue;
+            }
+            portal_or_spawn_plans += 1;
+            let wit = build_fast_witness_from_plan(&ctx, nm, &sp, real, plan, false);
+            for u in BUYABLE {
+                for h in cells(wit.fast_accept_bb[u.index()]) {
+                    let mut next = sp;
+                    next[h as usize] = u.0;
+                    assert!(
+                        compile_plan_to_moves(&ctx, plan, &next, false, false).is_ok(),
+                        "trial {trial}: portal/spawn-grant fast_accept_bb ({u:?}, {h}) failed compile_plan_to_moves on its own witness plan!"
+                    );
+                    fast_bits_verified += 1;
+                }
+            }
+        }
+        assert!(
+            portal_or_spawn_plans >= 20 && fast_bits_verified >= 40,
+            "expected >= 20 portal/spawn-grant plans and >= 40 verified fast bits, got plans={portal_or_spawn_plans}, bits={fast_bits_verified}"
         );
     }
 }
