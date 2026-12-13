@@ -2550,7 +2550,13 @@ fn resolve_terrain_verdict_for_pcb(
                 || plan.end.winner != 0
                 || plan.end.scores != base.scores
                 || plan.end.side != 0;
-            let spec_ok = early_end || sat_verify(base, fc_spec, &plan.actions).is_ok();
+            let mut norm_spec = *fc_spec;
+            for f in cells(side_bb(base, 0)) {
+                if norm_spec.moves[f as usize] == NO_MOVE {
+                    norm_spec.moves[f as usize] = 0;
+                }
+            }
+            let spec_ok = early_end || sat_verify(base, &norm_spec, &plan.actions).is_ok();
             if exile_ok && spec_ok && verify_actions_legal(base, &plan.actions) {
                 if let Some(ext) = extract_combat_plan_spends(base, &plan.actions, true) {
                     fill_ext(&mut out, ext);
@@ -3845,8 +3851,14 @@ impl StepState {
                         || plan.end.winner != 0
                         || plan.end.scores != self.base.scores
                         || plan.end.side != 0;
+                    let mut norm_spec = self.spec;
+                    for f in cells(side_bb(&self.base, 0)) {
+                        if norm_spec.moves[f as usize] == NO_MOVE {
+                            norm_spec.moves[f as usize] = 0;
+                        }
+                    }
                     let spec_ok =
-                        early_end || sat_verify(&self.base, &self.spec, &plan.actions).is_ok();
+                        early_end || sat_verify(&self.base, &norm_spec, &plan.actions).is_ok();
                     if exile_ok
                         && spec_ok
                         && verify_actions_legal(&self.base, &plan.actions)
@@ -30652,11 +30664,13 @@ mod spells_wave3456_tests {
             "board must have clearable_masks > 1"
         );
 
+        // Leave non-combat Necromancer at `NO_MOVE` (`255`), matching real `finish_combat_for_pcb`
+        // (`fc_spec` only commits combat units, leaving non-combat units at `NO_MOVE`).
         let mut fc_spec = TurnSpec::empty();
         fc_spec.targets[e_sk as usize] = TARGET_KILL;
         fc_spec.targets[idx(4, 4) as usize] = TARGET_STAY;
         fc_spec.moves[f_z as usize] = 0;
-        fc_spec.moves[idx(0, 0) as usize] = 0;
+        assert_eq!(fc_spec.moves[idx(0, 0) as usize], NO_MOVE);
         let fated: Vec<u8> = cells(side_bb(&s, 1)).collect();
         let moved: Vec<u8> = cells(side_bb(&s, 0)).collect();
         let verdict = decide_with_terrain_cached(
@@ -30683,14 +30697,26 @@ mod spells_wave3456_tests {
                     verify_actions_legal(&s, &plan.actions),
                     "mask=0 plan actions must replay legally on real base"
                 );
+                assert!(
+                    sat_verify(&s, &fc_spec, &plan.actions).is_err(),
+                    "raw sat_verify without NO_MOVE->0 normalization must reject NO_MOVE"
+                );
             }
             other => panic!("expected Accept {{ mask: 0, schedule: None }}, got {other:?}"),
         }
 
-        // Directly verify `resolve_terrain_verdict_for_pcb` on the `schedule: None` verdict!
+        // Directly verify `resolve_terrain_verdict_for_pcb` on the `schedule: None` verdict
+        // with `NO_MOVE` on the non-combat Necromancer (and 0 SAT fallback builds)!
+        clear_sat_lru_caches();
+        let builds0 = sat_solver_builds();
         let mut fc_check = fc_spec;
         let res = resolve_terrain_verdict_for_pcb(&s, &mut fc_check, false, verdict.clone())
             .expect("resolve_terrain_verdict_for_pcb must accept schedule: None verdict");
+        assert_eq!(
+            sat_solver_builds(),
+            builds0,
+            "normalized NO_MOVE->0 plan path must succeed directly without SAT fallback"
+        );
         assert!(res.cs_ops_used.is_empty(), "mask=0 uses 0 terrain ops");
         assert_eq!(
             res.combat_cards[SpellId::Fester.index()],
