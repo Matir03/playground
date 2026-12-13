@@ -20,9 +20,7 @@
 //! search. Training targets average the sinks' returns alone: tier-1 values
 //! of complete turns ([`Stats::sn`], [`Stats::skids`]).
 
-#[cfg(test)]
-use std::cell::Cell;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -48,7 +46,9 @@ use rand::Rng;
 use crate::arena::{Arena, ArenaVec};
 use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::clock::{ticks_to_ns, Tick};
-use crate::direct_spell_dp::{direct_spell_dp_enabled, try_solve_direct, DirectResult};
+use crate::direct_spell_dp::{
+    direct_spell_dp_enabled, spell_combat_complete_with_disp, try_solve_direct, DirectResult,
+};
 use crate::game::{
     byte_mask, match_equity, match_equity_slope, match_equity_state, Minions, MinionsMove,
     MinionsState, EXHAUSTED, MAX_CYCLE, MAX_TURNS, PHASE_ATTACK, PHASE_SPAWN,
@@ -60,7 +60,7 @@ use crate::pcb::{
     pcb_feasible_cached_lookup, pcb_witness_completion_steps, PcbFeasVerdict, PcbWitnessSteps,
     NUM_CAT3,
 };
-use crate::sat::{verify as sat_verify, Fix};
+use crate::sat::{has_disp_spells, verify as sat_verify, Fix, SatResult};
 use crate::spells::{
     DurCast, EnemyDisp, SpellColdState, SpellId, SpellTurnSpec, TerrainOp, MAX_CS_TERRAIN_OPS,
     MAX_DUR_CASTS, MAX_END_TERRAIN_OPS, MAX_ENEMY_DISPS, MAX_VOLUNTARY_DISCARDS,
@@ -93,9 +93,9 @@ use crate::terrain_solve::TerrainClearInfo;
 #[cfg(test)]
 use crate::turn::NO_NECRO_PICK;
 use crate::turn::{
-    attack_part_combat_only, kill_damage_against_cells, move_dest_opt, offset_index, TurnSpec,
-    MOVE_DEST, MOVE_EXILE, MOVE_OFF, NO_MOVE, N_MOVE_CHOICES, N_OFFSETS, TARGET_KILL, TARGET_STAY,
-    TARGET_UNSUMMON,
+    attack_part_combat_only, attack_part_combat_only_fast, kill_damage_against_cells,
+    move_dest_opt, offset_index, TurnSpec, MOVE_DEST, MOVE_EXILE, MOVE_OFF, NO_MOVE,
+    N_MOVE_CHOICES, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{Attack, NecroSpec, Unit, BUYABLE, NUM_BUYABLE, NUM_TERRAINS, NUM_UNITS};
 
@@ -3240,10 +3240,13 @@ pub fn follow_max() -> u32 {
     }
 }
 
-/// Maximum duplicate taken-sink arrivals in a single follow descent before giving up.
+/// Maximum duplicate taken-sink arrivals in a single follow descent before falling back to PUCT `select`.
 pub const FOLLOW_TAKEN_MAX: u32 = 32;
-/// Maximum follow-mode SAT calls (witness, refuted, no-kid, or unknown) in a single follow descent before giving up.
+/// Maximum follow-mode C++ SAT calls (witness, refuted, no-kid, or unknown) in a single follow descent before giving up.
 pub const FOLLOW_SAT_MAX: u32 = 64;
+/// Maximum pure-Rust `direct_spell_dp` / fast-check follow-mode resolutions in a single follow descent
+/// (separate from C++ SAT [`FOLLOW_SAT_MAX`] so microsecond Rust hits do not falsely trip the SAT cap).
+pub const FOLLOW_DIRECT_DP_MAX: u32 = 512;
 /// Maximum duplicate taken-sink arrivals in one non-follow `advance` call before yielding.
 pub const NONFOLLOW_TAKEN_BURST: u32 = 64;
 /// Maximum live kids probed in a single `follow_kid` Tier-2 call before falling back to `select`.
@@ -3374,7 +3377,12 @@ pub static FOLLOW_SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// Nodes ended undecided (no witness, no refutation): they record no nogood.
 pub static UNDECIDED_ENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 thread_local! {
-    static FEV: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static FEV: Cell<u8> = const { Cell::new(0) };
+    /// Resolution source for the last `follow_kid_inner` call:
+    /// - `0`: real SAT (or non-Tier-2 step) -> charge `cur.fev[FEV]`.
+    /// - `1`: pure-Rust `direct_spell_dp` / `check_exile_with_end` resolution -> charge `cur.follow_direct_dp`, NOT `follow_sats`.
+    /// - `2`: partial spell/terrain `EscalateToSat` fallback with no SAT call -> do NOT charge `cur.fev[5]`.
+    static FEV_SOURCE: Cell<u8> = const { Cell::new(0) };
 }
 
 fn follow_exclude() -> bool {
@@ -3406,6 +3414,9 @@ pub struct Cursor {
     pub follow: bool,
     /// Follow-mode steps (SAT calls) this descent has made ([`follow_max`]).
     follow_calls: u32,
+    /// Pure-Rust `direct_spell_dp` / fast-check follow resolutions (capped at [`FOLLOW_DIRECT_DP_MAX`],
+    /// kept separate from C++ SAT [`FOLLOW_SAT_MAX`]).
+    follow_direct_dp: u32,
     /// follow-step events (diagnostics): own witness, SAT witness, SAT witness without a kid, refuted, spawn-stage pick,
     /// SAT unknown, backtracks from dead nodes, taken sinks met
     fev: [u32; 8],
@@ -3452,6 +3463,7 @@ impl Cursor {
             lp,
             follow: false,
             follow_calls: 0,
+            follow_direct_dp: 0,
             fev: [0; 8],
             vl: NONE,
             vl_seq: u64::MAX,
@@ -3745,6 +3757,9 @@ pub struct Lattice {
     /// non-DONE) `(choice, cell)` options for `Stage::PostCombatBoard` downward-monotone pruning
     /// (kept out of `LNode` for zero memory overhead on non-PCB nodes).
     pcb_exact_infeas: HashMap<u32, PcbInfeasSet, FxBuild>,
+    /// Per-node last `dead_necro_bb` passed to `pcb_witness_completion_steps` in `follow_kid_inner`,
+    /// preventing redundant re-probes on repeated backtracks with unchanged `dead_necro_bb`.
+    pcb_witness_probe_bb: HashMap<u32, Bb, FxBuild>,
     /// Structural hashes of `PostCombatBoard`/`EndDurations`/`CardSettlement` states completely
     /// exhausted by `take()` in `take_mode`, so symmetric `Moves` prefixes prune immediately.
     taken_joint_states: HashSet<u128, FxBuild>,
@@ -7165,6 +7180,7 @@ impl Lattice {
             pcb_index: HashMap::default(),
             pcb_touched_by_core: HashMap::default(),
             pcb_exact_infeas: HashMap::default(),
+            pcb_witness_probe_bb: HashMap::default(),
             taken_joint_states: HashSet::default(),
             taken_pcb_done: HashSet::default(),
             spell_keys: Vec::new(),
@@ -8537,7 +8553,7 @@ impl Lattice {
             }
         }
         let (key, st) = self.child_state(p, k)?;
-        let kind = self.classify(&st);
+        let mut kind = self.classify(&st);
         if kind == Kind::Dead {
             if let Some((ctx_id, p_nm)) = p_pcb_info {
                 let exact_infeas = st.stage == Stage::PostCombatBoard
@@ -8562,11 +8578,18 @@ impl Lattice {
         ));
         let pk_opt = PcbNodeKey::from_state(&st, kind, self.use_pcb, self.start_necro_orig);
         let sk_opt = SpellNodeKey::from_state(&st, kind, self.start.base.spells_enabled);
-        let existing = if kind == Kind::Dead {
+        let mut existing = if kind == Kind::Dead {
             None
         } else {
             self.get_joint_node(&key, cs_id, pk_opt.as_ref(), sk_opt.as_ref())
         };
+        if existing == Some(p) {
+            // Defensive DAG self-loop guard (`#377`, `#378` (b), `#379`): never attach `p -> p`!
+            // Turn only this kid edge into a fresh `Kind::Dead` (`no_nogood = true`) node so
+            // parent `p` remains alive via its other kids and `p`'s key is never poisoned.
+            kind = Kind::Dead;
+            existing = None;
+        }
         let id = match existing {
             Some(id) => id,
             None => {
@@ -10282,7 +10305,7 @@ impl Lattice {
         let ChildNode {
             key,
             st,
-            kind,
+            mut kind,
             value,
             terminal,
             pcb_exact_infeas,
@@ -10306,11 +10329,16 @@ impl Lattice {
         ));
         let pk_opt = PcbNodeKey::from_state(&st, kind, self.use_pcb, self.start_necro_orig);
         let sk_opt = SpellNodeKey::from_state(&st, kind, self.start.base.spells_enabled);
-        let existing = if kind == Kind::Dead {
+        let mut existing = if kind == Kind::Dead {
             None
         } else {
             self.get_joint_node(&key, cs_id, pk_opt.as_ref(), sk_opt.as_ref())
         };
+        if existing == Some(p) {
+            // Defensive DAG self-loop guard (`#377`, `#378` (b), `#379`): never attach `p -> p`!
+            kind = Kind::Dead;
+            existing = None;
+        }
         let id = match existing {
             Some(id) => id,
             None => {
@@ -15868,8 +15896,8 @@ impl Lattice {
                         }
                         self.take(n)?;
                         if cur.follow && cur.fev[7] >= FOLLOW_TAKEN_MAX {
-                            self.give_up_follow(n, cur);
-                            return Ok(Need::Dead);
+                            // Fall back cleanly to PUCT `select` instead of aborting as a follow give-up.
+                            cur.follow = false;
                         }
                         if cur.yield_on_taken_burst
                             && !cur.follow
@@ -16131,7 +16159,13 @@ impl Lattice {
                         }
                     }
                 }
-                Kind::Inner => match if cur.follow {
+                Kind::Inner => match if cur.follow && cur.fev[7] >= FOLLOW_TAKEN_MAX {
+                    cur.follow = false;
+                    if self.shadow_quick {
+                        self.shadow_at(n, cur);
+                    }
+                    self.select(n, c_puct)
+                } else if cur.follow {
                     // (2026-11-11) A follow descent that keeps dead-ending (witness -> quick chain -> dead -> back) used
                     // to loop here for up to 1e6 steps, a SAT call each, without ever returning to the caller's budget
                     // (10x10 match "hangs": lattices with 16k dead nodes, 5000+ SAT calls, 1 descent). In take mode,
@@ -16139,14 +16173,23 @@ impl Lattice {
                     cur.follow_calls += 1;
                     let follow_sats = cur.fev[1] + cur.fev[2] + cur.fev[3] + cur.fev[5];
                     if cur.follow_calls > follow_max()
-                        || cur.fev[7] >= FOLLOW_TAKEN_MAX
                         || follow_sats >= FOLLOW_SAT_MAX
+                        || cur.follow_direct_dp >= FOLLOW_DIRECT_DP_MAX
                     {
                         self.give_up_follow(n, cur);
                         return Ok(Need::Dead);
                     }
                     let r = self.follow_kid_inner(n, c_puct, cur.fev[6], cur.fev[7])?;
-                    cur.fev[FEV.with(|c| c.get()) as usize] += 1;
+                    let fev = FEV.with(Cell::get);
+                    match FEV_SOURCE.with(Cell::get) {
+                        1 => {
+                            cur.follow_direct_dp += 1;
+                        }
+                        2 => {}
+                        _ => {
+                            cur.fev[fev as usize] += 1;
+                        }
+                    }
                     r
                 } else {
                     if self.shadow_quick {
@@ -16235,6 +16278,7 @@ impl Lattice {
         backtracks: u32,
         taken_hits: u32,
     ) -> Result<Option<usize>> {
+        FEV_SOURCE.with(|c| c.set(0));
         let stage = self.nodes[n as usize].stage;
         if stage == Stage::PostCombatBoard {
             FEV.with(|c| c.set(4));
@@ -16331,7 +16375,12 @@ impl Lattice {
                         }
                     }
                 }
-                let witness_steps = {
+                let should_probe = match self.pcb_witness_probe_bb.get(&n) {
+                    None => true,
+                    Some(&prev_bb) => prev_bb != dead_necro_bb,
+                };
+                let witness_steps = if should_probe {
+                    self.pcb_witness_probe_bb.insert(n, dead_necro_bb);
                     let st = self.nodes[n as usize].state();
                     st.pcb_ctx.as_deref().map(|ctx| {
                         (
@@ -16344,6 +16393,8 @@ impl Lattice {
                             ),
                         )
                     })
+                } else {
+                    None
                 };
                 match witness_steps {
                     Some((_, PcbWitnessSteps::ProvenInfeasible)) => {
@@ -16895,18 +16946,32 @@ impl Lattice {
             let kb = &self.nodes[n as usize].kids[b];
             kb.logp.total_cmp(&ka.logp).then_with(|| a.cmp(&b))
         });
-        let (parent_spec, mut fated, base_fated_bb, mut moved, base_moved_bb) = {
+        let (
+            parent_spec,
+            mut fated,
+            base_fated_bb,
+            mut moved,
+            base_moved_bb,
+            remaining_friends,
+            open_combat_mask,
+        ) = {
             let st = self.nodes[n as usize].state();
             if stage == Stage::Fates {
                 let fated: Vec<u8> = st.enemies[..st.idx].to_vec();
                 let fbb = fated.iter().fold(0, |b, &x| b | bit(x));
-                (st.spec, fated, fbb, Vec::new(), 0)
+                (st.spec, fated, fbb, Vec::new(), 0, 0usize, 0 as Bb)
             } else {
                 let fated: Vec<u8> = st.enemies.to_vec();
                 let fbb = fated.iter().fold(0, |b, &x| b | bit(x));
                 let moved: Vec<u8> = st.friends[..st.idx].to_vec();
                 let mbb = moved.iter().fold(0, |b, &x| b | bit(x));
-                (st.spec, fated, fbb, moved, mbb)
+                let rem = st.friends.len().saturating_sub(st.idx);
+                let open_c = if st.use_pcb() {
+                    st.combat_move_masks().1
+                } else {
+                    0
+                };
+                (st.spec, fated, fbb, moved, mbb, rem, open_c)
             }
         };
         let allow_exile = self.allow_exile;
@@ -16918,17 +16983,22 @@ impl Lattice {
             && self.start.base.spells_enabled
             && (spell_assist || terrain_assist);
         let midturn_unencoded =
-            use_direct_spell_dp && has_sat_unencoded_midturn_state(&self.start.base);
+            (spell_assist || terrain_assist) && has_sat_unencoded_midturn_state(&self.start.base);
+        let has_w5_trigger = self.start.base.has_any_enemy_w5_trigger();
         let mut dp_fixes: Vec<Fix> = Vec::new();
         let budget = exact_budget();
         let mut any_unknown: Option<usize> = None;
         let mut stopped_early = false;
         let mut probes = 0usize;
         let mut consec_unknown = 0usize;
+        let mut used_real_sat = false;
         for k in live {
             if self.nodes[n as usize].kind == Kind::Dead {
                 self.stats.sat_refuted += 1;
                 FEV.with(|c| c.set(3));
+                if !used_real_sat {
+                    FEV_SOURCE.with(|c| c.set(1));
+                }
                 return Ok(None);
             }
             let kid = self.nodes[n as usize].kids[k];
@@ -16953,6 +17023,9 @@ impl Lattice {
                 moved.push(kid.cell);
                 (base_fated_bb, base_moved_bb | bit(kid.cell))
             };
+            let all_moves_decided_after_kid = stage == Stage::Moves
+                && (remaining_friends <= 1
+                    || (open_combat_mask != 0 && open_combat_mask == bit(kid.cell)));
             let (verdict, end_opt) = match check_exile_with_end(
                 &self.start.base,
                 &child_spec,
@@ -16964,9 +17037,11 @@ impl Lattice {
                 Some(Err(_)) => (Exact::Impossible, None),
                 None => {
                     let mut direct_out: Option<Exact> = None;
+                    let mut escalated = false;
+                    let mut enemy_necro_kill = false;
+                    let mut fixes_built = false;
                     if use_direct_spell_dp {
                         dp_fixes.clear();
-                        let mut enemy_necro_kill = false;
                         for &e in &fated {
                             let t = child_spec.targets[e as usize];
                             if t == TARGET_KILL
@@ -16987,6 +17062,7 @@ impl Lattice {
                                     k: if mv == NO_MOVE { 0 } else { mv },
                                 });
                             }
+                            fixes_built = true;
                             match try_solve_direct(&self.start.base, &dp_fixes, allow_exile) {
                                 DirectResult::Witness(mut spec, order) => {
                                     if sat_verify(&self.start.base, &spec, &order).is_ok()
@@ -16994,30 +17070,142 @@ impl Lattice {
                                     {
                                         spec.spawns = child_spec.spawns;
                                         direct_out = Some(Exact::Found(spec, Vec::new()));
+                                    } else {
+                                        escalated = true;
                                     }
                                 }
                                 DirectResult::Refuted(_)
-                                    if !terrain_assist && !midturn_unencoded =>
+                                    if !terrain_assist
+                                        && !midturn_unencoded
+                                        && !has_w5_trigger =>
                                 {
                                     direct_out = Some(Exact::Impossible);
                                 }
-                                DirectResult::Refuted(_) | DirectResult::EscalateToSat => {}
+                                DirectResult::Refuted(_) => {
+                                    direct_out = Some(Exact::Unknown);
+                                }
+                                DirectResult::EscalateToSat => {
+                                    escalated = true;
+                                }
                             }
                         }
                     }
-                    (
-                        direct_out.unwrap_or_else(|| {
-                            exact_realize_exile(
+                    let out = if let Some(exact) = direct_out {
+                        exact
+                    } else if (escalated || !use_direct_spell_dp)
+                        && (spell_assist || terrain_assist)
+                        && all_moves_decided_after_kid
+                        && !enemy_necro_kill
+                    {
+                        if !fixes_built {
+                            dp_fixes.clear();
+                            for &e in &fated {
+                                let t = child_spec.targets[e as usize];
+                                if t == TARGET_KILL
+                                    && self.start.base.piece_at(e).is_some_and(|(sd, u)| {
+                                        self.start.base.stats_for(sd, u).necromancer
+                                    })
+                                {
+                                    enemy_necro_kill = true;
+                                    break;
+                                }
+                                dp_fixes.push(Fix::Fate { cell: e, t });
+                            }
+                            if !enemy_necro_kill {
+                                for &f in &moved {
+                                    let mv = child_spec.moves[f as usize];
+                                    dp_fixes.push(Fix::Move {
+                                        cell: f,
+                                        k: if mv == NO_MOVE { 0 } else { mv },
+                                    });
+                                }
+                            }
+                        }
+                        if enemy_necro_kill {
+                            Exact::Unknown
+                        } else {
+                            // Bottom of `Stage::Moves`: all combat moves decided -> call exact
+                            // spell-assisted SAT once (charging `follow_sats`) instead of
+                            // returning blind `Unknown`.
+                            used_real_sat = true;
+                            let (sat_res, disp_exhausted) = spell_combat_complete_with_disp(
                                 &self.start.base,
-                                &child_spec,
-                                decided_bb,
-                                fated_bb,
-                                budget,
+                                &dp_fixes,
                                 allow_exile,
-                            )
-                        }),
-                        None,
-                    )
+                            );
+                            match sat_res {
+                                SatResult::Witness(mut spec, order)
+                                    if sat_verify(&self.start.base, &spec, &order).is_ok()
+                                        && spec_matches_child_fixes(&spec, &dp_fixes) =>
+                                {
+                                    spec.spawns = child_spec.spawns;
+                                    Exact::Found(spec, Vec::new())
+                                }
+                                SatResult::Refuted(_) if has_w5_trigger => {
+                                    // Mirror `verify_complete_combat_spec` (`steps.rs:8483`):
+                                    // `TurnSat` refute is not exhaustive under W5 enemy triggers,
+                                    // so try fast pure-unit replay first and NEVER return false
+                                    // `Exact::Impossible`.
+                                    let mut fc_spec = child_spec;
+                                    fc_spec.spawns = [0; NUM_CELLS];
+                                    fc_spec.spells = SpellTurnSpec::EMPTY;
+                                    if self.use_pcb {
+                                        fc_spec.spells.pcb_mode = 1;
+                                    }
+                                    for c in 0..NUM_CELLS {
+                                        if fc_spec.moves[c] == NO_MOVE
+                                            && self
+                                                .start
+                                                .base
+                                                .piece_at(c as u8)
+                                                .is_some_and(|(sd, _)| sd == 0)
+                                        {
+                                            fc_spec.moves[c] = 0;
+                                        }
+                                    }
+                                    if attack_part_combat_only_fast(
+                                        &self.start.base,
+                                        &fc_spec,
+                                        allow_exile,
+                                    )
+                                    .is_ok()
+                                    {
+                                        fc_spec.spawns = child_spec.spawns;
+                                        Exact::Found(fc_spec, Vec::new())
+                                    } else {
+                                        Exact::Unknown
+                                    }
+                                }
+                                SatResult::Refuted(_)
+                                    if !terrain_assist
+                                        && !midturn_unencoded
+                                        && (disp_exhausted
+                                            || !has_disp_spells(&self.start.base)) =>
+                                {
+                                    Exact::Impossible
+                                }
+                                SatResult::Witness(..)
+                                | SatResult::Refuted(_)
+                                | SatResult::Unknown => Exact::Unknown,
+                            }
+                        }
+                    } else if spell_assist || terrain_assist {
+                        // Partial spell/terrain-assisted query: 0-spell `exact_realize_exile`
+                        // would blindly return `Exact::Unknown` without running SAT, so skip it
+                        // and avoid falsely charging `follow_sats`.
+                        Exact::Unknown
+                    } else {
+                        used_real_sat = true;
+                        exact_realize_exile(
+                            &self.start.base,
+                            &child_spec,
+                            decided_bb,
+                            fated_bb,
+                            budget,
+                            allow_exile,
+                        )
+                    };
+                    (out, None)
                 }
             };
             if stage == Stage::Fates {
@@ -17028,6 +17216,9 @@ impl Lattice {
             match verdict {
                 Exact::Found(w, _) => {
                     FEV.with(|c| c.set(1));
+                    if !used_real_sat {
+                        FEV_SOURCE.with(|c| c.set(1));
+                    }
                     let c = self.nodes[n as usize].kids[k].node;
                     if c != NONE {
                         self.ensure_state(c);
@@ -17066,6 +17257,9 @@ impl Lattice {
                             if self.nodes[n as usize].kind == Kind::Dead {
                                 self.stats.sat_refuted += 1;
                                 FEV.with(|cell| cell.set(3));
+                                if !used_real_sat {
+                                    FEV_SOURCE.with(|cell| cell.set(1));
+                                }
                                 return Ok(None);
                             }
                         }
@@ -17092,6 +17286,9 @@ impl Lattice {
         }
         if any_unknown.is_some() || stopped_early {
             FEV.with(|c| c.set(5));
+            if !used_real_sat {
+                FEV_SOURCE.with(|c| c.set(2));
+            }
             Ok(self.select_range(n, kid_lo, kid_hi, c_puct))
         } else {
             self.stats.sat_refuted += 1;
@@ -17099,6 +17296,9 @@ impl Lattice {
                 self.no_nogood = Some(n);
             }
             FEV.with(|c| c.set(3));
+            if !used_real_sat {
+                FEV_SOURCE.with(|c| c.set(1));
+            }
             Ok(None)
         }
     }
@@ -29839,9 +30039,11 @@ mod stall_fix_tests {
     use super::ROOTED_NODES_MAX;
     use super::{
         evict_level, rooted_exact_queries_max, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need,
-        Rooted, RootedExactGuard, RootedParams, FOLLOW_KID_PROBE_CAP, FOLLOW_SAT_MAX,
-        FOLLOW_TAKEN_MAX, NONE, ROOTED_OVER_BUDGET_CAP, ROOTED_SAT_MAX,
+        Rooted, RootedExactGuard, RootedParams, FOLLOW_DIRECT_DP_MAX, FOLLOW_KID_PROBE_CAP,
+        FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, NONE, ROOTED_OVER_BUDGET_CAP, ROOTED_SAT_MAX,
+        TL_FOLLOW_GIVEUP,
     };
+    use std::cell::Cell;
     use crate::bitboard::{bit, cells, has};
     #[cfg(feature = "board10")]
     use crate::game::Minions;
@@ -29872,11 +30074,27 @@ mod stall_fix_tests {
             l.feed_expand(0, &out);
         }
 
-        // 1) Hitting FOLLOW_TAKEN_MAX (`fev[7] >= 32`) gives up immediately.
+        // 1) Hitting FOLLOW_TAKEN_MAX (`fev[7] >= 32`) gracefully converts `cur.follow = false`
+        //    (falling back to PUCT `select`) with ZERO follow give-ups and clean VL tracking.
+        let giveup0 = TL_FOLLOW_GIVEUP.with(Cell::get);
         let mut cur_taken = Cursor::at(0, 0.0);
         cur_taken.follow = true;
         cur_taken.fev[7] = FOLLOW_TAKEN_MAX;
-        assert!(matches!(l.advance(&mut cur_taken, 1.5).unwrap(), Need::Dead));
+        let need_taken = l.advance(&mut cur_taken, 1.5).unwrap();
+        assert!(
+            !matches!(need_taken, Need::Dead),
+            "FOLLOW_TAKEN_MAX must fall back cleanly to PUCT select rather than aborting Dead"
+        );
+        assert!(
+            !cur_taken.follow,
+            "FOLLOW_TAKEN_MAX must convert cur.follow to false"
+        );
+        assert_eq!(
+            TL_FOLLOW_GIVEUP.with(Cell::get),
+            giveup0,
+            "FOLLOW_TAKEN_MAX fallback must NOT record a follow give-up"
+        );
+        l.abandon(&mut cur_taken);
         assert_eq!(l.vl_total(), 0);
 
         // 2) Hitting FOLLOW_SAT_MAX (`fev[1] >= 64`) gives up immediately.
@@ -29894,6 +30112,13 @@ mod stall_fix_tests {
         assert!(matches!(l.advance(&mut cur_ref, 1.5).unwrap(), Need::Dead));
         assert_eq!(l.vl_total(), 0);
         l.take_mode = true;
+
+        // 2c) Separate pure-Rust `FOLLOW_DIRECT_DP_MAX` safety cap gives up cleanly and releases VL.
+        let mut cur_dp = Cursor::at(0, 0.0);
+        cur_dp.follow = true;
+        cur_dp.follow_direct_dp = FOLLOW_DIRECT_DP_MAX;
+        assert!(matches!(l.advance(&mut cur_dp, 1.5).unwrap(), Need::Dead));
+        assert_eq!(l.vl_total(), 0);
 
         // 3) Sibling cursor VL is preserved when another cursor gives up.
         let mut sibling = Cursor::at(0, 0.0);
@@ -34320,9 +34545,10 @@ mod final_15m_regression_tests {
 
     use super::{
         child_compute, joint_taken_state_key, pcb_kid_matches_key, prep_compute,
-        project_nogood_key_from_fixes, set_spawn_inherit_tl, Cursor, ExpandOut, Key, Kind,
-        Lattice, Need, Rooted, RootedParams, ValueOut, DEATH_CAUSE, FEV, NONE,
-        PCB_MONOTONE_PRUNED, TDEAD_BIT, TEXP_BIT, TKEPT_BIT, TL_FOLLOW_GIVEUP,
+        project_nogood_key_from_fixes, set_spawn_inherit_tl, ChildNode, Cursor, ExpandOut, Key,
+        Kind, Lattice, Need, Rooted, RootedParams, ValueOut, DEATH_CAUSE, FEV, FEV_SOURCE,
+        FOLLOW_DIRECT_DP_MAX, FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, NONE, PCB_MONOTONE_PRUNED,
+        TDEAD_BIT, TEXP_BIT, TKEPT_BIT, TL_FOLLOW_GIVEUP,
     };
     use crate::bitboard::{bit, has, FULL};
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
@@ -34330,18 +34556,21 @@ mod final_15m_regression_tests {
     use crate::map::{dist, idx, NUM_CELLS};
     use crate::pcb::{
         clear_pcb_fast_cache, clear_pcb_feas_cache, pcb_feasible_cached_lookup, pcb_feasible_tri,
-        pcb_witness_completion_steps, PcbFeasVerdict, PcbWitnessSteps,
+        pcb_witness_completion_steps, take_pcb_witness_completion_solves, PcbFeasVerdict,
+        PcbWitnessSteps,
     };
     use crate::sat::Fix;
-    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::spells::{SpellId, SpellState, UnitDur, FULL_46_SPELL_MASK};
     use crate::steps::{
         set_lazy_witness_test_override, take_undecided, tl_exact_sat_fallback_count,
-        tl_finish_moves_fail_count, Stage, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE,
-        PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
+        tl_finish_moves_fail_count, PooledState, Stage, StepState, CS_DISP_BASE_CHOICE,
+        CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
+        SETTLE_SKIP_OR_RANDOM_CHOICE,
     };
     use crate::terrain_solve::clear_mask_state;
     use crate::turn::{
         move_dest_opt, offset_index, realize_pcb_turn, TurnSpec, NO_MOVE, TARGET_KILL, TARGET_STAY,
+        TARGET_UNSUMMON,
     };
     use crate::units::{TerrainKind, Unit, NECRO_BASIC, NECRO_MOUNTED, NUM_BUYABLE};
 
@@ -36919,5 +37148,512 @@ mod final_15m_regression_tests {
             "descending completion step must reach live PCB_DONE_CHOICE"
         );
         assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup0);
+    }
+
+    /// Regression for Wave-9 Part A1 (`pcb_witness_probe_bb` per-node cache in `follow_kid_inner`):
+    /// Repeated backtracks at the same `PostCombatBoard` node with unchanged `dead_necro_bb` must
+    /// NOT re-invoke `pcb_witness_completion_steps` (0 extra solver calls), while killing a Necro
+    /// kid (`dead_necro_bb` changes) DOES re-invoke it once.
+    #[test]
+    fn follow_kid_pcb_witness_probe_cached_per_node_until_dead_necro_changes() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+
+        let mut base = MinionsState::with_bid(0);
+        base.spells_enabled = true;
+        base.water = 0;
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.phase = PHASE_ATTACK;
+        base.side = 0;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.necros = [NECRO_BASIC, NECRO_BASIC];
+        base.money = [4, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 1;
+        base.spells = Some(Box::new(SpellState::empty_hands(
+            FULL_46_SPELL_MASK,
+            false,
+            0x9001_0001,
+        )));
+        let n0 = idx(3, 3);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let st0 = StepState::begin(&base, 0);
+        let st_pcb = if st0.stage == Stage::Fates {
+            st0.child(TARGET_STAY)
+        } else {
+            st0
+        };
+        assert_eq!(st_pcb.stage, Stage::PostCombatBoard);
+        let mut lat = Lattice::new(st_pcb).unwrap();
+        assert!(lat.prepare(0).unwrap());
+        let nk = lat.nodes[0].kids.len();
+        lat.feed_expand(
+            0,
+            &ExpandOut {
+                logits: vec![0.0; nk],
+                values: vec![0.5; nk],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+
+        let _ = take_pcb_witness_completion_solves();
+        let p1 = lat.follow_kid_inner(0, 1.5, 1, 0).unwrap().unwrap();
+        assert_eq!(
+            take_pcb_witness_completion_solves(),
+            1,
+            "first backtrack probe at node 0 must invoke pcb_witness_completion_steps once"
+        );
+        // Repeated backtracks (2, 3, 4) with UNCHANGED `dead_necro_bb` must invoke 0 times!
+        let _ = lat.follow_kid_inner(0, 1.5, 2, 0).unwrap().unwrap();
+        let _ = lat.follow_kid_inner(0, 1.5, 3, 0).unwrap().unwrap();
+        let _ = lat.follow_kid_inner(0, 1.5, 4, 0).unwrap().unwrap();
+        assert_eq!(
+            take_pcb_witness_completion_solves(),
+            0,
+            "repeated backtracks with unchanged dead_necro_bb must skip pcb_witness_completion_steps"
+        );
+
+        // Killing the picked Necro kid changes `dead_necro_bb`, triggering exactly 1 re-probe.
+        assert!(lat.nodes[0].kids[p1].choice >= PCB_NECRO_BASE_CHOICE);
+        lat.nodes[0].kids[p1].dead = true;
+        let p2 = lat.follow_kid_inner(0, 1.5, 5, 0).unwrap().unwrap();
+        assert_ne!(p2, p1);
+        assert_eq!(
+            take_pcb_witness_completion_solves(),
+            1,
+            "changing dead_necro_bb must trigger exactly 1 fresh pcb_witness_completion_steps probe"
+        );
+    }
+
+    /// Regression for Wave-9 Part B1 & B2:
+    /// 1. Pure-Rust `direct_spell_dp` `Witness` / `Refuted` hits set `FEV_SOURCE == 1` and charge
+    ///    `cur.follow_direct_dp` (cap `FOLLOW_DIRECT_DP_MAX = 512`), NOT `cur.fev[1]`/`cur.fev[3]`
+    ///    (`FOLLOW_SAT_MAX = 64`), so >64 pure-Rust DP resolutions cause ZERO follow give-ups!
+    /// 2. On a spell-assisted board where `try_solve_direct` escalates on a partial query (e.g.
+    ///    `midturn_unencoded` `repeat_spell = true`), `FEV_SOURCE == 2` avoids charging `cur.fev[5]`
+    ///    toward `FOLLOW_SAT_MAX`.
+    #[test]
+    fn follow_direct_spell_dp_hits_do_not_trip_follow_sat_max_giveup() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        let giveup0 = TL_FOLLOW_GIVEUP.with(Cell::get);
+
+        let mut base = MinionsState::with_bid(0);
+        base.spells_enabled = true;
+        base.water = 0;
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.phase = PHASE_ATTACK;
+        base.side = 0;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.necros = [NECRO_BASIC, NECRO_BASIC];
+        base.money = [0, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 0x9002_0001);
+        sp.mana = 2;
+        sp.cold_mut().hands[0][SpellId::Dismember.index()] = 1;
+        base.spells = Some(Box::new(sp));
+
+        let n0 = idx(1, 1);
+        let z0 = idx(3, 3);
+        let z1 = idx(4, 3);
+        let e0 = idx(3, 4);
+        let e1 = idx(5, 3);
+        let en = idx(8, 8);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[z0 as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[z1 as usize] = encode_cell(0, Unit::SKELETON);
+        base.cells[e0 as usize] = encode_cell(1, Unit::GHOST);
+        base.cells[e1 as usize] = encode_cell(1, Unit::GHOST);
+        base.cells[en as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let mut st = StepState::begin(&base, 0);
+        while st.stage == Stage::Fates {
+            let c = st.undecided()[0];
+            let fate = if c == e0 || c == e1 {
+                TARGET_KILL
+            } else {
+                TARGET_STAY
+            };
+            st = st.child(fate);
+        }
+        assert_eq!(st.stage, Stage::Moves);
+
+        let mut lat = Lattice::new(st).unwrap();
+        lat.follow_sat_only = true;
+        assert!(lat.prepare(0).unwrap());
+        let nk = lat.nodes[0].kids.len();
+        lat.feed_expand(
+            0,
+            &ExpandOut {
+                logits: vec![0.0; nk],
+                values: vec![0.5; nk],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+
+        // Run > FOLLOW_SAT_MAX (70) follow steps via `advance()` resetting `cur.at = 0` after each
+        // step: pure-Rust `direct_spell_dp` hits must charge `follow_direct_dp`, NEVER `fev[1]`/
+        // `fev[3]` (`FOLLOW_SAT_MAX = 64`), and must trigger ZERO give-ups!
+        let mut cur = Cursor::at(0, 0.0);
+        cur.follow = true;
+        for step in 0..(FOLLOW_SAT_MAX + 6) {
+            cur.at = 0;
+            cur.path.clear();
+            cur.step_lp.clear();
+            let need = lat.advance(&mut cur, 1.5).unwrap();
+            assert!(
+                !matches!(need, Need::Dead),
+                "step {step}: pure-Rust direct_spell_dp must not trip FOLLOW_SAT_MAX give-up"
+            );
+            assert_eq!(
+                FEV_SOURCE.with(Cell::get),
+                1,
+                "direct_spell_dp resolution must tag FEV_SOURCE=1"
+            );
+        }
+        assert_eq!(cur.fev[1] + cur.fev[2] + cur.fev[3] + cur.fev[5], 0);
+        assert_eq!(cur.follow_direct_dp, FOLLOW_SAT_MAX + 6);
+        assert!(cur.follow_direct_dp < FOLLOW_DIRECT_DP_MAX);
+        assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup0);
+        lat.abandon(&mut cur);
+
+        // Verify partial `EscalateToSat` (e.g., `repeat_spell = true` midturn_unencoded) does NOT
+        // charge `cur.fev[5]` toward `FOLLOW_SAT_MAX`.
+        let mut base_mid = base.clone();
+        base_mid.spells.as_mut().unwrap().repeat_spell = true;
+        base_mid.spells.as_mut().unwrap().mana = 0;
+        let mut st_mid = StepState::begin(&base_mid, 0);
+        while st_mid.stage == Stage::Fates {
+            let c = st_mid.undecided()[0];
+            let fate = if c == e0 || c == e1 {
+                TARGET_KILL
+            } else {
+                TARGET_STAY
+            };
+            st_mid = st_mid.child(fate);
+        }
+        if st_mid.stage == Stage::Moves && !st_mid.invalid {
+            let mut lat_mid = Lattice::new(st_mid).unwrap();
+            lat_mid.follow_sat_only = true;
+            if lat_mid.prepare(0).unwrap() {
+                let nkm = lat_mid.nodes[0].kids.len();
+                lat_mid.feed_expand(
+                    0,
+                    &ExpandOut {
+                        logits: vec![0.0; nkm],
+                        values: vec![0.5; nkm],
+                        value: 0.5,
+                        energy: 0.0,
+                        trunk: None,
+                    },
+                );
+                let mut cur_mid = Cursor::at(0, 0.0);
+                cur_mid.follow = true;
+                let need_mid = lat_mid.advance(&mut cur_mid, 1.5).unwrap();
+                assert!(!matches!(need_mid, Need::Dead));
+                assert_eq!(
+                    cur_mid.fev[5], 0,
+                    "partial spell/terrain EscalateToSat with no SAT call must not charge fev[5]"
+                );
+                lat_mid.abandon(&mut cur_mid);
+            }
+        }
+        assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup0);
+    }
+
+    /// Regression for Wave-9 Part B3 (`PickNecro` `FOLLOW_TAKEN_MAX = 32` graceful fallback):
+    /// Hitting `cur.fev[7] >= FOLLOW_TAKEN_MAX` on a duplicate taken `Kind::Sink` in `take_mode`
+    /// converts `cur.follow = false` (falling back cleanly to PUCT `select`) instead of aborting
+    /// as `Need::Dead` and logging a follow give-up!
+    #[test]
+    fn follow_taken_max_sink_falls_back_to_select_with_zero_giveups() {
+        let giveup0 = TL_FOLLOW_GIVEUP.with(Cell::get);
+        let mut pos = MinionsState::with_bid(0);
+        pos.necro_pick_pending[0] = true;
+        let st = StepState::begin(&pos, 0);
+        assert_eq!(st.stage, Stage::PickNecro);
+        let mut lat = Lattice::new(st).unwrap();
+        lat.take_mode = true;
+        assert!(lat.prepare(0).unwrap());
+        let nk = lat.nodes[0].kids.len();
+        assert!(nk >= 2, "PickNecro must offer >= 2 necromancer picks");
+        lat.feed_expand(
+            0,
+            &ExpandOut {
+                logits: vec![0.0; nk],
+                values: vec![0.5; nk],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        // Materialize kid 0 and kid 1 as taken sinks (`lp_n > 0` so arriving at either triggers
+        // `TAKE_ON_ARRIVAL`), keeping at least 1 untaken live kid when `nk >= 3` (or verifying
+        // `take_mode` still excludes already-taken sinks after `cur.follow` flips to `false`!).
+        let sink0 = lat.child(0, 0).unwrap();
+        assert_eq!(lat.nodes[sink0 as usize].kind, Kind::Sink);
+        lat.nodes[sink0 as usize].lp_n = 1;
+        let sink1 = lat.child(0, 1).unwrap();
+        assert_eq!(lat.nodes[sink1 as usize].kind, Kind::Sink);
+        lat.nodes[sink1 as usize].lp_n = 1;
+
+        // Place a follow cursor directly on duplicate taken sink0 with `fev[7] = FOLLOW_TAKEN_MAX - 1`:
+        // advancing increments `fev[7]` to `FOLLOW_TAKEN_MAX`, converts `cur.follow = false`,
+        // backtracks to root 0, excludes taken `sink1` via `take()` (NEVER returning a duplicate
+        // taken sink!), and selects a live untaken PickNecro kid with 0 give-ups!
+        let mut cur = Cursor::at(0, 0.0);
+        cur.follow = true;
+        cur.fev[7] = FOLLOW_TAKEN_MAX - 1;
+        cur.push_step(0, 0, lat.nodes[0].kids[0].logp);
+        cur.at = sink0;
+        let need = lat.advance(&mut cur, 1.5).unwrap();
+        assert!(
+            !cur.follow,
+            "hitting FOLLOW_TAKEN_MAX must convert cur.follow to false"
+        );
+        assert_eq!(cur.fev[7], FOLLOW_TAKEN_MAX);
+        assert_eq!(
+            lat.nodes[sink0 as usize].kind,
+            Kind::Dead,
+            "sink0 must be taken/excluded"
+        );
+        // Must NEVER return an already-taken sink (`sink0` or `sink1`)!
+        if let Need::Value(v_id) = need {
+            assert_ne!(v_id, sink0, "fallback must never return taken sink0");
+            assert_ne!(v_id, sink1, "fallback must never return taken sink1");
+            assert_eq!(lat.nodes[v_id as usize].lp_n, 0, "returned sink must be untaken");
+        }
+        assert_eq!(
+            TL_FOLLOW_GIVEUP.with(Cell::get),
+            giveup0,
+            "FOLLOW_TAKEN_MAX fallback must record 0 follow give-ups"
+        );
+        lat.abandon(&mut cur);
+        assert_eq!(lat.vl_total(), 0);
+    }
+
+    /// Regression for Opus `#369` W5 guardrail on bottom-of-`Stage::Moves` SAT branch:
+    /// On a spell-assisted board with an active enemy W5 trigger (`SoulCatcher` on a persistent
+    /// `Ghost` declared `TARGET_UNSUMMON`, where `TurnSat` refutes because W5 triggers are not
+    /// fully encoded in SAT, while `attack_part_combat_only_fast` succeeds!), bottom-of-`Moves`
+    /// `follow_kid_inner` MUST NEVER mark the legal kid `Exact::Impossible` / dead!
+    #[test]
+    fn follow_kid_bottom_of_moves_w5_trigger_never_falsely_refutes_legal_kid() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        let mut base = MinionsState::with_bid(0);
+        base.spells_enabled = true;
+        base.water = 0;
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.phase = PHASE_ATTACK;
+        base.side = 0;
+        base.turn = 4;
+        base.spawn_locked = true;
+        base.necros = [NECRO_BASIC, NECRO_BASIC];
+        base.money = [0, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 0x9003_0001);
+        sp.mana = 2;
+        sp.cold_mut().hands[0][SpellId::Dismember.index()] = 1;
+        let e_ghost = idx(3, 4);
+        let f_skel = idx(3, 3);
+        base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[f_skel as usize] = encode_cell(0, Unit::SKELETON);
+        base.cells[e_ghost as usize] = encode_cell(1, Unit::GHOST);
+        base.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut dur = UnitDur::EMPTY;
+        dur.apply_spell(&base.stats_for(1, Unit::GHOST), SpellId::SoulCatcher);
+        sp.unit_durs[e_ghost as usize] = dur;
+        sp.refresh_has_any_dur();
+        base.spells = Some(Box::new(sp));
+        assert!(base.has_any_enemy_w5_trigger());
+        assert!(base.can_enemy_have_unsummon_fate(e_ghost));
+
+        let mut st = StepState::begin(&base, 0);
+        while st.stage == Stage::Fates {
+            let c = st.undecided()[0];
+            let fate = if c == e_ghost {
+                TARGET_UNSUMMON
+            } else {
+                TARGET_STAY
+            };
+            st = st.child(fate);
+        }
+        assert_eq!(st.stage, Stage::Moves);
+
+        let mut lat = Lattice::new(st).unwrap();
+        lat.follow_sat_only = true;
+        assert!(lat.prepare(0).unwrap());
+        let nk = lat.nodes[0].kids.len();
+        // Force highest prior on Skeleton staying adjacent to `e_ghost` (`choice == 0`), which is
+        // the bottom-of-`Stage::Moves` legal move that realizes `TARGET_UNSUMMON` via `SoulCatcher`.
+        let mut logits = vec![-5.0f32; nk];
+        let stay_k = lat.nodes[0]
+            .kids
+            .iter()
+            .position(|k| k.cell == f_skel && k.choice == 0)
+            .expect("must have Skeleton stay kid");
+        logits[stay_k] = 10.0;
+        lat.feed_expand(
+            0,
+            &ExpandOut {
+                logits,
+                values: vec![0.5; nk],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        let picked = lat.follow_kid_inner(0, 1.5, 0, 0).unwrap();
+        assert_eq!(
+            picked,
+            Some(stay_k),
+            "W5 SoulCatcher legal stay move must not be falsely refuted by TurnSat"
+        );
+        assert!(
+            !lat.nodes[0].kids[stay_k].dead,
+            "legal W5 stay kid must remain alive"
+        );
+    }
+
+    /// Regression for `#376`/`#377`/`#378`/`#379` (`Stage::CombatSpells` self-loop elimination):
+    /// 1. On the exact `Trap` + undamaged `def=2` Skeleton + `def=4` Ghost `Stage::CombatSpells`
+    ///    board, materializing EVERY kid produces 0 self-loops (`kid.node != p`) and `0` errors.
+    /// 2. Both `make_child` (when an injected invalid `CombatSpells` disp kid fails to apply) and
+    ///    `child_done` (when a synthetic `ChildNode` carries an identical key/state to parent `p`)
+    ///    drop ONLY that kid edge (`no_nogood = true`), keeping parent `p` alive with `0` self-loops
+    ///    and never recording `p`'s key in `nogoods`.
+    #[test]
+    fn combat_spells_trap_zero_self_loops_and_make_child_child_done_guard() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        let mut base = MinionsState::with_bid(0);
+        base.spells_enabled = true;
+        base.water = 0;
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.phase = PHASE_ATTACK;
+        base.side = 0;
+        base.turn = 4;
+        base.spawn_locked = true;
+        base.necros = [NECRO_BASIC, NECRO_BASIC];
+        base.money = [0, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 0x9004_0001);
+        sp.mana = 3;
+        sp.cold_mut().hands[0][SpellId::Trap.index()] = 1;
+        base.spells = Some(Box::new(sp));
+        let f_z = idx(3, 3);
+        let e_sk = idx(3, 4);
+        let e_gh = idx(2, 3);
+        base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[f_z as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[e_sk as usize] = encode_cell(1, Unit::SKELETON);
+        base.cells[e_gh as usize] = encode_cell(1, Unit::GHOST);
+        base.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let mut st = StepState::begin(&base, 0);
+        while st.stage == Stage::Fates {
+            st = st.child(TARGET_STAY);
+        }
+        while st.stage == Stage::Moves {
+            st = st.child(0);
+        }
+        assert_eq!(st.stage, Stage::CombatSpells);
+
+        let mut lat = Lattice::new(st).unwrap();
+        assert!(lat.prepare(0).unwrap());
+        let nk = lat.nodes[0].kids.len();
+        assert!(nk >= 2);
+        // 1. Every prepared kid of `Stage::CombatSpells` must materialize cleanly with 0 self-loops!
+        for k in 0..nk {
+            let cid = lat.child(0, k).unwrap();
+            assert_ne!(cid, 0, "CombatSpells kid {k} must never self-loop to parent 0");
+            assert_ne!(
+                lat.nodes[cid as usize].kind,
+                Kind::Dead,
+                "prepared CombatSpells kid {k} must not be dead"
+            );
+        }
+
+        // 2. Inject an unapplicable `CombatSpells` disp kid on `e_sk` and test `make_child` directly:
+        //    only that kid edge is dropped, parent 0 stays alive, 0 self-loops, 0 nogoods!
+        let mut lat2 = Lattice::new(lat.start.clone()).unwrap();
+        assert!(lat2.prepare(0).unwrap());
+        let bad_k = offset_index(e_sk, idx(3, 5)).expect("adj offset");
+        let mut bogus_kid = lat2.nodes[0].kids[0];
+        bogus_kid.choice = CS_DISP_BASE_CHOICE + bad_k;
+        bogus_kid.cell = e_sk;
+        bogus_kid.node = NONE;
+        bogus_kid.dead = false;
+        let bogus_idx = lat2.nodes[0].kids.len();
+        lat2.nodes[0].kids.push(&mut lat2.arena, bogus_kid);
+        let ng0 = lat2.nogoods.len();
+        let cid_bad = lat2.child(0, bogus_idx).unwrap();
+        assert_ne!(cid_bad, 0, "make_child must never return self-loop parent 0");
+        assert!(
+            lat2.nodes[0].kids[bogus_idx].dead,
+            "make_child must drop only the invalid/self-loop kid edge"
+        );
+        assert_eq!(
+            lat2.nodes[0].kind,
+            Kind::Inner,
+            "parent 0 must remain alive via its other kids"
+        );
+        assert_eq!(
+            lat2.nogoods.len(),
+            ng0,
+            "self-loop/invalid kid drop must never poison nogoods with parent 0's key"
+        );
+
+        // 3. Test `child_done` synthetic self-loop guard (`existing == Some(p)`):
+        //    feeding a `ChildNode` with the EXACT `(key, state)` of parent 0 must drop ONLY that
+        //    kid edge (with `no_nogood = true`), never attach `0 -> 0`, and keep parent 0 alive!
+        let sync_idx = lat2.nodes[0].kids.len();
+        lat2.nodes[0].kids.push(&mut lat2.arena, bogus_kid);
+        let self_cn = ChildNode {
+            key: lat2.nodes[0].key,
+            st: PooledState::new(lat2.nodes[0].state().clone()),
+            kind: Kind::Inner,
+            value: None,
+            terminal: false,
+            pcb_exact_infeas: false,
+            parent_pcb_ctx_id: 0,
+            parent_pcb_necro_move: NO_MOVE,
+        };
+        lat2.child_done(0, sync_idx as u16, Ok(self_cn)).unwrap();
+        let linked = lat2.nodes[0].kids[sync_idx].node;
+        assert_ne!(linked, 0, "child_done must never attach self-loop 0 -> 0");
+        assert!(
+            lat2.nodes[0].kids[sync_idx].dead,
+            "child_done self-loop guard must drop only the self-loop kid edge"
+        );
+        assert_eq!(
+            lat2.nodes[0].kind,
+            Kind::Inner,
+            "child_done self-loop guard must keep parent 0 alive"
+        );
+        assert_eq!(
+            lat2.nogoods.len(),
+            ng0,
+            "child_done self-loop guard must never record parent 0's key as a nogood"
+        );
     }
 }

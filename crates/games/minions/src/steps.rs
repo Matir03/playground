@@ -73,10 +73,10 @@ use crate::direct_spell_dp::{
 use crate::map::{cell_name, dist, rot, NECRO_START, NO_CELL, NUM_CELLS};
 use crate::pcb::{
     pcb_enumerate_pareto, pcb_fast_cache_accepts_necro, pcb_fast_cache_accepts_spawn,
-    pcb_fast_cache_insert, pcb_feasible, pcb_feasible_cached_lookup, pcb_feasible_complete_checked,
-    pcb_feasible_complete_checked_with_witness, pcb_partial_witness, pcb_realize_to_moves,
-    PcbCtx, PcbFastAccept, PcbFastWitness, PcbFeasVerdict, PcbRealization, CAT3_FAR, CAT3_LESSER,
-    CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
+    pcb_fast_cache_insert, pcb_fast_cache_lookup, pcb_feasible, pcb_feasible_cached_lookup,
+    pcb_feasible_complete_checked, pcb_feasible_complete_checked_with_witness, pcb_partial_witness,
+    pcb_realize_to_moves, PcbCtx, PcbFastAccept, PcbFastWitness, PcbFeasVerdict, PcbRealization,
+    CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
 };
 use crate::sat::{
     enumerate_combat_pareto, has_combat_spells, has_disp_spells, pure_sat_complete,
@@ -5368,6 +5368,54 @@ impl StepState {
         best.map(|(_, f, ed)| (f, ed))
     }
 
+    /// Apply a non-lethal Keep -> Chip attack onto undamaged enemy `src` in place (`#1618 M4.2`),
+    /// returning the chipper cell if a legal chip was applied. Shared by `spell_options_mode` and
+    /// `apply_spell_choice_with_fast` so pre-disp chipping and `cheapest_cat2a_for_disp` stay 100%
+    /// identical (e.g., preventing `Trap` lethality mismatch on `def == 2` enemies).
+    fn try_apply_keep_chip(
+        post_m: &mut MinionsState,
+        src: u8,
+        combat_alive: Bb,
+        used_chippers: Bb,
+    ) -> Option<u8> {
+        if post_m.damage_on(src) != 0 {
+            return None;
+        }
+        let mut chipped_by: Option<u8> = None;
+        if post_m.unit_dur_at(src).absorb_count() > 0 {
+            if let Some(mvs) = Minions::apply_doom_chips_in_place(post_m, &[src]) {
+                for mv in mvs {
+                    match mv {
+                        MinionsMove::Attack { from, .. }
+                        | MinionsMove::AttackSplit { from, .. } => {
+                            chipped_by = Some(from);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else if let Some((chipper, exp_dmg)) =
+            Self::find_best_keep_chipper(post_m, src, combat_alive, used_chippers)
+        {
+            let mv = match exp_dmg {
+                Some(d) => MinionsMove::AttackSplit {
+                    from: chipper,
+                    to: src,
+                    dmg: d,
+                },
+                None => MinionsMove::Attack {
+                    from: chipper,
+                    to: src,
+                },
+            };
+            if Minions::is_legal(post_m, &mv) {
+                *post_m = Minions::apply(post_m, &mv);
+                chipped_by = Some(chipper);
+            }
+        }
+        chipped_by
+    }
+
     /// Pick the minimum-`Phi` legal Cat 2a spell for a single non-lethal displacement of `enemy_cell`
     /// at distance `step_dist` (`1` or `2`), respecting `Trap` non-lethality (`#1618 M5`).
     fn cheapest_cat2a_for_disp(
@@ -6987,23 +7035,54 @@ impl StepState {
                         if post.stats_for(1, eu).necromancer {
                             continue;
                         }
-                        if post.damage_on(e) == 0
-                            && Self::find_best_keep_chipper(post, e, combat_alive, used_chippers)
+                        // When `e` is currently undamaged, simulate the exact Keep -> Chip step
+                        // first so `cheapest_cat2a_for_disp` (notably `Trap` non-lethality!) and
+                        // enterability checks run on the exact post-chip state as
+                        // `apply_spell_choice_with_fast`.
+                        let mut post_chipped_opt: Option<MinionsState> = None;
+                        let mut ctx_chipped_opt: Option<SpellEvalCtx> = None;
+                        if post.damage_on(e) == 0 {
+                            if Self::find_best_keep_chipper(post, e, combat_alive, used_chippers)
                                 .is_none()
-                        {
-                            continue;
+                            {
+                                continue;
+                            }
+                            let mut pc = post.clone();
+                            Self::try_apply_keep_chip(&mut pc, e, combat_alive, used_chippers);
+                            if pc.damage_on(e) == 0 {
+                                continue;
+                            }
+                            let Some(cc) =
+                                self.eval_spell_ctx(&pc, &self.spec.spells, false, extra_phi_drop)
+                            else {
+                                continue;
+                            };
+                            post_chipped_opt = Some(pc);
+                            ctx_chipped_opt = Some(cc);
                         }
-                        let can_d1 =
-                            Self::cheapest_cat2a_for_disp(post, &ctx, e, 1, extra_phi_drop)
-                                .is_some();
-                        let can_d2 =
-                            Self::cheapest_cat2a_for_disp(post, &ctx, e, 2, extra_phi_drop)
-                                .is_some();
+                        let disp_post = post_chipped_opt.as_ref().unwrap_or(post);
+                        let disp_ctx = ctx_chipped_opt.as_ref().unwrap_or(&ctx);
+                        let can_d1 = Self::cheapest_cat2a_for_disp(
+                            disp_post,
+                            disp_ctx,
+                            e,
+                            1,
+                            extra_phi_drop,
+                        )
+                        .is_some();
+                        let can_d2 = Self::cheapest_cat2a_for_disp(
+                            disp_post,
+                            disp_ctx,
+                            e,
+                            2,
+                            extra_phi_drop,
+                        )
+                        .is_some();
                         if !can_d1 && !can_d2 {
                             continue;
                         }
-                        let est = post.effective_stats_at(e);
-                        let blk = post.blocked_enter_bb_for_stats(&est);
+                        let est = disp_post.effective_stats_at(e);
+                        let blk = disp_post.blocked_enter_bb_for_stats(&est);
                         let orig = self
                             .cs_state
                             .as_deref()
@@ -7018,7 +7097,10 @@ impl StepState {
                             .map_or(bit(e), |cs| cs.trail[orig as usize]);
                         for k in 1..N_OFFSETS as u8 {
                             let dst = MOVE_DEST[e as usize][k as usize];
-                            if dst == NO_CELL || has(trail, dst) || post.cells[dst as usize] != 0 {
+                            if dst == NO_CELL
+                                || has(trail, dst)
+                                || disp_post.cells[dst as usize] != 0
+                            {
                                 continue;
                             }
                             let d_step = dist(e, dst);
@@ -7733,19 +7815,27 @@ impl StepState {
                 if choice == CS_DONE_CHOICE {
                     self.finish_combat_spells(lazy_next);
                 } else if choice == CS_NORMALIZE_CHOICE {
+                    let mut applied = false;
                     if let Some(post_arc) = self.post.as_mut() {
                         let post = Arc::make_mut(post_arc);
                         if let Some(kind) = post.terrain_at(cell) {
                             let op = TerrainOp::new(kind, TERRAIN_OP_NORMALIZE, cell, NO_CELL);
-                            let _ = self.spec.spells.push_cs_terrain_op(op);
-                            if let Some(sp) = post.spells.as_deref_mut() {
-                                sp.terrains[kind as usize] = NO_CELL;
+                            if self.spec.spells.push_cs_terrain_op(op) {
+                                if let Some(sp) = post.spells.as_deref_mut() {
+                                    sp.terrains[kind as usize] = NO_CELL;
+                                }
+                                applied = true;
                             }
                         }
+                    }
+                    if !applied {
+                        self.invalid = true;
+                        return;
                     }
                 } else if (CS_RELOCATE_BASE_CHOICE..CS_RELOCATE_BASE_CHOICE + NUM_TERRAINS as u8)
                     .contains(&choice)
                 {
+                    let mut applied = false;
                     let ti = (choice - CS_RELOCATE_BASE_CHOICE) as usize;
                     let kind = TerrainKind::ALL[ti];
                     let extra_phi = self.pcb_extra_phi_drop();
@@ -7805,13 +7895,19 @@ impl StepState {
                                             sp.terrains[ti] = cell;
                                         }
                                     }
+                                    applied = true;
                                 }
                             }
                         }
                     }
+                    if !applied {
+                        self.invalid = true;
+                        return;
+                    }
                 } else if choice > CS_DISP_BASE_CHOICE
                     && ((choice - CS_DISP_BASE_CHOICE) as usize) < N_OFFSETS
                 {
+                    let mut applied = false;
                     let k = choice - CS_DISP_BASE_CHOICE;
                     let src = cell;
                     if (src as usize) < NUM_CELLS {
@@ -7823,52 +7919,16 @@ impl StepState {
                                 .as_deref()
                                 .map_or((0, 0), |cs| (cs.combat_units_alive, cs.used_chippers));
                             // 1. Keep -> Chip if enemy is currently undamaged (`#1618 M4.2`).
-                            let mut chipped_by: Option<u8> = None;
-                            if let Some(post_arc) = self.post.as_mut() {
+                            let chipped_by = self.post.as_mut().and_then(|post_arc| {
                                 let post_m = Arc::make_mut(post_arc);
-                                if post_m.damage_on(src) == 0 {
-                                    if post_m.unit_dur_at(src).absorb_count() > 0 {
-                                        if let Some(mvs) =
-                                            Minions::apply_doom_chips_in_place(post_m, &[src])
-                                        {
-                                            for mv in mvs {
-                                                match mv {
-                                                    MinionsMove::Attack { from, .. }
-                                                    | MinionsMove::AttackSplit { from, .. } => {
-                                                        chipped_by = Some(from);
-                                                    }
-                                                    _ => {}
-                                                }
-                                            }
-                                        }
-                                    } else if let Some((chipper, exp_dmg)) =
-                                        Self::find_best_keep_chipper(
-                                            post_m,
-                                            src,
-                                            combat_alive,
-                                            used_chippers,
-                                        )
-                                    {
-                                        let mv = match exp_dmg {
-                                            Some(d) => MinionsMove::AttackSplit {
-                                                from: chipper,
-                                                to: src,
-                                                dmg: d,
-                                            },
-                                            None => MinionsMove::Attack {
-                                                from: chipper,
-                                                to: src,
-                                            },
-                                        };
-                                        if Minions::is_legal(post_m, &mv) {
-                                            *post_m = Minions::apply(post_m, &mv);
-                                            chipped_by = Some(chipper);
-                                        }
-                                    }
-                                }
-                            }
-                            // 2. Pick optimistic minimum-`Phi` Cat 2a card (`#1618 M5`).
+                                Self::try_apply_keep_chip(post_m, src, combat_alive, used_chippers)
+                            });
+                            // 2. Pick optimistic minimum-`Phi` Cat 2a card (`#1618 M5`), requiring
+                            //    `damage_on(src) > 0` after any Keep -> Chip step.
                             let chosen_card = self.post.as_deref().and_then(|p| {
+                                if p.damage_on(src) == 0 {
+                                    return None;
+                                }
                                 let ctx =
                                     self.eval_spell_ctx(p, &self.spec.spells, false, extra_phi)?;
                                 Self::cheapest_cat2a_for_disp(
@@ -7880,48 +7940,58 @@ impl StepState {
                                 )
                             });
                             if let Some(sid) = chosen_card {
-                                let ci = sid.index() - SpellId::Stumble.index();
-                                self.spec.spells.cat2a_cards[ci] =
-                                    self.spec.spells.cat2a_cards[ci].saturating_add(1);
-                                let _ = self.spec.spells.push_disp(EnemyDisp::new(src, dst));
-                                // 3. Check Hook (f2) `WingClip` transition (`plain -> terrain`, `#1618 M3.3`)
-                                //    and displace enemy in place on `self.post`.
-                                let mut plain_to_terr = false;
-                                let mut dmg_after = 0u16;
-                                if let Some(post_arc) = self.post.as_mut() {
-                                    let post_m = Arc::make_mut(post_arc);
-                                    plain_to_terr = !has(post_m.water, src)
-                                        && post_m.terrain_at(src).is_none()
-                                        && post_m.terrain_at(dst).is_some();
-                                    dmg_after = post_m.damage_on(src);
-                                    post_m.displace_enemy_in_place(src as usize, dst as usize);
-                                }
-                                if let Some(cs_arc) = self.cs_state.as_mut() {
-                                    let cs = Arc::make_mut(cs_arc);
-                                    if let Some(f) = chipped_by {
-                                        cs.used_chippers |= bit(f);
+                                if self.spec.spells.push_disp(EnemyDisp::new(src, dst)) {
+                                    let ci = sid.index() - SpellId::Stumble.index();
+                                    self.spec.spells.cat2a_cards[ci] =
+                                        self.spec.spells.cat2a_cards[ci].saturating_add(1);
+                                    // 3. Check Hook (f2) `WingClip` transition (`plain -> terrain`, `#1618 M3.3`)
+                                    //    and displace enemy in place on `self.post`.
+                                    let mut plain_to_terr = false;
+                                    let mut dmg_after = 0u16;
+                                    if let Some(post_arc) = self.post.as_mut() {
+                                        let post_m = Arc::make_mut(post_arc);
+                                        plain_to_terr = !has(post_m.water, src)
+                                            && post_m.terrain_at(src).is_none()
+                                            && post_m.terrain_at(dst).is_some();
+                                        dmg_after = post_m.damage_on(src);
+                                        post_m.displace_enemy_in_place(src as usize, dst as usize);
                                     }
-                                    let orig = if cs.orig_of[src as usize] != NO_CELL {
-                                        cs.orig_of[src as usize]
-                                    } else {
-                                        src
-                                    };
-                                    cs.orig_of[src as usize] = NO_CELL;
-                                    cs.orig_of[dst as usize] = orig;
-                                    cs.trail[orig as usize] |= bit(dst);
-                                    if chipped_by.is_some() || cs.dmg_after_chip[orig as usize] == 0
-                                    {
-                                        cs.dmg_after_chip[orig as usize] = dmg_after;
+                                    if let Some(cs_arc) = self.cs_state.as_mut() {
+                                        let cs = Arc::make_mut(cs_arc);
+                                        if let Some(f) = chipped_by {
+                                            cs.used_chippers |= bit(f);
+                                        }
+                                        let orig = if cs.orig_of[src as usize] != NO_CELL {
+                                            cs.orig_of[src as usize]
+                                        } else {
+                                            src
+                                        };
+                                        cs.orig_of[src as usize] = NO_CELL;
+                                        cs.orig_of[dst as usize] = orig;
+                                        cs.trail[orig as usize] |= bit(dst);
+                                        if chipped_by.is_some()
+                                            || cs.dmg_after_chip[orig as usize] == 0
+                                        {
+                                            cs.dmg_after_chip[orig as usize] = dmg_after;
+                                        }
+                                        let was_f2 = has(cs.hook_f2_eligible, src);
+                                        cs.hook_f2_eligible &= !bit(src);
+                                        if plain_to_terr || was_f2 {
+                                            cs.hook_f2_eligible |= bit(dst);
+                                        }
                                     }
-                                    let was_f2 = has(cs.hook_f2_eligible, src);
-                                    cs.hook_f2_eligible &= !bit(src);
-                                    if plain_to_terr || was_f2 {
-                                        cs.hook_f2_eligible |= bit(dst);
-                                    }
+                                    applied = true;
                                 }
                             }
                         }
                     }
+                    if !applied {
+                        self.invalid = true;
+                        return;
+                    }
+                } else {
+                    self.invalid = true;
+                    return;
                 }
             }
             Stage::PostCombatBoard => {
@@ -7934,26 +8004,35 @@ impl StepState {
                     && !self.invalid
                     && self.stage == Stage::PostCombatBoard
                     && choice != PCB_DONE_CHOICE
-                    && !fast_accepted
                 {
                     let Some(ctx) = self.pcb_ctx.as_deref() else {
                         self.invalid = true;
                         return;
                     };
                     let nm = self.pcb_necro_move();
-                    match pcb_feasible_cached_lookup(ctx, nm, &self.spec.spawns, false) {
-                        Some(PcbFeasVerdict::Feasible) => {}
-                        Some(PcbFeasVerdict::Infeasible | PcbFeasVerdict::Capped) => {
-                            self.invalid = true;
-                            return;
-                        }
-                        None => {
-                            let wit = pcb_partial_witness(ctx, nm, &self.spec.spawns);
-                            if !wit.has_witness {
+                    if fast_accepted {
+                        precomputed_pcb_witness =
+                            pcb_fast_cache_lookup(ctx, nm, &self.spec.spawns)
+                                .map(|fa| fa.to_witness());
+                    } else {
+                        match pcb_feasible_cached_lookup(ctx, nm, &self.spec.spawns, false) {
+                            Some(PcbFeasVerdict::Feasible) => {
+                                precomputed_pcb_witness =
+                                    pcb_fast_cache_lookup(ctx, nm, &self.spec.spawns)
+                                        .map(|fa| fa.to_witness());
+                            }
+                            Some(PcbFeasVerdict::Infeasible | PcbFeasVerdict::Capped) => {
                                 self.invalid = true;
                                 return;
                             }
-                            precomputed_pcb_witness = Some(wit);
+                            None => {
+                                let wit = pcb_partial_witness(ctx, nm, &self.spec.spawns);
+                                if !wit.has_witness {
+                                    self.invalid = true;
+                                    return;
+                                }
+                                precomputed_pcb_witness = Some(wit);
+                            }
                         }
                     }
                 }
@@ -7965,41 +8044,68 @@ impl StepState {
                     let spell = SpellId::from_u8(27 + (choice - 1)).expect("cat4a spell");
                     let ok = self.spec.spells.push_dur(DurCast::new(spell, cell));
                     debug_assert!(ok, "EndDurations exceeded MAX_DUR_CASTS");
+                    if !ok {
+                        self.invalid = true;
+                        return;
+                    }
                 } else if choice == END_DUR_DRAIN_CHOICE {
                     let ok = self
                         .spec
                         .spells
                         .push_dur(DurCast::new(SpellId::Drain, NO_CELL));
                     debug_assert!(ok, "EndDurations exceeded MAX_DUR_CASTS");
+                    if !ok {
+                        self.invalid = true;
+                        return;
+                    }
                 } else if (END_DUR_W5_BASE_CHOICE..END_DUR_W5_BASE_CHOICE + 5).contains(&choice) {
                     let spell =
                         SpellId::from_u8(38 + (choice - END_DUR_W5_BASE_CHOICE)).expect("w5 spell");
                     let ok = self.spec.spells.push_dur(DurCast::new(spell, cell));
                     debug_assert!(ok, "EndDurations exceeded MAX_DUR_CASTS");
+                    if !ok {
+                        self.invalid = true;
+                        return;
+                    }
                 } else if choice == END_DUR_BLOCKADE_CHOICE {
                     let ok = self
                         .spec
                         .spells
                         .push_dur(DurCast::new(SpellId::Blockade, cell));
                     debug_assert!(ok, "EndDurations exceeded MAX_DUR_CASTS");
+                    if !ok {
+                        self.invalid = true;
+                        return;
+                    }
                 } else if choice == END_DUR_DOOM_CHOICE {
                     let ok = self
                         .spec
                         .spells
                         .push_dur(DurCast::new(SpellId::ImpendingDoom, cell));
                     debug_assert!(ok, "EndDurations exceeded MAX_DUR_CASTS");
+                    if !ok {
+                        self.invalid = true;
+                        return;
+                    }
                 } else if choice == END_DUR_NORMALIZE_CHOICE {
+                    let mut applied = false;
                     if let Some(post) = self.post.as_deref() {
                         if let Some(kind) = post.terrain_at(cell) {
                             let op = TerrainOp::new(kind, TERRAIN_OP_NORMALIZE, cell, NO_CELL);
                             let ok = self.spec.spells.push_end_terrain_op(op);
                             debug_assert!(ok, "EndDurations exceeded MAX_END_TERRAIN_OPS");
+                            applied = ok;
                         }
+                    }
+                    if !applied {
+                        self.invalid = true;
+                        return;
                     }
                 } else if (END_DUR_TERRAIN_BASE_CHOICE
                     ..END_DUR_TERRAIN_BASE_CHOICE + NUM_TERRAINS as u8)
                     .contains(&choice)
                 {
+                    let mut applied = false;
                     let ti = (choice - END_DUR_TERRAIN_BASE_CHOICE) as usize;
                     let kind = TerrainKind::ALL[ti];
                     let extra_phi = self.pcb_extra_phi_drop();
@@ -8049,18 +8155,27 @@ impl StepState {
                             if let Some(src) = pareto.primary {
                                 let op_idx = self.spec.spells.n_end_terrain as usize;
                                 let op = TerrainOp::new(kind, src.op, cell, src.anchor);
-                                if self.spec.spells.push_end_terrain_op(op)
-                                    && pareto.alt_terraform.is_some()
-                                    && op_idx < MAX_END_TERRAIN_OPS
-                                {
-                                    let cs_arc = self.cs_state.get_or_insert_with(|| {
-                                        Arc::new(CsState::from_post_combat(post, 0))
-                                    });
-                                    Arc::make_mut(cs_arc).end_tf_alt_mask |= 1u8 << op_idx;
+                                if self.spec.spells.push_end_terrain_op(op) {
+                                    if pareto.alt_terraform.is_some()
+                                        && op_idx < MAX_END_TERRAIN_OPS
+                                    {
+                                        let cs_arc = self.cs_state.get_or_insert_with(|| {
+                                            Arc::new(CsState::from_post_combat(post, 0))
+                                        });
+                                        Arc::make_mut(cs_arc).end_tf_alt_mask |= 1u8 << op_idx;
+                                    }
+                                    applied = true;
                                 }
                             }
                         }
                     }
+                    if !applied {
+                        self.invalid = true;
+                        return;
+                    }
+                } else {
+                    self.invalid = true;
+                    return;
                 }
             }
             Stage::CardSettlement => match self.spell_phase {
@@ -8079,6 +8194,9 @@ impl StepState {
                                 let cs = Arc::make_mut(cs_arc);
                                 cs.terr_alt_committed[sid - 15] =
                                     cs.terr_alt_committed[sid - 15].saturating_add(1);
+                            } else {
+                                self.invalid = true;
+                                return;
                             }
                         } else if (20..27).contains(&sid) {
                             self.spec.spells.pcb_cards[sid - 20] =
@@ -8086,6 +8204,9 @@ impl StepState {
                         } else if sid == SpellId::Repeat.index() {
                             self.spec.spells.repeat_spent =
                                 self.spec.spells.repeat_spent.saturating_add(1);
+                        } else {
+                            self.invalid = true;
+                            return;
                         }
                     } else if choice == SETTLE_SKIP_OR_RANDOM_CHOICE {
                         let committed = self.committed_alt_counts();
@@ -8105,6 +8226,9 @@ impl StepState {
                         } else {
                             self.invalid = true;
                         }
+                    } else {
+                        self.invalid = true;
+                        return;
                     }
                 }
                 SPELL_PHASE_S1_WELL => {
@@ -8116,10 +8240,18 @@ impl StepState {
                         self.spec.spells.settle_random = 1;
                         self.spell_phase = SPELL_PHASE_S3_OFFER;
                     } else if choice == SETTLE_DISCARD_CHOICE {
-                        if let Some(spell) = SpellId::from_u8(cell) {
+                        let applied = SpellId::from_u8(cell).is_some_and(|spell| {
                             let ok = self.spec.spells.push_discard(spell);
                             debug_assert!(ok, "CardSettlement exceeded MAX_VOLUNTARY_DISCARDS");
+                            ok
+                        });
+                        if !applied {
+                            self.invalid = true;
+                            return;
                         }
+                    } else {
+                        self.invalid = true;
+                        return;
                     }
                 }
                 SPELL_PHASE_S3_OFFER => {
@@ -8135,9 +8267,15 @@ impl StepState {
                             _ => 1,
                         };
                         self.spell_phase = SPELL_PHASE_DONE;
+                    } else {
+                        self.invalid = true;
+                        return;
                     }
                 }
-                _ => {}
+                _ => {
+                    self.invalid = true;
+                    return;
+                }
             },
             _ => {}
         }
@@ -25911,7 +26049,10 @@ mod spells_wave3456_tests {
     use crate::bitboard::{bit, cells, has};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NO_CELL, NUM_CELLS};
-    use crate::pcb::{pcb_feasible, pcb_feasible_complete_checked, CAT3_RETREAT};
+    use crate::pcb::{
+        clear_pcb_fast_cache, clear_pcb_feas_cache, pcb_fast_cache_insert, pcb_feasible,
+        pcb_feasible_complete_checked, CAT3_RETREAT,
+    };
     use crate::sat::{
         clear_sat_lru_caches, enumerate_combat_pareto, sat_solver_builds, spell_sat_complete,
         verify as sat_verify, Fix, SatResult, TurnSat,
@@ -26308,10 +26449,12 @@ mod spells_wave3456_tests {
             st_mwk = st_mwk.spell_child(PCB_DONE_CHOICE, 0);
         }
         let undying_ch = END_DUR_W5_BASE_CHOICE + (SpellId::Undying as u8 - 38);
-        let st_mwk_s0 = st_mwk
+        let mut st_mwk_s0 = st_mwk
             .spell_child(undying_ch, idx(1, 0))
-            .spell_child(undying_ch, idx(0, 1))
-            .spell_child(END_DUR_DONE_CHOICE, 0);
+            .spell_child(undying_ch, idx(0, 1));
+        if st_mwk_s0.stage == Stage::EndDurations {
+            st_mwk_s0 = st_mwk_s0.spell_child(END_DUR_DONE_CHOICE, 0);
+        }
         assert_eq!(st_mwk_s0.stage, Stage::CardSettlement);
         assert_eq!(st_mwk_s0.spell_phase, SPELL_PHASE_S0_ALT_CARD);
         let sink_rmwk = st_mwk_s0.spell_child(SETTLE_ALT_CARD_CHOICE, SpellId::Repeat as u8);
@@ -26656,9 +26799,10 @@ mod spells_wave3456_tests {
             st_ed.spell_options().contains(&(wc_ch, c1)),
             "Hook (f2): WingClip must be offered on displaced enemy standing on Firestorm terrain!"
         );
-        let st_s0 = st_ed
-            .spell_child(wc_ch, c1)
-            .spell_child(END_DUR_DONE_CHOICE, 0);
+        let mut st_s0 = st_ed.spell_child(wc_ch, c1);
+        if st_s0.stage == Stage::EndDurations {
+            st_s0 = st_s0.spell_child(END_DUR_DONE_CHOICE, 0);
+        }
         assert_eq!(st_s0.stage, Stage::CardSettlement);
         assert_eq!(st_s0.spell_phase, SPELL_PHASE_S0_ALT_CARD);
         let s0_opts = st_s0.spell_options();
@@ -29207,6 +29351,69 @@ mod spells_wave3456_tests {
         assert!(std_feas >= 100 && std_pct >= 70.0);
     }
 
+    /// Regression for Wave-9 Part A3:
+    /// When `apply_spell_choice_with_fast` hits `Some(PcbFeasVerdict::Feasible)` in `PCB_FEAS_CACHE`
+    /// (with `parent_fast = None`, simulating a `!fast_accepted` cache-hit child descent), it must
+    /// populate `precomputed_pcb_witness` from `PCB_FAST_CACHE` so `child.pcb_fast` is `Some(...)`
+    /// and propagates down the PCB tree (0 FP!).
+    #[test]
+    fn blocker_b_lazy_pcb_fast_cache_hit_propagates_pcb_fast_to_child() {
+        struct LazyGuard(Option<bool>);
+        impl Drop for LazyGuard {
+            fn drop(&mut self) {
+                set_lazy_witness_test_override(self.0);
+            }
+        }
+        let _guard = LazyGuard(set_lazy_witness_test_override(Some(true)));
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+
+        let mut s = full46_board(4, 2, &[], false);
+        s.cells[idx(0, 0) as usize] = 0;
+        s.cells[idx(4, 4) as usize] = 0;
+        let n0 = idx(3, 3);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 2;
+
+        let mut st = StepState::begin(&s, 0);
+        while st.stage == Stage::Fates {
+            st = st.child(TARGET_STAY);
+        }
+        assert_eq!(st.stage, Stage::PostCombatBoard);
+        let nm_stay = offset_index(n0, n0).unwrap();
+        let ch_necro = PCB_NECRO_BASE_CHOICE + nm_stay;
+
+        // First descent populates `PCB_FEAS_CACHE` AND `PCB_FAST_CACHE` for `(nm_stay, spawns)`.
+        let c1 = st.spell_child_pooled(ch_necro, n0);
+        assert!(!c1.invalid);
+        assert_eq!(c1.stage, Stage::PostCombatBoard);
+        assert!(
+            c1.pcb_fast.is_some(),
+            "first lazy PCB child must populate pcb_fast"
+        );
+
+        // Clear parent `pcb_fast` and re-descend with `!fast_accepted` hitting `PCB_FEAS_CACHE`
+        // `Some(Feasible)`: `c2.pcb_fast` must STILL be `Some(...)` from `PCB_FAST_CACHE`!
+        let mut st_no_fast = st.clone();
+        st_no_fast.pcb_fast = None;
+        clear_pcb_fast_cache();
+        // Re-populate `PCB_FAST_CACHE` ONLY for the child state `(nm_stay, c1.spec.spawns)` so
+        // the parent is NOT fast-accepted, while the child hits both `PCB_FEAS_CACHE` & `PCB_FAST_CACHE`.
+        {
+            let ctx = c1.pcb_ctx.as_deref().unwrap();
+            let fa = c1.pcb_fast.as_deref().unwrap().clone();
+            pcb_fast_cache_insert(ctx, nm_stay, &c1.spec.spawns, fa);
+        }
+        let c2 = st_no_fast.spell_child_pooled(ch_necro, n0);
+        assert!(!c2.invalid);
+        assert_eq!(c2.stage, Stage::PostCombatBoard);
+        assert!(
+            c2.pcb_fast.is_some(),
+            "PCB_FEAS_CACHE Feasible hit must propagate pcb_fast from PCB_FAST_CACHE to child"
+        );
+    }
+
     #[test]
     fn spell_hall_for_direct_and_undec_reason_and_refute_core() {
         // 1. `spell_hall_check_for_direct` returns exact `Unremovable(u8)`, `MoverUnreachable(u8)`,
@@ -29869,6 +30076,145 @@ mod spells_wave3456_tests {
             tl_exact_sat_fallback_count(),
             fb0,
             "Wave-8 Fix (1b): direct_spell_dp path in sat_complete_fallback must keep sat_fallback == 0!"
+        );
+    }
+
+    /// Regression for `#376`/`#377`/`#378` (c) (`Stage::CombatSpells` self-loop root cause):
+    /// 1. Exact `Trap` + undamaged `def == 2` enemy `Skeleton` + `Zombie` (`atk == 1`) chipper:
+    ///    post-chip damage becomes `1`, making `Trap` (`+1` dmg) lethal (`1 + 1 >= 2`), so
+    ///    `spell_options()` MUST NOT emit `CS_DISP_BASE_CHOICE + k` for the Skeleton, while
+    ///    a direct `spell_child(CS_DISP_BASE_CHOICE + k, e_sk)` sets `invalid == true` (NEVER
+    ///    returning an unchanged state identical to the parent!).
+    /// 2. Multi-board `Stage::CombatSpells` options/apply parity sweep (exact & lazy):
+    ///    every option offered by `spell_options()` / `spell_options_lazy()` applies cleanly via
+    ///    `spell_child` and `spell_child_pooled` to a valid (`!invalid`) state that strictly
+    ///    differs from its parent (`stage` or `spec.spells` changed — 0 no-op / self-loop edges!).
+    #[test]
+    fn combat_spells_disp_trap_post_chip_parity_and_options_apply_no_self_loop() {
+        struct LazyGuard(Option<bool>);
+        impl Drop for LazyGuard {
+            fn drop(&mut self) {
+                set_lazy_witness_test_override(self.0);
+            }
+        }
+        let _guard = LazyGuard(set_lazy_witness_test_override(Some(true)));
+
+        // 1. Exact `Trap` + undamaged `def=2` Skeleton + `def=4` Ghost (so CombatSpells stays open
+        //    on the Ghost while the `def=2` Skeleton MUST NOT receive any `CS_DISP_BASE_CHOICE+k`!).
+        let mut s = full46_board(3, 0, &[SpellId::Trap], true);
+        let f_z = idx(3, 3);
+        let e_sk = idx(3, 4); // def=2: Zombie chips 1 -> Trap (+1) would be LETHAL!
+        let e_gh = idx(2, 3); // def=4: Zombie chips 1 -> Trap (+1) leaves 2/4 dmg (LEGAL!)
+        s.cells[f_z as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[e_sk as usize] = encode_cell(1, Unit::SKELETON);
+        s.cells[e_gh as usize] = encode_cell(1, Unit::GHOST);
+
+        let mut st = StepState::begin(&s, 901);
+        while st.stage == Stage::Fates {
+            st = st.child(TARGET_STAY);
+        }
+        while st.stage == Stage::Moves {
+            st = st.child(0);
+        }
+        assert_eq!(st.stage, Stage::CombatSpells);
+        let opts_exact = st.spell_options();
+        let opts_lazy = st.spell_options_lazy();
+        assert_eq!(opts_exact, opts_lazy);
+        assert!(
+            !opts_exact
+                .iter()
+                .any(|&(ch, cell)| ch > CS_DISP_BASE_CHOICE && cell == e_sk),
+            "Trap must NOT be offered on undamaged def=2 Skeleton (post-chip Trap is lethal!): opts={opts_exact:?}"
+        );
+        assert!(
+            opts_exact
+                .iter()
+                .any(|&(ch, cell)| ch > CS_DISP_BASE_CHOICE && cell == e_gh),
+            "Trap MUST still be offered on undamaged def=4 Ghost: opts={opts_exact:?}"
+        );
+        // Directly applying an illegal `CS_DISP_BASE_CHOICE + k` on `e_sk` must set `invalid = true`!
+        let bad_dst = idx(3, 5);
+        let bad_k = offset_index(e_sk, bad_dst).expect("adj offset");
+        let bad_child = st.spell_child(CS_DISP_BASE_CHOICE + bad_k, e_sk);
+        assert!(
+            bad_child.invalid,
+            "unapplicable CombatSpells disp choice must set invalid=true (never return parent unchanged)"
+        );
+        let bad_norm = st.spell_child(CS_NORMALIZE_CHOICE, idx(1, 1));
+        assert!(
+            bad_norm.invalid,
+            "unapplicable CombatSpells normalize choice must set invalid=true"
+        );
+
+        // 2. Multi-board options/apply parity sweep across Cat-2a spells + terrains + chippers.
+        let hands: &[&[SpellId]] = &[
+            &[SpellId::Trap],
+            &[SpellId::Trap, SpellId::Repeat],
+            &[SpellId::Stumble],
+            &[SpellId::DoubleStumble],
+            &[SpellId::ForceBack, SpellId::Trap],
+            &[SpellId::WildCard, SpellId::Firestorm],
+            &[SpellId::Trap, SpellId::Terraform],
+        ];
+        let mut total_checked = 0usize;
+        for (hi, &hand) in hands.iter().enumerate() {
+            for &use_absorb in &[false, true] {
+                let mut b = full46_board(4, 0, hand, true);
+                let f1 = idx(3, 3);
+                let f2 = idx(5, 5);
+                let e1 = idx(3, 4);
+                let e2 = idx(5, 6);
+                b.cells[f1 as usize] = encode_cell(0, Unit::ZOMBIE);
+                b.cells[f2 as usize] = encode_cell(0, Unit::WARG);
+                b.cells[e1 as usize] = encode_cell(1, Unit::SKELETON);
+                b.cells[e2 as usize] = encode_cell(1, Unit::GHOST);
+                if hi >= 5 {
+                    let sp = b.spells.as_deref_mut().unwrap();
+                    sp.terrains[TerrainKind::Firestorm as usize] = idx(2, 2);
+                    sp.refresh_has_any_dur();
+                }
+                if use_absorb {
+                    let mut d = UnitDur::EMPTY;
+                    d.apply_spell(&b.stats_for(1, Unit::GHOST), SpellId::Absorb);
+                    let sp = b.spells.as_deref_mut().unwrap();
+                    sp.unit_durs[e2 as usize] = d;
+                    sp.refresh_has_any_dur();
+                }
+                let mut cur = StepState::begin(&b, 910 + hi as u64);
+                while cur.stage == Stage::Fates {
+                    cur = cur.child(TARGET_STAY);
+                }
+                while cur.stage == Stage::Moves {
+                    cur = cur.child(0);
+                }
+                if cur.stage != Stage::CombatSpells {
+                    continue;
+                }
+                let exact = cur.spell_options();
+                let lazy = cur.spell_options_lazy();
+                assert_eq!(exact, lazy, "CombatSpells lazy vs exact parity hi={hi}");
+                for &(ch, cell) in &exact {
+                    let c_exact = cur.spell_child(ch, cell);
+                    let c_pooled = cur.spell_child_pooled(ch, cell);
+                    assert!(
+                        !c_exact.invalid && !c_pooled.invalid,
+                        "hi={hi} absorb={use_absorb}: offered CombatSpells option ({ch},{cell}) produced invalid child!"
+                    );
+                    assert!(
+                        c_exact.stage != cur.stage || c_exact.spec.spells != cur.spec.spells,
+                        "hi={hi} absorb={use_absorb}: offered CombatSpells option ({ch},{cell}) did not mutate state (self-loop)!"
+                    );
+                    assert!(
+                        c_pooled.stage != cur.stage || c_pooled.spec.spells != cur.spec.spells,
+                        "hi={hi} absorb={use_absorb}: pooled CombatSpells option ({ch},{cell}) did not mutate state (self-loop)!"
+                    );
+                    total_checked += 1;
+                }
+            }
+        }
+        assert!(
+            total_checked >= 40,
+            "expected >= 40 CombatSpells option/apply parity checks, got {total_checked}"
         );
     }
 }
