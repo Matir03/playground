@@ -932,11 +932,30 @@ fn try_solve_direct_inner_opts(
                 return DirectInnerOutcome::Witness(spec, acts);
             }
 
-            // 2. Witness-only B3 lift (works for BOTH partial & complete queries!).
+            // 2. Witness-only multi-B3 lift (works for BOTH partial & complete queries!).
             if prof.k_1c > 0 && !prof.has_force_backed {
-                if let Some((spec, acts)) =
-                    try_single_b3_witness_unified(base, &prof, &q, fixes, &wit_e_fate)
-                {
+                if let Some((spec, acts)) = try_b3_witness_unified(
+                    base,
+                    &prof,
+                    &q,
+                    fixes,
+                    allow_exile,
+                    &wit_e_fate,
+                ) {
+                    return DirectInnerOutcome::Witness(spec, acts);
+                }
+            }
+
+            // 2b. Witness-only `ImpendingDoom` lift (`ImpendingDoom + *` / `SoulCatcher(1) + ImpendingDoom`).
+            if prof.hand_doom > 0 && prof.can_cast_any && prof.phi_0 >= 2 && wit_m > 0 {
+                if let Some((spec, acts)) = try_doom_witness_unified(
+                    base,
+                    &prof,
+                    &q,
+                    fixes,
+                    allow_exile,
+                    &wit_e_fate,
+                ) {
                     return DirectInnerOutcome::Witness(spec, acts);
                 }
             }
@@ -954,7 +973,7 @@ fn try_solve_direct_inner_opts(
             // Re-evaluate strictly on the FIXED targets `targets[..m]` (open enemies = 0-cost STAY)
             // using optimistic `clearable_masks` reach, sound W5 relaxation, and optimistic B3 strikes
             // folded directly into `solve_unified_exact` (both 0-disp and `DispRelaxMode::Zone`!).
-            let w5_relax_safe = is_w5_relax_safe_for_refute(&prof, &q, &targets[..m]);
+            let w5_relax_safe = is_w5_relax_safe_for_refute(base, &prof, &q, &targets[..m]);
             let can_check_refute = !enemy_necro_open_killable
                 && !prof.has_unencoded_midturn()
                 && prof.k_rep <= 1
@@ -968,11 +987,18 @@ fn try_solve_direct_inner_opts(
                 }
                 // Check 0-disp exact relaxation on fixed targets `T` alone:
                 // only reuse `wit_outcome` when ALL fates were fixed, `clearable_masks <= 1`,
-                // AND `prof.k_1c == 0` (`wit_outcome` does not include B3 spells!).
+                // `prof.k_1c == 0`, AND no W5 target relaxation (`ImpendingDoom+*` / `SoulCatcher`)
+                // applies (`wit_outcome` does not encode B3, `ImpendingDoom`, or `SoulCatcher`!).
+                let has_w5_relax_targets = targets[..m].iter().any(|t| {
+                    (t.fate == TARGET_KILL
+                        && (t.soul_catcher > 0 || (prof.hand_doom > 0 && !t.persistent)))
+                        || (t.fate == TARGET_UNSUMMON && t.soul_catcher > 0)
+                });
                 let zero_disp_unsat = if q.all_fates_fixed
                     && n_extra_open == 0
                     && clearable_masks <= 1
                     && prof.k_1c == 0
+                    && !has_w5_relax_targets
                 {
                     matches!(wit_outcome, UnifiedOutcome::ExhaustedUnsat)
                 } else {
@@ -1112,6 +1138,9 @@ fn target_info_from_enemy(e: &EnemyInfo, fate: u8) -> TargetInfo {
         },
         ward: e.ward,
         persistent: e.persistent,
+        soul_catcher: e.soul_catcher,
+        doom_star_ok: false,
+        sc_uns_via_dmg: false,
     }
 }
 
@@ -1156,44 +1185,23 @@ fn spec_matches_fixes(spec: &TurnSpec, fixes: &[Fix]) -> bool {
     true
 }
 
-/// Soundness predicate for ignoring Wave-5 enemy triggers during relaxation refutation:
-/// `Taunt`, `Sticky`, `Absorb`, `Undying` (non-unsummon / non-persistent), and `SoulCatcher`
-/// (on `KILL`/`Stay` without `ImpendingDoom`) strictly restrict the space and never make an
-/// impossible combat query realizable.
-/// Also allows `prof.hand_doom > 0 && !prof.has_enemy_doom` whenever no enemy has
-/// `soul_catcher > 0` and no `*`-effect source can strike any `TARGET_KILL` target
-/// (`game.rs:2653, 2705, 3370, 3413, 4399`).
+/// Soundness predicate for Wave-5 enemy triggers & `ImpendingDoom` during relaxation refutation:
+/// - `Taunt`, `Sticky`, `Absorb`, and `Undying` on `TARGET_KILL`/`Stay` strictly restrict the space.
+/// - `prof.hand_doom > 0 && !prof.has_enemy_doom` (`ImpendingDoom + *` on non-persistent `TARGET_KILL`
+///   and `SoulCatcher(1) + ImpendingDoom + lethal damage`) AND `SoulCatcher > 0` on `TARGET_UNSUMMON`
+///   (allowing EITHER `*` bounce OR lethal damage popping `SoulCatcher`) are 100%-soundly encoded
+///   directly inside `solve_unified_exact` + `allocate_spells_relaxed_with_b3` (`!try_realize`)!
+/// - Only pre-existing `prof.has_enemy_doom` and `TARGET_UNSUMMON` with `Undying` (Life-1 death can
+///   strip `Persistent`/`Shield` before Life-2 `*` bounce) remain gated.
 #[inline]
 fn is_w5_relax_safe_for_refute(
+    base: &MinionsState,
     prof: &CombatSpellProfile,
     q: &ParsedQuery,
     targets: &[TargetInfo],
 ) -> bool {
-    // Pre-existing `ImpendingDoom` on an enemy enables leave-play doom shortcuts.
     if prof.has_enemy_doom {
         return false;
-    }
-    if prof.hand_doom > 0 {
-        // Casting `ImpendingDoom` on an enemy during our combat phase can ONLY affect combat
-        // outcomes via `destroy_doomed_leaving_unit`: (1) `SoulCatcher` pop on lethal damage, or
-        // (2) `*` unsummon (`Unsummon`/`WildCard`/`IntoTheVoid`/`UnholyMight`/`Attack::Unsummon`)
-        // converting a bounce into a kill (`Exile`/`Blink` and EOT doom only fire on active-side units).
-        if q.enemies[..q.ne].iter().any(|e| e.soul_catcher > 0) {
-            return false;
-        }
-        let any_kill_target = targets.iter().any(|t| t.fate == TARGET_KILL);
-        if any_kill_target {
-            let has_star_source = prof.hand_unsummon > 0
-                || prof.hand_wc > 0
-                || prof.hand_itv > 0
-                || prof.hand_um > 0
-                || q.friends[..q.nf]
-                    .iter()
-                    .any(|fr| fr.can_attack && matches!(fr.attack, Attack::Unsummon(_)));
-            if has_star_source {
-                return false;
-            }
-        }
     }
     if !prof.has_w5_triggers {
         return true;
@@ -1203,15 +1211,123 @@ fn is_w5_relax_safe_for_refute(
             let ei = q.enemy_idx[t.cell as usize];
             if ei != NO_CELL {
                 let e = &q.enemies[ei as usize];
-                // `SoulCatcher` converts lethal damage to unsummon; `Undying` revival clears
-                // friendly durations (`Persistent`, `Protection` ward bonus, `Shield`) on Life 2.
-                if e.soul_catcher > 0 || e.has_undying {
-                    return false;
+                // With `SoulCatcher > 0`, `kill_unit_in_place` pops `SoulCatcher` BEFORE `Undying`,
+                // so `sc_uns_via_dmg` already covers lethal-damage unsummon.
+                // When `soul_catcher == 0 && has_undying`, Life-1 death can ONLY help `TARGET_UNSUMMON`
+                // if `clear_friendly()` strips `Persistent`, lowers `ward`, or lowers `defense` on Life 2!
+                if e.has_undying && e.soul_catcher == 0 {
+                    if e.persistent {
+                        return false;
+                    }
+                    let Some((_, eu)) = base.piece_at(e.cell) else {
+                        return false;
+                    };
+                    let mut dur2 = base.unit_dur_at(e.cell);
+                    dur2.clear_friendly();
+                    let st2 = dur2.apply_to(base.stats_for(1 - base.side, eu));
+                    if st2.ward < e.ward || st2.defense < e.def {
+                        return false;
+                    }
                 }
             }
         }
     }
     true
+}
+
+/// True iff friend `fi` can legally make a primary attack on enemy `ei1` (to arm `ATTACKED` +
+/// `last_attack_target = e1.cell`) without irreversibly violating `e1.fixed_fate` (`game.rs:3510-3664`).
+#[inline]
+fn friend_can_arm_b3_on_enemy(
+    prof: &CombatSpellProfile,
+    q: &ParsedQuery,
+    fi: usize,
+    ei1: usize,
+) -> bool {
+    let fr = &q.friends[fi];
+    if matches!(fr.attack, Attack::Damage(0)) {
+        return false;
+    }
+    let e1 = &q.enemies[ei1];
+    if e1.necro {
+        if e1.fixed_fate != Some(TARGET_STAY) {
+            return true;
+        }
+        if e1.has_undying || e1.absorb > 0 {
+            return true;
+        }
+        return match fr.attack {
+            Attack::Damage(d) => e1.init_dmg + u16::from(if fr.flurry { 1 } else { d }) < e1.def,
+            Attack::Unsummon(_) => e1.init_dmg + 1 < e1.def,
+        };
+    }
+    match e1.fixed_fate {
+        None => true,
+        Some(TARGET_STAY) => {
+            if e1.has_undying || e1.absorb > 0 {
+                return true;
+            }
+            match fr.attack {
+                Attack::Damage(d) => {
+                    e1.init_dmg + u16::from(if fr.flurry { 1 } else { d }) < e1.def
+                }
+                Attack::Unsummon(_) => e1.persistent && e1.init_dmg + 1 < e1.def,
+            }
+        }
+        Some(TARGET_UNSUMMON) => {
+            if e1.soul_catcher > 0 || e1.has_undying || e1.absorb > 0 {
+                return true;
+            }
+            match fr.attack {
+                Attack::Unsummon(_) => true,
+                Attack::Damage(d) => {
+                    e1.init_dmg + u16::from(if fr.flurry { 1 } else { d }) < e1.def
+                }
+            }
+        }
+        Some(TARGET_KILL) => {
+            if e1.absorb > 0 || e1.persistent || e1.doomed || prof.hand_doom > 0 {
+                return true;
+            }
+            !matches!(fr.attack, Attack::Unsummon(_))
+        }
+        _ => true,
+    }
+}
+
+/// Static 0-disp hexes from which friend `fi` can arm `ATTACKED` + `last_attack_target != target_cell`
+/// (`game.rs:2890-2893, 3510-3533, 3645-3662`: units cannot move after attacking!).
+#[inline]
+fn static_b3_arm_hexes(
+    prof: &CombatSpellProfile,
+    q: &ParsedQuery,
+    fi: usize,
+    c1c: Bb,
+    target_cell: u8,
+) -> Bb {
+    let fr = &q.friends[fi];
+    if fr.already_attacked {
+        if fr.last_attack_target != target_cell {
+            return c1c;
+        }
+        // `last_attack_target == target_cell`: can only switch away via another attack/B3 on some `e1 != target_cell`.
+        let mut other_bb = 0u128;
+        for ei1 in 0..q.ne {
+            let ec1 = q.enemies[ei1].cell;
+            if ec1 != target_cell {
+                other_bb |= attack_ring(ec1, fr.range) & !bit(ec1);
+            }
+        }
+        return c1c & other_bb;
+    }
+    let mut arm_bb = 0u128;
+    for ei1 in 0..q.ne {
+        let ec1 = q.enemies[ei1].cell;
+        if ec1 != target_cell && friend_can_arm_b3_on_enemy(prof, q, fi, ei1) {
+            arm_bb |= attack_ring(ec1, fr.range) & !bit(ec1);
+        }
+    }
+    c1c & arm_bb
 }
 
 /// Stage 0a: Universal structural impossibilities valid for BOTH partial and complete queries,
@@ -1780,13 +1896,11 @@ fn spell_hall_mode_ok(
                 }
             }
             if (cat1c_hexes[fi] & ring) != 0 {
-                let can_lat =
-                    q.ne >= 2 || (fr.already_attacked && fr.last_attack_target != e.cell);
-                if can_lat {
+                let armed_h = static_b3_arm_hexes(prof, q, fi, cat1c_hexes[fi], e.cell);
+                if (armed_h & ring) != 0 {
                     if !fr.necro {
                         e_non_necro_b3 = true;
-                    } else if (cat1c_hexes[fi] & (attack_ring(e.cell, fr.range.min(1)) & !bit(e.cell)))
-                        != 0
+                    } else if (armed_h & (attack_ring(e.cell, fr.range.min(1)) & !bit(e.cell))) != 0
                     {
                         e_necro_um = true;
                     }
@@ -2490,6 +2604,13 @@ struct TargetInfo {
     need: u16,
     ward: u8,
     persistent: bool,
+    soul_catcher: u8,
+    /// Refutation-only (`!try_realize`): `TARGET_KILL` on non-persistent `soul_catcher == 0` with
+    /// `prof.hand_doom > 0` may ALSO be satisfied via chip + `ImpendingDoom` + `*`!
+    doom_star_ok: bool,
+    /// Refutation-only (`!try_realize`): `TARGET_UNSUMMON` with `soul_catcher > 0` may ALSO be
+    /// satisfied via lethal damage (`need = def - init_dmg`, popping `SoulCatcher` into bounce)!
+    sc_uns_via_dmg: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2579,13 +2700,14 @@ enum DispRelaxMode {
         vacate_stay_bb: Bb,
         target_zone_bb: [Bb; MAX_DIRECT_TARGETS],
         target_zone_1cast_bb: [Bb; MAX_DIRECT_TARGETS],
+        enemy_zone_no_fb_bb: [Bb; MAX_UNITS],
         min_stay_eff_ward: u8,
         target_eff_ward: [u8; MAX_DIRECT_TARGETS],
     },
 }
 
 /// Optimistic per-target B3 (`Cleave`/`Sunder`/`IntoTheVoid`/`UnholyMight`) reachability
-/// for refutation relaxation (`!try_realize`).
+/// and per-target single-caster `last_attack_target` caps for refutation relaxation (`!try_realize`).
 #[derive(Clone, Copy, Default)]
 struct B3RelaxInfo {
     non_necro_ok: [bool; MAX_DIRECT_TARGETS],
@@ -2593,6 +2715,12 @@ struct B3RelaxInfo {
     can_bounce: [bool; MAX_DIRECT_TARGETS],
     can_chip_uns: [bool; MAX_DIRECT_TARGETS],
     can_dmg: [bool; MAX_DIRECT_TARGETS],
+    max_nn_b3: [u8; MAX_DIRECT_TARGETS],
+    max_um: [u8; MAX_DIRECT_TARGETS],
+    /// When `tot_nn == 1` and a single `!already_attacked && rem_cap == 1` non-necro friend `fi`
+    /// is the sole B3 caster for `ti`, store `Some(fi)`: on any 0-disp leaf where `fi` attacked
+    /// `ti`, `fi` cannot BOTH attack `ti` and cast B3 on `ti` (`last_attack_target == ti`)!
+    sole_nn_single_fi: [Option<u8>; MAX_DIRECT_TARGETS],
 }
 
 /// Disp-only degree-1 attacker contributions tracked separately under `DispRelaxMode::Zone`
@@ -2667,6 +2795,7 @@ struct UnifiedSearchCtx<'a> {
     max_global_spell_dmg: u32,
     b3_relax: Option<B3RelaxInfo>,
     zone_charge: Option<ZoneDispChargeCfg>,
+    has_w5_target_relax: bool,
     phi_offset_non_inf: i32,
     phi_offset_inf: i32,
     allow_multi_trap: bool,
@@ -2774,7 +2903,10 @@ fn extract_maximal_signatures(
 #[inline]
 fn target_attack_valid(t: &TargetInfo, is_uns: bool, is_flurry: bool, dmg: u8) -> bool {
     if t.fate == TARGET_UNSUMMON {
-        if is_uns {
+        if t.sc_uns_via_dmg {
+            // With `SoulCatcher > 0`, lethal damage ALSO pops into `TARGET_UNSUMMON`!
+            true
+        } else if is_uns {
             !t.persistent
         } else if t.init_dmg > 0 {
             false
@@ -2784,7 +2916,7 @@ fn target_attack_valid(t: &TargetInfo, is_uns: bool, is_flurry: bool, dmg: u8) -
             u16::from(dmg) < t.def
         }
     } else {
-        !is_uns || t.persistent
+        !is_uns || t.persistent || t.doom_star_ok
     }
 }
 
@@ -2807,10 +2939,30 @@ fn solve_unified_exact(
 ) -> UnifiedOutcome {
     let mut prof = *prof_in;
     let mut targets = *targets_in;
+    let mut has_w5_target_relax = false;
+    if !try_realize {
+        for ti in 0..m {
+            let t = &mut targets[ti];
+            if t.fate == TARGET_KILL {
+                if prof.hand_doom > 0 && !t.persistent && t.soul_catcher == 0 {
+                    t.doom_star_ok = true;
+                    has_w5_target_relax = true;
+                } else if t.soul_catcher > 0 {
+                    has_w5_target_relax = true;
+                }
+            } else if t.fate == TARGET_UNSUMMON && t.soul_catcher > 0 {
+                t.sc_uns_via_dmg = true;
+                t.need = t.def.saturating_sub(t.init_dmg);
+                has_w5_target_relax = true;
+            }
+        }
+    }
     let mut phi_offset_non_inf = 0i32;
     let mut phi_offset_inf = 0i32;
     let mut stay_enemies_bb: Bb = 0;
+    let mut enemy_zone_no_fb_bb = [0u128; MAX_UNITS];
     for ei in 0..q.ne {
+        enemy_zone_no_fb_bb[ei] = bit(q.enemies[ei].cell);
         if try_realize {
             if e_fate[ei] == TARGET_STAY {
                 stay_enemies_bb |= bit(q.enemies[ei].cell);
@@ -2842,6 +2994,7 @@ fn solve_unified_exact(
             if dr.consume_trap {
                 prof.hand_trap = prof.hand_trap.saturating_sub(1);
             }
+            enemy_zone_no_fb_bb[dr.disp_ei] |= bit(dr.h_prime);
             // Vacate `h1`; for refutation (`!try_realize`, `#263`), leave BOTH `h1` and `h_prime`
             // free so friends passing through `h_prime` before displacement are never falsely pruned!
             stay_enemies_bb &= !bit(dr.h1);
@@ -2851,7 +3004,7 @@ fn solve_unified_exact(
             for ti in 0..m {
                 if targets[ti].cell == dr.h1 {
                     target_zone_bb[ti] |= bit(dr.h_prime);
-                    if dr.consume_trap && targets[ti].fate == TARGET_KILL {
+                    if dr.consume_trap && (targets[ti].fate == TARGET_KILL || targets[ti].sc_uns_via_dmg) {
                         targets[ti].need = targets[ti].need.saturating_sub(1);
                         targets[ti].init_dmg = targets[ti].init_dmg.saturating_add(1);
                     }
@@ -2863,6 +3016,7 @@ fn solve_unified_exact(
             vacate_stay_bb,
             target_zone_bb: zone_bb,
             target_zone_1cast_bb: zone_1cast_bb,
+            enemy_zone_no_fb_bb: ez_bb,
             min_stay_eff_ward,
             target_eff_ward,
         } => {
@@ -2872,6 +3026,7 @@ fn solve_unified_exact(
             stay_enemies_bb &= !vacate_stay_bb;
             target_zone_bb = zone_bb;
             target_zone_1cast_bb = zone_1cast_bb;
+            enemy_zone_no_fb_bb = ez_bb;
             zone_wards_opt = Some((min_stay_eff_ward, target_eff_ward));
             // Multiple non-lethal `Trap`s can hit the same displaced target (`#276` Item 2a).
             allow_multi_trap = true;
@@ -2951,122 +3106,214 @@ fn solve_unified_exact(
         }
     };
 
-    // In refutation mode (`!try_realize`) with B3 cards in hand (`prof.k_1c > 0`), compute
-    // per-target optimistic B3 reachability (`Cleave`/`Sunder`/`IntoTheVoid`/`UnholyMight`).
+    // In refutation mode (`!try_realize`) with affordable B3 cards in hand (`prof.k_1c > 0`),
+    // compute exact per-target B3 reachability (requiring a valid arming hex `h` in range of
+    // BOTH target `ti` AND some second enemy `e1 != ti`, plus exact single-caster `last_attack_target`
+    // caps `max_nn_b3` / `max_um` per `game.rs:2890-2893, 3510-3533, 3645-3662`).
     let mut static_b3_info = B3RelaxInfo::default();
     let mut b3_1cast_ok = [false; MAX_DIRECT_TARGETS];
-    let b3_relax: Option<B3RelaxInfo> = if !try_realize && prof.k_1c > 0 && prof.can_cast_any {
-        let mut info = B3RelaxInfo::default();
-        let has_nn_cards = prof.hand_cleave > 0 || prof.hand_sunder > 0 || prof.hand_itv > 0;
-        let has_um = prof.hand_um > 0;
-        let mut any_b3_reachable = false;
-        for fi in 0..q.nf {
-            let c1c = cat1c_hexes[fi];
-            if c1c == 0 {
-                continue;
-            }
-            let fr = &q.friends[fi];
-            for ti in 0..m {
-                let tc = targets[ti].cell;
-                let can_lat =
-                    q.ne >= 2 || (fr.already_attacked && fr.last_attack_target != tc);
-                if !can_lat {
+    let b3_relax: Option<B3RelaxInfo> =
+        if !try_realize && prof.k_1c > 0 && prof.can_cast_any && prof.phi_0 >= 1 {
+            let mut info = B3RelaxInfo::default();
+            let has_nn_cards = prof.hand_cleave > 0 || prof.hand_sunder > 0 || prof.hand_itv > 0;
+            let has_um = prof.hand_um > 0;
+            let tot_nn = prof
+                .hand_cleave
+                .saturating_add(prof.hand_sunder)
+                .saturating_add(prof.hand_itv)
+                .saturating_add(if has_nn_cards { prof.k_rep } else { 0 });
+            let tot_um = prof
+                .hand_um
+                .saturating_add(if has_um { prof.k_rep } else { 0 });
+            let mut nn_casters = [0u8; MAX_DIRECT_TARGETS];
+            let mut nn_last_fi = [NO_CELL; MAX_DIRECT_TARGETS];
+            let mut nn_multi = [false; MAX_DIRECT_TARGETS];
+            let mut um_multi = [false; MAX_DIRECT_TARGETS];
+            let mut static_nn_casters = [0u8; MAX_DIRECT_TARGETS];
+            let mut static_nn_multi = [false; MAX_DIRECT_TARGETS];
+            let mut static_um_multi = [false; MAX_DIRECT_TARGETS];
+            let mut any_b3_reachable = false;
+
+            for fi in 0..q.nf {
+                let c1c = cat1c_hexes[fi];
+                if c1c == 0 {
                     continue;
                 }
-                if fr.necro {
-                    if has_um {
-                        let um_rng = fr.range.min(1);
-                        if !info.necro_um_ok[ti] {
-                            let ring = zone_ring_for(
-                                ti,
-                                um_rng,
-                                &mut zone_rings_by_range,
-                                &mut range_computed,
-                            );
-                            if (c1c & ring) != 0 {
-                                info.necro_um_ok[ti] = true;
-                                any_b3_reachable = true;
+                let fr = &q.friends[fi];
+                if (fr.necro && !has_um) || (!fr.necro && !has_nn_cards) {
+                    continue;
+                }
+                let is_multi_caster = fr.rem_cap >= 2 || (fr.already_attacked && fr.rem_cap >= 1);
+                // Precompute per-enemy arming attack rings for this friend `fi` (using `enemy_zone_no_fb_bb`).
+                let mut e_arm_ring = [0u128; MAX_UNITS];
+                for ei1 in 0..q.ne {
+                    let can_arm = if fr.already_attacked {
+                        true
+                    } else {
+                        friend_can_arm_b3_on_enemy(&prof, q, fi, ei1)
+                    };
+                    if can_arm {
+                        e_arm_ring[ei1] = zone_attack_ring(enemy_zone_no_fb_bb[ei1], fr.range);
+                    }
+                }
+                for ti in 0..m {
+                    let tc = targets[ti].cell;
+                    let armed_c1c = if fr.already_attacked && fr.last_attack_target != tc {
+                        c1c
+                    } else {
+                        let mut arm_bb = 0u128;
+                        for ei1 in 0..q.ne {
+                            if q.enemies[ei1].cell != tc {
+                                arm_bb |= e_arm_ring[ei1];
                             }
                         }
+                        c1c & arm_bb
+                    };
+                    if armed_c1c == 0 {
+                        continue;
+                    }
+                    if fr.necro {
+                        let um_rng = fr.range.min(1);
+                        let ring = zone_ring_for(
+                            ti,
+                            um_rng,
+                            &mut zone_rings_by_range,
+                            &mut range_computed,
+                        );
+                        if (armed_c1c & ring) != 0 {
+                            info.necro_um_ok[ti] = true;
+                            um_multi[ti] |= is_multi_caster;
+                            any_b3_reachable = true;
+                        }
                         if zone_wards_opt.is_some() {
-                            if !static_b3_info.necro_um_ok[ti]
-                                && (c1c & (attack_ring(tc, um_rng) & !bit(tc))) != 0
-                            {
+                            if (armed_c1c & (attack_ring(tc, um_rng) & !bit(tc))) != 0 {
                                 static_b3_info.necro_um_ok[ti] = true;
+                                static_um_multi[ti] |= is_multi_caster;
                             }
                             if !b3_1cast_ok[ti]
-                                && (c1c
+                                && (armed_c1c
                                     & zone_attack_ring(target_zone_1cast_bb[ti] & !bit(tc), um_rng))
                                     != 0
                             {
                                 b3_1cast_ok[ti] = true;
                             }
                         }
-                    }
-                } else if has_nn_cards {
-                    if !info.non_necro_ok[ti] {
+                    } else {
                         let ring = zone_ring_for(
                             ti,
                             fr.range,
                             &mut zone_rings_by_range,
                             &mut range_computed,
                         );
-                        if (c1c & ring) != 0 {
+                        if (armed_c1c & ring) != 0 {
                             info.non_necro_ok[ti] = true;
+                            nn_casters[ti] = nn_casters[ti].saturating_add(1);
+                            nn_last_fi[ti] = fi as u8;
+                            nn_multi[ti] |= is_multi_caster;
                             any_b3_reachable = true;
                         }
-                    }
-                    if zone_wards_opt.is_some() {
-                        if !static_b3_info.non_necro_ok[ti]
-                            && (c1c & (attack_ring(tc, fr.range) & !bit(tc))) != 0
-                        {
-                            static_b3_info.non_necro_ok[ti] = true;
-                        }
-                        if !b3_1cast_ok[ti]
-                            && (c1c
-                                & zone_attack_ring(target_zone_1cast_bb[ti] & !bit(tc), fr.range))
-                                != 0
-                        {
-                            b3_1cast_ok[ti] = true;
+                        if zone_wards_opt.is_some() {
+                            if (armed_c1c & (attack_ring(tc, fr.range) & !bit(tc))) != 0 {
+                                static_b3_info.non_necro_ok[ti] = true;
+                                static_nn_casters[ti] = static_nn_casters[ti].saturating_add(1);
+                                static_nn_multi[ti] |= is_multi_caster;
+                            }
+                            if !b3_1cast_ok[ti]
+                                && (armed_c1c
+                                    & zone_attack_ring(
+                                        target_zone_1cast_bb[ti] & !bit(tc),
+                                        fr.range,
+                                    ))
+                                    != 0
+                            {
+                                b3_1cast_ok[ti] = true;
+                            }
                         }
                     }
                 }
             }
-        }
-        let finalize_b3 = |b: &mut B3RelaxInfo| {
-            for ti in 0..m {
-                let t = &targets[ti];
-                if t.fate == TARGET_UNSUMMON {
-                    b.can_bounce[ti] = (b.non_necro_ok[ti] && prof.hand_itv > 0)
-                        || (b.necro_um_ok[ti] && prof.hand_um > 0);
-                    b.can_chip_uns[ti] = b.non_necro_ok[ti]
-                        && ((prof.hand_cleave > 0 && t.def > 1)
-                            || (prof.hand_sunder > 0 && t.def > 2));
-                } else {
-                    b.can_dmg[ti] = (b.non_necro_ok[ti]
-                        && (prof.hand_cleave > 0
-                            || prof.hand_sunder > 0
-                            || (t.persistent && prof.hand_itv > 0)))
-                        || (b.necro_um_ok[ti] && t.persistent && prof.hand_um > 0);
+            let finalize_b3 = |b: &mut B3RelaxInfo,
+                               n_cast: &[u8; MAX_DIRECT_TARGETS],
+                               n_mult: &[bool; MAX_DIRECT_TARGETS],
+                               u_mult: &[bool; MAX_DIRECT_TARGETS]| {
+                for ti in 0..m {
+                    let t = &targets[ti];
+                    b.max_nn_b3[ti] = if n_cast[ti] == 0 {
+                        0
+                    } else if n_cast[ti] >= 2 || n_mult[ti] {
+                        u8::MAX
+                    } else {
+                        tot_nn.saturating_add(1) / 2
+                    };
+                    b.max_um[ti] = if !b.necro_um_ok[ti] {
+                        0
+                    } else if u_mult[ti] {
+                        u8::MAX
+                    } else {
+                        tot_um.saturating_add(1) / 2
+                    };
+                    if t.fate == TARGET_UNSUMMON {
+                        b.can_bounce[ti] = !t.persistent
+                            && ((b.non_necro_ok[ti] && prof.hand_itv > 0)
+                                || (b.necro_um_ok[ti] && prof.hand_um > 0));
+                        b.can_chip_uns[ti] = b.non_necro_ok[ti]
+                            && ((prof.hand_cleave > 0 && t.def > 1)
+                                || (prof.hand_sunder > 0 && t.def > 2));
+                        if t.sc_uns_via_dmg {
+                            b.can_dmg[ti] = (b.non_necro_ok[ti]
+                                && (prof.hand_cleave > 0
+                                    || prof.hand_sunder > 0
+                                    || (t.persistent && prof.hand_itv > 0)))
+                                || (b.necro_um_ok[ti] && t.persistent && prof.hand_um > 0);
+                        }
+                    } else {
+                        b.can_dmg[ti] = (b.non_necro_ok[ti]
+                            && (prof.hand_cleave > 0
+                                || prof.hand_sunder > 0
+                                || (t.persistent && prof.hand_itv > 0)))
+                            || (b.necro_um_ok[ti] && t.persistent && prof.hand_um > 0);
+                        if t.doom_star_ok {
+                            b.can_bounce[ti] = (b.non_necro_ok[ti] && prof.hand_itv > 0)
+                                || (b.necro_um_ok[ti] && prof.hand_um > 0);
+                        }
+                    }
                 }
+            };
+            if any_b3_reachable {
+                finalize_b3(&mut info, &nn_casters, &nn_multi, &um_multi);
+                if zone_wards_opt.is_none() && tot_nn == 1 {
+                    for ti in 0..m {
+                        if nn_casters[ti] == 1 && !nn_multi[ti] {
+                            let sfi = nn_last_fi[ti];
+                            if sfi != NO_CELL
+                                && !q.friends[sfi as usize].already_attacked
+                                && q.friends[sfi as usize].rem_cap == 1
+                            {
+                                info.sole_nn_single_fi[ti] = Some(sfi);
+                            }
+                        }
+                    }
+                }
+                if zone_wards_opt.is_some() {
+                    finalize_b3(
+                        &mut static_b3_info,
+                        &static_nn_casters,
+                        &static_nn_multi,
+                        &static_um_multi,
+                    );
+                }
+                Some(info)
+            } else {
+                None
             }
-        };
-        if any_b3_reachable {
-            finalize_b3(&mut info);
-            if zone_wards_opt.is_some() {
-                finalize_b3(&mut static_b3_info);
-            }
-            Some(info)
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
     let mut any_persistent_kill = false;
-    for ti in n_uns..m {
-        if targets[ti].persistent {
+    for ti in 0..m {
+        if (targets[ti].fate == TARGET_KILL || targets[ti].sc_uns_via_dmg) && targets[ti].persistent
+        {
             any_persistent_kill = true;
         }
     }
@@ -3136,15 +3383,15 @@ fn solve_unified_exact(
                 {
                     zone_deg1.hits_1cast[ti] = true;
                 }
-                if t.fate == TARGET_UNSUMMON {
-                    if is_uns {
-                        zone_deg1.bounced[ti] = true;
-                    } else {
-                        let chip_amt = u16::from(if is_flurry { 1 } else { dmg });
-                        if !zone_deg1.chipped[ti] || chip_amt < zone_deg1.uns_chip_dmg[ti] {
-                            zone_deg1.chipped[ti] = true;
-                            zone_deg1.uns_chip_dmg[ti] = chip_amt;
-                        }
+                if (t.fate == TARGET_UNSUMMON && !t.persistent && is_uns)
+                    || (t.fate == TARGET_KILL && t.doom_star_ok && is_uns)
+                {
+                    zone_deg1.bounced[ti] = true;
+                } else if t.fate == TARGET_UNSUMMON && !t.sc_uns_via_dmg {
+                    let chip_amt = u16::from(if is_flurry { 1 } else { dmg });
+                    if !zone_deg1.chipped[ti] || chip_amt < zone_deg1.uns_chip_dmg[ti] {
+                        zone_deg1.chipped[ti] = true;
+                        zone_deg1.uns_chip_dmg[ti] = chip_amt;
                     }
                 } else if is_uns {
                     let stars = fr.rem_cap.min(t.need.min(u16::from(u8::MAX)) as u8).max(1);
@@ -3158,28 +3405,46 @@ fn solve_unified_exact(
                     zone_deg1.chipped[ti] = true;
                     zone_deg1.dmg[ti] = zone_deg1.dmg[ti].saturating_add(cap);
                     push_top3(&mut zone_deg1.crit_top3[ti], cap);
+                    if t.sc_uns_via_dmg && t.def > 1 {
+                        let prev = if zone_deg1.uns_chip_dmg[ti] == 0 {
+                            u16::MAX
+                        } else {
+                            zone_deg1.uns_chip_dmg[ti]
+                        };
+                        zone_deg1.uns_chip_dmg[ti] = prev.min(1);
+                    }
                 } else {
                     let d = u16::from(dmg);
                     zone_deg1.chipped[ti] = true;
                     zone_deg1.dmg[ti] = zone_deg1.dmg[ti].saturating_add(d);
                     push_top3(&mut zone_deg1.crit_top3[ti], d);
-                }
-            } else if t.fate == TARGET_UNSUMMON {
-                if is_uns {
-                    if !leaf.bounced[ti] {
-                        leaf.bounced[ti] = true;
-                        if !leaf.push_strike(StrikeEntry {
-                            fi: fi as u8,
-                            ti: ti as u8,
-                            amount: 1,
-                            is_flurry_split: false,
-                            is_uns_attack: true,
-                            crit_bonus: 0,
-                        }) {
-                            return UnifiedOutcome::CappedOrRealizeFailed;
-                        }
+                    if t.sc_uns_via_dmg && d < t.def {
+                        let prev = if zone_deg1.uns_chip_dmg[ti] == 0 {
+                            u16::MAX
+                        } else {
+                            zone_deg1.uns_chip_dmg[ti]
+                        };
+                        zone_deg1.uns_chip_dmg[ti] = prev.min(d);
                     }
-                } else if !leaf.bounced[ti] && !leaf.chipped[ti] {
+                }
+            } else if (t.fate == TARGET_UNSUMMON && !t.persistent && is_uns)
+                || (t.fate == TARGET_KILL && t.doom_star_ok && is_uns)
+            {
+                if !leaf.bounced[ti] {
+                    leaf.bounced[ti] = true;
+                    if !leaf.push_strike(StrikeEntry {
+                        fi: fi as u8,
+                        ti: ti as u8,
+                        amount: 1,
+                        is_flurry_split: false,
+                        is_uns_attack: true,
+                        crit_bonus: 0,
+                    }) {
+                        return UnifiedOutcome::CappedOrRealizeFailed;
+                    }
+                }
+            } else if t.fate == TARGET_UNSUMMON && !t.sc_uns_via_dmg {
+                if !leaf.bounced[ti] && !leaf.chipped[ti] {
                     let chip_amt = if is_flurry { 1 } else { dmg };
                     leaf.chipped[ti] = true;
                     leaf.unit_dmg[ti] = leaf.unit_dmg[ti].saturating_add(u16::from(chip_amt));
@@ -3284,12 +3549,19 @@ fn solve_unified_exact(
             if ((a.union_mask >> ti) & 1) == 0 {
                 continue;
             }
-            if targets[ti].fate == TARGET_UNSUMMON {
-                if a.is_uns {
+            let t = &targets[ti];
+            if t.fate == TARGET_UNSUMMON {
+                if a.is_uns && !t.persistent {
                     rem_can_uns[idx][ti] = true;
+                } else if t.sc_uns_via_dmg {
+                    hits_kill = true;
+                    rem_max_dmg[idx][ti] = rem_max_dmg[idx][ti].saturating_add(a_cap);
+                    rem_can_chip[idx][ti] = true;
                 } else {
                     rem_can_chip[idx][ti] = true;
                 }
+            } else if a.is_uns && !t.persistent {
+                rem_can_uns[idx][ti] = true;
             } else {
                 hits_kill = true;
                 rem_max_dmg[idx][ti] = rem_max_dmg[idx][ti].saturating_add(a_cap);
@@ -3303,12 +3575,14 @@ fn solve_unified_exact(
             max_unit_crit = cb;
         }
     }
-    for ti in n_uns..m {
-        if leaf.crit_top3[ti][0] > max_unit_crit {
-            max_unit_crit = leaf.crit_top3[ti][0];
-        }
-        if zone_deg1.crit_top3[ti][0] > max_unit_crit {
-            max_unit_crit = zone_deg1.crit_top3[ti][0];
+    for ti in 0..m {
+        if targets[ti].fate == TARGET_KILL || targets[ti].sc_uns_via_dmg {
+            if leaf.crit_top3[ti][0] > max_unit_crit {
+                max_unit_crit = leaf.crit_top3[ti][0];
+            }
+            if zone_deg1.crit_top3[ti][0] > max_unit_crit {
+                max_unit_crit = zone_deg1.crit_top3[ti][0];
+            }
         }
     }
     let max_crit_casts = u32::from(prof.hand_crit)
@@ -3319,9 +3593,12 @@ fn solve_unified_exact(
         };
     let (b3_max_base_dmg, b3_crit_cap): (u32, u16) = if let Some(b3) = b3_relax {
         if prof.phi_0 >= 1 {
-            let any_nn_kill = (n_uns..m).any(|ti| b3.non_necro_ok[ti]);
-            let any_nn_pers = (n_uns..m).any(|ti| b3.non_necro_ok[ti] && targets[ti].persistent);
-            let any_um_pers = (n_uns..m).any(|ti| b3.necro_um_ok[ti] && targets[ti].persistent);
+            let is_dmg_t = |ti: usize| targets[ti].fate == TARGET_KILL || targets[ti].sc_uns_via_dmg;
+            let any_nn_kill = (0..m).any(|ti| is_dmg_t(ti) && b3.non_necro_ok[ti]);
+            let any_nn_pers =
+                (0..m).any(|ti| is_dmg_t(ti) && b3.non_necro_ok[ti] && targets[ti].persistent);
+            let any_um_pers =
+                (0..m).any(|ti| is_dmg_t(ti) && b3.necro_um_ok[ti] && targets[ti].persistent);
             let nn_c = if any_nn_kill {
                 u32::from(prof.hand_cleave)
             } else {
@@ -3404,6 +3681,7 @@ fn solve_unified_exact(
         max_global_spell_dmg,
         b3_relax,
         zone_charge,
+        has_w5_target_relax,
         phi_offset_non_inf,
         phi_offset_inf,
         allow_multi_trap,
@@ -3442,34 +3720,77 @@ fn dfs_unified(ctx: &mut UnifiedSearchCtx<'_>, idx: usize, leaf: &mut LeafState)
     let can_bounce_spell = ctx.prof.can_cast_any
         && ctx.prof.phi_0 >= 1
         && (ctx.prof.hand_unsummon > 0 || ctx.prof.hand_wc > 0);
+    let mut total_deficit: u32 = 0;
     for ti in 0..ctx.n_uns {
+        let t = ctx.targets[ti];
         let b3_bounce = ctx.b3_relax.is_some_and(|b3| b3.can_bounce[ti]);
         let b3_chip = ctx.b3_relax.is_some_and(|b3| b3.can_chip_uns[ti]);
         let z_bounced = ctx.zone_charge.is_some_and(|zc| zc.deg1.bounced[ti]);
         let z_chipped = ctx.zone_charge.is_some_and(|zc| zc.deg1.chipped[ti]);
-        if !leaf.bounced[ti]
-            && !z_bounced
-            && !ctx.rem_can_uns[idx][ti]
-            && !b3_bounce
-            && (!can_bounce_spell
-                || (!leaf.chipped[ti] && !z_chipped && !ctx.rem_can_chip[idx][ti] && !b3_chip))
-        {
-            return;
+        let can_bounce_ok = !t.persistent
+            && (leaf.bounced[ti]
+                || z_bounced
+                || ctx.rem_can_uns[idx][ti]
+                || b3_bounce
+                || (can_bounce_spell
+                    && (leaf.chipped[ti]
+                        || z_chipped
+                        || ctx.rem_can_chip[idx][ti]
+                        || b3_chip)));
+        if !t.sc_uns_via_dmg {
+            if !can_bounce_ok {
+                return;
+            }
+        } else {
+            let z_dmg = ctx.zone_charge.map_or(0, |zc| zc.deg1.dmg[ti]);
+            let need = t.need.saturating_sub(leaf.unit_dmg[ti].saturating_add(z_dmg));
+            let b3_dmg = ctx.b3_relax.is_some_and(|b3| b3.can_dmg[ti]);
+            let can_dmg_ok = need == 0
+                || leaf.chipped[ti]
+                || z_chipped
+                || ctx.rem_max_dmg[idx][ti] > 0
+                || b3_dmg;
+            if !can_bounce_ok && !can_dmg_ok {
+                return;
+            }
+            if !can_bounce_ok {
+                total_deficit += u32::from(need);
+            }
         }
     }
-    let mut total_deficit: u32 = 0;
+    let mut doom_exempt = [0u16; MAX_DIRECT_TARGETS];
+    let mut n_doom_ex = 0usize;
     for ti in ctx.n_uns..ctx.m {
+        let t = ctx.targets[ti];
         let z_dmg = ctx.zone_charge.map_or(0, |zc| zc.deg1.dmg[ti]);
         let z_chipped = ctx.zone_charge.is_some_and(|zc| zc.deg1.chipped[ti]);
-        let need = ctx.targets[ti]
-            .need
-            .saturating_sub(leaf.unit_dmg[ti].saturating_add(z_dmg));
+        let need = t.need.saturating_sub(leaf.unit_dmg[ti].saturating_add(z_dmg));
         if need > 0 {
             let b3_dmg = ctx.b3_relax.is_some_and(|b3| b3.can_dmg[ti]);
             if !leaf.chipped[ti] && !z_chipped && ctx.rem_max_dmg[idx][ti] == 0 && !b3_dmg {
                 return;
             }
+            if t.doom_star_ok {
+                let z_bounced = ctx.zone_charge.is_some_and(|zc| zc.deg1.bounced[ti]);
+                let b3_bounce = ctx.b3_relax.is_some_and(|b3| b3.can_bounce[ti]);
+                if leaf.bounced[ti]
+                    || z_bounced
+                    || ctx.rem_can_uns[idx][ti]
+                    || can_bounce_spell
+                    || b3_bounce
+                {
+                    doom_exempt[n_doom_ex] = need;
+                    n_doom_ex += 1;
+                }
+            }
             total_deficit += u32::from(need);
+        }
+    }
+    if n_doom_ex > 0 {
+        doom_exempt[..n_doom_ex].sort_unstable_by(|a, b| b.cmp(a));
+        let take = n_doom_ex.min(usize::from(ctx.prof.hand_doom));
+        for &ex in &doom_exempt[..take] {
+            total_deficit = total_deficit.saturating_sub(u32::from(ex));
         }
     }
     if total_deficit > ctx.rem_total_dmg[idx] + ctx.max_global_spell_dmg {
@@ -3506,7 +3827,10 @@ fn dfs_unified(ctx: &mut UnifiedSearchCtx<'_>, idx: usize, leaf: &mut LeafState)
                 continue;
             }
             let t = ctx.targets[ti];
-            if t.fate == TARGET_UNSUMMON {
+            let is_bounce_or_uns_chip = (t.fate == TARGET_UNSUMMON
+                && (!t.sc_uns_via_dmg || (a.is_uns && !t.persistent)))
+                || (t.fate == TARGET_KILL && t.doom_star_ok && a.is_uns);
+            if is_bounce_or_uns_chip {
                 let skip_uns = if ctx.zone_charge.is_some() {
                     let static_hit = (ctx.atk_hexes[a.fi as usize]
                         & (attack_ring(t.cell, ctx.q.friends[a.fi as usize].range) & !bit(t.cell)))
@@ -3641,7 +3965,7 @@ fn dfs_flurry_split_sig(
         return;
     }
     let t = ctx.targets[ti];
-    if t.fate == TARGET_UNSUMMON {
+    if t.fate == TARGET_UNSUMMON && !t.sc_uns_via_dmg {
         let allow_chip = if ctx.zone_charge.is_some() {
             let static_hit = (ctx.atk_hexes[a.fi as usize]
                 & (attack_ring(t.cell, ctx.q.friends[a.fi as usize].range) & !bit(t.cell)))
@@ -3750,7 +4074,7 @@ fn dfs_multi_uns_split_sig(
         return;
     }
     let t = ctx.targets[ti];
-    if t.fate == TARGET_UNSUMMON {
+    if (t.fate == TARGET_UNSUMMON && !t.persistent) || (t.fate == TARGET_KILL && t.doom_star_ok) {
         let allow_bounce = if ctx.zone_charge.is_some() {
             let static_hit = (ctx.atk_hexes[a.fi as usize]
                 & (attack_ring(t.cell, ctx.q.friends[a.fi as usize].range) & !bit(t.cell)))
@@ -3874,7 +4198,7 @@ fn build_leaf_static_snap(
             snap.chipped[ti] = true;
             zone_uns_min_chip[ti] = 0;
         }
-        if ti < ctx.n_uns && zcfg.deg1.chipped[ti] {
+        if ti < ctx.n_uns && zcfg.deg1.chipped[ti] && zcfg.deg1.uns_chip_dmg[ti] > 0 {
             zone_uns_min_chip[ti] = zone_uns_min_chip[ti].min(zcfg.deg1.uns_chip_dmg[ti]);
         }
     }
@@ -3890,7 +4214,9 @@ fn build_leaf_static_snap(
                 hits_1cast[ti] = true;
             }
         }
-        if ctx.targets[ti].fate == TARGET_UNSUMMON {
+        if (st.is_uns_attack && !ctx.targets[ti].persistent)
+            || (ctx.targets[ti].fate == TARGET_UNSUMMON && !ctx.targets[ti].sc_uns_via_dmg)
+        {
             if st.is_uns_attack {
                 if static_ok {
                     snap.bounced[ti] = true;
@@ -3912,12 +4238,24 @@ fn build_leaf_static_snap(
                 }
             }
         } else if static_ok {
+            if ctx.targets[ti].sc_uns_via_dmg && !st.is_uns_attack {
+                let amt = u16::from(st.amount);
+                if amt < ctx.targets[ti].def {
+                    zone_uns_min_chip[ti] = zone_uns_min_chip[ti].min(amt);
+                }
+            }
             snap.chipped[ti] = true;
             snap.unit_dmg[ti] = snap.unit_dmg[ti].saturating_add(u16::from(st.amount));
             if st.crit_bonus > 0 {
                 push_top3(&mut snap.crit_top3[ti], st.crit_bonus);
             }
         } else {
+            if ctx.targets[ti].sc_uns_via_dmg && !st.is_uns_attack {
+                let amt = u16::from(st.amount);
+                if amt < ctx.targets[ti].def {
+                    zone_uns_min_chip[ti] = zone_uns_min_chip[ti].min(amt);
+                }
+            }
             snap.has_disp_benefit[ti] = true;
         }
     }
@@ -4139,8 +4477,11 @@ fn evaluate_leaf_spells_unified(ctx: &mut UnifiedSearchCtx<'_>, leaf: &LeafState
             if dup_sp.is_some() && phi_eff < 0 {
                 continue;
             }
-            if ctx.b3_relax.is_some() || ctx.zone_charge.is_some() {
-                debug_assert!(!ctx.try_realize, "b3_relax/zone_charge are refutation-only");
+            if ctx.b3_relax.is_some() || ctx.zone_charge.is_some() || ctx.has_w5_target_relax {
+                debug_assert!(
+                    !ctx.try_realize,
+                    "b3_relax/zone_charge/w5_target_relax are refutation-only"
+                );
                 let b3 = ctx.b3_relax.unwrap_or_default();
                 let zlc = zone_snap_opt.as_ref().map(|(snap, _)| ZoneLeafCharge {
                     snap,
@@ -4648,14 +4989,19 @@ fn allocate_spells_exact(
 }
 
 /// Sound refutation-only (`!try_realize`) spell allocator folding optimistic B3 strikes
-/// (`Cleave`, `Sunder`, `IntoTheVoid`, `UnholyMight`) alongside Cat 1a, `CriticalHit`, and
-/// `allow_multi_trap` (`#296`, `#299`).
+/// (`Cleave`, `Sunder`, `IntoTheVoid`, `UnholyMight`), Wave-5 `ImpendingDoom + *` &
+/// `SoulCatcher` relaxations, Cat 1a, `CriticalHit`, and `allow_multi_trap` (`#296`, `#299`, Wave 10).
 ///
-/// Exact game semantics (`game.rs:3510-3533, 3626-3664, 4003-4024, 4112-4155`):
+/// Exact game semantics (`game.rs:2653, 2700-2716, 3370, 3413, 3510-3545, 3626-3664, 4003-4024, 4112-4155`):
 /// - `Cleave` (cost `c0`): +1 dmg (+2 with 1 crit stack), no prior-damage precondition.
 /// - `Sunder` (cost `c1`): +2 dmg (+4 with 1 crit stack), no prior-damage precondition.
 /// - `IntoTheVoid` (cost `c1`): instant `*` unsummon on non-persistent OR +1 dmg (+2 with crit) on persistent.
 /// - `UnholyMight` (cost `c0`, necro adj): instant `*` unsummon on non-persistent OR +1 dmg (+2 with crit) on persistent.
+/// - `ImpendingDoom` (cost `c1`, non-repeatable duration, requires `damage_on > 0`):
+///   converts non-persistent `*` into `TARGET_KILL` (when `soul_catcher == 0`), and is mandatory
+///   alongside lethal damage for `TARGET_KILL` on `soul_catcher == 1`.
+/// - `SoulCatcher > 0` on `TARGET_UNSUMMON`: satisfied by EITHER `*` bounce (if `!persistent`)
+///   OR lethal damage (`need = def - init_dmg`).
 /// Returns `true` iff a feasible relaxed spell allocation exists!
 #[allow(clippy::too_many_arguments)]
 fn allocate_spells_relaxed_with_b3(
@@ -4678,14 +5024,16 @@ fn allocate_spells_relaxed_with_b3(
     };
 
     #[allow(clippy::too_many_arguments)]
-    fn rec_kill_b3(
+    fn rec_target_b3(
         targets: &[TargetInfo; MAX_DIRECT_TARGETS],
         m: usize,
+        n_uns: usize,
         leaf: &LeafState,
         b3: &B3RelaxInfo,
         inf: bool,
         allow_multi_trap: bool,
         zone_charge: Option<&ZoneLeafCharge<'_>>,
+        zone_uns_min_chip: Option<&[u16; MAX_DIRECT_TARGETS]>,
         ti: usize,
         rem_f: u8,
         rem_d: u8,
@@ -4697,6 +5045,7 @@ fn allocate_spells_relaxed_with_b3(
         rem_su: u8,
         rem_itv: u8,
         rem_um: u8,
+        rem_doom: u8,
         rem_phi: i32,
         extra_disp_mask: u8,
         extra_disp2_mask: u8,
@@ -4751,13 +5100,627 @@ fn allocate_spells_relaxed_with_b3(
                 rem_phi,
             );
         }
+
         let t = &targets[ti];
         let w = i32::from(t.ward);
         let c0 = if inf { 1 } else { 1 + w };
         let c1 = if inf { 1 } else { 2 + w };
-
         let try_both = zone_charge.is_some_and(|zc| zc.snap.has_disp_benefit[ti]);
         let disp_modes: &[bool] = if try_both { &[false, true] } else { &[false] };
+        let ti_bit = 1u8 << ti;
+
+        // ── Phase A: `TARGET_UNSUMMON` `*`-bounce options (when `!t.persistent`) ──
+        if ti < n_uns {
+            if !t.persistent {
+                for &disp_this_ti in disp_modes {
+                    let (static_nn_ok, needs_b3_origin_chip, req_disps) = if disp_this_ti {
+                        let zc = zone_charge.expect("try_both implies zone_charge");
+                        let snn = zc.cfg.static_b3.non_necro_ok[ti];
+                        let needs_b3 = t.init_dmg == 0 && !zc.snap.chipped[ti];
+                        let req = if zc.snap.needs_2plus_disps[ti] { 2u8 } else { 1u8 };
+                        (snn, needs_b3, req)
+                    } else {
+                        (false, false, 0u8)
+                    };
+                    if needs_b3_origin_chip
+                        && !(static_nn_ok && ((rem_cl > 0 && t.def > 1) || (rem_su > 0 && t.def > 2)))
+                    {
+                        continue;
+                    }
+                    let (bounced_ti, chipped_ti, u_dmg_ti, nn_ok, um_ok, nn_cap, um_cap) =
+                        if disp_this_ti {
+                            let zc = zone_charge.expect("try_both implies zone_charge");
+                            let min_c = zone_uns_min_chip.map_or(u16::MAX, |u| u[ti]);
+                            let (c, d) = if min_c < u16::MAX {
+                                (true, min_c)
+                            } else {
+                                (false, 0)
+                            };
+                            (
+                                leaf.bounced[ti] || zc.cfg.deg1.bounced[ti],
+                                c,
+                                d,
+                                b3.non_necro_ok[ti],
+                                b3.necro_um_ok[ti],
+                                b3.max_nn_b3[ti],
+                                b3.max_um[ti],
+                            )
+                        } else if let Some(zc) = zone_charge {
+                            (
+                                zc.snap.bounced[ti],
+                                zc.snap.chipped[ti],
+                                zc.snap.unit_dmg[ti],
+                                zc.cfg.static_b3.non_necro_ok[ti],
+                                zc.cfg.static_b3.necro_um_ok[ti],
+                                zc.cfg.static_b3.max_nn_b3[ti],
+                                zc.cfg.static_b3.max_um[ti],
+                            )
+                        } else {
+                            (
+                                leaf.bounced[ti],
+                                leaf.chipped[ti],
+                                leaf.unit_dmg[ti],
+                                b3.non_necro_ok[ti],
+                                b3.necro_um_ok[ti],
+                                b3.max_nn_b3[ti],
+                                b3.max_um[ti],
+                            )
+                        };
+                    let next_mask1 = extra_disp_mask | if req_disps >= 1 { ti_bit } else { 0 };
+                    let next_mask2 = extra_disp2_mask | if req_disps >= 2 { ti_bit } else { 0 };
+
+                    if bounced_ti {
+                        if !needs_b3_origin_chip {
+                            if rec_target_b3(
+                                targets,
+                                m,
+                                n_uns,
+                                leaf,
+                                b3,
+                                inf,
+                                allow_multi_trap,
+                                zone_charge,
+                                zone_uns_min_chip,
+                                ti + 1,
+                                rem_f,
+                                rem_d,
+                                rem_u,
+                                rem_wc,
+                                rem_tr,
+                                rem_cr,
+                                rem_cl,
+                                rem_su,
+                                rem_itv,
+                                rem_um,
+                                rem_doom,
+                                rem_phi,
+                                next_mask1,
+                                next_mask2,
+                                any_trap_disp,
+                            ) {
+                                return true;
+                            }
+                            if !disp_this_ti {
+                                if !t.sc_uns_via_dmg {
+                                    return false;
+                                }
+                                break;
+                            }
+                            continue;
+                        }
+                        if static_nn_ok
+                            && rem_cl > 0
+                            && t.def > 1
+                            && c0 <= rem_phi
+                            && rec_target_b3(
+                                targets,
+                                m,
+                                n_uns,
+                                leaf,
+                                b3,
+                                inf,
+                                allow_multi_trap,
+                                zone_charge,
+                                zone_uns_min_chip,
+                                ti + 1,
+                                rem_f,
+                                rem_d,
+                                rem_u,
+                                rem_wc,
+                                rem_tr,
+                                rem_cr,
+                                rem_cl - 1,
+                                rem_su,
+                                rem_itv,
+                                rem_um,
+                                rem_doom,
+                                rem_phi - c0,
+                                next_mask1,
+                                next_mask2,
+                                any_trap_disp,
+                            )
+                        {
+                            return true;
+                        }
+                        if static_nn_ok
+                            && rem_su > 0
+                            && t.def > 2
+                            && c1 <= rem_phi
+                            && rec_target_b3(
+                                targets,
+                                m,
+                                n_uns,
+                                leaf,
+                                b3,
+                                inf,
+                                allow_multi_trap,
+                                zone_charge,
+                                zone_uns_min_chip,
+                                ti + 1,
+                                rem_f,
+                                rem_d,
+                                rem_u,
+                                rem_wc,
+                                rem_tr,
+                                rem_cr,
+                                rem_cl,
+                                rem_su - 1,
+                                rem_itv,
+                                rem_um,
+                                rem_doom,
+                                rem_phi - c1,
+                                next_mask1,
+                                next_mask2,
+                                any_trap_disp,
+                            )
+                        {
+                            return true;
+                        }
+                        continue;
+                    }
+
+                    // Option A: Instant B3 bounce (requires prior non-lethal static-`h1` B3 chip if `needs_b3_origin_chip`).
+                    if needs_b3_origin_chip {
+                        if um_ok && rem_um > 0 && um_cap > 0 {
+                            if static_nn_ok
+                                && rem_cl > 0
+                                && t.def > 1
+                                && 2 * c0 <= rem_phi
+                                && rec_target_b3(
+                                    targets,
+                                    m,
+                                    n_uns,
+                                    leaf,
+                                    b3,
+                                    inf,
+                                    allow_multi_trap,
+                                    zone_charge,
+                                    zone_uns_min_chip,
+                                    ti + 1,
+                                    rem_f,
+                                    rem_d,
+                                    rem_u,
+                                    rem_wc,
+                                    rem_tr,
+                                    rem_cr,
+                                    rem_cl - 1,
+                                    rem_su,
+                                    rem_itv,
+                                    rem_um - 1,
+                                    rem_doom,
+                                    rem_phi - 2 * c0,
+                                    next_mask1,
+                                    next_mask2,
+                                    any_trap_disp,
+                                )
+                            {
+                                return true;
+                            }
+                            if static_nn_ok
+                                && rem_su > 0
+                                && t.def > 2
+                                && c0 + c1 <= rem_phi
+                                && rec_target_b3(
+                                    targets,
+                                    m,
+                                    n_uns,
+                                    leaf,
+                                    b3,
+                                    inf,
+                                    allow_multi_trap,
+                                    zone_charge,
+                                    zone_uns_min_chip,
+                                    ti + 1,
+                                    rem_f,
+                                    rem_d,
+                                    rem_u,
+                                    rem_wc,
+                                    rem_tr,
+                                    rem_cr,
+                                    rem_cl,
+                                    rem_su - 1,
+                                    rem_itv,
+                                    rem_um - 1,
+                                    rem_doom,
+                                    rem_phi - (c0 + c1),
+                                    next_mask1,
+                                    next_mask2,
+                                    any_trap_disp,
+                                )
+                            {
+                                return true;
+                            }
+                        }
+                        if nn_ok && rem_itv > 0 && nn_cap >= 2 {
+                            if static_nn_ok
+                                && rem_cl > 0
+                                && t.def > 1
+                                && c0 + c1 <= rem_phi
+                                && rec_target_b3(
+                                    targets,
+                                    m,
+                                    n_uns,
+                                    leaf,
+                                    b3,
+                                    inf,
+                                    allow_multi_trap,
+                                    zone_charge,
+                                    zone_uns_min_chip,
+                                    ti + 1,
+                                    rem_f,
+                                    rem_d,
+                                    rem_u,
+                                    rem_wc,
+                                    rem_tr,
+                                    rem_cr,
+                                    rem_cl - 1,
+                                    rem_su,
+                                    rem_itv - 1,
+                                    rem_um,
+                                    rem_doom,
+                                    rem_phi - (c0 + c1),
+                                    next_mask1,
+                                    next_mask2,
+                                    any_trap_disp,
+                                )
+                            {
+                                return true;
+                            }
+                            if static_nn_ok
+                                && rem_su > 0
+                                && t.def > 2
+                                && 2 * c1 <= rem_phi
+                                && rec_target_b3(
+                                    targets,
+                                    m,
+                                    n_uns,
+                                    leaf,
+                                    b3,
+                                    inf,
+                                    allow_multi_trap,
+                                    zone_charge,
+                                    zone_uns_min_chip,
+                                    ti + 1,
+                                    rem_f,
+                                    rem_d,
+                                    rem_u,
+                                    rem_wc,
+                                    rem_tr,
+                                    rem_cr,
+                                    rem_cl,
+                                    rem_su - 1,
+                                    rem_itv - 1,
+                                    rem_um,
+                                    rem_doom,
+                                    rem_phi - 2 * c1,
+                                    next_mask1,
+                                    next_mask2,
+                                    any_trap_disp,
+                                )
+                            {
+                                return true;
+                            }
+                        }
+                        continue;
+                    }
+
+                    if um_ok
+                        && rem_um > 0
+                        && um_cap > 0
+                        && c0 <= rem_phi
+                        && rec_target_b3(
+                            targets,
+                            m,
+                            n_uns,
+                            leaf,
+                            b3,
+                            inf,
+                            allow_multi_trap,
+                            zone_charge,
+                            zone_uns_min_chip,
+                            ti + 1,
+                            rem_f,
+                            rem_d,
+                            rem_u,
+                            rem_wc,
+                            rem_tr,
+                            rem_cr,
+                            rem_cl,
+                            rem_su,
+                            rem_itv,
+                            rem_um - 1,
+                            rem_doom,
+                            rem_phi - c0,
+                            next_mask1,
+                            next_mask2,
+                            any_trap_disp,
+                        )
+                    {
+                        return true;
+                    }
+                    if nn_ok
+                        && rem_itv > 0
+                        && nn_cap > 0
+                        && c1 <= rem_phi
+                        && rec_target_b3(
+                            targets,
+                            m,
+                            n_uns,
+                            leaf,
+                            b3,
+                            inf,
+                            allow_multi_trap,
+                            zone_charge,
+                            zone_uns_min_chip,
+                            ti + 1,
+                            rem_f,
+                            rem_d,
+                            rem_u,
+                            rem_wc,
+                            rem_tr,
+                            rem_cr,
+                            rem_cl,
+                            rem_su,
+                            rem_itv - 1,
+                            rem_um,
+                            rem_doom,
+                            rem_phi - c1,
+                            next_mask1,
+                            next_mask2,
+                            any_trap_disp,
+                        )
+                    {
+                        return true;
+                    }
+
+                    // Option B: Already non-lethally chipped -> bounce with `Unsummon` or `WildCard`.
+                    if chipped_ti && t.init_dmg + u_dmg_ti < t.def {
+                        if rem_u > 0
+                            && c0 <= rem_phi
+                            && rec_target_b3(
+                                targets,
+                                m,
+                                n_uns,
+                                leaf,
+                                b3,
+                                inf,
+                                allow_multi_trap,
+                                zone_charge,
+                                zone_uns_min_chip,
+                                ti + 1,
+                                rem_f,
+                                rem_d,
+                                rem_u - 1,
+                                rem_wc,
+                                rem_tr,
+                                rem_cr,
+                                rem_cl,
+                                rem_su,
+                                rem_itv,
+                                rem_um,
+                                rem_doom,
+                                rem_phi - c0,
+                                next_mask1,
+                                next_mask2,
+                                any_trap_disp,
+                            )
+                        {
+                            return true;
+                        }
+                        if rem_wc > 0
+                            && c1 <= rem_phi
+                            && rec_target_b3(
+                                targets,
+                                m,
+                                n_uns,
+                                leaf,
+                                b3,
+                                inf,
+                                allow_multi_trap,
+                                zone_charge,
+                                zone_uns_min_chip,
+                                ti + 1,
+                                rem_f,
+                                rem_d,
+                                rem_u,
+                                rem_wc - 1,
+                                rem_tr,
+                                rem_cr,
+                                rem_cl,
+                                rem_su,
+                                rem_itv,
+                                rem_um,
+                                rem_doom,
+                                rem_phi - c1,
+                                next_mask1,
+                                next_mask2,
+                                any_trap_disp,
+                            )
+                        {
+                            return true;
+                        }
+                    }
+
+                    // Option C: Undamaged -> non-lethal B3 chip (`Cleave`/`Sunder`) + bounce (`Unsummon`/`WildCard`).
+                    if !chipped_ti && nn_ok && nn_cap > 0 {
+                        if rem_cl > 0 && t.def > 1 {
+                            if rem_u > 0
+                                && 2 * c0 <= rem_phi
+                                && rec_target_b3(
+                                    targets,
+                                    m,
+                                    n_uns,
+                                    leaf,
+                                    b3,
+                                    inf,
+                                    allow_multi_trap,
+                                    zone_charge,
+                                    zone_uns_min_chip,
+                                    ti + 1,
+                                    rem_f,
+                                    rem_d,
+                                    rem_u - 1,
+                                    rem_wc,
+                                    rem_tr,
+                                    rem_cr,
+                                    rem_cl - 1,
+                                    rem_su,
+                                    rem_itv,
+                                    rem_um,
+                                    rem_doom,
+                                    rem_phi - 2 * c0,
+                                    next_mask1,
+                                    next_mask2,
+                                    any_trap_disp,
+                                )
+                            {
+                                return true;
+                            }
+                            if rem_wc > 0
+                                && c0 + c1 <= rem_phi
+                                && rec_target_b3(
+                                    targets,
+                                    m,
+                                    n_uns,
+                                    leaf,
+                                    b3,
+                                    inf,
+                                    allow_multi_trap,
+                                    zone_charge,
+                                    zone_uns_min_chip,
+                                    ti + 1,
+                                    rem_f,
+                                    rem_d,
+                                    rem_u,
+                                    rem_wc - 1,
+                                    rem_tr,
+                                    rem_cr,
+                                    rem_cl - 1,
+                                    rem_su,
+                                    rem_itv,
+                                    rem_um,
+                                    rem_doom,
+                                    rem_phi - (c0 + c1),
+                                    next_mask1,
+                                    next_mask2,
+                                    any_trap_disp,
+                                )
+                            {
+                                return true;
+                            }
+                        }
+                        if rem_su > 0 && t.def > 2 {
+                            if rem_u > 0
+                                && c1 + c0 <= rem_phi
+                                && rec_target_b3(
+                                    targets,
+                                    m,
+                                    n_uns,
+                                    leaf,
+                                    b3,
+                                    inf,
+                                    allow_multi_trap,
+                                    zone_charge,
+                                    zone_uns_min_chip,
+                                    ti + 1,
+                                    rem_f,
+                                    rem_d,
+                                    rem_u - 1,
+                                    rem_wc,
+                                    rem_tr,
+                                    rem_cr,
+                                    rem_cl,
+                                    rem_su - 1,
+                                    rem_itv,
+                                    rem_um,
+                                    rem_doom,
+                                    rem_phi - (c1 + c0),
+                                    next_mask1,
+                                    next_mask2,
+                                    any_trap_disp,
+                                )
+                            {
+                                return true;
+                            }
+                            if rem_wc > 0
+                                && 2 * c1 <= rem_phi
+                                && rec_target_b3(
+                                    targets,
+                                    m,
+                                    n_uns,
+                                    leaf,
+                                    b3,
+                                    inf,
+                                    allow_multi_trap,
+                                    zone_charge,
+                                    zone_uns_min_chip,
+                                    ti + 1,
+                                    rem_f,
+                                    rem_d,
+                                    rem_u,
+                                    rem_wc - 1,
+                                    rem_tr,
+                                    rem_cr,
+                                    rem_cl,
+                                    rem_su - 1,
+                                    rem_itv,
+                                    rem_um,
+                                    rem_doom,
+                                    rem_phi - 2 * c1,
+                                    next_mask1,
+                                    next_mask2,
+                                    any_trap_disp,
+                                )
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            // Non-SoulCatcher `TARGET_UNSUMMON` cannot be satisfied by lethal damage.
+            if !t.sc_uns_via_dmg {
+                return false;
+            }
+        }
+
+        // ── Phase B: `TARGET_KILL` (plus `SoulCatcher > 0` `TARGET_UNSUMMON` lethal-damage fallthrough) ──
+        let (rem_doom_eff, rem_phi_eff, allow_doom_star) = if ti >= n_uns {
+            if t.soul_catcher >= 2 {
+                return false;
+            }
+            if t.soul_catcher == 1 {
+                // Killing a `SoulCatcher(1)` enemy requires lethal damage + `ImpendingDoom` (`game.rs:2700-2716`).
+                if rem_doom == 0 || c1 > rem_phi || (t.init_dmg == 0 && t.def <= 1) {
+                    return false;
+                }
+                (rem_doom - 1, rem_phi - c1, false)
+            } else {
+                (rem_doom, rem_phi, t.doom_star_ok)
+            }
+        } else {
+            (rem_doom, rem_phi, false)
+        };
 
         for &disp_this_ti in disp_modes {
             let (static_nn_ok, static_um_ok, needs_b3_origin_chip, req_disps) = if disp_this_ti {
@@ -4778,7 +5741,16 @@ fn allocate_spells_relaxed_with_b3(
                     continue;
                 }
             }
-            let (u_dmg, u_chipped, u_top3, nn_ok, um_ok) = if disp_this_ti {
+            let (
+                base_u_dmg,
+                base_u_chipped,
+                base_u_top3,
+                base_nn_ok,
+                um_ok,
+                base_nn_cap,
+                um_cap,
+                base_bounced_ti,
+            ) = if disp_this_ti {
                 let zc = zone_charge.expect("try_both implies zone_charge");
                 let mut merged_top3 = leaf.crit_top3[ti];
                 for &v in &zc.cfg.deg1.crit_top3[ti] {
@@ -4792,6 +5764,9 @@ fn allocate_spells_relaxed_with_b3(
                     merged_top3,
                     b3.non_necro_ok[ti],
                     b3.necro_um_ok[ti],
+                    b3.max_nn_b3[ti],
+                    b3.max_um[ti],
+                    leaf.bounced[ti] || zc.cfg.deg1.bounced[ti],
                 )
             } else if let Some(zc) = zone_charge {
                 (
@@ -4800,6 +5775,9 @@ fn allocate_spells_relaxed_with_b3(
                     zc.snap.crit_top3[ti],
                     zc.cfg.static_b3.non_necro_ok[ti],
                     zc.cfg.static_b3.necro_um_ok[ti],
+                    zc.cfg.static_b3.max_nn_b3[ti],
+                    zc.cfg.static_b3.max_um[ti],
+                    zc.snap.bounced[ti],
                 )
             } else {
                 (
@@ -4808,22 +5786,92 @@ fn allocate_spells_relaxed_with_b3(
                     leaf.crit_top3[ti],
                     b3.non_necro_ok[ti],
                     b3.necro_um_ok[ti],
+                    b3.max_nn_b3[ti],
+                    b3.max_um[ti],
+                    leaf.bounced[ti],
                 )
             };
-            let ti_bit = 1u8 << ti;
+
+            // On 0-disp leaves (`zone_charge.is_none()`), when `tot_nn == 1` and a sole
+            // single-attack non-necro friend `sfi` attacked `ti`, `sfi` cannot BOTH attack `ti`
+            // AND cast non-necro B3 on `ti` (`last_attack_target[sfi] == ti`!). Split cleanly into:
+            // (0) `sfi` attacks `ti` (`nn_ok = false`), OR (1) `sfi` arms B3 on another enemy (`nn_ok = true`, `sfi` strike excluded).
+            let sole_conflict_fi = if zone_charge.is_none() && base_nn_ok {
+                b3.sole_nn_single_fi[ti].filter(|&sfi| {
+                    leaf.strikes[..leaf.n_strikes]
+                        .iter()
+                        .any(|st| st.ti as usize == ti && st.fi == sfi)
+                })
+            } else {
+                None
+            };
+            let b3_split_count = if sole_conflict_fi.is_some() { 2usize } else { 1usize };
+
+            for b3_split in 0..b3_split_count {
+                let (u_dmg, u_chipped, u_top3, nn_ok, nn_cap, bounced_ti) =
+                    if let Some(sfi) = sole_conflict_fi {
+                        if b3_split == 0 {
+                            (
+                                base_u_dmg,
+                                base_u_chipped,
+                                base_u_top3,
+                                false,
+                                0u8,
+                                base_bounced_ti,
+                            )
+                        } else {
+                            let mut alt_dmg = 0u16;
+                            let mut alt_chipped = t.init_dmg > 0;
+                            let mut alt_top3 = [0u16; 3];
+                            let mut alt_bounced = false;
+                            for &st in &leaf.strikes[..leaf.n_strikes] {
+                                if st.ti as usize != ti || st.fi == sfi {
+                                    continue;
+                                }
+                                if st.is_uns_attack && !t.persistent {
+                                    alt_bounced = true;
+                                } else {
+                                    alt_chipped = true;
+                                    alt_dmg = alt_dmg.saturating_add(u16::from(st.amount));
+                                    if st.crit_bonus > 0 {
+                                        push_top3(&mut alt_top3, st.crit_bonus);
+                                    }
+                                }
+                            }
+                            (
+                                alt_dmg,
+                                alt_chipped,
+                                alt_top3,
+                                base_nn_ok,
+                                base_nn_cap,
+                                alt_bounced,
+                            )
+                        }
+                    } else {
+                        (
+                            base_u_dmg,
+                            base_u_chipped,
+                            base_u_top3,
+                            base_nn_ok,
+                            base_nn_cap,
+                            base_bounced_ti,
+                        )
+                    };
             let next_mask1_no_trap = extra_disp_mask | if req_disps >= 1 { ti_bit } else { 0 };
             let next_mask2_no_trap = extra_disp2_mask | if req_disps >= 2 { ti_bit } else { 0 };
             let need = t.need.saturating_sub(u_dmg);
             if need == 0 {
                 if !needs_b3_origin_chip {
-                    if rec_kill_b3(
+                    if rec_target_b3(
                         targets,
                         m,
+                        n_uns,
                         leaf,
                         b3,
                         inf,
                         allow_multi_trap,
                         zone_charge,
+                        zone_uns_min_chip,
                         ti + 1,
                         rem_f,
                         rem_d,
@@ -4835,7 +5883,8 @@ fn allocate_spells_relaxed_with_b3(
                         rem_su,
                         rem_itv,
                         rem_um,
-                        rem_phi,
+                        rem_doom_eff,
+                        rem_phi_eff,
                         next_mask1_no_trap,
                         next_mask2_no_trap,
                         any_trap_disp,
@@ -4848,20 +5897,20 @@ fn allocate_spells_relaxed_with_b3(
                     }
                     continue;
                 }
-                // `disp_this_ti == true` on an `init_dmg == 0` target with no static unit hit at `h1`:
-                // even when disp-only unit strikes cover `t.need`, we MUST still spend >= 1 static-`h1`
-                // B3 chip before any Cat-2a displacement can move `ti` off `h1`!
                 if static_nn_ok
                     && rem_cl > 0
-                    && c0 <= rem_phi
-                    && rec_kill_b3(
+                    && nn_cap > 0
+                    && c0 <= rem_phi_eff
+                    && rec_target_b3(
                         targets,
                         m,
+                        n_uns,
                         leaf,
                         b3,
                         inf,
                         allow_multi_trap,
                         zone_charge,
+                        zone_uns_min_chip,
                         ti + 1,
                         rem_f,
                         rem_d,
@@ -4873,7 +5922,8 @@ fn allocate_spells_relaxed_with_b3(
                         rem_su,
                         rem_itv,
                         rem_um,
-                        rem_phi - c0,
+                        rem_doom_eff,
+                        rem_phi_eff - c0,
                         next_mask1_no_trap,
                         next_mask2_no_trap,
                         any_trap_disp,
@@ -4883,15 +5933,18 @@ fn allocate_spells_relaxed_with_b3(
                 }
                 if static_nn_ok
                     && rem_su > 0
-                    && c1 <= rem_phi
-                    && rec_kill_b3(
+                    && nn_cap > 0
+                    && c1 <= rem_phi_eff
+                    && rec_target_b3(
                         targets,
                         m,
+                        n_uns,
                         leaf,
                         b3,
                         inf,
                         allow_multi_trap,
                         zone_charge,
+                        zone_uns_min_chip,
                         ti + 1,
                         rem_f,
                         rem_d,
@@ -4903,7 +5956,8 @@ fn allocate_spells_relaxed_with_b3(
                         rem_su - 1,
                         rem_itv,
                         rem_um,
-                        rem_phi - c1,
+                        rem_doom_eff,
+                        rem_phi_eff - c1,
                         next_mask1_no_trap,
                         next_mask2_no_trap,
                         any_trap_disp,
@@ -4914,15 +5968,18 @@ fn allocate_spells_relaxed_with_b3(
                 if static_um_ok
                     && t.persistent
                     && rem_um > 0
-                    && c0 <= rem_phi
-                    && rec_kill_b3(
+                    && um_cap > 0
+                    && c0 <= rem_phi_eff
+                    && rec_target_b3(
                         targets,
                         m,
+                        n_uns,
                         leaf,
                         b3,
                         inf,
                         allow_multi_trap,
                         zone_charge,
+                        zone_uns_min_chip,
                         ti + 1,
                         rem_f,
                         rem_d,
@@ -4934,7 +5991,8 @@ fn allocate_spells_relaxed_with_b3(
                         rem_su,
                         rem_itv,
                         rem_um - 1,
-                        rem_phi - c0,
+                        rem_doom_eff,
+                        rem_phi_eff - c0,
                         next_mask1_no_trap,
                         next_mask2_no_trap,
                         any_trap_disp,
@@ -4945,15 +6003,18 @@ fn allocate_spells_relaxed_with_b3(
                 if static_nn_ok
                     && t.persistent
                     && rem_itv > 0
-                    && c1 <= rem_phi
-                    && rec_kill_b3(
+                    && nn_cap > 0
+                    && c1 <= rem_phi_eff
+                    && rec_target_b3(
                         targets,
                         m,
+                        n_uns,
                         leaf,
                         b3,
                         inf,
                         allow_multi_trap,
                         zone_charge,
+                        zone_uns_min_chip,
                         ti + 1,
                         rem_f,
                         rem_d,
@@ -4965,7 +6026,8 @@ fn allocate_spells_relaxed_with_b3(
                         rem_su,
                         rem_itv - 1,
                         rem_um,
-                        rem_phi - c1,
+                        rem_doom_eff,
+                        rem_phi_eff - c1,
                         next_mask1_no_trap,
                         next_mask2_no_trap,
                         any_trap_disp,
@@ -4976,25 +6038,230 @@ fn allocate_spells_relaxed_with_b3(
                 continue;
             }
 
+            // Sound `ImpendingDoom + *` shortcut for non-persistent `soul_catcher == 0` `TARGET_KILL`!
+            if allow_doom_star && rem_doom_eff > 0 && c1 <= rem_phi_eff {
+                let mut chip_opts: [(u8, u8, i32); 2] = [(0, 0, 0); 2];
+                let mut n_chip = 0usize;
+                if needs_b3_origin_chip {
+                    if static_nn_ok && nn_cap > 0 {
+                        if rem_cl > 0 && t.def > 1 {
+                            chip_opts[n_chip] = (1, 0, c0);
+                            n_chip += 1;
+                        }
+                        if rem_su > 0 && t.def > 2 {
+                            chip_opts[n_chip] = (0, 1, c1);
+                            n_chip += 1;
+                        }
+                    }
+                } else if u_chipped {
+                    chip_opts[0] = (0, 0, 0);
+                    n_chip = 1;
+                } else if nn_ok && nn_cap > 0 {
+                    if rem_cl > 0 && t.def > 1 {
+                        chip_opts[n_chip] = (1, 0, c0);
+                        n_chip += 1;
+                    }
+                    if rem_su > 0 && t.def > 2 {
+                        chip_opts[n_chip] = (0, 1, c1);
+                        n_chip += 1;
+                    }
+                }
+                for &(d_cl, d_su, chip_phi) in &chip_opts[..n_chip] {
+                    let doom_cost = chip_phi + c1;
+                    if doom_cost > rem_phi_eff {
+                        continue;
+                    }
+                    let rem_p = rem_phi_eff - doom_cost;
+                    let cl_n = rem_cl - d_cl;
+                    let su_n = rem_su - d_su;
+                    let doom_n = rem_doom_eff - 1;
+                    let nn_left = nn_cap.saturating_sub(d_cl.saturating_add(d_su));
+                    if bounced_ti
+                        && rec_target_b3(
+                            targets,
+                            m,
+                            n_uns,
+                            leaf,
+                            b3,
+                            inf,
+                            allow_multi_trap,
+                            zone_charge,
+                            zone_uns_min_chip,
+                            ti + 1,
+                            rem_f,
+                            rem_d,
+                            rem_u,
+                            rem_wc,
+                            rem_tr,
+                            rem_cr,
+                            cl_n,
+                            su_n,
+                            rem_itv,
+                            rem_um,
+                            doom_n,
+                            rem_p,
+                            next_mask1_no_trap,
+                            next_mask2_no_trap,
+                            any_trap_disp,
+                        )
+                    {
+                        return true;
+                    }
+                    if um_ok
+                        && rem_um > 0
+                        && um_cap > 0
+                        && c0 <= rem_p
+                        && rec_target_b3(
+                            targets,
+                            m,
+                            n_uns,
+                            leaf,
+                            b3,
+                            inf,
+                            allow_multi_trap,
+                            zone_charge,
+                            zone_uns_min_chip,
+                            ti + 1,
+                            rem_f,
+                            rem_d,
+                            rem_u,
+                            rem_wc,
+                            rem_tr,
+                            rem_cr,
+                            cl_n,
+                            su_n,
+                            rem_itv,
+                            rem_um - 1,
+                            doom_n,
+                            rem_p - c0,
+                            next_mask1_no_trap,
+                            next_mask2_no_trap,
+                            any_trap_disp,
+                        )
+                    {
+                        return true;
+                    }
+                    if nn_ok
+                        && rem_itv > 0
+                        && nn_left > 0
+                        && c1 <= rem_p
+                        && rec_target_b3(
+                            targets,
+                            m,
+                            n_uns,
+                            leaf,
+                            b3,
+                            inf,
+                            allow_multi_trap,
+                            zone_charge,
+                            zone_uns_min_chip,
+                            ti + 1,
+                            rem_f,
+                            rem_d,
+                            rem_u,
+                            rem_wc,
+                            rem_tr,
+                            rem_cr,
+                            cl_n,
+                            su_n,
+                            rem_itv - 1,
+                            rem_um,
+                            doom_n,
+                            rem_p - c1,
+                            next_mask1_no_trap,
+                            next_mask2_no_trap,
+                            any_trap_disp,
+                        )
+                    {
+                        return true;
+                    }
+                    if rem_u > 0
+                        && c0 <= rem_p
+                        && rec_target_b3(
+                            targets,
+                            m,
+                            n_uns,
+                            leaf,
+                            b3,
+                            inf,
+                            allow_multi_trap,
+                            zone_charge,
+                            zone_uns_min_chip,
+                            ti + 1,
+                            rem_f,
+                            rem_d,
+                            rem_u - 1,
+                            rem_wc,
+                            rem_tr,
+                            rem_cr,
+                            cl_n,
+                            su_n,
+                            rem_itv,
+                            rem_um,
+                            doom_n,
+                            rem_p - c0,
+                            next_mask1_no_trap,
+                            next_mask2_no_trap,
+                            any_trap_disp,
+                        )
+                    {
+                        return true;
+                    }
+                    if rem_wc > 0
+                        && c1 <= rem_p
+                        && rec_target_b3(
+                            targets,
+                            m,
+                            n_uns,
+                            leaf,
+                            b3,
+                            inf,
+                            allow_multi_trap,
+                            zone_charge,
+                            zone_uns_min_chip,
+                            ti + 1,
+                            rem_f,
+                            rem_d,
+                            rem_u,
+                            rem_wc - 1,
+                            rem_tr,
+                            rem_cr,
+                            cl_n,
+                            su_n,
+                            rem_itv,
+                            rem_um,
+                            doom_n,
+                            rem_p - c1,
+                            next_mask1_no_trap,
+                            next_mask2_no_trap,
+                            any_trap_disp,
+                        )
+                    {
+                        return true;
+                    }
+                }
+            }
+
             let max_su = if nn_ok {
-                rem_su.min(need.div_ceil(2) as u8)
+                rem_su.min(need.div_ceil(2) as u8).min(nn_cap)
             } else {
                 0
             };
             for su in 0..=max_su {
                 let su_phi = i32::from(su) * c1;
-                if su_phi > rem_phi {
+                if su_phi > rem_phi_eff {
                     break;
                 }
                 let after_su = need.saturating_sub(u16::from(su) * 2);
+                let nn_left_cl = nn_cap.saturating_sub(su);
                 let max_cl = if nn_ok {
-                    rem_cl.min(after_su.min(u16::from(u8::MAX)) as u8)
+                    rem_cl.min(after_su.min(u16::from(u8::MAX)) as u8).min(nn_left_cl)
                 } else {
                     0
                 };
                 for cl in 0..=max_cl {
                     let cl_phi = su_phi + i32::from(cl) * c0;
-                    if cl_phi > rem_phi {
+                    if cl_phi > rem_phi_eff {
                         break;
                     }
                     let after_cl = after_su.saturating_sub(u16::from(cl));
@@ -5002,13 +6269,15 @@ fn allocate_spells_relaxed_with_b3(
                     let min_um_need =
                         u16::from(needs_b3_origin_chip && static_um_ok && !static_nn_spent);
                     let max_um = if um_ok && t.persistent {
-                        rem_um.min(after_cl.max(min_um_need).min(u16::from(u8::MAX)) as u8)
+                        rem_um
+                            .min(after_cl.max(min_um_need).min(u16::from(u8::MAX)) as u8)
+                            .min(um_cap)
                     } else {
                         0
                     };
                     for um in 0..=max_um {
                         let um_phi = cl_phi + i32::from(um) * c0;
-                        if um_phi > rem_phi {
+                        if um_phi > rem_phi_eff {
                             break;
                         }
                         let after_um = after_cl.saturating_sub(u16::from(um));
@@ -5019,14 +6288,17 @@ fn allocate_spells_relaxed_with_b3(
                                 && !static_nn_spent
                                 && !static_um_spent,
                         );
+                        let nn_left_iv = nn_left_cl.saturating_sub(cl);
                         let max_iv = if nn_ok && t.persistent {
-                            rem_itv.min(after_um.max(min_iv_need).min(u16::from(u8::MAX)) as u8)
+                            rem_itv
+                                .min(after_um.max(min_iv_need).min(u16::from(u8::MAX)) as u8)
+                                .min(nn_left_iv)
                         } else {
                             0
                         };
                         for iv in 0..=max_iv {
                             let b3_phi = um_phi + i32::from(iv) * c1;
-                            if b3_phi > rem_phi {
+                            if b3_phi > rem_phi_eff {
                                 break;
                             }
                             if needs_b3_origin_chip {
@@ -5038,16 +6310,18 @@ fn allocate_spells_relaxed_with_b3(
                                 }
                             }
                             let after_b3 = after_um.saturating_sub(u16::from(iv));
-                            let rem_phi_b3 = rem_phi - b3_phi;
+                            let rem_phi_b3 = rem_phi_eff - b3_phi;
                             if after_b3 == 0 {
-                                if rec_kill_b3(
+                                if rec_target_b3(
                                     targets,
                                     m,
+                                    n_uns,
                                     leaf,
                                     b3,
                                     inf,
                                     allow_multi_trap,
                                     zone_charge,
+                                    zone_uns_min_chip,
                                     ti + 1,
                                     rem_f,
                                     rem_d,
@@ -5059,6 +6333,7 @@ fn allocate_spells_relaxed_with_b3(
                                     rem_su - su,
                                     rem_itv - iv,
                                     rem_um - um,
+                                    rem_doom_eff,
                                     rem_phi_b3,
                                     next_mask1_no_trap,
                                     next_mask2_no_trap,
@@ -5098,14 +6373,16 @@ fn allocate_spells_relaxed_with_b3(
                                 };
                                 let after_cr = after_b3.saturating_sub(gain);
                                 if after_cr == 0 {
-                                    if rec_kill_b3(
+                                    if rec_target_b3(
                                         targets,
                                         m,
+                                        n_uns,
                                         leaf,
                                         b3,
                                         inf,
                                         allow_multi_trap,
                                         zone_charge,
+                                        zone_uns_min_chip,
                                         ti + 1,
                                         rem_f,
                                         rem_d,
@@ -5117,6 +6394,7 @@ fn allocate_spells_relaxed_with_b3(
                                         rem_su - su,
                                         rem_itv - iv,
                                         rem_um - um,
+                                        rem_doom_eff,
                                         rem_phi_b3 - cr_cost,
                                         next_mask1_no_trap,
                                         next_mask2_no_trap,
@@ -5169,14 +6447,16 @@ fn allocate_spells_relaxed_with_b3(
                                             | if rem_req >= 2 { ti_bit } else { 0 };
                                         let next_trap_disp =
                                             any_trap_disp || (tr > 0 && (disp_this_ti || tr >= 2));
-                                        if rec_kill_b3(
+                                        if rec_target_b3(
                                             targets,
                                             m,
+                                            n_uns,
                                             leaf,
                                             b3,
                                             inf,
                                             allow_multi_trap,
                                             zone_charge,
+                                            zone_uns_min_chip,
                                             ti + 1,
                                             rem_f - f_use,
                                             rem_d - d,
@@ -5188,6 +6468,7 @@ fn allocate_spells_relaxed_with_b3(
                                             rem_su - su,
                                             rem_itv - iv,
                                             rem_um - um,
+                                            rem_doom_eff,
                                             rem_phi_b3 - step_phi,
                                             next_mask1_tr,
                                             next_mask2_tr,
@@ -5202,622 +6483,12 @@ fn allocate_spells_relaxed_with_b3(
                     }
                 }
             }
-        }
-        false
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn rec_uns_b3(
-        targets: &[TargetInfo; MAX_DIRECT_TARGETS],
-        m: usize,
-        n_uns: usize,
-        leaf: &LeafState,
-        b3: &B3RelaxInfo,
-        inf: bool,
-        allow_multi_trap: bool,
-        zone_charge: Option<&ZoneLeafCharge<'_>>,
-        zone_uns_min_chip: Option<&[u16; MAX_DIRECT_TARGETS]>,
-        ti: usize,
-        rem_f: u8,
-        rem_d: u8,
-        rem_u: u8,
-        rem_wc: u8,
-        rem_tr: u8,
-        rem_cr: u8,
-        rem_cl: u8,
-        rem_su: u8,
-        rem_itv: u8,
-        rem_um: u8,
-        rem_phi: i32,
-        extra_disp_mask: u8,
-        extra_disp2_mask: u8,
-    ) -> bool {
-        if ti == n_uns {
-            return rec_kill_b3(
-                targets,
-                m,
-                leaf,
-                b3,
-                inf,
-                allow_multi_trap,
-                zone_charge,
-                n_uns,
-                rem_f,
-                rem_d,
-                rem_u,
-                rem_wc,
-                rem_tr,
-                rem_cr,
-                rem_cl,
-                rem_su,
-                rem_itv,
-                rem_um,
-                rem_phi,
-                extra_disp_mask,
-                extra_disp2_mask,
-                false,
-            );
-        }
-        let t = &targets[ti];
-        let w = i32::from(t.ward);
-        let c0 = if inf { 1 } else { 1 + w };
-        let c1 = if inf { 1 } else { 2 + w };
-
-        let try_both = zone_charge.is_some_and(|zc| zc.snap.has_disp_benefit[ti]);
-        let disp_modes: &[bool] = if try_both { &[false, true] } else { &[false] };
-
-        for &disp_this_ti in disp_modes {
-            let (static_nn_ok, needs_b3_origin_chip, req_disps) = if disp_this_ti {
-                let zc = zone_charge.expect("try_both implies zone_charge");
-                let snn = zc.cfg.static_b3.non_necro_ok[ti];
-                let needs_b3 = t.init_dmg == 0 && !zc.snap.chipped[ti];
-                let req = if zc.snap.needs_2plus_disps[ti] { 2u8 } else { 1u8 };
-                (snn, needs_b3, req)
-            } else {
-                (false, false, 0u8)
-            };
-            if needs_b3_origin_chip
-                && !(static_nn_ok && ((rem_cl > 0 && t.def > 1) || (rem_su > 0 && t.def > 2)))
-            {
-                continue;
-            }
-            let (bounced_ti, chipped_ti, u_dmg_ti, nn_ok, um_ok) = if disp_this_ti {
-                let zc = zone_charge.expect("try_both implies zone_charge");
-                let min_c = zone_uns_min_chip.map_or(u16::MAX, |u| u[ti]);
-                let (c, d) = if min_c < u16::MAX {
-                    (true, min_c)
-                } else {
-                    (false, 0)
-                };
-                (
-                    leaf.bounced[ti] || zc.cfg.deg1.bounced[ti],
-                    c,
-                    d,
-                    b3.non_necro_ok[ti],
-                    b3.necro_um_ok[ti],
-                )
-            } else if let Some(zc) = zone_charge {
-                (
-                    zc.snap.bounced[ti],
-                    zc.snap.chipped[ti],
-                    zc.snap.unit_dmg[ti],
-                    zc.cfg.static_b3.non_necro_ok[ti],
-                    zc.cfg.static_b3.necro_um_ok[ti],
-                )
-            } else {
-                (
-                    leaf.bounced[ti],
-                    leaf.chipped[ti],
-                    leaf.unit_dmg[ti],
-                    b3.non_necro_ok[ti],
-                    b3.necro_um_ok[ti],
-                )
-            };
-            let ti_bit = 1u8 << ti;
-            let next_mask1 = extra_disp_mask | if req_disps >= 1 { ti_bit } else { 0 };
-            let next_mask2 = extra_disp2_mask | if req_disps >= 2 { ti_bit } else { 0 };
-
-            if bounced_ti {
-                if !needs_b3_origin_chip {
-                    if rec_uns_b3(
-                        targets,
-                        m,
-                        n_uns,
-                        leaf,
-                        b3,
-                        inf,
-                        allow_multi_trap,
-                        zone_charge,
-                        zone_uns_min_chip,
-                        ti + 1,
-                        rem_f,
-                        rem_d,
-                        rem_u,
-                        rem_wc,
-                        rem_tr,
-                        rem_cr,
-                        rem_cl,
-                        rem_su,
-                        rem_itv,
-                        rem_um,
-                        rem_phi,
-                        next_mask1,
-                        next_mask2,
-                    ) {
-                        return true;
-                    }
-                    if !disp_this_ti {
-                        return false;
-                    }
-                    continue;
-                }
-                // `disp_this_ti == true` with `init_dmg == 0` and no static unit chip at `h1`:
-                // must spend 1 non-lethal static-`h1` `Cleave`/`Sunder` chip before displacing `ti`!
-                if static_nn_ok
-                    && rem_cl > 0
-                    && t.def > 1
-                    && c0 <= rem_phi
-                    && rec_uns_b3(
-                        targets,
-                        m,
-                        n_uns,
-                        leaf,
-                        b3,
-                        inf,
-                        allow_multi_trap,
-                        zone_charge,
-                        zone_uns_min_chip,
-                        ti + 1,
-                        rem_f,
-                        rem_d,
-                        rem_u,
-                        rem_wc,
-                        rem_tr,
-                        rem_cr,
-                        rem_cl - 1,
-                        rem_su,
-                        rem_itv,
-                        rem_um,
-                        rem_phi - c0,
-                        next_mask1,
-                        next_mask2,
-                    )
-                {
-                    return true;
-                }
-                if static_nn_ok
-                    && rem_su > 0
-                    && t.def > 2
-                    && c1 <= rem_phi
-                    && rec_uns_b3(
-                        targets,
-                        m,
-                        n_uns,
-                        leaf,
-                        b3,
-                        inf,
-                        allow_multi_trap,
-                        zone_charge,
-                        zone_uns_min_chip,
-                        ti + 1,
-                        rem_f,
-                        rem_d,
-                        rem_u,
-                        rem_wc,
-                        rem_tr,
-                        rem_cr,
-                        rem_cl,
-                        rem_su - 1,
-                        rem_itv,
-                        rem_um,
-                        rem_phi - c1,
-                        next_mask1,
-                        next_mask2,
-                    )
-                {
-                    return true;
-                }
-                continue;
-            }
-
-            // Option A: Instant B3 bounce (requires prior non-lethal static-`h1` B3 chip if `needs_b3_origin_chip`).
-            if needs_b3_origin_chip {
-                if um_ok && rem_um > 0 {
-                    if static_nn_ok
-                        && rem_cl > 0
-                        && t.def > 1
-                        && 2 * c0 <= rem_phi
-                        && rec_uns_b3(
-                            targets,
-                            m,
-                            n_uns,
-                            leaf,
-                            b3,
-                            inf,
-                            allow_multi_trap,
-                            zone_charge,
-                            zone_uns_min_chip,
-                            ti + 1,
-                            rem_f,
-                            rem_d,
-                            rem_u,
-                            rem_wc,
-                            rem_tr,
-                            rem_cr,
-                            rem_cl - 1,
-                            rem_su,
-                            rem_itv,
-                            rem_um - 1,
-                            rem_phi - 2 * c0,
-                            next_mask1,
-                            next_mask2,
-                        )
-                    {
-                        return true;
-                    }
-                    if static_nn_ok
-                        && rem_su > 0
-                        && t.def > 2
-                        && c0 + c1 <= rem_phi
-                        && rec_uns_b3(
-                            targets,
-                            m,
-                            n_uns,
-                            leaf,
-                            b3,
-                            inf,
-                            allow_multi_trap,
-                            zone_charge,
-                            zone_uns_min_chip,
-                            ti + 1,
-                            rem_f,
-                            rem_d,
-                            rem_u,
-                            rem_wc,
-                            rem_tr,
-                            rem_cr,
-                            rem_cl,
-                            rem_su - 1,
-                            rem_itv,
-                            rem_um - 1,
-                            rem_phi - (c0 + c1),
-                            next_mask1,
-                            next_mask2,
-                        )
-                    {
-                        return true;
-                    }
-                }
-                if nn_ok && rem_itv > 0 {
-                    if static_nn_ok
-                        && rem_cl > 0
-                        && t.def > 1
-                        && c0 + c1 <= rem_phi
-                        && rec_uns_b3(
-                            targets,
-                            m,
-                            n_uns,
-                            leaf,
-                            b3,
-                            inf,
-                            allow_multi_trap,
-                            zone_charge,
-                            zone_uns_min_chip,
-                            ti + 1,
-                            rem_f,
-                            rem_d,
-                            rem_u,
-                            rem_wc,
-                            rem_tr,
-                            rem_cr,
-                            rem_cl - 1,
-                            rem_su,
-                            rem_itv - 1,
-                            rem_um,
-                            rem_phi - (c0 + c1),
-                            next_mask1,
-                            next_mask2,
-                        )
-                    {
-                        return true;
-                    }
-                    if static_nn_ok
-                        && rem_su > 0
-                        && t.def > 2
-                        && 2 * c1 <= rem_phi
-                        && rec_uns_b3(
-                            targets,
-                            m,
-                            n_uns,
-                            leaf,
-                            b3,
-                            inf,
-                            allow_multi_trap,
-                            zone_charge,
-                            zone_uns_min_chip,
-                            ti + 1,
-                            rem_f,
-                            rem_d,
-                            rem_u,
-                            rem_wc,
-                            rem_tr,
-                            rem_cr,
-                            rem_cl,
-                            rem_su - 1,
-                            rem_itv - 1,
-                            rem_um,
-                            rem_phi - 2 * c1,
-                            next_mask1,
-                            next_mask2,
-                        )
-                    {
-                        return true;
-                    }
-                }
-                // Options B & C (`Unsummon`/`WildCard`) are global-range: any static-`h1` chip
-                // already enabled them in `disp_this_ti == false` with 0 target displacements!
-                continue;
-            }
-
-            if um_ok
-                && rem_um > 0
-                && c0 <= rem_phi
-                && rec_uns_b3(
-                    targets,
-                    m,
-                    n_uns,
-                    leaf,
-                    b3,
-                    inf,
-                    allow_multi_trap,
-                    zone_charge,
-                    zone_uns_min_chip,
-                    ti + 1,
-                    rem_f,
-                    rem_d,
-                    rem_u,
-                    rem_wc,
-                    rem_tr,
-                    rem_cr,
-                    rem_cl,
-                    rem_su,
-                    rem_itv,
-                    rem_um - 1,
-                    rem_phi - c0,
-                    next_mask1,
-                    next_mask2,
-                )
-            {
-                return true;
-            }
-            if nn_ok
-                && rem_itv > 0
-                && c1 <= rem_phi
-                && rec_uns_b3(
-                    targets,
-                    m,
-                    n_uns,
-                    leaf,
-                    b3,
-                    inf,
-                    allow_multi_trap,
-                    zone_charge,
-                    zone_uns_min_chip,
-                    ti + 1,
-                    rem_f,
-                    rem_d,
-                    rem_u,
-                    rem_wc,
-                    rem_tr,
-                    rem_cr,
-                    rem_cl,
-                    rem_su,
-                    rem_itv - 1,
-                    rem_um,
-                    rem_phi - c1,
-                    next_mask1,
-                    next_mask2,
-                )
-            {
-                return true;
-            }
-
-            // Option B: Already chipped -> bounce with `Unsummon` or `WildCard`.
-            if chipped_ti && t.init_dmg + u_dmg_ti < t.def {
-                if rem_u > 0
-                    && c0 <= rem_phi
-                    && rec_uns_b3(
-                        targets,
-                        m,
-                        n_uns,
-                        leaf,
-                        b3,
-                        inf,
-                        allow_multi_trap,
-                        zone_charge,
-                        zone_uns_min_chip,
-                        ti + 1,
-                        rem_f,
-                        rem_d,
-                        rem_u - 1,
-                        rem_wc,
-                        rem_tr,
-                        rem_cr,
-                        rem_cl,
-                        rem_su,
-                        rem_itv,
-                        rem_um,
-                        rem_phi - c0,
-                        next_mask1,
-                        next_mask2,
-                    )
-                {
-                    return true;
-                }
-                if rem_wc > 0
-                    && c1 <= rem_phi
-                    && rec_uns_b3(
-                        targets,
-                        m,
-                        n_uns,
-                        leaf,
-                        b3,
-                        inf,
-                        allow_multi_trap,
-                        zone_charge,
-                        zone_uns_min_chip,
-                        ti + 1,
-                        rem_f,
-                        rem_d,
-                        rem_u,
-                        rem_wc - 1,
-                        rem_tr,
-                        rem_cr,
-                        rem_cl,
-                        rem_su,
-                        rem_itv,
-                        rem_um,
-                        rem_phi - c1,
-                        next_mask1,
-                        next_mask2,
-                    )
-                {
-                    return true;
-                }
-            }
-
-            // Option C: Undamaged -> non-lethal B3 chip (`Cleave`/`Sunder`) + bounce (`Unsummon`/`WildCard`).
-            if !chipped_ti && nn_ok {
-                if rem_cl > 0 && t.def > 1 {
-                    if rem_u > 0
-                        && 2 * c0 <= rem_phi
-                        && rec_uns_b3(
-                            targets,
-                            m,
-                            n_uns,
-                            leaf,
-                            b3,
-                            inf,
-                            allow_multi_trap,
-                            zone_charge,
-                            zone_uns_min_chip,
-                            ti + 1,
-                            rem_f,
-                            rem_d,
-                            rem_u - 1,
-                            rem_wc,
-                            rem_tr,
-                            rem_cr,
-                            rem_cl - 1,
-                            rem_su,
-                            rem_itv,
-                            rem_um,
-                            rem_phi - 2 * c0,
-                            next_mask1,
-                            next_mask2,
-                        )
-                    {
-                        return true;
-                    }
-                    if rem_wc > 0
-                        && c0 + c1 <= rem_phi
-                        && rec_uns_b3(
-                            targets,
-                            m,
-                            n_uns,
-                            leaf,
-                            b3,
-                            inf,
-                            allow_multi_trap,
-                            zone_charge,
-                            zone_uns_min_chip,
-                            ti + 1,
-                            rem_f,
-                            rem_d,
-                            rem_u,
-                            rem_wc - 1,
-                            rem_tr,
-                            rem_cr,
-                            rem_cl - 1,
-                            rem_su,
-                            rem_itv,
-                            rem_um,
-                            rem_phi - (c0 + c1),
-                            next_mask1,
-                            next_mask2,
-                        )
-                    {
-                        return true;
-                    }
-                }
-                if rem_su > 0 && t.def > 2 {
-                    if rem_u > 0
-                        && c1 + c0 <= rem_phi
-                        && rec_uns_b3(
-                            targets,
-                            m,
-                            n_uns,
-                            leaf,
-                            b3,
-                            inf,
-                            allow_multi_trap,
-                            zone_charge,
-                            zone_uns_min_chip,
-                            ti + 1,
-                            rem_f,
-                            rem_d,
-                            rem_u - 1,
-                            rem_wc,
-                            rem_tr,
-                            rem_cr,
-                            rem_cl,
-                            rem_su - 1,
-                            rem_itv,
-                            rem_um,
-                            rem_phi - (c1 + c0),
-                            next_mask1,
-                            next_mask2,
-                        )
-                    {
-                        return true;
-                    }
-                    if rem_wc > 0
-                        && 2 * c1 <= rem_phi
-                        && rec_uns_b3(
-                            targets,
-                            m,
-                            n_uns,
-                            leaf,
-                            b3,
-                            inf,
-                            allow_multi_trap,
-                            zone_charge,
-                            zone_uns_min_chip,
-                            ti + 1,
-                            rem_f,
-                            rem_d,
-                            rem_u,
-                            rem_wc - 1,
-                            rem_tr,
-                            rem_cr,
-                            rem_cl,
-                            rem_su - 1,
-                            rem_itv,
-                            rem_um,
-                            rem_phi - 2 * c1,
-                            next_mask1,
-                            next_mask2,
-                        )
-                    {
-                        return true;
-                    }
-                }
             }
         }
         false
     }
 
-    rec_uns_b3(
+    rec_target_b3(
         targets,
         m,
         n_uns,
@@ -5838,9 +6509,11 @@ fn allocate_spells_relaxed_with_b3(
         prof.hand_sunder,
         prof.hand_itv,
         prof.hand_um,
+        prof.hand_doom,
         rem_phi,
         0,
         0,
+        false,
     )
 }
 
@@ -7293,10 +7966,26 @@ fn build_disp_zone_relax(
 
     let mut vacate_stay_bb: Bb = 0;
     let mut min_stay_eff_ward: u8 = u8::MAX;
+    let mut enemy_zone_no_fb_bb = [0u128; MAX_UNITS];
+    let mut enemy_zone_1cast_bb = [0u128; MAX_UNITS];
     for ei in 0..q.ne {
+        let h1 = q.enemies[ei].cell;
+        enemy_zone_no_fb_bb[ei] = bit(h1);
+        enemy_zone_1cast_bb[ei] = bit(h1);
         if stay_has_zone[ei] {
-            vacate_stay_bb |= bit(q.enemies[ei].cell);
+            vacate_stay_bb |= bit(h1);
             min_stay_eff_ward = min_stay_eff_ward.min(eff_ward_arr[ei]);
+        }
+        if !q.enemies[ei].necro && can_disp_target[ei] {
+            let allowed = enter_bb_arr[ei] & !permanently_occ_bb;
+            let (z_excl, z_1cast) =
+                disp_bfs_zone(h1, allowed, &bounds_no_fb[ei].0, bounds_no_fb[ei].1);
+            enemy_zone_no_fb_bb[ei] |= z_excl;
+            enemy_zone_1cast_bb[ei] = z_1cast;
+            // When B3 spells exist, displacing ANY non-Necro enemy could arm B3 on a static target!
+            if prof.k_1c > 0 && z_excl != 0 {
+                min_stay_eff_ward = min_stay_eff_ward.min(eff_ward_arr[ei]);
+            }
         }
     }
 
@@ -7312,11 +8001,8 @@ fn build_disp_zone_relax(
         if ei != NO_CELL && can_disp_target[ei as usize] {
             let e_idx = ei as usize;
             target_eff_ward[ti] = eff_ward_arr[e_idx];
-            let allowed = enter_bb_arr[e_idx] & !permanently_occ_bb;
-            let (z_excl, z_1cast) =
-                disp_bfs_zone(h1, allowed, &bounds_no_fb[e_idx].0, bounds_no_fb[e_idx].1);
-            target_zone_bb[ti] |= z_excl;
-            target_zone_1cast_bb[ti] = z_1cast;
+            target_zone_bb[ti] = enemy_zone_no_fb_bb[e_idx];
+            target_zone_1cast_bb[ti] = enemy_zone_1cast_bb[e_idx];
         }
     }
 
@@ -7324,6 +8010,7 @@ fn build_disp_zone_relax(
         vacate_stay_bb,
         target_zone_bb,
         target_zone_1cast_bb,
+        enemy_zone_no_fb_bb,
         min_stay_eff_ward,
         target_eff_ward,
     }
@@ -7436,35 +8123,388 @@ fn prove_1card_disp_unsat(
     true
 }
 
-// ── Stage 3b: Unified Partial & Complete Single-Slot Cat 1c (B3) Witness Lift ────────────────
+// ── Stage 3b: Unified Partial & Complete Multi-B3 & `ImpendingDoom` Witness Lifts ───────────
 
-/// Fast witness-only lift when `k_1c > 0` (`Cleave`/`Sunder`/`IntoTheVoid`/`UnholyMight`)
-/// supporting BOTH partial and complete queries, verified strictly by `sat::verify`.
-fn try_single_b3_witness_unified(
+/// Maximum recursive B3 witness probes per query (bounded microsecond budget).
+const B3_WITNESS_BUDGET: usize = 24;
+/// Maximum chained B3 casts explored directly in `try_b3_witness_unified`.
+const B3_WITNESS_MAX_DEPTH: u8 = 3;
+/// Maximum `ImpendingDoom` witness probes per query.
+const DOOM_WITNESS_BUDGET: usize = 12;
+
+/// Remap `fixes` onto intermediate combat state `s1` (after a B3 or `ImpendingDoom` prefix
+/// with friendly positions `f_pos`), solve the remaining 0-disp combat via `solve_unified_exact`,
+/// and strictly verify the complete trace against `base` + `fixes` via `build_verified_spec_from_trace`.
+#[allow(clippy::too_many_arguments)]
+fn solve_remapped_suffix(
     base: &MinionsState,
-    prof: &CombatSpellProfile,
+    q: &ParsedQuery,
+    fixes: &[Fix],
+    allow_exile: bool,
+    e_fate: &[u8; MAX_UNITS],
+    s1: &MinionsState,
+    prefix: &[MinionsMove],
+    f_pos: &[u8; MAX_UNITS],
+) -> Option<(TurnSpec, Vec<MinionsMove>)> {
+    let mut fixes2: Vec<Fix> = Vec::with_capacity(fixes.len());
+    for ei in 0..q.ne {
+        let ec = q.enemies[ei].cell;
+        let alive = s1.piece_at(ec).is_some_and(|(sd, _)| sd != base.side);
+        if let Some(t) = q.enemies[ei].fixed_fate {
+            if !alive {
+                if t == TARGET_STAY {
+                    return None;
+                }
+                continue;
+            }
+            fixes2.push(Fix::Fate { cell: ec, t });
+        } else if !alive && e_fate[ei] == TARGET_STAY {
+            return None;
+        }
+    }
+    for fi in 0..q.nf {
+        let Some(k) = q.friends[fi].fixed_move else {
+            continue;
+        };
+        let p_now = f_pos[fi];
+        if p_now == NO_CELL {
+            if k != MOVE_EXILE {
+                return None;
+            }
+            continue;
+        }
+        if k == MOVE_EXILE {
+            fixes2.push(Fix::Move {
+                cell: p_now,
+                k: MOVE_EXILE,
+            });
+        } else if p_now == q.friends[fi].fixed_dest {
+            fixes2.push(Fix::Move { cell: p_now, k: 0 });
+        } else if p_now == q.friends[fi].cell {
+            fixes2.push(Fix::Move { cell: p_now, k });
+        } else {
+            return None;
+        }
+    }
+
+    let q2 = ParsedQuery::parse(s1, &fixes2).ok()?;
+    let prof2 = CombatSpellProfile::from_state(s1);
+    let mut t2 = [TargetInfo::default(); MAX_DIRECT_TARGETS];
+    let mut m2 = 0usize;
+    let mut ef2 = [TARGET_STAY; MAX_UNITS];
+    for j in 0..q2.ne {
+        let orig_ei = q.enemy_idx[q2.enemies[j].cell as usize];
+        let want = q2.enemies[j].fixed_fate.unwrap_or_else(|| {
+            if orig_ei != NO_CELL {
+                e_fate[orig_ei as usize]
+            } else {
+                TARGET_STAY
+            }
+        });
+        ef2[j] = want;
+        if want == TARGET_UNSUMMON {
+            if m2 >= MAX_DIRECT_TARGETS {
+                return None;
+            }
+            t2[m2] = target_info_from_enemy(&q2.enemies[j], TARGET_UNSUMMON);
+            m2 += 1;
+        }
+    }
+    let n_uns2 = m2;
+    for j in 0..q2.ne {
+        if ef2[j] == TARGET_KILL {
+            if m2 >= MAX_DIRECT_TARGETS {
+                return None;
+            }
+            t2[m2] = target_info_from_enemy(&q2.enemies[j], TARGET_KILL);
+            m2 += 1;
+        }
+    }
+
+    let post_acts = if m2 == 0 {
+        try_zero_target_witness(s1, &q2, &fixes2).map(|(_, a)| a)?
+    } else {
+        match solve_unified_exact(
+            s1,
+            &prof2,
+            &q2,
+            &fixes2,
+            allow_exile,
+            1,
+            &t2,
+            m2,
+            n_uns2,
+            &ef2,
+            DispRelaxMode::None,
+            true,
+        ) {
+            UnifiedOutcome::Witness(_, a) => a,
+            _ => return None,
+        }
+    };
+
+    let mut full_acts = Vec::with_capacity(prefix.len() + post_acts.len());
+    full_acts.extend_from_slice(prefix);
+    full_acts.extend(post_acts);
+    let spec = build_verified_spec_from_trace(base, q, fixes, &full_acts)?;
+    Some((spec, full_acts))
+}
+
+/// Fast greedy suffix fallback for `try_b3_witness_rec` when W5 enemy triggers (`Absorb`/`Undying`/`SoulCatcher`)
+/// remain on the board and need extra strikes/spells beyond Life-1 `need`. Always verified by `build_verified_spec_from_trace`.
+fn try_greedy_w5_suffix(
+    base: &MinionsState,
     q: &ParsedQuery,
     fixes: &[Fix],
     e_fate: &[u8; MAX_UNITS],
+    s1: &MinionsState,
+    prefix: &[MinionsMove],
+    f_pos: &[u8; MAX_UNITS],
 ) -> Option<(TurnSpec, Vec<MinionsMove>)> {
-    if q.has_move_exile {
+    let mut s = s1.clone();
+    let mut acts = prefix.to_vec();
+    let mut cur_pos = *f_pos;
+
+    for _ in 0..q.nf + 2 {
+        let mut prog = false;
+        for fi in 0..q.nf {
+            if let Some(k) = q.friends[fi].fixed_move {
+                if k != MOVE_EXILE && cur_pos[fi] != q.friends[fi].fixed_dest {
+                    let mv = MinionsMove::Move {
+                        from: cur_pos[fi],
+                        to: q.friends[fi].fixed_dest,
+                    };
+                    if Minions::is_legal(&s, &mv) {
+                        s = Minions::apply(&s, &mv);
+                        acts.push(mv);
+                        cur_pos[fi] = q.friends[fi].fixed_dest;
+                        prog = true;
+                    }
+                }
+            }
+        }
+        if !prog {
+            break;
+        }
+    }
+    for fi in 0..q.nf {
+        let pj = cur_pos[fi];
+        if pj == NO_CELL {
+            continue;
+        }
+        for _ in 0..4 {
+            let Some((sd, u)) = s.piece_at(pj) else {
+                break;
+            };
+            if sd != base.side || !s.can_attack_piece(pj, u) {
+                break;
+            }
+            let mut hit = false;
+            for ek in 0..q.ne {
+                if e_fate[ek] == TARGET_STAY {
+                    continue;
+                }
+                let eck = q.enemies[ek].cell;
+                if s.piece_at(eck).is_none_or(|(esd, _)| esd == base.side) {
+                    continue;
+                }
+                let amv = MinionsMove::Attack { from: pj, to: eck };
+                if Minions::is_legal(&s, &amv) {
+                    s = Minions::apply(&s, &amv);
+                    acts.push(amv);
+                    hit = true;
+                    break;
+                }
+            }
+            if !hit {
+                break;
+            }
+        }
+    }
+    for ek in 0..q.ne {
+        if e_fate[ek] == TARGET_STAY {
+            continue;
+        }
+        let eck = q.enemies[ek].cell;
+        let candidates: &[MinionsMove] = if e_fate[ek] == TARGET_UNSUMMON {
+            &[
+                MinionsMove::CastSpell {
+                    spell: SpellId::Unsummon,
+                    target: eck,
+                },
+                MinionsMove::CastSpell2 {
+                    spell: SpellId::WildCard,
+                    target: eck,
+                    target2: WILD_CARD_MODE_UNSUMMON,
+                },
+                MinionsMove::CastSpell {
+                    spell: SpellId::Dismember,
+                    target: eck,
+                },
+                MinionsMove::CastSpell {
+                    spell: SpellId::Fester,
+                    target: eck,
+                },
+            ]
+        } else {
+            &[
+                MinionsMove::CastSpell {
+                    spell: SpellId::Fester,
+                    target: eck,
+                },
+                MinionsMove::CastSpell {
+                    spell: SpellId::Dismember,
+                    target: eck,
+                },
+                MinionsMove::CastSpell2 {
+                    spell: SpellId::WildCard,
+                    target: eck,
+                    target2: WILD_CARD_MODE_DAMAGE,
+                },
+                MinionsMove::CastSpell {
+                    spell: SpellId::Trap,
+                    target: eck,
+                },
+            ]
+        };
+        for _ in 0..4 {
+            if s.piece_at(eck).is_none_or(|(esd, _)| esd == base.side) {
+                break;
+            }
+            let mut cast = false;
+            for &cmv in candidates {
+                if Minions::is_legal(&s, &cmv) {
+                    s = Minions::apply(&s, &cmv);
+                    acts.push(cmv);
+                    cast = true;
+                    break;
+                }
+            }
+            if !cast {
+                break;
+            }
+        }
+    }
+    let spec = build_verified_spec_from_trace(base, q, fixes, &acts)?;
+    Some((spec, acts))
+}
+
+/// Move friend `fi` from `f_pos[fi]` to `src` in `s`, vacating a blocking friendly unit on `src`
+/// if needed (or executing a 2-unit swap cycle when `src` holds a friend wanting `f_pos[fi]`).
+fn move_friend_for_prefix(
+    s: &mut MinionsState,
+    acts: &mut Vec<MinionsMove>,
+    q: &ParsedQuery,
+    f_pos: &mut [u8; MAX_UNITS],
+    fi: usize,
+    src: u8,
+) -> bool {
+    let p_now = f_pos[fi];
+    if p_now == src {
+        return true;
+    }
+    if p_now == NO_CELL {
+        return false;
+    }
+    if let Some((sd, _)) = s.piece_at(src) {
+        if sd != s.side {
+            return false;
+        }
+        let Some(fblk) = (0..q.nf).find(|&fj| fj != fi && f_pos[fj] == src) else {
+            return false;
+        };
+        // Check 2-cycle swap first (`fi <-> fblk`).
+        let blk_wants_pnow = match q.friends[fblk].fixed_move {
+            Some(k) if k != MOVE_EXILE => q.friends[fblk].fixed_dest == p_now,
+            None => true,
+            _ => false,
+        };
+        if blk_wants_pnow {
+            let cyc = MinionsMove::cycle(&[p_now, src]);
+            if Minions::is_legal(s, &cyc) {
+                *s = Minions::apply(s, &cyc);
+                acts.push(cyc);
+                f_pos[fi] = src;
+                f_pos[fblk] = p_now;
+                return true;
+            }
+        }
+        let dst_opt = match q.friends[fblk].fixed_move {
+            Some(k) if k != MOVE_EXILE && q.friends[fblk].fixed_dest != src => {
+                Some(q.friends[fblk].fixed_dest)
+            }
+            None => {
+                let reach = s.move_reach_raw(src) & s.empty_bb();
+                cells(reach).next()
+            }
+            _ => None,
+        };
+        let Some(d_clr) = dst_opt else {
+            return false;
+        };
+        let clr_mv = MinionsMove::Move {
+            from: src,
+            to: d_clr,
+        };
+        if !Minions::is_legal(s, &clr_mv) {
+            return false;
+        }
+        *s = Minions::apply(s, &clr_mv);
+        acts.push(clr_mv);
+        f_pos[fblk] = d_clr;
+    }
+    let mv = MinionsMove::Move {
+        from: p_now,
+        to: src,
+    };
+    if !Minions::is_legal(s, &mv) {
+        return false;
+    }
+    *s = Minions::apply(s, &mv);
+    acts.push(mv);
+    f_pos[fi] = src;
+    true
+}
+
+/// Recursive multi-B3 witness builder (`depth_left <= 3`, bounded by `B3_WITNESS_BUDGET`):
+/// supports 1..=3 B3 casts (`Sunder`/`Cleave`/`IntoTheVoid`/`UnholyMight`), `CriticalHit`,
+/// `Repeat`, `ManaWell`, `MOVE_EXILE`, `Move::Cycle`, moving onto cleared enemy hexes,
+/// `already_attacked` friends, and exact `solve_unified_exact` suffix completion!
+#[allow(clippy::too_many_arguments)]
+fn try_b3_witness_rec(
+    base: &MinionsState,
+    q: &ParsedQuery,
+    fixes: &[Fix],
+    allow_exile: bool,
+    e_fate: &[u8; MAX_UNITS],
+    s_cur: &MinionsState,
+    prefix: &[MinionsMove],
+    f_pos: &[u8; MAX_UNITS],
+    depth_left: u8,
+    budget: &mut usize,
+) -> Option<(TurnSpec, Vec<MinionsMove>)> {
+    if depth_left == 0 || *budget == 0 {
+        return None;
+    }
+    let prof_cur = CombatSpellProfile::from_state(s_cur);
+    if prof_cur.k_1c == 0 || !prof_cur.can_cast_any || prof_cur.phi_0 <= 0 {
         return None;
     }
     let mut b3_spells = [SpellId::Cleave; 4];
     let mut nb3 = 0usize;
-    if prof.hand_sunder > 0 {
+    if prof_cur.hand_sunder > 0 {
         b3_spells[nb3] = SpellId::Sunder;
         nb3 += 1;
     }
-    if prof.hand_cleave > 0 {
+    if prof_cur.hand_cleave > 0 {
         b3_spells[nb3] = SpellId::Cleave;
         nb3 += 1;
     }
-    if prof.hand_itv > 0 {
+    if prof_cur.hand_itv > 0 {
         b3_spells[nb3] = SpellId::IntoTheVoid;
         nb3 += 1;
     }
-    if prof.hand_um > 0 {
+    if prof_cur.hand_um > 0 {
         b3_spells[nb3] = SpellId::UnholyMight;
         nb3 += 1;
     }
@@ -7472,84 +8512,381 @@ fn try_single_b3_witness_unified(
         return None;
     }
 
-    // Build concrete destinations for partial queries: fixed friends keep fixed_dest,
-    // open friends greedily step into range of targets if needed (else stay at orig).
-    let mut stay_bb: Bb = 0;
-    for ei in 0..q.ne {
-        if e_fate[ei] == TARGET_STAY {
-            stay_bb |= bit(q.enemies[ei].cell);
-        }
-    }
-    let mut f_dest = [NO_CELL; MAX_UNITS];
-    let mut occ = stay_bb;
     for fi in 0..q.nf {
-        if let Some(k) = q.friends[fi].fixed_move {
-            if k != MOVE_EXILE {
-                f_dest[fi] = q.friends[fi].fixed_dest;
-                occ |= bit(f_dest[fi]);
-            }
-        }
-    }
-    for fi in 0..q.nf {
-        if q.friends[fi].fixed_move.is_some() {
+        let p_now = f_pos[fi];
+        if p_now == NO_CELL {
             continue;
         }
-        let fr = &q.friends[fi];
-        let mut chosen = NO_CELL;
-        if fr.can_move && !fr.lumbering && fr.speed > 0 && fr.can_attack {
-            let ust = base.unsticky_stats_at(fr.cell);
-            let pass = base.passable_bb_for_stats(&ust, stay_bb);
-            let reach = reachable(bit(fr.cell), ust.speed, pass)
-                & !base.blocked_enter_bb_for_stats(&ust)
-                & !occ;
-            // Prefer a hex adjacent to >= 2 enemies (ideal for B3 arming + strike!).
-            let mut best_score = 0u32;
-            for h in cells(reach) {
-                let mut hits_t = 0u32;
-                let mut hits_any = 0u32;
-                for ei in 0..q.ne {
-                    let ec = q.enemies[ei].cell;
-                    if h != ec && dist(h, ec) <= u32::from(fr.range) {
-                        hits_any += 1;
-                        if e_fate[ei] != TARGET_STAY {
-                            hits_t += 1;
+        let Some((sd, u)) = s_cur.piece_at(p_now) else {
+            continue;
+        };
+        if sd != base.side {
+            continue;
+        }
+        let fst = s_cur.effective_stats_at(p_now);
+        if matches!(fst.attack, Attack::Damage(0)) {
+            continue;
+        }
+        let already_atk = (s_cur.pstate[p_now as usize] & ATTACKED) != 0;
+        let can_atk = s_cur.can_attack_piece(p_now, u);
+        if !already_atk && !can_atk {
+            continue;
+        }
+        let has_matching_b3 = b3_spells[..nb3]
+            .iter()
+            .any(|&sp| (sp == SpellId::UnholyMight) == fst.necromancer);
+        if !has_matching_b3 {
+            continue;
+        }
+
+        // Collect up to 3 candidate casting hexes for `fi`.
+        let mut src_cands = [NO_CELL; 3];
+        let mut n_src = 0usize;
+        if already_atk {
+            src_cands[0] = p_now;
+            n_src = 1;
+        } else {
+            match q.friends[fi].fixed_move {
+                Some(k) if k != MOVE_EXILE => {
+                    let dst = q.friends[fi].fixed_dest;
+                    if dst == p_now || (!fst.lumbering && s_cur.can_move_piece(p_now)) {
+                        src_cands[0] = dst;
+                        n_src = 1;
+                    }
+                }
+                _ => {
+                    src_cands[0] = p_now;
+                    n_src = 1;
+                    if !fst.lumbering && s_cur.can_move_piece(p_now) && fst.speed > 0 {
+                        let reach = s_cur.move_reach_raw(p_now) & s_cur.empty_bb() & !bit(p_now);
+                        let mut best1 = (0u32, NO_CELL);
+                        let mut best2 = (0u32, NO_CELL);
+                        for h in cells(reach) {
+                            let mut hits_t = 0u32;
+                            let mut hits_any = 0u32;
+                            for ei in 0..q.ne {
+                                let ec = q.enemies[ei].cell;
+                                if s_cur.piece_at(ec).is_none_or(|(esd, _)| esd == base.side) {
+                                    continue;
+                                }
+                                if h != ec && dist(h, ec) <= u32::from(fst.range) {
+                                    hits_any += 1;
+                                    if e_fate[ei] != TARGET_STAY && !q.enemies[ei].necro {
+                                        hits_t += 1;
+                                    }
+                                }
+                            }
+                            if hits_t == 0 || hits_any < 2 {
+                                continue;
+                            }
+                            let sc = hits_t * 4 + hits_any;
+                            if sc > best1.0 {
+                                best2 = best1;
+                                best1 = (sc, h);
+                            } else if sc > best2.0 {
+                                best2 = (sc, h);
+                            }
+                        }
+                        if best1.1 != NO_CELL && n_src < 3 {
+                            src_cands[n_src] = best1.1;
+                            n_src += 1;
+                        }
+                        if best2.1 != NO_CELL && n_src < 3 {
+                            src_cands[n_src] = best2.1;
+                            n_src += 1;
                         }
                     }
                 }
-                let sc = hits_t * 4 + hits_any + u32::from(h == fr.cell);
-                if sc > best_score {
-                    best_score = sc;
-                    chosen = h;
+            }
+        }
+        if n_src == 0 {
+            continue;
+        }
+
+        let b3_rng = if fst.necromancer {
+            u32::from(fst.range.min(1))
+        } else {
+            u32::from(fst.range)
+        };
+        let cur_lat = s_cur
+            .spells
+            .as_deref()
+            .map_or(NO_CELL, |sp| sp.last_attack_target[p_now as usize]);
+
+        for &src in &src_cands[..n_src] {
+            for &b3_sp in &b3_spells[..nb3] {
+                if (b3_sp == SpellId::UnholyMight) != fst.necromancer {
+                    continue;
+                }
+                for ei2 in 0..q.ne {
+                    if e_fate[ei2] == TARGET_STAY || q.enemies[ei2].necro {
+                        continue;
+                    }
+                    let ec2 = q.enemies[ei2].cell;
+                    if s_cur.piece_at(ec2).is_none_or(|(esd, _)| esd == base.side) {
+                        continue;
+                    }
+                    if dist(src, ec2) > b3_rng {
+                        continue;
+                    }
+                    // Skip `IntoTheVoid`/`UnholyMight` on non-persistent `TARGET_KILL` without Doom.
+                    if matches!(b3_sp, SpellId::IntoTheVoid | SpellId::UnholyMight)
+                        && e_fate[ei2] == TARGET_KILL
+                        && !s_cur.effective_stats_at(ec2).persistent
+                        && s_cur.unit_dur_at(ec2).doom_count() == 0
+                    {
+                        continue;
+                    }
+
+                    // Determine arming options: `None` if already armed for `ec2`, else up to 3 `ei1 != ei2`.
+                    let mut arm_opts: [Option<usize>; 3] = [None; 3];
+                    let mut n_arm = 0usize;
+                    if already_atk && src == p_now && cur_lat != ec2 {
+                        arm_opts[0] = None;
+                        n_arm = 1;
+                    } else if can_atk {
+                        let mut scored: [(u8, usize); MAX_UNITS] = [(0, 0); MAX_UNITS];
+                        let mut n_sc = 0usize;
+                        for ei1 in 0..q.ne {
+                            if ei1 == ei2 {
+                                continue;
+                            }
+                            let ec1 = q.enemies[ei1].cell;
+                            if s_cur.piece_at(ec1).is_none_or(|(esd, _)| esd == base.side) {
+                                continue;
+                            }
+                            if dist(src, ec1) > u32::from(fst.range) {
+                                continue;
+                            }
+                            let est1 = s_cur.effective_stats_at(ec1);
+                            let dur1 = s_cur.unit_dur_at(ec1);
+                            let dmg1 = s_cur.damage_on(ec1);
+                            if e_fate[ei1] == TARGET_STAY
+                                && !dur1.has_undying()
+                                && dur1.absorb_count() == 0
+                            {
+                                let non_lethal = match fst.attack {
+                                    Attack::Damage(d) if d > 0 => {
+                                        let hit = if fst.flurry { 1u16 } else { u16::from(d) };
+                                        dmg1 + hit < est1.defense
+                                    }
+                                    Attack::Unsummon(_) if est1.persistent => dmg1 + 1 < est1.defense,
+                                    _ => false,
+                                };
+                                if !non_lethal {
+                                    continue;
+                                }
+                            }
+                            if e_fate[ei1] == TARGET_UNSUMMON
+                                && dur1.soul_catcher_count() == 0
+                                && !dur1.has_undying()
+                                && dur1.absorb_count() == 0
+                            {
+                                let ok_uns = match fst.attack {
+                                    Attack::Unsummon(_) => true,
+                                    Attack::Damage(d) if d > 0 => {
+                                        let hit = if fst.flurry { 1u16 } else { u16::from(d) };
+                                        dmg1 + hit < est1.defense
+                                    }
+                                    _ => false,
+                                };
+                                if !ok_uns {
+                                    continue;
+                                }
+                            }
+                            let prio = if e_fate[ei1] != TARGET_STAY { 0u8 } else { 1u8 };
+                            scored[n_sc] = (prio, ei1);
+                            n_sc += 1;
+                        }
+                        scored[..n_sc].sort_by_key(|&(p, ei)| (p, ei));
+                        for &(_, ei1) in scored[..n_sc].iter().take(3) {
+                            arm_opts[n_arm] = Some(ei1);
+                            n_arm += 1;
+                        }
+                    }
+
+                    for &arm_opt in &arm_opts[..n_arm] {
+                        if *budget == 0 {
+                            return None;
+                        }
+                        *budget -= 1;
+
+                        let can_crit_b3 = prof_cur.hand_crit > 0
+                            && e_fate[ei2] == TARGET_KILL
+                            && (!matches!(b3_sp, SpellId::IntoTheVoid | SpellId::UnholyMight)
+                                || s_cur.effective_stats_at(ec2).persistent);
+                        let crit_opts: &[bool] = if can_crit_b3 { &[false, true] } else { &[false] };
+                        let rep_opts: &[bool] = if prof_cur.k_rep > 0
+                            && !prof_cur.repeat_armed
+                            && depth_left > 1
+                        {
+                            &[false, true]
+                        } else {
+                            &[false]
+                        };
+
+                        for &use_rep in rep_opts {
+                            for &use_crit in crit_opts {
+                                let mut s1 = s_cur.clone();
+                                let mut acts1 = prefix.to_vec();
+                                let mut f_pos1 = *f_pos;
+
+                                if !move_friend_for_prefix(&mut s1, &mut acts1, q, &mut f_pos1, fi, src)
+                                {
+                                    continue;
+                                }
+                                if let Some(ei1) = arm_opt {
+                                    let ec1 = q.enemies[ei1].cell;
+                                    let prim_mv = if fst.flurry
+                                        && (e_fate[ei1] == TARGET_STAY
+                                            || e_fate[ei1] == TARGET_UNSUMMON)
+                                    {
+                                        MinionsMove::AttackSplit {
+                                            from: src,
+                                            to: ec1,
+                                            dmg: 1,
+                                        }
+                                    } else {
+                                        MinionsMove::Attack { from: src, to: ec1 }
+                                    };
+                                    if !Minions::is_legal(&s1, &prim_mv) {
+                                        continue;
+                                    }
+                                    s1 = Minions::apply(&s1, &prim_mv);
+                                    acts1.push(prim_mv);
+                                    if e_fate[ei1] == TARGET_STAY
+                                        && s1.piece_at(ec1).is_none_or(|(esd, _)| esd == base.side)
+                                    {
+                                        continue;
+                                    }
+                                }
+                                if use_crit {
+                                    let cmv = MinionsMove::CastSpell {
+                                        spell: SpellId::CriticalHit,
+                                        target: ec2,
+                                    };
+                                    if !Minions::is_legal(&s1, &cmv) {
+                                        continue;
+                                    }
+                                    s1 = Minions::apply(&s1, &cmv);
+                                    acts1.push(cmv);
+                                }
+                                if use_rep {
+                                    let rmv = MinionsMove::CastSpell {
+                                        spell: SpellId::Repeat,
+                                        target: NO_CELL,
+                                    };
+                                    if !Minions::is_legal(&s1, &rmv) {
+                                        continue;
+                                    }
+                                    s1 = Minions::apply(&s1, &rmv);
+                                    acts1.push(rmv);
+                                }
+                                let b3_mv = if b3_sp == SpellId::UnholyMight {
+                                    MinionsMove::CastSpell {
+                                        spell: SpellId::UnholyMight,
+                                        target: ec2,
+                                    }
+                                } else {
+                                    MinionsMove::CastSpell2 {
+                                        spell: b3_sp,
+                                        target: src,
+                                        target2: ec2,
+                                    }
+                                };
+                                if !Minions::is_legal(&s1, &b3_mv) {
+                                    continue;
+                                }
+                                s1 = Minions::apply(&s1, &b3_mv);
+                                acts1.push(b3_mv);
+
+                                // 1. Try completing directly via `solve_unified_exact` (0-B3 suffix)!
+                                if !use_rep {
+                                    if let Some(res) = solve_remapped_suffix(
+                                        base,
+                                        q,
+                                        fixes,
+                                        allow_exile,
+                                        e_fate,
+                                        &s1,
+                                        &acts1,
+                                        &f_pos1,
+                                    ) {
+                                        return Some(res);
+                                    }
+                                    // Fast greedy fallback when W5 triggers (`Absorb`/`Undying`/`SoulCatcher`)
+                                    // remain on the board (extra strikes/spells beyond Life-1 `need`).
+                                    if s1.has_any_enemy_w5_trigger() {
+                                        if let Some(res) = try_greedy_w5_suffix(
+                                            base,
+                                            q,
+                                            fixes,
+                                            e_fate,
+                                            &s1,
+                                            &acts1,
+                                            &f_pos1,
+                                        ) {
+                                            return Some(res);
+                                        }
+                                    }
+                                }
+
+                                // 2. Chain a 2nd/3rd B3 cast when additional B3 spells remain!
+                                if depth_left > 1 && *budget > 0 {
+                                    if let Some(res) = try_b3_witness_rec(
+                                        base,
+                                        q,
+                                        fixes,
+                                        allow_exile,
+                                        e_fate,
+                                        &s1,
+                                        &acts1,
+                                        &f_pos1,
+                                        depth_left - 1,
+                                        budget,
+                                    ) {
+                                        return Some(res);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        if chosen == NO_CELL {
-            if !has(occ, fr.cell) {
-                chosen = fr.cell;
-            } else if fr.can_move && fr.speed > 0 {
-                let ust = base.unsticky_stats_at(fr.cell);
-                let pass = base.passable_bb_for_stats(&ust, stay_bb);
-                let reach = reachable(bit(fr.cell), ust.speed, pass)
-                    & !base.blocked_enter_bb_for_stats(&ust)
-                    & !occ;
-                chosen = cells(reach).next()?;
-            } else {
-                return None;
-            }
-        }
-        f_dest[fi] = chosen;
-        occ |= bit(chosen);
     }
+    None
+}
 
+/// Fast witness-only multi-B3 lift when `k_1c > 0` (`Cleave`/`Sunder`/`IntoTheVoid`/`UnholyMight`)
+/// supporting BOTH partial and complete queries, verified strictly by `sat::verify`.
+fn try_b3_witness_unified(
+    base: &MinionsState,
+    prof: &CombatSpellProfile,
+    q: &ParsedQuery,
+    fixes: &[Fix],
+    allow_exile: bool,
+    e_fate: &[u8; MAX_UNITS],
+) -> Option<(TurnSpec, Vec<MinionsMove>)> {
+    if prof.k_1c == 0 || !prof.can_cast_any || prof.phi_0 <= 0 {
+        return None;
+    }
+    let mut f_pos0 = [NO_CELL; MAX_UNITS];
+    for fi in 0..q.nf {
+        f_pos0[fi] = q.friends[fi].cell;
+    }
     let modes: &[bool] = if prof.has_mode_b {
         &[false, true]
     } else {
         &[false]
     };
-
+    let mut budget = B3_WITNESS_BUDGET;
     for &use_mw in modes {
+        if budget == 0 {
+            break;
+        }
         let mut s0 = base.clone();
-        let mut acts0: Vec<MinionsMove> = Vec::with_capacity(q.nf + 12);
+        let mut acts0: Vec<MinionsMove> = Vec::with_capacity(q.nf + 10);
         if use_mw {
             let mw = MinionsMove::CastSpell {
                 spell: SpellId::ManaWell,
@@ -7561,234 +8898,283 @@ fn try_single_b3_witness_unified(
             s0 = Minions::apply(&s0, &mw);
             acts0.push(mw);
         }
-        let mut moved = [false; MAX_UNITS];
-        for fi in 0..q.nf {
-            if f_dest[fi] == q.friends[fi].cell {
-                moved[fi] = true;
-            }
+        if let Some(res) = try_b3_witness_rec(
+            base,
+            q,
+            fixes,
+            allow_exile,
+            e_fate,
+            &s0,
+            &acts0,
+            &f_pos0,
+            B3_WITNESS_MAX_DEPTH,
+            &mut budget,
+        ) {
+            return Some(res);
         }
-        for _ in 0..q.nf + 2 {
-            let mut prog = false;
-            for fi in 0..q.nf {
-                if moved[fi] {
-                    continue;
-                }
-                let mv = MinionsMove::Move {
-                    from: q.friends[fi].cell,
-                    to: f_dest[fi],
-                };
-                if Minions::is_legal(&s0, &mv) {
-                    s0 = Minions::apply(&s0, &mv);
-                    acts0.push(mv);
-                    moved[fi] = true;
-                    prog = true;
-                }
-            }
-            if !prog {
-                break;
-            }
-        }
-        if !moved[..q.nf].iter().all(|&b| b) {
+    }
+    None
+}
+
+/// Lightweight witness-only `ImpendingDoom` lift for `TARGET_KILL` targets:
+/// - `SoulCatcher(1)` enemy: chip (if undamaged) -> `ImpendingDoom` -> `solve_remapped_suffix` (lethal dmg).
+/// - Non-persistent `soul_catcher == 0` enemy: chip (if undamaged) -> `ImpendingDoom` -> `*` finisher
+///   (`Attack::Unsummon` / `Unsummon` / `WildCard(UNSUMMON)`) -> `solve_remapped_suffix`.
+/// Always strictly verified via `build_verified_spec_from_trace`.
+fn try_doom_witness_unified(
+    base: &MinionsState,
+    prof: &CombatSpellProfile,
+    q: &ParsedQuery,
+    fixes: &[Fix],
+    allow_exile: bool,
+    e_fate: &[u8; MAX_UNITS],
+) -> Option<(TurnSpec, Vec<MinionsMove>)> {
+    let has_star_source = prof.hand_unsummon > 0
+        || prof.hand_wc > 0
+        || q.friends[..q.nf]
+            .iter()
+            .any(|fr| fr.can_attack && matches!(fr.attack, Attack::Unsummon(_)));
+    let mut cand_eis = [0usize; MAX_DIRECT_TARGETS];
+    let mut n_cand = 0usize;
+    for ei in 0..q.ne {
+        if e_fate[ei] != TARGET_KILL || q.enemies[ei].necro || q.enemies[ei].doomed {
             continue;
         }
+        let e = &q.enemies[ei];
+        let eligible = e.soul_catcher == 1 || (e.soul_catcher == 0 && !e.persistent && has_star_source);
+        if eligible && n_cand < MAX_DIRECT_TARGETS {
+            cand_eis[n_cand] = ei;
+            n_cand += 1;
+        }
+    }
+    if n_cand == 0 {
+        return None;
+    }
 
-        let mut tried = 0usize;
-        for fi in 0..q.nf {
-            let fr = &q.friends[fi];
-            let src = f_dest[fi];
-            if !fr.can_attack
-                || (fr.lumbering && src != fr.cell)
-                || matches!(fr.attack, Attack::Damage(0))
-            {
+    let mut f_pos0 = [NO_CELL; MAX_UNITS];
+    for fi in 0..q.nf {
+        f_pos0[fi] = q.friends[fi].cell;
+    }
+    let modes: &[bool] = if prof.has_mode_b {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    let mut budget = DOOM_WITNESS_BUDGET;
+
+    for &use_mw in modes {
+        let mut s0 = base.clone();
+        let mut acts0: Vec<MinionsMove> = Vec::with_capacity(q.nf + 8);
+        if use_mw {
+            let mw = MinionsMove::CastSpell {
+                spell: SpellId::ManaWell,
+                target: NO_CELL,
+            };
+            if !Minions::is_legal(&s0, &mw) {
                 continue;
             }
-            for &b3_sp in &b3_spells[..nb3] {
-                if (b3_sp == SpellId::UnholyMight) != fr.necro {
+            s0 = Minions::apply(&s0, &mw);
+            acts0.push(mw);
+        }
+
+        for &ei in &cand_eis[..n_cand] {
+            if budget == 0 {
+                return None;
+            }
+            budget -= 1;
+
+            let ec = q.enemies[ei].cell;
+            let mut s1 = s0.clone();
+            let mut acts1 = acts0.clone();
+            let mut f_pos1 = f_pos0;
+
+            // Chip `ec` non-lethally if undamaged (`ImpendingDoom` requires `damage_on > 0`).
+            if s1.damage_on(ec) == 0 {
+                let mut chipped = false;
+                let rem_hp = s1.effective_stats_at(ec).defense;
+                for fi in 0..q.nf {
+                    let p_now = f_pos1[fi];
+                    let Some((sd, u)) = s1.piece_at(p_now) else {
+                        continue;
+                    };
+                    if sd != base.side || !s1.can_attack_piece(p_now, u) {
+                        continue;
+                    }
+                    let fst = s1.effective_stats_at(p_now);
+                    let chip_ok = match fst.attack {
+                        Attack::Damage(_) if fst.flurry => rem_hp > 1,
+                        Attack::Damage(d) if d > 0 => u16::from(d) < rem_hp,
+                        Attack::Unsummon(_) if s1.effective_stats_at(ec).persistent => rem_hp > 1,
+                        _ => false,
+                    };
+                    if !chip_ok {
+                        continue;
+                    }
+                    let ring = attack_ring(ec, fst.range) & !bit(ec);
+                    let src_opt = if has(ring, p_now)
+                        && match q.friends[fi].fixed_move {
+                            Some(k) if k != MOVE_EXILE => q.friends[fi].fixed_dest == p_now,
+                            _ => true,
+                        } {
+                        Some(p_now)
+                    } else if !fst.lumbering && s1.can_move_piece(p_now) {
+                        match q.friends[fi].fixed_move {
+                            Some(k)
+                                if k != MOVE_EXILE && has(ring, q.friends[fi].fixed_dest) =>
+                            {
+                                Some(q.friends[fi].fixed_dest)
+                            }
+                            None => cells(s1.move_reach_raw(p_now) & s1.empty_bb() & ring).next(),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let Some(src) = src_opt else { continue };
+                    let mut s_try = s1.clone();
+                    let mut a_try = acts1.clone();
+                    let mut fp_try = f_pos1;
+                    if !move_friend_for_prefix(&mut s_try, &mut a_try, q, &mut fp_try, fi, src) {
+                        continue;
+                    }
+                    let amv = if fst.flurry {
+                        MinionsMove::AttackSplit {
+                            from: src,
+                            to: ec,
+                            dmg: 1,
+                        }
+                    } else {
+                        MinionsMove::Attack { from: src, to: ec }
+                    };
+                    if Minions::is_legal(&s_try, &amv) {
+                        let s_after = Minions::apply(&s_try, &amv);
+                        if s_after.damage_on(ec) > 0 {
+                            s1 = s_after;
+                            a_try.push(amv);
+                            acts1 = a_try;
+                            f_pos1 = fp_try;
+                            chipped = true;
+                            break;
+                        }
+                    }
+                }
+                if !chipped {
                     continue;
                 }
-                let b3_range = if fr.necro {
-                    u32::from(fr.range.min(1))
-                } else {
-                    u32::from(fr.range)
+            }
+
+            let dmv = MinionsMove::CastSpell {
+                spell: SpellId::ImpendingDoom,
+                target: ec,
+            };
+            if !Minions::is_legal(&s1, &dmv) {
+                continue;
+            }
+            s1 = Minions::apply(&s1, &dmv);
+            acts1.push(dmv);
+
+            if q.enemies[ei].soul_catcher == 1 {
+                // `SoulCatcher(1)` is now doomed: let `solve_remapped_suffix` deal lethal damage!
+                if let Some(res) = solve_remapped_suffix(
+                    base,
+                    q,
+                    fixes,
+                    allow_exile,
+                    e_fate,
+                    &s1,
+                    &acts1,
+                    &f_pos1,
+                ) {
+                    return Some(res);
+                }
+                continue;
+            }
+
+            // Non-persistent `soul_catcher == 0`: finish `ec` with a `*` source (`Attack::Unsummon` / `Unsummon` / `WildCard`).
+            // 1. Friendly `*` unit attack:
+            for fi in 0..q.nf {
+                let p_now = f_pos1[fi];
+                let Some((sd, u)) = s1.piece_at(p_now) else {
+                    continue;
                 };
-                for ei2 in 0..q.ne {
-                    if e_fate[ei2] == TARGET_STAY {
-                        continue;
+                if sd != base.side || !s1.can_attack_piece(p_now, u) {
+                    continue;
+                }
+                let fst = s1.effective_stats_at(p_now);
+                if !matches!(fst.attack, Attack::Unsummon(_)) {
+                    continue;
+                }
+                let ring = attack_ring(ec, fst.range) & !bit(ec);
+                let src_opt = if has(ring, p_now)
+                    && match q.friends[fi].fixed_move {
+                        Some(k) if k != MOVE_EXILE => q.friends[fi].fixed_dest == p_now,
+                        _ => true,
+                    } {
+                    Some(p_now)
+                } else if !fst.lumbering && s1.can_move_piece(p_now) {
+                    match q.friends[fi].fixed_move {
+                        Some(k) if k != MOVE_EXILE && has(ring, q.friends[fi].fixed_dest) => {
+                            Some(q.friends[fi].fixed_dest)
+                        }
+                        None => cells(s1.move_reach_raw(p_now) & s1.empty_bb() & ring).next(),
+                        _ => None,
                     }
-                    let ec2 = q.enemies[ei2].cell;
-                    if q.enemies[ei2].necro || dist(src, ec2) > b3_range {
-                        continue;
+                } else {
+                    None
+                };
+                let Some(src) = src_opt else { continue };
+                let mut s2 = s1.clone();
+                let mut a2 = acts1.clone();
+                let mut fp2 = f_pos1;
+                if !move_friend_for_prefix(&mut s2, &mut a2, q, &mut fp2, fi, src) {
+                    continue;
+                }
+                let amv = MinionsMove::Attack { from: src, to: ec };
+                if Minions::is_legal(&s2, &amv) {
+                    s2 = Minions::apply(&s2, &amv);
+                    a2.push(amv);
+                    if let Some(res) = solve_remapped_suffix(
+                        base,
+                        q,
+                        fixes,
+                        allow_exile,
+                        e_fate,
+                        &s2,
+                        &a2,
+                        &fp2,
+                    ) {
+                        return Some(res);
                     }
-                    for ei1 in 0..q.ne {
-                        if ei1 == ei2 {
-                            continue;
-                        }
-                        let ec1 = q.enemies[ei1].cell;
-                        if dist(src, ec1) > u32::from(fr.range) {
-                            continue;
-                        }
-                        if e_fate[ei1] == TARGET_STAY {
-                            let e1 = &q.enemies[ei1];
-                            let non_lethal = match fr.attack {
-                                Attack::Damage(d) if d > 0 => {
-                                    if fr.flurry {
-                                        e1.init_dmg + 1 < e1.def
-                                    } else {
-                                        e1.init_dmg + u16::from(d) < e1.def
-                                    }
-                                }
-                                Attack::Unsummon(_) if e1.persistent => e1.init_dmg + 1 < e1.def,
-                                _ => false,
-                            };
-                            if !non_lethal {
-                                continue;
-                            }
-                        }
-                        if tried >= 20 {
-                            return None;
-                        }
-                        tried += 1;
-
-                        let crit_opts: &[bool] = if prof.hand_crit > 0 && e_fate[ei2] == TARGET_KILL
-                        {
-                            &[false, true]
-                        } else {
-                            &[false]
-                        };
-                        for &use_crit_b3 in crit_opts {
-                            let mut s = s0.clone();
-                            let mut acts = acts0.clone();
-                            let prim_mv = if e_fate[ei1] == TARGET_STAY && fr.flurry {
-                                MinionsMove::AttackSplit {
-                                    from: src,
-                                    to: ec1,
-                                    dmg: 1,
-                                }
-                            } else {
-                                MinionsMove::Attack { from: src, to: ec1 }
-                            };
-                            if !Minions::is_legal(&s, &prim_mv) {
-                                continue;
-                            }
-                            s = Minions::apply(&s, &prim_mv);
-                            acts.push(prim_mv);
-
-                            if use_crit_b3 {
-                                let cmv = MinionsMove::CastSpell {
-                                    spell: SpellId::CriticalHit,
-                                    target: ec2,
-                                };
-                                if Minions::is_legal(&s, &cmv) {
-                                    s = Minions::apply(&s, &cmv);
-                                    acts.push(cmv);
-                                }
-                            }
-                            let b3_mv = if b3_sp == SpellId::UnholyMight {
-                                MinionsMove::CastSpell {
-                                    spell: SpellId::UnholyMight,
-                                    target: ec2,
-                                }
-                            } else {
-                                MinionsMove::CastSpell2 {
-                                    spell: b3_sp,
-                                    target: src,
-                                    target2: ec2,
-                                }
-                            };
-                            if !Minions::is_legal(&s, &b3_mv) {
-                                continue;
-                            }
-                            s = Minions::apply(&s, &b3_mv);
-                            acts.push(b3_mv);
-
-                            // Remaining friends' normal attacks + greedy Cat 1a finishers.
-                            for fj in 0..q.nf {
-                                let pj = f_dest[fj];
-                                let Some((sd, u)) = s.piece_at(pj) else {
-                                    continue;
-                                };
-                                if sd != 0 || !s.can_attack_piece(pj, u) {
-                                    continue;
-                                }
-                                for ek in 0..q.ne {
-                                    if e_fate[ek] == TARGET_STAY {
-                                        continue;
-                                    }
-                                    let eck = q.enemies[ek].cell;
-                                    if s.piece_at(eck).is_none_or(|(esd, _)| esd == 0) {
-                                        continue;
-                                    }
-                                    let amv = MinionsMove::Attack { from: pj, to: eck };
-                                    if Minions::is_legal(&s, &amv) {
-                                        s = Minions::apply(&s, &amv);
-                                        acts.push(amv);
-                                        break;
-                                    }
-                                }
-                            }
-                            for ek in 0..q.ne {
-                                if e_fate[ek] == TARGET_STAY {
-                                    continue;
-                                }
-                                let eck = q.enemies[ek].cell;
-                                let candidates: &[MinionsMove] = if e_fate[ek] == TARGET_UNSUMMON {
-                                    &[
-                                        MinionsMove::CastSpell {
-                                            spell: SpellId::Unsummon,
-                                            target: eck,
-                                        },
-                                        MinionsMove::CastSpell2 {
-                                            spell: SpellId::WildCard,
-                                            target: eck,
-                                            target2: WILD_CARD_MODE_UNSUMMON,
-                                        },
-                                    ]
-                                } else {
-                                    &[
-                                        MinionsMove::CastSpell {
-                                            spell: SpellId::Fester,
-                                            target: eck,
-                                        },
-                                        MinionsMove::CastSpell {
-                                            spell: SpellId::Dismember,
-                                            target: eck,
-                                        },
-                                        MinionsMove::CastSpell2 {
-                                            spell: SpellId::WildCard,
-                                            target: eck,
-                                            target2: WILD_CARD_MODE_DAMAGE,
-                                        },
-                                        MinionsMove::CastSpell {
-                                            spell: SpellId::Trap,
-                                            target: eck,
-                                        },
-                                    ]
-                                };
-                                for _ in 0..4 {
-                                    if s.piece_at(eck).is_none_or(|(esd, _)| esd == 0) {
-                                        break;
-                                    }
-                                    let mut cast = false;
-                                    for &cmv in candidates {
-                                        if Minions::is_legal(&s, &cmv) {
-                                            s = Minions::apply(&s, &cmv);
-                                            acts.push(cmv);
-                                            cast = true;
-                                            break;
-                                        }
-                                    }
-                                    if !cast {
-                                        break;
-                                    }
-                                }
-                            }
-
-                            if let Some(spec) =
-                                build_verified_spec_from_trace(base, q, fixes, &acts)
-                            {
-                                return Some((spec, acts));
-                            }
-                        }
+                }
+            }
+            // 2. `Unsummon` or `WildCard(UNSUMMON)` spell finisher:
+            let spell_stars = [
+                MinionsMove::CastSpell {
+                    spell: SpellId::Unsummon,
+                    target: ec,
+                },
+                MinionsMove::CastSpell2 {
+                    spell: SpellId::WildCard,
+                    target: ec,
+                    target2: WILD_CARD_MODE_UNSUMMON,
+                },
+            ];
+            for &smv in &spell_stars {
+                if Minions::is_legal(&s1, &smv) {
+                    let s2 = Minions::apply(&s1, &smv);
+                    let mut a2 = acts1.clone();
+                    a2.push(smv);
+                    if let Some(res) = solve_remapped_suffix(
+                        base,
+                        q,
+                        fixes,
+                        allow_exile,
+                        e_fate,
+                        &s2,
+                        &a2,
+                        &f_pos1,
+                    ) {
+                        return Some(res);
                     }
                 }
             }
@@ -12931,5 +14317,623 @@ mod tests {
         assert_eq!(mb_ref, 120, "All 120 Wave-9 targeted microbench cases must refute with disp_exhausted=true!");
         assert_eq!(mb_bypass, 0);
         assert!(d_mb_delta[4] >= 90);
+    }
+
+    #[test]
+    fn wave10_w5_b3_escalation_cut_dfs_guardrails() {
+        let roster = test_w6_roster();
+        let n0 = idx(0, 0);
+        let n1 = idx(8, 8);
+
+        // 1. Verify exact `game.rs:3970` rule: `Repeat` does NOT duplicate `ImpendingDoom` (`is_duration() == true`).
+        {
+            let mut s = make_base(
+                roster,
+                &[(SpellId::Repeat, 1), (SpellId::ImpendingDoom, 1)],
+                5,
+            );
+            let e0 = idx(3, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[e0 as usize] = encode_cell(1, Unit::slot(2)); // Tank def 5
+            s.set_damage_on(e0, 1);
+            let s1 = Minions::apply(
+                &s,
+                &MinionsMove::CastSpell {
+                    spell: SpellId::Repeat,
+                    target: NO_CELL,
+                },
+            );
+            assert!(s1.spells.as_deref().unwrap().repeat_spell);
+            let s2 = Minions::apply(
+                &s1,
+                &MinionsMove::CastSpell {
+                    spell: SpellId::ImpendingDoom,
+                    target: e0,
+                },
+            );
+            assert_eq!(
+                s2.spells.as_deref().unwrap().cold.hands[0][SpellId::ImpendingDoom.index()],
+                0,
+                "ImpendingDoom is a duration spell -> Repeat must NOT duplicate it!"
+            );
+            assert!(
+                s2.spells.as_deref().unwrap().repeat_spell,
+                "Repeat remains armed for the next non-duration spell!"
+            );
+        }
+
+        // 2. `ImpendingDoom + *` guardrails: Witness on SAT, tight UNSAT refute on Persistent / low Phi / disp-only `*`!
+        {
+            let f0 = idx(3, 2);
+            let e0 = idx(3, 3);
+            let fixes = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e0, t: TARGET_KILL },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f0, k: 0 },
+            ];
+
+            // 2a. `ImpendingDoom + Unsummon` kills 4-HP non-persistent Tank -> direct Witness (`0` CaDiCaL)!
+            let mut s2a = make_base(
+                roster,
+                &[(SpellId::ImpendingDoom, 1), (SpellId::Unsummon, 1), (SpellId::Stumble, 1)],
+                1, // Phi = 4 >= 3
+            );
+            s2a.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s2a.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s2a.cells[f0 as usize] = encode_cell(0, Unit::slot(0));
+            s2a.cells[e0 as usize] = encode_cell(1, Unit::slot(2)); // Tank def 5
+            s2a.set_damage_on(e0, 1);
+            s2a.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s2a, &fixes, true, full_combat_dfs_depth(&s2a), 500_000, &mut Vec::new()),
+                DfsVerdict::Found
+            );
+            match try_solve_direct(&s2a, &fixes, true) {
+                DirectResult::Witness(spec, acts) => {
+                    assert!(sat_verify(&s2a, &spec, &acts).is_ok());
+                    assert!(spec_matches_fixes(&spec, &fixes));
+                }
+                _ => panic!("Expected direct Witness for ImpendingDoom + Unsummon KILL!"),
+            }
+
+            // 2b. `ImpendingDoom + Sorcerer` (`Attack::Unsummon`) kills 4-HP Tank -> direct Witness!
+            let mut s2b = make_base(roster, &[(SpellId::ImpendingDoom, 1)], 1); // Phi = 2
+            s2b.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s2b.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s2b.cells[f0 as usize] = encode_cell(0, Unit::slot(5)); // Sorcerer `**`
+            s2b.cells[e0 as usize] = encode_cell(1, Unit::slot(2)); // Tank def 5
+            s2b.set_damage_on(e0, 1);
+            s2b.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s2b, &fixes, true, full_combat_dfs_depth(&s2b), 500_000, &mut Vec::new()),
+                DfsVerdict::Found
+            );
+            match try_solve_direct(&s2b, &fixes, true) {
+                DirectResult::Witness(spec, acts) => {
+                    assert!(sat_verify(&s2b, &spec, &acts).is_ok());
+                    assert!(spec_matches_fixes(&spec, &fixes));
+                }
+                _ => panic!("Expected direct Witness for ImpendingDoom + Sorcerer KILL!"),
+            }
+
+            // 2c. `ImpendingDoom + Unsummon + Stumble` on **Persistent** Tank (need 4, Grunt=1 + Unsummon=1 = 2 < 4) -> REFUTES w/ disp_exhausted=true!
+            let mut s2c = make_base(
+                roster,
+                &[(SpellId::ImpendingDoom, 1), (SpellId::Unsummon, 1), (SpellId::Stumble, 1)],
+                3,
+            );
+            s2c.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s2c.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s2c.cells[f0 as usize] = encode_cell(0, Unit::slot(0));
+            s2c.cells[e0 as usize] = encode_cell(1, Unit::slot(4)); // PersTank def 4, persistent!
+            s2c.set_damage_on(e0, 1); // need = 3; Grunt(1) + Unsummon(1) = 2 < 3
+            s2c.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s2c, &fixes, true, full_combat_dfs_depth(&s2c), 500_000, &mut Vec::new()),
+                DfsVerdict::ExhaustedUnsat
+            );
+            let (r2c, ex2c) = spell_combat_complete_with_disp(&s2c, &fixes, true);
+            assert!(
+                matches!(r2c, SatResult::Refuted(_)) && ex2c,
+                "ImpendingDoom + Unsummon on Persistent target MUST refute with disp_exhausted=true!"
+            );
+
+            // 2d. `ImpendingDoom + Unsummon + Stumble` on non-persistent Tank at `Phi_0 = 2 < 3` -> REFUTES w/ disp_exhausted=true!
+            let mut s2d = s2a.clone();
+            s2d.spells.as_deref_mut().unwrap().mana = -1; // h0 = 3, mana = -1 => Phi_0 = 2 < Doom(2)+Uns(1)=3!
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s2d, &fixes, true, full_combat_dfs_depth(&s2d), 500_000, &mut Vec::new()),
+                DfsVerdict::ExhaustedUnsat
+            );
+            let (r2d, ex2d) = spell_combat_complete_with_disp(&s2d, &fixes, true);
+            assert!(
+                matches!(r2d, SatResult::Refuted(_)) && ex2d,
+                "ImpendingDoom + Unsummon at Phi_0=2 (< 3) MUST refute with disp_exhausted=true!"
+            );
+
+            // 2e. Disp-only `Sorcerer` (`**`) + `ImpendingDoom` + `Stumble`: SAT at Phi_0=3, tight UNSAT at Phi_0=2!
+            let f_sorc_far = idx(3, 4);
+            let e_far = idx(3, 2);
+            let fixes_2e = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e_far, t: TARGET_KILL },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f_sorc_far, k: 0 },
+            ];
+            let make_2e = |mana: i8| -> MinionsState {
+                let mut s = make_base(roster, &[(SpellId::ImpendingDoom, 1), (SpellId::Stumble, 1)], mana);
+                s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+                s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+                s.cells[f_sorc_far as usize] = encode_cell(0, Unit::slot(5)); // Sorcerer `**`
+                s.cells[e_far as usize] = encode_cell(1, Unit::slot(2)); // Tank def 5
+                s.set_damage_on(e_far, 1);
+                s.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+                s
+            };
+            let s2e_yes = make_2e(1); // Phi_0 = 3 = Stumble(1) + Doom(2)
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s2e_yes, &fixes_2e, true, full_combat_dfs_depth(&s2e_yes), 500_000, &mut Vec::new()),
+                DfsVerdict::Found
+            );
+            let (_, ex2e_yes) = spell_combat_complete_with_disp(&s2e_yes, &fixes_2e, true);
+            assert!(!ex2e_yes, "FALSE REFUTE: disp-only Sorcerer + ImpendingDoom + Stumble at Phi_0=3!");
+
+            let s2e_no = make_2e(0); // Phi_0 = 2 < 3 -> UNSAT!
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s2e_no, &fixes_2e, true, full_combat_dfs_depth(&s2e_no), 500_000, &mut Vec::new()),
+                DfsVerdict::ExhaustedUnsat
+            );
+            let (r2e_no, ex2e_no) = spell_combat_complete_with_disp(&s2e_no, &fixes_2e, true);
+            assert!(
+                matches!(r2e_no, SatResult::Refuted(_)) && ex2e_no,
+                "Disp-only Sorcerer + ImpendingDoom + Stumble at Phi_0=2 (< 3) MUST refute with disp_exhausted=true!"
+            );
+        }
+
+        // 3. `SoulCatcher` guardrails (both `TARGET_UNSUMMON` via lethal damage AND `TARGET_KILL` via Doom+lethal):
+        {
+            let f0 = idx(3, 2);
+            let e0 = idx(3, 3);
+            let fixes_uns = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e0, t: TARGET_UNSUMMON },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f0, k: 0 },
+            ];
+            let fixes_kill = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e0, t: TARGET_KILL },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f0, k: 0 },
+            ];
+
+            // 3a. `SoulCatcher(1)` + `Persistent` `TARGET_UNSUMMON` satisfied by lethal damage (`Brute(2) + Dismember(3)`):
+            let mut s3a = make_base(roster, &[(SpellId::Dismember, 1), (SpellId::Stumble, 1)], 2);
+            s3a.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s3a.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s3a.cells[f0 as usize] = encode_cell(0, Unit::slot(1)); // Brute atk 2
+            s3a.cells[e0 as usize] = encode_cell(1, Unit::slot(4)); // PersTank def 4
+            let p_base = s3a.stats_for(1, Unit::slot(4));
+            {
+                let sp = s3a.spells.as_deref_mut().unwrap();
+                sp.unit_durs[e0 as usize].apply_spell(&p_base, SpellId::SoulCatcher);
+                sp.has_any_dur = true;
+            }
+            s3a.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s3a, &fixes_uns, true, full_combat_dfs_depth(&s3a), 500_000, &mut Vec::new()),
+                DfsVerdict::Found
+            );
+            let (_, ex3a) = spell_combat_complete_with_disp(&s3a, &fixes_uns, true);
+            assert!(!ex3a, "FALSE REFUTE: SoulCatcher(1) Persistent TARGET_UNSUMMON via lethal damage!");
+
+            // 3b. `SoulCatcher(1)` `TARGET_UNSUMMON` with insufficient damage (need 4, Brute(2)+Fester(1)=3 < 4, no `*`) -> REFUTES!
+            let mut s3b = make_base(roster, &[(SpellId::Fester, 1), (SpellId::Stumble, 1)], 3);
+            s3b.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s3b.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s3b.cells[f0 as usize] = encode_cell(0, Unit::slot(1)); // Brute atk 2
+            s3b.cells[e0 as usize] = encode_cell(1, Unit::slot(4)); // PersTank def 4
+            {
+                let sp = s3b.spells.as_deref_mut().unwrap();
+                sp.unit_durs[e0 as usize].apply_spell(&p_base, SpellId::SoulCatcher);
+                sp.has_any_dur = true;
+            }
+            s3b.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s3b, &fixes_uns, true, full_combat_dfs_depth(&s3b), 500_000, &mut Vec::new()),
+                DfsVerdict::ExhaustedUnsat
+            );
+            let (r3b, ex3b) = spell_combat_complete_with_disp(&s3b, &fixes_uns, true);
+            assert!(
+                matches!(r3b, SatResult::Refuted(_)) && ex3b,
+                "SoulCatcher(1) TARGET_UNSUMMON with insufficient damage MUST refute with disp_exhausted=true!"
+            );
+
+            // 3c. `SoulCatcher(1)` `TARGET_KILL` + `ImpendingDoom` + `Sorcerer` (`*`, no lethal dmg) -> M6.1 bounces, CANNOT kill -> REFUTES!
+            let mut s3c = make_base(roster, &[(SpellId::ImpendingDoom, 1), (SpellId::Stumble, 1)], 4);
+            s3c.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s3c.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s3c.cells[f0 as usize] = encode_cell(0, Unit::slot(5)); // Sorcerer `**`
+            s3c.cells[e0 as usize] = encode_cell(1, Unit::slot(2)); // Tank def 5 (non-persistent)
+            s3c.set_damage_on(e0, 1);
+            let t_base = s3c.stats_for(1, Unit::slot(2));
+            {
+                let sp = s3c.spells.as_deref_mut().unwrap();
+                sp.unit_durs[e0 as usize].apply_spell(&t_base, SpellId::SoulCatcher);
+                sp.has_any_dur = true;
+            }
+            s3c.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s3c, &fixes_kill, true, full_combat_dfs_depth(&s3c), 500_000, &mut Vec::new()),
+                DfsVerdict::ExhaustedUnsat
+            );
+            let (r3c, ex3c) = spell_combat_complete_with_disp(&s3c, &fixes_kill, true);
+            assert!(
+                matches!(r3c, SatResult::Refuted(_)) && ex3c,
+                "M6.1: SC(1) + ImpendingDoom + Sorcerer(*) bounces (cannot kill) -> MUST refute with disp_exhausted=true!"
+            );
+
+            // 3d. `SoulCatcher(1)` `TARGET_KILL` + `ImpendingDoom` + lethal damage -> direct Witness!
+            let mut s3d = make_base(roster, &[(SpellId::ImpendingDoom, 1)], 2);
+            s3d.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s3d.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s3d.cells[f0 as usize] = encode_cell(0, Unit::slot(1)); // Brute atk 2
+            s3d.cells[e0 as usize] = encode_cell(1, Unit::slot(0)); // Grunt def 3
+            s3d.set_damage_on(e0, 1); // need = 2
+            let g_base = s3d.stats_for(1, Unit::slot(0));
+            {
+                let sp = s3d.spells.as_deref_mut().unwrap();
+                sp.unit_durs[e0 as usize].apply_spell(&g_base, SpellId::SoulCatcher);
+                sp.has_any_dur = true;
+            }
+            s3d.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            match try_solve_direct(&s3d, &fixes_kill, true) {
+                DirectResult::Witness(spec, acts) => {
+                    assert!(sat_verify(&s3d, &spec, &acts).is_ok());
+                    assert!(spec_matches_fixes(&spec, &fixes_kill));
+                }
+                _ => panic!("Expected direct Witness for SC(1) + ImpendingDoom + Brute KILL!"),
+            }
+        }
+
+        // 4. Multi-B3 Witness & Exact B3 Armer / Single-Caster Cap Guardrails:
+        {
+            // 4a. Multi-B3 complete witness: `Cleave + Sunder` by 2 friends (`f1`, `f2`) killing Tank def 5!
+            //     `f1` (Grunt atk 1) at `(2,2)`, `f2` (Grunt atk 1) at `(4,2)`, `e_stay` at `(3,1)`, `e_tgt` (Tank def 5, dmg 1 -> need 4) at `(3,2)`.
+            //     Wait: `f1` attacks `e_stay` -> `Sunder(f1, e_tgt)` (+2); `f2` attacks `e_tgt` (+1) -> no, `f2` attacks `e_stay` -> `Cleave(f2, e_tgt)` (+1) -> total 3!
+            //     With `e_tgt` dmg 2 (need 3): `f1` attacks `e_stay` + `Sunder(+2)` AND `f2` attacks `e_stay` + `Cleave(+1)` (or `f2` attacks `e_tgt`+1)!
+            //     Make `e_tgt` need 4 with `2x Sunder` (`f1` attacks `e_stay` + `Sunder(+2)`, `f2` attacks `e_stay` + `Sunder(+2)` = 4, whereas 1 Sunder + 1 Grunt = 3 < 4!):
+            let mut s4a = make_base(roster, &[(SpellId::Sunder, 2)], 4);
+            let f1 = idx(2, 2);
+            let f2 = idx(4, 1); // axial neighbors of BOTH (3,1) and (3,2)!
+            let e_stay = idx(3, 1);
+            let e_tgt = idx(3, 2);
+            s4a.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s4a.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s4a.cells[f1 as usize] = encode_cell(0, Unit::slot(0)); // Grunt atk 1 (adj to e_stay & e_tgt)
+            s4a.cells[f2 as usize] = encode_cell(0, Unit::slot(0)); // Grunt atk 1 (adj to e_stay & e_tgt)
+            s4a.cells[e_stay as usize] = encode_cell(1, Unit::slot(2)); // Tank def 5
+            s4a.cells[e_tgt as usize] = encode_cell(1, Unit::slot(2)); // Tank def 5
+            s4a.set_damage_on(e_tgt, 1); // need = 4 (ONLY 2x Sunder = 4 kills it!)
+            s4a.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            let f4a = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e_stay, t: TARGET_STAY },
+                Fix::Fate { cell: e_tgt, t: TARGET_KILL },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f1, k: 0 },
+                Fix::Move { cell: f2, k: 0 },
+            ];
+            match try_solve_direct(&s4a, &f4a, true) {
+                DirectResult::Witness(spec, acts) => {
+                    assert!(sat_verify(&s4a, &spec, &acts).is_ok());
+                    assert!(spec_matches_fixes(&spec, &f4a));
+                }
+                _ => panic!("Expected direct multi-B3 Witness for 2x Sunder by 2 friends!"),
+            }
+
+            // 4b. Exact B3 armer-hex UNSAT: isolated Grunt vs 4-HP Tank with `Sunder + Cleave + Stumble` (NO 2nd enemy in range!) -> REFUTES!
+            let mut s4b = make_base(
+                roster,
+                &[(SpellId::Sunder, 1), (SpellId::Cleave, 1), (SpellId::Stumble, 1)],
+                5,
+            );
+            let f_iso = idx(3, 2);
+            let e_iso = idx(3, 3);
+            s4b.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s4b.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s4b.cells[f_iso as usize] = encode_cell(0, Unit::slot(0)); // Grunt atk 1
+            s4b.cells[e_iso as usize] = encode_cell(1, Unit::slot(2)); // Tank def 5
+            s4b.set_damage_on(e_iso, 1); // need = 4
+            s4b.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            let f4b = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e_iso, t: TARGET_KILL },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f_iso, k: 0 },
+            ];
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s4b, &f4b, true, full_combat_dfs_depth(&s4b), 500_000, &mut Vec::new()),
+                DfsVerdict::ExhaustedUnsat
+            );
+            let (r4b, ex4b) = spell_combat_complete_with_disp(&s4b, &f4b, true);
+            assert!(
+                matches!(r4b, SatResult::Refuted(_)) && ex4b,
+                "Isolated Grunt with Sunder+Cleave has NO armer enemy -> MUST refute with disp_exhausted=true!"
+            );
+
+            // 4c. Exact `sole_nn_single_fi` conflict UNSAT: single Grunt (`atk 1`, `rem_cap 1`) adjacent to
+            //     `e_tgt` (def 2, init_dmg 0) and `e_stay`, hand = `[Cleave(1)]` -> CANNOT both attack & Cleave `e_tgt`!
+            let mut s4c = make_base(roster, &[(SpellId::Cleave, 1)], 3);
+            let f_sole = idx(2, 2);
+            let e_t4c = idx(3, 2);
+            let e_s4c = idx(2, 3);
+            s4c.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s4c.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s4c.cells[f_sole as usize] = encode_cell(0, Unit::slot(0)); // Grunt atk 1
+            s4c.cells[e_t4c as usize] = encode_cell(1, Unit::slot(6)); // Runner def 2, init_dmg 0
+            s4c.cells[e_s4c as usize] = encode_cell(1, Unit::slot(2)); // Tank def 5
+            s4c.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            let f4c = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e_s4c, t: TARGET_STAY },
+                Fix::Fate { cell: e_t4c, t: TARGET_KILL },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f_sole, k: 0 },
+            ];
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s4c, &f4c, true, full_combat_dfs_depth(&s4c), 500_000, &mut Vec::new()),
+                DfsVerdict::ExhaustedUnsat
+            );
+            assert!(
+                matches!(try_solve_direct(&s4c, &f4c, true), DirectResult::Refuted(_)),
+                "Single Grunt cannot BOTH attack e_tgt AND cast Cleave on e_tgt -> MUST refute directly!"
+            );
+
+            // 4d. Exact `sole_nn_single_fi` SAT: same board with `Sunder(1)` (+2 dmg) -> Grunt attacks `e_stay`, Sunders `e_tgt` -> direct Witness!
+            let mut s4d = make_base(roster, &[(SpellId::Sunder, 1)], 3);
+            s4d.cells = s4c.cells;
+            s4d.water = s4c.water;
+            match try_solve_direct(&s4d, &f4c, true) {
+                DirectResult::Witness(spec, acts) => {
+                    assert!(sat_verify(&s4d, &spec, &acts).is_ok());
+                    assert!(spec_matches_fixes(&spec, &f4c));
+                }
+                _ => panic!("Expected direct Witness for Grunt -> e_stay + Sunder(e_tgt)!"),
+            }
+
+            // 4e. Exact `max_nn_b3` single-caster 2x `Sunder` UNSAT: single Grunt (`rem_cap 1`) vs Brute (def 4) + `e_stay`, hand = `[Sunder(2)]`!
+            let mut s4e = make_base(roster, &[(SpellId::Sunder, 2)], 5);
+            s4e.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s4e.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s4e.cells[f_sole as usize] = encode_cell(0, Unit::slot(0)); // Grunt atk 1
+            s4e.cells[e_t4c as usize] = encode_cell(1, Unit::slot(1)); // Brute def 4
+            s4e.cells[e_s4c as usize] = encode_cell(1, Unit::slot(2)); // Tank def 5
+            s4e.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s4e, &f4c, true, full_combat_dfs_depth(&s4e), 500_000, &mut Vec::new()),
+                DfsVerdict::ExhaustedUnsat
+            );
+            assert!(
+                matches!(try_solve_direct(&s4e, &f4c, true), DirectResult::Refuted(_)),
+                "Single Grunt with 2x Sunder can cast AT MOST 1 Sunder on e_tgt -> MUST refute directly!"
+            );
+        }
+
+        // 5. 220-board Randomized Late-Game W5 + B3 + Disp Stress Suite (conclusive DFS: 0 false refutes, 0 inconclusive!):
+        let mut rng = ChaCha8Rng::seed_from_u64(0xDA10_0402_0404);
+        let arena = [
+            idx(2, 2),
+            idx(3, 2),
+            idx(4, 2),
+            idx(2, 3),
+            idx(3, 3),
+            idx(4, 3),
+            idx(3, 4),
+            idx(4, 4),
+        ];
+        let units_pool = [
+            Unit::slot(0),
+            Unit::slot(1),
+            Unit::slot(2),
+            Unit::slot(3),
+            Unit::slot(4),
+            Unit::slot(5),
+            Unit::slot(6),
+            Unit::slot(9),
+        ];
+        let w10_w5_b3_pool = [
+            SpellId::ImpendingDoom,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::IntoTheVoid,
+            SpellId::UnholyMight,
+            SpellId::Unsummon,
+            SpellId::WildCard,
+            SpellId::ForceBack,
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::Trap,
+            SpellId::Repeat,
+            SpellId::ManaWell,
+            SpellId::Fester,
+            SpellId::Dismember,
+        ];
+        let w5_banners = [
+            SpellId::SoulCatcher,
+            SpellId::Undying,
+            SpellId::Absorb,
+            SpellId::Shield,
+            SpellId::Taunt,
+        ];
+
+        let mut wit_cnt = 0usize;
+        let mut ref_full_cnt = 0usize;
+        let mut ref_static_cnt = 0usize;
+        let mut esc_cnt = 0usize;
+        let mut inconclusive = 0usize;
+        let d_before = disp_zone_decline_stats();
+
+        for case in 0..220usize {
+            let allow_exile = case % 3 != 0;
+            let mut used = bit(n0) | bit(n1);
+            let mut hand_vec: Vec<(SpellId, u8)> = Vec::new();
+            let add_card = |hv: &mut Vec<(SpellId, u8)>, sp: SpellId| {
+                if let Some(e) = hv.iter_mut().find(|(x, _)| *x == sp) {
+                    e.1 = (e.1 + 1).min(2);
+                } else {
+                    hv.push((sp, 1));
+                }
+            };
+            // Heavily stress W5 (`ImpendingDoom` + `*` + `SoulCatcher`) AND B3 (`Cleave`/`Sunder`/`IntoTheVoid`/`UnholyMight`) + Disp!
+            if case % 2 == 0 {
+                add_card(&mut hand_vec, SpellId::ImpendingDoom);
+                add_card(
+                    &mut hand_vec,
+                    if case % 4 == 0 {
+                        SpellId::Unsummon
+                    } else {
+                        SpellId::WildCard
+                    },
+                );
+            } else {
+                let b3_pick = [
+                    SpellId::Cleave,
+                    SpellId::Sunder,
+                    SpellId::IntoTheVoid,
+                    SpellId::UnholyMight,
+                ][(case / 2) % 4];
+                add_card(&mut hand_vec, b3_pick);
+            }
+            let disp_pick = [
+                SpellId::Stumble,
+                SpellId::ForceBack,
+                SpellId::WildCard,
+                SpellId::Trap,
+                SpellId::DoubleStumble,
+            ][case % 5];
+            add_card(&mut hand_vec, disp_pick);
+            for _ in 0..rng.gen_range(1..=2) {
+                add_card(
+                    &mut hand_vec,
+                    w10_w5_b3_pool[rng.gen_range(0..w10_w5_b3_pool.len())],
+                );
+            }
+            let mana = rng.gen_range(-1..=3) as i8;
+            let mut s = make_base(roster, &hand_vec, mana);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+
+            let mut f_cells = Vec::new();
+            let mut e_cells = Vec::new();
+            for _ in 0..rng.gen_range(1..=2) {
+                let mut c = arena[rng.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                s.cells[c as usize] =
+                    encode_cell(0, units_pool[rng.gen_range(0..units_pool.len())]);
+                f_cells.push(c);
+            }
+            for _ in 0..rng.gen_range(1..=2) {
+                let mut c = arena[rng.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                let eu = units_pool[rng.gen_range(0..units_pool.len())];
+                s.cells[c as usize] = encode_cell(1, eu);
+                if rng.gen_bool(0.45) {
+                    let est_b = s.stats_for(1, eu);
+                    let sp = s.spells.as_deref_mut().unwrap();
+                    sp.unit_durs[c as usize]
+                        .apply_spell(&est_b, w5_banners[rng.gen_range(0..w5_banners.len())]);
+                    sp.has_any_dur = true;
+                }
+                if rng.gen_bool(0.55) {
+                    let def = s.effective_stats_at(c).defense;
+                    if def > 1 {
+                        s.set_damage_on(c, rng.gen_range(1..def));
+                    }
+                }
+                e_cells.push(c);
+            }
+            let mut fixes = vec![Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            }];
+            for &ec in &e_cells {
+                let t = match rng.gen_range(0..5) {
+                    0 => TARGET_STAY,
+                    1..=3 => TARGET_KILL,
+                    _ => TARGET_UNSUMMON,
+                };
+                fixes.push(Fix::Fate { cell: ec, t });
+            }
+            fixes.push(Fix::Move { cell: n0, k: 0 });
+            if case % 2 == 0 {
+                for &fc in &f_cells {
+                    fixes.push(Fix::Move { cell: fc, k: 0 });
+                }
+            }
+
+            match try_solve_direct_inner(&s, &fixes, allow_exile) {
+                DirectInnerOutcome::Witness(spec, acts) => {
+                    assert!(sat_verify(&s, &spec, &acts).is_ok());
+                    assert!(spec_matches_fixes(&spec, &fixes));
+                    wit_cnt += 1;
+                }
+                DirectInnerOutcome::RefutedFull(core) => {
+                    let mut trace = Vec::new();
+                    match dfs_realize_fixes_conclusive(
+                        &s,
+                        &core,
+                        allow_exile,
+                        full_combat_dfs_depth(&s),
+                        2_000_000,
+                        &mut trace,
+                    ) {
+                        DfsVerdict::Found => {
+                            panic!(
+                                "wave10_stress case={case}: FALSE REFUTE vs conclusive DFS! core={core:?} fixes={fixes:?} hand={hand_vec:?} mana={mana} trace={trace:?}"
+                            );
+                        }
+                        DfsVerdict::ExhaustedUnsat => ref_full_cnt += 1,
+                        DfsVerdict::Inconclusive => inconclusive += 1,
+                    }
+                }
+                DirectInnerOutcome::RefutedStaticZeroDisp(_) => {
+                    assert!(
+                        !matches!(spell_sat_complete(&s, &fixes, allow_exile), SatResult::Witness(..)),
+                        "wave10_stress case={case}: RefutedStaticZeroDisp disagreed with TurnSat!"
+                    );
+                    ref_static_cnt += 1;
+                }
+                DirectInnerOutcome::EscalateToSat => {
+                    esc_cnt += 1;
+                }
+            }
+        }
+        let d_after = disp_zone_decline_stats();
+        let d_delta: [u64; 6] = [
+            d_after[0] - d_before[0],
+            d_after[1] - d_before[1],
+            d_after[2] - d_before[2],
+            d_after[3] - d_before[3],
+            d_after[4] - d_before[4],
+            d_after[5] - d_before[5],
+        ];
+        eprintln!(
+            "[wave10_w5_b3_stress_220] wit={wit_cnt}, ref_disp_exhausted={ref_full_cnt} (inconclusive={inconclusive}), ref_static_bypass={ref_static_cnt}, esc={esc_cnt} | disp_zone_delta={d_delta:?} | 0 false refutes"
+        );
+        assert_eq!(inconclusive, 0);
+        assert!(
+            ref_full_cnt >= 95 && wit_cnt >= 40,
+            "Wave-10 W5+B3 suite must achieve high direct witness & refutation! wit={wit_cnt}, ref={ref_full_cnt}, esc={esc_cnt}"
+        );
     }
 }
