@@ -34568,7 +34568,7 @@ mod lattice_xworld_speedup_tests {
         let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_spells_wave6(0xBEEF_0046);
         s.cells = [0; NUM_CELLS];
         s.pstate = [0; NUM_CELLS];
-        s.water = 0;
+        s.water = bit(idx(7, 1)) | bit(idx(7, 3));
         s.side = 0;
         s.phase = PHASE_ATTACK;
         s.turn = 4;
@@ -34581,12 +34581,22 @@ mod lattice_xworld_speedup_tests {
         s.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
         s.cells[idx(4, 3) as usize] = encode_cell(1, Unit::ZOMBIE);
         s.cells[idx(5, 3) as usize] = encode_cell(1, Unit::SKELETON);
-        s.cells[idx(8, 8) as usize] = encode_cell(1, Unit::ZOMBIE);
+        // Damaged non-flying enemy behind a clearable `Flood` bottleneck so `combat_check_exile`
+        // returns `None` and `direct_spell_dp` returns `RefutedStaticZeroDisp` (pending under
+        // `LAZY_WITNESS=false`, while `(4,3)` and `(5,3)` resolve to concrete witnesses ->
+        // genuine mixed `saw_own + concrete_diff + saw_pending`).
+        let disp_e = idx(8, 2);
+        s.cells[disp_e as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.set_damage_on(disp_e, 1);
         if let Some(sp) = s.spells.as_deref_mut() {
             sp.mana = 2;
-            sp.cold_mut().hands[0][SpellId::Stumble.index()] = 1;
+            sp.cold_mut().hands[0][SpellId::Stumble.index()] = 2;
             sp.cold_mut().hands[0][SpellId::Cleave.index()] = 1;
             sp.cold_mut().hands[0][SpellId::Fester.index()] = 1;
+            sp.cold_mut().hands[0][SpellId::Normalize.index()] = 1;
+            sp.terrains[TerrainKind::Flood.index()] = idx(7, 2);
+            sp.unit_durs[disp_e as usize].def_add = 3;
+            sp.refresh_has_any_dur();
         }
         s.prime_nw_hist();
 
@@ -34616,6 +34626,11 @@ mod lattice_xworld_speedup_tests {
             }
         }
         assert!(saw_own >= 1, "expected own-choice kids");
+        assert!(
+            concrete_diff >= 1,
+            "expected concrete-diff kids alongside pending kids (kids={} saw_own={saw_own} saw_pending={saw_pending})",
+            nd_in.kids.len(),
+        );
         assert!(
             saw_pending >= 1,
             "expected pending kids, got {saw_pending} (kids={} saw_own={saw_own} concrete_diff={concrete_diff})",
