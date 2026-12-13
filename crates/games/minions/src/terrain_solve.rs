@@ -1664,7 +1664,8 @@ fn solve_post_terrain_combat(
     // 3. Zero-CaDiCaL pure-Rust `legal::check_exile` pre-filter (sound relaxation whenever no
     //    mid-turn enemy damage/crit/B3/force_backed or unencoded mid-turn state is present;
     //    replay-verified on Accept, and handles `fpt_spell_lift` + `disp_tier3_search`).
-    if !midturn_unencoded && no_midturn_enemy_state(s_fin) {
+    let ran_legal_disp_check = !midturn_unencoded && no_midturn_enemy_state(s_fin);
+    if ran_legal_disp_check {
         let fated: Vec<u8> = cells(s_fin.side_bb(1)).collect();
         let moved: Vec<u8> = cells(s_fin.side_bb(0)).collect();
         match legal_check_exile(s_fin, rem_spec, &fated, &moved, allow_exile) {
@@ -1759,10 +1760,18 @@ fn solve_post_terrain_combat(
                     return PostTerrainCombatResult::Ok(plan.end, plan.actions);
                 }
             }
-            CompleteSingleSatOutcome::RefutedFull
-            | CompleteSingleSatOutcome::RefutedStaticZeroDisp => {
+            CompleteSingleSatOutcome::RefutedFull => {
                 failed_leaves.insert(leaf_key);
                 return PostTerrainCombatResult::Failed;
+            }
+            CompleteSingleSatOutcome::RefutedStaticZeroDisp => {
+                // Static 0-disp UNSAT only proves full infeasibility when no displacement spells
+                // exist or step 3 (`legal_check_exile` / `disp_tier3_search`) already ran (`#416`).
+                if !has_disp_spells(s_fin) || ran_legal_disp_check {
+                    failed_leaves.insert(leaf_key);
+                    return PostTerrainCombatResult::Failed;
+                }
+                return PostTerrainCombatResult::BudgetCapped;
             }
             CompleteSingleSatOutcome::Unresolved => {}
         }
@@ -3488,6 +3497,8 @@ pub fn apply_end_durations_and_settlement(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use playground_core::Game;
     use rand::Rng;
     use rand::SeedableRng;
@@ -3497,10 +3508,11 @@ mod tests {
         apply_end_durations_and_settlement, clear_mask_state, combat_decide_with_terrain,
         combat_decide_with_terrain_cleared_only, end_terrain_topo_sort, has_valid_reloc_schedule,
         has_valid_reloc_schedule_tri, plan_end_durations_order, realize_combat_with_cspell,
-        relevant_combat_terrain_mask, select_terrain_sources_on_state,
-        static_terrain_necessary_reject, verify_actions_legal, EndTerrainStep,
-        RelocScheduleVerdict, TerrainClearCtx, TerrainClearInfo, TerrainCombatVerdict,
-        TerrainSolveGuard, LAST_TERRAIN_ROOT_KEY, MAX_TERRAIN_COLD_SAT_BUILDS, TEST_COLD_SAT_CAP,
+        relevant_combat_terrain_mask, select_terrain_sources_on_state, solve_post_terrain_combat,
+        static_terrain_necessary_reject, verify_actions_legal, ColdSatBudget, EndTerrainStep,
+        PostTerrainCombatResult, RelocScheduleVerdict, TerrainClearCtx, TerrainClearInfo,
+        TerrainCombatVerdict, TerrainSolveGuard, LAST_TERRAIN_ROOT_KEY, MAX_TERRAIN_COLD_SAT_BUILDS,
+        TEST_COLD_SAT_CAP,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
     use crate::direct_spell_dp::{
@@ -6181,6 +6193,28 @@ mod tests {
         assert_eq!(
             builds_delta_1, 0,
             "RefutedFull complete terrain query must construct 0 C++ TurnSat solvers, built {builds_delta_1}"
+        );
+
+        // Part 3 (`#416` Opus guardrail): on a mid-turn enemy-damage board (`damage_on(e_tgt) == 1`,
+        // skipping `legal_check_exile`) with `2x Stumble` where the 2-Stumble displacement
+        // realization exists, `solve_post_terrain_combat` MUST NOT return `Failed` or poison
+        // `failed_leaves` on `RefutedStaticZeroDisp`!
+        let mut rem_spec = TurnSpec::empty();
+        rem_spec.moves[n0 as usize] = 0;
+        rem_spec.moves[f_mover as usize] = offset_index(f_mover, h_flood).unwrap();
+        rem_spec.moves[f_atk as usize] = 0;
+        rem_spec.targets[e_tgt as usize] = TARGET_KILL;
+        let mut failed_leaves = HashSet::new();
+        let mut budget = ColdSatBudget::unlimited();
+        let post_res =
+            solve_post_terrain_combat(&s2_cleared, &rem_spec, false, &mut failed_leaves, &mut budget);
+        assert!(
+            !matches!(post_res, PostTerrainCombatResult::Failed),
+            "midturn enemy-damage board with realizable 2x Stumble must not return Failed on RefutedStaticZeroDisp"
+        );
+        assert!(
+            failed_leaves.is_empty(),
+            "RefutedStaticZeroDisp without disp check must not poison failed_leaves"
         );
     }
 
