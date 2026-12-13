@@ -245,7 +245,7 @@ thread_local! {
 }
 
 /// Clear thread-local terrain SAT LRU caches (dropping their CaDiCaL instances cleanly).
-#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn clear_terrain_sat_caches() {
     TERRAIN_PURE_SAT_CACHE.with(|c| c.borrow_mut().clear());
     TERRAIN_SPELL_SAT_CACHE.with(|c| c.borrow_mut().clear());
