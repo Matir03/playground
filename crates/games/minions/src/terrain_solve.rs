@@ -23,9 +23,8 @@ use crate::legal::{
 };
 use crate::map::{dist, rot, NEIGHBORS, NO_CELL, NUM_CELLS};
 use crate::sat::{
-    clear_terrain_sat_caches, combat_board_hash, combat_spell_hand_key, has_cached_pure_sat,
-    has_cached_spell_sat, has_combat_spells, has_disp_spells, sat_solver_builds,
-    verify as sat_verify, Fix, SatResult,
+    combat_board_hash, combat_spell_hand_key, has_cached_pure_sat, has_cached_spell_sat,
+    has_combat_spells, has_disp_spells, sat_solver_builds, verify as sat_verify, Fix, SatResult,
 };
 use crate::spells::{
     DurCast, SpellId, SpellTurnSpec, TerrainOp, NUM_SPELLS, TERRAIN_OP_NATIVE,
@@ -2762,27 +2761,18 @@ thread_local! {
     /// Re-entrancy guard set for the dynamic extent of [`combat_decide_with_terrain`]
     /// and non-terrain combat realization fallbacks (`attack_part_combat_only`).
     static IN_TERRAIN_SOLVE: Cell<bool> = const { Cell::new(false) };
-    /// Active uncleared terrain root `(root_sat_key, allow_exile)` owning the thread-local
-    /// `TERRAIN_*_SAT_CACHE` (`#398` #2C, `#404` Opus Guardrail 2). Switching to a different
-    /// uncleared root, side, own combat hand, or `allow_exile` flushes `TERRAIN_*_SAT_CACHE`
-    /// so at most 1 active terrain turn's `<= 15` masks reside in RAM per thread while every
-    /// candidate move on the same root hits warm LRU entries across both
-    /// `combat_decide_with_terrain` and `combat_decide_with_terrain_cleared_only`.
-    static LAST_TERRAIN_ROOT_KEY: Cell<Option<(u128, bool)>> = const { Cell::new(None) };
+    /// Active uncleared terrain root `(root_sat_key, allow_exile)` tag attached to every
+    /// `TERRAIN_*_SAT_CACHE` entry (`#404` Opus Guardrail 2 + Wave-14 Fix 14B.2).
+    /// Tagging each LRU entry directly eliminates the destructive singleton root-switch wipe
+    /// so all concurrent games on a worker thread stay hot in the 32-entry terrain SAT LRUs
+    /// while preserving 100% exact `(root_sat_key, allow_exile)` isolation.
+    static ACTIVE_TERRAIN_ROOT_TAG: Cell<(u128, bool)> = const { Cell::new((0, false)) };
 }
 
+/// Active `(root_sat_key, allow_exile)` tag for `TERRAIN_*_SAT_CACHE` isolation.
 #[inline]
-fn sync_terrain_sat_root(root_key: u128, allow_exile: bool) {
-    if in_terrain_solve() {
-        return;
-    }
-    let next = Some((root_key, allow_exile));
-    LAST_TERRAIN_ROOT_KEY.with(|c| {
-        if c.get() != next {
-            clear_terrain_sat_caches();
-            c.set(next);
-        }
-    });
+pub(crate) fn active_terrain_root_tag() -> (u128, bool) {
+    ACTIVE_TERRAIN_ROOT_TAG.with(Cell::get)
 }
 
 /// RAII guard marking the current thread as inside terrain-clearing combat resolution
@@ -2790,25 +2780,41 @@ fn sync_terrain_sat_root(root_key: u128, allow_exile: bool) {
 /// calls solve combat strictly without re-entering [`combat_decide_with_terrain`] or clearing
 /// additional terrains.
 pub(crate) struct TerrainSolveGuard {
-    prev: bool,
+    prev_in_terrain: bool,
+    prev_root_tag: (u128, bool),
 }
 
 impl TerrainSolveGuard {
     #[inline]
     pub(crate) fn enter() -> Self {
-        let prev = IN_TERRAIN_SOLVE.with(|c| {
-            let p = c.get();
-            c.set(true);
-            p
-        });
-        Self { prev }
+        let prev_in_terrain = IN_TERRAIN_SOLVE.with(|c| c.replace(true));
+        let prev_root_tag = ACTIVE_TERRAIN_ROOT_TAG.with(Cell::get);
+        Self {
+            prev_in_terrain,
+            prev_root_tag,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn enter_with_root(root_key: u128, allow_exile: bool) -> Self {
+        let prev_in_terrain = IN_TERRAIN_SOLVE.with(|c| c.replace(true));
+        let prev_root_tag = if prev_in_terrain {
+            ACTIVE_TERRAIN_ROOT_TAG.with(Cell::get)
+        } else {
+            ACTIVE_TERRAIN_ROOT_TAG.with(|c| c.replace((root_key, allow_exile)))
+        };
+        Self {
+            prev_in_terrain,
+            prev_root_tag,
+        }
     }
 }
 
 impl Drop for TerrainSolveGuard {
     #[inline]
     fn drop(&mut self) {
-        IN_TERRAIN_SOLVE.with(|c| c.set(self.prev));
+        IN_TERRAIN_SOLVE.with(|c| c.set(self.prev_in_terrain));
+        ACTIVE_TERRAIN_ROOT_TAG.with(|c| c.set(self.prev_root_tag));
     }
 }
 
@@ -2827,8 +2833,7 @@ pub(crate) fn in_terrain_solve() -> bool {
 ///    whenever `|M| > c_normalize`), verifies [`has_valid_reloc_schedule_with_query`] so partial
 ///    `Stage::Moves` nodes never hit dead ends entering `Stage::CombatSpells`!
 pub fn combat_decide_with_terrain(ctx: &TerrainClearCtx, q: &Query) -> TerrainCombatVerdict {
-    sync_terrain_sat_root(ctx.root_sat_key, q.allow_exile);
-    let _terrain_guard = TerrainSolveGuard::enter();
+    let _terrain_guard = TerrainSolveGuard::enter_with_root(ctx.root_sat_key, q.allow_exile);
     let mut budget = ColdSatBudget::for_query(q);
     // 1. Fast path: test `M = 0` first!
     let v0 = static_decide_on_mask(ctx, 0, q, &mut budget);
@@ -2865,8 +2870,7 @@ pub fn combat_decide_with_terrain_cleared_only(
     ctx: &TerrainClearCtx,
     q: &Query,
 ) -> TerrainCombatVerdict {
-    sync_terrain_sat_root(ctx.root_sat_key, q.allow_exile);
-    let _terrain_guard = TerrainSolveGuard::enter();
+    let _terrain_guard = TerrainSolveGuard::enter_with_root(ctx.root_sat_key, q.allow_exile);
     if ctx.info.t0_mask == 0
         || (ctx.info.clearable_masks & !1u16) == 0
         || ctx.base_relevant_terrains == 0
@@ -3511,7 +3515,7 @@ mod tests {
         relevant_combat_terrain_mask, select_terrain_sources_on_state, solve_post_terrain_combat,
         static_terrain_necessary_reject, verify_actions_legal, ColdSatBudget, EndTerrainStep,
         PostTerrainCombatResult, RelocScheduleVerdict, TerrainClearCtx, TerrainClearInfo,
-        TerrainCombatVerdict, TerrainSolveGuard, LAST_TERRAIN_ROOT_KEY, MAX_TERRAIN_COLD_SAT_BUILDS,
+        TerrainCombatVerdict, TerrainSolveGuard, MAX_TERRAIN_COLD_SAT_BUILDS,
         TEST_COLD_SAT_CAP,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
@@ -3525,8 +3529,9 @@ mod tests {
     use crate::map::{dist, idx, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::pcb::{pcb_enumerate_pareto, PcbCtx};
     use crate::sat::{
-        clear_sat_lru_caches, main_pure_sat_cache_contains, main_spell_sat_cache_contains,
-        pure_sat_complete, sat_lru_lens, sat_solver_builds, spell_sat_complete, Fix, SatResult,
+        clear_sat_lru_caches, has_cached_pure_sat, has_cached_spell_sat,
+        main_pure_sat_cache_contains, main_spell_sat_cache_contains, pure_sat_complete,
+        sat_lru_lens, sat_solver_builds, spell_sat_complete, Fix, SatResult,
         TERRAIN_PURE_SAT_LRU_CAP, TERRAIN_SPELL_SAT_LRU_CAP,
     };
     use crate::spells::{
@@ -5094,17 +5099,16 @@ mod tests {
         }
     }
 
-    /// Wave-10 Fix 2C (`#398` #2C, `#404` Opus Guardrail 2):
-    /// Verify `sync_terrain_sat_root` keeps `TERRAIN_*_SAT_CACHE` hot across:
-    /// - sibling worlds differing ONLY in opponent's private hand, and
-    /// - same-turn queries switching between `combat_decide_with_terrain` and
-    ///   `combat_decide_with_terrain_cleared_only` with the same `(root_sat_key, allow_exile)`;
-    /// while flushing `TERRAIN_*_SAT_CACHE` (and preserving main `PURE_SAT_CACHE`/`SPELL_SAT_CACHE`)
-    /// whenever the uncleared turn root, `side`, or `allow_exile` changes.
+    /// Wave-14 Fix 14B.2 (`#515`, `#516`, `#404` Opus Guardrail 2):
+    /// Verify `(root_sat_key, allow_exile)`-tagged `TERRAIN_*_SAT_CACHE` keeps multiple
+    /// concurrent game roots hot simultaneously without wiping on root switch while
+    /// preserving exact `(root_sat_key, allow_exile)` isolation across:
+    /// - sibling worlds differing ONLY in opponent's private hand (same tag -> warm hit),
+    /// - switching `allow_exile` on the same root (isolated tag, original root stays hot!),
+    /// - switching to another root `ctx_b` or rotated `side == 1` (isolated tag, root A stays hot!).
     #[test]
     fn terrain_sat_cache_root_sync_preserves_same_turn_and_clears_on_root_change() {
         clear_sat_lru_caches();
-        LAST_TERRAIN_ROOT_KEY.with(|c| c.set(None));
 
         let mut s_a = make_w3_state(
             FULL_46_SPELL_MASK,
@@ -5118,7 +5122,7 @@ mod tests {
         place(&mut s_a, 1, Unit::ZOMBIE, idx(3, 2));
         set_terrain(&mut s_a, TerrainKind::Flood, idx(2, 3));
 
-        // Seed main caches so we also verify root-change flushes NEVER evict main LRU entries.
+        // Seed main caches so we also verify terrain solves NEVER evict main LRU entries.
         let _ = pure_sat_complete(&s_a, &[], false);
         let _ = spell_sat_complete(&s_a, &[], false);
         assert!(main_pure_sat_cache_contains(&s_a, false));
@@ -5131,14 +5135,13 @@ mod tests {
             dest: vec![DestCommit::Open; root_a.friends.len()],
             allow_exile: false,
         };
-        // Establish active root `(ctx_a, allow_exile = false)`.
         let _ = combat_decide_with_terrain(&ctx_a, &q_stay_a);
 
-        // Populate both TERRAIN_PURE_SAT_CACHE and TERRAIN_SPELL_SAT_CACHE under active root A.
+        // Populate both TERRAIN_PURE_SAT_CACHE and TERRAIN_SPELL_SAT_CACHE under root A (exile=false).
         let mut s_mod = s_a.clone();
         set_terrain(&mut s_mod, TerrainKind::Flood, idx(4, 4));
         {
-            let _tg = TerrainSolveGuard::enter();
+            let _tg = TerrainSolveGuard::enter_with_root(ctx_a.root_sat_key, false);
             let _ = pure_sat_complete(&s_mod, &[], false);
             let _ = spell_sat_complete(&s_mod, &[], false);
         }
@@ -5148,7 +5151,7 @@ mod tests {
         assert!(tp1 <= TERRAIN_PURE_SAT_LRU_CAP && ts1 <= TERRAIN_SPELL_SAT_LRU_CAP);
 
         // 1. Sibling world differing ONLY in enemy hidden hand shares the exact same `root_sat_key`:
-        //    both `TerrainClearCtx::new` and `combat_decide_with_terrain*` preserve terrain LRU!
+        //    switching between sibling world / cleared_only hits warm with 0 new builds!
         let mut s_a_sibling = s_a.clone();
         s_a_sibling
             .spells
@@ -5165,7 +5168,7 @@ mod tests {
 
         let builds_before_hit = sat_solver_builds();
         {
-            let _tg = TerrainSolveGuard::enter();
+            let _tg = TerrainSolveGuard::enter_with_root(ctx_a_sibling.root_sat_key, false);
             let _ = pure_sat_complete(&s_mod, &[], false);
             let _ = spell_sat_complete(&s_mod, &[], false);
         }
@@ -5175,26 +5178,27 @@ mod tests {
             "same turn root must hit warm terrain LRU with 0 new CaDiCaL builds"
         );
 
-        // 2. Switching `allow_exile` on the same root flushes `TERRAIN_*_SAT_CACHE` (Opus #404 #2).
+        // 2. Switching `allow_exile` on the same root uses an isolated tag WITHOUT wiping root A!
         let q_exile_a = Query {
             fate: q_stay_a.fate.clone(),
             dest: q_stay_a.dest.clone(),
             allow_exile: true,
         };
         let _ = combat_decide_with_terrain(&ctx_a, &q_exile_a);
-        assert_eq!(sat_lru_lens().2, 0, "allow_exile change must clear TERRAIN_PURE_SAT_CACHE");
-        assert_eq!(sat_lru_lens().3, 0, "allow_exile change must clear TERRAIN_SPELL_SAT_CACHE");
-
-        // 3. Re-populate under `(ctx_a, allow_exile = true)`, then switch to different root `ctx_b`:
-        //    must flush `TERRAIN_*_SAT_CACHE` while preserving main caches.
         {
-            let _tg = TerrainSolveGuard::enter();
+            let _tg = TerrainSolveGuard::enter_with_root(ctx_a.root_sat_key, true);
+            assert!(
+                !has_cached_pure_sat(&s_mod, false),
+                "different root_allow_exile tag must be isolated from (ctx_a, false)"
+            );
             let _ = pure_sat_complete(&s_mod, &[], true);
             let _ = spell_sat_complete(&s_mod, &[], true);
         }
-        assert_eq!(sat_lru_lens().2, 1);
-        assert_eq!(sat_lru_lens().3, 1);
+        assert_eq!(sat_lru_lens().2, 2, "both allow_exile tags must coexist in TERRAIN_PURE_SAT_CACHE");
+        assert_eq!(sat_lru_lens().3, 2, "both allow_exile tags must coexist in TERRAIN_SPELL_SAT_CACHE");
 
+        // 3. Switching to different root `ctx_b` and rotated `side == 1` (`ctx_rot`) keeps root A hot
+        //    while isolating `ctx_b` and `ctx_rot` under their own `(root_sat_key, allow_exile)` tags!
         let mut s_b = s_a.clone();
         s_b.cells[idx(2, 2) as usize] = 0;
         place(&mut s_b, 0, Unit::ZOMBIE, idx(2, 1));
@@ -5207,18 +5211,17 @@ mod tests {
             allow_exile: true,
         };
         let _ = combat_decide_with_terrain(&ctx_b, &q_stay_b);
-        assert_eq!(sat_lru_lens().2, 0, "root change must clear TERRAIN_PURE_SAT_CACHE");
-        assert_eq!(sat_lru_lens().3, 0, "root change must clear TERRAIN_SPELL_SAT_CACHE");
-
-        // 4. Re-populate under `ctx_b` (`side == 0`), then switch to rotated `side == 1` board:
-        //    must flush `TERRAIN_*_SAT_CACHE` (`root_sat_key` is per side, Opus #404 #2).
         {
-            let _tg = TerrainSolveGuard::enter();
+            let _tg = TerrainSolveGuard::enter_with_root(ctx_b.root_sat_key, true);
+            assert!(
+                !has_cached_pure_sat(&s_mod, true),
+                "ctx_b must NOT hit ctx_a's tagged terrain cache entry"
+            );
             let _ = pure_sat_complete(&s_mod, &[], true);
             let _ = spell_sat_complete(&s_mod, &[], true);
         }
-        assert_eq!(sat_lru_lens().2, 1);
-        assert_eq!(sat_lru_lens().3, 1);
+        assert_eq!(sat_lru_lens().2, 3);
+        assert_eq!(sat_lru_lens().3, 3);
 
         let s_rot = s_b.rotated();
         assert_eq!(s_rot.side, 1);
@@ -5231,10 +5234,23 @@ mod tests {
             allow_exile: true,
         };
         let _ = combat_decide_with_terrain(&ctx_rot, &q_stay_rot);
-        assert_eq!(sat_lru_lens().2, 0, "side change must clear TERRAIN_PURE_SAT_CACHE");
-        assert_eq!(sat_lru_lens().3, 0, "side change must clear TERRAIN_SPELL_SAT_CACHE");
 
-        // Main turn-root caches must remain untouched across all terrain root flushes.
+        // Returning to root A (`ctx_a`, `allow_exile=false`) MUST still hit warm with 0 new builds!
+        let builds_return_a = sat_solver_builds();
+        {
+            let _tg = TerrainSolveGuard::enter_with_root(ctx_a.root_sat_key, false);
+            assert!(has_cached_pure_sat(&s_mod, false));
+            assert!(has_cached_spell_sat(&s_mod, false));
+            let _ = pure_sat_complete(&s_mod, &[], false);
+            let _ = spell_sat_complete(&s_mod, &[], false);
+        }
+        assert_eq!(
+            sat_solver_builds(),
+            builds_return_a,
+            "returning to root A after root B / side=1 switches must hit warm terrain LRU with 0 builds"
+        );
+
+        // Main turn-root caches must remain untouched across all terrain root switches.
         assert!(main_pure_sat_cache_contains(&s_a, false));
         assert!(main_spell_sat_cache_contains(&s_a, false));
     }
@@ -6019,7 +6035,6 @@ mod tests {
     #[test]
     fn wave10_refuted_static_zero_disp_complete_terrain_zero_turnsat_builds() {
         clear_sat_lru_caches();
-        LAST_TERRAIN_ROOT_KEY.with(|c| c.set(None));
 
         let n0 = idx(0, 0);
         let n1 = idx(9, 9);
@@ -6113,7 +6128,6 @@ mod tests {
         }
 
         clear_sat_lru_caches();
-        LAST_TERRAIN_ROOT_KEY.with(|c| c.set(None));
         let ctx2 = TerrainClearCtx::new(&s2);
         let q2 = build_complete_query(&ctx2);
 
@@ -6171,7 +6185,6 @@ mod tests {
         set_terrain(&mut s2_sp, TerrainKind::Flood, h_flood);
 
         clear_sat_lru_caches();
-        LAST_TERRAIN_ROOT_KEY.with(|c| c.set(None));
         let ctx2_sp = TerrainClearCtx::new(&s2_sp);
         let q2_sp = build_complete_query(&ctx2_sp);
         let builds_before_sp = sat_solver_builds();
@@ -6249,7 +6262,6 @@ mod tests {
     #[test]
     fn wave10_complete_escalating_single_turnsat_per_mask_and_root_cache_reuse() {
         clear_sat_lru_caches();
-        LAST_TERRAIN_ROOT_KEY.with(|c| c.set(None));
 
         let n0 = idx(0, 0);
         let n1 = idx(9, 9);

@@ -84,8 +84,8 @@ use crate::pcb::{
     CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
 };
 use crate::sat::{
-    enumerate_combat_pareto, has_combat_spells, has_disp_spells, pure_sat_complete,
-    spell_sat_complete, verify as sat_verify, Fix, SatResult,
+    enumerate_combat_pareto, has_combat_spells, has_disp_spells, maybe_log_sat_cache_stats,
+    pure_sat_complete, spell_sat_complete, verify as sat_verify, Fix, SatResult,
 };
 use crate::spells::{
     canonicalize_repeat_bounced, is_canonical_noop_cast, multiset_total, CombatSpellPlan, DurCast,
@@ -354,6 +354,8 @@ fn extract_combat_plan_spends(
     stop_at_end_phase: bool,
 ) -> Option<ExtractedCombatSpends> {
     let mut cur = base.clone();
+    let start_post_reset = base.post_reset_same_turn;
+    let start_scores = base.scores;
     let mut combat_cards = [0u8; 8];
     let mut repeat_spent = 0u8;
     let mut bounced = [0u8; 2];
@@ -370,11 +372,17 @@ fn extract_combat_plan_spends(
     let mut last_bounce_idx: Option<usize> = None;
 
     for (idx, &mv) in actions.iter().enumerate() {
-        if cur.winner != 0 {
+        let reset = (!start_post_reset && cur.post_reset_same_turn) || cur.scores != start_scores;
+        if cur.winner != 0 || reset {
             break;
         }
         if stop_at_end_phase && matches!(mv, MinionsMove::EndPhase) {
             break;
+        }
+        if let MinionsMove::Attack { to, .. } | MinionsMove::AttackSplit { to, .. } = mv {
+            if cur.piece_at(to).is_none_or(|(sd, _)| sd == 0) {
+                continue;
+            }
         }
         if !Minions::is_legal(&cur, &mv) {
             return None;
@@ -529,8 +537,15 @@ fn extract_combat_plan_spends(
     if let Some(bi) = last_bounce_idx {
         let mut s2 = base.clone();
         for (idx, &mv) in actions.iter().enumerate() {
-            if s2.winner != 0 || (stop_at_end_phase && matches!(mv, MinionsMove::EndPhase)) {
+            let reset = (!start_post_reset && s2.post_reset_same_turn) || s2.scores != start_scores;
+            if s2.winner != 0 || reset || (stop_at_end_phase && matches!(mv, MinionsMove::EndPhase))
+            {
                 break;
+            }
+            if let MinionsMove::Attack { to, .. } | MinionsMove::AttackSplit { to, .. } = mv {
+                if s2.piece_at(to).is_none_or(|(sd, _)| sd == 0) {
+                    continue;
+                }
             }
             if idx > bi {
                 let spell_info: Option<(SpellId, u8)> = match mv {
@@ -2233,6 +2248,7 @@ thread_local! {
 
 /// Total `finish_moves() == false` invalid-state fallbacks observed process-wide.
 pub fn finish_moves_fail_count() -> u64 {
+    maybe_log_sat_cache_stats();
     FINISH_MOVES_FAIL.load(Ordering::Relaxed)
 }
 
@@ -2391,11 +2407,18 @@ fn log_and_record_finish_moves_fail(st: &StepState, site: &'static str, err: &st
         } else {
             "Disabled".to_string()
         };
-        let sat_verdict = match spell_sat_complete(base, &fixes, st.allow_exile) {
-            SatResult::Witness(_, order) => format!("Witness(len={})", order.len()),
-            SatResult::Refuted(core) => format!("Refuted(core={core:?})"),
-            SatResult::Unknown => "Unknown".to_string(),
-        };
+        let (sat_verdict, sat_verify_verdict) =
+            match spell_sat_complete(base, &fixes, st.allow_exile) {
+                SatResult::Witness(spec, order) => {
+                    let vr = match sat_verify(base, &spec, &order) {
+                        Ok(()) => "Ok".to_string(),
+                        Err(e) => format!("Err({e})"),
+                    };
+                    (format!("Witness(len={})", order.len()), vr)
+                }
+                SatResult::Refuted(core) => (format!("Refuted(core={core:?})"), "N/A".to_string()),
+                SatResult::Unknown => ("Unknown".to_string(), "N/A".to_string()),
+            };
         let terrain_verdict = if clearable_masks > 1 && !in_terrain_solve() {
             let fated: Vec<u8> = cells(side_bb(base, 1)).collect();
             let moved: Vec<u8> = cells(side_bb(base, 0)).collect();
@@ -2441,6 +2464,7 @@ fn log_and_record_finish_moves_fail(st: &StepState, site: &'static str, err: &st
                 "dp": dp_verdict,
                 "direct": direct_verdict,
                 "sat": sat_verdict,
+                "sat_verify": sat_verify_verdict,
                 "terrain": terrain_verdict,
             },
         });
@@ -3312,6 +3336,9 @@ impl StepState {
         fc_spec.spawns = [0; NUM_CELLS];
         fc_spec.spells = SpellTurnSpec::EMPTY;
         fc_spec.spells.pcb_mode = 1;
+        for f in cells(side_bb(&self.base, 0) & !combat_mask) {
+            fc_spec.moves[f as usize] = 0;
+        }
 
         let mut s_cs_opt: Option<MinionsState> = None;
         let mut cs_ops_used: Vec<TerrainOp> = Vec::new();
@@ -26731,8 +26758,8 @@ mod spells_wave3456_tests {
         PcbFeasVerdict, CAT3_RETREAT,
     };
     use crate::sat::{
-        clear_sat_lru_caches, enumerate_combat_pareto, sat_solver_builds, spell_sat_complete,
-        verify as sat_verify, Fix, SatResult, TurnSat,
+        build_combat_spell_plan, clear_sat_lru_caches, enumerate_combat_pareto, sat_solver_builds,
+        spell_sat_complete, verify as sat_verify, Fix, SatResult, TurnSat,
     };
     use crate::spells::{
         EnemyDisp, SpellId, SpellState, SpellTurnSpec, UnitDur, BANNER_STICKY, BANNER_TAUNT,
@@ -31508,5 +31535,204 @@ mod spells_wave3456_tests {
             false_infeas_tri, 0,
             "is_pcb_option_feasible_tri must never return Infeasible on an exact legal PCB option"
         );
+    }
+
+    /// Wave-14 Fix 14A (`#515`, `#516` #1, `#519` Opus Guardrail):
+    /// Exact regression repro on BOTH `v13` `finish_moves_fail` JSON dumps:
+    /// - `finish_fail_0_finish_combat_for_pcb.json` (`0x23660a...`, `spells=true, terrain=true`)
+    /// - `finish_fail_2_finish_combat_for_pcb.json` (`0x45a6ba...`, `spells=true, terrain=false`)
+    /// Verifies:
+    /// 1. `spell_sat_complete` returns `Witness(spec, order)` and `sat_verify` passes (`Ok(())`).
+    /// 2. `build_combat_spell_plan` filters overkill attacks / post-reset tail and returns `Some(plan)`
+    ///    whose stored `plan.actions` replay legally end-to-end via `Minions::is_legal` + `Minions::apply`.
+    /// 3. `enumerate_combat_pareto` is non-empty, every stored plan replays legally end-to-end,
+    ///    and `extract_combat_plan_spends` succeeds on every plan.
+    /// 4. `finish_combat_for_pcb(false)` returns `true` with `0` `FINISH_MOVES_FAIL`, preserves
+    ///    non-combat friends' `NO_MOVE` in `st.spec.moves` for PCB, and advances cleanly!
+    #[test]
+    fn wave14_finish_combat_for_pcb_exact_v13_repros() {
+        let decode_hex = |hex: &str| -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        };
+
+        let cases: &[(&str, &str, &[(u8, u8)], &[(u8, u8)])] = &[
+            (
+                "finish_fail_0_0x23660a",
+                "00151507072e00002e0007010707002100002c2c071200002100002000000700212100002026002f0000212f00232f2b1b2f2321201c1c001c00002f232e1c002c000000001c23201c00000000000000001c001c001c000000000000001c2f001c1c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005000a0000000000000000000000bdffb5ffb9ffacffacffa1ff00002800790200000044000048004020002001002002000000800002060400000002060410000000006600000002000000000000000000000000000000000000000000000000000000000000000000000000000000000072091b0072091b0000000000000000000000000000000000020103010503400003020102050350000c0301010403420000000000000000000901010104014c0000000000000000000000000000000000010401020503440000000000000000000000000000000000000000000000000000000000000000000003020104017000010703010200420000000000000000000304010103014400010101020301400400000000000000000000000000000000000000000000000000000000000000000000000000000000000a0101000079f00200000a010100007908020080400c0201ffffffffff3f00004d15f000b1fd18d50000000014142b0004010402010002010401010001020000010000000401010000000106020000010101000001000101010000000100010001000000000103000000000000000000000000000000000000000000000000000000000000000000000000000000010001000000000001000000000000000000000000000000000000000000000000000000000000000000000002000200000200000101000100000202010201020201000100010101000000010100000101000001000200000000000100000000000000000001010000000000010001000101010100000001020000000200000101000100010100010200020000000000020000000000000000000000030000000100000300010000000100010001000000000100010101051000000000000040004f28ffff0000",
+                &[(5, TARGET_UNSUMMON)],
+                &[(2, 19), (3, 18), (4, 19)],
+            ),
+            (
+                "finish_fail_2_0x45a6ba",
+                "00000000000000020000000000000000000000000000000000071400000002000000001c00001c00000200011c2c0033000000021400002e00001c0000000000231b1c00001c000000000000000000000000000000000000000000001c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008000900000000000000000000000600fdff070000000400faff00000b007c000000008000004048020024210000100000000000020e201040208040000704000000003400000001000000000000000000000000000001000000000000000000000000000000000000000000000000000062050a0162050a010000000000000000000000000000000000000000000000000204010104024c000301030105024000000000000000000001050201040244000000000000000000020202030502420200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003010201040250000000000000000000040402020401420100000000000000000000000000000000000000000000000000000000000000000502010104024c000000000000000000000f01020000790002000a0f010100005900020008040c0101ffffffffff3f0000d0ae5a27468bef120000000005062d110802080002020102070202020202020202010101090102020102020702020202020201010202020202020101000100000000000001000100000000000000000000000000000000000000000000000000010000000000000000000000000000000000000001000000000000000000010000000000000000000000000000000000000000000000000000000000020200000000000000000000000000000001010100000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000001000002000000000000000000000000000001000100020000000000000001000000000000000000000000000000000000000000000000000001000000000000000101000000",
+                &[
+                    (35, TARGET_KILL),
+                    (44, TARGET_KILL),
+                    (45, TARGET_KILL),
+                    (64, TARGET_UNSUMMON),
+                ],
+                &[(25, 35), (26, 0), (43, 13), (52, 14)],
+            ),
+            (
+                "finish_fail_14_0x45a6ba_exile",
+                "00000000000000020000000000000000000000000000000000071400000002000000001c00001c00000200011c2c0033000000021400002e00001c0000000000231b1c00001c000000000000000000000000000000000000000000001c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008000900000000000000000000000600fdff070000000400faff00000b007c000000008000004048020024210000100000000000020e201040208040000704000000003400000001000000000000000000000000000001000000000000000000000000000000000000000000000000000062050a0162050a010000000000000000000000000000000000000000000000000204010104024c000301030105024000000000000000000001050201040244000000000000000000020202030502420200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003010201040250000000000000000000040402020401420100000000000000000000000000000000000000000000000000000000000000000502010104024c000000000000000000000f01020000790002000a0f010100005900020008040c0101ffffffffff3f0000d0ae5a27468bef120000000005062d110802080002020102070202020202020202010101090102020102020702020202020201010202020202020101000100000000000001000100000000000000000000000000000000000000000000000000010000000000000000000000000000000000000001000000000000000000010000000000000000000000000000000000000000000000000000000000020200000000000000000000000000000001010100000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000001000002000000000000000000000000000001000100020000000000000001000000000000000000000000000000000000000000000000000001000000000000000101000000",
+                &[
+                    (35, TARGET_KILL),
+                    (44, TARGET_KILL),
+                    (45, TARGET_KILL),
+                    (64, TARGET_UNSUMMON),
+                ],
+                &[(25, 35), (26, 0), (43, 13), (52, MOVE_EXILE)],
+            ),
+        ];
+
+        let fail0 = tl_finish_moves_fail_count();
+        for &(label, hex, fates, moves) in cases {
+            clear_sat_lru_caches();
+            let base = Minions::decode_state(&decode_hex(hex)).expect("decode exact v13 state");
+            assert_eq!(base.side, 0, "{label}: canonical side 0");
+
+            let mut spec = TurnSpec::empty();
+            for &(e, t) in fates {
+                spec.targets[e as usize] = t;
+            }
+            for &(f, k) in moves {
+                spec.moves[f as usize] = k;
+            }
+
+            let mut fixes: Vec<Fix> = Vec::new();
+            for e in cells(side_bb(&base, 1)) {
+                fixes.push(Fix::Fate {
+                    cell: e,
+                    t: spec.targets[e as usize],
+                });
+            }
+            for f in cells(side_bb(&base, 0)) {
+                let k = match spec.moves[f as usize] {
+                    NO_MOVE => 0,
+                    k => k,
+                };
+                fixes.push(Fix::Move { cell: f, k });
+            }
+
+            // 1. `spell_sat_complete` -> `Witness` & `sat_verify` passes.
+            let (wit_spec, wit_order) = match spell_sat_complete(&base, &fixes, true) {
+                SatResult::Witness(w, o) => (w, o),
+                SatResult::Refuted(core) => {
+                    panic!("{label}: expected Witness from spell_sat_complete, got Refuted({core:?})")
+                }
+                SatResult::Unknown => {
+                    panic!("{label}: expected Witness from spell_sat_complete, got Unknown")
+                }
+            };
+            let vr = sat_verify(&base, &wit_spec, &wit_order);
+            assert!(
+                vr.is_ok(),
+                "{label}: sat_verify must pass on Witness, got {vr:?}"
+            );
+
+            // 2. `build_combat_spell_plan` succeeds & stored `plan.actions` replay legally end-to-end.
+            let plan = build_combat_spell_plan(&base, wit_order)
+                .unwrap_or_else(|| panic!("{label}: build_combat_spell_plan must return Some"));
+            assert!(
+                verify_actions_legal(&base, &plan.actions),
+                "{label}: filtered CombatSpellPlan.actions must replay legally end-to-end"
+            );
+            assert!(
+                sat_verify(&base, &wit_spec, &plan.actions).is_ok(),
+                "{label}: filtered CombatSpellPlan.actions must satisfy sat_verify identically"
+            );
+
+            // 3. `enumerate_combat_pareto` is non-empty, every plan replays legally end-to-end,
+            //    and `extract_combat_plan_spends` succeeds on every plan.
+            let pareto = enumerate_combat_pareto(&base, &fixes, true);
+            assert!(
+                !pareto.is_empty(),
+                "{label}: enumerate_combat_pareto must be non-empty"
+            );
+            for p in &pareto {
+                assert!(
+                    verify_actions_legal(&base, &p.actions),
+                    "{label}: pareto plan actions must replay legally end-to-end"
+                );
+                let mut replay_st = base.clone();
+                for &mv in p.actions.iter() {
+                    assert!(
+                        Minions::is_legal(&replay_st, &mv),
+                        "{label}: illegal move {mv:?} during end-to-end replay"
+                    );
+                    replay_st = Minions::apply(&replay_st, &mv);
+                }
+                let ext = extract_combat_plan_spends(&base, &p.actions, true).unwrap_or_else(
+                    || panic!("{label}: extract_combat_plan_spends must return Some"),
+                );
+                assert_eq!(
+                    ext.post_state.cells, replay_st.cells,
+                    "{label}: extract_combat_plan_spends post_state must match end-to-end replay"
+                );
+            }
+
+            // 4. `finish_combat_for_pcb(false)` returns true with 0 `FINISH_MOVES_FAIL`
+            //    and preserves non-combat friends' `NO_MOVE` in `st.spec.moves` for PCB.
+            let mut st = StepState::begin(&base, 12345);
+            st.spec.targets = spec.targets;
+            st.spec.moves = spec.moves;
+            st.stage = Stage::Moves;
+            st.idx = st.friends.len();
+            let (combat_mask, _, _, _) = combat_core_masks(&st.base, &st.spec);
+            assert!(
+                st.finish_combat_for_pcb(false),
+                "{label}: finish_combat_for_pcb must return true"
+            );
+            assert!(!st.invalid, "{label}: StepState must remain valid after finish_combat_for_pcb");
+            for f in cells(side_bb(&base, 0) & !combat_mask) {
+                let u_is_necro = base
+                    .piece_at(f)
+                    .is_some_and(|(_, u)| base.stats_for(0, u).necromancer);
+                if !u_is_necro {
+                    assert_eq!(
+                        st.spec.moves[f as usize], NO_MOVE,
+                        "{label}: non-combat friend {f} must stay NO_MOVE in st.spec.moves for PCB"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            tl_finish_moves_fail_count(),
+            fail0,
+            "v13 repros must trigger 0 finish_moves_fail"
+        );
+
+        // 5. Explicit overkill-attack filtering parity in `build_combat_spell_plan` &
+        //    `extract_combat_plan_spends`: redundant Attack/AttackSplit on a dead enemy is
+        //    skipped (matching `sat::verify` / `replay_sat_order`), and stored `plan.actions`
+        //    replays legally end-to-end.
+        let mut s_ok = full46_board(1, 0, &[SpellId::Fester], false);
+        let f1 = idx(2, 2);
+        let f2 = idx(3, 2);
+        let e1 = idx(2, 3);
+        s_ok.cells[f1 as usize] = encode_cell(0, Unit::SKELETON);
+        s_ok.cells[f2 as usize] = encode_cell(0, Unit::ZOMBIE);
+        s_ok.cells[e1 as usize] = encode_cell(1, Unit::ZOMBIE);
+        let raw_with_overkill = vec![
+            MinionsMove::Attack { from: f1, to: e1 },
+            MinionsMove::Attack { from: f2, to: e1 },
+        ];
+        let plan_ok = build_combat_spell_plan(&s_ok, raw_with_overkill.clone())
+            .expect("build_combat_spell_plan must skip overkill attack on already-dead enemy");
+        assert_eq!(
+            plan_ok.actions.len(),
+            1,
+            "overkill Attack must be filtered from stored CombatSpellPlan.actions"
+        );
+        assert!(verify_actions_legal(&s_ok, &plan_ok.actions));
+        let ext_raw = extract_combat_plan_spends(&s_ok, &raw_with_overkill, true)
+            .expect("extract_combat_plan_spends must skip overkill attack");
+        let ext_kept = extract_combat_plan_spends(&s_ok, &plan_ok.actions, true)
+            .expect("extract_combat_plan_spends must succeed on filtered actions");
+        assert_eq!(ext_raw.post_state.cells, ext_kept.post_state.cells);
     }
 }

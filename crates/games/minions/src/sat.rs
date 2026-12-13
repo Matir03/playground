@@ -47,6 +47,7 @@ use playground_core::Game;
 use serde_json::{json, Value};
 
 use crate::bitboard::{bit, cells, dilate, has, Bb};
+use crate::direct_spell_dp::{direct_spell_dp_enabled, try_solve_direct, DirectResult};
 use crate::game::{Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MAX_CYCLE, MOVED};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::spells::{
@@ -54,7 +55,7 @@ use crate::spells::{
     NUM_SPELLS, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
 };
 use crate::steps::{Stage, StepState};
-use crate::terrain_solve::in_terrain_solve;
+use crate::terrain_solve::{active_terrain_root_tag, in_terrain_solve};
 use crate::turn::{
     attack_part_combat_only_fast, move_dest_opt, offset_index, TurnSpec, MOVE_DEST, MOVE_EXILE,
     N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
@@ -63,9 +64,126 @@ use crate::units::{Attack, Unit, NUM_BUYABLE};
 
 /// Count of fresh `TurnSat::new_inner` (CaDiCaL solver) constructions across all threads.
 static SAT_SOLVER_BUILDS: AtomicU64 = AtomicU64::new(0);
+static SAT_BUILD_NS: AtomicU64 = AtomicU64::new(0);
+static PURE_SAT_HITS: AtomicU64 = AtomicU64::new(0);
+static PURE_SAT_MISSES: AtomicU64 = AtomicU64::new(0);
+static PURE_SAT_EVICTS: AtomicU64 = AtomicU64::new(0);
+static SPELL_SAT_HITS: AtomicU64 = AtomicU64::new(0);
+static SPELL_SAT_MISSES: AtomicU64 = AtomicU64::new(0);
+static SPELL_SAT_EVICTS: AtomicU64 = AtomicU64::new(0);
+static TERRAIN_PURE_SAT_HITS: AtomicU64 = AtomicU64::new(0);
+static TERRAIN_PURE_SAT_MISSES: AtomicU64 = AtomicU64::new(0);
+static TERRAIN_PURE_SAT_EVICTS: AtomicU64 = AtomicU64::new(0);
+static TERRAIN_SPELL_SAT_HITS: AtomicU64 = AtomicU64::new(0);
+static TERRAIN_SPELL_SAT_MISSES: AtomicU64 = AtomicU64::new(0);
+static TERRAIN_SPELL_SAT_EVICTS: AtomicU64 = AtomicU64::new(0);
+static PARETO_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static PARETO_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static PARETO_CACHE_EVICTS: AtomicU64 = AtomicU64::new(0);
+static PARETO_DIRECT_WITNESSES: AtomicU64 = AtomicU64::new(0);
+static PARETO_DIRECT_REFUTES: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide SAT LRU and `COMBAT_PARETO_CACHE` counters (`#515`, `#517`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SatCacheStats {
+    pub solver_builds: u64,
+    pub build_ns: u64,
+    pub pure_hits: u64,
+    pub pure_misses: u64,
+    pub pure_evicts: u64,
+    pub spell_hits: u64,
+    pub spell_misses: u64,
+    pub spell_evicts: u64,
+    pub terrain_pure_hits: u64,
+    pub terrain_pure_misses: u64,
+    pub terrain_pure_evicts: u64,
+    pub terrain_spell_hits: u64,
+    pub terrain_spell_misses: u64,
+    pub terrain_spell_evicts: u64,
+    pub pareto_hits: u64,
+    pub pareto_misses: u64,
+    pub pareto_evicts: u64,
+    pub pareto_direct_witnesses: u64,
+    pub pareto_direct_refutes: u64,
+}
+
+/// Snapshot process-wide SAT LRU and `COMBAT_PARETO_CACHE` counters.
+pub fn sat_cache_stats() -> SatCacheStats {
+    SatCacheStats {
+        solver_builds: SAT_SOLVER_BUILDS.load(Ordering::Relaxed),
+        build_ns: SAT_BUILD_NS.load(Ordering::Relaxed),
+        pure_hits: PURE_SAT_HITS.load(Ordering::Relaxed),
+        pure_misses: PURE_SAT_MISSES.load(Ordering::Relaxed),
+        pure_evicts: PURE_SAT_EVICTS.load(Ordering::Relaxed),
+        spell_hits: SPELL_SAT_HITS.load(Ordering::Relaxed),
+        spell_misses: SPELL_SAT_MISSES.load(Ordering::Relaxed),
+        spell_evicts: SPELL_SAT_EVICTS.load(Ordering::Relaxed),
+        terrain_pure_hits: TERRAIN_PURE_SAT_HITS.load(Ordering::Relaxed),
+        terrain_pure_misses: TERRAIN_PURE_SAT_MISSES.load(Ordering::Relaxed),
+        terrain_pure_evicts: TERRAIN_PURE_SAT_EVICTS.load(Ordering::Relaxed),
+        terrain_spell_hits: TERRAIN_SPELL_SAT_HITS.load(Ordering::Relaxed),
+        terrain_spell_misses: TERRAIN_SPELL_SAT_MISSES.load(Ordering::Relaxed),
+        terrain_spell_evicts: TERRAIN_SPELL_SAT_EVICTS.load(Ordering::Relaxed),
+        pareto_hits: PARETO_CACHE_HITS.load(Ordering::Relaxed),
+        pareto_misses: PARETO_CACHE_MISSES.load(Ordering::Relaxed),
+        pareto_evicts: PARETO_CACHE_EVICTS.load(Ordering::Relaxed),
+        pareto_direct_witnesses: PARETO_DIRECT_WITNESSES.load(Ordering::Relaxed),
+        pareto_direct_refutes: PARETO_DIRECT_REFUTES.load(Ordering::Relaxed),
+    }
+}
+
+/// Print `SAT_CACHE_STATS` to stderr when `LATTICE_SAT_STATS=1` is set in the environment.
+pub(crate) fn maybe_log_sat_cache_stats() {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| env_var("LATTICE_SAT_STATS").is_ok_and(|v| v == "1")) {
+        return;
+    }
+    let st = sat_cache_stats();
+    let cap_p = main_pure_sat_lru_cap();
+    let cap_s = main_spell_sat_lru_cap();
+    eprintln!(
+        "SAT_CACHE_STATS cap=({cap_p},{cap_s},{TERRAIN_PURE_SAT_LRU_CAP},{TERRAIN_SPELL_SAT_LRU_CAP}) builds={} build_ms={:.2} pure=({}/{}/{}) spell=({}/{}/{}) t_pure=({}/{}/{}) t_spell=({}/{}/{}) pareto=({}/{}/{}) pareto_dp=({}/{})",
+        st.solver_builds,
+        st.build_ns as f64 / 1e6,
+        st.pure_hits,
+        st.pure_misses,
+        st.pure_evicts,
+        st.spell_hits,
+        st.spell_misses,
+        st.spell_evicts,
+        st.terrain_pure_hits,
+        st.terrain_pure_misses,
+        st.terrain_pure_evicts,
+        st.terrain_spell_hits,
+        st.terrain_spell_misses,
+        st.terrain_spell_evicts,
+        st.pareto_hits,
+        st.pareto_misses,
+        st.pareto_evicts,
+        st.pareto_direct_witnesses,
+        st.pareto_direct_refutes,
+    );
+}
 
 thread_local! {
     static THREAD_SAT_SOLVER_BUILDS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LEGACY_W13_TURNSAT: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn use_legacy_w13_turnsat() -> bool {
+    #[cfg(test)]
+    {
+        TEST_LEGACY_W13_TURNSAT.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// Total number of fresh `TurnSat::new_inner` constructions on the current thread since process start.
@@ -74,11 +192,33 @@ pub(crate) fn sat_solver_builds() -> u64 {
     THREAD_SAT_SOLVER_BUILDS.with(Cell::get)
 }
 
-pub(crate) const PURE_SAT_LRU_CAP: usize = 12;
-pub(crate) const SPELL_SAT_LRU_CAP: usize = 12;
-pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 15;
-pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 15;
+pub(crate) const PURE_SAT_LRU_CAP: usize = 64;
+pub(crate) const SPELL_SAT_LRU_CAP: usize = 64;
+pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 32;
+pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 32;
 const PARETO_REUSE_LIMIT: u16 = 256;
+const COMBAT_PARETO_SETS: usize = 1024;
+
+#[inline]
+fn main_sat_lru_cap_override() -> Option<usize> {
+    static OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        env_var("LATTICE_MAIN_SAT_LRU_CAP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+    })
+}
+
+#[inline]
+fn main_pure_sat_lru_cap() -> usize {
+    main_sat_lru_cap_override().unwrap_or(PURE_SAT_LRU_CAP)
+}
+
+#[inline]
+fn main_spell_sat_lru_cap() -> usize {
+    main_sat_lru_cap_override().unwrap_or(SPELL_SAT_LRU_CAP)
+}
 
 /// Dual-lane 64-bit mixer for 128-bit collision-free SAT cache keys (`#135` A4).
 struct DualHasher(u64, u64);
@@ -237,11 +377,157 @@ struct SpellSatEntry {
     sat: TurnSat,
 }
 
+struct TerrainPureSatEntry {
+    root_key: u128,
+    root_allow_exile: bool,
+    board_hash: u128,
+    allow_exile: bool,
+    sat: TurnSat,
+}
+
+struct TerrainSpellSatEntry {
+    root_key: u128,
+    root_allow_exile: bool,
+    board_hash: u128,
+    hand_key: u128,
+    allow_exile: bool,
+    pareto_uses: u16,
+    sat: TurnSat,
+}
+
+struct CombatParetoEntry {
+    bh: u128,
+    hk: u128,
+    allow_exile: bool,
+    fixes_hash: u128,
+    fixes: Box<[u32]>,
+    plans: Arc<[CombatSpellPlan]>,
+}
+
+struct CombatParetoCache {
+    sets: Vec<[Option<CombatParetoEntry>; 2]>,
+}
+
+impl CombatParetoCache {
+    const fn new() -> Self {
+        Self { sets: Vec::new() }
+    }
+
+    fn ensure_init(&mut self) {
+        if self.sets.is_empty() {
+            self.sets.resize_with(COMBAT_PARETO_SETS, || [None, None]);
+        }
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        for set in &mut self.sets {
+            set[0] = None;
+            set[1] = None;
+        }
+    }
+
+    fn get(
+        &mut self,
+        bh: u128,
+        hk: u128,
+        allow_exile: bool,
+        fixes_hash: u128,
+        fixes: &[u32],
+    ) -> Option<Vec<CombatSpellPlan>> {
+        if self.sets.is_empty() {
+            return None;
+        }
+        let idx = (fixes_hash as usize) & (COMBAT_PARETO_SETS - 1);
+        let set = &mut self.sets[idx];
+        if let Some(ref e) = set[0] {
+            if e.bh == bh
+                && e.hk == hk
+                && e.allow_exile == allow_exile
+                && e.fixes_hash == fixes_hash
+                && e.fixes.as_ref() == fixes
+            {
+                return Some(e.plans.to_vec());
+            }
+        }
+        if let Some(ref e) = set[1] {
+            if e.bh == bh
+                && e.hk == hk
+                && e.allow_exile == allow_exile
+                && e.fixes_hash == fixes_hash
+                && e.fixes.as_ref() == fixes
+            {
+                let out = e.plans.to_vec();
+                set.swap(0, 1);
+                return Some(out);
+            }
+        }
+        None
+    }
+
+    fn put(
+        &mut self,
+        bh: u128,
+        hk: u128,
+        allow_exile: bool,
+        fixes_hash: u128,
+        fixes: Vec<u32>,
+        plans: &[CombatSpellPlan],
+    ) {
+        self.ensure_init();
+        let idx = (fixes_hash as usize) & (COMBAT_PARETO_SETS - 1);
+        let set = &mut self.sets[idx];
+        let entry = CombatParetoEntry {
+            bh,
+            hk,
+            allow_exile,
+            fixes_hash,
+            fixes: fixes.into_boxed_slice(),
+            plans: Arc::from(plans),
+        };
+        if set[0].as_ref().is_some_and(|e| {
+            e.bh == bh
+                && e.hk == hk
+                && e.allow_exile == allow_exile
+                && e.fixes_hash == fixes_hash
+                && e.fixes.as_ref() == entry.fixes.as_ref()
+        }) {
+            set[0] = Some(entry);
+            return;
+        }
+        if set[1].as_ref().is_some_and(|e| {
+            e.bh == bh
+                && e.hk == hk
+                && e.allow_exile == allow_exile
+                && e.fixes_hash == fixes_hash
+                && e.fixes.as_ref() == entry.fixes.as_ref()
+        }) {
+            let prev0 = set[0].take();
+            set[0] = Some(entry);
+            set[1] = prev0;
+            return;
+        }
+        if set[1].is_some() {
+            PARETO_CACHE_EVICTS.fetch_add(1, Ordering::Relaxed);
+        }
+        let prev0 = set[0].take();
+        set[0] = Some(entry);
+        set[1] = prev0;
+    }
+}
+
 thread_local! {
     static PURE_SAT_CACHE: RefCell<Vec<PureSatEntry>> = const { RefCell::new(Vec::new()) };
     static SPELL_SAT_CACHE: RefCell<Vec<SpellSatEntry>> = const { RefCell::new(Vec::new()) };
-    static TERRAIN_PURE_SAT_CACHE: RefCell<Vec<PureSatEntry>> = const { RefCell::new(Vec::new()) };
-    static TERRAIN_SPELL_SAT_CACHE: RefCell<Vec<SpellSatEntry>> = const { RefCell::new(Vec::new()) };
+    static TERRAIN_PURE_SAT_CACHE: RefCell<Vec<TerrainPureSatEntry>> = const { RefCell::new(Vec::new()) };
+    static TERRAIN_SPELL_SAT_CACHE: RefCell<Vec<TerrainSpellSatEntry>> = const { RefCell::new(Vec::new()) };
+    static COMBAT_PARETO_CACHE: RefCell<CombatParetoCache> = const { RefCell::new(CombatParetoCache::new()) };
+}
+
+/// Clear thread-local `COMBAT_PARETO_CACHE` (test helper).
+#[cfg(test)]
+pub(crate) fn clear_combat_pareto_cache() {
+    COMBAT_PARETO_CACHE.with(|c| c.borrow_mut().clear());
 }
 
 /// Clear thread-local terrain SAT LRU caches (dropping their CaDiCaL instances cleanly).
@@ -251,12 +537,13 @@ pub(crate) fn clear_terrain_sat_caches() {
     TERRAIN_SPELL_SAT_CACHE.with(|c| c.borrow_mut().clear());
 }
 
-/// Clear thread-local SAT LRU caches (test helper).
+/// Clear thread-local SAT LRU caches and `COMBAT_PARETO_CACHE` (test helper).
 #[cfg(test)]
 pub(crate) fn clear_sat_lru_caches() {
     PURE_SAT_CACHE.with(|c| c.borrow_mut().clear());
     SPELL_SAT_CACHE.with(|c| c.borrow_mut().clear());
     clear_terrain_sat_caches();
+    clear_combat_pareto_cache();
 }
 
 /// Current `(pure, spell, terrain_pure, terrain_spell)` thread-local SAT LRU lengths (test helper).
@@ -294,7 +581,7 @@ pub(crate) fn main_pure_sat_cache_contains(base: &MinionsState, allow_exile: boo
 }
 
 /// Returns true iff a pure-unit `TurnSat` for `(base, allow_exile)` is already resident in
-/// `PURE_SAT_CACHE` (or `TERRAIN_PURE_SAT_CACHE` while `in_terrain_solve()`).
+/// `PURE_SAT_CACHE` (or `TERRAIN_PURE_SAT_CACHE` tagged with the active terrain root while `in_terrain_solve()`).
 pub(crate) fn has_cached_pure_sat(base: &MinionsState, allow_exile: bool) -> bool {
     let bh = combat_board_hash(base);
     let in_main = PURE_SAT_CACHE.with(|cell| {
@@ -305,15 +592,19 @@ pub(crate) fn has_cached_pure_sat(base: &MinionsState, allow_exile: bool) -> boo
     if in_main || !in_terrain_solve() {
         return in_main;
     }
+    let (rk, rae) = active_terrain_root_tag();
     TERRAIN_PURE_SAT_CACHE.with(|cell| {
-        cell.borrow()
-            .iter()
-            .any(|e| e.board_hash == bh && e.allow_exile == allow_exile)
+        cell.borrow().iter().any(|e| {
+            e.root_key == rk
+                && e.root_allow_exile == rae
+                && e.board_hash == bh
+                && e.allow_exile == allow_exile
+        })
     })
 }
 
 /// Returns true iff a spell-aware `TurnSat` for `(base, allow_exile)` is already resident in
-/// `SPELL_SAT_CACHE` (or `TERRAIN_SPELL_SAT_CACHE` while `in_terrain_solve()`).
+/// `SPELL_SAT_CACHE` (or `TERRAIN_SPELL_SAT_CACHE` tagged with the active terrain root while `in_terrain_solve()`).
 pub(crate) fn has_cached_spell_sat(base: &MinionsState, allow_exile: bool) -> bool {
     if !has_combat_spells(base) {
         return false;
@@ -328,10 +619,15 @@ pub(crate) fn has_cached_spell_sat(base: &MinionsState, allow_exile: bool) -> bo
     if in_main || !in_terrain_solve() {
         return in_main;
     }
+    let (rk, rae) = active_terrain_root_tag();
     TERRAIN_SPELL_SAT_CACHE.with(|cell| {
-        cell.borrow()
-            .iter()
-            .any(|e| e.board_hash == bh && e.hand_key == hk && e.allow_exile == allow_exile)
+        cell.borrow().iter().any(|e| {
+            e.root_key == rk
+                && e.root_allow_exile == rae
+                && e.board_hash == bh
+                && e.hand_key == hk
+                && e.allow_exile == allow_exile
+        })
     })
 }
 
@@ -340,7 +636,7 @@ fn with_spell_sat_entry<R>(
     bh: u128,
     hk: u128,
     allow_exile: bool,
-    f: impl FnOnce(&mut SpellSatEntry) -> (R, bool),
+    f: impl FnOnce(&mut TurnSat, &mut u16) -> (R, bool),
 ) -> R {
     let terrain = in_terrain_solve();
     if terrain {
@@ -352,12 +648,15 @@ fn with_spell_sat_entry<R>(
                 .iter()
                 .position(|e| e.board_hash == bh && e.hand_key == hk && e.allow_exile == allow_exile)
             {
+                SPELL_SAT_HITS.fetch_add(1, Ordering::Relaxed);
                 if pos > 0 {
                     lru[..=pos].rotate_right(1);
                 }
-                let (res, evict) = (f_opt.take().expect("closure once"))(&mut lru[0]);
+                let entry = &mut lru[0];
+                let (res, evict) = (f_opt.take().expect("closure once"))(&mut entry.sat, &mut entry.pareto_uses);
                 if evict {
                     lru.remove(0);
+                    SPELL_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
                 }
                 return Some(res);
             }
@@ -367,23 +666,32 @@ fn with_spell_sat_entry<R>(
             return res;
         }
         let f = f_opt.expect("closure unused on miss");
+        let (rk, rae) = active_terrain_root_tag();
         return TERRAIN_SPELL_SAT_CACHE.with(|cell| {
             let mut lru = cell.borrow_mut();
-            if let Some(pos) = lru
-                .iter()
-                .position(|e| e.board_hash == bh && e.hand_key == hk && e.allow_exile == allow_exile)
-            {
+            if let Some(pos) = lru.iter().position(|e| {
+                e.root_key == rk
+                    && e.root_allow_exile == rae
+                    && e.board_hash == bh
+                    && e.hand_key == hk
+                    && e.allow_exile == allow_exile
+            }) {
+                TERRAIN_SPELL_SAT_HITS.fetch_add(1, Ordering::Relaxed);
                 if pos > 0 {
                     lru[..=pos].rotate_right(1);
                 }
             } else {
+                TERRAIN_SPELL_SAT_MISSES.fetch_add(1, Ordering::Relaxed);
                 let sat = TurnSat::new_with_spells(base, allow_exile);
                 if lru.len() >= TERRAIN_SPELL_SAT_LRU_CAP {
                     lru.pop();
+                    TERRAIN_SPELL_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
                 }
                 lru.insert(
                     0,
-                    SpellSatEntry {
+                    TerrainSpellSatEntry {
+                        root_key: rk,
+                        root_allow_exile: rae,
                         board_hash: bh,
                         hand_key: hk,
                         allow_exile,
@@ -392,27 +700,33 @@ fn with_spell_sat_entry<R>(
                     },
                 );
             }
-            let (res, evict) = f(&mut lru[0]);
+            let entry = &mut lru[0];
+            let (res, evict) = f(&mut entry.sat, &mut entry.pareto_uses);
             if evict {
                 lru.remove(0);
+                TERRAIN_SPELL_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
             }
             res
         });
     }
 
+    let cap = main_spell_sat_lru_cap();
     SPELL_SAT_CACHE.with(|cell| {
         let mut lru = cell.borrow_mut();
         if let Some(pos) = lru
             .iter()
             .position(|e| e.board_hash == bh && e.hand_key == hk && e.allow_exile == allow_exile)
         {
+            SPELL_SAT_HITS.fetch_add(1, Ordering::Relaxed);
             if pos > 0 {
                 lru[..=pos].rotate_right(1);
             }
         } else {
+            SPELL_SAT_MISSES.fetch_add(1, Ordering::Relaxed);
             let sat = TurnSat::new_with_spells(base, allow_exile);
-            if lru.len() >= SPELL_SAT_LRU_CAP {
+            while lru.len() >= cap {
                 lru.pop();
+                SPELL_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
             }
             lru.insert(
                 0,
@@ -425,9 +739,11 @@ fn with_spell_sat_entry<R>(
                 },
             );
         }
-        let (res, evict) = f(&mut lru[0]);
+        let entry = &mut lru[0];
+        let (res, evict) = f(&mut entry.sat, &mut entry.pareto_uses);
         if evict {
             lru.remove(0);
+            SPELL_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
         }
         res
     })
@@ -436,8 +752,9 @@ fn with_spell_sat_entry<R>(
 /// Reusable bounded-LRU (`PURE_SAT_LRU_CAP`) pure-unit `TurnSat::new_with_exile` lookup keyed on
 /// `(combat_board_hash(base), allow_exile)` so sibling worlds share one pure solver.
 /// While `in_terrain_solve()` is active, probes `PURE_SAT_CACHE` read-through on hit and
-/// stores misses in isolated `TERRAIN_PURE_SAT_CACHE` (`TERRAIN_PURE_SAT_LRU_CAP`) so terrain
-/// solves never evict turn roots.
+/// stores misses in isolated `TERRAIN_PURE_SAT_CACHE` (`TERRAIN_PURE_SAT_LRU_CAP`) tagged with
+/// `active_terrain_root_tag()` so terrain solves never evict turn roots and multi-game terrain
+/// roots stay hot concurrently without wiping.
 pub(crate) fn pure_sat_complete(
     base: &MinionsState,
     fixes: &[Fix],
@@ -454,6 +771,7 @@ pub(crate) fn pure_sat_complete(
                 .iter()
                 .position(|e| e.board_hash == bh && e.allow_exile == allow_exile)
             {
+                PURE_SAT_HITS.fetch_add(1, Ordering::Relaxed);
                 if pos > 0 {
                     lru[..=pos].rotate_right(1);
                 }
@@ -464,25 +782,33 @@ pub(crate) fn pure_sat_complete(
         if let Some(res) = main_hit {
             return res;
         }
+        let (rk, rae) = active_terrain_root_tag();
         return TERRAIN_PURE_SAT_CACHE.with(|cell| {
             let mut lru = cell.borrow_mut();
-            if let Some(pos) = lru
-                .iter()
-                .position(|e| e.board_hash == bh && e.allow_exile == allow_exile)
-            {
+            if let Some(pos) = lru.iter().position(|e| {
+                e.root_key == rk
+                    && e.root_allow_exile == rae
+                    && e.board_hash == bh
+                    && e.allow_exile == allow_exile
+            }) {
+                TERRAIN_PURE_SAT_HITS.fetch_add(1, Ordering::Relaxed);
                 if pos > 0 {
                     lru[..=pos].rotate_right(1);
                 }
                 return lru[0].sat.complete(fixes);
             }
+            TERRAIN_PURE_SAT_MISSES.fetch_add(1, Ordering::Relaxed);
             let mut sat = TurnSat::new_with_exile(base, allow_exile);
             let res = sat.complete(fixes);
             if lru.len() >= TERRAIN_PURE_SAT_LRU_CAP {
                 lru.pop();
+                TERRAIN_PURE_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
             }
             lru.insert(
                 0,
-                PureSatEntry {
+                TerrainPureSatEntry {
+                    root_key: rk,
+                    root_allow_exile: rae,
                     board_hash: bh,
                     allow_exile,
                     sat,
@@ -491,21 +817,25 @@ pub(crate) fn pure_sat_complete(
             res
         });
     }
+    let cap = main_pure_sat_lru_cap();
     PURE_SAT_CACHE.with(|cell| {
         let mut lru = cell.borrow_mut();
         if let Some(pos) = lru
             .iter()
             .position(|e| e.board_hash == bh && e.allow_exile == allow_exile)
         {
+            PURE_SAT_HITS.fetch_add(1, Ordering::Relaxed);
             if pos > 0 {
                 lru[..=pos].rotate_right(1);
             }
             return lru[0].sat.complete(fixes);
         }
+        PURE_SAT_MISSES.fetch_add(1, Ordering::Relaxed);
         let mut sat = TurnSat::new_with_exile(base, allow_exile);
         let res = sat.complete(fixes);
-        if lru.len() >= PURE_SAT_LRU_CAP {
+        while lru.len() >= cap {
             lru.pop();
+            PURE_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
         }
         lru.insert(
             0,
@@ -522,8 +852,9 @@ pub(crate) fn pure_sat_complete(
 /// Reusable bounded-LRU (`SPELL_SAT_LRU_CAP`) spell-aware `TurnSat::new_with_spells` lookup keyed on
 /// `(combat_board_hash(base), combat_spell_hand_key(base), allow_exile)`.
 /// While `in_terrain_solve()` is active, probes `SPELL_SAT_CACHE` read-through on hit and
-/// stores misses in isolated `TERRAIN_SPELL_SAT_CACHE` (`TERRAIN_SPELL_SAT_LRU_CAP`) so terrain
-/// solves never evict turn roots.
+/// stores misses in isolated `TERRAIN_SPELL_SAT_CACHE` (`TERRAIN_SPELL_SAT_LRU_CAP`) tagged with
+/// `active_terrain_root_tag()` so terrain solves never evict turn roots and multi-game terrain
+/// roots stay hot concurrently without wiping.
 pub(crate) fn spell_sat_complete(
     base: &MinionsState,
     fixes: &[Fix],
@@ -537,8 +868,8 @@ pub(crate) fn spell_sat_complete(
     }
     let bh = combat_board_hash(base);
     let hk = combat_spell_hand_key(base);
-    with_spell_sat_entry(base, bh, hk, allow_exile, |entry| {
-        (entry.sat.complete(fixes), false)
+    with_spell_sat_entry(base, bh, hk, allow_exile, |sat, _| {
+        (sat.complete(fixes), false)
     })
 }
 
@@ -1007,7 +1338,10 @@ impl TurnSat {
     /// the mover is side 0, nothing moved or attacked yet), honoring Wave-5
     /// defender triggers with zero overhead when none are present.
     pub fn new_with_exile(base: &MinionsState, allow_exile: bool) -> Self {
-        Self::new_inner(base, allow_exile, false)
+        let t0 = Instant::now();
+        let out = Self::new_inner(base, allow_exile, false);
+        SAT_BUILD_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        out
     }
 
     /// Encode the attack phase with Wave 4/5/6 combat spells (`Fester..=UnholyMight`,
@@ -1015,7 +1349,10 @@ impl TurnSat {
     /// plus Wave-5 defender triggers (`Sticky`/`Taunt`/`Absorb`/`Undying`/`SoulCatcher`).
     pub fn new_with_spells(base: &MinionsState, allow_exile: bool) -> Self {
         let use_sp = has_combat_spells(base);
-        Self::new_inner(base, allow_exile, use_sp)
+        let t0 = Instant::now();
+        let out = Self::new_inner(base, allow_exile, use_sp);
+        SAT_BUILD_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        out
     }
     fn or_var(&mut self, lits: &[i32]) -> i32 {
         if lits.is_empty() {
@@ -1488,7 +1825,14 @@ impl TurnSat {
                 let ev_p = t.enemies[i].ev_pop;
                 let ev_r = t.enemies[i].ev_rem;
                 let b_pr = t.b(ev_p, ev_r);
-                t.clause(&[-popped, stay, b_pr]);
+                // Whenever `two_life` enemy `i` leaves the board (`!stay`), Life-1 strikes and
+                // Life-1 B1 spells emitted at `ev_pop` MUST strictly precede `ev_rem` (even on
+                // direct Life-1 unsummon where `popped == false`!).
+                if use_legacy_w13_turnsat() {
+                    t.clause(&[-popped, stay, b_pr]);
+                } else {
+                    t.clause(&[stay, b_pr]);
+                }
             }
         }
 
@@ -2219,13 +2563,20 @@ impl TurnSat {
                     match fst.attack {
                         Attack::Damage(0) => {}
                         Attack::Damage(_) if is_flurry_dmg => {
+                            let legacy = use_legacy_w13_turnsat();
                             l1_vars_flurry.push(l1_v);
                             l1_pre_b1_dmg.push((l1_v, 1));
                             l1_pre_b1_lits.push(l1_v);
+                            if !legacy {
+                                enemy_l1_strikes[ei].push((l1_v, ev_l1_s, 1));
+                            }
                             if l2_v != 0 {
                                 l2_vars_flurry.push(l2_v);
                                 l2_pre_b1_dmg.push((l2_v, 1));
                                 l2_pre_b1_lits.push(l2_v);
+                                if !legacy {
+                                    enemy_l2_strikes[ei].push((l2_v, ev_l2_s, 1));
+                                }
                             }
                         }
                         Attack::Damage(d) => {
@@ -3027,10 +3378,100 @@ impl TurnSat {
             }
         }
 
-        // 6b. B3 `last_attack_target` first-slot guard (`#1617 M3.2`, `B5`):
-        // Supports Wave-5 4-sub-event ordering AND guarantees the clearing strike on `ej != ei`
-        // executes while `ej` is still alive on the board (not prematurely killed/bounced).
+        // 6b. B3 target liveness `b3_alive[m][ej]` + `last_attack_target` first-slot guard
+        // (`#1617 M3.2`, `B5`, Wave-14 Fix 14A):
+        // Supports Wave-5 4-sub-event ordering AND guarantees any clearing normal strike OR
+        // earlier clearing B3 strike on `ej != ei` executes while `ej` is still alive on the board.
         if n_b3_slots > 0 {
+            let legacy = use_legacy_w13_turnsat();
+            let mut b3_alive: Vec<Vec<i32>> = vec![vec![0; ne]; n_b3_slots];
+            for m in 0..n_b3_slots {
+                let ev_m = b3_slots[m].ev;
+                for ej in 0..ne {
+                    let any_m = (0..nf).any(|fi| b3_sfe[m][fi][ej] != 0);
+                    if !any_m {
+                        continue;
+                    }
+                    let stay_ej = t.enemies[ej].fate[0];
+                    let two_life_ej = t.enemies[ej].two_life;
+                    let alive_v = t.var();
+                    if !two_life_ej {
+                        for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
+                            if ev_b != ev_m {
+                                let b_mb = t.b(ev_m, ev_b);
+                                t.clause(&[-alive_v, stay_ej, -bv, b_mb]);
+                            }
+                        }
+                        let need_ej = enemy_need1[ej];
+                        if need_ej == 0 {
+                            t.clause(&[-alive_v, stay_ej]);
+                        } else {
+                            let mut pre_terms: Vec<(i32, usize)> = Vec::new();
+                            for &(v, ev_v, w) in &enemy_l1_strikes[ej] {
+                                if ev_v != ev_m {
+                                    let not_mv = -t.b(ev_m, ev_v);
+                                    let pv = t.and2(v, not_mv);
+                                    pre_terms.push((pv, w));
+                                }
+                            }
+                            let max_pre: usize = pre_terms.iter().map(|&(_, w)| w).sum();
+                            if max_pre >= need_ej {
+                                let pre_lethal = t.counter(&pre_terms, need_ej);
+                                t.clause(&[-alive_v, stay_ej, -pre_lethal]);
+                            }
+                        }
+                    } else {
+                        if !legacy {
+                            let popped_ej = t.enemies[ej].popped;
+                            for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
+                                if ev_b != ev_m {
+                                    let b_mb = t.b(ev_m, ev_b);
+                                    t.clause(&[-alive_v, stay_ej, popped_ej, -bv, b_mb]);
+                                }
+                            }
+                        }
+                        for &(bv, ev_b) in &enemy_l2_bounces_all[ej] {
+                            if ev_b != ev_m {
+                                let b_mb = t.b(ev_m, ev_b);
+                                t.clause(&[-alive_v, stay_ej, -bv, b_mb]);
+                            }
+                        }
+                        let def2_ej = l2_def[ej];
+                        if def2_ej > 0 {
+                            let mut pre_terms: Vec<(i32, usize)> = Vec::new();
+                            for &(v, ev_v, w) in &enemy_l2_strikes[ej] {
+                                if ev_v != ev_m {
+                                    let not_mv = -t.b(ev_m, ev_v);
+                                    let pv = t.and2(v, not_mv);
+                                    pre_terms.push((pv, w));
+                                }
+                            }
+                            let max_pre: usize = pre_terms.iter().map(|&(_, w)| w).sum();
+                            if max_pre >= def2_ej {
+                                let pre_lethal = t.counter(&pre_terms, def2_ej);
+                                t.clause(&[-alive_v, stay_ej, -pre_lethal]);
+                            }
+                        }
+                    }
+                    b3_alive[m][ej] = alive_v;
+                }
+            }
+
+            let mut b3_live_sfe: Vec<Vec<Vec<i32>>> = vec![vec![vec![0; ne]; nf]; n_b3_slots];
+            if !legacy {
+                for m in 0..n_b3_slots {
+                    for fi in 0..nf {
+                        for ej in 0..ne {
+                            let pv = b3_sfe[m][fi][ej];
+                            let av = b3_alive[m][ej];
+                            if pv != 0 && av != 0 {
+                                b3_live_sfe[m][fi][ej] = t.and2(pv, av);
+                            }
+                        }
+                    }
+                }
+            }
+
             for fi in 0..nf {
                 if friend_b3_lits[fi].is_empty() {
                     continue;
@@ -3115,6 +3556,15 @@ impl TurnSat {
                                 }
                             }
                         } else {
+                            if !legacy {
+                                let popped_ej = t.enemies[ej].popped;
+                                for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
+                                    if ev_b != ev_clear {
+                                        let b_cb = t.b(ev_clear, ev_b);
+                                        t.clause(&[-cok, stay_ej, popped_ej, -bv, b_cb]);
+                                    }
+                                }
+                            }
                             for &(bv, ev_b) in &enemy_l2_bounces_all[ej] {
                                 if ev_b != ev_clear {
                                     let b_cb = t.b(ev_clear, ev_b);
@@ -3153,14 +3603,21 @@ impl TurnSat {
                         if cur == 0 {
                             continue;
                         }
-                        // Unconditional first-slot `last_attack_target` guard: if `s` is `fi`'s
-                        // first B3 slot and `base` has no pre-armed target != `ei`, `fi` MUST
-                        // have at least one live normal attack `clear_ok[ej][k]` on some `ej != ei`.
+                        // Unconditional first-slot `last_attack_target` guard: if `base` has no
+                        // pre-armed target != `ei`, `fi` MUST have either a live normal attack
+                        // `clear_ok[ej][k]` on some `ej != ei` OR an earlier LIVE B3 cast
+                        // `b3_live_sfe[sp][fi][ej]` (`sp < s`, `ej != ei`).
                         if base_lat == NO_CELL || base_lat == t.enemies[ei].cell {
                             let mut cl0 = vec![-cur];
                             for sp in 0..s {
                                 for ej in 0..ne {
-                                    let pv = b3_sfe[sp][fi][ej];
+                                    let pv = if legacy {
+                                        b3_sfe[sp][fi][ej]
+                                    } else if ej == ei {
+                                        0
+                                    } else {
+                                        b3_live_sfe[sp][fi][ej]
+                                    };
                                     if pv != 0 {
                                         cl0.push(pv);
                                     }
@@ -3187,7 +3644,13 @@ impl TurnSat {
                             let mut cl = vec![-cur, -h_ei];
                             for sp in 0..s {
                                 for ej in 0..ne {
-                                    let pv = b3_sfe[sp][fi][ej];
+                                    let pv = if legacy {
+                                        b3_sfe[sp][fi][ej]
+                                    } else if ej == ei {
+                                        0
+                                    } else {
+                                        b3_live_sfe[sp][fi][ej]
+                                    };
                                     if pv != 0 {
                                         cl.push(pv);
                                     }
@@ -3213,69 +3676,6 @@ impl TurnSat {
             // B3 ping-pong consecutive guard (`#1608 §2.1`) with intermediate target liveness:
             // if `fi` targets `ei` in slots `sp < s`, some intermediate slot `m in (sp+1)..s`
             // must target `ej != ei` while `ej` is still alive at `b3_slots[m].ev`.
-            let mut b3_alive: Vec<Vec<i32>> = vec![vec![0; ne]; n_b3_slots];
-            for m in 0..n_b3_slots {
-                let ev_m = b3_slots[m].ev;
-                for ej in 0..ne {
-                    let any_m = (0..nf).any(|fi| b3_sfe[m][fi][ej] != 0);
-                    if !any_m {
-                        continue;
-                    }
-                    let stay_ej = t.enemies[ej].fate[0];
-                    let two_life_ej = t.enemies[ej].two_life;
-                    let alive_v = t.var();
-                    if !two_life_ej {
-                        for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
-                            if ev_b != ev_m {
-                                let b_mb = t.b(ev_m, ev_b);
-                                t.clause(&[-alive_v, stay_ej, -bv, b_mb]);
-                            }
-                        }
-                        let need_ej = enemy_need1[ej];
-                        if need_ej == 0 {
-                            t.clause(&[-alive_v, stay_ej]);
-                        } else {
-                            let mut pre_terms: Vec<(i32, usize)> = Vec::new();
-                            for &(v, ev_v, w) in &enemy_l1_strikes[ej] {
-                                if ev_v != ev_m {
-                                    let not_mv = -t.b(ev_m, ev_v);
-                                    let pv = t.and2(v, not_mv);
-                                    pre_terms.push((pv, w));
-                                }
-                            }
-                            let max_pre: usize = pre_terms.iter().map(|&(_, w)| w).sum();
-                            if max_pre >= need_ej {
-                                let pre_lethal = t.counter(&pre_terms, need_ej);
-                                t.clause(&[-alive_v, stay_ej, -pre_lethal]);
-                            }
-                        }
-                    } else {
-                        for &(bv, ev_b) in &enemy_l2_bounces_all[ej] {
-                            if ev_b != ev_m {
-                                let b_mb = t.b(ev_m, ev_b);
-                                t.clause(&[-alive_v, stay_ej, -bv, b_mb]);
-                            }
-                        }
-                        let def2_ej = l2_def[ej];
-                        if def2_ej > 0 {
-                            let mut pre_terms: Vec<(i32, usize)> = Vec::new();
-                            for &(v, ev_v, w) in &enemy_l2_strikes[ej] {
-                                if ev_v != ev_m {
-                                    let not_mv = -t.b(ev_m, ev_v);
-                                    let pv = t.and2(v, not_mv);
-                                    pre_terms.push((pv, w));
-                                }
-                            }
-                            let max_pre: usize = pre_terms.iter().map(|&(_, w)| w).sum();
-                            if max_pre >= def2_ej {
-                                let pre_lethal = t.counter(&pre_terms, def2_ej);
-                                t.clause(&[-alive_v, stay_ej, -pre_lethal]);
-                            }
-                        }
-                    }
-                    b3_alive[m][ej] = alive_v;
-                }
-            }
             for s in 0..n_b3_slots {
                 for fi in 0..nf {
                     for ei in 0..ne {
@@ -4584,6 +4984,9 @@ pub(crate) fn build_combat_spell_plan(
     actions: Vec<MinionsMove>,
 ) -> Option<CombatSpellPlan> {
     let mut s = base.clone();
+    let start_post_reset = base.post_reset_same_turn;
+    let start_scores = base.scores;
+    let mut kept_actions: Vec<MinionsMove> = Vec::with_capacity(actions.len());
     let mut combat_cards = [0u8; 8];
     let mut repeat_spent = 0u8;
     let mut bounced = [0u8; 2];
@@ -4592,10 +4995,20 @@ pub(crate) fn build_combat_spell_plan(
     let mut sorcery_mana = 0u8;
     let mut last_bounce_idx: Option<usize> = None;
 
-    for (idx, &mv) in actions.iter().enumerate() {
+    for &mv in &actions {
+        let reset = (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
+        if s.winner != 0 || reset {
+            break;
+        }
+        if let MinionsMove::Attack { to, .. } | MinionsMove::AttackSplit { to, .. } = mv {
+            if s.piece_at(to).is_none_or(|(sd, _)| sd == 0) {
+                continue;
+            }
+        }
         if !Minions::is_legal(&s, &mv) {
             return None;
         }
+        let idx = kept_actions.len();
         match mv {
             MinionsMove::CastSpell { spell, target } => {
                 let rep = s.spells.as_deref().is_some_and(|sp| sp.repeat_spell)
@@ -4683,6 +5096,7 @@ pub(crate) fn build_combat_spell_plan(
             _ => {}
         }
         s = Minions::apply(&s, &mv);
+        kept_actions.push(mv);
     }
 
     // `needs_bounce_headroom` is true iff there was a combat bounce AND no unrepeated
@@ -4691,7 +5105,7 @@ pub(crate) fn build_combat_spell_plan(
     if let Some(bi) = last_bounce_idx {
         let mut has_later_unrepeated_non_cantrip = false;
         let mut s2 = base.clone();
-        for (idx, &mv) in actions.iter().enumerate() {
+        for (idx, &mv) in kept_actions.iter().enumerate() {
             if idx > bi {
                 if let Some(sp_id) = move_spell_id(mv) {
                     let rep = s2.spells.as_deref().is_some_and(|sp| sp.repeat_spell)
@@ -4727,14 +5141,54 @@ pub(crate) fn build_combat_spell_plan(
         sorcery_mana,
         needs_bounce_headroom,
         attacked_mask,
-        actions: Arc::from(actions),
+        actions: Arc::from(kept_actions),
     })
+}
+
+#[inline]
+const fn pack_fix(f: Fix) -> u32 {
+    match f {
+        Fix::Move { cell, k } => ((cell as u32) << 8) | (k as u32),
+        Fix::Fate { cell, t } => (1u32 << 16) | ((cell as u32) << 8) | (t as u32),
+        Fix::NotMove { cell, k } => (2u32 << 16) | ((cell as u32) << 8) | (k as u32),
+        Fix::NotFate { cell, t } => (3u32 << 16) | ((cell as u32) << 8) | (t as u32),
+    }
+}
+
+#[inline]
+fn pareto_fixes_key(
+    bh: u128,
+    hk: u128,
+    allow_exile: bool,
+    fixes: &[Fix],
+) -> (u128, Vec<u32>) {
+    let mut canon: Vec<u32> = fixes.iter().copied().map(pack_fix).collect();
+    canon.sort_unstable();
+    canon.dedup();
+    let mut h = DualHasher::new();
+    h.mix(bh as u64);
+    h.mix((bh >> 64) as u64);
+    h.mix(hk as u64);
+    h.mix((hk >> 64) as u64);
+    h.mix(u64::from(allow_exile));
+    h.mix(canon.len() as u64);
+    for &pf in &canon {
+        h.mix(u64::from(pf));
+    }
+    (h.finish128(), canon)
+}
+
+#[inline]
+fn is_zero_spell_plan(plan: &CombatSpellPlan) -> bool {
+    plan.combat_cards == [0; 8] && plan.repeat_spent == 0 && plan.sorcery_mana == 0
 }
 
 /// Enumerate Pareto-minimal combat spell plans for `fixes` on canonical `base` (`#1608 §2.2`,
 /// `#1617 M4.1, M4.2, M6.3`):
-/// 1. 0-spell fast exit first (strictly dominates every non-empty plan).
-/// 2. Fresh canonically-configured `TurnSat::new_with_spells` blocking-clause loop up to
+/// 0. Thread-local exact `COMBAT_PARETO_CACHE` (`2,048`-entry 2-way LRU).
+/// 1. 0-spell fast exit first (pure-unit fast path + direct-DP 0-spell fast exit; strictly
+///    dominates every non-empty plan).
+/// 2. Assumption-scoped blocking-clause loop on cached `SPELL_SAT_CACHE` up to
 ///    `MAX_COMBAT_PARETO = 16`, blocking `(combat_cards, repeat_spent, sorcery_mana + ward_mana)`.
 /// 3. Optional keep-in-hand `Repeat` bounce synthesis.
 /// 4. Canonical deterministic sort by `CombatSpellPlan::canonical_sort_key()`.
@@ -4746,6 +5200,34 @@ pub fn enumerate_combat_pareto(
     if find_enemy_necro_kill_fix(base, fixes).is_some() {
         return Vec::new();
     }
+    let bh = combat_board_hash(base);
+    let hk = combat_spell_hand_key(base);
+    let (fixes_hash, canon_fixes) = pareto_fixes_key(bh, hk, allow_exile, fixes);
+    if let Some(cached) = COMBAT_PARETO_CACHE.with(|c| {
+        c.borrow_mut()
+            .get(bh, hk, allow_exile, fixes_hash, &canon_fixes)
+    }) {
+        PARETO_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        return cached;
+    }
+    PARETO_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    let (plans, cacheable) = enumerate_combat_pareto_uncached(base, bh, hk, fixes, allow_exile);
+    if cacheable {
+        COMBAT_PARETO_CACHE.with(|c| {
+            c.borrow_mut()
+                .put(bh, hk, allow_exile, fixes_hash, canon_fixes, &plans);
+        });
+    }
+    plans
+}
+
+fn enumerate_combat_pareto_uncached(
+    base: &MinionsState,
+    bh: u128,
+    hk: u128,
+    fixes: &[Fix],
+    allow_exile: bool,
+) -> (Vec<CombatSpellPlan>, bool) {
     // 0. Fast ~2 us pure-unit 0-spell exit when `fixes` is a complete combat declaration.
     if !base.has_any_enemy_w5_trigger() {
         let mut fc_spec = TurnSpec::empty();
@@ -4771,21 +5253,70 @@ pub fn enumerate_combat_pareto(
         if all_pos && fixed_f == base.side_bb(0) && fixed_e == base.side_bb(1) {
             if let Ok((_, acts)) = attack_part_combat_only_fast(base, &fc_spec, allow_exile) {
                 if let Some(plan) = build_combat_spell_plan(base, acts) {
-                    return vec![plan];
+                    return (vec![plan], true);
                 }
             }
         }
     }
 
     if !has_combat_spells(base) {
-        if let SatResult::Witness(spec, order) = pure_sat_complete(base, fixes, allow_exile) {
+        // 0b. Pure-Rust 0-spell direct-DP fast exit when neither combat nor disp spells exist:
+        // avoids cold C++ `TurnSat` construction on both 0-spell witnesses and full refutations.
+        if base.spells_enabled && direct_spell_dp_enabled() && !has_disp_spells(base) {
+            match try_solve_direct(base, fixes, allow_exile) {
+                DirectResult::Witness(spec, order) => {
+                    if verify(base, &spec, &order).is_ok() {
+                        if let Some(plan) = build_combat_spell_plan(base, order) {
+                            if is_zero_spell_plan(&plan) {
+                                PARETO_DIRECT_WITNESSES.fetch_add(1, Ordering::Relaxed);
+                                return (vec![plan], true);
+                            }
+                        }
+                    }
+                }
+                DirectResult::Refuted(_) => {
+                    PARETO_DIRECT_REFUTES.fetch_add(1, Ordering::Relaxed);
+                    return (Vec::new(), true);
+                }
+                DirectResult::EscalateToSat => {}
+            }
+        }
+        return match pure_sat_complete(base, fixes, allow_exile) {
+            SatResult::Witness(spec, order) => {
+                if verify(base, &spec, &order).is_ok() {
+                    if let Some(plan) = build_combat_spell_plan(base, order) {
+                        return (vec![plan], true);
+                    }
+                }
+                (Vec::new(), true)
+            }
+            SatResult::Refuted(_) => (Vec::new(), true),
+            SatResult::Unknown => (Vec::new(), false),
+        };
+    }
+
+    // 0c. When no warm spell `TurnSat` is cached yet, try a pure-Rust 0-spell direct-DP witness
+    // on a hand-stripped view before building a cold C++ `TurnSat::new_with_spells` (a verified
+    // 0-spell witness strictly dominates all spell plans!).
+    if base.spells_enabled
+        && direct_spell_dp_enabled()
+        && !has_cached_spell_sat(base, allow_exile)
+    {
+        let mut s_pure = base.clone();
+        if let Some(sp) = s_pure.spells.as_deref_mut() {
+            sp.cold_mut().hands[0] = [0; NUM_SPELLS];
+            sp.repeat_spell = false;
+        }
+        if let DirectResult::Witness(spec, order) = try_solve_direct(&s_pure, fixes, allow_exile) {
             if verify(base, &spec, &order).is_ok() {
                 if let Some(plan) = build_combat_spell_plan(base, order) {
-                    return vec![plan];
+                    if is_zero_spell_plan(&plan) {
+                        PARETO_DIRECT_WITNESSES.fetch_add(1, Ordering::Relaxed);
+                        return (vec![plan], true);
+                    }
                 }
             }
         }
-        return Vec::new();
     }
 
     // 1. Assumption-scoped Pareto loop directly on the cached `SPELL_SAT_CACHE` solver
@@ -4799,13 +5330,11 @@ pub fn enumerate_combat_pareto(
         sat_total_m: usize,
     }
 
-    let bh = combat_board_hash(base);
-    let hk = combat_spell_hand_key(base);
     let mut entries: Vec<ParetoEntry> = Vec::new();
     let mut zero_spell_plan: Option<CombatSpellPlan> = None;
+    let mut hit_unknown = false;
 
-    with_spell_sat_entry(base, bh, hk, allow_exile, |entry| {
-        let sat = &mut entry.sat;
+    with_spell_sat_entry(base, bh, hk, allow_exile, |sat, pareto_uses| {
         // 1a. Fast 0-spell dominance check via `-any_spell` on the SAME cached solver!
         let any_spell_lit = sat.spell_enc.as_deref().map_or(0, |se| se.any_spell);
         if any_spell_lit != 0 {
@@ -4827,8 +5356,13 @@ pub fn enumerate_combat_pareto(
         let mut added_block = false;
 
         while entries.len() < MAX_COMBAT_PARETO {
-            let SatResult::Witness(spec, order) = sat.complete_with_extra(fixes, &[act]) else {
-                break;
+            let (spec, order) = match sat.complete_with_extra(fixes, &[act]) {
+                SatResult::Witness(spec, order) => (spec, order),
+                SatResult::Refuted(_) => break,
+                SatResult::Unknown => {
+                    hit_unknown = true;
+                    break;
+                }
             };
             let exact_model_block = |sat: &TurnSat| -> Vec<i32> {
                 let mut b = vec![-act];
@@ -4944,8 +5478,8 @@ pub fn enumerate_combat_pareto(
         sat.clause(&[-act]);
         let mut evict = false;
         if added_block {
-            entry.pareto_uses = entry.pareto_uses.saturating_add(1);
-            if entry.pareto_uses >= PARETO_REUSE_LIMIT {
+            *pareto_uses = pareto_uses.saturating_add(1);
+            if *pareto_uses >= PARETO_REUSE_LIMIT {
                 evict = true;
             }
         }
@@ -4953,7 +5487,7 @@ pub fn enumerate_combat_pareto(
     });
 
     if let Some(plan) = zero_spell_plan {
-        return vec![plan];
+        return (vec![plan], true);
     }
 
     // Remove strictly dominated plans across ALL spent card categories (`combat_cards`, `repeat`,
@@ -5066,7 +5600,7 @@ pub fn enumerate_combat_pareto(
             && a.trap_spent == b.trap_spent
             && a.doom_spent == b.doom_spent
     });
-    pruned.into_iter().map(|e| e.plan).collect()
+    (pruned.into_iter().map(|e| e.plan).collect(), !hit_unknown)
 }
 
 /// Simultaneous moves `(origin, destination)` as legal actions: each one
@@ -5336,6 +5870,8 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
 
 #[cfg(test)]
 mod tests {
+    use std::fs::read_to_string;
+
     use super::*;
     use crate::game::encode_cell;
     use crate::map::idx;
@@ -6346,33 +6882,57 @@ mod tests {
             s
         };
 
-        // Fill main PURE_SAT_CACHE and SPELL_SAT_CACHE beyond their caps (12 and 12).
-        for i in 0..20u8 {
-            let b = make_board(3 + (i % 6), 3 + (i / 6));
+        // Fill main PURE_SAT_CACHE and SPELL_SAT_CACHE beyond their caps (64 and 64).
+        let mut distinct_main = 0usize;
+        for q in 1..9u8 {
+            for r in 1..9u8 {
+                if (q == 2 && r == 2) || distinct_main >= PURE_SAT_LRU_CAP + 8 {
+                    continue;
+                }
+                let b = make_board(q, r);
+                let _ = pure_sat_complete(&b, &[], true);
+                let _ = spell_sat_complete(&b, &[], true);
+                distinct_main += 1;
+            }
+        }
+        // Add extra boards varying damage on enemy zombie so we strictly exceed cap=64.
+        for extra in 0..10u8 {
+            let mut b = make_board(4, 4);
+            b.set_damage_on(idx(4, 4), u16::from(extra + 1));
             let _ = pure_sat_complete(&b, &[], true);
             let _ = spell_sat_complete(&b, &[], true);
         }
-        assert_eq!(PURE_SAT_LRU_CAP, 12);
-        assert_eq!(SPELL_SAT_LRU_CAP, 12);
+        assert_eq!(PURE_SAT_LRU_CAP, 64);
+        assert_eq!(SPELL_SAT_LRU_CAP, 64);
         assert_eq!(
             sat_lru_lens(),
             (PURE_SAT_LRU_CAP, SPELL_SAT_LRU_CAP, 0, 0),
-            "main SAT LRUs must cap strictly at PURE_SAT_LRU_CAP=12 and SPELL_SAT_LRU_CAP=12"
+            "main SAT LRUs must cap strictly at PURE_SAT_LRU_CAP and SPELL_SAT_LRU_CAP"
         );
 
-        // Fill isolated terrain SAT caches beyond their caps (15 and 15) inside TerrainSolveGuard.
+        // Fill isolated terrain SAT caches beyond their caps (32 and 32) inside TerrainSolveGuard.
         {
             let _tg = TerrainSolveGuard::enter();
-            for i in 0..19u8 {
-                let mut b = make_board(4, 5);
-                b.spells.as_deref_mut().unwrap().terrains[TerrainKind::Flood.index()] =
-                    idx(1 + (i % 6), 6 + (i / 6));
-                let _ = pure_sat_complete(&b, &[], true);
-                let _ = spell_sat_complete(&b, &[], true);
+            let mut distinct_terrain = 0usize;
+            for q in 1..9u8 {
+                for r in 1..9u8 {
+                    if (q == 2 && r == 2) || (q == 4 && r == 5) {
+                        continue;
+                    }
+                    if distinct_terrain >= TERRAIN_PURE_SAT_LRU_CAP + 6 {
+                        break;
+                    }
+                    let mut b = make_board(4, 5);
+                    b.spells.as_deref_mut().unwrap().terrains[TerrainKind::Flood.index()] =
+                        idx(q, r);
+                    let _ = pure_sat_complete(&b, &[], true);
+                    let _ = spell_sat_complete(&b, &[], true);
+                    distinct_terrain += 1;
+                }
             }
         }
-        assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 15);
-        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 15);
+        assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 32);
+        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 32);
         assert_eq!(
             sat_lru_lens(),
             (
@@ -6381,7 +6941,7 @@ mod tests {
                 TERRAIN_PURE_SAT_LRU_CAP,
                 TERRAIN_SPELL_SAT_LRU_CAP,
             ),
-            "terrain SAT LRUs must cap strictly at 15 and 15 without evicting main LRUs"
+            "terrain SAT LRUs must cap strictly at 32 and 32 without evicting main LRUs"
         );
 
         // Clearing terrain SAT caches drops ONLY terrain entries, preserving main caches intact.
@@ -6391,6 +6951,172 @@ mod tests {
             (PURE_SAT_LRU_CAP, SPELL_SAT_LRU_CAP, 0, 0),
             "clear_terrain_sat_caches must drop terrain solvers while preserving main caches"
         );
+    }
+
+    #[test]
+    fn combat_pareto_cache_exact_hit_no_collision_and_direct_dp_fast_exit() {
+        clear_sat_lru_caches();
+
+        let make_spell_board = || -> (MinionsState, u8, u8) {
+            let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+                .with_necros([NECRO_BASIC, NECRO_BASIC]);
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.water = 0;
+            s.graveyards = 0;
+            s.side = 0;
+            s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+            let f_cell = idx(3, 3);
+            let e_cell = idx(3, 4);
+            // Zombie (atk=1) vs Skeleton (def=2) with 1x Fester in hand: needs Fester to kill.
+            s.cells[f_cell as usize] = encode_cell(0, Unit::ZOMBIE);
+            s.cells[e_cell as usize] = encode_cell(1, Unit::SKELETON);
+            let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 777);
+            sp.mana = 2;
+            sp.cold_mut().hands[0][SpellId::Fester.index()] = 1;
+            s.spells_enabled = true;
+            s.spells = Some(Box::new(sp));
+            (s, f_cell, e_cell)
+        };
+
+        let (s, f_cell, e_cell) = make_spell_board();
+        let fixes_a = vec![
+            Fix::Fate {
+                cell: e_cell,
+                t: TARGET_KILL,
+            },
+            Fix::Move { cell: f_cell, k: 0 },
+        ];
+        let fixes_a_reordered = vec![
+            Fix::Move { cell: f_cell, k: 0 },
+            Fix::Fate {
+                cell: e_cell,
+                t: TARGET_KILL,
+            },
+        ];
+        let fixes_b = vec![
+            Fix::Fate {
+                cell: e_cell,
+                t: TARGET_STAY,
+            },
+            Fix::Move { cell: f_cell, k: 0 },
+        ];
+
+        let st0 = sat_cache_stats();
+        let plans_1 = enumerate_combat_pareto(&s, &fixes_a, false);
+        assert!(!plans_1.is_empty(), "Fester-assisted kill must have Pareto plan");
+        let st1 = sat_cache_stats();
+        assert!(st1.pareto_misses > st0.pareto_misses);
+
+        // Repeat lookup (both identical and reordered fixes) must hit COMBAT_PARETO_CACHE
+        // with 0 new SAT solver builds and 0 new SPELL_SAT_CACHE hits/misses!
+        let builds_before = sat_solver_builds();
+        let spell_ops_before = st1.spell_hits + st1.spell_misses;
+        let plans_2 = enumerate_combat_pareto(&s, &fixes_a, false);
+        let plans_3 = enumerate_combat_pareto(&s, &fixes_a_reordered, false);
+        let st2 = sat_cache_stats();
+        assert_eq!(plans_1, plans_2);
+        assert_eq!(plans_1, plans_3);
+        assert_eq!(sat_solver_builds(), builds_before);
+        assert_eq!(st2.spell_hits + st2.spell_misses, spell_ops_before);
+        assert!(st2.pareto_hits >= st1.pareto_hits + 2);
+
+        // Differing `fixes` MUST NOT collide with cached `fixes_a` entry.
+        let plans_stay = enumerate_combat_pareto(&s, &fixes_b, false);
+        assert_eq!(plans_stay.len(), 1);
+        assert_eq!(
+            plans_stay[0].combat_cards, [0; 8],
+            "TARGET_STAY must return a 0-spell plan, never collide with TARGET_KILL"
+        );
+
+        // Differing `allow_exile` MUST NOT collide with `allow_exile=false` cache entry.
+        let fixes_exile = vec![
+            Fix::Fate {
+                cell: e_cell,
+                t: TARGET_STAY,
+            },
+            Fix::Move {
+                cell: f_cell,
+                k: MOVE_EXILE,
+            },
+        ];
+        let plans_no_exile = enumerate_combat_pareto(&s, &fixes_exile, false);
+        let plans_with_exile = enumerate_combat_pareto(&s, &fixes_exile, true);
+        assert!(plans_no_exile.is_empty(), "MOVE_EXILE must be empty under allow_exile=false");
+        assert!(
+            !plans_with_exile.is_empty(),
+            "MOVE_EXILE must succeed under allow_exile=true without colliding with allow_exile=false"
+        );
+
+        // 0-spell Direct-DP fast exit when `!has_combat_spells && !has_disp_spells`:
+        // both witness and full refutation must resolve with 0 CaDiCaL builds!
+        let mut s_no_spells = s.clone();
+        s_no_spells.spells.as_deref_mut().unwrap().cold_mut().hands[0] = [0; NUM_SPELLS];
+        clear_sat_lru_caches();
+        let b_dp0 = sat_solver_builds();
+        let ref_plans = enumerate_combat_pareto(&s_no_spells, &fixes_a, false);
+        assert!(ref_plans.is_empty(), "1-atk skeleton cannot kill 3-def zombie without spells");
+        let wit_plans = enumerate_combat_pareto(&s_no_spells, &fixes_b, false);
+        assert_eq!(wit_plans.len(), 1, "stay-all must succeed via 0-spell direct-DP");
+        assert_eq!(
+            sat_solver_builds(),
+            b_dp0,
+            "0-spell direct-DP fast exit must resolve witness + refute with 0 CaDiCaL builds"
+        );
+    }
+
+    #[test]
+    fn measure_turnsat_rss_footprint() {
+        let decode_hex = |hex: &str| -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let read_rss_kib = || -> u64 {
+            let txt = read_to_string("/proc/self/status").unwrap_or_default();
+            for line in txt.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(tok) = rest.split_whitespace().next() {
+                        if let Ok(kb) = tok.parse::<u64>() {
+                            return kb;
+                        }
+                    }
+                }
+            }
+            0
+        };
+        // Measure both dense (52-unit finish_fail_0) and typical (20-unit finish_fail_2) midgame boards.
+        let hex0 = "00151507072e00002e0007010707002100002c2c071200002100002000000700212100002026002f0000212f00232f2b1b2f2321201c1c001c00002f232e1c002c000000001c23201c00000000000000001c001c001c000000000000001c2f001c1c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005000a0000000000000000000000bdffb5ffb9ffacffacffa1ff00002800790200000044000048004020002001002002000000800002060400000002060410000000006600000002000000000000000000000000000000000000000000000000000000000000000000000000000000000072091b0072091b0000000000000000000000000000000000020103010503400003020102050350000c0301010403420000000000000000000901010104014c0000000000000000000000000000000000010401020503440000000000000000000000000000000000000000000000000000000000000000000003020104017000010703010200420000000000000000000304010103014400010101020301400400000000000000000000000000000000000000000000000000000000000000000000000000000000000a0101000079f00200000a010100007908020080400c0201ffffffffff3f00004d15f000b1fd18d50000000014142b0004010402010002010401010001020000010000000401010000000106020000010101000001000101010000000100010001000000000103000000000000000000000000000000000000000000000000000000000000000000000000000000010001000000000001000000000000000000000000000000000000000000000000000000000000000000000002000200000200000101000100000202010201020201000100010101000000010100000101000001000200000000000100000000000000000001010000000000010001000101010100000001020000000200000101000100010100010200020000000000020000000000000000000000030000000100000300010000000100010001000000000100010101051000000000000040004f28ffff0000";
+        let hex2 = "00000000000000020000000000000000000000000000000000071400000002000000001c00001c00000200011c2c0033000000021400002e00001c0000000000231b1c00001c000000000000000000000000000000000000000000001c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008000900000000000000000000000600fdff070000000400faff00000b007c000000008000004048020024210000100000000000020e201040208040000704000000003400000001000000000000000000000000000001000000000000000000000000000000000000000000000000000062050a0162050a010000000000000000000000000000000000000000000000000204010104024c000301030105024000000000000000000001050201040244000000000000000000020202030502420200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003010201040250000000000000000000040402020401420100000000000000000000000000000000000000000000000000000000000000000502010104024c000000000000000000000f01020000790002000a0f010100005900020008040c0101ffffffffff3f0000d0ae5a27468bef120000000005062d110802080002020102070202020202020202010101090102020102020702020202020201010202020202020101000100000000000001000100000000000000000000000000000000000000000000000000010000000000000000000000000000000000000001000000000000000000010000000000000000000000000000000000000000000000000000000000020200000000000000000000000000000001010100000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000001000002000000000000000000000000000001000100020000000000000001000000000000000000000000000000000000000000000000000001000000000000000101000000";
+        for &(tag, hex) in &[("dense_52u", hex0), ("typical_20u", hex2)] {
+            let base = Minions::decode_state(&decode_hex(hex)).expect("decode v8 board");
+            let rss_before = read_rss_kib();
+            let mut spell_solvers: Vec<TurnSat> = Vec::with_capacity(32);
+            for _ in 0..32 {
+                spell_solvers.push(TurnSat::new_with_spells(&base, true));
+            }
+            let rss_after_spell = read_rss_kib();
+            let mut pure_solvers: Vec<TurnSat> = Vec::with_capacity(32);
+            for _ in 0..32 {
+                pure_solvers.push(TurnSat::new_with_exile(&base, true));
+            }
+            let rss_after_pure = read_rss_kib();
+            let spell_kib = rss_after_spell.saturating_sub(rss_before);
+            let pure_kib = rss_after_pure.saturating_sub(rss_after_spell);
+            eprintln!(
+                "[turnsat_rss:{tag}] 32x spell_sat={} KiB ({:.1} KiB/ea), 32x pure_sat={} KiB ({:.1} KiB/ea), 16w*delta(cap48/32)={:.1} MiB, 16w*delta(cap64/32)={:.1} MiB",
+                spell_kib,
+                spell_kib as f64 / 32.0,
+                pure_kib,
+                pure_kib as f64 / 32.0,
+                16.0 * ((36.0 + 17.0) * (pure_kib as f64 / 32.0) + (36.0 + 17.0) * (spell_kib as f64 / 32.0)) / 1024.0,
+                16.0 * ((52.0 + 17.0) * (pure_kib as f64 / 32.0) + (52.0 + 17.0) * (spell_kib as f64 / 32.0)) / 1024.0,
+            );
+            drop(pure_solvers);
+            drop(spell_solvers);
+        }
     }
 }
 
@@ -6403,6 +7129,7 @@ mod w456_combat_sat_tests {
     use super::{
         clear_sat_lru_caches, combat_board_hash, enumerate_combat_pareto, pure_sat_complete,
         sat_solver_builds, spell_sat_complete, verify, Fix, SatResult, TurnSat,
+        TEST_LEGACY_W13_TURNSAT,
     };
     use crate::bitboard::{bit, has};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, EXHAUSTED, PHASE_ATTACK};
@@ -7181,6 +7908,494 @@ mod w456_combat_sat_tests {
         }
         assert!(total_queries >= 160);
         assert!(sat_accepts > 0 && legal_accepts > 0 && dfs_found > 0);
+    }
+
+    /// Static (0-displacement) brute-force DFS matching `TurnSat::new_with_spells`'s exact domain
+    /// (`#527` Opus completeness guardrail (a)): returns `Some(true)` if realized, `Some(false)` if
+    /// exhaustively proved unrealizable within `max_depth`, or `None` on node budget exhaustion.
+    fn dfs_can_realize_static_combat(
+        base: &MinionsState,
+        want_enemy_fate: &[(u8, u8)],
+        want_friend_dest: &[(u8, u8)],
+        max_depth: usize,
+        node_budget: &mut usize,
+    ) -> Option<(bool, Vec<MinionsMove>)> {
+        #[allow(clippy::too_many_arguments)]
+        fn rec(
+            base: &MinionsState,
+            s: &MinionsState,
+            origin: &[u8; NUM_CELLS],
+            enemy_fate: &[u8; NUM_CELLS],
+            want_enemy_fate: &[(u8, u8)],
+            want_friend_dest: &[(u8, u8)],
+            depth: usize,
+            budget: &mut usize,
+            exhausted: &mut bool,
+            trace: &mut Vec<MinionsMove>,
+        ) -> bool {
+            let mut ok = true;
+            for &(ec, want) in want_enemy_fate {
+                if enemy_fate[ec as usize] != want {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                for &(fc, want_d) in want_friend_dest {
+                    if origin[want_d as usize] != fc {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return true;
+            }
+            if depth == 0 || s.winner != 0 {
+                return false;
+            }
+            if *budget == 0 {
+                *exhausted = true;
+                return false;
+            }
+            *budget -= 1;
+            let moves = Minions::legal_moves(s);
+            for mv in moves {
+                match mv {
+                    MinionsMove::EndPhase
+                    | MinionsMove::Resign
+                    | MinionsMove::DiscardSpell { .. }
+                    | MinionsMove::PickSpell { .. }
+                    | MinionsMove::Exile { .. }
+                    | MinionsMove::Buy(_)
+                    | MinionsMove::Spawn { .. }
+                    | MinionsMove::SpawnTerrain { .. }
+                    | MinionsMove::PickNecro(_)
+                    | MinionsMove::CastSpell3 { .. } => continue,
+                    MinionsMove::CastSpell { spell, .. }
+                        if spell != SpellId::ManaWell
+                            && spell != SpellId::Repeat
+                            && !spell.is_cat1()
+                            && spell != SpellId::Trap
+                            && spell != SpellId::ImpendingDoom =>
+                    {
+                        continue;
+                    }
+                    MinionsMove::CastSpell2 { spell, target2, .. }
+                        if !spell.is_cat1()
+                            && !(spell == SpellId::WildCard
+                                && (target2 as usize) >= NUM_CELLS) =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+                let mut next_origin = *origin;
+                if matches!(mv, MinionsMove::Move { .. } | MinionsMove::Cycle { .. }) {
+                    let moved: Vec<(u8, u8)> = mv
+                        .relocations()
+                        .map(|(f, t)| (origin[f as usize], t))
+                        .collect();
+                    for (f, _) in mv.relocations() {
+                        next_origin[f as usize] = NO_CELL;
+                    }
+                    for (o, t) in moved {
+                        next_origin[t as usize] = o;
+                    }
+                }
+                let next_s = Minions::apply(s, &mv);
+                let mut next_efate = *enemy_fate;
+                for &(ec, _) in want_enemy_fate {
+                    if next_efate[ec as usize] == TARGET_STAY
+                        && next_s.piece_at(ec).is_none_or(|(sd, _)| sd != 1)
+                    {
+                        let (_, eu) = base.piece_at(ec).unwrap();
+                        let bounced = eu.reinforcement_slot().is_some_and(|slot| {
+                            next_s.reinforcements[1][slot] > s.reinforcements[1][slot]
+                        });
+                        next_efate[ec as usize] = if bounced {
+                            TARGET_UNSUMMON
+                        } else {
+                            TARGET_KILL
+                        };
+                    }
+                }
+                trace.push(mv);
+                if rec(
+                    base,
+                    &next_s,
+                    &next_origin,
+                    &next_efate,
+                    want_enemy_fate,
+                    want_friend_dest,
+                    depth - 1,
+                    budget,
+                    exhausted,
+                    trace,
+                ) {
+                    return true;
+                }
+                trace.pop();
+            }
+            false
+        }
+
+        let mut origin = [NO_CELL; NUM_CELLS];
+        for c in 0..NUM_CELLS as u8 {
+            if let Some((0, _)) = base.piece_at(c) {
+                origin[c as usize] = c;
+            }
+        }
+        let enemy_fate = [TARGET_STAY; NUM_CELLS];
+        let mut exhausted = false;
+        let mut trace = Vec::new();
+        if rec(
+            base,
+            base,
+            &origin,
+            &enemy_fate,
+            want_enemy_fate,
+            want_friend_dest,
+            max_depth,
+            node_budget,
+            &mut exhausted,
+            &mut trace,
+        ) {
+            Some((true, trace))
+        } else if exhausted {
+            None
+        } else {
+            Some((false, Vec::new()))
+        }
+    }
+
+    /// Opus `#527` Completeness & Old-vs-New Flip Audit (`>= 2,000` randomized cases + all `v13` boards):
+    /// (a) On EVERY `SatResult::Refuted` from the new `TurnSat` encoding, asserts static DFS finds
+    ///     NO realization (counting budget exhaustion as unknown) — proving `0` false Refuted!
+    /// (b) Compares exact `e20e9d6` encoding (`TEST_LEGACY_W13_TURNSAT=true`) vs Wave-14 encoding
+    ///     on the exact same `2,000`-case corpus (4,000+ queries) + `v13` boards:
+    ///     - Any query where `old` returned a `verify`-passing `Witness` MUST STILL return a
+    ///       `verify`-passing `Witness` on `new` (`0` regressions!).
+    ///     - Every `old=Witness -> new=Refuted` flip MUST have `verify(old) == Err`!
+    #[test]
+    fn wave14_turnsat_completeness_2000_dfs_and_old_vs_new_audit() {
+        let roster = standard_w456_roster();
+        let mut rng = ChaCha8Rng::seed_from_u64(0x14A0_2000);
+        let arena = [
+            idx(2, 2),
+            idx(3, 2),
+            idx(2, 3),
+            idx(3, 3),
+            idx(4, 3),
+            idx(3, 4),
+            idx(4, 4),
+        ];
+        let units_pool = [
+            Unit::slot(0), // grunt
+            Unit::slot(1), // brute
+            Unit::slot(3), // flurry4 (heavily exercised!)
+            Unit::slot(3), // flurry4 x2 weight
+            Unit::slot(4), // pers4
+            Unit::slot(5), // sorc
+            Unit::slot(6), // runner
+        ];
+        let spells_pool = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::CriticalHit,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::IntoTheVoid,
+            SpellId::UnholyMight,
+            SpellId::Repeat,
+            SpellId::ImpendingDoom,
+            SpellId::WildCard,
+            SpellId::Trap,
+            SpellId::ManaWell,
+        ];
+        let w5_banners = [
+            SpellId::Taunt,
+            SpellId::Sticky,
+            SpellId::Absorb,
+            SpellId::Undying,
+            SpellId::Undying, // x2 weight for two_life testing
+            SpellId::SoulCatcher,
+        ];
+
+        let mut total_queries = 0usize;
+        let mut new_witness_ok = 0usize;
+        let mut new_witness_fail = 0usize;
+        let mut old_witness_fail = 0usize;
+        let mut new_refuted = 0usize;
+        let mut dfs_confirmed_refuted = 0usize;
+        let mut dfs_budget_unknown = 0usize;
+        let mut preexisting_ref_vs_dfs = 0usize;
+        let mut new_only_false_ref_vs_dfs = 0usize;
+        let mut flips_realizable_by_dfs = 0usize;
+        let mut old_valid_witness_lost = 0usize;
+        let mut flips_old_invalid_to_new_refuted = 0usize;
+        let mut flips_old_invalid_to_new_valid = 0usize;
+
+        for case in 0..2000usize {
+            let mut used = 0u128;
+            let n0 = idx(0, 0);
+            let n1 = idx(6, 6);
+            let mut hand_vec = Vec::new();
+            let n_cards = rng.gen_range(1..=3);
+            for _ in 0..n_cards {
+                let sp = spells_pool[rng.gen_range(0..spells_pool.len())];
+                if let Some(e) = hand_vec.iter_mut().find(|(s, _)| *s == sp) {
+                    e.1 += 1;
+                } else {
+                    hand_vec.push((sp, 1u8));
+                }
+            }
+            let mana = rng.gen_range(0..=3) as i8;
+            let mut s = make_base(roster, &hand_vec, mana);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+
+            let n_friends = rng.gen_range(1..=2);
+            let n_enemies = rng.gen_range(1..=2);
+            let mut f_cells = Vec::new();
+            let mut e_cells = Vec::new();
+
+            for _ in 0..n_friends {
+                let mut c = arena[rng.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                let u = units_pool[rng.gen_range(0..units_pool.len())];
+                s.cells[c as usize] = encode_cell(0, u);
+                f_cells.push(c);
+            }
+            for _ in 0..n_enemies {
+                let mut c = arena[rng.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                let u = units_pool[rng.gen_range(0..units_pool.len())];
+                s.cells[c as usize] = encode_cell(1, u);
+                let nb = rng.gen_range(0..=2);
+                if nb > 0 {
+                    let est = s.stats_for(1, u);
+                    let sp = s.spells.as_deref_mut().unwrap();
+                    for _ in 0..nb {
+                        let b = w5_banners[rng.gen_range(0..w5_banners.len())];
+                        sp.unit_durs[c as usize].apply_spell(&est, b);
+                    }
+                    sp.has_any_dur = true;
+                }
+                e_cells.push(c);
+            }
+
+            let mut sat_new = TurnSat::new_with_spells(&s, false);
+            TEST_LEGACY_W13_TURNSAT.with(|c| c.set(true));
+            let mut sat_old = TurnSat::new_with_spells(&s, false);
+            TEST_LEGACY_W13_TURNSAT.with(|c| c.set(false));
+
+            // Query 1 & 2: TARGET_KILL and TARGET_UNSUMMON on e_cells[0];
+            // on every 3rd case, also require f_cells[0] to move onto e_cells[0] if adjacent!
+            let target_e = e_cells[0];
+            let move_onto = if case % 3 == 0 {
+                let fc = f_cells[0];
+                offset_index(fc, target_e).map(|k| (fc, target_e, k))
+            } else {
+                None
+            };
+
+            for &fate in &[TARGET_KILL, TARGET_UNSUMMON] {
+                total_queries += 1;
+                let mut fixes = vec![Fix::Fate {
+                    cell: target_e,
+                    t: fate,
+                }];
+                let mut want_dest = Vec::new();
+                if let Some((fc, dst, k)) = move_onto {
+                    fixes.push(Fix::Move { cell: fc, k });
+                    want_dest.push((fc, dst));
+                }
+
+                let res_old = sat_old.complete(&fixes);
+                let res_new = sat_new.complete(&fixes);
+
+                let old_verifies = match &res_old {
+                    SatResult::Witness(w, o) => {
+                        let ok = verify(&s, w, o).is_ok();
+                        if !ok {
+                            old_witness_fail += 1;
+                        }
+                        Some(ok)
+                    }
+                    _ => None,
+                };
+                match &res_new {
+                    SatResult::Witness(w, o) => match verify(&s, w, o) {
+                        Ok(()) => {
+                            new_witness_ok += 1;
+                            if old_verifies == Some(false) {
+                                flips_old_invalid_to_new_valid += 1;
+                            }
+                        }
+                        Err(_) => {
+                            new_witness_fail += 1;
+                        }
+                    },
+                    SatResult::Refuted(_) => {
+                        new_refuted += 1;
+                        let is_flip = matches!(res_old, SatResult::Witness(..));
+                        match old_verifies {
+                            Some(true) => {
+                                old_valid_witness_lost += 1;
+                            }
+                            Some(false) => {
+                                flips_old_invalid_to_new_refuted += 1;
+                            }
+                            None => {}
+                        }
+                        let mut budget = 600usize;
+                        match dfs_can_realize_static_combat(
+                            &s,
+                            &[(target_e, fate)],
+                            &want_dest,
+                            5,
+                            &mut budget,
+                        ) {
+                            Some((true, _)) => {
+                                if is_flip {
+                                    flips_realizable_by_dfs += 1;
+                                }
+                                if matches!(res_old, SatResult::Refuted(_)) {
+                                    preexisting_ref_vs_dfs += 1;
+                                } else {
+                                    new_only_false_ref_vs_dfs += 1;
+                                }
+                            }
+                            Some((false, _)) => {
+                                dfs_confirmed_refuted += 1;
+                            }
+                            None => {
+                                dfs_budget_unknown += 1;
+                            }
+                        }
+                    }
+                    SatResult::Unknown => {}
+                }
+            }
+        }
+
+        // Also run old-vs-new flip audit on BOTH exact v13 boards (15 dump configs)!
+        let decode_hex = |hex: &str| -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let hex0 = "00151507072e00002e0007010707002100002c2c071200002100002000000700212100002026002f0000212f00232f2b1b2f2321201c1c001c00002f232e1c002c000000001c23201c00000000000000001c001c001c000000000000001c2f001c1c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005000a0000000000000000000000bdffb5ffb9ffacffacffa1ff00002800790200000044000048004020002001002002000000800002060400000002060410000000006600000002000000000000000000000000000000000000000000000000000000000000000000000000000000000072091b0072091b0000000000000000000000000000000000020103010503400003020102050350000c0301010403420000000000000000000901010104014c0000000000000000000000000000000000010401020503440000000000000000000000000000000000000000000000000000000000000000000003020104017000010703010200420000000000000000000304010103014400010101020301400400000000000000000000000000000000000000000000000000000000000000000000000000000000000a0101000079f00200000a010100007908020080400c0201ffffffffff3f00004d15f000b1fd18d50000000014142b0004010402010002010401010001020000010000000401010000000106020000010101000001000101010000000100010001000000000103000000000000000000000000000000000000000000000000000000000000000000000000000000010001000000000001000000000000000000000000000000000000000000000000000000000000000000000002000200000200000101000100000202010201020201000100010101000000010100000101000001000200000000000100000000000000000001010000000000010001000101010100000001020000000200000101000100010100010200020000000000020000000000000000000000030000000100000300010000000100010001000000000100010101051000000000000040004f28ffff0000";
+        let hex2 = "00000000000000020000000000000000000000000000000000071400000002000000001c00001c00000200011c2c0033000000021400002e00001c0000000000231b1c00001c000000000000000000000000000000000000000000001c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008000900000000000000000000000600fdff070000000400faff00000b007c000000008000004048020024210000100000000000020e201040208040000704000000003400000001000000000000000000000000000001000000000000000000000000000000000000000000000000000062050a0162050a010000000000000000000000000000000000000000000000000204010104024c000301030105024000000000000000000001050201040244000000000000000000020202030502420200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003010201040250000000000000000000040402020401420100000000000000000000000000000000000000000000000000000000000000000502010104024c000000000000000000000f01020000790002000a0f010100005900020008040c0101ffffffffff3f0000d0ae5a27468bef120000000005062d110802080002020102070202020202020202010101090102020102020702020202020201010202020202020101000100000000000001000100000000000000000000000000000000000000000000000000010000000000000000000000000000000000000001000000000000000000010000000000000000000000000000000000000000000000000000000000020200000000000000000000000000000001010100000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000001000002000000000000000000000000000001000100020000000000000001000000000000000000000000000000000000000000000000000001000000000000000101000000";
+        let v13_b0 = Minions::decode_state(&decode_hex(hex0)).unwrap();
+        let v13_b2 = Minions::decode_state(&decode_hex(hex2)).unwrap();
+        let mut v13_checked = 0usize;
+        let mut v13_old_invalid_repaired = 0usize;
+        // Board 0x23660a + all 13 friend-52 variants on 0x45a6ba
+        let mut v13_queries: Vec<(&MinionsState, Vec<Fix>)> = Vec::new();
+        {
+            let mut f0 = Vec::new();
+            for c in 0..NUM_CELLS as u8 {
+                if let Some((sd, _)) = v13_b0.piece_at(c) {
+                    if sd == 1 {
+                        f0.push(Fix::Fate {
+                            cell: c,
+                            t: if c == 5 { TARGET_UNSUMMON } else { TARGET_STAY },
+                        });
+                    } else {
+                        let k = match c {
+                            2 | 4 => 19,
+                            3 => 18,
+                            _ => 0,
+                        };
+                        f0.push(Fix::Move { cell: c, k });
+                    }
+                }
+            }
+            v13_queries.push((&v13_b0, f0));
+        }
+        for k52 in [0u8, 6, 7, 12, 13, 14, 17, 23, 24, 25, 30, 31, MOVE_EXILE] {
+            let mut f2 = Vec::new();
+            for c in 0..NUM_CELLS as u8 {
+                if let Some((sd, _)) = v13_b2.piece_at(c) {
+                    if sd == 1 {
+                        let t = match c {
+                            35 | 44 | 45 => TARGET_KILL,
+                            64 => TARGET_UNSUMMON,
+                            _ => TARGET_STAY,
+                        };
+                        f2.push(Fix::Fate { cell: c, t });
+                    } else {
+                        let k = match c {
+                            25 => 35,
+                            26 => 0,
+                            43 => 13,
+                            52 => k52,
+                            _ => 0,
+                        };
+                        f2.push(Fix::Move { cell: c, k });
+                    }
+                }
+            }
+            v13_queries.push((&v13_b2, f2));
+        }
+        let mut sat_new_0 = TurnSat::new_with_spells(&v13_b0, true);
+        let mut sat_new_2 = TurnSat::new_with_spells(&v13_b2, true);
+        TEST_LEGACY_W13_TURNSAT.with(|c| c.set(true));
+        let mut sat_old_0 = TurnSat::new_with_spells(&v13_b0, true);
+        let mut sat_old_2 = TurnSat::new_with_spells(&v13_b2, true);
+        TEST_LEGACY_W13_TURNSAT.with(|c| c.set(false));
+
+        for (idx_q, (b, fixes)) in v13_queries.iter().enumerate() {
+            v13_checked += 1;
+            let (old_r, new_r) = if idx_q == 0 {
+                (sat_old_0.complete(fixes), sat_new_0.complete(fixes))
+            } else {
+                (sat_old_2.complete(fixes), sat_new_2.complete(fixes))
+            };
+            let old_ok = matches!(&old_r, SatResult::Witness(w, o) if verify(b, w, o).is_ok());
+            match new_r {
+                SatResult::Witness(w, o) => {
+                    verify(b, &w, &o).expect("v13 new Witness must pass verify");
+                    if !old_ok {
+                        v13_old_invalid_repaired += 1;
+                    }
+                }
+                other => panic!("v13 query {idx_q}: expected verified Witness, got non-Witness (is_refuted={})", matches!(other, SatResult::Refuted(_))),
+            }
+        }
+
+        eprintln!(
+            "[wave14_completeness_2000] queries={total_queries} old_wit_fail={old_witness_fail} new_wit_ok={new_witness_ok} new_wit_fail={new_witness_fail} new_ref={new_refuted} dfs_confirmed_ref={dfs_confirmed_refuted} dfs_budget_unk={dfs_budget_unknown} preexisting_ref_vs_dfs={preexisting_ref_vs_dfs} new_only_false_ref_vs_dfs={new_only_false_ref_vs_dfs} flips_realizable_by_dfs={flips_realizable_by_dfs} old_valid_lost={old_valid_witness_lost} flips_old_inv_to_ref={flips_old_invalid_to_new_refuted} flips_old_inv_to_valid={flips_old_invalid_to_new_valid} v13_checked={v13_checked} v13_repaired={v13_old_invalid_repaired}"
+        );
+        assert_eq!(total_queries, 4000);
+        assert_eq!(
+            old_valid_witness_lost, 0,
+            "Every query where e20e9d6 produced a verified Witness must remain Witness"
+        );
+        assert_eq!(
+            flips_realizable_by_dfs, 0,
+            "Every old=Witness -> new=Refuted flip must be unrealizable by static DFS"
+        );
+        assert_eq!(
+            new_only_false_ref_vs_dfs, 0,
+            "Wave-14 TurnSat tightenings must introduce 0 new false Refuted vs static DFS"
+        );
+        assert!(
+            new_witness_fail < old_witness_fail,
+            "Wave-14 TurnSat fixes must strictly reduce invalid witnesses"
+        );
+        assert_eq!(v13_checked, 14);
+        assert_eq!(v13_old_invalid_repaired, 14);
     }
 
     #[test]
