@@ -28,10 +28,10 @@ use std::sync::OnceLock;
 
 use super::*;
 use crate::assign::{hall_violated, Attacker};
+use crate::direct_spell_dp::spell_combat_complete;
 use crate::map::cell_name;
 use crate::sat::{
-    has_any_combat_or_disp_spell, has_combat_spells, spell_sat_complete, verify as sat_verify, Fix,
-    SatResult,
+    has_any_combat_or_disp_spell, has_combat_spells, verify as sat_verify, Fix, SatResult,
 };
 use crate::turn::{move_dest_opt, offset_index, MOVE_EXILE};
 
@@ -309,7 +309,7 @@ pub(super) fn plan_realize_scaled_exile(
                     });
                 }
             }
-            if let SatResult::Witness(w, order) = spell_sat_complete(base, &fixes, allow_exile) {
+            if let SatResult::Witness(w, order) = spell_combat_complete(base, &fixes, allow_exile) {
                 if sat_verify(base, &w, &order).is_ok() {
                     exact_cache_put(base, &w, &order);
                     return Plan::Found(w);

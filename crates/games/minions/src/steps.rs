@@ -67,6 +67,7 @@ use crate::steps::cand_log::{
     NOGOOD as CL_NOGOOD, OWN as CL_OWN, PENDING as CL_PENDING, POOL as CL_POOL,
     RELAXED as CL_RELAXED,
 };
+use crate::direct_spell_dp::spell_combat_complete;
 use crate::map::{cell_name, dist, rot, NECRO_START, NO_CELL, NUM_CELLS};
 use crate::pcb::{
     pcb_enumerate_pareto, pcb_feasible, pcb_feasible_complete_checked, pcb_partial_witness,
@@ -75,7 +76,7 @@ use crate::pcb::{
 };
 use crate::sat::{
     enumerate_combat_pareto, has_combat_spells, has_disp_spells, pure_sat_complete,
-    spell_sat_complete, verify as sat_verify, Fix, SatResult,
+    verify as sat_verify, Fix, SatResult,
 };
 use crate::spells::{
     canonicalize_repeat_bounced, is_canonical_noop_cast, multiset_total, CombatSpellPlan, DurCast,
@@ -4646,7 +4647,7 @@ impl StepState {
                                 fixes.push(Fix::Move { cell: f, k });
                             }
                         }
-                        match spell_sat_complete(&self.base, &fixes, self.allow_exile) {
+                        match spell_combat_complete(&self.base, &fixes, self.allow_exile) {
                             SatResult::Witness(w, order) => {
                                 if sat_verify(&self.base, &w, &order).is_ok() {
                                     tally_add(TALLY_LAZY + 1, 1);
@@ -8025,7 +8026,7 @@ impl StepState {
                 fixes.push(Fix::Move { cell: f, k });
             }
             let sat_res = if has_spells {
-                spell_sat_complete(&self.base, &fixes, allow_exile)
+                spell_combat_complete(&self.base, &fixes, allow_exile)
             } else {
                 pure_sat_complete(&self.base, &fixes, allow_exile)
             };
@@ -8397,7 +8398,7 @@ impl StepState {
                                 t: spec.targets[fe as usize],
                             });
                         }
-                        match spell_sat_complete(&self.base, &fixes, allow_exile) {
+                        match spell_combat_complete(&self.base, &fixes, allow_exile) {
                             SatResult::Witness(w, order)
                                 if sat_verify(&self.base, &w, &order).is_ok() =>
                             {
@@ -10937,7 +10938,7 @@ fn sat_complete_fallback(
         fixes.push(Fix::Move { cell: f, k });
     }
     let sat_res = if has_spell_combat_assist(base) {
-        spell_sat_complete(base, &fixes, allow_exile)
+        spell_combat_complete(base, &fixes, allow_exile)
     } else {
         pure_sat_complete(base, &fixes, allow_exile)
     };
