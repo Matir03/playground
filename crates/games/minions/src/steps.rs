@@ -7199,7 +7199,7 @@ impl StepState {
         // on 0-portal boards (`!has_portal`), run ONE parent union max-flow + residual BFS per
         // `ns >= 1` type to drop provably unreachable `(t, h)` candidates in O(1) before emitting
         // lazy children or probing `slow_bb`.
-        if !has_portal {
+        if !has_portal && pcb_parent_filter_enabled() {
             #[cfg(debug_assertions)]
             let fast_before: [Bb; NUM_UNITS] = if lazy_pcb {
                 [0; NUM_UNITS]
@@ -13252,11 +13252,26 @@ thread_local! {
     static LAZY_WITNESS_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static FATE_DISPROVE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static EXACT_MEMO_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static PCB_PARENT_FILTER_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
 pub(crate) fn set_lazy_witness_test_override(v: Option<bool>) -> Option<bool> {
     LAZY_WITNESS_OVERRIDE.with(|c| c.replace(v))
+}
+
+#[cfg(test)]
+pub(crate) fn set_pcb_parent_filter_test_override(v: Option<bool>) -> Option<bool> {
+    PCB_PARENT_FILTER_OVERRIDE.with(|c| c.replace(v))
+}
+
+#[inline]
+fn pcb_parent_filter_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = PCB_PARENT_FILTER_OVERRIDE.with(Cell::get) {
+        return v;
+    }
+    true
 }
 
 pub(crate) fn lazy_witness() -> bool {

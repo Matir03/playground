@@ -34978,10 +34978,10 @@ mod final_15m_regression_tests {
     use crate::spells::{SpellId, SpellState, UnitDur, FULL_46_SPELL_MASK};
     use crate::steps::{
         combat_core_masks, exact_realize_exile, set_exact_budget_test_override,
-        set_lazy_witness_test_override, take_undecided, tl_exact_sat_fallback_count,
-        tl_finish_moves_fail_count, Exact, PooledState, Stage, StepState, CS_DISP_BASE_CHOICE,
-        CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
-        SETTLE_SKIP_OR_RANDOM_CHOICE,
+        set_lazy_witness_test_override, set_pcb_parent_filter_test_override, take_undecided,
+        tl_exact_sat_fallback_count, tl_finish_moves_fail_count, Exact, PooledState, Stage,
+        StepState, CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
+        PCB_NECRO_BASE_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
     };
     use crate::terrain_solve::{clear_mask_state, relevant_combat_terrain_mask, TerrainClearInfo};
     use crate::tree_save::unhex;
@@ -35001,6 +35001,14 @@ mod final_15m_regression_tests {
         fn drop(&mut self) {
             set_lazy_witness_test_override(self.prev_lazy);
             set_spawn_inherit_tl(None);
+        }
+    }
+
+    struct PcbParentFilterGuard(Option<bool>);
+
+    impl Drop for PcbParentFilterGuard {
+        fn drop(&mut self) {
+            set_pcb_parent_filter_test_override(self.0);
         }
     }
 
@@ -35434,6 +35442,9 @@ mod final_15m_regression_tests {
         let _guard = TestEnvGuard {
             prev_lazy: set_lazy_witness_test_override(Some(true)),
         };
+        // Disable Wave-16 `16B` parent residual filtering on this thread so lazy `PostCombatBoard`
+        // expansion still emits >=2 unpruned infeasible lazy kids for `follow_kid` to skip in-place.
+        let _pf_guard = PcbParentFilterGuard(set_pcb_parent_filter_test_override(Some(false)));
         let giveup0 = TL_FOLLOW_GIVEUP.with(Cell::get);
 
         // Build a PostCombatBoard state where lazy `slow_bb` spawns exist and some are infeasible
