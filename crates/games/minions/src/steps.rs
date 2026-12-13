@@ -4411,6 +4411,12 @@ impl StepState {
         self.witness = w;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_witness_pending(&mut self) {
+        self.witness.spawns[0] = PENDING_MARK;
+        self.ictx = None;
+    }
+
     /// Like [`Self::set_witness`], also populating `self.ictx` from an already-computed
     /// pre-`EndPhase` end state (e.g. from [`check_exile_with_end`]) without re-running `decide`.
     pub(crate) fn set_witness_with_ictx(&mut self, w: TurnSpec, end: Option<MinionsState>) {
@@ -4706,10 +4712,25 @@ impl StepState {
                                 } else {
                                     let _tg = TerrainSolveGuard::enter();
                                     let s_relaxed = clear_mask_state(&self.base, rel_clearable);
-                                    matches!(
-                                        spell_sat_complete(&s_relaxed, &fixes, self.allow_exile),
-                                        SatResult::Refuted(_)
-                                    )
+                                    let relaxed_disp_clear = !has_disp_spells(&s_relaxed)
+                                        || !disp_tier2_may_help_spec(
+                                            &s_relaxed,
+                                            &self.spec,
+                                            &self.enemies[..n_fated],
+                                            moved,
+                                            self.allow_exile,
+                                        );
+                                    let relaxed_necro_clear = !cells(open_enemies).any(|e| {
+                                        s_relaxed.piece_at(e).is_some_and(|(sd, u)| {
+                                            s_relaxed.stats_for(sd, u).necromancer
+                                        }) && can_possibly_kill_necro_spells(&s_relaxed, e as usize)
+                                    });
+                                    relaxed_disp_clear
+                                        && relaxed_necro_clear
+                                        && matches!(
+                                            spell_sat_complete(&s_relaxed, &fixes, self.allow_exile),
+                                            SatResult::Refuted(_)
+                                        )
                                 };
                                 if terrain_also_refuted {
                                     // Proved genuinely impossible even with combat spells, disp check,

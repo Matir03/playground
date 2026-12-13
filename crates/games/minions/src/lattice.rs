@@ -33129,15 +33129,17 @@ mod final_15m_regression_tests {
         RootedParams, ValueOut, DEATH_CAUSE, NONE, TDEAD_BIT, TEXP_BIT, TKEPT_BIT,
         TL_FOLLOW_GIVEUP,
     };
-    use crate::bitboard::{bit, has};
+    use crate::bitboard::{bit, has, FULL};
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::legal::disp_tier2_may_help_spec;
     use crate::map::{idx, NUM_CELLS};
     use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{
         set_lazy_witness_test_override, take_undecided, tl_exact_sat_fallback_count,
         tl_finish_moves_fail_count, Stage, StepState, PCB_DONE_CHOICE,
     };
-    use crate::turn::{realize_pcb_turn, TARGET_KILL};
+    use crate::terrain_solve::clear_mask_state;
+    use crate::turn::{offset_index, realize_pcb_turn, TurnSpec, TARGET_KILL, TARGET_STAY};
     use crate::units::{TerrainKind, Unit, NECRO_BASIC, NECRO_MOUNTED, NUM_BUYABLE};
 
     struct TestEnvGuard {
@@ -33874,6 +33876,189 @@ mod final_15m_regression_tests {
                     "pre-refuted Serpent kill must have recorded a sound nogood"
                 );
             }
+        }
+    }
+
+    /// Regression for Opus-3 `#218` soundness guardrail:
+    /// When a clearable `Flood` hex is the ONLY free displacement destination next to a `Stumble`
+    /// target (`e_blk`), and displacing `e_blk` onto that hex after clearing `Flood` unblocks a
+    /// killing path to `e_tgt`, `disp_tier2_may_help_spec` is `false` on `s_base` but `true` on
+    /// `s_relaxed`. `resolve_pending()` MUST NOT record a false nogood — `UNDECIDED` must stay
+    /// set (or a real witness must be found).
+    #[test]
+    fn clearable_terrain_unblocking_stumble_no_false_nogood() {
+        // Place ground blocker `e_blk` at (1, 0), surrounded by water on all neighbors EXCEPT
+        // `f_chip` at (0, 0) (friendly Skeleton/Zombie), `f_atk` at (1, 1) (behind `e_blk`? No:
+        // let `e_blk` sit in a 1-wide water corridor between `f_atk` and `e_tgt`!).
+        let mut s = MinionsState::with_map(0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.turn = 2;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = false;
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.graveyards = 0;
+        s.spells_enabled = true;
+        let mut sp = SpellState::new(FULL_46_SPELL_MASK, false, 0xBEEF);
+        sp.cold_mut().hands[0] = [0; 46];
+        sp.cold_mut().hands[1] = [0; 46];
+        sp.cold_mut().offered = None;
+        sp.cold_mut().hands[0][SpellId::Stumble.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Repeat.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Normalize.index()] = 2;
+        sp.mana = 4;
+
+        let n0 = idx(0, 9);
+        let n1 = idx(9, 9);
+        let f_atk = idx(0, 2); // speed-3 ground Warg wanting to land on `e_blk` at (3, 2)
+        let f_guard1 = idx(1, 2); // committed stay Zombie (passable by f_atk, blocks e_blk disp)
+        let f_guard2 = idx(2, 2); // committed stay Zombie (passable by f_atk, blocks e_blk disp)
+        let f_chip = idx(3, 1); // committed stay Zombie (chips e_blk for disp, blocks e_blk disp)
+        let e_blk = idx(3, 2); // def=4 non-flying, non-persistent enemy Warg (Fate::Kill)
+        let flood_hex = idx(3, 3); // dist-1 hex in REACH_BALL[e_blk][2], blocked by Flood
+        let whirl_hex = idx(3, 4); // dist-2 hex in REACH_BALL[e_blk][2], blocked by Whirlwind
+        let f_kill = idx(3, 5); // committed stay Serpent (atk 3) adjacent ONLY to `whirl_hex`!
+
+        // Put water everywhere except our land hexes so `e_blk` (`def = 4`, `Fate::Kill`) can ONLY
+        // be killed via `2x Normalize` + 2-cast `Repeat + Stumble` (`(3,2)->(3,3)->(3,4)`) into
+        // `f_kill`'s attack range! Tier-1 `legal::decide` returns `Undecided` on 2-cast `Repeat +
+        // Stumble`, forcing `resolve_pending()` straight into `steps.rs`'s relaxed SAT guard!
+        let keep_land = bit(n0)
+            | bit(n1)
+            | bit(f_atk)
+            | bit(f_guard1)
+            | bit(f_guard2)
+            | bit(f_chip)
+            | bit(e_blk)
+            | bit(flood_hex)
+            | bit(whirl_hex)
+            | bit(f_kill);
+        s.water = FULL & !keep_land;
+        sp.terrains[TerrainKind::Flood.index()] = flood_hex;
+        sp.terrains[TerrainKind::Whirlwind.index()] = whirl_hex;
+        s.spells = Some(Box::new(sp));
+
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[f_atk as usize] = encode_cell(0, Unit::WARG);
+        s.cells[f_guard1 as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[f_guard2 as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[f_chip as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[f_kill as usize] = encode_cell(0, Unit::SERPENT);
+        s.cells[e_blk as usize] = encode_cell(1, Unit::WARG);
+        {
+            let spm = s.spells.as_deref_mut().unwrap();
+            spm.unit_durs[e_blk as usize].def_add = 5; // def = 1 + 5 = 6 (> 2+2 in-place, <= 2+2+3 at whirl_hex!)
+            spm.has_any_dur = true;
+        }
+
+        // Verify the exact Opus-3 `#218` setup:
+        // On uncleared `s`, every hex in `REACH_BALL[e_blk][2]` is water, committed-stay, `Flood`,
+        // or `Whirlwind`, so `disp_tier2_may_help_spec` is `false` on `s` and `true` on `s_relaxed`!
+        let mut spec = TurnSpec::empty();
+        spec.targets[e_blk as usize] = TARGET_KILL;
+        spec.targets[n1 as usize] = TARGET_STAY;
+        let k_atk = offset_index(f_atk, e_blk).expect("f_atk -> e_blk offset");
+        spec.moves[f_atk as usize] = k_atk;
+        spec.moves[f_guard1 as usize] = 0;
+        spec.moves[f_guard2 as usize] = 0;
+        spec.moves[f_chip as usize] = 0;
+        spec.moves[f_kill as usize] = 0;
+        let fated = [e_blk, n1];
+        let moved = [f_atk, f_guard1, f_guard2, f_chip, f_kill];
+        assert!(
+            !disp_tier2_may_help_spec(&s, &spec, &fated, &moved, false),
+            "on uncleared base with Flood+Whirlwind blocking all disp hexes, disp_tier2_may_help_spec must be false"
+        );
+        let clear_both =
+            (1u8 << TerrainKind::Flood.index()) | (1u8 << TerrainKind::Whirlwind.index());
+        let s_relaxed = clear_mask_state(&s, clear_both);
+        assert!(
+            disp_tier2_may_help_spec(&s_relaxed, &spec, &fated, &moved, false),
+            "on s_relaxed after clearing Flood+Whirlwind, disp_tier2_may_help_spec must be true"
+        );
+
+        let prev_lazy = set_lazy_witness_test_override(Some(true));
+        let _guard = TestEnvGuard { prev_lazy };
+
+        // 1. Directly exercise `resolve_pending()` at the exact `(fated, moved)` Moves node where
+        //    `disp_tier2_may_help_spec` is `false` on `s` and `true` on `s_relaxed`:
+        //    this spec IS realizable (`Normalize(Flood)` + `Stumble(e_blk -> flood_hex)` + `f_kill`
+        //    kills `e_blk`), while `spell_sat_complete(&s_relaxed)` returns `Refuted`! Therefore
+        //    `resolve_pending()` MUST either find the witness OR return `false` with `UNDECIDED == true`
+        //    (NEVER false-refute!).
+        let _ = take_undecided();
+        let mut st_direct = StepState::begin(&s, 0x9999);
+        st_direct.allow_exile = false;
+        st_direct.stage = Stage::Moves;
+        st_direct.spec = spec;
+        st_direct.friends.clear();
+        st_direct.friends.push(f_guard1);
+        st_direct.friends.push(f_guard2);
+        st_direct.friends.push(f_chip);
+        st_direct.friends.push(f_kill);
+        st_direct.friends.push(f_atk);
+        st_direct.friends.push(n0);
+        st_direct.idx = 5;
+        st_direct.set_witness_pending();
+        let direct_ok = st_direct.resolve_pending();
+        assert!(
+            !direct_ok,
+            "expected resolve_pending to hit relaxed SAT refutation path on Stumble-into-kill-zone"
+        );
+        assert!(
+            take_undecided(),
+            "Opus-3 #218: when Flood blocks the only disp hex, relaxed_disp_clear must force UNDECIDED (never false-refute)"
+        );
+
+        // 2. Also descend through `Lattice` and confirm no nogood in `lat.nogoods` refutes the
+        //    realizable `(e_blk=Kill, n1=Stay, f_guard1=0, f_guard2=0, f_chip=0, f_kill=0, f_atk->e_blk)` key!
+        let mut st = StepState::begin(&s, 0x9999);
+        st.allow_exile = false;
+        let mut lat = Lattice::new(st).expect("lattice init");
+        assert!(lat.prepare(0).expect("prepare root"));
+        let mut cur_id = 0u32;
+        let steps = [
+            (e_blk, TARGET_KILL),
+            (n1, TARGET_STAY),
+            (f_guard1, 0),
+            (f_guard2, 0),
+            (f_chip, 0),
+            (f_kill, 0),
+            (f_atk, k_atk),
+        ];
+        for (cell, want) in steps {
+            let k_opt = lat.nodes[cur_id as usize]
+                .kids
+                .iter()
+                .position(|k| !k.dead && k.cell == cell && k.choice == want);
+            let Some(ki) = k_opt else {
+                continue;
+            };
+            let next_id = lat.child(cur_id, ki).expect("child");
+            if lat.nodes[next_id as usize].kind == Kind::Dead {
+                assert!(
+                    lat.nodes[next_id as usize].no_nogood(),
+                    "dead child on clearable-terrain Stumble board must carry PFLAG_NO_NOGOOD"
+                );
+                break;
+            }
+            let alive = lat.prepare(next_id).expect("prepare");
+            if !alive {
+                let ng_before = lat.nogoods.len();
+                lat.kill(next_id).expect("kill undecided");
+                assert_eq!(
+                    lat.nogoods.len(),
+                    ng_before,
+                    "Opus-3 #218: clearable terrain unblocking Stumble must NEVER record a false nogood"
+                );
+                assert!(
+                    lat.nodes[next_id as usize].no_nogood(),
+                    "node killed under relaxed-disp uncertainty must carry PFLAG_NO_NOGOOD"
+                );
+                break;
+            }
+            cur_id = next_id;
         }
     }
 }

@@ -832,6 +832,63 @@ pub(crate) fn relevant_combat_terrain_mask(base: &MinionsState) -> u8 {
     rel
 }
 
+/// Exact clearing-schedule relevance bitmask (`bits 0..4` = `TerrainKind::ALL`) for
+/// `try_cleared_masks`: starts from `combat_rel = relevant_combat_terrain_mask(base)`, and
+/// when `combat_rel != 0`, `>= 2` terrains are active, and at least one terrain relocation op
+/// (`Native` / `MatchingSpell` / `Terraform`) exists, also includes any active terrain `h` that
+/// could be vacated (`Normalize` / relocated) to open an `is_empty_plain` relocation destination
+/// `target2` within `dist(f, h) <= max_spd + 1` of a friendly unit (regardless of `kind.allows`)
+/// or within `Terraform` anchor range of an enemy (`dist(e, h) <= 1`, or `<= 7` with disp spells).
+pub(crate) fn relevant_clear_mask(
+    base: &MinionsState,
+    info: &TerrainClearInfo,
+    combat_rel: u8,
+) -> u8 {
+    if combat_rel == 0 || !base.spells_enabled {
+        return 0;
+    }
+    let has_reloc_op = info.native_mask != 0
+        || info.c_terraform > 0
+        || info.c_terrain_spell.iter().any(|&c| c > 0);
+    if info.t0_mask.count_ones() < 2 || !has_reloc_op {
+        return combat_rel;
+    }
+    let terrains = base.terrains();
+    let me = base.side;
+    let friends = base.side_bb(me);
+    let enemies = base.side_bb(1 - me);
+    let disp = has_disp_spells(base);
+    let enemy_r: u32 = if disp { 7 } else { 1 };
+    let mut rel = combat_rel;
+    for (i, &h) in terrains.iter().enumerate() {
+        if h == NO_CELL || (h as usize) >= NUM_CELLS || (rel & (1u8 << i)) != 0 {
+            continue;
+        }
+        let mut can_be_target2 = false;
+        for f in cells(friends) {
+            let eff = base.effective_stats_at(f);
+            let unst = base.unsticky_stats_at(f);
+            let max_spd = eff.speed.max(unst.speed);
+            if dist(f, h) <= u32::from(max_spd) + 1 {
+                can_be_target2 = true;
+                break;
+            }
+        }
+        if !can_be_target2 && info.c_terraform > 0 {
+            for e in cells(enemies) {
+                if dist(e, h) <= enemy_r {
+                    can_be_target2 = true;
+                    break;
+                }
+            }
+        }
+        if can_be_target2 {
+            rel |= 1u8 << i;
+        }
+    }
+    rel
+}
+
 /// `combat_board_hash(s)` after normalizing away active terrains outside
 /// [`relevant_combat_terrain_mask`], so leaves whose relocated terrains are all outside combat
 /// reach share the same memo key.
@@ -1699,8 +1756,11 @@ fn rotate_query(base: &MinionsState, q: &Query) -> Query {
 pub struct TerrainClearCtx {
     pub base: MinionsState,
     pub info: TerrainClearInfo,
-    /// Active terrains on `base` that can affect combat legality (`relevant_combat_terrain_mask`).
+    /// Active terrains on `base` that can directly affect combat legality (`relevant_combat_terrain_mask`).
     pub base_relevant_terrains: u8,
+    /// Active terrains on `base` relevant to clearing/relocation schedules (`relevant_clear_mask`),
+    /// including non-blocking terrains that may need vacating to open an `is_empty_plain` target2.
+    pub base_clear_relevant_terrains: u8,
     roots: RefCell<[Option<Rc<Root>>; 16]>,
     /// Bounded per-turn negative memo for `try_build_static_terrain_plan` keyed on
     /// `(mask, combat_spec_hash, allow_exile)`.
@@ -1712,10 +1772,12 @@ impl TerrainClearCtx {
     pub fn new(base: &MinionsState) -> Self {
         let info = TerrainClearInfo::compute(base);
         let base_relevant_terrains = relevant_combat_terrain_mask(base);
+        let base_clear_relevant_terrains = relevant_clear_mask(base, &info, base_relevant_terrains);
         Self {
             base: base.clone(),
             info,
             base_relevant_terrains,
+            base_clear_relevant_terrains,
             roots: RefCell::new(Default::default()),
             failed_static_specs: RefCell::new(HashSet::new()),
         }
@@ -1850,8 +1912,9 @@ fn try_cleared_masks(
 ) -> TerrainCombatVerdict {
     let mut saw_undecided = had_undecided;
     let mut last_reason = fallback_reason;
-    let rel = ctx.base_relevant_terrains;
-    if rel == 0 {
+    let combat_rel = ctx.base_relevant_terrains;
+    let clear_rel = ctx.base_clear_relevant_terrains;
+    if combat_rel == 0 {
         return if saw_undecided {
             TerrainCombatVerdict::Undecided(last_reason)
         } else {
@@ -1860,9 +1923,10 @@ fn try_cleared_masks(
     }
 
     for m in ctx.info.sorted_nonzero_clearable_masks() {
-        // Any mask containing an irrelevant terrain bit is strictly dominated by `m & rel`
-        // (either `m = 0` or a cheaper clearable subset already checked earlier).
-        if (m & !rel) != 0 {
+        // Skip masks containing a terrain irrelevant to BOTH combat and relocation-target2
+        // vacating (`(m & !clear_rel) != 0`), and skip masks that clear ZERO combat-relevant
+        // terrains (`(m & combat_rel) == 0`).
+        if (m & !clear_rel) != 0 || (m & combat_rel) == 0 {
             continue;
         }
         match static_decide_on_mask(ctx, m, q) {
@@ -3811,5 +3875,92 @@ mod tests {
         // Remove Flood -> only distant Firestorm remains -> relevant mask must be 0.
         let s_no_flood = clear_mask_state(&s, 1u8 << TerrainKind::Flood.index());
         assert_eq!(relevant_combat_terrain_mask(&s_no_flood), 0);
+    }
+
+    /// Regression for Carbon-3 `#219` soundness counterexample:
+    /// Friendly native-`Flood` unit `u_flood` at `(9, 9)` (`def = 4 >= 4` -> `Firestorm.allows == true`)
+    /// is surrounded by water except `(8, 8)` which holds `Firestorm`. Friendly native-`Firestorm`
+    /// unit `u_fire` at `(0, 9)` is surrounded by water except plain hex `(1, 9)`. Across the board,
+    /// friendly Zombie `u0` at `(2, 2)` is blocked by `Flood` at `(2, 3)`. Empty hand, `mana = 0`.
+    /// `u_fire` cannot relocate `Flood`, and `u_flood` cannot relocate `Flood` onto `(8, 8)` while
+    /// `Firestorm` occupies it. Unique legal schedule (`mask = bit(Flood) | bit(Firestorm)`):
+    /// `SpawnTerrain(Firestorm, u_fire, (1,9))` -> `SpawnTerrain(Flood, u_flood, (8,8))` -> `Move(u0, (2,3))`.
+    /// `try_cleared_masks` MUST NOT prune `mask = bit(Flood) | bit(Firestorm)`!
+    #[test]
+    fn reloc_vacate_nonblocking_terrain_is_not_pruned() {
+        let mut s = make_w3_state(WAVE3_SPELL_MASK, &[], 0, 0);
+        let mut defs = [UnitDef::EMPTY; 24];
+        defs[0] = UnitDef::new(2, 1, 1, 4, 1, 1, false, false, false, false)
+            .with_terrain(TerrainKind::Flood);
+        defs[1] = UnitDef::new(2, 1, 1, 2, 1, 1, false, false, false, false)
+            .with_terrain(TerrainKind::Firestorm);
+        s.roster = UnitTable::intern(&defs);
+
+        let u_flood = idx(9, 9);
+        let h_fire = idx(9, 8);
+        let u_fire = idx(0, 9);
+        let h_plain = idx(1, 9);
+        let u0 = idx(2, 2);
+        let h_flood = idx(2, 3);
+        let n0 = idx(5, 9);
+        let n1 = idx(5, 5);
+        assert_eq!(dist(u_flood, h_fire), 1);
+        assert_eq!(dist(u_fire, h_plain), 1);
+        assert_eq!(dist(u0, h_flood), 1);
+
+        let keep_land = bit(u_flood)
+            | bit(h_fire)
+            | bit(u_fire)
+            | bit(h_plain)
+            | bit(u0)
+            | bit(h_flood)
+            | bit(n0)
+            | bit(n1);
+        s.water = FULL & !keep_land;
+
+        place(&mut s, 0, Unit::slot(0), u_flood);
+        place(&mut s, 0, Unit::slot(1), u_fire);
+        place(&mut s, 0, Unit::ZOMBIE, u0);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, n1);
+        set_terrain(&mut s, TerrainKind::Firestorm, h_fire);
+        set_terrain(&mut s, TerrainKind::Flood, h_flood);
+
+        let m_flood = 1u8 << TerrainKind::Flood.index();
+        let m_fire = 1u8 << TerrainKind::Firestorm.index();
+        // `Firestorm` does NOT block `u_flood` (`def = 4 >= 4`), so `combat_rel` only has `Flood`,
+        // while `clear_rel` MUST include BOTH `Flood` and `Firestorm`!
+        assert_eq!(relevant_combat_terrain_mask(&s), m_flood);
+        let ctx = TerrainClearCtx::new(&s);
+        assert_eq!(ctx.base_relevant_terrains, m_flood);
+        assert_eq!(ctx.base_clear_relevant_terrains, m_flood | m_fire);
+
+        let root0 = ctx.root_for_mask(0);
+        let mut dest = vec![DestCommit::Open; root0.friends.len()];
+        for (fi, f) in root0.friends.iter().enumerate() {
+            if f.cell == u0 {
+                dest[fi] = DestCommit::At(h_flood);
+            }
+        }
+        let q = Query {
+            fate: vec![Fate::Stay; root0.enemies.len()],
+            dest,
+            allow_exile: false,
+        };
+        match combat_decide_with_terrain_cleared_only(&ctx, &q) {
+            TerrainCombatVerdict::Accept {
+                mask,
+                schedule: Some(sched),
+                ..
+            } => {
+                assert_eq!(
+                    mask,
+                    m_flood | m_fire,
+                    "must accept clearing both Flood and vacating Firestorm"
+                );
+                assert!(verify_actions_legal(&s, &sched.actions));
+            }
+            other => panic!("Carbon-3 #219 counterexample must Accept with mask=Flood|Firestorm, got {other:?}"),
+        }
     }
 }
