@@ -6574,49 +6574,86 @@ impl StepState {
         }
     }
 
-    /// Exact single-option feasibility check for `Stage::PostCombatBoard` (used when extracting
-    /// `T2Record` targets from lazily-prepared PCB nodes so infeasible 0-visit kids are omitted).
-    pub(crate) fn is_pcb_option_feasible(&self, choice: u8, cell: u8) -> bool {
+    /// Bounded tri-state single-option feasibility check for `Stage::PostCombatBoard`:
+    /// uses O(1) `fast_accept_bb` + bounded `pcb_feasible_tri` (NEVER calls depth-2
+    /// `pcb_feasible_uncapped`!).
+    pub fn is_pcb_option_feasible_tri(&self, choice: u8, cell: u8) -> PcbFeasVerdict {
         if self.invalid || self.stage != Stage::PostCombatBoard {
-            return false;
+            return PcbFeasVerdict::Infeasible;
         }
         let (Some(post), Some(ctx)) = (self.post.as_deref(), self.pcb_ctx.as_deref()) else {
-            return false;
+            return PcbFeasVerdict::Infeasible;
         };
         let necro_move = self.pcb_necro_move();
         if choice == PCB_DONE_CHOICE {
-            pcb_feasible_complete_checked(post, ctx, necro_move, &self.spec.spawns)
+            if pcb_feasible_complete_checked(post, ctx, necro_move, &self.spec.spawns) {
+                PcbFeasVerdict::Feasible
+            } else {
+                PcbFeasVerdict::Infeasible
+            }
         } else if (1..NUM_UNITS as u8).contains(&choice) {
             if (cell as usize) >= NUM_CELLS || self.spec.spawns[cell as usize] != 0 {
-                return false;
+                return PcbFeasVerdict::Infeasible;
             }
             if self.is_fast_accepted_pcb_option(choice, cell, self.pcb_fast.as_deref()) {
-                return true;
+                return PcbFeasVerdict::Feasible;
             }
             let mut next_spawns = self.spec.spawns;
             next_spawns[cell as usize] = choice;
-            match pcb_feasible_tri(ctx, necro_move, &next_spawns, false) {
-                PcbFeasVerdict::Feasible => true,
-                PcbFeasVerdict::Capped => pcb_feasible_uncapped(ctx, necro_move, &next_spawns),
-                PcbFeasVerdict::Infeasible => false,
-            }
+            pcb_feasible_tri(ctx, necro_move, &next_spawns, false)
         } else if choice >= PCB_NECRO_BASE_CHOICE
             && ((choice - PCB_NECRO_BASE_CHOICE) as usize) < N_OFFSETS
         {
             if ctx.necro_orig == NO_CELL || necro_move != NO_MOVE {
-                return false;
+                return PcbFeasVerdict::Infeasible;
             }
             if self.is_fast_accepted_pcb_option(choice, cell, self.pcb_fast.as_deref()) {
-                return true;
+                return PcbFeasVerdict::Feasible;
             }
             let nm = choice - PCB_NECRO_BASE_CHOICE;
-            match pcb_feasible_tri(ctx, nm, &self.spec.spawns, false) {
-                PcbFeasVerdict::Feasible => true,
-                PcbFeasVerdict::Capped => pcb_feasible_uncapped(ctx, nm, &self.spec.spawns),
-                PcbFeasVerdict::Infeasible => false,
-            }
+            pcb_feasible_tri(ctx, nm, &self.spec.spawns, false)
         } else {
-            false
+            PcbFeasVerdict::Infeasible
+        }
+    }
+
+    /// Exact single-option feasibility check for `Stage::PostCombatBoard` (used when extracting
+    /// `T2Record` targets from lazily-prepared PCB nodes so infeasible 0-visit kids are omitted).
+    /// Escalates `Capped` through tier-1 (`pcb_partial_witness_escalated`) before tier-2
+    /// (`pcb_feasible_uncapped`) so new tier-0 `Capped` verdicts never jump straight to depth-2
+    /// (`#496`), while preserving 100% parity with `spell_options()`.
+    pub(crate) fn is_pcb_option_feasible(&self, choice: u8, cell: u8) -> bool {
+        match self.is_pcb_option_feasible_tri(choice, cell) {
+            PcbFeasVerdict::Feasible => true,
+            PcbFeasVerdict::Infeasible => false,
+            PcbFeasVerdict::Capped => {
+                let Some(ctx) = self.pcb_ctx.as_deref() else {
+                    return false;
+                };
+                let necro_move = self.pcb_necro_move();
+                if (1..NUM_UNITS as u8).contains(&choice) {
+                    let mut next_spawns = self.spec.spawns;
+                    next_spawns[cell as usize] = choice;
+                    match pcb_partial_witness_escalated(ctx, necro_move, &next_spawns).0 {
+                        PcbFeasVerdict::Feasible => true,
+                        PcbFeasVerdict::Infeasible => false,
+                        PcbFeasVerdict::Capped => {
+                            pcb_feasible_uncapped(ctx, necro_move, &next_spawns)
+                        }
+                    }
+                } else if choice >= PCB_NECRO_BASE_CHOICE
+                    && ((choice - PCB_NECRO_BASE_CHOICE) as usize) < N_OFFSETS
+                {
+                    let nm = choice - PCB_NECRO_BASE_CHOICE;
+                    match pcb_partial_witness_escalated(ctx, nm, &self.spec.spawns).0 {
+                        PcbFeasVerdict::Feasible => true,
+                        PcbFeasVerdict::Infeasible => false,
+                        PcbFeasVerdict::Capped => pcb_feasible_uncapped(ctx, nm, &self.spec.spawns),
+                    }
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -6817,14 +6854,25 @@ impl StepState {
                                 out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
                             }
                             PcbFeasVerdict::Capped => {
-                                if pcb_feasible_uncapped_tri(ctx, necro_move, &self.spec.spawns)
-                                    == PcbFeasVerdict::Infeasible
-                                {
-                                    out.sort_unstable();
-                                    return (out, witness_opt, false);
-                                }
-                                if pcb_feasible_uncapped(ctx, k, &self.spec.spawns) {
-                                    out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                                match pcb_partial_witness_escalated(ctx, k, &self.spec.spawns).0 {
+                                    PcbFeasVerdict::Feasible => {
+                                        out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                                    }
+                                    PcbFeasVerdict::Infeasible => {}
+                                    PcbFeasVerdict::Capped => {
+                                        if pcb_feasible_uncapped_tri(
+                                            ctx,
+                                            necro_move,
+                                            &self.spec.spawns,
+                                        ) == PcbFeasVerdict::Infeasible
+                                        {
+                                            out.sort_unstable();
+                                            return (out, witness_opt, false);
+                                        }
+                                        if pcb_feasible_uncapped(ctx, k, &self.spec.spawns) {
+                                            out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                                        }
+                                    }
                                 }
                             }
                             PcbFeasVerdict::Infeasible => {}
@@ -6897,7 +6945,20 @@ impl StepState {
                                 }
                             }
                             for k in capped_necro {
-                                if pcb_feasible_uncapped(ctx, k, &self.spec.spawns) {
+                                let ok = match pcb_partial_witness_escalated(
+                                    ctx,
+                                    k,
+                                    &self.spec.spawns,
+                                )
+                                .0
+                                {
+                                    PcbFeasVerdict::Feasible => true,
+                                    PcbFeasVerdict::Infeasible => false,
+                                    PcbFeasVerdict::Capped => {
+                                        pcb_feasible_uncapped(ctx, k, &self.spec.spawns)
+                                    }
+                                };
+                                if ok {
                                     out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
                                     if out.len() >= limit {
                                         return (out, witness_opt, false);
@@ -7120,14 +7181,48 @@ impl StepState {
 
         // In `early` mode (`settle_with_mode`), avoid redundant `pcb_feasible_complete_checked`
         // and `slow_bb` `pcb_feasible` solves:
-        // 1. Under `lazy_settle` (`lazy_next && lazy_witness()`), once >= 1 proven legal option is
-        //    known AND >= 1 unvalidated O(1)-filtered candidate remains, stop settling immediately
-        //    and let `Lattice::prepare` emit lazy kids instead of eagerly solving all `slow_bb`.
+        // 1. Under `lazy_settle` (`lazy_next && lazy_witness()`), compute the cache-independent
+        //    count `total_o1_cands` of all O(1)-filtered non-DONE candidates (Necro + `cand_by_type`).
+        //    Whenever `>= 1` proven legal option is in `out` AND `total_o1_cands > non_done_out`,
+        //    stop settling immediately (`lazy_has_more = true`) so `Lattice::prepare` emits lazy
+        //    kids AND eviction rebuilds (`LATTICE_EVICT=1/2`) are 100% invariant to `PCB_FEAS_CACHE`
+        //    / `PCB_FAST_CACHE` warmness!
         // 2. Always probe `PCB_FEAS_CACHE` in O(1) across `slow_bb` / Necro candidates BEFORE
         //    running any cold `pcb_feasible_complete_checked` or `pcb_feasible` solve.
+        let total_o1_cands: usize = if early && lazy_settle {
+            let mut n_o1 = 0usize;
+            if let Some(ni) = ctx.necro_idx {
+                if necro_move == NO_MOVE {
+                    let reach = ctx.units[ni].reach_0;
+                    let n_orig = ctx.necro_orig;
+                    for k in 0..N_OFFSETS as u8 {
+                        let dst = MOVE_DEST[n_orig as usize][k as usize];
+                        if dst != NO_CELL && has(reach, dst) && self.spec.spawns[dst as usize] == 0
+                        {
+                            n_o1 += 1;
+                        }
+                    }
+                }
+            }
+            for &cb in &cand_by_type[1..NUM_UNITS] {
+                n_o1 += cb.count_ones() as usize;
+            }
+            n_o1
+        } else {
+            0
+        };
+        let lazy_has_other = |out: &[(u8, u8)]| -> bool {
+            if !lazy_settle || out.is_empty() {
+                return false;
+            }
+            let non_done = out.iter().filter(|&&(ch, _)| ch != PCB_DONE_CHOICE).count();
+            total_o1_cands > non_done
+        };
+        if early && lazy_has_other(&out) {
+            return (out, witness_opt, true);
+        }
         let mut slow_necro_done_bb: Bb = 0;
         let mut slow_spawn_done_bb = [0 as Bb; NUM_UNITS];
-        let mut rem_slow_cands = 0usize;
         let mut capped_cands: Vec<(u8, u8)> = Vec::new();
         if early {
             if let Some(ni) = ctx.necro_idx {
@@ -7152,14 +7247,15 @@ impl StepState {
                                     if out.len() >= limit {
                                         return (out, witness_opt, false);
                                     }
+                                    if lazy_has_other(&out) {
+                                        return (out, witness_opt, true);
+                                    }
                                 }
                                 PcbFeasVerdict::Capped => {
                                     capped_cands.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
                                 }
                                 PcbFeasVerdict::Infeasible => {}
                             }
-                        } else {
-                            rem_slow_cands += 1;
                         }
                     }
                 }
@@ -7184,33 +7280,25 @@ impl StepState {
                                 if out.len() >= limit {
                                     return (out, witness_opt, false);
                                 }
+                                if lazy_has_other(&out) {
+                                    return (out, witness_opt, true);
+                                }
                             }
                             PcbFeasVerdict::Capped => {
                                 capped_cands.push((t, h));
                             }
                             PcbFeasVerdict::Infeasible => {}
                         }
-                    } else {
-                        rem_slow_cands += 1;
                     }
                     next_spawns[h as usize] = 0;
-                    if lazy_settle
-                        && !out.is_empty()
-                        && (rem_slow_cands > 0 || !capped_cands.is_empty())
-                    {
-                        return (out, witness_opt, true);
-                    }
                 }
-            }
-            if lazy_settle && !out.is_empty() && (rem_slow_cands > 0 || !capped_cands.is_empty()) {
-                return (out, witness_opt, true);
             }
             if pcb_feasible_complete_checked(post, ctx, necro_move, &self.spec.spawns) {
                 out.push((PCB_DONE_CHOICE, 0));
                 if out.len() >= limit {
                     return (out, witness_opt, false);
                 }
-                if lazy_settle && (rem_slow_cands > 0 || !capped_cands.is_empty()) {
+                if lazy_has_other(&out) {
                     return (out, witness_opt, true);
                 }
             }
@@ -7228,22 +7316,18 @@ impl StepState {
                         {
                             continue;
                         }
-                        rem_slow_cands = rem_slow_cands.saturating_sub(1);
                         match pcb_feasible_tri(ctx, k, &self.spec.spawns, false) {
                             PcbFeasVerdict::Feasible => {
                                 out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
                                 if out.len() >= limit {
                                     return (out, witness_opt, false);
                                 }
-                                if lazy_settle && (rem_slow_cands > 0 || !capped_cands.is_empty()) {
+                                if lazy_has_other(&out) {
                                     return (out, witness_opt, true);
                                 }
                             }
                             PcbFeasVerdict::Capped => {
                                 capped_cands.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                                if lazy_settle && !out.is_empty() {
-                                    return (out, witness_opt, true);
-                                }
                             }
                             PcbFeasVerdict::Infeasible => {}
                         }
@@ -7261,9 +7345,6 @@ impl StepState {
                 continue;
             }
             for h in cells(slow_bb) {
-                if early {
-                    rem_slow_cands = rem_slow_cands.saturating_sub(1);
-                }
                 next_spawns[h as usize] = t;
                 match pcb_feasible_tri(ctx, necro_move, &next_spawns, false) {
                     PcbFeasVerdict::Feasible => {
@@ -7272,27 +7353,32 @@ impl StepState {
                             if out.len() >= limit {
                                 return (out, witness_opt, false);
                             }
-                            if lazy_settle && (rem_slow_cands > 0 || !capped_cands.is_empty()) {
+                            if lazy_has_other(&out) {
                                 return (out, witness_opt, true);
                             }
                         }
                     }
                     PcbFeasVerdict::Capped => {
                         if !early {
-                            if pcb_feasible_uncapped_tri(ctx, necro_move, &self.spec.spawns)
-                                == PcbFeasVerdict::Infeasible
-                            {
-                                out.sort_unstable();
-                                return (out, witness_opt, false);
-                            }
-                            if pcb_feasible_uncapped(ctx, necro_move, &next_spawns) {
-                                out.push((t, h));
+                            match pcb_partial_witness_escalated(ctx, necro_move, &next_spawns).0 {
+                                PcbFeasVerdict::Feasible => {
+                                    out.push((t, h));
+                                }
+                                PcbFeasVerdict::Infeasible => {}
+                                PcbFeasVerdict::Capped => {
+                                    if pcb_feasible_uncapped_tri(ctx, necro_move, &self.spec.spawns)
+                                        == PcbFeasVerdict::Infeasible
+                                    {
+                                        out.sort_unstable();
+                                        return (out, witness_opt, false);
+                                    }
+                                    if pcb_feasible_uncapped(ctx, necro_move, &next_spawns) {
+                                        out.push((t, h));
+                                    }
+                                }
                             }
                         } else {
                             capped_cands.push((t, h));
-                            if lazy_settle && !out.is_empty() {
-                                return (out, witness_opt, true);
-                            }
                         }
                     }
                     PcbFeasVerdict::Infeasible => {}
@@ -7301,7 +7387,7 @@ impl StepState {
             }
         }
         if early && !capped_cands.is_empty() {
-            if lazy_settle && !out.is_empty() {
+            if lazy_has_other(&out) {
                 return (out, witness_opt, true);
             }
             if out.is_empty() || (!lazy_settle && out.len() < limit) {
@@ -7311,12 +7397,26 @@ impl StepState {
                     out.sort_unstable();
                     return (out, witness_opt, false);
                 }
-                for (ci, &(ch, cell)) in capped_cands.iter().enumerate() {
+                for &(ch, cell) in &capped_cands {
                     let ok = if ch >= PCB_NECRO_BASE_CHOICE {
-                        pcb_feasible_uncapped(ctx, ch - PCB_NECRO_BASE_CHOICE, &self.spec.spawns)
+                        let nm = ch - PCB_NECRO_BASE_CHOICE;
+                        match pcb_partial_witness_escalated(ctx, nm, &self.spec.spawns).0 {
+                            PcbFeasVerdict::Feasible => true,
+                            PcbFeasVerdict::Infeasible => false,
+                            PcbFeasVerdict::Capped => {
+                                pcb_feasible_uncapped(ctx, nm, &self.spec.spawns)
+                            }
+                        }
                     } else {
                         next_spawns[cell as usize] = ch;
-                        let r = pcb_feasible_uncapped(ctx, necro_move, &next_spawns);
+                        let r = match pcb_partial_witness_escalated(ctx, necro_move, &next_spawns).0
+                        {
+                            PcbFeasVerdict::Feasible => true,
+                            PcbFeasVerdict::Infeasible => false,
+                            PcbFeasVerdict::Capped => {
+                                pcb_feasible_uncapped(ctx, necro_move, &next_spawns)
+                            }
+                        };
                         next_spawns[cell as usize] = 0;
                         r
                     };
@@ -7325,7 +7425,7 @@ impl StepState {
                         if out.len() >= limit {
                             return (out, witness_opt, false);
                         }
-                        if lazy_settle && ci + 1 < capped_cands.len() {
+                        if lazy_has_other(&out) {
                             return (out, witness_opt, true);
                         }
                     }
@@ -31280,6 +31380,133 @@ mod spells_wave3456_tests {
         assert!(
             !opts_f.is_empty(),
             "Fix B2 completeness: feasible Capped parent must still recover legal options"
+        );
+    }
+
+    /// Wave-13 `#482`/`#488`/`#490` 200-board lazy-vs-`spell_options()` PCB completeness parity:
+    /// Across 200 diverse late-game carryover-style `PostCombatBoard` states (including `Portal`,
+    /// `Reposition`, `Retreat`, `Spawn`, `LesserSpawn`, `Farspawn`, `RaiseZombie`, mounted/basic
+    /// Necro, and committed/uncommitted Necro moves):
+    /// 1. `spell_options_lazy()` is a superset of exact `spell_options()` (`0` dropped legal options).
+    /// 2. Every exact legal option `(ch, cell)` in `spell_options()` succeeds under lazy descent
+    ///    (`!st.spell_child_pooled(ch, cell).invalid`, `0` dropped legal PCB options!).
+    /// 3. `is_pcb_option_feasible_tri(ch, cell)` NEVER returns `PcbFeasVerdict::Infeasible` on any
+    ///    exact legal option (`0` false drops in `follow_kid_inner`!).
+    #[test]
+    fn wave13_lazy_vs_spell_options_200_boards_zero_dropped_legal() {
+        struct LazyGuard(Option<bool>);
+        impl Drop for LazyGuard {
+            fn drop(&mut self) {
+                set_lazy_witness_test_override(self.0);
+            }
+        }
+        let _guard = LazyGuard(set_lazy_witness_test_override(Some(true)));
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x13C0_2026_0200);
+        let pool = [
+            SpellId::Reposition,
+            SpellId::Retreat,
+            SpellId::Spawn,
+            SpellId::LesserSpawn,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+            SpellId::Portal,
+        ];
+        let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+        let mut checked_boards = 0usize;
+        let mut total_exact_opts = 0usize;
+        let mut dropped_from_lazy = 0usize;
+        let mut dropped_on_descent = 0usize;
+        let mut false_infeas_tri = 0usize;
+
+        for trial in 0..240u32 {
+            if checked_boards >= 200 {
+                break;
+            }
+            let mut hand = Vec::new();
+            let allow_portal = trial % 3 == 0;
+            for &sid in &pool {
+                if sid == SpellId::Portal && !allow_portal {
+                    continue;
+                }
+                if rng.gen_bool(0.35) {
+                    hand.push(sid);
+                }
+            }
+            let mut s = full46_board(
+                rng.gen_range(0..=4),
+                rng.gen_range(0..=8),
+                &hand,
+                trial % 4 == 0,
+            );
+            if trial % 2 == 0 {
+                s.necros[0] = NECRO_MOUNTED;
+            }
+            s.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = rng.gen_range(0..=2);
+            let mut used = bit(idx(0, 0)) | bit(idx(4, 4));
+            for _ in 0..rng.gen_range(2..=5) {
+                let c = idx(rng.gen_range(0..=5), rng.gen_range(0..=5));
+                if !has(used, c) {
+                    used |= bit(c);
+                    s.cells[c as usize] = encode_cell(0, types[rng.gen_range(0..types.len())]);
+                }
+            }
+            let mut st = stay_all_to_joint(&s, 13_000 + u64::from(trial));
+            if st.stage == Stage::CombatSpells {
+                st = st.spell_child(CS_DONE_CHOICE, 0);
+            }
+            if st.stage != Stage::PostCombatBoard {
+                continue;
+            }
+            // On half of the boards, commit 1 legal Necro/spawn step first so we also cover
+            // mid-PCB states with committed Necro moves and partial spawns.
+            if trial % 2 == 1 {
+                let exact0 = st.spell_options();
+                let non_done: Vec<(u8, u8)> = exact0
+                    .into_iter()
+                    .filter(|&(ch, _)| ch != PCB_DONE_CHOICE)
+                    .collect();
+                if !non_done.is_empty() {
+                    let (ch, cell) = non_done[rng.gen_range(0..non_done.len())];
+                    let next = st.spell_child_pooled(ch, cell);
+                    if !next.invalid && next.stage == Stage::PostCombatBoard {
+                        st = next.into_box().as_ref().clone();
+                    }
+                }
+            }
+            let exact = st.spell_options();
+            let lazy = st.spell_options_lazy();
+            checked_boards += 1;
+            for &(ch, cell) in &exact {
+                total_exact_opts += 1;
+                if !lazy.contains(&(ch, cell)) {
+                    dropped_from_lazy += 1;
+                }
+                if st.is_pcb_option_feasible_tri(ch, cell) == PcbFeasVerdict::Infeasible {
+                    false_infeas_tri += 1;
+                }
+                let child = st.spell_child_pooled(ch, cell);
+                if child.invalid {
+                    dropped_on_descent += 1;
+                }
+            }
+        }
+        eprintln!(
+            "[wave13_lazy_vs_exact_200] boards={checked_boards} exact_opts={total_exact_opts} dropped_lazy={dropped_from_lazy} dropped_descent={dropped_on_descent} false_infeas_tri={false_infeas_tri}"
+        );
+        assert_eq!(checked_boards, 200);
+        assert!(total_exact_opts >= 1000);
+        assert_eq!(
+            dropped_from_lazy, 0,
+            "spell_options_lazy must never drop an exact legal PCB option"
+        );
+        assert_eq!(
+            dropped_on_descent, 0,
+            "lazy spell_child_pooled must drop 0 exact legal PCB options"
+        );
+        assert_eq!(
+            false_infeas_tri, 0,
+            "is_pcb_option_feasible_tri must never return Infeasible on an exact legal PCB option"
         );
     }
 }
