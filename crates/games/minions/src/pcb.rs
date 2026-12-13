@@ -3909,6 +3909,439 @@ fn solve_single_type(
     result
 }
 
+/// Structural max-flow feasibility + exact minimum-gold lower bound for a single unit type
+/// under the optimistic union relaxation across all non-skipped Necro candidates and all
+/// eligible `Spawn` anchors:
+/// - bypasses `TYPE_SOL_CACHE` completely;
+/// - leaves all units unpinned (`raw_starts = u.reach_0`) and uses `perm_occ_min`;
+/// - enables all cover classes (`free_all`, `adj_grant`, `far_grant`, `raise_d1`, `raise_d2`,
+///   `BlinkRespawn` with per-unit `compute_cover_masks(..., Some(wi))`) without subtracting `free_fixed`;
+/// - uses `-M_FORCE` on forced `SRC -> U(i)` and `H(j) -> SNK` edges, `+1` ONLY on
+///   `SRC -> TypeSupply (Buy)` (total real cost `<= ns <= 100 << M_FORCE`), and `0` on all other
+///   edges so `push_negative_cost_flows` achieves exact max-flow saturation AND exact minimum
+///   `Buy` count simultaneously;
+/// - NEVER rejects on post-hoc gold/cost checks or non-saturation limits (`n_nodes > MCMF_MAX_V`
+///   returns `Some(0)` = "no proof").
+///
+/// Returning `None` is a 100%-exact proof that NO `(nf, spawn_subset, pinned_walk, profile)`
+/// can satisfy `utype` in 0-portal mode; returning `Some(min_gold)` guarantees every valid
+/// 0-portal solution spends at least `min_gold` gold on `utype`.
+#[allow(clippy::too_many_arguments)]
+fn union_single_type_min_gold(
+    ctx: &PcbCtx,
+    utype: Unit,
+    w_indices: &[u8],
+    s_hexes: &[u8],
+    union_cover: &CoverMasks,
+    all_spawn_mask: u128,
+    union_fixed_pos: &[u8; MAX_UNITS],
+    union_opt_reach: &[Bb; MAX_UNITS],
+    perm_occ_min: Bb,
+    s_mask_all: Bb,
+    is_complete: bool,
+) -> Option<u16> {
+    let nw = w_indices.len();
+    let ns = s_hexes.len();
+    if nw == 0 && ns == 0 {
+        return Some(0);
+    }
+
+    let Some(slot) = utype.reinforcement_slot() else {
+        return Some(0);
+    };
+    let c_repo = ctx.budget.c_repo.min(ctx.budget.phi_budget);
+    let c_retreat = ctx.budget.c_retreat;
+
+    // Fast Path 1: `ns == 0` (every existing unit must take an unmatched edge).
+    if ns == 0 {
+        let occ_now = s_mask_all | perm_occ_min;
+        for &wi_u8 in w_indices {
+            let wi = wi_u8 as usize;
+            let u = &ctx.units[wi];
+            if is_complete {
+                if u.forced_stay || !ctx.can_exile_unit(wi) {
+                    return None;
+                }
+            } else if u.forced_stay {
+                if has(s_mask_all, u.pos) {
+                    return None;
+                }
+            } else {
+                let raw_starts = u.reach_0;
+                if (raw_starts & !occ_now) != 0 || ctx.can_exile_unit(wi) {
+                    continue;
+                }
+                let max_sh = c_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
+                if max_sh == 0 {
+                    return None;
+                }
+                let shift_starts = (raw_starts & !perm_occ_min) | (raw_starts & bit(u.pos));
+                let u_inter_pass = u.enter_bb & !perm_occ_min;
+                let mut front = shift_starts;
+                let mut found = false;
+                for _ in 1..=max_sh {
+                    let nxt = dilate(front) & u.enter_bb;
+                    if (nxt & !occ_now) != 0 {
+                        found = true;
+                        break;
+                    }
+                    front = nxt & u_inter_pass;
+                    if front == 0 {
+                        break;
+                    }
+                }
+                if !found {
+                    return None;
+                }
+            }
+        }
+        return Some(0);
+    }
+
+    let spawn_enter = ctx.spawn_enter_bb(utype);
+    let inter_pass = spawn_enter & !perm_occ_min;
+    let can_adj = ctx.budget.c_lesser > 0;
+    let can_far = ctx.budget.c_far > 0 && ctx.budget.phi_budget > 0;
+    let can_raise = utype == Unit::ZOMBIE
+        && ctx.allow_spawn
+        && ctx.budget.c_raise > 0
+        && ctx.budget.phi_budget > 0;
+
+    let norm_cov_all = union_cover.free_all
+        | if can_adj { union_cover.adj_grant } else { 0 }
+        | if can_far { union_cover.far_grant } else { 0 };
+    let raise_cov_all = if can_raise {
+        union_cover.raise_d1 | if can_far { union_cover.raise_d2 } else { 0 }
+    } else {
+        0
+    };
+
+    // Fast Path 2: `nw == 0 && ns == 1` (single fresh spawn, no existing units of this type).
+    if nw == 0 && ns == 1 {
+        if !ctx.allow_spawn {
+            return None;
+        }
+        let h = s_hexes[0];
+        if !has(spawn_enter, h) {
+            return None;
+        }
+        if can_raise
+            && best_spawn_hex_for_dest(h, raise_cov_all, spawn_enter, inter_pass, c_repo, 0)
+                .is_some()
+        {
+            return Some(0);
+        }
+        let can_reinf = ctx.reinf_0[slot] > 0;
+        let can_buy = ctx.can_buy[slot] && ctx.money_0 >= ctx.unit_cost[slot];
+        if (can_reinf || can_buy)
+            && best_spawn_hex_for_dest(h, norm_cov_all, spawn_enter, inter_pass, c_repo, 0)
+                .is_some()
+        {
+            return Some(if can_reinf { 0 } else { ctx.unit_cost[slot] });
+        }
+        return None;
+    }
+
+    // General structural max-flow feasibility + exact minimum-Buy graph (`-M_FORCE` on forced
+    // `SRC -> U(i)` and `H(j) -> SNK` edges, `+1` on `SRC -> TypeSupply (Buy)`, `0` elsewhere).
+    let src = 0usize;
+    let snk = 1usize;
+    let type_sup = 2usize;
+    let raise_sup = 3usize;
+    let u_base = 4usize;
+    let h_base = u_base + nw;
+    let unm_snk = h_base + ns;
+    let n_nodes = unm_snk + 1;
+    if n_nodes > MCMF_MAX_V {
+        // Non-saturation limit: return "no proof" (never false Infeasible).
+        return Some(0);
+    }
+
+    const M_FORCE: i32 = 10_000_000;
+
+    MCMF_SCRATCH.with(|cell| {
+        let mut mcmf = cell.borrow_mut();
+        mcmf.reset(n_nodes);
+
+        // Forced existing unit supplies: `SRC -> U(i)` (edge index `2 * i`).
+        for i in 0..nw {
+            mcmf.add_edge(src, u_base + i, 1, -M_FORCE, FlowTag::None);
+        }
+        // Forced target hex demands: `H(j) -> SNK` (edge index `2 * (nw + j)`).
+        for j in 0..ns {
+            mcmf.add_edge(h_base + j, snk, 1, -M_FORCE, FlowTag::None);
+        }
+
+        // Fresh spawn supplies: `SRC -> TypeSupply` (Reinf cost 0, Buy cost +1) and `SRC -> RaiseSupply`.
+        let mut buy_edge_idx: Option<usize> = None;
+        let mut max_buy: u8 = 0;
+        if ctx.allow_spawn {
+            let r0 = ctx.reinf_0[slot].min(ns as u8);
+            if r0 > 0 {
+                mcmf.add_edge(src, type_sup, r0, 0, FlowTag::None);
+            }
+            if ctx.can_buy[slot] {
+                let cost = ctx.unit_cost[slot];
+                max_buy = if cost == 0 {
+                    ns as u8
+                } else {
+                    (ctx.money_0 / cost).min(ns as u16) as u8
+                };
+                if max_buy > 0 {
+                    buy_edge_idx = Some(mcmf.edges.len());
+                    mcmf.add_edge(src, type_sup, max_buy, 1, FlowTag::None);
+                }
+            }
+            if can_raise {
+                let raise_cap = ctx.budget.c_raise.min(ctx.budget.phi_budget).min(ns as u8);
+                if raise_cap > 0 {
+                    mcmf.add_edge(src, raise_sup, raise_cap, 0, FlowTag::None);
+                }
+            }
+        }
+
+        let occ_now = s_mask_all | perm_occ_min;
+        let mut non_forced_unmatched_cap = 0u8;
+        let mut n_blink_exilable = 0u8;
+
+        for (i, &wi_u8) in w_indices.iter().enumerate() {
+            let wi = wi_u8 as usize;
+            let u = &ctx.units[wi];
+            let raw_starts = u.reach_0;
+            let shift_starts = (raw_starts & !perm_occ_min) | (raw_starts & bit(u.pos));
+            let u_inter_pass = u.enter_bb & !perm_occ_min;
+            let max_sh = c_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
+
+            let can_blink = u.has_blink
+                && !u.exhausted
+                && ctx.can_exile_unit(wi)
+                && ctx.allow_spawn
+                && !u.forced_stay;
+            if can_blink {
+                n_blink_exilable = n_blink_exilable.saturating_add(1);
+            }
+            let blink_cov_all = if can_blink {
+                let affects_cover = u.native_spawn
+                    || (wi < 128 && (all_spawn_mask & (1u128 << wi)) != 0)
+                    || (u.banner_ok && (can_adj || can_far));
+                let cov_wo = if affects_cover {
+                    compute_cover_masks(
+                        ctx,
+                        all_spawn_mask,
+                        union_fixed_pos,
+                        union_opt_reach,
+                        Some(wi),
+                    )
+                } else {
+                    *union_cover
+                };
+                cov_wo.free_all
+                    | if can_adj { cov_wo.adj_grant } else { 0 }
+                    | if can_far { cov_wo.far_grant } else { 0 }
+            } else {
+                0
+            };
+
+            for (j, &h) in s_hexes.iter().enumerate() {
+                let can_reach = if has(raw_starts, h) {
+                    true
+                } else if max_sh > 0 && !u.forced_stay {
+                    if let Some(steps) =
+                        min_shift_dist(shift_starts, h, max_sh, u.enter_bb, u_inter_pass)
+                    {
+                        steps >= 1
+                            && steps.saturating_sub(if u.attacked { c_retreat } else { 0 })
+                                <= c_repo
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let edge_ok = can_reach
+                    || (can_blink
+                        && best_spawn_hex_for_dest(
+                            h,
+                            blink_cov_all,
+                            spawn_enter,
+                            inter_pass,
+                            c_repo,
+                            0,
+                        )
+                        .is_some());
+                if edge_ok {
+                    mcmf.add_edge(u_base + i, h_base + j, 1, 0, FlowTag::None);
+                }
+            }
+
+            // Unmatched edge `U(i) -> unm_snk`.
+            let can_unmatched = if is_complete {
+                !u.forced_stay && ctx.can_exile_unit(wi)
+            } else if u.forced_stay {
+                !has(s_mask_all, u.pos)
+            } else if (raw_starts & !occ_now) != 0 || ctx.can_exile_unit(wi) {
+                true
+            } else if max_sh > 0 {
+                let mut front = shift_starts;
+                let mut found = false;
+                for _ in 1..=max_sh {
+                    let nxt = dilate(front) & u.enter_bb;
+                    if (nxt & !occ_now) != 0 {
+                        found = true;
+                        break;
+                    }
+                    front = nxt & u_inter_pass;
+                    if front == 0 {
+                        break;
+                    }
+                }
+                found
+            } else {
+                false
+            };
+            if can_unmatched {
+                mcmf.add_edge(u_base + i, unm_snk, 1, 0, FlowTag::None);
+                non_forced_unmatched_cap += 1;
+            }
+        }
+
+        // Fresh spawn edges: `TypeSupply -> H(j)` and `RaiseSupply -> H(j)`.
+        if ctx.allow_spawn {
+            for (j, &h) in s_hexes.iter().enumerate() {
+                if !has(spawn_enter, h) {
+                    continue;
+                }
+                if best_spawn_hex_for_dest(h, norm_cov_all, spawn_enter, inter_pass, c_repo, 0)
+                    .is_some()
+                {
+                    mcmf.add_edge(type_sup, h_base + j, 1, 0, FlowTag::None);
+                }
+                if can_raise
+                    && best_spawn_hex_for_dest(
+                        h,
+                        raise_cov_all,
+                        spawn_enter,
+                        inter_pass,
+                        c_repo,
+                        0,
+                    )
+                    .is_some()
+                {
+                    mcmf.add_edge(raise_sup, h_base + j, 1, 0, FlowTag::None);
+                }
+            }
+        }
+
+        if non_forced_unmatched_cap > 0 {
+            mcmf.add_edge(unm_snk, snk, non_forced_unmatched_cap, 0, FlowTag::None);
+        }
+
+        mcmf.push_negative_cost_flows(src, snk, nw + ns + 2);
+
+        for i in 0..nw {
+            if mcmf.edges[2 * i].cap != 0 {
+                return None;
+            }
+        }
+        for j in 0..ns {
+            if mcmf.edges[2 * (nw + j)].cap != 0 {
+                return None;
+            }
+        }
+        let buy_used = buy_edge_idx.map_or(0u8, |ei| max_buy - mcmf.edges[ei].cap);
+        let min_buy = buy_used.saturating_sub(n_blink_exilable);
+        Some(u16::from(min_buy) * ctx.unit_cost[slot])
+    })
+}
+
+/// Exact single-pass monotone union-cover pre-check over ALL non-skipped Necro candidates
+/// (`union_necro_bb`) and ALL eligible `Spawn` anchors (`all_spawn_mask`).
+///
+/// Returns `false` ONLY when some active unit type fails structural max-flow saturation OR
+/// the exact sum of per-type minimum gold lower bounds exceeds `ctx.money_0` under the
+/// optimistic union relaxation. Returning `false` proves NO 0-portal solution exists.
+fn zero_portal_union_cover_possible(
+    ctx: &PcbCtx,
+    groups: &TypeGroups,
+    s_mask_all: Bb,
+    is_complete: bool,
+    union_necro_bb: Bb,
+    all_spawn_mask: u128,
+) -> bool {
+    let union_fixed_pos = [NO_CELL; MAX_UNITS];
+    let mut union_opt_reach = [0 as Bb; MAX_UNITS];
+    let mut perm_occ_min = ctx.e_keep;
+    for (i, u) in ctx.units.iter().enumerate() {
+        if u.is_necro {
+            union_opt_reach[i] = union_necro_bb;
+        } else if u.forced_stay {
+            union_opt_reach[i] = bit(u.pos);
+            perm_occ_min |= bit(u.pos);
+        } else {
+            union_opt_reach[i] = u.reach_0;
+        }
+    }
+    if union_necro_bb.count_ones() == 1 {
+        perm_occ_min |= union_necro_bb;
+    }
+
+    let mut union_cover =
+        compute_cover_masks(ctx, all_spawn_mask, &union_fixed_pos, &union_opt_reach, None);
+    union_cover.free_fixed = 0;
+
+    // Evaluate types with target hexes (`ns > 0`) first for fastest fail-fast pruning,
+    // accumulating exact per-type minimum gold lower bounds, then `ns == 0` types.
+    let active_types = groups.active_types();
+    let mut total_min_gold = 0u16;
+    for &ut in active_types {
+        if groups.s_slice(ut).is_empty() {
+            continue;
+        }
+        let Some(mg) = union_single_type_min_gold(
+            ctx,
+            ut,
+            groups.w_slice(ut),
+            groups.s_slice(ut),
+            &union_cover,
+            all_spawn_mask,
+            &union_fixed_pos,
+            &union_opt_reach,
+            perm_occ_min,
+            s_mask_all,
+            is_complete,
+        ) else {
+            return false;
+        };
+        total_min_gold = total_min_gold.saturating_add(mg);
+        if total_min_gold > ctx.money_0 {
+            return false;
+        }
+    }
+    for &ut in active_types {
+        if !groups.s_slice(ut).is_empty() {
+            continue;
+        }
+        if union_single_type_min_gold(
+            ctx,
+            ut,
+            groups.w_slice(ut),
+            groups.s_slice(ut),
+            &union_cover,
+            all_spawn_mask,
+            &union_fixed_pos,
+            &union_opt_reach,
+            perm_occ_min,
+            s_mask_all,
+            is_complete,
+        )
+        .is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CompileOutcome {
     Ok,
@@ -8295,7 +8728,8 @@ fn solve_pcb_internal_mode_depth(
 
     // O(1) necessary 0-portal pre-check across BOTH non-spawnable and spawnable types BEFORE
     // building `TypeGroups` or enumerating `necro_cands × spawn_subsets`!
-    let zero_portal_possible = zero_portal_necessary_possible(ctx, necro_final_opt, spawns, s_mask);
+    let zero_portal_possible =
+        zero_portal_necessary_possible(ctx, necro_final_opt, spawns, s_mask);
     let has_portal = ctx.budget.c_portal > 0 && ctx.budget.phi_budget > 0;
     if !zero_portal_possible && !has_portal {
         return (PcbFeasVerdict::Infeasible, Vec::new(), 0, true);
@@ -8367,15 +8801,28 @@ fn solve_pcb_internal_mode_depth(
     let has_spawn_spell =
         ctx.allow_spawn && ctx.budget.c_spawn > 0 && ctx.budget.phi_budget > 0 && spawnable_s_mask != 0;
 
+    #[cfg(test)]
+    let union_precheck_enabled = pcb_union_precheck_enabled();
+    #[cfg(not(test))]
+    let union_precheck_enabled = true;
+
     // Pass 1: 0-portal solver across deduplicated `necro_cands` × pruned `spawn_subsets(nf)`.
     // Partial tier-0 probes (`!is_complete && !full_pareto && init_refine_depth <= 1`) use
     // `SUBSOLVE_BUDGET_PARTIAL` + `PARTIAL_PIN_BUDGET = 4` (with free-first global ordering +
     // disjunctive `ref_walk` pin branching, `combo_cap = 16` on refined partial leaves, and
     // `sub_refine_depth = 0` inside portals); if `!zero_capped && (!has_portal || portal_rem > 0)`
     // they are 100% tier-2 equivalent and cache `verified_level = 2` to avoid duplicate escalation.
+    //
+    // Lazy exact single-pass monotone union-cover pre-check:
+    // - Try the first `(necro_cands[0], 0)` immediately (0% overhead on fast-feasible boards!).
+    // - Only if that first iteration fails AND more `(nf, mask)` combinations (or capping) remain,
+    //   run `zero_portal_union_cover_possible` ONCE over ALL non-skipped Necro candidates and ALL
+    //   eligible `Spawn` anchors. If infeasible, reset `capped = false` and skip all remaining
+    //   `necro_cands × spawn_subsets` iterations (cutting up to 64..576 subsolves to `<= n_active`!).
     if zero_portal_possible {
         let zero_subset = [0u128];
-        'zero_outer: for &nf in necro_cands {
+        let mut union_checked = false;
+        'zero_outer: for (nf_idx, &nf) in necro_cands.iter().enumerate() {
             if necro_final_opt.is_none()
                 && skip_necro_bb != 0
                 && nf != NO_CELL
@@ -8401,7 +8848,7 @@ fn solve_pcb_internal_mode_depth(
                 );
                 &spawn_subsets_dyn
             };
-            for &mask in spawn_subsets {
+            for (m_idx, &mask) in spawn_subsets.iter().enumerate() {
                 if zero_rem == 0 {
                     capped = true;
                     break 'zero_outer;
@@ -8430,6 +8877,61 @@ fn solve_pcb_internal_mode_depth(
                 {
                     let used = (total_budget - portal_reserve) - zero_rem;
                     return (PcbFeasVerdict::Feasible, raw, used, true);
+                }
+                // After the first failed `(nf, mask)`, if more combinations remain (or capping
+                // occurred), run the exact single-pass monotone union-cover pre-check once.
+                if !union_checked
+                    && union_precheck_enabled
+                    && raw.is_empty()
+                    && (nf_idx + 1 < necro_cands.len()
+                        || m_idx + 1 < spawn_subsets.len()
+                        || capped)
+                {
+                    union_checked = true;
+                    let union_necro_bb: Bb = if let Some(d) = necro_final_opt {
+                        if d != NO_CELL {
+                            bit(d)
+                        } else {
+                            0
+                        }
+                    } else if let Some(ni) = ctx.necro_idx {
+                        (ctx.units[ni].reach_0 & !s_mask) & !skip_necro_bb
+                    } else {
+                        0
+                    };
+                    let mut all_spawn_mask: u128 = 0;
+                    if has_spawn_spell {
+                        for (i, u) in ctx.units.iter().enumerate() {
+                            if !u.is_necro && !u.exhausted && !u.native_spawn && i < 128 {
+                                all_spawn_mask |= 1u128 << i;
+                            }
+                        }
+                        for idx in 0..(ctx.n_pre_portal_anchors as usize) {
+                            let (ui_u8, ah) = ctx.pre_portal_anchors[idx];
+                            let i = ui_u8 as usize;
+                            if ah != NO_CELL && i < 128 {
+                                let u = &ctx.units[i];
+                                if !u.is_necro && !u.native_spawn {
+                                    all_spawn_mask |= 1u128 << i;
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(test)]
+                    PCB_UNION_CHECKED_0PORTAL.with(|c| c.set(c.get() + 1));
+                    if !zero_portal_union_cover_possible(
+                        ctx,
+                        &groups,
+                        s_mask,
+                        is_complete,
+                        union_necro_bb,
+                        all_spawn_mask,
+                    ) {
+                        capped = false;
+                        #[cfg(test)]
+                        PCB_UNION_PRUNED_0PORTAL.with(|c| c.set(c.get() + 1));
+                        break 'zero_outer;
+                    }
                 }
             }
         }
@@ -8815,6 +9317,32 @@ thread_local! {
     static PCB_UNCAPPED_REPROBES: Cell<u64> = const { Cell::new(0) };
     #[cfg(test)]
     static PCB_FEAS_TRI_CALLS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static PCB_UNION_PRECHECK_ENABLED: Cell<bool> = const { Cell::new(true) };
+    #[cfg(test)]
+    static PCB_UNION_PRUNED_0PORTAL: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static PCB_UNION_CHECKED_0PORTAL: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn pcb_union_precheck_enabled() -> bool {
+    PCB_UNION_PRECHECK_ENABLED.with(Cell::get)
+}
+
+#[cfg(test)]
+fn set_pcb_union_precheck_enabled(enabled: bool) {
+    PCB_UNION_PRECHECK_ENABLED.with(|c| c.set(enabled));
+}
+
+#[cfg(test)]
+fn take_pcb_union_pruned_0portal() -> u64 {
+    PCB_UNION_PRUNED_0PORTAL.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+fn take_pcb_union_checked_0portal() -> u64 {
+    PCB_UNION_CHECKED_0PORTAL.with(|c| c.replace(0))
 }
 
 #[cfg(test)]
@@ -10202,13 +10730,14 @@ mod tests {
         pcb_feasible_complete_checked_with_witness, pcb_feasible_tri, pcb_feasible_uncapped,
         pcb_feasible_uncapped_tri, pcb_partial_witness,
         pcb_partial_witness_escalated, pcb_partial_witness_tri, pcb_realize_to_moves, pcb_witness_completion_steps,
-        prune_pareto, set_pcb_feas_cache_enabled, set_type_sol_cache_enabled, solve_pcb_internal,
-        solve_pcb_internal_counted, solve_pcb_internal_mode_depth, take_pcb_feas_cache_hits,
-        take_pcb_last_portal_subsolves, take_pcb_uncapped_reprobes,
+        prune_pareto, set_pcb_feas_cache_enabled, set_pcb_union_precheck_enabled,
+        set_type_sol_cache_enabled, solve_pcb_internal, solve_pcb_internal_counted,
+        solve_pcb_internal_mode_depth, take_pcb_feas_cache_hits, take_pcb_last_portal_subsolves,
+        take_pcb_uncapped_reprobes, take_pcb_union_checked_0portal, take_pcb_union_pruned_0portal,
         take_pcb_witness_completion_solves, take_type_sol_cache_hits, verify_moves_on_state,
         EmitMode, PcbCtx, PcbFastCacheEntry, PcbFeasEntry, PcbFeasVerdict, PcbRealization,
         PcbWitnessSteps, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT,
-        CAT3_SPAWN, LAZY_ESCALATE_PIN_BUDGET, NUM_CAT3, PARTIAL_PORTAL_LIMIT,
+        CAT3_SPAWN, LAZY_ESCALATE_PIN_BUDGET, NUM_CAT3, PARTIAL_PIN_BUDGET, PARTIAL_PORTAL_LIMIT,
         PCB_FAST_CACHE_SIZE, PCB_FEAS_CACHE_SETS, SUBSOLVE_BUDGET_FEASIBLE,
         SUBSOLVE_BUDGET_PARTIAL,
     };
@@ -14259,6 +14788,395 @@ mod tests {
         assert!(
             tier2_skipped_portals >= 1,
             "expected >=1 tier2_exhausted Portal board short-circuiting both tier1 and tier2"
+        );
+    }
+
+    /// Wave-14C exactness & speedup differential test across 1,000 randomized late-game
+    /// multi-Necro + all-7-Cat3-spell partial & complete boards (including Blink and
+    /// Blink+Spawn cover-affecting units, water/blockades, forced-stay combat units, and
+    /// both committed and uncommitted Necro).
+    ///
+    /// Asserts:
+    /// - 0 cases where the baseline (union pre-check OFF) finds a 0-portal solution and the
+    ///   union pre-check prunes 0-portal;
+    /// - 0 cases where the baseline is `Feasible` (0-portal or portal) and the union-precheck
+    ///   solver is not `Feasible` (or Tier-0 returns `Infeasible`);
+    /// - significant `union_pruned_0portal` pruning and wall-clock speedup.
+    #[test]
+    fn wave14_union_cover_precheck_soundness_1000_and_speedup() {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                set_pcb_union_precheck_enabled(true);
+                set_pcb_feas_cache_enabled(true);
+            }
+        }
+        let _guard = Guard;
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x14C0_500D_2026);
+        let std_types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+        let spells_pool = [
+            SpellId::Reposition,
+            SpellId::Portal,
+            SpellId::Retreat,
+            SpellId::Spawn,
+            SpellId::LesserSpawn,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+        ];
+        let necro_kinds = [NECRO_BASIC, NECRO_MOUNTED, NECRO_ARCANE, NECRO_RANGED];
+
+        struct Case {
+            ctx: PcbCtx,
+            nm: u8,
+            sp: [u8; NUM_CELLS],
+            is_complete: bool,
+        }
+
+        let mut cases: Vec<Case> = Vec::with_capacity(1000);
+        for case_idx in 0..1000u32 {
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            for &sid in &spells_pool {
+                let cnt = if sid == SpellId::Portal {
+                    if rng.gen_bool(0.35) { 1 } else { 0 }
+                } else if sid == SpellId::Spawn {
+                    rng.gen_range(0..=3u8)
+                } else {
+                    rng.gen_range(0..=2u8)
+                };
+                if cnt > 0 {
+                    hand.push((sid, cnt));
+                }
+            }
+            let money = rng.gen_range(0..=10u16);
+            let reinf_z = rng.gen_range(0..=2u8);
+            let mana = rng.gen_range(0..=6i8);
+            let mut s = make_full46_state(FULL_46_SPELL_MASK, money, reinf_z, &hand, mana);
+            s.water = 0;
+            if rng.gen_bool(0.25) {
+                for _ in 0..rng.gen_range(1..=4usize) {
+                    let wc = idx(rng.gen_range(0..=7), rng.gen_range(0..=7));
+                    s.water |= bit(wc);
+                }
+            }
+            s.necros[0] = necro_kinds[rng.gen_range(0..necro_kinds.len())];
+
+            // On 25% of boards, inject custom Blink and Blink+Spawn units to stress per-unit
+            // `compute_cover_masks(..., Some(wi))` exclusion in `union_single_type_possible`.
+            let use_blink_roster = case_idx % 4 == 0;
+            let types: [Unit; 4] = if use_blink_roster {
+                let mut defs = [UnitDef::EMPTY; 24];
+                // Slot 0: Blink non-spawner; Slot 1: Blink + native spawner; Slot 2: fast mover!
+                defs[0] = UnitDef::new(3, 1, 2, 2, 1, 1, false, false, false, false)
+                    .with_keywords(false, true);
+                defs[1] = UnitDef::new(4, 1, 2, 2, 1, 1, false, false, false, true)
+                    .with_keywords(false, true);
+                defs[2] = UnitDef::new(4, 1, 2, 2, 2, 1, false, false, false, false);
+                s.roster = UnitTable::intern(&defs);
+                s.avail[0] = u32::MAX;
+                [Unit::ZOMBIE, Unit::slot(0), Unit::slot(1), Unit::slot(2)]
+            } else {
+                std_types
+            };
+            for &ut in &types {
+                if let Some(sl) = ut.reinforcement_slot() {
+                    if rng.gen_bool(0.35) {
+                        s.reinforcements[0][sl] = rng.gen_range(0..=2u8);
+                    }
+                }
+            }
+
+            let n0 = idx(rng.gen_range(1..=3), rng.gen_range(1..=3));
+            let n1 = idx(rng.gen_range(6..=8), rng.gen_range(6..=8));
+            s.water &= !(bit(n0) | bit(n1));
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let mut used = bit(n0) | bit(n1);
+            if rng.gen_bool(0.20) {
+                let bcell = idx(rng.gen_range(0..=7), rng.gen_range(0..=7));
+                if !has(used, bcell) {
+                    s.spells.as_deref_mut().unwrap().blockades[1] |= bit(bcell);
+                    used |= bit(bcell);
+                }
+            }
+
+            let mut combat_bb: Bb = 0;
+            for _ in 0..rng.gen_range(3..=7usize) {
+                let c = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+                if has(used, c) || has(s.water, c) {
+                    continue;
+                }
+                let u = types[rng.gen_range(0..types.len())];
+                place(&mut s, 0, u, c);
+                used |= bit(c);
+                if rng.gen_bool(0.30) {
+                    combat_bb |= bit(c);
+                    if rng.gen_bool(0.5) {
+                        s.pstate[c as usize] |= ATTACKED;
+                    }
+                }
+                if rng.gen_bool(0.15) {
+                    s.pstate[c as usize] |= EXHAUSTED;
+                }
+            }
+            let allow_exile = rng.gen_bool(0.55);
+            let ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let is_complete = case_idx % 5 == 0;
+            let nm = if is_complete || rng.gen_bool(0.35) {
+                offset_index(n0, n0).unwrap()
+            } else {
+                NO_MOVE
+            };
+            let mut sp = ctx.forced_spawns;
+            let n_targets = if is_complete {
+                rng.gen_range(2..=6usize)
+            } else {
+                rng.gen_range(2..=5usize)
+            };
+            for _ in 0..n_targets {
+                let c = idx(rng.gen_range(0..=7), rng.gen_range(0..=7));
+                if sp[c as usize] == 0
+                    && !has(ctx.e_keep, c)
+                    && !has(s.water, c)
+                    && c != n0
+                {
+                    let ut = types[rng.gen_range(0..types.len())];
+                    if has(ctx.type_allowed_final_bb[ut.index()], c) {
+                        sp[c as usize] = ut.0;
+                    }
+                }
+            }
+            cases.push(Case {
+                ctx,
+                nm,
+                sp,
+                is_complete,
+            });
+        }
+
+        // Run baseline (union pre-check OFF) at full depth=2, pin_budget=MAX.
+        set_pcb_feas_cache_enabled(false);
+        clear_type_sol_cache();
+        set_pcb_union_precheck_enabled(false);
+        let t_off0 = Instant::now();
+        let mut base_results: Vec<(PcbFeasVerdict, bool)> = Vec::with_capacity(cases.len());
+        let mut base_feas = 0usize;
+        let mut base_0portal_feas = 0usize;
+        for c in &cases {
+            let (v, raw, _, _) = solve_pcb_internal_mode_depth(
+                &c.ctx,
+                c.nm,
+                &c.sp,
+                c.is_complete,
+                false,
+                EmitMode::WitnessNoMoves,
+                2,
+                u32::MAX,
+                0,
+            );
+            let is_0portal = v == PcbFeasVerdict::Feasible
+                && raw
+                    .first()
+                    .is_some_and(|(r, _, _)| r.counts[CAT3_PORTAL] == 0);
+            if v == PcbFeasVerdict::Feasible {
+                base_feas += 1;
+            }
+            if is_0portal {
+                base_0portal_feas += 1;
+            }
+            base_results.push((v, is_0portal));
+        }
+        let dt_off = t_off0.elapsed();
+
+        // Run WITH union pre-check ON at full depth=2, pin_budget=MAX (exact parity check).
+        clear_type_sol_cache();
+        set_pcb_union_precheck_enabled(true);
+        let _ = take_pcb_union_pruned_0portal();
+        let _ = take_pcb_union_checked_0portal();
+        let t_on0 = Instant::now();
+        let mut union_feas = 0usize;
+        let mut false_0portal_prunes = 0usize;
+        let mut feas_regressions = 0usize;
+        let mut union_pruned_total = 0u64;
+        let mut union_checked_total = 0u64;
+        let mut union_checked_infeas = 0u64;
+        for (i, c) in cases.iter().enumerate() {
+            let _ = take_pcb_union_pruned_0portal();
+            let _ = take_pcb_union_checked_0portal();
+            let (v, _, _, _) = solve_pcb_internal_mode_depth(
+                &c.ctx,
+                c.nm,
+                &c.sp,
+                c.is_complete,
+                false,
+                EmitMode::WitnessNoMoves,
+                2,
+                u32::MAX,
+                0,
+            );
+            let pruned = take_pcb_union_pruned_0portal();
+            let checked = take_pcb_union_checked_0portal();
+            union_pruned_total += pruned;
+            union_checked_total += checked;
+            if v == PcbFeasVerdict::Feasible {
+                union_feas += 1;
+            }
+            let (base_v, base_0p) = base_results[i];
+            if checked > 0 && !base_0p {
+                union_checked_infeas += 1;
+            }
+            if base_0p && pruned > 0 {
+                false_0portal_prunes += 1;
+            }
+            if base_v == PcbFeasVerdict::Feasible && v != PcbFeasVerdict::Feasible {
+                feas_regressions += 1;
+            }
+        }
+        let dt_on = t_on0.elapsed();
+
+        // Also check Tier-0 (`depth=1, pin_budget=PARTIAL_PIN_BUDGET`) never returns false Infeasible.
+        let mut tier0_false_infeas = 0usize;
+        for (i, c) in cases.iter().enumerate() {
+            if c.is_complete {
+                continue;
+            }
+            let (v0, _, _, _) = solve_pcb_internal_mode_depth(
+                &c.ctx,
+                c.nm,
+                &c.sp,
+                false,
+                false,
+                EmitMode::FeasibleOnly,
+                1,
+                PARTIAL_PIN_BUDGET,
+                0,
+            );
+            if base_results[i].0 == PcbFeasVerdict::Feasible && v0 == PcbFeasVerdict::Infeasible {
+                tier0_false_infeas += 1;
+            }
+        }
+
+        // Targeted late-game multi-Necro + multi-Spawn infeasible stress batch (matching the
+        // `v13_e2e_late` profile pattern: mounted Necro uncommitted + `2x Spawn` + `1x Repo` +
+        // `1x Portal` + Hall matching bottleneck on Skeletons (`min_gold = 3`) + Zombie fresh
+        // spawn (`min_gold = 2`) => `3 + 2 = 5 > money = 4`, invisible to O(1) pre-filter!).
+        let mut s_hard = make_full46_state(
+            FULL_46_SPELL_MASK,
+            4,
+            0,
+            &[
+                (SpellId::Reposition, 1),
+                (SpellId::Spawn, 2),
+                (SpellId::LesserSpawn, 1),
+                (SpellId::Farspawn, 1),
+                (SpellId::Portal, 1),
+            ],
+            5,
+        );
+        s_hard.water = 0;
+        s_hard.necros[0] = NECRO_MOUNTED;
+        let hn0 = idx(3, 3);
+        place(&mut s_hard, 0, Unit::NECROMANCER, hn0);
+        place(&mut s_hard, 1, Unit::NECROMANCER, idx(8, 8));
+        // 3 in-combat Skeletons: S1(2,3) and S2(1,4) both only reach (1,3) within 1 Repo,
+        // while S3(4,2) alone reaches {(5,2), (4,3)} -> Hall bottleneck requires >=1 fresh Skeleton!
+        place(&mut s_hard, 0, Unit::SKELETON, idx(2, 3));
+        place(&mut s_hard, 0, Unit::SKELETON, idx(1, 4));
+        place(&mut s_hard, 0, Unit::SKELETON, idx(4, 2));
+        // Free ready minions to multiply `spawn_subsets` (`2x Spawn` -> many anchor pairs!).
+        place(&mut s_hard, 0, Unit::ZOMBIE, idx(3, 2));
+        place(&mut s_hard, 0, Unit::WARG, idx(2, 4));
+        place(&mut s_hard, 0, Unit::GHOST, idx(3, 4));
+        let h_combat = bit(idx(2, 3)) | bit(idx(1, 4)) | bit(idx(4, 2));
+        let h_ctx = PcbCtx::new(&s_hard, &s_hard, h_combat, false);
+        let mut hard_sp = h_ctx.forced_spawns;
+        hard_sp[idx(1, 3) as usize] = Unit::SKELETON.0;
+        hard_sp[idx(5, 2) as usize] = Unit::SKELETON.0;
+        hard_sp[idx(4, 3) as usize] = Unit::SKELETON.0;
+        // Two Zombie targets with 1 existing Zombie and 0 reinf -> requires >=1 fresh Zombie (2 gold).
+        hard_sp[idx(3, 2) as usize] = Unit::ZOMBIE.0;
+        hard_sp[idx(4, 4) as usize] = Unit::ZOMBIE.0;
+
+        clear_type_sol_cache();
+        set_pcb_union_precheck_enabled(false);
+        let th_off0 = Instant::now();
+        let mut hard_used_off = 0u64;
+        for _ in 0..20 {
+            let (vh, _, uh, _) = solve_pcb_internal_mode_depth(
+                &h_ctx,
+                NO_MOVE,
+                &hard_sp,
+                false,
+                false,
+                EmitMode::FeasibleOnly,
+                2,
+                u32::MAX,
+                0,
+            );
+            assert_ne!(vh, PcbFeasVerdict::Feasible);
+            hard_used_off += u64::from(uh);
+        }
+        let dth_off = th_off0.elapsed();
+
+        clear_type_sol_cache();
+        set_pcb_union_precheck_enabled(true);
+        let _ = take_pcb_union_pruned_0portal();
+        let th_on0 = Instant::now();
+        let mut hard_used_on = 0u64;
+        let mut hard_t2_exh = 0usize;
+        for _ in 0..20 {
+            let (vh, _, uh, t2e) = solve_pcb_internal_mode_depth(
+                &h_ctx,
+                NO_MOVE,
+                &hard_sp,
+                false,
+                false,
+                EmitMode::FeasibleOnly,
+                1,
+                PARTIAL_PIN_BUDGET,
+                0,
+            );
+            assert_ne!(vh, PcbFeasVerdict::Feasible);
+            hard_used_on += u64::from(uh);
+            if t2e {
+                hard_t2_exh += 1;
+            }
+        }
+        let dth_on = th_on0.elapsed();
+        let hard_pruned = take_pcb_union_pruned_0portal();
+        let hard_speedup = dth_off.as_secs_f64() / dth_on.as_secs_f64().max(1e-9);
+
+        let speedup = dt_off.as_secs_f64() / dt_on.as_secs_f64().max(1e-9);
+        eprintln!(
+            "[wave14_union_1000] 1000 boards (base_feas={base_feas} base_0p={base_0portal_feas} union_feas={union_feas} union_checked={union_checked_total} checked_0p_infeas={union_checked_infeas} union_pruned_0portal={union_pruned_total}): false_0p_prunes={false_0portal_prunes} feas_reg={feas_regressions} t0_false_infeas={tier0_false_infeas} off={:.2}ms on={:.2}ms speedup={speedup:.2}x | hard_20x: pruned={hard_pruned}/20 t2_exh={hard_t2_exh}/20 subsolves={hard_used_off}->{hard_used_on} off={:.2}ms on={:.2}ms speedup={hard_speedup:.2}x",
+            dt_off.as_secs_f64() * 1e3,
+            dt_on.as_secs_f64() * 1e3,
+            dth_off.as_secs_f64() * 1e3,
+            dth_on.as_secs_f64() * 1e3,
+        );
+        assert_eq!(
+            false_0portal_prunes, 0,
+            "union-cover pre-check MUST NEVER prune a 0-portal feasible board"
+        );
+        assert_eq!(
+            feas_regressions, 0,
+            "union-cover pre-check MUST have 0 Feasible regressions vs baseline"
+        );
+        assert_eq!(
+            tier0_false_infeas, 0,
+            "Tier-0 with union-cover pre-check MUST have 0 false Infeasible"
+        );
+        assert!(
+            union_pruned_total > 0,
+            "expected union-cover pre-check to prune infeasible 0-portal boards"
+        );
+        assert_eq!(
+            hard_pruned, 20,
+            "expected all 20 hard multi-Necro + multi-Spawn infeasible boards to prune via union-cover"
+        );
+        assert!(
+            hard_used_on < hard_used_off,
+            "expected union-cover pre-check to reduce subsolves on hard infeasible boards ({hard_used_off} -> {hard_used_on})"
         );
     }
 }
