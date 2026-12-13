@@ -27,7 +27,7 @@ use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::env::{self, var as env_var};
-use std::hash::BuildHasherDefault;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::iter::once;
 use std::mem::{self, align_of, replace, size_of, take, MaybeUninit};
 use std::ops::{Index, IndexMut, Range};
@@ -55,7 +55,9 @@ use crate::game::{
 use crate::legal::{check_exile_with_end, Edits};
 use crate::lview::{NET_SLOTS, NET_SLOTS_V46};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
-use crate::pcb::{pcb_feasible_cached_lookup, PcbFeasVerdict, NUM_CAT3};
+use crate::pcb::{
+    pcb_feasible_cached_lookup, pcb_witness_completion_steps, PcbFeasVerdict, NUM_CAT3,
+};
 use crate::sat::Fix;
 use crate::spells::{
     DurCast, EnemyDisp, SpellColdState, SpellId, SpellTurnSpec, TerrainOp, MAX_CS_TERRAIN_OPS,
@@ -71,7 +73,7 @@ use crate::steps::{
     apply_noncombat_moves_on_fc_post, attack_part_fast, cand_log, combat_core_masks, defer_level,
     exact_budget, exact_realize, exact_realize_exile, in_rooted_exact_guard, recycle_wits,
     take_refute_core, take_undecided, thread_exact_counts, turn_actions, use_pcb_for,
-    witness_is_pending, Exact,
+    witness_is_pending, Exact, FxHasher,
     Known, NodeOptCtx, OptList, PooledState, RootedExactGuard, SparseOut, Stage, StepState,
     CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, CS_NORMALIZE_CHOICE, CS_RELOCATE_BASE_CHOICE,
     END_DUR_BLOCKADE_CHOICE, END_DUR_DONE_CHOICE, END_DUR_DOOM_CHOICE, END_DUR_DRAIN_CHOICE,
@@ -421,6 +423,141 @@ impl PcbNodeKey {
         }
         true
     }
+
+    /// Derive the child `PcbNodeKey` for a non-DONE `Stage::PostCombatBoard` option `(choice, cell)`.
+    #[inline]
+    pub fn with_option(&self, choice: u8, cell: u8) -> Option<Self> {
+        if self.pcb_done != 0 || choice == PCB_DONE_CHOICE {
+            return None;
+        }
+        let mut out = *self;
+        if choice >= PCB_NECRO_BASE_CHOICE {
+            let k = choice - PCB_NECRO_BASE_CHOICE;
+            if (k as usize) >= N_OFFSETS {
+                return None;
+            }
+            out.necro_move = k;
+            Some(out)
+        } else if (1..NUM_UNITS as u8).contains(&choice) && (cell as usize) < NUM_CELLS {
+            out.mask |= bit(cell);
+            out.spawns[cell as usize] = choice;
+            Some(out)
+        } else {
+            None
+        }
+    }
+}
+
+/// Exact structural 128-bit hash of a non-Pareto `PostCombatBoard`/`EndDurations`/`CardSettlement`
+/// `StepState` used in `take_mode` to prune cross-branch symmetric subtrees whose completions are
+/// already exhausted in `taken_pos`.
+fn joint_taken_state_key(st: &StepState, ply_dedup: bool) -> Option<u128> {
+    if !matches!(
+        st.stage,
+        Stage::PostCombatBoard | Stage::EndDurations | Stage::CardSettlement
+    ) || st.combat_pareto.is_some()
+        || st.pcb_pareto.is_some()
+    {
+        return None;
+    }
+    let post = st.post.as_deref()?;
+    let post_k = if ply_dedup {
+        post.pos_key()
+    } else {
+        post.key()
+    };
+    let mut h1 = FxHasher::default();
+    let mut h2 = FxHasher::default();
+    0xA5A5_5A5A_1357_9BDFu64.hash(&mut h1);
+    0x5A5A_A5A5_2468_ACE0u64.hash(&mut h2);
+    post_k.hash(&mut h1);
+    post_k.rotate_left(37).hash(&mut h2);
+    if let Some(sp) = post.spells.as_deref() {
+        (sp.mana, sp.inf_mana, sp.mana_drains, sp.repeat_spell).hash(&mut h1);
+        (sp.mana, sp.inf_mana, sp.mana_drains, sp.repeat_spell).hash(&mut h2);
+        sp.terrains.hash(&mut h1);
+        sp.terrains.hash(&mut h2);
+        sp.blockades.hash(&mut h1);
+        sp.cold.deck_seed.hash(&mut h1);
+        sp.cold.deck_counts.hash(&mut h1);
+        sp.cold.hands[0].hash(&mut h1);
+        sp.cold.hands[0].hash(&mut h2);
+        sp.cold.pub_spent.hash(&mut h2);
+        if let Some((a, b)) = sp.cold.offered {
+            (a as u8, b as u8).hash(&mut h1);
+        }
+    }
+    let stage_byte = match st.stage {
+        Stage::PostCombatBoard => 1u8,
+        Stage::EndDurations => 2u8,
+        Stage::CardSettlement => 3u8,
+        _ => return None,
+    };
+    (stage_byte, st.flipped, st.spell_phase, st.pcb_necro_move()).hash(&mut h1);
+    (st.pcb_necro_move(), st.spell_phase, st.flipped, stage_byte).hash(&mut h2);
+    st.spec.spawns.hash(&mut h1);
+    st.spec.spawns.hash(&mut h2);
+    st.spec.spells.hash(&mut h1);
+    st.spec.spells.hash(&mut h2);
+    if let Some(cs) = st.cs_state.as_deref() {
+        cs.combat_units_alive.hash(&mut h1);
+        cs.used_chippers.hash(&mut h1);
+        cs.cs_tf_alt_mask.hash(&mut h1);
+        cs.end_tf_alt_mask.hash(&mut h1);
+        cs.hook_f2_eligible.hash(&mut h1);
+        cs.terr_alt_committed.hash(&mut h1);
+        cs.combat_n_disps.hash(&mut h1);
+        cs.combat_cat2a_fixed.hash(&mut h1);
+        cs.combat_repeat_fixed.hash(&mut h1);
+        cs.combat_delta_after_no_well.hash(&mut h1);
+        cs.combat_delta_after_with_well.hash(&mut h1);
+        cs.pcb_retreated_orig_bb.hash(&mut h1);
+        cs.pcb_retreated_orig_bb.hash(&mut h2);
+    }
+    if let Some(ctx) = st.pcb_ctx.as_deref() {
+        (
+            ctx.e_keep,
+            ctx.blockades,
+            ctx.necro_orig,
+            ctx.necro_pos,
+            ctx.necro_in_combat,
+            ctx.allow_exile,
+            ctx.allow_spawn,
+            ctx.spawn_locked,
+            ctx.money_0,
+            ctx.forced_necro_move,
+        )
+            .hash(&mut h1);
+        ctx.reinf_0.hash(&mut h1);
+        (
+            ctx.budget.c_repo,
+            ctx.budget.c_portal,
+            ctx.budget.c_retreat,
+            ctx.budget.c_spawn,
+            ctx.budget.c_lesser,
+            ctx.budget.c_far,
+            ctx.budget.c_raise,
+            ctx.budget.phi_budget,
+        )
+            .hash(&mut h1);
+        ctx.forced_spawns.hash(&mut h2);
+        ctx.units.len().hash(&mut h2);
+        for u in &ctx.units {
+            (
+                u.pos,
+                u.utype.0,
+                u.is_necro,
+                u.in_combat,
+                u.forced_stay,
+                u.exhausted,
+                u.attacked,
+                u.can_move,
+                u.reach_0,
+            )
+                .hash(&mut h2);
+        }
+    }
+    Some((u128::from(h1.finish()) << 64) | u128::from(h2.finish()))
 }
 
 /// Exact Wave-2 attribution test: does PCB-keyed descendant `desc` belong to kid `(choice, cell)`
@@ -3564,6 +3701,12 @@ pub struct Lattice {
     /// non-DONE) `(choice, cell)` options for `Stage::PostCombatBoard` downward-monotone pruning
     /// (kept out of `LNode` for zero memory overhead on non-PCB nodes).
     pcb_exact_infeas: HashMap<u32, PcbInfeasSet, FxBuild>,
+    /// Structural hashes of `PostCombatBoard`/`EndDurations`/`CardSettlement` states completely
+    /// exhausted by `take()` in `take_mode`, so symmetric `Moves` prefixes prune immediately.
+    taken_joint_states: HashSet<u128, FxBuild>,
+    /// Structural hashes of `PostCombatBoard` states whose direct `PCB_DONE_CHOICE -> Sink` was
+    /// already taken in `take_mode`.
+    taken_pcb_done: HashSet<u128, FxBuild>,
     /// Spell Era (`spells_enabled`) sub-DAG keys for `EndDurations`/`CardSettlement`/`Sink` nodes.
     spell_keys: Vec<SpellNodeKey>,
     /// Per-node index into `spell_keys` (kept out of `LNode` so `size_of::<LNode>() <= 288`).
@@ -6978,6 +7121,8 @@ impl Lattice {
             pcb_index: HashMap::default(),
             pcb_touched_by_core: HashMap::default(),
             pcb_exact_infeas: HashMap::default(),
+            taken_joint_states: HashSet::default(),
+            taken_pcb_done: HashSet::default(),
             spell_keys: Vec::new(),
             spell_key_of: HashMap::default(),
             spell_index: HashMap::default(),
@@ -11386,6 +11531,28 @@ impl Lattice {
             self.taken_pos.insert((k, st.flipped));
             self.taken_any = true;
             self.stats.taken += 1;
+            if self.take_mode && self.use_pcb {
+                let mut done_parents: Vec<u32> = Vec::new();
+                for &(p, ki) in &self.nodes[n as usize].parents {
+                    let pn = &self.nodes[p as usize];
+                    if pn.stage == Stage::PostCombatBoard
+                        && pn.st.is_some()
+                        && pn
+                            .kids
+                            .get(ki as usize)
+                            .is_some_and(|kid| kid.choice == PCB_DONE_CHOICE)
+                    {
+                        done_parents.push(p);
+                    }
+                }
+                for p in done_parents {
+                    if let Some(jk) =
+                        joint_taken_state_key(self.nodes[p as usize].state(), ply_dedup)
+                    {
+                        self.taken_pcb_done.insert(jk);
+                    }
+                }
+            }
             // If this sink was just visited on the descent that returned it and
             // no stats cache has read any log entry since it was touched (so no
             // earlier VlDownC for this `tpos` can ever fire), pop it cleanly from
@@ -11606,6 +11773,7 @@ impl Lattice {
                     }
                 }
                 let was_taken = self.taking
+                    || self.taken_nodes.contains(&x)
                     || (self.taken_any
                         && self.nodes[x as usize].kind == Kind::Inner
                         && self.nodes[x as usize].kids.iter().any(|k| {
@@ -11627,6 +11795,21 @@ impl Lattice {
                     // Taken, not infeasible: no nogood; still walkable by
                     // `path_to` (inner nodes only -- the target sink ends a path).
                     self.taken_nodes.insert(x);
+                    if self.take_mode && self.nodes[x as usize].prepared {
+                        let nd = &self.nodes[x as usize];
+                        if nd.st.is_some()
+                            && matches!(
+                                nd.stage,
+                                Stage::PostCombatBoard
+                                    | Stage::EndDurations
+                                    | Stage::CardSettlement
+                            )
+                        {
+                            if let Some(jk) = joint_taken_state_key(nd.state(), self.ply_dedup) {
+                                self.taken_joint_states.insert(jk);
+                            }
+                        }
+                    }
                 }
                 // No completion: every node including these commitments is dead.
                 let self_undecided =
@@ -15918,7 +16101,7 @@ impl Lattice {
                         self.give_up_follow(n, cur);
                         return Ok(Need::Dead);
                     }
-                    let r = self.follow_kid(n, c_puct)?;
+                    let r = self.follow_kid_inner(n, c_puct, cur.fev[6], cur.fev[7])?;
                     cur.fev[FEV.with(|c| c.get()) as usize] += 1;
                     r
                 } else {
@@ -15996,10 +16179,52 @@ impl Lattice {
     ///   `Undecided`/`Unknown`); falls back to `self.select(n, c_puct)` on `Unknown`.
     /// Returns `Ok(None)` when all live kids are proven infeasible.
     /// In the spawn phase (moves all decided), picks by PUCT (with spawn MRV in take mode).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn follow_kid(&mut self, n: u32, c_puct: f32) -> Result<Option<usize>> {
+        self.follow_kid_inner(n, c_puct, 0, 0)
+    }
+
+    fn follow_kid_inner(
+        &mut self,
+        n: u32,
+        c_puct: f32,
+        backtracks: u32,
+        taken_hits: u32,
+    ) -> Result<Option<usize>> {
         let stage = self.nodes[n as usize].stage;
         if stage == Stage::PostCombatBoard {
             FEV.with(|c| c.set(4));
+            let mut any_taken_drop = false;
+            if self.take_mode
+                && (!self.taken_joint_states.is_empty() || !self.taken_pcb_done.is_empty())
+            {
+                self.ensure_state(n);
+                if let Some(jk) =
+                    joint_taken_state_key(self.nodes[n as usize].state(), self.ply_dedup)
+                {
+                    if self.taken_joint_states.contains(&jk) {
+                        self.taken_nodes.insert(n);
+                        self.no_nogood = Some(n);
+                        return Ok(None);
+                    }
+                    if self.taken_pcb_done.contains(&jk) {
+                        if let Some(done_k) = self.nodes[n as usize]
+                            .kids
+                            .iter()
+                            .position(|kid| !kid.dead && kid.choice == PCB_DONE_CHOICE)
+                        {
+                            any_taken_drop = true;
+                            let mut stack = Vec::new();
+                            self.drop_kid(n, done_k, &mut stack);
+                            if !stack.is_empty() {
+                                self.taken_nodes.insert(n);
+                                self.no_nogood = Some(n);
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+            }
             // Prefer any live `PCB_DONE_CHOICE` immediately so follow mode exits
             // `PostCombatBoard` in 1 step toward a valid turn completion (0 backtracks,
             // 0 `PostCombatBoard` follow give-ups).
@@ -16011,6 +16236,92 @@ impl Lattice {
                 return Ok(Some(done_k));
             }
             self.ensure_state(n);
+            let p_key = self.nodes[n as usize].key;
+            let p_cs_id = self.nodes[n as usize].cs_id;
+            let p_pk_opt = self.node_pcb_key(n);
+
+            // When `PCB_DONE_CHOICE` is not offered (incomplete post-combat board: Necromancer
+            // move and/or existing minions still uncommitted), follow a concrete witness plan's
+            // completion steps (`necro_final` -> uncommitted existing units) directly to
+            // `PCB_DONE_CHOICE` instead of chasing high-prior fresh spawns into dead subtrees.
+            let has_done_option = self.nodes[n as usize]
+                .kids
+                .iter()
+                .any(|kid| kid.choice == PCB_DONE_CHOICE);
+            if !has_done_option && backtracks >= 1 {
+                let witness_steps = {
+                    let st = self.nodes[n as usize].state();
+                    st.pcb_ctx.as_deref().and_then(|ctx| {
+                        pcb_witness_completion_steps(ctx, st.pcb_necro_move(), &st.spec.spawns)
+                            .map(|(nd, uc)| (ctx.necro_orig, nd, uc))
+                    })
+                };
+                if let Some((n_orig, necro_dst, uncomm)) = witness_steps {
+                    let mut stack = Vec::new();
+                    let mut cand_pairs: Vec<(u8, u8)> = Vec::with_capacity(1 + uncomm.len());
+                    if let Some(nd) = necro_dst {
+                        if n_orig != NO_CELL {
+                            if let Some(off) = offset_index(n_orig, nd) {
+                                cand_pairs.push((PCB_NECRO_BASE_CHOICE + off, n_orig));
+                            }
+                        }
+                    }
+                    cand_pairs.extend_from_slice(&uncomm);
+                    for (ch, cell) in cand_pairs {
+                        let Some(k) = self.nodes[n as usize]
+                            .kids
+                            .iter()
+                            .position(|kid| !kid.dead && kid.choice == ch && kid.cell == cell)
+                        else {
+                            continue;
+                        };
+                        let kid = self.nodes[n as usize].kids[k];
+                        if kid.node != NONE {
+                            if self.nodes[kid.node as usize].kind == Kind::Dead {
+                                if self.take_mode && self.taken_nodes.contains(&kid.node) {
+                                    any_taken_drop = true;
+                                }
+                                stack.clear();
+                                self.drop_kid(n, k, &mut stack);
+                                if !stack.is_empty() {
+                                    if any_taken_drop {
+                                        self.taken_nodes.insert(n);
+                                    }
+                                    self.no_nogood = Some(n);
+                                    return Ok(None);
+                                }
+                                continue;
+                            }
+                            return Ok(Some(k));
+                        }
+                        if let Some(p_pk) = p_pk_opt {
+                            if let Some(child_pk) = p_pk.with_option(ch, cell) {
+                                if let Some(eid) =
+                                    self.get_joint_node(&p_key, p_cs_id, Some(&child_pk), None)
+                                {
+                                    if self.nodes[eid as usize].kind == Kind::Dead {
+                                        if self.take_mode && self.taken_nodes.contains(&eid) {
+                                            any_taken_drop = true;
+                                        }
+                                        stack.clear();
+                                        self.drop_kid(n, k, &mut stack);
+                                        if !stack.is_empty() {
+                                            if any_taken_drop {
+                                                self.taken_nodes.insert(n);
+                                            }
+                                            self.no_nogood = Some(n);
+                                            return Ok(None);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(Some(k));
+                    }
+                }
+            }
+
             let mut live: Vec<usize> = self.nodes[n as usize]
                 .kids
                 .iter()
@@ -16018,14 +16329,26 @@ impl Lattice {
                 .filter_map(|(k, kid)| (!kid.dead).then_some(k))
                 .collect();
             if live.is_empty() {
+                if any_taken_drop {
+                    self.taken_nodes.insert(n);
+                }
                 self.no_nogood = Some(n);
                 return Ok(None);
             }
-            live.sort_unstable_by(|&a, &b| {
-                let ka = &self.nodes[n as usize].kids[a];
-                let kb = &self.nodes[n as usize].kids[b];
-                kb.logp.total_cmp(&ka.logp).then_with(|| a.cmp(&b))
-            });
+            if self.take_mode && taken_hits >= 2 {
+                // Escape already-taken high-prior cone in heavily widened take-mode lattices.
+                live.sort_unstable_by(|&a, &b| {
+                    let ka = &self.nodes[n as usize].kids[a];
+                    let kb = &self.nodes[n as usize].kids[b];
+                    ka.logp.total_cmp(&kb.logp).then_with(|| a.cmp(&b))
+                });
+            } else {
+                live.sort_unstable_by(|&a, &b| {
+                    let ka = &self.nodes[n as usize].kids[a];
+                    let kb = &self.nodes[n as usize].kids[b];
+                    kb.logp.total_cmp(&ka.logp).then_with(|| a.cmp(&b))
+                });
+            }
             let p_pcb_info = self.nodes[n as usize]
                 .state()
                 .pcb_ctx
@@ -16037,10 +16360,49 @@ impl Lattice {
                 if kid.dead {
                     continue;
                 }
-                if kid.choice == PCB_DONE_CHOICE
-                    || (kid.node != NONE && self.nodes[kid.node as usize].kind != Kind::Dead)
-                {
+                if kid.choice == PCB_DONE_CHOICE {
                     return Ok(Some(k));
+                }
+                if kid.node != NONE {
+                    if self.nodes[kid.node as usize].kind != Kind::Dead {
+                        return Ok(Some(k));
+                    }
+                    if self.take_mode && self.taken_nodes.contains(&kid.node) {
+                        any_taken_drop = true;
+                    }
+                    stack.clear();
+                    self.drop_kid(n, k, &mut stack);
+                    if !stack.is_empty() {
+                        if any_taken_drop {
+                            self.taken_nodes.insert(n);
+                        }
+                        self.no_nogood = Some(n);
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                if let Some(p_pk) = p_pk_opt {
+                    if let Some(child_pk) = p_pk.with_option(kid.choice, kid.cell) {
+                        if let Some(eid) =
+                            self.get_joint_node(&p_key, p_cs_id, Some(&child_pk), None)
+                        {
+                            if self.nodes[eid as usize].kind == Kind::Dead {
+                                if self.take_mode && self.taken_nodes.contains(&eid) {
+                                    any_taken_drop = true;
+                                }
+                                stack.clear();
+                                self.drop_kid(n, k, &mut stack);
+                                if !stack.is_empty() {
+                                    if any_taken_drop {
+                                        self.taken_nodes.insert(n);
+                                    }
+                                    self.no_nogood = Some(n);
+                                    return Ok(None);
+                                }
+                                continue;
+                            }
+                        }
+                    }
                 }
                 if let Some((ctx_id, p_nm)) = p_pcb_info {
                     if self.is_pcb_known_infeasible(n, ctx_id, p_nm, kid.choice, kid.cell) {
@@ -16049,6 +16411,9 @@ impl Lattice {
                         stack.clear();
                         self.drop_kid(n, k, &mut stack);
                         if !stack.is_empty() {
+                            if any_taken_drop {
+                                self.taken_nodes.insert(n);
+                            }
                             self.no_nogood = Some(n);
                             return Ok(None);
                         }
@@ -16073,9 +16438,15 @@ impl Lattice {
                 stack.clear();
                 self.drop_kid(n, k, &mut stack);
                 if !stack.is_empty() {
+                    if any_taken_drop {
+                        self.taken_nodes.insert(n);
+                    }
                     self.no_nogood = Some(n);
                     return Ok(None);
                 }
+            }
+            if any_taken_drop {
+                self.taken_nodes.insert(n);
             }
             self.no_nogood = Some(n);
             return Ok(None);
@@ -16090,6 +16461,21 @@ impl Lattice {
                 | Stage::CardSettlement
         ) {
             FEV.with(|c| c.set(4));
+            if self.take_mode
+                && !self.taken_joint_states.is_empty()
+                && matches!(stage, Stage::EndDurations | Stage::CardSettlement)
+            {
+                self.ensure_state(n);
+                if let Some(jk) =
+                    joint_taken_state_key(self.nodes[n as usize].state(), self.ply_dedup)
+                {
+                    if self.taken_joint_states.contains(&jk) {
+                        self.taken_nodes.insert(n);
+                        self.no_nogood = Some(n);
+                        return Ok(None);
+                    }
+                }
+            }
             // Prefer any live stage-exit `DONE` choice immediately on spell joint stages
             // (`CombatSpells`, `EndDurations`, `CardSettlement`) so follow mode exits cleanly in
             // 1 step (0 backtracks, 0 `EndDurations`/`CardSettlement` follow give-ups), falling
@@ -16107,6 +16493,26 @@ impl Lattice {
                     .position(|kid| !kid.dead && kid.choice == dc)
                 {
                     return Ok(Some(done_k));
+                }
+            }
+            if self.take_mode
+                && taken_hits >= 2
+                && matches!(
+                    stage,
+                    Stage::CombatSpells | Stage::EndDurations | Stage::CardSettlement
+                )
+            {
+                if let Some(k) = self.nodes[n as usize]
+                    .kids
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, kid)| !kid.dead && kid.node == NONE)
+                    .min_by(|(a, ka), (b, kb)| {
+                        ka.logp.total_cmp(&kb.logp).then_with(|| a.cmp(b))
+                    })
+                    .map(|(k, _)| k)
+                {
+                    return Ok(Some(k));
                 }
             }
             if self.take_mode && stage == Stage::Spawns && follow_exclude() {
@@ -33692,16 +34098,19 @@ mod final_15m_regression_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        child_compute, pcb_kid_matches_key, prep_compute, project_nogood_key_from_fixes,
-        set_spawn_inherit_tl, Cursor, ExpandOut, Key, Kind, Lattice, Need, Rooted, RootedParams,
-        ValueOut, DEATH_CAUSE, NONE, PCB_MONOTONE_PRUNED, TDEAD_BIT, TEXP_BIT, TKEPT_BIT,
-        TL_FOLLOW_GIVEUP,
+        child_compute, joint_taken_state_key, pcb_kid_matches_key, prep_compute,
+        project_nogood_key_from_fixes, set_spawn_inherit_tl, Cursor, ExpandOut, Key, Kind,
+        Lattice, Need, Rooted, RootedParams, ValueOut, DEATH_CAUSE, NONE, PCB_MONOTONE_PRUNED,
+        TDEAD_BIT, TEXP_BIT, TKEPT_BIT, TL_FOLLOW_GIVEUP,
     };
     use crate::bitboard::{bit, has, FULL};
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::legal::disp_tier2_may_help_spec;
     use crate::map::{idx, NUM_CELLS};
-    use crate::pcb::{clear_pcb_feas_cache, pcb_feasible_tri, PcbFeasVerdict};
+    use crate::pcb::{
+        clear_pcb_fast_cache, clear_pcb_feas_cache, pcb_feasible_cached_lookup, pcb_feasible_tri,
+        PcbFeasVerdict,
+    };
     use crate::sat::Fix;
     use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{
@@ -35336,5 +35745,333 @@ mod final_15m_regression_tests {
             }],
         )
         .is_none());
+    }
+
+    /// Regression for `#279` Item 2 (`PostCombatBoard` `follow give-ups`):
+    /// 1. On an incomplete `Stage::PostCombatBoard` node (`!has_done_option`) with adversarial
+    ///    high priors on non-witness spawns, `follow_kid_inner(..., backtracks >= 1, 0)` immediately
+    ///    picks the concrete witness completion step (`necro_final` / uncommitted existing unit)
+    ///    so follow mode reaches `PCB_DONE_CHOICE` cleanly with 0 give-ups.
+    /// 2. O(1) `pcb_index` dead-transposition check drops unlinked kids whose child `PcbNodeKey`
+    ///    is already `Kind::Dead` without allocating dead child nodes or incurring backtracks.
+    #[test]
+    fn follow_kid_post_combat_board_incomplete_witness_and_dead_transposition_zero_giveups() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        let giveup0 = TL_FOLLOW_GIVEUP.with(Cell::get);
+
+        let mut base = MinionsState::with_bid(0);
+        base.spells_enabled = true;
+        base.water = 0;
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.phase = PHASE_ATTACK;
+        base.side = 0;
+        base.spawn_locked = false;
+        base.necros = [NECRO_MOUNTED, NECRO_BASIC];
+        base.money = [6, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 2;
+        base.spells = Some(Box::new(SpellState::empty_hands(
+            FULL_46_SPELL_MASK,
+            false,
+            0x2790_0001,
+        )));
+        let n0 = idx(3, 3);
+        let z0 = idx(3, 4);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[z0 as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let st0 = StepState::begin(&base, 0);
+        let st_pcb = if st0.stage == Stage::Fates {
+            st0.child(TARGET_STAY)
+        } else {
+            st0
+        };
+        assert_eq!(st_pcb.stage, Stage::PostCombatBoard);
+        let mut lat = Lattice::new(st_pcb).unwrap();
+        lat.take_mode = false;
+        assert!(lat.prepare(0).unwrap());
+        let nk = lat.nodes[0].kids.len();
+        assert!(nk >= 6);
+        assert!(
+            !lat.nodes[0].kids.iter().any(|k| k.choice == PCB_DONE_CHOICE),
+            "root PostCombatBoard with uncommitted Necro must not offer PCB_DONE yet"
+        );
+
+        // Give HUGE prior (+10.0) to non-Necro spawns and LOW prior (-5.0) to Necro moves.
+        let mut logits = vec![10.0f32; nk];
+        for (i, kid) in lat.nodes[0].kids.iter().enumerate() {
+            if kid.choice >= PCB_NECRO_BASE_CHOICE {
+                logits[i] = -5.0;
+            }
+        }
+        lat.feed_expand(
+            0,
+            &ExpandOut {
+                logits,
+                values: vec![0.5; nk],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+
+        // With `backtracks == 1`, `follow_kid_inner` must pick the witness Necro completion step
+        // despite -5.0 vs +10.0 priors!
+        let picked = lat.follow_kid_inner(0, 1.5, 1, 0).unwrap().unwrap();
+        assert!(
+            lat.nodes[0].kids[picked].choice >= PCB_NECRO_BASE_CHOICE,
+            "after a backtrack on incomplete PostCombatBoard, follow_kid_inner must pick witness Necro step (got choice={})",
+            lat.nodes[0].kids[picked].choice
+        );
+
+        // Also verify O(1) `pcb_index` dead-transposition drop: create child `c` via `child(0, k)`,
+        // kill `c`, unlink `kids[k].node = NONE` (simulating another parent reaching the same
+        // dead `PcbNodeKey`), and verify `follow_kid_inner` drops `k` in-place with 0 new nodes!
+        let k_probe = lat.nodes[0]
+            .kids
+            .iter()
+            .position(|kid| !kid.dead && kid.choice == Unit::ZOMBIE.0)
+            .expect("must have a Zombie placement kid");
+        let cid = lat.child(0, k_probe).unwrap();
+        assert_eq!(lat.nodes[cid as usize].kind, Kind::Inner);
+        lat.kill(cid).unwrap();
+        assert_eq!(lat.nodes[cid as usize].kind, Kind::Dead);
+        // Re-open `k_probe` as an unlinked kid pointing to the same `PcbNodeKey` now Dead in `pcb_index`.
+        lat.nodes[0].kids[k_probe].dead = false;
+        lat.nodes[0].kids[k_probe].node = NONE;
+        lat.nodes[0].kids[k_probe].logp = 50.0;
+        let nodes_before = lat.nodes.len();
+        let next_pick = lat.follow_kid_inner(0, 1.5, 0, 0).unwrap();
+        assert!(
+            lat.nodes[0].kids[k_probe].dead,
+            "follow_kid_inner must drop unlinked kid whose PcbNodeKey is Kind::Dead in pcb_index"
+        );
+        assert_ne!(next_pick, Some(k_probe));
+        assert_eq!(
+            lat.nodes.len(),
+            nodes_before,
+            "dead pcb_index transposition drop must not allocate new dead nodes"
+        );
+        assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup0);
+    }
+
+    /// Regression for `#279` Item 3 (`23` `PickNecro`-sink `FOLLOW_TAKEN_MAX` give-ups in `take_mode`):
+    /// 1. Taking `PCB_DONE_CHOICE -> Sink` in `take_mode` records the structural state hash in
+    ///    `taken_pcb_done`, so another symmetric `PostCombatBoard` node with the exact same post-combat
+    ///    state drops `PCB_DONE_CHOICE` in-place (0 duplicate `Kind::Sink` arrivals, 0 `fev[7]` hits).
+    /// 2. Exhausting a `PostCombatBoard` node by `take()` records it in `taken_joint_states`, so
+    ///    any symmetric `PostCombatBoard` node immediately exits as `Ok(None)` in `taken_nodes`.
+    /// 3. When `taken_hits >= 2` in `take_mode`, `follow_kid_inner` switches from highest-`logp`
+    ///    to lowest-`logp` live feasible kid to escape the already-taken high-prior cone.
+    #[test]
+    fn follow_kid_take_mode_symmetric_pcb_done_and_exhausted_joint_zero_giveups() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+
+        let mut base = MinionsState::with_bid(0);
+        base.spells_enabled = true;
+        base.water = 0;
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.phase = PHASE_ATTACK;
+        base.side = 0;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.necros = [NECRO_BASIC, NECRO_BASIC];
+        base.money = [4, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 2;
+        base.spells = Some(Box::new(SpellState::empty_hands(
+            FULL_46_SPELL_MASK,
+            false,
+            0x2790_0002,
+        )));
+        let n0 = idx(3, 3);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let st0 = StepState::begin(&base, 0);
+        let st_pcb = if st0.stage == Stage::Fates {
+            st0.child(TARGET_STAY)
+        } else {
+            st0
+        };
+        assert_eq!(st_pcb.stage, Stage::PostCombatBoard);
+        let mut lat = Lattice::new(st_pcb).unwrap();
+        lat.take_mode = true;
+        lat.ply_dedup = true;
+        assert!(lat.prepare(0).unwrap());
+
+        // Step 1: commit Necro stay so `PCB_DONE_CHOICE` is live alongside multiple Zombie spawns.
+        let nm_stay = offset_index(n0, n0).unwrap();
+        let necro_k = lat.nodes[0]
+            .kids
+            .iter()
+            .position(|k| k.choice == PCB_NECRO_BASE_CHOICE + nm_stay)
+            .expect("must have Necro stay kid");
+        let p_id = lat.child(0, necro_k).unwrap();
+        assert_eq!(lat.nodes[p_id as usize].stage, Stage::PostCombatBoard);
+        assert!(lat.prepare(p_id).unwrap());
+        let done_k = lat.nodes[p_id as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.choice == PCB_DONE_CHOICE)
+            .expect("committed-Necro PostCombatBoard must offer PCB_DONE_CHOICE");
+        let nk = lat.nodes[p_id as usize].kids.len();
+        let mut logits = Vec::with_capacity(nk);
+        for i in 0..nk {
+            logits.push(i as f32);
+        }
+        lat.feed_expand(
+            p_id,
+            &ExpandOut {
+                logits,
+                values: vec![0.5; nk],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+
+        // Take the direct `PCB_DONE_CHOICE -> Sink` and verify `taken_pcb_done` captured `p_id`'s key!
+        let jk = joint_taken_state_key(lat.nodes[p_id as usize].state(), lat.ply_dedup)
+            .expect("non-Pareto PostCombatBoard must have structural joint_taken_state_key");
+        let sink_id = lat.child(p_id, done_k).unwrap();
+        assert_eq!(lat.nodes[sink_id as usize].kind, Kind::Sink);
+        let _ = lat.take(sink_id).unwrap();
+        assert!(
+            lat.taken_pcb_done.contains(&jk),
+            "taking direct PCB_DONE -> Sink must record state hash in taken_pcb_done"
+        );
+
+        // Simulate a symmetric branch entering an identical `PostCombatBoard` state with live `PCB_DONE`:
+        // re-enable `done_k` temporarily and verify `follow_kid_inner` drops `done_k` in-place
+        // without returning `Some(done_k)` or creating a duplicate taken `Kind::Sink`!
+        lat.nodes[p_id as usize].kids[done_k].dead = false;
+        lat.nodes[p_id as usize].kids[done_k].node = NONE;
+        let nodes_before = lat.nodes.len();
+        let pick_hi = lat.follow_kid_inner(p_id, 1.5, 0, 0).unwrap().unwrap();
+        assert!(
+            lat.nodes[p_id as usize].kids[done_k].dead,
+            "symmetric PostCombatBoard node must drop already-taken PCB_DONE_CHOICE in-place"
+        );
+        assert_ne!(pick_hi, done_k);
+        assert_eq!(lat.nodes.len(), nodes_before);
+
+        // With `taken_hits >= 2` in `take_mode`, `follow_kid_inner` must pick a lower-`logp`
+        // feasible kid instead of repeating the highest-`logp` cone!
+        let pick_lo = lat.follow_kid_inner(p_id, 1.5, 0, 2).unwrap().unwrap();
+        assert!(
+            lat.nodes[p_id as usize].kids[pick_lo].logp
+                < lat.nodes[p_id as usize].kids[pick_hi].logp,
+            "taken_hits >= 2 must escape high-prior taken cone (lo={} vs hi={})",
+            lat.nodes[p_id as usize].kids[pick_lo].logp,
+            lat.nodes[p_id as usize].kids[pick_hi].logp
+        );
+
+        // Simulate `taken_joint_states` exhaustion: inserting `jk` must immediately return `Ok(None)`
+        // and mark `p_id` in `taken_nodes` without probing any kids!
+        lat.taken_joint_states.insert(jk);
+        assert_eq!(lat.follow_kid_inner(p_id, 1.5, 0, 0).unwrap(), None);
+        assert!(
+            lat.taken_nodes.contains(&p_id),
+            "node pruned by taken_joint_states must be recorded in taken_nodes"
+        );
+    }
+
+    /// Regression for `#279` Item 1 (`settle_with_mode` `lazy_settle`):
+    /// When `lazy_witness()` is active and a `Stage::PostCombatBoard` child already has >= 1
+    /// proven legal option (e.g. `PCB_DONE_CHOICE`) PLUS unvalidated `slow_bb` candidates,
+    /// `spell_child_lazy` / `settle_with_mode` must stop settling immediately WITHOUT eagerly
+    /// solving all `slow_bb` candidates via `pcb_feasible_tri` — while non-lazy `spell_child`
+    /// remains 100% exact.
+    #[test]
+    fn pcb_settle_lazy_early_avoids_slow_bb_probes() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+
+        let mut base = MinionsState::with_bid(0);
+        base.spells_enabled = true;
+        base.water = 0;
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.phase = PHASE_ATTACK;
+        base.side = 0;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.necros = [NECRO_BASIC, NECRO_BASIC];
+        // Give Reposition + LesserSpawn so `cand_by_type` generates a wide `slow_bb` ring of
+        // infeasible 2-step / gold-tight candidates around a single Zombie spawner.
+        base.money = [4, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 1;
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 0x2790_0003);
+        sp.mana = 1;
+        sp.cold_mut().hands[0][SpellId::Reposition.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::LesserSpawn.index()] = 1;
+        base.spells = Some(Box::new(sp));
+        let n0 = idx(3, 3);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let st0 = StepState::begin(&base, 0);
+        let st_pcb = if st0.stage == Stage::Fates {
+            st0.child(TARGET_STAY)
+        } else {
+            st0
+        };
+        assert_eq!(st_pcb.stage, Stage::PostCombatBoard);
+        let nm_stay = offset_index(n0, n0).unwrap();
+        let st_necro = st_pcb.spell_child_pooled(PCB_NECRO_BASE_CHOICE + nm_stay, n0);
+        assert_eq!(st_necro.stage, Stage::PostCombatBoard);
+        // Spawn one Zombie adjacent to Necro (uses the 1 reinforcement; remaining money=4 allows
+        // at most 1 more Zombie, while `Reposition` x2 dilates `cand_by_type` into dozens of
+        // infeasible 2-step hexes since mana=1 can only cast 1 Reposition!).
+        let z_hex = idx(3, 4);
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        let st_lazy = st_necro.spell_child_pooled(Unit::ZOMBIE.0, z_hex);
+        assert!(!st_lazy.invalid);
+        assert_eq!(st_lazy.stage, Stage::PostCombatBoard);
+
+        // Check how many non-adjacent `slow_bb` hexes were eagerly solved into `PCB_FEAS_CACHE`
+        // during `st_necro.spell_child_lazy`: under `lazy_settle`, `settle_with_mode` MUST stop
+        // without solving the 2-step infeasible `slow_bb` candidates!
+        let ctx = st_lazy.pcb_ctx.as_deref().expect("pcb_ctx present");
+        let nm = st_lazy.pcb_necro_move();
+        let mut probed_infeas = 0usize;
+        let mut sp_probe = st_lazy.spec.spawns;
+        for c in 0..NUM_CELLS as u8 {
+            if sp_probe[c as usize] != 0 || c == n0 {
+                continue;
+            }
+            sp_probe[c as usize] = Unit::ZOMBIE.0;
+            if let Some(v) = pcb_feasible_cached_lookup(ctx, nm, &sp_probe, false) {
+                if v != PcbFeasVerdict::Feasible {
+                    probed_infeas += 1;
+                }
+            }
+            sp_probe[c as usize] = 0;
+        }
+        assert_eq!(
+            probed_infeas, 0,
+            "lazy settle_with_mode must NOT eagerly probe infeasible slow_bb candidates (probed={probed_infeas})"
+        );
+
+        // Non-lazy `spell_child` must agree on exact options.
+        let st_exact = st_necro.spell_child(Unit::ZOMBIE.0, z_hex);
+        assert!(!st_exact.invalid);
+        assert_eq!(st_exact.stage, Stage::PostCombatBoard);
+        assert_eq!(st_lazy.spell_options(), st_exact.spell_options());
     }
 }

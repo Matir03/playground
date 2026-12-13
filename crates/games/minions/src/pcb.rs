@@ -2239,50 +2239,68 @@ fn compute_cover_masks(
     let mut m = CoverMasks::default();
     let non_enemy = FULL & !(ctx.e_keep | ctx.blockades);
     let raise_enter = ctx.spawn_enter_bb(Unit::ZOMBIE);
+    let need_adj_grant = ctx.budget.c_lesser > 0;
+    let need_far = ctx.budget.c_far > 0;
+    let need_raise = ctx.budget.c_raise > 0;
 
     for (i, u) in ctx.units.iter().enumerate() {
         if u.exhausted || exclude_unit == Some(i) {
             continue;
         }
         let is_free_spawner = u.native_spawn || ((spawn_grant_mask & (1u128 << i)) != 0);
+        let want_adj_g = need_adj_grant && u.banner_ok && !u.is_necro;
+        let want_far = need_far && u.banner_ok;
+        let want_raise = need_raise && !u.is_necro;
+        if !is_free_spawner && !want_adj_g && !want_far && !want_raise {
+            continue;
+        }
         let fp = fixed_pos[i];
         let reach = if fp != NO_CELL { bit(fp) } else { opt_reach[i] };
         if reach == 0 {
             continue;
         }
 
-        let mut adj: Bb = 0;
-        let mut d2_all: Bb = 0;
-        let mut d2_only: Bb = 0;
-        for c in cells(reach) {
-            let b1 = REACH_BALL[c as usize][1] & !bit(c);
-            let b2 = REACH_BALL[c as usize][2] & !bit(c);
-            adj |= b1;
-            d2_all |= b2;
-            d2_only |= b2 & !REACH_BALL[c as usize][1];
-        }
-        adj &= non_enemy;
-        d2_all &= non_enemy;
-        d2_only &= raise_enter;
+        let adj = if fp != NO_CELL {
+            (REACH_BALL[fp as usize][1] & !bit(fp)) & non_enemy
+        } else {
+            dilate(reach) & non_enemy
+        };
         if is_free_spawner {
             m.free_all |= adj;
             if fp != NO_CELL {
                 m.free_fixed |= adj;
             }
         }
-        if u.banner_ok {
-            if !u.is_necro {
-                m.adj_grant |= adj;
+        if want_adj_g {
+            m.adj_grant |= adj;
+        }
+        if want_far {
+            let mut d2_all: Bb = 0;
+            let mut d2_only: Bb = 0;
+            if fp != NO_CELL {
+                let b2 = REACH_BALL[fp as usize][2] & !bit(fp);
+                d2_all = b2;
+                if want_raise {
+                    d2_only = b2 & !REACH_BALL[fp as usize][1];
+                }
+            } else {
+                for c in cells(reach) {
+                    let b2 = REACH_BALL[c as usize][2] & !bit(c);
+                    d2_all |= b2;
+                    if want_raise {
+                        d2_only |= b2 & !REACH_BALL[c as usize][1];
+                    }
+                }
             }
-            m.far_grant |= d2_all;
-            if !u.is_necro {
-                m.raise_d2 |= d2_only;
+            m.far_grant |= d2_all & non_enemy;
+            if want_raise {
+                m.raise_d2 |= d2_only & raise_enter;
             }
         }
-        if !u.is_necro {
+        if want_raise {
             let pre_adj = (REACH_BALL[u.pos as usize][1] & !bit(u.pos)) & raise_enter;
             m.raise_d1 |= (adj & raise_enter) | pre_adj;
-            if u.banner_ok {
+            if want_far {
                 let pre_d2 =
                     (REACH_BALL[u.pos as usize][2] & !REACH_BALL[u.pos as usize][1]) & raise_enter;
                 m.raise_d2 |= pre_d2;
@@ -2299,22 +2317,25 @@ fn compute_cover_masks(
         let u = &ctx.units[i];
         let is_free_spawner = u.native_spawn || ((spawn_grant_mask & (1u128 << i)) != 0);
         let b1 = (REACH_BALL[ah as usize][1] & !bit(ah)) & non_enemy;
-        let b2 = (REACH_BALL[ah as usize][2] & !bit(ah)) & non_enemy;
-        let b2_only = (REACH_BALL[ah as usize][2] & !REACH_BALL[ah as usize][1]) & raise_enter;
         if is_free_spawner {
             m.free_all |= b1;
             m.free_fixed |= b1;
         }
         if u.banner_ok {
-            if !u.is_necro {
+            if need_adj_grant && !u.is_necro {
                 m.adj_grant |= b1;
             }
-            m.far_grant |= b2;
-            if !u.is_necro {
-                m.raise_d2 |= b2_only;
+            if need_far {
+                let b2 = (REACH_BALL[ah as usize][2] & !bit(ah)) & non_enemy;
+                m.far_grant |= b2;
+                if need_raise && !u.is_necro {
+                    let b2_only =
+                        (REACH_BALL[ah as usize][2] & !REACH_BALL[ah as usize][1]) & raise_enter;
+                    m.raise_d2 |= b2_only;
+                }
             }
         }
-        if !u.is_necro {
+        if need_raise && !u.is_necro {
             m.raise_d1 |= b1 & raise_enter;
         }
     }
@@ -2463,8 +2484,8 @@ impl FreshNeed {
     };
 }
 
-const TYPE_SOL_CACHE_SIZE: usize = 512;
-const TYPE_SOL_CACHE_MASK: usize = TYPE_SOL_CACHE_SIZE - 1;
+const TYPE_SOL_CACHE_SETS: usize = 1024;
+const TYPE_SOL_CACHE_MASK: usize = TYPE_SOL_CACHE_SETS - 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TypeSolKey {
@@ -2534,7 +2555,7 @@ fn hash_type_sol_key(k: &TypeSolKey) -> usize {
 }
 
 thread_local! {
-    static TYPE_SOL_CACHE: RefCell<Vec<Option<(TypeSolKey, Option<TypeSolution>)>>> =
+    static TYPE_SOL_CACHE: RefCell<Vec<[Option<(TypeSolKey, Option<TypeSolution>)>; 2]>> =
         const { RefCell::new(Vec::new()) };
     #[cfg(test)]
     static TYPE_SOL_CACHE_ENABLED: Cell<bool> = const { Cell::new(true) };
@@ -2950,16 +2971,21 @@ fn solve_single_type(
         });
     }
 
-    // Check exact thread-local cache eligibility (skip only if a blink-respawn-eligible unit is
-    // present, or >32 existing units of this type, or >4 pinned units of this type).
-    let mut has_blink_respawn_u = false;
+    // Check exact thread-local cache eligibility (skip only if a blink-respawn-eligible unit
+    // that also affects spawn cover is present, or >32 existing units, or >4 pinned units).
+    let mut has_cover_blink_respawn_u = false;
     if weights.allow_blink_respawn && ctx.allow_spawn {
         for &wi_u8 in w_indices {
             let wi = wi_u8 as usize;
             let u = &ctx.units[wi];
             if u.has_blink && !u.exhausted && ctx.can_exile_unit(wi) && !u.forced_stay {
-                has_blink_respawn_u = true;
-                break;
+                let affects_cover = u.native_spawn
+                    || ((spawn_grant_mask & (1u128 << wi)) != 0)
+                    || (u.banner_ok && (can_adj || can_far));
+                if affects_cover {
+                    has_cover_blink_respawn_u = true;
+                    break;
+                }
             }
         }
     }
@@ -2968,7 +2994,8 @@ fn solve_single_type(
     #[cfg(not(test))]
     let cache_enabled = true;
 
-    let cache_key: Option<(usize, TypeSolKey)> = if cache_enabled && !has_blink_respawn_u && nw <= 32 {
+    let cache_key: Option<(usize, TypeSolKey)> =
+        if cache_enabled && !has_cover_blink_respawn_u && nw <= 32 {
         let mut pinned_t = 0u64;
         let mut pin_shift = 0u32;
         let mut too_many_pins = false;
@@ -3079,12 +3106,22 @@ fn solve_single_type(
             };
             let idx = hash_type_sol_key(&key);
             if let Some(hit) = TYPE_SOL_CACHE.with(|cell| {
-                let cache = cell.borrow();
-                if let Some(Some((ck, cv))) = cache.get(idx) {
+                let mut cache = cell.borrow_mut();
+                let set = cache.get_mut(idx)?;
+                if let Some((ck, cv)) = &set[0] {
                     if *ck == key {
                         #[cfg(test)]
                         TYPE_SOL_CACHE_HITS.with(|c| c.set(c.get() + 1));
                         return Some(cv.clone());
+                    }
+                }
+                if let Some((ck, cv)) = &set[1] {
+                    if *ck == key {
+                        let res = cv.clone();
+                        set.swap(0, 1);
+                        #[cfg(test)]
+                        TYPE_SOL_CACHE_HITS.with(|c| c.set(c.get() + 1));
+                        return Some(res);
                     }
                 }
                 None
@@ -3241,8 +3278,14 @@ fn solve_single_type(
             && ctx.allow_spawn
             && !u.forced_stay
         {
-            let cov_wo =
-                compute_cover_masks(ctx, spawn_grant_mask, fixed_pos, opt_reach, Some(wi));
+            let affects_cover = u.native_spawn
+                || ((spawn_grant_mask & (1u128 << wi)) != 0)
+                || (u.banner_ok && (can_adj || can_far));
+            let cov_wo = if affects_cover {
+                compute_cover_masks(ctx, spawn_grant_mask, fixed_pos, opt_reach, Some(wi))
+            } else {
+                *cover
+            };
             for (j, &h) in s_hexes.iter().enumerate() {
                 // Pick cheapest cover class for blink-respawn at `h`.
                 let mut best: Option<(i32, u8, CoverClass, u8)> = None;
@@ -3799,9 +3842,23 @@ fn solve_single_type(
         TYPE_SOL_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
             if cache.is_empty() {
-                cache.resize(TYPE_SOL_CACHE_SIZE, None);
+                cache.resize_with(TYPE_SOL_CACHE_SETS, || [None, None]);
             }
-            cache[idx] = Some((key, result.clone()));
+            let set = &mut cache[idx];
+            if set[0].as_ref().is_some_and(|(ck, _)| *ck == key) {
+                set[0] = Some((key, result.clone()));
+            } else if set[1].as_ref().is_some_and(|(ck, _)| *ck == key) {
+                set[1] = Some((key, result.clone()));
+                set.swap(0, 1);
+            } else if set[0].is_none() {
+                set[0] = Some((key, result.clone()));
+            } else if set[1].is_none() {
+                set[1] = Some((key, result.clone()));
+                set.swap(0, 1);
+            } else {
+                set[1] = set[0].take();
+                set[0] = Some((key, result.clone()));
+            }
         });
     }
     result
@@ -8070,6 +8127,23 @@ impl PcbFastAccept {
     pub fn accepts_necro_dest(&self, dst: u8) -> bool {
         dst != NO_CELL && has(self.fast_necro_bb, dst)
     }
+
+    /// Unpack compact `PcbFastAccept` back into a `PcbFastWitness` (`has_witness = true`).
+    pub fn to_witness(&self) -> PcbFastWitness {
+        let mut fast_accept_bb = [0 as Bb; NUM_UNITS];
+        let mut idx = 0usize;
+        for t in 1..NUM_UNITS {
+            if (self.type_mask & (1u32 << t)) != 0 {
+                fast_accept_bb[t] = self.bbs[idx];
+                idx += 1;
+            }
+        }
+        PcbFastWitness {
+            fast_accept_bb,
+            fast_necro_bb: self.fast_necro_bb,
+            has_witness: true,
+        }
+    }
 }
 
 // ── Exact-Keyed Thread-Local `PCB_FEAS_CACHE` (4,096 entries = 2,048 × 2-way LRU) ──
@@ -8083,6 +8157,9 @@ struct PcbFeasEntry {
     ctx_id: u64,
     necro_move: u8,
     is_complete: bool,
+    /// True iff `is_complete == true` and `verdict == Feasible` was verified step-by-step via
+    /// `verify_moves_on_state` in `pcb_feasible_complete_checked_with_witness`.
+    verified_complete: bool,
     verdict: PcbFeasVerdict,
     spawns: [u8; NUM_CELLS],
 }
@@ -8092,12 +8169,13 @@ impl PcbFeasEntry {
         ctx_id: 0,
         necro_move: 0,
         is_complete: false,
+        verified_complete: false,
         verdict: PcbFeasVerdict::Infeasible,
         spawns: [0; NUM_CELLS],
     };
 }
 
-const PCB_FAST_CACHE_SIZE: usize = 256;
+const PCB_FAST_CACHE_SIZE: usize = 1024;
 const PCB_FAST_CACHE_MASK: usize = PCB_FAST_CACHE_SIZE - 1;
 
 #[derive(Clone)]
@@ -8189,14 +8267,14 @@ pub(crate) fn take_pcb_feas_cache_hits() -> u64 {
     PCB_FEAS_CACHE_HITS.with(|c| c.replace(0))
 }
 
-/// Exact-keyed O(1) lookup in thread-local `PCB_FEAS_CACHE` (returns `None` on miss).
+/// Exact-keyed O(1) lookup in thread-local `PCB_FEAS_CACHE` returning `(verdict, verified_complete)`.
 #[inline]
-pub fn pcb_feasible_cached_lookup(
+fn pcb_feasible_cached_lookup_full(
     ctx: &PcbCtx,
     necro_move: u8,
     spawns: &[u8; NUM_CELLS],
     is_complete: bool,
-) -> Option<PcbFeasVerdict> {
+) -> Option<(PcbFeasVerdict, bool)> {
     #[cfg(test)]
     if !pcb_feas_cache_enabled() {
         return None;
@@ -8213,7 +8291,7 @@ pub fn pcb_feasible_cached_lookup(
         {
             #[cfg(test)]
             PCB_FEAS_CACHE_HITS.with(|c| c.set(c.get() + 1));
-            return Some(set[0].verdict);
+            return Some((set[0].verdict, set[0].verified_complete));
         }
         if set[1].ctx_id == ctx.ctx_id
             && set[1].necro_move == necro_move
@@ -8223,10 +8301,21 @@ pub fn pcb_feasible_cached_lookup(
             set.swap(0, 1);
             #[cfg(test)]
             PCB_FEAS_CACHE_HITS.with(|c| c.set(c.get() + 1));
-            return Some(set[0].verdict);
+            return Some((set[0].verdict, set[0].verified_complete));
         }
         None
     })
+}
+
+/// Exact-keyed O(1) lookup in thread-local `PCB_FEAS_CACHE` (returns `None` on miss).
+#[inline]
+pub fn pcb_feasible_cached_lookup(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+    is_complete: bool,
+) -> Option<PcbFeasVerdict> {
+    pcb_feasible_cached_lookup_full(ctx, necro_move, spawns, is_complete).map(|(v, _)| v)
 }
 
 #[inline]
@@ -8236,6 +8325,18 @@ fn pcb_feas_cache_insert(
     spawns: &[u8; NUM_CELLS],
     is_complete: bool,
     verdict: PcbFeasVerdict,
+) {
+    pcb_feas_cache_insert_verified(ctx_id, necro_move, spawns, is_complete, verdict, false);
+}
+
+#[inline]
+fn pcb_feas_cache_insert_verified(
+    ctx_id: u64,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+    is_complete: bool,
+    verdict: PcbFeasVerdict,
+    verified_complete: bool,
 ) {
     #[cfg(test)]
     if !pcb_feas_cache_enabled() {
@@ -8247,6 +8348,7 @@ fn pcb_feas_cache_insert(
         ctx_id,
         necro_move,
         is_complete,
+        verified_complete,
         verdict,
         spawns: *spawns,
     };
@@ -8262,12 +8364,22 @@ fn pcb_feas_cache_insert(
             && set[0].spawns == *spawns
         {
             set[0].verdict = verdict;
+            if verified_complete {
+                set[0].verified_complete = true;
+            } else if verdict != PcbFeasVerdict::Feasible {
+                set[0].verified_complete = false;
+            }
         } else if set[1].ctx_id == ctx_id
             && set[1].necro_move == necro_move
             && set[1].is_complete == is_complete
             && set[1].spawns == *spawns
         {
             set[1].verdict = verdict;
+            if verified_complete {
+                set[1].verified_complete = true;
+            } else if verdict != PcbFeasVerdict::Feasible {
+                set[1].verified_complete = false;
+            }
             set.swap(0, 1);
         } else if set[0].ctx_id == 0 {
             set[0] = entry;
@@ -8288,6 +8400,10 @@ pub fn pcb_fast_cache_insert(
     spawns: &[u8; NUM_CELLS],
     fast: PcbFastAccept,
 ) {
+    #[cfg(test)]
+    if !pcb_feas_cache_enabled() {
+        return;
+    }
     let idx =
         (hash_pcb_board_key(ctx.ctx_id, necro_move, false, spawns) as usize) & PCB_FAST_CACHE_MASK;
     PCB_FAST_CACHE.with(|cell| {
@@ -8302,6 +8418,35 @@ pub fn pcb_fast_cache_insert(
             fast,
         });
     });
+}
+
+/// Exact-keyed O(1) lookup in thread-local `PCB_FAST_CACHE`.
+#[inline]
+pub fn pcb_fast_cache_lookup(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+) -> Option<PcbFastAccept> {
+    #[cfg(test)]
+    if !pcb_feas_cache_enabled() {
+        return None;
+    }
+    let idx =
+        (hash_pcb_board_key(ctx.ctx_id, necro_move, false, spawns) as usize) & PCB_FAST_CACHE_MASK;
+    PCB_FAST_CACHE.with(|c| {
+        let cache = c.borrow();
+        let Some(Some(entry)) = cache.get(idx) else {
+            return None;
+        };
+        if entry.ctx_id == ctx.ctx_id
+            && entry.necro_move == necro_move
+            && entry.spawns == *spawns
+        {
+            Some(entry.fast.clone())
+        } else {
+            None
+        }
+    })
 }
 
 /// O(1) exact-keyed check whether the thread-local parent `PCB_FAST_CACHE` accepts `(unit_code, cell)`.
@@ -8684,6 +8829,9 @@ pub fn pcb_partial_witness(
                 has_witness: false,
             };
         }
+        if let Some(fa) = pcb_fast_cache_lookup(ctx, necro_move, spawns) {
+            return fa.to_witness();
+        }
     }
     let (verdict, sols, _) = solve_pcb_internal_mode(
         ctx,
@@ -8701,7 +8849,70 @@ pub fn pcb_partial_witness(
             has_witness: false,
         };
     };
-    build_fast_witness_from_plan(ctx, necro_move, spawns, real, plan, false)
+    let wit = build_fast_witness_from_plan(ctx, necro_move, spawns, real, plan, false);
+    if let Some(fa) = PcbFastAccept::from_witness(&wit) {
+        pcb_fast_cache_insert(ctx, necro_move, spawns, fa);
+    }
+    wit
+}
+
+/// Extract concrete completion steps `(necro_dest_opt, uncommitted_unit_placements)` from a single
+/// 0-move witness plan for an incomplete partial post-combat board `(necro_move, spawns)`.
+/// Used by `Lattice::follow_kid` when `PCB_DONE_CHOICE` is not yet offered so follow mode walks
+/// directly along a guaranteed-feasible witness toward `PCB_DONE_CHOICE` with 0 backtracks.
+pub fn pcb_witness_completion_steps(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+) -> Option<(Option<u8>, Vec<(u8, u8)>)> {
+    if let Some(verdict) = pcb_feasible_cached_lookup(ctx, necro_move, spawns, false) {
+        if verdict != PcbFeasVerdict::Feasible {
+            return None;
+        }
+    }
+    let (verdict, sols, _) = solve_pcb_internal_mode(
+        ctx,
+        necro_move,
+        spawns,
+        false,
+        false,
+        EmitMode::WitnessNoMoves,
+    );
+    pcb_feas_cache_insert(ctx.ctx_id, necro_move, spawns, false, verdict);
+    let (real, plan, _) = sols.first()?;
+    let wit = build_fast_witness_from_plan(ctx, necro_move, spawns, real, plan, false);
+    if let Some(fa) = PcbFastAccept::from_witness(&wit) {
+        pcb_fast_cache_insert(ctx, necro_move, spawns, fa);
+    }
+    let necro_dst = if necro_move == NO_MOVE && plan.necro_final != NO_CELL {
+        Some(plan.necro_final)
+    } else {
+        None
+    };
+    let mut uncomm = Vec::new();
+    for (wi, u) in ctx.units.iter().enumerate() {
+        if u.is_necro {
+            continue;
+        }
+        let ep = &plan.existing[wi];
+        if !ep.uncommitted || ep.exiled {
+            continue;
+        }
+        let fin_h = if ep.post_shifts.len > 0 {
+            ep.post_shifts.steps[ep.post_shifts.len as usize - 1].to
+        } else if ep.pre_shifts.len > 0 {
+            ep.pre_shifts.steps[ep.pre_shifts.len as usize - 1].to
+        } else {
+            ep.walk_hex
+        };
+        if fin_h != NO_CELL
+            && spawns[fin_h as usize] == 0
+            && has(ctx.type_allowed_final_bb[u.utype.index()], fin_h)
+        {
+            uncomm.push((u.utype.0, fin_h));
+        }
+    }
+    Some((necro_dst, uncomm))
 }
 
 /// Tri-state feasibility predicate distinguishing proven `Infeasible` from `Capped`
@@ -8757,10 +8968,28 @@ pub fn pcb_feasible_complete_checked_with_witness(
     necro_move: u8,
     spawns: &[u8; NUM_CELLS],
 ) -> (bool, Option<PcbFastAccept>) {
-    let sols = solve_pcb_internal(ctx, necro_move, spawns, true, false);
+    if let Some((verdict, verified)) =
+        pcb_feasible_cached_lookup_full(ctx, necro_move, spawns, true)
+    {
+        if verdict != PcbFeasVerdict::Feasible {
+            return (false, None);
+        }
+        if verified {
+            return (true, pcb_fast_cache_lookup(ctx, necro_move, spawns));
+        }
+    }
+    let (verdict, sols, _) =
+        solve_pcb_internal_mode(ctx, necro_move, spawns, true, false, EmitMode::FullWithMoves);
     for (real, plan, moves) in &sols {
         if verify_moves_on_state(s_cs, ctx, necro_move, spawns, real, moves).is_ok() {
-            pcb_feas_cache_insert(ctx.ctx_id, necro_move, spawns, true, PcbFeasVerdict::Feasible);
+            pcb_feas_cache_insert_verified(
+                ctx.ctx_id,
+                necro_move,
+                spawns,
+                true,
+                PcbFeasVerdict::Feasible,
+                true,
+            );
             pcb_feas_cache_insert(ctx.ctx_id, necro_move, spawns, false, PcbFeasVerdict::Feasible);
             let fast = if real.counts == [0; NUM_CAT3]
                 && plan.portals.is_empty()
@@ -8778,6 +9007,12 @@ pub fn pcb_feasible_complete_checked_with_witness(
             return (true, fast);
         }
     }
+    let neg_verdict = if sols.is_empty() {
+        verdict
+    } else {
+        PcbFeasVerdict::Capped
+    };
+    pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, true, neg_verdict, false);
     (false, None)
 }
 
@@ -9014,13 +9249,14 @@ mod tests {
 
     use super::{
         clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache, is_pcb_move_legal,
-        pcb_enumerate_pareto, pcb_fast_cache_accepts_spawn, pcb_feasible,
+        pcb_enumerate_pareto, pcb_fast_cache_accepts_spawn, pcb_fast_cache_lookup, pcb_feasible,
         pcb_feasible_complete_checked, pcb_feasible_complete_checked_with_witness, pcb_feasible_tri,
-        pcb_partial_witness, pcb_realize_to_moves, prune_pareto, set_pcb_feas_cache_enabled,
-        set_type_sol_cache_enabled, solve_pcb_internal, solve_pcb_internal_counted,
-        take_pcb_feas_cache_hits, take_type_sol_cache_hits, verify_moves_on_state, PcbCtx,
-        PcbFeasVerdict, PcbRealization, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO,
-        CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3, SUBSOLVE_BUDGET_FEASIBLE,
+        pcb_partial_witness, pcb_realize_to_moves, pcb_witness_completion_steps, prune_pareto,
+        set_pcb_feas_cache_enabled, set_type_sol_cache_enabled, solve_pcb_internal,
+        solve_pcb_internal_counted, take_pcb_feas_cache_hits, take_type_sol_cache_hits,
+        verify_moves_on_state, PcbCtx, PcbFeasVerdict, PcbRealization, CAT3_FAR, CAT3_LESSER,
+        CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
+        SUBSOLVE_BUDGET_FEASIBLE,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb};
     use crate::game::{
@@ -12358,6 +12594,94 @@ mod tests {
         assert!(
             dt_on < dt_off,
             "PCB_FEAS_CACHE ({dt_on:?}) must speed up repeated late-game PCB probes vs uncached ({dt_off:?})"
+        );
+    }
+
+    /// Regression for `#279` Item 1:
+    /// 1. `pcb_feasible_complete_checked_with_witness` hits `PCB_FEAS_CACHE` on BOTH verified
+    ///    `Feasible` AND negative (`Infeasible`/`Capped`) repeat queries (0 redundant depth-2 solves).
+    /// 2. `pcb_partial_witness` populates & reuses `PCB_FAST_CACHE` on repeat queries.
+    /// 3. `pcb_witness_completion_steps` returns a concrete Necro move / uncommitted unit placement
+    ///    on an incomplete post-combat board that leads monotonically toward `PCB_DONE_CHOICE`.
+    #[test]
+    fn pcb_complete_checked_cache_and_witness_completion_steps() {
+        let hand = vec![(SpellId::Reposition, 1), (SpellId::LesserSpawn, 1)];
+        let mut s = make_full46_state(FULL_46_SPELL_MASK, 4, 1, &hand, 2);
+        s.water = 0;
+        let n0 = idx(2, 2);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, idx(8, 8));
+        place(&mut s, 0, Unit::ZOMBIE, idx(2, 3));
+        place(&mut s, 0, Unit::SKELETON, idx(3, 2));
+        let ctx = PcbCtx::new(&s, &s, 0, false);
+
+        // 1. Complete-checked caching: negative (missing necro_move / incomplete) & positive (complete).
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        let _ = take_pcb_feas_cache_hits();
+
+        let nm = offset_index(n0, n0).unwrap();
+        let mut sp_infeas = [0u8; NUM_CELLS];
+        sp_infeas[idx(2, 3) as usize] = Unit::ZOMBIE.0;
+        // Missing Skeleton when allow_exile=false -> complete infeasible.
+        let (ok1, _) = pcb_feasible_complete_checked_with_witness(&s, &ctx, nm, &sp_infeas);
+        assert!(!ok1);
+        let hits0 = take_pcb_feas_cache_hits();
+        let (ok2, _) = pcb_feasible_complete_checked_with_witness(&s, &ctx, nm, &sp_infeas);
+        assert!(!ok2);
+        let hits1 = take_pcb_feas_cache_hits();
+        assert!(
+            hits1 >= 1,
+            "negative pcb_feasible_complete_checked_with_witness must hit PCB_FEAS_CACHE (hits0={hits0}, hits1={hits1})"
+        );
+
+        let mut sp_ok = sp_infeas;
+        sp_ok[idx(3, 2) as usize] = Unit::SKELETON.0;
+        let (ok3, fa3) = pcb_feasible_complete_checked_with_witness(&s, &ctx, nm, &sp_ok);
+        assert!(ok3, "exact complete board must verify feasible");
+        assert!(fa3.is_some(), "0-spell complete board must emit PcbFastAccept");
+        let _ = take_pcb_feas_cache_hits();
+        let (ok4, fa4) = pcb_feasible_complete_checked_with_witness(&s, &ctx, nm, &sp_ok);
+        assert!(ok4);
+        assert!(fa4.is_some());
+        assert!(
+            take_pcb_feas_cache_hits() >= 1,
+            "verified positive pcb_feasible_complete_checked_with_witness must hit PCB_FEAS_CACHE"
+        );
+
+        // 2. `pcb_partial_witness` populates and reuses `PCB_FAST_CACHE`.
+        let wit1 = pcb_partial_witness(&ctx, NO_MOVE, &ctx.forced_spawns);
+        assert!(wit1.has_witness);
+        assert!(
+            pcb_fast_cache_lookup(&ctx, NO_MOVE, &ctx.forced_spawns).is_some(),
+            "pcb_partial_witness must populate PCB_FAST_CACHE"
+        );
+        let wit2 = pcb_partial_witness(&ctx, NO_MOVE, &ctx.forced_spawns);
+        assert!(wit2.has_witness);
+        assert_eq!(wit1.fast_necro_bb, wit2.fast_necro_bb);
+        assert_eq!(wit1.fast_accept_bb, wit2.fast_accept_bb);
+
+        // 3. `pcb_witness_completion_steps` yields valid completion steps on incomplete board.
+        let (nd_opt, uncomm) = pcb_witness_completion_steps(&ctx, NO_MOVE, &ctx.forced_spawns)
+            .expect("incomplete board must yield witness completion steps");
+        let nd = nd_opt.expect("uncommitted necro must have witness destination");
+        let nm_w = offset_index(n0, nd).expect("witness necro dest must be valid offset");
+        assert!(pcb_feasible(&ctx, nm_w, &ctx.forced_spawns, false));
+        assert!(
+            !uncomm.is_empty(),
+            "incomplete board with 2 uncommitted units must emit uncommitted unit placements"
+        );
+        let mut step_sp = ctx.forced_spawns;
+        for (ut, h) in uncomm {
+            step_sp[h as usize] = ut;
+            assert!(
+                pcb_feasible(&ctx, nm_w, &step_sp, false),
+                "witness completion step ({ut}, {h}) must remain feasible"
+            );
+        }
+        assert!(
+            pcb_feasible_complete_checked(&s, &ctx, nm_w, &step_sp),
+            "applying all witness completion steps must immediately enable PCB_DONE"
         );
     }
 }
