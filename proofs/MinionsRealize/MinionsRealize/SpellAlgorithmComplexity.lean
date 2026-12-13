@@ -82,6 +82,20 @@ standard Lean axioms `[propext, Classical.choice, Quot.sound]`.
   In Section 6 (`board10_concrete_op_bounds`), we instantiate these primitive step constants at
   `(4, 48, 16, 32)` to report concrete model operation-count upper bounds (not measured wall-clock
   CPU timings).
+- **Conditional nature of pipeline soundness & completeness (`MultiStageAlgoInst` interface):**
+  `direct_accept_sound`, `direct_refute_sound`, `algo_sound`, and `algo_complete` are **compositional
+  theorems conditional on the `MultiStageAlgoInst` interface hypotheses**:
+  * `direct_accept_sound` & `algo_sound` assume `r1ZeroSpell_sound`, `relocVerify_sound`, and
+    `hcoldSat_sound` (i.e. that every emitted witness passes `sat_verify`/`Minions::is_legal`).
+  * `direct_refute_sound` & `algo_complete` assume `hdirect_complete_on_domain` (that the direct
+    stages cover all valid executions when `flags.inDirectCompleteDomain = true`), `hboardKey_equiv`
+    (exactness of Stage 1 board-key memoization), `valid_implies_shRealizable`, and
+    `hcoldSat_complete` (exactness of cold `TurnSat`).
+  * Thus, Lean proves the multi-stage composition, asymmetric-trust gating, and fallback escalation
+    preserve 100% soundness & completeness *given* those per-stage Rust invariants; verifying that
+    the actual Rust `direct_spell_dp.rs` implementation satisfies `hdirect_complete_on_domain` and
+    matches all 16 `DirectCompleteDomainFlags` 1-to-1 remains the responsibility of Rust code audit
+    and the `≥ 5,000`-query direct-vs-`TurnSat` differential test (`#203`).
 -/
 
 namespace Minions.SpellAlgorithmComplexity
