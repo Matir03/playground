@@ -38,6 +38,8 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::env::{self, var as env_var};
+#[cfg(target_env = "gnu")]
+use std::ffi::c_int;
 use std::fs::{self, write as fs_write, OpenOptions};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::{ErrorKind, Write};
@@ -104,6 +106,20 @@ use crate::units::{
 };
 
 pub const T2_VERSION: u32 = 1;
+
+#[cfg(target_env = "gnu")]
+extern "C" {
+    fn malloc_trim(pad: usize) -> c_int;
+}
+
+/// Return freed glibc heap pages (primarily C++ CaDiCaL arenas) back to the OS.
+#[inline]
+fn trim_glibc_heap() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
 
 fn latgen_mem_enabled(v: &str) -> bool {
     let s = v.trim();
@@ -10023,6 +10039,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             }
             let done = hs.iter().all(|h| h.is_finished()) && deep_hs.iter().all(|h| h.is_finished());
             if last.0.elapsed().as_secs_f64() >= 10.0 || stop.load(Relaxed) && done {
+                trim_glibc_heap();
                 let dt = last.0.elapsed().as_secs_f64();
                 let ex = c.expansions.load(Relaxed);
                 let va = c.values.load(Relaxed);
@@ -10953,6 +10970,7 @@ fn rooted_phase_with(
             thread::sleep(Duration::from_millis(500));
             let done = hs.iter().all(|h| h.is_finished());
             if last.elapsed().as_secs_f64() >= 10.0 || done {
+                trim_glibc_heap();
                 last = Instant::now();
                 let el = t0.elapsed().as_secs_f64();
                 eprintln!(

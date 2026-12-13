@@ -15,10 +15,14 @@ use std::rc::Rc;
 use crate::bitboard::{bit, cells, has, reachable, Bb, FULL};
 use crate::game::{Minions, MinionsMove, MinionsState, EXHAUSTED};
 use crate::legal::{
-    decide, disp_tier2_may_help, DestCommit, Fate, Plan, Query, Reason, Root, Verdict,
+    check_exile as legal_check_exile, decide, disp_tier2_may_help, DestCommit, Fate, Plan, Query,
+    Reason, Root, Verdict,
 };
 use crate::map::{dist, rot, NEIGHBORS, NO_CELL, NUM_CELLS};
-use crate::sat::{combat_board_hash, combat_spell_hand_key, has_disp_spells};
+use crate::sat::{
+    clear_terrain_sat_caches, combat_board_hash, combat_spell_hand_key, has_cached_pure_sat,
+    has_cached_spell_sat, has_combat_spells, has_disp_spells, sat_solver_builds,
+};
 use crate::spells::{
     DurCast, SpellId, SpellTurnSpec, TerrainOp, NUM_SPELLS, TERRAIN_OP_NATIVE,
     TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
@@ -26,8 +30,8 @@ use crate::spells::{
 use crate::steps::{spell_hall_feasible_query, spell_hall_feasible_spec};
 use crate::turn::{
     attack_part_combat_only, attack_part_combat_only_fast, combat_fixpoint_step,
-    init_combat_tracker, offset_index, CombatFixpointTracker, TurnSpec, MOVE_DEST, MOVE_EXILE,
-    NO_MOVE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+    init_combat_tracker, move_dest_opt, offset_index, CombatFixpointTracker, TurnSpec, MOVE_DEST,
+    MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{Attack, TerrainKind, Unit, NUM_TERRAINS};
 use playground_core::Game;
@@ -928,10 +932,246 @@ fn quick_hall_reject_spec(s: &MinionsState, spec: &TurnSpec, allow_exile: bool) 
     !spell_hall_feasible_spec(s, spec, &dec_buf[..n_dec], 0, allow_exile, 1)
 }
 
+/// Hard per-call cap on distinct cold CaDiCaL solver builds inside `terrain_solve`
+/// (`has_valid_reloc_schedule` / `try_cleared_masks`). When hit, remaining uncached SAT checks
+/// bail out cleanly as `Unknown` (`TerrainCombatVerdict::Undecided`) instead of spinning up
+/// unbounded solvers or issuing a false refutation.
+pub(crate) const MAX_TERRAIN_COLD_SAT_BUILDS: u64 = 4;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_COLD_SAT_CAP: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+#[inline]
+fn terrain_cold_sat_cap() -> u64 {
+    #[cfg(test)]
+    if let Some(cap) = TEST_COLD_SAT_CAP.with(Cell::get) {
+        return cap;
+    }
+    MAX_TERRAIN_COLD_SAT_BUILDS
+}
+
+struct ColdSatBudget {
+    cap: u64,
+    used: u64,
+    hit: bool,
+}
+
+impl ColdSatBudget {
+    #[inline]
+    fn new(cap: u64) -> Self {
+        Self {
+            cap,
+            used: 0,
+            hit: false,
+        }
+    }
+
+    #[inline]
+    fn is_warm_for(&self, s: &MinionsState, allow_exile: bool) -> bool {
+        if has_combat_spells(s) {
+            has_cached_spell_sat(s, allow_exile)
+        } else {
+            has_cached_pure_sat(s, allow_exile)
+        }
+    }
+
+    #[inline]
+    fn allow_sat_for(&mut self, s: &MinionsState, allow_exile: bool) -> bool {
+        if self.used < self.cap || self.is_warm_for(s, allow_exile) {
+            return true;
+        }
+        self.hit = true;
+        false
+    }
+
+    #[inline]
+    fn record_since(&mut self, builds_before: u64) {
+        let delta = sat_solver_builds().saturating_sub(builds_before);
+        self.used = self.used.saturating_add(delta);
+    }
+}
+
+/// Tri-state outcome of causal terrain relocation schedule search (`#244`).
+/// Distinguishes proven infeasibility (`Impossible`) from cold-SAT budget exhaustion (`Unknown`),
+/// so callers never turn a budget cap into a false refutation or nogood.
+#[derive(Clone, Debug)]
+pub enum RelocScheduleVerdict {
+    Found(TerrainRelocSchedule),
+    Impossible,
+    Unknown,
+}
+
+enum StaticTerrainPlanResult {
+    Found(Plan),
+    Impossible,
+    Unknown,
+}
+
+enum PostTerrainCombatResult {
+    Ok(MinionsState, Vec<MinionsMove>),
+    Failed,
+    BudgetCapped,
+}
+
+/// True iff `s` has no mid-turn enemy damage / `CriticalHit` / `last_attack_target` /
+/// `force_backed`, making `legal::check_exile(s, ...)` a 100% sound zero-CaDiCaL relaxation
+/// (friendly `MOVED`/`ATTACKED`/`EXHAUSTED` flags only restrict actions, so any `Reject` is
+/// exact and any `Accept` is replay-verified step-by-step via `Minions::is_legal`).
+fn no_midturn_enemy_state(s: &MinionsState) -> bool {
+    let enemies = s.side_bb(1 - s.side);
+    for e in cells(enemies) {
+        if s.damage_on(e) != 0 {
+            return false;
+        }
+    }
+    if let Some(sp) = s.spells.as_deref() {
+        if sp.force_backed != 0 {
+            return false;
+        }
+        for e in cells(enemies) {
+            if sp.crit_stacks[e as usize] != 0 {
+                return false;
+            }
+        }
+        if sp.last_attack_target.iter().any(|&c| c != NO_CELL) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn post_terrain_leaf_key(s: &MinionsState, spec: &TurnSpec, allow_exile: bool) -> u128 {
+    let leaf_bh = stripped_combat_board_hash(s);
+    let leaf_hk = combat_spell_hand_key(s);
+    let leaf_sh = combat_spec_hash(spec);
+    let (mut la, mut lb) = mix_u128(0xcbf29ce484222325, 0x9e3779b97f4a7c15, leaf_bh as u64);
+    (la, lb) = mix_u128(la, lb, (leaf_bh >> 64) as u64);
+    (la, lb) = mix_u128(la, lb, leaf_hk as u64);
+    (la, lb) = mix_u128(la, lb, (leaf_hk >> 64) as u64);
+    (la, lb) = mix_u128(la, lb, leaf_sh as u64);
+    (la, lb) = mix_u128(la, lb, (leaf_sh >> 64) as u64);
+    (la, lb) = mix_u128(la, lb, u64::from(allow_exile));
+    finish_u128(la, lb)
+}
+
+/// Pure-Rust pre-filtered, stripped-board-deduplicated, and cold-SAT-budgeted combat solver for
+/// candidate post-terrain board `s_fin` (`side == 0`) against residual `rem_spec`.
+fn solve_post_terrain_combat(
+    s_fin: &MinionsState,
+    rem_spec: &TurnSpec,
+    allow_exile: bool,
+    failed_leaves: &mut HashSet<u128>,
+    budget: &mut ColdSatBudget,
+) -> PostTerrainCombatResult {
+    debug_assert_eq!(s_fin.side, 0);
+    if quick_hall_reject_spec(s_fin, rem_spec, allow_exile) {
+        return PostTerrainCombatResult::Failed;
+    }
+    let leaf_key = post_terrain_leaf_key(s_fin, rem_spec, allow_exile);
+    if failed_leaves.contains(&leaf_key) {
+        return PostTerrainCombatResult::Failed;
+    }
+    // 1. Zero-CaDiCaL fast canonical realizer (`realize_canonical_into`).
+    if let Ok((end_state, rem_acts)) = attack_part_combat_only_fast(s_fin, rem_spec, allow_exile) {
+        return PostTerrainCombatResult::Ok(end_state, rem_acts);
+    }
+    // 2. Zero-CaDiCaL pure-Rust `legal::check_exile` pre-filter (sound relaxation whenever no
+    //    mid-turn enemy damage/crit/B3/force_backed is present; replay-verified on Accept).
+    if no_midturn_enemy_state(s_fin) {
+        let fated: Vec<u8> = cells(s_fin.side_bb(1)).collect();
+        let moved: Vec<u8> = cells(s_fin.side_bb(0)).collect();
+        match legal_check_exile(s_fin, rem_spec, &fated, &moved, allow_exile) {
+            Some(Ok((_, mut acts))) => {
+                if matches!(acts.last(), Some(MinionsMove::EndPhase)) && !s_fin.spawn_locked {
+                    acts.pop();
+                }
+                let mut cur = s_fin.clone();
+                let mut all_ok = true;
+                for mv in &acts {
+                    if !Minions::is_legal(&cur, mv) {
+                        all_ok = false;
+                        break;
+                    }
+                    cur = Minions::apply(&cur, mv);
+                }
+                if all_ok {
+                    let won_or_reset = cur.winner != 0
+                        || (!s_fin.post_reset_same_turn && cur.post_reset_same_turn)
+                        || cur.scores != s_fin.scores;
+                    if won_or_reset {
+                        return PostTerrainCombatResult::Ok(cur, acts);
+                    }
+                    let mut expected_survivors = 0u32;
+                    let mut dests_ok = true;
+                    for f in cells(s_fin.side_bb(0)) {
+                        let Some((_, u)) = s_fin.piece_at(f) else {
+                            continue;
+                        };
+                        let k = rem_spec.moves[f as usize];
+                        if k == MOVE_EXILE {
+                            continue;
+                        }
+                        expected_survivors += 1;
+                        let dst = if k == NO_MOVE || k == 0 {
+                            f
+                        } else {
+                            match move_dest_opt(f as usize, k) {
+                                Some(d) => d as u8,
+                                None => {
+                                    dests_ok = false;
+                                    break;
+                                }
+                            }
+                        };
+                        if cur.piece_at(dst) != Some((0, u)) {
+                            dests_ok = false;
+                            break;
+                        }
+                    }
+                    let enemies_ok = cells(s_fin.side_bb(1)).all(|e| {
+                        if rem_spec.targets[e as usize] == TARGET_STAY {
+                            cur.piece_at(e).is_some()
+                        } else {
+                            cur.piece_at(e).is_none()
+                        }
+                    });
+                    if dests_ok
+                        && enemies_ok
+                        && cur.side_bb(0).count_ones() == expected_survivors
+                    {
+                        return PostTerrainCombatResult::Ok(cur, acts);
+                    }
+                }
+            }
+            Some(Err(_)) => {
+                failed_leaves.insert(leaf_key);
+                return PostTerrainCombatResult::Failed;
+            }
+            None => {}
+        }
+    }
+    // 3. Cold-SAT-capped fallback to `attack_part_combat_only`.
+    if !budget.allow_sat_for(s_fin, allow_exile) {
+        return PostTerrainCombatResult::BudgetCapped;
+    }
+    let builds_before = sat_solver_builds();
+    let res = attack_part_combat_only(s_fin, rem_spec, allow_exile);
+    budget.record_since(builds_before);
+    match res {
+        Ok((end_state, rem_acts)) => PostTerrainCombatResult::Ok(end_state, rem_acts),
+        Err(_) => {
+            failed_leaves.insert(leaf_key);
+            PostTerrainCombatResult::Failed
+        }
+    }
+}
+
 #[derive(Default)]
 struct RelocSearchMemo {
     seen_states: HashSet<u128>,
-    failed_leaves: HashSet<u128>,
 }
 
 /// Return a clone of `base` with all singleton terrains in bitmask `mask` (`bit i` = `TerrainKind::ALL[i]`)
@@ -1191,7 +1431,10 @@ pub fn has_valid_reloc_schedule(
     wit: &TurnSpec,
     mask: u8,
 ) -> Option<TerrainRelocSchedule> {
-    has_valid_reloc_schedule_in(base, wit, mask, None, true)
+    match has_valid_reloc_schedule_tri(base, None, wit, mask, true) {
+        RelocScheduleVerdict::Found(sched) => Some(sched),
+        RelocScheduleVerdict::Impossible | RelocScheduleVerdict::Unknown => None,
+    }
 }
 
 /// Extended variant of [`has_valid_reloc_schedule`] taking optional partial [`Query`] (so uncommitted
@@ -1203,7 +1446,32 @@ pub fn has_valid_reloc_schedule_with_query(
     wit: &TurnSpec,
     mask: u8,
 ) -> Option<TerrainRelocSchedule> {
-    has_valid_reloc_schedule_in(base, wit, mask, Some(q), q.allow_exile)
+    match has_valid_reloc_schedule_tri(base, Some(q), wit, mask, q.allow_exile) {
+        RelocScheduleVerdict::Found(sched) => Some(sched),
+        RelocScheduleVerdict::Impossible | RelocScheduleVerdict::Unknown => None,
+    }
+}
+
+/// Tri-state variant of [`has_valid_reloc_schedule_with_query`] distinguishing proven
+/// infeasibility (`Impossible`) from cold-SAT budget exhaustion (`Unknown`).
+pub fn has_valid_reloc_schedule_tri(
+    base: &MinionsState,
+    query_opt: Option<&Query>,
+    wit: &TurnSpec,
+    mask: u8,
+    allow_exile: bool,
+) -> RelocScheduleVerdict {
+    let mut failed_leaves = HashSet::new();
+    let mut budget = ColdSatBudget::new(terrain_cold_sat_cap());
+    has_valid_reloc_schedule_in(
+        base,
+        wit,
+        mask,
+        query_opt,
+        allow_exile,
+        &mut failed_leaves,
+        &mut budget,
+    )
 }
 
 fn has_valid_reloc_schedule_in(
@@ -1212,7 +1480,9 @@ fn has_valid_reloc_schedule_in(
     mask: u8,
     query_opt: Option<&Query>,
     allow_exile: bool,
-) -> Option<TerrainRelocSchedule> {
+    failed_leaves: &mut HashSet<u128>,
+    budget: &mut ColdSatBudget,
+) -> RelocScheduleVerdict {
     if base.side == 1 {
         let base_r = base.rotated();
         let wit_r = wit.rotated();
@@ -1223,8 +1493,19 @@ fn has_valid_reloc_schedule_in(
         } else {
             None
         };
-        return has_valid_reloc_schedule_in(&base_r, &wit_r, mask, q_r, allow_exile)
-            .map(|sched| sched.rotated());
+        return match has_valid_reloc_schedule_in(
+            &base_r,
+            &wit_r,
+            mask,
+            q_r,
+            allow_exile,
+            failed_leaves,
+            budget,
+        ) {
+            RelocScheduleVerdict::Found(sched) => RelocScheduleVerdict::Found(sched.rotated()),
+            RelocScheduleVerdict::Impossible => RelocScheduleVerdict::Impossible,
+            RelocScheduleVerdict::Unknown => RelocScheduleVerdict::Unknown,
+        };
     }
 
     let info = TerrainClearInfo::compute(base);
@@ -1232,21 +1513,26 @@ fn has_valid_reloc_schedule_in(
     if eff_mask == 0 {
         let mut fc = *wit;
         fc.spells = SpellTurnSpec::EMPTY;
-        let (end_state, actions) = attack_part_combat_only(base, &fc, allow_exile).ok()?;
-        return Some(TerrainRelocSchedule {
-            mask: 0,
-            needs_mana_well: false,
-            ops: Vec::new(),
-            alt_ops: Vec::new(),
-            cards_spent: 0,
-            raw_mana_spent: 0,
-            witness: fc,
-            actions,
-            end_state,
-        });
+        return match solve_post_terrain_combat(base, &fc, allow_exile, failed_leaves, budget) {
+            PostTerrainCombatResult::Ok(end_state, actions) => {
+                RelocScheduleVerdict::Found(TerrainRelocSchedule {
+                    mask: 0,
+                    needs_mana_well: false,
+                    ops: Vec::new(),
+                    alt_ops: Vec::new(),
+                    cards_spent: 0,
+                    raw_mana_spent: 0,
+                    witness: fc,
+                    actions,
+                    end_state,
+                })
+            }
+            PostTerrainCombatResult::BudgetCapped => RelocScheduleVerdict::Unknown,
+            PostTerrainCombatResult::Failed => RelocScheduleVerdict::Impossible,
+        };
     }
     if (info.clearable_masks & (1u16 << eff_mask)) == 0 {
-        return None;
+        return RelocScheduleVerdict::Impossible;
     }
     let _terrain_guard = TerrainSolveGuard::enter();
     let mut memo = RelocSearchMemo::default();
@@ -1349,32 +1635,37 @@ fn has_valid_reloc_schedule_in(
                 continue;
             }
 
-            // Pure Normalize case (`reloc_kinds.is_empty()`): run combat on `s0` directly!
+            // Pure Normalize case (`reloc_kinds.is_empty()`): run pre-filtered & capped combat on `s0`!
             if reloc_kinds.is_empty() {
                 let mut fc = *wit;
                 fc.spells = SpellTurnSpec::EMPTY;
-                if let Ok((end_state, combat_acts)) = attack_part_combat_only(&s0, &fc, allow_exile)
-                {
-                    let mut all_acts = acts0;
-                    all_acts.extend(combat_acts);
-                    return Some(TerrainRelocSchedule {
-                        mask: eff_mask,
-                        needs_mana_well: use_well,
-                        ops: ops0,
-                        alt_ops: alt0,
-                        cards_spent: norm_cards,
-                        raw_mana_spent: 0,
-                        witness: fc,
-                        actions: all_acts,
-                        end_state,
-                    });
+                match solve_post_terrain_combat(&s0, &fc, allow_exile, failed_leaves, budget) {
+                    PostTerrainCombatResult::Ok(end_state, combat_acts) => {
+                        let mut all_acts = acts0;
+                        all_acts.extend(combat_acts);
+                        return RelocScheduleVerdict::Found(TerrainRelocSchedule {
+                            mask: eff_mask,
+                            needs_mana_well: use_well,
+                            ops: ops0,
+                            alt_ops: alt0,
+                            cards_spent: norm_cards,
+                            raw_mana_spent: 0,
+                            witness: fc,
+                            actions: all_acts,
+                            end_state,
+                        });
+                    }
+                    PostTerrainCombatResult::BudgetCapped => {
+                        return RelocScheduleVerdict::Unknown;
+                    }
+                    PostTerrainCombatResult::Failed => {}
                 }
                 continue;
             }
 
             // Relocation case (`1 <= reloc_kinds.len() <= 4`): test `<= r! <= 24` causal permutations!
             for perm in all_permutations(&reloc_kinds) {
-                if let Some(sched) = search_reloc_perm(
+                match search_reloc_perm(
                     base,
                     &s0,
                     &acts0,
@@ -1389,14 +1680,26 @@ fn has_valid_reloc_schedule_in(
                     open_reloc_mask,
                     allow_exile,
                     &mut memo,
+                    failed_leaves,
+                    budget,
                 ) {
-                    return Some(sched);
+                    RelocScheduleVerdict::Found(sched) => {
+                        return RelocScheduleVerdict::Found(sched);
+                    }
+                    RelocScheduleVerdict::Unknown => {
+                        return RelocScheduleVerdict::Unknown;
+                    }
+                    RelocScheduleVerdict::Impossible => {}
                 }
             }
         }
     }
 
-    None
+    if budget.hit {
+        RelocScheduleVerdict::Unknown
+    } else {
+        RelocScheduleVerdict::Impossible
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1415,7 +1718,9 @@ fn search_reloc_perm(
     open_reloc_mask: Bb,
     allow_exile: bool,
     memo: &mut RelocSearchMemo,
-) -> Option<TerrainRelocSchedule> {
+    failed_leaves: &mut HashSet<u128>,
+    budget: &mut ColdSatBudget,
+) -> RelocScheduleVerdict {
     let start_post_reset = base.post_reset_same_turn;
     let start_scores = base.scores;
 
@@ -1444,7 +1749,7 @@ fn search_reloc_perm(
         );
         let state_key = finish_u128(a, b);
         if !memo.seen_states.insert(state_key) {
-            return None;
+            return RelocScheduleVerdict::Impossible;
         }
     }
 
@@ -1488,7 +1793,7 @@ fn search_reloc_perm(
                     _ => 0,
                 })
                 .sum();
-            return Some(TerrainRelocSchedule {
+            return RelocScheduleVerdict::Found(TerrainRelocSchedule {
                 mask: eff_mask,
                 needs_mana_well: use_well,
                 ops: ops_cur.to_vec(),
@@ -1500,61 +1805,45 @@ fn search_reloc_perm(
                 end_state: s_fin,
             });
         }
-        // Complete fallback on the residual `TurnSpec` (cheap SpellHall pre-check, irrelevant-terrain-
-        // stripped leaf memo, fast pure-unit, then pure-first / spell SAT via isolated terrain cache).
+        // Pre-filtered, stripped-board-deduplicated, cold-SAT-capped residual combat check.
         let rem_spec = build_residual_combat_spec(&s_fin, &fc, &tracker);
-        if quick_hall_reject_spec(&s_fin, &rem_spec, allow_exile) {
-            return None;
-        }
-        let leaf_bh = stripped_combat_board_hash(&s_fin);
-        let leaf_hk = combat_spell_hand_key(&s_fin);
-        let leaf_sh = combat_spec_hash(&rem_spec);
-        let (mut la, mut lb) = mix_u128(0xcbf29ce484222325, 0x9e3779b97f4a7c15, leaf_bh as u64);
-        (la, lb) = mix_u128(la, lb, (leaf_bh >> 64) as u64);
-        (la, lb) = mix_u128(la, lb, leaf_hk as u64);
-        (la, lb) = mix_u128(la, lb, (leaf_hk >> 64) as u64);
-        (la, lb) = mix_u128(la, lb, leaf_sh as u64);
-        (la, lb) = mix_u128(la, lb, (leaf_sh >> 64) as u64);
-        (la, lb) = mix_u128(la, lb, u64::from(allow_exile));
-        let leaf_key = finish_u128(la, lb);
-        if memo.failed_leaves.contains(&leaf_key) {
-            return None;
-        }
-        let rem_res = attack_part_combat_only_fast(&s_fin, &rem_spec, allow_exile)
-            .or_else(|_| attack_part_combat_only(&s_fin, &rem_spec, allow_exile));
-        if let Ok((end_state, rem_acts)) = rem_res {
-            let mut all_acts = fin_acts;
-            all_acts.extend(rem_acts);
-            if verify_actions_legal(base, &all_acts) {
-                let raw_mana: u8 = ops_cur
-                    .iter()
-                    .map(|op| match op.op {
-                        TERRAIN_OP_TERRAFORM => {
-                            let w = base
-                                .piece_at(op.anchor)
-                                .filter(|&(sd, _)| sd != base.side)
-                                .map_or(0, |_| base.effective_stats_at(op.anchor).ward);
-                            1u8.saturating_add(w)
-                        }
-                        _ => 0,
-                    })
-                    .sum();
-                return Some(TerrainRelocSchedule {
-                    mask: eff_mask,
-                    needs_mana_well: use_well,
-                    ops: ops_cur.to_vec(),
-                    alt_ops: alt_cur.to_vec(),
-                    cards_spent: cards_cur,
-                    raw_mana_spent: raw_mana,
-                    witness: fc,
-                    actions: all_acts,
-                    end_state,
-                });
+        match solve_post_terrain_combat(&s_fin, &rem_spec, allow_exile, failed_leaves, budget) {
+            PostTerrainCombatResult::Ok(end_state, rem_acts) => {
+                let mut all_acts = fin_acts;
+                all_acts.extend(rem_acts);
+                if verify_actions_legal(base, &all_acts) {
+                    let raw_mana: u8 = ops_cur
+                        .iter()
+                        .map(|op| match op.op {
+                            TERRAIN_OP_TERRAFORM => {
+                                let w = base
+                                    .piece_at(op.anchor)
+                                    .filter(|&(sd, _)| sd != base.side)
+                                    .map_or(0, |_| base.effective_stats_at(op.anchor).ward);
+                                1u8.saturating_add(w)
+                            }
+                            _ => 0,
+                        })
+                        .sum();
+                    return RelocScheduleVerdict::Found(TerrainRelocSchedule {
+                        mask: eff_mask,
+                        needs_mana_well: use_well,
+                        ops: ops_cur.to_vec(),
+                        alt_ops: alt_cur.to_vec(),
+                        cards_spent: cards_cur,
+                        raw_mana_spent: raw_mana,
+                        witness: fc,
+                        actions: all_acts,
+                        end_state,
+                    });
+                }
             }
-        } else {
-            memo.failed_leaves.insert(leaf_key);
+            PostTerrainCombatResult::BudgetCapped => {
+                return RelocScheduleVerdict::Unknown;
+            }
+            PostTerrainCombatResult::Failed => {}
         }
-        return None;
+        return RelocScheduleVerdict::Impossible;
     }
 
     let kind = perm[step_idx];
@@ -1582,7 +1871,7 @@ fn search_reloc_perm(
             let reset =
                 (!start_post_reset && s_step.post_reset_same_turn) || s_step.scores != start_scores;
             if s_step.winner != 0 || reset {
-                return Some(TerrainRelocSchedule {
+                return RelocScheduleVerdict::Found(TerrainRelocSchedule {
                     mask: eff_mask,
                     needs_mana_well: use_well,
                     ops: ops_cur.to_vec(),
@@ -1636,7 +1925,7 @@ fn search_reloc_perm(
             next_alts.push(alt_op);
             let next_cards = cards_cur.saturating_add(src.cards);
 
-            if let Some(mut res) = search_reloc_perm(
+            match search_reloc_perm(
                 base,
                 &s_next,
                 &next_acts,
@@ -1651,28 +1940,38 @@ fn search_reloc_perm(
                 patched_open,
                 allow_exile,
                 memo,
+                failed_leaves,
+                budget,
             ) {
-                // Merge original committed moves + deeper relocator-assist patches + this step's
-                // assist patch without overwriting deeper steps' assists (`X2` / Opus `N2`).
-                for c in 0..NUM_CELLS {
-                    if (res.witness.moves[c] == NO_MOVE || res.witness.moves[c] == 0)
-                        && wit.moves[c] != NO_MOVE
-                    {
-                        res.witness.moves[c] = wit.moves[c];
+                RelocScheduleVerdict::Found(mut res) => {
+                    // Merge original committed moves + deeper relocator-assist patches + this step's
+                    // assist patch without overwriting deeper steps' assists (`X2` / Opus `N2`).
+                    for c in 0..NUM_CELLS {
+                        if (res.witness.moves[c] == NO_MOVE || res.witness.moves[c] == 0)
+                            && wit.moves[c] != NO_MOVE
+                        {
+                            res.witness.moves[c] = wit.moves[c];
+                        }
+                        if res.witness.targets[c] == TARGET_STAY
+                            && wit.targets[c] != TARGET_STAY
+                        {
+                            res.witness.targets[c] = wit.targets[c];
+                        }
                     }
-                    if res.witness.targets[c] == TARGET_STAY && wit.targets[c] != TARGET_STAY {
-                        res.witness.targets[c] = wit.targets[c];
+                    if let Some((from, k)) = assist_patch {
+                        res.witness.moves[from as usize] = k;
                     }
+                    return RelocScheduleVerdict::Found(res);
                 }
-                if let Some((from, k)) = assist_patch {
-                    res.witness.moves[from as usize] = k;
+                RelocScheduleVerdict::Unknown => {
+                    return RelocScheduleVerdict::Unknown;
                 }
-                return Some(res);
+                RelocScheduleVerdict::Impossible => {}
             }
         }
     }
 
-    None
+    RelocScheduleVerdict::Impossible
 }
 
 /// Build a residual combat `TurnSpec` containing only the moves, exiles, and targets not yet
@@ -1751,6 +2050,32 @@ fn rotate_query(base: &MinionsState, q: &Query) -> Query {
 
 // ── Cached TerrainClearCtx & combat_decide_with_terrain ───────────────────────
 
+thread_local! {
+    /// Last `(combat_board_hash, combat_spell_hand_key)` seen by `TerrainClearCtx` on this thread.
+    /// Identical across `K` sibling determinization worlds of the same turn (preserving within-turn
+    /// & cross-world reuse), and clears `TERRAIN_*_SAT_CACHE` automatically when switching to a
+    /// genuinely new base turn (never inside nested `in_terrain_solve()` calls).
+    static LAST_TERRAIN_BASE_KEY: Cell<(u128, u128)> = const { Cell::new((0, 0)) };
+}
+
+#[inline]
+fn base_turn_terrain_key(base: &MinionsState) -> (u128, u128) {
+    (combat_board_hash(base), combat_spell_hand_key(base))
+}
+
+#[inline]
+fn maybe_clear_terrain_sat_for_base(key: (u128, u128)) {
+    if in_terrain_solve() {
+        return;
+    }
+    LAST_TERRAIN_BASE_KEY.with(|cell| {
+        if cell.get() != key {
+            clear_terrain_sat_caches();
+            cell.set(key);
+        }
+    });
+}
+
 /// Per-turn cached terrain-clearing solver context (`#1605 §2.1`, `#1621 M2`).
 /// Lazily constructs `Root`s for each tested subset `M ⊆ T_0` (`<= 16`).
 pub struct TerrainClearCtx {
@@ -1761,15 +2086,19 @@ pub struct TerrainClearCtx {
     /// Active terrains on `base` relevant to clearing/relocation schedules (`relevant_clear_mask`),
     /// including non-blocking terrains that may need vacating to open an `is_empty_plain` target2.
     pub base_clear_relevant_terrains: u8,
+    /// `(combat_board_hash, combat_spell_hand_key)` for cross-turn terrain SAT cache invalidation.
+    base_turn_key: (u128, u128),
     roots: RefCell<[Option<Rc<Root>>; 16]>,
     /// Bounded per-turn negative memo for `try_build_static_terrain_plan` keyed on
-    /// `(mask, combat_spec_hash, allow_exile)`.
+    /// `(stripped_combat_board_hash, combat_spec_hash, allow_exile)`.
     failed_static_specs: RefCell<HashSet<u128>>,
 }
 
 impl TerrainClearCtx {
     /// Create a new cached terrain combat context for canonical turn-start state `base`.
     pub fn new(base: &MinionsState) -> Self {
+        let base_turn_key = base_turn_terrain_key(base);
+        maybe_clear_terrain_sat_for_base(base_turn_key);
         let info = TerrainClearInfo::compute(base);
         let base_relevant_terrains = relevant_combat_terrain_mask(base);
         let base_clear_relevant_terrains = relevant_clear_mask(base, &info, base_relevant_terrains);
@@ -1778,6 +2107,7 @@ impl TerrainClearCtx {
             info,
             base_relevant_terrains,
             base_clear_relevant_terrains,
+            base_turn_key,
             roots: RefCell::new(Default::default()),
             failed_static_specs: RefCell::new(HashSet::new()),
         }
@@ -1862,9 +2192,11 @@ pub(crate) fn in_terrain_solve() -> bool {
 ///    whenever `|M| > c_normalize`), verifies [`has_valid_reloc_schedule_with_query`] so partial
 ///    `Stage::Moves` nodes never hit dead ends entering `Stage::CombatSpells`!
 pub fn combat_decide_with_terrain(ctx: &TerrainClearCtx, q: &Query) -> TerrainCombatVerdict {
+    maybe_clear_terrain_sat_for_base(ctx.base_turn_key);
     let _terrain_guard = TerrainSolveGuard::enter();
+    let mut budget = ColdSatBudget::new(terrain_cold_sat_cap());
     // 1. Fast path: test `M = 0` first!
-    let v0 = static_decide_on_mask(ctx, 0, q);
+    let v0 = static_decide_on_mask(ctx, 0, q, &mut budget);
     match v0 {
         Verdict::Accept(plan) => {
             return TerrainCombatVerdict::Accept {
@@ -1875,15 +2207,19 @@ pub fn combat_decide_with_terrain(ctx: &TerrainClearCtx, q: &Query) -> TerrainCo
         }
         Verdict::Reject(r0) => {
             if ctx.info.t0_mask == 0 || (ctx.info.clearable_masks & !1u16) == 0 {
-                return TerrainCombatVerdict::Reject(r0);
+                return if budget.hit {
+                    TerrainCombatVerdict::Undecided(r0)
+                } else {
+                    TerrainCombatVerdict::Reject(r0)
+                };
             }
-            return try_cleared_masks(ctx, q, r0, false);
+            return try_cleared_masks(ctx, q, r0, budget.hit, &mut budget);
         }
         Verdict::Undecided(r0) => {
             if ctx.info.t0_mask == 0 || (ctx.info.clearable_masks & !1u16) == 0 {
                 return TerrainCombatVerdict::Undecided(r0);
             }
-            return try_cleared_masks(ctx, q, r0, true);
+            return try_cleared_masks(ctx, q, r0, true, &mut budget);
         }
     }
 }
@@ -1894,6 +2230,7 @@ pub fn combat_decide_with_terrain_cleared_only(
     ctx: &TerrainClearCtx,
     q: &Query,
 ) -> TerrainCombatVerdict {
+    maybe_clear_terrain_sat_for_base(ctx.base_turn_key);
     let _terrain_guard = TerrainSolveGuard::enter();
     if ctx.info.t0_mask == 0
         || (ctx.info.clearable_masks & !1u16) == 0
@@ -1901,7 +2238,14 @@ pub fn combat_decide_with_terrain_cleared_only(
     {
         return TerrainCombatVerdict::Reject(Reason::NoPlan("no relevant clearable terrain"));
     }
-    try_cleared_masks(ctx, q, Reason::NoPlan("no cleared mask succeeded"), false)
+    let mut budget = ColdSatBudget::new(terrain_cold_sat_cap());
+    try_cleared_masks(
+        ctx,
+        q,
+        Reason::NoPlan("no cleared mask succeeded"),
+        false,
+        &mut budget,
+    )
 }
 
 fn try_cleared_masks(
@@ -1909,19 +2253,21 @@ fn try_cleared_masks(
     q: &Query,
     fallback_reason: Reason,
     had_undecided: bool,
+    budget: &mut ColdSatBudget,
 ) -> TerrainCombatVerdict {
     let mut saw_undecided = had_undecided;
     let mut last_reason = fallback_reason;
     let combat_rel = ctx.base_relevant_terrains;
     let clear_rel = ctx.base_clear_relevant_terrains;
     if combat_rel == 0 {
-        return if saw_undecided {
+        return if saw_undecided || budget.hit {
             TerrainCombatVerdict::Undecided(last_reason)
         } else {
             TerrainCombatVerdict::Reject(last_reason)
         };
     }
 
+    let mut failed_leaves: HashSet<u128> = HashSet::new();
     for m in ctx.info.sorted_nonzero_clearable_masks() {
         // Skip masks containing a terrain irrelevant to BOTH combat and relocation-target2
         // vacating (`(m & !clear_rel) != 0`), and skip masks that clear ZERO combat-relevant
@@ -1929,30 +2275,46 @@ fn try_cleared_masks(
         if (m & !clear_rel) != 0 || (m & combat_rel) == 0 {
             continue;
         }
-        match static_decide_on_mask(ctx, m, q) {
+        match static_decide_on_mask(ctx, m, q, budget) {
             Verdict::Accept(plan) => {
                 // CRITICAL `#1621 M2` / Opus `A3`: verify causal clearing/relocation schedule
                 // BEFORE returning `Accept`!
-                if let Some(sched) = has_valid_reloc_schedule_with_query(&ctx.base, q, &plan.spec, m)
-                {
-                    let mut out_plan = plan;
-                    out_plan.spec = sched.witness;
-                    out_plan.actions = sched.actions.clone();
-                    out_plan.end = sched.end_state.clone();
-                    return TerrainCombatVerdict::Accept {
-                        mask: m,
-                        plan: out_plan,
-                        schedule: Some(sched),
-                    };
+                match has_valid_reloc_schedule_in(
+                    &ctx.base,
+                    &plan.spec,
+                    m,
+                    Some(q),
+                    q.allow_exile,
+                    &mut failed_leaves,
+                    budget,
+                ) {
+                    RelocScheduleVerdict::Found(sched) => {
+                        let mut out_plan = plan;
+                        out_plan.spec = sched.witness;
+                        out_plan.actions = sched.actions.clone();
+                        out_plan.end = sched.end_state.clone();
+                        return TerrainCombatVerdict::Accept {
+                            mask: m,
+                            plan: out_plan,
+                            schedule: Some(sched),
+                        };
+                    }
+                    RelocScheduleVerdict::Unknown => {
+                        saw_undecided = true;
+                        last_reason = Reason::NoPlan("terrain cold SAT budget exhausted");
+                        break;
+                    }
+                    RelocScheduleVerdict::Impossible => {
+                        // Static `clear_mask` succeeded, but no valid causal relocation schedule
+                        // exists for this particular plan; when combat/disp spells are present,
+                        // another plan might exist, so mark undecided rather than hard-rejecting.
+                        let root_m = ctx.root_for_mask(m);
+                        if root_m.has_combat_spells || root_m.has_disp_spells {
+                            saw_undecided = true;
+                        }
+                        last_reason = Reason::NoPlan("no valid terrain relocation schedule");
+                    }
                 }
-                // Static `clear_mask` succeeded, but no valid causal relocation schedule exists for
-                // this particular plan; when combat/disp spells are present, another plan might
-                // exist, so mark undecided rather than hard-rejecting.
-                let root_m = ctx.root_for_mask(m);
-                if root_m.has_combat_spells || root_m.has_disp_spells {
-                    saw_undecided = true;
-                }
-                last_reason = Reason::NoPlan("no valid terrain relocation schedule");
             }
             Verdict::Reject(r) => {
                 last_reason = r;
@@ -1964,7 +2326,7 @@ fn try_cleared_masks(
         }
     }
 
-    if saw_undecided {
+    if saw_undecided || budget.hit {
         TerrainCombatVerdict::Undecided(last_reason)
     } else {
         TerrainCombatVerdict::Reject(last_reason)
@@ -1974,7 +2336,12 @@ fn try_cleared_masks(
 /// Static terrain/blockade-aware decision for a single mask `m` (`clear_mask_state(&ctx.base, m)`).
 /// Guarantees 100% soundness (`verify_actions_legal`) even when `legal.rs::Root::new` does not yet
 /// encode terrain/blockade reachability, and runs zero extra work when `!s_m.has_any_terrain_or_blockade()`.
-fn static_decide_on_mask(ctx: &TerrainClearCtx, mask: u8, q: &Query) -> Verdict {
+fn static_decide_on_mask(
+    ctx: &TerrainClearCtx,
+    mask: u8,
+    q: &Query,
+    budget: &mut ColdSatBudget,
+) -> Verdict {
     let root = ctx.root_for_mask(mask);
     let s_m = &root.base;
     if !s_m.has_any_terrain_or_blockade() {
@@ -1994,24 +2361,34 @@ fn static_decide_on_mask(ctx: &TerrainClearCtx, mask: u8, q: &Query) -> Verdict 
         Verdict::Accept(plan) => {
             if verify_actions_legal(s_m, &plan.actions) {
                 Verdict::Accept(plan)
-            } else if let Some(alt_plan) = try_build_static_terrain_plan(ctx, mask, &root, q) {
-                Verdict::Accept(Box::new(alt_plan))
-            } else if has_open || disp_may_help {
-                Verdict::Undecided(Reason::NoPlan("blocked by terrain or blockade"))
             } else {
-                Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
+                match try_build_static_terrain_plan(ctx, &root, q, budget) {
+                    StaticTerrainPlanResult::Found(alt_plan) => Verdict::Accept(Box::new(alt_plan)),
+                    StaticTerrainPlanResult::Unknown => {
+                        Verdict::Undecided(Reason::NoPlan("terrain cold SAT budget exhausted"))
+                    }
+                    StaticTerrainPlanResult::Impossible => {
+                        if has_open || disp_may_help {
+                            Verdict::Undecided(Reason::NoPlan("blocked by terrain or blockade"))
+                        } else {
+                            Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
+                        }
+                    }
+                }
             }
         }
         Verdict::Reject(r) => Verdict::Reject(r),
-        Verdict::Undecided(r) => {
-            if let Some(alt_plan) = try_build_static_terrain_plan(ctx, mask, &root, q) {
-                Verdict::Accept(Box::new(alt_plan))
-            } else if !has_open && !disp_may_help {
-                Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
-            } else {
-                Verdict::Undecided(r)
+        Verdict::Undecided(r) => match try_build_static_terrain_plan(ctx, &root, q, budget) {
+            StaticTerrainPlanResult::Found(alt_plan) => Verdict::Accept(Box::new(alt_plan)),
+            StaticTerrainPlanResult::Unknown => Verdict::Undecided(r),
+            StaticTerrainPlanResult::Impossible => {
+                if !has_open && !disp_may_help {
+                    Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
+                } else {
+                    Verdict::Undecided(r)
+                }
             }
-        }
+        },
     }
 }
 
@@ -2027,10 +2404,10 @@ fn static_terrain_necessary_reject(root: &Root, q: &Query) -> Option<Reason> {
 /// includes terrain obstacles).
 fn try_build_static_terrain_plan(
     ctx: &TerrainClearCtx,
-    mask: u8,
     root: &Root,
     q: &Query,
-) -> Option<Plan> {
+    budget: &mut ColdSatBudget,
+) -> StaticTerrainPlanResult {
     let s = &root.base;
     let me = s.side;
     let mut stay_enemies: Bb = 0;
@@ -2049,12 +2426,15 @@ fn try_build_static_terrain_plan(
     for (fi, f) in root.friends.iter().enumerate() {
         match q.dest[fi] {
             DestCommit::At(c) => {
-                spec.moves[f.cell as usize] = offset_index(f.cell, c)?;
+                let Some(k) = offset_index(f.cell, c) else {
+                    return StaticTerrainPlanResult::Impossible;
+                };
+                spec.moves[f.cell as usize] = k;
                 claimed |= bit(c);
             }
             DestCommit::Exiled => {
                 if !q.allow_exile || s.stats_for(me, f.unit).necromancer {
-                    return None;
+                    return StaticTerrainPlanResult::Impossible;
                 }
                 spec.moves[f.cell as usize] = MOVE_EXILE;
             }
@@ -2103,32 +2483,47 @@ fn try_build_static_terrain_plan(
     }
 
     if quick_hall_reject_spec(s, &spec, q.allow_exile) {
-        return None;
+        return StaticTerrainPlanResult::Impossible;
     }
+    let bh = stripped_combat_board_hash(s);
     let sh = combat_spec_hash(&spec);
-    let (mut ka, mut kb) = mix_u128(0xcbf29ce484222325, 0x9e3779b97f4a7c15, sh as u64);
+    let (mut ka, mut kb) = mix_u128(0xcbf29ce484222325, 0x9e3779b97f4a7c15, bh as u64);
+    (ka, kb) = mix_u128(ka, kb, (bh >> 64) as u64);
+    (ka, kb) = mix_u128(ka, kb, sh as u64);
     (ka, kb) = mix_u128(ka, kb, (sh >> 64) as u64);
-    (ka, kb) = mix_u128(ka, kb, u64::from(mask) | (u64::from(q.allow_exile) << 8));
+    (ka, kb) = mix_u128(ka, kb, u64::from(q.allow_exile));
     let memo_key = finish_u128(ka, kb);
     if ctx.failed_static_specs.borrow().contains(&memo_key) {
-        return None;
+        return StaticTerrainPlanResult::Impossible;
     }
 
-    let Ok((end, actions)) = attack_part_combat_only_fast(s, &spec, q.allow_exile)
-        .or_else(|_| attack_part_combat_only(s, &spec, q.allow_exile))
-    else {
-        let mut cache = ctx.failed_static_specs.borrow_mut();
-        if cache.len() < 2048 {
-            cache.insert(memo_key);
+    let (end, actions) = match attack_part_combat_only_fast(s, &spec, q.allow_exile) {
+        Ok(res) => res,
+        Err(_) => {
+            if !budget.allow_sat_for(s, q.allow_exile) {
+                return StaticTerrainPlanResult::Unknown;
+            }
+            let builds_before = sat_solver_builds();
+            let res = attack_part_combat_only(s, &spec, q.allow_exile);
+            budget.record_since(builds_before);
+            match res {
+                Ok(ok) => ok,
+                Err(_) => {
+                    let mut cache = ctx.failed_static_specs.borrow_mut();
+                    if cache.len() < 2048 {
+                        cache.insert(memo_key);
+                    }
+                    return StaticTerrainPlanResult::Impossible;
+                }
+            }
         }
-        return None;
     };
     if !verify_actions_legal(s, &actions) {
         let mut cache = ctx.failed_static_specs.borrow_mut();
         if cache.len() < 2048 {
             cache.insert(memo_key);
         }
-        return None;
+        return StaticTerrainPlanResult::Impossible;
     }
     let won = end.winner != 0
         || (!s.post_reset_same_turn && end.post_reset_same_turn)
@@ -2137,20 +2532,24 @@ fn try_build_static_terrain_plan(
         // Verify all committed targets and moves were honored.
         for (ei, e) in root.enemies.iter().enumerate() {
             match q.fate[ei] {
-                Fate::Kill | Fate::Unsummon if end.piece_at(e.cell).is_some() => return None,
-                Fate::Stay if end.piece_at(e.cell).is_none() => return None,
+                Fate::Kill | Fate::Unsummon if end.piece_at(e.cell).is_some() => {
+                    return StaticTerrainPlanResult::Impossible;
+                }
+                Fate::Stay if end.piece_at(e.cell).is_none() => {
+                    return StaticTerrainPlanResult::Impossible;
+                }
                 _ => {}
             }
         }
         for (fi, f) in root.friends.iter().enumerate() {
             if let DestCommit::At(c) = q.dest[fi] {
                 if end.piece_at(c) != Some((me, f.unit)) {
-                    return None;
+                    return StaticTerrainPlanResult::Impossible;
                 }
             }
         }
     }
-    Some(Plan {
+    StaticTerrainPlanResult::Found(Plan {
         actions,
         spec,
         won,
@@ -2387,10 +2786,11 @@ mod tests {
     use super::{
         apply_end_durations_and_settlement, clear_mask_state, combat_decide_with_terrain,
         combat_decide_with_terrain_cleared_only, end_terrain_topo_sort, has_valid_reloc_schedule,
-        plan_end_durations_order, realize_combat_with_cspell, relevant_combat_terrain_mask,
-        select_terrain_sources_on_state, static_terrain_necessary_reject, verify_actions_legal,
-        EndTerrainStep, TerrainClearCtx, TerrainClearInfo, TerrainCombatVerdict,
-        TerrainSolveGuard,
+        has_valid_reloc_schedule_tri, plan_end_durations_order, realize_combat_with_cspell,
+        relevant_combat_terrain_mask, select_terrain_sources_on_state,
+        static_terrain_necessary_reject, verify_actions_legal, EndTerrainStep,
+        RelocScheduleVerdict, TerrainClearCtx, TerrainClearInfo, TerrainCombatVerdict,
+        TerrainSolveGuard, MAX_TERRAIN_COLD_SAT_BUILDS, TEST_COLD_SAT_CAP,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
     use crate::game::{
@@ -2401,13 +2801,17 @@ mod tests {
     use crate::pcb::{pcb_enumerate_pareto, PcbCtx};
     use crate::sat::{
         clear_sat_lru_caches, main_pure_sat_cache_contains, main_spell_sat_cache_contains,
-        pure_sat_complete, sat_solver_builds, spell_sat_complete,
+        pure_sat_complete, sat_lru_lens, sat_solver_builds, spell_sat_complete,
+        TERRAIN_PURE_SAT_LRU_CAP, TERRAIN_SPELL_SAT_LRU_CAP,
     };
     use crate::spells::{
         DurCast, SpellId, SpellState, TerrainOp, FULL_46_SPELL_MASK, TERRAIN_OP_NATIVE,
         TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM, WAVE3_SPELL_MASK,
     };
-    use crate::turn::{offset_index, realize, realize_pcb_turn, TurnSpec, NO_MOVE, TARGET_KILL};
+    use crate::steps::{exact_sat_fallback_count, finish_moves_fail_count};
+    use crate::turn::{
+        offset_index, realize, realize_pcb_turn, TurnSpec, MOVE_EXILE, NO_MOVE, TARGET_KILL,
+    };
     use crate::units::{
         TerrainKind, Unit, UnitDef, UnitTable, NECRO_TERRAIN, NUM_BUYABLE, NUM_TERRAINS,
     };
@@ -3962,5 +4366,323 @@ mod tests {
             }
             other => panic!("Carbon-3 #219 counterexample must Accept with mask=Flood|Firestorm, got {other:?}"),
         }
+    }
+
+    /// Verify `clear_terrain_sat_caches()` runs automatically when switching to a NEW base turn,
+    /// while preserving within-turn and sibling-world (`K` determinizations) reuse.
+    #[test]
+    fn terrain_sat_cache_clears_on_new_base_turn_and_preserves_within_turn_reuse() {
+        clear_sat_lru_caches();
+
+        let mut s_a = make_w3_state(
+            FULL_46_SPELL_MASK,
+            &[(SpellId::Fester, 1), (SpellId::Normalize, 1)],
+            2,
+            0,
+        );
+        place(&mut s_a, 0, Unit::NECROMANCER, idx(0, 0));
+        place(&mut s_a, 0, Unit::ZOMBIE, idx(2, 2));
+        place(&mut s_a, 1, Unit::NECROMANCER, idx(7, 7));
+        place(&mut s_a, 1, Unit::ZOMBIE, idx(3, 2));
+        set_terrain(&mut s_a, TerrainKind::Flood, idx(2, 3));
+
+        let ctx_a = TerrainClearCtx::new(&s_a);
+        // Populate both TERRAIN_PURE_SAT_CACHE and TERRAIN_SPELL_SAT_CACHE under turn A.
+        {
+            let _tg = TerrainSolveGuard::enter();
+            let mut s_mod = s_a.clone();
+            set_terrain(&mut s_mod, TerrainKind::Flood, idx(4, 4));
+            let _ = pure_sat_complete(&s_mod, &[], true);
+            let _ = spell_sat_complete(&s_mod, &[], true);
+        }
+        let (_, _, tp1, ts1) = sat_lru_lens();
+        assert_eq!(tp1, 1);
+        assert_eq!(ts1, 1);
+        assert!(tp1 <= TERRAIN_PURE_SAT_LRU_CAP && ts1 <= TERRAIN_SPELL_SAT_LRU_CAP);
+
+        // Sibling determinization world (different opponent hidden hand, identical board & mover hand)
+        // MUST NOT clear terrain caches (within-turn / cross-world reuse preserved!).
+        let mut s_a_sibling = s_a.clone();
+        s_a_sibling
+            .spells
+            .as_deref_mut()
+            .unwrap()
+            .cold_mut()
+            .hands[1][SpellId::Stumble.index()] = 2;
+        let _ctx_a_sibling = TerrainClearCtx::new(&s_a_sibling);
+        assert_eq!(
+            sat_lru_lens().2,
+            1,
+            "sibling world of same turn must NOT clear TERRAIN_PURE_SAT_CACHE"
+        );
+        assert_eq!(
+            sat_lru_lens().3,
+            1,
+            "sibling world of same turn must NOT clear TERRAIN_SPELL_SAT_CACHE"
+        );
+
+        // Same-turn `combat_decide_with_terrain` call must NOT clear terrain caches.
+        let root_a = ctx_a.root_for_mask(0);
+        let q_stay = Query {
+            fate: vec![Fate::Stay; root_a.enemies.len()],
+            dest: vec![DestCommit::Open; root_a.friends.len()],
+            allow_exile: false,
+        };
+        let _ = combat_decide_with_terrain(&ctx_a, &q_stay);
+        assert!(sat_lru_lens().2 >= 1 && sat_lru_lens().3 >= 1);
+
+        // Switching to a NEW base turn (different unit placement) MUST immediately clear terrain caches.
+        let mut s_b = s_a.clone();
+        s_b.cells[idx(2, 2) as usize] = 0;
+        place(&mut s_b, 0, Unit::ZOMBIE, idx(2, 1));
+        let ctx_b = TerrainClearCtx::new(&s_b);
+        assert_eq!(
+            sat_lru_lens().2,
+            0,
+            "new base turn must clear TERRAIN_PURE_SAT_CACHE"
+        );
+        assert_eq!(
+            sat_lru_lens().3,
+            0,
+            "new base turn must clear TERRAIN_SPELL_SAT_CACHE"
+        );
+
+        // Repopulate under turn B, then switch back to pre-built `ctx_a` via `combat_decide_with_terrain`.
+        {
+            let _tg = TerrainSolveGuard::enter();
+            let mut s_mod_b = s_b.clone();
+            set_terrain(&mut s_mod_b, TerrainKind::Flood, idx(5, 5));
+            let _ = pure_sat_complete(&s_mod_b, &[], true);
+            let _ = spell_sat_complete(&s_mod_b, &[], true);
+        }
+        assert_eq!(sat_lru_lens().2, 1);
+        assert_eq!(sat_lru_lens().3, 1);
+        let _ = combat_decide_with_terrain(&ctx_a, &q_stay);
+        assert_eq!(
+            sat_lru_lens().2,
+            0,
+            "switching back to ctx_a must clear turn B's TERRAIN_PURE_SAT_CACHE"
+        );
+        assert_eq!(
+            sat_lru_lens().3,
+            0,
+            "switching back to ctx_a must clear turn B's TERRAIN_SPELL_SAT_CACHE"
+        );
+        let _ = ctx_b;
+    }
+
+    struct ResetTestCapGuard;
+    impl Drop for ResetTestCapGuard {
+        fn drop(&mut self) {
+            TEST_COLD_SAT_CAP.with(|c| c.set(None));
+        }
+    }
+
+    /// Verify `MAX_TERRAIN_COLD_SAT_BUILDS` cap NEVER causes a false refutation, panic,
+    /// `sat_fallback`, or `finish_moves_fail` when it fires on a genuinely feasible board
+    /// (including complete `!has_open` queries with `!has_combat_spells && !has_disp_spells`).
+    #[test]
+    fn terrain_cold_sat_cap_returns_unknown_on_feasible_board_no_false_refutation() {
+        clear_sat_lru_caches();
+        let sat_fb_before = exact_sat_fallback_count();
+        let fm_fail_before = finish_moves_fail_count();
+
+        // Construct a genuinely FEASIBLE board with ZERO combat spells and ZERO disp spells
+        // (`Normalize` + `Flood` only, plus `Earthquake` far away), where a ground mover needs
+        // `Flood` cleared AND post-terrain combat requires a non-trivial move-attack-exile relay
+        // (`b=(2,2)->d=(2,1)`, `f_ex=(3,2)->b->kill(1,2)->exile`, `f_3=(2,3)->b`) that greedy
+        // `attack_part_combat_only_fast` fails on!
+        let mut s = make_w3_state(
+            FULL_46_SPELL_MASK,
+            &[(SpellId::Normalize, 2)],
+            2,
+            0,
+        );
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let h_flood = idx(1, 0);
+        let h_eq = idx(4, 0);
+        let f_mover = idx(0, 1);
+        let d = idx(2, 1);
+        let b = idx(2, 2);
+        let a = idx(3, 2);
+        let e_cell = idx(2, 3);
+        let e_tgt = idx(1, 2);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, n1);
+        place(&mut s, 0, Unit::ZOMBIE, f_mover);
+        place(&mut s, 0, Unit::ZOMBIE, b);
+        place(&mut s, 0, Unit::SKELETON, a);
+        place(&mut s, 0, Unit::ZOMBIE, e_cell);
+        place(&mut s, 1, Unit::GHOST, e_tgt);
+        set_terrain(&mut s, TerrainKind::Flood, h_flood);
+        set_terrain(&mut s, TerrainKind::Earthquake, h_eq);
+
+        let mut spec = TurnSpec::empty();
+        spec.targets[e_tgt as usize] = TARGET_KILL;
+        spec.moves[n0 as usize] = 0;
+        spec.moves[f_mover as usize] = offset_index(f_mover, h_flood).unwrap();
+        spec.moves[b as usize] = offset_index(b, d).unwrap();
+        spec.moves[a as usize] = MOVE_EXILE;
+        spec.moves[e_cell as usize] = offset_index(e_cell, b).unwrap();
+
+        let ctx = TerrainClearCtx::new(&s);
+        let root0 = ctx.root_for_mask(0);
+        let mut dest = vec![DestCommit::Open; root0.friends.len()];
+        for (fi, f) in root0.friends.iter().enumerate() {
+            let k = spec.moves[f.cell as usize];
+            dest[fi] = if k == MOVE_EXILE {
+                DestCommit::Exiled
+            } else if k == 0 || k == NO_MOVE {
+                DestCommit::At(f.cell)
+            } else {
+                let dst = match f.cell {
+                    c if c == f_mover => h_flood,
+                    c if c == b => d,
+                    c if c == e_cell => b,
+                    c => c,
+                };
+                DestCommit::At(dst)
+            };
+        }
+        let mut fate = vec![Fate::Stay; root0.enemies.len()];
+        for (ei, e) in root0.enemies.iter().enumerate() {
+            if e.cell == e_tgt {
+                fate[ei] = Fate::Kill;
+            }
+        }
+        let q = Query {
+            fate,
+            dest,
+            allow_exile: true,
+        };
+        // Complete query (`!has_open`) with 0 combat/disp spells: any `Reject` would be a hard refutation!
+        assert!(!root0.has_combat_spells && !root0.has_disp_spells);
+        assert!(q.dest.iter().all(|d| !matches!(d, DestCommit::Open)));
+        assert!(q.fate.iter().all(|f| !matches!(f, Fate::Open)));
+
+        // Also build a second feasible board that genuinely requires cold spell-SAT after clearing Flood
+        // (Warg atk 1 + Fester 1 = 2 against pre-damaged Ghost def 4 - 2 = 2, while ground Zombie crosses Flood).
+        let mut s_sp = make_w3_state(
+            FULL_46_SPELL_MASK,
+            &[(SpellId::Normalize, 1), (SpellId::Fester, 1)],
+            2,
+            0,
+        );
+        place(&mut s_sp, 0, Unit::NECROMANCER, n0);
+        place(&mut s_sp, 1, Unit::NECROMANCER, n1);
+        place(&mut s_sp, 0, Unit::ZOMBIE, f_mover);
+        place(&mut s_sp, 0, Unit::WARG, idx(4, 4));
+        place(&mut s_sp, 1, Unit::GHOST, idx(4, 5));
+        s_sp.set_damage_on(idx(4, 5), 2);
+        set_terrain(&mut s_sp, TerrainKind::Flood, h_flood);
+        set_terrain(&mut s_sp, TerrainKind::Earthquake, idx(8, 8));
+
+        let ctx_sp = TerrainClearCtx::new(&s_sp);
+        let root_sp = ctx_sp.root_for_mask(0);
+        let mut dest_sp = vec![DestCommit::Open; root_sp.friends.len()];
+        for (fi, f) in root_sp.friends.iter().enumerate() {
+            dest_sp[fi] = if f.cell == f_mover {
+                DestCommit::At(h_flood)
+            } else {
+                DestCommit::At(f.cell)
+            };
+        }
+        let mut fate_sp = vec![Fate::Stay; root_sp.enemies.len()];
+        for (ei, e) in root_sp.enemies.iter().enumerate() {
+            if e.cell == idx(4, 5) {
+                fate_sp[ei] = Fate::Kill;
+            }
+        }
+        let q_sp = Query {
+            fate: fate_sp,
+            dest: dest_sp,
+            allow_exile: false,
+        };
+        let mut spec_sp = TurnSpec::empty();
+        spec_sp.moves[n0 as usize] = 0;
+        spec_sp.moves[f_mover as usize] = offset_index(f_mover, h_flood).unwrap();
+        spec_sp.moves[idx(4, 4) as usize] = 0;
+        spec_sp.targets[idx(4, 5) as usize] = TARGET_KILL;
+
+        // 1. With cap = 0 on cold caches: `has_valid_reloc_schedule_tri` MUST return `Unknown`
+        //    and `combat_decide_with_terrain` MUST return `Undecided` (NEVER `Reject`!), with 0 SAT builds!
+        clear_sat_lru_caches();
+        {
+            let _reset = ResetTestCapGuard;
+            TEST_COLD_SAT_CAP.with(|c| c.set(Some(0)));
+            let builds_0 = sat_solver_builds();
+            let reloc_v = has_valid_reloc_schedule_tri(
+                &s_sp,
+                Some(&q_sp),
+                &spec_sp,
+                1u8 << TerrainKind::Flood.index(),
+                false,
+            );
+            assert!(
+                matches!(reloc_v, RelocScheduleVerdict::Unknown),
+                "cold SAT cap=0 on SAT-requiring feasible board must return RelocScheduleVerdict::Unknown, got {reloc_v:?}"
+            );
+            assert_eq!(
+                sat_solver_builds(),
+                builds_0,
+                "cap=0 must construct 0 CaDiCaL solvers"
+            );
+
+            let v_sp = combat_decide_with_terrain(&ctx_sp, &q_sp);
+            assert!(
+                matches!(v_sp, TerrainCombatVerdict::Undecided(_)),
+                "cold SAT cap=0 on feasible board must return Undecided (never Reject), got {v_sp:?}"
+            );
+            assert_eq!(
+                sat_solver_builds(),
+                builds_0,
+                "cap=0 combat_decide_with_terrain must construct 0 CaDiCaL solvers"
+            );
+
+            // On the `!spell_assist` board (`s`), cap=0 must ALSO NEVER return `Reject` (either
+            // `Accept` via zero-SAT `legal_check_exile` or `Undecided` if cap fired)!
+            let v_pure = combat_decide_with_terrain(&ctx, &q);
+            assert!(
+                !matches!(v_pure, TerrainCombatVerdict::Reject(_)),
+                "cap=0 on feasible !spell_assist board must NEVER false-reject, got {v_pure:?}"
+            );
+        }
+
+        // 2. With normal `MAX_TERRAIN_COLD_SAT_BUILDS` (4): BOTH feasible boards MUST `Accept`
+        //    with step-by-step `Minions::is_legal`-verified actions and <= MAX_TERRAIN_COLD_SAT_BUILDS builds!
+        clear_sat_lru_caches();
+        let builds_before_norm = sat_solver_builds();
+        match combat_decide_with_terrain(&ctx_sp, &q_sp) {
+            TerrainCombatVerdict::Accept {
+                mask,
+                schedule: Some(sched),
+                ..
+            } => {
+                assert_eq!(mask, 1u8 << TerrainKind::Flood.index());
+                assert!(verify_actions_legal(&s_sp, &sched.actions));
+            }
+            other => panic!("expected Accept under normal cap on s_sp, got {other:?}"),
+        }
+        let builds_used_sp = sat_solver_builds() - builds_before_norm;
+        assert!(
+            builds_used_sp >= 1 && builds_used_sp <= MAX_TERRAIN_COLD_SAT_BUILDS,
+            "s_sp should build 1..={MAX_TERRAIN_COLD_SAT_BUILDS} SAT solvers under normal cap, built {builds_used_sp}"
+        );
+
+        match combat_decide_with_terrain(&ctx, &q) {
+            TerrainCombatVerdict::Accept {
+                mask,
+                schedule: Some(sched),
+                ..
+            } => {
+                assert_eq!(mask, 1u8 << TerrainKind::Flood.index());
+                assert!(verify_actions_legal(&s, &sched.actions));
+            }
+            other => panic!("expected Accept under normal cap on s, got {other:?}"),
+        }
+
+        assert_eq!(exact_sat_fallback_count(), sat_fb_before, "0 sat_fallback");
+        assert_eq!(finish_moves_fail_count(), fm_fail_before, "0 finish_moves_fail");
     }
 }

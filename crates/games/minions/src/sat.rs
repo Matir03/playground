@@ -64,20 +64,20 @@ use crate::units::{Attack, Unit, NUM_BUYABLE};
 /// Count of fresh `TurnSat::new_inner` (CaDiCaL solver) constructions across all threads.
 static SAT_SOLVER_BUILDS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
 thread_local! {
     static THREAD_SAT_SOLVER_BUILDS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Total number of fresh `TurnSat::new_inner` constructions on the current thread since process start.
-#[cfg(test)]
 #[inline]
 pub(crate) fn sat_solver_builds() -> u64 {
     THREAD_SAT_SOLVER_BUILDS.with(Cell::get)
 }
 
-const SAT_LRU_CAP: usize = 32;
-const TERRAIN_SAT_LRU_CAP: usize = 16;
+pub(crate) const PURE_SAT_LRU_CAP: usize = 6;
+pub(crate) const SPELL_SAT_LRU_CAP: usize = 8;
+pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 4;
+pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 4;
 const PARETO_REUSE_LIMIT: u16 = 256;
 
 /// Dual-lane 64-bit mixer for 128-bit collision-free SAT cache keys (`#135` A4).
@@ -244,13 +244,31 @@ thread_local! {
     static TERRAIN_SPELL_SAT_CACHE: RefCell<Vec<SpellSatEntry>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Clear thread-local terrain SAT LRU caches (dropping their CaDiCaL instances cleanly).
+/// Called when `TerrainClearCtx` switches to a new base turn since terrain caches hold
+/// zero cross-turn value.
+pub(crate) fn clear_terrain_sat_caches() {
+    TERRAIN_PURE_SAT_CACHE.with(|c| c.borrow_mut().clear());
+    TERRAIN_SPELL_SAT_CACHE.with(|c| c.borrow_mut().clear());
+}
+
 /// Clear thread-local SAT LRU caches (test helper).
 #[cfg(test)]
 pub(crate) fn clear_sat_lru_caches() {
     PURE_SAT_CACHE.with(|c| c.borrow_mut().clear());
     SPELL_SAT_CACHE.with(|c| c.borrow_mut().clear());
-    TERRAIN_PURE_SAT_CACHE.with(|c| c.borrow_mut().clear());
-    TERRAIN_SPELL_SAT_CACHE.with(|c| c.borrow_mut().clear());
+    clear_terrain_sat_caches();
+}
+
+/// Current `(pure, spell, terrain_pure, terrain_spell)` thread-local SAT LRU lengths (test helper).
+#[cfg(test)]
+pub(crate) fn sat_lru_lens() -> (usize, usize, usize, usize) {
+    (
+        PURE_SAT_CACHE.with(|c| c.borrow().len()),
+        SPELL_SAT_CACHE.with(|c| c.borrow().len()),
+        TERRAIN_PURE_SAT_CACHE.with(|c| c.borrow().len()),
+        TERRAIN_SPELL_SAT_CACHE.with(|c| c.borrow().len()),
+    )
 }
 
 /// Returns true iff `(base, allow_exile)` is currently cached in main `SPELL_SAT_CACHE` (test helper).
@@ -270,6 +288,25 @@ pub(crate) fn main_spell_sat_cache_contains(base: &MinionsState, allow_exile: bo
 pub(crate) fn main_pure_sat_cache_contains(base: &MinionsState, allow_exile: bool) -> bool {
     let bh = combat_board_hash(base);
     PURE_SAT_CACHE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|e| e.board_hash == bh && e.allow_exile == allow_exile)
+    })
+}
+
+/// Returns true iff a pure-unit `TurnSat` for `(base, allow_exile)` is already resident in
+/// `PURE_SAT_CACHE` (or `TERRAIN_PURE_SAT_CACHE` while `in_terrain_solve()`).
+pub(crate) fn has_cached_pure_sat(base: &MinionsState, allow_exile: bool) -> bool {
+    let bh = combat_board_hash(base);
+    let in_main = PURE_SAT_CACHE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|e| e.board_hash == bh && e.allow_exile == allow_exile)
+    });
+    if in_main || !in_terrain_solve() {
+        return in_main;
+    }
+    TERRAIN_PURE_SAT_CACHE.with(|cell| {
         cell.borrow()
             .iter()
             .any(|e| e.board_hash == bh && e.allow_exile == allow_exile)
@@ -342,7 +379,7 @@ fn with_spell_sat_entry<R>(
                 }
             } else {
                 let sat = TurnSat::new_with_spells(base, allow_exile);
-                if lru.len() >= TERRAIN_SAT_LRU_CAP {
+                if lru.len() >= TERRAIN_SPELL_SAT_LRU_CAP {
                     lru.pop();
                 }
                 lru.insert(
@@ -375,7 +412,7 @@ fn with_spell_sat_entry<R>(
             }
         } else {
             let sat = TurnSat::new_with_spells(base, allow_exile);
-            if lru.len() >= SAT_LRU_CAP {
+            if lru.len() >= SPELL_SAT_LRU_CAP {
                 lru.pop();
             }
             lru.insert(
@@ -397,10 +434,11 @@ fn with_spell_sat_entry<R>(
     })
 }
 
-/// Reusable 32-entry LRU pure-unit `TurnSat::new_with_exile` lookup keyed on
+/// Reusable bounded-LRU (`PURE_SAT_LRU_CAP`) pure-unit `TurnSat::new_with_exile` lookup keyed on
 /// `(combat_board_hash(base), allow_exile)` so sibling worlds share one pure solver.
 /// While `in_terrain_solve()` is active, probes `PURE_SAT_CACHE` read-through on hit and
-/// stores misses in isolated `TERRAIN_PURE_SAT_CACHE` so terrain solves never evict turn roots.
+/// stores misses in isolated `TERRAIN_PURE_SAT_CACHE` (`TERRAIN_PURE_SAT_LRU_CAP`) so terrain
+/// solves never evict turn roots.
 pub(crate) fn pure_sat_complete(
     base: &MinionsState,
     fixes: &[Fix],
@@ -440,7 +478,7 @@ pub(crate) fn pure_sat_complete(
             }
             let mut sat = TurnSat::new_with_exile(base, allow_exile);
             let res = sat.complete(fixes);
-            if lru.len() >= TERRAIN_SAT_LRU_CAP {
+            if lru.len() >= TERRAIN_PURE_SAT_LRU_CAP {
                 lru.pop();
             }
             lru.insert(
@@ -467,7 +505,7 @@ pub(crate) fn pure_sat_complete(
         }
         let mut sat = TurnSat::new_with_exile(base, allow_exile);
         let res = sat.complete(fixes);
-        if lru.len() >= SAT_LRU_CAP {
+        if lru.len() >= PURE_SAT_LRU_CAP {
             lru.pop();
         }
         lru.insert(
@@ -482,10 +520,11 @@ pub(crate) fn pure_sat_complete(
     })
 }
 
-/// Reusable 32-entry LRU spell-aware `TurnSat::new_with_spells` lookup keyed on
+/// Reusable bounded-LRU (`SPELL_SAT_LRU_CAP`) spell-aware `TurnSat::new_with_spells` lookup keyed on
 /// `(combat_board_hash(base), combat_spell_hand_key(base), allow_exile)`.
 /// While `in_terrain_solve()` is active, probes `SPELL_SAT_CACHE` read-through on hit and
-/// stores misses in isolated `TERRAIN_SPELL_SAT_CACHE` so terrain solves never evict turn roots.
+/// stores misses in isolated `TERRAIN_SPELL_SAT_CACHE` (`TERRAIN_SPELL_SAT_LRU_CAP`) so terrain
+/// solves never evict turn roots.
 pub(crate) fn spell_sat_complete(
     base: &MinionsState,
     fixes: &[Fix],
@@ -1010,7 +1049,6 @@ impl TurnSat {
     fn new_inner(base: &MinionsState, allow_exile: bool, use_spells: bool) -> Self {
         debug_assert_eq!(base.side, 0);
         SAT_SOLVER_BUILDS.fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
         THREAD_SAT_SOLVER_BUILDS.with(|c| c.set(c.get() + 1));
         let has_w5 = base.has_any_enemy_w5_trigger();
         let extended = has_w5 || use_spells;
@@ -5302,11 +5340,12 @@ mod tests {
     use super::*;
     use crate::game::encode_cell;
     use crate::map::idx;
-    use crate::spells::{SpellId, WAVE1_SPELL_MASK};
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK, WAVE1_SPELL_MASK};
+    use crate::terrain_solve::TerrainSolveGuard;
     use crate::units::{
-        NecroSpec, UnitDef, UnitTable, CAT_SORCERER, CAT_WIGHT, CLASSIC_SKELETON, CLASSIC_WARG,
-        NECRO_ARCANE, NECRO_BASIC, NECRO_DEADLY, NECRO_FLURRY, NECRO_MOUNTED, NECRO_RANGED,
-        NECRO_ZOMBIE, NUM_BUYABLE,
+        NecroSpec, TerrainKind, UnitDef, UnitTable, CAT_SORCERER, CAT_WIGHT, CLASSIC_SKELETON,
+        CLASSIC_WARG, NECRO_ARCANE, NECRO_BASIC, NECRO_DEADLY, NECRO_FLURRY, NECRO_MOUNTED,
+        NECRO_RANGED, NECRO_ZOMBIE, NUM_BUYABLE,
     };
 
     /// (2026-11-11) Hunts slow SAT calls on random openings (CPU only): `SAT_HUNT_POS` positions after `SAT_HUNT_TURNS`
@@ -6281,6 +6320,74 @@ mod tests {
             ts_fr.complete(&[Fix::Fate { cell: def_plain, t: TARGET_KILL }]),
             SatResult::Refuted(_)
         ));
+    }
+
+    #[test]
+    fn sat_lru_caps_and_clear_terrain_sat_caches() {
+        clear_sat_lru_caches();
+        assert_eq!(sat_lru_lens(), (0, 0, 0, 0));
+
+        let make_board = |extra_q: u8, extra_r: u8| -> MinionsState {
+            let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+                .with_necros([NECRO_BASIC, NECRO_BASIC]);
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.water = 0;
+            s.graveyards = 0;
+            s.side = 0;
+            s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[idx(2, 2) as usize] = encode_cell(0, Unit::ZOMBIE);
+            s.cells[idx(extra_q, extra_r) as usize] = encode_cell(1, Unit::ZOMBIE);
+            let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 777);
+            sp.mana = 2;
+            sp.cold_mut().hands[0][SpellId::Fester.index()] = 1;
+            s.spells_enabled = true;
+            s.spells = Some(Box::new(sp));
+            s
+        };
+
+        // Fill main PURE_SAT_CACHE and SPELL_SAT_CACHE beyond their caps (6 and 8).
+        for i in 0..12u8 {
+            let b = make_board(3 + (i % 6), 3 + (i / 6));
+            let _ = pure_sat_complete(&b, &[], true);
+            let _ = spell_sat_complete(&b, &[], true);
+        }
+        assert_eq!(
+            sat_lru_lens(),
+            (PURE_SAT_LRU_CAP, SPELL_SAT_LRU_CAP, 0, 0),
+            "main SAT LRUs must cap strictly at PURE_SAT_LRU_CAP=6 and SPELL_SAT_LRU_CAP=8"
+        );
+
+        // Fill isolated terrain SAT caches beyond their caps (4 and 4) inside TerrainSolveGuard.
+        {
+            let _tg = TerrainSolveGuard::enter();
+            for i in 0..8u8 {
+                let mut b = make_board(4, 5);
+                b.spells.as_deref_mut().unwrap().terrains[TerrainKind::Flood.index()] =
+                    idx(1 + (i % 6), 6 + (i / 6));
+                let _ = pure_sat_complete(&b, &[], true);
+                let _ = spell_sat_complete(&b, &[], true);
+            }
+        }
+        assert_eq!(
+            sat_lru_lens(),
+            (
+                PURE_SAT_LRU_CAP,
+                SPELL_SAT_LRU_CAP,
+                TERRAIN_PURE_SAT_LRU_CAP,
+                TERRAIN_SPELL_SAT_LRU_CAP,
+            ),
+            "terrain SAT LRUs must cap strictly at 4 and 4 without evicting main LRUs"
+        );
+
+        // Clearing terrain SAT caches drops ONLY terrain entries, preserving main caches intact.
+        clear_terrain_sat_caches();
+        assert_eq!(
+            sat_lru_lens(),
+            (PURE_SAT_LRU_CAP, SPELL_SAT_LRU_CAP, 0, 0),
+            "clear_terrain_sat_caches must drop terrain solvers while preserving main caches"
+        );
     }
 }
 
