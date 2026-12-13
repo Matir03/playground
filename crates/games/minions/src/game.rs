@@ -76,10 +76,10 @@ use playground_core::{Game, Outcome, Player, SearchOutcome, Solver, SolverBudget
 use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::map::{
     cell_name, dist, rot, rot_bb, start_zombies, DEFAULT_GRAVEYARD_BB, N as MAP_N, NECRO_START,
-    NO_CELL, NUM_CELLS,
+    NEIGHBORS, NO_CELL, NUM_CELLS,
 };
 #[cfg(test)]
-use crate::map::{GRAVEYARD_XY, NEIGHBORS};
+use crate::map::GRAVEYARD_XY;
 use crate::net_seat::choose as net_seat_choose;
 use crate::solver::greedy_move;
 use crate::spells::{
@@ -5228,11 +5228,61 @@ impl Game for Minions {
             );
         }
         match mv {
-            MinionsMove::Cycle { .. } => {
-                state.phase == PHASE_ATTACK && state.cycle_ok(mv.cycle_cells())
+            MinionsMove::Move { from, to } => {
+                let (from, to) = (*from, *to);
+                if state.phase != PHASE_ATTACK
+                    || (from as usize) >= NUM_CELLS
+                    || (to as usize) >= NUM_CELLS
+                    || state.cells[to as usize] != 0
+                {
+                    return false;
+                }
+                let Some((s, _)) = state.piece_at(from) else {
+                    return false;
+                };
+                if s != state.side || !state.can_move_piece(from) {
+                    return false;
+                }
+                let st = state.effective_stats_at(from);
+                let d = dist(from, to);
+                if d == 0 || d > u32::from(st.speed) {
+                    return false;
+                }
+                if st.flying && !state.has_any_terrain_or_blockade() {
+                    return true;
+                }
+                let blocked = state.blocked_enter_bb_for_stats(&st);
+                if has(blocked, to) {
+                    return false;
+                }
+                if d == 1 {
+                    return true;
+                }
+                let pass = if st.flying {
+                    FULL & !blocked
+                } else {
+                    FULL & !(state.side_bb(1 - state.side) | blocked)
+                };
+                has(reachable(bit(from), st.speed, pass), to)
             }
-            MinionsMove::Resign => !state.post_reset_same_turn,
-            MinionsMove::Exile { at } => state.can_exile_piece(*at),
+            MinionsMove::Cycle { len, .. } => {
+                state.phase == PHASE_ATTACK
+                    && (*len as usize) <= MAX_CYCLE
+                    && state.cycle_ok(mv.cycle_cells())
+            }
+            MinionsMove::Attack { from, to } => {
+                let (from, to) = (*from, *to);
+                state.phase == PHASE_ATTACK
+                    && (from as usize) < NUM_CELLS
+                    && (to as usize) < NUM_CELLS
+                    && (state.pstate[from as usize] & EXHAUSTED) == 0
+                    && matches!(state.piece_at(from), Some((s, u)) if s == state.side
+                        && matches!(state.piece_at(to), Some((es, _)) if es != state.side)
+                        && state.can_attack_piece(from, u)
+                        && dist(from, to) <= u32::from(state.effective_stats_at(from).range)
+                        && !state.is_force_backed(to)
+                        && state.taunt_allows(from, to))
+            }
             MinionsMove::AttackSplit { from, to, dmg } => {
                 state.phase == PHASE_ATTACK
                     && (*from as usize) < NUM_CELLS
@@ -5249,6 +5299,73 @@ impl Game for Minions {
                             && state.taunt_allows(*from, *to)
                     })
             }
+            MinionsMove::Buy(unit) => {
+                state.can_buy(state.side, *unit)
+                    && state.money[state.side as usize] >= state.buyable_stats(*unit).cost
+            }
+            MinionsMove::Spawn { unit, at } => {
+                let at = *at;
+                if state.phase == PHASE_ATTACK
+                    || state.spawn_locked
+                    || (at as usize) >= NUM_CELLS
+                    || state.cells[at as usize] != 0
+                {
+                    return false;
+                }
+                let Some(slot) = unit.reinforcement_slot() else {
+                    return false;
+                };
+                let side = state.side;
+                if !state.roster.is_occupied(*unit)
+                    || state.reinforcements[side as usize][slot] == 0
+                    || state.filter_spawn_bb_for(side, *unit, bit(at)) == 0
+                {
+                    return false;
+                }
+                for &n in &NEIGHBORS[at as usize] {
+                    if n == NO_CELL {
+                        continue;
+                    }
+                    let c = state.cells[n as usize];
+                    if c != 0
+                        && cell_side(c) == side
+                        && (state.pstate[n as usize] & EXHAUSTED) == 0
+                        && state.effective_stats_at(n).spawn
+                    {
+                        return true;
+                    }
+                }
+                if state.spells_enabled {
+                    if let Some(sp) = state.spells.as_deref() {
+                        for g in sp.spawn_grants_slice() {
+                            let gc = g.cell as usize;
+                            if gc < NUM_CELLS
+                                && state.cells[gc] != 0
+                                && cell_side(state.cells[gc]) == side
+                                && (state.pstate[gc] & EXHAUSTED) == 0
+                            {
+                                let r = (g.reach as usize).min(2);
+                                if r > 0 && has(REACH_BALL[gc][r] & !bit(g.cell), at) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            MinionsMove::EndPhase => {
+                let must_pick_offer = state.spells_enabled
+                    && (state.phase == PHASE_SPAWN || state.spawn_locked)
+                    && state
+                        .spells
+                        .as_deref()
+                        .is_some_and(|sp| matches!(sp.cold.offered, Some((a, b)) if a != b));
+                !must_pick_offer
+            }
+            MinionsMove::Resign => !state.post_reset_same_turn,
+            MinionsMove::Exile { at } => state.can_exile_piece(*at),
+            MinionsMove::PickNecro(_) => false,
             MinionsMove::CastSpell { spell, target } => {
                 Self::can_cast_spell(state, *spell, *target)
             }
@@ -5283,7 +5400,6 @@ impl Game for Minions {
                         .as_deref()
                         .is_some_and(|sp| sp.cold.offered.is_some())
             }
-            _ => Self::legal_moves(state).contains(mv),
         }
     }
 
@@ -9342,18 +9458,21 @@ mod necro_variant_tests {
 
 #[cfg(test)]
 mod spell_wave1_tests {
+    use std::hint::black_box;
     use std::mem::size_of;
+    use std::time::Instant;
 
     use playground_core::Game;
 
-    use crate::bitboard::{bit, has};
+    use crate::bitboard::{bit, cells, has};
     use crate::game::{
-        encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MOVED, PHASE_ATTACK,
-        PHASE_SETTLE, PHASE_SPAWN, SPELL_WIRE_VERSION_V1, SPELL_WIRE_VERSION_V2, STATE_BYTES_V7,
+        encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, EXHAUSTED, MAX_CYCLE, MOVED,
+        PHASE_ATTACK, PHASE_SETTLE, PHASE_SPAWN, REACH_BALL, SPELL_WIRE_VERSION_V1,
+        SPELL_WIRE_VERSION_V2, STATE_BYTES_V7,
     };
-    use crate::map::{dist, idx, rot, NO_CELL, NUM_CELLS};
+    use crate::map::{dist, idx, rot, DEFAULT_GRAVEYARD_BB, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::spells::{
-        multiset_total, SpellId, UnitDur, FULL_46_SPELL_MASK, NUM_SPELLS, WAVE1_SPELLS,
+        multiset_total, SpawnGrant, SpellId, UnitDur, FULL_46_SPELL_MASK, NUM_SPELLS, WAVE1_SPELLS,
         WAVE1_SPELL_MASK, WAVE2_SPELL_MASK, WAVE3_SPELL_MASK, WAVE4_SPELL_MASK, WAVE5_SPELL_MASK,
         WAVE6_SPELL_MASK, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
     };
@@ -9361,7 +9480,7 @@ mod spell_wave1_tests {
         Attack, TerrainKind, Unit, UnitDef, UnitTable, ALL_ADV_NECROS_WAVE1_MASK,
         ALL_ADV_NECROS_WAVE3_MASK, CATALOG_SPELLS_WAVE3, CAT_GARGOYLE, CAT_SORCERER,
         CLASSIC_GHOST, CLASSIC_SERPENT, CLASSIC_SKELETON, CLASSIC_WARG, MAX_ROSTER_SLOTS,
-        NECRO_ARCANE, NECRO_BASIC, NECRO_MANA, NECRO_TERRAIN,
+        NECRO_ARCANE, NECRO_BASIC, NECRO_MANA, NECRO_TERRAIN, NUM_UNITS,
     };
 
     fn play(state: &MinionsState, mvs: &[MinionsMove]) -> MinionsState {
@@ -11502,6 +11621,625 @@ mod spell_wave1_tests {
         assert!(
             saw_non_wave1_hand && saw_non_wave1_offer,
             "wave 6 must draw non-Wave-1 spells into starting hand and offer"
+        );
+    }
+
+    #[test]
+    fn is_legal_exact_parity_with_legal_moves_wave6() {
+        fn next_u64(rng: &mut u64) -> u64 {
+            *rng ^= *rng << 13;
+            *rng ^= *rng >> 7;
+            *rng ^= *rng << 17;
+            *rng
+        }
+
+        // Documented intentional supersets of `is_legal` over `legal_moves`:
+        // - `Resign`, `AttackSplit`, `Exile` (non-blink / spawn-phase), `Cycle` len >= 4
+        // - `CastSpell { spell: Repeat, target: NO_CELL }` while `repeat_spell` is armed
+        // - `CastSpell2 { spell: Portal, target, target2 }` with `target > target2`
+        // - `PickSpell { idx: 1 }` when `offered == Some((a, b))` and `a == b`
+        fn is_documented_superset(state: &MinionsState, mv: &MinionsMove) -> bool {
+            match *mv {
+                MinionsMove::Resign
+                | MinionsMove::AttackSplit { .. }
+                | MinionsMove::Exile { .. } => true,
+                MinionsMove::Cycle { len, .. } => len >= 4 && (len as usize) <= MAX_CYCLE,
+                MinionsMove::CastSpell {
+                    spell: SpellId::Repeat,
+                    target,
+                } => {
+                    target == NO_CELL
+                        && state
+                            .spells
+                            .as_deref()
+                            .is_some_and(|sp| sp.repeat_spell)
+                }
+                MinionsMove::CastSpell2 {
+                    spell: SpellId::Portal,
+                    target,
+                    target2,
+                } => target > target2,
+                MinionsMove::PickSpell { idx: 1 } => state
+                    .spells
+                    .as_deref()
+                    .is_some_and(|sp| matches!(sp.cold.offered, Some((a, b)) if a == b)),
+                _ => false,
+            }
+        }
+
+        let mut total_checks: usize = 0;
+        let mut positive_checks: usize = 0;
+        let mut negative_checks: usize = 0;
+
+        let mut check_state = |s: &MinionsState, rng: &mut u64, tag: &str| {
+            let lm = Minions::legal_moves(s);
+
+            // 1. Every move emitted by `legal_moves` MUST return `is_legal == true`.
+            for mv in &lm {
+                assert!(
+                    Minions::is_legal(s, mv),
+                    "{tag}: legal_moves emitted {mv:?} but is_legal returned false\n{}",
+                    s.render()
+                );
+                total_checks += 1;
+                positive_checks += 1;
+            }
+
+            let mut verify = |mv: MinionsMove| {
+                let got = Minions::is_legal(s, &mv);
+                if !is_documented_superset(s, &mv) {
+                    let want = lm.contains(&mv);
+                    assert_eq!(
+                        got, want,
+                        "{tag}: is_legal({mv:?})={got} != legal_moves.contains={want} \
+                         (side={}, phase={}, spawn_locked={}, winner={}, necro_pick={:?})\n{}",
+                        s.side,
+                        s.phase,
+                        s.spawn_locked,
+                        s.winner,
+                        s.necro_pick_pending,
+                        s.render()
+                    );
+                    if want {
+                        positive_checks += 1;
+                    } else {
+                        negative_checks += 1;
+                    }
+                    total_checks += 1;
+                }
+            };
+
+            // 2. Always check EndPhase and every Buy(u) including Necromancer & OOB units.
+            verify(MinionsMove::EndPhase);
+            for u_raw in (0..=NUM_UNITS as u8).chain([255u8]) {
+                verify(MinionsMove::Buy(Unit(u_raw)));
+            }
+
+            // 3. Always check PickNecro(k) & PickSpell(idx) including OOB values.
+            for k in [0u8, 1, 2, 5, 6, 7, 8, 9, 255] {
+                verify(MinionsMove::PickNecro(k));
+            }
+            for idx_p in [0u8, 1, 2, 255] {
+                verify(MinionsMove::PickSpell { idx: idx_p });
+            }
+
+            // 4. Exhaustive Attack & Move edge checks for own/enemy pieces + OOB + mutations.
+            let my_cells: Vec<u8> = cells(s.side_bb(s.side)).collect();
+            let opp_cells: Vec<u8> = cells(s.side_bb(1 - s.side)).collect();
+            for &src in &my_cells {
+                // Attack against every enemy, self, and OOB.
+                for &dst in &opp_cells {
+                    verify(MinionsMove::Attack { from: src, to: dst });
+                    verify(MinionsMove::Move { from: src, to: dst });
+                }
+                verify(MinionsMove::Attack { from: src, to: src });
+                verify(MinionsMove::Move { from: src, to: src });
+                verify(MinionsMove::Attack {
+                    from: src,
+                    to: NUM_CELLS as u8,
+                });
+                verify(MinionsMove::Move {
+                    from: src,
+                    to: NO_CELL,
+                });
+                // Move to every neighbor and a few random cells (including terrains/water/blockades).
+                for &n in &NEIGHBORS[src as usize] {
+                    if n != NO_CELL {
+                        verify(MinionsMove::Move { from: src, to: n });
+                        verify(MinionsMove::Attack { from: src, to: n });
+                    }
+                }
+                for _ in 0..4 {
+                    let dst = (next_u64(rng) as usize % NUM_CELLS) as u8;
+                    verify(MinionsMove::Move { from: src, to: dst });
+                }
+            }
+            // Enemy / empty / OOB as `from`.
+            for &src in opp_cells.iter().take(4) {
+                let dst = (next_u64(rng) as usize % NUM_CELLS) as u8;
+                verify(MinionsMove::Move { from: src, to: dst });
+                verify(MinionsMove::Attack { from: src, to: dst });
+            }
+            verify(MinionsMove::Move {
+                from: NUM_CELLS as u8,
+                to: 0,
+            });
+            verify(MinionsMove::Move {
+                from: NO_CELL,
+                to: 0,
+            });
+            verify(MinionsMove::Attack {
+                from: NUM_CELLS as u8,
+                to: 0,
+            });
+            verify(MinionsMove::Attack {
+                from: NO_CELL,
+                to: 0,
+            });
+
+            // 5. Spawn checks: occupied, neighbors of own units, terrains, water, blockades, OOB, invalid units.
+            let mut spawn_probe_cells: Vec<u8> = vec![0, NUM_CELLS as u8, NO_CELL];
+            for &c in my_cells.iter().take(5) {
+                spawn_probe_cells.push(c);
+                for &n in &NEIGHBORS[c as usize] {
+                    if n != NO_CELL {
+                        spawn_probe_cells.push(n);
+                    }
+                }
+            }
+            if let Some(sp) = s.spells.as_deref() {
+                for &tc in &sp.terrains {
+                    if tc != NO_CELL {
+                        spawn_probe_cells.push(tc);
+                    }
+                }
+                for g in sp.spawn_grants_slice() {
+                    if (g.cell as usize) < NUM_CELLS {
+                        for c in cells(REACH_BALL[g.cell as usize][2]) {
+                            spawn_probe_cells.push(c);
+                        }
+                    }
+                }
+            }
+            for _ in 0..4 {
+                spawn_probe_cells.push((next_u64(rng) as usize % NUM_CELLS) as u8);
+            }
+            spawn_probe_cells.sort_unstable();
+            spawn_probe_cells.dedup();
+            let probe_units = [
+                Unit::NECROMANCER,
+                Unit::ZOMBIE,
+                Unit::slot(0),
+                Unit::slot(1),
+                Unit::slot(2),
+                Unit::slot(3),
+                Unit::slot(4),
+                Unit::slot(5),
+                Unit(NUM_UNITS as u8),
+                Unit(255),
+            ];
+            for &at in spawn_probe_cells.iter().take(18) {
+                for &u in &probe_units {
+                    verify(MinionsMove::Spawn { unit: u, at });
+                }
+            }
+
+            // 6. Malformed Cycle lengths (must not panic and must return false) + Discard/Spells.
+            let bad_cyc_0 = MinionsMove::Cycle {
+                cells: [0; MAX_CYCLE],
+                len: 0,
+            };
+            let bad_cyc_1 = MinionsMove::Cycle {
+                cells: [0; MAX_CYCLE],
+                len: 1,
+            };
+            let bad_cyc_17 = MinionsMove::Cycle {
+                cells: [0; MAX_CYCLE],
+                len: (MAX_CYCLE + 1) as u8,
+            };
+            verify(bad_cyc_0);
+            verify(bad_cyc_1);
+            verify(bad_cyc_17);
+            if my_cells.len() >= 2 {
+                verify(MinionsMove::cycle(&[my_cells[0], my_cells[1]]));
+                verify(MinionsMove::cycle(&[my_cells[0], NUM_CELLS as u8]));
+            }
+            for _ in 0..4 {
+                let sp_idx = (next_u64(rng) as usize) % SpellId::ALL.len();
+                let sp_id = SpellId::ALL[sp_idx];
+                verify(MinionsMove::DiscardSpell { spell: sp_id });
+                let t1 = (next_u64(rng) as usize % (NUM_CELLS + 2)) as u8;
+                let t2 = (next_u64(rng) as usize % (NUM_CELLS + 2)) as u8;
+                verify(MinionsMove::CastSpell {
+                    spell: sp_id,
+                    target: t1,
+                });
+                verify(MinionsMove::CastSpell2 {
+                    spell: sp_id,
+                    target: t1,
+                    target2: t2,
+                });
+                verify(MinionsMove::CastSpell3 {
+                    spell: sp_id,
+                    target: t1,
+                    target2: t2,
+                    arg: (next_u64(rng) % 6) as u8,
+                });
+            }
+            verify(MinionsMove::SpawnTerrain {
+                unit: my_cells.first().copied().unwrap_or(0),
+                terrain: (next_u64(rng) % 6) as u8,
+                dst: (next_u64(rng) as usize % (NUM_CELLS + 1)) as u8,
+            });
+
+            // 7. Mutate up to 16 actual legal moves (wrong cell / wrong unit / OOB).
+            for mv in lm.iter().take(16) {
+                match *mv {
+                    MinionsMove::Move { from, to } => {
+                        verify(MinionsMove::Move { from: to, to: from });
+                        verify(MinionsMove::Attack { from, to });
+                    }
+                    MinionsMove::Attack { from, to } => {
+                        verify(MinionsMove::Attack { from: to, to: from });
+                        verify(MinionsMove::Move { from, to });
+                    }
+                    MinionsMove::Spawn { unit, at } => {
+                        verify(MinionsMove::Spawn {
+                            unit: Unit::NECROMANCER,
+                            at,
+                        });
+                        verify(MinionsMove::Spawn {
+                            unit,
+                            at: NUM_CELLS as u8,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        // Rich Wave-6 roster covering Lumbering, Flying, Flurry, Persistent, Blink, Unsummon(2),
+        // Ward, Spawn, and Terrain-spawning.
+        let rich_defs = [
+            // slot 0: flying speed-3 flanker
+            UnitDef::new(3, 1, 2, 3, 3, 1, false, false, true, false),
+            // slot 1: lumbering heavy hitter (def 5, atk 4, spd 2, rng 1)
+            UnitDef::new(4, 2, 4, 5, 2, 1, true, false, false, false),
+            // slot 2: flurry ranged attacker (atk 3, def 4, spd 2, rng 2)
+            UnitDef::new(5, 2, 3, 4, 2, 2, false, false, false, false).with_keywords(true, false),
+            // slot 3: persistent warded spawner
+            UnitDef::new(4, 1, 2, 5, 2, 1, false, true, false, true).with_ward(true),
+            // slot 4: blink skirmisher
+            UnitDef::new(3, 1, 2, 3, 2, 1, false, false, false, false).with_keywords(false, true),
+            // slot 5: unsummon persistent
+            UnitDef::new_unsummon(4, 1, 4, 2, 1, false, false, true, false),
+        ];
+        let roster = UnitTable::from_slice(&rich_defs);
+        let avail = roster.all_buyable_mask();
+
+        let mut rng: u64 = 0xD1FF_7E57_CAFE_BABEu64;
+
+        // Part A: Targeted stress states covering EVERY tricky rule & edge case.
+        {
+            let mut base = MinionsState::with_map_and_bid(0, 0, 0)
+                .with_roster(roster, [avail, avail])
+                .with_spells_wave6(0xA11_E06E);
+            base.cells = [0; NUM_CELLS];
+            base.pstate = [0; NUM_CELLS];
+            base.water = bit(idx(3, 2)) | bit(idx(4, 4));
+            base.graveyards = bit(idx(0, 6)) | bit(idx(6, 0));
+            base.spawn_locked = false;
+            base.money = [12, 12];
+            base.reinforcements[0][0] = 2;
+            base.reinforcements[0][1] = 2;
+            base.reinforcements[0][2] = 2;
+            base.reinforcements[0][3] = 2;
+            base.reinforcements[0][4] = 2;
+            base.reinforcements[0][5] = 2;
+            base.reinforcements[0][6] = 2;
+
+            let c_n0 = idx(1, 1);
+            let c_n1 = idx(5, 5);
+            let c_fly = idx(2, 2); // adj to water (3,2)
+            let c_lumb = idx(2, 1); // lumbering
+            let c_flurry = idx(1, 2); // flurry ranged
+            let c_spawner = idx(1, 0); // spawner
+            let c_exh_spawner = idx(0, 1); // exhausted spawner
+            let c_e_taunt = idx(2, 3); // enemy with Taunt + Sticky
+            let c_e_fb = idx(3, 3); // enemy with ForceBack + Absorb + Undying
+            let c_e_plain = idx(3, 1); // enemy adj to lumbering
+
+            base.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            base.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            base.cells[c_fly as usize] = encode_cell(0, Unit::slot(0));
+            base.cells[c_lumb as usize] = encode_cell(0, Unit::slot(1));
+            base.cells[c_flurry as usize] = encode_cell(0, Unit::slot(2));
+            base.cells[c_spawner as usize] = encode_cell(0, Unit::slot(3));
+            base.cells[c_exh_spawner as usize] = encode_cell(0, Unit::slot(3));
+            base.pstate[c_exh_spawner as usize] = EXHAUSTED;
+            base.pstate[c_lumb as usize] = MOVED; // lumbering already moved!
+            base.cells[c_e_taunt as usize] = encode_cell(1, Unit::slot(3));
+            base.cells[c_e_fb as usize] = encode_cell(1, Unit::slot(1));
+            base.cells[c_e_plain as usize] = encode_cell(1, Unit::ZOMBIE);
+
+            {
+                let sp = base.spells.as_deref_mut().unwrap();
+                sp.terrains[TerrainKind::Firestorm.index()] = idx(0, 2);
+                sp.terrains[TerrainKind::Earthquake.index()] = idx(2, 4); // adj to Sticky enemy at (2,3)!
+                sp.terrains[TerrainKind::Flood.index()] = idx(2, 0);
+                sp.terrains[TerrainKind::Whirlwind.index()] = idx(0, 0);
+                sp.blockades[1] |= bit(idx(1, 3));
+                sp.force_backed |= bit(c_e_fb);
+                sp.turn_spawn_grant |= bit(c_lumb);
+                sp.spawn_grants[0] = SpawnGrant {
+                    cell: c_flurry,
+                    reach: 2,
+                    order: 1,
+                };
+                sp.spawn_grants[1] = SpawnGrant {
+                    cell: c_exh_spawner,
+                    reach: 2,
+                    order: 2,
+                };
+                sp.n_spawn_grants = 2;
+                let st_e_taunt = rich_defs[3].to_unit_stats();
+                let st_e_fb = rich_defs[1].to_unit_stats();
+                sp.unit_durs[c_e_taunt as usize].apply_spell(&st_e_taunt, SpellId::Taunt);
+                sp.unit_durs[c_e_taunt as usize].apply_spell(&st_e_taunt, SpellId::Sticky);
+                sp.unit_durs[c_e_fb as usize].apply_spell(&st_e_fb, SpellId::Absorb);
+                sp.unit_durs[c_e_fb as usize].apply_spell(&st_e_fb, SpellId::Undying);
+                sp.has_any_dur = true;
+                sp.mana = -1; // mana debt!
+                let c = sp.cold_mut();
+                c.offered = Some((SpellId::Fester, SpellId::Shield));
+                c.hands[0][SpellId::Repeat.index()] = 1;
+                c.hands[0][SpellId::Portal.index()] = 1;
+                c.hands[0][SpellId::ForceBack.index()] = 1;
+                c.hands[0][SpellId::Blockade.index()] = 1;
+            }
+
+            // PHASE_ATTACK with all statuses + distinct offer + debt
+            check_state(&base, &mut rng, "stress_attack_all");
+
+            // WingClip on flying unit + Repeat armed
+            let mut s_wc = base.clone();
+            {
+                let sp = s_wc.spells.as_deref_mut().unwrap();
+                let st_fly = rich_defs[0].to_unit_stats();
+                sp.unit_durs[c_fly as usize].apply_spell(&st_fly, SpellId::WingClip);
+                sp.repeat_spell = true;
+            }
+            check_state(&s_wc, &mut rng, "stress_wingclip_repeat");
+
+            // PHASE_SPAWN with distinct offer (must_pick_offer = true -> EndPhase false!)
+            let mut s_spawn_distinct = base.clone();
+            s_spawn_distinct.phase = PHASE_SPAWN;
+            check_state(&s_spawn_distinct, &mut rng, "stress_spawn_distinct_offer");
+
+            // PHASE_SPAWN with duplicate offer (must_pick_offer = false -> EndPhase true!)
+            let mut s_spawn_dup = s_spawn_distinct.clone();
+            s_spawn_dup
+                .spells
+                .as_deref_mut()
+                .unwrap()
+                .cold_mut()
+                .offered = Some((SpellId::Fester, SpellId::Fester));
+            check_state(&s_spawn_dup, &mut rng, "stress_spawn_dup_offer");
+
+            // PHASE_SPAWN with offered = None
+            let mut s_spawn_none = s_spawn_distinct.clone();
+            s_spawn_none
+                .spells
+                .as_deref_mut()
+                .unwrap()
+                .cold_mut()
+                .offered = None;
+            check_state(&s_spawn_none, &mut rng, "stress_spawn_no_offer");
+
+            // PHASE_ATTACK with spawn_locked = true AND distinct offer (final_phase == true!)
+            let mut s_locked_offer = base.clone();
+            s_locked_offer.spawn_locked = true;
+            check_state(&s_locked_offer, &mut rng, "stress_locked_distinct_offer");
+
+            // PHASE_SPAWN with spawn_locked = true (Spawn disallowed, Buy allowed!)
+            let mut s_spawn_locked = s_spawn_none.clone();
+            s_spawn_locked.spawn_locked = true;
+            check_state(&s_spawn_locked, &mut rng, "stress_spawn_locked");
+
+            // PHASE_SETTLE (post_reset_same_turn = false and true)
+            let mut s_settle = base.clone();
+            s_settle.phase = PHASE_SETTLE;
+            check_state(&s_settle, &mut rng, "stress_settle");
+            s_settle.post_reset_same_turn = true;
+            check_state(&s_settle, &mut rng, "stress_settle_post_reset");
+
+            // necro_pick_pending (partial used & full wraparound)
+            let mut s_np = base.clone();
+            s_np.necro_pick_pending[0] = true;
+            s_np.necros_used[0] = 0b0101_0101;
+            check_state(&s_np, &mut rng, "stress_necro_pick_partial");
+            s_np.necros_used[0] = ALL_ADV_NECROS_WAVE3_MASK;
+            check_state(&s_np, &mut rng, "stress_necro_pick_wrap");
+
+            // Terminal states (FirstWins, SecondWins, Draw)
+            for w in [1u8, 2, 3] {
+                let mut s_term = base.clone();
+                s_term.winner = w;
+                check_state(&s_term, &mut rng, "stress_terminal");
+            }
+
+            // Classic spell-less state (both PHASE_ATTACK and PHASE_SPAWN)
+            let classic_atk = Minions::apply(&Minions::initial_state(), &MinionsMove::EndPhase);
+            check_state(&classic_atk, &mut rng, "stress_classic_attack");
+            let classic_sp = Minions::apply(&classic_atk, &MinionsMove::EndPhase);
+            check_state(&classic_sp, &mut rng, "stress_classic_spawn");
+        }
+
+        // Part B: Diverse random Full-46 Wave-6 rollouts across 20 games × up to 40 plies.
+        for game_idx in 0..20u64 {
+            let mut s = MinionsState::with_map_and_bid(
+                (game_idx as i16 % 7) - 3,
+                DEFAULT_GRAVEYARD_BB,
+                0,
+            )
+                .with_roster(roster, [avail, avail])
+                .with_spells_wave6(0x5EED_0001u64.wrapping_add(game_idx.wrapping_mul(997)));
+            s.adv_necro_sel = (game_idx & 1) == 0;
+            if game_idx % 4 == 0 {
+                s.necro_pick_pending = [true, true];
+            }
+
+            for ply in 0..40usize {
+                check_state(&s, &mut rng, "rollout_wave6");
+                let lm = Minions::legal_moves(&s);
+                if lm.is_empty() {
+                    break;
+                }
+                // Bias slightly toward non-EndPhase actions early in a turn to reach rich mid-turn
+                // board/spell/terrain/cycle/spawn states, while still advancing phases & turns.
+                let pick = if ply % 5 != 4 {
+                    let non_end: Vec<&MinionsMove> = lm
+                        .iter()
+                        .filter(|m| !matches!(m, MinionsMove::EndPhase))
+                        .collect();
+                    if !non_end.is_empty() {
+                        *non_end[next_u64(&mut rng) as usize % non_end.len()]
+                    } else {
+                        lm[next_u64(&mut rng) as usize % lm.len()]
+                    }
+                } else {
+                    lm[next_u64(&mut rng) as usize % lm.len()]
+                };
+                s = Minions::apply(&s, &pick);
+            }
+        }
+
+        eprintln!(
+            "is_legal_exact_parity_with_legal_moves_wave6: total_checks={total_checks} \
+             (positive={positive_checks}, negative={negative_checks}, mismatches=0)"
+        );
+        assert!(
+            total_checks >= 50_000,
+            "expected >= 50,000 differential checks, got {total_checks}"
+        );
+    }
+
+    #[test]
+    fn bench_is_legal_vs_legal_moves_contains_wave6() {
+        let defs = [
+            UnitDef::new(3, 1, 2, 3, 3, 1, false, false, true, false),
+            UnitDef::new(4, 2, 4, 5, 2, 1, true, false, false, false),
+            UnitDef::new(5, 2, 3, 4, 2, 2, false, false, false, false).with_keywords(true, false),
+            UnitDef::new(4, 1, 2, 5, 2, 1, false, true, false, true).with_ward(true),
+        ];
+        let roster = UnitTable::from_slice(&defs);
+        let avail = roster.all_buyable_mask();
+
+        let mut s_atk = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_roster(roster, [avail, avail])
+            .with_spells_wave6(0xBEEF_6060);
+        s_atk.cells = [0; NUM_CELLS];
+        s_atk.pstate = [0; NUM_CELLS];
+        s_atk.spawn_locked = false;
+        s_atk.money = [9, 9];
+        s_atk.reinforcements[0][0] = 3;
+        s_atk.reinforcements[0][1] = 2;
+        s_atk.reinforcements[0][2] = 2;
+
+        // Populate a realistic late-game Full-46 board (~14 pieces + spells + terrains + blockade).
+        let my_layout = [
+            (idx(1, 1), Unit::NECROMANCER),
+            (idx(2, 1), Unit::slot(0)),
+            (idx(2, 2), Unit::slot(1)),
+            (idx(1, 2), Unit::slot(2)),
+            (idx(3, 1), Unit::slot(3)),
+            (idx(1, 3), Unit::ZOMBIE),
+            (idx(2, 3), Unit::ZOMBIE),
+        ];
+        let opp_layout = [
+            (idx(5, 5), Unit::NECROMANCER),
+            (idx(4, 4), Unit::slot(0)),
+            (idx(3, 3), Unit::slot(1)),
+            (idx(3, 2), Unit::slot(2)),
+            (idx(4, 3), Unit::slot(3)),
+            (idx(4, 2), Unit::ZOMBIE),
+            (idx(2, 4), Unit::ZOMBIE),
+        ];
+        for (c, u) in my_layout {
+            s_atk.cells[c as usize] = encode_cell(0, u);
+        }
+        for (c, u) in opp_layout {
+            s_atk.cells[c as usize] = encode_cell(1, u);
+        }
+        {
+            let sp = s_atk.spells.as_deref_mut().unwrap();
+            sp.mana = 2;
+            sp.terrains[TerrainKind::Firestorm.index()] = idx(0, 3);
+            sp.terrains[TerrainKind::Earthquake.index()] = idx(5, 2);
+            sp.blockades[1] |= bit(idx(0, 2));
+            let c = sp.cold_mut();
+            c.hands[0][SpellId::Portal.index()] = 1;
+            c.hands[0][SpellId::Reposition.index()] = 1;
+            c.hands[0][SpellId::ForceBack.index()] = 1;
+            c.hands[0][SpellId::DoubleStumble.index()] = 1;
+            c.hands[0][SpellId::Cleave.index()] = 1;
+            c.hands[0][SpellId::RaiseZombie.index()] = 1;
+            c.hands[0][SpellId::Terraform.index()] = 1;
+        }
+        let mut s_sp = s_atk.clone();
+        s_sp.phase = PHASE_SPAWN;
+
+        let queries: Vec<(&MinionsState, MinionsMove)> = vec![
+            (&s_atk, MinionsMove::Move { from: idx(2, 1), to: idx(3, 0) }),
+            (&s_atk, MinionsMove::Move { from: idx(2, 1), to: idx(3, 2) }), // illegal (occupied)
+            (&s_atk, MinionsMove::Attack { from: idx(2, 2), to: idx(3, 2) }),
+            (&s_atk, MinionsMove::Attack { from: idx(2, 2), to: idx(5, 5) }), // illegal (OOR)
+            (&s_atk, MinionsMove::Buy(Unit::slot(0))),
+            (&s_atk, MinionsMove::Buy(Unit::NECROMANCER)), // illegal
+            (&s_atk, MinionsMove::EndPhase),
+            (&s_sp, MinionsMove::Spawn { unit: Unit::ZOMBIE, at: idx(0, 1) }),
+            (&s_sp, MinionsMove::Spawn { unit: Unit::ZOMBIE, at: idx(6, 6) }), // illegal
+            (&s_sp, MinionsMove::EndPhase),
+        ];
+
+        // Verify 100% parity before timing.
+        for &(st, ref mv) in &queries {
+            assert_eq!(
+                Minions::is_legal(st, mv),
+                Minions::legal_moves(st).contains(mv)
+            );
+        }
+
+        let iters_slow = 50usize;
+        let t0 = Instant::now();
+        let mut acc_slow = 0usize;
+        for _ in 0..iters_slow {
+            for &(st, ref mv) in &queries {
+                acc_slow += usize::from(black_box(Minions::legal_moves(black_box(st)).contains(black_box(mv))));
+            }
+        }
+        let slow_ns = t0.elapsed().as_nanos() as f64 / (iters_slow * queries.len()) as f64;
+
+        let iters_fast = 5_000usize;
+        let t1 = Instant::now();
+        let mut acc_fast = 0usize;
+        for _ in 0..iters_fast {
+            for &(st, ref mv) in &queries {
+                acc_fast += usize::from(black_box(Minions::is_legal(black_box(st), black_box(mv))));
+            }
+        }
+        let fast_ns = t1.elapsed().as_nanos() as f64 / (iters_fast * queries.len()) as f64;
+        assert_eq!(acc_slow * (iters_fast / iters_slow), acc_fast);
+
+        let speedup = slow_ns / fast_ns.max(0.01);
+        eprintln!(
+            "bench_is_legal_vs_legal_moves_contains_wave6: \
+             legal_moves().contains()={slow_ns:.1} ns/call, \
+             is_legal()={fast_ns:.1} ns/call, speedup={speedup:.1}x"
+        );
+        assert!(
+            speedup > 20.0,
+            "expected is_legal to be >20x faster than legal_moves().contains(), got {speedup:.1}x"
         );
     }
 }
