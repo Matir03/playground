@@ -32362,7 +32362,7 @@ mod spells_wave1_tests {
 
     use super::{Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Stage, ValueOut};
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
-    use crate::map::{dist, idx, NUM_CELLS};
+    use crate::map::{idx, NUM_CELLS};
     use crate::spells::{SpellId, SpellState, WAVE1_SPELL_MASK};
     use crate::steps::StepState;
     use crate::tier1::{T1Params, Tier1};
@@ -32560,7 +32560,7 @@ mod spells_wave2_tests {
     use super::{Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, Stage, ValueOut};
     use crate::bitboard::has;
     use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
-    use crate::map::{dist, idx, NUM_CELLS};
+    use crate::map::{idx, NUM_CELLS};
     use crate::spells::{SpellId, SpellState, WAVE2_SPELL_MASK};
     use crate::steps::{turn_actions, StepState, PCB_NECRO_BASE_CHOICE};
     use crate::tier1::{T1Params, Tier1};
@@ -33399,7 +33399,7 @@ mod spells_wave3456_lattice_tests {
 mod spell_convergence_rooted_tests {
     use super::{ChildNode, Kid, Kind, LNode, Lattice, Rooted, RootedParams, NONE};
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
-    use crate::map::{dist, idx, NUM_CELLS};
+    use crate::map::{idx, NUM_CELLS};
     use crate::spells::{SpellId, SpellState, WAVE6_SPELL_MASK};
     use crate::steps::{PooledState, Stage, StepState};
     use crate::turn::NO_MOVE;
@@ -33740,7 +33740,7 @@ mod lattice_xworld_speedup_tests {
     };
     use crate::bitboard::{bit, cells};
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
-    use crate::map::{dist, idx, NUM_CELLS};
+    use crate::map::{idx, NUM_CELLS};
     use crate::spells::{SpellId, SpellState, WAVE6_SPELL_MASK};
     use crate::steps::{
         set_lazy_witness_test_override, Stage, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
