@@ -2726,9 +2726,11 @@ impl StepState {
                     }
                 }
                 Stage::PostCombatBoard => {
-                    let (opts, witness_opt) = self.spell_options_mode_with_witness(
+                    let lazy_settle_pcb = lazy_next && lazy_witness();
+                    let (opts, witness_opt, lazy_has_more) = self.spell_options_mode_with_witness(
                         2,
                         false,
+                        lazy_settle_pcb,
                         precomputed_pcb_witness.take(),
                     );
                     if opts.is_empty() {
@@ -2740,7 +2742,7 @@ impl StepState {
                         return;
                     }
                     allow_lazy_pcb_dead = false;
-                    if opts.len() == 1 {
+                    if opts.len() == 1 && !lazy_has_more {
                         let (choice, cell) = opts[0];
                         self.apply_pcb_choice_inner(choice, cell);
                     } else {
@@ -6179,27 +6181,29 @@ impl StepState {
         &self,
         limit: usize,
         lazy_pcb: bool,
+        lazy_settle: bool,
         precomputed_witness: Option<PcbFastWitness>,
-    ) -> (Vec<(u8, u8)>, Option<PcbFastWitness>) {
+    ) -> (Vec<(u8, u8)>, Option<PcbFastWitness>, bool) {
         if self.invalid {
-            return (Vec::new(), None);
+            return (Vec::new(), None, false);
         }
         let Some(post) = self.post.as_deref() else {
-            return (Vec::new(), None);
+            return (Vec::new(), None, false);
         };
         if self.stage == Stage::PostCombatBoard {
             let Some(ctx) = self.pcb_ctx.as_deref() else {
-                return (Vec::new(), None);
+                return (Vec::new(), None, false);
             };
             return self.pcb_options_mode_with_witness(
                 post,
                 ctx,
                 limit,
                 lazy_pcb,
+                lazy_settle,
                 precomputed_witness,
             );
         }
-        (self.spell_options_mode(limit, lazy_pcb), None)
+        (self.spell_options_mode(limit, lazy_pcb), None, false)
     }
 
     fn pcb_options_mode_with_witness(
@@ -6208,8 +6212,9 @@ impl StepState {
         ctx: &PcbCtx,
         limit: usize,
         lazy_pcb: bool,
+        lazy_settle: bool,
         precomputed_witness: Option<PcbFastWitness>,
-    ) -> (Vec<(u8, u8)>, Option<PcbFastWitness>) {
+    ) -> (Vec<(u8, u8)>, Option<PcbFastWitness>, bool) {
         let early = limit < usize::MAX;
         let necro_move = self.pcb_necro_move();
         let mut out = Vec::new();
@@ -6264,7 +6269,7 @@ impl StepState {
                         out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
                         fast_necro_pushed |= bit(dst);
                         if out.len() >= limit {
-                            return (out, precomputed_witness);
+                            return (out, precomputed_witness, false);
                         }
                     }
                 }
@@ -6332,7 +6337,7 @@ impl StepState {
                         out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
                         fast_necro_pushed |= bit(dst);
                         if early && out.len() >= limit {
-                            return (out, witness_opt);
+                            return (out, witness_opt, false);
                         }
                     } else if !early && pcb_feasible(ctx, k, &self.spec.spawns, false) {
                         out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
@@ -6394,7 +6399,7 @@ impl StepState {
                                 if pcb_feasible(ctx, k, &self.spec.spawns, false) {
                                     out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
                                     if out.len() >= limit {
-                                        return (out, witness_opt);
+                                        return (out, witness_opt, false);
                                     }
                                 }
                             }
@@ -6403,7 +6408,7 @@ impl StepState {
                 }
             }
             out.sort_unstable();
-            return (out, witness_opt);
+            return (out, witness_opt, false);
         }
 
         let has_portal = ctx.budget.c_portal > 0 && ctx.budget.phi_budget > 0;
@@ -6601,7 +6606,7 @@ impl StepState {
                 for h in cells(fast_hits) {
                     out.push((t, h));
                     if early && out.len() >= limit {
-                        return (out, witness_opt);
+                        return (out, witness_opt, false);
                     }
                 }
             }
@@ -6609,18 +6614,20 @@ impl StepState {
 
         if lazy_pcb {
             out.sort_unstable();
-            return (out, None);
+            return (out, None, false);
         }
 
-        // In `early` mode (`settle_inner`), only fall back to `pcb_feasible_complete_checked`
-        // and slow per-candidate `pcb_feasible` when O(1) fast-accepts found `< limit` options!
+        // In `early` mode (`settle_with_mode`), avoid redundant `pcb_feasible_complete_checked`
+        // and `slow_bb` `pcb_feasible` solves:
+        // 1. Under `lazy_settle` (`lazy_next && lazy_witness()`), once >= 1 proven legal option is
+        //    known AND >= 1 unvalidated O(1)-filtered candidate remains, stop settling immediately
+        //    and let `Lattice::prepare` emit lazy kids instead of eagerly solving all `slow_bb`.
+        // 2. Always probe `PCB_FEAS_CACHE` in O(1) across `slow_bb` / Necro candidates BEFORE
+        //    running any cold `pcb_feasible_complete_checked` or `pcb_feasible` solve.
+        let mut slow_necro_done_bb: Bb = 0;
+        let mut slow_spawn_done_bb = [0 as Bb; NUM_UNITS];
+        let mut rem_slow_cands = 0usize;
         if early {
-            if pcb_feasible_complete_checked(post, ctx, necro_move, &self.spec.spawns) {
-                out.push((PCB_DONE_CHOICE, 0));
-                if out.len() >= limit {
-                    return (out, witness_opt);
-                }
-            }
             if let Some(ni) = ctx.necro_idx {
                 if necro_move == NO_MOVE {
                     let reach = ctx.units[ni].reach_0;
@@ -6634,10 +6641,84 @@ impl StepState {
                         {
                             continue;
                         }
+                        if let Some(v) = pcb_feasible_cached_lookup(ctx, k, &self.spec.spawns, false)
+                        {
+                            slow_necro_done_bb |= bit(dst);
+                            if v == PcbFeasVerdict::Feasible {
+                                out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                                if out.len() >= limit {
+                                    return (out, witness_opt, false);
+                                }
+                            }
+                        } else {
+                            rem_slow_cands += 1;
+                        }
+                    }
+                }
+            }
+            let mut next_spawns = self.spec.spawns;
+            for t in 1..NUM_UNITS as u8 {
+                let ti = t as usize;
+                let fast_bb = witness_opt.as_ref().map_or(0, |w| w.fast_accept_bb[ti]);
+                let slow_bb = cand_by_type[ti] & !fast_bb;
+                if slow_bb == 0 {
+                    continue;
+                }
+                for h in cells(slow_bb) {
+                    next_spawns[h as usize] = t;
+                    if let Some(v) =
+                        pcb_feasible_cached_lookup(ctx, necro_move, &next_spawns, false)
+                    {
+                        slow_spawn_done_bb[ti] |= bit(h);
+                        if v == PcbFeasVerdict::Feasible {
+                            out.push((t, h));
+                            if out.len() >= limit {
+                                return (out, witness_opt, false);
+                            }
+                        }
+                    } else {
+                        rem_slow_cands += 1;
+                    }
+                    next_spawns[h as usize] = 0;
+                    if lazy_settle && !out.is_empty() && rem_slow_cands > 0 {
+                        return (out, witness_opt, true);
+                    }
+                }
+            }
+            if lazy_settle && !out.is_empty() && rem_slow_cands > 0 {
+                return (out, witness_opt, true);
+            }
+            if pcb_feasible_complete_checked(post, ctx, necro_move, &self.spec.spawns) {
+                out.push((PCB_DONE_CHOICE, 0));
+                if out.len() >= limit {
+                    return (out, witness_opt, false);
+                }
+                if lazy_settle && rem_slow_cands > 0 {
+                    return (out, witness_opt, true);
+                }
+            }
+            if let Some(ni) = ctx.necro_idx {
+                if necro_move == NO_MOVE {
+                    let reach = ctx.units[ni].reach_0;
+                    let n_orig = ctx.necro_orig;
+                    for k in 0..N_OFFSETS as u8 {
+                        let dst = MOVE_DEST[n_orig as usize][k as usize];
+                        if dst == NO_CELL
+                            || !has(reach, dst)
+                            || self.spec.spawns[dst as usize] != 0
+                            || has(fast_necro_pushed, dst)
+                            || has(slow_necro_done_bb, dst)
+                        {
+                            continue;
+                        }
+                        rem_slow_cands = rem_slow_cands.saturating_sub(1);
                         if pcb_feasible(ctx, k, &self.spec.spawns, false) {
                             out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
                             if out.len() >= limit {
-                                return (out, witness_opt);
+                                return (out, witness_opt, false);
+                            }
+                            if lazy_settle && rem_slow_cands > 0 {
+                                return (out, witness_opt, true);
                             }
                         }
                     }
@@ -6649,23 +6730,31 @@ impl StepState {
         for t in 1..NUM_UNITS as u8 {
             let ti = t as usize;
             let fast_bb = witness_opt.as_ref().map_or(0, |w| w.fast_accept_bb[ti]);
-            let slow_bb = cand_by_type[ti] & !fast_bb;
+            let slow_bb = cand_by_type[ti] & !fast_bb & !slow_spawn_done_bb[ti];
             if slow_bb == 0 {
                 continue;
             }
             for h in cells(slow_bb) {
+                if early {
+                    rem_slow_cands = rem_slow_cands.saturating_sub(1);
+                }
                 next_spawns[h as usize] = t;
                 if pcb_feasible(ctx, necro_move, &next_spawns, false) {
                     out.push((t, h));
-                    if early && out.len() >= limit {
-                        return (out, witness_opt);
+                    if early {
+                        if out.len() >= limit {
+                            return (out, witness_opt, false);
+                        }
+                        if lazy_settle && rem_slow_cands > 0 {
+                            return (out, witness_opt, true);
+                        }
                     }
                 }
                 next_spawns[h as usize] = 0;
             }
         }
         out.sort_unstable();
-        (out, witness_opt)
+        (out, witness_opt, false)
     }
 
     fn spell_options_mode(&self, limit: usize, lazy_pcb: bool) -> Vec<(u8, u8)> {
@@ -6681,7 +6770,7 @@ impl StepState {
                 return Vec::new();
             };
             return self
-                .pcb_options_mode_with_witness(post, ctx, limit, lazy_pcb, None)
+                .pcb_options_mode_with_witness(post, ctx, limit, lazy_pcb, false, None)
                 .0;
         }
         let Some(sp) = post.spells.as_deref() else {
