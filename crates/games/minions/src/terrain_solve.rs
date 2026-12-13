@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::bitboard::{bit, cells, has, reachable, Bb, FULL};
+use crate::direct_spell_dp::{direct_spell_dp_enabled, try_solve_direct, DirectResult};
 use crate::game::{Minions, MinionsMove, MinionsState, EXHAUSTED};
 use crate::legal::{
     check_exile as legal_check_exile, decide, disp_tier2_may_help, DestCommit, Fate, Plan, Query,
@@ -21,7 +22,7 @@ use crate::legal::{
 use crate::map::{dist, rot, NEIGHBORS, NO_CELL, NUM_CELLS};
 use crate::sat::{
     combat_board_hash, combat_spell_hand_key, has_cached_pure_sat, has_cached_spell_sat,
-    has_combat_spells, has_disp_spells, sat_solver_builds,
+    has_combat_spells, has_disp_spells, sat_solver_builds, verify as sat_verify, Fix,
 };
 use crate::spells::{
     DurCast, SpellId, SpellTurnSpec, TerrainOp, NUM_SPELLS, TERRAIN_OP_NATIVE,
@@ -933,10 +934,12 @@ fn quick_hall_reject_spec(s: &MinionsState, spec: &TurnSpec, allow_exile: bool) 
 }
 
 /// Hard per-call cap on distinct cold CaDiCaL solver builds inside `terrain_solve`
-/// (`has_valid_reloc_schedule` / `try_cleared_masks`). When hit, remaining uncached SAT checks
-/// bail out cleanly as `Unknown` (`TerrainCombatVerdict::Undecided`) instead of spinning up
-/// unbounded solvers or issuing a false refutation.
-pub(crate) const MAX_TERRAIN_COLD_SAT_BUILDS: u64 = 4;
+/// (`has_valid_reloc_schedule` / `try_cleared_masks`) for partial (`has_open`) decision queries.
+/// Wave 9 (`#352` Item 3): set to `0` so partial terrain queries route through pure-Rust
+/// `direct_spell_dp::try_solve_direct` and return `Unknown`/`Undecided` on `EscalateToSat` instead
+/// of constructing/dropping throwaway 25-MB per-mask C++ `TurnSat` solvers. Complete (`!has_open`)
+/// queries use `ColdSatBudget::unlimited()` to preserve exact realization (`finish_moves_fail == 0`).
+pub(crate) const MAX_TERRAIN_COLD_SAT_BUILDS: u64 = 0;
 
 #[cfg(test)]
 thread_local! {
@@ -999,7 +1002,14 @@ impl ColdSatBudget {
 
     #[inline]
     fn allow_sat_for(&mut self, s: &MinionsState, allow_exile: bool) -> bool {
-        if self.cap == u64::MAX || self.used < self.cap || self.is_warm_for(s, allow_exile) {
+        if self.cap == u64::MAX {
+            return true;
+        }
+        if self.cap == 0 {
+            self.hit = true;
+            return false;
+        }
+        if self.used < self.cap || self.is_warm_for(s, allow_exile) {
             return true;
         }
         self.hit = true;
@@ -1024,9 +1034,318 @@ pub enum RelocScheduleVerdict {
 }
 
 enum StaticTerrainPlanResult {
+    /// Verified legal combat witness on `s_m`.
     Found(Plan),
-    Impossible,
+    /// Exact refutation of the FULL query `q` on `s_m` (including open friends & displacements).
+    RefutedExact,
+    /// Single-spec / greedy realization failed (only proves refutation when `!has_open && !disp_may_help`).
+    GreedyFailed,
+    /// Unknown / escalated / cold-SAT-capped -> caller must return `Verdict::Undecided`.
     Unknown,
+}
+
+enum DirectQueryOutcome {
+    Witness(Plan),
+    Refuted,
+    Escalate,
+}
+
+/// True iff `s` carries mid-turn spell state (`repeat_spell`, `force_backed`, `crit_stacks`, or
+/// pre-existing enemy `ImpendingDoom`) where a `direct_spell_dp` refutation must conservatively
+/// escalate rather than hard-reject.
+#[inline]
+fn has_unencoded_midturn_state(s: &MinionsState) -> bool {
+    let Some(sp) = s.spells.as_deref() else {
+        return false;
+    };
+    if sp.repeat_spell || sp.force_backed != 0 || sp.crit_stacks.iter().any(|&c| c > 0) {
+        return true;
+    }
+    if sp.has_any_dur {
+        for e in cells(s.side_bb(1 - s.side)) {
+            if sp.unit_durs[e as usize].doom_count() > 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn query_has_enemy_necro_kill(root: &Root, q: &Query) -> bool {
+    let s = &root.base;
+    let opp = 1 - s.side;
+    root.enemies
+        .iter()
+        .enumerate()
+        .any(|(ei, e)| q.fate[ei] == Fate::Kill && s.stats_for(opp, e.unit).necromancer)
+}
+
+#[inline]
+fn spec_has_enemy_necro_kill(s: &MinionsState, spec: &TurnSpec) -> bool {
+    let opp = 1 - s.side;
+    cells(s.side_bb(opp)).any(|e| {
+        spec.targets[e as usize] == TARGET_KILL
+            && s.piece_at(e)
+                .is_some_and(|(sd, u)| s.stats_for(sd, u).necromancer)
+    })
+}
+
+/// Convert a [`Query`] into [`Fix`] assumptions for `direct_spell_dp::try_solve_direct`.
+/// Returns `None` iff a committed friend move/exile is structurally impossible.
+fn query_to_fixes(root: &Root, q: &Query) -> Option<Vec<Fix>> {
+    let s = &root.base;
+    let me = s.side;
+    let mut fixes = Vec::with_capacity(root.friends.len() + root.enemies.len());
+    for (ei, e) in root.enemies.iter().enumerate() {
+        match q.fate[ei] {
+            Fate::Open => {}
+            Fate::Stay => fixes.push(Fix::Fate {
+                cell: e.cell,
+                t: TARGET_STAY,
+            }),
+            Fate::Kill => fixes.push(Fix::Fate {
+                cell: e.cell,
+                t: TARGET_KILL,
+            }),
+            Fate::Unsummon => fixes.push(Fix::Fate {
+                cell: e.cell,
+                t: TARGET_UNSUMMON,
+            }),
+        }
+    }
+    for (fi, f) in root.friends.iter().enumerate() {
+        match q.dest[fi] {
+            DestCommit::Open => {}
+            DestCommit::At(c) => {
+                let k = offset_index(f.cell, c)?;
+                fixes.push(Fix::Move { cell: f.cell, k });
+            }
+            DestCommit::Exiled => {
+                if !q.allow_exile || s.stats_for(me, f.unit).necromancer {
+                    return None;
+                }
+                fixes.push(Fix::Move {
+                    cell: f.cell,
+                    k: MOVE_EXILE,
+                });
+            }
+        }
+    }
+    Some(fixes)
+}
+
+/// Build rotated (`side == 0`) [`Fix`] assumptions for a `side == 1` `(root, q)` pair.
+fn rotate_fixes_from_query(root: &Root, q: &Query) -> Option<Vec<Fix>> {
+    let s = &root.base;
+    let me = s.side;
+    let mut fixes = Vec::with_capacity(root.friends.len() + root.enemies.len());
+    for (ei, e) in root.enemies.iter().enumerate() {
+        let rc = rot(e.cell as usize) as u8;
+        match q.fate[ei] {
+            Fate::Open => {}
+            Fate::Stay => fixes.push(Fix::Fate {
+                cell: rc,
+                t: TARGET_STAY,
+            }),
+            Fate::Kill => fixes.push(Fix::Fate {
+                cell: rc,
+                t: TARGET_KILL,
+            }),
+            Fate::Unsummon => fixes.push(Fix::Fate {
+                cell: rc,
+                t: TARGET_UNSUMMON,
+            }),
+        }
+    }
+    for (fi, f) in root.friends.iter().enumerate() {
+        let rf = rot(f.cell as usize) as u8;
+        match q.dest[fi] {
+            DestCommit::Open => {}
+            DestCommit::At(c) => {
+                let rd = rot(c as usize) as u8;
+                let k = offset_index(rf, rd)?;
+                fixes.push(Fix::Move { cell: rf, k });
+            }
+            DestCommit::Exiled => {
+                if !q.allow_exile || s.stats_for(me, f.unit).necromancer {
+                    return None;
+                }
+                fixes.push(Fix::Move {
+                    cell: rf,
+                    k: MOVE_EXILE,
+                });
+            }
+        }
+    }
+    Some(fixes)
+}
+
+fn plan_spec_matches_query(root: &Root, q: &Query, spec: &TurnSpec) -> bool {
+    for (ei, e) in root.enemies.iter().enumerate() {
+        let got = spec.targets[e.cell as usize];
+        match q.fate[ei] {
+            Fate::Open => {}
+            Fate::Stay if got != TARGET_STAY => return false,
+            Fate::Kill if got != TARGET_KILL => return false,
+            Fate::Unsummon if got != TARGET_UNSUMMON => return false,
+            _ => {}
+        }
+    }
+    for (fi, f) in root.friends.iter().enumerate() {
+        let got = match spec.moves[f.cell as usize] {
+            NO_MOVE => 0,
+            k => k,
+        };
+        if !q.allow_exile && got == MOVE_EXILE {
+            return false;
+        }
+        match q.dest[fi] {
+            DestCommit::Open => {}
+            DestCommit::Exiled if got != MOVE_EXILE => return false,
+            DestCommit::At(c) => {
+                let Some(want) = offset_index(f.cell, c) else {
+                    return false;
+                };
+                if got != want {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn replay_direct_order(
+    base: &MinionsState,
+    order: &[MinionsMove],
+    allow_exile: bool,
+) -> Option<(MinionsState, Vec<MinionsMove>, bool)> {
+    let start_post_reset = base.post_reset_same_turn;
+    let start_scores = base.scores;
+    let mut cur = base.clone();
+    let mut acts = Vec::with_capacity(order.len());
+    for &mv in order {
+        let reset = (!start_post_reset && cur.post_reset_same_turn) || cur.scores != start_scores;
+        if cur.winner != 0 || reset {
+            break;
+        }
+        if matches!(mv, MinionsMove::EndPhase) {
+            break;
+        }
+        if !allow_exile && matches!(mv, MinionsMove::Exile { .. }) {
+            return None;
+        }
+        if let MinionsMove::Attack { to, .. } | MinionsMove::AttackSplit { to, .. } = mv {
+            if cur.piece_at(to).is_none_or(|(sd, _)| sd == cur.side) {
+                continue;
+            }
+        }
+        if !Minions::is_legal(&cur, &mv) {
+            return None;
+        }
+        cur = Minions::apply(&cur, &mv);
+        acts.push(mv);
+    }
+    let won = cur.winner != 0
+        || (!start_post_reset && cur.post_reset_same_turn)
+        || cur.scores != start_scores;
+    Some((cur, acts, won))
+}
+
+/// Pure-Rust `direct_spell_dp::try_solve_direct` probe on static board `root.base` for query `q`
+/// (must be called under `TerrainSolveGuard` so remaining terrains are treated as fixed).
+fn try_direct_on_query(root: &Root, q: &Query, q_fixes: &[Fix]) -> DirectQueryOutcome {
+    let s = &root.base;
+    if !s.spells_enabled || !direct_spell_dp_enabled() || query_has_enemy_necro_kill(root, q) {
+        return DirectQueryOutcome::Escalate;
+    }
+    if s.side == 0 {
+        return match try_solve_direct(s, q_fixes, q.allow_exile) {
+            DirectResult::Witness(spec, order) => {
+                if let Some((end, actions, won)) = replay_direct_order(s, &order, q.allow_exile) {
+                    if (won || sat_verify(s, &spec, &actions).is_ok())
+                        && plan_spec_matches_query(root, q, &spec)
+                    {
+                        return DirectQueryOutcome::Witness(Plan {
+                            actions,
+                            spec,
+                            won,
+                            end,
+                        });
+                    }
+                }
+                DirectQueryOutcome::Escalate
+            }
+            DirectResult::Refuted(_) => {
+                if !has_unencoded_midturn_state(s) {
+                    DirectQueryOutcome::Refuted
+                } else {
+                    DirectQueryOutcome::Escalate
+                }
+            }
+            DirectResult::EscalateToSat => DirectQueryOutcome::Escalate,
+        };
+    }
+
+    let Some(rot_fixes) = rotate_fixes_from_query(root, q) else {
+        return DirectQueryOutcome::Refuted;
+    };
+    let s_rot = s.rotated();
+    match try_solve_direct(&s_rot, &rot_fixes, q.allow_exile) {
+        DirectResult::Witness(spec_r, order_r) => {
+            if let Some((end_r, acts_r, won)) = replay_direct_order(&s_rot, &order_r, q.allow_exile)
+            {
+                if won || sat_verify(&s_rot, &spec_r, &acts_r).is_ok() {
+                    let spec = spec_r.rotated();
+                    let actions: Vec<MinionsMove> =
+                        acts_r.iter().map(MinionsMove::rotated).collect();
+                    let end = end_r.rotated();
+                    if verify_actions_legal(s, &actions) && plan_spec_matches_query(root, q, &spec)
+                    {
+                        return DirectQueryOutcome::Witness(Plan {
+                            actions,
+                            spec,
+                            won,
+                            end,
+                        });
+                    }
+                }
+            }
+            DirectQueryOutcome::Escalate
+        }
+        DirectResult::Refuted(_) => {
+            if !has_unencoded_midturn_state(&s_rot) {
+                DirectQueryOutcome::Refuted
+            } else {
+                DirectQueryOutcome::Escalate
+            }
+        }
+        DirectResult::EscalateToSat => DirectQueryOutcome::Escalate,
+    }
+}
+
+fn spec_matches_rem_spec(s_fin: &MinionsState, w: &TurnSpec, rem_spec: &TurnSpec) -> bool {
+    for f in cells(s_fin.side_bb(0)) {
+        let want = match rem_spec.moves[f as usize] {
+            NO_MOVE => 0,
+            k => k,
+        };
+        let got = match w.moves[f as usize] {
+            NO_MOVE => 0,
+            k => k,
+        };
+        if got != want {
+            return false;
+        }
+    }
+    for e in cells(s_fin.side_bb(1)) {
+        if w.targets[e as usize] != rem_spec.targets[e as usize] {
+            return false;
+        }
+    }
+    true
 }
 
 enum PostTerrainCombatResult {
@@ -1099,7 +1418,45 @@ fn solve_post_terrain_combat(
     if let Ok((end_state, rem_acts)) = attack_part_combat_only_fast(s_fin, rem_spec, allow_exile) {
         return PostTerrainCombatResult::Ok(end_state, rem_acts);
     }
-    // 2. Zero-CaDiCaL pure-Rust `legal::check_exile` pre-filter (sound relaxation whenever no
+    // 2. Zero-CaDiCaL pure-Rust `direct_spell_dp::try_solve_direct` on the residual combat board
+    //    (solves or soundly refutes post-terrain combat spells & relays with 0 C++ TurnSat builds).
+    if s_fin.spells_enabled
+        && direct_spell_dp_enabled()
+        && !spec_has_enemy_necro_kill(s_fin, rem_spec)
+    {
+        let mut fixes = Vec::with_capacity(16);
+        for f in cells(s_fin.side_bb(0)) {
+            let k = match rem_spec.moves[f as usize] {
+                NO_MOVE => 0,
+                k => k,
+            };
+            fixes.push(Fix::Move { cell: f, k });
+        }
+        for e in cells(s_fin.side_bb(1)) {
+            fixes.push(Fix::Fate {
+                cell: e,
+                t: rem_spec.targets[e as usize],
+            });
+        }
+        match try_solve_direct(s_fin, &fixes, allow_exile) {
+            DirectResult::Witness(w, order) => {
+                if let Some((cur, acts, won)) = replay_direct_order(s_fin, &order, allow_exile) {
+                    if won
+                        || (sat_verify(s_fin, &w, &acts).is_ok()
+                            && spec_matches_rem_spec(s_fin, &w, rem_spec))
+                    {
+                        return PostTerrainCombatResult::Ok(cur, acts);
+                    }
+                }
+            }
+            DirectResult::Refuted(_) if !has_unencoded_midturn_state(s_fin) => {
+                failed_leaves.insert(leaf_key);
+                return PostTerrainCombatResult::Failed;
+            }
+            DirectResult::Refuted(_) | DirectResult::EscalateToSat => {}
+        }
+    }
+    // 3. Zero-CaDiCaL pure-Rust `legal::check_exile` pre-filter (sound relaxation whenever no
     //    mid-turn enemy damage/crit/B3/force_backed is present; replay-verified on Accept).
     if no_midturn_enemy_state(s_fin) {
         let fated: Vec<u8> = cells(s_fin.side_bb(1)).collect();
@@ -1667,17 +2024,19 @@ fn has_valid_reloc_schedule_in(
                     PostTerrainCombatResult::Ok(end_state, combat_acts) => {
                         let mut all_acts = acts0;
                         all_acts.extend(combat_acts);
-                        return RelocScheduleVerdict::Found(TerrainRelocSchedule {
-                            mask: eff_mask,
-                            needs_mana_well: use_well,
-                            ops: ops0,
-                            alt_ops: alt0,
-                            cards_spent: norm_cards,
-                            raw_mana_spent: 0,
-                            witness: fc,
-                            actions: all_acts,
-                            end_state,
-                        });
+                        if verify_actions_legal(base, &all_acts) {
+                            return RelocScheduleVerdict::Found(TerrainRelocSchedule {
+                                mask: eff_mask,
+                                needs_mana_well: use_well,
+                                ops: ops0,
+                                alt_ops: alt0,
+                                cards_spent: norm_cards,
+                                raw_mana_spent: 0,
+                                witness: fc,
+                                actions: all_acts,
+                                end_state,
+                            });
+                        }
                     }
                     PostTerrainCombatResult::BudgetCapped => {
                         return RelocScheduleVerdict::Unknown;
@@ -2336,30 +2695,65 @@ fn static_decide_on_mask(
 ) -> Verdict {
     let root = ctx.root_for_mask(mask);
     let s_m = &root.base;
+    let midturn_unencoded = has_unencoded_midturn_state(s_m);
     if !s_m.has_any_terrain_or_blockade() {
-        return decide(&root, q);
+        let v = match decide(&root, q) {
+            Verdict::Reject(r) if midturn_unencoded => Verdict::Undecided(r),
+            other => other,
+        };
+        if mask == 0 || !matches!(v, Verdict::Undecided(_)) {
+            return v;
+        }
+        let Verdict::Undecided(r) = v else {
+            unreachable!();
+        };
+        let has_open = query_has_open(q);
+        let disp_may_help = root.has_disp_spells && disp_tier2_may_help(&root, q);
+        return match try_build_static_terrain_plan(ctx, &root, q, budget) {
+            StaticTerrainPlanResult::Found(alt_plan) => Verdict::Accept(Box::new(alt_plan)),
+            StaticTerrainPlanResult::RefutedExact => {
+                Verdict::Reject(Reason::NoPlan("refuted by direct spell DP"))
+            }
+            StaticTerrainPlanResult::Unknown => Verdict::Undecided(r),
+            StaticTerrainPlanResult::GreedyFailed => {
+                if !has_open && !disp_may_help && !midturn_unencoded {
+                    Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
+                } else {
+                    Verdict::Undecided(r)
+                }
+            }
+        };
     }
 
     // Fast exact static terrain/blockade necessary filter before calling `legal::decide`.
-    if let Some(reason) = static_terrain_necessary_reject(&root, q) {
-        return Verdict::Reject(reason);
+    if !midturn_unencoded {
+        if let Some(reason) = static_terrain_necessary_reject(&root, q) {
+            return Verdict::Reject(reason);
+        }
     }
 
     let has_open = query_has_open(q);
 
     let disp_may_help = root.has_disp_spells && disp_tier2_may_help(&root, q);
-    match decide(&root, q) {
+    let base_verdict = match decide(&root, q) {
+        Verdict::Reject(r) if midturn_unencoded => Verdict::Undecided(r),
+        other => other,
+    };
+    match base_verdict {
         Verdict::Accept(plan) => {
             if verify_actions_legal(s_m, &plan.actions) {
                 Verdict::Accept(plan)
             } else {
                 match try_build_static_terrain_plan(ctx, &root, q, budget) {
                     StaticTerrainPlanResult::Found(alt_plan) => Verdict::Accept(Box::new(alt_plan)),
+                    StaticTerrainPlanResult::RefutedExact => {
+                        Verdict::Reject(Reason::NoPlan("refuted by direct spell DP"))
+                    }
                     StaticTerrainPlanResult::Unknown => {
                         Verdict::Undecided(Reason::NoPlan("terrain cold SAT budget exhausted"))
                     }
-                    StaticTerrainPlanResult::Impossible => {
-                        if has_open || disp_may_help {
+                    StaticTerrainPlanResult::GreedyFailed => {
+                        if has_open || disp_may_help || midturn_unencoded {
                             Verdict::Undecided(Reason::NoPlan("blocked by terrain or blockade"))
                         } else {
                             Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
@@ -2371,9 +2765,12 @@ fn static_decide_on_mask(
         Verdict::Reject(r) => Verdict::Reject(r),
         Verdict::Undecided(r) => match try_build_static_terrain_plan(ctx, &root, q, budget) {
             StaticTerrainPlanResult::Found(alt_plan) => Verdict::Accept(Box::new(alt_plan)),
+            StaticTerrainPlanResult::RefutedExact => {
+                Verdict::Reject(Reason::NoPlan("refuted by direct spell DP"))
+            }
             StaticTerrainPlanResult::Unknown => Verdict::Undecided(r),
-            StaticTerrainPlanResult::Impossible => {
-                if !has_open && !disp_may_help {
+            StaticTerrainPlanResult::GreedyFailed => {
+                if !has_open && !disp_may_help && !midturn_unencoded {
                     Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
                 } else {
                     Verdict::Undecided(r)
@@ -2392,7 +2789,13 @@ fn static_terrain_necessary_reject(root: &Root, q: &Query) -> Option<Reason> {
 
 /// Terrain/blockade-aware witness builder for static `root.base` when `legal::decide` returns
 /// `Undecided` (e.g. a ground unit detouring around a `Flood` hex before `legal.rs::Root::new`
-/// includes terrain obstacles).
+/// includes terrain obstacles, or combat-spell assistance).
+///
+/// Wave 9 (`#352` Item 3): routes the actual (partial or complete) query `q` through pure-Rust
+/// `direct_spell_dp::try_solve_direct` FIRST (`0` C++ `TurnSat` builds). On `EscalateToSat`,
+/// partial queries try only the zero-SAT fast realizer and return `Unknown` (`Verdict::Undecided`)
+/// without constructing throwaway per-mask C++ `TurnSat` solvers; complete queries still retain
+/// exact SAT realization fallback (`finish_moves_fail == 0`).
 fn try_build_static_terrain_plan(
     ctx: &TerrainClearCtx,
     root: &Root,
@@ -2400,6 +2803,17 @@ fn try_build_static_terrain_plan(
     budget: &mut ColdSatBudget,
 ) -> StaticTerrainPlanResult {
     let _terrain_guard = TerrainSolveGuard::enter();
+    let Some(q_fixes) = query_to_fixes(root, q) else {
+        return StaticTerrainPlanResult::RefutedExact;
+    };
+
+    // 1. Pure-Rust `direct_spell_dp::try_solve_direct` on the actual query `q` (partial or complete).
+    match try_direct_on_query(root, q, &q_fixes) {
+        DirectQueryOutcome::Witness(plan) => return StaticTerrainPlanResult::Found(plan),
+        DirectQueryOutcome::Refuted => return StaticTerrainPlanResult::RefutedExact,
+        DirectQueryOutcome::Escalate => {}
+    }
+
     let s = &root.base;
     let me = s.side;
     let mut stay_enemies: Bb = 0;
@@ -2419,14 +2833,14 @@ fn try_build_static_terrain_plan(
         match q.dest[fi] {
             DestCommit::At(c) => {
                 let Some(k) = offset_index(f.cell, c) else {
-                    return StaticTerrainPlanResult::Impossible;
+                    return StaticTerrainPlanResult::RefutedExact;
                 };
                 spec.moves[f.cell as usize] = k;
                 claimed |= bit(c);
             }
             DestCommit::Exiled => {
                 if !q.allow_exile || s.stats_for(me, f.unit).necromancer {
-                    return StaticTerrainPlanResult::Impossible;
+                    return StaticTerrainPlanResult::RefutedExact;
                 }
                 spec.moves[f.cell as usize] = MOVE_EXILE;
             }
@@ -2475,7 +2889,7 @@ fn try_build_static_terrain_plan(
     }
 
     if quick_hall_reject_spec(s, &spec, q.allow_exile) {
-        return StaticTerrainPlanResult::Impossible;
+        return StaticTerrainPlanResult::GreedyFailed;
     }
     let bh = stripped_combat_board_hash(s);
     let sh = combat_spec_hash(&spec);
@@ -2486,7 +2900,7 @@ fn try_build_static_terrain_plan(
     (ka, kb) = mix_u128(ka, kb, u64::from(q.allow_exile));
     let memo_key = finish_u128(ka, kb);
     if ctx.failed_static_specs.borrow().contains(&memo_key) {
-        return StaticTerrainPlanResult::Impossible;
+        return StaticTerrainPlanResult::GreedyFailed;
     }
 
     let (end, actions) = match attack_part_combat_only_fast(s, &spec, q.allow_exile) {
@@ -2505,7 +2919,7 @@ fn try_build_static_terrain_plan(
                     if cache.len() < 2048 {
                         cache.insert(memo_key);
                     }
-                    return StaticTerrainPlanResult::Impossible;
+                    return StaticTerrainPlanResult::GreedyFailed;
                 }
             }
         }
@@ -2515,7 +2929,7 @@ fn try_build_static_terrain_plan(
         if cache.len() < 2048 {
             cache.insert(memo_key);
         }
-        return StaticTerrainPlanResult::Impossible;
+        return StaticTerrainPlanResult::GreedyFailed;
     }
     let won = end.winner != 0
         || (!s.post_reset_same_turn && end.post_reset_same_turn)
@@ -2524,11 +2938,13 @@ fn try_build_static_terrain_plan(
         // Verify all committed targets and moves were honored.
         for (ei, e) in root.enemies.iter().enumerate() {
             match q.fate[ei] {
-                Fate::Kill | Fate::Unsummon if end.piece_at(e.cell).is_some() => {
-                    return StaticTerrainPlanResult::Impossible;
+                Fate::Kill | Fate::Unsummon
+                    if end.piece_at(e.cell).is_some_and(|(sd, _)| sd != me) =>
+                {
+                    return StaticTerrainPlanResult::GreedyFailed;
                 }
                 Fate::Stay if end.piece_at(e.cell).is_none() => {
-                    return StaticTerrainPlanResult::Impossible;
+                    return StaticTerrainPlanResult::GreedyFailed;
                 }
                 _ => {}
             }
@@ -2536,7 +2952,7 @@ fn try_build_static_terrain_plan(
         for (fi, f) in root.friends.iter().enumerate() {
             if let DestCommit::At(c) = q.dest[fi] {
                 if end.piece_at(c) != Some((me, f.unit)) {
-                    return StaticTerrainPlanResult::Impossible;
+                    return StaticTerrainPlanResult::GreedyFailed;
                 }
             }
         }
@@ -2785,6 +3201,7 @@ mod tests {
         TerrainSolveGuard, MAX_TERRAIN_COLD_SAT_BUILDS, TEST_COLD_SAT_CAP,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
+    use crate::direct_spell_dp::{try_solve_direct, DirectResult};
     use crate::game::{
         encode_cell, Minions, MinionsMove, MinionsState, EXHAUSTED, PHASE_ATTACK, PHASE_SPAWN,
     };
@@ -2793,7 +3210,7 @@ mod tests {
     use crate::pcb::{pcb_enumerate_pareto, PcbCtx};
     use crate::sat::{
         clear_sat_lru_caches, main_pure_sat_cache_contains, main_spell_sat_cache_contains,
-        pure_sat_complete, sat_lru_lens, sat_solver_builds, spell_sat_complete,
+        pure_sat_complete, sat_lru_lens, sat_solver_builds, spell_sat_complete, Fix,
         TERRAIN_PURE_SAT_LRU_CAP, TERRAIN_SPELL_SAT_LRU_CAP,
     };
     use crate::spells::{
@@ -2803,6 +3220,7 @@ mod tests {
     use crate::steps::{attack_part_exile, exact_sat_fallback_count, finish_moves_fail_count};
     use crate::turn::{
         offset_index, realize, realize_pcb_turn, TurnSpec, MOVE_EXILE, NO_MOVE, TARGET_KILL,
+        TARGET_STAY,
     };
     use crate::units::{
         TerrainKind, Unit, UnitDef, UnitTable, NECRO_TERRAIN, NUM_BUYABLE, NUM_TERRAINS,
@@ -4600,9 +5018,9 @@ mod tests {
         spec_sp.moves[idx(4, 4) as usize] = 0;
         spec_sp.targets[idx(4, 5) as usize] = TARGET_KILL;
 
-        // 1. With cap = 0 on cold caches:
-        //    (a) PARTIAL query (`has_open`) MUST hit ColdSatBudget -> `Unknown` / `Undecided`
-        //        (NEVER `Reject`!), with 0 SAT builds!
+        // 1. With Wave-9 direct_spell_dp routing and `cap = 0` on cold caches:
+        //    (a) Direct-DP-solvable partial query `q_sp_partial` resolves directly to `Found` /
+        //        `Accept` with 0 CaDiCaL builds!
         //    (b) COMPLETE queries (`!has_open`) MUST bypass ColdSatBudget -> `Accept` / `Found`,
         //        AND `attack_part_exile` MUST succeed with 0 `sat_fallback`!
         clear_sat_lru_caches();
@@ -4618,8 +5036,8 @@ mod tests {
                 false,
             );
             assert!(
-                matches!(reloc_partial, RelocScheduleVerdict::Unknown),
-                "cold SAT cap=0 on partial query must return RelocScheduleVerdict::Unknown, got {reloc_partial:?}"
+                matches!(reloc_partial, RelocScheduleVerdict::Found(_)),
+                "direct-DP solvable partial query must resolve to Found with 0 SAT builds, got {reloc_partial:?}"
             );
             assert_eq!(
                 sat_solver_builds(),
@@ -4627,11 +5045,19 @@ mod tests {
                 "cap=0 on partial query must construct 0 CaDiCaL solvers"
             );
 
-            let v_sp_partial = combat_decide_with_terrain(&ctx_sp, &q_sp_partial);
-            assert!(
-                matches!(v_sp_partial, TerrainCombatVerdict::Undecided(_)),
-                "cold SAT cap=0 on partial feasible query must return Undecided (never Reject), got {v_sp_partial:?}"
-            );
+            match combat_decide_with_terrain(&ctx_sp, &q_sp_partial) {
+                TerrainCombatVerdict::Accept {
+                    mask,
+                    schedule: Some(sched),
+                    ..
+                } => {
+                    assert_eq!(mask, 1u8 << TerrainKind::Flood.index());
+                    assert!(verify_actions_legal(&s_sp, &sched.actions));
+                }
+                other => panic!(
+                    "direct-DP solvable partial query must Accept with 0 SAT builds, got {other:?}"
+                ),
+            }
             assert_eq!(
                 sat_solver_builds(),
                 builds_0,
@@ -4694,8 +5120,8 @@ mod tests {
             );
         }
 
-        // 2. With normal `MAX_TERRAIN_COLD_SAT_BUILDS` (4): partial query `q_sp_partial` ALSO
-        //    accepts with step-by-step `Minions::is_legal`-verified actions and <= cap builds!
+        // 2. With default `MAX_TERRAIN_COLD_SAT_BUILDS` (0): partial query `q_sp_partial` STILL
+        //    accepts via pure-Rust `direct_spell_dp` with 0 CaDiCaL builds!
         clear_sat_lru_caches();
         let builds_before_norm = sat_solver_builds();
         match combat_decide_with_terrain(&ctx_sp, &q_sp_partial) {
@@ -4707,16 +5133,379 @@ mod tests {
                 assert_eq!(mask, 1u8 << TerrainKind::Flood.index());
                 assert!(verify_actions_legal(&s_sp, &sched.actions));
             }
-            other => panic!("expected Accept under normal cap on q_sp_partial, got {other:?}"),
+            other => panic!("expected Accept under default cap on q_sp_partial, got {other:?}"),
         }
         let builds_used_sp = sat_solver_builds() - builds_before_norm;
-        assert!(
-            builds_used_sp <= MAX_TERRAIN_COLD_SAT_BUILDS,
-            "q_sp_partial must stay within MAX_TERRAIN_COLD_SAT_BUILDS={MAX_TERRAIN_COLD_SAT_BUILDS}, built {builds_used_sp}"
+        assert_eq!(
+            builds_used_sp, MAX_TERRAIN_COLD_SAT_BUILDS,
+            "q_sp_partial must construct 0 CaDiCaL solvers (MAX_TERRAIN_COLD_SAT_BUILDS={MAX_TERRAIN_COLD_SAT_BUILDS}), built {builds_used_sp}"
         );
 
         assert_eq!(exact_sat_fallback_count(), sat_fb_before, "0 sat_fallback");
         assert_eq!(finish_moves_fail_count(), fm_fail_before, "0 finish_moves_fail");
+    }
+
+    /// Wave-9 regression (`#352` Item 3, `#357` Guardrail 2):
+    /// 1. On a multi-mask partial terrain query (3 clearable terrains = 8 masks) where
+    ///    `direct_spell_dp::try_solve_direct` returns `EscalateToSat`, `combat_decide_with_terrain`
+    ///    MUST return `TerrainCombatVerdict::Undecided(_)` (NEVER `Reject`) with **`0` C++ `TurnSat`
+    ///    builds** (`sat_solver_builds` delta == 0).
+    /// 2. On the corresponding COMPLETE query (`!has_open`), `combat_decide_with_terrain` and
+    ///    `attack_part_exile` MUST still realize the legal turn via SAT fallback with `0`
+    ///    `finish_moves_fail` and `0` `sat_fallback`.
+    #[test]
+    fn wave9_multi_mask_partial_escalate_zero_turnsat_builds() {
+        clear_sat_lru_caches();
+        let sat_fb_before = exact_sat_fallback_count();
+        let fm_fail_before = finish_moves_fail_count();
+
+        // 3 clearable terrains (Flood, Earthquake, Firestorm -> 8 masks) + 2x Sunder + Normalize x2.
+        // Two pre-damaged Ghosts (def 4, dmg 1 -> need 3 dmg each) at `e_a=(4,5)` and `e_b=(5,4)`,
+        // flanked by two Wargs (atk 1 each) at `f_atk1=(4,4)` and `f_atk2=(5,5)`:
+        // - `f_atk1` attacks `e_a` (1 dmg -> 2) and `Sunder(f_atk1, e_b)` (2 dmg),
+        // - `f_atk2` attacks `e_b` (1 dmg -> 4, kills `e_b`) and `Sunder(f_atk2, e_a)` (2 dmg -> 4, kills `e_a`).
+        // Needs TWO B3 `Sunder` casts so single-B3 `direct_spell_dp::try_solve_direct` escalates
+        // (`EscalateToSat`), while `TurnSat::new_with_spells` realizes the complete query cleanly!
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let h_flood = idx(1, 0);
+        let h_eq = idx(8, 8);
+        let h_fs = idx(7, 8);
+        let f_mover = idx(0, 1);
+        let f_atk1 = idx(4, 4);
+        let f_atk2 = idx(5, 5);
+        let e_a = idx(4, 5);
+        let e_b = idx(5, 4);
+
+        let mut s = make_w3_state(
+            FULL_46_SPELL_MASK,
+            &[(SpellId::Normalize, 2), (SpellId::Sunder, 2)],
+            6,
+            0,
+        );
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, n1);
+        place(&mut s, 0, Unit::ZOMBIE, f_mover);
+        place(&mut s, 0, Unit::WARG, f_atk1);
+        place(&mut s, 0, Unit::WARG, f_atk2);
+        place(&mut s, 1, Unit::GHOST, e_a);
+        place(&mut s, 1, Unit::GHOST, e_b);
+        s.set_damage_on(e_a, 1);
+        s.set_damage_on(e_b, 1);
+        set_terrain(&mut s, TerrainKind::Flood, h_flood);
+        set_terrain(&mut s, TerrainKind::Earthquake, h_eq);
+        set_terrain(&mut s, TerrainKind::Firestorm, h_fs);
+
+        // Verify precondition: on the Flood-cleared mask, `direct_spell_dp::try_solve_direct`
+        // returns `DirectResult::EscalateToSat` on the partial query!
+        let s_cleared = clear_mask_state(&s, 1u8 << TerrainKind::Flood.index());
+        let pre_fixes = vec![
+            Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            },
+            Fix::Fate {
+                cell: e_a,
+                t: TARGET_KILL,
+            },
+            Fix::Fate {
+                cell: e_b,
+                t: TARGET_KILL,
+            },
+            Fix::Move {
+                cell: f_mover,
+                k: offset_index(f_mover, h_flood).unwrap(),
+            },
+            Fix::Move { cell: f_atk1, k: 0 },
+            Fix::Move { cell: f_atk2, k: 0 },
+        ];
+        {
+            let _tg = TerrainSolveGuard::enter();
+            assert!(
+                matches!(
+                    try_solve_direct(&s_cleared, &pre_fixes, false),
+                    DirectResult::EscalateToSat
+                ),
+                "precondition: direct_spell_dp must escalate on 2x Cleave partial query"
+            );
+        }
+
+        let ctx = TerrainClearCtx::new(&s);
+        let root0 = ctx.root_for_mask(0);
+        let mut dest_partial = vec![DestCommit::Open; root0.friends.len()];
+        let mut dest_complete = vec![DestCommit::Open; root0.friends.len()];
+        for (fi, f) in root0.friends.iter().enumerate() {
+            if f.cell == f_mover {
+                dest_partial[fi] = DestCommit::At(h_flood);
+                dest_complete[fi] = DestCommit::At(h_flood);
+            } else if f.cell == n0 {
+                dest_partial[fi] = DestCommit::Open;
+                dest_complete[fi] = DestCommit::At(n0);
+            } else {
+                dest_partial[fi] = DestCommit::At(f.cell);
+                dest_complete[fi] = DestCommit::At(f.cell);
+            }
+        }
+        let mut fate = vec![Fate::Stay; root0.enemies.len()];
+        for (ei, e) in root0.enemies.iter().enumerate() {
+            if e.cell == e_a || e.cell == e_b {
+                fate[ei] = Fate::Kill;
+            }
+        }
+        let q_partial = Query {
+            fate: fate.clone(),
+            dest: dest_partial,
+            allow_exile: false,
+        };
+        let q_complete = Query {
+            fate,
+            dest: dest_complete,
+            allow_exile: false,
+        };
+
+        // 1. Partial multi-mask query: MUST return `Undecided` (NEVER `Reject`) with `0` TurnSat builds!
+        let builds_before = sat_solver_builds();
+        let v_partial = combat_decide_with_terrain(&ctx, &q_partial);
+        let builds_delta = sat_solver_builds() - builds_before;
+        assert!(
+            matches!(v_partial, TerrainCombatVerdict::Undecided(_)),
+            "escalating multi-mask partial query must return Undecided (never Reject), got {v_partial:?}"
+        );
+        assert_eq!(
+            builds_delta, 0,
+            "escalating multi-mask partial query must construct 0 C++ TurnSat solvers, built {builds_delta}"
+        );
+
+        // 2. Complete query on the exact same board MUST still realize legally (`finish_moves_fail == 0`).
+        match combat_decide_with_terrain(&ctx, &q_complete) {
+            TerrainCombatVerdict::Accept {
+                mask,
+                schedule: Some(sched),
+                ..
+            } => {
+                assert_eq!(mask, 1u8 << TerrainKind::Flood.index());
+                assert!(verify_actions_legal(&s, &sched.actions));
+            }
+            other => panic!("complete query must still realize via SAT fallback, got {other:?}"),
+        }
+
+        let mut spec = TurnSpec::empty();
+        spec.moves[n0 as usize] = 0;
+        spec.moves[f_mover as usize] = offset_index(f_mover, h_flood).unwrap();
+        spec.moves[f_atk1 as usize] = 0;
+        spec.moves[f_atk2 as usize] = 0;
+        spec.targets[e_a as usize] = TARGET_KILL;
+        spec.targets[e_b as usize] = TARGET_KILL;
+        assert!(
+            attack_part_exile(&s, &spec, false).is_some(),
+            "attack_part_exile must realize complete escalating multi-mask terrain turn"
+        );
+        assert_eq!(exact_sat_fallback_count(), sat_fb_before, "0 sat_fallback");
+        assert_eq!(finish_moves_fail_count(), fm_fail_before, "0 finish_moves_fail");
+    }
+
+    /// Wave-9 regression (`#352` Item 3, `#357` Guardrails 1 & 3):
+    /// 1. Multi-mask partial query solvable by `direct_spell_dp` (including an uncommitted `Open`
+    ///    friendly attacker + `Normalize` + `Fester`) resolves to `Accept` with legal witness and
+    ///    `0` C++ `TurnSat` builds.
+    /// 2. Opus Guardrail 1 (Phi-budget soundness): when `clear_mask_state` makes `Dismember` look
+    ///    affordable for free by discarding `Normalize`, replaying `Normalize` on real `base` leaves
+    ///    insufficient `Phi` -> MUST NOT return `Accept`, with `0` C++ `TurnSat` builds.
+    /// 3. Multi-mask partial query refutable by `direct_spell_dp` across all masks returns `Reject`
+    ///    with `0` C++ `TurnSat` builds.
+    /// 4. Opus Guardrail 3 (midturn unencoded state): when `crit_stacks > 0` / `repeat_spell` is
+    ///    present, a mask-level `direct_spell_dp` refutation MUST NOT hard-reject (`Undecided` or
+    ///    `Accept`, `0` C++ `TurnSat` builds).
+    #[test]
+    fn wave9_multi_mask_partial_direct_dp_witness_phi_refute_and_midturn() {
+        clear_sat_lru_caches();
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+        let h_flood = idx(1, 0);
+        let h_eq = idx(8, 8);
+        let h_fs = idx(7, 8);
+        let f_mover = idx(0, 1);
+        let f_open = idx(4, 3);
+        let e_tgt = idx(4, 5);
+
+        // Part 1: Solvable multi-mask partial query (`f_open` Warg is Open at (4,3), must move to
+        // (4,4) to attack pre-damaged Ghost(def 4, dmg 2) at (4,5) + Fester, while Zombie crosses Flood).
+        let mut s_ok = make_w3_state(
+            FULL_46_SPELL_MASK,
+            &[(SpellId::Normalize, 1), (SpellId::Fester, 1)],
+            2,
+            0,
+        );
+        place(&mut s_ok, 0, Unit::NECROMANCER, n0);
+        place(&mut s_ok, 1, Unit::NECROMANCER, n1);
+        place(&mut s_ok, 0, Unit::ZOMBIE, f_mover);
+        place(&mut s_ok, 0, Unit::WARG, f_open);
+        place(&mut s_ok, 1, Unit::GHOST, e_tgt);
+        s_ok.set_damage_on(e_tgt, 2);
+        set_terrain(&mut s_ok, TerrainKind::Flood, h_flood);
+        set_terrain(&mut s_ok, TerrainKind::Earthquake, h_eq);
+        set_terrain(&mut s_ok, TerrainKind::Firestorm, h_fs);
+
+        let ctx_ok = TerrainClearCtx::new(&s_ok);
+        let root_ok = ctx_ok.root_for_mask(0);
+        let mut dest_ok = vec![DestCommit::Open; root_ok.friends.len()];
+        for (fi, f) in root_ok.friends.iter().enumerate() {
+            if f.cell == f_mover {
+                dest_ok[fi] = DestCommit::At(h_flood);
+            }
+        }
+        let mut fate_ok = vec![Fate::Stay; root_ok.enemies.len()];
+        for (ei, e) in root_ok.enemies.iter().enumerate() {
+            if e.cell == e_tgt {
+                fate_ok[ei] = Fate::Kill;
+            }
+        }
+        let q_ok = Query {
+            fate: fate_ok,
+            dest: dest_ok,
+            allow_exile: false,
+        };
+
+        let builds_0 = sat_solver_builds();
+        match combat_decide_with_terrain(&ctx_ok, &q_ok) {
+            TerrainCombatVerdict::Accept {
+                mask,
+                schedule: Some(sched),
+                ..
+            } => {
+                assert_eq!(mask, 1u8 << TerrainKind::Flood.index());
+                assert!(
+                    verify_actions_legal(&s_ok, &sched.actions),
+                    "direct-DP terrain schedule must replay step-by-step legally on real base"
+                );
+            }
+            other => panic!("solvable multi-mask partial query must Accept, got {other:?}"),
+        }
+        assert_eq!(
+            sat_solver_builds(),
+            builds_0,
+            "solvable multi-mask partial query must construct 0 C++ TurnSat solvers"
+        );
+
+        // Part 2 (Opus Guardrail 1 — Phi-budget soundness):
+        // With mana = 0, hand = [Flood(1), Dismember(1)], Phi = 0 + 2 = 2:
+        // - On `clear_mask_state(Flood)` (free clear): Phi = 2 -> discard Flood (+1M -> 1M) +
+        //   cast Dismember (1M, 1 card) kills Ghost (Warg 1 + Dismember 3 = 4)!
+        // - On real `base`: relocating Flood spends the Flood card (0M, -1 card -> mana = 0,
+        //   hand = [Dismember(1)], Phi = 1 < 2) -> Dismember (1M) CANNOT be cast!
+        let mut s_phi = make_w3_state(
+            FULL_46_SPELL_MASK,
+            &[(SpellId::Flood, 1), (SpellId::Dismember, 1)],
+            0,
+            0,
+        );
+        place(&mut s_phi, 0, Unit::NECROMANCER, n0);
+        place(&mut s_phi, 1, Unit::NECROMANCER, n1);
+        place(&mut s_phi, 0, Unit::ZOMBIE, f_mover);
+        place(&mut s_phi, 0, Unit::WARG, idx(4, 4));
+        place(&mut s_phi, 1, Unit::GHOST, e_tgt); // def 4: Warg(1) + Dismember(3) = 4
+        set_terrain(&mut s_phi, TerrainKind::Flood, h_flood);
+
+        let ctx_phi = TerrainClearCtx::new(&s_phi);
+        let root_phi = ctx_phi.root_for_mask(0);
+        let mut dest_phi = vec![DestCommit::Open; root_phi.friends.len()];
+        for (fi, f) in root_phi.friends.iter().enumerate() {
+            if f.cell == f_mover {
+                dest_phi[fi] = DestCommit::At(h_flood);
+            } else if f.cell == idx(4, 4) {
+                dest_phi[fi] = DestCommit::At(idx(4, 4));
+            }
+        }
+        let mut fate_phi = vec![Fate::Stay; root_phi.enemies.len()];
+        for (ei, e) in root_phi.enemies.iter().enumerate() {
+            if e.cell == e_tgt {
+                fate_phi[ei] = Fate::Kill;
+            }
+        }
+        let q_phi = Query {
+            fate: fate_phi,
+            dest: dest_phi,
+            allow_exile: false,
+        };
+        let builds_phi = sat_solver_builds();
+        let v_phi = combat_decide_with_terrain(&ctx_phi, &q_phi);
+        assert!(
+            !matches!(v_phi, TerrainCombatVerdict::Accept { .. }),
+            "Opus Guardrail 1: free-clear Dismember witness MUST NOT Accept when Flood relocation consumes Phi, got {v_phi:?}"
+        );
+        assert_eq!(
+            sat_solver_builds(),
+            builds_phi,
+            "Phi-budget soundness check must construct 0 C++ TurnSat solvers"
+        );
+
+        // Part 3: Refutable multi-mask partial query (`Ghost` def 4 undamaged, only Warg atk 1 +
+        // Fester 1 = 2 < 4, Necro open at (0,0) far away) -> MUST return `Reject` with `0` TurnSat builds!
+        let mut s_ref = make_w3_state(
+            FULL_46_SPELL_MASK,
+            &[(SpellId::Normalize, 2), (SpellId::Fester, 1)],
+            2,
+            0,
+        );
+        place(&mut s_ref, 0, Unit::NECROMANCER, n0);
+        place(&mut s_ref, 1, Unit::NECROMANCER, n1);
+        place(&mut s_ref, 0, Unit::ZOMBIE, f_mover);
+        place(&mut s_ref, 0, Unit::WARG, idx(4, 4));
+        place(&mut s_ref, 1, Unit::GHOST, e_tgt); // def 4, dmg 0 -> impossible even clearing all terrains
+        set_terrain(&mut s_ref, TerrainKind::Flood, h_flood);
+        set_terrain(&mut s_ref, TerrainKind::Earthquake, h_eq);
+        set_terrain(&mut s_ref, TerrainKind::Firestorm, h_fs);
+
+        let ctx_ref = TerrainClearCtx::new(&s_ref);
+        let root_ref = ctx_ref.root_for_mask(0);
+        let mut dest_ref = vec![DestCommit::Open; root_ref.friends.len()];
+        for (fi, f) in root_ref.friends.iter().enumerate() {
+            if f.cell == f_mover {
+                dest_ref[fi] = DestCommit::At(h_flood);
+            } else if f.cell == idx(4, 4) {
+                dest_ref[fi] = DestCommit::At(idx(4, 4));
+            }
+        }
+        let mut fate_ref = vec![Fate::Stay; root_ref.enemies.len()];
+        for (ei, e) in root_ref.enemies.iter().enumerate() {
+            if e.cell == e_tgt {
+                fate_ref[ei] = Fate::Kill;
+            }
+        }
+        let q_ref = Query {
+            fate: fate_ref,
+            dest: dest_ref,
+            allow_exile: false,
+        };
+        let builds_ref = sat_solver_builds();
+        let v_ref = combat_decide_with_terrain(&ctx_ref, &q_ref);
+        assert!(
+            matches!(v_ref, TerrainCombatVerdict::Reject(_)),
+            "refutable multi-mask partial query must return Reject, got {v_ref:?}"
+        );
+        assert_eq!(
+            sat_solver_builds(),
+            builds_ref,
+            "refutable multi-mask partial query must construct 0 C++ TurnSat solvers"
+        );
+
+        // Part 4 (Opus Guardrail 3 — midturn unencoded state):
+        // With `crit_stacks[e_tgt] = 3` (Warg's 1-dmg attack becomes 4 dmg -> lethal!),
+        // `combat_decide_with_terrain` MUST NOT falsely `Reject`, and MUST construct `0` TurnSat builds!
+        let mut s_mid = s_ref.clone();
+        s_mid.spells.as_deref_mut().unwrap().crit_stacks[e_tgt as usize] = 3;
+        let ctx_mid = TerrainClearCtx::new(&s_mid);
+        let builds_mid = sat_solver_builds();
+        let v_mid = combat_decide_with_terrain(&ctx_mid, &q_ref);
+        assert!(
+            !matches!(v_mid, TerrainCombatVerdict::Reject(_)),
+            "Opus Guardrail 3: unencoded midturn crit_stacks must NOT falsely Reject, got {v_mid:?}"
+        );
+        assert_eq!(
+            sat_solver_builds(),
+            builds_mid,
+            "midturn unencoded partial query must construct 0 C++ TurnSat solvers"
+        );
     }
 
     /// Regression for `#295` Item 3 (`terrain_solve.rs:1513` `TerrainSolveGuard` leak):
