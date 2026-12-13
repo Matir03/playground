@@ -8225,9 +8225,9 @@ fn solve_pcb_internal_mode_depth(
 
     // Pass 1: 0-portal solver across deduplicated `necro_cands` × pruned `spawn_subsets(nf)`.
     // Partial lazy probes (`!is_complete && !full_pareto`) keep 1-step anchor pinning with a
-    // tight per-query pin cap (`PARTIAL_PIN_BUDGET = 12`, `max_try = 4`, leaf `keep = 1` with zero
-    // `combine_type_fronts` on leaf `Failed`), preserving 1-pin feasible witnesses while bounding
-    // worst-case pinning CPU on infeasible probes.
+    // tight per-query pin cap (`PARTIAL_PIN_BUDGET = 16`, `combo_cap = 16` on refined partial
+    // leaves, `sub_refine_depth = 0` inside portals), preserving 1-pin feasible witnesses while
+    // bounding worst-case pinning CPU on infeasible probes.
     if zero_portal_possible {
         let zero_subset = [0u128];
         'zero_outer: for &nf in necro_cands {
