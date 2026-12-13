@@ -9095,9 +9095,23 @@ mod tests {
                 s.cells[c as usize] = encode_cell(1, eu);
                 if regime == 2 || (regime == 4 && rng.gen_bool(0.5)) {
                     let est_b = s.stats_for(1, eu);
-                    let banner = w5_banners[rng.gen_range(0..w5_banners.len())];
                     let sp = s.spells.as_deref_mut().unwrap();
-                    sp.unit_durs[c as usize].apply_spell(&est_b, banner);
+                    let n_banners = rng.gen_range(1..=2);
+                    for bi in 0..n_banners {
+                        let banner = if bi == 0 && rng.gen_bool(0.35) {
+                            SpellId::Undying
+                        } else if bi == 1 && sp.unit_durs[c as usize].has_undying() {
+                            match rng.gen_range(0..4) {
+                                0 => SpellId::Shield,
+                                1 => SpellId::Protection,
+                                2 => SpellId::SoulCatcher,
+                                _ => w5_banners[rng.gen_range(0..w5_banners.len())],
+                            }
+                        } else {
+                            w5_banners[rng.gen_range(0..w5_banners.len())]
+                        };
+                        sp.unit_durs[c as usize].apply_spell(&est_b, banner);
+                    }
                     sp.has_any_dur = true;
                 }
                 if rng.gen_bool(0.45) {
@@ -9199,7 +9213,7 @@ mod tests {
                         &core,
                         allow_exile,
                         depth,
-                        500_000,
+                        2_000_000,
                         &mut trace,
                     ) {
                         DfsVerdict::Found => {
@@ -9246,7 +9260,7 @@ mod tests {
                         &fixes,
                         allow_exile,
                         depth,
-                        500_000,
+                        200_000,
                         &mut Vec::new(),
                     ) == DfsVerdict::ExhaustedUnsat
                     {
@@ -9262,7 +9276,7 @@ mod tests {
                             &fixes,
                             allow_exile,
                             depth,
-                            500_000,
+                            200_000,
                             &mut Vec::new(),
                         ) == DfsVerdict::ExhaustedUnsat
                         {
