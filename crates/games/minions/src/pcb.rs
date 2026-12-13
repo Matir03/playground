@@ -51,6 +51,7 @@ const MAX_PORTALS: usize = 2;
 const INF_COST: i32 = 1_000_000_000;
 const SUBSOLVE_BUDGET_FEASIBLE: u32 = 512;
 const SUBSOLVE_BUDGET_PARETO: u32 = 4096;
+const PARTIAL_PIN_BUDGET: u32 = 16;
 
 static NEXT_CTX_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -4232,14 +4233,32 @@ fn build_and_compile_plans(
                 }
             }
 
-            // Build `FreshSpawnPlan`s with concrete anchors.
+            // Build `FreshSpawnPlan`s with concrete anchors (relocating uncommitted existing units
+            // in O(1) bitboard ops when needed to cover a fresh spawn, avoiding expensive
+            // `try_anchor_pinning_refinement` re-solves on partial boards!).
             let mut walk_targets_bb: Bb = 0;
+            let mut occupied_walks: Bb = perm_occ | s_mask_all;
             for (ui, u) in ctx.units.iter().enumerate() {
                 let wh = ex_cur[ui].walk_hex;
-                if wh != NO_CELL && wh != u.pos {
-                    walk_targets_bb |= bit(wh);
+                if wh != NO_CELL {
+                    if !ex_cur[ui].exiled {
+                        occupied_walks |= bit(wh);
+                    }
+                    if wh != u.pos {
+                        walk_targets_bb |= bit(wh);
+                    }
+                }
+                for si in 0..ex_cur[ui].pre_shifts.len as usize {
+                    occupied_walks |= bit(ex_cur[ui].pre_shifts.steps[si].to);
                 }
             }
+            let mut all_fresh_hsp_bb: Bb = 0;
+            for &(_, ref fn_need) in all_fresh_needs.iter() {
+                occupied_walks |= bit(fn_need.spawn_hex);
+                all_fresh_hsp_bb |= bit(fn_need.spawn_hex);
+            }
+            let base_fixed_occ = perm_occ | s_mask_all;
+            let mut locked_uncomm: u128 = 0;
             fresh_plans.clear();
             let mut adj_seen = 0usize;
             let mut anchors_ok = true;
@@ -4266,6 +4285,34 @@ fn build_and_compile_plans(
                         } else if let Some(ai) = pick_pre_walk_raise_anchor(ctx, hsp, true) {
                             pre_walk_raise = true;
                             (SpawnCoverKind::RaiseZombieDist2, ai)
+                        } else if !is_complete
+                            && try_walk_uncommitted_anchor(
+                                ctx,
+                                &mut ex_cur,
+                                pinned_walk,
+                                spawn_grant_mask,
+                                hsp,
+                                SpawnCoverKind::RaiseZombieDist2,
+                                excl,
+                                base_fixed_occ,
+                                all_fresh_hsp_bb,
+                                &mut locked_uncomm,
+                                &mut occupied_walks,
+                                &mut walk_targets_bb,
+                            )
+                            .is_some()
+                        {
+                            let ai = pick_anchor(
+                                ctx,
+                                &ex_cur,
+                                spawn_grant_mask,
+                                hsp,
+                                SpawnCoverKind::RaiseZombieDist2,
+                                excl,
+                                walk_targets_bb,
+                            )
+                            .unwrap();
+                            (SpawnCoverKind::RaiseZombieDist2, ai)
                         } else {
                             anchors_ok = false;
                             break;
@@ -4282,6 +4329,25 @@ fn build_and_compile_plans(
                         (SpawnCoverKind::RaiseZombieDist1, ai)
                     } else if let Some(ai) = pick_pre_walk_raise_anchor(ctx, hsp, false) {
                         pre_walk_raise = true;
+                        (SpawnCoverKind::RaiseZombieDist1, ai)
+                    } else if let Some(ai) = if !is_complete {
+                        try_walk_uncommitted_anchor(
+                            ctx,
+                            &mut ex_cur,
+                            pinned_walk,
+                            spawn_grant_mask,
+                            hsp,
+                            SpawnCoverKind::RaiseZombieDist1,
+                            excl,
+                            base_fixed_occ,
+                            all_fresh_hsp_bb,
+                            &mut locked_uncomm,
+                            &mut occupied_walks,
+                            &mut walk_targets_bb,
+                        )
+                    } else {
+                        None
+                    } {
                         (SpawnCoverKind::RaiseZombieDist1, ai)
                     } else {
                         anchors_ok = false;
@@ -4333,6 +4399,60 @@ fn build_and_compile_plans(
                             walk_targets_bb,
                         ) {
                             (wk, ai)
+                        } else if let Some(pair) = if !is_complete {
+                            try_walk_uncommitted_anchor(
+                                ctx,
+                                &mut ex_cur,
+                                pinned_walk,
+                                spawn_grant_mask,
+                                hsp,
+                                SpawnCoverKind::Native,
+                                excl,
+                                base_fixed_occ,
+                                all_fresh_hsp_bb,
+                                &mut locked_uncomm,
+                                &mut occupied_walks,
+                                &mut walk_targets_bb,
+                            )
+                            .map(|ai| (SpawnCoverKind::Native, ai))
+                            .or_else(|| {
+                                try_walk_uncommitted_anchor(
+                                    ctx,
+                                    &mut ex_cur,
+                                    pinned_walk,
+                                    spawn_grant_mask,
+                                    hsp,
+                                    SpawnCoverKind::GrantSpawn,
+                                    excl,
+                                    base_fixed_occ,
+                                    all_fresh_hsp_bb,
+                                    &mut locked_uncomm,
+                                    &mut occupied_walks,
+                                    &mut walk_targets_bb,
+                                )
+                                .map(|ai| (SpawnCoverKind::GrantSpawn, ai))
+                            })
+                            .or_else(|| {
+                                try_walk_uncommitted_anchor(
+                                    ctx,
+                                    &mut ex_cur,
+                                    pinned_walk,
+                                    spawn_grant_mask,
+                                    hsp,
+                                    wk,
+                                    excl,
+                                    base_fixed_occ,
+                                    all_fresh_hsp_bb,
+                                    &mut locked_uncomm,
+                                    &mut occupied_walks,
+                                    &mut walk_targets_bb,
+                                )
+                                .map(|ai| (wk, ai))
+                            })
+                        } else {
+                            None
+                        } {
+                            pair
                         } else {
                             anchors_ok = false;
                             break;
@@ -4356,6 +4476,44 @@ fn build_and_compile_plans(
                         excl,
                         walk_targets_bb,
                     ) {
+                        (SpawnCoverKind::GrantSpawn, ai)
+                    } else if let Some(ai) = if !is_complete {
+                        try_walk_uncommitted_anchor(
+                            ctx,
+                            &mut ex_cur,
+                            pinned_walk,
+                            spawn_grant_mask,
+                            hsp,
+                            SpawnCoverKind::Native,
+                            excl,
+                            base_fixed_occ,
+                            all_fresh_hsp_bb,
+                            &mut locked_uncomm,
+                            &mut occupied_walks,
+                            &mut walk_targets_bb,
+                        )
+                    } else {
+                        None
+                    } {
+                        (SpawnCoverKind::Native, ai)
+                    } else if let Some(ai) = if !is_complete {
+                        try_walk_uncommitted_anchor(
+                            ctx,
+                            &mut ex_cur,
+                            pinned_walk,
+                            spawn_grant_mask,
+                            hsp,
+                            SpawnCoverKind::GrantSpawn,
+                            excl,
+                            base_fixed_occ,
+                            all_fresh_hsp_bb,
+                            &mut locked_uncomm,
+                            &mut occupied_walks,
+                            &mut walk_targets_bb,
+                        )
+                    } else {
+                        None
+                    } {
                         (SpawnCoverKind::GrantSpawn, ai)
                     } else if ctx.budget.c_lesser > 0
                         && pick_anchor(
@@ -4403,11 +4561,52 @@ fn build_and_compile_plans(
                         )
                         .unwrap();
                         (SpawnCoverKind::Farspawn, ai)
+                    } else if let Some(ai) = if !is_complete && ctx.budget.c_lesser > 0 {
+                        try_walk_uncommitted_anchor(
+                            ctx,
+                            &mut ex_cur,
+                            pinned_walk,
+                            spawn_grant_mask,
+                            hsp,
+                            SpawnCoverKind::LesserSpawn,
+                            excl,
+                            base_fixed_occ,
+                            all_fresh_hsp_bb,
+                            &mut locked_uncomm,
+                            &mut occupied_walks,
+                            &mut walk_targets_bb,
+                        )
+                    } else {
+                        None
+                    } {
+                        (SpawnCoverKind::LesserSpawn, ai)
+                    } else if let Some(ai) = if !is_complete && ctx.budget.c_far > 0 {
+                        try_walk_uncommitted_anchor(
+                            ctx,
+                            &mut ex_cur,
+                            pinned_walk,
+                            spawn_grant_mask,
+                            hsp,
+                            SpawnCoverKind::Farspawn,
+                            excl,
+                            base_fixed_occ,
+                            all_fresh_hsp_bb,
+                            &mut locked_uncomm,
+                            &mut occupied_walks,
+                            &mut walk_targets_bb,
+                        )
+                    } else {
+                        None
+                    } {
+                        (SpawnCoverKind::Farspawn, ai)
                     } else {
                         anchors_ok = false;
                         break;
                     }
                 };
+                if anchor_unit < n_exist && ex_cur[anchor_unit].uncommitted {
+                    locked_uncomm |= 1u128 << anchor_unit;
+                }
 
                 // Build post-spawn shift path `hsp -> fn_need.dest`.
                 let mut pre_shifts = SmallPath::default();
@@ -4532,6 +4731,89 @@ fn build_and_compile_plans(
 /// Choose the best existing ready unit to anchor a spawn of `kind` at `spawn_hex`,
 /// preferring static anchors (no shifts/exile) over shifting/exiling anchors, and skipping
 /// units forced to vacate in Phase A (Hook (a)).
+/// O(1) uncommitted-anchor walk: relocate a free, unpinned, uncommitted existing unit onto a
+/// reachable unoccupied hex in `ring(spawn_hex)` so `build_and_compile_plans` covers fresh spawns
+/// directly at depth 0 without triggering recursive `try_anchor_pinning_refinement` re-solves.
+#[allow(clippy::too_many_arguments)]
+fn try_walk_uncommitted_anchor(
+    ctx: &PcbCtx,
+    ex_cur: &mut [ExistingPlan],
+    pinned_walk: &[u8; MAX_UNITS],
+    spawn_grant_mask: u128,
+    spawn_hex: u8,
+    kind: SpawnCoverKind,
+    exclude_unit: Option<usize>,
+    base_fixed_occ: Bb,
+    all_fresh_hsp_bb: Bb,
+    locked_uncomm: &mut u128,
+    occupied_walks: &mut Bb,
+    walk_targets_bb: &mut Bb,
+) -> Option<usize> {
+    let ring = match kind {
+        SpawnCoverKind::Native
+        | SpawnCoverKind::GrantSpawn
+        | SpawnCoverKind::LesserSpawn
+        | SpawnCoverKind::RaiseZombieDist1 => dilate(bit(spawn_hex)),
+        SpawnCoverKind::Farspawn => REACH_BALL[spawn_hex as usize][2] & !bit(spawn_hex),
+        SpawnCoverKind::RaiseZombieDist2 => {
+            REACH_BALL[spawn_hex as usize][2] & !REACH_BALL[spawn_hex as usize][1]
+        }
+    };
+    let blocked = *occupied_walks | bit(spawn_hex);
+    let mut best: Option<(u32, usize, u8, Bb)> = None;
+    for (i, u) in ctx.units.iter().enumerate() {
+        if u.is_necro
+            || u.exhausted
+            || u.forced_stay
+            || exclude_unit == Some(i)
+            || !ex_cur[i].uncommitted
+            || ex_cur[i].exiled
+            || ex_cur[i].pre_shifts.len > 0
+            || pinned_walk[i] != NO_CELL
+            || (*locked_uncomm & (1u128 << i)) != 0
+        {
+            continue;
+        }
+        let ok = match kind {
+            SpawnCoverKind::Native => u.native_spawn,
+            SpawnCoverKind::GrantSpawn => (spawn_grant_mask & (1u128 << i)) != 0,
+            SpawnCoverKind::LesserSpawn | SpawnCoverKind::Farspawn => u.banner_ok,
+            SpawnCoverKind::RaiseZombieDist1 => true,
+            SpawnCoverKind::RaiseZombieDist2 => u.banner_ok,
+        };
+        if !ok {
+            continue;
+        }
+        let old_wh = ex_cur[i].walk_hex;
+        let old_bit = if old_wh != NO_CELL && !has(base_fixed_occ, old_wh) {
+            bit(old_wh)
+        } else {
+            0
+        };
+        let free = (u.reach_0 & ring) & !(blocked & !old_bit);
+        if free == 0 {
+            continue;
+        }
+        for ah in cells(free) {
+            let cov_cnt = (dilate(bit(ah)) & all_fresh_hsp_bb).count_ones();
+            if best.is_none_or(|(bc, _, _, _)| cov_cnt > bc) {
+                best = Some((cov_cnt, i, ah, old_bit));
+            }
+        }
+    }
+    let (_, i, ah, old_bit) = best?;
+    if old_bit != 0 {
+        *occupied_walks &= !old_bit;
+    }
+    ex_cur[i].walk_hex = ah;
+    *occupied_walks |= bit(ah);
+    if ah != ctx.units[i].pos {
+        *walk_targets_bb |= bit(ah);
+    }
+    *locked_uncomm |= 1u128 << i;
+    Some(i)
+}
+
 fn pick_anchor(
     ctx: &PcbCtx,
     existing: &[ExistingPlan],
@@ -5077,6 +5359,7 @@ fn try_anchor_pinning_refinement(
     refine_depth: u8,
     is_refined: bool,
     seen_pins: &mut Vec<u64>,
+    rem_pins: &mut u32,
     rem_subsolves: &mut u32,
     capped: &mut bool,
     out: &mut Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>,
@@ -5114,7 +5397,7 @@ fn try_anchor_pinning_refinement(
     let mut any_ok = false;
     let mut tried = 0usize;
     for (wi, u) in ctx.units.iter().enumerate() {
-        if *rem_subsolves == 0 || tried >= max_try {
+        if *rem_subsolves == 0 || *rem_pins == 0 || tried >= max_try {
             *capped = true;
             break;
         }
@@ -5153,10 +5436,14 @@ fn try_anchor_pinning_refinement(
         let mut cands = (u.reach_0 & ring) & !blocked_pin_bb;
         // O(1) sound pin pre-filter: a unit that cannot exile and cannot shift (`max_sh == 0`)
         // can NEVER vacate its walk hex, so it cannot land on a different-type target hex
-        // (and in complete mode must land on its own type's target hex!).
+        // (and in complete mode, or when all existing units of its type are required for `st_bb`,
+        // must land on its own type's target hex!).
         let max_sh_u = eff_repo + if u.attacked { ctx.budget.c_retreat } else { 0 };
         if max_sh_u == 0 && !ctx.can_exile_unit(wi) {
-            if is_complete {
+            if is_complete
+                || (groups.s_slice(u.utype).len() >= groups.w_slice(u.utype).len()
+                    && !can_fresh_spawn_type(ctx, u.utype))
+            {
                 cands &= st_bb;
             } else {
                 cands &= !(s_mask_all & !st_bb);
@@ -5167,7 +5454,7 @@ fn try_anchor_pinning_refinement(
         }
         for pass_bb in [cands & st_bb, cands & !st_bb] {
             for ah in cells(pass_bb) {
-                if *rem_subsolves == 0 || tried >= max_try {
+                if *rem_subsolves == 0 || *rem_pins == 0 || tried >= max_try {
                     *capped = true;
                     break;
                 }
@@ -5179,6 +5466,7 @@ fn try_anchor_pinning_refinement(
                 }
                 seen_pins.push(pin_key);
                 tried += 1;
+                *rem_pins = rem_pins.saturating_sub(1);
                 if solve_zero_portal_fixed(
                     ctx,
                     necro_final,
@@ -5194,6 +5482,7 @@ fn try_anchor_pinning_refinement(
                     refine_depth - 1,
                     true,
                     seen_pins,
+                    rem_pins,
                     rem_subsolves,
                     capped,
                     out,
@@ -5204,7 +5493,7 @@ fn try_anchor_pinning_refinement(
                     }
                 }
             }
-            if *rem_subsolves == 0 || tried >= max_try {
+            if *rem_subsolves == 0 || *rem_pins == 0 || tried >= max_try {
                 *capped = true;
                 break;
             }
@@ -5233,6 +5522,7 @@ fn solve_zero_portal_fixed(
     refine_depth: u8,
     is_refined: bool,
     seen_pins: &mut Vec<u64>,
+    rem_pins: &mut u32,
     rem_subsolves: &mut u32,
     capped: &mut bool,
     out: &mut Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>,
@@ -5436,7 +5726,9 @@ fn solve_zero_portal_fixed(
     // Exact anchor-pinning refinement on Profile 0 failure (when Profile 0 failed due to
     // `BudgetExceeded`, defer refinement until a budget-feasible secondary profile fails!).
     if p0_outcome == CompileOutcome::Failed && refine_depth > 0 && *rem_subsolves > 0 {
-        if try_anchor_pinning_refinement(
+        if *rem_pins == 0 {
+            *capped = true;
+        } else if try_anchor_pinning_refinement(
             ctx,
             necro_final,
             spawn_grant_mask,
@@ -5453,6 +5745,7 @@ fn solve_zero_portal_fixed(
             refine_depth,
             is_refined,
             seen_pins,
+            rem_pins,
             rem_subsolves,
             capped,
             out,
@@ -5628,31 +5921,36 @@ fn solve_zero_portal_fixed(
         && refine_depth > 0
         && *rem_subsolves > 0
     {
-        let ref_sols = fallback_pin_sols.as_deref().unwrap_or(&p0_sols);
-        if try_anchor_pinning_refinement(
-            ctx,
-            necro_final,
-            spawn_grant_mask,
-            groups,
-            expected_spawns,
-            s_mask_all,
-            is_complete,
-            full_pareto,
-            emit_mode,
-            pinned_walk,
-            &fixed_pos,
-            perm_occ,
-            ref_sols,
-            refine_depth,
-            is_refined,
-            seen_pins,
-            rem_subsolves,
-            capped,
-            out,
-        ) {
-            any_ok = true;
-            if !full_pareto {
-                return true;
+        if *rem_pins == 0 {
+            *capped = true;
+        } else {
+            let ref_sols = fallback_pin_sols.as_deref().unwrap_or(&p0_sols);
+            if try_anchor_pinning_refinement(
+                ctx,
+                necro_final,
+                spawn_grant_mask,
+                groups,
+                expected_spawns,
+                s_mask_all,
+                is_complete,
+                full_pareto,
+                emit_mode,
+                pinned_walk,
+                &fixed_pos,
+                perm_occ,
+                ref_sols,
+                refine_depth,
+                is_refined,
+                seen_pins,
+                rem_pins,
+                rem_subsolves,
+                capped,
+                out,
+            ) {
+                any_ok = true;
+                if !full_pareto {
+                    return true;
+                }
             }
         }
     }
@@ -5691,7 +5989,13 @@ fn solve_zero_portal_fixed(
         {
             let mut chosen: Vec<TypeSolution> = Vec::with_capacity(n_active);
             let mut combos_tried = 0usize;
-            let combo_cap = if full_pareto { 128 } else { 32 };
+            let combo_cap = if full_pareto {
+                128
+            } else if is_refined && !is_complete {
+                16
+            } else {
+                32
+            };
             if combine_type_fronts(
                 ctx,
                 necro_final,
@@ -6501,6 +6805,8 @@ fn solve_after_existing_portal(
         *portal_subsolves += 1;
         let mut seen_pins = Vec::new();
         let mut sub_capped = false;
+        let sub_refine_depth: u8 = if is_complete || full_pareto { 1 } else { 0 };
+        let mut sub_rem_pins: u32 = if is_complete || full_pareto { u32::MAX } else { 0 };
         if solve_zero_portal_fixed(
             &sub_ctx,
             necro_final,
@@ -6513,9 +6819,10 @@ fn solve_after_existing_portal(
             EmitMode::WitnessNoMoves,
             &pinned,
             None,
-            1,
+            sub_refine_depth,
             false,
             &mut seen_pins,
+            &mut sub_rem_pins,
             rem_subsolves,
             &mut sub_capped,
             &mut sub_out,
@@ -6879,6 +7186,8 @@ fn solve_spawn_existing_portal(
         *portal_subsolves += 1;
         let mut seen_pins = Vec::new();
         let mut sub_capped = false;
+        let sub_refine_depth: u8 = if is_complete || full_pareto { 1 } else { 0 };
+        let mut sub_rem_pins: u32 = if is_complete || full_pareto { u32::MAX } else { 0 };
         let _ = solve_zero_portal_fixed(
             &sub_ctx,
             necro_final,
@@ -6891,9 +7200,10 @@ fn solve_spawn_existing_portal(
             EmitMode::WitnessNoMoves,
             &pinned,
             None,
-            1,
+            sub_refine_depth,
             false,
             &mut seen_pins,
+            &mut sub_rem_pins,
             rem_subsolves,
             &mut sub_capped,
             &mut sub_out,
@@ -7805,6 +8115,41 @@ fn solve_pcb_internal_mode(
     full_pareto: bool,
     emit_mode: EmitMode,
 ) -> (PcbFeasVerdict, Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>, u32) {
+    // Partial lazy PCB probes (`!is_complete && !full_pareto`) resolve uncommitted-unit anchor
+    // walks in O(1) inside `build_and_compile_plans` (`try_walk_uncommitted_anchor`) so most
+    // partial boards never enter `try_anchor_pinning_refinement`, and bound residual pinning
+    // with `PARTIAL_PIN_BUDGET = 16` across all `(nf, spawn_subset)` pairs, `!can_fresh_spawn_type`
+    // pre-filtering, `combo_cap = 16` on refined partial leaves, and `sub_refine_depth = 0` inside
+    // portals (always setting `*capped = true`, NEVER false `Infeasible`, when capped). Complete /
+    // Pareto solves keep full `refine_depth = 2` and unlimited per-query pins.
+    let init_refine_depth: u8 = if is_complete || full_pareto { 2 } else { 1 };
+    let pin_budget: u32 = if is_complete || full_pareto {
+        u32::MAX
+    } else {
+        PARTIAL_PIN_BUDGET
+    };
+    solve_pcb_internal_mode_depth(
+        ctx,
+        necro_move,
+        spawns,
+        is_complete,
+        full_pareto,
+        emit_mode,
+        init_refine_depth,
+        pin_budget,
+    )
+}
+
+fn solve_pcb_internal_mode_depth(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+    is_complete: bool,
+    full_pareto: bool,
+    emit_mode: EmitMode,
+    init_refine_depth: u8,
+    pin_budget: u32,
+) -> (PcbFeasVerdict, Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>, u32) {
     let Ok((necro_final_opt, s_mask)) = fast_validate(ctx, necro_move, spawns, is_complete) else {
         return (PcbFeasVerdict::Infeasible, Vec::new(), 0);
     };
@@ -7871,6 +8216,7 @@ fn solve_pcb_internal_mode(
     };
     let portal_reserve = if has_portal { total_budget * 3 / 8 } else { 0 };
     let mut zero_rem = total_budget - portal_reserve;
+    let mut rem_pins = pin_budget;
 
     let pinned = [NO_CELL; MAX_UNITS];
     let mut raw: Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)> = Vec::new();
@@ -7878,10 +8224,10 @@ fn solve_pcb_internal_mode(
         ctx.allow_spawn && ctx.budget.c_spawn > 0 && ctx.budget.phi_budget > 0 && spawnable_s_mask != 0;
 
     // Pass 1: 0-portal solver across deduplicated `necro_cands` × pruned `spawn_subsets(nf)`.
-    // Partial lazy PCB probes (`!is_complete && !full_pareto`) cap anchor pinning at depth 1
-    // (returning `Capped`, never `Infeasible`, if depth 1 does not compile), while complete /
-    // Pareto solves keep full `refine_depth = 2`.
-    let init_refine_depth: u8 = if is_complete || full_pareto { 2 } else { 1 };
+    // Partial lazy probes (`!is_complete && !full_pareto`) keep 1-step anchor pinning with a
+    // tight per-query pin cap (`PARTIAL_PIN_BUDGET = 12`, `max_try = 4`, leaf `keep = 1` with zero
+    // `combine_type_fronts` on leaf `Failed`), preserving 1-pin feasible witnesses while bounding
+    // worst-case pinning CPU on infeasible probes.
     if zero_portal_possible {
         let zero_subset = [0u128];
         'zero_outer: for &nf in necro_cands {
@@ -7923,6 +8269,7 @@ fn solve_pcb_internal_mode(
                     init_refine_depth,
                     false,
                     &mut seen_pins,
+                    &mut rem_pins,
                     &mut zero_rem,
                     &mut capped,
                     &mut raw,
@@ -8866,17 +9213,19 @@ pub fn pcb_witness_completion_steps(
     spawns: &[u8; NUM_CELLS],
 ) -> Option<(Option<u8>, Vec<(u8, u8)>)> {
     if let Some(verdict) = pcb_feasible_cached_lookup(ctx, necro_move, spawns, false) {
-        if verdict != PcbFeasVerdict::Feasible {
+        if verdict == PcbFeasVerdict::Infeasible {
             return None;
         }
     }
-    let (verdict, sols, _) = solve_pcb_internal_mode(
+    let (verdict, sols, _) = solve_pcb_internal_mode_depth(
         ctx,
         necro_move,
         spawns,
         false,
         false,
         EmitMode::WitnessNoMoves,
+        2,
+        u32::MAX,
     );
     pcb_feas_cache_insert(ctx.ctx_id, necro_move, spawns, false, verdict);
     let (real, plan, _) = sols.first()?;
@@ -9997,6 +10346,8 @@ mod tests {
         let mut complete_ok = 0usize;
         let mut partial_ok = 0usize;
         let mut partial_capped = 0usize;
+        let mut partial_sub_ok = 0usize;
+        let mut partial_sub_capped = 0usize;
         let mut mutated_infeasible = 0usize;
         let mut mutated_capped = 0usize;
         let mut mutated_feasible = 0usize;
@@ -10196,6 +10547,11 @@ mod tests {
                         s.render(),
                         cur.render()
                     );
+                    if vsub == PcbFeasVerdict::Feasible {
+                        partial_sub_ok += 1;
+                    } else {
+                        partial_sub_capped += 1;
+                    }
                 }
             }
 
@@ -10229,7 +10585,7 @@ mod tests {
             "expected substantial proven Infeasible verdicts on mutated boards, got {mutated_infeasible}"
         );
         eprintln!(
-            "[pcb_bruteforce_oracle_2200] boards={boards_checked} complete_ok={complete_ok} partial_ok={partial_ok} partial_capped={partial_capped} mut_infeas={mutated_infeasible} mut_capped={mutated_capped} mut_feas={mutated_feasible} (0 FALSE Infeasible)"
+            "[pcb_bruteforce_oracle_2200] boards={boards_checked} complete_ok={complete_ok} partial_ok={partial_ok} partial_capped={partial_capped} partial_sub_ok={partial_sub_ok} partial_sub_capped={partial_sub_capped} mut_infeas={mutated_infeasible} mut_capped={mutated_capped} mut_feas={mutated_feasible} (0 FALSE Infeasible)"
         );
     }
 

@@ -16239,16 +16239,21 @@ impl Lattice {
             let p_key = self.nodes[n as usize].key;
             let p_cs_id = self.nodes[n as usize].cs_id;
             let p_pk_opt = self.node_pcb_key(n);
+            let p_pcb_info = self.nodes[n as usize]
+                .state()
+                .pcb_ctx
+                .as_deref()
+                .map(|ctx| (ctx.ctx_id(), self.nodes[n as usize].state().pcb_necro_move()));
 
-            // When `PCB_DONE_CHOICE` is not offered (incomplete post-combat board: Necromancer
-            // move and/or existing minions still uncommitted), follow a concrete witness plan's
-            // completion steps (`necro_final` -> uncommitted existing units) directly to
+            // When no live `PCB_DONE_CHOICE` is available (incomplete post-combat board or
+            // `PCB_DONE_CHOICE` already dead/taken), follow a concrete witness plan's completion
+            // steps (`necro_final` -> uncommitted existing units) directly toward a valid
             // `PCB_DONE_CHOICE` instead of chasing high-prior fresh spawns into dead subtrees.
-            let has_done_option = self.nodes[n as usize]
+            let has_live_done = self.nodes[n as usize]
                 .kids
                 .iter()
-                .any(|kid| kid.choice == PCB_DONE_CHOICE);
-            if !has_done_option && backtracks >= 1 {
+                .any(|kid| !kid.dead && kid.choice == PCB_DONE_CHOICE);
+            if !has_live_done && backtracks >= 1 {
                 let witness_steps = {
                     let st = self.nodes[n as usize].state();
                     st.pcb_ctx.as_deref().and_then(|ctx| {
@@ -16317,6 +16322,22 @@ impl Lattice {
                                 }
                             }
                         }
+                        if let Some((ctx_id, p_nm)) = p_pcb_info {
+                            if self.is_pcb_known_infeasible(n, ctx_id, p_nm, ch, cell) {
+                                self.record_pcb_exact_infeas(n, ctx_id, p_nm, ch, cell);
+                                PCB_MONOTONE_PRUNED[1].fetch_add(1, Relaxed);
+                                stack.clear();
+                                self.drop_kid(n, k, &mut stack);
+                                if !stack.is_empty() {
+                                    if any_taken_drop {
+                                        self.taken_nodes.insert(n);
+                                    }
+                                    self.no_nogood = Some(n);
+                                    return Ok(None);
+                                }
+                                continue;
+                            }
+                        }
                         return Ok(Some(k));
                     }
                 }
@@ -16335,25 +16356,34 @@ impl Lattice {
                 self.no_nogood = Some(n);
                 return Ok(None);
             }
-            if self.take_mode && taken_hits >= 2 {
-                // Escape already-taken high-prior cone in heavily widened take-mode lattices.
+            let prefer_necro = backtracks >= 1;
+            let escape_taken_cone = self.take_mode && (taken_hits >= 2 || backtracks >= 4);
+            if escape_taken_cone {
+                // Escape already-taken high-prior cone in heavily widened take-mode lattices
+                // (including when `taken_pcb_done` dropped `PCB_DONE_CHOICE` in-place leaving
+                // `taken_hits == 0` while `backtracks` accumulated): prioritize uncommitted Necro
+                // moves, then unlinked fresh kids (`node == NONE`), then lowest `logp`.
                 live.sort_unstable_by(|&a, &b| {
                     let ka = &self.nodes[n as usize].kids[a];
                     let kb = &self.nodes[n as usize].kids[b];
-                    ka.logp.total_cmp(&kb.logp).then_with(|| a.cmp(&b))
+                    let na = prefer_necro && ka.choice >= PCB_NECRO_BASE_CHOICE;
+                    let nb = prefer_necro && kb.choice >= PCB_NECRO_BASE_CHOICE;
+                    nb.cmp(&na)
+                        .then_with(|| (kb.node == NONE).cmp(&(ka.node == NONE)))
+                        .then_with(|| ka.logp.total_cmp(&kb.logp))
+                        .then_with(|| a.cmp(&b))
                 });
             } else {
                 live.sort_unstable_by(|&a, &b| {
                     let ka = &self.nodes[n as usize].kids[a];
                     let kb = &self.nodes[n as usize].kids[b];
-                    kb.logp.total_cmp(&ka.logp).then_with(|| a.cmp(&b))
+                    let na = prefer_necro && ka.choice >= PCB_NECRO_BASE_CHOICE;
+                    let nb = prefer_necro && kb.choice >= PCB_NECRO_BASE_CHOICE;
+                    nb.cmp(&na)
+                        .then_with(|| kb.logp.total_cmp(&ka.logp))
+                        .then_with(|| a.cmp(&b))
                 });
             }
-            let p_pcb_info = self.nodes[n as usize]
-                .state()
-                .pcb_ctx
-                .as_deref()
-                .map(|ctx| (ctx.ctx_id(), self.nodes[n as usize].state().pcb_necro_move()));
             let mut stack = Vec::new();
             for k in live {
                 let kid = self.nodes[n as usize].kids[k];
@@ -34178,6 +34208,8 @@ mod final_15m_regression_tests {
         let mut total_sinks = 0usize;
         let mut total_pcb_nodes = 0usize;
         let mut total_lazy_dead_pcb = 0usize;
+        let mut total_lazy_dead_infeas = 0usize;
+        let mut total_lazy_dead_capped = 0usize;
         let mut total_rooted_pcb_records = 0usize;
         let mut total_stats_verified = 0usize;
 
@@ -34323,6 +34355,24 @@ mod final_15m_regression_tests {
                             "dead PostCombatBoard node {id} must have no_nogood=true"
                         );
                         total_lazy_dead_pcb += 1;
+                        if let Some(st) = nd.st.as_ref() {
+                            if let Some(ctx) = st.pcb_ctx.as_deref() {
+                                match pcb_feasible_cached_lookup(
+                                    ctx,
+                                    st.pcb_necro_move(),
+                                    &st.spec.spawns,
+                                    false,
+                                ) {
+                                    Some(PcbFeasVerdict::Infeasible) => {
+                                        total_lazy_dead_infeas += 1;
+                                    }
+                                    Some(PcbFeasVerdict::Capped) => {
+                                        total_lazy_dead_capped += 1;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                     } else if nd.kind == Kind::Inner && nd.expanded {
                         if pcb_at_for_rooted.is_none() && nd.kids.len() >= 4 {
                             pcb_at_for_rooted = Some(id);
@@ -34534,7 +34584,7 @@ mod final_15m_regression_tests {
             "expected >=5 rooted PCB records, got {total_rooted_pcb_records}"
         );
         eprintln!(
-            "[blocker_b_soak] sinks={total_sinks} pcb_nodes={total_pcb_nodes} lazy_dead_pcb={total_lazy_dead_pcb} stats_verified={total_stats_verified} rooted_pcb={total_rooted_pcb_records}"
+            "[blocker_b_soak] sinks={total_sinks} pcb_nodes={total_pcb_nodes} lazy_dead_pcb={total_lazy_dead_pcb} (infeas={total_lazy_dead_infeas} capped={total_lazy_dead_capped}) stats_verified={total_stats_verified} rooted_pcb={total_rooted_pcb_records}"
         );
     }
 
@@ -36073,5 +36123,155 @@ mod final_15m_regression_tests {
         assert!(!st_exact.invalid);
         assert_eq!(st_exact.stage, Stage::PostCombatBoard);
         assert_eq!(st_lazy.spell_options(), st_exact.spell_options());
+    }
+
+    /// Regression for `#295` Item 4 / `#298` (`PostCombatBoard` `follow give-ups` when
+    /// `PCB_DONE_CHOICE` is present in `kids` with `kid.dead == true`, plus `take_mode` cone
+    /// escape when `taken_pcb_done` drops `PCB_DONE_CHOICE` with `taken_hits == 0`):
+    /// 1. When `PCB_DONE_CHOICE` is in `kids` with `kid.dead == true` and `backtracks >= 1`,
+    ///    `has_live_done` is `false`, so `follow_kid_inner` STILL runs `pcb_witness_completion_steps`
+    ///    and picks the witness completion step despite adversarial `+10.0` vs `-5.0` priors.
+    /// 2. Even if the witness's preferred Necro move is dead, `backtracks >= 1` still prioritizes
+    ///    live Necro-move kids (`choice >= PCB_NECRO_BASE_CHOICE`) ahead of high-prior spawns.
+    /// 3. In `take_mode` with `taken_hits == 0` and `backtracks >= 4`, `follow_kid_inner` escapes
+    ///    the high-prior taken cone by preferring unlinked / lower-`logp` feasible kids.
+    #[test]
+    fn follow_kid_post_combat_board_dead_done_and_take_backtrack_escape_zero_giveups() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        let giveup0 = TL_FOLLOW_GIVEUP.with(Cell::get);
+
+        let mut base = MinionsState::with_bid(0);
+        base.spells_enabled = true;
+        base.water = 0;
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.phase = PHASE_ATTACK;
+        base.side = 0;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.necros = [NECRO_MOUNTED, NECRO_BASIC];
+        base.money = [6, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 2;
+        base.spells = Some(Box::new(SpellState::empty_hands(
+            FULL_46_SPELL_MASK,
+            false,
+            0x2980_0001,
+        )));
+        let n0 = idx(3, 3);
+        let z0 = idx(3, 4);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[z0 as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let st0 = StepState::begin(&base, 0);
+        let st_pcb = if st0.stage == Stage::Fates {
+            st0.child(TARGET_STAY)
+        } else {
+            st0
+        };
+        assert_eq!(st_pcb.stage, Stage::PostCombatBoard);
+        let mut lat = Lattice::new(st_pcb).unwrap();
+        lat.take_mode = false;
+        assert!(lat.prepare(0).unwrap());
+        // Inject a DEAD `PCB_DONE_CHOICE` kid into `kids` (reproducing the exact `has_done_option`
+        // bug where `.any(|kid| kid.choice == PCB_DONE_CHOICE)` returned `true` despite `kid.dead`!).
+        let mut dead_done_kid = lat.nodes[0].kids[0];
+        dead_done_kid.choice = PCB_DONE_CHOICE;
+        dead_done_kid.cell = 0;
+        dead_done_kid.dead = true;
+        dead_done_kid.node = NONE;
+        let arena = &mut lat.arena;
+        lat.nodes[0].kids.push(arena, dead_done_kid);
+
+        let nk = lat.nodes[0].kids.len();
+        let mut logits = vec![10.0f32; nk];
+        for (i, kid) in lat.nodes[0].kids.iter().enumerate() {
+            if kid.choice >= PCB_NECRO_BASE_CHOICE {
+                logits[i] = -5.0;
+            }
+        }
+        lat.feed_expand(
+            0,
+            &ExpandOut {
+                logits,
+                values: vec![0.5; nk],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+
+        // 1. With a dead `PCB_DONE_CHOICE` in `kids` and `backtracks == 1`, `follow_kid_inner`
+        //    must STILL invoke witness completion and pick a Necro move despite -5.0 vs +10.0 priors!
+        let picked1 = lat.follow_kid_inner(0, 1.5, 1, 0).unwrap().unwrap();
+        assert!(
+            lat.nodes[0].kids[picked1].choice >= PCB_NECRO_BASE_CHOICE,
+            "dead PCB_DONE_CHOICE must not block witness completion (got choice={})",
+            lat.nodes[0].kids[picked1].choice
+        );
+
+        // 2. Kill the witness Necro move AND the witness uncommitted Zombie placement, then
+        //    verify `backtracks == 1` STILL prioritizes another live Necro move ahead of +10.0 spawns!
+        lat.nodes[0].kids[picked1].dead = true;
+        let picked_uncomm = lat.follow_kid_inner(0, 1.5, 1, 0).unwrap().unwrap();
+        assert_eq!(
+            (
+                lat.nodes[0].kids[picked_uncomm].choice,
+                lat.nodes[0].kids[picked_uncomm].cell
+            ),
+            (Unit::ZOMBIE.0, z0),
+            "after killing witness Necro step, witness completion must pick uncommitted Zombie at z0"
+        );
+        lat.nodes[0].kids[picked_uncomm].dead = true;
+        let picked2 = lat.follow_kid_inner(0, 1.5, 1, 0).unwrap().unwrap();
+        assert!(
+            lat.nodes[0].kids[picked2].choice >= PCB_NECRO_BASE_CHOICE,
+            "with all witness steps dead, backtracks >= 1 must still prioritize live Necro move (got choice={})",
+            lat.nodes[0].kids[picked2].choice
+        );
+
+        // 3. In `take_mode` on a committed-Necro node whose `PCB_DONE_CHOICE` is dead (`taken_hits == 0`),
+        //    verify `backtracks >= 4` escapes the high-prior cone by selecting a lower-`logp` feasible kid!
+        lat.take_mode = true;
+        let p_id = lat.child(0, picked2).unwrap();
+        assert_eq!(lat.nodes[p_id as usize].stage, Stage::PostCombatBoard);
+        assert!(lat.prepare(p_id).unwrap());
+        let nk_p = lat.nodes[p_id as usize].kids.len();
+        let mut logits_p = Vec::with_capacity(nk_p);
+        for i in 0..nk_p {
+            logits_p.push(i as f32);
+        }
+        lat.feed_expand(
+            p_id,
+            &ExpandOut {
+                logits: logits_p,
+                values: vec![0.5; nk_p],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        if let Some(dk) = lat.nodes[p_id as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.choice == PCB_DONE_CHOICE)
+        {
+            lat.nodes[p_id as usize].kids[dk].dead = true;
+        }
+        let pick_hi = lat.follow_kid_inner(p_id, 1.5, 0, 0).unwrap().unwrap();
+        let pick_escape = lat.follow_kid_inner(p_id, 1.5, 4, 0).unwrap().unwrap();
+        assert!(
+            lat.nodes[p_id as usize].kids[pick_escape].logp
+                < lat.nodes[p_id as usize].kids[pick_hi].logp,
+            "take_mode with backtracks >= 4 (taken_hits == 0) must escape high-prior cone (esc={} vs hi={})",
+            lat.nodes[p_id as usize].kids[pick_escape].logp,
+            lat.nodes[p_id as usize].kids[pick_hi].logp
+        );
+        assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup0);
     }
 }
