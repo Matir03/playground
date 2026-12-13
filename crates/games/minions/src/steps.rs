@@ -73,10 +73,10 @@ use crate::direct_spell_dp::{
 use crate::map::{cell_name, dist, rot, NECRO_START, NO_CELL, NUM_CELLS};
 use crate::pcb::{
     pcb_enumerate_pareto, pcb_fast_cache_accepts_necro, pcb_fast_cache_accepts_spawn,
-    pcb_fast_cache_insert, pcb_feasible, pcb_feasible_cached_lookup, pcb_feasible_complete_checked,
-    pcb_feasible_complete_checked_with_witness, pcb_partial_witness, pcb_realize_to_moves,
-    PcbCtx, PcbFastAccept, PcbFastWitness, PcbFeasVerdict, PcbRealization, CAT3_FAR, CAT3_LESSER,
-    CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
+    pcb_fast_cache_insert, pcb_fast_cache_lookup, pcb_feasible, pcb_feasible_cached_lookup,
+    pcb_feasible_complete_checked, pcb_feasible_complete_checked_with_witness, pcb_partial_witness,
+    pcb_realize_to_moves, PcbCtx, PcbFastAccept, PcbFastWitness, PcbFeasVerdict, PcbRealization,
+    CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
 };
 use crate::sat::{
     enumerate_combat_pareto, has_combat_spells, has_disp_spells, pure_sat_complete,
@@ -7934,26 +7934,35 @@ impl StepState {
                     && !self.invalid
                     && self.stage == Stage::PostCombatBoard
                     && choice != PCB_DONE_CHOICE
-                    && !fast_accepted
                 {
                     let Some(ctx) = self.pcb_ctx.as_deref() else {
                         self.invalid = true;
                         return;
                     };
                     let nm = self.pcb_necro_move();
-                    match pcb_feasible_cached_lookup(ctx, nm, &self.spec.spawns, false) {
-                        Some(PcbFeasVerdict::Feasible) => {}
-                        Some(PcbFeasVerdict::Infeasible | PcbFeasVerdict::Capped) => {
-                            self.invalid = true;
-                            return;
-                        }
-                        None => {
-                            let wit = pcb_partial_witness(ctx, nm, &self.spec.spawns);
-                            if !wit.has_witness {
+                    if fast_accepted {
+                        precomputed_pcb_witness =
+                            pcb_fast_cache_lookup(ctx, nm, &self.spec.spawns)
+                                .map(|fa| fa.to_witness());
+                    } else {
+                        match pcb_feasible_cached_lookup(ctx, nm, &self.spec.spawns, false) {
+                            Some(PcbFeasVerdict::Feasible) => {
+                                precomputed_pcb_witness =
+                                    pcb_fast_cache_lookup(ctx, nm, &self.spec.spawns)
+                                        .map(|fa| fa.to_witness());
+                            }
+                            Some(PcbFeasVerdict::Infeasible | PcbFeasVerdict::Capped) => {
                                 self.invalid = true;
                                 return;
                             }
-                            precomputed_pcb_witness = Some(wit);
+                            None => {
+                                let wit = pcb_partial_witness(ctx, nm, &self.spec.spawns);
+                                if !wit.has_witness {
+                                    self.invalid = true;
+                                    return;
+                                }
+                                precomputed_pcb_witness = Some(wit);
+                            }
                         }
                     }
                 }
@@ -25911,7 +25920,10 @@ mod spells_wave3456_tests {
     use crate::bitboard::{bit, cells, has};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NO_CELL, NUM_CELLS};
-    use crate::pcb::{pcb_feasible, pcb_feasible_complete_checked, CAT3_RETREAT};
+    use crate::pcb::{
+        clear_pcb_fast_cache, clear_pcb_feas_cache, pcb_fast_cache_insert, pcb_feasible,
+        pcb_feasible_complete_checked, CAT3_RETREAT,
+    };
     use crate::sat::{
         clear_sat_lru_caches, enumerate_combat_pareto, sat_solver_builds, spell_sat_complete,
         verify as sat_verify, Fix, SatResult, TurnSat,
@@ -29205,6 +29217,69 @@ mod spells_wave3456_tests {
             "[lazy_pcb_fast_accept_std] std_committed_necro={std_hits}/{std_feas} ({std_pct:.1}%, 0 FP)"
         );
         assert!(std_feas >= 100 && std_pct >= 70.0);
+    }
+
+    /// Regression for Wave-9 Part A3:
+    /// When `apply_spell_choice_with_fast` hits `Some(PcbFeasVerdict::Feasible)` in `PCB_FEAS_CACHE`
+    /// (with `parent_fast = None`, simulating a `!fast_accepted` cache-hit child descent), it must
+    /// populate `precomputed_pcb_witness` from `PCB_FAST_CACHE` so `child.pcb_fast` is `Some(...)`
+    /// and propagates down the PCB tree (0 FP!).
+    #[test]
+    fn blocker_b_lazy_pcb_fast_cache_hit_propagates_pcb_fast_to_child() {
+        struct LazyGuard(Option<bool>);
+        impl Drop for LazyGuard {
+            fn drop(&mut self) {
+                set_lazy_witness_test_override(self.0);
+            }
+        }
+        let _guard = LazyGuard(set_lazy_witness_test_override(Some(true)));
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+
+        let mut s = full46_board(4, 2, &[], false);
+        s.cells[idx(0, 0) as usize] = 0;
+        s.cells[idx(4, 4) as usize] = 0;
+        let n0 = idx(3, 3);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 2;
+
+        let mut st = StepState::begin(&s, 0);
+        while st.stage == Stage::Fates {
+            st = st.child(TARGET_STAY);
+        }
+        assert_eq!(st.stage, Stage::PostCombatBoard);
+        let nm_stay = offset_index(n0, n0).unwrap();
+        let ch_necro = PCB_NECRO_BASE_CHOICE + nm_stay;
+
+        // First descent populates `PCB_FEAS_CACHE` AND `PCB_FAST_CACHE` for `(nm_stay, spawns)`.
+        let c1 = st.spell_child_pooled(ch_necro, n0);
+        assert!(!c1.invalid);
+        assert_eq!(c1.stage, Stage::PostCombatBoard);
+        assert!(
+            c1.pcb_fast.is_some(),
+            "first lazy PCB child must populate pcb_fast"
+        );
+
+        // Clear parent `pcb_fast` and re-descend with `!fast_accepted` hitting `PCB_FEAS_CACHE`
+        // `Some(Feasible)`: `c2.pcb_fast` must STILL be `Some(...)` from `PCB_FAST_CACHE`!
+        let mut st_no_fast = st.clone();
+        st_no_fast.pcb_fast = None;
+        clear_pcb_fast_cache();
+        // Re-populate `PCB_FAST_CACHE` ONLY for the child state `(nm_stay, c1.spec.spawns)` so
+        // the parent is NOT fast-accepted, while the child hits both `PCB_FEAS_CACHE` & `PCB_FAST_CACHE`.
+        {
+            let ctx = c1.pcb_ctx.as_deref().unwrap();
+            let fa = c1.pcb_fast.as_deref().unwrap().clone();
+            pcb_fast_cache_insert(ctx, nm_stay, &c1.spec.spawns, fa);
+        }
+        let c2 = st_no_fast.spell_child_pooled(ch_necro, n0);
+        assert!(!c2.invalid);
+        assert_eq!(c2.stage, Stage::PostCombatBoard);
+        assert!(
+            c2.pcb_fast.is_some(),
+            "PCB_FEAS_CACHE Feasible hit must propagate pcb_fast from PCB_FAST_CACHE to child"
+        );
     }
 
     #[test]

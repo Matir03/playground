@@ -52,6 +52,7 @@ const INF_COST: i32 = 1_000_000_000;
 const SUBSOLVE_BUDGET_FEASIBLE: u32 = 512;
 const SUBSOLVE_BUDGET_PARETO: u32 = 4096;
 const PARTIAL_PIN_BUDGET: u32 = 16;
+const PARTIAL_PORTAL_LIMIT: usize = 4;
 
 static NEXT_CTX_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -6270,6 +6271,21 @@ fn solve_with_portals(
         bb
     };
 
+    // Prioritize P1 pairs that cover an UNMET target hex (a target no existing unit of that
+    // type can reach in 0 portals) so tight partial portal budgets (`PARTIAL_PORTAL_LIMIT = 4`)
+    // try the exact rescuing swap first instead of wasting subsolves on already-reachable targets.
+    let mut zero_portal_reach_by_type = [0 as Bb; NUM_UNITS];
+    for u in &ctx.units {
+        if !u.is_necro {
+            let max_sh = ctx.budget.c_repo + if u.attacked { ctx.budget.c_retreat } else { 0 };
+            zero_portal_reach_by_type[u.utype.index()] |= expand(u.reach_0, max_sh, u.enter_bb);
+        }
+    }
+    let mut unmet_by_type_bb = [0 as Bb; NUM_UNITS];
+    for t in 1..NUM_UNITS {
+        unmet_by_type_bb[t] = s_by_type_bb[t] & !zero_portal_reach_by_type[t];
+    }
+
     let n_exist = ctx.units.len();
     let mut occ_0: Bb = ctx.e_keep;
     for u in &ctx.units {
@@ -6294,6 +6310,7 @@ fn solve_with_portals(
         }
         let max_sh_i = ctx.budget.c_repo + if ui.attacked { ctx.budget.c_retreat } else { 0 };
         let want_i = expand(s_by_type_bb[ui.utype.index()], max_sh_i, ui.enter_bb);
+        let unmet_want_i = expand(unmet_by_type_bb[ui.utype.index()], max_sh_i, ui.enter_bb);
 
         for j in (i + 1)..n_exist {
             let uj = &ctx.units[j];
@@ -6306,6 +6323,7 @@ fn solve_with_portals(
             }
             let max_sh_j = ctx.budget.c_repo + if uj.attacked { ctx.budget.c_retreat } else { 0 };
             let want_j = expand(s_by_type_bb[uj.utype.index()], max_sh_j, uj.enter_bb);
+            let unmet_want_j = expand(unmet_by_type_bb[uj.utype.index()], max_sh_j, uj.enter_bb);
 
             let ha_all = ui.reach_0 & uj.enter_bb;
             let hb_all = uj.reach_0 & ui.enter_bb;
@@ -6332,18 +6350,26 @@ fn solve_with_portals(
             if ha_all_ext == 0 || hb_all_ext == 0 {
                 continue;
             }
+            let hb_unmet = hb_all_ext & unmet_want_i;
+            let ha_unmet = ha_all_ext & unmet_want_j;
             let hb_good = hb_all_ext & want_i;
             let ha_good = ha_all_ext & want_j;
-            let prio = if hb_good != 0 && ha_good != 0 {
+            let prio = if hb_unmet != 0 && ha_unmet != 0 {
                 0u8
-            } else if hb_good != 0 || ha_good != 0 {
+            } else if hb_unmet != 0 || ha_unmet != 0 {
                 1u8
-            } else if ctx.budget.c_portal >= 2 {
+            } else if hb_good != 0 && ha_good != 0 {
                 2u8
+            } else if hb_good != 0 || ha_good != 0 {
+                3u8
+            } else if ctx.budget.c_portal >= 2 {
+                4u8
             } else {
                 continue;
             };
-            p1_pairs.push((prio, i, j, ha_all_ext, hb_all_ext, ha_good, hb_good));
+            let ha_pref = if ha_unmet != 0 { ha_unmet } else { ha_good };
+            let hb_pref = if hb_unmet != 0 { hb_unmet } else { hb_good };
+            p1_pairs.push((prio, i, j, ha_all_ext, hb_all_ext, ha_pref, hb_pref));
         }
     }
     p1_pairs.sort_by_key(|&(prio, i, j, ..)| (prio, i, j));
@@ -6354,7 +6380,7 @@ fn solve_with_portals(
         }
         let ui = &ctx.units[i];
         let uj = &ctx.units[j];
-        let useful_p1 = prio < 2;
+        let useful_p1 = prio < 4;
         let ha_cap = if ha_good != 0 { 6 } else { 2 };
         let hb_cap = if hb_good != 0 { 6 } else { 2 };
         let ha_cands = pick_portal_hex_cands(
@@ -8313,7 +8339,13 @@ fn solve_pcb_internal_mode_depth(
             capped = true;
         } else {
             let mut portal_subsolves = 0usize;
-            let portal_limit = if full_pareto { 256 } else { 64 };
+            let portal_limit = if full_pareto {
+                256
+            } else if is_complete {
+                64
+            } else {
+                PARTIAL_PORTAL_LIMIT
+            };
             let portal_nfs: &[u8] = if full_pareto || necro_final_opt.is_some() {
                 necro_cands
             } else {
@@ -8346,9 +8378,13 @@ fn solve_pcb_internal_mode_depth(
                 ) && !full_pareto
                 {
                     let used = zero_used + (portal_rem_start - portal_rem);
+                    #[cfg(test)]
+                    PCB_LAST_PORTAL_SUBSOLVES.with(|c| c.set(portal_subsolves as u64));
                     return (PcbFeasVerdict::Feasible, raw, used);
                 }
             }
+            #[cfg(test)]
+            PCB_LAST_PORTAL_SUBSOLVES.with(|c| c.set(portal_subsolves as u64));
         }
         // Portal enumeration uses heuristic hex-candidate/pattern caps; if no witness was found
         // when portals are available after `fast_validate`, never report proven `Infeasible`.
@@ -8563,9 +8599,9 @@ impl PcbFastAccept {
     }
 }
 
-// ── Exact-Keyed Thread-Local `PCB_FEAS_CACHE` (4,096 entries = 2,048 × 2-way LRU) ──
+// ── Exact-Keyed Thread-Local `PCB_FEAS_CACHE` (32,768 entries = 16,384 × 2-way LRU) ──
 
-const PCB_FEAS_CACHE_SETS: usize = 2048;
+const PCB_FEAS_CACHE_SETS: usize = 16384;
 const PCB_FEAS_CACHE_MASK: usize = PCB_FEAS_CACHE_SETS - 1;
 
 #[derive(Clone, Copy)]
@@ -8592,7 +8628,7 @@ impl PcbFeasEntry {
     };
 }
 
-const PCB_FAST_CACHE_SIZE: usize = 1024;
+const PCB_FAST_CACHE_SIZE: usize = 16384;
 const PCB_FAST_CACHE_MASK: usize = PCB_FAST_CACHE_SIZE - 1;
 
 #[derive(Clone)]
@@ -8653,6 +8689,10 @@ thread_local! {
     static PCB_FEAS_CACHE_ENABLED: Cell<bool> = const { Cell::new(true) };
     #[cfg(test)]
     static PCB_FEAS_CACHE_HITS: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static PCB_WITNESS_COMPLETION_SOLVES: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static PCB_LAST_PORTAL_SUBSOLVES: Cell<u64> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -8682,6 +8722,16 @@ pub(crate) fn clear_pcb_fast_cache() {
 #[cfg(test)]
 pub(crate) fn take_pcb_feas_cache_hits() -> u64 {
     PCB_FEAS_CACHE_HITS.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+pub(crate) fn take_pcb_witness_completion_solves() -> u64 {
+    PCB_WITNESS_COMPLETION_SOLVES.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+pub(crate) fn take_pcb_last_portal_subsolves() -> u64 {
+    PCB_LAST_PORTAL_SUBSOLVES.with(|c| c.replace(0))
 }
 
 /// Exact-keyed O(1) lookup in thread-local `PCB_FEAS_CACHE` returning `(verdict, verified_complete)`.
@@ -9277,6 +9327,9 @@ pub fn pcb_partial_witness(
         if let Some(fa) = pcb_fast_cache_lookup(ctx, necro_move, spawns) {
             return fa.to_witness();
         }
+    } else if let Some(fa) = pcb_fast_cache_lookup(ctx, necro_move, spawns) {
+        pcb_feas_cache_insert(ctx.ctx_id, necro_move, spawns, false, PcbFeasVerdict::Feasible);
+        return fa.to_witness();
     }
     let (verdict, sols, _) = solve_pcb_internal_mode(
         ctx,
@@ -9378,16 +9431,21 @@ pub fn pcb_witness_completion_steps(
     spawns: &[u8; NUM_CELLS],
     dead_necro_bb: Bb,
 ) -> PcbWitnessSteps {
-    if let Some(verdict) = pcb_feasible_cached_lookup(ctx, necro_move, spawns, false) {
-        if verdict == PcbFeasVerdict::Infeasible {
-            return PcbWitnessSteps::ProvenInfeasible;
-        }
-    }
     let skip_bb = if necro_move == NO_MOVE {
         dead_necro_bb
     } else {
         0
     };
+    if let Some(verdict) = pcb_feasible_cached_lookup(ctx, necro_move, spawns, false) {
+        if verdict == PcbFeasVerdict::Infeasible {
+            return PcbWitnessSteps::ProvenInfeasible;
+        }
+        if verdict == PcbFeasVerdict::Capped && skip_bb == 0 {
+            return PcbWitnessSteps::Capped;
+        }
+    }
+    #[cfg(test)]
+    PCB_WITNESS_COMPLETION_SOLVES.with(|c| c.set(c.get() + 1));
     let (verdict, sols, _) = solve_pcb_internal_mode_depth(
         ctx,
         necro_move,
@@ -9395,8 +9453,8 @@ pub fn pcb_witness_completion_steps(
         false,
         false,
         EmitMode::WitnessNoMoves,
-        2,
-        u32::MAX,
+        1,
+        PARTIAL_PIN_BUDGET,
         skip_bb,
     );
     if verdict == PcbFeasVerdict::Feasible
@@ -9793,6 +9851,7 @@ fn verify_moves_on_state(
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet, VecDeque};
+    use std::mem::size_of;
     use std::time::Instant;
 
     use playground_core::Game;
@@ -9802,14 +9861,16 @@ mod tests {
 
     use super::{
         clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache, is_pcb_move_legal,
-        pcb_enumerate_pareto, pcb_fast_cache_accepts_spawn, pcb_fast_cache_lookup, pcb_feasible,
-        pcb_feasible_complete_checked, pcb_feasible_complete_checked_with_witness, pcb_feasible_tri,
-        pcb_partial_witness, pcb_realize_to_moves, pcb_witness_completion_steps, prune_pareto,
-        PcbWitnessSteps,
+        pcb_enumerate_pareto, pcb_fast_cache_accepts_spawn, pcb_fast_cache_lookup,
+        pcb_feas_cache_insert, pcb_feasible, pcb_feasible_complete_checked,
+        pcb_feasible_complete_checked_with_witness, pcb_feasible_tri, pcb_partial_witness,
+        pcb_realize_to_moves, pcb_witness_completion_steps, prune_pareto,
         set_pcb_feas_cache_enabled, set_type_sol_cache_enabled, solve_pcb_internal,
-        solve_pcb_internal_counted, take_pcb_feas_cache_hits, take_type_sol_cache_hits,
-        verify_moves_on_state, PcbCtx, PcbFeasVerdict, PcbRealization, CAT3_FAR, CAT3_LESSER,
-        CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
+        solve_pcb_internal_counted, take_pcb_feas_cache_hits, take_pcb_last_portal_subsolves,
+        take_pcb_witness_completion_solves, take_type_sol_cache_hits, verify_moves_on_state,
+        PcbCtx, PcbFastCacheEntry, PcbFeasEntry, PcbFeasVerdict, PcbRealization, PcbWitnessSteps,
+        CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN,
+        NUM_CAT3, PARTIAL_PORTAL_LIMIT, PCB_FAST_CACHE_SIZE, PCB_FEAS_CACHE_SETS,
         SUBSOLVE_BUDGET_FEASIBLE,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb};
@@ -13354,5 +13415,120 @@ mod tests {
             }
             other => panic!("expected Steps for feasible blink/fresh board, got {other:?}"),
         }
+    }
+
+    /// Regression for Wave-9 Part A1 & A2:
+    /// 1. `pcb_witness_completion_steps` short-circuits immediately in O(1) on cached
+    ///    `PcbFeasVerdict::Capped` when `dead_necro_bb == 0` (0 solver calls!), while still
+    ///    re-probing when `dead_necro_bb != 0` on uncommitted Necro.
+    /// 2. Partial probes (`!is_complete`) cap `portal_limit` at `PARTIAL_PORTAL_LIMIT` (`4`) and
+    ///    return `PcbFeasVerdict::Capped` (NEVER false `Infeasible`), while complete probes keep
+    ///    the higher portal limit (`64`).
+    /// 3. Thread-local caches are sized to 32,768 entries (`PCB_FEAS_CACHE_SETS * 2` and
+    ///    `PCB_FAST_CACHE_SIZE`).
+    #[test]
+    fn pcb_wave9_cached_capped_short_circuit_and_partial_portal_limit() {
+        assert_eq!(PCB_FEAS_CACHE_SETS * 2, 32768);
+        assert_eq!(PCB_FAST_CACHE_SIZE, 16384);
+        assert_eq!(PARTIAL_PORTAL_LIMIT, 4);
+        let feas_entry_bytes = size_of::<PcbFeasEntry>();
+        let fast_entry_bytes = size_of::<Option<PcbFastCacheEntry>>();
+        let feas_inline_bytes = PCB_FEAS_CACHE_SETS * 2 * feas_entry_bytes;
+        let fast_inline_bytes = PCB_FAST_CACHE_SIZE * fast_entry_bytes;
+        // Typical boxed slice `Box<[Bb]>` holds 2..4 active unit types (~32..64 B/entry).
+        let fast_est_heap_bytes = PCB_FAST_CACHE_SIZE * 4 * size_of::<Bb>();
+        eprintln!(
+            "[pcb_cache_rss] feas: 32768x{feas_entry_bytes}B = {:.2} MiB/thread; fast: 16384x{fast_entry_bytes}B = {:.2} MiB inline + <= {:.2} MiB heap (4 types/entry) = {:.2} MiB/thread; total <= {:.2} MiB/thread",
+            feas_inline_bytes as f64 / (1024.0 * 1024.0),
+            fast_inline_bytes as f64 / (1024.0 * 1024.0),
+            fast_est_heap_bytes as f64 / (1024.0 * 1024.0),
+            (fast_inline_bytes + fast_est_heap_bytes) as f64 / (1024.0 * 1024.0),
+            (feas_inline_bytes + fast_inline_bytes + fast_est_heap_bytes) as f64 / (1024.0 * 1024.0),
+        );
+        assert!(feas_inline_bytes <= 4 * 1024 * 1024);
+        assert!(fast_inline_bytes + fast_est_heap_bytes <= 4 * 1024 * 1024);
+
+        // Build a Portal-equipped multi-unit board where an unreachable far target forces Pass 2
+        // portal enumeration to run across many pairs without finding a solution.
+        let mut s = make_full46_state(
+            FULL_46_SPELL_MASK,
+            0,
+            2,
+            &[(SpellId::Portal, 2)],
+            2,
+        );
+        s.water = 0;
+        let n0 = idx(1, 1);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, idx(9, 9));
+        // Place several distinct non-Necro units near (1,1) and request an unreachable Zombie at (8,8)
+        // with no unit near (8,8) so 0-portal fails and Pass 2 portal search caps cleanly.
+        place(&mut s, 0, Unit::ZOMBIE, idx(1, 2));
+        place(&mut s, 0, Unit::SKELETON, idx(2, 1));
+        place(&mut s, 0, Unit::GHOST, idx(2, 2));
+        place(&mut s, 0, Unit::WARG, idx(1, 3));
+        place(&mut s, 0, Unit::SERPENT, idx(3, 1));
+        let ctx = PcbCtx::new(&s, &s, 0, false);
+        let nm_stay = offset_index(n0, n0).unwrap();
+
+        let mut sp_portal_cap = [0u8; NUM_CELLS];
+        sp_portal_cap[idx(8, 8) as usize] = Unit::ZOMBIE.0;
+
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        let _ = take_pcb_last_portal_subsolves();
+        let v_part = pcb_feasible_tri(&ctx, nm_stay, &sp_portal_cap, false);
+        let part_portal_subs = take_pcb_last_portal_subsolves();
+        assert_eq!(
+            v_part,
+            PcbFeasVerdict::Capped,
+            "partial portal probe without witness must return Capped (never false Infeasible)"
+        );
+        assert!(
+            part_portal_subs <= PARTIAL_PORTAL_LIMIT as u64,
+            "partial portal probe must cap portal subsolves at {PARTIAL_PORTAL_LIMIT}, got {part_portal_subs}"
+        );
+
+        // 1. Cached `Capped` short-circuit in `pcb_witness_completion_steps` (0 solver invocations!).
+        let _ = take_pcb_witness_completion_solves();
+        assert_eq!(
+            pcb_witness_completion_steps(&ctx, nm_stay, &sp_portal_cap, 0),
+            PcbWitnessSteps::Capped
+        );
+        assert_eq!(
+            take_pcb_witness_completion_solves(),
+            0,
+            "pcb_witness_completion_steps must short-circuit on cached Capped with 0 solver calls"
+        );
+
+        // Also test explicitly inserted `Capped` on uncommitted Necro: `dead_necro_bb == 0` skips
+        // solver completely, while non-zero `dead_necro_bb` still probes once.
+        clear_pcb_feas_cache();
+        pcb_feas_cache_insert(
+            ctx.ctx_id,
+            NO_MOVE,
+            &sp_portal_cap,
+            false,
+            PcbFeasVerdict::Capped,
+        );
+        let _ = take_pcb_witness_completion_solves();
+        assert_eq!(
+            pcb_witness_completion_steps(&ctx, NO_MOVE, &sp_portal_cap, 0),
+            PcbWitnessSteps::Capped
+        );
+        assert_eq!(
+            take_pcb_witness_completion_solves(),
+            0,
+            "uncommitted Necro with dead_necro_bb==0 must short-circuit on cached Capped"
+        );
+        assert_eq!(
+            pcb_witness_completion_steps(&ctx, NO_MOVE, &sp_portal_cap, bit(n0)),
+            PcbWitnessSteps::Capped
+        );
+        assert_eq!(
+            take_pcb_witness_completion_solves(),
+            1,
+            "uncommitted Necro with dead_necro_bb!=0 may still re-probe despite cached Capped"
+        );
     }
 }
