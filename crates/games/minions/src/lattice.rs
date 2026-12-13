@@ -54,14 +54,16 @@ use crate::game::{
     byte_mask, match_equity, match_equity_slope, match_equity_state, Minions, MinionsMove,
     MinionsState, EXHAUSTED, MAX_CYCLE, MAX_TURNS, PHASE_ATTACK, PHASE_SPAWN,
 };
-use crate::legal::{check_exile_with_end, Edits};
+use crate::legal::{check_exile_with_end, disp_tier2_may_help_spec, Edits};
 use crate::lview::{NET_SLOTS, NET_SLOTS_V46};
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::pcb::{
     pcb_feasible_cached_lookup, pcb_witness_completion_steps, PcbFeasVerdict, PcbWitnessSteps,
     NUM_CAT3,
 };
-use crate::sat::{has_disp_spells, pure_sat_complete, verify as sat_verify, Fix, SatResult};
+use crate::sat::{
+    has_disp_spells, pure_sat_complete, spell_sat_complete, verify as sat_verify, Fix, SatResult,
+};
 use crate::spells::{
     DurCast, EnemyDisp, SpellColdState, SpellId, SpellTurnSpec, TerrainOp, MAX_CS_TERRAIN_OPS,
     MAX_DUR_CASTS, MAX_END_TERRAIN_OPS, MAX_ENEMY_DISPS, MAX_VOLUNTARY_DISCARDS,
@@ -73,25 +75,25 @@ use crate::steps::cand_log::{
     RELAXED as CAND_LOG_RELAXED,
 };
 use crate::steps::{
-    apply_noncombat_moves_on_fc_post, attack_part_fast, cand_log, combat_core_masks, defer_level,
-    exact_budget, exact_realize, exact_realize_exile, has_spell_combat_assist,
-    in_rooted_exact_guard, recycle_wits, take_refute_core, take_undecided, thread_exact_counts,
-    turn_actions, turn_actions_exile, use_pcb_for, witness_is_pending, Exact, FxHasher, Known,
-    NodeOptCtx, OptList,
-    PooledState, RootedExactGuard, SparseOut, Stage, StepState, CS_DISP_BASE_CHOICE,
-    CS_DONE_CHOICE, CS_NORMALIZE_CHOICE, CS_RELOCATE_BASE_CHOICE, END_DUR_BLOCKADE_CHOICE,
-    END_DUR_DONE_CHOICE, END_DUR_DOOM_CHOICE, END_DUR_DRAIN_CHOICE, END_DUR_NORMALIZE_CHOICE,
-    END_DUR_TERRAIN_BASE_CHOICE, END_DUR_W5_BASE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
-    SETTLE_ALT_CARD_CHOICE, SETTLE_DISCARD_CHOICE, SETTLE_PICK_OFFER_CHOICE,
-    SETTLE_SKIP_OR_RANDOM_CHOICE, SETTLE_USE_WELL_CHOICE, SPELL_PHASE_DONE, SPELL_PHASE_S1_WELL,
-    SPELL_PHASE_S3_OFFER,
+    apply_noncombat_moves_on_fc_post, attack_part_fast, can_possibly_kill_necro_spells, cand_log,
+    combat_core_masks, defer_level, exact_budget, exact_realize, exact_realize_exile,
+    has_spell_combat_assist, in_rooted_exact_guard, recycle_wits, take_refute_core, take_undecided,
+    thread_exact_counts, turn_actions, turn_actions_exile, use_pcb_for,
+    verify_direct_refute_against_sat, verify_direct_refute_on, witness_is_pending, Exact, FxHasher,
+    Known, NodeOptCtx, OptList, PooledState, RootedExactGuard, SparseOut, Stage, StepState,
+    CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, CS_NORMALIZE_CHOICE, CS_RELOCATE_BASE_CHOICE,
+    END_DUR_BLOCKADE_CHOICE, END_DUR_DONE_CHOICE, END_DUR_DOOM_CHOICE, END_DUR_DRAIN_CHOICE,
+    END_DUR_NORMALIZE_CHOICE, END_DUR_TERRAIN_BASE_CHOICE, END_DUR_W5_BASE_CHOICE, PCB_DONE_CHOICE,
+    PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE, SETTLE_DISCARD_CHOICE,
+    SETTLE_PICK_OFFER_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE, SETTLE_USE_WELL_CHOICE,
+    SPELL_PHASE_DONE, SPELL_PHASE_S1_WELL, SPELL_PHASE_S3_OFFER,
 };
 use crate::tally::{
     self, add as tally_add, add_signed as tally_add_signed, BRANCH as TALLY_BRANCH,
     EAGE as TALLY_EAGE, LIVE as TALLY_LIVE, PROF as TALLY_PROF, WCLS as TALLY_WCLS,
     WINH as TALLY_WINH,
 };
-use crate::terrain_solve::TerrainClearInfo;
+use crate::terrain_solve::{relevant_combat_terrain_mask, TerrainClearInfo};
 #[cfg(test)]
 use crate::turn::NO_NECRO_PICK;
 use crate::turn::{
@@ -3884,6 +3886,11 @@ pub struct Lattice {
     /// pathological board does not re-burn full DFS budgets on the exact same unknown query
     /// (never added to `nogoods`, and bypassed if `pool` later acquires a matching witness).
     unknown_keys: HashSet<Key, FxBuild>,
+    /// Per-lattice cache of `all_moves_decided_after_kid` child commitment keys (`Key`) whose
+    /// real C++ SAT probe in `follow_kid_inner` returned `Exact::Unknown`, so backtracks across
+    /// sibling kids or equivalent DAG paths do not re-run identical C++ SAT solves (verdict stays
+    /// `Exact::Unknown` and is never upgraded to `Exact::Impossible`).
+    follow_unknown_kids: HashSet<Key, FxBuild>,
     /// Diagnostics: force `follow_kid` to bypass Tier 0/1 witness reuse and exercise
     /// Tier 2 deterministic resolution (`legal::check_exile` / `exact_realize_exile`).
     pub follow_sat_only: bool,
@@ -7161,7 +7168,8 @@ impl Lattice {
             + self.sink_world_vals.capacity() * (size_of::<u32>() + size_of::<Vec<f32>>() + 8)
             + sw_vals_bytes
             + self.sink_world_pos_keys.capacity()
-                * (size_of::<u32>() + size_of::<(u128, u128, bool)>() + 8);
+                * (size_of::<u32>() + size_of::<(u128, u128, bool)>() + 8)
+            + self.follow_unknown_kids.capacity() * (size_of::<Key>() + 8);
         [scache, dlog_all, post_caches, misc]
     }
 
@@ -7250,6 +7258,7 @@ impl Lattice {
             no_nogood: None,
             refute_core: None,
             unknown_keys: HashSet::default(),
+            follow_unknown_kids: HashSet::default(),
             follow_sat_only: false,
             stats: LatticeStats::default(),
             energy_gen: 0,
@@ -17061,14 +17070,41 @@ impl Lattice {
         };
         let allow_exile = self.allow_exile;
         let spell_assist = has_spell_combat_assist(&self.start.base);
-        let terrain_assist = self.start.base.spells_enabled
+        let clearable_masks = if self.start.base.spells_enabled
             && self.start.base.has_any_terrain_or_blockade()
-            && TerrainClearInfo::compute(&self.start.base).clearable_masks > 1;
+        {
+            TerrainClearInfo::compute(&self.start.base).clearable_masks
+        } else {
+            1
+        };
+        let terrain_assist = clearable_masks > 1;
+        let rel_clearable = if clearable_masks <= 1 {
+            0u8
+        } else {
+            let mut union = 0u8;
+            for m in 1u8..16u8 {
+                if (clearable_masks & (1u16 << m)) != 0 {
+                    union |= m;
+                }
+            }
+            relevant_combat_terrain_mask(&self.start.base) & union
+        };
         let use_direct_spell_dp = direct_spell_dp_enabled()
             && self.start.base.spells_enabled
             && (spell_assist || terrain_assist);
         let midturn_unencoded = has_sat_unencoded_midturn_state(&self.start.base);
         let has_w5_trigger = self.start.base.has_any_enemy_w5_trigger();
+        let open_necro_killable_cell = if stage == Stage::Fates {
+            let base_open_enemies =
+                self.start.base.side_bb(1 - self.start.base.side) & !base_fated_bb;
+            cells(base_open_enemies).find(|&e| {
+                self.start.base.piece_at(e).is_some_and(|(sd, u)| {
+                    self.start.base.stats_for(sd, u).necromancer
+                }) && can_possibly_kill_necro_spells(&self.start.base, e as usize)
+            })
+        } else {
+            None
+        };
         let mut dp_fixes: Vec<Fix> = Vec::new();
         let budget = exact_budget();
         let mut any_unknown: Option<usize> = None;
@@ -17095,8 +17131,24 @@ impl Lattice {
                 stopped_early = true;
                 break;
             }
+            let all_moves_decided_after_kid = stage == Stage::Moves
+                && (remaining_friends <= 1
+                    || (open_combat_mask != 0 && open_combat_mask == bit(kid.cell)));
+            let child_key = self.nodes[n as usize]
+                .key
+                .with(kid.var as usize, kid.choice);
+            if all_moves_decided_after_kid && self.follow_unknown_kids.contains(&child_key) {
+                any_unknown.get_or_insert(k);
+                consec_unknown += 1;
+                if consec_unknown >= FOLLOW_KID_UNKNOWN_CAP {
+                    stopped_early = true;
+                    break;
+                }
+                continue;
+            }
             self.stats.sat_calls += 1;
             probes += 1;
+            let mut kid_used_real_sat = false;
             let mut child_spec = parent_spec;
             let (fated_bb, decided_bb) = if stage == Stage::Fates {
                 child_spec.targets[kid.cell as usize] = kid.choice;
@@ -17107,9 +17159,8 @@ impl Lattice {
                 moved.push(kid.cell);
                 (base_fated_bb, base_moved_bb | bit(kid.cell))
             };
-            let all_moves_decided_after_kid = stage == Stage::Moves
-                && (remaining_friends <= 1
-                    || (open_combat_mask != 0 && open_combat_mask == bit(kid.cell)));
+            let open_necro_killable =
+                open_necro_killable_cell.is_some_and(|nc| !has(fated_bb, nc));
             let (verdict, end_opt) = match check_exile_with_end(
                 &self.start.base,
                 &child_spec,
@@ -17163,10 +17214,19 @@ impl Lattice {
                                     }
                                 }
                                 (DirectResult::Refuted(_), true)
-                                    if !terrain_assist
+                                    if rel_clearable == 0
                                         && !midturn_unencoded
+                                        && !open_necro_killable
                                         && !has_w5_trigger =>
                                 {
+                                    if verify_direct_refute_on() {
+                                        verify_direct_refute_against_sat(
+                                            "follow_kid_direct",
+                                            &self.start.base,
+                                            &dp_fixes,
+                                            allow_exile,
+                                        );
+                                    }
                                     direct_out = Some(Exact::Impossible);
                                 }
                                 (DirectResult::Refuted(_), _) => {
@@ -17219,14 +17279,25 @@ impl Lattice {
                             // Bottom of `Stage::Moves`: all combat moves decided -> call exact
                             // spell-assisted SAT once (charging `follow_sats` ONLY if C++ CaDiCaL
                             // actually ran) instead of returning blind `Unknown`.
-                            let (sat_res, disp_exhausted, used_ca_sat) =
+                            // When `escalated == true`, `try_solve_direct_with_disp` already ran
+                            // `try_solve_direct_inner` above, so invoke `spell_sat_complete`
+                            // directly without a duplicate DP run.
+                            let (sat_res, disp_exhausted, used_ca_sat) = if escalated {
+                                (
+                                    spell_sat_complete(&self.start.base, &dp_fixes, allow_exile),
+                                    false,
+                                    true,
+                                )
+                            } else {
                                 spell_combat_complete_with_disp_and_sat(
                                     &self.start.base,
                                     &dp_fixes,
                                     allow_exile,
-                                );
+                                )
+                            };
                             if used_ca_sat {
                                 used_real_sat = true;
+                                kid_used_real_sat = true;
                             }
                             match sat_res {
                                 SatResult::Witness(mut spec, order)
@@ -17272,10 +17343,18 @@ impl Lattice {
                                     }
                                 }
                                 SatResult::Refuted(_)
-                                    if !terrain_assist
+                                    if rel_clearable == 0
                                         && !midturn_unencoded
+                                        && !open_necro_killable
                                         && (disp_exhausted
-                                            || !has_disp_spells(&self.start.base)) =>
+                                            || !has_disp_spells(&self.start.base)
+                                            || !disp_tier2_may_help_spec(
+                                                &self.start.base,
+                                                &child_spec,
+                                                &fated,
+                                                &moved,
+                                                allow_exile,
+                                            )) =>
                                 {
                                     Exact::Impossible
                                 }
@@ -17321,6 +17400,7 @@ impl Lattice {
                                     });
                                 }
                                 used_real_sat = true;
+                                kid_used_real_sat = true;
                                 match pure_sat_complete(&self.start.base, &dp_fixes, allow_exile) {
                                     SatResult::Witness(mut spec, order)
                                         if sat_verify(&self.start.base, &spec, &order).is_ok()
@@ -17404,17 +17484,20 @@ impl Lattice {
                             }
                         }
                     } else {
-                        let ng_key = self.nodes[n as usize]
-                            .key
-                            .with(kid.var as usize, kid.choice);
                         if !self.taking && self.nogoods.len() < nogood_cap() {
-                            self.nogood_push(ng_key);
+                            self.nogood_push(child_key);
                         }
                         let mut stack = Vec::new();
                         self.drop_kid(n, k, &mut stack);
                     }
                 }
                 Exact::Unknown => {
+                    if all_moves_decided_after_kid
+                        && kid_used_real_sat
+                        && self.follow_unknown_kids.len() < 4096
+                    {
+                        self.follow_unknown_kids.insert(child_key);
+                    }
                     any_unknown.get_or_insert(k);
                     consec_unknown += 1;
                     if consec_unknown >= FOLLOW_KID_UNKNOWN_CAP {
@@ -34891,7 +34974,7 @@ mod final_15m_regression_tests {
         pcb_witness_completion_steps, take_pcb_witness_completion_solves, PcbFeasVerdict,
         PcbWitnessSteps,
     };
-    use crate::sat::{Fix, SatResult};
+    use crate::sat::{has_disp_spells, spell_sat_complete, Fix, SatResult};
     use crate::spells::{SpellId, SpellState, UnitDur, FULL_46_SPELL_MASK};
     use crate::steps::{
         combat_core_masks, exact_realize_exile, set_exact_budget_test_override,
@@ -34900,7 +34983,7 @@ mod final_15m_regression_tests {
         CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
         SETTLE_SKIP_OR_RANDOM_CHOICE,
     };
-    use crate::terrain_solve::clear_mask_state;
+    use crate::terrain_solve::{clear_mask_state, relevant_combat_terrain_mask, TerrainClearInfo};
     use crate::tree_save::unhex;
     use crate::turn::{
         attack_part_combat_only, move_dest_opt, offset_index, realize_pcb_turn, TurnSpec,
@@ -38872,6 +38955,642 @@ mod final_15m_regression_tests {
             esc_before,
             "Fix 13B: 0 C++ TurnSat escalations on RefutedStaticZeroDisp"
         );
+        lat.abandon(&mut cur);
+    }
+
+    /// Helper for Wave-17 `follow_kid_inner` unit tests (`#576`, `#577`):
+    /// Builds a genuinely realizable bottom-of-`Moves` board with `9` damaged enemies
+    /// (`m = 9 > MAX_DIRECT_TARGETS = 8`):
+    /// - `e0..e7` (`def = 2, dmg = 1 -> 1 HP` each) far away on row `9`,
+    /// - `e8` (`def = 3, dmg = 1 -> 2 HP`) at `(3, 2)` (`dist = 3` from `f1` at `(3, 5)`),
+    /// - `f1` (`atk = 2, speed = 2, range = 1`) at `(3, 5)`,
+    /// - `7x Fester` (1 dmg each) + `1x Dismember` (3 dmg) = `10 dmg == 10 HP` total in 8 spells.
+    ///
+    /// Root node `0` (`f1` open) IS genuinely legal (`f1` moves `(3,5)->(3,3)` to kill `e8`, while
+    /// `7x Fester + 1x Dismember` kill `e0..e7`). On `stay_k` (`f1` stays at `(3,5)`):
+    /// - Stage 0c passes (`max_cat1a_damage = 10 >= 10 HP`).
+    /// - Stage 2 escalates via `m = 9 > MAX_DIRECT_TARGETS = 8` (`EscalateToSat`).
+    /// - Exact `spell_sat_complete` proves UNSAT (`SatResult::Refuted(_)`) because 8 single-target
+    ///   spells cannot kill 9 enemies when `f1` stays out of range (`dist = 3`).
+    ///
+    /// - `n_stumble = 1`: `max_hexes_e = 1` cannot pull `e8` (`dist = 3`) adjacent to `f1` ->
+    ///   `has_disp_spells == true` AND `disp_tier2_may_help_spec == false`.
+    /// - `n_stumble = 2`: `2x Stumble` CAN pull `e8` `(3,2)->(3,3)->(3,4)` adjacent to `f1` ->
+    ///   `disp_tier2_may_help_spec == true` (and `stay_k` is genuinely legal!).
+    /// - `flood_cell`: optional `Flood` terrain cell with `1x Normalize` in hand (`clearable_masks > 1`).
+    fn wave17_make_escalate_refute_board(
+        n_stumble: u8,
+        flood_cell: Option<u8>,
+        has_normalize: bool,
+        f1_flying: bool,
+        block_corridor_water: bool,
+    ) -> (MinionsState, u8, u8, Vec<u8>) {
+        let grunt = UnitDef::new(2, 1, 1, 2, 1, 1, false, false, false, false);
+        let target2 = UnitDef::new(2, 1, 1, 3, 1, 1, false, false, false, false);
+        let brute = UnitDef::new(3, 1, 2, 4, 2, 1, false, f1_flying, false, false);
+        let roster = UnitTable::from_slice(&[grunt, target2, brute]);
+        let mut base = MinionsState::with_bid(0).with_roster(roster, [7, 7]);
+        base.spells_enabled = true;
+        base.water = bit(idx(1, 0)) | bit(idx(0, 1));
+        if block_corridor_water {
+            base.water |= bit(idx(2, 3)) | bit(idx(4, 3));
+        }
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.phase = PHASE_ATTACK;
+        base.side = 0;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.necros = [NECRO_BASIC, NECRO_BASIC];
+        base.money = [0, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 0x1700_0001);
+        sp.mana = 6;
+        sp.cold_mut().hands[0][SpellId::Fester.index()] = 7;
+        sp.cold_mut().hands[0][SpellId::Dismember.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Stumble.index()] = n_stumble;
+        if has_normalize {
+            sp.cold_mut().hands[0][SpellId::Normalize.index()] = 1;
+        }
+        if let Some(fc) = flood_cell {
+            sp.terrains[TerrainKind::Flood.index()] = fc;
+        }
+        base.spells = Some(Box::new(sp));
+        base.prime_nw_hist();
+
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 0);
+        let f1 = idx(3, 5);
+        let e8 = idx(3, 2);
+        let mut enemies = vec![
+            idx(0, 9),
+            idx(1, 9),
+            idx(2, 9),
+            idx(3, 9),
+            idx(4, 9),
+            idx(5, 9),
+            idx(6, 9),
+            idx(7, 9),
+            e8,
+        ];
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[f1 as usize] = encode_cell(0, Unit::slot(2));
+        for &e in &enemies {
+            let u = if e == e8 { Unit::slot(1) } else { Unit::slot(0) };
+            base.cells[e as usize] = encode_cell(1, u);
+            base.set_damage_on(e, 1);
+        }
+        enemies.sort_unstable();
+        (base, n1, f1, enemies)
+    }
+
+    /// Step a Wave-17 test board to bottom-of-`Moves` with `f1` as the sole open combat friend,
+    /// prepare root node `0`, ensure a live `stay_k` (`k = 0` for `f1`) is the sole live kid of `f1`,
+    /// and expand root `0`.
+    fn wave17_prepare_stay_lattice(
+        base: &MinionsState,
+        n1: u8,
+        f1: u8,
+        seed: u64,
+    ) -> (Lattice, usize) {
+        let mut st = StepState::begin(base, seed);
+        st.allow_exile = true;
+        while st.stage == Stage::Fates {
+            let c = st.undecided()[0];
+            let fate = if c == n1 { TARGET_STAY } else { TARGET_KILL };
+            st = st.child(fate);
+        }
+        while st.stage == Stage::Moves && st.combat_move_masks().1.count_ones() > 1 {
+            let open_c = st.combat_move_masks().1;
+            let other = st
+                .undecided()
+                .iter()
+                .copied()
+                .find(|&c| c != f1 && has(open_c, c))
+                .expect("other open combat friend");
+            st = st.with_next(other).child(0);
+        }
+        assert_eq!(st.stage, Stage::Moves);
+        assert_eq!(st.combat_move_masks().1, bit(f1));
+
+        let mut lat = Lattice::new(st).unwrap();
+        lat.allow_exile = true;
+        lat.follow_sat_only = true;
+        assert!(lat.prepare(0).unwrap());
+        let stay_k = if let Some(k) = lat.nodes[0]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.cell == f1 && k.choice == 0)
+        {
+            k
+        } else {
+            // `prepare(0)` ran `verify_complete_combat_spec` on `will_finish` and pruned the
+            // infeasible `k = 0` kid; re-expose `k = 0` as a pending kid so `follow_kid_inner`
+            // itself is exercised on the exact `all_moves_decided_after_kid` probe path.
+            let k = lat.nodes[0]
+                .kids
+                .iter()
+                .position(|k| !k.dead && k.cell == f1)
+                .expect("at least one live kid for f1");
+            lat.nodes[0].kids[k].choice = 0;
+            k
+        };
+        let nk = lat.nodes[0].kids.len();
+        let mut logits = vec![-10.0f32; nk];
+        logits[stay_k] = 10.0;
+        for (i, kid) in lat.nodes[0].kids.iter_mut().enumerate() {
+            if kid.cell == f1 && i != stay_k {
+                kid.dead = true;
+            }
+        }
+        lat.feed_expand(
+            0,
+            &ExpandOut {
+                logits,
+                values: vec![0.5; nk],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        (lat, stay_k)
+    }
+
+    /// Wave-17 Fix 1 + Fix 2 (`#576`, `#577`):
+    /// 1. When `try_solve_direct_with_disp` returns `EscalateToSat`, `follow_kid_inner` calls
+    ///    `spell_sat_complete` directly (1 `try_solve_direct_inner` call, NOT 2).
+    /// 2. On `SatResult::Refuted(_)` with `has_disp_spells == true` and `rel_clearable == 0`:
+    ///    - When `disp_tier2_may_help_spec == false`: refutes cleanly to `Exact::Impossible`
+    ///      (kills kid, `FEV == 3`).
+    ///    - When `disp_tier2_may_help_spec == true`: keeps `Exact::Unknown` (does NOT kill kid,
+    ///      `FEV == 5`), preventing false refutations.
+    #[test]
+    fn wave17_follow_disp_tier2_may_help_refute_and_no_double_run() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+
+        // Part (a): `has_disp_spells == true` AND `disp_tier2_may_help_spec == false` -> refutes!
+        {
+            let (base, n1, f1, enemies) =
+                wave17_make_escalate_refute_board(1, None, false, false, false);
+            let mut fated = vec![n1];
+            fated.extend_from_slice(&enemies);
+            let mut fixes: Vec<Fix> = fated
+                .iter()
+                .map(|&e| Fix::Fate {
+                    cell: e,
+                    t: if e == n1 { TARGET_STAY } else { TARGET_KILL },
+                })
+                .collect();
+            fixes.push(Fix::Move { cell: f1, k: 0 });
+            let mut probe_spec = TurnSpec::default();
+            probe_spec.moves = [NO_MOVE; NUM_CELLS];
+            for &e in &fated {
+                probe_spec.targets[e as usize] = if e == n1 { TARGET_STAY } else { TARGET_KILL };
+            }
+            probe_spec.moves[f1 as usize] = 0;
+
+            assert!(has_disp_spells(&base), "precondition: has_disp_spells=true");
+            assert_eq!(relevant_combat_terrain_mask(&base), 0);
+            assert!(
+                check_exile_with_end(&base, &probe_spec, &fated, &[f1], true).is_none(),
+                "precondition: check_exile_with_end must return None"
+            );
+            assert!(
+                !disp_tier2_may_help_spec(&base, &probe_spec, &fated, &[f1], true),
+                "precondition: disp_tier2_may_help_spec must be false with 1x Stumble at dist=3"
+            );
+            assert!(
+                matches!(
+                    try_solve_direct_with_disp(&base, &fixes, true).0,
+                    DirectResult::EscalateToSat
+                ),
+                "precondition: direct DP must return EscalateToSat"
+            );
+            assert!(
+                matches!(
+                    spell_sat_complete(&base, &fixes, true),
+                    SatResult::Refuted(_)
+                ),
+                "precondition: spell_sat_complete must return Refuted"
+            );
+
+            let (mut lat, stay_k) = wave17_prepare_stay_lattice(&base, n1, f1, 1701);
+            let inner_before = tl_direct_spell_dp_inner_calls();
+            let picked = lat.follow_kid_inner(0, 1.5, 0, 0).unwrap();
+            assert_eq!(
+                picked, None,
+                "Fix 2: refuting sole live kid must return Ok(None)"
+            );
+            assert_eq!(
+                tl_direct_spell_dp_inner_calls() - inner_before,
+                1,
+                "Fix 1: escalated follow_kid_inner must call try_solve_direct_inner ONCE (no double-run)"
+            );
+            assert_eq!(
+                FEV.with(Cell::get),
+                3,
+                "Fix 2: !disp_tier2_may_help_spec must refute cleanly to Exact::Impossible (FEV=3)"
+            );
+            assert!(
+                lat.nodes[0].kids[stay_k].dead,
+                "Fix 2: refuted stay kid must be marked dead"
+            );
+        }
+
+        // Part (b): `has_disp_spells == true` AND `disp_tier2_may_help_spec == true` -> MUST stay Unknown!
+        {
+            let (base, n1, f1, enemies) =
+                wave17_make_escalate_refute_board(2, Some(idx(3, 3)), false, true, true);
+            let mut fated = vec![n1];
+            fated.extend_from_slice(&enemies);
+            let mut fixes: Vec<Fix> = fated
+                .iter()
+                .map(|&e| Fix::Fate {
+                    cell: e,
+                    t: if e == n1 { TARGET_STAY } else { TARGET_KILL },
+                })
+                .collect();
+            fixes.push(Fix::Move { cell: f1, k: 0 });
+            let mut probe_spec = TurnSpec::default();
+            probe_spec.moves = [NO_MOVE; NUM_CELLS];
+            for &e in &fated {
+                probe_spec.targets[e as usize] = if e == n1 { TARGET_STAY } else { TARGET_KILL };
+            }
+            probe_spec.moves[f1 as usize] = 0;
+
+            assert!(has_disp_spells(&base), "precondition: has_disp_spells=true");
+            assert_eq!(
+                TerrainClearInfo::compute(&base).clearable_masks,
+                1,
+                "precondition: Flood at (3,3) is unclearable without Normalize (rel_clearable=0)"
+            );
+            assert!(
+                check_exile_with_end(&base, &probe_spec, &fated, &[f1], true).is_none(),
+                "precondition: check_exile_with_end must return None so follow runs direct_spell_dp + SAT"
+            );
+            assert!(
+                disp_tier2_may_help_spec(&base, &probe_spec, &fated, &[f1], true),
+                "precondition: disp_tier2_may_help_spec must be true with 2x Stumble at dist=3"
+            );
+            assert!(
+                matches!(
+                    try_solve_direct_with_disp(&base, &fixes, true).0,
+                    DirectResult::EscalateToSat
+                ),
+                "precondition: direct DP must return EscalateToSat"
+            );
+            assert!(
+                matches!(
+                    spell_sat_complete(&base, &fixes, true),
+                    SatResult::Refuted(_)
+                ),
+                "precondition: spell_sat_complete must return Refuted"
+            );
+
+            let (mut lat, stay_k) = wave17_prepare_stay_lattice(&base, n1, f1, 1702);
+            let inner_before = tl_direct_spell_dp_inner_calls();
+            let picked = lat.follow_kid_inner(0, 1.5, 0, 0).unwrap();
+            assert_eq!(
+                picked,
+                Some(stay_k),
+                "Fix 2 guardrail: disp_tier2_may_help_spec=true must keep stay_k selectable"
+            );
+            assert_eq!(
+                tl_direct_spell_dp_inner_calls() - inner_before,
+                1,
+                "Fix 1: escalated follow_kid_inner must call try_solve_direct_inner ONCE (no double-run)"
+            );
+            assert_eq!(
+                FEV.with(Cell::get),
+                5,
+                "Fix 2 guardrail: disp_tier2_may_help_spec=true must return Exact::Unknown (FEV=5)"
+            );
+            assert!(
+                !lat.nodes[0].kids[stay_k].dead,
+                "Fix 2 guardrail: disp-assisted kid must NOT be falsely killed"
+            );
+        }
+    }
+
+    /// Wave-17 Fix 3 (`#576`, `#577`):
+    /// - When an unrelated clearable terrain sits elsewhere on the board (`clearable_masks > 1`,
+    ///   `rel_clearable == 0`), `follow_kid_inner` refutes an infeasible kid cleanly to
+    ///   `Exact::Impossible` (`FEV == 3`).
+    /// - When the clearable terrain actually affects combat (`rel_clearable != 0`), `follow_kid_inner`
+    ///   keeps `Exact::Unknown` (`FEV == 5`) and does NOT falsely kill the kid.
+    #[test]
+    fn wave17_follow_rel_clearable_zero_refutes_and_nonzero_stays_unknown() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+
+        // Part (a): `Flood` far away at `(7, 1)` (`dist > 2` from `f1` and `n0`, no disp spells)
+        // -> `clearable_masks > 1` AND `rel_clearable == 0` -> refutes cleanly!
+        {
+            let (base, n1, f1, enemies) =
+                wave17_make_escalate_refute_board(0, Some(idx(7, 1)), true, false, false);
+            let info = TerrainClearInfo::compute(&base);
+            assert!(
+                info.clearable_masks > 1,
+                "precondition: Normalize must make Flood clearable (clearable_masks={})",
+                info.clearable_masks
+            );
+            assert_eq!(
+                relevant_combat_terrain_mask(&base),
+                0,
+                "precondition: far Flood at (7,1) must have rel_clearable == 0"
+            );
+            let mut fixes: Vec<Fix> = vec![Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            }];
+            for &e in &enemies {
+                fixes.push(Fix::Fate {
+                    cell: e,
+                    t: TARGET_KILL,
+                });
+            }
+            fixes.push(Fix::Move { cell: f1, k: 0 });
+            assert!(
+                matches!(
+                    try_solve_direct_with_disp(&base, &fixes, true).0,
+                    DirectResult::EscalateToSat
+                ),
+                "precondition: direct DP must return EscalateToSat"
+            );
+            assert!(
+                matches!(
+                    spell_sat_complete(&base, &fixes, true),
+                    SatResult::Refuted(_)
+                ),
+                "precondition: spell_sat_complete must return Refuted"
+            );
+
+            let (mut lat, stay_k) = wave17_prepare_stay_lattice(&base, n1, f1, 1703);
+            let picked = lat.follow_kid_inner(0, 1.5, 0, 0).unwrap();
+            assert_eq!(
+                picked, None,
+                "Fix 3: refuting sole live kid with rel_clearable == 0 must return Ok(None)"
+            );
+            assert_eq!(
+                FEV.with(Cell::get),
+                3,
+                "Fix 3: rel_clearable == 0 must refute cleanly to Exact::Impossible (FEV=3)"
+            );
+            assert!(
+                lat.nodes[0].kids[stay_k].dead,
+                "Fix 3: refuted kid with irrelevant far Flood must be marked dead"
+            );
+        }
+
+        // Part (b): `Flood` right next to `f1` at `(2, 5)` (`dist = 1 <= speed = 2`, off the
+        // `(3,5)->(3,4)->(3,3)` path so root `0` is immediately legal) -> `clearable_masks > 1`
+        // AND `rel_clearable != 0` -> MUST stay Unknown!
+        {
+            let (base, n1, f1, enemies) =
+                wave17_make_escalate_refute_board(0, Some(idx(2, 5)), true, false, false);
+            let info = TerrainClearInfo::compute(&base);
+            assert!(info.clearable_masks > 1);
+            assert_ne!(
+                relevant_combat_terrain_mask(&base),
+                0,
+                "precondition: adjacent Flood at (2,5) must have rel_clearable != 0"
+            );
+            let mut fixes: Vec<Fix> = vec![Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            }];
+            for &e in &enemies {
+                fixes.push(Fix::Fate {
+                    cell: e,
+                    t: TARGET_KILL,
+                });
+            }
+            fixes.push(Fix::Move { cell: f1, k: 0 });
+            assert!(matches!(
+                try_solve_direct_with_disp(&base, &fixes, true).0,
+                DirectResult::EscalateToSat
+            ));
+            assert!(matches!(
+                spell_sat_complete(&base, &fixes, true),
+                SatResult::Refuted(_)
+            ));
+
+            let (mut lat, stay_k) = wave17_prepare_stay_lattice(&base, n1, f1, 1704);
+            let picked = lat.follow_kid_inner(0, 1.5, 0, 0).unwrap();
+            assert_eq!(
+                picked,
+                Some(stay_k),
+                "Fix 3 guardrail: rel_clearable != 0 must keep stay_k selectable"
+            );
+            assert_eq!(
+                FEV.with(Cell::get),
+                5,
+                "Fix 3 guardrail: rel_clearable != 0 must return Exact::Unknown (FEV=5)"
+            );
+            assert!(
+                !lat.nodes[0].kids[stay_k].dead,
+                "Fix 3 guardrail: kid with relevant clearable terrain must NOT be falsely killed"
+            );
+        }
+    }
+
+    /// Wave-17 Fix 4 (`#576`, `#577`):
+    /// Revisiting an `all_moves_decided_after_kid` kid whose real C++ SAT probe returned
+    /// `Exact::Unknown` hits `follow_unknown_kids` (keyed by canonical commitment `Key`):
+    /// - Performs 0 additional C++ SAT calls (`lat.stats.sat_calls`, `follow_sats`, and
+    ///   `tl_direct_spell_dp_inner_calls()` all stay unchanged after the 1st probe).
+    /// - Keeps the verdict `Exact::Unknown` (`FEV == 5`, `FEV_SOURCE == 2`) — never upgraded to
+    ///   `Exact::Impossible` and never trips `FOLLOW_SAT_MAX` give-ups over `> FOLLOW_SAT_MAX` steps.
+    #[test]
+    fn wave17_follow_unknown_kids_memo_skips_repeat_sat_calls() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        let giveup0 = TL_FOLLOW_GIVEUP.with(Cell::get);
+
+        // Exact `wave13_fix13b` clearable-Flood + 2x Stumble board, plus `2x Repeat` (`k_rep = 2 > 1`)
+        // so `try_solve_direct_with_disp` escalates to real C++ `spell_sat_complete` (instead of
+        // `RefutedStaticZeroDisp`), while `f1 -> (3,4)` remains genuinely legal once `Normalize`
+        // clears `Flood` at `(3,3)`.
+        let grunt = UnitDef::new(2, 1, 1, 3, 1, 1, false, false, false, false);
+        let brute = UnitDef::new(3, 1, 2, 4, 2, 1, false, false, false, false);
+        let roster = UnitTable::from_slice(&[grunt, brute]);
+        let mut base = MinionsState::with_bid(0).with_roster(roster, [7, 7]);
+        base.spells_enabled = true;
+        base.water = bit(idx(1, 0)) | bit(idx(0, 1)) | bit(idx(2, 3)) | bit(idx(4, 3));
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.phase = PHASE_ATTACK;
+        base.side = 0;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.necros = [NECRO_BASIC, NECRO_BASIC];
+        base.money = [0, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 0x1700_0005);
+        sp.mana = 3;
+        sp.cold_mut().hands[0][SpellId::Stumble.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::Normalize.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Repeat.index()] = 2;
+        sp.terrains[TerrainKind::Flood.index()] = idx(3, 3);
+        base.spells = Some(Box::new(sp));
+        base.prime_nw_hist();
+
+        let n0 = idx(0, 0);
+        let n1 = idx(8, 8);
+        let f1 = idx(3, 5);
+        let f1_dest = idx(3, 4);
+        let f1_k = offset_index(f1, f1_dest).expect("1-step offset (3,5)->(3,4)");
+        let e1 = idx(3, 2);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[f1 as usize] = encode_cell(0, Unit::slot(1));
+        base.cells[e1 as usize] = encode_cell(1, Unit::slot(0));
+        base.set_damage_on(e1, 1);
+
+        let fixes = vec![
+            Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            },
+            Fix::Fate {
+                cell: e1,
+                t: TARGET_KILL,
+            },
+            Fix::Move { cell: f1, k: f1_k },
+        ];
+        let mut probe_spec = TurnSpec::default();
+        probe_spec.moves = [NO_MOVE; NUM_CELLS];
+        probe_spec.targets[n1 as usize] = TARGET_STAY;
+        probe_spec.targets[e1 as usize] = TARGET_KILL;
+        probe_spec.moves[f1 as usize] = f1_k;
+        assert_ne!(
+            relevant_combat_terrain_mask(&base),
+            0,
+            "precondition: Flood at (3,3) must have rel_clearable != 0"
+        );
+        assert!(
+            check_exile_with_end(&base, &probe_spec, &[n1, e1], &[f1], true).is_none(),
+            "precondition: check_exile_with_end must return None on uncleared Flood at (3,3)"
+        );
+        assert!(
+            matches!(
+                try_solve_direct_with_disp(&base, &fixes, true).0,
+                DirectResult::EscalateToSat
+            ),
+            "precondition: direct DP must escalate to real C++ SAT (k_rep=2 > 1)"
+        );
+        assert!(
+            matches!(
+                spell_sat_complete(&base, &fixes, true),
+                SatResult::Refuted(_)
+            ),
+            "precondition: C++ SAT must return Refuted on uncleared Flood at (3,3)"
+        );
+
+        let mut st = StepState::begin(&base, 1705);
+        st.allow_exile = true;
+        while st.stage == Stage::Fates {
+            let c = st.undecided()[0];
+            let fate = if c == e1 { TARGET_KILL } else { TARGET_STAY };
+            st = st.child(fate);
+        }
+        while st.stage == Stage::Moves && st.combat_move_masks().1.count_ones() > 1 {
+            let open_c = st.combat_move_masks().1;
+            let other = st
+                .undecided()
+                .iter()
+                .copied()
+                .find(|&c| c != f1 && has(open_c, c))
+                .expect("other open combat friend");
+            st = st.with_next(other).child(0);
+        }
+        assert_eq!(st.stage, Stage::Moves);
+        assert_eq!(st.combat_move_masks().1, bit(f1));
+
+        let mut lat = Lattice::new(st).unwrap();
+        lat.allow_exile = true;
+        lat.follow_sat_only = true;
+        assert!(lat.prepare(0).unwrap());
+        let stay_k = lat.nodes[0]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.cell == f1 && k.choice == f1_k)
+            .expect("step kid for f1");
+        let nk = lat.nodes[0].kids.len();
+        let mut logits = vec![-10.0f32; nk];
+        logits[stay_k] = 10.0;
+        for (i, kid) in lat.nodes[0].kids.iter_mut().enumerate() {
+            if i != stay_k {
+                kid.dead = true;
+            }
+        }
+        lat.feed_expand(
+            0,
+            &ExpandOut {
+                logits,
+                values: vec![0.5; nk],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+
+        // Step 0: first visit runs real C++ SAT once and records `child_key` in `follow_unknown_kids`.
+        let mut cur = Cursor::at(0, 0.0);
+        cur.follow = true;
+        let inner0 = tl_direct_spell_dp_inner_calls();
+        let need0 = lat.advance(&mut cur, 1.5).unwrap();
+        assert!(!matches!(need0, Need::Dead));
+        assert!(
+            tl_direct_spell_dp_inner_calls() > inner0,
+            "step 0 must run direct DP + real SAT before populating follow_unknown_kids"
+        );
+        assert_eq!(FEV.with(Cell::get), 5);
+        assert_eq!(FEV_SOURCE.with(Cell::get), 0);
+        assert_eq!(lat.stats.sat_calls, 1);
+        assert_eq!(cur.fev[1] + cur.fev[2] + cur.fev[3] + cur.fev[5], 1);
+        assert_eq!(lat.follow_unknown_kids.len(), 1);
+        assert!(!lat.nodes[0].kids[stay_k].dead);
+
+        // Steps 1..=(FOLLOW_SAT_MAX + 6): revisiting the same kid performs 0 additional C++ SAT
+        // calls, 0 additional DP calls, keeps verdict Exact::Unknown, and triggers 0 give-ups!
+        let inner_after_first = tl_direct_spell_dp_inner_calls();
+        for step in 1..=(FOLLOW_SAT_MAX + 6) {
+            cur.at = 0;
+            cur.path.clear();
+            cur.step_lp.clear();
+            let need = lat.advance(&mut cur, 1.5).unwrap();
+            assert!(
+                !matches!(need, Need::Dead),
+                "step {step}: memoized follow_unknown_kids revisit must never trip give-up"
+            );
+            assert_eq!(FEV.with(Cell::get), 5);
+            assert_eq!(FEV_SOURCE.with(Cell::get), 2);
+            assert_eq!(
+                lat.stats.sat_calls, 1,
+                "step {step}: memoized revisit must perform 0 additional SAT probes"
+            );
+            assert_eq!(
+                cur.fev[1] + cur.fev[2] + cur.fev[3] + cur.fev[5],
+                1,
+                "step {step}: memoized revisit must charge 0 additional follow_sats"
+            );
+            assert_eq!(
+                tl_direct_spell_dp_inner_calls(),
+                inner_after_first,
+                "step {step}: memoized revisit must perform 0 additional DP inner calls"
+            );
+            assert!(
+                !lat.nodes[0].kids[stay_k].dead,
+                "step {step}: memoized Unknown must NEVER be upgraded to Impossible"
+            );
+        }
+        assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup0);
         lat.abandon(&mut cur);
     }
 }

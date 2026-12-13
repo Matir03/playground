@@ -2292,14 +2292,14 @@ fn finish_fail_dump_dir() -> Option<&'static PathBuf> {
 }
 
 #[inline]
-fn verify_direct_refute_on() -> bool {
+pub(crate) fn verify_direct_refute_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| env_var("LATTICE_VERIFY_DIRECT_REFUTE").is_ok_and(|v| v == "1"))
 }
 
 #[cold]
 #[inline(never)]
-fn verify_direct_refute_against_sat(
+pub(crate) fn verify_direct_refute_against_sat(
     site: &'static str,
     base: &MinionsState,
     fixes: &[Fix],
