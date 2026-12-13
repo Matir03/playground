@@ -415,11 +415,11 @@ fi
 export SEARCH_FLAGS="${SEARCH_FLAGS:-$SEARCH_FLAGS_DEFAULT}"
 export PW_SPEC="${PW_SPEC:-pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:}"
 
-# Self-play concurrency, exploration & CUDA-graph flags (12w x 4g = 48 concurrent games
-# keeps late-game Peak RSS safely <= 14 GiB with 0 swap on 29 GiB host RAM while
-# LATTICE_T2_IDLE_US/LATTICE_T1_GATHER_US coalesce GPU batches)
-WORKERS=${WORKERS:-12}
-GAMES=${GAMES:-4}
+# Self-play concurrency, exploration & CUDA-graph flags (16w x 3g = 48 concurrent games
+# is the verified Core Ultra 9 185H sweet spot: Peak RSS ~12.5 GiB, 0 swap on 29 GiB
+# host RAM while LATTICE_T2_IDLE_US/LATTICE_T1_GATHER_US coalesce GPU batches)
+WORKERS=${WORKERS:-16}
+GAMES=${GAMES:-3}
 INFLIGHT=${INFLIGHT:-12}
 RAMP_SECS=${RAMP_SECS:-2}
 LATTICE_SESSIONS=${LATTICE_SESSIONS:-2}
@@ -552,6 +552,9 @@ export STEPS_PLAN_VERIFY_SHALLOW=${STEPS_PLAN_VERIFY_SHALLOW:-0}
 export STEPS_PLAN_VERIFY_BUDGET=${STEPS_PLAN_VERIFY_BUDGET:-1000}
 export STEPS_PLAN_VERIFY_DEEP=${STEPS_PLAN_VERIFY_DEEP:-1}
 export LATTICE_STATIC_TRT=${LATTICE_STATIC_TRT:-1}
+export LATTICE_CG1="${LATTICE_CG1:-64,128,256}"
+export LATTICE_CG2="${LATTICE_CG2:-32:2048,64:4096,128:8192,192:8192,256:16384}"
+export LATTICE_CG2E="${LATTICE_CG2E:-32,64}"
 export LATTICE_PIPE_MIN=${LATTICE_PIPE_MIN:-192}
 export LATTICE_PIPE_CAP_US=${LATTICE_PIPE_CAP_US:-3500}
 export LATTICE_T2_IDLE_US=${LATTICE_T2_IDLE_US:-2500}
