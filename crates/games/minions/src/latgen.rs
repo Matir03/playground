@@ -69,7 +69,7 @@ use crate::game::{
 use crate::lattice::{
     keep_sink_trunks, keep_sink_trunks_at, necro_kill, noisy_pick, CsNodeKey, ExpandReq, Key, Kind,
     KthMode, Lattice, LatticeEval, Need, PcbNodeKey, Pending, Rooted, RootedParams, SinkTrunks,
-    SpellNodeKey, T2Record, Trunk, Walk, WalkParams, KTH_KID_BYTES, NONE,
+    SpellNodeKey, T2Record, Trunk, Walk, WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE,
 };
 use crate::lattice_ort::{eval_arb_roster, eval_lview_v2_opt};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
@@ -10167,14 +10167,21 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     }
                     let r: Vec<u64> = WIT_RESOLVE.iter().map(|x| x.load(Relaxed)).collect();
                     let ih: Vec<u64> = WIT_INHERIT.iter().map(|x| x.load(Relaxed)).collect();
+                    let dc: Vec<u64> = DEATH_CAUSE.iter().map(|x| x.load(Relaxed)).collect();
                     eprintln!(
-                        "    witnesses: {:.0}% of thread time in option checks, {:.0}% in resolutions ({} found, {} dead, {} from the pool; {} nodes refuted by nogoods); candidates (share of count / of check time):{line}; not live at the parent: {:.0}% of candidates, {:.0}% of check time, {} of them offered here",
+                        "    witnesses: {:.0}% of thread time in option checks, {:.0}% in resolutions ({} found, {} dead, {} from the pool; {} nodes refuted by nogoods); deaths: taken={} exact_fm={} lazy_pcb={} undec={} inh_no_ng={} joint={}; candidates (share of count / of check time):{line}; not live at the parent: {:.0}% of candidates, {:.0}% of check time, {} of them offered here",
                         100.0 * ns_all as f64 / tot,
                         100.0 * r[2] as f64 / tot,
                         r[0],
                         r[1],
                         r[4],
                         r[3],
+                        dc[0],
+                        dc[1],
+                        dc[2],
+                        dc[3],
+                        dc[4],
+                        dc[5],
                         100.0 * ih[0] as f64 / n_all.max(1) as f64,
                         100.0 * ih[1] as f64 / ns_all.max(1) as f64,
                         ih[2]

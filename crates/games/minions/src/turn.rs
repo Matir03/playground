@@ -78,8 +78,8 @@ use crate::game::{
 use crate::map::{cell_name, dist, rot, NO_CELL, NUM_CELLS};
 use crate::pcb::{pcb_enumerate_pareto, pcb_realize_to_moves, PcbCtx, PcbRealization};
 use crate::sat::{
-    enumerate_combat_pareto, has_combat_spells, populate_combat_spell_spec, spell_sat_complete,
-    verify as sat_verify, Fix, SatResult,
+    enumerate_combat_pareto, has_cached_spell_sat, has_combat_spells, populate_combat_spell_spec,
+    pure_sat_complete, spell_sat_complete, verify as sat_verify, Fix, SatResult,
 };
 use crate::spells::{
     DurCast, EnemyDisp, PhiEval, SpellId, SpellTurnSpec, TerrainOp, MAX_DUR_CASTS,
@@ -1840,6 +1840,50 @@ pub(crate) fn wants_combat_spells(sp: &SpellTurnSpec) -> bool {
         || combat_cat2a_casts > 0
 }
 
+/// Realize pure-unit combat via cached incremental `pure_sat_complete` (silently, before
+/// escalating to `TurnSat::new_with_spells` or `turn_actions`).
+fn realize_combat_with_pure_sat(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    allow_exile: bool,
+) -> Option<(MinionsState, Vec<MinionsMove>)> {
+    let mut fixes: Vec<Fix> = Vec::new();
+    for c in 0..NUM_CELLS as u8 {
+        match base.piece_at(c) {
+            Some((0, _)) => {
+                let k = spec.moves[c as usize];
+                if k != NO_MOVE {
+                    fixes.push(Fix::Move { cell: c, k });
+                } else if spec.spells.pcb_mode == 1 {
+                    fixes.push(Fix::Move { cell: c, k: 0 });
+                }
+            }
+            Some((1, _)) => {
+                fixes.push(Fix::Fate {
+                    cell: c,
+                    t: spec.targets[c as usize],
+                });
+            }
+            _ => {}
+        }
+    }
+    if let SatResult::Witness(w, order) = pure_sat_complete(base, &fixes, allow_exile) {
+        if sat_verify(base, &w, &order).is_ok() {
+            let mut s = base.clone();
+            let mut acts = Vec::with_capacity(order.len());
+            for mv in order {
+                if !Minions::is_legal(&s, &mv) {
+                    return None;
+                }
+                s = Minions::apply(&s, &mv);
+                acts.push(mv);
+            }
+            return Some((s, acts));
+        }
+    }
+    None
+}
+
 /// Realize combat using cached incremental `spell_sat_complete` (or `enumerate_combat_pareto`
 /// when `allow_pareto` is true to match explicit Wave 4/5/6 declared combat spells).
 fn realize_combat_with_spells_sat(
@@ -2109,6 +2153,18 @@ fn attack_part_combat_only_inner(
             s_fast.ply = s_fast.ply.saturating_sub(1);
         }
         return Ok((s_fast, fast_acts));
+    }
+
+    // Pure-unit SAT before spell-SAT when no combat spells are declared and no spell-SAT solver is
+    // already cached for `(base, allow_exile)` (avoids constructing a heavy `TurnSat::new_with_spells`
+    // when pure-unit combat suffices, with ZERO `sat_fallback`).
+    if allow_spell_sat
+        && !wants_combat_spells(&spec.spells)
+        && (!base.spells_enabled || !has_cached_spell_sat(base, allow_exile))
+    {
+        if let Some((s_p, p_acts)) = realize_combat_with_pure_sat(base, &fc_sp, allow_exile) {
+            return Ok((s_p, p_acts));
+        }
     }
 
     // Spell-combat SAT fallback when pure-unit realization fell short and combat spells are held
