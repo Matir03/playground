@@ -5542,13 +5542,17 @@ mod tests {
         let f_mover = idx(0, 1);
         let f_atk1 = idx(4, 4);
         let f_atk2 = idx(5, 5);
+        let f_atk3 = idx(2, 4);
+        let f_atk4 = idx(3, 5);
         let e_a = idx(4, 5);
         let e_b = idx(5, 4);
+        let e_c = idx(2, 5);
+        let e_d = idx(3, 4);
 
         let mut s = make_w3_state(
             FULL_46_SPELL_MASK,
-            &[(SpellId::Normalize, 2), (SpellId::Sunder, 2)],
-            6,
+            &[(SpellId::Normalize, 2), (SpellId::Sunder, 4)],
+            12,
             0,
         );
         place(&mut s, 0, Unit::NECROMANCER, n0);
@@ -5556,16 +5560,22 @@ mod tests {
         place(&mut s, 0, Unit::ZOMBIE, f_mover);
         place(&mut s, 0, Unit::WARG, f_atk1);
         place(&mut s, 0, Unit::WARG, f_atk2);
+        place(&mut s, 0, Unit::WARG, f_atk3);
+        place(&mut s, 0, Unit::WARG, f_atk4);
         place(&mut s, 1, Unit::GHOST, e_a);
         place(&mut s, 1, Unit::GHOST, e_b);
+        place(&mut s, 1, Unit::GHOST, e_c);
+        place(&mut s, 1, Unit::GHOST, e_d);
         s.set_damage_on(e_a, 1);
         s.set_damage_on(e_b, 1);
+        s.set_damage_on(e_c, 1);
+        s.set_damage_on(e_d, 1);
         set_terrain(&mut s, TerrainKind::Flood, h_flood);
         set_terrain(&mut s, TerrainKind::Earthquake, h_eq);
         set_terrain(&mut s, TerrainKind::Firestorm, h_fs);
 
         // Verify precondition: on the Flood-cleared mask, `direct_spell_dp::try_solve_direct`
-        // returns `DirectResult::EscalateToSat` on the partial query!
+        // returns `DirectResult::EscalateToSat` on the partial query (`4x Sunder > B3_WITNESS_MAX_DEPTH=3`)!
         let s_cleared = clear_mask_state(&s, 1u8 << TerrainKind::Flood.index());
         let pre_fixes = vec![
             Fix::Fate {
@@ -5580,12 +5590,22 @@ mod tests {
                 cell: e_b,
                 t: TARGET_KILL,
             },
+            Fix::Fate {
+                cell: e_c,
+                t: TARGET_KILL,
+            },
+            Fix::Fate {
+                cell: e_d,
+                t: TARGET_KILL,
+            },
             Fix::Move {
                 cell: f_mover,
                 k: offset_index(f_mover, h_flood).unwrap(),
             },
             Fix::Move { cell: f_atk1, k: 0 },
             Fix::Move { cell: f_atk2, k: 0 },
+            Fix::Move { cell: f_atk3, k: 0 },
+            Fix::Move { cell: f_atk4, k: 0 },
         ];
         {
             let _tg = TerrainSolveGuard::enter();
@@ -5594,7 +5614,7 @@ mod tests {
                     try_solve_direct(&s_cleared, &pre_fixes, false),
                     DirectResult::EscalateToSat
                 ),
-                "precondition: direct_spell_dp must escalate on 2x Cleave partial query"
+                "precondition: direct_spell_dp must escalate on 4x Sunder partial query"
             );
         }
 
@@ -5616,7 +5636,7 @@ mod tests {
         }
         let mut fate = vec![Fate::Stay; root0.enemies.len()];
         for (ei, e) in root0.enemies.iter().enumerate() {
-            if e.cell == e_a || e.cell == e_b {
+            if e.cell == e_a || e.cell == e_b || e.cell == e_c || e.cell == e_d {
                 fate[ei] = Fate::Kill;
             }
         }
@@ -6239,13 +6259,17 @@ mod tests {
         let f_mover = idx(0, 1);
         let f_atk1 = idx(4, 4);
         let f_atk2 = idx(5, 5);
+        let f_atk3 = idx(2, 4);
+        let f_atk4 = idx(3, 5);
         let e_a = idx(4, 5);
         let e_b = idx(5, 4);
+        let e_c = idx(2, 5);
+        let e_d = idx(3, 4);
 
         let mut s = make_w3_state(
             FULL_46_SPELL_MASK,
-            &[(SpellId::Normalize, 2), (SpellId::Sunder, 2)],
-            6,
+            &[(SpellId::Normalize, 2), (SpellId::Sunder, 4)],
+            12,
             0,
         );
         place(&mut s, 0, Unit::NECROMANCER, n0);
@@ -6253,10 +6277,16 @@ mod tests {
         place(&mut s, 0, Unit::ZOMBIE, f_mover);
         place(&mut s, 0, Unit::WARG, f_atk1);
         place(&mut s, 0, Unit::WARG, f_atk2);
+        place(&mut s, 0, Unit::WARG, f_atk3);
+        place(&mut s, 0, Unit::WARG, f_atk4);
         place(&mut s, 1, Unit::GHOST, e_a);
         place(&mut s, 1, Unit::GHOST, e_b);
+        place(&mut s, 1, Unit::GHOST, e_c);
+        place(&mut s, 1, Unit::GHOST, e_d);
         s.set_damage_on(e_a, 1);
         s.set_damage_on(e_b, 1);
+        s.set_damage_on(e_c, 1);
+        s.set_damage_on(e_d, 1);
         set_terrain(&mut s, TerrainKind::Flood, h_flood);
         set_terrain(&mut s, TerrainKind::Earthquake, h_eq);
         set_terrain(&mut s, TerrainKind::Firestorm, h_fs);
@@ -6277,7 +6307,7 @@ mod tests {
             }
             let mut fate = vec![Fate::Stay; root0.enemies.len()];
             for (ei, e) in root0.enemies.iter().enumerate() {
-                if e.cell == e_a || e.cell == e_b {
+                if e.cell == e_a || e.cell == e_b || e.cell == e_c || e.cell == e_d {
                     fate[ei] = Fate::Kill;
                 }
             }
