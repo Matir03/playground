@@ -8891,28 +8891,43 @@ fn pcb_feas_cache_insert_verified(
             cache.resize(PCB_FEAS_CACHE_SETS, [PcbFeasEntry::EMPTY; 2]);
         }
         let set = &mut cache[set_idx];
+        let update_slot = |slot: &mut PcbFeasEntry| {
+            // Never replace an exact verdict (`Feasible`/`Infeasible`) with `Capped` (except
+            // demoting an unverified `is_complete == true` `Feasible` at `verified_level == 0`
+            // when `verify_moves_on_state` fails in `pcb_feasible_complete_checked_with_witness`).
+            let unverified_complete_demote = is_complete
+                && slot.verdict == PcbFeasVerdict::Feasible
+                && slot.verified_level == 0
+                && verdict == PcbFeasVerdict::Capped;
+            if verdict == PcbFeasVerdict::Capped
+                && slot.verdict != PcbFeasVerdict::Capped
+                && !unverified_complete_demote
+            {
+                return;
+            }
+            if slot.verdict == PcbFeasVerdict::Capped && verdict != PcbFeasVerdict::Capped {
+                slot.verdict = verdict;
+                slot.verified_level = slot.verified_level.max(verified_level);
+            } else if unverified_complete_demote {
+                slot.verdict = PcbFeasVerdict::Capped;
+                slot.verified_level = 0;
+            } else if verified_level >= slot.verified_level {
+                slot.verdict = verdict;
+                slot.verified_level = verified_level;
+            }
+        };
         if set[0].ctx_id == ctx_id
             && set[0].necro_move == necro_move
             && set[0].is_complete == is_complete
             && set[0].spawns == *spawns
         {
-            set[0].verdict = verdict;
-            if verified_level > set[0].verified_level {
-                set[0].verified_level = verified_level;
-            } else if is_complete && verdict != PcbFeasVerdict::Feasible {
-                set[0].verified_level = 0;
-            }
+            update_slot(&mut set[0]);
         } else if set[1].ctx_id == ctx_id
             && set[1].necro_move == necro_move
             && set[1].is_complete == is_complete
             && set[1].spawns == *spawns
         {
-            set[1].verdict = verdict;
-            if verified_level > set[1].verified_level {
-                set[1].verified_level = verified_level;
-            } else if is_complete && verdict != PcbFeasVerdict::Feasible {
-                set[1].verified_level = 0;
-            }
+            update_slot(&mut set[1]);
             set.swap(0, 1);
         } else if set[0].ctx_id == 0 {
             set[0] = entry;
@@ -9389,6 +9404,7 @@ pub fn pcb_partial_witness_tri(
         fast_necro_bb: 0,
         has_witness: false,
     };
+    let mut cached_feasible = false;
     if let Some(verdict) = pcb_feasible_cached_lookup(ctx, necro_move, spawns, false) {
         if verdict != PcbFeasVerdict::Feasible {
             return (verdict, empty_wit);
@@ -9396,6 +9412,7 @@ pub fn pcb_partial_witness_tri(
         if let Some(fa) = pcb_fast_cache_lookup(ctx, necro_move, spawns) {
             return (PcbFeasVerdict::Feasible, fa.to_witness());
         }
+        cached_feasible = true;
     } else if let Some(fa) = pcb_fast_cache_lookup(ctx, necro_move, spawns) {
         pcb_feas_cache_insert(
             ctx.ctx_id,
@@ -9416,6 +9433,16 @@ pub fn pcb_partial_witness_tri(
     );
     pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, verdict, 1);
     let Some((real, plan, _)) = sols.first() else {
+        if cached_feasible {
+            return (
+                PcbFeasVerdict::Feasible,
+                PcbFastWitness {
+                    fast_accept_bb: [0; NUM_UNITS],
+                    fast_necro_bb: 0,
+                    has_witness: true,
+                },
+            );
+        }
         return (verdict, empty_wit);
     };
     let wit = build_fast_witness_from_plan(ctx, necro_move, spawns, real, plan, false);
@@ -9439,6 +9466,7 @@ pub fn pcb_partial_witness_escalated(
         fast_necro_bb: 0,
         has_witness: false,
     };
+    let mut cached_feasible = false;
     if let Some((verdict, level)) =
         pcb_feasible_cached_lookup_full(ctx, necro_move, spawns, false)
     {
@@ -9447,6 +9475,7 @@ pub fn pcb_partial_witness_escalated(
                 if let Some(fa) = pcb_fast_cache_lookup(ctx, necro_move, spawns) {
                     return (PcbFeasVerdict::Feasible, fa.to_witness());
                 }
+                cached_feasible = true;
             }
             PcbFeasVerdict::Infeasible => return (PcbFeasVerdict::Infeasible, empty_wit),
             PcbFeasVerdict::Capped if level >= 1 => return (PcbFeasVerdict::Capped, empty_wit),
@@ -9468,6 +9497,16 @@ pub fn pcb_partial_witness_escalated(
     );
     pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, verdict, 1);
     let Some((real, plan, _)) = sols.first() else {
+        if cached_feasible {
+            return (
+                PcbFeasVerdict::Feasible,
+                PcbFastWitness {
+                    fast_accept_bb: [0; NUM_UNITS],
+                    fast_necro_bb: 0,
+                    has_witness: true,
+                },
+            );
+        }
         return (verdict, empty_wit);
     };
     let wit = build_fast_witness_from_plan(ctx, necro_move, spawns, real, plan, false);
@@ -10029,9 +10068,10 @@ mod tests {
     use super::{
         clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache, is_pcb_move_legal,
         pcb_enumerate_pareto, pcb_fast_cache_accepts_spawn, pcb_fast_cache_lookup,
-        pcb_feas_cache_insert, pcb_feasible, pcb_feasible_complete_checked,
+        pcb_feas_cache_insert, pcb_feas_cache_insert_verified, pcb_feasible,
+        pcb_feasible_cached_lookup_full, pcb_feasible_complete_checked,
         pcb_feasible_complete_checked_with_witness, pcb_feasible_tri, pcb_partial_witness,
-        pcb_partial_witness_escalated, pcb_realize_to_moves, pcb_witness_completion_steps,
+        pcb_partial_witness_escalated, pcb_partial_witness_tri, pcb_realize_to_moves, pcb_witness_completion_steps,
         prune_pareto, set_pcb_feas_cache_enabled, set_type_sol_cache_enabled, solve_pcb_internal,
         solve_pcb_internal_counted, take_pcb_feas_cache_hits, take_pcb_last_portal_subsolves,
         take_pcb_uncapped_reprobes, take_pcb_witness_completion_solves, take_type_sol_cache_hits,
@@ -13762,5 +13802,44 @@ mod tests {
             !pareto.is_empty(),
             "pcb_enumerate_pareto must find the legal spawn+Reposition realization"
         );
+
+        // Opus `#454` cache monotonicity guard: inserting `(Capped, 0)` after `(Feasible, 2)`
+        // must NEVER downgrade the cached verdict or level!
+        pcb_feas_cache_insert_verified(ctx.ctx_id, NO_MOVE, &sp, false, PcbFeasVerdict::Feasible, 2);
+        pcb_feas_cache_insert_verified(ctx.ctx_id, NO_MOVE, &sp, false, PcbFeasVerdict::Capped, 0);
+        assert_eq!(
+            pcb_feasible_cached_lookup_full(&ctx, NO_MOVE, &sp, false),
+            Some((PcbFeasVerdict::Feasible, 2)),
+            "weaker Capped probe must never overwrite exact Feasible level-2 entry"
+        );
+        // Also verify `(Capped, 2)` is never downgraded to `(Capped, 0)`.
+        let sp_cap = [0u8; NUM_CELLS];
+        pcb_feas_cache_insert_verified(ctx.ctx_id, 0, &sp_cap, false, PcbFeasVerdict::Capped, 2);
+        pcb_feas_cache_insert_verified(ctx.ctx_id, 0, &sp_cap, false, PcbFeasVerdict::Capped, 0);
+        assert_eq!(
+            pcb_feasible_cached_lookup_full(&ctx, 0, &sp_cap, false),
+            Some((PcbFeasVerdict::Capped, 2)),
+            "lower-level Capped must not downgrade higher-level Capped"
+        );
+        // Carbon `#455` Item 2: when `(Feasible, 2)` is cached with no `PCB_FAST_CACHE` entry and
+        // the depth-1 witness solve fails to find a plan, `pcb_partial_witness_tri` /
+        // `pcb_partial_witness_escalated` must still preserve `(Feasible, has_witness=true)`!
+        clear_pcb_fast_cache();
+        let mut sp_synth = [0u8; NUM_CELLS];
+        sp_synth[idx(7, 7) as usize] = Unit::GHOST.0; // unreachable at depth-1
+        pcb_feas_cache_insert_verified(
+            ctx.ctx_id,
+            0,
+            &sp_synth,
+            false,
+            PcbFeasVerdict::Feasible,
+            2,
+        );
+        let (v_tri, w_tri) = pcb_partial_witness_tri(&ctx, 0, &sp_synth);
+        assert_eq!(v_tri, PcbFeasVerdict::Feasible);
+        assert!(w_tri.has_witness);
+        let (v_esc, w_esc) = pcb_partial_witness_escalated(&ctx, 0, &sp_synth);
+        assert_eq!(v_esc, PcbFeasVerdict::Feasible);
+        assert!(w_esc.has_witness);
     }
 }
