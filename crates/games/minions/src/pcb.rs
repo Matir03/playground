@@ -49,9 +49,10 @@ const MAX_UNITS: usize = NUM_CELLS + 2;
 const MAX_SHIFTS_PATH: usize = 10;
 const MAX_PORTALS: usize = 2;
 const INF_COST: i32 = 1_000_000_000;
+const SUBSOLVE_BUDGET_PARTIAL: u32 = 64;
 const SUBSOLVE_BUDGET_FEASIBLE: u32 = 512;
 const SUBSOLVE_BUDGET_PARETO: u32 = 4096;
-const PARTIAL_PIN_BUDGET: u32 = 16;
+const PARTIAL_PIN_BUDGET: u32 = 4;
 const LAZY_ESCALATE_PIN_BUDGET: u32 = 16;
 const PARTIAL_PORTAL_LIMIT: usize = 4;
 
@@ -3074,13 +3075,54 @@ fn solve_single_type(
             } else {
                 0
             };
+            let rel_perm_occ: Bb = if needs_full_s_mask {
+                perm_occ
+            } else {
+                let mut pzone: Bb = if ctx.allow_spawn && c_repo > 0 {
+                    let mut z = s_bb_t & spawn_enter;
+                    if z != 0 {
+                        for _ in 0..c_repo {
+                            let nxt = z | (dilate(z) & spawn_enter);
+                            if nxt == z {
+                                break;
+                            }
+                            z = nxt;
+                        }
+                    }
+                    z
+                } else {
+                    0
+                };
+                for &wi_u8 in w_indices {
+                    let wi = wi_u8 as usize;
+                    let u = &ctx.units[wi];
+                    let max_sh = c_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
+                    if max_sh > 0 && !u.forced_stay {
+                        let raw_starts = if pinned_walk[wi] != NO_CELL {
+                            bit(pinned_walk[wi])
+                        } else {
+                            u.reach_0
+                        };
+                        let mut z = s_bb_t;
+                        for _ in 0..max_sh {
+                            let nxt = z | (dilate(z) & u.enter_bb);
+                            if nxt == z {
+                                break;
+                            }
+                            z = nxt;
+                        }
+                        pzone |= raw_starts | z;
+                    }
+                }
+                perm_occ & pzone
+            };
             let key = TypeSolKey {
                 ctx_id: ctx.ctx_id,
                 utype: utype.0,
                 is_complete,
                 weights: *weights,
                 s_bb_t,
-                perm_occ,
+                perm_occ: rel_perm_occ,
                 pinned_t,
                 cover_free_fixed: cover.free_fixed & cover_zone,
                 cover_free_all: cover.free_all & cover_zone,
@@ -5830,6 +5872,7 @@ fn solve_zero_portal_fixed(
     let mut p0_sum_adj = 0u8;
     let mut p0_sum_far = 0u8;
     let mut p0_sum_raise = 0u8;
+    let mut p0_sum_gold = 0u16;
     for ts in &p0_sols {
         p0_sum_repo = p0_sum_repo.saturating_add(ts.repo_steps);
         p0_sum_adj = p0_sum_adj.saturating_add(ts.adj_grants);
@@ -5837,6 +5880,7 @@ fn solve_zero_portal_fixed(
         p0_sum_raise = p0_sum_raise
             .saturating_add(ts.raise_d1)
             .saturating_add(ts.raise_d2);
+        p0_sum_gold = p0_sum_gold.saturating_add(ts.gold_spent);
     }
 
     let mut type_fronts: Vec<Vec<TypeSolution>> = vec![Vec::new(); n_active];
@@ -5853,6 +5897,7 @@ fn solve_zero_portal_fixed(
         let skip_profile = match kind {
             ProfileKind::Default | ProfileKind::Other => false,
             ProfileKind::NoRepoOnly => p0_sum_repo == 0,
+            ProfileKind::NoRepoGold => p0_sum_repo == 0 && p0_sum_gold == 0,
             ProfileKind::NoGrant => p0_sum_adj == 0 && p0_sum_far == 0,
             ProfileKind::NoAdj => p0_sum_adj == 0,
             ProfileKind::NoFar => p0_sum_far == 0,
@@ -5864,10 +5909,7 @@ fn solve_zero_portal_fixed(
                     .iter()
                     .all(|&(_, ch)| !matches!(ch, UnitChoice::BlinkRespawn))
             }),
-            ProfileKind::GoldTight
-            | ProfileKind::PhiTight
-            | ProfileKind::NoRepoGold
-            | ProfileKind::CantripMax => false,
+            ProfileKind::GoldTight | ProfileKind::PhiTight | ProfileKind::CantripMax => false,
         };
         if skip_profile {
             continue;
@@ -5880,6 +5922,7 @@ fn solve_zero_portal_fixed(
             let p0_ts = &p0_sols[ord_i];
             let reuse_p0 = match kind {
                 ProfileKind::NoRepoOnly => p0_ts.repo_steps == 0,
+                ProfileKind::NoRepoGold => p0_ts.repo_steps == 0 && p0_ts.gold_spent == 0,
                 ProfileKind::NoGrant => p0_ts.adj_grants == 0 && p0_ts.far_grants == 0,
                 ProfileKind::NoAdj => p0_ts.adj_grants == 0,
                 ProfileKind::NoFar => p0_ts.far_grants == 0,
@@ -8189,16 +8232,16 @@ fn solve_pcb_internal_mode(
     is_complete: bool,
     full_pareto: bool,
     emit_mode: EmitMode,
-) -> (PcbFeasVerdict, Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>, u32) {
+) -> (PcbFeasVerdict, Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>, u32, bool) {
     // Partial lazy PCB probes (`!is_complete && !full_pareto`) resolve uncommitted-unit anchor
     // walks in O(1) inside `build_and_compile_plans` (`try_walk_uncommitted_anchor`) so most
     // partial boards never enter `try_anchor_pinning_refinement`, and bound residual pinning
-    // with `PARTIAL_PIN_BUDGET = 16` (with free-first global `stay_st -> walk_st -> off_st`
-    // ordering + disjunctive `ref_walk` pin branching) across all `(nf, spawn_subset)` pairs,
-    // `!can_fresh_spawn_type` pre-filtering, `combo_cap = 16` on refined partial leaves, and
-    // `sub_refine_depth = 0` inside portals (always setting `*capped = true`, NEVER false
-    // `Infeasible`, when capped). Complete / Pareto solves keep full `refine_depth = 2` and
-    // unlimited per-query pins.
+    // with `PARTIAL_PIN_BUDGET = 4` + `SUBSOLVE_BUDGET_PARTIAL` (with free-first global
+    // `stay_st -> walk_st -> off_st` ordering + disjunctive `ref_walk` pin branching) across all
+    // `(nf, spawn_subset)` pairs, `!can_fresh_spawn_type` pre-filtering, `combo_cap = 16` on
+    // refined partial leaves, and `sub_refine_depth = 0` inside portals (always setting
+    // `*capped = true`, NEVER false `Infeasible`, when capped). Complete / Pareto / uncapped
+    // solves keep full `refine_depth = 2`, `SUBSOLVE_BUDGET_FEASIBLE = 512`, and unlimited pins.
     let init_refine_depth: u8 = if is_complete || full_pareto { 2 } else { 1 };
     let pin_budget: u32 = if is_complete || full_pareto {
         u32::MAX
@@ -8229,9 +8272,9 @@ fn solve_pcb_internal_mode_depth(
     init_refine_depth: u8,
     pin_budget: u32,
     skip_necro_bb: Bb,
-) -> (PcbFeasVerdict, Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>, u32) {
+) -> (PcbFeasVerdict, Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>, u32, bool) {
     let Ok((necro_final_opt, s_mask)) = fast_validate(ctx, necro_move, spawns, is_complete) else {
-        return (PcbFeasVerdict::Infeasible, Vec::new(), 0);
+        return (PcbFeasVerdict::Infeasible, Vec::new(), 0, true);
     };
 
     // O(1) necessary 0-portal pre-check across BOTH non-spawnable and spawnable types BEFORE
@@ -8239,7 +8282,7 @@ fn solve_pcb_internal_mode_depth(
     let zero_portal_possible = zero_portal_necessary_possible(ctx, necro_final_opt, spawns, s_mask);
     let has_portal = ctx.budget.c_portal > 0 && ctx.budget.phi_budget > 0;
     if !zero_portal_possible && !has_portal {
-        return (PcbFeasVerdict::Infeasible, Vec::new(), 0);
+        return (PcbFeasVerdict::Infeasible, Vec::new(), 0, true);
     }
 
     let mut capped = false;
@@ -8294,10 +8337,20 @@ fn solve_pcb_internal_mode_depth(
 
     let total_budget = if full_pareto {
         SUBSOLVE_BUDGET_PARETO
+    } else if !is_complete && init_refine_depth <= 1 && pin_budget <= PARTIAL_PIN_BUDGET {
+        SUBSOLVE_BUDGET_PARTIAL
     } else {
         SUBSOLVE_BUDGET_FEASIBLE
     };
-    let portal_reserve = if has_portal { total_budget * 3 / 8 } else { 0 };
+    let portal_reserve = if has_portal {
+        if !is_complete && !full_pareto {
+            16.min(total_budget / 4)
+        } else {
+            total_budget * 3 / 8
+        }
+    } else {
+        0
+    };
     let mut zero_rem = total_budget - portal_reserve;
     let mut rem_pins = pin_budget;
 
@@ -8307,10 +8360,11 @@ fn solve_pcb_internal_mode_depth(
         ctx.allow_spawn && ctx.budget.c_spawn > 0 && ctx.budget.phi_budget > 0 && spawnable_s_mask != 0;
 
     // Pass 1: 0-portal solver across deduplicated `necro_cands` × pruned `spawn_subsets(nf)`.
-    // Partial lazy probes (`!is_complete && !full_pareto`) keep 1-step anchor pinning with
-    // `PARTIAL_PIN_BUDGET = 16` (with free-first global ordering + disjunctive `ref_walk` pin
-    // branching, `combo_cap = 16` on refined partial leaves, `sub_refine_depth = 0` inside
-    // portals), preserving 1-pin feasible witnesses without double-solve escalation overhead.
+    // Partial tier-0 probes (`!is_complete && !full_pareto && init_refine_depth <= 1`) use
+    // `SUBSOLVE_BUDGET_PARTIAL` + `PARTIAL_PIN_BUDGET = 4` (with free-first global ordering +
+    // disjunctive `ref_walk` pin branching, `combo_cap = 16` on refined partial leaves, and
+    // `sub_refine_depth = 0` inside portals); if `!zero_capped && (!has_portal || portal_rem > 0)`
+    // they are 100% tier-2 equivalent and cache `verified_level = 2` to avoid duplicate escalation.
     if zero_portal_possible {
         let zero_subset = [0u128];
         'zero_outer: for &nf in necro_cands {
@@ -8367,12 +8421,13 @@ fn solve_pcb_internal_mode_depth(
                 ) && !full_pareto
                 {
                     let used = (total_budget - portal_reserve) - zero_rem;
-                    return (PcbFeasVerdict::Feasible, raw, used);
+                    return (PcbFeasVerdict::Feasible, raw, used, true);
                 }
             }
         }
     }
 
+    let zero_capped = capped;
     let zero_used = (total_budget - portal_reserve) - zero_rem;
     let mut portal_rem = portal_reserve + zero_rem;
     let portal_rem_start = portal_rem;
@@ -8424,7 +8479,7 @@ fn solve_pcb_internal_mode_depth(
                     let used = zero_used + (portal_rem_start - portal_rem);
                     #[cfg(test)]
                     PCB_LAST_PORTAL_SUBSOLVES.with(|c| c.set(portal_subsolves as u64));
-                    return (PcbFeasVerdict::Feasible, raw, used);
+                    return (PcbFeasVerdict::Feasible, raw, used, true);
                 }
             }
             #[cfg(test)]
@@ -8438,6 +8493,11 @@ fn solve_pcb_internal_mode_depth(
     }
 
     let used = zero_used + (portal_rem_start - portal_rem);
+    let tier2_exhausted = !is_complete
+        && !full_pareto
+        && !skipped_any_necro
+        && ((init_refine_depth >= 2 && pin_budget == u32::MAX)
+            || (!zero_capped && (!has_portal || portal_rem > 0)));
     let verdict = if !raw.is_empty() {
         PcbFeasVerdict::Feasible
     } else if capped || skipped_any_necro {
@@ -8445,7 +8505,7 @@ fn solve_pcb_internal_mode_depth(
     } else {
         PcbFeasVerdict::Infeasible
     };
-    (verdict, raw, used)
+    (verdict, raw, used, tier2_exhausted)
 }
 
 #[cfg(test)]
@@ -8456,7 +8516,7 @@ fn solve_pcb_internal_counted(
     is_complete: bool,
     full_pareto: bool,
 ) -> (Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>, u32) {
-    let (_, raw, used) = solve_pcb_internal_mode(
+    let (_, raw, used, _) = solve_pcb_internal_mode(
         ctx,
         necro_move,
         spawns,
@@ -8657,9 +8717,11 @@ struct PcbFeasEntry {
     /// Verification / escalation tier:
     /// - When `is_complete == true`: `>= 2` iff `verdict == Feasible` was verified step-by-step
     ///   via `verify_moves_on_state`.
-    /// - When `is_complete == false`: `0` = bounded (`PARTIAL_PIN_BUDGET = 3`),
-    ///   `1` = escalated depth-1 (`LAZY_ESCALATE_PIN_BUDGET = 16`),
-    ///   `2` = uncapped depth-2 (`init_refine_depth = 2, pin_budget = u32::MAX`).
+    /// - When `is_complete == false`: `0` = bounded tier-0 (`SUBSOLVE_BUDGET_PARTIAL = 64`,
+    ///   `PARTIAL_PIN_BUDGET = 4`) that hit a cap,
+    ///   `1` = escalated tier-1 (`init_refine_depth = 1, LAZY_ESCALATE_PIN_BUDGET = 16, budget = 512`),
+    ///   `2` = tier-2 equivalent (`!zero_capped && (!has_portal || portal_rem > 0)`) or uncapped
+    ///   depth-2 (`init_refine_depth = 2, pin_budget = u32::MAX, budget = 512`).
     verified_level: u8,
     verdict: PcbFeasVerdict,
     spawns: [u8; NUM_CELLS],
@@ -9430,7 +9492,7 @@ pub fn pcb_partial_witness_tri(
         );
         return (PcbFeasVerdict::Feasible, fa.to_witness());
     }
-    let (verdict, sols, _) = solve_pcb_internal_mode(
+    let (verdict, sols, _, tier2_exhausted) = solve_pcb_internal_mode(
         ctx,
         necro_move,
         spawns,
@@ -9438,7 +9500,10 @@ pub fn pcb_partial_witness_tri(
         false,
         EmitMode::WitnessNoMoves,
     );
-    pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, verdict, 1);
+    if !cached_feasible || verdict == PcbFeasVerdict::Feasible {
+        let level = if tier2_exhausted { 2 } else { 0 };
+        pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, verdict, level);
+    }
     let Some((real, plan, _)) = sols.first() else {
         if cached_feasible {
             return (
@@ -9459,10 +9524,11 @@ pub fn pcb_partial_witness_tri(
     (PcbFeasVerdict::Feasible, wit)
 }
 
-/// Depth-1 (`LAZY_ESCALATE_PIN_BUDGET = 16`) partial witness escalation for a `Capped` lazy
-/// child (`apply_spell_choice_with_fast`): restores pre-`d6f390a` 16-pin completeness at exact
-/// depth-1 cost (never running 512 depth-2 subsolves on infeasible lazy children), caching
-/// `verified_level = 1` so repeat visits never re-solve.
+/// Tier-1 (`init_refine_depth = 1, LAZY_ESCALATE_PIN_BUDGET = 16, SUBSOLVE_BUDGET_FEASIBLE = 512`)
+/// partial witness escalation for a `Capped` lazy child (`apply_spell_choice_with_fast`): matches
+/// `1dcdd75` tier-0 completeness with zero depth-2 DFS cost, short-circuiting in O(1) on
+/// `verified_level >= 1` (including tier-2-equivalent `has_portal` boards where
+/// `!zero_capped && portal_rem > 0`, which cache `verified_level = 2` for 0 duplicate solves).
 pub fn pcb_partial_witness_escalated(
     ctx: &PcbCtx,
     necro_move: u8,
@@ -9491,7 +9557,7 @@ pub fn pcb_partial_witness_escalated(
     }
     #[cfg(test)]
     PCB_UNCAPPED_REPROBES.with(|c| c.set(c.get() + 1));
-    let (verdict, sols, _) = solve_pcb_internal_mode_depth(
+    let (verdict, sols, _, tier2_exhausted) = solve_pcb_internal_mode_depth(
         ctx,
         necro_move,
         spawns,
@@ -9502,7 +9568,10 @@ pub fn pcb_partial_witness_escalated(
         LAZY_ESCALATE_PIN_BUDGET,
         0,
     );
-    pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, verdict, 1);
+    if !cached_feasible || verdict == PcbFeasVerdict::Feasible {
+        let level = if tier2_exhausted { 2 } else { 1 };
+        pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, verdict, level);
+    }
     let Some((real, plan, _)) = sols.first() else {
         if cached_feasible {
             return (
@@ -9623,7 +9692,7 @@ pub fn pcb_witness_completion_steps(
     }
     #[cfg(test)]
     PCB_WITNESS_COMPLETION_SOLVES.with(|c| c.set(c.get() + 1));
-    let (verdict, sols, _) = solve_pcb_internal_mode_depth(
+    let (verdict, sols, _, tier2_exhausted) = solve_pcb_internal_mode_depth(
         ctx,
         necro_move,
         spawns,
@@ -9638,7 +9707,8 @@ pub fn pcb_witness_completion_steps(
         || verdict == PcbFeasVerdict::Infeasible
         || skip_bb == 0
     {
-        pcb_feas_cache_insert(ctx.ctx_id, necro_move, spawns, false, verdict);
+        let level = if tier2_exhausted { 2 } else { 0 };
+        pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, verdict, level);
     }
     let Some((real, plan, _)) = sols.first() else {
         return match verdict {
@@ -9724,7 +9794,7 @@ pub fn pcb_feasible_tri(
     if let Some(verdict) = pcb_feasible_cached_lookup(ctx, necro_move, spawns, is_complete) {
         return verdict;
     }
-    let (verdict, _, _) = solve_pcb_internal_mode(
+    let (verdict, _, _, tier2_exhausted) = solve_pcb_internal_mode(
         ctx,
         necro_move,
         spawns,
@@ -9732,20 +9802,28 @@ pub fn pcb_feasible_tri(
         false,
         EmitMode::FeasibleOnly,
     );
-    let level = if is_complete { 0 } else { 1 };
+    let level = if is_complete {
+        0
+    } else if tier2_exhausted {
+        2
+    } else {
+        0
+    };
     pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, is_complete, verdict, level);
     verdict
 }
 
 /// Uncapped depth-2 partial feasibility re-probe for a `PcbFeasVerdict::Capped` board (used
-/// ONLY for `out.is_empty()` and exact full mode). Re-probes at most once per
-/// `(ctx_id, necro_move, spawns)` by storing `verified_level = 2`, returning the tri-state
-/// [`PcbFeasVerdict`] so callers can short-circuit downward-monotone `Infeasible` parents.
+/// ONLY for `out.is_empty()` and exact full mode). Runs the 3-tier chain (`tier0 -> tier1
+/// (depth=1, 16 pins, 512) -> tier2 (depth=2, u32::MAX, 512)`) so boards resolved at tier-1
+/// never pay depth-2 DFS cost, while preserving `>= 1dcdd75` completeness by construction.
+/// Re-probes at most once per `(ctx_id, necro_move, spawns)` by storing `verified_level = 2`.
 pub fn pcb_feasible_uncapped_tri(
     ctx: &PcbCtx,
     necro_move: u8,
     spawns: &[u8; NUM_CELLS],
 ) -> PcbFeasVerdict {
+    let mut cached_level = 0u8;
     if let Some((verdict, level)) =
         pcb_feasible_cached_lookup_full(ctx, necro_move, spawns, false)
     {
@@ -9753,12 +9831,32 @@ pub fn pcb_feasible_uncapped_tri(
             PcbFeasVerdict::Feasible => return PcbFeasVerdict::Feasible,
             PcbFeasVerdict::Infeasible => return PcbFeasVerdict::Infeasible,
             PcbFeasVerdict::Capped if level >= 2 => return PcbFeasVerdict::Capped,
-            PcbFeasVerdict::Capped => {}
+            PcbFeasVerdict::Capped => {
+                cached_level = level;
+            }
         }
     }
     #[cfg(test)]
     PCB_UNCAPPED_REPROBES.with(|c| c.set(c.get() + 1));
-    let (verdict, _, _) = solve_pcb_internal_mode_depth(
+    if cached_level < 1 {
+        let (v1, _, _, tier2_exhausted) = solve_pcb_internal_mode_depth(
+            ctx,
+            necro_move,
+            spawns,
+            false,
+            false,
+            EmitMode::FeasibleOnly,
+            1,
+            LAZY_ESCALATE_PIN_BUDGET,
+            0,
+        );
+        if v1 != PcbFeasVerdict::Capped || tier2_exhausted {
+            pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, v1, 2);
+            return v1;
+        }
+        pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, v1, 1);
+    }
+    let (verdict, _, _, _) = solve_pcb_internal_mode_depth(
         ctx,
         necro_move,
         spawns,
@@ -9816,7 +9914,7 @@ pub fn pcb_feasible_complete_checked_with_witness(
             return (true, pcb_fast_cache_lookup(ctx, necro_move, spawns));
         }
     }
-    let (verdict, sols, _) =
+    let (verdict, sols, _, _) =
         solve_pcb_internal_mode(ctx, necro_move, spawns, true, false, EmitMode::FullWithMoves);
     for (real, plan, moves) in &sols {
         if verify_moves_on_state(s_cs, ctx, necro_move, spawns, real, moves).is_ok() {
@@ -10096,13 +10194,13 @@ mod tests {
         pcb_feasible_uncapped_tri, pcb_partial_witness,
         pcb_partial_witness_escalated, pcb_partial_witness_tri, pcb_realize_to_moves, pcb_witness_completion_steps,
         prune_pareto, set_pcb_feas_cache_enabled, set_type_sol_cache_enabled, solve_pcb_internal,
-        solve_pcb_internal_counted, take_pcb_feas_cache_hits, take_pcb_last_portal_subsolves,
-        take_pcb_uncapped_reprobes, take_pcb_witness_completion_solves, take_type_sol_cache_hits,
-        verify_moves_on_state,
-        PcbCtx, PcbFastCacheEntry, PcbFeasEntry, PcbFeasVerdict, PcbRealization, PcbWitnessSteps,
-        CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN,
-        NUM_CAT3, PARTIAL_PORTAL_LIMIT, PCB_FAST_CACHE_SIZE, PCB_FEAS_CACHE_SETS,
-        SUBSOLVE_BUDGET_FEASIBLE,
+        solve_pcb_internal_counted, solve_pcb_internal_mode_depth, take_pcb_feas_cache_hits,
+        take_pcb_last_portal_subsolves, take_pcb_uncapped_reprobes,
+        take_pcb_witness_completion_solves, take_type_sol_cache_hits, verify_moves_on_state,
+        EmitMode, PcbCtx, PcbFastCacheEntry, PcbFeasEntry, PcbFeasVerdict, PcbRealization,
+        PcbWitnessSteps, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT,
+        CAT3_SPAWN, LAZY_ESCALATE_PIN_BUDGET, NUM_CAT3, PARTIAL_PORTAL_LIMIT,
+        PCB_FAST_CACHE_SIZE, PCB_FEAS_CACHE_SETS, SUBSOLVE_BUDGET_FEASIBLE,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb};
     use crate::game::{
@@ -12191,8 +12289,16 @@ mod tests {
                     }
                     let mut next = spawns;
                     next[h as usize] = u.0;
+                    let ok = match pcb_feasible_tri(&ctx, necro_move, &next, false) {
+                        PcbFeasVerdict::Feasible => true,
+                        PcbFeasVerdict::Capped => {
+                            pcb_partial_witness_escalated(&ctx, necro_move, &next).0
+                                == PcbFeasVerdict::Feasible
+                        }
+                        PcbFeasVerdict::Infeasible => false,
+                    };
                     assert!(
-                        pcb_feasible(&ctx, necro_move, &next, false),
+                        ok,
                         "spell-base trial {trial}: fast_accept_bb accepted infeasible ({u:?}, {h}) (necro_move={necro_move}, budget={:?})",
                         ctx.budget
                     );
@@ -13414,18 +13520,37 @@ mod tests {
             probes.push(sp);
         }
 
-        // Uncached baseline (`PCB_FEAS_CACHE` OFF).
+        // Uncached baseline (`PCB_FEAS_CACHE` OFF, same production tier0 -> tier1 chain).
         set_pcb_feas_cache_enabled(false);
         let t_off0 = Instant::now();
         let mut feas_off = 0usize;
         for _ in 0..4 {
             for sp in &probes {
-                if pcb_feasible(&ctx, nm, sp, false) {
-                    feas_off += 1;
+                match pcb_feasible_tri(&ctx, nm, sp, false) {
+                    PcbFeasVerdict::Feasible => feas_off += 1,
+                    PcbFeasVerdict::Capped => {
+                        if pcb_partial_witness_escalated(&ctx, nm, sp).0 == PcbFeasVerdict::Feasible
+                        {
+                            feas_off += 1;
+                        }
+                    }
+                    PcbFeasVerdict::Infeasible => {}
                 }
             }
         }
         let dt_off = t_off0.elapsed();
+
+        // Also time uncached tier-0 alone (`follow_kid_inner` bounded probe path).
+        let t_t0 = Instant::now();
+        let mut feas_t0 = 0usize;
+        for _ in 0..4 {
+            for sp in &probes {
+                if pcb_feasible(&ctx, nm, sp, false) {
+                    feas_t0 += 1;
+                }
+            }
+        }
+        let dt_t0 = t_t0.elapsed();
 
         // Cached (`PCB_FEAS_CACHE` ON, cold start).
         clear_pcb_feas_cache();
@@ -13454,11 +13579,12 @@ mod tests {
         let hits = take_pcb_feas_cache_hits();
         let reprobes = take_pcb_uncapped_reprobes();
 
-        assert!(feas_on >= feas_off);
+        assert_eq!(feas_on, feas_off);
         assert!(hits >= 192, "expected >=192 cache hits on 4x64 batch, got {hits}");
         let speedup = dt_off.as_secs_f64() / dt_on.as_secs_f64().max(1e-9);
         eprintln!(
-            "[pcb_lategame_bench] 4x64 probes (feas_off={feas_off}/256 feas_on={feas_on}/256 capped={capped_on} reprobes={reprobes}): uncached={:.2}ms cached={:.2}ms speedup={speedup:.2}x hits={hits}",
+            "[pcb_lategame_bench] 4x64 probes (feas_t0={feas_t0}/256 feas_off={feas_off}/256 feas_on={feas_on}/256 capped={capped_on} reprobes={reprobes}): tier0_uncached={:.2}ms chain_uncached={:.2}ms cached={:.2}ms speedup={speedup:.2}x hits={hits}",
+            dt_t0.as_secs_f64() * 1e3,
             dt_off.as_secs_f64() * 1e3,
             dt_on.as_secs_f64() * 1e3,
         );
@@ -13920,5 +14046,159 @@ mod tests {
         );
         assert!(!pcb_feasible_uncapped(&ctx, NO_MOVE, &sp_bad));
         assert_eq!(take_pcb_uncapped_reprobes(), 0);
+    }
+
+    /// Wave-13 Fix 13C-2 regression: verifies the 3-tier hierarchy
+    /// (`tier0: 64/4 -> tier1: 512/16 -> tier2: depth-2/MAX/512`):
+    /// 1. 0 regressions vs `1dcdd75` tier-1 `(depth=1, 16 pins, 512 subsolves)` across 200
+    ///    randomized Wave-6 multi-spell partial boards (both `tier0 -> tier1` witness chain and
+    ///    `tier0 -> tier1 -> tier2` uncapped chain), and 0 false `Infeasible`.
+    /// 2. `tier2_exhausted` (`!zero_capped && !skipped_any_necro && (!has_portal || portal_rem > 0)`)
+    ///    caches `verified_level = 2` on `has_portal` infeasible boards so BOTH
+    ///    `pcb_partial_witness_escalated` and `pcb_feasible_uncapped_tri` short-circuit in O(1)
+    ///    with 0 reprobes!
+    #[test]
+    fn wave13_three_tier_completeness_parity_vs_tier1_baseline() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0xBA13_13C2_2026);
+        let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+        let spells_pool = [
+            SpellId::Reposition,
+            SpellId::Portal,
+            SpellId::Retreat,
+            SpellId::Spawn,
+            SpellId::LesserSpawn,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+        ];
+
+        let mut base_feas = 0usize;
+        let mut chain_feas = 0usize;
+        let mut regressions = 0usize;
+        let mut false_infeas = 0usize;
+        let mut tier2_skipped_portals = 0usize;
+
+        for _ in 0..200u32 {
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            for &sid in &spells_pool {
+                let cnt = if sid == SpellId::Portal {
+                    if rng.gen_bool(0.45) { 1 } else { 0 }
+                } else {
+                    rng.gen_range(0..=2u8)
+                };
+                if cnt > 0 {
+                    hand.push((sid, cnt));
+                }
+            }
+            let money = rng.gen_range(0..=8u16);
+            let reinf_z = rng.gen_range(0..=2u8);
+            let mana = rng.gen_range(0..=5i8);
+            let mut s = make_full46_state(FULL_46_SPELL_MASK, money, reinf_z, &hand, mana);
+            s.water = 0;
+            let n0 = idx(rng.gen_range(1..=3), rng.gen_range(1..=3));
+            let n1 = idx(rng.gen_range(6..=8), rng.gen_range(6..=8));
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let mut used = bit(n0) | bit(n1);
+            let mut combat_bb: Bb = 0;
+            for _ in 0..rng.gen_range(3..=6usize) {
+                let c = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+                if has(used, c) {
+                    continue;
+                }
+                let u = types[rng.gen_range(0..types.len())];
+                place(&mut s, 0, u, c);
+                used |= bit(c);
+                if rng.gen_bool(0.35) {
+                    combat_bb |= bit(c);
+                    if rng.gen_bool(0.5) {
+                        s.pstate[c as usize] |= ATTACKED;
+                    }
+                }
+            }
+            let allow_exile = rng.gen_bool(0.5);
+            let ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let nm = if rng.gen_bool(0.5) {
+                NO_MOVE
+            } else {
+                offset_index(n0, n0).unwrap()
+            };
+            let mut sp = ctx.forced_spawns;
+            for _ in 0..rng.gen_range(2..=5usize) {
+                let c = idx(rng.gen_range(0..=7), rng.gen_range(0..=7));
+                if sp[c as usize] == 0 && !has(ctx.e_keep, c) && c != n0 {
+                    sp[c as usize] = types[rng.gen_range(0..types.len())].0;
+                }
+            }
+
+            // Direct `1dcdd75` tier-1 baseline `(depth=1, 16 pins, 512 subsolves)`.
+            let (v_base, _, _, _) = solve_pcb_internal_mode_depth(
+                &ctx,
+                nm,
+                &sp,
+                false,
+                false,
+                EmitMode::WitnessNoMoves,
+                1,
+                LAZY_ESCALATE_PIN_BUDGET,
+                0,
+            );
+            if v_base == PcbFeasVerdict::Feasible {
+                base_feas += 1;
+            }
+
+            // New production chain (`tier0: 64/4 -> tier1: 512/16`).
+            clear_pcb_feas_cache();
+            clear_pcb_fast_cache();
+            let _ = take_pcb_uncapped_reprobes();
+            let (v0, wit0) = pcb_partial_witness_tri(&ctx, nm, &sp);
+            let v_chain = match v0 {
+                PcbFeasVerdict::Feasible => {
+                    assert!(wit0.has_witness);
+                    PcbFeasVerdict::Feasible
+                }
+                PcbFeasVerdict::Infeasible => PcbFeasVerdict::Infeasible,
+                PcbFeasVerdict::Capped => {
+                    let cached_lvl =
+                        pcb_feasible_cached_lookup_full(&ctx, nm, &sp, false).map(|(_, l)| l);
+                    let (v1, _) = pcb_partial_witness_escalated(&ctx, nm, &sp);
+                    if cached_lvl == Some(2) {
+                        assert_eq!(
+                            take_pcb_uncapped_reprobes(),
+                            0,
+                            "tier2_exhausted Capped must short-circuit tier1 with 0 reprobes"
+                        );
+                        assert_eq!(
+                            pcb_feasible_uncapped_tri(&ctx, nm, &sp),
+                            PcbFeasVerdict::Capped
+                        );
+                        assert_eq!(
+                            take_pcb_uncapped_reprobes(),
+                            0,
+                            "tier2_exhausted Capped must also short-circuit tier2 with 0 reprobes"
+                        );
+                        tier2_skipped_portals += 1;
+                    }
+                    v1
+                }
+            };
+            if v_chain == PcbFeasVerdict::Feasible {
+                chain_feas += 1;
+            }
+            if v_base == PcbFeasVerdict::Feasible && v_chain != PcbFeasVerdict::Feasible {
+                regressions += 1;
+            }
+            if v_base == PcbFeasVerdict::Feasible && v0 == PcbFeasVerdict::Infeasible {
+                false_infeas += 1;
+            }
+        }
+        eprintln!(
+            "[wave13_3tier_parity] 200 boards: base_feas={base_feas} chain_feas={chain_feas} regressions={regressions} false_infeas={false_infeas} tier2_skipped_portals={tier2_skipped_portals}"
+        );
+        assert_eq!(regressions, 0, "tier0->tier1 must have 0 Feasible regressions vs 1dcdd75");
+        assert_eq!(false_infeas, 0, "tier0 must never return false Infeasible");
+        assert!(
+            tier2_skipped_portals >= 1,
+            "expected >=1 tier2_exhausted Portal board short-circuiting both tier1 and tier2"
+        );
     }
 }
