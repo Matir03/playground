@@ -1966,8 +1966,6 @@ struct QueueInner {
     /// Pure tier-2 jobs (`batch.n1 == 0`) — never stalled behind tier-1 coalescing.
     t2_jobs: VecDeque<Job>,
     queued_n1: usize,
-    /// Tier-2 rows carried inside un-splittable `t1_jobs` (those with `TrunkSrc::Row`).
-    queued_t1_n2: usize,
     queued_t2_only: usize,
     queued_rows: usize,
     /// Runners parked waiting for any queue to become non-empty.
@@ -1995,7 +1993,6 @@ impl Default for QueueInner {
             t1_jobs: VecDeque::new(),
             t2_jobs: VecDeque::new(),
             queued_n1: 0,
-            queued_t1_n2: 0,
             queued_t2_only: 0,
             queued_rows: 0,
             idle_waiters: 0,
@@ -2039,63 +2036,40 @@ fn t1_coalesce_target() -> usize {
     })
 }
 
-/// Cap on T1 micro-gather when the GPU is completely idle (`busy == 0`) and no pure-T2
-/// jobs are queued: avoids sleeping 15 ms idle when workers only produced a sub-target T1 wave.
-const T1_IDLE_GATHER_CAP_US: u64 = 1_500;
-
-/// Cap on T1 micro-gather when `t1_jobs` contains an un-splittable mixed job (`n2 > 0` with
-/// `TrunkSrc::Row`): prevents dependent T2 rows from being held hostage behind long T1 windows.
-const T1_MIXED_GATHER_CAP_US: u64 = 2_000;
-
-/// Max micro-wait for coalescing `n1 > 0` jobs (`LATTICE_T1_GATHER_US`, default `3000` us
-/// when `sessions >= 2`, `2000` us when `sessions <= 1`; `0` = off).
+/// Max micro-wait for coalescing `n1 > 0` jobs (`LATTICE_T1_GATHER_US`, default `15000` us
+/// when `sessions >= 2` so staggered epoch submits coalesce into `b192`/`b256`, `6000` us when
+/// `sessions <= 1`; `0` = off).
 fn t1_gather_us_for(sessions: usize) -> u64 {
     static V: OnceLock<Option<u64>> = OnceLock::new();
     let explicit = *V.get_or_init(|| env_var("LATTICE_T1_GATHER_US").ok().and_then(|v| v.parse().ok()));
-    explicit.unwrap_or(if sessions >= 2 { 3_000 } else { 2_000 })
+    explicit.unwrap_or(if sessions >= 2 { 15_000 } else { 6_000 })
 }
 
-/// `LATTICE_T2_IDLE_US` (default `750` us; `0` = off): when `sessions >= 2`, `LATTICE_PIPE=1`,
+/// `LATTICE_T2_IDLE_US` (default `2500` us; `0` = off): when `sessions >= 2`, `LATTICE_PIPE=1`,
 /// and `busy == 0`, micro-gather pure-T2 jobs up to this many microseconds (measured from the
-/// oldest queued T2 job) until `queued_t2_only >= effective_t2_idle_min` so trickles coalesce
-/// into Tier-2 CUDA-graph buckets without stalling the GPU idle for milliseconds.
+/// oldest queued T2 job) until `queued_t2_only >= LATTICE_T2_IDLE_MIN` so spawn-inherit
+/// trickles coalesce into full Tier-2 CUDA-graph buckets instead of firing tiny `<= 15`-row
+/// `gpu-idle` replays.
 fn t2_idle_us() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
     *V.get_or_init(|| {
         env_var("LATTICE_T2_IDLE_US")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(750)
+            .unwrap_or(2500)
     })
 }
 
-/// `LATTICE_T2_IDLE_MIN` (default `32` rows, matching the smallest `b32` Tier-2 CUDA-graph bucket;
-/// `0` = off): row threshold ceiling that immediately ends `LATTICE_T2_IDLE_US` micro-gather
-/// when `busy == 0` and `sessions >= 2`.
+/// `LATTICE_T2_IDLE_MIN` (default `64` rows; `0` = off): row threshold that immediately ends
+/// `LATTICE_T2_IDLE_US` micro-gather when `busy == 0` and `sessions >= 2`.
 fn t2_idle_min_rows() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
     *V.get_or_init(|| {
         env_var("LATTICE_T2_IDLE_MIN")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(32)
+            .unwrap_or(64)
     })
-}
-
-/// Adapt `LATTICE_T2_IDLE_MIN` down to the observed per-session wave (`wave / sessions`,
-/// floored at `16`) once `wave16 > 0`, so a CPU-limited workload does not sleep out the full
-/// `LATTICE_T2_IDLE_US` idle timeout waiting for rows that workers cannot produce in time.
-#[inline]
-fn effective_t2_idle_min(q: &Queue, t2_idle_min: usize) -> usize {
-    if t2_idle_min == 0 {
-        return 0;
-    }
-    let w = (q.wave16.load(Relaxed) / 16) as usize;
-    if w == 0 {
-        return t2_idle_min;
-    }
-    let per = w / q.sessions.load(Relaxed).max(1);
-    t2_idle_min.min(per.max(16))
 }
 
 /// Bucket-aligned tier-1 popping (`LATTICE_T1_BUCKET_ALIGN`, default `1`): stop popping
@@ -11471,25 +11445,14 @@ fn pop_batch_from_queue_cfg(
             g.idle_waiters -= 1;
         }
         let now = Instant::now();
-        let eff_t1_gather_for = |g: &QueueInner, busy: usize| -> Duration {
-            let mut d = t1_gather;
-            if g.queued_t1_n2 > 0 {
-                d = d.min(Duration::from_micros(T1_MIXED_GATHER_CAP_US));
-            }
-            if busy == 0 && g.t2_jobs.is_empty() {
-                d = d.min(Duration::from_micros(T1_IDLE_GATHER_CAP_US));
-            }
-            d
-        };
         let t1_is_ready = |g: &QueueInner, now: Instant| -> bool {
             let Some(front) = g.t1_jobs.front() else {
                 return false;
             };
-            if t1_gather_us == 0 || q.closed.load(Acquire) || g.queued_n1 >= eff_t1_target {
-                return true;
-            }
-            let busy = q.busy.load(Acquire);
-            now.saturating_duration_since(front.enqueued_at) >= eff_t1_gather_for(g, busy)
+            t1_gather_us == 0
+                || q.closed.load(Acquire)
+                || g.queued_n1 >= eff_t1_target
+                || now.saturating_duration_since(front.enqueued_at) >= t1_gather
         };
         if t1_is_ready(&g, now) {
             let (mut t1, mut t2) = (0usize, 0usize);
@@ -11502,11 +11465,9 @@ fn pop_batch_from_queue_cfg(
                     break;
                 }
                 let popped = g.t1_jobs.pop_front().expect("t1 front");
-                let j_n2 = popped.batch.n2();
                 t1 += popped.batch.n1;
-                t2 += j_n2;
+                t2 += popped.batch.n2();
                 g.queued_n1 -= popped.batch.n1;
-                g.queued_t1_n2 -= j_n2;
                 g.queued_rows -= popped.batch.rows();
                 jobs.push(popped);
             }
@@ -11551,16 +11512,12 @@ fn pop_batch_from_queue_cfg(
                         break;
                     }
                     if busy == 0 && !single_gather {
-                        let eff_idle_min = effective_t2_idle_min(q, t2_idle_min);
                         let elapsed = now.saturating_duration_since(front_enq);
-                        if !idle_gather || queued >= eff_idle_min || elapsed >= t2_idle_dur {
-                            let busy_target = pipe_target(q, 1);
-                            let why = if queued >= MAX_ROWS {
-                                3
-                            } else if !idle_gather {
+                        if !idle_gather || queued >= t2_idle_min || elapsed >= t2_idle_dur {
+                            let why = if !idle_gather {
                                 0
-                            } else if queued >= eff_idle_min {
-                                if queued >= busy_target { 1 } else { 0 }
+                            } else if queued >= t2_idle_min {
+                                1
                             } else {
                                 2
                             };
@@ -11568,7 +11525,7 @@ fn pop_batch_from_queue_cfg(
                             break;
                         }
                         let rem = t2_idle_dur.saturating_sub(elapsed);
-                        (eff_idle_min, Some(rem))
+                        (t2_idle_min, Some(rem))
                     } else {
                         let why = if queued >= MAX_ROWS {
                             Some(3)
@@ -11597,9 +11554,8 @@ fn pop_batch_from_queue_cfg(
                     None => deadline.saturating_duration_since(now),
                 };
                 if let Some(front) = g.t1_jobs.front() {
-                    let busy = q.busy.load(Acquire);
-                    let t1_rem = eff_t1_gather_for(&g, busy)
-                        .saturating_sub(now.saturating_duration_since(front.enqueued_at));
+                    let t1_rem =
+                        t1_gather.saturating_sub(now.saturating_duration_since(front.enqueued_at));
                     wait_dur = wait_dur.min(t1_rem);
                 }
                 if wait_dur.is_zero() {
@@ -11653,15 +11609,13 @@ fn pop_batch_from_queue_cfg(
             }
             return true;
         }
-        // Only `t1_jobs` is non-empty and not yet ready: micro-wait up to `eff_t1_gather_for`
+        // Only `t1_jobs` is non-empty and not yet ready: micro-wait up to `t1_gather`
         // for additional `n1 > 0` jobs, waking immediately on target hit, pure-T2 arrival,
-        // GPU-idle transition, mixed-job arrival, or queue close.
+        // or queue close.
         let Some(front) = g.t1_jobs.front() else {
             continue;
         };
-        let busy = q.busy.load(Acquire);
-        let rem = eff_t1_gather_for(&g, busy)
-            .saturating_sub(now.saturating_duration_since(front.enqueued_at));
+        let rem = t1_gather.saturating_sub(now.saturating_duration_since(front.enqueued_at));
         if rem.is_zero() {
             continue;
         }
@@ -11697,29 +11651,19 @@ fn finish_batch_on_queue(q: &Queue, enq0: u64) {
             t2_idle_us() > 0 && t2_idle_min_rows() > 0 && q.sessions.load(Relaxed) >= 2;
         let wake = {
             let mut g = q.q.lock().unwrap_or_else(|p| p.into_inner());
-            let busy = q.busy.load(Acquire);
             if g.gather_waiters > 0 {
+                let busy = q.busy.load(Acquire);
                 let target = pipe_target(q, busy);
                 let eff_target = if busy == 0 && idle_active {
-                    target.min(effective_t2_idle_min(q, t2_idle_min_rows()))
+                    target.min(t2_idle_min_rows())
                 } else {
                     target
                 };
                 g.gather_target = g.gather_target.min(eff_target);
                 busy == 0 || g.queued_t2_only >= target
-            } else if busy == 0 && g.t1_waiters > 0 && g.t2_jobs.is_empty() {
-                true
             } else {
                 prev_busy == 1 && !g.is_empty() && g.idle_waiters > 0
             }
-        };
-        if wake {
-            q.cv.notify_all();
-        }
-    } else if prev_busy == 1 {
-        let wake = {
-            let g = q.q.lock().unwrap_or_else(|p| p.into_inner());
-            g.t1_waiters > 0 && g.t2_jobs.is_empty()
         };
         if wake {
             q.cv.notify_all();
@@ -13065,8 +13009,6 @@ fn enqueue_on_with(q: &Queue, batch: Batch, out: Outs, single_us: u64) -> Arc<Re
         g.queued_rows += rows;
         if n1 > 0 {
             g.queued_n1 += n1;
-            let prev_t1_n2 = g.queued_t1_n2;
-            g.queued_t1_n2 += n2;
             g.t1_jobs.push_back(Job {
                 batch,
                 out,
@@ -13074,14 +13016,9 @@ fn enqueue_on_with(q: &Queue, batch: Batch, out: Outs, single_us: u64) -> Arc<Re
                 enqueued_at: now,
             });
             if g.t1_waiters > 0 {
-                g.queued_n1 >= g.t1_gather_target
-                    || t1_gather == 0
-                    || (n2 > 0 && prev_t1_n2 == 0)
+                g.queued_n1 >= g.t1_gather_target || t1_gather == 0
             } else if g.gather_waiters > 0 {
-                t1_gather == 0
-                    || g.queued_n1 >= eff_t1_target
-                    || g.idle_waiters > 0
-                    || (n2 > 0 && prev_t1_n2 == 0)
+                t1_gather == 0 || g.queued_n1 >= eff_t1_target || g.idle_waiters > 0
             } else {
                 g.idle_waiters > 0
             }
@@ -13555,7 +13492,7 @@ impl LatticeEval for OrtLatticeEval {
         let cache = self.cache.clone().filter(|_| T2_CACHE_ON.load(Relaxed));
         let t1_val_cache = self.t1_val_cache.clone();
         let PreparedBatch {
-            batch: mut b,
+            batch: b,
             out,
             live_trunk,
             val_only_plan,
@@ -13595,83 +13532,37 @@ impl LatticeEval for OrtLatticeEval {
             )
         };
         let n1_tr = b.n1_trunks();
-        let sessions = self.queue.sessions.load(Relaxed);
-        let allow_split = sessions >= 2 || t1_gather_us_for(sessions) > 0;
-        let slots = if b.rows() == 0 {
-            recycle_bundle(b, out);
-            SubmitSlots::None
-        } else if allow_split {
-            if let Some((b_t2, out_t2)) = split_independent_mixed_batch(&mut b) {
-                debug_assert!(
-                    computed.iter().all(Option::is_none),
-                    "split mixed batch must not depend on computed tier-1 trunks"
-                );
-                let t2 = self.enqueue(b_t2, out_t2);
-                let t1 = self.enqueue(b, out);
-                SubmitSlots::Split { t1, t2 }
-            } else {
-                SubmitSlots::Single(self.enqueue(b, out))
-            }
+        let slot = if b.rows() > 0 {
+            Some(self.enqueue(b, out))
         } else {
-            SubmitSlots::Single(self.enqueue(b, out))
+            recycle_bundle(b, out);
+            None
         };
         let n_reqs = keys.len();
         let tau = self.value_prior_tau;
         let temp = self.prior_temp;
         let terminal: Vec<f32> = states.iter().map(|s| s.terminal_value()).collect();
-        let probe_slots = slots.clone();
-        let probe = move || probe_slots.is_ready();
+        let probe_slot = slot.clone();
+        let probe = move || probe_slot.as_ref().is_none_or(|s| s.is_ready());
         Ok(Pending::with_probe(
             move || {
-                let (outs, vals) = match slots {
-                    SubmitSlots::None => unpack_with_val_plan(
-                        Outs::default(),
-                        n_reqs,
-                        n1_tr,
-                        &computed,
-                        &terminal,
-                        &live_trunk,
-                        &val_only_plan,
-                        &val_only_store,
-                        t1_val_cache.as_deref(),
-                        tau,
-                        temp,
-                    ),
-                    SubmitSlots::Single(s) => {
-                        let o = s.recv()?;
-                        unpack_with_val_plan(
-                            o,
-                            n_reqs,
-                            n1_tr,
-                            &computed,
-                            &terminal,
-                            &live_trunk,
-                            &val_only_plan,
-                            &val_only_store,
-                            t1_val_cache.as_deref(),
-                            tau,
-                            temp,
-                        )
-                    }
-                    SubmitSlots::Split { t1, t2 } => {
-                        let o2 = t2.recv()?;
-                        let o1 = t1.recv()?;
-                        unpack_split_with_val_plan(
-                            o1,
-                            o2,
-                            n_reqs,
-                            n1_tr,
-                            &computed,
-                            &terminal,
-                            &live_trunk,
-                            &val_only_plan,
-                            &val_only_store,
-                            t1_val_cache.as_deref(),
-                            tau,
-                            temp,
-                        )
-                    }
+                let o = match slot {
+                    Some(s) => s.recv()?,
+                    None => Outs::default(),
                 };
+                let (outs, vals) = unpack_with_val_plan(
+                    o,
+                    n_reqs,
+                    n1_tr,
+                    &computed,
+                    &terminal,
+                    &live_trunk,
+                    &val_only_plan,
+                    &val_only_store,
+                    t1_val_cache.as_deref(),
+                    tau,
+                    temp,
+                );
                 if let Some(c) = &cache {
                     for (k, o) in keys.iter().zip(&outs) {
                         if let Some(k) = k {
@@ -13688,78 +13579,6 @@ impl LatticeEval for OrtLatticeEval {
             },
             probe,
         ))
-    }
-}
-
-#[derive(Clone)]
-enum SubmitSlots {
-    None,
-    Single(Arc<ReplySlot>),
-    Split {
-        t1: Arc<ReplySlot>,
-        t2: Arc<ReplySlot>,
-    },
-}
-
-impl SubmitSlots {
-    #[inline]
-    fn is_ready(&self) -> bool {
-        match self {
-            SubmitSlots::None => true,
-            SubmitSlots::Single(s) => s.is_ready(),
-            SubmitSlots::Split { t1, t2 } => t1.is_ready() && t2.is_ready(),
-        }
-    }
-}
-
-/// Split a mixed `(n1 > 0, n2 > 0)` batch whose tier-2 rows all already carry
-/// `TrunkSrc::Given` (zero dependency on this batch's tier-1 outputs) into an
-/// independent pure-T1 batch (left in `b`) and a pure-T2 batch (returned).
-/// Moves each tier's `Vec`s in O(1) with zero element copies so pure-T2 rows
-/// never stall behind `LATTICE_T1_GATHER_US` coalescing.
-fn split_independent_mixed_batch(b: &mut Batch) -> Option<(Batch, Outs)> {
-    if b.n1 == 0 || b.n2() == 0 {
-        return None;
-    }
-    if b.trunk.iter().any(|t| matches!(t, TrunkSrc::Row(_))) {
-        return None;
-    }
-    let BatchBundle {
-        batch: mut t2,
-        out: t2_out,
-    } = take_bundle();
-    t2.clear();
-    t2.slots = b.slots;
-    t2.n_scalars = b.n_scalars;
-    swap(&mut t2.trunk, &mut b.trunk);
-    swap(&mut t2.nidx, &mut b.nidx);
-    swap(&mut t2.nscal, &mut b.nscal);
-    swap(&mut t2.kids_flat, &mut b.kids_flat);
-    swap(&mut t2.kids_len, &mut b.kids_len);
-    if let Some(src_arb) = &mut b.arb {
-        let mut dst_arb = t2.arb.take().unwrap_or_default();
-        dst_arb.clear();
-        swap(&mut dst_arb.turn_meta, &mut src_arb.turn_meta);
-        swap(&mut dst_arb.nfinal, &mut src_arb.nfinal);
-        swap(&mut dst_arb.nflags, &mut src_arb.nflags);
-        swap(&mut dst_arb.nreinf, &mut src_arb.nreinf);
-        swap(&mut dst_arb.nspell, &mut src_arb.nspell);
-        swap(&mut dst_arb.ndur, &mut src_arb.ndur);
-        swap(&mut dst_arb.packed_kids, &mut src_arb.packed_kids);
-        t2.arb = Some(dst_arb);
-    } else {
-        t2.arb = None;
-    }
-    Some((t2, t2_out))
-}
-
-#[inline]
-fn recycle_outs(mut o: Outs) {
-    let rb = o.recycle.take();
-    if let Some(b) = rb {
-        recycle_bundle(b, o);
-    } else {
-        o.clear();
     }
 }
 
@@ -13800,9 +13619,8 @@ fn unpack(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn unpack_from_outs(
-    o_t1: &Outs,
-    o_t2: &Outs,
+fn unpack_with_val_plan(
+    mut o: Outs,
     n_reqs: usize,
     n1_tr: usize,
     computed: &[Option<usize>],
@@ -13814,9 +13632,9 @@ fn unpack_from_outs(
     value_prior_tau: f32,
     prior_temp: f32,
 ) -> (Vec<ExpandOut>, Vec<ValueOut>) {
-    let prebuilt_h = !o_t1.h.is_empty();
+    let prebuilt_h = !o.h.is_empty();
     if prebuilt_h {
-        debug_assert_eq!(o_t1.h.len(), n1_tr);
+        debug_assert_eq!(o.h.len(), n1_tr);
     }
     let mut lazy_h: Vec<Option<Trunk>> = if !prebuilt_h && n1_tr > 0 {
         vec![None; n1_tr]
@@ -13825,11 +13643,11 @@ fn unpack_from_outs(
     };
     let mut get_trunk = |r: usize| -> Trunk {
         if prebuilt_h {
-            o_t1.h[r].clone()
+            o.h[r].clone()
         } else {
             lazy_h[r]
                 .get_or_insert_with(|| {
-                    let sl = o_t1
+                    let sl = o
                         .trunk_f16_slice(r)
                         .expect("missing raw trunk slice in SharedBatchOut::h_flat");
                     Trunk::from(sl)
@@ -13839,12 +13657,12 @@ fn unpack_from_outs(
     };
     let mut at = 0usize;
     let mut out = Vec::with_capacity(n_reqs);
-    let (v1_tr, v1_vo) = o_t1.v1_slices(n1_tr);
-    let o_kids_len = o_t2.kids_len_slice();
-    let o_value = o_t2.value_slice();
-    let o_logit = o_t2.logit_slice();
-    let o_v2 = o_t2.v2_slice();
-    let o_energy = o_t2.energy_slice();
+    let (v1_tr, v1_vo) = o.v1_slices(n1_tr);
+    let o_kids_len = o.kids_len_slice();
+    let o_value = o.value_slice();
+    let o_logit = o.logit_slice();
+    let o_v2 = o.v2_slice();
+    let o_energy = o.energy_slice();
     for i in 0..n_reqs {
         let k = o_kids_len[i] as usize;
         let val_slice = &o_value[at..at + k];
@@ -13893,73 +13711,13 @@ fn unpack_from_outs(
             vc.put(fp, v);
         }
     }
+    let rb = o.recycle.take();
+    if let Some(b) = rb {
+        recycle_bundle(b, o);
+    } else {
+        o.clear();
+    }
     (out, vals)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn unpack_with_val_plan(
-    o: Outs,
-    n_reqs: usize,
-    n1_tr: usize,
-    computed: &[Option<usize>],
-    terminal: &[f32],
-    live_trunk: &[usize],
-    val_only_plan: &[(usize, ValOnlySrc)],
-    val_only_store: &[(u128, ValOnlySrc)],
-    t1_val_cache: Option<&T1ValCache>,
-    value_prior_tau: f32,
-    prior_temp: f32,
-) -> (Vec<ExpandOut>, Vec<ValueOut>) {
-    let res = unpack_from_outs(
-        &o,
-        &o,
-        n_reqs,
-        n1_tr,
-        computed,
-        terminal,
-        live_trunk,
-        val_only_plan,
-        val_only_store,
-        t1_val_cache,
-        value_prior_tau,
-        prior_temp,
-    );
-    recycle_outs(o);
-    res
-}
-
-#[allow(clippy::too_many_arguments)]
-fn unpack_split_with_val_plan(
-    o_t1: Outs,
-    o_t2: Outs,
-    n_reqs: usize,
-    n1_tr: usize,
-    computed: &[Option<usize>],
-    terminal: &[f32],
-    live_trunk: &[usize],
-    val_only_plan: &[(usize, ValOnlySrc)],
-    val_only_store: &[(u128, ValOnlySrc)],
-    t1_val_cache: Option<&T1ValCache>,
-    value_prior_tau: f32,
-    prior_temp: f32,
-) -> (Vec<ExpandOut>, Vec<ValueOut>) {
-    let res = unpack_from_outs(
-        &o_t1,
-        &o_t2,
-        n_reqs,
-        n1_tr,
-        computed,
-        terminal,
-        live_trunk,
-        val_only_plan,
-        val_only_store,
-        t1_val_cache,
-        value_prior_tau,
-        prior_temp,
-    );
-    recycle_outs(o_t1);
-    recycle_outs(o_t2);
-    res
 }
 
 #[cfg(test)]
@@ -20870,495 +20628,6 @@ mod tests {
         );
         assert_eq!(popped.len(), 1);
         finish_batch_on_queue(&q, 0);
-    }
-
-    #[test]
-    fn mixed_independent_batch_splits_zero_copy_and_preserves_outputs() {
-        let trunk_a: Trunk = vec![f16::from_f32(0.25); 8].into();
-        let trunk_b: Trunk = vec![f16::from_f32(-0.5); 8].into();
-        let dummy_t0 = Arc::new(T0Out {
-            ctx: [0.0; T0_CTX_DIM],
-            slot: [[0.0; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
-            rtbl_flat: vec![0.0; MAX_ROSTER_SLOTS * D_UNIT].into_boxed_slice(),
-            rnecro_flat: vec![0.0; 2 * D_UNIT].into_boxed_slice(),
-            folded: None,
-        });
-        let dummy_meta = Arc::new(ArbTurnMeta {
-            unfolded: None,
-            t0: Arc::clone(&dummy_t0),
-            roster_hash64: 0x1234,
-            avail: [0, 0],
-            necros: [NECRO_BASIC, NECRO_BASIC],
-        });
-
-        // 1. Mixed arb24 + spells batch with `TrunkSrc::Given` splits cleanly with zero data loss.
-        let mut arb = ArbBatch::default();
-        arb.rboard.extend_from_slice(&[1u8; 2 * CELLS]);
-        arb.rterr.extend_from_slice(&[2u8; 2 * CELLS]);
-        arb.rreinf.extend_from_slice(&[3u8; 2 * MAX_ROSTER_SLOTS * 2]);
-        arb.rspell.extend_from_slice(&[4u8; 2 * RSPELL_LEN]);
-        arb.rdur.extend_from_slice(&[5u8; 2 * RDUR_LEN]);
-        arb.t1_t0.push(Arc::clone(&dummy_t0));
-        arb.t1_t0.push(Arc::clone(&dummy_t0));
-        arb.turn_meta.push(Arc::clone(&dummy_meta));
-        arb.turn_meta.push(Arc::clone(&dummy_meta));
-        arb.nfinal.extend_from_slice(&[6u8; 2 * CELLS]);
-        arb.nflags.extend_from_slice(&[7u8; 2 * CELLS]);
-        arb.nreinf.extend_from_slice(&[8u8; 2 * MAX_ROSTER_SLOTS * 2]);
-        arb.nspell.extend_from_slice(&[9u8; 2 * RSPELL_LEN]);
-        arb.ndur.extend_from_slice(&[10u8; 2 * RDUR_LEN]);
-        arb.packed_kids
-            .extend_from_slice(&[PackedKid::pack(1, 2), PackedKid::pack(3, 4), PackedKid::pack(5, 6)]);
-
-        let mut b = Batch {
-            ridx: Vec::new(),
-            rscal: vec![0.1; 2 * N_GLOBAL_SCALARS_S50],
-            n1: 2,
-            n1_val_only: 1,
-            trunk: vec![TrunkSrc::Given(trunk_a.clone()), TrunkSrc::Given(trunk_b.clone())],
-            nidx: Vec::new(),
-            nscal: vec![0.2; 2 * N_GLOBAL_SCALARS_S50],
-            kids_flat: Vec::new(),
-            kids_len: vec![2, 1],
-            slots: NET_SLOTS_ARB_K104,
-            n_scalars: N_GLOBAL_SCALARS_S50,
-            arb: Some(arb),
-        };
-        let (t2, _t2_out) =
-            split_independent_mixed_batch(&mut b).expect("independent mixed batch must split");
-        assert_eq!(b.n1, 2);
-        assert_eq!(b.n1_val_only, 1);
-        assert_eq!(b.n2(), 0);
-        assert!(b.trunk.is_empty() && b.nscal.is_empty() && b.kids_len.is_empty());
-        let b_arb = b.arb.as_ref().expect("t1 arb");
-        assert_eq!(b_arb.rboard.len(), 2 * CELLS);
-        assert_eq!(b_arb.rspell.len(), 2 * RSPELL_LEN);
-        assert_eq!(b_arb.rdur.len(), 2 * RDUR_LEN);
-        assert_eq!(b_arb.t1_t0.len(), 2);
-        assert!(b_arb.turn_meta.is_empty() && b_arb.nfinal.is_empty() && b_arb.packed_kids.is_empty());
-
-        assert_eq!(t2.n1, 0);
-        assert_eq!(t2.n1_val_only, 0);
-        assert_eq!(t2.n2(), 2);
-        assert_eq!(t2.slots, NET_SLOTS_ARB_K104);
-        assert_eq!(t2.n_scalars, N_GLOBAL_SCALARS_S50);
-        assert_eq!(t2.nscal.len(), 2 * N_GLOBAL_SCALARS_S50);
-        assert_eq!(t2.kids_len, vec![2, 1]);
-        let t2_arb = t2.arb.as_ref().expect("t2 arb");
-        assert!(t2_arb.rboard.is_empty() && t2_arb.rspell.is_empty() && t2_arb.t1_t0.is_empty());
-        assert_eq!(t2_arb.turn_meta.len(), 2);
-        assert_eq!(t2_arb.nfinal.len(), 2 * CELLS);
-        assert_eq!(t2_arb.nspell.len(), 2 * RSPELL_LEN);
-        assert_eq!(t2_arb.ndur.len(), 2 * RDUR_LEN);
-        assert_eq!(t2_arb.packed_kids.len(), 3);
-
-        // 2. Mixed batch with `TrunkSrc::Row(0)` MUST NOT split.
-        let mut dep = Batch {
-            n1: 1,
-            trunk: vec![TrunkSrc::Given(trunk_a.clone()), TrunkSrc::Row(0)],
-            kids_len: vec![1, 1],
-            kids_flat: vec![0, 1],
-            ..Default::default()
-        };
-        assert!(
-            split_independent_mixed_batch(&mut dep).is_none(),
-            "batch with TrunkSrc::Row dependency must remain unsplit"
-        );
-        assert_eq!(dep.n1, 1);
-        assert_eq!(dep.n2(), 2);
-
-        // 3. Bit-identical unpack comparison between single combined `Outs` and split `(o_t1, o_t2)`.
-        let tr_out: Trunk = vec![f16::from_f32(0.75); 8].into();
-        let combined = Outs {
-            v1: vec![0.42, -0.17],
-            h: vec![tr_out.clone()],
-            logit: vec![1.1, -0.3, 2.5],
-            value: vec![0.2, 0.8, -0.4],
-            kids_len: vec![2, 1],
-            v2: vec![0.33, -0.66],
-            energy: vec![0.9, 0.1],
-            shared: None,
-            recycle: None,
-        };
-        let o_t1 = Outs {
-            v1: combined.v1.clone(),
-            h: combined.h.clone(),
-            ..Default::default()
-        };
-        let o_t2 = Outs {
-            logit: combined.logit.clone(),
-            value: combined.value.clone(),
-            kids_len: combined.kids_len.clone(),
-            v2: combined.v2.clone(),
-            energy: combined.energy.clone(),
-            ..Default::default()
-        };
-        let val_plan = vec![(1usize, ValOnlySrc::ValRow(0))];
-        let val_store = vec![(0xdead_beefu128, ValOnlySrc::ValRow(0))];
-        let cache_single = T1ValCache::new(64);
-        let cache_split = T1ValCache::new(64);
-        let (exp_s, val_s) = unpack_with_val_plan(
-            combined,
-            2,
-            1,
-            &[None, None],
-            &[0.0, 0.0],
-            &[0],
-            &val_plan,
-            &val_store,
-            Some(&cache_single),
-            0.0,
-            1.0,
-        );
-        let (exp_p, val_p) = unpack_split_with_val_plan(
-            o_t1,
-            o_t2,
-            2,
-            1,
-            &[None, None],
-            &[0.0, 0.0],
-            &[0],
-            &val_plan,
-            &val_store,
-            Some(&cache_split),
-            0.0,
-            1.0,
-        );
-        assert_eq!(exp_s.len(), exp_p.len());
-        for (a, b) in exp_s.iter().zip(&exp_p) {
-            assert_eq!(a.value.to_bits(), b.value.to_bits());
-            assert_eq!(a.energy.to_bits(), b.energy.to_bits());
-            assert_eq!(
-                a.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                b.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
-            );
-            assert_eq!(
-                a.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                b.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
-            );
-            assert!(a.trunk.is_none() && b.trunk.is_none());
-        }
-        assert_eq!(val_s.len(), val_p.len());
-        for (a, b) in val_s.iter().zip(&val_p) {
-            assert_eq!(a.v.to_bits(), b.v.to_bits());
-            assert_eq!(a.trunk.as_deref(), b.trunk.as_deref());
-        }
-        assert_eq!(
-            cache_single.get(0xdead_beefu128).map(f32::to_bits),
-            cache_split.get(0xdead_beefu128).map(f32::to_bits)
-        );
-    }
-
-    #[test]
-    fn t2_idle_adaptive_min_and_pipe_fires_telemetry() {
-        let q = Arc::new(Queue::default());
-        q.sessions.store(2, Relaxed);
-
-        // Cold queue (`wave16 == 0`) keeps configured `t2_idle_min`.
-        assert_eq!(effective_t2_idle_min(&q, 64), 64);
-        assert_eq!(effective_t2_idle_min(&q, 32), 32);
-
-        // CPU-starved queue (`wave == 40`, `sessions == 2` -> `per == 20`): adapts 64 -> 20.
-        q.wave16.store(16 * 40, Relaxed);
-        assert_eq!(effective_t2_idle_min(&q, 64), 20);
-        // Very small wave (`wave == 16`, `per == 8`): floors at 16, never exceeds `t2_idle_min`.
-        q.wave16.store(16 * 16, Relaxed);
-        assert_eq!(effective_t2_idle_min(&q, 64), 16);
-        assert_eq!(effective_t2_idle_min(&q, 8), 8);
-        // GPU-bound queue (`wave == 240`, `per == 120`): preserves full `t2_idle_min`.
-        q.wave16.store(16 * 240, Relaxed);
-        assert_eq!(effective_t2_idle_min(&q, 64), 64);
-
-        let mk_t2 = |rows: usize| {
-            let mut b = Batch::default();
-            b.kids_len.resize(rows, 8);
-            b.kids_flat.resize(rows * 8, 0);
-            b
-        };
-
-        // 1. With `wave == 40` (`eff_idle_min == 20`) and `t2_idle_min = 64`, `t2_idle_us = 40ms`:
-        //    20 rows must fire IMMEDIATELY instead of sleeping 40ms!
-        q.wave16.store(16 * 40, Relaxed);
-        let wave_before = PIPE_FIRES[1].load(Relaxed);
-        let idle_before = PIPE_FIRES[0].load(Relaxed);
-        let _s1 = enqueue_on(&q, mk_t2(20), Outs::default());
-        let mut popped = Vec::new();
-        let t0 = Instant::now();
-        assert!(pop_batch_from_queue_cfg(
-            &q,
-            &mut popped,
-            0,
-            192,
-            0,
-            false,
-            40_000,
-            64,
-        ));
-        assert!(
-            t0.elapsed() < Duration::from_millis(15),
-            "adaptive eff_idle_min=20 must fire immediately instead of waiting 40ms"
-        );
-        assert_eq!(popped.len(), 1);
-        assert!(
-            PIPE_FIRES[0].load(Relaxed) > idle_before
-                || PIPE_FIRES[1].load(Relaxed) > wave_before
-                || !pipe_on(),
-            "adaptive idle-min hit must fire as gpu-idle or wave (never cap)"
-        );
-        finish_batch_on_queue(&q, 0);
-
-        // 2. When `wave == 240` (`busy_target == 120`) and `queued == 32 == eff_idle_min < busy_target`,
-        //    early GPU-idle fire must attribute specifically to `PIPE_FIRES[0]` (`gpu-idle`).
-        q.wave16.store(16 * 240, Relaxed);
-        let idle_before2 = PIPE_FIRES[0].load(Relaxed);
-        let _s1b = enqueue_on(&q, mk_t2(32), Outs::default());
-        let t0b = Instant::now();
-        assert!(pop_batch_from_queue_cfg(
-            &q,
-            &mut popped,
-            0,
-            192,
-            0,
-            false,
-            40_000,
-            32,
-        ));
-        assert!(t0b.elapsed() < Duration::from_millis(15));
-        assert!(
-            PIPE_FIRES[0].load(Relaxed) > idle_before2 || !pipe_on(),
-            "early GPU-idle fire below busy wave target must attribute to PIPE_FIRES[0] (gpu-idle)"
-        );
-        finish_batch_on_queue(&q, 0);
-
-        // 3. When queued < eff_idle_min (e.g., 10 < 16) and cap expires, must attribute to `cap` (`PIPE_FIRES[2]`).
-        q.wave16.store(16 * 40, Relaxed);
-        let cap_before = PIPE_FIRES[2].load(Relaxed);
-        let _s2 = enqueue_on(&q, mk_t2(10), Outs::default());
-        let t1 = Instant::now();
-        assert!(pop_batch_from_queue_cfg(
-            &q,
-            &mut popped,
-            0,
-            192,
-            0,
-            false,
-            6_000,
-            64,
-        ));
-        assert!(t1.elapsed() >= Duration::from_millis(4));
-        assert!(
-            PIPE_FIRES[2].load(Relaxed) > cap_before || !pipe_on(),
-            "idle-gather timeout must attribute to PIPE_FIRES[2] (cap)"
-        );
-        finish_batch_on_queue(&q, 0);
-    }
-
-    #[test]
-    fn t1_idle_and_mixed_gather_caps_and_wakeup_on_busy_drop() {
-        let mk_t1 = |n1: usize, n2: usize| {
-            let mut b = Batch::default();
-            b.n1 = n1;
-            b.kids_len.resize(n2, 4);
-            b.kids_flat.resize(n2 * 4, 0);
-            b
-        };
-
-        // 1. Sub-target pure-T1 with `busy == 0` and empty `t2_jobs` must fire within
-        //    `T1_IDLE_GATHER_CAP_US` (~1.5 ms), NOT sleep for `t1_gather_us = 80 ms`!
-        let q = Arc::new(Queue::default());
-        q.sessions.store(2, Relaxed);
-        let _s1 = enqueue_on(&q, mk_t1(16, 0), Outs::default());
-        let mut popped = Vec::new();
-        let t0 = Instant::now();
-        assert!(pop_batch_from_queue_cfg(
-            &q,
-            &mut popped,
-            0,
-            192,
-            80_000,
-            false,
-            0,
-            0,
-        ));
-        let elapsed = t0.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(25),
-            "idle GPU must cap T1 wait near T1_IDLE_GATHER_CAP_US, not 80ms (elapsed={elapsed:?})"
-        );
-        assert_eq!(popped.len(), 1);
-        assert_eq!(popped[0].batch.n1, 16);
-        finish_batch_on_queue(&q, 0);
-
-        // 2. Un-splittable mixed `(n1 > 0, n2 > 0)` job while `busy == 1` must cap T1 wait
-        //    near `T1_MIXED_GATHER_CAP_US` (~2 ms), waking a parked `t1_waiter` cleanly!
-        q.busy.store(1, Release);
-        let _s2 = enqueue_on(&q, mk_t1(8, 0), Outs::default());
-        let qc = Arc::clone(&q);
-        let waiter = spawn(move || {
-            let t = Instant::now();
-            let mut p = Vec::new();
-            let ok = pop_batch_from_queue_cfg(&qc, &mut p, 0, 192, 80_000, false, 0, 0);
-            (ok, p.len(), t.elapsed())
-        });
-        sleep(Duration::from_millis(3));
-        let _s3 = enqueue_on(&q, mk_t1(4, 12), Outs::default());
-        let (ok, cnt, w_elapsed) = waiter.join().unwrap();
-        assert!(ok && cnt == 2);
-        assert!(
-            w_elapsed < Duration::from_millis(35),
-            "mixed T1+T2 job must tighten parked t1_waiter well below 80ms (elapsed={w_elapsed:?})"
-        );
-        finish_batch_on_queue(&q, 0);
-        q.busy.store(0, Release);
-
-        // 3. `finish_batch_on_queue` dropping `busy` from `1 -> 0` wakes a parked `t1_waiter`
-        //    so it fires immediately on the idle GPU instead of sleeping 80ms.
-        q.busy.store(1, Release);
-        let _s4 = enqueue_on(&q, mk_t1(12, 0), Outs::default());
-        let qc = Arc::clone(&q);
-        let waiter2 = spawn(move || {
-            let t = Instant::now();
-            let mut p = Vec::new();
-            let ok = pop_batch_from_queue_cfg(&qc, &mut p, 0, 192, 80_000, false, 0, 0);
-            (ok, p.len(), t.elapsed())
-        });
-        sleep(Duration::from_millis(4));
-        finish_batch_on_queue(&q, 0);
-        let (ok2, cnt2, w2_elapsed) = waiter2.join().unwrap();
-        assert!(ok2 && cnt2 == 1);
-        assert!(
-            w2_elapsed < Duration::from_millis(35),
-            "busy 1->0 transition must wake parked t1_waiter cleanly (elapsed={w2_elapsed:?})"
-        );
-        finish_batch_on_queue(&q, 0);
-    }
-
-    #[test]
-    fn split_mixed_concurrent_sessions_one_and_two_shutdown_drain() {
-        for sessions in [1usize, 2usize] {
-            let q = Arc::new(Queue::default());
-            q.sessions.store(sessions, Relaxed);
-            q.t1_max_b.store(256, Relaxed);
-            let trunk: Trunk = vec![f16::from_f32(0.5); 4].into();
-
-            // Spawn `sessions` mock runners servicing both T1 and T2 batches cleanly.
-            let mut runners = Vec::new();
-            for _ in 0..sessions {
-                let qc = Arc::clone(&q);
-                runners.push(spawn(move || {
-                    let mut jobs = Vec::new();
-                    while pop_batch_from_queue_cfg(&qc, &mut jobs, 0, 64, 3_000, false, 750, 32) {
-                        let enq0 = qc.enq_rows.load(Relaxed);
-                        for mut j in jobs.drain(..) {
-                            let n1 = j.batch.n1;
-                            let n2 = j.batch.n2();
-                            let nk: usize = j.batch.kids_len.iter().map(|&k| k as usize).sum();
-                            let mut out = Outs::default();
-                            out.v1 = (0..n1).map(|i| 10.0 + i as f32).collect();
-                            out.v2 = (0..n2).map(|i| 20.0 + i as f32).collect();
-                            out.logit = vec![0.5; nk];
-                            out.value = vec![0.25; nk];
-                            out.kids_len = j.batch.kids_len.clone();
-                            j.batch.clear();
-                            out.recycle = Some(j.batch);
-                            j.tx.send(Ok(out));
-                        }
-                        finish_batch_on_queue(&qc, enq0);
-                    }
-                }));
-            }
-
-            // Spawn 6 workers submitting a mix of pure-T1, pure-T2, splittable mixed,
-            // and un-splittable (`TrunkSrc::Row`) mixed batches.
-            let mut workers = Vec::new();
-            for w in 0..6usize {
-                let qc = Arc::clone(&q);
-                let tr = trunk.clone();
-                workers.push(spawn(move || {
-                    for iter in 0..24usize {
-                        match (w + iter) % 4 {
-                            0 => {
-                                // Pure T1
-                                let mut b = Batch::default();
-                                b.n1 = 4;
-                                let s = enqueue_on(&qc, b, Outs::default());
-                                let o = s.recv().unwrap();
-                                assert_eq!(o.v1.len(), 4);
-                                recycle_outs(o);
-                            }
-                            1 => {
-                                // Pure T2
-                                let mut b = Batch::default();
-                                b.trunk = vec![TrunkSrc::Given(tr.clone()); 6];
-                                b.kids_len = vec![2; 6];
-                                b.kids_flat = vec![0; 12];
-                                let s = enqueue_on(&qc, b, Outs::default());
-                                let o = s.recv().unwrap();
-                                assert_eq!(o.v2.len(), 6);
-                                recycle_outs(o);
-                            }
-                            2 => {
-                                // Splittable mixed (`TrunkSrc::Given`)
-                                let mut b = Batch::default();
-                                b.n1 = 3;
-                                b.trunk = vec![TrunkSrc::Given(tr.clone()); 5];
-                                b.kids_len = vec![2; 5];
-                                b.kids_flat = vec![0; 10];
-                                let (t2_b, t2_o) = split_independent_mixed_batch(&mut b)
-                                    .expect("must split independent mixed batch");
-                                let s2 = enqueue_on(&qc, t2_b, t2_o);
-                                let s1 = enqueue_on(&qc, b, Outs::default());
-                                let o2 = s2.recv().unwrap();
-                                let o1 = s1.recv().unwrap();
-                                assert_eq!(o1.v1.len(), 3);
-                                assert_eq!(o2.v2.len(), 5);
-                                recycle_outs(o1);
-                                recycle_outs(o2);
-                            }
-                            _ => {
-                                // Un-splittable mixed (`TrunkSrc::Row`)
-                                let mut b = Batch::default();
-                                b.n1 = 2;
-                                b.trunk = vec![TrunkSrc::Row(0), TrunkSrc::Given(tr.clone())];
-                                b.kids_len = vec![2, 2];
-                                b.kids_flat = vec![0; 4];
-                                assert!(split_independent_mixed_batch(&mut b).is_none());
-                                let s = enqueue_on(&qc, b, Outs::default());
-                                let o = s.recv().unwrap();
-                                assert_eq!(o.v1.len(), 2);
-                                assert_eq!(o.v2.len(), 2);
-                                recycle_outs(o);
-                            }
-                        }
-                    }
-                }));
-            }
-
-            for w in workers {
-                w.join().unwrap();
-            }
-            // Enqueue one trailing sub-target T1 job right before shutdown to verify drain.
-            let mut tail = Batch::default();
-            tail.n1 = 2;
-            let tail_slot = enqueue_on(&q, tail, Outs::default());
-            {
-                let _g = q.q.lock().unwrap();
-                q.closed.store(true, Release);
-            }
-            q.cv.notify_all();
-            let tail_out = tail_slot.recv().unwrap();
-            assert_eq!(tail_out.v1.len(), 2);
-            recycle_outs(tail_out);
-            for r in runners {
-                r.join().unwrap();
-            }
-            let g = q.q.lock().unwrap();
-            assert!(g.is_empty());
-            assert_eq!(g.queued_n1, 0);
-            assert_eq!(g.queued_t1_n2, 0);
-            assert_eq!(g.queued_t2_only, 0);
-            assert_eq!(g.queued_rows, 0);
-        }
     }
 }
 
