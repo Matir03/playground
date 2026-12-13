@@ -8553,7 +8553,7 @@ impl Lattice {
             }
         }
         let (key, st) = self.child_state(p, k)?;
-        let kind = self.classify(&st);
+        let mut kind = self.classify(&st);
         if kind == Kind::Dead {
             if let Some((ctx_id, p_nm)) = p_pcb_info {
                 let exact_infeas = st.stage == Stage::PostCombatBoard
@@ -8578,11 +8578,18 @@ impl Lattice {
         ));
         let pk_opt = PcbNodeKey::from_state(&st, kind, self.use_pcb, self.start_necro_orig);
         let sk_opt = SpellNodeKey::from_state(&st, kind, self.start.base.spells_enabled);
-        let existing = if kind == Kind::Dead {
+        let mut existing = if kind == Kind::Dead {
             None
         } else {
             self.get_joint_node(&key, cs_id, pk_opt.as_ref(), sk_opt.as_ref())
         };
+        if existing == Some(p) {
+            // Defensive DAG self-loop guard (`#377`, `#378` (b), `#379`): never attach `p -> p`!
+            // Turn only this kid edge into a fresh `Kind::Dead` (`no_nogood = true`) node so
+            // parent `p` remains alive via its other kids and `p`'s key is never poisoned.
+            kind = Kind::Dead;
+            existing = None;
+        }
         let id = match existing {
             Some(id) => id,
             None => {
@@ -10298,7 +10305,7 @@ impl Lattice {
         let ChildNode {
             key,
             st,
-            kind,
+            mut kind,
             value,
             terminal,
             pcb_exact_infeas,
@@ -10322,11 +10329,16 @@ impl Lattice {
         ));
         let pk_opt = PcbNodeKey::from_state(&st, kind, self.use_pcb, self.start_necro_orig);
         let sk_opt = SpellNodeKey::from_state(&st, kind, self.start.base.spells_enabled);
-        let existing = if kind == Kind::Dead {
+        let mut existing = if kind == Kind::Dead {
             None
         } else {
             self.get_joint_node(&key, cs_id, pk_opt.as_ref(), sk_opt.as_ref())
         };
+        if existing == Some(p) {
+            // Defensive DAG self-loop guard (`#377`, `#378` (b), `#379`): never attach `p -> p`!
+            kind = Kind::Dead;
+            existing = None;
+        }
         let id = match existing {
             Some(id) => id,
             None => {
@@ -34533,8 +34545,8 @@ mod final_15m_regression_tests {
 
     use super::{
         child_compute, joint_taken_state_key, pcb_kid_matches_key, prep_compute,
-        project_nogood_key_from_fixes, set_spawn_inherit_tl, Cursor, ExpandOut, Key, Kind,
-        Lattice, Need, Rooted, RootedParams, ValueOut, DEATH_CAUSE, FEV, FEV_SOURCE,
+        project_nogood_key_from_fixes, set_spawn_inherit_tl, ChildNode, Cursor, ExpandOut, Key,
+        Kind, Lattice, Need, Rooted, RootedParams, ValueOut, DEATH_CAUSE, FEV, FEV_SOURCE,
         FOLLOW_DIRECT_DP_MAX, FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, NONE, PCB_MONOTONE_PRUNED,
         TDEAD_BIT, TEXP_BIT, TKEPT_BIT, TL_FOLLOW_GIVEUP,
     };
@@ -34551,8 +34563,9 @@ mod final_15m_regression_tests {
     use crate::spells::{SpellId, SpellState, UnitDur, FULL_46_SPELL_MASK};
     use crate::steps::{
         set_lazy_witness_test_override, take_undecided, tl_exact_sat_fallback_count,
-        tl_finish_moves_fail_count, Stage, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE,
-        PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
+        tl_finish_moves_fail_count, PooledState, Stage, StepState, CS_DISP_BASE_CHOICE,
+        CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
+        SETTLE_SKIP_OR_RANDOM_CHOICE,
     };
     use crate::terrain_solve::clear_mask_state;
     use crate::turn::{
@@ -37516,6 +37529,131 @@ mod final_15m_regression_tests {
         assert!(
             !lat.nodes[0].kids[stay_k].dead,
             "legal W5 stay kid must remain alive"
+        );
+    }
+
+    /// Regression for `#376`/`#377`/`#378`/`#379` (`Stage::CombatSpells` self-loop elimination):
+    /// 1. On the exact `Trap` + undamaged `def=2` Skeleton + `def=4` Ghost `Stage::CombatSpells`
+    ///    board, materializing EVERY kid produces 0 self-loops (`kid.node != p`) and `0` errors.
+    /// 2. Both `make_child` (when an injected invalid `CombatSpells` disp kid fails to apply) and
+    ///    `child_done` (when a synthetic `ChildNode` carries an identical key/state to parent `p`)
+    ///    drop ONLY that kid edge (`no_nogood = true`), keeping parent `p` alive with `0` self-loops
+    ///    and never recording `p`'s key in `nogoods`.
+    #[test]
+    fn combat_spells_trap_zero_self_loops_and_make_child_child_done_guard() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        let mut base = MinionsState::with_bid(0);
+        base.spells_enabled = true;
+        base.water = 0;
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.phase = PHASE_ATTACK;
+        base.side = 0;
+        base.turn = 4;
+        base.spawn_locked = true;
+        base.necros = [NECRO_BASIC, NECRO_BASIC];
+        base.money = [0, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 0x9004_0001);
+        sp.mana = 3;
+        sp.cold_mut().hands[0][SpellId::Trap.index()] = 1;
+        base.spells = Some(Box::new(sp));
+        let f_z = idx(3, 3);
+        let e_sk = idx(3, 4);
+        let e_gh = idx(2, 3);
+        base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[f_z as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[e_sk as usize] = encode_cell(1, Unit::SKELETON);
+        base.cells[e_gh as usize] = encode_cell(1, Unit::GHOST);
+        base.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let mut st = StepState::begin(&base, 0);
+        while st.stage == Stage::Fates {
+            st = st.child(TARGET_STAY);
+        }
+        while st.stage == Stage::Moves {
+            st = st.child(0);
+        }
+        assert_eq!(st.stage, Stage::CombatSpells);
+
+        let mut lat = Lattice::new(st).unwrap();
+        assert!(lat.prepare(0).unwrap());
+        let nk = lat.nodes[0].kids.len();
+        assert!(nk >= 2);
+        // 1. Every prepared kid of `Stage::CombatSpells` must materialize cleanly with 0 self-loops!
+        for k in 0..nk {
+            let cid = lat.child(0, k).unwrap();
+            assert_ne!(cid, 0, "CombatSpells kid {k} must never self-loop to parent 0");
+            assert_ne!(
+                lat.nodes[cid as usize].kind,
+                Kind::Dead,
+                "prepared CombatSpells kid {k} must not be dead"
+            );
+        }
+
+        // 2. Inject an unapplicable `CombatSpells` disp kid on `e_sk` and test `make_child` directly:
+        //    only that kid edge is dropped, parent 0 stays alive, 0 self-loops, 0 nogoods!
+        let mut lat2 = Lattice::new(lat.start.clone()).unwrap();
+        assert!(lat2.prepare(0).unwrap());
+        let bad_k = offset_index(e_sk, idx(3, 5)).expect("adj offset");
+        let mut bogus_kid = lat2.nodes[0].kids[0];
+        bogus_kid.choice = CS_DISP_BASE_CHOICE + bad_k;
+        bogus_kid.cell = e_sk;
+        bogus_kid.node = NONE;
+        bogus_kid.dead = false;
+        let bogus_idx = lat2.nodes[0].kids.len();
+        lat2.nodes[0].kids.push(&mut lat2.arena, bogus_kid);
+        let ng0 = lat2.nogoods.len();
+        let cid_bad = lat2.child(0, bogus_idx).unwrap();
+        assert_ne!(cid_bad, 0, "make_child must never return self-loop parent 0");
+        assert!(
+            lat2.nodes[0].kids[bogus_idx].dead,
+            "make_child must drop only the invalid/self-loop kid edge"
+        );
+        assert_eq!(
+            lat2.nodes[0].kind,
+            Kind::Inner,
+            "parent 0 must remain alive via its other kids"
+        );
+        assert_eq!(
+            lat2.nogoods.len(),
+            ng0,
+            "self-loop/invalid kid drop must never poison nogoods with parent 0's key"
+        );
+
+        // 3. Test `child_done` synthetic self-loop guard (`existing == Some(p)`):
+        //    feeding a `ChildNode` with the EXACT `(key, state)` of parent 0 must drop ONLY that
+        //    kid edge (with `no_nogood = true`), never attach `0 -> 0`, and keep parent 0 alive!
+        let sync_idx = lat2.nodes[0].kids.len();
+        lat2.nodes[0].kids.push(&mut lat2.arena, bogus_kid);
+        let self_cn = ChildNode {
+            key: lat2.nodes[0].key,
+            st: PooledState::new(lat2.nodes[0].state().clone()),
+            kind: Kind::Inner,
+            value: None,
+            terminal: false,
+            pcb_exact_infeas: false,
+            parent_pcb_ctx_id: 0,
+            parent_pcb_necro_move: NO_MOVE,
+        };
+        lat2.child_done(0, sync_idx as u16, Ok(self_cn)).unwrap();
+        let linked = lat2.nodes[0].kids[sync_idx].node;
+        assert_ne!(linked, 0, "child_done must never attach self-loop 0 -> 0");
+        assert!(
+            lat2.nodes[0].kids[sync_idx].dead,
+            "child_done self-loop guard must drop only the self-loop kid edge"
+        );
+        assert_eq!(
+            lat2.nodes[0].kind,
+            Kind::Inner,
+            "child_done self-loop guard must keep parent 0 alive"
+        );
+        assert_eq!(
+            lat2.nogoods.len(),
+            ng0,
+            "child_done self-loop guard must never record parent 0's key as a nogood"
         );
     }
 }
