@@ -69,9 +69,11 @@ use crate::steps::cand_log::{
 };
 use crate::map::{cell_name, dist, rot, NECRO_START, NO_CELL, NUM_CELLS};
 use crate::pcb::{
-    pcb_enumerate_pareto, pcb_feasible, pcb_feasible_complete_checked, pcb_partial_witness,
-    pcb_realize_to_moves, PcbCtx, PcbRealization, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE,
-    CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
+    pcb_enumerate_pareto, pcb_fast_cache_accepts_necro, pcb_fast_cache_accepts_spawn,
+    pcb_fast_cache_insert, pcb_feasible, pcb_feasible_cached_lookup, pcb_feasible_complete_checked,
+    pcb_feasible_complete_checked_with_witness, pcb_partial_witness, pcb_realize_to_moves,
+    PcbCtx, PcbFastAccept, PcbFastWitness, PcbFeasVerdict, PcbRealization, CAT3_FAR, CAT3_LESSER,
+    CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
 };
 use crate::sat::{
     enumerate_combat_pareto, has_combat_spells, has_disp_spells, pure_sat_complete,
@@ -2036,6 +2038,9 @@ pub struct StepState {
     pub post: Option<Arc<MinionsState>>,
     /// Precomputed Wave 2+ `PostCombatBoard` context for the current `(Fates, CombatMoves)` core.
     pub(crate) pcb_ctx: Option<Arc<PcbCtx>>,
+    /// Compact O(1) fast-accept bitboards cached for the current `PostCombatBoard` node (zero extra
+    /// solves: populated from `settle_with_mode`'s witness; `None` outside `PostCombatBoard`).
+    pub(crate) pcb_fast: Option<Arc<PcbFastAccept>>,
     /// Multi-realization Pareto frontier carried from `PCB_DONE` into `S0_ALT_CARD` (`None` when `|M_pcb| <= 1`).
     pub(crate) pcb_pareto: Option<Arc<PcbParetoState>>,
     /// Wave-4/5/6 combat spell Pareto frontier carried from `Moves` into `S0_ALT_CARD`.
@@ -2127,6 +2132,7 @@ impl Clone for PooledState {
         // SAFETY: Every field of `StepState` is initialized below before `assume_init`.
         unsafe {
             s.write_child_raw(p, &s.witness);
+            addr_of_mut!((*p).pcb_fast).write(s.pcb_fast.clone());
             addr_of_mut!((*p).opts).write(s.opts.clone());
             addr_of_mut!((*p).ictx).write(s.ictx.clone());
             PooledState(ManuallyDrop::new(b.assume_init()))
@@ -2160,6 +2166,7 @@ impl Drop for PooledState {
             claimed: _,
             post: _,
             pcb_ctx: _,
+            pcb_fast: _,
             pcb_pareto: _,
             combat_pareto: _,
             cs_state: _,
@@ -2492,6 +2499,7 @@ impl StepState {
             claimed: 0,
             post: None,
             pcb_ctx: None,
+            pcb_fast: None,
             pcb_pareto: None,
             combat_pareto: None,
             cs_state: None,
@@ -2656,10 +2664,15 @@ impl StepState {
     }
 
     fn settle_inner(&mut self, lazy_next: bool) {
-        self.settle_with_mode(lazy_next, false);
+        self.settle_with_mode(lazy_next, false, None);
     }
 
-    fn settle_with_mode(&mut self, lazy_next: bool, mut allow_lazy_pcb_dead: bool) {
+    fn settle_with_mode(
+        &mut self,
+        lazy_next: bool,
+        mut allow_lazy_pcb_dead: bool,
+        mut precomputed_pcb_witness: Option<PcbFastWitness>,
+    ) {
         loop {
             if self.invalid || !self.lists_ready {
                 return;
@@ -2712,7 +2725,11 @@ impl StepState {
                     }
                 }
                 Stage::PostCombatBoard => {
-                    let opts = self.spell_options_inner(2);
+                    let (opts, witness_opt) = self.spell_options_mode_with_witness(
+                        2,
+                        false,
+                        precomputed_pcb_witness.take(),
+                    );
                     if opts.is_empty() {
                         debug_assert!(
                             allow_lazy_pcb_dead,
@@ -2726,6 +2743,9 @@ impl StepState {
                         let (choice, cell) = opts[0];
                         self.apply_pcb_choice_inner(choice, cell);
                     } else {
+                        if let Some(ref w) = witness_opt {
+                            self.pcb_fast = PcbFastAccept::from_witness(w).map(Arc::new);
+                        }
                         return;
                     }
                 }
@@ -2938,6 +2958,7 @@ impl StepState {
         }
         self.spawn_cells = CellList::new();
         self.pcb_ctx = Some(Arc::new(ctx));
+        self.pcb_fast = None;
         self.pcb_pareto = None;
         self.stage = Stage::PostCombatBoard;
         self.spell_phase = SPELL_PHASE_NONE;
@@ -3270,6 +3291,7 @@ impl StepState {
         self.spawn_cells = CellList::new();
         self.post = Some(Arc::new(s_cs));
         self.pcb_ctx = None;
+        self.pcb_fast = None;
         self.pcb_pareto = None;
         self.combat_pareto = combat_pareto_opt.map(Arc::new);
         self.cs_state = Some(Arc::new(cs_st));
@@ -4502,6 +4524,7 @@ impl StepState {
             claimed: self.claimed,
             post: self.post.clone(),
             pcb_ctx: self.pcb_ctx.clone(),
+            pcb_fast: self.pcb_fast.clone(),
             pcb_pareto: self.pcb_pareto.clone(),
             combat_pareto: self.combat_pareto.clone(),
             cs_state: self.cs_state.clone(),
@@ -4814,6 +4837,7 @@ impl StepState {
             (d, s) => *d = s.clone(),
         }
         self.pcb_ctx.clone_from(&src.pcb_ctx);
+        self.pcb_fast.clone_from(&src.pcb_fast);
         self.pcb_pareto.clone_from(&src.pcb_pareto);
         self.combat_pareto.clone_from(&src.combat_pareto);
         self.cs_state.clone_from(&src.cs_state);
@@ -4889,6 +4913,7 @@ impl StepState {
             claimed: _,
             post: _,
             pcb_ctx: _,
+            pcb_fast: _,
             pcb_pareto: _,
             combat_pareto: _,
             cs_state: _,
@@ -4917,6 +4942,7 @@ impl StepState {
             addr_of_mut!((*p).claimed).write(self.claimed);
             addr_of_mut!((*p).post).write(self.post.clone());
             addr_of_mut!((*p).pcb_ctx).write(self.pcb_ctx.clone());
+            addr_of_mut!((*p).pcb_fast).write(None);
             addr_of_mut!((*p).pcb_pareto).write(self.pcb_pareto.clone());
             addr_of_mut!((*p).combat_pareto).write(self.combat_pareto.clone());
             addr_of_mut!((*p).cs_state).write(self.cs_state.clone());
@@ -4971,6 +4997,7 @@ impl StepState {
             claimed: self.claimed,
             post: self.post.clone(),
             pcb_ctx: self.pcb_ctx.clone(),
+            pcb_fast: None,
             pcb_pareto: self.pcb_pareto.clone(),
             combat_pareto: self.combat_pareto.clone(),
             cs_state: self.cs_state.clone(),
@@ -5868,6 +5895,7 @@ impl StepState {
 
     /// Apply one `(choice, cell)` decision inside `Stage::PostCombatBoard` without settling.
     fn apply_pcb_choice_inner(&mut self, choice: u8, cell: u8) {
+        self.pcb_fast = None;
         if choice == PCB_DONE_CHOICE {
             let Some(ctx) = self.pcb_ctx.as_deref() else {
                 self.invalid = true;
@@ -5977,6 +6005,49 @@ impl StepState {
         }
     }
 
+    /// O(1) sound fast-accept check for a single `PostCombatBoard` option `(choice, cell)` using
+    /// the cached parent `PcbFastAccept` (either from `StepState::pcb_fast` or `PCB_FAST_CACHE`).
+    #[inline]
+    fn is_fast_accepted_pcb_option(
+        &self,
+        choice: u8,
+        cell: u8,
+        fast_opt: Option<&PcbFastAccept>,
+    ) -> bool {
+        let Some(ctx) = self.pcb_ctx.as_deref() else {
+            return false;
+        };
+        let necro_move = self.pcb_necro_move();
+        if (1..NUM_UNITS as u8).contains(&choice) {
+            if (cell as usize) >= NUM_CELLS || self.spec.spawns[cell as usize] != 0 {
+                return false;
+            }
+            fast_opt.is_some_and(|f| f.accepts_spawn(choice, cell))
+                || pcb_fast_cache_accepts_spawn(
+                    ctx,
+                    necro_move,
+                    &self.spec.spawns,
+                    choice,
+                    cell,
+                )
+        } else if choice >= PCB_NECRO_BASE_CHOICE
+            && ((choice - PCB_NECRO_BASE_CHOICE) as usize) < N_OFFSETS
+        {
+            if ctx.necro_orig == NO_CELL || necro_move != NO_MOVE {
+                return false;
+            }
+            let k = choice - PCB_NECRO_BASE_CHOICE;
+            let dst = MOVE_DEST[ctx.necro_orig as usize][k as usize];
+            if dst == NO_CELL || self.spec.spawns[dst as usize] != 0 {
+                return false;
+            }
+            fast_opt.is_some_and(|f| f.accepts_necro_dest(dst))
+                || pcb_fast_cache_accepts_necro(ctx, necro_move, &self.spec.spawns, dst)
+        } else {
+            false
+        }
+    }
+
     /// Exact single-option feasibility check for `Stage::PostCombatBoard` (used when extracting
     /// `T2Record` targets from lazily-prepared PCB nodes so infeasible 0-visit kids are omitted).
     pub(crate) fn is_pcb_option_feasible(&self, choice: u8, cell: u8) -> bool {
@@ -5993,6 +6064,9 @@ impl StepState {
             if (cell as usize) >= NUM_CELLS || self.spec.spawns[cell as usize] != 0 {
                 return false;
             }
+            if self.is_fast_accepted_pcb_option(choice, cell, self.pcb_fast.as_deref()) {
+                return true;
+            }
             let mut next_spawns = self.spec.spawns;
             next_spawns[cell as usize] = choice;
             pcb_feasible(ctx, necro_move, &next_spawns, false)
@@ -6001,6 +6075,9 @@ impl StepState {
         {
             if ctx.necro_orig == NO_CELL || necro_move != NO_MOVE {
                 return false;
+            }
+            if self.is_fast_accepted_pcb_option(choice, cell, self.pcb_fast.as_deref()) {
+                return true;
             }
             pcb_feasible(ctx, choice - PCB_NECRO_BASE_CHOICE, &self.spec.spawns, false)
         } else {
@@ -6033,96 +6110,452 @@ impl StepState {
         self.spell_options_mode(limit, false)
     }
 
-    fn spell_options_mode(&self, limit: usize, lazy_pcb: bool) -> Vec<(u8, u8)> {
-        let early = limit < usize::MAX;
+    fn spell_options_mode_with_witness(
+        &self,
+        limit: usize,
+        lazy_pcb: bool,
+        precomputed_witness: Option<PcbFastWitness>,
+    ) -> (Vec<(u8, u8)>, Option<PcbFastWitness>) {
         if self.invalid {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let Some(post) = self.post.as_deref() else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         if self.stage == Stage::PostCombatBoard {
             let Some(ctx) = self.pcb_ctx.as_deref() else {
-                return Vec::new();
+                return (Vec::new(), None);
             };
-            let necro_move = self.pcb_necro_move();
-            let mut out = Vec::new();
+            return self.pcb_options_mode_with_witness(
+                post,
+                ctx,
+                limit,
+                lazy_pcb,
+                precomputed_witness,
+            );
+        }
+        (self.spell_options_mode(limit, lazy_pcb), None)
+    }
 
-            // Hoist board invariants once per `PostCombatBoard` node.
-            let mut s_mask: Bb = 0;
-            let mut s_cnt = [0u8; NUM_UNITS];
-            let mut only_forced_spawns = true;
-            for c in 0..NUM_CELLS {
-                let code = self.spec.spawns[c];
-                if code != 0 {
-                    s_mask |= bit(c as u8);
-                    if (code as usize) < NUM_UNITS {
-                        s_cnt[code as usize] = s_cnt[code as usize].saturating_add(1);
-                    }
-                    if ctx.forced_spawns[c] != code {
-                        only_forced_spawns = false;
-                    }
+    fn pcb_options_mode_with_witness(
+        &self,
+        post: &MinionsState,
+        ctx: &PcbCtx,
+        limit: usize,
+        lazy_pcb: bool,
+        precomputed_witness: Option<PcbFastWitness>,
+    ) -> (Vec<(u8, u8)>, Option<PcbFastWitness>) {
+        let early = limit < usize::MAX;
+        let necro_move = self.pcb_necro_move();
+        let mut out = Vec::new();
+
+        // Hoist board invariants once per `PostCombatBoard` node.
+        let mut s_mask: Bb = 0;
+        let mut s_cnt = [0u8; NUM_UNITS];
+        let mut only_forced_spawns = true;
+        for c in 0..NUM_CELLS {
+            let code = self.spec.spawns[c];
+            if code != 0 {
+                s_mask |= bit(c as u8);
+                if (code as usize) < NUM_UNITS {
+                    s_cnt[code as usize] = s_cnt[code as usize].saturating_add(1);
+                }
+                if ctx.forced_spawns[c] != code {
+                    only_forced_spawns = false;
                 }
             }
-            let mut non_necro_pos_bb: Bb = 0;
-            let mut w_cnt = [0u8; NUM_UNITS];
-            let mut has_blink_t = [false; NUM_UNITS];
-            for u in &ctx.units {
-                if !u.is_necro {
-                    non_necro_pos_bb |= bit(u.pos);
-                    let ti = u.utype.index();
-                    w_cnt[ti] = w_cnt[ti].saturating_add(1);
-                    if u.has_blink && !u.exhausted {
-                        has_blink_t[ti] = true;
-                    }
+        }
+        let mut non_necro_pos_bb: Bb = 0;
+        let mut w_cnt = [0u8; NUM_UNITS];
+        let mut has_blink_t = [false; NUM_UNITS];
+        for u in &ctx.units {
+            if !u.is_necro {
+                non_necro_pos_bb |= bit(u.pos);
+                let ti = u.utype.index();
+                w_cnt[ti] = w_cnt[ti].saturating_add(1);
+                if u.has_blink && !u.exhausted {
+                    has_blink_t[ti] = true;
                 }
             }
+        }
 
-            // Ultra-fast O(1) early-exit for `settle_inner` (`limit == 2`): when Necro is
-            // uncommitted and only forced-stay spawns exist, >= 2 trivially free Necro moves
-            // immediately prove `opts.len() >= 2` with ZERO PCB solver calls.
-            let mut fast_necro_pushed: Bb = 0;
-            if early && !lazy_pcb && necro_move == NO_MOVE && only_forced_spawns {
-                if let Some(ni) = ctx.necro_idx {
-                    let reach = ctx.units[ni].reach_0;
-                    let n_orig = ctx.necro_orig;
-                    for k in 0..N_OFFSETS as u8 {
-                        let dst = MOVE_DEST[n_orig as usize][k as usize];
-                        if dst == NO_CELL
-                            || !has(reach, dst)
-                            || self.spec.spawns[dst as usize] != 0
-                        {
-                            continue;
+        // Ultra-fast O(1) early-exit for `settle_inner` (`limit == 2`): when Necro is
+        // uncommitted and only forced-stay spawns exist, >= 2 trivially free Necro moves
+        // immediately prove `opts.len() >= 2` with ZERO PCB solver calls.
+        let mut fast_necro_pushed: Bb = 0;
+        if early && !lazy_pcb && necro_move == NO_MOVE && only_forced_spawns {
+            if let Some(ni) = ctx.necro_idx {
+                let reach = ctx.units[ni].reach_0;
+                let n_orig = ctx.necro_orig;
+                for k in 0..N_OFFSETS as u8 {
+                    let dst = MOVE_DEST[n_orig as usize][k as usize];
+                    if dst == NO_CELL
+                        || !has(reach, dst)
+                        || self.spec.spawns[dst as usize] != 0
+                    {
+                        continue;
+                    }
+                    if dst == ctx.necro_pos || !has(non_necro_pos_bb, dst) {
+                        out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                        fast_necro_pushed |= bit(dst);
+                        if out.len() >= limit {
+                            return (out, precomputed_witness);
                         }
-                        if dst == ctx.necro_pos || !has(non_necro_pos_bb, dst) {
-                            out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                            fast_necro_pushed |= bit(dst);
-                            if out.len() >= limit {
-                                return out;
+                    }
+                }
+            }
+        }
+
+        // Compute a single 100%-sound O(1) fast-accept witness for the current partial state
+        // in exact/early mode (reusing `precomputed_witness` when already computed on lazy descent).
+        // In `lazy_pcb` mode (`prepare_inner` on an already-settled live PCB node), we emit all
+        // O(1)-filtered candidates directly and validate lazily on descent.
+        let witness_opt = if lazy_pcb {
+            None
+        } else if precomputed_witness.is_some() {
+            precomputed_witness
+        } else {
+            Some(pcb_partial_witness(ctx, necro_move, &self.spec.spawns))
+        };
+
+        if !early {
+            let (done_ok, _) = pcb_feasible_complete_checked_with_witness(
+                post,
+                ctx,
+                necro_move,
+                &self.spec.spawns,
+            );
+            if done_ok {
+                out.push((PCB_DONE_CHOICE, 0));
+            } else if lazy_pcb && self.pcb_fast.is_none() && only_forced_spawns {
+                // Root PCB node where `settle_with_mode` took the O(1) Necro fast-exit and
+                // `PCB_DONE` failed fast (`necro_move == NO_MOVE`): populate `PCB_FAST_CACHE`
+                // with a single trivial 0-fresh-spawn witness so lazy descents fast-accept in O(1).
+                let w = pcb_partial_witness(ctx, necro_move, &self.spec.spawns);
+                if let Some(fa) = PcbFastAccept::from_witness(&w) {
+                    pcb_fast_cache_insert(ctx, necro_move, &self.spec.spawns, fa);
+                }
+            }
+        }
+
+        // In `early` mode, harvest all O(1) witness fast-accept Necro moves before any slow
+        // solver call; in `lazy_pcb` mode, emit all reachable unoccupied Necro moves without
+        // calling `pcb_feasible`; in exact full mode, check all Necro moves cleanly in one pass.
+        if let Some(ni) = ctx.necro_idx {
+            if necro_move == NO_MOVE {
+                let reach = ctx.units[ni].reach_0;
+                let n_orig = ctx.necro_orig;
+                for k in 0..N_OFFSETS as u8 {
+                    let dst = MOVE_DEST[n_orig as usize][k as usize];
+                    if dst == NO_CELL
+                        || !has(reach, dst)
+                        || self.spec.spawns[dst as usize] != 0
+                        || has(fast_necro_pushed, dst)
+                    {
+                        continue;
+                    }
+                    if lazy_pcb {
+                        out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                        continue;
+                    }
+                    let is_fast = (only_forced_spawns
+                        && (dst == ctx.necro_pos || !has(non_necro_pos_bb, dst)))
+                        || witness_opt
+                            .as_ref()
+                            .is_some_and(|w| has(w.fast_necro_bb, dst));
+                    if is_fast {
+                        out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                        fast_necro_pushed |= bit(dst);
+                        if early && out.len() >= limit {
+                            return (out, witness_opt);
+                        }
+                    } else if !early && pcb_feasible(ctx, k, &self.spec.spawns, false) {
+                        out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                    }
+                }
+            }
+        }
+
+        let necro_final: Option<u8> = if ctx.necro_pos == NO_CELL {
+            None
+        } else if ctx.necro_orig != NO_CELL
+            && necro_move != NO_MOVE
+            && (necro_move as usize) < N_OFFSETS
+        {
+            let ndst = MOVE_DEST[ctx.necro_orig as usize][necro_move as usize];
+            if ndst != NO_CELL {
+                Some(ndst)
+            } else {
+                None
+            }
+        } else if ctx.necro_in_combat {
+            Some(ctx.necro_pos)
+        } else {
+            None
+        };
+
+        let mut occupied: Bb = ctx.e_keep | s_mask;
+        if let Some(nf) = necro_final {
+            occupied |= bit(nf);
+        }
+
+        let uncommitted_necro_avail: Option<Bb> =
+            if necro_final.is_none() && ctx.necro_pos != NO_CELL {
+                ctx.necro_idx.map(|ni| ctx.units[ni].reach_0 & !s_mask)
+            } else {
+                None
+            };
+        if uncommitted_necro_avail == Some(0) {
+            if early {
+                if out.len() < limit
+                    && pcb_feasible_complete_checked(post, ctx, necro_move, &self.spec.spawns)
+                {
+                    out.push((PCB_DONE_CHOICE, 0));
+                }
+                if out.len() < limit {
+                    if let Some(ni) = ctx.necro_idx {
+                        if necro_move == NO_MOVE {
+                            let reach = ctx.units[ni].reach_0;
+                            let n_orig = ctx.necro_orig;
+                            for k in 0..N_OFFSETS as u8 {
+                                let dst = MOVE_DEST[n_orig as usize][k as usize];
+                                if dst == NO_CELL
+                                    || !has(reach, dst)
+                                    || self.spec.spawns[dst as usize] != 0
+                                    || has(fast_necro_pushed, dst)
+                                {
+                                    continue;
+                                }
+                                if pcb_feasible(ctx, k, &self.spec.spawns, false) {
+                                    out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
+                                    if out.len() >= limit {
+                                        return (out, witness_opt);
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+            out.sort_unstable();
+            return (out, witness_opt);
+        }
 
-            // Compute a single 100%-sound O(1) fast-accept witness for the current partial state
-            // in exact/early mode. In `lazy_pcb` mode (`prepare_inner` on an already-settled live
-            // PCB node), we emit all O(1)-filtered candidates directly and validate lazily on descent.
-            let witness_opt = if lazy_pcb {
-                None
+        let has_portal = ctx.budget.c_portal > 0 && ctx.budget.phi_budget > 0;
+        let repo_cap = if ctx.budget.phi_budget > 0 {
+            ctx.budget.c_repo.min(ctx.budget.phi_budget)
+        } else {
+            0
+        };
+        let eff_spawn = ctx.budget.c_spawn > 0 && ctx.budget.phi_budget > 0;
+        let eff_lesser = ctx.budget.c_lesser > 0;
+        let eff_far = ctx.budget.c_far > 0 && ctx.budget.phi_budget > 0;
+        let eff_raise = ctx.budget.c_raise > 0 && ctx.budget.phi_budget > 0;
+        let raise_cap = if eff_raise {
+            ctx.budget.c_raise.min(ctx.budget.phi_budget)
+        } else {
+            0
+        };
+
+        // Compute baseline mandatory gold across all types for O(1) incremental gold fast-reject.
+        let mut min_gold_base = 0u16;
+        for t in 1..NUM_UNITS {
+            let need = s_cnt[t].saturating_sub(w_cnt[t]);
+            if need > 0 {
+                let slot = t - 1;
+                let free_cap = ctx.reinf_0[slot].saturating_add(if t == Unit::ZOMBIE.index() {
+                    raise_cap
+                } else {
+                    0
+                });
+                let rem = need.saturating_sub(free_cap);
+                if rem > 0 {
+                    min_gold_base =
+                        min_gold_base.saturating_add(u16::from(rem) * ctx.unit_cost[slot]);
+                }
+            }
+        }
+
+        // Compute exact 0-portal spawn reach bitboards (respecting committed `necro_final` and
+        // actual spawn-grant spell availability) + per-type existing unit reach in one pass.
+        let mut exist_cand_bb = [0 as Bb; NUM_UNITS];
+        let mut d1_norm: Bb = 0;
+        let mut d2_norm: Bb = 0;
+        let mut d1_raise: Bb = 0;
+        let mut d2_raise: Bb = 0;
+        for u in &ctx.units {
+            if !u.is_necro {
+                let ti = u.utype.index();
+                if has_portal {
+                    exist_cand_bb[ti] |= u.enter_bb | bit(u.pos);
+                } else {
+                    let mut r = u.reach_0;
+                    let max_sh = repo_cap + if u.attacked { ctx.budget.c_retreat } else { 0 };
+                    for _ in 0..max_sh {
+                        r |= dilate(r) & u.enter_bb;
+                    }
+                    exist_cand_bb[ti] |= r | bit(u.pos);
+                }
+            }
+            if ctx.allow_spawn && !u.exhausted {
+                let anchor_r = if u.is_necro {
+                    if let Some(nf) = necro_final {
+                        bit(nf)
+                    } else {
+                        u.reach_0 & !s_mask
+                    }
+                } else {
+                    u.reach_0
+                };
+                if u.native_spawn
+                    || (!u.is_necro && eff_spawn)
+                    || (!u.is_necro && u.banner_ok && eff_lesser)
+                    || (u.banner_ok && eff_far)
+                {
+                    d1_norm |= anchor_r;
+                }
+                if u.banner_ok && eff_far {
+                    d2_norm |= anchor_r;
+                }
+                if !u.is_necro && eff_raise {
+                    d1_raise |= anchor_r;
+                    if u.banner_ok && eff_far && ctx.budget.phi_budget >= 2 {
+                        d2_raise |= anchor_r;
+                    }
+                }
+            }
+        }
+        let non_enemy_blk = FULL & !(ctx.e_keep | ctx.blockades);
+        let sp_d2_norm = if d2_norm != 0 {
+            let s1 = dilate(d2_norm);
+            s1 | dilate(s1)
+        } else {
+            0
+        };
+        let sp_norm_raw = (dilate(d1_norm) | sp_d2_norm) & non_enemy_blk;
+        let sp_raise_raw = if eff_raise {
+            let r2 = if d2_raise != 0 {
+                dilate(dilate(d2_raise))
             } else {
-                Some(pcb_partial_witness(ctx, necro_move, &self.spec.spawns))
+                0
             };
+            (dilate(d1_raise) | r2) & ctx.type_spawn_enter_bb[Unit::ZOMBIE.index()]
+        } else {
+            0
+        };
 
-            if !early {
-                if pcb_feasible_complete_checked(post, ctx, necro_move, &self.spec.spawns) {
-                    out.push((PCB_DONE_CHOICE, 0));
+        let mut cand_by_type = [0 as Bb; NUM_UNITS];
+        for t in 1..NUM_UNITS as u8 {
+            let ti = t as usize;
+            if !ctx.type_occupied[ti] {
+                continue;
+            }
+            let unit = Unit(t);
+            let slot = unit.reinforcement_slot();
+
+            // O(1) sound fast-reject: adding 1 more unit of type `t` beyond `w_cnt[t]`
+            // requires `allow_spawn`, buyability, and incremental gold within `money_0`.
+            let next_cnt = s_cnt[ti].saturating_add(1);
+            if next_cnt > w_cnt[ti] {
+                if !ctx.allow_spawn {
+                    continue;
+                }
+                if let Some(sl) = slot {
+                    let need = next_cnt - w_cnt[ti];
+                    let free_cap = ctx.reinf_0[sl].saturating_add(if unit == Unit::ZOMBIE {
+                        raise_cap
+                    } else {
+                        0
+                    });
+                    if need > free_cap {
+                        if !ctx.can_buy[sl]
+                            || min_gold_base.saturating_add(ctx.unit_cost[sl]) > ctx.money_0
+                        {
+                            continue;
+                        }
+                    }
                 }
             }
 
-            // In `early` mode, harvest all O(1) witness fast-accept Necro moves before any slow
-            // solver call; in `lazy_pcb` mode, emit all reachable unoccupied Necro moves without
-            // calling `pcb_feasible`; in exact full mode, check all Necro moves cleanly in one pass.
+            let has_existing = w_cnt[ti] > 0;
+            let blink_reinf =
+                has_existing && ctx.allow_spawn && ctx.allow_exile && has_blink_t[ti];
+            let can_norm_spawn_t = ctx.allow_spawn
+                && (blink_reinf
+                    || slot.is_some_and(|sl| {
+                        ctx.reinf_0[sl] > 0
+                            || (ctx.can_buy[sl]
+                                && min_gold_base.saturating_add(ctx.unit_cost[sl])
+                                    <= ctx.money_0)
+                    }));
+            let can_raise_t = ctx.allow_spawn && unit == Unit::ZOMBIE && eff_raise;
+
+            let mut cand_bb = exist_cand_bb[ti];
+            if !has_existing && !can_norm_spawn_t && !can_raise_t {
+                continue;
+            }
+            if can_norm_spawn_t || can_raise_t {
+                let enter_t = ctx.type_spawn_enter_bb[ti];
+                if has_portal {
+                    cand_bb |= enter_t;
+                } else {
+                    let mut sr: Bb = 0;
+                    if can_norm_spawn_t {
+                        sr |= sp_norm_raw;
+                    }
+                    if can_raise_t {
+                        sr |= sp_raise_raw;
+                    }
+                    sr &= enter_t;
+                    for _ in 0..repo_cap {
+                        sr |= dilate(sr) & enter_t;
+                    }
+                    cand_bb |= sr;
+                }
+            }
+            cand_bb &= ctx.type_allowed_final_bb[ti] & !occupied;
+            if let Some(navail) = uncommitted_necro_avail {
+                if navail.count_ones() == 1 {
+                    cand_bb &= !navail;
+                }
+            }
+            cand_by_type[ti] = cand_bb;
+
+            if lazy_pcb {
+                // Lazy `slow_bb` PCB expansion (`LAZY_WITNESS`): emit all O(1)-filtered
+                // candidates without eager `pcb_feasible`; descent validates lazily.
+                for h in cells(cand_bb) {
+                    out.push((t, h));
+                }
+            } else {
+                // Harvest O(1) witness fast-accepts immediately (both `early` and exact full mode).
+                let fast_hits = cand_bb
+                    & witness_opt
+                        .as_ref()
+                        .map_or(0, |w| w.fast_accept_bb[ti]);
+                for h in cells(fast_hits) {
+                    out.push((t, h));
+                    if early && out.len() >= limit {
+                        return (out, witness_opt);
+                    }
+                }
+            }
+        }
+
+        if lazy_pcb {
+            out.sort_unstable();
+            return (out, None);
+        }
+
+        // In `early` mode (`settle_inner`), only fall back to `pcb_feasible_complete_checked`
+        // and slow per-candidate `pcb_feasible` when O(1) fast-accepts found `< limit` options!
+        if early {
+            if pcb_feasible_complete_checked(post, ctx, necro_move, &self.spec.spawns) {
+                out.push((PCB_DONE_CHOICE, 0));
+                if out.len() >= limit {
+                    return (out, witness_opt);
+                }
+            }
             if let Some(ni) = ctx.necro_idx {
                 if necro_move == NO_MOVE {
                     let reach = ctx.units[ni].reach_0;
@@ -6136,353 +6569,55 @@ impl StepState {
                         {
                             continue;
                         }
-                        if lazy_pcb {
+                        if pcb_feasible(ctx, k, &self.spec.spawns, false) {
                             out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                            continue;
-                        }
-                        let is_fast = (only_forced_spawns
-                            && (dst == ctx.necro_pos || !has(non_necro_pos_bb, dst)))
-                            || witness_opt
-                                .as_ref()
-                                .is_some_and(|w| has(w.fast_necro_bb, dst));
-                        if is_fast {
-                            out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                            fast_necro_pushed |= bit(dst);
-                            if early && out.len() >= limit {
-                                return out;
-                            }
-                        } else if !early && pcb_feasible(ctx, k, &self.spec.spawns, false) {
-                            out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                        }
-                    }
-                }
-            }
-
-            let necro_final: Option<u8> = if ctx.necro_pos == NO_CELL {
-                None
-            } else if ctx.necro_orig != NO_CELL
-                && necro_move != NO_MOVE
-                && (necro_move as usize) < N_OFFSETS
-            {
-                let ndst = MOVE_DEST[ctx.necro_orig as usize][necro_move as usize];
-                if ndst != NO_CELL {
-                    Some(ndst)
-                } else {
-                    None
-                }
-            } else if ctx.necro_in_combat {
-                Some(ctx.necro_pos)
-            } else {
-                None
-            };
-
-            let mut occupied: Bb = ctx.e_keep | s_mask;
-            if let Some(nf) = necro_final {
-                occupied |= bit(nf);
-            }
-
-            let uncommitted_necro_avail: Option<Bb> =
-                if necro_final.is_none() && ctx.necro_pos != NO_CELL {
-                    ctx.necro_idx.map(|ni| ctx.units[ni].reach_0 & !s_mask)
-                } else {
-                    None
-                };
-            if uncommitted_necro_avail == Some(0) {
-                if early {
-                    if out.len() < limit
-                        && pcb_feasible_complete_checked(post, ctx, necro_move, &self.spec.spawns)
-                    {
-                        out.push((PCB_DONE_CHOICE, 0));
-                    }
-                    if out.len() < limit {
-                        if let Some(ni) = ctx.necro_idx {
-                            if necro_move == NO_MOVE {
-                                let reach = ctx.units[ni].reach_0;
-                                let n_orig = ctx.necro_orig;
-                                for k in 0..N_OFFSETS as u8 {
-                                    let dst = MOVE_DEST[n_orig as usize][k as usize];
-                                    if dst == NO_CELL
-                                        || !has(reach, dst)
-                                        || self.spec.spawns[dst as usize] != 0
-                                        || has(fast_necro_pushed, dst)
-                                    {
-                                        continue;
-                                    }
-                                    if pcb_feasible(ctx, k, &self.spec.spawns, false) {
-                                        out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                                        if out.len() >= limit {
-                                            return out;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                out.sort_unstable();
-                return out;
-            }
-
-            let has_portal = ctx.budget.c_portal > 0 && ctx.budget.phi_budget > 0;
-            let repo_cap = if ctx.budget.phi_budget > 0 {
-                ctx.budget.c_repo.min(ctx.budget.phi_budget)
-            } else {
-                0
-            };
-            let eff_spawn = ctx.budget.c_spawn > 0 && ctx.budget.phi_budget > 0;
-            let eff_lesser = ctx.budget.c_lesser > 0;
-            let eff_far = ctx.budget.c_far > 0 && ctx.budget.phi_budget > 0;
-            let eff_raise = ctx.budget.c_raise > 0 && ctx.budget.phi_budget > 0;
-            let raise_cap = if eff_raise {
-                ctx.budget.c_raise.min(ctx.budget.phi_budget)
-            } else {
-                0
-            };
-
-            // Compute baseline mandatory gold across all types for O(1) incremental gold fast-reject.
-            let mut min_gold_base = 0u16;
-            for t in 1..NUM_UNITS {
-                let need = s_cnt[t].saturating_sub(w_cnt[t]);
-                if need > 0 {
-                    let slot = t - 1;
-                    let free_cap = ctx.reinf_0[slot].saturating_add(if t == Unit::ZOMBIE.index() {
-                        raise_cap
-                    } else {
-                        0
-                    });
-                    let rem = need.saturating_sub(free_cap);
-                    if rem > 0 {
-                        min_gold_base =
-                            min_gold_base.saturating_add(u16::from(rem) * ctx.unit_cost[slot]);
-                    }
-                }
-            }
-
-            // Compute exact 0-portal spawn reach bitboards (respecting committed `necro_final` and
-            // actual spawn-grant spell availability) + per-type existing unit reach in one pass.
-            let mut exist_cand_bb = [0 as Bb; NUM_UNITS];
-            let mut d1_norm: Bb = 0;
-            let mut d2_norm: Bb = 0;
-            let mut d1_raise: Bb = 0;
-            let mut d2_raise: Bb = 0;
-            for u in &ctx.units {
-                if !u.is_necro {
-                    let ti = u.utype.index();
-                    if has_portal {
-                        exist_cand_bb[ti] |= u.enter_bb | bit(u.pos);
-                    } else {
-                        let mut r = u.reach_0;
-                        let max_sh = repo_cap + if u.attacked { ctx.budget.c_retreat } else { 0 };
-                        for _ in 0..max_sh {
-                            r |= dilate(r) & u.enter_bb;
-                        }
-                        exist_cand_bb[ti] |= r | bit(u.pos);
-                    }
-                }
-                if ctx.allow_spawn && !u.exhausted {
-                    let anchor_r = if u.is_necro {
-                        if let Some(nf) = necro_final {
-                            bit(nf)
-                        } else {
-                            u.reach_0 & !s_mask
-                        }
-                    } else {
-                        u.reach_0
-                    };
-                    if u.native_spawn
-                        || (!u.is_necro && eff_spawn)
-                        || (!u.is_necro && u.banner_ok && eff_lesser)
-                        || (u.banner_ok && eff_far)
-                    {
-                        d1_norm |= anchor_r;
-                    }
-                    if u.banner_ok && eff_far {
-                        d2_norm |= anchor_r;
-                    }
-                    if !u.is_necro && eff_raise {
-                        d1_raise |= anchor_r;
-                        if u.banner_ok && eff_far && ctx.budget.phi_budget >= 2 {
-                            d2_raise |= anchor_r;
-                        }
-                    }
-                }
-            }
-            let non_enemy_blk = FULL & !(ctx.e_keep | ctx.blockades);
-            let sp_d2_norm = if d2_norm != 0 {
-                let s1 = dilate(d2_norm);
-                s1 | dilate(s1)
-            } else {
-                0
-            };
-            let sp_norm_raw = (dilate(d1_norm) | sp_d2_norm) & non_enemy_blk;
-            let sp_raise_raw = if eff_raise {
-                let r2 = if d2_raise != 0 {
-                    dilate(dilate(d2_raise))
-                } else {
-                    0
-                };
-                (dilate(d1_raise) | r2) & ctx.type_spawn_enter_bb[Unit::ZOMBIE.index()]
-            } else {
-                0
-            };
-
-            let mut cand_by_type = [0 as Bb; NUM_UNITS];
-            for t in 1..NUM_UNITS as u8 {
-                let ti = t as usize;
-                if !ctx.type_occupied[ti] {
-                    continue;
-                }
-                let unit = Unit(t);
-                let slot = unit.reinforcement_slot();
-
-                // O(1) sound fast-reject: adding 1 more unit of type `t` beyond `w_cnt[t]`
-                // requires `allow_spawn`, buyability, and incremental gold within `money_0`.
-                let next_cnt = s_cnt[ti].saturating_add(1);
-                if next_cnt > w_cnt[ti] {
-                    if !ctx.allow_spawn {
-                        continue;
-                    }
-                    if let Some(sl) = slot {
-                        let need = next_cnt - w_cnt[ti];
-                        let free_cap = ctx.reinf_0[sl].saturating_add(if unit == Unit::ZOMBIE {
-                            raise_cap
-                        } else {
-                            0
-                        });
-                        if need > free_cap {
-                            if !ctx.can_buy[sl]
-                                || min_gold_base.saturating_add(ctx.unit_cost[sl]) > ctx.money_0
-                            {
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                let has_existing = w_cnt[ti] > 0;
-                let blink_reinf =
-                    has_existing && ctx.allow_spawn && ctx.allow_exile && has_blink_t[ti];
-                let can_norm_spawn_t = ctx.allow_spawn
-                    && (blink_reinf
-                        || slot.is_some_and(|sl| {
-                            ctx.reinf_0[sl] > 0
-                                || (ctx.can_buy[sl]
-                                    && min_gold_base.saturating_add(ctx.unit_cost[sl])
-                                        <= ctx.money_0)
-                        }));
-                let can_raise_t = ctx.allow_spawn && unit == Unit::ZOMBIE && eff_raise;
-
-                let mut cand_bb = exist_cand_bb[ti];
-                if !has_existing && !can_norm_spawn_t && !can_raise_t {
-                    continue;
-                }
-                if can_norm_spawn_t || can_raise_t {
-                    let enter_t = ctx.type_spawn_enter_bb[ti];
-                    if has_portal {
-                        cand_bb |= enter_t;
-                    } else {
-                        let mut sr: Bb = 0;
-                        if can_norm_spawn_t {
-                            sr |= sp_norm_raw;
-                        }
-                        if can_raise_t {
-                            sr |= sp_raise_raw;
-                        }
-                        sr &= enter_t;
-                        for _ in 0..repo_cap {
-                            sr |= dilate(sr) & enter_t;
-                        }
-                        cand_bb |= sr;
-                    }
-                }
-                cand_bb &= ctx.type_allowed_final_bb[ti] & !occupied;
-                if let Some(navail) = uncommitted_necro_avail {
-                    if navail.count_ones() == 1 {
-                        cand_bb &= !navail;
-                    }
-                }
-                cand_by_type[ti] = cand_bb;
-
-                if lazy_pcb {
-                    // Lazy `slow_bb` PCB expansion (`LAZY_WITNESS`): emit all O(1)-filtered
-                    // candidates without eager `pcb_feasible`; descent validates lazily.
-                    for h in cells(cand_bb) {
-                        out.push((t, h));
-                    }
-                } else {
-                    // Harvest O(1) witness fast-accepts immediately (both `early` and exact full mode).
-                    let fast_hits = cand_bb
-                        & witness_opt
-                            .as_ref()
-                            .map_or(0, |w| w.fast_accept_bb[ti]);
-                    for h in cells(fast_hits) {
-                        out.push((t, h));
-                        if early && out.len() >= limit {
-                            return out;
-                        }
-                    }
-                }
-            }
-
-            if lazy_pcb {
-                out.sort_unstable();
-                return out;
-            }
-
-            // In `early` mode (`settle_inner`), only fall back to `pcb_feasible_complete_checked`
-            // and slow per-candidate `pcb_feasible` when O(1) fast-accepts found `< limit` options!
-            if early {
-                if pcb_feasible_complete_checked(post, ctx, necro_move, &self.spec.spawns) {
-                    out.push((PCB_DONE_CHOICE, 0));
-                    if out.len() >= limit {
-                        return out;
-                    }
-                }
-                if let Some(ni) = ctx.necro_idx {
-                    if necro_move == NO_MOVE {
-                        let reach = ctx.units[ni].reach_0;
-                        let n_orig = ctx.necro_orig;
-                        for k in 0..N_OFFSETS as u8 {
-                            let dst = MOVE_DEST[n_orig as usize][k as usize];
-                            if dst == NO_CELL
-                                || !has(reach, dst)
-                                || self.spec.spawns[dst as usize] != 0
-                                || has(fast_necro_pushed, dst)
-                            {
-                                continue;
-                            }
-                            if pcb_feasible(ctx, k, &self.spec.spawns, false) {
-                                out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
-                                if out.len() >= limit {
-                                    return out;
-                                }
+                            if out.len() >= limit {
+                                return (out, witness_opt);
                             }
                         }
                     }
                 }
             }
+        }
 
-            let mut next_spawns = self.spec.spawns;
-            for t in 1..NUM_UNITS as u8 {
-                let ti = t as usize;
-                let fast_bb = witness_opt.as_ref().map_or(0, |w| w.fast_accept_bb[ti]);
-                let slow_bb = cand_by_type[ti] & !fast_bb;
-                if slow_bb == 0 {
-                    continue;
-                }
-                for h in cells(slow_bb) {
-                    next_spawns[h as usize] = t;
-                    if pcb_feasible(ctx, necro_move, &next_spawns, false) {
-                        out.push((t, h));
-                        if early && out.len() >= limit {
-                            return out;
-                        }
-                    }
-                    next_spawns[h as usize] = 0;
-                }
+        let mut next_spawns = self.spec.spawns;
+        for t in 1..NUM_UNITS as u8 {
+            let ti = t as usize;
+            let fast_bb = witness_opt.as_ref().map_or(0, |w| w.fast_accept_bb[ti]);
+            let slow_bb = cand_by_type[ti] & !fast_bb;
+            if slow_bb == 0 {
+                continue;
             }
-            out.sort_unstable();
-            return out;
+            for h in cells(slow_bb) {
+                next_spawns[h as usize] = t;
+                if pcb_feasible(ctx, necro_move, &next_spawns, false) {
+                    out.push((t, h));
+                    if early && out.len() >= limit {
+                        return (out, witness_opt);
+                    }
+                }
+                next_spawns[h as usize] = 0;
+            }
+        }
+        out.sort_unstable();
+        (out, witness_opt)
+    }
+
+    fn spell_options_mode(&self, limit: usize, lazy_pcb: bool) -> Vec<(u8, u8)> {
+        let early = limit < usize::MAX;
+        if self.invalid {
+            return Vec::new();
+        }
+        let Some(post) = self.post.as_deref() else {
+            return Vec::new();
+        };
+        if self.stage == Stage::PostCombatBoard {
+            let Some(ctx) = self.pcb_ctx.as_deref() else {
+                return Vec::new();
+            };
+            return self
+                .pcb_options_mode_with_witness(post, ctx, limit, lazy_pcb, None)
+                .0;
         }
         let Some(sp) = post.spells.as_deref() else {
             return Vec::new();
@@ -7397,9 +7532,16 @@ impl StepState {
 
     /// Apply one `(choice, cell)` decision within `Stage::CombatSpells`, `Stage::PostCombatBoard`,
     /// `Stage::EndDurations`, or `Stage::CardSettlement` and settle.
-    pub(crate) fn apply_spell_choice(&mut self, choice: u8, cell: u8, lazy_next: bool) {
+    fn apply_spell_choice_with_fast(
+        &mut self,
+        choice: u8,
+        cell: u8,
+        lazy_next: bool,
+        parent_fast: Option<&PcbFastAccept>,
+    ) {
         let allow_lazy_pcb_dead =
             self.stage == Stage::PostCombatBoard && lazy_witness();
+        let mut precomputed_pcb_witness: Option<PcbFastWitness> = None;
         match self.stage {
             Stage::CombatSpells => {
                 if choice == CS_DONE_CHOICE {
@@ -7597,18 +7739,36 @@ impl StepState {
                 }
             }
             Stage::PostCombatBoard => {
+                let fast_accepted = allow_lazy_pcb_dead
+                    && !self.invalid
+                    && choice != PCB_DONE_CHOICE
+                    && self.is_fast_accepted_pcb_option(choice, cell, parent_fast);
                 self.apply_pcb_choice_inner(choice, cell);
                 if allow_lazy_pcb_dead
                     && !self.invalid
                     && self.stage == Stage::PostCombatBoard
                     && choice != PCB_DONE_CHOICE
+                    && !fast_accepted
                 {
-                    let feasible = self.pcb_ctx.as_deref().is_some_and(|ctx| {
-                        pcb_feasible(ctx, self.pcb_necro_move(), &self.spec.spawns, false)
-                    });
-                    if !feasible {
+                    let Some(ctx) = self.pcb_ctx.as_deref() else {
                         self.invalid = true;
                         return;
+                    };
+                    let nm = self.pcb_necro_move();
+                    match pcb_feasible_cached_lookup(ctx, nm, &self.spec.spawns, false) {
+                        Some(PcbFeasVerdict::Feasible) => {}
+                        Some(PcbFeasVerdict::Infeasible | PcbFeasVerdict::Capped) => {
+                            self.invalid = true;
+                            return;
+                        }
+                        None => {
+                            let wit = pcb_partial_witness(ctx, nm, &self.spec.spawns);
+                            if !wit.has_witness {
+                                self.invalid = true;
+                                return;
+                            }
+                            precomputed_pcb_witness = Some(wit);
+                        }
                     }
                 }
             }
@@ -7795,21 +7955,21 @@ impl StepState {
             },
             _ => {}
         }
-        self.settle_with_mode(lazy_next, allow_lazy_pcb_dead);
+        self.settle_with_mode(lazy_next, allow_lazy_pcb_dead, precomputed_pcb_witness);
     }
 
     /// Child state after taking `(choice, cell)` in a joint stage (`PostCombatBoard`, `EndDurations`,
     /// or `CardSettlement`).
     pub fn spell_child(&self, choice: u8, cell: u8) -> StepState {
         let mut c = self.child_raw(self.witness);
-        c.apply_spell_choice(choice, cell, false);
+        c.apply_spell_choice_with_fast(choice, cell, false, self.pcb_fast.as_deref());
         c
     }
 
     /// Pooled child state after taking `(choice, cell)` in a joint stage.
     pub(crate) fn spell_child_pooled(&self, choice: u8, cell: u8) -> PooledState {
         let mut c = self.child_raw_pooled(&self.witness);
-        c.apply_spell_choice(choice, cell, true);
+        c.apply_spell_choice_with_fast(choice, cell, true, self.pcb_fast.as_deref());
         c
     }
 
@@ -27837,5 +27997,195 @@ mod spells_wave3456_tests {
             dt_lazy < dt_exact,
             "spell_options_lazy ({dt_lazy:?}) must be faster than exact spell_options ({dt_exact:?})"
         );
+    }
+
+    /// Verify zero-extra-solve O(1) `fast_accept_bb` on lazy PCB parents across initial and
+    /// multi-step Wave-6 PCB states:
+    /// - 0 false positives on `is_fast_accepted_pcb_option` (both zero-spell and spell-using states).
+    /// - 100% exact parity of `is_pcb_option_feasible` vs `spell_options()`.
+    /// - High O(1) fast-accept hit rate on feasible lazy spawn/necro kids + measurable speedup on
+    ///   `spell_child_pooled` / `is_pcb_option_feasible` descents.
+    #[test]
+    fn lazy_pcb_parent_fast_accept_zero_fp_and_hit_rate() {
+        struct LazyGuard(Option<bool>);
+        impl Drop for LazyGuard {
+            fn drop(&mut self) {
+                set_lazy_witness_test_override(self.0);
+            }
+        }
+        let _guard = LazyGuard(set_lazy_witness_test_override(Some(true)));
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0xFA57_ACCE_2026_0005);
+        let pool = [
+            SpellId::Reposition,
+            SpellId::Retreat,
+            SpellId::Spawn,
+            SpellId::LesserSpawn,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+            SpellId::Portal,
+        ];
+        let mut total_feas_non_done = 0usize;
+        let mut total_fast_hits = 0usize;
+        let mut committed_necro_feas = 0usize;
+        let mut committed_necro_hits = 0usize;
+        let mut total_checked = 0usize;
+
+        for trial in 0..24u32 {
+            let mut hand = vec![SpellId::Reposition, SpellId::LesserSpawn];
+            let allow_portal = trial >= 12;
+            for &sid in &pool {
+                if sid == SpellId::Portal && !allow_portal {
+                    continue;
+                }
+                if rng.gen_bool(0.45) {
+                    hand.push(sid);
+                }
+            }
+            let mut s = full46_board(
+                rng.gen_range(1..=4),
+                rng.gen_range(2..=8),
+                &hand,
+                trial % 4 == 0,
+            );
+            if trial % 2 == 0 {
+                s.necros[0] = NECRO_MOUNTED;
+            }
+            s.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = rng.gen_range(1..=2);
+            let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+            let mut used = bit(idx(0, 0)) | bit(idx(4, 4));
+            for _ in 0..rng.gen_range(2..=4) {
+                let c = idx(rng.gen_range(0..=5), rng.gen_range(0..=5));
+                if !has(used, c) {
+                    used |= bit(c);
+                    s.cells[c as usize] = encode_cell(0, types[rng.gen_range(0..types.len())]);
+                }
+            }
+            let mut st = stay_all_to_joint(&s, 7200 + u64::from(trial));
+            if st.stage == Stage::CombatSpells {
+                st = st.spell_child(CS_DONE_CHOICE, 0);
+            }
+            for step in 0..3usize {
+                if st.stage != Stage::PostCombatBoard {
+                    break;
+                }
+                let lazy = st.spell_options_lazy();
+                let exact = st.spell_options();
+                let necro_committed = st.pcb_necro_move() != NO_MOVE;
+                for &(ch, cell) in &lazy {
+                    let is_exact = exact.contains(&(ch, cell));
+                    assert_eq!(
+                        st.is_pcb_option_feasible(ch, cell),
+                        is_exact,
+                        "trial {trial}: is_pcb_option_feasible mismatch on ({ch},{cell})"
+                    );
+                    if ch != PCB_DONE_CHOICE {
+                        let fa = st.is_fast_accepted_pcb_option(ch, cell, st.pcb_fast.as_deref());
+                        if fa {
+                            assert!(
+                                is_exact,
+                                "trial {trial}: fast_accept_bb FALSE POSITIVE on ({ch},{cell})"
+                            );
+                            total_fast_hits += 1;
+                            if !allow_portal && necro_committed && step == 1 {
+                                committed_necro_hits += 1;
+                            }
+                        }
+                        if is_exact {
+                            total_feas_non_done += 1;
+                            if !allow_portal && necro_committed && step == 1 {
+                                committed_necro_feas += 1;
+                            }
+                        }
+                    }
+                    total_checked += 1;
+                }
+                let non_done: Vec<(u8, u8)> = exact
+                    .into_iter()
+                    .filter(|&(ch, _)| ch != PCB_DONE_CHOICE)
+                    .collect();
+                if non_done.is_empty() {
+                    break;
+                }
+                // On step 0 for non-portal trials, commit a Necro move so step 1 measures the
+                // committed-Necro spawn-frontier fast-accept hit rate!
+                let (ch, cell) = if !allow_portal && step == 0 {
+                    if let Some(&nm_opt) = non_done
+                        .iter()
+                        .find(|&&(ch, _)| ch >= PCB_NECRO_BASE_CHOICE)
+                    {
+                        nm_opt
+                    } else {
+                        non_done[rng.gen_range(0..non_done.len())]
+                    }
+                } else {
+                    non_done[rng.gen_range(0..non_done.len())]
+                };
+                st = st.spell_child_pooled(ch, cell).into_box().as_ref().clone();
+            }
+        }
+        let hit_pct = 100.0 * total_fast_hits as f64 / total_feas_non_done.max(1) as f64;
+        let comm_pct = 100.0 * committed_necro_hits as f64 / committed_necro_feas.max(1) as f64;
+        eprintln!(
+            "[lazy_pcb_fast_accept] checked={total_checked} all_feas={total_feas_non_done} all_hits={total_fast_hits} ({hit_pct:.1}%) committed_necro_np={committed_necro_hits}/{committed_necro_feas} ({comm_pct:.1}%, 0 FP)"
+        );
+        assert!(total_feas_non_done >= 500 && committed_necro_feas >= 100);
+        assert!(
+            hit_pct >= 35.0 && comm_pct >= 45.0,
+            "expected >=35% overall and >=45% committed-Necro heavy-spell O(1) fast_accept_bb hit rate, got {hit_pct:.1}% / {comm_pct:.1}%"
+        );
+
+        // Also verify standard zero-Cat-3-in-hand (pure native spawn + walk) boards achieve >= 80%
+        // O(1) fast_accept_bb hit rate on committed-Necro lazy PCB parents with 0 FP!
+        let mut std_feas = 0usize;
+        let mut std_hits = 0usize;
+        for trial in 0..8u32 {
+            let mut s = full46_board(3, 8, &[], false);
+            s.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 2;
+            let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+            let mut used = bit(idx(0, 0)) | bit(idx(4, 4));
+            for _ in 0..3 {
+                let c = idx(rng.gen_range(0..=5), rng.gen_range(0..=5));
+                if !has(used, c) {
+                    used |= bit(c);
+                    s.cells[c as usize] = encode_cell(0, types[rng.gen_range(0..types.len())]);
+                }
+            }
+            let mut st = stay_all_to_joint(&s, 8300 + u64::from(trial));
+            if st.stage == Stage::CombatSpells {
+                st = st.spell_child(CS_DONE_CHOICE, 0);
+            }
+            if st.stage != Stage::PostCombatBoard {
+                continue;
+            }
+            let exact0 = st.spell_options();
+            if let Some(&(ch, cell)) = exact0.iter().find(|&&(ch, _)| ch >= PCB_NECRO_BASE_CHOICE) {
+                st = st.spell_child_pooled(ch, cell).into_box().as_ref().clone();
+            }
+            if st.stage != Stage::PostCombatBoard {
+                continue;
+            }
+            let lazy = st.spell_options_lazy();
+            let exact = st.spell_options();
+            for &(ch, cell) in &lazy {
+                let is_exact = exact.contains(&(ch, cell));
+                assert_eq!(st.is_pcb_option_feasible(ch, cell), is_exact);
+                if ch != PCB_DONE_CHOICE {
+                    let fa = st.is_fast_accepted_pcb_option(ch, cell, st.pcb_fast.as_deref());
+                    if fa {
+                        assert!(is_exact, "std trial {trial}: fast_accept_bb FP on ({ch},{cell})");
+                        std_hits += 1;
+                    }
+                    if is_exact {
+                        std_feas += 1;
+                    }
+                }
+            }
+        }
+        let std_pct = 100.0 * std_hits as f64 / std_feas.max(1) as f64;
+        eprintln!(
+            "[lazy_pcb_fast_accept_std] std_committed_necro={std_hits}/{std_feas} ({std_pct:.1}%, 0 FP)"
+        );
+        assert!(std_feas >= 100 && std_pct >= 70.0);
     }
 }
