@@ -167,6 +167,27 @@ thread_local! {
 thread_local! {
     static TEST_LEGACY_W13_TURNSAT: Cell<bool> = const { Cell::new(false) };
     static TEST_FORCE_DENSE_BEFORE: Cell<bool> = const { Cell::new(false) };
+    static TEST_FORCE_VERIFY_FAILS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[inline]
+fn verify_witness(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> bool {
+    #[cfg(test)]
+    {
+        let forced = TEST_FORCE_VERIFY_FAILS.with(|c| {
+            let n = c.get();
+            if n > 0 {
+                c.set(n - 1);
+                true
+            } else {
+                false
+            }
+        });
+        if forced {
+            return false;
+        }
+    }
+    verify(base, spec, order).is_ok()
 }
 
 #[inline]
@@ -1199,6 +1220,10 @@ pub struct TurnSat {
     /// The `tie` variables of pairs of friends' moves (indices, lower first).
     ties: Vec<(usize, usize, i32)>,
     pub calls: u64,
+    /// True iff CaDiCaL is currently in `SATISFIED` state and `self.val(...)` is legal.
+    /// Cleared on every `self.clause(...)`, on non-SAT `solve_with` results, and on return
+    /// from `complete_with_extra` (which may deactivate `retry_act` via `self.clause`).
+    model_valid: bool,
     spell_enc: Option<Box<SpellEnc>>,
     #[cfg(test)]
     legacy_w13: bool,
@@ -1331,6 +1356,7 @@ impl TurnSat {
     }
 
     fn clause(&mut self, c: &[i32]) {
+        self.model_valid = false;
         self.n_clauses += 1;
         self.s.add_clause(c.iter().copied());
     }
@@ -1598,6 +1624,7 @@ impl TurnSat {
             n_clauses: 0,
             ties: Vec::new(),
             calls: 0,
+            model_valid: false,
             spell_enc: None,
             #[cfg(test)]
             legacy_w13: use_legacy_w13_turnsat(),
@@ -4403,6 +4430,7 @@ impl TurnSat {
     }
 
     /// A completion of `fixes`, or a refutation (exact).
+    /// Does NOT preserve CaDiCaL `SATISFIED` state for post-call `self.val(...)`.
     pub fn complete(&mut self, fixes: &[Fix]) -> SatResult {
         self.complete_with_extra(fixes, &[])
     }
@@ -4412,10 +4440,34 @@ impl TurnSat {
     /// temporary activation-gated action-assignment blocking clause up to `SAT_VERIFY_RETRY_MAX`
     /// attempts before deactivating `[-act]` (zero solver pollution; never returns unverified
     /// `Witness` or retry-polluted `Refuted`).
+    ///
+    /// NOTE: Because retry cleanup adds `[-retry_act]` before returning `SatResult::Witness`,
+    /// this method does NOT preserve CaDiCaL `SATISFIED` state (`self.model_valid` is cleared on
+    /// return). Callers that need to inspect `self.val(...)` MUST use `complete_with_extra_single`.
     fn complete_with_extra(&mut self, fixes: &[Fix], extra: &[i32]) -> SatResult {
+        self.complete_with_extra_inner(fixes, extra, true)
+    }
+
+    /// Single-shot solve of `fixes` plus extra assumption literals `extra` without internal
+    /// `verify`-retry or post-solve clause mutation. When this returns `SatResult::Witness(..)`,
+    /// CaDiCaL is guaranteed to remain in `SATISFIED` state (`self.model_valid == true`), so the
+    /// caller may safely read `self.val(...)` before adding any blocking clauses.
+    ///
+    /// Callers are responsible for verifying returned witnesses and managing any blocking/retry
+    /// loop under their own activation literal.
+    fn complete_with_extra_single(&mut self, fixes: &[Fix], extra: &[i32]) -> SatResult {
+        self.complete_with_extra_inner(fixes, extra, false)
+    }
+
+    fn complete_with_extra_inner(
+        &mut self,
+        fixes: &[Fix],
+        extra: &[i32],
+        verify_retry: bool,
+    ) -> SatResult {
         debug_assert!(
             self.before_finalized,
-            "TurnSat::complete_with_extra() called before finalize_before_order()"
+            "TurnSat::complete_with_extra_inner() called before finalize_before_order()"
         );
         self.calls += 1;
         let mut assume: Vec<(i32, Fix)> = Vec::with_capacity(fixes.len());
@@ -4452,7 +4504,10 @@ impl TurnSat {
                 Some(l) => assume.push((if neg { -l } else { l }, f)),
                 // a choice the encoding does not have: excluding it changes nothing, requiring it refutes
                 None if neg => {}
-                None => return SatResult::Refuted(vec![f]),
+                None => {
+                    self.model_valid = false;
+                    return SatResult::Refuted(vec![f]);
+                }
             }
         }
         let t0 = Instant::now();
@@ -4478,6 +4533,7 @@ impl TurnSat {
                     .chain(extra.iter().copied())
                     .chain(extra_act),
             );
+            self.model_valid = matches!(res, Some(true));
             match res {
                 Some(true) => {
                     LONG_RING.with(|c| c.set(false));
@@ -4488,7 +4544,10 @@ impl TurnSat {
                         SAT_LONG_RING.fetch_add(1, Ordering::Relaxed);
                         break SatResult::Unknown;
                     }
-                    if self.is_legacy_w13() || verify(&self.base, &spec, &order).is_ok() {
+                    if !verify_retry
+                        || self.is_legacy_w13()
+                        || verify_witness(&self.base, &spec, &order)
+                    {
                         self.dump_slow(fixes, t0.elapsed().as_secs_f64(), "sat");
                         break SatResult::Witness(spec, order);
                     }
@@ -4535,6 +4594,9 @@ impl TurnSat {
         };
         if retry_act != 0 {
             self.clause(&[-retry_act]);
+        }
+        if verify_retry || !matches!(result, SatResult::Witness(..)) {
+            self.model_valid = false;
         }
         result
     }
@@ -4637,6 +4699,11 @@ impl TurnSat {
     }
 
     fn val(&self, l: i32) -> bool {
+        #[cfg(any(debug_assertions, test))]
+        assert!(
+            self.model_valid,
+            "TurnSat::val() called when CaDiCaL is not in SATISFIED state"
+        );
         self.s.value(l) == Some(true)
     }
 
@@ -5900,7 +5967,10 @@ pub fn enumerate_combat_pareto(
         let mut added_block = false;
 
         while entries.len() < MAX_COMBAT_PARETO {
-            let (spec, order) = match sat.complete_with_extra(fixes, &[act]) {
+            // Use the single-shot non-mutating solve path so CaDiCaL stays in `SATISFIED` state
+            // for `sat.val(...)` reads below, and handle verify-retries directly under `act`
+            // (avoiding nested `retry_act` deactivation SIGABRT and preserving the 16-retry budget).
+            let (spec, order) = match sat.complete_with_extra_single(fixes, &[act]) {
                 SatResult::Witness(spec, order) => (spec, order),
                 SatResult::Refuted(_) | SatResult::Unknown => break,
             };
@@ -5918,9 +5988,9 @@ pub fn enumerate_combat_pareto(
                 }
                 b
             };
-            if verify(base, &spec, &order).is_err() {
+            if !verify_witness(base, &spec, &order) {
                 verify_retries += 1;
-                let b = exact_model_block(sat);
+                let b = sat.action_model_block_clause(act);
                 if b.len() <= 1 || verify_retries >= 16 {
                     break;
                 }
@@ -7992,7 +8062,7 @@ mod w456_combat_sat_tests {
     use super::{
         clear_sat_lru_caches, combat_board_hash, enumerate_combat_pareto, pure_sat_complete,
         sat_solver_builds, spell_sat_complete, verify, Fix, SatResult, TurnSat,
-        TEST_FORCE_DENSE_BEFORE, TEST_LEGACY_W13_TURNSAT,
+        TEST_FORCE_DENSE_BEFORE, TEST_FORCE_VERIFY_FAILS, TEST_LEGACY_W13_TURNSAT,
     };
     use crate::bitboard::{bit, has};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, EXHAUSTED, PHASE_ATTACK};
@@ -10654,5 +10724,204 @@ mod w456_combat_sat_tests {
                 _ => panic!("Undying+Sticky need1=2 with Flurry+Crit MUST be realizable!"),
             }
         }
+    }
+
+    /// Wave-19 regression (`#615`, `#616`, `#603`):
+    /// Reproduces the exact `v18` CaDiCaL `SIGABRT` (`sat.rs:4536 -> sat.rs:5911`) where
+    /// `enumerate_combat_pareto` called `sat.val(...)` after `complete_with_extra` deactivated
+    /// `[-retry_act]` on a `>= 1` verify-retry `Witness`.
+    /// Verifies:
+    /// 1. `enumerate_combat_pareto` (including `needs_bounce_headroom` -> `exact_model_block`
+    ///    and `sat_total_m`, both reading `sat.val(...)`) succeeds cleanly with 1 AND 5 forced
+    ///    verify failures (also verifying the 16-retry Pareto budget > `SAT_VERIFY_RETRY_MAX=4`).
+    /// 2. Zero cached-solver pollution after verify-retry Pareto calls.
+    /// 3. 0-spell `-any_spell` fast path `1a` survives verify-retry cleanly.
+    /// 4. Direct `TurnSat` `model_valid` contract: `complete_with_extra` always clears
+    ///    `model_valid`; `complete_with_extra_single` preserves `model_valid == true` on
+    ///    `Witness` until `clause(...)` is called.
+    #[test]
+    fn wave19_pareto_val_after_verify_retry_no_sigabrt() {
+        struct VerifyFailGuard;
+        impl Drop for VerifyFailGuard {
+            fn drop(&mut self) {
+                TEST_FORCE_VERIFY_FAILS.with(|c| c.set(0));
+            }
+        }
+        let _guard = VerifyFailGuard;
+
+        let roster = standard_w456_roster();
+        let u_grunt = Unit::slot(0); // atk 1, def 3
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+
+        // Board A: 1 friendly grunt (atk 1) vs enemy grunt (2 HP left: def=3, dmg=1) with
+        // Repeat in hand plus 4 single-card combat kills (`Fester`, `CriticalHit`, `WildCard`,
+        // `Trap`), giving >= 4 mutually incomparable Pareto plans covering BOTH
+        // `needs_bounce_headroom == true` (`exact_model_block(sat.val)`) AND `false`
+        // (`sat_total_m` reading `sat.val`), plus >10 distinct models for >4 verify retries.
+        let mut s = make_base(
+            roster,
+            &[
+                (SpellId::Repeat, 1),
+                (SpellId::Fester, 1),
+                (SpellId::CriticalHit, 1),
+                (SpellId::WildCard, 1),
+                (SpellId::Trap, 1),
+            ],
+            6,
+        );
+        let c_f = idx(3, 2);
+        let c_e = idx(3, 3);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[c_f as usize] = encode_cell(0, u_grunt);
+        s.cells[c_e as usize] = encode_cell(1, u_grunt);
+        // 2 HP remaining (`def=3, dmg=1`): grunt atk(1) + 1 bounced spell kills with
+        // `needs_bounce_headroom == true` (`exact_model_block(sat.val)` + `sat_total_m`).
+        s.set_damage_on(c_e, 1);
+
+        let fixes = [
+            Fix::Move { cell: c_f, k: 0 },
+            Fix::Fate {
+                cell: c_e,
+                t: TARGET_KILL,
+            },
+        ];
+
+        clear_sat_lru_caches();
+        let baseline = enumerate_combat_pareto(&s, &fixes, false);
+        assert!(
+            baseline.len() >= 2,
+            "test board must produce multiple Pareto plans, got {}",
+            baseline.len()
+        );
+        assert!(
+            baseline.iter().any(|p| p.needs_bounce_headroom),
+            "test board must exercise needs_bounce_headroom -> exact_model_block(sat.val)"
+        );
+
+        // 1. Exact v18 SIGABRT reproducer: 1 forced verify failure before first valid Witness.
+        TEST_FORCE_VERIFY_FAILS.with(|c| c.set(1));
+        let plans_after_1 = enumerate_combat_pareto(&s, &fixes, false);
+        assert_eq!(
+            TEST_FORCE_VERIFY_FAILS.with(|c| c.get()),
+            0,
+            "forced verify failure #1 must have executed inside Pareto loop"
+        );
+        assert!(
+            !plans_after_1.is_empty(),
+            "enumerate_combat_pareto must return verified plans after 1 verify-retry"
+        );
+
+        // 2. Opus #603 regression: 5 forced verify failures (> SAT_VERIFY_RETRY_MAX=4) must
+        //    still succeed via Pareto's own 16-retry loop without SIGABRT or premature Unknown.
+        TEST_FORCE_VERIFY_FAILS.with(|c| c.set(5));
+        let plans_after_5 = enumerate_combat_pareto(&s, &fixes, false);
+        assert_eq!(
+            TEST_FORCE_VERIFY_FAILS.with(|c| c.get()),
+            0,
+            "all 5 forced verify failures must have executed inside Pareto loop"
+        );
+        assert!(
+            !plans_after_5.is_empty(),
+            "enumerate_combat_pareto must survive >4 verify-retries under its 16-retry budget"
+        );
+
+        // 3. Zero solver pollution: subsequent normal call on the SAME cached solver must match
+        //    the exact baseline Pareto plan set.
+        let after_clean = enumerate_combat_pareto(&s, &fixes, false);
+        assert_eq!(
+            after_clean, baseline,
+            "cached SPELL_SAT_CACHE solver must be unpolluted after verify-retry Pareto calls"
+        );
+
+        // 4. Direct TurnSat API contract: `complete_with_extra` clears `model_valid` (both with
+        //    and without retry); `complete_with_extra_single` preserves `model_valid == true` on
+        //    Witness so `action_model_block_clause` and `val` are legal until `clause(...)`.
+        let mut sat = TurnSat::new_with_spells(&s, false);
+        assert!(!sat.model_valid);
+
+        TEST_FORCE_VERIFY_FAILS.with(|c| c.set(1));
+        match sat.complete_with_extra(&fixes, &[]) {
+            SatResult::Witness(spec, order) => {
+                verify(&s, &spec, &order).expect("retry Witness must verify");
+            }
+            SatResult::Refuted(_) => panic!("complete_with_extra with 1 retry unexpectedly Refuted"),
+            SatResult::Unknown => panic!("complete_with_extra with 1 retry unexpectedly Unknown"),
+        }
+        assert_eq!(TEST_FORCE_VERIFY_FAILS.with(|c| c.get()), 0);
+        assert!(
+            !sat.model_valid,
+            "complete_with_extra after retry must clear model_valid"
+        );
+
+        match sat.complete_with_extra(&fixes, &[]) {
+            SatResult::Witness(spec, order) => {
+                verify(&s, &spec, &order).expect("clean Witness must verify");
+            }
+            SatResult::Refuted(_) => panic!("complete_with_extra without retry unexpectedly Refuted"),
+            SatResult::Unknown => panic!("complete_with_extra without retry unexpectedly Unknown"),
+        }
+        assert!(
+            !sat.model_valid,
+            "complete_with_extra must NEVER promise SATISFIED state for post-call val()"
+        );
+
+        let act = sat.var();
+        match sat.complete_with_extra_single(&fixes, &[act]) {
+            SatResult::Witness(spec, order) => {
+                verify(&s, &spec, &order).expect("single-solve Witness must verify");
+                assert!(
+                    sat.model_valid,
+                    "complete_with_extra_single Witness must preserve SATISFIED state"
+                );
+                let block = sat.action_model_block_clause(act);
+                assert!(block.len() > 1, "active spell/attack model must yield non-empty block");
+                if let Some(se) = sat.spell_enc.as_deref() {
+                    let any_true = se.all_spell_cast_lits.iter().any(|&l| sat.val(l));
+                    assert!(any_true, "spell-kill Witness must have >=1 true spell cast lit");
+                }
+                sat.clause(&block);
+                assert!(
+                    !sat.model_valid,
+                    "TurnSat::clause() must immediately clear model_valid"
+                );
+            }
+            SatResult::Refuted(_) => panic!("complete_with_extra_single unexpectedly Refuted"),
+            SatResult::Unknown => panic!("complete_with_extra_single unexpectedly Unknown"),
+        }
+        sat.clause(&[-act]);
+
+        // 5. Path 1a (`-any_spell`) verify-retry on a 0-spell-solvable board with multiple
+        //    attackers (so retry #1 blocks one attack model and retry #2 finds another).
+        let mut s0 = make_base(roster, &[(SpellId::Fester, 1)], 2);
+        let c_f1 = idx(3, 2);
+        let c_f2 = idx(2, 3);
+        let c_f3 = idx(4, 3);
+        let c_f4 = idx(3, 4);
+        s0.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s0.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s0.cells[c_e as usize] = encode_cell(1, u_grunt); // def 3
+        s0.cells[c_f1 as usize] = encode_cell(0, u_grunt);
+        s0.cells[c_f2 as usize] = encode_cell(0, u_grunt);
+        s0.cells[c_f3 as usize] = encode_cell(0, u_grunt);
+        s0.cells[c_f4 as usize] = encode_cell(0, u_grunt);
+        let fixes0 = [
+            Fix::Move { cell: c_f1, k: 0 },
+            Fix::Fate {
+                cell: c_e,
+                t: TARGET_KILL,
+            },
+        ];
+        // Pre-warm cache so step 0c is skipped and step 1a (`-any_spell`) executes.
+        let _ = spell_sat_complete(&s0, &fixes0, false);
+        TEST_FORCE_VERIFY_FAILS.with(|c| c.set(1));
+        let plans0 = enumerate_combat_pareto(&s0, &fixes0, false);
+        assert_eq!(TEST_FORCE_VERIFY_FAILS.with(|c| c.get()), 0);
+        assert_eq!(
+            plans0.len(),
+            1,
+            "0-spell dominance path 1a must recover after verify-retry without SIGABRT"
+        );
     }
 }
