@@ -15471,12 +15471,56 @@ impl Lattice {
     /// In the spawn phase (moves all decided), picks by PUCT (with spawn MRV in take mode).
     fn follow_kid(&mut self, n: u32, c_puct: f32) -> Result<Option<usize>> {
         let stage = self.nodes[n as usize].stage;
+        if stage == Stage::PostCombatBoard {
+            FEV.with(|c| c.set(4));
+            self.ensure_state(n);
+            let mut live: Vec<usize> = self.nodes[n as usize]
+                .kids
+                .iter()
+                .enumerate()
+                .filter_map(|(k, kid)| (!kid.dead).then_some(k))
+                .collect();
+            if live.is_empty() {
+                self.no_nogood = Some(n);
+                return Ok(None);
+            }
+            live.sort_unstable_by(|&a, &b| {
+                let ka = &self.nodes[n as usize].kids[a];
+                let kb = &self.nodes[n as usize].kids[b];
+                kb.logp.total_cmp(&ka.logp).then_with(|| a.cmp(&b))
+            });
+            let mut stack = Vec::new();
+            for k in live {
+                let kid = self.nodes[n as usize].kids[k];
+                if kid.dead {
+                    continue;
+                }
+                if kid.choice == PCB_DONE_CHOICE
+                    || (kid.node != NONE && self.nodes[kid.node as usize].kind != Kind::Dead)
+                {
+                    return Ok(Some(k));
+                }
+                if self.nodes[n as usize]
+                    .state()
+                    .is_pcb_option_feasible(kid.choice, kid.cell)
+                {
+                    return Ok(Some(k));
+                }
+                stack.clear();
+                self.drop_kid(n, k, &mut stack);
+                if !stack.is_empty() {
+                    self.no_nogood = Some(n);
+                    return Ok(None);
+                }
+            }
+            self.no_nogood = Some(n);
+            return Ok(None);
+        }
         if matches!(
             stage,
             Stage::Spawns
                 | Stage::Terminal
                 | Stage::PickNecro
-                | Stage::PostCombatBoard
                 | Stage::CombatSpells
                 | Stage::EndDurations
                 | Stage::CardSettlement
@@ -33042,7 +33086,7 @@ mod final_15m_regression_tests {
     use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{
         set_lazy_witness_test_override, tl_exact_sat_fallback_count, tl_finish_moves_fail_count,
-        Stage, StepState,
+        Stage, StepState, PCB_DONE_CHOICE,
     };
     use crate::turn::realize_pcb_turn;
     use crate::units::{Unit, NECRO_BASIC, NECRO_MOUNTED, NUM_BUYABLE};
@@ -33323,14 +33367,20 @@ mod final_15m_regression_tests {
                     }
                 }
             }
-            // Verify no dead node sits in `pcb_index`.
+            // Verify no lazy-dead (`invalid` / unprepared) node sits in `pcb_index`
+            // (valid prepared PCB nodes that later exhaust in `take_mode` intentionally remain in
+            // `pcb_index` as `Kind::Dead` with `no_nogood=true` so transpositions prune immediately).
             for bucket in lat.pcb_index.values() {
                 for &nid in bucket {
-                    assert_ne!(
-                        lat.nodes[nid as usize].kind,
-                        Kind::Dead,
-                        "dead node {nid} must never be registered in pcb_index"
-                    );
+                    let nd = &lat.nodes[nid as usize];
+                    if nd.kind == Kind::Dead {
+                        assert!(
+                            nd.prepared
+                                && nd.no_nogood()
+                                && !nd.st.as_ref().is_some_and(|s| s.invalid),
+                            "lazy-dead invalid node {nid} must never be registered in pcb_index"
+                        );
+                    }
                 }
             }
 
@@ -33454,6 +33504,216 @@ mod final_15m_regression_tests {
         );
         eprintln!(
             "[blocker_b_soak] sinks={total_sinks} pcb_nodes={total_pcb_nodes} lazy_dead_pcb={total_lazy_dead_pcb} stats_verified={total_stats_verified} rooted_pcb={total_rooted_pcb_records}"
+        );
+    }
+
+    #[test]
+    fn follow_kid_post_combat_board_skips_infeasible_lazy_kids_zero_backtracks() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        let giveup0 = TL_FOLLOW_GIVEUP.with(Cell::get);
+
+        // Build a PostCombatBoard state where lazy `slow_bb` spawns exist and some are infeasible
+        // (multiple buyable/reinforcement types + limited money/necro adjacency).
+        let mut found_case = false;
+        let mut rng = ChaCha8Rng::seed_from_u64(0xFC0B_2026_0001);
+        for trial in 0..48u32 {
+            let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([
+                if trial % 2 == 0 {
+                    NECRO_MOUNTED
+                } else {
+                    NECRO_BASIC
+                },
+                NECRO_BASIC,
+            ]);
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.water = bit(idx(1, 2)) | bit(idx(2, 1));
+            s.side = 0;
+            s.phase = PHASE_ATTACK;
+            s.turn = 6;
+            s.spawn_locked = false;
+            s.money = [rng.gen_range(2..=6), 4];
+            s.reinforcements = [[0; NUM_BUYABLE]; 2];
+            s.reinforcements[0][0] = rng.gen_range(1..=2);
+            s.reinforcements[0][1] = rng.gen_range(0..=2);
+            s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[idx(4, 4) as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[idx(1, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
+            s.cells[idx(0, 1) as usize] = encode_cell(0, Unit::SKELETON);
+            let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 9000 + u64::from(trial));
+            sp.mana = 2;
+            {
+                let c = sp.cold_mut();
+                c.hands[0][SpellId::Farspawn.index()] = 1;
+                c.hands[0][SpellId::Spawn.index()] = 1;
+                c.hands[0][SpellId::Reposition.index()] = 1;
+            }
+            s.spells_enabled = true;
+            s.spells = Some(Box::new(sp));
+            s.prime_nw_hist();
+
+            let mut start = StepState::begin(&s, 9100 + u64::from(trial));
+            start.allow_exile = true;
+            let mut lat = Lattice::new(start).unwrap();
+            if lat.terminal.is_some() || lat.nodes.is_empty() {
+                continue;
+            }
+            lat.allow_exile = true;
+            lat.take_mode = true;
+
+            // Walk to a PostCombatBoard node and expand it.
+            let mut cur = Cursor::at(0, 0.0);
+            let mut pcb_id = None;
+            for _ in 0..80 {
+                match lat.advance(&mut cur, 1.5).unwrap() {
+                    Need::Expand(n) => {
+                        let (slots, _) = lat.request(n);
+                        let nk = slots.len();
+                        lat.feed_expand(
+                            n,
+                            &ExpandOut {
+                                logits: vec![0.0; nk],
+                                values: vec![0.5; nk],
+                                value: 0.5,
+                                energy: 0.0,
+                                trunk: None,
+                            },
+                        );
+                        if lat.nodes[n as usize].stage == Stage::PostCombatBoard {
+                            let st = lat.nodes[n as usize].state();
+                            let infeas = lat.nodes[n as usize]
+                                .kids
+                                .iter()
+                                .filter(|k| !k.dead && !st.is_pcb_option_feasible(k.choice, k.cell))
+                                .count();
+                            let feas = lat.nodes[n as usize]
+                                .kids
+                                .iter()
+                                .filter(|k| !k.dead && st.is_pcb_option_feasible(k.choice, k.cell))
+                                .count();
+                            if infeas >= 2 && feas >= 1 {
+                                pcb_id = Some(n);
+                                break;
+                            }
+                        }
+                    }
+                    Need::Value(_) | Need::Done { .. } | Need::Dead | Need::Wait => break,
+                    Need::Prepare(_) | Need::Child(_, _) => break,
+                }
+            }
+            let Some(pid) = pcb_id else {
+                continue;
+            };
+            found_case = true;
+
+            // Force ALL infeasible lazy kids to have HUGE priors (+10.0) and all feasible kids
+            // (including PCB_DONE_CHOICE) to have LOW priors (-5.0) — the exact adversarial case
+            // that used to loop 600 times in `make_child` under `follow_kid`!
+            lat.ensure_state(pid);
+            let mut infeas_idx = Vec::new();
+            let mut best_feas_idx = None;
+            let mut best_feas_lp = f32::NEG_INFINITY;
+            {
+                let nd = &mut lat.nodes[pid as usize];
+                let st = nd.state().clone();
+                for (k, kid) in nd.kids.iter_mut().enumerate() {
+                    if kid.dead {
+                        continue;
+                    }
+                    if st.is_pcb_option_feasible(kid.choice, kid.cell) {
+                        let lp = if kid.choice == PCB_DONE_CHOICE {
+                            -4.0
+                        } else {
+                            -5.0 - 0.01 * k as f32
+                        };
+                        kid.logp = lp;
+                        if lp > best_feas_lp {
+                            best_feas_lp = lp;
+                            best_feas_idx = Some(k);
+                        }
+                    } else {
+                        kid.logp = 10.0 - 0.001 * k as f32;
+                        infeas_idx.push(k);
+                    }
+                }
+            }
+            assert!(infeas_idx.len() >= 2);
+            let expected_k = best_feas_idx.expect("at least one feasible kid");
+            let nodes_before = lat.nodes.len();
+
+            // 1. Direct `follow_kid` must drop all higher-prior infeasible lazy kids without
+            //    creating any dead child nodes and immediately pick the best feasible kid.
+            let picked = lat.follow_kid(pid, 1.5).unwrap();
+            assert_eq!(
+                picked,
+                Some(expected_k),
+                "follow_kid must skip all high-prior infeasible lazy PCB kids and pick best feasible kid"
+            );
+            assert_eq!(
+                lat.nodes.len(),
+                nodes_before,
+                "follow_kid must drop infeasible lazy PCB kids in-place without allocating dead child nodes"
+            );
+            for &ik in &infeas_idx {
+                assert!(
+                    lat.nodes[pid as usize].kids[ik].dead,
+                    "higher-prior infeasible lazy PCB kid {ik} must be dropped"
+                );
+            }
+
+            // 2. Full `cur.follow = true` descent from `pid` must complete cleanly with 0 backtracks.
+            let mut fcur = Cursor::at(pid, 0.0);
+            fcur.follow = true;
+            let mut reached_sink = false;
+            for _ in 0..80 {
+                match lat.advance(&mut fcur, 1.5).unwrap() {
+                    Need::Expand(n) => {
+                        let (slots, _) = lat.request(n);
+                        let nk = slots.len();
+                        lat.feed_expand(
+                            n,
+                            &ExpandOut {
+                                logits: vec![0.0; nk],
+                                values: vec![0.5; nk],
+                                value: 0.5,
+                                energy: 0.0,
+                                trunk: None,
+                            },
+                        );
+                    }
+                    Need::Value(n) => {
+                        lat.feed_value(n, &ValueOut { v: 0.5, trunk: None });
+                        reached_sink = true;
+                        break;
+                    }
+                    Need::Done { .. } => {
+                        reached_sink = true;
+                        break;
+                    }
+                    Need::Dead | Need::Wait | Need::Prepare(_) | Need::Child(_, _) => break,
+                }
+            }
+            assert!(
+                reached_sink,
+                "follow descent through PostCombatBoard must reach a valid sink"
+            );
+            assert_eq!(
+                fcur.fev[6], 0,
+                "follow descent through PostCombatBoard must incur 0 backtracks (fev={:?})",
+                fcur.fev
+            );
+            assert_eq!(
+                TL_FOLLOW_GIVEUP.with(Cell::get),
+                giveup0,
+                "FOLLOW_GIVEUP must remain 0"
+            );
+            break;
+        }
+        assert!(
+            found_case,
+            "test must exercise at least one PostCombatBoard node with >=2 infeasible lazy kids"
         );
     }
 }

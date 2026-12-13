@@ -54,7 +54,9 @@ use serde_json::{from_str, Value};
 
 use crate::game::MinionsState;
 use crate::latgen::t2_view;
-use crate::lattice::{ExpandOut, ExpandReq, LatticeEval, Pending, Trunk, ValueOut};
+use crate::lattice::{
+    flip_applies, flip_arm, ExpandOut, ExpandReq, LatticeEval, Pending, Trunk, ValueOut,
+};
 #[cfg(test)]
 use crate::lview::N_GLOBAL_SCALARS;
 use crate::lview::{
@@ -525,6 +527,9 @@ fn hist_add(which: usize, x: usize) {
     CALL_HIST[which][b.min(HIST_B - 1)].fetch_add(1, Relaxed);
 }
 
+/// Tier-1 value-only exact-input dedup/cache stats: `[lookups, batch_hits, cache_hits]`.
+pub static T1_VAL_DEDUP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// The runner's totals since the process started (2026-11-01, for the cheap player's GPU use): calls/s,
 /// rows/call, the runner's busy share of `secs` (wall), its tier-1 session share, and calls by size.
 pub fn runner_report(secs: f64) -> String {
@@ -545,6 +550,15 @@ pub fn runner_report(secs: f64) -> String {
                 r => r.to_string(),
             }
         )
+    } else {
+        String::new()
+    };
+    let vd_look = T1_VAL_DEDUP[0].load(Relaxed);
+    let vd_str = if vd_look > 0 {
+        let vd_b = T1_VAL_DEDUP[1].load(Relaxed);
+        let vd_c = T1_VAL_DEDUP[2].load(Relaxed);
+        let pct = 100.0 * (vd_b + vd_c) as f64 / vd_look as f64;
+        format!("; t1 val dedup: {vd_b}+{vd_c}/{vd_look} ({pct:.1}%)")
     } else {
         String::new()
     };
@@ -583,6 +597,7 @@ pub fn runner_report(secs: f64) -> String {
         },
         call_hist_report(&[])
     ) + &pipe
+        + &vd_str
 }
 
 /// [`CALL_HIST`] now, for [`call_hist_report`]'s baseline.
@@ -2021,14 +2036,39 @@ fn t1_coalesce_target() -> usize {
     })
 }
 
-/// Max micro-wait for coalescing `n1 > 0` jobs (`LATTICE_T1_GATHER_US`, default `6000` us; `0` = off).
-fn t1_gather_us() -> u64 {
+/// Max micro-wait for coalescing `n1 > 0` jobs (`LATTICE_T1_GATHER_US`, default `15000` us
+/// when `sessions >= 2` so staggered epoch submits coalesce into `b192`/`b256`, `6000` us when
+/// `sessions <= 1`; `0` = off).
+fn t1_gather_us_for(sessions: usize) -> u64 {
+    static V: OnceLock<Option<u64>> = OnceLock::new();
+    let explicit = *V.get_or_init(|| env_var("LATTICE_T1_GATHER_US").ok().and_then(|v| v.parse().ok()));
+    explicit.unwrap_or(if sessions >= 2 { 15_000 } else { 6_000 })
+}
+
+/// `LATTICE_T2_IDLE_US` (default `2500` us; `0` = off): when `sessions >= 2`, `LATTICE_PIPE=1`,
+/// and `busy == 0`, micro-gather pure-T2 jobs up to this many microseconds (measured from the
+/// oldest queued T2 job) until `queued_t2_only >= LATTICE_T2_IDLE_MIN` so spawn-inherit
+/// trickles coalesce into full Tier-2 CUDA-graph buckets instead of firing tiny `<= 15`-row
+/// `gpu-idle` replays.
+fn t2_idle_us() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
     *V.get_or_init(|| {
-        env_var("LATTICE_T1_GATHER_US")
+        env_var("LATTICE_T2_IDLE_US")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(6000)
+            .unwrap_or(2500)
+    })
+}
+
+/// `LATTICE_T2_IDLE_MIN` (default `64` rows; `0` = off): row threshold that immediately ends
+/// `LATTICE_T2_IDLE_US` micro-gather when `busy == 0` and `sessions >= 2`.
+fn t2_idle_min_rows() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        env_var("LATTICE_T2_IDLE_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64)
     })
 }
 
@@ -2189,21 +2229,16 @@ fn pipe_single_us() -> u64 {
     })
 }
 
-fn pipe_cap() -> std::time::Duration {
-    static V: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+fn pipe_cap() -> Duration {
+    static V: OnceLock<(u64, u64)> = OnceLock::new();
     let (a, b) = *V.get_or_init(|| {
-        let f = |k: &str, d: u64| {
-            std::env::var(k)
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(d)
-        };
-        let a = f("LATTICE_PIPE_CAP_US", 1500);
+        let f = |k: &str, d: u64| env_var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let a = f("LATTICE_PIPE_CAP_US", 3500);
         (a, f("LATTICE_PIPE_CAP2_US", a))
     });
     // `LATTICE_FLIP_WHAT=cap`: arm 1 uses LATTICE_PIPE_CAP2_US
-    let flip = crate::lattice::flip_applies("cap") && crate::lattice::flip_arm() == 1;
-    std::time::Duration::from_micros(if flip { b } else { a })
+    let flip = flip_applies("cap") && flip_arm() == 1;
+    Duration::from_micros(if flip { b } else { a })
 }
 
 /// `LATTICE_PIPE_SCALE` (1.0): multiplies the adaptive wave target; `LATTICE_FLIP_WHAT=scale` applies
@@ -2322,6 +2357,7 @@ pub struct OrtLatticeEval {
     /// until the 6 MP scalar weights have seen at least one generation of multi-point games.
     bootstrap_match_equity: bool,
     cache: Option<Arc<T2Cache>>,
+    t1_val_cache: Option<Arc<T1ValCache>>,
 }
 
 impl Drop for OrtLatticeEval {
@@ -7157,7 +7193,7 @@ fn parse_bucket_list(raw: &str, dedup_sorted: bool) -> Vec<usize> {
 fn default_cg_buckets(var: &str, static_trt: bool) -> Vec<usize> {
     if static_trt {
         if var == "LATTICE_CG2" {
-            vec![64, 128, 192, 224, 256, 384]
+            vec![32, 64, 128, 192, 224, 256, 384]
         } else {
             vec![64, 128, 192, 256]
         }
@@ -7168,13 +7204,14 @@ fn default_cg_buckets(var: &str, static_trt: bool) -> Vec<usize> {
     }
 }
 
-/// Recommended Pareto 9-bucket decoupled `(B, K)` ladder for static TRT Tier-2 CUDA graphs
-/// (adds `b224` and decoupled `8192/12288/16384` kid caps to eliminate `(256, 16384)` overshoot
-/// when waves fire around ~198 rows with `<= 8191` kids).
+/// Recommended Pareto 10-bucket decoupled `(B, K)` ladder for static TRT Tier-2 CUDA graphs
+/// (adds `(32, 2048)` for small spawn-inherit / match / drain waves plus `b224` and decoupled
+/// `8192/12288/16384` kid caps to eliminate oversized bucket padding).
 fn default_t2_buckets(static_trt: bool, kpr: usize) -> Vec<(usize, usize)> {
     if static_trt {
         if kpr == DEFAULT_CG_KIDS_ARB {
             vec![
+                (32, 2048),
                 (64, 4096),
                 (128, 8192),
                 (192, 8192),
@@ -7187,6 +7224,7 @@ fn default_t2_buckets(static_trt: bool, kpr: usize) -> Vec<(usize, usize)> {
             ]
         } else {
             vec![
+                (32, 32 * kpr),
                 (64, 64 * kpr),
                 (128, 128 * kpr),
                 (192, 128 * kpr),
@@ -7284,6 +7322,79 @@ fn trt_cache_has_engine(cache_dir: &Path) -> bool {
 
 pub fn cuda_graph_on() -> bool {
     env::var("LATTICE_CUDA_GRAPH").is_ok_and(|v| v == "1")
+}
+
+/// Bounded 16-shard, 2-generation exact-input cache for `arb24` Tier-1 value-only (`v1`)
+/// queries, keyed strictly by [`arb_root_fp`] (128-bit hash of every tensor fed to
+/// `tier1.onnx`: `roster_hash64`, `avail`, `necros`, `rboard`, `rterr`, `rreinf`, `rscal`,
+/// `rspell` including side-to-move `my_hand`, and `rdur`). Never merges worlds with different
+/// observable views/hands. Scoped to one immutable `OrtLatticeEval` checkpoint (~6 MiB max).
+const T1_VAL_CACHE_SHARDS: usize = 16;
+const T1_VAL_CACHE_GEN_CAP: usize = 8192;
+
+struct T1ValShard {
+    cur: HashMap<u128, f32, FastFixedState>,
+    old: HashMap<u128, f32, FastFixedState>,
+}
+
+struct T1ValCache {
+    shards: Vec<Mutex<T1ValShard>>,
+    gen_cap: usize,
+}
+
+impl T1ValCache {
+    fn new(gen_cap: usize) -> Arc<Self> {
+        let cap = gen_cap.max(1);
+        let mut shards = Vec::with_capacity(T1_VAL_CACHE_SHARDS);
+        for i in 0..T1_VAL_CACHE_SHARDS {
+            let seed = 0x7431_7663_6163_6865u64.wrapping_add(i as u64);
+            shards.push(Mutex::new(T1ValShard {
+                cur: HashMap::with_hasher(FastFixedState::with_seed(seed)),
+                old: HashMap::with_hasher(FastFixedState::with_seed(seed ^ 0x5555_AAAA_3333_CCCC)),
+            }));
+        }
+        Arc::new(T1ValCache {
+            shards,
+            gen_cap: cap,
+        })
+    }
+
+    fn from_env() -> Option<Arc<Self>> {
+        if env_var("LATTICE_T1_VAL_CACHE").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+        {
+            return None;
+        }
+        Some(Self::new(T1_VAL_CACHE_GEN_CAP))
+    }
+
+    #[inline]
+    fn shard_idx(fp: u128) -> usize {
+        ((fp as usize) ^ ((fp >> 64) as usize)) & (T1_VAL_CACHE_SHARDS - 1)
+    }
+
+    #[inline]
+    fn get(&self, fp: u128) -> Option<f32> {
+        let g = self.shards[Self::shard_idx(fp)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        g.cur.get(&fp).or_else(|| g.old.get(&fp)).copied()
+    }
+
+    #[inline]
+    fn put(&self, fp: u128, v: f32) {
+        if !v.is_finite() {
+            return;
+        }
+        let mut g = self.shards[Self::shard_idx(fp)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if g.cur.len() >= self.gen_cap {
+            g.old.clear();
+            let T1ValShard { cur, old } = &mut *g;
+            swap(cur, old);
+        }
+        g.cur.insert(fp, v);
+    }
 }
 
 /// Tier-2 expansions by what the net reads: the turn start's features (its
@@ -11274,28 +11385,35 @@ fn split_outputs_single(mut j: Job, scratch: &mut RunScratch) {
 /// Wait for and pop a non-empty batch of jobs from `q`, incrementing `q.busy`.
 /// Returns `false` when the queue is closed and drained.
 fn pop_batch_from_queue(q: &Queue, jobs: &mut Vec<Job>) -> bool {
+    let sessions = q.sessions.load(Relaxed);
     pop_batch_from_queue_cfg(
         q,
         jobs,
         pipe_single_us(),
         t1_coalesce_target(),
-        t1_gather_us(),
+        t1_gather_us_for(sessions),
         t2_bucket_align_on(),
+        t2_idle_us(),
+        t2_idle_min_rows(),
     )
 }
 
 #[cfg(test)]
 fn pop_batch_from_queue_with(q: &Queue, jobs: &mut Vec<Job>, single_us: u64) -> bool {
+    let sessions = q.sessions.load(Relaxed);
     pop_batch_from_queue_cfg(
         q,
         jobs,
         single_us,
         t1_coalesce_target(),
-        t1_gather_us(),
+        t1_gather_us_for(sessions),
         t2_bucket_align_on(),
+        0,
+        0,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pop_batch_from_queue_cfg(
     q: &Queue,
     jobs: &mut Vec<Job>,
@@ -11303,6 +11421,8 @@ fn pop_batch_from_queue_cfg(
     t1_target: usize,
     t1_gather_us: u64,
     bucket_align: bool,
+    t2_idle_us: u64,
+    t2_idle_min: usize,
 ) -> bool {
     jobs.clear();
     let t1_cap = {
@@ -11365,7 +11485,10 @@ fn pop_batch_from_queue_cfg(
         }
         if !g.t2_jobs.is_empty() {
             let pipe = pipe_on();
-            let single_gather = pipe && single_us > 0 && q.sessions.load(Relaxed) <= 1;
+            let sessions = q.sessions.load(Relaxed);
+            let single_gather = pipe && single_us > 0 && sessions <= 1;
+            let idle_gather = pipe && t2_idle_us > 0 && t2_idle_min > 0 && sessions >= 2;
+            let t2_idle_dur = Duration::from_micros(t2_idle_us);
             let wait_cap = if single_gather {
                 pipe_cap().min(Duration::from_micros(single_us))
             } else if pipe {
@@ -11380,35 +11503,59 @@ fn pop_batch_from_queue_cfg(
                     break;
                 }
                 let queued = g.queued_t2_only;
-                let wait_target = if pipe {
+                let front_enq = g.t2_jobs.front().expect("t2 front").enqueued_at;
+                let (wait_target, extra_cap) = if pipe {
                     let busy = q.busy.load(Acquire);
                     let target = pipe_target(q, if single_gather { busy.max(1) } else { busy });
-                    let why = if (busy == 0 && !single_gather) || q.closed.load(Acquire) {
-                        Some(0)
-                    } else if queued >= MAX_ROWS {
-                        Some(3)
-                    } else if queued >= target {
-                        Some(1)
-                    } else if now >= deadline {
-                        Some(2)
-                    } else {
-                        None
-                    };
-                    if let Some(i) = why {
-                        PIPE_FIRES[i].fetch_add(1, Relaxed);
+                    if q.closed.load(Acquire) {
+                        PIPE_FIRES[0].fetch_add(1, Relaxed);
                         break;
                     }
-                    target
+                    if busy == 0 && !single_gather {
+                        let elapsed = now.saturating_duration_since(front_enq);
+                        if !idle_gather || queued >= t2_idle_min || elapsed >= t2_idle_dur {
+                            let why = if !idle_gather {
+                                0
+                            } else if queued >= t2_idle_min {
+                                1
+                            } else {
+                                2
+                            };
+                            PIPE_FIRES[why].fetch_add(1, Relaxed);
+                            break;
+                        }
+                        let rem = t2_idle_dur.saturating_sub(elapsed);
+                        (t2_idle_min, Some(rem))
+                    } else {
+                        let why = if queued >= MAX_ROWS {
+                            Some(3)
+                        } else if queued >= target {
+                            Some(1)
+                        } else if now >= deadline {
+                            Some(2)
+                        } else {
+                            None
+                        };
+                        if let Some(i) = why {
+                            PIPE_FIRES[i].fetch_add(1, Relaxed);
+                            break;
+                        }
+                        (target, None)
+                    }
                 } else {
                     let target = min_rows();
                     if queued >= target || now >= deadline || q.closed.load(Acquire) {
                         break;
                     }
-                    target
+                    (target, None)
                 };
-                let mut wait_dur = deadline.saturating_duration_since(now);
+                let mut wait_dur = match extra_cap {
+                    Some(rem) => rem,
+                    None => deadline.saturating_duration_since(now),
+                };
                 if let Some(front) = g.t1_jobs.front() {
-                    let t1_rem = t1_gather.saturating_sub(now.saturating_duration_since(front.enqueued_at));
+                    let t1_rem =
+                        t1_gather.saturating_sub(now.saturating_duration_since(front.enqueued_at));
                     wait_dur = wait_dur.min(t1_rem);
                 }
                 if wait_dur.is_zero() {
@@ -11500,12 +11647,19 @@ fn finish_batch_on_queue(q: &Queue, enq0: u64) {
     PIPE_WAVE.store(nw / 16, Relaxed);
     let prev_busy = q.busy.fetch_sub(1, AcqRel);
     if pipe_on() {
+        let idle_active =
+            t2_idle_us() > 0 && t2_idle_min_rows() > 0 && q.sessions.load(Relaxed) >= 2;
         let wake = {
             let mut g = q.q.lock().unwrap_or_else(|p| p.into_inner());
             if g.gather_waiters > 0 {
                 let busy = q.busy.load(Acquire);
                 let target = pipe_target(q, busy);
-                g.gather_target = g.gather_target.min(target);
+                let eff_target = if busy == 0 && idle_active {
+                    target.min(t2_idle_min_rows())
+                } else {
+                    target
+                };
+                g.gather_target = g.gather_target.min(eff_target);
                 busy == 0 || g.queued_t2_only >= target
             } else {
                 prev_busy == 1 && !g.is_empty() && g.idle_waiters > 0
@@ -11894,11 +12048,20 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
     })
 }
 
+/// Source of a value-only Tier-1 query result in [`PreparedBatch`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ValOnlySrc {
+    Cached(f32),
+    TrunkRow(usize),
+    ValRow(usize),
+}
+
 struct PreparedBatch {
     batch: Batch,
     out: Outs,
     live_trunk: Vec<usize>,
-    live_val_only: Vec<usize>,
+    val_only_plan: Vec<(usize, ValOnlySrc)>,
+    val_only_store: Vec<(u128, ValOnlySrc)>,
     hits: Vec<Option<ExpandOut>>,
     keys: Vec<Option<u128>>,
     computed: Vec<Option<usize>>,
@@ -12194,11 +12357,17 @@ fn prepare_batch_with_planes(
         ps.base_cache.clear();
     });
 
+    let val_only_plan: Vec<(usize, ValOnlySrc)> = live_val_only
+        .iter()
+        .enumerate()
+        .map(|(j, &i)| (i, ValOnlySrc::ValRow(j)))
+        .collect();
     PreparedBatch {
         batch: b,
         out,
         live_trunk,
-        live_val_only,
+        val_only_plan,
+        val_only_store: Vec::new(),
         hits,
         keys,
         computed,
@@ -12502,6 +12671,7 @@ impl ArbBaseLru {
 struct ArbPrepScratch {
     lru: ArbBaseLru,
     root_row_map: HashMap<ArbTurnKey, usize, FastFixedState>,
+    val_row_map: HashMap<u128, ValOnlySrc, FastFixedState>,
 }
 
 impl Default for ArbPrepScratch {
@@ -12509,8 +12679,47 @@ impl Default for ArbPrepScratch {
         ArbPrepScratch {
             lru: ArbBaseLru::default(),
             root_row_map: HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_726f_7734)),
+            val_row_map: HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_7661_6c35)),
         }
     }
+}
+
+/// Resolve one `arb24` value-only state against `t1_val_cache` and the current batch's
+/// exact-input `val_row_map` (keyed by [`arb_root_fp`], which hashes every `tier1.onnx` input
+/// tensor including side-to-move `rspell`/`my_hand`). Returns `Ok(None)` if satisfied by cache
+/// or within-batch dedup, or `Ok(Some((lru_idx, fp, vo_row)))` if a fresh `val_only` T1 row
+/// must be appended.
+fn resolve_arb_val_only(
+    lru: &mut ArbBaseLru,
+    val_row_map: &mut HashMap<u128, ValOnlySrc, FastFixedState>,
+    t1_val_cache: Option<&T1ValCache>,
+    state: &StepState,
+    state_idx: usize,
+    n_scalars: usize,
+    n1_vo_pushed: &mut usize,
+    val_only_plan: &mut Vec<(usize, ValOnlySrc)>,
+    val_only_store: &mut Vec<(u128, ValOnlySrc)>,
+) -> Option<(usize, u128)> {
+    let (idx, _) = lru.get_or_insert(&state.base);
+    let fp = lru.root_fp_at(idx, &state.base, n_scalars);
+    T1_VAL_DEDUP[0].fetch_add(1, Relaxed);
+    if let Some(v) = t1_val_cache.and_then(|c| c.get(fp)) {
+        T1_VAL_DEDUP[2].fetch_add(1, Relaxed);
+        val_only_plan.push((state_idx, ValOnlySrc::Cached(v)));
+        return None;
+    }
+    if let Some(&src) = val_row_map.get(&fp) {
+        T1_VAL_DEDUP[1].fetch_add(1, Relaxed);
+        val_only_plan.push((state_idx, src));
+        return None;
+    }
+    let vo_row = *n1_vo_pushed;
+    *n1_vo_pushed += 1;
+    let src = ValOnlySrc::ValRow(vo_row);
+    val_row_map.insert(fp, src);
+    val_only_plan.push((state_idx, src));
+    val_only_store.push((fp, src));
+    Some((idx, fp))
 }
 
 thread_local! {
@@ -12530,6 +12739,7 @@ fn prepare_batch_arb(
     value_prior_tau: f32,
     t0_cache: &T0Cache,
     cache: Option<&T2Cache>,
+    t1_val_cache: Option<&T1ValCache>,
 ) -> Result<PreparedBatch> {
     let BatchBundle {
         batch: mut b,
@@ -12579,6 +12789,10 @@ fn prepare_batch_arb(
     let mut hits: Vec<Option<ExpandOut>> = Vec::with_capacity(reqs.len());
     let mut keys: Vec<Option<u128>> = Vec::with_capacity(reqs.len());
     let mut computed = Vec::with_capacity(reqs.len());
+    let mut val_only_plan: Vec<(usize, ValOnlySrc)> = Vec::with_capacity(live_val_only.len());
+    let mut val_only_store: Vec<(u128, ValOnlySrc)> =
+        Vec::with_capacity(live_trunk.len() + live_val_only.len());
+    let mut n1_vo_pushed = 0usize;
 
     let turn_key_of = |s: &StepState| -> ArbTurnKey {
         (
@@ -12589,18 +12803,19 @@ fn prepare_batch_arb(
         )
     };
 
-    T1_SRC[0].fetch_add((live_trunk.len() + live_val_only.len()) as u64, Relaxed);
     T1_SRC[3].fetch_add(1, Relaxed);
 
     ARB_PREP_SCRATCH.with(|cell| -> Result<()> {
         let mut ps = cell.borrow_mut();
         let ps = &mut *ps;
         ps.root_row_map.clear();
+        ps.val_row_map.clear();
 
         let res = (|| -> Result<()> {
-            for &i in &live_trunk {
+            for (j, &i) in live_trunk.iter().enumerate() {
                 let s = states[i];
                 let (idx, _) = ps.lru.get_or_insert(&s.base);
+                let fp = ps.lru.root_fp_at(idx, &s.base, n_scalars);
                 let meta = ps.lru.meta_at(idx, &s.base, arb_folded, t0_cache)?;
                 arb.push_t1_row(
                     &ps.lru.slot(idx).pre.turn,
@@ -12609,6 +12824,10 @@ fn prepare_batch_arb(
                     n_scalars,
                 );
                 b.n1 += 1;
+                let src = ValOnlySrc::TrunkRow(j);
+                if ps.val_row_map.insert(fp, src).is_none() && t1_val_cache.is_some() {
+                    val_only_store.push((fp, src));
+                }
             }
             for r in reqs {
                 let rk = turn_key_of(r.root);
@@ -12692,6 +12911,7 @@ fn prepare_batch_arb(
                             row
                         } else {
                             T1_SRC[1].fetch_add(1, Relaxed);
+                            let fp = ps.lru.root_fp_at(root_idx, &r.root.base, n_scalars);
                             arb.push_t1_row(
                                 &ps.lru.slot(root_idx).pre.turn,
                                 Arc::clone(&meta.t0),
@@ -12701,6 +12921,10 @@ fn prepare_batch_arb(
                             let row = b.n1;
                             b.n1 += 1;
                             ps.root_row_map.insert(rk, row);
+                            let vsrc = ValOnlySrc::TrunkRow(row);
+                            if ps.val_row_map.insert(fp, vsrc).is_none() && t1_val_cache.is_some() {
+                                val_only_store.push((fp, vsrc));
+                            }
                             row
                         };
                         computed.push(Some(row));
@@ -12713,31 +12937,45 @@ fn prepare_batch_arb(
             }
             for &i in &live_val_only {
                 let s = states[i];
-                let (idx, _) = ps.lru.get_or_insert(&s.base);
-                let meta = ps.lru.meta_at(idx, &s.base, arb_folded, t0_cache)?;
-                arb.push_t1_row(
-                    &ps.lru.slot(idx).pre.turn,
-                    Arc::clone(&meta.t0),
-                    &mut b.rscal,
+                if let Some((idx, _fp)) = resolve_arb_val_only(
+                    &mut ps.lru,
+                    &mut ps.val_row_map,
+                    t1_val_cache,
+                    s,
+                    i,
                     n_scalars,
-                );
-                b.n1 += 1;
+                    &mut n1_vo_pushed,
+                    &mut val_only_plan,
+                    &mut val_only_store,
+                ) {
+                    let meta = ps.lru.meta_at(idx, &s.base, arb_folded, t0_cache)?;
+                    arb.push_t1_row(
+                        &ps.lru.slot(idx).pre.turn,
+                        Arc::clone(&meta.t0),
+                        &mut b.rscal,
+                        n_scalars,
+                    );
+                    b.n1 += 1;
+                }
             }
             Ok(())
         })();
 
         ps.root_row_map.clear();
+        ps.val_row_map.clear();
         res
     })?;
 
-    b.n1_val_only = live_val_only.len();
+    T1_SRC[0].fetch_add((live_trunk.len() + n1_vo_pushed) as u64, Relaxed);
+    b.n1_val_only = n1_vo_pushed;
     b.arb = Some(arb);
 
     Ok(PreparedBatch {
         batch: b,
         out,
         live_trunk,
-        live_val_only,
+        val_only_plan,
+        val_only_store,
         hits,
         keys,
         computed,
@@ -12755,7 +12993,10 @@ fn enqueue_on_with(q: &Queue, batch: Batch, out: Outs, single_us: u64) -> Arc<Re
     let rows = batch.rows();
     let n1 = batch.n1;
     let n2 = batch.n2();
-    let single_gather = single_us > 0 && q.sessions.load(Relaxed) <= 1;
+    let sessions = q.sessions.load(Relaxed);
+    let single_gather = single_us > 0 && sessions <= 1;
+    let idle_gather = t2_idle_us() > 0 && t2_idle_min_rows() > 0 && sessions >= 2;
+    let t1_gather = t1_gather_us_for(sessions);
     let now = Instant::now();
     let t1_cap = {
         let mb = q.t1_max_b.load(Relaxed);
@@ -12775,9 +13016,9 @@ fn enqueue_on_with(q: &Queue, batch: Batch, out: Outs, single_us: u64) -> Arc<Re
                 enqueued_at: now,
             });
             if g.t1_waiters > 0 {
-                g.queued_n1 >= g.t1_gather_target || t1_gather_us() == 0
+                g.queued_n1 >= g.t1_gather_target || t1_gather == 0
             } else if g.gather_waiters > 0 {
-                t1_gather_us() == 0 || g.queued_n1 >= eff_t1_target || g.idle_waiters > 0
+                t1_gather == 0 || g.queued_n1 >= eff_t1_target || g.idle_waiters > 0
             } else {
                 g.idle_waiters > 0
             }
@@ -12794,7 +13035,7 @@ fn enqueue_on_with(q: &Queue, batch: Batch, out: Outs, single_us: u64) -> Arc<Re
                 true
             } else if g.gather_waiters > 0 {
                 let busy = q.busy.load(Acquire);
-                (pipe_on() && busy == 0 && !single_gather)
+                (pipe_on() && busy == 0 && !single_gather && !idle_gather)
                     || g.queued_t2_only >= g.gather_target
                     || g.queued_t2_only >= MAX_ROWS
             } else {
@@ -13007,6 +13248,11 @@ impl OrtLatticeEval {
             lv_slots,
             bootstrap_match_equity,
             cache: T2Cache::from_env(),
+            t1_val_cache: if arb_roster {
+                T1ValCache::from_env()
+            } else {
+                None
+            },
         })
     }
 
@@ -13244,11 +13490,13 @@ impl LatticeEval for OrtLatticeEval {
             }
         }
         let cache = self.cache.clone().filter(|_| T2_CACHE_ON.load(Relaxed));
+        let t1_val_cache = self.t1_val_cache.clone();
         let PreparedBatch {
             batch: b,
             out,
             live_trunk,
-            live_val_only,
+            val_only_plan,
+            val_only_store,
             hits,
             keys,
             computed,
@@ -13267,6 +13515,7 @@ impl LatticeEval for OrtLatticeEval {
                 self.value_prior_tau,
                 t0,
                 cache.as_deref(),
+                t1_val_cache.as_deref(),
             )?
         } else {
             prepare_batch_with_planes(
@@ -13301,14 +13550,16 @@ impl LatticeEval for OrtLatticeEval {
                     Some(s) => s.recv()?,
                     None => Outs::default(),
                 };
-                let (outs, vals) = unpack(
+                let (outs, vals) = unpack_with_val_plan(
                     o,
                     n_reqs,
                     n1_tr,
                     &computed,
                     &terminal,
                     &live_trunk,
-                    &live_val_only,
+                    &val_only_plan,
+                    &val_only_store,
+                    t1_val_cache.as_deref(),
                     tau,
                     temp,
                 );
@@ -13334,15 +13585,50 @@ impl LatticeEval for OrtLatticeEval {
 /// A call's outputs as per-request results.
 /// Materializes [`Trunk`] (`Arc<[f16]>`) off-runner from [`SharedBatchOut::h_flat`]
 /// when not already built on the runner, deduplicating repeated `computed` root indices.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn unpack(
-    mut o: Outs,
+    o: Outs,
     n_reqs: usize,
     n1_tr: usize,
     computed: &[Option<usize>],
     terminal: &[f32],
     live_trunk: &[usize],
     live_val_only: &[usize],
+    value_prior_tau: f32,
+    prior_temp: f32,
+) -> (Vec<ExpandOut>, Vec<ValueOut>) {
+    let plan: Vec<(usize, ValOnlySrc)> = live_val_only
+        .iter()
+        .enumerate()
+        .map(|(j, &i)| (i, ValOnlySrc::ValRow(j)))
+        .collect();
+    unpack_with_val_plan(
+        o,
+        n_reqs,
+        n1_tr,
+        computed,
+        terminal,
+        live_trunk,
+        &plan,
+        &[],
+        None,
+        value_prior_tau,
+        prior_temp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unpack_with_val_plan(
+    mut o: Outs,
+    n_reqs: usize,
+    n1_tr: usize,
+    computed: &[Option<usize>],
+    terminal: &[f32],
+    live_trunk: &[usize],
+    val_only_plan: &[(usize, ValOnlySrc)],
+    val_only_store: &[(u128, ValOnlySrc)],
+    t1_val_cache: Option<&T1ValCache>,
     value_prior_tau: f32,
     prior_temp: f32,
 ) -> (Vec<ExpandOut>, Vec<ValueOut>) {
@@ -13407,11 +13693,23 @@ fn unpack(
             trunk: Some(get_trunk(j)),
         };
     }
-    for (j, &i) in live_val_only.iter().enumerate() {
-        vals[i] = ValueOut {
-            v: v1_vo[j],
-            trunk: None,
+    for &(i, src) in val_only_plan {
+        let v = match src {
+            ValOnlySrc::Cached(v) => v,
+            ValOnlySrc::TrunkRow(r) => v1_tr[r],
+            ValOnlySrc::ValRow(r) => v1_vo[r],
         };
+        vals[i] = ValueOut { v, trunk: None };
+    }
+    if let Some(vc) = t1_val_cache {
+        for &(fp, src) in val_only_store {
+            let v = match src {
+                ValOnlySrc::Cached(v) => v,
+                ValOnlySrc::TrunkRow(r) => v1_tr[r],
+                ValOnlySrc::ValRow(r) => v1_vo[r],
+            };
+            vc.put(fp, v);
+        }
     }
     let rb = o.recycle.take();
     if let Some(b) = rb {
@@ -13447,12 +13745,13 @@ mod tests {
         N_GLOBAL_SCALARS_S18,
     };
     use crate::map::{generate_random_map, idx, N};
+    use crate::spells::{SpellId, SpellState, WAVE6_SPELL_MASK};
     use crate::steps::Stage;
     use crate::turn::{move_dest_opt, MOVE_EXILE, N_OFFSETS, OFFSETS, TARGET_STAY};
     use crate::units::{
         sample_roster, RosterKind, Unit, UnitDef, UnitTable, ADOPTED_CATALOG, CAT_HORROR,
         CAT_SORCERER, CAT_WIGHT, CLASSIC_AVAIL, CLASSIC_UNIT_TABLE, NECRO_ARCANE, NECRO_BASIC,
-        NECRO_DEADLY, NECRO_FLURRY, NECRO_MOUNTED, NECRO_RANGED, NECRO_ZOMBIE,
+        NECRO_DEADLY, NECRO_FLURRY, NECRO_MOUNTED, NECRO_RANGED, NECRO_ZOMBIE, NUM_BUYABLE,
     };
 
     fn run_batch_owned(
@@ -15119,6 +15418,7 @@ mod tests {
                 shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
                 cap: 1024,
             })),
+            t1_val_cache: None,
         };
         let eval_v2 = OrtLatticeEval {
             queue: Arc::new(Queue::default()),
@@ -15140,6 +15440,7 @@ mod tests {
                 shards: (0..CACHE_SHARDS).map(|_| Mutex::default()).collect(),
                 cap: 1024,
             })),
+            t1_val_cache: None,
         };
         assert!(!eval_v1.lview_v2());
         assert!(eval_v2.lview_v2());
@@ -15498,7 +15799,7 @@ mod tests {
                         let pb = prepare_batch(&reqs, st_slice, &[], lv, lv2, 0.25, Some(&cache_opt));
 
                         assert_eq!(pb.live_trunk, rlive);
-                        assert!(pb.live_val_only.is_empty());
+                        assert!(pb.val_only_plan.is_empty());
                         assert_eq!(pb.keys, rkeys, "t2_key mismatch lv={lv} lv2={lv2}");
                         assert_eq!(pb.computed, rcomp);
                         assert_eq!(pb.hits.len(), rhits.len());
@@ -16549,9 +16850,10 @@ mod tests {
 
             let pb = prepare_batch(&reqs, &states, &st_tr, true, true, 0.0, None);
             let n1_tr = pb.batch.n1_trunks();
-            assert_eq!(pb.batch.n1_val_only, pb.live_val_only.len());
+            assert_eq!(pb.batch.n1_val_only, pb.val_only_plan.len());
             let (tx, slot) = ReplySlot::new();
             let terminal: Vec<f32> = states.iter().map(|s| s.terminal_value()).collect();
+            let live_val_only: Vec<usize> = pb.val_only_plan.iter().map(|&(i, _)| i).collect();
             metas.push(JobMeta {
                 slot,
                 n_reqs: pb.keys.len(),
@@ -16559,7 +16861,7 @@ mod tests {
                 computed: pb.computed,
                 terminal,
                 live_trunk: pb.live_trunk,
-                live_val_only: pb.live_val_only,
+                live_val_only,
                 want_trunks: st_tr,
                 want_v1,
             });
@@ -17420,6 +17722,7 @@ mod tests {
             lv_slots: NET_SLOTS_V46,
             bootstrap_match_equity: false,
             cache: None,
+            t1_val_cache: None,
         };
         let eval_s22 = OrtLatticeEval {
             queue: Arc::new(Queue::default()),
@@ -17438,6 +17741,7 @@ mod tests {
             lv_slots: NET_SLOTS,
             bootstrap_match_equity: false,
             cache: None,
+            t1_val_cache: None,
         };
         let eval_s22_boot = OrtLatticeEval {
             queue: Arc::new(Queue::default()),
@@ -17456,6 +17760,7 @@ mod tests {
             lv_slots: NET_SLOTS,
             bootstrap_match_equity: true,
             cache: None,
+            t1_val_cache: None,
         };
         assert_eq!(eval_s16.n_scalars(), N_SCALARS_S16);
         assert_eq!(eval_s22.n_scalars(), N_SCALARS);
@@ -17691,6 +17996,7 @@ mod tests {
             lv_slots: NET_SLOTS,
             bootstrap_match_equity: false,
             cache: None,
+            t1_val_cache: None,
         };
         let err_val = match legacy_eval.both(&[], &[&r_asym]) {
             Err(e) => e,
@@ -17959,7 +18265,7 @@ mod tests {
         );
         assert_eq!(
             default_cg_buckets("LATTICE_CG2", true),
-            vec![64, 128, 192, 224, 256, 384]
+            vec![32, 64, 128, 192, 224, 256, 384]
         );
         assert_eq!(
             default_cg_buckets("LATTICE_CG2", false),
@@ -19311,6 +19617,7 @@ mod tests {
             lv_slots: NET_SLOTS_ARB,
             bootstrap_match_equity: false,
             cache: None,
+            t1_val_cache: None,
         };
         let err_state = eval_s18.submit_with_trunks(&[], &[&st_d], &[false]);
         assert!(err_state.is_err(), "s18 must reject non-basic Necro in states");
@@ -19563,7 +19870,7 @@ mod tests {
         let _s_t1_a = enqueue_on(&q, mk_t1(40), Outs::default());
         let _s_t2 = enqueue_on(&q, mk_t2(64, 1024), Outs::default());
         let mut popped = Vec::new();
-        assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 50_000, true));
+        assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 50_000, true, 0, 0));
         assert_eq!(popped.len(), 1);
         assert_eq!(popped[0].batch.n1, 0, "pure-T2 must bypass T1 coalescing");
         assert_eq!(popped[0].batch.n2(), 64);
@@ -19573,7 +19880,7 @@ mod tests {
         let _s_t1_b = enqueue_on(&q, mk_t1(80), Outs::default());
         let _s_t1_c = enqueue_on(&q, mk_t1(80), Outs::default());
         let t0 = Instant::now();
-        assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 50_000, true));
+        assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 50_000, true, 0, 0));
         assert!(t0.elapsed() < Duration::from_millis(20));
         let sum_n1: usize = popped.iter().map(|j| j.batch.n1).sum();
         assert_eq!(sum_n1, 200);
@@ -19587,12 +19894,12 @@ mod tests {
         }
         q.cv.notify_all();
         let t1 = Instant::now();
-        assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 50_000, true));
+        assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 50_000, true, 0, 0));
         assert!(t1.elapsed() < Duration::from_millis(20));
         assert_eq!(popped.len(), 1);
         assert_eq!(popped[0].batch.n1, 12);
         finish_batch_on_queue(&q, 0);
-        assert!(!pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 50_000, true));
+        assert!(!pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 50_000, true, 0, 0));
     }
 
     #[test]
@@ -19623,10 +19930,10 @@ mod tests {
         let _s3 = enqueue_on(&q, mk_t2(58, 2000), Outs::default());
         let _s4 = enqueue_on(&q, mk_t2(58, 2000), Outs::default());
         let mut popped = Vec::new();
-        assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 0, true));
+        assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 0, true, 0, 0));
         assert_eq!(popped.len(), 3, "should stop at 174 rows (b192) before spilling to b256");
         finish_batch_on_queue(&q, 0);
-        assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 0, true));
+        assert!(pop_batch_from_queue_cfg(&q, &mut popped, 0, 192, 0, true, 0, 0));
         assert_eq!(popped.len(), 1);
         assert_eq!(popped[0].batch.n2(), 58);
     }
@@ -19725,11 +20032,12 @@ mod tests {
 
     #[test]
     fn wave1_decoupled_t2_buckets_t1_b192_and_min_cost_picker() {
-        // 1. Default decoupled 9-bucket Pareto T2 table with b224 (static TRT).
+        // 1. Default decoupled 10-bucket Pareto T2 table with (32, 2048) + b224 (static TRT).
         let b_static = default_t2_buckets(true, 64);
         assert_eq!(
             b_static,
             vec![
+                (32, 2048),
                 (64, 4096),
                 (128, 8192),
                 (192, 8192),
@@ -19741,7 +20049,7 @@ mod tests {
                 (384, 24576),
             ]
         );
-        // Min-cost picker: wave at (198, 7000) picks (224, 8192), NOT (256, 16384)!
+        // Min-cost picker: small batch picks (32, 2048); wave at (198, 7000) picks (224, 8192)!
         let pick = |rows: usize, kids: usize| -> (usize, usize) {
             b_static
                 .iter()
@@ -19750,6 +20058,9 @@ mod tests {
                 .min_by_key(|&(br, bk)| t2_bucket_cost(br, bk))
                 .expect("bucket fits")
         };
+        assert_eq!(pick(15, 600), (32, 2048));
+        assert_eq!(pick(32, 2048), (32, 2048));
+        assert_eq!(pick(33, 1000), (64, 4096));
         assert_eq!(pick(198, 7000), (224, 8192));
         assert_eq!(pick(198, 8191), (224, 8192));
         assert_eq!(pick(198, 8193), (224, 12288));
@@ -20033,6 +20344,291 @@ mod tests {
         assert!(max_lg < 4e-3, "logit diff {max_lg}");
         assert!(max_vl < 2e-3, "val diff {max_vl}");
     }
+
+    #[test]
+    fn t1_val_dedup_exact_obs_never_merges_different_opp_hands() {
+        // Soundness guardrail (`#187`): two sibling worlds with identical boards, mana, necros,
+        // and turn, where side-to-move is the opponent (`side == 1`) and ONLY the opponent's own
+        // hand differs (`Shield` vs `Drain`), MUST NEVER be merged by within-batch dedup or
+        // `T1ValCache`. Meanwhile, two states with identical `tier1.onnx` observable encodings
+        // (same `rspell`, `rdur`, `rboard`, `rterr`, `rreinf`, `rscal`, roster/necros) ARE
+        // deduplicated within-batch and served from `T1ValCache` on subsequent calls!
+        let mut base = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_DEADLY]);
+        base.cells = [0; CELLS];
+        base.pstate = [0; CELLS];
+        base.water = 0;
+        base.side = 1; // opponent to move (e.g. post-root sink / depth-1 node)
+        base.phase = PHASE_ATTACK;
+        base.turn = 5;
+        base.spawn_locked = false;
+        base.money = [4, 4];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.spells_enabled = true;
+
+        let mut sp_shield = SpellState::empty_hands(WAVE6_SPELL_MASK, true, 1001);
+        sp_shield.cold_mut().offered = None;
+        sp_shield.cold_mut().hands[1][SpellId::Shield.index()] = 1;
+
+        let mut sp_drain = SpellState::empty_hands(WAVE6_SPELL_MASK, true, 1002);
+        sp_drain.cold_mut().offered = None;
+        sp_drain.cold_mut().hands[1][SpellId::Drain.index()] = 1;
+
+        let mut s_w0 = base.clone();
+        s_w0.spells = Some(Box::new(sp_shield.clone()));
+        s_w0.prime_nw_hist();
+
+        let mut s_w1 = base.clone();
+        s_w1.spells = Some(Box::new(sp_drain));
+        s_w1.prime_nw_hist();
+
+        // Identical board `pos_key`, different opponent hand -> MUST NOT merge!
+        assert_eq!(s_w0.cells, s_w1.cells);
+        let st_w0 = StepState::begin(&s_w0, 1);
+        let st_w1 = StepState::begin(&s_w1, 2);
+        let st_w0_dup = StepState::begin(&s_w0, 3);
+
+        let t1_cache = T1ValCache::new(64);
+        let mut lru = ArbBaseLru::default();
+        let mut val_row_map =
+            HashMap::with_hasher(FastFixedState::with_seed(0x6172_625f_7661_6c35));
+        let mut n1_vo_pushed = 0usize;
+        let mut plan = Vec::new();
+        let mut store = Vec::new();
+
+        // Submit [w0 (Shield), w1 (Drain), w0_dup (Shield)] in one batch:
+        // w0 and w1 MUST produce 2 distinct GPU rows; w0_dup MUST dedup onto w0's row!
+        let r0 = resolve_arb_val_only(
+            &mut lru,
+            &mut val_row_map,
+            Some(&t1_cache),
+            &st_w0,
+            0,
+            N_GLOBAL_SCALARS_S50,
+            &mut n1_vo_pushed,
+            &mut plan,
+            &mut store,
+        );
+        let r1 = resolve_arb_val_only(
+            &mut lru,
+            &mut val_row_map,
+            Some(&t1_cache),
+            &st_w1,
+            1,
+            N_GLOBAL_SCALARS_S50,
+            &mut n1_vo_pushed,
+            &mut plan,
+            &mut store,
+        );
+        let r2 = resolve_arb_val_only(
+            &mut lru,
+            &mut val_row_map,
+            Some(&t1_cache),
+            &st_w0_dup,
+            2,
+            N_GLOBAL_SCALARS_S50,
+            &mut n1_vo_pushed,
+            &mut plan,
+            &mut store,
+        );
+
+        let (_, fp0) = r0.expect("w0 must require a GPU row");
+        let (_, fp1) = r1.expect("w1 (different opp hand) MUST NOT merge with w0");
+        assert_ne!(fp0, fp1, "different opponent hands must yield distinct arb_root_fp");
+        assert!(r2.is_none(), "exact identical observable state w0_dup must dedup within batch");
+        assert_eq!(n1_vo_pushed, 2);
+        assert_eq!(
+            plan,
+            vec![
+                (0, ValOnlySrc::ValRow(0)),
+                (1, ValOnlySrc::ValRow(1)),
+                (2, ValOnlySrc::ValRow(0)),
+            ]
+        );
+
+        // Unpack distinct GPU values (0.71 for Shield world, 0.29 for Drain world) and populate cache.
+        let mut out = Outs::default();
+        out.v1 = vec![0.71, 0.29];
+        let (_e, vals) = unpack_with_val_plan(
+            out,
+            0,
+            0,
+            &[],
+            &[0.0, 0.0, 0.0],
+            &[],
+            &plan,
+            &store,
+            Some(&t1_cache),
+            0.0,
+            1.0,
+        );
+        assert!((vals[0].v - 0.71).abs() < 1e-6);
+        assert!((vals[1].v - 0.29).abs() < 1e-6);
+        assert!((vals[2].v - 0.71).abs() < 1e-6);
+
+        // Second call: both worlds hit `T1ValCache` with their own distinct exact values (0 GPU rows).
+        val_row_map.clear();
+        n1_vo_pushed = 0;
+        plan.clear();
+        store.clear();
+        assert!(resolve_arb_val_only(
+            &mut lru,
+            &mut val_row_map,
+            Some(&t1_cache),
+            &st_w0,
+            0,
+            N_GLOBAL_SCALARS_S50,
+            &mut n1_vo_pushed,
+            &mut plan,
+            &mut store,
+        )
+        .is_none());
+        assert!(resolve_arb_val_only(
+            &mut lru,
+            &mut val_row_map,
+            Some(&t1_cache),
+            &st_w1,
+            1,
+            N_GLOBAL_SCALARS_S50,
+            &mut n1_vo_pushed,
+            &mut plan,
+            &mut store,
+        )
+        .is_none());
+        assert_eq!(n1_vo_pushed, 0);
+        assert_eq!(
+            plan,
+            vec![(0, ValOnlySrc::Cached(0.71)), (1, ValOnlySrc::Cached(0.29))]
+        );
+
+        // Side-to-move = Hero (`side == 0`) with identical Hero hand and opponent hand SIZE
+        // (even though opponent's hidden card differs: Shield vs Drain -> not in Hero's obs!)
+        // MUST share the exact same `tier1.onnx` observable input and dedup cleanly!
+        let mut h0 = s_w0.clone();
+        h0.side = 0;
+        h0.prime_nw_hist();
+        let mut h1 = s_w1.clone();
+        h1.side = 0;
+        h1.prime_nw_hist();
+        let st_h0 = StepState::begin(&h0, 10);
+        let st_h1 = StepState::begin(&h1, 11);
+        val_row_map.clear();
+        n1_vo_pushed = 0;
+        plan.clear();
+        store.clear();
+        assert!(resolve_arb_val_only(
+            &mut lru,
+            &mut val_row_map,
+            Some(&t1_cache),
+            &st_h0,
+            0,
+            N_GLOBAL_SCALARS_S50,
+            &mut n1_vo_pushed,
+            &mut plan,
+            &mut store,
+        )
+        .is_some());
+        assert!(resolve_arb_val_only(
+            &mut lru,
+            &mut val_row_map,
+            Some(&t1_cache),
+            &st_h1,
+            1,
+            N_GLOBAL_SCALARS_S50,
+            &mut n1_vo_pushed,
+            &mut plan,
+            &mut store,
+        )
+        .is_none());
+        assert_eq!(n1_vo_pushed, 1, "Hero-to-move identical observable states must dedup to 1 T1 row");
+    }
+
+    #[test]
+    fn t2_idle_micro_gather_coalesces_small_batches_and_respects_cap() {
+        let mk_t2 = |rows: usize| {
+            let mut b = Batch::default();
+            b.kids_len.resize(rows, 16);
+            b.kids_flat.resize(rows * 16, 0);
+            b
+        };
+
+        // 1. With `sessions == 2`, `busy == 0`, `t2_idle_us = 40ms`, `t2_idle_min = 64`:
+        //    a single 16-row job waits for more rows, and wakes IMMEDIATELY once total >= 64!
+        let q = Arc::new(Queue::default());
+        q.sessions.store(2, Relaxed);
+        let _s1 = enqueue_on(&q, mk_t2(16), Outs::default());
+        let qc = Arc::clone(&q);
+        let producer = spawn(move || {
+            sleep(Duration::from_millis(4));
+            let _s2 = enqueue_on(&qc, mk_t2(24), Outs::default());
+            let _s3 = enqueue_on(&qc, mk_t2(24), Outs::default());
+            (_s2, _s3)
+        });
+        let t0 = Instant::now();
+        let mut popped = Vec::new();
+        assert!(pop_batch_from_queue_cfg(
+            &q,
+            &mut popped,
+            0,
+            192,
+            0,
+            false,
+            40_000,
+            64,
+        ));
+        let elapsed = t0.elapsed();
+        let _keep = producer.join().unwrap();
+        let sum_rows: usize = popped.iter().map(|j| j.batch.n2()).sum();
+        assert_eq!(
+            sum_rows, 64,
+            "idle micro-gather must coalesce 16+24+24=64 T2 rows into 1 batch"
+        );
+        assert!(
+            elapsed < Duration::from_millis(30),
+            "hitting t2_idle_min=64 must wake immediately instead of waiting full 40ms cap (elapsed={elapsed:?})"
+        );
+        finish_batch_on_queue(&q, 0);
+
+        // 2. When no more jobs arrive, `t2_idle_us` cap releases cleanly without hanging.
+        let _s_solo = enqueue_on(&q, mk_t2(10), Outs::default());
+        let t1 = Instant::now();
+        assert!(pop_batch_from_queue_cfg(
+            &q,
+            &mut popped,
+            0,
+            192,
+            0,
+            false,
+            8_000,
+            64,
+        ));
+        assert!(t1.elapsed() >= Duration::from_millis(6));
+        assert_eq!(popped.len(), 1);
+        assert_eq!(popped[0].batch.n2(), 10);
+        finish_batch_on_queue(&q, 0);
+
+        // 3. When `sessions == 1`, `t2_idle_us` never stalls single-session firing.
+        q.sessions.store(1, Relaxed);
+        let _s_one = enqueue_on(&q, mk_t2(4), Outs::default());
+        let t2 = Instant::now();
+        assert!(pop_batch_from_queue_cfg(
+            &q,
+            &mut popped,
+            0,
+            192,
+            0,
+            false,
+            50_000,
+            64,
+        ));
+        assert!(
+            t2.elapsed() < Duration::from_millis(15),
+            "sessions==1 must bypass multi-session t2_idle_us"
+        );
+        assert_eq!(popped.len(), 1);
+        finish_batch_on_queue(&q, 0);
+    }
 }
 
 #[cfg(test)]
@@ -20155,6 +20751,7 @@ mod exile_tests {
             lv_slots: NET_SLOTS_V46,
             bootstrap_match_equity: false,
             cache: None,
+            t1_val_cache: None,
         };
         let eval_47 = OrtLatticeEval {
             queue: Arc::new(Queue::default()),
@@ -20173,6 +20770,7 @@ mod exile_tests {
             lv_slots: NET_SLOTS,
             bootstrap_match_equity: false,
             cache: None,
+            t1_val_cache: None,
         };
         assert_eq!(eval_46.lv_slots(), 46);
         assert_eq!(eval_47.lv_slots(), 47);

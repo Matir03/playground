@@ -7943,8 +7943,10 @@ impl Tier1 {
         XWORLD_SHARED_STATS[0].fetch_add(1, AtomicOrdering::Relaxed);
     }
 
-    /// Own-hand non-starvation schedule (`#128` §2.4): inject from `ChanceTurnPool` iff the
-    /// world holds 0 cards OR its own-lattice child count has met `own_quota(tot) = (tot + 2) / 3`.
+    /// Own-hand non-starvation schedule (`#128` §2.4, `#186` low-visit fix): inject from
+    /// `ChanceTurnPool` iff the world holds 0 cards OR its own-lattice child count has met
+    /// `own_quota(tot) = ((tot + 2) / 3).max(1)` (requiring `own >= 1` before any shared
+    /// injection on spell-holding worlds).
     fn should_inject_shared(&self, wt: u32) -> bool {
         let nd = &self.nodes[wt as usize];
         let hand_size = nd
@@ -7963,7 +7965,7 @@ impl Tier1 {
             .iter()
             .filter(|&&c| self.nodes[c as usize].origin != ORIGIN_SHARED)
             .count();
-        let own_quota = (tot + 2) / 3;
+        let own_quota = ((tot + 2) / 3).max(1);
         own >= own_quota
     }
 
@@ -20405,6 +20407,88 @@ mod cross_world_share_tests {
             t1.stats.shared_inj >= 1,
             "expected stats.shared_inj >= 1, got {}",
             t1.stats.shared_inj
+        );
+    }
+
+    #[test]
+    fn cross_world_own_quota_requires_first_own_child_for_spell_hand() {
+        // `#186` regression: when a sibling world holds >= 1 card (`hand_size > 0`),
+        // `own_quota(0) = 1` must forbid injecting a shared opponent turn before that world
+        // has explored at least 1 own-lattice child (`own >= 1`), preventing low-visit bias.
+        // Once `own >= 1` (`tot == 1`), `should_inject_shared` becomes true so subsequent
+        // visits can inject `ORIGIN_SHARED`.
+        let mut base = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_DEADLY]);
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.water = 0;
+        base.side = 0;
+        base.phase = PHASE_ATTACK;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.money = [0, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[idx(5, 5) as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[idx(8, 8) as usize] = encode_cell(1, Unit::WARG);
+        base.prime_nw_hist();
+
+        let mut sp0 = SpellState::empty_hands(WAVE6_SPELL_MASK, true, 301);
+        sp0.cold_mut().offered = None;
+        let mut sp1 = SpellState::empty_hands(WAVE6_SPELL_MASK, true, 302);
+        sp1.cold_mut().offered = None;
+        sp1.cold_mut().hands[1][SpellId::Drain.index()] = 1;
+        base.spells_enabled = true;
+        base.spells = Some(Box::new(sp0.clone()));
+        base.prime_nw_hist();
+
+        let worlds = vec![Arc::clone(&sp0.cold), Arc::clone(&sp1.cold)];
+        let mut params = T1Params::default();
+        params.spells_det_k = 2;
+        params.cross_world_share = true;
+        params.pw_c = 1.0;
+        params.pw_alpha = 0.0;
+        params.pw_c_deep = 4.0;
+        params.pw_alpha_deep = 0.5;
+        params.t2_take = true;
+
+        let mut t1 = Tier1::new(StepState::begin(&base, 77), params);
+        t1.set_root_spell_worlds(worlds);
+
+        // Visit 1 creates chance node [w_0 (0 cards), w_1 (Drain)]; visit 2 widens w_0 and
+        // publishes a legal 0-card opponent turn into `chance_pools[c]`.
+        t1.run(&ConstEval, 2).unwrap();
+        let c = t1.nodes[0].children[0];
+        assert!(t1.nodes[c as usize].is_chance);
+        let w0 = t1.nodes[c as usize].children[0];
+        let w1 = t1.nodes[c as usize].children[1];
+        assert!(t1.nodes[w0 as usize].children.len() >= 1);
+        assert!(t1.chance_pools.get(&c).is_some_and(|p| !p.entries.is_empty()));
+        assert_eq!(t1.nodes[w1 as usize].children.len(), 0);
+        // Before any own child, `w_1` (holding Drain) MUST NOT allow shared injection,
+        // while a 0-card world (`w_0`) still satisfies `should_inject_shared`.
+        assert!(t1.should_inject_shared(w0));
+        assert!(
+            !t1.should_inject_shared(w1),
+            "spell-holding world with 0 own children must require own >= 1 before shared inject"
+        );
+
+        // Visit 3 goes to `w_1`: MUST build `w_1`'s own lattice and attach an own-lattice child first!
+        t1.run(&ConstEval, 1).unwrap();
+        assert!(
+            t1.nodes[w1 as usize].lattice.is_some(),
+            "w_1 must allocate its own lattice on its very first visit"
+        );
+        assert_eq!(t1.nodes[w1 as usize].children.len(), 1);
+        let first_child = t1.nodes[w1 as usize].children[0];
+        assert_ne!(
+            t1.nodes[first_child as usize].origin, ORIGIN_SHARED,
+            "w_1's first child must be an own-lattice child, not ORIGIN_SHARED"
+        );
+        // Once `own == 1`, `should_inject_shared(w_1)` unlocks for subsequent visits!
+        assert!(
+            t1.should_inject_shared(w1),
+            "after w_1 explores 1 own child, own_quota(1)=1 must allow shared injection"
         );
     }
 }
