@@ -8261,6 +8261,22 @@ fn solve_pcb_internal_mode(
     )
 }
 
+#[inline]
+fn compute_portal_reserve(
+    has_portal: bool,
+    is_complete: bool,
+    full_pareto: bool,
+    total_budget: u32,
+) -> u32 {
+    if !has_portal {
+        0
+    } else if !is_complete && !full_pareto && total_budget == SUBSOLVE_BUDGET_PARTIAL {
+        16.min(total_budget / 4)
+    } else {
+        total_budget * 3 / 8
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_pcb_internal_mode_depth(
     ctx: &PcbCtx,
@@ -8342,15 +8358,7 @@ fn solve_pcb_internal_mode_depth(
     } else {
         SUBSOLVE_BUDGET_FEASIBLE
     };
-    let portal_reserve = if has_portal {
-        if !is_complete && !full_pareto {
-            16.min(total_budget / 4)
-        } else {
-            total_budget * 3 / 8
-        }
-    } else {
-        0
-    };
+    let portal_reserve = compute_portal_reserve(has_portal, is_complete, full_pareto, total_budget);
     let mut zero_rem = total_budget - portal_reserve;
     let mut rem_pins = pin_budget;
 
@@ -9700,14 +9708,14 @@ pub fn pcb_witness_completion_steps(
         false,
         EmitMode::WitnessNoMoves,
         1,
-        PARTIAL_PIN_BUDGET,
+        LAZY_ESCALATE_PIN_BUDGET,
         skip_bb,
     );
     if verdict == PcbFeasVerdict::Feasible
         || verdict == PcbFeasVerdict::Infeasible
         || skip_bb == 0
     {
-        let level = if tier2_exhausted { 2 } else { 0 };
+        let level = if tier2_exhausted { 2 } else { 1 };
         pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, verdict, level);
     }
     let Some((real, plan, _)) = sols.first() else {
@@ -10186,7 +10194,8 @@ mod tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache, is_pcb_move_legal,
+        clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache, compute_portal_reserve,
+        is_pcb_move_legal,
         pcb_enumerate_pareto, pcb_fast_cache_accepts_spawn, pcb_fast_cache_lookup,
         pcb_feas_cache_insert, pcb_feas_cache_insert_verified, pcb_feasible,
         pcb_feasible_cached_lookup_full, pcb_feasible_complete_checked,
@@ -10201,6 +10210,7 @@ mod tests {
         PcbWitnessSteps, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT,
         CAT3_SPAWN, LAZY_ESCALATE_PIN_BUDGET, NUM_CAT3, PARTIAL_PORTAL_LIMIT,
         PCB_FAST_CACHE_SIZE, PCB_FEAS_CACHE_SETS, SUBSOLVE_BUDGET_FEASIBLE,
+        SUBSOLVE_BUDGET_PARTIAL,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb};
     use crate::game::{
@@ -14059,6 +14069,21 @@ mod tests {
     ///    with 0 reprobes!
     #[test]
     fn wave13_three_tier_completeness_parity_vs_tier1_baseline() {
+        // Explicitly assert Tier-1 and Tier-2 retain the exact `1dcdd75` parameters, including
+        // the `3/8` (`192`) portal reserve, while only Tier-0 (`SUBSOLVE_BUDGET_PARTIAL = 64`)
+        // uses the bounded `16`-subsolve portal reserve.
+        assert_eq!(SUBSOLVE_BUDGET_PARTIAL, 64);
+        assert_eq!(SUBSOLVE_BUDGET_FEASIBLE, 512);
+        assert_eq!(LAZY_ESCALATE_PIN_BUDGET, 16);
+        assert_eq!(
+            compute_portal_reserve(true, false, false, SUBSOLVE_BUDGET_PARTIAL),
+            16
+        );
+        assert_eq!(
+            compute_portal_reserve(true, false, false, SUBSOLVE_BUDGET_FEASIBLE),
+            512 * 3 / 8
+        );
+
         let mut rng = ChaCha8Rng::seed_from_u64(0xBA13_13C2_2026);
         let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
         let spells_pool = [
@@ -14073,7 +14098,10 @@ mod tests {
 
         let mut base_feas = 0usize;
         let mut chain_feas = 0usize;
+        let mut base_t2_feas = 0usize;
+        let mut chain_t2_feas = 0usize;
         let mut regressions = 0usize;
+        let mut regressions_t2 = 0usize;
         let mut false_infeas = 0usize;
         let mut tier2_skipped_portals = 0usize;
 
@@ -14130,7 +14158,7 @@ mod tests {
                 }
             }
 
-            // Direct `1dcdd75` tier-1 baseline `(depth=1, 16 pins, 512 subsolves)`.
+            // Direct `1dcdd75` tier-1 baseline `(depth=1, 16 pins, 512 subsolves, 3/8 portal reserve)`.
             let (v_base, _, _, _) = solve_pcb_internal_mode_depth(
                 &ctx,
                 nm,
@@ -14145,8 +14173,23 @@ mod tests {
             if v_base == PcbFeasVerdict::Feasible {
                 base_feas += 1;
             }
+            // Direct `1dcdd75` tier-2 uncapped baseline `(depth=2, u32::MAX, 512, 3/8 portal reserve)`.
+            let (v_base_t2, _, _, _) = solve_pcb_internal_mode_depth(
+                &ctx,
+                nm,
+                &sp,
+                false,
+                false,
+                EmitMode::FeasibleOnly,
+                2,
+                u32::MAX,
+                0,
+            );
+            if v_base_t2 == PcbFeasVerdict::Feasible {
+                base_t2_feas += 1;
+            }
 
-            // New production chain (`tier0: 64/4 -> tier1: 512/16`).
+            // New production chain (`tier0: 64/4 -> tier1: 512/16` and `tier0 -> tier1 -> tier2`).
             clear_pcb_feas_cache();
             clear_pcb_fast_cache();
             let _ = take_pcb_uncapped_reprobes();
@@ -14181,20 +14224,37 @@ mod tests {
                     v1
                 }
             };
+            let v_chain_t2 = if v_chain == PcbFeasVerdict::Capped {
+                pcb_feasible_uncapped_tri(&ctx, nm, &sp)
+            } else {
+                v_chain
+            };
             if v_chain == PcbFeasVerdict::Feasible {
                 chain_feas += 1;
+            }
+            if v_chain_t2 == PcbFeasVerdict::Feasible {
+                chain_t2_feas += 1;
             }
             if v_base == PcbFeasVerdict::Feasible && v_chain != PcbFeasVerdict::Feasible {
                 regressions += 1;
             }
-            if v_base == PcbFeasVerdict::Feasible && v0 == PcbFeasVerdict::Infeasible {
+            if v_base_t2 == PcbFeasVerdict::Feasible && v_chain_t2 != PcbFeasVerdict::Feasible {
+                regressions_t2 += 1;
+            }
+            if (v_base == PcbFeasVerdict::Feasible || v_base_t2 == PcbFeasVerdict::Feasible)
+                && v0 == PcbFeasVerdict::Infeasible
+            {
                 false_infeas += 1;
             }
         }
         eprintln!(
-            "[wave13_3tier_parity] 200 boards: base_feas={base_feas} chain_feas={chain_feas} regressions={regressions} false_infeas={false_infeas} tier2_skipped_portals={tier2_skipped_portals}"
+            "[wave13_3tier_parity] 200 boards: t1(base={base_feas} chain={chain_feas} reg={regressions}) t2(base={base_t2_feas} chain={chain_t2_feas} reg={regressions_t2}) false_infeas={false_infeas} tier2_skipped_portals={tier2_skipped_portals}"
         );
         assert_eq!(regressions, 0, "tier0->tier1 must have 0 Feasible regressions vs 1dcdd75");
+        assert_eq!(
+            regressions_t2, 0,
+            "tier0->tier1->tier2 must have 0 Feasible regressions vs 1dcdd75"
+        );
         assert_eq!(false_infeas, 0, "tier0 must never return false Infeasible");
         assert!(
             tier2_skipped_portals >= 1,
