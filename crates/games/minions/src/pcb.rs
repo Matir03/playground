@@ -7914,6 +7914,7 @@ fn fast_validate(
 /// representative exists (preferring `ctx.necro_pos`), and prunes strictly dominated
 /// cover signatures in `!full_pareto` mode.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn build_dedup_necro_cands(
     ctx: &PcbCtx,
     necro_idx: usize,
@@ -7922,10 +7923,16 @@ fn build_dedup_necro_cands(
     s_bb_by_type: &[Bb; NUM_UNITS],
     is_complete: bool,
     full_pareto: bool,
+    skip_necro_bb: Bb,
+    skipped_any_necro: &mut bool,
     capped: &mut bool,
 ) -> (Vec<u8>, Vec<u8>) {
     let necro_u = &ctx.units[necro_idx];
-    let avail = necro_u.reach_0 & !s_mask;
+    let raw_avail = necro_u.reach_0 & !s_mask;
+    if skip_necro_bb != 0 && (raw_avail & skip_necro_bb) != 0 {
+        *skipped_any_necro = true;
+    }
+    let avail = raw_avail & !skip_necro_bb;
     if avail == 0 {
         return (Vec::new(), Vec::new());
     }
@@ -8137,9 +8144,11 @@ fn solve_pcb_internal_mode(
         emit_mode,
         init_refine_depth,
         pin_budget,
+        0,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_pcb_internal_mode_depth(
     ctx: &PcbCtx,
     necro_move: u8,
@@ -8149,6 +8158,7 @@ fn solve_pcb_internal_mode_depth(
     emit_mode: EmitMode,
     init_refine_depth: u8,
     pin_budget: u32,
+    skip_necro_bb: Bb,
 ) -> (PcbFeasVerdict, Vec<(PcbRealization, PcbPlan, Vec<MinionsMove>)>, u32) {
     let Ok((necro_final_opt, s_mask)) = fast_validate(ctx, necro_move, spawns, is_complete) else {
         return (PcbFeasVerdict::Infeasible, Vec::new(), 0);
@@ -8163,6 +8173,7 @@ fn solve_pcb_internal_mode_depth(
     }
 
     let mut capped = false;
+    let mut skipped_any_necro = false;
     let groups = group_types(ctx, spawns, s_mask);
 
     // Collect spawnable target hexes (excluding hexes locked by a same-type `forced_stay` unit).
@@ -8202,6 +8213,8 @@ fn solve_pcb_internal_mode_depth(
             &groups.s_bb,
             is_complete,
             full_pareto,
+            skip_necro_bb,
+            &mut skipped_any_necro,
             &mut capped,
         );
         necro_dyn = nc;
@@ -8231,6 +8244,14 @@ fn solve_pcb_internal_mode_depth(
     if zero_portal_possible {
         let zero_subset = [0u128];
         'zero_outer: for &nf in necro_cands {
+            if necro_final_opt.is_none()
+                && skip_necro_bb != 0
+                && nf != NO_CELL
+                && has(skip_necro_bb, nf)
+            {
+                skipped_any_necro = true;
+                continue;
+            }
             if zero_rem == 0 {
                 capped = true;
                 break 'zero_outer;
@@ -8299,6 +8320,14 @@ fn solve_pcb_internal_mode_depth(
                 portal_necro_cands
             };
             for &nf in portal_nfs {
+                if necro_final_opt.is_none()
+                    && skip_necro_bb != 0
+                    && nf != NO_CELL
+                    && has(skip_necro_bb, nf)
+                {
+                    skipped_any_necro = true;
+                    continue;
+                }
                 if portal_subsolves >= portal_limit || portal_rem == 0 {
                     capped = true;
                     break;
@@ -8331,7 +8360,7 @@ fn solve_pcb_internal_mode_depth(
     let used = zero_used + (portal_rem_start - portal_rem);
     let verdict = if !raw.is_empty() {
         PcbFeasVerdict::Feasible
-    } else if capped {
+    } else if capped || skipped_any_necro {
         PcbFeasVerdict::Capped
     } else {
         PcbFeasVerdict::Infeasible
@@ -8473,6 +8502,47 @@ impl PcbFastAccept {
     #[inline]
     pub fn accepts_necro_dest(&self, dst: u8) -> bool {
         dst != NO_CELL && has(self.fast_necro_bb, dst)
+    }
+
+    /// Monotonically union `other`'s proven-feasible fast-accept bits into `self`.
+    /// Both `self` and `other` must be sound fast-accept witnesses for the exact same
+    /// `(ctx_id, necro_move, spawns)` state; their union is 100% sound.
+    pub fn union_with(&mut self, other: &Self) {
+        self.fast_necro_bb |= other.fast_necro_bb;
+        let combined_mask = self.type_mask | other.type_mask;
+        if combined_mask == self.type_mask {
+            let mut m = other.type_mask;
+            let mut oi = 0usize;
+            while m != 0 {
+                let t = m.trailing_zeros();
+                let bit_t = 1u32 << t;
+                let si = (self.type_mask & (bit_t - 1)).count_ones() as usize;
+                self.bbs[si] |= other.bbs[oi];
+                oi += 1;
+                m &= m - 1;
+            }
+            return;
+        }
+        let mut out = Vec::with_capacity(combined_mask.count_ones() as usize);
+        let mut m = combined_mask;
+        let mut si = 0usize;
+        let mut oi = 0usize;
+        while m != 0 {
+            let bit_t = 1u32 << m.trailing_zeros();
+            let mut bb: Bb = 0;
+            if (self.type_mask & bit_t) != 0 {
+                bb |= self.bbs[si];
+                si += 1;
+            }
+            if (other.type_mask & bit_t) != 0 {
+                bb |= other.bbs[oi];
+                oi += 1;
+            }
+            out.push(bb);
+            m &= m - 1;
+        }
+        self.type_mask = combined_mask;
+        self.bbs = out.into_boxed_slice();
     }
 
     /// Unpack compact `PcbFastAccept` back into a `PcbFastWitness` (`has_witness = true`).
@@ -8757,6 +8827,15 @@ pub fn pcb_fast_cache_insert(
         let mut cache = cell.borrow_mut();
         if cache.is_empty() {
             cache.resize_with(PCB_FAST_CACHE_SIZE, || None);
+        }
+        if let Some(entry) = &mut cache[idx] {
+            if entry.ctx_id == ctx.ctx_id
+                && entry.necro_move == necro_move
+                && entry.spawns == *spawns
+            {
+                entry.fast.union_with(&fast);
+                return;
+            }
         }
         cache[idx] = Some(PcbFastCacheEntry {
             ctx_id: ctx.ctx_id,
@@ -9058,6 +9137,7 @@ fn build_fast_witness_from_plan(
     // using remaining uncontested reinforcements / gold / spell budget.
     if ctx.allow_spawn {
         let mut free_cover: Bb = 0;
+        let mut walk_free_cover: Bb = 0;
         let mut lesser_cover: Bb = 0;
         let mut spawn_spell_cover: Bb = 0;
         let mut far_cover: Bb = 0;
@@ -9093,6 +9173,22 @@ fn build_fast_witness_from_plan(
             let d1 = dilate(bit(ah));
             if u.native_spawn {
                 free_cover |= d1;
+                if zero_spell_plan
+                    && !u.is_necro
+                    && ep.uncommitted
+                    && !ep.blink_bounced
+                    && ep.walk_hex == u.pos
+                    && !used_as_anchor[i]
+                    && !u.forced_stay
+                    && !u.in_combat
+                    && u.can_move
+                    && grant_adj_bb == 0
+                {
+                    let step1 = (u.reach_0 & dilate(bit(u.pos))) & !touched_bb;
+                    if step1 != 0 {
+                        walk_free_cover |= dilate(step1);
+                    }
+                }
             } else if !u.is_necro {
                 if can_lesser && u.banner_ok && !used_as_anchor[i] {
                     lesser_cover |= d1;
@@ -9112,7 +9208,9 @@ fn build_fast_witness_from_plan(
             }
         }
 
-        let norm_cover = (free_cover | lesser_cover | spawn_spell_cover | far_cover) & !touched_bb;
+        let norm_cover =
+            (free_cover | walk_free_cover | lesser_cover | spawn_spell_cover | far_cover)
+                & !touched_bb;
         let free_untouched = free_cover & !touched_bb;
         if norm_cover != 0 {
             let rem_money = ctx.money_0.saturating_sub(real.gold_spent);
@@ -9203,20 +9301,93 @@ pub fn pcb_partial_witness(
     wit
 }
 
-/// Extract concrete completion steps `(necro_dest_opt, uncommitted_unit_placements)` from a single
-/// 0-move witness plan for an incomplete partial post-combat board `(necro_move, spawns)`.
-/// Used by `Lattice::follow_kid` when `PCB_DONE_CHOICE` is not yet offered so follow mode walks
-/// directly along a guaranteed-feasible witness toward `PCB_DONE_CHOICE` with 0 backtracks.
+/// Outcome of [`pcb_witness_completion_steps`] for an incomplete partial post-combat board.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PcbWitnessSteps {
+    /// Exact partial infeasibility (`PcbFeasVerdict::Infeasible`) proven for this node's exact
+    /// `(ctx_id, necro_move, spawns)` partial (downward-monotone: 0 legal completions exist).
+    ProvenInfeasible,
+    /// Solver hit internal caps (or skipped already-dead Necromancer destinations without proving
+    /// full partial infeasibility): node may still admit a legal completion.
+    Capped,
+    /// Concrete completion steps extracted from a verified 0-move witness plan:
+    /// optional uncommitted Necromancer destination and ordered `(unit_id, hex)` placements
+    /// (uncommitted existing units first, then uncommitted `plan.fresh` units).
+    Steps {
+        necro_dst: Option<u8>,
+        placements: Vec<(u8, u8)>,
+    },
+}
+
+#[inline]
+fn actor_final_hex(
+    plan: &PcbPlan,
+    actor: ActorId,
+    init_hex: u8,
+    pre_shifts: &SmallPath,
+    post_shifts: &SmallPath,
+) -> u8 {
+    let mut pos = if pre_shifts.len > 0 {
+        pre_shifts.steps[pre_shifts.len as usize - 1].to
+    } else {
+        init_hex
+    };
+    if plan.portals.is_empty() {
+        for &(mid_a, ref ms) in &plan.mid_shifts {
+            if mid_a == actor && ms.len > 0 {
+                pos = ms.steps[ms.len as usize - 1].to;
+            }
+        }
+    } else {
+        for (pi, pp) in plan.portals.iter().enumerate() {
+            if pp.a == actor {
+                pos = pp.hex_b;
+            } else if pp.b == actor {
+                pos = pp.hex_a;
+            }
+            if pi == 0 {
+                for &(mid_a, ref ms) in &plan.mid_shifts {
+                    if mid_a == actor && ms.len > 0 {
+                        pos = ms.steps[ms.len as usize - 1].to;
+                    }
+                }
+            }
+        }
+    }
+    if post_shifts.len > 0 {
+        pos = post_shifts.steps[post_shifts.len as usize - 1].to;
+    }
+    pos
+}
+
+/// Extract concrete completion steps from a single 0-move witness plan for an incomplete partial
+/// post-combat board `(necro_move, spawns)`, skipping any Necromancer destination in `dead_necro_bb`
+/// when `necro_move == NO_MOVE`.
+///
+/// Returns:
+/// - [`PcbWitnessSteps::ProvenInfeasible`] ONLY when exact partial `PcbFeasVerdict::Infeasible`
+///   is proven for the exact `(ctx.ctx_id, necro_move, spawns)` partial (never when `Capped` or
+///   when `dead_necro_bb` skipped a Necromancer candidate).
+/// - [`PcbWitnessSteps::Capped`] when the search capped or skipped dead Necro destinations without
+///   finding a live witness.
+/// - [`PcbWitnessSteps::Steps`] with `necro_dst` and uncommitted `(unit_id, hex)` placements
+///   (existing units first, then `plan.fresh` units).
 pub fn pcb_witness_completion_steps(
     ctx: &PcbCtx,
     necro_move: u8,
     spawns: &[u8; NUM_CELLS],
-) -> Option<(Option<u8>, Vec<(u8, u8)>)> {
+    dead_necro_bb: Bb,
+) -> PcbWitnessSteps {
     if let Some(verdict) = pcb_feasible_cached_lookup(ctx, necro_move, spawns, false) {
         if verdict == PcbFeasVerdict::Infeasible {
-            return None;
+            return PcbWitnessSteps::ProvenInfeasible;
         }
     }
+    let skip_bb = if necro_move == NO_MOVE {
+        dead_necro_bb
+    } else {
+        0
+    };
     let (verdict, sols, _) = solve_pcb_internal_mode_depth(
         ctx,
         necro_move,
@@ -9226,9 +9397,20 @@ pub fn pcb_witness_completion_steps(
         EmitMode::WitnessNoMoves,
         2,
         u32::MAX,
+        skip_bb,
     );
-    pcb_feas_cache_insert(ctx.ctx_id, necro_move, spawns, false, verdict);
-    let (real, plan, _) = sols.first()?;
+    if verdict == PcbFeasVerdict::Feasible
+        || verdict == PcbFeasVerdict::Infeasible
+        || skip_bb == 0
+    {
+        pcb_feas_cache_insert(ctx.ctx_id, necro_move, spawns, false, verdict);
+    }
+    let Some((real, plan, _)) = sols.first() else {
+        return match verdict {
+            PcbFeasVerdict::Infeasible => PcbWitnessSteps::ProvenInfeasible,
+            PcbFeasVerdict::Capped | PcbFeasVerdict::Feasible => PcbWitnessSteps::Capped,
+        };
+    };
     let wit = build_fast_witness_from_plan(ctx, necro_move, spawns, real, plan, false);
     if let Some(fa) = PcbFastAccept::from_witness(&wit) {
         pcb_fast_cache_insert(ctx, necro_move, spawns, fa);
@@ -9238,30 +9420,51 @@ pub fn pcb_witness_completion_steps(
     } else {
         None
     };
-    let mut uncomm = Vec::new();
+    let mut placements = Vec::new();
     for (wi, u) in ctx.units.iter().enumerate() {
         if u.is_necro {
             continue;
         }
         let ep = &plan.existing[wi];
-        if !ep.uncommitted || ep.exiled {
+        if !ep.uncommitted || ep.exiled || ep.blink_bounced {
             continue;
         }
-        let fin_h = if ep.post_shifts.len > 0 {
-            ep.post_shifts.steps[ep.post_shifts.len as usize - 1].to
-        } else if ep.pre_shifts.len > 0 {
-            ep.pre_shifts.steps[ep.pre_shifts.len as usize - 1].to
-        } else {
-            ep.walk_hex
-        };
+        let fin_h = actor_final_hex(
+            plan,
+            ActorId::existing(wi),
+            ep.walk_hex,
+            &ep.pre_shifts,
+            &ep.post_shifts,
+        );
         if fin_h != NO_CELL
             && spawns[fin_h as usize] == 0
             && has(ctx.type_allowed_final_bb[u.utype.index()], fin_h)
         {
-            uncomm.push((u.utype.0, fin_h));
+            placements.push((u.utype.0, fin_h));
         }
     }
-    Some((necro_dst, uncomm))
+    for (fi, fp) in plan.fresh.iter().enumerate() {
+        if fp.exiled_after {
+            continue;
+        }
+        let fin_h = actor_final_hex(
+            plan,
+            ActorId::fresh(fi),
+            fp.spawn_hex,
+            &fp.pre_shifts,
+            &fp.post_shifts,
+        );
+        if fin_h != NO_CELL
+            && spawns[fin_h as usize] == 0
+            && has(ctx.type_allowed_final_bb[fp.utype.index()], fin_h)
+        {
+            placements.push((fp.utype.0, fin_h));
+        }
+    }
+    PcbWitnessSteps::Steps {
+        necro_dst,
+        placements,
+    }
 }
 
 /// Tri-state feasibility predicate distinguishing proven `Infeasible` from `Capped`
@@ -9341,6 +9544,7 @@ pub fn pcb_feasible_complete_checked_with_witness(
             );
             pcb_feas_cache_insert(ctx.ctx_id, necro_move, spawns, false, PcbFeasVerdict::Feasible);
             let fast = if real.counts == [0; NUM_CAT3]
+                && real.exiled_mask == 0
                 && plan.portals.is_empty()
                 && plan.spawn_grant_mask == 0
             {
@@ -9601,6 +9805,7 @@ mod tests {
         pcb_enumerate_pareto, pcb_fast_cache_accepts_spawn, pcb_fast_cache_lookup, pcb_feasible,
         pcb_feasible_complete_checked, pcb_feasible_complete_checked_with_witness, pcb_feasible_tri,
         pcb_partial_witness, pcb_realize_to_moves, pcb_witness_completion_steps, prune_pareto,
+        PcbWitnessSteps,
         set_pcb_feas_cache_enabled, set_type_sol_cache_enabled, solve_pcb_internal,
         solve_pcb_internal_counted, take_pcb_feas_cache_hits, take_type_sol_cache_hits,
         verify_moves_on_state, PcbCtx, PcbFeasVerdict, PcbRealization, CAT3_FAR, CAT3_LESSER,
@@ -13018,8 +13223,13 @@ mod tests {
         assert_eq!(wit1.fast_accept_bb, wit2.fast_accept_bb);
 
         // 3. `pcb_witness_completion_steps` yields valid completion steps on incomplete board.
-        let (nd_opt, uncomm) = pcb_witness_completion_steps(&ctx, NO_MOVE, &ctx.forced_spawns)
-            .expect("incomplete board must yield witness completion steps");
+        let PcbWitnessSteps::Steps {
+            necro_dst: nd_opt,
+            placements: uncomm,
+        } = pcb_witness_completion_steps(&ctx, NO_MOVE, &ctx.forced_spawns, 0)
+        else {
+            panic!("incomplete board must yield witness completion steps");
+        };
         let nd = nd_opt.expect("uncommitted necro must have witness destination");
         let nm_w = offset_index(n0, nd).expect("witness necro dest must be valid offset");
         assert!(pcb_feasible(&ctx, nm_w, &ctx.forced_spawns, false));
@@ -13039,5 +13249,110 @@ mod tests {
             pcb_feasible_complete_checked(&s, &ctx, nm_w, &step_sp),
             "applying all witness completion steps must immediately enable PCB_DONE"
         );
+    }
+
+    /// Regression for Wave-8 Fix (4a) (`PcbWitnessSteps`):
+    /// 1. Exact infeasible partial returns `PcbWitnessSteps::ProvenInfeasible` (not `Capped`).
+    /// 2. Passing `dead_necro_bb` skips already-dead Necromancer destinations and yields a live
+    ///    witness destination instead; if `dead_necro_bb` skips every feasible Necro destination,
+    ///    returns `PcbWitnessSteps::Capped` (NEVER spurious `ProvenInfeasible`!).
+    /// 3. `placements` includes uncommitted `plan.fresh` placements when a witness relies on fresh
+    ///    spawns (e.g. Blink-bounced existing unit respawned via `plan.fresh`).
+    #[test]
+    fn pcb_witness_completion_steps_proven_infeasible_skip_dead_necro_and_fresh_placements() {
+        let mut s = make_full46_state(FULL_46_SPELL_MASK, 0, 0, &[], 2);
+        s.water = 0;
+        let n0 = idx(3, 3);
+        let z0 = idx(3, 4);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, idx(8, 8));
+        place(&mut s, 0, Unit::ZOMBIE, z0);
+        let ctx = PcbCtx::new(&s, &s, 0, false);
+
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+
+        // 1. Exact infeasible partial: 0 gold, 0 reinforcements, requesting a second Zombie at (2, 3)
+        //    plus existing Zombie at (3, 4) -> strictly infeasible!
+        let mut sp_infeas = [0u8; NUM_CELLS];
+        sp_infeas[z0 as usize] = Unit::ZOMBIE.0;
+        sp_infeas[idx(2, 3) as usize] = Unit::ZOMBIE.0;
+        assert_eq!(
+            pcb_witness_completion_steps(&ctx, NO_MOVE, &sp_infeas, 0),
+            PcbWitnessSteps::ProvenInfeasible,
+            "exact infeasible partial must return PcbWitnessSteps::ProvenInfeasible"
+        );
+
+        // 2. Skipping `sols[0].necro_final` via `dead_necro_bb` yields a DIFFERENT live Necro dest!
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        let PcbWitnessSteps::Steps {
+            necro_dst: Some(nd1),
+            ..
+        } = pcb_witness_completion_steps(&ctx, NO_MOVE, &ctx.forced_spawns, 0)
+        else {
+            panic!("feasible partial must return witness Steps with necro_dst");
+        };
+        let PcbWitnessSteps::Steps {
+            necro_dst: Some(nd2),
+            ..
+        } = pcb_witness_completion_steps(&ctx, NO_MOVE, &ctx.forced_spawns, bit(nd1))
+        else {
+            panic!("skipping one dead necro dest must still yield another live witness necro_dst");
+        };
+        assert_ne!(nd1, nd2, "dead_necro_bb must skip dead necro destination");
+
+        // Skipping EVERY reachable Necro destination must return `Capped`, NEVER `ProvenInfeasible`!
+        let all_necro_reach = ctx.units[ctx.necro_idx.unwrap()].reach_0;
+        assert_eq!(
+            pcb_witness_completion_steps(&ctx, NO_MOVE, &ctx.forced_spawns, all_necro_reach),
+            PcbWitnessSteps::Capped,
+            "skipping all feasible necro destinations must return Capped (never spurious ProvenInfeasible)"
+        );
+        // And the unrestricted partial must still be Feasible (cache not poisoned!).
+        assert_eq!(
+            pcb_feasible_tri(&ctx, NO_MOVE, &ctx.forced_spawns, false),
+            PcbFeasVerdict::Feasible
+        );
+
+        // 3. `plan.fresh` placement extraction: verify Blink-bounced unit respawned via `plan.fresh`
+        //    emits complete placements enabling `PCB_DONE`.
+        let mut s_blink = make_full46_state(FULL_46_SPELL_MASK, 6, 0, &[], 2);
+        let mut defs = [UnitDef::EMPTY; 24];
+        defs[0] =
+            UnitDef::new(3, 1, 2, 2, 1, 1, false, false, false, false).with_keywords(false, true);
+        s_blink.roster = UnitTable::intern(&defs);
+        s_blink.avail[0] = u32::MAX;
+        s_blink.water = 0;
+        let u_blink = Unit::slot(0);
+        s_blink.reinforcements[0][u_blink.reinforcement_slot().unwrap()] = 0;
+        place(&mut s_blink, 0, Unit::NECROMANCER, n0);
+        place(&mut s_blink, 1, Unit::NECROMANCER, idx(8, 8));
+        let far_blink = idx(0, 0);
+        place(&mut s_blink, 0, u_blink, far_blink);
+        let ctx_b = PcbCtx::new(&s_blink, &s_blink, 0, false);
+        let nm_stay = offset_index(n0, n0).unwrap();
+        let adj_blink = idx(3, 4);
+        let mut sp_far = [0u8; NUM_CELLS];
+        sp_far[adj_blink as usize] = u_blink.0;
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        match pcb_witness_completion_steps(&ctx_b, nm_stay, &sp_far, 0) {
+            PcbWitnessSteps::Steps {
+                necro_dst,
+                placements,
+            } => {
+                assert_eq!(necro_dst, None);
+                let mut sp_done = sp_far;
+                for (ut, h) in placements {
+                    sp_done[h as usize] = ut;
+                }
+                assert!(
+                    pcb_feasible_complete_checked(&s_blink, &ctx_b, nm_stay, &sp_done),
+                    "applying all PcbWitnessSteps::Steps placements must enable PCB_DONE"
+                );
+            }
+            other => panic!("expected Steps for feasible blink/fresh board, got {other:?}"),
+        }
     }
 }
