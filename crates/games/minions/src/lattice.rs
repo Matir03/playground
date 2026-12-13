@@ -70,7 +70,8 @@ use crate::steps::cand_log::{
 use crate::steps::{
     apply_noncombat_moves_on_fc_post, attack_part_fast, cand_log, combat_core_masks, defer_level,
     exact_budget, exact_realize, exact_realize_exile, in_rooted_exact_guard, recycle_wits,
-    take_undecided, thread_exact_counts, turn_actions, use_pcb_for, witness_is_pending, Exact,
+    take_refute_core, take_undecided, thread_exact_counts, turn_actions, use_pcb_for,
+    witness_is_pending, Exact,
     Known, NodeOptCtx, OptList, PooledState, RootedExactGuard, SparseOut, Stage, StepState,
     CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, CS_NORMALIZE_CHOICE, CS_RELOCATE_BASE_CHOICE,
     END_DUR_BLOCKADE_CHOICE, END_DUR_DONE_CHOICE, END_DUR_DOOM_CHOICE, END_DUR_DRAIN_CHOICE,
@@ -3645,6 +3646,9 @@ pub struct Lattice {
     pub terminal: Option<f32>,
     /// A node about to be killed as undecided (see `prep_begin`): its kill records no nogood.
     no_nogood: Option<u32>,
+    /// Minimal UNSAT core `(node, fixes)` captured from `take_refute_core()` for the node about
+    /// to be killed after a sound `resolve_pending()` refutation (never leaked to other nodes).
+    refute_core: Option<(u32, Vec<Fix>)>,
     /// Per-lattice cache of exact-search `Exact::Unknown` (budget/timeout) query keys so a
     /// pathological board does not re-burn full DFS budgets on the exact same unknown query
     /// (never added to `nogoods`, and bypassed if `pool` later acquires a matching witness).
@@ -7010,6 +7014,7 @@ impl Lattice {
             ng_index: HashMap::default(),
             terminal: None,
             no_nogood: None,
+            refute_core: None,
             unknown_keys: HashSet::default(),
             follow_sat_only: false,
             stats: LatticeStats::default(),
@@ -9516,11 +9521,14 @@ impl Lattice {
                     // and SAT capped or returning an over-long ring): the node still ends here -- it has no witness to offer
                     // options from -- but as "undecided": no nogood is recorded, so no other node dies on its account.
                     if take_undecided() {
+                        let _ = take_refute_core();
                         if fm && self.unknown_keys.len() < 4096 {
                             self.unknown_keys.insert(xk);
                         }
                         UNDECIDED_ENDS.fetch_add(1, Relaxed);
                         self.no_nogood = Some(n);
+                    } else if let Some(core) = take_refute_core() {
+                        self.refute_core = Some((n, core));
                     }
                     return Ok(Err(false));
                 }
@@ -11639,6 +11647,13 @@ impl Lattice {
                 if undecided {
                     self.nodes[x as usize].set_no_nogood(true);
                 }
+                let pending_core = match self.refute_core.take() {
+                    Some((cn, core)) if cn == x => Some(core),
+                    other => {
+                        self.refute_core = other;
+                        None
+                    }
+                };
                 let nd = &self.nodes[x as usize];
                 let cause_idx = if was_taken {
                     0usize
@@ -11657,15 +11672,18 @@ impl Lattice {
                     3usize
                 };
                 DEATH_CAUSE[cause_idx].fetch_add(1, Relaxed);
+                let nd_key = nd.key;
+                let nd_inner_fm =
+                    nd.kind == Kind::Inner && matches!(nd.stage, Stage::Fates | Stage::Moves);
                 if !was_taken
                     && !undecided
-                    && nd.kind == Kind::Inner
-                    && matches!(nd.stage, Stage::Fates | Stage::Moves)
+                    && nd_inner_fm
                     && self.nogoods.len() < nogood_cap()
                 {
-                    // MERGE_HOOK: wire `take_refute_core()` here via `self.project_nogood_key(nd.key, &core)`
-                    // so sound partial-query refutations push minimal-width cores instead of full `nd.key`.
-                    let k = nd.key;
+                    let k = pending_core
+                        .as_deref()
+                        .and_then(|core| self.project_nogood_key(nd_key, core))
+                        .unwrap_or(nd_key);
                     self.nogood_push(k);
                 }
                 self.log_kill(x);
@@ -14945,11 +14963,14 @@ impl Lattice {
                 WIT_RESOLVE[2].fetch_add(t_res.ns(), Relaxed);
                 if !ok {
                     if take_undecided() {
+                        let _ = take_refute_core();
                         if self.unknown_keys.len() < 4096 {
                             self.unknown_keys.insert(xk);
                         }
                         UNDECIDED_ENDS.fetch_add(1, Relaxed);
                         self.no_nogood = Some(x);
+                    } else if let Some(core) = take_refute_core() {
+                        self.refute_core = Some((x, core));
                     }
                     return Ok(QuickStep::Dead);
                 }

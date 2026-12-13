@@ -87,8 +87,8 @@ use crate::map::{
 };
 use crate::spells::{MAX_SPELLS_WAVE, NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS};
 use crate::steps::{
-    exact_sat_fallback_count, finish_moves_fail_count, Stage, StepState, View, MAX_ACTIVE,
-    N_SCALARS, N_SCALARS_S16,
+    exact_sat_fallback_count, finish_moves_fail_count, undec_reason_snapshot, Stage, StepState,
+    View, MAX_ACTIVE, N_SCALARS, N_SCALARS_S16,
 };
 use crate::stepsp::{
     encode_record, even_bid_target, outcome_code, with_money_bid, EVEN_BID_MAX, OUTCOME_AT,
@@ -10214,6 +10214,13 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                             dp_e,
                             100.0 * (dp_w + dp_r) as f64 / dp_tot,
                             100.0 * dp_e as f64 / dp_tot
+                        );
+                    }
+                    let ur = undec_reason_snapshot();
+                    if ur.iter().sum::<u64>() > 0 {
+                        eprintln!(
+                            "    undec_reason: disp={} terrain_relaxed={} midturn={} necro_open={} sat_unknown={} other={}",
+                            ur[0], ur[1], ur[2], ur[3], ur[4], ur[5]
                         );
                     }
                 }
