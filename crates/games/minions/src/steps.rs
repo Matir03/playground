@@ -78,10 +78,10 @@ use crate::pcb::{
     pcb_enumerate_pareto, pcb_fast_cache_accepts_necro, pcb_fast_cache_accepts_spawn,
     pcb_fast_cache_insert, pcb_fast_cache_lookup, pcb_feasible_cached_lookup,
     pcb_feasible_complete_checked, pcb_feasible_complete_checked_with_witness, pcb_feasible_tri,
-    pcb_feasible_uncapped, pcb_feasible_uncapped_tri, pcb_partial_witness,
-    pcb_partial_witness_escalated, pcb_partial_witness_tri, pcb_realize_to_moves, PcbCtx,
-    PcbFastAccept, PcbFastWitness, PcbFeasVerdict, PcbRealization, CAT3_FAR, CAT3_LESSER,
-    CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
+    pcb_feasible_uncapped, pcb_feasible_uncapped_tri, pcb_filter_parent_union_reachable,
+    pcb_partial_witness, pcb_partial_witness_escalated, pcb_partial_witness_tri,
+    pcb_realize_to_moves, PcbCtx, PcbFastAccept, PcbFastWitness, PcbFeasVerdict, PcbRealization,
+    CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
 };
 use crate::sat::{
     enumerate_combat_pareto, has_combat_spells, has_disp_spells, maybe_log_sat_cache_stats,
@@ -7180,13 +7180,7 @@ impl StepState {
             }
             cand_by_type[ti] = cand_bb;
 
-            if lazy_pcb {
-                // Lazy `slow_bb` PCB expansion (`LAZY_WITNESS`): emit all O(1)-filtered
-                // candidates without eager `pcb_feasible`; descent validates lazily.
-                for h in cells(cand_bb) {
-                    out.push((t, h));
-                }
-            } else {
+            if !lazy_pcb {
                 // Harvest O(1) witness fast-accepts immediately (both `early` and exact full mode).
                 let fast_hits = cand_bb
                     & witness_opt
@@ -7201,7 +7195,44 @@ impl StepState {
             }
         }
 
+        // Exact 100%-sound parent-side bulk union-relaxation reachability filter (`#555` 16B):
+        // on 0-portal boards (`!has_portal`), run ONE parent union max-flow + residual BFS per
+        // `ns >= 1` type to drop provably unreachable `(t, h)` candidates in O(1) before emitting
+        // lazy children or probing `slow_bb`.
+        if !has_portal {
+            #[cfg(debug_assertions)]
+            let fast_before: [Bb; NUM_UNITS] = if lazy_pcb {
+                [0; NUM_UNITS]
+            } else {
+                let mut fb = [0 as Bb; NUM_UNITS];
+                if let Some(ref w) = witness_opt {
+                    for ti in 1..NUM_UNITS {
+                        fb[ti] = cand_by_type[ti] & w.fast_accept_bb[ti];
+                    }
+                }
+                fb
+            };
+            pcb_filter_parent_union_reachable(ctx, necro_move, &self.spec.spawns, &mut cand_by_type);
+            #[cfg(debug_assertions)]
+            if !lazy_pcb {
+                for ti in 1..NUM_UNITS {
+                    debug_assert_eq!(
+                        fast_before[ti] & !cand_by_type[ti],
+                        0,
+                        "16B parent union-reach filter must never prune a witness fast-accept hex (type {ti})"
+                    );
+                }
+            }
+        }
+
         if lazy_pcb {
+            // Lazy `slow_bb` PCB expansion (`LAZY_WITNESS`): emit all bulk-filtered candidates
+            // without eager `pcb_feasible`; descent validates lazily.
+            for t in 1..NUM_UNITS as u8 {
+                for h in cells(cand_by_type[t as usize]) {
+                    out.push((t, h));
+                }
+            }
             out.sort_unstable();
             return (out, None, false);
         }
@@ -26754,8 +26785,8 @@ mod spells_wave3456_tests {
     use crate::pcb::{
         clear_pcb_fast_cache, clear_pcb_feas_cache, insert_pcb_feas_cache_for_test,
         pcb_fast_cache_insert, pcb_feasible, pcb_feasible_cached_lookup,
-        pcb_feasible_complete_checked, take_pcb_feas_tri_calls, take_pcb_uncapped_reprobes,
-        PcbFeasVerdict, CAT3_RETREAT,
+        pcb_feasible_complete_checked, take_pcb_feas_tri_calls, take_pcb_parent_filter_stats,
+        take_pcb_uncapped_reprobes, PcbFeasVerdict, CAT3_RETREAT,
     };
     use crate::sat::{
         build_combat_spell_plan, clear_sat_lru_caches, enumerate_combat_pareto, sat_solver_builds,
@@ -31442,9 +31473,12 @@ mod spells_wave3456_tests {
         let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
         let mut checked_boards = 0usize;
         let mut total_exact_opts = 0usize;
+        let mut total_lazy_opts = 0usize;
         let mut dropped_from_lazy = 0usize;
         let mut dropped_on_descent = 0usize;
         let mut false_infeas_tri = 0usize;
+        let mut lazy_16b_checked = 0u64;
+        let mut lazy_16b_pruned = 0u64;
 
         for trial in 0..240u32 {
             if checked_boards >= 200 {
@@ -31502,7 +31536,12 @@ mod spells_wave3456_tests {
                 }
             }
             let exact = st.spell_options();
+            let _ = take_pcb_parent_filter_stats();
             let lazy = st.spell_options_lazy();
+            let (c16, p16) = take_pcb_parent_filter_stats();
+            lazy_16b_checked += c16;
+            lazy_16b_pruned += p16;
+            total_lazy_opts += lazy.len();
             checked_boards += 1;
             for &(ch, cell) in &exact {
                 total_exact_opts += 1;
@@ -31518,8 +31557,12 @@ mod spells_wave3456_tests {
                 }
             }
         }
+        let lazy_16b_pct = 100.0 * (lazy_16b_pruned as f64) / (lazy_16b_checked.max(1) as f64);
+        let dead_after = total_lazy_opts.saturating_sub(total_exact_opts) as u64;
+        let dead_before = dead_after + lazy_16b_pruned;
+        let dead_elim_pct = 100.0 * (lazy_16b_pruned as f64) / (dead_before.max(1) as f64);
         eprintln!(
-            "[wave13_lazy_vs_exact_200] boards={checked_boards} exact_opts={total_exact_opts} dropped_lazy={dropped_from_lazy} dropped_descent={dropped_on_descent} false_infeas_tri={false_infeas_tri}"
+            "[wave13_lazy_vs_exact_200] boards={checked_boards} exact_opts={total_exact_opts} lazy_opts={total_lazy_opts} dropped_lazy={dropped_from_lazy} dropped_descent={dropped_on_descent} false_infeas_tri={false_infeas_tri} 16b_lazy_checked={lazy_16b_checked} 16b_lazy_pruned={lazy_16b_pruned} ({lazy_16b_pct:.1}% of cands, {dead_elim_pct:.1}% of {dead_before} dead lazy kids)"
         );
         assert_eq!(checked_boards, 200);
         assert!(total_exact_opts >= 1000);
