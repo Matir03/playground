@@ -75,15 +75,17 @@ use crate::game::encode_cell;
 use crate::game::{
     byte_mask, Minions, MinionsMove, MinionsState, ATTACKED, MAX_CYCLE, PHASE_ATTACK, PHASE_SPAWN,
 };
-use crate::direct_spell_dp::spell_combat_complete;
+use crate::direct_spell_dp::{
+    direct_spell_dp_enabled, spell_combat_complete, try_solve_direct, DirectResult,
+};
 use crate::map::{cell_name, dist, rot, NO_CELL, NUM_CELLS};
 use crate::pcb::{pcb_enumerate_pareto, pcb_realize_to_moves, PcbCtx, PcbRealization};
 use crate::sat::{
-    enumerate_combat_pareto, has_cached_spell_sat, has_combat_spells, populate_combat_spell_spec,
-    pure_sat_complete, verify as sat_verify, Fix, SatResult,
+    enumerate_combat_pareto, has_cached_spell_sat, has_combat_spells, has_disp_spells,
+    populate_combat_spell_spec, pure_sat_complete, verify as sat_verify, Fix, SatResult,
 };
 use crate::spells::{
-    DurCast, EnemyDisp, PhiEval, SpellId, SpellTurnSpec, TerrainOp, MAX_DUR_CASTS,
+    DurCast, EnemyDisp, PhiEval, SpellId, SpellTurnSpec, TerrainOp, MAX_DUR_CASTS, NUM_SPELLS,
     SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1, SPELL_TURN_SPEC_BYTES_W2, TERRAIN_OP_NATIVE,
     TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
@@ -1841,13 +1843,82 @@ pub(crate) fn wants_combat_spells(sp: &SpellTurnSpec) -> bool {
         || combat_cat2a_casts > 0
 }
 
-/// Realize pure-unit combat via cached incremental `pure_sat_complete` (silently, before
-/// escalating to `TurnSat::new_with_spells` or `turn_actions`).
+enum SatRealizeOutcome {
+    Realized(MinionsState, Vec<MinionsMove>),
+    Refuted,
+    Unresolved,
+}
+
+#[inline]
+fn has_sat_unencoded_midturn(base: &MinionsState) -> bool {
+    let Some(sp) = base.spells.as_deref() else {
+        return false;
+    };
+    if sp.repeat_spell || sp.force_backed != 0 || sp.crit_stacks.iter().any(|&c| c > 0) {
+        return true;
+    }
+    if sp.has_any_dur {
+        for e in cells(base.side_bb(1 - base.side)) {
+            if sp.unit_durs[e as usize].doom_count() > 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Replay a verified SAT/direct-DP witness `order` on `base`, skipping harmless overkill attacks
+/// on already-removed enemies and stopping immediately on win or board reset (matching `sat::verify`).
+fn replay_sat_order(
+    base: &MinionsState,
+    order: &[MinionsMove],
+    hoist_spec: Option<&SpellTurnSpec>,
+) -> Option<(MinionsState, Vec<MinionsMove>)> {
+    let start_post_reset = base.post_reset_same_turn;
+    let start_scores = base.scores;
+    let mut s = base.clone();
+    let mut acts = Vec::with_capacity(order.len() + usize::from(hoist_spec.is_some()));
+    if let Some(sp) = hoist_spec {
+        let order_has_mw = order.iter().any(|m| {
+            matches!(
+                m,
+                MinionsMove::CastSpell {
+                    spell: SpellId::ManaWell,
+                    ..
+                }
+            )
+        });
+        if sp.use_mana_well != 0 && !order_has_mw {
+            maybe_hoist_mana_well(&mut s, sp, None, &mut acts);
+        }
+    }
+    for &mv in order {
+        let reset = (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
+        if s.winner != 0 || reset {
+            break;
+        }
+        if let MinionsMove::Attack { to, .. } | MinionsMove::AttackSplit { to, .. } = mv {
+            if s.piece_at(to).is_none_or(|(sd, _)| sd == 0) {
+                continue;
+            }
+        }
+        if !Minions::is_legal(&s, &mv) {
+            return None;
+        }
+        s = Minions::apply(&s, &mv);
+        acts.push(mv);
+    }
+    Some((s, acts))
+}
+
+/// Realize pure-unit (0-spell) combat via pure-Rust `direct_spell_dp::try_solve_direct` first
+/// (avoiding cold C++ `TurnSat::new_with_exile` builds on both feasible and refuted post-terrain
+/// boards), falling back to cached incremental `pure_sat_complete` only on `EscalateToSat`.
 fn realize_combat_with_pure_sat(
     base: &MinionsState,
     spec: &TurnSpec,
     allow_exile: bool,
-) -> Option<(MinionsState, Vec<MinionsMove>)> {
+) -> SatRealizeOutcome {
     let mut fixes: Vec<Fix> = Vec::new();
     for c in 0..NUM_CELLS as u8 {
         match base.piece_at(c) {
@@ -1868,33 +1939,62 @@ fn realize_combat_with_pure_sat(
             _ => {}
         }
     }
-    if let SatResult::Witness(w, order) = pure_sat_complete(base, &fixes, allow_exile) {
-        if sat_verify(base, &w, &order).is_ok() {
-            let mut s = base.clone();
-            let mut acts = Vec::with_capacity(order.len());
-            for mv in order {
-                if !Minions::is_legal(&s, &mv) {
-                    return None;
-                }
-                s = Minions::apply(&s, &mv);
-                acts.push(mv);
+
+    if base.spells_enabled && direct_spell_dp_enabled() {
+        let needs_strip = has_combat_spells(base)
+            || has_disp_spells(base)
+            || base.spells.as_deref().is_some_and(|sp| sp.repeat_spell);
+        let stripped;
+        let pure_view = if needs_strip {
+            let mut s_pure = base.clone();
+            if let Some(sp) = s_pure.spells.as_deref_mut() {
+                sp.cold_mut().hands[0] = [0; NUM_SPELLS];
+                sp.repeat_spell = false;
             }
-            return Some((s, acts));
+            stripped = s_pure;
+            &stripped
+        } else {
+            base
+        };
+        match try_solve_direct(pure_view, &fixes, allow_exile) {
+            DirectResult::Witness(w, order) => {
+                if sat_verify(base, &w, &order).is_ok() {
+                    if let Some((s, acts)) = replay_sat_order(base, &order, None) {
+                        return SatRealizeOutcome::Realized(s, acts);
+                    }
+                }
+            }
+            DirectResult::Refuted(_) => {
+                return SatRealizeOutcome::Refuted;
+            }
+            DirectResult::EscalateToSat => {}
         }
     }
-    None
+
+    match pure_sat_complete(base, &fixes, allow_exile) {
+        SatResult::Witness(w, order) => {
+            if sat_verify(base, &w, &order).is_ok() {
+                if let Some((s, acts)) = replay_sat_order(base, &order, None) {
+                    return SatRealizeOutcome::Realized(s, acts);
+                }
+            }
+            SatRealizeOutcome::Unresolved
+        }
+        SatResult::Refuted(_) => SatRealizeOutcome::Refuted,
+        SatResult::Unknown => SatRealizeOutcome::Unresolved,
+    }
 }
 
-/// Realize combat using cached incremental `spell_sat_complete` (or `enumerate_combat_pareto`
+/// Realize combat using cached incremental `spell_combat_complete` (or `enumerate_combat_pareto`
 /// when `allow_pareto` is true to match explicit Wave 4/5/6 declared combat spells).
 fn realize_combat_with_spells_sat(
     base: &MinionsState,
     spec: &TurnSpec,
     allow_exile: bool,
     allow_pareto: bool,
-) -> Option<(MinionsState, Vec<MinionsMove>)> {
+) -> SatRealizeOutcome {
     if !base.spells_enabled || !has_combat_spells(base) {
-        return None;
+        return SatRealizeOutcome::Unresolved;
     }
     let mut fixes: Vec<Fix> = Vec::new();
     for c in 0..NUM_CELLS as u8 {
@@ -1946,63 +2046,24 @@ fn realize_combat_with_spells_sat(
             })
             .or_else(|| pareto.first());
         if let Some(plan) = chosen {
-            let mut s = base.clone();
-            let mut acts = Vec::with_capacity(plan.actions.len() + 1);
-            // Hoist ManaWell first if declared and not already in `plan.actions`.
-            let plan_has_mw = plan.actions.iter().any(|m| {
-                matches!(
-                    m,
-                    MinionsMove::CastSpell {
-                        spell: SpellId::ManaWell,
-                        ..
-                    }
-                )
-            });
-            if spec.spells.use_mana_well != 0 && !plan_has_mw {
-                maybe_hoist_mana_well(&mut s, &spec.spells, None, &mut acts);
-            }
-            let mut all_ok = true;
-            for &mv in plan.actions.iter() {
-                if !Minions::is_legal(&s, &mv) {
-                    all_ok = false;
-                    break;
-                }
-                s = Minions::apply(&s, &mv);
-                acts.push(mv);
-            }
-            if all_ok {
-                return Some((s, acts));
+            if let Some((s, acts)) = replay_sat_order(base, &plan.actions, Some(&spec.spells)) {
+                return SatRealizeOutcome::Realized(s, acts);
             }
         }
     }
 
-    if let SatResult::Witness(w, order) = spell_combat_complete(base, &fixes, allow_exile) {
-        if sat_verify(base, &w, &order).is_ok() {
-            let mut s = base.clone();
-            let mut acts = Vec::with_capacity(order.len() + 1);
-            let order_has_mw = order.iter().any(|m| {
-                matches!(
-                    m,
-                    MinionsMove::CastSpell {
-                        spell: SpellId::ManaWell,
-                        ..
-                    }
-                )
-            });
-            if spec.spells.use_mana_well != 0 && !order_has_mw {
-                maybe_hoist_mana_well(&mut s, &spec.spells, None, &mut acts);
-            }
-            for mv in order {
-                if !Minions::is_legal(&s, &mv) {
-                    return None;
+    match spell_combat_complete(base, &fixes, allow_exile) {
+        SatResult::Witness(w, order) => {
+            if sat_verify(base, &w, &order).is_ok() {
+                if let Some((s, acts)) = replay_sat_order(base, &order, Some(&spec.spells)) {
+                    return SatRealizeOutcome::Realized(s, acts);
                 }
-                s = Minions::apply(&s, &mv);
-                acts.push(mv);
             }
-            return Some((s, acts));
+            SatRealizeOutcome::Unresolved
         }
+        SatResult::Refuted(_) => SatRealizeOutcome::Refuted,
+        SatResult::Unknown => SatRealizeOutcome::Unresolved,
     }
-    None
 }
 
 /// Fast pure-unit (`realize_canonical_into`) combat-only check with ZERO SAT and ZERO `turn_actions`.
@@ -2126,7 +2187,7 @@ fn attack_part_combat_only_inner(
     // combat `repeat_spent`, or non-disp `WildCard`/`Trap`), realize directly via
     // `TurnSat::new_with_spells` / Pareto first, passing PCB-masked `fc_sp` (`B7a`, `N3`).
     if allow_spell_sat && base.spells_enabled && wants_combat_spells(&spec.spells) {
-        if let Some((s_sp, sp_acts)) =
+        if let SatRealizeOutcome::Realized(s_sp, sp_acts) =
             realize_combat_with_spells_sat(base, &fc_sp, allow_exile, true)
         {
             return Ok((s_sp, sp_acts));
@@ -2156,25 +2217,45 @@ fn attack_part_combat_only_inner(
         return Ok((s_fast, fast_acts));
     }
 
-    // Pure-unit SAT before spell-SAT when no combat spells are declared and no spell-SAT solver is
-    // already cached for `(base, allow_exile)` (avoids constructing a heavy `TurnSat::new_with_spells`
-    // when pure-unit combat suffices, with ZERO `sat_fallback`).
+    let has_cspells = base.spells_enabled && has_combat_spells(base);
+    let mut sat_refuted = false;
+
+    // Pure-unit DP/SAT before spell-SAT when no combat spells are declared and no spell-SAT solver
+    // is already cached for `(base, allow_exile)` (avoids constructing a heavy
+    // `TurnSat::new_with_spells` or `TurnSat::new_with_exile` when pure-Rust DP decides it).
     if allow_spell_sat
         && !wants_combat_spells(&spec.spells)
         && (!base.spells_enabled || !has_cached_spell_sat(base, allow_exile))
     {
-        if let Some((s_p, p_acts)) = realize_combat_with_pure_sat(base, &fc_sp, allow_exile) {
-            return Ok((s_p, p_acts));
+        match realize_combat_with_pure_sat(base, &fc_sp, allow_exile) {
+            SatRealizeOutcome::Realized(s_p, p_acts) => return Ok((s_p, p_acts)),
+            SatRealizeOutcome::Refuted if !has_cspells => sat_refuted = true,
+            SatRealizeOutcome::Refuted | SatRealizeOutcome::Unresolved => {}
         }
     }
 
-    // Spell-combat SAT fallback when pure-unit realization fell short and combat spells are held
-    // (reuses cached incremental `spell_sat_complete` without Pareto enumeration).
-    if allow_spell_sat && base.spells_enabled && has_combat_spells(base) {
-        if let Some((s_sp, sp_acts)) =
-            realize_combat_with_spells_sat(base, &fc_sp, allow_exile, false)
-        {
-            return Ok((s_sp, sp_acts));
+    // Spell-combat DP/SAT fallback when pure-unit realization fell short and combat spells are held
+    // (reuses `direct_spell_dp` + cached incremental `spell_sat_complete` without Pareto enumeration).
+    if allow_spell_sat && has_cspells {
+        match realize_combat_with_spells_sat(base, &fc_sp, allow_exile, false) {
+            SatRealizeOutcome::Realized(s_sp, sp_acts) => return Ok((s_sp, sp_acts)),
+            SatRealizeOutcome::Refuted => sat_refuted = true,
+            SatRealizeOutcome::Unresolved => {}
+        }
+    }
+
+    // If pure-unit or spell SAT already proved UNSAT and neither displacement spells, enemy
+    // Necromancer kills, nor SAT-unencoded mid-turn state can rescue it, skip `turn_actions`
+    // (avoiding wasted `exact_complete_exile` and spurious `sat_fallback` when `!allow_exile`).
+    if sat_refuted && !has_disp_spells(base) && !has_sat_unencoded_midturn(base) {
+        let enemy_necro_kill = cells(base.side_bb(1)).any(|e| {
+            fc.targets[e as usize] == TARGET_KILL
+                && base
+                    .piece_at(e)
+                    .is_some_and(|(sd, u)| base.stats_for(sd, u).necromancer)
+        });
+        if !enemy_necro_kill {
+            return Err("combat attack part refuted");
         }
     }
 
@@ -3283,7 +3364,9 @@ fn realize_canonical_into(
             fid = tr.fid;
         }
     } else if wants_spell_combat {
-        if let Some((s_sp, sp_acts)) = realize_combat_with_spells_sat(&s, spec, true, true) {
+        if let SatRealizeOutcome::Realized(s_sp, sp_acts) =
+            realize_combat_with_spells_sat(&s, spec, true, true)
+        {
             s = s_sp;
             populate_combat_spell_spec(state, &sp_acts, &mut out);
             actions.extend(sp_acts);

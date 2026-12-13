@@ -20,8 +20,8 @@ use crate::legal::{
 };
 use crate::map::{dist, rot, NEIGHBORS, NO_CELL, NUM_CELLS};
 use crate::sat::{
-    clear_terrain_sat_caches, combat_board_hash, combat_spell_hand_key, has_cached_pure_sat,
-    has_cached_spell_sat, has_combat_spells, has_disp_spells, sat_solver_builds,
+    combat_board_hash, combat_spell_hand_key, has_cached_pure_sat, has_cached_spell_sat,
+    has_combat_spells, has_disp_spells, sat_solver_builds,
 };
 use crate::spells::{
     DurCast, SpellId, SpellTurnSpec, TerrainOp, NUM_SPELLS, TERRAIN_OP_NATIVE,
@@ -952,6 +952,12 @@ fn terrain_cold_sat_cap() -> u64 {
     MAX_TERRAIN_COLD_SAT_BUILDS
 }
 
+#[inline]
+fn query_has_open(q: &Query) -> bool {
+    q.dest.iter().any(|d| matches!(d, DestCommit::Open))
+        || q.fate.iter().any(|f| matches!(f, Fate::Open))
+}
+
 struct ColdSatBudget {
     cap: u64,
     used: u64,
@@ -969,6 +975,20 @@ impl ColdSatBudget {
     }
 
     #[inline]
+    fn unlimited() -> Self {
+        Self::new(u64::MAX)
+    }
+
+    #[inline]
+    fn for_query(q: &Query) -> Self {
+        if query_has_open(q) {
+            Self::new(terrain_cold_sat_cap())
+        } else {
+            Self::unlimited()
+        }
+    }
+
+    #[inline]
     fn is_warm_for(&self, s: &MinionsState, allow_exile: bool) -> bool {
         if has_combat_spells(s) {
             has_cached_spell_sat(s, allow_exile)
@@ -979,7 +999,7 @@ impl ColdSatBudget {
 
     #[inline]
     fn allow_sat_for(&mut self, s: &MinionsState, allow_exile: bool) -> bool {
-        if self.used < self.cap || self.is_warm_for(s, allow_exile) {
+        if self.cap == u64::MAX || self.used < self.cap || self.is_warm_for(s, allow_exile) {
             return true;
         }
         self.hit = true;
@@ -1462,7 +1482,10 @@ pub fn has_valid_reloc_schedule_tri(
     allow_exile: bool,
 ) -> RelocScheduleVerdict {
     let mut failed_leaves = HashSet::new();
-    let mut budget = ColdSatBudget::new(terrain_cold_sat_cap());
+    let mut budget = match query_opt {
+        Some(q) => ColdSatBudget::for_query(q),
+        None => ColdSatBudget::unlimited(),
+    };
     has_valid_reloc_schedule_in(
         base,
         wit,
@@ -2050,32 +2073,6 @@ fn rotate_query(base: &MinionsState, q: &Query) -> Query {
 
 // ── Cached TerrainClearCtx & combat_decide_with_terrain ───────────────────────
 
-thread_local! {
-    /// Last `(combat_board_hash, combat_spell_hand_key)` seen by `TerrainClearCtx` on this thread.
-    /// Identical across `K` sibling determinization worlds of the same turn (preserving within-turn
-    /// & cross-world reuse), and clears `TERRAIN_*_SAT_CACHE` automatically when switching to a
-    /// genuinely new base turn (never inside nested `in_terrain_solve()` calls).
-    static LAST_TERRAIN_BASE_KEY: Cell<(u128, u128)> = const { Cell::new((0, 0)) };
-}
-
-#[inline]
-fn base_turn_terrain_key(base: &MinionsState) -> (u128, u128) {
-    (combat_board_hash(base), combat_spell_hand_key(base))
-}
-
-#[inline]
-fn maybe_clear_terrain_sat_for_base(key: (u128, u128)) {
-    if in_terrain_solve() {
-        return;
-    }
-    LAST_TERRAIN_BASE_KEY.with(|cell| {
-        if cell.get() != key {
-            clear_terrain_sat_caches();
-            cell.set(key);
-        }
-    });
-}
-
 /// Per-turn cached terrain-clearing solver context (`#1605 §2.1`, `#1621 M2`).
 /// Lazily constructs `Root`s for each tested subset `M ⊆ T_0` (`<= 16`).
 pub struct TerrainClearCtx {
@@ -2086,8 +2083,6 @@ pub struct TerrainClearCtx {
     /// Active terrains on `base` relevant to clearing/relocation schedules (`relevant_clear_mask`),
     /// including non-blocking terrains that may need vacating to open an `is_empty_plain` target2.
     pub base_clear_relevant_terrains: u8,
-    /// `(combat_board_hash, combat_spell_hand_key)` for cross-turn terrain SAT cache invalidation.
-    base_turn_key: (u128, u128),
     roots: RefCell<[Option<Rc<Root>>; 16]>,
     /// Bounded per-turn negative memo for `try_build_static_terrain_plan` keyed on
     /// `(stripped_combat_board_hash, combat_spec_hash, allow_exile)`.
@@ -2097,8 +2092,6 @@ pub struct TerrainClearCtx {
 impl TerrainClearCtx {
     /// Create a new cached terrain combat context for canonical turn-start state `base`.
     pub fn new(base: &MinionsState) -> Self {
-        let base_turn_key = base_turn_terrain_key(base);
-        maybe_clear_terrain_sat_for_base(base_turn_key);
         let info = TerrainClearInfo::compute(base);
         let base_relevant_terrains = relevant_combat_terrain_mask(base);
         let base_clear_relevant_terrains = relevant_clear_mask(base, &info, base_relevant_terrains);
@@ -2107,7 +2100,6 @@ impl TerrainClearCtx {
             info,
             base_relevant_terrains,
             base_clear_relevant_terrains,
-            base_turn_key,
             roots: RefCell::new(Default::default()),
             failed_static_specs: RefCell::new(HashSet::new()),
         }
@@ -2192,9 +2184,8 @@ pub(crate) fn in_terrain_solve() -> bool {
 ///    whenever `|M| > c_normalize`), verifies [`has_valid_reloc_schedule_with_query`] so partial
 ///    `Stage::Moves` nodes never hit dead ends entering `Stage::CombatSpells`!
 pub fn combat_decide_with_terrain(ctx: &TerrainClearCtx, q: &Query) -> TerrainCombatVerdict {
-    maybe_clear_terrain_sat_for_base(ctx.base_turn_key);
     let _terrain_guard = TerrainSolveGuard::enter();
-    let mut budget = ColdSatBudget::new(terrain_cold_sat_cap());
+    let mut budget = ColdSatBudget::for_query(q);
     // 1. Fast path: test `M = 0` first!
     let v0 = static_decide_on_mask(ctx, 0, q, &mut budget);
     match v0 {
@@ -2230,7 +2221,6 @@ pub fn combat_decide_with_terrain_cleared_only(
     ctx: &TerrainClearCtx,
     q: &Query,
 ) -> TerrainCombatVerdict {
-    maybe_clear_terrain_sat_for_base(ctx.base_turn_key);
     let _terrain_guard = TerrainSolveGuard::enter();
     if ctx.info.t0_mask == 0
         || (ctx.info.clearable_masks & !1u16) == 0
@@ -2238,7 +2228,7 @@ pub fn combat_decide_with_terrain_cleared_only(
     {
         return TerrainCombatVerdict::Reject(Reason::NoPlan("no relevant clearable terrain"));
     }
-    let mut budget = ColdSatBudget::new(terrain_cold_sat_cap());
+    let mut budget = ColdSatBudget::for_query(q);
     try_cleared_masks(
         ctx,
         q,
@@ -2353,8 +2343,7 @@ fn static_decide_on_mask(
         return Verdict::Reject(reason);
     }
 
-    let has_open = q.dest.iter().any(|d| matches!(d, DestCommit::Open))
-        || q.fate.iter().any(|f| matches!(f, Fate::Open));
+    let has_open = query_has_open(q);
 
     let disp_may_help = root.has_disp_spells && disp_tier2_may_help(&root, q);
     match decide(&root, q) {
@@ -2808,7 +2797,7 @@ mod tests {
         DurCast, SpellId, SpellState, TerrainOp, FULL_46_SPELL_MASK, TERRAIN_OP_NATIVE,
         TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM, WAVE3_SPELL_MASK,
     };
-    use crate::steps::{exact_sat_fallback_count, finish_moves_fail_count};
+    use crate::steps::{attack_part_exile, exact_sat_fallback_count, finish_moves_fail_count};
     use crate::turn::{
         offset_index, realize, realize_pcb_turn, TurnSpec, MOVE_EXILE, NO_MOVE, TARGET_KILL,
     };
@@ -4368,10 +4357,11 @@ mod tests {
         }
     }
 
-    /// Verify `clear_terrain_sat_caches()` runs automatically when switching to a NEW base turn,
-    /// while preserving within-turn and sibling-world (`K` determinizations) reuse.
+    /// Verify `TERRAIN_*_SAT_CACHE` is preserved across interleaved active turn roots (e.g.
+    /// `4 games × 4 worlds = 16` roots per worker) without single-slot wiping, while remaining
+    /// strictly bounded by `TERRAIN_PURE_SAT_LRU_CAP` and `TERRAIN_SPELL_SAT_LRU_CAP`.
     #[test]
-    fn terrain_sat_cache_clears_on_new_base_turn_and_preserves_within_turn_reuse() {
+    fn terrain_sat_cache_preserves_entries_across_interleaved_turns_within_lru_cap() {
         clear_sat_lru_caches();
 
         let mut s_a = make_w3_state(
@@ -4400,8 +4390,8 @@ mod tests {
         assert_eq!(ts1, 1);
         assert!(tp1 <= TERRAIN_PURE_SAT_LRU_CAP && ts1 <= TERRAIN_SPELL_SAT_LRU_CAP);
 
-        // Sibling determinization world (different opponent hidden hand, identical board & mover hand)
-        // MUST NOT clear terrain caches (within-turn / cross-world reuse preserved!).
+        // Interleaving a sibling world AND a different active game's turn B MUST NOT wipe turn A's
+        // cached terrain solvers (each entry is board-hash-keyed in its bounded LRU).
         let mut s_a_sibling = s_a.clone();
         s_a_sibling
             .spells
@@ -4410,18 +4400,24 @@ mod tests {
             .cold_mut()
             .hands[1][SpellId::Stumble.index()] = 2;
         let _ctx_a_sibling = TerrainClearCtx::new(&s_a_sibling);
+        assert_eq!(sat_lru_lens().2, 1);
+        assert_eq!(sat_lru_lens().3, 1);
+
+        let mut s_b = s_a.clone();
+        s_b.cells[idx(2, 2) as usize] = 0;
+        place(&mut s_b, 0, Unit::ZOMBIE, idx(2, 1));
+        let ctx_b = TerrainClearCtx::new(&s_b);
         assert_eq!(
             sat_lru_lens().2,
             1,
-            "sibling world of same turn must NOT clear TERRAIN_PURE_SAT_CACHE"
+            "interleaving turn B must preserve turn A's TERRAIN_PURE_SAT_CACHE entry"
         );
         assert_eq!(
             sat_lru_lens().3,
             1,
-            "sibling world of same turn must NOT clear TERRAIN_SPELL_SAT_CACHE"
+            "interleaving turn B must preserve turn A's TERRAIN_SPELL_SAT_CACHE entry"
         );
 
-        // Same-turn `combat_decide_with_terrain` call must NOT clear terrain caches.
         let root_a = ctx_a.root_for_mask(0);
         let q_stay = Query {
             fate: vec![Fate::Stay; root_a.enemies.len()],
@@ -4429,46 +4425,29 @@ mod tests {
             allow_exile: false,
         };
         let _ = combat_decide_with_terrain(&ctx_a, &q_stay);
+        let root_b = ctx_b.root_for_mask(0);
+        let q_stay_b = Query {
+            fate: vec![Fate::Stay; root_b.enemies.len()],
+            dest: vec![DestCommit::Open; root_b.friends.len()],
+            allow_exile: false,
+        };
+        let _ = combat_decide_with_terrain(&ctx_b, &q_stay_b);
         assert!(sat_lru_lens().2 >= 1 && sat_lru_lens().3 >= 1);
 
-        // Switching to a NEW base turn (different unit placement) MUST immediately clear terrain caches.
-        let mut s_b = s_a.clone();
-        s_b.cells[idx(2, 2) as usize] = 0;
-        place(&mut s_b, 0, Unit::ZOMBIE, idx(2, 1));
-        let ctx_b = TerrainClearCtx::new(&s_b);
-        assert_eq!(
-            sat_lru_lens().2,
-            0,
-            "new base turn must clear TERRAIN_PURE_SAT_CACHE"
-        );
-        assert_eq!(
-            sat_lru_lens().3,
-            0,
-            "new base turn must clear TERRAIN_SPELL_SAT_CACHE"
-        );
-
-        // Repopulate under turn B, then switch back to pre-built `ctx_a` via `combat_decide_with_terrain`.
+        // Re-querying turn A's terrain solver must be a warm LRU hit (0 new CaDiCaL builds).
+        let builds_before_hit = sat_solver_builds();
         {
             let _tg = TerrainSolveGuard::enter();
-            let mut s_mod_b = s_b.clone();
-            set_terrain(&mut s_mod_b, TerrainKind::Flood, idx(5, 5));
-            let _ = pure_sat_complete(&s_mod_b, &[], true);
-            let _ = spell_sat_complete(&s_mod_b, &[], true);
+            let mut s_mod = s_a.clone();
+            set_terrain(&mut s_mod, TerrainKind::Flood, idx(4, 4));
+            let _ = pure_sat_complete(&s_mod, &[], true);
+            let _ = spell_sat_complete(&s_mod, &[], true);
         }
-        assert_eq!(sat_lru_lens().2, 1);
-        assert_eq!(sat_lru_lens().3, 1);
-        let _ = combat_decide_with_terrain(&ctx_a, &q_stay);
         assert_eq!(
-            sat_lru_lens().2,
-            0,
-            "switching back to ctx_a must clear turn B's TERRAIN_PURE_SAT_CACHE"
+            sat_solver_builds(),
+            builds_before_hit,
+            "turn A terrain solver must remain hot after interleaving turn B"
         );
-        assert_eq!(
-            sat_lru_lens().3,
-            0,
-            "switching back to ctx_a must clear turn B's TERRAIN_SPELL_SAT_CACHE"
-        );
-        let _ = ctx_b;
     }
 
     struct ResetTestCapGuard;
@@ -4478,11 +4457,12 @@ mod tests {
         }
     }
 
-    /// Verify `MAX_TERRAIN_COLD_SAT_BUILDS` cap NEVER causes a false refutation, panic,
-    /// `sat_fallback`, or `finish_moves_fail` when it fires on a genuinely feasible board
-    /// (including complete `!has_open` queries with `!has_combat_spells && !has_disp_spells`).
+    /// Verify `MAX_TERRAIN_COLD_SAT_BUILDS` applies ONLY to partial (`has_open`) queries (returning
+    /// tri-state `Unknown`/`Undecided` and NEVER false-rejecting), while complete (`!has_open`)
+    /// queries bypass `ColdSatBudget` so `sat_fallback == 0` and `finish_moves_fail == 0`, AND
+    /// pure-Rust `direct_spell_dp` avoids cold CaDiCaL builds on post-terrain combat.
     #[test]
-    fn terrain_cold_sat_cap_returns_unknown_on_feasible_board_no_false_refutation() {
+    fn terrain_cold_sat_cap_partial_only_and_complete_zero_sat_fallback() {
         clear_sat_lru_caches();
         let sat_fb_before = exact_sat_fallback_count();
         let fm_fail_before = finish_moves_fail_count();
@@ -4556,12 +4536,11 @@ mod tests {
             dest,
             allow_exile: true,
         };
-        // Complete query (`!has_open`) with 0 combat/disp spells: any `Reject` would be a hard refutation!
         assert!(!root0.has_combat_spells && !root0.has_disp_spells);
         assert!(q.dest.iter().all(|d| !matches!(d, DestCommit::Open)));
         assert!(q.fate.iter().all(|f| !matches!(f, Fate::Open)));
 
-        // Also build a second feasible board that genuinely requires cold spell-SAT after clearing Flood
+        // Second feasible board requiring spell-assisted combat after clearing Flood
         // (Warg atk 1 + Fester 1 = 2 against pre-damaged Ghost def 4 - 2 = 2, while ground Zombie crosses Flood).
         let mut s_sp = make_w3_state(
             FULL_46_SPELL_MASK,
@@ -4581,12 +4560,20 @@ mod tests {
         let ctx_sp = TerrainClearCtx::new(&s_sp);
         let root_sp = ctx_sp.root_for_mask(0);
         let mut dest_sp = vec![DestCommit::Open; root_sp.friends.len()];
+        let mut dest_sp_partial = vec![DestCommit::Open; root_sp.friends.len()];
         for (fi, f) in root_sp.friends.iter().enumerate() {
-            dest_sp[fi] = if f.cell == f_mover {
-                DestCommit::At(h_flood)
+            if f.cell == f_mover {
+                dest_sp[fi] = DestCommit::At(h_flood);
+                dest_sp_partial[fi] = DestCommit::At(h_flood);
             } else {
-                DestCommit::At(f.cell)
-            };
+                dest_sp[fi] = DestCommit::At(f.cell);
+                // Keep Necromancer open in `q_sp_partial` so `query_has_open == true`.
+                dest_sp_partial[fi] = if f.cell == n0 {
+                    DestCommit::Open
+                } else {
+                    DestCommit::At(f.cell)
+                };
+            }
         }
         let mut fate_sp = vec![Fate::Stay; root_sp.enemies.len()];
         for (ei, e) in root_sp.enemies.iter().enumerate() {
@@ -4595,8 +4582,13 @@ mod tests {
             }
         }
         let q_sp = Query {
-            fate: fate_sp,
+            fate: fate_sp.clone(),
             dest: dest_sp,
+            allow_exile: false,
+        };
+        let q_sp_partial = Query {
+            fate: fate_sp,
+            dest: dest_sp_partial,
             allow_exile: false,
         };
         let mut spec_sp = TurnSpec::empty();
@@ -4605,14 +4597,46 @@ mod tests {
         spec_sp.moves[idx(4, 4) as usize] = 0;
         spec_sp.targets[idx(4, 5) as usize] = TARGET_KILL;
 
-        // 1. With cap = 0 on cold caches: `has_valid_reloc_schedule_tri` MUST return `Unknown`
-        //    and `combat_decide_with_terrain` MUST return `Undecided` (NEVER `Reject`!), with 0 SAT builds!
+        // 1. With cap = 0 on cold caches:
+        //    (a) PARTIAL query (`has_open`) MUST hit ColdSatBudget -> `Unknown` / `Undecided`
+        //        (NEVER `Reject`!), with 0 SAT builds!
+        //    (b) COMPLETE queries (`!has_open`) MUST bypass ColdSatBudget -> `Accept` / `Found`,
+        //        AND `attack_part_exile` MUST succeed with 0 `sat_fallback`!
         clear_sat_lru_caches();
         {
             let _reset = ResetTestCapGuard;
             TEST_COLD_SAT_CAP.with(|c| c.set(Some(0)));
             let builds_0 = sat_solver_builds();
-            let reloc_v = has_valid_reloc_schedule_tri(
+            let reloc_partial = has_valid_reloc_schedule_tri(
+                &s_sp,
+                Some(&q_sp_partial),
+                &spec_sp,
+                1u8 << TerrainKind::Flood.index(),
+                false,
+            );
+            assert!(
+                matches!(reloc_partial, RelocScheduleVerdict::Unknown),
+                "cold SAT cap=0 on partial query must return RelocScheduleVerdict::Unknown, got {reloc_partial:?}"
+            );
+            assert_eq!(
+                sat_solver_builds(),
+                builds_0,
+                "cap=0 on partial query must construct 0 CaDiCaL solvers"
+            );
+
+            let v_sp_partial = combat_decide_with_terrain(&ctx_sp, &q_sp_partial);
+            assert!(
+                matches!(v_sp_partial, TerrainCombatVerdict::Undecided(_)),
+                "cold SAT cap=0 on partial feasible query must return Undecided (never Reject), got {v_sp_partial:?}"
+            );
+            assert_eq!(
+                sat_solver_builds(),
+                builds_0,
+                "cap=0 partial combat_decide_with_terrain must construct 0 CaDiCaL solvers"
+            );
+
+            // Complete queries MUST bypass ColdSatBudget even when cap=0!
+            let reloc_complete = has_valid_reloc_schedule_tri(
                 &s_sp,
                 Some(&q_sp),
                 &spec_sp,
@@ -4620,40 +4644,58 @@ mod tests {
                 false,
             );
             assert!(
-                matches!(reloc_v, RelocScheduleVerdict::Unknown),
-                "cold SAT cap=0 on SAT-requiring feasible board must return RelocScheduleVerdict::Unknown, got {reloc_v:?}"
+                matches!(reloc_complete, RelocScheduleVerdict::Found(_)),
+                "complete query must bypass ColdSatBudget cap=0, got {reloc_complete:?}"
             );
+            // Both `realize_combat_with_pure_sat` (0-spell refute) and `realize_combat_with_spells_sat`
+            // (Fester witness) run through pure-Rust `direct_spell_dp`, constructing 0 CaDiCaL solvers!
             assert_eq!(
                 sat_solver_builds(),
                 builds_0,
-                "cap=0 must construct 0 CaDiCaL solvers"
+                "pure-Rust direct_spell_dp front-end should solve s_sp with 0 CaDiCaL builds"
             );
 
-            let v_sp = combat_decide_with_terrain(&ctx_sp, &q_sp);
-            assert!(
-                matches!(v_sp, TerrainCombatVerdict::Undecided(_)),
-                "cold SAT cap=0 on feasible board must return Undecided (never Reject), got {v_sp:?}"
-            );
-            assert_eq!(
-                sat_solver_builds(),
-                builds_0,
-                "cap=0 combat_decide_with_terrain must construct 0 CaDiCaL solvers"
-            );
+            match combat_decide_with_terrain(&ctx_sp, &q_sp) {
+                TerrainCombatVerdict::Accept {
+                    mask,
+                    schedule: Some(sched),
+                    ..
+                } => {
+                    assert_eq!(mask, 1u8 << TerrainKind::Flood.index());
+                    assert!(verify_actions_legal(&s_sp, &sched.actions));
+                }
+                other => panic!("complete q_sp must Accept even under cap=0, got {other:?}"),
+            }
 
-            // On the `!spell_assist` board (`s`), cap=0 must ALSO NEVER return `Reject` (either
-            // `Accept` via zero-SAT `legal_check_exile` or `Undecided` if cap fired)!
-            let v_pure = combat_decide_with_terrain(&ctx, &q);
+            match combat_decide_with_terrain(&ctx, &q) {
+                TerrainCombatVerdict::Accept {
+                    mask,
+                    schedule: Some(sched),
+                    ..
+                } => {
+                    assert_eq!(mask, 1u8 << TerrainKind::Flood.index());
+                    assert!(verify_actions_legal(&s, &sched.actions));
+                }
+                other => panic!("complete q must Accept even under cap=0, got {other:?}"),
+            }
+
+            // End-to-end `attack_part_exile` -> `exact_complete_exile` -> `combat_check_exile` on
+            // complete terrain queries MUST succeed with ZERO `sat_fallback`!
             assert!(
-                !matches!(v_pure, TerrainCombatVerdict::Reject(_)),
-                "cap=0 on feasible !spell_assist board must NEVER false-reject, got {v_pure:?}"
+                attack_part_exile(&s_sp, &spec_sp, false).is_some(),
+                "attack_part_exile must realize complete terrain+spell spec"
+            );
+            assert!(
+                attack_part_exile(&s, &spec, true).is_some(),
+                "attack_part_exile must realize complete terrain+exile spec"
             );
         }
 
-        // 2. With normal `MAX_TERRAIN_COLD_SAT_BUILDS` (4): BOTH feasible boards MUST `Accept`
-        //    with step-by-step `Minions::is_legal`-verified actions and <= MAX_TERRAIN_COLD_SAT_BUILDS builds!
+        // 2. With normal `MAX_TERRAIN_COLD_SAT_BUILDS` (4): partial query `q_sp_partial` ALSO
+        //    accepts with step-by-step `Minions::is_legal`-verified actions and <= cap builds!
         clear_sat_lru_caches();
         let builds_before_norm = sat_solver_builds();
-        match combat_decide_with_terrain(&ctx_sp, &q_sp) {
+        match combat_decide_with_terrain(&ctx_sp, &q_sp_partial) {
             TerrainCombatVerdict::Accept {
                 mask,
                 schedule: Some(sched),
@@ -4662,25 +4704,13 @@ mod tests {
                 assert_eq!(mask, 1u8 << TerrainKind::Flood.index());
                 assert!(verify_actions_legal(&s_sp, &sched.actions));
             }
-            other => panic!("expected Accept under normal cap on s_sp, got {other:?}"),
+            other => panic!("expected Accept under normal cap on q_sp_partial, got {other:?}"),
         }
         let builds_used_sp = sat_solver_builds() - builds_before_norm;
         assert!(
-            builds_used_sp >= 1 && builds_used_sp <= MAX_TERRAIN_COLD_SAT_BUILDS,
-            "s_sp should build 1..={MAX_TERRAIN_COLD_SAT_BUILDS} SAT solvers under normal cap, built {builds_used_sp}"
+            builds_used_sp <= MAX_TERRAIN_COLD_SAT_BUILDS,
+            "q_sp_partial must stay within MAX_TERRAIN_COLD_SAT_BUILDS={MAX_TERRAIN_COLD_SAT_BUILDS}, built {builds_used_sp}"
         );
-
-        match combat_decide_with_terrain(&ctx, &q) {
-            TerrainCombatVerdict::Accept {
-                mask,
-                schedule: Some(sched),
-                ..
-            } => {
-                assert_eq!(mask, 1u8 << TerrainKind::Flood.index());
-                assert!(verify_actions_legal(&s, &sched.actions));
-            }
-            other => panic!("expected Accept under normal cap on s, got {other:?}"),
-        }
 
         assert_eq!(exact_sat_fallback_count(), sat_fb_before, "0 sat_fallback");
         assert_eq!(finish_moves_fail_count(), fm_fail_before, "0 finish_moves_fail");
