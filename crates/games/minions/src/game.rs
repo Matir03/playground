@@ -5207,6 +5207,7 @@ impl Game for Minions {
     }
 
     fn is_legal(state: &Self::State, mv: &Self::Move) -> bool {
+        let fast = (|| -> bool {
         if Self::outcome(state).is_terminal() {
             return false;
         }
@@ -5401,6 +5402,23 @@ impl Game for Minions {
                         .is_some_and(|sp| sp.cold.offered.is_some())
             }
         }
+        })();
+        #[cfg(debug_assertions)]
+        if matches!(
+            mv,
+            MinionsMove::Move { .. }
+                | MinionsMove::Attack { .. }
+                | MinionsMove::Buy(_)
+                | MinionsMove::Spawn { .. }
+                | MinionsMove::EndPhase
+        ) {
+            debug_assert_eq!(
+                fast,
+                Self::legal_moves(state).contains(mv),
+                "is_legal diverged from legal_moves on {mv:?}"
+            );
+        }
+        fast
     }
 
     fn apply(state: &Self::State, mv: &Self::Move) -> Self::State {
