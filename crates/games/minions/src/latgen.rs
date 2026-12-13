@@ -46,9 +46,12 @@ use std::io::{ErrorKind, Write};
 use std::mem::{self, replace, swap, take};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
+use std::thread::{self, panicking};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, ensure, Result};
@@ -2377,6 +2380,8 @@ pub struct GenCounters {
     pub rooted_abandoned: AtomicU64,
     /// Rooted T2 searches abandoned by the per-search wall-time cap (`rooted_search_max_secs`).
     pub rooted_timed_out: AtomicU64,
+    /// Rooted T2 per-task lattice errors (logged with key/context; must be 0 in gate runs).
+    pub rooted_errors: AtomicU64,
     /// Energy-weighted rooted targets: sums of `Rooted::ediag`, of |weighted
     /// minus per-descent node value|, and the searches counted.
     pub rooted_ediag: std::sync::Mutex<[f64; 11]>,
@@ -3298,12 +3303,13 @@ struct RootedGroup {
     witness: Option<TurnSpec>,
 }
 
-/// Shared rooted-phase work queue with lock-free queue-length and remaining-key counters for
-/// tail work-stealing and progress/dropped reporting.
+/// Shared rooted-phase work queue with lock-free queue-length, remaining-key counters, and
+/// abort signaling for tail work-stealing, fail-fast shutdown, and progress/dropped reporting.
 struct RootedPool {
     groups: Mutex<Vec<RootedGroup>>,
     q_len: AtomicU64,
     left: AtomicU64,
+    aborted: AtomicBool,
 }
 
 impl RootedPool {
@@ -3313,6 +3319,7 @@ impl RootedPool {
             groups: Mutex::new(groups),
             q_len,
             left: AtomicU64::new(total_keys as u64),
+            aborted: AtomicBool::new(false),
         }
     }
 
@@ -3324,6 +3331,16 @@ impl RootedPool {
     #[inline]
     fn left(&self) -> u64 {
         self.left.load(Relaxed)
+    }
+
+    #[inline]
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Acquire)
+    }
+
+    #[inline]
+    fn abort(&self) {
+        self.aborted.store(true, Release);
     }
 
     fn pop(&self) -> Option<RootedGroup> {
@@ -3347,7 +3364,130 @@ impl RootedPool {
 
     #[inline]
     fn dec_left(&self) {
-        self.left.fetch_sub(1, Relaxed);
+        self.dec_left_by(1);
+    }
+
+    #[inline]
+    fn dec_left_by(&self, n: u64) {
+        if n > 0 {
+            self.left.fetch_sub(n, Relaxed);
+        }
+    }
+}
+
+/// Drain and count undonated `group_keys` held inside `Task::Rooted` entries.
+fn drain_held_rooted_keys(tasks: &mut [Task]) -> u64 {
+    let mut n = 0u64;
+    for t in tasks.iter_mut() {
+        if let Task::Rooted { group_keys, .. } = t {
+            n += group_keys.len() as u64;
+            group_keys.clear();
+        }
+    }
+    n
+}
+
+/// Panic- and early-return-safe guard for in-flight `group_keys` inside `start_rooted_from_group`.
+/// Decrements `pool.left` for any unpopped keys unless disarmed (via `into_inner` or deadline exit).
+struct RootedKeysGuard<'a> {
+    keys: Vec<RootedKey>,
+    pool: Option<&'a RootedPool>,
+    disarmed: bool,
+}
+
+impl<'a> RootedKeysGuard<'a> {
+    fn new(keys: Vec<RootedKey>, pool: Option<&'a RootedPool>) -> Self {
+        RootedKeysGuard {
+            keys,
+            pool,
+            disarmed: false,
+        }
+    }
+
+    fn pop(&mut self) -> Option<RootedKey> {
+        self.keys.pop()
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+
+    fn into_inner(mut self) -> Vec<RootedKey> {
+        self.disarmed = true;
+        take(&mut self.keys)
+    }
+}
+
+impl Drop for RootedKeysGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed && !self.keys.is_empty() {
+            if let Some(pool) = self.pool {
+                pool.dec_left_by(self.keys.len() as u64);
+            }
+            self.keys.clear();
+        }
+    }
+}
+
+/// Panic- and early-return-safe guard owning `Worker::rooted_phase`'s `groups`.
+/// On early `Err` return or panic, decrements `pool.left` for all held undonated `group_keys`
+/// and sets `pool.aborted = true` so peer workers exit immediately instead of deadlocking.
+struct RootedPhaseGroups<'a> {
+    groups: Vec<Group>,
+    pool: Option<&'a RootedPool>,
+    abort_on_drop: bool,
+}
+
+impl<'a> RootedPhaseGroups<'a> {
+    fn new(p: usize, pool: Option<&'a RootedPool>) -> Self {
+        RootedPhaseGroups {
+            groups: (0..p).map(|_| Group::default()).collect(),
+            pool,
+            abort_on_drop: true,
+        }
+    }
+
+    fn release_held(&mut self) {
+        let mut held = 0u64;
+        for grp in &mut self.groups {
+            held += drain_held_rooted_keys(&mut grp.tasks);
+        }
+        if let Some(pool) = self.pool {
+            pool.dec_left_by(held);
+        }
+    }
+}
+
+impl Drop for RootedPhaseGroups<'_> {
+    fn drop(&mut self) {
+        self.release_held();
+        if self.abort_on_drop {
+            if let Some(pool) = self.pool {
+                pool.abort();
+            }
+        }
+    }
+}
+
+/// Worker-level RAII guard for `rooted_phase_with`: guarantees `wk.twin` undonated keys are
+/// accounted for and `pool.abort()` is triggered even if a worker thread panics outside `groups`.
+struct RootedWorkerGuard<'a, 'b> {
+    wk: Worker<'a>,
+    pool: &'b RootedPool,
+    wid: usize,
+    armed: bool,
+}
+
+impl Drop for RootedWorkerGuard<'_, '_> {
+    fn drop(&mut self) {
+        let held = drain_held_rooted_keys(&mut self.wk.twin);
+        self.pool.dec_left_by(held);
+        if self.armed {
+            if panicking() {
+                eprintln!("rooted worker {} panicked; aborting rooted pool", self.wid);
+            }
+            self.pool.abort();
+        }
     }
 }
 
@@ -3433,6 +3573,11 @@ struct Worker<'a> {
     draining: bool,
     /// Hard abort flag set when another worker hits an `Err`, bypassing drain so workers exit at once.
     abort: Option<&'a AtomicBool>,
+    /// Shared T1 stop flag (`Arc` from `generate`, checked inside `advance`/`submit_round`).
+    stop: Option<Arc<AtomicBool>>,
+    /// True only while inside `Worker::run`, guarding `should_stop_t1_now` from firing in
+    /// `open_phase` / `rooted_phase`.
+    in_t1_run: bool,
     /// Test-only override for `(k, wait, epoch_us, hold_idle)` so unit tests can exercise `t1_batch`
     /// without mutating process-global `OnceLock` env vars.
     #[cfg(test)]
@@ -4553,6 +4698,26 @@ impl Worker<'_> {
         }
     }
 
+    /// Whether `stop` should drain active games to terminal instead of stopping immediately.
+    #[inline]
+    fn want_drain(&self) -> bool {
+        (self.cfg.t1_final && self.carryover_out.is_none()) || self.cfg.drain_games
+    }
+
+    /// True when T1 generation should stop immediately without waiting for in-flight turns to
+    /// finish (or emitting partial records): either an explicit abort fired, or `stop` triggered
+    /// while full-game draining is not requested.
+    #[inline]
+    fn should_stop_t1_now(&self) -> bool {
+        if self.abort.is_some_and(|a| a.load(Relaxed)) {
+            return true;
+        }
+        if !self.in_t1_run || self.want_drain() {
+            return false;
+        }
+        self.stop.as_deref().is_some_and(|s| s.load(Relaxed))
+    }
+
     fn advance(&mut self, task: &mut Task) -> Result<Next> {
         match task {
             Task::Opening {
@@ -4562,6 +4727,9 @@ impl Worker<'_> {
                 v,
                 even_bid,
             } => loop {
+                if self.collect.is_none() && self.should_stop_t1_now() {
+                    return Ok(Next::Wait(Vec::new()));
+                }
                 if self.draining && self.collect.is_none() {
                     return Ok(Next::Replace(Vec::new()));
                 }
@@ -4670,6 +4838,9 @@ impl Worker<'_> {
                 probe_pending,
                 screen,
             } => {
+                if self.collect.is_none() && self.should_stop_t1_now() {
+                    return Ok(Next::Wait(Vec::new()));
+                }
                 if self.draining && self.collect.is_none() {
                     return Ok(Next::Replace(Vec::new()));
                 }
@@ -4823,6 +4994,9 @@ impl Worker<'_> {
                 // on inner passes driven by in-place CPU `inherit_expand` or `Need1::Done`.
                 let mut asked: u64 = 0;
                 loop {
+                    if rank.is_none() && self.should_stop_t1_now() {
+                        return Ok(Next::Wait(Vec::new()));
+                    }
                     if let Some(job) = rank.as_ref() {
                         if *started >= self.cfg.rank_visits && vis.is_empty() {
                             return self.rank_done(t1, job);
@@ -4911,6 +5085,9 @@ impl Worker<'_> {
                     let mut progressed = false;
                     let mut i = 0;
                     while i < vis.len() {
+                        if rank.is_none() && self.should_stop_t1_now() {
+                            return Ok(Next::Wait(Vec::new()));
+                        }
                         if i < 64 && (asked & (1u64 << i)) != 0 {
                             i += 1;
                             continue;
@@ -5138,11 +5315,34 @@ impl Worker<'_> {
                         p
                     });
                     let step_t0 = Instant::now();
-                    let done = lat.advance_rooted(
+                    let done = match lat.advance_rooted(
                         r,
                         twin_params.as_ref().unwrap_or(&self.cfg.rooted),
                         &mut needs,
-                    )?;
+                    ) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            let nd = &lat.nodes[r.at as usize];
+                            self.c.rooted_errors.fetch_add(1, Relaxed);
+                            self.c.rooted_abandoned.fetch_add(1, Relaxed);
+                            eprintln!(
+                                "rooted task error [advance] (w={}, turn={}, side={}, stage={:?}, at={}, key={:?}, cs={:?}, pcb={:?}, spell={:?}, exp={}, sinks={}): {e:#}",
+                                self.wid,
+                                lat.start.base.turn,
+                                lat.start.base.state.side,
+                                nd.stage,
+                                r.at,
+                                nd.key,
+                                lat.node_cs_key(r.at),
+                                lat.node_pcb_key(r.at),
+                                lat.node_spell_key(r.at),
+                                r.expansions,
+                                r.sinks().len(),
+                            );
+                            let next = self.next_rooted_after(lat, group_keys, *group_witness)?;
+                            return Ok(Next::Replace(next.into_iter().collect()));
+                        }
+                    };
                     *active_ns = active_ns.saturating_add(step_t0.elapsed().as_nanos() as u64);
                     if !done {
                         timed_out = is_timed_out(*active_ns, *started_at);
@@ -5392,28 +5592,71 @@ impl Worker<'_> {
     fn start_rooted_from_group(
         &mut self,
         start: StepState,
-        mut group_keys: Vec<RootedKey>,
+        group_keys: Vec<RootedKey>,
         trunk: Option<Trunk>,
         witness: Option<TurnSpec>,
     ) -> Result<Option<Task>> {
-        while let Some((key, cs_key, pcb_key, spell_key)) = group_keys.pop() {
-            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+        let mut keys_guard = RootedKeysGuard::new(group_keys, self.rooted_pool);
+        loop {
+            if self.rooted_pool.is_some_and(RootedPool::is_aborted) {
                 return Ok(None);
             }
+            if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                keys_guard.disarm();
+                return Ok(None);
+            }
+            let Some((key, cs_key, pcb_key, spell_key)) = keys_guard.pop() else {
+                break;
+            };
             if let Some(pool) = self.rooted_pool {
                 pool.dec_left();
             }
-            let mut lat = self.make_rooted_lattice(start.clone(), trunk.clone())?;
+            let mut lat = match self.make_rooted_lattice(start.clone(), trunk.clone()) {
+                Ok(l) => l,
+                Err(e) => {
+                    self.c.rooted_errors.fetch_add(1, Relaxed);
+                    self.c.rooted_abandoned.fetch_add(1, Relaxed);
+                    eprintln!(
+                        "rooted task error [make_lattice] (w={}, turn={}, side={}, key={:?}, cs={:?}, pcb={:?}, spell={:?}): {e:#}",
+                        self.wid,
+                        start.base.turn,
+                        start.base.state.side,
+                        key,
+                        cs_key,
+                        pcb_key,
+                        spell_key,
+                    );
+                    continue;
+                }
+            };
             if lat.terminal.is_some() {
                 continue;
             }
-            match lat.reach_with_witness_full(
+            let reached = match lat.reach_with_witness_full(
                 &key,
                 cs_key.as_ref(),
                 pcb_key.as_ref(),
                 spell_key.as_ref(),
                 witness.as_ref(),
-            )? {
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.c.rooted_errors.fetch_add(1, Relaxed);
+                    self.c.rooted_abandoned.fetch_add(1, Relaxed);
+                    eprintln!(
+                        "rooted task error [reach] (w={}, turn={}, side={}, key={:?}, cs={:?}, pcb={:?}, spell={:?}): {e:#}",
+                        self.wid,
+                        start.base.turn,
+                        start.base.state.side,
+                        key,
+                        cs_key,
+                        pcb_key,
+                        spell_key,
+                    );
+                    continue;
+                }
+            };
+            match reached {
                 Some(at) => {
                     let mut tw = None;
                     if let Some(infs) = rooted_twin() {
@@ -5441,11 +5684,12 @@ impl Worker<'_> {
                             }
                         }
                     }
+                    let remaining_keys = keys_guard.into_inner();
                     return Ok(Some(Task::Rooted {
                         lat,
                         r: Rooted::new(at),
                         tw,
-                        group_keys,
+                        group_keys: remaining_keys,
                         group_witness: witness,
                         started_at: Instant::now(),
                         active_ns: 0,
@@ -5523,7 +5767,7 @@ impl Worker<'_> {
         }
         if let Some(pool) = self.rooted_pool {
             loop {
-                if self.deadline.is_some_and(|d| Instant::now() >= d) {
+                if pool.is_aborted() || self.deadline.is_some_and(|d| Instant::now() >= d) {
                     return Ok(None);
                 }
                 let Some(grp) = pool.pop() else {
@@ -5608,33 +5852,75 @@ impl Worker<'_> {
         self.use_match_equity = eval.use_match_equity_wrapper();
         self.allow_exile = eval.lv_slots() >= NET_SLOTS;
         let p = self.cfg.pipeline.max(1);
+        let mut phase = RootedPhaseGroups::new(p, self.rooted_pool);
+        let res = self.rooted_phase_inner(eval, &mut phase);
+        match &res {
+            Ok(()) => {
+                phase.abort_on_drop = false;
+            }
+            Err(e) => {
+                let twin_held = drain_held_rooted_keys(&mut self.twin);
+                if let Some(pool) = self.rooted_pool {
+                    pool.dec_left_by(twin_held);
+                    pool.abort();
+                }
+                eprintln!("rooted worker {} error: {e:#}", self.wid);
+            }
+        }
+        res
+    }
+
+    fn rooted_phase_inner(
+        &mut self,
+        eval: &dyn LatticeEval,
+        phase: &mut RootedPhaseGroups<'_>,
+    ) -> Result<()> {
+        let p = phase.groups.len().max(1);
         let target_tasks = self.cfg.rooted_tasks.max(1);
-        let mut groups: Vec<Group> = (0..p).map(|_| Group::default()).collect();
         for i in 0..target_tasks {
+            if self.rooted_pool.is_some_and(RootedPool::is_aborted) {
+                break;
+            }
             match self.next_rooted()? {
-                Some(t) => groups[i % p].tasks.push(t),
+                Some(t) => phase.groups[i % p].tasks.push(t),
                 None => break,
             }
         }
         let mut g = 0;
         loop {
-            let any_active = groups
+            if self.rooted_pool.is_some_and(RootedPool::is_aborted) {
+                phase.release_held();
+                let twin_held = drain_held_rooted_keys(&mut self.twin);
+                if let Some(pool) = self.rooted_pool {
+                    pool.dec_left_by(twin_held);
+                }
+                return Ok(());
+            }
+            let any_active = phase
+                .groups
                 .iter()
                 .any(|x| !x.tasks.is_empty() || x.inflight.is_some());
             let more_pending = !self.deadline.is_some_and(|d| Instant::now() >= d)
-                && self.rooted_pool.is_some_and(|pool| pool.left() > 0);
+                && self
+                    .rooted_pool
+                    .is_some_and(|pool| !pool.is_aborted() && pool.left() > 0);
             if !any_active && !more_pending {
                 break;
             }
-            let grp = &mut groups[g];
+            let grp = &mut phase.groups[g];
             if let Some(f) = grp.inflight.take() {
                 self.feed(&mut grp.tasks, f)?;
+            }
+            if self.rooted_pool.is_some_and(RootedPool::is_aborted) {
+                continue;
             }
             self.donate_rooted_tail(&mut grp.tasks);
             let grp_cap = (target_tasks + p - 1 - g) / p;
             if grp.tasks.len() < grp_cap {
                 let can_pop = !self.twin.is_empty()
-                    || self.rooted_pool.is_some_and(|pool| pool.q_len() > 0);
+                    || self
+                        .rooted_pool
+                        .is_some_and(|pool| !pool.is_aborted() && pool.q_len() > 0);
                 if can_pop {
                     let need = grp_cap - grp.tasks.len();
                     for _ in 0..need {
@@ -5652,12 +5938,13 @@ impl Worker<'_> {
             } else {
                 grp.idle = false;
             }
-            let all_empty = groups
+            let all_empty = phase
+                .groups
                 .iter()
                 .all(|x| x.tasks.is_empty() && x.inflight.is_none());
             if all_empty
-                || (groups.iter().all(|x| x.tasks.is_empty() || x.idle)
-                    && groups.iter().any(|x| x.idle))
+                || (phase.groups.iter().all(|x| x.tasks.is_empty() || x.idle)
+                    && phase.groups.iter().any(|x| x.idle))
             {
                 thread::sleep(Duration::from_micros(250));
             }
@@ -8058,6 +8345,13 @@ impl Worker<'_> {
     }
 
     fn run(&mut self, eval: &dyn LatticeEval, stop: &AtomicBool) -> Result<()> {
+        self.in_t1_run = true;
+        let res = self.run_inner(eval, stop);
+        self.in_t1_run = false;
+        res
+    }
+
+    fn run_inner(&mut self, eval: &dyn LatticeEval, stop: &AtomicBool) -> Result<()> {
         self.use_match_equity = eval.use_match_equity_wrapper();
         self.allow_exile = eval.lv_slots() >= NET_SLOTS;
         // The games in groups that take turns: while one group's net call is
@@ -8074,12 +8368,11 @@ impl Worker<'_> {
         let mut scanned = Instant::now();
         let mut mine = [0f64; 28];
         loop {
-            if self.abort.is_some_and(|a| a.load(Relaxed)) {
+            if self.should_stop_t1_now() {
                 break;
             }
             if stop.load(Relaxed) {
-                let want_drain =
-                    (self.cfg.t1_final && self.carryover_out.is_none()) || self.cfg.drain_games;
+                let want_drain = self.want_drain();
                 if !want_drain {
                     break;
                 }
@@ -8303,8 +8596,14 @@ impl Worker<'_> {
         let mut reqs = bufs.reqs;
         let mut i = 0;
         while i < tasks.len() {
+            if self.should_stop_t1_now() {
+                break;
+            }
             match self.advance(&mut tasks[i])? {
                 Next::Wait(mut r) => {
+                    if self.should_stop_t1_now() {
+                        break;
+                    }
                     // Resolve CPU-satisfied expansions (`LATTICE_SPAWN_INHERIT=1` / NNUE router)
                     // immediately in an inner loop before calling `eval.submit`: collapses
                     // multi-step spawn chains to 0 GPU rounds and eliminates empty submits,
@@ -8313,6 +8612,11 @@ impl Worker<'_> {
                     let mut kept = take(&mut self.kept_buf);
                     let mut cpu_iters = 0usize;
                     loop {
+                        if self.should_stop_t1_now() {
+                            kept.clear();
+                            self.kept_buf = kept;
+                            break;
+                        }
                         let mut cpu_fed = false;
                         kept.clear();
                         for req in r.drain(..) {
@@ -8602,9 +8906,10 @@ impl Worker<'_> {
             }
             val_counts.push(states.len() - before);
         }
-        // Skip empty `eval.submit(&[], &[])` (either all work is held in `deferred`, or all
-        // tasks completed on CPU/drain). Signal `idle` when work is waiting in `deferred`.
-        if ex_reqs.is_empty() && states.is_empty() {
+        // Skip empty `eval.submit(&[], &[])` (either all work is held in `deferred`, all
+        // tasks completed on CPU/drain, or T1 stop triggered mid-round).
+        if self.should_stop_t1_now() || (ex_reqs.is_empty() && states.is_empty()) {
+            let idle = !self.should_stop_t1_now() && !deferred.is_empty();
             self.c
                 .cpu_ns
                 .fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
@@ -8616,7 +8921,7 @@ impl Worker<'_> {
                 val_counts,
                 en_idx,
                 kids: 0,
-                idle: !deferred.is_empty(),
+                idle,
             });
         }
         let pending = eval.submit_with_trunks(&ex_reqs, &states, &self.state_trunks_buf)?;
@@ -9569,6 +9874,8 @@ fn make_worker_with<'a>(
         board_start_turn: HashMap::new(),
         draining: false,
         abort: None,
+        stop: None,
+        in_t1_run: false,
         #[cfg(test)]
         t1_batch_override: None,
         #[cfg(test)]
@@ -9987,6 +10294,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     wk.pool = Some(pool);
                     wk.rooted_q = Some(rooted_q);
                     wk.abort = Some(abort_ref);
+                    wk.stop = Some(stop.clone());
                     let r = wk.run(eval.as_ref(), &stop);
                     if r.is_ok() {
                         guard.armed = false;
@@ -10011,6 +10319,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                     wk.pool = Some(pool);
                     wk.rooted_q = Some(rooted_q);
                     wk.abort = Some(abort_ref);
+                    wk.stop = Some(stop.clone());
                     wk.var_buf = var_buf_ref;
                     wk.carryover_in = carryover_in_ref;
                     wk.carryover_out = carryover_out_ref;
@@ -10972,10 +11281,21 @@ fn rooted_phase_with(
                 let rooted_pool = &rooted_pool;
                 sc.spawn(move || {
                     // Writer tags after the self-play workers' and openers'.
-                    let mut wk = make_worker_with(cfg, bid, lview_v2, arb_data, 1000 + w, t1_dir, t2_dir, c);
+                    let wid = 1000 + w;
+                    let mut wk = make_worker_with(cfg, bid, lview_v2, arb_data, wid, t1_dir, t2_dir, c);
                     wk.rooted_pool = Some(rooted_pool);
                     wk.deadline = deadline;
-                    wk.rooted_phase(eval.as_ref())
+                    let mut guard = RootedWorkerGuard {
+                        wk,
+                        pool: rooted_pool,
+                        wid,
+                        armed: true,
+                    };
+                    let r = guard.wk.rooted_phase(eval.as_ref());
+                    if r.is_ok() {
+                        guard.armed = false;
+                    }
+                    r
                 })
             })
             .collect();
@@ -10988,7 +11308,7 @@ fn rooted_phase_with(
                 last = Instant::now();
                 let el = t0.elapsed().as_secs_f64();
                 eprintln!(
-                    "  tier-2 phase {el:.0}s: {} searched ({:.1}/s), {} records, {} left, {} unreachable, {} abandoned ({} timeout); rank passes {} ({} done); expansions {:.0}/s, values {:.0}/s",
+                    "  tier-2 phase {el:.0}s: {} searched ({:.1}/s), {} records, {} left, {} unreachable, {} abandoned ({} timeout), {} errors; rank passes {} ({} done); expansions {:.0}/s, values {:.0}/s",
                     c.rooted_done.load(Relaxed),
                     c.rooted_done.load(Relaxed) as f64 / el.max(1e-9),
                     c.t2_records.load(Relaxed) - t2_0,
@@ -10996,6 +11316,7 @@ fn rooted_phase_with(
                     c.rooted_unreached.load(Relaxed),
                     c.rooted_abandoned.load(Relaxed),
                     c.rooted_timed_out.load(Relaxed),
+                    c.rooted_errors.load(Relaxed),
                     c.rank_passes.load(Relaxed),
                     c.rank_records.load(Relaxed),
                     (c.expansions.load(Relaxed) - ex0) as f64 / el.max(1e-9),
@@ -11075,6 +11396,11 @@ fn rooted_phase_with(
     if dropped > 0 {
         eprintln!("  tier-2 phase: time up, {dropped} nodes dropped");
     }
+    let rooted_errs = c.rooted_errors.load(Relaxed);
+    eprintln!("  tier-2 phase alarms: rooted_errors={rooted_errs}");
+    if rooted_errs > 0 {
+        eprintln!("  WARNING: tier-2 phase recorded {rooted_errs} rooted task error(s)");
+    }
     Ok(())
 }
 
@@ -11138,7 +11464,7 @@ fn first_turn_only() -> bool {
 mod tests {
     use std::collections::HashSet;
     use std::env::{self, var as env_var};
-    use std::fs::{self, create_dir_all, read as fs_read, read_to_string, write as fs_write};
+    use std::fs::{self, create_dir_all, read as fs_read, read_dir, read_to_string, write as fs_write};
     use std::io::Write;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::{Path, PathBuf};
@@ -11148,7 +11474,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use anyhow::Result;
+    use anyhow::{anyhow, Result};
     use half::f16;
     use playground_core::Game;
     use serde_json::{from_slice, from_str, json, to_vec, Value};
@@ -11164,8 +11490,9 @@ mod tests {
         save_mvar, save_pool, select_stage_balanced, t1_batch_should_send, t1_quota_progress,
         terminal_winner_turn, var_early_mult_at, var_pool_quotas, CarriedGame, CarryoverMeta,
         ChunkWriter, DecidedState, EvenBidScreen, GenConfig, GenCounters, NecroMixRegime, Next,
-        Req, RootedGroup, RootedPool, RootedQueued, Task, VarPoolConfig, VarRec, Worker,
-        WorkerAbortGuard, ARB_BIN_VERSION, CARRYOVER_FLAG_ARB_ROSTER, CARRYOVER_MAGIC,
+        Req, RootedGroup, RootedKeysGuard, RootedPhaseGroups, RootedPool, RootedQueued, Task,
+        VarPoolConfig, VarRec, Worker, WorkerAbortGuard, ARB_BIN_VERSION,
+        CARRYOVER_FLAG_ARB_ROSTER, CARRYOVER_MAGIC,
         CARRYOVER_VERSION, DEFAULT_NECRO_MIX, DEFAULT_ROSTER_MIX, E_REC_BYTES, E_REC_BYTES_S16,
         HANDICAP_MEAN, MLA2_MAGIC, MLA2_REC_BYTES, MLAE_MAGIC, MLAE_REC_BYTES, MLRS_MAGIC,
         MLRS_REC_BYTES, MLRS_V1_REC_BYTES, MLRS_VERSION, MSTA_MAGIC, MSTA_PENDING_BYTES,
@@ -11468,8 +11795,8 @@ mod tests {
         cfg1.chunk_records = 2;
         let t1_dir = cfg1.out.join("t1");
         let t2_dir = cfg1.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(cfg1.out.join("t1e")).unwrap();
         let c1 = GenCounters::default();
         let mut wk = make_worker(&cfg1, 6, false, 0, &t1_dir, &t2_dir, &c1);
@@ -11620,8 +11947,8 @@ mod tests {
         // Direct check on `next_rooted` and `anchor_task` propagation of `spawn_inherit_buy_eval`.
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         let c = GenCounters::default();
         let start = StepState::begin(&MinionsState::with_bid(3), 77);
         let q = Mutex::new(vec![(
@@ -11698,8 +12025,8 @@ mod tests {
         cfg.t1.backup_p = 16.0;
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         let c = GenCounters::default();
         let start = StepState::begin(&MinionsState::with_bid(3), 77);
         let pool = RootedPool::new(
@@ -11829,8 +12156,8 @@ mod tests {
         cfg.rooted.inflight = 1;
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
 
         let start = StepState::begin(&MinionsState::with_bid(3), 91);
         let stage = start.stage;
@@ -11857,6 +12184,240 @@ mod tests {
     }
 
     #[test]
+    fn rooted_pool_worker_error_and_panic_abort_cleanly_without_deadlock() {
+        // 1. Unit check: RootedKeysGuard and RootedPhaseGroups decrement `pool.left` accurately
+        //    and set `pool.is_aborted()` on panic/early drop while holding `N` undonated keys.
+        let start = StepState::begin(&MinionsState::with_bid(3), 101);
+        let dummy_keys = vec![(Key::default(), None, None, None); 7];
+        let pool = RootedPool::new(
+            vec![RootedGroup {
+                start: start.clone(),
+                keys: dummy_keys.clone(),
+                trunk: None,
+                witness: None,
+            }],
+            7,
+        );
+        assert_eq!(pool.left(), 7);
+        assert!(!pool.is_aborted());
+        let grp = pool.pop().expect("group present");
+        assert_eq!(pool.q_len(), 0);
+        assert_eq!(pool.left(), 7);
+        let panic_res = catch_unwind(AssertUnwindSafe(|| {
+            let mut kg = RootedKeysGuard::new(grp.keys, Some(&pool));
+            let _ = kg.pop();
+            pool.dec_left();
+            let rem = kg.into_inner();
+            assert_eq!(rem.len(), 6);
+            let mut phase = RootedPhaseGroups::new(1, Some(&pool));
+            let lat = Lattice::new(start.clone()).unwrap();
+            phase.groups[0].tasks.push(Task::Rooted {
+                lat,
+                r: Rooted::new(0),
+                tw: None,
+                group_keys: rem,
+                group_witness: None,
+                started_at: Instant::now(),
+                active_ns: 0,
+            });
+            panic!("simulated rooted worker panic holding 6 undonated keys");
+        }));
+        assert!(panic_res.is_err(), "simulated panic must unwind");
+        assert!(
+            pool.is_aborted(),
+            "RootedPhaseGroups drop on panic must set pool.aborted"
+        );
+        assert_eq!(
+            pool.left(),
+            0,
+            "RootedPhaseGroups drop must decrement pool.left for all 6 held undonated keys"
+        );
+
+        // 2. Multi-worker integration check: worker 0 pops a multi-key group (leaving q_len == 0
+        //    and holding undonated group_keys) then fails with an eval `Err` while worker 1 is
+        //    idling on `pool.left() > 0`. `rooted_phase` must exit promptly and surface the `Err`
+        //    with zero deadlock!
+        struct FailAfterOneEval {
+            calls: AtomicUsize,
+        }
+        impl LatticeEval for FailAfterOneEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let n = self.calls.fetch_add(1, Relaxed);
+                if n >= 1 {
+                    return Err(anyhow!("injected eval failure after 1 call"));
+                }
+                HashLatticeEval.both(reqs, states)
+            }
+        }
+
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.workers = 2;
+        cfg.rooted_tasks = 2;
+        cfg.rooted.n = 4;
+        cfg.rooted.min_per_kid = 1;
+        cfg.rooted.inflight = 1;
+        let t1_dir = cfg.out.join("t1");
+        let t2_dir = cfg.out.join("t2");
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
+
+        let stage = start.stage;
+        // Single turn-start group of 8 keys so 1 worker pops the entire group (`q_len == 0`,
+        // holding 7 undonated `group_keys`) while the peer worker waits on `pool.left() > 0`.
+        let q = Mutex::new(vec![(start, Key::default(), None, None, None, stage, None); 8]);
+        let eval = Arc::new(FailAfterOneEval {
+            calls: AtomicUsize::new(0),
+        });
+        let c = GenCounters::default();
+        let t0 = Instant::now();
+        let res = rooted_phase(&cfg, 3, true, eval, &c, &q, &t1_dir, &t2_dir);
+        assert!(
+            res.is_err(),
+            "injected eval error must be surfaced from rooted_phase"
+        );
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(
+            msg.contains("injected eval failure"),
+            "unexpected error message: {msg}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "peer worker must wake and exit promptly without deadlocking (elapsed {:?})",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn t1_target_stop_aborts_inflight_without_partial_records_and_hands_off_to_t2() {
+        // 1. Direct unit check: once `stop` triggers mid-search (`!want_drain`), `submit_round`
+        //    stops immediately with 0 GPU requests and emits 0 partial T1 records.
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.n1 = 20;
+        cfg.target_t1 = 2;
+        cfg.drain_games = false;
+        cfg.t1_final = false;
+        let t1_dir = cfg.out.join("t1");
+        let t2_dir = cfg.out.join("t2");
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
+        create_dir_all(cfg.out.join("t1e")).unwrap();
+
+        let c = GenCounters::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut wk = make_worker(&cfg, 3, true, 0, &t1_dir, &t2_dir, &c);
+        wk.stop = Some(stop.clone());
+        wk.in_t1_run = true;
+        let st = StepState::begin(&MinionsState::with_bid(3), 501);
+        let mut tasks = vec![wk.search(st, None)];
+        let mut deferred = Vec::new();
+        // Run 1 round so the search is genuinely in-flight (started > 0, not finished).
+        let f0 = wk
+            .submit_round(&mut tasks, &mut deferred, &HashLatticeEval)
+            .unwrap();
+        wk.feed(&mut tasks, f0).unwrap();
+        assert_eq!(c.t1_records.load(Relaxed), 0);
+
+        // Now flip `stop = true`: the next `submit_round` must stop immediately with 0 evals
+        // and emit 0 partial records.
+        stop.store(true, Relaxed);
+        let eval_calls = Arc::new(AtomicUsize::new(0));
+        struct CountingEval(Arc<AtomicUsize>);
+        impl LatticeEval for CountingEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                self.0.fetch_add(1, Relaxed);
+                HashLatticeEval.both(reqs, states)
+            }
+        }
+        let ceval = CountingEval(eval_calls.clone());
+        let f1 = wk.submit_round(&mut tasks, &mut deferred, &ceval).unwrap();
+        assert_eq!(
+            eval_calls.load(Relaxed),
+            0,
+            "stopped !want_drain worker must not submit new GPU evals"
+        );
+        assert!(f1.ex_idx.is_empty() && f1.val_idx.is_empty());
+        assert_eq!(
+            c.t1_records.load(Relaxed),
+            0,
+            "stopping mid-turn must never emit a partial T1 record"
+        );
+        wk.in_t1_run = false;
+
+        // 2. End-to-end T1 -> Rooted T2 handoff: `generate()` with `target_t1 = 2`, 2 workers,
+        //    `drain_games = false`, `rooted_frac = 1.0`, `rooted_per_t1 = 1`.
+        let td2 = tempdir().unwrap();
+        let mut cfg2 = base_cfg(td2.path().to_path_buf());
+        cfg2.workers = 2;
+        cfg2.games = 2;
+        cfg2.n1 = 6;
+        cfg2.target_t1 = 2;
+        cfg2.drain_games = false;
+        cfg2.t1_final = false;
+        cfg2.rooted_frac = 1.0;
+        cfg2.rooted_per_t1 = 1.0;
+        cfg2.rooted_tasks = 2;
+        cfg2.rooted.n = 4;
+        cfg2.rooted.min_per_kid = 1;
+        cfg2.rooted.inflight = 1;
+        let eval: Arc<dyn LatticeEval> = Arc::new(V2HashEval(true));
+        generate(&cfg2, eval).unwrap();
+        // Verify every T1 chunk file has exact header + whole-record byte length (0 truncated records).
+        let mut total_t1_recs = 0usize;
+        for entry in read_dir(td2.path().join("t1")).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().is_some_and(|e| e == "bin") {
+                let bytes = fs_read(&p).unwrap();
+                assert!(bytes.len() >= 16, "t1 chunk header missing");
+                let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+                let rec_bytes = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+                assert_eq!(
+                    bytes.len(),
+                    16 + count * rec_bytes,
+                    "t1 chunk {} must contain exact whole records (no partial writes)",
+                    p.display()
+                );
+                total_t1_recs += count;
+            }
+        }
+        assert!(
+            total_t1_recs >= 2,
+            "T1 must reach target_t1 with whole records (got {total_t1_recs})"
+        );
+        // Verify Rooted T2 ran cleanly after early T1 stop and emitted whole t2 records.
+        let mut total_t2_recs = 0usize;
+        for entry in read_dir(td2.path().join("t2")).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().is_some_and(|e| e == "bin") {
+                let bytes = fs_read(&p).unwrap();
+                assert!(bytes.len() >= 16, "t2 chunk header missing");
+                let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+                let rec_bytes = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+                assert_eq!(
+                    bytes.len(),
+                    16 + count * rec_bytes,
+                    "t2 chunk {} must contain exact whole records",
+                    p.display()
+                );
+                total_t2_recs += count;
+            }
+        }
+        assert!(
+            total_t2_recs > 0,
+            "Rooted T2 must emit records after early T1 stop"
+        );
+    }
+
+    #[test]
     fn keep_tree_record_turn_skips_kept_subtree_without_double_recording() {
         let td = tempdir().unwrap();
         let mut cfg = base_cfg(td.path().to_path_buf());
@@ -11865,8 +12426,8 @@ mod tests {
         cfg.energy_min_visits = 0;
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(cfg.out.join("t1e")).unwrap();
 
         let st = StepState::begin(&MinionsState::with_bid(3), 777);
@@ -11988,8 +12549,8 @@ mod tests {
         cfg.t2_backfill = 8;
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(cfg.out.join("t1e")).unwrap();
         fs::create_dir_all(cfg.out.join("t2b")).unwrap();
         let c = GenCounters::default();
@@ -12009,8 +12570,8 @@ mod tests {
         let cfg = base_cfg(td.path().to_path_buf());
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(cfg.out.join("t1e")).unwrap();
         let c = GenCounters::default();
         let mut wk = make_worker(&cfg, 3, false, 0, &t1_dir, &t2_dir, &c);
@@ -12129,8 +12690,8 @@ mod tests {
         cfg.t1.pw_c = 4.0;
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(cfg.out.join("t1e")).unwrap();
 
         let rooted_q: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
@@ -12396,8 +12957,8 @@ mod tests {
 
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(cfg.out.join("t1e")).unwrap();
 
         let c = Arc::new(GenCounters::default());
@@ -12927,8 +13488,8 @@ mod tests {
         cfg.drain_games = true;
         let t1_dir = td.path().join("t1");
         let t2_dir = td.path().join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(td.path().join("t1e")).unwrap();
 
         let c = GenCounters::default();
