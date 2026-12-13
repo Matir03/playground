@@ -2657,10 +2657,11 @@ fn try_cleared_masks(
                     }
                     RelocScheduleVerdict::Impossible => {
                         // Static `clear_mask` succeeded, but no valid causal relocation schedule
-                        // exists for this particular plan; when combat/disp spells are present,
-                        // another plan might exist, so mark undecided rather than hard-rejecting.
+                        // exists for this particular completion `plan.spec`; whenever `q` has open
+                        // commitments (`query_has_open(q)`) or combat/disp spells are present,
+                        // another completion might exist, so mark undecided rather than hard-rejecting.
                         let root_m = ctx.root_for_mask(m);
-                        if root_m.has_combat_spells || root_m.has_disp_spells {
+                        if query_has_open(q) || root_m.has_combat_spells || root_m.has_disp_spells {
                             saw_undecided = true;
                         }
                         last_reason = Reason::NoPlan("no valid terrain relocation schedule");
@@ -5505,6 +5506,67 @@ mod tests {
             sat_solver_builds(),
             builds_mid,
             "midturn unencoded partial query must construct 0 C++ TurnSat solvers"
+        );
+
+        // Part 5 (`carbon-3` `#361` guardrail — 0-combat-spell `[Flood]` partial query):
+        // When `h_reloc` is the sole empty plain hex on the board and is reachable by an `Open`
+        // attacker `f_atk`, if one arbitrary completion of `q` moves `f_atk` onto `h_reloc`
+        // (blocking `Flood` relocation), `try_cleared_masks` MUST NOT falsely `Reject` (must
+        // return `Accept` or `Undecided`), with `0` C++ `TurnSat` builds!
+        let h_reloc = idx(4, 3);
+        let h_atk0 = idx(4, 4);
+        let h_enemy = idx(4, 5);
+        let h_mv0 = idx(1, 1);
+        let h_fl = idx(2, 1);
+        let mut s_rel = make_w3_state(FULL_46_SPELL_MASK, &[(SpellId::Flood, 1)], 0, 0);
+        let non_water = bit(n0)
+            | bit(n1)
+            | bit(h_mv0)
+            | bit(h_fl)
+            | bit(h_atk0)
+            | bit(h_enemy)
+            | bit(h_reloc);
+        s_rel.water = FULL & !non_water;
+        place(&mut s_rel, 0, Unit::NECROMANCER, n0);
+        place(&mut s_rel, 1, Unit::NECROMANCER, n1);
+        place(&mut s_rel, 0, Unit::ZOMBIE, h_mv0);
+        place(&mut s_rel, 0, Unit::SKELETON, h_atk0); // atk 5 >= Ghost def 4 from h_atk0, can also step onto h_reloc
+        place(&mut s_rel, 1, Unit::GHOST, h_enemy);
+        set_terrain(&mut s_rel, TerrainKind::Flood, h_fl);
+
+        let ctx_rel = TerrainClearCtx::new(&s_rel);
+        let root_rel = ctx_rel.root_for_mask(0);
+        assert!(!root_rel.has_combat_spells && !root_rel.has_disp_spells);
+        let mut dest_rel = vec![DestCommit::Open; root_rel.friends.len()];
+        for (fi, f) in root_rel.friends.iter().enumerate() {
+            if f.cell == h_mv0 {
+                dest_rel[fi] = DestCommit::At(h_fl);
+            } else if f.cell == n0 {
+                dest_rel[fi] = DestCommit::At(n0);
+            }
+            // Leave `h_atk0` (Skeleton) as `DestCommit::Open`!
+        }
+        let mut fate_rel = vec![Fate::Stay; root_rel.enemies.len()];
+        for (ei, e) in root_rel.enemies.iter().enumerate() {
+            if e.cell == h_enemy {
+                fate_rel[ei] = Fate::Kill;
+            }
+        }
+        let q_rel = Query {
+            fate: fate_rel,
+            dest: dest_rel,
+            allow_exile: false,
+        };
+        let builds_rel = sat_solver_builds();
+        let v_rel = combat_decide_with_terrain(&ctx_rel, &q_rel);
+        assert!(
+            !matches!(v_rel, TerrainCombatVerdict::Reject(_)),
+            "0-combat-spell [Flood] partial query with Open attacker near sole h_reloc must NOT Reject, got {v_rel:?}"
+        );
+        assert_eq!(
+            sat_solver_builds(),
+            builds_rel,
+            "0-combat-spell [Flood] partial query must construct 0 C++ TurnSat solvers"
         );
     }
 
