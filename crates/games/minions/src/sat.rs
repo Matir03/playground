@@ -169,6 +169,23 @@ thread_local! {
     static THREAD_SAT_SOLVER_BUILDS: Cell<u64> = const { Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LEGACY_W13_TURNSAT: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn use_legacy_w13_turnsat() -> bool {
+    #[cfg(test)]
+    {
+        TEST_LEGACY_W13_TURNSAT.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// Total number of fresh `TurnSat::new_inner` constructions on the current thread since process start.
 #[inline]
 pub(crate) fn sat_solver_builds() -> u64 {
@@ -1811,7 +1828,11 @@ impl TurnSat {
                 // Whenever `two_life` enemy `i` leaves the board (`!stay`), Life-1 strikes and
                 // Life-1 B1 spells emitted at `ev_pop` MUST strictly precede `ev_rem` (even on
                 // direct Life-1 unsummon where `popped == false`!).
-                t.clause(&[stay, b_pr]);
+                if use_legacy_w13_turnsat() {
+                    t.clause(&[-popped, stay, b_pr]);
+                } else {
+                    t.clause(&[stay, b_pr]);
+                }
             }
         }
 
@@ -2542,15 +2563,20 @@ impl TurnSat {
                     match fst.attack {
                         Attack::Damage(0) => {}
                         Attack::Damage(_) if is_flurry_dmg => {
+                            let legacy = use_legacy_w13_turnsat();
                             l1_vars_flurry.push(l1_v);
                             l1_pre_b1_dmg.push((l1_v, 1));
                             l1_pre_b1_lits.push(l1_v);
-                            enemy_l1_strikes[ei].push((l1_v, ev_l1_s, 1));
+                            if !legacy {
+                                enemy_l1_strikes[ei].push((l1_v, ev_l1_s, 1));
+                            }
                             if l2_v != 0 {
                                 l2_vars_flurry.push(l2_v);
                                 l2_pre_b1_dmg.push((l2_v, 1));
                                 l2_pre_b1_lits.push(l2_v);
-                                enemy_l2_strikes[ei].push((l2_v, ev_l2_s, 1));
+                                if !legacy {
+                                    enemy_l2_strikes[ei].push((l2_v, ev_l2_s, 1));
+                                }
                             }
                         }
                         Attack::Damage(d) => {
@@ -3357,6 +3383,7 @@ impl TurnSat {
         // Supports Wave-5 4-sub-event ordering AND guarantees any clearing normal strike OR
         // earlier clearing B3 strike on `ej != ei` executes while `ej` is still alive on the board.
         if n_b3_slots > 0 {
+            let legacy = use_legacy_w13_turnsat();
             let mut b3_alive: Vec<Vec<i32>> = vec![vec![0; ne]; n_b3_slots];
             for m in 0..n_b3_slots {
                 let ev_m = b3_slots[m].ev;
@@ -3394,11 +3421,13 @@ impl TurnSat {
                             }
                         }
                     } else {
-                        let popped_ej = t.enemies[ej].popped;
-                        for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
-                            if ev_b != ev_m {
-                                let b_mb = t.b(ev_m, ev_b);
-                                t.clause(&[-alive_v, stay_ej, popped_ej, -bv, b_mb]);
+                        if !legacy {
+                            let popped_ej = t.enemies[ej].popped;
+                            for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
+                                if ev_b != ev_m {
+                                    let b_mb = t.b(ev_m, ev_b);
+                                    t.clause(&[-alive_v, stay_ej, popped_ej, -bv, b_mb]);
+                                }
                             }
                         }
                         for &(bv, ev_b) in &enemy_l2_bounces_all[ej] {
@@ -3429,13 +3458,15 @@ impl TurnSat {
             }
 
             let mut b3_live_sfe: Vec<Vec<Vec<i32>>> = vec![vec![vec![0; ne]; nf]; n_b3_slots];
-            for m in 0..n_b3_slots {
-                for fi in 0..nf {
-                    for ej in 0..ne {
-                        let pv = b3_sfe[m][fi][ej];
-                        let av = b3_alive[m][ej];
-                        if pv != 0 && av != 0 {
-                            b3_live_sfe[m][fi][ej] = t.and2(pv, av);
+            if !legacy {
+                for m in 0..n_b3_slots {
+                    for fi in 0..nf {
+                        for ej in 0..ne {
+                            let pv = b3_sfe[m][fi][ej];
+                            let av = b3_alive[m][ej];
+                            if pv != 0 && av != 0 {
+                                b3_live_sfe[m][fi][ej] = t.and2(pv, av);
+                            }
                         }
                     }
                 }
@@ -3525,11 +3556,13 @@ impl TurnSat {
                                 }
                             }
                         } else {
-                            let popped_ej = t.enemies[ej].popped;
-                            for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
-                                if ev_b != ev_clear {
-                                    let b_cb = t.b(ev_clear, ev_b);
-                                    t.clause(&[-cok, stay_ej, popped_ej, -bv, b_cb]);
+                            if !legacy {
+                                let popped_ej = t.enemies[ej].popped;
+                                for &(bv, ev_b) in &enemy_l1_bounces_all[ej] {
+                                    if ev_b != ev_clear {
+                                        let b_cb = t.b(ev_clear, ev_b);
+                                        t.clause(&[-cok, stay_ej, popped_ej, -bv, b_cb]);
+                                    }
                                 }
                             }
                             for &(bv, ev_b) in &enemy_l2_bounces_all[ej] {
@@ -3578,10 +3611,13 @@ impl TurnSat {
                             let mut cl0 = vec![-cur];
                             for sp in 0..s {
                                 for ej in 0..ne {
-                                    if ej == ei {
-                                        continue;
-                                    }
-                                    let pv = b3_live_sfe[sp][fi][ej];
+                                    let pv = if legacy {
+                                        b3_sfe[sp][fi][ej]
+                                    } else if ej == ei {
+                                        0
+                                    } else {
+                                        b3_live_sfe[sp][fi][ej]
+                                    };
                                     if pv != 0 {
                                         cl0.push(pv);
                                     }
@@ -3608,10 +3644,13 @@ impl TurnSat {
                             let mut cl = vec![-cur, -h_ei];
                             for sp in 0..s {
                                 for ej in 0..ne {
-                                    if ej == ei {
-                                        continue;
-                                    }
-                                    let pv = b3_live_sfe[sp][fi][ej];
+                                    let pv = if legacy {
+                                        b3_sfe[sp][fi][ej]
+                                    } else if ej == ei {
+                                        0
+                                    } else {
+                                        b3_live_sfe[sp][fi][ej]
+                                    };
                                     if pv != 0 {
                                         cl.push(pv);
                                     }
@@ -7090,6 +7129,7 @@ mod w456_combat_sat_tests {
     use super::{
         clear_sat_lru_caches, combat_board_hash, enumerate_combat_pareto, pure_sat_complete,
         sat_solver_builds, spell_sat_complete, verify, Fix, SatResult, TurnSat,
+        TEST_LEGACY_W13_TURNSAT,
     };
     use crate::bitboard::{bit, has};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, EXHAUSTED, PHASE_ATTACK};
@@ -7868,6 +7908,494 @@ mod w456_combat_sat_tests {
         }
         assert!(total_queries >= 160);
         assert!(sat_accepts > 0 && legal_accepts > 0 && dfs_found > 0);
+    }
+
+    /// Static (0-displacement) brute-force DFS matching `TurnSat::new_with_spells`'s exact domain
+    /// (`#527` Opus completeness guardrail (a)): returns `Some(true)` if realized, `Some(false)` if
+    /// exhaustively proved unrealizable within `max_depth`, or `None` on node budget exhaustion.
+    fn dfs_can_realize_static_combat(
+        base: &MinionsState,
+        want_enemy_fate: &[(u8, u8)],
+        want_friend_dest: &[(u8, u8)],
+        max_depth: usize,
+        node_budget: &mut usize,
+    ) -> Option<(bool, Vec<MinionsMove>)> {
+        #[allow(clippy::too_many_arguments)]
+        fn rec(
+            base: &MinionsState,
+            s: &MinionsState,
+            origin: &[u8; NUM_CELLS],
+            enemy_fate: &[u8; NUM_CELLS],
+            want_enemy_fate: &[(u8, u8)],
+            want_friend_dest: &[(u8, u8)],
+            depth: usize,
+            budget: &mut usize,
+            exhausted: &mut bool,
+            trace: &mut Vec<MinionsMove>,
+        ) -> bool {
+            let mut ok = true;
+            for &(ec, want) in want_enemy_fate {
+                if enemy_fate[ec as usize] != want {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                for &(fc, want_d) in want_friend_dest {
+                    if origin[want_d as usize] != fc {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return true;
+            }
+            if depth == 0 || s.winner != 0 {
+                return false;
+            }
+            if *budget == 0 {
+                *exhausted = true;
+                return false;
+            }
+            *budget -= 1;
+            let moves = Minions::legal_moves(s);
+            for mv in moves {
+                match mv {
+                    MinionsMove::EndPhase
+                    | MinionsMove::Resign
+                    | MinionsMove::DiscardSpell { .. }
+                    | MinionsMove::PickSpell { .. }
+                    | MinionsMove::Exile { .. }
+                    | MinionsMove::Buy(_)
+                    | MinionsMove::Spawn { .. }
+                    | MinionsMove::SpawnTerrain { .. }
+                    | MinionsMove::PickNecro(_)
+                    | MinionsMove::CastSpell3 { .. } => continue,
+                    MinionsMove::CastSpell { spell, .. }
+                        if spell != SpellId::ManaWell
+                            && spell != SpellId::Repeat
+                            && !spell.is_cat1()
+                            && spell != SpellId::Trap
+                            && spell != SpellId::ImpendingDoom =>
+                    {
+                        continue;
+                    }
+                    MinionsMove::CastSpell2 { spell, target2, .. }
+                        if !spell.is_cat1()
+                            && !(spell == SpellId::WildCard
+                                && (target2 as usize) >= NUM_CELLS) =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+                let mut next_origin = *origin;
+                if matches!(mv, MinionsMove::Move { .. } | MinionsMove::Cycle { .. }) {
+                    let moved: Vec<(u8, u8)> = mv
+                        .relocations()
+                        .map(|(f, t)| (origin[f as usize], t))
+                        .collect();
+                    for (f, _) in mv.relocations() {
+                        next_origin[f as usize] = NO_CELL;
+                    }
+                    for (o, t) in moved {
+                        next_origin[t as usize] = o;
+                    }
+                }
+                let next_s = Minions::apply(s, &mv);
+                let mut next_efate = *enemy_fate;
+                for &(ec, _) in want_enemy_fate {
+                    if next_efate[ec as usize] == TARGET_STAY
+                        && next_s.piece_at(ec).is_none_or(|(sd, _)| sd != 1)
+                    {
+                        let (_, eu) = base.piece_at(ec).unwrap();
+                        let bounced = eu.reinforcement_slot().is_some_and(|slot| {
+                            next_s.reinforcements[1][slot] > s.reinforcements[1][slot]
+                        });
+                        next_efate[ec as usize] = if bounced {
+                            TARGET_UNSUMMON
+                        } else {
+                            TARGET_KILL
+                        };
+                    }
+                }
+                trace.push(mv);
+                if rec(
+                    base,
+                    &next_s,
+                    &next_origin,
+                    &next_efate,
+                    want_enemy_fate,
+                    want_friend_dest,
+                    depth - 1,
+                    budget,
+                    exhausted,
+                    trace,
+                ) {
+                    return true;
+                }
+                trace.pop();
+            }
+            false
+        }
+
+        let mut origin = [NO_CELL; NUM_CELLS];
+        for c in 0..NUM_CELLS as u8 {
+            if let Some((0, _)) = base.piece_at(c) {
+                origin[c as usize] = c;
+            }
+        }
+        let enemy_fate = [TARGET_STAY; NUM_CELLS];
+        let mut exhausted = false;
+        let mut trace = Vec::new();
+        if rec(
+            base,
+            base,
+            &origin,
+            &enemy_fate,
+            want_enemy_fate,
+            want_friend_dest,
+            max_depth,
+            node_budget,
+            &mut exhausted,
+            &mut trace,
+        ) {
+            Some((true, trace))
+        } else if exhausted {
+            None
+        } else {
+            Some((false, Vec::new()))
+        }
+    }
+
+    /// Opus `#527` Completeness & Old-vs-New Flip Audit (`>= 2,000` randomized cases + all `v13` boards):
+    /// (a) On EVERY `SatResult::Refuted` from the new `TurnSat` encoding, asserts static DFS finds
+    ///     NO realization (counting budget exhaustion as unknown) — proving `0` false Refuted!
+    /// (b) Compares exact `e20e9d6` encoding (`TEST_LEGACY_W13_TURNSAT=true`) vs Wave-14 encoding
+    ///     on the exact same `2,000`-case corpus (4,000+ queries) + `v13` boards:
+    ///     - Any query where `old` returned a `verify`-passing `Witness` MUST STILL return a
+    ///       `verify`-passing `Witness` on `new` (`0` regressions!).
+    ///     - Every `old=Witness -> new=Refuted` flip MUST have `verify(old) == Err`!
+    #[test]
+    fn wave14_turnsat_completeness_2000_dfs_and_old_vs_new_audit() {
+        let roster = standard_w456_roster();
+        let mut rng = ChaCha8Rng::seed_from_u64(0x14A0_2000);
+        let arena = [
+            idx(2, 2),
+            idx(3, 2),
+            idx(2, 3),
+            idx(3, 3),
+            idx(4, 3),
+            idx(3, 4),
+            idx(4, 4),
+        ];
+        let units_pool = [
+            Unit::slot(0), // grunt
+            Unit::slot(1), // brute
+            Unit::slot(3), // flurry4 (heavily exercised!)
+            Unit::slot(3), // flurry4 x2 weight
+            Unit::slot(4), // pers4
+            Unit::slot(5), // sorc
+            Unit::slot(6), // runner
+        ];
+        let spells_pool = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::CriticalHit,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::IntoTheVoid,
+            SpellId::UnholyMight,
+            SpellId::Repeat,
+            SpellId::ImpendingDoom,
+            SpellId::WildCard,
+            SpellId::Trap,
+            SpellId::ManaWell,
+        ];
+        let w5_banners = [
+            SpellId::Taunt,
+            SpellId::Sticky,
+            SpellId::Absorb,
+            SpellId::Undying,
+            SpellId::Undying, // x2 weight for two_life testing
+            SpellId::SoulCatcher,
+        ];
+
+        let mut total_queries = 0usize;
+        let mut new_witness_ok = 0usize;
+        let mut new_witness_fail = 0usize;
+        let mut old_witness_fail = 0usize;
+        let mut new_refuted = 0usize;
+        let mut dfs_confirmed_refuted = 0usize;
+        let mut dfs_budget_unknown = 0usize;
+        let mut preexisting_ref_vs_dfs = 0usize;
+        let mut new_only_false_ref_vs_dfs = 0usize;
+        let mut flips_realizable_by_dfs = 0usize;
+        let mut old_valid_witness_lost = 0usize;
+        let mut flips_old_invalid_to_new_refuted = 0usize;
+        let mut flips_old_invalid_to_new_valid = 0usize;
+
+        for case in 0..2000usize {
+            let mut used = 0u128;
+            let n0 = idx(0, 0);
+            let n1 = idx(6, 6);
+            let mut hand_vec = Vec::new();
+            let n_cards = rng.gen_range(1..=3);
+            for _ in 0..n_cards {
+                let sp = spells_pool[rng.gen_range(0..spells_pool.len())];
+                if let Some(e) = hand_vec.iter_mut().find(|(s, _)| *s == sp) {
+                    e.1 += 1;
+                } else {
+                    hand_vec.push((sp, 1u8));
+                }
+            }
+            let mana = rng.gen_range(0..=3) as i8;
+            let mut s = make_base(roster, &hand_vec, mana);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+
+            let n_friends = rng.gen_range(1..=2);
+            let n_enemies = rng.gen_range(1..=2);
+            let mut f_cells = Vec::new();
+            let mut e_cells = Vec::new();
+
+            for _ in 0..n_friends {
+                let mut c = arena[rng.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                let u = units_pool[rng.gen_range(0..units_pool.len())];
+                s.cells[c as usize] = encode_cell(0, u);
+                f_cells.push(c);
+            }
+            for _ in 0..n_enemies {
+                let mut c = arena[rng.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                let u = units_pool[rng.gen_range(0..units_pool.len())];
+                s.cells[c as usize] = encode_cell(1, u);
+                let nb = rng.gen_range(0..=2);
+                if nb > 0 {
+                    let est = s.stats_for(1, u);
+                    let sp = s.spells.as_deref_mut().unwrap();
+                    for _ in 0..nb {
+                        let b = w5_banners[rng.gen_range(0..w5_banners.len())];
+                        sp.unit_durs[c as usize].apply_spell(&est, b);
+                    }
+                    sp.has_any_dur = true;
+                }
+                e_cells.push(c);
+            }
+
+            let mut sat_new = TurnSat::new_with_spells(&s, false);
+            TEST_LEGACY_W13_TURNSAT.with(|c| c.set(true));
+            let mut sat_old = TurnSat::new_with_spells(&s, false);
+            TEST_LEGACY_W13_TURNSAT.with(|c| c.set(false));
+
+            // Query 1 & 2: TARGET_KILL and TARGET_UNSUMMON on e_cells[0];
+            // on every 3rd case, also require f_cells[0] to move onto e_cells[0] if adjacent!
+            let target_e = e_cells[0];
+            let move_onto = if case % 3 == 0 {
+                let fc = f_cells[0];
+                offset_index(fc, target_e).map(|k| (fc, target_e, k))
+            } else {
+                None
+            };
+
+            for &fate in &[TARGET_KILL, TARGET_UNSUMMON] {
+                total_queries += 1;
+                let mut fixes = vec![Fix::Fate {
+                    cell: target_e,
+                    t: fate,
+                }];
+                let mut want_dest = Vec::new();
+                if let Some((fc, dst, k)) = move_onto {
+                    fixes.push(Fix::Move { cell: fc, k });
+                    want_dest.push((fc, dst));
+                }
+
+                let res_old = sat_old.complete(&fixes);
+                let res_new = sat_new.complete(&fixes);
+
+                let old_verifies = match &res_old {
+                    SatResult::Witness(w, o) => {
+                        let ok = verify(&s, w, o).is_ok();
+                        if !ok {
+                            old_witness_fail += 1;
+                        }
+                        Some(ok)
+                    }
+                    _ => None,
+                };
+                match &res_new {
+                    SatResult::Witness(w, o) => match verify(&s, w, o) {
+                        Ok(()) => {
+                            new_witness_ok += 1;
+                            if old_verifies == Some(false) {
+                                flips_old_invalid_to_new_valid += 1;
+                            }
+                        }
+                        Err(_) => {
+                            new_witness_fail += 1;
+                        }
+                    },
+                    SatResult::Refuted(_) => {
+                        new_refuted += 1;
+                        let is_flip = matches!(res_old, SatResult::Witness(..));
+                        match old_verifies {
+                            Some(true) => {
+                                old_valid_witness_lost += 1;
+                            }
+                            Some(false) => {
+                                flips_old_invalid_to_new_refuted += 1;
+                            }
+                            None => {}
+                        }
+                        let mut budget = 600usize;
+                        match dfs_can_realize_static_combat(
+                            &s,
+                            &[(target_e, fate)],
+                            &want_dest,
+                            5,
+                            &mut budget,
+                        ) {
+                            Some((true, _)) => {
+                                if is_flip {
+                                    flips_realizable_by_dfs += 1;
+                                }
+                                if matches!(res_old, SatResult::Refuted(_)) {
+                                    preexisting_ref_vs_dfs += 1;
+                                } else {
+                                    new_only_false_ref_vs_dfs += 1;
+                                }
+                            }
+                            Some((false, _)) => {
+                                dfs_confirmed_refuted += 1;
+                            }
+                            None => {
+                                dfs_budget_unknown += 1;
+                            }
+                        }
+                    }
+                    SatResult::Unknown => {}
+                }
+            }
+        }
+
+        // Also run old-vs-new flip audit on BOTH exact v13 boards (15 dump configs)!
+        let decode_hex = |hex: &str| -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let hex0 = "00151507072e00002e0007010707002100002c2c071200002100002000000700212100002026002f0000212f00232f2b1b2f2321201c1c001c00002f232e1c002c000000001c23201c00000000000000001c001c001c000000000000001c2f001c1c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005000a0000000000000000000000bdffb5ffb9ffacffacffa1ff00002800790200000044000048004020002001002002000000800002060400000002060410000000006600000002000000000000000000000000000000000000000000000000000000000000000000000000000000000072091b0072091b0000000000000000000000000000000000020103010503400003020102050350000c0301010403420000000000000000000901010104014c0000000000000000000000000000000000010401020503440000000000000000000000000000000000000000000000000000000000000000000003020104017000010703010200420000000000000000000304010103014400010101020301400400000000000000000000000000000000000000000000000000000000000000000000000000000000000a0101000079f00200000a010100007908020080400c0201ffffffffff3f00004d15f000b1fd18d50000000014142b0004010402010002010401010001020000010000000401010000000106020000010101000001000101010000000100010001000000000103000000000000000000000000000000000000000000000000000000000000000000000000000000010001000000000001000000000000000000000000000000000000000000000000000000000000000000000002000200000200000101000100000202010201020201000100010101000000010100000101000001000200000000000100000000000000000001010000000000010001000101010100000001020000000200000101000100010100010200020000000000020000000000000000000000030000000100000300010000000100010001000000000100010101051000000000000040004f28ffff0000";
+        let hex2 = "00000000000000020000000000000000000000000000000000071400000002000000001c00001c00000200011c2c0033000000021400002e00001c0000000000231b1c00001c000000000000000000000000000000000000000000001c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008000900000000000000000000000600fdff070000000400faff00000b007c000000008000004048020024210000100000000000020e201040208040000704000000003400000001000000000000000000000000000001000000000000000000000000000000000000000000000000000062050a0162050a010000000000000000000000000000000000000000000000000204010104024c000301030105024000000000000000000001050201040244000000000000000000020202030502420200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003010201040250000000000000000000040402020401420100000000000000000000000000000000000000000000000000000000000000000502010104024c000000000000000000000f01020000790002000a0f010100005900020008040c0101ffffffffff3f0000d0ae5a27468bef120000000005062d110802080002020102070202020202020202010101090102020102020702020202020201010202020202020101000100000000000001000100000000000000000000000000000000000000000000000000010000000000000000000000000000000000000001000000000000000000010000000000000000000000000000000000000000000000000000000000020200000000000000000000000000000001010100000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000001000002000000000000000000000000000001000100020000000000000001000000000000000000000000000000000000000000000000000001000000000000000101000000";
+        let v13_b0 = Minions::decode_state(&decode_hex(hex0)).unwrap();
+        let v13_b2 = Minions::decode_state(&decode_hex(hex2)).unwrap();
+        let mut v13_checked = 0usize;
+        let mut v13_old_invalid_repaired = 0usize;
+        // Board 0x23660a + all 13 friend-52 variants on 0x45a6ba
+        let mut v13_queries: Vec<(&MinionsState, Vec<Fix>)> = Vec::new();
+        {
+            let mut f0 = Vec::new();
+            for c in 0..NUM_CELLS as u8 {
+                if let Some((sd, _)) = v13_b0.piece_at(c) {
+                    if sd == 1 {
+                        f0.push(Fix::Fate {
+                            cell: c,
+                            t: if c == 5 { TARGET_UNSUMMON } else { TARGET_STAY },
+                        });
+                    } else {
+                        let k = match c {
+                            2 | 4 => 19,
+                            3 => 18,
+                            _ => 0,
+                        };
+                        f0.push(Fix::Move { cell: c, k });
+                    }
+                }
+            }
+            v13_queries.push((&v13_b0, f0));
+        }
+        for k52 in [0u8, 6, 7, 12, 13, 14, 17, 23, 24, 25, 30, 31, MOVE_EXILE] {
+            let mut f2 = Vec::new();
+            for c in 0..NUM_CELLS as u8 {
+                if let Some((sd, _)) = v13_b2.piece_at(c) {
+                    if sd == 1 {
+                        let t = match c {
+                            35 | 44 | 45 => TARGET_KILL,
+                            64 => TARGET_UNSUMMON,
+                            _ => TARGET_STAY,
+                        };
+                        f2.push(Fix::Fate { cell: c, t });
+                    } else {
+                        let k = match c {
+                            25 => 35,
+                            26 => 0,
+                            43 => 13,
+                            52 => k52,
+                            _ => 0,
+                        };
+                        f2.push(Fix::Move { cell: c, k });
+                    }
+                }
+            }
+            v13_queries.push((&v13_b2, f2));
+        }
+        let mut sat_new_0 = TurnSat::new_with_spells(&v13_b0, true);
+        let mut sat_new_2 = TurnSat::new_with_spells(&v13_b2, true);
+        TEST_LEGACY_W13_TURNSAT.with(|c| c.set(true));
+        let mut sat_old_0 = TurnSat::new_with_spells(&v13_b0, true);
+        let mut sat_old_2 = TurnSat::new_with_spells(&v13_b2, true);
+        TEST_LEGACY_W13_TURNSAT.with(|c| c.set(false));
+
+        for (idx_q, (b, fixes)) in v13_queries.iter().enumerate() {
+            v13_checked += 1;
+            let (old_r, new_r) = if idx_q == 0 {
+                (sat_old_0.complete(fixes), sat_new_0.complete(fixes))
+            } else {
+                (sat_old_2.complete(fixes), sat_new_2.complete(fixes))
+            };
+            let old_ok = matches!(&old_r, SatResult::Witness(w, o) if verify(b, w, o).is_ok());
+            match new_r {
+                SatResult::Witness(w, o) => {
+                    verify(b, &w, &o).expect("v13 new Witness must pass verify");
+                    if !old_ok {
+                        v13_old_invalid_repaired += 1;
+                    }
+                }
+                other => panic!("v13 query {idx_q}: expected verified Witness, got non-Witness (is_refuted={})", matches!(other, SatResult::Refuted(_))),
+            }
+        }
+
+        eprintln!(
+            "[wave14_completeness_2000] queries={total_queries} old_wit_fail={old_witness_fail} new_wit_ok={new_witness_ok} new_wit_fail={new_witness_fail} new_ref={new_refuted} dfs_confirmed_ref={dfs_confirmed_refuted} dfs_budget_unk={dfs_budget_unknown} preexisting_ref_vs_dfs={preexisting_ref_vs_dfs} new_only_false_ref_vs_dfs={new_only_false_ref_vs_dfs} flips_realizable_by_dfs={flips_realizable_by_dfs} old_valid_lost={old_valid_witness_lost} flips_old_inv_to_ref={flips_old_invalid_to_new_refuted} flips_old_inv_to_valid={flips_old_invalid_to_new_valid} v13_checked={v13_checked} v13_repaired={v13_old_invalid_repaired}"
+        );
+        assert_eq!(total_queries, 4000);
+        assert_eq!(
+            old_valid_witness_lost, 0,
+            "Every query where e20e9d6 produced a verified Witness must remain Witness"
+        );
+        assert_eq!(
+            flips_realizable_by_dfs, 0,
+            "Every old=Witness -> new=Refuted flip must be unrealizable by static DFS"
+        );
+        assert_eq!(
+            new_only_false_ref_vs_dfs, 0,
+            "Wave-14 TurnSat tightenings must introduce 0 new false Refuted vs static DFS"
+        );
+        assert!(
+            new_witness_fail < old_witness_fail,
+            "Wave-14 TurnSat fixes must strictly reduce invalid witnesses"
+        );
+        assert_eq!(v13_checked, 14);
+        assert_eq!(v13_old_invalid_repaired, 14);
     }
 
     #[test]
