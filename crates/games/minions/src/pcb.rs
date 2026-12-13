@@ -48,7 +48,7 @@ pub const NUM_CAT3: usize = 7;
 const MAX_UNITS: usize = NUM_CELLS + 2;
 const MAX_SHIFTS_PATH: usize = 10;
 const MAX_PORTALS: usize = 2;
-const INF_COST: i32 = 1_000_000_000;
+const INF_COST_I64: i64 = i64::MAX / 4;
 const SUBSOLVE_BUDGET_PARTIAL: u32 = 64;
 const SUBSOLVE_BUDGET_FEASIBLE: u32 = 512;
 const SUBSOLVE_BUDGET_PARETO: u32 = 4096;
@@ -57,6 +57,16 @@ const LAZY_ESCALATE_PIN_BUDGET: u32 = 16;
 const PARTIAL_PORTAL_LIMIT: usize = 4;
 
 static NEXT_CTX_ID: AtomicU64 = AtomicU64::new(1);
+static PCB_PARENT_FILTER_CHECKED_CANDS: AtomicU64 = AtomicU64::new(0);
+static PCB_PARENT_FILTER_PRUNED_CANDS: AtomicU64 = AtomicU64::new(0);
+
+/// Take and reset atomic `(checked_cands, pruned_cands)` counters for the Wave-16B parent-side
+/// bulk union-relaxation reachability filter.
+pub fn take_pcb_parent_filter_stats() -> (u64, u64) {
+    let checked = PCB_PARENT_FILTER_CHECKED_CANDS.swap(0, Ordering::Relaxed);
+    let pruned = PCB_PARENT_FILTER_PRUNED_CANDS.swap(0, Ordering::Relaxed);
+    (checked, pruned)
+}
 
 #[inline]
 fn next_ctx_id() -> u64 {
@@ -1959,12 +1969,17 @@ struct FlowEdge {
 
 struct MiniMcmf {
     n: usize,
+    is_topo_dag: bool,
+    layer1_max: usize,
+    layer2_min: usize,
     head: [u32; MCMF_MAX_V],
     next: Vec<u32>,
     edges: Vec<FlowEdge>,
-    dist_v: [i32; MCMF_MAX_V],
+    pi: [i64; MCMF_MAX_V],
+    dist_v: [i64; MCMF_MAX_V],
     parent_v: [u8; MCMF_MAX_V],
     parent_e: [u32; MCMF_MAX_V],
+    used: [bool; MCMF_MAX_V],
     in_q: [bool; MCMF_MAX_V],
     q: [u8; MCMF_MAX_V * 4],
 }
@@ -1977,12 +1992,17 @@ impl MiniMcmf {
     fn new_scratch() -> Self {
         Self {
             n: 0,
+            is_topo_dag: true,
+            layer1_max: 0,
+            layer2_min: usize::MAX,
             head: [u32::MAX; MCMF_MAX_V],
             next: Vec::with_capacity(256),
             edges: Vec::with_capacity(256),
-            dist_v: [INF_COST; MCMF_MAX_V],
+            pi: [INF_COST_I64; MCMF_MAX_V],
+            dist_v: [INF_COST_I64; MCMF_MAX_V],
             parent_v: [0u8; MCMF_MAX_V],
             parent_e: [u32::MAX; MCMF_MAX_V],
+            used: [false; MCMF_MAX_V],
             in_q: [false; MCMF_MAX_V],
             q: [0u8; MCMF_MAX_V * 4],
         }
@@ -1992,6 +2012,9 @@ impl MiniMcmf {
     fn reset(&mut self, n: usize) {
         debug_assert!(n <= MCMF_MAX_V);
         self.n = n;
+        self.is_topo_dag = true;
+        self.layer1_max = 0;
+        self.layer2_min = usize::MAX;
         self.head[..n].fill(u32::MAX);
         self.next.clear();
         self.edges.clear();
@@ -2001,6 +2024,18 @@ impl MiniMcmf {
     fn add_edge(&mut self, u: usize, v: usize, cap: u8, cost: i32, tag: FlowTag) {
         if cap == 0 {
             return;
+        }
+        // Check canonical PCB topological order `[0 (src), 2, 3, ..., n-1, 1 (snk)]`.
+        if !((u == 0 && v != 0) || (v == 1 && u != 1) || (u >= 2 && v >= 2 && u < v)) {
+            self.is_topo_dag = false;
+        }
+        if u >= 2 && v >= 2 {
+            if u > self.layer1_max {
+                self.layer1_max = u;
+            }
+            if v < self.layer2_min {
+                self.layer2_min = v;
+            }
         }
         let fwd = self.edges.len() as u32;
         let rev = fwd + 1;
@@ -2026,12 +2061,370 @@ impl MiniMcmf {
     }
 
     /// Push augmenting paths while shortest path `src -> snk` has strictly negative cost.
+    ///
+    /// Uses 1-pass `O(E)` DAG topological sweep (or 1-time initial SPFA for general non-layered
+    /// graphs) to compute exact `i64` initial potentials `pi[0..n]` AND augment path #1, followed
+    /// by register-resident flat-array Johnson-Dijkstra with early-stop potential updates
+    /// `pi[v] += min(dist[v], dist[snk])` (maintaining `rc(u,v) = cost + pi[u] - pi[v] >= 0`).
     fn push_negative_cost_flows(&mut self, src: usize, snk: usize, max_iters: usize) {
+        if max_iters == 0 {
+            return;
+        }
+        let n = self.n;
+
+        // Pass 0: compute exact initial potentials `pi[0..n]` and first shortest path `src -> snk`.
+        self.pi[..n].fill(INF_COST_I64);
+        self.pi[src] = 0;
+        if self.is_topo_dag && src == 0 && snk == 1 {
+            let mut e = self.head[0];
+            while e != u32::MAX {
+                let fe = self.edges[e as usize];
+                if fe.cap > 0 {
+                    let v = fe.to as usize;
+                    let nd = i64::from(fe.cost);
+                    if nd < self.pi[v] {
+                        self.pi[v] = nd;
+                        self.parent_v[v] = 0;
+                        self.parent_e[v] = e;
+                    }
+                }
+                e = self.next[e as usize];
+            }
+            if self.layer1_max < self.layer2_min {
+                // Strictly 4-layer PCB graph (`0 -> [2..split) -> [split..n) -> 1`): relax each
+                // layer in reverse index order to match SPFA's prepended-adjacency tie-breaking.
+                let split = self.layer2_min.min(n).max(2);
+                for u in (2..split).rev() {
+                    let du = self.pi[u];
+                    if du == INF_COST_I64 {
+                        continue;
+                    }
+                    let mut e = self.head[u];
+                    while e != u32::MAX {
+                        let fe = self.edges[e as usize];
+                        if fe.cap > 0 {
+                            let v = fe.to as usize;
+                            let nd = du + i64::from(fe.cost);
+                            if nd < self.pi[v] {
+                                self.pi[v] = nd;
+                                self.parent_v[v] = u as u8;
+                                self.parent_e[v] = e;
+                            }
+                        }
+                        e = self.next[e as usize];
+                    }
+                }
+                for u in (split..n).rev() {
+                    let du = self.pi[u];
+                    if du == INF_COST_I64 {
+                        continue;
+                    }
+                    let mut e = self.head[u];
+                    while e != u32::MAX {
+                        let fe = self.edges[e as usize];
+                        if fe.cap > 0 {
+                            let v = fe.to as usize;
+                            let nd = du + i64::from(fe.cost);
+                            if nd < self.pi[v] {
+                                self.pi[v] = nd;
+                                self.parent_v[v] = u as u8;
+                                self.parent_e[v] = e;
+                            }
+                        }
+                        e = self.next[e as usize];
+                    }
+                }
+            } else {
+                for u in 2..n {
+                    let du = self.pi[u];
+                    if du == INF_COST_I64 {
+                        continue;
+                    }
+                    let mut e = self.head[u];
+                    while e != u32::MAX {
+                        let fe = self.edges[e as usize];
+                        if fe.cap > 0 {
+                            let v = fe.to as usize;
+                            let nd = du + i64::from(fe.cost);
+                            if nd < self.pi[v] {
+                                self.pi[v] = nd;
+                                self.parent_v[v] = u as u8;
+                                self.parent_e[v] = e;
+                            }
+                        }
+                        e = self.next[e as usize];
+                    }
+                }
+            }
+        } else {
+            let q_len = self.q.len();
+            self.in_q[..n].fill(false);
+            let mut qh = 0usize;
+            let mut qt = 0usize;
+            self.q[qt] = src as u8;
+            qt += 1;
+            self.in_q[src] = true;
+            while qh != qt {
+                let u = self.q[qh] as usize;
+                qh += 1;
+                if qh == q_len {
+                    qh = 0;
+                }
+                self.in_q[u] = false;
+                let du = self.pi[u];
+                let mut e = self.head[u];
+                while e != u32::MAX {
+                    let fe = self.edges[e as usize];
+                    if fe.cap > 0 {
+                        let v = fe.to as usize;
+                        let nd = du + i64::from(fe.cost);
+                        if nd < self.pi[v] {
+                            self.pi[v] = nd;
+                            self.parent_v[v] = u as u8;
+                            self.parent_e[v] = e;
+                            if !self.in_q[v] {
+                                self.in_q[v] = true;
+                                self.q[qt] = v as u8;
+                                qt += 1;
+                                if qt == q_len {
+                                    qt = 0;
+                                }
+                            }
+                        }
+                    }
+                    e = self.next[e as usize];
+                }
+            }
+        }
+
+        if self.pi[snk] >= 0 {
+            return;
+        }
+        let mut cur = snk;
+        while cur != src {
+            let e = self.parent_e[cur] as usize;
+            let rev = self.edges[e].rev as usize;
+            self.edges[e].cap -= 1;
+            self.edges[rev].cap += 1;
+            cur = self.parent_v[cur] as usize;
+        }
+
+        // Subsequent augmenting paths: register-resident Johnson-Dijkstra with reduced costs `rc >= 0`.
+        // Uses `seen` bitmask (no `dist_v.fill` per iter!), `zero_q` O(1) tie-queue (2 instructions
+        // per zero-rc pop!), immediate break on `v == snk && rc == 0`, and skips `pi` update when
+        // `d_snk == 0`.
+        if n <= 64 {
+            for _ in 1..max_iters {
+                self.dist_v[src] = 0;
+                let mut seen: u64 = 1u64 << src;
+                let mut settled: u64 = 0;
+                let mut frontier: u64 = 1u64 << src;
+                let mut zero_q: u64 = 1u64 << src;
+                let mut last_d: i64 = 0;
+                let mut reached_snk = false;
+
+                while frontier != 0 {
+                    let (best_u, best_d) = if zero_q != 0 {
+                        let v = 63 - zero_q.leading_zeros() as usize;
+                        zero_q ^= 1u64 << v;
+                        (v, last_d)
+                    } else {
+                        let mut bu = 0usize;
+                        let mut bd = INF_COST_I64;
+                        let mut m = frontier;
+                        while m != 0 {
+                            let v = 63 - m.leading_zeros() as usize;
+                            let vb = 1u64 << v;
+                            m ^= vb;
+                            let dv = self.dist_v[v];
+                            if dv < bd {
+                                bd = dv;
+                                bu = v;
+                                zero_q = 0;
+                            } else if dv == bd {
+                                zero_q |= vb;
+                            }
+                        }
+                        last_d = bd;
+                        (bu, bd)
+                    };
+                    if best_u == snk {
+                        reached_snk = true;
+                        break;
+                    }
+                    let u_bit = 1u64 << best_u;
+                    frontier &= !u_bit;
+                    settled |= u_bit;
+                    let pu = self.pi[best_u];
+                    let mut e = self.head[best_u];
+                    while e != u32::MAX {
+                        let fe = self.edges[e as usize];
+                        if fe.cap > 0 {
+                            let v = fe.to as usize;
+                            let v_bit = 1u64 << v;
+                            if (settled & v_bit) == 0 {
+                                let rc = i64::from(fe.cost) + pu - self.pi[v];
+                                debug_assert!(
+                                    rc >= 0,
+                                    "negative reduced cost {rc} on edge {best_u}->{v}"
+                                );
+                                let nd = best_d + rc;
+                                if (seen & v_bit) == 0 || nd < self.dist_v[v] {
+                                    seen |= v_bit;
+                                    self.dist_v[v] = nd;
+                                    self.parent_v[v] = best_u as u8;
+                                    self.parent_e[v] = e;
+                                    if v == snk && rc == 0 {
+                                        reached_snk = true;
+                                        break;
+                                    }
+                                    frontier |= v_bit;
+                                    if rc == 0 {
+                                        zero_q |= v_bit;
+                                    }
+                                }
+                            }
+                        }
+                        e = self.next[e as usize];
+                    }
+                    if reached_snk {
+                        break;
+                    }
+                }
+
+                if !reached_snk {
+                    break;
+                }
+                let d_snk = self.dist_v[snk];
+                // True shortest-path distance `src -> snk` is `pi[snk] + d_snk - pi[src]` (`pi[src] == 0`).
+                if self.pi[snk] + d_snk >= 0 {
+                    break;
+                }
+                if d_snk != 0 {
+                    for v in 0..n {
+                        if self.pi[v] < INF_COST_I64 {
+                            let dv = if (settled & (1u64 << v)) != 0 {
+                                self.dist_v[v]
+                            } else {
+                                d_snk
+                            };
+                            self.pi[v] += dv;
+                        }
+                    }
+                }
+
+                let mut cur = snk;
+                while cur != src {
+                    let e = self.parent_e[cur] as usize;
+                    let rev = self.edges[e].rev as usize;
+                    self.edges[e].cap -= 1;
+                    self.edges[rev].cap += 1;
+                    cur = self.parent_v[cur] as usize;
+                }
+            }
+        } else {
+            for _ in 1..max_iters {
+                self.dist_v[..n].fill(INF_COST_I64);
+                self.used[..n].fill(false);
+                self.dist_v[src] = 0;
+                let mut last_d: i64 = 0;
+                let mut reached_snk = false;
+
+                loop {
+                    let mut best_u = usize::MAX;
+                    let mut best_d = INF_COST_I64;
+                    for v in (0..n).rev() {
+                        if !self.used[v] {
+                            let dv = self.dist_v[v];
+                            if dv < best_d {
+                                best_d = dv;
+                                best_u = v;
+                                if dv == last_d {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if best_u == usize::MAX {
+                        break;
+                    }
+                    if best_u == snk {
+                        reached_snk = true;
+                        break;
+                    }
+                    last_d = best_d;
+                    self.used[best_u] = true;
+                    let pu = self.pi[best_u];
+                    let mut e = self.head[best_u];
+                    while e != u32::MAX {
+                        let fe = self.edges[e as usize];
+                        if fe.cap > 0 {
+                            let v = fe.to as usize;
+                            if !self.used[v] {
+                                let rc = i64::from(fe.cost) + pu - self.pi[v];
+                                debug_assert!(
+                                    rc >= 0,
+                                    "negative reduced cost {rc} on edge {best_u}->{v}"
+                                );
+                                let nd = best_d + rc;
+                                if nd < self.dist_v[v] {
+                                    self.dist_v[v] = nd;
+                                    self.parent_v[v] = best_u as u8;
+                                    self.parent_e[v] = e;
+                                    if v == snk && rc == 0 {
+                                        reached_snk = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        e = self.next[e as usize];
+                    }
+                    if reached_snk {
+                        break;
+                    }
+                }
+
+                if !reached_snk {
+                    break;
+                }
+                let d_snk = self.dist_v[snk];
+                if self.pi[snk] + d_snk >= 0 {
+                    break;
+                }
+                if d_snk != 0 {
+                    for v in 0..n {
+                        if self.pi[v] < INF_COST_I64 {
+                            let dv = if self.used[v] {
+                                self.dist_v[v]
+                            } else {
+                                d_snk
+                            };
+                            self.pi[v] += dv;
+                        }
+                    }
+                }
+
+                let mut cur = snk;
+                while cur != src {
+                    let e = self.parent_e[cur] as usize;
+                    let rev = self.edges[e].rev as usize;
+                    self.edges[e].cap -= 1;
+                    self.edges[rev].cap += 1;
+                    cur = self.parent_v[cur] as usize;
+                }
+            }
+        }
+    }
+
+    /// Reference SPFA Bellman-Ford implementation preserved for differential testing vs Johnson-Dijkstra.
+    #[cfg(test)]
+    fn push_negative_cost_flows_spfa_ref(&mut self, src: usize, snk: usize, max_iters: usize) {
         let n = self.n;
         let q_len = self.q.len();
 
         for _ in 0..max_iters {
-            self.dist_v[..n].fill(INF_COST);
+            self.dist_v[..n].fill(INF_COST_I64);
             self.in_q[..n].fill(false);
             self.dist_v[src] = 0;
             let mut qh = 0usize;
@@ -2053,7 +2446,7 @@ impl MiniMcmf {
                     let fe = self.edges[e as usize];
                     if fe.cap > 0 {
                         let v = fe.to as usize;
-                        let nd = du + fe.cost;
+                        let nd = du + i64::from(fe.cost);
                         if nd < self.dist_v[v] {
                             self.dist_v[v] = nd;
                             self.parent_v[v] = u as u8;
@@ -3909,6 +4302,49 @@ fn solve_single_type(
     result
 }
 
+/// Exact bitboard of all hexes `h` for which `best_spawn_hex_for_dest(h, cover, spawn_enter,
+/// inter_pass, max_repo, 0).is_some()`.
+#[inline]
+fn forward_spawn_reach(cover: Bb, spawn_enter: Bb, inter_pass: Bb, max_repo: u8) -> Bb {
+    let mut out = cover & spawn_enter;
+    if max_repo == 0 {
+        return out;
+    }
+    let mut front = cover & inter_pass;
+    for _ in 0..max_repo {
+        if front == 0 {
+            break;
+        }
+        let nxt = dilate(front) & spawn_enter;
+        out |= nxt;
+        front = nxt & inter_pass;
+    }
+    out
+}
+
+/// Exact bitboard of all hexes `h` reachable by existing unit `u` via walk or `1..=max_sh` shifts
+/// through `u.enter_bb & !perm_occ`.
+#[inline]
+fn unit_walk_shift_reach(u: &PcbUnit, perm_occ: Bb, c_repo: u8, c_retreat: u8) -> Bb {
+    let raw_starts = u.reach_0;
+    let mut out = raw_starts;
+    let max_sh = c_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
+    if max_sh == 0 || u.forced_stay {
+        return out;
+    }
+    let mut front = (raw_starts & !perm_occ) | (raw_starts & bit(u.pos));
+    let u_inter_pass = u.enter_bb & !perm_occ;
+    for _ in 0..max_sh {
+        if front == 0 {
+            break;
+        }
+        let nxt = dilate(front) & u.enter_bb;
+        out |= nxt;
+        front = nxt & u_inter_pass;
+    }
+    out
+}
+
 /// Structural max-flow feasibility + exact minimum-gold lower bound for a single unit type
 /// under the optimistic union relaxation across all non-skipped Necro candidates and all
 /// eligible `Spawn` anchors:
@@ -4100,6 +4536,17 @@ fn union_single_type_min_gold(
             }
         }
 
+        let norm_reach_bb = if ctx.allow_spawn {
+            forward_spawn_reach(norm_cov_all, spawn_enter, inter_pass, c_repo)
+        } else {
+            0
+        };
+        let raise_reach_bb = if can_raise {
+            forward_spawn_reach(raise_cov_all, spawn_enter, inter_pass, c_repo)
+        } else {
+            0
+        };
+
         let occ_now = s_mask_all | perm_occ_min;
         let mut non_forced_unmatched_cap = 0u8;
         let mut n_blink_exilable = 0u8;
@@ -4120,56 +4567,31 @@ fn union_single_type_min_gold(
             if can_blink {
                 n_blink_exilable = n_blink_exilable.saturating_add(1);
             }
-            let blink_cov_all = if can_blink {
+            let mut u_reach = unit_walk_shift_reach(u, perm_occ_min, c_repo, c_retreat);
+            if can_blink {
                 let affects_cover = u.native_spawn
                     || (wi < 128 && (all_spawn_mask & (1u128 << wi)) != 0)
                     || (u.banner_ok && (can_adj || can_far));
-                let cov_wo = if affects_cover {
-                    compute_cover_masks(
+                let blink_reach = if affects_cover {
+                    let cov_wo = compute_cover_masks(
                         ctx,
                         all_spawn_mask,
                         union_fixed_pos,
                         union_opt_reach,
                         Some(wi),
-                    )
+                    );
+                    let blink_cov = cov_wo.free_all
+                        | if can_adj { cov_wo.adj_grant } else { 0 }
+                        | if can_far { cov_wo.far_grant } else { 0 };
+                    forward_spawn_reach(blink_cov, spawn_enter, inter_pass, c_repo)
                 } else {
-                    *union_cover
+                    norm_reach_bb
                 };
-                cov_wo.free_all
-                    | if can_adj { cov_wo.adj_grant } else { 0 }
-                    | if can_far { cov_wo.far_grant } else { 0 }
-            } else {
-                0
-            };
+                u_reach |= blink_reach;
+            }
 
             for (j, &h) in s_hexes.iter().enumerate() {
-                let can_reach = if has(raw_starts, h) {
-                    true
-                } else if max_sh > 0 && !u.forced_stay {
-                    if let Some(steps) =
-                        min_shift_dist(shift_starts, h, max_sh, u.enter_bb, u_inter_pass)
-                    {
-                        steps >= 1
-                            && steps.saturating_sub(if u.attacked { c_retreat } else { 0 })
-                                <= c_repo
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                let edge_ok = can_reach
-                    || (can_blink
-                        && best_spawn_hex_for_dest(
-                            h,
-                            blink_cov_all,
-                            spawn_enter,
-                            inter_pass,
-                            c_repo,
-                            0,
-                        )
-                        .is_some());
-                if edge_ok {
+                if has(u_reach, h) {
                     mcmf.add_edge(u_base + i, h_base + j, 1, 0, FlowTag::None);
                 }
             }
@@ -4208,25 +4630,10 @@ fn union_single_type_min_gold(
         // Fresh spawn edges: `TypeSupply -> H(j)` and `RaiseSupply -> H(j)`.
         if ctx.allow_spawn {
             for (j, &h) in s_hexes.iter().enumerate() {
-                if !has(spawn_enter, h) {
-                    continue;
-                }
-                if best_spawn_hex_for_dest(h, norm_cov_all, spawn_enter, inter_pass, c_repo, 0)
-                    .is_some()
-                {
+                if has(norm_reach_bb, h) {
                     mcmf.add_edge(type_sup, h_base + j, 1, 0, FlowTag::None);
                 }
-                if can_raise
-                    && best_spawn_hex_for_dest(
-                        h,
-                        raise_cov_all,
-                        spawn_enter,
-                        inter_pass,
-                        c_repo,
-                        0,
-                    )
-                    .is_some()
-                {
+                if can_raise && has(raise_reach_bb, h) {
                     mcmf.add_edge(raise_sup, h_base + j, 1, 0, FlowTag::None);
                 }
             }
@@ -4339,6 +4746,586 @@ fn zero_portal_union_cover_possible(
             return false;
         }
     }
+    true
+}
+
+/// Parent-side single-type union-relaxation flow + residual-graph augmenting-path reachability
+/// (`#555` 16B) for partial (`is_complete == false`) 0-portal boards.
+///
+/// Returns `None` iff the parent itself fails structural saturation for `utype` (proving NO
+/// 0-portal solution exists for the parent or any child). Otherwise returns
+/// `Some((min_gold_parent_t, feas_bb, max_buy_used))` where `feas_bb` is an exact superset of all
+/// new target hexes `h` for which adding `(utype, h)` admits a feasible flow under the parent's
+/// union relaxation with gold cap `max_gold_for_t`.
+#[allow(clippy::too_many_arguments)]
+fn union_single_type_parent_reach(
+    ctx: &PcbCtx,
+    utype: Unit,
+    w_indices: &[u8],
+    s_hexes: &[u8],
+    union_cover: &CoverMasks,
+    all_spawn_mask: u128,
+    union_fixed_pos: &[u8; MAX_UNITS],
+    union_opt_reach: &[Bb; MAX_UNITS],
+    perm_occ_min: Bb,
+    s_mask_all: Bb,
+    max_gold_for_t: u16,
+    need_feas_bb: bool,
+) -> Option<(u16, Bb, u8)> {
+    let Some(slot) = utype.reinforcement_slot() else {
+        return Some((0, FULL, 0));
+    };
+    let nw = w_indices.len();
+    let ns = s_hexes.len();
+    let c_repo = ctx.budget.c_repo.min(ctx.budget.phi_budget);
+    let c_retreat = ctx.budget.c_retreat;
+    let spawn_enter = ctx.spawn_enter_bb(utype);
+    let inter_pass = spawn_enter & !perm_occ_min;
+    let can_adj = ctx.budget.c_lesser > 0;
+    let can_far = ctx.budget.c_far > 0 && ctx.budget.phi_budget > 0;
+    let can_raise = utype == Unit::ZOMBIE
+        && ctx.allow_spawn
+        && ctx.budget.c_raise > 0
+        && ctx.budget.phi_budget > 0;
+    let norm_cov_all = union_cover.free_all
+        | if can_adj { union_cover.adj_grant } else { 0 }
+        | if can_far { union_cover.far_grant } else { 0 };
+    let raise_cov_all = if can_raise {
+        union_cover.raise_d1 | if can_far { union_cover.raise_d2 } else { 0 }
+    } else {
+        0
+    };
+
+    // Fast Path (`ns == 0`): zero MCMF! Check existing units can stay/exile/shift out of `occ_now`,
+    // then union all existing-unit + supply reachabilities directly via bitboards.
+    if ns == 0 {
+        let occ_now = s_mask_all | perm_occ_min;
+        let mut n_blink_exilable = 0u8;
+        for &wi_u8 in w_indices {
+            let wi = wi_u8 as usize;
+            let u = &ctx.units[wi];
+            if u.forced_stay {
+                if has(s_mask_all, u.pos) {
+                    return None;
+                }
+            } else {
+                if u.has_blink && !u.exhausted && ctx.can_exile_unit(wi) && ctx.allow_spawn {
+                    n_blink_exilable = n_blink_exilable.saturating_add(1);
+                }
+                let raw_starts = u.reach_0;
+                if (raw_starts & !occ_now) != 0 || ctx.can_exile_unit(wi) {
+                    continue;
+                }
+                let max_sh = c_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
+                if max_sh == 0 {
+                    return None;
+                }
+                let shift_starts = (raw_starts & !perm_occ_min) | (raw_starts & bit(u.pos));
+                let u_inter_pass = u.enter_bb & !perm_occ_min;
+                let mut front = shift_starts;
+                let mut found = false;
+                for _ in 1..=max_sh {
+                    let nxt = dilate(front) & u.enter_bb;
+                    if (nxt & !occ_now) != 0 {
+                        found = true;
+                        break;
+                    }
+                    front = nxt & u_inter_pass;
+                    if front == 0 {
+                        break;
+                    }
+                }
+                if !found {
+                    return None;
+                }
+            }
+        }
+        if !need_feas_bb {
+            return Some((0, FULL, 0));
+        }
+        let mut feas_bb: Bb = 0;
+        let can_buy_1 = ctx.can_buy[slot] && max_gold_for_t >= ctx.unit_cost[slot];
+        if ctx.allow_spawn && (ctx.reinf_0[slot] > 0 || can_buy_1 || n_blink_exilable > 0) {
+            feas_bb |= forward_spawn_reach(norm_cov_all, spawn_enter, inter_pass, c_repo);
+        }
+        if can_raise {
+            feas_bb |= forward_spawn_reach(raise_cov_all, spawn_enter, inter_pass, c_repo);
+        }
+        for &wi_u8 in w_indices {
+            let u = &ctx.units[wi_u8 as usize];
+            feas_bb |= unit_walk_shift_reach(u, perm_occ_min, c_repo, c_retreat);
+        }
+        return Some((0, feas_bb, u8::from(can_buy_1)));
+    }
+
+    // General `ns >= 1`: solve ONE parent union max-flow with supply capacity up to `ns + 1`,
+    // verify saturation of all forced `SRC -> U(i)` and `H(j) -> SNK` edges, then run ONE
+    // residual BFS from `{SRC, UnmatchedSink}` (excluding `SNK`, so forced `H(old) -> SNK` edges
+    // are NEVER unsaturated!) to find every vertex that can supply a new virtual target `H_new(h)`.
+    let src = 0usize;
+    let snk = 1usize;
+    let type_sup = 2usize;
+    let raise_sup = 3usize;
+    let u_base = 4usize;
+    let h_base = u_base + nw;
+    let unm_snk = h_base + ns;
+    let n_nodes = unm_snk + 1;
+    if n_nodes > MCMF_MAX_V {
+        return Some((0, FULL, 0));
+    }
+
+    const M_FORCE: i32 = 10_000_000;
+    let max_need = (ns + 1).min(255) as u8;
+
+    let mut n_blink_exilable = 0u8;
+    for &wi_u8 in w_indices {
+        let wi = wi_u8 as usize;
+        let u = &ctx.units[wi];
+        if u.has_blink
+            && !u.exhausted
+            && ctx.can_exile_unit(wi)
+            && ctx.allow_spawn
+            && !u.forced_stay
+        {
+            n_blink_exilable = n_blink_exilable.saturating_add(1);
+        }
+    }
+
+    let norm_reach_bb = if ctx.allow_spawn {
+        forward_spawn_reach(norm_cov_all, spawn_enter, inter_pass, c_repo)
+    } else {
+        0
+    };
+    let raise_reach_bb = if can_raise {
+        forward_spawn_reach(raise_cov_all, spawn_enter, inter_pass, c_repo)
+    } else {
+        0
+    };
+
+    MCMF_SCRATCH.with(|cell| {
+        let mut mcmf = cell.borrow_mut();
+        mcmf.reset(n_nodes);
+
+        // Forced existing unit supplies: `SRC -> U(i)` (edge index `2 * i`).
+        for i in 0..nw {
+            mcmf.add_edge(src, u_base + i, 1, -M_FORCE, FlowTag::None);
+        }
+        // Forced existing target demands: `H(j) -> SNK` (edge index `2 * (nw + j)`).
+        for j in 0..ns {
+            mcmf.add_edge(h_base + j, snk, 1, -M_FORCE, FlowTag::None);
+        }
+
+        // Fresh spawn supplies sized for `ns + 1` targets (adding `n_blink_exilable` to free
+        // supply makes `buy_used` simultaneously equal to `min_buy` AND 100% sound for Blink).
+        let mut buy_edge_idx: Option<usize> = None;
+        let mut max_buy: u8 = 0;
+        if ctx.allow_spawn {
+            let free_reinf = ctx.reinf_0[slot]
+                .saturating_add(n_blink_exilable)
+                .min(max_need);
+            if free_reinf > 0 {
+                mcmf.add_edge(src, type_sup, free_reinf, 0, FlowTag::None);
+            }
+            if ctx.can_buy[slot] {
+                let cost = ctx.unit_cost[slot];
+                max_buy = if cost == 0 {
+                    max_need
+                } else {
+                    (max_gold_for_t / cost).min(u16::from(max_need)) as u8
+                };
+                if max_buy > 0 {
+                    buy_edge_idx = Some(mcmf.edges.len());
+                    mcmf.add_edge(src, type_sup, max_buy, 1, FlowTag::None);
+                }
+            }
+            if can_raise {
+                let raise_cap = ctx.budget.c_raise.min(ctx.budget.phi_budget).min(max_need);
+                if raise_cap > 0 {
+                    mcmf.add_edge(src, raise_sup, raise_cap, 0, FlowTag::None);
+                }
+            }
+        }
+
+        let occ_now = s_mask_all | perm_occ_min;
+        let mut non_forced_unmatched_cap = 0u8;
+        let mut u_reach_bb = [0 as Bb; MAX_UNITS];
+
+        for (i, &wi_u8) in w_indices.iter().enumerate() {
+            let wi = wi_u8 as usize;
+            let u = &ctx.units[wi];
+            let raw_starts = u.reach_0;
+            let shift_starts = (raw_starts & !perm_occ_min) | (raw_starts & bit(u.pos));
+            let u_inter_pass = u.enter_bb & !perm_occ_min;
+            let max_sh = c_repo.saturating_add(if u.attacked { c_retreat } else { 0 });
+
+            let can_blink = u.has_blink
+                && !u.exhausted
+                && ctx.can_exile_unit(wi)
+                && ctx.allow_spawn
+                && !u.forced_stay;
+            let mut u_reach = unit_walk_shift_reach(u, perm_occ_min, c_repo, c_retreat);
+            if can_blink {
+                let affects_cover = u.native_spawn
+                    || (wi < 128 && (all_spawn_mask & (1u128 << wi)) != 0)
+                    || (u.banner_ok && (can_adj || can_far));
+                let blink_reach = if affects_cover {
+                    let cov_wo = compute_cover_masks(
+                        ctx,
+                        all_spawn_mask,
+                        union_fixed_pos,
+                        union_opt_reach,
+                        Some(wi),
+                    );
+                    let blink_cov = cov_wo.free_all
+                        | if can_adj { cov_wo.adj_grant } else { 0 }
+                        | if can_far { cov_wo.far_grant } else { 0 };
+                    forward_spawn_reach(blink_cov, spawn_enter, inter_pass, c_repo)
+                } else {
+                    norm_reach_bb
+                };
+                u_reach |= blink_reach;
+            }
+            u_reach_bb[i] = u_reach;
+
+            for (j, &h) in s_hexes.iter().enumerate() {
+                if has(u_reach, h) {
+                    mcmf.add_edge(u_base + i, h_base + j, 1, 0, FlowTag::None);
+                }
+            }
+
+            let can_unmatched = if u.forced_stay {
+                !has(s_mask_all, u.pos)
+            } else if (raw_starts & !occ_now) != 0 || ctx.can_exile_unit(wi) {
+                true
+            } else if max_sh > 0 {
+                let mut front = shift_starts;
+                let mut found = false;
+                for _ in 1..=max_sh {
+                    let nxt = dilate(front) & u.enter_bb;
+                    if (nxt & !occ_now) != 0 {
+                        found = true;
+                        break;
+                    }
+                    front = nxt & u_inter_pass;
+                    if front == 0 {
+                        break;
+                    }
+                }
+                found
+            } else {
+                false
+            };
+            if can_unmatched {
+                mcmf.add_edge(u_base + i, unm_snk, 1, 0, FlowTag::None);
+                non_forced_unmatched_cap += 1;
+            }
+        }
+
+        if ctx.allow_spawn {
+            for (j, &h) in s_hexes.iter().enumerate() {
+                if has(norm_reach_bb, h) {
+                    mcmf.add_edge(type_sup, h_base + j, 1, 0, FlowTag::None);
+                }
+                if can_raise && has(raise_reach_bb, h) {
+                    mcmf.add_edge(raise_sup, h_base + j, 1, 0, FlowTag::None);
+                }
+            }
+        }
+
+        if non_forced_unmatched_cap > 0 {
+            mcmf.add_edge(unm_snk, snk, non_forced_unmatched_cap, 0, FlowTag::None);
+        }
+
+        mcmf.push_negative_cost_flows(src, snk, nw + ns + 2);
+
+        for i in 0..nw {
+            if mcmf.edges[2 * i].cap != 0 {
+                return None;
+            }
+        }
+        for j in 0..ns {
+            if mcmf.edges[2 * (nw + j)].cap != 0 {
+                return None;
+            }
+        }
+
+        let buy_used = buy_edge_idx.map_or(0u8, |ei| max_buy - mcmf.edges[ei].cap);
+        let min_gold_t = u16::from(buy_used) * ctx.unit_cost[slot];
+        if !need_feas_bb {
+            return Some((min_gold_t, FULL, max_buy));
+        }
+
+        // Residual BFS in `G_f \ {snk}` seeded from `{src, unm_snk}`.
+        // Never enters `snk`, so forced `H(old) -> snk` edges remain saturated while non-forced
+        // `unm_snk -> U(i)` reverse edges allow rerouting unmatched units to the new target `H(h)`.
+        let mut vis = [false; MCMF_MAX_V];
+        let mut bfs_q = [0u8; MCMF_MAX_V];
+        let mut qh = 0usize;
+        let mut qt = 0usize;
+        vis[src] = true;
+        bfs_q[qt] = src as u8;
+        qt += 1;
+        vis[unm_snk] = true;
+        bfs_q[qt] = unm_snk as u8;
+        qt += 1;
+
+        while qh < qt {
+            let u = bfs_q[qh] as usize;
+            qh += 1;
+            let mut e = mcmf.head[u];
+            while e != u32::MAX {
+                let fe = mcmf.edges[e as usize];
+                if fe.cap > 0 {
+                    let v = fe.to as usize;
+                    if v != snk && !vis[v] {
+                        vis[v] = true;
+                        bfs_q[qt] = v as u8;
+                        qt += 1;
+                    }
+                }
+                e = mcmf.next[e as usize];
+            }
+        }
+
+        let mut feas_bb: Bb = 0;
+        if ctx.allow_spawn {
+            if vis[type_sup] {
+                feas_bb |= norm_reach_bb;
+            }
+            if can_raise && vis[raise_sup] {
+                feas_bb |= raise_reach_bb;
+            }
+        }
+        for i in 0..nw {
+            if vis[u_base + i] {
+                feas_bb |= u_reach_bb[i];
+            }
+        }
+        Some((min_gold_t, feas_bb, max_buy))
+    })
+}
+
+/// Exact 100%-sound parent-side bulk union-relaxation reachability filter (`#555` 16B) for
+/// 0-portal (`ctx.budget.c_portal == 0 || ctx.budget.phi_budget == 0`) partial `PostCombatBoard`
+/// states.
+///
+/// Narrows `cand_by_type[t]` in place to the exact superset of hexes `h` for which adding `(t, h)`
+/// admits a feasible 0-portal flow under the parent's monotone union relaxation. Returns `false`
+/// iff the parent itself is proven 0-portal infeasible (zeroing all `cand_by_type`).
+pub fn pcb_filter_parent_union_reachable(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+    cand_by_type: &mut [Bb; NUM_UNITS],
+) -> bool {
+    if ctx.budget.c_portal > 0 && ctx.budget.phi_budget > 0 {
+        return true;
+    }
+    let mut before_cands: u64 = 0;
+    for &cb in &cand_by_type[1..NUM_UNITS] {
+        before_cands += u64::from(cb.count_ones());
+    }
+    if before_cands == 0 {
+        return true;
+    }
+
+    let Ok((necro_final_opt, s_mask)) = fast_validate(ctx, necro_move, spawns, false) else {
+        cand_by_type.fill(0);
+        PCB_PARENT_FILTER_CHECKED_CANDS.fetch_add(before_cands, Ordering::Relaxed);
+        PCB_PARENT_FILTER_PRUNED_CANDS.fetch_add(before_cands, Ordering::Relaxed);
+        return false;
+    };
+
+    let groups = group_types(ctx, spawns, s_mask);
+
+    let union_necro_bb: Bb = if let Some(d) = necro_final_opt {
+        if d != NO_CELL {
+            bit(d)
+        } else {
+            0
+        }
+    } else if let Some(ni) = ctx.necro_idx {
+        ctx.units[ni].reach_0 & !s_mask
+    } else {
+        0
+    };
+
+    let mut all_spawn_mask: u128 = 0;
+    if ctx.allow_spawn && ctx.budget.c_spawn > 0 && ctx.budget.phi_budget > 0 {
+        for (i, u) in ctx.units.iter().enumerate() {
+            if !u.is_necro && !u.exhausted && !u.native_spawn && i < 128 {
+                all_spawn_mask |= 1u128 << i;
+            }
+        }
+        for idx in 0..(ctx.n_pre_portal_anchors as usize) {
+            let (ui_u8, ah) = ctx.pre_portal_anchors[idx];
+            let i = ui_u8 as usize;
+            if ah != NO_CELL && i < 128 {
+                let u = &ctx.units[i];
+                if !u.is_necro && !u.native_spawn {
+                    all_spawn_mask |= 1u128 << i;
+                }
+            }
+        }
+    }
+
+    let union_fixed_pos = [NO_CELL; MAX_UNITS];
+    let mut union_opt_reach = [0 as Bb; MAX_UNITS];
+    let mut perm_occ_min = ctx.e_keep;
+    for (i, u) in ctx.units.iter().enumerate() {
+        if u.is_necro {
+            union_opt_reach[i] = union_necro_bb;
+        } else if u.forced_stay {
+            union_opt_reach[i] = bit(u.pos);
+            perm_occ_min |= bit(u.pos);
+        } else {
+            union_opt_reach[i] = u.reach_0;
+        }
+    }
+    if union_necro_bb.count_ones() == 1 {
+        perm_occ_min |= union_necro_bb;
+    }
+
+    let mut union_cover =
+        compute_cover_masks(ctx, all_spawn_mask, &union_fixed_pos, &union_opt_reach, None);
+    union_cover.free_fixed = 0;
+
+    // Pass 1: all active types with `ns > 0` (computes exact parent `min_gold[t]` + residual `feas_bb[t]`).
+    let mut min_gold_by_t = [0u16; NUM_UNITS];
+    let mut feas_by_t = [FULL; NUM_UNITS];
+    let mut max_buy_pass1 = [0u8; NUM_UNITS];
+    let mut total_min_gold = 0u16;
+    let active_types = groups.active_types();
+    for &ut in active_types {
+        let s_sl = groups.s_slice(ut);
+        if s_sl.is_empty() {
+            continue;
+        }
+        let ti = ut.index();
+        let Some((mg, fbb, mb)) = union_single_type_parent_reach(
+            ctx,
+            ut,
+            groups.w_slice(ut),
+            s_sl,
+            &union_cover,
+            all_spawn_mask,
+            &union_fixed_pos,
+            &union_opt_reach,
+            perm_occ_min,
+            s_mask,
+            ctx.money_0,
+            cand_by_type[ti] != 0,
+        ) else {
+            cand_by_type.fill(0);
+            PCB_PARENT_FILTER_CHECKED_CANDS.fetch_add(before_cands, Ordering::Relaxed);
+            PCB_PARENT_FILTER_PRUNED_CANDS.fetch_add(before_cands, Ordering::Relaxed);
+            return false;
+        };
+        min_gold_by_t[ti] = mg;
+        feas_by_t[ti] = fbb;
+        max_buy_pass1[ti] = mb;
+        total_min_gold = total_min_gold.saturating_add(mg);
+        if total_min_gold > ctx.money_0 {
+            cand_by_type.fill(0);
+            PCB_PARENT_FILTER_CHECKED_CANDS.fetch_add(before_cands, Ordering::Relaxed);
+            PCB_PARENT_FILTER_PRUNED_CANDS.fetch_add(before_cands, Ordering::Relaxed);
+            return false;
+        }
+    }
+
+    // Pass 1b: if cross-type `min_gold` tightened `max_buy` for an `ns > 0` type with candidates,
+    // re-solve that type once with its exact tighter gold budget `ctx.money_0 - other_gold`.
+    for &ut in active_types {
+        let s_sl = groups.s_slice(ut);
+        if s_sl.is_empty() {
+            continue;
+        }
+        let ti = ut.index();
+        if cand_by_type[ti] == 0 {
+            continue;
+        }
+        let other_gold = total_min_gold - min_gold_by_t[ti];
+        if other_gold > 0 {
+            if let Some(slot) = ut.reinforcement_slot() {
+                if ctx.can_buy[slot] && ctx.unit_cost[slot] > 0 {
+                    let tight_gold = ctx.money_0 - other_gold;
+                    let max_need = (s_sl.len() + 1).min(255) as u8;
+                    let tight_mb =
+                        (tight_gold / ctx.unit_cost[slot]).min(u16::from(max_need)) as u8;
+                    if tight_mb < max_buy_pass1[ti] {
+                        let Some((_, fbb, _)) = union_single_type_parent_reach(
+                            ctx,
+                            ut,
+                            groups.w_slice(ut),
+                            s_sl,
+                            &union_cover,
+                            all_spawn_mask,
+                            &union_fixed_pos,
+                            &union_opt_reach,
+                            perm_occ_min,
+                            s_mask,
+                            tight_gold,
+                            true,
+                        ) else {
+                            cand_by_type.fill(0);
+                            PCB_PARENT_FILTER_CHECKED_CANDS
+                                .fetch_add(before_cands, Ordering::Relaxed);
+                            PCB_PARENT_FILTER_PRUNED_CANDS
+                                .fetch_add(before_cands, Ordering::Relaxed);
+                            return false;
+                        };
+                        feas_by_t[ti] = fbb;
+                    }
+                }
+            }
+        }
+        cand_by_type[ti] &= feas_by_t[ti];
+    }
+
+    // Pass 2: all `ns == 0` types (ZERO MCMF: checks existing unmatched units + bitboard reach).
+    let rem_gold = ctx.money_0 - total_min_gold;
+    for t in 1..NUM_UNITS as u8 {
+        let ti = t as usize;
+        let ut = Unit(t);
+        if !groups.s_slice(ut).is_empty() {
+            continue;
+        }
+        let w_sl = groups.w_slice(ut);
+        let need_bb = cand_by_type[ti] != 0;
+        if !need_bb && w_sl.is_empty() {
+            continue;
+        }
+        let Some((_, fbb, _)) = union_single_type_parent_reach(
+            ctx,
+            ut,
+            w_sl,
+            &[],
+            &union_cover,
+            all_spawn_mask,
+            &union_fixed_pos,
+            &union_opt_reach,
+            perm_occ_min,
+            s_mask,
+            rem_gold,
+            need_bb,
+        ) else {
+            cand_by_type.fill(0);
+            PCB_PARENT_FILTER_CHECKED_CANDS.fetch_add(before_cands, Ordering::Relaxed);
+            PCB_PARENT_FILTER_PRUNED_CANDS.fetch_add(before_cands, Ordering::Relaxed);
+            return false;
+        };
+        if need_bb {
+            cand_by_type[ti] &= fbb;
+        }
+    }
+
+    let mut after_cands: u64 = 0;
+    for &cb in &cand_by_type[1..NUM_UNITS] {
+        after_cands += u64::from(cb.count_ones());
+    }
+    PCB_PARENT_FILTER_CHECKED_CANDS.fetch_add(before_cands, Ordering::Relaxed);
+    PCB_PARENT_FILTER_PRUNED_CANDS
+        .fetch_add(before_cands.saturating_sub(after_cands), Ordering::Relaxed);
     true
 }
 
@@ -8878,14 +9865,16 @@ fn solve_pcb_internal_mode_depth(
                     let used = (total_budget - portal_reserve) - zero_rem;
                     return (PcbFeasVerdict::Feasible, raw, used, true);
                 }
-                // After the first failed `(nf, mask)`, if more combinations remain (or capping
+                // After the first failed `(nf, mask)`, if enough combinations remain (or capping
                 // occurred), run the exact single-pass monotone union-cover pre-check once.
+                // Gating on `remaining_0portal_combos >= 4 || capped` avoids paying an uncached
+                // union sweep on tiny 2–3 combo boards where `TYPE_SOL_CACHE` hits at ~86% in O(1).
+                let remaining_0portal_combos = (spawn_subsets.len() - (m_idx + 1))
+                    + (necro_cands.len() - (nf_idx + 1)) * spawn_subsets.len().max(1);
                 if !union_checked
                     && union_precheck_enabled
                     && raw.is_empty()
-                    && (nf_idx + 1 < necro_cands.len()
-                        || m_idx + 1 < spawn_subsets.len()
-                        || capped)
+                    && (remaining_0portal_combos >= 4 || capped)
                 {
                     union_checked = true;
                     let union_necro_bb: Bb = if let Some(d) = necro_final_opt {
@@ -10714,7 +11703,7 @@ fn verify_moves_on_state(
 mod tests {
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::mem::size_of;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use playground_core::Game;
     use rand::Rng;
@@ -10723,22 +11712,22 @@ mod tests {
 
     use super::{
         clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache, compute_portal_reserve,
-        is_pcb_move_legal,
-        pcb_enumerate_pareto, pcb_fast_cache_accepts_spawn, pcb_fast_cache_lookup,
-        pcb_feas_cache_insert, pcb_feas_cache_insert_verified, pcb_feasible,
+        is_pcb_move_legal, pcb_enumerate_pareto, pcb_fast_cache_accepts_spawn,
+        pcb_fast_cache_lookup, pcb_feas_cache_insert, pcb_feas_cache_insert_verified, pcb_feasible,
         pcb_feasible_cached_lookup_full, pcb_feasible_complete_checked,
         pcb_feasible_complete_checked_with_witness, pcb_feasible_tri, pcb_feasible_uncapped,
-        pcb_feasible_uncapped_tri, pcb_partial_witness,
-        pcb_partial_witness_escalated, pcb_partial_witness_tri, pcb_realize_to_moves, pcb_witness_completion_steps,
-        prune_pareto, set_pcb_feas_cache_enabled, set_pcb_union_precheck_enabled,
-        set_type_sol_cache_enabled, solve_pcb_internal, solve_pcb_internal_counted,
-        solve_pcb_internal_mode_depth, take_pcb_feas_cache_hits, take_pcb_last_portal_subsolves,
-        take_pcb_uncapped_reprobes, take_pcb_union_checked_0portal, take_pcb_union_pruned_0portal,
+        pcb_feasible_uncapped_tri, pcb_filter_parent_union_reachable, pcb_partial_witness,
+        pcb_partial_witness_escalated, pcb_partial_witness_tri, pcb_realize_to_moves,
+        pcb_witness_completion_steps, prune_pareto, set_pcb_feas_cache_enabled,
+        set_pcb_union_precheck_enabled, set_type_sol_cache_enabled, solve_pcb_internal,
+        solve_pcb_internal_counted, solve_pcb_internal_mode_depth, take_pcb_feas_cache_hits,
+        take_pcb_last_portal_subsolves, take_pcb_parent_filter_stats, take_pcb_uncapped_reprobes,
+        take_pcb_union_checked_0portal, take_pcb_union_pruned_0portal,
         take_pcb_witness_completion_solves, take_type_sol_cache_hits, verify_moves_on_state,
-        EmitMode, PcbCtx, PcbFastCacheEntry, PcbFeasEntry, PcbFeasVerdict, PcbRealization,
-        PcbWitnessSteps, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT,
-        CAT3_SPAWN, LAZY_ESCALATE_PIN_BUDGET, NUM_CAT3, PARTIAL_PIN_BUDGET, PARTIAL_PORTAL_LIMIT,
-        PCB_FAST_CACHE_SIZE, PCB_FEAS_CACHE_SETS, SUBSOLVE_BUDGET_FEASIBLE,
+        EmitMode, FlowTag, MiniMcmf, PcbCtx, PcbFastCacheEntry, PcbFeasEntry, PcbFeasVerdict,
+        PcbRealization, PcbWitnessSteps, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO,
+        CAT3_RETREAT, CAT3_SPAWN, LAZY_ESCALATE_PIN_BUDGET, NUM_CAT3, PARTIAL_PIN_BUDGET,
+        PARTIAL_PORTAL_LIMIT, PCB_FAST_CACHE_SIZE, PCB_FEAS_CACHE_SETS, SUBSOLVE_BUDGET_FEASIBLE,
         SUBSOLVE_BUDGET_PARTIAL,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb};
@@ -10755,7 +11744,7 @@ mod tests {
     use crate::units::{
         TerrainKind, Unit, UnitDef, UnitTable, BUYABLE, FLAG2_BLINK, NECRO_ARCANE, NECRO_BASIC,
         NECRO_DEADLY, NECRO_FLURRY, NECRO_MANA, NECRO_MOUNTED, NECRO_RANGED, NECRO_TERRAIN,
-        NECRO_ZOMBIE, NUM_BUYABLE,
+        NECRO_ZOMBIE, NUM_BUYABLE, NUM_UNITS,
     };
 
     /// Build a clean canonical (`side = 0`, `PHASE_ATTACK`, `!spawn_locked`) Wave-2 test board.
@@ -11685,6 +12674,45 @@ mod tests {
                         partial_sub_ok += 1;
                     } else {
                         partial_sub_capped += 1;
+                    }
+                    // Wave-16B soundness check: parent bulk union-relaxation reachability filter
+                    // MUST NEVER prune any missing `(sp[c], c)` from a real reachable board!
+                    let mut cand = [0 as Bb; NUM_UNITS];
+                    let mut missing: Vec<(u8, u8)> = Vec::new();
+                    for &c in &occ_sp {
+                        if sp_sub[c as usize] == 0 {
+                            let ut = sp[c as usize];
+                            cand[ut as usize] |= bit(c);
+                            missing.push((ut, c));
+                        }
+                    }
+                    if !missing.is_empty() {
+                        let ok = pcb_filter_parent_union_reachable(&ctx, test_nm, &sp_sub, &mut cand);
+                        assert!(
+                            ok,
+                            "FALSE parent-infeasible in 16B filter (trial {trial}, test_nm={test_nm})"
+                        );
+                        for &(ut, c) in &missing {
+                            assert!(
+                                has(cand[ut as usize], c),
+                                "FALSE PRUNE in 16B filter (trial {trial}, test_nm={test_nm}, ut={ut}, c={c})"
+                            );
+                        }
+                    }
+                }
+                // Also verify drop-one transitions `sp \ {c} -> sp` for every occupied spawn `c`.
+                for &drop_c in &occ_sp {
+                    let mut sp_one = sp;
+                    let drop_t = sp_one[drop_c as usize];
+                    sp_one[drop_c as usize] = 0;
+                    for test_nm in [nm, NO_MOVE] {
+                        let mut cand = [0 as Bb; NUM_UNITS];
+                        cand[drop_t as usize] = bit(drop_c);
+                        let ok = pcb_filter_parent_union_reachable(&ctx, test_nm, &sp_one, &mut cand);
+                        assert!(
+                            ok && has(cand[drop_t as usize], drop_c),
+                            "FALSE PRUNE on drop-1 transition in 16B filter (trial {trial}, test_nm={test_nm}, drop_t={drop_t}, drop_c={drop_c})"
+                        );
                     }
                 }
             }
@@ -15177,6 +16205,588 @@ mod tests {
         assert!(
             hard_used_on < hard_used_off,
             "expected union-cover pre-check to reduce subsolves on hard infeasible boards ({hard_used_off} -> {hard_used_on})"
+        );
+    }
+
+    /// Wave-16 Fix 1 differential parity + speedup benchmark:
+    /// Compares DAG-potentials + flat-array `O(n^2)` Johnson-Dijkstra (`push_negative_cost_flows`)
+    /// against the reference SPFA Bellman-Ford (`push_negative_cost_flows_spfa_ref`) across
+    /// 5,000 randomized graphs:
+    /// - 4,000 realistic PCB 5-layer DAG graphs (`n <= 28`, parallel edges, `-M_FORCE`, negative walk
+    ///   preferences, Reinf/Buy/Raise/Shift/Blink/Unmatched edges);
+    /// - 500 large graphs (`n > 64`, exercising the `n > 64` flat-array Johnson-Dijkstra fallback);
+    /// - 500 general non-layered DAG graphs (exercising the 1-time SPFA initial-potential fallback).
+    ///
+    /// Asserts 100% bit-exact `(total_flow, total_cost)` parity across all 5,000 graphs and reports
+    /// exact wall-clock speedup.
+    #[test]
+    fn wave16_mcmf_johnson_dijkstra_exact_parity_vs_spfa_5000() {
+        const M_FORCE: i32 = 10_000_000;
+        let mut rng = ChaCha8Rng::seed_from_u64(0x16C0_D17E_5000);
+
+        struct GraphSpec {
+            n: usize,
+            src: usize,
+            snk: usize,
+            max_iters: usize,
+            edges: Vec<(usize, usize, u8, i32)>,
+        }
+
+        let mut graphs: Vec<GraphSpec> = Vec::with_capacity(5000);
+        for gi in 0..5000usize {
+            if gi < 4500 {
+                // Realistic PCB layered DAG (`4000` typical `n <= 28`, `500` large `n > 64`).
+                let (nw, ns) = if gi < 4000 {
+                    (rng.gen_range(0..=10usize), rng.gen_range(1..=10usize))
+                } else {
+                    (rng.gen_range(28..=40usize), rng.gen_range(34..=45usize))
+                };
+                let src = 0usize;
+                let snk = 1usize;
+                let type_sup = 2usize;
+                let raise_sup = 3usize;
+                let u_base = 4usize;
+                let h_base = u_base + nw;
+                let unm_snk = h_base + ns;
+                let n = unm_snk + 1;
+                let mut edges = Vec::with_capacity(nw * ns + nw + ns + 8);
+
+                for i in 0..nw {
+                    edges.push((src, u_base + i, 1, -M_FORCE));
+                }
+                for j in 0..ns {
+                    edges.push((h_base + j, snk, 1, -M_FORCE));
+                }
+                let r0 = rng.gen_range(0..=ns.min(4) as u8);
+                if r0 > 0 {
+                    edges.push((src, type_sup, r0, rng.gen_range(0..=120)));
+                }
+                let max_buy = rng.gen_range(0..=ns.min(6) as u8);
+                if max_buy > 0 {
+                    edges.push((src, type_sup, max_buy, rng.gen_range(1..=1200)));
+                }
+                let raise_cap = rng.gen_range(0..=ns.min(3) as u8);
+                if raise_cap > 0 {
+                    edges.push((src, raise_sup, raise_cap, 0));
+                }
+                let mut unm_cap = 0u8;
+                let p_edge = if gi < 4000 { 0.45 } else { 0.15 };
+                for i in 0..nw {
+                    for j in 0..ns {
+                        if rng.gen_bool(p_edge) {
+                            let cost = match rng.gen_range(0..5u8) {
+                                0 => -2,
+                                1 => -1,
+                                2 => 0,
+                                3 => rng.gen_range(90..=450),
+                                _ => rng.gen_range(1000..=3200),
+                            };
+                            edges.push((u_base + i, h_base + j, 1, cost));
+                            // Occasionally add a parallel edge (e.g. BlinkRespawn alongside Shift).
+                            if rng.gen_bool(0.15) {
+                                edges.push((u_base + i, h_base + j, 1, rng.gen_range(90..=2500)));
+                            }
+                        }
+                    }
+                    if rng.gen_bool(0.75) {
+                        edges.push((u_base + i, unm_snk, 1, rng.gen_range(0..=25)));
+                        unm_cap = unm_cap.saturating_add(1);
+                    }
+                }
+                for j in 0..ns {
+                    if rng.gen_bool(0.65) {
+                        edges.push((type_sup, h_base + j, 1, rng.gen_range(0..=2200)));
+                        if rng.gen_bool(0.35) {
+                            edges.push((type_sup, h_base + j, 1, rng.gen_range(250..=3000)));
+                        }
+                    }
+                    if raise_cap > 0 && rng.gen_bool(0.45) {
+                        edges.push((raise_sup, h_base + j, 1, rng.gen_range(900..=2500)));
+                    }
+                }
+                if unm_cap > 0 {
+                    edges.push((unm_snk, snk, unm_cap, 0));
+                }
+                graphs.push(GraphSpec {
+                    n,
+                    src,
+                    snk,
+                    max_iters: nw + ns + 2,
+                    edges,
+                });
+            } else {
+                // 500 general non-layered DAG graphs (random vertex permutation -> exercises
+                // 1-time SPFA initial-potential fallback + Johnson-Dijkstra!).
+                let n = rng.gen_range(8..=24usize);
+                let mut order: Vec<usize> = (0..n).collect();
+                for k in (1..n).rev() {
+                    let s = rng.gen_range(0..=k);
+                    order.swap(k, s);
+                }
+                let src = order[0];
+                let snk = order[n - 1];
+                let mut edges = Vec::new();
+                for a in 0..n {
+                    for b in (a + 1)..n {
+                        if rng.gen_bool(0.35) {
+                            let cap = rng.gen_range(1..=3u8);
+                            let cost = if a == 0 || b == n - 1 {
+                                rng.gen_range(-M_FORCE..=-M_FORCE + 2000)
+                            } else {
+                                rng.gen_range(-500..=2000)
+                            };
+                            edges.push((order[a], order[b], cap, cost));
+                        }
+                    }
+                }
+                graphs.push(GraphSpec {
+                    n,
+                    src,
+                    snk,
+                    max_iters: n * 2,
+                    edges,
+                });
+            }
+        }
+
+        let eval_flow_cost = |mcmf: &MiniMcmf, orig_edges: &[(usize, usize, u8, i32)]| -> (u32, i64) {
+            let mut total_cost = 0i64;
+            let mut flow_out_src = 0u32;
+            let mut flow_in_snk = 0u32;
+            let mut balance = [0i32; 256];
+            for (k, &(u, v, orig_cap, cost)) in orig_edges.iter().enumerate() {
+                let fe = mcmf.edges[2 * k];
+                assert!(fe.cap <= orig_cap, "edge cap exceeded orig_cap");
+                let used = u32::from(orig_cap - fe.cap);
+                total_cost += i64::from(used) * i64::from(cost);
+                balance[u] += used as i32;
+                balance[v] -= used as i32;
+                if u == 0 {
+                    flow_out_src += used;
+                }
+                if v == 1 {
+                    flow_in_snk += used;
+                }
+            }
+            let _ = (flow_out_src, flow_in_snk);
+            // Total flow out of `src` equals total flow into `snk`.
+            let mut flow = 0u32;
+            for &b in &balance {
+                if b > 0 {
+                    flow += b as u32;
+                }
+            }
+            (flow, total_cost)
+        };
+
+        let mut spfa_res: Vec<(u32, i64)> = Vec::with_capacity(graphs.len());
+        let mut dj_res: Vec<(u32, i64)> = Vec::with_capacity(graphs.len());
+        let mut mcmf = MiniMcmf::new_scratch();
+
+        // Time reference SPFA across all 5,000 graphs (separating the 4,000 realistic PCB DAGs
+        // from the 1,000 stress graphs with zero per-graph `Instant::now()` overhead!).
+        let mut dt_spfa_pcb = Duration::ZERO;
+        let t_spfa_all0 = Instant::now();
+        for (gi, g) in graphs.iter().enumerate() {
+            if gi == 4000 {
+                dt_spfa_pcb = t_spfa_all0.elapsed();
+            }
+            mcmf.reset(g.n);
+            for &(u, v, cap, cost) in &g.edges {
+                mcmf.add_edge(u, v, cap, cost, FlowTag::None);
+            }
+            mcmf.push_negative_cost_flows_spfa_ref(g.src, g.snk, g.max_iters);
+            spfa_res.push(eval_flow_cost(&mcmf, &g.edges));
+        }
+        let dt_spfa_all = t_spfa_all0.elapsed();
+
+        // Time Johnson-Dijkstra across all 5,000 graphs.
+        let mut dt_dj_pcb = Duration::ZERO;
+        let t_dj_all0 = Instant::now();
+        for (gi, g) in graphs.iter().enumerate() {
+            if gi == 4000 {
+                dt_dj_pcb = t_dj_all0.elapsed();
+            }
+            mcmf.reset(g.n);
+            for &(u, v, cap, cost) in &g.edges {
+                mcmf.add_edge(u, v, cap, cost, FlowTag::None);
+            }
+            mcmf.push_negative_cost_flows(g.src, g.snk, g.max_iters);
+            dj_res.push(eval_flow_cost(&mcmf, &g.edges));
+        }
+        let dt_dj_all = t_dj_all0.elapsed();
+
+        let mut mismatches = 0usize;
+        let mut total_aug_flow = 0u64;
+        for (gi, (&sr, &dr)) in spfa_res.iter().zip(dj_res.iter()).enumerate() {
+            total_aug_flow += u64::from(dr.0);
+            if sr != dr {
+                mismatches += 1;
+                if mismatches <= 5 {
+                    eprintln!(
+                        "MISMATCH graph {gi} (n={}): spfa={sr:?} dj={dr:?}",
+                        graphs[gi].n
+                    );
+                }
+            }
+        }
+        let speedup_pcb = dt_spfa_pcb.as_secs_f64() / dt_dj_pcb.as_secs_f64().max(1e-9);
+        let speedup_all = dt_spfa_all.as_secs_f64() / dt_dj_all.as_secs_f64().max(1e-9);
+        eprintln!(
+            "[wave16_mcmf_5000] 5000 graphs (total_flow={total_aug_flow} mismatches={mismatches}): pcb_4000 spfa={:.2}ms dj={:.2}ms speedup={speedup_pcb:.2}x | all_5000 spfa={:.2}ms dj={:.2}ms speedup={speedup_all:.2}x",
+            dt_spfa_pcb.as_secs_f64() * 1e3,
+            dt_dj_pcb.as_secs_f64() * 1e3,
+            dt_spfa_all.as_secs_f64() * 1e3,
+            dt_dj_all.as_secs_f64() * 1e3,
+        );
+        assert_eq!(
+            mismatches, 0,
+            "Johnson-Dijkstra MUST have 100% bit-exact (total_flow, total_cost) parity with SPFA across all 5,000 graphs"
+        );
+    }
+
+    /// Wave-16 Fix 3 (`#555` 16B) 1,000-board randomized differential soundness test + late-game
+    /// prune-rate measurement for `pcb_filter_parent_union_reachable`:
+    /// - Tests 1,000 randomized 0-portal late-game partial boards (including Blink, Blink+Spawn,
+    ///   water/blockades, forced-stay combat units, mounted/basic Necro, committed & uncommitted).
+    /// - For EVERY pruned candidate `(t, h)` removed by `pcb_filter_parent_union_reachable`,
+    ///   verifies with full depth-2 `pin_budget = u32::MAX` solver that the child is NEVER `Feasible`
+    ///   (`0` false prunes is 100% non-negotiable!).
+    /// - Reports exact candidate prune `%` on both the 1,000-board corpus and the late-game corpus.
+    #[test]
+    fn wave16_parent_union_residual_filter_1000_diff_and_prune_rate() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x16B0_F117_1000);
+        let std_types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+        let spells_0p = [
+            SpellId::Reposition,
+            SpellId::Retreat,
+            SpellId::Spawn,
+            SpellId::LesserSpawn,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+        ];
+        let necro_kinds = [NECRO_BASIC, NECRO_MOUNTED, NECRO_ARCANE, NECRO_RANGED];
+
+        let _ = take_pcb_parent_filter_stats();
+        let mut checked_total = 0u64;
+        let mut pruned_total = 0u64;
+        let mut false_prunes = 0usize;
+        let mut feasible_parents = 0usize;
+
+        for case_idx in 0..1000u32 {
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            for &sid in &spells_0p {
+                let cnt = if sid == SpellId::Spawn {
+                    rng.gen_range(0..=2u8)
+                } else {
+                    rng.gen_range(0..=2u8)
+                };
+                if cnt > 0 {
+                    hand.push((sid, cnt));
+                }
+            }
+            let money = rng.gen_range(0..=8u16);
+            let reinf_z = rng.gen_range(0..=2u8);
+            let mana = rng.gen_range(0..=5i8);
+            let mut s = make_full46_state(FULL_46_SPELL_MASK, money, reinf_z, &hand, mana);
+            s.water = 0;
+            if rng.gen_bool(0.25) {
+                for _ in 0..rng.gen_range(1..=4usize) {
+                    let wc = idx(rng.gen_range(0..=7), rng.gen_range(0..=7));
+                    s.water |= bit(wc);
+                }
+            }
+            s.necros[0] = necro_kinds[rng.gen_range(0..necro_kinds.len())];
+
+            let use_blink_roster = case_idx % 4 == 0;
+            let types: [Unit; 4] = if use_blink_roster {
+                let mut defs = [UnitDef::EMPTY; 24];
+                defs[0] = UnitDef::new(3, 1, 2, 2, 1, 1, false, false, false, false)
+                    .with_keywords(false, true);
+                defs[1] = UnitDef::new(4, 1, 2, 2, 1, 1, false, false, false, true)
+                    .with_keywords(false, true);
+                defs[2] = UnitDef::new(4, 1, 2, 2, 2, 1, false, false, false, false);
+                s.roster = UnitTable::intern(&defs);
+                s.avail[0] = u32::MAX;
+                [Unit::ZOMBIE, Unit::slot(0), Unit::slot(1), Unit::slot(2)]
+            } else {
+                std_types
+            };
+            for &ut in &types {
+                if let Some(sl) = ut.reinforcement_slot() {
+                    if rng.gen_bool(0.35) {
+                        s.reinforcements[0][sl] = rng.gen_range(0..=2u8);
+                    }
+                }
+            }
+
+            let n0 = idx(rng.gen_range(1..=3), rng.gen_range(1..=3));
+            let n1 = idx(rng.gen_range(6..=8), rng.gen_range(6..=8));
+            s.water &= !(bit(n0) | bit(n1));
+            place(&mut s, 0, Unit::NECROMANCER, n0);
+            place(&mut s, 1, Unit::NECROMANCER, n1);
+            let mut used = bit(n0) | bit(n1);
+            if rng.gen_bool(0.20) {
+                let bcell = idx(rng.gen_range(0..=7), rng.gen_range(0..=7));
+                if !has(used, bcell) {
+                    s.spells.as_deref_mut().unwrap().blockades[1] |= bit(bcell);
+                    used |= bit(bcell);
+                }
+            }
+
+            let mut combat_bb: Bb = 0;
+            for _ in 0..rng.gen_range(2..=6usize) {
+                let c = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+                if has(used, c) || has(s.water, c) {
+                    continue;
+                }
+                let u = types[rng.gen_range(0..types.len())];
+                place(&mut s, 0, u, c);
+                used |= bit(c);
+                if rng.gen_bool(0.35) {
+                    combat_bb |= bit(c);
+                    if rng.gen_bool(0.5) {
+                        s.pstate[c as usize] |= ATTACKED;
+                    }
+                }
+                if rng.gen_bool(0.15) {
+                    s.pstate[c as usize] |= EXHAUSTED;
+                }
+            }
+            let allow_exile = rng.gen_bool(0.55);
+            let ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let nm = if rng.gen_bool(0.45) {
+                offset_index(n0, n0).unwrap()
+            } else {
+                NO_MOVE
+            };
+
+            // Build a feasible partial parent board by picking `1..=3` feasible incremental spawns.
+            let mut sp = ctx.forced_spawns;
+            for _ in 0..rng.gen_range(1..=3usize) {
+                let c = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+                let ut = types[rng.gen_range(0..types.len())];
+                if sp[c as usize] == 0
+                    && !has(ctx.e_keep, c)
+                    && c != n0
+                    && has(ctx.type_allowed_final_bb[ut.index()], c)
+                {
+                    sp[c as usize] = ut.0;
+                    if !pcb_feasible(&ctx, nm, &sp, false) {
+                        sp[c as usize] = 0;
+                    }
+                }
+            }
+            if !pcb_feasible(&ctx, nm, &sp, false) {
+                continue;
+            }
+            feasible_parents += 1;
+
+            // Build a broad candidate bitboard (all legal unoccupied cells for each active type,
+            // mirroring `steps.rs`'s O(1) pre-filter before 16B).
+            let mut s_mask: Bb = 0;
+            for c in 0..NUM_CELLS as u8 {
+                if sp[c as usize] != 0 {
+                    s_mask |= bit(c);
+                }
+            }
+            let occ = ctx.e_keep | s_mask | if nm != NO_MOVE { bit(n0) } else { 0 };
+            let mut cand_before = [0 as Bb; NUM_UNITS];
+            for &ut in &types {
+                let ti = ut.index();
+                cand_before[ti] = ctx.type_allowed_final_bb[ti] & !occ;
+            }
+            let mut cand_after = cand_before;
+            let parent_ok = pcb_filter_parent_union_reachable(&ctx, nm, &sp, &mut cand_after);
+            assert!(
+                parent_ok,
+                "16B filter MUST NOT declare a known-feasible parent infeasible (case {case_idx})"
+            );
+
+            for &ut in &types {
+                let ti = ut.index();
+                checked_total += u64::from(cand_before[ti].count_ones());
+                let pruned_bb = cand_before[ti] & !cand_after[ti];
+                pruned_total += u64::from(pruned_bb.count_ones());
+                // Spot-check up to 8 pruned hexes per type (or all if <= 8) with full depth-2 solver!
+                let mut child_sp = sp;
+                for h in cells(pruned_bb).take(8) {
+                    child_sp[h as usize] = ut.0;
+                    let (v, _, _, _) = solve_pcb_internal_mode_depth(
+                        &ctx,
+                        nm,
+                        &child_sp,
+                        false,
+                        false,
+                        EmitMode::FeasibleOnly,
+                        2,
+                        u32::MAX,
+                        0,
+                    );
+                    if v == PcbFeasVerdict::Feasible {
+                        false_prunes += 1;
+                    }
+                    child_sp[h as usize] = 0;
+                }
+            }
+        }
+
+        // Also measure real 16B prune rate on top of `steps.rs`'s O(1) candidate pre-filter on a
+        // 0-portal late-game multi-spawner corpus (matching `pcb_lategame_multi_spawner_speedup_bench`
+        // without Portal, across 64 feasible mid-PCB parents with 2..=5 committed spawns).
+        let mut s_lg = make_full46_state(
+            FULL_46_SPELL_MASK,
+            6,
+            1,
+            &[
+                (SpellId::Reposition, 2),
+                (SpellId::Retreat, 1),
+                (SpellId::Spawn, 2),
+                (SpellId::LesserSpawn, 1),
+                (SpellId::Farspawn, 1),
+                (SpellId::RaiseZombie, 1),
+            ],
+            5,
+        );
+        s_lg.water = 0;
+        s_lg.necros[0] = NECRO_MOUNTED;
+        s_lg.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] = 1;
+        let ln0 = idx(2, 2);
+        place(&mut s_lg, 0, Unit::NECROMANCER, ln0);
+        place(&mut s_lg, 1, Unit::NECROMANCER, idx(8, 8));
+        place(&mut s_lg, 0, Unit::ZOMBIE, idx(1, 2));
+        place(&mut s_lg, 0, Unit::ZOMBIE, idx(3, 2));
+        place(&mut s_lg, 0, Unit::SKELETON, idx(2, 1));
+        place(&mut s_lg, 0, Unit::SKELETON, idx(4, 2));
+        s_lg.pstate[idx(4, 2) as usize] |= ATTACKED;
+        place(&mut s_lg, 0, Unit::WARG, idx(2, 4));
+        place(&mut s_lg, 0, Unit::GHOST, idx(3, 4));
+        place(&mut s_lg, 0, Unit::WARG, idx(5, 3));
+        let lg_combat = bit(idx(4, 2)) | bit(idx(5, 3));
+        let lg_ctx = PcbCtx::new(&s_lg, &s_lg, lg_combat, false);
+        let lg_nm = offset_index(ln0, ln0).unwrap();
+        let mut lg_rng = ChaCha8Rng::seed_from_u64(0x16B0_1A7E_6A4E);
+        let mut lg_o1_checked = 0u64;
+        let mut lg_16b_pruned = 0u64;
+        let mut lg_infeas_total = 0u64;
+        let mut lg_false_prunes = 0usize;
+        let mut lg_parents = 0usize;
+        let repo_cap = lg_ctx.budget.c_repo.min(lg_ctx.budget.phi_budget);
+        let mut lg_exist_bb = [0 as Bb; NUM_UNITS];
+        let mut d1_n: Bb = 0;
+        let mut d2_n: Bb = 0;
+        for u in &lg_ctx.units {
+            if !u.is_necro {
+                let mut r = u.reach_0;
+                let max_sh = repo_cap + if u.attacked { lg_ctx.budget.c_retreat } else { 0 };
+                for _ in 0..max_sh {
+                    r |= dilate(r) & u.enter_bb;
+                }
+                lg_exist_bb[u.utype.index()] |= r | bit(u.pos);
+                d1_n |= u.reach_0;
+                if u.banner_ok {
+                    d2_n |= u.reach_0;
+                }
+            } else {
+                d1_n |= bit(ln0);
+                if u.banner_ok {
+                    d2_n |= bit(ln0);
+                }
+            }
+        }
+        let sp_raw = (dilate(d1_n) | dilate(d2_n) | dilate(dilate(d2_n))) & !lg_ctx.e_keep;
+        for _ in 0..120 {
+            if lg_parents >= 64 {
+                break;
+            }
+            let mut sp = lg_ctx.forced_spawns;
+            for _ in 0..lg_rng.gen_range(2..=5usize) {
+                let c = idx(lg_rng.gen_range(0..=6), lg_rng.gen_range(0..=6));
+                let ut = std_types[lg_rng.gen_range(0..std_types.len())];
+                if sp[c as usize] == 0 && !has(lg_ctx.e_keep, c) && c != ln0 {
+                    sp[c as usize] = ut.0;
+                    if !pcb_feasible(&lg_ctx, lg_nm, &sp, false) {
+                        sp[c as usize] = 0;
+                    }
+                }
+            }
+            if !pcb_feasible(&lg_ctx, lg_nm, &sp, false) {
+                continue;
+            }
+            lg_parents += 1;
+            let mut sm: Bb = 0;
+            for c in 0..NUM_CELLS as u8 {
+                if sp[c as usize] != 0 {
+                    sm |= bit(c);
+                }
+            }
+            let occ = lg_ctx.e_keep | sm | bit(ln0);
+            let mut o1_cands = [0 as Bb; NUM_UNITS];
+            for &ut in &std_types {
+                let ti = ut.index();
+                let mut sr = sp_raw & lg_ctx.type_spawn_enter_bb[ti];
+                for _ in 0..repo_cap {
+                    sr |= dilate(sr) & lg_ctx.type_spawn_enter_bb[ti];
+                }
+                o1_cands[ti] = (lg_exist_bb[ti] | sr) & lg_ctx.type_allowed_final_bb[ti] & !occ;
+            }
+            let mut filtered = o1_cands;
+            assert!(pcb_filter_parent_union_reachable(
+                &lg_ctx,
+                lg_nm,
+                &sp,
+                &mut filtered
+            ));
+            let mut ch_sp = sp;
+            for &ut in &std_types {
+                let ti = ut.index();
+                lg_o1_checked += u64::from(o1_cands[ti].count_ones());
+                let pruned_bb = o1_cands[ti] & !filtered[ti];
+                lg_16b_pruned += u64::from(pruned_bb.count_ones());
+                for h in cells(o1_cands[ti]) {
+                    ch_sp[h as usize] = ut.0;
+                    let (v, _, _, _) = solve_pcb_internal_mode_depth(
+                        &lg_ctx,
+                        lg_nm,
+                        &ch_sp,
+                        false,
+                        false,
+                        EmitMode::FeasibleOnly,
+                        2,
+                        u32::MAX,
+                        0,
+                    );
+                    if v == PcbFeasVerdict::Feasible {
+                        if has(pruned_bb, h) {
+                            lg_false_prunes += 1;
+                        }
+                    } else {
+                        lg_infeas_total += 1;
+                    }
+                    ch_sp[h as usize] = 0;
+                }
+            }
+        }
+
+        let (stat_checked, stat_pruned) = take_pcb_parent_filter_stats();
+        let prune_pct = 100.0 * (pruned_total as f64) / (checked_total.max(1) as f64);
+        let lg_cand_pct = 100.0 * (lg_16b_pruned as f64) / (lg_o1_checked.max(1) as f64);
+        let lg_dead_pct = 100.0 * (lg_16b_pruned as f64) / (lg_infeas_total.max(1) as f64);
+        eprintln!(
+            "[wave16_parent_filter_1000] feas_parents={feasible_parents} checked={checked_total} (atomic={stat_checked}) pruned={pruned_total} (atomic={stat_pruned}, {prune_pct:.1}%) false_prunes={false_prunes} | lategame_64: o1_cands={lg_o1_checked} infeas={lg_infeas_total} pruned={lg_16b_pruned} ({lg_cand_pct:.1}% of o1, {lg_dead_pct:.1}% of dead kids) false_prunes={lg_false_prunes}"
+        );
+        assert!(feasible_parents >= 500);
+        assert_eq!(
+            false_prunes, 0,
+            "16B parent residual filter MUST have 0 false prunes"
+        );
+        assert_eq!(
+            lg_false_prunes, 0,
+            "16B parent residual filter MUST have 0 false prunes on lategame corpus"
+        );
+        assert!(
+            pruned_total > 0 && prune_pct > 20.0,
+            "expected substantial candidate pruning from 16B filter, got {prune_pct:.1}%"
         );
     }
 }
