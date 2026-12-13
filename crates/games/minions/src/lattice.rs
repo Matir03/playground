@@ -93,9 +93,9 @@ use crate::terrain_solve::TerrainClearInfo;
 #[cfg(test)]
 use crate::turn::NO_NECRO_PICK;
 use crate::turn::{
-    attack_part_combat_only, kill_damage_against_cells, move_dest_opt, offset_index, TurnSpec,
-    MOVE_DEST, MOVE_EXILE, MOVE_OFF, NO_MOVE, N_MOVE_CHOICES, N_OFFSETS, TARGET_KILL, TARGET_STAY,
-    TARGET_UNSUMMON,
+    attack_part_combat_only, attack_part_combat_only_fast, kill_damage_against_cells,
+    move_dest_opt, offset_index, TurnSpec, MOVE_DEST, MOVE_EXILE, MOVE_OFF, NO_MOVE,
+    N_MOVE_CHOICES, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{Attack, NecroSpec, Unit, BUYABLE, NUM_BUYABLE, NUM_TERRAINS, NUM_UNITS};
 
@@ -16972,6 +16972,7 @@ impl Lattice {
             && (spell_assist || terrain_assist);
         let midturn_unencoded =
             (spell_assist || terrain_assist) && has_sat_unencoded_midturn_state(&self.start.base);
+        let has_w5_trigger = self.start.base.has_any_enemy_w5_trigger();
         let mut dp_fixes: Vec<Fix> = Vec::new();
         let budget = exact_budget();
         let mut any_unknown: Option<usize> = None;
@@ -17062,7 +17063,9 @@ impl Lattice {
                                     }
                                 }
                                 DirectResult::Refuted(_)
-                                    if !terrain_assist && !midturn_unencoded =>
+                                    if !terrain_assist
+                                        && !midturn_unencoded
+                                        && !has_w5_trigger =>
                                 {
                                     direct_out = Some(Exact::Impossible);
                                 }
@@ -17125,6 +17128,41 @@ impl Lattice {
                                 {
                                     spec.spawns = child_spec.spawns;
                                     Exact::Found(spec, Vec::new())
+                                }
+                                SatResult::Refuted(_) if has_w5_trigger => {
+                                    // Mirror `verify_complete_combat_spec` (`steps.rs:8483`):
+                                    // `TurnSat` refute is not exhaustive under W5 enemy triggers,
+                                    // so try fast pure-unit replay first and NEVER return false
+                                    // `Exact::Impossible`.
+                                    let mut fc_spec = child_spec;
+                                    fc_spec.spawns = [0; NUM_CELLS];
+                                    fc_spec.spells = SpellTurnSpec::EMPTY;
+                                    if self.use_pcb {
+                                        fc_spec.spells.pcb_mode = 1;
+                                    }
+                                    for c in 0..NUM_CELLS {
+                                        if fc_spec.moves[c] == NO_MOVE
+                                            && self
+                                                .start
+                                                .base
+                                                .piece_at(c as u8)
+                                                .is_some_and(|(sd, _)| sd == 0)
+                                        {
+                                            fc_spec.moves[c] = 0;
+                                        }
+                                    }
+                                    if attack_part_combat_only_fast(
+                                        &self.start.base,
+                                        &fc_spec,
+                                        allow_exile,
+                                    )
+                                    .is_ok()
+                                    {
+                                        fc_spec.spawns = child_spec.spawns;
+                                        Exact::Found(fc_spec, Vec::new())
+                                    } else {
+                                        Exact::Unknown
+                                    }
                                 }
                                 SatResult::Refuted(_)
                                     if !terrain_assist
@@ -34510,7 +34548,7 @@ mod final_15m_regression_tests {
         PcbWitnessSteps,
     };
     use crate::sat::Fix;
-    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::spells::{SpellId, SpellState, UnitDur, FULL_46_SPELL_MASK};
     use crate::steps::{
         set_lazy_witness_test_override, take_undecided, tl_exact_sat_fallback_count,
         tl_finish_moves_fail_count, Stage, StepState, CS_DONE_CHOICE, END_DUR_DONE_CHOICE,
@@ -34519,6 +34557,7 @@ mod final_15m_regression_tests {
     use crate::terrain_solve::clear_mask_state;
     use crate::turn::{
         move_dest_opt, offset_index, realize_pcb_turn, TurnSpec, NO_MOVE, TARGET_KILL, TARGET_STAY,
+        TARGET_UNSUMMON,
     };
     use crate::units::{TerrainKind, Unit, NECRO_BASIC, NECRO_MOUNTED, NUM_BUYABLE};
 
@@ -37392,5 +37431,91 @@ mod final_15m_regression_tests {
         );
         lat.abandon(&mut cur);
         assert_eq!(lat.vl_total(), 0);
+    }
+
+    /// Regression for Opus `#369` W5 guardrail on bottom-of-`Stage::Moves` SAT branch:
+    /// On a spell-assisted board with an active enemy W5 trigger (`SoulCatcher` on a persistent
+    /// `Ghost` declared `TARGET_UNSUMMON`, where `TurnSat` refutes because W5 triggers are not
+    /// fully encoded in SAT, while `attack_part_combat_only_fast` succeeds!), bottom-of-`Moves`
+    /// `follow_kid_inner` MUST NEVER mark the legal kid `Exact::Impossible` / dead!
+    #[test]
+    fn follow_kid_bottom_of_moves_w5_trigger_never_falsely_refutes_legal_kid() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        let mut base = MinionsState::with_bid(0);
+        base.spells_enabled = true;
+        base.water = 0;
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.phase = PHASE_ATTACK;
+        base.side = 0;
+        base.turn = 4;
+        base.spawn_locked = true;
+        base.necros = [NECRO_BASIC, NECRO_BASIC];
+        base.money = [0, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 0x9003_0001);
+        sp.mana = 2;
+        sp.cold_mut().hands[0][SpellId::Dismember.index()] = 1;
+        let e_ghost = idx(3, 4);
+        let f_skel = idx(3, 3);
+        base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[f_skel as usize] = encode_cell(0, Unit::SKELETON);
+        base.cells[e_ghost as usize] = encode_cell(1, Unit::GHOST);
+        base.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut dur = UnitDur::EMPTY;
+        dur.apply_spell(&base.stats_for(1, Unit::GHOST), SpellId::SoulCatcher);
+        sp.unit_durs[e_ghost as usize] = dur;
+        sp.refresh_has_any_dur();
+        base.spells = Some(Box::new(sp));
+        assert!(base.has_any_enemy_w5_trigger());
+        assert!(base.can_enemy_have_unsummon_fate(e_ghost));
+
+        let mut st = StepState::begin(&base, 0);
+        while st.stage == Stage::Fates {
+            let c = st.undecided()[0];
+            let fate = if c == e_ghost {
+                TARGET_UNSUMMON
+            } else {
+                TARGET_STAY
+            };
+            st = st.child(fate);
+        }
+        assert_eq!(st.stage, Stage::Moves);
+
+        let mut lat = Lattice::new(st).unwrap();
+        lat.follow_sat_only = true;
+        assert!(lat.prepare(0).unwrap());
+        let nk = lat.nodes[0].kids.len();
+        // Force highest prior on Skeleton staying adjacent to `e_ghost` (`choice == 0`), which is
+        // the bottom-of-`Stage::Moves` legal move that realizes `TARGET_UNSUMMON` via `SoulCatcher`.
+        let mut logits = vec![-5.0f32; nk];
+        let stay_k = lat.nodes[0]
+            .kids
+            .iter()
+            .position(|k| k.cell == f_skel && k.choice == 0)
+            .expect("must have Skeleton stay kid");
+        logits[stay_k] = 10.0;
+        lat.feed_expand(
+            0,
+            &ExpandOut {
+                logits,
+                values: vec![0.5; nk],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        let picked = lat.follow_kid_inner(0, 1.5, 0, 0).unwrap();
+        assert_eq!(
+            picked,
+            Some(stay_k),
+            "W5 SoulCatcher legal stay move must not be falsely refuted by TurnSat"
+        );
+        assert!(
+            !lat.nodes[0].kids[stay_k].dead,
+            "legal W5 stay kid must remain alive"
+        );
     }
 }
