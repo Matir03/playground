@@ -36,6 +36,7 @@ use std::ptr::{
 };
 use std::result::Result as StdResult;
 use std::slice::{from_raw_parts, from_raw_parts_mut, from_ref};
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -162,8 +163,12 @@ pub static WIT_CLASS: [[std::sync::atomic::AtomicU64; 2]; crate::steps::cand_log
 /// Deferred witnesses resolved at preparation: found, dead, nanoseconds;
 /// nodes found dead by a nogood before any search, and deferred witnesses
 /// taken from the pool.
-pub static WIT_RESOLVE: [std::sync::atomic::AtomicU64; 5] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+pub static WIT_RESOLVE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Node death-cause breakdown (`#196` / `#198` Item 4):
+/// `[0] taken`, `[1] exact_fm (nogood-eligible)`, `[2] lazy_pcb`, `[3] undecided_or_budget`,
+/// `[4] inherited_no_nogood`, `[5] joint_stage`.
+pub static DEATH_CAUSE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// What inheriting candidates from the creating parent would change, over
 /// nodes in the same stage as that parent: candidates the parent did not
@@ -7993,6 +7998,12 @@ impl Lattice {
                 node.cs_id = cs_id;
                 if kind == Kind::Dead {
                     node.set_no_nogood(true);
+                    let idx = if node.stage == Stage::PostCombatBoard {
+                        2
+                    } else {
+                        3
+                    };
+                    DEATH_CAUSE[idx].fetch_add(1, Relaxed);
                 }
                 if kind == Kind::Sink {
                     self.sink_value(&mut node);
@@ -9643,6 +9654,12 @@ impl Lattice {
                 node.cs_id = cs_id;
                 if kind == Kind::Dead {
                     node.set_no_nogood(true);
+                    let idx = if node.stage == Stage::PostCombatBoard {
+                        2
+                    } else {
+                        3
+                    };
+                    DEATH_CAUSE[idx].fetch_add(1, Relaxed);
                 }
                 if kind == Kind::Sink {
                     node.value = value;
@@ -11137,22 +11154,42 @@ impl Lattice {
                     self.taken_nodes.insert(x);
                 }
                 // No completion: every node including these commitments is dead.
-                let mut undecided = self.no_nogood == Some(x)
-                    || self.nodes[x as usize].no_nogood()
-                    || self.nodes[x as usize].stage.is_joint_stage();
+                let self_undecided =
+                    self.no_nogood == Some(x) || self.nodes[x as usize].no_nogood();
+                let is_joint = self.nodes[x as usize].stage.is_joint_stage();
+                let mut undecided = self_undecided || is_joint;
                 if self.no_nogood == Some(x) {
                     self.no_nogood = None;
                 }
+                let mut inherited_no_ng = false;
                 if !undecided && self.nodes[x as usize].kind == Kind::Inner {
-                    undecided = self.nodes[x as usize]
+                    inherited_no_ng = self.nodes[x as usize]
                         .kids
                         .iter()
                         .any(|k| k.node != NONE && self.nodes[k.node as usize].no_nogood());
+                    undecided = inherited_no_ng;
                 }
                 if undecided {
                     self.nodes[x as usize].set_no_nogood(true);
                 }
                 let nd = &self.nodes[x as usize];
+                let cause_idx = if was_taken {
+                    0usize
+                } else if !undecided
+                    && nd.kind == Kind::Inner
+                    && matches!(nd.stage, Stage::Fates | Stage::Moves)
+                {
+                    1usize
+                } else if self_undecided {
+                    3usize
+                } else if is_joint {
+                    5usize
+                } else if inherited_no_ng {
+                    4usize
+                } else {
+                    3usize
+                };
+                DEATH_CAUSE[cause_idx].fetch_add(1, Relaxed);
                 if !was_taken
                     && !undecided
                     && nd.kind == Kind::Inner
@@ -15473,6 +15510,16 @@ impl Lattice {
         let stage = self.nodes[n as usize].stage;
         if stage == Stage::PostCombatBoard {
             FEV.with(|c| c.set(4));
+            // Prefer any live `PCB_DONE_CHOICE` immediately so follow mode exits
+            // `PostCombatBoard` in 1 step toward a valid turn completion (0 backtracks,
+            // 0 `PostCombatBoard` follow give-ups).
+            if let Some(done_k) = self.nodes[n as usize]
+                .kids
+                .iter()
+                .position(|kid| !kid.dead && kid.choice == PCB_DONE_CHOICE)
+            {
+                return Ok(Some(done_k));
+            }
             self.ensure_state(n);
             let mut live: Vec<usize> = self.nodes[n as usize]
                 .kids
@@ -33072,24 +33119,26 @@ mod lattice_xworld_speedup_tests {
 #[cfg(test)]
 mod final_15m_regression_tests {
     use std::cell::Cell;
+    use std::sync::atomic::Ordering::Relaxed;
 
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
     use super::{
         pcb_kid_matches_key, set_spawn_inherit_tl, Cursor, ExpandOut, Kind, Lattice, Need, Rooted,
-        RootedParams, ValueOut, NONE, TDEAD_BIT, TEXP_BIT, TKEPT_BIT, TL_FOLLOW_GIVEUP,
+        RootedParams, ValueOut, DEATH_CAUSE, NONE, TDEAD_BIT, TEXP_BIT, TKEPT_BIT,
+        TL_FOLLOW_GIVEUP,
     };
     use crate::bitboard::{bit, has};
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NUM_CELLS};
     use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{
-        set_lazy_witness_test_override, tl_exact_sat_fallback_count, tl_finish_moves_fail_count,
-        Stage, StepState, PCB_DONE_CHOICE,
+        set_lazy_witness_test_override, take_undecided, tl_exact_sat_fallback_count,
+        tl_finish_moves_fail_count, Stage, StepState, PCB_DONE_CHOICE,
     };
-    use crate::turn::realize_pcb_turn;
-    use crate::units::{Unit, NECRO_BASIC, NECRO_MOUNTED, NUM_BUYABLE};
+    use crate::turn::{realize_pcb_turn, TARGET_KILL};
+    use crate::units::{TerrainKind, Unit, NECRO_BASIC, NECRO_MOUNTED, NUM_BUYABLE};
 
     struct TestEnvGuard {
         prev_lazy: Option<bool>,
@@ -33640,28 +33689,64 @@ mod final_15m_regression_tests {
                 }
             }
             assert!(infeas_idx.len() >= 2);
-            let expected_k = best_feas_idx.expect("at least one feasible kid");
+            let done_k_opt = lat.nodes[pid as usize]
+                .kids
+                .iter()
+                .position(|k| !k.dead && k.choice == PCB_DONE_CHOICE);
             let nodes_before = lat.nodes.len();
 
-            // 1. Direct `follow_kid` must drop all higher-prior infeasible lazy kids without
-            //    creating any dead child nodes and immediately pick the best feasible kid.
-            let picked = lat.follow_kid(pid, 1.5).unwrap();
-            assert_eq!(
-                picked,
-                Some(expected_k),
-                "follow_kid must skip all high-prior infeasible lazy PCB kids and pick best feasible kid"
-            );
-            assert_eq!(
-                lat.nodes.len(),
-                nodes_before,
-                "follow_kid must drop infeasible lazy PCB kids in-place without allocating dead child nodes"
-            );
-            for &ik in &infeas_idx {
-                assert!(
-                    lat.nodes[pid as usize].kids[ik].dead,
-                    "higher-prior infeasible lazy PCB kid {ik} must be dropped"
+            // 1a. When `PCB_DONE_CHOICE` is live (even with low prior -4.0 vs +10.0 spawn kids),
+            //     `follow_kid` must return `PCB_DONE_CHOICE` immediately in 1 step (0 dead allocs).
+            if let Some(dk) = done_k_opt {
+                let picked_done = lat.follow_kid(pid, 1.5).unwrap();
+                assert_eq!(
+                    picked_done,
+                    Some(dk),
+                    "follow_kid on PostCombatBoard must prioritize live PCB_DONE_CHOICE"
                 );
+                assert_eq!(lat.nodes.len(), nodes_before);
+                // Temporarily kill `PCB_DONE_CHOICE` to also verify the fallback infeasible-kid skip path.
+                lat.nodes[pid as usize].kids[dk].dead = true;
             }
+
+            // Recompute best remaining feasible kid after killing `PCB_DONE_CHOICE` (if any).
+            let best_other_feas = {
+                let nd = &lat.nodes[pid as usize];
+                let st = nd.state();
+                nd.kids
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, k)| !k.dead && st.is_pcb_option_feasible(k.choice, k.cell))
+                    .max_by(|(a, ka), (b, kb)| {
+                        ka.logp.total_cmp(&kb.logp).then_with(|| b.cmp(a))
+                    })
+                    .map(|(k, _)| k)
+            };
+            if let Some(expected_other) = best_other_feas {
+                // 1b. Direct `follow_kid` without live `PCB_DONE_CHOICE` must drop all higher-prior
+                //     infeasible lazy kids in-place without creating dead child nodes.
+                let picked = lat.follow_kid(pid, 1.5).unwrap();
+                assert_eq!(
+                    picked,
+                    Some(expected_other),
+                    "follow_kid must skip all high-prior infeasible lazy PCB kids and pick best feasible kid"
+                );
+                assert_eq!(
+                    lat.nodes.len(),
+                    nodes_before,
+                    "follow_kid must drop infeasible lazy PCB kids in-place without allocating dead child nodes"
+                );
+                for &ik in &infeas_idx {
+                    assert!(
+                        lat.nodes[pid as usize].kids[ik].dead,
+                        "higher-prior infeasible lazy PCB kid {ik} must be dropped"
+                    );
+                }
+            }
+            if let Some(dk) = done_k_opt {
+                lat.nodes[pid as usize].kids[dk].dead = false;
+            }
+            let _ = best_feas_idx;
 
             // 2. Full `cur.follow = true` descent from `pid` must complete cleanly with 0 backtracks.
             let mut fcur = Cursor::at(pid, 0.0);
@@ -33715,5 +33800,80 @@ mod final_15m_regression_tests {
             found_case,
             "test must exercise at least one PostCombatBoard node with >=2 infeasible lazy kids"
         );
+    }
+
+    /// Regression for the `99.45%` no-nogood blowup (`#196`/`#198` Item 4):
+    /// On a Wave-6 board with clearable terrain (`clearable_masks > 1`) and combat spells,
+    /// an impossible kill (whether terrain is distant/irrelevant OR reachable/relevant) must
+    /// refute cleanly WITHOUT setting `UNDECIDED`, recording a sound nogood and incrementing
+    /// `DEATH_CAUSE[1]` (`exact_fm`) instead of `DEATH_CAUSE[3]` (`undecided_or_budget`).
+    #[test]
+    fn clearable_terrain_impossible_kill_records_sound_nogood_not_undecided() {
+        for terrain_cell in [idx(8, 8), idx(2, 3)] {
+            let mut s = MinionsState::with_map(0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+            s.side = 0;
+            s.phase = PHASE_ATTACK;
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.water = 0;
+            s.graveyards = 0;
+            s.spells_enabled = true;
+            let mut sp = SpellState::new(FULL_46_SPELL_MASK, true, 0xCAFE);
+            sp.cold_mut().hands[0] = [0; 46];
+            sp.cold_mut().hands[1] = [0; 46];
+            sp.cold_mut().hands[0][SpellId::Fester.index()] = 1;
+            sp.cold_mut().hands[0][SpellId::Normalize.index()] = 1;
+            sp.mana = 2;
+            sp.terrains[TerrainKind::Flood.index()] = terrain_cell;
+            let target_enemy = idx(3, 2);
+            sp.unit_durs[target_enemy as usize].def_shift = 2;
+            sp.has_any_dur = true;
+            s.spells = Some(Box::new(sp));
+
+            s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[idx(2, 2) as usize] = encode_cell(0, Unit::ZOMBIE);
+            s.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[target_enemy as usize] = encode_cell(1, Unit::WARG);
+            assert!(s.effective_stats_at(target_enemy).defense >= 4);
+
+            let prev_lazy = set_lazy_witness_test_override(Some(true));
+            let _guard = TestEnvGuard { prev_lazy };
+
+            let st = StepState::begin(&s, 0x7777);
+            let mut lat = Lattice::new(st).expect("lattice init");
+            assert!(lat.prepare(0).expect("prepare root"));
+
+            // Find the `TARGET_KILL` kid on the high-defense enemy Serpent (lazily offered under `LAZY_WITNESS`).
+            let kill_kid_idx = lat.nodes[0]
+                .kids
+                .iter()
+                .position(|k| !k.dead && k.cell == target_enemy && k.choice == TARGET_KILL);
+            if let Some(ki) = kill_kid_idx {
+                let exact_before = DEATH_CAUSE[1].load(Relaxed);
+                let ng_before = lat.nogoods.len();
+                let cid = lat.child(0, ki).expect("child");
+                let alive = lat.prepare(cid).expect("prepare kill kid");
+                assert!(!alive, "impossible Serpent kill must fail resolution");
+                assert!(
+                    !take_undecided(),
+                    "proven-impossible kill on clearable-terrain board must NOT leave UNDECIDED set"
+                );
+                lat.kill(cid).expect("kill refuted node");
+                assert!(
+                    lat.nogoods.len() > ng_before,
+                    "refuted Fates node on clearable-terrain board must record a sound nogood"
+                );
+                assert!(
+                    DEATH_CAUSE[1].load(Relaxed) > exact_before,
+                    "DEATH_CAUSE[1] (exact_fm) must increment on exact refutation"
+                );
+            } else {
+                // Already refuted directly during `prepare(0)` — verify a sound nogood was recorded!
+                assert!(
+                    !lat.nogoods.is_empty(),
+                    "pre-refuted Serpent kill must have recorded a sound nogood"
+                );
+            }
+        }
     }
 }

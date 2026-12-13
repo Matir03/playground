@@ -54,6 +54,7 @@ use crate::spells::{
     NUM_SPELLS, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
 };
 use crate::steps::{Stage, StepState};
+use crate::terrain_solve::in_terrain_solve;
 use crate::turn::{
     attack_part_combat_only_fast, move_dest_opt, offset_index, TurnSpec, MOVE_DEST, MOVE_EXILE,
     N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
@@ -75,7 +76,8 @@ pub(crate) fn sat_solver_builds() -> u64 {
     THREAD_SAT_SOLVER_BUILDS.with(Cell::get)
 }
 
-const SAT_LRU_CAP: usize = 16;
+const SAT_LRU_CAP: usize = 32;
+const TERRAIN_SAT_LRU_CAP: usize = 16;
 const PARETO_REUSE_LIMIT: u16 = 256;
 
 /// Dual-lane 64-bit mixer for 128-bit collision-free SAT cache keys (`#135` A4).
@@ -238,6 +240,8 @@ struct SpellSatEntry {
 thread_local! {
     static PURE_SAT_CACHE: RefCell<Vec<PureSatEntry>> = const { RefCell::new(Vec::new()) };
     static SPELL_SAT_CACHE: RefCell<Vec<SpellSatEntry>> = const { RefCell::new(Vec::new()) };
+    static TERRAIN_PURE_SAT_CACHE: RefCell<Vec<PureSatEntry>> = const { RefCell::new(Vec::new()) };
+    static TERRAIN_SPELL_SAT_CACHE: RefCell<Vec<SpellSatEntry>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Clear thread-local SAT LRU caches (test helper).
@@ -245,10 +249,158 @@ thread_local! {
 pub(crate) fn clear_sat_lru_caches() {
     PURE_SAT_CACHE.with(|c| c.borrow_mut().clear());
     SPELL_SAT_CACHE.with(|c| c.borrow_mut().clear());
+    TERRAIN_PURE_SAT_CACHE.with(|c| c.borrow_mut().clear());
+    TERRAIN_SPELL_SAT_CACHE.with(|c| c.borrow_mut().clear());
 }
 
-/// Reusable 16-entry LRU pure-unit `TurnSat::new_with_exile` lookup keyed on
+/// Returns true iff `(base, allow_exile)` is currently cached in main `SPELL_SAT_CACHE` (test helper).
+#[cfg(test)]
+pub(crate) fn main_spell_sat_cache_contains(base: &MinionsState, allow_exile: bool) -> bool {
+    let bh = combat_board_hash(base);
+    let hk = combat_spell_hand_key(base);
+    SPELL_SAT_CACHE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|e| e.board_hash == bh && e.hand_key == hk && e.allow_exile == allow_exile)
+    })
+}
+
+/// Returns true iff `(base, allow_exile)` is currently cached in main `PURE_SAT_CACHE` (test helper).
+#[cfg(test)]
+pub(crate) fn main_pure_sat_cache_contains(base: &MinionsState, allow_exile: bool) -> bool {
+    let bh = combat_board_hash(base);
+    PURE_SAT_CACHE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|e| e.board_hash == bh && e.allow_exile == allow_exile)
+    })
+}
+
+/// Returns true iff a spell-aware `TurnSat` for `(base, allow_exile)` is already resident in
+/// `SPELL_SAT_CACHE` (or `TERRAIN_SPELL_SAT_CACHE` while `in_terrain_solve()`).
+pub(crate) fn has_cached_spell_sat(base: &MinionsState, allow_exile: bool) -> bool {
+    if !has_combat_spells(base) {
+        return false;
+    }
+    let bh = combat_board_hash(base);
+    let hk = combat_spell_hand_key(base);
+    let in_main = SPELL_SAT_CACHE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|e| e.board_hash == bh && e.hand_key == hk && e.allow_exile == allow_exile)
+    });
+    if in_main || !in_terrain_solve() {
+        return in_main;
+    }
+    TERRAIN_SPELL_SAT_CACHE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|e| e.board_hash == bh && e.hand_key == hk && e.allow_exile == allow_exile)
+    })
+}
+
+fn with_spell_sat_entry<R>(
+    base: &MinionsState,
+    bh: u128,
+    hk: u128,
+    allow_exile: bool,
+    f: impl FnOnce(&mut SpellSatEntry) -> (R, bool),
+) -> R {
+    let terrain = in_terrain_solve();
+    if terrain {
+        // Read-through main `SPELL_SAT_CACHE` on hit without inserting or evicting main entries.
+        let mut f_opt = Some(f);
+        let main_hit = SPELL_SAT_CACHE.with(|cell| {
+            let mut lru = cell.borrow_mut();
+            if let Some(pos) = lru
+                .iter()
+                .position(|e| e.board_hash == bh && e.hand_key == hk && e.allow_exile == allow_exile)
+            {
+                if pos > 0 {
+                    lru[..=pos].rotate_right(1);
+                }
+                let (res, evict) = (f_opt.take().expect("closure once"))(&mut lru[0]);
+                if evict {
+                    lru.remove(0);
+                }
+                return Some(res);
+            }
+            None
+        });
+        if let Some(res) = main_hit {
+            return res;
+        }
+        let f = f_opt.expect("closure unused on miss");
+        return TERRAIN_SPELL_SAT_CACHE.with(|cell| {
+            let mut lru = cell.borrow_mut();
+            if let Some(pos) = lru
+                .iter()
+                .position(|e| e.board_hash == bh && e.hand_key == hk && e.allow_exile == allow_exile)
+            {
+                if pos > 0 {
+                    lru[..=pos].rotate_right(1);
+                }
+            } else {
+                let sat = TurnSat::new_with_spells(base, allow_exile);
+                if lru.len() >= TERRAIN_SAT_LRU_CAP {
+                    lru.pop();
+                }
+                lru.insert(
+                    0,
+                    SpellSatEntry {
+                        board_hash: bh,
+                        hand_key: hk,
+                        allow_exile,
+                        pareto_uses: 0,
+                        sat,
+                    },
+                );
+            }
+            let (res, evict) = f(&mut lru[0]);
+            if evict {
+                lru.remove(0);
+            }
+            res
+        });
+    }
+
+    SPELL_SAT_CACHE.with(|cell| {
+        let mut lru = cell.borrow_mut();
+        if let Some(pos) = lru
+            .iter()
+            .position(|e| e.board_hash == bh && e.hand_key == hk && e.allow_exile == allow_exile)
+        {
+            if pos > 0 {
+                lru[..=pos].rotate_right(1);
+            }
+        } else {
+            let sat = TurnSat::new_with_spells(base, allow_exile);
+            if lru.len() >= SAT_LRU_CAP {
+                lru.pop();
+            }
+            lru.insert(
+                0,
+                SpellSatEntry {
+                    board_hash: bh,
+                    hand_key: hk,
+                    allow_exile,
+                    pareto_uses: 0,
+                    sat,
+                },
+            );
+        }
+        let (res, evict) = f(&mut lru[0]);
+        if evict {
+            lru.remove(0);
+        }
+        res
+    })
+}
+
+/// Reusable 32-entry LRU pure-unit `TurnSat::new_with_exile` lookup keyed on
 /// `(combat_board_hash(base), allow_exile)` so sibling worlds share one pure solver.
+/// While `in_terrain_solve()` is active, probes `PURE_SAT_CACHE` read-through on hit and
+/// stores misses in isolated `TERRAIN_PURE_SAT_CACHE` so terrain solves never evict turn roots.
 pub(crate) fn pure_sat_complete(
     base: &MinionsState,
     fixes: &[Fix],
@@ -258,6 +410,50 @@ pub(crate) fn pure_sat_complete(
         return SatResult::Refuted(vec![f]);
     }
     let bh = combat_board_hash(base);
+    if in_terrain_solve() {
+        let main_hit = PURE_SAT_CACHE.with(|cell| {
+            let mut lru = cell.borrow_mut();
+            if let Some(pos) = lru
+                .iter()
+                .position(|e| e.board_hash == bh && e.allow_exile == allow_exile)
+            {
+                if pos > 0 {
+                    lru[..=pos].rotate_right(1);
+                }
+                return Some(lru[0].sat.complete(fixes));
+            }
+            None
+        });
+        if let Some(res) = main_hit {
+            return res;
+        }
+        return TERRAIN_PURE_SAT_CACHE.with(|cell| {
+            let mut lru = cell.borrow_mut();
+            if let Some(pos) = lru
+                .iter()
+                .position(|e| e.board_hash == bh && e.allow_exile == allow_exile)
+            {
+                if pos > 0 {
+                    lru[..=pos].rotate_right(1);
+                }
+                return lru[0].sat.complete(fixes);
+            }
+            let mut sat = TurnSat::new_with_exile(base, allow_exile);
+            let res = sat.complete(fixes);
+            if lru.len() >= TERRAIN_SAT_LRU_CAP {
+                lru.pop();
+            }
+            lru.insert(
+                0,
+                PureSatEntry {
+                    board_hash: bh,
+                    allow_exile,
+                    sat,
+                },
+            );
+            res
+        });
+    }
     PURE_SAT_CACHE.with(|cell| {
         let mut lru = cell.borrow_mut();
         if let Some(pos) = lru
@@ -286,8 +482,10 @@ pub(crate) fn pure_sat_complete(
     })
 }
 
-/// Reusable 16-entry LRU spell-aware `TurnSat::new_with_spells` lookup keyed on
+/// Reusable 32-entry LRU spell-aware `TurnSat::new_with_spells` lookup keyed on
 /// `(combat_board_hash(base), combat_spell_hand_key(base), allow_exile)`.
+/// While `in_terrain_solve()` is active, probes `SPELL_SAT_CACHE` read-through on hit and
+/// stores misses in isolated `TERRAIN_SPELL_SAT_CACHE` so terrain solves never evict turn roots.
 pub(crate) fn spell_sat_complete(
     base: &MinionsState,
     fixes: &[Fix],
@@ -301,33 +499,8 @@ pub(crate) fn spell_sat_complete(
     }
     let bh = combat_board_hash(base);
     let hk = combat_spell_hand_key(base);
-    SPELL_SAT_CACHE.with(|cell| {
-        let mut lru = cell.borrow_mut();
-        if let Some(pos) = lru
-            .iter()
-            .position(|e| e.board_hash == bh && e.hand_key == hk && e.allow_exile == allow_exile)
-        {
-            if pos > 0 {
-                lru[..=pos].rotate_right(1);
-            }
-            return lru[0].sat.complete(fixes);
-        }
-        let mut sat = TurnSat::new_with_spells(base, allow_exile);
-        let res = sat.complete(fixes);
-        if lru.len() >= SAT_LRU_CAP {
-            lru.pop();
-        }
-        lru.insert(
-            0,
-            SpellSatEntry {
-                board_hash: bh,
-                hand_key: hk,
-                allow_exile,
-                pareto_uses: 0,
-                sat,
-            },
-        );
-        res
+    with_spell_sat_entry(base, bh, hk, allow_exile, |entry| {
+        (entry.sat.complete(fixes), false)
     })
 }
 
@@ -4594,35 +4767,8 @@ pub fn enumerate_combat_pareto(
     let mut entries: Vec<ParetoEntry> = Vec::new();
     let mut zero_spell_plan: Option<CombatSpellPlan> = None;
 
-    SPELL_SAT_CACHE.with(|cell| {
-        let mut lru = cell.borrow_mut();
-        let entry_idx = if let Some(pos) = lru
-            .iter()
-            .position(|e| e.board_hash == bh && e.hand_key == hk && e.allow_exile == allow_exile)
-        {
-            if pos > 0 {
-                lru[..=pos].rotate_right(1);
-            }
-            0
-        } else {
-            let sat = TurnSat::new_with_spells(base, allow_exile);
-            if lru.len() >= SAT_LRU_CAP {
-                lru.pop();
-            }
-            lru.insert(
-                0,
-                SpellSatEntry {
-                    board_hash: bh,
-                    hand_key: hk,
-                    allow_exile,
-                    pareto_uses: 0,
-                    sat,
-                },
-            );
-            0
-        };
-
-        let sat = &mut lru[entry_idx].sat;
+    with_spell_sat_entry(base, bh, hk, allow_exile, |entry| {
+        let sat = &mut entry.sat;
         // 1a. Fast 0-spell dominance check via `-any_spell` on the SAME cached solver!
         let any_spell_lit = sat.spell_enc.as_deref().map_or(0, |se| se.any_spell);
         if any_spell_lit != 0 {
@@ -4632,7 +4778,7 @@ pub fn enumerate_combat_pareto(
                 if verify(base, &spec, &order).is_ok() {
                     if let Some(plan) = build_combat_spell_plan(base, order) {
                         zero_spell_plan = Some(plan);
-                        return;
+                        return ((), false);
                     }
                 }
             }
@@ -4759,12 +4905,14 @@ pub fn enumerate_combat_pareto(
 
         // Permanently deactivate this call's blocking clauses on the cached solver.
         sat.clause(&[-act]);
+        let mut evict = false;
         if added_block {
-            lru[entry_idx].pareto_uses = lru[entry_idx].pareto_uses.saturating_add(1);
-            if lru[entry_idx].pareto_uses >= PARETO_REUSE_LIMIT {
-                lru.remove(entry_idx);
+            entry.pareto_uses = entry.pareto_uses.saturating_add(1);
+            if entry.pareto_uses >= PARETO_REUSE_LIMIT {
+                evict = true;
             }
         }
+        ((), evict)
     });
 
     if let Some(plan) = zero_spell_plan {

@@ -89,9 +89,10 @@ use crate::tally::{
     NC as TALLY_NC, NODECTX as TALLY_NODECTX,
 };
 use crate::terrain_solve::{
-    apply_end_durations_and_settlement, combat_decide_with_terrain, end_terrain_topo_sort,
-    in_terrain_solve, select_terrain_sources, TerrainClearCtx, TerrainClearInfo,
-    TerrainCombatVerdict, TerrainSourcePareto,
+    apply_end_durations_and_settlement, clear_mask_state, combat_decide_with_terrain,
+    combat_decide_with_terrain_cleared_only, end_terrain_topo_sort, in_terrain_solve,
+    relevant_combat_terrain_mask, select_terrain_sources, TerrainClearCtx, TerrainClearInfo,
+    TerrainCombatVerdict, TerrainSolveGuard, TerrainSourcePareto,
 };
 use crate::turn::{
     attack_part_combat_only, attack_part_combat_only_fast, attack_part_combat_only_no_spell_sat,
@@ -1754,6 +1755,22 @@ fn decide_with_terrain_cached(
     let root0 = ctx.root_for_mask(0);
     let q = query_from_exile(&root0, spec, fated, moved, allow_exile);
     combat_decide_with_terrain(&ctx, &q)
+}
+
+/// Like [`decide_with_terrain_cached`], skipping `mask = 0` when the caller has already ruled it out.
+fn decide_with_terrain_cleared_only_cached(
+    base: &MinionsState,
+    bk: u128,
+    oh: u128,
+    spec: &TurnSpec,
+    fated: &[u8],
+    moved: &[u8],
+    allow_exile: bool,
+) -> TerrainCombatVerdict {
+    let ctx = terrain_ctx_for(base, bk, oh);
+    let root0 = ctx.root_for_mask(0);
+    let q = query_from_exile(&root0, spec, fated, moved, allow_exile);
+    combat_decide_with_terrain_cleared_only(&ctx, &q)
 }
 
 /// Unified combat feasibility check routing through `combat_decide_with_terrain` whenever `base`
@@ -4654,8 +4671,7 @@ impl StepState {
                                 }
                             }
                             SatResult::Refuted(_)
-                                if clearable_masks <= 1
-                                    && !has_sat_unencoded_midturn_state(&self.base)
+                                if !has_sat_unencoded_midturn_state(&self.base)
                                     && !cells(open_enemies).any(|e| {
                                         self.base.piece_at(e).is_some_and(|(sd, u)| {
                                             self.base.stats_for(sd, u).necromancer
@@ -4670,9 +4686,37 @@ impl StepState {
                                             self.allow_exile,
                                         )) =>
                             {
-                                // Proved genuinely impossible even with combat spells & disp check; do NOT set UNDECIDED!
-                                tally_add(TALLY_LAZY + 2, 1);
-                                return None;
+                                // Sound across clearable terrains too: if no clearable terrain can
+                                // affect combat (`rel_clearable == 0`), or even removing ALL relevant
+                                // clearable terrains for free (`s_relaxed`) is still SAT-Refuted,
+                                // then NO terrain-clearing mask can realize `fixes`!
+                                let rel_clearable = if clearable_masks <= 1 {
+                                    0u8
+                                } else {
+                                    let mut clearable_union = 0u8;
+                                    for m in 1u8..16u8 {
+                                        if (clearable_masks & (1u16 << m)) != 0 {
+                                            clearable_union |= m;
+                                        }
+                                    }
+                                    relevant_combat_terrain_mask(&self.base) & clearable_union
+                                };
+                                let terrain_also_refuted = if rel_clearable == 0 {
+                                    true
+                                } else {
+                                    let _tg = TerrainSolveGuard::enter();
+                                    let s_relaxed = clear_mask_state(&self.base, rel_clearable);
+                                    matches!(
+                                        spell_sat_complete(&s_relaxed, &fixes, self.allow_exile),
+                                        SatResult::Refuted(_)
+                                    )
+                                };
+                                if terrain_also_refuted {
+                                    // Proved genuinely impossible even with combat spells, disp check,
+                                    // and all clearable terrains removed; do NOT set UNDECIDED!
+                                    tally_add(TALLY_LAZY + 2, 1);
+                                    return None;
+                                }
                             }
                             _ => {}
                         }
@@ -8071,14 +8115,15 @@ impl StepState {
             return Some(fc_spec);
         }
 
-        // 4. Wave-3 terrain-clearing combat path (reuses thread-local `TERRAIN_CTX_CACHE`).
+        // 4. Wave-3 terrain-clearing combat path (reuses thread-local `TERRAIN_CTX_CACHE`;
+        //    skips `mask = 0` which steps 1–3 above already ruled out).
         if clearable_masks > 1 && !in_terrain_solve() {
             let fated: Vec<u8> = cells(enemies_bb).collect();
             let moved: Vec<u8> = cells(friends_bb).collect();
             let bk = self.base.base_key();
             let oh = self.base.obs_hash();
             let accepted = matches!(
-                decide_with_terrain_cached(
+                decide_with_terrain_cleared_only_cached(
                     &self.base,
                     bk,
                     oh,

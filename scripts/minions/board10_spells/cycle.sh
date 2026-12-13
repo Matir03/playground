@@ -415,11 +415,12 @@ fi
 export SEARCH_FLAGS="${SEARCH_FLAGS:-$SEARCH_FLAGS_DEFAULT}"
 export PW_SPEC="${PW_SPEC:-pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:}"
 
-# Self-play concurrency, exploration & CUDA-graph flags (aligned with live board10;
-# 18w x 4g = 72 concurrent games keeps Peak RSS ~13-14 GiB on 29 GiB host RAM)
-WORKERS=${WORKERS:-18}
+# Self-play concurrency, exploration & CUDA-graph flags (12w x 4g = 48 concurrent games
+# keeps late-game Peak RSS safely <= 14 GiB with 0 swap on 29 GiB host RAM while
+# LATTICE_T2_IDLE_US/LATTICE_T1_GATHER_US coalesce GPU batches)
+WORKERS=${WORKERS:-12}
 GAMES=${GAMES:-4}
-INFLIGHT=${INFLIGHT:-16}
+INFLIGHT=${INFLIGHT:-12}
 RAMP_SECS=${RAMP_SECS:-2}
 LATTICE_SESSIONS=${LATTICE_SESSIONS:-2}
 REFILL_SESSIONS=${REFILL_SESSIONS:-2}

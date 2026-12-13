@@ -9,6 +9,7 @@
 //! explicitly bounded completeness approximations outside Wave-3 Paradigm-1 scope.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::bitboard::{bit, cells, has, reachable, Bb, FULL};
@@ -17,15 +18,16 @@ use crate::legal::{
     decide, disp_tier2_may_help, DestCommit, Fate, Plan, Query, Reason, Root, Verdict,
 };
 use crate::map::{dist, rot, NEIGHBORS, NO_CELL, NUM_CELLS};
+use crate::sat::{combat_board_hash, combat_spell_hand_key, has_disp_spells};
 use crate::spells::{
     DurCast, SpellId, SpellTurnSpec, TerrainOp, NUM_SPELLS, TERRAIN_OP_NATIVE,
     TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
-use crate::steps::spell_hall_feasible_query;
+use crate::steps::{spell_hall_feasible_query, spell_hall_feasible_spec};
 use crate::turn::{
-    attack_part_combat_only, combat_fixpoint_step, init_combat_tracker, offset_index,
-    CombatFixpointTracker, TurnSpec, MOVE_DEST, MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY,
-    TARGET_UNSUMMON,
+    attack_part_combat_only, attack_part_combat_only_fast, combat_fixpoint_step,
+    init_combat_tracker, offset_index, CombatFixpointTracker, TurnSpec, MOVE_DEST, MOVE_EXILE,
+    NO_MOVE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
 };
 use crate::units::{Attack, TerrainKind, Unit, NUM_TERRAINS};
 use playground_core::Game;
@@ -750,6 +752,131 @@ fn eval_mask_assign(
     }
 }
 
+#[inline]
+fn mix_u128(mut a: u64, mut b: u64, x: u64) -> (u64, u64) {
+    a = (a ^ x).wrapping_mul(0x100000001b3);
+    b = (b.rotate_left(13) ^ x).wrapping_mul(0x517cc1b727220a95);
+    (a, b)
+}
+
+#[inline]
+fn finish_u128(a: u64, b: u64) -> u128 {
+    let (a, b) = mix_u128(a, b, 0xff51afd7ed558ccd);
+    let hi = a ^ (a >> 33);
+    let lo = b ^ (b >> 29);
+    (u128::from(hi) << 64) | u128::from(lo)
+}
+
+/// 128-bit collision-free hash of a `TurnSpec`'s combat fields (`moves` + `targets`).
+fn combat_spec_hash(spec: &TurnSpec) -> u128 {
+    let mut a = 0xcbf29ce484222325u64;
+    let mut b = 0x9e3779b97f4a7c15u64;
+    for chunk in spec.moves.chunks(8) {
+        let mut w = 0u64;
+        for (i, &v) in chunk.iter().enumerate() {
+            w |= u64::from(v) << (i * 8);
+        }
+        (a, b) = mix_u128(a, b, w);
+    }
+    for chunk in spec.targets.chunks(8) {
+        let mut w = 0u64;
+        for (i, &v) in chunk.iter().enumerate() {
+            w |= u64::from(v) << (i * 8);
+        }
+        (a, b) = mix_u128(a, b, w);
+    }
+    finish_u128(a, b)
+}
+
+/// Exact bitmask (`bits 0..4` = `TerrainKind::ALL`) of active singleton terrains on `base` that
+/// can possibly affect combat legality: either within max movement speed of a friendly unit that
+/// the terrain blocks (considering both sticky and unsticky stats), or within displacement range
+/// of an enemy unit when Cat-2a displacement spells are held.
+pub(crate) fn relevant_combat_terrain_mask(base: &MinionsState) -> u8 {
+    if !base.spells_enabled {
+        return 0;
+    }
+    let terrains = base.terrains();
+    let me = base.side;
+    let friends = base.side_bb(me);
+    let enemies = base.side_bb(1 - me);
+    let disp = has_disp_spells(base);
+    let mut rel = 0u8;
+    for (i, &h) in terrains.iter().enumerate() {
+        if h == NO_CELL || (h as usize) >= NUM_CELLS {
+            continue;
+        }
+        let kind = TerrainKind::ALL[i];
+        let mut needed = false;
+        for f in cells(friends) {
+            let eff = base.effective_stats_at(f);
+            let unst = base.unsticky_stats_at(f);
+            let max_spd = eff.speed.max(unst.speed);
+            if dist(f, h) <= u32::from(max_spd) && (!kind.allows(&eff) || !kind.allows(&unst)) {
+                needed = true;
+                break;
+            }
+        }
+        if !needed && disp {
+            for e in cells(enemies) {
+                if dist(e, h) <= 6 {
+                    needed = true;
+                    break;
+                }
+            }
+        }
+        if needed {
+            rel |= 1u8 << i;
+        }
+    }
+    rel
+}
+
+/// `combat_board_hash(s)` after normalizing away active terrains outside
+/// [`relevant_combat_terrain_mask`], so leaves whose relocated terrains are all outside combat
+/// reach share the same memo key.
+fn stripped_combat_board_hash(s: &MinionsState) -> u128 {
+    if !s.spells_enabled {
+        return combat_board_hash(s);
+    }
+    let rel = relevant_combat_terrain_mask(s);
+    let terrains = s.terrains();
+    let mut strip_mask = 0u8;
+    for (i, &h) in terrains.iter().enumerate() {
+        if h != NO_CELL && (rel & (1u8 << i)) == 0 {
+            strip_mask |= 1u8 << i;
+        }
+    }
+    if strip_mask == 0 {
+        return combat_board_hash(s);
+    }
+    let s_stripped = clear_mask_state(s, strip_mask);
+    combat_board_hash(&s_stripped)
+}
+
+/// Fast O(F + E) `SpellHallBound` pre-reject on a static board `s` (`clearable_masks = 1`)
+/// before invoking SAT / `attack_part_combat_only`.
+fn quick_hall_reject_spec(s: &MinionsState, spec: &TurnSpec, allow_exile: bool) -> bool {
+    if s.side != 0 {
+        return false;
+    }
+    let mut dec_buf = [0u8; NUM_CELLS];
+    let mut n_dec = 0usize;
+    for f in cells(s.side_bb(0)) {
+        if spec.moves[f as usize] != NO_MOVE {
+            dec_buf[n_dec] = f;
+            n_dec += 1;
+        }
+    }
+    !spell_hall_feasible_spec(s, spec, &dec_buf[..n_dec], 0, allow_exile, 1)
+}
+
+#[derive(Default)]
+struct RelocSearchMemo {
+    seen_states: HashSet<u128>,
+    failed_leaves: HashSet<u128>,
+}
+
 /// Return a clone of `base` with all singleton terrains in bitmask `mask` (`bit i` = `TerrainKind::ALL[i]`)
 /// removed (`NO_CELL`). Zero-overhead clone when `mask == 0` or `!base.spells_enabled`.
 pub fn clear_mask_state(base: &MinionsState, mask: u8) -> MinionsState {
@@ -1064,6 +1191,8 @@ fn has_valid_reloc_schedule_in(
     if (info.clearable_masks & (1u16 << eff_mask)) == 0 {
         return None;
     }
+    let _terrain_guard = TerrainSolveGuard::enter();
+    let mut memo = RelocSearchMemo::default();
 
     // Build bitboard of uncommitted (`DestCommit::Open`) friendly units that `wit` left stationary.
     let mut open_reloc_mask: Bb = 0;
@@ -1202,6 +1331,7 @@ fn has_valid_reloc_schedule_in(
                     0,
                     open_reloc_mask,
                     allow_exile,
+                    &mut memo,
                 ) {
                     return Some(sched);
                 }
@@ -1227,9 +1357,39 @@ fn search_reloc_perm(
     step_idx: usize,
     open_reloc_mask: Bb,
     allow_exile: bool,
+    memo: &mut RelocSearchMemo,
 ) -> Option<TerrainRelocSchedule> {
     let start_post_reset = base.post_reset_same_turn;
     let start_scores = base.scores;
+
+    if step_idx < perm.len() {
+        let mut rem_kinds_mask = 0u8;
+        for &k in &perm[step_idx..] {
+            rem_kinds_mask |= 1u8 << k.index();
+        }
+        let bh = combat_board_hash(s_cur);
+        let hk = combat_spell_hand_key(s_cur);
+        let sh = combat_spec_hash(wit);
+        let (mut a, mut b) = mix_u128(0xcbf29ce484222325, 0x9e3779b97f4a7c15, bh as u64);
+        (a, b) = mix_u128(a, b, (bh >> 64) as u64);
+        (a, b) = mix_u128(a, b, hk as u64);
+        (a, b) = mix_u128(a, b, (hk >> 64) as u64);
+        (a, b) = mix_u128(a, b, sh as u64);
+        (a, b) = mix_u128(a, b, (sh >> 64) as u64);
+        (a, b) = mix_u128(a, b, open_reloc_mask as u64);
+        (a, b) = mix_u128(a, b, (open_reloc_mask >> 64) as u64);
+        (a, b) = mix_u128(
+            a,
+            b,
+            u64::from(rem_kinds_mask)
+                | (u64::from(cards_cur) << 8)
+                | (u64::from(use_well) << 16),
+        );
+        let state_key = finish_u128(a, b);
+        if !memo.seen_states.insert(state_key) {
+            return None;
+        }
+    }
 
     let mut tracker = init_combat_tracker(s_cur, wit, allow_exile);
     // Replay tracker state only for remaining unexecuted moves/targets of `wit` on `s_cur`.
@@ -1283,10 +1443,28 @@ fn search_reloc_perm(
                 end_state: s_fin,
             });
         }
-        // Complete fallback on the residual `TurnSpec` (tries fast pure-unit, then silent
-        // direct `spell_sat_complete` when combat spells are held, before `turn_actions`).
+        // Complete fallback on the residual `TurnSpec` (cheap SpellHall pre-check, irrelevant-terrain-
+        // stripped leaf memo, fast pure-unit, then pure-first / spell SAT via isolated terrain cache).
         let rem_spec = build_residual_combat_spec(&s_fin, &fc, &tracker);
-        let rem_res = attack_part_combat_only(&s_fin, &rem_spec, allow_exile);
+        if quick_hall_reject_spec(&s_fin, &rem_spec, allow_exile) {
+            return None;
+        }
+        let leaf_bh = stripped_combat_board_hash(&s_fin);
+        let leaf_hk = combat_spell_hand_key(&s_fin);
+        let leaf_sh = combat_spec_hash(&rem_spec);
+        let (mut la, mut lb) = mix_u128(0xcbf29ce484222325, 0x9e3779b97f4a7c15, leaf_bh as u64);
+        (la, lb) = mix_u128(la, lb, (leaf_bh >> 64) as u64);
+        (la, lb) = mix_u128(la, lb, leaf_hk as u64);
+        (la, lb) = mix_u128(la, lb, (leaf_hk >> 64) as u64);
+        (la, lb) = mix_u128(la, lb, leaf_sh as u64);
+        (la, lb) = mix_u128(la, lb, (leaf_sh >> 64) as u64);
+        (la, lb) = mix_u128(la, lb, u64::from(allow_exile));
+        let leaf_key = finish_u128(la, lb);
+        if memo.failed_leaves.contains(&leaf_key) {
+            return None;
+        }
+        let rem_res = attack_part_combat_only_fast(&s_fin, &rem_spec, allow_exile)
+            .or_else(|_| attack_part_combat_only(&s_fin, &rem_spec, allow_exile));
         if let Ok((end_state, rem_acts)) = rem_res {
             let mut all_acts = fin_acts;
             all_acts.extend(rem_acts);
@@ -1316,6 +1494,8 @@ fn search_reloc_perm(
                     end_state,
                 });
             }
+        } else {
+            memo.failed_leaves.insert(leaf_key);
         }
         return None;
     }
@@ -1413,6 +1593,7 @@ fn search_reloc_perm(
                 step_idx + 1,
                 patched_open,
                 allow_exile,
+                memo,
             ) {
                 // Merge original committed moves + deeper relocator-assist patches + this step's
                 // assist patch without overwriting deeper steps' assists (`X2` / Opus `N2`).
@@ -1518,17 +1699,25 @@ fn rotate_query(base: &MinionsState, q: &Query) -> Query {
 pub struct TerrainClearCtx {
     pub base: MinionsState,
     pub info: TerrainClearInfo,
+    /// Active terrains on `base` that can affect combat legality (`relevant_combat_terrain_mask`).
+    pub base_relevant_terrains: u8,
     roots: RefCell<[Option<Rc<Root>>; 16]>,
+    /// Bounded per-turn negative memo for `try_build_static_terrain_plan` keyed on
+    /// `(mask, combat_spec_hash, allow_exile)`.
+    failed_static_specs: RefCell<HashSet<u128>>,
 }
 
 impl TerrainClearCtx {
     /// Create a new cached terrain combat context for canonical turn-start state `base`.
     pub fn new(base: &MinionsState) -> Self {
         let info = TerrainClearInfo::compute(base);
+        let base_relevant_terrains = relevant_combat_terrain_mask(base);
         Self {
             base: base.clone(),
             info,
+            base_relevant_terrains,
             roots: RefCell::new(Default::default()),
+            failed_static_specs: RefCell::new(HashSet::new()),
         }
     }
 
@@ -1637,6 +1826,22 @@ pub fn combat_decide_with_terrain(ctx: &TerrainClearCtx, q: &Query) -> TerrainCo
     }
 }
 
+/// Decide combat legality across ONLY nonzero relevant clearable masks `m != 0` (used by
+/// `verify_complete_combat_spec` after `m = 0` has already been exhaustively ruled out).
+pub fn combat_decide_with_terrain_cleared_only(
+    ctx: &TerrainClearCtx,
+    q: &Query,
+) -> TerrainCombatVerdict {
+    let _terrain_guard = TerrainSolveGuard::enter();
+    if ctx.info.t0_mask == 0
+        || (ctx.info.clearable_masks & !1u16) == 0
+        || ctx.base_relevant_terrains == 0
+    {
+        return TerrainCombatVerdict::Reject(Reason::NoPlan("no relevant clearable terrain"));
+    }
+    try_cleared_masks(ctx, q, Reason::NoPlan("no cleared mask succeeded"), false)
+}
+
 fn try_cleared_masks(
     ctx: &TerrainClearCtx,
     q: &Query,
@@ -1645,8 +1850,21 @@ fn try_cleared_masks(
 ) -> TerrainCombatVerdict {
     let mut saw_undecided = had_undecided;
     let mut last_reason = fallback_reason;
+    let rel = ctx.base_relevant_terrains;
+    if rel == 0 {
+        return if saw_undecided {
+            TerrainCombatVerdict::Undecided(last_reason)
+        } else {
+            TerrainCombatVerdict::Reject(last_reason)
+        };
+    }
 
     for m in ctx.info.sorted_nonzero_clearable_masks() {
+        // Any mask containing an irrelevant terrain bit is strictly dominated by `m & rel`
+        // (either `m = 0` or a cheaper clearable subset already checked earlier).
+        if (m & !rel) != 0 {
+            continue;
+        }
         match static_decide_on_mask(ctx, m, q) {
             Verdict::Accept(plan) => {
                 // CRITICAL `#1621 M2` / Opus `A3`: verify causal clearing/relocation schedule
@@ -1712,7 +1930,7 @@ fn static_decide_on_mask(ctx: &TerrainClearCtx, mask: u8, q: &Query) -> Verdict 
         Verdict::Accept(plan) => {
             if verify_actions_legal(s_m, &plan.actions) {
                 Verdict::Accept(plan)
-            } else if let Some(alt_plan) = try_build_static_terrain_plan(&root, q) {
+            } else if let Some(alt_plan) = try_build_static_terrain_plan(ctx, mask, &root, q) {
                 Verdict::Accept(Box::new(alt_plan))
             } else if has_open || disp_may_help {
                 Verdict::Undecided(Reason::NoPlan("blocked by terrain or blockade"))
@@ -1722,7 +1940,7 @@ fn static_decide_on_mask(ctx: &TerrainClearCtx, mask: u8, q: &Query) -> Verdict 
         }
         Verdict::Reject(r) => Verdict::Reject(r),
         Verdict::Undecided(r) => {
-            if let Some(alt_plan) = try_build_static_terrain_plan(&root, q) {
+            if let Some(alt_plan) = try_build_static_terrain_plan(ctx, mask, &root, q) {
                 Verdict::Accept(Box::new(alt_plan))
             } else if !has_open && !disp_may_help {
                 Verdict::Reject(Reason::NoPlan("blocked by terrain or blockade"))
@@ -1743,7 +1961,12 @@ fn static_terrain_necessary_reject(root: &Root, q: &Query) -> Option<Reason> {
 /// Terrain/blockade-aware witness builder for static `root.base` when `legal::decide` returns
 /// `Undecided` (e.g. a ground unit detouring around a `Flood` hex before `legal.rs::Root::new`
 /// includes terrain obstacles).
-fn try_build_static_terrain_plan(root: &Root, q: &Query) -> Option<Plan> {
+fn try_build_static_terrain_plan(
+    ctx: &TerrainClearCtx,
+    mask: u8,
+    root: &Root,
+    q: &Query,
+) -> Option<Plan> {
     let s = &root.base;
     let me = s.side;
     let mut stay_enemies: Bb = 0;
@@ -1815,8 +2038,32 @@ fn try_build_static_terrain_plan(root: &Root, q: &Query) -> Option<Plan> {
         }
     }
 
-    let (end, actions) = attack_part_combat_only(s, &spec, q.allow_exile).ok()?;
+    if quick_hall_reject_spec(s, &spec, q.allow_exile) {
+        return None;
+    }
+    let sh = combat_spec_hash(&spec);
+    let (mut ka, mut kb) = mix_u128(0xcbf29ce484222325, 0x9e3779b97f4a7c15, sh as u64);
+    (ka, kb) = mix_u128(ka, kb, (sh >> 64) as u64);
+    (ka, kb) = mix_u128(ka, kb, u64::from(mask) | (u64::from(q.allow_exile) << 8));
+    let memo_key = finish_u128(ka, kb);
+    if ctx.failed_static_specs.borrow().contains(&memo_key) {
+        return None;
+    }
+
+    let Ok((end, actions)) = attack_part_combat_only_fast(s, &spec, q.allow_exile)
+        .or_else(|_| attack_part_combat_only(s, &spec, q.allow_exile))
+    else {
+        let mut cache = ctx.failed_static_specs.borrow_mut();
+        if cache.len() < 2048 {
+            cache.insert(memo_key);
+        }
+        return None;
+    };
     if !verify_actions_legal(s, &actions) {
+        let mut cache = ctx.failed_static_specs.borrow_mut();
+        if cache.len() < 2048 {
+            cache.insert(memo_key);
+        }
         return None;
     }
     let won = end.winner != 0
@@ -2075,10 +2322,11 @@ mod tests {
 
     use super::{
         apply_end_durations_and_settlement, clear_mask_state, combat_decide_with_terrain,
-        end_terrain_topo_sort, has_valid_reloc_schedule, plan_end_durations_order,
-        realize_combat_with_cspell, select_terrain_sources_on_state,
-        static_terrain_necessary_reject, verify_actions_legal, EndTerrainStep, TerrainClearCtx,
-        TerrainClearInfo, TerrainCombatVerdict,
+        combat_decide_with_terrain_cleared_only, end_terrain_topo_sort, has_valid_reloc_schedule,
+        plan_end_durations_order, realize_combat_with_cspell, relevant_combat_terrain_mask,
+        select_terrain_sources_on_state, static_terrain_necessary_reject, verify_actions_legal,
+        EndTerrainStep, TerrainClearCtx, TerrainClearInfo, TerrainCombatVerdict,
+        TerrainSolveGuard,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
     use crate::game::{
@@ -2087,6 +2335,10 @@ mod tests {
     use crate::legal::{DestCommit, Fate, Query};
     use crate::map::{dist, idx, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::pcb::{pcb_enumerate_pareto, PcbCtx};
+    use crate::sat::{
+        clear_sat_lru_caches, main_pure_sat_cache_contains, main_spell_sat_cache_contains,
+        pure_sat_complete, sat_solver_builds, spell_sat_complete,
+    };
     use crate::spells::{
         DurCast, SpellId, SpellState, TerrainOp, FULL_46_SPELL_MASK, TERRAIN_OP_NATIVE,
         TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM, WAVE3_SPELL_MASK,
@@ -3431,5 +3683,133 @@ mod tests {
                 }
             )
         }));
+    }
+
+    /// Verify `TERRAIN_SPELL_SAT_CACHE` / `TERRAIN_PURE_SAT_CACHE` isolation: probing >32 distinct
+    /// modified post-terrain boards inside `TerrainSolveGuard` NEVER evicts the turn's root
+    /// `SPELL_SAT_CACHE` or `PURE_SAT_CACHE` entries, and read-through reuses root entries with
+    /// zero extra CaDiCaL builds.
+    #[test]
+    fn terrain_sat_cache_isolation_never_evicts_main_root() {
+        clear_sat_lru_caches();
+        let mut s_root = make_w3_state(
+            FULL_46_SPELL_MASK,
+            &[(SpellId::Fester, 1), (SpellId::Normalize, 1)],
+            2,
+            0,
+        );
+        place(&mut s_root, 0, Unit::NECROMANCER, idx(0, 0));
+        place(&mut s_root, 0, Unit::ZOMBIE, idx(2, 2));
+        place(&mut s_root, 1, Unit::NECROMANCER, idx(7, 7));
+        place(&mut s_root, 1, Unit::ZOMBIE, idx(3, 2));
+
+        let _ = spell_sat_complete(&s_root, &[], true);
+        let _ = pure_sat_complete(&s_root, &[], true);
+        assert!(main_spell_sat_cache_contains(&s_root, true));
+        assert!(main_pure_sat_cache_contains(&s_root, true));
+
+        // Probe 40 distinct modified boards (> SAT_LRU_CAP=32) inside `TerrainSolveGuard`.
+        {
+            let _tg = TerrainSolveGuard::enter();
+            let builds_root_before = sat_solver_builds();
+            let _ = spell_sat_complete(&s_root, &[], true);
+            let _ = pure_sat_complete(&s_root, &[], true);
+            assert_eq!(
+                sat_solver_builds(),
+                builds_root_before,
+                "read-through hit on root must construct 0 CaDiCaL solvers"
+            );
+
+            let mut probed = 0usize;
+            for c in 0..NUM_CELLS as u8 {
+                if s_root.cells[c as usize] != 0 || has(s_root.water | s_root.graveyards, c) {
+                    continue;
+                }
+                let mut s_mod = s_root.clone();
+                set_terrain(&mut s_mod, TerrainKind::Flood, c);
+                let _ = spell_sat_complete(&s_mod, &[], true);
+                let _ = pure_sat_complete(&s_mod, &[], true);
+                probed += 1;
+                if probed >= 40 {
+                    break;
+                }
+            }
+            assert!(probed >= 40);
+        }
+
+        assert!(
+            main_spell_sat_cache_contains(&s_root, true),
+            "terrain_solve must never evict main SPELL_SAT_CACHE root"
+        );
+        assert!(
+            main_pure_sat_cache_contains(&s_root, true),
+            "terrain_solve must never evict main PURE_SAT_CACHE root"
+        );
+        let builds_after = sat_solver_builds();
+        let _ = spell_sat_complete(&s_root, &[], true);
+        let _ = pure_sat_complete(&s_root, &[], true);
+        assert_eq!(
+            sat_solver_builds(),
+            builds_after,
+            "main root solvers must still hit with 0 rebuilds after 40 terrain probes"
+        );
+    }
+
+    /// Verify `relevant_combat_terrain_mask` filters out distant/allowed terrains and
+    /// `combat_decide_with_terrain_cleared_only` accepts clearing a relevant blocking terrain.
+    #[test]
+    fn relevant_terrain_mask_and_cleared_only_exact() {
+        let mut s = make_w3_state(
+            WAVE3_SPELL_MASK,
+            &[(SpellId::Normalize, 1)],
+            0,
+            0,
+        );
+        let n0 = idx(0, 0);
+        let u0 = idx(2, 2);
+        let h_block = idx(3, 2);
+        let h_far = idx(9, 9);
+        let n1 = idx(7, 7);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 0, Unit::ZOMBIE, u0); // speed 1, non-flying -> blocked by Flood at h_block
+        place(&mut s, 1, Unit::NECROMANCER, n1);
+        set_terrain(&mut s, TerrainKind::Flood, h_block);
+        set_terrain(&mut s, TerrainKind::Firestorm, h_far);
+
+        let rel = relevant_combat_terrain_mask(&s);
+        assert_eq!(
+            rel,
+            1u8 << TerrainKind::Flood.index(),
+            "only reachable blocking Flood should be relevant, not distant Firestorm"
+        );
+
+        let ctx = TerrainClearCtx::new(&s);
+        assert_eq!(ctx.base_relevant_terrains, rel);
+        let root0 = ctx.root_for_mask(0);
+        let mut dest = vec![DestCommit::Open; root0.friends.len()];
+        for (fi, f) in root0.friends.iter().enumerate() {
+            if f.cell == u0 {
+                dest[fi] = DestCommit::At(h_block);
+            }
+        }
+        let q = Query {
+            fate: vec![Fate::Stay; root0.enemies.len()],
+            dest,
+            allow_exile: false,
+        };
+        match combat_decide_with_terrain_cleared_only(&ctx, &q) {
+            TerrainCombatVerdict::Accept {
+                mask,
+                schedule: Some(_),
+                ..
+            } => {
+                assert_eq!(mask, 1u8 << TerrainKind::Flood.index());
+            }
+            other => panic!("expected Accept with cleared Flood schedule, got {other:?}"),
+        }
+
+        // Remove Flood -> only distant Firestorm remains -> relevant mask must be 0.
+        let s_no_flood = clear_mask_state(&s, 1u8 << TerrainKind::Flood.index());
+        assert_eq!(relevant_combat_terrain_mask(&s_no_flood), 0);
     }
 }
