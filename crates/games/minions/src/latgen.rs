@@ -51,7 +51,7 @@ use std::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
+use std::thread::{self, panicking};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, ensure, Result};
@@ -3483,7 +3483,7 @@ impl Drop for RootedWorkerGuard<'_, '_> {
         let held = drain_held_rooted_keys(&mut self.wk.twin);
         self.pool.dec_left_by(held);
         if self.armed {
-            if thread::panicking() {
+            if panicking() {
                 eprintln!("rooted worker {} panicked; aborting rooted pool", self.wid);
             }
             self.pool.abort();
@@ -4705,8 +4705,8 @@ impl Worker<'_> {
     }
 
     /// True when T1 generation should stop immediately without waiting for in-flight turns to
-    /// finish (or emitting partial records): either an explicit abort fired, or `stop` / `target_t1`
-    /// triggered while full-game draining is not requested.
+    /// finish (or emitting partial records): either an explicit abort fired, or `stop` triggered
+    /// while full-game draining is not requested.
     #[inline]
     fn should_stop_t1_now(&self) -> bool {
         if self.abort.is_some_and(|a| a.load(Relaxed)) {
@@ -4715,19 +4715,7 @@ impl Worker<'_> {
         if !self.in_t1_run || self.want_drain() {
             return false;
         }
-        if self.stop.as_deref().is_some_and(|s| s.load(Relaxed)) {
-            return true;
-        }
-        if self.cfg.target_t1 > 0
-            && !self.cfg.deep_game
-            && t1_quota_progress(self.cfg, self.c) >= self.cfg.target_t1
-        {
-            if let Some(s) = self.stop.as_deref() {
-                s.store(true, Relaxed);
-            }
-            return true;
-        }
-        false
+        self.stop.as_deref().is_some_and(|s| s.load(Relaxed))
     }
 
     fn advance(&mut self, task: &mut Task) -> Result<Next> {
@@ -11476,7 +11464,7 @@ fn first_turn_only() -> bool {
 mod tests {
     use std::collections::HashSet;
     use std::env::{self, var as env_var};
-    use std::fs::{self, create_dir_all, read as fs_read, read_to_string, write as fs_write};
+    use std::fs::{self, create_dir_all, read as fs_read, read_dir, read_to_string, write as fs_write};
     use std::io::Write;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::{Path, PathBuf};
@@ -11807,8 +11795,8 @@ mod tests {
         cfg1.chunk_records = 2;
         let t1_dir = cfg1.out.join("t1");
         let t2_dir = cfg1.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(cfg1.out.join("t1e")).unwrap();
         let c1 = GenCounters::default();
         let mut wk = make_worker(&cfg1, 6, false, 0, &t1_dir, &t2_dir, &c1);
@@ -11959,8 +11947,8 @@ mod tests {
         // Direct check on `next_rooted` and `anchor_task` propagation of `spawn_inherit_buy_eval`.
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         let c = GenCounters::default();
         let start = StepState::begin(&MinionsState::with_bid(3), 77);
         let q = Mutex::new(vec![(
@@ -12037,8 +12025,8 @@ mod tests {
         cfg.t1.backup_p = 16.0;
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         let c = GenCounters::default();
         let start = StepState::begin(&MinionsState::with_bid(3), 77);
         let pool = RootedPool::new(
@@ -12168,8 +12156,8 @@ mod tests {
         cfg.rooted.inflight = 1;
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
 
         let start = StepState::begin(&MinionsState::with_bid(3), 91);
         let stage = start.stage;
@@ -12275,8 +12263,8 @@ mod tests {
         cfg.rooted.inflight = 1;
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
 
         let stage = start.stage;
         // Single turn-start group of 8 keys so 1 worker pops the entire group (`q_len == 0`,
@@ -12385,7 +12373,7 @@ mod tests {
         generate(&cfg2, eval).unwrap();
         // Verify every T1 chunk file has exact header + whole-record byte length (0 truncated records).
         let mut total_t1_recs = 0usize;
-        for entry in fs::read_dir(td2.path().join("t1")).unwrap() {
+        for entry in read_dir(td2.path().join("t1")).unwrap() {
             let p = entry.unwrap().path();
             if p.extension().is_some_and(|e| e == "bin") {
                 let bytes = fs_read(&p).unwrap();
@@ -12407,7 +12395,7 @@ mod tests {
         );
         // Verify Rooted T2 ran cleanly after early T1 stop and emitted whole t2 records.
         let mut total_t2_recs = 0usize;
-        for entry in fs::read_dir(td2.path().join("t2")).unwrap() {
+        for entry in read_dir(td2.path().join("t2")).unwrap() {
             let p = entry.unwrap().path();
             if p.extension().is_some_and(|e| e == "bin") {
                 let bytes = fs_read(&p).unwrap();
@@ -12438,8 +12426,8 @@ mod tests {
         cfg.energy_min_visits = 0;
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(cfg.out.join("t1e")).unwrap();
 
         let st = StepState::begin(&MinionsState::with_bid(3), 777);
@@ -12561,8 +12549,8 @@ mod tests {
         cfg.t2_backfill = 8;
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(cfg.out.join("t1e")).unwrap();
         fs::create_dir_all(cfg.out.join("t2b")).unwrap();
         let c = GenCounters::default();
@@ -12582,8 +12570,8 @@ mod tests {
         let cfg = base_cfg(td.path().to_path_buf());
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(cfg.out.join("t1e")).unwrap();
         let c = GenCounters::default();
         let mut wk = make_worker(&cfg, 3, false, 0, &t1_dir, &t2_dir, &c);
@@ -12702,8 +12690,8 @@ mod tests {
         cfg.t1.pw_c = 4.0;
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(cfg.out.join("t1e")).unwrap();
 
         let rooted_q: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
@@ -12969,8 +12957,8 @@ mod tests {
 
         let t1_dir = cfg.out.join("t1");
         let t2_dir = cfg.out.join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(cfg.out.join("t1e")).unwrap();
 
         let c = Arc::new(GenCounters::default());
@@ -13500,8 +13488,8 @@ mod tests {
         cfg.drain_games = true;
         let t1_dir = td.path().join("t1");
         let t2_dir = td.path().join("t2");
-        fs::create_dir_all(&t1_dir).unwrap();
-        fs::create_dir_all(&t2_dir).unwrap();
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(td.path().join("t1e")).unwrap();
 
         let c = GenCounters::default();
