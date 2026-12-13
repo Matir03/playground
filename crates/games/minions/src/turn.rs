@@ -75,11 +75,12 @@ use crate::game::encode_cell;
 use crate::game::{
     byte_mask, Minions, MinionsMove, MinionsState, ATTACKED, MAX_CYCLE, PHASE_ATTACK, PHASE_SPAWN,
 };
+use crate::direct_spell_dp::spell_combat_complete;
 use crate::map::{cell_name, dist, rot, NO_CELL, NUM_CELLS};
 use crate::pcb::{pcb_enumerate_pareto, pcb_realize_to_moves, PcbCtx, PcbRealization};
 use crate::sat::{
     enumerate_combat_pareto, has_cached_spell_sat, has_combat_spells, populate_combat_spell_spec,
-    pure_sat_complete, spell_sat_complete, verify as sat_verify, Fix, SatResult,
+    pure_sat_complete, verify as sat_verify, Fix, SatResult,
 };
 use crate::spells::{
     DurCast, EnemyDisp, PhiEval, SpellId, SpellTurnSpec, TerrainOp, MAX_DUR_CASTS,
@@ -1975,7 +1976,7 @@ fn realize_combat_with_spells_sat(
         }
     }
 
-    if let SatResult::Witness(w, order) = spell_sat_complete(base, &fixes, allow_exile) {
+    if let SatResult::Witness(w, order) = spell_combat_complete(base, &fixes, allow_exile) {
         if sat_verify(base, &w, &order).is_ok() {
             let mut s = base.clone();
             let mut acts = Vec::with_capacity(order.len() + 1);

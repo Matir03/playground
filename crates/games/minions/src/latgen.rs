@@ -61,6 +61,7 @@ use serde_json::{from_slice, json, to_vec, Value};
 
 use crate::bitboard::Bb;
 use crate::cdf::CdfHead;
+use crate::direct_spell_dp::direct_spell_dp_stats;
 use crate::game::{
     match_equity_even, match_equity_slope, Minions, MinionsState, BID_MAX, BID_MIN,
     LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3, STATE_BYTES_V5,
@@ -10186,6 +10187,18 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                         100.0 * ih[1] as f64 / ns_all.max(1) as f64,
                         ih[2]
                     );
+                    let (dp_w, dp_r, dp_e) = direct_spell_dp_stats();
+                    if dp_w + dp_r + dp_e > 0 {
+                        let dp_tot = (dp_w + dp_r + dp_e).max(1) as f64;
+                        eprintln!(
+                            "    direct_spell_dp: {} witness, {} refuted, {} escalate ({:.1}% direct, {:.1}% escalate)",
+                            dp_w,
+                            dp_r,
+                            dp_e,
+                            100.0 * (dp_w + dp_r) as f64 / dp_tot,
+                            100.0 * dp_e as f64 / dp_tot
+                        );
+                    }
                 }
                 let rp: Vec<f64> = crate::lattice_ort::RUN_PROF
                     .iter()

@@ -25,6 +25,7 @@ pub mod cdf;
 pub mod cheap;
 pub mod clock;
 pub(crate) mod combine;
+pub mod direct_spell_dp;
 pub mod eval;
 pub mod game;
 pub mod genpos;
