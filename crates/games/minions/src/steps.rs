@@ -68,8 +68,7 @@ use crate::steps::cand_log::{
     RELAXED as CL_RELAXED,
 };
 use crate::direct_spell_dp::{
-    direct_spell_dp_enabled, spell_combat_complete, spell_combat_complete_with_disp,
-    try_solve_direct, DirectResult,
+    direct_spell_dp_enabled, spell_combat_complete_with_disp, try_solve_direct, DirectResult,
 };
 use crate::map::{cell_name, dist, rot, NECRO_START, NO_CELL, NUM_CELLS};
 use crate::pcb::{
@@ -4758,19 +4757,20 @@ impl StepState {
                                     undec_bucket = 0;
                                 } else {
                                     // Sound across clearable terrains too: if no clearable terrain can
-                                    // affect combat (`rel_clearable == 0`), or even removing ALL relevant
-                                    // clearable terrains for free (`s_relaxed`) is still SAT-Refuted,
-                                    // then NO terrain-clearing mask can realize `fixes`!
-                                    let rel_clearable = if clearable_masks <= 1 {
-                                        0u8
+                                    // affect combat (`rel_clearable == 0`), or even removing ALL clearable
+                                    // terrains for free (`s_relaxed`) is still refuted (including across
+                                    // displacements via `rel_disp_ex || relaxed_disp_clear`), then NO
+                                    // terrain-clearing mask can realize `fixes`!
+                                    let (clearable_union, rel_clearable) = if clearable_masks <= 1 {
+                                        (0u8, 0u8)
                                     } else {
-                                        let mut clearable_union = 0u8;
+                                        let mut union = 0u8;
                                         for m in 1u8..16u8 {
                                             if (clearable_masks & (1u16 << m)) != 0 {
-                                                clearable_union |= m;
+                                                union |= m;
                                             }
                                         }
-                                        relevant_combat_terrain_mask(&self.base) & clearable_union
+                                        (union, relevant_combat_terrain_mask(&self.base) & union)
                                     };
                                     if rel_clearable == 0 {
                                         if let Some(sound_core) = finalize_sound_refute_core(
@@ -4788,42 +4788,71 @@ impl StepState {
                                         return None;
                                     }
                                     let _tg = TerrainSolveGuard::enter();
-                                    let s_relaxed = clear_mask_state(&self.base, rel_clearable);
-                                    let relaxed_disp_clear = !has_disp_spells(&s_relaxed)
-                                        || !disp_tier2_may_help_spec(
-                                            &s_relaxed,
-                                            &self.spec,
-                                            &self.enemies[..n_fated],
-                                            moved,
-                                            self.allow_exile,
-                                        );
+                                    let s_relaxed = clear_mask_state(&self.base, clearable_union);
                                     let relaxed_necro_clear = !cells(open_enemies).any(|e| {
                                         s_relaxed.piece_at(e).is_some_and(|(sd, u)| {
                                             s_relaxed.stats_for(sd, u).necromancer
                                         }) && can_possibly_kill_necro_spells(&s_relaxed, e as usize)
                                     });
-                                    if relaxed_disp_clear && relaxed_necro_clear {
-                                        if let SatResult::Refuted(core_relaxed) =
-                                            spell_combat_complete(
+                                    if relaxed_necro_clear {
+                                        let relaxed_disp_clear = !has_disp_spells(&s_relaxed)
+                                            || !disp_tier2_may_help_spec(
+                                                &s_relaxed,
+                                                &self.spec,
+                                                &self.enemies[..n_fated],
+                                                moved,
+                                                self.allow_exile,
+                                            );
+                                        let (res_rel, rel_disp_ex) = if relaxed_disp_clear {
+                                            spell_combat_complete_with_disp(
                                                 &s_relaxed,
                                                 &fixes,
                                                 self.allow_exile,
                                             )
-                                        {
-                                            let merged = merge_fix_cores(core_base, core_relaxed);
-                                            if let Some(sound_core) = finalize_sound_refute_core(
-                                                &self.base,
-                                                Some(&s_relaxed),
-                                                merged,
+                                        } else if direct_spell_dp_enabled() {
+                                            match try_solve_direct(
+                                                &s_relaxed,
                                                 &fixes,
-                                                &self.enemies[..n_fated],
-                                                &self.spec,
                                                 self.allow_exile,
                                             ) {
-                                                set_refute_core(sound_core);
+                                                DirectResult::Refuted(core) => {
+                                                    (SatResult::Refuted(core), true)
+                                                }
+                                                DirectResult::Witness(_, _)
+                                                | DirectResult::EscalateToSat => {
+                                                    (SatResult::Unknown, false)
+                                                }
                                             }
-                                            tally_add(TALLY_LAZY + 2, 1);
-                                            return None;
+                                        } else {
+                                            (SatResult::Unknown, false)
+                                        };
+                                        if let SatResult::Refuted(core_relaxed) = res_rel {
+                                            if rel_disp_ex || relaxed_disp_clear {
+                                                // Only project a smaller core when `relaxed_disp_clear`
+                                                // holds; when `!relaxed_disp_clear` and `rel_disp_ex`
+                                                // justified the refute on full `fixes`, skip core
+                                                // projection so `lattice.rs` records the 100%-sound
+                                                // full `nd.key` nogood.
+                                                if relaxed_disp_clear {
+                                                    let merged =
+                                                        merge_fix_cores(core_base, core_relaxed);
+                                                    if let Some(sound_core) =
+                                                        finalize_sound_refute_core(
+                                                            &self.base,
+                                                            Some(&s_relaxed),
+                                                            merged,
+                                                            &fixes,
+                                                            &self.enemies[..n_fated],
+                                                            &self.spec,
+                                                            self.allow_exile,
+                                                        )
+                                                    {
+                                                        set_refute_core(sound_core);
+                                                    }
+                                                }
+                                                tally_add(TALLY_LAZY + 2, 1);
+                                                return None;
+                                            }
                                         }
                                     }
                                     undec_bucket = 1;
@@ -8391,6 +8420,7 @@ impl StepState {
                     .is_some_and(|(sd, u)| self.base.stats_for(sd, u).necromancer)
         });
         let mut sat_refuted = false;
+        let mut sat_disp_exhausted = false;
         if !enemy_necro_kill {
             let mut fixes: Vec<Fix> =
                 Vec::with_capacity((enemies_bb | friends_bb).count_ones() as usize);
@@ -8407,10 +8437,18 @@ impl StepState {
                 };
                 fixes.push(Fix::Move { cell: f, k });
             }
-            let sat_res = if has_spells {
-                spell_combat_complete(&self.base, &fixes, allow_exile)
+            let (sat_res, disp_ex) = if has_spells {
+                spell_combat_complete_with_disp(&self.base, &fixes, allow_exile)
+            } else if self.base.spells_enabled && direct_spell_dp_enabled() {
+                match try_solve_direct(&self.base, &fixes, allow_exile) {
+                    DirectResult::Witness(w, order) => (SatResult::Witness(w, order), false),
+                    DirectResult::Refuted(core) => (SatResult::Refuted(core), true),
+                    DirectResult::EscalateToSat => {
+                        (pure_sat_complete(&self.base, &fixes, allow_exile), false)
+                    }
+                }
             } else {
-                pure_sat_complete(&self.base, &fixes, allow_exile)
+                (pure_sat_complete(&self.base, &fixes, allow_exile), false)
             };
             match sat_res {
                 SatResult::Witness(w, order) => {
@@ -8420,6 +8458,7 @@ impl StepState {
                 }
                 SatResult::Refuted(_) if !has_sat_unencoded_midturn_state(&self.base) => {
                     sat_refuted = true;
+                    sat_disp_exhausted = disp_ex;
                 }
                 SatResult::Refuted(_) | SatResult::Unknown => {}
             }
@@ -8427,15 +8466,16 @@ impl StepState {
 
         // 3. Complete non-Pareto fallback:
         //    - If SAT proved UNSAT on a non-necro-kill query, only `disp_tier3_search` (via
-        //      `legal_check_exile`, gated on `disp_tier2_may_help_spec`) or fast pure-unit replay
-        //      under `has_w5_trigger` can add extra realizations beyond `TurnSat`.
+        //      `legal_check_exile`, gated on `!sat_disp_exhausted && disp_tier2_may_help_spec`)
+        //      or fast pure-unit replay under `has_w5_trigger` can add extra realizations beyond
+        //      `TurnSat`.
         //    - Otherwise (`!sat_refuted || enemy_necro_kill`), run full non-Pareto fallback.
         if sat_refuted && !enemy_necro_kill {
             if has_w5_trigger && attack_part_combat_only_fast(&self.base, &fc_spec, allow_exile).is_ok()
             {
                 return Some(fc_spec);
             }
-            if has_disp_spells(&self.base) {
+            if !sat_disp_exhausted && has_disp_spells(&self.base) {
                 let fated: Vec<u8> = cells(enemies_bb).collect();
                 let moved: Vec<u8> = cells(friends_bb).collect();
                 if disp_tier2_may_help_spec(&self.base, &fc_spec, &fated, &moved, allow_exile) {
@@ -8793,8 +8833,7 @@ impl StepState {
                                 handled = true;
                             }
                             SatResult::Refuted(_)
-                                if clearable_masks <= 1
-                                    && !has_sat_unencoded_midturn_state(&self.base)
+                                if !has_sat_unencoded_midturn_state(&self.base)
                                     && !cells(open).any(|oe| {
                                         self.base.piece_at(oe).is_some_and(|(sd, u)| {
                                             self.base.stats_for(sd, u).necromancer
@@ -8813,8 +8852,68 @@ impl StepState {
                                             allow_exile,
                                         )) =>
                             {
-                                lg.add(v, CL_EXACT_NO);
-                                handled = true;
+                                let (clearable_union, rel_clearable) = if clearable_masks <= 1 {
+                                    (0u8, 0u8)
+                                } else {
+                                    let mut union = 0u8;
+                                    for m in 1u8..16u8 {
+                                        if (clearable_masks & (1u16 << m)) != 0 {
+                                            union |= m;
+                                        }
+                                    }
+                                    (union, relevant_combat_terrain_mask(&self.base) & union)
+                                };
+                                let terrain_refuted = if rel_clearable == 0 {
+                                    true
+                                } else {
+                                    let _tg = TerrainSolveGuard::enter();
+                                    let s_relaxed = clear_mask_state(&self.base, clearable_union);
+                                    let relaxed_necro_clear = !cells(open).any(|oe| {
+                                        s_relaxed.piece_at(oe).is_some_and(|(sd, u)| {
+                                            s_relaxed.stats_for(sd, u).necromancer
+                                        }) && can_possibly_kill_necro_spells(
+                                            &s_relaxed,
+                                            oe as usize,
+                                        )
+                                    });
+                                    if !relaxed_necro_clear {
+                                        false
+                                    } else {
+                                        let relaxed_disp_clear = !has_disp_spells(&s_relaxed)
+                                            || !disp_tier2_may_help_spec(
+                                                &s_relaxed,
+                                                &spec,
+                                                fated_slice,
+                                                &[],
+                                                allow_exile,
+                                            );
+                                        if relaxed_disp_clear {
+                                            matches!(
+                                                spell_combat_complete_with_disp(
+                                                    &s_relaxed,
+                                                    &fixes,
+                                                    allow_exile,
+                                                )
+                                                .0,
+                                                SatResult::Refuted(_)
+                                            )
+                                        } else {
+                                            direct_spell_dp_enabled()
+                                                && matches!(
+                                                    try_solve_direct(
+                                                        &s_relaxed,
+                                                        &fixes,
+                                                        allow_exile,
+                                                    ),
+                                                    DirectResult::Refuted(_)
+                                                )
+                                        }
+                                    }
+                                };
+                                if terrain_refuted {
+                                    lg.add(v, CL_EXACT_NO);
+                                    handled = true;
+                                }
                             }
                             _ => {}
                         }
@@ -11406,8 +11505,23 @@ fn sat_complete_fallback(
         norm.moves[f as usize] = k;
         fixes.push(Fix::Move { cell: f, k });
     }
-    let sat_res = if has_spell_combat_assist(base) {
-        spell_combat_complete(base, &fixes, allow_exile)
+    let has_spells = has_spell_combat_assist(base);
+    if !has_spells && base.spells_enabled && direct_spell_dp_enabled() {
+        match try_solve_direct(base, &fixes, allow_exile) {
+            DirectResult::Witness(_, order) => {
+                if let Some(path) = replay_verified_sat_order(base, &norm, &order, allow_exile) {
+                    exact_cache_put(base, sp, &path);
+                    return Some(path);
+                }
+            }
+            DirectResult::Refuted(_) if !has_sat_unencoded_midturn_state(base) => {
+                return None;
+            }
+            DirectResult::Refuted(_) | DirectResult::EscalateToSat => {}
+        }
+    }
+    let sat_res = if has_spells {
+        spell_combat_complete_with_disp(base, &fixes, allow_exile).0
     } else {
         pure_sat_complete(base, &fixes, allow_exile)
     };
@@ -25781,32 +25895,35 @@ mod spells_wave3456_tests {
         decide_with_terrain_cached, dp_realize_outcome_bounded, exact_cache_has, exact_cache_put,
         exact_complete_exile, extract_combat_plan_spends, has_spell_combat_assist, is_pending,
         known_realizable_status, realize_sequential, relaxed_dp, retreated_orig_bb_for_moves,
-        set_lazy_witness_test_override, side_bb, spell_hall_check_for_direct,
-        spell_hall_feasible_spec, take_refute_core, take_undecided, terrain_clear_masks,
-        tl_exact_sat_fallback_count, tl_finish_moves_fail_count, turn_actions, turn_actions_exile,
-        undec_reason_snapshot, DpOutcome, FastCheck, MoveSpellRelaxedCtx, SpellEvalCtx,
-        SpellHallFail, Stage, StepState, CS_DISP_BASE_CHOICE, CS_DONE_CHOICE,
+        sat_complete_fallback, set_lazy_witness_test_override, side_bb,
+        spell_hall_check_for_direct, spell_hall_feasible_spec, take_refute_core, take_undecided,
+        terrain_clear_masks, tl_exact_sat_fallback_count, tl_finish_moves_fail_count, turn_actions,
+        turn_actions_exile, undec_reason_snapshot, DpOutcome, FastCheck, MoveSpellRelaxedCtx,
+        SpellEvalCtx, SpellHallFail, Stage, StepState, CS_DISP_BASE_CHOICE, CS_DONE_CHOICE,
         CS_NORMALIZE_CHOICE, CS_RELOCATE_BASE_CHOICE, END_DUR_BLOCKADE_CHOICE,
         END_DUR_DONE_CHOICE, END_DUR_DOOM_CHOICE, END_DUR_TERRAIN_BASE_CHOICE,
         END_DUR_W5_BASE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE,
         SETTLE_SKIP_OR_RANDOM_CHOICE, SETTLE_USE_WELL_CHOICE, SPELL_PHASE_S0_ALT_CARD,
         SPELL_PHASE_S1_WELL,
     };
-    use crate::legal::{check_exile_with_end, DestCommit};
+    use crate::direct_spell_dp::{try_solve_direct, DirectResult};
+    use crate::legal::{check_exile_with_end, disp_tier2_may_help_spec, DestCommit};
     use crate::bitboard::{bit, cells, has};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NO_CELL, NUM_CELLS};
     use crate::pcb::{pcb_feasible, pcb_feasible_complete_checked, CAT3_RETREAT};
     use crate::sat::{
-        enumerate_combat_pareto, sat_solver_builds, spell_sat_complete, verify as sat_verify, Fix,
-        SatResult, TurnSat,
+        clear_sat_lru_caches, enumerate_combat_pareto, sat_solver_builds, spell_sat_complete,
+        verify as sat_verify, Fix, SatResult, TurnSat,
     };
     use crate::spells::{
         EnemyDisp, SpellId, SpellState, SpellTurnSpec, UnitDur, BANNER_STICKY, BANNER_TAUNT,
         CAT3_SPELL_MASK, DUR_WING_CLIP, FULL_46_SPELL_MASK, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
         WILD_CARD_MODE_DAMAGE,
     };
-    use crate::terrain_solve::{in_terrain_solve, TerrainCombatVerdict};
+    use crate::terrain_solve::{
+        clear_mask_state, in_terrain_solve, relevant_combat_terrain_mask, TerrainCombatVerdict,
+    };
     use crate::turn::{
         attack_part_combat_only, move_dest_opt, offset_index, realize_attack, TurnSpec, MOVE_DEST,
         MOVE_EXILE, MOVE_OFF, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
@@ -29525,6 +29642,233 @@ mod spells_wave3456_tests {
             tl_exact_sat_fallback_count(),
             sat_sp0,
             "direct_spell_dp in exact_complete_exile must realize Fester kill with sat_fallback == 0!"
+        );
+    }
+
+    /// Regression for Wave-8 Fix (2) (`#323`, `#324`):
+    /// (a) A board with clearable terrain + displacement spells where `disp_tier2_may_help_spec` is
+    ///     `true` on `s_relaxed` (`!relaxed_disp_clear`) AND `direct_spell_dp` proves `RefutedFull`
+    ///     (`rel_disp_ex == true`) on `s_relaxed` MUST be immediately refuted by
+    ///     `resolve_witness_with_end` (NOT dumped into `UNDECIDED` / `terrain_relaxed`), and MUST
+    ///     skip smaller-core projection (`take_refute_core() == None`) so `lattice.rs` records the
+    ///     100%-sound full `nd.key` nogood.
+    /// (b) Flipping the out-of-reach finisher back into displacement reach on the SAME board MUST
+    ///     still be realizable (proving no unsound over-projected nogood).
+    #[test]
+    fn wave8_terrain_relaxed_disp_exhausted_refutes_and_nogood_is_sound() {
+        let mut s = full46_board(
+            4,
+            0,
+            &[SpellId::Normalize, SpellId::Stumble, SpellId::Fester],
+            true,
+        );
+        s.cells[idx(4, 4) as usize] = 0;
+        let enec = idx(9, 9);
+        let f_z = idx(3, 2); // Skeleton (atk 5, spd 1): can only attack ONE target per turn!
+        let f_fin = idx(4, 2); // Skeleton (atk 5, spd 1): adj to (3,3) if Stay, out of reach if moved to (5,2)
+        let c_eq = idx(3, 3); // Clearable Earthquake (requires speed >= 2) blocking Zombie (spd 1) disp (3,4) -> (3,3)
+        let e_kill = idx(3, 4); // Zombie (non-flying, spd 1, def 1 + Protection = def 4, dmg 1 -> needs 3 dmg; Stumble-eligible!)
+        let e_kill2 = idx(2, 2); // Zombie (def 1 + Protection = def 4, dmg 1 -> needs 3 dmg), adj to f_z=(3,2)
+        s.cells[enec as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[f_z as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[f_fin as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[e_kill as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[e_kill2 as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.set_damage_on(e_kill, 1);
+        s.set_damage_on(e_kill2, 1);
+        {
+            let est = s.stats_for(1, Unit::ZOMBIE);
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.unit_durs[e_kill as usize].apply_spell(&est, SpellId::Protection);
+            sp.unit_durs[e_kill2 as usize].apply_spell(&est, SpellId::Protection);
+            sp.has_any_dur = true;
+            sp.terrains[TerrainKind::Earthquake.index()] = c_eq;
+        }
+        // Surround `e_kill=(3,4)` with water on every neighbor except `(3,3)` so ONLY `(3,3)` is a
+        // legal Stumble destination for `e_kill`.
+        for &w in &[idx(2, 4), idx(4, 4), idx(2, 5), idx(3, 5), idx(4, 3)] {
+            s.water |= bit(w);
+        }
+
+        let clearable_masks = terrain_clear_masks(&s);
+        assert!(clearable_masks > 1, "Earthquake + Normalize must be clearable");
+        let rel_clearable = relevant_combat_terrain_mask(&s);
+        assert_ne!(rel_clearable, 0, "Earthquake at (3,3) must be combat-relevant");
+
+        let k_fin_away = offset_index(f_fin, idx(5, 2)).expect("adj offset (4,2)->(5,2)");
+
+        // Query A (infeasible): f_z (Skeleton, atk 5) stays at (3,2), f_fin moves AWAY to (5,2).
+        // `SpellHallBound` PASSES (`5 + 1 = 6 >= 3 + 3`), so execution MUST reach `L4730` + `L4790`
+        // (`s_relaxed`)! Yet `f_z` can strike ONLY ONE of `{e_kill, e_kill2}`, leaving the other
+        // with at most `Fester (1) < 3` even after `Normalize` clears `Earthquake(3,3)` + `Stumble`!
+        let mut st = StepState::begin(&s, 801);
+        st.enemies = [enec, e_kill, e_kill2].into_iter().collect();
+        st.friends = [f_z, f_fin].into_iter().collect();
+        st.spec.targets[enec as usize] = TARGET_STAY;
+        st.spec.targets[e_kill as usize] = TARGET_KILL;
+        st.spec.targets[e_kill2 as usize] = TARGET_KILL;
+        st.spec.moves[f_z as usize] = 0;
+        st.spec.moves[f_fin as usize] = k_fin_away;
+        st.stage = Stage::Moves;
+        st.idx = 2;
+
+        // Precondition 1: `SpellHallBound` MUST pass so `resolve_witness_with_end` reaches `L4790`!
+        assert!(
+            spell_hall_feasible_spec(&s, &st.spec, &[f_z, f_fin], 0, true, clearable_masks),
+            "precondition: SpellHallBound must pass so execution reaches L4730/L4790 s_relaxed path"
+        );
+        // Precondition 2: on `s_relaxed`, `disp_tier2_may_help_spec` MUST be `true`
+        // (`relaxed_disp_clear == false`), AND `try_solve_direct` MUST return `Refuted` (`rel_disp_ex == true`).
+        let s_relaxed = clear_mask_state(&s, 1u8 << TerrainKind::Earthquake.index());
+        assert!(
+            disp_tier2_may_help_spec(
+                &s_relaxed,
+                &st.spec,
+                &[enec, e_kill, e_kill2],
+                &[f_z, f_fin],
+                true,
+            ),
+            "precondition: disp_tier2_may_help_spec must be true on s_relaxed (relaxed_disp_clear == false)"
+        );
+        let fixes = vec![
+            Fix::Fate {
+                cell: enec,
+                t: TARGET_STAY,
+            },
+            Fix::Fate {
+                cell: e_kill,
+                t: TARGET_KILL,
+            },
+            Fix::Fate {
+                cell: e_kill2,
+                t: TARGET_KILL,
+            },
+            Fix::Move { cell: f_z, k: 0 },
+            Fix::Move {
+                cell: f_fin,
+                k: k_fin_away,
+            },
+        ];
+        assert!(
+            matches!(try_solve_direct(&s_relaxed, &fixes, true), DirectResult::Refuted(_)),
+            "precondition: direct_spell_dp must return RefutedFull on s_relaxed"
+        );
+
+        let before = undec_reason_snapshot();
+        let _ = take_undecided();
+        let _ = take_refute_core();
+        let res = st.resolve_witness_with_end();
+        let und = take_undecided();
+        let core = take_refute_core();
+        let after = undec_reason_snapshot();
+
+        assert!(res.is_none(), "infeasible terrain+disp query must return None");
+        assert!(
+            !und,
+            "Wave-8 Fix (2): query refuted via rel_disp_ex on s_relaxed must NOT set UNDECIDED! before={before:?} after={after:?} core={core:?} allow_exile={}",
+            st.allow_exile
+        );
+        assert_eq!(
+            after[1], before[1],
+            "Wave-8 Fix (2): terrain_relaxed UNDEC_REASON[1] must NOT increment! before={before:?} after={after:?}"
+        );
+        assert!(
+            core.is_none(),
+            "Wave-8 Fix (2) SOUNDNESS: when !relaxed_disp_clear and rel_disp_ex justified the refute, must skip core projection (None -> full nd.key nogood), got {core:?}"
+        );
+
+        // Query B (feasible on the SAME board): flip f_fin back to Stay at (4,2) ->
+        // Normalize clears Earthquake(3,3), Stumble moves e_kill (3,4)->(3,3), f_fin (atk 5) kills
+        // e_kill at (3,3) and f_z (atk 5) kills e_kill2 at (2,2)! Proves full-key nogood from
+        // Query A does NOT falsely refute Query B.
+        let mut spec_ok = TurnSpec::empty();
+        spec_ok.targets[enec as usize] = TARGET_STAY;
+        spec_ok.targets[e_kill as usize] = TARGET_KILL;
+        spec_ok.targets[e_kill2 as usize] = TARGET_KILL;
+        spec_ok.moves[f_z as usize] = 0;
+        spec_ok.moves[f_fin as usize] = 0;
+        let st_ok = StepState::begin(&s, 801);
+        assert!(
+            st_ok.verify_complete_combat_spec(&spec_ok, true, false).is_some(),
+            "Query B (f_fin Stay at (4,2) + Normalize + Stumble) MUST be realizable!"
+        );
+    }
+
+    /// Regression for Wave-8 Fix (1b) (`#324`):
+    /// On a `spells_enabled = true` board with ZERO combat/disp spells and ZERO W5 triggers
+    /// (`!has_spell_combat_assist`), both `verify_complete_combat_spec` and `sat_complete_fallback`
+    /// MUST try `direct_spell_dp::try_solve_direct` BEFORE calling `pure_sat_complete`, avoiding
+    /// throwaway C++ `TurnSat` constructions and keeping `sat_fallback == 0`.
+    #[test]
+    fn wave8_zero_combat_spell_verify_and_fallback_avoid_turnsat_builds() {
+        let mut s = full46_board(0, 0, &[], true);
+        s.cells[idx(4, 4) as usize] = 0;
+        let enec = idx(9, 9);
+        let f_ex = idx(2, 2); // Zombie exiled to clear (2,2) or just declared MOVE_EXILE
+        let f_atk = idx(3, 2); // Skeleton (atk 5, spd 1)
+        let e1 = idx(3, 3); // Skeleton (def 2)
+        let e_far = idx(7, 7); // Skeleton (def 2), unreachable
+        s.cells[enec as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[f_ex as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[f_atk as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[e1 as usize] = encode_cell(1, Unit::SKELETON);
+        s.cells[e_far as usize] = encode_cell(1, Unit::SKELETON);
+        assert!(
+            !has_spell_combat_assist(&s),
+            "precondition: 0-combat-spell, 0-disp-spell, 0-W5 board"
+        );
+
+        // Feasible MOVE_EXILE spec: f_ex is exiled, f_atk stays at (3,2) and kills e1 at (3,3).
+        let mut spec_ok = TurnSpec::empty();
+        spec_ok.targets[enec as usize] = TARGET_STAY;
+        spec_ok.targets[e1 as usize] = TARGET_KILL;
+        spec_ok.targets[e_far as usize] = TARGET_STAY;
+        spec_ok.moves[f_ex as usize] = MOVE_EXILE;
+        spec_ok.moves[f_atk as usize] = 0;
+
+        // Infeasible MOVE_EXILE spec (f_atk moves away to (4,2), cannot reach e1 at (3,3);
+        // MOVE_EXILE bypasses step 1b `dp_decide_outcome_bounded` in `verify_complete_combat_spec`!).
+        // Place a staying enemy blocker or use a move-collision spec that passes SpellHallBound:
+        // Move f_atk onto (3,3) (e1) with e1 = TARGET_STAY -> passes SpellHallBound (0 kills!),
+        // fails step 1 fast realizer, skips step 1b due to MOVE_EXILE, hits step 2 direct DP!
+        let mut spec_imp = TurnSpec::empty();
+        spec_imp.targets[enec as usize] = TARGET_STAY;
+        spec_imp.targets[e1 as usize] = TARGET_STAY;
+        spec_imp.targets[e_far as usize] = TARGET_STAY;
+        spec_imp.moves[f_ex as usize] = MOVE_EXILE;
+        spec_imp.moves[f_atk as usize] = offset_index(f_atk, e1).expect("adj offset");
+
+        clear_sat_lru_caches();
+        let builds0 = sat_solver_builds();
+        let fb0 = tl_exact_sat_fallback_count();
+
+        let st = StepState::begin(&s, 802);
+        assert!(
+            st.verify_complete_combat_spec(&spec_ok, true, false).is_some(),
+            "feasible 0-spell MOVE_EXILE spec must verify"
+        );
+        assert!(
+            st.verify_complete_combat_spec(&spec_imp, true, false).is_none(),
+            "infeasible 0-spell MOVE_EXILE collision spec must be rejected"
+        );
+        assert!(
+            sat_complete_fallback(&s, &spec_ok, true).is_some(),
+            "sat_complete_fallback must realize feasible 0-spell spec via direct_spell_dp"
+        );
+        assert!(
+            sat_complete_fallback(&s, &spec_imp, true).is_none(),
+            "sat_complete_fallback must refute infeasible 0-spell spec via direct_spell_dp"
+        );
+
+        assert_eq!(
+            sat_solver_builds(),
+            builds0,
+            "Wave-8 Fix (1b): 0-combat-spell verify_complete_combat_spec & sat_complete_fallback must construct 0 CaDiCaL TurnSat solvers!"
+        );
+        assert_eq!(
+            tl_exact_sat_fallback_count(),
+            fb0,
+            "Wave-8 Fix (1b): direct_spell_dp path in sat_complete_fallback must keep sat_fallback == 0!"
         );
     }
 }

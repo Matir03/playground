@@ -76,8 +76,8 @@ pub(crate) fn sat_solver_builds() -> u64 {
 
 pub(crate) const PURE_SAT_LRU_CAP: usize = 8;
 pub(crate) const SPELL_SAT_LRU_CAP: usize = 8;
-pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 2;
-pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 2;
+pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 4;
+pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 4;
 const PARETO_REUSE_LIMIT: u16 = 256;
 
 /// Dual-lane 64-bit mixer for 128-bit collision-free SAT cache keys (`#135` A4).
@@ -6358,10 +6358,10 @@ mod tests {
             "main SAT LRUs must cap strictly at PURE_SAT_LRU_CAP=8 and SPELL_SAT_LRU_CAP=8"
         );
 
-        // Fill isolated terrain SAT caches beyond their caps (2 and 2) inside TerrainSolveGuard.
+        // Fill isolated terrain SAT caches beyond their caps (4 and 4) inside TerrainSolveGuard.
         {
             let _tg = TerrainSolveGuard::enter();
-            for i in 0..6u8 {
+            for i in 0..8u8 {
                 let mut b = make_board(4, 5);
                 b.spells.as_deref_mut().unwrap().terrains[TerrainKind::Flood.index()] =
                     idx(1 + (i % 6), 6 + (i / 6));
@@ -6369,6 +6369,8 @@ mod tests {
                 let _ = spell_sat_complete(&b, &[], true);
             }
         }
+        assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 4);
+        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 4);
         assert_eq!(
             sat_lru_lens(),
             (
@@ -6377,7 +6379,7 @@ mod tests {
                 TERRAIN_PURE_SAT_LRU_CAP,
                 TERRAIN_SPELL_SAT_LRU_CAP,
             ),
-            "terrain SAT LRUs must cap strictly at 2 and 2 without evicting main LRUs"
+            "terrain SAT LRUs must cap strictly at 4 and 4 without evicting main LRUs"
         );
 
         // Clearing terrain SAT caches drops ONLY terrain entries, preserving main caches intact.
