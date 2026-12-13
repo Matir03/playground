@@ -73,6 +73,27 @@ zero `native_decide`, zero custom axioms).
      - Cold near-leaf ($Q = 1$),
      - Warm mid-tree ($Q = 50$),
      - Hot root ($Q = 2{,}000$).
+
+## Scope & Modeling Boundary
+* **Formally derived / linked to operational step-counted Lean models:**
+  - `T_hall` and `T_r1` are formally upper-bounded against the executable step-counted deciders
+    `SpellTightness.evalSpellHallBound` (`evalSpellHallBound_le_T_hall`) and
+    `SpellTightness.r1PolyDecide` (`r1PolyDecide_le_T_r1`).
+  - Cache-miss counts (`maskMisses ≤ min(Q_terr, 2^t)`, `pcbMisses ≤ M_pcb ≤ Q`), one-shot latch
+    isolation (`execIncQuery_latches_monotone`: `maskCache` never evicts `turnSatInit`), exact-key
+    answer preservation (`memo_cache_soundness`), binary UNSAT-core pruning (`3^(n - |core|)` via
+    `SpellTightness.unsat_core_nogood_sound`), and the `ℕ`/`ℚ` `1/Q` amortization & $\varepsilon$-convergence
+    theorems are formally proved by induction over the executable state machine `execIncStream`.
+* **Parameterized abstract cost definitions (not measured Rust/CaDiCaL wall-clock timings):**
+  - Per-stage cost weights `T_base_setup`, `T_mask`, `T_pcb`, `T_sat_init`, `T_sat_solve`,
+    `T_inc_hit`, and `T_fast_accept_bb` are explicit symbolic cost-model definitions in
+    `AmortizedParams`, not derived from compiled Rust/C++ CaDiCaL instruction counts.
+  - Accordingly, the concrete `board10` numerical operation counts (`board10_stage_op_counts`,
+    `board10_concrete_amortized_bounds`, `board10_exec_stream_concrete_bounds`) are exact
+    instantiations of this symbolic cost model (not empirical engine benchmarks), and their
+    correspondence to `minions-engine` relies on the Rust implementation maintaining isolated,
+    exact-keyed caches (`TERRAIN_*_SAT_CACHE`, `PCB_FEAS_CACHE`, `fast_accept_bb`) and sound
+    `SoundRefutationOracle` nogoods.
 -/
 
 namespace Minions.SpellAmortizedComplexity
@@ -165,6 +186,21 @@ theorem evalSpellHallBound_le_T_hall {U E K : Type} [Fintype U] [Fintype E] [Fin
 /-- Pure-unit uncontested R1 fixpoint DP step count (exact form from `SpellTightness.r1_decoupled_poly_exact`). -/
 def T_r1 (p : AmortizedParams) : ℕ :=
   p.u * p.u + p.u + p.e * (p.u + 1) + 1
+
+/-- Direct linkage to `SpellTightness.r1_decoupled_poly_exact`: the executable
+`r1PolyDecide` step count is bounded by `T_r1 p`. -/
+theorem r1PolyDecide_le_T_r1 {U E : Type} [Fintype U] [Fintype E]
+    [DecidableEq U] [DecidableEq E]
+    (I : R1DecoupledInst U E) (units : List U) (enemies : List E)
+    (hnd : units.Nodup) (hu_all : ∀ u, u ∈ units) (he_all : ∀ e, e ∈ enemies)
+    (p : AmortizedParams) (hu : units.length ≤ p.u) (he : enemies.length ≤ p.e) :
+    (r1PolyDecide I units enemies).2 ≤ T_r1 p := by
+  have hstep := (r1_decoupled_poly_exact I units enemies hnd hu_all he_all).2
+  unfold T_r1
+  have h1 : units.length * units.length ≤ p.u * p.u := Nat.mul_le_mul hu hu
+  have h2 : enemies.length * (units.length + 1) ≤ p.e * (p.u + 1) :=
+    Nat.mul_le_mul he (Nat.add_le_add_right hu 1)
+  omega
 
 /-- Direct pure-Rust R1/R2a/R2b spell-combat solver step bound (zero CaDiCaL construction!),
 explicitly parameterized by `(u, e, k_disp, Δ_disp, k_1a, k_1b, k_1c, k_mw, k_rep, Φ)`. -/
