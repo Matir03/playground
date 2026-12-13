@@ -865,33 +865,34 @@ fn try_solve_direct_inner(
                 );
                 if !b3_helps {
                     // Check 0-disp exact relaxation on fixed targets `T` alone:
-                    // if we already ran with `n_extra_open == 0 && clearable_masks <= 1` and got
-                    // `ExhaustedUnsat`, reuse it directly without re-searching!
-                    let zero_disp_unsat = if n_extra_open == 0 && clearable_masks <= 1 {
-                        matches!(wit_outcome, UnifiedOutcome::ExhaustedUnsat)
-                    } else {
-                        let mut ref_e_fate = [TARGET_STAY; MAX_UNITS];
-                        for ei in 0..q.ne {
-                            ref_e_fate[ei] = q.enemies[ei].fixed_fate.unwrap_or(TARGET_STAY);
-                        }
-                        matches!(
-                            solve_unified_exact(
-                                base,
-                                &prof,
-                                &q,
-                                fixes,
-                                allow_exile,
-                                clearable_masks,
-                                &targets,
-                                m,
-                                n_uns,
-                                &ref_e_fate,
-                                None,
-                                false, // relaxation refutation only (no concrete realization needed!)
-                            ),
-                            UnifiedOutcome::ExhaustedUnsat
-                        )
-                    };
+                    // only reuse `wit_outcome` when ALL fates were fixed (`wit_outcome` sets open
+                    // enemies to `TARGET_STAY`, whereas refutation must leave open enemies free!).
+                    let zero_disp_unsat =
+                        if q.all_fates_fixed && n_extra_open == 0 && clearable_masks <= 1 {
+                            matches!(wit_outcome, UnifiedOutcome::ExhaustedUnsat)
+                        } else {
+                            let mut ref_e_fate = [TARGET_STAY; MAX_UNITS];
+                            for ei in 0..q.ne {
+                                ref_e_fate[ei] = q.enemies[ei].fixed_fate.unwrap_or(TARGET_STAY);
+                            }
+                            matches!(
+                                solve_unified_exact(
+                                    base,
+                                    &prof,
+                                    &q,
+                                    fixes,
+                                    allow_exile,
+                                    clearable_masks,
+                                    &targets,
+                                    m,
+                                    n_uns,
+                                    &ref_e_fate,
+                                    None,
+                                    false, // relaxation refutation: open enemies excluded from stay_enemies_bb!
+                                ),
+                                UnifiedOutcome::ExhaustedUnsat
+                            )
+                        };
 
                     if zero_disp_unsat {
                         if !disp_may_help {
@@ -2582,7 +2583,13 @@ fn solve_unified_exact(
     let mut phi_offset_inf = 0i32;
     let mut stay_enemies_bb: Bb = 0;
     for ei in 0..q.ne {
-        if e_fate[ei] == TARGET_STAY {
+        if try_realize {
+            if e_fate[ei] == TARGET_STAY {
+                stay_enemies_bb |= bit(q.enemies[ei].cell);
+            }
+        } else if q.enemies[ei].fixed_fate == Some(TARGET_STAY) {
+            // For refutation relaxation (`!try_realize`), NEVER block hexes of open enemies
+            // (`fixed_fate == None`) because a valid completion may kill/unsummon them to clear paths!
             stay_enemies_bb |= bit(q.enemies[ei].cell);
         }
     }
@@ -2597,9 +2604,10 @@ fn solve_unified_exact(
         if dr.consume_trap {
             prof.hand_trap = prof.hand_trap.saturating_sub(1);
         }
-        // Vacate `h1`; if displaced enemy is `Stay`, occupy `h_prime` instead.
+        // Vacate `h1`; for refutation (`!try_realize`, `#263`), leave BOTH `h1` and `h_prime`
+        // free so friends passing through `h_prime` before displacement are never falsely pruned!
         stay_enemies_bb &= !bit(dr.h1);
-        if e_fate[dr.disp_ei] == TARGET_STAY {
+        if try_realize && e_fate[dr.disp_ei] == TARGET_STAY {
             stay_enemies_bb |= bit(dr.h_prime);
         }
         for ti in 0..m {
@@ -4679,11 +4687,13 @@ fn prove_1card_disp_unsat(
     n_uns: usize,
 ) -> bool {
     let mut e_fate = [TARGET_STAY; MAX_UNITS];
-    let mut stay_bb: Bb = 0;
+    let mut fixed_stay_bb: Bb = 0;
     for ei in 0..q.ne {
         e_fate[ei] = q.enemies[ei].fixed_fate.unwrap_or(TARGET_STAY);
-        if e_fate[ei] == TARGET_STAY {
-            stay_bb |= bit(q.enemies[ei].cell);
+        // Only FIXED `TARGET_STAY` enemies can block `b_r` during refutation; open enemies
+        // could be killed/unsummoned before displacement to vacate their hex!
+        if q.enemies[ei].fixed_fate == Some(TARGET_STAY) {
+            fixed_stay_bb |= bit(q.enemies[ei].cell);
         }
     }
 
@@ -4725,7 +4735,7 @@ fn prove_1card_disp_unsat(
 
         let est = base.unsticky_stats_at(h1);
         let enter_bb = FULL & !base.blocked_enter_bb_for_stats(&est);
-        let b_r = (REACH_BALL[h1 as usize][1] & !bit(h1)) & enter_bb & !(stay_bb & !bit(h1));
+        let b_r = (REACH_BALL[h1 as usize][1] & !bit(h1)) & enter_bb & !(fixed_stay_bb & !bit(h1));
         for h_prime in cells(b_r) {
             checks += 1;
             if checks > 24 {
@@ -5140,7 +5150,7 @@ mod tests {
     use crate::sat::{verify as sat_verify, Fix, SatResult, TurnSat};
     use crate::spells::{SpellId, FULL_46_SPELL_MASK};
     use crate::turn::{
-        move_dest_opt, offset_index, MOVE_EXILE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+        move_dest_opt, offset_index, MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
     };
     use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable, CAT_SORCERER};
 
@@ -5915,6 +5925,7 @@ mod tests {
         s: &MinionsState,
         base: &MinionsState,
         e_pos: &[u8; NUM_CELLS],
+        f_pos: &[u8; NUM_CELLS],
         fixes: &[Fix],
         depth: usize,
         budget: &mut usize,
@@ -5968,7 +5979,23 @@ mod tests {
                         }
                     }
                 }
-                Fix::Move { .. } | Fix::NotFate { .. } | Fix::NotMove { .. } => {}
+                Fix::Move { cell, k } => {
+                    let expected = if k == NO_MOVE { 0 } else { k };
+                    let expected_dst = if expected == 0 {
+                        cell
+                    } else if let Some(d) = move_dest_opt(cell as usize, expected) {
+                        d as u8
+                    } else {
+                        all_ok = false;
+                        break;
+                    };
+                    let cur_f = f_pos[cell as usize];
+                    if cur_f != expected_dst {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                Fix::NotFate { .. } | Fix::NotMove { .. } => {}
             }
         }
         if all_ok {
@@ -6017,13 +6044,32 @@ mod tests {
                 continue;
             }
             let mut next_epos = *e_pos;
-            if let MinionsMove::CastSpell2 {
-                spell,
-                target,
-                target2,
-            } = mv
-            {
-                if spell.is_cat2a_disp() && (target2 as usize) < NUM_CELLS {
+            let mut next_fpos = *f_pos;
+            match mv {
+                MinionsMove::Move { from, to } => {
+                    for p in &mut next_fpos {
+                        if *p == from {
+                            *p = to;
+                            break;
+                        }
+                    }
+                }
+                MinionsMove::Cycle { len, cells: cyc } => {
+                    let n = (len as usize).min(cyc.len());
+                    for p in &mut next_fpos {
+                        for i in 0..n {
+                            if *p == cyc[i] {
+                                *p = cyc[(i + 1) % n];
+                                break;
+                            }
+                        }
+                    }
+                }
+                MinionsMove::CastSpell2 {
+                    spell,
+                    target,
+                    target2,
+                } if spell.is_cat2a_disp() && (target2 as usize) < NUM_CELLS => {
                     for p in &mut next_epos {
                         if *p == target {
                             *p = target2;
@@ -6031,9 +6077,10 @@ mod tests {
                         }
                     }
                 }
+                _ => {}
             }
             let ns = Minions::apply(s, &mv);
-            if dfs_can_realize_fixes(&ns, base, &next_epos, fixes, depth - 1, budget) {
+            if dfs_can_realize_fixes(&ns, base, &next_epos, &next_fpos, fixes, depth - 1, budget) {
                 return true;
             }
         }
@@ -6159,13 +6206,19 @@ mod tests {
                     DirectResult::Refuted(core) => {
                         dp_ref += 1;
                         let mut e_pos = [NO_CELL; NUM_CELLS];
+                        let mut f_pos = [NO_CELL; NUM_CELLS];
                         for c in 0..NUM_CELLS as u8 {
-                            if s.piece_at(c).is_some_and(|(sd, _)| sd == 1) {
-                                e_pos[c as usize] = c;
+                            if let Some((sd, _)) = s.piece_at(c) {
+                                if sd == 1 {
+                                    e_pos[c as usize] = c;
+                                } else {
+                                    f_pos[c as usize] = c;
+                                }
                             }
                         }
                         let mut budget = 600usize;
-                        let found = dfs_can_realize_fixes(&s, &s, &e_pos, &core, 5, &mut budget);
+                        let found =
+                            dfs_can_realize_fixes(&s, &s, &e_pos, &f_pos, &core, 5, &mut budget);
                         assert!(
                             !found,
                             "case={case}: FALSE REFUTE vs brute-force DFS! core={core:?} fixes={fixes:?} hand={hand_vec:?} mana={mana}"
@@ -6182,6 +6235,346 @@ mod tests {
             100.0 * (dp_wit + dp_ref) as f64 / total as f64
         );
         assert!(dp_wit > 0 && dp_ref > 0);
+    }
+
+    #[test]
+    fn disp_stay_pass_through_hprime_and_single_disp_dfs_220_ground_truth() {
+        let roster = test_w6_roster();
+
+        // 1. Targeted `#263` regression: Runner `f_run` (spd 2, atk 1) at `(3,1)` MUST pass
+        //    through `h_prime = (3,2)` to reach `(4,2)` and kill `e_kill` (1 HP left) at `(5,2)`,
+        //    BEFORE `e_stay` (`TARGET_STAY`, damaged) at `h1 = (3,3)` is Stumbled onto `h_prime = (3,2)`
+        //    so `f_mv` (Grunt) at `(2,3)` can step onto `h1 = (3,3)`!
+        //    All other neighbors of `(3,1)`, `(3,2)`, `(3,3)` are flooded with water.
+        {
+            let mut s = make_base(roster, &[(SpellId::Stumble, 1), (SpellId::Fester, 1)], 1);
+            let n0 = idx(0, 0);
+            let n1 = idx(8, 8);
+            let f_run = idx(3, 1);
+            let h_prime = idx(3, 2);
+            let h1 = idx(3, 3);
+            let f_mv = idx(2, 3);
+            let d_run = idx(4, 2);
+            let e_kill = idx(5, 2);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[f_run as usize] = encode_cell(0, Unit::slot(6)); // Runner spd 2, atk 1
+            s.cells[f_mv as usize] = encode_cell(0, Unit::slot(0)); // Grunt spd 1
+            s.cells[h1 as usize] = encode_cell(1, Unit::slot(0)); // STAY Grunt
+            s.set_damage_on(h1, 1); // pre-damaged so Stumble is immediately legal
+            s.cells[e_kill as usize] = encode_cell(1, Unit::slot(0)); // Grunt def 3
+            s.set_damage_on(e_kill, 2); // 1 HP left!
+            // Flood surrounding hexes so `(3,2)` is the ONLY pass-through hex AND ONLY Stumble dest!
+            for &w in &[
+                idx(2, 1),
+                idx(4, 1),
+                idx(2, 2),
+                idx(4, 3),
+                idx(2, 4),
+                idx(3, 4),
+            ] {
+                s.water |= bit(w);
+            }
+            // Surround `n0` with water so DFS explores the arena cleanly without idle Necro moves.
+            for &nw in &[idx(1, 0), idx(0, 1)] {
+                s.water |= bit(nw);
+            }
+            let k_mv = offset_index(f_mv, h1).unwrap();
+            let fixes = [
+                Fix::Fate {
+                    cell: n1,
+                    t: TARGET_STAY,
+                },
+                Fix::Fate {
+                    cell: h1,
+                    t: TARGET_STAY,
+                },
+                Fix::Fate {
+                    cell: e_kill,
+                    t: TARGET_KILL,
+                },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move {
+                    cell: f_mv,
+                    k: k_mv,
+                },
+            ];
+            // Verify the exact 4-step pass-through-h_prime execution is 100% legal AND found by DFS!
+            let trace = [
+                MinionsMove::Move {
+                    from: f_run,
+                    to: d_run,
+                },
+                MinionsMove::Attack {
+                    from: d_run,
+                    to: e_kill,
+                },
+                MinionsMove::CastSpell2 {
+                    spell: SpellId::Stumble,
+                    target: h1,
+                    target2: h_prime,
+                },
+                MinionsMove::Move {
+                    from: f_mv,
+                    to: h1,
+                },
+            ];
+            let mut sim = s.clone();
+            for &mv in &trace {
+                assert!(Minions::is_legal(&sim, &mv), "trace move illegal: {mv:?}");
+                sim = Minions::apply(&sim, &mv);
+            }
+            assert!(sim.piece_at(e_kill).is_none());
+            assert_eq!(sim.piece_at(h1), Some((0, Unit::slot(0))));
+            assert_eq!(sim.piece_at(h_prime), Some((1, Unit::slot(0))));
+            let mut e_pos = [NO_CELL; NUM_CELLS];
+            let mut f_pos = [NO_CELL; NUM_CELLS];
+            for c in 0..NUM_CELLS as u8 {
+                if let Some((sd, _)) = s.piece_at(c) {
+                    if sd == 1 {
+                        e_pos[c as usize] = c;
+                    } else {
+                        f_pos[c as usize] = c;
+                    }
+                }
+            }
+            let mut budget = 15_000usize;
+            assert!(
+                dfs_can_realize_fixes(&s, &s, &e_pos, &f_pos, &fixes, 4, &mut budget),
+                "ground-truth DFS must find pass-through-h_prime + Stumble(h1->h_prime) + move-onto-h1"
+            );
+            // Direct solver MUST NOT return Refuted!
+            match try_solve_direct(&s, &fixes, false) {
+                DirectResult::Refuted(core) => {
+                    panic!(
+                        "#263 FALSE REFUTE on STAY pass-through-h_prime! h_prime={h_prime} d_run={d_run} core={core:?}"
+                    );
+                }
+                DirectResult::Witness(w, acts) => {
+                    assert!(sat_verify(&s, &w, &acts).is_ok());
+                    assert!(spec_matches_fixes(&w, &fixes));
+                }
+                DirectResult::EscalateToSat => {}
+            }
+        }
+
+        // 2. Targeted open-enemy path-unblock partial-query regression:
+        //    Open enemy `e_open` (1 HP left) at `(3,2)` blocks sole corridor for `f_run` (spd 2, atk 2)
+        //    at `(3,1)` to reach `(3,3)` and kill `e_kill` (2 HP left) at `(3,4)`.
+        //    `f_clr` (atk 1) at `(2,2)` can kill `e_open` so `f_run` walks through `(3,2) -> (3,3)`!
+        //    Partial query fixes ONLY `e_kill = KILL` (leaving `e_open` OPEN) -> MUST NOT Refute!
+        {
+            let mut s = make_base(roster, &[(SpellId::Fester, 1)], 0);
+            let n0 = idx(0, 0);
+            let n1 = idx(8, 8);
+            let f_run = idx(3, 1);
+            let f_clr = idx(2, 2);
+            let e_open = idx(3, 2);
+            let e_kill = idx(3, 4);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[f_run as usize] = encode_cell(0, Unit::slot(6)); // Runner spd 2, atk 1
+            s.cells[f_clr as usize] = encode_cell(0, Unit::slot(0)); // Grunt atk 1
+            s.cells[e_open as usize] = encode_cell(1, Unit::slot(0)); // Grunt def 3
+            s.set_damage_on(e_open, 2); // 1 HP left!
+            s.cells[e_kill as usize] = encode_cell(1, Unit::slot(0)); // Grunt def 3
+            s.set_damage_on(e_kill, 1); // 2 HP left -> Runner (1) + Fester (1) = 2!
+            // Flood side paths so `(3,2)` (`e_open`) is the ONLY corridor from `(3,1)` to `(3,3)`.
+            for &w in &[idx(2, 1), idx(4, 1), idx(4, 2), idx(2, 3), idx(4, 3)] {
+                s.water |= bit(w);
+            }
+            let fixes = [
+                Fix::Fate {
+                    cell: n1,
+                    t: TARGET_STAY,
+                },
+                Fix::Fate {
+                    cell: e_kill,
+                    t: TARGET_KILL,
+                },
+            ];
+            let mut sat = TurnSat::new_with_spells(&s, false);
+            assert!(matches!(sat.complete(&fixes), SatResult::Witness(_, _)));
+            match try_solve_direct(&s, &fixes, false) {
+                DirectResult::Refuted(core) => {
+                    panic!(
+                        "#263 FALSE REFUTE when open enemy e_open can be killed to unblock corridor! core={core:?}"
+                    );
+                }
+                DirectResult::Witness(w, acts) => {
+                    assert!(sat_verify(&s, &w, &acts).is_ok());
+                    assert!(spec_matches_fixes(&w, &fixes));
+                }
+                DirectResult::EscalateToSat => {}
+            }
+        }
+
+        // 3. `>= 220` single-disp-card mini-boards validated directly against brute-force DFS
+        //    (covering `Stumble`, `ForceBack`, `WildCard`, `Trap` + STAY-enemy choke unblocking!).
+        let mut rng = ChaCha8Rng::seed_from_u64(0xD150_DF50_0263);
+        let arena = [
+            idx(2, 2),
+            idx(3, 2),
+            idx(2, 3),
+            idx(3, 3),
+            idx(4, 3),
+            idx(3, 4),
+            idx(4, 4),
+        ];
+        let units_pool = [
+            Unit::slot(0), // grunt
+            Unit::slot(1), // brute
+            Unit::slot(3), // flurry4
+            Unit::slot(4), // pers4
+            Unit::slot(5), // sorc
+            Unit::slot(6), // runner
+        ];
+        let disp_cards = [
+            SpellId::Stumble,
+            SpellId::Stumble,
+            SpellId::ForceBack,
+            SpellId::WildCard,
+            SpellId::Trap,
+        ];
+        let extra_cards = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::CriticalHit,
+            SpellId::ManaWell,
+        ];
+
+        let mut total = 0usize;
+        let mut wit = 0usize;
+        let mut refu = 0usize;
+        let mut esc = 0usize;
+
+        for case in 0..240usize {
+            let n0 = idx(0, 0);
+            let n1 = idx(7, 7);
+            let mut used = bit(n0) | bit(n1);
+            let disp_sp = disp_cards[rng.gen_range(0..disp_cards.len())];
+            let mut hand_vec = vec![(disp_sp, 1u8)];
+            for _ in 0..rng.gen_range(1..=2) {
+                let sp = extra_cards[rng.gen_range(0..extra_cards.len())];
+                if let Some(e) = hand_vec.iter_mut().find(|(x, _)| *x == sp) {
+                    e.1 = (e.1 + 1).min(2);
+                } else {
+                    hand_vec.push((sp, 1));
+                }
+            }
+            let mana = rng.gen_range(0..=3) as i8;
+            let mut s = make_base(roster, &hand_vec, mana);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+
+            let mut f_cells = Vec::new();
+            let mut e_cells = Vec::new();
+            for _ in 0..rng.gen_range(1..=2) {
+                let mut c = arena[rng.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                s.cells[c as usize] =
+                    encode_cell(0, units_pool[rng.gen_range(0..units_pool.len())]);
+                f_cells.push(c);
+            }
+            for _ in 0..rng.gen_range(1..=2) {
+                let mut c = arena[rng.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                let u = units_pool[rng.gen_range(0..units_pool.len())];
+                s.cells[c as usize] = encode_cell(1, u);
+                if rng.gen_bool(0.35) {
+                    let def = s.effective_stats_at(c).defense;
+                    if def > 1 {
+                        s.set_damage_on(c, rng.gen_range(1..def));
+                    }
+                }
+                e_cells.push(c);
+            }
+
+            let mut fixes = vec![Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            }];
+            // Mix: 50% STAY-choke unblock queries (fixed mover onto/past STAY enemy) + 50% KILL/UNSUMMON!
+            if case % 2 == 0 && e_cells.len() >= 2 {
+                fixes.push(Fix::Fate {
+                    cell: e_cells[0],
+                    t: TARGET_STAY,
+                });
+                fixes.push(Fix::Fate {
+                    cell: e_cells[1],
+                    t: if rng.gen_bool(0.75) {
+                        TARGET_KILL
+                    } else {
+                        TARGET_UNSUMMON
+                    },
+                });
+                if let Some(off) = offset_index(f_cells[0], e_cells[0]) {
+                    if move_dest_opt(f_cells[0] as usize, off) == Some(e_cells[0] as usize) {
+                        fixes.push(Fix::Move {
+                            cell: f_cells[0],
+                            k: off,
+                        });
+                    }
+                }
+            } else {
+                for &ec in &e_cells {
+                    if rng.gen_bool(0.30) {
+                        continue; // leave open!
+                    }
+                    let t = match rng.gen_range(0..4) {
+                        0 => TARGET_STAY,
+                        1..=2 => TARGET_KILL,
+                        _ => TARGET_UNSUMMON,
+                    };
+                    fixes.push(Fix::Fate { cell: ec, t });
+                }
+            }
+
+            total += 1;
+            match try_solve_direct(&s, &fixes, false) {
+                DirectResult::Witness(w, acts) => {
+                    wit += 1;
+                    assert!(sat_verify(&s, &w, &acts).is_ok());
+                    assert!(spec_matches_fixes(&w, &fixes));
+                }
+                DirectResult::Refuted(core) => {
+                    refu += 1;
+                    let mut e_pos = [NO_CELL; NUM_CELLS];
+                    let mut f_pos = [NO_CELL; NUM_CELLS];
+                    for c in 0..NUM_CELLS as u8 {
+                        if let Some((sd, _)) = s.piece_at(c) {
+                            if sd == 1 {
+                                e_pos[c as usize] = c;
+                            } else {
+                                f_pos[c as usize] = c;
+                            }
+                        }
+                    }
+                    let mut budget = 1000usize;
+                    let found =
+                        dfs_can_realize_fixes(&s, &s, &e_pos, &f_pos, &core, 5, &mut budget);
+                    assert!(
+                        !found,
+                        "single_disp case={case}: FALSE REFUTE vs brute-force DFS! core={core:?} fixes={fixes:?} hand={hand_vec:?} mana={mana}"
+                    );
+                }
+                DirectResult::EscalateToSat => {
+                    esc += 1;
+                }
+            }
+        }
+        eprintln!(
+            "[single_disp_dfs_240] total={total}: wit={wit}, ref={refu}, esc={esc} ({:.1}% direct, 0 false refutes vs brute-force DFS)",
+            100.0 * (wit + refu) as f64 / total as f64
+        );
+        assert!(refu > 0 && wit > 0);
     }
 
     #[test]
