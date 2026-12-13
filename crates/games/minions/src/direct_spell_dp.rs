@@ -22,6 +22,8 @@
 //!
 //! Toggle via `LATTICE_DIRECT_SPELL_DP=1` (default ON; `0` bypasses directly to `TurnSat`).
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::env::var as env_var;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -69,6 +71,21 @@ pub static DIRECT_SPELL_DP_WITNESS: AtomicU64 = AtomicU64::new(0);
 pub static DIRECT_SPELL_DP_REFUTED: AtomicU64 = AtomicU64::new(0);
 /// Live hit counter: queries escalated to `TurnSat` (`spell_sat_complete`).
 pub static DIRECT_SPELL_DP_ESCALATE: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+thread_local! {
+    static TL_DIRECT_SPELL_DP_INNER_CALLS: Cell<u64> = const { Cell::new(0) };
+    static TL_DIRECT_SPELL_DP_ESCALATE: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn tl_direct_spell_dp_inner_calls() -> u64 {
+    TL_DIRECT_SPELL_DP_INNER_CALLS.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn tl_direct_spell_dp_escalate() -> u64 {
+    TL_DIRECT_SPELL_DP_ESCALATE.with(Cell::get)
+}
 /// Per-reason `DispRelaxMode::Zone` diagnostics (`#294` Item 1, `#296`):
 /// - `0`: `midturn_or_other_gate` (`has_not_fixes` / `exceeded_targets` / `enemy_necro_open_killable` / `has_unencoded_midturn` / `k_rep > 1` / `m == 0`)
 /// - `1`: `w5_unsafe` (`!is_w5_relax_safe_for_refute`)
@@ -683,25 +700,25 @@ enum DirectInnerOutcome {
     EscalateToSat,
 }
 
-/// Same as [`spell_combat_complete`], also returning `disp_exhausted: bool`:
-/// `true` iff a `SatResult::Refuted(_)` result ALREADY proved infeasibility across
-/// enemy displacements (so callers like `steps.rs` do not need to set `UNDECIDED`).
-pub(crate) fn spell_combat_complete_with_disp(
+/// Same as [`spell_combat_complete_with_disp`], also returning `used_ca_sat: bool`:
+/// `true` ONLY when C++ `spell_sat_complete` was actually invoked (`DirectInnerOutcome::EscalateToSat`
+/// or disabled direct DP).
+pub fn spell_combat_complete_with_disp_and_sat(
     base: &MinionsState,
     fixes: &[Fix],
     allow_exile: bool,
-) -> (SatResult, bool) {
+) -> (SatResult, bool, bool) {
     if !direct_spell_dp_enabled() || !base.spells_enabled {
-        return (spell_sat_complete(base, fixes, allow_exile), false);
+        return (spell_sat_complete(base, fixes, allow_exile), false, true);
     }
     match try_solve_direct_inner(base, fixes, allow_exile) {
         DirectInnerOutcome::Witness(spec, order) => {
             DIRECT_SPELL_DP_WITNESS.fetch_add(1, Ordering::Relaxed);
-            (SatResult::Witness(spec, order), false)
+            (SatResult::Witness(spec, order), false, false)
         }
         DirectInnerOutcome::RefutedFull(core) => {
             DIRECT_SPELL_DP_REFUTED.fetch_add(1, Ordering::Relaxed);
-            (SatResult::Refuted(core), true)
+            (SatResult::Refuted(core), true, false)
         }
         DirectInnerOutcome::RefutedStaticZeroDisp(core) => {
             #[cfg(debug_assertions)]
@@ -713,12 +730,55 @@ pub(crate) fn spell_combat_complete_with_disp(
                 );
             }
             DIRECT_SPELL_DP_REFUTED.fetch_add(1, Ordering::Relaxed);
-            (SatResult::Refuted(core), false)
+            (SatResult::Refuted(core), false, false)
         }
         DirectInnerOutcome::EscalateToSat => {
             DIRECT_SPELL_DP_ESCALATE.fetch_add(1, Ordering::Relaxed);
-            (spell_sat_complete(base, fixes, allow_exile), false)
+            #[cfg(test)]
+            TL_DIRECT_SPELL_DP_ESCALATE.with(|c| c.set(c.get() + 1));
+            (spell_sat_complete(base, fixes, allow_exile), false, true)
         }
+    }
+}
+
+/// Same as [`spell_combat_complete`], also returning `disp_exhausted: bool`:
+/// `true` iff a `SatResult::Refuted(_)` result ALREADY proved infeasibility across
+/// enemy displacements (so callers like `steps.rs` do not need to set `UNDECIDED`).
+pub(crate) fn spell_combat_complete_with_disp(
+    base: &MinionsState,
+    fixes: &[Fix],
+    allow_exile: bool,
+) -> (SatResult, bool) {
+    let (res, disp_exhausted, _) =
+        spell_combat_complete_with_disp_and_sat(base, fixes, allow_exile);
+    (res, disp_exhausted)
+}
+
+/// Like [`try_solve_direct`], also returning `disp_exhausted: bool`:
+/// - `DirectInnerOutcome::Witness(s, a)` -> `(DirectResult::Witness(s, a), false)`
+/// - `DirectInnerOutcome::RefutedFull(core)` -> `(DirectResult::Refuted(core), true)`
+/// - `DirectInnerOutcome::RefutedStaticZeroDisp(core)` -> `(DirectResult::Refuted(core), false)`
+/// - `DirectInnerOutcome::EscalateToSat` -> `(DirectResult::EscalateToSat, false)`
+pub fn try_solve_direct_with_disp(
+    base: &MinionsState,
+    fixes: &[Fix],
+    allow_exile: bool,
+) -> (DirectResult, bool) {
+    match try_solve_direct_inner(base, fixes, allow_exile) {
+        DirectInnerOutcome::Witness(spec, acts) => (DirectResult::Witness(spec, acts), false),
+        DirectInnerOutcome::RefutedFull(core) => (DirectResult::Refuted(core), true),
+        DirectInnerOutcome::RefutedStaticZeroDisp(core) => {
+            #[cfg(debug_assertions)]
+            {
+                let sat_check = spell_sat_complete(base, fixes, allow_exile);
+                debug_assert!(
+                    !matches!(sat_check, SatResult::Witness(..)),
+                    "RefutedStaticZeroDisp disagreed with spell_sat_complete (TurnSat found witness)! fixes={fixes:?}"
+                );
+            }
+            (DirectResult::Refuted(core), false)
+        }
+        DirectInnerOutcome::EscalateToSat => (DirectResult::EscalateToSat, false),
     }
 }
 
@@ -751,6 +811,8 @@ fn try_solve_direct_inner_opts(
     allow_exile: bool,
     allow_disp_witness: bool,
 ) -> DirectInnerOutcome {
+    #[cfg(test)]
+    TL_DIRECT_SPELL_DP_INNER_CALLS.with(|c| c.set(c.get() + 1));
     // ── Stage 0a: Parse fixes & universal structural impossibilities ─────────────────────────
     let q = match ParsedQuery::parse(base, fixes) {
         Ok(q) => q,

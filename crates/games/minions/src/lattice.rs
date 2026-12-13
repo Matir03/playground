@@ -47,7 +47,8 @@ use crate::arena::{Arena, ArenaVec};
 use crate::bitboard::{bit, cells, dilate, has, reachable, Bb, FULL};
 use crate::clock::{ticks_to_ns, Tick};
 use crate::direct_spell_dp::{
-    direct_spell_dp_enabled, spell_combat_complete_with_disp, try_solve_direct, DirectResult,
+    direct_spell_dp_enabled, spell_combat_complete_with_disp_and_sat, try_solve_direct_with_disp,
+    DirectResult,
 };
 use crate::game::{
     byte_mask, match_equity, match_equity_slope, match_equity_state, Minions, MinionsMove,
@@ -205,13 +206,27 @@ pub static PREP_CELLS: [[std::sync::atomic::AtomicU64; 2]; 16] =
 pub static ST_EVICT: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+#[cfg(test)]
+thread_local! {
+    static EVICT_LEVEL_TEST_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_evict_level_test_override(v: Option<u8>) -> Option<u8> {
+    EVICT_LEVEL_TEST_OVERRIDE.with(|c| c.replace(v))
+}
+
 /// Which lattice states to evict (`LATTICE_EVICT`): 0 none (default); 1 dead nodes and never-visited prepared inner
 /// nodes; 3 every prepared inner node not in use, once (when the sweep first sees it; a rebuilt one stays); 2 the
 /// same, re-offering every node each sweep (a stress test of the rebuild path).
 pub fn evict_level() -> u8 {
-    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if let Some(v) = EVICT_LEVEL_TEST_OVERRIDE.with(Cell::get) {
+        return v;
+    }
+    static V: OnceLock<u8> = OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("LATTICE_EVICT")
+        env_var("LATTICE_EVICT")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
@@ -9531,13 +9546,14 @@ impl Lattice {
 
     /// Snapshot any pre-linked partial kids (created by [`Self::quick_step_single`]) before full `prepare`.
     fn snapshot_partial_kids(
-        &self,
+        &mut self,
         n: u32,
     ) -> Vec<(u8, u8, u32, bool, f32, Option<TurnSpec>)> {
-        let nd = &self.nodes[n as usize];
-        if nd.kids.is_empty() {
+        if self.nodes[n as usize].kids.is_empty() {
             return Vec::new();
         }
+        self.ensure_state(n);
+        let nd = &self.nodes[n as usize];
         let mut out = Vec::with_capacity(nd.kids.len());
         for (old_k, k) in nd.kids.iter().enumerate() {
             let need_wit = k.node != NONE
@@ -9555,6 +9571,9 @@ impl Lattice {
         n: u32,
         old_kids: &[(u8, u8, u32, bool, f32, Option<TurnSpec>)],
     ) -> bool {
+        if !old_kids.is_empty() {
+            self.ensure_state(n);
+        }
         let mut old_to_new: Vec<u16> = vec![u16::MAX; old_kids.len()];
         let mut touched_children: Vec<u32> = Vec::new();
         for (old_k, &(ov, oc, child_id, odead, ologp, ref ow)) in old_kids.iter().enumerate() {
@@ -9867,6 +9886,7 @@ impl Lattice {
         if let Some(e) = err {
             return Err(e);
         }
+        self.ensure_state(n);
         let old_kids = self.snapshot_partial_kids(n);
         let old_wit_ex = self.nodes[n as usize].wit_ex_len();
         if self.nodes[n as usize].stage == Stage::PostCombatBoard {
@@ -11081,6 +11101,7 @@ impl Lattice {
 
     /// Record sink `n`'s value (`v` for the sink's own mover) and trunk.
     pub fn feed_value(&mut self, n: u32, out: &ValueOut) {
+        self.ensure_state(n);
         let v = out.v;
         if let Some(d) = t1_dump() {
             // NNUE distillation rows (n8train.py format): bucket 3 (complete turn), the sink's features, tier-1 value
@@ -11180,6 +11201,7 @@ impl Lattice {
         if self.spell_worlds.len() <= 1 || self.sink_world_states.contains_key(&n) {
             return;
         }
+        self.ensure_state(n);
         if !self.nodes[n as usize].state().has_pre_done() {
             return;
         }
@@ -11356,6 +11378,7 @@ impl Lattice {
         let states = if let Some(ws) = self.sink_world_states.remove(&n) {
             ws
         } else {
+            self.ensure_state(n);
             let sink_st = self.nodes[n as usize].state();
             if self.spell_worlds.len() <= 1 || !sink_st.has_pre_done() {
                 return None;
@@ -11605,6 +11628,7 @@ impl Lattice {
     pub fn take(&mut self, n: u32) -> Result<bool> {
         let ply_dedup = self.ply_dedup;
         if self.nodes[n as usize].kind == Kind::Sink {
+            self.ensure_state(n);
             if let Some(st) = self.nodes[n as usize].st.as_mut() {
                 st.clear_pre_done();
             }
@@ -15478,6 +15502,7 @@ impl Lattice {
                     }
                 }
                 let wit_override = found.expect("found kid");
+                self.ensure_state(x);
                 let node = &mut self.nodes[x as usize];
                 let k = node.kids.len();
                 node.kids.push(
@@ -15567,6 +15592,7 @@ impl Lattice {
                     let mut tmp = vec![w];
                     recycle_wits(&mut tmp);
                 }
+                self.ensure_state(x);
                 let node = &mut self.nodes[x as usize];
                 let k = node.kids.len();
                 node.kids.push(
@@ -15720,6 +15746,7 @@ impl Lattice {
             let mut opened = false;
             match self.nodes[x as usize].kind {
                 Kind::Sink => {
+                    self.ensure_state(x);
                     let nd = &self.nodes[x as usize];
                     let pk = if self.ply_dedup {
                         nd.state().base.pos_key()
@@ -15908,40 +15935,45 @@ impl Lattice {
                     }
                 }
                 Kind::Sink => {
-                    if self.take_mode
-                        && (node.lp_n > 0
-                            || self.taken_pos.contains(&(
-                                if self.ply_dedup {
-                                    node.state().base.pos_key()
-                                } else {
-                                    node.state().base.key()
-                                },
-                                node.flipped,
-                            )))
-                    {
-                        // already returned, or a transposition of a taken turn: take it, the descent goes on
-                        TAKE_ON_ARRIVAL.fetch_add(1, Relaxed);
-                        cur.taken_arrivals = cur.taken_arrivals.saturating_add(1);
-                        taken_in_call += 1;
-                        if cur.follow {
-                            cur.fev[7] += 1;
+                    if self.take_mode {
+                        let already_taken = if self.nodes[n as usize].lp_n > 0 {
+                            true
+                        } else {
+                            self.ensure_state(n);
+                            let nd = &self.nodes[n as usize];
+                            let pk = if self.ply_dedup {
+                                nd.state().base.pos_key()
+                            } else {
+                                nd.state().base.key()
+                            };
+                            self.taken_pos.contains(&(pk, nd.flipped))
+                        };
+                        if already_taken {
+                            // already returned, or a transposition of a taken turn: take it, the descent goes on
+                            TAKE_ON_ARRIVAL.fetch_add(1, Relaxed);
+                            cur.taken_arrivals = cur.taken_arrivals.saturating_add(1);
+                            taken_in_call += 1;
+                            if cur.follow {
+                                cur.fev[7] += 1;
+                            }
+                            self.take(n)?;
+                            if cur.follow && cur.fev[7] >= FOLLOW_TAKEN_MAX {
+                                // Fall back cleanly to PUCT `select` instead of aborting as a follow give-up.
+                                cur.follow = false;
+                                cur.follow_exhausted = true;
+                            }
+                            if cur.yield_on_taken_burst
+                                && !cur.follow
+                                && taken_in_call >= NONFOLLOW_TAKEN_BURST
+                            {
+                                cur.taken_capped = true;
+                                self.move_vl(cur, NONE);
+                                return Ok(Need::Dead);
+                            }
+                            continue;
                         }
-                        self.take(n)?;
-                        if cur.follow && cur.fev[7] >= FOLLOW_TAKEN_MAX {
-                            // Fall back cleanly to PUCT `select` instead of aborting as a follow give-up.
-                            cur.follow = false;
-                            cur.follow_exhausted = true;
-                        }
-                        if cur.yield_on_taken_burst
-                            && !cur.follow
-                            && taken_in_call >= NONFOLLOW_TAKEN_BURST
-                        {
-                            cur.taken_capped = true;
-                            self.move_vl(cur, NONE);
-                            return Ok(Need::Dead);
-                        }
-                        continue;
                     }
+                    let node = &self.nodes[n as usize];
                     if node.value.is_none() && self.sink_from_kid && !node.busy {
                         if let Some(&(p, k)) = cur.path.last() {
                             let pn = &self.nodes[p as usize];
@@ -16563,6 +16595,7 @@ impl Lattice {
             // in `live` as fallback (never hard-pruned), completions requiring a lower cell after
             // an already-committed higher cell remain 100% reachable with zero false kills.
             let max_committed_spawn_cell: Option<u8> = if backtracks >= 2 {
+                self.ensure_state(n);
                 let st = self.nodes[n as usize].state();
                 st.pcb_ctx.as_deref().and_then(|ctx| {
                     let mut max_c: Option<u8> = None;
@@ -16680,11 +16713,15 @@ impl Lattice {
                         continue;
                     }
                 }
-                if self.nodes[n as usize]
+                self.ensure_state(n);
+                match self.nodes[n as usize]
                     .state()
-                    .is_pcb_option_feasible(kid.choice, kid.cell)
+                    .is_pcb_option_feasible_tri(kid.choice, kid.cell)
                 {
-                    return Ok(Some(k));
+                    PcbFeasVerdict::Feasible | PcbFeasVerdict::Capped => {
+                        return Ok(Some(k));
+                    }
+                    PcbFeasVerdict::Infeasible => {}
                 }
                 if let Some((ctx_id, p_nm)) = p_pcb_info {
                     if cached_pcb_option_is_exact_infeasible(
@@ -16817,6 +16854,7 @@ impl Lattice {
                         if kid.dead || kid.node != NONE {
                             continue;
                         }
+                        self.ensure_state(n);
                         let Ok((key, _)) = self.child_state(n, k) else {
                             continue;
                         };
@@ -16844,6 +16882,7 @@ impl Lattice {
                     if kid.dead || kid.node != NONE {
                         continue;
                     }
+                    self.ensure_state(n);
                     let Ok((key, _)) = self.child_state(n, k) else {
                         continue;
                     };
@@ -16903,6 +16942,7 @@ impl Lattice {
                 if kid.dead || kid.node != NONE {
                     continue;
                 }
+                self.ensure_state(n);
                 let Ok((key, _)) = self.child_state(n, k) else {
                     continue;
                 };
@@ -16929,6 +16969,7 @@ impl Lattice {
         } else {
             (0, self.nodes[n as usize].kids.len())
         };
+        self.ensure_state(n);
         let own = *self.nodes[n as usize].state().witness();
         // Tier 0: own non-pending witness agrees with a live kid in `kid_lo..kid_hi`.
         if !self.follow_sat_only && !witness_is_pending(&own) {
@@ -17106,8 +17147,12 @@ impl Lattice {
                                 });
                             }
                             fixes_built = true;
-                            match try_solve_direct(&self.start.base, &dp_fixes, allow_exile) {
-                                DirectResult::Witness(mut spec, order) => {
+                            match try_solve_direct_with_disp(
+                                &self.start.base,
+                                &dp_fixes,
+                                allow_exile,
+                            ) {
+                                (DirectResult::Witness(mut spec, order), _) => {
                                     if sat_verify(&self.start.base, &spec, &order).is_ok()
                                         && spec_matches_child_fixes(&spec, &dp_fixes)
                                     {
@@ -17117,17 +17162,21 @@ impl Lattice {
                                         escalated = true;
                                     }
                                 }
-                                DirectResult::Refuted(_)
+                                (DirectResult::Refuted(_), true)
                                     if !terrain_assist
                                         && !midturn_unencoded
                                         && !has_w5_trigger =>
                                 {
                                     direct_out = Some(Exact::Impossible);
                                 }
-                                DirectResult::Refuted(_) => {
+                                (DirectResult::Refuted(_), _) => {
+                                    // Either `RefutedFull` under terrain/midturn/W5 guard OR
+                                    // `RefutedStaticZeroDisp` (`disp_exhausted == false`): static
+                                    // 0-disp `TurnSat` is ALREADY proven UNSAT in pure Rust, so do
+                                    // NOT double-run `direct_spell_dp` or charge `used_real_sat`!
                                     direct_out = Some(Exact::Unknown);
                                 }
-                                DirectResult::EscalateToSat => {
+                                (DirectResult::EscalateToSat, _) => {
                                     escalated = true;
                                 }
                             }
@@ -17168,14 +17217,17 @@ impl Lattice {
                             Exact::Unknown
                         } else {
                             // Bottom of `Stage::Moves`: all combat moves decided -> call exact
-                            // spell-assisted SAT once (charging `follow_sats`) instead of
-                            // returning blind `Unknown`.
-                            used_real_sat = true;
-                            let (sat_res, disp_exhausted) = spell_combat_complete_with_disp(
-                                &self.start.base,
-                                &dp_fixes,
-                                allow_exile,
-                            );
+                            // spell-assisted SAT once (charging `follow_sats` ONLY if C++ CaDiCaL
+                            // actually ran) instead of returning blind `Unknown`.
+                            let (sat_res, disp_exhausted, used_ca_sat) =
+                                spell_combat_complete_with_disp_and_sat(
+                                    &self.start.base,
+                                    &dp_fixes,
+                                    allow_exile,
+                                );
+                            if used_ca_sat {
+                                used_real_sat = true;
+                            }
                             match sat_res {
                                 SatResult::Witness(mut spec, order)
                                     if sat_verify(&self.start.base, &spec, &order).is_ok()
@@ -18142,6 +18194,7 @@ impl Lattice {
                         (!k.dead || per[i].0 > 0.0)
                             && self.joint_kid_matches_node(at, k.choice, k.cell, target)
                             && (nd.stage != Stage::PostCombatBoard
+                                || per[i].0 > 0.0
                                 || nd.state().is_pcb_option_feasible(k.choice, k.cell))
                     })
                     .map(|(i, _)| i)
@@ -34818,13 +34871,18 @@ mod final_15m_regression_tests {
 
     use super::{
         child_compute, joint_taken_state_key, pcb_kid_matches_key, prep_compute,
-        project_nogood_key_from_fixes, set_spawn_inherit_tl, ChildNode, Cursor, ExpandOut, Key,
-        Kind, Lattice, Need, PcbNodeKey, Rooted, RootedParams, ValueOut, DEATH_CAUSE, FEV,
-        FEV_SOURCE, FOLLOW_DIRECT_DP_MAX, FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, NONFOLLOW_DEAD_BURST,
-        NONFOLLOW_TAKEN_BURST, NONE, PCB_MONOTONE_PRUNED, POST_FOLLOW_STEPS_MAX, TDEAD_BIT,
-        TEXP_BIT, TKEPT_BIT, TL_FOLLOW_GIVEUP,
+        project_nogood_key_from_fixes, set_evict_level_test_override, set_spawn_inherit_tl,
+        ChildNode, Cursor, ExpandOut, Key, Kind, LNode, Lattice, Need, PcbNodeKey, Rooted,
+        RootedParams, ValueOut, DEATH_CAUSE, FEV, FEV_SOURCE, FOLLOW_DIRECT_DP_MAX,
+        FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, NONFOLLOW_DEAD_BURST, NONFOLLOW_TAKEN_BURST, NONE,
+        PCB_MONOTONE_PRUNED, POST_FOLLOW_STEPS_MAX, ST_EVICT, TDEAD_BIT, TEXP_BIT, TKEPT_BIT,
+        TL_FOLLOW_GIVEUP,
     };
     use crate::bitboard::{bit, has, FULL};
+    use crate::direct_spell_dp::{
+        spell_combat_complete_with_disp_and_sat, tl_direct_spell_dp_escalate,
+        tl_direct_spell_dp_inner_calls, try_solve_direct_with_disp, DirectResult,
+    };
     use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
     use crate::legal::{check_exile_with_end, disp_tier2_may_help_spec};
     use crate::map::{dist, idx, NUM_CELLS};
@@ -34833,7 +34891,7 @@ mod final_15m_regression_tests {
         pcb_witness_completion_steps, take_pcb_witness_completion_solves, PcbFeasVerdict,
         PcbWitnessSteps,
     };
-    use crate::sat::Fix;
+    use crate::sat::{Fix, SatResult};
     use crate::spells::{SpellId, SpellState, UnitDur, FULL_46_SPELL_MASK};
     use crate::steps::{
         combat_core_masks, exact_realize_exile, set_exact_budget_test_override,
@@ -35367,12 +35425,20 @@ mod final_15m_regression_tests {
                             let infeas = lat.nodes[n as usize]
                                 .kids
                                 .iter()
-                                .filter(|k| !k.dead && !st.is_pcb_option_feasible(k.choice, k.cell))
+                                .filter(|k| {
+                                    !k.dead
+                                        && st.is_pcb_option_feasible_tri(k.choice, k.cell)
+                                            == PcbFeasVerdict::Infeasible
+                                })
                                 .count();
                             let feas = lat.nodes[n as usize]
                                 .kids
                                 .iter()
-                                .filter(|k| !k.dead && st.is_pcb_option_feasible(k.choice, k.cell))
+                                .filter(|k| {
+                                    !k.dead
+                                        && st.is_pcb_option_feasible_tri(k.choice, k.cell)
+                                            == PcbFeasVerdict::Feasible
+                                })
                                 .count();
                             if infeas >= 2 && feas >= 1 {
                                 pcb_id = Some(n);
@@ -35403,20 +35469,28 @@ mod final_15m_regression_tests {
                     if kid.dead {
                         continue;
                     }
-                    if st.is_pcb_option_feasible(kid.choice, kid.cell) {
-                        let lp = if kid.choice == PCB_DONE_CHOICE {
-                            -4.0
-                        } else {
-                            -5.0 - 0.01 * k as f32
-                        };
-                        kid.logp = lp;
-                        if lp > best_feas_lp {
-                            best_feas_lp = lp;
-                            best_feas_idx = Some(k);
+                    match st.is_pcb_option_feasible_tri(kid.choice, kid.cell) {
+                        PcbFeasVerdict::Feasible => {
+                            let lp = if kid.choice == PCB_DONE_CHOICE {
+                                -4.0
+                            } else {
+                                -5.0 - 0.01 * k as f32
+                            };
+                            kid.logp = lp;
+                            if lp > best_feas_lp {
+                                best_feas_lp = lp;
+                                best_feas_idx = Some(k);
+                            }
                         }
-                    } else {
-                        kid.logp = 10.0 - 0.001 * k as f32;
-                        infeas_idx.push(k);
+                        PcbFeasVerdict::Capped => {
+                            // Fix 13C-1: `follow_kid_inner` keeps `Capped` kids live without
+                            // running depth-2 `pcb_feasible_uncapped`, so rank them below feasible.
+                            kid.logp = -20.0 - 0.01 * k as f32;
+                        }
+                        PcbFeasVerdict::Infeasible => {
+                            kid.logp = 10.0 - 0.001 * k as f32;
+                            infeas_idx.push(k);
+                        }
                     }
                 }
             }
@@ -35448,7 +35522,11 @@ mod final_15m_regression_tests {
                 nd.kids
                     .iter()
                     .enumerate()
-                    .filter(|(_, k)| !k.dead && st.is_pcb_option_feasible(k.choice, k.cell))
+                    .filter(|(_, k)| {
+                        !k.dead
+                            && st.is_pcb_option_feasible_tri(k.choice, k.cell)
+                                == PcbFeasVerdict::Feasible
+                    })
                     .max_by(|(a, ka), (b, kb)| {
                         ka.logp.total_cmp(&kb.logp).then_with(|| b.cmp(a))
                     })
@@ -38482,5 +38560,318 @@ mod final_15m_regression_tests {
         assert_eq!(wit.targets[e1 as usize], TARGET_KILL);
         assert_eq!(wit.moves[last_cell as usize], last_k);
         assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup0);
+    }
+
+    /// Wave-13 Fix 13A deterministic regression test (`#480`, `#481` #1):
+    /// Reproduces the exact 4-step `lattice.rs:3188:21: lattice node state evicted (Moves)` crash
+    /// inside `follow_kid_inner` (`Stage::Moves`, `L16865 -> L16915 -> maybe_evict_closed(n) -> L16932`)
+    /// under `LATTICE_EVICT=1`:
+    /// - Non-root expanded `Stage::Moves` node `n > 0` with 2 live kids on its sole open variable:
+    ///   `kid 0` already materialized & alive (`node != NONE`), `kid 1` unmaterialized (`node == NONE`)
+    ///   whose transposition key is already `Kind::Dead` in `self.index`.
+    /// - During the MRV sweep (`L16915`), `self.child(n, 1)` links the dead transposition, drops
+    ///   `kid 1`, and `maybe_evict_closed(n)` immediately evicts `self.nodes[n].st = None`.
+    /// - Fix 13A re-ensures `n`'s state before `L16932`, returning `Ok(Some(0))` with ZERO panic!
+    #[test]
+    fn wave13_fix13a_follow_kid_moves_evict_closed_no_panic() {
+        struct EvictGuard(Option<u8>);
+        impl Drop for EvictGuard {
+            fn drop(&mut self) {
+                set_evict_level_test_override(self.0);
+            }
+        }
+        let _evict_guard = EvictGuard(set_evict_level_test_override(Some(1)));
+
+        let mut base = MinionsState::with_bid(0);
+        base.spells_enabled = false;
+        base.water = 0;
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.phase = PHASE_ATTACK;
+        base.side = 0;
+        base.turn = 4;
+        base.spawn_locked = true;
+        base.necros = [NECRO_BASIC, NECRO_BASIC];
+        base.money = [0, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let n0 = idx(0, 0);
+        let z0 = idx(3, 3);
+        let en = idx(8, 8);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[z0 as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[en as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        let start = StepState::begin(&base, 1313);
+        let mut lat = Lattice::new(start).unwrap();
+        lat.take_mode = true;
+        lat.evict_off = false;
+
+        // Walk from root `0` through `Fates` (if any) and 1 move (`n0` stay) so we land on a
+        // non-root `Stage::Moves` node `n > 0` with exactly 1 undecided friend (`z0`).
+        let mut cur_n = 0u32;
+        for _ in 0..8 {
+            assert!(lat.prepare(cur_n).unwrap());
+            lat.ensure_state(cur_n);
+            let st = lat.nodes[cur_n as usize].state();
+            if cur_n > 0 && st.stage == Stage::Moves && st.undecided().len() == 1 {
+                break;
+            }
+            let ki = if st.stage == Stage::Fates {
+                lat.nodes[cur_n as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == TARGET_STAY)
+                    .expect("stay fate kid")
+            } else {
+                lat.nodes[cur_n as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.cell == n0 && k.choice == 0)
+                    .or_else(|| lat.nodes[cur_n as usize].kids.iter().position(|k| !k.dead))
+                    .expect("move kid")
+            };
+            cur_n = lat.child(cur_n, ki).unwrap();
+        }
+        assert!(cur_n > 0, "target Moves node must be non-root for maybe_evict_closed");
+        assert_eq!(lat.nodes[cur_n as usize].stage, Stage::Moves);
+        assert!(lat.nodes[cur_n as usize].kids.len() >= 2);
+
+        // Expand `cur_n` so `maybe_evict_closed(cur_n)` is eligible once all kids are dead or linked.
+        let nk = lat.nodes[cur_n as usize].kids.len();
+        lat.feed_expand(
+            cur_n,
+            &ExpandOut {
+                logits: vec![0.0; nk],
+                values: vec![0.5; nk],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        // Mark kids `2..nk` dead so `kid 0` and `kid 1` are the ONLY 2 remaining live kids.
+        for k in 2..nk {
+            lat.nodes[cur_n as usize].kids[k].dead = true;
+        }
+        // Materialize `kid 0` (alive), leaving `kid 1` as the sole unmaterialized kid!
+        let c0 = lat.child(cur_n, 0).unwrap();
+        assert_ne!(lat.nodes[c0 as usize].kind, Kind::Dead);
+        assert_eq!(lat.nodes[cur_n as usize].kids[0].node, c0);
+        assert_eq!(lat.nodes[cur_n as usize].kids[1].node, NONE);
+
+        // Register `kid 1`'s transposition key as `Kind::Dead` in `lat.index` (simulating a dead
+        // transposition reached via another path).
+        lat.ensure_state(cur_n);
+        let (key1, st1) = lat.child_state(cur_n, 1).unwrap();
+        let dead_id = lat.nodes.len() as u32;
+        lat.push_node(LNode::new(key1, st1, Kind::Dead));
+        lat.index.insert(&lat.nodes, key1, dead_id);
+        assert!(lat.nodes[cur_n as usize].st.is_some());
+
+        let evict0 = ST_EVICT[0].load(Relaxed);
+        let rebuild0 = ST_EVICT[1].load(Relaxed);
+        let picked = lat.follow_kid_inner(cur_n, 1.5, 0, 0).unwrap();
+        assert_eq!(
+            picked,
+            Some(0),
+            "Fix 13A: follow_kid_inner must sweep dead kid 1, rebuild evicted state, and return kid 0"
+        );
+        assert!(lat.nodes[cur_n as usize].kids[1].dead);
+        assert!(
+            ST_EVICT[0].load(Relaxed) > evict0,
+            "test precondition: maybe_evict_closed(cur_n) must have actually evicted cur_n"
+        );
+        assert!(
+            ST_EVICT[1].load(Relaxed) > rebuild0,
+            "Fix 13A: ensure_state(cur_n) must have rebuilt cur_n before reading witness()"
+        );
+    }
+
+    /// Wave-13 Fix 13B regression test (`#481` #2):
+    /// On a bottom-of-`Moves` spell board where `direct_spell_dp` proves `RefutedStaticZeroDisp`
+    /// (`disp_exhausted = false`, 0 C++ SAT!), `follow_kid_inner`:
+    /// 1. Recognizes `(DirectResult::Refuted(_), false)` from `try_solve_direct_with_disp`
+    ///    directly WITHOUT running `spell_combat_complete_with_disp` a 2nd time,
+    /// 2. Keeps `used_real_sat = false` (`FEV == 5`, `FEV_SOURCE == 2`) -> ZERO `follow_sats`
+    ///    charges and ZERO follow give-ups over `> FOLLOW_SAT_MAX` steps, and
+    /// 3. Incurs ZERO C++ `TurnSat` escalations (`DIRECT_SPELL_DP_ESCALATE` unchanged)!
+    #[test]
+    fn wave13_fix13b_refuted_static_zero_disp_no_double_run_no_sat_charge() {
+        let _guard = TestEnvGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+        let giveup0 = TL_FOLLOW_GIVEUP.with(Cell::get);
+
+        // Exact production scenario (`#481` #2): clearable `Flood` terrain bottleneck at `(3, 3)`
+        // (flanked by water at `(2, 3)` and `(4, 3)`) + `Normalize` + `2x Stumble` (`mana = 2`)
+        // against `e1` (`def = 3, dmg = 1 -> 2 HP`) at `(3, 2)` with `f1` (`atk = 2, speed = 2`)
+        // at `(3, 5)` (`dist = 3`):
+        // - Clearing `Flood` at `(3, 3)` via `Normalize` lets `f1` walk in OR lets `2x Stumble`
+        //   pull `e1` `(3, 2) -> (3, 3) -> (3, 4)` while `f1` stays (`k = 0`) — so `stay_k` IS a
+        //   genuinely legal kid offered by `lat.prepare(0)`!
+        // - On uncleared `base` inside `follow_kid_inner`:
+        //   * `check_exile_with_end` cannot cross uncleared `Flood` at `(3, 3)` -> `None`.
+        //   * `try_solve_direct_with_disp` proves static 0-disp UNSAT and returns
+        //     `(DirectResult::Refuted(_), false)` (`RefutedStaticZeroDisp`)!
+        //   * Fix 13B handles `(Refuted, false)` directly (`Exact::Unknown`, `used_real_sat = false`,
+        //     `FEV = 5`, `FEV_SOURCE = 2`) with ZERO double-run, ZERO `follow_sats`, ZERO give-ups!
+        let grunt = UnitDef::new(2, 1, 1, 3, 1, 1, false, false, false, false);
+        let brute = UnitDef::new(3, 1, 2, 4, 2, 1, false, false, false, false);
+        let roster = UnitTable::from_slice(&[grunt, brute]);
+        let mut base = MinionsState::with_bid(0).with_roster(roster, [7, 7]);
+        base.spells_enabled = true;
+        base.water = bit(idx(1, 0)) | bit(idx(0, 1)) | bit(idx(2, 3)) | bit(idx(4, 3));
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.phase = PHASE_ATTACK;
+        base.side = 0;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.necros = [NECRO_BASIC, NECRO_BASIC];
+        base.money = [0, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 0x13B0_0001);
+        sp.mana = 3;
+        sp.cold_mut().hands[0][SpellId::Stumble.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::Normalize.index()] = 1;
+        sp.terrains[TerrainKind::Flood.index()] = idx(3, 3);
+        base.spells = Some(Box::new(sp));
+        base.prime_nw_hist();
+
+        let n0 = idx(0, 0);
+        let n1 = idx(8, 8);
+        let f1 = idx(3, 5);
+        let f1_step = idx(3, 4);
+        let f1_k = offset_index(f1, f1_step).expect("1-step offset (3,5)->(3,4)");
+        let e1 = idx(3, 2);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[f1 as usize] = encode_cell(0, Unit::slot(1));
+        base.cells[e1 as usize] = encode_cell(1, Unit::slot(0));
+        base.set_damage_on(e1, 1);
+
+        let fixes = vec![
+            Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            },
+            Fix::Fate {
+                cell: e1,
+                t: TARGET_KILL,
+            },
+            Fix::Move { cell: f1, k: f1_k },
+        ];
+        // Precondition: pure-Rust `try_solve_direct_with_disp` returns `(Refuted, false)`,
+        // and `spell_combat_complete_with_disp_and_sat` returns `(Refuted, false, false)`.
+        let esc0 = tl_direct_spell_dp_escalate();
+        let (dr, disp_ex) = try_solve_direct_with_disp(&base, &fixes, true);
+        assert!(
+            matches!(dr, DirectResult::Refuted(_)) && !disp_ex,
+            "precondition: expected RefutedStaticZeroDisp ((Refuted, false)), got disp_ex={disp_ex}"
+        );
+        let (sr, s_disp_ex, used_ca_sat) =
+            spell_combat_complete_with_disp_and_sat(&base, &fixes, true);
+        assert!(
+            matches!(sr, SatResult::Refuted(_)) && !s_disp_ex && !used_ca_sat,
+            "precondition: spell_combat_complete_with_disp_and_sat must report used_ca_sat=false"
+        );
+        assert_eq!(
+            tl_direct_spell_dp_escalate(),
+            esc0,
+            "precondition: 0 C++ TurnSat escalations"
+        );
+
+        // Step to bottom-of-`Moves` where `f1` is the sole open combat friend
+        // (`all_moves_decided_after_kid == true`).
+        let mut st = StepState::begin(&base, 1314);
+        st.allow_exile = true;
+        while st.stage == Stage::Fates {
+            let c = st.undecided()[0];
+            let fate = if c == e1 { TARGET_KILL } else { TARGET_STAY };
+            st = st.child(fate);
+        }
+        assert_eq!(st.stage, Stage::Moves);
+        while st.stage == Stage::Moves && st.combat_move_masks().1.count_ones() > 1 {
+            let open_c = st.combat_move_masks().1;
+            let other = st
+                .undecided()
+                .iter()
+                .copied()
+                .find(|&c| c != f1 && has(open_c, c))
+                .expect("other open combat friend");
+            st = st.with_next(other).child(0);
+        }
+        assert_eq!(st.stage, Stage::Moves);
+        assert_eq!(st.combat_move_masks().1, bit(f1));
+        let mut probe_spec = st.spec;
+        probe_spec.moves[f1 as usize] = f1_k;
+        assert!(
+            check_exile_with_end(&base, &probe_spec, &[n1, e1], &[f1], true).is_none(),
+            "precondition: check_exile_with_end must return None so follow_kid_inner runs direct_spell_dp"
+        );
+
+        let mut lat = Lattice::new(st).unwrap();
+        lat.allow_exile = true;
+        lat.follow_sat_only = true;
+        assert!(lat.prepare(0).unwrap());
+        let nk = lat.nodes[0].kids.len();
+        let stay_k = lat.nodes[0]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.cell == f1 && k.choice == f1_k)
+            .expect("step kid for f1");
+        let mut logits = vec![-10.0f32; nk];
+        logits[stay_k] = 10.0;
+        for (i, kid) in lat.nodes[0].kids.iter_mut().enumerate() {
+            if i != stay_k {
+                kid.dead = true;
+            }
+        }
+        lat.feed_expand(
+            0,
+            &ExpandOut {
+                logits,
+                values: vec![0.5; nk],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+
+        let esc_before = tl_direct_spell_dp_escalate();
+        let mut cur = Cursor::at(0, 0.0);
+        cur.follow = true;
+        let n_steps = FOLLOW_SAT_MAX + 6;
+        for step in 0..n_steps {
+            cur.at = 0;
+            cur.path.clear();
+            cur.step_lp.clear();
+            let step_inner_before = tl_direct_spell_dp_inner_calls();
+            let need = lat.advance(&mut cur, 1.5).unwrap();
+            assert!(
+                !matches!(need, Need::Dead),
+                "step {step}: RefutedStaticZeroDisp bottom-of-Moves must NEVER trip FOLLOW_SAT_MAX give-up"
+            );
+            assert_eq!(FEV.with(Cell::get), 5);
+            assert_eq!(FEV_SOURCE.with(Cell::get), 2);
+            if step >= 1 {
+                assert_eq!(
+                    tl_direct_spell_dp_inner_calls() - step_inner_before,
+                    1,
+                    "step {step}: Fix 13B must invoke direct_spell_dp ONCE per follow step (0 double-runs)"
+                );
+            }
+        }
+        assert_eq!(
+            cur.fev[1] + cur.fev[2] + cur.fev[3] + cur.fev[5],
+            0,
+            "Fix 13B: RefutedStaticZeroDisp must charge 0 to follow_sats"
+        );
+        assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup0);
+        assert_eq!(
+            tl_direct_spell_dp_escalate(),
+            esc_before,
+            "Fix 13B: 0 C++ TurnSat escalations on RefutedStaticZeroDisp"
+        );
+        lat.abandon(&mut cur);
     }
 }
