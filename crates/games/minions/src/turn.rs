@@ -2499,6 +2499,9 @@ pub(crate) fn combat_fixpoint_step(
     flush_exiles: bool,
 ) {
     let me = s.side;
+    let round_ended = |st: &MinionsState| {
+        st.winner != 0 || (!start_post_reset && st.post_reset_same_turn) || st.scores != start_scores
+    };
     loop {
         tr.fid.iterations += 1;
         let mut progress = false;
@@ -2506,7 +2509,7 @@ pub(crate) fn combat_fixpoint_step(
         // ── E1: exile any pending-exile unit that has already attacked, and execute
         // attack-exile / move-attack-exile relays for declared kill targets before
         // non-exiling movers occupy the relay hex.
-        if tr.exile_pending != 0 && s.winner == 0 {
+        if tr.exile_pending != 0 && !round_ended(s) {
             for o in cells(tr.exile_pending) {
                 let cur = tr.exile_at[o as usize];
                 if cur == NO_CELL || !s.can_exile_piece(cur) {
@@ -2586,13 +2589,13 @@ pub(crate) fn combat_fixpoint_step(
                             continue;
                         }
                         let mut struck = false;
-                        while s.winner == 0 && s.can_attack_piece(cur, u) {
+                        while !round_ended(s) && s.can_attack_piece(cur, u) {
                             let adj = tgt_bb
                                 & reachable(bit(cur), s.effective_stats_at(cur).range, FULL);
                             let mut best_e = NO_CELL;
                             for cand_bb in [adj & prio_tgt_bb, adj] {
                                 for e in cells(cand_bb) {
-                                    if s.piece_at(e).is_some()
+                                    if s.piece_at(e).is_some_and(|(sd, _)| sd != me)
                                         && can_exile_hit(s, cur, e, spec.targets[e as usize])
                                     {
                                         best_e = e;
@@ -2613,6 +2616,9 @@ pub(crate) fn combat_fixpoint_step(
                             *s = Minions::apply(s, &atk);
                             actions.push(atk);
                             struck = true;
+                            if round_ended(s) {
+                                break;
+                            }
                             if s.piece_at(best_e).is_none() {
                                 tr.out.targets[best_e as usize] = spec.targets[best_e as usize];
                                 tr.fid.done_kills += 1;
@@ -2621,7 +2627,7 @@ pub(crate) fn combat_fixpoint_step(
                             }
                         }
                         if struck {
-                            if s.winner == 0 && s.can_exile_piece(cur) {
+                            if !round_ended(s) && s.can_exile_piece(cur) {
                                 emit_clearing_exile(s, cur, me, actions);
                                 tr.out.moves[o as usize] = MOVE_EXILE;
                                 tr.exile_pending &= !bit(o);
@@ -2629,12 +2635,12 @@ pub(crate) fn combat_fixpoint_step(
                                 tr.fid.done_moves += 1;
                             }
                             progress = true;
-                            if s.winner != 0 {
+                            if round_ended(s) {
                                 break;
                             }
                         }
                     }
-                    if s.winner == 0 && tr.exile_pending != 0 && tgt_bb != 0 {
+                    if !round_ended(s) && tr.exile_pending != 0 && tgt_bb != 0 {
                         // Next try move -> attack -> exile relays onto empty attack-ring hexes.
                         let enemy = side_bb(s, 1 - me);
                         let empty = empty_bb(s);
@@ -2673,13 +2679,16 @@ pub(crate) fn combat_fixpoint_step(
                                 s.ply += 1;
                                 actions.push(mv);
                                 let mut next_e = first_e;
-                                while s.winner == 0 && s.can_attack_piece(m, u) {
+                                while !round_ended(s) && s.can_attack_piece(m, u) {
                                     let atk = MinionsMove::Attack {
                                         from: m,
                                         to: next_e,
                                     };
                                     *s = Minions::apply(s, &atk);
                                     actions.push(atk);
+                                    if round_ended(s) {
+                                        break;
+                                    }
                                     if s.piece_at(next_e).is_none() {
                                         tr.out.targets[next_e as usize] =
                                             spec.targets[next_e as usize];
@@ -2687,14 +2696,14 @@ pub(crate) fn combat_fixpoint_step(
                                         tgt_bb &= !bit(next_e);
                                         prio_tgt_bb &= !bit(next_e);
                                     }
-                                    if s.winner != 0 || !s.can_attack_piece(m, u) {
+                                    if !s.can_attack_piece(m, u) {
                                         break;
                                     }
                                     let adj = tgt_bb & reachable(bit(m), st.range, FULL);
                                     next_e = NO_CELL;
                                     for cand_bb in [adj & prio_tgt_bb, adj] {
                                         for e in cells(cand_bb) {
-                                            if s.piece_at(e).is_some()
+                                            if s.piece_at(e).is_some_and(|(sd, _)| sd != me)
                                                 && can_exile_hit(s, m, e, spec.targets[e as usize])
                                             {
                                                 next_e = e;
@@ -2709,7 +2718,7 @@ pub(crate) fn combat_fixpoint_step(
                                         break;
                                     }
                                 }
-                                if s.winner == 0 && s.can_exile_piece(m) {
+                                if !round_ended(s) && s.can_exile_piece(m) {
                                     emit_clearing_exile(s, m, me, actions);
                                     tr.out.moves[o as usize] = MOVE_EXILE;
                                     tr.exile_pending &= !bit(o);
@@ -2717,7 +2726,7 @@ pub(crate) fn combat_fixpoint_step(
                                     tr.fid.done_moves += 1;
                                 }
                                 progress = true;
-                                if s.winner != 0 {
+                                if round_ended(s) {
                                     break;
                                 }
                             }
@@ -2728,7 +2737,7 @@ pub(crate) fn combat_fixpoint_step(
         }
 
         // ── M: every pending move whose destination is now free and reachable.
-        if s.winner == 0 && tr.pending != 0 {
+        if !round_ended(s) && tr.pending != 0 {
             let enemy = side_bb(s, 1 - me);
             let mut empty = empty_bb(s);
             for o in cells(tr.pending) {
@@ -2763,7 +2772,7 @@ pub(crate) fn combat_fixpoint_step(
         }
 
         // ── A: every declared kill/unsummon that can now be completed.
-        if s.winner == 0 && tr.fid.done_kills < tr.fid.declared_kills {
+        if !round_ended(s) && tr.fid.done_kills < tr.fid.declared_kills {
             progress |= attack_pass(
                 s,
                 spec,

@@ -75,6 +75,7 @@ pub static DIRECT_SPELL_DP_ESCALATE: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static TL_DIRECT_SPELL_DP_INNER_CALLS: Cell<u64> = const { Cell::new(0) };
     static TL_DIRECT_SPELL_DP_ESCALATE: Cell<u64> = const { Cell::new(0) };
+    static TL_DISP_ZONE_MIDTURN_OTHER: Cell<u64> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -86,8 +87,15 @@ pub(crate) fn tl_direct_spell_dp_inner_calls() -> u64 {
 pub(crate) fn tl_direct_spell_dp_escalate() -> u64 {
     TL_DIRECT_SPELL_DP_ESCALATE.with(Cell::get)
 }
+
+#[inline]
+fn record_disp_zone_midturn_other() {
+    DISP_ZONE_DECLINE[0].fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    TL_DISP_ZONE_MIDTURN_OTHER.with(|c| c.set(c.get() + 1));
+}
 /// Per-reason `DispRelaxMode::Zone` diagnostics (`#294` Item 1, `#296`):
-/// - `0`: `midturn_or_other_gate` (`has_not_fixes` / `exceeded_targets` / `enemy_necro_open_killable` / `has_unencoded_midturn` / `k_rep > 1` / `m == 0`)
+/// - `0`: `midturn_or_other_gate` (`has_not_fixes` / `exceeded_targets` / `enemy_necro_open_killable` / `has_unencoded_midturn` / `k_rep > 1`)
 /// - `1`: `w5_unsafe` (`!is_w5_relax_safe_for_refute`)
 /// - `2`: `b3_gate` (`!zero_disp_unsat` with `prof.k_1c > 0`)
 /// - `3`: `relaxed_sat` (`!zero_disp_unsat` with `prof.k_1c == 0`)
@@ -951,7 +959,7 @@ fn try_solve_direct_inner_opts(
 
             // Fast 0-target path (very frequent in partial `Stage::Fates` / `Stage::Moves`!).
             if m == 0 && n_extra_open == 0 {
-                if let Some((spec, acts)) = try_zero_target_witness(base, &q, fixes) {
+                if let Some((spec, acts)) = try_zero_target_witness(base, &q, fixes, allow_exile) {
                     return DirectInnerOutcome::Witness(spec, acts);
                 }
             }
@@ -1035,14 +1043,43 @@ fn try_solve_direct_inner_opts(
             // Re-evaluate strictly on the FIXED targets `targets[..m]` (open enemies = 0-cost STAY)
             // using optimistic `clearable_masks` reach, sound W5 relaxation, and optimistic B3 strikes
             // folded directly into `solve_unified_exact` (both 0-disp and `DispRelaxMode::Zone`!).
+            // Wave-18 Fix 18C: also soundly refute `m == 0` queries (Sticky pins, non-displaceable
+            // `TARGET_STAY` blockers, non-exilable friend destination collisions, and unvacatable
+            // single open-enemy destinations) without escalating to C++ `TurnSat`.
             let w5_relax_safe = is_w5_relax_safe_for_refute(base, &prof, &q, &targets[..m]);
             let can_check_refute = !enemy_necro_open_killable
                 && !prof.has_unencoded_midturn()
                 && prof.k_rep <= 1
-                && w5_relax_safe
-                && m > 0;
+                && w5_relax_safe;
 
-            if can_check_refute {
+            if can_check_refute && m == 0 {
+                match prove_zero_target_unsat(
+                    base,
+                    &prof,
+                    &q,
+                    fixes,
+                    allow_exile,
+                    clearable_masks,
+                    disp_eff_may_help,
+                    &extra_open_targets[..n_extra_open],
+                ) {
+                    ZeroTargetRefute::RefutedFull(core) => {
+                        if disp_eff_may_help {
+                            DISP_ZONE_DECLINE[4].fetch_add(1, Ordering::Relaxed);
+                        }
+                        return DirectInnerOutcome::RefutedFull(core);
+                    }
+                    ZeroTargetRefute::RefutedStaticZeroDisp(core) => {
+                        DISP_ZONE_DECLINE[5].fetch_add(1, Ordering::Relaxed);
+                        return DirectInnerOutcome::RefutedStaticZeroDisp(core);
+                    }
+                    ZeroTargetRefute::RelaxedSat => {
+                        if disp_eff_may_help {
+                            DISP_ZONE_DECLINE[3].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            } else if can_check_refute {
                 let mut ref_e_fate = [TARGET_STAY; MAX_UNITS];
                 for ei in 0..q.ne {
                     ref_e_fate[ei] = q.enemies[ei].fixed_fate.unwrap_or(TARGET_STAY);
@@ -1173,14 +1210,14 @@ fn try_solve_direct_inner_opts(
                 if !w5_relax_safe {
                     DISP_ZONE_DECLINE[1].fetch_add(1, Ordering::Relaxed);
                 } else {
-                    DISP_ZONE_DECLINE[0].fetch_add(1, Ordering::Relaxed);
+                    record_disp_zone_midturn_other();
                 }
             }
         } else if disp_eff_may_help {
-            DISP_ZONE_DECLINE[0].fetch_add(1, Ordering::Relaxed);
+            record_disp_zone_midturn_other();
         }
     } else if disp_eff_may_help {
-        DISP_ZONE_DECLINE[0].fetch_add(1, Ordering::Relaxed);
+        record_disp_zone_midturn_other();
     }
 
     DirectInnerOutcome::EscalateToSat
@@ -1480,10 +1517,17 @@ fn check_structural_impossibilities(
                     return Some(vec![fixes[fr.fix_idx]]);
                 }
                 if e.fixed_fate == Some(TARGET_STAY) {
-                    let dh = *disp_help_cache
-                        .get_or_insert_with(|| disp_in_hand && disp_may_help_parsed(base, q, allow_exile));
-                    if !dh && clearable_masks <= 1 {
+                    if !disp_in_hand && clearable_masks <= 1 {
                         return Some(vec![fixes[fr.fix_idx], fixes[e.fix_idx]]);
+                    }
+                    if disp_in_hand && clearable_masks <= 1 {
+                        let dh = *disp_help_cache
+                            .get_or_insert_with(|| disp_may_help_parsed(base, q, allow_exile));
+                        if !dh {
+                            // `!dh` may depend on other fixed moves preventing pre-chipping or
+                            // occupying displacement destinations (`#251`), so keep full `fixes`.
+                            return Some(fixes.to_vec());
+                        }
                     }
                 }
             }
@@ -2569,11 +2613,13 @@ fn extract_minimal_core_opts(
 // ── Fast Zero-Target Partial/Complete Witness ────────────────────────────────────────────────
 
 /// Realize a query with 0 combat targets (`m == 0`): assign concrete non-colliding destinations
-/// for open friends, execute moves/cycles/exiles, and verify via `sat::verify`.
+/// for open friends (via exact bipartite matching + optional `allow_exile` fallback), execute
+/// moves/cycles/exiles, and verify via `sat::verify`.
 fn try_zero_target_witness(
     base: &MinionsState,
     q: &ParsedQuery,
     fixes: &[Fix],
+    allow_exile: bool,
 ) -> Option<(TurnSpec, Vec<MinionsMove>)> {
     let mut e_fate = [TARGET_STAY; MAX_UNITS];
     let mut stay_bb: Bb = 0;
@@ -2597,6 +2643,9 @@ fn try_zero_target_witness(
             }
         }
     }
+    // Pass 1: open friends whose origin is unclaimed stay in place.
+    let mut blocked_open = [0usize; MAX_UNITS];
+    let mut n_blocked = 0usize;
     for fi in 0..q.nf {
         if q.friends[fi].fixed_move.is_some() {
             continue;
@@ -2605,17 +2654,61 @@ fn try_zero_target_witness(
         if !has(occ, fr.cell) {
             f_dest[fi] = fr.cell;
             occ |= bit(fr.cell);
-        } else if fr.can_move && fr.speed > 0 {
-            let ust = base.unsticky_stats_at(fr.cell);
-            let pass = base.passable_bb_for_stats(&ust, stay_bb);
-            let reach = reachable(bit(fr.cell), ust.speed, pass)
-                & !base.blocked_enter_bb_for_stats(&ust)
-                & !occ;
-            let dst = cells(reach).next()?;
-            f_dest[fi] = dst;
-            occ |= bit(dst);
         } else {
-            return None;
+            blocked_open[n_blocked] = fi;
+            n_blocked += 1;
+        }
+    }
+    // Pass 2: match blocked open friends to distinct free legal destinations (or exile if allowed).
+    if n_blocked > 0 {
+        let mut cand = [0u128; MAX_UNITS];
+        let mut match_cell = [NO_CELL; NUM_CELLS];
+        fn aug_open(
+            bi: usize,
+            cand: &[Bb; MAX_UNITS],
+            vis: &mut [bool; NUM_CELLS],
+            match_cell: &mut [u8; NUM_CELLS],
+        ) -> bool {
+            for c in cells(cand[bi]) {
+                if vis[c as usize] {
+                    continue;
+                }
+                vis[c as usize] = true;
+                let prev = match_cell[c as usize];
+                if prev == NO_CELL || aug_open(prev as usize, cand, vis, match_cell) {
+                    match_cell[c as usize] = bi as u8;
+                    return true;
+                }
+            }
+            false
+        }
+        for bi in 0..n_blocked {
+            let fi = blocked_open[bi];
+            let fr = &q.friends[fi];
+            if fr.can_move && fr.speed > 0 {
+                let est = base.effective_stats_at(fr.cell);
+                if est.speed > 0 {
+                    let pass = base.passable_bb_for_stats(&est, stay_bb);
+                    cand[bi] = reachable(bit(fr.cell), est.speed, pass)
+                        & !base.blocked_enter_bb_for_stats(&est)
+                        & !occ;
+                }
+            }
+            let mut vis = [false; NUM_CELLS];
+            if !aug_open(bi, &cand, &mut vis, &mut match_cell) {
+                if allow_exile && !fr.necro && base.can_exile_piece(fr.cell) {
+                    f_exile[fi] = true;
+                    f_dest[fi] = fr.cell;
+                } else {
+                    return None;
+                }
+            }
+        }
+        for (c, &bi_u8) in match_cell.iter().enumerate() {
+            if bi_u8 != NO_CELL {
+                let fi = blocked_open[bi_u8 as usize];
+                f_dest[fi] = c as u8;
+            }
         }
     }
     let empty_targets = [TargetInfo::default(); MAX_DIRECT_TARGETS];
@@ -2638,6 +2731,330 @@ fn try_zero_target_witness(
         Some((spec, acts))
     } else {
         None
+    }
+}
+
+enum ZeroTargetRefute {
+    /// Soundly UNSAT across all available displacements, clearable terrains, and W5 triggers.
+    RefutedFull(Vec<Fix>),
+    /// Soundly UNSAT under 0 displacements (`spell_sat_complete`), while Cat 2a disp may help.
+    RefutedStaticZeroDisp(Vec<Fix>),
+    /// Optimistically satisfiable (cannot refute in pure Rust).
+    RelaxedSat,
+}
+
+/// Exact bipartite matching: returns `true` iff every non-exilable friend `fi` can be assigned
+/// a distinct final cell `c` with `has(allowed[fi], c)`.
+fn bipartite_match_non_exilable_friends(
+    q: &ParsedQuery,
+    allow_exile: bool,
+    allowed: &[Bb; MAX_UNITS],
+) -> bool {
+    fn aug(
+        fi: usize,
+        allowed: &[Bb; MAX_UNITS],
+        vis: &mut [bool; NUM_CELLS],
+        match_cell: &mut [u8; NUM_CELLS],
+    ) -> bool {
+        for c in cells(allowed[fi]) {
+            if vis[c as usize] {
+                continue;
+            }
+            vis[c as usize] = true;
+            let prev = match_cell[c as usize];
+            if prev == NO_CELL || aug(prev as usize, allowed, vis, match_cell) {
+                match_cell[c as usize] = fi as u8;
+                return true;
+            }
+        }
+        false
+    }
+    let mut match_cell = [NO_CELL; NUM_CELLS];
+    for fi in 0..q.nf {
+        let fr = &q.friends[fi];
+        let must_place = match fr.fixed_move {
+            Some(k) => k != MOVE_EXILE,
+            None => !allow_exile || fr.necro,
+        };
+        if !must_place {
+            continue;
+        }
+        if allowed[fi] == 0 {
+            return false;
+        }
+        let mut vis = [false; NUM_CELLS];
+        if !aug(fi, allowed, &mut vis, &mut match_cell) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Sound bitboard of fixed `TARGET_STAY` enemies in `stay_block_bb` whose `Sticky` aura can
+/// NEVER be removed (neither killed/unsummoned, nor displaced, nor Life-1 `Undying`-popped).
+fn sticky_pin_bb_for(
+    base: &MinionsState,
+    prof: &CombatSpellProfile,
+    q: &ParsedQuery,
+    allow_exile: bool,
+    clearable_masks: u16,
+    stay_block_bb: Bb,
+) -> Bb {
+    let mut pin_bb: Bb = 0;
+    let mut need_atk_base = false;
+    for ei in 0..q.ne {
+        let e = &q.enemies[ei];
+        if !e.has_sticky || !has(stay_block_bb, e.cell) {
+            continue;
+        }
+        if !e.has_undying {
+            pin_bb |= bit(e.cell);
+        } else {
+            need_atk_base = true;
+        }
+    }
+    if !need_atk_base {
+        return pin_bb;
+    }
+    // Conservatively treat `Sticky + Undying` as Life-1 poppable whenever any combat damage/crit/B3
+    // spell is castable from hand.
+    if prof.can_cast_any && prof.phi_0 >= 1 && (prof.k_1a > 0 || prof.k_1b > 0 || prof.k_1c > 0) {
+        return pin_bb;
+    }
+    let (atk_base, _) = compute_friend_atk_hexes(base, q, allow_exile, clearable_masks, 0, false);
+    for ei in 0..q.ne {
+        let e = &q.enemies[ei];
+        if !e.has_sticky || !e.has_undying || !has(stay_block_bb, e.cell) {
+            continue;
+        }
+        let need1 = e.def.saturating_sub(e.init_dmg);
+        let mut total_max_dmg = 0u16;
+        for fi in 0..q.nf {
+            let fr = &q.friends[fi];
+            if !fr.can_attack || fr.rem_cap == 0 {
+                continue;
+            }
+            if (atk_base[fi] & (attack_ring(e.cell, fr.range) & !bit(e.cell))) == 0 {
+                continue;
+            }
+            let contrib = match fr.attack {
+                Attack::Damage(0) => 0u16,
+                Attack::Damage(_) if fr.flurry => u16::from(fr.rem_cap),
+                Attack::Damage(d) => u16::from(d).saturating_mul(u16::from(fr.rem_cap)),
+                Attack::Unsummon(_) if e.persistent => u16::from(fr.rem_cap),
+                Attack::Unsummon(_) => 0u16,
+            };
+            total_max_dmg = total_max_dmg.saturating_add(contrib);
+        }
+        if total_max_dmg < need1 {
+            pin_bb |= bit(e.cell);
+        }
+    }
+    pin_bb
+}
+
+/// Check sound movement / `Sticky` / non-exilable-friend matching infeasibility under a provably
+/// immovable enemy bitboard `stay_block_bb` and permanently pinning `sticky_pin_bb`.
+fn zero_target_mode_unsat(
+    base: &MinionsState,
+    q: &ParsedQuery,
+    allow_exile: bool,
+    clearable_masks: u16,
+    stay_block_bb: Bb,
+    sticky_pin_bb: Bb,
+) -> bool {
+    let mut allowed = [0u128; MAX_UNITS];
+    for fi in 0..q.nf {
+        let fr = &q.friends[fi];
+        if let Some(k) = fr.fixed_move {
+            if k == MOVE_EXILE {
+                continue;
+            }
+            let d = fr.fixed_dest;
+            if d != fr.cell {
+                if !fr.necro && (dilate(bit(fr.cell)) & sticky_pin_bb) != 0 {
+                    return true;
+                }
+                if has(stay_block_bb, d) {
+                    return true;
+                }
+                let ust = base.unsticky_stats_at(fr.cell);
+                let pass = if clearable_masks <= 1 {
+                    base.passable_bb_for_stats(&ust, stay_block_bb)
+                } else {
+                    un_clearable_passable_bb_for_stats(base, &ust, stay_block_bb, clearable_masks)
+                };
+                if !has(reachable(bit(fr.cell), ust.speed, pass), d) {
+                    return true;
+                }
+            }
+            allowed[fi] = bit(d);
+        } else if !allow_exile || fr.necro {
+            let mut dom = bit(fr.cell);
+            let pinned = !fr.necro && (dilate(bit(fr.cell)) & sticky_pin_bb) != 0;
+            if !pinned && fr.can_move && fr.speed > 0 {
+                let ust = base.unsticky_stats_at(fr.cell);
+                let (pass, blocked) = if clearable_masks <= 1 {
+                    (
+                        base.passable_bb_for_stats(&ust, stay_block_bb),
+                        base.blocked_enter_bb_for_stats(&ust),
+                    )
+                } else {
+                    (
+                        un_clearable_passable_bb_for_stats(
+                            base,
+                            &ust,
+                            stay_block_bb,
+                            clearable_masks,
+                        ),
+                        un_clearable_blocked_bb_for_stats(base, &ust, clearable_masks),
+                    )
+                };
+                dom |= reachable(bit(fr.cell), ust.speed, pass) & !blocked & !stay_block_bb;
+            }
+            allowed[fi] = dom;
+        }
+    }
+    !bipartite_match_non_exilable_friends(q, allow_exile, &allowed)
+}
+
+/// 100%-sound pure-Rust refutation for `m == 0` queries (all fixed enemy fates are `TARGET_STAY`),
+/// checking both 0-displacement and `DispRelaxMode::Zone` (with `Sticky`, `Sticky+Undying`,
+/// clearable terrains, `Move::Cycle`, `allow_exile`, and single open-enemy destination collision).
+#[allow(clippy::too_many_arguments)]
+fn prove_zero_target_unsat(
+    base: &MinionsState,
+    prof: &CombatSpellProfile,
+    q: &ParsedQuery,
+    fixes: &[Fix],
+    allow_exile: bool,
+    clearable_masks: u16,
+    disp_eff_may_help: bool,
+    extra_open_targets: &[u8],
+) -> ZeroTargetRefute {
+    let mut fixed_stay_bb: Bb = 0;
+    let mut ref_e_fate = [TARGET_STAY; MAX_UNITS];
+    for ei in 0..q.ne {
+        ref_e_fate[ei] = q.enemies[ei].fixed_fate.unwrap_or(TARGET_STAY);
+        if q.enemies[ei].fixed_fate == Some(TARGET_STAY) {
+            fixed_stay_bb |= bit(q.enemies[ei].cell);
+        }
+    }
+
+    let sticky_0 = sticky_pin_bb_for(base, prof, q, allow_exile, clearable_masks, fixed_stay_bb);
+    let mut zero_disp_unsat =
+        zero_target_mode_unsat(base, q, allow_exile, clearable_masks, fixed_stay_bb, sticky_0);
+
+    // If a fixed mover must land on an OPEN enemy `ei_o` (and 0-disp move checks passed), then in
+    // 0-disp mode `ei_o` MUST be killed or unsummoned to vacate its hex.
+    let mut extra_open_only_unsat = false;
+    if !zero_disp_unsat && extra_open_targets.len() == 1 {
+        let ei_o = extra_open_targets[0] as usize;
+        let eo = &q.enemies[ei_o];
+        let mut t_kill = [TargetInfo::default(); MAX_DIRECT_TARGETS];
+        t_kill[0] = target_info_from_enemy(eo, TARGET_KILL);
+        let kill_safe = is_w5_relax_safe_for_refute(base, prof, q, &t_kill[..1]);
+        let can_uns = base.can_enemy_have_unsummon_fate(eo.cell);
+        let mut t_uns = [TargetInfo::default(); MAX_DIRECT_TARGETS];
+        t_uns[0] = target_info_from_enemy(eo, TARGET_UNSUMMON);
+        let uns_safe = !can_uns || is_w5_relax_safe_for_refute(base, prof, q, &t_uns[..1]);
+        if kill_safe && uns_safe {
+            let mut ef_kill = ref_e_fate;
+            ef_kill[ei_o] = TARGET_KILL;
+            let kill_unsat = matches!(
+                solve_unified_exact(
+                    base,
+                    prof,
+                    q,
+                    fixes,
+                    allow_exile,
+                    clearable_masks,
+                    &t_kill,
+                    1,
+                    0,
+                    &ef_kill,
+                    DispRelaxMode::None,
+                    false,
+                ),
+                UnifiedOutcome::ExhaustedUnsat
+            );
+            if kill_unsat {
+                let uns_unsat = if !can_uns {
+                    true
+                } else {
+                    let mut ef_uns = ref_e_fate;
+                    ef_uns[ei_o] = TARGET_UNSUMMON;
+                    matches!(
+                        solve_unified_exact(
+                            base,
+                            prof,
+                            q,
+                            fixes,
+                            allow_exile,
+                            clearable_masks,
+                            &t_uns,
+                            1,
+                            1,
+                            &ef_uns,
+                            DispRelaxMode::None,
+                            false,
+                        ),
+                        UnifiedOutcome::ExhaustedUnsat
+                    )
+                };
+                if uns_unsat {
+                    zero_disp_unsat = true;
+                    extra_open_only_unsat = true;
+                }
+            }
+        }
+    }
+
+    if !zero_disp_unsat {
+        return ZeroTargetRefute::RelaxedSat;
+    }
+    if !disp_eff_may_help {
+        return ZeroTargetRefute::RefutedFull(fixes.to_vec());
+    }
+    if extra_open_only_unsat {
+        // Displacement might vacate the open enemy off the fixed mover's destination; static
+        // 0-disp `TurnSat` (`spell_sat_complete`) is already proven UNSAT.
+        return ZeroTargetRefute::RefutedStaticZeroDisp(fixes.to_vec());
+    }
+
+    let empty_targets = [TargetInfo::default(); MAX_DIRECT_TARGETS];
+    let vacate_stay_bb = match build_disp_zone_relax(
+        base,
+        prof,
+        q,
+        allow_exile,
+        clearable_masks,
+        &empty_targets,
+        0,
+    ) {
+        DispRelaxMode::Zone { vacate_stay_bb, .. } => vacate_stay_bb,
+        _ => fixed_stay_bb,
+    };
+    let non_disp_stay_bb = fixed_stay_bb & !vacate_stay_bb;
+    let sticky_disp = sticky_pin_bb_for(
+        base,
+        prof,
+        q,
+        allow_exile,
+        clearable_masks,
+        non_disp_stay_bb,
+    );
+    if zero_target_mode_unsat(
+        base,
+        q,
+        allow_exile,
+        clearable_masks,
+        non_disp_stay_bb,
+        sticky_disp,
+    ) {
+        ZeroTargetRefute::RefutedFull(fixes.to_vec())
+    } else {
+        ZeroTargetRefute::RefutedStaticZeroDisp(fixes.to_vec())
     }
 }
 
@@ -3128,7 +3545,7 @@ fn solve_unified_exact(
         if !try_realize {
             return UnifiedOutcome::RelaxedSat;
         }
-        return match try_zero_target_witness(base, q, fixes) {
+        return match try_zero_target_witness(base, q, fixes, allow_exile) {
             Some((spec, acts)) => UnifiedOutcome::Witness(spec, acts),
             None => UnifiedOutcome::CappedOrRealizeFailed,
         };
@@ -7362,7 +7779,7 @@ fn try_stage2_disp_witness(
                 }
 
                 let post_acts_opt = if m2 == 0 {
-                    try_zero_target_witness(&s1, &q2, &fixes2).map(|(_, a)| a)
+                    try_zero_target_witness(&s1, &q2, &fixes2, allow_exile).map(|(_, a)| a)
                 } else {
                     match solve_unified_exact(
                         &s1,
@@ -7909,6 +8326,23 @@ fn build_disp_zone_relax(
             continue;
         }
         let h1 = e.cell;
+        // Maximal enter set across Life 1 (unsticky) and Life 2 (if `Undying` clears friendly durs),
+        // plus minimum `eff_ward` across Life 1 and Life 2 (`#327` Guardrail #3, `#357` #3).
+        let est1 = base.unsticky_stats_at(h1);
+        let mut enter = enter_for_stats(&est1);
+        let eff_ward = if e.has_undying {
+            if let Some((_, eu)) = base.piece_at(h1) {
+                let mut dur2 = base.unit_dur_at(h1);
+                dur2.clear_friendly();
+                let est2 = dur2.apply_to(base.stats_for(1 - base.side, eu));
+                enter |= enter_for_stats(&est2);
+                e.ward.min(est2.ward)
+            } else {
+                0
+            }
+        } else {
+            e.ward
+        };
         let w5_chip_relax = e.has_undying || e.absorb > 0;
         let unit_pre_hittable = (e.def > 1 || w5_chip_relax)
             && (0..q.nf).any(|fi| {
@@ -7960,23 +8394,6 @@ fn build_disp_zone_relax(
             }
             continue;
         }
-        // Maximal enter set across Life 1 (unsticky) and Life 2 (if `Undying` clears friendly durs),
-        // plus minimum `eff_ward` across Life 1 and Life 2 (`#327` Guardrail #3, `#357` #3).
-        let est1 = base.unsticky_stats_at(h1);
-        let mut enter = enter_for_stats(&est1);
-        let eff_ward = if e.has_undying {
-            if let Some((_, eu)) = base.piece_at(h1) {
-                let mut dur2 = base.unit_dur_at(h1);
-                dur2.clear_friendly();
-                let est2 = dur2.apply_to(base.stats_for(1 - base.side, eu));
-                enter |= enter_for_stats(&est2);
-                e.ward.min(est2.ward)
-            } else {
-                0
-            }
-        } else {
-            e.ward
-        };
         enter_bb_arr[ei] = enter;
         eff_ward_arr[ei] = eff_ward;
 
@@ -8284,7 +8701,7 @@ fn solve_remapped_suffix(
     }
 
     let post_acts = if m2 == 0 {
-        try_zero_target_witness(s1, &q2, &fixes2).map(|(_, a)| a)?
+        try_zero_target_witness(s1, &q2, &fixes2, allow_exile).map(|(_, a)| a)?
     } else {
         match solve_unified_exact(
             s1,
@@ -9247,6 +9664,7 @@ fn try_doom_witness_unified(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::HashMap;
     use std::time::Instant;
 
@@ -9258,10 +9676,12 @@ mod tests {
         direct_spell_dp_enabled, disp_zone_decline_stats, max_disp_hexes_for_ward,
         spec_matches_fixes, spell_combat_complete, spell_combat_complete_with_disp,
         try_solve_direct, try_solve_direct_inner, CombatSpellProfile, DirectInnerOutcome,
-        DirectResult,
+        DirectResult, TL_DISP_ZONE_MIDTURN_OTHER,
     };
-    use crate::bitboard::{bit, cells, dilate, has};
-    use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK, REACH_BALL};
+    use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
+    use crate::game::{
+        encode_cell, Minions, MinionsMove, MinionsState, ATTACKED, PHASE_ATTACK, REACH_BALL,
+    };
     use crate::map::{idx, NO_CELL, NUM_CELLS};
     use crate::sat::{
         sat_solver_builds, spell_sat_complete, verify as sat_verify, Fix, SatResult, TurnSat,
@@ -14996,6 +15416,556 @@ mod tests {
         assert!(
             ref_full_cnt >= 95 && wit_cnt >= 40,
             "Wave-10 W5+B3 suite must achieve high direct witness & refutation! wit={wit_cnt}, ref={ref_full_cnt}, esc={esc_cnt}"
+        );
+    }
+
+    /// Wave-18 Fix 18C (`#593` #3, `#595` (a)): conclusive atomic `Minions` DFS proof for `m == 0`
+    /// pure-Rust refutation and upgraded zero-target witness:
+    /// - 8 targeted guardrails (`Sticky+Undying` Life-1 pop, non-`Undying` `Sticky` pin, Cat-1a
+    ///   `Fester+Stumble` chip+disp unblock, displaceable vs boxed-in/1-HP `TARGET_STAY` blockers,
+    ///   clearable `Flood+Normalize`, 2/3-unit `Move::Cycle`, `allow_exile=true/false` eviction,
+    ///   open-friend pigeonhole collision), PLUS
+    /// - 320 randomized `m == 0` boards with `Sticky`, `Sticky+Undying`, `TARGET_STAY` blockers,
+    ///   displacements (`ForceBack`/`Stumble`/`DoubleStumble`/`WildCard`/`Trap`), `Fester`/`Dismember`,
+    ///   `Normalize` + `Flood`/`Firestorm`, `Move::Cycle`, and `allow_exile = false/true`:
+    ///   asserting **0 false refutes**, **0 inconclusive DFS proofs**, **0 invalid witnesses**,
+    ///   **0 `midturn_other` declines**, and high pure-Rust refutation coverage!
+    #[test]
+    fn wave18_zero_target_m0_refute_dfs_300_guardrails() {
+        let roster = test_w6_roster();
+        let n0 = idx(0, 0);
+        let n1 = idx(8, 8);
+
+        // Guardrail 1: `Sticky + Undying` `TARGET_STAY` enemy poppable on Life 1 frees pinned
+        // friendly unit -> SAT (MUST NOT refute!).
+        {
+            let mut s = make_base(roster, &[(SpellId::Stumble, 1)], 1);
+            let f0 = idx(3, 3);
+            let dst = idx(2, 3);
+            let e_su = idx(4, 3); // adj to f0; Runner def 2, dmg 1 -> Grunt atk 1 pops Life 1!
+            let f_pop = idx(4, 2); // Grunt adj to e_su
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[f0 as usize] = encode_cell(0, Unit::slot(0));
+            s.cells[f_pop as usize] = encode_cell(0, Unit::slot(0));
+            s.cells[e_su as usize] = encode_cell(1, Unit::slot(6)); // def 2
+            s.set_damage_on(e_su, 1);
+            let est_b = s.stats_for(1, Unit::slot(6));
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.unit_durs[e_su as usize].apply_spell(&est_b, SpellId::Sticky);
+            sp.unit_durs[e_su as usize].apply_spell(&est_b, SpellId::Undying);
+            sp.has_any_dur = true;
+            s.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            let fixes = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e_su, t: TARGET_STAY },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f_pop, k: 0 },
+                Fix::Move { cell: f0, k: offset_index(f0, dst).unwrap() },
+            ];
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s, &fixes, false, full_combat_dfs_depth(&s), 500_000, &mut Vec::new()),
+                DfsVerdict::Found
+            );
+            assert!(
+                !matches!(try_solve_direct_inner(&s, &fixes, false), DirectInnerOutcome::RefutedFull(_) | DirectInnerOutcome::RefutedStaticZeroDisp(_)),
+                "G1: poppable Sticky+Undying TARGET_STAY enemy frees pinned friend -> MUST NOT refute!"
+            );
+        }
+
+        // Guardrail 2: `Sticky` (non-`Undying`) `TARGET_STAY` enemy with NO disp spells -> UNSAT,
+        // MUST refute cleanly in pure Rust (`RefutedFull`) and verify `ExhaustedUnsat` by DFS!
+        {
+            let mut s = make_base(roster, &[(SpellId::Fester, 1)], 1);
+            let f0 = idx(3, 3);
+            let dst = idx(2, 3);
+            let e_st = idx(4, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[f0 as usize] = encode_cell(0, Unit::slot(0));
+            s.cells[e_st as usize] = encode_cell(1, Unit::slot(2));
+            let est_b = s.stats_for(1, Unit::slot(2));
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.unit_durs[e_st as usize].apply_spell(&est_b, SpellId::Sticky);
+            sp.has_any_dur = true;
+            s.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            let fixes = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e_st, t: TARGET_STAY },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f0, k: offset_index(f0, dst).unwrap() },
+            ];
+            let res = try_solve_direct_inner(&s, &fixes, false);
+            assert!(
+                matches!(res, DirectInnerOutcome::RefutedFull(_)),
+                "G2: non-Undying Sticky TARGET_STAY with 0 disp MUST RefutedFull!"
+            );
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s, &fixes, false, full_combat_dfs_depth(&s), 500_000, &mut Vec::new()),
+                DfsVerdict::ExhaustedUnsat
+            );
+        }
+
+        // Guardrail 3: `Sticky` `TARGET_STAY` enemy + `Fester + Stumble`:
+        // - (3a) Damaged (`init_dmg = 1`): `Stumble` pushes `e_st` off `f0` -> SAT, MUST NOT `RefutedFull`!
+        // - (3b) Undamaged (`init_dmg = 0`, `f0` Sorcerer cannot non-lethally chip): Cat 1a `Fester`
+        //   requires `damage_on > 0`, so `e_st` is non-displaceable -> `RefutedFull` (DFS `ExhaustedUnsat`)!
+        {
+            let mut s = make_base(roster, &[(SpellId::Fester, 1), (SpellId::Stumble, 1)], 2);
+            let f0 = idx(3, 3);
+            let dst = idx(2, 3);
+            let e_st = idx(4, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[f0 as usize] = encode_cell(0, Unit::slot(5)); // Sorcerer `**`
+            s.cells[e_st as usize] = encode_cell(1, Unit::slot(2)); // Tank def 5, non-persistent
+            let est_b = s.stats_for(1, Unit::slot(2));
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.unit_durs[e_st as usize].apply_spell(&est_b, SpellId::Sticky);
+            sp.has_any_dur = true;
+            s.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            let fixes = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e_st, t: TARGET_STAY },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f0, k: offset_index(f0, dst).unwrap() },
+            ];
+            // 3b: undamaged -> UNSAT (`RefutedFull`), confirmed `ExhaustedUnsat` by DFS!
+            assert!(
+                matches!(try_solve_direct_inner(&s, &fixes, false), DirectInnerOutcome::RefutedFull(_)),
+                "G3b: undamaged unchippable Sticky TARGET_STAY with Fester+Stumble MUST RefutedFull!"
+            );
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s, &fixes, false, full_combat_dfs_depth(&s), 500_000, &mut Vec::new()),
+                DfsVerdict::ExhaustedUnsat
+            );
+            // 3a: damaged (`init_dmg = 1`) -> Stumble pushes e_st to (5,3) -> SAT!
+            let mut s_dmg = s.clone();
+            s_dmg.set_damage_on(e_st, 1);
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s_dmg, &fixes, false, full_combat_dfs_depth(&s_dmg), 500_000, &mut Vec::new()),
+                DfsVerdict::Found
+            );
+            assert!(
+                !matches!(try_solve_direct_inner(&s_dmg, &fixes, false), DirectInnerOutcome::RefutedFull(_)),
+                "G3a: damaged Sticky TARGET_STAY with Stumble -> MUST NOT RefutedFull!"
+            );
+        }
+
+        // Guardrail 4: `TARGET_STAY` blocker at `(4,3)` with `Stumble`:
+        // - (4a) when `(5,3)` is empty and `e_blk` is damaged -> SAT (`!RefutedFull`),
+        // - (4b) when `e_blk` is 1-HP undamaged (unchippable) or boxed in by water -> `RefutedFull`!
+        {
+            let mut s = make_base(roster, &[(SpellId::Stumble, 1), (SpellId::ForceBack, 1)], 2);
+            let f0 = idx(3, 3);
+            let e_blk = idx(4, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[f0 as usize] = encode_cell(0, Unit::slot(0));
+            s.cells[e_blk as usize] = encode_cell(1, Unit::slot(0)); // def 3
+            s.set_damage_on(e_blk, 1);
+            s.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            let fixes = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e_blk, t: TARGET_STAY },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f0, k: offset_index(f0, e_blk).unwrap() },
+            ];
+            // 4a: displaceable -> SAT!
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s, &fixes, false, full_combat_dfs_depth(&s), 500_000, &mut Vec::new()),
+                DfsVerdict::Found
+            );
+            assert!(
+                !matches!(try_solve_direct_inner(&s, &fixes, false), DirectInnerOutcome::RefutedFull(_)),
+                "G4a: displaceable TARGET_STAY blocker -> MUST NOT RefutedFull!"
+            );
+            // 4b: box in `e_blk` completely (all 5 other neighbors water, f0 fixed to e_blk) -> UNSAT!
+            let mut s_box = s.clone();
+            for &w in &[idx(4, 2), idx(5, 2), idx(5, 3), idx(3, 4), idx(4, 4)] {
+                s_box.water |= bit(w);
+            }
+            // Make `e_blk` undamaged with `f0` a Sorcerer (`Attack::Unsummon`) on non-persistent
+            // `e_blk` and NO Cat-1a damage spells in hand -> `e_blk` is 100% unchippable!
+            s_box.set_damage_on(e_blk, 0);
+            s_box.cells[f0 as usize] = encode_cell(0, Unit::slot(5)); // Sorcerer cannot chip non-persistent STAY!
+            assert!(
+                matches!(try_solve_direct_inner(&s_box, &fixes, false), DirectInnerOutcome::RefutedFull(_)),
+                "G4b: unchippable undamaged TARGET_STAY blocker -> MUST RefutedFull!"
+            );
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s_box, &fixes, false, full_combat_dfs_depth(&s_box), 500_000, &mut Vec::new()),
+                DfsVerdict::ExhaustedUnsat
+            );
+        }
+
+        // Guardrail 5: Clearable `Flood` terrain + `Normalize` blocking fixed mover -> SAT, MUST NOT refute!
+        {
+            let mut s = make_base(roster, &[(SpellId::Normalize, 1), (SpellId::Stumble, 1)], 1);
+            let f0 = idx(3, 3);
+            let dst = idx(4, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[f0 as usize] = encode_cell(0, Unit::slot(0));
+            s.spells.as_deref_mut().unwrap().terrains[TerrainKind::Flood.index()] = dst;
+            s.water |= bit(idx(1, 0)) | bit(idx(0, 1));
+            let fixes = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: f0, k: offset_index(f0, dst).unwrap() },
+            ];
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s, &fixes, false, full_combat_dfs_depth(&s), 500_000, &mut Vec::new()),
+                DfsVerdict::Found
+            );
+            assert!(
+                !matches!(try_solve_direct_inner(&s, &fixes, false), DirectInnerOutcome::RefutedFull(_) | DirectInnerOutcome::RefutedStaticZeroDisp(_)),
+                "G5: clearable Flood + Normalize -> MUST NOT refute!"
+            );
+        }
+
+        // Guardrail 6: `Move::Cycle` 2-unit & 3-unit swaps on `m == 0` -> SAT, MUST NOT refute!
+        {
+            let mut s = make_base(roster, &[(SpellId::Stumble, 1)], 1);
+            let a = idx(3, 3);
+            let b = idx(4, 3);
+            let c = idx(3, 4);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[a as usize] = encode_cell(0, Unit::slot(0));
+            s.cells[b as usize] = encode_cell(0, Unit::slot(0));
+            s.cells[c as usize] = encode_cell(0, Unit::slot(0));
+            // Flood all surrounding hexes so ONLY the 3-cycle A->B->C->A is legal!
+            let keep = bit(n0) | bit(n1) | bit(a) | bit(b) | bit(c);
+            s.water = FULL & !keep;
+            let fixes_3cyc = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: a, k: offset_index(a, b).unwrap() },
+                Fix::Move { cell: b, k: offset_index(b, c).unwrap() },
+                Fix::Move { cell: c, k: offset_index(c, a).unwrap() },
+            ];
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s, &fixes_3cyc, false, full_combat_dfs_depth(&s), 500_000, &mut Vec::new()),
+                DfsVerdict::Found
+            );
+            let res = try_solve_direct_inner(&s, &fixes_3cyc, false);
+            assert!(
+                matches!(res, DirectInnerOutcome::Witness(_, _)),
+                "G6: 3-unit Move::Cycle on m==0 must produce direct Witness (never refute)!"
+            );
+        }
+
+        // Guardrail 7: Open friend `b` boxed in on `a`'s `fixed_dest`:
+        // - `allow_exile = true` -> SAT (exiles `b`, direct Witness!),
+        // - `allow_exile = false` -> UNSAT (`RefutedFull`, confirmed `ExhaustedUnsat` by DFS!).
+        {
+            let mut s = make_base(roster, &[(SpellId::Stumble, 1)], 1);
+            let a = idx(3, 3);
+            let b = idx(4, 3);
+            let e_st = idx(5, 3);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[a as usize] = encode_cell(0, Unit::slot(5)); // Sorcerer can move to b, cannot chip non-persistent e_st
+            s.cells[b as usize] = encode_cell(0, Unit::slot(5));
+            s.cells[e_st as usize] = encode_cell(1, Unit::slot(2)); // undamaged Sticky pinning b!
+            let est_b = s.stats_for(1, Unit::slot(2));
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.unit_durs[e_st as usize].apply_spell(&est_b, SpellId::Sticky);
+            sp.has_any_dur = true;
+            let keep = bit(n0) | bit(n1) | bit(a) | bit(b) | bit(e_st);
+            s.water = FULL & !keep;
+            let fixes = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Fate { cell: e_st, t: TARGET_STAY },
+                Fix::Move { cell: n0, k: 0 },
+                Fix::Move { cell: a, k: offset_index(a, b).unwrap() },
+            ];
+            // allow_exile = true -> b can Exile out of the way -> direct Witness!
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s, &fixes, true, full_combat_dfs_depth(&s), 500_000, &mut Vec::new()),
+                DfsVerdict::Found
+            );
+            assert!(
+                matches!(try_solve_direct_inner(&s, &fixes, true), DirectInnerOutcome::Witness(_, _)),
+                "G7a: allow_exile=true lets Sticky-pinned open friend Exile -> direct Witness!"
+            );
+            // allow_exile = false -> b cannot move (Sticky) and cannot exile -> RefutedFull!
+            assert!(
+                matches!(try_solve_direct_inner(&s, &fixes, false), DirectInnerOutcome::RefutedFull(_)),
+                "G7b: allow_exile=false blocks Sticky-pinned open friend -> RefutedFull!"
+            );
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s, &fixes, false, full_combat_dfs_depth(&s), 500_000, &mut Vec::new()),
+                DfsVerdict::ExhaustedUnsat
+            );
+        }
+
+        // Guardrail 8: Pigeonhole collision of 2 non-exilable open friends competing for 1 exit hex
+        // (`allow_exile = false`): `b1=(3,2)` and `b2=(3,4)` are evicted by `a1->b1` and `a2->b2`
+        // while `a1`/`a2`/`(2,3)` are all claimed by other fixed friends, leaving ONLY `h_exit=(3,3)` -> `RefutedFull`!
+        {
+            let mut s = make_base(roster, &[(SpellId::Stumble, 1)], 1);
+            let n0_close = idx(1, 2);
+            let a1 = idx(2, 2);
+            let b1 = idx(3, 2);
+            let c_stay = idx(2, 3);
+            let d_mv = idx(1, 4);
+            let a2 = idx(2, 4);
+            let b2 = idx(3, 4);
+            let h_exit = idx(3, 3);
+            s.cells[n0_close as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[a1 as usize] = encode_cell(0, Unit::slot(0));
+            s.cells[b1 as usize] = encode_cell(0, Unit::slot(0));
+            s.cells[c_stay as usize] = encode_cell(0, Unit::slot(0));
+            s.cells[d_mv as usize] = encode_cell(0, Unit::slot(0));
+            s.cells[a2 as usize] = encode_cell(0, Unit::slot(0));
+            s.cells[b2 as usize] = encode_cell(0, Unit::slot(0));
+            let keep = bit(n0_close)
+                | bit(n1)
+                | bit(a1)
+                | bit(b1)
+                | bit(c_stay)
+                | bit(d_mv)
+                | bit(a2)
+                | bit(b2)
+                | bit(h_exit);
+            s.water = FULL & !keep;
+            let fixes = [
+                Fix::Fate { cell: n1, t: TARGET_STAY },
+                Fix::Move { cell: n0_close, k: offset_index(n0_close, a1).unwrap() },
+                Fix::Move { cell: a1, k: offset_index(a1, b1).unwrap() },
+                Fix::Move { cell: c_stay, k: 0 },
+                Fix::Move { cell: d_mv, k: offset_index(d_mv, a2).unwrap() },
+                Fix::Move { cell: a2, k: offset_index(a2, b2).unwrap() },
+            ];
+            assert!(
+                matches!(try_solve_direct_inner(&s, &fixes, false), DirectInnerOutcome::RefutedFull(_)),
+                "G8: 2 non-exilable open friends competing for 1 exit hex -> MUST RefutedFull!"
+            );
+            assert_eq!(
+                dfs_realize_fixes_conclusive(&s, &fixes, false, full_combat_dfs_depth(&s), 500_000, &mut Vec::new()),
+                DfsVerdict::ExhaustedUnsat
+            );
+        }
+
+        // ── 320-Board Randomized `m == 0` Conclusive Atomic DFS Stress Suite ─────────────────
+        let mut rng = ChaCha8Rng::seed_from_u64(0x18C0_0000_2026);
+        let arena = [
+            idx(2, 2),
+            idx(3, 2),
+            idx(4, 2),
+            idx(2, 3),
+            idx(3, 3),
+            idx(4, 3),
+            idx(2, 4),
+            idx(3, 4),
+            idx(4, 4),
+        ];
+        let arena_bb: Bb = arena.iter().fold(0u128, |acc, &c| acc | bit(c));
+        let units_pool = [
+            Unit::slot(0), // Grunt spd 1, def 3
+            Unit::slot(2), // Tank spd 1, def 5
+            Unit::slot(6), // Runner spd 2, def 2
+            Unit::slot(9), // WardTank ward 1, def 5
+        ];
+        let spell_pool = [
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::ForceBack,
+            SpellId::WildCard,
+            SpellId::Trap,
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Normalize,
+            SpellId::ManaWell,
+        ];
+
+        let mut wit_cnt = 0usize;
+        let mut ref_full_cnt = 0usize;
+        let mut ref_static_cnt = 0usize;
+        let mut esc_cnt = 0usize;
+        let mut inconclusive = 0usize;
+        let tl_mid0 = TL_DISP_ZONE_MIDTURN_OTHER.with(Cell::get);
+        let d_before = disp_zone_decline_stats();
+
+        for case in 0..320usize {
+            let allow_exile = case % 3 == 0;
+            let mut used = bit(n0) | bit(n1);
+            let mut hand_vec: Vec<(SpellId, u8)> = Vec::new();
+            let add_card = |hv: &mut Vec<(SpellId, u8)>, sp: SpellId| {
+                if let Some(e) = hv.iter_mut().find(|(x, _)| *x == sp) {
+                    e.1 = (e.1 + 1).min(2);
+                } else {
+                    hv.push((sp, 1));
+                }
+            };
+            // Always include 1-2 disp/utility spells to specifically exercise `disp_eff_may_help` & `midturn_other == 0`!
+            if case % 5 != 0 {
+                add_card(
+                    &mut hand_vec,
+                    [
+                        SpellId::Stumble,
+                        SpellId::ForceBack,
+                        SpellId::DoubleStumble,
+                        SpellId::WildCard,
+                        SpellId::Trap,
+                    ][case % 5],
+                );
+            }
+            if rng.gen_bool(0.5) {
+                add_card(
+                    &mut hand_vec,
+                    spell_pool[rng.gen_range(0..spell_pool.len())],
+                );
+            }
+            let mana = rng.gen_range(-1..=2) as i8;
+            let mut s = make_base(roster, &hand_vec, mana);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            // Flood outside the 3x3 arena (and around n0/n1) so atomic DFS is 100% conclusive!
+            s.water = FULL & !(arena_bb | bit(n0) | bit(n1));
+            // Optional 1-2 extra water/terrain cells inside the arena.
+            if rng.gen_bool(0.35) {
+                let wc = arena[rng.gen_range(0..arena.len())];
+                if rng.gen_bool(0.5) {
+                    s.water |= bit(wc);
+                    used |= bit(wc);
+                } else {
+                    let tk = if rng.gen_bool(0.5) {
+                        TerrainKind::Flood
+                    } else {
+                        TerrainKind::Firestorm
+                    };
+                    s.spells.as_deref_mut().unwrap().terrains[tk.index()] = wc;
+                }
+            }
+
+            let mut f_cells = Vec::new();
+            let mut e_cells = Vec::new();
+            let nf = rng.gen_range(1..=3);
+            for _ in 0..nf {
+                let avail: Vec<u8> = arena.iter().copied().filter(|&c| !has(used, c)).collect();
+                if avail.is_empty() {
+                    break;
+                }
+                let c = avail[rng.gen_range(0..avail.len())];
+                used |= bit(c);
+                let fu = units_pool[rng.gen_range(0..units_pool.len())];
+                s.cells[c as usize] = encode_cell(0, fu);
+                if rng.gen_bool(0.25) {
+                    s.pstate[c as usize] |= ATTACKED;
+                }
+                f_cells.push(c);
+            }
+            let ne = rng.gen_range(1..=2);
+            for _ in 0..ne {
+                let avail: Vec<u8> = arena.iter().copied().filter(|&c| !has(used, c)).collect();
+                if avail.is_empty() {
+                    break;
+                }
+                let c = avail[rng.gen_range(0..avail.len())];
+                used |= bit(c);
+                let eu = units_pool[rng.gen_range(0..units_pool.len())];
+                s.cells[c as usize] = encode_cell(1, eu);
+                if rng.gen_bool(0.55) {
+                    let est_b = s.stats_for(1, eu);
+                    let sp = s.spells.as_deref_mut().unwrap();
+                    sp.unit_durs[c as usize].apply_spell(&est_b, SpellId::Sticky);
+                    if rng.gen_bool(0.35) {
+                        sp.unit_durs[c as usize].apply_spell(&est_b, SpellId::Undying);
+                    }
+                    sp.has_any_dur = true;
+                }
+                if rng.gen_bool(0.4) {
+                    let def = s.effective_stats_at(c).defense;
+                    if def > 1 {
+                        s.set_damage_on(c, rng.gen_range(1..def));
+                    }
+                }
+                e_cells.push(c);
+            }
+
+            // Build an `m == 0` query: every fixed enemy fate is `TARGET_STAY` (some open!).
+            let mut fixes = vec![Fix::Fate { cell: n1, t: TARGET_STAY }];
+            for &ec in &e_cells {
+                if rng.gen_bool(0.8) {
+                    fixes.push(Fix::Fate { cell: ec, t: TARGET_STAY });
+                }
+            }
+            fixes.push(Fix::Move { cell: n0, k: 0 });
+            for &fc in &f_cells {
+                if rng.gen_bool(0.75) {
+                    let spd = s.unsticky_stats_at(fc).speed as usize;
+                    let ball: Vec<u8> = cells(REACH_BALL[fc as usize][spd.min(2)] & arena_bb).collect();
+                    if !ball.is_empty() {
+                        let dst = ball[rng.gen_range(0..ball.len())];
+                        if let Some(k) = offset_index(fc, dst) {
+                            fixes.push(Fix::Move { cell: fc, k });
+                        }
+                    }
+                }
+            }
+
+            match try_solve_direct_inner(&s, &fixes, allow_exile) {
+                DirectInnerOutcome::Witness(spec, acts) => {
+                    assert!(sat_verify(&s, &spec, &acts).is_ok());
+                    assert!(spec_matches_fixes(&spec, &fixes));
+                    wit_cnt += 1;
+                }
+                DirectInnerOutcome::RefutedFull(core) => {
+                    let mut trace = Vec::new();
+                    match dfs_realize_fixes_conclusive(
+                        &s,
+                        &core,
+                        allow_exile,
+                        full_combat_dfs_depth(&s),
+                        1_500_000,
+                        &mut trace,
+                    ) {
+                        DfsVerdict::Found => {
+                            panic!(
+                                "wave18_m0 case={case}: FALSE REFUTE vs conclusive DFS! allow_exile={allow_exile} core={core:?} fixes={fixes:?} hand={hand_vec:?} mana={mana} trace={trace:?}"
+                            );
+                        }
+                        DfsVerdict::ExhaustedUnsat => ref_full_cnt += 1,
+                        DfsVerdict::Inconclusive => inconclusive += 1,
+                    }
+                }
+                DirectInnerOutcome::RefutedStaticZeroDisp(core) => {
+                    assert!(
+                        !matches!(spell_sat_complete(&s, &core, allow_exile), SatResult::Witness(..)),
+                        "wave18_m0 case={case}: RefutedStaticZeroDisp disagreed with TurnSat! core={core:?} fixes={fixes:?}"
+                    );
+                    ref_static_cnt += 1;
+                }
+                DirectInnerOutcome::EscalateToSat => {
+                    esc_cnt += 1;
+                }
+            }
+        }
+        let tl_mid_delta = TL_DISP_ZONE_MIDTURN_OTHER.with(Cell::get) - tl_mid0;
+        let d_after = disp_zone_decline_stats();
+        let d_delta: [u64; 6] = [
+            d_after[0] - d_before[0],
+            d_after[1] - d_before[1],
+            d_after[2] - d_before[2],
+            d_after[3] - d_before[3],
+            d_after[4] - d_before[4],
+            d_after[5] - d_before[5],
+        ];
+        eprintln!(
+            "[wave18_zero_target_m0_refute_dfs_300_guardrails] 320 boards: wit={wit_cnt}, ref_full={ref_full_cnt} (inconclusive={inconclusive}), ref_static={ref_static_cnt}, esc={esc_cnt} | tl_midturn_other={tl_mid_delta} disp_zone_delta={d_delta:?} | 0 false refutes"
+        );
+        assert_eq!(inconclusive, 0, "all m==0 RefutedFull queries must be conclusively verified by DFS");
+        assert_eq!(
+            tl_mid_delta, 0,
+            "m==0 queries must NOT fall into midturn_other (DISP_ZONE_DECLINE[0])!"
+        );
+        assert!(
+            ref_full_cnt + ref_static_cnt >= 60 && wit_cnt >= 30,
+            "m==0 suite must achieve high pure-Rust refutation & witness counts! wit={wit_cnt}, ref_full={ref_full_cnt}, ref_static={ref_static_cnt}, esc={esc_cnt}"
         );
     }
 }

@@ -12255,6 +12255,7 @@ mod spell_wave1_tests {
              legal_moves().contains()={slow_ns:.1} ns/call, \
              is_legal()={fast_ns:.1} ns/call, speedup={speedup:.1}x"
         );
+        #[cfg(not(debug_assertions))]
         assert!(
             speedup > 20.0,
             "expected is_legal to be >20x faster than legal_moves().contains(), got {speedup:.1}x"

@@ -5467,12 +5467,15 @@ mod exile_tests {
         );
         let st_ed = st_spawn.spell_child(PCB_DONE_CHOICE, 0);
         let sh_ch = 1u8; // Shield
-        let st_sh = st_ed.spell_child(sh_ch, idx(1, 0));
-        let st_s0 = st_sh.spell_child(END_DUR_DONE_CHOICE, 0);
+        let mut st_s0 = st_ed.spell_child(sh_ch, idx(1, 0));
+        if st_s0.stage == Stage::EndDurations {
+            st_s0 = st_s0.spell_child(END_DUR_DONE_CHOICE, 0);
+        }
         assert_eq!(st_s0.stage, Stage::CardSettlement);
         let sink_buy = st_s0.spell_child(SETTLE_SKIP_OR_RANDOM_CHOICE, 0);
         let sink_raise = st_s0.spell_child(SETTLE_ALT_CARD_CHOICE, SpellId::RaiseZombie as u8);
         for (label, sink) in [("buy_spawn", &sink_buy), ("raise_zombie", &sink_raise)] {
+            assert!(!sink.invalid, "{label}: settled sink must be valid");
             let spec = sink.done();
             assert_eq!(spec.spells.pcb_mode, 1);
             let d_st = decl_state(&start, spec);
