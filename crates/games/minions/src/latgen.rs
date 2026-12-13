@@ -63,7 +63,7 @@ use serde_json::{from_slice, json, to_vec, Value};
 
 use crate::bitboard::Bb;
 use crate::cdf::CdfHead;
-use crate::direct_spell_dp::direct_spell_dp_stats;
+use crate::direct_spell_dp::{direct_spell_dp_stats, disp_zone_decline_stats};
 use crate::game::{
     match_equity_even, match_equity_slope, Minions, MinionsState, BID_MAX, BID_MIN,
     LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3, STATE_BYTES_V5,
@@ -10223,7 +10223,13 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                             ur[0], ur[1], ur[2], ur[3], ur[4], ur[5]
                         );
                     }
-                    // MERGE_HOOK_DISP_ZONE_DECLINE
+                    let dz = disp_zone_decline_stats();
+                    if dz.iter().sum::<u64>() > 0 {
+                        eprintln!(
+                            "    disp_zone: midturn_other={} w5_unsafe={} b3_gate={} relaxed_sat={} refuted={} static_bypass={}",
+                            dz[0], dz[1], dz[2], dz[3], dz[4], dz[5]
+                        );
+                    }
                 }
                 let rp: Vec<f64> = crate::lattice_ort::RUN_PROF
                     .iter()
