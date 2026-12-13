@@ -81,8 +81,9 @@ use crate::direct_spell_dp::{
 use crate::map::{cell_name, dist, rot, NO_CELL, NUM_CELLS};
 use crate::pcb::{pcb_enumerate_pareto, pcb_realize_to_moves, PcbCtx, PcbRealization};
 use crate::sat::{
-    enumerate_combat_pareto, has_cached_spell_sat, has_combat_spells, has_disp_spells,
-    populate_combat_spell_spec, pure_sat_complete, verify as sat_verify, Fix, SatResult,
+    enumerate_combat_pareto, has_cached_pure_sat, has_cached_spell_sat, has_combat_spells,
+    has_disp_spells, populate_combat_spell_spec, pure_sat_complete, verify as sat_verify, Fix,
+    SatResult,
 };
 use crate::spells::{
     DurCast, EnemyDisp, PhiEval, SpellId, SpellTurnSpec, TerrainOp, MAX_DUR_CASTS, NUM_SPELLS,
@@ -1913,11 +1914,13 @@ fn replay_sat_order(
 
 /// Realize pure-unit (0-spell) combat via pure-Rust `direct_spell_dp::try_solve_direct` first
 /// (avoiding cold C++ `TurnSat::new_with_exile` builds on both feasible and refuted post-terrain
-/// boards), falling back to cached incremental `pure_sat_complete` only on `EscalateToSat`.
+/// boards), falling back to cached incremental `pure_sat_complete` only on `EscalateToSat` and
+/// when `allow_cold_sat || has_cached_pure_sat(base, allow_exile)`.
 fn realize_combat_with_pure_sat(
     base: &MinionsState,
     spec: &TurnSpec,
     allow_exile: bool,
+    allow_cold_sat: bool,
 ) -> SatRealizeOutcome {
     let mut fixes: Vec<Fix> = Vec::new();
     for c in 0..NUM_CELLS as u8 {
@@ -1969,6 +1972,10 @@ fn realize_combat_with_pure_sat(
             }
             DirectResult::EscalateToSat => {}
         }
+    }
+
+    if !allow_cold_sat && !has_cached_pure_sat(base, allow_exile) {
+        return SatRealizeOutcome::Unresolved;
     }
 
     match pure_sat_complete(base, &fixes, allow_exile) {
@@ -2221,13 +2228,14 @@ fn attack_part_combat_only_inner(
     let mut sat_refuted = false;
 
     // Pure-unit DP/SAT before spell-SAT when no combat spells are declared and no spell-SAT solver
-    // is already cached for `(base, allow_exile)` (avoids constructing a heavy
-    // `TurnSat::new_with_spells` or `TurnSat::new_with_exile` when pure-Rust DP decides it).
+    // is already cached for `(base, allow_exile)`. When `has_cspells` is true, allow pure-Rust
+    // `try_solve_direct` and already-cached `pure_sat` ONLY (`allow_cold_sat = !has_cspells`) so
+    // we never waste a cold `TurnSat::new_with_exile` build right before `spell_sat_complete`.
     if allow_spell_sat
         && !wants_combat_spells(&spec.spells)
         && (!base.spells_enabled || !has_cached_spell_sat(base, allow_exile))
     {
-        match realize_combat_with_pure_sat(base, &fc_sp, allow_exile) {
+        match realize_combat_with_pure_sat(base, &fc_sp, allow_exile, !has_cspells) {
             SatRealizeOutcome::Realized(s_p, p_acts) => return Ok((s_p, p_acts)),
             SatRealizeOutcome::Refuted if !has_cspells => sat_refuted = true,
             SatRealizeOutcome::Refuted | SatRealizeOutcome::Unresolved => {}
@@ -6450,6 +6458,7 @@ mod w456_combat_turn_tests {
     use crate::bitboard::bit;
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NO_CELL, NUM_CELLS};
+    use crate::sat::{clear_sat_lru_caches, has_cached_pure_sat, sat_solver_builds};
     use crate::spells::{
         DurCast, EnemyDisp, SpellId, TerrainOp, FULL_46_SPELL_MASK, TERRAIN_OP_SPELL,
     };
@@ -7060,5 +7069,96 @@ mod w456_combat_turn_tests {
                 "N3d: chip_enemy_preferring must NOT kill a TARGET_STAY enemy via crit_stacks!"
             );
         }
+    }
+
+    #[test]
+    fn attack_part_combat_only_skips_cold_pure_sat_on_combat_spell_board() {
+        clear_sat_lru_caches();
+        let roster = w456_roster();
+        let u_grunt = Unit::slot(0); // atk 1, def 3, spd 1
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+
+        // 1. On a `has_combat_spells` board where pure-unit DP escalates (`nf > MAX_UNITS`) and
+        //    combat spells are needed (`2x Fester` + 1 atk = 3 dmg), `attack_part_combat_only`
+        //    MUST NOT build a cold `PURE_SAT_CACHE` (`TurnSat::new_with_exile`) solver before
+        //    `spell_sat_complete`!
+        let mut s = base_turn(roster, &[(SpellId::Fester, 2)], 2);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        // Place 33 friends so `ParsedQuery::exceeded_unit_cap` forces `try_solve_direct`
+        // to return `EscalateToSat`, testing the cold-SAT gate directly!
+        let f_atk = idx(3, 3);
+        let e_tgt = idx(3, 4);
+        s.cells[f_atk as usize] = encode_cell(0, u_grunt);
+        s.cells[e_tgt as usize] = encode_cell(1, u_grunt); // def 3: 2x Fester (2) + atk 1 = 3 kills!
+        // Add 31 stationary friends at far hexes so `nf = 33 > MAX_UNITS (32)` -> direct DP escalates!
+        let mut extra = 0usize;
+        for r in 0..5u8 {
+            for q in 5..10u8 {
+                let c = idx(q, r);
+                if s.cells[c as usize] == 0 && extra < 31 {
+                    s.cells[c as usize] = encode_cell(0, u_grunt);
+                    extra += 1;
+                }
+            }
+        }
+        for r in 5..8u8 {
+            for q in 5..10u8 {
+                let c = idx(q, r);
+                if s.cells[c as usize] == 0 && extra < 31 {
+                    s.cells[c as usize] = encode_cell(0, u_grunt);
+                    extra += 1;
+                }
+            }
+        }
+        assert_eq!(extra, 31);
+        let mut spec = TurnSpec::empty();
+        for c in 0..NUM_CELLS {
+            if let Some((0, _)) = s.piece_at(c as u8) {
+                spec.moves[c] = 0;
+            }
+        }
+        spec.targets[e_tgt as usize] = TARGET_KILL;
+
+        let builds_before = sat_solver_builds();
+        let (s_cs, acts) = attack_part_combat_only(&s, &spec, false)
+            .expect("Fix 2E: attack_part_combat_only must realize via spell SAT");
+        let _ = assert_legal_seq(&s, &acts);
+        assert!(s_cs.piece_at(e_tgt).is_none());
+        assert!(
+            !has_cached_pure_sat(&s, false),
+            "Fix 2E: must NOT build cold TurnSat::new_with_exile on has_combat_spells board!"
+        );
+        assert_eq!(
+            sat_solver_builds() - builds_before,
+            1,
+            "Fix 2E: expected exactly 1 TurnSat build (spell SAT only, 0 pure SAT builds)"
+        );
+
+        // 2. On a 0-spell `spells_enabled` board where fast realization falls short,
+        //    `attack_part_combat_only` routes through `try_solve_direct` with 0 CaDiCaL builds!
+        clear_sat_lru_caches();
+        let mut s0 = base_turn(roster, &[], 0);
+        let f1 = idx(3, 3);
+        let e1 = idx(3, 4);
+        s0.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s0.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s0.cells[f1 as usize] = encode_cell(0, u_grunt); // atk 1
+        s0.cells[e1 as usize] = encode_cell(1, u_grunt); // def 3: impossible without spells
+        let mut sp0 = TurnSpec::empty();
+        sp0.moves[n0 as usize] = 0;
+        sp0.moves[f1 as usize] = 0;
+        sp0.targets[e1 as usize] = TARGET_KILL;
+        let b0 = sat_solver_builds();
+        assert!(
+            attack_part_combat_only(&s0, &sp0, false).is_err(),
+            "0-spell impossible kill must fail"
+        );
+        assert_eq!(
+            sat_solver_builds(),
+            b0,
+            "Fix 2E: 0-spell refute in realize_combat_with_pure_sat must use try_solve_direct (0 CaDiCaL builds)"
+        );
     }
 }

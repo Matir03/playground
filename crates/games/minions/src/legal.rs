@@ -6937,6 +6937,48 @@ pub fn check_exile(
         .map(|res| res.map(|(w, actions, _)| (w, actions)))
 }
 
+/// True iff `base` carries mid-turn spell state (`repeat_spell`, `force_backed`, `crit_stacks`, or
+/// pre-existing enemy `ImpendingDoom`) not encoded by `legal::Root` / `decide`.
+#[inline]
+fn has_unencoded_midturn_state(base: &MinionsState) -> bool {
+    let Some(sp) = base.spells.as_deref() else {
+        return false;
+    };
+    if sp.repeat_spell || sp.force_backed != 0 || sp.crit_stacks.iter().any(|&c| c > 0) {
+        return true;
+    }
+    if sp.has_any_dur {
+        for e in cells(base.side_bb(1 - base.side)) {
+            if sp.unit_durs[e as usize].doom_count() > 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Release-mode soundness guard for [`check_exile_with_end`] and [`construct_only_exile`] on
+/// boards with active terrains/blockades or unencoded mid-turn spell state: replays every action
+/// in `p.actions` on the real `base` with `Minions::is_legal` and verifies either win/board-reset
+/// (`p.won`) or `EndPhase` legality + `sat_verify(base, &p.spec, &p.actions)`.
+fn verify_plan_for_release(base: &MinionsState, p: &Plan) -> bool {
+    let mut s = base.clone();
+    for mv in &p.actions {
+        if !Minions::is_legal(&s, mv) {
+            return false;
+        }
+        s = Minions::apply(&s, mv);
+    }
+    if p.won {
+        let board_reset = (!base.post_reset_same_turn && s.post_reset_same_turn)
+            || s.scores != base.scores;
+        s.winner == base.side + 1 || board_reset
+    } else {
+        Minions::is_legal(&s, &MinionsMove::EndPhase)
+            && sat_verify(base, &p.spec, &p.actions).is_ok()
+    }
+}
+
 /// [`check_exile`] also returning the pre-`EndPhase` end state (`Some(p.end)` when `!p.won`) so
 /// callers can store `ictx` directly without re-running [`decide`] inside [`ctx_of`].
 pub(crate) fn check_exile_with_end(
@@ -6948,8 +6990,15 @@ pub(crate) fn check_exile_with_end(
 ) -> Option<Result<(TurnSpec, Vec<MinionsMove>, Option<MinionsState>), Reason>> {
     let root = root_of(base);
     let q = query_from_exile(&root, spec, fated, moved, allow_exile);
+    let midturn_unencoded = base.spells_enabled && has_unencoded_midturn_state(base);
+    let need_release_verify =
+        base.spells_enabled && (base.has_any_terrain_or_blockade() || midturn_unencoded);
     match decide(&root, &q) {
         Verdict::Accept(p) => {
+            if need_release_verify && !verify_plan_for_release(base, &p) {
+                add(LEGAL + 2, 1);
+                return None;
+            }
             let mut w = p.spec;
             w.spawns = spec.spawns;
             let mut actions = p.actions;
@@ -6967,10 +7016,8 @@ pub(crate) fn check_exile_with_end(
                                 | MinionsMove::CastSpell3 { .. }
                         )
                     });
-                let end_ok = is_zero_spell
-                    && (!base.spells_enabled
-                        || !base.has_any_terrain_or_blockade()
-                        || sat_verify(base, &p.spec, &actions).is_ok());
+                // `need_release_verify` already verified `sat_verify(base, &p.spec, &actions)`.
+                let end_ok = is_zero_spell;
                 // the attack-phase path as the exact cache holds them: closed by the `EndPhase` into the spawn phase
                 actions.push(MinionsMove::EndPhase);
                 end_ok.then_some(p.end)
@@ -6986,8 +7033,13 @@ pub(crate) fn check_exile_with_end(
             Some(Ok((w, actions, end_opt)))
         }
         Verdict::Reject(r) => {
-            add(LEGAL + 1, 1);
-            Some(Err(r))
+            if midturn_unencoded {
+                add(LEGAL + 2, 1);
+                None
+            } else {
+                add(LEGAL + 1, 1);
+                Some(Err(r))
+            }
         }
         Verdict::Undecided(_) => {
             add(LEGAL + 2, 1);
@@ -7008,6 +7060,8 @@ pub(crate) fn construct_only_exile(
 ) -> Option<(TurnSpec, Vec<MinionsMove>)> {
     let root = root_of(base);
     let q = query_from_exile(&root, spec, fated, moved, allow_exile);
+    let need_release_verify = base.spells_enabled
+        && (base.has_any_terrain_or_blockade() || has_unencoded_midturn_state(base));
     let stays = stay_bb(&root, &q);
     let (layer, all_dead) = layers(&root, &q);
     let necro = root.enemy_necro;
@@ -7018,14 +7072,17 @@ pub(crate) fn construct_only_exile(
         Some((wl, wd)) => (wl.as_slice(), *wd),
         None => (&layer, all_dead),
     };
-    let finish_plan = |p: Plan| -> (TurnSpec, Vec<MinionsMove>) {
+    let finish_plan = |p: Plan| -> Option<(TurnSpec, Vec<MinionsMove>)> {
+        if need_release_verify && !verify_plan_for_release(base, &p) {
+            return None;
+        }
         let mut w = p.spec;
         w.spawns = spec.spawns;
         let mut actions = p.actions;
         if !p.won {
             actions.push(MinionsMove::EndPhase);
         }
-        (w, actions)
+        Some((w, actions))
     };
     if let Some(n) = necro {
         if q.fate[n] == Fate::Kill {
@@ -7034,7 +7091,7 @@ pub(crate) fn construct_only_exile(
             }
             return construct_budgeted(&root, &q, &[(n, Mode::Kill)], w_layer, w_dead, true, VERIFY_CONSTRUCT_BUDGET)
                 .ok()
-                .map(finish_plan);
+                .and_then(finish_plan);
         }
     }
     let targets = targets_of(&root, &q);
@@ -7063,11 +7120,15 @@ pub(crate) fn construct_only_exile(
         }
     }
     if let Ok(p) = construct_budgeted(&root, &q, &targets, &layer, all_dead, false, VERIFY_CONSTRUCT_BUDGET) {
-        return Some(finish_plan(p));
+        if let Some(res) = finish_plan(p) {
+            return Some(res);
+        }
     }
     if let (true, Some(n)) = (necro_open, necro) {
         if let Ok(p) = construct_budgeted(&root, &q, &[(n, Mode::Kill)], w_layer, w_dead, true, VERIFY_CONSTRUCT_BUDGET) {
-            return Some(finish_plan(p));
+            if let Some(res) = finish_plan(p) {
+                return Some(res);
+            }
         }
     }
     None
@@ -12042,9 +12103,10 @@ mod w456_combat_legal_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        committed_stay_bb, ctx_key, decide, disp_tier2_may_help, disp_tier3_search, disprove,
-        enemy_can_enter_final_bb, stay_bb, verify_and_build_plan, verify_won_plan, DestCommit,
-        Fate, MoveDisproveCtx, NodeMoveDisproveCtx, Query, Root, Verdict, CTX_BASE,
+        check_exile_with_end, committed_stay_bb, ctx_key, decide, disp_tier2_may_help,
+        disp_tier3_search, disprove, enemy_can_enter_final_bb, query_from_exile, stay_bb,
+        verify_and_build_plan, verify_plan_for_release, verify_won_plan, DestCommit, Fate,
+        MoveDisproveCtx, NodeMoveDisproveCtx, Plan, Query, Root, Verdict, CTX_BASE,
     };
     use crate::bitboard::{bit, cells, has, Bb};
     use crate::direct_spell_dp::spell_combat_complete;
@@ -13210,5 +13272,184 @@ mod w456_combat_legal_tests {
             new_true_refuted < old_true_refuted,
             "expected tightened disp_tier2_may_help to drop false positives"
         );
+    }
+
+    #[test]
+    fn check_exile_with_end_release_guard_terrain_and_midturn() {
+        let roster = w6_roster();
+        let u_grunt = Unit::slot(0); // atk 1, def 3, spd 1
+        let u_brute = Unit::slot(1); // atk 3, def 4, spd 1
+        let u_runner = Unit::slot(2); // atk 2, def 2, spd 2
+        let n0 = idx(0, 0);
+        let n1 = idx(9, 9);
+
+        // 1. Unclearable Flood terrain blocking a non-flying Runner from crossing `h_flood`:
+        //    `verify_plan_for_release` MUST reject an illegal terrain-crossing `Plan` even in
+        //    release semantics, and a valid plan on the same unclearable terrain board passes.
+        {
+            let mut s = base_state(roster, &[], 0);
+            let f_run = idx(3, 3);
+            let h_flood = idx(3, 4);
+            let h_dst = idx(3, 5);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[f_run as usize] = encode_cell(0, u_runner);
+            s.spells.as_deref_mut().unwrap().terrains[TerrainKind::Flood.index()] = h_flood;
+            assert!(s.has_any_terrain_or_blockade());
+
+            // Construct an illegal terrain-crossing plan (`Move { from: f_run, to: h_flood }`).
+            let mut bad_spec = TurnSpec::empty();
+            bad_spec.moves[n0 as usize] = 0;
+            bad_spec.moves[f_run as usize] = offset_index(f_run, h_flood).unwrap();
+            let illegal_plan = Plan {
+                actions: vec![MinionsMove::Move {
+                    from: f_run,
+                    to: h_flood,
+                }],
+                spec: bad_spec,
+                won: false,
+                end: s.clone(),
+            };
+            assert!(
+                !verify_plan_for_release(&s, &illegal_plan),
+                "Fix 1A: verify_plan_for_release must reject illegal Flood-crossing move"
+            );
+
+            // Legal stay/move avoiding the unclearable Flood still accepts via `check_exile_with_end`.
+            let mut ok_spec = TurnSpec::empty();
+            ok_spec.moves[n0 as usize] = 0;
+            ok_spec.moves[f_run as usize] = offset_index(f_run, idx(2, 3)).unwrap();
+            let ok_res = check_exile_with_end(&s, &ok_spec, &[n1], &[n0, f_run], false);
+            match ok_res {
+                Some(Ok((_, acts, Some(_)))) => {
+                    let mut sim = s.clone();
+                    for mv in &acts {
+                        assert!(Minions::is_legal(&sim, mv), "illegal move {mv:?}");
+                        sim = Minions::apply(&sim, mv);
+                    }
+                }
+                other => panic!("expected legal terrain plan to accept with end_opt, got {other:?}"),
+            }
+
+            // Moving directly into unclearable Flood is rejected (not falsely accepted).
+            let mut flood_spec = TurnSpec::empty();
+            flood_spec.moves[n0 as usize] = 0;
+            flood_spec.moves[f_run as usize] = offset_index(f_run, h_flood).unwrap();
+            assert!(
+                !matches!(
+                    check_exile_with_end(&s, &flood_spec, &[n1], &[n0, f_run], false),
+                    Some(Ok(_))
+                ),
+                "Fix 1A: check_exile_with_end must never accept moving non-flier onto unclearable Flood"
+            );
+            let _ = h_dst;
+        }
+
+        // 2. Unclearable Blockade + unencoded `force_backed` enemy where `legal::decide` returns
+        //    an ILLEGAL `Verdict::Accept(p)` (attacking a force_backed target): `check_exile_with_end`
+        //    MUST reject the illegal witness in release mode and return `None` (`Undecided`) without
+        //    poisoning `EXACT_CACHE` or tripping `debug_assert!`.
+        {
+            let mut s = base_state(roster, &[], 0);
+            let f_brk = idx(3, 3);
+            let e_tgt = idx(3, 4);
+            let h_blk = idx(4, 4);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[f_brk as usize] = encode_cell(0, u_brute); // atk 3 kills u_grunt (def 3)
+            s.cells[e_tgt as usize] = encode_cell(1, u_grunt);
+            {
+                let sp = s.spells.as_deref_mut().unwrap();
+                sp.blockades[1] |= bit(h_blk); // unclearable opponent blockade
+                sp.force_backed |= bit(e_tgt); // unencoded mid-turn attack immunity
+            }
+            let mut spec = TurnSpec::empty();
+            spec.targets[e_tgt as usize] = TARGET_KILL;
+            spec.targets[n1 as usize] = TARGET_STAY;
+            spec.moves[n0 as usize] = 0;
+            spec.moves[f_brk as usize] = 0;
+
+            // Precondition: raw `decide` returns `Verdict::Accept` with an illegal attack on `e_tgt`.
+            let root = Root::new(&s);
+            let q = query_from_exile(&root, &spec, &[e_tgt, n1], &[n0, f_brk], false);
+            match decide(&root, &q) {
+                Verdict::Accept(p) => {
+                    assert!(
+                        !verify_plan_for_release(&s, &p),
+                        "precondition: raw decide plan must be illegal on force_backed target"
+                    );
+                }
+                other => panic!("precondition: expected raw decide Accept, got {other:?}"),
+            }
+
+            // `check_exile_with_end` MUST catch it and return `None` (never `Some(Ok(_))`).
+            assert!(
+                check_exile_with_end(&s, &spec, &[e_tgt, n1], &[n0, f_brk], false).is_none(),
+                "Fix 1A: check_exile_with_end must return None when decide produces an illegal witness"
+            );
+        }
+
+        // 3. Unencoded mid-turn state (`crit_stacks`, `repeat_spell`, enemy `doom_count`):
+        //    when `legal::decide` returns `Verdict::Reject(_)`, `check_exile_with_end` MUST return
+        //    `None` (`Undecided`, matching `terrain_solve.rs:2702`), NEVER a false `Some(Err(_))`!
+        {
+            let mut s_crit = base_state(roster, &[], 0);
+            let f_g = idx(3, 3);
+            let e_g = idx(3, 4);
+            s_crit.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s_crit.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s_crit.cells[f_g as usize] = encode_cell(0, u_grunt); // atk 1
+            s_crit.cells[e_g as usize] = encode_cell(1, u_grunt); // def 3
+            s_crit.spells.as_deref_mut().unwrap().crit_stacks[e_g as usize] = 1;
+
+            let mut spec = TurnSpec::empty();
+            spec.targets[e_g as usize] = TARGET_KILL;
+            spec.targets[n1 as usize] = TARGET_STAY;
+            spec.moves[n0 as usize] = 0;
+            spec.moves[f_g as usize] = 0;
+
+            let root = Root::new(&s_crit);
+            let q = query_from_exile(&root, &spec, &[e_g, n1], &[n0, f_g], false);
+            assert!(
+                matches!(decide(&root, &q), Verdict::Reject(_)),
+                "precondition: raw decide rejects 1-atk vs 3-def even with crit_stacks=1"
+            );
+            assert!(
+                check_exile_with_end(&s_crit, &spec, &[e_g, n1], &[n0, f_g], false).is_none(),
+                "Fix 1A(ii): check_exile_with_end must suppress Verdict::Reject on crit_stacks"
+            );
+
+            // Also verify `repeat_spell = true` suppresses `Verdict::Reject`.
+            let mut s_rep = s_crit.clone();
+            {
+                let sp = s_rep.spells.as_deref_mut().unwrap();
+                sp.crit_stacks[e_g as usize] = 0;
+                sp.repeat_spell = true;
+            }
+            let r_rep = Root::new(&s_rep);
+            let q_rep = query_from_exile(&r_rep, &spec, &[e_g, n1], &[n0, f_g], false);
+            assert!(matches!(decide(&r_rep, &q_rep), Verdict::Reject(_)));
+            assert!(
+                check_exile_with_end(&s_rep, &spec, &[e_g, n1], &[n0, f_g], false).is_none(),
+                "Fix 1A(ii): check_exile_with_end must suppress Verdict::Reject on repeat_spell"
+            );
+
+            // Also verify enemy `doom_count > 0` suppresses `Verdict::Reject`.
+            let mut s_doom = s_crit.clone();
+            {
+                let est = s_doom.effective_stats_at(e_g);
+                let sp = s_doom.spells.as_deref_mut().unwrap();
+                sp.crit_stacks[e_g as usize] = 0;
+                sp.unit_durs[e_g as usize].apply_spell(&est, SpellId::ImpendingDoom);
+                sp.has_any_dur = true;
+            }
+            let r_doom = Root::new(&s_doom);
+            let q_doom = query_from_exile(&r_doom, &spec, &[e_g, n1], &[n0, f_g], false);
+            assert!(matches!(decide(&r_doom, &q_doom), Verdict::Reject(_)));
+            assert!(
+                check_exile_with_end(&s_doom, &spec, &[e_g, n1], &[n0, f_g], false).is_none(),
+                "Fix 1A(ii): check_exile_with_end must suppress Verdict::Reject on enemy doom_count"
+            );
+        }
     }
 }
