@@ -29,10 +29,12 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::env::{self, var as env_var};
 use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::fs::{create_dir_all, write as fs_write};
 use std::hash::{Hash, Hasher};
 use std::iter::once;
 use std::mem::{replace, size_of, take, ManuallyDrop, MaybeUninit};
 use std::ops::{Deref, DerefMut};
+use std::path::PathBuf;
 use std::ptr::{addr_of_mut, drop_in_place, eq as ptr_eq};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,6 +45,7 @@ use anyhow::{anyhow, bail, Result};
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
+use serde_json::{json, to_string_pretty};
 
 use crate::arena::{give_back, take_set, CellList, InlineStack};
 use crate::assign::{self, hall_violated, Attacker, Target};
@@ -80,7 +83,7 @@ use crate::pcb::{
 };
 use crate::sat::{
     enumerate_combat_pareto, has_combat_spells, has_disp_spells, pure_sat_complete,
-    verify as sat_verify, Fix, SatResult,
+    spell_sat_complete, verify as sat_verify, Fix, SatResult,
 };
 use crate::spells::{
     canonicalize_repeat_bounced, is_canonical_noop_cast, multiset_total, CombatSpellPlan, DurCast,
@@ -96,8 +99,8 @@ use crate::tally::{
 use crate::terrain_solve::{
     apply_end_durations_and_settlement, clear_mask_state, combat_decide_with_terrain,
     combat_decide_with_terrain_cleared_only, end_terrain_topo_sort, in_terrain_solve,
-    relevant_combat_terrain_mask, select_terrain_sources, TerrainClearCtx, TerrainClearInfo,
-    TerrainCombatVerdict, TerrainSolveGuard, TerrainSourcePareto,
+    relevant_combat_terrain_mask, select_terrain_sources, verify_actions_legal, TerrainClearCtx,
+    TerrainClearInfo, TerrainCombatVerdict, TerrainSolveGuard, TerrainSourcePareto,
 };
 use crate::turn::{
     attack_part_combat_only, attack_part_combat_only_fast, attack_part_combat_only_no_spell_sat,
@@ -2249,11 +2252,323 @@ pub(crate) fn tl_exact_sat_fallback_count() -> u64 {
     TL_EXACT_SAT_FALLBACK.with(Cell::get)
 }
 
+static FINISH_FAIL_LOGGED: AtomicU64 = AtomicU64::new(0);
+
 #[inline]
 fn record_finish_moves_fail() {
     FINISH_MOVES_FAIL.fetch_add(1, Ordering::Relaxed);
     #[cfg(test)]
     TL_FINISH_MOVES_FAIL.with(|c| c.set(c.get() + 1));
+}
+
+#[inline]
+fn finish_fail_dump_dir() -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        env_var("LATTICE_DUMP_FINISH_FAIL_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    })
+    .as_ref()
+}
+
+#[inline]
+fn verify_direct_refute_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_var("LATTICE_VERIFY_DIRECT_REFUTE").is_ok_and(|v| v == "1"))
+}
+
+#[cold]
+#[inline(never)]
+fn verify_direct_refute_against_sat(
+    site: &'static str,
+    base: &MinionsState,
+    fixes: &[Fix],
+    allow_exile: bool,
+) {
+    if let SatResult::Witness(w, order) = spell_sat_complete(base, fixes, allow_exile) {
+        if sat_verify(base, &w, &order).is_ok() {
+            eprintln!(
+                "LATTICE_VERIFY_DIRECT_REFUTE DISAGREEMENT at {site}: direct_spell_dp=Refuted, spell_sat_complete=Witness(len={}) allow_exile={allow_exile} has_terrain={} base_key={:#x} obs_hash={:#x} fixes={fixes:?} order={order:?}",
+                order.len(),
+                base.has_any_terrain_or_blockade(),
+                base.key(),
+                base.obs_hash(),
+            );
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn log_and_record_finish_moves_fail(st: &StepState, site: &'static str, err: &str) {
+    record_finish_moves_fail();
+    let seq = FINISH_FAIL_LOGGED.fetch_add(1, Ordering::Relaxed);
+    let dump_dir = finish_fail_dump_dir();
+    if seq >= 5 && dump_dir.is_none() {
+        return;
+    }
+
+    let base = &st.base;
+    let has_terrain = base.has_any_terrain_or_blockade();
+    let clearable_masks = base.terrain_clear_info().clearable_masks;
+    let has_spells = has_spell_combat_assist(base);
+    let use_pcb = st.use_pcb();
+
+    let mut enemy_fates: Vec<(u8, u8)> = Vec::new();
+    for e in cells(side_bb(base, 1)) {
+        enemy_fates.push((e, st.spec.targets[e as usize]));
+    }
+    let mut friend_moves: Vec<(u8, u8)> = Vec::new();
+    for f in cells(side_bb(base, 0)) {
+        friend_moves.push((f, st.spec.moves[f as usize]));
+    }
+
+    if seq < 5 {
+        eprintln!(
+            "finish_moves_fail #{seq} site={site} stage={:?} has_terrain={has_terrain} clearable_masks={clearable_masks} has_spells={has_spells} use_pcb={use_pcb} allow_exile={} base_key={:#x} obs_hash={:#x} spec=(fates={enemy_fates:?}, moves={friend_moves:?}) err={err}",
+            st.stage,
+            st.allow_exile,
+            base.base_key(),
+            base.obs_hash(),
+        );
+    }
+
+    if let Some(dir) = dump_dir {
+        let mut fc_spec = st.spec;
+        fc_spec.spawns = [0; NUM_CELLS];
+        if use_pcb && site == "finish_combat_for_pcb" {
+            let (combat_mask, _, _, _) = combat_core_masks(base, &st.spec);
+            for f in cells(side_bb(base, 0)) {
+                if !has(combat_mask, f) {
+                    fc_spec.moves[f as usize] = 0;
+                }
+            }
+        }
+        let fast_verdict = match attack_part_combat_only_fast(base, &fc_spec, st.allow_exile) {
+            Ok((_, acts)) => format!("Ok(len={})", acts.len()),
+            Err(e) => format!("Err({e})"),
+        };
+        let mut dp_log = Vec::new();
+        let dp_verdict = match dp_decide_outcome_bounded(base, &fc_spec, COMPLETE_DP_MAX_NODES, &mut dp_log) {
+            DpOutcome::Realized(_) => format!("Realized(len={})", dp_log.len()),
+            DpOutcome::Impossible => "Impossible".to_string(),
+            DpOutcome::Unsupported => "Unsupported".to_string(),
+            DpOutcome::BudgetExhausted => "BudgetExhausted".to_string(),
+        };
+        let mut fixes: Vec<Fix> = Vec::new();
+        for &(e, t) in &enemy_fates {
+            fixes.push(Fix::Fate { cell: e, t });
+        }
+        for f in cells(side_bb(base, 0)) {
+            let k = match fc_spec.moves[f as usize] {
+                NO_MOVE => 0,
+                k => k,
+            };
+            fixes.push(Fix::Move { cell: f, k });
+        }
+        let direct_verdict = if base.spells_enabled {
+            match try_solve_direct(base, &fixes, st.allow_exile) {
+                DirectResult::Witness(_, order) => format!("Witness(len={})", order.len()),
+                DirectResult::Refuted(core) => format!("Refuted(core={core:?})"),
+                DirectResult::EscalateToSat => "EscalateToSat".to_string(),
+            }
+        } else {
+            "Disabled".to_string()
+        };
+        let sat_verdict = match spell_sat_complete(base, &fixes, st.allow_exile) {
+            SatResult::Witness(_, order) => format!("Witness(len={})", order.len()),
+            SatResult::Refuted(core) => format!("Refuted(core={core:?})"),
+            SatResult::Unknown => "Unknown".to_string(),
+        };
+        let terrain_verdict = if clearable_masks > 1 && !in_terrain_solve() {
+            let fated: Vec<u8> = cells(side_bb(base, 1)).collect();
+            let moved: Vec<u8> = cells(side_bb(base, 0)).collect();
+            match decide_with_terrain_cached(
+                base,
+                base.base_key(),
+                base.obs_hash(),
+                &fc_spec,
+                &fated,
+                &moved,
+                st.allow_exile,
+            ) {
+                TerrainCombatVerdict::Accept { mask, schedule, .. } => {
+                    format!("Accept(mask={mask}, has_sched={})", schedule.is_some())
+                }
+                TerrainCombatVerdict::Reject(r) => format!("Reject({r:?})"),
+                TerrainCombatVerdict::Undecided(r) => format!("Undecided({r:?})"),
+            }
+        } else {
+            "Skipped".to_string()
+        };
+
+        let payload = json!({
+            "seq": seq,
+            "site": site,
+            "stage": format!("{:?}", st.stage),
+            "err": err,
+            "use_pcb": use_pcb,
+            "allow_exile": st.allow_exile,
+            "has_terrain": has_terrain,
+            "clearable_masks": clearable_masks,
+            "has_spells": has_spells,
+            "base_key": format!("{:#x}", base.base_key()),
+            "obs_hash": format!("{:#x}", base.obs_hash()),
+            "base_v8_hex": hex_encode_bytes(&base.encode_state_v8()),
+            "enemy_fates": enemy_fates,
+            "friend_moves": friend_moves,
+            "spec_targets": st.spec.targets.as_slice(),
+            "spec_moves": st.spec.moves.as_slice(),
+            "spec_spawns": st.spec.spawns.as_slice(),
+            "verdicts": {
+                "fast": fast_verdict,
+                "dp": dp_verdict,
+                "direct": direct_verdict,
+                "sat": sat_verdict,
+                "terrain": terrain_verdict,
+            },
+        });
+        if create_dir_all(dir).is_ok() {
+            let file_path = dir.join(format!("finish_fail_{seq}_{site}.json"));
+            if let Ok(text) = to_string_pretty(&payload) {
+                let _ = fs_write(file_path, text);
+            }
+        }
+    }
+}
+
+struct PcbTerrainAccept {
+    post_state: MinionsState,
+    cs_ops_used: Vec<TerrainOp>,
+    cs_tf_alt_mask: u8,
+    combat_cards: [u8; 8],
+    combat_repeat_spent: u8,
+    combat_repeat_bounced: [u8; 2],
+    combat_ward_mana: u8,
+    combat_dooms: u8,
+    combat_doom_ward: u8,
+    combat_cat2a: [u8; 5],
+    combat_cat2a_fixed: [u8; 5],
+    combat_delta_after_no_well: i32,
+    combat_delta_after_with_well: i32,
+    combat_disps: Vec<EnemyDisp>,
+}
+
+/// Resolve a `TerrainCombatVerdict` for `finish_combat_for_pcb` (handling both `schedule: Some(_)`
+/// terrain-clearing schedules AND `schedule: None` mask-0 plans with step-by-step legality
+/// verification and full spend extraction matching `finish_moves`).
+fn resolve_terrain_verdict_for_pcb(
+    base: &MinionsState,
+    fc_spec: &mut TurnSpec,
+    allow_exile: bool,
+    sched_res: TerrainCombatVerdict,
+) -> Option<PcbTerrainAccept> {
+    let mut out = PcbTerrainAccept {
+        post_state: base.clone(),
+        cs_ops_used: Vec::new(),
+        cs_tf_alt_mask: 0,
+        combat_cards: [0u8; 8],
+        combat_repeat_spent: 0,
+        combat_repeat_bounced: [0u8; 2],
+        combat_ward_mana: 0,
+        combat_dooms: 0,
+        combat_doom_ward: 0,
+        combat_cat2a: [0u8; 5],
+        combat_cat2a_fixed: [0u8; 5],
+        combat_delta_after_no_well: 0,
+        combat_delta_after_with_well: 0,
+        combat_disps: Vec::new(),
+    };
+    let fill_ext = |out: &mut PcbTerrainAccept, ext: ExtractedCombatSpends| {
+        out.combat_cards = ext.combat_cards;
+        out.combat_repeat_spent = ext.repeat_spent;
+        out.combat_repeat_bounced = ext.repeat_bounced_plus1;
+        out.combat_ward_mana = ext.extra.combat_ward_mana;
+        out.combat_dooms = ext.extra.combat_dooms;
+        out.combat_doom_ward = ext.extra.combat_doom_ward_mana;
+        for i in 0..5 {
+            out.combat_cat2a[i] = ext.extra.combat_cat2a_nondisp[i]
+                .saturating_add(ext.extra.combat_cat2a_disp[i]);
+        }
+        out.combat_cat2a_fixed = out.combat_cat2a;
+        out.combat_delta_after_no_well = ext.extra.delta_after_no_well;
+        out.combat_delta_after_with_well = ext.extra.delta_after_with_well;
+        out.combat_disps = ext.combat_disps;
+        out.post_state = ext.post_state;
+    };
+    match sched_res {
+        TerrainCombatVerdict::Accept {
+            schedule: Some(sched),
+            ..
+        } => {
+            for (i, &op) in sched.ops.iter().enumerate() {
+                if i < MAX_CS_TERRAIN_OPS {
+                    out.cs_ops_used.push(op);
+                    if sched.alt_ops.get(i).is_some_and(Option::is_some) {
+                        out.cs_tf_alt_mask |= 1u8 << i;
+                    }
+                }
+            }
+            for &op in &out.cs_ops_used {
+                let _ = fc_spec.spells.push_cs_terrain_op(op);
+            }
+            if sched.needs_mana_well {
+                fc_spec.spells.use_mana_well = 1;
+            }
+            if let Ok((s_cs, _)) = realize_combat_with_cspell(base, fc_spec, allow_exile) {
+                out.post_state = s_cs;
+            } else {
+                out.post_state = sched.end_state;
+            }
+            Some(out)
+        }
+        TerrainCombatVerdict::Accept {
+            schedule: None,
+            plan,
+            ..
+        } => {
+            let exile_ok = allow_exile
+                || !plan
+                    .actions
+                    .iter()
+                    .any(|m| matches!(m, MinionsMove::Exile { .. }));
+            let early_end = plan.won
+                || plan.end.winner != 0
+                || plan.end.scores != base.scores
+                || plan.end.side != 0;
+            let spec_ok = early_end || sat_verify(base, fc_spec, &plan.actions).is_ok();
+            if exile_ok && spec_ok && verify_actions_legal(base, &plan.actions) {
+                if let Some(ext) = extract_combat_plan_spends(base, &plan.actions, true) {
+                    fill_ext(&mut out, ext);
+                    return Some(out);
+                }
+            }
+            if let Ok((s_cs, acts)) = attack_part_combat_only(base, fc_spec, allow_exile) {
+                if let Some(ext) = extract_combat_plan_spends(base, &acts, true) {
+                    fill_ext(&mut out, ext);
+                } else {
+                    out.post_state = s_cs;
+                }
+                return Some(out);
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 #[inline]
@@ -2696,8 +3011,12 @@ impl StepState {
                         let (_, open_combat, _, _) = self.combat_move_masks();
                         if open_combat == 0 {
                             if !self.finish_combat_for_pcb(lazy_next) {
+                                log_and_record_finish_moves_fail(
+                                    self,
+                                    "finish_combat_for_pcb",
+                                    "settled into an unrealizable combat core",
+                                );
                                 debug_assert!(false, "settled into an unrealizable combat core");
-                                record_finish_moves_fail();
                                 self.invalid = true;
                                 return;
                             }
@@ -2718,8 +3037,12 @@ impl StepState {
                         if !self.finish_moves(lazy_next) {
                             // Only reachable if the caller applied an unchecked
                             // step; `children` never offers one.
+                            log_and_record_finish_moves_fail(
+                                self,
+                                "finish_moves",
+                                "settled into an unrealizable declaration",
+                            );
                             debug_assert!(false, "settled into an unrealizable declaration");
-                            record_finish_moves_fail();
                             self.invalid = true;
                             return;
                         }
@@ -3218,30 +3541,26 @@ impl StepState {
                 &moved,
                 self.allow_exile,
             );
-            if let TerrainCombatVerdict::Accept {
-                schedule: Some(sched),
-                ..
-            } = sched_res
-            {
-                for (i, &op) in sched.ops.iter().enumerate() {
-                    if i < MAX_CS_TERRAIN_OPS {
-                        cs_ops_used.push(op);
-                        if sched.alt_ops.get(i).is_some_and(Option::is_some) {
-                            cs_tf_alt_mask |= 1u8 << i;
-                        }
-                    }
-                }
-                for &op in &cs_ops_used {
-                    let _ = fc_spec.spells.push_cs_terrain_op(op);
-                }
-                if sched.needs_mana_well {
-                    fc_spec.spells.use_mana_well = 1;
-                }
-                if let Ok((s_cs, _)) = realize_combat_with_cspell(&self.base, &fc_spec, self.allow_exile) {
-                    s_cs_opt = Some(s_cs);
-                } else {
-                    s_cs_opt = Some(sched.end_state);
-                }
+            if let Some(res) = resolve_terrain_verdict_for_pcb(
+                &self.base,
+                &mut fc_spec,
+                self.allow_exile,
+                sched_res,
+            ) {
+                cs_ops_used = res.cs_ops_used;
+                cs_tf_alt_mask = res.cs_tf_alt_mask;
+                combat_cards = res.combat_cards;
+                combat_repeat_spent = res.combat_repeat_spent;
+                combat_repeat_bounced = res.combat_repeat_bounced;
+                combat_ward_mana = res.combat_ward_mana;
+                combat_dooms = res.combat_dooms;
+                combat_doom_ward = res.combat_doom_ward;
+                combat_cat2a = res.combat_cat2a;
+                combat_cat2a_fixed = res.combat_cat2a_fixed;
+                combat_delta_after_no_well = res.combat_delta_after_no_well;
+                combat_delta_after_with_well = res.combat_delta_after_with_well;
+                combat_disps = res.combat_disps;
+                s_cs_opt = Some(res.post_state);
             }
         }
 
@@ -3512,8 +3831,54 @@ impl StepState {
                         post_opt = Some(st_post);
                     }
                 }
-                TerrainCombatVerdict::Accept { schedule: None, .. } => {
-                    post_opt = attack_part_exile(&self.base, &self.spec, self.allow_exile);
+                TerrainCombatVerdict::Accept {
+                    schedule: None,
+                    plan,
+                    ..
+                } => {
+                    let exile_ok = self.allow_exile
+                        || !plan
+                            .actions
+                            .iter()
+                            .any(|m| matches!(m, MinionsMove::Exile { .. }));
+                    let early_end = plan.won
+                        || plan.end.winner != 0
+                        || plan.end.scores != self.base.scores
+                        || plan.end.side != 0;
+                    let spec_ok =
+                        early_end || sat_verify(&self.base, &self.spec, &plan.actions).is_ok();
+                    if exile_ok
+                        && spec_ok
+                        && verify_actions_legal(&self.base, &plan.actions)
+                    {
+                        if let Some(ext) =
+                            extract_combat_plan_spends(&self.base, &plan.actions, false)
+                        {
+                            combat_cards = ext.combat_cards;
+                            combat_repeat_spent = ext.repeat_spent;
+                            combat_repeat_bounced = ext.repeat_bounced_plus1;
+                            combat_ward_mana = ext.extra.combat_ward_mana;
+                            combat_dooms = ext.extra.combat_dooms;
+                            combat_doom_ward = ext.extra.combat_doom_ward_mana;
+                            for i in 0..5 {
+                                combat_cat2a[i] = ext.extra.combat_cat2a_nondisp[i]
+                                    .saturating_add(ext.extra.combat_cat2a_disp[i]);
+                            }
+                            combat_cat2a_fixed = combat_cat2a;
+                            combat_delta_after_no_well = ext.extra.delta_after_no_well;
+                            combat_delta_after_with_well = ext.extra.delta_after_with_well;
+                            combat_disps = ext.combat_disps;
+                            let mut st_p = ext.post_state;
+                            if st_p.winner == 0 && st_p.phase == PHASE_ATTACK && !st_p.spawn_locked
+                            {
+                                st_p = Minions::apply(&st_p, &MinionsMove::EndPhase);
+                            }
+                            post_opt = Some(st_p);
+                        }
+                    }
+                    if post_opt.is_none() {
+                        post_opt = attack_part_exile(&self.base, &self.spec, self.allow_exile);
+                    }
                 }
                 _ => return false,
             }
@@ -8580,7 +8945,17 @@ impl StepState {
             } else if self.base.spells_enabled && direct_spell_dp_enabled() {
                 match try_solve_direct(&self.base, &fixes, allow_exile) {
                     DirectResult::Witness(w, order) => (SatResult::Witness(w, order), false),
-                    DirectResult::Refuted(core) => (SatResult::Refuted(core), true),
+                    DirectResult::Refuted(core) => {
+                        if verify_direct_refute_on() {
+                            verify_direct_refute_against_sat(
+                                "verify_complete_combat_spec",
+                                &self.base,
+                                &fixes,
+                                allow_exile,
+                            );
+                        }
+                        (SatResult::Refuted(core), true)
+                    }
                     DirectResult::EscalateToSat => {
                         (pure_sat_complete(&self.base, &fixes, allow_exile), false)
                     }
@@ -9904,8 +10279,11 @@ impl StepState {
             // `use_pcb && will_finish && (spell_assist || clearable_masks > 1)` where an
             // earlier witness may have moved a non-combat unit that `finish_combat_for_pcb`
             // fixes to `k = 0`.
-            let own_needs_pcb_recheck =
-                use_pcb && will_finish && (spell_assist || clearable_masks > 1);
+            let own_needs_pcb_recheck = use_pcb
+                && will_finish
+                && (spell_assist
+                    || clearable_masks > 1
+                    || self.base.has_any_terrain_or_blockade());
             if k == wk && own_ok && !own_needs_pcb_recheck {
                 // (2026-11-16) the swapped own witness exactly when the witness names this offset (NO_MOVE does not)
                 match &mut sm {
@@ -10892,8 +11270,12 @@ impl StepState {
             && self.idx >= self.friends.len()
             && !self.finish_moves(false)
         {
+            log_and_record_finish_moves_fail(
+                &self,
+                "raw_finish",
+                "raw_finish into an unrealizable declaration",
+            );
             debug_assert!(false, "raw_finish into an unrealizable declaration");
-            record_finish_moves_fail();
             self.invalid = true;
             return self;
         }
@@ -11544,6 +11926,14 @@ fn exact_complete_exile(
                 DirectResult::Refuted(_)
                     if !terrain_assist && !has_sat_unencoded_midturn_state(base) =>
                 {
+                    if verify_direct_refute_on() {
+                        verify_direct_refute_against_sat(
+                            "exact_complete_exile",
+                            base,
+                            &fixes,
+                            allow_exile,
+                        );
+                    }
                     return None;
                 }
                 DirectResult::Refuted(_) | DirectResult::EscalateToSat => {}
@@ -11653,6 +12043,14 @@ fn sat_complete_fallback(
                 }
             }
             DirectResult::Refuted(_) if !has_sat_unencoded_midturn_state(base) => {
+                if verify_direct_refute_on() {
+                    verify_direct_refute_against_sat(
+                        "sat_complete_fallback",
+                        base,
+                        &fixes,
+                        allow_exile,
+                    );
+                }
                 return None;
             }
             DirectResult::Refuted(_) | DirectResult::EscalateToSat => {}
@@ -26032,8 +26430,9 @@ mod spells_wave3456_tests {
         attack_part_exile, can_possibly_kill_necro_spells, combat_check_exile, combat_core_masks,
         decide_with_terrain_cached, dp_realize_outcome_bounded, exact_cache_has, exact_cache_put,
         exact_complete_exile, extract_combat_plan_spends, has_spell_combat_assist, is_pending,
-        known_realizable_status, realize_sequential, relaxed_dp, retreated_orig_bb_for_moves,
-        sat_complete_fallback, set_lazy_witness_test_override, side_bb,
+        known_realizable_status, realize_sequential, relaxed_dp, resolve_terrain_verdict_for_pcb,
+        retreated_orig_bb_for_moves, sat_complete_fallback, set_lazy_witness_test_override,
+        side_bb,
         spell_hall_check_for_direct, spell_hall_feasible_spec, take_refute_core, take_undecided,
         terrain_clear_masks, tl_exact_sat_fallback_count, tl_finish_moves_fail_count, turn_actions,
         turn_actions_exile, undec_reason_snapshot, DpOutcome, FastCheck, MoveSpellRelaxedCtx,
@@ -26063,7 +26462,8 @@ mod spells_wave3456_tests {
         WILD_CARD_MODE_DAMAGE,
     };
     use crate::terrain_solve::{
-        clear_mask_state, in_terrain_solve, relevant_combat_terrain_mask, TerrainCombatVerdict,
+        clear_mask_state, in_terrain_solve, relevant_combat_terrain_mask, verify_actions_legal,
+        TerrainCombatVerdict,
     };
     use crate::turn::{
         attack_part_combat_only, move_dest_opt, offset_index, realize_attack, TurnSpec, MOVE_DEST,
@@ -30215,6 +30615,167 @@ mod spells_wave3456_tests {
         assert!(
             total_checked >= 40,
             "expected >= 40 CombatSpells option/apply parity checks, got {total_checked}"
+        );
+    }
+
+    /// Regression for Wave-10 Fix 1B (`finish_combat_for_pcb` handling
+    /// `TerrainCombatVerdict::Accept { mask: 0, plan, schedule: None }`) + Opus `#404` Guardrail 2:
+    /// 1. On a spell-assisted board with an unrelated clearable `Flood` terrain (`clearable_masks > 1`)
+    ///    where `decide_with_terrain_cached` returns `TerrainCombatVerdict::Accept { mask: 0, plan, schedule: None }`,
+    ///    `resolve_terrain_verdict_for_pcb` and `finish_combat_for_pcb` MUST succeed with
+    ///    `verify_actions_legal(&base, &plan.actions)`, matching combat spend extraction (`Fester`),
+    ///    and ZERO `finish_moves_fail` increments!
+    /// 2. An illegal `plan.actions` inside `TerrainCombatVerdict::Accept { mask: 0, plan, schedule: None }`
+    ///    must be rejected by `verify_actions_legal` (never blindly accepting `plan.end`).
+    /// 3. Unclearable terrain (`clearable_masks == 1`, `has_any_terrain_or_blockade() == true`)
+    ///    completes `Stage::Moves -> CombatSpells/PostCombatBoard` with ZERO `finish_moves_fail`.
+    #[test]
+    fn finish_combat_for_pcb_accepts_schedule_none_terrain_verdict_zero_fail() {
+        let fail0 = tl_finish_moves_fail_count();
+
+        // 1. Friendly Zombie (atk=1) at (3,3) adjacent to enemy Skeleton (def=2) at (3,4);
+        //    hand holds Fester (+1 dmg to kill) + Normalize; unrelated Flood terrain at (6,6)
+        //    so `clearable_masks == 2 > 1` while `mask == 0` realizes combat via Fester!
+        let mut s = full46_board(4, 0, &[SpellId::Fester, SpellId::Normalize], false);
+        let f_z = idx(3, 3);
+        let e_sk = idx(3, 4);
+        let flood_c = idx(6, 6);
+        s.cells[f_z as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[e_sk as usize] = encode_cell(1, Unit::SKELETON);
+        {
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.terrains[TerrainKind::Flood as usize] = flood_c;
+            sp.refresh_has_any_dur();
+        }
+        assert!(
+            terrain_clear_masks(&s) > 1,
+            "board must have clearable_masks > 1"
+        );
+
+        let mut fc_spec = TurnSpec::empty();
+        fc_spec.targets[e_sk as usize] = TARGET_KILL;
+        fc_spec.targets[idx(4, 4) as usize] = TARGET_STAY;
+        fc_spec.moves[f_z as usize] = 0;
+        fc_spec.moves[idx(0, 0) as usize] = 0;
+        let fated: Vec<u8> = cells(side_bb(&s, 1)).collect();
+        let moved: Vec<u8> = cells(side_bb(&s, 0)).collect();
+        let verdict = decide_with_terrain_cached(
+            &s,
+            s.key(),
+            s.obs_hash(),
+            &fc_spec,
+            &fated,
+            &moved,
+            false,
+        );
+        match &verdict {
+            TerrainCombatVerdict::Accept {
+                mask,
+                plan,
+                schedule,
+            } => {
+                assert_eq!(*mask, 0, "unrelated Flood must resolve on mask=0");
+                assert!(
+                    schedule.is_none(),
+                    "mask=0 verdict must carry schedule: None"
+                );
+                assert!(
+                    verify_actions_legal(&s, &plan.actions),
+                    "mask=0 plan actions must replay legally on real base"
+                );
+            }
+            other => panic!("expected Accept {{ mask: 0, schedule: None }}, got {other:?}"),
+        }
+
+        // Directly verify `resolve_terrain_verdict_for_pcb` on the `schedule: None` verdict!
+        let mut fc_check = fc_spec;
+        let res = resolve_terrain_verdict_for_pcb(&s, &mut fc_check, false, verdict.clone())
+            .expect("resolve_terrain_verdict_for_pcb must accept schedule: None verdict");
+        assert!(res.cs_ops_used.is_empty(), "mask=0 uses 0 terrain ops");
+        assert_eq!(
+            res.combat_cards[SpellId::Fester.index()],
+            1,
+            "schedule: None spend extraction must charge 1 Fester"
+        );
+        assert_eq!(res.post_state.phase, PHASE_ATTACK);
+        assert!(
+            res.post_state.piece_at(e_sk).is_none(),
+            "post_state must reflect killed enemy Skeleton"
+        );
+
+        // Full StepState::begin -> Fates -> Moves -> `finish_combat_for_pcb` must succeed with 0 fails!
+        let mut st = StepState::begin(&s, 1001);
+        while st.stage == Stage::Fates {
+            let e = st.enemies[st.idx];
+            let v = if e == e_sk { TARGET_KILL } else { TARGET_STAY };
+            st = st.child(v);
+        }
+        while st.stage == Stage::Moves {
+            st = st.child(0);
+        }
+        assert!(!st.invalid, "StepState must finish combat cleanly");
+        assert!(
+            matches!(st.stage, Stage::CombatSpells | Stage::PostCombatBoard),
+            "expected CombatSpells/PostCombatBoard after PCB combat finish, got {:?}",
+            st.stage
+        );
+        assert_eq!(
+            tl_finish_moves_fail_count(),
+            fail0,
+            "finish_moves_fail must stay unchanged on schedule: None case"
+        );
+
+        // 2. Opus Guardrail 2: an illegal `plan.actions` on an unrealizable spec MUST return None
+        //    from `resolve_terrain_verdict_for_pcb` (never blindly trusting `plan.end`).
+        let mut bad_base = full46_board(0, 0, &[SpellId::Normalize], false);
+        bad_base.cells[f_z as usize] = encode_cell(0, Unit::ZOMBIE);
+        bad_base.cells[e_sk as usize] = encode_cell(1, Unit::SKELETON);
+        let mut bad_spec = TurnSpec::empty();
+        bad_spec.targets[e_sk as usize] = TARGET_KILL; // impossible: 1-atk Zombie vs 2-def Skeleton, 0 spells
+        bad_spec.targets[idx(4, 4) as usize] = TARGET_STAY;
+        bad_spec.moves[f_z as usize] = 0;
+        bad_spec.moves[idx(0, 0) as usize] = 0;
+        if let TerrainCombatVerdict::Accept { mut plan, .. } = verdict {
+            // `plan.actions` contains CastSpell(Fester), which is illegal on `bad_base`!
+            assert!(!verify_actions_legal(&bad_base, &plan.actions));
+            plan.won = false;
+            let bad_verdict = TerrainCombatVerdict::Accept {
+                mask: 0,
+                plan,
+                schedule: None,
+            };
+            assert!(
+                resolve_terrain_verdict_for_pcb(&bad_base, &mut bad_spec, false, bad_verdict)
+                    .is_none(),
+                "illegal schedule: None plan must be rejected when fallback also cannot realize"
+            );
+        }
+
+        // 3. Defense-in-depth (`own_needs_pcb_recheck` with unclearable terrain):
+        //    Flood at (3,4) with NO Normalize in hand (`clearable_masks == 1`, `has_any_terrain_or_blockade() == true`).
+        let mut s_unclear = full46_board(2, 0, &[], false);
+        s_unclear.cells[f_z as usize] = encode_cell(0, Unit::ZOMBIE);
+        {
+            let sp = s_unclear.spells.as_deref_mut().unwrap();
+            sp.terrains[TerrainKind::Flood as usize] = idx(3, 4);
+            sp.refresh_has_any_dur();
+        }
+        assert_eq!(terrain_clear_masks(&s_unclear), 1);
+        assert!(s_unclear.has_any_terrain_or_blockade());
+        let mut st_u = StepState::begin(&s_unclear, 1002);
+        while st_u.stage == Stage::Fates {
+            st_u = st_u.child(TARGET_STAY);
+        }
+        while st_u.stage == Stage::Moves {
+            let opts = st_u.options();
+            assert!(!opts.is_empty());
+            st_u = st_u.child(opts[0]);
+        }
+        assert!(!st_u.invalid);
+        assert_eq!(
+            tl_finish_moves_fail_count(),
+            fail0,
+            "unclearable terrain PCB transition must have 0 finish_moves_fail"
         );
     }
 }
