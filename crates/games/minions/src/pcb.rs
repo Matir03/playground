@@ -51,7 +51,7 @@ const MAX_PORTALS: usize = 2;
 const INF_COST: i32 = 1_000_000_000;
 const SUBSOLVE_BUDGET_FEASIBLE: u32 = 512;
 const SUBSOLVE_BUDGET_PARETO: u32 = 4096;
-const PARTIAL_PIN_BUDGET: u32 = 16;
+const PARTIAL_PIN_BUDGET: u32 = 3;
 const PARTIAL_PORTAL_LIMIT: usize = 4;
 
 static NEXT_CTX_ID: AtomicU64 = AtomicU64::new(1);
@@ -5397,11 +5397,9 @@ fn try_anchor_pinning_refinement(
     };
     let mut any_ok = false;
     let mut tried = 0usize;
+    let mut unit_cands: [(usize, bool, Bb, Bb, Bb); MAX_UNITS] = [(0, false, 0, 0, 0); MAX_UNITS];
+    let mut n_unit_cands = 0usize;
     for (wi, u) in ctx.units.iter().enumerate() {
-        if *rem_subsolves == 0 || *rem_pins == 0 || tried >= max_try {
-            *capped = true;
-            break;
-        }
         if u.is_necro
             || u.exhausted
             || fixed_pos[wi] != NO_CELL
@@ -5453,50 +5451,71 @@ fn try_anchor_pinning_refinement(
         if cands == 0 {
             continue;
         }
-        for pass_bb in [cands & st_bb, cands & !st_bb] {
-            for ah in cells(pass_bb) {
-                if *rem_subsolves == 0 || *rem_pins == 0 || tried >= max_try {
-                    *capped = true;
-                    break;
-                }
-                let mut next_pin = *pinned_walk;
-                next_pin[wi] = ah;
-                let pin_key = pack_pinned_walk_key(&next_pin);
-                if seen_pins.contains(&pin_key) {
+        let on_st = cands & st_bb;
+        let stay_st = on_st & bit(u.pos);
+        let walk_st = on_st & !stay_st;
+        let off_st = cands & !st_bb;
+        unit_cands[n_unit_cands] = (wi, is_free_sp, stay_st, walk_st, off_st);
+        n_unit_cands += 1;
+    }
+    // Try highest-yield anchor pins globally across all units first:
+    // (stay-on-target -> walk-on-target -> off-target) and within each tier, free native/granted
+    // spawners before spell-consuming non-spawners, so tight `PARTIAL_PIN_BUDGET` finds the
+    // best anchor in <= 3 pins instead of wasting pins on an early non-spawner's off-target hexes!
+    'pin_passes: for pass_idx in 0..3u8 {
+        for &want_free in &[true, false] {
+            for &(wi, is_free_sp, stay_st, walk_st, off_st) in &unit_cands[..n_unit_cands] {
+                if is_free_sp != want_free {
                     continue;
                 }
-                seen_pins.push(pin_key);
-                tried += 1;
-                *rem_pins = rem_pins.saturating_sub(1);
-                if solve_zero_portal_fixed(
-                    ctx,
-                    necro_final,
-                    spawn_grant_mask,
-                    groups,
-                    expected_spawns,
-                    s_mask_all,
-                    is_complete,
-                    full_pareto,
-                    emit_mode,
-                    &next_pin,
-                    Some(wi),
-                    refine_depth - 1,
-                    true,
-                    seen_pins,
-                    rem_pins,
-                    rem_subsolves,
-                    capped,
-                    out,
-                ) {
-                    any_ok = true;
-                    if !full_pareto {
-                        return true;
+                let pass_bb = match pass_idx {
+                    0 => stay_st,
+                    1 => walk_st,
+                    _ => off_st,
+                };
+                if pass_bb == 0 {
+                    continue;
+                }
+                for ah in cells(pass_bb) {
+                    if *rem_subsolves == 0 || *rem_pins == 0 || tried >= max_try {
+                        *capped = true;
+                        break 'pin_passes;
+                    }
+                    let mut next_pin = *pinned_walk;
+                    next_pin[wi] = ah;
+                    let pin_key = pack_pinned_walk_key(&next_pin);
+                    if seen_pins.contains(&pin_key) {
+                        continue;
+                    }
+                    seen_pins.push(pin_key);
+                    tried += 1;
+                    *rem_pins = rem_pins.saturating_sub(1);
+                    if solve_zero_portal_fixed(
+                        ctx,
+                        necro_final,
+                        spawn_grant_mask,
+                        groups,
+                        expected_spawns,
+                        s_mask_all,
+                        is_complete,
+                        full_pareto,
+                        emit_mode,
+                        &next_pin,
+                        Some(wi),
+                        refine_depth - 1,
+                        true,
+                        seen_pins,
+                        rem_pins,
+                        rem_subsolves,
+                        capped,
+                        out,
+                    ) {
+                        any_ok = true;
+                        if !full_pareto {
+                            return true;
+                        }
                     }
                 }
-            }
-            if *rem_subsolves == 0 || *rem_pins == 0 || tried >= max_try {
-                *capped = true;
-                break;
             }
         }
     }
@@ -8151,7 +8170,7 @@ fn solve_pcb_internal_mode(
     // Partial lazy PCB probes (`!is_complete && !full_pareto`) resolve uncommitted-unit anchor
     // walks in O(1) inside `build_and_compile_plans` (`try_walk_uncommitted_anchor`) so most
     // partial boards never enter `try_anchor_pinning_refinement`, and bound residual pinning
-    // with `PARTIAL_PIN_BUDGET = 16` across all `(nf, spawn_subset)` pairs, `!can_fresh_spawn_type`
+    // with `PARTIAL_PIN_BUDGET = 3` across all `(nf, spawn_subset)` pairs, `!can_fresh_spawn_type`
     // pre-filtering, `combo_cap = 16` on refined partial leaves, and `sub_refine_depth = 0` inside
     // portals (always setting `*capped = true`, NEVER false `Infeasible`, when capped). Complete /
     // Pareto solves keep full `refine_depth = 2` and unlimited per-query pins.
@@ -8264,7 +8283,7 @@ fn solve_pcb_internal_mode_depth(
 
     // Pass 1: 0-portal solver across deduplicated `necro_cands` × pruned `spawn_subsets(nf)`.
     // Partial lazy probes (`!is_complete && !full_pareto`) keep 1-step anchor pinning with a
-    // tight per-query pin cap (`PARTIAL_PIN_BUDGET = 16`, `combo_cap = 16` on refined partial
+    // tight per-query pin cap (`PARTIAL_PIN_BUDGET = 3`, `combo_cap = 16` on refined partial
     // leaves, `sub_refine_depth = 0` inside portals), preserving 1-pin feasible witnesses while
     // bounding worst-case pinning CPU on infeasible probes.
     if zero_portal_possible {
@@ -13066,8 +13085,15 @@ mod tests {
                             assert!(pcb_fast_cache_accepts_spawn(&ctx, nm, &sp_zero, u.0, c));
                             let mut next = sp_zero;
                             next[c as usize] = u.0;
+                            // `fast_accept_bb` soundness: complete check must prove `Feasible`
+                            // (0 FP) and bounded partial check must never return `Infeasible`.
+                            assert_ne!(
+                                pcb_feasible_tri(&ctx, nm, &next, false),
+                                PcbFeasVerdict::Infeasible,
+                                "trial {trial}: complete-checked fast_accept_bb partial Infeasible on ({u:?}, {c})"
+                            );
                             assert!(
-                                pcb_feasible(&ctx, nm, &next, false),
+                                pcb_feasible(&ctx, nm, &next, true),
                                 "trial {trial}: complete-checked fast_accept_bb FP on ({u:?}, {c})"
                             );
                             fast_checked += 1;

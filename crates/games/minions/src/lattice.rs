@@ -16168,29 +16168,38 @@ impl Lattice {
                 } else if cur.follow {
                     // (2026-11-11) A follow descent that keeps dead-ending (witness -> quick chain -> dead -> back) used
                     // to loop here for up to 1e6 steps, a SAT call each, without ever returning to the caller's budget
-                    // (10x10 match "hangs": lattices with 16k dead nodes, 5000+ SAT calls, 1 descent). In take mode,
-                    // past `follow_max` steps the descent ends as if no new turn were left (tier 1 stops widening there).
+                    // (10x10 match "hangs": lattices with 16k dead nodes, 5000+ SAT calls, 1 descent).
+                    // Reserve `give_up_follow` strictly for C++ SAT budget exhaustion (`follow_sats >= FOLLOW_SAT_MAX`);
+                    // when pure-Rust follow budgets (`follow_calls` / `follow_direct_dp`) are hit with `follow_sats < FOLLOW_SAT_MAX`,
+                    // gracefully flip `cur.follow = false` and fall back to PUCT `select` (matching `FOLLOW_TAKEN_MAX`).
                     cur.follow_calls += 1;
                     let follow_sats = cur.fev[1] + cur.fev[2] + cur.fev[3] + cur.fev[5];
-                    if cur.follow_calls > follow_max()
-                        || follow_sats >= FOLLOW_SAT_MAX
-                        || cur.follow_direct_dp >= FOLLOW_DIRECT_DP_MAX
-                    {
+                    if follow_sats >= FOLLOW_SAT_MAX {
                         self.give_up_follow(n, cur);
                         return Ok(Need::Dead);
                     }
-                    let r = self.follow_kid_inner(n, c_puct, cur.fev[6], cur.fev[7])?;
-                    let fev = FEV.with(Cell::get);
-                    match FEV_SOURCE.with(Cell::get) {
-                        1 => {
-                            cur.follow_direct_dp += 1;
+                    if cur.follow_calls > follow_max()
+                        || cur.follow_direct_dp >= FOLLOW_DIRECT_DP_MAX
+                    {
+                        cur.follow = false;
+                        if self.shadow_quick {
+                            self.shadow_at(n, cur);
                         }
-                        2 => {}
-                        _ => {
-                            cur.fev[fev as usize] += 1;
+                        self.select(n, c_puct)
+                    } else {
+                        let r = self.follow_kid_inner(n, c_puct, cur.fev[6], cur.fev[7])?;
+                        let fev = FEV.with(Cell::get);
+                        match FEV_SOURCE.with(Cell::get) {
+                            1 => {
+                                cur.follow_direct_dp += 1;
+                            }
+                            2 => {}
+                            _ => {
+                                cur.fev[fev as usize] += 1;
+                            }
                         }
+                        r
                     }
-                    r
                 } else {
                     if self.shadow_quick {
                         self.shadow_at(n, cur);
@@ -30038,10 +30047,10 @@ mod stall_fix_tests {
     #[cfg(feature = "board10")]
     use super::ROOTED_NODES_MAX;
     use super::{
-        evict_level, rooted_exact_queries_max, Cursor, ExpandReq, Kind, Lattice, LatticeEval, Need,
-        Rooted, RootedExactGuard, RootedParams, FOLLOW_DIRECT_DP_MAX, FOLLOW_KID_PROBE_CAP,
-        FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, NONE, ROOTED_OVER_BUDGET_CAP, ROOTED_SAT_MAX,
-        TL_FOLLOW_GIVEUP,
+        evict_level, follow_max, rooted_exact_queries_max, Cursor, ExpandReq, Kind, Lattice,
+        LatticeEval, Need, Rooted, RootedExactGuard, RootedParams, ValueOut, FOLLOW_DIRECT_DP_MAX,
+        FOLLOW_KID_PROBE_CAP, FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, NONE, ROOTED_OVER_BUDGET_CAP,
+        ROOTED_SAT_MAX, TL_FOLLOW_GIVEUP,
     };
     use std::cell::Cell;
     use crate::bitboard::{bit, cells, has};
@@ -30098,10 +30107,12 @@ mod stall_fix_tests {
         assert_eq!(l.vl_total(), 0);
 
         // 2) Hitting FOLLOW_SAT_MAX (`fev[1] >= 64`) gives up immediately.
+        let giveup_before_sat = TL_FOLLOW_GIVEUP.with(Cell::get);
         let mut cur_sat = Cursor::at(0, 0.0);
         cur_sat.follow = true;
         cur_sat.fev[1] = FOLLOW_SAT_MAX;
         assert!(matches!(l.advance(&mut cur_sat, 1.5).unwrap(), Need::Dead));
+        assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup_before_sat + 1);
         assert_eq!(l.vl_total(), 0);
 
         // 2b) Refuted fallback calls (`fev[3]`) count toward FOLLOW_SAT_MAX too, even when `take_mode == false` (rooted).
@@ -30110,14 +30121,52 @@ mod stall_fix_tests {
         cur_ref.follow = true;
         cur_ref.fev[3] = FOLLOW_SAT_MAX;
         assert!(matches!(l.advance(&mut cur_ref, 1.5).unwrap(), Need::Dead));
+        assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup_before_sat + 2);
         assert_eq!(l.vl_total(), 0);
         l.take_mode = true;
 
-        // 2c) Separate pure-Rust `FOLLOW_DIRECT_DP_MAX` safety cap gives up cleanly and releases VL.
+        // 2c) Wave-10 Fix 4: hitting `FOLLOW_DIRECT_DP_MAX` or `follow_max()` with
+        //     `follow_sats < FOLLOW_SAT_MAX` gracefully flips `cur.follow = false` and falls back
+        //     to PUCT `select` with ZERO give-ups and clean VL!
+        let giveup_before_fb = TL_FOLLOW_GIVEUP.with(Cell::get);
         let mut cur_dp = Cursor::at(0, 0.0);
         cur_dp.follow = true;
         cur_dp.follow_direct_dp = FOLLOW_DIRECT_DP_MAX;
-        assert!(matches!(l.advance(&mut cur_dp, 1.5).unwrap(), Need::Dead));
+        let need_dp = l.advance(&mut cur_dp, 1.5).unwrap();
+        assert!(
+            !matches!(need_dp, Need::Dead),
+            "FOLLOW_DIRECT_DP_MAX with follow_sats < FOLLOW_SAT_MAX must fall back to PUCT select"
+        );
+        assert!(
+            !cur_dp.follow,
+            "FOLLOW_DIRECT_DP_MAX fallback must convert cur.follow to false"
+        );
+        assert_eq!(
+            TL_FOLLOW_GIVEUP.with(Cell::get),
+            giveup_before_fb,
+            "FOLLOW_DIRECT_DP_MAX fallback must record 0 follow give-ups"
+        );
+        l.abandon(&mut cur_dp);
+        assert_eq!(l.vl_total(), 0);
+
+        let mut cur_calls = Cursor::at(0, 0.0);
+        cur_calls.follow = true;
+        cur_calls.follow_calls = follow_max();
+        let need_calls = l.advance(&mut cur_calls, 1.5).unwrap();
+        assert!(
+            !matches!(need_calls, Need::Dead),
+            "follow_calls > follow_max() with follow_sats < FOLLOW_SAT_MAX must fall back to PUCT select"
+        );
+        assert!(
+            !cur_calls.follow,
+            "follow_calls fallback must convert cur.follow to false"
+        );
+        assert_eq!(
+            TL_FOLLOW_GIVEUP.with(Cell::get),
+            giveup_before_fb,
+            "follow_calls fallback must record 0 follow give-ups"
+        );
+        l.abandon(&mut cur_calls);
         assert_eq!(l.vl_total(), 0);
 
         // 3) Sibling cursor VL is preserved when another cursor gives up.
@@ -30132,6 +30181,92 @@ mod stall_fix_tests {
         ));
         assert_eq!(l.vl_total(), 1, "sibling VL must remain intact");
         l.abandon(&mut sibling);
+        assert_eq!(l.vl_total(), 0);
+    }
+
+    /// Regression for Wave-10 Fix 4 + Opus `#404` Guardrail 3:
+    /// Driving `cur.follow_calls` past `follow_max()` (with `follow_sats < FOLLOW_SAT_MAX`) on a
+    /// live `take_mode = true` lattice converts `cur.follow = false`, falls back to PUCT `select`,
+    /// terminates cleanly at `Need::Done` (never `"descent made no progress"`), preserves
+    /// duplicate-sink exclusion in `take_mode`, records `0` follow give-ups, and leaves `vl == 0`.
+    #[test]
+    fn follow_calls_past_follow_max_falls_back_and_terminates() {
+        let pos = MinionsState::with_bid(0);
+        let st = StepState::begin(&pos, 29);
+        let mut l = Lattice::new(st).unwrap();
+        l.take_mode = true;
+        let eval = HashLatticeEval;
+
+        // Helper: run one full descent to `Need::Done` using `HashLatticeEval`.
+        let run_to_done = |l: &mut Lattice, cur: &mut Cursor| -> u32 {
+            let mut steps = 0usize;
+            loop {
+                steps += 1;
+                assert!(
+                    steps <= 512,
+                    "PUCT fallback descent failed to terminate within 512 advance steps"
+                );
+                match l.advance(cur, 1.5).unwrap() {
+                    Need::Expand(id) => {
+                        let (slots, node) = l.request(id);
+                        let req = ExpandReq {
+                            root: &l.start,
+                            node,
+                            slots: &slots,
+                            trunk: l.trunk.clone(),
+                        };
+                        let out = eval.expand(&[req]).unwrap().pop().unwrap();
+                        l.feed_expand(id, &out);
+                    }
+                    Need::Value(id) => {
+                        l.feed_value(
+                            id,
+                            &ValueOut {
+                                v: 0.5,
+                                trunk: None,
+                            },
+                        );
+                    }
+                    Need::Done { sink, .. } => {
+                        l.abandon(cur);
+                        l.take(sink).unwrap();
+                        return sink;
+                    }
+                    Need::Dead | Need::Wait | Need::Prepare(_) | Need::Child(_, _) => {
+                        panic!("unexpected Need during fallback descent");
+                    }
+                }
+            }
+        };
+
+        // 1. Complete one initial descent and take its sink so `take_mode` has a taken sink.
+        let mut cur0 = Cursor::at(0, 0.0);
+        let sink0 = run_to_done(&mut l, &mut cur0);
+        assert_eq!(l.vl_total(), 0);
+
+        // 2. Start a follow cursor right at `follow_calls = follow_max()` (1 call before cap):
+        //    the very first inner follow step pushes `cur.follow_calls > follow_max()`, converts
+        //    `cur.follow = false`, and finishes cleanly at a distinct untaken sink `sink1 != sink0`
+        //    with ZERO follow give-ups!
+        let giveup0 = TL_FOLLOW_GIVEUP.with(Cell::get);
+        let mut cur1 = Cursor::at(0, 0.0);
+        cur1.follow = true;
+        cur1.follow_calls = follow_max();
+        let sink1 = run_to_done(&mut l, &mut cur1);
+        assert!(
+            !cur1.follow,
+            "cur.follow must convert to false after exceeding follow_max()"
+        );
+        assert!(cur1.follow_calls > follow_max());
+        assert_ne!(
+            sink1, sink0,
+            "take_mode PUCT fallback must exclude already-taken sink0"
+        );
+        assert_eq!(
+            TL_FOLLOW_GIVEUP.with(Cell::get),
+            giveup0,
+            "follow_calls fallback must record 0 follow give-ups"
+        );
         assert_eq!(l.vl_total(), 0);
     }
 
