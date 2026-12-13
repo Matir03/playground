@@ -9157,7 +9157,11 @@ impl Tier1 {
                 // (`children.is_empty()`). Non-empty interior nodes abandon cleanly without
                 // entering follow/SAT mode.
                 let can_follow = wt == 0 || self.nodes[wt as usize].children.is_empty();
-                if vis.work > self.params.widen_budget && !cur.follow && can_follow {
+                if vis.work > self.params.widen_budget
+                    && !cur.follow
+                    && !cur.follow_exhausted
+                    && can_follow
+                {
                     cur.follow = true;
                     vis.work = 0;
                     self.stats.widen_followed += 1;
@@ -18673,6 +18677,97 @@ mod stall_fix_tests {
             !t.nodes[0].widen_done,
             "empty root with live lattice must not lock widen_done=true on follow give-up"
         );
+    }
+
+    #[test]
+    fn wave11_fix2_follow_exhausted_prevents_second_work_reset_and_fires_widen_done() {
+        let base = MinionsState::with_bid(0);
+        let st = StepState::begin(&base, 57);
+        let params = T1Params {
+            pw_c: 1.0,
+            pw_alpha: 0.5,
+            pw_c_deep: 1.0,
+            widen_budget: 1000,
+            ..T1Params::default()
+        };
+        let mut t = Tier1::new(st, params);
+        // Seed search so root has >= 1 child and a live lattice (and an empty interior node too).
+        t.run(&HashLatticeEval, 16).expect("seed search");
+        t.params.widen_budget = 2;
+        assert!(!t.nodes[0].children.is_empty());
+
+        // 1) Root (`wt == 0`, `can_follow == true`, `!children.is_empty()`) with
+        //    `cur.follow == false` and `cur.follow_exhausted == true` over `widen_budget`:
+        //    MUST NOT re-enter follow mode or reset `vis.work = 0`; MUST abandon cleanly and set
+        //    `nodes[0].widen_done = true`!
+        let followed0 = t.stats.widen_followed;
+        let abandoned0 = t.stats.widen_abandoned;
+        let mut cur = Cursor::at_tier1(0, 0.0);
+        cur.follow = false;
+        cur.follow_exhausted = true;
+        let mut vis = t.visit();
+        vis.widen = Some((0, cur, 0));
+        vis.work = t.params.widen_budget + 1;
+        t.nodes[0].widening = 1;
+        let res0 = t
+            .advance(&mut vis)
+            .expect("advance follow_exhausted root over budget");
+        assert_eq!(
+            t.stats.widen_followed, followed0,
+            "follow_exhausted must prevent re-entering follow mode / resetting vis.work = 0"
+        );
+        assert_eq!(
+            t.stats.widen_abandoned,
+            abandoned0 + 1,
+            "follow_exhausted over budget must abandon cleanly"
+        );
+        assert!(
+            t.nodes[0].widen_done,
+            "follow_exhausted over budget must fire nd.widen_done = true"
+        );
+        assert_eq!(t.nodes[0].widening, 0);
+        if !matches!(res0, Need1::Done) {
+            t.drop_visits(&mut vec![vis]);
+        }
+
+        // 2) Empty interior node (`wt > 0 && children.is_empty()`, `can_follow == true`) with
+        //    `cur.follow_exhausted == true` over `widen_budget`: MUST also abandon directly and
+        //    set `nd.widen_done = true` without granting a second `vis.work = 0`.
+        let wt_empty = (1..t.nodes.len() as u32)
+            .find(|&id| {
+                let nd = &t.nodes[id as usize];
+                nd.children.is_empty() && nd.terminal.is_none()
+            })
+            .expect("expected an empty interior node");
+        if t.nodes[wt_empty as usize].lattice.is_none() {
+            let lat = Lattice::new_unpooled(t.nodes[wt_empty as usize].state.clone()).unwrap();
+            t.nodes[wt_empty as usize].lattice = Some(Box::new(lat));
+        }
+        t.nodes[wt_empty as usize].widen_done = false;
+        let followed1 = t.stats.widen_followed;
+        let abandoned1 = t.stats.widen_abandoned;
+        let mut cur_e = Cursor::at_tier1(0, 0.0);
+        cur_e.follow = false;
+        cur_e.follow_exhausted = true;
+        let mut v_e = t.visit();
+        t.virtual_loss(wt_empty, 1.0);
+        v_e.path = vec![0, wt_empty];
+        v_e.widen = Some((wt_empty, cur_e, 0));
+        v_e.work = t.params.widen_budget + 1;
+        t.nodes[wt_empty as usize].widening = 1;
+        let res1 = t
+            .advance(&mut v_e)
+            .expect("advance follow_exhausted empty interior over budget");
+        assert_eq!(
+            t.stats.widen_followed, followed1,
+            "follow_exhausted empty interior node must not re-enter follow mode"
+        );
+        assert_eq!(t.stats.widen_abandoned, abandoned1 + 1);
+        assert!(t.nodes[wt_empty as usize].widen_done);
+        assert_eq!(t.nodes[wt_empty as usize].widening, 0);
+        if !matches!(res1, Need1::Done) {
+            t.drop_visits(&mut vec![v_e]);
+        }
     }
 
     #[test]

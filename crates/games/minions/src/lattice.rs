@@ -75,7 +75,8 @@ use crate::steps::{
     apply_noncombat_moves_on_fc_post, attack_part_fast, cand_log, combat_core_masks, defer_level,
     exact_budget, exact_realize, exact_realize_exile, has_spell_combat_assist,
     in_rooted_exact_guard, recycle_wits, take_refute_core, take_undecided, thread_exact_counts,
-    turn_actions, use_pcb_for, witness_is_pending, Exact, FxHasher, Known, NodeOptCtx, OptList,
+    turn_actions, turn_actions_exile, use_pcb_for, witness_is_pending, Exact, FxHasher, Known,
+    NodeOptCtx, OptList,
     PooledState, RootedExactGuard, SparseOut, Stage, StepState, CS_DISP_BASE_CHOICE,
     CS_DONE_CHOICE, CS_NORMALIZE_CHOICE, CS_RELOCATE_BASE_CHOICE, END_DUR_BLOCKADE_CHOICE,
     END_DUR_DONE_CHOICE, END_DUR_DOOM_CHOICE, END_DUR_DRAIN_CHOICE, END_DUR_NORMALIZE_CHOICE,
@@ -3249,6 +3250,10 @@ pub const FOLLOW_SAT_MAX: u32 = 64;
 pub const FOLLOW_DIRECT_DP_MAX: u32 = 512;
 /// Maximum duplicate taken-sink arrivals in one non-follow `advance` call before yielding.
 pub const NONFOLLOW_TAKEN_BURST: u32 = 64;
+/// Maximum non-follow `Kind::Dead` backtracks in one `advance` call before yielding back to caller.
+pub const NONFOLLOW_DEAD_BURST: u32 = 256;
+/// Maximum `Lattice::advance` loop iterations allowed after follow mode falls back to PUCT in `take_mode`.
+pub const POST_FOLLOW_STEPS_MAX: u32 = 128;
 /// Maximum live kids probed in a single `follow_kid` Tier-2 call before falling back to `select`.
 pub const FOLLOW_KID_PROBE_CAP: usize = 8;
 /// Maximum consecutive `Exact::Unknown` probes in a single `follow_kid` Tier-2 call before falling back to `select`.
@@ -3412,6 +3417,13 @@ pub struct Cursor {
     /// agreeing with it keeps that witness, so the descent cannot dead-end.
     /// The fallback for a descent lost among lazily refuted options.
     pub follow: bool,
+    /// Latched true once this descent has exhausted follow mode (`FOLLOW_TAKEN_MAX`, `follow_max()`,
+    /// or `FOLLOW_DIRECT_DP_MAX`) and fallen back to PUCT `select`, so callers grant `vis.work = 0`
+    /// follow mode at most once per widening visit.
+    pub follow_exhausted: bool,
+    /// Cumulative `Lattice::advance` loop steps taken after `follow_exhausted` flipped `follow = false`
+    /// in `take_mode` (capped at [`POST_FOLLOW_STEPS_MAX`]).
+    pub post_follow_steps: u32,
     /// Follow-mode steps (SAT calls) this descent has made ([`follow_max`]).
     follow_calls: u32,
     /// Pure-Rust `direct_spell_dp` / fast-check follow resolutions (capped at [`FOLLOW_DIRECT_DP_MAX`],
@@ -3462,6 +3474,8 @@ impl Cursor {
             step_lp: Vec::new(),
             lp,
             follow: false,
+            follow_exhausted: false,
+            post_follow_steps: 0,
             follow_calls: 0,
             follow_direct_dp: 0,
             fev: [0; 8],
@@ -15809,8 +15823,16 @@ impl Lattice {
         }
         cur.taken_capped = false;
         let mut taken_in_call = 0u32;
+        let mut dead_in_call = 0u32;
         self.evict_sweep();
         for _ in 0..1_000_000 {
+            if self.take_mode && cur.follow_exhausted && !cur.follow {
+                cur.post_follow_steps = cur.post_follow_steps.saturating_add(1);
+                if cur.post_follow_steps > POST_FOLLOW_STEPS_MAX {
+                    self.move_vl(cur, NONE);
+                    return Ok(Need::Dead);
+                }
+            }
             let n = cur.at;
             if !cur.plan_rest.is_empty() {
                 // a quick chain halted here (async prepare): go on with it once the node is prepared
@@ -15874,6 +15896,16 @@ impl Lattice {
                         );
                         cur.shadow.clear();
                     }
+                    if !cur.follow {
+                        dead_in_call += 1;
+                        if cur.yield_on_taken_burst && dead_in_call >= NONFOLLOW_DEAD_BURST {
+                            cur.taken_arrivals =
+                                cur.taken_arrivals.saturating_add(NONFOLLOW_TAKEN_BURST);
+                            cur.taken_capped = true;
+                            self.move_vl(cur, NONE);
+                            return Ok(Need::Dead);
+                        }
+                    }
                 }
                 Kind::Sink => {
                     if self.take_mode
@@ -15898,6 +15930,7 @@ impl Lattice {
                         if cur.follow && cur.fev[7] >= FOLLOW_TAKEN_MAX {
                             // Fall back cleanly to PUCT `select` instead of aborting as a follow give-up.
                             cur.follow = false;
+                            cur.follow_exhausted = true;
                         }
                         if cur.yield_on_taken_burst
                             && !cur.follow
@@ -16161,6 +16194,7 @@ impl Lattice {
                 }
                 Kind::Inner => match if cur.follow && cur.fev[7] >= FOLLOW_TAKEN_MAX {
                     cur.follow = false;
+                    cur.follow_exhausted = true;
                     if self.shadow_quick {
                         self.shadow_at(n, cur);
                     }
@@ -16182,6 +16216,7 @@ impl Lattice {
                         || cur.follow_direct_dp >= FOLLOW_DIRECT_DP_MAX
                     {
                         cur.follow = false;
+                        cur.follow_exhausted = true;
                         if self.shadow_quick {
                             self.shadow_at(n, cur);
                         }
@@ -19188,10 +19223,68 @@ impl Lattice {
         wit_fm.spells.n_discards = 0;
         wit_fm.spells.settle_random = 0;
         wit_fm.spells.pick_offer = 0;
+        // Verify witness agrees with every fate/move committed in `target` (never repair a
+        // mismatched witness — return `Ok(None)` so `reach_with_witness_full` falls through cleanly
+        // to `reach_walk`).
+        for v in kbits(target.mask) {
+            if v >= self.n_fm {
+                break;
+            }
+            let c = self.cell_of[v] as usize;
+            if c >= NUM_CELLS {
+                return Ok(None);
+            }
+            if v < self.n_f {
+                if wit_fm.targets[c] != target.get(v) {
+                    return Ok(None);
+                }
+            } else {
+                let wm = if wit_fm.moves[c] == NO_MOVE {
+                    0
+                } else {
+                    wit_fm.moves[c]
+                };
+                if wm != target.get(v) {
+                    return Ok(None);
+                }
+            }
+        }
+        // Verify witness respects already-decided enemies at `self.start` (e.g. spared necromancer)
+        // and does not use `MOVE_EXILE` when exile is disabled.
+        let start_base = &self.start.base;
+        for c in 0..NUM_CELLS {
+            if let Some((sd, _)) = start_base.piece_at(c as u8) {
+                if sd != start_base.side {
+                    if self.var_of[c] as usize >= self.n_f
+                        && wit_fm.targets[c] != self.start.spec.targets[c]
+                    {
+                        return Ok(None);
+                    }
+                } else if !self.allow_exile && wit_fm.moves[c] == MOVE_EXILE {
+                    return Ok(None);
+                }
+            }
+        }
         if self.use_pcb {
             wit_fm.spells.pcb_mode = 1;
+            let (combat_mask, _, _, _) = combat_core_masks(&self.start.base, &wit_fm);
+            for c in 0..NUM_CELLS {
+                if let Some((sd, _)) = self.start.base.piece_at(c as u8) {
+                    if sd == self.start.base.side && (combat_mask & bit(c as u8)) == 0 {
+                        let v = self.var_of[c] as usize;
+                        if v >= self.n_f
+                            && v < self.n_fm
+                            && (target.mask & kbit(v as u8)) != 0
+                            && target.get(v) != 0
+                        {
+                            return Ok(None);
+                        }
+                        wit_fm.moves[c] = 0;
+                    }
+                }
+            }
             if attack_part_combat_only(&self.start.base, &wit_fm, self.allow_exile).is_err()
-                && turn_actions(&self.start.base, witness).is_err()
+                && turn_actions_exile(&self.start.base, &wit_fm, self.allow_exile).is_err()
             {
                 return Ok(None);
             }
@@ -21621,7 +21714,7 @@ impl Lattice {
             let mut progressed = false;
             let mut i = 0;
             while i < r.curs.len() {
-                if over {
+                if over && !r.curs[i].follow_exhausted {
                     r.curs[i].follow = true;
                 }
                 let (eq0, eu0) = thread_exact_counts();
@@ -34675,18 +34768,20 @@ mod final_15m_regression_tests {
     use std::cell::Cell;
     use std::sync::atomic::Ordering::Relaxed;
 
+    use playground_core::Game;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
     use super::{
         child_compute, joint_taken_state_key, pcb_kid_matches_key, prep_compute,
         project_nogood_key_from_fixes, set_spawn_inherit_tl, ChildNode, Cursor, ExpandOut, Key,
-        Kind, Lattice, Need, Rooted, RootedParams, ValueOut, DEATH_CAUSE, FEV, FEV_SOURCE,
-        FOLLOW_DIRECT_DP_MAX, FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, NONE, PCB_MONOTONE_PRUNED,
-        TDEAD_BIT, TEXP_BIT, TKEPT_BIT, TL_FOLLOW_GIVEUP,
+        Kind, Lattice, Need, PcbNodeKey, Rooted, RootedParams, ValueOut, DEATH_CAUSE, FEV,
+        FEV_SOURCE, FOLLOW_DIRECT_DP_MAX, FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, NONFOLLOW_DEAD_BURST,
+        NONFOLLOW_TAKEN_BURST, NONE, PCB_MONOTONE_PRUNED, POST_FOLLOW_STEPS_MAX, TDEAD_BIT,
+        TEXP_BIT, TKEPT_BIT, TL_FOLLOW_GIVEUP,
     };
     use crate::bitboard::{bit, has, FULL};
-    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
     use crate::legal::disp_tier2_may_help_spec;
     use crate::map::{dist, idx, NUM_CELLS};
     use crate::pcb::{
@@ -34697,15 +34792,16 @@ mod final_15m_regression_tests {
     use crate::sat::Fix;
     use crate::spells::{SpellId, SpellState, UnitDur, FULL_46_SPELL_MASK};
     use crate::steps::{
-        set_lazy_witness_test_override, take_undecided, tl_exact_sat_fallback_count,
-        tl_finish_moves_fail_count, PooledState, Stage, StepState, CS_DISP_BASE_CHOICE,
-        CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
-        SETTLE_SKIP_OR_RANDOM_CHOICE,
+        combat_core_masks, set_lazy_witness_test_override, take_undecided,
+        tl_exact_sat_fallback_count, tl_finish_moves_fail_count, PooledState, Stage, StepState,
+        CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
+        PCB_NECRO_BASE_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
     };
     use crate::terrain_solve::clear_mask_state;
+    use crate::tree_save::unhex;
     use crate::turn::{
-        move_dest_opt, offset_index, realize_pcb_turn, TurnSpec, NO_MOVE, TARGET_KILL, TARGET_STAY,
-        TARGET_UNSUMMON,
+        attack_part_combat_only, move_dest_opt, offset_index, realize_pcb_turn, TurnSpec,
+        MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
     };
     use crate::units::{TerrainKind, Unit, NECRO_BASIC, NECRO_MOUNTED, NUM_BUYABLE};
 
@@ -37790,5 +37886,306 @@ mod final_15m_regression_tests {
             ng0,
             "child_done self-loop guard must never record parent 0's key as a nogood"
         );
+    }
+
+    /// Wave-11 Fix 1 exact repro from `v10_finish_fail_dumps/finish_fail_0_finish_combat_for_pcb.json`:
+    /// 1. Passing a sibling witness (`66 -> 18` onto hex `65`, `57 -> 0`) into
+    ///    `try_reach_board_for_joint` / `reach_with_witness_full` for `target` (`57 -> 23` onto
+    ///    hex `65`, `66` & `54` undecided) MUST reject the mismatched witness (`Ok(None)`), never
+    ///    repairing it and falling through cleanly to `reach_walk`.
+    /// 2. Expanding `66` and `54` produces `0` `FINISH_MOVES_FAIL` and NEVER emits colliding
+    ///    `66 -> 18` (and even with a manually injected colliding witness, `options_of(66)` blocks
+    ///    `66 -> 18` via `has(blocked, d)` ahead of `CL_OWN`).
+    /// 3. Under `use_pcb`, `try_reach_board_for_joint` zeroes non-combat friendly moves on
+    ///    `wit_fm` before `attack_part_combat_only` so `st` never carries a non-combat mover.
+    #[test]
+    fn wave11_fix1_rooted_t2_sibling_witness_and_pcb_finish_moves_fail_repro() {
+        const BASE_V8_HEX: &str = "000002000002000000000000000000000000000002000000000000000000000000000000000000000000000000001800000000020000020c0c0c0000000000000000010000000000000024240000000000001c1b240000000000000000001c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b0004000000000000000000000020001700200017001c00130000001c00a10100000024001000080009000180004002000000030c003cc0000030c00300030c00000034000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000020880003202000000000000000000000000000000000000020202030501422203010301050240000000000000000000000000000000000000000000000000000305010104024c000000000000000000020302010502680300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010102020300440000000000000000000000000000000000000f020100007b000200000f020100007b00020020200c0101ffffffffff3f00007fb1a91f85238f60000000000e0e1f260502070201010001050101000102010201010202070101010201020501010100010101010001000001010201000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000010000000000000000000001000000000000010001000000000500020001000200050100010100000000000000010000010001000200010001000000000000000000000000000000000000000000000000010000000000010000000100000000000001010001000000010102000100010000000200000001000001000100000001000001000001000001000100000000020000000000010000000100010000000000010000";
+        let base = Minions::decode_state(&unhex(BASE_V8_HEX).unwrap()).expect("decode v8 board");
+        let st = StepState::begin(&base, 0);
+        assert!(st.allow_exile, "repro board must have allow_exile=true");
+        assert!(st.use_pcb(), "repro board must run in PCB mode");
+
+        let mut lat = Lattice::new(st).expect("new lattice");
+        assert!(lat.use_pcb);
+
+        // Build `fates_key` + `target` (`46,55,56 -> MOVE_EXILE`, `57 -> 23` onto cell 65,
+        // leaving combat movers `66` and `54` undecided).
+        let mut fates_key = Key::default();
+        for &(c, fate) in &[
+            (74usize, TARGET_KILL),
+            (75, TARGET_STAY),
+            (82, TARGET_KILL),
+            (83, TARGET_STAY),
+            (84, TARGET_STAY),
+            (94, TARGET_STAY),
+        ] {
+            let v = lat.var_of[c] as usize;
+            if v < lat.n_f {
+                fates_key = fates_key.with(v, fate);
+            } else {
+                assert_eq!(
+                    lat.start.spec.targets[c], fate,
+                    "pre-settled enemy {c} must match expected fate"
+                );
+            }
+        }
+        let mut target = fates_key;
+        for &(c, mv) in &[
+            (46usize, MOVE_EXILE),
+            (55, MOVE_EXILE),
+            (56, MOVE_EXILE),
+            (57, 23u8),
+        ] {
+            let v = lat.var_of[c] as usize;
+            assert!(v >= lat.n_f && v < lat.n_fm, "friend {c} must be a move var");
+            target = target.with(v, mv);
+        }
+
+        // Construct a valid sibling witness (Key A: `66 -> 18` onto cell 65, `57 -> 0`,
+        // disagreeing with `target`'s `57 -> 23` and fates): `attack_part_combat_only` accepts it,
+        // so before Wave-11 Fix 1 `try_reach_board_for_joint` would install it onto `target`!
+        let mut sib_wit = TurnSpec::empty();
+        sib_wit.moves[57] = 0;
+        sib_wit.moves[66] = 18;
+        sib_wit.spells.pcb_mode = 1;
+        assert!(
+            attack_part_combat_only(&base, &sib_wit, true).is_ok(),
+            "sibling witness must be a valid combat-only PCB witness"
+        );
+
+        let dummy_pcb = PcbNodeKey {
+            mask: 0,
+            necro_move: NO_MOVE,
+            pcb_done: 0,
+            spawns: [0; NUM_CELLS],
+        };
+
+        // 1) `try_reach_board_for_joint` MUST reject the mismatched sibling witness (`Ok(None)`),
+        //    never repairing it or creating a poisoned node.
+        let direct = lat
+            .try_reach_board_for_joint(&target, None, Some(&dummy_pcb), None, &sib_wit)
+            .expect("try_reach_board_for_joint");
+        assert!(
+            direct.is_none(),
+            "try_reach_board_for_joint must return Ok(None) when witness disagrees with target"
+        );
+        // `reach_with_witness_full` falls through to `reach_walk(target)` cleanly (returns `None`
+        // for `dummy_pcb` since `target` is still at `Stage::Moves`, without poisoning `target`).
+        let full_res = lat
+            .reach_with_witness_full(&target, None, Some(&dummy_pcb), None, Some(&sib_wit))
+            .expect("reach_with_witness_full");
+        assert!(full_res.is_none());
+
+        // 2) Reach `target` via clean `reach_walk`, expand `66` and `54`: NEVER emit colliding
+        //    `66 -> 18`, and assert `0` `FINISH_MOVES_FAIL` across every child expansion!
+        let fail0 = tl_finish_moves_fail_count();
+        let nid = lat
+            .reach_walk(target)
+            .expect("reach_walk")
+            .expect("target must be reachable");
+        assert!(lat.prepare(nid).expect("prepare target node"));
+        assert!(
+            !lat.nodes[nid as usize]
+                .kids
+                .iter()
+                .any(|k| !k.dead && k.cell == 66 && k.choice == 18),
+            "colliding 66 -> 18 (dest 65 already claimed by 57 -> 23) must NEVER be emitted"
+        );
+
+        let kids_66: Vec<usize> = lat.nodes[nid as usize]
+            .kids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, k)| (!k.dead && k.cell == 66).then_some(i))
+            .collect();
+        assert!(!kids_66.is_empty(), "cell 66 must have at least one legal move");
+        for ki in kids_66 {
+            let cid = lat.child(nid, ki).expect("materialize 66 kid");
+            if lat.nodes[cid as usize].kind == Kind::Inner
+                && lat.nodes[cid as usize].stage == Stage::Moves
+            {
+                if lat.prepare(cid).expect("prepare 66 child") {
+                    let kids_54: Vec<usize> = lat.nodes[cid as usize]
+                        .kids
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, k)| (!k.dead && k.cell == 54).then_some(j))
+                        .collect();
+                    for kj in kids_54 {
+                        let _ = lat.child(cid, kj).expect("materialize 54 kid");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            tl_finish_moves_fail_count(),
+            fail0,
+            "expanding 66 and 54 must produce 0 FINISH_MOVES_FAIL"
+        );
+
+        // 3) Defense-in-depth (`steps.rs` `move_options_sparse_at`): even if `st` at `target`
+        //    carries a manually poisoned witness (`wit.moves[66] = 18` while `57 -> 23` already
+        //    claimed cell `65`), `options_of(66)` MUST block `18` ahead of `CL_OWN`.
+        lat.ensure_state(nid);
+        let mut poisoned_st = lat.nodes[nid as usize].state().clone();
+        let mut poisoned_wit = *poisoned_st.witness();
+        poisoned_wit.moves[66] = 18;
+        poisoned_st.set_witness(poisoned_wit);
+        let (opts_66, _) = poisoned_st.options_of(66, None, None);
+        assert!(
+            !opts_66.contains(&18),
+            "move_options_sparse_at must reject colliding 66 -> 18 even when k == wk"
+        );
+
+        // 4) Non-combat move zeroing under `use_pcb`: construct a matching witness for `target`
+        //    that also sets a non-zero move on a non-combat friendly unit, and verify
+        //    `try_reach_board_for_joint` zeroes it before installing `st.witness`.
+        let mut nc_wit = *lat.nodes[nid as usize].state().witness();
+        let (combat_mask, _, _, _) = combat_core_masks(&base, &nc_wit);
+        let nc_cell = (0..NUM_CELLS)
+            .find(|&c| {
+                base.piece_at(c as u8)
+                    .is_some_and(|(sd, _)| sd == base.side)
+                    && (combat_mask & bit(c as u8)) == 0
+            })
+            .expect("repro board must have a non-combat friendly unit");
+        nc_wit.moves[nc_cell] = 1;
+        let mut lat_nc = Lattice::new(StepState::begin(&base, 0)).expect("fresh lattice");
+        let reached_nc = lat_nc
+            .try_reach_board_for_joint(&target, None, None, None, &nc_wit)
+            .expect("try_reach_board_for_joint with non-combat witness")
+            .expect("matching witness with non-combat move must reach target");
+        lat_nc.ensure_state(reached_nc);
+        assert_eq!(
+            lat_nc.nodes[reached_nc as usize].state().witness().moves[nc_cell],
+            0,
+            "use_pcb try_reach_board_for_joint must zero non-combat friendly moves on wit_fm"
+        );
+    }
+
+    /// Wave-11 Fix 2 + Opus `#443` Guardrail 1:
+    /// 1. `POST_FOLLOW_STEPS_MAX = 128` terminates a dead-end-saturated post-follow descent in
+    ///    `take_mode` with `Need::Dead` (`taken_capped == false`) and `vl_total() == 0`, without
+    ///    marking live nodes Dead, recording nogoods, or marking `taken`.
+    /// 2. `NONFOLLOW_DEAD_BURST = 256` yields back to `Tier1` with `Need::Dead`,
+    ///    `cur.taken_capped == true`, `cur.taken_arrivals == NONFOLLOW_TAKEN_BURST`, and
+    ///    `vl_total() == 0`, without marking live nodes Dead, recording nogoods, or marking `taken`.
+    #[test]
+    fn wave11_fix2_post_follow_steps_max_and_nonfollow_dead_burst_preserve_tree() {
+        let base = MinionsState::with_bid(0);
+        let st = StepState::begin(&base, 53);
+        let mut lat = Lattice::new(st).expect("new lattice");
+        lat.take_mode = true;
+        assert!(lat.prepare(0).expect("prepare root"));
+        let nk = lat.nodes[0].kids.len();
+        assert!(nk >= 2, "root must have >= 2 kids");
+        let mut logits = vec![-5.0f32; nk];
+        logits[0] = 10.0; // steer PUCT select onto kid 0
+        lat.feed_expand(
+            0,
+            &ExpandOut {
+                logits,
+                values: vec![0.5; nk],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        // Materialize kid 0 and mark ONLY child node `dead_cid` as `Kind::Dead` while leaving
+        // edge `kids[0].dead == false`, so PUCT `select(0)` visits `dead_cid`, triggers `Kind::Dead`
+        // backtrack to `0`, and repeats cleanly without touching node `0`'s liveness or nogoods.
+        let dead_cid = lat.child(0, 0).expect("child 0");
+        lat.nodes[dead_cid as usize].kind = Kind::Dead;
+
+        let kind0 = lat.nodes[0].kind;
+        let ng0 = lat.nogoods.len();
+        let lpn0 = lat.nodes[0].lp_n;
+        let taken_pos0 = lat.taken_pos.len();
+        assert_eq!(kind0, Kind::Inner);
+
+        // 1) `POST_FOLLOW_STEPS_MAX = 128`: post-follow cursor (`follow_exhausted == true`,
+        //    `follow == false`) terminates at `post_follow_steps == POST_FOLLOW_STEPS_MAX + 1`
+        //    with `Need::Dead`, `taken_capped == false`, `vl_total() == 0`, and zero tree mutation.
+        let mut cur_pf = Cursor::at_tier1(0, 0.0);
+        cur_pf.follow = false;
+        cur_pf.follow_exhausted = true;
+        let need_pf = lat.advance(&mut cur_pf, 1.5).expect("advance post-follow");
+        assert!(
+            matches!(need_pf, Need::Dead),
+            "POST_FOLLOW_STEPS_MAX must return Need::Dead"
+        );
+        assert!(
+            !cur_pf.taken_capped,
+            "POST_FOLLOW_STEPS_MAX termination must NOT set taken_capped"
+        );
+        assert_eq!(cur_pf.post_follow_steps, POST_FOLLOW_STEPS_MAX + 1);
+        assert_eq!(
+            lat.vl_total(),
+            0,
+            "POST_FOLLOW_STEPS_MAX must release virtual loss cleanly"
+        );
+        assert_eq!(
+            lat.nodes[0].kind, kind0,
+            "POST_FOLLOW_STEPS_MAX must never mark cut-off node Dead"
+        );
+        assert_eq!(
+            lat.nogoods.len(),
+            ng0,
+            "POST_FOLLOW_STEPS_MAX must never record a nogood"
+        );
+        assert_eq!(
+            lat.nodes[0].lp_n, lpn0,
+            "POST_FOLLOW_STEPS_MAX must never mark taken on cut-off node"
+        );
+        assert_eq!(
+            lat.taken_pos.len(),
+            taken_pos0,
+            "POST_FOLLOW_STEPS_MAX must never add to taken_pos"
+        );
+
+        // 2) `NONFOLLOW_DEAD_BURST = 256`: non-follow `Tier1` cursor (`follow_exhausted == false`,
+        //    `yield_on_taken_burst == true`) yields after `NONFOLLOW_DEAD_BURST` dead backtracks
+        //    with `Need::Dead`, `taken_capped == true`, `taken_arrivals == NONFOLLOW_TAKEN_BURST`,
+        //    `vl_total() == 0`, and zero tree mutation.
+        let mut cur_db = Cursor::at_tier1(0, 0.0);
+        let need_db = lat.advance(&mut cur_db, 1.5).expect("advance dead burst");
+        assert!(
+            matches!(need_db, Need::Dead),
+            "NONFOLLOW_DEAD_BURST must return Need::Dead"
+        );
+        assert!(
+            cur_db.taken_capped,
+            "NONFOLLOW_DEAD_BURST must set cur.taken_capped = true"
+        );
+        assert_eq!(
+            cur_db.taken_arrivals, NONFOLLOW_TAKEN_BURST,
+            "NONFOLLOW_DEAD_BURST must bill NONFOLLOW_TAKEN_BURST work"
+        );
+        assert_eq!(
+            lat.vl_total(),
+            0,
+            "NONFOLLOW_DEAD_BURST must release virtual loss cleanly"
+        );
+        assert_eq!(
+            lat.nodes[0].kind, kind0,
+            "NONFOLLOW_DEAD_BURST must never mark cut-off node Dead"
+        );
+        assert_eq!(
+            lat.nogoods.len(),
+            ng0,
+            "NONFOLLOW_DEAD_BURST must never record a nogood"
+        );
+        assert_eq!(
+            lat.nodes[0].lp_n, lpn0,
+            "NONFOLLOW_DEAD_BURST must never mark taken on cut-off node"
+        );
+        assert_eq!(
+            lat.taken_pos.len(),
+            taken_pos0,
+            "NONFOLLOW_DEAD_BURST must never add to taken_pos"
+        );
+        assert_eq!(NONFOLLOW_DEAD_BURST, 256);
+        assert_eq!(POST_FOLLOW_STEPS_MAX, 128);
     }
 }

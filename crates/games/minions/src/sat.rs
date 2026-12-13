@@ -74,8 +74,8 @@ pub(crate) fn sat_solver_builds() -> u64 {
     THREAD_SAT_SOLVER_BUILDS.with(Cell::get)
 }
 
-pub(crate) const PURE_SAT_LRU_CAP: usize = 16;
-pub(crate) const SPELL_SAT_LRU_CAP: usize = 16;
+pub(crate) const PURE_SAT_LRU_CAP: usize = 12;
+pub(crate) const SPELL_SAT_LRU_CAP: usize = 12;
 pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 15;
 pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 15;
 const PARETO_REUSE_LIMIT: u16 = 256;
@@ -6346,18 +6346,18 @@ mod tests {
             s
         };
 
-        // Fill main PURE_SAT_CACHE and SPELL_SAT_CACHE beyond their caps (16 and 16).
+        // Fill main PURE_SAT_CACHE and SPELL_SAT_CACHE beyond their caps (12 and 12).
         for i in 0..20u8 {
             let b = make_board(3 + (i % 6), 3 + (i / 6));
             let _ = pure_sat_complete(&b, &[], true);
             let _ = spell_sat_complete(&b, &[], true);
         }
-        assert_eq!(PURE_SAT_LRU_CAP, 16);
-        assert_eq!(SPELL_SAT_LRU_CAP, 16);
+        assert_eq!(PURE_SAT_LRU_CAP, 12);
+        assert_eq!(SPELL_SAT_LRU_CAP, 12);
         assert_eq!(
             sat_lru_lens(),
             (PURE_SAT_LRU_CAP, SPELL_SAT_LRU_CAP, 0, 0),
-            "main SAT LRUs must cap strictly at PURE_SAT_LRU_CAP=16 and SPELL_SAT_LRU_CAP=16"
+            "main SAT LRUs must cap strictly at PURE_SAT_LRU_CAP=12 and SPELL_SAT_LRU_CAP=12"
         );
 
         // Fill isolated terrain SAT caches beyond their caps (15 and 15) inside TerrainSolveGuard.

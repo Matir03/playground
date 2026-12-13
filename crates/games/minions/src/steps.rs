@@ -10287,16 +10287,21 @@ impl StepState {
                 last
             };
             // The witness's own choice is certified, whatever the filters below
-            // think (a witness may win the game before a conflict matters), EXCEPT under
-            // `use_pcb && will_finish && (spell_assist || clearable_masks > 1)` where an
-            // earlier witness may have moved a non-combat unit that `finish_combat_for_pcb`
-            // fixes to `k = 0`.
-            let own_needs_pcb_recheck = use_pcb
-                && will_finish
-                && (spell_assist
-                    || clearable_masks > 1
-                    || self.base.has_any_terrain_or_blockade());
-            if k == wk && own_ok && !own_needs_pcb_recheck {
+            // think (a witness may win the game before a conflict matters), EXCEPT:
+            // - under `use_pcb && will_finish`, where an earlier witness may have moved a
+            //   non-combat unit that `finish_combat_for_pcb` fixes to `k = 0` (matching
+            //   `Lattice::quick_step_single`), and
+            // - when `k` directly collides with an already-committed destination (`self.claimed`
+            //   for `k == 0`, or `blocked` for `k != 0 && k != MOVE_EXILE`).
+            let own_needs_pcb_recheck = use_pcb && will_finish;
+            let own_blocked = if k == MOVE_EXILE {
+                false
+            } else if k == 0 {
+                has(self.claimed, c)
+            } else {
+                move_dest_opt(c as usize, k).is_none_or(|d| has(blocked, d as u8))
+            };
+            if k == wk && own_ok && !own_needs_pcb_recheck && !own_blocked {
                 // (2026-11-16) the swapped own witness exactly when the witness names this offset (NO_MOVE does not)
                 match &mut sm {
                     Some(m) if wit.moves[c as usize] == k => m.same |= 1u64 << out.len(),
