@@ -15773,6 +15773,8 @@ fn dp_realize_outcome_bounded(
         hit_mask: [u64; 32],
         nt: usize,
         has_necro_target: bool,
+        start_scores: [u8; 2],
+        start_post_reset: bool,
         use_memo: bool,
         use_ex_memo: bool,
         failed: HashSet<(u32, u64), KeyBuildPair>,
@@ -15780,6 +15782,12 @@ fn dp_realize_outcome_bounded(
         nodes: u32,
         max: u32,
         out: bool,
+    }
+    #[inline]
+    fn dp_round_ended(dp: &Dp, s: &MinionsState) -> bool {
+        s.winner != 0
+            || (!dp.start_post_reset && s.post_reset_same_turn)
+            || s.scores != dp.start_scores
     }
     #[inline]
     fn exile_relay_bb_except(
@@ -15979,6 +15987,7 @@ fn dp_realize_outcome_bounded(
     }
     #[allow(clippy::too_many_arguments)]
     fn apply_attack_spend(
+        dp: &Dp,
         s: &mut MinionsState,
         from: u8,
         to: u8,
@@ -15990,7 +15999,10 @@ fn dp_realize_outcome_bounded(
         log: &mut Vec<MinionsMove>,
     ) {
         if is_flurry && !is_unsummon {
-            if s.winner != 0 || s.piece_at(to).is_none() || !s.can_attack_piece(from, unit) {
+            if dp_round_ended(dp, s)
+                || s.piece_at(to).is_none_or(|(sd, _)| sd == s.side)
+                || !s.can_attack_piece(from, unit)
+            {
                 return;
             }
             let tgt_rem = s.effective_stats_at(to).defense.saturating_sub(s.damage_on(to));
@@ -16013,7 +16025,10 @@ fn dp_realize_outcome_bounded(
         } else if is_multi {
             let n = if is_unsummon { 1 } else { spend };
             for _ in 0..n {
-                if s.winner != 0 || s.piece_at(to).is_none() || !s.can_attack_piece(from, unit) {
+                if dp_round_ended(dp, s)
+                    || s.piece_at(to).is_none_or(|(sd, _)| sd == s.side)
+                    || !s.can_attack_piece(from, unit)
+                {
                     break;
                 }
                 let mv = MinionsMove::Attack { from, to };
@@ -16021,7 +16036,10 @@ fn dp_realize_outcome_bounded(
                 log.push(mv);
             }
         } else {
-            while s.winner == 0 && s.piece_at(to).is_some() && s.can_attack_piece(from, unit) {
+            while !dp_round_ended(dp, s)
+                && s.piece_at(to).is_some_and(|(sd, _)| sd != s.side)
+                && s.can_attack_piece(from, unit)
+            {
                 let mv = MinionsMove::Attack { from, to };
                 *s = Minions::apply(s, &mv);
                 log.push(mv);
@@ -16140,6 +16158,7 @@ fn dp_realize_outcome_bounded(
                 }
                 let is_flurry = dp.is_flurry_mask & (1u64 << i) != 0;
                 apply_attack_spend(
+                    dp,
                     &mut s2,
                     a,
                     t,
@@ -16150,7 +16169,7 @@ fn dp_realize_outcome_bounded(
                     spend,
                     log,
                 );
-                if s2.winner != 0 {
+                if dp_round_ended(dp, &s2) {
                     return Some(s2);
                 }
                 if !is_multi || s2.remaining_attack_capacity(a, dp.fu[i]) == 0 {
@@ -16275,6 +16294,7 @@ fn dp_realize_outcome_bounded(
                 log.push(mv);
             }
             apply_attack_spend(
+                dp,
                 &mut s2,
                 h,
                 t,
@@ -16285,7 +16305,7 @@ fn dp_realize_outcome_bounded(
                 spend,
                 log,
             );
-            if s2.winner != 0 {
+            if dp_round_ended(dp, &s2) {
                 return Some(s2);
             }
             let rem_after = if is_multi {
@@ -16449,7 +16469,7 @@ fn dp_realize_outcome_bounded(
         let mark = log.len();
         let reserved = exile_relay_bb(dp, dead, used, &ex_at);
         close(&mut s, &mut want, &mut pending, reserved, log);
-        if s.winner != 0 {
+        if dp_round_ended(dp, &s) {
             return Some(s);
         }
         let all_dead = dead == (1u32 << dp.nt) - 1;
@@ -16881,15 +16901,15 @@ fn dp_realize_outcome_bounded(
                         s2 = Minions::apply(&s2, &mv);
                         log.push(mv);
                     }
-                    while s2.winner == 0
-                        && s2.piece_at(t).is_some()
+                    while !dp_round_ended(dp, &s2)
+                        && s2.piece_at(t).is_some_and(|(sd, _)| sd != s2.side)
                         && s2.can_attack_piece(h, u)
                     {
                         let amv = MinionsMove::Attack { from: h, to: t };
                         s2 = Minions::apply(&s2, &amv);
                         log.push(amv);
                     }
-                    if s2.winner != 0 {
+                    if dp_round_ended(dp, &s2) {
                         return Some(s2);
                     }
                     let emv = MinionsMove::Exile { at: h };
@@ -17017,6 +17037,8 @@ fn dp_realize_outcome_bounded(
         hit_mask,
         nt,
         has_necro_target,
+        start_scores: base.scores,
+        start_post_reset: base.post_reset_same_turn,
         use_memo,
         use_ex_memo,
         failed: if use_memo && !use_ex_memo {
@@ -17179,11 +17201,19 @@ fn dp_win_outcome_bounded(
         nf: usize,
         tg: [u8; 32],
         nt: usize,
+        start_scores: [u8; 2],
+        start_post_reset: bool,
         failed: HashSet<(u32, u64, u64), KeyBuildPair>,
         failed_ex: HashSet<(u32, u64, u64, u64), KeyBuildPair>,
         nodes: u32,
         max: u32,
         out: bool,
+    }
+    #[inline]
+    fn win_round_ended(w: &W, s: &MinionsState) -> bool {
+        s.winner != 0
+            || (!w.start_post_reset && s.post_reset_same_turn)
+            || s.scores != w.start_scores
     }
     fn win_dmg_sig(w: &W, s: &MinionsState, dead: u32) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -17227,7 +17257,7 @@ fn dp_win_outcome_bounded(
         moved: u64,
         log: &mut Vec<MinionsMove>,
     ) -> Option<MinionsState> {
-        if s.winner != 0 {
+        if win_round_ended(w, s) {
             return Some(s.clone());
         }
         let dsig = if w.exile_mask != 0 {
@@ -17442,15 +17472,15 @@ fn dp_win_outcome_bounded(
                                         log.push(mv);
                                     }
                                 }
-                                while s2.winner == 0
-                                    && s2.piece_at(t).is_some()
+                                while !win_round_ended(w, &s2)
+                                    && s2.piece_at(t).is_some_and(|(sd, _)| sd != s2.side)
                                     && s2.can_attack_piece(h, w.fu[i])
                                 {
                                     let mv = MinionsMove::Attack { from: h, to: t };
                                     s2 = Minions::apply(&s2, &mv);
                                     log.push(mv);
                                 }
-                                if s2.winner != 0 {
+                                if win_round_ended(w, &s2) {
                                     return Some(s2);
                                 }
                                 let emv = MinionsMove::Exile { at: h };
@@ -17458,15 +17488,15 @@ fn dp_win_outcome_bounded(
                                 log.push(emv);
                                 m2 |= 1u64 << i;
                             } else {
-                                while s2.winner == 0
-                                    && s2.piece_at(t).is_some()
+                                while !win_round_ended(w, &s2)
+                                    && s2.piece_at(t).is_some_and(|(sd, _)| sd != s2.side)
                                     && s2.can_attack_piece(a, w.fu[i])
                                 {
                                     let mv = MinionsMove::Attack { from: a, to: t };
                                     s2 = Minions::apply(&s2, &mv);
                                     log.push(mv);
                                 }
-                                if s2.winner != 0 {
+                                if win_round_ended(w, &s2) {
                                     return Some(s2);
                                 }
                             }
@@ -17533,15 +17563,15 @@ fn dp_win_outcome_bounded(
                     s2 = Minions::apply(&s2, &mv);
                     log.push(mv);
                 }
-                while s2.winner == 0
-                    && s2.piece_at(t).is_some()
+                while !win_round_ended(w, &s2)
+                    && s2.piece_at(t).is_some_and(|(sd, _)| sd != s2.side)
                     && s2.can_attack_piece(h, u)
                 {
                     let amv = MinionsMove::Attack { from: h, to: t };
                     s2 = Minions::apply(&s2, &amv);
                     log.push(amv);
                 }
-                if s2.winner != 0 {
+                if win_round_ended(w, &s2) {
                     return Some(s2);
                 }
                 let emv = MinionsMove::Exile { at: h };
@@ -17571,6 +17601,8 @@ fn dp_win_outcome_bounded(
         nf,
         tg,
         nt,
+        start_scores: base.scores,
+        start_post_reset: base.post_reset_same_turn,
         failed: if exile_mask == 0 {
             DP_WIN_FAILED.with(take_set)
         } else {

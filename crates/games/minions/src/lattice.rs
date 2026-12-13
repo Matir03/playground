@@ -3262,6 +3262,10 @@ pub fn follow_max() -> u32 {
 pub const FOLLOW_TAKEN_MAX: u32 = 32;
 /// Maximum follow-mode C++ SAT calls (witness, refuted, no-kid, or unknown) in a single follow descent before giving up.
 pub const FOLLOW_SAT_MAX: u32 = 64;
+/// Maximum follow-mode `Exact::Unknown` probes (`fev[5]`) before graceful PUCT fallback (`FOLLOW_SAT_EXHAUSTED`).
+pub const FOLLOW_UNKNOWN_MAX: u32 = 16;
+/// Maximum follow-mode dead-end backtracks (`fev[6]`) before graceful PUCT fallback (`FOLLOW_SAT_EXHAUSTED`).
+pub const FOLLOW_BACKTRACK_MAX: u32 = 64;
 /// Maximum pure-Rust `direct_spell_dp` / fast-check follow-mode resolutions in a single follow descent
 /// (separate from C++ SAT [`FOLLOW_SAT_MAX`] so microsecond Rust hits do not falsely trip the SAT cap).
 pub const FOLLOW_DIRECT_DP_MAX: u32 = 512;
@@ -3390,6 +3394,20 @@ pub static FOLLOW_GIVEUP: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 #[cfg(test)]
 thread_local! {
     static TL_FOLLOW_GIVEUP: Cell<u64> = const { Cell::new(0) };
+}
+/// Follow descents that exhausted their unknown/backtrack budget (`fev[5] >= FOLLOW_UNKNOWN_MAX` or
+/// `fev[6] >= FOLLOW_BACKTRACK_MAX`) and fell back gracefully to PUCT `select`, process-wide.
+pub static FOLLOW_SAT_EXHAUSTED: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+thread_local! {
+    static TL_FOLLOW_SAT_EXHAUSTED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Process-wide count of follow descents that tripped [`FOLLOW_UNKNOWN_MAX`] / [`FOLLOW_BACKTRACK_MAX`]
+/// and fell back gracefully to PUCT `select`.
+#[inline]
+pub fn follow_sat_exhausted_count() -> u64 {
+    FOLLOW_SAT_EXHAUSTED.load(Relaxed)
 }
 /// Follow steps: witness choices excluded for having no kid, and steps that still found no agreeing kid.
 pub static FOLLOW_EXCLUDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -16253,7 +16271,17 @@ impl Lattice {
                         self.give_up_follow(n, cur);
                         return Ok(Need::Dead);
                     }
-                    if cur.follow_calls > follow_max()
+                    if cur.fev[6] >= FOLLOW_BACKTRACK_MAX || cur.fev[5] >= FOLLOW_UNKNOWN_MAX {
+                        FOLLOW_SAT_EXHAUSTED.fetch_add(1, Relaxed);
+                        #[cfg(test)]
+                        TL_FOLLOW_SAT_EXHAUSTED.with(|c| c.set(c.get() + 1));
+                        cur.follow = false;
+                        cur.follow_exhausted = true;
+                        if self.shadow_quick {
+                            self.shadow_at(n, cur);
+                        }
+                        self.select(n, c_puct)
+                    } else if cur.follow_calls > follow_max()
                         || cur.follow_direct_dp >= FOLLOW_DIRECT_DP_MAX
                     {
                         cur.follow = false;
@@ -30320,10 +30348,11 @@ mod stall_fix_tests {
     #[cfg(feature = "board10")]
     use super::ROOTED_NODES_MAX;
     use super::{
-        evict_level, follow_max, rooted_exact_queries_max, Cursor, ExpandReq, Kind, Lattice,
-        LatticeEval, Need, Rooted, RootedExactGuard, RootedParams, ValueOut, FOLLOW_DIRECT_DP_MAX,
-        FOLLOW_KID_PROBE_CAP, FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, NONE, ROOTED_OVER_BUDGET_CAP,
-        ROOTED_SAT_MAX, TL_FOLLOW_GIVEUP,
+        evict_level, follow_max, follow_sat_exhausted_count, rooted_exact_queries_max, Cursor,
+        ExpandReq, Kind, Lattice, LatticeEval, Need, Rooted, RootedExactGuard, RootedParams,
+        ValueOut, FOLLOW_BACKTRACK_MAX, FOLLOW_DIRECT_DP_MAX, FOLLOW_KID_PROBE_CAP,
+        FOLLOW_SAT_MAX, FOLLOW_TAKEN_MAX, FOLLOW_UNKNOWN_MAX, NONE, ROOTED_OVER_BUDGET_CAP,
+        ROOTED_SAT_MAX, TL_FOLLOW_GIVEUP, TL_FOLLOW_SAT_EXHAUSTED,
     };
     use std::cell::Cell;
     use crate::bitboard::{bit, cells, has};
@@ -30454,6 +30483,72 @@ mod stall_fix_tests {
         ));
         assert_eq!(l.vl_total(), 1, "sibling VL must remain intact");
         l.abandon(&mut sibling);
+        assert_eq!(l.vl_total(), 0);
+    }
+
+    /// Wave-18 Fix 18B (`#592` #2, `#593` #2): hitting `fev[5] >= FOLLOW_UNKNOWN_MAX (16)` or
+    /// `fev[6] >= FOLLOW_BACKTRACK_MAX (64)` (with `follow_sats < FOLLOW_SAT_MAX`) increments
+    /// `FOLLOW_SAT_EXHAUSTED`, flips `cur.follow = false; cur.follow_exhausted = true;`, falls
+    /// back cleanly to PUCT `select`, releases VL (`vl_total() == 0`), and records 0 give-ups.
+    #[test]
+    fn wave18_follow_sat_exhausted_fallback_telemetry_and_zero_giveups() {
+        let pos = MinionsState::with_bid(0);
+        let st = StepState::begin(&pos, 29);
+        let mut l = Lattice::new(st).unwrap();
+        l.take_mode = true;
+        if let Some(Need::Expand(0)) = l.ensure_expanded(0).unwrap() {
+            let (slots, node) = l.request(0);
+            let req = ExpandReq {
+                root: &l.start,
+                node,
+                slots: &slots,
+                trunk: l.trunk.clone(),
+            };
+            let out = HashLatticeEval.expand(&[req]).unwrap().pop().unwrap();
+            l.feed_expand(0, &out);
+        }
+
+        // 1) Unknown-key cap (`fev[5] >= 16`) with `follow_sats < FOLLOW_SAT_MAX`.
+        let giveup0 = TL_FOLLOW_GIVEUP.with(Cell::get);
+        let exh_tl0 = TL_FOLLOW_SAT_EXHAUSTED.with(Cell::get);
+        let exh_glob0 = follow_sat_exhausted_count();
+        let mut cur_unk = Cursor::at(0, 0.0);
+        cur_unk.follow = true;
+        cur_unk.fev[5] = FOLLOW_UNKNOWN_MAX;
+        let need_unk = l.advance(&mut cur_unk, 1.5).unwrap();
+        assert!(
+            !matches!(need_unk, Need::Dead),
+            "fev[5] >= FOLLOW_UNKNOWN_MAX must fall back cleanly to PUCT select"
+        );
+        assert!(!cur_unk.follow, "cur.follow must flip to false");
+        assert!(
+            cur_unk.follow_exhausted,
+            "cur.follow_exhausted must flip to true"
+        );
+        assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup0);
+        assert_eq!(TL_FOLLOW_SAT_EXHAUSTED.with(Cell::get), exh_tl0 + 1);
+        assert!(follow_sat_exhausted_count() >= exh_glob0 + 1);
+        l.abandon(&mut cur_unk);
+        assert_eq!(l.vl_total(), 0);
+
+        // 2) Dead-end backtrack cap (`fev[6] >= 64`) with `follow_sats < FOLLOW_SAT_MAX`.
+        let mut cur_bt = Cursor::at(0, 0.0);
+        cur_bt.follow = true;
+        cur_bt.fev[6] = FOLLOW_BACKTRACK_MAX;
+        let need_bt = l.advance(&mut cur_bt, 1.5).unwrap();
+        assert!(
+            !matches!(need_bt, Need::Dead),
+            "fev[6] >= FOLLOW_BACKTRACK_MAX must fall back cleanly to PUCT select"
+        );
+        assert!(!cur_bt.follow, "cur.follow must flip to false");
+        assert!(
+            cur_bt.follow_exhausted,
+            "cur.follow_exhausted must flip to true"
+        );
+        assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup0);
+        assert_eq!(TL_FOLLOW_SAT_EXHAUSTED.with(Cell::get), exh_tl0 + 2);
+        assert!(follow_sat_exhausted_count() >= exh_glob0 + 2);
+        l.abandon(&mut cur_bt);
         assert_eq!(l.vl_total(), 0);
     }
 

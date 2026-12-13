@@ -73,9 +73,10 @@ use crate::game::{
     STATE_BYTES_V6, STATE_BYTES_V7,
 };
 use crate::lattice::{
-    keep_sink_trunks, keep_sink_trunks_at, necro_kill, noisy_pick, CsNodeKey, ExpandReq, Key, Kind,
-    KthMode, Lattice, LatticeEval, Need, PcbNodeKey, Pending, Rooted, RootedParams, SinkTrunks,
-    SpellNodeKey, T2Record, Trunk, Walk, WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE,
+    follow_sat_exhausted_count, keep_sink_trunks, keep_sink_trunks_at, necro_kill, noisy_pick,
+    CsNodeKey, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need, PcbNodeKey, Pending,
+    Rooted, RootedParams, SinkTrunks, SpellNodeKey, T2Record, Trunk, Walk, WalkParams, DEATH_CAUSE,
+    KTH_KID_BYTES, NONE,
 };
 use crate::lattice_ort::{eval_arb_roster, eval_lview_v2_opt};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
@@ -10885,11 +10886,12 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         crate::steps::RELAXED_DP_STATS[2].load(Relaxed) as f64 * 1e-9
     );
     eprintln!(
-        "  exact-search timeouts handed to SAT: {:?} (calls, witness, refuted, capped); long-ring models {}; nodes ended undecided (no nogood) {}; follow give-ups {} (dead spawn links swept {}, steps without a kid {})",
+        "  exact-search timeouts handed to SAT: {:?} (calls, witness, refuted, capped); long-ring models {}; nodes ended undecided (no nogood) {}; follow give-ups {} (follow_sat_exhausted {}, dead spawn links swept {}, steps without a kid {})",
         crate::steps::SAT_HANDOFF.iter().map(|x| x.load(Relaxed)).collect::<Vec<_>>(),
         crate::sat::SAT_LONG_RING.load(Relaxed),
         crate::lattice::UNDECIDED_ENDS.load(Relaxed),
         crate::lattice::FOLLOW_GIVEUP.load(Relaxed),
+        follow_sat_exhausted_count(),
         crate::lattice::FOLLOW_SWEPT.load(Relaxed),
         crate::lattice::FOLLOW_NO_KID.load(Relaxed)
     );
