@@ -8743,6 +8743,8 @@ thread_local! {
     static PCB_LAST_PORTAL_SUBSOLVES: Cell<u64> = const { Cell::new(0) };
     #[cfg(test)]
     static PCB_UNCAPPED_REPROBES: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static PCB_FEAS_TRI_CALLS: Cell<u64> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -8787,6 +8789,11 @@ pub(crate) fn take_pcb_last_portal_subsolves() -> u64 {
 #[cfg(test)]
 pub(crate) fn take_pcb_uncapped_reprobes() -> u64 {
     PCB_UNCAPPED_REPROBES.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+pub(crate) fn take_pcb_feas_tri_calls() -> u64 {
+    PCB_FEAS_TRI_CALLS.with(|c| c.replace(0))
 }
 
 #[cfg(test)]
@@ -9712,6 +9719,8 @@ pub fn pcb_feasible_tri(
     spawns: &[u8; NUM_CELLS],
     is_complete: bool,
 ) -> PcbFeasVerdict {
+    #[cfg(test)]
+    PCB_FEAS_TRI_CALLS.with(|c| c.set(c.get() + 1));
     if let Some(verdict) = pcb_feasible_cached_lookup(ctx, necro_move, spawns, is_complete) {
         return verdict;
     }
@@ -9730,19 +9739,20 @@ pub fn pcb_feasible_tri(
 
 /// Uncapped depth-2 partial feasibility re-probe for a `PcbFeasVerdict::Capped` board (used
 /// ONLY for `out.is_empty()` and exact full mode). Re-probes at most once per
-/// `(ctx_id, necro_move, spawns)` by storing `verified_level = 2`.
-pub fn pcb_feasible_uncapped(
+/// `(ctx_id, necro_move, spawns)` by storing `verified_level = 2`, returning the tri-state
+/// [`PcbFeasVerdict`] so callers can short-circuit downward-monotone `Infeasible` parents.
+pub fn pcb_feasible_uncapped_tri(
     ctx: &PcbCtx,
     necro_move: u8,
     spawns: &[u8; NUM_CELLS],
-) -> bool {
+) -> PcbFeasVerdict {
     if let Some((verdict, level)) =
         pcb_feasible_cached_lookup_full(ctx, necro_move, spawns, false)
     {
         match verdict {
-            PcbFeasVerdict::Feasible => return true,
-            PcbFeasVerdict::Infeasible => return false,
-            PcbFeasVerdict::Capped if level >= 2 => return false,
+            PcbFeasVerdict::Feasible => return PcbFeasVerdict::Feasible,
+            PcbFeasVerdict::Infeasible => return PcbFeasVerdict::Infeasible,
+            PcbFeasVerdict::Capped if level >= 2 => return PcbFeasVerdict::Capped,
             PcbFeasVerdict::Capped => {}
         }
     }
@@ -9760,7 +9770,19 @@ pub fn pcb_feasible_uncapped(
         0,
     );
     pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, verdict, 2);
-    verdict == PcbFeasVerdict::Feasible
+    verdict
+}
+
+/// Uncapped depth-2 partial feasibility re-probe returning `true` iff `PcbFeasVerdict::Feasible`.
+pub fn pcb_feasible_uncapped(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+) -> bool {
+    matches!(
+        pcb_feasible_uncapped_tri(ctx, necro_move, spawns),
+        PcbFeasVerdict::Feasible
+    )
 }
 
 /// Fast sound feasibility predicate (with bounded heuristic search caps and exact-keyed
@@ -10070,7 +10092,8 @@ mod tests {
         pcb_enumerate_pareto, pcb_fast_cache_accepts_spawn, pcb_fast_cache_lookup,
         pcb_feas_cache_insert, pcb_feas_cache_insert_verified, pcb_feasible,
         pcb_feasible_cached_lookup_full, pcb_feasible_complete_checked,
-        pcb_feasible_complete_checked_with_witness, pcb_feasible_tri, pcb_partial_witness,
+        pcb_feasible_complete_checked_with_witness, pcb_feasible_tri, pcb_feasible_uncapped,
+        pcb_feasible_uncapped_tri, pcb_partial_witness,
         pcb_partial_witness_escalated, pcb_partial_witness_tri, pcb_realize_to_moves, pcb_witness_completion_steps,
         prune_pareto, set_pcb_feas_cache_enabled, set_type_sol_cache_enabled, solve_pcb_internal,
         solve_pcb_internal_counted, take_pcb_feas_cache_hits, take_pcb_last_portal_subsolves,
@@ -13841,5 +13864,61 @@ mod tests {
         let (v_esc, w_esc) = pcb_partial_witness_escalated(&ctx, 0, &sp_synth);
         assert_eq!(v_esc, PcbFeasVerdict::Feasible);
         assert!(w_esc.has_witness);
+    }
+
+    /// Wave-12 Fix B2 unit test: `pcb_feasible_uncapped_tri` returns exact tri-state verdicts,
+    /// caches `verified_level = 2` so repeat probes incur 0 solver calls, and `pcb_feasible_uncapped`
+    /// delegates cleanly to `matches!(pcb_feasible_uncapped_tri(...), PcbFeasVerdict::Feasible)`.
+    #[test]
+    fn wave12_pcb_feasible_uncapped_tri_returns_exact_verdicts() {
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+
+        let mut s = make_full46_state(FULL_46_SPELL_MASK, 0, 0, &[], 4);
+        s.water = 0;
+        place(&mut s, 0, Unit::NECROMANCER, idx(0, 0));
+        place(&mut s, 1, Unit::NECROMANCER, idx(9, 9));
+        let ctx = PcbCtx::new(&s, &s, 0, true);
+
+        // 1) Feasible partial seeded as level-0 Capped -> resolves to Feasible and caches level 2.
+        let sp_ok = [0u8; NUM_CELLS];
+        pcb_feas_cache_insert_verified(ctx.ctx_id, NO_MOVE, &sp_ok, false, PcbFeasVerdict::Capped, 0);
+        let _ = take_pcb_uncapped_reprobes();
+        assert_eq!(
+            pcb_feasible_uncapped_tri(&ctx, NO_MOVE, &sp_ok),
+            PcbFeasVerdict::Feasible
+        );
+        assert_eq!(take_pcb_uncapped_reprobes(), 1);
+        assert_eq!(
+            pcb_feasible_cached_lookup_full(&ctx, NO_MOVE, &sp_ok, false),
+            Some((PcbFeasVerdict::Feasible, 2))
+        );
+        assert!(pcb_feasible_uncapped(&ctx, NO_MOVE, &sp_ok));
+        assert_eq!(take_pcb_uncapped_reprobes(), 0);
+
+        // 2) Infeasible partial (unreachable Skeleton at (7, 7) with 0 gold/reinf) seeded as
+        //    level-0 Capped -> resolves to exact Infeasible, caches level 2, 0 repeat reprobes.
+        let mut sp_bad = [0u8; NUM_CELLS];
+        sp_bad[idx(7, 7) as usize] = Unit::SKELETON.0;
+        pcb_feas_cache_insert_verified(
+            ctx.ctx_id,
+            NO_MOVE,
+            &sp_bad,
+            false,
+            PcbFeasVerdict::Capped,
+            0,
+        );
+        let _ = take_pcb_uncapped_reprobes();
+        assert_eq!(
+            pcb_feasible_uncapped_tri(&ctx, NO_MOVE, &sp_bad),
+            PcbFeasVerdict::Infeasible
+        );
+        assert_eq!(take_pcb_uncapped_reprobes(), 1);
+        assert_eq!(
+            pcb_feasible_cached_lookup_full(&ctx, NO_MOVE, &sp_bad, false),
+            Some((PcbFeasVerdict::Infeasible, 2))
+        );
+        assert!(!pcb_feasible_uncapped(&ctx, NO_MOVE, &sp_bad));
+        assert_eq!(take_pcb_uncapped_reprobes(), 0);
     }
 }

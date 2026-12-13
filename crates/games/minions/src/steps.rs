@@ -78,10 +78,10 @@ use crate::pcb::{
     pcb_enumerate_pareto, pcb_fast_cache_accepts_necro, pcb_fast_cache_accepts_spawn,
     pcb_fast_cache_insert, pcb_fast_cache_lookup, pcb_feasible_cached_lookup,
     pcb_feasible_complete_checked, pcb_feasible_complete_checked_with_witness, pcb_feasible_tri,
-    pcb_feasible_uncapped, pcb_partial_witness, pcb_partial_witness_escalated,
-    pcb_partial_witness_tri, pcb_realize_to_moves, PcbCtx, PcbFastAccept, PcbFastWitness,
-    PcbFeasVerdict, PcbRealization, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO,
-    CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
+    pcb_feasible_uncapped, pcb_feasible_uncapped_tri, pcb_partial_witness,
+    pcb_partial_witness_escalated, pcb_partial_witness_tri, pcb_realize_to_moves, PcbCtx,
+    PcbFastAccept, PcbFastWitness, PcbFeasVerdict, PcbRealization, CAT3_FAR, CAT3_LESSER,
+    CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
 };
 use crate::sat::{
     enumerate_combat_pareto, has_combat_spells, has_disp_spells, pure_sat_complete,
@@ -6753,7 +6753,11 @@ impl StepState {
         } else if precomputed_witness.is_some() {
             precomputed_witness
         } else {
-            Some(pcb_partial_witness(ctx, necro_move, &self.spec.spawns))
+            let (v, w) = pcb_partial_witness_tri(ctx, necro_move, &self.spec.spawns);
+            if v == PcbFeasVerdict::Infeasible {
+                return (Vec::new(), None, false);
+            }
+            Some(w)
         };
 
         if !early {
@@ -6813,6 +6817,12 @@ impl StepState {
                                 out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
                             }
                             PcbFeasVerdict::Capped => {
+                                if pcb_feasible_uncapped_tri(ctx, necro_move, &self.spec.spawns)
+                                    == PcbFeasVerdict::Infeasible
+                                {
+                                    out.sort_unstable();
+                                    return (out, witness_opt, false);
+                                }
                                 if pcb_feasible_uncapped(ctx, k, &self.spec.spawns) {
                                     out.push((PCB_NECRO_BASE_CHOICE + k, n_orig));
                                 }
@@ -7269,6 +7279,12 @@ impl StepState {
                     }
                     PcbFeasVerdict::Capped => {
                         if !early {
+                            if pcb_feasible_uncapped_tri(ctx, necro_move, &self.spec.spawns)
+                                == PcbFeasVerdict::Infeasible
+                            {
+                                out.sort_unstable();
+                                return (out, witness_opt, false);
+                            }
                             if pcb_feasible_uncapped(ctx, necro_move, &next_spawns) {
                                 out.push((t, h));
                             }
@@ -7289,6 +7305,12 @@ impl StepState {
                 return (out, witness_opt, true);
             }
             if out.is_empty() || (!lazy_settle && out.len() < limit) {
+                if pcb_feasible_uncapped_tri(ctx, necro_move, &self.spec.spawns)
+                    == PcbFeasVerdict::Infeasible
+                {
+                    out.sort_unstable();
+                    return (out, witness_opt, false);
+                }
                 for (ci, &(ch, cell)) in capped_cands.iter().enumerate() {
                     let ok = if ch >= PCB_NECRO_BASE_CHOICE {
                         pcb_feasible_uncapped(ctx, ch - PCB_NECRO_BASE_CHOICE, &self.spec.spawns)
@@ -13386,15 +13408,29 @@ fn exact_hit_mult() -> u64 {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static EXACT_BUDGET_TEST_OVERRIDE: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_exact_budget_test_override(v: Option<u32>) -> Option<u32> {
+    EXACT_BUDGET_TEST_OVERRIDE.with(|c| c.replace(v))
+}
+
 /// [`EXACT_BUDGET`], or `STEPS_EXACT_BUDGET` if set (for benchmarks).
 pub fn exact_budget() -> u32 {
-    static B: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if let Some(v) = EXACT_BUDGET_TEST_OVERRIDE.with(Cell::get) {
+        return v;
+    }
+    static B: OnceLock<(u32, u32)> = OnceLock::new();
     let (a, b) = *B.get_or_init(|| {
-        let a = std::env::var("STEPS_EXACT_BUDGET")
+        let a = env_var("STEPS_EXACT_BUDGET")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(EXACT_BUDGET);
-        let b = std::env::var("STEPS_EXACT_BUDGET2")
+        let b = env_var("STEPS_EXACT_BUDGET2")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(a);
@@ -13402,7 +13438,7 @@ pub fn exact_budget() -> u32 {
     });
     // `LATTICE_FLIP_WHAT=xbudget`: arm 1 uses STEPS_EXACT_BUDGET2 (in-process throughput A/B; it changes which options
     // count as legal, so strength is a separate test)
-    if crate::lattice::flip_applies("xbudget") && crate::lattice::flip_arm() == 1 {
+    if flip_applies("xbudget") && flip_arm() == 1 {
         b
     } else {
         a
@@ -14189,6 +14225,10 @@ fn exact_realize_with_dp(
     try_dp: bool,
     allow_exile: bool,
 ) -> Exact {
+    #[cfg(test)]
+    if budget == 0 {
+        return Exact::Unknown;
+    }
     if !exact_memo_on() {
         if try_dp {
             EXACT_QUERIES_TL.with(|c| c.set(c.get().wrapping_add(1)));
@@ -26587,7 +26627,8 @@ mod spells_wave3456_tests {
     use crate::pcb::{
         clear_pcb_fast_cache, clear_pcb_feas_cache, insert_pcb_feas_cache_for_test,
         pcb_fast_cache_insert, pcb_feasible, pcb_feasible_cached_lookup,
-        pcb_feasible_complete_checked, take_pcb_uncapped_reprobes, PcbFeasVerdict, CAT3_RETREAT,
+        pcb_feasible_complete_checked, take_pcb_feas_tri_calls, take_pcb_uncapped_reprobes,
+        PcbFeasVerdict, CAT3_RETREAT,
     };
     use crate::sat::{
         clear_sat_lru_caches, enumerate_combat_pareto, sat_solver_builds, spell_sat_complete,
@@ -31062,5 +31103,183 @@ mod spells_wave3456_tests {
                 "exact spell_options must re-probe Capped candidates and never return empty"
             );
         }
+    }
+
+    /// Wave-12 Fix B1 & B2 regression (`steps.rs` + `pcb.rs`):
+    /// 1. Fix B1: an exact-`Infeasible` parent in `pcb_options_mode_with_witness` returns
+    ///    `(Vec::new(), None, false)` immediately with `0` child `pcb_feasible_tri` probes and `0`
+    ///    uncapped reprobes (both in `early` settle mode and exact full mode).
+    /// 2. Fix B2: a `Capped` parent that `pcb_feasible_uncapped_tri` proves `Infeasible` exits
+    ///    before the `capped_cands` loop with ONLY `1` parent uncapped probe (`0` child probes),
+    ///    and caches exact `Infeasible` so repeat visits do `0` probes.
+    /// 3. Completeness: a `Capped` parent that IS feasible at depth 2 still probes `capped_cands`
+    ///    and recovers legal options.
+    #[test]
+    fn wave12_fix_b_pcb_options_infeasible_parent_short_circuits_and_capped_parent_guards_loop() {
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+
+        // Friendly Necro at (0, 0) with 4 gold & 1 Zombie reinf (so many legal spawn/Necro
+        // candidates exist in `cand_by_type` and Necro reach_0).
+        let mut s = full46_board(0, 4, &[], false);
+        s.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 1;
+        let mut st = stay_all_to_joint(&s, 2028);
+        if st.stage == Stage::CombatSpells {
+            st = st.spell_child(CS_DONE_CHOICE, 0);
+        }
+        assert_eq!(st.stage, Stage::PostCombatBoard);
+        let post = st.post.as_deref().expect("post").clone();
+        let ctx = st.pcb_ctx.as_deref().expect("ctx").clone();
+
+        // Build an infeasible partial state (unreachable Skeleton at (7, 7) with no Portal/reinf)
+        // while keeping `necro_move == NO_MOVE` and plenty of reachable Necro/spawn candidates.
+        let mut st_infeas = st.clone();
+        st_infeas.spec.spawns[idx(7, 7) as usize] = Unit::SKELETON.0;
+        let nm = st_infeas.pcb_necro_move();
+        assert_eq!(nm, NO_MOVE);
+
+        // 1) Fix B1: cold infeasible parent -> `pcb_partial_witness_tri` proves `Infeasible` and
+        //    short-circuits with `0` child `pcb_feasible_tri` probes and `0` uncapped reprobes!
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        let _ = take_pcb_feas_tri_calls();
+        let _ = take_pcb_uncapped_reprobes();
+        let (opts_early, wit_early, more_early) =
+            st_infeas.pcb_options_mode_with_witness(&post, &ctx, 2, false, true, None);
+        assert!(opts_early.is_empty());
+        assert!(wit_early.is_none());
+        assert!(!more_early);
+        assert_eq!(
+            take_pcb_feas_tri_calls(),
+            0,
+            "Fix B1: exact-Infeasible parent must do 0 child pcb_feasible_tri probes (early mode)"
+        );
+        assert_eq!(
+            take_pcb_uncapped_reprobes(),
+            0,
+            "Fix B1: exact-Infeasible parent must do 0 uncapped reprobes (early mode)"
+        );
+
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        let _ = take_pcb_feas_tri_calls();
+        let _ = take_pcb_uncapped_reprobes();
+        let (opts_full, wit_full, more_full) =
+            st_infeas.pcb_options_mode_with_witness(&post, &ctx, usize::MAX, false, false, None);
+        assert!(opts_full.is_empty());
+        assert!(wit_full.is_none());
+        assert!(!more_full);
+        assert_eq!(
+            take_pcb_feas_tri_calls(),
+            0,
+            "Fix B1: exact-Infeasible parent must do 0 child pcb_feasible_tri probes (full mode)"
+        );
+        assert_eq!(
+            take_pcb_uncapped_reprobes(),
+            0,
+            "Fix B1: exact-Infeasible parent must do 0 uncapped reprobes (full mode)"
+        );
+
+        // 2) Fix B2: seed parent AND >= 4 candidate Necro/spawn children as level-0 `Capped` so
+        //    `pcb_partial_witness_tri` returns `Capped` and `capped_cands` accumulates >= 4
+        //    entries. Before looping `capped_cands`, `pcb_feasible_uncapped_tri` proves the parent
+        //    `Infeasible` in exactly 1 uncapped probe (0 child uncapped probes!).
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        insert_pcb_feas_cache_for_test(
+            &ctx,
+            nm,
+            &st_infeas.spec.spawns,
+            false,
+            PcbFeasVerdict::Capped,
+        );
+        let mut seeded_children = 0usize;
+        if let Some(ni) = ctx.necro_idx {
+            let reach = ctx.units[ni].reach_0;
+            let n_orig = ctx.necro_orig;
+            for k in 0..N_OFFSETS as u8 {
+                let dst = MOVE_DEST[n_orig as usize][k as usize];
+                if dst != NO_CELL && has(reach, dst) && st_infeas.spec.spawns[dst as usize] == 0 {
+                    insert_pcb_feas_cache_for_test(
+                        &ctx,
+                        k,
+                        &st_infeas.spec.spawns,
+                        false,
+                        PcbFeasVerdict::Capped,
+                    );
+                    seeded_children += 1;
+                }
+            }
+        }
+        for &(r, c) in &[(1, 0), (0, 1), (1, 1)] {
+            let h = idx(r, c);
+            let mut sp_c = st_infeas.spec.spawns;
+            sp_c[h as usize] = Unit::ZOMBIE.0;
+            insert_pcb_feas_cache_for_test(&ctx, nm, &sp_c, false, PcbFeasVerdict::Capped);
+            seeded_children += 1;
+        }
+        assert!(
+            seeded_children >= 4,
+            "expected >= 4 seeded Capped children, got {seeded_children}"
+        );
+        let _ = take_pcb_uncapped_reprobes();
+        let (opts_b2, _, more_b2) =
+            st_infeas.pcb_options_mode_with_witness(&post, &ctx, 2, false, true, None);
+        assert!(opts_b2.is_empty());
+        assert!(!more_b2);
+        assert_eq!(
+            take_pcb_uncapped_reprobes(),
+            1,
+            "Fix B2: parent-first guard must do exactly 1 parent uncapped probe and 0 child probes across {seeded_children} capped_cands"
+        );
+        assert_eq!(
+            pcb_feasible_cached_lookup(&ctx, nm, &st_infeas.spec.spawns, false),
+            Some(PcbFeasVerdict::Infeasible),
+            "Fix B2: parent must now be cached as exact Infeasible"
+        );
+        // Repeat visit now hits Fix B1 in O(1) with 0 uncapped probes and 0 child probes!
+        let _ = take_pcb_feas_tri_calls();
+        let _ = take_pcb_uncapped_reprobes();
+        let (opts_rep, wit_rep, more_rep) =
+            st_infeas.pcb_options_mode_with_witness(&post, &ctx, 2, false, true, None);
+        assert!(opts_rep.is_empty());
+        assert!(wit_rep.is_none());
+        assert!(!more_rep);
+        assert_eq!(take_pcb_feas_tri_calls(), 0);
+        assert_eq!(take_pcb_uncapped_reprobes(), 0);
+
+        // 3) Completeness: feasible parent seeded as `Capped` (with Necro already committed so the
+        //    O(1) Necro fast-exit doesn't bypass `capped_cands`) + all child spawns seeded as
+        //    `Capped` -> parent depth-2 probe proves `Feasible`, then `capped_cands` loop recovers
+        //    legal options (0 completeness loss!).
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        let nm_stay = offset_index(ctx.necro_orig, ctx.necro_orig).unwrap();
+        let st_feas = st.spell_child(PCB_NECRO_BASE_CHOICE + nm_stay, ctx.necro_orig);
+        assert_eq!(st_feas.stage, Stage::PostCombatBoard);
+        let post_f = st_feas.post.as_deref().expect("post_f");
+        let ctx_f = st_feas.pcb_ctx.as_deref().expect("ctx_f");
+        let nm_f = st_feas.pcb_necro_move();
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        insert_pcb_feas_cache_for_test(
+            ctx_f,
+            nm_f,
+            &st_feas.spec.spawns,
+            false,
+            PcbFeasVerdict::Capped,
+        );
+        for &(r, c) in &[(1, 0), (0, 1), (1, 1)] {
+            let h = idx(r, c);
+            let mut sp_c = st_feas.spec.spawns;
+            sp_c[h as usize] = Unit::ZOMBIE.0;
+            insert_pcb_feas_cache_for_test(ctx_f, nm_f, &sp_c, false, PcbFeasVerdict::Capped);
+        }
+        let (opts_f, _, _) =
+            st_feas.pcb_options_mode_with_witness(post_f, ctx_f, 2, false, true, None);
+        assert!(
+            !opts_f.is_empty(),
+            "Fix B2 completeness: feasible Capped parent must still recover legal options"
+        );
     }
 }

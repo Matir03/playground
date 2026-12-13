@@ -60,7 +60,7 @@ use crate::pcb::{
     pcb_feasible_cached_lookup, pcb_witness_completion_steps, PcbFeasVerdict, PcbWitnessSteps,
     NUM_CAT3,
 };
-use crate::sat::{has_disp_spells, verify as sat_verify, Fix, SatResult};
+use crate::sat::{has_disp_spells, pure_sat_complete, verify as sat_verify, Fix, SatResult};
 use crate::spells::{
     DurCast, EnemyDisp, SpellColdState, SpellId, SpellTurnSpec, TerrainOp, MAX_CS_TERRAIN_OPS,
     MAX_DUR_CASTS, MAX_END_TERRAIN_OPS, MAX_ENEMY_DISPS, MAX_VOLUNTARY_DISCARDS,
@@ -17026,8 +17026,7 @@ impl Lattice {
         let use_direct_spell_dp = direct_spell_dp_enabled()
             && self.start.base.spells_enabled
             && (spell_assist || terrain_assist);
-        let midturn_unencoded =
-            (spell_assist || terrain_assist) && has_sat_unencoded_midturn_state(&self.start.base);
+        let midturn_unencoded = has_sat_unencoded_midturn_state(&self.start.base);
         let has_w5_trigger = self.start.base.has_any_enemy_w5_trigger();
         let mut dp_fixes: Vec<Fix> = Vec::new();
         let budget = exact_budget();
@@ -17239,15 +17238,60 @@ impl Lattice {
                         // and avoid falsely charging `follow_sats`.
                         Exact::Unknown
                     } else {
-                        used_real_sat = true;
-                        exact_realize_exile(
+                        let res = exact_realize_exile(
                             &self.start.base,
                             &child_spec,
                             decided_bb,
                             fated_bb,
                             budget,
                             allow_exile,
-                        )
+                        );
+                        if matches!(res, Exact::Unknown) && all_moves_decided_after_kid {
+                            dp_fixes.clear();
+                            for &e in &fated {
+                                let t = child_spec.targets[e as usize];
+                                if t == TARGET_KILL
+                                    && self.start.base.piece_at(e).is_some_and(|(sd, u)| {
+                                        self.start.base.stats_for(sd, u).necromancer
+                                    })
+                                {
+                                    enemy_necro_kill = true;
+                                    break;
+                                }
+                                dp_fixes.push(Fix::Fate { cell: e, t });
+                            }
+                            if !enemy_necro_kill {
+                                for &f in &moved {
+                                    let mv = child_spec.moves[f as usize];
+                                    dp_fixes.push(Fix::Move {
+                                        cell: f,
+                                        k: if mv == NO_MOVE { 0 } else { mv },
+                                    });
+                                }
+                                used_real_sat = true;
+                                match pure_sat_complete(&self.start.base, &dp_fixes, allow_exile) {
+                                    SatResult::Witness(mut spec, order)
+                                        if sat_verify(&self.start.base, &spec, &order).is_ok()
+                                            && spec_matches_child_fixes(&spec, &dp_fixes) =>
+                                    {
+                                        spec.spawns = child_spec.spawns;
+                                        Exact::Found(spec, Vec::new())
+                                    }
+                                    SatResult::Refuted(_)
+                                        if !has_w5_trigger && !midturn_unencoded =>
+                                    {
+                                        Exact::Impossible
+                                    }
+                                    SatResult::Witness(..)
+                                    | SatResult::Refuted(_)
+                                    | SatResult::Unknown => Exact::Unknown,
+                                }
+                            } else {
+                                Exact::Unknown
+                            }
+                        } else {
+                            res
+                        }
                     };
                     (out, None)
                 }
@@ -34782,7 +34826,7 @@ mod final_15m_regression_tests {
     };
     use crate::bitboard::{bit, has, FULL};
     use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
-    use crate::legal::disp_tier2_may_help_spec;
+    use crate::legal::{check_exile_with_end, disp_tier2_may_help_spec};
     use crate::map::{dist, idx, NUM_CELLS};
     use crate::pcb::{
         clear_pcb_fast_cache, clear_pcb_feas_cache, pcb_feasible_cached_lookup, pcb_feasible_tri,
@@ -34792,10 +34836,11 @@ mod final_15m_regression_tests {
     use crate::sat::Fix;
     use crate::spells::{SpellId, SpellState, UnitDur, FULL_46_SPELL_MASK};
     use crate::steps::{
-        combat_core_masks, set_lazy_witness_test_override, take_undecided,
-        tl_exact_sat_fallback_count, tl_finish_moves_fail_count, PooledState, Stage, StepState,
-        CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
-        PCB_NECRO_BASE_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
+        combat_core_masks, exact_realize_exile, set_exact_budget_test_override,
+        set_lazy_witness_test_override, take_undecided, tl_exact_sat_fallback_count,
+        tl_finish_moves_fail_count, Exact, PooledState, Stage, StepState, CS_DISP_BASE_CHOICE,
+        CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
+        SETTLE_SKIP_OR_RANDOM_CHOICE,
     };
     use crate::terrain_solve::clear_mask_state;
     use crate::tree_save::unhex;
@@ -34803,7 +34848,9 @@ mod final_15m_regression_tests {
         attack_part_combat_only, move_dest_opt, offset_index, realize_pcb_turn, TurnSpec,
         MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
     };
-    use crate::units::{TerrainKind, Unit, NECRO_BASIC, NECRO_MOUNTED, NUM_BUYABLE};
+    use crate::units::{
+        TerrainKind, Unit, UnitDef, UnitTable, CAT_WIGHT, NECRO_BASIC, NECRO_MOUNTED, NUM_BUYABLE,
+    };
 
     struct TestEnvGuard {
         prev_lazy: Option<bool>,
@@ -38187,5 +38234,253 @@ mod final_15m_regression_tests {
         );
         assert_eq!(NONFOLLOW_DEAD_BURST, 256);
         assert_eq!(POST_FOLLOW_STEPS_MAX, 128);
+    }
+
+    /// Wave-12 Fix A regression (`lattice.rs:17241-17251`):
+    /// On a `!spell_assist && !terrain_assist` `Stage::Moves` board where pure-Rust DFS
+    /// `exact_realize_exile` exhausts its budget and returns `Exact::Unknown`:
+    /// 1. When partial (`!all_moves_decided_after_kid`), `follow_kid_inner` keeps
+    ///    `used_real_sat = false` (`FEV == 5`, `FEV_SOURCE == 2`) and NEVER charges
+    ///    `cur.fev[5]` / `follow_sats`, so `> FOLLOW_SAT_MAX` steps produce ZERO give-ups!
+    /// 2. When complete (`all_moves_decided_after_kid && !enemy_necro_kill`), `follow_kid_inner`
+    ///    escalates ONCE to `pure_sat_complete`: refuting an impossible final move (`Exact::Impossible`)
+    ///    and resolving the legal final move to a verified witness (`FEV == 1`, `FEV_SOURCE == 0`)!
+    #[test]
+    fn wave12_fix_a_non_assist_exact_unknown_partial_no_sat_charge_and_complete_uses_pure_sat() {
+        struct BudgetGuard {
+            prev_lazy: Option<bool>,
+            prev_budget: Option<u32>,
+        }
+        impl Drop for BudgetGuard {
+            fn drop(&mut self) {
+                set_lazy_witness_test_override(self.prev_lazy);
+                set_exact_budget_test_override(self.prev_budget);
+                set_spawn_inherit_tl(None);
+            }
+        }
+        let _guard = BudgetGuard {
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+            prev_budget: set_exact_budget_test_override(None),
+        };
+        let giveup0 = TL_FOLLOW_GIVEUP.with(Cell::get);
+
+        // Build a `!spell_assist && !terrain_assist` board (`spells_enabled = true` so PCB leaves
+        // non-combat friendly Necro at (0, 0) outside `decided`, preventing `dp_decide_log` from
+        // firing inside `exact_realize_inner` while keeping `open_combat_mask` exact).
+        // Symmetric 3-way flurry split (`legal.rs:2261-2291` only pairs a `singles` multi-attacker
+        // with at most 1 weaker partner, never 2):
+        // - `w0 = (3, 3)` (`CAT_WIGHT`: atk=5, flurry=true, rng=2, spd=2)
+        // - `e0 = (2, 4)` (`hp4`, def=4) with `z3 = (1, 4)` & `z4 = (1, 5)` (Zombies, atk=1 each)
+        // - `e1 = (4, 3)` (`hp5`, def=5) with `z1 = (5, 3)` & `z2 = (5, 2)` (Zombies, atk=1 each)
+        // Total damage = `5 + 1 + 1 + 1 + 1 = 9 == 4 + 5`: whichever of `e0` or `e1` `legal::assign`
+        // picks first, `w0` (`5 >= 4` and `5 >= 5`) is in `singles` (not `cand`), so `split_singles`
+        // pairs `w0` with at most 1 Zombie — spending >= 3 on `e0` (starving `e1`: 2+1+1=4<5) or
+        // >= 4 on `e1` (starving `e0`: 1+1+1=3<4)! Thus `legal::check_exile_with_end` returns `None`
+        // on BOTH partial and complete queries, while `pure_sat_complete` solves it cleanly!
+        let hp4 = UnitDef::new(4, 1, 1, 4, 1, 1, false, false, false, false);
+        let hp5 = UnitDef::new(4, 1, 1, 5, 1, 1, false, false, false, false);
+        let roster = UnitTable::from_slice(&[CAT_WIGHT, hp4, hp5]);
+        let mut base = MinionsState::with_bid(0).with_roster(roster, [7, 7]);
+        base.spells_enabled = true;
+        base.water = 0;
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.phase = PHASE_ATTACK;
+        base.side = 0;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.necros = [NECRO_BASIC, NECRO_BASIC];
+        base.money = [0, 0];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.spells = Some(Box::new(SpellState::empty_hands(
+            FULL_46_SPELL_MASK,
+            false,
+            0x1212_0001,
+        )));
+
+        let nc = idx(0, 0); // non-combat friendly Necro (stays outside `decided` on PCB!)
+        let w0 = idx(3, 3); // friendly CAT_WIGHT (atk=5, flurry=true, rng=2, spd=2)
+        let z1 = idx(5, 3); // friendly Zombie (atk=1, adj only to e1)
+        let z2 = idx(5, 2); // friendly Zombie (atk=1, adj only to e1)
+        let z3 = idx(1, 4); // friendly Zombie (atk=1, adj only to e0)
+        let z4 = idx(1, 5); // friendly Zombie (atk=1, adj only to e0)
+        let e0 = idx(2, 4); // enemy hp4 (def=4, TARGET_KILL — needs 2(w0)+1(z3)+1(z4)!)
+        let e1 = idx(4, 3); // enemy hp5 (def=5, TARGET_KILL — needs 3(w0)+1(z1)+1(z2)!)
+        let en = idx(9, 9);
+        base.cells[nc as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[w0 as usize] = encode_cell(0, Unit::slot(0));
+        base.cells[z1 as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[z2 as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[z3 as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[z4 as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[e0 as usize] = encode_cell(1, Unit::slot(1));
+        base.cells[e1 as usize] = encode_cell(1, Unit::slot(2));
+        base.cells[en as usize] = encode_cell(1, Unit::NECROMANCER);
+
+        // Commit enemy fates: e0 & e1 = TARGET_KILL, enemy Necro = TARGET_STAY.
+        let mut st_moves = StepState::begin(&base, 0);
+        while st_moves.stage == Stage::Fates {
+            let c = st_moves.undecided()[0];
+            let fate = if c == e0 || c == e1 {
+                TARGET_KILL
+            } else {
+                TARGET_STAY
+            };
+            st_moves = st_moves.child(fate);
+        }
+        assert_eq!(st_moves.stage, Stage::Moves);
+        let fated_vec: Vec<u8> = st_moves.enemies.to_vec();
+        let fated_bb = fated_vec.iter().fold(0, |b, &x| b | bit(x));
+
+        let first_cell = st_moves.undecided()[0];
+        let first_k = 0u8; // stay in place (all 5 combat friends stay & attack!)
+
+        // 1) PARTIAL query (`!all_moves_decided_after_kid`):
+        //    Verify `check_exile_with_end` returns `None` and `exact_realize_exile` with
+        //    `budget == 0` returns `Exact::Unknown`!
+        let _ = set_exact_budget_test_override(Some(0));
+        let mut probe_part = st_moves.spec;
+        probe_part.moves[first_cell as usize] = first_k;
+        let chk_p = check_exile_with_end(&base, &probe_part, &fated_vec, &[first_cell], true);
+        assert!(
+            chk_p.is_none(),
+            "partial 3-way flurry split must bypass check_exile_with_end, got {:?}",
+            chk_p.map(|r| r.map(|_| "Ok"))
+        );
+        assert!(
+            matches!(
+                exact_realize_exile(&base, &probe_part, bit(first_cell), fated_bb, 0, true),
+                Exact::Unknown
+            ),
+            "budget=0 pure-Rust exact_realize_exile on partial flurry query must return Exact::Unknown"
+        );
+
+        let mut lat_part = Lattice::new(st_moves.clone()).unwrap();
+        lat_part.follow_sat_only = true;
+        assert!(lat_part.prepare(0).unwrap());
+        let nk_p = lat_part.nodes[0].kids.len();
+        let mut logits_p = vec![-10.0f32; nk_p];
+        let mut part_kid_idx = None;
+        for (i, kid) in lat_part.nodes[0].kids.iter().enumerate() {
+            if kid.cell == first_cell && kid.choice == first_k {
+                part_kid_idx = Some(i);
+                logits_p[i] = 10.0;
+            }
+        }
+        let part_kid_idx = part_kid_idx.expect("must have partial combat kid");
+        for (i, kid) in lat_part.nodes[0].kids.iter_mut().enumerate() {
+            if i != part_kid_idx {
+                kid.dead = true;
+            }
+        }
+        lat_part.feed_expand(
+            0,
+            &ExpandOut {
+                logits: logits_p,
+                values: vec![0.5; nk_p],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        // Run > FOLLOW_SAT_MAX partial follow steps: must NEVER charge `follow_sats` or give up!
+        let mut cur = Cursor::at(0, 0.0);
+        cur.follow = true;
+        for step in 0..(FOLLOW_SAT_MAX + 6) {
+            cur.at = 0;
+            cur.path.clear();
+            cur.step_lp.clear();
+            let need = lat_part.advance(&mut cur, 1.5).unwrap();
+            assert!(
+                !matches!(need, Need::Dead),
+                "step {step}: partial !spell_assist Exact::Unknown must NEVER trip FOLLOW_SAT_MAX give-up"
+            );
+            assert_eq!(FEV.with(Cell::get), 5);
+            assert_eq!(FEV_SOURCE.with(Cell::get), 2);
+        }
+        assert_eq!(
+            cur.fev[1] + cur.fev[2] + cur.fev[3] + cur.fev[5],
+            0,
+            "partial pure-Rust Exact::Unknown must charge 0 to follow_sats"
+        );
+        assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup0);
+        lat_part.abandon(&mut cur);
+
+        // 2) COMPLETE combat query (`all_moves_decided_after_kid == true`):
+        //    Commit all combat friends except the last (`stay = 0`) so ONLY `last_cell` remains
+        //    open in `open_combat_mask` (while non-combat `nc = (0, 0)` stays outside `decided`!).
+        let _ = set_exact_budget_test_override(None);
+        let mut st_last = st_moves.clone();
+        let mut committed_cells = Vec::new();
+        while st_last.combat_move_masks().1.count_ones() > 1 {
+            let c = st_last.undecided()[0];
+            committed_cells.push(c);
+            st_last = st_last.child(0);
+            assert_eq!(st_last.stage, Stage::Moves);
+        }
+        let last_cell = st_last.undecided()[0];
+        let last_k = 0u8;
+        committed_cells.push(last_cell);
+        let _ = set_exact_budget_test_override(Some(0));
+
+        let decided_all = committed_cells.iter().fold(0, |b, &c| b | bit(c));
+        let mut spec_legal = st_last.spec;
+        spec_legal.moves[last_cell as usize] = last_k;
+        assert!(
+            check_exile_with_end(&base, &spec_legal, &fated_vec, &committed_cells, true).is_none(),
+            "complete 3-way flurry split must bypass check_exile_with_end"
+        );
+        assert!(
+            matches!(
+                exact_realize_exile(&base, &spec_legal, decided_all, fated_bb, 0, true),
+                Exact::Unknown
+            ),
+            "budget=0 exact_realize_exile on complete PCB combat query must return Exact::Unknown"
+        );
+
+        let mut lat_comp = Lattice::new(st_last).unwrap();
+        lat_comp.follow_sat_only = true;
+        assert!(lat_comp.prepare(0).unwrap());
+        let nk_c = lat_comp.nodes[0].kids.len();
+        let mut logits_c = vec![-10.0f32; nk_c];
+        let mut legal_idx = None;
+        for (i, kid) in lat_comp.nodes[0].kids.iter().enumerate() {
+            if kid.cell == last_cell && kid.choice == last_k {
+                legal_idx = Some(i);
+                logits_c[i] = 9.0;
+            }
+        }
+        let legal_idx = legal_idx.expect("must have legal complete move kid");
+        for (i, kid) in lat_comp.nodes[0].kids.iter_mut().enumerate() {
+            if i != legal_idx {
+                kid.dead = true;
+            }
+        }
+        lat_comp.feed_expand(
+            0,
+            &ExpandOut {
+                logits: logits_c,
+                values: vec![0.5; nk_c],
+                value: 0.5,
+                energy: 0.0,
+                trunk: None,
+            },
+        );
+        let picked = lat_comp.follow_kid_inner(0, 1.5, 0, 0).unwrap().unwrap();
+        assert_eq!(
+            picked, legal_idx,
+            "complete Exact::Unknown must escalate to pure_sat_complete and pick legal kid"
+        );
+        assert_eq!(FEV.with(Cell::get), 1, "pure_sat_complete witness must set FEV=1");
+        assert_eq!(
+            FEV_SOURCE.with(Cell::get),
+            0,
+            "pure_sat_complete escalation must set used_real_sat=true (FEV_SOURCE=0)"
+        );
+        let wit = lat_comp.nodes[0].kid_witness(picked);
+        assert_eq!(wit.targets[e0 as usize], TARGET_KILL);
+        assert_eq!(wit.targets[e1 as usize], TARGET_KILL);
+        assert_eq!(wit.moves[last_cell as usize], last_k);
+        assert_eq!(TL_FOLLOW_GIVEUP.with(Cell::get), giveup0);
     }
 }
