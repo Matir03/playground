@@ -457,6 +457,12 @@ impl PcbCtx {
         }
     }
 
+    /// Monotonic context identifier used to safely key caches and downward-monotone PCB pruning.
+    #[inline]
+    pub fn ctx_id(&self) -> u64 {
+        self.ctx_id
+    }
+
     /// Widen `attacked` eligibility across surviving friendly minions by the union `extra_attacked`
     /// of `CombatSpellPlan::attacked_mask` (`#1617 M6.3`), relaxing `forced_stay` when `Retreat`
     /// becomes available on a unit that attacked in some Pareto combat plan.
@@ -4969,6 +4975,13 @@ fn build_spawn_anchor_subsets(
                 };
                 let sig = (f_u, o_u, t0, t1);
                 if seen_pair_sigs.contains(&sig) {
+                    if ca.fixed_extra != ca.opt_extra
+                        || ca.tag != 0
+                        || cb.fixed_extra != cb.opt_extra
+                        || cb.tag != 0
+                    {
+                        *capped = true;
+                    }
                     continue;
                 }
                 seen_pair_sigs.push(sig);
@@ -5005,6 +5018,7 @@ fn try_anchor_pinning_refinement(
     perm_occ: Bb,
     ref_sols: &[TypeSolution],
     refine_depth: u8,
+    is_refined: bool,
     seen_pins: &mut Vec<u64>,
     rem_subsolves: &mut u32,
     capped: &mut bool,
@@ -5035,7 +5049,7 @@ fn try_anchor_pinning_refinement(
     };
     let max_try = if full_pareto {
         12usize
-    } else if refine_depth >= 2 {
+    } else if !is_refined {
         8usize
     } else {
         4usize
@@ -5138,6 +5152,9 @@ fn try_anchor_pinning_refinement(
                 break;
             }
         }
+    }
+    if !any_ok && refine_depth <= 1 && tried > 0 {
+        *capped = true;
     }
     any_ok
 }
@@ -5377,6 +5394,7 @@ fn solve_zero_portal_fixed(
             perm_occ,
             &p0_sols,
             refine_depth,
+            is_refined,
             seen_pins,
             rem_subsolves,
             capped,
@@ -5394,7 +5412,7 @@ fn solve_zero_portal_fixed(
     if is_refined {
         let keep = if full_pareto {
             4
-        } else if refine_depth == 0 {
+        } else if refine_depth == 0 && is_complete {
             if p0_outcome == CompileOutcome::BudgetExceeded {
                 3
             } else {
@@ -5569,6 +5587,7 @@ fn solve_zero_portal_fixed(
             perm_occ,
             ref_sols,
             refine_depth,
+            is_refined,
             seen_pins,
             rem_subsolves,
             capped,
@@ -7585,8 +7604,16 @@ fn build_dedup_necro_cands(
                 }
                 conflict_bb |= fwd & bwd;
             }
-            if !is_complete && has(s_mask, u.pos) {
-                conflict_bb |= dilate(bit(u.pos)) & u.enter_bb;
+            if !is_complete && s_mask != 0 {
+                let mut esc = u.reach_0 | bit(u.pos);
+                for _ in 0..max_sh {
+                    let nxt = esc | (dilate(esc) & u.enter_bb);
+                    if nxt == esc {
+                        break;
+                    }
+                    esc = nxt;
+                }
+                conflict_bb |= esc;
             }
         }
     }
@@ -7794,6 +7821,10 @@ fn solve_pcb_internal_mode(
         ctx.allow_spawn && ctx.budget.c_spawn > 0 && ctx.budget.phi_budget > 0 && spawnable_s_mask != 0;
 
     // Pass 1: 0-portal solver across deduplicated `necro_cands` × pruned `spawn_subsets(nf)`.
+    // Partial lazy PCB probes (`!is_complete && !full_pareto`) cap anchor pinning at depth 1
+    // (returning `Capped`, never `Infeasible`, if depth 1 does not compile), while complete /
+    // Pareto solves keep full `refine_depth = 2`.
+    let init_refine_depth: u8 = if is_complete || full_pareto { 2 } else { 1 };
     if zero_portal_possible {
         let zero_subset = [0u128];
         'zero_outer: for &nf in necro_cands {
@@ -7832,7 +7863,7 @@ fn solve_pcb_internal_mode(
                     emit_mode,
                     &pinned,
                     None,
-                    2,
+                    init_refine_depth,
                     false,
                     &mut seen_pins,
                     &mut zero_rem,
@@ -8675,6 +8706,15 @@ pub fn pcb_partial_witness(
 
 /// Tri-state feasibility predicate distinguishing proven `Infeasible` from `Capped`
 /// (with exact-keyed thread-local `PCB_FEAS_CACHE` memoization).
+///
+/// **Existential partial-feasibility semantics (`is_complete == false`):**
+/// Returns `Feasible` iff there exists a legal post-combat board realization containing all
+/// committed spawns in `spawns` (possibly plus other uncommitted units on other hexes) and
+/// matching `necro_move` if `necro_move != NO_MOVE` (or any legal Necromancer destination when
+/// `necro_move == NO_MOVE`). Under these semantics, `PcbFeasVerdict::Infeasible` for
+/// `is_complete == false` is strictly downward-monotone in `(necro_move, spawns)` for a fixed
+/// `ctx.ctx_id()` (committing additional spawns or fixing an undecided `NO_MOVE` Necromancer only
+/// adds constraints). `is_complete == true` is NOT downward-monotone and must never be propagated.
 pub fn pcb_feasible_tri(
     ctx: &PcbCtx,
     necro_move: u8,
@@ -9658,7 +9698,7 @@ mod tests {
                 reachable_boards.len()
             );
 
-            // 1. Check ZERO false negatives on reachable boards (capped sample up to 150 per scenario).
+            // 1. Check ZERO false negatives AND ZERO false `Infeasible` on reachable boards.
             for (checked, (&(nm, sp), reached_s)) in reachable_boards.iter().take(150).enumerate() {
                 assert!(
                     pcb_feasible(&ctx, nm, &sp, true),
@@ -9667,6 +9707,16 @@ mod tests {
                     reached_s.render(),
                     ctx.budget,
                     ctx.units.iter().map(|u| (u.pos, u.utype, u.in_combat, u.attacked, u.forced_stay)).collect::<Vec<_>>()
+                );
+                assert_ne!(
+                    pcb_feasible_tri(&ctx, nm, &sp, false),
+                    PcbFeasVerdict::Infeasible,
+                    "FALSE Infeasible (partial, committed necro) in scenario {sc_idx} board #{checked}"
+                );
+                assert_ne!(
+                    pcb_feasible_tri(&ctx, NO_MOVE, &sp, false),
+                    PcbFeasVerdict::Infeasible,
+                    "FALSE Infeasible (partial, NO_MOVE necro) in scenario {sc_idx} board #{checked}"
                 );
                 assert!(pcb_feasible_complete_checked(&s_cs, &ctx, nm, &sp));
             }
@@ -9692,6 +9742,259 @@ mod tests {
                 }
             }
         }
+
+        // 3. 2,000+ randomized small-board brute-force oracle verifying ZERO false `Infeasible`:
+        //    explicitly exercises portals, AdjGrant (`LesserSpawn`), `Farspawn`, `Spawn`,
+        //    `RaiseZombie`, `Reposition`, `Retreat`, `Blink`, `allow_exile`, Necro moves
+        //    (both committed and `NO_MOVE`), and partial + complete spawns!
+        let cat3_all = [
+            SpellId::Reposition,
+            SpellId::Portal,
+            SpellId::Retreat,
+            SpellId::Spawn,
+            SpellId::LesserSpawn,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+        ];
+        let mut rng = ChaCha8Rng::seed_from_u64(0x2026_1213_B001);
+        let mut boards_checked = 0usize;
+        let mut complete_ok = 0usize;
+        let mut partial_ok = 0usize;
+        let mut partial_capped = 0usize;
+        let mut mutated_infeasible = 0usize;
+        let mut mutated_capped = 0usize;
+        let mut mutated_feasible = 0usize;
+
+        for trial in 0..2200usize {
+            let money = rng.gen_range(0..=8u16);
+            let reinf_z = rng.gen_range(0..=2u8);
+            let mut hand = Vec::new();
+            // Explicitly guarantee rich Cat-3 coverage across all 2,200 boards.
+            let n_cards = match trial % 5 {
+                0 => 0,
+                1 => rng.gen_range(1..=2),
+                _ => rng.gen_range(1..=4),
+            };
+            for _ in 0..n_cards {
+                let sp = cat3_all[rng.gen_range(0..cat3_all.len())];
+                hand.push((sp, 1));
+            }
+            if trial % 7 == 0 {
+                hand.push((SpellId::Portal, 1));
+            }
+            if trial % 11 == 0 {
+                hand.push((SpellId::LesserSpawn, 1));
+            }
+            if trial % 13 == 0 {
+                hand.push((SpellId::Farspawn, 1));
+            }
+            let mana = rng.gen_range(-1..=2i8);
+            let mut s = make_wave2_state(money, reinf_z, &hand, mana);
+            if rng.gen_bool(0.35) {
+                s.reinforcements[0][rng.gen_range(1..5)] = rng.gen_range(1..=2);
+            }
+            // Compact 5x5 region so units interact heavily (anchor crowding, portals, shifts).
+            let mut occ: Bb = 0;
+            for _ in 0..rng.gen_range(0..=3) {
+                let wr = rng.gen_range(0..5u8);
+                let wc = rng.gen_range(0..5u8);
+                s.water |= bit(idx(wr, wc));
+            }
+            let pick_small = |rng: &mut ChaCha8Rng, occ: &mut Bb, water: Bb, allow_water: bool| {
+                for _ in 0..200 {
+                    let r = rng.gen_range(0..5u8);
+                    let c = rng.gen_range(0..5u8);
+                    let cell = idx(r, c);
+                    if !has(*occ, cell) && (allow_water || !has(water, cell)) {
+                        *occ |= bit(cell);
+                        return cell;
+                    }
+                }
+                for cell in 0..NUM_CELLS as u8 {
+                    if !has(*occ, cell) && (allow_water || !has(water, cell)) {
+                        *occ |= bit(cell);
+                        return cell;
+                    }
+                }
+                panic!("board full");
+            };
+            let my_n = pick_small(&mut rng, &mut occ, s.water, false);
+            place(&mut s, 0, Unit::NECROMANCER, my_n);
+            let opp_n = pick_small(&mut rng, &mut occ, s.water, false);
+            place(&mut s, 1, Unit::NECROMANCER, opp_n);
+
+            let mut combat_units: Bb = if trial % 3 == 0 {
+                0
+            } else if rng.gen_bool(0.4) {
+                bit(my_n)
+            } else {
+                0
+            };
+            let n_minions = rng.gen_range(1..=4usize);
+            for _ in 0..n_minions {
+                let u = Unit(rng.gen_range(1..=6u8));
+                let flying = s.buyable_stats(u).flying;
+                let c = pick_small(&mut rng, &mut occ, s.water, flying);
+                place(&mut s, 0, u, c);
+                if rng.gen_bool(0.4) {
+                    combat_units |= bit(c);
+                    if rng.gen_bool(0.55) {
+                        s.pstate[c as usize] |= ATTACKED;
+                    } else {
+                        s.pstate[c as usize] |= MOVED;
+                    }
+                } else if rng.gen_bool(0.15) {
+                    s.pstate[c as usize] |= EXHAUSTED;
+                }
+            }
+            for _ in 0..rng.gen_range(0..=2) {
+                let c = pick_small(&mut rng, &mut occ, s.water, false);
+                place(&mut s, 1, Unit::ZOMBIE, c);
+            }
+            let allow_exile = rng.gen_bool(0.5);
+            let ctx = PcbCtx::new(&s, &s, combat_units, allow_exile);
+
+            // Brute-force forward walk using ONLY real `Minions::legal_moves` (including
+            // Portal, LesserSpawn, Farspawn, Spawn, RaiseZombie, Reposition, Retreat, Exile!).
+            let mut cur = s.clone();
+            let walk_steps = rng.gen_range(1..=8usize);
+            for _ in 0..walk_steps {
+                let mut legals = Minions::legal_moves(&cur);
+                if allow_exile {
+                    for c in cells(cur.side_bb(0)) {
+                        if cur.can_exile_piece(c) {
+                            let ex = MinionsMove::Exile { at: c };
+                            if !legals.contains(&ex) {
+                                legals.push(ex);
+                            }
+                        }
+                    }
+                }
+                legals.retain(|mv| match *mv {
+                    MinionsMove::Move { from, .. } => !has(combat_units, from),
+                    MinionsMove::Cycle { .. } => {
+                        !mv.cycle_cells().iter().any(|&c| has(combat_units, c))
+                    }
+                    MinionsMove::Attack { .. }
+                    | MinionsMove::AttackSplit { .. }
+                    | MinionsMove::DiscardSpell { .. }
+                    | MinionsMove::Resign => false,
+                    MinionsMove::Exile { .. } => allow_exile,
+                    MinionsMove::EndPhase => cur.phase == PHASE_ATTACK,
+                    _ => true,
+                });
+                if legals.is_empty() {
+                    break;
+                }
+                let mv = legals[rng.gen_range(0..legals.len())];
+                let nxt = Minions::apply(&cur, &mv);
+                if nxt.side != 0 {
+                    break;
+                }
+                cur = nxt;
+            }
+            if cur.phase == PHASE_ATTACK {
+                cur = Minions::apply(&cur, &MinionsMove::EndPhase);
+            }
+            let mut sp = [0u8; NUM_CELLS];
+            let mut nm = NO_MOVE;
+            let mut occ_sp: Vec<u8> = Vec::new();
+            for c in cells(cur.side_bb(0)) {
+                let (_, u) = cur.piece_at(c).unwrap();
+                if cur.stats_for(0, u).necromancer {
+                    nm = offset_index(ctx.necro_orig, c).unwrap();
+                } else {
+                    sp[c as usize] = u.0;
+                    occ_sp.push(c);
+                }
+            }
+            boards_checked += 1;
+
+            // (a) Complete reached board MUST NEVER be `PcbFeasVerdict::Infeasible`.
+            let v_comp = pcb_feasible_tri(&ctx, nm, &sp, true);
+            assert_ne!(
+                v_comp,
+                PcbFeasVerdict::Infeasible,
+                "FALSE Infeasible (complete) on trial {trial}: nm={nm} allow_exile={allow_exile} budget={:?}\nstart:\n{}\nreached:\n{}",
+                ctx.budget,
+                s.render(),
+                cur.render()
+            );
+            if v_comp == PcbFeasVerdict::Feasible {
+                complete_ok += 1;
+            }
+
+            // (b) Partial full board (both committed Necro and `NO_MOVE` free Necro) MUST NEVER be `Infeasible`.
+            for test_nm in [nm, NO_MOVE] {
+                let vp = pcb_feasible_tri(&ctx, test_nm, &sp, false);
+                assert_ne!(
+                    vp,
+                    PcbFeasVerdict::Infeasible,
+                    "FALSE Infeasible (partial full, test_nm={test_nm}) on trial {trial}: allow_exile={allow_exile} budget={:?}\nstart:\n{}\nreached:\n{}",
+                    ctx.budget,
+                    s.render(),
+                    cur.render()
+                );
+                if vp == PcbFeasVerdict::Feasible {
+                    partial_ok += 1;
+                } else {
+                    partial_capped += 1;
+                }
+            }
+
+            // (c) Random partial subset `sp_sub ⊆ sp` (committed Necro AND `NO_MOVE`) MUST NEVER be `Infeasible`.
+            if !occ_sp.is_empty() {
+                let mut sp_sub = [0u8; NUM_CELLS];
+                for &c in &occ_sp {
+                    if rng.gen_bool(0.55) {
+                        sp_sub[c as usize] = sp[c as usize];
+                    }
+                }
+                for test_nm in [nm, NO_MOVE] {
+                    let vsub = pcb_feasible_tri(&ctx, test_nm, &sp_sub, false);
+                    assert_ne!(
+                        vsub,
+                        PcbFeasVerdict::Infeasible,
+                        "FALSE Infeasible (partial subset, test_nm={test_nm}) on trial {trial}: allow_exile={allow_exile} budget={:?}\nstart:\n{}\nreached:\n{}",
+                        ctx.budget,
+                        s.render(),
+                        cur.render()
+                    );
+                }
+            }
+
+            // (d) Random mutated partial probe (to verify `Infeasible` fires meaningfully and
+            //     NEVER falsely rejects the reached board `(nm, sp)`).
+            let mut sp_mut = sp;
+            let mc = pick_small(&mut rng, &mut occ, 0, true);
+            if !has(ctx.e_keep, mc) {
+                sp_mut[mc as usize] = rng.gen_range(1..=6u8);
+            }
+            let mut_nm = if rng.gen_bool(0.5) { NO_MOVE } else { nm };
+            match pcb_feasible_tri(&ctx, mut_nm, &sp_mut, false) {
+                PcbFeasVerdict::Infeasible => {
+                    mutated_infeasible += 1;
+                    // Must not be a subset of the known-feasible reached board `(nm, sp)`!
+                    let is_sub = (mut_nm == NO_MOVE || mut_nm == nm)
+                        && (0..NUM_CELLS).all(|i| sp_mut[i] == 0 || sp_mut[i] == sp[i]);
+                    assert!(
+                        !is_sub,
+                        "FALSE Infeasible on mutated subset of reachable board trial {trial}!"
+                    );
+                }
+                PcbFeasVerdict::Capped => mutated_capped += 1,
+                PcbFeasVerdict::Feasible => mutated_feasible += 1,
+            }
+        }
+
+        assert!(boards_checked >= 2000);
+        assert!(
+            mutated_infeasible >= 200,
+            "expected substantial proven Infeasible verdicts on mutated boards, got {mutated_infeasible}"
+        );
+        eprintln!(
+            "[pcb_bruteforce_oracle_2200] boards={boards_checked} complete_ok={complete_ok} partial_ok={partial_ok} partial_capped={partial_capped} mut_infeas={mutated_infeasible} mut_capped={mutated_capped} mut_feas={mutated_feasible} (0 FALSE Infeasible)"
+        );
     }
 
     #[test]
