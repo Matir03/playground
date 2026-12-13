@@ -1735,6 +1735,104 @@ fn spell_kid_matches_key(
     }
 }
 
+/// Structured failure diagnostics from [`Lattice::reach_with_witness_full_diag`].
+#[derive(Clone, Debug)]
+pub struct ReachFailDiag {
+    pub fail_reason: &'static str,
+    pub wit_reason: Option<&'static str>,
+    pub last_reached_stage: Stage,
+    pub last_reached_key_bits: u32,
+    pub last_reached_cs_key: Option<CsNodeKey>,
+    pub last_reached_pcb_key: Option<PcbNodeKey>,
+    pub last_reached_spell_key: Option<SpellNodeKey>,
+}
+
+impl CsNodeKey {
+    /// Single-line compact summary for diagnostics (avoids printing empty fixed-size arrays).
+    pub fn compact_summary(&self) -> String {
+        format!(
+            "Cs(done={},terr={},disps={})",
+            self.cs_done, self.n_cs_terrain, self.n_disps
+        )
+    }
+}
+
+impl PcbNodeKey {
+    /// Single-line compact summary for diagnostics (lists only occupied spawn cells).
+    pub fn compact_summary(&self) -> String {
+        let mut sp = Vec::new();
+        for c in cells(self.mask) {
+            sp.push(format!("{}:{}", c, self.spawns[c as usize]));
+        }
+        format!(
+            "Pcb(done={},nm={},sp=[{}])",
+            self.pcb_done,
+            self.necro_move,
+            sp.join(",")
+        )
+    }
+}
+
+impl SpellNodeKey {
+    /// Single-line compact summary for diagnostics.
+    pub fn compact_summary(&self) -> String {
+        format!(
+            "Sp(durs={},eterr={},dd={},ad={},w={},disc={},d2={},rnd={},pick={},sink={})",
+            self.n_durs,
+            self.n_end_terrain,
+            self.durs_done,
+            self.pcb_alt_done,
+            self.well_state,
+            self.n_discards,
+            self.debt_done,
+            self.settle_random,
+            self.offer_pick,
+            self.is_sink,
+        )
+    }
+}
+
+#[inline]
+fn stage_discriminant(stage: Stage) -> u8 {
+    match stage {
+        Stage::PickNecro => 0,
+        Stage::Fates => 1,
+        Stage::Moves => 2,
+        Stage::CombatSpells => 3,
+        Stage::Spawns => 4,
+        Stage::PostCombatBoard => 5,
+        Stage::EndDurations => 6,
+        Stage::CardSettlement => 7,
+        Stage::Terminal => 8,
+    }
+}
+
+#[inline]
+fn reach_progress_score(
+    stage: Stage,
+    key_bits: u32,
+    ck: Option<&CsNodeKey>,
+    pk: Option<&PcbNodeKey>,
+    sk: Option<&SpellNodeKey>,
+) -> (u8, u32, u32) {
+    let joint_steps = ck.map_or(0u32, |c| {
+        u32::from(c.n_cs_terrain) + u32::from(c.n_disps) + u32::from(c.cs_done)
+    }) + pk.map_or(0u32, |p| {
+        p.mask.count_ones() + u32::from(p.necro_move != NO_MOVE) + u32::from(p.pcb_done)
+    }) + sk.map_or(0u32, |s| {
+        u32::from(s.n_durs)
+            + u32::from(s.n_end_terrain)
+            + u32::from(s.durs_done)
+            + u32::from(s.pcb_alt_done)
+            + u32::from(s.well_state != 0)
+            + u32::from(s.n_discards)
+            + u32::from(s.debt_done)
+            + u32::from(s.offer_pick != 0)
+            + u32::from(s.is_sink)
+    });
+    (stage_discriminant(stage), key_bits, joint_steps)
+}
+
 /// `(Fates, CombatMoves)` Core metadata for a sink turn under Two-Phase Search.
 #[derive(Clone, Copy, Debug)]
 pub struct CoreInfo {
@@ -19907,6 +20005,60 @@ impl Lattice {
         self.reach_with_witness_full(target, None, pcb_target, spell_target, witness)
     }
 
+    /// Infer the target [`Stage`] of a `RootedKey` tuple for structured reachability diagnostics.
+    pub fn target_stage_hint(
+        &self,
+        target: &Key,
+        cs_target: Option<&CsNodeKey>,
+        pcb_target: Option<&PcbNodeKey>,
+        spell_target: Option<&SpellNodeKey>,
+    ) -> Stage {
+        if let Some(sk) = spell_target {
+            if sk.is_sink != 0 {
+                Stage::Terminal
+            } else if sk.durs_done == 0 {
+                Stage::EndDurations
+            } else {
+                Stage::CardSettlement
+            }
+        } else if pcb_target.is_some() {
+            Stage::PostCombatBoard
+        } else if let Some(ck) = cs_target {
+            if ck.cs_done == 0 {
+                Stage::CombatSpells
+            } else {
+                Stage::Spawns
+            }
+        } else if self.start.stage == Stage::PickNecro {
+            Stage::PickNecro
+        } else if (target.mask & !kmask_lo(self.n_fm)) != 0 {
+            Stage::Spawns
+        } else if (target.mask & !kmask_lo(self.n_f)) != 0 {
+            Stage::Moves
+        } else {
+            self.nodes[0].stage
+        }
+    }
+
+    #[inline]
+    fn make_reach_diag(
+        &self,
+        fail_reason: &'static str,
+        wit_reason: Option<&'static str>,
+        at: u32,
+    ) -> ReachFailDiag {
+        let nd = &self.nodes[at as usize];
+        ReachFailDiag {
+            fail_reason,
+            wit_reason,
+            last_reached_stage: nd.stage,
+            last_reached_key_bits: nd.key.mask.count_ones(),
+            last_reached_cs_key: self.node_cs_key(at),
+            last_reached_pcb_key: self.node_pcb_key(at),
+            last_reached_spell_key: self.node_spell_key(at),
+        }
+    }
+
     /// Reach `(target, cs_target, pcb_target, spell_target)` from the root (`#1618 M6`).
     pub fn reach_with_witness_full(
         &mut self,
@@ -19916,8 +20068,22 @@ impl Lattice {
         spell_target: Option<&SpellNodeKey>,
         witness: Option<&TurnSpec>,
     ) -> Result<Option<u32>> {
+        Ok(self
+            .reach_with_witness_full_diag(target, cs_target, pcb_target, spell_target, witness)?
+            .ok())
+    }
+
+    /// Like [`Self::reach_with_witness_full`], returning structured [`ReachFailDiag`] when unreachable.
+    pub fn reach_with_witness_full_diag(
+        &mut self,
+        target: &Key,
+        cs_target: Option<&CsNodeKey>,
+        pcb_target: Option<&PcbNodeKey>,
+        spell_target: Option<&SpellNodeKey>,
+        witness: Option<&TurnSpec>,
+    ) -> Result<StdResult<u32, ReachFailDiag>> {
         if cs_target.is_none() && pcb_target.is_none() && spell_target.is_none() {
-            return self.reach_with_witness(target, witness);
+            return self.reach_with_witness_diag(target, witness);
         }
         let target_cs_opt = cs_target.copied().or_else(|| {
             witness
@@ -19927,28 +20093,38 @@ impl Lattice {
         if let Some(cs_id) = self.lookup_cs_id(target_cs_opt.as_ref()) {
             if let Some(id) = self.get_joint_node(target, cs_id, pcb_target, spell_target) {
                 if self.nodes[id as usize].kind == Kind::Dead {
-                    return Ok(None);
+                    return Ok(Err(self.make_reach_diag("dead_existing_joint", None, id)));
                 }
                 self.retarget_sig(id);
                 self.ensure_state(id);
-                return Ok(Some(id));
+                return Ok(Ok(id));
             }
         }
         // Step board commitments first (using witness when provided), then replay CS / PCB / spell targets.
-        let board_id = if let Some(wit) = witness {
-            self.try_reach_board_for_joint(target, cs_target, pcb_target, spell_target, wit)?
-        } else {
-            None
-        };
-        if let Some(id) = board_id {
-            return Ok(Some(id));
+        let mut wit_reason: Option<&'static str> = None;
+        if let Some(wit) = witness {
+            match self.try_reach_board_for_joint_diag(
+                target,
+                cs_target,
+                pcb_target,
+                spell_target,
+                wit,
+            )? {
+                Ok(id) => return Ok(Ok(id)),
+                Err(reason) => wit_reason = Some(reason),
+            }
         }
         // Fallback: walk from root along board key, then CombatSpells / PCB / spell choices.
-        let Some(mut at) = self.reach_walk(target.prefix(self.n_fm))? else {
-            return Ok(None);
+        let joint_root = match self.reach_walk_diag(target.prefix(self.n_fm))? {
+            Ok(at) => at,
+            Err(mut diag) => {
+                diag.wit_reason = wit_reason;
+                return Ok(Err(diag));
+            }
         };
-        let mut target_ck_for_walk = target_cs_opt.unwrap_or(CsNodeKey::EMPTY_DONE);
-        loop {
+        let target_ck_for_walk = target_cs_opt.unwrap_or(CsNodeKey::EMPTY_DONE);
+        let mut at = joint_root;
+        let greedy_fail = loop {
             let nd = &self.nodes[at as usize];
             let cs_ok = cs_target.map_or(true, |tck| self.cs_keys[nd.cs_id as usize] == *tck);
             if nd.key == *target
@@ -19958,13 +20134,13 @@ impl Lattice {
             {
                 self.retarget_sig(at);
                 self.ensure_state(at);
-                return Ok(Some(at));
+                return Ok(Ok(at));
             }
             if nd.kind != Kind::Inner {
-                return Ok(None);
+                break "walk_joint_non_inner";
             }
             if !nd.prepared && !self.prepare(at)? {
-                return Ok(None);
+                break "walk_joint_prepare_fail";
             }
             let stage = self.nodes[at as usize].stage;
             if !stage.is_joint_stage() {
@@ -19979,7 +20155,7 @@ impl Lattice {
                     })
                 };
                 let Some(ki) = ki else {
-                    return Ok(None);
+                    break "walk_spawn_no_kid";
                 };
                 at = self.child(at, ki)?;
                 continue;
@@ -19987,26 +20163,18 @@ impl Lattice {
             let ki = if stage == Stage::CombatSpells {
                 let p_ck = self.cs_keys[self.nodes[at as usize].cs_id as usize];
                 let base_terrains = self.base_terrains();
-                if let Some(tck) = cs_target {
-                    target_ck_for_walk = *tck;
-                }
+                let want_ck = cs_target.copied().unwrap_or(target_ck_for_walk);
                 let nd = &self.nodes[at as usize];
                 nd.kids.iter().position(|k| {
                     !k.dead
-                        && cs_kid_matches_key(
-                            &p_ck,
-                            k.choice,
-                            k.cell,
-                            &target_ck_for_walk,
-                            base_terrains,
-                        )
+                        && cs_kid_matches_key(&p_ck, k.choice, k.cell, &want_ck, base_terrains)
                 })
             } else if stage == Stage::PostCombatBoard {
                 let Some(tpk) = pcb_target else {
-                    return Ok(None);
+                    break "walk_pcb_missing_target";
                 };
                 let Some(p_pk) = self.node_pcb_key(at) else {
-                    return Ok(None);
+                    break "walk_pcb_missing_node_key";
                 };
                 let nd = &self.nodes[at as usize];
                 nd.kids
@@ -20014,11 +20182,11 @@ impl Lattice {
                     .position(|k| !k.dead && pcb_kid_matches_key(&p_pk, k.choice, k.cell, tpk))
             } else {
                 let Some(tsk) = spell_target else {
-                    return Ok(None);
+                    break "walk_spell_missing_target";
                 };
                 let offered = self.spell_node_offered(at);
                 let Some(p_sk) = self.node_spell_key(at) else {
-                    return Ok(None);
+                    break "walk_spell_missing_node_key";
                 };
                 let nd = &self.nodes[at as usize];
                 nd.kids.iter().position(|k| {
@@ -20026,12 +20194,274 @@ impl Lattice {
                 })
             };
             let Some(ki) = ki else {
-                return Ok(None);
+                break match stage {
+                    Stage::CombatSpells => "walk_cs_no_kid",
+                    Stage::PostCombatBoard => "walk_pcb_no_kid",
+                    _ => "walk_spell_no_kid",
+                };
             };
             at = self.child(at, ki)?;
+        };
+        // Bounded DFS fallback over alternative joint-stage orderings (e.g. EndDurations
+        // `Terrain -> Dur` with `end_tf_alt_mask != 0` vs `Dur -> Terrain`, or PCB `Necro` before spawn).
+        if let Some(found) = self.reach_joint_walk_dfs(
+            joint_root,
+            target,
+            cs_target,
+            pcb_target,
+            spell_target,
+            target_ck_for_walk,
+        )? {
+            self.retarget_sig(found);
+            self.ensure_state(found);
+            return Ok(Ok(found));
         }
+        Ok(Err(self.make_reach_diag(greedy_fail, wit_reason, at)))
     }
 
+    /// Bounded DFS over the lattice's joint-stage kids when the greedy single-order walk fails.
+    fn reach_joint_walk_dfs(
+        &mut self,
+        start: u32,
+        target: &Key,
+        cs_target: Option<&CsNodeKey>,
+        pcb_target: Option<&PcbNodeKey>,
+        spell_target: Option<&SpellNodeKey>,
+        default_ck: CsNodeKey,
+    ) -> Result<Option<u32>> {
+        const MAX_JOINT_DFS_NODES: usize = 128;
+        let want_ck = cs_target.copied().unwrap_or(default_ck);
+        let base_terrains = self.base_terrains();
+        let mut visited: HashSet<u32, FxBuild> = HashSet::default();
+        let mut stack: Vec<u32> = vec![start];
+        while let Some(at) = stack.pop() {
+            if !visited.insert(at) {
+                continue;
+            }
+            let nd = &self.nodes[at as usize];
+            let cs_ok = cs_target.map_or(true, |tck| self.cs_keys[nd.cs_id as usize] == *tck);
+            if nd.key == *target
+                && cs_ok
+                && self.node_pcb_key(at).as_ref() == pcb_target
+                && self.node_spell_key(at).as_ref() == spell_target
+            {
+                return Ok(Some(at));
+            }
+            if visited.len() >= MAX_JOINT_DFS_NODES {
+                continue;
+            }
+            if nd.kind != Kind::Inner {
+                continue;
+            }
+            if !nd.prepared && !self.prepare(at)? {
+                continue;
+            }
+            let stage = self.nodes[at as usize].stage;
+            let matching_kids: Vec<usize> = if !stage.is_joint_stage() {
+                let nd = &self.nodes[at as usize];
+                if self.canon_at(nd) {
+                    canon_next_kid(nd, *target, |k| !k.dead).into_iter().collect()
+                } else {
+                    nd.kids
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, k)| {
+                            !k.dead
+                                && (target.mask & kbit(k.var)) != 0
+                                && target.get(k.var as usize) == k.choice
+                        })
+                        .map(|(i, _)| i)
+                        .collect()
+                }
+            } else if stage == Stage::CombatSpells {
+                let p_ck = self.cs_keys[self.nodes[at as usize].cs_id as usize];
+                let nd = &self.nodes[at as usize];
+                nd.kids
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, k)| {
+                        !k.dead
+                            && cs_kid_matches_key(&p_ck, k.choice, k.cell, &want_ck, base_terrains)
+                    })
+                    .map(|(i, _)| i)
+                    .collect()
+            } else if stage == Stage::PostCombatBoard {
+                let (Some(tpk), Some(p_pk)) = (pcb_target, self.node_pcb_key(at)) else {
+                    continue;
+                };
+                let nd = &self.nodes[at as usize];
+                nd.kids
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, k)| !k.dead && pcb_kid_matches_key(&p_pk, k.choice, k.cell, tpk))
+                    .map(|(i, _)| i)
+                    .collect()
+            } else {
+                let (Some(tsk), Some(p_sk)) = (spell_target, self.node_spell_key(at)) else {
+                    continue;
+                };
+                let offered = self.spell_node_offered(at);
+                let nd = &self.nodes[at as usize];
+                nd.kids
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, k)| {
+                        !k.dead
+                            && spell_kid_matches_key(
+                                nd.stage, &p_sk, k.choice, k.cell, offered, tsk,
+                            )
+                    })
+                    .map(|(i, _)| i)
+                    .collect()
+            };
+            // Push in ascending `kids` order so LIFO stack explores reverse-of-greedy first
+            // (e.g. Terrain before Dur in EndDurations, Necro before Spawn in PostCombatBoard).
+            for ki in matching_kids {
+                if self.nodes[at as usize].kids[ki].dead {
+                    continue;
+                }
+                let child_id = self.child(at, ki)?;
+                if !visited.contains(&child_id) {
+                    stack.push(child_id);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Bounded DFS over `StepState` joint-stage transitions when greedy replay misses
+    /// an order-dependent target key (e.g. `EndDurations` `Terrain -> Dur` setting `end_tf_alt_mask`).
+    #[allow(clippy::too_many_arguments)]
+    fn replay_joint_state_dfs(
+        &self,
+        start_st: PooledState,
+        start_key: Key,
+        stepped_to_spawns: bool,
+        target: &Key,
+        cs_target: Option<&CsNodeKey>,
+        pcb_target: Option<&PcbNodeKey>,
+        spell_target: Option<&SpellNodeKey>,
+        replay_ck: CsNodeKey,
+        wit_fm: &TurnSpec,
+    ) -> Result<Option<PooledState>> {
+        const MAX_JOINT_DFS_STATES: usize = 128;
+        let base_terrains = self.base_terrains();
+        type VisKey = (
+            u8,
+            Key,
+            Option<CsNodeKey>,
+            Option<PcbNodeKey>,
+            Option<SpellNodeKey>,
+            u8,
+            u8,
+        );
+        let mut visited: HashSet<VisKey, FxBuild> = HashSet::default();
+        let mut stack: Vec<(PooledState, Key, bool)> = vec![(start_st, start_key, stepped_to_spawns)];
+        while let Some((mut st, mut key, mut stepped)) = stack.pop() {
+            if st.invalid {
+                continue;
+            }
+            if stepped && st.stage == Stage::Spawns && st.flipped == self.start.flipped {
+                key = collapse_unbuyable_spawns(key, &mut st, self.start.flipped, self.n_fm)?;
+                stepped = false;
+            }
+            while st.stage == Stage::Spawns
+                && st.flipped == self.start.flipped
+                && !st.invalid
+                && key != *target
+            {
+                let next = st.undecided().iter().copied().find(|&c| {
+                    let v = self.var(&st, c);
+                    v < MAX_VARS && (target.mask & kbit(v as u8)) != 0
+                });
+                let Some(c) = next else { break };
+                let v = self.var(&st, c);
+                let ch = target.get(v);
+                key = key.with(v, ch);
+                st = st.lattice_child_at_pooled_same(Some(c), ch, wit_fm, Some(true));
+                st.allow_exile = self.allow_exile;
+            }
+            if st.invalid {
+                continue;
+            }
+            let kind = self.classify(&st);
+            let ck_cur = CsNodeKey::from_state(&st, kind, self.start.base.spells_enabled);
+            let pk_cur = PcbNodeKey::from_state(&st, kind, self.use_pcb, self.start_necro_orig);
+            let sk_cur = SpellNodeKey::from_state(&st, kind, self.start.base.spells_enabled);
+            let cs_ok = cs_target.map_or(true, |tck| ck_cur.as_ref() == Some(tck));
+            if key == *target
+                && cs_ok
+                && pk_cur.as_ref() == pcb_target
+                && sk_cur.as_ref() == spell_target
+            {
+                return Ok(Some(st));
+            }
+            if !st.stage.is_joint_stage() || kind != Kind::Inner {
+                continue;
+            }
+            let (cs_alt_m, end_alt_m) = st
+                .cs_state
+                .as_deref()
+                .map_or((0, 0), |cs| (cs.cs_tf_alt_mask, cs.end_tf_alt_mask));
+            let vkey = (
+                stage_discriminant(st.stage),
+                key,
+                ck_cur,
+                pk_cur,
+                sk_cur,
+                cs_alt_m,
+                end_alt_m,
+            );
+            if !visited.insert(vkey) || visited.len() >= MAX_JOINT_DFS_STATES {
+                continue;
+            }
+            let matching_opts: Vec<(u8, u8)> = if st.stage == Stage::CombatSpells {
+                let Some(p_ck) = ck_cur else {
+                    continue;
+                };
+                st.spell_options()
+                    .into_iter()
+                    .filter(|&(ch, cell)| {
+                        cs_kid_matches_key(&p_ck, ch, cell, &replay_ck, base_terrains)
+                    })
+                    .collect()
+            } else if st.stage == Stage::PostCombatBoard {
+                let (Some(tpk), Some(p_pk)) = (pcb_target, pk_cur) else {
+                    continue;
+                };
+                st.spell_options()
+                    .into_iter()
+                    .filter(|&(ch, cell)| pcb_kid_matches_key(&p_pk, ch, cell, tpk))
+                    .collect()
+            } else {
+                let (Some(tsk), Some(p_sk)) = (spell_target, sk_cur) else {
+                    continue;
+                };
+                let offered = st
+                    .post
+                    .as_deref()
+                    .and_then(|p| p.spells.as_deref())
+                    .and_then(|sp| sp.cold.offered);
+                st.spell_options()
+                    .into_iter()
+                    .filter(|&(ch, cell)| {
+                        spell_kid_matches_key(st.stage, &p_sk, ch, cell, offered, tsk)
+                    })
+                    .collect()
+            };
+            // Push in ascending option order so LIFO stack explores reverse-of-greedy first.
+            for (ch, cell) in matching_opts {
+                let mut child = st.spell_child_pooled(ch, cell);
+                child.allow_exile = self.allow_exile;
+                let child_stepped =
+                    stepped || (child.stage == Stage::Spawns && child.flipped == self.start.flipped);
+                stack.push((child, key, child_stepped));
+            }
+        }
+        Ok(None)
+    }
+
+    #[allow(dead_code)]
     fn try_reach_board_for_joint(
         &mut self,
         target: &Key,
@@ -20040,6 +20470,19 @@ impl Lattice {
         spell_target: Option<&SpellNodeKey>,
         witness: &TurnSpec,
     ) -> Result<Option<u32>> {
+        Ok(self
+            .try_reach_board_for_joint_diag(target, cs_target, pcb_target, spell_target, witness)?
+            .ok())
+    }
+
+    fn try_reach_board_for_joint_diag(
+        &mut self,
+        target: &Key,
+        cs_target: Option<&CsNodeKey>,
+        pcb_target: Option<&PcbNodeKey>,
+        spell_target: Option<&SpellNodeKey>,
+        witness: &TurnSpec,
+    ) -> Result<StdResult<u32, &'static str>> {
         let mut wit_fm = *witness;
         wit_fm.spawns = [0; NUM_CELLS];
         // `#1617 M2.3`: preserve combat/repeat/CS-terrain/disp/`use_mana_well` spell fields on `wit_fm`.
@@ -20053,7 +20496,7 @@ impl Lattice {
         wit_fm.spells.settle_random = 0;
         wit_fm.spells.pick_offer = 0;
         // Verify witness agrees with every fate/move committed in `target` (never repair a
-        // mismatched witness — return `Ok(None)` so `reach_with_witness_full` falls through cleanly
+        // mismatched witness — return `Err` so `reach_with_witness_full_diag` falls through cleanly
         // to `reach_walk`).
         for v in kbits(target.mask) {
             if v >= self.n_fm {
@@ -20061,11 +20504,11 @@ impl Lattice {
             }
             let c = self.cell_of[v] as usize;
             if c >= NUM_CELLS {
-                return Ok(None);
+                return Ok(Err("wit_bad_cell"));
             }
             if v < self.n_f {
                 if wit_fm.targets[c] != target.get(v) {
-                    return Ok(None);
+                    return Ok(Err("wit_fate_mismatch"));
                 }
             } else {
                 let wm = if wit_fm.moves[c] == NO_MOVE {
@@ -20074,7 +20517,7 @@ impl Lattice {
                     wit_fm.moves[c]
                 };
                 if wm != target.get(v) {
-                    return Ok(None);
+                    return Ok(Err("wit_move_mismatch"));
                 }
             }
         }
@@ -20087,10 +20530,10 @@ impl Lattice {
                     if self.var_of[c] as usize >= self.n_f
                         && wit_fm.targets[c] != self.start.spec.targets[c]
                     {
-                        return Ok(None);
+                        return Ok(Err("wit_decided_enemy_mismatch"));
                     }
                 } else if !self.allow_exile && wit_fm.moves[c] == MOVE_EXILE {
-                    return Ok(None);
+                    return Ok(Err("wit_exile_disallowed"));
                 }
             }
         }
@@ -20106,7 +20549,7 @@ impl Lattice {
                             && (target.mask & kbit(v as u8)) != 0
                             && target.get(v) != 0
                         {
-                            return Ok(None);
+                            return Ok(Err("wit_pcb_noncombat_move_mismatch"));
                         }
                         wit_fm.moves[c] = 0;
                     }
@@ -20114,14 +20557,15 @@ impl Lattice {
             }
             if attack_part_combat_only(&self.start.base, &wit_fm, self.allow_exile).is_err()
                 && turn_actions_exile(&self.start.base, &wit_fm, self.allow_exile).is_err()
+                && turn_actions_exile(&self.start.base, witness, self.allow_exile).is_err()
             {
-                return Ok(None);
+                return Ok(Err("wit_pcb_validate_fail"));
             }
         } else if attack_part_fast(&self.start.base, &wit_fm).is_none()
-            && turn_actions(&self.start.base, &wit_fm).is_err()
-            && turn_actions(&self.start.base, witness).is_err()
+            && turn_actions_exile(&self.start.base, &wit_fm, self.allow_exile).is_err()
+            && turn_actions_exile(&self.start.base, witness, self.allow_exile).is_err()
         {
-            return Ok(None);
+            return Ok(Err("wit_validate_fail"));
         }
         self.ensure_state(0);
         let mut key = Key::default();
@@ -20160,12 +20604,15 @@ impl Lattice {
             }
         }
         if st.invalid {
-            return Ok(None);
+            return Ok(Err("wit_fm_invalid"));
         }
-        // `#1618 M6`: replay `Stage::CombatSpells` immediately after `Moves` before `Spawns`/`PostCombatBoard`.
         let replay_ck = cs_target
             .copied()
             .unwrap_or_else(|| CsNodeKey::from_spell_spec(&witness.spells, 1));
+        let post_fm_snapshot = (PooledState::new((*st).clone()), key, stepped_to_spawns);
+
+        // `#1618 M6`: replay `Stage::CombatSpells` immediately after `Moves` before `Spawns`/`PostCombatBoard`.
+        let mut greedy_err: Option<&'static str> = None;
         for _ in 0..16 {
             if st.stage != Stage::CombatSpells || st.flipped != self.start.flipped || st.invalid {
                 break;
@@ -20181,7 +20628,8 @@ impl Lattice {
                 break;
             }
             let Some(p_ck) = cur_ck else {
-                return Ok(None);
+                greedy_err = Some("wit_cs_missing_key");
+                break;
             };
             let opts = st.spell_options();
             let base_terrains = self.base_terrains();
@@ -20190,7 +20638,8 @@ impl Lattice {
                 .copied()
                 .find(|&(ch, cell)| cs_kid_matches_key(&p_ck, ch, cell, &replay_ck, base_terrains))
             else {
-                return Ok(None);
+                greedy_err = Some("wit_cs_no_match");
+                break;
             };
             st = st.spell_child_pooled(ch, cell);
             st.allow_exile = self.allow_exile;
@@ -20198,92 +20647,135 @@ impl Lattice {
                 stepped_to_spawns = true;
             }
         }
-        if st.invalid {
-            return Ok(None);
+        if greedy_err.is_none() && st.invalid {
+            greedy_err = Some("wit_cs_invalid");
         }
-        if stepped_to_spawns && st.stage == Stage::Spawns && st.flipped == self.start.flipped {
+        if greedy_err.is_none()
+            && stepped_to_spawns
+            && st.stage == Stage::Spawns
+            && st.flipped == self.start.flipped
+        {
             key = collapse_unbuyable_spawns(key, &mut st, self.start.flipped, self.n_fm)?;
         }
-        while st.stage == Stage::Spawns && st.flipped == self.start.flipped && key != *target {
-            let next = st.undecided().iter().copied().find(|&c| {
+        if greedy_err.is_none() {
+            while st.stage == Stage::Spawns && st.flipped == self.start.flipped && key != *target {
+                let next = st.undecided().iter().copied().find(|&c| {
+                    let v = self.var(&st, c);
+                    v < MAX_VARS && (target.mask & kbit(v as u8)) != 0
+                });
+                let Some(c) = next else { break };
                 let v = self.var(&st, c);
-                v < MAX_VARS && (target.mask & kbit(v as u8)) != 0
-            });
-            let Some(c) = next else { break };
-            let v = self.var(&st, c);
-            let ch = target.get(v);
-            key = key.with(v, ch);
-            st = st.lattice_child_at_pooled_same(Some(c), ch, &wit_fm, Some(true));
-            st.allow_exile = self.allow_exile;
-        }
-        if key != *target || st.invalid {
-            return Ok(None);
+                let ch = target.get(v);
+                key = key.with(v, ch);
+                st = st.lattice_child_at_pooled_same(Some(c), ch, &wit_fm, Some(true));
+                st.allow_exile = self.allow_exile;
+            }
+            if key != *target || st.invalid {
+                greedy_err = Some("wit_spawns_key_mismatch");
+            }
         }
         // Replay `pcb_target` and `spell_target` on `st`.
-        for _ in 0..(NUM_CELLS + 40) {
-            let kind = self.classify(&st);
-            let ck_cur = CsNodeKey::from_state(&st, kind, self.start.base.spells_enabled);
-            let pk_cur = PcbNodeKey::from_state(&st, kind, self.use_pcb, self.start_necro_orig);
-            let sk_cur = SpellNodeKey::from_state(&st, kind, self.start.base.spells_enabled);
-            let cs_ok = cs_target.map_or(true, |tck| ck_cur.as_ref() == Some(tck));
-            if cs_ok && pk_cur.as_ref() == pcb_target && sk_cur.as_ref() == spell_target {
-                let cs_id = self.intern_cs_key(ck_cur);
-                if let Some(id) = self.get_joint_node(&key, cs_id, pk_cur.as_ref(), sk_cur.as_ref())
-                {
-                    if self.nodes[id as usize].kind == Kind::Dead {
-                        return Ok(None);
-                    }
-                    self.retarget_sig(id);
-                    self.ensure_state(id);
-                    return Ok(Some(id));
+        let mut matched_st: Option<PooledState> = None;
+        if greedy_err.is_none() {
+            for _ in 0..(NUM_CELLS + 40) {
+                let kind = self.classify(&st);
+                let ck_cur = CsNodeKey::from_state(&st, kind, self.start.base.spells_enabled);
+                let pk_cur = PcbNodeKey::from_state(&st, kind, self.use_pcb, self.start_necro_orig);
+                let sk_cur = SpellNodeKey::from_state(&st, kind, self.start.base.spells_enabled);
+                let cs_ok = cs_target.map_or(true, |tck| ck_cur.as_ref() == Some(tck));
+                if cs_ok && pk_cur.as_ref() == pcb_target && sk_cur.as_ref() == spell_target {
+                    matched_st = Some(st);
+                    break;
                 }
-                let mut node = LNode::new(key, st, kind);
-                node.cs_id = cs_id;
-                node.set_wit_set(true);
-                if kind == Kind::Sink {
-                    self.sink_value(&mut node);
-                    self.stats.sinks += 1;
+                if !st.stage.is_joint_stage() || kind != Kind::Inner {
+                    greedy_err = Some("wit_joint_non_inner");
+                    break;
                 }
-                let id = self.nodes.len() as u32;
-                self.push_node(node);
-                tally_add_signed(TALLY_LIVE + 1, 1);
-                self.register_node_index(id, key, cs_id, pk_cur, sk_cur);
-                self.retarget_sig(id);
-                self.ensure_state(id);
-                return Ok(Some(id));
-            }
-            if !st.stage.is_joint_stage() || kind != Kind::Inner {
-                return Ok(None);
-            }
-            let step_opt = if st.stage == Stage::PostCombatBoard {
-                let (Some(tpk), Some(p_pk)) = (pcb_target, pk_cur) else {
-                    return Ok(None);
+                let step_opt = if st.stage == Stage::PostCombatBoard {
+                    let (Some(tpk), Some(p_pk)) = (pcb_target, pk_cur) else {
+                        greedy_err = Some("wit_pcb_missing_target");
+                        break;
+                    };
+                    let opts = st.spell_options();
+                    opts.iter()
+                        .copied()
+                        .find(|&(ch, cell)| pcb_kid_matches_key(&p_pk, ch, cell, tpk))
+                } else {
+                    let (Some(tsk), Some(p_sk)) = (spell_target, sk_cur) else {
+                        greedy_err = Some("wit_spell_missing_target");
+                        break;
+                    };
+                    let offered = st
+                        .post
+                        .as_deref()
+                        .and_then(|p| p.spells.as_deref())
+                        .and_then(|sp| sp.cold.offered);
+                    let opts = st.spell_options();
+                    opts.iter().copied().find(|&(ch, cell)| {
+                        spell_kid_matches_key(st.stage, &p_sk, ch, cell, offered, tsk)
+                    })
                 };
-                let opts = st.spell_options();
-                opts.iter()
-                    .copied()
-                    .find(|&(ch, cell)| pcb_kid_matches_key(&p_pk, ch, cell, tpk))
-            } else {
-                let (Some(tsk), Some(p_sk)) = (spell_target, sk_cur) else {
-                    return Ok(None);
+                let Some((ch, cell)) = step_opt else {
+                    greedy_err = Some("wit_joint_no_match");
+                    break;
                 };
-                let offered = st
-                    .post
-                    .as_deref()
-                    .and_then(|p| p.spells.as_deref())
-                    .and_then(|sp| sp.cold.offered);
-                let opts = st.spell_options();
-                opts.iter()
-                    .copied()
-                    .find(|&(ch, cell)| spell_kid_matches_key(st.stage, &p_sk, ch, cell, offered, tsk))
-            };
-            let Some((ch, cell)) = step_opt else {
-                return Ok(None);
-            };
-            st = st.spell_child_pooled(ch, cell);
-            st.allow_exile = self.allow_exile;
+                st = st.spell_child_pooled(ch, cell);
+                st.allow_exile = self.allow_exile;
+            }
+            if matched_st.is_none() && greedy_err.is_none() {
+                greedy_err = Some("wit_joint_step_cap");
+            }
         }
-        Ok(None)
+        // If greedy replay failed (e.g. order-dependent `EndDurations` `Terrain -> Dur`
+        // `end_tf_alt_mask` or `PostCombatBoard` `Necro` before spawn), run bounded DFS.
+        let final_st = match matched_st {
+            Some(found) => found,
+            None => {
+                let (snap_st, snap_key, snap_stepped) = post_fm_snapshot;
+                let Some(found) = self.replay_joint_state_dfs(
+                    snap_st,
+                    snap_key,
+                    snap_stepped,
+                    target,
+                    cs_target,
+                    pcb_target,
+                    spell_target,
+                    replay_ck,
+                    &wit_fm,
+                )?
+                else {
+                    return Ok(Err(greedy_err.unwrap_or("wit_joint_dfs_exhausted")));
+                };
+                found
+            }
+        };
+        let kind = self.classify(&final_st);
+        let ck_cur = CsNodeKey::from_state(&final_st, kind, self.start.base.spells_enabled);
+        let pk_cur = PcbNodeKey::from_state(&final_st, kind, self.use_pcb, self.start_necro_orig);
+        let sk_cur = SpellNodeKey::from_state(&final_st, kind, self.start.base.spells_enabled);
+        let cs_id = self.intern_cs_key(ck_cur);
+        if let Some(id) = self.get_joint_node(target, cs_id, pk_cur.as_ref(), sk_cur.as_ref()) {
+            if self.nodes[id as usize].kind == Kind::Dead {
+                return Ok(Err("wit_joint_dead_existing"));
+            }
+            self.retarget_sig(id);
+            self.ensure_state(id);
+            return Ok(Ok(id));
+        }
+        let mut node = LNode::new(*target, final_st, kind);
+        node.cs_id = cs_id;
+        node.set_wit_set(true);
+        if kind == Kind::Sink {
+            self.sink_value(&mut node);
+            self.stats.sinks += 1;
+        }
+        let id = self.nodes.len() as u32;
+        self.push_node(node);
+        tally_add_signed(TALLY_LIVE + 1, 1);
+        self.register_node_index(id, *target, cs_id, pk_cur, sk_cur);
+        self.retarget_sig(id);
+        self.ensure_state(id);
+        Ok(Ok(id))
     }
 
     pub fn reach_with_witness(
@@ -20291,29 +20783,56 @@ impl Lattice {
         target: &Key,
         witness: Option<&TurnSpec>,
     ) -> Result<Option<u32>> {
+        Ok(self.reach_with_witness_diag(target, witness)?.ok())
+    }
+
+    fn reach_with_witness_diag(
+        &mut self,
+        target: &Key,
+        witness: Option<&TurnSpec>,
+    ) -> Result<StdResult<u32, ReachFailDiag>> {
         if let Some(id) = self.index.get(&self.nodes, target) {
             if self.nodes[id as usize].kind == Kind::Dead {
-                return Ok(None);
+                return Ok(Err(self.make_reach_diag("dead_existing_fm", None, id)));
             }
             self.retarget_sig(id);
             self.ensure_state(id);
-            return Ok(Some(id));
+            return Ok(Ok(id));
         }
+        let mut wit_reason: Option<&'static str> = None;
         if let Some(wit) = witness {
-            if let Some(id) = self.try_reach_with_witness(target, wit)? {
-                return Ok(Some(id));
+            match self.try_reach_with_witness(target, wit)? {
+                Ok(id) => return Ok(Ok(id)),
+                Err(reason) => wit_reason = Some(reason),
             }
         }
-        self.reach_walk(*target)
+        match self.reach_walk_diag(*target)? {
+            Ok(id) => Ok(Ok(id)),
+            Err(mut diag) => {
+                diag.wit_reason = wit_reason;
+                Ok(Err(diag))
+            }
+        }
     }
 
     fn try_reach_with_witness(
         &mut self,
         target: &Key,
         witness: &TurnSpec,
-    ) -> Result<Option<u32>> {
+    ) -> Result<StdResult<u32, &'static str>> {
         let mut wit_fm = *witness;
         wit_fm.spawns = [0; NUM_CELLS];
+        // Strip post-combat spell fields on `wit_fm` while preserving combat/CS fields
+        // (matching `try_reach_board_for_joint` so `Stage::Fates`/`Moves` PCB/spell witnesses work).
+        wit_fm.spells.durs = SpellTurnSpec::EMPTY.durs;
+        wit_fm.spells.n_durs = 0;
+        wit_fm.spells.end_terrain_ops = [TerrainOp::EMPTY; MAX_END_TERRAIN_OPS];
+        wit_fm.spells.n_end_terrain = 0;
+        wit_fm.spells.pcb_cards = [0; NUM_CAT3];
+        wit_fm.spells.discards = [0; MAX_VOLUNTARY_DISCARDS];
+        wit_fm.spells.n_discards = 0;
+        wit_fm.spells.settle_random = 0;
+        wit_fm.spells.pick_offer = 0;
         // Verify witness agrees with every fate/move committed in `target`.
         for v in kbits(target.mask) {
             if v >= self.n_fm {
@@ -20321,11 +20840,11 @@ impl Lattice {
             }
             let c = self.cell_of[v] as usize;
             if c >= NUM_CELLS {
-                return Ok(None);
+                return Ok(Err("wit_bad_cell"));
             }
             if v < self.n_f {
                 if wit_fm.targets[c] != target.get(v) {
-                    return Ok(None);
+                    return Ok(Err("wit_fate_mismatch"));
                 }
             } else {
                 let wm = if wit_fm.moves[c] == NO_MOVE {
@@ -20334,7 +20853,7 @@ impl Lattice {
                     wit_fm.moves[c]
                 };
                 if wm != target.get(v) {
-                    return Ok(None);
+                    return Ok(Err("wit_move_mismatch"));
                 }
             }
         }
@@ -20347,19 +20866,43 @@ impl Lattice {
                     if self.var_of[c] as usize >= self.n_f
                         && wit_fm.targets[c] != self.start.spec.targets[c]
                     {
-                        return Ok(None);
+                        return Ok(Err("wit_decided_enemy_mismatch"));
                     }
                 } else if !self.allow_exile && wit_fm.moves[c] == MOVE_EXILE {
-                    return Ok(None);
+                    return Ok(Err("wit_exile_disallowed"));
                 }
             }
         }
         // Verify `wit_fm` is a genuinely realizable attack-phase declaration from `self.start.base`.
-        if attack_part_fast(start_base, &wit_fm).is_none()
-            && turn_actions(start_base, &wit_fm).is_err()
-            && turn_actions(start_base, witness).is_err()
+        if self.use_pcb {
+            wit_fm.spells.pcb_mode = 1;
+            let (combat_mask, _, _, _) = combat_core_masks(&self.start.base, &wit_fm);
+            for c in 0..NUM_CELLS {
+                if let Some((sd, _)) = self.start.base.piece_at(c as u8) {
+                    if sd == self.start.base.side && (combat_mask & bit(c as u8)) == 0 {
+                        let v = self.var_of[c] as usize;
+                        if v >= self.n_f
+                            && v < self.n_fm
+                            && (target.mask & kbit(v as u8)) != 0
+                            && target.get(v) != 0
+                        {
+                            return Ok(Err("wit_pcb_noncombat_move_mismatch"));
+                        }
+                        wit_fm.moves[c] = 0;
+                    }
+                }
+            }
+            if attack_part_combat_only(&self.start.base, &wit_fm, self.allow_exile).is_err()
+                && turn_actions_exile(&self.start.base, &wit_fm, self.allow_exile).is_err()
+                && turn_actions_exile(&self.start.base, witness, self.allow_exile).is_err()
+            {
+                return Ok(Err("wit_pcb_validate_fail"));
+            }
+        } else if attack_part_fast(start_base, &wit_fm).is_none()
+            && turn_actions_exile(start_base, &wit_fm, self.allow_exile).is_err()
+            && turn_actions_exile(start_base, witness, self.allow_exile).is_err()
         {
-            return Ok(None);
+            return Ok(Err("wit_validate_fail"));
         }
         self.ensure_state(0);
         let mut key = Key::default();
@@ -20405,7 +20948,7 @@ impl Lattice {
             }
         }
         if st.invalid {
-            return Ok(None);
+            return Ok(Err("wit_fm_invalid"));
         }
         if stepped_to_spawns && st.stage == Stage::Spawns && st.flipped == self.start.flipped {
             key = collapse_unbuyable_spawns(key, &mut st, self.start.flipped, self.n_fm)?;
@@ -20430,10 +20973,10 @@ impl Lattice {
                             .iter()
                             .find(|&&c| self.var(&st, c) == v)
                         else {
-                            return Ok(None);
+                            return Ok(Err("wit_spawn_canon_missing_cell"));
                         };
                         if !st.spawn_options_at_opt(cell).contains(&ch) {
-                            return Ok(None);
+                            return Ok(Err("wit_spawn_canon_illegal"));
                         }
                         key = canon_zero_keys(key, &st, self.n_fm, Some(cell))?.with(v, ch);
                         st = st.canon_spawn_child_pooled(Some(cell), ch, &wit_fm);
@@ -20451,7 +20994,7 @@ impl Lattice {
                                 && target.get(v) == 0
                         });
                         if !all_in_target {
-                            return Ok(None);
+                            return Ok(Err("wit_spawn_canon_zero_mismatch"));
                         }
                         key = canon_zero_keys(key, &st, self.n_fm, None)?;
                         st = st.canon_spawn_child_pooled(None, 0, &wit_fm);
@@ -20478,7 +21021,7 @@ impl Lattice {
                     let v = self.var(&st, c);
                     let ch = target.get(v);
                     if ch != 0 && !st.spawn_options_at_opt(c).contains(&ch) {
-                        return Ok(None);
+                        return Ok(Err("wit_spawn_illegal"));
                     }
                     key = key.with(v, ch);
                     st = st.lattice_child_at_pooled_same(Some(c), ch, &wit_fm, Some(true));
@@ -20492,7 +21035,7 @@ impl Lattice {
             }
         }
         if st.invalid || key != *target {
-            return Ok(None);
+            return Ok(Err("wit_key_mismatch"));
         }
         if self.n_fm > 0 && pool_cap() > 0 {
             let wk = self.witness_key(&wit_fm);
@@ -20500,7 +21043,7 @@ impl Lattice {
         }
         let kind = self.classify(&st);
         if kind == Kind::Dead {
-            return Ok(None);
+            return Ok(Err("wit_dead_target"));
         }
         let cs_id = self.intern_cs_key(CsNodeKey::from_state(
             &st,
@@ -20522,20 +21065,28 @@ impl Lattice {
         self.register_node_index(id, key, cs_id, pk_opt, sk_opt);
         self.retarget_sig(id);
         self.ensure_state(id);
-        Ok(Some(id))
+        Ok(Ok(id))
     }
 
+    #[allow(dead_code)]
     fn reach_walk(&mut self, key: Key) -> Result<Option<u32>> {
+        Ok(self.reach_walk_diag(key)?.ok())
+    }
+
+    fn reach_walk_diag(&mut self, key: Key) -> Result<StdResult<u32, ReachFailDiag>> {
         let mut at = 0u32;
-        loop {
+        let greedy_fail = loop {
             let nd = &self.nodes[at as usize];
             if nd.key == key {
                 self.retarget_sig(at);
                 self.ensure_state(at);
-                return Ok(Some(at));
+                return Ok(Ok(at));
             }
-            if nd.kind != Kind::Inner || (!nd.prepared && !self.prepare(at)?) {
-                return Ok(None);
+            if nd.kind != Kind::Inner {
+                break "walk_fm_non_inner";
+            }
+            if !nd.prepared && !self.prepare(at)? {
+                break "walk_fm_prepare_fail";
             }
             let nd = &self.nodes[at as usize];
             let k = if nd.stage.is_joint_stage() {
@@ -20548,10 +21099,85 @@ impl Lattice {
                 })
             };
             let Some(k) = k else {
-                return Ok(None);
+                break "walk_fm_no_kid";
             };
             at = self.child(at, k)?;
+        };
+        // Bounded DFS fallback over alternative variable orderings (guards against a single
+        // variable prefix hitting `resolve_pending() == Undecided` under `LAZY_WITNESS`).
+        const MAX_FM_DFS_NODES: usize = 32;
+        let mut best_at = at;
+        let mut best_score = {
+            let nd = &self.nodes[at as usize];
+            reach_progress_score(
+                nd.stage,
+                nd.key.mask.count_ones(),
+                self.node_cs_key(at).as_ref(),
+                self.node_pcb_key(at).as_ref(),
+                self.node_spell_key(at).as_ref(),
+            )
+        };
+        let mut visited: HashSet<u32, FxBuild> = HashSet::default();
+        let mut stack: Vec<u32> = vec![0];
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            let nd = &self.nodes[cur as usize];
+            if nd.key == key {
+                self.retarget_sig(cur);
+                self.ensure_state(cur);
+                return Ok(Ok(cur));
+            }
+            let sc = reach_progress_score(
+                nd.stage,
+                nd.key.mask.count_ones(),
+                self.node_cs_key(cur).as_ref(),
+                self.node_pcb_key(cur).as_ref(),
+                self.node_spell_key(cur).as_ref(),
+            );
+            if sc > best_score {
+                best_score = sc;
+                best_at = cur;
+            }
+            if visited.len() >= MAX_FM_DFS_NODES {
+                continue;
+            }
+            if nd.kind != Kind::Inner || nd.stage.is_joint_stage() {
+                continue;
+            }
+            if !nd.prepared && !self.prepare(cur)? {
+                continue;
+            }
+            let matching_kids: Vec<usize> = {
+                let nd = &self.nodes[cur as usize];
+                if self.canon_at(nd) {
+                    canon_next_kid(nd, key, |k| !k.dead).into_iter().collect()
+                } else {
+                    nd.kids
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, k)| {
+                            !k.dead
+                                && key.mask & kbit(k.var) != 0
+                                && key.get(k.var as usize) == k.choice
+                        })
+                        .map(|(i, _)| i)
+                        .collect()
+                }
+            };
+            // Push in ascending order so LIFO explores alternative variable orders first.
+            for ki in matching_kids {
+                if self.nodes[cur as usize].kids[ki].dead {
+                    continue;
+                }
+                let child_id = self.child(cur, ki)?;
+                if !visited.contains(&child_id) {
+                    stack.push(child_id);
+                }
+            }
         }
+        Ok(Err(self.make_reach_diag(greedy_fail, None, best_at)))
     }
 
     /// Realize spawns on a post-attack state and compute the complete sink key
@@ -41380,5 +42006,581 @@ mod wave19_gpu_opt_tests {
         lat.restore_states();
         assert!(lat.nodes[live_c as usize].st.is_some());
         assert!(lat.nodes[lat.dead_stub as usize].st.is_none());
+    }
+}
+
+#[cfg(test)]
+mod wave20_rooted_reach_tests {
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        set_evict_level_test_override, set_joint_transpo_fast_off, CsNodeKey, Cursor, ExpandOut,
+        Key, Kind, Lattice, Need, PcbNodeKey, SpellNodeKey, StepState, ValueOut, NONE,
+    };
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::map::{dist, idx, NUM_CELLS};
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::steps::{
+        set_lazy_witness_test_override, Stage, END_DUR_TERRAIN_BASE_CHOICE, PCB_DONE_CHOICE,
+        PCB_NECRO_BASE_CHOICE,
+    };
+    use crate::turn::TurnSpec;
+    use crate::units::{TerrainKind, Unit, BUYABLE, NECRO_BASIC, NUM_BUYABLE};
+
+    fn buyable_slot(u: Unit) -> usize {
+        BUYABLE.iter().position(|&x| x == u).expect("buyable unit")
+    }
+
+    struct Wave20Guard {
+        prev_evict: Option<u8>,
+        prev_fast_off: bool,
+        prev_lazy: Option<bool>,
+    }
+
+    impl Drop for Wave20Guard {
+        fn drop(&mut self) {
+            set_evict_level_test_override(self.prev_evict);
+            set_joint_transpo_fast_off(self.prev_fast_off);
+            set_lazy_witness_test_override(self.prev_lazy);
+        }
+    }
+
+    fn det_expand(lat: &Lattice, n: u32) -> ExpandOut {
+        let nk = lat.nodes[n as usize].kids.len();
+        let mut logits = Vec::with_capacity(nk);
+        let mut values = Vec::with_capacity(nk);
+        for (i, k) in lat.nodes[n as usize].kids.iter().enumerate() {
+            let h = (u64::from(n)
+                .wrapping_mul(0x9E37_79B9)
+                .wrapping_add(u64::from(k.choice) * 257)
+                .wrapping_add(u64::from(k.cell) * 17)
+                .wrapping_add(i as u64))
+                % 1000;
+            logits.push(-0.5 + (h as f32) * 0.001);
+            values.push(0.2 + (h as f32) * 0.0006);
+        }
+        ExpandOut {
+            logits,
+            values,
+            value: 0.48,
+            energy: 0.1,
+            trunk: None,
+        }
+    }
+
+    fn det_val(n: u32) -> ValueOut {
+        let v = 0.25 + ((u64::from(n).wrapping_mul(37)) % 500) as f32 * 0.001;
+        ValueOut { v, trunk: None }
+    }
+
+    fn make_combat_joint_board(seed: u64, with_terrains: bool, with_debt: bool) -> MinionsState {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.spells_enabled = true;
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = false;
+        s.money = [7, 4];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.reinforcements[0][buyable_slot(Unit::ZOMBIE)] = 3;
+        s.reinforcements[0][buyable_slot(Unit::SKELETON)] = 2;
+
+        // Place friendly & enemy units close enough to exercise Fates + Moves + CombatSpells + PCB.
+        let n0 = idx(1, 2);
+        let n1 = idx(8, 8);
+        let f1 = idx(3, 3);
+        let f2 = idx(2, 4);
+        let e1 = idx(4, 3);
+        let e2 = idx(5, 5);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[f1 as usize] = encode_cell(0, Unit::SKELETON);
+        s.cells[f2 as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[e1 as usize] = encode_cell(1, Unit::ZOMBIE);
+        s.cells[e2 as usize] = encode_cell(1, Unit::SKELETON);
+
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, seed);
+        sp.mana = if with_debt { 1 } else { 4 };
+        sp.cold_mut().hands[0][SpellId::Protection.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::Shield.index()] = 2;
+        sp.cold_mut().hands[0][SpellId::Drain.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::ManaWell.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Blockade.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Reposition.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Spawn.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Stumble.index()] = 1;
+        if with_terrains {
+            sp.cold_mut().hands[0][SpellId::Normalize.index()] = 1;
+            sp.cold_mut().hands[0][SpellId::Firestorm.index()] = 1;
+            sp.cold_mut().hands[0][SpellId::Terraform.index()] = 1;
+            sp.terrains[TerrainKind::Flood.index()] = idx(4, 4);
+        }
+        if with_debt {
+            sp.cold_mut().hands[0][SpellId::Fester.index()] = 2;
+            sp.cold_mut().hands[0][SpellId::Dismember.index()] = 2;
+        }
+        sp.cold_mut().offered = Some((SpellId::Protection, SpellId::Shield));
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+        s
+    }
+
+    /// Rooted-T2 reachability parity test (`#652/#653/#654` guardrail):
+    /// Runs T1-style descents with C1 `try_joint_transposition_fast` + `dead_stub` + `LATTICE_EVICT=2`,
+    /// collects ALL `path_to_filtered` targets (with `Some(&sink_done)` witness) AND ALL inner nodes
+    /// across Fates/Moves/CombatSpells/PostCombatBoard/EndDurations/CardSettlement (tested with
+    /// `None` witness), replays `reach_with_witness_full_diag` on a FRESH `Lattice`, and asserts
+    /// **100% reachability (`0` unreachable)** and exact `(key, cs_key, pcb_key, spell_key, stage)`.
+    #[test]
+    fn wave20_rooted_t2_reachability_parity_c1_dead_stub_evict2() {
+        let _guard = Wave20Guard {
+            prev_evict: set_evict_level_test_override(Some(2)),
+            prev_fast_off: set_joint_transpo_fast_off(false),
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+
+        let boards = [
+            make_combat_joint_board(2001, true, false),
+            make_combat_joint_board(2002, true, true),
+        ];
+
+        let mut total_checked = 0usize;
+        let mut with_wit_checked = 0usize;
+        let mut without_wit_checked = 0usize;
+        let mut stage_counts = [0usize; 6]; // Fates, Moves, CS, PCB, EndDur, Settle
+        let mut saw_c1_hit = false;
+        let mut saw_dead_stub = false;
+
+        for (bi, base) in boards.iter().enumerate() {
+            for take_mode in [false, true] {
+                let start = StepState::begin(base, 2010 + (bi as u64) * 2 + u64::from(take_mode));
+                let mut lat = Lattice::new_unpooled(start.clone()).unwrap();
+                lat.incremental = true;
+                lat.take_mode = take_mode;
+                lat.allow_exile = true;
+
+                let mut sinks: Vec<u32> = Vec::new();
+                for _ in 0..45 {
+                    let mut cur = Cursor::at(0, 0.0);
+                    loop {
+                        match lat.advance(&mut cur, 1.5).unwrap() {
+                            Need::Expand(n) => {
+                                let out = det_expand(&lat, n);
+                                lat.feed_expand(n, &out);
+                            }
+                            Need::Value(n) => {
+                                lat.feed_value(n, &det_val(n));
+                            }
+                            Need::Done { sink, .. } => {
+                                sinks.push(sink);
+                                if take_mode {
+                                    let _ = lat.take(sink).unwrap();
+                                }
+                                break;
+                            }
+                            Need::Dead | Need::Wait | Need::Prepare(_) | Need::Child(_, _) => break,
+                        }
+                    }
+                    if lat.nodes[0].kind == Kind::Dead {
+                        break;
+                    }
+                }
+                assert!(
+                    !sinks.is_empty(),
+                    "board={bi} take={take_mode}: expected >= 1 completed sink"
+                );
+                if lat.dead_stub != NONE {
+                    saw_dead_stub = true;
+                }
+                // Check for C1 transposition hits on existing joint nodes.
+                for p in 0..lat.nodes.len() as u32 {
+                    if lat.nodes[p as usize].stage.is_joint_stage() {
+                        for kid in &lat.nodes[p as usize].kids {
+                            if kid.node != NONE
+                                && lat.try_joint_transposition_fast(p, *kid).is_some()
+                            {
+                                saw_c1_hit = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // 1. Collect exact T1->T2 `path_to_filtered` targets with `Some(sink_done)`.
+                let mut targets: Vec<(
+                    Key,
+                    Option<CsNodeKey>,
+                    Option<PcbNodeKey>,
+                    Option<SpellNodeKey>,
+                    Stage,
+                    Option<TurnSpec>,
+                )> = Vec::new();
+                let mut rng = ChaCha8Rng::seed_from_u64(2020 + bi as u64);
+                for &sink in sinks.iter().take(10) {
+                    lat.ensure_state(sink);
+                    let wit = *lat.nodes[sink as usize].state().done();
+                    let path = lat.path_to_filtered(sink, false, &mut rng).unwrap();
+                    for n in path {
+                        let nd = &lat.nodes[n as usize];
+                        targets.push((
+                            nd.key,
+                            lat.node_cs_key(n),
+                            lat.node_pcb_key(n),
+                            lat.node_spell_key(n),
+                            nd.stage,
+                            Some(wit),
+                        ));
+                    }
+                }
+
+                // 2. Also sample inner nodes across ALL stages WITHOUT witness (testing walk + DFS).
+                let mut nowit_added = 0usize;
+                for n in 0..lat.nodes.len() as u32 {
+                    let nd = &lat.nodes[n as usize];
+                    if nd.kind != Kind::Inner || n == lat.dead_stub {
+                        continue;
+                    }
+                    if nowit_added >= 120 {
+                        break;
+                    }
+                    targets.push((
+                        nd.key,
+                        lat.node_cs_key(n),
+                        lat.node_pcb_key(n),
+                        lat.node_spell_key(n),
+                        nd.stage,
+                        None,
+                    ));
+                    nowit_added += 1;
+                }
+
+                // Replay EVERY target on a FRESH Lattice and assert 100% reachability (0 unreachable).
+                for (key, ck, pk, sk, want_stage, wit) in targets {
+                    let mut fresh = Lattice::new_unpooled(start.clone()).unwrap();
+                    fresh.incremental = true;
+                    fresh.allow_exile = true;
+                    let res = fresh
+                        .reach_with_witness_full_diag(
+                            &key,
+                            ck.as_ref(),
+                            pk.as_ref(),
+                            sk.as_ref(),
+                            wit.as_ref(),
+                        )
+                        .unwrap();
+                    let reached = res.unwrap_or_else(|diag| {
+                        panic!(
+                            "board={bi} take={take_mode} has_wit={} want_stage={want_stage:?} UNREACHABLE: diag={diag:?} cs={:?} pcb={:?} spell={:?}",
+                            wit.is_some(),
+                            ck.as_ref().map(CsNodeKey::compact_summary),
+                            pk.as_ref().map(PcbNodeKey::compact_summary),
+                            sk.as_ref().map(SpellNodeKey::compact_summary),
+                        )
+                    });
+                    let rnd = &fresh.nodes[reached as usize];
+                    assert_eq!(rnd.key, key);
+                    assert_eq!(fresh.node_cs_key(reached), ck);
+                    assert_eq!(fresh.node_pcb_key(reached), pk);
+                    assert_eq!(fresh.node_spell_key(reached), sk);
+                    assert_eq!(rnd.stage, want_stage);
+
+                    total_checked += 1;
+                    if wit.is_some() {
+                        with_wit_checked += 1;
+                    } else {
+                        without_wit_checked += 1;
+                    }
+                    match want_stage {
+                        Stage::Fates => stage_counts[0] += 1,
+                        Stage::Moves => stage_counts[1] += 1,
+                        Stage::CombatSpells => stage_counts[2] += 1,
+                        Stage::PostCombatBoard => stage_counts[3] += 1,
+                        Stage::EndDurations => stage_counts[4] += 1,
+                        Stage::CardSettlement => stage_counts[5] += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        eprintln!(
+            "wave20 rooted reachability parity: checked={total_checked} (wit={with_wit_checked}, nowit={without_wit_checked}) stages={stage_counts:?} c1_hit={saw_c1_hit} dead_stub={saw_dead_stub}"
+        );
+        assert!(total_checked >= 100, "expected >= 100 rooted targets checked");
+        assert!(with_wit_checked > 0, "expected with-witness targets");
+        assert!(without_wit_checked > 0, "expected without-witness targets");
+        assert!(stage_counts[0] > 0, "expected Fates targets");
+        assert!(stage_counts[3] > 0, "expected PostCombatBoard targets");
+        assert!(stage_counts[4] > 0, "expected EndDurations targets");
+        assert!(stage_counts[5] > 0, "expected CardSettlement targets");
+        assert!(saw_c1_hit, "expected C1 try_joint_transposition_fast hits");
+        assert!(saw_dead_stub, "expected dead_stub reuse during descents");
+    }
+
+    /// Regression test for Bug 3 (order-dependent `Stage::EndDurations` `end_tf_alt_mask`):
+    /// Casting `Terrain (Firestorm/Terraform)` BEFORE `Dur (Protection)` when `phi_avail` allows
+    /// `Terraform` sets `end_tf_alt_mask != 0` (`pcb_alt_done == 0`), whereas greedy sorted order
+    /// casts `Dur` (choice 1..10) BEFORE `Terrain` (choice 24..27), dropping `phi_avail` so
+    /// `end_tf_alt_mask == 0` (`pcb_alt_done == 1`). Verifies `reach_with_witness_full_diag`
+    /// reaches the EXACT `Terrain -> Dur` node from a fresh `Lattice` both with and without witness.
+    #[test]
+    fn wave20_end_durations_terrain_before_dur_alt_mask_rooted_reach() {
+        let _guard = Wave20Guard {
+            prev_evict: set_evict_level_test_override(Some(2)),
+            prev_fast_off: set_joint_transpo_fast_off(false),
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+
+        // Construct a board with `sp.mana = 0` and hand = {FreezeRay (1M -> phi 2), Firestorm (0M -> phi 1),
+        // Terraform (1M -> phi 2)} so `phi_start = 0 + 3 = 3`:
+        // - Firestorm FIRST: `phi_avail = 3 >= 2` -> `alt_terraform = Some` (`end_tf_alt_mask = 1`, `pcb_alt_done = 0`),
+        //   leaving `phi_avail = 2 >= 2` so FreezeRay is still legal!
+        // - FreezeRay FIRST (greedy sorted order, choice 7 < choice 24): drops `phi_avail` to `1 < 2`, so
+        //   Firestorm is still legal (`phi = 1`) but `alt_terraform = None` (`end_tf_alt_mask = 0`, `pcb_alt_done = 1`)!
+        // Giving our Necro native Flood (`phi_cost = 0`, NOT Firestorm) keeps `Stage::EndDurations`
+        // open even at `phi = 0` so both orderings stay in `Stage::EndDurations` with distinct keys.
+        let mut flood_necro = NECRO_BASIC;
+        flood_necro.def = flood_necro.def.with_terrain(TerrainKind::Flood);
+        let mut s =
+            MinionsState::with_map_and_bid(0, 0, 0).with_necros([flood_necro, NECRO_BASIC]);
+        s.spells_enabled = true;
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.spawn_locked = false;
+        s.money = [0, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+
+        let n0 = idx(1, 2);
+        let n1 = idx(8, 8);
+        let e1 = idx(7, 7);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[e1 as usize] = encode_cell(1, Unit::ZOMBIE);
+
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 2026);
+        sp.mana = 0;
+        sp.cold_mut().hands[0][SpellId::FreezeRay.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Firestorm.index()] = 1;
+        sp.cold_mut().hands[0][SpellId::Terraform.index()] = 1;
+        sp.cold_mut().offered = Some((SpellId::Protection, SpellId::Shield));
+        s.spells = Some(Box::new(sp));
+        s.prime_nw_hist();
+
+        let start = StepState::begin(&s, 20260);
+        let mut lat = Lattice::new_unpooled(start.clone()).unwrap();
+        lat.incremental = true;
+        assert!(lat.prepare(0).unwrap());
+
+        // Step through Fates/Moves/PostCombatBoard -> EndDurations (keeping e1 alive so FreezeRay has a target).
+        let mut at = 0u32;
+        while lat.nodes[at as usize].stage != Stage::EndDurations {
+            let stage = lat.nodes[at as usize].stage;
+            let next_k = if stage == Stage::PostCombatBoard {
+                lat.nodes[at as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == PCB_DONE_CHOICE)
+                    .or_else(|| {
+                        lat.nodes[at as usize]
+                            .kids
+                            .iter()
+                            .position(|k| !k.dead && k.choice == PCB_NECRO_BASE_CHOICE)
+                    })
+                    .or_else(|| lat.nodes[at as usize].kids.iter().position(|k| !k.dead))
+            } else {
+                lat.nodes[at as usize]
+                    .kids
+                    .iter()
+                    .position(|k| !k.dead && k.choice == 0)
+                    .or_else(|| lat.nodes[at as usize].kids.iter().position(|k| !k.dead))
+            }
+            .expect("live kid toward EndDurations");
+            at = lat.child(at, next_k).unwrap();
+            assert!(lat.prepare(at).unwrap());
+        }
+        assert_eq!(lat.nodes[at as usize].stage, Stage::EndDurations);
+
+        // Path 1 (Terrain FIRST -> Dur SECOND): Firestorm on a hex adjacent to ready friendly `n0`
+        // sees `phi_avail = 3 >= 2`, so both `Firestorm` and `Terraform` are available ->
+        // `end_tf_alt_mask != 0` (`pcb_alt_done == 0`).
+        let fire_choice = END_DUR_TERRAIN_BASE_CHOICE + TerrainKind::Firestorm.index() as u8;
+        let terr_k = lat.nodes[at as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.choice == fire_choice && dist(n0, k.cell) == 1)
+            .expect("EndDurations Firestorm kid adjacent to n0");
+        let terr_n = lat.child(at, terr_k).unwrap();
+        assert!(lat.prepare(terr_n).unwrap());
+        let dur_after_terr_k = lat.nodes[terr_n as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && (1..=10).contains(&k.choice))
+            .expect("EndDurations dur kid after terrain");
+        let td_n = lat.child(terr_n, dur_after_terr_k).unwrap();
+        let td_sk = lat.node_spell_key(td_n).expect("Terrain->Dur SpellNodeKey");
+
+        // Confirm Path 2 (Dur FIRST -> Terrain SECOND) produces `pcb_alt_done == 1` (strictly different!).
+        let dur_k = lat.nodes[at as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && (1..=10).contains(&k.choice))
+            .expect("EndDurations dur kid");
+        let dur_n = lat.child(at, dur_k).unwrap();
+        assert!(lat.prepare(dur_n).unwrap());
+        let terr_cell = lat.nodes[at as usize].kids[terr_k].cell;
+        let terr_choice = lat.nodes[at as usize].kids[terr_k].choice;
+        let terr_after_dur_k = lat.nodes[dur_n as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.choice == terr_choice && k.cell == terr_cell)
+            .expect("Terrain kid must also be legal after Dur");
+        let dt_n = lat.child(dur_n, terr_after_dur_k).unwrap();
+        let dt_sk = lat.node_spell_key(dt_n).expect("Dur->Terrain SpellNodeKey");
+        assert_eq!(td_sk.pcb_alt_done, 0, "Terrain->Dur must have pcb_alt_done=0");
+        assert_eq!(dt_sk.pcb_alt_done, 1, "Dur->Terrain must have pcb_alt_done=1");
+        assert_ne!(td_sk, dt_sk, "Terrain->Dur and Dur->Terrain must produce distinct SpellNodeKeys");
+
+        // Descend from `td_n` to a complete sink to obtain a realistic `TurnSpec` witness.
+        let mut sink_at = td_n;
+        while lat.nodes[sink_at as usize].kind == Kind::Inner {
+            if !lat.nodes[sink_at as usize].prepared {
+                assert!(lat.prepare(sink_at).unwrap());
+            }
+            let ki = lat.nodes[sink_at as usize]
+                .kids
+                .iter()
+                .position(|k| !k.dead)
+                .expect("live kid to sink");
+            sink_at = lat.child(sink_at, ki).unwrap();
+        }
+        assert_eq!(lat.nodes[sink_at as usize].kind, Kind::Sink);
+        lat.ensure_state(sink_at);
+        let wit = *lat.nodes[sink_at as usize].state().done();
+
+        let td_key = lat.nodes[td_n as usize].key;
+        let td_ck = lat.node_cs_key(td_n);
+        let td_pk = lat.node_pcb_key(td_n);
+
+        // Both WITH witness and WITHOUT witness must reach the exact `Terrain -> Dur` node!
+        for wit_opt in [Some(&wit), None] {
+            let mut fresh = Lattice::new_unpooled(start.clone()).unwrap();
+            fresh.incremental = true;
+            let reached = fresh
+                .reach_with_witness_full_diag(
+                    &td_key,
+                    td_ck.as_ref(),
+                    td_pk.as_ref(),
+                    Some(&td_sk),
+                    wit_opt,
+                )
+                .unwrap()
+                .unwrap_or_else(|diag| {
+                    panic!(
+                        "Terrain->Dur EndDurations target (wit={}) must be reachable, got {diag:?}",
+                        wit_opt.is_some()
+                    )
+                });
+            assert_eq!(fresh.node_spell_key(reached), Some(td_sk));
+            assert_eq!(fresh.nodes[reached as usize].stage, Stage::EndDurations);
+        }
+    }
+
+    /// Regression test for Bug 1 (`try_reach_with_witness` under `use_pcb = true`) + `ReachFailDiag`.
+    #[test]
+    fn wave20_fates_moves_pcb_witness_and_reach_fail_diag() {
+        let _guard = Wave20Guard {
+            prev_evict: set_evict_level_test_override(Some(2)),
+            prev_fast_off: set_joint_transpo_fast_off(false),
+            prev_lazy: set_lazy_witness_test_override(Some(true)),
+        };
+
+        let base = make_combat_joint_board(2099, true, false);
+        let start = StepState::begin(&base, 20990);
+        let mut lat = Lattice::new_unpooled(start.clone()).unwrap();
+        lat.incremental = true;
+        lat.allow_exile = true;
+        assert!(lat.use_pcb, "board10_spells must use PCB mode");
+
+        // Descend to a complete sink to obtain a valid `pcb_mode == 1` witness.
+        let mut cur = Cursor::at(0, 0.0);
+        let mut sink_id = None;
+        for _ in 0..4000 {
+            match lat.advance(&mut cur, 1.5).unwrap() {
+                Need::Expand(n) => {
+                    let out = det_expand(&lat, n);
+                    lat.feed_expand(n, &out);
+                }
+                Need::Value(n) => lat.feed_value(n, &det_val(n)),
+                Need::Done { sink, .. } => {
+                    sink_id = Some(sink);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let sink = sink_id.expect("expected a complete sink");
+        lat.ensure_state(sink);
+        let wit = *lat.nodes[sink as usize].state().done();
+        assert_eq!(wit.spells.pcb_mode, 1);
+
+        let mut rng = ChaCha8Rng::seed_from_u64(20991);
+        let path = lat.path_to_filtered(sink, false, &mut rng).unwrap();
+        let fm_nodes: Vec<u32> = path
+            .into_iter()
+            .filter(|&n| {
+                let nd = &lat.nodes[n as usize];
+                nd.key.mask != 0 && matches!(nd.stage, Stage::Fates | Stage::Moves)
+            })
+            .collect();
+        assert!(!fm_nodes.is_empty(), "expected non-root Fates/Moves nodes on path");
+
+        for n in fm_nodes {
+            let key = lat.nodes[n as usize].key;
+            let want_stage = lat.nodes[n as usize].stage;
+            let mut fresh = Lattice::new_unpooled(start.clone()).unwrap();
+            fresh.incremental = true;
+            fresh.allow_exile = true;
+            let reached = fresh
+                .reach_with_witness_full_diag(&key, None, None, None, Some(&wit))
+                .unwrap()
+                .expect("PCB Fates/Moves target with valid witness must be reachable");
+            assert_eq!(fresh.nodes[reached as usize].key, key);
+            assert_eq!(fresh.nodes[reached as usize].stage, want_stage);
+            assert_eq!(
+                fresh.nodes.len(),
+                2,
+                "Bug 1 fix: try_reach_with_witness under use_pcb must skip ancestor prepares"
+            );
+        }
+
+        // Verify structured `ReachFailDiag` on a deliberately impossible PCB target.
+        let mut fresh_bad = Lattice::new_unpooled(start).unwrap();
+        fresh_bad.allow_exile = true;
+        let bogus_pcb = PcbNodeKey {
+            mask: 1u128 << 63,
+            necro_move: 99,
+            pcb_done: 0,
+            spawns: [0; NUM_CELLS],
+        };
+        let err = fresh_bad
+            .reach_with_witness_full_diag(
+                &Key::default(),
+                Some(&CsNodeKey::EMPTY_DONE),
+                Some(&bogus_pcb),
+                None,
+                Some(&wit),
+            )
+            .unwrap()
+            .expect_err("bogus PCB key must return ReachFailDiag");
+        assert!(!err.fail_reason.is_empty());
+        assert!(err.wit_reason.is_some());
     }
 }

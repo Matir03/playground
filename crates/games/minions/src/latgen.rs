@@ -75,8 +75,8 @@ use crate::game::{
 use crate::lattice::{
     follow_sat_exhausted_count, keep_sink_trunks, keep_sink_trunks_at, necro_kill, noisy_pick,
     CsNodeKey, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need, PcbNodeKey, Pending,
-    Rooted, RootedParams, SinkTrunks, SpellNodeKey, T2Record, Trunk, Walk, WalkParams, DEATH_CAUSE,
-    KTH_KID_BYTES, NONE,
+    ReachFailDiag, Rooted, RootedParams, SinkTrunks, SpellNodeKey, T2Record, Trunk, Walk,
+    WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE,
 };
 use crate::lattice_ort::{eval_arb_roster, eval_lview_v2_opt};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
@@ -5590,6 +5590,60 @@ impl Worker<'_> {
         self.next_rooted()
     }
 
+    /// Increment `rooted_unreached` and emit a single structured diagnostic line (capped at the
+    /// first 8 occurrences per run) showing target keys, failure reason, and deepest reached state.
+    #[allow(clippy::too_many_arguments)]
+    fn record_rooted_unreached(
+        &self,
+        site: &'static str,
+        lat: &Lattice,
+        key: &Key,
+        cs_key: Option<&CsNodeKey>,
+        pcb_key: Option<&PcbNodeKey>,
+        spell_key: Option<&SpellNodeKey>,
+        has_wit: bool,
+        diag: &ReachFailDiag,
+    ) {
+        const MAX_UNREACHED_LOGS: u64 = 8;
+        let idx = self.c.rooted_unreached.fetch_add(1, Relaxed);
+        if idx >= MAX_UNREACHED_LOGS {
+            return;
+        }
+        let stage = lat.target_stage_hint(key, cs_key, pcb_key, spell_key);
+        let cs_s = cs_key.map_or_else(|| "None".to_string(), CsNodeKey::compact_summary);
+        let pcb_s = pcb_key.map_or_else(|| "None".to_string(), PcbNodeKey::compact_summary);
+        let sp_s = spell_key.map_or_else(|| "None".to_string(), SpellNodeKey::compact_summary);
+        let last_pcb_s = diag
+            .last_reached_pcb_key
+            .as_ref()
+            .map_or_else(|| "None".to_string(), PcbNodeKey::compact_summary);
+        let last_sp_s = diag
+            .last_reached_spell_key
+            .as_ref()
+            .map_or_else(|| "None".to_string(), SpellNodeKey::compact_summary);
+        eprintln!(
+            "rooted_unreached[{}/{}] site={} w={} turn={} side={} has_wit={} stage={:?} key_bits={} cs_key={} pcb_key={} spell_key={} fail_reason={} wit_reason={:?} last_reached_stage={:?} last_reached_bits={} last_reached_pcb_key={} last_reached_spell_key={}",
+            idx + 1,
+            MAX_UNREACHED_LOGS,
+            site,
+            self.wid,
+            lat.start.base.turn,
+            lat.start.base.state.side,
+            has_wit,
+            stage,
+            key.mask.count_ones(),
+            cs_s,
+            pcb_s,
+            sp_s,
+            diag.fail_reason,
+            diag.wit_reason,
+            diag.last_reached_stage,
+            diag.last_reached_key_bits,
+            last_pcb_s,
+            last_sp_s,
+        );
+    }
+
     /// Pop keys from one turn-start group sequentially, reusing `trunk` across all keys in the group.
     fn start_rooted_from_group(
         &mut self,
@@ -5634,7 +5688,7 @@ impl Worker<'_> {
             if lat.terminal.is_some() {
                 continue;
             }
-            let reached = match lat.reach_with_witness_full(
+            let reached = match lat.reach_with_witness_full_diag(
                 &key,
                 cs_key.as_ref(),
                 pcb_key.as_ref(),
@@ -5659,7 +5713,7 @@ impl Worker<'_> {
                 }
             };
             match reached {
-                Some(at) => {
+                Ok(at) => {
                     let mut tw = None;
                     if let Some(infs) = rooted_twin() {
                         let id = self.twin_n * 64 + self.wid as u64;
@@ -5697,8 +5751,17 @@ impl Worker<'_> {
                         active_ns: 0,
                     }));
                 }
-                None => {
-                    self.c.rooted_unreached.fetch_add(1, Relaxed);
+                Err(diag) => {
+                    self.record_rooted_unreached(
+                        "group",
+                        &lat,
+                        &key,
+                        cs_key.as_ref(),
+                        pcb_key.as_ref(),
+                        spell_key.as_ref(),
+                        witness.is_some(),
+                        &diag,
+                    );
                 }
             }
         }
@@ -5797,14 +5860,14 @@ impl Worker<'_> {
             if lat.terminal.is_some() {
                 continue;
             }
-            match lat.reach_with_witness_full(
+            match lat.reach_with_witness_full_diag(
                 &key,
                 cs_key.as_ref(),
                 pcb_key.as_ref(),
                 spell_key.as_ref(),
                 witness.as_ref(),
             )? {
-                Some(at) => {
+                Ok(at) => {
                     let mut tw = None;
                     if let Some(infs) = rooted_twin() {
                         let id = self.twin_n * 64 + self.wid as u64;
@@ -5841,8 +5904,17 @@ impl Worker<'_> {
                         active_ns: 0,
                     }));
                 }
-                None => {
-                    self.c.rooted_unreached.fetch_add(1, Relaxed);
+                Err(diag) => {
+                    self.record_rooted_unreached(
+                        "queue",
+                        &lat,
+                        &key,
+                        cs_key.as_ref(),
+                        pcb_key.as_ref(),
+                        spell_key.as_ref(),
+                        witness.is_some(),
+                        &diag,
+                    );
                 }
             }
         }
@@ -7324,15 +7396,27 @@ impl Worker<'_> {
         if fresh.terminal.is_some() {
             return Ok(None);
         }
-        let Some(at) = fresh.reach_with_witness_full(
+        let at = match fresh.reach_with_witness_full_diag(
             &key,
             cs_key.as_ref(),
             pcb_key.as_ref(),
             spell_key.as_ref(),
             wit.as_ref(),
-        )? else {
-            self.c.rooted_unreached.fetch_add(1, Relaxed);
-            return Ok(None);
+        )? {
+            Ok(at) => at,
+            Err(diag) => {
+                self.record_rooted_unreached(
+                    "anchor",
+                    &fresh,
+                    &key,
+                    cs_key.as_ref(),
+                    pcb_key.as_ref(),
+                    spell_key.as_ref(),
+                    wit.is_some(),
+                    &diag,
+                );
+                return Ok(None);
+            }
         };
         Ok(Some(Task::Anchor {
             lat: fresh,
