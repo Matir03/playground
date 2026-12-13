@@ -1086,6 +1086,7 @@ fn solve_post_terrain_combat(
     failed_leaves: &mut HashSet<u128>,
     budget: &mut ColdSatBudget,
 ) -> PostTerrainCombatResult {
+    let _terrain_guard = TerrainSolveGuard::enter();
     debug_assert_eq!(s_fin.side, 0);
     if quick_hall_reject_spec(s_fin, rem_spec, allow_exile) {
         return PostTerrainCombatResult::Failed;
@@ -1531,6 +1532,7 @@ fn has_valid_reloc_schedule_in(
         };
     }
 
+    let _terrain_guard = TerrainSolveGuard::enter();
     let info = TerrainClearInfo::compute(base);
     let eff_mask = mask & info.t0_mask;
     if eff_mask == 0 {
@@ -1557,7 +1559,6 @@ fn has_valid_reloc_schedule_in(
     if (info.clearable_masks & (1u16 << eff_mask)) == 0 {
         return RelocScheduleVerdict::Impossible;
     }
-    let _terrain_guard = TerrainSolveGuard::enter();
     let mut memo = RelocSearchMemo::default();
 
     // Build bitboard of uncommitted (`DestCommit::Open`) friendly units that `wit` left stationary.
@@ -1744,6 +1745,7 @@ fn search_reloc_perm(
     failed_leaves: &mut HashSet<u128>,
     budget: &mut ColdSatBudget,
 ) -> RelocScheduleVerdict {
+    let _terrain_guard = TerrainSolveGuard::enter();
     let start_post_reset = base.post_reset_same_turn;
     let start_scores = base.scores;
 
@@ -2397,6 +2399,7 @@ fn try_build_static_terrain_plan(
     q: &Query,
     budget: &mut ColdSatBudget,
 ) -> StaticTerrainPlanResult {
+    let _terrain_guard = TerrainSolveGuard::enter();
     let s = &root.base;
     let me = s.side;
     let mut stay_enemies: Bb = 0;
@@ -4714,5 +4717,53 @@ mod tests {
 
         assert_eq!(exact_sat_fallback_count(), sat_fb_before, "0 sat_fallback");
         assert_eq!(finish_moves_fail_count(), fm_fail_before, "0 finish_moves_fail");
+    }
+
+    /// Regression for `#295` Item 3 (`terrain_solve.rs:1513` `TerrainSolveGuard` leak):
+    /// calling `has_valid_reloc_schedule_tri` with `eff_mask == 0` (e.g. mid-turn relocated
+    /// boards) MUST run under `TerrainSolveGuard` and NEVER insert into or evict the main
+    /// turn-root `PURE_SAT_CACHE` / `SPELL_SAT_CACHE`.
+    #[test]
+    fn has_valid_reloc_schedule_eff_mask_zero_does_not_evict_main_sat_lru() {
+        clear_sat_lru_caches();
+
+        let make_board = |extra_q: u8, extra_r: u8| {
+            let mut s = make_w3_state(FULL_46_SPELL_MASK, &[(SpellId::Fester, 1)], 2, 0);
+            place(&mut s, 0, Unit::NECROMANCER, idx(0, 0));
+            place(&mut s, 1, Unit::NECROMANCER, idx(9, 9));
+            place(&mut s, 0, Unit::ZOMBIE, idx(2, 2));
+            place(&mut s, 1, Unit::SKELETON, idx(extra_q, extra_r));
+            s
+        };
+
+        let s_root = make_board(2, 3);
+        let _ = pure_sat_complete(&s_root, &[], false);
+        let _ = spell_sat_complete(&s_root, &[], false);
+        assert!(main_pure_sat_cache_contains(&s_root, false));
+        assert!(main_spell_sat_cache_contains(&s_root, false));
+
+        // Probe > PURE_SAT_LRU_CAP / SPELL_SAT_LRU_CAP distinct boards via `has_valid_reloc_schedule_tri`
+        // with `mask = 0` (`eff_mask == 0`), where fast pure-unit combat fails so SAT is invoked.
+        for i in 0..12u8 {
+            let e_cell = idx(3 + (i % 5), 3 + (i / 5));
+            let s_mod = make_board(3 + (i % 5), 3 + (i / 5));
+            let mut wit = TurnSpec::empty();
+            wit.targets[e_cell as usize] = TARGET_KILL;
+            let _ = has_valid_reloc_schedule_tri(&s_mod, None, &wit, 0, false);
+        }
+
+        assert!(
+            main_pure_sat_cache_contains(&s_root, false),
+            "eff_mask == 0 reloc checks MUST NOT evict main PURE_SAT_CACHE!"
+        );
+        assert!(
+            main_spell_sat_cache_contains(&s_root, false),
+            "eff_mask == 0 reloc checks MUST NOT evict main SPELL_SAT_CACHE!"
+        );
+        let (mp, ms, tp, ts) = sat_lru_lens();
+        assert_eq!(mp, 1, "eff_mask == 0 must not insert into main PURE_SAT_CACHE");
+        assert_eq!(ms, 1, "eff_mask == 0 must not insert into main SPELL_SAT_CACHE");
+        assert!(tp <= TERRAIN_PURE_SAT_LRU_CAP);
+        assert!(ts <= TERRAIN_SPELL_SAT_LRU_CAP);
     }
 }

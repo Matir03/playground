@@ -67,7 +67,10 @@ use crate::steps::cand_log::{
     NOGOOD as CL_NOGOOD, OWN as CL_OWN, PENDING as CL_PENDING, POOL as CL_POOL,
     RELAXED as CL_RELAXED,
 };
-use crate::direct_spell_dp::{spell_combat_complete, spell_combat_complete_with_disp};
+use crate::direct_spell_dp::{
+    direct_spell_dp_enabled, spell_combat_complete, spell_combat_complete_with_disp,
+    try_solve_direct, DirectResult,
+};
 use crate::map::{cell_name, dist, rot, NECRO_START, NO_CELL, NUM_CELLS};
 use crate::pcb::{
     pcb_enumerate_pareto, pcb_fast_cache_accepts_necro, pcb_fast_cache_accepts_spawn,
@@ -5121,7 +5124,7 @@ impl StepState {
                         .piece_at(e)
                         .is_some_and(|(sd, u)| self.base.stats_for(sd, u).necromancer)
                 {
-                    if let Some(post) = attack_part(&self.base, &self.witness) {
+                    if let Some(post) = attack_part_exile(&self.base, &self.witness, self.allow_exile) {
                         if post.winner != 0 {
                             let real = if self.flipped { post.rotated() } else { post };
                             let done = self.witness;
@@ -8235,7 +8238,8 @@ impl StepState {
 
     /// Debug: describe why this state has no options.
     pub fn debug_dead(&self) -> String {
-        let w_ok = self.stage == Stage::Moves && attack_part(&self.base, &self.witness).is_some();
+        let w_ok = self.stage == Stage::Moves
+            && attack_part_exile(&self.base, &self.witness, self.allow_exile).is_some();
         let mism = self.friends[..self.idx.min(self.friends.len())]
             .iter()
             .filter(|&&f| self.spec.moves[f as usize] != self.witness.moves[f as usize])
@@ -10342,7 +10346,7 @@ impl StepState {
             let mut spec = self.spec;
             spec.moves[c as usize] = k;
             if last {
-                if attack_part(&self.base, &spec).is_none() {
+                if attack_part_exile(&self.base, &spec, self.allow_exile).is_none() {
                     r[4] += 1;
                 } else {
                     r[5] += 1;
@@ -11169,12 +11173,6 @@ fn exact_cache_put(base: &MinionsState, spec: &TurnSpec, path: &[MinionsMove]) {
     m.insert(k, path.to_vec());
 }
 
-/// The attack-phase actions realizing a complete declaration by the exact
-/// search (cached).
-fn exact_complete(base: &MinionsState, spec: &TurnSpec) -> Option<Vec<MinionsMove>> {
-    exact_complete_exile(base, spec, true)
-}
-
 /// Escalated DP node cap for complete-declaration realization in [`exact_complete_exile`]
 /// before falling back to atomic DFS or `TurnSat`.
 const COMPLETE_DP_MAX_NODES: u32 = 32_768;
@@ -11197,6 +11195,47 @@ fn path_has_terrain_op(path: &[MinionsMove]) -> bool {
     })
 }
 
+/// Verify and replay a SAT / direct-DP witness action order into a legal attack-phase path
+/// (skipping harmless overkill attacks on already-removed enemies and appending `EndPhase`
+/// when `PHASE_ATTACK` remains open).
+fn replay_verified_sat_order(
+    base: &MinionsState,
+    norm: &TurnSpec,
+    order: &[MinionsMove],
+    allow_exile: bool,
+) -> Option<Vec<MinionsMove>> {
+    if !allow_exile && order.iter().any(|m| matches!(m, MinionsMove::Exile { .. })) {
+        return None;
+    }
+    if sat_verify(base, norm, order).is_err() {
+        return None;
+    }
+    let mut s = base.clone();
+    let mut path = Vec::with_capacity(order.len() + 1);
+    for &mv in order {
+        if s.winner != 0 {
+            break;
+        }
+        if let MinionsMove::Attack { to, .. } | MinionsMove::AttackSplit { to, .. } = mv {
+            if s.piece_at(to).is_none_or(|(sd, _)| sd == 0) {
+                continue;
+            }
+        }
+        if !Minions::is_legal(&s, &mv) {
+            return None;
+        }
+        s = Minions::apply(&s, &mv);
+        path.push(mv);
+    }
+    if s.winner == 0 && s.phase == PHASE_ATTACK {
+        if !Minions::is_legal(&s, &MinionsMove::EndPhase) {
+            return None;
+        }
+        path.push(MinionsMove::EndPhase);
+    }
+    Some(path)
+}
+
 fn exact_complete_exile(
     base: &MinionsState,
     spec: &TurnSpec,
@@ -11205,12 +11244,17 @@ fn exact_complete_exile(
     let _suspend = DeadlineSuspendGuard::suspend();
     let in_terrain = in_terrain_solve();
     if let Some(p) = exact_cache_get(base, spec) {
-        if !in_terrain || !path_has_terrain_op(&p) {
+        let terrain_ok = !in_terrain || !path_has_terrain_op(&p);
+        let exile_ok = allow_exile || !p.iter().any(|m| matches!(m, MinionsMove::Exile { .. }));
+        if terrain_ok && exile_ok {
             return Some(p);
         }
     }
     let mut sp = *spec;
     sp.spawns = [0; NUM_CELLS];
+    if !allow_exile && sp.moves.contains(&MOVE_EXILE) {
+        return None;
+    }
     let spell_assist = has_spell_combat_assist(base);
     let terrain_assist = !in_terrain && terrain_clear_masks(base) > 1;
     let spell_or_terrain_assist = spell_assist || terrain_assist;
@@ -11224,6 +11268,49 @@ fn exact_complete_exile(
             }
             Some(Err(_)) if !spell_assist => return None,
             _ => {}
+        }
+    }
+    // Pure-Rust exact spell-combat DP before falling through to 0-spell DP/DFS -> `sat_complete_fallback`.
+    if spell_assist && direct_spell_dp_enabled() {
+        let mut norm = sp;
+        let mut fixes = Vec::new();
+        let mut enemy_necro_kill = false;
+        for e in cells(side_bb(base, 1)) {
+            let t = norm.targets[e as usize];
+            if t == TARGET_KILL
+                && base
+                    .piece_at(e)
+                    .is_some_and(|(sd, u)| base.stats_for(sd, u).necromancer)
+            {
+                enemy_necro_kill = true;
+                break;
+            }
+            fixes.push(Fix::Fate { cell: e, t });
+        }
+        if !enemy_necro_kill {
+            for f in cells(side_bb(base, 0)) {
+                let k = match norm.moves[f as usize] {
+                    NO_MOVE => 0,
+                    k => k,
+                };
+                norm.moves[f as usize] = k;
+                fixes.push(Fix::Move { cell: f, k });
+            }
+            match try_solve_direct(base, &fixes, allow_exile) {
+                DirectResult::Witness(_, order) => {
+                    if let Some(path) = replay_verified_sat_order(base, &norm, &order, allow_exile)
+                    {
+                        exact_cache_put(base, spec, &path);
+                        return Some(path);
+                    }
+                }
+                DirectResult::Refuted(_)
+                    if !terrain_assist && !has_sat_unencoded_midturn_state(base) =>
+                {
+                    return None;
+                }
+                DirectResult::Refuted(_) | DirectResult::EscalateToSat => {}
+            }
         }
     }
     if dp_on() {
@@ -11327,32 +11414,7 @@ fn sat_complete_fallback(
     let SatResult::Witness(_, order) = sat_res else {
         return None;
     };
-    if sat_verify(base, &norm, &order).is_err() {
-        return None;
-    }
-    let mut s = base.clone();
-    let mut path = Vec::with_capacity(order.len() + 1);
-    for mv in order {
-        if s.winner != 0 {
-            break;
-        }
-        if let MinionsMove::Attack { to, .. } | MinionsMove::AttackSplit { to, .. } = mv {
-            if s.piece_at(to).is_none_or(|(sd, _)| sd == 0) {
-                continue;
-            }
-        }
-        if !Minions::is_legal(&s, &mv) {
-            return None;
-        }
-        s = Minions::apply(&s, &mv);
-        path.push(mv);
-    }
-    if s.winner == 0 && s.phase == PHASE_ATTACK {
-        if !Minions::is_legal(&s, &MinionsMove::EndPhase) {
-            return None;
-        }
-        path.push(MinionsMove::EndPhase);
-    }
+    let path = replay_verified_sat_order(base, &norm, &order, allow_exile)?;
     record_exact_sat_fallback();
     exact_cache_put(base, sp, &path);
     Some(path)
@@ -11672,6 +11734,16 @@ fn attack_part_fast_inner(base: &MinionsState, spec: &TurnSpec) -> Option<Minion
 /// canonical frame of `real`'s mover, as [`StepState::done`] holds it -- from
 /// the real position `real`, the way the step tree realized it.
 pub fn turn_actions(real: &MinionsState, done: &TurnSpec) -> Result<Vec<MinionsMove>> {
+    turn_actions_exile(real, done, true)
+}
+
+/// [`turn_actions`] with explicit `allow_exile` threaded into [`realize_pcb_turn`] and
+/// [`exact_complete_exile`] so `!allow_exile` callers never synthesize illegal-exile witnesses.
+pub(crate) fn turn_actions_exile(
+    real: &MinionsState,
+    done: &TurnSpec,
+    allow_exile: bool,
+) -> Result<Vec<MinionsMove>> {
     if done.necro_pick != NO_NECRO_PICK {
         if (done.necro_pick as usize) >= real.adv_necro_count() {
             bail!("invalid necro_pick slot {}", done.necro_pick);
@@ -11680,7 +11752,7 @@ pub fn turn_actions(real: &MinionsState, done: &TurnSpec) -> Result<Vec<MinionsM
     }
     let base = real.canonical();
     if done.spells.pcb_mode == 1 {
-        let mut acts = realize_pcb_turn(&base, done, true)
+        let mut acts = realize_pcb_turn(&base, done, allow_exile)
             .map_err(|e| anyhow!("pcb turn realization failed: {e}"))?;
         if real.side == 1 {
             acts.iter_mut().for_each(|m| *m = m.rotated());
@@ -11689,6 +11761,9 @@ pub fn turn_actions(real: &MinionsState, done: &TurnSpec) -> Result<Vec<MinionsM
     }
     let mut sp = *done;
     sp.spawns = [0; NUM_CELLS];
+    if !allow_exile && sp.moves.contains(&MOVE_EXILE) {
+        bail!("combat exile disallowed");
+    }
     let dp_res = if dp_on() && try_move_only_fast(&base, &sp).is_none() {
         let mut log = Vec::new();
         match dp_decide_log(&base, &sp, &mut log) {
@@ -11719,7 +11794,7 @@ pub fn turn_actions(real: &MinionsState, done: &TurnSpec) -> Result<Vec<MinionsM
                     realize_sequential(&base, &sp, first, Some(&mut log)).map(|s| (log, s))
                 })
                 .or_else(|| {
-                    let path = exact_complete(&base, &sp)?;
+                    let path = exact_complete_exile(&base, &sp, allow_exile)?;
                     let mut s = base.clone();
                     let mut kept = Vec::with_capacity(path.len());
                     for mv in path {
@@ -25708,7 +25783,7 @@ mod spells_wave3456_tests {
         known_realizable_status, realize_sequential, relaxed_dp, retreated_orig_bb_for_moves,
         set_lazy_witness_test_override, side_bb, spell_hall_check_for_direct,
         spell_hall_feasible_spec, take_refute_core, take_undecided, terrain_clear_masks,
-        tl_exact_sat_fallback_count, tl_finish_moves_fail_count, turn_actions,
+        tl_exact_sat_fallback_count, tl_finish_moves_fail_count, turn_actions, turn_actions_exile,
         undec_reason_snapshot, DpOutcome, FastCheck, MoveSpellRelaxedCtx, SpellEvalCtx,
         SpellHallFail, Stage, StepState, CS_DISP_BASE_CHOICE, CS_DONE_CHOICE,
         CS_NORMALIZE_CHOICE, CS_RELOCATE_BASE_CHOICE, END_DUR_BLOCKADE_CHOICE,
@@ -25733,8 +25808,8 @@ mod spells_wave3456_tests {
     };
     use crate::terrain_solve::{in_terrain_solve, TerrainCombatVerdict};
     use crate::turn::{
-        attack_part_combat_only, move_dest_opt, realize_attack, TurnSpec, MOVE_DEST, MOVE_EXILE,
-        MOVE_OFF, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+        attack_part_combat_only, move_dest_opt, offset_index, realize_attack, TurnSpec, MOVE_DEST,
+        MOVE_EXILE, MOVE_OFF, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
     };
     use crate::units::{
         TerrainKind, Unit, NECRO_BASIC, NECRO_FLURRY, NECRO_MOUNTED, NUM_BUYABLE, NUM_UNITS,
@@ -29345,5 +29420,111 @@ mod spells_wave3456_tests {
                 "midturn UNDECIDED must increment bucket 2 (before={before:?}, after={after:?})"
             );
         }
+    }
+
+    /// Regression for `#295` Item 1 (`sat_fallback = 417` -> `0`):
+    /// 1. `attack_part_combat_only(&s, &spec, false)` and `turn_actions_exile(&s, &spec, false)`
+    ///    MUST thread `allow_exile = false` through `exact_complete_exile` / `sat_complete_fallback`
+    ///    and NEVER synthesize an illegal-exile witness or increment `EXACT_SAT_FALLBACK`.
+    /// 2. `exact_complete_exile` / `turn_actions_exile` on a spell-assisted board realizable via
+    ///    `direct_spell_dp::try_solve_direct` MUST realize with `sat_fallback == 0`.
+    #[test]
+    fn allow_exile_false_never_triggers_sat_fallback_and_direct_spell_dp_realizes_zero_fallback() {
+        // Part 1: Board with combat + disp spells where `f_exile` is declared `MOVE_EXILE` or
+        // where combat-only realization fails with `allow_exile = false` while `has_disp_spells`
+        // prevents the early `sat_refuted` bail in `attack_part_combat_only_inner`.
+        let mut s = full46_board(3, 0, &[SpellId::Fester, SpellId::Stumble], false);
+        let z1 = idx(2, 2);
+        let z2 = idx(3, 2);
+        let e1 = idx(3, 3);
+        s.cells[z1 as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[z2 as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[e1 as usize] = encode_cell(1, Unit::SKELETON);
+
+        let mut spec_exile = TurnSpec::empty();
+        spec_exile.moves[z1 as usize] = offset_index(z1, z2).expect("adj offset");
+        spec_exile.moves[z2 as usize] = MOVE_EXILE;
+        spec_exile.targets[e1 as usize] = TARGET_KILL;
+
+        let sat_before = tl_exact_sat_fallback_count();
+        assert!(
+            attack_part_combat_only(&s, &spec_exile, false).is_err(),
+            "attack_part_combat_only(allow_exile=false) must reject MOVE_EXILE"
+        );
+        assert!(
+            turn_actions_exile(&s, &spec_exile, false).is_err(),
+            "turn_actions_exile(allow_exile=false) must reject MOVE_EXILE"
+        );
+        assert!(
+            exact_complete_exile(&s, &spec_exile, false).is_none(),
+            "exact_complete_exile(allow_exile=false) must reject MOVE_EXILE"
+        );
+        assert_eq!(
+            tl_exact_sat_fallback_count(),
+            sat_before,
+            "allow_exile=false rejection must NEVER increment sat_fallback!"
+        );
+
+        // Also test an unrealizable `allow_exile = false` spec with BOTH combat + disp spells
+        // (hits `turn.rs:2269` -> `turn_actions_exile(..., false)` -> `exact_complete_exile(..., false)`).
+        let mut spec_imp = TurnSpec::empty();
+        let e_far = idx(7, 7);
+        s.cells[e_far as usize] = encode_cell(1, Unit::SKELETON);
+        spec_imp.targets[e_far as usize] = TARGET_KILL;
+        assert!(
+            attack_part_combat_only(&s, &spec_imp, false).is_err(),
+            "unreachable enemy kill must fail under allow_exile=false"
+        );
+        assert_eq!(
+            tl_exact_sat_fallback_count(),
+            sat_before,
+            "unreachable combat+disp query under allow_exile=false must keep sat_fallback == 0!"
+        );
+
+        // Part 2: Spell-assisted combat realizable via `direct_spell_dp` (Zombie atk 1 + Fester 1
+        // kills Skeleton def 2; 0-spell realizers fail so `Fester` is strictly required!).
+        let mut s_sp = full46_board(4, 0, &[SpellId::Fester, SpellId::Fester], false);
+        let f_z = idx(2, 2);
+        let e_sk = idx(2, 3);
+        s_sp.cells[f_z as usize] = encode_cell(0, Unit::ZOMBIE); // atk 1
+        s_sp.cells[e_sk as usize] = encode_cell(1, Unit::SKELETON); // def 2 -> needs Zombie(1) + Fester(1)
+        let mut spec_sp = TurnSpec::empty();
+        spec_sp.targets[e_sk as usize] = TARGET_KILL;
+        spec_sp.moves[f_z as usize] = 0;
+
+        let sat_sp0 = tl_exact_sat_fallback_count();
+        let path_direct = exact_complete_exile(&s_sp, &spec_sp, false)
+            .expect("exact_complete_exile must realize Fester-assisted kill with allow_exile=false");
+        assert!(
+            path_direct.iter().any(|m| matches!(
+                m,
+                MinionsMove::CastSpell {
+                    spell: SpellId::Fester,
+                    ..
+                }
+            )),
+            "expected Fester cast in exact_complete_exile path: {path_direct:?}"
+        );
+        let acts = turn_actions_exile(&s_sp, &spec_sp, false)
+            .expect("turn_actions_exile must realize Fester-assisted kill with allow_exile=false");
+        assert!(
+            acts.iter().any(|m| matches!(
+                m,
+                MinionsMove::CastSpell {
+                    spell: SpellId::Fester,
+                    ..
+                }
+            )),
+            "expected Fester cast in realized actions: {acts:?}"
+        );
+        assert!(
+            !acts.iter().any(|m| matches!(m, MinionsMove::Exile { .. })),
+            "allow_exile=false must never emit MinionsMove::Exile"
+        );
+        assert_eq!(
+            tl_exact_sat_fallback_count(),
+            sat_sp0,
+            "direct_spell_dp in exact_complete_exile must realize Fester kill with sat_fallback == 0!"
+        );
     }
 }

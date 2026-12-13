@@ -10223,6 +10223,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                             ur[0], ur[1], ur[2], ur[3], ur[4], ur[5]
                         );
                     }
+                    // MERGE_HOOK_DISP_ZONE_DECLINE
                 }
                 let rp: Vec<f64> = crate::lattice_ort::RUN_PROF
                     .iter()

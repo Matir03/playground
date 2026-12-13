@@ -89,7 +89,7 @@ use crate::spells::{
     SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1, SPELL_TURN_SPEC_BYTES_W2, TERRAIN_OP_NATIVE,
     TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
-use crate::steps::{combat_core_masks, turn_actions};
+use crate::steps::{combat_core_masks, turn_actions_exile};
 use crate::terrain_solve::{
     apply_end_durations_and_settlement, terrain_op_to_move, verify_actions_legal,
     TerrainSolveGuard,
@@ -2259,14 +2259,16 @@ fn attack_part_combat_only_inner(
         }
     }
 
-    // Complete fallback via `steps::turn_actions` (runs DP, sequential, exact DFS, and SAT),
+    // Complete fallback via `steps::turn_actions_exile` (runs DP, sequential, exact DFS, and SAT),
     // stopping strictly before `EndPhase` / spawn / non-combat EOT spells so `s_cs` stays in
     // `PHASE_ATTACK` without truncating `fpt_spell_lift` / `disp_tier3_search` combat traces (`B7c`).
-    // Guarded by `TerrainSolveGuard` so `turn_actions` never re-enters `combat_decide_with_terrain`
-    // or clears additional terrains outside the caller's accounted terrain schedule.
+    // Guarded by `TerrainSolveGuard` so `turn_actions_exile` never re-enters
+    // `combat_decide_with_terrain` or clears additional terrains outside the caller's accounted
+    // terrain schedule.
     let full_acts = {
         let _no_terrain = TerrainSolveGuard::enter();
-        turn_actions(base, &fc).map_err(|_| "combat attack part failed to realize")?
+        turn_actions_exile(base, &fc, allow_exile)
+            .map_err(|_| "combat attack part failed to realize")?
     };
     let mut s = base.clone();
     let mut kept = Vec::with_capacity(full_acts.len());
@@ -2895,6 +2897,9 @@ pub fn realize_combat_with_cspell(
         return attack_part_combat_only(base, spec, allow_exile);
     }
 
+    // Modified post-ManaWell / post-Normalize / relocated boards are one-shot relative to the turn
+    // root: enter `TerrainSolveGuard` so inner SAT solves never evict main turn-root LRU solvers.
+    let _terrain_guard = TerrainSolveGuard::enter();
     let mut s0 = base.clone();
     let mut acts0: Vec<MinionsMove> = Vec::with_capacity(cs_ops.len() + 1);
 
