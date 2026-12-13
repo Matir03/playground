@@ -64,6 +64,7 @@ use crate::units::{Attack, Unit, NUM_BUYABLE};
 
 /// Count of fresh `TurnSat::new_inner` (CaDiCaL solver) constructions across all threads.
 static SAT_SOLVER_BUILDS: AtomicU64 = AtomicU64::new(0);
+static SAT_SOLVER_RECYCLES: AtomicU64 = AtomicU64::new(0);
 static SAT_BUILD_NS: AtomicU64 = AtomicU64::new(0);
 static PURE_SAT_HITS: AtomicU64 = AtomicU64::new(0);
 static PURE_SAT_MISSES: AtomicU64 = AtomicU64::new(0);
@@ -84,6 +85,7 @@ static PARETO_DIRECT_REFUTES: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SatCacheStats {
     pub solver_builds: u64,
+    pub recycles: u64,
     pub build_ns: u64,
     pub pure_hits: u64,
     pub pure_misses: u64,
@@ -105,6 +107,7 @@ pub struct SatCacheStats {
 pub fn sat_cache_stats() -> SatCacheStats {
     SatCacheStats {
         solver_builds: SAT_SOLVER_BUILDS.load(Ordering::Relaxed),
+        recycles: SAT_SOLVER_RECYCLES.load(Ordering::Relaxed),
         build_ns: SAT_BUILD_NS.load(Ordering::Relaxed),
         pure_hits: PURE_SAT_HITS.load(Ordering::Relaxed),
         pure_misses: PURE_SAT_MISSES.load(Ordering::Relaxed),
@@ -135,8 +138,9 @@ pub(crate) fn maybe_log_sat_cache_stats() {
     let cap_tp = terrain_pure_sat_lru_cap();
     let cap_ts = terrain_spell_sat_lru_cap();
     eprintln!(
-        "SAT_CACHE_STATS cap=({cap_p},{cap_s},{cap_tp},{cap_ts}) builds={} build_ms={:.2} pure=({}/{}/{}) spell=({}/{}/{}) t_pure=({}/{}/{}) t_spell=({}/{}/{}) pareto_dp=({}/{})",
+        "SAT_CACHE_STATS cap=({cap_p},{cap_s},{cap_tp},{cap_ts}) builds={} recycles={} build_ms={:.2} pure=({}/{}/{}) spell=({}/{}/{}) t_pure=({}/{}/{}) t_spell=({}/{}/{}) pareto_dp=({}/{})",
         st.solver_builds,
+        st.recycles,
         st.build_ns as f64 / 1e6,
         st.pure_hits,
         st.pure_misses,
@@ -162,6 +166,7 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     static TEST_LEGACY_W13_TURNSAT: Cell<bool> = const { Cell::new(false) };
+    static TEST_FORCE_DENSE_BEFORE: Cell<bool> = const { Cell::new(false) };
 }
 
 #[inline]
@@ -169,6 +174,18 @@ fn use_legacy_w13_turnsat() -> bool {
     #[cfg(test)]
     {
         TEST_LEGACY_W13_TURNSAT.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn force_dense_before() -> bool {
+    #[cfg(test)]
+    {
+        TEST_FORCE_DENSE_BEFORE.with(Cell::get)
     }
     #[cfg(not(test))]
     {
@@ -184,9 +201,9 @@ pub(crate) fn sat_solver_builds() -> u64 {
 
 pub(crate) const PURE_SAT_LRU_CAP: usize = 16;
 pub(crate) const SPELL_SAT_LRU_CAP: usize = 16;
-pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 12;
-pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 12;
-pub(crate) const SAT_SOLVER_MAX_CALLS: u32 = 512;
+pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 16;
+pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 16;
+pub(crate) const SAT_SOLVER_MAX_CALLS: u32 = 2048;
 const PARETO_REUSE_LIMIT: u16 = 256;
 
 #[inline]
@@ -429,6 +446,24 @@ fn lru_insert_midpoint<T>(
     idx
 }
 
+/// Plain MRU LRU insertion (index `0`) for terrain caches (`#556`): evict tail entries until
+/// `lru.len() < cap`, then insert at index `0` so all `cap` slots serve active terrain masks
+/// without probation thrash on 4-terrain 15-mask boards.
+#[inline]
+fn lru_insert_mru<T>(
+    lru: &mut Vec<T>,
+    cap: usize,
+    entry: T,
+    evicts: &AtomicU64,
+) -> usize {
+    while lru.len() >= cap {
+        lru.pop();
+        evicts.fetch_add(1, Ordering::Relaxed);
+    }
+    lru.insert(0, entry);
+    0
+}
+
 thread_local! {
     static PURE_SAT_CACHE: RefCell<Vec<PureSatEntry>> = const { RefCell::new(Vec::new()) };
     static SPELL_SAT_CACHE: RefCell<Vec<SpellSatEntry>> = const { RefCell::new(Vec::new()) };
@@ -585,6 +620,7 @@ fn with_spell_sat_entry<R>(
                 }
                 if evict {
                     lru.remove(0);
+                    SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
                     SPELL_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
                 }
                 return Some(res);
@@ -614,7 +650,7 @@ fn with_spell_sat_entry<R>(
             } else {
                 TERRAIN_SPELL_SAT_MISSES.fetch_add(1, Ordering::Relaxed);
                 let sat = TurnSat::new_with_spells(base, allow_exile);
-                lru_insert_midpoint(
+                lru_insert_mru(
                     &mut lru,
                     cap,
                     TerrainSpellSatEntry {
@@ -638,6 +674,7 @@ fn with_spell_sat_entry<R>(
             }
             if evict {
                 lru.remove(idx);
+                SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
                 TERRAIN_SPELL_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
             }
             res
@@ -681,6 +718,7 @@ fn with_spell_sat_entry<R>(
         }
         if evict {
             lru.remove(idx);
+            SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
             SPELL_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
         }
         res
@@ -718,6 +756,7 @@ pub(crate) fn pure_sat_complete(
                 let res = entry.sat.complete(fixes);
                 if entry.calls >= SAT_SOLVER_MAX_CALLS {
                     lru.remove(0);
+                    SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
                     PURE_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
                 }
                 return Some(res);
@@ -746,6 +785,7 @@ pub(crate) fn pure_sat_complete(
                 let res = entry.sat.complete(fixes);
                 if entry.calls >= SAT_SOLVER_MAX_CALLS {
                     lru.remove(0);
+                    SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
                     TERRAIN_PURE_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
                 }
                 return res;
@@ -753,7 +793,7 @@ pub(crate) fn pure_sat_complete(
             TERRAIN_PURE_SAT_MISSES.fetch_add(1, Ordering::Relaxed);
             let mut sat = TurnSat::new_with_exile(base, allow_exile);
             let res = sat.complete(fixes);
-            lru_insert_midpoint(
+            lru_insert_mru(
                 &mut lru,
                 cap,
                 TerrainPureSatEntry {
@@ -785,6 +825,7 @@ pub(crate) fn pure_sat_complete(
             let res = entry.sat.complete(fixes);
             if entry.calls >= SAT_SOLVER_MAX_CALLS {
                 lru.remove(0);
+                SAT_SOLVER_RECYCLES.fetch_add(1, Ordering::Relaxed);
                 PURE_SAT_EVICTS.fetch_add(1, Ordering::Relaxed);
             }
             return res;
@@ -1134,8 +1175,18 @@ pub struct TurnSat {
     has_w5: bool,
     friends: Vec<Friend>,
     enemies: Vec<Enemy>,
-    /// `before[x * n_ev + y]`: event x happens before event y.
+    /// `before[x * n_ev + y]`: event x happens before event y (dedup table during encoding;
+    /// cleared after `finalize_before_order()` in sparse bit-vector rank mode).
     before: Vec<i32>,
+    /// First SAT variable of the contiguous `n_ev * rank_bits` event-rank bit-vector table
+    /// (used when `sparse_before == true`; `rank_var(x, bit) = rank_base + x * rank_bits + bit`).
+    rank_base: i32,
+    /// Number of bits per event rank (`ceil(log2(n_ev))`, 0 when `n_ev <= 1` or dense mode).
+    rank_bits: usize,
+    /// True when bit-vector rank ordering is used instead of the dense `O(n^3)` transitivity cube.
+    sparse_before: bool,
+    /// True once `finalize_before_order()` has run; guards against post-finalize `b()` / `tie()`.
+    before_finalized: bool,
     n_ev: usize,
     /// While encoding: (destination variable, mover friend index, occupant
     /// friend index) -- tied once every friend has its variables.
@@ -1279,8 +1330,114 @@ impl TurnSat {
         self.s.add_clause(c.iter().copied());
     }
 
-    fn b(&self, x: usize, y: usize) -> i32 {
-        self.before[x * self.n_ev + y]
+    #[inline]
+    fn rank_var(&self, x: usize, bit: usize) -> i32 {
+        self.rank_base + (x * self.rank_bits + bit) as i32
+    }
+
+    /// Ordering literal `b(x, y)` meaning event `x` strictly precedes event `y`.
+    /// In sparse bit-vector rank mode, lazily allocates `b(x, y)` on first use and immediately
+    /// emits `b(x, y) => (rank(x) < rank(y))` in `3 * rank_bits - 1` clauses (plus instant
+    /// 2-cycle asymmetry if `b(y, x)` already exists), eliminating the `O(n^3)` transitivity cube.
+    fn b(&mut self, x: usize, y: usize) -> i32 {
+        debug_assert!(
+            !self.before_finalized,
+            "TurnSat::b() called after finalize_before_order()"
+        );
+        debug_assert!(x < self.n_ev && y < self.n_ev && x != y);
+        let idx = x * self.n_ev + y;
+        let v = self.before[idx];
+        if v != 0 {
+            return v;
+        }
+        debug_assert!(
+            self.sparse_before,
+            "dense before table must be pre-populated"
+        );
+        let nv = self.var();
+        self.before[idx] = nv;
+        // Direct 2-cycle asymmetry whenever the reverse edge already exists (0-decision UP).
+        let rev = self.before[y * self.n_ev + x];
+        if rev != 0 {
+            self.clause(&[-nv, -rev]);
+        }
+        // Emit `nv => (rank(x) < rank(y))` over `k = rank_bits` bits (MSB down to LSB):
+        // g_{k-1} = nv; for j >= 1: g_j => (x_j < y_j) \/ (x_j == y_j /\ g_{j-1});
+        // for j == 0: g_0 => (!x_0 /\ y_0).
+        let k = self.rank_bits;
+        debug_assert!(k >= 1);
+        let mut g_cur = nv;
+        for j in (1..k).rev() {
+            let xj = self.rank_var(x, j);
+            let yj = self.rank_var(y, j);
+            let g_next = self.var();
+            self.clause(&[-g_cur, -xj, yj]);
+            self.clause(&[-g_cur, -xj, g_next]);
+            self.clause(&[-g_cur, yj, g_next]);
+            g_cur = g_next;
+        }
+        let x0 = self.rank_var(x, 0);
+        let y0 = self.rank_var(y, 0);
+        self.clause(&[-g_cur, -x0]);
+        self.clause(&[-g_cur, y0]);
+        nv
+    }
+
+    /// Exact-equivalence ordering literal `b(x, y) <=> (rank(x) < rank(y))`, used where `-b(x, y)`
+    /// appears with negative polarity (the `ImpendingDoom` pre-doom chip indicator).
+    fn b_iff(&mut self, x: usize, y: usize) -> i32 {
+        let v = self.b(x, y);
+        if !self.sparse_before {
+            return v;
+        }
+        // Emit reverse direction `(rank(x) < rank(y)) => v` over `k = rank_bits` bits (LSB up to MSB).
+        let k = self.rank_bits;
+        debug_assert!(k >= 1);
+        if k == 1 {
+            let x0 = self.rank_var(x, 0);
+            let y0 = self.rank_var(y, 0);
+            self.clause(&[v, x0, -y0]);
+            return v;
+        }
+        let x0 = self.rank_var(x, 0);
+        let y0 = self.rank_var(y, 0);
+        let mut h_prev = self.var();
+        self.clause(&[h_prev, x0, -y0]);
+        for j in 1..k {
+            let xj = self.rank_var(x, j);
+            let yj = self.rank_var(y, j);
+            let h_cur = if j + 1 == k { v } else { self.var() };
+            self.clause(&[h_cur, xj, -yj]);
+            self.clause(&[h_cur, xj, -h_prev]);
+            self.clause(&[h_cur, -yj, -h_prev]);
+            h_prev = h_cur;
+        }
+        v
+    }
+
+    #[inline]
+    fn ev_rank_val(&self, x: usize) -> usize {
+        debug_assert!(self.before_finalized);
+        if self.sparse_before {
+            let base = self.rank_base + (x * self.rank_bits) as i32;
+            let mut r = 0usize;
+            for bit in 0..self.rank_bits {
+                if self.val(base + bit as i32) {
+                    r |= 1usize << bit;
+                }
+            }
+            r
+        } else {
+            (0..self.n_ev)
+                .filter(|&y| {
+                    if y == x {
+                        return false;
+                    }
+                    let v = self.before[y * self.n_ev + x];
+                    v != 0 && self.val(v)
+                })
+                .count()
+        }
     }
 
     fn amo(&mut self, lits: &[i32]) {
@@ -1427,6 +1584,10 @@ impl TurnSat {
             friends: Vec::new(),
             enemies: Vec::new(),
             before: Vec::new(),
+            rank_base: 0,
+            rank_bits: 0,
+            sparse_before: false,
+            before_finalized: false,
             n_ev: 0,
             pending_vacate: Vec::new(),
             n_clauses: 0,
@@ -1709,25 +1870,39 @@ impl TurnSat {
         t.n_ev = next_ev;
         let n = t.n_ev;
         t.before = vec![0; n * n];
-        for x in 0..n {
-            for y in 0..n {
-                if x != y {
-                    t.before[x * n + y] = t.var();
+        t.sparse_before = !force_dense_before() && !use_legacy_w13_turnsat();
+        if t.sparse_before {
+            t.rank_bits = if n <= 1 {
+                0
+            } else {
+                (usize::BITS - (n - 1).leading_zeros()) as usize
+            };
+            t.rank_base = t.nv + 1;
+            t.nv += (n * t.rank_bits) as i32;
+        } else {
+            for x in 0..n {
+                for y in 0..n {
+                    if x != y {
+                        t.before[x * n + y] = t.var();
+                    }
                 }
             }
-        }
-        for x in 0..n {
-            for y in x + 1..n {
-                let (a, b) = (t.b(x, y), t.b(y, x));
-                t.clause(&[-a, -b]);
+            for x in 0..n {
+                for y in x + 1..n {
+                    let a = t.b(x, y);
+                    let b = t.b(y, x);
+                    t.clause(&[-a, -b]);
+                }
             }
-        }
-        for x in 0..n {
-            for y in 0..n {
-                for z in 0..n {
-                    if x != y && y != z && x != z {
-                        let (a, b, c) = (t.b(x, y), t.b(y, z), t.b(x, z));
-                        t.clause(&[-a, -b, c]);
+            for x in 0..n {
+                for y in 0..n {
+                    for z in 0..n {
+                        if x != y && y != z && x != z {
+                            let a = t.b(x, y);
+                            let b = t.b(y, z);
+                            let c = t.b(x, z);
+                            t.clause(&[-a, -b, c]);
+                        }
                     }
                 }
             }
@@ -2183,6 +2358,7 @@ impl TurnSat {
                     }
                 }
             }
+            t.finalize_before_order();
             return t;
         }
 
@@ -2562,7 +2738,7 @@ impl TurnSat {
                                     let pd = t.var();
                                     t.clause(&[-pd, l1_v]);
                                     t.clause(&[-pd, doom]);
-                                    let b_sd = t.b(ev_l1_s, ev_doom);
+                                    let b_sd = t.b_iff(ev_l1_s, ev_doom);
                                     t.clause(&[-pd, b_sd]);
                                     t.clause(&[-doom, -l1_v, -b_sd, pd]);
                                     if c1 != 0 && dw * 2 >= eff_def1 {
@@ -2613,7 +2789,7 @@ impl TurnSat {
                                         let pd = t.var();
                                         t.clause(&[-pd, l1_v]);
                                         t.clause(&[-pd, doom]);
-                                        let b_sd = t.b(ev_l1_s, ev_doom);
+                                        let b_sd = t.b_iff(ev_l1_s, ev_doom);
                                         t.clause(&[-pd, b_sd]);
                                         t.clause(&[-doom, -l1_v, -b_sd, pd]);
                                         if c1 != 0 && eff_def1 <= 2 {
@@ -2806,7 +2982,7 @@ impl TurnSat {
                                     let pd = t.var();
                                     t.clause(&[-pd, l1_v]);
                                     t.clause(&[-pd, doom]);
-                                    let b_sd = t.b(ev_b, ev_doom);
+                                    let b_sd = t.b_iff(ev_b, ev_doom);
                                     t.clause(&[-pd, b_sd]);
                                     t.clause(&[-doom, -l1_v, -b_sd, pd]);
                                     if act.crit_l1 != 0 && dw * 2 >= eff_def1 {
@@ -2856,7 +3032,7 @@ impl TurnSat {
                                         let pd = t.var();
                                         t.clause(&[-pd, l1_v]);
                                         t.clause(&[-pd, doom]);
-                                        let b_sd = t.b(ev_b, ev_doom);
+                                        let b_sd = t.b_iff(ev_b, ev_doom);
                                         t.clause(&[-pd, b_sd]);
                                         t.clause(&[-doom, -l1_v, -b_sd, pd]);
                                         if act.crit_l1 != 0 && eff_def1 <= 2 {
@@ -3863,7 +4039,22 @@ impl TurnSat {
             }));
         }
 
+        t.finalize_before_order();
         t
+    }
+
+    /// Finalize event-ordering state after `new_inner` finishes adding all ordering clauses.
+    /// In sparse bit-vector rank mode, all comparator & tie-equality clauses were emitted on the fly,
+    /// so we release the `before` dedup table and arm the post-finalize debug guard.
+    fn finalize_before_order(&mut self) {
+        debug_assert!(
+            !self.before_finalized,
+            "finalize_before_order() called twice"
+        );
+        if self.sparse_before {
+            self.before = Vec::new();
+        }
+        self.before_finalized = true;
     }
 
     /// Whether this encoding includes exile events/variables.
@@ -3875,6 +4066,10 @@ impl TurnSat {
     /// The tie variable of friends `u` and `v`'s moves, made on first use:
     /// neither before the other, and alike against every other event.
     fn tie(&mut self, u: usize, v: usize) -> i32 {
+        debug_assert!(
+            !self.before_finalized,
+            "TurnSat::tie() called after finalize_before_order()"
+        );
         let (u, v) = (u.min(v), u.max(v));
         if let Some(&(_, _, t)) = self.ties.iter().find(|&&(a, b, _)| a == u && b == v) {
             return t;
@@ -3882,18 +4077,40 @@ impl TurnSat {
         let t = self.var();
         self.ties.push((u, v, t));
         let (mu, mv) = (self.friends[u].ev_move, self.friends[v].ev_move);
-        let (a, b) = (self.b(mu, mv), self.b(mv, mu));
-        self.clause(&[-t, -a]);
-        self.clause(&[-t, -b]);
-        for z in 0..self.n_ev {
-            if z == mu || z == mv {
-                continue;
+        if self.sparse_before {
+            // In bit-vector rank mode, `t => (rank(mu) == rank(mv))` enforces exact tie congruence
+            // across all events in `2 * rank_bits` clauses; also guard any existing `b(mu, mv)` / `b(mv, mu)`.
+            for j in 0..self.rank_bits {
+                let xj = self.rank_var(mu, j);
+                let yj = self.rank_var(mv, j);
+                self.clause(&[-t, -xj, yj]);
+                self.clause(&[-t, xj, -yj]);
             }
-            for (x, y) in [(mu, mv), (mv, mu)] {
-                let (zx, zy) = (self.b(z, x), self.b(z, y));
-                self.clause(&[-t, -zx, zy]);
-                let (xz, yz) = (self.b(x, z), self.b(y, z));
-                self.clause(&[-t, -xz, yz]);
+            let b_uv = self.before[mu * self.n_ev + mv];
+            if b_uv != 0 {
+                self.clause(&[-t, -b_uv]);
+            }
+            let b_vu = self.before[mv * self.n_ev + mu];
+            if b_vu != 0 {
+                self.clause(&[-t, -b_vu]);
+            }
+        } else {
+            let a = self.b(mu, mv);
+            let b = self.b(mv, mu);
+            self.clause(&[-t, -a]);
+            self.clause(&[-t, -b]);
+            for z in 0..self.n_ev {
+                if z == mu || z == mv {
+                    continue;
+                }
+                for (x, y) in [(mu, mv), (mv, mu)] {
+                    let zx = self.b(z, x);
+                    let zy = self.b(z, y);
+                    self.clause(&[-t, -zx, zy]);
+                    let xz = self.b(x, z);
+                    let yz = self.b(y, z);
+                    self.clause(&[-t, -xz, yz]);
+                }
             }
         }
         t
@@ -4002,6 +4219,10 @@ impl TurnSat {
 
     /// A completion of `fixes` plus extra assumption literals `extra`, or a refutation (exact).
     fn complete_with_extra(&mut self, fixes: &[Fix], extra: &[i32]) -> SatResult {
+        debug_assert!(
+            self.before_finalized,
+            "TurnSat::complete_with_extra() called before finalize_before_order()"
+        );
         self.calls += 1;
         let mut assume: Vec<(i32, Fix)> = Vec::with_capacity(fixes.len());
         for &f in fixes {
@@ -4304,23 +4525,14 @@ impl TurnSat {
             }
             let mut keyed: Vec<(usize, MinionsMove)> = evs
                 .iter()
-                .map(|&(x, m)| {
-                    let k = (0..self.n_ev)
-                        .filter(|&y| y != x && self.val(self.b(y, x)))
-                        .count();
-                    (k, m)
-                })
+                .map(|&(x, m)| (self.ev_rank_val(x), m))
                 .collect();
             keyed.sort_by_key(|&(k, _)| k);
             return (spec, keyed.into_iter().map(|(_, m)| m).collect());
         }
 
         // ── Extended Wave 4 / 5 / 6 schedule extraction ────────────────────────────
-        let ev_rank = |x: usize| -> usize {
-            (0..self.n_ev)
-                .filter(|&y| y != x && self.val(self.b(y, x)))
-                .count()
-        };
+        let ev_rank = |x: usize| -> usize { self.ev_rank_val(x) };
 
         // For each friend `fi`, identify the enemy target `e_b3` of its first active B3 slot
         // (`#1617 M3.2`: multi-attackers hitting >= 2 enemies must emit `ej != e_b3` LAST).
@@ -6874,7 +7086,7 @@ mod tests {
             "main SAT LRUs must cap strictly at PURE_SAT_LRU_CAP and SPELL_SAT_LRU_CAP"
         );
 
-        // Fill isolated terrain SAT caches beyond their caps (12 and 12) inside TerrainSolveGuard.
+        // Fill isolated terrain SAT caches beyond their caps (16 and 16) inside TerrainSolveGuard.
         {
             let _tg = TerrainSolveGuard::enter();
             let mut distinct_terrain = 0usize;
@@ -6895,8 +7107,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 12);
-        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 12);
+        assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 16);
+        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 16);
         assert_eq!(
             sat_lru_lens(),
             (
@@ -6905,7 +7117,7 @@ mod tests {
                 TERRAIN_PURE_SAT_LRU_CAP,
                 TERRAIN_SPELL_SAT_LRU_CAP,
             ),
-            "terrain SAT LRUs must cap strictly at 12 and 12 without evicting main LRUs"
+            "terrain SAT LRUs must cap strictly at 16 and 16 without evicting main LRUs"
         );
 
         // Clearing terrain SAT caches drops ONLY terrain entries, preserving main caches intact.
@@ -7020,7 +7232,9 @@ mod tests {
         s.spells_enabled = true;
         s.spells = Some(Box::new(sp));
 
-        // PURE_SAT_CACHE call recycle at SAT_SOLVER_MAX_CALLS (512).
+        // PURE_SAT_CACHE call recycle at SAT_SOLVER_MAX_CALLS (2048).
+        assert_eq!(SAT_SOLVER_MAX_CALLS, 2048);
+        let r0 = sat_cache_stats().recycles;
         let b0 = sat_solver_builds();
         for _ in 0..(SAT_SOLVER_MAX_CALLS - 1) {
             let _ = pure_sat_complete(&s, &[], false);
@@ -7036,6 +7250,10 @@ mod tests {
             !main_pure_sat_cache_contains(&s, false),
             "pure solver must be recycled/evicted after call #SAT_SOLVER_MAX_CALLS"
         );
+        assert!(
+            sat_cache_stats().recycles > r0,
+            "pure solver recycle must increment SatCacheStats::recycles"
+        );
         let _ = pure_sat_complete(&s, &[], false);
         assert_eq!(
             sat_solver_builds(),
@@ -7044,7 +7262,8 @@ mod tests {
         );
         assert!(main_pure_sat_cache_contains(&s, false));
 
-        // SPELL_SAT_CACHE call recycle at SAT_SOLVER_MAX_CALLS (512).
+        // SPELL_SAT_CACHE call recycle at SAT_SOLVER_MAX_CALLS (2048).
+        let r1 = sat_cache_stats().recycles;
         let b1 = sat_solver_builds();
         for _ in 0..(SAT_SOLVER_MAX_CALLS - 1) {
             let _ = spell_sat_complete(&s, &[], false);
@@ -7060,6 +7279,10 @@ mod tests {
             !main_spell_sat_cache_contains(&s, false),
             "spell solver must be recycled/evicted after call #SAT_SOLVER_MAX_CALLS"
         );
+        assert!(
+            sat_cache_stats().recycles > r1,
+            "spell solver recycle must increment SatCacheStats::recycles"
+        );
         let _ = spell_sat_complete(&s, &[], false);
         assert_eq!(
             sat_solver_builds(),
@@ -7067,6 +7290,93 @@ mod tests {
             "call #(SAT_SOLVER_MAX_CALLS + 1) must rebuild a fresh spell solver"
         );
         assert!(main_spell_sat_cache_contains(&s, false));
+    }
+
+    #[test]
+    fn terrain_sat_lru_plain_mru_holds_all_15_masks_zero_evictions() {
+        clear_sat_lru_caches();
+
+        let make_board = |mask_idx: u8| -> MinionsState {
+            let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+                .with_necros([NECRO_BASIC, NECRO_BASIC]);
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.water = 0;
+            s.graveyards = 0;
+            s.side = 0;
+            s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[idx(2, 2) as usize] = encode_cell(0, Unit::ZOMBIE);
+            s.cells[idx(2, 3) as usize] = encode_cell(1, Unit::ZOMBIE);
+            let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 777);
+            sp.mana = 2;
+            sp.cold_mut().hands[0][SpellId::Fester.index()] = 1;
+            sp.terrains[TerrainKind::Flood.index()] = idx(4 + (mask_idx / 4), 4 + (mask_idx % 4));
+            s.spells_enabled = true;
+            s.spells = Some(Box::new(sp));
+            s
+        };
+
+        let boards: Vec<MinionsState> = (0..15u8).map(make_board).collect();
+        let _tg = TerrainSolveGuard::enter();
+
+        // Pass 1: 15 distinct terrain masks warm the 16-slot plain-MRU terrain caches with 0 evictions.
+        let b0 = sat_solver_builds();
+        for b in &boards {
+            let _ = pure_sat_complete(b, &[], false);
+            let _ = spell_sat_complete(b, &[], false);
+        }
+        assert_eq!(sat_solver_builds() - b0, 30);
+        assert_eq!(sat_lru_lens(), (0, 0, 15, 15));
+
+        // Passes 2 & 3: all 15 masks must stay resident with 0 rebuilds (no probation thrash!).
+        let b1 = sat_solver_builds();
+        for _ in 0..2 {
+            for b in &boards {
+                let _ = pure_sat_complete(b, &[], false);
+                let _ = spell_sat_complete(b, &[], false);
+            }
+        }
+        assert_eq!(
+            sat_solver_builds(),
+            b1,
+            "15 terrain masks must stay hot in 16-slot plain-MRU terrain cache with 0 rebuilds"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "TurnSat::b() called after finalize_before_order()")]
+    fn post_finalize_b_panics_in_debug() {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.side = 0;
+        s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[idx(2, 2) as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[idx(2, 3) as usize] = encode_cell(1, Unit::ZOMBIE);
+        let mut sat = TurnSat::new_with_exile(&s, false);
+        assert!(sat.n_ev >= 2);
+        let _ = sat.b(0, 1);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "TurnSat::tie() called after finalize_before_order()")]
+    fn post_finalize_tie_panics_in_debug() {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+            .with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.side = 0;
+        s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[idx(2, 2) as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[idx(2, 3) as usize] = encode_cell(0, Unit::ZOMBIE);
+        let mut sat = TurnSat::new_with_exile(&s, false);
+        let _ = sat.tie(0, 1);
     }
 
     #[test]
@@ -7308,6 +7618,11 @@ mod tests {
 
 #[cfg(test)]
 mod w456_combat_sat_tests {
+    #[cfg(target_env = "gnu")]
+    use std::ffi::c_int;
+    use std::fs::read_to_string;
+    use std::time::Instant;
+
     use rand::Rng;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
@@ -7315,7 +7630,7 @@ mod w456_combat_sat_tests {
     use super::{
         clear_sat_lru_caches, combat_board_hash, enumerate_combat_pareto, pure_sat_complete,
         sat_solver_builds, spell_sat_complete, verify, Fix, SatResult, TurnSat,
-        TEST_LEGACY_W13_TURNSAT,
+        TEST_FORCE_DENSE_BEFORE, TEST_LEGACY_W13_TURNSAT,
     };
     use crate::bitboard::{bit, has};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, EXHAUSTED, PHASE_ATTACK};
@@ -9047,5 +9362,714 @@ mod w456_combat_sat_tests {
             }]),
             SatResult::Refuted(_)
         ));
+    }
+
+    #[cfg(target_env = "gnu")]
+    extern "C" {
+        fn malloc_trim(pad: usize) -> c_int;
+    }
+
+    fn read_rss_kib() -> u64 {
+        let Ok(s) = read_to_string("/proc/self/statm") else {
+            return 0;
+        };
+        let mut it = s.split_whitespace();
+        let _size = it.next();
+        let resident_pages = it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        resident_pages * 4
+    }
+
+    fn trim_heap_for_bench() {
+        #[cfg(target_env = "gnu")]
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+
+    /// Wave-16 exact differential + clause/build-time/RSS benchmark:
+    /// Compares `sparse_before = true` vs `sparse_before = false` (`TEST_FORCE_DENSE_BEFORE=true`)
+    /// across `2,000` randomized W4/W5/W6 boards (`4,000` queries, including ties/cycles, exile,
+    /// W5 banners, multi-attackers, B1/B2/B3 spells, Doom) + all `14` exact `v13` dump queries,
+    /// plus a late-game `n_ev ~ 50..85` W5+spells batch measuring build speed and per-solver RSS.
+    #[test]
+    fn wave16_sparse_vs_dense_turnsat_2000_exact_diff() {
+        let roster = standard_w456_roster();
+        let mut rng = ChaCha8Rng::seed_from_u64(0x16A0_2000);
+        let arena = [
+            idx(2, 2),
+            idx(3, 2),
+            idx(4, 2),
+            idx(2, 3),
+            idx(3, 3),
+            idx(4, 3),
+            idx(2, 4),
+            idx(3, 4),
+            idx(4, 4),
+        ];
+        let units_pool = [
+            Unit::slot(0), // grunt
+            Unit::slot(1), // brute
+            Unit::slot(3), // flurry4
+            Unit::slot(3), // flurry4 x2
+            Unit::slot(4), // pers4
+            Unit::slot(5), // sorc
+            Unit::slot(6), // runner
+        ];
+        let spells_pool = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::CriticalHit,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::IntoTheVoid,
+            SpellId::UnholyMight,
+            SpellId::Repeat,
+            SpellId::ImpendingDoom,
+            SpellId::WildCard,
+            SpellId::Trap,
+            SpellId::ManaWell,
+        ];
+        let w5_banners = [
+            SpellId::Taunt,
+            SpellId::Sticky,
+            SpellId::Absorb,
+            SpellId::Undying,
+            SpellId::Undying,
+            SpellId::SoulCatcher,
+        ];
+
+        let mut total_queries = 0usize;
+        let mut disagreements = 0usize;
+        let mut sparse_witness_ok = 0usize;
+        let mut sparse_witness_fail = 0usize;
+        let mut sparse_witness_fail_non_sc = 0usize;
+        let mut dense_witness_fail = 0usize;
+        let mut dense_witness_fail_non_sc = 0usize;
+        let mut sparse_refuted = 0usize;
+        let mut ties_seen = 0usize;
+
+        let mut sum_n_ev = 0u64;
+        let mut sum_vars_sparse = 0u64;
+        let mut sum_vars_dense = 0u64;
+        let mut sum_clauses_sparse = 0u64;
+        let mut sum_clauses_dense = 0u64;
+        let mut sum_ns_sparse = 0u128;
+        let mut sum_ns_dense = 0u128;
+        let mut sum_solve_ns_sparse = 0u128;
+        let mut sum_solve_ns_dense = 0u128;
+
+        for case in 0..2000usize {
+            let mut used = 0u128;
+            let n0 = idx(0, 0);
+            let n1 = idx(6, 6);
+            let mut hand_vec = Vec::new();
+            let n_cards = rng.gen_range(1..=4);
+            for _ in 0..n_cards {
+                let sp = spells_pool[rng.gen_range(0..spells_pool.len())];
+                if let Some(e) = hand_vec.iter_mut().find(|(s, _)| *s == sp) {
+                    e.1 += 1;
+                } else {
+                    hand_vec.push((sp, 1u8));
+                }
+            }
+            let mana = rng.gen_range(0..=3) as i8;
+            let mut s = make_base(roster, &hand_vec, mana);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+
+            let n_friends = rng.gen_range(1..=4);
+            let n_enemies = rng.gen_range(1..=3);
+            let mut f_cells = Vec::new();
+            let mut e_cells = Vec::new();
+
+            for _ in 0..n_friends {
+                let mut c = arena[rng.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                let u = units_pool[rng.gen_range(0..units_pool.len())];
+                s.cells[c as usize] = encode_cell(0, u);
+                f_cells.push(c);
+            }
+            for _ in 0..n_enemies {
+                let mut c = arena[rng.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                let u = units_pool[rng.gen_range(0..units_pool.len())];
+                s.cells[c as usize] = encode_cell(1, u);
+                let nb = rng.gen_range(0..=2);
+                if nb > 0 {
+                    let est = s.stats_for(1, u);
+                    let sp = s.spells.as_deref_mut().unwrap();
+                    for _ in 0..nb {
+                        let b = w5_banners[rng.gen_range(0..w5_banners.len())];
+                        sp.unit_durs[c as usize].apply_spell(&est, b);
+                    }
+                    sp.has_any_dur = true;
+                }
+                e_cells.push(c);
+            }
+
+            let allow_exile = case % 2 == 1;
+            let t0 = Instant::now();
+            let mut sat_sparse = TurnSat::new_with_spells(&s, allow_exile);
+            sum_ns_sparse += t0.elapsed().as_nanos();
+            assert!(sat_sparse.sparse_before);
+
+            TEST_FORCE_DENSE_BEFORE.with(|c| c.set(true));
+            let t1 = Instant::now();
+            let mut sat_dense = TurnSat::new_with_spells(&s, allow_exile);
+            sum_ns_dense += t1.elapsed().as_nanos();
+            TEST_FORCE_DENSE_BEFORE.with(|c| c.set(false));
+            assert!(!sat_dense.sparse_before);
+
+            sum_n_ev += sat_sparse.n_ev as u64;
+            sum_vars_sparse += sat_sparse.nv as u64;
+            sum_vars_dense += sat_dense.nv as u64;
+            sum_clauses_sparse += sat_sparse.n_clauses;
+            sum_clauses_dense += sat_dense.n_clauses;
+            ties_seen += sat_sparse.ties.len();
+
+            // Query 1: fate + optional move onto enemy; Query 2: swap/cycle or alternate fate.
+            let target_e = e_cells[0];
+            let mut q_list: Vec<Vec<Fix>> = Vec::with_capacity(2);
+            {
+                let mut f1 = vec![Fix::Fate {
+                    cell: target_e,
+                    t: TARGET_KILL,
+                }];
+                if case % 3 == 0 {
+                    if let Some(k) = offset_index(f_cells[0], target_e) {
+                        f1.push(Fix::Move {
+                            cell: f_cells[0],
+                            k,
+                        });
+                    }
+                }
+                q_list.push(f1);
+            }
+            {
+                let mut f2 = vec![Fix::Fate {
+                    cell: target_e,
+                    t: TARGET_UNSUMMON,
+                }];
+                if f_cells.len() >= 2 && case % 4 == 0 {
+                    if let (Some(k0), Some(k1)) = (
+                        offset_index(f_cells[0], f_cells[1]),
+                        offset_index(f_cells[1], f_cells[0]),
+                    ) {
+                        // Force a 2-friend swap (cycle tie)!
+                        f2.push(Fix::Move {
+                            cell: f_cells[0],
+                            k: k0,
+                        });
+                        f2.push(Fix::Move {
+                            cell: f_cells[1],
+                            k: k1,
+                        });
+                    }
+                }
+                q_list.push(f2);
+            }
+
+            let has_sc = e_cells
+                .iter()
+                .any(|&c| s.unit_dur_at(c).soul_catcher_count() > 0);
+
+            for fixes in &q_list {
+                total_queries += 1;
+                let ts0 = Instant::now();
+                let res_s = sat_sparse.complete(fixes);
+                sum_solve_ns_sparse += ts0.elapsed().as_nanos();
+                let td0 = Instant::now();
+                let res_d = sat_dense.complete(fixes);
+                sum_solve_ns_dense += td0.elapsed().as_nanos();
+                let kind = |r: &SatResult| match r {
+                    SatResult::Witness(_, _) => 1u8,
+                    SatResult::Refuted(_) => 2u8,
+                    SatResult::Unknown => 3u8,
+                };
+                if kind(&res_s) != kind(&res_d) {
+                    disagreements += 1;
+                }
+                if let SatResult::Witness(w, o) = &res_d {
+                    if verify(&s, w, o).is_err() {
+                        dense_witness_fail += 1;
+                        if !has_sc {
+                            dense_witness_fail_non_sc += 1;
+                        }
+                    }
+                }
+                match res_s {
+                    SatResult::Witness(w, o) => match verify(&s, &w, &o) {
+                        Ok(()) => sparse_witness_ok += 1,
+                        Err(_) => {
+                            sparse_witness_fail += 1;
+                            if !has_sc {
+                                sparse_witness_fail_non_sc += 1;
+                            }
+                        }
+                    },
+                    SatResult::Refuted(_) => sparse_refuted += 1,
+                    SatResult::Unknown => {}
+                }
+            }
+        }
+
+        // Exact v13 late-game dump boards (14 queries total).
+        let decode_hex = |hex: &str| -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let hex0 = "00151507072e00002e0007010707002100002c2c071200002100002000000700212100002026002f0000212f00232f2b1b2f2321201c1c001c00002f232e1c002c000000001c23201c00000000000000001c001c001c000000000000001c2f001c1c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005000a0000000000000000000000bdffb5ffb9ffacffacffa1ff00002800790200000044000048004020002001002002000000800002060400000002060410000000006600000002000000000000000000000000000000000000000000000000000000000000000000000000000000000072091b0072091b0000000000000000000000000000000000020103010503400003020102050350000c0301010403420000000000000000000901010104014c0000000000000000000000000000000000010401020503440000000000000000000000000000000000000000000000000000000000000000000003020104017000010703010200420000000000000000000304010103014400010101020301400400000000000000000000000000000000000000000000000000000000000000000000000000000000000a0101000079f00200000a010100007908020080400c0201ffffffffff3f00004d15f000b1fd18d50000000014142b0004010402010002010401010001020000010000000401010000000106020000010101000001000101010000000100010001000000000103000000000000000000000000000000000000000000000000000000000000000000000000000000010001000000000001000000000000000000000000000000000000000000000000000000000000000000000002000200000200000101000100000202010201020201000100010101000000010100000101000001000200000000000100000000000000000001010000000000010001000101010100000001020000000200000101000100010100010200020000000000020000000000000000000000030000000100000300010000000100010001000000000100010101051000000000000040004f28ffff0000";
+        let hex2 = "00000000000000020000000000000000000000000000000000071400000002000000001c00001c00000200011c2c0033000000021400002e00001c0000000000231b1c00001c000000000000000000000000000000000000000000001c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008000900000000000000000000000600fdff070000000400faff00000b007c000000008000004048020024210000100000000000020e201040208040000704000000003400000001000000000000000000000000000001000000000000000000000000000000000000000000000000000062050a0162050a010000000000000000000000000000000000000000000000000204010104024c000301030105024000000000000000000001050201040244000000000000000000020202030502420200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003010201040250000000000000000000040402020401420100000000000000000000000000000000000000000000000000000000000000000502010104024c000000000000000000000f01020000790002000a0f010100005900020008040c0101ffffffffff3f0000d0ae5a27468bef120000000005062d110802080002020102070202020202020202010101090102020102020702020202020201010202020202020101000100000000000001000100000000000000000000000000000000000000000000000000010000000000000000000000000000000000000001000000000000000000010000000000000000000000000000000000000000000000000000000000020200000000000000000000000000000001010100000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000001000002000000000000000000000000000001000100020000000000000001000000000000000000000000000000000000000000000000000001000000000000000101000000";
+        let v13_b0 = Minions::decode_state(&decode_hex(hex0)).unwrap();
+        let v13_b2 = Minions::decode_state(&decode_hex(hex2)).unwrap();
+        let mut v13_queries: Vec<(&MinionsState, Vec<Fix>)> = Vec::new();
+        {
+            let mut f0 = Vec::new();
+            for c in 0..NUM_CELLS as u8 {
+                if let Some((sd, _)) = v13_b0.piece_at(c) {
+                    if sd == 1 {
+                        f0.push(Fix::Fate {
+                            cell: c,
+                            t: if c == 5 { TARGET_UNSUMMON } else { TARGET_STAY },
+                        });
+                    } else {
+                        let k = match c {
+                            2 | 4 => 19,
+                            3 => 18,
+                            _ => 0,
+                        };
+                        f0.push(Fix::Move { cell: c, k });
+                    }
+                }
+            }
+            v13_queries.push((&v13_b0, f0));
+        }
+        for k52 in [0u8, 6, 7, 12, 13, 14, 17, 23, 24, 25, 30, 31, MOVE_EXILE] {
+            let mut f2 = Vec::new();
+            for c in 0..NUM_CELLS as u8 {
+                if let Some((sd, _)) = v13_b2.piece_at(c) {
+                    if sd == 1 {
+                        let t = match c {
+                            35 | 44 | 45 => TARGET_KILL,
+                            64 => TARGET_UNSUMMON,
+                            _ => TARGET_STAY,
+                        };
+                        f2.push(Fix::Fate { cell: c, t });
+                    } else {
+                        let k = match c {
+                            25 => 35,
+                            26 => 0,
+                            43 => 13,
+                            52 => k52,
+                            _ => 0,
+                        };
+                        f2.push(Fix::Move { cell: c, k });
+                    }
+                }
+            }
+            v13_queries.push((&v13_b2, f2));
+        }
+
+        let t_v0_s = Instant::now();
+        let mut v0_sparse = TurnSat::new_with_spells(&v13_b0, true);
+        let v0_s_us = t_v0_s.elapsed().as_micros();
+        let t_v2_s = Instant::now();
+        let mut v2_sparse = TurnSat::new_with_spells(&v13_b2, true);
+        let v2_s_us = t_v2_s.elapsed().as_micros();
+
+        TEST_FORCE_DENSE_BEFORE.with(|c| c.set(true));
+        let t_v0_d = Instant::now();
+        let mut v0_dense = TurnSat::new_with_spells(&v13_b0, true);
+        let v0_d_us = t_v0_d.elapsed().as_micros();
+        let t_v2_d = Instant::now();
+        let mut v2_dense = TurnSat::new_with_spells(&v13_b2, true);
+        let v2_d_us = t_v2_d.elapsed().as_micros();
+        TEST_FORCE_DENSE_BEFORE.with(|c| c.set(false));
+
+        let mut v13_disagreements = 0usize;
+        let mut v13_sparse_fail = 0usize;
+        let mut v13_solve_s_ns = 0u128;
+        let mut v13_solve_d_ns = 0u128;
+        for (idx_q, (b, fixes)) in v13_queries.iter().enumerate() {
+            let ts = Instant::now();
+            let rs = if idx_q == 0 {
+                v0_sparse.complete(fixes)
+            } else {
+                v2_sparse.complete(fixes)
+            };
+            v13_solve_s_ns += ts.elapsed().as_nanos();
+            let td = Instant::now();
+            let rd = if idx_q == 0 {
+                v0_dense.complete(fixes)
+            } else {
+                v2_dense.complete(fixes)
+            };
+            v13_solve_d_ns += td.elapsed().as_nanos();
+            let kind = |r: &SatResult| match r {
+                SatResult::Witness(_, _) => 1u8,
+                SatResult::Refuted(_) => 2u8,
+                SatResult::Unknown => 3u8,
+            };
+            if kind(&rs) != kind(&rd) {
+                v13_disagreements += 1;
+            }
+            if let SatResult::Witness(w, o) = rs {
+                if verify(b, &w, &o).is_err() {
+                    v13_sparse_fail += 1;
+                }
+            }
+        }
+
+        // Per-solver RSS benchmark on 16 copies of v13_b0 + 16 copies of v13_b2 (32 late-game solvers).
+        const RSS_BATCH: usize = 32;
+        trim_heap_for_bench();
+        let rss_s0 = read_rss_kib();
+        let t_rss_s = Instant::now();
+        let sparse_batch: Vec<TurnSat> = (0..RSS_BATCH)
+            .map(|i| {
+                if i % 2 == 0 {
+                    TurnSat::new_with_spells(&v13_b0, true)
+                } else {
+                    TurnSat::new_with_spells(&v13_b2, true)
+                }
+            })
+            .collect();
+        let rss_s_us = t_rss_s.elapsed().as_micros() as f64 / RSS_BATCH as f64;
+        let rss_s_kib = read_rss_kib().saturating_sub(rss_s0) as f64 / RSS_BATCH as f64;
+        let rss_avg_nev =
+            sparse_batch.iter().map(|s| s.n_ev as f64).sum::<f64>() / RSS_BATCH as f64;
+        let rss_s_vars =
+            sparse_batch.iter().map(|s| s.nv as f64).sum::<f64>() / RSS_BATCH as f64;
+        let rss_s_clauses =
+            sparse_batch.iter().map(|s| s.n_clauses as f64).sum::<f64>() / RSS_BATCH as f64;
+        drop(sparse_batch);
+        trim_heap_for_bench();
+
+        let rss_d0 = read_rss_kib();
+        TEST_FORCE_DENSE_BEFORE.with(|c| c.set(true));
+        let t_rss_d = Instant::now();
+        let dense_batch: Vec<TurnSat> = (0..RSS_BATCH)
+            .map(|i| {
+                if i % 2 == 0 {
+                    TurnSat::new_with_spells(&v13_b0, true)
+                } else {
+                    TurnSat::new_with_spells(&v13_b2, true)
+                }
+            })
+            .collect();
+        let rss_d_us = t_rss_d.elapsed().as_micros() as f64 / RSS_BATCH as f64;
+        TEST_FORCE_DENSE_BEFORE.with(|c| c.set(false));
+        let rss_d_kib = read_rss_kib().saturating_sub(rss_d0) as f64 / RSS_BATCH as f64;
+        let rss_d_vars =
+            dense_batch.iter().map(|s| s.nv as f64).sum::<f64>() / RSS_BATCH as f64;
+        let rss_d_clauses =
+            dense_batch.iter().map(|s| s.n_clauses as f64).sum::<f64>() / RSS_BATCH as f64;
+        drop(dense_batch);
+        trim_heap_for_bench();
+
+        // Realistic late-game W5+spells board (`n_ev ~ 55..65`, matching 64-game carryover):
+        // 10 friends + 8 enemies across the board, mix of normal/flurry units, 3 W5 banners, combat spells.
+        let mut lg_board = make_base(
+            roster,
+            &[
+                (SpellId::Fester, 2),
+                (SpellId::Dismember, 1),
+                (SpellId::Cleave, 1),
+                (SpellId::Unsummon, 1),
+                (SpellId::ImpendingDoom, 1),
+                (SpellId::Repeat, 1),
+            ],
+            3,
+        );
+        lg_board.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        lg_board.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let lg_friends = [
+            (idx(2, 2), Unit::slot(0)), // grunt
+            (idx(3, 2), Unit::slot(1)), // brute
+            (idx(4, 2), Unit::slot(3)), // flurry4
+            (idx(5, 2), Unit::slot(6)), // runner
+            (idx(6, 2), Unit::slot(5)), // sorc
+            (idx(2, 5), Unit::slot(0)), // grunt
+            (idx(3, 5), Unit::slot(1)), // brute
+            (idx(4, 5), Unit::slot(4)), // pers4
+            (idx(5, 5), Unit::slot(6)), // runner
+            (idx(6, 5), Unit::slot(0)), // grunt
+        ];
+        for &(c, u) in &lg_friends {
+            lg_board.cells[c as usize] = encode_cell(0, u);
+        }
+        let lg_enemies = [
+            (idx(2, 3), Unit::slot(0), Some(SpellId::Absorb)),
+            (idx(3, 3), Unit::slot(1), Some(SpellId::Undying)),
+            (idx(4, 3), Unit::slot(4), Some(SpellId::Taunt)),
+            (idx(5, 3), Unit::slot(6), None),
+            (idx(6, 3), Unit::slot(0), Some(SpellId::Sticky)),
+            (idx(3, 6), Unit::slot(1), None),
+            (idx(4, 6), Unit::slot(0), None),
+            (idx(5, 6), Unit::slot(6), None),
+        ];
+        for &(c, u, ban) in &lg_enemies {
+            lg_board.cells[c as usize] = encode_cell(1, u);
+            if let Some(b) = ban {
+                let est = lg_board.stats_for(1, u);
+                let sp = lg_board.spells.as_deref_mut().unwrap();
+                sp.unit_durs[c as usize].apply_spell(&est, b);
+                sp.has_any_dur = true;
+            }
+        }
+        let lg_query_list: Vec<Vec<Fix>> = vec![
+            vec![Fix::Fate { cell: idx(2, 3), t: TARGET_KILL }],
+            vec![Fix::Fate { cell: idx(3, 3), t: TARGET_KILL }],
+            vec![Fix::Fate { cell: idx(4, 3), t: TARGET_KILL }],
+            vec![Fix::Fate { cell: idx(5, 3), t: TARGET_UNSUMMON }],
+            vec![Fix::Fate { cell: idx(6, 3), t: TARGET_KILL }],
+            vec![
+                Fix::Fate { cell: idx(2, 3), t: TARGET_KILL },
+                Fix::Fate { cell: idx(3, 3), t: TARGET_KILL },
+                Fix::Fate { cell: idx(4, 3), t: TARGET_KILL },
+            ],
+            vec![
+                Fix::Fate { cell: idx(3, 6), t: TARGET_KILL },
+                Fix::Fate { cell: idx(4, 6), t: TARGET_KILL },
+                Fix::Fate { cell: idx(5, 6), t: TARGET_KILL },
+            ],
+            vec![
+                Fix::Fate { cell: idx(2, 3), t: TARGET_KILL },
+                Fix::Fate { cell: idx(3, 3), t: TARGET_KILL },
+                Fix::Fate { cell: idx(4, 3), t: TARGET_KILL },
+                Fix::Fate { cell: idx(5, 3), t: TARGET_KILL },
+                Fix::Fate { cell: idx(6, 3), t: TARGET_KILL },
+            ],
+        ];
+
+        const LG_BATCH: usize = 8;
+        trim_heap_for_bench();
+        let lg_rss_s0 = read_rss_kib();
+        let t_lg_s = Instant::now();
+        let mut lg_sparse_batch: Vec<TurnSat> = (0..LG_BATCH)
+            .map(|_| TurnSat::new_with_spells(&lg_board, true))
+            .collect();
+        let lg_s_build_us = t_lg_s.elapsed().as_micros() as f64 / LG_BATCH as f64;
+        let lg_s_rss_kib = read_rss_kib().saturating_sub(lg_rss_s0) as f64 / LG_BATCH as f64;
+        let lg_nev = lg_sparse_batch[0].n_ev;
+        let lg_s_vars = lg_sparse_batch[0].nv;
+        let lg_s_clauses = lg_sparse_batch[0].n_clauses;
+        let t_lg_ss = Instant::now();
+        let lg_res_s: Vec<SatResult> = lg_query_list
+            .iter()
+            .map(|q| lg_sparse_batch[0].complete(q))
+            .collect();
+        let lg_s_solve_us = t_lg_ss.elapsed().as_micros() as f64 / lg_query_list.len() as f64;
+        drop(lg_sparse_batch);
+        trim_heap_for_bench();
+
+        let lg_rss_d0 = read_rss_kib();
+        TEST_FORCE_DENSE_BEFORE.with(|c| c.set(true));
+        let t_lg_d = Instant::now();
+        let mut lg_dense_batch: Vec<TurnSat> = (0..LG_BATCH)
+            .map(|_| TurnSat::new_with_spells(&lg_board, true))
+            .collect();
+        let lg_d_build_us = t_lg_d.elapsed().as_micros() as f64 / LG_BATCH as f64;
+        TEST_FORCE_DENSE_BEFORE.with(|c| c.set(false));
+        let lg_d_rss_kib = read_rss_kib().saturating_sub(lg_rss_d0) as f64 / LG_BATCH as f64;
+        let lg_d_vars = lg_dense_batch[0].nv;
+        let lg_d_clauses = lg_dense_batch[0].n_clauses;
+        let t_lg_ds = Instant::now();
+        let lg_res_d: Vec<SatResult> = lg_query_list
+            .iter()
+            .map(|q| lg_dense_batch[0].complete(q))
+            .collect();
+        let lg_d_solve_us = t_lg_ds.elapsed().as_micros() as f64 / lg_query_list.len() as f64;
+        drop(lg_dense_batch);
+        trim_heap_for_bench();
+
+        for (qi, (rs, rd)) in lg_res_s.iter().zip(lg_res_d.iter()).enumerate() {
+            let lg_same_kind = matches!(
+                (rs, rd),
+                (SatResult::Witness(_, _), SatResult::Witness(_, _))
+                    | (SatResult::Refuted(_), SatResult::Refuted(_))
+            );
+            assert!(
+                lg_same_kind,
+                "late-game n_ev={lg_nev} query {qi}: sparse vs dense must agree"
+            );
+            if let SatResult::Witness(w, o) = rs {
+                verify(&lg_board, w, o)
+                    .expect("late-game sparse witness must pass verify()");
+            }
+        }
+
+        // Also verify 1,000 pure-unit queries (`new_with_exile`, 0 spells): 0 disagreements AND 0 verify fails!
+        let mut pure_queries = 0usize;
+        let mut pure_disagreements = 0usize;
+        let mut pure_sparse_fail = 0usize;
+        let mut rng_pure = ChaCha8Rng::seed_from_u64(0x16B0_1000);
+        for case in 0..500usize {
+            let mut s = MinionsState::with_map_and_bid(0, 0, 0)
+                .with_necros([NECRO_BASIC, NECRO_BASIC]);
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.water = 0;
+            s.graveyards = 0;
+            s.side = 0;
+            s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+            let mut used = bit(idx(0, 0)) | bit(idx(9, 9));
+            let nf = rng_pure.gen_range(2..=5);
+            let ne = rng_pure.gen_range(2..=4);
+            let mut fc = Vec::new();
+            let mut ec = Vec::new();
+            let classic_u = [Unit::ZOMBIE, Unit::SKELETON, Unit::SERPENT, Unit::WARG, Unit::GHOST];
+            for _ in 0..nf {
+                let mut c = arena[rng_pure.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng_pure.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                s.cells[c as usize] = encode_cell(0, classic_u[rng_pure.gen_range(0..classic_u.len())]);
+                fc.push(c);
+            }
+            for _ in 0..ne {
+                let mut c = arena[rng_pure.gen_range(0..arena.len())];
+                while has(used, c) {
+                    c = arena[rng_pure.gen_range(0..arena.len())];
+                }
+                used |= bit(c);
+                s.cells[c as usize] = encode_cell(1, classic_u[rng_pure.gen_range(0..classic_u.len())]);
+                ec.push(c);
+            }
+            let allow_exile = case % 2 == 1;
+            let mut sat_s = TurnSat::new_with_exile(&s, allow_exile);
+            TEST_FORCE_DENSE_BEFORE.with(|c| c.set(true));
+            let mut sat_d = TurnSat::new_with_exile(&s, allow_exile);
+            TEST_FORCE_DENSE_BEFORE.with(|c| c.set(false));
+
+            let mut qs = vec![vec![Fix::Fate {
+                cell: ec[0],
+                t: TARGET_KILL,
+            }]];
+            let mut q2 = vec![Fix::Fate {
+                cell: ec[0],
+                t: TARGET_STAY,
+            }];
+            if let (Some(k0), Some(k1)) = (
+                offset_index(fc[0], fc[1]),
+                offset_index(fc[1], fc[0]),
+            ) {
+                q2.push(Fix::Move { cell: fc[0], k: k0 });
+                q2.push(Fix::Move { cell: fc[1], k: k1 });
+            }
+            qs.push(q2);
+            for q in &qs {
+                pure_queries += 1;
+                let rs = sat_s.complete(q);
+                let rd = sat_d.complete(q);
+                let kind = |r: &SatResult| match r {
+                    SatResult::Witness(_, _) => 1u8,
+                    SatResult::Refuted(_) => 2u8,
+                    SatResult::Unknown => 3u8,
+                };
+                if kind(&rs) != kind(&rd) {
+                    pure_disagreements += 1;
+                }
+                if let SatResult::Witness(w, o) = rs {
+                    if verify(&s, &w, &o).is_err() {
+                        pure_sparse_fail += 1;
+                    }
+                }
+            }
+        }
+
+        eprintln!(
+            "[wave16_sparse_vs_dense_2000] queries={total_queries} disagreements={disagreements} sparse_wit_ok={sparse_witness_ok} sparse_wit_fail={sparse_witness_fail} (non_sc={sparse_witness_fail_non_sc}) dense_wit_fail={dense_witness_fail} (non_sc={dense_witness_fail_non_sc}) sparse_ref={sparse_refuted} ties_seen={ties_seen} | pure_queries={pure_queries} pure_disagreements={pure_disagreements} pure_sparse_fail={pure_sparse_fail} | corpus_avg n_ev={:.1} vars(dense={:.1} -> sparse={:.1}) clauses(dense={:.1} -> sparse={:.1}) build_us(dense={:.1} -> sparse={:.1}) solve_us(dense={:.1} -> sparse={:.1})",
+            sum_n_ev as f64 / 2000.0,
+            sum_vars_dense as f64 / 2000.0,
+            sum_vars_sparse as f64 / 2000.0,
+            sum_clauses_dense as f64 / 2000.0,
+            sum_clauses_sparse as f64 / 2000.0,
+            sum_ns_dense as f64 / 2_000_000.0,
+            sum_ns_sparse as f64 / 2_000_000.0,
+            sum_solve_ns_dense as f64 / (total_queries as f64 * 1000.0),
+            sum_solve_ns_sparse as f64 / (total_queries as f64 * 1000.0),
+        );
+        eprintln!(
+            "[wave16_v13_bench] v13_b0(n_ev={}): vars({} -> {}) clauses({} -> {}) build_us({} -> {}) | v13_b2(n_ev={}): vars({} -> {}) clauses({} -> {}) build_us({} -> {}) | v13_14q_solve_us(dense={:.1} -> sparse={:.1}) | v13_batch32_avg(n_ev={:.1}): vars({:.1} -> {:.1}) clauses({:.1} -> {:.1}) build_us({:.1} -> {:.1}) rss_kib({:.1} -> {:.1})",
+            v0_sparse.n_ev,
+            v0_dense.nv,
+            v0_sparse.nv,
+            v0_dense.n_clauses,
+            v0_sparse.n_clauses,
+            v0_d_us,
+            v0_s_us,
+            v2_sparse.n_ev,
+            v2_dense.nv,
+            v2_sparse.nv,
+            v2_dense.n_clauses,
+            v2_sparse.n_clauses,
+            v2_d_us,
+            v2_s_us,
+            v13_solve_d_ns as f64 / (v13_queries.len() as f64 * 1000.0),
+            v13_solve_s_ns as f64 / (v13_queries.len() as f64 * 1000.0),
+            rss_avg_nev,
+            rss_d_vars,
+            rss_s_vars,
+            rss_d_clauses,
+            rss_s_clauses,
+            rss_d_us,
+            rss_s_us,
+            rss_d_kib,
+            rss_s_kib,
+        );
+        eprintln!(
+            "[wave16_lategame_bench] n_ev={lg_nev}: vars({lg_d_vars} -> {lg_s_vars}) clauses({lg_d_clauses} -> {lg_s_clauses}) build_us({lg_d_build_us:.1} -> {lg_s_build_us:.1}) solve_us({lg_d_solve_us:.1} -> {lg_s_solve_us:.1}) rss_kib({lg_d_rss_kib:.1} -> {lg_s_rss_kib:.1})"
+        );
+
+        assert_eq!(total_queries, 4000);
+        assert_eq!(
+            disagreements, 0,
+            "sparse vs dense TurnSat must have 0 SAT/UNSAT disagreements on 4,000 queries"
+        );
+        assert!(
+            sparse_witness_fail <= dense_witness_fail,
+            "sparse TurnSat verify failures ({sparse_witness_fail}) must not exceed dense ({dense_witness_fail})"
+        );
+        assert!(
+            sparse_witness_fail_non_sc <= dense_witness_fail_non_sc,
+            "non-SC sparse verify failures ({sparse_witness_fail_non_sc}) must not exceed dense ({dense_witness_fail_non_sc})"
+        );
+        assert_eq!(pure_queries, 1000);
+        assert_eq!(
+            pure_disagreements, 0,
+            "pure-unit sparse vs dense TurnSat must have 0 disagreements on 1,000 queries"
+        );
+        assert_eq!(
+            pure_sparse_fail, 0,
+            "every pure-unit sparse TurnSat witness must pass verify()"
+        );
+        assert_eq!(
+            v13_disagreements, 0,
+            "sparse vs dense TurnSat must have 0 disagreements on all 14 v13 dump queries"
+        );
+        assert_eq!(
+            v13_sparse_fail, 0,
+            "every sparse v13 witness must pass verify()"
+        );
+        assert!(
+            v0_sparse.n_clauses < v0_dense.n_clauses / 4,
+            "sparse TurnSat must drastically reduce clauses on late-game v13_b0"
+        );
+        assert!(
+            lg_s_clauses < lg_d_clauses / 4,
+            "sparse TurnSat must cut late-game n_ev={lg_nev} clauses by >4x"
+        );
     }
 }

@@ -88,6 +88,7 @@ use crate::lview::{
 use crate::map::{
     generate_random_map, pick_standard_map, DEFAULT_GRAVEYARD_BB, NUM_CELLS, STANDARD_MAPS,
 };
+use crate::sat::maybe_log_sat_cache_stats;
 use crate::spells::{MAX_SPELLS_WAVE, NUM_SPELLS, RDUR_CHANNELS, RSPELL_CHANNELS};
 use crate::steps::{
     exact_sat_fallback_count, finish_moves_fail_count, undec_reason_snapshot, Stage, StepState,
@@ -10334,6 +10335,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
             })
             .collect();
         let mut last = (Instant::now(), 0u64, 0u64, 0u64);
+        let mut last_sat_stats = Instant::now();
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
             let el = t0.elapsed().as_secs_f64();
@@ -10538,6 +10540,11 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                             "    disp_zone: midturn_other={} w5_unsafe={} b3_gate={} relaxed_sat={} refuted={} static_bypass={}",
                             dz[0], dz[1], dz[2], dz[3], dz[4], dz[5]
                         );
+                    }
+                    if last_sat_stats.elapsed().as_secs_f64() >= 60.0 || (stop.load(Relaxed) && done)
+                    {
+                        maybe_log_sat_cache_stats();
+                        last_sat_stats = Instant::now();
                     }
                 }
                 let rp: Vec<f64> = crate::lattice_ort::RUN_PROF
@@ -11300,6 +11307,7 @@ fn rooted_phase_with(
             })
             .collect();
         let mut last = Instant::now();
+        let mut last_sat_stats = Instant::now();
         loop {
             thread::sleep(Duration::from_millis(500));
             let done = hs.iter().all(|h| h.is_finished());
@@ -11322,6 +11330,10 @@ fn rooted_phase_with(
                     (c.expansions.load(Relaxed) - ex0) as f64 / el.max(1e-9),
                     (c.values.load(Relaxed) - va0) as f64 / el.max(1e-9),
                 );
+                if last_sat_stats.elapsed().as_secs_f64() >= 60.0 || done {
+                    maybe_log_sat_cache_stats();
+                    last_sat_stats = Instant::now();
+                }
             }
             if done {
                 break;
