@@ -3288,19 +3288,13 @@ fn lat_of(task: &Task, t1: u32) -> &Lattice {
 /// near the tail of the phase, remaining keys are split back into the pool carrying `trunk` so stealing
 /// workers reuse the computed Tier-1 trunk with zero duplicate trunk evals.
 type RootedKey = (Key, Option<CsNodeKey>, Option<PcbNodeKey>, Option<SpellNodeKey>);
-type RootedQueued = (
-    StepState,
-    Key,
-    Option<CsNodeKey>,
-    Option<PcbNodeKey>,
-    Option<SpellNodeKey>,
-    Stage,
-    Option<TurnSpec>,
-);
 
 struct RootedGroup {
     start: StepState,
     keys: Vec<RootedKey>,
+    /// Per-key stage tags captured at push time for stage-balanced rooted selection,
+    /// cleared once the group moves into [`RootedPool`].
+    stages: Vec<Stage>,
     trunk: Option<Trunk>,
     witness: Option<TurnSpec>,
 }
@@ -3533,7 +3527,7 @@ struct Worker<'a> {
     pool: Option<&'a Mutex<Vec<StepState>>>,
     /// The tier-2 phase's queue `(turn start, node key, node stage, optional TurnSpec witness)`,
     /// and when it stops starting searches.
-    rooted_q: Option<&'a Mutex<Vec<RootedQueued>>>,
+    rooted_q: Option<&'a Mutex<Vec<RootedGroup>>>,
     /// Grouped rooted pool (by turn start) used by `rooted_phase` for trunk + `T2Cache` locality
     /// and tail work-stealing.
     rooted_pool: Option<&'a RootedPool>,
@@ -5447,6 +5441,7 @@ impl Worker<'_> {
                                 pool.push_one(RootedGroup {
                                     start: lat.start.clone(),
                                     keys: take(group_keys),
+                                    stages: Vec::new(),
                                     trunk: lat.trunk.clone(),
                                     witness: *group_witness,
                                 });
@@ -5813,6 +5808,7 @@ impl Worker<'_> {
                     donated.push(RootedGroup {
                         start: start.clone(),
                         keys: vec![key],
+                        stages: Vec::new(),
                         trunk: trunk.clone(),
                         witness,
                     });
@@ -5852,8 +5848,26 @@ impl Worker<'_> {
             if self.deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
-            let Some((s, key, cs_key, pcb_key, spell_key, _stage, witness)) = q.lock().unwrap().pop()
-            else {
+            let popped = {
+                let mut gq = q.lock().unwrap();
+                loop {
+                    let Some(last) = gq.last_mut() else {
+                        break None;
+                    };
+                    let Some(rk) = last.keys.pop() else {
+                        gq.pop();
+                        continue;
+                    };
+                    let _ = last.stages.pop();
+                    if last.keys.is_empty() {
+                        let grp = gq.pop().expect("nonempty");
+                        break Some((grp.start, rk, grp.witness));
+                    } else {
+                        break Some((last.start.clone(), rk, last.witness));
+                    }
+                }
+            };
+            let Some((s, (key, cs_key, pcb_key, spell_key), witness)) = popped else {
                 return Ok(None);
             };
             let mut lat = self.make_rooted_lattice(s, None)?;
@@ -7278,6 +7292,11 @@ impl Worker<'_> {
     /// The stepwise turn ends at sink `at`: queue the rooted phase's nodes
     /// from its path and play it.
     fn pick_done(&mut self, t1: &mut Tier1, at: u32, trail: &[(u32, bool)]) -> Result<Next> {
+        t1.nodes[0]
+            .lattice
+            .as_mut()
+            .expect("the root's lattice")
+            .ensure_state(at);
         let lat = t1.nodes[0].lattice.as_ref().expect("the root's lattice");
         if let (true, Some(q)) = (self.cfg.rooted_frac > 0.0, self.rooted_q) {
             let f = self.cfg.rooted_frac;
@@ -7288,20 +7307,28 @@ impl Worker<'_> {
                 })
                 .map(|&(n, _)| n)
                 .collect();
-            let wit = Some(*lat.nodes[at as usize].state().done());
-            self.c.rooted_queued.fetch_add(nodes.len() as u64, Relaxed);
-            let mut q = q.lock().unwrap();
-            for n in nodes {
-                let nd = &lat.nodes[n as usize];
-                q.push((
-                    lat.start.clone(),
-                    nd.key,
-                    lat.node_cs_key(n),
-                    lat.node_pcb_key(n),
-                    lat.node_spell_key(n),
-                    nd.stage,
-                    wit,
-                ));
+            if !nodes.is_empty() {
+                let wit = Some(*lat.nodes[at as usize].state().done());
+                let mut keys = Vec::with_capacity(nodes.len());
+                let mut stages = Vec::with_capacity(nodes.len());
+                for n in nodes {
+                    let nd = &lat.nodes[n as usize];
+                    keys.push((
+                        nd.key,
+                        lat.node_cs_key(n),
+                        lat.node_pcb_key(n),
+                        lat.node_spell_key(n),
+                    ));
+                    stages.push(nd.stage);
+                }
+                self.c.rooted_queued.fetch_add(keys.len() as u64, Relaxed);
+                q.lock().unwrap().push(RootedGroup {
+                    start: lat.start.clone(),
+                    keys,
+                    stages,
+                    trunk: None,
+                    witness: wit,
+                });
             }
         }
         if let Some(c) = t1.nodes[0]
@@ -7364,6 +7391,7 @@ impl Worker<'_> {
         let cs_key = lat.node_cs_key(nodes[a]);
         let pcb_key = lat.node_pcb_key(nodes[a]);
         let spell_key = lat.node_spell_key(nodes[a]);
+        lat.ensure_state(target);
         let wit = Some(*lat.nodes[target as usize].state().done());
         if let (true, Some(q)) = (self.cfg.rooted_frac > 0.0, self.rooted_q) {
             let f = self.cfg.rooted_frac;
@@ -7375,19 +7403,27 @@ impl Worker<'_> {
                 })
                 .map(|(_, &n)| n)
                 .collect();
-            self.c.rooted_queued.fetch_add(rest.len() as u64, Relaxed);
-            let mut q = q.lock().unwrap();
-            for n in rest {
-                let nd = &lat.nodes[n as usize];
-                q.push((
-                    lat.start.clone(),
-                    nd.key,
-                    lat.node_cs_key(n),
-                    lat.node_pcb_key(n),
-                    lat.node_spell_key(n),
-                    nd.stage,
-                    wit,
-                ));
+            if !rest.is_empty() {
+                let mut keys = Vec::with_capacity(rest.len());
+                let mut stages = Vec::with_capacity(rest.len());
+                for n in rest {
+                    let nd = &lat.nodes[n as usize];
+                    keys.push((
+                        nd.key,
+                        lat.node_cs_key(n),
+                        lat.node_pcb_key(n),
+                        lat.node_spell_key(n),
+                    ));
+                    stages.push(nd.stage);
+                }
+                self.c.rooted_queued.fetch_add(keys.len() as u64, Relaxed);
+                q.lock().unwrap().push(RootedGroup {
+                    start: lat.start.clone(),
+                    keys,
+                    stages,
+                    trunk: None,
+                    witness: wit,
+                });
             }
         }
         // From scratch, as the rooted phase searches.
@@ -7708,27 +7744,27 @@ impl Worker<'_> {
     /// Must run BEFORE `t1.nodes[0].lattice.take()`.
     fn harvest_variations(
         &mut self,
-        t1: &Tier1,
+        t1: &mut Tier1,
         real_state: Option<&MinionsState>,
         pick: u32,
     ) {
         if self.var_buf.is_none() {
             return;
         }
-        let root = &t1.nodes[0];
-        if root.state.stage == Stage::PickNecro {
+        if t1.nodes[0].state.stage == Stage::PickNecro {
             return;
         }
-        let lat_opt = root.lattice.as_ref();
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
 
         // Helper: value of a T1 child from the child's mover perspective (clamped to [0, 1]).
-        let t1_child_val = |child_idx: u32| -> f32 {
-            let ch = &t1.nodes[child_idx as usize];
+        let t1_child_val = |t1_ref: &Tier1, child_idx: u32| -> f32 {
+            let ch = &t1_ref.nodes[child_idx as usize];
             let v = if ch.n > 0 && ch.ne() > 0.0 {
                 ch.q() as f32
             } else {
-                lat_opt
+                t1_ref.nodes[0]
+                    .lattice
+                    .as_ref()
                     .and_then(|l| l.nodes.get(ch.sink as usize))
                     .and_then(|nd| nd.value)
                     .map(|sv| edge_v(ch.same_side, f64::from(sv)) as f32)
@@ -7736,8 +7772,8 @@ impl Worker<'_> {
             };
             if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 }
         };
-        let t1_child_real = |child_idx: u32| -> MinionsState {
-            let ch = &t1.nodes[child_idx as usize];
+        let t1_child_real = |t1_ref: &Tier1, child_idx: u32| -> MinionsState {
+            let ch = &t1_ref.nodes[child_idx as usize];
             if let Some(real) = real_state {
                 Self::realize_onto_real(real, ch.state.done(), ch.special_turn.as_ref())
             } else {
@@ -7746,30 +7782,33 @@ impl Worker<'_> {
         };
 
         // 0. Chosen move (`source = 0`), unless `--var-no-chosen` or terminal.
-        let pick_node = &t1.nodes[pick as usize];
-        let pick_sink = pick_node.sink;
-        if !self.cfg.var_no_chosen
-            && pick_node.terminal.is_none()
-            && !pick_node.state.is_terminal()
-        {
-            let post_real = t1_child_real(pick);
-            if post_real.winner == 0 && !post_real.at_turn_cap() {
-                let bytes = Minions::encode_state(&post_real);
-                if seen.insert(bytes.clone()) {
-                    self.var_local.push(VarRec {
-                        state: bytes,
-                        turn: post_real.turn,
-                        value: t1_child_val(pick),
-                        source: VAR_SRC_CHOSEN,
-                    });
-                    self.c.var_chosen.fetch_add(1, Relaxed);
+        let pick_sink = {
+            let pick_node = &t1.nodes[pick as usize];
+            let ps = pick_node.sink;
+            if !self.cfg.var_no_chosen
+                && pick_node.terminal.is_none()
+                && !pick_node.state.is_terminal()
+            {
+                let post_real = t1_child_real(t1, pick);
+                if post_real.winner == 0 && !post_real.at_turn_cap() {
+                    let bytes = Minions::encode_state(&post_real);
+                    if seen.insert(bytes.clone()) {
+                        self.var_local.push(VarRec {
+                            state: bytes,
+                            turn: post_real.turn,
+                            value: t1_child_val(t1, pick),
+                            source: VAR_SRC_CHOSEN,
+                        });
+                        self.c.var_chosen.fetch_add(1, Relaxed);
+                    }
                 }
             }
-        }
+            ps
+        };
 
         // Determine how many random variations to harvest this turn (`floor + Bernoulli`).
-        let post_turn = root.state.base.turn.saturating_add(1);
-        if root.state.base.turn_cap > 0 && post_turn >= root.state.base.turn_cap {
+        let post_turn = t1.nodes[0].state.base.turn.saturating_add(1);
+        if t1.nodes[0].state.base.turn_cap > 0 && post_turn >= t1.nodes[0].state.base.turn_cap {
             return;
         }
         let mult = var_early_mult_at(post_turn, self.cfg.var_early_mult);
@@ -7782,7 +7821,7 @@ impl Worker<'_> {
         }
 
         // 1. Eligible T1 root children (non-terminal; exclude `pick` when chosen was saved).
-        let mut t1_cands: Vec<(u32, f64)> = root
+        let mut t1_cands: Vec<(u32, f64)> = t1.nodes[0]
             .children
             .iter()
             .copied()
@@ -7800,12 +7839,13 @@ impl Worker<'_> {
             .collect();
 
         // 2. Eligible T2 realized sinks from `t1.nodes[0].lattice` (both live `Kind::Sink`
-        //    and taken sinks under `--t2-take`, all of which have `flipped != start.flipped`,
-        //    never-evicted `StepState`, and evaluated `value`). Prefer real T2-descent sinks
-        //    (`lp_n > 0`) so `fast_mutant` sinks (`lp_n == 0` -> `sink_logp == 0.0`) never skew
-        //    softmax weights; fall back to `lp_n == 0` sinks only if no descent sinks exist.
+        //    and taken sinks under `--t2-take`, all of which have `flipped != start.flipped`
+        //    and evaluated `value`; evicted taken sinks are rebuilt lazily on pick via
+        //    `ensure_state`). Prefer real T2-descent sinks (`lp_n > 0`) so `fast_mutant` sinks
+        //    (`lp_n == 0` -> `sink_logp == 0.0`) never skew softmax weights; fall back to
+        //    `lp_n == 0` sinks only if no descent sinks exist.
         let mut t2_cands: Vec<(u32, f64, f32)> = Vec::new();
-        if let Some(lat) = lat_opt {
+        if let Some(lat) = t1.nodes[0].lattice.as_ref() {
             let start_flipped = lat.start.flipped;
             let mut descent_sinks: Vec<(u32, f64, f32)> = Vec::new();
             let mut other_sinks: Vec<(u32, f64, f32)> = Vec::new();
@@ -7822,9 +7862,11 @@ impl Worker<'_> {
                 if !sv.is_finite() {
                     continue;
                 }
-                let st = nd.state();
-                if st.is_terminal() || st.base.winner != 0 || st.base.at_turn_cap() {
-                    continue;
+                if nd.has_state() {
+                    let st = nd.state();
+                    if st.is_terminal() || st.base.winner != 0 || st.base.at_turn_cap() {
+                        continue;
+                    }
                 }
                 let val = (1.0 - sv).clamp(0.0, 1.0);
                 if nd.lp_n > 0 {
@@ -7870,14 +7912,14 @@ impl Worker<'_> {
                         &mut self.var_rng,
                     );
                     let (child_idx, _) = t1_cands.swap_remove(j);
-                    let post_real = t1_child_real(child_idx);
+                    let post_real = t1_child_real(t1, child_idx);
                     if post_real.winner == 0 && !post_real.at_turn_cap() {
                         let bytes = Minions::encode_state(&post_real);
                         if seen.insert(bytes.clone()) {
                             self.var_local.push(VarRec {
                                 state: bytes,
                                 turn: post_real.turn,
-                                value: t1_child_val(child_idx),
+                                value: t1_child_val(t1, child_idx),
                                 source: VAR_SRC_T1,
                             });
                             self.c.var_t1.fetch_add(1, Relaxed);
@@ -7888,7 +7930,7 @@ impl Worker<'_> {
                 }
             }
             if !emitted && !t2_cands.is_empty() {
-                if let Some(lat) = lat_opt {
+                if let Some(lat) = t1.nodes[0].lattice.as_mut() {
                     while !t2_cands.is_empty() {
                         let max_lp = t2_cands
                             .iter()
@@ -7913,14 +7955,15 @@ impl Worker<'_> {
                             &mut self.var_rng,
                         );
                         let (sink_idx, _, val) = t2_cands.swap_remove(j);
+                        lat.ensure_state(sink_idx);
+                        let st = lat.nodes[sink_idx as usize].state();
+                        if st.is_terminal() || st.base.winner != 0 || st.base.at_turn_cap() {
+                            continue;
+                        }
                         let post_real = if let Some(real) = real_state {
-                            Self::realize_onto_real(
-                                real,
-                                lat.nodes[sink_idx as usize].state().done(),
-                                None,
-                            )
+                            Self::realize_onto_real(real, st.done(), None)
                         } else {
-                            lat.nodes[sink_idx as usize].state().real_base()
+                            st.real_base()
                         };
                         if post_real.winner == 0 && !post_real.at_turn_cap() {
                             let bytes = Minions::encode_state(&post_real);
@@ -7950,14 +7993,14 @@ impl Worker<'_> {
                         &mut self.var_rng,
                     );
                     let (child_idx, _) = t1_cands.swap_remove(j);
-                    let post_real = t1_child_real(child_idx);
+                    let post_real = t1_child_real(t1, child_idx);
                     if post_real.winner == 0 && !post_real.at_turn_cap() {
                         let bytes = Minions::encode_state(&post_real);
                         if seen.insert(bytes.clone()) {
                             self.var_local.push(VarRec {
                                 state: bytes,
                                 turn: post_real.turn,
-                                value: t1_child_val(child_idx),
+                                value: t1_child_val(t1, child_idx),
                                 source: VAR_SRC_T1,
                             });
                             self.c.var_t1.fetch_add(1, Relaxed);
@@ -8161,20 +8204,29 @@ impl Worker<'_> {
                             if lat.start.stage != Stage::PickNecro {
                                 nodes.retain(|_| self.rng.gen::<f64>() < f);
                             }
-                            let wit = Some(*lat.nodes[target as usize].state().done());
-                            self.c.rooted_queued.fetch_add(nodes.len() as u64, Relaxed);
-                            let mut q = q.lock().unwrap();
-                            for n in nodes {
-                                let nd = &lat.nodes[n as usize];
-                                q.push((
-                                    lat.start.clone(),
-                                    nd.key,
-                                    lat.node_cs_key(n),
-                                    lat.node_pcb_key(n),
-                                    lat.node_spell_key(n),
-                                    nd.stage,
-                                    wit,
-                                ));
+                            if !nodes.is_empty() {
+                                lat.ensure_state(target);
+                                let wit = Some(*lat.nodes[target as usize].state().done());
+                                let mut keys = Vec::with_capacity(nodes.len());
+                                let mut stages = Vec::with_capacity(nodes.len());
+                                for n in nodes {
+                                    let nd = &lat.nodes[n as usize];
+                                    keys.push((
+                                        nd.key,
+                                        lat.node_cs_key(n),
+                                        lat.node_pcb_key(n),
+                                        lat.node_spell_key(n),
+                                    ));
+                                    stages.push(nd.stage);
+                                }
+                                self.c.rooted_queued.fetch_add(keys.len() as u64, Relaxed);
+                                q.lock().unwrap().push(RootedGroup {
+                                    start: lat.start.clone(),
+                                    keys,
+                                    stages,
+                                    trunk: None,
+                                    witness: wit,
+                                });
                             }
                         }
                     }
@@ -10314,7 +10366,7 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
         cfg.carryover_out.as_ref().map(|_| Mutex::new(Vec::new()));
     let carryover_out_ref = carryover_out.as_ref();
     let pool = &pool;
-    let rooted_q: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
+    let rooted_q: Mutex<Vec<RootedGroup>> = Mutex::new(Vec::new());
     let rooted_q = &rooted_q;
     let stop = Arc::new(AtomicBool::new(false));
     let t0 = Instant::now();
@@ -11206,7 +11258,7 @@ fn rooted_phase(
     lview_v2: bool,
     eval: Arc<dyn LatticeEval>,
     c: &GenCounters,
-    q: &Mutex<Vec<RootedQueued>>,
+    q: &Mutex<Vec<RootedGroup>>,
     t1_dir: &Path,
     t2_dir: &Path,
 ) -> Result<()> {
@@ -11221,37 +11273,44 @@ fn rooted_phase_with(
     arb_data: bool,
     eval: Arc<dyn LatticeEval>,
     c: &GenCounters,
-    q: &Mutex<Vec<RootedQueued>>,
+    q: &Mutex<Vec<RootedGroup>>,
     t1_dir: &Path,
     t2_dir: &Path,
 ) -> Result<()> {
     let (n, groups_vec) = {
-        let mut raw = q.lock().unwrap();
-        raw.shuffle(&mut ChaCha8Rng::seed_from_u64(cfg.seed ^ 0x7007));
-        let mut v: Vec<(StepState, RootedKey, Option<TurnSpec>)> = if cfg.rooted_per_t1 > 0.0 {
+        let raw_groups = take(&mut *q.lock().unwrap());
+        let mut handles: Vec<(usize, usize, Stage)> = Vec::new();
+        for (gi, g) in raw_groups.iter().enumerate() {
+            for ki in 0..g.keys.len() {
+                let st = g.stages.get(ki).copied().unwrap_or(g.start.stage);
+                handles.push((gi, ki, st));
+            }
+        }
+        handles.shuffle(&mut ChaCha8Rng::seed_from_u64(cfg.seed ^ 0x7007));
+        let selected_handles: Vec<(usize, usize)> = if cfg.rooted_per_t1 > 0.0 {
             let t1 = c.t1_records.load(Relaxed);
             let want = (cfg.rooted_per_t1 * t1 as f64).round() as usize;
-            let queued_len = raw.len();
+            let queued_len = handles.len();
             if cfg.rooted_stage_balance {
-                let items: Vec<((StepState, RootedKey, Option<TurnSpec>), Stage)> = raw
-                    .drain(..)
-                    .map(|(s, k, ck, pk, sk, st, wit)| ((s, (k, ck, pk, sk), wit), st))
+                let items: Vec<((usize, usize), Stage)> = handles
+                    .into_iter()
+                    .map(|(gi, ki, st)| ((gi, ki), st))
                     .collect();
-                let (selected, take, avail) = select_stage_balanced_6(items, want);
+                let (selected, take_cnt, avail) = select_stage_balanced_6(items, want);
                 eprintln!(
                     "  tier-2 phase: target {want} nodes ({} per tier-1 record x {t1}) of {queued_len} queued [stage-balanced: fates {}/{}, moves {}/{}, spawns {}/{}, end_dur {}/{}, settle {}/{}, combat_sp {}/{}]",
                     cfg.rooted_per_t1,
-                    take[0],
+                    take_cnt[0],
                     avail[0],
-                    take[1],
+                    take_cnt[1],
                     avail[1],
-                    take[2],
+                    take_cnt[2],
                     avail[2],
-                    take[3],
+                    take_cnt[3],
                     avail[3],
-                    take[4],
+                    take_cnt[4],
                     avail[4],
-                    take[5],
+                    take_cnt[5],
                     avail[5],
                 );
                 selected
@@ -11260,62 +11319,84 @@ fn rooted_phase_with(
                     "  tier-2 phase: target {want} nodes ({} per tier-1 record x {t1}) of {queued_len} queued",
                     cfg.rooted_per_t1,
                 );
-                let mut pn_first: Vec<RootedQueued> = Vec::new();
-                let mut rest_q: Vec<RootedQueued> = Vec::new();
-                for item in raw.drain(..) {
-                    if item.5 == Stage::PickNecro {
-                        pn_first.push(item);
+                let mut pn_first: Vec<(usize, usize)> = Vec::new();
+                let mut rest_q: Vec<(usize, usize)> = Vec::new();
+                for (gi, ki, st) in handles {
+                    if st == Stage::PickNecro {
+                        pn_first.push((gi, ki));
                     } else {
-                        rest_q.push(item);
+                        rest_q.push((gi, ki));
                     }
                 }
                 pn_first.extend(rest_q);
                 pn_first.truncate(want);
                 pn_first
-                    .into_iter()
-                    .map(|(s, k, ck, pk, sk, _, wit)| (s, (k, ck, pk, sk), wit))
-                    .collect()
             }
         } else {
-            raw.drain(..)
-                .map(|(s, k, ck, pk, sk, _, wit)| (s, (k, ck, pk, sk), wit))
-                .collect()
+            handles.into_iter().map(|(gi, ki, _)| (gi, ki)).collect()
         };
-        raw.shrink_to_fit();
-        drop(raw);
+        let total = selected_handles.len();
+        let mut sel_by_group: Vec<Vec<usize>> = vec![Vec::new(); raw_groups.len()];
+        for (gi, ki) in selected_handles {
+            sel_by_group[gi].push(ki);
+        }
+        let mut surviving: Vec<RootedGroup> = Vec::new();
+        for (grp, mut sel) in raw_groups.into_iter().zip(sel_by_group.into_iter()) {
+            if sel.is_empty() {
+                continue;
+            }
+            let keys = if sel.len() == grp.keys.len() {
+                grp.keys
+            } else {
+                sel.sort_unstable();
+                let mut out = Vec::with_capacity(sel.len());
+                let mut cur = 0usize;
+                for (ki, k) in grp.keys.into_iter().enumerate() {
+                    if cur < sel.len() && sel[cur] == ki {
+                        out.push(k);
+                        cur += 1;
+                    }
+                }
+                out
+            };
+            surviving.push(RootedGroup {
+                start: grp.start,
+                keys,
+                stages: Vec::new(),
+                trunk: grp.trunk,
+                witness: grp.witness,
+            });
+        }
         // Group searches sharing the same turn start together (in deterministic random start order)
         // so each worker slot runs a turn start's nodes sequentially: reusing `lat.trunk` across all
         // searches of that turn start and keeping `T2Cache` entries hot without concurrent miss races.
         let hasher = FixedState::with_seed(cfg.seed);
-        v.sort_by_cached_key(|(s, _, _)| {
-            let bk = s.base.key();
+        surviving.sort_by_cached_key(|g| {
+            let bk = g.start.base.key();
             let mut h = hasher.build_hasher();
             bk.hash(&mut h);
-            s.flipped.hash(&mut h);
-            s.salt.hash(&mut h);
-            (h.finish(), bk, s.flipped, s.salt)
+            g.start.flipped.hash(&mut h);
+            g.start.salt.hash(&mut h);
+            (h.finish(), bk, g.start.flipped, g.start.salt)
         });
-        let total = v.len();
-        let mut groups: Vec<RootedGroup> = Vec::new();
-        for (s, key, wit) in v.drain(..) {
+        let mut groups: Vec<RootedGroup> = Vec::with_capacity(surviving.len());
+        for grp in surviving {
             let same = groups.last().is_some_and(|g| {
-                g.start.flipped == s.flipped
-                    && g.start.salt == s.salt
-                    && g.start.base.key() == s.base.key()
+                g.start.flipped == grp.start.flipped
+                    && g.start.salt == grp.start.salt
+                    && g.start.base.key() == grp.start.base.key()
             });
             if same {
-                let grp = groups.last_mut().expect("nonempty");
-                grp.keys.push(key);
-                if grp.witness.is_none() {
-                    grp.witness = wit;
+                let dst = groups.last_mut().expect("nonempty");
+                dst.keys.extend(grp.keys);
+                if dst.witness.is_none() {
+                    dst.witness = grp.witness;
+                }
+                if dst.trunk.is_none() {
+                    dst.trunk = grp.trunk;
                 }
             } else {
-                groups.push(RootedGroup {
-                    start: s,
-                    keys: vec![key],
-                    trunk: None,
-                    witness: wit,
-                });
+                groups.push(grp);
             }
         }
         // Shallowest keys popped first (highest commitment count at front, lowest at back for `.pop()`)
@@ -11588,7 +11669,7 @@ mod tests {
         save_mvar, save_pool, select_stage_balanced, t1_batch_should_send, t1_quota_progress,
         terminal_winner_turn, var_early_mult_at, var_pool_quotas, CarriedGame, CarryoverMeta,
         ChunkWriter, DecidedState, EvenBidScreen, GenConfig, GenCounters, NecroMixRegime, Next,
-        Req, RootedGroup, RootedKeysGuard, RootedPhaseGroups, RootedPool, RootedQueued, Task,
+        Req, RootedGroup, RootedKeysGuard, RootedPhaseGroups, RootedPool, Task,
         VarPoolConfig, VarRec, Worker, WorkerAbortGuard, ARB_BIN_VERSION,
         CARRYOVER_FLAG_ARB_ROSTER, CARRYOVER_MAGIC,
         CARRYOVER_VERSION, DEFAULT_NECRO_MIX, DEFAULT_ROSTER_MIX, E_REC_BYTES, E_REC_BYTES_S16,
@@ -12049,15 +12130,13 @@ mod tests {
         create_dir_all(&t2_dir).unwrap();
         let c = GenCounters::default();
         let start = StepState::begin(&MinionsState::with_bid(3), 77);
-        let q = Mutex::new(vec![(
-            start.clone(),
-            Key::default(),
-            None,
-            None,
-            None,
-            start.stage,
-            None,
-        )]);
+        let q = Mutex::new(vec![RootedGroup {
+            start: start.clone(),
+            keys: vec![(Key::default(), None, None, None)],
+            stages: vec![start.stage],
+            trunk: None,
+            witness: None,
+        }]);
         let mut wk = make_worker(&cfg, 3, true, 0, &t1_dir, &t2_dir, &c);
         wk.rooted_q = Some(&q);
         match wk.next_rooted().unwrap().expect("queued root") {
@@ -12131,6 +12210,7 @@ mod tests {
             vec![RootedGroup {
                 start: start.clone(),
                 keys: vec![(Key::default(), None, None, None); 4],
+                stages: Vec::new(),
                 trunk: None,
                 witness: None,
             }],
@@ -12259,7 +12339,13 @@ mod tests {
 
         let start = StepState::begin(&MinionsState::with_bid(3), 91);
         let stage = start.stage;
-        let q = Mutex::new(vec![(start, Key::default(), None, None, None, stage, None); 6]);
+        let q = Mutex::new(vec![RootedGroup {
+            start,
+            keys: vec![(Key::default(), None, None, None); 6],
+            stages: vec![stage; 6],
+            trunk: None,
+            witness: None,
+        }]);
         let eval = Arc::new(TrunkReuseEval {
             trunk: Arc::from([f16::from_f32(0.5); 8]),
             missing_trunk: AtomicUsize::new(0),
@@ -12291,6 +12377,7 @@ mod tests {
             vec![RootedGroup {
                 start: start.clone(),
                 keys: dummy_keys.clone(),
+                stages: Vec::new(),
                 trunk: None,
                 witness: None,
             }],
@@ -12367,7 +12454,13 @@ mod tests {
         let stage = start.stage;
         // Single turn-start group of 8 keys so 1 worker pops the entire group (`q_len == 0`,
         // holding 7 undonated `group_keys`) while the peer worker waits on `pool.left() > 0`.
-        let q = Mutex::new(vec![(start, Key::default(), None, None, None, stage, None); 8]);
+        let q = Mutex::new(vec![RootedGroup {
+            start,
+            keys: vec![(Key::default(), None, None, None); 8],
+            stages: vec![stage; 8],
+            trunk: None,
+            witness: None,
+        }]);
         let eval = Arc::new(FailAfterOneEval {
             calls: AtomicUsize::new(0),
         });
@@ -12792,7 +12885,7 @@ mod tests {
         create_dir_all(&t2_dir).unwrap();
         fs::create_dir_all(cfg.out.join("t1e")).unwrap();
 
-        let rooted_q: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
+        let rooted_q: Mutex<Vec<RootedGroup>> = Mutex::new(Vec::new());
         let c = GenCounters::default();
         let mut wk = make_worker(&cfg, 9, false, 0, &t1_dir, &t2_dir, &c);
         wk.rooted_q = Some(&rooted_q);
@@ -14777,7 +14870,7 @@ mod tests {
         fs::create_dir_all(cfg_dec.out.join("t2")).unwrap();
         fs::create_dir_all(cfg_dec.out.join("t1e")).unwrap();
         let c_dec = GenCounters::default();
-        let rq_dec: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
+        let rq_dec: Mutex<Vec<RootedGroup>> = Mutex::new(Vec::new());
         let mut wk_dec = make_worker(
             &cfg_dec,
             3,
@@ -14862,7 +14955,7 @@ mod tests {
             fs::create_dir_all(cfg_g.out.join("t2")).unwrap();
             fs::create_dir_all(cfg_g.out.join("t1e")).unwrap();
             let c_g = GenCounters::default();
-            let rq_g: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
+            let rq_g: Mutex<Vec<RootedGroup>> = Mutex::new(Vec::new());
             cfg_g.seed = 500 + seed;
             let mut wk_g = make_worker(
                 &cfg_g,
@@ -14915,7 +15008,7 @@ mod tests {
         fs::create_dir_all(cfg_cmp.out.join("t2")).unwrap();
         fs::create_dir_all(cfg_cmp.out.join("t1e")).unwrap();
         let c_cmp = GenCounters::default();
-        let rq_cmp: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
+        let rq_cmp: Mutex<Vec<RootedGroup>> = Mutex::new(Vec::new());
         let mut wk_cmp = make_worker(
             &cfg_cmp,
             3,
@@ -15149,7 +15242,7 @@ mod tests {
             fs::create_dir_all(cfg.out.join("t1")).unwrap();
             fs::create_dir_all(cfg.out.join("t2")).unwrap();
             let c = GenCounters::default();
-            let rq: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
+            let rq: Mutex<Vec<RootedGroup>> = Mutex::new(Vec::new());
             let mut wk = make_worker(
                 &cfg,
                 3,
@@ -15198,7 +15291,7 @@ mod tests {
         fs::create_dir_all(cfg.out.join("t1")).unwrap();
         fs::create_dir_all(cfg.out.join("t2")).unwrap();
         let c = GenCounters::default();
-        let rq: Mutex<Vec<RootedQueued>> = Mutex::new(Vec::new());
+        let rq: Mutex<Vec<RootedGroup>> = Mutex::new(Vec::new());
         let mut wk = make_worker(&cfg, 3, false, 0, &cfg.out.join("t1"), &cfg.out.join("t2"), &c);
         wk.rooted_q = Some(&rq);
         let mut t1 = Tier1::new(StepState::begin(&pos_early, 73), wk.t1_params());
@@ -18988,6 +19081,72 @@ mod tests {
             (36 - 22) * 4,
             "s36 vs s22 MSTA pending byte delta must be +56B (14 f32 scalars)"
         );
+    }
+
+    #[test]
+    fn wave22_rooted_group_push_time_and_evicted_sink_ensure_state() {
+        let dir = tempdir().unwrap();
+        let mut cfg = base_cfg(dir.path().to_path_buf());
+        cfg.n1 = 12;
+        cfg.inflight1 = 1;
+        cfg.rooted_frac = 1.0;
+        cfg.rooted_per_t1 = 1.0;
+        cfg.rooted_stage_balance = true;
+        cfg.rooted.n = 4;
+        cfg.rooted.min_per_kid = 1;
+        cfg.rooted.inflight = 1;
+        cfg.t1.t2_take = true;
+        cfg.t1.pw_c = 4.0;
+        let t1_dir = cfg.out.join("t1");
+        let t2_dir = cfg.out.join("t2");
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
+
+        let rooted_q: Mutex<Vec<RootedGroup>> = Mutex::new(Vec::new());
+        let c = GenCounters::default();
+        let mut wk = make_worker(&cfg, 3, false, 0, &t1_dir, &t2_dir, &c);
+        wk.rooted_q = Some(&rooted_q);
+        wk.draining = true;
+
+        let pos = MinionsState::with_bid(3);
+        let start = StepState::begin(&pos, 2209);
+        let mut t1 = Tier1::new(start, cfg.t1.clone());
+        t1.run(&HashLatticeEval, cfg.n1).unwrap();
+        let _ = wk.finish_turn(&mut t1, true).unwrap();
+
+        let (n_groups, n_keys) = {
+            let gq = rooted_q.lock().unwrap();
+            let total_keys: usize = gq.iter().map(|g| g.keys.len()).sum();
+            for g in gq.iter() {
+                assert_eq!(g.keys.len(), g.stages.len());
+                assert!(g.witness.is_some());
+            }
+            (gq.len(), total_keys)
+        };
+        assert_eq!(
+            n_groups, 1,
+            "one turn must push exactly 1 RootedGroup sharing 1 StepState + witness"
+        );
+        assert!(n_keys >= 1, "expected at least 1 queued path key");
+        assert_eq!(c.rooted_queued.load(Relaxed), n_keys as u64);
+
+        // Run rooted_phase directly on the pushed RootedGroup queue to verify
+        // stage-balanced selection + grouping + search complete cleanly.
+        c.t1_records.store(n_keys as u64, Relaxed);
+        rooted_phase(
+            &cfg,
+            3,
+            false,
+            Arc::new(HashLatticeEval),
+            &c,
+            &rooted_q,
+            &t1_dir,
+            &t2_dir,
+        )
+        .unwrap();
+        assert!(rooted_q.lock().unwrap().is_empty());
+        assert_eq!(c.rooted_errors.load(Relaxed), 0);
+        assert!(c.t2_records.load(Relaxed) >= 1);
     }
 }
 

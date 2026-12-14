@@ -4011,6 +4011,51 @@ impl Drop for Stats {
     }
 }
 
+/// Default root `post_cache` / `fc_post_cache` cap.
+const ROOT_POST_CACHE_CAP: usize = 512;
+/// Interior `post_cache` / `fc_post_cache` cap (applied when `post_cache_cap <= 128`).
+const INTERIOR_POST_CACHE_CAP: usize = 32;
+/// Maximum active `scache` entries retained per lattice (FIFO/clock eviction, sparing root `0`).
+const SCACHE_CAP: usize = 256;
+
+/// Compact inline-1/2 + overflow bucket for joint-stage deduplication indices
+/// (`cs_index`, `pcb_index`, `spell_index`), avoiding a 24B `Vec` + heap allocation
+/// on singleton/pair buckets (`size_of::<SmallIds>() == 16`).
+#[derive(Clone, Debug)]
+enum SmallIds {
+    One(u32),
+    Two([u32; 2]),
+    Many(Box<Vec<u32>>),
+}
+
+impl SmallIds {
+    #[inline]
+    fn push(&mut self, id: u32) {
+        match self {
+            SmallIds::One(a) => *self = SmallIds::Two([*a, id]),
+            SmallIds::Two([a, b]) => *self = SmallIds::Many(Box::new(vec![*a, *b, id])),
+            SmallIds::Many(v) => v.push(id),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            SmallIds::One(a) => from_ref(a),
+            SmallIds::Two(ab) => ab,
+            SmallIds::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            SmallIds::One(_) | SmallIds::Two(_) => 0,
+            SmallIds::Many(v) => size_of::<Vec<u32>>() + v.capacity() * size_of::<u32>(),
+        }
+    }
+}
+
 pub struct Lattice {
     /// The turn's start as it was begun (the tier-1 position).
     pub start: StepState,
@@ -4027,7 +4072,7 @@ pub struct Lattice {
     /// Reverse interning map for `cs_keys`.
     cs_intern: HashMap<CsNodeKey, u16, FxBuild>,
     /// Deduplication index for `Stage::CombatSpells` and post-CS `Stage::Spawns` (`cs_id != 0`).
-    cs_index: HashMap<(u64, u16), Vec<u32>, FxBuild>,
+    cs_index: HashMap<(u64, u16), SmallIds, FxBuild>,
     /// Touched `CombatSpells`/descendant node IDs grouped by `key.prefix(n_fm).hash64()` (`#1618 M6`),
     /// paired with a per-bucket mutation epoch for O(1) `scache` validation.
     cs_touched_by_core: HashMap<u64, (u64, Vec<u32>), FxBuild>,
@@ -4036,7 +4081,7 @@ pub struct Lattice {
     /// Per-node index into `pcb_keys` (`NONE` if absent), lazily grown so non-PCB lattices pay 0 bytes.
     pcb_key_id: Vec<u32>,
     /// Deduplication index for `Stage::PostCombatBoard` inner nodes keyed by `(fc_key.hash64(), pcb_key.hash64(), cs_id)`.
-    pcb_index: HashMap<(u64, u64, u16), Vec<u32>, FxBuild>,
+    pcb_index: HashMap<(u64, u64, u16), SmallIds, FxBuild>,
     /// Touched PCB-keyed node IDs grouped by `(fc_key.hash64(), cs_id)`, paired with per-bucket epoch.
     pcb_touched_by_core: HashMap<(u64, u16), (u64, Vec<u32>), FxBuild>,
     /// Per-node strictly proven partial-infeasible (`PcbFeasVerdict::Infeasible`, `is_complete == false`,
@@ -4057,7 +4102,7 @@ pub struct Lattice {
     /// Per-node index into `spell_keys` (`NONE` if absent), lazily grown so non-spell lattices pay 0 bytes.
     spell_key_id: Vec<u32>,
     /// Deduplication index keyed by `(board_hash, spell_key.hash64())` -> node IDs.
-    spell_index: HashMap<(u64, u64), Vec<u32>, FxBuild>,
+    spell_index: HashMap<(u64, u64), SmallIds, FxBuild>,
     /// Touched spell-keyed node IDs grouped by `board_hash` (`<= 30` nodes/board, `W3` + `#1575 §2.5`),
     /// paired with a per-bucket mutation epoch for O(1) `scache` validation.
     spell_touched_by_board: HashMap<u64, (u64, Vec<u32>), FxBuild>,
@@ -4336,8 +4381,10 @@ pub struct Lattice {
     /// [`Tag::Kill`] entries' atoms: own (n, w, ret n, ret w, virtual
     /// losses) and expansion mass (kid n, kid w), all to subtract.
     dsnap: Vec<[f64; 7]>,
-    /// Dense per-node stats caches indexed by `LNode::scache_idx`.
+    /// Dense per-node stats caches indexed by `LNode::scache_idx` (bounded at `SCACHE_CAP`).
     scache: Vec<StatsCache>,
+    /// FIFO/clock eviction cursor into `scache`.
+    scache_hand: usize,
     /// Highest `dlog` length read by any `scache` entry since the last log clear.
     scache_max_pos: usize,
     /// Cached `attack_part_fast` post-attack states keyed by fate+move subkey hash
@@ -4391,7 +4438,7 @@ pub struct Lattice {
     sink_trunks_root: Option<bool>,
     /// Optional per-lattice override of [`sink_trunks_mode`] (for unit tests / explicit control).
     sink_trunks_override: Option<SinkTrunks>,
-    /// Maximum entries in `post_cache` / `fc_post_cache` (default 4096; reduced on interior lattices).
+    /// Maximum entries in `post_cache` / `fc_post_cache` (default 512; interior capped at 32).
     pub post_cache_cap: usize,
     /// Every node's lists (kids, witness exceptions, parents): freed with the lattice. Declared last, so it is
     /// dropped after the nodes that point into it.
@@ -7219,11 +7266,11 @@ impl Drop for Lattice {
 }
 
 /// The largest node slab [`LAT_POOL`] keeps.
-const NODE_POOL_BYTES: usize = 32 << 20;
+const NODE_POOL_BYTES: usize = 4 << 20;
 /// The largest bump arena [`LAT_POOL`] keeps (retains warm chunks without hoarding RSS).
 const ARENA_POOL_BYTES: usize = 4 << 20;
 /// (2026-11-17) The largest of each other vector [`LAT_POOL`] keeps.
-const LAT_POOL_BYTES: usize = 8 << 20;
+const LAT_POOL_BYTES: usize = 1 << 20;
 
 /// (2026-11-17) A dropped lattice's emptied large vectors (capacity kept), for the thread's next [`Lattice::new`].
 #[derive(Default)]
@@ -7578,6 +7625,7 @@ impl Lattice {
             kdeath: HashMap::default(),
             dsnap: Vec::new(),
             scache: Vec::new(),
+            scache_hand: 0,
             scache_max_pos: 0,
             post_cache: HashMap::default(),
             fc_post_cache: HashMap::default(),
@@ -7597,7 +7645,7 @@ impl Lattice {
             sink_world_pos_keys: HashMap::default(),
             sink_trunks_root: None,
             sink_trunks_override: None,
-            post_cache_cap: 4096,
+            post_cache_cap: ROOT_POST_CACHE_CAP,
         };
         if start.is_terminal() {
             l.terminal = Some(start.terminal_value());
@@ -7924,7 +7972,7 @@ impl Lattice {
         if let Some(sk) = sk_opt {
             let bh = Self::board_hash_of(key, pk_opt, cs_id);
             let bucket = self.spell_index.get(&(bh, sk.hash64()))?;
-            bucket.iter().copied().find(|&id| {
+            bucket.as_slice().iter().copied().find(|&id| {
                 let nd = &self.nodes[id as usize];
                 nd.key == *key
                     && nd.cs_id == cs_id
@@ -7933,7 +7981,7 @@ impl Lattice {
             })
         } else if let Some(pk) = pk_opt {
             let bucket = self.pcb_index.get(&(key.hash64(), pk.hash64(), cs_id))?;
-            bucket.iter().copied().find(|&id| {
+            bucket.as_slice().iter().copied().find(|&id| {
                 let nd = &self.nodes[id as usize];
                 nd.key == *key
                     && nd.cs_id == cs_id
@@ -7942,7 +7990,7 @@ impl Lattice {
             })
         } else if cs_id != 0 {
             let bucket = self.cs_index.get(&(key.hash64(), cs_id))?;
-            bucket.iter().copied().find(|&id| {
+            bucket.as_slice().iter().copied().find(|&id| {
                 let nd = &self.nodes[id as usize];
                 nd.key == *key
                     && nd.cs_id == cs_id
@@ -7983,18 +8031,18 @@ impl Lattice {
             let bh = Self::board_hash_of(&key, pk_opt.as_ref(), cs_id);
             self.spell_index
                 .entry((bh, sk.hash64()))
-                .or_default()
-                .push(id);
+                .and_modify(|b| b.push(id))
+                .or_insert(SmallIds::One(id));
         } else if let Some(pk) = pk_opt {
             self.pcb_index
                 .entry((key.hash64(), pk.hash64(), cs_id))
-                .or_default()
-                .push(id);
+                .and_modify(|b| b.push(id))
+                .or_insert(SmallIds::One(id));
         } else if cs_id != 0 {
             self.cs_index
                 .entry((key.hash64(), cs_id))
-                .or_default()
-                .push(id);
+                .and_modify(|b| b.push(id))
+                .or_insert(SmallIds::One(id));
         } else {
             self.index.insert(&self.nodes, key, id);
         }
@@ -8492,7 +8540,7 @@ impl Lattice {
     /// (`wit_set`), which is kept aside. True: dropped.
     fn evict_state(&mut self, n: u32) -> bool {
         let nd = &self.nodes[n as usize];
-        if n == 0 || nd.parents.is_empty() || nd.busy || nd.pinned() {
+        if n == 0 || nd.parents.is_empty() || nd.busy || nd.pinned() || nd.prep_wait {
             return false;
         }
         let Some(st) = &nd.st else {
@@ -8552,11 +8600,11 @@ impl Lattice {
         let lo = if lvl == 2 { 1 } else { self.evict_from.max(1) };
         for n in lo..len {
             let nd = &self.nodes[n as usize];
-            // A complete turn keeps its state while it may still be read by Tier 1;
-            // dead unreturned sinks (`lp_n == 0 && value.is_none()`, e.g. `TAKE_ON_ARRIVAL`)
-            // were never handed to Tier 1 and are safe to evict.
+            // A live turn sink keeps its state while it may still be read by Tier 1;
+            // any `Kind::Dead` sink (unreturned or already taken) is safe to evict,
+            // since readers call `ensure_state` before inspecting a dead sink's state.
             let turn = is_turn_sink_parts(self.start.stage, self.start.flipped, nd.stage, nd.flipped);
-            let evict_turn = turn && nd.kind == Kind::Dead && nd.lp_n == 0 && nd.value.is_none();
+            let evict_turn = turn && nd.kind == Kind::Dead;
             let ok = nd.st.is_some()
                 && (!turn || evict_turn)
                 && match nd.kind {
@@ -8613,6 +8661,7 @@ impl Lattice {
                 self.nodes[c.node as usize].scache_idx = NONE;
             }
             self.scache = Vec::new();
+            self.scache_hand = 0;
         }
         if !self.dlog.is_empty() || self.dlog.capacity() > 0 {
             self.dseq0 += self.dlog.len() as u64;
@@ -8671,8 +8720,7 @@ impl Lattice {
                     nd.stage,
                     nd.flipped,
                 );
-                let evict_turn =
-                    turn && nd.kind == Kind::Dead && nd.lp_n == 0 && nd.value.is_none();
+                let evict_turn = turn && nd.kind == Kind::Dead;
                 if nd.st.is_some()
                     && (!turn || evict_turn)
                     && !nd.busy
@@ -12065,7 +12113,6 @@ impl Lattice {
                 for &(p, ki) in &self.nodes[n as usize].parents {
                     let pn = &self.nodes[p as usize];
                     if pn.stage == Stage::PostCombatBoard
-                        && pn.st.is_some()
                         && pn
                             .kids
                             .get(ki as usize)
@@ -12075,10 +12122,17 @@ impl Lattice {
                     }
                 }
                 for p in done_parents {
+                    let was_evicted = !self.nodes[p as usize].has_state();
+                    if was_evicted {
+                        self.ensure_state(p);
+                    }
                     if let Some(jk) =
                         joint_taken_state_key(self.nodes[p as usize].state(), ply_dedup)
                     {
                         self.taken_pcb_done.insert(jk);
+                    }
+                    if was_evicted {
+                        self.evict_state(p);
                     }
                 }
             }
@@ -12146,6 +12200,39 @@ impl Lattice {
             r?;
         }
         Ok(self.nodes[0].kind == Kind::Dead)
+    }
+
+    /// Reserve an `scache` slot for node `p`, evicting one existing entry in FIFO/clock order
+    /// (sparing root `0` when possible) once `self.scache.len() >= SCACHE_CAP`. Returns
+    /// `(slot_idx, recycled_stats)` so callers overwrite buffers in-place without extra allocs.
+    fn scache_alloc_slot(&mut self, p: u32) -> (usize, Stats) {
+        if self.scache.len() < SCACHE_CAP {
+            let i = self.scache.len();
+            self.scache.push(StatsCache {
+                node: p,
+                epoch: 0,
+                pos: 0,
+                nkids: 0,
+                full_kids: false,
+                joint_epoch: u64::MAX,
+                st: Stats::default(),
+            });
+            self.nodes[p as usize].scache_idx = i as u32;
+            return (i, Stats::default());
+        }
+        let len = self.scache.len();
+        let mut i = self.scache_hand % len;
+        if self.scache[i].node == 0 && len > 1 {
+            i = (i + 1) % len;
+        }
+        self.scache_hand = (i + 1) % len;
+        let old_node = self.scache[i].node;
+        debug_assert_eq!(self.nodes[old_node as usize].scache_idx, i as u32);
+        self.nodes[old_node as usize].scache_idx = NONE;
+        let recycled = take(&mut self.scache[i].st);
+        self.scache[i].node = p;
+        self.nodes[p as usize].scache_idx = i as u32;
+        (i, recycled)
     }
 
     #[inline]
@@ -12333,17 +12420,24 @@ impl Lattice {
                     // `path_to` (inner nodes only -- the target sink ends a path).
                     self.taken_nodes.insert(x);
                     if self.take_mode && self.nodes[x as usize].prepared {
-                        let nd = &self.nodes[x as usize];
-                        if nd.st.is_some()
-                            && matches!(
-                                nd.stage,
-                                Stage::PostCombatBoard
-                                    | Stage::EndDurations
-                                    | Stage::CardSettlement
-                            )
-                        {
-                            if let Some(jk) = joint_taken_state_key(nd.state(), self.ply_dedup) {
+                        let stg = self.nodes[x as usize].stage;
+                        if matches!(
+                            stg,
+                            Stage::PostCombatBoard
+                                | Stage::EndDurations
+                                | Stage::CardSettlement
+                        ) {
+                            let was_evicted = !self.nodes[x as usize].has_state();
+                            if was_evicted {
+                                self.ensure_state(x);
+                            }
+                            if let Some(jk) =
+                                joint_taken_state_key(self.nodes[x as usize].state(), self.ply_dedup)
+                            {
                                 self.taken_joint_states.insert(jk);
+                            }
+                            if was_evicted {
+                                self.evict_state(x);
                             }
                         }
                     }
@@ -12419,18 +12513,8 @@ impl Lattice {
                         st.clear_pre_done();
                     }
                 }
-                if evict_level() >= 1 && !self.evict_off {
-                    let nd = &self.nodes[x as usize];
-                    let turn = is_turn_sink_parts(
-                        self.start.stage,
-                        self.start.flipped,
-                        nd.stage,
-                        nd.flipped,
-                    );
-                    let evict_turn = turn && nd.lp_n == 0 && nd.value.is_none();
-                    if (!turn || evict_turn) && nd.st.is_some() {
-                        self.evict_state(x);
-                    }
+                if evict_level() >= 1 && !self.evict_off && self.nodes[x as usize].st.is_some() {
+                    self.evict_state(x);
                 }
                 parents_buf.clear();
                 parents_buf.extend_from_slice(&self.nodes[x as usize].parents);
@@ -12556,19 +12640,15 @@ impl Lattice {
             c.full_kids = self.quick;
             i
         } else {
-            let mut st = stats_new_zeroed(nk, self.quick);
-            self.stats_joint_into(p, &mut st);
-            let i = self.scache.len();
-            self.scache.push(StatsCache {
-                node: p,
-                epoch: 0,
-                pos: 0,
-                nkids: nk,
-                full_kids: self.quick,
-                joint_epoch: cur_epoch,
-                st,
-            });
-            self.nodes[p as usize].scache_idx = i as u32;
+            let (i, mut entry) = self.scache_alloc_slot(p);
+            self.stats_joint_into(p, &mut entry);
+            let c = &mut self.scache[i];
+            c.st = entry;
+            c.epoch = 0;
+            c.pos = 0;
+            c.nkids = nk;
+            c.full_kids = self.quick;
+            c.joint_epoch = cur_epoch;
             i
         }
     }
@@ -13952,20 +14032,17 @@ impl Lattice {
                 c.full_kids = need_full_kids;
                 i
             } else {
-                let st = SLOT.with(|slot| {
-                    self.stats_with_mode(p, &mut slot.borrow_mut(), true, need_full_kids)
+                let (i, mut entry) = self.scache_alloc_slot(p);
+                SLOT.with(|slot| {
+                    self.stats_with_into(p, &mut entry, &mut slot.borrow_mut(), true, need_full_kids)
                 });
-                let i = self.scache.len();
-                self.scache.push(StatsCache {
-                    node: p,
-                    epoch: self.depoch,
-                    pos: dlen,
-                    nkids: nk,
-                    full_kids: need_full_kids,
-                    joint_epoch: u64::MAX,
-                    st,
-                });
-                self.nodes[p as usize].scache_idx = i as u32;
+                let c = &mut self.scache[i];
+                c.st = entry;
+                c.epoch = self.depoch;
+                c.pos = dlen;
+                c.nkids = nk;
+                c.full_kids = need_full_kids;
+                c.joint_epoch = u64::MAX;
                 i
             };
             self.scache_max_pos = self.scache_max_pos.max(dlen);
@@ -21463,10 +21540,22 @@ impl Lattice {
         out
     }
 
+    /// Effective entry cap for `post_cache` / `fc_post_cache`, clamping legacy interior (`<= 128`)
+    /// caps to `INTERIOR_POST_CACHE_CAP` (32) and root caps to `ROOT_POST_CACHE_CAP` (512).
+    #[inline]
+    fn effective_post_cache_cap(&self) -> usize {
+        let raw = self.post_cache_cap.max(1);
+        if raw <= 128 {
+            raw.min(INTERIOR_POST_CACHE_CAP)
+        } else {
+            raw.min(ROOT_POST_CACHE_CAP)
+        }
+    }
+
     /// Ensure `fm_key`'s `attack_part_fast` result is in `self.post_cache`,
     /// returning its hash key for immutable lookup.
     fn populate_post_cache(&mut self, fm_key: Key, spec: &TurnSpec) -> u64 {
-        let cap = self.post_cache_cap.max(1);
+        let cap = self.effective_post_cache_cap();
         let h = fm_key.hash64();
         let hit = self.post_cache.get(&h).is_some_and(|(k, _)| *k == fm_key);
         if !hit {
@@ -21483,7 +21572,7 @@ impl Lattice {
     /// all non-combat moves set to stay, all spawns cleared) is in `self.fc_post_cache`,
     /// returning its hash key for immutable lookup.
     fn populate_fc_post_cache(&mut self, fc_key: Key, spec: &TurnSpec, combat_mask: Bb) -> u64 {
-        let cap = self.post_cache_cap.max(1);
+        let cap = self.effective_post_cache_cap();
         let h = fc_key.hash64();
         let hit = self.fc_post_cache.get(&h).is_some_and(|(k, _)| *k == fc_key);
         if !hit {
@@ -21779,6 +21868,7 @@ impl Lattice {
         } else if self.fmut_followup {
             return self.fast_followup_mutant_sink(source_sink, rng);
         }
+        self.ensure_state(source_sink);
         let source_key = self.nodes[source_sink as usize].key;
         let spec = *self.nodes[source_sink as usize].state().done();
         let mut vars = [0u8; MAX_VARS];
@@ -22253,6 +22343,7 @@ impl Lattice {
     /// Build the precomputed check-free Followup context for `source_sink`.
     /// Returns `None` if the sink kills the enemy necromancer (no followups).
     fn build_followup_ctx(&mut self, source_sink: u32) -> Option<FollowupCtx> {
+        self.ensure_state(source_sink);
         let source_key = self.nodes[source_sink as usize].key;
         let spec = *self.nodes[source_sink as usize].state().done();
         let fm_key = self.fm_key_of(source_key, &spec);
@@ -23416,7 +23507,7 @@ impl Lattice {
             let mut t = [f32::NAN, f32::NAN, logit(f64::from(v)) as f32];
             if let Some(d) = self.sink_trunk(sk).as_ref().and_then(|tr| head.dist(tr)) {
                 // The head is for the turn start's mover.
-                let flip = for_root(&self.start, &nd.state(), 1.0) < 0.5;
+                let flip = nd.flipped != self.start.flipped;
                 let q = |u: f64| {
                     if flip {
                         1.0 - d.quantile(1.0 - u)
@@ -27913,6 +28004,7 @@ pub(crate) mod tests {
                     }
                 }
                 for &(_, sink) in &sinks {
+                    l.ensure_state(sink);
                     let src_info = l.sink_core_info(&[], sink);
                     for _ in 0..4 {
                         if let Some(m) = l.fast_mutant_sink(sink, &mut rng) {
@@ -27933,6 +28025,7 @@ pub(crate) mod tests {
                 }
                 // Verify !combat_split returns prefix_combat == NONE while fc_key/core_key stay exact.
                 if let Some((_, sink)) = sinks.first() {
+                    l.ensure_state(*sink);
                     let expected_fc = l.sink_fc_key(*sink);
                     l.combat_split = false;
                     let off_info = l.sink_core_info(&[], *sink);
@@ -30683,6 +30776,7 @@ mod water_tests {
                 );
 
                 // Compare against mutant/direct spawn key paths!
+                lat.ensure_state(sp_node);
                 let mut spec = lat.nodes[sp_node as usize].state().spec;
                 spec.spawns[c_land as usize] = kids[k].choice;
                 let (_, _, apply_key) = lat.apply_spawns_and_key(&post, &spec);
@@ -31918,24 +32012,46 @@ mod stall_fix_tests {
         let mut l = Lattice::new(st).unwrap();
         l.take_mode = true;
 
-        // Descend once to get a real sink with parent link and `lp_n > 0` + `value.is_some()`.
-        let (sink_ret, _, _) = l.descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.5).unwrap();
-        assert!(!l.nodes[sink_ret as usize].parents.is_empty());
-        assert!(l.nodes[sink_ret as usize].lp_n > 0);
-        assert!(l.nodes[sink_ret as usize].value.is_some());
-        let _ = l.take(sink_ret).unwrap();
-        assert_eq!(l.nodes[sink_ret as usize].kind, Kind::Dead);
-        // Returned sink (`lp_n > 0`) must keep its `StepState` even under `compact_cold` / `evict_sweep`.
+        // A live (untaken) `Kind::Sink` must retain its `StepState` across `compact_cold`.
+        let (sink_live, _, _) = l.descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.5).unwrap();
+        assert_eq!(l.nodes[sink_live as usize].kind, Kind::Sink);
         l.compact_cold();
         assert!(
-            l.nodes[sink_ret as usize].st.is_some(),
-            "returned dead sink must retain StepState for Tier1"
+            l.nodes[sink_live as usize].st.is_some(),
+            "live untaken Kind::Sink must retain StepState for Tier1"
         );
 
+        // Taking a returned sink (`lp_n > 0`, `value.is_some()`) turns it into `Kind::Dead`
+        // and allows eviction (with exact rebuild via `ensure_state`).
+        let ret_done = *l.nodes[sink_live as usize].state().done();
+        assert!(!l.nodes[sink_live as usize].parents.is_empty());
+        assert!(l.nodes[sink_live as usize].lp_n > 0);
+        assert!(l.nodes[sink_live as usize].value.is_some());
+        let _ = l.take(sink_live).unwrap();
+        assert_eq!(l.nodes[sink_live as usize].kind, Kind::Dead);
+        if evict_level() >= 1 {
+            assert!(
+                l.nodes[sink_live as usize].st.is_none(),
+                "taken Kind::Dead sink must be evicted when LATTICE_EVICT>=1"
+            );
+            l.ensure_state(sink_live);
+            assert_eq!(*l.nodes[sink_live as usize].state().done(), ret_done);
+            l.compact_cold();
+            assert!(
+                l.nodes[sink_live as usize].st.is_none(),
+                "taken Kind::Dead sink must be re-evicted by compact_cold when LATTICE_EVICT>=1"
+            );
+        } else {
+            assert!(l.evict_state(sink_live));
+            assert!(l.nodes[sink_live as usize].st.is_none());
+            l.ensure_state(sink_live);
+            assert_eq!(*l.nodes[sink_live as usize].state().done(), ret_done);
+        }
+
         // Descend to a second distinct sink, then simulate a `TAKE_ON_ARRIVAL` unreturned dead sink
-        // (`lp_n == 0 && value.is_none()`): `evict_sweep` / `compact_cold` must evict its `StepState`.
+        // (`lp_n == 0 && value.is_none()`): must also evict cleanly and rebuild via `ensure_state`.
         let (sink_unret, _, _) = l.descend(&HashLatticeEval, Cursor::at(0, 0.0), 1.5).unwrap();
-        assert_ne!(sink_unret, sink_ret);
+        assert_ne!(sink_unret, sink_live);
         let nd = &mut l.nodes[sink_unret as usize];
         nd.lp_n = 0;
         nd.value = None;
@@ -31944,7 +32060,7 @@ mod stall_fix_tests {
         if evict_level() >= 1 {
             assert!(
                 l.nodes[sink_unret as usize].st.is_none(),
-                "unreturned dead sink must be evicted immediately on kill_all when LATTICE_EVICT>=1"
+                "unreturned dead sink must be evicted immediately when LATTICE_EVICT>=1"
             );
         } else {
             assert!(l.evict_state(sink_unret));
@@ -34826,6 +34942,7 @@ mod spells_wave2_tests {
                     break;
                 }
             }
+            lat.restore_states();
             for nd in &lat.nodes {
                 if nd.stage == Stage::Moves && nd.has_state() && !nd.kids.is_empty() {
                     saw_moves = true;
@@ -36659,7 +36776,7 @@ mod final_15m_regression_tests {
             // (valid prepared PCB nodes that later exhaust in `take_mode` intentionally remain in
             // `pcb_index` as `Kind::Dead` with `no_nogood=true` so transpositions prune immediately).
             for bucket in lat.pcb_index.values() {
-                for &nid in bucket {
+                for &nid in bucket.as_slice() {
                     let nd = &lat.nodes[nid as usize];
                     if nd.kind == Kind::Dead {
                         assert!(
@@ -42011,19 +42128,23 @@ mod wave19_gpu_opt_tests {
 
 #[cfg(test)]
 mod wave20_rooted_reach_tests {
+    use std::mem::size_of;
+
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
     use super::{
         set_evict_level_test_override, set_joint_transpo_fast_off, CsNodeKey, Cursor, ExpandOut,
-        Key, Kind, Lattice, Need, PcbNodeKey, SpellNodeKey, StepState, ValueOut, NONE,
+        Key, Kind, Lattice, Need, PcbNodeKey, SmallIds, SpellNodeKey, StepState, ValueOut,
+        INTERIOR_POST_CACHE_CAP, LAT_POOL_BYTES, NODE_POOL_BYTES, NONE, ROOT_POST_CACHE_CAP,
+        SCACHE_CAP,
     };
     use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
     use crate::map::{dist, idx, NUM_CELLS};
     use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{
-        set_lazy_witness_test_override, Stage, END_DUR_TERRAIN_BASE_CHOICE, PCB_DONE_CHOICE,
-        PCB_NECRO_BASE_CHOICE,
+        set_lazy_witness_test_override, turn_actions_exile, Stage, END_DUR_TERRAIN_BASE_CHOICE,
+        PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
     };
     use crate::turn::TurnSpec;
     use crate::units::{TerrainKind, Unit, BUYABLE, NECRO_BASIC, NUM_BUYABLE};
@@ -42582,5 +42703,257 @@ mod wave20_rooted_reach_tests {
             .expect_err("bogus PCB key must return ReachFailDiag");
         assert!(!err.fail_reason.is_empty());
         assert!(err.wit_reason.is_some());
+    }
+
+    #[test]
+    fn wave22_small_ids_compact_and_overflow() {
+        assert_eq!(size_of::<SmallIds>(), 16);
+        let mut s = SmallIds::One(7);
+        assert_eq!(s.as_slice(), &[7]);
+        assert_eq!(s.heap_bytes(), 0);
+        s.push(42);
+        assert_eq!(s.as_slice(), &[7, 42]);
+        assert_eq!(s.heap_bytes(), 0);
+        s.push(99);
+        assert_eq!(s.as_slice(), &[7, 42, 99]);
+        assert!(s.heap_bytes() > 0);
+        s.push(123);
+        assert_eq!(s.as_slice(), &[7, 42, 99, 123]);
+    }
+
+    #[test]
+    fn wave22_scache_cap_post_cache_caps_and_lat_pool() {
+        assert_eq!(NODE_POOL_BYTES, 4 << 20);
+        assert_eq!(LAT_POOL_BYTES, 1 << 20);
+        assert_eq!(ROOT_POST_CACHE_CAP, 512);
+        assert_eq!(INTERIOR_POST_CACHE_CAP, 32);
+        assert_eq!(SCACHE_CAP, 256);
+
+        let base = make_combat_joint_board(2201, true, false);
+        let start = StepState::begin(&base, 22010);
+        let mut lat = Lattice::new_unpooled(start).unwrap();
+        assert_eq!(lat.post_cache_cap, 512);
+        assert_eq!(lat.effective_post_cache_cap(), 512);
+        lat.post_cache_cap = 4096;
+        assert_eq!(lat.effective_post_cache_cap(), 512);
+        lat.post_cache_cap = 128;
+        assert_eq!(lat.effective_post_cache_cap(), 32);
+        lat.post_cache_cap = 16;
+        assert_eq!(lat.effective_post_cache_cap(), 16);
+
+        lat.incremental = true;
+        lat.take_mode = true;
+        lat.allow_exile = true;
+        for _ in 0..80 {
+            let mut cur = Cursor::at(0, 0.0);
+            for _ in 0..512 {
+                match lat.advance(&mut cur, 1.5).unwrap() {
+                    Need::Expand(n) => {
+                        let out = det_expand(&lat, n);
+                        lat.feed_expand(n, &out);
+                    }
+                    Need::Value(n) => lat.feed_value(n, &det_val(n)),
+                    Need::Done { sink, .. } => {
+                        let _ = lat.take(sink).unwrap();
+                        break;
+                    }
+                    Need::Dead | Need::Wait => break,
+                    Need::Prepare(_) | Need::Child(_, _) => unreachable!(),
+                }
+            }
+            if lat.nodes.len() >= 400 {
+                break;
+            }
+        }
+        // Query stats on every prepared inner node to force >SCACHE_CAP cache fills.
+        let mut queried = 0usize;
+        let n_nodes = lat.nodes.len() as u32;
+        for n in 0..n_nodes {
+            if lat.nodes[n as usize].kind == Kind::Inner && lat.nodes[n as usize].prepared {
+                let st_cached = lat.stats(n);
+                assert!(
+                    lat.scache.len() <= SCACHE_CAP,
+                    "scache len {} exceeded SCACHE_CAP {SCACHE_CAP}",
+                    lat.scache.len()
+                );
+                let prev_inc = lat.incremental;
+                lat.incremental = false;
+                let st_full = lat.stats(n);
+                lat.incremental = prev_inc;
+                assert!(
+                    (st_cached.n - st_full.n).abs() <= 1e-6 * (1.0 + st_full.n.abs()),
+                    "node {n} cached.n={} != full.n={}",
+                    st_cached.n,
+                    st_full.n
+                );
+                assert_eq!(st_cached.kids.len(), st_full.kids.len());
+                queried += 1;
+            }
+        }
+        assert!(queried >= 40, "expected >=40 prepared inner nodes, got {queried}");
+        // Verify scache_idx invariants across all nodes.
+        for (idx, c) in lat.scache.iter().enumerate() {
+            assert_eq!(lat.nodes[c.node as usize].scache_idx, idx as u32);
+        }
+        let mut in_cache = 0usize;
+        for (nid, nd) in lat.nodes.iter().enumerate() {
+            if nd.scache_idx != NONE {
+                assert_eq!(lat.scache[nd.scache_idx as usize].node, nid as u32);
+                in_cache += 1;
+            }
+        }
+        assert_eq!(in_cache, lat.scache.len());
+
+        lat.compact_cold();
+        assert!(lat.scache.is_empty());
+        assert_eq!(lat.scache.capacity(), 0);
+        assert_eq!(lat.scache_hand, 0);
+        assert!(lat.nodes.iter().all(|nd| nd.scache_idx == NONE));
+    }
+
+    #[test]
+    fn wave22_evict3_and_taken_dead_sink_eviction_parity() {
+        // 1. Non-PCB board10 position: EVICT=0, EVICT=2, and EVICT=3 must match 100% bit-for-bit!
+        let plain_base = MinionsState::with_bid(0);
+        let plain_start = StepState::begin(&plain_base, 22071);
+        let run_plain = |lvl: u8| -> (Vec<(u32, TurnSpec)>, usize, usize) {
+            let _guard = Wave20Guard {
+                prev_evict: set_evict_level_test_override(Some(lvl)),
+                prev_fast_off: set_joint_transpo_fast_off(false),
+                prev_lazy: set_lazy_witness_test_override(Some(false)),
+            };
+            let mut lat = Lattice::new_unpooled(plain_start.clone()).unwrap();
+            lat.incremental = true;
+            lat.take_mode = true;
+            let mut taken_sinks: Vec<(u32, TurnSpec)> = Vec::new();
+            let mut evicted_taken = 0usize;
+            for _ in 0..16 {
+                let mut cur = Cursor::at(0, 0.0);
+                for _ in 0..1024 {
+                    match lat.advance(&mut cur, 1.5).unwrap() {
+                        Need::Expand(n) => {
+                            let out = det_expand(&lat, n);
+                            lat.feed_expand(n, &out);
+                        }
+                        Need::Value(n) => lat.feed_value(n, &det_val(n)),
+                        Need::Done { sink, .. } => {
+                            lat.ensure_state(sink);
+                            let before_done = *lat.nodes[sink as usize].state().done();
+                            let exhausted = lat.take(sink).unwrap();
+                            if lvl >= 1 && !lat.nodes[sink as usize].parents.is_empty() {
+                                assert!(
+                                    !lat.nodes[sink as usize].has_state(),
+                                    "taken Kind::Dead sink {sink} must be evicted immediately under LATTICE_EVICT={lvl}"
+                                );
+                                evicted_taken += 1;
+                                lat.ensure_state(sink);
+                                assert_eq!(*lat.nodes[sink as usize].state().done(), before_done);
+                            }
+                            taken_sinks.push((sink, before_done));
+                            if exhausted {
+                                break;
+                            }
+                            break;
+                        }
+                        Need::Dead | Need::Wait => break,
+                        Need::Prepare(_) | Need::Child(_, _) => unreachable!(),
+                    }
+                }
+            }
+            lat.compact_cold();
+            let evicted_after_cold = lat.evicted as usize;
+            lat.restore_states();
+            assert_eq!(lat.evicted, 0);
+            for &(sink, spec) in &taken_sinks {
+                assert_eq!(*lat.nodes[sink as usize].state().done(), spec);
+            }
+            (taken_sinks, evicted_taken, evicted_after_cold)
+        };
+        let (p0, _, _) = run_plain(0);
+        let (p2, pev2, pcold2) = run_plain(2);
+        let (p3, pev3, pcold3) = run_plain(3);
+        assert_eq!(p0.len(), 16);
+        assert_eq!(p0, p2, "non-PCB LATTICE_EVICT=2 must match LATTICE_EVICT=0 bit-for-bit");
+        assert_eq!(p0, p3, "non-PCB LATTICE_EVICT=3 must match LATTICE_EVICT=0 bit-for-bit");
+        assert_eq!(pev2, p2.len());
+        assert_eq!(pev3, p3.len());
+        assert!(pcold2 > 0 && pcold3 > 0);
+
+        // 2. Spells + PCB board10 position under EVICT=2 and EVICT=3: verify zero panics,
+        //    immediate eviction + bit-exact rebuild of every taken Kind::Dead sink, 100% legal
+        //    turns, and EVICT=3 keep-after-rebuild semantics on subsequent sweeps.
+        let base = make_combat_joint_board(2207, true, false);
+        let start = StepState::begin(&base, 22070);
+        for lvl in [2u8, 3u8] {
+            let _guard = Wave20Guard {
+                prev_evict: set_evict_level_test_override(Some(lvl)),
+                prev_fast_off: set_joint_transpo_fast_off(false),
+                prev_lazy: set_lazy_witness_test_override(Some(true)),
+            };
+            let mut lat = Lattice::new_unpooled(start.clone()).unwrap();
+            lat.incremental = true;
+            lat.take_mode = true;
+            lat.allow_exile = true;
+            let mut taken_sinks: Vec<(u32, TurnSpec)> = Vec::new();
+            for _ in 0..24 {
+                let mut cur = Cursor::at(0, 0.0);
+                for _ in 0..1024 {
+                    match lat.advance(&mut cur, 1.5).unwrap() {
+                        Need::Expand(n) => {
+                            let out = det_expand(&lat, n);
+                            lat.feed_expand(n, &out);
+                        }
+                        Need::Value(n) => lat.feed_value(n, &det_val(n)),
+                        Need::Done { sink, .. } => {
+                            lat.ensure_state(sink);
+                            let before_done = *lat.nodes[sink as usize].state().done();
+                            assert!(
+                                turn_actions_exile(&lat.start.base, &before_done, true).is_ok(),
+                                "EVICT={lvl}: taken sink {sink} must be a legal turn"
+                            );
+                            let exhausted = lat.take(sink).unwrap();
+                            if !lat.nodes[sink as usize].parents.is_empty() {
+                                assert!(
+                                    !lat.nodes[sink as usize].has_state(),
+                                    "EVICT={lvl}: taken Kind::Dead sink {sink} must evict immediately"
+                                );
+                                lat.ensure_state(sink);
+                                assert_eq!(*lat.nodes[sink as usize].state().done(), before_done);
+                            }
+                            taken_sinks.push((sink, before_done));
+                            if exhausted {
+                                break;
+                            }
+                            break;
+                        }
+                        Need::Dead | Need::Wait => break,
+                        Need::Prepare(_) | Need::Child(_, _) => unreachable!(),
+                    }
+                }
+            }
+            assert_eq!(taken_sinks.len(), 24);
+            // Verify EVICT=3 keeps a rebuilt open inner node across a subsequent sweep.
+            if lvl == 3 {
+                if let Some(rebuilt_id) = (1..lat.evict_from).find(|&n| {
+                    let nd = &lat.nodes[n as usize];
+                    nd.kind == Kind::Inner && nd.prepared && !nd.has_state()
+                }) {
+                    lat.ensure_state(rebuilt_id);
+                    assert!(lat.nodes[rebuilt_id as usize].has_state());
+                    lat.evict_sweep();
+                    assert!(
+                        lat.nodes[rebuilt_id as usize].has_state(),
+                        "EVICT=3 must keep a rebuilt inner node across subsequent sweeps"
+                    );
+                }
+            }
+            lat.compact_cold();
+            assert!(lat.evicted > 0);
+            lat.restore_states();
+            assert_eq!(lat.evicted, 0);
+            for &(sink, spec) in &taken_sinks {
+                assert_eq!(*lat.nodes[sink as usize].state().done(), spec);
+            }
+        }
     }
 }
