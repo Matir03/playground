@@ -102,7 +102,7 @@ use crate::stepsp::{
 use crate::t2route;
 use crate::tally::flush as flush_tally;
 use crate::tier1::{edge_v, Need1, SpecialTurn, T1Params, Tier1, Visit, XWORLD_SHARED_STATS};
-use crate::turn::{realize as realize_turn, TurnSpec};
+use crate::turn::{realize as realize_turn, TurnSpec, NO_MOVE};
 use crate::units::{
     sample_roster_for_wave, NecroKind, NecroSpec, RosterKind, RosterRef, ADV_NECROS_FULL,
     ALL_ADV_NECROS_MASK, ALL_ADV_NECROS_WAVE1_MASK, ALL_ADV_NECROS_WAVE3_MASK, MAX_ROSTER_SLOTS,
@@ -4495,6 +4495,10 @@ impl Worker<'_> {
             return Ok(self.search(s, None));
         }
         let mut lat = Lattice::new(s)?;
+        // Bounded 10k-node rooted lattices cap eviction at level 1 (dead / never-visited / closed
+        // nodes only) so global `LATTICE_EVICT=3` never causes evict-then-rebuild `ensure_state`
+        // churn on open active inner nodes during `make_child`.
+        lat.set_max_evict_level(1);
         lat.use_match_equity = self.use_match_equity;
         Ok(Task::Opening {
             lat,
@@ -4556,6 +4560,10 @@ impl Worker<'_> {
             return Ok(Self::make_even_bid_task(&s, screen));
         }
         let mut lat = Lattice::new(s)?;
+        // Bounded 10k-node rooted lattices cap eviction at level 1 (dead / never-visited / closed
+        // nodes only) so global `LATTICE_EVICT=3` never causes evict-then-rebuild `ensure_state`
+        // churn on open active inner nodes during `make_child`.
+        lat.set_max_evict_level(1);
         lat.use_match_equity = self.use_match_equity;
         Ok(Task::Opening {
             lat,
@@ -5526,6 +5534,10 @@ impl Worker<'_> {
     /// Build a fresh rooted lattice for `s` with all configured tier-2 search flags and optional cached `trunk`.
     fn make_rooted_lattice(&self, s: StepState, trunk: Option<Trunk>) -> Result<Lattice> {
         let mut lat = Lattice::new(s)?;
+        // Bounded 10k-node rooted lattices cap eviction at level 1 (dead / never-visited / closed
+        // nodes only) so global `LATTICE_EVICT=3` never causes evict-then-rebuild `ensure_state`
+        // churn on open active inner nodes during `make_child`.
+        lat.set_max_evict_level(1);
         if self.cfg.rooted_keep > 0 && self.cfg.rank_visits > 0 {
             lat.set_root_lattice(true);
         } else if self.kth_head.is_some() {
@@ -11319,21 +11331,61 @@ fn merge_rooted_groups(mut surviving: Vec<RootedGroup>, seed: u64) -> Vec<Rooted
             groups.push(grp);
         }
     }
-    // Shallowest keys popped first (highest commitment count at front, lowest at back for `.pop()`)
-    // so upper-subtree expansions warm `T2Cache` for deeper nodes of the same turn start.
+    // Shallowest keys popped first (deepest commitment tuple at front, shallowest at back for
+    // `.pop()`) so upper-subtree expansions — including shallow `CombatSpells` / `PostCombatBoard` /
+    // `EndDurations` / `CardSettlement` ancestors — warm `T2Cache` for deeper nodes of the same turn start.
     for g in &mut groups {
         g.keys
-            .sort_by(|a, b| b.0.mask.count_ones().cmp(&a.0.mask.count_ones()));
+            .sort_by(|a, b| rooted_key_depth(b).cmp(&rooted_key_depth(a)));
     }
     // LPT scheduling: put heaviest groups (most keys, shallowest root key) at the back so
     // `RootedPool::pop` launches them first and leaves only fast deep singletons for the tail.
     groups.sort_by_key(|g| {
         (
             g.keys.len(),
-            Reverse(g.keys.last().map_or(u32::MAX, |k| k.0.mask.count_ones())),
+            Reverse(
+                g.keys
+                    .last()
+                    .map_or((u32::MAX, u32::MAX, u32::MAX, u32::MAX), rooted_key_depth),
+            ),
         )
     });
     groups
+}
+
+/// Monotonic commitment depth tuple `(key_bits, cs_depth, pcb_depth, spell_depth)` for sorting
+/// rooted keys shallowest-first within a turn-start group so shallow joint-stage nodes warm
+/// `T2Cache` for deeper descendants sharing the same `Key.mask`.
+#[inline]
+fn rooted_key_depth(k: &RootedKey) -> (u32, u32, u32, u32) {
+    let key_bits = k.0.mask.count_ones();
+    let cs_depth = k.1.as_ref().map_or(0, |ck| {
+        (u32::from(ck.cs_done) << 8) + u32::from(ck.n_cs_terrain) + u32::from(ck.n_disps)
+    });
+    let pcb_depth = k.2.as_ref().map_or(0, |pk| {
+        (u32::from(pk.pcb_done) << 8) + pk.mask.count_ones() + u32::from(pk.necro_move != NO_MOVE)
+    });
+    let spell_depth = k.3.as_ref().map_or(0, |sk| {
+        let alt_sum: u32 = sk
+            .combat_alt
+            .iter()
+            .chain(sk.cat2a_alt.iter())
+            .chain(sk.terr_alt.iter())
+            .chain(sk.pcb_alt_committed.iter())
+            .map(|&c| u32::from(c))
+            .sum();
+        (u32::from(sk.is_sink) << 20)
+            + (u32::from(sk.durs_done) << 16)
+            + (u32::from(sk.pcb_alt_done) << 12)
+            + (u32::from(sk.well_state != 0) << 10)
+            + (u32::from(sk.debt_done) << 8)
+            + (u32::from(sk.offer_pick != 0) << 7)
+            + u32::from(sk.n_durs)
+            + u32::from(sk.n_end_terrain)
+            + alt_sum
+            + u32::from(sk.n_discards)
+    });
+    (key_bits, cs_depth, pcb_depth, spell_depth)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -19867,5 +19919,241 @@ mod spells_wave1_tests {
             [6, 6, 6, 6, 6, 6],
             "CombatSpells must occupy its own 6th bucket undiluted by Moves"
         );
+    }
+}
+
+#[cfg(test)]
+mod wave28_latgen_tests {
+    use std::env::temp_dir;
+    use std::fs::{create_dir_all, remove_dir_all};
+    use std::process::id as process_id;
+
+    use super::tests::base_cfg;
+    use super::{
+        make_worker, merge_rooted_groups, rooted_key_depth, GenCounters, RootedGroup, RootedKey,
+    };
+    use crate::bitboard::bit;
+    use crate::game::MinionsState;
+    use crate::lattice::{
+        set_evict_level_test_override, CsNodeKey, Cursor, ExpandOut, Key, Need, PcbNodeKey,
+        SpellNodeKey, ValueOut, NONE,
+    };
+    use crate::map::NUM_CELLS;
+    use crate::spells::{
+        DurCast, EnemyDisp, TerrainOp, MAX_CS_TERRAIN_OPS, MAX_DUR_CASTS, MAX_END_TERRAIN_OPS,
+        MAX_ENEMY_DISPS, MAX_VOLUNTARY_DISCARDS,
+    };
+    use crate::steps::StepState;
+    use crate::turn::NO_MOVE;
+
+    struct EvictGuard {
+        prev: Option<u8>,
+    }
+
+    impl Drop for EvictGuard {
+        fn drop(&mut self) {
+            set_evict_level_test_override(self.prev);
+        }
+    }
+
+    #[test]
+    fn w28_make_rooted_lattice_caps_evict_level_at_1() {
+        let _guard = EvictGuard {
+            prev: set_evict_level_test_override(Some(3)),
+        };
+        let dir = temp_dir().join(format!("minions_w28_evict1_{}", process_id()));
+        let t1_dir = dir.join("t1");
+        let t2_dir = dir.join("t2");
+        let _ = create_dir_all(&t1_dir);
+        let _ = create_dir_all(&t2_dir);
+
+        let cfg = base_cfg(dir.clone());
+        let c = GenCounters::default();
+        let wk = make_worker(&cfg, 0, true, 0, &t1_dir, &t2_dir, &c);
+
+        let base = MinionsState::with_bid(0);
+        let start = StepState::begin(&base, 28_700);
+        let mut lat = wk.make_rooted_lattice(start, None).unwrap();
+        assert_eq!(
+            lat.max_evict_level(),
+            1,
+            "make_rooted_lattice must cap evict_level at 1 even under global LATTICE_EVICT=3"
+        );
+
+        // Expand enough inner nodes (> 16) to trigger `evict_sweep` inside `advance` and verify
+        // open expanded inner nodes with unmaterialized kids keep their state (`has_state() == true`).
+        let mut curs: Vec<Cursor> = (0..4).map(|_| Cursor::at(0, 0.0)).collect();
+        for step in 0..40usize {
+            let ci = step % curs.len();
+            match lat.advance(&mut curs[ci], 1.5).unwrap() {
+                Need::Expand(n) => {
+                    let nk = lat.nodes[n as usize].kids.len();
+                    lat.feed_expand(
+                        n,
+                        &ExpandOut {
+                            logits: vec![0.0; nk],
+                            values: vec![0.4; nk],
+                            value: 0.4,
+                            energy: 0.0,
+                            trunk: None,
+                        },
+                    );
+                }
+                Need::Value(n) => {
+                    lat.feed_value(
+                        n,
+                        &ValueOut {
+                            v: 0.4,
+                            trunk: None,
+                        },
+                    );
+                }
+                Need::Done { .. } | Need::Dead => curs[ci] = Cursor::at(0, 0.0),
+                Need::Wait | Need::Prepare(_) | Need::Child(_, _) => {}
+            }
+        }
+        let open_expanded: Vec<u32> = (1..lat.nodes.len() as u32)
+            .filter(|&id| {
+                let nd = &lat.nodes[id as usize];
+                nd.expanded
+                    && nd.prepared
+                    && nd.kids.iter().any(|k| !k.dead && k.node == NONE)
+            })
+            .collect();
+        assert!(
+            !open_expanded.is_empty(),
+            "expected open expanded inner nodes in rooted lattice"
+        );
+        for id in open_expanded {
+            assert!(
+                lat.nodes[id as usize].has_state(),
+                "evict_level=1 cap must NOT eagerly evict open active inner node {id} under LATTICE_EVICT=3"
+            );
+        }
+        for cur in &mut curs {
+            lat.abandon(cur);
+        }
+        let _ = remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w28_merge_rooted_groups_tie_breaks_joint_depth_shallowest_first() {
+        let base = MinionsState::with_bid(0);
+        let start = StepState::begin(&base, 28_800);
+        let same_key = Key::default().with(0, 1).with(1, 2);
+
+        let cs_shallow = CsNodeKey {
+            cs_terrain_ops: [TerrainOp::EMPTY; MAX_CS_TERRAIN_OPS],
+            n_cs_terrain: 0,
+            disps: [EnemyDisp::EMPTY; MAX_ENEMY_DISPS],
+            n_disps: 0,
+            cs_done: 0,
+        };
+        let cs_deep = CsNodeKey {
+            cs_terrain_ops: [TerrainOp::EMPTY; MAX_CS_TERRAIN_OPS],
+            n_cs_terrain: 1,
+            disps: [EnemyDisp::EMPTY; MAX_ENEMY_DISPS],
+            n_disps: 1,
+            cs_done: 0,
+        };
+        let cs_done = CsNodeKey::EMPTY_DONE;
+
+        let pcb_shallow = PcbNodeKey {
+            mask: 0,
+            necro_move: NO_MOVE,
+            pcb_done: 0,
+            spawns: [0; NUM_CELLS],
+        };
+        let pcb_deep = PcbNodeKey {
+            mask: bit(3) | bit(7),
+            necro_move: 2,
+            pcb_done: 0,
+            spawns: [0; NUM_CELLS],
+        };
+        let pcb_done = PcbNodeKey {
+            mask: bit(3) | bit(7),
+            necro_move: 2,
+            pcb_done: 1,
+            spawns: [0; NUM_CELLS],
+        };
+
+        let spell_ed_shallow = SpellNodeKey {
+            durs: [DurCast {
+                spell: 0,
+                target: 0,
+            }; MAX_DUR_CASTS],
+            n_durs: 0,
+            end_terrain_ops: [TerrainOp::EMPTY; MAX_END_TERRAIN_OPS],
+            n_end_terrain: 0,
+            durs_done: 0,
+            combat_alt: [0; 9],
+            cat2a_alt: [0; 5],
+            terr_alt: [0; 5],
+            pcb_alt_committed: [0; 7],
+            pcb_alt_done: 0,
+            well_state: 0,
+            discards: [0; MAX_VOLUNTARY_DISCARDS],
+            n_discards: 0,
+            debt_done: 0,
+            settle_random: 0,
+            offer_pick: 0,
+            is_sink: 0,
+        };
+        let mut spell_ed_deep = spell_ed_shallow;
+        spell_ed_deep.n_durs = 2;
+        let mut spell_settle_shallow = spell_ed_deep;
+        spell_settle_shallow.durs_done = 1;
+        let mut spell_settle_deep = spell_settle_shallow;
+        spell_settle_deep.well_state = 2;
+        spell_settle_deep.n_discards = 1;
+
+        let ordered: Vec<RootedKey> = vec![
+            (same_key, Some(cs_shallow), None, None, None),
+            (same_key, Some(cs_deep), None, None, None),
+            (same_key, Some(cs_done), Some(pcb_shallow), None, None),
+            (same_key, Some(cs_done), Some(pcb_deep), None, None),
+            (same_key, Some(cs_done), Some(pcb_done), Some(spell_ed_shallow), None),
+            (same_key, Some(cs_done), Some(pcb_done), Some(spell_ed_deep), None),
+            (same_key, Some(cs_done), Some(pcb_done), Some(spell_settle_shallow), None),
+            (same_key, Some(cs_done), Some(pcb_done), Some(spell_settle_deep), None),
+        ];
+
+        // Feed keys in scrambled order into `merge_rooted_groups`.
+        let scrambled: Vec<RootedKey> = vec![
+            ordered[7].clone(),
+            ordered[2].clone(),
+            ordered[5].clone(),
+            ordered[0].clone(),
+            ordered[6].clone(),
+            ordered[3].clone(),
+            ordered[1].clone(),
+            ordered[4].clone(),
+        ];
+        let grp = RootedGroup {
+            start,
+            keys: scrambled,
+            stages: Vec::new(),
+            trunk: None,
+            witness: None,
+        };
+        let mut merged = merge_rooted_groups(vec![grp], 28_800);
+        assert_eq!(merged.len(), 1);
+
+        // `.pop()` must yield shallowest joint-stage key first!
+        let mut popped = Vec::new();
+        while let Some(k) = merged[0].keys.pop() {
+            popped.push(k);
+        }
+        assert_eq!(popped.len(), ordered.len());
+        for (i, (got, want)) in popped.iter().zip(&ordered).enumerate() {
+            assert_eq!(
+                rooted_key_depth(got),
+                rooted_key_depth(want),
+                "pop index {i}: expected shallowest-first joint depth ordering"
+            );
+            assert_eq!(got.1, want.1);
+            assert_eq!(got.2, want.2);
+            assert_eq!(got.3, want.3);
+        }
     }
 }
