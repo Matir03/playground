@@ -19,7 +19,7 @@ use std::env::{self, temp_dir, var as env_var};
 use std::ffi::c_void;
 use std::fmt::Debug;
 use std::fs::{
-    self, copy as copy_file, create_dir_all, read_dir, read_to_string, remove_dir_all,
+    self, copy as copy_file, create_dir_all, read_dir, read_to_string, remove_dir_all, remove_file,
     rename as rename_file,
 };
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -302,6 +302,166 @@ fn trt_arch_sig(
         d_unit,
         t1_int8,
     )
+}
+
+/// ONNX model role for per-role TensorRT timing caches so split-T1 (`tier1_board` /
+/// `tier1_world_head`), monolithic `tier1`, `tier2`, and `tier2_energy` never share or
+/// clobber one another's `.timing` files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TrtModelRole {
+    T1,
+    T1Board,
+    T1World,
+    T2,
+    T2Energy,
+}
+
+impl TrtModelRole {
+    #[inline]
+    const fn tag(self) -> &'static str {
+        match self {
+            TrtModelRole::T1 => "t1",
+            TrtModelRole::T1Board => "t1board",
+            TrtModelRole::T1World => "t1world",
+            TrtModelRole::T2 => "t2",
+            TrtModelRole::T2Energy => "t2e",
+        }
+    }
+
+    #[inline]
+    fn from_onnx_name(name: &str) -> Self {
+        match name {
+            "tier1.onnx" => TrtModelRole::T1,
+            "tier1_board.onnx" => TrtModelRole::T1Board,
+            "tier1_world_head.onnx" => TrtModelRole::T1World,
+            "tier2_energy.onnx" => TrtModelRole::T2Energy,
+            _ => TrtModelRole::T2,
+        }
+    }
+}
+
+const FNV1A64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A64_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fnv1a64_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV1A64_PRIME);
+    }
+    h
+}
+
+#[inline]
+fn fnv1a64_usize(h: u64, v: usize) -> u64 {
+    fnv1a64_bytes(h, &(v as u64).to_le_bytes())
+}
+
+#[inline]
+fn fnv1a64_opt_str(mut h: u64, s: Option<&str>) -> u64 {
+    match s.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => {
+            h = fnv1a64_bytes(h, &[1]);
+            h = fnv1a64_usize(h, v.len());
+            fnv1a64_bytes(h, v.as_bytes())
+        }
+        None => fnv1a64_bytes(h, &[0]),
+    }
+}
+
+/// Snapshot of TensorRT builder options that affect tactic selection, hashed into
+/// per-role static timing-cache subdirectories so changing precision or builder knobs
+/// cleanly warms a fresh role cache rather than colliding with stale tactics.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TrtBuilderOptsSig {
+    fp16: bool,
+    opt_level: Option<String>,
+    tactic_sources: Option<String>,
+    aux_streams: Option<String>,
+}
+
+impl TrtBuilderOptsSig {
+    fn from_env(fp16: bool) -> Self {
+        let trim_env = |k: &str| {
+            env_var(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            fp16,
+            opt_level: trim_env("LATTICE_TRT_OPT_LEVEL"),
+            tactic_sources: trim_env("LATTICE_TRT_TACTIC_SOURCES"),
+            aux_streams: trim_env("LATTICE_TRT_AUX_STREAMS"),
+        }
+    }
+
+    fn is_default_fp16(&self) -> bool {
+        self.fp16
+            && self.opt_level.is_none()
+            && self.tactic_sources.is_none()
+            && self.aux_streams.is_none()
+    }
+
+    fn opts_tag(&self) -> String {
+        if self.is_default_fp16() {
+            return String::new();
+        }
+        let mut h = FNV1A64_OFFSET;
+        h = fnv1a64_bytes(h, &[u8::from(self.fp16)]);
+        h = fnv1a64_opt_str(h, self.opt_level.as_deref());
+        h = fnv1a64_opt_str(h, self.tactic_sources.as_deref());
+        h = fnv1a64_opt_str(h, self.aux_streams.as_deref());
+        let tag32 = ((h >> 32) ^ h) as u32;
+        format!("_o{tag32:08x}")
+    }
+}
+
+/// Per-role timing-cache subdirectory for dynamic / plain TRT sessions:
+/// `trt_timing_cache/<arch_sig>_<role>/`.
+fn trt_dynamic_role_timing_subdir(arch_sig: &str, role: TrtModelRole) -> String {
+    format!("{arch_sig}_{}", role.tag())
+}
+
+/// Prefix shared by all static timing-cache subdirectories for `(arch_sig, role, opts)`,
+/// used to locate a compatible sibling timing cache when only the bucket list changes.
+fn trt_static_role_timing_prefix(
+    arch_sig: &str,
+    role: TrtModelRole,
+    opts: &TrtBuilderOptsSig,
+) -> String {
+    format!("{arch_sig}_{}{}_st_", role.tag(), opts.opts_tag())
+}
+
+/// Per-role + bucket-list timing-cache subdirectory for static TRT sessions:
+/// `trt_timing_cache/<arch_sig>_<role>[_o<opts>]_st_<buckets_hash>/`.
+///
+/// Baking the canonical sorted bucket list (`buckets`), `extra_dim` (`u_pub` for
+/// `tier1_world_head`, `hs_slots` for `tier2`/`tier2_energy`, `0` otherwise),
+/// `per_side_necro`, and builder precision/tactic options into the directory name
+/// guarantees that adding or changing any static shape warms that role serially once
+/// into a dedicated timing file rather than colliding or clobbering existing buckets.
+fn trt_static_role_timing_subdir(
+    arch_sig: &str,
+    role: TrtModelRole,
+    extra_dim: usize,
+    per_side_necro: bool,
+    buckets: &[(usize, usize)],
+    opts: &TrtBuilderOptsSig,
+) -> String {
+    let mut sorted = buckets.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut h = FNV1A64_OFFSET;
+    h = fnv1a64_usize(h, extra_dim);
+    h = fnv1a64_bytes(h, &[u8::from(per_side_necro)]);
+    h = fnv1a64_usize(h, sorted.len());
+    for &(r, k) in &sorted {
+        h = fnv1a64_usize(h, r);
+        h = fnv1a64_usize(h, k);
+    }
+    let prefix = trt_static_role_timing_prefix(arch_sig, role, opts);
+    format!("{prefix}{h:016x}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3441,6 +3601,8 @@ fn build_plain_session(
             cfg.d_unit,
             t1_quant,
         );
+        let role = TrtModelRole::from_onnx_name(name);
+        let timing_sub = trt_dynamic_role_timing_subdir(&arch_sig, role);
         // One engine for every shape. The CUDA EP returned wrong
         // values (NaN, or another row's) for some shapes of the
         // one-graph export whose inputs were fine on the CPU EP.
@@ -3453,7 +3615,7 @@ fn build_plain_session(
             &opt,
             &max,
             TrtBuildOpts {
-                timing_subdir: Some(&arch_sig),
+                timing_subdir: Some(&timing_sub),
                 ..TrtBuildOpts::default()
             },
         )
@@ -9372,6 +9534,8 @@ impl Drop for TempDirGuard {
     }
 }
 
+static TC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn dir_has_timing_file(dir: &Path) -> bool {
     read_dir(dir).ok().is_some_and(|rd| {
         rd.flatten().any(|entry| {
@@ -9382,6 +9546,20 @@ fn dir_has_timing_file(dir: &Path) -> bool {
     })
 }
 
+fn dir_timing_total_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().is_some_and(|ext| ext == "timing") {
+            total = total.saturating_add(entry.metadata().map_or(0, |m| m.len()));
+        }
+    }
+    total
+}
+
 fn copy_timing_files(src_dir: &Path, dst_dir: &Path) {
     let Ok(rd) = read_dir(src_dir) else {
         return;
@@ -9389,7 +9567,9 @@ fn copy_timing_files(src_dir: &Path, dst_dir: &Path) {
     let _ = create_dir_all(dst_dir);
     for entry in rd.flatten() {
         let p = entry.path();
-        if p.extension().is_some_and(|ext| ext == "timing") {
+        if p.extension().is_some_and(|ext| ext == "timing")
+            && entry.metadata().is_ok_and(|m| m.len() > 0)
+        {
             if let Some(name) = p.file_name() {
                 let _ = copy_file(&p, dst_dir.join(name));
             }
@@ -9397,162 +9577,389 @@ fn copy_timing_files(src_dir: &Path, dst_dir: &Path) {
     }
 }
 
-fn merge_timing_files_back(worker_dirs: &[TempDirGuard], shared_dir: &Path) {
-    if create_dir_all(shared_dir).is_err() {
-        return;
+/// Atomically publish all non-empty `*.timing` files from a completed staging directory
+/// into `dst_dir` via temp-file + rename so `dst_dir` never observes a partial timing
+/// file and never overwrites an existing larger/equal timing cache.
+fn commit_timing_files_atomic(src_dir: &Path, dst_dir: &Path) -> bool {
+    let Ok(rd) = read_dir(src_dir) else {
+        return false;
+    };
+    if create_dir_all(dst_dir).is_err() {
+        return false;
     }
-    let mut best: HashMap<String, (u64, PathBuf), FastFixedState> =
-        HashMap::with_hasher(FastFixedState::with_seed(0x7472_745f_7463_6d31));
-    for wd in worker_dirs {
-        let Ok(rd) = read_dir(&wd.0) else {
+    let pid = process_id();
+    let seq = TC_TMP_SEQ.fetch_add(1, Relaxed);
+    let mut published = false;
+    for entry in rd.flatten() {
+        let src = entry.path();
+        if !src.extension().is_some_and(|ext| ext == "timing") {
+            continue;
+        }
+        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.extension().is_some_and(|ext| ext == "timing") {
-                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let sz = entry.metadata().map_or(0, |m| m.len());
-                if sz == 0 {
-                    continue;
-                }
-                let replace = best.get(name).is_none_or(|&(prev, _)| sz > prev);
-                if replace {
-                    best.insert(name.to_string(), (sz, p));
-                }
+        let src_sz = entry.metadata().map_or(0, |m| m.len());
+        if src_sz == 0 {
+            continue;
+        }
+        let dst = dst_dir.join(name);
+        let cur_sz = dst.metadata().map_or(0, |m| m.len());
+        if cur_sz >= src_sz {
+            published = true;
+            continue;
+        }
+        let tmp = dst_dir.join(format!(".{name}.tmp.{pid}.{seq}"));
+        if copy_file(&src, &tmp).is_ok() {
+            if rename_file(&tmp, &dst).is_ok() {
+                published = true;
+            } else {
+                let _ = remove_file(&tmp);
             }
         }
     }
-    let pid = process_id();
-    for (name, (sz, src)) in best {
-        let dst = shared_dir.join(&name);
-        let cur_sz = dst.metadata().map_or(0, |m| m.len());
-        if sz <= cur_sz {
-            continue;
-        }
-        let tmp = shared_dir.join(format!(".{name}.tmp.{pid}"));
-        if copy_file(&src, &tmp).is_ok() {
-            let _ = rename_file(&tmp, &dst);
-        }
-    }
+    published && dir_has_timing_file(dst_dir)
 }
 
-/// Build `n1` tier-1 sessions and `n2` tier-2 sessions across up to `max_threads`
-/// workers, giving each worker thread a private copy of `shared_timing_dir` to
-/// eliminate concurrent timing-cache writes and merging the largest `.timing`
-/// file back when done.
-fn build_cold_static_parallel<T, F1, F2>(
-    n1: usize,
-    mk1: &F1,
-    n2: usize,
-    mk2: &F2,
+/// Locate a compatible existing timing cache directory to seed a cold static role's
+/// staging directory (read-only):
+/// 1. Prefer a sibling directory in `role_tc.parent()` matching `sibling_prefix`
+///    (same arch, role, precision, and TRT builder opts, e.g. when a bucket was added),
+///    picking the one with the largest total `.timing` payload.
+/// 2. Fall back to the legacy shared `<arch_sig>` directory when `legacy_arch_sig` is
+///    provided (one-time migration without re-profiling already-cached layers).
+fn find_cold_role_seed_dir(
+    role_tc: &Path,
+    sibling_prefix: &str,
+    legacy_arch_sig: Option<&str>,
+) -> Option<(PathBuf, &'static str)> {
+    let parent = role_tc.parent()?;
+    let self_name = role_tc.file_name().and_then(|n| n.to_str());
+    let mut best_sibling: Option<(u64, PathBuf)> = None;
+    if let Ok(rd) = read_dir(parent) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if self_name == Some(name) || !name.starts_with(sibling_prefix) {
+                continue;
+            }
+            let sz = dir_timing_total_bytes(&p);
+            if sz > 0 && best_sibling.as_ref().is_none_or(|&(prev, _)| sz > prev) {
+                best_sibling = Some((sz, p));
+            }
+        }
+    }
+    if let Some((_, p)) = best_sibling {
+        return Some((p, "sibling"));
+    }
+    if let Some(legacy_sig) = legacy_arch_sig {
+        let legacy_dir = parent.join(legacy_sig);
+        if legacy_dir != role_tc && dir_has_timing_file(&legacy_dir) {
+            return Some((legacy_dir, "legacy"));
+        }
+    }
+    None
+}
+
+/// Per-role plan passed into [`build_cold_static_by_role`].
+struct StaticRolePlan {
+    role: TrtModelRole,
+    n_buckets: usize,
+    /// Dedicated timing cache directory for this `(arch_sig, role, buckets_sig)`,
+    /// or `None` when `LATTICE_TRT_TIMING_CACHE=0` (disabled).
+    role_tc: Option<PathBuf>,
+    /// True when `role_tc` already contains a complete atomically-committed `.timing` file.
+    warm: bool,
+    /// Optional compatible seed directory (sibling or legacy) for cold warming.
+    seed_dir: Option<(PathBuf, &'static str)>,
+    /// True iff ALL buckets of this role lack a cached `.engine` on disk (so a cold serial
+    /// build genuinely runs TRT's builder for every bucket and can safely commit `role_tc`).
+    all_buckets_need_build: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StaticRoleBuildReport {
+    role: TrtModelRole,
+    n_buckets: usize,
+    warm: bool,
+    committed: bool,
+    elapsed_ms: u64,
+}
+
+enum ColdWorkItem {
+    /// Build buckets `start_bucket..n_buckets` of `role_idx` serially into that role's
+    /// private staging directory, then atomically commit to `role_tc`.
+    ColdRole { role_idx: usize, start_bucket: usize },
+    /// Build a single bucket of an already-warm role using a per-worker read-only copy
+    /// of that role's `role_tc` (never written back).
+    WarmBucket { role_idx: usize, bucket_idx: usize },
+}
+
+/// Build static TensorRT bucket sessions across roles without ever clobbering timing caches:
+/// - Always builds the first active bucket serially on the calling thread so ORT registers
+///   its global `"trt.plugins"` domain once before any worker thread runs.
+/// - Cold roles (`!plan.warm`) build ALL their buckets serially into a per-role private
+///   staging directory (optionally seeded from a compatible sibling/legacy cache) and
+///   atomically commit to `plan.role_tc` only after every bucket succeeds. Distinct cold
+///   roles may still run in parallel across `max_threads` with zero timing-cache collision.
+/// - Warm roles (`plan.warm`) fan out individual buckets across `max_threads` using private
+///   per-worker read-only copies of `plan.role_tc` and never overwrite `plan.role_tc`.
+fn build_cold_static_by_role<T, F>(
+    plans: &[StaticRolePlan],
+    mk: &F,
     max_threads: usize,
-    shared_timing_dir: Option<&Path>,
-) -> Result<(Vec<T>, Vec<T>)>
+) -> Result<(Vec<Vec<T>>, Vec<StaticRoleBuildReport>)>
 where
     T: Send,
-    F1: Fn(usize, Option<&Path>) -> Result<T> + Sync,
-    F2: Fn(usize, Option<&Path>) -> Result<T> + Sync,
+    F: Fn(TrtModelRole, usize, Option<&Path>, Option<usize>) -> Result<T> + Sync,
 {
-    let total = n1 + n2;
-    if total == 0 {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let n_threads = total.min(max_threads.max(1));
-    if n_threads == 1 {
-        let mut s1 = Vec::with_capacity(n1);
-        for i in 0..n1 {
-            s1.push(mk1(i, None)?);
-        }
-        let mut s2 = Vec::with_capacity(n2);
-        for j in 0..n2 {
-            s2.push(mk2(j, None)?);
-        }
-        return Ok((s1, s2));
-    }
+    let Some(first_active) = plans.iter().position(|p| p.n_buckets > 0) else {
+        let empty_out = (0..plans.len()).map(|_| Vec::new()).collect();
+        let reports = plans
+            .iter()
+            .map(|p| StaticRoleBuildReport {
+                role: p.role,
+                n_buckets: 0,
+                warm: p.warm,
+                committed: false,
+                elapsed_ms: 0,
+            })
+            .collect();
+        return Ok((empty_out, reports));
+    };
+
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
+    let seq = TC_TMP_SEQ.fetch_add(1, Relaxed);
     let pid = process_id();
-    let mut worker_dirs: Vec<TempDirGuard> = Vec::with_capacity(n_threads);
-    for tid in 0..n_threads {
-        let d = temp_dir().join(format!("minions_trt_tc_{pid}_{stamp}_{tid}"));
-        let _ = create_dir_all(&d);
-        if let Some(shared) = shared_timing_dir {
-            copy_timing_files(shared, &d);
+
+    let mut stage_dirs: Vec<Option<TempDirGuard>> = Vec::with_capacity(plans.len());
+    for (r_idx, p) in plans.iter().enumerate() {
+        if p.n_buckets > 0 && !p.warm && p.role_tc.is_some() {
+            let d = temp_dir().join(format!(
+                "minions_trt_stage_{pid}_{stamp}_{seq}_{}_{r_idx}",
+                p.role.tag()
+            ));
+            let _ = create_dir_all(&d);
+            if let Some((ref seed, _)) = p.seed_dir {
+                copy_timing_files(seed, &d);
+            }
+            stage_dirs.push(Some(TempDirGuard(d)));
+        } else {
+            stage_dirs.push(None);
         }
-        worker_dirs.push(TempDirGuard(d));
     }
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    let out1: Mutex<Vec<Option<T>>> = Mutex::new((0..n1).map(|_| None).collect());
-    let out2: Mutex<Vec<Option<T>>> = Mutex::new((0..n2).map(|_| None).collect());
-    let first_err: Mutex<Option<Error>> = Mutex::new(None);
-    let next_ref = &next;
-    let failed_ref = &failed;
-    let out1_ref = &out1;
-    let out2_ref = &out2;
-    let first_err_ref = &first_err;
-    thread_scope(|sc| {
-        for wd in &worker_dirs {
-            let td_opt = shared_timing_dir.map(|_| wd.0.as_path());
-            sc.spawn(move || loop {
-                if failed_ref.load(Acquire) {
-                    return;
-                }
-                let idx = next_ref.fetch_add(1, Relaxed);
-                if idx >= total {
-                    return;
-                }
-                if idx < n1 {
-                    match mk1(idx, td_opt) {
-                        Ok(s) => out1_ref.lock().unwrap()[idx] = Some(s),
-                        Err(err) => {
-                            failed_ref.store(true, Release);
-                            let mut g = first_err_ref.lock().unwrap();
-                            if g.is_none() {
-                                *g = Some(err);
-                            }
-                            return;
-                        }
-                    }
-                } else {
-                    let j = idx - n1;
-                    match mk2(j, td_opt) {
-                        Ok(s) => out2_ref.lock().unwrap()[j] = Some(s),
-                        Err(err) => {
-                            failed_ref.store(true, Release);
-                            let mut g = first_err_ref.lock().unwrap();
-                            if g.is_none() {
-                                *g = Some(err);
-                            }
-                            return;
-                        }
+
+    let outputs: Vec<Mutex<Vec<Option<T>>>> = plans
+        .iter()
+        .map(|p| Mutex::new((0..p.n_buckets).map(|_| None).collect()))
+        .collect();
+    let committed: Vec<AtomicBool> = plans.iter().map(|_| AtomicBool::new(false)).collect();
+    let role_elapsed_ms: Vec<AtomicU64> = plans.iter().map(|_| AtomicU64::new(0)).collect();
+
+    // Step 1: Bootstrap bucket 0 of `first_active` serially on the calling thread.
+    {
+        let p0 = &plans[first_active];
+        let t0 = Instant::now();
+        let s0 = if p0.warm {
+            if let Some(ref tc) = p0.role_tc {
+                let d = temp_dir().join(format!(
+                    "minions_trt_ro_{pid}_{stamp}_{seq}_boot_{}",
+                    p0.role.tag()
+                ));
+                let _ = create_dir_all(&d);
+                copy_timing_files(tc, &d);
+                let guard = TempDirGuard(d);
+                mk(p0.role, 0, Some(guard.0.as_path()), None)?
+            } else {
+                mk(p0.role, 0, None, None)?
+            }
+        } else {
+            let td = stage_dirs[first_active].as_ref().map(|g| g.0.as_path());
+            let sess = mk(p0.role, 0, td, None)?;
+            if p0.n_buckets == 1 && p0.all_buckets_need_build {
+                if let (Some(ref stage), Some(ref tc)) = (&stage_dirs[first_active], &p0.role_tc) {
+                    if commit_timing_files_atomic(&stage.0, tc) {
+                        committed[first_active].store(true, Release);
                     }
                 }
+            }
+            sess
+        };
+        outputs[first_active].lock().unwrap()[0] = Some(s0);
+        role_elapsed_ms[first_active].fetch_add(t0.elapsed().as_millis() as u64, Relaxed);
+    }
+
+    // Step 2: Queue cold roles first (serial per role, parallel across distinct roles),
+    // followed by warm per-bucket work items (read-only copies, never writing back).
+    let mut work: Vec<ColdWorkItem> = Vec::new();
+    for (r_idx, p) in plans.iter().enumerate() {
+        if p.n_buckets == 0 || p.warm {
+            continue;
+        }
+        let start_bucket = if r_idx == first_active { 1 } else { 0 };
+        if start_bucket < p.n_buckets {
+            work.push(ColdWorkItem::ColdRole {
+                role_idx: r_idx,
+                start_bucket,
             });
         }
-    });
+    }
+    for (r_idx, p) in plans.iter().enumerate() {
+        if p.n_buckets == 0 || !p.warm {
+            continue;
+        }
+        let start_bucket = if r_idx == first_active { 1 } else { 0 };
+        for bucket_idx in start_bucket..p.n_buckets {
+            work.push(ColdWorkItem::WarmBucket {
+                role_idx: r_idx,
+                bucket_idx,
+            });
+        }
+    }
+
+    let n_threads = work.len().min(max_threads.max(1));
+    let ws_cap = if n_threads > 1 {
+        Some(COLD_PARALLEL_MAX_WORKSPACE_BYTES)
+    } else {
+        None
+    };
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_err: Mutex<Option<Error>> = Mutex::new(None);
+    let stage_ref = &stage_dirs;
+    let outputs_ref = &outputs;
+    let committed_ref = &committed;
+    let elapsed_ref = &role_elapsed_ms;
+    let work_ref = &work;
+    let next_ref = &next;
+    let failed_ref = &failed;
+    let first_err_ref = &first_err;
+
+    let run_worker = |tid: usize| {
+        let mut ro_dirs: Vec<Option<TempDirGuard>> = (0..plans.len()).map(|_| None).collect();
+        loop {
+            if failed_ref.load(Acquire) {
+                return;
+            }
+            let wi = next_ref.fetch_add(1, Relaxed);
+            if wi >= work_ref.len() {
+                return;
+            }
+            match work_ref[wi] {
+                ColdWorkItem::ColdRole {
+                    role_idx,
+                    start_bucket,
+                } => {
+                    let p = &plans[role_idx];
+                    let td = stage_ref[role_idx].as_ref().map(|g| g.0.as_path());
+                    let t_role = Instant::now();
+                    for b_idx in start_bucket..p.n_buckets {
+                        if failed_ref.load(Acquire) {
+                            return;
+                        }
+                        match mk(p.role, b_idx, td, ws_cap) {
+                            Ok(s) => outputs_ref[role_idx].lock().unwrap()[b_idx] = Some(s),
+                            Err(err) => {
+                                failed_ref.store(true, Release);
+                                let mut g = first_err_ref.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(err);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    if p.all_buckets_need_build {
+                        if let (Some(ref stage), Some(ref tc)) = (&stage_ref[role_idx], &p.role_tc)
+                        {
+                            if commit_timing_files_atomic(&stage.0, tc) {
+                                committed_ref[role_idx].store(true, Release);
+                            }
+                        }
+                    }
+                    elapsed_ref[role_idx]
+                        .fetch_add(t_role.elapsed().as_millis() as u64, Relaxed);
+                }
+                ColdWorkItem::WarmBucket {
+                    role_idx,
+                    bucket_idx,
+                } => {
+                    let p = &plans[role_idx];
+                    if ro_dirs[role_idx].is_none() {
+                        if let Some(ref tc) = p.role_tc {
+                            let d = temp_dir().join(format!(
+                                "minions_trt_ro_{pid}_{stamp}_{seq}_t{tid}_{}_{role_idx}",
+                                p.role.tag()
+                            ));
+                            let _ = create_dir_all(&d);
+                            copy_timing_files(tc, &d);
+                            ro_dirs[role_idx] = Some(TempDirGuard(d));
+                        }
+                    }
+                    let td = ro_dirs[role_idx].as_ref().map(|g| g.0.as_path());
+                    let t_b = Instant::now();
+                    match mk(p.role, bucket_idx, td, ws_cap) {
+                        Ok(s) => {
+                            outputs_ref[role_idx].lock().unwrap()[bucket_idx] = Some(s);
+                            elapsed_ref[role_idx]
+                                .fetch_add(t_b.elapsed().as_millis() as u64, Relaxed);
+                        }
+                        Err(err) => {
+                            failed_ref.store(true, Release);
+                            let mut g = first_err_ref.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(err);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if n_threads == 1 {
+        run_worker(0);
+    } else if n_threads > 1 {
+        thread_scope(|sc| {
+            for tid in 0..n_threads {
+                sc.spawn(move || run_worker(tid));
+            }
+        });
+    }
+
     if let Some(err) = first_err.into_inner().unwrap() {
         return Err(err);
     }
-    if let Some(shared) = shared_timing_dir {
-        merge_timing_files_back(&worker_dirs, shared);
-    }
-    let s1 = out1
-        .into_inner()
-        .unwrap()
+
+    let sessions: Vec<Vec<T>> = outputs
         .into_iter()
-        .map(|s| s.expect("tier1 session"))
+        .map(|m| {
+            m.into_inner()
+                .unwrap()
+                .into_iter()
+                .map(|s| s.expect("static TRT role session"))
+                .collect()
+        })
         .collect();
-    let s2 = out2
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .map(|s| s.expect("tier2 session"))
+    let reports: Vec<StaticRoleBuildReport> = plans
+        .iter()
+        .enumerate()
+        .map(|(i, p)| StaticRoleBuildReport {
+            role: p.role,
+            n_buckets: p.n_buckets,
+            warm: p.warm,
+            committed: committed[i].load(Acquire),
+            elapsed_ms: role_elapsed_ms[i].load(Relaxed),
+        })
         .collect();
-    Ok((s1, s2))
+    Ok((sessions, reports))
 }
 
 /// Deserialize `n1` indexed tier-1 sessions and `n2` indexed tier-2 sessions in parallel
@@ -9910,12 +10317,42 @@ impl Graphs {
             d_unit,
             T1Quant::Fp16,
         );
+        let trt_opts_sig = TrtBuilderOptsSig::from_env(fp16);
+        let b1_pairs: Vec<(usize, usize)> = b1.iter().map(|&b| (b, 0)).collect();
+        let b1_board_pairs: Vec<(usize, usize)> = b1_board.iter().map(|&u| (u, 0)).collect();
+        let b1_world_pairs: Vec<(usize, usize)> = b1_world.iter().map(|&b| (b, 0)).collect();
+        let b2e_pairs: Vec<(usize, usize)> = b2e.iter().map(|&b| (b, 0)).collect();
+        let role_timing_subdir = |arch_sig: &str,
+                                  role: TrtModelRole,
+                                  extra_dim: usize,
+                                  buckets: &[(usize, usize)]|
+         -> String {
+            if static_trt {
+                trt_static_role_timing_subdir(
+                    arch_sig,
+                    role,
+                    extra_dim,
+                    per_side_necro,
+                    buckets,
+                    &trt_opts_sig,
+                )
+            } else {
+                trt_dynamic_role_timing_subdir(arch_sig, role)
+            }
+        };
+        let tc_sub_t1 = role_timing_subdir(&arch_sig_t1, TrtModelRole::T1, 0, &b1_pairs);
+        let tc_sub_t1_board =
+            role_timing_subdir(&arch_sig_t1, TrtModelRole::T1Board, 0, &b1_board_pairs);
+        let tc_sub_t1_world =
+            role_timing_subdir(&arch_sig_t2, TrtModelRole::T1World, u_pub, &b1_world_pairs);
+        let tc_sub_t2 = role_timing_subdir(&arch_sig_t2, TrtModelRole::T2, hs_slots, &b2);
+        let tc_sub_t2e = role_timing_subdir(&arch_sig_t2, TrtModelRole::T2Energy, hs_slots, &b2e_pairs);
         let mk1_idx_opts = |idx: usize, timing_override: Option<&Path>, max_ws: Option<usize>| -> Result<Session> {
             let b = b1[idx];
             let p = dir.join("tier1.onnx");
             let cache = t1_cache_path(b).to_string_lossy().into_owned();
             let opts = TrtBuildOpts {
-                timing_subdir: Some(&arch_sig_t1),
+                timing_subdir: Some(&tc_sub_t1),
                 timing_dir_override: timing_override,
                 max_workspace_bytes: max_ws,
             };
@@ -9946,7 +10383,7 @@ impl Graphs {
             let p = dir.join("tier2.onnx");
             let cache = t2_cache_path(b, t).to_string_lossy().into_owned();
             let opts = TrtBuildOpts {
-                timing_subdir: Some(&arch_sig_t2),
+                timing_subdir: Some(&tc_sub_t2),
                 timing_dir_override: timing_override,
                 max_workspace_bytes: max_ws,
             };
@@ -9994,7 +10431,7 @@ impl Graphs {
             let p = dir.join("tier2_energy.onnx");
             let cache = t2e_cache_path(b).to_string_lossy().into_owned();
             let opts = TrtBuildOpts {
-                timing_subdir: Some(&arch_sig_t2),
+                timing_subdir: Some(&tc_sub_t2e),
                 timing_dir_override: timing_override,
                 max_workspace_bytes: max_ws,
             };
@@ -10033,7 +10470,7 @@ impl Graphs {
                 let p = dir.join("tier1_board.onnx");
                 let cache = t1_board_cache_path(u).to_string_lossy().into_owned();
                 let opts = TrtBuildOpts {
-                    timing_subdir: Some(&arch_sig_t1),
+                    timing_subdir: Some(&tc_sub_t1_board),
                     timing_dir_override: timing_override,
                     max_workspace_bytes: max_ws,
                 };
@@ -10065,7 +10502,7 @@ impl Graphs {
                 let p = dir.join("tier1_world_head.onnx");
                 let cache = t1_world_cache_path(b).to_string_lossy().into_owned();
                 let opts = TrtBuildOpts {
-                    timing_subdir: Some(&arch_sig_t2),
+                    timing_subdir: Some(&tc_sub_t1_world),
                     timing_dir_override: timing_override,
                     max_workspace_bytes: max_ws,
                 };
@@ -10111,116 +10548,152 @@ impl Graphs {
                 && b2e.iter().all(|&b| trt_cache_has_engine(&t2e_cache_path(b))));
         let (s1_list, s1_board_list, s1_world_list, s2_list, s2e_list) = if static_cold {
             let build_threads = trt_build_threads();
-            let shared_tc = trt_timing_cache_dir_for_arch(
-                &dir.join(if !b1.is_empty() {
-                    "tier1.onnx"
-                } else if !b1_board.is_empty() {
-                    "tier1_board.onnx"
+            let legacy_ok = trt_opts_sig.is_default_fp16();
+            let make_plan = |role: TrtModelRole,
+                             onnx_name: &str,
+                             arch_sig: &str,
+                             tc_sub: &str,
+                             n_buckets: usize,
+                             all_buckets_need_build: bool|
+             -> StaticRolePlan {
+                let role_tc = if n_buckets > 0 {
+                    trt_timing_cache_dir_for_arch(&dir.join(onnx_name), Some(tc_sub))
                 } else {
-                    "tier2.onnx"
-                }),
-                Some(if !b1.is_empty() || !b1_board.is_empty() {
-                    &arch_sig_t1
+                    None
+                };
+                let warm = role_tc.as_deref().is_some_and(dir_has_timing_file);
+                let seed_dir = if !warm {
+                    role_tc.as_deref().and_then(|tc| {
+                        let prefix =
+                            trt_static_role_timing_prefix(arch_sig, role, &trt_opts_sig);
+                        let legacy = legacy_ok.then_some(arch_sig);
+                        find_cold_role_seed_dir(tc, &prefix, legacy)
+                    })
                 } else {
-                    &arch_sig_t2
-                }),
+                    None
+                };
+                StaticRolePlan {
+                    role,
+                    n_buckets,
+                    role_tc,
+                    warm,
+                    seed_dir,
+                    all_buckets_need_build,
+                }
+            };
+            // Order heavy roles first (`T1`/`T1Board`, then `T2`, then `T1World`/`T2Energy`)
+            // so 2-thread cold warming overlaps `T1Board` and `T2` with zero cache collision.
+            let plans = [
+                make_plan(
+                    TrtModelRole::T1,
+                    "tier1.onnx",
+                    &arch_sig_t1,
+                    &tc_sub_t1,
+                    b1.len(),
+                    b1.iter().all(|&b| !trt_cache_has_engine(&t1_cache_path(b))),
+                ),
+                make_plan(
+                    TrtModelRole::T1Board,
+                    "tier1_board.onnx",
+                    &arch_sig_t1,
+                    &tc_sub_t1_board,
+                    b1_board.len(),
+                    b1_board
+                        .iter()
+                        .all(|&u| !trt_cache_has_engine(&t1_board_cache_path(u))),
+                ),
+                make_plan(
+                    TrtModelRole::T2,
+                    "tier2.onnx",
+                    &arch_sig_t2,
+                    &tc_sub_t2,
+                    b2.len(),
+                    b2.iter()
+                        .all(|&(b, t)| !trt_cache_has_engine(&t2_cache_path(b, t))),
+                ),
+                make_plan(
+                    TrtModelRole::T1World,
+                    "tier1_world_head.onnx",
+                    &arch_sig_t2,
+                    &tc_sub_t1_world,
+                    b1_world.len(),
+                    b1_world
+                        .iter()
+                        .all(|&b| !trt_cache_has_engine(&t1_world_cache_path(b))),
+                ),
+                make_plan(
+                    TrtModelRole::T2Energy,
+                    "tier2_energy.onnx",
+                    &arch_sig_t2,
+                    &tc_sub_t2e,
+                    b2e.len(),
+                    b2e.iter()
+                        .all(|&b| !trt_cache_has_engine(&t2e_cache_path(b))),
+                ),
+            ];
+            let total_engines: usize = plans.iter().map(|p| p.n_buckets).sum();
+            let status_desc: Vec<String> = plans
+                .iter()
+                .filter(|p| p.n_buckets > 0)
+                .map(|p| {
+                    let state = if p.role_tc.is_none() {
+                        "disabled".to_string()
+                    } else if p.warm {
+                        "warm".to_string()
+                    } else if let Some((_, src)) = p.seed_dir {
+                        format!("cold[seed={src}]")
+                    } else {
+                        "cold[fresh]".to_string()
+                    };
+                    format!("{}({}):{state}", p.role.tag(), p.n_buckets)
+                })
+                .collect();
+            eprintln!(
+                "trt_timing_cache: cold static build ({total_engines} engines, threads={build_threads}): {}",
+                status_desc.join(" ")
             );
-            // When the arch timing cache has not been populated yet, build serially once
-            // so all static buckets write into a single complete `.timing` file; on every
-            // subsequent generation (`tc_warm == true`), build the first tier-1 bucket serially
-            // and fan out the remaining buckets across `LATTICE_TRT_BUILD_THREADS`.
-            let tc_warm = shared_tc.as_deref().is_some_and(dir_has_timing_file);
-            if build_threads <= 1 || !tc_warm {
-                let mut s1 = Vec::with_capacity(b1.len());
-                for i in 0..b1.len() {
-                    s1.push(mk1_idx(i)?);
-                }
-                let mut s1_board = Vec::with_capacity(b1_board.len());
-                for i in 0..b1_board.len() {
-                    s1_board.push(mk1_board_idx(i)?);
-                }
-                let mut s1_world = Vec::with_capacity(b1_world.len());
-                for i in 0..b1_world.len() {
-                    s1_world.push(mk1_world_idx(i)?);
-                }
-                let mut s2 = Vec::with_capacity(b2.len());
-                for i in 0..b2.len() {
-                    s2.push(mk2_idx(i)?);
-                }
-                let mut s2e = Vec::with_capacity(b2e.len());
-                for i in 0..b2e.len() {
-                    s2e.push(mk2e_idx(i)?);
-                }
-                (s1, s1_board, s1_world, s2, s2e)
-            } else if !b1.is_empty() {
-                let first1 = mk1_idx(0)?;
-                let rem1 = b1.len().saturating_sub(1);
-                let ws_cap = Some(COLD_PARALLEL_MAX_WORKSPACE_BYTES);
-                let (rest1, mut s2_all) = build_cold_static_parallel(
-                    rem1,
-                    &|i, td| mk1_idx_opts(i + 1, td, ws_cap),
-                    b2.len() + b2e.len(),
-                    &|j, td| {
-                        if j < b2.len() {
-                            mk2_idx_opts(j, td, ws_cap)
-                        } else {
-                            mk2e_idx_opts(j - b2.len(), td, ws_cap)
-                        }
-                    },
-                    build_threads,
-                    shared_tc.as_deref(),
-                )?;
-                let s2e = s2_all.split_off(b2.len());
-                let s1: Vec<Session> = Some(first1).into_iter().chain(rest1).collect();
-                (s1, Vec::new(), Vec::new(), s2_all, s2e)
-            } else if !b1_board.is_empty() {
-                let first_board = mk1_board_idx(0)?;
-                let rem_board = b1_board.len().saturating_sub(1);
-                let n_w = b1_world.len();
-                let n_2 = b2.len();
-                let ws_cap = Some(COLD_PARALLEL_MAX_WORKSPACE_BYTES);
-                let (rest_board, mut other_all) = build_cold_static_parallel(
-                    rem_board,
-                    &|i, td| mk1_board_idx_opts(i + 1, td, ws_cap),
-                    n_w + n_2 + b2e.len(),
-                    &|j, td| {
-                        if j < n_w {
-                            mk1_world_idx_opts(j, td, ws_cap)
-                        } else if j < n_w + n_2 {
-                            mk2_idx_opts(j - n_w, td, ws_cap)
-                        } else {
-                            mk2e_idx_opts(j - n_w - n_2, td, ws_cap)
-                        }
-                    },
-                    build_threads,
-                    shared_tc.as_deref(),
-                )?;
-                let mut s2_all = other_all.split_off(n_w);
-                let s2e = s2_all.split_off(n_2);
-                let s1_board: Vec<Session> = Some(first_board).into_iter().chain(rest_board).collect();
-                (Vec::new(), s1_board, other_all, s2_all, s2e)
-            } else {
-                let first2 = mk2_idx(0)?;
-                let rem2 = b2.len().saturating_sub(1);
-                let ws_cap = Some(COLD_PARALLEL_MAX_WORKSPACE_BYTES);
-                let (_, mut rest_all) = build_cold_static_parallel(
-                    0,
-                    &|_, _| unreachable!(),
-                    rem2 + b2e.len(),
-                    &|j, td| {
-                        if j < rem2 {
-                            mk2_idx_opts(j + 1, td, ws_cap)
-                        } else {
-                            mk2e_idx_opts(j - rem2, td, ws_cap)
-                        }
-                    },
-                    build_threads,
-                    shared_tc.as_deref(),
-                )?;
-                let s2e = rest_all.split_off(rem2);
-                let s2: Vec<Session> = Some(first2).into_iter().chain(rest_all).collect();
-                (Vec::new(), Vec::new(), Vec::new(), s2, s2e)
-            }
+            let t_cold = Instant::now();
+            let (mut role_sessions, reports) = build_cold_static_by_role(
+                &plans,
+                &|role, idx, td, ws_cap| match role {
+                    TrtModelRole::T1 => mk1_idx_opts(idx, td, ws_cap),
+                    TrtModelRole::T1Board => mk1_board_idx_opts(idx, td, ws_cap),
+                    TrtModelRole::T2 => mk2_idx_opts(idx, td, ws_cap),
+                    TrtModelRole::T1World => mk1_world_idx_opts(idx, td, ws_cap),
+                    TrtModelRole::T2Energy => mk2e_idx_opts(idx, td, ws_cap),
+                },
+                build_threads,
+            )?;
+            let done_desc: Vec<String> = reports
+                .iter()
+                .filter(|r| r.n_buckets > 0)
+                .map(|r| {
+                    let mode = if r.warm {
+                        "warm_ro"
+                    } else if r.committed {
+                        "committed"
+                    } else {
+                        "uncommitted"
+                    };
+                    format!(
+                        "{}={:.1}s({mode})",
+                        r.role.tag(),
+                        r.elapsed_ms as f64 / 1000.0
+                    )
+                })
+                .collect();
+            eprintln!(
+                "trt_timing_cache: cold static build done in {:.1}s ({})",
+                t_cold.elapsed().as_secs_f64(),
+                done_desc.join(" ")
+            );
+            let mut it = role_sessions.drain(..);
+            let s1 = it.next().unwrap();
+            let s1_board = it.next().unwrap();
+            let s2 = it.next().unwrap();
+            let s1_world = it.next().unwrap();
+            let s2e = it.next().unwrap();
+            (s1, s1_board, s1_world, s2, s2e)
         } else {
             // Deserialize/build the first session of each tier serially before parallel workers run:
             // - In dynamic mode, this warms `tier*_cg*.trt_cache` once without racing.
@@ -23277,40 +23750,478 @@ mod tests {
             "arb_s18_k67"
         );
 
+        // Role tagging & ONNX name mapping.
+        assert_eq!(TrtModelRole::from_onnx_name("tier1.onnx"), TrtModelRole::T1);
+        assert_eq!(TrtModelRole::from_onnx_name("tier1_board.onnx"), TrtModelRole::T1Board);
+        assert_eq!(
+            TrtModelRole::from_onnx_name("tier1_world_head.onnx"),
+            TrtModelRole::T1World
+        );
+        assert_eq!(TrtModelRole::from_onnx_name("tier2.onnx"), TrtModelRole::T2);
+        assert_eq!(
+            TrtModelRole::from_onnx_name("tier2_energy.onnx"),
+            TrtModelRole::T2Energy
+        );
+
+        let arch = "arbc48_s50_k104_d22";
+        let default_opts = TrtBuilderOptsSig {
+            fp16: true,
+            opt_level: None,
+            tactic_sources: None,
+            aux_streams: None,
+        };
+        assert!(default_opts.is_default_fp16());
+        assert_eq!(default_opts.opts_tag(), "");
+
+        // Dynamic per-role subdirs keep all 5 ONNX roles separated.
+        let dyn_subs = [
+            trt_dynamic_role_timing_subdir(arch, TrtModelRole::T1),
+            trt_dynamic_role_timing_subdir(arch, TrtModelRole::T1Board),
+            trt_dynamic_role_timing_subdir(arch, TrtModelRole::T1World),
+            trt_dynamic_role_timing_subdir(arch, TrtModelRole::T2),
+            trt_dynamic_role_timing_subdir(arch, TrtModelRole::T2Energy),
+        ];
+        for i in 0..dyn_subs.len() {
+            for j in (i + 1)..dyn_subs.len() {
+                assert_ne!(dyn_subs[i], dyn_subs[j]);
+            }
+        }
+
+        // Static per-role subdirs: order-independent, dedup-invariant, sensitive to role,
+        // bucket list, extra_dim (u_pub / hs_slots), per_side_necro, and TRT builder opts.
+        let b_board = [(16, 0), (32, 0), (64, 0), (128, 0)];
+        let b_board_unsorted = [(128, 0), (32, 0), (16, 0), (64, 0), (32, 0)];
+        let s_board = trt_static_role_timing_subdir(
+            arch,
+            TrtModelRole::T1Board,
+            0,
+            false,
+            &b_board,
+            &default_opts,
+        );
+        let s_board_reordered = trt_static_role_timing_subdir(
+            arch,
+            TrtModelRole::T1Board,
+            0,
+            false,
+            &b_board_unsorted,
+            &default_opts,
+        );
+        assert_eq!(s_board, s_board_reordered);
+
+        // Monolithic tier1 vs split tier1_board never collide even with identical buckets.
+        let s_mono = trt_static_role_timing_subdir(
+            arch,
+            TrtModelRole::T1,
+            0,
+            false,
+            &b_board,
+            &default_opts,
+        );
+        assert_ne!(s_board, s_mono);
+
+        // Adding a bucket changes the static timing subdir (triggering clean serial warm).
+        let b_board_plus = [(16, 0), (32, 0), (64, 0), (128, 0), (192, 0)];
+        let s_board_plus = trt_static_role_timing_subdir(
+            arch,
+            TrtModelRole::T1Board,
+            0,
+            false,
+            &b_board_plus,
+            &default_opts,
+        );
+        assert_ne!(s_board, s_board_plus);
+        assert!(s_board_plus.starts_with(&trt_static_role_timing_prefix(
+            arch,
+            TrtModelRole::T1Board,
+            &default_opts
+        )));
+
+        // extra_dim (u_pub / hs_slots), per_side_necro, fp16, and opt_level all separate caches.
+        let s_world_u128 = trt_static_role_timing_subdir(
+            arch,
+            TrtModelRole::T1World,
+            128,
+            false,
+            &[(32, 0), (64, 0)],
+            &default_opts,
+        );
+        let s_world_u256 = trt_static_role_timing_subdir(
+            arch,
+            TrtModelRole::T1World,
+            256,
+            false,
+            &[(32, 0), (64, 0)],
+            &default_opts,
+        );
+        assert_ne!(s_world_u128, s_world_u256);
+
+        let s_t2_a = trt_static_role_timing_subdir(
+            arch,
+            TrtModelRole::T2,
+            1025,
+            false,
+            &[(32, 2048), (64, 4096)],
+            &default_opts,
+        );
+        let s_t2_b = trt_static_role_timing_subdir(
+            arch,
+            TrtModelRole::T2,
+            1025,
+            false,
+            &[(32, 2048), (64, 8192)],
+            &default_opts,
+        );
+        let s_t2_necro = trt_static_role_timing_subdir(
+            arch,
+            TrtModelRole::T2,
+            1025,
+            true,
+            &[(32, 2048), (64, 4096)],
+            &default_opts,
+        );
+        assert_ne!(s_t2_a, s_t2_b);
+        assert_ne!(s_t2_a, s_t2_necro);
+
+        let fp32_opts = TrtBuilderOptsSig {
+            fp16: false,
+            ..default_opts.clone()
+        };
+        let opt5_opts = TrtBuilderOptsSig {
+            opt_level: Some("5".to_string()),
+            ..default_opts.clone()
+        };
+        assert_ne!(
+            trt_static_role_timing_subdir(arch, TrtModelRole::T1Board, 0, false, &b_board, &fp32_opts),
+            s_board
+        );
+        assert_ne!(
+            trt_static_role_timing_subdir(arch, TrtModelRole::T1Board, 0, false, &b_board, &opt5_opts),
+            s_board
+        );
+    }
+
+    #[test]
+    fn trt_cold_role_serial_stage_commit_and_warm_no_clobber() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let root = temp_dir().join(format!("lattice_ort_tc_merge_{}_{stamp}", process_id()));
-        let shared = root.join("shared");
-        create_dir_all(&shared).unwrap();
-        assert!(!dir_has_timing_file(&shared));
-        write_file(shared.join("cache_sm89.timing"), b"seed").unwrap();
-        assert!(dir_has_timing_file(&shared));
+        let root = temp_dir().join(format!("lattice_ort_role_tc_{}_{stamp}", process_id()));
+        let legacy_dir = root.join("arbc48_s50_k104_d22");
+        let tc_board = root.join("arbc48_s50_k104_d22_t1board_st_1111");
+        let tc_t2 = root.join("arbc48_s50_k104_d22_t2_st_2222");
+        let tc_world = root.join("arbc48_s50_k104_d22_t1world_st_3333");
+        let tc_t2e = root.join("arbc48_s50_k104_d22_t2e_st_4444");
+        create_dir_all(&legacy_dir).unwrap();
+        write_file(legacy_dir.join("cache_sm89.timing"), b"LEGACY").unwrap();
 
-        let (s1, s2) = build_cold_static_parallel(
-            2,
-            &|i, td| {
-                let d = td.expect("temp timing dir");
-                assert!(d.join("cache_sm89.timing").is_file());
-                if i == 1 {
-                    write_file(d.join("cache_sm89.timing"), b"larger_timing_blob_12345")?;
-                }
-                Ok(i)
+        // Gen 1 (cold migration): all 4 roles are cold and seeded read-only from legacy.
+        let cold_plans = [
+            StaticRolePlan {
+                role: TrtModelRole::T1Board,
+                n_buckets: 4,
+                role_tc: Some(tc_board.clone()),
+                warm: false,
+                seed_dir: Some((legacy_dir.clone(), "legacy")),
+                all_buckets_need_build: true,
+            },
+            StaticRolePlan {
+                role: TrtModelRole::T2,
+                n_buckets: 3,
+                role_tc: Some(tc_t2.clone()),
+                warm: false,
+                seed_dir: Some((legacy_dir.clone(), "legacy")),
+                all_buckets_need_build: true,
+            },
+            StaticRolePlan {
+                role: TrtModelRole::T1World,
+                n_buckets: 2,
+                role_tc: Some(tc_world.clone()),
+                warm: false,
+                seed_dir: Some((legacy_dir.clone(), "legacy")),
+                all_buckets_need_build: true,
+            },
+            StaticRolePlan {
+                role: TrtModelRole::T2Energy,
+                n_buckets: 2,
+                role_tc: Some(tc_t2e.clone()),
+                warm: false,
+                seed_dir: Some((legacy_dir.clone(), "legacy")),
+                all_buckets_need_build: true,
+            },
+        ];
+
+        // Track in-flight concurrency per role to prove no two buckets of the SAME cold role
+        // ever execute concurrently against the same timing file.
+        let inflight = [
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ];
+        let role_slot = |r: TrtModelRole| match r {
+            TrtModelRole::T1Board => 0,
+            TrtModelRole::T2 => 1,
+            TrtModelRole::T1World => 2,
+            TrtModelRole::T2Energy => 3,
+            TrtModelRole::T1 => unreachable!(),
+        };
+
+        let (sessions1, reports1) = build_cold_static_by_role(
+            &cold_plans,
+            &|role, idx, td, _ws| {
+                let slot = role_slot(role);
+                let prev = inflight[slot].fetch_add(1, AcqRel);
+                assert_eq!(prev, 0, "cold role {role:?} ran two buckets concurrently");
+                let d = td.expect("cold staging dir");
+                let tf = d.join("cache_sm89.timing");
+                let cur = read_to_string(&tf)?;
+                assert!(cur.starts_with("LEGACY"));
+                // Simulate TRT appending this static bucket's tactics to the role's timing file.
+                write_file(&tf, format!("{cur}|{}#b{idx}", role.tag()))?;
+                inflight[slot].fetch_sub(1, AcqRel);
+                Ok((role, idx))
             },
             2,
-            &|j, td| {
-                let d = td.expect("temp timing dir");
-                assert!(d.join("cache_sm89.timing").is_file());
-                Ok(j + 10)
-            },
-            2,
-            Some(&shared),
         )
         .unwrap();
-        assert_eq!(s1, vec![0, 1]);
-        assert_eq!(s2, vec![10, 11]);
-        let merged = read_to_string(shared.join("cache_sm89.timing")).unwrap();
-        assert_eq!(merged, "larger_timing_blob_12345");
+
+        assert_eq!(sessions1[0].len(), 4);
+        assert_eq!(sessions1[1].len(), 3);
+        assert_eq!(sessions1[2].len(), 2);
+        assert_eq!(sessions1[3].len(), 2);
+        assert!(reports1.iter().all(|r| !r.warm && r.committed));
+
+        // Legacy timing file is untouched; every role's committed file has ALL its buckets in order
+        // and ZERO cross-role entries!
+        assert_eq!(read_to_string(legacy_dir.join("cache_sm89.timing")).unwrap(), "LEGACY");
+        let board_tc_text = read_to_string(tc_board.join("cache_sm89.timing")).unwrap();
+        let t2_tc_text = read_to_string(tc_t2.join("cache_sm89.timing")).unwrap();
+        let world_tc_text = read_to_string(tc_world.join("cache_sm89.timing")).unwrap();
+        let t2e_tc_text = read_to_string(tc_t2e.join("cache_sm89.timing")).unwrap();
+        assert_eq!(
+            board_tc_text,
+            "LEGACY|t1board#b0|t1board#b1|t1board#b2|t1board#b3"
+        );
+        assert_eq!(t2_tc_text, "LEGACY|t2#b0|t2#b1|t2#b2");
+        assert_eq!(world_tc_text, "LEGACY|t1world#b0|t1world#b1");
+        assert_eq!(t2e_tc_text, "LEGACY|t2e#b0|t2e#b1");
+
+        // Gen 2+ (steady-state warm): parallel fan-out reads private copies of each role's
+        // committed timing cache and NEVER overwrites or clobbers the persistent role_tc!
+        let warm_plans = [
+            StaticRolePlan {
+                role: TrtModelRole::T1Board,
+                n_buckets: 4,
+                role_tc: Some(tc_board.clone()),
+                warm: dir_has_timing_file(&tc_board),
+                seed_dir: None,
+                all_buckets_need_build: true,
+            },
+            StaticRolePlan {
+                role: TrtModelRole::T2,
+                n_buckets: 3,
+                role_tc: Some(tc_t2.clone()),
+                warm: dir_has_timing_file(&tc_t2),
+                seed_dir: None,
+                all_buckets_need_build: true,
+            },
+            StaticRolePlan {
+                role: TrtModelRole::T1World,
+                n_buckets: 2,
+                role_tc: Some(tc_world.clone()),
+                warm: dir_has_timing_file(&tc_world),
+                seed_dir: None,
+                all_buckets_need_build: true,
+            },
+            StaticRolePlan {
+                role: TrtModelRole::T2Energy,
+                n_buckets: 2,
+                role_tc: Some(tc_t2e.clone()),
+                warm: dir_has_timing_file(&tc_t2e),
+                seed_dir: None,
+                all_buckets_need_build: true,
+            },
+        ];
+        assert!(warm_plans.iter().all(|p| p.warm));
+
+        let (sessions2, reports2) = build_cold_static_by_role(
+            &warm_plans,
+            &|role, idx, td, _ws| {
+                let d = td.expect("warm read-only copy dir");
+                let tf = d.join("cache_sm89.timing");
+                let cur = read_to_string(&tf)?;
+                // Even if an earlier bucket on the same worker mutated its private copy,
+                // it only affects that worker's temp dir, never the persistent role_tc.
+                assert!(!cur.is_empty());
+                write_file(&tf, format!("PARTIAL_WORKER_WRITE_{}_{idx}", role.tag()))?;
+                Ok((role, idx))
+            },
+            2,
+        )
+        .unwrap();
+
+        assert_eq!(sessions2[0].len(), 4);
+        assert!(reports2.iter().all(|r| r.warm && !r.committed));
+
+        // Persistent per-role timing caches are 100% intact (never clobbered!).
+        assert_eq!(
+            read_to_string(tc_board.join("cache_sm89.timing")).unwrap(),
+            board_tc_text
+        );
+        assert_eq!(read_to_string(tc_t2.join("cache_sm89.timing")).unwrap(), t2_tc_text);
+        assert_eq!(
+            read_to_string(tc_world.join("cache_sm89.timing")).unwrap(),
+            world_tc_text
+        );
+        assert_eq!(
+            read_to_string(tc_t2e.join("cache_sm89.timing")).unwrap(),
+            t2e_tc_text
+        );
+
+        let _ = remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trt_cold_role_failure_partial_and_atomic_no_clobber() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = temp_dir().join(format!("lattice_ort_role_edge_{}_{stamp}", process_id()));
+        create_dir_all(&root).unwrap();
+
+        // 1. Mid-role failure must NOT publish an incomplete timing cache.
+        let tc_fail = root.join("fail_role");
+        let fail_plans = [StaticRolePlan {
+            role: TrtModelRole::T1Board,
+            n_buckets: 4,
+            role_tc: Some(tc_fail.clone()),
+            warm: false,
+            seed_dir: None,
+            all_buckets_need_build: true,
+        }];
+        let err = build_cold_static_by_role(
+            &fail_plans,
+            &|_role, idx, td, _ws| {
+                let d = td.expect("stage dir");
+                write_file(d.join("cache_sm89.timing"), format!("b{idx}"))?;
+                if idx == 2 {
+                    return Err(anyhow!("simulated OOM on bucket 2"));
+                }
+                Ok(idx)
+            },
+            2,
+        );
+        assert!(err.is_err());
+        assert!(!dir_has_timing_file(&tc_fail));
+
+        // 2. Partial pre-existing engines (`all_buckets_need_build == false`) must NOT commit
+        // an incomplete timing file to `role_tc`.
+        let tc_partial = root.join("partial_role");
+        let partial_plans = [StaticRolePlan {
+            role: TrtModelRole::T1Board,
+            n_buckets: 3,
+            role_tc: Some(tc_partial.clone()),
+            warm: false,
+            seed_dir: None,
+            all_buckets_need_build: false,
+        }];
+        let (sess_p, rep_p) = build_cold_static_by_role(
+            &partial_plans,
+            &|_role, idx, td, _ws| {
+                let d = td.expect("stage dir");
+                write_file(d.join("cache_sm89.timing"), format!("partial_{idx}"))?;
+                Ok(idx)
+            },
+            2,
+        )
+        .unwrap();
+        assert_eq!(sess_p[0], vec![0, 1, 2]);
+        assert!(!rep_p[0].committed);
+        assert!(!dir_has_timing_file(&tc_partial));
+
+        // 3. Disabled timing cache (`role_tc == None`) passes `timing_override == None`.
+        let disabled_plans = [StaticRolePlan {
+            role: TrtModelRole::T1Board,
+            n_buckets: 2,
+            role_tc: None,
+            warm: false,
+            seed_dir: None,
+            all_buckets_need_build: true,
+        }];
+        let (sess_d, rep_d) = build_cold_static_by_role(
+            &disabled_plans,
+            &|_role, idx, td, _ws| {
+                assert!(td.is_none());
+                Ok(idx)
+            },
+            2,
+        )
+        .unwrap();
+        assert_eq!(sess_d[0], vec![0, 1]);
+        assert!(!rep_d[0].committed);
+
+        // 4. `commit_timing_files_atomic` refuses to overwrite a larger timing file with a
+        // smaller one and leaves zero `.tmp.*` artifacts.
+        let src_small = root.join("src_small");
+        let src_large = root.join("src_large");
+        let dst = root.join("dst_atomic");
+        create_dir_all(&src_small).unwrap();
+        create_dir_all(&src_large).unwrap();
+        write_file(src_large.join("cache_sm89.timing"), b"COMPLETE_ALL_4_BUCKETS").unwrap();
+        write_file(src_small.join("cache_sm89.timing"), b"TINY").unwrap();
+        assert!(commit_timing_files_atomic(&src_large, &dst));
+        assert_eq!(
+            read_to_string(dst.join("cache_sm89.timing")).unwrap(),
+            "COMPLETE_ALL_4_BUCKETS"
+        );
+        // Smaller file must NOT clobber existing larger file.
+        assert!(commit_timing_files_atomic(&src_small, &dst));
+        assert_eq!(
+            read_to_string(dst.join("cache_sm89.timing")).unwrap(),
+            "COMPLETE_ALL_4_BUCKETS"
+        );
+        let leftovers: Vec<_> = read_dir(&dst)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // 5. `find_cold_role_seed_dir` prefers largest compatible sibling, ignores other roles,
+        // and falls back to legacy `<arch_sig>` only when provided.
+        let tc_root = root.join("trt_timing_cache");
+        let arch = "arbc48_s50_k104_d22";
+        let legacy = tc_root.join(arch);
+        let sib_small = tc_root.join(format!("{arch}_t1board_st_aaaa"));
+        let sib_big = tc_root.join(format!("{arch}_t1board_st_bbbb"));
+        let other_role = tc_root.join(format!("{arch}_t2_st_cccc"));
+        let target = tc_root.join(format!("{arch}_t1board_st_dddd"));
+        for d in [&legacy, &sib_small, &sib_big, &other_role] {
+            create_dir_all(d).unwrap();
+        }
+        write_file(legacy.join("cache.timing"), b"LEGACY_SEED").unwrap();
+        write_file(sib_small.join("cache.timing"), b"SIB_1").unwrap();
+        write_file(sib_big.join("cache.timing"), b"SIB_LARGER_COMPLETE").unwrap();
+        write_file(
+            other_role.join("cache.timing"),
+            b"HUGE_OTHER_ROLE_TIMING_CACHE_DATA_SHOULD_BE_IGNORED",
+        )
+        .unwrap();
+
+        let prefix = format!("{arch}_t1board_st_");
+        let (picked, src) = find_cold_role_seed_dir(&target, &prefix, Some(arch)).unwrap();
+        assert_eq!(picked, sib_big);
+        assert_eq!(src, "sibling");
+
+        // Without siblings, falls back to legacy when allowed, or None when disallowed.
+        let _ = remove_dir_all(&sib_small);
+        let _ = remove_dir_all(&sib_big);
+        let (picked_leg, src_leg) = find_cold_role_seed_dir(&target, &prefix, Some(arch)).unwrap();
+        assert_eq!(picked_leg, legacy);
+        assert_eq!(src_leg, "legacy");
+        assert!(find_cold_role_seed_dir(&target, &prefix, None).is_none());
+
         let _ = remove_dir_all(&root);
     }
 
