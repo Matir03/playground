@@ -5824,9 +5824,11 @@ fn is_zero_spell_plan(plan: &CombatSpellPlan) -> bool {
 /// `#1617 M4.1, M4.2, M6.3`):
 /// 0. 0-spell fast exits first (pure-unit fast path + direct-DP Step 0b/0c fast exit; strictly
 ///    dominates every non-empty plan).
-/// 1. Assumption-scoped blocking-clause loop on cached `SPELL_SAT_CACHE` up to
-///    `MAX_COMBAT_PARETO = 16`, blocking `(combat_cards, repeat_spent, sorcery_mana + ward_mana)`
-///    via lazily-built single-shot `se.mana_ge` literals (`#541` #2).
+/// 1. Assumption-scoped blocking-clause loop on cached `SPELL_SAT_CACHE` (with monotone
+///    `(cards, mana)` shrinking before blocking) up to `MAX_COMBAT_PARETO = 16`, blocking
+///    `(combat_cards, repeat_spent, sorcery_mana + ward_mana)` via lazily-built single-shot
+///    `se.mana_ge` literals (`#541` #2). If a warm cached solver hits `MAX_COMBAT_PARETO`,
+///    re-runs on a fresh `TurnSat::new_with_spells` so warm T1 and cold T2 return identical plans.
 /// 2. Optional keep-in-hand `Repeat` bounce synthesis.
 /// 3. Canonical deterministic sort by `CombatSpellPlan::canonical_sort_key()`.
 pub fn enumerate_combat_pareto(
@@ -5944,9 +5946,13 @@ pub fn enumerate_combat_pareto(
 
     let mut entries: Vec<ParetoEntry> = Vec::new();
     let mut zero_spell_plan: Option<CombatSpellPlan> = None;
+    let mut need_fresh_canonical = false;
 
-    with_spell_sat_entry(base, bh, hk, allow_exile, |sat, pareto_uses| {
-        // 1a. Fast 0-spell dominance check via `-any_spell` on the SAME cached solver!
+    let run_pareto_on_sat = |sat: &mut TurnSat,
+                             out_entries: &mut Vec<ParetoEntry>,
+                             out_zero: &mut Option<CombatSpellPlan>|
+     -> bool {
+        // 1a. Fast 0-spell dominance check via `-any_spell` on the SAME solver!
         let any_spell_lit = sat.spell_enc.as_deref().map_or(0, |se| se.any_spell);
         if any_spell_lit != 0 {
             if let SatResult::Witness(spec, order) =
@@ -5954,8 +5960,8 @@ pub fn enumerate_combat_pareto(
             {
                 if verify(base, &spec, &order).is_ok() {
                     if let Some(plan) = build_combat_spell_plan(base, order) {
-                        zero_spell_plan = Some(plan);
-                        return ((), false);
+                        *out_zero = Some(plan);
+                        return false;
                     }
                 }
             }
@@ -5966,7 +5972,7 @@ pub fn enumerate_combat_pareto(
         let mut verify_retries = 0usize;
         let mut added_block = false;
 
-        while entries.len() < MAX_COMBAT_PARETO {
+        while out_entries.len() < MAX_COMBAT_PARETO {
             // Use the single-shot non-mutating solve path so CaDiCaL stays in `SATISFIED` state
             // for `sat.val(...)` reads below, and handle verify-retries directly under `act`
             // (avoiding nested `retry_act` deactivation SIGABRT and preserving the 16-retry budget).
@@ -5998,7 +6004,7 @@ pub fn enumerate_combat_pareto(
                 added_block = true;
                 continue;
             }
-            let Some(plan) = build_combat_spell_plan(base, order) else {
+            let Some(mut plan) = build_combat_spell_plan(base, order) else {
                 let b = exact_model_block(sat);
                 if b.len() <= 1 {
                     break;
@@ -6008,26 +6014,171 @@ pub fn enumerate_combat_pareto(
                 continue;
             };
 
-            let wc_spent = spec.spells.cat2a_cards[3];
-            let trap_spent = spec.spells.cat2a_cards[4];
-            let doom_spent = spec.spells.combat_dooms;
-            let sat_total_m: usize = sat
-                .spell_enc
-                .as_deref()
-                .map_or(plan.total_mana_no_well() as usize, |se| {
-                    se.mana_terms
-                        .iter()
-                        .filter(|&&(l, _)| sat.val(l))
-                        .map(|&(_, w)| w)
-                        .sum()
+            let mut wc_spent = spec.spells.cat2a_cards[3];
+            let mut trap_spent = spec.spells.cat2a_cards[4];
+            let mut doom_spent = spec.spells.combat_dooms;
+            let read_sat_state = |sat: &TurnSat,
+                                  fallback_m: usize|
+             -> (([usize; 8], usize, usize, usize, usize), usize) {
+                let Some(se) = sat.spell_enc.as_deref() else {
+                    return (([0; 8], 0, 0, 0, 0), fallback_m);
+                };
+                let count_pool =
+                    |lits: &[i32]| -> usize { lits.iter().take_while(|&&l| sat.val(l)).count() };
+                let mut c1 = [0usize; 8];
+                for s in 0..8usize {
+                    c1[s] = count_pool(&se.used_cat1[s]);
+                }
+                let c_wc = count_pool(&se.used_wc);
+                let c_trap = count_pool(&se.used_trap);
+                let c_doom = count_pool(&se.used_doom);
+                let c_rep = count_pool(&se.rep_used);
+                let m: usize = se
+                    .mana_terms
+                    .iter()
+                    .filter(|&&(l, _)| sat.val(l))
+                    .map(|&(_, w)| w)
+                    .sum();
+                ((c1, c_wc, c_trap, c_doom, c_rep), m)
+            };
+            let build_ub_assumps = |sat: &mut TurnSat,
+                                    counts: &([usize; 8], usize, usize, usize, usize),
+                                    dec_pool: Option<usize>,
+                                    max_mana_lt: Option<usize>|
+             -> Vec<i32> {
+                let mut assumps = Vec::with_capacity(14);
+                assumps.push(act);
+                let m_lit = max_mana_lt.and_then(|m| {
+                    let max_m = sat.spell_enc.as_deref().map_or(0, |se| se.max_mana);
+                    if m > 0 && m <= max_m {
+                        let l = sat.ensure_mana_ge_lit(m);
+                        (l != 0).then_some(l)
+                    } else {
+                        None
+                    }
                 });
+                if let Some(se) = sat.spell_enc.as_deref() {
+                    for s in 0..8usize {
+                        let cur = counts.0[s];
+                        let ub = if dec_pool == Some(s) { cur - 1 } else { cur };
+                        if ub < se.used_cat1[s].len() {
+                            assumps.push(-se.used_cat1[s][ub]);
+                        }
+                    }
+                    let tail = [
+                        (8usize, &se.used_wc, counts.1),
+                        (9usize, &se.used_trap, counts.2),
+                        (10usize, &se.used_doom, counts.3),
+                        (11usize, &se.rep_used, counts.4),
+                    ];
+                    for (pid, lits, cur) in tail {
+                        let ub = if dec_pool == Some(pid) { cur - 1 } else { cur };
+                        if ub < lits.len() {
+                            assumps.push(-lits[ub]);
+                        }
+                    }
+                }
+                if let Some(ml) = m_lit {
+                    assumps.push(-ml);
+                }
+                assumps
+            };
+
+            let (mut counts, mut sat_total_m) =
+                read_sat_state(sat, plan.total_mana_no_well() as usize);
+            let mut exact_block = plan.needs_bounce_headroom.then(|| exact_model_block(sat));
+
+            // Monotone `(cards, mana)` shrinking before blocking so CaDiCaL never burns
+            // `MAX_COMBAT_PARETO` slots on non-minimal supersets or emits phase-dependent
+            // superset plans across warm vs cold `SPELL_SAT_CACHE` solvers.
+            let total_cards_of = |c: &([usize; 8], usize, usize, usize, usize)| -> usize {
+                c.0.iter().sum::<usize>() + c.1 + c.2 + c.3 + c.4
+            };
+            if sat.spell_enc.is_some() && total_cards_of(&counts) > 1 {
+                for pool in 0..12usize {
+                    loop {
+                        let cur_c = match pool {
+                            0..=7 => counts.0[pool],
+                            8 => counts.1,
+                            9 => counts.2,
+                            10 => counts.3,
+                            _ => counts.4,
+                        };
+                        if cur_c == 0 || total_cards_of(&counts) <= 1 {
+                            break;
+                        }
+                        let assumps =
+                            build_ub_assumps(sat, &counts, Some(pool), Some(sat_total_m + 1));
+                        let SatResult::Witness(s2, o2) =
+                            sat.complete_with_extra_single(fixes, &assumps)
+                        else {
+                            break;
+                        };
+                        if !verify_witness(base, &s2, &o2) {
+                            break;
+                        }
+                        let Some(p2) = build_combat_spell_plan(base, o2) else {
+                            break;
+                        };
+                        if p2.needs_bounce_headroom && !plan.needs_bounce_headroom {
+                            break;
+                        }
+                        let (new_counts, new_m) =
+                            read_sat_state(sat, p2.total_mana_no_well() as usize);
+                        if new_m > sat_total_m {
+                            break;
+                        }
+                        exact_block = p2.needs_bounce_headroom.then(|| exact_model_block(sat));
+                        plan = p2;
+                        wc_spent = s2.spells.cat2a_cards[3];
+                        trap_spent = s2.spells.cat2a_cards[4];
+                        doom_spent = s2.spells.combat_dooms;
+                        sat_total_m = new_m;
+                        counts = new_counts;
+                    }
+                }
+            }
+            if sat.spell_enc.is_some() && plan.combat_ward_mana > 0 {
+                while sat_total_m > 0 {
+                    let assumps = build_ub_assumps(sat, &counts, None, Some(sat_total_m));
+                    let SatResult::Witness(s2, o2) =
+                        sat.complete_with_extra_single(fixes, &assumps)
+                    else {
+                        break;
+                    };
+                    if !verify_witness(base, &s2, &o2) {
+                        break;
+                    }
+                    let Some(p2) = build_combat_spell_plan(base, o2) else {
+                        break;
+                    };
+                    if p2.needs_bounce_headroom && !plan.needs_bounce_headroom {
+                        break;
+                    }
+                    let (new_counts, new_m) =
+                        read_sat_state(sat, p2.total_mana_no_well() as usize);
+                    if new_m >= sat_total_m {
+                        break;
+                    }
+                    exact_block = p2.needs_bounce_headroom.then(|| exact_model_block(sat));
+                    plan = p2;
+                    wc_spent = s2.spells.cat2a_cards[3];
+                    trap_spent = s2.spells.cat2a_cards[4];
+                    doom_spent = s2.spells.combat_dooms;
+                    sat_total_m = new_m;
+                    counts = new_counts;
+                    if plan.combat_ward_mana == 0 {
+                        break;
+                    }
+                }
+            }
 
             // `#1617 M4.1` + `B6`:
             // - When `needs_bounce_headroom == true`, block ONLY this exact active SAT spell-cast
             //   conjunction so non-headroom / lower-mana orderings of the same cards are preserved!
             // - Otherwise block `(combat_cards, repeat_spent, wc_spent, trap_spent, doom_spent, sat_total_m)`.
             let block: Vec<i32> = if plan.needs_bounce_headroom {
-                exact_model_block(sat)
+                exact_block.unwrap_or_else(|| vec![-act])
             } else {
                 let mut b: Vec<i32> = vec![-act];
                 if let Some(se) = sat.spell_enc.as_deref() {
@@ -6063,7 +6214,7 @@ pub fn enumerate_combat_pareto(
                 b
             };
 
-            entries.push(ParetoEntry {
+            out_entries.push(ParetoEntry {
                 plan,
                 wc_spent,
                 trap_spent,
@@ -6078,8 +6229,17 @@ pub fn enumerate_combat_pareto(
             added_block = true;
         }
 
-        // Permanently deactivate this call's blocking clauses on the cached solver.
+        // Permanently deactivate this call's blocking clauses on the solver.
         sat.clause(&[-act]);
+        added_block
+    };
+
+    with_spell_sat_entry(base, bh, hk, allow_exile, |sat, pareto_uses| {
+        let was_fresh = sat.calls == 0;
+        let added_block = run_pareto_on_sat(sat, &mut entries, &mut zero_spell_plan);
+        if zero_spell_plan.is_none() && entries.len() >= MAX_COMBAT_PARETO && !was_fresh {
+            need_fresh_canonical = true;
+        }
         let mut evict = false;
         if added_block {
             *pareto_uses = pareto_uses.saturating_add(1);
@@ -6089,6 +6249,16 @@ pub fn enumerate_combat_pareto(
         }
         ((), evict)
     });
+
+    // Rare cap-hit canonicalization: when a warm cached solver hits `MAX_COMBAT_PARETO`,
+    // re-enumerate on a fresh solver so warm T1 and cold Rooted-T2 workers always produce
+    // the exact same canonical Pareto subset (eliminating `CardSettlement S0_ALT_CARD` drift).
+    if need_fresh_canonical {
+        let mut fresh_sat = TurnSat::new_with_spells(base, allow_exile);
+        entries.clear();
+        zero_spell_plan = None;
+        let _ = run_pareto_on_sat(&mut fresh_sat, &mut entries, &mut zero_spell_plan);
+    }
 
     if let Some(plan) = zero_spell_plan {
         return vec![plan];
@@ -6151,31 +6321,101 @@ pub fn enumerate_combat_pareto(
                 let Some(sp_id) = SpellId::from_u8(s as u8) else {
                     continue;
                 };
-                // Find the LAST cast of `sp_id` in `p.actions` not already preceded by `Repeat`.
-                let Some(last_pos) = p.actions.iter().rposition(|&mv| {
-                    move_spell_id(mv) == Some(sp_id)
+                // Find the FIRST cast of `sp_id` in `p.actions` not already preceded by `Repeat`,
+                // preferring earlier placement so subsequent unrepeated non-cantrips clear
+                // `needs_bounce_headroom` deterministically regardless of CaDiCaL cast ordering.
+                let Some(pos) = p.actions.iter().enumerate().find_map(|(idx, &mv)| {
+                    if move_spell_id(mv) != Some(sp_id) {
+                        return None;
+                    }
+                    if idx > 0
+                        && matches!(
+                            p.actions[idx - 1],
+                            MinionsMove::CastSpell {
+                                spell: SpellId::Repeat,
+                                ..
+                            }
+                        )
+                    {
+                        return None;
+                    }
+                    Some(idx)
                 }) else {
                     continue;
                 };
-                if last_pos > 0
-                    && matches!(
-                        p.actions[last_pos - 1],
-                        MinionsMove::CastSpell {
-                            spell: SpellId::Repeat,
-                            ..
-                        }
-                    )
-                {
-                    continue;
-                }
                 let mut cand_acts = Vec::with_capacity(p.actions.len() + 1);
-                cand_acts.extend_from_slice(&p.actions[..last_pos]);
+                cand_acts.extend_from_slice(&p.actions[..pos]);
                 cand_acts.push(MinionsMove::CastSpell {
                     spell: SpellId::Repeat,
                     target: NO_CELL,
                 });
-                cand_acts.extend_from_slice(&p.actions[last_pos..]);
-                if let Some(b_plan) = build_combat_spell_plan(base, cand_acts) {
+                cand_acts.extend_from_slice(&p.actions[pos..]);
+                let mut best_plan = build_combat_spell_plan(base, cand_acts);
+                // If in-place placement left `needs_bounce_headroom == true`, try hoisting
+                // `(Repeat, p.actions[pos])` before an earlier unrepeated spell cast so the
+                // headroom flag is invariant to arbitrary topological ordering of independent spells.
+                if best_plan.as_ref().is_some_and(|bp| bp.needs_bounce_headroom) {
+                    for ins in 0..pos {
+                        let Some(earlier_sp) = move_spell_id(p.actions[ins]) else {
+                            continue;
+                        };
+                        if earlier_sp == SpellId::Repeat || earlier_sp.is_cantrip() {
+                            continue;
+                        }
+                        if ins > 0
+                            && matches!(
+                                p.actions[ins - 1],
+                                MinionsMove::CastSpell {
+                                    spell: SpellId::Repeat,
+                                    ..
+                                }
+                            )
+                        {
+                            continue;
+                        }
+                        let mut hoisted = Vec::with_capacity(p.actions.len() + 1);
+                        hoisted.extend_from_slice(&p.actions[..ins]);
+                        hoisted.push(MinionsMove::CastSpell {
+                            spell: SpellId::Repeat,
+                            target: NO_CELL,
+                        });
+                        hoisted.push(p.actions[pos]);
+                        hoisted.extend_from_slice(&p.actions[ins..pos]);
+                        hoisted.extend_from_slice(&p.actions[pos + 1..]);
+                        if let Some(hp) = build_combat_spell_plan(base, hoisted) {
+                            if !hp.needs_bounce_headroom {
+                                best_plan = Some(hp);
+                                break;
+                            }
+                        }
+                        // Also try hoisting the immediately preceding Attack together with
+                        // `(Repeat, CastSpell)` when the bounced finisher depends on that attack.
+                        if pos > ins + 1
+                            && matches!(
+                                p.actions[pos - 1],
+                                MinionsMove::Attack { .. } | MinionsMove::AttackSplit { .. }
+                            )
+                        {
+                            let mut hoisted2 = Vec::with_capacity(p.actions.len() + 1);
+                            hoisted2.extend_from_slice(&p.actions[..ins]);
+                            hoisted2.push(p.actions[pos - 1]);
+                            hoisted2.push(MinionsMove::CastSpell {
+                                spell: SpellId::Repeat,
+                                target: NO_CELL,
+                            });
+                            hoisted2.push(p.actions[pos]);
+                            hoisted2.extend_from_slice(&p.actions[ins..pos - 1]);
+                            hoisted2.extend_from_slice(&p.actions[pos + 1..]);
+                            if let Some(hp) = build_combat_spell_plan(base, hoisted2) {
+                                if !hp.needs_bounce_headroom {
+                                    best_plan = Some(hp);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(b_plan) = best_plan {
                     let b_m = b_plan.total_mana_no_well() as usize;
                     pruned.push(ParetoEntry {
                         plan: b_plan,

@@ -2467,8 +2467,9 @@ enum Task {
         /// Remaining queued keys for the same turn start (`lat.start`), run sequentially in this slot
         /// so `lat.trunk` and `T2Cache` entries stay hot without concurrent miss races.
         group_keys: Vec<RootedKey>,
-        /// Optional complete `TurnSpec` witness shared across keys of this turn start (`reach_with_witness`).
-        group_witness: Option<TurnSpec>,
+        /// Optional fallback `TurnSpec` witness shared across keys of this turn start
+        /// (used only when an individual `RootedKey`'s own witness is `None`).
+        group_witness: Option<Arc<TurnSpec>>,
         /// Wall-clock start time for the generous `4x` deadlock safety cap.
         started_at: Instant,
         /// Per-task active CPU time (ns) accumulated only during this task's own `advance_rooted`
@@ -3287,7 +3288,13 @@ fn lat_of(task: &Task, t1: u32) -> &Lattice {
 /// to reuse the turn start's Tier-1 `Trunk` and keep `T2Cache` entries hot. When the shared pool runs low
 /// near the tail of the phase, remaining keys are split back into the pool carrying `trunk` so stealing
 /// workers reuse the computed Tier-1 trunk with zero duplicate trunk evals.
-type RootedKey = (Key, Option<CsNodeKey>, Option<PcbNodeKey>, Option<SpellNodeKey>);
+type RootedKey = (
+    Key,
+    Option<CsNodeKey>,
+    Option<PcbNodeKey>,
+    Option<SpellNodeKey>,
+    Option<Arc<TurnSpec>>,
+);
 
 struct RootedGroup {
     start: StepState,
@@ -3296,7 +3303,8 @@ struct RootedGroup {
     /// cleared once the group moves into [`RootedPool`].
     stages: Vec<Stage>,
     trunk: Option<Trunk>,
-    witness: Option<TurnSpec>,
+    /// Optional fallback witness used only when an individual key's own witness is `None`.
+    witness: Option<Arc<TurnSpec>>,
 }
 
 /// Shared rooted-phase work queue with lock-free queue-length, remaining-key counters, and
@@ -5335,7 +5343,8 @@ impl Worker<'_> {
                                 r.expansions,
                                 r.sinks().len(),
                             );
-                            let next = self.next_rooted_after(lat, group_keys, *group_witness)?;
+                            let next =
+                                self.next_rooted_after(lat, group_keys, group_witness.clone())?;
                             return Ok(Next::Replace(next.into_iter().collect()));
                         }
                     };
@@ -5383,7 +5392,8 @@ impl Worker<'_> {
                     writeln!(w, "{j}")?;
                     if inf != self.cfg.rooted.inflight {
                         // a twin: only its log line, no training records
-                        let next = self.next_rooted_after(lat, group_keys, *group_witness)?;
+                        let next =
+                            self.next_rooted_after(lat, group_keys, group_witness.clone())?;
                         return Ok(Next::Replace(next.into_iter().collect()));
                     }
                 }
@@ -5434,7 +5444,11 @@ impl Worker<'_> {
                     // next one when it ends (no pile-up of passes).
                     let mut next: Vec<Task> = Vec::new();
                     if timed_out || self.cfg.rank_visits == 0 || sinks.is_empty() {
-                        next.extend(self.next_rooted_after(lat, group_keys, *group_witness)?);
+                        next.extend(self.next_rooted_after(
+                            lat,
+                            group_keys,
+                            group_witness.clone(),
+                        )?);
                     } else {
                         if !group_keys.is_empty() {
                             if let Some(pool) = self.rooted_pool {
@@ -5443,7 +5457,7 @@ impl Worker<'_> {
                                     keys: take(group_keys),
                                     stages: Vec::new(),
                                     trunk: lat.trunk.clone(),
-                                    witness: *group_witness,
+                                    witness: group_witness.clone(),
                                 });
                             }
                         }
@@ -5502,7 +5516,7 @@ impl Worker<'_> {
                 if let (Some(rec), Some(w)) = (r.record_mean.take(), self.t2m.as_mut()) {
                     encode_t2(&lat.start, &rec, w, self.cfg.lview, self.lview_v2)?;
                 }
-                let next = self.next_rooted_after(lat, group_keys, *group_witness)?;
+                let next = self.next_rooted_after(lat, group_keys, group_witness.clone())?;
                 Ok(Next::Replace(next.into_iter().collect()))
             }
         }
@@ -5572,7 +5586,7 @@ impl Worker<'_> {
         &mut self,
         lat: &mut Lattice,
         group_keys: &mut Vec<RootedKey>,
-        group_witness: Option<TurnSpec>,
+        group_witness: Option<Arc<TurnSpec>>,
     ) -> Result<Option<Task>> {
         if !group_keys.is_empty() {
             let start = lat.start.clone();
@@ -5645,7 +5659,7 @@ impl Worker<'_> {
         start: StepState,
         group_keys: Vec<RootedKey>,
         trunk: Option<Trunk>,
-        witness: Option<TurnSpec>,
+        witness: Option<Arc<TurnSpec>>,
     ) -> Result<Option<Task>> {
         let mut keys_guard = RootedKeysGuard::new(group_keys, self.rooted_pool);
         loop {
@@ -5656,12 +5670,13 @@ impl Worker<'_> {
                 keys_guard.disarm();
                 return Ok(None);
             }
-            let Some((key, cs_key, pcb_key, spell_key)) = keys_guard.pop() else {
+            let Some((key, cs_key, pcb_key, spell_key, key_wit)) = keys_guard.pop() else {
                 break;
             };
             if let Some(pool) = self.rooted_pool {
                 pool.dec_left();
             }
+            let eff_wit = key_wit.as_deref().or(witness.as_deref());
             let mut lat = match self.make_rooted_lattice(start.clone(), trunk.clone()) {
                 Ok(l) => l,
                 Err(e) => {
@@ -5688,7 +5703,7 @@ impl Worker<'_> {
                 cs_key.as_ref(),
                 pcb_key.as_ref(),
                 spell_key.as_ref(),
-                witness.as_ref(),
+                eff_wit,
             ) {
                 Ok(r) => r,
                 Err(e) => {
@@ -5721,7 +5736,7 @@ impl Worker<'_> {
                                 cs_key.as_ref(),
                                 pcb_key.as_ref(),
                                 spell_key.as_ref(),
-                                witness.as_ref(),
+                                eff_wit,
                             )? {
                                 self.twin.push(Task::Rooted {
                                     lat: l2,
@@ -5741,7 +5756,7 @@ impl Worker<'_> {
                         r: Rooted::new(at),
                         tw,
                         group_keys: remaining_keys,
-                        group_witness: witness,
+                        group_witness: witness.clone().or(key_wit),
                         started_at: Instant::now(),
                         active_ns: 0,
                     }));
@@ -5754,7 +5769,7 @@ impl Worker<'_> {
                         cs_key.as_ref(),
                         pcb_key.as_ref(),
                         spell_key.as_ref(),
-                        witness.is_some(),
+                        eff_wit.is_some(),
                         &diag,
                     );
                 }
@@ -5803,14 +5818,14 @@ impl Worker<'_> {
                 }
                 let start = lat.start.clone();
                 let trunk = lat.trunk.clone();
-                let witness = *group_witness;
                 for key in group_keys.drain(..) {
+                    let fb_wit = key.4.clone().or_else(|| group_witness.clone());
                     donated.push(RootedGroup {
                         start: start.clone(),
                         keys: vec![key],
                         stages: Vec::new(),
                         trunk: trunk.clone(),
-                        witness,
+                        witness: fb_wit,
                     });
                 }
             }
@@ -5863,13 +5878,14 @@ impl Worker<'_> {
                         let grp = gq.pop().expect("nonempty");
                         break Some((grp.start, rk, grp.witness));
                     } else {
-                        break Some((last.start.clone(), rk, last.witness));
+                        break Some((last.start.clone(), rk, last.witness.clone()));
                     }
                 }
             };
-            let Some((s, (key, cs_key, pcb_key, spell_key), witness)) = popped else {
+            let Some((s, (key, cs_key, pcb_key, spell_key, key_wit), fallback_wit)) = popped else {
                 return Ok(None);
             };
+            let eff_wit = key_wit.as_deref().or(fallback_wit.as_deref());
             let mut lat = self.make_rooted_lattice(s, None)?;
             if lat.terminal.is_some() {
                 continue;
@@ -5879,7 +5895,7 @@ impl Worker<'_> {
                 cs_key.as_ref(),
                 pcb_key.as_ref(),
                 spell_key.as_ref(),
-                witness.as_ref(),
+                eff_wit,
             )? {
                 Ok(at) => {
                     let mut tw = None;
@@ -5894,7 +5910,7 @@ impl Worker<'_> {
                                 cs_key.as_ref(),
                                 pcb_key.as_ref(),
                                 spell_key.as_ref(),
-                                witness.as_ref(),
+                                eff_wit,
                             )? {
                                 self.twin.push(Task::Rooted {
                                     lat: l2,
@@ -5926,7 +5942,7 @@ impl Worker<'_> {
                         cs_key.as_ref(),
                         pcb_key.as_ref(),
                         spell_key.as_ref(),
-                        witness.is_some(),
+                        eff_wit.is_some(),
                         &diag,
                     );
                 }
@@ -7308,7 +7324,7 @@ impl Worker<'_> {
                 .map(|&(n, _)| n)
                 .collect();
             if !nodes.is_empty() {
-                let wit = Some(*lat.nodes[at as usize].state().done());
+                let wit = Some(Arc::new(*lat.nodes[at as usize].state().done()));
                 let mut keys = Vec::with_capacity(nodes.len());
                 let mut stages = Vec::with_capacity(nodes.len());
                 for n in nodes {
@@ -7318,6 +7334,7 @@ impl Worker<'_> {
                         lat.node_cs_key(n),
                         lat.node_pcb_key(n),
                         lat.node_spell_key(n),
+                        wit.clone(),
                     ));
                     stages.push(nd.stage);
                 }
@@ -7404,6 +7421,7 @@ impl Worker<'_> {
                 .map(|(_, &n)| n)
                 .collect();
             if !rest.is_empty() {
+                let wit_arc = wit.map(Arc::new);
                 let mut keys = Vec::with_capacity(rest.len());
                 let mut stages = Vec::with_capacity(rest.len());
                 for n in rest {
@@ -7413,6 +7431,7 @@ impl Worker<'_> {
                         lat.node_cs_key(n),
                         lat.node_pcb_key(n),
                         lat.node_spell_key(n),
+                        wit_arc.clone(),
                     ));
                     stages.push(nd.stage);
                 }
@@ -7422,7 +7441,7 @@ impl Worker<'_> {
                     keys,
                     stages,
                     trunk: None,
-                    witness: wit,
+                    witness: wit_arc,
                 });
             }
         }
@@ -8206,7 +8225,7 @@ impl Worker<'_> {
                             }
                             if !nodes.is_empty() {
                                 lat.ensure_state(target);
-                                let wit = Some(*lat.nodes[target as usize].state().done());
+                                let wit = Some(Arc::new(*lat.nodes[target as usize].state().done()));
                                 let mut keys = Vec::with_capacity(nodes.len());
                                 let mut stages = Vec::with_capacity(nodes.len());
                                 for n in nodes {
@@ -8216,6 +8235,7 @@ impl Worker<'_> {
                                         lat.node_cs_key(n),
                                         lat.node_pcb_key(n),
                                         lat.node_spell_key(n),
+                                        wit.clone(),
                                     ));
                                     stages.push(nd.stage);
                                 }
@@ -11265,6 +11285,65 @@ fn rooted_phase(
     rooted_phase_with(cfg, bid, lview_v2, cfg.arb_roster, eval, c, q, t1_dir, t2_dir)
 }
 
+/// Merge surviving [`RootedGroup`]s that share the same `(flipped, salt, base.key())` into a
+/// single turn-start group (sharing `trunk` and `T2Cache` locality) while preserving each key's
+/// own `Option<Arc<TurnSpec>>` witness across merging and shallowest-first sorting.
+fn merge_rooted_groups(mut surviving: Vec<RootedGroup>, seed: u64) -> Vec<RootedGroup> {
+    for grp in &mut surviving {
+        if grp.witness.is_some() {
+            for k in &mut grp.keys {
+                if k.4.is_none() {
+                    k.4 = grp.witness.clone();
+                }
+            }
+        }
+    }
+    let hasher = FixedState::with_seed(seed);
+    surviving.sort_by_cached_key(|g| {
+        let bk = g.start.base.key();
+        let mut h = hasher.build_hasher();
+        bk.hash(&mut h);
+        g.start.flipped.hash(&mut h);
+        g.start.salt.hash(&mut h);
+        (h.finish(), bk, g.start.flipped, g.start.salt)
+    });
+    let mut groups: Vec<RootedGroup> = Vec::with_capacity(surviving.len());
+    for grp in surviving {
+        let same = groups.last().is_some_and(|g| {
+            g.start.flipped == grp.start.flipped
+                && g.start.salt == grp.start.salt
+                && g.start.base.key() == grp.start.base.key()
+        });
+        if same {
+            let dst = groups.last_mut().expect("nonempty");
+            dst.keys.extend(grp.keys);
+            if dst.witness.is_none() {
+                dst.witness = grp.witness;
+            }
+            if dst.trunk.is_none() {
+                dst.trunk = grp.trunk;
+            }
+        } else {
+            groups.push(grp);
+        }
+    }
+    // Shallowest keys popped first (highest commitment count at front, lowest at back for `.pop()`)
+    // so upper-subtree expansions warm `T2Cache` for deeper nodes of the same turn start.
+    for g in &mut groups {
+        g.keys
+            .sort_by(|a, b| b.0.mask.count_ones().cmp(&a.0.mask.count_ones()));
+    }
+    // LPT scheduling: put heaviest groups (most keys, shallowest root key) at the back so
+    // `RootedPool::pop` launches them first and leaves only fast deep singletons for the tail.
+    groups.sort_by_key(|g| {
+        (
+            g.keys.len(),
+            Reverse(g.keys.last().map_or(u32::MAX, |k| k.0.mask.count_ones())),
+        )
+    });
+    groups
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rooted_phase_with(
     cfg: &GenConfig,
@@ -11370,48 +11449,7 @@ fn rooted_phase_with(
         // Group searches sharing the same turn start together (in deterministic random start order)
         // so each worker slot runs a turn start's nodes sequentially: reusing `lat.trunk` across all
         // searches of that turn start and keeping `T2Cache` entries hot without concurrent miss races.
-        let hasher = FixedState::with_seed(cfg.seed);
-        surviving.sort_by_cached_key(|g| {
-            let bk = g.start.base.key();
-            let mut h = hasher.build_hasher();
-            bk.hash(&mut h);
-            g.start.flipped.hash(&mut h);
-            g.start.salt.hash(&mut h);
-            (h.finish(), bk, g.start.flipped, g.start.salt)
-        });
-        let mut groups: Vec<RootedGroup> = Vec::with_capacity(surviving.len());
-        for grp in surviving {
-            let same = groups.last().is_some_and(|g| {
-                g.start.flipped == grp.start.flipped
-                    && g.start.salt == grp.start.salt
-                    && g.start.base.key() == grp.start.base.key()
-            });
-            if same {
-                let dst = groups.last_mut().expect("nonempty");
-                dst.keys.extend(grp.keys);
-                if dst.witness.is_none() {
-                    dst.witness = grp.witness;
-                }
-                if dst.trunk.is_none() {
-                    dst.trunk = grp.trunk;
-                }
-            } else {
-                groups.push(grp);
-            }
-        }
-        // Shallowest keys popped first (highest commitment count at front, lowest at back for `.pop()`)
-        // so upper-subtree expansions warm `T2Cache` for deeper nodes of the same turn start.
-        for g in &mut groups {
-            g.keys.sort_by(|a, b| b.0.mask.count_ones().cmp(&a.0.mask.count_ones()));
-        }
-        // LPT scheduling: put heaviest groups (most keys, shallowest root key) at the back so
-        // `RootedPool::pop` launches them first and leaves only fast deep singletons for the tail.
-        groups.sort_by_key(|g| {
-            (
-                g.keys.len(),
-                Reverse(g.keys.last().map_or(u32::MAX, |k| k.0.mask.count_ones())),
-            )
-        });
+        let groups = merge_rooted_groups(surviving, cfg.seed);
         (total, groups)
     };
     let n_groups = groups_vec.len();
@@ -11651,7 +11689,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant};
 
     use anyhow::{anyhow, Result};
     use half::f16;
@@ -11663,7 +11701,8 @@ mod tests {
         clamp_reset_turn_cap, decided_turn_ok, default_necro_mix, default_roster_mix,
         effective_temp1_dir1, encode_mla2_record, encode_mlae_record, encode_mlrs_entry,
         encode_msta_record, encode_turn_lv, generate, is_decided_turn, latgen_mem_enabled,
-        load_carryover, load_mvar, load_pool, make_worker, outcome_z, parse_mp_probs,
+        load_carryover, load_mvar, load_pool, make_worker, merge_rooted_groups, outcome_z,
+        parse_mp_probs,
         parse_necro_mix, parse_roster_mix, pick_boltzmann_q, pick_root_child, played_turns,
         req_is_t1, rooted_phase, sample_necro_mix, sample_necros_used_subset, save_carryover,
         save_mvar, save_pool, select_stage_balanced, t1_batch_should_send, t1_quota_progress,
@@ -11680,8 +11719,9 @@ mod tests {
         VAR_SRC_CHOSEN, VAR_SRC_T1, VAR_SRC_T2,
     };
     use crate::game::{
-        Minions, MinionsState, LEGACY_STATE_BYTES, MAX_TURNS, STATE_BYTES, STATE_BYTES_V2,
-        STATE_BYTES_V3, STATE_BYTES_V5, STATE_BYTES_V6, STATE_BYTES_V7,
+        encode_cell, Minions, MinionsState, LEGACY_STATE_BYTES, MAX_TURNS, PHASE_ATTACK,
+        STATE_BYTES, STATE_BYTES_V2, STATE_BYTES_V3, STATE_BYTES_V5, STATE_BYTES_V6,
+        STATE_BYTES_V7,
     };
     use crate::lattice::tests::HashLatticeEval;
     use crate::lattice::{
@@ -11709,7 +11749,7 @@ mod tests {
         REC_BYTES_S16,
     };
     use crate::tier1::{T1Params, Tier1};
-    use crate::turn::MOVE_EXILE;
+    use crate::turn::{TurnSpec, MOVE_EXILE, MOVE_OFF, TARGET_STAY};
     use crate::units::{
         sample_roster, Attack, RosterKind, Unit, UnitDef, UnitTable, ADOPTED_CATALOG,
         ALL_ADV_NECROS_MASK, CAT_CERBERUS, CAT_HAUNT, CAT_HORROR, CAT_SORCERER, CAT_VOID,
@@ -12132,7 +12172,7 @@ mod tests {
         let start = StepState::begin(&MinionsState::with_bid(3), 77);
         let q = Mutex::new(vec![RootedGroup {
             start: start.clone(),
-            keys: vec![(Key::default(), None, None, None)],
+            keys: vec![(Key::default(), None, None, None, None)],
             stages: vec![start.stage],
             trunk: None,
             witness: None,
@@ -12209,7 +12249,7 @@ mod tests {
         let pool = RootedPool::new(
             vec![RootedGroup {
                 start: start.clone(),
-                keys: vec![(Key::default(), None, None, None); 4],
+                keys: vec![(Key::default(), None, None, None, None); 4],
                 stages: Vec::new(),
                 trunk: None,
                 witness: None,
@@ -12341,7 +12381,7 @@ mod tests {
         let stage = start.stage;
         let q = Mutex::new(vec![RootedGroup {
             start,
-            keys: vec![(Key::default(), None, None, None); 6],
+            keys: vec![(Key::default(), None, None, None, None); 6],
             stages: vec![stage; 6],
             trunk: None,
             witness: None,
@@ -12372,7 +12412,7 @@ mod tests {
         // 1. Unit check: RootedKeysGuard and RootedPhaseGroups decrement `pool.left` accurately
         //    and set `pool.is_aborted()` on panic/early drop while holding `N` undonated keys.
         let start = StepState::begin(&MinionsState::with_bid(3), 101);
-        let dummy_keys = vec![(Key::default(), None, None, None); 7];
+        let dummy_keys = vec![(Key::default(), None, None, None, None); 7];
         let pool = RootedPool::new(
             vec![RootedGroup {
                 start: start.clone(),
@@ -12456,7 +12496,7 @@ mod tests {
         // holding 7 undonated `group_keys`) while the peer worker waits on `pool.left() > 0`.
         let q = Mutex::new(vec![RootedGroup {
             start,
-            keys: vec![(Key::default(), None, None, None); 8],
+            keys: vec![(Key::default(), None, None, None, None); 8],
             stages: vec![stage; 8],
             trunk: None,
             witness: None,
@@ -19147,6 +19187,201 @@ mod tests {
         assert!(rooted_q.lock().unwrap().is_empty());
         assert_eq!(c.rooted_errors.load(Relaxed), 0);
         assert!(c.t2_records.load(Relaxed) >= 1);
+    }
+
+    #[test]
+    fn wave25_rooted_group_merge_and_donate_preserves_per_key_witnesses() {
+        let td = tempdir().unwrap();
+        let mut cfg = base_cfg(td.path().to_path_buf());
+        cfg.workers = 2;
+        cfg.rooted_tasks = 2;
+        let t1_dir = cfg.out.join("t1");
+        let t2_dir = cfg.out.join("t2");
+        create_dir_all(&t1_dir).unwrap();
+        create_dir_all(&t2_dir).unwrap();
+
+        // Construct a clean 4-unit non-spell position (`PHASE_ATTACK`, 3 movable friendlies +
+        // 1 far enemy Necro whose fate is forced `TARGET_STAY` -> `start.stage == Stage::Moves`,
+        // `n_f == 0`). Build two conflicting 2-bit move keys (`key_a`: vars 0,1 = 0; `key_b`:
+        // vars 0,1 = 1) with distinct complete `TurnSpec` witnesses (`wit_a != wit_b`) that ONLY
+        // agree with their own key.
+        let mut pos = MinionsState::with_bid(3);
+        pos.cells = [0; NUM_CELLS];
+        pos.pstate = [0; NUM_CELLS];
+        pos.water = 0;
+        pos.side = 0;
+        pos.phase = PHASE_ATTACK;
+        pos.turn = 4;
+        pos.money = [0, 0];
+        let n0 = idx(2, 2);
+        let f1 = idx(3, 4);
+        let f2 = idx(5, 3);
+        let n1 = idx(8, 8);
+        pos.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        pos.cells[f1 as usize] = encode_cell(0, Unit::SKELETON);
+        pos.cells[f2 as usize] = encode_cell(0, Unit::ZOMBIE);
+        pos.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        pos.prime_nw_hist();
+        let start = StepState::begin(&pos, 25001);
+        assert_eq!(start.stage, Stage::Fates);
+
+        let step_off = MOVE_OFF[n0 as usize][idx(3, 2) as usize];
+        assert_ne!(step_off, 0);
+        assert_eq!(MOVE_OFF[f1 as usize][idx(4, 4) as usize], step_off);
+        assert_eq!(MOVE_OFF[f2 as usize][idx(6, 3) as usize], step_off);
+
+        let mut wit_a = TurnSpec::empty();
+        wit_a.targets[n1 as usize] = TARGET_STAY;
+        wit_a.moves[n0 as usize] = 0;
+        wit_a.moves[f1 as usize] = 0;
+        wit_a.moves[f2 as usize] = 0;
+
+        let mut wit_b = TurnSpec::empty();
+        wit_b.targets[n1 as usize] = TARGET_STAY;
+        wit_b.moves[n0 as usize] = step_off;
+        wit_b.moves[f1 as usize] = step_off;
+        wit_b.moves[f2 as usize] = step_off;
+
+        // `Lattice::new` runs `necro_kill`, which spares far enemy `n1` (`TARGET_STAY`) before
+        // building the root node, so `n_f == 0` and vars `0, 1, 2` are the three friendly moves
+        // (`n0, f2, f1`). Committing vars `0, 1` leaves var `2` undecided (`Stage::Moves`), and
+        // `wit_a` disagrees with `key_b` while `wit_b` disagrees with `key_a`.
+        let key_a = Key::default().with(0, 0).with(1, 0);
+        let key_b = Key::default().with(0, step_off).with(1, step_off);
+        let stage_a = Stage::Moves;
+        let stage_b = Stage::Moves;
+        assert_ne!(key_a, key_b);
+        assert_ne!(wit_a, wit_b);
+
+        let arc_a = Arc::new(wit_a);
+        let arc_b = Arc::new(wit_b);
+        let fake_trunk: Arc<[f16]> = Arc::from([f16::from_f32(0.75); 4]);
+
+        // Group 1 uses explicit per-key witness `arc_a`; Group 2 uses group-level `witness = Some(arc_b)`
+        // with `None` per-key slot (testing normalization before merge); Group 3 has `None` witness
+        // for root key (testing sibling fallback after merge).
+        let surviving = vec![
+            RootedGroup {
+                start: start.clone(),
+                keys: vec![(key_a, None, None, None, Some(arc_a.clone()))],
+                stages: vec![stage_a],
+                trunk: Some(fake_trunk.clone()),
+                witness: Some(arc_a.clone()),
+            },
+            RootedGroup {
+                start: start.clone(),
+                keys: vec![(key_b, None, None, None, None)],
+                stages: vec![stage_b],
+                trunk: None,
+                witness: Some(arc_b.clone()),
+            },
+            RootedGroup {
+                start: start.clone(),
+                keys: vec![(Key::default(), None, None, None, None)],
+                stages: vec![start.stage],
+                trunk: None,
+                witness: None,
+            },
+        ];
+
+        let merged = merge_rooted_groups(surviving, 25001);
+        assert_eq!(
+            merged.len(),
+            1,
+            "groups with identical (flipped, salt, base.key()) must merge into 1 RootedGroup"
+        );
+        let grp = &merged[0];
+        assert!(
+            grp.trunk.as_ref().is_some_and(|t| Arc::ptr_eq(t, &fake_trunk)),
+            "merged RootedGroup must preserve shared trunk"
+        );
+        assert_eq!(grp.keys.len(), 3);
+        let found_a = grp
+            .keys
+            .iter()
+            .find(|k| k.0 == key_a)
+            .expect("key_a present after merge");
+        let found_b = grp
+            .keys
+            .iter()
+            .find(|k| k.0 == key_b)
+            .expect("key_b present after merge");
+        let found_root = grp
+            .keys
+            .iter()
+            .find(|k| k.0 == Key::default())
+            .expect("root key present after merge");
+        assert_eq!(
+            found_a.4.as_deref(),
+            Some(&wit_a),
+            "key_a must preserve its own witness after merge"
+        );
+        assert_eq!(
+            found_b.4.as_deref(),
+            Some(&wit_b),
+            "key_b must preserve its own witness after merge (never clobbered by key_a's witness)"
+        );
+        assert!(
+            found_root.4.is_none(),
+            "key with None witness stays None until sibling fallback"
+        );
+        assert!(
+            grp.witness.is_some(),
+            "merged group must keep a sibling fallback witness"
+        );
+
+        // Verify per-key witnesses survive `RootedPool` -> `start_rooted_from_group` ->
+        // `donate_rooted_tail` (tail work-stealing) -> `next_rooted`, hitting the witness
+        // fast-path (`lat.nodes.len() == 2`) for BOTH `key_a` and `key_b`!
+        let c = GenCounters::default();
+        let pool = RootedPool::new(merged, 3);
+        let mut wk1 = make_worker(&cfg, 3, true, 0, &t1_dir, &t2_dir, &c);
+        wk1.rooted_pool = Some(&pool);
+        let mut wk2 = make_worker(&cfg, 3, true, 1, &t1_dir, &t2_dir, &c);
+        wk2.rooted_pool = Some(&pool);
+
+        // Shallowest key (`Key::default()`, 0 bits) pops first on wk1.
+        let t_root = wk1.next_rooted().unwrap().expect("root task");
+        let mut tasks = vec![t_root];
+        // Donate remaining 2 keys (`key_a`, `key_b`) back into `pool` with shared `trunk`.
+        wk1.donate_rooted_tail(&mut tasks);
+        assert_eq!(pool.q_len(), 2);
+
+        let mut reached_keys = Vec::new();
+        for _ in 0..2 {
+            match wk2.next_rooted().unwrap().expect("stolen task") {
+                Task::Rooted { lat, r, .. } => {
+                    let reached_key = lat.nodes[r.at as usize].key;
+                    assert_eq!(
+                        lat.nodes.len(),
+                        2,
+                        "donated key {reached_key:?} must hit its own witness fast-path (nodes.len() == 2, got {})",
+                        lat.nodes.len()
+                    );
+                    assert!(
+                        lat.trunk.as_ref().is_some_and(|t| Arc::ptr_eq(t, &fake_trunk)),
+                        "donated task must preserve shared trunk"
+                    );
+                    reached_keys.push(reached_key);
+                }
+                _ => panic!("expected Task::Rooted"),
+            }
+        }
+        assert!(reached_keys.contains(&key_a));
+        assert!(reached_keys.contains(&key_b));
+        // Negative control: using `wit_a` (the old clobbered group witness) for `key_b` must
+        // miss the witness fast-path (`nodes.len() > 2`, falling back to `reach_walk`).
+        let mut lat_wrong = Lattice::new(start).unwrap();
+        let _ = lat_wrong
+            .reach_with_witness(&key_b, Some(&wit_a))
+            .unwrap()
+            .expect("fallback reach_walk still succeeds");
+        assert!(
+            lat_wrong.nodes.len() > 2,
+            "clobbered wit_a on key_b must miss witness fast-path (got nodes.len() == {})",
+            lat_wrong.nodes.len()
+        );
+        assert_eq!(c.rooted_unreached.load(Relaxed), 0);
     }
 }
 
