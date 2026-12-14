@@ -5230,11 +5230,6 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
         if max_casts_e == 0 {
             continue;
         }
-        // Sound escape hatch for `3+`-hex displacement chains (e.g., `3x Stumble` or `DoubleStumble + Stumble`
-        // or pre-armed `Repeat` chains) exceeding the radius-2 `REACH_BALL` bound.
-        if max_hexes_e >= 3 {
-            return true;
-        }
         let max_r = max_hexes_e.min(2);
         // `#1618 M2.1`: `committed_stay_bb` excludes `bit(h1)` so `Fate::Stay` enemies can be displaced;
         // when `>= 2` displacement casts are affordable, exclude all non-Necro `Fate::Stay` enemies so
@@ -5355,6 +5350,12 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
                     return true;
                 }
             }
+        }
+        // Sound escape hatch for `3+`-hex displacement chains (e.g., `3x Stumble` or `DoubleStumble + Stumble`
+        // or pre-armed `Repeat` chains) exceeding the radius-2 `REACH_BALL` bound, checked ONLY after
+        // verifying `b_r != 0`, non-lethal pre-chipping at `h1`, and non-trivial fate interaction!
+        if max_hexes_e >= 3 {
+            return true;
         }
         // Fix (a): check per-unit new attack positions `u_atk_fi & !ring_h1` (`#243`),
         // with sound sole-chipper pruning (sole chipper gets `ATTACKED` at `h1` so cannot move).
@@ -12433,14 +12434,28 @@ mod w456_combat_legal_tests {
                 "B3.1: friendly Sticky + Earthquake must not prune Tier 2"
             );
 
-            // B3.2: 3x Stumble (max_hexes >= 3) -> Tier 2 returns true.
+            // B3.2: 3x Stumble (`max_hexes >= 3`):
+            // - Undamaged unchippable enemy cannot be displaced -> `false` (Wave-28 tightening);
+            // - Damaged `Fate::Kill` target with `b_r != 0` -> `true` (3+-hex chain escape hatch).
             let mut s3 = base_state(roster, &[(SpellId::Stumble, 3)], 0);
             s3.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
             s3.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
-            s3.cells[idx(3, 3) as usize] = encode_cell(1, u_grunt);
-            let root3 = Root::new(&s3);
-            let q3 = Query::open(&root3);
-            assert!(disp_tier2_may_help(&root3, &q3), "B3.2: 3x Stumble must return true");
+            let c_e3 = idx(3, 3);
+            s3.cells[c_e3 as usize] = encode_cell(1, u_grunt);
+            let root3_undmg = Root::new(&s3);
+            let q3_undmg = Query::open(&root3_undmg);
+            assert!(
+                !disp_tier2_may_help(&root3_undmg, &q3_undmg),
+                "B3.2a: 3x Stumble on undamaged unchippable enemy must return false"
+            );
+            s3.set_damage_on(c_e3, 1);
+            let root3_dmg = Root::new(&s3);
+            let mut q3_dmg = Query::open(&root3_dmg);
+            q3_dmg.fate[root3_dmg.enemy_at[c_e3 as usize] as usize] = Fate::Kill;
+            assert!(
+                disp_tier2_may_help(&root3_dmg, &q3_dmg),
+                "B3.2b: 3x Stumble on damaged Kill target must return true"
+            );
         }
 
         // N1 & B10: Doomed friendly Exile is LEGAL (plain unit frees hex for relay attacker!),
