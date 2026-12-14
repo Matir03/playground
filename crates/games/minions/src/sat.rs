@@ -7539,8 +7539,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 4);
-        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 4);
+        assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 16);
+        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 16);
         assert_eq!(
             sat_lru_lens(),
             (
@@ -7549,7 +7549,7 @@ mod tests {
                 TERRAIN_PURE_SAT_LRU_CAP,
                 TERRAIN_SPELL_SAT_LRU_CAP,
             ),
-            "terrain SAT LRUs must cap strictly at 4 and 4 without evicting main LRUs"
+            "terrain SAT LRUs must cap strictly at 16 and 16 without evicting main LRUs"
         );
 
         // Clearing terrain SAT caches drops ONLY terrain entries, preserving main caches intact.
