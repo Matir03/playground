@@ -43,6 +43,8 @@ export STEPS_EXACT_MEMO=${STEPS_EXACT_MEMO:-1}
 export STEPS_INC=${STEPS_INC:-1}
 export STEPS_DP_REALIZE=${STEPS_DP_REALIZE:-1}
 export LATTICE_STATIC_TRT=${LATTICE_STATIC_TRT:-1}
+export LATTICE_CG1_BOARD="${LATTICE_CG1_BOARD:-16,32,64,128}"
+export LATTICE_CG1_WORLD="${LATTICE_CG1_WORLD:-32,64,128,256}"
 export LATTICE_ONE_STREAM=${LATTICE_ONE_STREAM:-1}
 export LATTICE_FOLLOW_SPAWN_MRV=${LATTICE_FOLLOW_SPAWN_MRV:-1}
 export LATTICE_SPAWN_INHERIT=${LATTICE_SPAWN_INHERIT:-1}
@@ -53,7 +55,7 @@ export STEPS_PLAN_VERIFY_SHALLOW=${STEPS_PLAN_VERIFY_SHALLOW:-0}
 export STEPS_PLAN_VERIFY_BUDGET=${STEPS_PLAN_VERIFY_BUDGET:-1000}
 export STEPS_PLAN_VERIFY_DEEP=${STEPS_PLAN_VERIFY_DEEP:-1}
 export CUDA_CACHE_MAXSIZE=${CUDA_CACHE_MAXSIZE:-2147483648}
-export LATTICE_EVICT=${LATTICE_EVICT:-1}
+export LATTICE_EVICT=${LATTICE_EVICT:-3}
 
 g=${1:?usage: eval_match.sh <gen_num>}
 c=$(cat "$D/champion" 2>/dev/null || echo 0)
@@ -172,7 +174,7 @@ fi
 run_oom env LATTICE_SESSIONS="${GATE_SESSIONS:-2}" CHUNK_PAIRS="$CHUNK_PAIRS_EFF" MATCH_LOCKS="${MATCH_LOCKS:-gpu_match.lock}" \
   timeout "$T" python3 "$S7/chunked_match.py" "$BIN" steps-match \
   --a "${VP}$D/nets/gens$g" --b "${VP}$D/nets/gens$c" \
-  --pairs "$CP" --n1 "${EVAL_N1:-800}" --threads "${GATE_THREADS:-32}" \
+  --pairs "$CP" --n1 "${EVAL_N1:-400}" --threads "${GATE_THREADS:-32}" \
   --seed $((g * 1000 + 317)) \
   --spells-wave "$SPELLS_WAVE" --spells-det-k "$SPELLS_DET_K" \
   "${OPEN_ARGS[@]}" "${ROSTER_ARGS[@]}" "${NECRO_ARGS[@]}" "${NECRO_SEL_ARGS[@]}" "${TURN_CAP_ARGS[@]}" \
