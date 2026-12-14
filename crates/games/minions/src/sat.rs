@@ -1028,7 +1028,7 @@ pub fn has_combat_spells(base: &MinionsState) -> bool {
 }
 
 /// True iff side `base.side` holds at least one active Cat 2a enemy-displacement spell
-/// (`Stumble`, `DoubleStumble`, `ForceBack`, `WildCard`, `Trap`).
+/// (`Stumble`, `DoubleStumble`, `ForceBack`, `WildCard`, `Trap`) that is `Phi`-affordable at `ward = 0`.
 #[inline]
 pub fn has_disp_spells(base: &MinionsState) -> bool {
     if !base.spells_enabled {
@@ -1041,10 +1041,49 @@ pub fn has_disp_spells(base: &MinionsState) -> bool {
     if mask == 0 {
         return false;
     }
-    let hand = &sp.cold.hands[base.side as usize];
+    let me = base.side;
+    let m0 = i32::from(sp.mana);
+    let h0 = i32::from(sp.cold.hand_size(me));
+    if m0 + h0 < 0 {
+        return false;
+    }
+    let inf = base.side_has_inf_mana(me);
+    let hand = &sp.cold.hands[me as usize];
+    let hand_mw = if (sp.cold.active_mask & SpellId::ManaWell.bit()) != 0 {
+        hand[SpellId::ManaWell.index()]
+    } else {
+        0
+    };
+    let rep_armed = sp.repeat_spell;
+    let phi_max = m0 + h0 + i32::from(rep_armed);
+    let can_afford_disp = |base_cost: i32, is_cantrip: bool| -> bool {
+        let card_drop = i32::from(!is_cantrip);
+        // Mode A (`inf`, `phi_max`)
+        let need_a = if rep_armed {
+            if inf { 0 } else { base_cost }
+        } else if inf {
+            card_drop
+        } else {
+            card_drop + base_cost
+        };
+        if phi_max >= need_a {
+            return true;
+        }
+        // Mode B (`!inf && hand_mw > 0 && phi_max >= 1`, `inf = true`, `phi = phi_max - 1`)
+        if !inf && hand_mw > 0 && phi_max >= 1 {
+            let need_b = if rep_armed { 0 } else { card_drop };
+            if phi_max - 1 >= need_b {
+                return true;
+            }
+        }
+        false
+    };
     for id in 8usize..=12 {
         if (mask & (1u64 << id)) != 0 && hand[id] > 0 {
-            return true;
+            let sid = SpellId::from_u8(id as u8).expect("disp spell id");
+            if can_afford_disp(i32::from(sid.mana_cost()), sid.is_cantrip()) {
+                return true;
+            }
         }
     }
     false
