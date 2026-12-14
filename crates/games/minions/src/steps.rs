@@ -2288,6 +2288,51 @@ const STEP_POOL_CAP: usize = 512;
 thread_local! {
     static STEP_POOL: RefCell<Vec<Box<MaybeUninit<StepState>>>> =
         const { RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static STEP_RAW_CLONE_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn step_raw_clone_count() -> u64 {
+    STEP_RAW_CLONE_COUNT.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_step_raw_clone_count() {
+    STEP_RAW_CLONE_COUNT.with(|c| c.set(0));
+}
+
+/// Result of zero-clone lazy `Stage::PostCombatBoard` option pre-check on `&StepState`.
+pub(crate) enum LazyPcbPrecheck {
+    /// Not applicable (`!lazy_witness()`, non-`PostCombatBoard`, or `choice == PCB_DONE_CHOICE`).
+    NotApplicable,
+    /// Proven dead without cloning `StepState`. `exact_infeasible` is true iff
+    /// `pcb_partial_witness_lazy_tier1` returned `PcbFeasVerdict::Infeasible`.
+    Dead { exact_infeasible: bool },
+    /// Feasible (O(1) fast-accept or `pcb_partial_witness_lazy_tier1`), carrying the optional
+    /// precomputed witness so applying it skips Tier-1 completely.
+    Feasible(Option<PcbFastWitness>),
+}
+
+/// Stack-sized payload for offloading a non-DONE lazy `Stage::PostCombatBoard` Tier-1 check onto a
+/// worker thread with ZERO `StepState` clones.
+pub(crate) struct LazyPcbWorkerProbe {
+    pub(crate) ctx: Arc<PcbCtx>,
+    pub(crate) nm_next: u8,
+    pub(crate) spawns_next: [u8; NUM_CELLS],
+    pub(crate) p_nm: u8,
+}
+
+/// O(1) pre-dispatch plan for `child_job` on a non-DONE `Stage::PostCombatBoard` kid.
+pub(crate) enum LazyPcbJobPlan {
+    /// Not applicable (`!lazy_witness()`, non-`PostCombatBoard`, or `choice == PCB_DONE_CHOICE`).
+    NotApplicable,
+    /// Dead in O(1) without cloning `StepState` or dispatching a worker job.
+    Dead { exact_infeasible: bool },
+    /// O(1) `is_fast_accepted_pcb_option` hit with optional cached child witness.
+    FastAccepted(Option<PcbFastWitness>),
+    /// Cache miss: offload `pcb_partial_witness_lazy_tier1` via `LazyPcbWorkerProbe` (ZERO clones).
+    NeedsWorkerProbe(LazyPcbWorkerProbe),
 }
 
 #[inline]
@@ -5690,6 +5735,8 @@ impl StepState {
     /// Construct [`Self::child_raw`] directly in a thread-local [`PooledState`] slot.
     #[inline]
     fn child_raw_pooled(&self, witness: &TurnSpec) -> PooledState {
+        #[cfg(test)]
+        STEP_RAW_CLONE_COUNT.with(|c| c.set(c.get() + 1));
         let mut boxed = alloc_step_uninit();
         // SAFETY: `write_child_raw` initializes every field before `assume_init`.
         unsafe {
@@ -9478,6 +9525,199 @@ impl StepState {
             return None;
         }
         Some(c)
+    }
+
+    /// Validate preconditions and compute stack `(ctx, nm_next, spawns_next, p_nm)` for a non-DONE
+    /// `Stage::PostCombatBoard` choice without cloning `StepState`. Returns `None` iff
+    /// `apply_pcb_choice_inner` + `pcb_ctx` presence check would mark the child invalid.
+    #[inline]
+    fn lazy_pcb_next_spec(
+        &self,
+        choice: u8,
+        cell: u8,
+    ) -> Option<(&Arc<PcbCtx>, u8, [u8; NUM_CELLS], u8)> {
+        if self.invalid {
+            return None;
+        }
+        let ctx_arc = self.pcb_ctx.as_ref()?;
+        let p_nm = self.pcb_necro_move();
+        if (1..NUM_UNITS as u8).contains(&choice) {
+            if (cell as usize) >= NUM_CELLS
+                || (self.spec.spawns[cell as usize] != 0
+                    && self.spec.spawns[cell as usize] != choice)
+            {
+                return None;
+            }
+            let mut spawns_next = self.spec.spawns;
+            spawns_next[cell as usize] = choice;
+            Some((ctx_arc, p_nm, spawns_next, p_nm))
+        } else if choice >= PCB_NECRO_BASE_CHOICE
+            && ((choice - PCB_NECRO_BASE_CHOICE) as usize) < N_OFFSETS
+        {
+            let k = choice - PCB_NECRO_BASE_CHOICE;
+            if ctx_arc.necro_orig == NO_CELL || (p_nm != NO_MOVE && p_nm != k) {
+                return None;
+            }
+            Some((ctx_arc, k, self.spec.spawns, p_nm))
+        } else {
+            None
+        }
+    }
+
+    /// Zero-`StepState`-clone pre-check for a lazy `Stage::PostCombatBoard` non-`PCB_DONE_CHOICE`
+    /// option. Matches `apply_spell_choice_with_fast` bit-for-bit without cloning `StepState` on
+    /// dead options and returns the precomputed witness so feasible kids never re-run Tier-1.
+    pub(crate) fn precheck_lazy_pcb_option(&self, choice: u8, cell: u8) -> LazyPcbPrecheck {
+        if self.stage != Stage::PostCombatBoard || choice == PCB_DONE_CHOICE || !lazy_witness() {
+            return LazyPcbPrecheck::NotApplicable;
+        }
+        let fast_accepted = !self.invalid
+            && self.is_fast_accepted_pcb_option(choice, cell, self.pcb_fast.as_deref());
+        let Some((ctx_arc, nm_next, spawns_next, _)) = self.lazy_pcb_next_spec(choice, cell) else {
+            return LazyPcbPrecheck::Dead {
+                exact_infeasible: false,
+            };
+        };
+        if fast_accepted {
+            let wit =
+                pcb_fast_cache_lookup(ctx_arc, nm_next, &spawns_next).map(|fa| fa.to_witness());
+            return LazyPcbPrecheck::Feasible(wit);
+        }
+        let (verdict, wit) = pcb_partial_witness_lazy_tier1(ctx_arc, nm_next, &spawns_next);
+        if verdict != PcbFeasVerdict::Feasible {
+            return LazyPcbPrecheck::Dead {
+                exact_infeasible: verdict == PcbFeasVerdict::Infeasible,
+            };
+        }
+        LazyPcbPrecheck::Feasible(wit.has_witness.then_some(wit))
+    }
+
+    /// O(1) pre-dispatch planner for `child_job` on a non-DONE `Stage::PostCombatBoard` kid:
+    /// drops invalid or `PCB_FEAS_CACHE`-cached `Infeasible` kids with ZERO clones and ZERO worker
+    /// dispatch, fast-accepts O(1) witness hits, and otherwise emits a tiny `LazyPcbWorkerProbe`
+    /// (`Arc<PcbCtx>` + stack `(nm, spawns)`, ZERO `StepState` clones) for off-thread Tier-1.
+    pub(crate) fn plan_lazy_pcb_job(&self, choice: u8, cell: u8) -> LazyPcbJobPlan {
+        if self.stage != Stage::PostCombatBoard || choice == PCB_DONE_CHOICE || !lazy_witness() {
+            return LazyPcbJobPlan::NotApplicable;
+        }
+        let fast_accepted = !self.invalid
+            && self.is_fast_accepted_pcb_option(choice, cell, self.pcb_fast.as_deref());
+        let Some((ctx_arc, nm_next, spawns_next, p_nm)) = self.lazy_pcb_next_spec(choice, cell)
+        else {
+            return LazyPcbJobPlan::Dead {
+                exact_infeasible: false,
+            };
+        };
+        if fast_accepted {
+            let wit =
+                pcb_fast_cache_lookup(ctx_arc, nm_next, &spawns_next).map(|fa| fa.to_witness());
+            return LazyPcbJobPlan::FastAccepted(wit);
+        }
+        if pcb_feasible_cached_lookup(ctx_arc, nm_next, &spawns_next, false)
+            == Some(PcbFeasVerdict::Infeasible)
+        {
+            return LazyPcbJobPlan::Dead {
+                exact_infeasible: true,
+            };
+        }
+        LazyPcbJobPlan::NeedsWorkerProbe(LazyPcbWorkerProbe {
+            ctx: Arc::clone(ctx_arc),
+            nm_next,
+            spawns_next,
+            p_nm,
+        })
+    }
+
+    /// Apply a pre-checked feasible `Stage::PostCombatBoard` non-`PCB_DONE_CHOICE` option into a
+    /// freshly pooled child (ONE `StepState` clone, skipping `is_fast_accepted_pcb_option` and
+    /// `pcb_partial_witness_lazy_tier1`).
+    pub(crate) fn spell_child_pooled_prechecked_pcb(
+        &self,
+        choice: u8,
+        cell: u8,
+        precomputed_pcb_witness: Option<PcbFastWitness>,
+    ) -> PooledState {
+        let mut c = self.child_raw_pooled(&self.witness);
+        c.apply_prechecked_pcb_in_place(choice, cell, precomputed_pcb_witness);
+        c
+    }
+
+    /// Construct a single pooled child seed for `ChildJob` (`opts: None`, `pcb_fast: None`,
+    /// optional `ictx` pre-derived) so `child_compute` mutates it in place with ZERO second clone.
+    pub(crate) fn child_raw_pooled_for_job(
+        &self,
+        witness: &TurnSpec,
+        same_wit: Option<bool>,
+    ) -> (PooledState, Option<Arc<MinionsState>>, usize) {
+        let ictx = if nodectx_on() {
+            self.child_ictx_same(witness, same_wit)
+        } else {
+            None
+        };
+        let parent_base_ptr = Arc::as_ptr(&self.base) as usize;
+        let c = self.child_raw_pooled(witness);
+        (c, ictx, parent_base_ptr)
+    }
+
+    /// Apply one joint-stage `(choice, cell)` in place on a fresh `child_raw_pooled` seed.
+    pub(crate) fn apply_spell_choice_in_place(
+        &mut self,
+        choice: u8,
+        cell: u8,
+        parent_fast: Option<&PcbFastAccept>,
+    ) {
+        self.apply_spell_choice_with_fast(choice, cell, true, parent_fast);
+    }
+
+    /// Apply one pre-checked feasible non-DONE `Stage::PostCombatBoard` option in place on a fresh
+    /// `child_raw_pooled` seed.
+    pub(crate) fn apply_prechecked_pcb_in_place(
+        &mut self,
+        choice: u8,
+        cell: u8,
+        precomputed_pcb_witness: Option<PcbFastWitness>,
+    ) {
+        self.apply_pcb_choice_inner(choice, cell);
+        if !self.invalid {
+            self.settle_with_mode(true, true, precomputed_pcb_witness);
+        }
+    }
+
+    /// Finish a non-joint `lattice_child_at_pooled_same` step in place on a fresh `child_raw_pooled`
+    /// seed without a second `StepState` clone.
+    pub(crate) fn finish_lattice_child_in_place(
+        &mut self,
+        h: Option<u8>,
+        v: u8,
+        w: &TurnSpec,
+        ictx: Option<Arc<MinionsState>>,
+        parent_base_ptr: usize,
+    ) {
+        self.finish_child_inner(h, v, true);
+        if ictx.is_some()
+            && Arc::as_ptr(&self.base) as usize == parent_base_ptr
+            && self.witness == *w
+        {
+            self.ictx = ictx;
+        }
+    }
+
+    /// Finish a canonical spawn step in place on a fresh `child_raw_pooled` seed without a second
+    /// `StepState` clone.
+    pub(crate) fn finish_canon_spawn_in_place(&mut self, cell: Option<u8>, unit: u8) {
+        let mut skip: CellList = self.spawn_cells[self.idx..]
+            .iter()
+            .copied()
+            .filter(|&x| cell.map_or(true, |h| x < h))
+            .collect();
+        skip.sort_unstable();
+        for &x in skip.iter() {
+            self.decide_spawn(x, 0);
+        }
+        if let Some(h) = cell {
+            self.decide_spawn(h, unit);
+        }
+        self.settle_inner(true);
     }
 
     /// Human-readable label for a `(choice, cell)` action in a joint stage.
@@ -33912,5 +34152,573 @@ mod spells_wave3456_tests {
                 assert_eq!(got, expected, "trial {trial} friend={f}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wave26_leak_a_pcb_tests {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::{
+        clear_pcb_ctx_static_cache, clear_pcb_done_memo, reset_step_raw_clone_count,
+        set_lazy_witness_test_override, step_raw_clone_count, LazyPcbJobPlan, LazyPcbPrecheck,
+        Stage, StepState, CS_DONE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
+    };
+    use crate::bitboard::{bit, has};
+    use crate::game::{encode_cell, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::pcb::{
+        clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache,
+        insert_pcb_feas_cache_for_test, pcb_feasible_cached_lookup, PcbFeasVerdict,
+    };
+    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::turn::{TARGET_STAY};
+    use crate::units::{
+        Unit, NECRO_BASIC, NECRO_FLURRY, NECRO_MOUNTED, NUM_BUYABLE, NUM_UNITS,
+    };
+
+    struct LazyGuard(Option<bool>);
+
+    impl Drop for LazyGuard {
+        fn drop(&mut self) {
+            set_lazy_witness_test_override(self.0);
+        }
+    }
+
+    fn clear_all_pcb_caches() {
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        clear_type_sol_cache();
+        clear_pcb_done_memo();
+        clear_pcb_ctx_static_cache();
+    }
+
+    fn make_pcb_board(mana: i8, money: u16, hand: &[SpellId], spawn_locked: bool) -> MinionsState {
+        let mut s = MinionsState::with_map_and_bid(0, 0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.water = 0;
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.spawn_locked = spawn_locked;
+        s.money = [money, 0];
+        s.reinforcements = [[0; NUM_BUYABLE]; 2];
+        s.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[idx(4, 4) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 2601);
+        sp.mana = mana;
+        {
+            let c = sp.cold_mut();
+            for &id in hand {
+                c.hands[0][id as usize] += 1;
+            }
+        }
+        s.spells_enabled = true;
+        s.spells = Some(Box::new(sp));
+        s
+    }
+
+    fn advance_to_pcb(base: &MinionsState, salt: u64, allow_exile: bool) -> StepState {
+        let mut st = StepState::begin(base, salt);
+        st.allow_exile = allow_exile;
+        while st.stage == Stage::Fates {
+            let c = st.undecided()[0];
+            let w = *st.witness();
+            st = st.lattice_child_at(Some(c), TARGET_STAY, w);
+        }
+        while st.stage == Stage::Moves {
+            let c = st.undecided()[0];
+            let w = *st.witness();
+            let k = w.moves[c as usize];
+            st = st.lattice_child_at(Some(c), k, w);
+        }
+        if st.stage == Stage::CombatSpells {
+            st = st.spell_child(CS_DONE_CHOICE, 0);
+        }
+        st
+    }
+
+    fn random_pcb_board(rng: &mut ChaCha8Rng) -> MinionsState {
+        let spell_pool = [
+            SpellId::Reposition,
+            SpellId::Portal,
+            SpellId::Retreat,
+            SpellId::Spawn,
+            SpellId::LesserSpawn,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+        ];
+        let unit_pool = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+        let necros = [NECRO_BASIC, NECRO_MOUNTED, NECRO_FLURRY];
+        let mut hand = Vec::new();
+        for &sp in &spell_pool {
+            let p = if sp == SpellId::Portal { 0.40 } else { 0.38 };
+            if rng.gen_bool(p) {
+                hand.push(sp);
+                if rng.gen_bool(0.20) {
+                    hand.push(sp);
+                }
+            }
+        }
+        let mana = rng.gen_range(0..=5i8);
+        let money = rng.gen_range(0..=6u16);
+        let mut s = make_pcb_board(mana, money, &hand, rng.gen_bool(0.1));
+        s.necros[0] = necros[rng.gen_range(0..necros.len())];
+        s.cells[idx(0, 0) as usize] = 0;
+        let n0 = idx(rng.gen_range(0..=3), rng.gen_range(0..=3));
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        let mut used = bit(n0) | bit(idx(4, 4));
+        let n_units = rng.gen_range(1..=6usize);
+        for _ in 0..n_units {
+            let c = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+            if has(used, c) {
+                continue;
+            }
+            let u = unit_pool[rng.gen_range(0..unit_pool.len())];
+            s.cells[c as usize] = encode_cell(0, u);
+            used |= bit(c);
+        }
+        if rng.gen_bool(0.5) {
+            s.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = rng.gen_range(0..=2);
+            s.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] = rng.gen_range(0..=1);
+        }
+        s
+    }
+
+    /// Frozen `ea7e68a` differential parity on `>= 500` PCB states:
+    /// compares `spell_child_pooled` (old path) bit-for-bit against `precheck_lazy_pcb_option` +
+    /// `spell_child_pooled_prechecked_pcb` across `Feasible`, `FastAccepted`, `Infeasible`,
+    /// `Capped`, `PCB_DONE_CHOICE`, `PCB_NECRO_BASE_CHOICE`, structural invalids, and
+    /// `!lazy_witness()`, while verifying `0` `StepState` clones on EVERY dead lazy PCB option
+    /// and `1` clone on EVERY feasible option.
+    #[test]
+    fn w26_precheck_lazy_pcb_500_boards_bit_exact_parity_and_zero_clones() {
+        let _lg = LazyGuard(set_lazy_witness_test_override(Some(true)));
+        let mut rng = ChaCha8Rng::seed_from_u64(0x2026_0026_A001);
+
+        let mut boards_checked = 0usize;
+        let mut probes_checked = 0usize;
+        let mut feasible_cnt = 0usize;
+        let mut fast_accepted_cnt = 0usize;
+        let mut infeasible_cnt = 0usize;
+        let mut capped_cnt = 0usize;
+        let mut necro_cnt = 0usize;
+        let mut done_cnt = 0usize;
+
+        for trial in 0..550u32 {
+            if boards_checked >= 540 {
+                break;
+            }
+            let s = random_pcb_board(&mut rng);
+            clear_all_pcb_caches();
+            let mut cur = advance_to_pcb(&s, 26_000 + u64::from(trial), rng.gen_bool(0.4));
+            if cur.invalid || cur.stage != Stage::PostCombatBoard {
+                continue;
+            }
+
+            for _depth in 0..3usize {
+                if cur.invalid || cur.stage != Stage::PostCombatBoard {
+                    break;
+                }
+                boards_checked += 1;
+                let lazy_opts = cur.spell_options_lazy();
+                let mut sample: Vec<(u8, u8)> = Vec::new();
+                // Always include PCB_DONE_CHOICE if present, at least one PCB_NECRO_BASE_CHOICE,
+                // some fast-accepted options, and several non-fast-accepted / infeasible options.
+                for &o in &lazy_opts {
+                    if o.0 == PCB_DONE_CHOICE && !sample.contains(&o) {
+                        sample.push(o);
+                    }
+                }
+                for &o in &lazy_opts {
+                    if o.0 >= PCB_NECRO_BASE_CHOICE && !sample.contains(&o) {
+                        sample.push(o);
+                        if sample.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+                for &o in &lazy_opts {
+                    if o.0 != PCB_DONE_CHOICE
+                        && cur.is_fast_accepted_pcb_option(o.0, o.1, cur.pcb_fast.as_deref())
+                        && !sample.contains(&o)
+                    {
+                        sample.push(o);
+                        if sample.len() >= 5 {
+                            break;
+                        }
+                    }
+                }
+                for &o in &lazy_opts {
+                    if o.0 != PCB_DONE_CHOICE
+                        && !cur.is_fast_accepted_pcb_option(o.0, o.1, cur.pcb_fast.as_deref())
+                        && !sample.contains(&o)
+                    {
+                        sample.push(o);
+                        if sample.len() >= 9 {
+                            break;
+                        }
+                    }
+                }
+                // Inject one distant unreachable spawn on every 4th board to guarantee high Infeasible coverage.
+                if boards_checked % 4 == 0 {
+                    let far = idx(9, 9);
+                    if cur.spec.spawns[far as usize] == 0 {
+                        sample.push((Unit::SKELETON.0, far));
+                    }
+                }
+
+                let mut next_live: Option<(u8, u8)> = None;
+                for &(ch, cell) in &sample {
+                    probes_checked += 1;
+                    if ch == PCB_DONE_CHOICE {
+                        done_cnt += 1;
+                        assert!(matches!(
+                            cur.precheck_lazy_pcb_option(ch, cell),
+                            LazyPcbPrecheck::NotApplicable
+                        ));
+                        assert!(matches!(
+                            cur.plan_lazy_pcb_job(ch, cell),
+                            LazyPcbJobPlan::NotApplicable
+                        ));
+                        continue;
+                    }
+                    if ch >= PCB_NECRO_BASE_CHOICE {
+                        necro_cnt += 1;
+                    }
+                    let is_fa =
+                        cur.is_fast_accepted_pcb_option(ch, cell, cur.pcb_fast.as_deref());
+
+                    // 1) Frozen ea7e68a oracle on cold caches:
+                    clear_all_pcb_caches();
+                    let old_child = cur.spell_child_pooled(ch, cell);
+                    let old_cache_after = cur.pcb_ctx.as_deref().and_then(|ctx| {
+                        let (nm2, sp2) = if (1..NUM_UNITS as u8).contains(&ch)
+                            && (cell as usize) < NUM_CELLS
+                        {
+                            let mut sp = cur.spec.spawns;
+                            sp[cell as usize] = ch;
+                            (cur.pcb_necro_move(), sp)
+                        } else if ch >= PCB_NECRO_BASE_CHOICE {
+                            (ch - PCB_NECRO_BASE_CHOICE, cur.spec.spawns)
+                        } else {
+                            return None;
+                        };
+                        pcb_feasible_cached_lookup(ctx, nm2, &sp2, false)
+                    });
+                    let old_exact_infeas = old_child.invalid
+                        && old_child.stage == Stage::PostCombatBoard
+                        && old_child.pcb_ctx.as_deref().is_some_and(|ctx| {
+                            pcb_feasible_cached_lookup(
+                                ctx,
+                                old_child.pcb_necro_move(),
+                                &old_child.spec.spawns,
+                                false,
+                            ) == Some(PcbFeasVerdict::Infeasible)
+                        });
+
+                    // 2) Wave 26 precheck + prechecked apply on identical cold caches:
+                    clear_all_pcb_caches();
+                    reset_step_raw_clone_count();
+                    match cur.precheck_lazy_pcb_option(ch, cell) {
+                        LazyPcbPrecheck::NotApplicable => {
+                            panic!("non-DONE PCB option with lazy_witness=true must not be NotApplicable");
+                        }
+                        LazyPcbPrecheck::Dead { exact_infeasible } => {
+                            assert_eq!(
+                                step_raw_clone_count(),
+                                0,
+                                "dead lazy PCB precheck must do ZERO StepState clones"
+                            );
+                            assert!(
+                                old_child.invalid,
+                                "precheck returned Dead but frozen spell_child_pooled was live: trial={trial} opt=({ch},{cell})"
+                            );
+                            assert_eq!(
+                                exact_infeasible, old_exact_infeas,
+                                "exact_infeasible mismatch on trial={trial} opt=({ch},{cell})"
+                            );
+                            if exact_infeasible {
+                                infeasible_cnt += 1;
+                                // Warm PCB_FEAS_CACHE check in plan_lazy_pcb_job: must drop in O(1) with 0 clones!
+                                reset_step_raw_clone_count();
+                                assert!(matches!(
+                                    cur.plan_lazy_pcb_job(ch, cell),
+                                    LazyPcbJobPlan::Dead { exact_infeasible: true }
+                                ));
+                                assert_eq!(step_raw_clone_count(), 0);
+                            } else if old_cache_after == Some(PcbFeasVerdict::Capped) {
+                                capped_cnt += 1;
+                            }
+                        }
+                        LazyPcbPrecheck::Feasible(wit_opt) => {
+                            assert_eq!(
+                                step_raw_clone_count(),
+                                0,
+                                "precheck itself must do ZERO StepState clones before apply"
+                            );
+                            assert!(
+                                !old_child.invalid,
+                                "precheck returned Feasible but frozen spell_child_pooled was invalid: trial={trial} opt=({ch},{cell})"
+                            );
+                            let new_child =
+                                cur.spell_child_pooled_prechecked_pcb(ch, cell, wit_opt);
+                            assert_eq!(
+                                step_raw_clone_count(),
+                                1,
+                                "prechecked feasible apply must do EXACTLY ONE StepState clone"
+                            );
+                            assert_eq!(new_child.invalid, old_child.invalid);
+                            assert_eq!(new_child.stage, old_child.stage);
+                            assert_eq!(new_child.spell_phase, old_child.spell_phase);
+                            assert_eq!(new_child.spec.spawns, old_child.spec.spawns);
+                            assert_eq!(new_child.spec.moves, old_child.spec.moves);
+                            assert_eq!(new_child.pcb_necro_move(), old_child.pcb_necro_move());
+                            assert_eq!(
+                                new_child.digest(),
+                                old_child.digest(),
+                                "bit-exact StepState digest mismatch on trial={trial} opt=({ch},{cell})"
+                            );
+                            assert_eq!(
+                                new_child.pcb_fast.is_some(),
+                                old_child.pcb_fast.is_some(),
+                                "pcb_fast presence mismatch on trial={trial} opt=({ch},{cell})"
+                            );
+                            if is_fa {
+                                fast_accepted_cnt += 1;
+                            } else {
+                                feasible_cnt += 1;
+                            }
+                            if next_live.is_none()
+                                && new_child.stage == Stage::PostCombatBoard
+                            {
+                                next_live = Some((ch, cell));
+                            }
+                        }
+                    }
+
+                    // Verify PCB_FEAS_CACHE post-state matches frozen oracle!
+                    let new_cache_after = cur.pcb_ctx.as_deref().and_then(|ctx| {
+                        let (nm2, sp2) = if (1..NUM_UNITS as u8).contains(&ch)
+                            && (cell as usize) < NUM_CELLS
+                        {
+                            let mut sp = cur.spec.spawns;
+                            sp[cell as usize] = ch;
+                            (cur.pcb_necro_move(), sp)
+                        } else if ch >= PCB_NECRO_BASE_CHOICE {
+                            (ch - PCB_NECRO_BASE_CHOICE, cur.spec.spawns)
+                        } else {
+                            return None;
+                        };
+                        pcb_feasible_cached_lookup(ctx, nm2, &sp2, false)
+                    });
+                    assert_eq!(
+                        new_cache_after, old_cache_after,
+                        "PCB_FEAS_CACHE side-effect mismatch on trial={trial} opt=({ch},{cell})"
+                    );
+                }
+
+                // Advance along one live non-DONE kid to exercise deeper PCB boards too.
+                let Some((nch, ncell)) = next_live else {
+                    break;
+                };
+                cur = (*cur.spell_child_pooled(nch, ncell)).clone();
+            }
+        }
+
+        // Explicitly verify Capped verdict (non-exact-infeasible!), structural invalids, and !lazy_witness().
+        {
+            let mut s = make_pcb_board(2, 3, &[SpellId::Portal, SpellId::Farspawn], false);
+            s.cells[idx(1, 0) as usize] = encode_cell(0, Unit::SKELETON);
+            let mut st = advance_to_pcb(&s, 26_999, true);
+            assert_eq!(st.stage, Stage::PostCombatBoard);
+            st.pcb_fast = None;
+            clear_all_pcb_caches();
+            let ctx = st.pcb_ctx.as_deref().expect("pcb_ctx").clone();
+            let cap_cell = idx(7, 7);
+            let mut cap_sp = st.spec.spawns;
+            cap_sp[cap_cell as usize] = Unit::SKELETON.0;
+            insert_pcb_feas_cache_for_test(
+                &ctx,
+                st.pcb_necro_move(),
+                &cap_sp,
+                false,
+                PcbFeasVerdict::Capped,
+            );
+            reset_step_raw_clone_count();
+            let res = st.precheck_lazy_pcb_option(Unit::SKELETON.0, cap_cell);
+            assert_eq!(step_raw_clone_count(), 0);
+            assert!(matches!(res, LazyPcbPrecheck::Dead { .. }));
+
+            // Out-of-bounds cell and bogus choice must be Dead { exact_infeasible: false } with 0 clones.
+            reset_step_raw_clone_count();
+            assert!(matches!(
+                st.precheck_lazy_pcb_option(Unit::SKELETON.0, NUM_CELLS as u8),
+                LazyPcbPrecheck::Dead { exact_infeasible: false }
+            ));
+            assert!(matches!(
+                st.precheck_lazy_pcb_option(250, 0),
+                LazyPcbPrecheck::Dead { exact_infeasible: false }
+            ));
+            assert_eq!(step_raw_clone_count(), 0);
+
+            // !lazy_witness() must return NotApplicable.
+            let _lg_off = LazyGuard(set_lazy_witness_test_override(Some(false)));
+            assert!(matches!(
+                st.precheck_lazy_pcb_option(Unit::SKELETON.0, cap_cell),
+                LazyPcbPrecheck::NotApplicable
+            ));
+            assert!(matches!(
+                st.plan_lazy_pcb_job(Unit::SKELETON.0, cap_cell),
+                LazyPcbJobPlan::NotApplicable
+            ));
+        }
+
+        eprintln!(
+            "[w26_precheck_parity] boards={boards_checked} probes={probes_checked} feasible={feasible_cnt} fast_accepted={fast_accepted_cnt} infeasible={infeasible_cnt} capped={capped_cnt} necro={necro_cnt} done={done_cnt}"
+        );
+        assert!(boards_checked >= 500, "must test >=500 PCB boards, got {boards_checked}");
+        assert!(feasible_cnt >= 50, "expected >=50 non-fast feasible probes");
+        assert!(fast_accepted_cnt >= 50, "expected >=50 fast-accepted probes");
+        assert!(infeasible_cnt >= 100, "expected >=100 exact-infeasible probes");
+        assert!(necro_cnt >= 50, "expected >=50 PCB_NECRO_BASE_CHOICE probes");
+        assert!(done_cnt >= 50, "expected >=50 PCB_DONE_CHOICE probes");
+    }
+
+    /// Before/after microbench on tight loops of dead + live lazy PCB probes.
+    #[test]
+    fn w26_leak_a_pcb_microbench() {
+        let _lg = LazyGuard(set_lazy_witness_test_override(Some(true)));
+        let mut s = make_pcb_board(
+            3,
+            4,
+            &[SpellId::Farspawn, SpellId::Spawn, SpellId::Reposition],
+            false,
+        );
+        s.cells[idx(1, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
+        s.cells[idx(0, 1) as usize] = encode_cell(0, Unit::SKELETON);
+        s.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 2;
+        s.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] = 2;
+        let st0 = advance_to_pcb(&s, 26_777, false);
+        assert_eq!(st0.stage, Stage::PostCombatBoard);
+
+        // Pick a PCB state (depth 0 or depth 1) with both dead lazy options and live non-DONE options.
+        let mut st = st0.clone();
+        let mut exact = st.spell_options();
+        let mut lazy = st.spell_options_lazy();
+        let mut dead_opts: Vec<(u8, u8)> = lazy
+            .iter()
+            .copied()
+            .filter(|&(ch, c)| ch != PCB_DONE_CHOICE && !exact.contains(&(ch, c)))
+            .collect();
+        if dead_opts.len() < 4 {
+            for &(ch, cell) in &exact {
+                if ch == PCB_DONE_CHOICE {
+                    continue;
+                }
+                let c = st0.spell_child_pooled(ch, cell);
+                if c.invalid || c.stage != Stage::PostCombatBoard {
+                    continue;
+                }
+                let ex2 = c.spell_options();
+                let lz2 = c.spell_options_lazy();
+                let d2: Vec<(u8, u8)> = lz2
+                    .iter()
+                    .copied()
+                    .filter(|&(xch, xc)| xch != PCB_DONE_CHOICE && !ex2.contains(&(xch, xc)))
+                    .collect();
+                let l2_cnt = ex2.iter().filter(|&&(xch, _)| xch != PCB_DONE_CHOICE).count();
+                if d2.len() >= 4 && l2_cnt >= 2 {
+                    st = (*c).clone();
+                    exact = ex2;
+                    lazy = lz2;
+                    dead_opts = d2;
+                    break;
+                }
+            }
+        }
+        let _ = lazy;
+        let live_opts: Vec<(u8, u8)> = exact
+            .iter()
+            .copied()
+            .filter(|&(ch, _)| ch != PCB_DONE_CHOICE)
+            .collect();
+        assert!(!dead_opts.is_empty() && !live_opts.is_empty());
+
+        // Warm caches for dead probes (typical repeated probes across sibling nodes in T1).
+        for &(ch, cell) in &dead_opts {
+            let _ = st.precheck_lazy_pcb_option(ch, cell);
+        }
+
+        let dead_iters = 40_000usize;
+        let t0 = Instant::now();
+        let mut old_dead = 0u64;
+        for i in 0..dead_iters {
+            let (ch, cell) = dead_opts[i % dead_opts.len()];
+            let c = st.spell_child_pooled(ch, cell);
+            old_dead += u64::from(c.invalid);
+        }
+        let old_make_ns = t0.elapsed().as_nanos() as f64 / dead_iters as f64;
+
+        let t1 = Instant::now();
+        let mut old_job_dead = 0u64;
+        for i in 0..dead_iters {
+            let (ch, cell) = dead_opts[i % dead_opts.len()];
+            let pst = st.clone();
+            let c = pst.spell_child_pooled(ch, cell);
+            old_job_dead += u64::from(c.invalid);
+        }
+        let old_job_ns = t1.elapsed().as_nanos() as f64 / dead_iters as f64;
+
+        let t2 = Instant::now();
+        let mut new_dead = 0u64;
+        for i in 0..dead_iters {
+            let (ch, cell) = dead_opts[i % dead_opts.len()];
+            if matches!(
+                st.precheck_lazy_pcb_option(ch, cell),
+                LazyPcbPrecheck::Dead { .. }
+            ) {
+                new_dead += 1;
+            }
+        }
+        let new_dead_ns = t2.elapsed().as_nanos() as f64 / dead_iters as f64;
+        assert_eq!(black_box(old_dead), dead_iters as u64);
+        assert_eq!(black_box(old_job_dead), dead_iters as u64);
+        assert_eq!(black_box(new_dead), dead_iters as u64);
+
+        let live_iters = 8_000usize;
+        let t3 = Instant::now();
+        let mut old_live = 0u64;
+        for i in 0..live_iters {
+            let (ch, cell) = live_opts[i % live_opts.len()];
+            let pst = st.clone();
+            let c = pst.spell_child_pooled(ch, cell);
+            old_live += u64::from(!c.invalid);
+        }
+        let old_live_job_ns = t3.elapsed().as_nanos() as f64 / live_iters as f64;
+
+        let t4 = Instant::now();
+        let mut new_live = 0u64;
+        for i in 0..live_iters {
+            let (ch, cell) = live_opts[i % live_opts.len()];
+            if let LazyPcbPrecheck::Feasible(wit) = st.precheck_lazy_pcb_option(ch, cell) {
+                let c = st.spell_child_pooled_prechecked_pcb(ch, cell, wit);
+                new_live += u64::from(!c.invalid);
+            }
+        }
+        let new_live_ns = t4.elapsed().as_nanos() as f64 / live_iters as f64;
+        assert_eq!(black_box(old_live), live_iters as u64);
+        assert_eq!(black_box(new_live), live_iters as u64);
+
+        eprintln!(
+            "[w26_leak_a_microbench] dead_make_child: {old_make_ns:.1} ns -> {new_dead_ns:.1} ns ({:.2}x) | dead_child_job(2x clone): {old_job_ns:.1} ns -> {new_dead_ns:.1} ns ({:.2}x) | live_child_job(2x->1x): {old_live_job_ns:.1} ns -> {new_live_ns:.1} ns ({:.2}x)",
+            old_make_ns / new_dead_ns.max(1e-9),
+            old_job_ns / new_dead_ns.max(1e-9),
+            old_live_job_ns / new_live_ns.max(1e-9),
+        );
     }
 }
