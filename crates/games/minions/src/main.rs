@@ -2458,7 +2458,9 @@ fn lattice_play_with_meta(
         None => (spec, None),
     };
     let dir = Path::new(spec);
-    if !dir.join("tier1.onnx").is_file() {
+    if !dir.join("tier1.onnx").is_file()
+        && !(dir.join("tier1_board.onnx").is_file() && dir.join("tier1_world_head.onnx").is_file())
+    {
         return Ok((spec.to_string(), None, None));
     }
     // LATTICE_SESSIONS: runner sessions for matches and tools (lattice-gen has --lattice-sessions).
