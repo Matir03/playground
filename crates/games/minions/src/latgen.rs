@@ -76,7 +76,7 @@ use crate::lattice::{
     follow_sat_exhausted_count, keep_sink_trunks, keep_sink_trunks_at, necro_kill, noisy_pick,
     CsNodeKey, ExpandReq, Key, Kind, KthMode, Lattice, LatticeEval, Need, PcbNodeKey, Pending,
     ReachFailDiag, Rooted, RootedParams, SinkTrunks, SpellNodeKey, T2Record, Trunk, Walk,
-    WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE,
+    WalkParams, DEATH_CAUSE, KTH_KID_BYTES, NONE, PROJ_UNDEC_HITS, PROJ_UNDEC_PEAK, UNK_KEYS_PEAK,
 };
 use crate::lattice_ort::{eval_arb_roster, eval_lview_v2_opt};
 use crate::lattice_ui::{board_hex, post_position, turn_label_node};
@@ -10685,10 +10685,19 @@ pub fn generate(cfg: &GenConfig, eval: Arc<dyn LatticeEval>) -> Result<()> {
                         );
                     }
                     let ur = undec_reason_snapshot();
-                    if ur.iter().sum::<u64>() > 0 {
+                    let proj_hits = PROJ_UNDEC_HITS.load(Relaxed);
+                    if ur.iter().sum::<u64>() > 0 || proj_hits > 0 {
                         eprintln!(
-                            "    undec_reason: disp={} terrain_relaxed={} midturn={} necro_open={} sat_unknown={} other={}",
-                            ur[0], ur[1], ur[2], ur[3], ur[4], ur[5]
+                            "    undec_reason: disp={} terrain_relaxed={} midturn={} necro_open={} sat_unknown={} other={} proj_hits={} proj_peak={} unk_peak={}",
+                            ur[0],
+                            ur[1],
+                            ur[2],
+                            ur[3],
+                            ur[4],
+                            ur[5],
+                            proj_hits,
+                            PROJ_UNDEC_PEAK.load(Relaxed),
+                            UNK_KEYS_PEAK.load(Relaxed),
                         );
                     }
                     let dz = disp_zone_decline_stats();

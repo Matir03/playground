@@ -5437,6 +5437,12 @@ pub(crate) fn disp_proj_rel_friends(
     }
     let all_enemies_bb = base.side_bb(1 - base.side);
     let clearable_masks = terrain_clear_masks(base);
+    // `#909` soundness guard: when `clearable_masks > 1`, a non-combat unit in `Z_nc` can act as
+    // (or occupy/block) the sole `is_empty_plain` relocation anchor for clearing an active terrain,
+    // coupling `Z_nc` to combat feasibility. Fall back to full-key `unknown_keys` (no projection).
+    if clearable_masks > 1 {
+        return all_friends_bb;
+    }
     let mut terrain_blockade_bb: Bb = 0;
     if base.spells_enabled {
         if let Some(sp) = base.spells.as_deref() {

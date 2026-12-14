@@ -3621,6 +3621,9 @@ pub static FOLLOW_SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// Nodes ended undecided (no witness, no refutation): they record no nogood.
 pub static UNDECIDED_ENDS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static PROJ_UNDEC_HITS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PROJ_UNDEC_PEAK: AtomicU64 = AtomicU64::new(0);
+pub(crate) static UNK_KEYS_PEAK: AtomicU64 = AtomicU64::new(0);
+const UNKNOWN_KEYS_CAP: usize = 16_384;
 thread_local! {
     static FEV: Cell<u8> = const { Cell::new(0) };
     /// Resolution source for the last `follow_kid_inner` call:
@@ -10406,12 +10409,13 @@ impl Lattice {
                     // options from -- but as "undecided": no nogood is recorded, so no other node dies on its account.
                     if let Some(undec_bucket) = take_undecided_bucket() {
                         let _ = take_refute_core();
-                        if fm && self.unknown_keys.len() < 65_536 {
+                        if fm && self.unknown_keys.len() < UNKNOWN_KEYS_CAP {
                             self.unknown_keys.insert(xk);
+                            UNK_KEYS_PEAK.fetch_max(self.unknown_keys.len() as u64, Relaxed);
                         }
                         if stage == Stage::Moves
                             && undec_bucket == 0
-                            && self.proj_unknown_keys.len() < 65_536
+                            && self.proj_unknown_keys.len() < UNKNOWN_KEYS_CAP
                         {
                             let st = node.state();
                             let (rel_friends, rel_var_mask) = proj_rel_for_moves(
@@ -10425,6 +10429,8 @@ impl Lattice {
                             {
                                 self.proj_unknown_keys
                                     .insert(project_key(&xk, rel_var_mask));
+                                PROJ_UNDEC_PEAK
+                                    .fetch_max(self.proj_unknown_keys.len() as u64, Relaxed);
                             }
                         }
                         UNDECIDED_ENDS.fetch_add(1, Relaxed);
@@ -16319,12 +16325,13 @@ impl Lattice {
                 if !ok {
                     if let Some(undec_bucket) = take_undecided_bucket() {
                         let _ = take_refute_core();
-                        if self.unknown_keys.len() < 65_536 {
+                        if self.unknown_keys.len() < UNKNOWN_KEYS_CAP {
                             self.unknown_keys.insert(xk);
+                            UNK_KEYS_PEAK.fetch_max(self.unknown_keys.len() as u64, Relaxed);
                         }
                         if stage == Stage::Moves
                             && undec_bucket == 0
-                            && self.proj_unknown_keys.len() < 65_536
+                            && self.proj_unknown_keys.len() < UNKNOWN_KEYS_CAP
                         {
                             let st = node.state();
                             let (rel_friends, rel_var_mask) = proj_rel_for_moves(
@@ -16338,6 +16345,8 @@ impl Lattice {
                             {
                                 self.proj_unknown_keys
                                     .insert(project_key(&xk, rel_var_mask));
+                                PROJ_UNDEC_PEAK
+                                    .fetch_max(self.proj_unknown_keys.len() as u64, Relaxed);
                             }
                         }
                         UNDECIDED_ENDS.fetch_add(1, Relaxed);
@@ -43919,10 +43928,11 @@ mod wave26_leak_c_disp_tests {
     use crate::map::{idx, NUM_CELLS};
     use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{set_lazy_witness_test_override, take_undecided_bucket, Stage, StepState};
+    use crate::terrain_solve::TerrainClearInfo;
     use crate::turn::{
         offset_index, TurnSpec, MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
     };
-    use crate::units::{RosterRef, Unit, UnitDef, UnitTable};
+    use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable};
 
     struct LazyOverrideGuard(Option<bool>);
     impl Drop for LazyOverrideGuard {
@@ -43966,6 +43976,11 @@ mod wave26_leak_c_disp_tests {
             SpellId::Repeat,
             SpellId::ManaWell,
             SpellId::Normalize,
+            SpellId::Firestorm,
+            SpellId::Earthquake,
+            SpellId::Flood,
+            SpellId::Whirlwind,
+            SpellId::Terraform,
         ];
         let dur_spells = [
             SpellId::Shield,
@@ -44581,6 +44596,203 @@ mod wave26_leak_c_disp_tests {
             unmemo_us,
             memo_us,
             speedup
+        );
+    }
+
+    #[test]
+    fn w26_carbon3_909_clearable_flood_nc_anchor_no_false_dead() {
+        // Exact `#909` counterexample (`clearable_masks > 1` non-`Normalize` terrain relocation
+        // anchor in `Z_nc`):
+        // - Active `Flood` on `c_fl = (3, 2)` blocks ground combat mover `f = (2, 2)` (Grunt atk 2,
+        //   spd 2) from stepping onto `(3, 2)` to kill enemy Grunt (def 2) at `c_e = (4, 2)` (all
+        //   other hexes around `f` and `c_e` are water so `(3, 2)` is the sole attack hex!).
+        // - Player holds `SpellId::Flood` + `SpellId::Stumble` (`Normalize = 0`, `clearable_masks > 1`).
+        // - Far away in `Z_nc`: ground Zombie `g_0 = (8, 8)` is adjacent to the SOLE `is_empty_plain`
+        //   hex `p_plain = (9, 8)` on the entire board (every other empty hex is water!).
+        // - Node A commits `Move(g_0 -> p_plain)`: relocating `Flood` onto `p_plain` is impossible
+        //   (`Flood` blocks ground `g` entering `p_plain`, and moving `g` first makes `p_plain` occupied),
+        //   so Node A fails (and without the `#909` guard would seed `proj_unknown_keys` omitting `g_0`!).
+        // - Sibling Node B commits `Stay(g_0)`: `p_plain` remains empty plain, so `g_0` relocates
+        //   `Flood(g_0 -> p_plain)` at `t = 0`, unblocks `(3, 2)`, and `f` kills `c_e`!
+        let grunt2 = UnitDef::new(2, 1, 2, 2, 1, 1, false, false, false, false);
+        let zomb = UnitDef::new(1, 1, 1, 2, 1, 1, false, false, false, false);
+        let roster = UnitTable::from_slice(&[grunt2, zomb]);
+        let avail = roster.all_buyable_mask();
+        let u_grunt2 = Unit::slot(0);
+        let u_zomb = Unit::slot(1);
+
+        let mut s = MinionsState::with_bid(0).with_roster(roster, [avail, avail]);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 4;
+        s.graveyards = 0;
+        s.spells_enabled = true;
+
+        let c_n0 = idx(0, 0);
+        let c_n1 = idx(0, 9);
+        let c_f = idx(2, 2);
+        let c_fl = idx(3, 2);
+        let c_e = idx(4, 2);
+        let c_stumble_dst = idx(5, 2);
+        let c_g0 = idx(8, 8);
+        let c_plain = idx(9, 8);
+        let c_gy = idx(8, 9);
+
+        // Fill every hex EXCEPT our pieces, `c_fl`, `c_stumble_dst`, `c_gy`, and `c_plain` with
+        // water, and mark every dry hex EXCEPT `c_fl` and `c_plain` as a graveyard so `c_plain`
+        // is the SOLE `is_empty_plain` hex on the entire board (even after units move/vacate!).
+        let dry = bit(c_n0)
+            | bit(c_n1)
+            | bit(c_f)
+            | bit(c_fl)
+            | bit(c_e)
+            | bit(c_stumble_dst)
+            | bit(c_g0)
+            | bit(c_plain)
+            | bit(c_gy);
+        s.water = ((1u128 << NUM_CELLS) - 1) & !dry;
+        s.graveyards = dry & !(bit(c_fl) | bit(c_plain));
+
+        s.cells[c_n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[c_n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[c_f as usize] = encode_cell(0, u_grunt2);
+        s.cells[c_e as usize] = encode_cell(1, u_grunt2);
+        s.cells[c_g0 as usize] = encode_cell(0, u_zomb);
+        // Pre-damage `c_e` by 1 so `Stumble` is legal (`disp_tier2_may_help == true` on `base`!).
+        s.set_damage_on(c_e, 1);
+
+        let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 0x909);
+        sp.mana = 3;
+        sp.terrains[TerrainKind::Flood.index()] = c_fl;
+        {
+            let cold = sp.cold_mut();
+            cold.hands[0][SpellId::Flood.index()] = 1;
+            cold.hands[0][SpellId::Stumble.index()] = 1;
+        }
+        s.spells = Some(Box::new(sp));
+
+        assert!(
+            TerrainClearInfo::compute(&s).clearable_masks > 1,
+            "Flood must be clearable via SpellId::Flood + anchor (g_0, c_plain)"
+        );
+
+        let _lazy = LazyOverrideGuard(set_lazy_witness_test_override(Some(true)));
+
+        let lat0 = Lattice::new(StepState::begin(&s, 0x909)).expect("lattice init");
+        let k_move_plain = offset_index(c_g0, c_plain).expect("c_g0 -> c_plain offset");
+
+        // 1. Direct StepState proof of the `#909` A vs B counterexample:
+        //    - Node A (`Move(c_g0 -> c_plain)`): fails resolution!
+        //    - Node B (`Stay(c_g0)`): SUCCEEDS (relocates `Flood(c_g0 -> c_plain)`, `f` kills `c_e`)!
+        //    - `#909` guard: `disp_proj_rel_friends` includes `c_g0` AND `can_record_proj_disp_unknown`
+        //      is `false` so Node A can NEVER project out `c_g0` and false-kill Node B!
+        let mut st_a = StepState::begin(&s, 0x909);
+        st_a.allow_exile = false;
+        st_a.stage = Stage::Moves;
+        st_a.spec.targets[c_e as usize] = TARGET_KILL;
+        st_a.spec.targets[c_n1 as usize] = TARGET_STAY;
+        let rest_a: Vec<u8> = st_a
+            .friends
+            .iter()
+            .copied()
+            .filter(|&c| c != c_g0)
+            .collect();
+        st_a.friends.clear();
+        st_a.friends.push(c_g0);
+        for c in rest_a {
+            st_a.friends.push(c);
+        }
+        st_a.idx = 1;
+
+        let mut st_b = st_a.clone();
+        st_a.spec.moves[c_g0 as usize] = k_move_plain;
+        st_b.spec.moves[c_g0 as usize] = 0;
+
+        let rel = disp_proj_rel_friends(&st_a.base, &st_a.spec, &st_a.enemies, &st_a.friends);
+        assert!(
+            has(rel, c_g0),
+            "#909 guard: clearable_masks > 1 must include far anchor c_g0 in rel_friends"
+        );
+        let mut proj_cache = Default::default();
+        let mut k_a = Key::default();
+        for &e in &st_a.enemies {
+            let v = lat0.var_of[e as usize] as usize;
+            if v < lat0.n_f {
+                k_a = k_a.with(v, st_a.spec.targets[e as usize]);
+            }
+        }
+        k_a = k_a.with(lat0.var_of[c_g0 as usize] as usize, k_move_plain);
+        let (rf, rvm) = proj_rel_for_moves(&mut proj_cache, &lat0.var_of, lat0.n_f, &k_a, &st_a);
+        assert!(
+            !can_record_proj_disp_unknown(&st_a, rf, rvm, lat0.n_fm),
+            "#909 guard: clearable_masks > 1 must disable projected disp memo recording"
+        );
+
+        let _ = take_undecided_bucket();
+        st_a.set_witness_pending();
+        assert!(
+            !st_a.resolve_pending(),
+            "Node A (Move(g_0 -> p_plain)) must fail because sole empty plain hex is blocked"
+        );
+        let _ = take_undecided_bucket();
+
+        st_b.set_witness_pending();
+        assert!(
+            st_b.resolve_pending(),
+            "Node B (Stay(g_0)) MUST succeed via Flood(g_0 -> p_plain) relocation"
+        );
+
+        // 2. Real `Lattice` E2E (`use_pcb = false` so `Stage::Moves` branches directly on `c_g0`):
+        //    walk to `Stage::Moves` (`c_e=KILL`, `c_n1=STAY`), prepare Node A (`Move(c_g0 -> c_plain)`)
+        //    FIRST if lazily offered, verify `proj_unknown_keys` stays empty, and verify sibling
+        //    Node B (`Stay(c_g0)`) stays alive!
+        let mut lat = Lattice::new(StepState::begin(&s, 0x909)).expect("lattice init");
+        lat.allow_exile = false;
+        lat.use_pcb = false;
+        assert!(lat.prepare(0).expect("prep root"));
+        let mut cur = 0u32;
+        while lat.nodes[cur as usize].stage == Stage::Fates {
+            let ki = lat.nodes[cur as usize]
+                .kids
+                .iter()
+                .position(|k| {
+                    !k.dead
+                        && ((k.cell == c_e && k.choice == TARGET_KILL)
+                            || (k.cell == c_n1 && k.choice == TARGET_STAY))
+                })
+                .expect("expected fate kid");
+            let next = lat.child(cur, ki).expect("fate child");
+            assert!(lat.prepare(next).expect("prep fate"), "fate prefix must stay alive");
+            cur = next;
+        }
+        assert_eq!(lat.nodes[cur as usize].stage, Stage::Moves);
+
+        if let Some(ki_a) = lat.nodes[cur as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.cell == c_g0 && k.choice == k_move_plain)
+        {
+            let na = lat.child(cur, ki_a).expect("child A");
+            let alive_a = lat.prepare(na).expect("prep A");
+            assert!(!alive_a, "Node A (Move(g_0 -> p_plain)) must be infeasible");
+            lat.kill(na).expect("kill A");
+            assert!(
+                lat.proj_unknown_keys.is_empty(),
+                "#909: Node A on clearable_masks > 1 board must NOT populate proj_unknown_keys"
+            );
+        }
+
+        let ki_b = lat.nodes[cur as usize]
+            .kids
+            .iter()
+            .position(|k| !k.dead && k.cell == c_g0 && k.choice == 0)
+            .expect("Node B (Stay(g_0)) kid must exist");
+        let nb = lat.child(cur, ki_b).expect("child B");
+        assert!(
+            lat.prepare(nb).expect("prep B"),
+            "#909: sibling Node B (Stay(g_0)) MUST stay alive after Node A died!"
         );
     }
 }
