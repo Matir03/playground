@@ -53,7 +53,10 @@ use crate::sat::{
 use crate::spells::{
     EnemyDisp, PhiEval, SpellId, UnitDur, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
 };
-use crate::steps::{spell_hall_feasible_query, terrain_clear_masks, Stage, StepState};
+use crate::steps::{
+    spell_hall_feasible_query, terrain_clear_masks, un_clearable_passable_bb_for_stats, Stage,
+    StepState,
+};
 use crate::tally::{add, DIS, INC, LEGAL, MOVE_PASS as TALLY_MOVE_PASS};
 use crate::terrain_solve::in_terrain_solve;
 use crate::turn::{
@@ -226,7 +229,7 @@ impl CombatSpellCap {
         {
             return false;
         }
-        let est = base.effective_stats_at(ec);
+        let est = base.unsticky_stats_at(ec);
         if est.necromancer || (base.damage_on(ec) == 0 && est.defense <= 1) {
             return false;
         }
@@ -760,12 +763,12 @@ fn kill_dmg(base: &MinionsState, f_cell: u8, e_cell: u8) -> u32 {
 }
 
 fn can_unsummon(base: &MinionsState, f_cell: u8, e_cell: u8) -> bool {
-    matches!(base.effective_stats_at(f_cell).attack, Attack::Unsummon(_))
-        && !base.effective_stats_at(e_cell).persistent
+    matches!(base.unsticky_stats_at(f_cell).attack, Attack::Unsummon(_))
+        && !base.effective_persistent_at(e_cell)
 }
 
 fn need(base: &MinionsState, e_cell: u8) -> u32 {
-    u32::from(base.effective_stats_at(e_cell).defense)
+    u32::from(base.effective_defense_at(e_cell))
 }
 
 /// True if friend `f` can be exiled under `q` (`allow_exile`, non-necromancer, not committed to end on a hex).
@@ -1715,7 +1718,7 @@ fn deficiency_in(root: &Root, q: &Query, targets: &[(usize, Mode)], open_bb: Bb,
                                 continue;
                             }
                             let (e, mode) = targets[ti];
-                            let pers = root.base.effective_stats_at(root.enemies[e].cell).persistent;
+                            let pers = root.base.effective_persistent_at(root.enemies[e].cell);
                             let sv = match mode {
                                 Mode::Unsummon => 1,
                                 Mode::Kill => u32::from(pers),
@@ -3106,7 +3109,7 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
                       e: usize|
      -> Result<(), &'static str> {
         let (_, u) = s.piece_at(from).ok_or("attacker missing")?;
-        let st = s.effective_stats_at(from);
+        let st = s.unsticky_stats_at(from);
         if !s.can_attack_piece(from, u) || dist(from, tc) > u32::from(st.range) {
             return Err("attack not possible");
         }
@@ -3114,7 +3117,7 @@ fn schedule(root: &Root, q: &Query, d: &Draft, win_only: bool) -> Result<Plan, &
             let spend = d.spend_on(f, e);
             if st.flurry && matches!(st.attack, Attack::Damage(_)) {
                 let _ = s.piece_at(tc).ok_or("target missing")?;
-                let tgt_rem = s.effective_stats_at(tc).defense.saturating_sub(s.damage_on(tc));
+                let tgt_rem = s.effective_defense_at(tc).saturating_sub(s.damage_on(tc));
                 let rem = s.remaining_attack_capacity(from, u);
                 let deal = if spend > 0 {
                     (u16::from(spend.min(rem)).min(tgt_rem)) as u8
@@ -3579,7 +3582,7 @@ fn relaxed_assignment(root: &Root, q: &Query, targets: &[(usize, Mode)], all_dea
     }
     let mut per: Vec<(u32, Vec<(usize, u8, u32, bool)>)> = Vec::with_capacity(targets.len());
     for (e, m, sl) in raw_per {
-        let e_pers = root.base.effective_stats_at(root.enemies[e].cell).persistent;
+        let e_pers = root.base.effective_persistent_at(root.enemies[e].cell);
         // For non-overlapping exilable friends: any hex not in `non_ex_orig` can never conflict with
         // `stay_h` and dominates all other hexes of that friend on this target (encoded with `NO_CELL`).
         // Overlapping multi-attackers keep all distinct hexes so the single-hex lock stays exact.
@@ -4095,7 +4098,7 @@ fn blocker_assignment_with_bufs(
     fn push_target(cx: &Cx, s: &mut St, e: usize, m: Mode) {
         let (root, en) = (cx.root, cx.root.enemies[e]);
         let en_need = need(&root.base, en.cell);
-        let en_pers = root.base.effective_stats_at(en.cell).persistent;
+        let en_pers = root.base.effective_persistent_at(en.cell);
         let s0 = s.slots.len();
         // (2026-11-15) [`relaxed_slots`] fused in: one pass over each slot's blocker sets (every alternative kept
         // here passes its "some set open" tests, so a slot it drops would have no alternative here either; the
@@ -5119,7 +5122,10 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
     }
     let base = &root.base;
     let cap = &root.combat_cap;
-    let has_b3 = (cap.hand_cat1[4] | cap.hand_cat1[5] | cap.hand_cat1[6] | cap.hand_cat1[7]) > 0;
+    let has_non_necro_b3 =
+        root.has_combat_spells && (cap.hand_cat1[4] | cap.hand_cat1[5] | cap.hand_cat1[6]) > 0;
+    let has_necro_b3 = root.has_combat_spells && cap.hand_cat1[7] > 0;
+    let has_b3 = has_non_necro_b3 || has_necro_b3;
     let hand_trap = cap.hand_cat2a[4];
     let has_multi_trap =
         hand_trap >= 2 || (hand_trap >= 1 && (cap.hand_rep > 0 || cap.repeat_armed));
@@ -5135,13 +5141,20 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
         .filter(|&n| q.fate[n] == Fate::Stay)
         .map_or(0, |n| bit(root.enemies[n].cell));
     let base_committed = friend_committed | stays;
-    let min_non_necro_ward = root
-        .enemies
-        .iter()
-        .filter(|en| !base.effective_stats_at(en.cell).necromancer)
-        .map(|en| base.effective_stats_at(en.cell).ward)
-        .min()
-        .unwrap_or(0);
+    let mut min_non_necro_ward = u8::MAX;
+    for en in &root.enemies {
+        if !base.unit_def_for(1 - base.side, en.unit).is_necro() {
+            let w = base.effective_ward_at(en.cell);
+            if w < min_non_necro_ward {
+                min_non_necro_ward = w;
+            }
+        }
+    }
+    let min_non_necro_ward = if min_non_necro_ward == u8::MAX {
+        0
+    } else {
+        min_non_necro_ward
+    };
     let (max_casts_global, _) = cap.max_disp_casts_and_hexes(min_non_necro_ward);
     let has_any_committed_mover = q
         .dest
@@ -5161,9 +5174,64 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
         }
     }
 
+    // Precompute friendly attack stats & effective attack-origin bitboards ONCE (`O(F)` instead of `O(E * F * |reach|)`).
+    let nf = root.friends.len();
+    let mut f_atk = [Attack::Damage(0); NUM_CELLS];
+    let mut f_range = [0u8; NUM_CELLS];
+    let mut f_flurry = [false; NUM_CELLS];
+    let mut f_necro = [false; NUM_CELLS];
+    let mut f_can_atk = [false; NUM_CELLS];
+    let mut f_eff_pos = [0 as Bb; NUM_CELLS];
+    let mut f_b3_pos = [0 as Bb; NUM_CELLS];
+    for (fi, fr) in root.friends.iter().enumerate() {
+        let fst = base.unsticky_stats_at(fr.cell);
+        f_atk[fi] = fst.attack;
+        f_range[fi] = fst.range;
+        f_flurry[fi] = fst.flurry;
+        f_necro[fi] = fst.necromancer;
+        if matches!(fst.attack, Attack::Damage(0)) {
+            continue;
+        }
+        let can_atk = base.can_attack_piece(fr.cell, fr.unit);
+        let already_atk = (base.pstate[fr.cell as usize] & ATTACKED) != 0;
+        if !can_atk && !already_atk {
+            continue;
+        }
+        let pos_bb = match q.dest[fi] {
+            DestCommit::At(dst) => {
+                let mut b: Bb = 0;
+                if !fst.lumbering || dst == fr.cell {
+                    b |= bit(dst);
+                }
+                if necro_may_die {
+                    b |= bit(fr.cell);
+                }
+                b
+            }
+            DestCommit::Open | DestCommit::Exiled => {
+                if fst.lumbering {
+                    bit(fr.cell)
+                } else {
+                    let mut rbb: Bb = 0;
+                    for d in &root.reach[fi] {
+                        rbb |= bit(d.cell);
+                    }
+                    rbb
+                }
+            }
+        };
+        if can_atk {
+            f_can_atk[fi] = true;
+            f_eff_pos[fi] = pos_bb;
+            f_b3_pos[fi] = pos_bb;
+        } else if already_atk {
+            f_b3_pos[fi] = bit(fr.cell);
+        }
+    }
+
     for (e, en) in root.enemies.iter().enumerate() {
         let h1 = en.cell;
-        let est = base.effective_stats_at(h1);
+        let est = base.unsticky_stats_at(h1);
         if est.necromancer {
             continue;
         }
@@ -5193,51 +5261,64 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
         }
         // Pre-displacement hit check: `e` must already be damaged OR some friendly unit/B3 can chip it at `h1`.
         let already_damaged = base.damage_on(h1) > 0;
-        // An undamaged 1-defense enemy dies immediately from any damage and can never be displaced alive.
-        if !already_damaged && est.defense <= 1 {
+        // An undamaged 1-defense enemy dies immediately from any damage and can never be displaced alive;
+        // an undamaged ForceBacked enemy cannot be attacked by units or B3 spells (`B1` requires `damage > 0`).
+        if !already_damaged && (est.defense <= 1 || base.is_force_backed(h1)) {
             continue;
         }
-        let abs_cnt = base.unit_dur_at(h1).absorb_count() as usize;
+        let dur = base.unit_dur_at(h1);
+        let abs_cnt = dur.absorb_count() as usize;
         let mut chipper_count = 0usize;
         let mut sole_chipper: Option<usize> = None;
+        let mut eff_b3_strikes = 0usize;
         if !already_damaged {
             let mut total_strikes = 0usize;
-            for (fi, fr) in root.friends.iter().enumerate() {
-                let fst = base.unsticky_stats_at(fr.cell);
-                if matches!(fst.attack, Attack::Damage(0))
-                    || !base.can_attack_piece(fr.cell, fr.unit)
-                {
+            let mut non_necro_b3_hit = false;
+            let mut necro_b3_hit = false;
+            for fi in 0..nf {
+                if !f_can_atk[fi] && f_b3_pos[fi] == 0 {
                     continue;
                 }
-                let ring = attack_ring(h1, fst.range);
-                let reaches_h1 = match q.dest[fi] {
-                    DestCommit::At(dst) => {
-                        (has(ring, dst) && (!fst.lumbering || dst == fr.cell))
-                            || (necro_may_die && has(ring, fr.cell))
-                    }
-                    DestCommit::Open | DestCommit::Exiled => {
-                        if fst.lumbering {
-                            has(ring, fr.cell)
-                        } else {
-                            root.reach[fi].iter().any(|d| has(ring, d.cell))
-                        }
-                    }
-                };
-                if reaches_h1 {
+                let ring = attack_ring(h1, f_range[fi]);
+                if f_can_atk[fi] && (f_eff_pos[fi] & ring) != 0 {
                     total_strikes += usize::from(root.friend_multi_cap[fi]);
-                    if !matches!(fst.attack, Attack::Unsummon(_)) || est.persistent {
+                    let can_nonlethal_chip = match f_atk[fi] {
+                        Attack::Damage(0) => false,
+                        Attack::Damage(_) if f_flurry[fi] => true,
+                        Attack::Damage(d) => u16::from(d) < est.defense,
+                        Attack::Unsummon(_) => est.persistent,
+                    };
+                    if can_nonlethal_chip {
                         chipper_count += 1;
                         sole_chipper = Some(fi);
                     }
                 }
+                if has_b3 && f_b3_pos[fi] != 0 {
+                    if f_necro[fi] {
+                        if has_necro_b3
+                            && (f_b3_pos[fi] & attack_ring(h1, f_range[fi].min(1))) != 0
+                        {
+                            necro_b3_hit = true;
+                        }
+                    } else if has_non_necro_b3 && (f_b3_pos[fi] & ring) != 0 {
+                        non_necro_b3_hit = true;
+                    }
+                }
             }
-            total_strikes += b3_strikes;
-            if total_strikes <= abs_cnt || (chipper_count == 0 && b3_strikes == 0) {
+            if non_necro_b3_hit || necro_b3_hit {
+                eff_b3_strikes = b3_strikes;
+            }
+            let b3_can_nonlethal_chip = (non_necro_b3_hit
+                && (cap.hand_cat1[4] > 0
+                    || (cap.hand_cat1[5] > 0 && est.defense > 2)
+                    || (cap.hand_cat1[6] > 0 && est.persistent)))
+                || necro_b3_hit;
+            total_strikes += eff_b3_strikes;
+            if total_strikes <= abs_cnt || (chipper_count == 0 && !b3_can_nonlethal_chip) {
                 continue;
             }
         }
         // `#1618 M2.2`: Moving a `Taunt` or `Sticky` holder satisfies Tier 2's unblock condition!
-        let dur = base.unit_dur_at(h1);
         if dur.has_taunt() || dur.has_sticky() {
             return true;
         }
@@ -5286,24 +5367,18 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
         }
         // Fix (a): check per-unit new attack positions `u_atk_fi & !ring_h1` (`#243`),
         // with sound sole-chipper pruning (sole chipper gets `ATTACKED` at `h1` so cannot move).
-        let skip_sole = if !already_damaged && b3_strikes == 0 && chipper_count == 1 {
+        let skip_sole = if !already_damaged && eff_b3_strikes == 0 && chipper_count == 1 {
             sole_chipper
         } else {
             None
         };
         let mut u_atk_by_range = [0 as Bb; 5];
         let mut range_cached = 0u8;
-        for (fi, fr) in root.friends.iter().enumerate() {
-            if skip_sole == Some(fi) {
+        for fi in 0..nf {
+            if skip_sole == Some(fi) || !f_can_atk[fi] {
                 continue;
             }
-            let fst = base.unsticky_stats_at(fr.cell);
-            if matches!(fst.attack, Attack::Damage(0))
-                || !base.can_attack_piece(fr.cell, fr.unit)
-            {
-                continue;
-            }
-            let r_fi = fst.range;
+            let r_fi = f_range[fi];
             let ring_h1 = attack_ring(h1, r_fi);
             let u_atk_fi = if (r_fi as usize) < u_atk_by_range.len() {
                 let rbit = 1u8 << r_fi;
@@ -5327,25 +5402,277 @@ pub(crate) fn disp_tier2_may_help(root: &Root, q: &Query) -> bool {
             if new_atk_hexes == 0 {
                 continue;
             }
-            let has_new_pos = match q.dest[fi] {
-                DestCommit::At(dst) => {
-                    (has(new_atk_hexes, dst) && (!fst.lumbering || dst == fr.cell))
-                        || (necro_may_die && has(new_atk_hexes, fr.cell))
-                }
-                DestCommit::Open | DestCommit::Exiled => {
-                    if fst.lumbering {
-                        has(new_atk_hexes, fr.cell)
-                    } else {
-                        root.reach[fi].iter().any(|d| has(new_atk_hexes, d.cell))
-                    }
-                }
-            };
-            if has_new_pos {
+            if (f_eff_pos[fi] & new_atk_hexes) != 0 {
                 return true;
             }
         }
     }
     false
+}
+
+/// 100%-sound conservative connected-component relevance mask (`Bb` of friendly unit start cells)
+/// for projecting `Stage::Moves` `undec_reason: disp` memo keys (`Wave 26 Track 4`).
+///
+/// Any friendly unit `g` NOT in the returned bitboard has its full optimistic movement reach
+/// (`staying_enemies = 0`, all clearable terrains/blockades optimistically cleared, unsticky)
+/// strictly disjoint from:
+/// - every enemy cell, every potential enemy displacement destination (`REACH_BALL[e][max_r_e]`),
+///   and every hex adjacent to them (`Sticky`/`Taunt`/`Cleave`/melee),
+/// - every attack/chip origin hex of every active/displaceable enemy (including `Keep -> Chip`),
+/// - every active terrain and blockade cell,
+/// - every Necromancer and every friendly unit carrying any active `UnitDur`,
+/// - and transitively, the optimistic movement reach of every relevant friendly unit.
+pub(crate) fn disp_proj_rel_friends(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    enemies: &[u8],
+    friends: &[u8],
+) -> Bb {
+    let mut all_friends_bb: Bb = 0;
+    for &f in friends {
+        all_friends_bb |= bit(f);
+    }
+    if friends.is_empty() {
+        return 0;
+    }
+    let all_enemies_bb = base.side_bb(1 - base.side);
+    let clearable_masks = terrain_clear_masks(base);
+    // `#909` soundness guard: when `clearable_masks > 1`, a non-combat unit in `Z_nc` can act as
+    // (or occupy/block) the sole `is_empty_plain` relocation anchor for clearing an active terrain,
+    // coupling `Z_nc` to combat feasibility. Fall back to full-key `unknown_keys` (no projection).
+    if clearable_masks > 1 {
+        return all_friends_bb;
+    }
+    let mut terrain_blockade_bb: Bb = 0;
+    if base.spells_enabled {
+        if let Some(sp) = base.spells.as_deref() {
+            terrain_blockade_bb |= sp.all_blockades();
+            for &tc in &sp.terrains {
+                if (tc as usize) < NUM_CELLS {
+                    terrain_blockade_bb |= bit(tc);
+                }
+            }
+        }
+    }
+
+    let has_disp = has_disp_spells(base);
+    let cap = if has_disp || has_combat_spells(base) {
+        Some(CombatSpellCap::from_state(base))
+    } else {
+        None
+    };
+    let has_b3 = cap.as_ref().is_some_and(|c| {
+        (c.hand_cat1[4] | c.hand_cat1[5] | c.hand_cat1[6] | c.hand_cat1[7]) > 0
+    });
+
+    let mut removal_bb: Bb = 0;
+    let mut active_enemies: Bb = 0;
+    let mut disp_zone_all: Bb = 0;
+    for &e in enemies {
+        let est = base.unsticky_stats_at(e);
+        let dur = base.unit_dur_at(e);
+        let fate = spec.targets[e as usize];
+        let is_rem = matches!(fate, TARGET_KILL | TARGET_UNSUMMON);
+        if is_rem {
+            removal_bb |= bit(e);
+        }
+        let mut is_active = is_rem || dur.has_friendly_w5_banners() || dur.doom_count() > 0;
+        if has_disp && !est.necromancer {
+            let eff_ward = if dur.has_undying() {
+                if let Some((_, eu)) = base.piece_at(e) {
+                    let mut dur2 = dur;
+                    dur2.clear_friendly();
+                    let est2 = dur2.apply_to(base.stats_for(1 - base.side, eu));
+                    est.ward.min(est2.ward)
+                } else {
+                    0
+                }
+            } else {
+                est.ward
+            };
+            if let Some(c) = cap.as_ref() {
+                let (max_casts_e, max_hexes_e) = c.max_disp_casts_and_hexes(eff_ward);
+                let may_disp = max_casts_e > 0
+                    && (base.damage_on(e) > 0
+                        || est.defense > 1
+                        || dur.absorb_count() > 0
+                        || dur.has_undying());
+                if may_disp {
+                    is_active = true;
+                    if max_hexes_e > 6 {
+                        return all_friends_bb;
+                    }
+                    disp_zone_all |= reachable(bit(e), max_hexes_e, FULL);
+                }
+            }
+        }
+        if is_active {
+            active_enemies |= bit(e);
+        }
+    }
+    if has_b3 && removal_bb != 0 {
+        active_enemies |= all_enemies_bb & dilate(removal_bb);
+    }
+
+    let enemy_touch = all_enemies_bb | disp_zone_all;
+    let enemy_touch_dil1 = dilate(enemy_touch);
+    let target_zone = active_enemies | disp_zone_all;
+    let direct_touch = enemy_touch | enemy_touch_dil1 | terrain_blockade_bb;
+
+    let mut reach_opt = [0 as Bb; NUM_CELLS];
+    let mut rel_friends: Bb = 0;
+    let mut atk_zone_by_range = [0 as Bb; 6];
+    let mut range_cached = 0u8;
+    for &f in friends {
+        let st = base.unsticky_stats_at(f);
+        let r_opt = if st.speed == 0 {
+            bit(f)
+        } else {
+            let pass = un_clearable_passable_bb_for_stats(base, &st, 0, clearable_masks);
+            reachable(bit(f), st.speed, pass)
+        };
+        reach_opt[f as usize] = r_opt;
+        if st.necromancer
+            || !base.unit_dur_at(f).is_empty()
+            || (r_opt & direct_touch) != 0
+        {
+            rel_friends |= bit(f);
+            continue;
+        }
+        if target_zone != 0 && !matches!(st.attack, Attack::Damage(0)) {
+            let r = st.range;
+            let tz = if (r as usize) < atk_zone_by_range.len() {
+                let rbit = 1u8 << r;
+                if (range_cached & rbit) == 0 {
+                    atk_zone_by_range[r as usize] = reachable(target_zone, r, FULL);
+                    range_cached |= rbit;
+                }
+                atk_zone_by_range[r as usize]
+            } else {
+                reachable(target_zone, r, FULL)
+            };
+            if (r_opt & tz) != 0 {
+                rel_friends |= bit(f);
+            }
+        }
+    }
+
+    // Transitive reachability closure: any friend whose optimistic reach overlaps `rel_zone`
+    // could block, unblock, or swap with a relevant friend, so promote it into `rel_friends`.
+    let mut rel_zone = enemy_touch | terrain_blockade_bb;
+    for &f in friends {
+        if has(rel_friends, f) {
+            rel_zone |= reach_opt[f as usize];
+        }
+    }
+    loop {
+        let mut added: Bb = 0;
+        for &g in friends {
+            if !has(rel_friends, g) && (reach_opt[g as usize] & rel_zone) != 0 {
+                added |= bit(g);
+            }
+        }
+        if added == 0 {
+            break;
+        }
+        rel_friends |= added;
+        for g in cells(added) {
+            rel_zone |= reach_opt[g as usize];
+        }
+    }
+    rel_friends
+}
+
+/// Verify that every committed move in `friends[..n_moved]` outside `rel_friends` is
+/// non-Exile and executes cleanly in `<= 4` rounds strictly inside the isolated non-combat
+/// component (without colliding with any other unit). If `true`, those non-combat moves
+/// cannot have caused an undecided combat/disp failure.
+pub(crate) fn nc_moves_self_feasible(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    friends: &[u8],
+    n_moved: usize,
+    rel_friends: Bb,
+) -> bool {
+    let mut occ_nc: Bb = 0;
+    for &f in friends {
+        if !has(rel_friends, f) {
+            occ_nc |= bit(f);
+        }
+    }
+    if occ_nc == 0 {
+        return true;
+    }
+    let mut claimed_nc: Bb = 0;
+    let mut pending = [(0u8, 0u8); NUM_CELLS];
+    let mut n_pend = 0usize;
+    for &g in &friends[..n_moved] {
+        if has(rel_friends, g) {
+            continue;
+        }
+        let k = spec.moves[g as usize];
+        if k == MOVE_EXILE {
+            return false;
+        }
+        if k == NO_MOVE || k == 0 {
+            if has(claimed_nc, g) {
+                return false;
+            }
+            claimed_nc |= bit(g);
+        } else {
+            if !base.can_move_piece(g) {
+                return false;
+            }
+            let Some(dst_u) = move_dest_opt(g as usize, k) else {
+                return false;
+            };
+            let dst = dst_u as u8;
+            if has(claimed_nc, dst) {
+                return false;
+            }
+            let fst = base.effective_stats_at(g);
+            let d = dist(g, dst);
+            if d == 0 || d > u32::from(fst.speed) {
+                return false;
+            }
+            let blocked = base.blocked_enter_bb_for_stats(&fst);
+            if has(blocked, dst) {
+                return false;
+            }
+            if d > 1 {
+                let pass = FULL & !blocked;
+                if !has(reachable(bit(g), fst.speed, pass), dst) {
+                    return false;
+                }
+            }
+            claimed_nc |= bit(dst);
+            pending[n_pend] = (g, dst);
+            n_pend += 1;
+        }
+    }
+    let mut rem = n_pend;
+    for _ in 0..4 {
+        if rem == 0 {
+            break;
+        }
+        let mut progressed = false;
+        let mut i = 0;
+        while i < rem {
+            let (g, dst) = pending[i];
+            if !has(occ_nc, dst) {
+                occ_nc = (occ_nc & !bit(g)) | bit(dst);
+                rem -= 1;
+                pending[i] = pending[rem];
+                progressed = true;
+            } else {
+                i += 1;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    rem == 0
 }
 
 /// Fast cached wrapper around [`disp_tier2_may_help`] for `steps.rs` (`resolve_witness_with_end`,
@@ -5724,7 +6051,7 @@ fn fpt_spell_lift(root: &Root, q: &Query) -> Option<Plan> {
                     cur.piece_at(p).is_some_and(|(sd, u)| {
                         sd == base.side
                             && cur.can_attack_piece(p, u)
-                            && dist(p, ec) <= u32::from(cur.effective_stats_at(p).range)
+                            && dist(p, ec) <= u32::from(cur.unsticky_stats_at(p).range)
                     })
                 });
                 if !has_in_range {
@@ -5736,7 +6063,7 @@ fn fpt_spell_lift(root: &Root, q: &Query) -> Option<Plan> {
                         if !cur.can_move_piece(p) {
                             continue;
                         }
-                        let fst = cur.effective_stats_at(p);
+                        let fst = cur.unsticky_stats_at(p);
                         if fst.lumbering || matches!(fst.attack, Attack::Damage(0)) {
                             continue;
                         }
@@ -5766,7 +6093,7 @@ fn fpt_spell_lift(root: &Root, q: &Query) -> Option<Plan> {
                 }
                 // Execute normal attacks (non-lethal chip first if `Mode::Unsummon` + `SpellId::Unsummon` in hand).
                 let want_b1_uns = mode == Mode::Unsummon
-                    && !cur.effective_stats_at(ec).persistent
+                    && !cur.effective_persistent_at(ec)
                     && (cur
                         .spells
                         .as_deref()
@@ -5786,13 +6113,13 @@ fn fpt_spell_lift(root: &Root, q: &Query) -> Option<Plan> {
                     if sd != base.side || !cur.can_attack_piece(p, u) {
                         continue;
                     }
-                    let fst = cur.effective_stats_at(p);
+                    let fst = cur.unsticky_stats_at(p);
                     if dist(p, ec) > u32::from(fst.range) || !cur.taunt_allows(p, ec) {
                         continue;
                     }
                     if want_b1_uns && cur.damage_on(ec) == 0 {
                         // Prefer non-lethal chip so B1 `Unsummon` can finish!
-                        let rem_hp = cur.effective_stats_at(ec).defense;
+                        let rem_hp = cur.effective_defense_at(ec);
                         let mv = if fst.flurry && matches!(fst.attack, Attack::Damage(_)) && rem_hp > 1 {
                             Some(MinionsMove::AttackSplit {
                                 from: p,
@@ -5922,13 +6249,84 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
     }
     let base = &root.base;
     let base_committed = committed_stay_bb(root, q) | stay_bb(root, q);
+    let nf = root.friends.len();
+    let ne = root.enemies.len();
     let mut budget = 32usize;
+
+    // Precompute friendly attack ranges & optimistic reach bitboards ONCE for O(1) chip pre-filtering.
+    let mut f_range = [0u8; NUM_CELLS];
+    let mut f_chip_pos = [0 as Bb; NUM_CELLS];
+    for (fi, fr) in root.friends.iter().enumerate() {
+        let fst = base.unsticky_stats_at(fr.cell);
+        f_range[fi] = fst.range;
+        if matches!(fst.attack, Attack::Damage(0)) {
+            continue;
+        }
+        let can_atk = base.can_attack_piece(fr.cell, fr.unit);
+        let already_atk = (base.pstate[fr.cell as usize] & ATTACKED) != 0;
+        if !can_atk && !already_atk {
+            continue;
+        }
+        f_chip_pos[fi] = if can_atk {
+            match q.dest[fi] {
+                DestCommit::At(dst) => {
+                    let mut b = bit(fr.cell);
+                    if !fst.lumbering || dst == fr.cell {
+                        b |= bit(dst);
+                    }
+                    b
+                }
+                DestCommit::Open | DestCommit::Exiled => {
+                    if fst.lumbering || !base.can_move_piece(fr.cell) {
+                        bit(fr.cell)
+                    } else {
+                        let mut rbb = bit(fr.cell);
+                        for d in &root.reach[fi] {
+                            rbb |= bit(d.cell);
+                        }
+                        rbb
+                    }
+                }
+            }
+        } else {
+            bit(fr.cell)
+        };
+    }
+
+    let mw_opts: &[bool] = if !root.combat_cap.base_inf && root.combat_cap.hand_mw > 0 {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    let has_dstumble = root.combat_cap.hand_cat2a[1] > 0;
+
+    // Lazily allocated scratch state & action buffers reused across all candidates (`0` per-iter mallocs).
+    let mut s1_scratch: Option<MinionsState> = None;
+    let mut sm_scratch: Option<MinionsState> = None;
+    let mut acts: Vec<MinionsMove> = Vec::with_capacity(16);
+    let mut m_acts: Vec<MinionsMove> = Vec::with_capacity(4);
+    let mut h_cands = [0u8; NUM_CELLS];
+    let mut f_pos = [0u8; NUM_CELLS];
+    let mut e_cur = [0u8; NUM_CELLS];
+    let mut disp_steps = [EnemyDisp::new(0, 0); 4];
 
     for (e, en) in root.enemies.iter().enumerate() {
         let h1 = en.cell;
-        let est = base.effective_stats_at(h1);
+        let est = base.unsticky_stats_at(h1);
         if est.necromancer || !root.combat_cap.can_afford_any_disp(est.ward) {
             continue;
+        }
+        // Sound O(1) chip pre-filter: undamaged 1-HP, ForceBacked, or completely unreachable enemies
+        // can never be chipped alive at `h1` — skip BEFORE cloning `base`!
+        if base.damage_on(h1) == 0 {
+            if est.defense <= 1 || base.is_force_backed(h1) {
+                continue;
+            }
+            let any_reach_h1 = (0..nf)
+                .any(|fi| f_chip_pos[fi] != 0 && (f_chip_pos[fi] & attack_ring(h1, f_range[fi])) != 0);
+            if !any_reach_h1 {
+                continue;
+            }
         }
         let max_r = root.combat_cap.max_disp_radius(est.ward);
         let committed_no_e = base_committed & !bit(h1);
@@ -5938,33 +6336,56 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
             continue;
         }
 
-        // Sort candidate `h'` with `dist == 1` first, then `dist == 2`.
-        let mut h_cands: Vec<u8> = cells(b_r).collect();
-        h_cands.sort_by_key(|&hp| (dist(h1, hp), hp));
+        // Sort candidate `h'` on stack with `dist == 1` first, then `dist == 2`.
+        let mut nh = 0usize;
+        for hp in cells(b_r) {
+            h_cands[nh] = hp;
+            nh += 1;
+        }
+        h_cands[..nh].sort_unstable_by_key(|&hp| (dist(h1, hp), hp));
 
-        for h_prime in h_cands {
+        for &h_prime in &h_cands[..nh] {
             if budget == 0 {
                 return None;
             }
+            // Pre-filter un-clearable `h_prime` occupants and impossible 2-step chains BEFORE cloning `base`.
+            if let Some((sd, _)) = base.piece_at(h_prime) {
+                if sd != base.side || !base.can_move_piece(h_prime) {
+                    continue;
+                }
+                let fi_blk = root.friend_at[h_prime as usize] as usize;
+                if !matches!(q.dest[fi_blk], DestCommit::Open)
+                    && !matches!(q.dest[fi_blk], DestCommit::At(d) if d != h_prime)
+                {
+                    continue;
+                }
+            }
+            let d12 = dist(h1, h_prime);
+            if d12 == 2 && !has_dstumble && (dilate(bit(h1)) & dilate(bit(h_prime)) & enter_bb) == 0
+            {
+                continue;
+            }
             budget -= 1;
 
-            let mw_opts: &[bool] = if !root.combat_cap.base_inf && root.combat_cap.hand_mw > 0 {
-                &[false, true]
-            } else {
-                &[false]
-            };
-
             for &use_mw in mw_opts {
-                let mut s1 = base.clone();
-                let mut acts: Vec<MinionsMove> = Vec::new();
-                let mut f_pos: Vec<u8> = root.friends.iter().map(|f| f.cell).collect();
+                let s1 = match &mut s1_scratch {
+                    Some(s) => {
+                        s.clone_from(base);
+                        s
+                    }
+                    None => s1_scratch.insert(base.clone()),
+                };
+                acts.clear();
+                for fi in 0..nf {
+                    f_pos[fi] = root.friends[fi].cell;
+                }
                 if use_mw {
                     let mv = MinionsMove::CastSpell {
                         spell: SpellId::ManaWell,
                         target: NO_CELL,
                     };
-                    if Minions::is_legal(&s1, &mv) {
-                        s1 = Minions::apply(&s1, &mv);
+                    if Minions::is_legal(s1, &mv) {
+                        *s1 = Minions::apply(s1, &mv);
                         acts.push(mv);
                     }
                 }
@@ -5987,10 +6408,10 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                         from: h_prime,
                         to: d_clr,
                     };
-                    if !Minions::is_legal(&s1, &mv) {
+                    if !Minions::is_legal(s1, &mv) {
                         continue;
                     }
-                    s1 = Minions::apply(&s1, &mv);
+                    *s1 = Minions::apply(s1, &mv);
                     acts.push(mv);
                     f_pos[fi_blk] = d_clr;
                 }
@@ -6001,8 +6422,9 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                 if s1.damage_on(h1) == 0 {
                     let mut chipped_safe = false;
                     if s1.unit_dur_at(h1).absorb_count() == 0 {
-                        let rem_hp = s1.effective_stats_at(h1).defense;
-                        for fi in 0..root.friends.len() {
+                        let rem_hp = s1.effective_defense_at(h1);
+                        let h1_pers = s1.effective_persistent_at(h1);
+                        for fi in 0..nf {
                             let p = f_pos[fi];
                             if matches!(q.dest[fi], DestCommit::At(d) if d != p) {
                                 continue;
@@ -6013,7 +6435,7 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                             if sd != base.side || !s1.can_attack_piece(p, u) {
                                 continue;
                             }
-                            let fst = s1.effective_stats_at(p);
+                            let fst = s1.unsticky_stats_at(p);
                             if dist(p, h1) > u32::from(fst.range) || !s1.taunt_allows(p, h1) {
                                 continue;
                             }
@@ -6029,16 +6451,14 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                                 Attack::Damage(d) if u16::from(d) < rem_hp => {
                                     Some(MinionsMove::Attack { from: p, to: h1 })
                                 }
-                                Attack::Unsummon(_)
-                                    if s1.effective_stats_at(h1).persistent && rem_hp > 1 =>
-                                {
+                                Attack::Unsummon(_) if h1_pers && rem_hp > 1 => {
                                     Some(MinionsMove::Attack { from: p, to: h1 })
                                 }
                                 _ => None,
                             };
                             if let Some(m) = mv {
-                                if Minions::is_legal(&s1, &m) {
-                                    s1 = Minions::apply(&s1, &m);
+                                if Minions::is_legal(s1, &m) {
+                                    *s1 = Minions::apply(s1, &m);
                                     acts.push(m);
                                     chipped_safe = true;
                                     break;
@@ -6047,14 +6467,14 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                         }
                     }
                     if !chipped_safe {
-                        if let Some(chips) = Minions::choose_doom_chips(&s1, &[h1]) {
+                        if let Some(chips) = Minions::choose_doom_chips(s1, &[h1]) {
                             let mut ok = true;
                             for mv in chips {
-                                if !Minions::is_legal(&s1, &mv) {
+                                if !Minions::is_legal(s1, &mv) {
                                     ok = false;
                                     break;
                                 }
-                                s1 = Minions::apply(&s1, &mv);
+                                *s1 = Minions::apply(s1, &mv);
                                 acts.push(mv);
                             }
                             if !ok {
@@ -6063,12 +6483,12 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                         } else {
                             // Try moving one ready non-lumbering friend into range of `h1` to chip it!
                             let mut chipped = false;
-                            for fi in 0..root.friends.len() {
+                            for fi in 0..nf {
                                 let p = f_pos[fi];
                                 if !s1.can_move_piece(p) {
                                     continue;
                                 }
-                                let fst = s1.effective_stats_at(p);
+                                let fst = s1.unsticky_stats_at(p);
                                 if fst.lumbering || matches!(fst.attack, Attack::Damage(0)) {
                                     continue;
                                 }
@@ -6081,10 +6501,10 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                                     & !bit(h_prime);
                                 for m in cells(cand_m) {
                                     let mv = MinionsMove::Move { from: p, to: m };
-                                    if !Minions::is_legal(&s1, &mv) {
+                                    if !Minions::is_legal(s1, &mv) {
                                         continue;
                                     }
-                                    let s_try = Minions::apply(&s1, &mv);
+                                    let s_try = Minions::apply(s1, &mv);
                                     if let Some(chips) = Minions::choose_doom_chips(&s_try, &[h1]) {
                                         let mut s_c = s_try;
                                         let mut ok_c = true;
@@ -6096,7 +6516,7 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                                             s_c = Minions::apply(&s_c, cmv);
                                         }
                                         if ok_c && s_c.damage_on(h1) > 0 {
-                                            s1 = s_c;
+                                            *s1 = s_c;
                                             acts.push(mv);
                                             acts.extend(chips);
                                             f_pos[fi] = m;
@@ -6120,9 +6540,8 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                 }
 
                 // Boundary: cast cheapest legal Cat 2a displacement `h1 -> h_prime`.
-                let d12 = dist(h1, h_prime);
                 let mut disp_applied = false;
-                let mut disp_steps: Vec<EnemyDisp> = Vec::new();
+                let mut n_disp = 0usize;
                 if d12 == 1 {
                     let allow_fb = q.fate[e] == Fate::Stay
                         || (root.has_combat_spells
@@ -6154,10 +6573,11 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                             target: h1,
                             target2: h_prime,
                         };
-                        if Minions::is_legal(&s1, &mv) {
-                            s1 = Minions::apply(&s1, &mv);
+                        if Minions::is_legal(s1, &mv) {
+                            *s1 = Minions::apply(s1, &mv);
                             acts.push(mv);
-                            disp_steps.push(EnemyDisp::new(h1, h_prime));
+                            disp_steps[n_disp] = EnemyDisp::new(h1, h_prime);
+                            n_disp += 1;
                             disp_applied = true;
                             break;
                         }
@@ -6168,10 +6588,11 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                         target: h1,
                         target2: h_prime,
                     };
-                    if Minions::is_legal(&s1, &mv_ds) {
-                        s1 = Minions::apply(&s1, &mv_ds);
+                    if Minions::is_legal(s1, &mv_ds) {
+                        *s1 = Minions::apply(s1, &mv_ds);
                         acts.push(mv_ds);
-                        disp_steps.push(EnemyDisp::new(h1, h_prime));
+                        disp_steps[n_disp] = EnemyDisp::new(h1, h_prime);
+                        n_disp += 1;
                         disp_applied = true;
                     } else {
                         // Try 2-step 1-hex displacement chain `h1 -> h_mid -> h_prime` (with optional `Repeat`).
@@ -6189,28 +6610,34 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                                     target: h1,
                                     target2: h_mid,
                                 };
-                                if !Minions::is_legal(&s1, &mv1) {
+                                if !Minions::is_legal(s1, &mv1) {
                                     continue;
                                 }
                                 // Try with Repeat before sp1 if we only hold 1 copy and need it again.
                                 for use_rep in [false, true] {
-                                    let mut s_m = s1.clone();
-                                    let mut m_acts = Vec::new();
+                                    let s_m = match &mut sm_scratch {
+                                        Some(s) => {
+                                            s.clone_from(s1);
+                                            s
+                                        }
+                                        None => sm_scratch.insert(s1.clone()),
+                                    };
+                                    m_acts.clear();
                                     if use_rep {
                                         let rmv = MinionsMove::CastSpell {
                                             spell: SpellId::Repeat,
                                             target: NO_CELL,
                                         };
-                                        if !Minions::is_legal(&s_m, &rmv) {
+                                        if !Minions::is_legal(s_m, &rmv) {
                                             continue;
                                         }
-                                        s_m = Minions::apply(&s_m, &rmv);
+                                        *s_m = Minions::apply(s_m, &rmv);
                                         m_acts.push(rmv);
                                     }
-                                    if !Minions::is_legal(&s_m, &mv1) {
+                                    if !Minions::is_legal(s_m, &mv1) {
                                         continue;
                                     }
-                                    s_m = Minions::apply(&s_m, &mv1);
+                                    *s_m = Minions::apply(s_m, &mv1);
                                     m_acts.push(mv1);
                                     for &sp2 in &step1_sp {
                                         let mv2 = MinionsMove::CastSpell2 {
@@ -6218,13 +6645,14 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                                             target: h_mid,
                                             target2: h_prime,
                                         };
-                                        if Minions::is_legal(&s_m, &mv2) {
-                                            s_m = Minions::apply(&s_m, &mv2);
+                                        if Minions::is_legal(s_m, &mv2) {
+                                            *s_m = Minions::apply(s_m, &mv2);
                                             m_acts.push(mv2);
-                                            s1 = s_m;
-                                            acts.extend(m_acts);
-                                            disp_steps.push(EnemyDisp::new(h1, h_mid));
-                                            disp_steps.push(EnemyDisp::new(h_mid, h_prime));
+                                            s1.clone_from(s_m);
+                                            acts.extend_from_slice(&m_acts);
+                                            disp_steps[n_disp] = EnemyDisp::new(h1, h_mid);
+                                            disp_steps[n_disp + 1] = EnemyDisp::new(h_mid, h_prime);
+                                            n_disp += 2;
                                             disp_applied = true;
                                             break 'chain;
                                         }
@@ -6239,18 +6667,20 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                 }
 
                 // Epoch 2 (static `epos' = eh[e := h']`): complete remaining moves, kills, unsummons!
-                let mut e_cur: Vec<u8> = root.enemies.iter().map(|en2| en2.cell).collect();
+                for ei in 0..ne {
+                    e_cur[ei] = root.enemies[ei].cell;
+                }
                 e_cur[e] = h_prime;
                 for _round in 0..4 {
                     let mut progress = false;
                     // Execute committed moves whose destinations are now free/unblocked.
-                    for fi in 0..root.friends.len() {
+                    for fi in 0..nf {
                         if let DestCommit::At(dst) = q.dest[fi] {
                             let p = f_pos[fi];
                             if p != dst {
                                 let mv = MinionsMove::Move { from: p, to: dst };
-                                if Minions::is_legal(&s1, &mv) {
-                                    s1 = Minions::apply(&s1, &mv);
+                                if Minions::is_legal(s1, &mv) {
+                                    *s1 = Minions::apply(s1, &mv);
                                     acts.push(mv);
                                     f_pos[fi] = dst;
                                     progress = true;
@@ -6259,7 +6689,8 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                         }
                     }
                     // Execute kills/unsummons on remaining committed targets (using updated `e_cur[ei]`).
-                    for (ei, &ec) in e_cur.iter().enumerate() {
+                    for ei in 0..ne {
+                        let ec = e_cur[ei];
                         if !matches!(q.fate[ei], Fate::Kill | Fate::Unsummon) {
                             continue;
                         }
@@ -6268,7 +6699,7 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                         }
                         let want_uns = q.fate[ei] == Fate::Unsummon;
                         // Move an open friend into range if helpful.
-                        for fi in 0..root.friends.len() {
+                        for fi in 0..nf {
                             if !matches!(q.dest[fi], DestCommit::Open) {
                                 continue;
                             }
@@ -6276,7 +6707,7 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                             if !s1.can_move_piece(p) {
                                 continue;
                             }
-                            let fst = s1.effective_stats_at(p);
+                            let fst = s1.unsticky_stats_at(p);
                             if fst.lumbering || matches!(fst.attack, Attack::Damage(0)) {
                                 continue;
                             }
@@ -6287,8 +6718,8 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                             if let Some(m) = cells(s1.move_reach_raw(p) & s1.empty_bb() & ring).next()
                             {
                                 let mv = MinionsMove::Move { from: p, to: m };
-                                if Minions::is_legal(&s1, &mv) {
-                                    s1 = Minions::apply(&s1, &mv);
+                                if Minions::is_legal(s1, &mv) {
+                                    *s1 = Minions::apply(s1, &mv);
                                     acts.push(mv);
                                     f_pos[fi] = m;
                                     progress = true;
@@ -6297,7 +6728,7 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                             }
                         }
                         // Attack `ec` from friends in range.
-                        for fi in 0..root.friends.len() {
+                        for fi in 0..nf {
                             if s1.piece_at(ec).is_none_or(|(sd, _)| sd == base.side) {
                                 break;
                             }
@@ -6308,7 +6739,7 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                             if sd != base.side || !s1.can_attack_piece(p, u) {
                                 continue;
                             }
-                            let fst = s1.effective_stats_at(p);
+                            let fst = s1.unsticky_stats_at(p);
                             if dist(p, ec) > u32::from(fst.range) || !s1.taunt_allows(p, ec) {
                                 continue;
                             }
@@ -6316,8 +6747,8 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                                 continue;
                             }
                             let mv = MinionsMove::Attack { from: p, to: ec };
-                            if Minions::is_legal(&s1, &mv) {
-                                s1 = Minions::apply(&s1, &mv);
+                            if Minions::is_legal(s1, &mv) {
+                                *s1 = Minions::apply(s1, &mv);
                                 acts.push(mv);
                                 progress = true;
                             }
@@ -6370,8 +6801,8 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                             }
                             let mut any = false;
                             for mv in b1_fin {
-                                if Minions::is_legal(&s1, &mv) {
-                                    s1 = Minions::apply(&s1, &mv);
+                                if Minions::is_legal(s1, &mv) {
+                                    *s1 = Minions::apply(s1, &mv);
                                     acts.push(mv);
                                     progress = true;
                                     any = true;
@@ -6387,18 +6818,18 @@ fn disp_tier3_search(root: &Root, q: &Query) -> Option<Plan> {
                         break;
                     }
                 }
-                for fi in 0..root.friends.len() {
+                for fi in 0..nf {
                     if q.dest[fi] == DestCommit::Exiled {
                         let mv = MinionsMove::Exile { at: f_pos[fi] };
-                        if Minions::is_legal(&s1, &mv) {
-                            s1 = apply_clearing_exile(&s1, f_pos[fi], Some(&mut acts));
+                        if Minions::is_legal(s1, &mv) {
+                            *s1 = apply_clearing_exile(s1, f_pos[fi], Some(&mut acts));
                         }
                     }
                 }
                 // Record `disps` on `witness.spec.spells.disps` ONLY when `e` survives to EOT (`#1618 M2.1`).
                 let e_survived = s1.piece_at(h_prime).is_some_and(|(sd, _)| sd != base.side);
-                let rec_disps: &[EnemyDisp] = if e_survived { &disp_steps } else { &[] };
-                if let Some(plan) = verify_and_build_plan(root, q, acts, rec_disps) {
+                let rec_disps: &[EnemyDisp] = if e_survived { &disp_steps[..n_disp] } else { &[] };
+                if let Some(plan) = verify_and_build_plan(root, q, acts.clone(), rec_disps) {
                     return Some(plan);
                 }
             }
@@ -9383,7 +9814,7 @@ mod tests {
                     let values: Vec<Query> = if is_enemy {
                         let e = root.enemy_at[c as usize] as usize;
                         let mut v = vec![Fate::Stay, Fate::Kill];
-                        if !root.base.effective_stats_at(c).persistent {
+                        if !root.base.effective_persistent_at(c) {
                             v.push(Fate::Unsummon);
                         }
                         v.into_iter()
