@@ -4795,9 +4795,16 @@ struct StatsCache {
     pos: usize,
     nkids: usize,
     full_kids: bool,
+    /// CLOCK second-chance reference bit: set on cache hit, cleared once by the eviction hand.
+    used: bool,
     joint_epoch: u64,
     st: Stats,
 }
+
+/// `scache` telemetry: `[allocs, evicts]` (bumped only on miss/eviction, zero hot-hit overhead).
+pub static SCACHE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// `post_cache` + `fc_post_cache` telemetry: `[hits, misses]`.
+pub static POST_CACHE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Incremental stats' full scans by cause: no cache yet, the log was
 /// cleared, the node's kids changed, the cache fell too far behind.
@@ -12202,10 +12209,12 @@ impl Lattice {
         Ok(self.nodes[0].kind == Kind::Dead)
     }
 
-    /// Reserve an `scache` slot for node `p`, evicting one existing entry in FIFO/clock order
-    /// (sparing root `0` when possible) once `self.scache.len() >= SCACHE_CAP`. Returns
-    /// `(slot_idx, recycled_stats)` so callers overwrite buffers in-place without extra allocs.
+    /// Reserve an `scache` slot for node `p`, evicting one existing entry via CLOCK
+    /// second-chance (sparing root `0` and giving referenced `used == true` entries one
+    /// extra pass) once `self.scache.len() >= SCACHE_CAP`. Returns `(slot_idx, recycled_stats)`
+    /// so callers overwrite buffers in-place without extra allocs.
     fn scache_alloc_slot(&mut self, p: u32) -> (usize, Stats) {
+        SCACHE_STATS[0].fetch_add(1, Relaxed);
         if self.scache.len() < SCACHE_CAP {
             let i = self.scache.len();
             self.scache.push(StatsCache {
@@ -12214,6 +12223,7 @@ impl Lattice {
                 pos: 0,
                 nkids: 0,
                 full_kids: false,
+                used: false,
                 joint_epoch: u64::MAX,
                 st: Stats::default(),
             });
@@ -12222,15 +12232,27 @@ impl Lattice {
         }
         let len = self.scache.len();
         let mut i = self.scache_hand % len;
-        if self.scache[i].node == 0 && len > 1 {
-            i = (i + 1) % len;
+        loop {
+            let c = &mut self.scache[i];
+            if c.node == 0 && len > 1 {
+                i = (i + 1) % len;
+                continue;
+            }
+            if c.used {
+                c.used = false;
+                i = (i + 1) % len;
+                continue;
+            }
+            break;
         }
         self.scache_hand = (i + 1) % len;
+        SCACHE_STATS[1].fetch_add(1, Relaxed);
         let old_node = self.scache[i].node;
         debug_assert_eq!(self.nodes[old_node as usize].scache_idx, i as u32);
         self.nodes[old_node as usize].scache_idx = NONE;
         let recycled = take(&mut self.scache[i].st);
         self.scache[i].node = p;
+        self.scache[i].used = false;
         self.nodes[p as usize].scache_idx = i as u32;
         (i, recycled)
     }
@@ -12623,12 +12645,13 @@ impl Lattice {
         let idx = self.nodes[p as usize].scache_idx;
         if idx != NONE {
             let i = idx as usize;
-            let c = &self.scache[i];
+            let c = &mut self.scache[i];
             if c.joint_epoch == cur_epoch
                 && cur_epoch != u64::MAX
                 && c.nkids == nk
                 && c.full_kids == self.quick
             {
+                c.used = true;
                 return i;
             }
             let mut entry = take(&mut self.scache[i].st);
@@ -12638,6 +12661,7 @@ impl Lattice {
             c.joint_epoch = cur_epoch;
             c.nkids = nk;
             c.full_kids = self.quick;
+            c.used = true;
             i
         } else {
             let (i, mut entry) = self.scache_alloc_slot(p);
@@ -12648,6 +12672,7 @@ impl Lattice {
             c.pos = 0;
             c.nkids = nk;
             c.full_kids = self.quick;
+            c.used = false;
             c.joint_epoch = cur_epoch;
             i
         }
@@ -13445,7 +13470,7 @@ impl Lattice {
     /// O(1) cached `(sn, qn)` lookup for a joint-stage node if its `scache` entry is already
     /// populated and fresh (does NOT allocate or insert into `scache` on miss).
     #[inline]
-    fn stats_joint_sq_cached(&self, p: u32) -> Option<(f64, f64)> {
+    fn stats_joint_sq_cached(&mut self, p: u32) -> Option<(f64, f64)> {
         if !self.incremental || check_stats() {
             return None;
         }
@@ -13453,13 +13478,16 @@ impl Lattice {
         if idx == NONE {
             return None;
         }
-        let c = &self.scache[idx as usize];
         let cur_epoch = self.joint_bucket_epoch(p);
+        let nkids = self.nodes[p as usize].kids.len();
+        let quick = self.quick;
+        let c = &mut self.scache[idx as usize];
         if c.joint_epoch == cur_epoch
             && cur_epoch != u64::MAX
-            && c.nkids == self.nodes[p as usize].kids.len()
-            && c.full_kids == self.quick
+            && c.nkids == nkids
+            && c.full_kids == quick
         {
+            c.used = true;
             Some((c.st.sn, c.st.qn))
         } else {
             None
@@ -13967,6 +13995,7 @@ impl Lattice {
                 } else if c.nkids != nk || (need_full_kids && !c.full_kids) {
                     Some(2)
                 } else if dlen == c.pos {
+                    self.scache[i as usize].used = true;
                     return i as usize;
                 } else if mult == 0 {
                     Some(3)
@@ -14030,6 +14059,7 @@ impl Lattice {
                 c.pos = dlen;
                 c.nkids = nk;
                 c.full_kids = need_full_kids;
+                c.used = true;
                 i
             } else {
                 let (i, mut entry) = self.scache_alloc_slot(p);
@@ -14042,6 +14072,7 @@ impl Lattice {
                 c.pos = dlen;
                 c.nkids = nk;
                 c.full_kids = need_full_kids;
+                c.used = false;
                 c.joint_epoch = u64::MAX;
                 i
             };
@@ -14068,13 +14099,17 @@ impl Lattice {
                         pos: 0,
                         nkids: 0,
                         full_kids: false,
+                        used: false,
                         joint_epoch: u64::MAX,
                         st: Stats::default(),
                     },
                 );
                 SLOT.with(|slot| self.apply_log(p, &mut c, &mut slot.borrow_mut()));
+                c.used = true;
                 self.scache[i] = c;
                 self.scache_max_pos = self.scache_max_pos.max(dlen);
+            } else {
+                self.scache[i].used = true;
             }
             i
         }
@@ -21558,7 +21593,10 @@ impl Lattice {
         let cap = self.effective_post_cache_cap();
         let h = fm_key.hash64();
         let hit = self.post_cache.get(&h).is_some_and(|(k, _)| *k == fm_key);
-        if !hit {
+        if hit {
+            POST_CACHE_STATS[0].fetch_add(1, Relaxed);
+        } else {
+            POST_CACHE_STATS[1].fetch_add(1, Relaxed);
             let res = attack_part_fast(&self.start.base.state, spec);
             if self.post_cache.len() >= cap {
                 self.post_cache.clear();
@@ -21575,7 +21613,10 @@ impl Lattice {
         let cap = self.effective_post_cache_cap();
         let h = fc_key.hash64();
         let hit = self.fc_post_cache.get(&h).is_some_and(|(k, _)| *k == fc_key);
-        if !hit {
+        if hit {
+            POST_CACHE_STATS[0].fetch_add(1, Relaxed);
+        } else {
+            POST_CACHE_STATS[1].fetch_add(1, Relaxed);
             let mut fc_spec = *spec;
             fc_spec.spawns = [0; NUM_CELLS];
             let nc_friends = self.start.base.state.side_bb(0) & !combat_mask;
@@ -42744,7 +42785,7 @@ mod wave20_rooted_reach_tests {
         lat.incremental = true;
         lat.take_mode = true;
         lat.allow_exile = true;
-        for _ in 0..80 {
+        for _ in 0..200 {
             let mut cur = Cursor::at(0, 0.0);
             for _ in 0..512 {
                 match lat.advance(&mut cur, 1.5).unwrap() {
@@ -42761,7 +42802,7 @@ mod wave20_rooted_reach_tests {
                     Need::Prepare(_) | Need::Child(_, _) => unreachable!(),
                 }
             }
-            if lat.nodes.len() >= 400 {
+            if lat.nodes.len() >= 700 {
                 break;
             }
         }
@@ -42790,7 +42831,11 @@ mod wave20_rooted_reach_tests {
                 queried += 1;
             }
         }
-        assert!(queried >= 40, "expected >=40 prepared inner nodes, got {queried}");
+        assert!(
+            queried > SCACHE_CAP,
+            "expected >{SCACHE_CAP} prepared inner nodes to exercise CLOCK eviction, got {queried}"
+        );
+        assert_eq!(lat.scache.len(), SCACHE_CAP);
         // Verify scache_idx invariants across all nodes.
         for (idx, c) in lat.scache.iter().enumerate() {
             assert_eq!(lat.nodes[c.node as usize].scache_idx, idx as u32);
@@ -42803,6 +42848,30 @@ mod wave20_rooted_reach_tests {
             }
         }
         assert_eq!(in_cache, lat.scache.len());
+
+        // Verify CLOCK second-chance: touching the hand's entry sets `used = true`,
+        // causing the next alloc to skip it and evict the next cold slot.
+        let hand_idx = lat.scache_hand % lat.scache.len();
+        let hot_node = if lat.scache[hand_idx].node == 0 {
+            lat.scache[(hand_idx + 1) % lat.scache.len()].node
+        } else {
+            lat.scache[hand_idx].node
+        };
+        let _ = lat.stats(hot_node);
+        let hot_slot = lat.nodes[hot_node as usize].scache_idx as usize;
+        assert!(lat.scache[hot_slot].used, "scache hit must set CLOCK used bit");
+        let miss_node = (1..n_nodes)
+            .find(|&n| {
+                let nd = &lat.nodes[n as usize];
+                nd.kind == Kind::Inner && nd.prepared && nd.scache_idx == NONE
+            })
+            .expect("expected an evicted prepared inner node");
+        let _ = lat.stats(miss_node);
+        assert_ne!(
+            lat.nodes[hot_node as usize].scache_idx, NONE,
+            "CLOCK second-chance must spare hot referenced node over cold entries"
+        );
+        assert_ne!(lat.nodes[miss_node as usize].scache_idx, NONE);
 
         lat.compact_cold();
         assert!(lat.scache.is_empty());
