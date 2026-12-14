@@ -1686,6 +1686,13 @@ pub(crate) enum Known {
     Witness(TurnSpec),
 }
 
+/// Fast O(1)+~2us pre-check outcome for lazy `will_finish` combat completions in `prepare()`.
+enum FastCompleteCombat {
+    Certified(TurnSpec),
+    Refuted,
+    Deferred,
+}
+
 /// The lattice's knowledge per choice of the current variable.
 pub(crate) type Oracle<'a> = &'a dyn Fn(u8) -> Known;
 
@@ -2017,6 +2024,49 @@ fn combat_check(
         }
         TerrainCombatVerdict::Reject(r) => Some(Err(r)),
         TerrainCombatVerdict::Undecided(_) => None,
+    }
+}
+
+/// Replay-verify a 0-spell plan returned by [`construct_only`] and return `Some(end_opt)`
+/// (where `end_opt` is the pre-`EndPhase` state for `ictx` when `inc_on()` and `!won`).
+fn verify_construct_only_plan(
+    base: &MinionsState,
+    w: &TurnSpec,
+    path: &[MinionsMove],
+) -> Option<Option<MinionsState>> {
+    if matches!(path.last(), Some(MinionsMove::EndPhase)) {
+        if sat_verify(base, w, path).is_err() {
+            return None;
+        }
+        let end_opt = if inc_on() {
+            let mut s = base.clone();
+            for &mv in &path[..path.len() - 1] {
+                if !Minions::is_legal(&s, &mv) {
+                    return None;
+                }
+                s = Minions::apply(&s, &mv);
+            }
+            Some(s)
+        } else {
+            None
+        };
+        Some(end_opt)
+    } else {
+        let mut s = base.clone();
+        let start_post_reset = base.post_reset_same_turn;
+        let start_scores = base.scores;
+        for &mv in path {
+            if !Minions::is_legal(&s, &mv) {
+                return None;
+            }
+            s = Minions::apply(&s, &mv);
+            let board_reset =
+                (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
+            if s.winner == base.side + 1 || board_reset {
+                return Some(None);
+            }
+        }
+        None
     }
 }
 
@@ -3259,7 +3309,18 @@ impl StepState {
                     if self.use_pcb() {
                         let (_, open_combat, _, _) = self.combat_move_masks();
                         if open_combat == 0 {
+                            let was_pending = is_pending(&self.witness);
+                            if was_pending
+                                && self.verify_complete_combat_spec(&self.spec, true).is_none()
+                            {
+                                self.invalid = true;
+                                return;
+                            }
                             if !self.finish_combat_for_pcb(lazy_next) {
+                                if was_pending {
+                                    self.invalid = true;
+                                    return;
+                                }
                                 log_and_record_finish_moves_fail(
                                     self,
                                     "finish_combat_for_pcb",
@@ -3283,7 +3344,18 @@ impl StepState {
                             return;
                         }
                     } else if self.idx >= self.friends.len() {
+                        let was_pending = is_pending(&self.witness);
+                        if was_pending
+                            && self.verify_complete_combat_spec(&self.spec, false).is_none()
+                        {
+                            self.invalid = true;
+                            return;
+                        }
                         if !self.finish_moves(lazy_next) {
+                            if was_pending {
+                                self.invalid = true;
+                                return;
+                            }
                             // Only reachable if the caller applied an unchecked
                             // step; `children` never offers one.
                             log_and_record_finish_moves_fail(
@@ -3864,6 +3936,18 @@ impl StepState {
         // Reconcile combat-emitted displacements in `cs_st.orig_of`/`trail`/`dmg_after_chip` (`B8e`).
         reconcile_combat_disps(&mut cs_st, &self.base, &s_cs, &combat_disps);
 
+        if is_pending(&self.witness) {
+            // Clear deferred `PENDING_MARK` into a deterministic non-pending witness (invariant
+            // under `LATTICE_EVICT=3` rebuilds) once `finish_combat_for_pcb` has realized combat.
+            let mut w = self.spec;
+            w.spawns = [0; NUM_CELLS];
+            w.spells = SpellTurnSpec::EMPTY;
+            w.spells.pcb_mode = 1;
+            for f in cells(side_bb(&self.base, 0) & !combat_mask) {
+                w.moves[f as usize] = 0;
+            }
+            self.witness = w;
+        }
         self.spawn_cells = CellList::new();
         self.post = Some(Arc::new(s_cs));
         self.pcb_ctx = None;
@@ -4292,6 +4376,13 @@ impl StepState {
             // Game over, board reset, or spell-less turn 0: `post` is already the next turn.
             self.next_turn(post, lazy_next);
             return true;
+        }
+        if is_pending(&self.witness) {
+            // Deterministic non-pending witness (invariant under `LATTICE_EVICT=3` rebuilds).
+            let mut w = self.spec;
+            w.spawns = [0; NUM_CELLS];
+            w.spells = SpellTurnSpec::EMPTY;
+            self.witness = w;
         }
         if post.spells_enabled {
             self.spec.spells = SpellTurnSpec::EMPTY;
@@ -5172,6 +5263,8 @@ impl StepState {
             &[]
         };
         let open_enemies = side_bb(&self.base, 1) & !fated;
+        let skip_upfront_full_legal =
+            spell_assist && clearable_masks <= 1 && direct_spell_dp_enabled();
         if spell_assist || clearable_masks > 1 {
             if let Some(core) = spell_hall_refute_core_spec(
                 &self.base,
@@ -5199,6 +5292,19 @@ impl StepState {
                         return None;
                     }
                     _ => {}
+                }
+            } else if skip_upfront_full_legal {
+                // 0-spell static construction ONLY: skips `fpt_spell_lift` (16 clones) and
+                // `disp_tier3_search` (32 clones) before `direct_spell_dp` runs; full
+                // `check_with_end` (`disp_tier3_search`) runs ONLY on rare fallback below.
+                if let Some((w, path)) =
+                    construct_only(&self.base, &self.spec, &self.enemies[..n_fated], moved)
+                {
+                    if let Some(end_opt) = verify_construct_only_plan(&self.base, &w, &path) {
+                        exact_cache_put(&self.base, &w, &path);
+                        tally_add(TALLY_LAZY + 1, 1);
+                        return Some((w, end_opt));
+                    }
                 }
             } else {
                 match check_with_end(&self.base, &self.spec, &self.enemies[..n_fated], moved) {
@@ -5351,6 +5457,7 @@ impl StepState {
                                             &fixes,
                                             &self.enemies[..n_fated],
                                             &self.spec,
+                                            disp_exhausted,
                                         ) {
                                             set_refute_core(sound_core);
                                         }
@@ -5405,6 +5512,7 @@ impl StepState {
                                                             &fixes,
                                                             &self.enemies[..n_fated],
                                                             &self.spec,
+                                                            disp_exhausted && rel_disp_ex,
                                                         )
                                                     {
                                                         set_refute_core(sound_core);
@@ -5422,6 +5530,20 @@ impl StepState {
                                 undec_bucket = 4;
                             }
                         }
+                    }
+                }
+                if skip_upfront_full_legal {
+                    match check_with_end(&self.base, &self.spec, &self.enemies[..n_fated], moved) {
+                        Some(Ok((w, path, end_opt))) => {
+                            exact_cache_put(&self.base, &w, &path);
+                            tally_add(TALLY_LAZY + 1, 1);
+                            return Some((w, end_opt));
+                        }
+                        Some(Err(_)) => {
+                            tally_add(TALLY_LAZY + 2, 1);
+                            return None;
+                        }
+                        None => {}
                     }
                 }
                 UNDEC_REASON[undec_bucket].fetch_add(1, Ordering::Relaxed);
@@ -9781,6 +9903,66 @@ impl StepState {
         (o.to_vec(), w)
     }
 
+    /// O(1) pre-filter + fast ~2us 0-spell realization for `will_finish` candidates under
+    /// `lazy_witness()`: avoids calling `direct_spell_dp` / CaDiCaL / `disp_tier3_search`
+    /// eagerly on all 15-35 candidate moves during `prepare()`.
+    fn fast_check_complete_combat_spec(
+        &self,
+        spec: &TurnSpec,
+        for_pcb: bool,
+    ) -> FastCompleteCombat {
+        let (combat_mask, _, _, _) = if for_pcb {
+            combat_core_masks(&self.base, spec)
+        } else {
+            (side_bb(&self.base, 0), 0, 0, false)
+        };
+        let mut fc_spec = *spec;
+        fc_spec.spawns = [0; NUM_CELLS];
+        fc_spec.spells = SpellTurnSpec::EMPTY;
+        if for_pcb {
+            fc_spec.spells.pcb_mode = 1;
+            for f in cells(side_bb(&self.base, 0) & !combat_mask) {
+                fc_spec.moves[f as usize] = 0;
+            }
+        }
+        let has_spells = has_spell_combat_assist(&self.base);
+        let has_w5_trigger = self.base.has_any_enemy_w5_trigger();
+        let clearable_masks = self.base.terrain_clear_info().clearable_masks;
+        let friends_bb = side_bb(&self.base, 0);
+
+        let mut dec_buf = [0u8; NUM_CELLS];
+        let mut n_dec = 0usize;
+        for f in cells(friends_bb) {
+            dec_buf[n_dec] = f;
+            n_dec += 1;
+        }
+        if !spell_hall_feasible_spec(
+            &self.base,
+            &fc_spec,
+            &dec_buf[..n_dec],
+            0,
+            clearable_masks,
+        ) {
+            return FastCompleteCombat::Refuted;
+        }
+        if !has_spells
+            && clearable_masks <= 1
+            && !relaxed_feasible(&self.base, &fc_spec, &dec_buf[..n_dec], 0)
+        {
+            return FastCompleteCombat::Refuted;
+        }
+        if !has_w5_trigger {
+            if for_pcb {
+                if attack_part_combat_only_fast(&self.base, &fc_spec).is_ok() {
+                    return FastCompleteCombat::Certified(fc_spec);
+                }
+            } else if attack_part_fast(&self.base, &fc_spec).is_some() {
+                return FastCompleteCombat::Certified(fc_spec);
+            }
+        }
+        FastCompleteCombat::Deferred
+    }
+
     /// Verify a complete `(Fates, CombatMoves)` (when `for_pcb`) or complete `(Fates, Moves)`
     /// (when `!for_pcb`) declaration using the exact same feasibility semantics as
     /// `finish_combat_for_pcb` / `finish_moves`, reusing thread-local incremental `TurnSat`
@@ -10107,7 +10289,23 @@ impl StepState {
                     self.friends.is_empty()
                 };
             if will_finish_combat {
-                if let Some(w) = self.verify_complete_combat_spec(&spec, use_pcb) {
+                if lazy_witness() && !t_st.necromancer {
+                    match self.fast_check_complete_combat_spec(&spec, use_pcb) {
+                        FastCompleteCombat::Certified(w) => {
+                            out.push(v);
+                            ws.push(w);
+                            lg.add(v, CL_EXACT_OK);
+                        }
+                        FastCompleteCombat::Refuted => {
+                            lg.add(v, CL_RELAXED);
+                        }
+                        FastCompleteCombat::Deferred => {
+                            out.push(v);
+                            ws.push(pending(spec));
+                            lg.add(v, CL_PENDING);
+                        }
+                    }
+                } else if let Some(w) = self.verify_complete_combat_spec(&spec, use_pcb) {
                     out.push(v);
                     ws.push(w);
                     lg.add(v, CL_EXACT_OK);
@@ -11217,19 +11415,34 @@ impl StepState {
             km &= km - 1;
             let mut spec_cand = self.spec;
             spec_cand.moves[c as usize] = k;
-            let will_finish = if use_pcb {
-                (combat_core_masks(&self.base, &spec_cand).0 & !decided_with_c) == 0
+            let (will_finish, non_combat_cand) = if use_pcb {
+                let cm_cand = combat_core_masks(&self.base, &spec_cand).0;
+                (
+                    (cm_cand & !decided_with_c) == 0,
+                    side_bb(&self.base, 0) & !cm_cand,
+                )
             } else {
-                last
+                (last, 0)
             };
             // The witness's own choice is certified, whatever the filters below
             // think (a witness may win the game before a conflict matters), EXCEPT:
-            // - under `use_pcb && will_finish`, where an earlier witness may have moved a
-            //   non-combat unit that `finish_combat_for_pcb` fixes to `k = 0` (matching
-            //   `Lattice::quick_step_single`), and
+            // - under `use_pcb && will_finish`, when `wit` moves/exiles a non-combat unit
+            //   that `finish_combat_for_pcb` fixes to `k = 0`, or when `has_disp_spells` /
+            //   `MOVE_EXILE` could diverge from `disp_tier3_search`'s 32-branch search order
+            //   (skipping recheck when `wit` already leaves every non-combat friend at
+            //   `0 / NO_MOVE` on non-disp, non-exile witnesses; under `lazy_witness()`,
+            //   rechecked `will_finish` candidates still hit ~2us `attack_part_combat_only_fast`
+            //   or defer lazily as `pending` with 0 `finish_moves_fail`), and
             // - when `k` directly collides with an already-committed destination (`self.claimed`
             //   for `k == 0`, or `blocked` for `k != 0 && k != MOVE_EXILE`).
-            let own_needs_pcb_recheck = use_pcb && will_finish;
+            let wit_nc_stay = !use_pcb
+                || !will_finish
+                || (own_ok
+                    && !has_disp_spells(&self.base)
+                    && !wit.moves.contains(&MOVE_EXILE)
+                    && cells(non_combat_cand)
+                        .all(|f| matches!(wit.moves[f as usize], 0 | NO_MOVE)));
+            let own_needs_pcb_recheck = use_pcb && will_finish && !wit_nc_stay;
             let own_blocked = if k == MOVE_EXILE {
                 false
             } else if k == 0 {
@@ -11255,7 +11468,8 @@ impl StepState {
             if k == MOVE_EXILE {
                 // Theorem 1: for any non-necromancer at a reachable Stage::Moves node,
                 // appending `Exile { at: plan_pos(wit, c) }` always realizes `wit` with `moves[c] = MOVE_EXILE`.
-                if own_ok && !own_needs_pcb_recheck {
+                if own_ok && !own_needs_pcb_recheck && !(use_pcb && will_finish && !zero_spell_wit)
+                {
                     match &mut sm {
                         Some(m) => {
                             m.same |= 1u64 << out.len();
@@ -11277,7 +11491,23 @@ impl StepState {
                 } else {
                     let spec = spec_cand;
                     if will_finish {
-                        if let Some(w) = self.verify_complete_combat_spec(&spec, use_pcb) {
+                        if lazy_witness() {
+                            match self.fast_check_complete_combat_spec(&spec, use_pcb) {
+                                FastCompleteCombat::Certified(w) => {
+                                    out.push(MOVE_EXILE);
+                                    ws.push(w);
+                                    lg.add(k, CL_LAST_OK);
+                                }
+                                FastCompleteCombat::Refuted => {
+                                    lg.add(k, CL_RELAXED);
+                                }
+                                FastCompleteCombat::Deferred => {
+                                    out.push(MOVE_EXILE);
+                                    ws.push(pending(spec));
+                                    lg.add(k, CL_PENDING);
+                                }
+                            }
+                        } else if let Some(w) = self.verify_complete_combat_spec(&spec, use_pcb) {
                             out.push(MOVE_EXILE);
                             ws.push(w);
                             lg.add(k, CL_LAST_OK);
@@ -11366,7 +11596,11 @@ impl StepState {
                     lg.add(k, CL_NOGOOD);
                     continue;
                 }
-                Known::Witness(w) if !own_needs_pcb_recheck => {
+                Known::Witness(w)
+                    if !(use_pcb && will_finish)
+                        || cells(non_combat_cand)
+                            .all(|f| matches!(w.moves[f as usize], 0 | NO_MOVE)) =>
+                {
                     out.push(k);
                     ws.push(w);
                     lg.add(k, CL_POOL);
@@ -11419,7 +11653,11 @@ impl StepState {
                     continue;
                 }
                 // (2026-11-16) the node-context try builds its witness straight in `ws`
-                let ok = if nodectx_on() {
+                // Skip multi-unit edits on `use_pcb && will_finish` because an edit may relocate
+                // an undecided non-combat friend that `finish_combat_for_pcb` forces to `0`.
+                let ok = if use_pcb && will_finish {
+                    false
+                } else if nodectx_on() {
                     match &mut sm {
                         // (2026-11-16) sparse: the witness as its edits of the own one (the swapped own witness
                         // when that is all they are), not built
@@ -11490,7 +11728,23 @@ impl StepState {
             tally_add(TALLY_COMBAT + 4 + combat, 1);
             let spec = spec_cand;
             if will_finish {
-                if let Some(w) = self.verify_complete_combat_spec(&spec, use_pcb) {
+                if lazy_witness() {
+                    match self.fast_check_complete_combat_spec(&spec, use_pcb) {
+                        FastCompleteCombat::Certified(w) => {
+                            out.push(k);
+                            ws.push(w);
+                            lg.add(k, CL_LAST_OK);
+                        }
+                        FastCompleteCombat::Refuted => {
+                            lg.add(k, CL_RELAXED);
+                        }
+                        FastCompleteCombat::Deferred => {
+                            out.push(k);
+                            ws.push(pending(spec));
+                            lg.add(k, CL_PENDING);
+                        }
+                    }
+                } else if let Some(w) = self.verify_complete_combat_spec(&spec, use_pcb) {
                     out.push(k);
                     ws.push(w);
                     lg.add(k, CL_LAST_OK);
@@ -20076,6 +20330,334 @@ impl SpellBudget {
         }
         total
     }
+
+    /// Exact mode-specific `(k1, k2)` displacement cast bounds and minimum single-cast `Phi`
+    /// costs against ward `ward` (stack-only, 0 heap allocs).
+    ///
+    /// Replaces the coarse `disp_r >= 3 => FULL` fallback with exact bounded `hall_disp_bfs_zone`
+    /// and supplies `min_pure_phi` / `min_trap_*_phi` for `spell_hall_subset_ok`.
+    fn disp_cast_bounds(
+        &self,
+        ward: u8,
+        inf: bool,
+        phi: i32,
+        include_force_back: bool,
+    ) -> HallDispBounds {
+        let mut out = HallDispBounds::empty();
+        if !self.can_cast_any || phi < 0 {
+            return out;
+        }
+        let c_st = self.hand_cat2a[0];
+        let c_ds = self.hand_cat2a[1];
+        let c_fb = if include_force_back {
+            self.hand_cat2a[2]
+        } else {
+            0
+        };
+        let c_wc = self.hand_cat2a[3];
+        let c_tr = self.hand_cat2a[4];
+        if (c_st | c_ds | c_fb | c_wc | c_tr) == 0 {
+            return out;
+        }
+        let w = i32::from(ward);
+        // Cheapest 0-dmg displacement cast (`Stumble`, `DoubleStumble`, `WildCard`, + optional `ForceBack`).
+        let pure_kinds: [(u8, i32, i32); 4] = [
+            (c_fb, 0, 1),
+            (c_st, 0, 0),
+            (c_ds, 1, 0),
+            (c_wc, 1, 0),
+        ];
+        let mut min_pure = i32::MAX;
+        for &(cnt, bc, cant) in &pure_kinds {
+            if cnt == 0 {
+                continue;
+            }
+            min_pure = min_pure.min(Self::cost_hand(inf, bc, cant, w));
+            if self.repeat_armed {
+                min_pure = min_pure.min(Self::cost_armed(inf, bc, w));
+            }
+        }
+        if min_pure <= phi {
+            out.min_pure_phi = min_pure;
+        }
+        if c_tr > 0 {
+            let ch = Self::cost_hand(inf, 1, 0, w);
+            if ch <= phi {
+                out.min_trap_hand_phi = ch;
+            }
+            if self.repeat_armed {
+                let ca = Self::cost_armed(inf, 1, w);
+                if ca <= phi {
+                    out.min_trap_armed_phi = ca;
+                }
+            }
+        }
+        if out.min_pure_phi == i32::MAX
+            && out.min_trap_hand_phi == i32::MAX
+            && out.min_trap_armed_phi == i32::MAX
+        {
+            return out;
+        }
+        out.any_cast = true;
+
+        // Above `SPELL_HALL_PHI_CAP`, fall back safely to hand-count upper bounds (never under-counts).
+        let extra_rep = u8::from(self.repeat_armed).saturating_add(self.hand_rep);
+        if (phi as usize) > SPELL_HALL_PHI_CAP {
+            let max_k1 = c_fb
+                .saturating_add(c_st)
+                .saturating_add(c_wc)
+                .saturating_add(c_tr)
+                .saturating_add(extra_rep);
+            let max_k2 = if c_ds > 0 {
+                c_ds.saturating_add(extra_rep)
+            } else {
+                0
+            };
+            if (max_k2 as usize) > HALL_MAX_DISP_K2 {
+                out.overflow_k2 = true;
+                return out;
+            }
+            for k2 in 0..=(max_k2 as usize) {
+                out.bounds[k2] = Some(max_k1);
+            }
+            return out;
+        }
+
+        let cap = phi as usize;
+        const NEG: i8 = -1;
+        let mut dp = [[NEG; SPELL_HALL_PHI_CAP + 1]; HALL_MAX_DISP_K2 + 1];
+        dp[0][0] = 0;
+
+        // 0-1 knapsack for 1-hex displacement hand copies (`ForceBack`, `Stumble`, `WildCard`, `Trap`).
+        let k1_kinds: [(u8, i32, i32); 4] = [
+            (c_fb, 0, 1),
+            (c_st, 0, 0),
+            (c_wc, 1, 0),
+            (c_tr, 1, 0),
+        ];
+        for &(cnt, bc, cant) in &k1_kinds {
+            if cnt == 0 {
+                continue;
+            }
+            let cost = Self::cost_hand(inf, bc, cant, w).max(0) as usize;
+            if cost > cap {
+                continue;
+            }
+            for _ in 0..cnt {
+                for k2 in 0..=HALL_MAX_DISP_K2 {
+                    for p in (cost..=cap).rev() {
+                        let prev_v = dp[k2][p - cost];
+                        if prev_v >= 0 {
+                            let cand = prev_v.saturating_add(1);
+                            if cand > dp[k2][p] {
+                                dp[k2][p] = cand;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 0-1 knapsack for 2-hex `DoubleStumble` hand copies.
+        if c_ds > 0 {
+            let cost = Self::cost_hand(inf, 1, 0, w).max(0) as usize;
+            if cost <= cap {
+                for _ in 0..c_ds {
+                    for p in (cost..=cap).rev() {
+                        if dp[HALL_MAX_DISP_K2][p - cost] >= 0 {
+                            out.overflow_k2 = true;
+                        }
+                        for k2 in (1..=HALL_MAX_DISP_K2).rev() {
+                            let prev_v = dp[k2 - 1][p - cost];
+                            if prev_v > dp[k2][p] {
+                                dp[k2][p] = prev_v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Multiple-choice helper for `repeat_armed` or one hand `Repeat` copy.
+        let mut apply_rep_disp = |is_armed: bool| {
+            let mut best_k1_cost: Option<usize> = None;
+            for &(cnt, bc, cant) in &k1_kinds {
+                if cnt == 0 {
+                    continue;
+                }
+                let raw = if is_armed {
+                    Self::cost_armed(inf, bc, w)
+                } else {
+                    Self::cost_repeat(inf, bc, cant, w)
+                };
+                let c = raw.max(0) as usize;
+                if c <= cap {
+                    best_k1_cost = Some(best_k1_cost.map_or(c, |cur| cur.min(c)));
+                }
+            }
+            let ds_cost: Option<usize> = if c_ds > 0 {
+                let raw = if is_armed {
+                    Self::cost_armed(inf, 1, w)
+                } else {
+                    Self::cost_repeat(inf, 1, 0, w)
+                };
+                let c = raw.max(0) as usize;
+                (c <= cap).then_some(c)
+            } else {
+                None
+            };
+            if best_k1_cost.is_none() && ds_cost.is_none() {
+                return;
+            }
+            let prev = dp;
+            if let Some(c1) = best_k1_cost {
+                for k2 in 0..=HALL_MAX_DISP_K2 {
+                    for p in c1..=cap {
+                        let pv = prev[k2][p - c1];
+                        if pv >= 0 {
+                            let cand = pv.saturating_add(1);
+                            if cand > dp[k2][p] {
+                                dp[k2][p] = cand;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(c2) = ds_cost {
+                for p in c2..=cap {
+                    if prev[HALL_MAX_DISP_K2][p - c2] >= 0 {
+                        out.overflow_k2 = true;
+                    }
+                    for k2 in 1..=HALL_MAX_DISP_K2 {
+                        let pv = prev[k2 - 1][p - c2];
+                        if pv > dp[k2][p] {
+                            dp[k2][p] = pv;
+                        }
+                    }
+                }
+            }
+        };
+
+        if self.repeat_armed {
+            apply_rep_disp(true);
+        }
+        for _ in 0..self.hand_rep {
+            apply_rep_disp(false);
+        }
+
+        if out.overflow_k2 {
+            return out;
+        }
+        for k2 in 0..=HALL_MAX_DISP_K2 {
+            let mut best = NEG;
+            for p in 0..=cap {
+                if dp[k2][p] > best {
+                    best = dp[k2][p];
+                }
+            }
+            if best >= 0 {
+                out.bounds[k2] = Some(best as u8);
+            }
+        }
+        out
+    }
+}
+
+const HALL_MAX_DISP_K2: usize = 4;
+
+#[derive(Clone, Copy)]
+struct HallDispBounds {
+    bounds: [Option<u8>; HALL_MAX_DISP_K2 + 1],
+    overflow_k2: bool,
+    any_cast: bool,
+    min_pure_phi: i32,
+    min_trap_hand_phi: i32,
+    min_trap_armed_phi: i32,
+}
+
+impl HallDispBounds {
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            bounds: [None; HALL_MAX_DISP_K2 + 1],
+            overflow_k2: false,
+            any_cast: false,
+            min_pure_phi: i32::MAX,
+            min_trap_hand_phi: i32::MAX,
+            min_trap_armed_phi: i32::MAX,
+        }
+    }
+}
+
+/// Exact bounded interleaved 1-step (`dilate`) / 2-hex jump (`DoubleStumble`, jumping over
+/// blocked/occupied middle hexes per `game.rs:3679-3686`) BFS displacement zone from `h1`
+/// into `allowed`, returning a bitboard including `bit(h1)`.
+fn hall_disp_bfs_zone(h1: u8, allowed: Bb, db: &HallDispBounds) -> Bb {
+    let start = bit(h1);
+    if !db.any_cast {
+        return start;
+    }
+    if db.overflow_k2 {
+        return start | allowed;
+    }
+    let step1 = |s: Bb| -> Bb { s | (dilate(s) & allowed) };
+    let jump2 = |s: Bb| -> Bb {
+        let d1 = s | dilate(s);
+        s | ((d1 | dilate(d1)) & allowed)
+    };
+    let mut max_k2 = 0usize;
+    let mut max_k1 = 0u8;
+    for (k2, &k1_opt) in db.bounds.iter().enumerate() {
+        if let Some(k1) = k1_opt {
+            if k2 > 0 || k1 > 0 {
+                max_k2 = max_k2.max(k2);
+                max_k1 = max_k1.max(k1);
+            }
+        }
+    }
+    if max_k2 == 0 {
+        let mut s = start;
+        for _ in 0..max_k1 {
+            let next = step1(s);
+            if next == s {
+                break;
+            }
+            s = next;
+        }
+        return s;
+    }
+    let mut row = [0u128; HALL_MAX_DISP_K2 + 1];
+    row[0] = start;
+    for b in 1..=max_k2 {
+        row[b] = jump2(row[b - 1]);
+    }
+    let mut union_zone = start;
+    for b in 0..=max_k2 {
+        if db.bounds[b] == Some(0) {
+            union_zone |= row[b];
+        }
+    }
+    for a in 1..=max_k1 {
+        let prev = row;
+        row[0] = step1(prev[0]);
+        for b in 1..=max_k2 {
+            row[b] = step1(prev[b]) | jump2(row[b - 1]);
+        }
+        for b in 0..=max_k2 {
+            if db.bounds[b] == Some(a) {
+                union_zone |= row[b];
+            }
+        }
+        if row == prev {
+            for b in 0..=max_k2 {
+                if db.bounds[b].is_some_and(|k1| k1 > a) {
+                    union_zone |= row[b];
+                }
+            }
+            break;
+        }
+    }
+    union_zone
 }
 
 #[inline]
@@ -20132,11 +20714,18 @@ struct SpellTargetOpt {
     eff_min_ward: u8,
     crit_stacks: u8,
     can_chip_dmg: bool,
+    base_non_necro_b3: bool,
+    base_necro_um: bool,
     any_non_necro_b3_reaches_zone: bool,
     any_necro_um_reaches_zone: bool,
     in_t_dmg: bool,
     req_dmg: u16,
+    base_attacker_mask: u64,
     attacker_mask: u64,
+    disp_adds_reach: bool,
+    min_pure_disp_phi: i32,
+    min_trap_hand_phi: i32,
+    min_trap_armed_phi: i32,
 }
 
 /// Reason returned when [`SpellHallBound`] proves a partial declaration infeasible.
@@ -20749,22 +21338,57 @@ fn spell_hall_eval_targets(
             return Err(SpellHallReject::Unremovable(ei));
         }
 
-        // Check initial-hex reach (at `bit(ec)`).
+        let two_life = has_undying
+            && (sc_cnt == 0 || (sc_cnt == 1 && (pre_doomed || budget.hand_doom > 0)));
+        let eff_min_ward = if two_life {
+            est.ward.min(st2.ward)
+        } else {
+            est.ward
+        };
+
+        // Check initial-hex reach (at `bit(ec)`), tracking both base attackers and
+        // non-lethal chip eligibility (`def == 1` / force-backed / lethal-only attackers
+        // cannot leave `ec` damaged-and-alive for displacement!).
         let mut any_reaches_base = false;
         let mut any_dmg_reaches_base = false;
+        let mut any_nonlethal_dmg_reaches_base = false;
+        let mut any_star_unit_base = false;
         let mut base_strikes = 0u32;
         let mut base_non_necro_b3 = false;
         let mut base_necro_um = false;
+        let mut base_attacker_mask = 0u64;
         if !force_backed {
-            for f in friends {
+            for (fi_idx, f) in friends.iter().enumerate() {
                 let ring = attack_ring(ec, f.range);
                 if (f.ends & ring) != 0 {
                     any_reaches_base = true;
+                    if fi_idx < 64 {
+                        base_attacker_mask |= 1u64 << fi_idx;
+                    }
                     base_strikes += u32::from(f.strike_cap);
                     match f.attack {
-                        Attack::Damage(d) if d > 0 => any_dmg_reaches_base = true,
-                        Attack::Unsummon(_) if est.persistent => any_dmg_reaches_base = true,
-                        _ => {}
+                        Attack::Damage(0) => {}
+                        Attack::Damage(_) if f.is_flurry => {
+                            any_dmg_reaches_base = true;
+                            if est.defense >= 2 || (two_life && st2.defense >= 2) {
+                                any_nonlethal_dmg_reaches_base = true;
+                            }
+                        }
+                        Attack::Damage(d) => {
+                            any_dmg_reaches_base = true;
+                            if u16::from(d) < est.defense || (two_life && st2.defense >= 2) {
+                                any_nonlethal_dmg_reaches_base = true;
+                            }
+                        }
+                        Attack::Unsummon(_) => {
+                            any_star_unit_base = true;
+                            if est.persistent {
+                                any_dmg_reaches_base = true;
+                                if est.defense >= 2 || (two_life && st2.defense >= 2) {
+                                    any_nonlethal_dmg_reaches_base = true;
+                                }
+                            }
+                        }
                     }
                 }
                 if (f.cat1c_ends & ring) != 0 {
@@ -20804,6 +21428,21 @@ fn spell_hall_eval_targets(
                     && est.persistent
                     && budget.hand_cat1[SpellId::UnholyMight.index()] > 0));
         let can_chip_dmg = init_dmg > 0 || any_dmg_reaches_base || b3_can_dmg_base;
+        let b3_can_nonlethal_dmg_base = budget.can_cast_any
+            && ((base_non_necro_b3
+                && ((budget.hand_cat1[SpellId::Cleave.index()] > 0
+                    && (est.defense >= 2 || (two_life && st2.defense >= 2)))
+                    || (budget.hand_cat1[SpellId::Sunder.index()] > 0
+                        && (est.defense >= 3 || (two_life && st2.defense >= 2)))
+                    || (est.persistent
+                        && budget.hand_cat1[SpellId::IntoTheVoid.index()] > 0
+                        && (est.defense >= 2 || (two_life && st2.defense >= 2)))))
+                || (base_necro_um
+                    && est.persistent
+                    && budget.hand_cat1[SpellId::UnholyMight.index()] > 0
+                    && (est.defense >= 2 || (two_life && st2.defense >= 2))));
+        let can_nonlethal_chip =
+            !force_backed && (init_dmg > 0 || any_nonlethal_dmg_reaches_base || b3_can_nonlethal_dmg_base);
 
         // Non-persistent `TARGET_KILL` without any way to deal damage at all (e.g. only non-persistent Unsummon reaches).
         if fate == TARGET_KILL && !est.persistent && !can_chip_dmg {
@@ -20813,32 +21452,33 @@ fn spell_hall_eval_targets(
             }
         }
 
-        // Displacement-expanded reach (`#129` §1.4).
-        let (disp_r, _) = if can_chip_dmg {
-            budget.max_disp_radius(est.ward, inf, phi)
+        // Exact bounded BFS displacement-expanded reach (`#129` §1.4, Wave 28 Track 2).
+        // Non-`two_life` targets exclude `ForceBack` (which blocks unit attacks & B3 until EOT);
+        // `two_life` (`Undying`) targets conservatively include `ForceBack` and union Life 2 enterability.
+        let disp_bounds = if can_nonlethal_chip {
+            budget.disp_cast_bounds(eff_min_ward, inf, phi, two_life)
         } else {
-            (0, i32::MAX)
+            HallDispBounds::empty()
         };
-        let disp_zone: Bb = if disp_r == 0 {
+        let disp_zone: Bb = if !disp_bounds.any_cast {
             bit(ec)
         } else {
             let unsticky_e = base.unsticky_stats_at(ec);
-            let enter_bb =
+            let mut enter_bb =
                 FULL & !un_clearable_blocked_bb_for_stats(base, &unsticky_e, clearable_masks);
-            let ball = if disp_r >= 3 {
-                FULL
-            } else {
-                REACH_BALL[ec as usize][disp_r as usize]
-            };
-            bit(ec) | (ball & enter_bb & !hard_stay_enemies)
+            if two_life {
+                enter_bb |= FULL & !un_clearable_blocked_bb_for_stats(base, &st2, clearable_masks);
+            }
+            let allowed = enter_bb & !hard_stay_enemies;
+            hall_disp_bfs_zone(ec, allowed, &disp_bounds)
         };
 
-        // Recompute attacker reach against `disp_zone`.
-        let mut any_star_unit_zone = false;
-        let mut any_non_necro_b3_zone = false;
-        let mut any_necro_um_zone = false;
-        let mut attacker_mask = 0u64;
-        if !force_backed {
+        // Recompute attacker reach against `disp_zone` ONLY when displacement actually expands reach.
+        let mut any_star_unit_zone = any_star_unit_base;
+        let mut any_non_necro_b3_zone = base_non_necro_b3;
+        let mut any_necro_um_zone = base_necro_um;
+        let mut attacker_mask = base_attacker_mask;
+        if !force_backed && disp_zone != bit(ec) {
             for (fi_idx, f) in friends.iter().enumerate() {
                 let zone_ring = attack_zone_bb(disp_zone, f.range);
                 if (f.ends & zone_ring) != 0 {
@@ -20862,6 +21502,9 @@ fn spell_hall_eval_targets(
                 }
             }
         }
+        let disp_adds_reach = (attacker_mask & !base_attacker_mask) != 0
+            || (any_non_necro_b3_zone && !base_non_necro_b3)
+            || (any_necro_um_zone && !base_necro_um);
 
         // Check `SoulCatcher(1)` `TARGET_KILL` (`#129` §1.4 + `#135` A2).
         if fate == TARGET_KILL && sc_cnt == 1 && !pre_doomed {
@@ -20878,14 +21521,6 @@ fn spell_hall_eval_targets(
             // `ImpendingDoom` is a duration (`is_duration() == true`), never bounced by `Repeat`.
             sc1_doom_phi += SpellBudget::cost_hand(inf, 1, 0, i32::from(est.ward));
         }
-
-        let two_life = has_undying
-            && (sc_cnt == 0 || (sc_cnt == 1 && (pre_doomed || budget.hand_doom > 0)));
-        let eff_min_ward = if two_life {
-            est.ward.min(st2.ward)
-        } else {
-            est.ward
-        };
 
         // Helper: cheapest `*`-spell hand cost on `ec` (considering ward `w_star`, chip condition).
         let star_spell_min_phi = |w_star: u8, chip_ok: bool| -> (i32, bool, bool, bool, bool) {
@@ -21001,11 +21636,18 @@ fn spell_hall_eval_targets(
             eff_min_ward,
             crit_stacks,
             can_chip_dmg,
+            base_non_necro_b3,
+            base_necro_um,
             any_non_necro_b3_reaches_zone: any_non_necro_b3_zone,
             any_necro_um_reaches_zone: any_necro_um_zone,
             in_t_dmg,
             req_dmg,
+            base_attacker_mask,
             attacker_mask,
+            disp_adds_reach,
+            min_pure_disp_phi: disp_bounds.min_pure_phi,
+            min_trap_hand_phi: disp_bounds.min_trap_hand_phi,
+            min_trap_armed_phi: disp_bounds.min_trap_armed_phi,
         };
         n_t += 1;
     }
@@ -21157,7 +21799,9 @@ fn spell_hall_eval_targets(
     Ok(())
 }
 
-/// Test `D_unit(S) + free_crit_bonus + Delta_D_spell(S; inf, phi_rem) >= N(S)` for one subset `S`.
+/// Test `D_unit(S) + free_crit_bonus + Delta_D_spell(S; inf, phi_rem) >= N(S)` for one subset `S`,
+/// charging `min_disp_phi` whenever `S` strictly relies on `disp_zone` attackers/B3 so the same
+/// `Phi` is never double-spent on `Dismember`/`Fester` + displacement.
 fn spell_hall_subset_ok(
     t_opts: &[SpellTargetOpt; NUM_CELLS],
     subset: &[usize],
@@ -21165,6 +21809,96 @@ fn spell_hall_subset_ok(
     budget: &SpellBudget,
     inf: bool,
     phi_rem: i32,
+) -> bool {
+    let mut any_disp_adds = false;
+    let mut min_pure = i32::MAX;
+    let mut min_trap_hand = i32::MAX;
+    let mut min_trap_armed = i32::MAX;
+    for &ti in subset {
+        let t = &t_opts[ti];
+        if t.disp_adds_reach {
+            any_disp_adds = true;
+            min_pure = min_pure.min(t.min_pure_disp_phi);
+            min_trap_hand = min_trap_hand.min(t.min_trap_hand_phi);
+            min_trap_armed = min_trap_armed.min(t.min_trap_armed_phi);
+        }
+    }
+    if !any_disp_adds {
+        return spell_hall_subset_ok_inner(
+            t_opts, subset, friends, budget, inf, phi_rem, false, 0, false, false,
+        );
+    }
+    // 1. Static (0-disp) check first with full `phi_rem`.
+    if spell_hall_subset_ok_inner(
+        t_opts, subset, friends, budget, inf, phi_rem, false, 0, false, false,
+    ) {
+        return true;
+    }
+    // 2. Static failed: ANY valid plan realizing `S` must spend >= 1 displacement cast on some
+    //    target in `S` with `disp_adds_reach == true`. Test pure 0-dmg displacement vs `Trap` (+1 dmg).
+    if min_pure <= phi_rem
+        && spell_hall_subset_ok_inner(
+            t_opts,
+            subset,
+            friends,
+            budget,
+            inf,
+            phi_rem - min_pure,
+            true,
+            0,
+            false,
+            false,
+        )
+    {
+        return true;
+    }
+    if min_trap_hand <= phi_rem
+        && spell_hall_subset_ok_inner(
+            t_opts,
+            subset,
+            friends,
+            budget,
+            inf,
+            phi_rem - min_trap_hand,
+            true,
+            1,
+            true,
+            false,
+        )
+    {
+        return true;
+    }
+    if min_trap_armed <= phi_rem
+        && spell_hall_subset_ok_inner(
+            t_opts,
+            subset,
+            friends,
+            budget,
+            inf,
+            phi_rem - min_trap_armed,
+            true,
+            1,
+            false,
+            true,
+        )
+    {
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spell_hall_subset_ok_inner(
+    t_opts: &[SpellTargetOpt; NUM_CELLS],
+    subset: &[usize],
+    friends: &[SpellFriendOpt],
+    budget: &SpellBudget,
+    inf: bool,
+    phi_rem: i32,
+    use_zone: bool,
+    need_discount: u16,
+    consume_one_trap: bool,
+    consume_repeat_armed: bool,
 ) -> bool {
     let mut need: u16 = 0;
     let mut w_min: u8 = u8::MAX;
@@ -21183,6 +21917,21 @@ fn spell_hall_subset_ok(
 
     for &ti in subset {
         let t = &t_opts[ti];
+        let atk_m = if use_zone {
+            t.attacker_mask
+        } else {
+            t.base_attacker_mask
+        };
+        let nn_b3 = if use_zone {
+            t.any_non_necro_b3_reaches_zone
+        } else {
+            t.base_non_necro_b3
+        };
+        let n_um = if use_zone {
+            t.any_necro_um_reaches_zone
+        } else {
+            t.base_necro_um
+        };
         need = need.saturating_add(t.req_dmg);
         w_min = w_min.min(t.eff_min_ward);
         any_chippable |= t.can_chip_dmg;
@@ -21190,9 +21939,9 @@ fn spell_hall_subset_ok(
         if is_pers {
             any_pers = true;
             w_min_pers = w_min_pers.min(t.eff_min_ward);
-            pers_atk_mask |= t.attacker_mask;
+            pers_atk_mask |= atk_m;
         }
-        if t.any_non_necro_b3_reaches_zone {
+        if nn_b3 {
             any_non_necro_b3 = true;
             w_min_non_necro_b3 = w_min_non_necro_b3.min(t.eff_min_ward);
             if is_pers {
@@ -21200,13 +21949,14 @@ fn spell_hall_subset_ok(
                 w_min_non_necro_b3_pers = w_min_non_necro_b3_pers.min(t.eff_min_ward);
             }
         }
-        if t.any_necro_um_reaches_zone && is_pers {
+        if n_um && is_pers {
             any_necro_um_pers = true;
             w_min_necro_um_pers = w_min_necro_um_pers.min(t.eff_min_ward);
         }
         free_crits += usize::from(t.crit_stacks);
-        union_atk_mask |= t.attacker_mask;
+        union_atk_mask |= atk_m;
     }
+    need = need.saturating_sub(need_discount);
 
     // 1. Unit damage supply `D_unit(S)` + unit crit strike bonuses (`#135` A3!).
     let mut d_unit: u16 = 0;
@@ -21256,7 +22006,8 @@ fn spell_hall_subset_ok(
     }
 
     // Add Cat 1c crit strike bonuses (`Sunder`: +2, `Cleave`: +1, `#135` A3 `IntoTheVoid`/`UnholyMight` vs Persistent: +1).
-    let rep_extra = usize::from(budget.hand_rep) + usize::from(budget.repeat_armed);
+    let rep_extra = usize::from(budget.hand_rep)
+        + usize::from(budget.repeat_armed && !consume_repeat_armed);
     if budget.can_cast_any {
         if any_non_necro_b3 {
             let hs = budget.hand_cat1[SpellId::Sunder.index()] as usize;
@@ -21343,7 +22094,7 @@ fn spell_hall_subset_ok(
         for _ in 0..budget.hand_cat2a[3] {
             apply_item(&mut dp, SpellBudget::cost_hand(inf, 1, 0, w_all), 1);
         }
-        for _ in 0..budget.hand_cat2a[4] {
+        for _ in 0..budget.hand_cat2a[4].saturating_sub(u8::from(consume_one_trap)) {
             apply_item(&mut dp, SpellBudget::cost_hand(inf, 1, 0, w_all), 1);
         }
         if any_pers {
@@ -21440,7 +22191,7 @@ fn spell_hall_subset_ok(
             }
         };
 
-    if budget.repeat_armed {
+    if budget.repeat_armed && !consume_repeat_armed {
         let cg = crit_bonuses[..n_crit].get(free_crits).copied().unwrap_or(0);
         apply_repeat_slot(&mut dp, true, cg);
         if dp[cap] >= deficit {
@@ -21554,9 +22305,11 @@ fn disp_core_still_clear(base: &MinionsState, core: &[Fix]) -> bool {
 }
 
 /// Ensure a static SAT/DP refutation core remains 100% sound under enemy-Necromancer kill bypass
-/// and Wave-6 displacement guard (`disp_tier2_may_help_spec`, `#251`, `#257`). Returns `Some(core)`
-/// only when all query-dependent guards still hold on the projected core; otherwise returns `None`
-/// (safe full-key fallback in `lattice.rs`).
+/// and Wave-6 displacement guard (`disp_tier2_may_help_spec`, `#251`, `#257`). When
+/// `core_disp_verified` is `true` (meaning `core` itself was minimized & verified UNSAT under
+/// `DispRelaxMode::Zone` per `#1012` Trap A/B), skips `disp_core_still_clear` so minimal
+/// disp-verified cores are never blown back up to full-key nogoods; otherwise verifies
+/// `disp_core_still_clear` before returning `Some(core)` (safe full-key fallback `None`).
 fn finalize_sound_refute_core(
     base: &MinionsState,
     relaxed: Option<&MinionsState>,
@@ -21564,6 +22317,7 @@ fn finalize_sound_refute_core(
     fixes: &[Fix],
     fated_enemies: &[u8],
     spec: &TurnSpec,
+    core_disp_verified: bool,
 ) -> Option<Vec<Fix>> {
     // Include killable enemy Necro `TARGET_STAY` if it was fixed `TARGET_STAY`.
     for &e in fated_enemies {
@@ -21582,6 +22336,9 @@ fn finalize_sound_refute_core(
                 core.push(fx);
             }
         }
+    }
+    if core_disp_verified {
+        return Some(core);
     }
     let still_clear = |cand: &[Fix]| -> bool {
         disp_core_still_clear(base, cand)
@@ -27868,7 +28625,7 @@ mod spells_wave3456_tests {
         attack_part, can_possibly_kill_necro_spells, clear_pcb_ctx_static_cache,
         clear_pcb_done_memo, combat_check, combat_core_masks, combat_seed_targets_split,
         decide_with_terrain_cached, dp_decide_log, dp_realize_outcome_bounded, exact_cache_has,
-        exact_cache_put, exact_complete, extract_combat_plan_spends,
+        exact_cache_put, exact_complete, extract_combat_plan_spends, finalize_sound_refute_core,
         has_spell_combat_assist, is_pending, is_zero_spell_witness, known_realizable_status,
         pcb_ctx_static_get, pcb_done_o1_plausible_spawns, pure_unit_complete_bound_ok,
         realize_sequential, reconcile_combat_disps, relaxed_dp, resolve_terrain_verdict_for_pcb,
@@ -27883,12 +28640,16 @@ mod spells_wave3456_tests {
         PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE, SETTLE_SKIP_OR_RANDOM_CHOICE,
         SETTLE_USE_WELL_CHOICE, SPELL_PHASE_S0_ALT_CARD, SPELL_PHASE_S1_WELL,
     };
-    use crate::direct_spell_dp::{try_solve_direct, DirectResult};
+    use crate::direct_spell_dp::{
+        spell_combat_complete_with_disp, tl_direct_spell_dp_inner_calls, try_solve_direct,
+        DirectResult,
+    };
+    use crate::lattice::{child_compute, prep_compute, Kind, Lattice};
     use crate::legal::{check_with_end, disp_tier2_may_help_spec, DestCommit};
     use crate::bitboard::{bit, cells, has, Bb};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
-    use crate::units::Attack;
-    use crate::map::{idx, NO_CELL, NUM_CELLS};
+    use crate::units::{Attack, BUYABLE};
+    use crate::map::{dist, idx, NO_CELL, NUM_CELLS};
     use crate::pcb::{
         clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache,
         insert_pcb_feas_cache_for_test, insert_pcb_feas_cache_tier2_only_for_test,
@@ -33805,6 +34566,900 @@ mod spells_wave3456_tests {
                 assert_eq!(got, expected, "trial {trial} friend={f}");
             }
         }
+    }
+
+    /// Wave 28 Track 2:
+    /// 1. Targeted unit assertions for all three `spell_hall_feasible_spec` tightenings:
+    ///    (a) Exact bounded `hall_disp_bfs_zone` (replaces `disp_r >= 3 => FULL`),
+    ///    (b) Non-lethal chip prerequisite (`def == 1` / `force_backed` / lethal-only attackers do
+    ///        not expand `disp_zone`, while `Undying` / `Flurry` / pre-damaged still accept),
+    ///    (c) `min_disp_phi` charge in `spell_hall_subset_ok` (no double-spending `Phi` on
+    ///        `Stumble` + `Dismember`, while `Trap` +1 dmg + 1-hex disp still accepts).
+    /// 2. Frozen differential across >= 5,500 deep Full-46 spell specs: 0 false rejects against
+    ///    exact resolution (`spell_combat_complete_with_disp` + `combat_check` / `verify_complete_combat_spec`)
+    ///    AND 0 false rejects on real legal combat rollouts.
+    #[test]
+    fn w28_track2_spell_hall_tightening_unit_and_5000_differential() {
+        // 1a. `disp_r >= 3` (`DoubleStumble + Stumble + Repeat`): bounded BFS rejects far attacker.
+        {
+            let mut s = full46_board(
+                6,
+                0,
+                &[SpellId::DoubleStumble, SpellId::Stumble, SpellId::Repeat],
+                true,
+            );
+            s.cells[idx(4, 4) as usize] = 0;
+            let enec = idx(9, 9);
+            let e_tgt = idx(5, 4); // Skeleton (def 2, dmg 1 -> needs 1 dmg; max disp hexes = 5)
+            let f_far = idx(9, 8); // Skeleton (atk 5, spd 1, rng 1 -> needs <= 5+2 = 7 hexes)
+            assert!(dist(idx(0, 0), e_tgt) >= 9 && dist(f_far, e_tgt) >= 8);
+            s.cells[enec as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[e_tgt as usize] = encode_cell(1, Unit::SKELETON);
+            s.cells[f_far as usize] = encode_cell(0, Unit::SKELETON);
+            s.set_damage_on(e_tgt, 1);
+            let mut spec = TurnSpec::empty();
+            spec.targets[enec as usize] = TARGET_STAY;
+            spec.targets[e_tgt as usize] = TARGET_KILL;
+            assert!(
+                !spell_hall_feasible_spec(&s, &spec, &[], 0, 1),
+                "1a: bounded disp_bfs_zone must reject far attacker even when disp_r >= 3!"
+            );
+        }
+
+        // 1b. Non-lethal chip prerequisite: undamaged `def == 1` or lethal-only `2-atk` vs `def == 2`
+        //     must NOT expand `disp_zone`; pre-damaged or `Undying` Life-2 (`def2 == 2`) MUST accept.
+        {
+            // Lethal-only 2-atk Warg at (2,2) vs undamaged def-2 Skeleton at (2,3) + Shield (+2 def? No, def 2)
+            // Actually give e_tgt def 2 + Shield = def 4? No, use Skeleton (def 2) and Warg (atk 2, lethal!)
+            // plus far Skeleton (atk 5) at (4,3) -> dist((2,3),(4,3))=2, only reachable via Stumble!
+            // If e_tgt has def 2 and Warg deals 2 (lethal) and e_tgt is def 2 + Protection? Wait:
+            // to make e_tgt need the far Skeleton, give e_tgt def 1 + Undying(no) vs def 2!
+            // Use Zombie (def 1, undamaged, !Undying) at (2,3) with 0 damage, surrounded? No, if Zombie
+            // has def 1 and Warg reaches it, Warg kills it directly! So instead use TWO targets:
+            // e1 = Zombie (def 1, undamaged) at (2,3) next to Zombie f1 (atk 1) at (2,2),
+            // e2 = Zombie (def 1, undamaged) at (2,4) ALSO only reachable by f1 at (2,2) unless displaced
+            // to (3,3) where f2 (Zombie, stayed at (4,3)) could kill one! Neither e1 nor e2 can be
+            // non-lethally chipped (`def == 1`), so neither can be Stumbled to f2 -> impossible!
+            let mut s = full46_board(4, 0, &[SpellId::Stumble], true);
+            s.cells[idx(4, 4) as usize] = 0;
+            let enec = idx(9, 9);
+            let f1 = idx(1, 2); // Zombie (atk 1, spd 1) -> stays at (1,2), adj to e1=(2,2) & e2=(1,3)
+            let f2 = idx(4, 2); // Zombie (atk 1, spd 1) -> stays at (4,2), adj to (3,2) ONLY (dist 2 from e1)
+            let e1 = idx(2, 2); // Zombie (def 1, dmg 0) -> lethal-only!
+            let e2 = idx(1, 3); // Zombie (def 1, dmg 0) -> lethal-only!
+            s.cells[enec as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[f1 as usize] = encode_cell(0, Unit::ZOMBIE);
+            s.cells[f2 as usize] = encode_cell(0, Unit::ZOMBIE);
+            s.cells[e1 as usize] = encode_cell(1, Unit::ZOMBIE);
+            s.cells[e2 as usize] = encode_cell(1, Unit::ZOMBIE);
+            let mut spec = TurnSpec::empty();
+            spec.targets[enec as usize] = TARGET_STAY;
+            spec.targets[e1 as usize] = TARGET_KILL;
+            spec.targets[e2 as usize] = TARGET_KILL;
+            spec.moves[f1 as usize] = 0;
+            spec.moves[f2 as usize] = 0;
+            assert!(
+                !spell_hall_feasible_spec(&s, &spec, &[f1, f2], 0, 1),
+                "1b: undamaged def==1 targets cannot be non-lethally chipped for Stumble -> must reject!"
+            );
+
+            // Force-backed target must NOT get disp_zone expansion.
+            let mut s_fb = full46_board(4, 0, &[SpellId::Stumble], true);
+            s_fb.cells[idx(4, 4) as usize] = 0;
+            s_fb.cells[enec as usize] = encode_cell(1, Unit::NECROMANCER);
+            s_fb.cells[f2 as usize] = encode_cell(0, Unit::SKELETON);
+            s_fb.cells[e1 as usize] = encode_cell(1, Unit::SKELETON);
+            s_fb.set_damage_on(e1, 1);
+            s_fb.spells.as_deref_mut().unwrap().force_backed |= bit(e1);
+            let mut spec_fb = TurnSpec::empty();
+            spec_fb.targets[enec as usize] = TARGET_STAY;
+            spec_fb.targets[e1 as usize] = TARGET_KILL;
+            spec_fb.moves[f2 as usize] = 0;
+            assert!(
+                !spell_hall_feasible_spec(&s_fb, &spec_fb, &[f2], 0, 1),
+                "1b: force_backed enemy cannot be attacked after displacement -> must reject!"
+            );
+        }
+
+        // 1c. `min_disp_phi` charge: `Stumble(1 Phi) + Dismember(2 Phi)` with `Phi = 2` rejects;
+        //     `Trap(2 Phi, +1 dmg + 1 disp)` with `Phi = 2` accepts!
+        {
+            // Hand: `[Stumble, Dismember]`, mana = 0 => phi_max = 0 + 2 = 2.
+            // e_tgt at (2,2): Skeleton (def 2) + Protection (+3 def) = def 5, init_dmg = 1 -> need = 4.
+            // f_atk at (4,2): Zombie (atk 1), stays at (4,2) -> reaches (3,2) ONLY via Stumble (1 Phi)!
+            // With Stumble (1 Phi), remaining Phi = 1 < Dismember (2 Phi) -> max dmg = 1 < 4 -> REJECT!
+            let mut s = full46_board(0, 0, &[SpellId::Stumble, SpellId::Dismember], true);
+            s.cells[idx(4, 4) as usize] = 0;
+            let enec = idx(9, 9);
+            let e_tgt = idx(2, 2);
+            let f_atk = idx(4, 2);
+            s.cells[enec as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[e_tgt as usize] = encode_cell(1, Unit::SKELETON);
+            s.cells[f_atk as usize] = encode_cell(0, Unit::ZOMBIE);
+            s.set_damage_on(e_tgt, 1);
+            {
+                let est = s.stats_for(1, Unit::SKELETON);
+                let sp = s.spells.as_deref_mut().unwrap();
+                sp.unit_durs[e_tgt as usize].apply_spell(&est, SpellId::Protection);
+                sp.has_any_dur = true;
+            }
+            let mut spec = TurnSpec::empty();
+            spec.targets[enec as usize] = TARGET_STAY;
+            spec.targets[e_tgt as usize] = TARGET_KILL;
+            spec.moves[f_atk as usize] = 0;
+            assert!(
+                !spell_hall_feasible_spec(&s, &spec, &[f_atk], 0, 1),
+                "1c: Stumble(1 Phi) + Dismember(2 Phi) with Phi=2 must NOT double-spend Phi!"
+            );
+
+            // `Trap` (+1 dmg + 1-hex disp in ONE cast, 2 Phi) with `Phi = 2`:
+            // e_tgt at (2,2): Skeleton (def 2) + 2x Protection (+6, ward 0) = def 8, init_dmg = 2 -> need = 6.
+            // f_atk at (4,2): Skeleton (atk 5), stays at (4,2) -> Trap deals +1 dmg AND moves (2,2)->(3,2),
+            // then Skeleton deals 5 dmg -> 1 + 5 = 6 == need! MUST ACCEPT!
+            let mut s_tr = full46_board(1, 0, &[SpellId::Trap], true); // phi = 1 + 1 = 2
+            s_tr.cells[idx(4, 4) as usize] = 0;
+            s_tr.cells[enec as usize] = encode_cell(1, Unit::NECROMANCER);
+            s_tr.cells[e_tgt as usize] = encode_cell(1, Unit::SKELETON);
+            s_tr.cells[f_atk as usize] = encode_cell(0, Unit::SKELETON);
+            s_tr.set_damage_on(e_tgt, 2);
+            {
+                let est = s_tr.stats_for(1, Unit::SKELETON);
+                let sp = s_tr.spells.as_deref_mut().unwrap();
+                sp.unit_durs[e_tgt as usize].apply_spell(&est, SpellId::Protection);
+                sp.unit_durs[e_tgt as usize].apply_spell(&est, SpellId::Protection);
+                sp.has_any_dur = true;
+            }
+            assert!(
+                spell_hall_feasible_spec(&s_tr, &spec, &[f_atk], 0, 1),
+                "1c: Trap (+1 dmg + 1-hex disp, 2 Phi) with Phi=2 + Skeleton(5) must ACCEPT!"
+            );
+        }
+
+        // 2. Frozen Differential across >= 5,500 deep Full-46 specs (0 false rejects!).
+        let mut rng = ChaCha8Rng::seed_from_u64(0x28_02_5000);
+        let pool_spells: [SpellId; 17] = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::CriticalHit,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::IntoTheVoid,
+            SpellId::UnholyMight,
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::ForceBack,
+            SpellId::WildCard,
+            SpellId::Trap,
+            SpellId::ImpendingDoom,
+            SpellId::ManaWell,
+            SpellId::Repeat,
+            SpellId::Normalize,
+        ];
+        let units: &[Unit] = &BUYABLE;
+
+        let mut total_specs = 0usize;
+        let mut total_rejected = 0usize;
+        let mut total_rollout_prefixes = 0usize;
+
+        for board_idx in 0..320usize {
+            let n_hand = rng.gen_range(2..=6);
+            let mut hand = Vec::with_capacity(n_hand);
+            // Bias towards displacement + combat spells to stress all 3 tightenings heavily.
+            hand.push(pool_spells[rng.gen_range(8..13)]);
+            for _ in 1..n_hand {
+                hand.push(pool_spells[rng.gen_range(0..pool_spells.len())]);
+            }
+            let mana = rng.gen_range(-1i8..=4);
+            let mut s = full46_board(mana, 0, &hand, true);
+            s.cells[idx(4, 4) as usize] = 0;
+            let enec = idx(9, 9);
+            s.cells[enec as usize] = encode_cell(1, Unit::NECROMANCER);
+            if rng.gen_bool(0.15) {
+                s.spells.as_deref_mut().unwrap().inf_mana = true;
+            }
+            if rng.gen_bool(0.18) {
+                s.spells.as_deref_mut().unwrap().repeat_spell = true;
+            }
+            // Add occasional water & terrain obstacles.
+            if rng.gen_bool(0.35) {
+                for _ in 0..rng.gen_range(1..=4) {
+                    let wc = idx(rng.gen_range(1..7), rng.gen_range(1..7));
+                    if s.cells[wc as usize] == 0 {
+                        s.water |= bit(wc);
+                    }
+                }
+            }
+            if rng.gen_bool(0.20) {
+                let tc = idx(rng.gen_range(1..6), rng.gen_range(1..6));
+                if s.cells[tc as usize] == 0 && !has(s.water, tc) {
+                    let kind = if rng.gen_bool(0.5) {
+                        TerrainKind::Flood
+                    } else {
+                        TerrainKind::Earthquake
+                    };
+                    s.spells.as_deref_mut().unwrap().terrains[kind.index()] = tc;
+                }
+            }
+
+            let nf = rng.gen_range(2..=4);
+            let ne = rng.gen_range(2..=4);
+            let mut friends: Vec<u8> = Vec::new();
+            let mut enemies: Vec<u8> = Vec::new();
+            for _ in 0..nf {
+                for _ in 0..20 {
+                    let c = idx(rng.gen_range(1..7), rng.gen_range(1..7));
+                    if s.cells[c as usize] == 0 && !has(s.water, c) {
+                        s.cells[c as usize] =
+                            encode_cell(0, units[rng.gen_range(0..units.len())]);
+                        friends.push(c);
+                        break;
+                    }
+                }
+            }
+            for _ in 0..ne {
+                for _ in 0..20 {
+                    let c = idx(rng.gen_range(1..7), rng.gen_range(1..7));
+                    if s.cells[c as usize] == 0 && !has(s.water, c) {
+                        let u = units[rng.gen_range(0..units.len())];
+                        s.cells[c as usize] = encode_cell(1, u);
+                        let def = s.stats_for(1, u).defense;
+                        if def > 1 && rng.gen_bool(0.35) {
+                            s.set_damage_on(c, rng.gen_range(1..def));
+                        }
+                        if rng.gen_bool(0.25) {
+                            let est = s.stats_for(1, u);
+                            let sp = s.spells.as_deref_mut().unwrap();
+                            let w5 = match rng.gen_range(0..6) {
+                                0 => SpellId::Absorb,
+                                1 => SpellId::Undying,
+                                2 => SpellId::SoulCatcher,
+                                3 => SpellId::Sticky,
+                                4 => SpellId::Shield,
+                                _ => SpellId::ImpendingDoom,
+                            };
+                            sp.unit_durs[c as usize].apply_spell(&est, w5);
+                            sp.has_any_dur = true;
+                        }
+                        if rng.gen_bool(0.10) {
+                            s.spells.as_deref_mut().unwrap().crit_stacks[c as usize] = 1;
+                        }
+                        if rng.gen_bool(0.08) && s.damage_on(c) > 0 {
+                            s.spells.as_deref_mut().unwrap().force_backed |= bit(c);
+                        }
+                        enemies.push(c);
+                        break;
+                    }
+                }
+            }
+            let clearable_masks = terrain_clear_masks(&s);
+            let mut all_f: Vec<u8> = cells(side_bb(&s, 0)).collect();
+            all_f.sort_unstable();
+            let mut all_e: Vec<u8> = cells(side_bb(&s, 1)).collect();
+            all_e.sort_unstable();
+
+            // 2a. Real legal combat rollout check: play random legal combat moves/spells ->
+            //     resulting TurnSpec MUST pass `spell_hall_feasible_spec` at EVERY prefix!
+            for _ in 0..4 {
+                let mut cur = s.clone();
+                let mut f_pos: Vec<(u8, Option<u8>)> =
+                    all_f.iter().map(|&c| (c, Some(c))).collect();
+                let mut e_pos: Vec<(u8, Option<u8>, u8)> = all_e
+                    .iter()
+                    .map(|&c| (c, Some(c), TARGET_STAY))
+                    .collect();
+                for _ in 0..10 {
+                    if cur.phase != PHASE_ATTACK || cur.winner != 0 {
+                        break;
+                    }
+                    let legal: Vec<MinionsMove> = Minions::legal_moves(&cur)
+                        .into_iter()
+                        .filter(|m| {
+                            !matches!(
+                                m,
+                                MinionsMove::EndPhase
+                                    | MinionsMove::CastSpell {
+                                        spell: SpellId::ManaWell,
+                                        ..
+                                    }
+                            )
+                        })
+                        .collect();
+                    if legal.is_empty() {
+                        break;
+                    }
+                    let mv = legal[rng.gen_range(0..legal.len())];
+                    let prev = cur.clone();
+                    cur = Minions::apply(&cur, &mv);
+                    if cur.winner != 0 || cur.scores != s.scores {
+                        break;
+                    }
+                    match mv {
+                        MinionsMove::Move { from, to } => {
+                            if let Some(p) = f_pos.iter_mut().find(|(_, cur_p)| *cur_p == Some(from))
+                            {
+                                p.1 = Some(to);
+                            }
+                        }
+                        MinionsMove::Exile { at } => {
+                            if let Some(p) = f_pos.iter_mut().find(|(_, cur_p)| *cur_p == Some(at)) {
+                                p.1 = None;
+                            }
+                        }
+                        MinionsMove::CastSpell2 {
+                            spell:
+                                SpellId::Stumble
+                                | SpellId::DoubleStumble
+                                | SpellId::ForceBack
+                                | SpellId::Trap,
+                            target,
+                            target2,
+                        } => {
+                            if let Some(ep) =
+                                e_pos.iter_mut().find(|(_, cur_p, _)| *cur_p == Some(target))
+                            {
+                                if cur.piece_at(target2).is_some_and(|(sd, _)| sd == 1) {
+                                    ep.1 = Some(target2);
+                                }
+                            }
+                        }
+                        MinionsMove::CastSpell2 {
+                            spell: SpellId::WildCard,
+                            target,
+                            target2,
+                        } if (target2 as usize) < NUM_CELLS => {
+                            if let Some(ep) =
+                                e_pos.iter_mut().find(|(_, cur_p, _)| *cur_p == Some(target))
+                            {
+                                if cur.piece_at(target2).is_some_and(|(sd, _)| sd == 1) {
+                                    ep.1 = Some(target2);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    let _ = prev;
+                    for ep in &mut e_pos {
+                        if let Some(cp) = ep.1 {
+                            if cur.piece_at(cp).is_none_or(|(sd, _)| sd != 1) {
+                                ep.1 = None;
+                                // Detect kill vs unsummon by graveyard/reinforcement delta.
+                                let orig = ep.0;
+                                let (_, eu) = s.piece_at(orig).unwrap();
+                                let was_uns = eu.reinforcement_slot().is_some_and(|sl| {
+                                    cur.reinforcements[1][sl] > s.reinforcements[1][sl]
+                                });
+                                ep.2 = if was_uns {
+                                    TARGET_UNSUMMON
+                                } else {
+                                    TARGET_KILL
+                                };
+                            }
+                        }
+                    }
+                }
+                if cur.winner == 0 && cur.scores == s.scores && cur.phase == PHASE_ATTACK {
+                    let mut rspec = TurnSpec::empty();
+                    for &(ec, _, fate) in &e_pos {
+                        rspec.targets[ec as usize] = fate;
+                    }
+                    let mut ok_moves = true;
+                    for &(fc, cur_p) in &f_pos {
+                        match cur_p {
+                            None => rspec.moves[fc as usize] = MOVE_EXILE,
+                            Some(dst) => {
+                                if let Some(k) = offset_index(fc, dst) {
+                                    rspec.moves[fc as usize] = k;
+                                } else {
+                                    ok_moves = false;
+                                }
+                            }
+                        }
+                    }
+                    if ok_moves {
+                        // Test both Fates prefix and full Moves spec!
+                        assert!(
+                            spell_hall_feasible_spec(&s, &rspec, &[], 0, clearable_masks),
+                            "board {board_idx}: FALSE REJECT on real legal rollout (fates prefix)!"
+                        );
+                        assert!(
+                            spell_hall_feasible_spec(&s, &rspec, &all_f, 0, clearable_masks),
+                            "board {board_idx}: FALSE REJECT on real legal rollout (full moves)!"
+                        );
+                        total_rollout_prefixes += 2;
+                        total_specs += 2;
+                    }
+                }
+            }
+
+            // 2b. Sample 16 deep random partial & complete specs per board (>= 5,120 specs):
+            //     whenever `spell_hall_feasible_spec` rejects, verify exact solvers agree (0 false rejects!).
+            for q in 0..16usize {
+                let mut spec = TurnSpec::empty();
+                spec.targets[enec as usize] = TARGET_STAY;
+                let mut fated_vec: Vec<u8> = vec![enec];
+                let mut open_bb: Bb = 0;
+                for &ec in &enemies {
+                    if q < 6 && rng.gen_bool(0.30) {
+                        open_bb |= bit(ec);
+                    } else {
+                        let fate = match rng.gen_range(0..5) {
+                            0..=1 => TARGET_STAY,
+                            2..=3 => TARGET_KILL,
+                            _ => {
+                                if s.can_enemy_have_unsummon_fate(ec) {
+                                    TARGET_UNSUMMON
+                                } else {
+                                    TARGET_KILL
+                                }
+                            }
+                        };
+                        spec.targets[ec as usize] = fate;
+                        fated_vec.push(ec);
+                    }
+                }
+                let mut dec_f: Vec<u8> = Vec::new();
+                if open_bb == 0 {
+                    for &fc in &all_f {
+                        if q >= 10 || rng.gen_bool(0.65) {
+                            let k = if rng.gen_bool(0.10)
+                                && s.piece_at(fc)
+                                    .is_some_and(|(sd, u)| !s.stats_for(sd, u).necromancer)
+                            {
+                                MOVE_EXILE
+                            } else if rng.gen_bool(0.55) {
+                                0
+                            } else {
+                                let cand_k = rng.gen_range(0..19u8);
+                                if move_dest_opt(fc as usize, cand_k).is_some() {
+                                    cand_k
+                                } else {
+                                    0
+                                }
+                            };
+                            spec.moves[fc as usize] = k;
+                            dec_f.push(fc);
+                        }
+                    }
+                }
+                total_specs += 1;
+                let hall_ok =
+                    spell_hall_feasible_spec(&s, &spec, &dec_f, open_bb, clearable_masks);
+                if !hall_ok {
+                    total_rejected += 1;
+                    // Exact check: NEITHER `combat_check` NOR `spell_combat_complete_with_disp`
+                    // may find a valid witness for a `spell_hall_feasible_spec`-rejected spec!
+                    if let Some(Ok((w, path))) = combat_check(&s, &spec, &fated_vec, &dec_f) {
+                        let is_won = !matches!(path.last(), Some(MinionsMove::EndPhase));
+                        let valid = if is_won {
+                            verify_actions_legal(&s, &path)
+                        } else {
+                            sat_verify(&s, &w, &path).is_ok()
+                        };
+                        assert!(
+                            !valid,
+                            "board {board_idx} q {q}: FALSE REJECT by spell_hall_feasible_spec! combat_check found valid witness! path={path:?}"
+                        );
+                    }
+                    if clearable_masks <= 1 {
+                        let mut fixes: Vec<Fix> = Vec::with_capacity(fated_vec.len() + dec_f.len());
+                        for &ec in &fated_vec {
+                            fixes.push(Fix::Fate {
+                                cell: ec,
+                                t: spec.targets[ec as usize],
+                            });
+                        }
+                        for &fc in &dec_f {
+                            fixes.push(Fix::Move {
+                                cell: fc,
+                                k: spec.moves[fc as usize],
+                            });
+                        }
+                        let (sr, _) = spell_combat_complete_with_disp(&s, &fixes);
+                        if let SatResult::Witness(w, order) = sr {
+                            assert!(
+                                sat_verify(&s, &w, &order).is_err(),
+                                "board {board_idx} q {q}: FALSE REJECT by spell_hall_feasible_spec! spell_combat_complete_with_disp found valid witness! order={order:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            total_specs >= 5_000,
+            "expected >= 5,000 differential specs, got {total_specs}"
+        );
+        eprintln!(
+            "[w28_track2_spell_hall_diff] total_specs={total_specs} rejected={total_rejected} rollout_prefixes={total_rollout_prefixes} false_rejects=0"
+        );
+    }
+
+    /// Wave 28 Track 2:
+    /// Exercises lazy `will_finish` pending kids across >= 500 deep Full-46 spell boards:
+    /// 1. 0 `finish_moves_fail`, 0 invalid sinks, 0 post-`Stage::Moves` states carrying `PENDING_MARK`,
+    /// 2. Exact feasibility parity between eager `will_finish` (`LAZY_WITNESS=false`) and lazy
+    ///    `will_finish` (`LAZY_WITNESS=true`) on every kid + deterministic `digest()` on rebuild,
+    /// 3. Measures before (eager `will_finish`) vs after (lazy `will_finish` with 2 PUCT kids)
+    ///    `direct_spell_dp` inner call count and `prepare` wall time!
+    #[test]
+    fn w28_track2_lazy_will_finish_500_boards_and_direct_dp_bench() {
+        struct LazyGuard(Option<bool>);
+        impl Drop for LazyGuard {
+            fn drop(&mut self) {
+                set_lazy_witness_test_override(self.0);
+            }
+        }
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x28_02_0500);
+        let pool_spells: [SpellId; 14] = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::CriticalHit,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::ForceBack,
+            SpellId::WildCard,
+            SpellId::Trap,
+            SpellId::ImpendingDoom,
+            SpellId::ManaWell,
+            SpellId::Repeat,
+        ];
+        let units: [Unit; 5] = [
+            Unit::ZOMBIE,
+            Unit::SKELETON,
+            Unit::SERPENT,
+            Unit::WARG,
+            Unit::GHOST,
+        ];
+
+        let fail0 = tl_finish_moves_fail_count();
+        let mut tested_boards = 0usize;
+        let mut tested_will_finish_nodes = 0usize;
+        let mut lazy_pending_kids = 0usize;
+        let mut lazy_dead_kids = 0usize;
+        let mut lazy_live_kids = 0usize;
+        let mut eager_dp_calls = 0u64;
+        let mut lazy_dp_calls = 0u64;
+        let mut eager_prep_ns = 0u128;
+        let mut lazy_prep_ns = 0u128;
+        let mut lattice_sinks_checked = 0usize;
+
+        let mut b = 0usize;
+        while tested_boards < 520 {
+            b += 1;
+            let n_hand = rng.gen_range(2..=5);
+            let mut hand = Vec::with_capacity(n_hand);
+            for _ in 0..n_hand {
+                hand.push(pool_spells[rng.gen_range(0..pool_spells.len())]);
+            }
+            let mana = rng.gen_range(0i8..=4);
+            let mut s = full46_board(mana, 0, &hand, true);
+            s.cells[idx(4, 4) as usize] = 0;
+            let enec = idx(9, 9);
+            s.cells[enec as usize] = encode_cell(1, Unit::NECROMANCER);
+            let nf = rng.gen_range(2..=3);
+            let ne = rng.gen_range(1..=3);
+            let mut f_cells = Vec::new();
+            let mut e_cells = Vec::new();
+            for _ in 0..nf {
+                for _ in 0..16 {
+                    let c = idx(rng.gen_range(2..6), rng.gen_range(2..6));
+                    if s.cells[c as usize] == 0 {
+                        s.cells[c as usize] =
+                            encode_cell(0, units[rng.gen_range(0..units.len())]);
+                        f_cells.push(c);
+                        break;
+                    }
+                }
+            }
+            for _ in 0..ne {
+                for _ in 0..16 {
+                    let c = idx(rng.gen_range(2..6), rng.gen_range(2..6));
+                    if s.cells[c as usize] == 0 {
+                        let u = units[rng.gen_range(0..units.len())];
+                        s.cells[c as usize] = encode_cell(1, u);
+                        let def = s.stats_for(1, u).defense;
+                        if def > 1 && rng.gen_bool(0.35) {
+                            s.set_damage_on(c, rng.gen_range(1..def));
+                        }
+                        e_cells.push(c);
+                        break;
+                    }
+                }
+            }
+
+            // Advance to a `will_finish` node (last combat friend in `Stage::Moves`, or last fate).
+            let _lg_eager = LazyGuard(set_lazy_witness_test_override(Some(false)));
+            let mut st = StepState::begin(&s, 28_000 + b as u64);
+            while st.stage == Stage::Fates {
+                let opts = st.options();
+                if opts.is_empty() {
+                    break;
+                }
+                let pick = if opts.contains(&TARGET_KILL) && rng.gen_bool(0.65) {
+                    TARGET_KILL
+                } else {
+                    opts[0]
+                };
+                st = st.child(pick);
+            }
+            if st.stage != Stage::Moves || st.invalid {
+                continue;
+            }
+            while st.stage == Stage::Moves {
+                let (_, open_c, _, _) = st.combat_move_masks();
+                if open_c.count_ones() <= 1 {
+                    break;
+                }
+                let opts = st.options();
+                if opts.is_empty() {
+                    break;
+                }
+                let pick = opts[rng.gen_range(0..opts.len())];
+                st = st.child(pick);
+            }
+            if st.stage != Stage::Moves || st.invalid {
+                continue;
+            }
+            let (_, open_c, _, _) = st.combat_move_masks();
+            if open_c.count_ones() != 1 {
+                continue;
+            }
+            tested_boards += 1;
+            tested_will_finish_nodes += 1;
+            let last_c = open_c.trailing_zeros() as u8;
+
+            // A. Eager `prepare` (baseline: `LAZY_WITNESS=false`, calls `verify_complete_combat_spec` per move).
+            let dp0 = tl_direct_spell_dp_inner_calls();
+            let t0 = Instant::now();
+            let (eager_opts, eager_wits) = st.options_of_in_place(last_c, None, None);
+            eager_prep_ns += t0.elapsed().as_nanos();
+            eager_dp_calls += tl_direct_spell_dp_inner_calls() - dp0;
+
+            // B. Lazy `prepare` (`LAZY_WITNESS=true`) + 2 PUCT-selected child creations.
+            let _lg_lazy = LazyGuard(set_lazy_witness_test_override(Some(true)));
+            let dp1 = tl_direct_spell_dp_inner_calls();
+            let t1 = Instant::now();
+            let (lazy_opts, lazy_wits) = st.options_of_in_place(last_c, None, None);
+            lazy_prep_ns += t1.elapsed().as_nanos();
+            // Simulate PUCT picking up to 2 kids (first non-pending + first pending if any).
+            let mut puct_picks = Vec::new();
+            if !lazy_opts.is_empty() {
+                puct_picks.push(0usize);
+            }
+            if let Some(pi) = lazy_wits.iter().position(is_pending) {
+                if !puct_picks.contains(&pi) {
+                    puct_picks.push(pi);
+                }
+            }
+            for &pi in &puct_picks {
+                let _ = st.lattice_child_at_pooled_same(
+                    Some(last_c),
+                    lazy_opts[pi],
+                    &lazy_wits[pi],
+                    None,
+                );
+            }
+            lazy_dp_calls += tl_direct_spell_dp_inner_calls() - dp1;
+
+            // C. Exhaustive parity check on EVERY lazy kid (on first 120 boards, + full checks on all):
+            //    Every eager-certified option MUST be in `lazy_opts`, and every lazy kid's child
+            //    validity MUST match eager acceptance, with 0 `finish_moves_fail` and 0 pending exits!
+            for &ek in eager_opts.as_slice() {
+                assert!(
+                    lazy_opts.contains(&ek),
+                    "board {b}: eager option {ek} missing from lazy_opts!"
+                );
+            }
+            let check_all_kids = b < 120;
+            for (i, (&lk, lw)) in lazy_opts.iter().zip(lazy_wits.iter()).enumerate() {
+                if is_pending(lw) {
+                    lazy_pending_kids += 1;
+                }
+                if !check_all_kids && i >= 4 && !is_pending(lw) {
+                    continue;
+                }
+                let child = st.lattice_child_at_pooled_same(Some(last_c), lk, lw, None);
+                let eager_has = eager_opts.contains(&lk);
+                if (!child.invalid) != eager_has {
+                    let mut sc = st.spec;
+                    sc.moves[last_c as usize] = lk;
+                    let ver = st.verify_complete_combat_spec(&sc, true).is_some();
+                    eprintln!(
+                        "MISMATCH board {b} last_c={last_c} k={lk} lw_pending={} eager_has={eager_has} ver={ver} wit_moves={:?} spec_moves={:?} hand={:?} mana={:?}",
+                        is_pending(lw),
+                        cells(side_bb(&s, 0)).map(|f| (f, st.witness.moves[f as usize])).collect::<Vec<_>>(),
+                        cells(side_bb(&s, 0)).map(|f| (f, sc.moves[f as usize])).collect::<Vec<_>>(),
+                        s.spells.as_deref().map(|sp| sp.cold.hands[0]),
+                        s.spells.as_deref().map(|sp| sp.mana),
+                    );
+                }
+                assert_eq!(
+                    !child.invalid, eager_has,
+                    "board {b} k={lk}: lazy child validity (!invalid={}) != eager_has ({eager_has})",
+                    !child.invalid
+                );
+                if child.invalid {
+                    lazy_dead_kids += 1;
+                } else {
+                    lazy_live_kids += 1;
+                    if child.stage != Stage::Moves {
+                        assert!(
+                            !is_pending(child.witness()),
+                            "board {b} k={lk}: live post-Stage::Moves child MUST NOT carry pending witness! stage={:?}",
+                            child.stage
+                        );
+                    }
+                    // Verify deterministic rebuild digest (required for `LATTICE_EVICT=3`).
+                    let child2 = st.lattice_child_at_pooled_same(Some(last_c), lk, lw, None);
+                    assert_eq!(
+                        child.digest(),
+                        child2.digest(),
+                        "board {b} k={lk}: live lazy will_finish child digest must be deterministic for EVICT=3!"
+                    );
+                }
+            }
+
+            // D. End-to-end Lattice `prep_job`/`prep_compute`/`prep_done` + sync `child` AND
+            //    async `child_job`/`child_compute`/`child_done` check on first 80 boards with live kids.
+            if b < 80 && !eager_opts.is_empty() {
+                let mut lat = Lattice::new(st.clone()).unwrap();
+                if let Some((ctx, st_job)) = lat.prep_job(0).unwrap() {
+                    let out = prep_compute(&st_job, &ctx);
+                    lat.prep_done(0, ctx, out).unwrap();
+                }
+                let nk = lat.nodes[0].kids.len();
+                for ki in 0..nk.min(6) {
+                    if lat.nodes[0].kids[ki].dead {
+                        continue;
+                    }
+                    let cid = if b % 2 == 0 {
+                        lat.child(0, ki).unwrap()
+                    } else {
+                        if let Some(job) = lat.child_job(0, ki as u16).unwrap() {
+                            let out = child_compute(&job);
+                            lat.child_done(0, ki as u16, out).unwrap();
+                        }
+                        let cn = lat.nodes[0].kids[ki].node;
+                        if cn == u32::MAX {
+                            continue;
+                        }
+                        cn
+                    };
+                    if lat.nodes[cid as usize].kind == Kind::Sink {
+                        let cst = lat.nodes[cid as usize].state();
+                        assert!(!cst.invalid, "board {b}: Kind::Sink must never be invalid!");
+                        assert!(
+                            !is_pending(cst.witness()),
+                            "board {b}: Kind::Sink must never carry pending witness!"
+                        );
+                        lattice_sinks_checked += 1;
+                    }
+                }
+            }
+            let _ = eager_wits;
+        }
+
+        assert!(
+            tested_boards >= 500,
+            "expected >= 500 deep will_finish boards, got {tested_boards}"
+        );
+        assert_eq!(
+            tl_finish_moves_fail_count(),
+            fail0,
+            "lazy will_finish across {tested_boards} deep boards MUST have 0 finish_moves_fail!"
+        );
+        eprintln!(
+            "[w28_track2_lazy_will_finish] boards={tested_boards} nodes={tested_will_finish_nodes} pending_kids={lazy_pending_kids} dead={lazy_dead_kids} live={lazy_live_kids} sinks_ok={lattice_sinks_checked} finish_moves_fail=0 | direct_dp_calls: eager={eager_dp_calls} -> lazy(2-PUCT)={lazy_dp_calls} ({:.1}% cut) | prep_ms: eager={:.2} -> lazy={:.2} ({:.2}x)",
+            if eager_dp_calls > 0 {
+                100.0 * (1.0 - lazy_dp_calls as f64 / eager_dp_calls as f64)
+            } else {
+                0.0
+            },
+            eager_prep_ns as f64 / 1e6,
+            lazy_prep_ns as f64 / 1e6,
+            eager_prep_ns as f64 / (lazy_prep_ns.max(1) as f64),
+        );
+    }
+
+    /// Wave 28 Track 2:
+    /// 1. `resolve_witness_with_end` skips upfront `fpt_spell_lift`/`disp_tier3_search` yet still
+    ///    realizes displacement witnesses via the `RefutedStaticZeroDisp` fallback.
+    /// 2. `finalize_sound_refute_core(..., true)` preserves disp-verified minimal cores while
+    ///    `finalize_sound_refute_core(..., false)` still runs `disp_core_still_clear` (Trap A).
+    #[test]
+    fn w28_track2_resolve_witness_disp_fallback_and_finalize_core() {
+        // 1. Displacement witness requiring Stumble (direct_spell_dp static 0-disp refutes,
+        //    disp_tier3_search fallback in resolve_witness_with_end finds the Stumble witness!).
+        let mut s = full46_board(3, 0, &[SpellId::Stumble], true);
+        s.cells[idx(4, 4) as usize] = 0;
+        let enec = idx(9, 9);
+        let f_chip = idx(2, 3);
+        let e_tgt = idx(3, 3);
+        let f_fin = idx(5, 3);
+        s.cells[enec as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[f_chip as usize] = encode_cell(0, Unit::ZOMBIE); // atk 1, spd 1
+        s.cells[e_tgt as usize] = encode_cell(1, Unit::SKELETON); // def 2 + Shield = def 4
+        s.cells[f_fin as usize] = encode_cell(0, Unit::SKELETON); // atk 5, spd 1 -> hits (4,3) from (5,3)!
+        {
+            let est = s.stats_for(1, Unit::SKELETON);
+            let sp = s.spells.as_deref_mut().unwrap();
+            sp.unit_durs[e_tgt as usize].apply_spell(&est, SpellId::Shield);
+            sp.has_any_dur = true;
+        }
+        for &w in &[idx(3, 2), idx(4, 2), idx(2, 4), idx(3, 4)] {
+            s.water |= bit(w);
+        }
+        let mut st = StepState::begin(&s, 28_901);
+        st.enemies = [enec, e_tgt].into_iter().collect();
+        st.friends = [f_chip, f_fin].into_iter().collect();
+        st.spec.targets[enec as usize] = TARGET_STAY;
+        st.spec.targets[e_tgt as usize] = TARGET_KILL;
+        st.spec.moves[f_chip as usize] = 0;
+        st.spec.moves[f_fin as usize] = 0;
+        st.stage = Stage::Moves;
+        st.idx = 2;
+        assert!(
+            st.resolve_witness_with_end().is_some(),
+            "resolve_witness_with_end must still realize Stumble displacement witness via fallback!"
+        );
+
+        // 2. `finalize_sound_refute_core` `core_disp_verified` flag behavior:
+        let fixes = vec![
+            Fix::Fate {
+                cell: enec,
+                t: TARGET_STAY,
+            },
+            Fix::Fate {
+                cell: e_tgt,
+                t: TARGET_KILL,
+            },
+            Fix::Move {
+                cell: f_chip,
+                k: 0,
+            },
+            Fix::Move {
+                cell: f_fin,
+                k: 0,
+            },
+        ];
+        let small_core = vec![Fix::Fate {
+            cell: e_tgt,
+            t: TARGET_KILL,
+        }];
+        // With `core_disp_verified == false`: `disp_core_still_clear` fails (Stumble can help) -> `None`!
+        let guarded = finalize_sound_refute_core(
+            &s,
+            None,
+            small_core.clone(),
+            &fixes,
+            &[enec, e_tgt],
+            &st.spec,
+            false,
+        );
+        assert!(
+            guarded.is_none(),
+            "core_disp_verified=false must protect Trap A via disp_core_still_clear, got {guarded:?}"
+        );
+        // With `core_disp_verified == true`: skips `disp_core_still_clear` and preserves minimal core!
+        let preserved = finalize_sound_refute_core(
+            &s,
+            None,
+            small_core.clone(),
+            &fixes,
+            &[enec, e_tgt],
+            &st.spec,
+            true,
+        );
+        assert_eq!(
+            preserved,
+            Some(small_core),
+            "core_disp_verified=true must preserve Zone-verified minimal core without blowing it up!"
+        );
     }
 }
 
