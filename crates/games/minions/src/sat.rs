@@ -168,6 +168,7 @@ thread_local! {
     static TEST_LEGACY_W13_TURNSAT: Cell<bool> = const { Cell::new(false) };
     static TEST_FORCE_DENSE_BEFORE: Cell<bool> = const { Cell::new(false) };
     static TEST_FORCE_VERIFY_FAILS: Cell<usize> = const { Cell::new(0) };
+    static TEST_PARETO_CAP_CANON_HITS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[inline]
@@ -5653,6 +5654,13 @@ pub(crate) fn build_combat_spell_plan(
     base: &MinionsState,
     actions: Vec<MinionsMove>,
 ) -> Option<CombatSpellPlan> {
+    build_combat_spell_plan_with_state(base, actions).map(|(p, _)| p)
+}
+
+fn build_combat_spell_plan_with_state(
+    base: &MinionsState,
+    actions: Vec<MinionsMove>,
+) -> Option<(CombatSpellPlan, MinionsState)> {
     let mut s = base.clone();
     let start_post_reset = base.post_reset_same_turn;
     let start_scores = base.scores;
@@ -5803,16 +5811,257 @@ pub(crate) fn build_combat_spell_plan(
         }
     }
 
-    Some(CombatSpellPlan {
-        combat_cards,
-        repeat_spent,
-        repeat_bounced_plus1: canonicalize_repeat_bounced(bounced),
-        combat_ward_mana,
-        sorcery_mana,
-        needs_bounce_headroom,
-        attacked_mask,
-        actions: Arc::from(kept_actions),
-    })
+    Some((
+        CombatSpellPlan {
+            combat_cards,
+            repeat_spent,
+            repeat_bounced_plus1: canonicalize_repeat_bounced(bounced),
+            combat_ward_mana,
+            sorcery_mana,
+            needs_bounce_headroom,
+            attacked_mask,
+            actions: Arc::from(kept_actions),
+        },
+        s,
+    ))
+}
+
+/// Exact post-combat board + spell-state equivalence check used to verify that Step-3 `Repeat`
+/// hoisting preserves the exact combat outcome of the in-place `Repeat` trace (`#867`).
+fn combat_post_state_eq(a: &MinionsState, b: &MinionsState) -> bool {
+    if a.cells != b.cells
+        || a.pstate != b.pstate
+        || a.winner != b.winner
+        || a.scores != b.scores
+        || a.post_reset_same_turn != b.post_reset_same_turn
+        || a.reinforcements != b.reinforcements
+    {
+        return false;
+    }
+    match (a.spells.as_deref(), b.spells.as_deref()) {
+        (None, None) => true,
+        (Some(sa), Some(sb)) => {
+            sa.unit_durs == sb.unit_durs
+                && sa.dmg_hi == sb.dmg_hi
+                && sa.mana == sb.mana
+                && sa.inf_mana == sb.inf_mana
+                && sa.turn_spawn_grant == sb.turn_spawn_grant
+                && sa.n_spawn_grants == sb.n_spawn_grants
+                && sa.spawn_grants[..sa.n_spawn_grants as usize]
+                    == sb.spawn_grants[..sb.n_spawn_grants as usize]
+                && sa.repeat_spell == sb.repeat_spell
+                && sa.crit_stacks == sb.crit_stacks
+                && sa.force_backed == sb.force_backed
+                && sa.cold.hands == sb.cold.hands
+        }
+        _ => false,
+    }
+}
+
+fn try_clear_bounce_headroom_inner(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    plan: &CombatSpellPlan,
+    end: &MinionsState,
+    acts: &[MinionsMove],
+) -> Option<(CombatSpellPlan, MinionsState)> {
+    let last_b_pos = acts.iter().enumerate().rev().find_map(|(idx, &mv)| {
+        let sp = move_spell_id(mv)?;
+        if sp.is_duration() || sp == SpellId::Repeat {
+            return None;
+        }
+        if idx > 0
+            && matches!(
+                acts[idx - 1],
+                MinionsMove::CastSpell {
+                    spell: SpellId::Repeat,
+                    ..
+                }
+            )
+        {
+            Some(idx)
+        } else {
+            None
+        }
+    })?;
+    let is_equiv = |hp: &CombatSpellPlan, hp_end: &MinionsState| -> bool {
+        !hp.needs_bounce_headroom
+            && hp.combat_cards == plan.combat_cards
+            && hp.repeat_spent == plan.repeat_spent
+            && hp.repeat_bounced_plus1 == plan.repeat_bounced_plus1
+            && hp.combat_ward_mana == plan.combat_ward_mana
+            && hp.sorcery_mana == plan.sorcery_mana
+            && hp.attacked_mask == plan.attacked_mask
+            && verify(base, spec, &hp.actions).is_ok()
+            && combat_post_state_eq(hp_end, end)
+    };
+    let is_unrepeated_non_cantrip = |idx: usize| -> bool {
+        let Some(sp) = move_spell_id(acts[idx]) else {
+            return false;
+        };
+        if sp == SpellId::Repeat || sp == SpellId::ManaWell || sp.is_cantrip() {
+            return false;
+        }
+        !(idx > 0
+            && matches!(
+                acts[idx - 1],
+                MinionsMove::CastSpell {
+                    spell: SpellId::Repeat,
+                    ..
+                }
+            ))
+    };
+
+    // Strategy 1: defer an earlier unrepeated non-cantrip spell after the last bounced cast
+    // (handles both 1-bounce and 2-bounce plans, e.g. `[Dismember, Repeat, Fester, Repeat, Fester]`).
+    for ins in 0..last_b_pos {
+        if !is_unrepeated_non_cantrip(ins) {
+            continue;
+        }
+        for &dest_after in &[last_b_pos + 1, acts.len()] {
+            let mut reordered = Vec::with_capacity(acts.len());
+            reordered.extend_from_slice(&acts[..ins]);
+            reordered.extend_from_slice(&acts[ins + 1..dest_after]);
+            reordered.push(acts[ins]);
+            reordered.extend_from_slice(&acts[dest_after..]);
+            if let Some((hp, hp_end)) = build_combat_spell_plan_with_state(base, reordered) {
+                if is_equiv(&hp, &hp_end) {
+                    return Some((hp, hp_end));
+                }
+            }
+        }
+    }
+
+    // Strategy 2: hoist ALL `(Repeat, bounced_cast)` blocks after `ins` (1 or 2 bounces) ahead of
+    // an earlier unrepeated non-cantrip spell `ins` (also handles `[Dismember, Move, Repeat, Fester,
+    // Repeat, Fester]` where neither deferring `Dismember` nor hoisting only the last bounce suffices).
+    let mut bounce_pairs: Vec<(usize, usize)> = Vec::with_capacity(2);
+    for idx in 1..acts.len() {
+        let Some(sp) = move_spell_id(acts[idx]) else {
+            continue;
+        };
+        if !sp.is_duration()
+            && sp != SpellId::Repeat
+            && matches!(
+                acts[idx - 1],
+                MinionsMove::CastSpell {
+                    spell: SpellId::Repeat,
+                    ..
+                }
+            )
+        {
+            bounce_pairs.push((idx - 1, idx));
+        }
+    }
+    let rep_pos = last_b_pos - 1;
+    for ins in 0..rep_pos {
+        if !is_unrepeated_non_cantrip(ins) {
+            continue;
+        }
+        let after_ins: Vec<(usize, usize)> = bounce_pairs
+            .iter()
+            .copied()
+            .filter(|&(r, _)| r > ins)
+            .collect();
+        if !after_ins.is_empty() {
+            let mut hoisted = Vec::with_capacity(acts.len());
+            hoisted.extend_from_slice(&acts[..ins]);
+            for &(r, c) in &after_ins {
+                hoisted.push(acts[r]);
+                hoisted.push(acts[c]);
+            }
+            for (k, &mv) in acts.iter().enumerate().skip(ins) {
+                if after_ins.iter().any(|&(r, c)| k == r || k == c) {
+                    continue;
+                }
+                hoisted.push(mv);
+            }
+            if let Some((hp, hp_end)) = build_combat_spell_plan_with_state(base, hoisted) {
+                if is_equiv(&hp, &hp_end) {
+                    return Some((hp, hp_end));
+                }
+            }
+        }
+        if after_ins.len() == 1
+            && rep_pos > ins
+            && matches!(
+                acts[rep_pos - 1],
+                MinionsMove::Attack { .. } | MinionsMove::AttackSplit { .. }
+            )
+        {
+            let mut hoisted2 = Vec::with_capacity(acts.len());
+            hoisted2.extend_from_slice(&acts[..ins]);
+            hoisted2.push(acts[rep_pos - 1]);
+            hoisted2.push(acts[rep_pos]);
+            hoisted2.push(acts[last_b_pos]);
+            hoisted2.extend_from_slice(&acts[ins..rep_pos - 1]);
+            hoisted2.extend_from_slice(&acts[last_b_pos + 1..]);
+            if let Some((hp, hp_end)) = build_combat_spell_plan_with_state(base, hoisted2) {
+                if is_equiv(&hp, &hp_end) {
+                    return Some((hp, hp_end));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Try to clear `plan.needs_bounce_headroom` deterministically by moving an earlier unrepeated
+/// non-cantrip spell after the last bounced cast (or hoisting the bounce blocks before it, or
+/// swapping an attacker's primary `Attack` target with its `Cleave`/`Sunder`/`IntoTheVoid` target).
+/// Only accepts a reordered trace if it passes `verify(base, spec, ...)` AND reproduces the exact
+/// same plan counters + post-combat board/spell state (`#867`, `#866`).
+fn try_clear_bounce_headroom(
+    base: &MinionsState,
+    spec: &TurnSpec,
+    plan: CombatSpellPlan,
+    end: MinionsState,
+) -> (CombatSpellPlan, MinionsState) {
+    if !plan.needs_bounce_headroom {
+        return (plan, end);
+    }
+    if let Some(found) = try_clear_bounce_headroom_inner(base, spec, &plan, &end, &plan.actions) {
+        return found;
+    }
+    // Strategy 3: when an attacker `f` hit `e1` and cast `Cleave`/`Sunder`/`IntoTheVoid(f -> e2)`,
+    // try swapping `(e1, e2)` so a bounced `Fester`/`Dismember` on `e2` can precede the Cat-1c cast.
+    let acts = &plan.actions;
+    for (ci, &mv) in acts.iter().enumerate() {
+        let MinionsMove::CastSpell2 {
+            spell,
+            target: f,
+            target2: e2,
+        } = mv
+        else {
+            continue;
+        };
+        if !matches!(
+            spell,
+            SpellId::Cleave | SpellId::Sunder | SpellId::IntoTheVoid
+        ) {
+            continue;
+        }
+        for (ai, &amv) in acts.iter().enumerate().take(ci) {
+            let MinionsMove::Attack { from, to: e1 } = amv else {
+                continue;
+            };
+            if from != f || e1 == e2 {
+                continue;
+            }
+            let mut swapped = acts.to_vec();
+            swapped[ai] = MinionsMove::Attack { from: f, to: e2 };
+            swapped[ci] = MinionsMove::CastSpell2 {
+                spell,
+                target: f,
+                target2: e1,
+            };
+            if let Some(found) = try_clear_bounce_headroom_inner(base, spec, &plan, &end, &swapped)
+            {
+                return found;
+            }
+        }
+    }
+    (plan, end)
 }
 
 #[inline]
@@ -5938,6 +6187,7 @@ pub fn enumerate_combat_pareto(
     #[derive(Clone)]
     struct ParetoEntry {
         plan: CombatSpellPlan,
+        spec: TurnSpec,
         wc_spent: u8,
         trap_spent: u8,
         doom_spent: u8,
@@ -5976,7 +6226,7 @@ pub fn enumerate_combat_pareto(
             // Use the single-shot non-mutating solve path so CaDiCaL stays in `SATISFIED` state
             // for `sat.val(...)` reads below, and handle verify-retries directly under `act`
             // (avoiding nested `retry_act` deactivation SIGABRT and preserving the 16-retry budget).
-            let (spec, order) = match sat.complete_with_extra_single(fixes, &[act]) {
+            let (mut spec, order) = match sat.complete_with_extra_single(fixes, &[act]) {
                 SatResult::Witness(spec, order) => (spec, order),
                 SatResult::Refuted(_) | SatResult::Unknown => break,
             };
@@ -6004,7 +6254,8 @@ pub fn enumerate_combat_pareto(
                 added_block = true;
                 continue;
             }
-            let Some(mut plan) = build_combat_spell_plan(base, order) else {
+            let Some((mut plan, mut plan_end)) = build_combat_spell_plan_with_state(base, order)
+            else {
                 let b = exact_model_block(sat);
                 if b.len() <= 1 {
                     break;
@@ -6117,7 +6368,8 @@ pub fn enumerate_combat_pareto(
                         if !verify_witness(base, &s2, &o2) {
                             break;
                         }
-                        let Some(p2) = build_combat_spell_plan(base, o2) else {
+                        let Some((p2, p2_end)) = build_combat_spell_plan_with_state(base, o2)
+                        else {
                             break;
                         };
                         if p2.needs_bounce_headroom && !plan.needs_bounce_headroom {
@@ -6130,9 +6382,11 @@ pub fn enumerate_combat_pareto(
                         }
                         exact_block = p2.needs_bounce_headroom.then(|| exact_model_block(sat));
                         plan = p2;
-                        wc_spent = s2.spells.cat2a_cards[3];
-                        trap_spent = s2.spells.cat2a_cards[4];
-                        doom_spent = s2.spells.combat_dooms;
+                        plan_end = p2_end;
+                        spec = s2;
+                        wc_spent = spec.spells.cat2a_cards[3];
+                        trap_spent = spec.spells.cat2a_cards[4];
+                        doom_spent = spec.spells.combat_dooms;
                         sat_total_m = new_m;
                         counts = new_counts;
                     }
@@ -6149,7 +6403,7 @@ pub fn enumerate_combat_pareto(
                     if !verify_witness(base, &s2, &o2) {
                         break;
                     }
-                    let Some(p2) = build_combat_spell_plan(base, o2) else {
+                    let Some((p2, p2_end)) = build_combat_spell_plan_with_state(base, o2) else {
                         break;
                     };
                     if p2.needs_bounce_headroom && !plan.needs_bounce_headroom {
@@ -6162,15 +6416,26 @@ pub fn enumerate_combat_pareto(
                     }
                     exact_block = p2.needs_bounce_headroom.then(|| exact_model_block(sat));
                     plan = p2;
-                    wc_spent = s2.spells.cat2a_cards[3];
-                    trap_spent = s2.spells.cat2a_cards[4];
-                    doom_spent = s2.spells.combat_dooms;
+                    plan_end = p2_end;
+                    spec = s2;
+                    wc_spent = spec.spells.cat2a_cards[3];
+                    trap_spent = spec.spells.cat2a_cards[4];
+                    doom_spent = spec.spells.combat_dooms;
                     sat_total_m = new_m;
                     counts = new_counts;
                     if plan.combat_ward_mana == 0 {
                         break;
                     }
                 }
+            }
+
+            // Canonicalize `needs_bounce_headroom` on any SAT-returned bounce plan BEFORE
+            // building the blocking clause so warm/cold solvers never disagree on topological
+            // ordering of independent spells around `Repeat` bounces (`#866`, `#867`).
+            if plan.needs_bounce_headroom {
+                let (canon_plan, _canon_end) =
+                    try_clear_bounce_headroom(base, &spec, plan, plan_end);
+                plan = canon_plan;
             }
 
             // `#1617 M4.1` + `B6`:
@@ -6216,6 +6481,7 @@ pub fn enumerate_combat_pareto(
 
             out_entries.push(ParetoEntry {
                 plan,
+                spec,
                 wc_spent,
                 trap_spent,
                 doom_spent,
@@ -6254,6 +6520,8 @@ pub fn enumerate_combat_pareto(
     // re-enumerate on a fresh solver so warm T1 and cold Rooted-T2 workers always produce
     // the exact same canonical Pareto subset (eliminating `CardSettlement S0_ALT_CARD` drift).
     if need_fresh_canonical {
+        #[cfg(test)]
+        TEST_PARETO_CAP_CANON_HITS.with(|c| c.set(c.get() + 1));
         let mut fresh_sat = TurnSat::new_with_spells(base, allow_exile);
         entries.clear();
         zero_spell_plan = None;
@@ -6350,81 +6618,22 @@ pub fn enumerate_combat_pareto(
                     target: NO_CELL,
                 });
                 cand_acts.extend_from_slice(&p.actions[pos..]);
-                let mut best_plan = build_combat_spell_plan(base, cand_acts);
-                // If in-place placement left `needs_bounce_headroom == true`, try hoisting
-                // `(Repeat, p.actions[pos])` before an earlier unrepeated spell cast so the
-                // headroom flag is invariant to arbitrary topological ordering of independent spells.
-                if best_plan.as_ref().is_some_and(|bp| bp.needs_bounce_headroom) {
-                    for ins in 0..pos {
-                        let Some(earlier_sp) = move_spell_id(p.actions[ins]) else {
-                            continue;
-                        };
-                        if earlier_sp == SpellId::Repeat || earlier_sp.is_cantrip() {
-                            continue;
-                        }
-                        if ins > 0
-                            && matches!(
-                                p.actions[ins - 1],
-                                MinionsMove::CastSpell {
-                                    spell: SpellId::Repeat,
-                                    ..
-                                }
-                            )
-                        {
-                            continue;
-                        }
-                        let mut hoisted = Vec::with_capacity(p.actions.len() + 1);
-                        hoisted.extend_from_slice(&p.actions[..ins]);
-                        hoisted.push(MinionsMove::CastSpell {
-                            spell: SpellId::Repeat,
-                            target: NO_CELL,
-                        });
-                        hoisted.push(p.actions[pos]);
-                        hoisted.extend_from_slice(&p.actions[ins..pos]);
-                        hoisted.extend_from_slice(&p.actions[pos + 1..]);
-                        if let Some(hp) = build_combat_spell_plan(base, hoisted) {
-                            if !hp.needs_bounce_headroom {
-                                best_plan = Some(hp);
-                                break;
-                            }
-                        }
-                        // Also try hoisting the immediately preceding Attack together with
-                        // `(Repeat, CastSpell)` when the bounced finisher depends on that attack.
-                        if pos > ins + 1
-                            && matches!(
-                                p.actions[pos - 1],
-                                MinionsMove::Attack { .. } | MinionsMove::AttackSplit { .. }
-                            )
-                        {
-                            let mut hoisted2 = Vec::with_capacity(p.actions.len() + 1);
-                            hoisted2.extend_from_slice(&p.actions[..ins]);
-                            hoisted2.push(p.actions[pos - 1]);
-                            hoisted2.push(MinionsMove::CastSpell {
-                                spell: SpellId::Repeat,
-                                target: NO_CELL,
-                            });
-                            hoisted2.push(p.actions[pos]);
-                            hoisted2.extend_from_slice(&p.actions[ins..pos - 1]);
-                            hoisted2.extend_from_slice(&p.actions[pos + 1..]);
-                            if let Some(hp) = build_combat_spell_plan(base, hoisted2) {
-                                if !hp.needs_bounce_headroom {
-                                    best_plan = Some(hp);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(b_plan) = best_plan {
-                    let b_m = b_plan.total_mana_no_well() as usize;
-                    pruned.push(ParetoEntry {
-                        plan: b_plan,
-                        wc_spent: pe.wc_spent,
-                        trap_spent: pe.trap_spent,
-                        doom_spent: pe.doom_spent,
-                        sat_total_m: b_m,
-                    });
-                }
+                let Some((cand_plan, cand_end)) =
+                    build_combat_spell_plan_with_state(base, cand_acts)
+                else {
+                    continue;
+                };
+                let (best_plan, _) =
+                    try_clear_bounce_headroom(base, &pe.spec, cand_plan, cand_end);
+                let b_m = best_plan.total_mana_no_well() as usize;
+                pruned.push(ParetoEntry {
+                    plan: best_plan,
+                    spec: pe.spec,
+                    wc_spent: pe.wc_spent,
+                    trap_spent: pe.trap_spent,
+                    doom_spent: pe.doom_spent,
+                    sat_total_m: b_m,
+                });
             }
         }
         if pruned.len() > before_len {
@@ -8292,6 +8501,7 @@ mod tests {
 
 #[cfg(test)]
 mod w456_combat_sat_tests {
+    use std::cell::Cell;
     #[cfg(target_env = "gnu")]
     use std::ffi::c_int;
     use std::fs::read_to_string;
@@ -8305,12 +8515,13 @@ mod w456_combat_sat_tests {
         clear_sat_lru_caches, combat_board_hash, enumerate_combat_pareto, pure_sat_complete,
         sat_solver_builds, spell_sat_complete, verify, Fix, SatResult, TurnSat,
         TEST_FORCE_DENSE_BEFORE, TEST_FORCE_VERIFY_FAILS, TEST_LEGACY_W13_TURNSAT,
+        TEST_PARETO_CAP_CANON_HITS,
     };
     use crate::bitboard::{bit, has};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, EXHAUSTED, PHASE_ATTACK};
     use crate::legal::{decide, query_from_exile, Root, Verdict};
     use crate::map::{idx, NO_CELL, NUM_CELLS};
-    use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
+    use crate::spells::{CombatSpellPlan, SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::turn::{
         offset_index, TurnSpec, MOVE_EXILE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
     };
@@ -11164,6 +11375,328 @@ mod w456_combat_sat_tests {
             plans0.len(),
             1,
             "0-spell dominance path 1a must recover after verify-retry without SIGABRT"
+        );
+    }
+
+    /// Wave-25 (`#866` Request 2): 1,000-board differential test proving `enumerate_combat_pareto`
+    /// returns the exact same canonical Pareto plan list on a warm, reused `SPELL_SAT_CACHE`
+    /// (after unrelated prior queries on the same solver, including `MAX_COMBAT_PARETO` cap-hit
+    /// boards) as on a fresh cold `TurnSat`.
+    #[test]
+    fn wave25_enumerate_combat_pareto_warm_vs_cold_invariance_1000() {
+        let grunt = UnitDef::new(1, 1, 1, 3, 1, 1, false, false, false, false);
+        let brute = UnitDef::new(2, 1, 2, 4, 1, 1, false, false, false, false);
+        let tank = UnitDef::new(3, 1, 1, 5, 1, 1, false, false, false, false);
+        let ward_tank = UnitDef::new(4, 1, 1, 5, 1, 1, false, false, false, false).with_ward(true);
+        let pers4 = UnitDef::new(4, 1, 1, 4, 1, 1, false, false, true, false);
+        let runner = UnitDef::new(2, 1, 1, 2, 2, 1, false, false, false, false);
+        let roster = UnitTable::from_slice(&[grunt, brute, tank, ward_tank, pers4, runner]);
+
+        let enemy_units = [
+            Unit::slot(0),
+            Unit::slot(1),
+            Unit::slot(2),
+            Unit::slot(3),
+            Unit::slot(4),
+        ];
+        let friend_units = [Unit::slot(0), Unit::slot(1), Unit::slot(5)];
+        let spell_pool = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::CriticalHit,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::IntoTheVoid,
+            SpellId::UnholyMight,
+            SpellId::ImpendingDoom,
+            SpellId::Repeat,
+            SpellId::ManaWell,
+        ];
+
+        let plan_sigs = |plans: &[CombatSpellPlan]| -> Vec<_> {
+            plans
+                .iter()
+                .map(|p| {
+                    (
+                        p.combat_cards,
+                        p.repeat_spent,
+                        p.repeat_bounced_plus1,
+                        p.combat_ward_mana,
+                        p.sorcery_mana,
+                        p.needs_bounce_headroom,
+                    )
+                })
+                .collect()
+        };
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x25_1000_cafe);
+        let n0 = idx(1, 1);
+        let n1 = idx(8, 8);
+        let e_cells = [idx(4, 4), idx(5, 4)];
+        let f_cells = [idx(3, 4), idx(4, 3), idx(5, 3), idx(4, 5), idx(6, 4)];
+
+        TEST_PARETO_CAP_CANON_HITS.with(|c| c.set(0));
+        let mut nonempty_boards = 0usize;
+        let mut multi_plan_boards = 0usize;
+        let mut repeat_plan_boards = 0usize;
+        let mut ward_plan_boards = 0usize;
+
+        for bi in 0..1000usize {
+            let rich_cap_case = bi % 25 == 0;
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            if rich_cap_case {
+                // Deliberately rich multi-spell hand (like turn 88) to trigger MAX_COMBAT_PARETO=16.
+                hand.push((SpellId::Fester, 2));
+                hand.push((SpellId::Dismember, 2));
+                hand.push((SpellId::CriticalHit, 2));
+                hand.push((SpellId::Cleave, 2));
+                hand.push((SpellId::Sunder, 2));
+                hand.push((SpellId::UnholyMight, 2));
+                hand.push((SpellId::Repeat, if bi % 50 == 0 { 1 } else { 0 }));
+            } else {
+                let n_types = rng.gen_range(2..=5);
+                for _ in 0..n_types {
+                    let sp = spell_pool[rng.gen_range(0..spell_pool.len())];
+                    let cnt = rng.gen_range(1..=2);
+                    if let Some(existing) = hand.iter_mut().find(|x| x.0 == sp) {
+                        existing.1 = (existing.1 + cnt).min(2);
+                    } else {
+                        hand.push((sp, cnt));
+                    }
+                }
+            }
+            let mana: i8 = rng.gen_range(0..=3);
+            let mut s = make_base(roster, &hand, mana);
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+
+            let n_en = if rich_cap_case { 2 } else { rng.gen_range(1..=2) };
+            let mut active_en = Vec::with_capacity(n_en);
+            for ei in 0..n_en {
+                let ec = e_cells[ei];
+                let eu = if rich_cap_case {
+                    Unit::slot(2) // Tank (def 5) so multiple 2-4 card combos exist
+                } else {
+                    enemy_units[rng.gen_range(0..enemy_units.len())]
+                };
+                s.cells[ec as usize] = encode_cell(1, eu);
+                active_en.push(ec);
+            }
+
+            let n_fr = if rich_cap_case { 3 } else { rng.gen_range(1..=3) };
+            let mut active_fr = Vec::with_capacity(n_fr);
+            for fi in 0..n_fr {
+                let fc = f_cells[fi];
+                let fu = if rich_cap_case {
+                    Unit::slot(0) // Grunt (atk 1) so spells are required to kill def-5 tanks
+                } else {
+                    friend_units[rng.gen_range(0..friend_units.len())]
+                };
+                s.cells[fc as usize] = encode_cell(0, fu);
+                active_fr.push(fc);
+            }
+
+            let mut target_fixes: Vec<Fix> = Vec::new();
+            target_fixes.push(Fix::Move { cell: n0, k: 0 });
+            target_fixes.push(Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            });
+            for &ec in &active_en {
+                target_fixes.push(Fix::Fate {
+                    cell: ec,
+                    t: TARGET_KILL,
+                });
+            }
+            // Fix every friendly unit's move (matching real `steps.rs::finish_moves` /
+            // `finish_combat_for_pcb` calls to `enumerate_combat_pareto`), mixing stay (`0`)
+            // and 1-step combat moves.
+            for &fc in &active_fr {
+                target_fixes.push(Fix::Move { cell: fc, k: 0 });
+            }
+
+            // Warm the cached TurnSat with unrelated prior queries (different fates/moves + a
+            // prior Pareto enumeration) to perturb phase saving and learned clauses.
+            clear_sat_lru_caches();
+            let mut warm_q1: Vec<Fix> = Vec::new();
+            for (i, &ec) in active_en.iter().enumerate() {
+                warm_q1.push(Fix::Fate {
+                    cell: ec,
+                    t: if i == 0 { TARGET_STAY } else { TARGET_KILL },
+                });
+            }
+            let _ = spell_sat_complete(&s, &warm_q1, false);
+            let mut warm_q2: Vec<Fix> = vec![Fix::Fate {
+                cell: active_en[0],
+                t: TARGET_KILL,
+            }];
+            if active_en.len() > 1 {
+                warm_q2.push(Fix::Fate {
+                    cell: active_en[1],
+                    t: TARGET_STAY,
+                });
+            }
+            let _ = enumerate_combat_pareto(&s, &warm_q2, false);
+            if active_fr.len() > 1 {
+                let warm_q3 = vec![
+                    Fix::Fate {
+                        cell: active_en[0],
+                        t: TARGET_KILL,
+                    },
+                    Fix::Move {
+                        cell: active_fr[1],
+                        k: 0,
+                    },
+                ];
+                let _ = spell_sat_complete(&s, &warm_q3, false);
+            }
+
+            let warm_plans = enumerate_combat_pareto(&s, &target_fixes, false);
+
+            clear_sat_lru_caches();
+            let cold_plans = enumerate_combat_pareto(&s, &target_fixes, false);
+
+            let warm_sig = plan_sigs(&warm_plans);
+            let cold_sig = plan_sigs(&cold_plans);
+            assert_eq!(
+                warm_sig, cold_sig,
+                "board {bi}: warm vs cold enumerate_combat_pareto mismatch (warm={} plans, cold={} plans)\nwarm={:?}\ncold={:?}",
+                warm_plans.len(),
+                cold_plans.len(),
+                warm_plans.iter().map(|p| (&p.combat_cards, p.repeat_spent, p.repeat_bounced_plus1, p.needs_bounce_headroom, &p.actions)).collect::<Vec<_>>(),
+                cold_plans.iter().map(|p| (&p.combat_cards, p.repeat_spent, p.repeat_bounced_plus1, p.needs_bounce_headroom, &p.actions)).collect::<Vec<_>>(),
+            );
+
+            if !cold_plans.is_empty() {
+                nonempty_boards += 1;
+            }
+            if cold_plans.len() >= 2 {
+                multi_plan_boards += 1;
+            }
+            if cold_plans.iter().any(|p| p.repeat_spent > 0) {
+                repeat_plan_boards += 1;
+            }
+            if cold_plans.iter().any(|p| p.combat_ward_mana > 0) {
+                ward_plan_boards += 1;
+            }
+        }
+
+        let cap_canon_hits = TEST_PARETO_CAP_CANON_HITS.with(Cell::get);
+        assert!(
+            nonempty_boards >= 300,
+            "expected >=300 feasible boards, got {nonempty_boards}"
+        );
+        assert!(
+            multi_plan_boards >= 100,
+            "expected >=100 multi-plan boards, got {multi_plan_boards}"
+        );
+        assert!(
+            repeat_plan_boards >= 40,
+            "expected >=40 Repeat-plan boards, got {repeat_plan_boards}"
+        );
+        assert!(
+            ward_plan_boards >= 20,
+            "expected >=20 Ward-surcharge boards, got {ward_plan_boards}"
+        );
+        assert!(
+            cap_canon_hits >= 10,
+            "expected >=10 warm cap-hit canonicalizations, got {cap_canon_hits}"
+        );
+    }
+
+    /// Wave-25 soundness regression (`#867`): friendly `Grunt (atk = 1)` next to `e_dummy (def = 5,
+    /// TARGET_STAY)` and enemy `Brute (def = 4, TARGET_KILL)` with `{CriticalHit: 1, Sunder: 1,
+    /// Repeat: 1}`. Because `Sunder` requires `last_attack_target[f] != target2` and deals 2 dmg
+    /// (4 dmg with `CriticalHit`), the ONLY kill sequence is `Attack(f -> e_dummy)` +
+    /// `CriticalHit(e_kill)` + `Sunder(f -> e_kill)`. Step-3 `Repeat` bounce canonicalization MUST
+    /// NOT hoist `[Repeat, Sunder]` ahead of `CriticalHit` (which passes per-move `Minions::is_legal`
+    /// while dealing only 2 dmg and leaving `e_kill` alive!).
+    #[test]
+    fn wave25_repeat_hoist_preserves_crit_kill_soundness() {
+        let roster = standard_w456_roster();
+        let u_grunt = Unit::slot(0); // atk 1, def 3
+        let u_brute = Unit::slot(1); // atk 2, def 4
+        let u_tank = Unit::slot(2); // atk 1, def 5
+        let mut s = make_base(
+            roster,
+            &[
+                (SpellId::CriticalHit, 1),
+                (SpellId::Sunder, 1),
+                (SpellId::Repeat, 1),
+            ],
+            4,
+        );
+        let n0 = idx(1, 1);
+        let n1 = idx(8, 8);
+        let f = idx(4, 4);
+        let e_dummy = idx(3, 4);
+        let e_kill = idx(5, 4);
+        s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        s.cells[f as usize] = encode_cell(0, u_grunt);
+        s.cells[e_dummy as usize] = encode_cell(1, u_tank); // def = 5, TARGET_STAY
+        s.cells[e_kill as usize] = encode_cell(1, u_brute); // def = 4, TARGET_KILL
+
+        let fixes = [
+            Fix::Move { cell: n0, k: 0 },
+            Fix::Move { cell: f, k: 0 },
+            Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            },
+            Fix::Fate {
+                cell: e_dummy,
+                t: TARGET_STAY,
+            },
+            Fix::Fate {
+                cell: e_kill,
+                t: TARGET_KILL,
+            },
+        ];
+        let mut expected_spec = TurnSpec::empty();
+        expected_spec.moves[n0 as usize] = 0;
+        expected_spec.moves[f as usize] = 0;
+        expected_spec.targets[e_dummy as usize] = TARGET_STAY;
+        expected_spec.targets[e_kill as usize] = TARGET_KILL;
+        expected_spec.targets[n1 as usize] = TARGET_STAY;
+
+        clear_sat_lru_caches();
+        let plans = enumerate_combat_pareto(&s, &fixes, false);
+        assert!(!plans.is_empty(), "expected CriticalHit+Sunder kill plans");
+        let mut saw_repeat_sunder = false;
+        for p in &plans {
+            verify(&s, &expected_spec, &p.actions).unwrap_or_else(|err| {
+                panic!("unsound combat plan {:?} failed verify: {err}", p.actions)
+            });
+            let mut cur = s.clone();
+            for &mv in p.actions.iter() {
+                cur = Minions::apply(&cur, &mv);
+            }
+            assert!(
+                cur.piece_at(e_kill).is_none(),
+                "enemy at {e_kill} must be dead after plan {:?}",
+                p.actions
+            );
+            assert!(
+                cur.piece_at(e_dummy).is_some(),
+                "e_dummy at {e_dummy} must stay alive after plan {:?}",
+                p.actions
+            );
+            if p.repeat_spent > 0
+                && p.repeat_bounced_plus1
+                    .contains(&((SpellId::Sunder as u8) + 1))
+            {
+                saw_repeat_sunder = true;
+                assert!(
+                    p.needs_bounce_headroom,
+                    "bounced Sunder must stay after CriticalHit (needs_bounce_headroom == true), got {:?}",
+                    p.actions
+                );
+            }
+        }
+        assert!(
+            saw_repeat_sunder,
+            "expected a Repeat-bounced Sunder plan in Pareto output"
         );
     }
 }
