@@ -221,10 +221,10 @@ pub(crate) fn sat_solver_builds() -> u64 {
     THREAD_SAT_SOLVER_BUILDS.with(Cell::get)
 }
 
-pub(crate) const PURE_SAT_LRU_CAP: usize = 8;
-pub(crate) const SPELL_SAT_LRU_CAP: usize = 8;
-pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 16;
-pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 16;
+pub(crate) const PURE_SAT_LRU_CAP: usize = 48;
+pub(crate) const SPELL_SAT_LRU_CAP: usize = 48;
+pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 48;
+pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 48;
 pub(crate) const SAT_SOLVER_MAX_CALLS: u32 = 2048;
 const PARETO_REUSE_LIMIT: u16 = 256;
 
@@ -7959,8 +7959,8 @@ mod tests {
                 distinct_main += 1;
             }
         }
-        assert_eq!(PURE_SAT_LRU_CAP, 8);
-        assert_eq!(SPELL_SAT_LRU_CAP, 8);
+        assert_eq!(PURE_SAT_LRU_CAP, 48);
+        assert_eq!(SPELL_SAT_LRU_CAP, 48);
         assert_eq!(
             sat_lru_lens(),
             (PURE_SAT_LRU_CAP, SPELL_SAT_LRU_CAP, 0, 0),
@@ -7988,8 +7988,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 16);
-        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 16);
+        assert_eq!(TERRAIN_PURE_SAT_LRU_CAP, 48);
+        assert_eq!(TERRAIN_SPELL_SAT_LRU_CAP, 48);
         assert_eq!(
             sat_lru_lens(),
             (
@@ -7998,7 +7998,7 @@ mod tests {
                 TERRAIN_PURE_SAT_LRU_CAP,
                 TERRAIN_SPELL_SAT_LRU_CAP,
             ),
-            "terrain SAT LRUs must cap strictly at 16 and 16 without evicting main LRUs"
+            "terrain SAT LRUs must cap strictly at 48 and 48 without evicting main LRUs"
         );
 
         // Clearing terrain SAT caches drops ONLY terrain entries, preserving main caches intact.
@@ -8034,22 +8034,28 @@ mod tests {
             s
         };
 
-        // Warm `< cap / 2` hot roots (`3` for cap=8) and hit each a second time to promote into MRU 0..n_hot.
+        // Warm `< cap / 2` hot roots (`23` for cap=48) and hit each a second time to promote into MRU 0..n_hot.
         let n_hot = (PURE_SAT_LRU_CAP / 2).saturating_sub(1).max(1);
         let mut hot: Vec<MinionsState> = Vec::new();
-        for i in 0..n_hot as u8 {
-            let b = make_board(1, 1 + i);
-            let _ = pure_sat_complete(&b, &[], true);
-            let _ = pure_sat_complete(&b, &[], true);
-            let _ = spell_sat_complete(&b, &[], true);
-            let _ = spell_sat_complete(&b, &[], true);
-            hot.push(b);
+        for q in 1..4u8 {
+            for r in 1..9u8 {
+                if (q == 2 && r == 2) || hot.len() >= n_hot {
+                    continue;
+                }
+                let b = make_board(q, r);
+                let _ = pure_sat_complete(&b, &[], true);
+                let _ = pure_sat_complete(&b, &[], true);
+                let _ = spell_sat_complete(&b, &[], true);
+                let _ = spell_sat_complete(&b, &[], true);
+                hot.push(b);
+            }
         }
+        assert_eq!(hot.len(), n_hot);
 
         // Scan 40 distinct one-shot cold boards: midpoint insertion at cap/2 must NEVER evict hot 0..n_hot!
         let mut cold_count = 0usize;
-        for q in 3..9u8 {
-            for r in 1..9u8 {
+        for q in 4..9u8 {
+            for r in 0..9u8 {
                 if cold_count >= 40 {
                     break;
                 }
@@ -8193,7 +8199,7 @@ mod tests {
             let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, false, 777);
             sp.mana = 2;
             sp.cold_mut().hands[0][SpellId::Fester.index()] = 1;
-            sp.terrains[TerrainKind::Flood.index()] = idx(4 + (mask_idx / 4), 4 + (mask_idx % 4));
+            sp.terrains[TerrainKind::Flood.index()] = idx(1 + (mask_idx / 8), 1 + (mask_idx % 8));
             s.spells_enabled = true;
             s.spells = Some(Box::new(sp));
             s

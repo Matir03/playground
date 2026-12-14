@@ -26969,6 +26969,10 @@ mod tests {
             "expected >= 10,000 general MCMF calls in deep differential, got {mcmf_calls}"
         );
         assert!(
+            mcmf_eq_cost_csr_tie <= 2,
+            "expected <= 2 general-MCMF equal-objective CSR tie swaps on fixed seed, got {mcmf_eq_cost_csr_tie}"
+        );
+        assert!(
             forced_stay_units >= 50 && attacked_units >= 200 && exhausted_units >= 100 && pinned_queries >= 500,
             "expected rich forced_stay/attacked/exhausted/pinned coverage, got forced_stay={forced_stay_units} attacked={attacked_units} exhausted={exhausted_units} pinned={pinned_queries}"
         );
