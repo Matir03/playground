@@ -6299,19 +6299,73 @@ impl Cuda {
     }
 }
 
+/// Runtime control for active-slice-only `pin_in` H2D staging (`LATTICE_ACTIVE_SLICE_H2D`):
+/// - `Auto` (default / `1`): use active-slice H2D when padded tail >= [`ACTIVE_SLICE_TAIL_BYTES`].
+/// - `Off` (`0` / `false`): always use full-bucket single-slab H2D (A/B parity kill-switch).
+/// - `Force` (`force` / `always`): always use active-slice H2D whenever `active_rows < cap_rows`.
+///
+/// Safety invariant (stale bucket tails `[active_rows..cap_rows)`):
+/// Every op in `tier1.onnx`, `tier2.onnx`, and `tier2_energy.onnx` is strictly row-independent
+/// across batch dimension `B`, and every Tier-2 kid head gathers from row `k_pack >> 14` with
+/// zero cross-kid or per-row reductions over `K`. Bucket device slabs are zero-initialized
+/// before CUDA-graph capture and only ever overwritten by valid active rows, while `hidx`
+/// ALWAYS pads `[active_rows..cap_rows)` with `hidx_pad` (a slot pinned by the current replay)
+/// so dummy rows never read an unpinned `HsCache` slot under `LATTICE_SESSIONS >= 2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveSliceMode {
+    Auto,
+    Off,
+    Force,
+}
+
+fn parse_active_slice_mode(val: Option<&str>) -> ActiveSliceMode {
+    match val.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => ActiveSliceMode::Off,
+        Some(v) if v.eq_ignore_ascii_case("force") || v.eq_ignore_ascii_case("always") => {
+            ActiveSliceMode::Force
+        }
+        _ => ActiveSliceMode::Auto,
+    }
+}
+
+fn active_slice_mode() -> ActiveSliceMode {
+    static V: OnceLock<ActiveSliceMode> = OnceLock::new();
+    *V.get_or_init(|| {
+        parse_active_slice_mode(env_var("LATTICE_ACTIVE_SLICE_H2D").ok().as_deref())
+    })
+}
+
 /// Minimum padded-tail byte savings before switching from single-slab `h2d_commit_pin`
 /// to per-tensor active-slice `pin_in` H2D copies (balances extra `cudaMemcpyAsync`
 /// launches against CPU zero-fill + PCIe DMA of unused bucket tail rows).
 const ACTIVE_SLICE_TAIL_BYTES: usize = 32 * 1024;
 
 #[inline]
-const fn should_use_active_slice_h2d(
+const fn should_use_active_slice_h2d_with_mode(
+    active_rows: usize,
+    cap_rows: usize,
+    row_bytes: usize,
+    mode: ActiveSliceMode,
+) -> bool {
+    if active_rows >= cap_rows {
+        return false;
+    }
+    match mode {
+        ActiveSliceMode::Off => false,
+        ActiveSliceMode::Force => true,
+        ActiveSliceMode::Auto => {
+            (cap_rows - active_rows).saturating_mul(row_bytes) >= ACTIVE_SLICE_TAIL_BYTES
+        }
+    }
+}
+
+#[inline]
+fn should_use_active_slice_h2d(
     active_rows: usize,
     cap_rows: usize,
     row_bytes: usize,
 ) -> bool {
-    active_rows < cap_rows
-        && (cap_rows - active_rows).saturating_mul(row_bytes) >= ACTIVE_SLICE_TAIL_BYTES
+    should_use_active_slice_h2d_with_mode(active_rows, cap_rows, row_bytes, active_slice_mode())
 }
 
 /// Active per-row H2D bytes for `arb24` Tier-1 dynamic inputs.
@@ -21639,15 +21693,69 @@ mod tests {
         assert!(t1_row_s50 > t2_row_s50);
 
         // Full bucket always uses single-slab 1-DMA.
-        assert!(!should_use_active_slice_h2d(64, 64, t2_row_s50));
-        assert!(!should_use_active_slice_h2d(256, 256, t1_row_s50));
-        // Small padded tail (< 32 KB) stays on single-slab 1-DMA.
-        assert!(!should_use_active_slice_h2d(58, 64, t2_row_s50));
-        // Large padded tail (>= 32 KB) switches to active-slice-only copies.
-        assert!(should_use_active_slice_h2d(58, 128, t2_row_s50));
-        assert!(should_use_active_slice_h2d(65, 192, t2_row_s50));
-        assert!(should_use_active_slice_h2d(30, 64, t1_row_s50));
-        assert!(should_use_active_slice_h2d(140, 256, t1_row_s50));
+        assert!(!should_use_active_slice_h2d_with_mode(
+            64,
+            64,
+            t2_row_s50,
+            ActiveSliceMode::Auto
+        ));
+        assert!(!should_use_active_slice_h2d_with_mode(
+            256,
+            256,
+            t1_row_s50,
+            ActiveSliceMode::Force
+        ));
+        // Small padded tail (< 32 KB) stays on single-slab 1-DMA in Auto, but triggers in Force.
+        assert!(!should_use_active_slice_h2d_with_mode(
+            58,
+            64,
+            t2_row_s50,
+            ActiveSliceMode::Auto
+        ));
+        assert!(should_use_active_slice_h2d_with_mode(
+            58,
+            64,
+            t2_row_s50,
+            ActiveSliceMode::Force
+        ));
+        // Large padded tail (>= 32 KB) switches to active-slice-only copies in Auto, disabled in Off.
+        assert!(should_use_active_slice_h2d_with_mode(
+            58,
+            128,
+            t2_row_s50,
+            ActiveSliceMode::Auto
+        ));
+        assert!(!should_use_active_slice_h2d_with_mode(
+            58,
+            128,
+            t2_row_s50,
+            ActiveSliceMode::Off
+        ));
+        assert!(should_use_active_slice_h2d_with_mode(
+            65,
+            192,
+            t2_row_s50,
+            ActiveSliceMode::Auto
+        ));
+        assert!(should_use_active_slice_h2d_with_mode(
+            30,
+            64,
+            t1_row_s50,
+            ActiveSliceMode::Auto
+        ));
+        assert!(should_use_active_slice_h2d_with_mode(
+            140,
+            256,
+            t1_row_s50,
+            ActiveSliceMode::Auto
+        ));
+        // Env parser for LATTICE_ACTIVE_SLICE_H2D.
+        assert_eq!(parse_active_slice_mode(None), ActiveSliceMode::Auto);
+        assert_eq!(parse_active_slice_mode(Some("1")), ActiveSliceMode::Auto);
+        assert_eq!(parse_active_slice_mode(Some("0")), ActiveSliceMode::Off);
+        assert_eq!(parse_active_slice_mode(Some("false")), ActiveSliceMode::Off);
+        assert_eq!(parse_active_slice_mode(Some("force")), ActiveSliceMode::Force);
+        assert_eq!(parse_active_slice_mode(Some("ALWAYS")), ActiveSliceMode::Force);
 
         // Active-slice pack helpers (`cap == src.len()`) never write past active bounds,
         // while `hidx` padding fills all `b` entries with `hidx_pad` for `HsCache` safety.
@@ -21882,6 +21990,200 @@ mod tests {
         assert!(parse_model_meta(&d_both).is_err());
 
         let _ = remove_dir_all(&root);
+    }
+
+    /// GPU-gated deterministic bit-exact digest & `LATTICE_SESSIONS=2` stress test for
+    /// Wave-23 D2D + active-slice H2D + off-runner `kid_lv`/`nscal_f16`.
+    /// Run 4 times on a quiet GPU host with `LATTICE_DIR=<model_dir>` and
+    /// `(LATTICE_HS_D2D={0,1}, LATTICE_ACTIVE_SLICE_H2D={0,force})` and compare digests.
+    #[test]
+    #[ignore]
+    fn wave23_gpu_d2d_active_slice_digest_and_two_session_stress() {
+        let Ok(dir_str) = env_var("LATTICE_DIR") else {
+            eprintln!("set LATTICE_DIR");
+            return;
+        };
+        let dir = Path::new(&dir_str);
+        let meta = parse_model_meta(dir).expect("parse lattice.json");
+        let eval = Arc::new(OrtLatticeEval::load(dir, "trt", true, 2).expect("load 2-session TRT"));
+
+        let spells_on = is_spells_model(meta.n_scalars);
+        let spell_mask = if meta.d_unit >= D_UNIT_SPELLS_FULL {
+            WAVE6_SPELL_MASK
+        } else {
+            WAVE2_SPELL_MASK
+        };
+        let mut states = Vec::with_capacity(24);
+        for seed in 0u64..24 {
+            let mut rng = ChaCha8Rng::seed_from_u64(0x5723_0001 + seed);
+            let (gy, water) = generate_random_map(&mut rng, true);
+            let mut st = MinionsState::with_map(gy, water);
+            if meta.arb_roster {
+                let (tbl, avail) = sample_roster(&mut rng, RosterKind::Random);
+                st.roster = tbl;
+                st.avail = avail;
+                if meta.per_side_necro {
+                    st.necros = [NECRO_BASIC, NECRO_RANGED];
+                }
+            }
+            if spells_on {
+                st.spells_enabled = true;
+                st.spells = Some(Box::new(SpellState::new(
+                    spell_mask,
+                    false,
+                    0x5723_0001 + seed,
+                )));
+            }
+            st.prime_nw_hist();
+            states.push(StepState::begin(&st, seed));
+        }
+
+        let fnv_f32 = |h: &mut u64, x: f32| {
+            let bits = if x.is_nan() { 0x7fc0_0000u32 } else { x.to_bits() };
+            for b in bits.to_le_bytes() {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        let fnv_f16 = |h: &mut u64, x: f16| {
+            for b in x.to_bits().to_le_bytes() {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+
+        // 1. Pure-T1 batch (24 states, need_trunk=true) -> exercises D2D staging + active-slice T1 in.
+        let s_refs: Vec<&StepState> = states.iter().collect();
+        let (_, vals1) = eval.both(&[], &s_refs).expect("T1 batch");
+        assert_eq!(vals1.len(), states.len());
+        let mut h_v1 = 0xcbf2_9ce4_8422_2325u64;
+        let mut h_tr = 0xcbf2_9ce4_8422_2325u64;
+        let trunks: Vec<Trunk> = vals1
+            .iter()
+            .map(|v| {
+                fnv_f32(&mut h_v1, v.v);
+                let tr = v.trunk.as_ref().expect("T1 trunk").clone();
+                for &x in tr.iter() {
+                    fnv_f16(&mut h_tr, x);
+                }
+                tr
+            })
+            .collect();
+
+        // 2. T2 expand + T2E zero-kid batch reusing the freshly staged trunks -> exercises D2D hits +
+        //    off-runner `nscal_f16` + off-runner `kid_lv` + active-slice T2/T2E in.
+        let sample_slots: Vec<Vec<(u8, u8)>> = (0..states.len())
+            .map(|i| {
+                if i % 4 == 0 {
+                    Vec::new()
+                } else {
+                    vec![(0u8, 0u8), (1, 1), ((i as u8 * 3) % (CELLS as u8), 2)]
+                }
+            })
+            .collect();
+        let reqs: Vec<ExpandReq> = states
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ExpandReq {
+                root: s,
+                node: s,
+                slots: &sample_slots[i],
+                trunk: Some(trunks[i].clone()),
+            })
+            .collect();
+        let (ex_ref, _) = eval.both(&reqs, &[]).expect("T2/T2E batch");
+        let mut h_t2 = 0xcbf2_9ce4_8422_2325u64;
+        for o in &ex_ref {
+            fnv_f32(&mut h_t2, o.value);
+            fnv_f32(&mut h_t2, o.energy);
+            for &l in &o.logits {
+                fnv_f32(&mut h_t2, l);
+            }
+            for &v in &o.values {
+                fnv_f32(&mut h_t2, v);
+            }
+        }
+
+        // 3. Mixed T1+T2 batch (`trunk: None`, `TrunkSrc::Row`) -> exercises same-batch D2D -> T2 hit.
+        let mixed_reqs: Vec<ExpandReq> = states[..8]
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ExpandReq {
+                root: s,
+                node: s,
+                slots: &sample_slots[i],
+                trunk: None,
+            })
+            .collect();
+        let (ex_mix, _) = eval.both(&mixed_reqs, &[]).expect("mixed batch");
+        let mut h_mix = 0xcbf2_9ce4_8422_2325u64;
+        for (i, o) in ex_mix.iter().enumerate() {
+            assert_eq!(o.value.to_bits(), ex_ref[i].value.to_bits());
+            assert_eq!(
+                o.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                ex_ref[i].logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                o.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                ex_ref[i].values.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
+            fnv_f32(&mut h_mix, o.value);
+            fnv_f32(&mut h_mix, o.energy);
+        }
+
+        // 4. `LATTICE_SESSIONS=2` concurrent stress across 8 worker threads (200 total submits).
+        let states_arc = Arc::new(states);
+        let trunks_arc = Arc::new(trunks);
+        let slots_arc = Arc::new(sample_slots);
+        let ex_ref_arc = Arc::new(ex_ref);
+        let vals_ref_arc = Arc::new(vals1);
+        thread_scope(|sc| {
+            for tid in 0..8usize {
+                let ev = Arc::clone(&eval);
+                let sts = Arc::clone(&states_arc);
+                let trs = Arc::clone(&trunks_arc);
+                let sls = Arc::clone(&slots_arc);
+                let erf = Arc::clone(&ex_ref_arc);
+                let vrf = Arc::clone(&vals_ref_arc);
+                sc.spawn(move || {
+                    for round in 0..25usize {
+                        let base = (tid * 3 + round) % sts.len();
+                        let idxs = [base, (base + 5) % sts.len(), (base + 11) % sts.len()];
+                        let t1_s: Vec<&StepState> = idxs.iter().map(|&k| &sts[k]).collect();
+                        let t2_r: Vec<ExpandReq> = idxs
+                            .iter()
+                            .map(|&k| ExpandReq {
+                                root: &sts[k],
+                                node: &sts[k],
+                                slots: &sls[k],
+                                trunk: Some(trs[k].clone()),
+                            })
+                            .collect();
+                        let need_tr = [round % 2 == 0, true, false];
+                        let (got_ex, got_v) = ev
+                            .submit_with_trunks(&t2_r, &t1_s, &need_tr)
+                            .expect("submit")
+                            .wait()
+                            .expect("wait");
+                        for (j, &k) in idxs.iter().enumerate() {
+                            assert_eq!(got_v[j].v.to_bits(), vrf[k].v.to_bits());
+                            assert_eq!(got_ex[j].value.to_bits(), erf[k].value.to_bits());
+                            assert_eq!(
+                                got_ex[j].logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                                erf[k].logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                            );
+                        }
+                    }
+                });
+            }
+        });
+
+        eprintln!(
+            "WAVE23_GPU_DIGEST d2d={} active_slice={:?} v1=0x{h_v1:016x} h=0x{h_tr:016x} t2=0x{h_t2:016x} mixed=0x{h_mix:016x}{}",
+            hs_d2d_on(),
+            active_slice_mode(),
+            hs_cache_report()
+        );
     }
 
     #[test]
