@@ -57,12 +57,11 @@ use crate::game::{
 };
 use crate::lattice::{flip_applies, flip_arm};
 use crate::legal::{
-    check_exile as legal_check_exile, check_exile_with_end, construct_only_exile, ctx_of,
-    ctx_record, dis_on as legal_dis_on, disp_tier2_may_help_spec, disprove_spec_exile,
-    eager as legal_eager, fate_try, inc_on, inc_verify, inc_verify_on, move_fast_raw, move_try,
-    move_try_edits_exile, move_try_exile, move_try_into_exile, on as legal_on, plan_pos,
-    query_from_exile, DestCommit, Edits, Fate, FateTryCtx, MoveDisproveCtx, NodeMoveCellCtx,
-    NodeMoveDisproveCtx, Query as LegalQuery, Reason, Root,
+    check as legal_check, check_with_end, construct_only, ctx_of, ctx_record,
+    dis_on as legal_dis_on, disp_tier2_may_help_spec, disprove_spec, eager as legal_eager,
+    fate_try, inc_on, inc_verify, inc_verify_on, move_fast_raw, move_try, move_try_edits,
+    move_try_into, on as legal_on, plan_pos, query_from, DestCommit, Edits, Fate, FateTryCtx,
+    MoveDisproveCtx, NodeMoveCellCtx, NodeMoveDisproveCtx, Query as LegalQuery, Reason, Root,
 };
 use crate::steps::cand_log::{
     Local as CandLogLocal, BUILT as CL_BUILT, CHEAP as CL_CHEAP, EXACT_NO as CL_EXACT_NO,
@@ -119,7 +118,7 @@ use crate::units::{
 use playground_core::Game;
 
 mod plan;
-use plan::{plan_realize_exile, plan_realize_scaled_exile, Plan};
+use plan::{plan_realize, plan_realize_scaled, Plan};
 use prof::add as prof_add;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1969,11 +1968,10 @@ fn decide_with_terrain_cached(
     spec: &TurnSpec,
     fated: &[u8],
     moved: &[u8],
-    allow_exile: bool,
 ) -> TerrainCombatVerdict {
     let ctx = terrain_ctx_for(base, bk, oh);
     let root0 = ctx.root_for_mask(0);
-    let q = query_from_exile(&root0, spec, fated, moved, allow_exile);
+    let q = query_from(&root0, spec, fated, moved);
     combat_decide_with_terrain(&ctx, &q)
 }
 
@@ -1985,30 +1983,28 @@ fn decide_with_terrain_cleared_only_cached(
     spec: &TurnSpec,
     fated: &[u8],
     moved: &[u8],
-    allow_exile: bool,
 ) -> TerrainCombatVerdict {
     let ctx = terrain_ctx_for(base, bk, oh);
     let root0 = ctx.root_for_mask(0);
-    let q = query_from_exile(&root0, spec, fated, moved, allow_exile);
+    let q = query_from(&root0, spec, fated, moved);
     combat_decide_with_terrain_cleared_only(&ctx, &q)
 }
 
 /// Unified combat feasibility check routing through `combat_decide_with_terrain` whenever `base`
-/// has clearable terrains (`#1621 M2`), and `legal_check_exile` otherwise (or on re-entry from
+/// has clearable terrains (`#1621 M2`), and `legal_check` otherwise (or on re-entry from
 /// inside `combat_decide_with_terrain` / non-terrain combat fallbacks).
-fn combat_check_exile(
+fn combat_check(
     base: &MinionsState,
     spec: &TurnSpec,
     fated: &[u8],
     moved: &[u8],
-    allow_exile: bool,
 ) -> Option<Result<(TurnSpec, Vec<MinionsMove>), Reason>> {
     if in_terrain_solve() || terrain_clear_masks(base) <= 1 {
-        return legal_check_exile(base, spec, fated, moved, allow_exile);
+        return legal_check(base, spec, fated, moved);
     }
     let bk = base.key();
     let oh = base.obs_hash();
-    match decide_with_terrain_cached(base, bk, oh, spec, fated, moved, allow_exile) {
+    match decide_with_terrain_cached(base, bk, oh, spec, fated, moved) {
         TerrainCombatVerdict::Accept { mut plan, .. } => {
             let mut w = plan.spec;
             w.spawns = spec.spawns;
@@ -2179,7 +2175,6 @@ impl<'a> MoveDisprover<'a> {
         enemies: &[u8],
         decided_before: &[u8],
         c: u8,
-        allow_exile: bool,
         k: u8,
         has_more_cands: bool,
     ) -> Option<Reason> {
@@ -2191,7 +2186,7 @@ impl<'a> MoveDisprover<'a> {
                     unreachable!()
                 };
                 let node = slot.get_or_insert_with(|| {
-                    NodeMoveDisproveCtx::new(base, spec, enemies, decided_before, allow_exile)
+                    NodeMoveDisproveCtx::new(base, spec, enemies, decided_before)
                 });
                 let mut cell = node.for_cell(c);
                 let r = cell.disprove_move(k, has_more_cands);
@@ -2200,7 +2195,7 @@ impl<'a> MoveDisprover<'a> {
             }
             Self::LazyLocal => {
                 let mut ctx =
-                    MoveDisproveCtx::new(base, spec, enemies, decided_before, c, allow_exile);
+                    MoveDisproveCtx::new(base, spec, enemies, decided_before, c);
                 let r = ctx.disprove_move(k, has_more_cands);
                 *self = Self::ActiveLocal(ctx);
                 r
@@ -2229,9 +2224,6 @@ pub struct StepState {
     pub base: Arc<TurnBase>,
     /// Whether `base` is the real position rotated (the real mover is side 1).
     pub flipped: bool,
-    /// Whether non-necromancer minions may use `MOVE_EXILE` during certification,
-    /// `legal::check`/`disprove`, `exact_realize`, and `TurnSat` (`false` for 46-slot models).
-    pub allow_exile: bool,
     /// Whether `enemies`/`friends` turn lists have been materialized (`false` only on lazy sinks
     /// created via [`Self::begin_canonical_lazy`] prior to [`Self::ensure_turn_lists`]).
     lists_ready: bool,
@@ -2415,7 +2407,6 @@ impl Drop for PooledState {
         let StepState {
             base: _,
             flipped: _,
-            allow_exile: _,
             lists_ready: _,
             invalid: _,
             root_turn: _,
@@ -2464,7 +2455,6 @@ const FC_POST_SLOTS: usize = 32;
 struct FcPostEntry {
     base_ptr: usize,
     base_key: u128,
-    allow_exile: bool,
     combat_mask: Bb,
     fc_targets: [u8; NUM_CELLS],
     fc_moves: [u8; NUM_CELLS],
@@ -2497,10 +2487,10 @@ pub(crate) fn tl_finish_moves_fail_count() -> u64 {
     TL_FINISH_MOVES_FAIL.with(Cell::get)
 }
 
-/// Number of times `exact_complete_exile` fell back to `TurnSat` after `Exact::Unknown`.
+/// Number of times `exact_complete` fell back to `TurnSat` after `Exact::Unknown`.
 pub(crate) static EXACT_SAT_FALLBACK: AtomicU64 = AtomicU64::new(0);
 
-/// Total `exact_complete_exile` `TurnSat` completeness fallbacks observed process-wide.
+/// Total `exact_complete` `TurnSat` completeness fallbacks observed process-wide.
 pub fn exact_sat_fallback_count() -> u64 {
     EXACT_SAT_FALLBACK.load(Ordering::Relaxed)
 }
@@ -2543,12 +2533,11 @@ pub(crate) fn verify_direct_refute_against_sat(
     site: &'static str,
     base: &MinionsState,
     fixes: &[Fix],
-    allow_exile: bool,
 ) {
-    if let SatResult::Witness(w, order) = spell_sat_complete(base, fixes, allow_exile) {
+    if let SatResult::Witness(w, order) = spell_sat_complete(base, fixes) {
         if sat_verify(base, &w, &order).is_ok() {
             eprintln!(
-                "LATTICE_VERIFY_DIRECT_REFUTE DISAGREEMENT at {site}: direct_spell_dp=Refuted, spell_sat_complete=Witness(len={}) allow_exile={allow_exile} has_terrain={} base_key={:#x} obs_hash={:#x} fixes={fixes:?} order={order:?}",
+                "LATTICE_VERIFY_DIRECT_REFUTE DISAGREEMENT at {site}: direct_spell_dp=Refuted, spell_sat_complete=Witness(len={}) has_terrain={} base_key={:#x} obs_hash={:#x} fixes={fixes:?} order={order:?}",
                 order.len(),
                 base.has_any_terrain_or_blockade(),
                 base.key(),
@@ -2597,9 +2586,8 @@ fn log_and_record_finish_moves_fail(st: &StepState, site: &'static str, err: &st
 
     if seq < 5 {
         eprintln!(
-            "finish_moves_fail #{seq} site={site} stage={:?} has_terrain={has_terrain} clearable_masks={clearable_masks} has_spells={has_spells} use_pcb={use_pcb} allow_exile={} base_key={:#x} obs_hash={:#x} spec=(fates={enemy_fates:?}, moves={friend_moves:?}) err={err}",
+            "finish_moves_fail #{seq} site={site} stage={:?} has_terrain={has_terrain} clearable_masks={clearable_masks} has_spells={has_spells} use_pcb={use_pcb} base_key={:#x} obs_hash={:#x} spec=(fates={enemy_fates:?}, moves={friend_moves:?}) err={err}",
             st.stage,
-            st.allow_exile,
             base.base_key(),
             base.obs_hash(),
         );
@@ -2616,7 +2604,7 @@ fn log_and_record_finish_moves_fail(st: &StepState, site: &'static str, err: &st
                 }
             }
         }
-        let fast_verdict = match attack_part_combat_only_fast(base, &fc_spec, st.allow_exile) {
+        let fast_verdict = match attack_part_combat_only_fast(base, &fc_spec) {
             Ok((_, acts)) => format!("Ok(len={})", acts.len()),
             Err(e) => format!("Err({e})"),
         };
@@ -2639,7 +2627,7 @@ fn log_and_record_finish_moves_fail(st: &StepState, site: &'static str, err: &st
             fixes.push(Fix::Move { cell: f, k });
         }
         let direct_verdict = if base.spells_enabled {
-            match try_solve_direct(base, &fixes, st.allow_exile) {
+            match try_solve_direct(base, &fixes) {
                 DirectResult::Witness(_, order) => format!("Witness(len={})", order.len()),
                 DirectResult::Refuted(core) => format!("Refuted(core={core:?})"),
                 DirectResult::EscalateToSat => "EscalateToSat".to_string(),
@@ -2648,7 +2636,7 @@ fn log_and_record_finish_moves_fail(st: &StepState, site: &'static str, err: &st
             "Disabled".to_string()
         };
         let (sat_verdict, sat_verify_verdict) =
-            match spell_sat_complete(base, &fixes, st.allow_exile) {
+            match spell_sat_complete(base, &fixes) {
                 SatResult::Witness(spec, order) => {
                     let vr = match sat_verify(base, &spec, &order) {
                         Ok(()) => "Ok".to_string(),
@@ -2669,7 +2657,6 @@ fn log_and_record_finish_moves_fail(st: &StepState, site: &'static str, err: &st
                 &fc_spec,
                 &fated,
                 &moved,
-                st.allow_exile,
             ) {
                 TerrainCombatVerdict::Accept { mask, schedule, .. } => {
                     format!("Accept(mask={mask}, has_sched={})", schedule.is_some())
@@ -2687,7 +2674,6 @@ fn log_and_record_finish_moves_fail(st: &StepState, site: &'static str, err: &st
             "stage": format!("{:?}", st.stage),
             "err": err,
             "use_pcb": use_pcb,
-            "allow_exile": st.allow_exile,
             "has_terrain": has_terrain,
             "clearable_masks": clearable_masks,
             "has_spells": has_spells,
@@ -2740,7 +2726,6 @@ struct PcbTerrainAccept {
 fn resolve_terrain_verdict_for_pcb(
     base: &MinionsState,
     fc_spec: &mut TurnSpec,
-    allow_exile: bool,
     sched_res: TerrainCombatVerdict,
 ) -> Option<PcbTerrainAccept> {
     let mut out = PcbTerrainAccept {
@@ -2795,7 +2780,7 @@ fn resolve_terrain_verdict_for_pcb(
             if sched.needs_mana_well {
                 fc_spec.spells.use_mana_well = 1;
             }
-            if let Ok((s_cs, _)) = realize_combat_with_cspell(base, fc_spec, allow_exile) {
+            if let Ok((s_cs, _)) = realize_combat_with_cspell(base, fc_spec) {
                 out.post_state = s_cs;
             } else {
                 out.post_state = sched.end_state;
@@ -2807,11 +2792,6 @@ fn resolve_terrain_verdict_for_pcb(
             plan,
             ..
         } => {
-            let exile_ok = allow_exile
-                || !plan
-                    .actions
-                    .iter()
-                    .any(|m| matches!(m, MinionsMove::Exile { .. }));
             let early_end = plan.won
                 || plan.end.winner != 0
                 || plan.end.scores != base.scores
@@ -2823,13 +2803,13 @@ fn resolve_terrain_verdict_for_pcb(
                 }
             }
             let spec_ok = early_end || sat_verify(base, &norm_spec, &plan.actions).is_ok();
-            if exile_ok && spec_ok && verify_actions_legal(base, &plan.actions) {
+            if spec_ok && verify_actions_legal(base, &plan.actions) {
                 if let Some(ext) = extract_combat_plan_spends(base, &plan.actions, true) {
                     fill_ext(&mut out, ext);
                     return Some(out);
                 }
             }
-            if let Ok((s_cs, acts)) = attack_part_combat_only(base, fc_spec, allow_exile) {
+            if let Ok((s_cs, acts)) = attack_part_combat_only(base, fc_spec) {
                 if let Some(ext) = extract_combat_plan_spends(base, &acts, true) {
                     fill_ext(&mut out, ext);
                 } else {
@@ -3069,7 +3049,6 @@ impl StepState {
         let mut s = Self {
             base: Arc::new(TurnBase::new(base, done, base_key)),
             flipped,
-            allow_exile: true,
             lists_ready: terminal || pick_necro,
             invalid: false,
             root_turn,
@@ -3143,13 +3122,11 @@ impl StepState {
         let flipped = side_flipped ^ pre.parent_flipped;
         let base = if side_flipped { next.rotated() } else { next };
         let use_lazy = lazy && side_flipped;
-        let mut out = if use_lazy {
+        if use_lazy {
             StepState::begin_canonical_lazy(base, flipped, None, self.salt, done, self.root_turn)
         } else {
             StepState::begin_canonical(base, flipped, None, self.salt, done, self.root_turn)
-        };
-        out.allow_exile = self.allow_exile;
-        out
+        }
     }
 
     /// Whether this state became invalid due to a `finish_moves` failure.
@@ -3388,7 +3365,6 @@ impl StepState {
     fn next_turn(&mut self, next: MinionsState, lazy: bool) {
         let side_flipped = next.side == 1;
         let flipped = side_flipped ^ self.flipped;
-        let allow_exile = self.allow_exile;
         let base = if side_flipped { next.rotated() } else { next };
         let done = self.spec;
         let root_turn = self.root_turn;
@@ -3398,7 +3374,6 @@ impl StepState {
         } else {
             StepState::begin_canonical(base, flipped, None, self.salt, done, root_turn)
         };
-        self.allow_exile = allow_exile;
     }
 
     /// Whether this turn runs the Wave 2+ unified `Stage::PostCombatBoard` pipeline.
@@ -3557,7 +3532,7 @@ impl StepState {
             }
         }
         let s_for_pcb: &MinionsState = s_for_pcb_owned.as_ref().unwrap_or(s_cs_arc);
-        let mut ctx = PcbCtx::new(&self.base, s_for_pcb, combat_units_alive, self.allow_exile);
+        let mut ctx = PcbCtx::new(&self.base, s_for_pcb, combat_units_alive);
         if let Some(cp) = self.combat_pareto.as_deref() {
             if cp.attacked_union != 0 {
                 ctx.with_attacked_union(cp.attacked_union);
@@ -3613,9 +3588,7 @@ impl StepState {
         //    Uses `attack_part_combat_only_fast` (ZERO SAT / ZERO Pareto) so spell-assisted turns
         //    fall straight through to step 1 (`enumerate_combat_pareto`) without running SAT twice.
         if !has_w5_trigger {
-            if let Ok((s_cs, _)) =
-                attack_part_combat_only_fast(&self.base, &fc_spec, self.allow_exile)
-            {
+            if let Ok((s_cs, _)) = attack_part_combat_only_fast(&self.base, &fc_spec) {
                 s_cs_opt = Some(s_cs);
             }
         }
@@ -3674,7 +3647,7 @@ impl StepState {
                 };
                 fixes.push(Fix::Move { cell: f, k });
             }
-            let plans = enumerate_combat_pareto(&self.base, &fixes, self.allow_exile);
+            let plans = enumerate_combat_pareto(&self.base, &fixes);
             if !plans.is_empty() {
                 let mut valid_plans: Vec<CombatSpellPlan> = Vec::with_capacity(plans.len());
                 let mut valid_extras: Vec<CombatPlanExtra> = Vec::with_capacity(plans.len());
@@ -3787,9 +3760,7 @@ impl StepState {
         // 2. Static / `disp_tier3_search` fallback (extracting any combat spells/disps from `acts`, `B6c`).
         //    Skips redundant `realize_combat_with_spells_sat` when step 1 already ran `enumerate_combat_pareto`.
         if s_cs_opt.is_none() {
-            if let Ok((s_cs, acts)) =
-                attack_part_combat_only_no_spell_sat(&self.base, &fc_spec, self.allow_exile)
-            {
+            if let Ok((s_cs, acts)) = attack_part_combat_only_no_spell_sat(&self.base, &fc_spec) {
                 if let Some(ext) = extract_combat_plan_spends(&self.base, &acts, true) {
                     combat_cards = ext.combat_cards;
                     combat_repeat_spent = ext.repeat_spent;
@@ -3825,14 +3796,9 @@ impl StepState {
                 &fc_spec,
                 &fated,
                 &moved,
-                self.allow_exile,
             );
-            if let Some(res) = resolve_terrain_verdict_for_pcb(
-                &self.base,
-                &mut fc_spec,
-                self.allow_exile,
-                sched_res,
-            ) {
+            if let Some(res) = resolve_terrain_verdict_for_pcb(&self.base, &mut fc_spec, sched_res)
+            {
                 cs_ops_used = res.cs_ops_used;
                 cs_tf_alt_mask = res.cs_tf_alt_mask;
                 combat_cards = res.combat_cards;
@@ -3946,7 +3912,7 @@ impl StepState {
                 };
                 fixes.push(Fix::Move { cell: f, k });
             }
-            let plans = enumerate_combat_pareto(&self.base, &fixes, self.allow_exile);
+            let plans = enumerate_combat_pareto(&self.base, &fixes);
             if !plans.is_empty() {
                 let mut valid_plans: Vec<CombatSpellPlan> = Vec::with_capacity(plans.len());
                 let mut valid_extras: Vec<CombatPlanExtra> = Vec::with_capacity(plans.len());
@@ -4074,7 +4040,6 @@ impl StepState {
                 &self.spec,
                 &fated,
                 &moved,
-                self.allow_exile,
             );
             match sched_res {
                 TerrainCombatVerdict::Accept {
@@ -4097,9 +4062,7 @@ impl StepState {
                     if sched.needs_mana_well {
                         cspec.spells.use_mana_well = 1;
                     }
-                    if let Ok((st_after, _)) =
-                        realize_combat_with_cspell(&self.base, &cspec, self.allow_exile)
-                    {
+                    if let Ok((st_after, _)) = realize_combat_with_cspell(&self.base, &cspec) {
                         let st_post = if st_after.winner == 0 && st_after.phase == PHASE_ATTACK {
                             Minions::apply(&st_after, &MinionsMove::EndPhase)
                         } else {
@@ -4122,11 +4085,6 @@ impl StepState {
                     plan,
                     ..
                 } => {
-                    let exile_ok = self.allow_exile
-                        || !plan
-                            .actions
-                            .iter()
-                            .any(|m| matches!(m, MinionsMove::Exile { .. }));
                     let early_end = plan.won
                         || plan.end.winner != 0
                         || plan.end.scores != self.base.scores
@@ -4139,10 +4097,7 @@ impl StepState {
                     }
                     let spec_ok =
                         early_end || sat_verify(&self.base, &norm_spec, &plan.actions).is_ok();
-                    if exile_ok
-                        && spec_ok
-                        && verify_actions_legal(&self.base, &plan.actions)
-                    {
+                    if spec_ok && verify_actions_legal(&self.base, &plan.actions) {
                         if let Some(ext) =
                             extract_combat_plan_spends(&self.base, &plan.actions, false)
                         {
@@ -4169,7 +4124,7 @@ impl StepState {
                         }
                     }
                     if post_opt.is_none() {
-                        post_opt = attack_part_exile(&self.base, &self.spec, self.allow_exile);
+                        post_opt = attack_part(&self.base, &self.spec);
                     }
                 }
                 _ => return false,
@@ -4181,9 +4136,7 @@ impl StepState {
             let (combat_mask, ccd, staying_enemies, has_necro_kill) =
                 combat_core_masks(&self.base, &self.spec);
             let nc_friends = side_bb(&self.base, 0) & !combat_mask;
-            let nc_has_disallowed_exile = !self.allow_exile
-                && byte_mask(&self.spec.moves, MOVE_EXILE, MOVE_EXILE) & nc_friends != 0;
-            if !has_necro_kill && nc_friends != 0 && !nc_has_disallowed_exile {
+            if !has_necro_kill && nc_friends != 0 {
                 let mut fc_spec = self.spec;
                 fc_spec.spawns = [0; NUM_CELLS];
                 for f in cells(nc_friends) {
@@ -4193,7 +4146,6 @@ impl StepState {
                 let base_ptr = Arc::as_ptr(&self.base) as usize;
                 let mut h = key_hasher();
                 base_key.hash(&mut h);
-                self.allow_exile.hash(&mut h);
                 combat_mask.hash(&mut h);
                 fc_spec.targets.hash(&mut h);
                 fc_spec.moves.hash(&mut h);
@@ -4226,7 +4178,6 @@ impl StepState {
                         .filter(|e| {
                             e.base_ptr == base_ptr
                                 && e.base_key == base_key
-                                && e.allow_exile == self.allow_exile
                                 && e.combat_mask == combat_mask
                                 && e.fc_targets == fc_spec.targets
                                 && e.fc_moves == fc_spec.moves
@@ -4244,9 +4195,7 @@ impl StepState {
                         })
                 });
                 if post_opt.is_none() {
-                    if let Some(fc_post) =
-                        attack_part_exile(&self.base, &fc_spec, self.allow_exile)
-                    {
+                    if let Some(fc_post) = attack_part(&self.base, &fc_spec) {
                         if fc_post.winner == 0
                             && fc_post.side == 0
                             && fc_post.phase == PHASE_SPAWN
@@ -4280,7 +4229,6 @@ impl StepState {
                                 c[slot] = Some(FcPostEntry {
                                     base_ptr,
                                     base_key,
-                                    allow_exile: self.allow_exile,
                                     combat_mask,
                                     fc_targets: fc_spec.targets,
                                     fc_moves: fc_spec.moves,
@@ -4297,9 +4245,7 @@ impl StepState {
             Some(p) => p,
             None => {
                 if self.base.spells_enabled && has_disp_spells(&self.base) {
-                    if let Ok((s_cs, acts)) =
-                        attack_part_combat_only(&self.base, &self.spec, self.allow_exile)
-                    {
+                    if let Ok((s_cs, acts)) = attack_part_combat_only(&self.base, &self.spec) {
                         if let Some(ext) = extract_combat_plan_spends(&self.base, &acts, false) {
                             combat_cards = ext.combat_cards;
                             combat_repeat_spent = ext.repeat_spent;
@@ -4333,7 +4279,7 @@ impl StepState {
                         return false;
                     }
                 } else {
-                    match attack_part_exile(&self.base, &self.spec, self.allow_exile) {
+                    match attack_part(&self.base, &self.spec) {
                         Some(p) => p,
                         None => return false,
                     }
@@ -4661,7 +4607,6 @@ impl StepState {
     ) -> (Vec<u8>, Vec<TurnSpec>) {
         let (o, w) = self.compute_options_sparse_at(
             None,
-            self.allow_exile,
             oracle,
             same,
             cell_independent_spawns,
@@ -4673,7 +4618,6 @@ impl StepState {
     fn compute_options_sparse_at(
         &self,
         cur_cell: Option<u8>,
-        allow_exile: bool,
         oracle: Option<Oracle>,
         mut same: Option<&mut SparseOut>,
         cell_independent_spawns: bool,
@@ -4734,11 +4678,11 @@ impl StepState {
             | Stage::CombatSpells => (OptList::new(), Vec::new()),
             Stage::Fates => {
                 let e = cur_cell.unwrap_or_else(|| self.enemies[self.idx]);
-                self.fate_options_at(e, allow_exile, wit, oracle, same, node_ctx)
+                self.fate_options_at(e, wit, oracle, same, node_ctx)
             }
             Stage::Moves => {
                 let c = cur_cell.unwrap_or_else(|| self.friends[self.idx]);
-                self.move_options_sparse_at(c, allow_exile, wit, oracle, same, node_ctx)
+                self.move_options_sparse_at(c, wit, oracle, same, node_ctx)
             }
             Stage::Spawns => {
                 let o = if cell_independent_spawns {
@@ -4816,34 +4760,20 @@ impl StepState {
 
     /// `self.with_next(h).compute_options_sparse(oracle, same)` directly on `&self` without cloning
     /// or swapping `enemies`/`friends`/`spawn_cells`, returning stack-allocated [`OptList`].
-    #[cfg(test)]
     pub(crate) fn options_of_in_place(
         &self,
         h: u8,
         oracle: Option<Oracle>,
         same: Option<&mut SparseOut>,
     ) -> (OptList, Vec<TurnSpec>) {
-        self.options_of_in_place_exile(h, self.allow_exile, oracle, same)
+        self.options_of_in_place_ctx(h, oracle, same, None)
     }
 
-    /// Like [`Self::options_of_in_place`] with an explicit `allow_exile` override (eliminates
-    /// [`Self::scratch`] copies in `lattice.rs`).
-    pub(crate) fn options_of_in_place_exile(
-        &self,
-        h: u8,
-        allow_exile: bool,
-        oracle: Option<Oracle>,
-        same: Option<&mut SparseOut>,
-    ) -> (OptList, Vec<TurnSpec>) {
-        self.options_of_in_place_ctx(h, allow_exile, oracle, same, None)
-    }
-
-    /// Like [`Self::options_of_in_place_exile`], sharing a per-node [`NodeOptCtx`] across all
+    /// Like [`Self::options_of_in_place`], sharing a per-node [`NodeOptCtx`] across all
     /// undecided variables at the node (`NodeMoveDisproveCtx` / `FateTryCtx` / cached `ictx`).
     pub(crate) fn options_of_in_place_ctx(
         &self,
         h: u8,
-        allow_exile: bool,
         oracle: Option<Oracle>,
         same: Option<&mut SparseOut>,
         node_ctx: Option<&mut NodeOptCtx>,
@@ -4870,7 +4800,7 @@ impl StepState {
             | Stage::PostCombatBoard
             | Stage::CombatSpells => None,
         };
-        self.compute_options_sparse_at(cur, allow_exile, oracle, same, false, node_ctx)
+        self.compute_options_sparse_at(cur, oracle, same, false, node_ctx)
     }
 
     /// `self.with_next(h).compute_options_with(oracle)` in place without swapping lists;
@@ -4884,7 +4814,7 @@ impl StepState {
     ) -> (Vec<u8>, Vec<TurnSpec>) {
         self.ensure_turn_lists();
         self.ensure_ictx_cached();
-        let (o, w) = self.options_of_in_place_exile(h, self.allow_exile, oracle, same);
+        let (o, w) = self.options_of_in_place(h, oracle, same);
         (o.to_vec(), w)
     }
 
@@ -5173,7 +5103,6 @@ impl StepState {
         StepState {
             base: self.base.clone(),
             flipped: self.flipped,
-            allow_exile: self.allow_exile,
             lists_ready: self.lists_ready,
             invalid: self.invalid,
             root_turn: self.root_turn,
@@ -5250,7 +5179,6 @@ impl StepState {
                 &self.enemies[..n_fated],
                 moved,
                 open_enemies,
-                self.allow_exile,
                 clearable_masks,
             ) {
                 set_refute_core(core);
@@ -5260,13 +5188,7 @@ impl StepState {
         }
         if legal_on() || clearable_masks > 1 || spell_assist {
             if clearable_masks > 1 {
-                match combat_check_exile(
-                    &self.base,
-                    &self.spec,
-                    &self.enemies[..n_fated],
-                    moved,
-                    self.allow_exile,
-                ) {
+                match combat_check(&self.base, &self.spec, &self.enemies[..n_fated], moved) {
                     Some(Ok((w, path))) => {
                         exact_cache_put(&self.base, &w, &path);
                         tally_add(TALLY_LAZY + 1, 1);
@@ -5279,13 +5201,7 @@ impl StepState {
                     _ => {}
                 }
             } else {
-                match check_exile_with_end(
-                    &self.base,
-                    &self.spec,
-                    &self.enemies[..n_fated],
-                    moved,
-                    self.allow_exile,
-                ) {
+                match check_with_end(&self.base, &self.spec, &self.enemies[..n_fated], moved) {
                     Some(Ok((w, path, end_opt))) => {
                         exact_cache_put(&self.base, &w, &path);
                         tally_add(TALLY_LAZY + 1, 1);
@@ -5308,14 +5224,7 @@ impl StepState {
             Exact::Unknown
         } else {
             let t0 = Instant::now();
-            let res = exact_realize_exile(
-                &self.base,
-                &self.spec,
-                decided,
-                fated,
-                exact_budget(),
-                self.allow_exile,
-            );
+            let res = exact_realize(&self.base, &self.spec, decided, fated, exact_budget());
             exact_site(usize::from(self.stage != Stage::Fates), t0);
             res
         };
@@ -5331,13 +5240,9 @@ impl StepState {
                     } else {
                         &[]
                     };
-                    if let Some(Ok((w, path, end_opt))) = check_exile_with_end(
-                        &self.base,
-                        &self.spec,
-                        &self.enemies[..n_fated],
-                        moved,
-                        self.allow_exile,
-                    ) {
+                    if let Some(Ok((w, path, end_opt))) =
+                        check_with_end(&self.base, &self.spec, &self.enemies[..n_fated], moved)
+                    {
                         exact_cache_put(&self.base, &w, &path);
                         tally_add(TALLY_LAZY + 1, 1);
                         return Some((w, end_opt));
@@ -5393,7 +5298,7 @@ impl StepState {
                             }
                         }
                         let (sat_res, disp_exhausted) =
-                            spell_combat_complete_with_disp(&self.base, &fixes, self.allow_exile);
+                            spell_combat_complete_with_disp(&self.base, &fixes);
                         match sat_res {
                             SatResult::Witness(w, order) => {
                                 if sat_verify(&self.base, &w, &order).is_ok() {
@@ -5418,7 +5323,6 @@ impl StepState {
                                         &self.spec,
                                         &self.enemies[..n_fated],
                                         moved,
-                                        self.allow_exile,
                                     )
                                 {
                                     undec_bucket = 0;
@@ -5447,7 +5351,6 @@ impl StepState {
                                             &fixes,
                                             &self.enemies[..n_fated],
                                             &self.spec,
-                                            self.allow_exile,
                                         ) {
                                             set_refute_core(sound_core);
                                         }
@@ -5468,20 +5371,11 @@ impl StepState {
                                                 &self.spec,
                                                 &self.enemies[..n_fated],
                                                 moved,
-                                                self.allow_exile,
                                             );
                                         let (res_rel, rel_disp_ex) = if relaxed_disp_clear {
-                                            spell_combat_complete_with_disp(
-                                                &s_relaxed,
-                                                &fixes,
-                                                self.allow_exile,
-                                            )
+                                            spell_combat_complete_with_disp(&s_relaxed, &fixes)
                                         } else if direct_spell_dp_enabled() {
-                                            match try_solve_direct(
-                                                &s_relaxed,
-                                                &fixes,
-                                                self.allow_exile,
-                                            ) {
+                                            match try_solve_direct(&s_relaxed, &fixes) {
                                                 DirectResult::Refuted(core) => {
                                                     (SatResult::Refuted(core), true)
                                                 }
@@ -5511,7 +5405,6 @@ impl StepState {
                                                             &fixes,
                                                             &self.enemies[..n_fated],
                                                             &self.spec,
-                                                            self.allow_exile,
                                                         )
                                                     {
                                                         set_refute_core(sound_core);
@@ -5586,7 +5479,6 @@ impl StepState {
     pub fn assign_light(&mut self, src: &StepState) {
         self.base.clone_from(&src.base);
         self.flipped = src.flipped;
-        self.allow_exile = src.allow_exile;
         self.lists_ready = src.lists_ready;
         self.invalid = src.invalid;
         self.root_turn = src.root_turn;
@@ -5665,7 +5557,6 @@ impl StepState {
         let StepState {
             base: _,
             flipped: _,
-            allow_exile: _,
             lists_ready: _,
             invalid: _,
             root_turn: _,
@@ -5693,7 +5584,6 @@ impl StepState {
         unsafe {
             addr_of_mut!((*p).base).write(self.base.clone());
             addr_of_mut!((*p).flipped).write(self.flipped);
-            addr_of_mut!((*p).allow_exile).write(self.allow_exile);
             addr_of_mut!((*p).lists_ready).write(self.lists_ready);
             addr_of_mut!((*p).invalid).write(self.invalid);
             addr_of_mut!((*p).root_turn).write(self.root_turn);
@@ -5751,7 +5641,6 @@ impl StepState {
         StepState {
             base: self.base.clone(),
             flipped: self.flipped,
-            allow_exile: self.allow_exile,
             lists_ready: self.lists_ready,
             invalid: self.invalid,
             root_turn: self.root_turn,
@@ -5822,7 +5711,7 @@ impl StepState {
                         .piece_at(e)
                         .is_some_and(|(sd, u)| self.base.stats_for(sd, u).necromancer)
                 {
-                    if let Some(post) = attack_part_exile(&self.base, &self.witness, self.allow_exile) {
+                    if let Some(post) = attack_part(&self.base, &self.witness) {
                         if post.winner != 0 {
                             let real = if self.flipped { post.rotated() } else { post };
                             let done = self.witness;
@@ -7344,8 +7233,7 @@ impl StepState {
             }
 
             let has_existing = w_cnt[ti] > 0;
-            let blink_reinf =
-                has_existing && ctx.allow_spawn && ctx.allow_exile && has_blink_t[ti];
+            let blink_reinf = has_existing && ctx.allow_spawn && has_blink_t[ti];
             let can_norm_spawn_t = ctx.allow_spawn
                 && (blink_reinf
                     || slot.is_some_and(|sl| {
@@ -9829,7 +9717,7 @@ impl StepState {
     /// Debug: describe why this state has no options.
     pub fn debug_dead(&self) -> String {
         let w_ok = self.stage == Stage::Moves
-            && attack_part_exile(&self.base, &self.witness, self.allow_exile).is_some();
+            && attack_part(&self.base, &self.witness).is_some();
         let mism = self.friends[..self.idx.min(self.friends.len())]
             .iter()
             .filter(|&&f| self.spec.moves[f as usize] != self.witness.moves[f as usize])
@@ -9885,7 +9773,6 @@ impl StepState {
     fn fate_options(&self, wit: &TurnSpec, oracle: Option<Oracle>) -> (Vec<u8>, Vec<TurnSpec>) {
         let (o, w) = self.fate_options_at(
             self.enemies[self.idx],
-            self.allow_exile,
             wit,
             oracle,
             None,
@@ -9902,7 +9789,6 @@ impl StepState {
     fn verify_complete_combat_spec(
         &self,
         spec: &TurnSpec,
-        allow_exile: bool,
         for_pcb: bool,
     ) -> Option<TurnSpec> {
         let (combat_mask, _, _, _) = if for_pcb {
@@ -9918,9 +9804,6 @@ impl StepState {
             for f in cells(side_bb(&self.base, 0) & !combat_mask) {
                 fc_spec.moves[f as usize] = 0;
             }
-        }
-        if !allow_exile && fc_spec.moves.iter().any(|&k| k == MOVE_EXILE) {
-            return None;
         }
         let has_spells = has_spell_combat_assist(&self.base);
         let has_w5_trigger = self.base.has_any_enemy_w5_trigger();
@@ -9940,7 +9823,6 @@ impl StepState {
                 &fc_spec,
                 &dec_buf[..n_dec],
                 0,
-                allow_exile,
                 clearable_masks,
             ) {
                 return None;
@@ -9950,7 +9832,7 @@ impl StepState {
         // 1. Fast pure-unit realization (~2 us, ZERO SAT / ZERO Pareto).
         if !has_w5_trigger {
             if for_pcb {
-                if attack_part_combat_only_fast(&self.base, &fc_spec, allow_exile).is_ok() {
+                if attack_part_combat_only_fast(&self.base, &fc_spec).is_ok() {
                     return Some(fc_spec);
                 }
             } else if attack_part_fast(&self.base, &fc_spec).is_some() {
@@ -9999,9 +9881,9 @@ impl StepState {
                 fixes.push(Fix::Move { cell: f, k });
             }
             let (sat_res, disp_ex) = if has_spells {
-                spell_combat_complete_with_disp(&self.base, &fixes, allow_exile)
+                spell_combat_complete_with_disp(&self.base, &fixes)
             } else if self.base.spells_enabled && direct_spell_dp_enabled() {
-                match try_solve_direct(&self.base, &fixes, allow_exile) {
+                match try_solve_direct(&self.base, &fixes) {
                     DirectResult::Witness(w, order) => (SatResult::Witness(w, order), false),
                     DirectResult::Refuted(core) => {
                         if verify_direct_refute_on() {
@@ -10009,17 +9891,14 @@ impl StepState {
                                 "verify_complete_combat_spec",
                                 &self.base,
                                 &fixes,
-                                allow_exile,
                             );
                         }
                         (SatResult::Refuted(core), true)
                     }
-                    DirectResult::EscalateToSat => {
-                        (pure_sat_complete(&self.base, &fixes, allow_exile), false)
-                    }
+                    DirectResult::EscalateToSat => (pure_sat_complete(&self.base, &fixes), false),
                 }
             } else {
-                (pure_sat_complete(&self.base, &fixes, allow_exile), false)
+                (pure_sat_complete(&self.base, &fixes), false)
             };
             match sat_res {
                 SatResult::Witness(w, order) => {
@@ -10037,31 +9916,28 @@ impl StepState {
 
         // 3. Complete non-Pareto fallback:
         //    - If SAT proved UNSAT on a non-necro-kill query, only `disp_tier3_search` (via
-        //      `legal_check_exile`, gated on `!sat_disp_exhausted && disp_tier2_may_help_spec`)
+        //      `legal_check`, gated on `!sat_disp_exhausted && disp_tier2_may_help_spec`)
         //      or fast pure-unit replay under `has_w5_trigger` can add extra realizations beyond
         //      `TurnSat`.
         //    - Otherwise (`!sat_refuted || enemy_necro_kill`), run full non-Pareto fallback.
         if sat_refuted && !enemy_necro_kill {
-            if has_w5_trigger && attack_part_combat_only_fast(&self.base, &fc_spec, allow_exile).is_ok()
-            {
+            if has_w5_trigger && attack_part_combat_only_fast(&self.base, &fc_spec).is_ok() {
                 return Some(fc_spec);
             }
             if !sat_disp_exhausted && has_disp_spells(&self.base) {
                 let fated: Vec<u8> = cells(enemies_bb).collect();
                 let moved: Vec<u8> = cells(friends_bb).collect();
-                if disp_tier2_may_help_spec(&self.base, &fc_spec, &fated, &moved, allow_exile) {
-                    if let Some(Ok((w, _))) =
-                        legal_check_exile(&self.base, &fc_spec, &fated, &moved, allow_exile)
-                    {
+                if disp_tier2_may_help_spec(&self.base, &fc_spec, &fated, &moved) {
+                    if let Some(Ok((w, _))) = legal_check(&self.base, &fc_spec, &fated, &moved) {
                         return Some(w);
                     }
                 }
             }
         } else if for_pcb {
-            if attack_part_combat_only_no_spell_sat(&self.base, &fc_spec, allow_exile).is_ok() {
+            if attack_part_combat_only_no_spell_sat(&self.base, &fc_spec).is_ok() {
                 return Some(fc_spec);
             }
-        } else if attack_part_exile(&self.base, &fc_spec, allow_exile).is_some() {
+        } else if attack_part(&self.base, &fc_spec).is_some() {
             return Some(fc_spec);
         }
 
@@ -10080,7 +9956,6 @@ impl StepState {
                     &fc_spec,
                     &fated,
                     &moved,
-                    allow_exile,
                 ),
                 TerrainCombatVerdict::Accept {
                     schedule: Some(_),
@@ -10097,7 +9972,6 @@ impl StepState {
     fn fate_options_at(
         &self,
         e: u8,
-        allow_exile: bool,
         wit: &TurnSpec,
         oracle: Option<Oracle>,
         same: Option<&mut SparseOut>,
@@ -10233,7 +10107,7 @@ impl StepState {
                     self.friends.is_empty()
                 };
             if will_finish_combat {
-                if let Some(w) = self.verify_complete_combat_spec(&spec, allow_exile, use_pcb) {
+                if let Some(w) = self.verify_complete_combat_spec(&spec, use_pcb) {
                     out.push(v);
                     ws.push(w);
                     lg.add(v, CL_EXACT_OK);
@@ -10247,14 +10121,7 @@ impl StepState {
                 .fold(0, |b, &x| b | bit(x))
                 & !bit(e);
             if (spell_assist || clearable_masks > 1)
-                && !spell_hall_feasible_spec(
-                    &self.base,
-                    &spec,
-                    &[],
-                    open,
-                    allow_exile,
-                    clearable_masks,
-                )
+                && !spell_hall_feasible_spec(&self.base, &spec, &[], open, clearable_masks)
             {
                 lg.add(v, CL_RELAXED);
                 continue;
@@ -10266,8 +10133,7 @@ impl StepState {
                 continue;
             }
             if fate_disprove_on() && !t_st.necromancer && clearable_masks <= 1 && !spell_assist {
-                if disprove_spec_exile(&self.base, &spec, fated_slice, &[], allow_exile).is_some()
-                {
+                if disprove_spec(&self.base, &spec, fated_slice, &[]).is_some() {
                     lg.add(v, CL_RELAXED);
                     continue;
                 }
@@ -10283,7 +10149,7 @@ impl StepState {
             // relaxed-infeasible candidates skip `attack_part_fast` completely.
             if clearable_masks <= 1
                 && !spell_assist
-                && !relaxed_feasible_exile(&self.base, &spec, &[], open, allow_exile)
+                && !relaxed_feasible(&self.base, &spec, &[], open)
             {
                 lg.add(v, CL_RELAXED);
                 continue; // necessary even with the unfated enemies removable
@@ -10302,10 +10168,10 @@ impl StepState {
                 continue;
             }
             // (2026-11-12) the polynomial three-verdict decision (`STEPS_LEGAL=1`) in place of the searches below;
-            // undecided falls through to them. Always consult `legal_check_exile` for necromancer kills when
+            // undecided falls through to them. Always consult `legal_check` for necromancer kills when
             // `legal_on()` so winning turns are resolved directly instead of hitting `Exact::Unknown`.
             if legal_eager() || (legal_on() && t_st.necromancer && v == TARGET_KILL) {
-                match combat_check_exile(&self.base, &spec, fated_slice, &[], allow_exile) {
+                match combat_check(&self.base, &spec, fated_slice, &[]) {
                     Some(Ok((w, path))) => {
                         exact_cache_put(&self.base, &w, &path);
                         out.push(v);
@@ -10329,9 +10195,9 @@ impl StepState {
             if !(skip_build() && lazy_witness() && !t_st.necromancer)
                 && clearable_masks <= 1
                 && !spell_assist
-                && relaxed_feasible_exile(&self.base, &spec, &[], 0, allow_exile)
+                && relaxed_feasible(&self.base, &spec, &[], 0)
             {
-                if let Some(w) = build_witness_exile(&self.base, &spec, &[], allow_exile) {
+                if let Some(w) = build_witness(&self.base, &spec, &[]) {
                     out.push(v);
                     ws.push(w);
                     lg.add(v, CL_BUILT);
@@ -10350,14 +10216,7 @@ impl StepState {
                 .iter()
                 .fold(bit(e), |b, &x| b | bit(x));
             let t0 = Instant::now();
-            let r = exact_realize_exile(
-                &self.base,
-                &spec,
-                0,
-                fated,
-                exact_budget(),
-                allow_exile,
-            );
+            let r = exact_realize(&self.base, &spec, 0, fated, exact_budget());
             exact_site(0, t0);
             match r {
                 Exact::Found(w, _) => {
@@ -10369,7 +10228,7 @@ impl StepState {
                 Exact::Unknown => {
                     let mut handled = false;
                     if !legal_eager() && !(legal_on() && t_st.necromancer && v == TARGET_KILL) {
-                        match combat_check_exile(&self.base, &spec, fated_slice, &[], allow_exile) {
+                        match combat_check(&self.base, &spec, fated_slice, &[]) {
                             Some(Ok((w, path))) => {
                                 exact_cache_put(&self.base, &w, &path);
                                 out.push(v);
@@ -10393,7 +10252,7 @@ impl StepState {
                             });
                         }
                         let (sat_res, disp_exhausted) =
-                            spell_combat_complete_with_disp(&self.base, &fixes, allow_exile);
+                            spell_combat_complete_with_disp(&self.base, &fixes);
                         match sat_res {
                             SatResult::Witness(w, order)
                                 if sat_verify(&self.base, &w, &order).is_ok() =>
@@ -10420,7 +10279,6 @@ impl StepState {
                                             &spec,
                                             fated_slice,
                                             &[],
-                                            allow_exile,
                                         )) =>
                             {
                                 let (clearable_union, rel_clearable) = if clearable_masks <= 1 {
@@ -10456,26 +10314,17 @@ impl StepState {
                                                 &spec,
                                                 fated_slice,
                                                 &[],
-                                                allow_exile,
                                             );
                                         if relaxed_disp_clear {
                                             matches!(
-                                                spell_combat_complete_with_disp(
-                                                    &s_relaxed,
-                                                    &fixes,
-                                                    allow_exile,
-                                                )
-                                                .0,
+                                                spell_combat_complete_with_disp(&s_relaxed, &fixes)
+                                                    .0,
                                                 SatResult::Refuted(_)
                                             )
                                         } else {
                                             direct_spell_dp_enabled()
                                                 && matches!(
-                                                    try_solve_direct(
-                                                        &s_relaxed,
-                                                        &fixes,
-                                                        allow_exile,
-                                                    ),
+                                                    try_solve_direct(&s_relaxed, &fixes),
                                                     DirectResult::Refuted(_)
                                                 )
                                         }
@@ -10972,15 +10821,14 @@ impl StepState {
         undecided_bb: Bb,
         same: Option<&mut SparseOut>,
     ) -> Option<(Vec<u8>, Vec<TurnSpec>)> {
-        self.noncombat_move_options_opt(c, self.allow_exile, committed_dests, undecided_bb, same)
+        self.noncombat_move_options_opt(c, committed_dests, undecided_bb, same)
             .map(|(o, w)| (o.to_vec(), w))
     }
 
-    /// Stack-[`OptList`] variant of [`Self::noncombat_move_options`] with explicit `allow_exile`.
+    /// Stack-[`OptList`] variant of [`Self::noncombat_move_options`].
     pub(crate) fn noncombat_move_options_opt(
         &self,
         c: u8,
-        allow_exile: bool,
         committed_dests: Bb,
         undecided_bb: Bb,
         same: Option<&mut SparseOut>,
@@ -11064,7 +10912,7 @@ impl StepState {
                 km |= 1u64 << o;
             }
         }
-        let cap = km.count_ones() as usize + usize::from(allow_exile && !st.necromancer);
+        let cap = km.count_ones() as usize + usize::from(!st.necromancer);
         let mut out = OptList::new();
         let mut ws = wit_vec(if own_is_null && sm.is_some() { 0 } else { cap });
         while km != 0 {
@@ -11090,7 +10938,7 @@ impl StepState {
                 let _ = self.base.piece_at(d).expect("uncommitted friend");
                 let stw = self.base.post_fates_move_stats_at(d, staying_enemies);
                 if !self.base.can_move_piece(d) {
-                    if allow_exile && !stw.necromancer {
+                    if !stw.necromancer {
                         let mut w2 = get_wit_null(&mut wit_null_cache);
                         w2.moves[c as usize] = k;
                         w2.moves[d as usize] = MOVE_EXILE;
@@ -11127,8 +10975,8 @@ impl StepState {
                     }
                 }
                 // `w` can only vacate into another uncommitted unit (>=3-unit chain):
-                // if exile is allowed and `w` is not our necromancer, exiling `w` vacates `d` in O(1).
-                if allow_exile && !stw.necromancer {
+                // if `w` is not our necromancer, exiling `w` vacates `d` in O(1).
+                if !stw.necromancer {
                     let mut w2 = get_wit_null(&mut wit_null_cache);
                     w2.moves[c as usize] = k;
                     w2.moves[d as usize] = MOVE_EXILE;
@@ -11140,7 +10988,7 @@ impl StepState {
             }
         }
         // Theorem 1 (Exile monotonicity): non-necromancer minions can always exile in O(1).
-        if allow_exile && !st.necromancer {
+        if !st.necromancer {
             let idx = out.len();
             out.push(MOVE_EXILE);
             if own_is_null {
@@ -11166,7 +11014,6 @@ impl StepState {
     fn move_options(&self, wit: &TurnSpec, oracle: Option<Oracle>) -> (Vec<u8>, Vec<TurnSpec>) {
         let (o, w) = self.move_options_sparse_at(
             self.friends[self.idx],
-            self.allow_exile,
             wit,
             oracle,
             None,
@@ -11178,7 +11025,6 @@ impl StepState {
     fn move_options_sparse_at(
         &self,
         c: u8,
-        allow_exile: bool,
         wit: &TurnSpec,
         oracle: Option<Oracle>,
         same: Option<&mut SparseOut>,
@@ -11240,7 +11086,7 @@ impl StepState {
         };
         // (2026-11-15) at most one option per reachable hex: stack OptList (zero heap alloc for `out`);
         // when `sm.is_some()` nearly all witnesses go via `SAME_WIT`/`EDITS`, so avoid reserving `cap * 300` bytes.
-        let cap = reach.count_ones() as usize + usize::from(allow_exile && !st.necromancer);
+        let cap = reach.count_ones() as usize + usize::from(!st.necromancer);
         // option indices fit the mask (at most one per move choice)
         let mut sm = same.filter(|_| N_MOVE_CHOICES <= 64);
         let mut out = OptList::new();
@@ -11359,12 +11205,10 @@ impl StepState {
                 km |= 1u64 << o;
             }
         }
-        if own_ok
-            && ((wk == MOVE_EXILE && allow_exile) || move_dest_opt(c as usize, wk).is_some())
-        {
+        if own_ok && (wk == MOVE_EXILE || move_dest_opt(c as usize, wk).is_some()) {
             km |= 1u64 << wk;
         }
-        if allow_exile && !st.necromancer {
+        if !st.necromancer {
             km |= 1u64 << MOVE_EXILE;
         }
         lg.mark();
@@ -11433,9 +11277,7 @@ impl StepState {
                 } else {
                     let spec = spec_cand;
                     if will_finish {
-                        if let Some(w) =
-                            self.verify_complete_combat_spec(&spec, allow_exile, use_pcb)
-                        {
+                        if let Some(w) = self.verify_complete_combat_spec(&spec, use_pcb) {
                             out.push(MOVE_EXILE);
                             ws.push(w);
                             lg.add(k, CL_LAST_OK);
@@ -11450,7 +11292,6 @@ impl StepState {
                                     &self.spec,
                                     &self.friends[..self.idx],
                                     c,
-                                    allow_exile,
                                     clearable_masks,
                                 )
                             })
@@ -11471,7 +11312,6 @@ impl StepState {
                                 &self.enemies,
                                 &self.friends[..self.idx],
                                 c,
-                                allow_exile,
                                 MOVE_EXILE,
                                 km != 0,
                             )
@@ -11583,7 +11423,7 @@ impl StepState {
                     match &mut sm {
                         // (2026-11-16) sparse: the witness as its edits of the own one (the swapped own witness
                         // when that is all they are), not built
-                        Some(m) => match move_try_edits_exile(
+                        Some(m) => match move_try_edits(
                             &self.base,
                             wit,
                             end,
@@ -11593,7 +11433,6 @@ impl StepState {
                             fast_t,
                             raw_t,
                             &mut base_t,
-                            allow_exile,
                         ) {
                             None => false,
                             Some(e) => {
@@ -11612,7 +11451,7 @@ impl StepState {
                             }
                         },
                         None => {
-                            let ok = move_try_into_exile(
+                            let ok = move_try_into(
                                 &self.base,
                                 wit,
                                 end,
@@ -11622,7 +11461,6 @@ impl StepState {
                                 fast_t,
                                 raw_t,
                                 &mut base_t,
-                                allow_exile,
                                 &mut ws,
                             );
                             if ok {
@@ -11632,7 +11470,7 @@ impl StepState {
                         }
                     }
                 } else {
-                    match move_try_exile(&self.base, wit, end, c, k, decided, allow_exile) {
+                    match move_try(&self.base, wit, end, c, k, decided) {
                         Some((w2, e2)) => {
                             ctx_record(&self.base, &w2, e2);
                             ws.push(w2);
@@ -11652,7 +11490,7 @@ impl StepState {
             tally_add(TALLY_COMBAT + 4 + combat, 1);
             let spec = spec_cand;
             if will_finish {
-                if let Some(w) = self.verify_complete_combat_spec(&spec, allow_exile, use_pcb) {
+                if let Some(w) = self.verify_complete_combat_spec(&spec, use_pcb) {
                     out.push(k);
                     ws.push(w);
                     lg.add(k, CL_LAST_OK);
@@ -11668,7 +11506,6 @@ impl StepState {
                         &self.spec,
                         &self.friends[..self.idx],
                         c,
-                        allow_exile,
                         clearable_masks,
                     )
                 });
@@ -11686,12 +11523,11 @@ impl StepState {
                 continue;
             }
             if legal_dis_on() && clearable_masks <= 1 && !spell_assist {
-                // Fast-skip `disprove_spec_exile` when `allow_exile` guarantees feasibility of `c -> d`
+                // Fast-skip `disprove_spec` when exile guarantees feasibility of `c -> d`
                 // from the parent witness `wit`: `c` cannot reach any enemy removal ring (`combat == 1`),
                 // `d` is not a decided friend's origin, and either `removal == 0` (with our Necromancer safe)
                 // or `k != 0` onto a turn-start empty hex not holding our undecided Necromancer.
                 let skip_disprove = !disable_fast_move
-                    && allow_exile
                     && own_ok
                     && combat == 1
                     && !has(decided, d)
@@ -11729,7 +11565,6 @@ impl StepState {
                             &self.enemies,
                             &self.friends[..self.idx],
                             c,
-                            allow_exile,
                             k,
                             km != 0,
                         )
@@ -11755,7 +11590,6 @@ impl StepState {
                         &self.spec,
                         &self.friends[..self.idx],
                         c,
-                        allow_exile,
                     )
                 });
                 if let Some(rctx) = rctx_opt.as_ref() {
@@ -11808,7 +11642,7 @@ impl StepState {
                 }
             }
             if legal_eager() {
-                match combat_check_exile(&self.base, &spec, &self.enemies, dec, allow_exile) {
+                match combat_check(&self.base, &spec, &self.enemies, dec) {
                     Some(Ok((w, path))) => {
                         exact_cache_put(&self.base, &w, &path);
                         out.push(k);
@@ -11835,7 +11669,7 @@ impl StepState {
             if !(skip_build() && lazy_witness())
                 && self.movers_completable(&spec, self.claimed | bit(d), c, k)
             {
-                if let Some(w) = build_witness_exile(&self.base, &spec, dec, allow_exile) {
+                if let Some(w) = build_witness(&self.base, &spec, dec) {
                     out.push(k);
                     ws.push(w);
                     lg.add(k, CL_BUILT);
@@ -11851,14 +11685,7 @@ impl StepState {
             let decided_bb = dec.iter().fold(0, |b, &x| b | bit(x));
             let fated = side_bb(&self.base, 1);
             let t0 = Instant::now();
-            let r = exact_realize_exile(
-                &self.base,
-                &spec,
-                decided_bb,
-                fated,
-                exact_budget(),
-                allow_exile,
-            );
+            let r = exact_realize(&self.base, &spec, decided_bb, fated, exact_budget());
             exact_site(1, t0);
             match r {
                 Exact::Found(w, _) => {
@@ -11870,8 +11697,7 @@ impl StepState {
                 Exact::Unknown => {
                     let mut handled = false;
                     if !legal_eager() {
-                        match combat_check_exile(&self.base, &spec, &self.enemies, dec, allow_exile)
-                        {
+                        match combat_check(&self.base, &spec, &self.enemies, dec) {
                             Some(Ok((w, path))) => {
                                 exact_cache_put(&self.base, &w, &path);
                                 out.push(k);
@@ -12070,7 +11896,7 @@ impl StepState {
             let mut spec = self.spec;
             spec.moves[c as usize] = k;
             if last {
-                if attack_part_exile(&self.base, &spec, self.allow_exile).is_none() {
+                if attack_part(&self.base, &spec).is_none() {
                     r[4] += 1;
                 } else {
                     r[5] += 1;
@@ -12083,7 +11909,7 @@ impl StepState {
             }
             let mut dec: Vec<u8> = self.friends[..self.idx].to_vec();
             dec.push(c);
-            if !relaxed_feasible_exile(&self.base, &spec, &dec, 0, self.allow_exile) {
+            if !relaxed_feasible(&self.base, &spec, &dec, 0) {
                 r[2] += 1;
                 continue;
             }
@@ -12478,9 +12304,9 @@ impl StepState {
             _ => &self.friends,
         };
         if positional {
-            return relaxed_feasible_exile(&self.base, &self.spec, decided, open, self.allow_exile);
+            return relaxed_feasible(&self.base, &self.spec, decided, open);
         }
-        let atk = attackers_exile(&self.base, &self.spec, decided, 0, open, self.allow_exile);
+        let atk = attackers(&self.base, &self.spec, decided, 0, open);
         let Some(targets) = kill_targets(&self.base, &self.spec, &atk) else {
             return false;
         };
@@ -12768,19 +12594,11 @@ impl Flow {
 /// complete up to [`EXACT_BUDGET`]. Every realization the step tree commits
 /// to goes through here.
 pub fn attack_part(base: &MinionsState, spec: &TurnSpec) -> Option<MinionsState> {
-    attack_part_exile(base, spec, true)
-}
-
-pub fn attack_part_exile(
-    base: &MinionsState,
-    spec: &TurnSpec,
-    allow_exile: bool,
-) -> Option<MinionsState> {
     let _suspend = DeadlineSuspendGuard::suspend();
     if let Some(s) = attack_part_fast(base, spec) {
         return Some(s);
     }
-    let path = exact_complete_exile(base, spec, allow_exile)?;
+    let path = exact_complete(base, spec)?;
     let mut s = base.clone();
     for mv in &path {
         if matches!(mv, MinionsMove::EndPhase)
@@ -12901,7 +12719,7 @@ fn exact_cache_put(base: &MinionsState, spec: &TurnSpec, path: &[MinionsMove]) {
     m.insert(k, path.to_vec());
 }
 
-/// Escalated DP node cap for complete-declaration realization in [`exact_complete_exile`]
+/// Escalated DP node cap for complete-declaration realization in [`exact_complete`]
 /// before falling back to atomic DFS or `TurnSat`.
 const COMPLETE_DP_MAX_NODES: u32 = 32_768;
 
@@ -12930,11 +12748,7 @@ fn replay_verified_sat_order(
     base: &MinionsState,
     norm: &TurnSpec,
     order: &[MinionsMove],
-    allow_exile: bool,
 ) -> Option<Vec<MinionsMove>> {
-    if !allow_exile && order.iter().any(|m| matches!(m, MinionsMove::Exile { .. })) {
-        return None;
-    }
     if sat_verify(base, norm, order).is_err() {
         return None;
     }
@@ -12964,32 +12778,24 @@ fn replay_verified_sat_order(
     Some(path)
 }
 
-fn exact_complete_exile(
-    base: &MinionsState,
-    spec: &TurnSpec,
-    allow_exile: bool,
-) -> Option<Vec<MinionsMove>> {
+fn exact_complete(base: &MinionsState, spec: &TurnSpec) -> Option<Vec<MinionsMove>> {
     let _suspend = DeadlineSuspendGuard::suspend();
     let in_terrain = in_terrain_solve();
     if let Some(p) = exact_cache_get(base, spec) {
         let terrain_ok = !in_terrain || !path_has_terrain_op(&p);
-        let exile_ok = allow_exile || !p.iter().any(|m| matches!(m, MinionsMove::Exile { .. }));
-        if terrain_ok && exile_ok {
+        if terrain_ok {
             return Some(p);
         }
     }
     let mut sp = *spec;
     sp.spawns = [0; NUM_CELLS];
-    if !allow_exile && sp.moves.contains(&MOVE_EXILE) {
-        return None;
-    }
     let spell_assist = has_spell_combat_assist(base);
     let terrain_assist = !in_terrain && terrain_clear_masks(base) > 1;
     let spell_or_terrain_assist = spell_assist || terrain_assist;
     if legal_on() || spell_or_terrain_assist {
         let fated: Vec<u8> = cells(side_bb(base, 1)).collect();
         let moved: Vec<u8> = cells(side_bb(base, 0)).collect();
-        match combat_check_exile(base, &sp, &fated, &moved, allow_exile) {
+        match combat_check(base, &sp, &fated, &moved) {
             Some(Ok((_, path))) => {
                 exact_cache_put(base, spec, &path);
                 return Some(path);
@@ -13024,10 +12830,9 @@ fn exact_complete_exile(
                 norm.moves[f as usize] = k;
                 fixes.push(Fix::Move { cell: f, k });
             }
-            match try_solve_direct(base, &fixes, allow_exile) {
+            match try_solve_direct(base, &fixes) {
                 DirectResult::Witness(_, order) => {
-                    if let Some(path) = replay_verified_sat_order(base, &norm, &order, allow_exile)
-                    {
+                    if let Some(path) = replay_verified_sat_order(base, &norm, &order) {
                         exact_cache_put(base, spec, &path);
                         return Some(path);
                     }
@@ -13036,12 +12841,7 @@ fn exact_complete_exile(
                     if !terrain_assist && !has_sat_unencoded_midturn_state(base) =>
                 {
                     if verify_direct_refute_on() {
-                        verify_direct_refute_against_sat(
-                            "exact_complete_exile",
-                            base,
-                            &fixes,
-                            allow_exile,
-                        );
+                        verify_direct_refute_against_sat("exact_complete", base, &fixes);
                     }
                     return None;
                 }
@@ -13065,14 +12865,13 @@ fn exact_complete_exile(
         }
     }
     let t0 = Instant::now();
-    // Skip redundant 4096-node `dp_decide_log` inside `exact_realize_exile`: escalated DP above already ran.
-    let r = exact_realize_no_dp_exile(
+    // Skip redundant 4096-node `dp_decide_log` inside `exact_realize`: escalated DP above already ran.
+    let r = exact_realize_no_dp(
         base,
         &sp,
         side_bb(base, 0),
         side_bb(base, 1),
         exact_budget(),
-        allow_exile,
     );
     exact_site(2, t0);
     match r {
@@ -13082,9 +12881,7 @@ fn exact_complete_exile(
             if !legal_on() && !spell_or_terrain_assist {
                 let fated: Vec<u8> = cells(side_bb(base, 1)).collect();
                 let moved: Vec<u8> = cells(side_bb(base, 0)).collect();
-                if let Some(Ok((_, path))) =
-                    combat_check_exile(base, &sp, &fated, &moved, allow_exile)
-                {
+                if let Some(Ok((_, path))) = combat_check(base, &sp, &fated, &moved) {
                     exact_cache_put(base, spec, &path);
                     return Some(path);
                 }
@@ -13099,23 +12896,19 @@ fn exact_complete_exile(
                     return Some(log);
                 }
             }
-            sat_complete_fallback(base, &sp, allow_exile)
+            sat_complete_fallback(base, &sp)
         }
     }
 }
 
-/// Completeness backstop for [`exact_complete_exile`] on `Exact::Unknown`: invokes `TurnSat`
+/// Completeness backstop for [`exact_complete`] on `Exact::Unknown`: invokes `TurnSat`
 /// (bounded by `sat_conflicts()`, default 50k conflicts) to synthesize a verified legal
 /// attack-phase action path for a genuinely realizable complete declaration.
-fn sat_complete_fallback(
-    base: &MinionsState,
-    sp: &TurnSpec,
-    allow_exile: bool,
-) -> Option<Vec<MinionsMove>> {
+fn sat_complete_fallback(base: &MinionsState, sp: &TurnSpec) -> Option<Vec<MinionsMove>> {
     if !in_terrain_solve() && terrain_clear_masks(base) > 1 {
         let fated: Vec<u8> = cells(side_bb(base, 1)).collect();
         let moved: Vec<u8> = cells(side_bb(base, 0)).collect();
-        if let Some(Ok((_, path))) = combat_check_exile(base, sp, &fated, &moved, allow_exile) {
+        if let Some(Ok((_, path))) = combat_check(base, sp, &fated, &moved) {
             exact_cache_put(base, sp, &path);
             return Some(path);
         }
@@ -13144,21 +12937,16 @@ fn sat_complete_fallback(
     }
     let has_spells = has_spell_combat_assist(base);
     if !has_spells && base.spells_enabled && direct_spell_dp_enabled() {
-        match try_solve_direct(base, &fixes, allow_exile) {
+        match try_solve_direct(base, &fixes) {
             DirectResult::Witness(_, order) => {
-                if let Some(path) = replay_verified_sat_order(base, &norm, &order, allow_exile) {
+                if let Some(path) = replay_verified_sat_order(base, &norm, &order) {
                     exact_cache_put(base, sp, &path);
                     return Some(path);
                 }
             }
             DirectResult::Refuted(_) if !has_sat_unencoded_midturn_state(base) => {
                 if verify_direct_refute_on() {
-                    verify_direct_refute_against_sat(
-                        "sat_complete_fallback",
-                        base,
-                        &fixes,
-                        allow_exile,
-                    );
+                    verify_direct_refute_against_sat("sat_complete_fallback", base, &fixes);
                 }
                 return None;
             }
@@ -13166,14 +12954,14 @@ fn sat_complete_fallback(
         }
     }
     let sat_res = if has_spells {
-        spell_combat_complete_with_disp(base, &fixes, allow_exile).0
+        spell_combat_complete_with_disp(base, &fixes).0
     } else {
-        pure_sat_complete(base, &fixes, allow_exile)
+        pure_sat_complete(base, &fixes)
     };
     let SatResult::Witness(_, order) = sat_res else {
         return None;
     };
-    let path = replay_verified_sat_order(base, &norm, &order, allow_exile)?;
+    let path = replay_verified_sat_order(base, &norm, &order)?;
     record_exact_sat_fallback();
     exact_cache_put(base, sp, &path);
     Some(path)
@@ -13493,16 +13281,6 @@ fn attack_part_fast_inner(base: &MinionsState, spec: &TurnSpec) -> Option<Minion
 /// canonical frame of `real`'s mover, as [`StepState::done`] holds it -- from
 /// the real position `real`, the way the step tree realized it.
 pub fn turn_actions(real: &MinionsState, done: &TurnSpec) -> Result<Vec<MinionsMove>> {
-    turn_actions_exile(real, done, true)
-}
-
-/// [`turn_actions`] with explicit `allow_exile` threaded into [`realize_pcb_turn`] and
-/// [`exact_complete_exile`] so `!allow_exile` callers never synthesize illegal-exile witnesses.
-pub(crate) fn turn_actions_exile(
-    real: &MinionsState,
-    done: &TurnSpec,
-    allow_exile: bool,
-) -> Result<Vec<MinionsMove>> {
     if done.necro_pick != NO_NECRO_PICK {
         if (done.necro_pick as usize) >= real.adv_necro_count() {
             bail!("invalid necro_pick slot {}", done.necro_pick);
@@ -13511,7 +13289,7 @@ pub(crate) fn turn_actions_exile(
     }
     let base = real.canonical();
     if done.spells.pcb_mode == 1 {
-        let mut acts = realize_pcb_turn(&base, done, allow_exile)
+        let mut acts = realize_pcb_turn(&base, done)
             .map_err(|e| anyhow!("pcb turn realization failed: {e}"))?;
         if real.side == 1 {
             acts.iter_mut().for_each(|m| *m = m.rotated());
@@ -13520,9 +13298,6 @@ pub(crate) fn turn_actions_exile(
     }
     let mut sp = *done;
     sp.spawns = [0; NUM_CELLS];
-    if !allow_exile && sp.moves.contains(&MOVE_EXILE) {
-        bail!("combat exile disallowed");
-    }
     let dp_res = if dp_on() && try_move_only_fast(&base, &sp).is_none() {
         let mut log = Vec::new();
         match dp_decide_log(&base, &sp, &mut log) {
@@ -13553,7 +13328,7 @@ pub(crate) fn turn_actions_exile(
                     realize_sequential(&base, &sp, first, Some(&mut log)).map(|s| (log, s))
                 })
                 .or_else(|| {
-                    let path = exact_complete_exile(&base, &sp, allow_exile)?;
+                    let path = exact_complete(&base, &sp)?;
                     let mut s = base.clone();
                     let mut kept = Vec::with_capacity(path.len());
                     for mv in path {
@@ -14388,7 +14163,7 @@ fn pcb_done_o1_plausible(
         if u.forced_stay && spawns[u.pos as usize] != u.utype.0 {
             return false;
         }
-        let can_exile_u = ctx.allow_exile && !u.doomed;
+        let can_exile_u = !u.doomed;
         if !can_exile_u {
             non_exilable_cnt[ti] = non_exilable_cnt[ti].saturating_add(1);
             if non_exilable_cnt[ti] > s_cnt[ti] {
@@ -15658,7 +15433,6 @@ fn exact_query_key(
     decided: Bb,
     fated: Bb,
     budget: u32,
-    allow_exile: bool,
 ) -> u64 {
     let mut h = DefaultHasher::new();
     base.key().hash(&mut h);
@@ -15668,7 +15442,6 @@ fn exact_query_key(
     decided.hash(&mut h);
     fated.hash(&mut h);
     budget.hash(&mut h);
-    allow_exile.hash(&mut h);
     exact_deadline().map_or(0u64, |d| d.as_micros() as u64).hash(&mut h);
     no_handoff().hash(&mut h);
     for o in cells(decided) {
@@ -15687,31 +15460,19 @@ pub fn exact_realize(
     fated: Bb,
     budget: u32,
 ) -> Exact {
-    exact_realize_with_dp(base, spec, decided, fated, budget, true, true)
-}
-
-pub fn exact_realize_exile(
-    base: &MinionsState,
-    spec: &TurnSpec,
-    decided: Bb,
-    fated: Bb,
-    budget: u32,
-    allow_exile: bool,
-) -> Exact {
-    exact_realize_with_dp(base, spec, decided, fated, budget, true, allow_exile)
+    exact_realize_with_dp(base, spec, decided, fated, budget, true)
 }
 
 /// [`exact_realize`] skipping the top-level `dp_decide_log` shortcut (used by `plan::verify` when
 /// `known_realizable_status` already ran `dp_decide_log` and hit its node cap).
-pub(super) fn exact_realize_no_dp_exile(
+pub(super) fn exact_realize_no_dp(
     base: &MinionsState,
     spec: &TurnSpec,
     decided: Bb,
     fated: Bb,
     budget: u32,
-    allow_exile: bool,
 ) -> Exact {
-    exact_realize_with_dp(base, spec, decided, fated, budget, false, allow_exile)
+    exact_realize_with_dp(base, spec, decided, fated, budget, false)
 }
 
 /// Compact boxed value stored inside thread-local `XMEMO` (`16 B` vs `464 B`, `29x` shrink)
@@ -15752,7 +15513,6 @@ fn exact_realize_with_dp(
     fated: Bb,
     budget: u32,
     try_dp: bool,
-    allow_exile: bool,
 ) -> Exact {
     #[cfg(test)]
     if budget == 0 {
@@ -15762,7 +15522,7 @@ fn exact_realize_with_dp(
         if try_dp {
             EXACT_QUERIES_TL.with(|c| c.set(c.get().wrapping_add(1)));
         }
-        let e = exact_realize_inner(base, spec, decided, fated, budget, try_dp, allow_exile);
+        let e = exact_realize_inner(base, spec, decided, fated, budget, try_dp);
         if try_dp && matches!(e, Exact::Unknown) {
             EXACT_UNKNOWNS_TL.with(|c| c.set(c.get().wrapping_add(1)));
         }
@@ -15772,7 +15532,7 @@ fn exact_realize_with_dp(
         static XMEMO: RefCell<HashMap<u64, ExactMemo, KeyBuild>> =
             RefCell::new(HashMap::with_hasher(KeyBuild::default()));
     }
-    let k = exact_query_key(base, spec, decided, fated, budget, allow_exile);
+    let k = exact_query_key(base, spec, decided, fated, budget);
     if let Some(e) = XMEMO.with(|m| m.borrow().get(&k).map(ExactMemo::to_exact)) {
         XMEMO_STATS[0].fetch_add(1, Ordering::Relaxed);
         return e;
@@ -15781,7 +15541,7 @@ fn exact_realize_with_dp(
     if try_dp {
         EXACT_QUERIES_TL.with(|c| c.set(c.get().wrapping_add(1)));
     }
-    let e = exact_realize_inner(base, spec, decided, fated, budget, try_dp, allow_exile);
+    let e = exact_realize_inner(base, spec, decided, fated, budget, try_dp);
     if try_dp && matches!(e, Exact::Unknown) {
         EXACT_UNKNOWNS_TL.with(|c| c.set(c.get().wrapping_add(1)));
     }
@@ -15802,7 +15562,6 @@ fn exact_realize_inner(
     fated: Bb,
     budget: u32,
     try_dp: bool,
-    allow_exile: bool,
 ) -> Exact {
     let _deadline = DeadlineGuard::arm();
     let spell_or_terrain_assist = has_spell_combat_assist(base) || terrain_clear_masks(base) > 1;
@@ -15840,7 +15599,6 @@ fn exact_realize_inner(
         decided: Bb,
         fated: Bb,
         budget: u32,
-        allow_exile: bool,
         /// Phase 1 of the two-phase search: attack declared targets only.
         only_fated: bool,
         seen: HashSet<u64, KeyBuild>,
@@ -16420,7 +16178,7 @@ fn exact_realize_inner(
             }
         }
         // Exile actions: for decided MOVE_EXILE minions, or undecided minions standing on a wanted/ring hex.
-        if c.allow_exile && st.s.phase == PHASE_ATTACK && !Minions::outcome(&st.s).is_terminal() {
+        if st.s.phase == PHASE_ATTACK && !Minions::outcome(&st.s).is_terminal() {
             let wr = want | rings;
             for at in cells(st.s.side_bb(0)) {
                 if !st.s.can_exile_piece(at) {
@@ -16511,7 +16269,6 @@ fn exact_realize_inner(
         decided,
         fated,
         budget,
-        allow_exile,
         only_fated: false,
         seen: HashSet::default(),
         path: Vec::new(),
@@ -16555,10 +16312,10 @@ fn exact_realize_inner(
     let mut plan_ns = 0;
     if plan_enabled() && (decided != side_bb(base, 0) || fated != side_bb(base, 1)) {
         let t0 = Instant::now();
-        let mut r = plan_realize_exile(base, spec, decided, fated, allow_exile);
+        let mut r = plan_realize(base, spec, decided, fated);
         let retry = plan_retry_scale();
         if retry > 1 && matches!(r, Plan::Unknown) {
-            r = plan_realize_scaled_exile(base, spec, decided, fated, retry, allow_exile);
+            r = plan_realize_scaled(base, spec, decided, fated, retry);
         }
         let ns = t0.elapsed().as_nanos() as u64;
         let out = match r {
@@ -19695,19 +19452,8 @@ fn attackers(
     block: Bb,
     open: Bb,
 ) -> Vec<(u8, Unit, Bb)> {
-    attackers_exile(base, spec, decided, block, open, true)
-}
-
-fn attackers_exile(
-    base: &MinionsState,
-    spec: &TurnSpec,
-    decided: &[u8],
-    block: Bb,
-    open: Bb,
-    allow_exile: bool,
-) -> Vec<(u8, Unit, Bb)> {
     let mut out = Vec::with_capacity(decided.len() + 4);
-    fill_attackers(base, spec, decided, block, open, allow_exile, &mut out);
+    fill_attackers(base, spec, decided, block, open, &mut out);
     out
 }
 
@@ -19902,7 +19648,6 @@ impl MoveRelaxedCtx {
         spec: &TurnSpec,
         decided_before: &[u8],
         c: u8,
-        allow_exile: bool,
     ) -> Option<Self> {
         if has_spell_combat_assist(base) || terrain_clear_masks(base) > 1 {
             return None;
@@ -19949,7 +19694,7 @@ impl MoveRelaxedCtx {
             }
             let is_dec = has(decided_bb, f);
             let k = spec.moves[f as usize];
-            let is_exilable = allow_exile && !st.necromancer && (!is_dec || k == MOVE_EXILE);
+            let is_exilable = !st.necromancer && (!is_dec || k == MOVE_EXILE);
             let (ends, is_undecided) = if is_dec && k != MOVE_EXILE {
                 let fd = if k == NO_MOVE || k == 0 {
                     f
@@ -20046,20 +19791,9 @@ impl MoveRelaxedCtx {
 /// A necessary condition for `spec`'s declared kills and decided moves when
 /// the enemies in `open` are still unfated (they may be killed to open paths
 /// and hexes, so they are treated as removable).
-#[cfg(test)]
 fn relaxed_feasible(base: &MinionsState, spec: &TurnSpec, decided: &[u8], open: Bb) -> bool {
-    relaxed_feasible_exile(base, spec, decided, open, true)
-}
-
-fn relaxed_feasible_exile(
-    base: &MinionsState,
-    spec: &TurnSpec,
-    decided: &[u8],
-    open: Bb,
-    allow_exile: bool,
-) -> bool {
     let t0 = Tick::now();
-    let r = relaxed_feasible_inner(base, spec, decided, open, allow_exile);
+    let r = relaxed_feasible_inner(base, spec, decided, open);
     prof::add(5, t0);
     r
 }
@@ -20069,7 +19803,6 @@ fn relaxed_feasible_inner(
     spec: &TurnSpec,
     decided: &[u8],
     open: Bb,
-    allow_exile: bool,
 ) -> bool {
     if has_spell_combat_assist(base) || terrain_clear_masks(base) > 1 {
         return true;
@@ -20080,7 +19813,7 @@ fn relaxed_feasible_inner(
     }
     RELAXED_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
-        let can_exile = fill_attackers(base, spec, decided, 0, open, allow_exile, &mut sc.atk);
+        let can_exile = fill_attackers(base, spec, decided, 0, open, &mut sc.atk);
         sc.check(base, spec, fated_enemies, can_exile)
     })
 }
@@ -20509,7 +20242,6 @@ fn spell_hall_check_core(
     friends_cells: &[u8],
     friend_commits: &[DestCommit],
     enemies_cells: &[u8],
-    allow_exile: bool,
     clearable_masks: u16,
 ) -> Result<(), SpellHallReject> {
     let me = base.side;
@@ -20617,7 +20349,6 @@ fn spell_hall_check_core(
         friends_cells,
         friend_commits,
         enemies_cells,
-        allow_exile,
         clearable_masks,
         budget.base_inf,
         budget.phi_max,
@@ -20637,7 +20368,6 @@ fn spell_hall_check_core(
             friends_cells,
             friend_commits,
             enemies_cells,
-            allow_exile,
             clearable_masks,
             true,
             budget.phi_max - 1,
@@ -20690,7 +20420,6 @@ pub(crate) fn spell_hall_check_for_direct(
     friends_cells: &[u8],
     friend_commits: &[DestCommit],
     enemies_cells: &[u8],
-    allow_exile: bool,
     clearable_masks: u16,
 ) -> Result<(), SpellHallFail> {
     let budget = SpellBudget::from_state(base);
@@ -20718,7 +20447,6 @@ pub(crate) fn spell_hall_check_for_direct(
                 friends_cells,
                 friend_commits,
                 enemies_cells,
-                allow_exile,
                 clearable_masks,
             )
             .map_err(|_| SpellHallFail::Unremovable(enemies_cells[nei]));
@@ -20754,7 +20482,6 @@ pub(crate) fn spell_hall_check_for_direct(
         friends_cells,
         friend_commits,
         enemies_cells,
-        allow_exile,
         clearable_masks,
         budget.base_inf,
         budget.phi_max,
@@ -20773,7 +20500,6 @@ pub(crate) fn spell_hall_check_for_direct(
             friends_cells,
             friend_commits,
             enemies_cells,
-            allow_exile,
             clearable_masks,
             true,
             budget.phi_max - 1,
@@ -20798,7 +20524,6 @@ fn spell_hall_check_mode(
     friends_cells: &[u8],
     friend_commits: &[DestCommit],
     enemies_cells: &[u8],
-    allow_exile: bool,
     clearable_masks: u16,
     inf: bool,
     phi: i32,
@@ -20833,7 +20558,7 @@ fn spell_hall_check_mode(
                 let Some((_, u)) = base.piece_at(fc) else {
                     return Err(SpellHallReject::MoverUnreachable(fi));
                 };
-                if !allow_exile || base.stats_for(me, u).necromancer {
+                if base.stats_for(me, u).necromancer {
                     return Err(SpellHallReject::MoverUnreachable(fi));
                 }
             }
@@ -20873,7 +20598,7 @@ fn spell_hall_check_mode(
         if matches!(st.attack, Attack::Damage(0)) {
             continue;
         }
-        let is_exilable = allow_exile && !st.necromancer && matches!(commit, DestCommit::Open | DestCommit::Exiled);
+        let is_exilable = !st.necromancer && matches!(commit, DestCommit::Open | DestCommit::Exiled);
         let ends: Bb = if !can_atk {
             0
         } else {
@@ -21744,7 +21469,6 @@ pub(crate) fn spell_hall_feasible_spec(
     spec: &TurnSpec,
     decided: &[u8],
     open: Bb,
-    allow_exile: bool,
     clearable_masks: u16,
 ) -> bool {
     let t0 = Tick::now();
@@ -21788,7 +21512,6 @@ pub(crate) fn spell_hall_feasible_spec(
         &friends_cells[..nf],
         &friend_commits[..nf],
         &enemies_cells[..ne],
-        allow_exile,
         clearable_masks,
     )
     .is_ok();
@@ -21807,7 +21530,7 @@ fn merge_fix_cores(mut a: Vec<Fix>, b: Vec<Fix>) -> Vec<Fix> {
 }
 
 /// True iff `disp_tier2_may_help_spec` stays `false` when ONLY the fixes in `core` are committed.
-fn disp_core_still_clear(base: &MinionsState, core: &[Fix], allow_exile: bool) -> bool {
+fn disp_core_still_clear(base: &MinionsState, core: &[Fix]) -> bool {
     if !has_disp_spells(base) {
         return true;
     }
@@ -21827,7 +21550,7 @@ fn disp_core_still_clear(base: &MinionsState, core: &[Fix], allow_exile: bool) -
             Fix::NotMove { .. } | Fix::NotFate { .. } => {}
         }
     }
-    !disp_tier2_may_help_spec(base, &core_spec, &core_fated, &core_moved, allow_exile)
+    !disp_tier2_may_help_spec(base, &core_spec, &core_fated, &core_moved)
 }
 
 /// Ensure a static SAT/DP refutation core remains 100% sound under enemy-Necromancer kill bypass
@@ -21841,7 +21564,6 @@ fn finalize_sound_refute_core(
     fixes: &[Fix],
     fated_enemies: &[u8],
     spec: &TurnSpec,
-    allow_exile: bool,
 ) -> Option<Vec<Fix>> {
     // Include killable enemy Necro `TARGET_STAY` if it was fixed `TARGET_STAY`.
     for &e in fated_enemies {
@@ -21862,8 +21584,8 @@ fn finalize_sound_refute_core(
         }
     }
     let still_clear = |cand: &[Fix]| -> bool {
-        disp_core_still_clear(base, cand, allow_exile)
-            && relaxed.is_none_or(|sr| disp_core_still_clear(sr, cand, allow_exile))
+        disp_core_still_clear(base, cand)
+            && relaxed.is_none_or(|sr| disp_core_still_clear(sr, cand))
     };
     if still_clear(&core) {
         return Some(core);
@@ -21981,7 +21703,6 @@ pub(crate) fn spell_hall_refute_core_spec(
     fated: &[u8],
     decided: &[u8],
     open: Bb,
-    allow_exile: bool,
     clearable_masks: u16,
 ) -> Option<Vec<Fix>> {
     let t0 = Tick::now();
@@ -22023,7 +21744,6 @@ pub(crate) fn spell_hall_refute_core_spec(
         &friends_cells[..nf],
         &friend_commits[..nf],
         &enemies_cells[..ne],
-        allow_exile,
         clearable_masks,
     ) {
         Ok(()) => {
@@ -22094,7 +21814,6 @@ pub(crate) fn spell_hall_refute_core_spec(
             &friends_cells[..nf],
             &c_commits[..nf],
             &enemies_cells[..ne],
-            allow_exile,
             clearable_masks,
         )
         .is_err()
@@ -22233,7 +21952,6 @@ pub(crate) fn spell_hall_feasible_query(
         &friends_cells[..nf],
         &q.dest,
         &enemies_cells[..ne],
-        q.allow_exile,
         clearable_masks,
     )
     .err()
@@ -22283,7 +22001,6 @@ impl MoveSpellModeCache {
         enemies_cells: &[u8],
         decided_before: &[u8],
         c: u8,
-        allow_exile: bool,
         clearable_masks: u16,
         inf: bool,
         phi: i32,
@@ -22353,7 +22070,7 @@ impl MoveSpellModeCache {
             }
             let is_dec = has(decided_bb, fc);
             let k = spec.moves[fc as usize];
-            let is_exilable = allow_exile && !st.necromancer && (!is_dec || k == MOVE_EXILE);
+            let is_exilable = !st.necromancer && (!is_dec || k == MOVE_EXILE);
             let ends: Bb = if !can_atk {
                 0
             } else if is_dec && k != MOVE_EXILE {
@@ -22426,7 +22143,6 @@ impl MoveSpellRelaxedCtx {
         spec: &TurnSpec,
         decided_before: &[u8],
         c: u8,
-        allow_exile: bool,
         clearable_masks: u16,
     ) -> Option<Self> {
         let me = base.side;
@@ -22461,7 +22177,6 @@ impl MoveSpellRelaxedCtx {
             &enemies_cells[..ne],
             decided_before,
             c,
-            allow_exile,
             clearable_masks,
             budget.base_inf,
             budget.phi_max,
@@ -22475,7 +22190,6 @@ impl MoveSpellRelaxedCtx {
                 &enemies_cells[..ne],
                 decided_before,
                 c,
-                allow_exile,
                 clearable_masks,
                 true,
                 budget.phi_max - 1,
@@ -22506,7 +22220,7 @@ impl MoveSpellRelaxedCtx {
             c_last_attack_target: lat,
             c_attack: cst.attack,
             c_strike_cap: base.remaining_attack_capacity(c, cu),
-            c_exilable: allow_exile && !cst.necromancer,
+            c_exilable: !cst.necromancer,
             c_can_move: base.can_move_piece(c),
         })
     }
@@ -22640,7 +22354,6 @@ fn fill_attackers(
     decided: &[u8],
     block: Bb,
     open: Bb,
-    allow_exile: bool,
     out: &mut Vec<(u8, Unit, Bb)>,
 ) -> u128 {
     out.clear();
@@ -22676,7 +22389,7 @@ fn fill_attackers(
         let st = base.effective_stats_at(c);
         let is_dec = has(decided_bb, c);
         let k = spec.moves[c as usize];
-        let is_exilable = allow_exile && !st.necromancer && (!is_dec || k == MOVE_EXILE);
+        let is_exilable = !st.necromancer && (!is_dec || k == MOVE_EXILE);
         let ends: Bb = if is_dec && k != MOVE_EXILE {
             let d = if k == NO_MOVE || k == 0 {
                 c
@@ -22718,14 +22431,9 @@ fn fill_attackers(
 /// kills and decided moves: attackers placed by the positional search, units
 /// forced off claimed origins relocated, everyone else staying. `None` if no
 /// attempt realizes within the budget.
-fn build_witness_exile(
-    base: &MinionsState,
-    spec: &TurnSpec,
-    decided: &[u8],
-    allow_exile: bool,
-) -> Option<TurnSpec> {
+fn build_witness(base: &MinionsState, spec: &TurnSpec, decided: &[u8]) -> Option<TurnSpec> {
     let t0 = Tick::now();
-    let r = build_witness_inner(base, spec, decided, allow_exile);
+    let r = build_witness_inner(base, spec, decided);
     prof::add(4, t0);
     r
 }
@@ -22734,7 +22442,6 @@ fn build_witness_inner(
     base: &MinionsState,
     spec: &TurnSpec,
     decided: &[u8],
-    allow_exile: bool,
 ) -> Option<TurnSpec> {
     let friends: Vec<u8> = (0..NUM_CELLS as u8)
         .filter(|&c| base.piece_at(c).is_some_and(|(sd, _)| sd == 0))
@@ -22771,7 +22478,7 @@ fn build_witness_inner(
     // Undecided attackers may not step onto another undecided unit's origin
     // (it stays by default) -- conservative, but keeps witnesses simple.
     let mut atk = Vec::with_capacity(decided.len() + 4);
-    let can_exile = fill_attackers(base, spec, decided, und_origins, 0, allow_exile, &mut atk);
+    let can_exile = fill_attackers(base, spec, decided, und_origins, 0, &mut atk);
     let targets = kill_targets(base, spec, &atk)?;
     let mut found = None;
     let mut attempts = 0u32;
@@ -22786,7 +22493,7 @@ fn build_witness_inner(
                 continue;
             }
             if has(taken, h) {
-                if !allow_exile || base.stats_for(0, u).necromancer {
+                if base.stats_for(0, u).necromancer {
                     return false;
                 }
                 w.moves[a as usize] = MOVE_EXILE;
@@ -22827,7 +22534,7 @@ fn build_witness_inner(
                     }
                 }
             }
-            if allow_exile && !st.necromancer {
+            if !st.necromancer {
                 w.moves[u as usize] = MOVE_EXILE;
                 moved |= bit(u);
                 continue;
@@ -24251,7 +23958,7 @@ mod tests {
                     let c = s.friends[s.idx];
                     let dec_before = &s.friends[..s.idx];
                     let dec_with = &s.friends[..=s.idx];
-                    let rctx = MoveRelaxedCtx::new(&s.base, &s.spec, dec_before, c, true);
+                    let rctx = MoveRelaxedCtx::new(&s.base, &s.spec, dec_before, c);
                     for k in 0..N_OFFSETS as u8 {
                         let d = MOVE_DEST[c as usize][k as usize];
                         if d == NO_CELL {
@@ -24269,7 +23976,7 @@ mod tests {
                         );
                         // Also cross-check `positions_exists` against `positions`.
                         let mut atk = Vec::new();
-                        let can_exile = fill_attackers(&s.base, &spec, dec_with, 0, 0, true, &mut atk);
+                        let can_exile = fill_attackers(&s.base, &spec, dec_with, 0, 0, &mut atk);
                         if let Some(targets) = kill_targets(&s.base, &spec, &atk) {
                             if !targets.is_empty() {
                                 let mut b1 = POSITION_BUDGET;
@@ -25051,8 +24758,8 @@ mod exile_tests {
     use playground_core::Game;
 
     use super::{
-        attack_part_exile, dp_realize_log_bounded, dp_win_log, exact_complete_exile,
-        exact_realize, exact_realize_exile, plan_realize_exile, set_dp_tl, turn_actions, Exact,
+        attack_part, dp_realize_log_bounded, dp_win_log, exact_complete,
+        exact_realize, plan_realize, set_dp_tl, turn_actions, Exact,
         Plan, Stage, StepState, SAT_HANDOFF,
     };
     use crate::bitboard::{bit, has};
@@ -25382,10 +25089,10 @@ mod exile_tests {
     }
 
     #[test]
-    fn exact_complete_exile_preserves_midturn_necro_kill_with_legal_on() {
+    fn exact_complete_preserves_midturn_necro_kill_with_legal_on() {
         // Regression for Carbon audit blocker: Skeleton at (3,2) declared to move to (3,1) can still
         // attack enemy Necromancer at (3,3) before moving (together with Serpent at (2,3) -> 5+3=8>=7)
-        // to win mid-turn. Under STEPS_LEGAL=1, `exact_complete_exile` must NOT let `legal_check_exile`
+        // to win mid-turn. Under STEPS_LEGAL=1, `exact_complete` must NOT let `legal_check_exile`
         // reject this via `q.dest = At((3,1))` before `dp_decide_log -> dp_win_log` runs.
         let mut s = MinionsState::with_bid(0);
         s.cells.fill(0);
@@ -25412,11 +25119,11 @@ mod exile_tests {
 
         set_dp_tl(Some(true));
         let prev = set_legal_test_override(Some(true));
-        let path = exact_complete_exile(&s, &spec, true);
+        let path = exact_complete(&s, &spec);
         set_legal_test_override(prev);
         set_dp_tl(None);
 
-        let path = path.expect("exact_complete_exile must realize mid-turn necro kill under STEPS_LEGAL=1");
+        let path = path.expect("exact_complete must realize mid-turn necro kill under STEPS_LEGAL=1");
         let mut cur = s.clone();
         for mv in &path {
             assert!(Minions::is_legal(&cur, mv), "illegal action {mv:?}");
@@ -25559,21 +25266,21 @@ mod exile_tests {
         }
         assert_eq!(cur_w.winner, 1, "dp_win_log must win the game");
 
-        // 3. `plan_realize_exile` finds the exile-relay witness AND cleanly proves Impossible
+        // 3. `plan_realize` finds the exile-relay witness AND cleanly proves Impossible
         //    when the finisher is removed (no spurious Plan::Unknown).
         let mut pspec = TurnSpec::empty();
         pspec.targets[c_tgt as usize] = TARGET_KILL;
-        let pr = plan_realize_exile(&s, &pspec, 0, bit(c_tgt) | bit(c_n1), true);
+        let pr = plan_realize(&s, &pspec, 0, bit(c_tgt) | bit(c_n1));
         assert!(
             matches!(pr, Plan::Found(_)),
-            "plan_realize_exile must find exile-relay witness via place_dfs + verify"
+            "plan_realize must find exile-relay witness via place_dfs + verify"
         );
         let mut s_imp = s.clone();
         s_imp.cells[c_serp as usize] = 0; // only Zombie (dmg 1) vs Ghost (def 4)
-        let pr_imp = plan_realize_exile(&s_imp, &pspec, 0, bit(c_tgt) | bit(c_n1), true);
+        let pr_imp = plan_realize(&s_imp, &pspec, 0, bit(c_tgt) | bit(c_n1));
         assert!(
             matches!(pr_imp, Plan::Impossible),
-            "plan_realize_exile must prove impossible relay Plan::Impossible"
+            "plan_realize must prove impossible relay Plan::Impossible"
         );
     }
 
@@ -25637,19 +25344,19 @@ mod exile_tests {
         let decided = bit(c_m2) | bit(c_m1);
         let fated = bit(c_e) | bit(c_n1);
 
-        let pr = plan_realize_exile(&s, &spec, decided, fated, true);
+        let pr = plan_realize(&s, &spec, decided, fated);
         assert!(
             matches!(pr, Plan::Found(_)),
-            "plan_realize_exile must find legal witness (not Impossible)"
+            "plan_realize must find legal witness (not Impossible)"
         );
-        let er = exact_realize_exile(&s, &spec, decided, fated, 200_000, true);
+        let er = exact_realize(&s, &spec, decided, fated, 200_000);
         let Exact::Found(w, _) = er else {
-            panic!("exact_realize_exile must find legal witness (not Impossible/Unknown)");
+            panic!("exact_realize must find legal witness (not Impossible/Unknown)");
         };
         assert_eq!(w.moves[c_a as usize], MOVE_EXILE);
         assert_eq!(w.moves[c_n0 as usize], offset_index(c_n0, c_a).unwrap());
         assert!(
-            attack_part_exile(&s, &w, true).is_some(),
+            attack_part(&s, &w).is_some(),
             "returned witness must realize cleanly"
         );
     }
@@ -25730,15 +25437,15 @@ mod exile_tests {
 
         let decided = bit(c_n0) | bit(c_h2) | bit(c_m) | bit(c_x);
         let fated = bit(c_t) | bit(c_n1);
-        let er = exact_realize_exile(&s, &spec, decided, fated, 200_000, true);
+        let er = exact_realize(&s, &spec, decided, fated, 200_000);
         assert!(
             matches!(er, Exact::Found(_, _)),
-            "exact_realize_exile must return Exact::Found on B2 combat-exile relay"
+            "exact_realize must return Exact::Found on B2 combat-exile relay"
         );
-        let pr = plan_realize_exile(&s, &spec, decided, fated, true);
+        let pr = plan_realize(&s, &spec, decided, fated);
         assert!(
             !matches!(pr, Plan::Impossible),
-            "plan_realize_exile must never return Plan::Impossible on B2 combat-exile relay"
+            "plan_realize must never return Plan::Impossible on B2 combat-exile relay"
         );
     }
 }
@@ -26069,10 +25776,10 @@ mod kw_tests {
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
-    use super::plan::{plan_realize_exile, Plan};
+    use super::plan::{plan_realize, Plan};
     use super::{
-        apply_noncombat_moves_on_fc_post, attack_part_exile, attack_part_fast,
-        attack_part_fast_status_bounded, combat_core_masks, dp_decide_log, exact_realize_exile,
+        apply_noncombat_moves_on_fc_post, attack_part, attack_part_fast,
+        attack_part_fast_status_bounded, combat_core_masks, dp_decide_log, exact_realize,
         fill_attackers, relaxed_dp, set_dp_tl, side_bb, try_move_only_fast, turn_actions, Exact,
         FastCheck, RelaxedScratch, Stage, StepState,
     };
@@ -26161,9 +25868,9 @@ mod kw_tests {
 
         let fated = bit(ce1) | bit(ce2) | bit(c_n1);
         let decided = bit(cx) | bit(cy) | bit(cz) | bit(c_n0);
-        let ex = exact_realize_exile(&s, &spec, decided, fated, 4000, true);
+        let ex = exact_realize(&s, &spec, decided, fated, 4000);
         let Exact::Found(_, path) = ex else {
-            panic!("exact_realize_exile must realize flurry+blink 2+2 split relay");
+            panic!("exact_realize must realize flurry+blink 2+2 split relay");
         };
         assert!(
             path.iter().any(|m| matches!(m, MinionsMove::AttackSplit { .. })),
@@ -26221,7 +25928,7 @@ mod kw_tests {
         sp3.targets[ne_c as usize] = TARGET_KILL;
         sp3.targets[blk_c as usize] = TARGET_KILL;
         sp3.moves[sorc_c as usize] = offset_index(sorc_c, blk_c).unwrap();
-        let ex3 = exact_realize_exile(&s3, &sp3, bit(sorc_c), bit(ne_c), 4000, true);
+        let ex3 = exact_realize(&s3, &sp3, bit(sorc_c), bit(ne_c), 4000);
         let Exact::Found(_, path3) = ex3 else {
             panic!("exact_realize must realize flurry blocker-clear + `**` double-hit necro kill");
         };
@@ -26287,7 +25994,6 @@ mod kw_tests {
                 enemies.push(c);
             }
 
-            let allow_exile = pos_idx % 2 == 0;
             let mut spec = TurnSpec::empty();
             let mut fated: Bb = bit(n1);
             spec.targets[n1 as usize] = TARGET_STAY;
@@ -26305,7 +26011,7 @@ mod kw_tests {
             }
             let decided: Bb = 0;
 
-            let mut ts = TurnSat::new_with_exile(&s, allow_exile);
+            let mut ts = TurnSat::new(&s);
             let sat = ts.complete(&fixes);
             let sat_ok = matches!(sat, SatResult::Witness(..));
 
@@ -26317,41 +26023,41 @@ mod kw_tests {
 
             // 2. Check `RelaxedScratch::check` (`STEPS_LEGAL=0` path!) soundness.
             let mut scratch = RelaxedScratch::new();
-            let can_ex = fill_attackers(&s, &spec, &[], 0, 0, allow_exile, &mut scratch.atk);
+            let can_ex = fill_attackers(&s, &spec, &[], 0, 0, &mut scratch.atk);
             let fated_enemies = side_bb(&s, 1) & fated & !byte_mask(&spec.targets, TARGET_STAY, TARGET_STAY);
             if !scratch.check(&s, &spec, fated_enemies, can_ex) {
                 assert!(!sat_ok, "RelaxedScratch::check (STEPS_LEGAL=0) WRONG REJECT at pos={pos_idx}");
                 rejected += 1;
             }
 
-            // 3. Check `plan_realize_exile` & `exact_realize_exile` under BOTH STEPS_LEGAL=1 and STEPS_LEGAL=0.
+            // 3. Check `plan_realize` & `exact_realize` under BOTH STEPS_LEGAL=1 and STEPS_LEGAL=0.
             let prev_legal = set_legal_test_override(Some(pos_idx % 2 == 0));
             set_dp_tl(Some(true));
-            let plan = plan_realize_exile(&s, &spec, decided, fated, allow_exile);
+            let plan = plan_realize(&s, &spec, decided, fated);
             match plan {
                 Plan::Found(w) => {
                     let mut log = Vec::new();
                     if let Some(Some(_)) = dp_decide_log(&s, &w, &mut log) {
                         let _ = replay_path(&s, &log);
                     } else {
-                        assert!(attack_part_exile(&s, &w, allow_exile).is_some());
+                        assert!(attack_part(&s, &w).is_some());
                     }
                     realized += 1;
                 }
                 Plan::Impossible => {
-                    assert!(!sat_ok, "plan_realize_exile WRONG REJECT at pos={pos_idx}");
+                    assert!(!sat_ok, "plan_realize WRONG REJECT at pos={pos_idx}");
                     rejected += 1;
                 }
                 Plan::Unknown => {}
             }
             if pos_idx < 40 {
-                match exact_realize_exile(&s, &spec, decided, fated, 800, allow_exile) {
+                match exact_realize(&s, &spec, decided, fated, 800) {
                     Exact::Found(_, path) => {
                         let _ = replay_path(&s, &path);
                         realized += 1;
                     }
                     Exact::Impossible => {
-                        assert!(!sat_ok, "exact_realize_exile WRONG REJECT at pos={pos_idx}");
+                        assert!(!sat_ok, "exact_realize WRONG REJECT at pos={pos_idx}");
                         rejected += 1;
                     }
                     Exact::Unknown => {}
@@ -26505,15 +26211,15 @@ mod t1_p0_multi_tests {
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
-    use super::plan::{plan_realize_exile, Plan};
+    use super::plan::{plan_realize, Plan};
     use super::{
-        attack_part_exile, combat_core_masks, dp_realize_outcome_bounded, exact_sat_fallback_count,
+        attack_part, combat_core_masks, dp_realize_outcome_bounded, exact_sat_fallback_count,
         fill_attackers, finish_moves_fail_count, kill_targets, positions, positions_exists,
         set_dp_tl, DpOutcome, RelaxedScratch, Stage, StepState,
     };
     use crate::bitboard::{bit, cells, has, Bb};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
-    use crate::legal::{check_exile as legal_check_exile, set_legal_test_override};
+    use crate::legal::{check as legal_check, set_legal_test_override};
     use crate::map::{idx, NUM_CELLS, N};
     use crate::sat::{Fix, SatResult, TurnSat};
     use crate::turn::{
@@ -26588,7 +26294,7 @@ mod t1_p0_multi_tests {
         put(&mut s, cf, 1, u_brute);
 
         // Verify TurnSat says E:f=KILL, L:c->EXILE, Z:d->STAY is UNSAT, while L:c->EXILE alone is SAT.
-        let mut ts = TurnSat::new_with_exile(&s, true);
+        let mut ts = TurnSat::new(&s);
         let sat_exile = ts.complete(&[
             Fix::Fate {
                 cell: n1,
@@ -26630,7 +26336,6 @@ mod t1_p0_multi_tests {
         // Check `combat_move_masks`: after deciding E:f=KILL, E:n1=STAY, and L(c)=MOVE_EXILE,
         // Z(d) MUST be promoted into `combat` (so `open_combat` includes `cd`!).
         let mut st = StepState::begin(&s, 1);
-        st.allow_exile = true;
         while st.stage == Stage::Fates {
             let e = st.enemies[st.idx];
             let choice = if e == cf { TARGET_KILL } else { TARGET_STAY };
@@ -26684,7 +26389,7 @@ mod t1_p0_multi_tests {
     }
 
     /// Root Cause #2 & Lean-identified Counterexamples A and B (`#1377` / `#1385`):
-    /// Verify pure DP (`dp_realize_outcome_bounded`), `plan_realize_exile`, `legal_check_exile`,
+    /// Verify pure DP (`dp_realize_outcome_bounded`), `plan_realize`, `legal_check_exile`,
     /// `positions_exists`, and `positions` handle single & multi overlapping flurries + `**`
     /// with 0 false rejects, 0 false accepts, and 0 `EXACT_SAT_FALLBACK` hits.
     #[test]
@@ -26744,14 +26449,14 @@ mod t1_p0_multi_tests {
 
             // Plan search on partial declaration (fates decided, moves open):
             let fated = bit(n1) | bit(e1) | bit(e2);
-            let plan = plan_realize_exile(&s, &sp, 0, fated, true);
+            let plan = plan_realize(&s, &sp, 0, fated);
             assert!(
                 matches!(plan, Plan::Found(_)),
-                "Counterexample A must be Found by plan_realize_exile"
+                "Counterexample A must be Found by plan_realize"
             );
 
             // legal::check_exile on complete declaration:
-            let lc = legal_check_exile(&s, &sp, &[n1, e1, e2], &[n0, cf, cn1, cn2], true);
+            let lc = legal_check(&s, &sp, &[n1, e1, e2], &[n0, cf, cn1, cn2]);
             assert!(
                 matches!(lc, Some(Ok(_))),
                 "Counterexample A must be Accepted by legal::check_exile"
@@ -26766,7 +26471,7 @@ mod t1_p0_multi_tests {
                 "Impossible Counterexample A must be proved Impossible by pure DP"
             );
             // Fix all movers so they can't move onto extra hexes:
-            let plan_imp = plan_realize_exile(&s, &sp, bit(n0) | bit(cf) | bit(cn1) | bit(cn2), fated, true);
+            let plan_imp = plan_realize(&s, &sp, bit(n0) | bit(cf) | bit(cn1) | bit(cn2), fated);
             assert!(
                 matches!(plan_imp, Plan::Impossible),
                 "Impossible Counterexample A must be Plan::Impossible (NOT Unknown!)"
@@ -26812,10 +26517,10 @@ mod t1_p0_multi_tests {
 
             let dec = bit(n0) | bit(f1) | bit(f2);
             let fated = bit(n1) | bit(e1) | bit(e2) | bit(e3);
-            let plan = plan_realize_exile(&s, &sp, dec, fated, false);
+            let plan = plan_realize(&s, &sp, dec, fated);
             assert!(
                 matches!(plan, Plan::Found(_)),
-                "Counterexample B must be Found by plan_realize_exile"
+                "Counterexample B must be Found by plan_realize"
             );
 
             // Make e2 def=3 (need 3+3+1=7 > 2+3=5): must prove Impossible!
@@ -26826,7 +26531,7 @@ mod t1_p0_multi_tests {
                 matches!(dp_imp, DpOutcome::Impossible),
                 "Impossible Counterexample B must be proved Impossible by pure DP"
             );
-            let plan_imp = plan_realize_exile(&s, &sp, dec, fated, false);
+            let plan_imp = plan_realize(&s, &sp, dec, fated);
             assert!(
                 matches!(plan_imp, Plan::Impossible),
                 "Impossible Counterexample B must be Plan::Impossible (NOT Unknown!)"
@@ -26866,7 +26571,7 @@ mod t1_p0_multi_tests {
                     && end.piece_at(e2).is_none()
             );
 
-            let lc = legal_check_exile(&s, &sp, &[n1, e1, e2], &[n0, cs], true);
+            let lc = legal_check(&s, &sp, &[n1, e1, e2], &[n0, cs]);
             assert!(
                 matches!(lc, Some(Ok(_))),
                 "Combat-exiled Sorcerer `**` must be Accepted by legal::check_exile"
@@ -26877,9 +26582,9 @@ mod t1_p0_multi_tests {
         assert_eq!(exact_sat_fallback_count(), sat_before);
     }
 
-    /// Comprehensive differential fuzz vs `TurnSat` with `allow_exile=true/false`, `range=1..=3`,
+    /// Comprehensive differential fuzz vs `TurnSat`, `range=1..=3`,
     /// `flurry`, `Unsummon(2)`, and `lumbering`:
-    /// verifies 0 false rejects & 0 false accepts across `plan_realize_exile`,
+    /// verifies 0 false rejects & 0 false accepts across `plan_realize`,
     /// `dp_realize_outcome_bounded`, `legal_check_exile`, `positions_exists` / `positions`,
     /// and `combat_move_masks` (`nc_fast_ok` soundness).
     #[test]
@@ -26953,7 +26658,6 @@ mod t1_p0_multi_tests {
                 enemies.push(c);
             }
 
-            let allow_exile = pos_idx % 3 != 0;
             let mut spec = TurnSpec::empty();
             let mut fated: Bb = bit(n1);
             spec.targets[n1 as usize] = TARGET_STAY;
@@ -26975,13 +26679,13 @@ mod t1_p0_multi_tests {
                 fixes.push(Fix::Fate { cell: e, t });
             }
 
-            // Decide 0..=2 friends' moves (including MOVE_EXILE when allow_exile).
+            // Decide 0..=2 friends' moves (including MOVE_EXILE).
             let mut decided: Bb = 0;
             let mut moved_vec: Vec<u8> = Vec::new();
             let n_dec = rng.gen_range(0..=friends.len().min(3));
             for &f in friends.iter().skip(1).take(n_dec) {
                 let (_, fu) = s.piece_at(f).unwrap();
-                let k = if allow_exile && !s.stats_for(0, fu).necromancer && rng.gen_range(0..3u8) == 0 {
+                let k = if !s.stats_for(0, fu).necromancer && rng.gen_range(0..3u8) == 0 {
                     MOVE_EXILE
                 } else {
                     0
@@ -26992,7 +26696,7 @@ mod t1_p0_multi_tests {
                 fixes.push(Fix::Move { cell: f, k });
             }
 
-            let mut ts = TurnSat::new_with_exile(&s, allow_exile);
+            let mut ts = TurnSat::new(&s);
             let sat = ts.complete(&fixes);
             let sat_wit = match sat {
                 SatResult::Witness(w, _) => Some(w),
@@ -27002,27 +26706,27 @@ mod t1_p0_multi_tests {
             let sat_ok = sat_wit.is_some();
             partial_checked += 1;
 
-            // 1. Check `plan_realize_exile` vs TurnSat.
+            // 1. Check `plan_realize` vs TurnSat.
             let prev_legal = set_legal_test_override(Some(true));
             set_dp_tl(Some(true));
-            match plan_realize_exile(&s, &spec, decided, fated, allow_exile) {
+            match plan_realize(&s, &spec, decided, fated) {
                 Plan::Found(w) => {
-                    assert!(sat_ok, "plan_realize_exile FALSE ACCEPT at pos={pos_idx}");
+                    assert!(sat_ok, "plan_realize FALSE ACCEPT at pos={pos_idx}");
                     assert!(
-                        attack_part_exile(&s, &w, allow_exile).is_some(),
-                        "plan_realize_exile witness failed attack_part_exile at pos={pos_idx}"
+                        attack_part(&s, &w).is_some(),
+                        "plan_realize witness failed attack_part at pos={pos_idx}"
                     );
                     plan_found += 1;
                 }
                 Plan::Impossible => {
-                    assert!(!sat_ok, "plan_realize_exile FALSE REJECT at pos={pos_idx}");
+                    assert!(!sat_ok, "plan_realize FALSE REJECT at pos={pos_idx}");
                     plan_imp += 1;
                 }
                 Plan::Unknown => {}
             }
 
             // 2. Check `legal_check_exile` vs TurnSat.
-            match legal_check_exile(&s, &spec, &fated_vec, &moved_vec, allow_exile) {
+            match legal_check(&s, &spec, &fated_vec, &moved_vec) {
                 Some(Ok((_, path))) => {
                     assert!(sat_ok, "legal_check_exile FALSE ACCEPT at pos={pos_idx}");
                     let _ = replay_legal(&s, &path);
@@ -27038,7 +26742,7 @@ mod t1_p0_multi_tests {
 
             // 3. Check `positions_exists` & `positions` parity and soundness.
             let mut scratch = RelaxedScratch::new();
-            let can_ex = fill_attackers(&s, &spec, &moved_vec, 0, 0, allow_exile, &mut scratch.atk);
+            let can_ex = fill_attackers(&s, &spec, &moved_vec, 0, 0, &mut scratch.atk);
             if let Some(tgts) = kill_targets(&s, &spec, &scratch.atk) {
                 let mut b1 = 2000u32;
                 let mut b2 = 2000u32;
@@ -27069,7 +26773,6 @@ mod t1_p0_multi_tests {
 
                 // Test `combat_move_masks` soundness on a Stage::Moves prefix of `w`.
                 let mut st = StepState::begin(&s, pos_idx as u64);
-                st.allow_exile = allow_exile;
                 for &e in &st.enemies {
                     st.spec.targets[e as usize] = w.targets[e as usize];
                 }
@@ -27100,7 +26803,7 @@ mod t1_p0_multi_tests {
                         let r_nc = ts.complete(&nc_fixes);
                         assert!(
                             matches!(r_nc, SatResult::Witness(..)),
-                            "combat_move_masks UNSOUND nc_fast_ok at pos={pos_idx} (allow_exile={allow_exile})"
+                            "combat_move_masks UNSOUND nc_fast_ok at pos={pos_idx}"
                         );
                         combat_split_checked += 1;
                         break;
@@ -27246,7 +26949,7 @@ mod necro_variant_tests {
 
         // 2. positions_exists & positions (`N2`) must accept Ranged Necro at distance 2.
         let mut atk = Vec::new();
-        fill_attackers(&s, &sp, &[n0], 0, 0, false, &mut atk);
+        fill_attackers(&s, &sp, &[n0], 0, 0, &mut atk);
         let tgts = kill_targets(&s, &sp, &atk).expect("Ranged Necro reaches z_d2");
         let (mut b1, mut b2) = (2000u32, 2000u32);
         assert_eq!(positions_exists(&s, &tgts, &atk, 0, &mut b1), Some(true));
@@ -27288,7 +26991,7 @@ mod necro_variant_tests {
 
         // `positions_exists` & `positions` (`N2`) must allow Flurry (`***`) to cover all 3 from water hex `w`.
         let mut atk = Vec::new();
-        fill_attackers(&s, &sp, &[], 0, 0, false, &mut atk);
+        fill_attackers(&s, &sp, &[], 0, 0, &mut atk);
         let tgts = kill_targets(&s, &sp, &atk).expect("Flurry Necro covers all 3 targets");
         let (mut b1, mut b2) = (2000u32, 2000u32);
         assert_eq!(positions_exists(&s, &tgts, &atk, 0, &mut b1), Some(true));
@@ -27364,7 +27067,7 @@ mod realizer_zero_tests {
     use playground_core::Game;
 
     use super::{
-        attack_part_exile, dp_realize_outcome_bounded, exact_complete_exile, exact_deadline,
+        attack_part, dp_realize_outcome_bounded, exact_complete, exact_deadline,
         no_handoff, DpOutcome, RootedExactGuard, DP_STATS, EXACT_SAT_FALLBACK,
         ROOTED_EXACT_DEADLINE_US,
     };
@@ -27468,7 +27171,7 @@ mod realizer_zero_tests {
 
         // Subcase 2 (conservative `can_prove_impossible = combat_exiles == 0`, Option A #1516):
         // An unsolvable combat-exile declaration returns `DpOutcome::Unsupported` (never falsely
-        // accepted, and never claiming `Impossible` when `combat_exiles != 0`), while `exact_complete_exile`
+        // accepted, and never claiming `Impossible` when `combat_exiles != 0`), while `exact_complete`
         // proves it unrealizable with 0 `sat_fallback`.
         let mut s3 = blank_state();
         let c_z1 = idx(1, 3);
@@ -27492,7 +27195,7 @@ mod realizer_zero_tests {
             matches!(r3, DpOutcome::Unsupported),
             "combat-exile non-realizable spec must stay conservatively DpOutcome::Unsupported, got {r3:?}"
         );
-        assert!(exact_complete_exile(&s3, &sp3, true).is_none());
+        assert!(exact_complete(&s3, &sp3).is_none());
         assert_eq!(EXACT_SAT_FALLBACK.load(Ordering::Relaxed), sat0);
     }
 
@@ -27592,7 +27295,7 @@ mod realizer_zero_tests {
         assert!(end.piece_at(c_r1).is_none());
         assert!(end.piece_at(c_r2).is_none());
 
-        let path = exact_complete_exile(&s, &spec, true).expect("complete spec must realize");
+        let path = exact_complete(&s, &spec).expect("complete spec must realize");
         let _ = replay_path(&s, &path);
         assert_eq!(
             EXACT_SAT_FALLBACK.load(Ordering::Relaxed),
@@ -27663,7 +27366,7 @@ mod realizer_zero_tests {
             assert!(end.piece_at(t).is_none());
         }
 
-        // 2. RootedExactGuard arms 2500us default deadline + no_handoff, while `attack_part_exile`
+        // 2. RootedExactGuard arms 2500us default deadline + no_handoff, while `attack_part`
         // suspends the deadline so complete-declaration realization always runs unbounded.
         let _g = RootedExactGuard::enter();
         assert_eq!(
@@ -27686,8 +27389,8 @@ mod realizer_zero_tests {
         spf.targets[fe2 as usize] = TARGET_UNSUMMON;
         spf.targets[fe3 as usize] = TARGET_UNSUMMON;
         spf.targets[c_n1 as usize] = TARGET_STAY;
-        let post = attack_part_exile(&sf, &spf, true)
-            .expect("attack_part_exile must realize complete spec under RootedExactGuard");
+        let post = attack_part(&sf, &spf)
+            .expect("attack_part must realize complete spec under RootedExactGuard");
         assert!(post.piece_at(fe1).is_none());
         assert!(post.piece_at(fe2).is_none());
         assert!(post.piece_at(fe3).is_none());
@@ -27979,7 +27682,6 @@ mod spells_wave2_tests {
 
     fn enter_pcb(s: &MinionsState, seed: u64) -> StepState {
         let mut st = StepState::begin(s, seed);
-        st.allow_exile = true;
         while st.stage == Stage::Fates {
             let c = st.undecided()[0];
             let w = *st.witness();
@@ -28025,7 +27727,6 @@ mod spells_wave2_tests {
         // Enemy NECRO_BASIC has def 7 -> 5 pre-damage leaves 2 HP (> 0, <= Serpent atk 3).
         s_kill.set_damage_on(e_necro, 5);
         let mut st_k = StepState::begin(&s_kill, 3);
-        st_k.allow_exile = true;
         assert_eq!(st_k.stage, Stage::Fates);
         let f_opts = st_k.options();
         assert!(f_opts.contains(&1), "TARGET_KILL on enemy Necro must be legal: {f_opts:?}");
@@ -28044,8 +27745,7 @@ mod spells_wave2_tests {
 
         // 2-pt board reset mid-turn Necro kill: goes through finish_combat_for_pcb -> next_turn!
         let s_reset = s_kill.clone().with_points_to_win(2);
-        let mut st_r = StepState::begin(&s_reset, 5);
-        st_r.allow_exile = true;
+        let st_r = StepState::begin(&s_reset, 5);
         let mut cur_r = st_r.child(1);
         while cur_r.stage == Stage::Moves {
             let m_opts = cur_r.options();
@@ -28165,17 +27865,17 @@ mod spells_wave3456_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        attack_part_exile, can_possibly_kill_necro_spells, clear_pcb_ctx_static_cache,
-        clear_pcb_done_memo, combat_check_exile, combat_core_masks, combat_seed_targets_split,
+        attack_part, can_possibly_kill_necro_spells, clear_pcb_ctx_static_cache,
+        clear_pcb_done_memo, combat_check, combat_core_masks, combat_seed_targets_split,
         decide_with_terrain_cached, dp_decide_log, dp_realize_outcome_bounded, exact_cache_has,
-        exact_cache_put, exact_complete_exile, extract_combat_plan_spends,
+        exact_cache_put, exact_complete, extract_combat_plan_spends,
         has_spell_combat_assist, is_pending, is_zero_spell_witness, known_realizable_status,
         pcb_ctx_static_get, pcb_done_o1_plausible_spawns, pure_unit_complete_bound_ok,
         realize_sequential, reconcile_combat_disps, relaxed_dp, resolve_terrain_verdict_for_pcb,
         retreated_orig_bb_for_moves, sat_complete_fallback, set_lazy_witness_test_override,
         side_bb, spell_hall_check_for_direct, spell_hall_feasible_spec, take_refute_core,
         take_undecided, terrain_clear_masks, tl_exact_sat_fallback_count,
-        tl_finish_moves_fail_count, turn_actions, turn_actions_exile, undec_reason_snapshot,
+        tl_finish_moves_fail_count, turn_actions, undec_reason_snapshot,
         CsState, DpOutcome, ExactMemo, FastCheck, MoveSpellRelaxedCtx, PcbCtxStatic, SpellEvalCtx,
         SpellHallFail, Stage, StepState, CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, CS_NORMALIZE_CHOICE,
         CS_RELOCATE_BASE_CHOICE, END_DUR_BLOCKADE_CHOICE, END_DUR_DONE_CHOICE, END_DUR_DOOM_CHOICE,
@@ -28184,7 +27884,7 @@ mod spells_wave3456_tests {
         SETTLE_USE_WELL_CHOICE, SPELL_PHASE_S0_ALT_CARD, SPELL_PHASE_S1_WELL,
     };
     use crate::direct_spell_dp::{try_solve_direct, DirectResult};
-    use crate::legal::{check_exile_with_end, disp_tier2_may_help_spec, DestCommit};
+    use crate::legal::{check_with_end, disp_tier2_may_help_spec, DestCommit};
     use crate::bitboard::{bit, cells, has, Bb};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::units::Attack;
@@ -28267,7 +27967,6 @@ mod spells_wave3456_tests {
 
     fn stay_all_to_joint(base: &MinionsState, salt: u64) -> StepState {
         let mut st = StepState::begin(base, salt);
-        st.allow_exile = true;
         while st.stage == Stage::Fates {
             let c = st.undecided()[0];
             let w = *st.witness();
@@ -28409,7 +28108,6 @@ mod spells_wave3456_tests {
         s_rf.cells[e_cell as usize] = encode_cell(1, Unit::GHOST); // def 4
         s_rf.set_damage_on(e_cell, 1); // 1 existing damage -> Warg(1) + Fester(1) + Repeat(Fester)(1) = 4!
         let mut st = StepState::begin(&s_rf, 41);
-        st.allow_exile = true;
         while st.stage == Stage::Fates {
             let c = st.undecided()[0];
             let (opts, wits) = st.with_next(c).lattice_options();
@@ -28452,7 +28150,6 @@ mod spells_wave3456_tests {
         s_rd.cells[f_chip as usize] = encode_cell(0, Unit::WARG);
         s_rd.cells[e_cell as usize] = encode_cell(1, Unit::GHOST);
         let mut st_rd = StepState::begin(&s_rd, 42);
-        st_rd.allow_exile = true;
         while st_rd.stage == Stage::Fates {
             let c = st_rd.undecided()[0];
             let (opts, wits) = st_rd.with_next(c).lattice_options();
@@ -28623,7 +28320,6 @@ mod spells_wave3456_tests {
         s_ret.cells[sk_orig as usize] = encode_cell(0, Unit::WARG);
         s_ret.cells[e_sk as usize] = encode_cell(1, Unit::SKELETON);
         let mut st_ret = StepState::begin(&s_ret, 44);
-        st_ret.allow_exile = true;
         while st_ret.stage == Stage::Fates {
             let c = st_ret.undecided()[0];
             let (opts, wits) = st_ret.with_next(c).lattice_options();
@@ -28689,7 +28385,6 @@ mod spells_wave3456_tests {
         s_inf.cells[sk_orig as usize] = encode_cell(0, Unit::WARG);
         s_inf.cells[e_sk as usize] = encode_cell(1, Unit::SKELETON);
         let mut st_inf = StepState::begin(&s_inf, 46);
-        st_inf.allow_exile = true;
         while st_inf.stage == Stage::Fates {
             let c = st_inf.undecided()[0];
             let (opts, wits) = st_inf.with_next(c).lattice_options();
@@ -29307,8 +29002,8 @@ mod spells_wave3456_tests {
     }
 
     /// Reproduces the exact re-entrancy call chain caught by Full-46 soak (`#27`):
-    /// `combat_check_exile` -> `combat_decide_with_terrain` -> `attack_part_combat_only` ->
-    /// `steps::turn_actions` -> `exact_complete_exile` -> `combat_check_exile` on a state with
+    /// `combat_check` -> `combat_decide_with_terrain` -> `attack_part_combat_only` ->
+    /// `steps::turn_actions` -> `exact_complete` -> `combat_check` on a state with
     /// multiple clearable terrains where `realize_attack` & `realize_sequential` fall short
     /// (delayed move-attack-exile relay onto `b=(2,2)`: `f_2` at `b` moves to `d=(2,1)` and in
     /// the same greedy `M` pass `f_3` at `e=(2,3)` (`32 > 22`) immediately plugs `b`, blocking
@@ -29317,10 +29012,10 @@ mod spells_wave3456_tests {
     /// remains clearable on `s0`).
     /// Also verifies zero `EXACT_CACHE` reverse-poisoning and zero `MEMO`/`XMEMO` poisoning.
     #[test]
-    fn terrain_reentry_combat_check_exile_no_panic_no_poison() {
+    fn terrain_reentry_combat_check_no_panic_no_poison() {
         // Two clearable terrains: `Flood` at (1,0) blocks ground Zombie f_mover (0,1)->(1,0);
         // `Earthquake` at (4,0) stays clearable even AFTER `Normalize(Flood)` so
-        // `terrain_clear_masks(&s0) > 1` still holds inside `attack_part_combat_only(&s0, &fc, true)`!
+        // `terrain_clear_masks(&s0) > 1` still holds inside `attack_part_combat_only(&s0, &fc)`!
         let mut s = full46_board(4, 0, &[SpellId::Normalize, SpellId::Normalize], true);
         let h_flood = idx(1, 0);
         let h_eq = idx(4, 0);
@@ -29356,7 +29051,7 @@ mod spells_wave3456_tests {
         // Confirm that even after `Normalize(Flood)`, pure `realize_attack` and
         // `realize_sequential` fall short (greedy `M` plugs `b` with `f_3` before `f_ex` can
         // relay), so `attack_part_combat_only(&s0, ...)` MUST fall through to
-        // `steps::turn_actions` -> `exact_complete_exile` -> re-entrant `combat_check_exile`!
+        // `steps::turn_actions` -> `exact_complete` -> re-entrant `combat_check`!
         let mv_norm = MinionsMove::CastSpell {
             spell: SpellId::Normalize,
             target: h_flood,
@@ -29381,7 +29076,7 @@ mod spells_wave3456_tests {
 
         // 1. Pre-check: `attack_part_combat_only` MUST reject `s` (Flood blocks f_mover; must not
         //    silently truncate `Normalize` into `Ok((s, []))` or poison `MEMO`/`XMEMO`).
-        let r_pre = attack_part_combat_only(&s, &spec, true);
+        let r_pre = attack_part_combat_only(&s, &spec);
         assert!(
             r_pre.is_err(),
             "attack_part_combat_only must reject when terrain blocks combat, got: {:?}",
@@ -29393,13 +29088,13 @@ mod spells_wave3456_tests {
             "in_terrain_solve must not poison MEMO with FastCheck::Impossible"
         );
 
-        // 2. Top-level `combat_check_exile` enters `combat_decide_with_terrain`, clears Flood via
+        // 2. Top-level `combat_check` enters `combat_decide_with_terrain`, clears Flood via
         //    `Normalize(Flood)` -> `s0` (still has clearable Earthquake!), calls
-        //    `attack_part_combat_only(&s0, &fc, true)` -> `turn_actions` -> `exact_complete_exile`
-        //    -> re-entrant `combat_check_exile`: must NOT panic or recurse infinitely!
-        let res = combat_check_exile(&s, &spec, &fated, &moved, true)
-            .expect("combat_check_exile must decide")
-            .expect("combat_check_exile must accept via Normalize(Flood) + delayed exile relay");
+        //    `attack_part_combat_only(&s0, &fc)` -> `turn_actions` -> `exact_complete`
+        //    -> re-entrant `combat_check`: must NOT panic or recurse infinitely!
+        let res = combat_check(&s, &spec, &fated, &moved)
+            .expect("combat_check must decide")
+            .expect("combat_check must accept via Normalize(Flood) + delayed exile relay");
         let (_, acts) = res;
         assert!(
             acts.iter().any(|m| matches!(
@@ -29453,11 +29148,11 @@ mod spells_wave3456_tests {
             "Earthquake must remain untouched"
         );
 
-        // 3. Top-level `exact_complete_exile` populates `EXACT_CACHE` with the `Normalize` path;
+        // 3. Top-level `exact_complete` populates `EXACT_CACHE` with the `Normalize` path;
         //    a subsequent `attack_part_combat_only` MUST still reject (no `EXACT_CACHE` reverse
         //    poisoning!).
         let cached_path =
-            exact_complete_exile(&s, &spec, true).expect("top-level exact_complete_exile ok");
+            exact_complete(&s, &spec).expect("top-level exact_complete ok");
         assert!(
             cached_path.iter().any(|m| matches!(
                 m,
@@ -29469,7 +29164,7 @@ mod spells_wave3456_tests {
             "top-level path must use Normalize"
         );
         assert!(
-            attack_part_combat_only(&s, &spec, true).is_err(),
+            attack_part_combat_only(&s, &spec).is_err(),
             "attack_part_combat_only must not accept cached Normalize path from EXACT_CACHE"
         );
     }
@@ -29693,7 +29388,7 @@ mod spells_wave3456_tests {
         // Reference oracle matching the exact pre-optimization `verify_complete_combat_spec`
         // cascade (including `attack_part_combat_only`, `enumerate_combat_pareto`, `spell_sat_complete`,
         // and `decide_with_terrain_cached`).
-        let oracle_verify = |st: &StepState, spec: &TurnSpec, allow_exile: bool, for_pcb: bool| -> bool {
+        let oracle_verify = |st: &StepState, spec: &TurnSpec, for_pcb: bool| -> bool {
             let (combat_mask, _, _, _) = if for_pcb {
                 combat_core_masks(&st.base, spec)
             } else {
@@ -29714,10 +29409,10 @@ mod spells_wave3456_tests {
 
             if !has_w5_trigger {
                 if for_pcb {
-                    if attack_part_combat_only(&st.base, &fc_spec, allow_exile).is_ok() {
+                    if attack_part_combat_only(&st.base, &fc_spec).is_ok() {
                         return true;
                     }
-                } else if attack_part_exile(&st.base, &fc_spec, allow_exile).is_some() {
+                } else if attack_part(&st.base, &fc_spec).is_some() {
                     return true;
                 }
             }
@@ -29737,22 +29432,22 @@ mod spells_wave3456_tests {
                     fixes.push(Fix::Move { cell: f, k });
                 }
                 if let SatResult::Witness(w, order) =
-                    spell_sat_complete(&st.base, &fixes, allow_exile)
+                    spell_sat_complete(&st.base, &fixes)
                 {
                     if sat_verify(&st.base, &w, &order).is_ok() {
                         return true;
                     }
                 }
-                if !enumerate_combat_pareto(&st.base, &fixes, allow_exile).is_empty() {
+                if !enumerate_combat_pareto(&st.base, &fixes).is_empty() {
                     return true;
                 }
             }
             if has_w5_trigger {
                 if for_pcb {
-                    if attack_part_combat_only(&st.base, &fc_spec, allow_exile).is_ok() {
+                    if attack_part_combat_only(&st.base, &fc_spec).is_ok() {
                         return true;
                     }
-                } else if attack_part_exile(&st.base, &fc_spec, allow_exile).is_some() {
+                } else if attack_part(&st.base, &fc_spec).is_some() {
                     return true;
                 }
             }
@@ -29769,7 +29464,6 @@ mod spells_wave3456_tests {
                         &fc_spec,
                         &fated,
                         &moved,
-                        allow_exile,
                     ),
                     TerrainCombatVerdict::Accept { .. }
                 ) {
@@ -29856,9 +29550,9 @@ mod spells_wave3456_tests {
                 }
                 for &for_pcb in &[true, false] {
                     let got = st
-                        .verify_complete_combat_spec(&spec, false, for_pcb)
+                        .verify_complete_combat_spec(&spec, for_pcb)
                         .is_some();
-                    let exp = oracle_verify(&st, &spec, false, for_pcb);
+                    let exp = oracle_verify(&st, &spec, for_pcb);
                     assert_eq!(
                         got, exp,
                         "trial {trial} q {q} for_pcb={for_pcb}: verify_complete_combat_spec mismatch vs oracle"
@@ -29916,13 +29610,13 @@ mod spells_wave3456_tests {
         // Warm up the per-turn cache across candidates (some candidates are pruned by SpellHallBound
         // before ever touching SAT), then verify ZERO fresh solver builds on the warm pass!
         for sp in &specs_bench {
-            let _ = st_bench.verify_complete_combat_spec(sp, false, true);
+            let _ = st_bench.verify_complete_combat_spec(sp, true);
         }
         let builds_before = sat_solver_builds();
         let t_opt = Instant::now();
         let mut opt_hits = 0usize;
         for sp in &specs_bench {
-            if st_bench.verify_complete_combat_spec(sp, false, true).is_some() {
+            if st_bench.verify_complete_combat_spec(sp, true).is_some() {
                 opt_hits += 1;
             }
         }
@@ -29952,7 +29646,7 @@ mod spells_wave3456_tests {
                 };
                 fixes.push(Fix::Move { cell: f, k });
             }
-            let mut fresh_sat = TurnSat::new_with_spells(&st_bench.base, false);
+            let mut fresh_sat = TurnSat::new_with_spells(&st_bench.base);
             let _ = fresh_sat.complete(&fixes);
         }
         let old_ms = t_old.elapsed().as_secs_f64() * 1000.0;
@@ -30191,13 +29885,13 @@ mod spells_wave3456_tests {
             let mut spec = TurnSpec::empty();
             spec.targets[e as usize] = TARGET_KILL;
             assert!(
-                spell_hall_feasible_spec(&s, &spec, &[], 0, false, 1),
+                spell_hall_feasible_spec(&s, &spec, &[], 0, 1),
                 "A1: Mode-B ManaWell -> Repeat -> Dismember -> Dismember (+6 dmg) MUST pass!"
             );
             // Exact tightness: need = 7 cannot be reached with only {ManaWell, Repeat, Dismember} and 0 attackers.
             s.set_damage_on(e, 1); // need = 7
             assert!(
-                !spell_hall_feasible_spec(&s, &spec, &[], 0, false, 1),
+                !spell_hall_feasible_spec(&s, &spec, &[], 0, 1),
                 "A1: need=7 with only +6 max Mode-B spell dmg MUST reject!"
             );
             // Also verify `repeat_armed` under `inf = true`: 0 additional Phi for bounced Dismember.
@@ -30211,7 +29905,7 @@ mod spells_wave3456_tests {
                 sp.repeat_spell = true;
             }
             assert!(
-                spell_hall_feasible_spec(&s_arm, &spec, &[], 0, false, 1),
+                spell_hall_feasible_spec(&s_arm, &spec, &[], 0, 1),
                 "A1: inf=true + repeat_armed -> Dismember(0) + Dismember(1) + Fester(1) = +7 dmg MUST pass!"
             );
             // `Repeat` bouncing `CriticalHit` with 2 attackers (2x Skeleton atk 2 = 4 base, +2 +2 = 8 dmg).
@@ -30228,7 +29922,7 @@ mod spells_wave3456_tests {
             s_crit.cells[e as usize] = encode_cell(1, Unit::GHOST);
             buff_def(&mut s_crit, e, 1, false); // def 8
             assert!(
-                spell_hall_feasible_spec(&s_crit, &spec, &[], 0, false, 1),
+                spell_hall_feasible_spec(&s_crit, &spec, &[], 0, 1),
                 "A1: Repeat -> CriticalHit on 2 Skeletons (4 + 2 + 2 = 8 dmg) MUST pass!"
             );
         }
@@ -30251,12 +29945,12 @@ mod spells_wave3456_tests {
             let mut spec = TurnSpec::empty();
             spec.targets[e as usize] = TARGET_KILL;
             assert!(
-                spell_hall_feasible_spec(&s, &spec, &[], 0, false, 1),
+                spell_hall_feasible_spec(&s, &spec, &[], 0, 1),
                 "A2: SoulCatcher(1) with pre-existing doom_count>0 and hand_doom==0 MUST pass!"
             );
             assert!(
                 !matches!(
-                    combat_check_exile(&s, &spec, &[e], &[], false),
+                    combat_check(&s, &spec, &[e], &[]),
                     Some(Err(_))
                 ),
                 "A2: legal::decide must NOT reject pre-doomed SoulCatcher(1) kill!"
@@ -30278,7 +29972,7 @@ mod spells_wave3456_tests {
             let mut spec2 = TurnSpec::empty();
             spec2.targets[e2 as usize] = TARGET_KILL;
             assert!(
-                spell_hall_feasible_spec(&s2, &spec2, &[], 0, false, 1),
+                spell_hall_feasible_spec(&s2, &spec2, &[], 0, 1),
                 "A2: pre-doomed non-persistent enemy killed by Necro `*` MUST pass!"
             );
         }
@@ -30295,7 +29989,7 @@ mod spells_wave3456_tests {
             let mut spec = TurnSpec::empty();
             spec.targets[e as usize] = TARGET_KILL;
             assert!(
-                spell_hall_feasible_spec(&s, &spec, &[], 0, false, 1),
+                spell_hall_feasible_spec(&s, &spec, &[], 0, 1),
                 "A3: Attack::Unsummon(3) + 2x CriticalHit vs Persistent need=5 MUST pass!"
             );
             // With only 1x CriticalHit, max dmg is 3 + 1 = 4 < 5 -> reject!
@@ -30305,7 +29999,7 @@ mod spells_wave3456_tests {
             buff_def(&mut s_short, e, 1, true);
             s_short.set_damage_on(e, 3); // need = 5
             assert!(
-                !spell_hall_feasible_spec(&s_short, &spec, &[], 0, false, 1),
+                !spell_hall_feasible_spec(&s_short, &spec, &[], 0, 1),
                 "A3: Attack::Unsummon(3) + 1x CriticalHit vs Persistent need=5 (max 4) MUST reject!"
             );
 
@@ -30322,7 +30016,7 @@ mod spells_wave3456_tests {
             let mut spec_itv = TurnSpec::empty();
             spec_itv.targets[e_p as usize] = TARGET_KILL;
             assert!(
-                spell_hall_feasible_spec(&s_itv, &spec_itv, &[], 0, false, 1),
+                spell_hall_feasible_spec(&s_itv, &spec_itv, &[], 0, 1),
                 "A3: IntoTheVoid + CriticalHit vs Persistent (need=2) MUST pass!"
             );
 
@@ -30337,7 +30031,7 @@ mod spells_wave3456_tests {
             let mut spec_um = TurnSpec::empty();
             spec_um.targets[e_p2 as usize] = TARGET_KILL;
             assert!(
-                spell_hall_feasible_spec(&s_um, &spec_um, &[], 0, false, 1),
+                spell_hall_feasible_spec(&s_um, &spec_um, &[], 0, 1),
                 "A3: UnholyMight + CriticalHit vs Persistent (need=2) MUST pass!"
             );
         }
@@ -30598,7 +30292,7 @@ mod spells_wave3456_tests {
                 }
                 if any_rem {
                     let cm = terrain_clear_masks(&s);
-                    if !spell_hall_feasible_spec(&s, &spec, &[], 0, true, cm) {
+                    if !spell_hall_feasible_spec(&s, &spec, &[], 0, cm) {
                         let sp = s.spells.as_deref().unwrap();
                         panic!(
                             "case={case}: SpellHallBound FN! mana={} inf={} rep_armed={} hand={hand:?} trace={trace:?} enemies={:?}",
@@ -30628,11 +30322,11 @@ mod spells_wave3456_tests {
                     let mut spec = TurnSpec::empty();
                     spec.targets[e as usize] = fate;
                     let open = side_bb(&s, 1) & !bit(e);
-                    let bound_ok = spell_hall_feasible_spec(&s, &spec, &[], open, true, cm);
+                    let bound_ok = spell_hall_feasible_spec(&s, &spec, &[], open, cm);
                     if !bound_ok {
                         pruned_infeasible += 1;
                         let fixes = [Fix::Fate { cell: e, t: fate }];
-                        if let SatResult::Witness(w, order) = spell_sat_complete(&s, &fixes, true) {
+                        if let SatResult::Witness(w, order) = spell_sat_complete(&s, &fixes) {
                             assert!(
                                 sat_verify(&s, &w, &order).is_err(),
                                 "case={case}: SpellHallBound rejected a verified TurnSat witness!"
@@ -30655,7 +30349,7 @@ mod spells_wave3456_tests {
         s_m.cells[e as usize] = encode_cell(1, Unit::SKELETON); // def 2
         let mut spec_m = TurnSpec::empty();
         spec_m.targets[e as usize] = TARGET_KILL;
-        let ctx = MoveSpellRelaxedCtx::new(&s_m, &spec_m, &[], f, false, 1).expect("srctx");
+        let ctx = MoveSpellRelaxedCtx::new(&s_m, &spec_m, &[], f, 1).expect("srctx");
         assert!(ctx.feasible(&s_m, &spec_m, Some(idx(2, 2))));
         assert!(!ctx.feasible(&s_m, &spec_m, Some(idx(0, 2))));
     }
@@ -30948,7 +30642,7 @@ mod spells_wave3456_tests {
             }
             assert!(
                 !matches!(
-                    combat_check_exile(&sb, &spec, &enemies, &moved, true),
+                    combat_check(&sb, &spec, &enemies, &moved),
                     Some(Err(_))
                 ),
                 "case={case}: legal::decide false reject on realizable disp rollout! trace={trace:?}"
@@ -31011,7 +30705,7 @@ mod spells_wave3456_tests {
                 if !is_pending(&wits[kill_idx]) {
                     concrete_fate_wits += 1;
                     assert!(
-                        attack_part_combat_only(&s, &wits[kill_idx], true).is_ok(),
+                        attack_part_combat_only(&s, &wits[kill_idx]).is_ok(),
                         "restored 0-spell ictx fate witness must realize legally!"
                     );
                 }
@@ -31053,7 +30747,7 @@ mod spells_wave3456_tests {
     }
 
     /// Blocker A regression:
-    /// 1. `check_exile_with_end` MUST return `end_opt == None` when `p.actions` casts combat spells.
+    /// 1. `check_with_end` MUST return `end_opt == None` when `p.actions` casts combat spells.
     /// 2. `exact_cache_put` MUST NOT cache spell-spending paths under `SpellTurnSpec::EMPTY`.
     /// 3. `finish_combat_for_pcb` on a pure-unit combat core with unaffordable combat spells
     ///    (`!has_combat_spells`) MUST NOT increment `EXACT_SAT_FALLBACK` or `FINISH_MOVES_FAIL`.
@@ -31071,7 +30765,7 @@ mod spells_wave3456_tests {
         sp.moves[idx(0, 0) as usize] = 0;
         sp.moves[z as usize] = 0;
 
-        let res = check_exile_with_end(&s, &sp, &[e, idx(4, 4)], &[idx(0, 0), z], false);
+        let res = check_with_end(&s, &sp, &[e, idx(4, 4)], &[idx(0, 0), z]);
         if let Some(Ok((w, path, end_opt))) = res {
             let used_spell = path.iter().any(|m| {
                 matches!(
@@ -31084,7 +30778,7 @@ mod spells_wave3456_tests {
             assert!(used_spell, "expected Fester cast in realization path");
             assert!(
                 end_opt.is_none(),
-                "check_exile_with_end MUST NOT return ictx Some(p.end) when spells were cast!"
+                "check_with_end MUST NOT return ictx Some(p.end) when spells were cast!"
             );
             exact_cache_put(&s, &w, &path);
             assert!(
@@ -31103,7 +30797,6 @@ mod spells_wave3456_tests {
         let fail0 = tl_finish_moves_fail_count();
         let sat0 = tl_exact_sat_fallback_count();
         let mut st2 = StepState::begin(&s2, 505);
-        st2.allow_exile = true;
         while st2.stage == Stage::Fates {
             let cur_e = st2.enemies[st2.idx];
             let ch = if cur_e == ec { TARGET_KILL } else { TARGET_STAY };
@@ -31590,7 +31283,6 @@ mod spells_wave3456_tests {
                 &friends_cells,
                 &[DestCommit::Open, DestCommit::Open],
                 &enemies_cells,
-                false,
                 1,
             );
             assert_eq!(res_unrem, Err(SpellHallFail::Unremovable(e_far)));
@@ -31603,7 +31295,6 @@ mod spells_wave3456_tests {
                 &friends_cells,
                 &[DestCommit::Open, DestCommit::At(idx(8, 8))],
                 &enemies_cells,
-                false,
                 1,
             );
             assert_eq!(res_mv, Err(SpellHallFail::MoverUnreachable(f1)));
@@ -31620,7 +31311,6 @@ mod spells_wave3456_tests {
                 &friends_cells,
                 &[DestCommit::Open, DestCommit::Open],
                 &enemies_cells,
-                false,
                 1,
             );
             match res_def {
@@ -31874,10 +31564,10 @@ mod spells_wave3456_tests {
             assert!(
                 und,
                 "repeat_spell midturn state must set UNDECIDED (hall={} e1_def={} dmg={} core={core_dbg:?} check={:?})",
-                spell_hall_feasible_spec(&s_mid, &st.spec, &[], 0, true, 1),
+                spell_hall_feasible_spec(&s_mid, &st.spec, &[], 0, 1),
                 s_mid.effective_stats_at(e1).defense,
                 s_mid.damage_on(e1),
-                check_exile_with_end(&s_mid, &st.spec, &[enec, e1], &[], true).map(|r| r.is_ok())
+                check_with_end(&s_mid, &st.spec, &[enec, e1], &[]).map(|r| r.is_ok())
             );
             assert!(
                 core_dbg.is_none(),
@@ -31892,16 +31582,12 @@ mod spells_wave3456_tests {
     }
 
     /// Regression for `#295` Item 1 (`sat_fallback = 417` -> `0`):
-    /// 1. `attack_part_combat_only(&s, &spec, false)` and `turn_actions_exile(&s, &spec, false)`
-    ///    MUST thread `allow_exile = false` through `exact_complete_exile` / `sat_complete_fallback`
-    ///    and NEVER synthesize an illegal-exile witness or increment `EXACT_SAT_FALLBACK`.
-    /// 2. `exact_complete_exile` / `turn_actions_exile` on a spell-assisted board realizable via
+    /// 1. Unrealizable combat+disp queries keep `EXACT_SAT_FALLBACK == 0`.
+    /// 2. `exact_complete` / `turn_actions` on a spell-assisted board realizable via
     ///    `direct_spell_dp::try_solve_direct` MUST realize with `sat_fallback == 0`.
     #[test]
-    fn allow_exile_false_never_triggers_sat_fallback_and_direct_spell_dp_realizes_zero_fallback() {
-        // Part 1: Board with combat + disp spells where `f_exile` is declared `MOVE_EXILE` or
-        // where combat-only realization fails with `allow_exile = false` while `has_disp_spells`
-        // prevents the early `sat_refuted` bail in `attack_part_combat_only_inner`.
+    fn direct_spell_dp_realizes_zero_fallback_and_unrealizable_keeps_zero_fallback() {
+        // Part 1: Unrealizable spec with BOTH combat + disp spells keeps `sat_fallback == 0`.
         let mut s = full46_board(3, 0, &[SpellId::Fester, SpellId::Stumble], false);
         let z1 = idx(2, 2);
         let z2 = idx(3, 2);
@@ -31910,44 +31596,19 @@ mod spells_wave3456_tests {
         s.cells[z2 as usize] = encode_cell(0, Unit::ZOMBIE);
         s.cells[e1 as usize] = encode_cell(1, Unit::SKELETON);
 
-        let mut spec_exile = TurnSpec::empty();
-        spec_exile.moves[z1 as usize] = offset_index(z1, z2).expect("adj offset");
-        spec_exile.moves[z2 as usize] = MOVE_EXILE;
-        spec_exile.targets[e1 as usize] = TARGET_KILL;
-
         let sat_before = tl_exact_sat_fallback_count();
-        assert!(
-            attack_part_combat_only(&s, &spec_exile, false).is_err(),
-            "attack_part_combat_only(allow_exile=false) must reject MOVE_EXILE"
-        );
-        assert!(
-            turn_actions_exile(&s, &spec_exile, false).is_err(),
-            "turn_actions_exile(allow_exile=false) must reject MOVE_EXILE"
-        );
-        assert!(
-            exact_complete_exile(&s, &spec_exile, false).is_none(),
-            "exact_complete_exile(allow_exile=false) must reject MOVE_EXILE"
-        );
-        assert_eq!(
-            tl_exact_sat_fallback_count(),
-            sat_before,
-            "allow_exile=false rejection must NEVER increment sat_fallback!"
-        );
-
-        // Also test an unrealizable `allow_exile = false` spec with BOTH combat + disp spells
-        // (hits `turn.rs:2269` -> `turn_actions_exile(..., false)` -> `exact_complete_exile(..., false)`).
         let mut spec_imp = TurnSpec::empty();
         let e_far = idx(7, 7);
         s.cells[e_far as usize] = encode_cell(1, Unit::SKELETON);
         spec_imp.targets[e_far as usize] = TARGET_KILL;
         assert!(
-            attack_part_combat_only(&s, &spec_imp, false).is_err(),
-            "unreachable enemy kill must fail under allow_exile=false"
+            attack_part_combat_only(&s, &spec_imp).is_err(),
+            "unreachable enemy kill must fail"
         );
         assert_eq!(
             tl_exact_sat_fallback_count(),
             sat_before,
-            "unreachable combat+disp query under allow_exile=false must keep sat_fallback == 0!"
+            "unreachable combat+disp query must keep sat_fallback == 0!"
         );
 
         // Part 2: Spell-assisted combat realizable via `direct_spell_dp` (Zombie atk 1 + Fester 1
@@ -31962,8 +31623,8 @@ mod spells_wave3456_tests {
         spec_sp.moves[f_z as usize] = 0;
 
         let sat_sp0 = tl_exact_sat_fallback_count();
-        let path_direct = exact_complete_exile(&s_sp, &spec_sp, false)
-            .expect("exact_complete_exile must realize Fester-assisted kill with allow_exile=false");
+        let path_direct = exact_complete(&s_sp, &spec_sp)
+            .expect("exact_complete must realize Fester-assisted kill");
         assert!(
             path_direct.iter().any(|m| matches!(
                 m,
@@ -31972,10 +31633,10 @@ mod spells_wave3456_tests {
                     ..
                 }
             )),
-            "expected Fester cast in exact_complete_exile path: {path_direct:?}"
+            "expected Fester cast in exact_complete path: {path_direct:?}"
         );
-        let acts = turn_actions_exile(&s_sp, &spec_sp, false)
-            .expect("turn_actions_exile must realize Fester-assisted kill with allow_exile=false");
+        let acts = turn_actions(&s_sp, &spec_sp)
+            .expect("turn_actions must realize Fester-assisted kill");
         assert!(
             acts.iter().any(|m| matches!(
                 m,
@@ -31986,14 +31647,10 @@ mod spells_wave3456_tests {
             )),
             "expected Fester cast in realized actions: {acts:?}"
         );
-        assert!(
-            !acts.iter().any(|m| matches!(m, MinionsMove::Exile { .. })),
-            "allow_exile=false must never emit MinionsMove::Exile"
-        );
         assert_eq!(
             tl_exact_sat_fallback_count(),
             sat_sp0,
-            "direct_spell_dp in exact_complete_exile must realize Fester kill with sat_fallback == 0!"
+            "direct_spell_dp in exact_complete must realize Fester kill with sat_fallback == 0!"
         );
     }
 
@@ -32066,7 +31723,7 @@ mod spells_wave3456_tests {
 
         // Precondition 1: `SpellHallBound` MUST pass so `resolve_witness_with_end` reaches `L4790`!
         assert!(
-            spell_hall_feasible_spec(&s, &st.spec, &[f_z, f_fin], 0, true, clearable_masks),
+            spell_hall_feasible_spec(&s, &st.spec, &[f_z, f_fin], 0, clearable_masks),
             "precondition: SpellHallBound must pass so execution reaches L4730/L4790 s_relaxed path"
         );
         // Precondition 2: on `s_relaxed`, `disp_tier2_may_help_spec` MUST be `true`
@@ -32078,7 +31735,6 @@ mod spells_wave3456_tests {
                 &st.spec,
                 &[enec, e_kill, e_kill2],
                 &[f_z, f_fin],
-                true,
             ),
             "precondition: disp_tier2_may_help_spec must be true on s_relaxed (relaxed_disp_clear == false)"
         );
@@ -32102,7 +31758,7 @@ mod spells_wave3456_tests {
             },
         ];
         assert!(
-            matches!(try_solve_direct(&s_relaxed, &fixes, true), DirectResult::Refuted(_)),
+            matches!(try_solve_direct(&s_relaxed, &fixes), DirectResult::Refuted(_)),
             "precondition: direct_spell_dp must return RefutedFull on s_relaxed"
         );
 
@@ -32117,8 +31773,7 @@ mod spells_wave3456_tests {
         assert!(res.is_none(), "infeasible terrain+disp query must return None");
         assert!(
             !und,
-            "Wave-8 Fix (2): query refuted via rel_disp_ex on s_relaxed must NOT set UNDECIDED! before={before:?} after={after:?} core={core:?} allow_exile={}",
-            st.allow_exile
+            "Wave-8 Fix (2): query refuted via rel_disp_ex on s_relaxed must NOT set UNDECIDED! before={before:?} after={after:?} core={core:?}"
         );
         assert_eq!(
             after[1], before[1],
@@ -32141,7 +31796,7 @@ mod spells_wave3456_tests {
         spec_ok.moves[f_fin as usize] = 0;
         let st_ok = StepState::begin(&s, 801);
         assert!(
-            st_ok.verify_complete_combat_spec(&spec_ok, true, false).is_some(),
+            st_ok.verify_complete_combat_spec(&spec_ok, false).is_some(),
             "Query B (f_fin Stay at (4,2) + Normalize + Stumble) MUST be realizable!"
         );
     }
@@ -32196,19 +31851,19 @@ mod spells_wave3456_tests {
 
         let st = StepState::begin(&s, 802);
         assert!(
-            st.verify_complete_combat_spec(&spec_ok, true, false).is_some(),
+            st.verify_complete_combat_spec(&spec_ok, false).is_some(),
             "feasible 0-spell MOVE_EXILE spec must verify"
         );
         assert!(
-            st.verify_complete_combat_spec(&spec_imp, true, false).is_none(),
+            st.verify_complete_combat_spec(&spec_imp, false).is_none(),
             "infeasible 0-spell MOVE_EXILE collision spec must be rejected"
         );
         assert!(
-            sat_complete_fallback(&s, &spec_ok, true).is_some(),
+            sat_complete_fallback(&s, &spec_ok).is_some(),
             "sat_complete_fallback must realize feasible 0-spell spec via direct_spell_dp"
         );
         assert!(
-            sat_complete_fallback(&s, &spec_imp, true).is_none(),
+            sat_complete_fallback(&s, &spec_imp).is_none(),
             "sat_complete_fallback must refute infeasible 0-spell spec via direct_spell_dp"
         );
 
@@ -32413,7 +32068,6 @@ mod spells_wave3456_tests {
             &fc_spec,
             &fated,
             &moved,
-            false,
         );
         match &verdict {
             TerrainCombatVerdict::Accept {
@@ -32443,7 +32097,7 @@ mod spells_wave3456_tests {
         clear_sat_lru_caches();
         let builds0 = sat_solver_builds();
         let mut fc_check = fc_spec;
-        let res = resolve_terrain_verdict_for_pcb(&s, &mut fc_check, false, verdict.clone())
+        let res = resolve_terrain_verdict_for_pcb(&s, &mut fc_check, verdict.clone())
             .expect("resolve_terrain_verdict_for_pcb must accept schedule: None verdict");
         assert_eq!(
             sat_solver_builds(),
@@ -32504,7 +32158,7 @@ mod spells_wave3456_tests {
                 schedule: None,
             };
             assert!(
-                resolve_terrain_verdict_for_pcb(&bad_base, &mut bad_spec, false, bad_verdict)
+                resolve_terrain_verdict_for_pcb(&bad_base, &mut bad_spec, bad_verdict)
                     .is_none(),
                 "illegal schedule: None plan must be rejected when fallback also cannot realize"
             );
@@ -33071,7 +32725,7 @@ mod spells_wave3456_tests {
             }
 
             // 1. `spell_sat_complete` -> `Witness` & `sat_verify` passes.
-            let (wit_spec, wit_order) = match spell_sat_complete(&base, &fixes, true) {
+            let (wit_spec, wit_order) = match spell_sat_complete(&base, &fixes) {
                 SatResult::Witness(w, o) => (w, o),
                 SatResult::Refuted(core) => {
                     panic!("{label}: expected Witness from spell_sat_complete, got Refuted({core:?})")
@@ -33100,7 +32754,7 @@ mod spells_wave3456_tests {
 
             // 3. `enumerate_combat_pareto` is non-empty, every plan replays legally end-to-end,
             //    and `extract_combat_plan_spends` succeeds on every plan.
-            let pareto = enumerate_combat_pareto(&base, &fixes, true);
+            let pareto = enumerate_combat_pareto(&base, &fixes);
             assert!(
                 !pareto.is_empty(),
                 "{label}: enumerate_combat_pareto must be non-empty"
@@ -33192,7 +32846,7 @@ mod spells_wave3456_tests {
     fn w19_pcb_done_o1_guard_and_static_ctx_parity() {
         // Verify P1a (`pcb_done_o1_plausible`) has 0 false prunes across living uncommitted Necro,
         // combat-acted Necro (`necro_in_combat`), absent Necro (`necro_pos == NO_CELL`), zero
-        // remaining minions, forced-stay units, `allow_exile = false/true`, doomed units, and Cat-3
+        // remaining minions, forced-stay units, doomed units, and Cat-3
         // spells (`Reposition`, `Retreat`, `Portal`, `RaiseZombie`, `Farspawn`, `LesserSpawn`).
         let mut s = full46_board(
             4,
@@ -33210,26 +32864,20 @@ mod spells_wave3456_tests {
         s.cells[idx(2, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
         s.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 1;
 
-        for allow_exile in [false, true] {
-            let ctx = PcbCtx::new(&s, &s, 0, allow_exile);
+        {
+            let ctx = PcbCtx::new(&s, &s, 0);
             // 1. Living uncommitted Necro (`NO_MOVE`): guard must reject AND complete check must reject.
             let empty_spawns = [0u8; NUM_CELLS];
             assert!(!pcb_done_o1_plausible_spawns(&ctx, NO_MOVE, &empty_spawns));
             assert!(!pcb_feasible_complete_checked(&s, &ctx, NO_MOVE, &empty_spawns));
 
-            // 2. Committed Necro move `0` (stay) with missing non-exilable minions (`allow_exile == false`).
+            // 2. Committed Necro move `0` (stay) with empty spawns (exilable minions).
             let g_empty = pcb_done_o1_plausible_spawns(&ctx, 0, &empty_spawns);
             let exact_empty = pcb_feasible_complete_checked(&s, &ctx, 0, &empty_spawns);
             if !g_empty {
                 assert!(
                     !exact_empty,
-                    "P1a false prune on empty spawns (allow_exile={allow_exile})"
-                );
-            }
-            if !allow_exile {
-                assert!(
-                    !g_empty,
-                    "P1a must reject incomplete non-exilable board in O(1)"
+                    "P1a false prune on empty spawns"
                 );
             }
 
@@ -33255,7 +32903,7 @@ mod spells_wave3456_tests {
         //    P1a MUST NOT reject!
         let s_combat_necro = full46_board(0, 0, &[], false);
         let n0 = idx(0, 0);
-        let ctx_cn = PcbCtx::new(&s_combat_necro, &s_combat_necro, bit(n0), false);
+        let ctx_cn = PcbCtx::new(&s_combat_necro, &s_combat_necro, bit(n0));
         assert!(ctx_cn.necro_in_combat);
         let zero_sp = [0u8; NUM_CELLS];
         assert!(pcb_done_o1_plausible_spawns(&ctx_cn, NO_MOVE, &zero_sp));
@@ -33264,14 +32912,20 @@ mod spells_wave3456_tests {
         // 6. Dead/absent Necro (`necro_pos == NO_CELL`) with 0 minions: P1a MUST NOT reject!
         let mut s_no_necro = full46_board(0, 0, &[], false);
         s_no_necro.cells[n0 as usize] = 0;
-        let ctx_nn = PcbCtx::new(&s_no_necro, &s_no_necro, 0, false);
+        let ctx_nn = PcbCtx::new(&s_no_necro, &s_no_necro, 0);
         assert_eq!(ctx_nn.necro_pos, NO_CELL);
         assert!(pcb_done_o1_plausible_spawns(&ctx_nn, NO_MOVE, &zero_sp));
 
-        // 7. 0-shift non-exilable reachability check: Skeleton at (1,0) cannot reach (7,7) without spells.
+        // 7. 0-shift non-exilable (doomed) reachability check: Skeleton at (1,0) cannot reach (7,7) without spells.
         let mut s_plain = full46_board(0, 0, &[], false);
         s_plain.cells[idx(1, 0) as usize] = encode_cell(0, Unit::SKELETON);
-        let ctx_plain = PcbCtx::new(&s_plain, &s_plain, 0, false);
+        let st_sk = s_plain.stats_for(0, Unit::SKELETON);
+        {
+            let sp = s_plain.spells.as_deref_mut().unwrap();
+            sp.unit_durs[idx(1, 0) as usize].apply_spell(&st_sk, SpellId::ImpendingDoom);
+            sp.has_any_dur = true;
+        }
+        let ctx_plain = PcbCtx::new(&s_plain, &s_plain, 0);
         let mut far_sp = [0u8; NUM_CELLS];
         far_sp[idx(7, 7) as usize] = Unit::SKELETON.0;
         assert!(!pcb_done_o1_plausible_spawns(&ctx_plain, 0, &far_sp));
@@ -33681,7 +33335,6 @@ mod spells_wave3456_tests {
 
             clear_all_pcb_caches();
             let mut st = stay_all_to_joint(&s, 10_000 + u64::from(trial));
-            st.allow_exile = rng.gen_bool(0.4);
             if st.stage == Stage::CombatSpells {
                 st = st.spell_child(CS_DONE_CHOICE, 0);
             }
@@ -34222,9 +33875,8 @@ mod wave26_leak_a_pcb_tests {
         s
     }
 
-    fn advance_to_pcb(base: &MinionsState, salt: u64, allow_exile: bool) -> StepState {
+    fn advance_to_pcb(base: &MinionsState, salt: u64) -> StepState {
         let mut st = StepState::begin(base, salt);
-        st.allow_exile = allow_exile;
         while st.stage == Stage::Fates {
             let c = st.undecided()[0];
             let w = *st.witness();
@@ -34315,7 +33967,7 @@ mod wave26_leak_a_pcb_tests {
             }
             let s = random_pcb_board(&mut rng);
             clear_all_pcb_caches();
-            let mut cur = advance_to_pcb(&s, 26_000 + u64::from(trial), rng.gen_bool(0.4));
+            let mut cur = advance_to_pcb(&s, 26_000 + u64::from(trial));
             if cur.invalid || cur.stage != Stage::PostCombatBoard {
                 continue;
             }
@@ -34534,7 +34186,7 @@ mod wave26_leak_a_pcb_tests {
         {
             let mut s = make_pcb_board(2, 3, &[SpellId::Portal, SpellId::Farspawn], false);
             s.cells[idx(1, 0) as usize] = encode_cell(0, Unit::SKELETON);
-            let mut st = advance_to_pcb(&s, 26_999, true);
+            let mut st = advance_to_pcb(&s, 26_999);
             assert_eq!(st.stage, Stage::PostCombatBoard);
             st.pcb_fast = None;
             clear_all_pcb_caches();
@@ -34603,7 +34255,7 @@ mod wave26_leak_a_pcb_tests {
         s.cells[idx(0, 1) as usize] = encode_cell(0, Unit::SKELETON);
         s.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] = 2;
         s.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] = 2;
-        let st0 = advance_to_pcb(&s, 26_777, false);
+        let st0 = advance_to_pcb(&s, 26_777);
         assert_eq!(st0.stage, Stage::PostCombatBoard);
 
         // Pick a PCB state (depth 0 or depth 1) with both dead lazy options and live non-DONE options.

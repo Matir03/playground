@@ -54,8 +54,8 @@ use crate::game::{
     byte_mask, match_equity, match_equity_slope, match_equity_state, Minions, MinionsMove,
     MinionsState, EXHAUSTED, MAX_CYCLE, MAX_TURNS, PHASE_ATTACK, PHASE_SPAWN,
 };
-use crate::legal::{check_exile_with_end, disp_tier2_may_help_spec, Edits};
-use crate::lview::{NET_SLOTS, NET_SLOTS_V46};
+use crate::legal::{check_with_end, disp_tier2_may_help_spec, Edits};
+use crate::lview::NET_SLOTS;
 use crate::map::{dist, NO_CELL, NUM_CELLS};
 use crate::pcb::{
     pcb_feasible_cached_lookup, pcb_partial_witness_lazy_tier1, pcb_witness_completion_steps,
@@ -76,13 +76,12 @@ use crate::steps::cand_log::{
 };
 use crate::steps::{
     apply_noncombat_moves_on_fc_post, attack_part_fast, can_possibly_kill_necro_spells, cand_log,
-    combat_core_masks, defer_level, exact_budget, exact_realize, exact_realize_exile,
-    has_spell_combat_assist, in_rooted_exact_guard, recycle_wits, take_refute_core, take_undecided,
-    thread_exact_counts, turn_actions, turn_actions_exile, use_pcb_for,
-    verify_direct_refute_against_sat, verify_direct_refute_on, witness_is_pending, Exact, FxHasher,
-    Known, LazyPcbJobPlan, LazyPcbPrecheck, LazyPcbWorkerProbe, NodeOptCtx, OptList, PooledState,
-    RootedExactGuard, SparseOut, Stage, StepState,
-    CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, CS_NORMALIZE_CHOICE, CS_RELOCATE_BASE_CHOICE,
+    combat_core_masks, defer_level, exact_budget, exact_realize, has_spell_combat_assist,
+    in_rooted_exact_guard, recycle_wits, take_refute_core, take_undecided, thread_exact_counts,
+    turn_actions, use_pcb_for, verify_direct_refute_against_sat, verify_direct_refute_on,
+    witness_is_pending, Exact, FxHasher, Known, LazyPcbJobPlan, LazyPcbPrecheck,
+    LazyPcbWorkerProbe, NodeOptCtx, OptList, PooledState, RootedExactGuard, SparseOut, Stage,
+    StepState, CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, CS_NORMALIZE_CHOICE, CS_RELOCATE_BASE_CHOICE,
     END_DUR_BLOCKADE_CHOICE, END_DUR_DONE_CHOICE, END_DUR_DOOM_CHOICE, END_DUR_DRAIN_CHOICE,
     END_DUR_NORMALIZE_CHOICE, END_DUR_TERRAIN_BASE_CHOICE, END_DUR_W5_BASE_CHOICE, PCB_DONE_CHOICE,
     PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE, SETTLE_DISCARD_CHOICE,
@@ -549,7 +548,6 @@ fn joint_taken_state_key(st: &StepState, ply_dedup: bool) -> Option<u128> {
             ctx.necro_orig,
             ctx.necro_pos,
             ctx.necro_in_combat,
-            ctx.allow_exile,
             ctx.allow_spawn,
             ctx.spawn_locked,
             ctx.money_0,
@@ -4211,7 +4209,7 @@ pub struct Lattice {
     /// `Exact::Unknown` and is never upgraded to `Exact::Impossible`).
     follow_unknown_kids: HashSet<Key, FxBuild>,
     /// Diagnostics: force `follow_kid` to bypass Tier 0/1 witness reuse and exercise
-    /// Tier 2 deterministic resolution (`legal::check_exile` / `exact_realize_exile`).
+    /// Tier 2 deterministic resolution (`legal::check` / `exact_realize`).
     pub follow_sat_only: bool,
     pub stats: LatticeStats,
     /// Monotonic generation bumped whenever any node in this lattice receives a finite `energy`
@@ -4231,9 +4229,6 @@ pub struct Lattice {
     /// `match_equity` wrapper on `points_to_win > 1` states (`true` for 16-scalar
     /// nets, `false` for native 22-scalar multi-point nets).
     pub use_match_equity: bool,
-    /// Whether `Stage::Moves` kids and mutation followups include `MOVE_EXILE`
-    /// (`eval.lv_slots() >= NET_SLOTS`; `false` for 46-slot legacy nets).
-    pub allow_exile: bool,
     /// Kids whose node is being made on the pool (parent, kid), and per parent how many.
     child_out: std::collections::HashSet<(u32, u16)>,
     child_par: HashMap<u32, u16>,
@@ -6367,34 +6362,14 @@ fn necro_kill_inner(start: &StepState) -> StdResult<StepState, StepState> {
     {
         return Err(s.lattice_child(TARGET_STAY, *s.witness()));
     }
-    // Fast path: check exile-free Necro kill first (strict hex_cap=1, zero exile overhead).
-    // Only if exile-free fails do we retry with exile relays enabled so 1-hex Necro kill
-    // relays are still found while 99.9% of boards pay zero exile cost.
-    let mut s_no_exile = s.clone();
-    s_no_exile.allow_exile = false;
-    let (opts, wits) = s_no_exile.lattice_options();
+    let (opts, wits) = s.lattice_options();
     let mut spare = None;
     for (&o, &w) in opts.iter().zip(&wits) {
         if o == TARGET_STAY {
             spare = Some(w);
             continue;
         }
-        let c = s_no_exile.lattice_child(o, w);
-        if c.is_terminal() {
-            return Ok(c);
-        }
-    }
-    let mut s_exile = s.clone();
-    s_exile.allow_exile = true;
-    let (opts_ex, wits_ex) = s_exile.lattice_options();
-    for (&o, &w) in opts_ex.iter().zip(&wits_ex) {
-        if o == TARGET_STAY {
-            if spare.is_none() {
-                spare = Some(w);
-            }
-            continue;
-        }
-        let c = s_exile.lattice_child(o, w);
+        let c = s.lattice_child(o, w);
         if c.is_terminal() {
             return Ok(c);
         }
@@ -6403,9 +6378,7 @@ fn necro_kill_inner(start: &StepState) -> StdResult<StepState, StepState> {
         no_necro_kill_insert(&s.base.state);
     }
     // "Spare" is always offered: the empty declaration's witness keeps it.
-    let mut out = s.lattice_child(TARGET_STAY, spare.unwrap_or_default());
-    out.allow_exile = s.allow_exile;
-    Err(out)
+    Err(s.lattice_child(TARGET_STAY, spare.unwrap_or_default()))
 }
 
 // ── Multi-point reset solvers (Necro-kill min-rebate & Resign Pareto frontier) ──
@@ -7605,7 +7578,6 @@ impl Lattice {
             async_prep: false,
             async_child: true,
             use_match_equity: true,
-            allow_exile: true,
             child_out: std::collections::HashSet::new(),
             child_par: HashMap::new(),
             sink_from_kid: false,
@@ -9249,7 +9221,6 @@ impl Lattice {
         let only = local.only;
         let refuted = &local.refuted;
         let hits = &local.hits;
-        let allow_exile = self.allow_exile;
         let canon_spawns = self.canon_spawns;
         let stage = local.stage;
         let mut st = self.nodes[n as usize].st.take().expect("prepare_inner state");
@@ -9293,7 +9264,6 @@ impl Lattice {
                     if nc_fast_ok {
                         if let Some((o, w)) = st.noncombat_move_options_opt(
                             c,
-                            allow_exile,
                             committed_dests,
                             undecided_bb,
                             Some(&mut sp),
@@ -9326,17 +9296,10 @@ impl Lattice {
                         }
                     };
                     let (o, w) = if hits.is_empty() && rm == 0 {
-                        st.options_of_in_place_ctx(
-                            c,
-                            allow_exile,
-                            None,
-                            Some(&mut sp),
-                            Some(&mut node_ctx),
-                        )
+                        st.options_of_in_place_ctx(c, None, Some(&mut sp), Some(&mut node_ctx))
                     } else {
                         st.options_of_in_place_ctx(
                             c,
-                            allow_exile,
                             Some(&oracle),
                             Some(&mut sp),
                             Some(&mut node_ctx),
@@ -9366,22 +9329,6 @@ impl Lattice {
                     self.tally_cand_logs(n, &logs);
                     cand_log_recycle(logs);
                 }
-                let drop_exile = stage == Stage::Moves && !allow_exile;
-                if drop_exile && parts.iter().any(|p| p.2.iter().all(|&x| x == MOVE_EXILE)) {
-                    for (_, _, _, mut w, _, _, _) in parts {
-                        if !w.is_empty() {
-                            let mut tmp = vec![take(&mut w)];
-                            recycle_wits(&mut tmp);
-                        }
-                    }
-                    self.nodes[n as usize].st = Some(st);
-                    for g in new_nogoods {
-                        if self.nogoods.len() < ng_cap {
-                            self.nogood_push(g);
-                        }
-                    }
-                    return Ok(false);
-                }
                 // Sort parts by ascending `var` (exact `options_of`/`new_nogoods` order already preserved above).
                 parts.sort_unstable_by_key(|p| p.0);
                 // Ensure each part's choices are strictly ascending (only `Stage::Fates` with `own != 0` can be unsorted).
@@ -9389,11 +9336,7 @@ impl Lattice {
                 let mut kvars: KMask = 0;
                 let mut all_same_wit = edits.is_empty();
                 for p in &parts {
-                    let cnt = if drop_exile {
-                        p.2.iter().filter(|&&x| x != MOVE_EXILE).count()
-                    } else {
-                        p.2.len()
-                    };
+                    let cnt = p.2.len();
                     if cnt > 0 {
                         total += cnt;
                         kvars |= kbit(p.0 as u8);
@@ -9448,9 +9391,6 @@ impl Lattice {
                                 b - 1
                             };
                             w_off[i] = loc;
-                            if drop_exile && ch == MOVE_EXILE {
-                                continue;
-                            }
                             if n_kept > 0 && ch <= prev_ch {
                                 sorted = false;
                             }
@@ -9660,9 +9600,6 @@ impl Lattice {
                                 b += 1;
                                 b - 1
                             };
-                            if drop_exile && ch == MOVE_EXILE {
-                                continue;
-                            }
                             entries[n_e] = (ch, loc);
                             n_e += 1;
                         }
@@ -10314,7 +10251,6 @@ impl Lattice {
             }
         }
         self.ensure_state(n);
-        self.nodes[n as usize].state_mut().allow_exile = self.allow_exile;
         if !self.nodes[n as usize].state().resolve_pending_is_noop() {
             let t_res = Tick::now();
             let pool_wit = hits.first().map(|w| self.key_witness(w));
@@ -10444,7 +10380,6 @@ impl Lattice {
             wit0: self.wit0,
             combat_split: self.combat_split || self.use_pcb,
             canon_spawns: self.canon_spawns,
-            allow_exile: self.allow_exile,
         }))
     }
 
@@ -16295,7 +16230,6 @@ impl Lattice {
             }
         }
         self.ensure_state(x);
-        self.nodes[x as usize].state_mut().allow_exile = self.allow_exile;
         let mut hits: Vec<Key> = Vec::new();
         let mut hits_loaded = false;
         if fm && !self.nodes[x as usize].state().resolve_pending_is_noop() {
@@ -16416,7 +16350,7 @@ impl Lattice {
                             && (wk == MOVE_EXILE || move_dest_opt(cell as usize, wk).is_some())
                         {
                             found = Some(if wm == choice { None } else { Some(wit) });
-                        } else if self.allow_exile && choice == MOVE_EXILE && !is_necro {
+                        } else if choice == MOVE_EXILE && !is_necro {
                             found = Some(None);
                         }
                     }
@@ -16427,12 +16361,10 @@ impl Lattice {
                         .st
                         .take()
                         .expect("quick_step_single state");
-                    let allow_exile = self.allow_exile;
                     let mut sp = SparseOut::default();
                     let nc_res = if nc_fast_ok {
                         st.noncombat_move_options_opt(
                             cell,
-                            allow_exile,
                             committed_dests,
                             undecided_bb,
                             Some(&mut sp),
@@ -16490,7 +16422,7 @@ impl Lattice {
                         }
                         let v = usize::from(var);
                         let (o, w) = if hits.is_empty() && rm == 0 {
-                            st.options_of_in_place_exile(cell, allow_exile, None, Some(&mut sp))
+                            st.options_of_in_place(cell, None, Some(&mut sp))
                         } else {
                             let oracle = |ch: u8| -> Known {
                                 if ch < 64 && (rm >> ch) & 1 != 0 {
@@ -16507,12 +16439,7 @@ impl Lattice {
                                     Known::Nothing
                                 }
                             };
-                            st.options_of_in_place_exile(
-                                cell,
-                                allow_exile,
-                                Some(&oracle),
-                                Some(&mut sp),
-                            )
+                            st.options_of_in_place(cell, Some(&oracle), Some(&mut sp))
                         };
                         self.nodes[x as usize].st = Some(st);
                         if want_log {
@@ -16735,7 +16662,7 @@ impl Lattice {
                     break;
                 }
                 k
-            } else if !self.random_order && self.allow_exile {
+            } else if !self.random_order {
                 match self.quick_step_single(x, var, choice, logp)? {
                     QuickStep::Kid(k) => k,
                     QuickStep::Missing => break,
@@ -18141,7 +18068,6 @@ impl Lattice {
                 (st.spec, fated, fbb, moved, mbb, rem, open_c)
             }
         };
-        let allow_exile = self.allow_exile;
         let spell_assist = has_spell_combat_assist(&self.start.base);
         let clearable_masks = if self.start.base.spells_enabled
             && self.start.base.has_any_terrain_or_blockade()
@@ -18234,12 +18160,11 @@ impl Lattice {
             };
             let open_necro_killable =
                 open_necro_killable_cell.is_some_and(|nc| !has(fated_bb, nc));
-            let (verdict, end_opt) = match check_exile_with_end(
+            let (verdict, end_opt) = match check_with_end(
                 &self.start.base,
                 &child_spec,
                 &fated,
                 &moved,
-                allow_exile,
             ) {
                 Some(Ok((w, _, end_opt))) => (Exact::Found(w, Vec::new()), end_opt),
                 Some(Err(_)) => (Exact::Impossible, None),
@@ -18271,11 +18196,7 @@ impl Lattice {
                                 });
                             }
                             fixes_built = true;
-                            match try_solve_direct_with_disp(
-                                &self.start.base,
-                                &dp_fixes,
-                                allow_exile,
-                            ) {
+                            match try_solve_direct_with_disp(&self.start.base, &dp_fixes) {
                                 (DirectResult::Witness(mut spec, order), _) => {
                                     if sat_verify(&self.start.base, &spec, &order).is_ok()
                                         && spec_matches_child_fixes(&spec, &dp_fixes)
@@ -18297,7 +18218,6 @@ impl Lattice {
                                             "follow_kid_direct",
                                             &self.start.base,
                                             &dp_fixes,
-                                            allow_exile,
                                         );
                                     }
                                     direct_out = Some(Exact::Impossible);
@@ -18357,7 +18277,7 @@ impl Lattice {
                             // directly without a duplicate DP run.
                             let (sat_res, disp_exhausted, used_ca_sat) = if escalated {
                                 (
-                                    spell_sat_complete(&self.start.base, &dp_fixes, allow_exile),
+                                    spell_sat_complete(&self.start.base, &dp_fixes),
                                     false,
                                     true,
                                 )
@@ -18365,7 +18285,6 @@ impl Lattice {
                                 spell_combat_complete_with_disp_and_sat(
                                     &self.start.base,
                                     &dp_fixes,
-                                    allow_exile,
                                 )
                             };
                             if used_ca_sat {
@@ -18402,12 +18321,8 @@ impl Lattice {
                                             fc_spec.moves[c] = 0;
                                         }
                                     }
-                                    if attack_part_combat_only_fast(
-                                        &self.start.base,
-                                        &fc_spec,
-                                        allow_exile,
-                                    )
-                                    .is_ok()
+                                    if attack_part_combat_only_fast(&self.start.base, &fc_spec)
+                                        .is_ok()
                                     {
                                         fc_spec.spawns = child_spec.spawns;
                                         Exact::Found(fc_spec, Vec::new())
@@ -18426,7 +18341,6 @@ impl Lattice {
                                                 &child_spec,
                                                 &fated,
                                                 &moved,
-                                                allow_exile,
                                             )) =>
                                 {
                                     Exact::Impossible
@@ -18437,18 +18351,17 @@ impl Lattice {
                             }
                         }
                     } else if spell_assist || terrain_assist {
-                        // Partial spell/terrain-assisted query: 0-spell `exact_realize_exile`
+                        // Partial spell/terrain-assisted query: 0-spell `exact_realize`
                         // would blindly return `Exact::Unknown` without running SAT, so skip it
                         // and avoid falsely charging `follow_sats`.
                         Exact::Unknown
                     } else {
-                        let res = exact_realize_exile(
+                        let res = exact_realize(
                             &self.start.base,
                             &child_spec,
                             decided_bb,
                             fated_bb,
                             budget,
-                            allow_exile,
                         );
                         if matches!(res, Exact::Unknown) && all_moves_decided_after_kid {
                             dp_fixes.clear();
@@ -18474,7 +18387,7 @@ impl Lattice {
                                 }
                                 used_real_sat = true;
                                 kid_used_real_sat = true;
-                                match pure_sat_complete(&self.start.base, &dp_fixes, allow_exile) {
+                                match pure_sat_complete(&self.start.base, &dp_fixes) {
                                     SatResult::Witness(mut spec, order)
                                         if sat_verify(&self.start.base, &spec, &order).is_ok()
                                             && spec_matches_child_fixes(&spec, &dp_fixes) =>
@@ -18693,7 +18606,6 @@ impl Lattice {
         c_puct: f32,
     ) -> Result<(u32, f32, bool)> {
         self.use_match_equity = eval.use_match_equity_wrapper();
-        self.allow_exile = eval.lv_slots() > NET_SLOTS_V46;
         loop {
             match self.advance(&mut cur, c_puct)? {
                 Need::Expand(n) => {
@@ -20890,7 +20802,6 @@ impl Lattice {
                 let ch = target.get(v);
                 key = key.with(v, ch);
                 st = st.lattice_child_at_pooled_same(Some(c), ch, wit_fm, Some(true));
-                st.allow_exile = self.allow_exile;
             }
             if st.invalid {
                 continue;
@@ -20944,10 +20855,9 @@ impl Lattice {
                     && p_pk.is_ancestor_of(tpk)
                     && byte_mask(&tpk.spawns, 1, u8::MAX) == tpk.mask
                 {
-                    if let Some(mut jumped) =
+                    if let Some(jumped) =
                         st.jump_pcb_target_pooled(tpk.necro_move, &tpk.spawns, tpk.pcb_done != 0)
                     {
-                        jumped.allow_exile = self.allow_exile;
                         stack.push((jumped, key, stepped));
                     }
                 }
@@ -20970,8 +20880,7 @@ impl Lattice {
             };
             // Push in ascending option order so LIFO stack explores reverse-of-greedy first.
             for (ch, cell) in matching_opts {
-                let mut child = st.spell_child_pooled(ch, cell);
-                child.allow_exile = self.allow_exile;
+                let child = st.spell_child_pooled(ch, cell);
                 let child_stepped =
                     stepped || (child.stage == Stage::Spawns && child.flipped == self.start.flipped);
                 stack.push((child, key, child_stepped));
@@ -21110,19 +21019,15 @@ impl Lattice {
                 }
             }
         }
-        // Verify witness respects already-decided enemies at `self.start` (e.g. spared necromancer)
-        // and does not use `MOVE_EXILE` when exile is disabled.
+        // Verify witness respects already-decided enemies at `self.start` (e.g. spared necromancer).
         let start_base = &self.start.base;
         for c in 0..NUM_CELLS {
             if let Some((sd, _)) = start_base.piece_at(c as u8) {
-                if sd != start_base.side {
-                    if self.var_of[c] as usize >= self.n_f
-                        && wit_fm.targets[c] != self.start.spec.targets[c]
-                    {
-                        return Ok(Err("wit_decided_enemy_mismatch"));
-                    }
-                } else if !self.allow_exile && wit_fm.moves[c] == MOVE_EXILE {
-                    return Ok(Err("wit_exile_disallowed"));
+                if sd != start_base.side
+                    && self.var_of[c] as usize >= self.n_f
+                    && wit_fm.targets[c] != self.start.spec.targets[c]
+                {
+                    return Ok(Err("wit_decided_enemy_mismatch"));
                 }
             }
         }
@@ -21144,22 +21049,21 @@ impl Lattice {
                     }
                 }
             }
-            if attack_part_combat_only(&self.start.base, &wit_fm, self.allow_exile).is_err()
-                && turn_actions_exile(&self.start.base, &wit_fm, self.allow_exile).is_err()
-                && turn_actions_exile(&self.start.base, witness, self.allow_exile).is_err()
+            if attack_part_combat_only(&self.start.base, &wit_fm).is_err()
+                && turn_actions(&self.start.base, &wit_fm).is_err()
+                && turn_actions(&self.start.base, witness).is_err()
             {
                 return Ok(Err("wit_pcb_validate_fail"));
             }
         } else if attack_part_fast(&self.start.base, &wit_fm).is_none()
-            && turn_actions_exile(&self.start.base, &wit_fm, self.allow_exile).is_err()
-            && turn_actions_exile(&self.start.base, witness, self.allow_exile).is_err()
+            && turn_actions(&self.start.base, &wit_fm).is_err()
+            && turn_actions(&self.start.base, witness).is_err()
         {
             return Ok(Err("wit_validate_fail"));
         }
         self.ensure_state(0);
         let mut key = Key::default();
         let mut st = PooledState::new(self.nodes[0].state().clone());
-        st.allow_exile = self.allow_exile;
         st.set_witness(wit_fm);
         let mut stepped_to_spawns = false;
         while st.stage == Stage::Fates && st.flipped == self.start.flipped && !st.invalid {
@@ -21172,7 +21076,6 @@ impl Lattice {
             let ch = target.get(v);
             key = key.with(v, ch);
             st = st.lattice_child_at_pooled_same(Some(c), ch, &wit_fm, Some(true));
-            st.allow_exile = self.allow_exile;
             if st.stage == Stage::Spawns && st.flipped == self.start.flipped {
                 stepped_to_spawns = true;
             }
@@ -21187,7 +21090,6 @@ impl Lattice {
             let ch = target.get(v);
             key = key.with(v, ch);
             st = st.lattice_child_at_pooled_same(Some(c), ch, &wit_fm, Some(true));
-            st.allow_exile = self.allow_exile;
             if st.stage == Stage::Spawns && st.flipped == self.start.flipped {
                 stepped_to_spawns = true;
             }
@@ -21231,7 +21133,6 @@ impl Lattice {
                 break;
             };
             st = st.spell_child_pooled(ch, cell);
-            st.allow_exile = self.allow_exile;
             if st.stage == Stage::Spawns && st.flipped == self.start.flipped {
                 stepped_to_spawns = true;
             }
@@ -21257,7 +21158,6 @@ impl Lattice {
                 let ch = target.get(v);
                 key = key.with(v, ch);
                 st = st.lattice_child_at_pooled_same(Some(c), ch, &wit_fm, Some(true));
-                st.allow_exile = self.allow_exile;
             }
             if key != *target || st.invalid {
                 greedy_err = Some("wit_spawns_key_mismatch");
@@ -21295,13 +21195,12 @@ impl Lattice {
                         greedy_err = Some("wit_pcb_incompatible");
                         break;
                     }
-                    let Some(mut jumped) =
+                    let Some(jumped) =
                         st.jump_pcb_target_pooled(tpk.necro_move, &tpk.spawns, tpk.pcb_done != 0)
                     else {
                         greedy_err = Some("wit_pcb_jump_fail");
                         break;
                     };
-                    jumped.allow_exile = self.allow_exile;
                     st = jumped;
                     continue;
                 }
@@ -21322,7 +21221,6 @@ impl Lattice {
                     break;
                 };
                 st = st.spell_child_pooled(ch, cell);
-                st.allow_exile = self.allow_exile;
             }
             if matched_st.is_none() && greedy_err.is_none() {
                 greedy_err = Some("wit_joint_step_cap");
@@ -21447,19 +21345,15 @@ impl Lattice {
                 }
             }
         }
-        // Verify witness respects already-decided enemies at `self.start` (e.g. spared necromancer)
-        // and does not use `MOVE_EXILE` when exile is disabled.
+        // Verify witness respects already-decided enemies at `self.start` (e.g. spared necromancer).
         let start_base = &self.start.base;
         for c in 0..NUM_CELLS {
             if let Some((sd, _)) = start_base.piece_at(c as u8) {
-                if sd != start_base.side {
-                    if self.var_of[c] as usize >= self.n_f
-                        && wit_fm.targets[c] != self.start.spec.targets[c]
-                    {
-                        return Ok(Err("wit_decided_enemy_mismatch"));
-                    }
-                } else if !self.allow_exile && wit_fm.moves[c] == MOVE_EXILE {
-                    return Ok(Err("wit_exile_disallowed"));
+                if sd != start_base.side
+                    && self.var_of[c] as usize >= self.n_f
+                    && wit_fm.targets[c] != self.start.spec.targets[c]
+                {
+                    return Ok(Err("wit_decided_enemy_mismatch"));
                 }
             }
         }
@@ -21482,22 +21376,21 @@ impl Lattice {
                     }
                 }
             }
-            if attack_part_combat_only(&self.start.base, &wit_fm, self.allow_exile).is_err()
-                && turn_actions_exile(&self.start.base, &wit_fm, self.allow_exile).is_err()
-                && turn_actions_exile(&self.start.base, witness, self.allow_exile).is_err()
+            if attack_part_combat_only(&self.start.base, &wit_fm).is_err()
+                && turn_actions(&self.start.base, &wit_fm).is_err()
+                && turn_actions(&self.start.base, witness).is_err()
             {
                 return Ok(Err("wit_pcb_validate_fail"));
             }
         } else if attack_part_fast(start_base, &wit_fm).is_none()
-            && turn_actions_exile(start_base, &wit_fm, self.allow_exile).is_err()
-            && turn_actions_exile(start_base, witness, self.allow_exile).is_err()
+            && turn_actions(start_base, &wit_fm).is_err()
+            && turn_actions(start_base, witness).is_err()
         {
             return Ok(Err("wit_validate_fail"));
         }
         self.ensure_state(0);
         let mut key = Key::default();
         let mut st = PooledState::new(self.nodes[0].state().clone());
-        st.allow_exile = self.allow_exile;
         st.set_witness(wit_fm);
         let mut stepped_to_spawns = false;
 
@@ -21514,7 +21407,6 @@ impl Lattice {
             let ch = target.get(v);
             key = key.with(v, ch);
             st = st.lattice_child_at_pooled_same(Some(c), ch, &wit_fm, Some(true));
-            st.allow_exile = self.allow_exile;
             if st.stage == Stage::Spawns && st.flipped == self.start.flipped {
                 stepped_to_spawns = true;
             }
@@ -21532,7 +21424,6 @@ impl Lattice {
             let ch = target.get(v);
             key = key.with(v, ch);
             st = st.lattice_child_at_pooled_same(Some(c), ch, &wit_fm, Some(true));
-            st.allow_exile = self.allow_exile;
             if st.stage == Stage::Spawns && st.flipped == self.start.flipped {
                 stepped_to_spawns = true;
             }
@@ -22668,7 +22559,7 @@ impl Lattice {
                             nc += 1;
                         }
                     }
-                    if self.allow_exile && !st.necromancer && old_k != MOVE_EXILE {
+                    if !st.necromancer && old_k != MOVE_EXILE {
                         cands[nc] = MOVE_EXILE;
                         nc += 1;
                     }
@@ -22909,7 +22800,7 @@ impl Lattice {
                 all_dests |= bit(old_dest);
             }
             let st = base.post_fates_move_stats_at(u, staying_enemies);
-            let can_exile = self.allow_exile && !st.necromancer;
+            let can_exile = !st.necromancer;
             let can_move = base.can_move_piece(u);
             if !can_move && !can_exile {
                 continue;
@@ -24856,7 +24747,6 @@ pub struct PrepCtx {
     wit0: TurnSpec,
     combat_split: bool,
     canon_spawns: bool,
-    allow_exile: bool,
 }
 
 fn key_witness_from(
@@ -24941,7 +24831,6 @@ pub fn prep_compute(st: &StepState, ctx: &PrepCtx) -> PrepOut {
         &ctx.wit0,
         ctx.combat_split,
         ctx.canon_spawns,
-        ctx.allow_exile,
     )
 }
 
@@ -24955,7 +24844,6 @@ fn prep_compute_inner(
     wit0: &TurnSpec,
     combat_split: bool,
     canon_spawns: bool,
-    allow_exile: bool,
 ) -> PrepOut {
     tally::tick();
     let xk = local.xk;
@@ -25001,7 +24889,6 @@ fn prep_compute_inner(
                 if nc_fast_ok {
                     if let Some((o, w)) = st.noncombat_move_options_opt(
                         c,
-                        allow_exile,
                         committed_dests,
                         undecided_bb,
                         Some(&mut sp),
@@ -25028,21 +24915,9 @@ fn prep_compute_inner(
                     }
                 };
                 let (o, w) = if hits.is_empty() && rm == 0 {
-                    st.options_of_in_place_ctx(
-                        c,
-                        allow_exile,
-                        None,
-                        Some(&mut sp),
-                        Some(&mut node_ctx),
-                    )
+                    st.options_of_in_place_ctx(c, None, Some(&mut sp), Some(&mut node_ctx))
                 } else {
-                    st.options_of_in_place_ctx(
-                        c,
-                        allow_exile,
-                        Some(&oracle),
-                        Some(&mut sp),
-                        Some(&mut node_ctx),
-                    )
+                    st.options_of_in_place_ctx(c, Some(&oracle), Some(&mut sp), Some(&mut node_ctx))
                 };
                 let e0 = edits.len() as u32;
                 edits.extend_from_slice(&sp.edits);
@@ -25059,29 +24934,7 @@ fn prep_compute_inner(
                 }
                 parts.push((v, c, o, w, sp.same, sp.ed, e0));
             }
-            let drop_exile = local.stage == Stage::Moves && !allow_exile;
-            if drop_exile && parts.iter().any(|p| p.2.iter().all(|&x| x == MOVE_EXILE)) {
-                cand_log_on(false);
-                return PrepOut {
-                    kids,
-                    wits,
-                    wloc,
-                    edits,
-                    new_nogoods,
-                    logs,
-                    err: None,
-                };
-            }
-            let total: usize = parts
-                .iter()
-                .map(|p| {
-                    if drop_exile {
-                        p.2.iter().filter(|&&x| x != MOVE_EXILE).count()
-                    } else {
-                        p.2.len()
-                    }
-                })
-                .sum();
+            let total: usize = parts.iter().map(|p| p.2.len()).sum();
             kids.reserve_exact(total);
             wloc.reserve_exact(total);
             wits.reserve_exact(parts.len());
@@ -25126,9 +24979,6 @@ fn prep_compute_inner(
                             (pi, idx)
                         }
                     };
-                    if drop_exile && x == MOVE_EXILE {
-                        continue;
-                    }
                     kids.push(kid(v, x, c));
                     wloc.push(loc);
                 }
@@ -31085,7 +30935,6 @@ pub(crate) mod tests {
 
             let start = StepState::begin(&s, 19);
             let mut l = Lattice::new(start).expect("lattice");
-            l.allow_exile = false;
 
             // `necro_kill` already resolved the sole enemy Necromancer fate, so root `0`
             // starts directly at unprepared `Stage::Moves` (`n_f == 0`, `var == 0`).
@@ -32070,8 +31919,8 @@ mod exile_tests {
         ValueOut,
     };
     use crate::game::{Minions, MinionsMove, MinionsState, PHASE_ATTACK};
-    use crate::legal::{check_exile, disprove_spec_exile};
-    use crate::lview::{NET_SLOTS, NET_SLOTS_V46};
+    use crate::legal::disprove_spec;
+    use crate::lview::NET_SLOTS;
     use crate::map::{idx, N, NEIGHBORS, NO_CELL};
     use crate::steps::{turn_actions, Stage, StepState};
     use crate::tier1::{T1Params, Tier1};
@@ -32203,28 +32052,11 @@ mod exile_tests {
         put(&mut s, c_n1, 1, Unit::NECROMANCER);
 
         let st = StepState::begin(&s, 5);
-        let eval46 = SlotDummyEval {
-            slots: NET_SLOTS_V46,
-        };
         let eval47 = SlotDummyEval { slots: NET_SLOTS };
 
-        // 1. 46-slot model: Lattice omits MOVE_EXILE from all Stage::Moves kids.
-        let mut lat46 = Lattice::new(st.clone()).unwrap();
-        let _ = lat46.descend(&eval46, Cursor::at(0, 0.0), 1.5).unwrap();
-        assert!(!lat46.allow_exile);
-        for nd in &lat46.nodes {
-            if nd.stage == Stage::Moves {
-                assert!(
-                    nd.kids.iter().all(|k| k.choice != MOVE_EXILE),
-                    "46-slot model must never offer MOVE_EXILE"
-                );
-            }
-        }
-
-        // 2. 47-slot model: Lattice includes MOVE_EXILE for Zombie, never for Necromancer.
+        // Lattice includes MOVE_EXILE for Zombie, never for Necromancer.
         let mut lat47 = Lattice::new(st.clone()).unwrap();
         let _ = lat47.descend(&eval47, Cursor::at(0, 0.0), 1.5).unwrap();
-        assert!(lat47.allow_exile);
         let mut saw_zombie_exile = false;
         for nd in &lat47.nodes {
             if nd.stage == Stage::Moves {
@@ -32238,22 +32070,16 @@ mod exile_tests {
                 }
             }
         }
-        assert!(saw_zombie_exile, "47-slot model must offer MOVE_EXILE for friendly Zombie");
+        assert!(saw_zombie_exile, "Lattice must offer MOVE_EXILE for friendly Zombie");
 
-        // 3. Tier1 propagates allow_exile to its root lattice from eval.lv_slots().
-        let mut t46 = Tier1::new(st.clone(), T1Params::default());
-        t46.run(&eval46, 2).unwrap();
-        assert!(!t46.allow_exile);
-        assert!(!t46.nodes[0].lattice.as_ref().unwrap().allow_exile);
-
+        // Tier1 runs cleanly on the same root state.
         let mut t47 = Tier1::new(st, T1Params::default());
         t47.run(&eval47, 2).unwrap();
-        assert!(t47.allow_exile);
-        assert!(t47.nodes[0].lattice.as_ref().unwrap().allow_exile);
+        assert!(t47.nodes[0].lattice.is_some());
     }
 
     #[test]
-    fn legacy_46_slot_legal_disproves_exile_only_relay_while_necro_kill_finds_it() {
+    fn exile_relay_is_not_disproved_and_necro_kill_finds_it() {
         // Enemy Necromancer (7 HP) at (N-1, N-1) with ONLY ONE open adjacent hex h = (N-1, N-2);
         // other adjacent hexes hold staying enemy Wargs so neither flying Skeleton (5 dmg)
         // nor Serpent (3 dmg) can land there: killing requires a 1-hex exile relay through h.
@@ -32288,25 +32114,14 @@ mod exile_tests {
         let mut spec = TurnSpec::empty();
         spec.targets[c_en as usize] = TARGET_KILL;
         assert!(
-            disprove_spec_exile(&s, &spec, &fated, &[], false).is_some(),
-            "allow_exile=false must disprove 1-hex exile-only relay kill"
-        );
-        assert!(
-            matches!(check_exile(&s, &spec, &fated, &[], false), Some(Err(_))),
-            "check_exile(false) must reject 1-hex exile-only relay kill"
-        );
-        assert!(
-            disprove_spec_exile(&s, &spec, &fated, &[], true).is_none(),
-            "allow_exile=true must not disprove valid 1-hex exile relay kill"
+            disprove_spec(&s, &spec, &fated, &[]).is_none(),
+            "valid 1-hex exile relay kill must not be disproved"
         );
 
-        // Even when a StepState has allow_exile=false (46-slot model), necro_kill's
-        // fallback still finds the 1-hex exile-relay Necromancer win.
-        let mut st = StepState::begin(&s, 7);
-        st.allow_exile = false;
+        let st = StepState::begin(&s, 7);
         assert!(
             necro_kill(&st).is_ok(),
-            "necro_kill must still find 1-hex exile-relay win via fallback"
+            "necro_kill must find 1-hex exile-relay win"
         );
     }
 }
@@ -32335,7 +32150,7 @@ mod stall_fix_tests {
     use crate::game::Minions;
     use crate::game::MinionsState;
     use crate::map::NUM_CELLS;
-    use crate::steps::{exact_realize_exile, Exact, Stage, StepState};
+    use crate::steps::{exact_realize, Exact, Stage, StepState};
     #[cfg(feature = "board10")]
     use crate::tree_save::unhex;
     use crate::turn::{move_dest_opt, MOVE_EXILE, NO_MOVE};
@@ -32717,7 +32532,6 @@ mod stall_fix_tests {
         // `STEPS_DP_REALIZE=1` / `STEPS_FATE_DISPROVE=1` in default `cargo test`.
         let st = StepState::begin(&pos, 49);
         let mut lat = Lattice::new(st).unwrap();
-        lat.allow_exile = true;
         lat.quick = true;
         lat.quick_visited_plain = true;
         lat.combat_split = true;
@@ -32889,13 +32703,12 @@ mod stall_fix_tests {
             let (sink, _, _) = l.descend(&HashLatticeEval, fcur, 1.5).unwrap();
             assert_eq!(l.nodes[sink as usize].kind, Kind::Sink);
             let base = &l.start.base;
-            let r = exact_realize_exile(
+            let r = exact_realize(
                 base,
                 l.nodes[sink as usize].state().done(),
                 base.side_bb(0),
                 base.side_bb(1),
                 500_000,
-                l.allow_exile,
             );
             assert!(
                 !matches!(r, Exact::Impossible),
@@ -33004,7 +32817,6 @@ mod stall_fix_tests {
         let st = StepState::begin(&pos, 9);
         let mut l = Lattice::new(st).unwrap();
         assert!(l.terminal.is_none());
-        l.allow_exile = true;
         l.quick = true;
         l.quick_visited_plain = true;
         l.take_mode = true;
@@ -33045,7 +32857,6 @@ mod stall_fix_tests {
         // (`open_combat == 0`, `(committed_dests & undecided_bb) == 0`, >= 2 undecided friends).
         let pos = MinionsState::with_bid(0);
         let mut st = StepState::begin(&pos, 101);
-        st.allow_exile = true;
         // Advance through any Stage::Fates decisions (all STAY) to reach Stage::Moves.
         while st.stage == Stage::Fates {
             let c = st.undecided()[0];
@@ -33069,7 +32880,6 @@ mod stall_fix_tests {
 
         let mut l = Lattice::new(st).unwrap();
         l.combat_split = true;
-        l.allow_exile = true;
         l.evict_off = false;
         assert!(l.prepare(0).unwrap());
 
@@ -33145,13 +32955,11 @@ mod arb_tests {
     use crate::bitboard::{bit, has};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK, PHASE_SPAWN};
     use crate::legal::LEGAL_STATS;
-    use crate::lview::{NET_SLOTS, NET_SLOTS_V46};
     use crate::map::{idx, N, NEIGHBORS, NO_CELL};
     use crate::steps::{
         attack_part_fast, turn_actions, Stage, StepState, DP_STATS, EXACT_STATS, LAZY_WITNESS,
         PLAN_STATS, SAT_HANDOFF,
     };
-    use crate::tier1::{T1Params, Tier1};
     use crate::turn::{TurnSpec, MOVE_EXILE, TARGET_STAY};
     use crate::units::{
         sample_roster, RosterKind, RosterRef, Unit, UnitDef, UnitTable, ADOPTED_CATALOG,
@@ -33201,7 +33009,7 @@ mod arb_tests {
     }
 
     #[test]
-    fn arb_wide_16_unit_spawn_kids_over_512_and_allow_exile_67() {
+    fn arb_wide_16_unit_spawn_kids_over_512() {
         // 16 occupied variable slots (all affordable) + many spawners -> > 512 spawn kids!
         let mut defs = Vec::with_capacity(16);
         for entry in ADOPTED_CATALOG.iter().take(15) {
@@ -33270,7 +33078,6 @@ mod arb_tests {
             lat.mutant_guide_temp = 1.0;
             let eval67 = SlotEval { slots: 67 };
             let (sink, _, _) = lat.descend(&eval67, Cursor::at(0, 0.0), 1.5).unwrap();
-            assert!(lat.allow_exile, "lv_slots=67 must keep allow_exile=true");
             assert_eq!(lat.nodes[sink as usize].kind, Kind::Sink);
             if canon_spawns {
                 let nk = lat.nodes[0].kids.len();
@@ -33295,19 +33102,6 @@ mod arb_tests {
                 assert!(Minions::is_legal(&cur, mv), "illegal wide-spawn action {mv:?}");
                 cur = Minions::apply(&cur, mv);
             }
-        }
-
-        // 3. Verify `allow_exile` across lv_slots = 46 (false), 47 (true), 67 (true) in Lattice & Tier1.
-        for &(slots, want_exile) in &[(NET_SLOTS_V46, false), (NET_SLOTS, true), (67, true)] {
-            let ev = SlotEval { slots };
-            let mut lat = Lattice::new(StepState::begin(&s, 7)).unwrap();
-            lat.descend(&ev, Cursor::at(0, 0.0), 1.5).unwrap();
-            assert_eq!(lat.allow_exile, want_exile, "Lattice allow_exile mismatch for lv_slots={slots}");
-
-            let mut t1 = Tier1::new(StepState::begin(&s, 7), T1Params::default());
-            t1.run(&ev, 1).unwrap();
-            assert_eq!(t1.allow_exile, want_exile, "Tier1 allow_exile mismatch for lv_slots={slots}");
-            assert_eq!(t1.nodes[0].lattice.as_ref().unwrap().allow_exile, want_exile);
         }
     }
 
@@ -33435,7 +33229,6 @@ mod arb_tests {
         assert!(!s.can_buy(0, u_blink));
 
         let mut lat = Lattice::new(StepState::begin(&s, 31)).unwrap();
-        lat.allow_exile = true;
 
         // 1. `predict_spawn_key` vs `apply_spawns_and_key` when blinking + respawning `u_blink`.
         let mut spec_blink = TurnSpec::empty();
@@ -33527,7 +33320,6 @@ mod arb_tests {
                 let mut cur = StepState::begin(&init, (g * 31 + 1) as u64);
                 for t in 0..max_turns {
                     let mut lat = Lattice::new(cur.clone()).unwrap();
-                    lat.allow_exile = true;
                     if lat.terminal.is_some() {
                         break;
                     }
@@ -33608,7 +33400,6 @@ mod arb_tests {
             for (_, boards) in cohorts {
                 for s in boards.iter().take(4) {
                     let mut lat = Lattice::new(s.clone()).unwrap();
-                    lat.allow_exile = true;
                     for _ in 0..4 {
                         let _ = lat.descend(&eval, Cursor::at(0, 0.0), 1.5);
                     }
@@ -33657,7 +33448,6 @@ mod arb_tests {
                 let mut sf_cnt = 0u64;
                 for s in boards {
                     let mut lat = Lattice::new(s.clone()).unwrap();
-                    lat.allow_exile = true;
                     if lat.terminal.is_some() {
                         continue;
                     }
@@ -33737,14 +33527,13 @@ mod t1_p0_multi_lattice_tests {
     use anyhow::Result;
 
     use super::{
-        Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, QuickStep, Stage, StepState,
+        Cursor, ExpandOut, ExpandReq, Kind, Lattice, LatticeEval, StepState,
         ValueOut,
     };
     use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
     use crate::lview::NET_SLOTS;
     use crate::map::{idx, N};
     use crate::steps::{finish_moves_fail_count, turn_actions};
-    use crate::turn::{MOVE_EXILE, TARGET_KILL, TARGET_STAY};
     use crate::units::{Unit, UnitDef, UnitTable, NUM_UNITS};
     use playground_core::Game;
 
@@ -33809,8 +33598,8 @@ mod t1_p0_multi_lattice_tests {
         s.pstate[cell as usize] = 0;
     }
 
-    /// Full Lattice regression for Root Cause #1 (`combat_split` + `allow_exile` + `range >= 2`),
-    /// `quick_step_single` `allow_exile=false` guard, and multi-Horror/Cerberus descents.
+    /// Full Lattice regression for Root Cause #1 (`combat_split` + exile + `range >= 2`)
+    /// and multi-Horror/Cerberus descents.
     #[test]
     fn combat_split_exile_range2_and_multi_horror_lattice_zero_fake_draws() {
         let lich = UnitDef::new(5, 2, 2, 2, 1, 2, false, false, false, false);
@@ -33851,7 +33640,6 @@ mod t1_p0_multi_lattice_tests {
                 for &quick in &[true, false] {
                     let mut lat = Lattice::new(StepState::begin(board, 7)).unwrap();
                     lat.combat_split = combat_split;
-                    lat.allow_exile = true;
                     lat.quick = quick;
                     lat.async_child = false;
                     if lat.terminal.is_some() {
@@ -33888,41 +33676,6 @@ mod t1_p0_multi_lattice_tests {
             finish_moves_fail_count(),
             fails_before,
             "finish_moves_fail_count must remain 0"
-        );
-
-        // 3. Verify `quick_step_single` refuses `MOVE_EXILE` when `allow_exile = false`.
-        let mut lat_no_ex = Lattice::new(StepState::begin(&s1, 9)).unwrap();
-        lat_no_ex.combat_split = true;
-        lat_no_ex.allow_exile = false;
-        lat_no_ex.quick = true;
-        lat_no_ex.async_child = false;
-        let mut cur = 0u32;
-        // Advance through Stage::Fates via quick_step_single.
-        while lat_no_ex.nodes[cur as usize].stage == Stage::Fates {
-            let cell = lat_no_ex.nodes[cur as usize].state().undecided()[0];
-            let var = lat_no_ex.var_of[cell as usize];
-            let ch = if cell == idx(5, row) {
-                TARGET_KILL
-            } else {
-                TARGET_STAY
-            };
-            match lat_no_ex.quick_step_single(cur, var, ch, 0.0).unwrap() {
-                QuickStep::Kid(ki) => {
-                    let kid = lat_no_ex.nodes[cur as usize].kids[ki];
-                    cur = lat_no_ex.make_child(cur, ki, kid).unwrap();
-                }
-                QuickStep::Missing => panic!("unexpected Missing in Fates"),
-                QuickStep::Dead => panic!("unexpected Dead in Fates"),
-            }
-        }
-        assert_eq!(lat_no_ex.nodes[cur as usize].stage, Stage::Moves);
-        let lich_var = lat_no_ex.var_of[idx(2, row) as usize];
-        let res = lat_no_ex
-            .quick_step_single(cur, lich_var, MOVE_EXILE, 0.0)
-            .unwrap();
-        assert!(
-            matches!(res, QuickStep::Missing),
-            "quick_step_single must reject MOVE_EXILE when allow_exile=false"
         );
     }
 }
@@ -35352,8 +35105,7 @@ mod spells_wave2_tests {
     #[test]
     fn wave2_lattice_pcb_dag_dedup_rooted_and_legal_realization() {
         let base = wave2_test_board();
-        let mut start = StepState::begin(&base, 73);
-        start.allow_exile = true;
+        let start = StepState::begin(&base, 73);
         let mut lat = Lattice::new(start.clone()).unwrap();
         assert!(lat.use_pcb);
 
@@ -35502,8 +35254,7 @@ mod spells_wave2_tests {
         s.spells_enabled = true;
         s.spells = Some(Box::new(sp));
 
-        let mut start = StepState::begin(&s, 101);
-        start.allow_exile = true;
+        let start = StepState::begin(&s, 101);
 
         // Prefer TARGET_KILL in Stage::Fates so `quick = true` commits a kill and exercises
         // `quick_step_single` on `Stage::Moves` with `open_combat != 0`.
@@ -35688,7 +35439,6 @@ mod spells_wave3456_lattice_tests {
 
     fn run_descents(lat: &mut Lattice, n_descents: usize, quick: bool) -> Vec<u32> {
         lat.quick = quick;
-        lat.allow_exile = true;
         let mut sinks = Vec::new();
         for _ in 0..n_descents {
             let (sink, _, _) = lat
@@ -35731,8 +35481,7 @@ mod spells_wave3456_lattice_tests {
             s.spells_enabled = true;
             s.spells = Some(Box::new(sp));
 
-            let mut start = StepState::begin(&s, 811);
-            start.allow_exile = true;
+            let start = StepState::begin(&s, 811);
             let mut lat = Lattice::new(start.clone()).unwrap();
             let sinks = run_descents(&mut lat, 96, quick);
             assert!(!sinks.is_empty());
@@ -35818,7 +35567,6 @@ mod spells_wave3456_lattice_tests {
                 let fk = lat.nodes[cs_n as usize].key;
                 let ck = lat.node_cs_key(cs_n);
                 let mut fresh = Lattice::new(start.clone()).unwrap();
-                fresh.allow_exile = true;
                 let reached = fresh
                     .reach_with_witness_full(&fk, ck.as_ref(), None, None, None)
                     .unwrap();
@@ -35887,8 +35635,7 @@ mod spells_wave3456_lattice_tests {
                 } else {
                     state.clone()
                 };
-                let mut start = StepState::begin(&canonical, 10_000 + game_idx * 100 + turn_idx);
-                start.allow_exile = true;
+                let start = StepState::begin(&canonical, 10_000 + game_idx * 100 + turn_idx);
                 let mut lat = Lattice::new(start.clone()).unwrap();
                 if lat.terminal.is_some() {
                     break;
@@ -35956,7 +35703,6 @@ mod spells_wave3456_lattice_tests {
                     let pk = lat.node_pcb_key(jn);
                     let sk = lat.node_spell_key(jn);
                     let mut fresh = Lattice::new(start.clone()).unwrap();
-                    fresh.allow_exile = true;
                     let at = fresh
                         .reach_with_witness_full(
                             &fk,
@@ -36595,8 +36341,7 @@ mod lattice_xworld_speedup_tests {
             // bound is true, AND explicitly probing `s.lattice_options()` on `en_necro` when bound is false.
             if !bound {
                 n_pruned += 1;
-                let mut probe = st.clone();
-                probe.allow_exile = true;
+                let probe = st.clone();
                 let (opts, wits) = probe.lattice_options();
                 for (&o, &w) in opts.iter().zip(&wits) {
                     if o != 0 {
@@ -37077,7 +36822,7 @@ mod final_15m_regression_tests {
         tl_direct_spell_dp_inner_calls, try_solve_direct_with_disp, DirectResult,
     };
     use crate::game::{encode_cell, Minions, MinionsState, PHASE_ATTACK};
-    use crate::legal::{check_exile_with_end, disp_tier2_may_help_spec};
+    use crate::legal::{check_with_end, disp_tier2_may_help_spec};
     use crate::map::{dist, idx, NUM_CELLS};
     use crate::pcb::{
         clear_pcb_fast_cache, clear_pcb_feas_cache, pcb_feasible_cached_lookup, pcb_feasible_tri,
@@ -37087,7 +36832,7 @@ mod final_15m_regression_tests {
     use crate::sat::{has_disp_spells, spell_sat_complete, Fix, SatResult};
     use crate::spells::{SpellId, SpellState, UnitDur, FULL_46_SPELL_MASK};
     use crate::steps::{
-        combat_core_masks, exact_realize_exile, set_exact_budget_test_override,
+        combat_core_masks, exact_realize, set_exact_budget_test_override,
         set_lazy_witness_test_override, set_pcb_parent_filter_test_override, take_undecided,
         tl_exact_sat_fallback_count, tl_finish_moves_fail_count, Exact, PooledState, Stage,
         StepState, CS_DISP_BASE_CHOICE, CS_DONE_CHOICE, END_DUR_DONE_CHOICE, PCB_DONE_CHOICE,
@@ -37229,13 +36974,11 @@ mod final_15m_regression_tests {
             s.spells = Some(Box::new(sp));
             s.prime_nw_hist();
 
-            let mut start = StepState::begin(&s, 8000 + u64::from(trial));
-            start.allow_exile = true;
+            let start = StepState::begin(&s, 8000 + u64::from(trial));
             let mut lat = Lattice::new(start.clone()).unwrap();
             if lat.terminal.is_some() || lat.nodes.is_empty() {
                 continue;
             }
-            lat.allow_exile = true;
             lat.quick = trial % 2 == 0;
             lat.take_mode = true;
             lat.combat_split = true;
@@ -37279,7 +37022,7 @@ mod final_15m_regression_tests {
                         }
                         Need::Value(n) => {
                             let done = *lat.nodes[n as usize].state().done();
-                            let _ = realize_pcb_turn(&s, &done, true)
+                            let _ = realize_pcb_turn(&s, &done)
                                 .expect("reached turn sink must replay legally");
                             lat.feed_value(n, &ValueOut { v: 0.55, trunk: None });
                             turns.push((n, 1.0, 0.55));
@@ -37456,7 +37199,6 @@ mod final_15m_regression_tests {
                 let ck = lat.node_cs_key(pcb_n);
                 let pk = lat.node_pcb_key(pcb_n);
                 let mut fresh = Lattice::new(start).unwrap();
-                fresh.allow_exile = true;
                 if let Some(at) = fresh
                     .reach_with_witness_full(&fk, ck.as_ref(), pk.as_ref(), None, None)
                     .unwrap()
@@ -37598,13 +37340,11 @@ mod final_15m_regression_tests {
             s.spells = Some(Box::new(sp));
             s.prime_nw_hist();
 
-            let mut start = StepState::begin(&s, 9100 + u64::from(trial));
-            start.allow_exile = true;
+            let start = StepState::begin(&s, 9100 + u64::from(trial));
             let mut lat = Lattice::new(start).unwrap();
             if lat.terminal.is_some() || lat.nodes.is_empty() {
                 continue;
             }
-            lat.allow_exile = true;
             lat.take_mode = true;
 
             // Walk to a PostCombatBoard node and expand it.
@@ -37980,14 +37720,14 @@ mod final_15m_regression_tests {
         let fated = [e_blk, n1];
         let moved = [f_atk, f_guard1, f_guard2, f_chip, f_kill];
         assert!(
-            !disp_tier2_may_help_spec(&s, &spec, &fated, &moved, false),
+            !disp_tier2_may_help_spec(&s, &spec, &fated, &moved),
             "on uncleared base with Flood+Whirlwind blocking all disp hexes, disp_tier2_may_help_spec must be false"
         );
         let clear_both =
             (1u8 << TerrainKind::Flood.index()) | (1u8 << TerrainKind::Whirlwind.index());
         let s_relaxed = clear_mask_state(&s, clear_both);
         assert!(
-            disp_tier2_may_help_spec(&s_relaxed, &spec, &fated, &moved, false),
+            disp_tier2_may_help_spec(&s_relaxed, &spec, &fated, &moved),
             "on s_relaxed after clearing Flood+Whirlwind, disp_tier2_may_help_spec must be true"
         );
 
@@ -38002,7 +37742,6 @@ mod final_15m_regression_tests {
         //    (NEVER false-refute!).
         let _ = take_undecided();
         let mut st_direct = StepState::begin(&s, 0x9999);
-        st_direct.allow_exile = false;
         st_direct.stage = Stage::Moves;
         st_direct.spec = spec;
         st_direct.friends.clear();
@@ -38026,8 +37765,7 @@ mod final_15m_regression_tests {
 
         // 2. Also descend through `Lattice` and confirm no nogood in `lat.nogoods` refutes the
         //    realizable `(e_blk=Kill, n1=Stay, f_guard1=0, f_guard2=0, f_chip=0, f_kill=0, f_atk->e_blk)` key!
-        let mut st = StepState::begin(&s, 0x9999);
-        st.allow_exile = false;
+        let st = StepState::begin(&s, 0x9999);
         let mut lat = Lattice::new(st).expect("lattice init");
         assert!(lat.prepare(0).expect("prepare root"));
         let mut cur_id = 0u32;
@@ -38143,13 +37881,11 @@ mod final_15m_regression_tests {
             s.spells = Some(Box::new(sp));
             s.prime_nw_hist();
 
-            let mut start = StepState::begin(&s, 7100 + u64::from(trial));
-            start.allow_exile = true;
+            let start = StepState::begin(&s, 7100 + u64::from(trial));
             let mut lat = Lattice::new(start).unwrap();
             if lat.terminal.is_some() || lat.nodes.is_empty() {
                 continue;
             }
-            lat.allow_exile = true;
 
             // Walk cleanly via STAY/DONE into `Stage::PostCombatBoard`.
             let mut cur_n = 0u32;
@@ -38487,10 +38223,8 @@ mod final_15m_regression_tests {
         s.spells = Some(Box::new(sp));
         s.prime_nw_hist();
 
-        let mut start = StepState::begin(&s, 0xE1D_D04E);
-        start.allow_exile = false;
+        let start = StepState::begin(&s, 0xE1D_D04E);
         let mut lat = Lattice::new(start).unwrap();
-        lat.allow_exile = false;
         lat.take_mode = true;
 
         // Walk cleanly to `Stage::EndDurations` by staying all units & skipping PCB.
@@ -39661,9 +39395,14 @@ mod final_15m_regression_tests {
         base_desc.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
         base_desc.cells[z_lo as usize] = encode_cell(0, Unit::ZOMBIE);
         base_desc.cells[idx(8, 8) as usize] = encode_cell(1, Unit::NECROMANCER);
+        let st_z = base_desc.stats_for(0, Unit::ZOMBIE);
+        {
+            let sp = base_desc.spells.as_deref_mut().unwrap();
+            sp.unit_durs[z_lo as usize].apply_spell(&st_z, SpellId::ImpendingDoom);
+            sp.has_any_dur = true;
+        }
 
-        let mut st_d0 = StepState::begin(&base_desc, 0);
-        st_d0.allow_exile = false;
+        let st_d0 = StepState::begin(&base_desc, 0);
         let st_d_pcb = if st_d0.stage == Stage::Fates {
             st_d0.child(TARGET_STAY)
         } else {
@@ -40235,7 +39974,6 @@ mod final_15m_regression_tests {
         const BASE_V8_HEX: &str = "000002000002000000000000000000000000000002000000000000000000000000000000000000000000000000001800000000020000020c0c0c0000000000000000010000000000000024240000000000001c1b240000000000000000001c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b0004000000000000000000000020001700200017001c00130000001c00a10100000024001000080009000180004002000000030c003cc0000030c00300030c00000034000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000020880003202000000000000000000000000000000000000020202030501422203010301050240000000000000000000000000000000000000000000000000000305010104024c000000000000000000020302010502680300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010102020300440000000000000000000000000000000000000f020100007b000200000f020100007b00020020200c0101ffffffffff3f00007fb1a91f85238f60000000000e0e1f260502070201010001050101000102010201010202070101010201020501010100010101010001000001010201000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000010000000000000000000001000000000000010001000000000500020001000200050100010100000000000000010000010001000200010001000000000000000000000000000000000000000000000000010000000000010000000100000000000001010001000000010102000100010000000200000001000001000100000001000001000001000001000100000000020000000000010000000100010000000000010000";
         let base = Minions::decode_state(&unhex(BASE_V8_HEX).unwrap()).expect("decode v8 board");
         let st = StepState::begin(&base, 0);
-        assert!(st.allow_exile, "repro board must have allow_exile=true");
         assert!(st.use_pcb(), "repro board must run in PCB mode");
 
         let mut lat = Lattice::new(st).expect("new lattice");
@@ -40282,7 +40020,7 @@ mod final_15m_regression_tests {
         sib_wit.moves[66] = 18;
         sib_wit.spells.pcb_mode = 1;
         assert!(
-            attack_part_combat_only(&base, &sib_wit, true).is_ok(),
+            attack_part_combat_only(&base, &sib_wit).is_ok(),
             "sibling witness must be a valid combat-only PCB witness"
         );
 
@@ -40626,7 +40364,7 @@ mod final_15m_regression_tests {
         let _ = set_exact_budget_test_override(Some(0));
         let mut probe_part = st_moves.spec;
         probe_part.moves[first_cell as usize] = first_k;
-        let chk_p = check_exile_with_end(&base, &probe_part, &fated_vec, &[first_cell], true);
+        let chk_p = check_with_end(&base, &probe_part, &fated_vec, &[first_cell]);
         assert!(
             chk_p.is_none(),
             "partial 3-way flurry split must bypass check_exile_with_end, got {:?}",
@@ -40634,7 +40372,7 @@ mod final_15m_regression_tests {
         );
         assert!(
             matches!(
-                exact_realize_exile(&base, &probe_part, bit(first_cell), fated_bb, 0, true),
+                exact_realize(&base, &probe_part, bit(first_cell), fated_bb, 0),
                 Exact::Unknown
             ),
             "budget=0 pure-Rust exact_realize_exile on partial flurry query must return Exact::Unknown"
@@ -40712,12 +40450,12 @@ mod final_15m_regression_tests {
         let mut spec_legal = st_last.spec;
         spec_legal.moves[last_cell as usize] = last_k;
         assert!(
-            check_exile_with_end(&base, &spec_legal, &fated_vec, &committed_cells, true).is_none(),
+            check_with_end(&base, &spec_legal, &fated_vec, &committed_cells).is_none(),
             "complete 3-way flurry split must bypass check_exile_with_end"
         );
         assert!(
             matches!(
-                exact_realize_exile(&base, &spec_legal, decided_all, fated_bb, 0, true),
+                exact_realize(&base, &spec_legal, decided_all, fated_bb, 0),
                 Exact::Unknown
             ),
             "budget=0 exact_realize_exile on complete PCB combat query must return Exact::Unknown"
@@ -40970,13 +40708,13 @@ mod final_15m_regression_tests {
         // Precondition: pure-Rust `try_solve_direct_with_disp` returns `(Refuted, false)`,
         // and `spell_combat_complete_with_disp_and_sat` returns `(Refuted, false, false)`.
         let esc0 = tl_direct_spell_dp_escalate();
-        let (dr, disp_ex) = try_solve_direct_with_disp(&base, &fixes, true);
+        let (dr, disp_ex) = try_solve_direct_with_disp(&base, &fixes);
         assert!(
             matches!(dr, DirectResult::Refuted(_)) && !disp_ex,
             "precondition: expected RefutedStaticZeroDisp ((Refuted, false)), got disp_ex={disp_ex}"
         );
         let (sr, s_disp_ex, used_ca_sat) =
-            spell_combat_complete_with_disp_and_sat(&base, &fixes, true);
+            spell_combat_complete_with_disp_and_sat(&base, &fixes);
         assert!(
             matches!(sr, SatResult::Refuted(_)) && !s_disp_ex && !used_ca_sat,
             "precondition: spell_combat_complete_with_disp_and_sat must report used_ca_sat=false"
@@ -40990,7 +40728,6 @@ mod final_15m_regression_tests {
         // Step to bottom-of-`Moves` where `f1` is the sole open combat friend
         // (`all_moves_decided_after_kid == true`).
         let mut st = StepState::begin(&base, 1314);
-        st.allow_exile = true;
         while st.stage == Stage::Fates {
             let c = st.undecided()[0];
             let fate = if c == e1 { TARGET_KILL } else { TARGET_STAY };
@@ -41012,12 +40749,11 @@ mod final_15m_regression_tests {
         let mut probe_spec = st.spec;
         probe_spec.moves[f1 as usize] = f1_k;
         assert!(
-            check_exile_with_end(&base, &probe_spec, &[n1, e1], &[f1], true).is_none(),
+            check_with_end(&base, &probe_spec, &[n1, e1], &[f1]).is_none(),
             "precondition: check_exile_with_end must return None so follow_kid_inner runs direct_spell_dp"
         );
 
         let mut lat = Lattice::new(st).unwrap();
-        lat.allow_exile = true;
         lat.follow_sat_only = true;
         assert!(lat.prepare(0).unwrap());
         let nk = lat.nodes[0].kids.len();
@@ -41179,7 +40915,6 @@ mod final_15m_regression_tests {
         seed: u64,
     ) -> (Lattice, usize) {
         let mut st = StepState::begin(base, seed);
-        st.allow_exile = true;
         while st.stage == Stage::Fates {
             let c = st.undecided()[0];
             let fate = if c == n1 { TARGET_STAY } else { TARGET_KILL };
@@ -41199,7 +40934,6 @@ mod final_15m_regression_tests {
         assert_eq!(st.combat_move_masks().1, bit(f1));
 
         let mut lat = Lattice::new(st).unwrap();
-        lat.allow_exile = true;
         lat.follow_sat_only = true;
         assert!(lat.prepare(0).unwrap());
         let stay_k = if let Some(k) = lat.nodes[0]
@@ -41279,23 +41013,23 @@ mod final_15m_regression_tests {
             assert!(has_disp_spells(&base), "precondition: has_disp_spells=true");
             assert_eq!(relevant_combat_terrain_mask(&base), 0);
             assert!(
-                check_exile_with_end(&base, &probe_spec, &fated, &[f1], true).is_none(),
+                check_with_end(&base, &probe_spec, &fated, &[f1]).is_none(),
                 "precondition: check_exile_with_end must return None"
             );
             assert!(
-                !disp_tier2_may_help_spec(&base, &probe_spec, &fated, &[f1], true),
+                !disp_tier2_may_help_spec(&base, &probe_spec, &fated, &[f1]),
                 "precondition: disp_tier2_may_help_spec must be false with 1x Stumble at dist=3"
             );
             assert!(
                 matches!(
-                    try_solve_direct_with_disp(&base, &fixes, true).0,
+                    try_solve_direct_with_disp(&base, &fixes).0,
                     DirectResult::EscalateToSat
                 ),
                 "precondition: direct DP must return EscalateToSat"
             );
             assert!(
                 matches!(
-                    spell_sat_complete(&base, &fixes, true),
+                    spell_sat_complete(&base, &fixes),
                     SatResult::Refuted(_)
                 ),
                 "precondition: spell_sat_complete must return Refuted"
@@ -41352,23 +41086,23 @@ mod final_15m_regression_tests {
                 "precondition: Flood at (3,3) is unclearable without Normalize (rel_clearable=0)"
             );
             assert!(
-                check_exile_with_end(&base, &probe_spec, &fated, &[f1], true).is_none(),
+                check_with_end(&base, &probe_spec, &fated, &[f1]).is_none(),
                 "precondition: check_exile_with_end must return None so follow runs direct_spell_dp + SAT"
             );
             assert!(
-                disp_tier2_may_help_spec(&base, &probe_spec, &fated, &[f1], true),
+                disp_tier2_may_help_spec(&base, &probe_spec, &fated, &[f1]),
                 "precondition: disp_tier2_may_help_spec must be true with 2x Stumble at dist=3"
             );
             assert!(
                 matches!(
-                    try_solve_direct_with_disp(&base, &fixes, true).0,
+                    try_solve_direct_with_disp(&base, &fixes).0,
                     DirectResult::EscalateToSat
                 ),
                 "precondition: direct DP must return EscalateToSat"
             );
             assert!(
                 matches!(
-                    spell_sat_complete(&base, &fixes, true),
+                    spell_sat_complete(&base, &fixes),
                     SatResult::Refuted(_)
                 ),
                 "precondition: spell_sat_complete must return Refuted"
@@ -41440,14 +41174,14 @@ mod final_15m_regression_tests {
             fixes.push(Fix::Move { cell: f1, k: 0 });
             assert!(
                 matches!(
-                    try_solve_direct_with_disp(&base, &fixes, true).0,
+                    try_solve_direct_with_disp(&base, &fixes).0,
                     DirectResult::EscalateToSat
                 ),
                 "precondition: direct DP must return EscalateToSat"
             );
             assert!(
                 matches!(
-                    spell_sat_complete(&base, &fixes, true),
+                    spell_sat_complete(&base, &fixes),
                     SatResult::Refuted(_)
                 ),
                 "precondition: spell_sat_complete must return Refuted"
@@ -41495,11 +41229,11 @@ mod final_15m_regression_tests {
             }
             fixes.push(Fix::Move { cell: f1, k: 0 });
             assert!(matches!(
-                try_solve_direct_with_disp(&base, &fixes, true).0,
+                try_solve_direct_with_disp(&base, &fixes).0,
                 DirectResult::EscalateToSat
             ));
             assert!(matches!(
-                spell_sat_complete(&base, &fixes, true),
+                spell_sat_complete(&base, &fixes),
                 SatResult::Refuted(_)
             ));
 
@@ -41598,26 +41332,25 @@ mod final_15m_regression_tests {
             "precondition: Flood at (3,3) must have rel_clearable != 0"
         );
         assert!(
-            check_exile_with_end(&base, &probe_spec, &[n1, e1], &[f1], true).is_none(),
+            check_with_end(&base, &probe_spec, &[n1, e1], &[f1]).is_none(),
             "precondition: check_exile_with_end must return None on uncleared Flood at (3,3)"
         );
         assert!(
             matches!(
-                try_solve_direct_with_disp(&base, &fixes, true).0,
+                try_solve_direct_with_disp(&base, &fixes).0,
                 DirectResult::EscalateToSat
             ),
             "precondition: direct DP must escalate to real C++ SAT (k_rep=2 > 1)"
         );
         assert!(
             matches!(
-                spell_sat_complete(&base, &fixes, true),
+                spell_sat_complete(&base, &fixes),
                 SatResult::Refuted(_)
             ),
             "precondition: C++ SAT must return Refuted on uncleared Flood at (3,3)"
         );
 
         let mut st = StepState::begin(&base, 1705);
-        st.allow_exile = true;
         while st.stage == Stage::Fates {
             let c = st.undecided()[0];
             let fate = if c == e1 { TARGET_KILL } else { TARGET_STAY };
@@ -41637,7 +41370,6 @@ mod final_15m_regression_tests {
         assert_eq!(st.combat_move_masks().1, bit(f1));
 
         let mut lat = Lattice::new(st).unwrap();
-        lat.allow_exile = true;
         lat.follow_sat_only = true;
         assert!(lat.prepare(0).unwrap());
         let stay_k = lat.nodes[0]
@@ -42790,7 +42522,7 @@ mod wave20_rooted_reach_tests {
     use crate::sat::{clear_sat_lru_caches, enumerate_combat_pareto, Fix};
     use crate::spells::{CombatSpellPlan, SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{
-        set_lazy_witness_test_override, turn_actions_exile, Stage, END_DUR_TERRAIN_BASE_CHOICE,
+        set_lazy_witness_test_override, turn_actions, Stage, END_DUR_TERRAIN_BASE_CHOICE,
         PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE,
     };
     use crate::turn::{TurnSpec, MOVE_DEST, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY};
@@ -42931,7 +42663,6 @@ mod wave20_rooted_reach_tests {
                 let mut lat = Lattice::new_unpooled(start.clone()).unwrap();
                 lat.incremental = true;
                 lat.take_mode = take_mode;
-                lat.allow_exile = true;
 
                 let mut sinks: Vec<u32> = Vec::new();
                 for _ in 0..45 {
@@ -43032,7 +42763,6 @@ mod wave20_rooted_reach_tests {
                 for (key, ck, pk, sk, want_stage, wit) in targets {
                     let mut fresh = Lattice::new_unpooled(start.clone()).unwrap();
                     fresh.incremental = true;
-                    fresh.allow_exile = true;
                     let res = fresh
                         .reach_with_witness_full_diag(
                             &key,
@@ -43276,7 +43006,6 @@ mod wave20_rooted_reach_tests {
         let start = StepState::begin(&base, 20990);
         let mut lat = Lattice::new_unpooled(start.clone()).unwrap();
         lat.incremental = true;
-        lat.allow_exile = true;
         assert!(lat.use_pcb, "board10_spells must use PCB mode");
 
         // Descend to a complete sink to obtain a valid `pcb_mode == 1` witness.
@@ -43317,7 +43046,6 @@ mod wave20_rooted_reach_tests {
             let want_stage = lat.nodes[n as usize].stage;
             let mut fresh = Lattice::new_unpooled(start.clone()).unwrap();
             fresh.incremental = true;
-            fresh.allow_exile = true;
             let reached = fresh
                 .reach_with_witness_full_diag(&key, None, None, None, Some(&wit))
                 .unwrap()
@@ -43333,7 +43061,6 @@ mod wave20_rooted_reach_tests {
 
         // Verify structured `ReachFailDiag` on a deliberately impossible PCB target.
         let mut fresh_bad = Lattice::new_unpooled(start).unwrap();
-        fresh_bad.allow_exile = true;
         let bogus_pcb = PcbNodeKey {
             mask: 1u128 << 63,
             necro_move: 99,
@@ -43392,7 +43119,6 @@ mod wave20_rooted_reach_tests {
 
         lat.incremental = true;
         lat.take_mode = true;
-        lat.allow_exile = true;
         for _ in 0..200 {
             let mut cur = Cursor::at(0, 0.0);
             for _ in 0..512 {
@@ -43570,7 +43296,6 @@ mod wave20_rooted_reach_tests {
             let mut lat = Lattice::new_unpooled(start.clone()).unwrap();
             lat.incremental = true;
             lat.take_mode = true;
-            lat.allow_exile = true;
             let mut taken_sinks: Vec<(u32, TurnSpec)> = Vec::new();
             for _ in 0..24 {
                 let mut cur = Cursor::at(0, 0.0);
@@ -43585,7 +43310,7 @@ mod wave20_rooted_reach_tests {
                             lat.ensure_state(sink);
                             let before_done = *lat.nodes[sink as usize].state().done();
                             assert!(
-                                turn_actions_exile(&lat.start.base, &before_done, true).is_ok(),
+                                turn_actions(&lat.start.base, &before_done).is_ok(),
                                 "EVICT={lvl}: taken sink {sink} must be a legal turn"
                             );
                             let exhausted = lat.take(sink).unwrap();
@@ -43690,7 +43415,7 @@ mod wave20_rooted_reach_tests {
             Fix::Move { cell: f1, k: 0 },
         ];
         clear_sat_lru_caches();
-        let cold_plans = enumerate_combat_pareto(&s, &fixes, true);
+        let cold_plans = enumerate_combat_pareto(&s, &fixes);
         clear_sat_lru_caches();
         let warm_fixes_1 = vec![
             Fix::Fate { cell: n1, t: TARGET_STAY },
@@ -43699,8 +43424,8 @@ mod wave20_rooted_reach_tests {
             Fix::Move { cell: n0, k: 0 },
             Fix::Move { cell: f1, k: 0 },
         ];
-        let _ = enumerate_combat_pareto(&s, &warm_fixes_1, true);
-        let warm_plans = enumerate_combat_pareto(&s, &fixes, true);
+        let _ = enumerate_combat_pareto(&s, &warm_fixes_1);
+        let warm_plans = enumerate_combat_pareto(&s, &fixes);
         let plan_sig = |plans: &[CombatSpellPlan]| -> Vec<_> {
             plans
                 .iter()
@@ -43749,7 +43474,7 @@ mod wave20_rooted_reach_tests {
             Fix::Move { cell: f3, k: 0 },
         ];
         clear_sat_lru_caches();
-        let cold2 = enumerate_combat_pareto(&s2, &fixes2, true);
+        let cold2 = enumerate_combat_pareto(&s2, &fixes2);
         clear_sat_lru_caches();
         for (t1, t2, t3) in [
             (TARGET_KILL, TARGET_STAY, TARGET_STAY),
@@ -43767,9 +43492,9 @@ mod wave20_rooted_reach_tests {
                 Fix::Move { cell: f2, k: 0 },
                 Fix::Move { cell: f3, k: 0 },
             ];
-            let _ = enumerate_combat_pareto(&s2, &wf, true);
+            let _ = enumerate_combat_pareto(&s2, &wf);
         }
-        let warm2 = enumerate_combat_pareto(&s2, &fixes2, true);
+        let warm2 = enumerate_combat_pareto(&s2, &fixes2);
         assert_eq!(
             plan_sig(&cold2),
             plan_sig(&warm2),
@@ -43792,7 +43517,6 @@ mod wave20_rooted_reach_tests {
             let start = StepState::begin(board, 88001 + bi as u64);
             let mut lat = Lattice::new_unpooled(start.clone()).unwrap();
             lat.incremental = true;
-            lat.allow_exile = true;
             for _ in 0..48 {
                 let mut cur = Cursor::at(0, 0.0);
                 for _ in 0..512 {
@@ -43863,7 +43587,6 @@ mod wave20_rooted_reach_tests {
                             clear_sat_lru_caches();
                             let mut fresh = Lattice::new_unpooled(start.clone()).unwrap();
                             fresh.incremental = true;
-                            fresh.allow_exile = true;
                             let reached = fresh
                                 .reach_with_witness_full_diag(
                                     &key,

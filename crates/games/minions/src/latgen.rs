@@ -3558,8 +3558,6 @@ struct Worker<'a> {
     /// Whether the evaluating model needs the Wave 1 affine `match_equity` wrapper
     /// (`true` for 16-scalar nets, `false` for native 22-scalar multi-point nets).
     use_match_equity: bool,
-    /// Whether the evaluating model supports `MOVE_EXILE` (`lv_slots >= 47`).
-    allow_exile: bool,
     /// Buffered `lview` tier-1 root records `(encoded_bytes, mover)` by game `salt`, stamped with `outcome_code` + `z` at game end.
     lv_t1_pending: HashMap<u64, Vec<(Vec<u8>, u8)>>,
     /// [`GenConfig::t1_final`]: each game's searched turn starts (and visits), by the game's salt.
@@ -4498,7 +4496,6 @@ impl Worker<'_> {
         }
         let mut lat = Lattice::new(s)?;
         lat.use_match_equity = self.use_match_equity;
-        lat.allow_exile = self.allow_exile;
         Ok(Task::Opening {
             lat,
             at: 0,
@@ -4560,7 +4557,6 @@ impl Worker<'_> {
         }
         let mut lat = Lattice::new(s)?;
         lat.use_match_equity = self.use_match_equity;
-        lat.allow_exile = self.allow_exile;
         Ok(Task::Opening {
             lat,
             at: 0,
@@ -4677,14 +4673,12 @@ impl Worker<'_> {
             t1.set_root_spell_worlds(root_worlds);
         }
         t1.set_use_match_equity(self.use_match_equity);
-        t1.set_allow_exile(self.allow_exile);
         // A lattice with taken turns (`--t2-take`) would hide the turns the
         // played child had found from the new root, which does not inherit
         // its children: start afresh. (The rooted records' paths to the
         // played turn's sink under `--t2-take` are not checked yet.)
         t1.nodes[0].lattice = lat.filter(|l| !l.taken_any()).map(|mut l| {
             l.use_match_equity = self.use_match_equity;
-            l.allow_exile = self.allow_exile;
             l
         });
         Task::Search {
@@ -4781,7 +4775,6 @@ impl Worker<'_> {
                         }
                         *lat = Lattice::new(s)?;
                         lat.use_match_equity = self.use_match_equity;
-                        lat.allow_exile = self.allow_exile;
                         *at = 0;
                     }
                     Kind::Dead => *at = 0,
@@ -5472,7 +5465,6 @@ impl Worker<'_> {
                         let mut t1 = Tier1::new(start, self.cfg.t1.clone());
                         t1.nodes[0].lattice = Some(Box::new(lat));
                         t1.set_use_match_equity(self.use_match_equity);
-                        t1.set_allow_exile(self.allow_exile);
                         t1.seed_root(&turns);
                         self.c.rank_passes.fetch_add(1, Relaxed);
                         next.push(Task::Search {
@@ -5542,7 +5534,6 @@ impl Worker<'_> {
             lat.set_sink_trunks_override(Some(SinkTrunks::Off));
         }
         lat.use_match_equity = self.use_match_equity;
-        lat.allow_exile = self.allow_exile;
         lat.quick = self.cfg.t1.quick;
         lat.quick_stages = self.cfg.t1.quick_stages;
         lat.value_prior_tau = self.cfg.t1.t2_value_prior_tau;
@@ -5954,7 +5945,6 @@ impl Worker<'_> {
     /// deadline passes (searches already started finish).
     fn rooted_phase(&mut self, eval: &dyn LatticeEval) -> Result<()> {
         self.use_match_equity = eval.use_match_equity_wrapper();
-        self.allow_exile = eval.lv_slots() >= NET_SLOTS;
         let p = self.cfg.pipeline.max(1);
         let mut phase = RootedPhaseGroups::new(p, self.rooted_pool);
         let res = self.rooted_phase_inner(eval, &mut phase);
@@ -8478,7 +8468,6 @@ impl Worker<'_> {
     /// replaced) and return their final positions.
     fn open_phase(&mut self, eval: &dyn LatticeEval, n: usize) -> Result<Vec<StepState>> {
         self.use_match_equity = eval.use_match_equity_wrapper();
-        self.allow_exile = eval.lv_slots() >= NET_SLOTS;
         self.collect = Some(Vec::with_capacity(n));
         let p = self.cfg.pipeline.max(1);
         let mut groups: Vec<Group> = (0..p).map(|_| Group::default()).collect();
@@ -8511,7 +8500,6 @@ impl Worker<'_> {
 
     fn run_inner(&mut self, eval: &dyn LatticeEval, stop: &AtomicBool) -> Result<()> {
         self.use_match_equity = eval.use_match_equity_wrapper();
-        self.allow_exile = eval.lv_slots() >= NET_SLOTS;
         // The games in groups that take turns: while one group's net call is
         // in flight, the worker advances the next group.
         let n = self.cfg.pipeline.max(1);
@@ -10023,7 +10011,6 @@ fn make_worker_with<'a>(
         roster_mix,
         necro_mix,
         use_match_equity: true,
-        allow_exile: true,
         lv_t1_pending: Default::default(),
         pending: Default::default(),
         carryover_in: None,
@@ -19681,7 +19668,6 @@ mod spells_wave1_tests {
         s.spells = Some(Box::new(sp));
 
         let mut st = StepState::begin(&s, 33);
-        st.allow_exile = true;
         while st.stage == Stage::Fates {
             let c = st.undecided()[0];
             let w = *st.witness();

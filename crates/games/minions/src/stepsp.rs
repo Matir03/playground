@@ -47,7 +47,6 @@ use crate::lattice::{
     necro_kill, set_nnue_walk_tl, set_spawn_inherit_tl, ExpandReq, Kind, Lattice, LatticeEval, Need,
 };
 use crate::lattice_ui::{board_hex, turn_label, turn_label_node};
-use crate::lview::NET_SLOTS;
 use crate::map::{generate_random_map, StandardMap, DEFAULT_GRAVEYARD_BB, STANDARD_MAPS};
 use crate::selfplay::random_opening_on_map;
 use crate::spells::MAX_SPELLS_WAVE;
@@ -1141,7 +1140,6 @@ pub fn sampled_opening_from(
         for _ in 0..n {
             let mut lat = Lattice::new(s.clone())?;
             lat.use_match_equity = eval.use_match_equity_wrapper();
-            lat.allow_exile = eval.lv_slots() >= NET_SLOTS;
             if lat.terminal.is_some() {
                 continue 'again;
             }

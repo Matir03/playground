@@ -43,7 +43,7 @@ use crate::lattice::{
     set_spawn_inherit_tl, step_can_possibly_kill_necro, step_terminal_value, Cursor, ExpandOut,
     ExpandReq, Kind, Lattice, LatticeEval, Need, ValueOut, NONE, T1_LATTICES,
 };
-use crate::lview::{decl_state, NET_SLOTS_V46};
+use crate::lview::decl_state;
 use crate::spells::{
     SpellColdState, SpellId, SpellTurnSpec, NUM_SPELLS, TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL,
     TERRAIN_OP_TERRAFORM,
@@ -2100,9 +2100,6 @@ pub struct Tier1 {
     /// `match_equity` wrapper on `points_to_win > 1` states (`true` for 16-scalar
     /// nets, `false` for native 22-scalar multi-point nets).
     pub use_match_equity: bool,
-    /// Whether child lattices include `MOVE_EXILE` in `Stage::Moves` kids and
-    /// followups (`eval.lv_slots() > NET_SLOTS_V46`; `false` for 46-slot legacy nets, `true` for 47/67-slot nets).
-    pub allow_exile: bool,
     /// New lattices hand prepares back ([`Lattice::async_prep`]).
     async_lat: bool,
     /// Visits backed up so far: the number of the latest (see
@@ -2393,7 +2390,7 @@ pub(crate) fn realize_shared_opp_turn(
     let side_flipped = next.side == 1;
     let flipped = side_flipped ^ w_j_start.flipped;
     let base = if side_flipped { next.rotated() } else { next };
-    let mut out = StepState::begin_canonical_lazy(
+    let out = StepState::begin_canonical_lazy(
         base,
         flipped,
         None,
@@ -2401,7 +2398,6 @@ pub(crate) fn realize_shared_opp_turn(
         done,
         w_j_start.root_turn,
     );
-    out.allow_exile = w_j_start.allow_exile;
     Some(out)
 }
 
@@ -2663,7 +2659,6 @@ impl Tier1 {
             prep_tx: None,
             preps_out: 0,
             use_match_equity: true,
-            allow_exile: true,
             async_lat: false,
             visits_done: 0,
             recent: Default::default(),
@@ -8402,7 +8397,6 @@ impl Tier1 {
         l.async_prep = self.async_lat;
         l.async_child = self.params.async_child;
         l.use_match_equity = self.use_match_equity;
-        l.allow_exile = self.allow_exile;
         if l.terminal.is_some() {
             // The parent's lattice scores such turns itself, so a
             // child is never a necromancer kill it missed.
@@ -9077,7 +9071,6 @@ impl Tier1 {
                             TurnSpec::empty(),
                             root_turn,
                         );
-                        wst.allow_exile = self.allow_exile;
                         wst.ensure_turn_lists();
                         wstates.push(wst);
                     }
@@ -9282,7 +9275,6 @@ impl Tier1 {
             l.async_prep = self.async_lat;
             l.async_child = self.params.async_child;
             l.use_match_equity = self.use_match_equity;
-            l.allow_exile = self.allow_exile;
             let root = &mut self.nodes[0];
             if let Some(v) = l.terminal {
                 root.terminal = Some(v);
@@ -10125,7 +10117,6 @@ impl Tier1 {
     /// `visits` tier-1 visits, calling `eval` for every net request.
     pub fn run(&mut self, eval: &dyn LatticeEval, visits: u32) -> Result<()> {
         self.set_use_match_equity(eval.use_match_equity_wrapper());
-        self.set_allow_exile(eval.lv_slots() > NET_SLOTS_V46);
         for _ in 0..visits {
             if self.params.core_pool && self.params.core_pool_burst > 0 {
                 self.maybe_queue_core_pool_burst_gated();
@@ -10295,7 +10286,6 @@ impl Tier1 {
         cb: &mut dyn FnMut(&Tier1, u32),
     ) -> Result<u32> {
         self.set_use_match_equity(eval.use_match_equity_wrapper());
-        self.set_allow_exile(eval.lv_slots() > NET_SLOTS_V46);
         if self.params.cb_rows > 0 && cb_alt_on() {
             self.stats.cb_used += 1;
             return self.run_stream(eval, visits, inflight, deadline, cb);
@@ -10630,18 +10620,6 @@ impl Tier1 {
         for nd in self.nodes.iter_mut() {
             if let Some(l) = nd.lattice.as_mut() {
                 l.use_match_equity = on;
-            }
-        }
-    }
-
-    /// Whether child lattices include `MOVE_EXILE` in `Stage::Moves` kids and
-    /// followups: propagates to existing and future lattices.
-    pub fn set_allow_exile(&mut self, on: bool) {
-        self.allow_exile = on;
-        for nd in self.nodes.iter_mut() {
-            nd.state.allow_exile = on;
-            if let Some(l) = nd.lattice.as_mut() {
-                l.allow_exile = on;
             }
         }
     }

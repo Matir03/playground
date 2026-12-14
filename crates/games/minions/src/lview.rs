@@ -5409,7 +5409,6 @@ mod exile_tests {
         //    single-realization and multi-realization `S0_ALT_CARD` turns (M6), plus zero-leak on
         //    `Stage::PostCombatBoard`.
         let mut start = StepState::begin(&s_t, 55);
-        start.allow_exile = true;
         while start.stage == Stage::Fates {
             let c = start.undecided()[0];
             let w = *start.witness();
@@ -5427,7 +5426,6 @@ mod exile_tests {
             c2.deck_seed = 0xDEAD_BEEF_1234_5678;
         }
         let mut start2 = StepState::begin(&s_t2, 55);
-        start2.allow_exile = true;
         while start2.stage == Stage::Fates {
             let c = start2.undecided()[0];
             let w = *start2.witness();

@@ -339,7 +339,7 @@ pub struct Root {
     /// The enemy necromancer's index (removing it wins at once) and ours.
     pub enemy_necro: Option<usize>,
     pub own_necro: Option<usize>,
-    /// Bitmask of non-necromancer friend indices (exilable when `allow_exile` and not `DestCommit::At`).
+    /// Bitmask of non-necromancer friend indices (exilable when not `DestCommit::At`).
     non_necro_mask: u128,
     /// Per friend: total attack capacity (`d` for flurry `Damage(d)`, `k` for `Unsummon(k >= 2)`, else `1`).
     friend_multi_cap: Vec<u8>,
@@ -676,8 +676,6 @@ impl DestCommit {
 pub struct Query {
     pub fate: Vec<Fate>,
     pub dest: Vec<DestCommit>,
-    /// Whether non-necromancer friends may exile (`true` for 47-slot models / human play / necro_kill).
-    pub allow_exile: bool,
 }
 
 impl Query {
@@ -685,7 +683,6 @@ impl Query {
         Query {
             fate: vec![Fate::Open; root.enemies.len()],
             dest: vec![DestCommit::Open; root.friends.len()],
-            allow_exile: true,
         }
     }
 }
@@ -768,11 +765,10 @@ fn need(base: &MinionsState, e_cell: u8) -> u32 {
     u32::from(base.effective_defense_at(e_cell))
 }
 
-/// True if friend `f` can be exiled under `q` (`allow_exile`, non-necromancer, not committed to end on a hex).
+/// True if friend `f` can be exiled under `q` (non-necromancer, not committed to end on a hex).
 #[inline]
 fn can_exile_f(root: &Root, q: &Query, f: usize) -> bool {
-    q.allow_exile
-        && !root.base.stats_for(root.base.side, root.friends[f].unit).necromancer
+    !root.base.stats_for(root.base.side, root.friends[f].unit).necromancer
         && !matches!(q.dest[f], DestCommit::At(_))
 }
 
@@ -999,8 +995,7 @@ fn occ_view(root: &Root, q: &Query) -> OccView {
 fn occupancy_reject(root: &Root, q: &Query, targets: &[(usize, Mode)], o: &OccView) -> Option<Reason> {
     for (f, dst) in q.dest.iter().enumerate() {
         if *dst == DestCommit::Exiled
-            && (!q.allow_exile
-                || root.base.stats_for(root.base.side, root.friends[f].unit).necromancer)
+            && root.base.stats_for(root.base.side, root.friends[f].unit).necromancer
         {
             return Some(Reason::MoverUnreachable(f));
         }
@@ -1065,7 +1060,7 @@ fn occupancy_fix_in(
         }
     }
     let committed_stay = if has_at != 0 { committed_stay_bb(root, q) } else { 0 };
-    let can_exile = if q.allow_exile { root.non_necro_mask & !has_at } else { 0 };
+    let can_exile = root.non_necro_mask & !has_at;
     left &= !xb;
     movers &= !xb;
     let atk_excl = xb | excl_atk;
@@ -2815,11 +2810,10 @@ fn construct_in(
             }
         }
     }
-    let has_open_ex = q.allow_exile
-        && (0..nf).any(|f| {
-            q.dest[f] == DestCommit::Open
-                && !root.base.stats_for(root.base.side, root.friends[f].unit).necromancer
-        });
+    let has_open_ex = (0..nf).any(|f| {
+        q.dest[f] == DestCommit::Open
+            && !root.base.stats_for(root.base.side, root.friends[f].unit).necromancer
+    });
     let mut last_err = "no attacking group";
     for combo in &combos {
         if *total_budget == 0 {
@@ -3004,7 +2998,7 @@ fn finish_draft(
                 let y = root.friend_at[ds.cell as usize];
                 if y != u8::MAX && has(flexible, y) && !has(seen, y) && d.fin[y as usize] == ds.cell {
                     let yi = y as usize;
-                    if q.allow_exile && fallback_ex.is_none() && can_exile_f(root, q, yi) {
+                    if fallback_ex.is_none() && can_exile_f(root, q, yi) {
                         fallback_ex = Some((x, ds.cell, bb, yi));
                     }
                     seen |= bit(y);
@@ -4772,13 +4766,13 @@ fn blocker_assignment_with_bufs(
             }
             DestCommit::Exiled => {}
             DestCommit::Open => {
-                if !q.allow_exile || !has(root.non_necro_mask, f as u8) {
+                if !has(root.non_necro_mask, f as u8) {
                     open_non_ex |= bit(f as u8);
                 }
             }
         }
     }
-    let can_exile = if q.allow_exile { root.non_necro_mask & !has_at } else { 0 };
+    let can_exile = root.non_necro_mask & !has_at;
     let committed_stay = if has_at != 0 { committed_stay_bb(root, q) } else { 0 };
     let mut non_ex_move_hexes: Bb = 0;
     if open_non_ex == 0 {
@@ -5048,7 +5042,7 @@ fn empty_targets_homes_ok(root: &Root, q: &Query, stays: Bb) -> bool {
             }
             DestCommit::Exiled => {}
             DestCommit::Open => {
-                if !q.allow_exile || !has(root.non_necro_mask, f as u8) {
+                if !has(root.non_necro_mask, f as u8) {
                     open_non_ex |= bit(f as u8);
                 }
             }
@@ -5414,13 +5408,12 @@ pub(crate) fn disp_tier2_may_help_spec(
     spec: &TurnSpec,
     fated: &[u8],
     moved: &[u8],
-    allow_exile: bool,
 ) -> bool {
     if !has_disp_spells(base) {
         return false;
     }
     let root = root_of(base);
-    let q = query_from_exile(&root, spec, fated, moved, allow_exile);
+    let q = query_from(&root, spec, fated, moved);
     disp_tier2_may_help(&root, &q)
 }
 
@@ -5430,7 +5423,7 @@ fn disprove_universal_spells(root: &Root, q: &Query) -> Option<Reason> {
     let stays = stay_bb(root, q);
     for (f, dst) in q.dest.iter().enumerate() {
         if *dst == DestCommit::Exiled
-            && (!q.allow_exile || base.stats_for(base.side, root.friends[f].unit).necromancer)
+            && base.stats_for(base.side, root.friends[f].unit).necromancer
         {
             return Some(Reason::MoverUnreachable(f));
         }
@@ -5629,7 +5622,7 @@ fn verify_and_build_plan(
     // Validate friend commitments.
     for (fi, fr) in root.friends.iter().enumerate() {
         if has(exiled, fr.cell) {
-            if !q.allow_exile || matches!(q.dest[fi], DestCommit::At(_)) {
+            if matches!(q.dest[fi], DestCommit::At(_)) {
                 return None;
             }
             spec.moves[fr.cell as usize] = MOVE_EXILE;
@@ -6615,9 +6608,8 @@ fn disprove_static(root: &Root, q: &Query) -> Option<Reason> {
         if targets.is_empty() && !has_at {
             for (f, dst) in q.dest.iter().enumerate() {
                 if *dst == DestCommit::Exiled
-            && (!q.allow_exile
-                || root.base.stats_for(root.base.side, root.friends[f].unit).necromancer)
-        {
+                    && root.base.stats_for(root.base.side, root.friends[f].unit).necromancer
+                {
                     return Some(Reason::MoverUnreachable(f));
                 }
             }
@@ -6695,8 +6687,7 @@ fn disprove_layered(root: &Root, q: &Query) -> Option<Reason> {
     }
     for (f, dst) in q.dest.iter().enumerate() {
         if *dst == DestCommit::Exiled
-            && (!q.allow_exile
-                || root.base.stats_for(root.base.side, root.friends[f].unit).necromancer)
+            && root.base.stats_for(root.base.side, root.friends[f].unit).necromancer
         {
             return Some(Reason::MoverUnreachable(f));
         }
@@ -6840,9 +6831,8 @@ fn decide_static(root: &Root, q: &Query) -> Verdict {
         }
         for (f, dst) in q.dest.iter().enumerate() {
             if *dst == DestCommit::Exiled
-            && (!q.allow_exile
-                || root.base.stats_for(root.base.side, root.friends[f].unit).necromancer)
-        {
+                && root.base.stats_for(root.base.side, root.friends[f].unit).necromancer
+            {
                 return Verdict::Reject(Reason::MoverUnreachable(f));
             }
             let Some(c) = dst.at() else { continue };
@@ -6906,37 +6896,17 @@ fn decide_static(root: &Root, q: &Query) -> Verdict {
 
 /// The decisions of `spec` on the enemies `fated` and the friends `moved` (canonical cells) as a [`Query`].
 pub fn query_from(root: &Root, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -> Query {
-    query_from_exile(root, spec, fated, moved, true)
-}
-
-/// [`query_from`] with explicit `allow_exile`.
-pub fn query_from_exile(
-    root: &Root,
-    spec: &TurnSpec,
-    fated: &[u8],
-    moved: &[u8],
-    allow_exile: bool,
-) -> Query {
     let mut q = Query::open(root);
-    q.allow_exile = allow_exile;
     query_fill(&mut q, root, spec, fated, moved);
     q
 }
 
 /// (2026-11-16) [`query_from`] into `q` (reset to open first; its vectors reused).
-fn query_into(
-    q: &mut Query,
-    root: &Root,
-    spec: &TurnSpec,
-    fated: &[u8],
-    moved: &[u8],
-    allow_exile: bool,
-) {
+fn query_into(q: &mut Query, root: &Root, spec: &TurnSpec, fated: &[u8], moved: &[u8]) {
     q.fate.clear();
     q.fate.resize(root.enemies.len(), Fate::Open);
     q.dest.clear();
     q.dest.resize(root.friends.len(), DestCommit::Open);
-    q.allow_exile = allow_exile;
     query_fill(q, root, spec, fated, moved);
 }
 
@@ -7083,18 +7053,7 @@ pub fn check(
     fated: &[u8],
     moved: &[u8],
 ) -> Option<Result<(TurnSpec, Vec<MinionsMove>), Reason>> {
-    check_exile(base, spec, fated, moved, true)
-}
-
-/// [`check`] with explicit `allow_exile`.
-pub fn check_exile(
-    base: &MinionsState,
-    spec: &TurnSpec,
-    fated: &[u8],
-    moved: &[u8],
-    allow_exile: bool,
-) -> Option<Result<(TurnSpec, Vec<MinionsMove>), Reason>> {
-    check_exile_with_end(base, spec, fated, moved, allow_exile)
+    check_with_end(base, spec, fated, moved)
         .map(|res| res.map(|(w, actions, _)| (w, actions)))
 }
 
@@ -7118,7 +7077,7 @@ fn has_unencoded_midturn_state(base: &MinionsState) -> bool {
     false
 }
 
-/// Release-mode soundness guard for [`check_exile_with_end`] and [`construct_only_exile`] on
+/// Release-mode soundness guard for [`check_with_end`] and [`construct_only`] on
 /// boards with active terrains/blockades or unencoded mid-turn spell state: replays every action
 /// in `p.actions` on the real `base` with `Minions::is_legal` and verifies either win/board-reset
 /// (`p.won`) or `EndPhase` legality + `sat_verify(base, &p.spec, &p.actions)`.
@@ -7140,17 +7099,16 @@ fn verify_plan_for_release(base: &MinionsState, p: &Plan) -> bool {
     }
 }
 
-/// [`check_exile`] also returning the pre-`EndPhase` end state (`Some(p.end)` when `!p.won`) so
+/// [`check`] also returning the pre-`EndPhase` end state (`Some(p.end)` when `!p.won`) so
 /// callers can store `ictx` directly without re-running [`decide`] inside [`ctx_of`].
-pub(crate) fn check_exile_with_end(
+pub(crate) fn check_with_end(
     base: &MinionsState,
     spec: &TurnSpec,
     fated: &[u8],
     moved: &[u8],
-    allow_exile: bool,
 ) -> Option<Result<(TurnSpec, Vec<MinionsMove>, Option<MinionsState>), Reason>> {
     let root = root_of(base);
-    let q = query_from_exile(&root, spec, fated, moved, allow_exile);
+    let q = query_from(&root, spec, fated, moved);
     let midturn_unencoded = base.spells_enabled && has_unencoded_midturn_state(base);
     let need_release_verify =
         base.spells_enabled && (base.has_any_terrain_or_blockade() || midturn_unencoded);
@@ -7212,15 +7170,14 @@ pub(crate) fn check_exile_with_end(
 /// Lightweight construction-only entry for complete-declaration verification (e.g. `plan::verify` when
 /// DP returned `Impossible` on a combat-exile spec): skips `occ_view`, `deficiency`, `blocker_assignment`,
 /// and `implied_reject` completely and uses [`VERIFY_CONSTRUCT_BUDGET`].
-pub(crate) fn construct_only_exile(
+pub(crate) fn construct_only(
     base: &MinionsState,
     spec: &TurnSpec,
     fated: &[u8],
     moved: &[u8],
-    allow_exile: bool,
 ) -> Option<(TurnSpec, Vec<MinionsMove>)> {
     let root = root_of(base);
-    let q = query_from_exile(&root, spec, fated, moved, allow_exile);
+    let q = query_from(&root, spec, fated, moved);
     let need_release_verify = base.spells_enabled
         && (base.has_any_terrain_or_blockade() || has_unencoded_midturn_state(base));
     let stays = stay_bb(&root, &q);
@@ -7263,9 +7220,8 @@ pub(crate) fn construct_only_exile(
         }
         for (f, dst) in q.dest.iter().enumerate() {
             if *dst == DestCommit::Exiled
-            && (!q.allow_exile
-                || root.base.stats_for(root.base.side, root.friends[f].unit).necromancer)
-        {
+                && root.base.stats_for(root.base.side, root.friends[f].unit).necromancer
+            {
                 return None;
             }
             let Some(c) = dst.at() else { continue };
@@ -7491,10 +7447,9 @@ impl NodeMoveDisproveCtx {
         spec: &TurnSpec,
         fated: &[u8],
         decided_before: &[u8],
-        allow_exile: bool,
     ) -> Self {
         let root = root_of(base);
-        let q = query_from_exile(&root, spec, fated, decided_before, allow_exile);
+        let q = query_from(&root, spec, fated, decided_before);
         let fast_occ = occ_on()
             && !q.fate.contains(&Fate::Open)
             && root.enemy_necro.is_none_or(|n| q.fate[n] == Fate::Stay);
@@ -7696,8 +7651,7 @@ impl NodeMoveCellCtx<'_> {
             }
             match commit {
                 DestCommit::Exiled => {
-                    if !self.node.q.allow_exile
-                        || self
+                    if self
                         .node
                         .root
                         .base
@@ -7727,7 +7681,6 @@ impl NodeMoveCellCtx<'_> {
                                 self.node.q.dest[g as usize],
                                 DestCommit::Open | DestCommit::Exiled
                             ))
-                        && self.node.q.allow_exile
                     {
                         let necro_ok = self.node.root.own_necro.is_none_or(|nf_idx| {
                             nf_idx == self.f_c
@@ -7773,13 +7726,12 @@ impl NodeMoveCellCtx<'_> {
         // Check O(1) certificates (Exiled, BlkCert for unused `f_c`, AtkCert for attacking `f_c`).
         match commit {
             DestCommit::Exiled => {
-                if !self.node.q.allow_exile
-                    || self
-                        .node
-                        .root
-                        .base
-                        .stats_for(self.node.root.base.side, self.node.root.friends[self.f_c].unit)
-                        .necromancer
+                if self
+                    .node
+                    .root
+                    .base
+                    .stats_for(self.node.root.base.side, self.node.root.friends[self.f_c].unit)
+                    .necromancer
                 {
                     return Some(Reason::MoverUnreachable(self.f_c));
                 }
@@ -7913,10 +7865,9 @@ impl MoveDisproveCtx {
         fated: &[u8],
         decided_before: &[u8],
         c: u8,
-        allow_exile: bool,
     ) -> Self {
         let root = root_of(base);
-        let q = query_from_exile(&root, spec, fated, decided_before, allow_exile);
+        let q = query_from(&root, spec, fated, decided_before);
         let f_c = root.friend_at[c as usize] as usize;
         let fast_occ = occ_on()
             && !q.fate.contains(&Fate::Open)
@@ -8011,13 +7962,12 @@ impl MoveDisproveCtx {
             }
             match commit {
                 DestCommit::Exiled => {
-                    if !self.q.allow_exile
-                    || self
+                    if self
                         .root
                         .base
                         .stats_for(self.root.base.side, self.root.friends[self.f_c].unit)
                         .necromancer
-                {
+                    {
                         return Some(Reason::MoverUnreachable(self.f_c));
                     }
                     let necro_ok = self.root.own_necro.is_none_or(|nf_idx| {
@@ -8036,7 +7986,6 @@ impl MoveDisproveCtx {
                         && (g == u8::MAX
                             || g as usize == self.f_c
                             || matches!(self.q.dest[g as usize], DestCommit::Open | DestCommit::Exiled))
-                        && self.q.allow_exile
                     {
                         let necro_ok = self.root.own_necro.is_none_or(|nf_idx| {
                             nf_idx == self.f_c
@@ -8072,12 +8021,11 @@ impl MoveDisproveCtx {
         // Non-empty targets: check cached certificates (Exiled, BlkCert for unused `f_c`, AtkCert for attacking `f_c`).
         match commit {
             DestCommit::Exiled => {
-                if !self.q.allow_exile
-                    || self
-                        .root
-                        .base
-                        .stats_for(self.root.base.side, self.root.friends[self.f_c].unit)
-                        .necromancer
+                if self
+                    .root
+                    .base
+                    .stats_for(self.root.base.side, self.root.friends[self.f_c].unit)
+                    .necromancer
                 {
                     return Some(Reason::MoverUnreachable(self.f_c));
                 }
@@ -8193,17 +8141,6 @@ pub static DIS_STATS: [std::sync::atomic::AtomicU64; crate::tally::DIS_N] = [con
 
 /// [`disprove`] on the decisions of `spec` on `fated` enemies and `moved` friends at the canonical turn start `base`.
 pub fn disprove_spec(base: &MinionsState, spec: &TurnSpec, fated: &[u8], moved: &[u8]) -> Option<Reason> {
-    disprove_spec_exile(base, spec, fated, moved, true)
-}
-
-/// [`disprove_spec`] with explicit `allow_exile`.
-pub fn disprove_spec_exile(
-    base: &MinionsState,
-    spec: &TurnSpec,
-    fated: &[u8],
-    moved: &[u8],
-    allow_exile: bool,
-) -> Option<Reason> {
     let root = root_of(base);
     // (2026-11-16) the query's vectors reused per thread (two allocations per call before)
     thread_local! {
@@ -8212,9 +8149,8 @@ pub fn disprove_spec_exile(
     let mut q = Q.with(|x| x.borrow_mut().take()).unwrap_or_else(|| Query {
         fate: Vec::new(),
         dest: Vec::new(),
-        allow_exile,
     });
-    query_into(&mut q, &root, spec, fated, moved, allow_exile);
+    query_into(&mut q, &root, spec, fated, moved);
     let r = disprove(&root, &q);
     Q.with(|x| *x.borrow_mut() = Some(q));
     add(DIS + 0, 1);
@@ -8225,7 +8161,6 @@ pub fn disprove_spec_exile(
 /// The node of a [`StepState`] (fates and moves decided so far) as a [`Query`].
 pub fn query_of(root: &Root, s: &StepState) -> Query {
     let mut q = Query::open(root);
-    q.allow_exile = s.allow_exile;
     let (nf, nm) = match s.stage {
         Stage::Fates => (s.idx, 0),
         Stage::Moves => (s.enemies.len(), s.idx),
@@ -9087,7 +9022,7 @@ pub fn move_try_spec(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o:
         return Some(w);
     }
     let mut e = Edits::new();
-    move_try_core::<false>(base, wit, end, o, k, decided, None, None, &mut None, false, &mut e).map(|_| {
+    move_try_core::<false>(base, wit, end, o, k, decided, None, None, &mut None, &mut e).map(|_| {
         let mut w = *wit;
         e.apply(&mut w);
         w
@@ -9119,12 +9054,8 @@ pub fn move_fast_targets(wit: &TurnSpec, end: &MinionsState, o: u8) -> Bb {
 }
 
 pub fn move_try(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb) -> Option<(TurnSpec, MinionsState)> {
-    move_try_exile(base, wit, end, o, k, decided, false)
-}
-
-pub(crate) fn move_try_exile(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, allow_exile: bool) -> Option<(TurnSpec, MinionsState)> {
     let mut e = Edits::new();
-    move_try_core::<true>(base, wit, end, o, k, decided, None, None, &mut None, allow_exile, &mut e).map(|s| {
+    move_try_core::<true>(base, wit, end, o, k, decided, None, None, &mut None, &mut e).map(|s| {
         let mut w = *wit;
         e.apply(&mut w);
         (w, s.expect("state wanted"))
@@ -9136,7 +9067,7 @@ pub(crate) fn move_try_exile(base: &MinionsState, wit: &TurnSpec, end: &MinionsS
 /// flood fill); the end position is not built (the node-context path throws it away).
 pub fn move_try_f(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>) -> Option<TurnSpec> {
     let mut e = Edits::new();
-    move_try_core::<false>(base, wit, end, o, k, decided, fast, None, &mut None, false, &mut e).map(|_| {
+    move_try_core::<false>(base, wit, end, o, k, decided, fast, None, &mut None, &mut e).map(|_| {
         let mut w = *wit;
         e.apply(&mut w);
         w
@@ -9151,23 +9082,11 @@ pub fn move_try_into(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o:
     move_try_sparse(base, wit, end, o, k, decided, fast, raw, base_t, out, false) != 0
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn move_try_into_exile(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>, raw: Option<Bb>, base_t: &mut Option<Bb>, allow_exile: bool, out: &mut Vec<TurnSpec>) -> bool {
-    let mut e = Edits::new();
-    if move_try_core::<false>(base, wit, end, o, k, decided, fast, raw, base_t, allow_exile, &mut e).is_some() {
-        out.push(*wit);
-        e.apply(out.last_mut().expect("just pushed"));
-        true
-    } else {
-        false
-    }
-}
-
 /// (2026-11-16) [`move_try_into`]'s verdict and its witness as edits of `wit` (`moves` writes), not built.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn move_try_edits_exile(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>, raw: Option<Bb>, base_t: &mut Option<Bb>, allow_exile: bool) -> Option<Edits> {
+pub(crate) fn move_try_edits(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>, raw: Option<Bb>, base_t: &mut Option<Bb>) -> Option<Edits> {
     let mut e = Edits::new();
-    move_try_core::<false>(base, wit, end, o, k, decided, fast, raw, base_t, allow_exile, &mut e).map(|_| e)
+    move_try_core::<false>(base, wit, end, o, k, decided, fast, raw, base_t, &mut e).map(|_| e)
 }
 
 /// (2026-11-16) [`move_try_into`]: 0 failed, 1 witness pushed; with `swap_ok`, 2 when the witness is `wit` with
@@ -9175,7 +9094,7 @@ pub(crate) fn move_try_edits_exile(base: &MinionsState, wit: &TurnSpec, end: &Mi
 #[allow(clippy::too_many_arguments)]
 pub fn move_try_sparse(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>, raw: Option<Bb>, base_t: &mut Option<Bb>, out: &mut Vec<TurnSpec>, swap_ok: bool) -> u8 {
     let mut e = Edits::new();
-    if move_try_core::<false>(base, wit, end, o, k, decided, fast, raw, base_t, false, &mut e).is_some() {
+    if move_try_core::<false>(base, wit, end, o, k, decided, fast, raw, base_t, &mut e).is_some() {
         if swap_ok && e.n == 1 && e.e[0] == (o, k) {
             return 2;
         }
@@ -9191,7 +9110,7 @@ pub fn move_try_sparse(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, 
 /// (2026-11-16) The witness is `*wit` with the edits recorded in `w` (empty on entry) applied; on `None` they are
 /// garbage.
 #[allow(clippy::too_many_arguments)]
-fn move_try_core<const STATE: bool>(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>, raw: Option<Bb>, base_t: &mut Option<Bb>, allow_exile: bool, w: &mut Edits) -> Option<Option<MinionsState>> {
+fn move_try_core<const STATE: bool>(base: &MinionsState, wit: &TurnSpec, end: &MinionsState, o: u8, k: u8, decided: Bb, fast: Option<Bb>, raw: Option<Bb>, base_t: &mut Option<Bb>, w: &mut Edits) -> Option<Option<MinionsState>> {
     if k == MOVE_EXILE {
         if !base.can_exile_piece(o) {
             return None;
@@ -9326,9 +9245,9 @@ fn move_try_core<const STATE: bool>(base: &MinionsState, wit: &TurnSpec, end: &M
                     }
                 }
                 if !cleared {
-                    // When exile is allowed, an undecided non-necromancer occupant on `d` (even one that
+                    // An undecided non-necromancer occupant on `d` (even one that
                     // already attacked!) can be exiled at the end of the witness to vacate `d` for `o`.
-                    if allow_exile && s.can_exile_piece(d) {
+                    if s.can_exile_piece(d) {
                         if let (Some(r), Some(_), true) = (raw, fast, p == o) {
                             if !has(r, d) {
                                 add(TALLY_MOVE_PASS + 2, 1);
@@ -9944,9 +9863,8 @@ mod budget_tests {
             all_dead |= bit(b);
         }
 
-        // Non-exilable Wargs (allow_exile = false) have no free-hex dedup, so every leaf fails
-        // `ordered()` due to the E_a <-> E_b cycle and `alts()`/`target()` must stop at RELAXED_BUDGET.
-        q.allow_exile = false;
+        // Every leaf fails `ordered()` due to the E_a <-> E_b cycle and `alts()`/`target()` must
+        // stop at RELAXED_BUDGET.
         assert_eq!(blocker_assignment(&root, &q, &targets, all_dead, None, false), None);
 
         // Tighter `DISPROVE_BLK_BUDGET` also stops cleanly and returns `None`.
@@ -9963,7 +9881,7 @@ mod exile_tests {
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
-    use super::{check_exile, decide, disprove, DestCommit, Fate, Query, Root, Verdict};
+    use super::{check, decide, disprove, DestCommit, Fate, Query, Root, Verdict};
     use crate::bitboard::bit;
     use crate::game::{Minions, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NEIGHBORS, NO_CELL, N};
@@ -10482,7 +10400,7 @@ mod exile_tests {
     }
 
     #[test]
-    fn g6a_check_exile_accepts_midturn_necro_win_without_endphase() {
+    fn g6a_check_accepts_midturn_necro_win_without_endphase() {
         // Skeleton at (3,2) declared to move to (3,1) can attack enemy Necromancer at (3,3) from
         // its origin before moving (with Serpent at (2,3): 3+5=8>=7) to win mid-turn.
         let mut s = blank_state();
@@ -10498,9 +10416,9 @@ mod exile_tests {
         let mut spec = TurnSpec::empty();
         spec.targets[c_n1 as usize] = TARGET_KILL;
         spec.moves[c_skel as usize] = offset_index(c_skel, c_skel_dst).unwrap();
-        let res = check_exile(&s, &spec, &[c_n1], &[c_skel, c_serp, c_n0], true);
+        let res = check(&s, &spec, &[c_n1], &[c_skel, c_serp, c_n0]);
         let Some(Ok((_, actions))) = res else {
-            panic!("check_exile must accept mid-turn necro kill, got {res:?}");
+            panic!("check must accept mid-turn necro kill, got {res:?}");
         };
         let mut cur = s.clone();
         for mv in &actions {
@@ -10514,15 +10432,14 @@ mod exile_tests {
 #[cfg(test)]
 mod arb_tests {
     use super::{
-        check_exile, check_exile_with_end, ctx_of, decide, disprove, disprove_spec_exile,
-        fate_try, DestCommit, Fate, FateTryCtx, MoveDisproveCtx, NodeMoveDisproveCtx, Plan, Query,
-        Root, Verdict,
+        check, check_with_end, ctx_of, decide, disprove, disprove_spec, fate_try, DestCommit, Fate,
+        FateTryCtx, MoveDisproveCtx, NodeMoveDisproveCtx, Plan, Query, Root, Verdict,
     };
     use crate::bitboard::{bit, has};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, N, NEIGHBORS, NO_CELL, NUM_CELLS};
     use crate::sat::{verify as sat_verify, Fix, SatResult, TurnSat};
-    use crate::steps::{attack_part_exile, dp_realize_log, exact_realize_exile, Exact};
+    use crate::steps::{attack_part, dp_realize_log, exact_realize, Exact};
     use crate::turn::{
         move_dest_opt, offset_index, realize_attack, TurnSpec, MOVE_EXILE, TARGET_KILL,
         TARGET_STAY, TARGET_UNSUMMON,
@@ -10703,142 +10620,131 @@ mod arb_tests {
 
             let root = Root::new(&s);
             assert!(root.max_friend_range >= 1);
-            for &allow_exile in &[true, false] {
-                let mut ts = TurnSat::new_with_exile(&s, allow_exile);
-                for qi in 0..6usize {
-                    let mut q = Query::open(&root);
-                    q.allow_exile = allow_exile;
-                    let all_fates_decided = qi >= 3;
-                    for ei in 0..root.enemies.len() {
-                        let eu = root.enemies[ei].unit;
-                        if root.base.stats_for(1 - root.base.side, eu).necromancer {
-                            q.fate[ei] = Fate::Stay;
-                            continue;
-                        }
-                        if all_fates_decided {
-                            q.fate[ei] = match rng.gen_range(0..4) {
-                                0 => Fate::Kill,
-                                1 if !root.base.stats_for(1 - root.base.side, eu).persistent => Fate::Unsummon,
-                                _ => Fate::Stay,
-                            };
-                        } else {
-                            q.fate[ei] = match rng.gen_range(0..5) {
-                                0 => Fate::Kill,
-                                1 if !root.base.stats_for(1 - root.base.side, eu).persistent => Fate::Unsummon,
-                                2 => Fate::Stay,
-                                _ => Fate::Open,
-                            };
-                        }
+            let mut ts = TurnSat::new(&s);
+            for qi in 0..12usize {
+                let mut q = Query::open(&root);
+                let all_fates_decided = qi >= 6;
+                for ei in 0..root.enemies.len() {
+                    let eu = root.enemies[ei].unit;
+                    if root.base.stats_for(1 - root.base.side, eu).necromancer {
+                        q.fate[ei] = Fate::Stay;
+                        continue;
                     }
-                    // Commit 0..=2 friend destinations.
-                    let n_comm = rng.gen_range(0..=2.min(root.friends.len()));
-                    for _ in 0..n_comm {
-                        let fi = rng.gen_range(0..root.friends.len());
-                        if rng.gen_bool(0.2)
-                            && allow_exile
-                            && !root.base.stats_for(root.base.side, root.friends[fi].unit).necromancer
-                        {
-                            q.dest[fi] = DestCommit::Exiled;
-                        } else {
-                            let di = rng.gen_range(0..root.reach[fi].len());
-                            q.dest[fi] = DestCommit::At(root.reach[fi][di].cell);
-                        }
+                    if all_fates_decided {
+                        q.fate[ei] = match rng.gen_range(0..4) {
+                            0 => Fate::Kill,
+                            1 if !root.base.stats_for(1 - root.base.side, eu).persistent => Fate::Unsummon,
+                            _ => Fate::Stay,
+                        };
+                    } else {
+                        q.fate[ei] = match rng.gen_range(0..5) {
+                            0 => Fate::Kill,
+                            1 if !root.base.stats_for(1 - root.base.side, eu).persistent => Fate::Unsummon,
+                            2 => Fate::Stay,
+                            _ => Fate::Open,
+                        };
                     }
+                }
+                // Commit 0..=2 friend destinations.
+                let n_comm = rng.gen_range(0..=2.min(root.friends.len()));
+                for _ in 0..n_comm {
+                    let fi = rng.gen_range(0..root.friends.len());
+                    if rng.gen_bool(0.2)
+                        && !root.base.stats_for(root.base.side, root.friends[fi].unit).necromancer
+                    {
+                        q.dest[fi] = DestCommit::Exiled;
+                    } else {
+                        let di = rng.gen_range(0..root.reach[fi].len());
+                        q.dest[fi] = DestCommit::At(root.reach[fi][di].cell);
+                    }
+                }
 
-                    let fixes = fixes_of(&root, &q);
-                    let sat = ts.complete(&fixes);
-                    let dis = disprove(&root, &q);
-                    let dec = decide(&root, &q);
-                    checked += 1;
+                let fixes = fixes_of(&root, &q);
+                let sat = ts.complete(&fixes);
+                let dis = disprove(&root, &q);
+                let dec = decide(&root, &q);
+                checked += 1;
 
-                    if let Some(reason) = dis {
+                if let Some(reason) = dis {
+                    assert!(
+                        !matches!(sat, SatResult::Witness(..)),
+                        "WRONG DISPROOF ({reason:?}) on board {board_i} q={qi}"
+                    );
+                }
+                match dec {
+                    Verdict::Accept(ref plan) => {
+                        verify_accept_matches_query(&root, &q, plan);
+                        assert!(
+                            !matches!(sat, SatResult::Refuted(_)),
+                            "UNSOUND ACCEPT on board {board_i} q={qi}"
+                        );
+                        accepted += 1;
+                    }
+                    Verdict::Reject(ref reason) => {
                         assert!(
                             !matches!(sat, SatResult::Witness(..)),
-                            "WRONG DISPROOF ({reason:?}) on board {board_i} q={qi} allow_exile={allow_exile}"
+                            "WRONG REJECT ({reason:?}) on board {board_i} q={qi}"
                         );
+                        rejected += 1;
                     }
-                    match dec {
-                        Verdict::Accept(ref plan) => {
-                            verify_accept_matches_query(&root, &q, plan);
-                            assert!(
-                                !matches!(sat, SatResult::Refuted(_)),
-                                "UNSOUND ACCEPT on board {board_i} q={qi} allow_exile={allow_exile}"
-                            );
-                            accepted += 1;
-                        }
-                        Verdict::Reject(ref reason) => {
-                            assert!(
-                                !matches!(sat, SatResult::Witness(..)),
-                                "WRONG REJECT ({reason:?}) on board {board_i} q={qi} allow_exile={allow_exile}"
-                            );
-                            rejected += 1;
-                        }
-                        Verdict::Undecided(_) => {}
-                    }
+                    Verdict::Undecided(_) => {}
+                }
 
-                    // Exercise MoveDisproveCtx on all-fates-decided queries!
-                    if all_fates_decided {
-                        let fated: Vec<u8> = root.enemies.iter().map(|e| e.cell).collect();
-                        let mut spec = TurnSpec::empty();
-                        for (ei, &f) in q.fate.iter().enumerate() {
-                            spec.targets[root.enemies[ei].cell as usize] = match f {
-                                Fate::Kill => TARGET_KILL,
-                                Fate::Unsummon => TARGET_UNSUMMON,
-                                _ => TARGET_STAY,
-                            };
-                        }
-                        let mut decided_before = Vec::new();
-                        let mut target_f = None;
-                        for (fi, &d) in q.dest.iter().enumerate() {
-                            let fc = root.friends[fi].cell;
-                            match d {
-                                DestCommit::Open => {
-                                    if target_f.is_none() {
-                                        target_f = Some(fi);
-                                    }
+                // Exercise MoveDisproveCtx on all-fates-decided queries!
+                if all_fates_decided {
+                    let fated: Vec<u8> = root.enemies.iter().map(|e| e.cell).collect();
+                    let mut spec = TurnSpec::empty();
+                    for (ei, &f) in q.fate.iter().enumerate() {
+                        spec.targets[root.enemies[ei].cell as usize] = match f {
+                            Fate::Kill => TARGET_KILL,
+                            Fate::Unsummon => TARGET_UNSUMMON,
+                            _ => TARGET_STAY,
+                        };
+                    }
+                    let mut decided_before = Vec::new();
+                    let mut target_f = None;
+                    for (fi, &d) in q.dest.iter().enumerate() {
+                        let fc = root.friends[fi].cell;
+                        match d {
+                            DestCommit::Open => {
+                                if target_f.is_none() {
+                                    target_f = Some(fi);
                                 }
-                                DestCommit::Exiled => {
-                                    spec.moves[fc as usize] = MOVE_EXILE;
+                            }
+                            DestCommit::Exiled => {
+                                spec.moves[fc as usize] = MOVE_EXILE;
+                                decided_before.push(fc);
+                            }
+                            DestCommit::At(dst) => {
+                                if let Some(k) = offset_index(fc, dst) {
+                                    spec.moves[fc as usize] = k;
                                     decided_before.push(fc);
                                 }
-                                DestCommit::At(dst) => {
-                                    if let Some(k) = offset_index(fc, dst) {
-                                        spec.moves[fc as usize] = k;
-                                        decided_before.push(fc);
-                                    }
-                                }
                             }
                         }
-                        if let Some(fi) = target_f {
-                            let fc = root.friends[fi].cell;
-                            let mut ctx = MoveDisproveCtx::new(
-                                &s,
-                                &spec,
-                                &fated,
-                                &decided_before,
-                                fc,
-                                allow_exile,
-                            );
-                            let mut cands: Vec<u8> = root.reach[fi]
-                                .iter()
-                                .filter_map(|d| offset_index(fc, d.cell))
-                                .collect();
-                            if allow_exile && !s.stats_for(s.side, root.friends[fi].unit).necromancer {
-                                cands.push(MOVE_EXILE);
+                    }
+                    if let Some(fi) = target_f {
+                        let fc = root.friends[fi].cell;
+                        let mut ctx = MoveDisproveCtx::new(&s, &spec, &fated, &decided_before, fc);
+                        let mut cands: Vec<u8> = root.reach[fi]
+                            .iter()
+                            .filter_map(|d| offset_index(fc, d.cell))
+                            .collect();
+                        if !s.stats_for(s.side, root.friends[fi].unit).necromancer {
+                            cands.push(MOVE_EXILE);
+                        }
+                        for (ci, &k) in cands.iter().enumerate() {
+                            let more = ci + 1 < cands.len();
+                            if let Some(r) = ctx.disprove_move(k, more) {
+                                let mut fx2 = fixes.clone();
+                                fx2.push(Fix::Move { cell: fc, k });
+                                let sat2 = ts.complete(&fx2);
+                                assert!(
+                                    !matches!(sat2, SatResult::Witness(..)),
+                                    "MoveDisproveCtx WRONG REJECT ({r:?}) for cell {fc} k={k}"
+                                );
                             }
-                            for (ci, &k) in cands.iter().enumerate() {
-                                let more = ci + 1 < cands.len();
-                                if let Some(r) = ctx.disprove_move(k, more) {
-                                    let mut fx2 = fixes.clone();
-                                    fx2.push(Fix::Move { cell: fc, k });
-                                    let sat2 = ts.complete(&fx2);
-                                    assert!(
-                                        !matches!(sat2, SatResult::Witness(..)),
-                                        "MoveDisproveCtx WRONG REJECT ({r:?}) for cell {fc} k={k}"
-                                    );
-                                }
-                                mdc_checked += 1;
-                            }
+                            mdc_checked += 1;
                         }
                     }
                 }
@@ -10898,7 +10804,7 @@ mod arb_tests {
         q.dest[root.friend_at[c_n0 as usize] as usize] = DestCommit::At(c_h);
         q.dest[root.friend_at[c_u as usize] as usize] = DestCommit::Exiled;
 
-        let mut ts = TurnSat::new_with_exile(&s, true);
+        let mut ts = TurnSat::new(&s);
         let sat = ts.complete(&fixes_of(&root, &q));
         assert!(matches!(sat, SatResult::Witness(..)), "SAT must accept exilable * relay unsummon");
         let dec = decide(&root, &q);
@@ -10907,8 +10813,8 @@ mod arb_tests {
         };
         verify_accept_matches_query(&root, &q, &plan);
         assert!(
-            attack_part_exile(&s, &plan.spec, true).is_some(),
-            "steps::attack_part_exile must realize exilable * relay unsummon"
+            attack_part(&s, &plan.spec).is_some(),
+            "steps::attack_part must realize exilable * relay unsummon"
         );
         let r = realize_attack(&s, &plan.spec);
         assert_eq!(r.spec.targets[c_en as usize], TARGET_UNSUMMON);
@@ -10932,7 +10838,7 @@ mod arb_tests {
         put(&mut s2, c_n1, 1, Unit::NECROMANCER);
 
         let root2 = Root::new(&s2);
-        let mut ts2 = TurnSat::new_with_exile(&s2, true);
+        let mut ts2 = TurnSat::new(&s2);
 
         let mut q_ok = Query::open(&root2);
         q_ok.fate[root2.enemy_at[c_tank as usize] as usize] = Fate::Kill;
@@ -11036,11 +10942,11 @@ mod arb_tests {
         spec.targets[c_n1 as usize] = TARGET_STAY;
 
         // Query A (must reject), then B (must accept!), then A again (must reject!).
-        assert!(disprove_spec_exile(&sa, &spec, &[c_e, c_n1], &[], true).is_some());
-        assert!(matches!(check_exile(&sa, &spec, &[c_e, c_n1], &[], true), Some(Err(_))));
+        assert!(disprove_spec(&sa, &spec, &[c_e, c_n1], &[]).is_some());
+        assert!(matches!(check(&sa, &spec, &[c_e, c_n1], &[]), Some(Err(_))));
 
-        assert!(disprove_spec_exile(&sb, &spec, &[c_e, c_n1], &[], true).is_none());
-        let Some(Ok((wit_b, _))) = check_exile(&sb, &spec, &[c_e, c_n1], &[], true) else {
+        assert!(disprove_spec(&sb, &spec, &[c_e, c_n1], &[]).is_none());
+        let Some(Ok((wit_b, _))) = check(&sb, &spec, &[c_e, c_n1], &[]) else {
             panic!("roster B (range 3) must accept dist-3 kill even after roster A cached root");
         };
         let end_b = ctx_of(&sb, &wit_b).expect("ctx_of must succeed for roster B");
@@ -11050,7 +10956,7 @@ mod arb_tests {
             ctx_of(&sa, &wit_b).is_none(),
             "ctx_of must not leak roster B's cached MinionsState into roster A"
         );
-        assert!(matches!(check_exile(&sa, &spec, &[c_e, c_n1], &[], true), Some(Err(_))));
+        assert!(matches!(check(&sa, &spec, &[c_e, c_n1], &[]), Some(Err(_))));
     }
 
     #[test]
@@ -11133,126 +11039,111 @@ mod arb_tests {
             let root = Root::new(&s);
             let fated: Vec<u8> = root.enemies.iter().map(|e| e.cell).collect();
 
-            for &allow_exile in &[true, false] {
-                let mut ts = TurnSat::new_with_exile(&s, allow_exile);
-                for q_idx in 0..4usize {
-                    let mut q = Query::open(&root);
-                    q.allow_exile = allow_exile;
-                    let mut spec = TurnSpec::empty();
-                    for (ei, en) in root.enemies.iter().enumerate() {
-                        let fate = if en.cell == n1 {
-                            Fate::Stay
-                        } else if q_idx == 0 {
-                            // Exercise targets.is_empty() fast path including d == c!
-                            Fate::Stay
-                        } else {
-                            match rng.gen_range(0..4u8) {
-                                0 => Fate::Kill,
-                                1 if !s.stats_for(1 - s.side, en.unit).persistent => Fate::Unsummon,
-                                _ => Fate::Stay,
-                            }
-                        };
-                        q.fate[ei] = fate;
-                        spec.targets[en.cell as usize] = match fate {
-                            Fate::Kill => TARGET_KILL,
-                            Fate::Unsummon => TARGET_UNSUMMON,
-                            _ => TARGET_STAY,
-                        };
-                    }
-                    // Commit 0..=2 friends before running NodeMoveDisproveCtx on all remaining undecided friends.
-                    let mut decided_before = Vec::new();
-                    let mut taken_dst = [false; NUM_CELLS];
-                    let n_pre = rng.gen_range(0..=2usize).min(root.friends.len().saturating_sub(1));
-                    for fi in 0..n_pre {
-                        let fc = root.friends[fi].cell;
-                        let di = rng.gen_range(0..root.reach[fi].len());
-                        let dst = root.reach[fi][di].cell;
-                        if !taken_dst[dst as usize] {
-                            if let Some(k) = offset_index(fc, dst) {
-                                taken_dst[dst as usize] = true;
-                                q.dest[fi] = DestCommit::At(dst);
-                                spec.moves[fc as usize] = k;
-                                decided_before.push(fc);
-                            }
+            let mut ts = TurnSat::new(&s);
+            for q_idx in 0..8usize {
+                let mut q = Query::open(&root);
+                let mut spec = TurnSpec::empty();
+                for (ei, en) in root.enemies.iter().enumerate() {
+                    let fate = if en.cell == n1 {
+                        Fate::Stay
+                    } else if q_idx == 0 {
+                        // Exercise targets.is_empty() fast path including d == c!
+                        Fate::Stay
+                    } else {
+                        match rng.gen_range(0..4u8) {
+                            0 => Fate::Kill,
+                            1 if !s.stats_for(1 - s.side, en.unit).persistent => Fate::Unsummon,
+                            _ => Fate::Stay,
+                        }
+                    };
+                    q.fate[ei] = fate;
+                    spec.targets[en.cell as usize] = match fate {
+                        Fate::Kill => TARGET_KILL,
+                        Fate::Unsummon => TARGET_UNSUMMON,
+                        _ => TARGET_STAY,
+                    };
+                }
+                // Commit 0..=2 friends before running NodeMoveDisproveCtx on all remaining undecided friends.
+                let mut decided_before = Vec::new();
+                let mut taken_dst = [false; NUM_CELLS];
+                let n_pre = rng.gen_range(0..=2usize).min(root.friends.len().saturating_sub(1));
+                for fi in 0..n_pre {
+                    let fc = root.friends[fi].cell;
+                    let di = rng.gen_range(0..root.reach[fi].len());
+                    let dst = root.reach[fi][di].cell;
+                    if !taken_dst[dst as usize] {
+                        if let Some(k) = offset_index(fc, dst) {
+                            taken_dst[dst as usize] = true;
+                            q.dest[fi] = DestCommit::At(dst);
+                            spec.moves[fc as usize] = k;
+                            decided_before.push(fc);
                         }
                     }
+                }
 
-                    // Also verify check_exile_with_end matches decide().
-                    if let Some(Ok((w_end, acts_end, end_opt))) =
-                        check_exile_with_end(&s, &spec, &fated, &decided_before, allow_exile)
-                    {
-                        if let Some(end_st) = end_opt {
-                            let mut rep = s.clone();
-                            for mv in &acts_end[..acts_end.len() - 1] {
-                                assert!(Minions::is_legal(&rep, mv));
-                                rep = Minions::apply(&rep, mv);
-                            }
-                            assert_eq!(rep, end_st);
-                            let _ = w_end;
-                            end_checked += 1;
+                // Also verify check_with_end matches decide().
+                if let Some(Ok((w_end, acts_end, end_opt))) =
+                    check_with_end(&s, &spec, &fated, &decided_before)
+                {
+                    if let Some(end_st) = end_opt {
+                        let mut rep = s.clone();
+                        for mv in &acts_end[..acts_end.len() - 1] {
+                            assert!(Minions::is_legal(&rep, mv));
+                            rep = Minions::apply(&rep, mv);
                         }
+                        assert_eq!(rep, end_st);
+                        let _ = w_end;
+                        end_checked += 1;
                     }
+                }
 
-                    let base_fixes = fixes_of(&root, &q);
-                    let mut node_ctx = NodeMoveDisproveCtx::new(
-                        &s,
-                        &spec,
-                        &fated,
-                        &decided_before,
-                        allow_exile,
-                    );
-                    for fi in 0..root.friends.len() {
-                        if q.dest[fi] != DestCommit::Open {
-                            continue;
+                let base_fixes = fixes_of(&root, &q);
+                let mut node_ctx = NodeMoveDisproveCtx::new(&s, &spec, &fated, &decided_before);
+                for fi in 0..root.friends.len() {
+                    if q.dest[fi] != DestCommit::Open {
+                        continue;
+                    }
+                    let fc = root.friends[fi].cell;
+                    let mut cands: Vec<u8> = root.reach[fi]
+                        .iter()
+                        .filter_map(|d| offset_index(fc, d.cell))
+                        .collect();
+                    if !s.stats_for(s.side, root.friends[fi].unit).necromancer {
+                        cands.push(MOVE_EXILE);
+                    }
+                    let mut cell_ctx = node_ctx.for_cell(fc);
+                    let mut single_ctx =
+                        MoveDisproveCtx::new(&s, &spec, &fated, &decided_before, fc);
+                    for (ci, &k) in cands.iter().enumerate() {
+                        let more = ci + 1 < cands.len();
+                        if k == MOVE_EXILE {
+                            exile_checked += 1;
                         }
-                        let fc = root.friends[fi].cell;
-                        let mut cands: Vec<u8> = root.reach[fi]
-                            .iter()
-                            .filter_map(|d| offset_index(fc, d.cell))
-                            .collect();
-                        if allow_exile && !s.stats_for(s.side, root.friends[fi].unit).necromancer {
-                            cands.push(MOVE_EXILE);
+                        let r_node = cell_ctx.disprove_move(k, more);
+                        let r_single = single_ctx.disprove_move(k, more);
+                        if cell_ctx.atk_cert.is_some() {
+                            atk_cert_hits += 1;
                         }
-                        let mut cell_ctx = node_ctx.for_cell(fc);
-                        let mut single_ctx = MoveDisproveCtx::new(
-                            &s,
-                            &spec,
-                            &fated,
-                            &decided_before,
-                            fc,
-                            allow_exile,
-                        );
-                        for (ci, &k) in cands.iter().enumerate() {
-                            let more = ci + 1 < cands.len();
-                            if k == MOVE_EXILE {
-                                exile_checked += 1;
+                        if cell_ctx.cert.is_some() {
+                            blk_cert_hits += 1;
+                        }
+                        node_checked += 1;
+                        if r_node.is_some() || r_single.is_some() {
+                            let mut fx2 = base_fixes.clone();
+                            fx2.push(Fix::Move { cell: fc, k });
+                            let sat2 = ts.complete(&fx2);
+                            if let Some(ref r) = r_node {
+                                node_rejected += 1;
+                                assert!(
+                                    !matches!(sat2, SatResult::Witness(..)),
+                                    "NodeMoveDisproveCtx WRONG REJECT ({r:?}) cell={fc} k={k}"
+                                );
                             }
-                            let r_node = cell_ctx.disprove_move(k, more);
-                            let r_single = single_ctx.disprove_move(k, more);
-                            if cell_ctx.atk_cert.is_some() {
-                                atk_cert_hits += 1;
-                            }
-                            if cell_ctx.cert.is_some() {
-                                blk_cert_hits += 1;
-                            }
-                            node_checked += 1;
-                            if r_node.is_some() || r_single.is_some() {
-                                let mut fx2 = base_fixes.clone();
-                                fx2.push(Fix::Move { cell: fc, k });
-                                let sat2 = ts.complete(&fx2);
-                                if let Some(ref r) = r_node {
-                                    node_rejected += 1;
-                                    assert!(
-                                        !matches!(sat2, SatResult::Witness(..)),
-                                        "NodeMoveDisproveCtx WRONG REJECT ({r:?}) allow_exile={allow_exile} cell={fc} k={k}"
-                                    );
-                                }
-                                if let Some(ref r) = r_single {
-                                    assert!(
-                                        !matches!(sat2, SatResult::Witness(..)),
-                                        "MoveDisproveCtx WRONG REJECT ({r:?}) allow_exile={allow_exile} cell={fc} k={k}"
-                                    );
-                                }
+                            if let Some(ref r) = r_single {
+                                assert!(
+                                    !matches!(sat2, SatResult::Witness(..)),
+                                    "MoveDisproveCtx WRONG REJECT ({r:?}) cell={fc} k={k}"
+                                );
                             }
                         }
                     }
@@ -11345,7 +11236,7 @@ mod arb_tests {
             wit.targets[n1 as usize] = TARGET_STAY;
 
             let ctx = FateTryCtx::new(&wit, &s);
-            let mut ts = TurnSat::new_with_exile(&s, true);
+            let mut ts = TurnSat::new(&s);
 
             for &ec in &enemies {
                 for &v in &[TARGET_STAY, TARGET_KILL, TARGET_UNSUMMON] {
@@ -11467,7 +11358,7 @@ mod arb_tests {
         q2.fate[root2.enemy_at[e1 as usize] as usize] = Fate::Unsummon;
         q2.fate[root2.enemy_at[e2 as usize] as usize] = Fate::Unsummon;
         q2.fate[root2.enemy_at[e3 as usize] as usize] = Fate::Stay;
-        let mut ts2 = TurnSat::new_with_exile(&s2, true);
+        let mut ts2 = TurnSat::new(&s2);
         assert!(matches!(ts2.complete(&fixes_of(&root2, &q2)), SatResult::Witness(..)));
         assert!(
             disprove(&root2, &q2).is_none(),
@@ -11492,7 +11383,7 @@ mod arb_tests {
         q3.fate[root3.enemy_at[c_n1 as usize] as usize] = Fate::Stay;
         q3.fate[root3.enemy_at[idx(4, 3) as usize] as usize] = Fate::Kill;
         q3.fate[root3.enemy_at[idx(3, 4) as usize] as usize] = Fate::Kill;
-        let mut ts3 = TurnSat::new_with_exile(&s3, true);
+        let mut ts3 = TurnSat::new(&s3);
         assert!(matches!(ts3.complete(&fixes_of(&root3, &q3)), SatResult::Refuted(..)));
         assert!(
             disprove(&root3, &q3).is_some(),
@@ -11519,7 +11410,7 @@ mod arb_tests {
         q4.fate[root4.enemy_at[c_n1 as usize] as usize] = Fate::Stay;
         q4.fate[root4.enemy_at[ce1 as usize] as usize] = Fate::Kill;
         q4.fate[root4.enemy_at[ce2 as usize] as usize] = Fate::Kill;
-        let mut ts4 = TurnSat::new_with_exile(&s4, true);
+        let mut ts4 = TurnSat::new(&s4);
         assert!(matches!(ts4.complete(&fixes_of(&root4, &q4)), SatResult::Witness(..)));
         assert!(
             disprove(&root4, &q4).is_none(),
@@ -11603,12 +11494,10 @@ mod arb_tests {
             }
 
             let root = Root::new(&s);
-            let allow_exile = pos_idx % 2 == 0;
-            let mut ts = TurnSat::new_with_exile(&s, allow_exile);
+            let mut ts = TurnSat::new(&s);
 
             // Query 1: Stage::Fates partial query (mix of Kill, Unsummon, Stay, Open).
             let mut q_f = Query::open(&root);
-            q_f.allow_exile = allow_exile;
             for (ei, en) in root.enemies.iter().enumerate() {
                 q_f.fate[ei] = if en.cell == n1 {
                     if pos_idx % 7 == 0 {
@@ -11634,7 +11523,7 @@ mod arb_tests {
                     let sat = ts.complete(&fixes_of(&root, &q_f));
                     assert!(
                         !matches!(sat, SatResult::Witness(..)),
-                        "Fates decide WRONG REJECT ({r:?}) at pos={pos_idx} allow_exile={allow_exile}"
+                        "Fates decide WRONG REJECT ({r:?}) at pos={pos_idx}"
                     );
                     rejected += 1;
                 }
@@ -11644,14 +11533,13 @@ mod arb_tests {
                 let sat = ts.complete(&fixes_of(&root, &q_f));
                 assert!(
                     !matches!(sat, SatResult::Witness(..)),
-                    "Fates disprove WRONG REJECT ({r:?}) at pos={pos_idx} allow_exile={allow_exile}"
+                    "Fates disprove WRONG REJECT ({r:?}) at pos={pos_idx}"
                 );
             }
 
             // Query 2: Stage::Moves query (all fates decided, 0..=1 friend pre-committed)
             // + NodeMoveDisproveCtx over an undecided friend.
             let mut q_m = Query::open(&root);
-            q_m.allow_exile = allow_exile;
             let mut spec = TurnSpec::empty();
             let fated: Vec<u8> = root.enemies.iter().map(|e| e.cell).collect();
             for (ei, en) in root.enemies.iter().enumerate() {
@@ -11692,14 +11580,14 @@ mod arb_tests {
                     let sat = ts.complete(&fixes_of(&root, &q_m));
                     assert!(
                         !matches!(sat, SatResult::Witness(..)),
-                        "Moves decide WRONG REJECT ({r:?}) at pos={pos_idx} allow_exile={allow_exile}"
+                        "Moves decide WRONG REJECT ({r:?}) at pos={pos_idx}"
                     );
                     rejected += 1;
                 }
                 Verdict::Undecided(_) => {}
             }
             let base_fixes = fixes_of(&root, &q_m);
-            let mut node_ctx = NodeMoveDisproveCtx::new(&s, &spec, &fated, &decided_before, allow_exile);
+            let mut node_ctx = NodeMoveDisproveCtx::new(&s, &spec, &fated, &decided_before);
             for fi in 0..root.friends.len() {
                 if q_m.dest[fi] != DestCommit::Open {
                     continue;
@@ -11709,7 +11597,7 @@ mod arb_tests {
                     .iter()
                     .filter_map(|d| offset_index(fc, d.cell))
                     .collect();
-                if allow_exile && !s.stats_for(s.side, root.friends[fi].unit).necromancer {
+                if !s.stats_for(s.side, root.friends[fi].unit).necromancer {
                     cands.push(MOVE_EXILE);
                 }
                 let mut cell_ctx = node_ctx.for_cell(fc);
@@ -11724,7 +11612,7 @@ mod arb_tests {
                         let sat2 = ts.complete(&fx2);
                         assert!(
                             !matches!(sat2, SatResult::Witness(..)),
-                            "NodeMoveDisproveCtx WRONG REJECT ({r:?}) at pos={pos_idx} allow_exile={allow_exile} cell={fc} k={k}"
+                            "NodeMoveDisproveCtx WRONG REJECT ({r:?}) at pos={pos_idx} cell={fc} k={k}"
                         );
                     }
                 }
@@ -11774,25 +11662,24 @@ mod arb_tests {
         sp.moves[sorc_c as usize] = sorc_k;
 
         assert_eq!(
-            disprove_spec_exile(&s, &sp, &[ne_c, blk_c], &[sorc_c], true),
+            disprove_spec(&s, &sp, &[ne_c, blk_c], &[sorc_c]),
             None,
             "Stage::Moves Necro-win with flurry blocker-clear must NOT be disproved"
         );
-        let mut node_ctx = NodeMoveDisproveCtx::new(&s, &sp, &[ne_c, blk_c], &[], true);
+        let mut node_ctx = NodeMoveDisproveCtx::new(&s, &sp, &[ne_c, blk_c], &[]);
         let mut cell_ctx = node_ctx.for_cell(sorc_c);
         assert_eq!(
             cell_ctx.disprove_move(sorc_k, false),
             None,
             "Stage::Moves NodeMoveDisproveCtx must NOT reject sorc_c -> blk_c"
         );
-        let chk = check_exile(&s, &sp, &[ne_c, blk_c], &[sorc_c], true);
+        let chk = check(&s, &sp, &[ne_c, blk_c], &[sorc_c]);
         assert!(
             !matches!(chk, Some(Err(_))),
-            "Stage::Moves check_exile must not reject legal Necro-win, got {chk:?}"
+            "Stage::Moves check must not reject legal Necro-win, got {chk:?}"
         );
         let root_m = Root::new(&s);
         let mut q_m = Query::open(&root_m);
-        q_m.allow_exile = true;
         q_m.fate[root_m.enemy_at[ne_c as usize] as usize] = Fate::Kill;
         q_m.fate[root_m.enemy_at[blk_c as usize] as usize] = Fate::Kill;
         q_m.dest[root_m.friend_at[sorc_c as usize] as usize] = DestCommit::At(blk_c);
@@ -11803,11 +11690,11 @@ mod arb_tests {
             }
             Verdict::Undecided(_) => {
                 // `construct` does not split multi-attackers across targets, so it falls back
-                // to `exact_realize_exile`, which must realize the winning path.
+                // to `exact_realize`, which must realize the winning path.
                 let Exact::Found(_, path) =
-                    exact_realize_exile(&s, &sp, bit(sorc_c), bit(ne_c) | bit(blk_c), 4000, true)
+                    exact_realize(&s, &sp, bit(sorc_c), bit(ne_c) | bit(blk_c), 4000)
                 else {
-                    panic!("Stage::Moves exact_realize_exile must realize legal Necro-win");
+                    panic!("Stage::Moves exact_realize must realize legal Necro-win");
                 };
                 let mut cur = s.clone();
                 for mv in &path {
@@ -11827,7 +11714,6 @@ mod arb_tests {
         put(&mut s_f, far_c, 1, Unit::ZOMBIE);
         let root_f = Root::new(&s_f);
         let mut q_f = Query::open(&root_f);
-        q_f.allow_exile = true;
         q_f.fate[root_f.enemy_at[ne_c as usize] as usize] = Fate::Open;
         q_f.fate[root_f.enemy_at[blk_c as usize] as usize] = Fate::Kill;
         q_f.fate[root_f.enemy_at[far_c as usize] as usize] = Fate::Kill;
@@ -11846,9 +11732,9 @@ mod arb_tests {
                 sp_f.targets[blk_c as usize] = TARGET_KILL;
                 sp_f.targets[far_c as usize] = TARGET_KILL;
                 let Exact::Found(_, path) =
-                    exact_realize_exile(&s_f, &sp_f, 0, bit(blk_c) | bit(far_c), 4000, true)
+                    exact_realize(&s_f, &sp_f, 0, bit(blk_c) | bit(far_c), 4000)
                 else {
-                    panic!("Stage::Fates exact_realize_exile must realize legal Necro-win");
+                    panic!("Stage::Fates exact_realize must realize legal Necro-win");
                 };
                 let mut cur = s_f.clone();
                 for mv in &path {
@@ -11865,16 +11751,15 @@ mod arb_tests {
         let mut s_imp = s.clone();
         s_imp.cells[z_c as usize] = 0;
         assert!(
-            disprove_spec_exile(&s_imp, &sp, &[ne_c, blk_c], &[sorc_c], true).is_some(),
+            disprove_spec(&s_imp, &sp, &[ne_c, blk_c], &[sorc_c]).is_some(),
             "impossible Stage::Moves Necro-win must be disproved"
         );
         assert!(
-            matches!(check_exile(&s_imp, &sp, &[ne_c, blk_c], &[sorc_c], true), Some(Err(_))),
-            "impossible Stage::Moves check_exile must reject"
+            matches!(check(&s_imp, &sp, &[ne_c, blk_c], &[sorc_c]), Some(Err(_))),
+            "impossible Stage::Moves check must reject"
         );
         let root_imp_m = Root::new(&s_imp);
         let mut q_imp_m = Query::open(&root_imp_m);
-        q_imp_m.allow_exile = true;
         q_imp_m.fate[root_imp_m.enemy_at[ne_c as usize] as usize] = Fate::Kill;
         q_imp_m.fate[root_imp_m.enemy_at[blk_c as usize] as usize] = Fate::Kill;
         q_imp_m.dest[root_imp_m.friend_at[sorc_c as usize] as usize] = DestCommit::At(blk_c);
@@ -11887,7 +11772,6 @@ mod arb_tests {
         s_imp_f.cells[z_c as usize] = 0;
         let root_imp_f = Root::new(&s_imp_f);
         let mut q_imp_f = Query::open(&root_imp_f);
-        q_imp_f.allow_exile = true;
         q_imp_f.fate[root_imp_f.enemy_at[ne_c as usize] as usize] = Fate::Open;
         q_imp_f.fate[root_imp_f.enemy_at[blk_c as usize] as usize] = Fate::Kill;
         q_imp_f.fate[root_imp_f.enemy_at[far_c as usize] as usize] = Fate::Kill;
@@ -12264,10 +12148,10 @@ mod w456_combat_legal_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        check_exile_with_end, committed_stay_bb, ctx_key, decide, disp_tier2_may_help,
-        disp_tier3_search, disprove, enemy_can_enter_final_bb, query_from_exile, stay_bb,
-        verify_and_build_plan, verify_plan_for_release, verify_won_plan, DestCommit, Fate,
-        MoveDisproveCtx, NodeMoveDisproveCtx, Plan, Query, Root, Verdict, CTX_BASE,
+        check_with_end, committed_stay_bb, ctx_key, decide, disp_tier2_may_help, disp_tier3_search,
+        disprove, enemy_can_enter_final_bb, query_from, stay_bb, verify_and_build_plan,
+        verify_plan_for_release, verify_won_plan, DestCommit, Fate, MoveDisproveCtx,
+        NodeMoveDisproveCtx, Plan, Query, Root, Verdict, CTX_BASE,
     };
     use crate::bitboard::{bit, cells, has, Bb};
     use crate::direct_spell_dp::spell_combat_complete;
@@ -12454,12 +12338,12 @@ mod w456_combat_legal_tests {
             spec.targets[c_stay as usize] = TARGET_STAY;
             let fated = [c_stay, n1];
             let k_onto = offset_index(c_mover, c_stay).unwrap();
-            let mut node_ctx = NodeMoveDisproveCtx::new(&s, &spec, &fated, &[], false);
+            let mut node_ctx = NodeMoveDisproveCtx::new(&s, &spec, &fated, &[]);
             assert!(
                 node_ctx.for_cell(c_mover).disprove_move(k_onto, false).is_none(),
                 "B1: NodeMoveDisproveCtx must not falsely reject W6 Stay-choke move"
             );
-            let mut mv_ctx = MoveDisproveCtx::new(&s, &spec, &fated, &[], c_mover, false);
+            let mut mv_ctx = MoveDisproveCtx::new(&s, &spec, &fated, &[], c_mover);
             assert!(
                 mv_ctx.disprove_move(k_onto, false).is_none(),
                 "B1: MoveDisproveCtx must not falsely reject W6 Stay-choke move"
@@ -12584,7 +12468,6 @@ mod w456_combat_legal_tests {
             }
             let root = Root::new(&s);
             let mut q = Query::open(&root);
-            q.allow_exile = true;
             q.fate[root.enemy_at[c_e as usize] as usize] = Fate::Kill;
             q.dest[root.friend_at[c_g as usize] as usize] = DestCommit::Exiled;
             q.dest[root.friend_at[c_a as usize] as usize] = DestCommit::At(c_g);
@@ -12637,7 +12520,6 @@ mod w456_combat_legal_tests {
             let root = Root::new(&s);
             assert!(!root.has_w5_enemy_triggers && !root.has_combat_spells && !root.has_disp_spells);
             let mut q = Query::open(&root);
-            q.allow_exile = true;
             q.fate[root.enemy_at[c_e as usize] as usize] = Fate::Kill;
             q.dest[root.friend_at[c_g as usize] as usize] = DestCommit::Exiled;
             q.dest[root.friend_at[c_a as usize] as usize] = DestCommit::At(c_g);
@@ -12655,7 +12537,7 @@ mod w456_combat_legal_tests {
                 other => panic!("N4: expected Accept from legal::decide, got {other:?}"),
             }
 
-            let mut pure_sat = TurnSat::new_with_exile(&s, true);
+            let mut pure_sat = TurnSat::new(&s);
             let k_step = offset_index(c_a, c_g).unwrap();
             let fixes = [
                 Fix::Fate { cell: c_e, t: TARGET_KILL },
@@ -13053,7 +12935,7 @@ mod w456_combat_legal_tests {
             let fixes_c = query_to_fixes(&root_c, &q_c);
             assert!(
                 matches!(
-                    spell_combat_complete(&sc, &fixes_c, false),
+                    spell_combat_complete(&sc, &fixes_c),
                     SatResult::Refuted(_)
                 ),
                 "contested-hex board must be statically infeasible (0-disp)"
@@ -13260,7 +13142,7 @@ mod w456_combat_legal_tests {
             let fixes = query_to_fixes(&root, &q);
             if !is_repeat_armed
                 && matches!(
-                    spell_combat_complete(&s, &fixes, false),
+                    spell_combat_complete(&s, &fixes),
                     SatResult::Refuted(_)
                 )
             {
@@ -13392,7 +13274,7 @@ mod w456_combat_legal_tests {
             }
             let fixes = query_to_fixes(&root, &q);
             if !matches!(
-                spell_combat_complete(&s, &fixes, false),
+                spell_combat_complete(&s, &fixes),
                 SatResult::Refuted(_)
             ) {
                 continue;
@@ -13476,11 +13358,11 @@ mod w456_combat_legal_tests {
                 "Fix 1A: verify_plan_for_release must reject illegal Flood-crossing move"
             );
 
-            // Legal stay/move avoiding the unclearable Flood still accepts via `check_exile_with_end`.
+            // Legal stay/move avoiding the unclearable Flood still accepts via `check_with_end`.
             let mut ok_spec = TurnSpec::empty();
             ok_spec.moves[n0 as usize] = 0;
             ok_spec.moves[f_run as usize] = offset_index(f_run, idx(2, 3)).unwrap();
-            let ok_res = check_exile_with_end(&s, &ok_spec, &[n1], &[n0, f_run], false);
+            let ok_res = check_with_end(&s, &ok_spec, &[n1], &[n0, f_run]);
             match ok_res {
                 Some(Ok((_, acts, Some(_)))) => {
                     let mut sim = s.clone();
@@ -13497,17 +13379,14 @@ mod w456_combat_legal_tests {
             flood_spec.moves[n0 as usize] = 0;
             flood_spec.moves[f_run as usize] = offset_index(f_run, h_flood).unwrap();
             assert!(
-                !matches!(
-                    check_exile_with_end(&s, &flood_spec, &[n1], &[n0, f_run], false),
-                    Some(Ok(_))
-                ),
-                "Fix 1A: check_exile_with_end must never accept moving non-flier onto unclearable Flood"
+                !matches!(check_with_end(&s, &flood_spec, &[n1], &[n0, f_run]), Some(Ok(_))),
+                "Fix 1A: check_with_end must never accept moving non-flier onto unclearable Flood"
             );
             let _ = h_dst;
         }
 
         // 2. Unclearable Blockade + unencoded `force_backed` enemy where `legal::decide` returns
-        //    an ILLEGAL `Verdict::Accept(p)` (attacking a force_backed target): `check_exile_with_end`
+        //    an ILLEGAL `Verdict::Accept(p)` (attacking a force_backed target): `check_with_end`
         //    MUST reject the illegal witness in release mode and return `None` (`Undecided`) without
         //    poisoning `EXACT_CACHE` or tripping `debug_assert!`.
         {
@@ -13532,7 +13411,7 @@ mod w456_combat_legal_tests {
 
             // Precondition: raw `decide` returns `Verdict::Accept` with an illegal attack on `e_tgt`.
             let root = Root::new(&s);
-            let q = query_from_exile(&root, &spec, &[e_tgt, n1], &[n0, f_brk], false);
+            let q = query_from(&root, &spec, &[e_tgt, n1], &[n0, f_brk]);
             match decide(&root, &q) {
                 Verdict::Accept(p) => {
                     assert!(
@@ -13543,15 +13422,15 @@ mod w456_combat_legal_tests {
                 other => panic!("precondition: expected raw decide Accept, got {other:?}"),
             }
 
-            // `check_exile_with_end` MUST catch it and return `None` (never `Some(Ok(_))`).
+            // `check_with_end` MUST catch it and return `None` (never `Some(Ok(_))`).
             assert!(
-                check_exile_with_end(&s, &spec, &[e_tgt, n1], &[n0, f_brk], false).is_none(),
-                "Fix 1A: check_exile_with_end must return None when decide produces an illegal witness"
+                check_with_end(&s, &spec, &[e_tgt, n1], &[n0, f_brk]).is_none(),
+                "Fix 1A: check_with_end must return None when decide produces an illegal witness"
             );
         }
 
         // 3. Unencoded mid-turn state (`crit_stacks`, `repeat_spell`, enemy `doom_count`):
-        //    when `legal::decide` returns `Verdict::Reject(_)`, `check_exile_with_end` MUST return
+        //    when `legal::decide` returns `Verdict::Reject(_)`, `check_with_end` MUST return
         //    `None` (`Undecided`, matching `terrain_solve.rs:2702`), NEVER a false `Some(Err(_))`!
         {
             let mut s_crit = base_state(roster, &[], 0);
@@ -13570,14 +13449,14 @@ mod w456_combat_legal_tests {
             spec.moves[f_g as usize] = 0;
 
             let root = Root::new(&s_crit);
-            let q = query_from_exile(&root, &spec, &[e_g, n1], &[n0, f_g], false);
+            let q = query_from(&root, &spec, &[e_g, n1], &[n0, f_g]);
             assert!(
                 matches!(decide(&root, &q), Verdict::Reject(_)),
                 "precondition: raw decide rejects 1-atk vs 3-def even with crit_stacks=1"
             );
             assert!(
-                check_exile_with_end(&s_crit, &spec, &[e_g, n1], &[n0, f_g], false).is_none(),
-                "Fix 1A(ii): check_exile_with_end must suppress Verdict::Reject on crit_stacks"
+                check_with_end(&s_crit, &spec, &[e_g, n1], &[n0, f_g]).is_none(),
+                "Fix 1A(ii): check_with_end must suppress Verdict::Reject on crit_stacks"
             );
 
             // Also verify `repeat_spell = true` suppresses `Verdict::Reject`.
@@ -13588,11 +13467,11 @@ mod w456_combat_legal_tests {
                 sp.repeat_spell = true;
             }
             let r_rep = Root::new(&s_rep);
-            let q_rep = query_from_exile(&r_rep, &spec, &[e_g, n1], &[n0, f_g], false);
+            let q_rep = query_from(&r_rep, &spec, &[e_g, n1], &[n0, f_g]);
             assert!(matches!(decide(&r_rep, &q_rep), Verdict::Reject(_)));
             assert!(
-                check_exile_with_end(&s_rep, &spec, &[e_g, n1], &[n0, f_g], false).is_none(),
-                "Fix 1A(ii): check_exile_with_end must suppress Verdict::Reject on repeat_spell"
+                check_with_end(&s_rep, &spec, &[e_g, n1], &[n0, f_g]).is_none(),
+                "Fix 1A(ii): check_with_end must suppress Verdict::Reject on repeat_spell"
             );
 
             // Also verify enemy `doom_count > 0` suppresses `Verdict::Reject`.
@@ -13605,11 +13484,11 @@ mod w456_combat_legal_tests {
                 sp.has_any_dur = true;
             }
             let r_doom = Root::new(&s_doom);
-            let q_doom = query_from_exile(&r_doom, &spec, &[e_g, n1], &[n0, f_g], false);
+            let q_doom = query_from(&r_doom, &spec, &[e_g, n1], &[n0, f_g]);
             assert!(matches!(decide(&r_doom, &q_doom), Verdict::Reject(_)));
             assert!(
-                check_exile_with_end(&s_doom, &spec, &[e_g, n1], &[n0, f_g], false).is_none(),
-                "Fix 1A(ii): check_exile_with_end must suppress Verdict::Reject on enemy doom_count"
+                check_with_end(&s_doom, &spec, &[e_g, n1], &[n0, f_g]).is_none(),
+                "Fix 1A(ii): check_with_end must suppress Verdict::Reject on enemy doom_count"
             );
         }
     }
@@ -13658,7 +13537,7 @@ mod w456_combat_legal_tests {
             spec_swap.targets[n1 as usize] = TARGET_STAY;
             spec_swap.targets[e_a as usize] = TARGET_KILL;
             spec_swap.targets[e_b as usize] = TARGET_UNSUMMON;
-            let q_swap = query_from_exile(&root, &spec_swap, &[n1, e_a, e_b], &[n0], false);
+            let q_swap = query_from(&root, &spec_swap, &[n1, e_a, e_b], &[n0]);
             assert!(
                 verify_and_build_plan(&root, &q_swap, actions.clone(), &[]).is_none(),
                 "verify_and_build_plan must reject swapped Kill/Unsummon on identical Grunts"
@@ -13669,7 +13548,7 @@ mod w456_combat_legal_tests {
             spec_open_bad.moves[n0 as usize] = 0;
             spec_open_bad.targets[n1 as usize] = TARGET_STAY;
             spec_open_bad.targets[e_b as usize] = TARGET_UNSUMMON;
-            let q_open_bad = query_from_exile(&root, &spec_open_bad, &[n1, e_b], &[n0], false);
+            let q_open_bad = query_from(&root, &spec_open_bad, &[n1, e_b], &[n0]);
             assert!(
                 verify_and_build_plan(&root, &q_open_bad, actions.clone(), &[]).is_none(),
                 "verify_and_build_plan must reject Open+Unsummon when the Unsummon target was killed"
@@ -13681,14 +13560,14 @@ mod w456_combat_legal_tests {
             spec_true.targets[n1 as usize] = TARGET_STAY;
             spec_true.targets[e_a as usize] = TARGET_UNSUMMON;
             spec_true.targets[e_b as usize] = TARGET_KILL;
-            let q_true = query_from_exile(&root, &spec_true, &[n1, e_a, e_b], &[n0], false);
+            let q_true = query_from(&root, &spec_true, &[n1, e_a, e_b], &[n0]);
             let plan = verify_and_build_plan(&root, &q_true, actions.clone(), &[])
                 .expect("verify_and_build_plan must accept true per-cell fates");
             assert_eq!(plan.spec.targets[e_a as usize], TARGET_UNSUMMON);
             assert_eq!(plan.spec.targets[e_b as usize], TARGET_KILL);
             assert!(sat_verify(&s, &plan.spec, &plan.actions).is_ok());
 
-            let q_open_ok = query_from_exile(&root, &spec_true, &[n1, e_b], &[n0], false);
+            let q_open_ok = query_from(&root, &spec_true, &[n1, e_b], &[n0]);
             let plan_open = verify_and_build_plan(&root, &q_open_ok, actions, &[])
                 .expect("verify_and_build_plan must classify Open e_a as TARGET_UNSUMMON");
             assert_eq!(plan_open.spec.targets[e_a as usize], TARGET_UNSUMMON);
@@ -13728,7 +13607,7 @@ mod w456_combat_legal_tests {
             spec.targets[n1 as usize] = TARGET_STAY;
             spec.targets[e_a as usize] = TARGET_KILL;
             spec.targets[e_b as usize] = TARGET_STAY;
-            let q = query_from_exile(&root, &spec, &[n1, e_a, e_b], &[n0], false);
+            let q = query_from(&root, &spec, &[n1, e_a, e_b], &[n0]);
             let plan = verify_and_build_plan(&root, &q, actions, &disps)
                 .expect("verify_and_build_plan must track killed e_a separately from displaced e_b");
             assert_eq!(plan.spec.targets[e_a as usize], TARGET_KILL);

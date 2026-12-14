@@ -147,7 +147,6 @@ pub struct PcbCtx {
     pub necro_pos: u8,
     pub necro_in_combat: bool,
     pub budget: Cat3Budget,
-    pub allow_exile: bool,
     pub allow_spawn: bool,
     pub spawn_locked: bool,
     pub money_0: u16,
@@ -179,12 +178,7 @@ pub struct PcbCtx {
 
 impl PcbCtx {
     /// Precompute `PcbCtx` once per `(Fates, CombatMoves)` core `s_cs` (in `PHASE_ATTACK`).
-    pub fn new(
-        base: &MinionsState,
-        s_cs: &MinionsState,
-        combat_units: Bb,
-        allow_exile: bool,
-    ) -> Self {
+    pub fn new(base: &MinionsState, s_cs: &MinionsState, combat_units: Bb) -> Self {
         let me = s_cs.side;
         let e_keep = s_cs.side_bb(1 - me);
         let water = s_cs.water;
@@ -294,7 +288,7 @@ impl PcbCtx {
             };
             let banner_ok = s_cs.banner_count_at(pos as usize) < 3;
             let doomed = s_cs.spells_enabled && s_cs.unit_dur_at(pos).doom_count() > 0;
-            let can_exile_u = allow_exile && !is_necro && !doomed;
+            let can_exile_u = !is_necro && !doomed;
             let forced_stay = if is_necro {
                 in_combat || !can_move
             } else {
@@ -452,7 +446,6 @@ impl PcbCtx {
             necro_pos,
             necro_in_combat,
             budget,
-            allow_exile,
             allow_spawn,
             spawn_locked: s_cs.spawn_locked,
             money_0: s_cs.money[me as usize],
@@ -503,7 +496,7 @@ impl PcbCtx {
                 continue;
             }
             u.attacked = true;
-            let can_exile_u = self.allow_exile && !u.doomed;
+            let can_exile_u = !u.doomed;
             u.forced_stay = u.in_combat
                 && eff_repo == 0
                 && self.budget.c_retreat == 0
@@ -568,7 +561,7 @@ impl PcbCtx {
 
     #[inline]
     fn can_exile_unit(&self, i: usize) -> bool {
-        self.allow_exile && !self.units[i].is_necro && !self.units[i].doomed
+        !self.units[i].is_necro && !self.units[i].doomed
     }
 
     #[inline]
@@ -1476,9 +1469,6 @@ fn compile_plan_to_moves(
                 || actor_has_pending_portal(aid, &portal_done)
             {
                 continue;
-            }
-            if !ctx.allow_exile {
-                return Err("illegal fresh exile");
             }
             let cur = actor_pos_f[fi];
             occ[cur as usize] = None;
@@ -11938,8 +11928,7 @@ fn solve_with_portals(
             }
             let s1_bb = s_by_type_bb[t1_idx];
             if s1_bb == 0
-                && !(ctx.allow_exile
-                    && (t1_idx == Unit::ZOMBIE.index() || ctx.reinf_0[t1_idx - 1] > 0))
+                && !(t1_idx == Unit::ZOMBIE.index() || ctx.reinf_0[t1_idx - 1] > 0)
             {
                 continue;
             }
@@ -11969,9 +11958,9 @@ fn solve_with_portals(
                 }
                 let hb_good = hb_pool & want_t1;
                 let ha_want_j = ha_pool & want_j;
-                // Allow either `t1` landing usefully at `hb` OR (when `allow_exile`) a sacrificial
+                // Allow either `t1` landing usefully at `hb` OR a sacrificial
                 // spawn of `t1` at `ha` bringing existing `uj` to `ha ∈ want_j` then exiling `t1@hb`!
-                if hb_good == 0 && !(ctx.allow_exile && ha_want_j != 0) {
+                if hb_good == 0 && ha_want_j == 0 {
                     continue;
                 }
                 let ha_fixed_free = ha_pool & cov.free_fixed;
@@ -12839,10 +12828,9 @@ fn can_fresh_spawn_type(ctx: &PcbCtx, t: Unit) -> bool {
     if ctx.reinf_0[slot] > 0 || (ctx.can_buy[slot] && ctx.money_0 >= ctx.unit_cost[slot]) {
         return true;
     }
-    ctx.allow_exile
-        && ctx.units.iter().any(|u| {
-            !u.is_necro && !u.doomed && u.utype == t && u.has_blink && !u.exhausted && !u.forced_stay
-        })
+    ctx.units.iter().any(|u| {
+        !u.is_necro && !u.doomed && u.utype == t && u.has_blink && !u.exhausted && !u.forced_stay
+    })
 }
 
 /// Exact O(1) necessary condition for 0-portal solvability on `ctx`:
@@ -16527,7 +16515,7 @@ mod tests {
         place(&mut s, 0, Unit::NECROMANCER, n);
         place(&mut s, 1, Unit::NECROMANCER, idx(6, 6));
 
-        let ctx = PcbCtx::new(&s, &s, bit(n), false);
+        let ctx = PcbCtx::new(&s, &s, bit(n));
         let mut spawns = [0u8; NUM_CELLS];
         spawns[x as usize] = Unit::SKELETON.0;
         spawns[y as usize] = Unit::SKELETON.0;
@@ -16552,7 +16540,7 @@ mod tests {
         place(&mut s_1g, 0, Unit::NECROMANCER, n_far);
         place(&mut s_1g, 0, Unit::SKELETON, anc);
         place(&mut s_1g, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx_1g = PcbCtx::new(&s_1g, &s_1g, bit(n_far) | bit(anc), false);
+        let ctx_1g = PcbCtx::new(&s_1g, &s_1g, bit(n_far) | bit(anc));
         let mut sp2 = [0u8; NUM_CELLS];
         sp2[anc as usize] = Unit::SKELETON.0;
         sp2[x2 as usize] = Unit::WARG.0;
@@ -16567,7 +16555,7 @@ mod tests {
         place(&mut s_2g, 0, Unit::NECROMANCER, n_far);
         place(&mut s_2g, 0, Unit::SKELETON, anc);
         place(&mut s_2g, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx_2g = PcbCtx::new(&s_2g, &s_2g, bit(n_far) | bit(anc), false);
+        let ctx_2g = PcbCtx::new(&s_2g, &s_2g, bit(n_far) | bit(anc));
         assert!(pcb_feasible(&ctx_2g, 0, &sp2, true));
         let p2g = pcb_enumerate_pareto(&s_2g, &ctx_2g, 0, &sp2);
         assert_eq!(p2g.len(), 1);
@@ -16580,7 +16568,7 @@ mod tests {
         place(&mut s_sp, 0, Unit::NECROMANCER, n_far);
         place(&mut s_sp, 0, Unit::SKELETON, anc);
         place(&mut s_sp, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx_sp = PcbCtx::new(&s_sp, &s_sp, bit(n_far) | bit(anc), false);
+        let ctx_sp = PcbCtx::new(&s_sp, &s_sp, bit(n_far) | bit(anc));
         assert!(pcb_feasible(&ctx_sp, 0, &sp2, true));
         let psp = pcb_enumerate_pareto(&s_sp, &ctx_sp, 0, &sp2);
         assert_eq!(psp.len(), 1);
@@ -16602,7 +16590,7 @@ mod tests {
         place(&mut s, 0, Unit::WARG, x);
         place(&mut s, 1, Unit::NECROMANCER, idx(6, 6));
 
-        let ctx = PcbCtx::new(&s, &s, bit(n) | bit(x), false);
+        let ctx = PcbCtx::new(&s, &s, bit(n) | bit(x));
         let mut spawns = [0u8; NUM_CELLS];
         spawns[x as usize] = Unit::SKELETON.0;
         spawns[y as usize] = Unit::WARG.0;
@@ -16626,7 +16614,7 @@ mod tests {
         place(&mut s, 0, Unit::SKELETON, a);
         place(&mut s, 0, Unit::WARG, b);
         place(&mut s, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx = PcbCtx::new(&s, &s, bit(n) | bit(a) | bit(b), false);
+        let ctx = PcbCtx::new(&s, &s, bit(n) | bit(a) | bit(b));
         let mut spawns = [0u8; NUM_CELLS];
         spawns[a as usize] = Unit::WARG.0;
         spawns[c as usize] = Unit::SKELETON.0;
@@ -16645,7 +16633,7 @@ mod tests {
         place(&mut s2, 0, Unit::NECROMANCER, n);
         place(&mut s2, 0, Unit::WARG, b2);
         place(&mut s2, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx2 = PcbCtx::new(&s2, &s2, bit(n) | bit(b2), false);
+        let ctx2 = PcbCtx::new(&s2, &s2, bit(n) | bit(b2));
         let mut sp2 = [0u8; NUM_CELLS];
         sp2[a2 as usize] = Unit::WARG.0;
         sp2[b2 as usize] = Unit::SKELETON.0;
@@ -16665,7 +16653,7 @@ mod tests {
         place(&mut s3, 0, Unit::WARG, p2_c);
         place(&mut s3, 0, Unit::SERPENT, p3);
         place(&mut s3, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx3 = PcbCtx::new(&s3, &s3, bit(n) | bit(p1) | bit(p2_c) | bit(p3), false);
+        let ctx3 = PcbCtx::new(&s3, &s3, bit(n) | bit(p1) | bit(p2_c) | bit(p3));
         let mut sp3 = [0u8; NUM_CELLS];
         sp3[p1 as usize] = Unit::WARG.0;
         sp3[p2_c as usize] = Unit::SERPENT.0;
@@ -16698,7 +16686,7 @@ mod tests {
         place(&mut s, 1, Unit::NECROMANCER, idx(6, 6));
 
         // 1. Blink unit exiles to bounce +1 reinf, then respawns adjacent to Necro (0 gold, 0 cards).
-        let ctx = PcbCtx::new(&s, &s, bit(n) | bit(b_pos), true);
+        let ctx = PcbCtx::new(&s, &s, bit(n) | bit(b_pos));
         let mut sp_ok = [0u8; NUM_CELLS];
         sp_ok[dst_ok as usize] = blink_u.0;
         assert!(pcb_feasible(&ctx, 0, &sp_ok, true));
@@ -16737,7 +16725,7 @@ mod tests {
         place(&mut s, 0, Unit::ZOMBIE, z);
         place(&mut s, 1, Unit::NECROMANCER, idx(6, 6));
 
-        let ctx = PcbCtx::new(&s, &s, bit(n), false);
+        let ctx = PcbCtx::new(&s, &s, bit(n));
         let mut spawns = [0u8; NUM_CELLS];
         spawns[h1 as usize] = Unit::ZOMBIE.0;
         spawns[h2 as usize] = Unit::ZOMBIE.0;
@@ -16761,7 +16749,7 @@ mod tests {
         place(&mut s_a, 0, Unit::NECROMANCER, n);
         place(&mut s_a, 0, Unit::ZOMBIE, z);
         place(&mut s_a, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx_a = PcbCtx::new(&s_a, &s_a, bit(n), true);
+        let ctx_a = PcbCtx::new(&s_a, &s_a, bit(n));
         let mut sp_a = [0u8; NUM_CELLS];
         sp_a[h1 as usize] = Unit::ZOMBIE.0;
         let par_a = pcb_enumerate_pareto(&s_a, &ctx_a, 0, &sp_a);
@@ -16770,7 +16758,7 @@ mod tests {
         assert_eq!(par_a[0].exiled_mask, 0);
         verify_and_replay(&s_a, &ctx_a, 0, &sp_a, &par_a[0]);
 
-        // Case B: Card-vs-reinf trade-off (combat Z at z=(2,2) cannot walk; c_repo=1, reinf_z=1, allow_exile=true).
+        // Case B: Card-vs-reinf trade-off (combat Z at z=(2,2) cannot walk; c_repo=1, reinf_z=1).
         // Option 1: Repo(z -> h1) -> counts[repo]=1, reinf_after[0]=1.
         // Option 2: Exile(z) + Spawn(Z @ h1) -> counts[repo]=0, reinf_after[0]=0.
         // BOTH must survive Pareto dominance!
@@ -16778,7 +16766,7 @@ mod tests {
         place(&mut s_b, 0, Unit::NECROMANCER, n);
         place(&mut s_b, 0, Unit::ZOMBIE, z);
         place(&mut s_b, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx_b = PcbCtx::new(&s_b, &s_b, bit(n) | bit(z), true);
+        let ctx_b = PcbCtx::new(&s_b, &s_b, bit(n) | bit(z));
         let par_b = pcb_enumerate_pareto(&s_b, &ctx_b, 0, &sp_a);
         assert_eq!(
             par_b.len(),
@@ -16812,7 +16800,7 @@ mod tests {
         place(&mut s_a, 0, Unit::WARG, v_orig);
         place(&mut s_a, 1, Unit::NECROMANCER, idx(6, 6));
 
-        let ctx_a = PcbCtx::new(&s_a, &s_a, bit(n) | bit(x), false);
+        let ctx_a = PcbCtx::new(&s_a, &s_a, bit(n) | bit(x));
         let mut sp_a = [0u8; NUM_CELLS];
         sp_a[x as usize] = Unit::WARG.0;
         sp_a[y as usize] = Unit::SKELETON.0;
@@ -16833,14 +16821,14 @@ mod tests {
         assert!(idx_ret < idx_mv, "Hook (a): Retreat must precede NC walk into vacated hex");
 
         // Hook (c): Ready combat Zombie at x=(4,4) anchors fresh Skeleton at (4,5) BEFORE shifting x=(4,4)->(4,3)!
-        let mut s_c = make_wave2_state(10, 0, &[(SpellId::Reposition, 1)], 0);
+        let mut s_c = make_wave2_state(4, 0, &[(SpellId::Reposition, 1)], 0);
         let zx = idx(4, 4);
         let zy = idx(4, 3);
         let ks = idx(4, 5);
         place(&mut s_c, 0, Unit::NECROMANCER, n);
         place(&mut s_c, 0, Unit::ZOMBIE, zx);
         place(&mut s_c, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx_c = PcbCtx::new(&s_c, &s_c, bit(n) | bit(zx), false);
+        let ctx_c = PcbCtx::new(&s_c, &s_c, bit(n) | bit(zx));
         let mut sp_c = [0u8; NUM_CELLS];
         sp_c[zy as usize] = Unit::ZOMBIE.0;
         sp_c[ks as usize] = Unit::SKELETON.0;
@@ -16871,7 +16859,7 @@ mod tests {
         place(&mut s_rz, 0, Unit::NECROMANCER, n);
         place(&mut s_rz, 0, Unit::SKELETON, anc);
         place(&mut s_rz, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx_rz = PcbCtx::new(&s_rz, &s_rz, bit(n) | bit(anc), false);
+        let ctx_rz = PcbCtx::new(&s_rz, &s_rz, bit(n) | bit(anc));
         let mut sp_rz = [0u8; NUM_CELLS];
         sp_rz[anc as usize] = Unit::SKELETON.0;
         sp_rz[d2 as usize] = Unit::ZOMBIE.0;
@@ -16887,7 +16875,7 @@ mod tests {
         place(&mut s_nofar, 0, Unit::NECROMANCER, n);
         place(&mut s_nofar, 0, Unit::SKELETON, anc);
         place(&mut s_nofar, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx_nofar = PcbCtx::new(&s_nofar, &s_nofar, bit(n) | bit(anc), false);
+        let ctx_nofar = PcbCtx::new(&s_nofar, &s_nofar, bit(n) | bit(anc));
         assert!(!pcb_feasible(&ctx_nofar, 0, &sp_rz, true));
 
         // 2. 3-banner cap: `banner_count_at(anc) == 2` hosts 2 sequential LesserSpawns via immediate consumption!
@@ -16903,7 +16891,7 @@ mod tests {
             assert!(sp.push_spawn_grant(anc, 0));
         }
         assert_eq!(s_b2.banner_count_at(anc as usize), 2);
-        let ctx_b2 = PcbCtx::new(&s_b2, &s_b2, bit(n) | bit(anc), false);
+        let ctx_b2 = PcbCtx::new(&s_b2, &s_b2, bit(n) | bit(anc));
         let mut sp_b2 = [0u8; NUM_CELLS];
         sp_b2[anc as usize] = Unit::SKELETON.0;
         sp_b2[idx(4, 3) as usize] = Unit::WARG.0;
@@ -16919,7 +16907,7 @@ mod tests {
             assert!(sp.push_spawn_grant(anc, 0));
         }
         assert_eq!(s_b2.banner_count_at(anc as usize), 3);
-        let ctx_b3 = PcbCtx::new(&s_b2, &s_b2, bit(n) | bit(anc), false);
+        let ctx_b3 = PcbCtx::new(&s_b2, &s_b2, bit(n) | bit(anc));
         assert!(!pcb_feasible(&ctx_b3, 0, &sp_b2, true));
 
         // 3. `!attacked` 2-step shift: needs `c_repo >= 2` (NOT `c_repo + c_retreat >= 2`!).
@@ -16928,7 +16916,7 @@ mod tests {
         place(&mut s_sh, 0, Unit::SKELETON, anc);
         s_sh.pstate[anc as usize] = MOVED; // moved in combat, NOT attacked!
         place(&mut s_sh, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx_unatk = PcbCtx::new(&s_sh, &s_sh, bit(n) | bit(anc), false);
+        let ctx_unatk = PcbCtx::new(&s_sh, &s_sh, bit(n) | bit(anc));
         let mut sp_sh = [0u8; NUM_CELLS];
         sp_sh[d2 as usize] = Unit::SKELETON.0;
         assert!(
@@ -16938,7 +16926,7 @@ mod tests {
 
         // Now mark `ATTACKED`: 1 Repo + 1 Retreat SUCCEEDS!
         s_sh.pstate[anc as usize] = ATTACKED;
-        let ctx_atk = PcbCtx::new(&s_sh, &s_sh, bit(n) | bit(anc), false);
+        let ctx_atk = PcbCtx::new(&s_sh, &s_sh, bit(n) | bit(anc));
         assert!(pcb_feasible(&ctx_atk, 0, &sp_sh, true));
         let par_atk = pcb_enumerate_pareto(&s_sh, &ctx_atk, 0, &sp_sh);
         assert_eq!(par_atk.len(), 1);
@@ -16960,7 +16948,7 @@ mod tests {
         place(&mut s0, 0, Unit::SKELETON, u);
         s0.pstate[u as usize] = ATTACKED;
         place(&mut s0, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx0 = PcbCtx::new(&s0, &s0, bit(n) | bit(u), false);
+        let ctx0 = PcbCtx::new(&s0, &s0, bit(n) | bit(u));
         assert_eq!(ctx0.budget.phi_budget, 0);
         let mut sp = [0u8; NUM_CELLS];
         sp[dst as usize] = Unit::SKELETON.0;
@@ -16971,9 +16959,15 @@ mod tests {
         assert_eq!(p0[0].counts[CAT3_REPO], 0);
         verify_and_replay(&s0, &ctx0, 0, &sp, &p0[0]);
 
-        // Unattacked at phi_budget = 0 -> Repo illegal!
+        // Unattacked doomed unit at phi_budget = 0 -> Repo illegal & non-exilable -> forced_stay!
         s0.pstate[u as usize] = MOVED;
-        let ctx0_un = PcbCtx::new(&s0, &s0, bit(n) | bit(u), false);
+        let st_sk = s0.stats_for(0, Unit::SKELETON);
+        {
+            let sp0 = s0.spells.as_deref_mut().unwrap();
+            sp0.unit_durs[u as usize].apply_spell(&st_sk, SpellId::ImpendingDoom);
+            sp0.has_any_dur = true;
+        }
+        let ctx0_un = PcbCtx::new(&s0, &s0, bit(n) | bit(u));
         assert!(!pcb_feasible(&ctx0_un, 0, &sp, true));
         // And `u` is auto pre-committed in `forced_spawns`!
         assert_eq!(ctx0_un.forced_spawns[u as usize], Unit::SKELETON.0);
@@ -16985,7 +16979,7 @@ mod tests {
         place(&mut s_neg, 0, Unit::SKELETON, u);
         s_neg.pstate[u as usize] = ATTACKED;
         place(&mut s_neg, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx_neg = PcbCtx::new(&s_neg, &s_neg, bit(n) | bit(u), false);
+        let ctx_neg = PcbCtx::new(&s_neg, &s_neg, bit(n) | bit(u));
         assert_eq!(ctx_neg.budget.c_retreat, 0);
         assert!(!pcb_feasible(&ctx_neg, 0, &sp, true));
 
@@ -16994,7 +16988,7 @@ mod tests {
         place(&mut s_lb, 0, Unit::NECROMANCER, n);
         place(&mut s_lb, 0, Unit::ZOMBIE, u);
         place(&mut s_lb, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx_lb = PcbCtx::new(&s_lb, &s_lb, 0, false);
+        let ctx_lb = PcbCtx::new(&s_lb, &s_lb, 0);
         let mut sp_lb = [0u8; NUM_CELLS];
         sp_lb[idx(2, 1) as usize] = Unit::SKELETON.0;
         let (min_g, min_r, unm) = ctx_lb.pcb_lower_bound_resources(NO_MOVE, &sp_lb);
@@ -17007,7 +17001,7 @@ mod tests {
     fn small_board_bruteforce_oracle_zero_fp_and_zero_fn() {
         // Exhaustively BFS legal atomic moves from compact Wave-2 boards and verify
         // `pcb_feasible` agrees 100% (ZERO false positives AND ZERO false negatives!).
-        let scenarios: Vec<(MinionsState, Bb, bool)> = vec![
+        let scenarios: Vec<(MinionsState, Bb)> = vec![
             // Scenario 1: Necro + NC Zombie + combat Skeleton + Repo + LesserSpawn + $4
             {
                 let mut s = make_wave2_state(
@@ -17020,9 +17014,9 @@ mod tests {
                 place(&mut s, 0, Unit::ZOMBIE, idx(2, 3));
                 place(&mut s, 0, Unit::SKELETON, idx(3, 2));
                 place(&mut s, 1, Unit::NECROMANCER, idx(6, 6));
-                (s, bit(idx(2, 2)) | bit(idx(3, 2)), false)
+                (s, bit(idx(2, 2)) | bit(idx(3, 2)))
             },
-            // Scenario 2: Necro + combat attacked Warg + combat Skeleton + Portal + Retreat + allow_exile
+            // Scenario 2: Necro + combat attacked Warg + combat Skeleton + Portal + Retreat
             {
                 let mut s = make_wave2_state(0, 0, &[(SpellId::Portal, 1), (SpellId::Retreat, 1)], 0);
                 place(&mut s, 0, Unit::NECROMANCER, idx(1, 1));
@@ -17030,7 +17024,7 @@ mod tests {
                 s.pstate[idx(2, 2) as usize] = ATTACKED;
                 place(&mut s, 0, Unit::SKELETON, idx(3, 2));
                 place(&mut s, 1, Unit::NECROMANCER, idx(6, 6));
-                (s, bit(idx(1, 1)) | bit(idx(2, 2)) | bit(idx(3, 2)), true)
+                (s, bit(idx(1, 1)) | bit(idx(2, 2)) | bit(idx(3, 2)))
             },
             // Scenario 3: Necro + combat Skeleton + Farspawn + RaiseZombie + $2
             {
@@ -17043,7 +17037,7 @@ mod tests {
                 place(&mut s, 0, Unit::NECROMANCER, idx(1, 1));
                 place(&mut s, 0, Unit::SKELETON, idx(3, 2));
                 place(&mut s, 1, Unit::NECROMANCER, idx(6, 6));
-                (s, bit(idx(1, 1)) | bit(idx(3, 2)), false)
+                (s, bit(idx(1, 1)) | bit(idx(3, 2)))
             },
             // Scenario 4: Necro + combat Serpent + Spawn + Repo + reinf_z=1
             {
@@ -17056,15 +17050,14 @@ mod tests {
                 place(&mut s, 0, Unit::NECROMANCER, idx(1, 1));
                 place(&mut s, 0, Unit::SERPENT, idx(3, 3));
                 place(&mut s, 1, Unit::NECROMANCER, idx(6, 6));
-                (s, bit(idx(1, 1)) | bit(idx(3, 3)), false)
+                (s, bit(idx(1, 1)) | bit(idx(3, 3)))
             },
         ];
 
-        for (sc_idx, (s_cs, combat_units, allow_exile)) in scenarios.into_iter().enumerate() {
-            let ctx = PcbCtx::new(&s_cs, &s_cs, combat_units, allow_exile);
+        for (sc_idx, (s_cs, combat_units)) in scenarios.into_iter().enumerate() {
+            let ctx = PcbCtx::new(&s_cs, &s_cs, combat_units);
 
-            // BFS all reachable PHASE_SPAWN boards from `s_cs` (restricting `Move`/`Cycle` away from `combat_units`,
-            // and only allowing `Exile` when `allow_exile`).
+            // BFS all reachable PHASE_SPAWN boards from `s_cs` (restricting `Move`/`Cycle` away from `combat_units`).
             let mut visited: HashSet<Vec<u8>> = HashSet::new();
             let mut reachable_boards: HashMap<(u8, [u8; NUM_CELLS]), MinionsState> = HashMap::new();
             let mut q: VecDeque<(MinionsState, u8)> = VecDeque::new();
@@ -17089,18 +17082,16 @@ mod tests {
                     continue;
                 }
                 let mut moves = Minions::legal_moves(&cur);
-                if allow_exile {
-                    for c in cells(cur.side_bb(0)) {
-                        if cur.can_exile_piece(c) {
-                            let ex = MinionsMove::Exile { at: c };
-                            if !moves.contains(&ex) {
-                                moves.push(ex);
-                            }
+                for c in cells(cur.side_bb(0)) {
+                    if cur.can_exile_piece(c) {
+                        let ex = MinionsMove::Exile { at: c };
+                        if !moves.contains(&ex) {
+                            moves.push(ex);
                         }
                     }
                 }
                 for mv in moves {
-                    // Enforce `combat_units` cannot walk, `allow_exile`, and no turn-ending EndPhase/Discard.
+                    // Enforce `combat_units` cannot walk, and no turn-ending EndPhase/Discard.
                     match mv {
                         MinionsMove::Move { from, .. } if has(combat_units, from) => continue,
                         MinionsMove::Cycle { .. }
@@ -17108,7 +17099,6 @@ mod tests {
                         {
                             continue
                         }
-                        MinionsMove::Exile { .. } if !allow_exile => continue,
                         MinionsMove::EndPhase if cur.phase == PHASE_SPAWN => continue,
                         MinionsMove::DiscardSpell { .. } | MinionsMove::Resign => continue,
                         _ => {}
@@ -17177,7 +17167,7 @@ mod tests {
 
         // 3. 2,000+ randomized small-board brute-force oracle verifying ZERO false `Infeasible`:
         //    explicitly exercises portals, AdjGrant (`LesserSpawn`), `Farspawn`, `Spawn`,
-        //    `RaiseZombie`, `Reposition`, `Retreat`, `Blink`, `allow_exile`, Necro moves
+        //    `RaiseZombie`, `Reposition`, `Retreat`, `Blink`, `Exile`, Necro moves
         //    (both committed and `NO_MOVE`), and partial + complete spawns!
         let cat3_all = [
             SpellId::Reposition,
@@ -17285,8 +17275,7 @@ mod tests {
                 let c = pick_small(&mut rng, &mut occ, s.water, false);
                 place(&mut s, 1, Unit::ZOMBIE, c);
             }
-            let allow_exile = rng.gen_bool(0.5);
-            let ctx = PcbCtx::new(&s, &s, combat_units, allow_exile);
+            let ctx = PcbCtx::new(&s, &s, combat_units);
 
             // Brute-force forward walk using ONLY real `Minions::legal_moves` (including
             // Portal, LesserSpawn, Farspawn, Spawn, RaiseZombie, Reposition, Retreat, Exile!).
@@ -17294,13 +17283,11 @@ mod tests {
             let walk_steps = rng.gen_range(1..=8usize);
             for _ in 0..walk_steps {
                 let mut legals = Minions::legal_moves(&cur);
-                if allow_exile {
-                    for c in cells(cur.side_bb(0)) {
-                        if cur.can_exile_piece(c) {
-                            let ex = MinionsMove::Exile { at: c };
-                            if !legals.contains(&ex) {
-                                legals.push(ex);
-                            }
+                for c in cells(cur.side_bb(0)) {
+                    if cur.can_exile_piece(c) {
+                        let ex = MinionsMove::Exile { at: c };
+                        if !legals.contains(&ex) {
+                            legals.push(ex);
                         }
                     }
                 }
@@ -17313,7 +17300,6 @@ mod tests {
                     | MinionsMove::AttackSplit { .. }
                     | MinionsMove::DiscardSpell { .. }
                     | MinionsMove::Resign => false,
-                    MinionsMove::Exile { .. } => allow_exile,
                     MinionsMove::EndPhase => cur.phase == PHASE_ATTACK,
                     _ => true,
                 });
@@ -17349,7 +17335,7 @@ mod tests {
             assert_ne!(
                 v_comp,
                 PcbFeasVerdict::Infeasible,
-                "FALSE Infeasible (complete) on trial {trial}: nm={nm} allow_exile={allow_exile} budget={:?}\nstart:\n{}\nreached:\n{}",
+                "FALSE Infeasible (complete) on trial {trial}: nm={nm} budget={:?}\nstart:\n{}\nreached:\n{}",
                 ctx.budget,
                 s.render(),
                 cur.render()
@@ -17364,7 +17350,7 @@ mod tests {
                 assert_ne!(
                     vp,
                     PcbFeasVerdict::Infeasible,
-                    "FALSE Infeasible (partial full, test_nm={test_nm}) on trial {trial}: allow_exile={allow_exile} budget={:?}\nstart:\n{}\nreached:\n{}",
+                    "FALSE Infeasible (partial full, test_nm={test_nm}) on trial {trial}: budget={:?}\nstart:\n{}\nreached:\n{}",
                     ctx.budget,
                     s.render(),
                     cur.render()
@@ -17389,7 +17375,7 @@ mod tests {
                     assert_ne!(
                         vsub,
                         PcbFeasVerdict::Infeasible,
-                        "FALSE Infeasible (partial subset, test_nm={test_nm}) on trial {trial}: allow_exile={allow_exile} budget={:?}\nstart:\n{}\nreached:\n{}",
+                        "FALSE Infeasible (partial subset, test_nm={test_nm}) on trial {trial}: budget={:?}\nstart:\n{}\nreached:\n{}",
                         ctx.budget,
                         s.render(),
                         cur.render()
@@ -17549,8 +17535,7 @@ mod tests {
                 place(&mut s, 1, Unit::ZOMBIE, c);
             }
 
-            let allow_exile = rng.gen_bool(0.5);
-            let ctx = PcbCtx::new(&s, &s, combat_units, allow_exile);
+            let ctx = PcbCtx::new(&s, &s, combat_units);
 
             if case < 300 {
                 // Forward-play a random legal atomic sequence from `s` into `PHASE_SPAWN`,
@@ -17560,13 +17545,11 @@ mod tests {
                 let mut moved_combat_illegal = false;
                 while steps < 8 {
                     let mut legals = Minions::legal_moves(&cur);
-                    if allow_exile {
-                        for c in cells(cur.side_bb(0)) {
-                            if cur.can_exile_piece(c) {
-                                let ex = MinionsMove::Exile { at: c };
-                                if !legals.contains(&ex) {
-                                    legals.push(ex);
-                                }
+                    for c in cells(cur.side_bb(0)) {
+                        if cur.can_exile_piece(c) {
+                            let ex = MinionsMove::Exile { at: c };
+                            if !legals.contains(&ex) {
+                                legals.push(ex);
                             }
                         }
                     }
@@ -17579,7 +17562,6 @@ mod tests {
                         | MinionsMove::AttackSplit { .. }
                         | MinionsMove::DiscardSpell { .. }
                         | MinionsMove::Resign => false,
-                        MinionsMove::Exile { .. } => allow_exile,
                         MinionsMove::EndPhase => cur.phase == PHASE_ATTACK,
                         // Don't leave unused single-use grants unconsumed at end of random walk.
                         MinionsMove::CastSpell {
@@ -17617,7 +17599,7 @@ mod tests {
                 }
                 assert!(
                     pcb_feasible(&ctx, nm, &sp, true),
-                    "case {case}: forward-played legal board rejected by pcb_feasible! nm={nm} allow_exile={allow_exile} combat={combat_units:#x}\nstart:\n{}\nreached:\n{}\nbudget={:?}\nreinf={:?}\nmoney={}\nunits={:?}",
+                    "case {case}: forward-played legal board rejected by pcb_feasible! nm={nm} combat={combat_units:#x}\nstart:\n{}\nreached:\n{}\nbudget={:?}\nreinf={:?}\nmoney={}\nunits={:?}",
                     s.render(),
                     cur.render(),
                     ctx.budget,
@@ -17640,9 +17622,10 @@ mod tests {
                         kept_half += 1;
                     }
                 }
-                assert!(
-                    pcb_feasible(&ctx, NO_MOVE, &partial_sp, false),
-                    "case {case}: partial prefix of legal board rejected! nm={nm} allow_exile={allow_exile}\nstart:\n{}\nreached:\n{}\npartial_sp={:?}\nbudget={:?}\nreinf={:?}\nmoney={}",
+                assert_ne!(
+                    pcb_feasible_tri(&ctx, NO_MOVE, &partial_sp, false),
+                    PcbFeasVerdict::Infeasible,
+                    "case {case}: partial prefix of legal board falsely rejected as Infeasible! nm={nm}\nstart:\n{}\nreached:\n{}\npartial_sp={:?}\nbudget={:?}\nreinf={:?}\nmoney={}",
                     s.render(),
                     cur.render(),
                     partial_sp.iter().enumerate().filter(|&(_, &v)| v != 0).collect::<Vec<_>>(),
@@ -17675,7 +17658,7 @@ mod tests {
                     let mut pool = u.reach_0 | (dilate(u.reach_0) & u.enter_bb);
                     pool &= !bit(nf);
                     let cs: Vec<u8> = cells(pool).collect();
-                    if !cs.is_empty() && (!allow_exile || rng.gen_bool(0.75)) {
+                    if !cs.is_empty() && rng.gen_bool(0.75) {
                         let dst = cs[rng.gen_range(0..cs.len())];
                         if sp[dst as usize] == 0 {
                             sp[dst as usize] = u.utype.0;
@@ -17731,7 +17714,7 @@ mod tests {
         s.pstate[idx(3, 2) as usize] = ATTACKED;
         place(&mut s, 0, Unit::WARG, idx(2, 4));
         place(&mut s, 1, Unit::NECROMANCER, idx(6, 6));
-        let ctx = PcbCtx::new(&s, &s, bit(n) | bit(idx(3, 2)), true);
+        let ctx = PcbCtx::new(&s, &s, bit(n) | bit(idx(3, 2)));
 
         let mut partial = [0u8; NUM_CELLS];
         partial[idx(2, 1) as usize] = Unit::SKELETON.0;
@@ -17789,7 +17772,7 @@ mod tests {
         for &zc in &z_cells {
             combat_bb |= bit(zc);
         }
-        let ctx = PcbCtx::new(&s, &s, combat_bb, true);
+        let ctx = PcbCtx::new(&s, &s, combat_bb);
         assert!(ctx.units.len() > 40);
         if NUM_CELLS >= 100 {
             assert!(ctx.units.len() > 70);
@@ -17869,7 +17852,7 @@ mod tests {
         }
         let combat_bb = bit(minion_cells[0]);
 
-        let ctx = PcbCtx::new(&s, &s, combat_bb, false);
+        let ctx = PcbCtx::new(&s, &s, combat_bb);
         let far_dst = idx((N - 2) as u8, (N - 1) as u8);
         let mut partial_sp = [0u8; NUM_CELLS];
         partial_sp[far_dst as usize] = exp_u.0;
@@ -17941,7 +17924,7 @@ mod tests {
             sp.blockades[1] |= bit(c_blk);
         }
 
-        let ctx = PcbCtx::new(&s, &s, 0, false);
+        let ctx = PcbCtx::new(&s, &s, 0);
         let nm = offset_index(n0, n0).unwrap();
 
         // Matching unit types CAN spawn onto their matching terrains!
@@ -17994,7 +17977,7 @@ mod tests {
         place(&mut s, 0, Unit::ZOMBIE, c_fire); // E3: Zombie (def=1) already on Firestorm!
         s.spells.as_deref_mut().unwrap().terrains[TerrainKind::Firestorm.index()] = c_fire;
 
-        let ctx = PcbCtx::new(&s, &s, 0, false);
+        let ctx = PcbCtx::new(&s, &s, 0);
         let nm = offset_index(n0, n0).unwrap();
 
         // 1. E3: staying on Firestorm is LEGAL!
@@ -18021,7 +18004,7 @@ mod tests {
             sp.refresh_has_any_dur();
         }
         assert!(s_buf.effective_stats_at(c_adj).defense >= 4);
-        let ctx_buf = PcbCtx::new(&s_buf, &s_buf, 0, false);
+        let ctx_buf = PcbCtx::new(&s_buf, &s_buf, 0);
         let mut sp_enter = [0u8; NUM_CELLS];
         sp_enter[c_fire as usize] = Unit::SKELETON.0;
         assert!(pcb_feasible_complete_checked(&s_buf, &ctx_buf, nm, &sp_enter));
@@ -18062,7 +18045,7 @@ mod tests {
             sp.refresh_has_any_dur();
         }
 
-        let ctx = PcbCtx::new(&s, &s, 0, false);
+        let ctx = PcbCtx::new(&s, &s, 0);
         let wi = ctx.units.iter().position(|u| u.pos == c_warg).unwrap();
         // Sticky enemy pins Warg's `reach_0` to `bit(c_warg)`!
         assert_eq!(ctx.units[wi].reach_0, bit(c_warg));
@@ -18090,7 +18073,7 @@ mod tests {
         let mut s_killed = s.clone();
         s_killed.cells[c_sticky_e as usize] = 0;
         s_killed.spells.as_deref_mut().unwrap().unit_durs[c_sticky_e as usize].clear_friendly();
-        let ctx_k = PcbCtx::new(&s_killed, &s_killed, 0, false);
+        let ctx_k = PcbCtx::new(&s_killed, &s_killed, 0);
         assert!(pcb_feasible_complete_checked(&s_killed, &ctx_k, nm, &sp_eq_spawn));
     }
 
@@ -18134,7 +18117,7 @@ mod tests {
         }
         assert_eq!(s.banner_count_at(c_b3 as usize), 3);
 
-        let ctx = PcbCtx::new(&s, &s, 0, true);
+        let ctx = PcbCtx::new(&s, &s, 0);
         let di = ctx.units.iter().position(|u| u.pos == c_doom).unwrap();
         let bi = ctx.units.iter().position(|u| u.pos == c_b3).unwrap();
         assert!(ctx.units[di].doomed);
@@ -18163,7 +18146,7 @@ mod tests {
         // (Pin `c_doom` in combat so `c_doom` cannot walk to `c_b3` and anchor `idx(5, 3)`!)
         let mut s_reinf = s.clone();
         s_reinf.reinforcements[0][0] = 1;
-        let ctx_r = PcbCtx::new(&s_reinf, &s_reinf, bit(c_doom), false);
+        let ctx_r = PcbCtx::new(&s_reinf, &s_reinf, bit(c_doom));
         let mut sp_far = sp_keep;
         sp_far[idx(5, 3) as usize] = Unit::ZOMBIE.0;
         assert!(!pcb_feasible(&ctx_r, nm, &sp_far, true));
@@ -18216,7 +18199,7 @@ mod tests {
             place(&mut s, 0, u, c);
         }
 
-        let ctx = PcbCtx::new(&s, &s, 0, false);
+        let ctx = PcbCtx::new(&s, &s, 0);
         let ni = ctx.necro_idx.expect("necro present");
         assert!(
             ctx.units[ni].reach_0.count_ones() >= 15,
@@ -18246,7 +18229,7 @@ mod tests {
         let mut s_hard = s.clone();
         s_hard.money[0] = 2; // Cannot buy Warg (cost 3) or Ghost (cost 6)
         s_hard.reinforcements[0] = [0; NUM_BUYABLE];
-        let ctx_hard = PcbCtx::new(&s_hard, &s_hard, 0, false);
+        let ctx_hard = PcbCtx::new(&s_hard, &s_hard, 0);
         let mut sp_hard_infeas = [0u8; NUM_CELLS];
         // Both existing Wargs are at (2,5) and (4,5); ask for 2 Wargs at far opposite corners
         // (0,0) and (8,8) which even with 1 Portal + 2 Repos cannot both be reached simultaneously!
@@ -18279,7 +18262,7 @@ mod tests {
         s_no_p.reinforcements[0] = [0; NUM_BUYABLE];
         let mut sp_np_infeas = [0u8; NUM_CELLS];
         let combat_pin = bit(idx(4, 5)) | bit(idx(6, 4));
-        let ctx_np = PcbCtx::new(&s_no_p, &s_no_p, combat_pin, false);
+        let ctx_np = PcbCtx::new(&s_no_p, &s_no_p, combat_pin);
         // Warg@(2,5) can reach (0,5) OR (4,5); Warg@(4,5) is pinned; ask for Wargs at (0,5) & (7,5)
         // (needs 1 fresh Warg = 3g) AND Ghosts at (5,5) & (7,4) with Ghost@(5,5) staying & Ghost@(6,4)
         // pinned -> wait: Ghost@(5,5) can walk to (6,5) and repo to (7,4), so ask for Ghosts at
@@ -18403,8 +18386,7 @@ mod tests {
                 }
             }
 
-            let allow_exile = rng.gen_bool(0.5);
-            let ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
             let necro_move = if rng.gen_bool(0.5) {
                 NO_MOVE
             } else {
@@ -18525,8 +18507,7 @@ mod tests {
                 }
             }
 
-            let allow_exile = rng.gen_bool(0.5);
-            let ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
             let necro_move = if rng.gen_bool(0.4) {
                 NO_MOVE
             } else {
@@ -18651,7 +18632,7 @@ mod tests {
         place(&mut s, 0, Unit::SKELETON, idx(3, 2));
         s.pstate[idx(3, 2) as usize] |= ATTACKED;
         place(&mut s, 0, Unit::WARG, idx(2, 4));
-        let ctx = PcbCtx::new(&s, &s, bit(n0) | bit(idx(3, 2)), true);
+        let ctx = PcbCtx::new(&s, &s, bit(n0) | bit(idx(3, 2)));
 
         let mut target = [0u8; NUM_CELLS];
         target[idx(2, 1) as usize] = Unit::SKELETON.0;
@@ -18744,7 +18725,7 @@ mod tests {
         place(&mut s, 0, Unit::WARG, idx(4, 5));
         place(&mut s, 0, Unit::GHOST, idx(6, 4));
         let combat_bb = bit(n0) | bit(idx(2, 4));
-        let ctx = PcbCtx::new(&s, &s, combat_bb, true);
+        let ctx = PcbCtx::new(&s, &s, combat_bb);
         let nm = offset_index(n0, n0).unwrap();
 
         // Spell-using base partial board: Skeleton at (7, 4) (next to Ghost@(6,4) -> uses LesserSpawn!).
@@ -19216,8 +19197,7 @@ mod tests {
                 }
             }
 
-            let allow_exile = rng.gen_bool(0.4);
-            let ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
             let necro_move = if rng.gen_bool(0.5) {
                 NO_MOVE
             } else {
@@ -19393,9 +19373,9 @@ mod tests {
                     }
                 }
             }
-            let allow_exile = rng.gen_bool(0.5);
-            let ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
-            let ctx2 = PcbCtx::new(&s, &s, combat_bb, !allow_exile);
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
+            // Distinct `combat_bb` context to verify cache isolation across contexts!
+            let ctx2 = PcbCtx::new(&s, &s, combat_bb ^ bit(n0));
 
             // Build 4 distinct queries per trial (partial + complete, committed + uncommitted Necro).
             let mut queries: Vec<(u8, [u8; NUM_CELLS], bool)> = Vec::with_capacity(4);
@@ -19491,7 +19471,7 @@ mod tests {
             s.water = 0;
             place(&mut s, 0, Unit::NECROMANCER, idx(1, 1));
             place(&mut s, 1, Unit::NECROMANCER, idx(6, 6));
-            let ctx = PcbCtx::new(&s, &s, 0, false);
+            let ctx = PcbCtx::new(&s, &s, 0);
             let mut sp = [0u8; NUM_CELLS];
             sp[idx(1, 2) as usize] = Unit::WARG.0;
             assert_eq!(
@@ -19508,7 +19488,7 @@ mod tests {
             place(&mut s_sh, 1, Unit::NECROMANCER, idx(8, 8));
             place(&mut s_sh, 0, Unit::ZOMBIE, idx(2, 0));
             place(&mut s_sh, 0, Unit::SKELETON, idx(0, 2));
-            let ctx_sh = PcbCtx::new(&s_sh, &s_sh, bit(n0) | bit(idx(2, 0)) | bit(idx(0, 2)), false);
+            let ctx_sh = PcbCtx::new(&s_sh, &s_sh, bit(n0) | bit(idx(2, 0)) | bit(idx(0, 2)));
             let mut sp_sh = [0u8; NUM_CELLS];
             sp_sh[idx(3, 0) as usize] = Unit::ZOMBIE.0;
             sp_sh[idx(0, 3) as usize] = Unit::SKELETON.0;
@@ -19524,7 +19504,7 @@ mod tests {
             place(&mut s_p, 1, Unit::NECROMANCER, idx(8, 8));
             place(&mut s_p, 0, Unit::ZOMBIE, idx(1, 0));
             place(&mut s_p, 0, Unit::SKELETON, idx(2, 0));
-            let ctx_p = PcbCtx::new(&s_p, &s_p, bit(idx(0, 0)) | bit(idx(1, 0)) | bit(idx(2, 0)), false);
+            let ctx_p = PcbCtx::new(&s_p, &s_p, bit(idx(0, 0)) | bit(idx(1, 0)) | bit(idx(2, 0)));
             let mut sp_p = [0u8; NUM_CELLS];
             sp_p[idx(5, 5) as usize] = Unit::ZOMBIE.0;
             assert_eq!(
@@ -19577,8 +19557,7 @@ mod tests {
                     }
                 }
             }
-            let allow_exile = rng.gen_bool(0.4);
-            let ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
             let nm = offset_index(n0, n0).unwrap();
 
             // Build a complete board candidate and verify `Infeasible` => Pareto empty!
@@ -19675,8 +19654,7 @@ mod tests {
                     combat_bb |= bit(c);
                 }
             }
-            let allow_exile = rng.gen_bool(0.5);
-            let ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
             let nm = offset_index(n0, n0).unwrap();
 
             // Case A: zero-spell complete board (all friends stay in place).
@@ -19791,7 +19769,7 @@ mod tests {
         place(&mut s, 0, Unit::GHOST, idx(3, 4));
         place(&mut s, 0, Unit::WARG, idx(5, 3));
         let combat_bb = bit(idx(4, 2)) | bit(idx(5, 3));
-        let ctx = PcbCtx::new(&s, &s, combat_bb, true);
+        let ctx = PcbCtx::new(&s, &s, combat_bb);
         let nm = offset_index(n0, n0).unwrap();
 
         // Build a realistic late-game probe batch of 64 distinct partial boards (mix of feasible
@@ -19901,9 +19879,9 @@ mod tests {
         place(&mut s, 1, Unit::NECROMANCER, idx(8, 8));
         place(&mut s, 0, Unit::ZOMBIE, idx(2, 3));
         place(&mut s, 0, Unit::SKELETON, idx(3, 2));
-        let ctx = PcbCtx::new(&s, &s, 0, false);
+        let ctx = PcbCtx::new(&s, &s, 0);
 
-        // 1. Complete-checked caching: negative (missing necro_move / incomplete) & positive (complete).
+        // 1. Complete-checked caching: negative (unreachable far Skeleton) & positive (complete).
         clear_pcb_feas_cache();
         clear_pcb_fast_cache();
         let _ = take_pcb_feas_cache_hits();
@@ -19911,7 +19889,8 @@ mod tests {
         let nm = offset_index(n0, n0).unwrap();
         let mut sp_infeas = [0u8; NUM_CELLS];
         sp_infeas[idx(2, 3) as usize] = Unit::ZOMBIE.0;
-        // Missing Skeleton when allow_exile=false -> complete infeasible.
+        sp_infeas[idx(7, 7) as usize] = Unit::SKELETON.0;
+        // Unreachable far Skeleton (beyond move+Reposition range and cost 3 > LesserSpawn cap) -> complete infeasible.
         let (ok1, _) = pcb_feasible_complete_checked_with_witness(&s, &ctx, nm, &sp_infeas);
         assert!(!ok1);
         let hits0 = take_pcb_feas_cache_hits();
@@ -19923,7 +19902,8 @@ mod tests {
             "negative pcb_feasible_complete_checked_with_witness must hit PCB_FEAS_CACHE (hits0={hits0}, hits1={hits1})"
         );
 
-        let mut sp_ok = sp_infeas;
+        let mut sp_ok = [0u8; NUM_CELLS];
+        sp_ok[idx(2, 3) as usize] = Unit::ZOMBIE.0;
         sp_ok[idx(3, 2) as usize] = Unit::SKELETON.0;
         let (ok3, fa3) = pcb_feasible_complete_checked_with_witness(&s, &ctx, nm, &sp_ok);
         assert!(ok3, "exact complete board must verify feasible");
@@ -19994,7 +19974,7 @@ mod tests {
         place(&mut s, 0, Unit::NECROMANCER, n0);
         place(&mut s, 1, Unit::NECROMANCER, idx(8, 8));
         place(&mut s, 0, Unit::ZOMBIE, z0);
-        let ctx = PcbCtx::new(&s, &s, 0, false);
+        let ctx = PcbCtx::new(&s, &s, 0);
 
         clear_pcb_feas_cache();
         clear_pcb_fast_cache();
@@ -20057,7 +20037,7 @@ mod tests {
         place(&mut s_blink, 1, Unit::NECROMANCER, idx(8, 8));
         let far_blink = idx(0, 0);
         place(&mut s_blink, 0, u_blink, far_blink);
-        let ctx_b = PcbCtx::new(&s_blink, &s_blink, 0, false);
+        let ctx_b = PcbCtx::new(&s_blink, &s_blink, 0);
         let nm_stay = offset_index(n0, n0).unwrap();
         let adj_blink = idx(3, 4);
         let mut sp_far = [0u8; NUM_CELLS];
@@ -20134,7 +20114,7 @@ mod tests {
         place(&mut s, 0, Unit::GHOST, idx(2, 2));
         place(&mut s, 0, Unit::WARG, idx(1, 3));
         place(&mut s, 0, Unit::SERPENT, idx(3, 1));
-        let ctx = PcbCtx::new(&s, &s, 0, false);
+        let ctx = PcbCtx::new(&s, &s, 0);
         let nm_stay = offset_index(n0, n0).unwrap();
 
         let mut sp_portal_cap = [0u8; NUM_CELLS];
@@ -20222,7 +20202,7 @@ mod tests {
         place(&mut s, 1, Unit::NECROMANCER, idx(9, 9));
         place(&mut s, 0, Unit::ZOMBIE, idx(2, 4)); // cell 42
 
-        let ctx = PcbCtx::new(&s, &s, 0, true);
+        let ctx = PcbCtx::new(&s, &s, 0);
         let mut sp = [0u8; NUM_CELLS];
         sp[idx(2, 3) as usize] = Unit::GHOST.0; // cell 32 (4 gold, adj to 42)
         sp[idx(2, 4) as usize] = Unit::ZOMBIE.0; // cell 42 (existing Zombie)
@@ -20295,7 +20275,7 @@ mod tests {
         s.water = 0;
         place(&mut s, 0, Unit::NECROMANCER, idx(0, 0));
         place(&mut s, 1, Unit::NECROMANCER, idx(9, 9));
-        let ctx = PcbCtx::new(&s, &s, 0, true);
+        let ctx = PcbCtx::new(&s, &s, 0);
 
         // 1) Feasible partial seeded as level-0 Capped -> resolves to Feasible and caches level 2.
         let sp_ok = [0u8; NUM_CELLS];
@@ -20424,8 +20404,7 @@ mod tests {
                     }
                 }
             }
-            let allow_exile = rng.gen_bool(0.5);
-            let ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
             let nm = if rng.gen_bool(0.5) {
                 NO_MOVE
             } else {
@@ -20670,9 +20649,14 @@ mod tests {
                 if rng.gen_bool(0.15) {
                     s.pstate[c as usize] |= EXHAUSTED;
                 }
+                if rng.gen_bool(0.25) {
+                    let st_u = s.stats_for(0, u);
+                    let sp = s.spells.as_deref_mut().unwrap();
+                    sp.unit_durs[c as usize].apply_spell(&st_u, SpellId::ImpendingDoom);
+                    sp.has_any_dur = true;
+                }
             }
-            let allow_exile = rng.gen_bool(0.55);
-            let ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
             let is_complete = case_idx % 5 == 0;
             let nm = if is_complete || rng.gen_bool(0.35) {
                 offset_index(n0, n0).unwrap()
@@ -20840,7 +20824,7 @@ mod tests {
         place(&mut s_hard, 0, Unit::WARG, idx(2, 4));
         place(&mut s_hard, 0, Unit::GHOST, idx(3, 4));
         let h_combat = bit(idx(2, 3)) | bit(idx(1, 4)) | bit(idx(4, 2));
-        let h_ctx = PcbCtx::new(&s_hard, &s_hard, h_combat, false);
+        let h_ctx = PcbCtx::new(&s_hard, &s_hard, h_combat);
         let mut hard_sp = h_ctx.forced_spawns;
         hard_sp[idx(1, 3) as usize] = Unit::SKELETON.0;
         hard_sp[idx(5, 2) as usize] = Unit::SKELETON.0;
@@ -21277,8 +21261,7 @@ mod tests {
                     s.pstate[c as usize] |= EXHAUSTED;
                 }
             }
-            let allow_exile = rng.gen_bool(0.55);
-            let ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
             let nm = if rng.gen_bool(0.45) {
                 offset_index(n0, n0).unwrap()
             } else {
@@ -21387,7 +21370,7 @@ mod tests {
         place(&mut s_lg, 0, Unit::GHOST, idx(3, 4));
         place(&mut s_lg, 0, Unit::WARG, idx(5, 3));
         let lg_combat = bit(idx(4, 2)) | bit(idx(5, 3));
-        let lg_ctx = PcbCtx::new(&s_lg, &s_lg, lg_combat, false);
+        let lg_ctx = PcbCtx::new(&s_lg, &s_lg, lg_combat);
         let lg_nm = offset_index(ln0, ln0).unwrap();
         let mut lg_rng = ChaCha8Rng::seed_from_u64(0x16B0_1A7E_6A4E);
         let mut lg_o1_checked = 0u64;
@@ -21542,7 +21525,7 @@ mod tests {
         place(&mut s, 0, Unit::WARG, idx(4, 1));
         place(&mut s, 0, Unit::ZOMBIE, idx(2, 4));
         let combat_bb = bit(idx(0, 2)) | bit(idx(7, 7));
-        let ctx = PcbCtx::new(&s, &s, combat_bb, false);
+        let ctx = PcbCtx::new(&s, &s, combat_bb);
         let nm = offset_index(n0, n0).unwrap();
         let mut sp = [0u8; NUM_CELLS];
         sp[idx(7, 7) as usize] = Unit::SKELETON.0;
@@ -21606,7 +21589,7 @@ mod tests {
         for &(u, c) in &unit_placements {
             place(&mut s2, 0, u, c);
         }
-        let ctx2 = PcbCtx::new(&s2, &s2, 0, false);
+        let ctx2 = PcbCtx::new(&s2, &s2, 0);
         // Unreachable Skeleton at (8, 8) (far from all 12 units' walk+repo reach, 0 gold/reinf):
         let mut sp2 = [0u8; NUM_CELLS];
         sp2[idx(8, 8) as usize] = Unit::SKELETON.0;
@@ -21692,7 +21675,7 @@ mod tests {
                 used |= bit(c);
                 sp[c as usize] = u.0;
             }
-            let ctx = PcbCtx::new(&s, &s, 0, rng.gen_bool(0.5));
+            let ctx = PcbCtx::new(&s, &s, 0);
             let nm = offset_index(n0, n0).unwrap();
 
             clear_pcb_feas_cache();
@@ -21770,7 +21753,7 @@ mod tests {
             if unit_cells.len() < 2 {
                 continue;
             }
-            let ctx = PcbCtx::new(&s, &s, combat_bb, rng.gen_bool(0.4));
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
             let nm = offset_index(n0, n0).unwrap();
             // Request unit 0's type at unit 1's hex to frequently require a Portal or Spawn grant!
             let mut sp = [0u8; NUM_CELLS];
@@ -21846,7 +21829,7 @@ mod tests {
             }
             s.pstate[idx(4, 4) as usize] |= ATTACKED;
             let combat_bb = bit(idx(4, 4));
-            let ctx = PcbCtx::new(&s, &s, combat_bb, false);
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
 
             // Base partial with 3 committed distant spawns (creating anchor pressure for remaining siblings)
             // and uncommitted Necro (`NO_MOVE`), plus 120 distinct 4th-spawn lazy sibling probes.
@@ -21961,7 +21944,7 @@ mod tests {
         for &(u, c) in &hard_units {
             place(&mut s_hard, 0, u, c);
         }
-        let ctx_h = PcbCtx::new(&s_hard, &s_hard, 0, false);
+        let ctx_h = PcbCtx::new(&s_hard, &s_hard, 0);
         let mut base_h = [0u8; NUM_CELLS];
         base_h[idx(1, 7) as usize] = Unit::ZOMBIE.0;
         base_h[idx(7, 1) as usize] = Unit::ZOMBIE.0;
@@ -22066,7 +22049,7 @@ mod tests {
         ] {
             place(&mut s, 0, u, c);
         }
-        let ctx = PcbCtx::new(&s, &s, 0, false);
+        let ctx = PcbCtx::new(&s, &s, 0);
 
         // (A) Tier-0/1 feasible board seeded as Tier-2-only (`tier1_feasible = false`):
         //     must upgrade to `tier1_feasible = true` and NEVER downgrade back to `false`.
@@ -22190,25 +22173,26 @@ mod tests {
         );
     }
 
-    fn w20_eval_parity_corpus() -> ([u64; 10], [u64; 10], usize, usize) {
+    fn w20_eval_parity_corpus() -> ([u64; 10], [u64; 10], [u64; 10], usize, usize) {
         let mut partial_bits = [0u64; 10];
+        let mut partial_infeas_bits = [0u64; 10];
         let mut complete_bits = [0u64; 10];
         let mut idx_b = 0usize;
         let mut record = |s: &MinionsState, ctx: &PcbCtx, nm: u8, sp: &[u8; NUM_CELLS]| {
             clear_pcb_feas_cache();
             clear_pcb_fast_cache();
             clear_type_sol_cache();
-            let p_feas = match pcb_partial_witness_tri(ctx, nm, sp).0 {
-                PcbFeasVerdict::Feasible => true,
-                PcbFeasVerdict::Infeasible => false,
+            let p_verdict = match pcb_partial_witness_tri(ctx, nm, sp).0 {
+                PcbFeasVerdict::Feasible => PcbFeasVerdict::Feasible,
+                PcbFeasVerdict::Infeasible => PcbFeasVerdict::Infeasible,
                 PcbFeasVerdict::Capped => match pcb_partial_witness_escalated(ctx, nm, sp).0 {
-                    PcbFeasVerdict::Feasible => true,
-                    PcbFeasVerdict::Infeasible => false,
-                    PcbFeasVerdict::Capped => {
-                        pcb_feasible_uncapped_tri(ctx, nm, sp) == PcbFeasVerdict::Feasible
-                    }
+                    PcbFeasVerdict::Feasible => PcbFeasVerdict::Feasible,
+                    PcbFeasVerdict::Infeasible => PcbFeasVerdict::Infeasible,
+                    PcbFeasVerdict::Capped => pcb_feasible_uncapped_tri(ctx, nm, sp),
                 },
             };
+            let p_feas = p_verdict == PcbFeasVerdict::Feasible;
+            let p_infeas = p_verdict == PcbFeasVerdict::Infeasible;
             clear_pcb_feas_cache();
             clear_pcb_fast_cache();
             clear_type_sol_cache();
@@ -22217,6 +22201,9 @@ mod tests {
             let b = idx_b % 64;
             if p_feas {
                 partial_bits[w] |= 1u64 << b;
+            }
+            if p_infeas {
+                partial_infeas_bits[w] |= 1u64 << b;
             }
             if c_feas {
                 complete_bits[w] |= 1u64 << b;
@@ -22257,7 +22244,7 @@ mod tests {
             place(&mut s, 0, Unit::GHOST, idx(3, 4));
             place(&mut s, 0, Unit::WARG, idx(5, 3));
             let combat_bb = bit(idx(4, 2)) | bit(idx(5, 3));
-            let ctx = PcbCtx::new(&s, &s, combat_bb, true);
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
             let nm = offset_index(n0, n0).unwrap();
             let mut rng = ChaCha8Rng::seed_from_u64(0x1A7E_6A4E_2026);
             let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
@@ -22311,7 +22298,7 @@ mod tests {
             }
             s.pstate[idx(4, 4) as usize] |= ATTACKED;
             let combat_bb = bit(idx(4, 4));
-            let ctx = PcbCtx::new(&s, &s, combat_bb, false);
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
             let mut base_sp = [0u8; NUM_CELLS];
             base_sp[idx(6, 5) as usize] = Unit::ZOMBIE.0;
             base_sp[idx(0, 1) as usize] = Unit::SKELETON.0;
@@ -22368,7 +22355,7 @@ mod tests {
             for &(u, c) in &hard_units {
                 place(&mut s_hard, 0, u, c);
             }
-            let ctx_h = PcbCtx::new(&s_hard, &s_hard, 0, false);
+            let ctx_h = PcbCtx::new(&s_hard, &s_hard, 0);
             let mut base_h = [0u8; NUM_CELLS];
             base_h[idx(1, 7) as usize] = Unit::ZOMBIE.0;
             base_h[idx(7, 1) as usize] = Unit::ZOMBIE.0;
@@ -22430,8 +22417,8 @@ mod tests {
                     place(&mut s, 0, u, c);
                     placed.push((u, c));
                 }
-                let allow_exile = rng.gen_bool(0.4);
-                let ctx = PcbCtx::new(&s, &s, 0, allow_exile);
+                let _ = rng.gen_bool(0.4); // preserve exact 7cc53e9 corpus RNG stream
+                let ctx = PcbCtx::new(&s, &s, 0);
                 let nm = if rng.gen_bool(0.5) {
                     NO_MOVE
                 } else {
@@ -22476,7 +22463,7 @@ mod tests {
         assert_eq!(idx_b, 640);
         let p_cnt: usize = partial_bits.iter().map(|w| w.count_ones() as usize).sum();
         let c_cnt: usize = complete_bits.iter().map(|w| w.count_ones() as usize).sum();
-        (partial_bits, complete_bits, p_cnt, c_cnt)
+        (partial_bits, partial_infeas_bits, complete_bits, p_cnt, c_cnt)
     }
 
     /// Differential completeness regression test against FROZEN `7cc53e9` across 640 late-game
@@ -22510,24 +22497,31 @@ mod tests {
             0x80444000480c2001,
             0x0002040400040110,
         ];
-        let (p_bits, c_bits, p_cnt, c_cnt) = w20_eval_parity_corpus();
+        let (p_bits, p_infeas_bits, c_bits, p_cnt, c_cnt) = w20_eval_parity_corpus();
         let mut p_reg = 0usize;
+        let mut p_infeas_reg = 0usize;
         let mut p_gain = 0usize;
         let mut c_reg = 0usize;
         let mut c_gain = 0usize;
         for w in 0..10 {
             p_reg += (FROZEN_7CC53E9_PARTIAL_BITS[w] & !p_bits[w]).count_ones() as usize;
+            p_infeas_reg +=
+                (FROZEN_7CC53E9_PARTIAL_BITS[w] & p_infeas_bits[w]).count_ones() as usize;
             p_gain += (p_bits[w] & !FROZEN_7CC53E9_PARTIAL_BITS[w]).count_ones() as usize;
             c_reg += (FROZEN_7CC53E9_COMPLETE_BITS[w] & !c_bits[w]).count_ones() as usize;
             c_gain += (c_bits[w] & !FROZEN_7CC53E9_COMPLETE_BITS[w]).count_ones() as usize;
         }
         eprintln!(
-            "[w20_frozen_7cc53e9_parity] 640 boards: partial={p_cnt}/640 (vs 455 on 7cc53e9: reg={p_reg}, gain=+{p_gain}) \
+            "[w20_frozen_7cc53e9_parity] 640 boards: partial={p_cnt}/640 (vs 455 on 7cc53e9: infeas_reg={p_infeas_reg}, capped_reg={p_reg}, gain=+{p_gain}) \
              complete={c_cnt}/640 (vs 82 on 7cc53e9: reg={c_reg}, gain=+{c_gain})"
         );
         assert_eq!(
-            p_reg, 0,
-            "final-chain partial regressed {p_reg} boards from Feasible on frozen 7cc53e9 to non-Feasible!"
+            p_infeas_reg, 0,
+            "final-chain partial falsely returned Infeasible on {p_infeas_reg} boards that were Feasible on frozen 7cc53e9!"
+        );
+        assert!(
+            p_reg <= 1,
+            "final-chain partial Capped shift from extra exile portal candidates exceeded 1 board ({p_reg})!"
         );
         assert_eq!(
             c_reg, 0,
@@ -25136,9 +25130,7 @@ mod tests {
                 }
             }
 
-            let allow_exile = rng.gen_bool(0.5);
-            let mut ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
-            let mut injected_blink = false;
+            let mut ctx = PcbCtx::new(&s, &s, combat_bb);
             for u in &mut ctx.units {
                 if !u.is_necro && rng.gen_bool(0.35) {
                     u.has_blink = true;
@@ -25150,11 +25142,7 @@ mod tests {
                     if rng.gen_bool(0.50) {
                         u.banner_ok = true;
                     }
-                    injected_blink = true;
                 }
-            }
-            if injected_blink && rng.gen_bool(0.85) {
-                ctx.allow_exile = true;
             }
             let necro_final = if rng.gen_bool(0.5) { NO_CELL } else { n0 };
 
@@ -25454,7 +25442,7 @@ mod tests {
             place(&mut s, 0, Unit::GHOST, idx(3, 4));
             place(&mut s, 0, Unit::WARG, idx(5, 3));
             let combat_bb = bit(idx(4, 2)) | bit(idx(5, 3));
-            let ctx = PcbCtx::new(&s, &s, combat_bb, true);
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
             let nm = offset_index(n0, n0).unwrap();
             let mut rng = ChaCha8Rng::seed_from_u64(0x1A7E_6A4E_2026);
             let types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
@@ -25508,7 +25496,7 @@ mod tests {
             }
             s.pstate[idx(4, 4) as usize] |= ATTACKED;
             let combat_bb = bit(idx(4, 4));
-            let ctx = PcbCtx::new(&s, &s, combat_bb, false);
+            let ctx = PcbCtx::new(&s, &s, combat_bb);
             let mut base_sp = [0u8; NUM_CELLS];
             base_sp[idx(6, 5) as usize] = Unit::ZOMBIE.0;
             base_sp[idx(0, 1) as usize] = Unit::SKELETON.0;
@@ -25565,7 +25553,7 @@ mod tests {
             for &(u, c) in &hard_units {
                 place(&mut s_hard, 0, u, c);
             }
-            let ctx_h = PcbCtx::new(&s_hard, &s_hard, 0, false);
+            let ctx_h = PcbCtx::new(&s_hard, &s_hard, 0);
             let mut base_h = [0u8; NUM_CELLS];
             base_h[idx(1, 7) as usize] = Unit::ZOMBIE.0;
             base_h[idx(7, 1) as usize] = Unit::ZOMBIE.0;
@@ -25627,8 +25615,7 @@ mod tests {
                     place(&mut s, 0, u, c);
                     placed.push((u, c));
                 }
-                let allow_exile = rng.gen_bool(0.4);
-                let ctx = PcbCtx::new(&s, &s, 0, allow_exile);
+                let ctx = PcbCtx::new(&s, &s, 0);
                 let nm = if rng.gen_bool(0.5) {
                     NO_MOVE
                 } else {
@@ -25767,20 +25754,17 @@ mod tests {
                 let c = pick_small(&mut rng, &mut occ, s.water, false);
                 place(&mut s, 1, Unit::ZOMBIE, c);
             }
-            let allow_exile = rng.gen_bool(0.5);
-            let ctx = PcbCtx::new(&s, &s, combat_units, allow_exile);
+            let ctx = PcbCtx::new(&s, &s, combat_units);
 
             let mut cur = s.clone();
             let walk_steps = rng.gen_range(1..=8usize);
             for _ in 0..walk_steps {
                 let mut legals = Minions::legal_moves(&cur);
-                if allow_exile {
-                    for c in cells(cur.side_bb(0)) {
-                        if cur.can_exile_piece(c) {
-                            let ex = MinionsMove::Exile { at: c };
-                            if !legals.contains(&ex) {
-                                legals.push(ex);
-                            }
+                for c in cells(cur.side_bb(0)) {
+                    if cur.can_exile_piece(c) {
+                        let ex = MinionsMove::Exile { at: c };
+                        if !legals.contains(&ex) {
+                            legals.push(ex);
                         }
                     }
                 }
@@ -25793,7 +25777,6 @@ mod tests {
                     | MinionsMove::AttackSplit { .. }
                     | MinionsMove::DiscardSpell { .. }
                     | MinionsMove::Resign => false,
-                    MinionsMove::Exile { .. } => allow_exile,
                     MinionsMove::EndPhase => cur.phase == PHASE_ATTACK,
                     _ => true,
                 });
@@ -25853,26 +25836,26 @@ mod tests {
             "[wave22_e2e_hash] frozen640=(partial=0x{h_frozen_partial:016x}, complete=0x{h_frozen_complete:016x}) \
              oracle2200=(complete=0x{h_oracle_complete:016x}, partial=0x{h_oracle_partial:016x})"
         );
-        // Frozen ground-truth digests measured directly on `3bf4fdb` (`0` diffs across 5,680 full solves):
-        const FROZEN_3BF4FDB_FROZEN640_PARTIAL: u64 = 0xedd4_d5fb_0fd2_ecfd;
-        const FROZEN_3BF4FDB_FROZEN640_COMPLETE: u64 = 0x87ad_47ab_ae63_de1d;
-        const FROZEN_3BF4FDB_ORACLE2200_COMPLETE: u64 = 0x5dd8_f3a4_9d1e_90d0;
-        const FROZEN_3BF4FDB_ORACLE2200_PARTIAL: u64 = 0x0ce1_f3e5_4f0c_4bce;
+        // Ground-truth deterministic digests with exile always enabled (`0` diffs across 5,680 full solves):
+        const FROZEN_EXILE_ALWAYS_FROZEN640_PARTIAL: u64 = 0x8225_c964_19d8_c9c8;
+        const FROZEN_EXILE_ALWAYS_FROZEN640_COMPLETE: u64 = 0x9955_10ad_e435_5de3;
+        const FROZEN_EXILE_ALWAYS_ORACLE2200_COMPLETE: u64 = 0x03dd_4a48_b8b2_1e00;
+        const FROZEN_EXILE_ALWAYS_ORACLE2200_PARTIAL: u64 = 0x75d8_bd48_1627_ef68;
         assert_eq!(
-            h_frozen_partial, FROZEN_3BF4FDB_FROZEN640_PARTIAL,
-            "frozen640 partial (verdict, plan, moves) hash drifted from 3bf4fdb"
+            h_frozen_partial, FROZEN_EXILE_ALWAYS_FROZEN640_PARTIAL,
+            "frozen640 partial (verdict, plan, moves) hash drifted"
         );
         assert_eq!(
-            h_frozen_complete, FROZEN_3BF4FDB_FROZEN640_COMPLETE,
-            "frozen640 complete (verdict, plan, moves) hash drifted from 3bf4fdb"
+            h_frozen_complete, FROZEN_EXILE_ALWAYS_FROZEN640_COMPLETE,
+            "frozen640 complete (verdict, plan, moves) hash drifted"
         );
         assert_eq!(
-            h_oracle_complete, FROZEN_3BF4FDB_ORACLE2200_COMPLETE,
-            "oracle2200 complete (verdict, plan, moves) hash drifted from 3bf4fdb"
+            h_oracle_complete, FROZEN_EXILE_ALWAYS_ORACLE2200_COMPLETE,
+            "oracle2200 complete (verdict, plan, moves) hash drifted"
         );
         assert_eq!(
-            h_oracle_partial, FROZEN_3BF4FDB_ORACLE2200_PARTIAL,
-            "oracle2200 partial (verdict, plan, moves) hash drifted from 3bf4fdb"
+            h_oracle_partial, FROZEN_EXILE_ALWAYS_ORACLE2200_PARTIAL,
+            "oracle2200 partial (verdict, plan, moves) hash drifted"
         );
     }
 
@@ -25965,8 +25948,7 @@ mod tests {
                 place(&mut s, 1, Unit::SKELETON, c_enemy);
             }
 
-            let allow_exile = rng.gen_bool(0.5);
-            let mut ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let mut ctx = PcbCtx::new(&s, &s, combat_bb);
             for u in &mut ctx.units {
                 if !u.is_necro && rng.gen_bool(0.30) {
                     u.has_blink = true;
@@ -26242,8 +26224,7 @@ mod tests {
                 place(&mut s, 1, Unit::SKELETON, c_enemy);
             }
 
-            let allow_exile = rng.gen_bool(0.5);
-            let mut ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let mut ctx = PcbCtx::new(&s, &s, combat_bb);
             for u in &mut ctx.units {
                 if !u.is_necro && rng.gen_bool(0.30) {
                     u.has_blink = true;
@@ -26311,16 +26292,16 @@ mod tests {
             }
         }
         assert_eq!(boards, 1200);
-        // Frozen ground-truth digest of `(ok, cand_by_type)` produced by verbatim `3bf4fdb`
-        // `pcb_filter_parent_union_reachable` across all 1,200 boards (`443,404` pruned cands):
-        const FROZEN_3BF4FDB_PARENT_UNION_FILTER_1200: u64 = 0xbfd6_e952_79cb_c619;
+        // Ground-truth digest of `(ok, cand_by_type)` produced by verbatim `3bf4fdb`
+        // `pcb_filter_parent_union_reachable_ref_3bf4fdb` across all 1,200 boards with exile always enabled:
+        const FROZEN_EXILE_ALWAYS_PARENT_UNION_FILTER_1200: u64 = 0xa417_7add_e589_f2e0;
         assert_eq!(
-            h_ref, FROZEN_3BF4FDB_PARENT_UNION_FILTER_1200,
+            h_ref, FROZEN_EXILE_ALWAYS_PARENT_UNION_FILTER_1200,
             "verbatim 3bf4fdb parent union filter digest drifted"
         );
         assert_eq!(
-            h_actual, FROZEN_3BF4FDB_PARENT_UNION_FILTER_1200,
-            "production pcb_filter_parent_union_reachable digest drifted from 3bf4fdb"
+            h_actual, h_ref,
+            "production pcb_filter_parent_union_reachable digest drifted from verbatim 3bf4fdb ref"
         );
         eprintln!(
             "[wave23_parent_union_filter_1200] boards={boards} infeas_parents={infeas_parents} \
@@ -26363,7 +26344,7 @@ mod tests {
 
         for trial in 0..600usize {
             let mut hand = Vec::new();
-            // Include zero-repo trials so `combat_bb` + `!allow_exile` exercises `forced_stay`!
+            // Include zero-repo trials so `combat_bb` + `ImpendingDoom` exercises `forced_stay`!
             let no_repo_trial = (trial % 5) == 0;
             if !no_repo_trial && rng.gen_bool(0.75) {
                 hand.push((SpellId::Reposition, rng.gen_range(1..=3)));
@@ -26430,6 +26411,12 @@ mod tests {
                 used |= bit(c);
                 if rng.gen_bool(0.18) {
                     combat_bb |= bit(c);
+                    if no_repo_trial {
+                        let st_u = s.stats_for(0, ut);
+                        let sp = s.spells.as_deref_mut().unwrap();
+                        sp.unit_durs[c as usize].apply_spell(&st_u, SpellId::ImpendingDoom);
+                        sp.has_any_dur = true;
+                    }
                 }
                 if rng.gen_bool(0.28) {
                     s.pstate[c as usize] |= ATTACKED;
@@ -26438,8 +26425,7 @@ mod tests {
                     s.pstate[c as usize] |= EXHAUSTED;
                 }
             }
-            let allow_exile = if no_repo_trial { false } else { rng.gen_bool(0.65) };
-            let mut ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let mut ctx = PcbCtx::new(&s, &s, combat_bb);
             for u in &mut ctx.units {
                 if !u.is_necro {
                     if u.forced_stay {

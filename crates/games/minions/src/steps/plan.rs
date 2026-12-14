@@ -130,10 +130,8 @@ struct Budget {
     verified: u32,
     /// Total `verify` calls made so far in this query.
     verify_calls: u32,
-    /// Number of `construct_only_exile` fallbacks used so far in this query.
+    /// Number of `construct_only` fallbacks used so far in this query.
     legal_verifies: u32,
-    /// Whether non-necromancer friends may exile.
-    allow_exile: bool,
 }
 
 fn dest(spec: &TurnSpec, o: u8) -> u8 {
@@ -147,27 +145,21 @@ fn dest(spec: &TurnSpec, o: u8) -> u8 {
     }
 }
 
-pub(super) fn plan_realize(base: &MinionsState, spec: &TurnSpec, decided: Bb, fated: Bb) -> Plan {
-    plan_realize_scaled_exile(base, spec, decided, fated, 1, true)
-}
-
-pub(super) fn plan_realize_exile(
+pub(super) fn plan_realize(
     base: &MinionsState,
     spec: &TurnSpec,
     decided: Bb,
     fated: Bb,
-    allow_exile: bool,
 ) -> Plan {
-    plan_realize_scaled_exile(base, spec, decided, fated, 1, allow_exile)
+    plan_realize_scaled(base, spec, decided, fated, 1)
 }
 
-pub(super) fn plan_realize_scaled_exile(
+pub(super) fn plan_realize_scaled(
     base: &MinionsState,
     spec: &TurnSpec,
     decided: Bb,
     fated: Bb,
     scale: u32,
-    allow_exile: bool,
 ) -> Plan {
     // Wave 5 (`#1611 §4.3`, `#1620 M3`): delegate Wave-5 enemy trigger boards to `TurnSat`.
     if base.has_any_enemy_w5_trigger() {
@@ -214,7 +206,6 @@ pub(super) fn plan_realize_scaled_exile(
         verified: 0,
         verify_calls: 0,
         legal_verifies: 0,
-        allow_exile,
     };
 
     // Branch A: every declared fate happens, plus extra kills.
@@ -309,7 +300,7 @@ pub(super) fn plan_realize_scaled_exile(
                     });
                 }
             }
-            if let SatResult::Witness(w, order) = spell_combat_complete(base, &fixes, allow_exile) {
+            if let SatResult::Witness(w, order) = spell_combat_complete(base, &fixes) {
                 if sat_verify(base, &w, &order).is_ok() {
                     exact_cache_put(base, &w, &order);
                     return Plan::Found(w);
@@ -347,7 +338,7 @@ fn kill_sets(
     // (Optimistic: every candidate removable, since one kill can open the
     // way to another.)
     let open = extras.iter().fold(0, |m, &e| m | bit(e));
-    let atk_all = attackers_exile(base, spec, decided, 0, open, b.allow_exile);
+    let atk_all = attackers(base, spec, decided, 0, open);
     let unsummoner = atk_all
         .iter()
         .any(|&(c, _, _)| matches!(base.effective_stats_at(c).attack, Attack::Unsummon(_)));
@@ -451,17 +442,15 @@ fn placements(
     enemies: &[u8],
     b: &mut Budget,
 ) -> Option<TurnSpec> {
-    let atk = attackers_exile(base, spec, decided, 0, 0, b.allow_exile);
+    let atk = attackers(base, spec, decided, 0, 0);
     let mut targets = kill_targets(base, spec, &atk)?;
     let mut can_exile: u128 = 0;
-    if b.allow_exile {
-        for (ai, &(f, u, _)) in atk.iter().enumerate() {
-            if ai < 128
-                && !base.stats_for(base.side, u).necromancer
-                && (!has(decided_bb, f) || spec.moves[f as usize] == MOVE_EXILE)
-            {
-                can_exile |= 1u128 << ai;
-            }
+    for (ai, &(f, u, _)) in atk.iter().enumerate() {
+        if ai < 128
+            && !base.stats_for(base.side, u).necromancer
+            && (!has(decided_bb, f) || spec.moves[f as usize] == MOVE_EXILE)
+        {
+            can_exile |= 1u128 << ai;
         }
     }
     if !lethal_capacity(base, spec, &targets, &atk, can_exile) {
@@ -1068,7 +1057,7 @@ fn complete(
         }
         let has_displaced_non_ex = displaced2.iter().any(|&f| {
             base.piece_at(f)
-                .is_some_and(|(sd, u)| base.stats_for(sd, u).necromancer || !b.allow_exile)
+                .is_some_and(|(sd, u)| base.stats_for(sd, u).necromancer)
         });
         if has_displaced_non_ex {
             b.incomplete = true;
@@ -1167,7 +1156,7 @@ fn relocate(
             }
         }
     }
-    if b.allow_exile && !st.necromancer {
+    if !st.necromancer {
         w.moves[f as usize] = MOVE_EXILE;
         if let Some(done) = relocate(
             base,
@@ -1213,8 +1202,7 @@ fn verify(
     match known {
         FastCheck::Realized => return true,
         FastCheck::Impossible => {
-            let has_exile = b.allow_exile
-                && byte_mask(&w.moves, MOVE_EXILE, MOVE_EXILE) & side_bb(base, 0) != 0;
+            let has_exile = byte_mask(&w.moves, MOVE_EXILE, MOVE_EXILE) & side_bb(base, 0) != 0;
             if !has_exile || !legal_on() {
                 return false;
             }
@@ -1223,8 +1211,7 @@ fn verify(
                 return false;
             }
             b.legal_verifies += 1;
-            if let Some((wit, path)) = construct_only_exile(base, w, enemies, friends, b.allow_exile)
-            {
+            if let Some((wit, path)) = construct_only(base, w, enemies, friends) {
                 w.spells = wit.spells;
                 exact_cache_put(base, w, &path);
                 return true;
@@ -1236,7 +1223,7 @@ fn verify(
     let caps = plan_caps();
     if legal_on() {
         if b.verified < caps.verify_deep {
-            match legal_check_exile(base, w, enemies, friends, b.allow_exile) {
+            match legal_check(base, w, enemies, friends) {
                 Some(Ok((wit, path))) => {
                     w.spells = wit.spells;
                     exact_cache_put(base, w, &path);
@@ -1247,8 +1234,7 @@ fn verify(
             }
         } else if b.legal_verifies < VERIFY_LEGAL_CAP {
             b.legal_verifies += 1;
-            if let Some((wit, path)) = construct_only_exile(base, w, enemies, friends, b.allow_exile)
-            {
+            if let Some((wit, path)) = construct_only(base, w, enemies, friends) {
                 w.spells = wit.spells;
                 exact_cache_put(base, w, &path);
                 return true;
@@ -1266,14 +1252,7 @@ fn verify(
         caps.verify_shallow
     };
     b.verified += 1;
-    match exact_realize_no_dp_exile(
-        base,
-        w,
-        side_bb(base, 0),
-        side_bb(base, 1),
-        budget,
-        b.allow_exile,
-    ) {
+    match exact_realize_no_dp(base, w, side_bb(base, 0), side_bb(base, 1), budget) {
         Exact::Found(..) => true,
         Exact::Impossible => false,
         Exact::Unknown => {
@@ -1395,7 +1374,6 @@ pub(super) fn explain_miss(
         verified: 0,
         verify_calls: 0,
         legal_verifies: 0,
-        allow_exile: true,
     };
     let r = placements(base, &sp, &decided_list, decided, &friends, &enemies, &mut b);
     notes += &format!(

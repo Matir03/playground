@@ -90,7 +90,7 @@ use crate::spells::{
     SPELL_TURN_SPEC_BYTES, SPELL_TURN_SPEC_BYTES_W1, SPELL_TURN_SPEC_BYTES_W2, TERRAIN_OP_NATIVE,
     TERRAIN_OP_NORMALIZE, TERRAIN_OP_SPELL, TERRAIN_OP_TERRAFORM,
 };
-use crate::steps::{combat_core_masks, turn_actions_exile};
+use crate::steps::{combat_core_masks, turn_actions};
 use crate::terrain_solve::{
     apply_end_durations_and_settlement, terrain_op_to_move, verify_actions_legal,
     TerrainSolveGuard,
@@ -1413,7 +1413,7 @@ pub fn kernel(state: &MinionsState, a: &TurnSpec, b: &TurnSpec, sigma: f32) -> f
 /// makes `realize` commute with the rotation exactly.
 pub fn realize(state: &MinionsState, spec: &TurnSpec) -> Realized {
     if spec.spells.pcb_mode == 1 {
-        if let Ok(actions) = realize_pcb_turn(state, spec, true) {
+        if let Ok(actions) = realize_pcb_turn(state, spec) {
             let mut next = state.clone();
             for mv in &actions {
                 next = Minions::apply(&next, mv);
@@ -1913,13 +1913,12 @@ fn replay_sat_order(
 }
 
 /// Realize pure-unit (0-spell) combat via pure-Rust `direct_spell_dp::try_solve_direct` first
-/// (avoiding cold C++ `TurnSat::new_with_exile` builds on both feasible and refuted post-terrain
+/// (avoiding cold C++ `TurnSat::new` builds on both feasible and refuted post-terrain
 /// boards), falling back to cached incremental `pure_sat_complete` only on `EscalateToSat` and
-/// when `allow_cold_sat || has_cached_pure_sat(base, allow_exile)`.
+/// when `allow_cold_sat || has_cached_pure_sat(base)`.
 fn realize_combat_with_pure_sat(
     base: &MinionsState,
     spec: &TurnSpec,
-    allow_exile: bool,
     allow_cold_sat: bool,
 ) -> SatRealizeOutcome {
     let mut fixes: Vec<Fix> = Vec::new();
@@ -1959,7 +1958,7 @@ fn realize_combat_with_pure_sat(
         } else {
             base
         };
-        match try_solve_direct(pure_view, &fixes, allow_exile) {
+        match try_solve_direct(pure_view, &fixes) {
             DirectResult::Witness(w, order) => {
                 if sat_verify(base, &w, &order).is_ok() {
                     if let Some((s, acts)) = replay_sat_order(base, &order, None) {
@@ -1974,11 +1973,11 @@ fn realize_combat_with_pure_sat(
         }
     }
 
-    if !allow_cold_sat && !has_cached_pure_sat(base, allow_exile) {
+    if !allow_cold_sat && !has_cached_pure_sat(base) {
         return SatRealizeOutcome::Unresolved;
     }
 
-    match pure_sat_complete(base, &fixes, allow_exile) {
+    match pure_sat_complete(base, &fixes) {
         SatResult::Witness(w, order) => {
             if sat_verify(base, &w, &order).is_ok() {
                 if let Some((s, acts)) = replay_sat_order(base, &order, None) {
@@ -1997,7 +1996,6 @@ fn realize_combat_with_pure_sat(
 fn realize_combat_with_spells_sat(
     base: &MinionsState,
     spec: &TurnSpec,
-    allow_exile: bool,
     allow_pareto: bool,
 ) -> SatRealizeOutcome {
     if !base.spells_enabled || !has_combat_spells(base) {
@@ -2029,7 +2027,7 @@ fn realize_combat_with_spells_sat(
     if allow_pareto {
         let declared_cards = spec.spells.combat_cards;
         let (combat_rep, combat_bounced, _) = combat_spell_intent(&spec.spells);
-        let pareto = enumerate_combat_pareto(base, &fixes, allow_exile);
+        let pareto = enumerate_combat_pareto(base, &fixes);
         let chosen = pareto
             .iter()
             .find(|p| {
@@ -2059,7 +2057,7 @@ fn realize_combat_with_spells_sat(
         }
     }
 
-    match spell_combat_complete(base, &fixes, allow_exile) {
+    match spell_combat_complete(base, &fixes) {
         SatResult::Witness(w, order) => {
             if sat_verify(base, &w, &order).is_ok() {
                 if let Some((s, acts)) = replay_sat_order(base, &order, Some(&spec.spells)) {
@@ -2077,11 +2075,9 @@ fn realize_combat_with_spells_sat(
 pub(crate) fn attack_part_combat_only_fast(
     base: &MinionsState,
     spec: &TurnSpec,
-    allow_exile: bool,
 ) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
     if base.side == 1 {
-        let (s_rot, acts_rot) =
-            attack_part_combat_only_fast(&base.rotated(), &spec.rotated(), allow_exile)?;
+        let (s_rot, acts_rot) = attack_part_combat_only_fast(&base.rotated(), &spec.rotated())?;
         return Ok((
             s_rot.rotated(),
             acts_rot.iter().map(MinionsMove::rotated).collect(),
@@ -2097,9 +2093,6 @@ pub(crate) fn attack_part_combat_only_fast(
                 fc.moves[c] = NO_MOVE;
             }
         }
-    }
-    if !allow_exile && fc.moves.iter().any(|&k| k == MOVE_EXILE) {
-        return Err("combat exile disallowed");
     }
     let start_post_reset = base.post_reset_same_turn;
     let start_scores = base.scores;
@@ -2132,9 +2125,8 @@ pub(crate) fn attack_part_combat_only_fast(
 pub(crate) fn attack_part_combat_only_no_spell_sat(
     base: &MinionsState,
     spec: &TurnSpec,
-    allow_exile: bool,
 ) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
-    attack_part_combat_only_inner(base, spec, allow_exile, false)
+    attack_part_combat_only_inner(base, spec, false)
 }
 
 /// Realize only the `(Fates, CombatMoves)` attack phase of `spec` from `base`, stopping
@@ -2145,24 +2137,18 @@ pub(crate) fn attack_part_combat_only_no_spell_sat(
 pub fn attack_part_combat_only(
     base: &MinionsState,
     spec: &TurnSpec,
-    allow_exile: bool,
 ) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
-    attack_part_combat_only_inner(base, spec, allow_exile, true)
+    attack_part_combat_only_inner(base, spec, true)
 }
 
 fn attack_part_combat_only_inner(
     base: &MinionsState,
     spec: &TurnSpec,
-    allow_exile: bool,
     allow_spell_sat: bool,
 ) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
     if base.side == 1 {
-        let (s_rot, acts_rot) = attack_part_combat_only_inner(
-            &base.rotated(),
-            &spec.rotated(),
-            allow_exile,
-            allow_spell_sat,
-        )?;
+        let (s_rot, acts_rot) =
+            attack_part_combat_only_inner(&base.rotated(), &spec.rotated(), allow_spell_sat)?;
         return Ok((
             s_rot.rotated(),
             acts_rot.iter().map(MinionsMove::rotated).collect(),
@@ -2180,9 +2166,6 @@ fn attack_part_combat_only_inner(
             }
         }
     }
-    if !allow_exile && fc.moves.iter().any(|&k| k == MOVE_EXILE) {
-        return Err("combat exile disallowed");
-    }
 
     let mut fc_sp = fc;
     fc_sp.spells = spec.spells;
@@ -2195,7 +2178,7 @@ fn attack_part_combat_only_inner(
     // `TurnSat::new_with_spells` / Pareto first, passing PCB-masked `fc_sp` (`B7a`, `N3`).
     if allow_spell_sat && base.spells_enabled && wants_combat_spells(&spec.spells) {
         if let SatRealizeOutcome::Realized(s_sp, sp_acts) =
-            realize_combat_with_spells_sat(base, &fc_sp, allow_exile, true)
+            realize_combat_with_spells_sat(base, &fc_sp, true)
         {
             return Ok((s_sp, sp_acts));
         }
@@ -2228,14 +2211,14 @@ fn attack_part_combat_only_inner(
     let mut sat_refuted = false;
 
     // Pure-unit DP/SAT before spell-SAT when no combat spells are declared and no spell-SAT solver
-    // is already cached for `(base, allow_exile)`. When `has_cspells` is true, allow pure-Rust
+    // is already cached for `base`. When `has_cspells` is true, allow pure-Rust
     // `try_solve_direct` and already-cached `pure_sat` ONLY (`allow_cold_sat = !has_cspells`) so
-    // we never waste a cold `TurnSat::new_with_exile` build right before `spell_sat_complete`.
+    // we never waste a cold `TurnSat::new` build right before `spell_sat_complete`.
     if allow_spell_sat
         && !wants_combat_spells(&spec.spells)
-        && (!base.spells_enabled || !has_cached_spell_sat(base, allow_exile))
+        && (!base.spells_enabled || !has_cached_spell_sat(base))
     {
-        match realize_combat_with_pure_sat(base, &fc_sp, allow_exile, !has_cspells) {
+        match realize_combat_with_pure_sat(base, &fc_sp, !has_cspells) {
             SatRealizeOutcome::Realized(s_p, p_acts) => return Ok((s_p, p_acts)),
             SatRealizeOutcome::Refuted if !has_cspells => sat_refuted = true,
             SatRealizeOutcome::Refuted | SatRealizeOutcome::Unresolved => {}
@@ -2245,7 +2228,7 @@ fn attack_part_combat_only_inner(
     // Spell-combat DP/SAT fallback when pure-unit realization fell short and combat spells are held
     // (reuses `direct_spell_dp` + cached incremental `spell_sat_complete` without Pareto enumeration).
     if allow_spell_sat && has_cspells {
-        match realize_combat_with_spells_sat(base, &fc_sp, allow_exile, false) {
+        match realize_combat_with_spells_sat(base, &fc_sp, false) {
             SatRealizeOutcome::Realized(s_sp, sp_acts) => return Ok((s_sp, sp_acts)),
             SatRealizeOutcome::Refuted => sat_refuted = true,
             SatRealizeOutcome::Unresolved => {}
@@ -2253,8 +2236,7 @@ fn attack_part_combat_only_inner(
     }
 
     // If pure-unit or spell SAT already proved UNSAT and neither displacement spells, enemy
-    // Necromancer kills, nor SAT-unencoded mid-turn state can rescue it, skip `turn_actions`
-    // (avoiding wasted `exact_complete_exile` and spurious `sat_fallback` when `!allow_exile`).
+    // Necromancer kills, nor SAT-unencoded mid-turn state can rescue it, skip `turn_actions`.
     if sat_refuted && !has_disp_spells(base) && !has_sat_unencoded_midturn(base) {
         let enemy_necro_kill = cells(base.side_bb(1)).any(|e| {
             fc.targets[e as usize] == TARGET_KILL
@@ -2267,16 +2249,15 @@ fn attack_part_combat_only_inner(
         }
     }
 
-    // Complete fallback via `steps::turn_actions_exile` (runs DP, sequential, exact DFS, and SAT),
+    // Complete fallback via `steps::turn_actions` (runs DP, sequential, exact DFS, and SAT),
     // stopping strictly before `EndPhase` / spawn / non-combat EOT spells so `s_cs` stays in
     // `PHASE_ATTACK` without truncating `fpt_spell_lift` / `disp_tier3_search` combat traces (`B7c`).
-    // Guarded by `TerrainSolveGuard` so `turn_actions_exile` never re-enters
+    // Guarded by `TerrainSolveGuard` so `turn_actions` never re-enters
     // `combat_decide_with_terrain` or clears additional terrains outside the caller's accounted
     // terrain schedule.
     let full_acts = {
         let _no_terrain = TerrainSolveGuard::enter();
-        turn_actions_exile(base, &fc, allow_exile)
-            .map_err(|_| "combat attack part failed to realize")?
+        turn_actions(base, &fc).map_err(|_| "combat attack part failed to realize")?
     };
     let mut s = base.clone();
     let mut kept = Vec::with_capacity(full_acts.len());
@@ -2306,9 +2287,6 @@ fn attack_part_combat_only_inner(
                 return Err("combat fallback emitted non-combat move");
             }
             break;
-        }
-        if !allow_exile && matches!(mv, MinionsMove::Exile { .. }) {
-            return Err("combat exile disallowed");
         }
         if !Minions::is_legal(&s, &mv) {
             return Err("illegal combat move");
@@ -2421,11 +2399,7 @@ pub(crate) struct CombatFixpointTracker {
 }
 
 /// Initialize a [`CombatFixpointTracker`] from live canonical state `s` and declared `spec`.
-pub(crate) fn init_combat_tracker(
-    s: &MinionsState,
-    spec: &TurnSpec,
-    allow_exile: bool,
-) -> CombatFixpointTracker {
+pub(crate) fn init_combat_tracker(s: &MinionsState, spec: &TurnSpec) -> CombatFixpointTracker {
     let me = s.side;
     let mut want = [NO_CELL; NUM_CELLS];
     let mut pending: Bb = 0;
@@ -2437,7 +2411,7 @@ pub(crate) fn init_combat_tracker(
     for c in cells(side_bb(s, me)) {
         let k = spec.moves[c as usize];
         if k == MOVE_EXILE {
-            if allow_exile && s.can_exile_piece(c) {
+            if s.can_exile_piece(c) {
                 exile_pending |= bit(c);
                 exile_at[c as usize] = c;
                 fid.declared_moves += 1;
@@ -2893,11 +2867,9 @@ fn index_permutations(n: usize) -> Vec<Vec<usize>> {
 pub fn realize_combat_with_cspell(
     base: &MinionsState,
     spec: &TurnSpec,
-    allow_exile: bool,
 ) -> Result<(MinionsState, Vec<MinionsMove>), &'static str> {
     if base.side == 1 {
-        let (s_rot, acts_rot) =
-            realize_combat_with_cspell(&base.rotated(), &spec.rotated(), allow_exile)?;
+        let (s_rot, acts_rot) = realize_combat_with_cspell(&base.rotated(), &spec.rotated())?;
         return Ok((
             s_rot.rotated(),
             acts_rot.iter().map(MinionsMove::rotated).collect(),
@@ -2911,7 +2883,7 @@ pub fn realize_combat_with_cspell(
 
     // Zero-overhead fast path when no pre-PCB terrain ops and no ManaWell hoisting needed.
     if cs_ops.is_empty() && !hoist_well {
-        return attack_part_combat_only(base, spec, allow_exile);
+        return attack_part_combat_only(base, spec);
     }
 
     // Modified post-ManaWell / post-Normalize / relocated boards are one-shot relative to the turn
@@ -2984,13 +2956,9 @@ pub fn realize_combat_with_cspell(
             }
         }
     }
-    if !allow_exile && fc.moves.iter().any(|&k| k == MOVE_EXILE) {
-        return Err("combat exile disallowed");
-    }
-
     // Fast path: no relocations (only `ManaWell` / `Normalize`).
     if relocs.is_empty() {
-        let (s_after, combat_acts) = attack_part_combat_only(&s0, &fc, allow_exile)?;
+        let (s_after, combat_acts) = attack_part_combat_only(&s0, &fc)?;
         acts0.extend(combat_acts);
         if !verify_actions_legal(base, &acts0) {
             return Err("combat cspell trace failed is_legal");
@@ -3016,7 +2984,7 @@ pub fn realize_combat_with_cspell(
             batch_acts.push(mv);
         }
         if all_ok {
-            if let Ok((s_after, combat_acts)) = attack_part_combat_only(&s_batch, &fc, allow_exile) {
+            if let Ok((s_after, combat_acts)) = attack_part_combat_only(&s_batch, &fc) {
                 batch_acts.extend(combat_acts);
                 if verify_actions_legal(base, &batch_acts) {
                     return Ok((s_after, batch_acts));
@@ -3034,7 +3002,7 @@ pub fn realize_combat_with_cspell(
         for advance_mask in 0usize..(1usize << relocs.len()) {
             let mut cur = s0.clone();
             let mut cur_acts = acts0.clone();
-            let mut tr = init_combat_tracker(&cur, &fc, allow_exile);
+            let mut tr = init_combat_tracker(&cur, &fc);
             let mut perm_ok = true;
 
             for (step_pos, &idx) in perm.iter().enumerate() {
@@ -3127,7 +3095,7 @@ pub fn realize_combat_with_cspell(
                     rem.targets[e as usize] = fc.targets[e as usize];
                 }
             }
-            if let Ok((s_fin, rem_acts)) = attack_part_combat_only(&cur, &rem, allow_exile) {
+            if let Ok((s_fin, rem_acts)) = attack_part_combat_only(&cur, &rem) {
                 cur_acts.extend(rem_acts);
                 if verify_actions_legal(base, &cur_acts) {
                     return Ok((s_fin, cur_acts));
@@ -3147,7 +3115,6 @@ pub fn realize_combat_with_cspell(
 pub fn realize_pcb_turn(
     base: &MinionsState,
     spec: &TurnSpec,
-    allow_exile: bool,
 ) -> Result<Vec<MinionsMove>, &'static str> {
     if spec.necro_pick != NO_NECRO_PICK {
         let mv = MinionsMove::PickNecro(spec.necro_pick);
@@ -3157,12 +3124,12 @@ pub fn realize_pcb_turn(
         return Err("illegal necro pick");
     }
     if base.side == 1 {
-        let acts_rot = realize_pcb_turn(&base.rotated(), &spec.rotated(), allow_exile)?;
+        let acts_rot = realize_pcb_turn(&base.rotated(), &spec.rotated())?;
         return Ok(acts_rot.iter().map(MinionsMove::rotated).collect());
     }
 
     let (_, committed_combat_dests) = combat_mask_with_cspell_relocators(base, spec);
-    let (mut s_cs, mut acts) = realize_combat_with_cspell(base, spec, allow_exile)?;
+    let (mut s_cs, mut acts) = realize_combat_with_cspell(base, spec)?;
 
     let board_reset =
         (!base.post_reset_same_turn && s_cs.post_reset_same_turn) || s_cs.scores != base.scores;
@@ -3204,7 +3171,7 @@ pub fn realize_pcb_turn(
     }
 
     let combat_units_alive = committed_combat_dests & s_cs.side_bb(0);
-    let ctx = PcbCtx::new(base, &s_cs, combat_units_alive, allow_exile);
+    let ctx = PcbCtx::new(base, &s_cs, combat_units_alive);
     let mut necro_move = if ctx.necro_orig != NO_CELL {
         spec.moves[ctx.necro_orig as usize]
     } else {
@@ -3356,10 +3323,10 @@ fn realize_canonical_into(
 
     // Pre-combat `CombatSpells` terrain ops or Wave 4/5 spell-assisted combat:
     // hoist `ManaWell` (if requested) before any mid-turn combat/displacement spells (`#1618 M3.1`).
-    let mut tr = init_combat_tracker(&s, spec, true);
+    let mut tr = init_combat_tracker(&s, spec);
     let wants_spell_combat = s.spells_enabled && wants_combat_spells(&spec.spells);
     if s.spells_enabled && !spec.spells.cs_terrain_ops_slice().is_empty() {
-        if let Ok((s_after, cs_acts)) = realize_combat_with_cspell(&s, spec, true) {
+        if let Ok((s_after, cs_acts)) = realize_combat_with_cspell(&s, spec) {
             s = s_after;
             populate_combat_spell_spec(state, &cs_acts, &mut out);
             actions.extend(cs_acts);
@@ -3387,7 +3354,7 @@ fn realize_canonical_into(
         }
     } else if wants_spell_combat {
         if let SatRealizeOutcome::Realized(s_sp, sp_acts) =
-            realize_combat_with_spells_sat(&s, spec, true, true)
+            realize_combat_with_spells_sat(&s, spec, true)
         {
             s = s_sp;
             populate_combat_spell_spec(state, &sp_acts, &mut out);
@@ -5997,7 +5964,7 @@ mod pcb_turn_tests {
         spec.targets[ez as usize] = TARGET_KILL;
         spec.moves[sk as usize] = 0;
 
-        let (s_cs, acts) = attack_part_combat_only(&s, &spec, true).expect("combat part ok");
+        let (s_cs, acts) = attack_part_combat_only(&s, &spec).expect("combat part ok");
         let replayed = assert_legal_seq(&s, &acts);
         assert_eq!(replayed.phase, PHASE_ATTACK);
         assert_eq!(s_cs.phase, PHASE_ATTACK);
@@ -6120,7 +6087,7 @@ mod pcb_turn_tests {
         spec.spells.pcb_mode = 1;
         spec.spells.pcb_cards[CAT3_REPO] = 1; // intentionally stale/unneeded if Necro dies!
 
-        let acts_win = realize_pcb_turn(&s_win, &spec, true).expect("necro kill bypass ok");
+        let acts_win = realize_pcb_turn(&s_win, &spec).expect("necro kill bypass ok");
         let end_win = assert_legal_seq(&s_win, &acts_win);
         assert_eq!(Minions::outcome(&end_win), Outcome::FirstWins);
         assert!(acts_win.iter().all(|m| !matches!(m, MinionsMove::EndPhase)));
@@ -6725,7 +6692,7 @@ mod w456_combat_turn_tests {
             spec.spells.combat_cards[SpellId::Fester.index()] = 1;
             spec.targets[c_e as usize] = TARGET_KILL;
             spec.moves[c_pcb as usize] = offset_index(c_pcb, c_pcb_dst).unwrap();
-            let (s_cs, acts) = attack_part_combat_only(&s, &spec, false)
+            let (s_cs, acts) = attack_part_combat_only(&s, &spec)
                 .expect("B7a: attack_part_combat_only must succeed");
             let _ = assert_legal_seq(&s, &acts);
             assert_eq!(
@@ -6947,7 +6914,7 @@ mod w456_combat_turn_tests {
                 c_t_dst,
                 c_anc,
             )));
-            let (s_cs, acts) = realize_combat_with_cspell(&s, &spec, false)
+            let (s_cs, acts) = realize_combat_with_cspell(&s, &spec)
                 .expect("N2: realize_combat_with_cspell must succeed");
             let _ = assert_legal_seq(&s, &acts);
             assert_eq!(
@@ -7041,7 +7008,7 @@ mod w456_combat_turn_tests {
             spec.spells.repeat_spent = 1;
             spec.spells.push_repeat_bounced(SpellId::ManaWell);
             spec.spells.combat_cards[SpellId::Dismember.index()] = 1;
-            let (s_after, acts) = realize_combat_with_cspell(&s, &spec, false)
+            let (s_after, acts) = realize_combat_with_cspell(&s, &spec)
                 .expect("N3b: realize_combat_with_cspell must succeed");
             let _ = assert_legal_seq(&s, &acts);
             assert!(s_after.piece_at(c_e).is_none());
@@ -7090,7 +7057,7 @@ mod w456_combat_turn_tests {
 
         // 1. On a `has_combat_spells` board where pure-unit DP escalates (`nf > MAX_UNITS`) and
         //    combat spells are needed (`2x Fester` + 1 atk = 3 dmg), `attack_part_combat_only`
-        //    MUST NOT build a cold `PURE_SAT_CACHE` (`TurnSat::new_with_exile`) solver before
+        //    MUST NOT build a cold `PURE_SAT_CACHE` (`TurnSat::new`) solver before
         //    `spell_sat_complete`!
         let mut s = base_turn(roster, &[(SpellId::Fester, 2)], 2);
         s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
@@ -7131,13 +7098,13 @@ mod w456_combat_turn_tests {
         spec.targets[e_tgt as usize] = TARGET_KILL;
 
         let builds_before = sat_solver_builds();
-        let (s_cs, acts) = attack_part_combat_only(&s, &spec, false)
+        let (s_cs, acts) = attack_part_combat_only(&s, &spec)
             .expect("Fix 2E: attack_part_combat_only must realize via spell SAT");
         let _ = assert_legal_seq(&s, &acts);
         assert!(s_cs.piece_at(e_tgt).is_none());
         assert!(
-            !has_cached_pure_sat(&s, false),
-            "Fix 2E: must NOT build cold TurnSat::new_with_exile on has_combat_spells board!"
+            !has_cached_pure_sat(&s),
+            "Fix 2E: must NOT build cold TurnSat::new on has_combat_spells board!"
         );
         assert_eq!(
             sat_solver_builds() - builds_before,
@@ -7161,7 +7128,7 @@ mod w456_combat_turn_tests {
         sp0.targets[e1 as usize] = TARGET_KILL;
         let b0 = sat_solver_builds();
         assert!(
-            attack_part_combat_only(&s0, &sp0, false).is_err(),
+            attack_part_combat_only(&s0, &sp0).is_err(),
             "0-spell impossible kill must fail"
         );
         assert_eq!(

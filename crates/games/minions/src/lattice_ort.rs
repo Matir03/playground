@@ -27548,8 +27548,7 @@ mod spells_full46_tests {
         s.spells_enabled = true;
         s.spells = Some(Box::new(sp));
 
-        let mut root = StepState::begin(&s, 17);
-        root.allow_exile = true;
+        let root = StepState::begin(&s, 17);
         let mut st_pcb = root.clone();
         while st_pcb.stage == Stage::Fates {
             let c = st_pcb.undecided()[0];
