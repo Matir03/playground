@@ -2027,6 +2027,16 @@ fn combat_check(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_UPFRONT_FULL_LEGAL_OVERRIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+fn set_force_upfront_full_legal_test_override(v: bool) -> bool {
+    FORCE_UPFRONT_FULL_LEGAL_OVERRIDE.with(|c| c.replace(v))
+}
+
 /// Replay-verify a 0-spell plan returned by [`construct_only`] and return `Some(end_opt)`
 /// (where `end_opt` is the pre-`EndPhase` state for `ictx` when `inc_on()` and `!won`).
 fn verify_construct_only_plan(
@@ -5263,8 +5273,19 @@ impl StepState {
             &[]
         };
         let open_enemies = side_bb(&self.base, 1) & !fated;
-        let skip_upfront_full_legal =
-            spell_assist && clearable_masks <= 1 && direct_spell_dp_enabled();
+        let skip_upfront_full_legal = spell_assist
+            && clearable_masks <= 1
+            && direct_spell_dp_enabled()
+            && {
+                #[cfg(test)]
+                {
+                    !FORCE_UPFRONT_FULL_LEGAL_OVERRIDE.with(Cell::get)
+                }
+                #[cfg(not(test))]
+                {
+                    true
+                }
+            };
         if spell_assist || clearable_masks > 1 {
             if let Some(core) = spell_hall_refute_core_spec(
                 &self.base,
@@ -28629,7 +28650,8 @@ mod spells_wave3456_tests {
         has_spell_combat_assist, is_pending, is_zero_spell_witness, known_realizable_status,
         pcb_ctx_static_get, pcb_done_o1_plausible_spawns, pure_unit_complete_bound_ok,
         realize_sequential, reconcile_combat_disps, relaxed_dp, resolve_terrain_verdict_for_pcb,
-        retreated_orig_bb_for_moves, sat_complete_fallback, set_lazy_witness_test_override,
+        retreated_orig_bb_for_moves, sat_complete_fallback,
+        set_force_upfront_full_legal_test_override, set_lazy_witness_test_override,
         side_bb, spell_hall_check_for_direct, spell_hall_feasible_spec, take_refute_core,
         take_undecided, terrain_clear_masks, tl_exact_sat_fallback_count,
         tl_finish_moves_fail_count, turn_actions, undec_reason_snapshot,
@@ -28648,7 +28670,7 @@ mod spells_wave3456_tests {
     use crate::legal::{check_with_end, disp_tier2_may_help_spec, DestCommit};
     use crate::bitboard::{bit, cells, has, Bb};
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
-    use crate::units::{Attack, BUYABLE};
+    use crate::units::{sample_roster_spells_wave3, Attack, RosterKind, BUYABLE};
     use crate::map::{dist, idx, NO_CELL, NUM_CELLS};
     use crate::pcb::{
         clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache,
@@ -34736,13 +34758,22 @@ mod spells_wave3456_tests {
             SpellId::Repeat,
             SpellId::Normalize,
         ];
-        let units: &[Unit] = &BUYABLE;
-
         let mut total_specs = 0usize;
         let mut total_rejected = 0usize;
         let mut total_rollout_prefixes = 0usize;
 
         for board_idx in 0..320usize {
+            let (roster, avail) = sample_roster_spells_wave3(&mut rng, RosterKind::Catalog);
+            let f_pool: Vec<Unit> = BUYABLE
+                .iter()
+                .copied()
+                .filter(|&u| (avail[0] & (1u32 << u.0)) != 0)
+                .collect();
+            let e_pool: Vec<Unit> = BUYABLE
+                .iter()
+                .copied()
+                .filter(|&u| (avail[1] & (1u32 << u.0)) != 0)
+                .collect();
             let n_hand = rng.gen_range(2..=6);
             let mut hand = Vec::with_capacity(n_hand);
             // Bias towards displacement + combat spells to stress all 3 tightenings heavily.
@@ -34751,7 +34782,7 @@ mod spells_wave3456_tests {
                 hand.push(pool_spells[rng.gen_range(0..pool_spells.len())]);
             }
             let mana = rng.gen_range(-1i8..=4);
-            let mut s = full46_board(mana, 0, &hand, true);
+            let mut s = full46_board(mana, 0, &hand, true).with_roster(roster, avail);
             s.cells[idx(4, 4) as usize] = 0;
             let enec = idx(9, 9);
             s.cells[enec as usize] = encode_cell(1, Unit::NECROMANCER);
@@ -34791,7 +34822,7 @@ mod spells_wave3456_tests {
                     let c = idx(rng.gen_range(1..7), rng.gen_range(1..7));
                     if s.cells[c as usize] == 0 && !has(s.water, c) {
                         s.cells[c as usize] =
-                            encode_cell(0, units[rng.gen_range(0..units.len())]);
+                            encode_cell(0, f_pool[rng.gen_range(0..f_pool.len())]);
                         friends.push(c);
                         break;
                     }
@@ -34801,7 +34832,7 @@ mod spells_wave3456_tests {
                 for _ in 0..20 {
                     let c = idx(rng.gen_range(1..7), rng.gen_range(1..7));
                     if s.cells[c as usize] == 0 && !has(s.water, c) {
-                        let u = units[rng.gen_range(0..units.len())];
+                        let u = e_pool[rng.gen_range(0..e_pool.len())];
                         s.cells[c as usize] = encode_cell(1, u);
                         let def = s.stats_for(1, u).defense;
                         if def > 1 && rng.gen_bool(0.35) {
@@ -35459,6 +35490,301 @@ mod spells_wave3456_tests {
             preserved,
             Some(small_core),
             "core_disp_verified=true must preserve Zone-verified minimal core without blowing it up!"
+        );
+    }
+
+    /// Wave 28 Track 2 (`#1037` Opus-3 audit guardrail):
+    /// Same-binary toggle differential on >= 5,500 pending `Stage::Fates` & `Stage::Moves` nodes
+    /// with spells, disp, B3, terrain (unclearable + clearable), W5 triggers, `BUYABLE` units,
+    /// and `MOVE_EXILE`: compares old upfront `check_with_end` vs new `skip_upfront_full_legal`
+    /// reorder in `resolve_witness_with_end`, asserting 0 `Witness -> Refuted` flips and 0
+    /// `Refuted -> Witness` flips, and reporting the full 3x3 confusion matrix + timing.
+    #[test]
+    fn w28_track2_resolve_witness_reorder_5000_differential() {
+        struct UpfrontGuard(bool);
+        impl Drop for UpfrontGuard {
+            fn drop(&mut self) {
+                set_force_upfront_full_legal_test_override(self.0);
+            }
+        }
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x28_02_1037);
+        let pool_spells: [SpellId; 17] = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::CriticalHit,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::IntoTheVoid,
+            SpellId::UnholyMight,
+            SpellId::Stumble,
+            SpellId::DoubleStumble,
+            SpellId::ForceBack,
+            SpellId::WildCard,
+            SpellId::Trap,
+            SpellId::ImpendingDoom,
+            SpellId::ManaWell,
+            SpellId::Repeat,
+            SpellId::Normalize,
+        ];
+        // Confusion matrix [old][new]: 0 = Witness, 1 = Refuted, 2 = Undecided.
+        let mut cm = [[0usize; 3]; 3];
+        let mut total_nodes = 0usize;
+        let mut fates_nodes = 0usize;
+        let mut moves_nodes = 0usize;
+        let mut old_ns = 0u128;
+        let mut new_ns = 0u128;
+
+        for board_idx in 0..360usize {
+            let (roster, avail) = sample_roster_spells_wave3(&mut rng, RosterKind::Catalog);
+            let f_pool: Vec<Unit> = BUYABLE
+                .iter()
+                .copied()
+                .filter(|&u| (avail[0] & (1u32 << u.0)) != 0)
+                .collect();
+            let e_pool: Vec<Unit> = BUYABLE
+                .iter()
+                .copied()
+                .filter(|&u| (avail[1] & (1u32 << u.0)) != 0)
+                .collect();
+            let n_hand = rng.gen_range(2..=6);
+            let mut hand = Vec::with_capacity(n_hand);
+            // Guarantee spell_assist with heavy mix of disp, B3, and direct combat spells.
+            hand.push(pool_spells[rng.gen_range(0..14)]);
+            hand.push(pool_spells[rng.gen_range(4..13)]);
+            for _ in 2..n_hand {
+                hand.push(pool_spells[rng.gen_range(0..pool_spells.len())]);
+            }
+            let mana = rng.gen_range(-1i8..=4);
+            let mut s = full46_board(mana, 0, &hand, true).with_roster(roster, avail);
+            s.cells[idx(4, 4) as usize] = 0;
+            let enec = idx(9, 9);
+            s.cells[enec as usize] = encode_cell(1, Unit::NECROMANCER);
+            if rng.gen_bool(0.15) {
+                s.spells.as_deref_mut().unwrap().inf_mana = true;
+            }
+            if rng.gen_bool(0.15) {
+                s.spells.as_deref_mut().unwrap().repeat_spell = true;
+            }
+            if rng.gen_bool(0.30) {
+                for _ in 0..rng.gen_range(1..=4) {
+                    let wc = idx(rng.gen_range(1..7), rng.gen_range(1..7));
+                    if s.cells[wc as usize] == 0 {
+                        s.water |= bit(wc);
+                    }
+                }
+            }
+            // Include both unclearable (no Normalize in hand -> clearable_masks == 1!) and clearable terrains.
+            if rng.gen_bool(0.25) {
+                let tc = idx(rng.gen_range(1..6), rng.gen_range(1..6));
+                if s.cells[tc as usize] == 0 && !has(s.water, tc) {
+                    let kind = match rng.gen_range(0..3) {
+                        0 => TerrainKind::Flood,
+                        1 => TerrainKind::Earthquake,
+                        _ => TerrainKind::Firestorm,
+                    };
+                    s.spells.as_deref_mut().unwrap().terrains[kind.index()] = tc;
+                }
+            }
+
+            let nf = rng.gen_range(2..=4);
+            let ne = rng.gen_range(2..=4);
+            let mut f_list: Vec<u8> = Vec::new();
+            let mut e_list: Vec<u8> = Vec::new();
+            for _ in 0..nf {
+                for _ in 0..20 {
+                    let c = idx(rng.gen_range(1..6), rng.gen_range(1..6));
+                    if s.cells[c as usize] == 0 && !has(s.water, c) {
+                        s.cells[c as usize] =
+                            encode_cell(0, f_pool[rng.gen_range(0..f_pool.len())]);
+                        f_list.push(c);
+                        break;
+                    }
+                }
+            }
+            for _ in 0..ne {
+                for _ in 0..20 {
+                    let c = idx(rng.gen_range(1..6), rng.gen_range(1..6));
+                    if s.cells[c as usize] == 0 && !has(s.water, c) {
+                        let u = e_pool[rng.gen_range(0..e_pool.len())];
+                        s.cells[c as usize] = encode_cell(1, u);
+                        let def = s.stats_for(1, u).defense;
+                        if def > 1 && rng.gen_bool(0.35) {
+                            s.set_damage_on(c, rng.gen_range(1..def));
+                        }
+                        if rng.gen_bool(0.30) {
+                            let est = s.stats_for(1, u);
+                            let sp = s.spells.as_deref_mut().unwrap();
+                            let w5 = match rng.gen_range(0..7) {
+                                0 => SpellId::Absorb,
+                                1 => SpellId::Undying,
+                                2 => SpellId::SoulCatcher,
+                                3 => SpellId::Sticky,
+                                4 => SpellId::Taunt,
+                                5 => SpellId::Shield,
+                                _ => SpellId::ImpendingDoom,
+                            };
+                            sp.unit_durs[c as usize].apply_spell(&est, w5);
+                            sp.has_any_dur = true;
+                        }
+                        e_list.push(c);
+                        break;
+                    }
+                }
+            }
+            if !has_spell_combat_assist(&s) {
+                continue;
+            }
+            let mut all_f: Vec<u8> = cells(side_bb(&s, 0)).collect();
+            all_f.sort_unstable();
+            let mut all_e: Vec<u8> = cells(side_bb(&s, 1)).collect();
+            all_e.sort_unstable();
+            let base_st = StepState::begin(&s, 28_1037 + board_idx as u64);
+
+            for q in 0..16usize {
+                let mut st = base_st.clone();
+                st.enemies = all_e.iter().copied().collect();
+                st.friends = all_f.iter().copied().collect();
+                st.spec = TurnSpec::empty();
+
+                let is_moves = q >= 6;
+                if !is_moves {
+                    fates_nodes += 1;
+                    let n_fated = rng.gen_range(1..=all_e.len());
+                    st.stage = Stage::Fates;
+                    st.idx = n_fated;
+                    for &ec in &all_e[..n_fated] {
+                        st.spec.targets[ec as usize] = if ec == enec {
+                            TARGET_STAY
+                        } else {
+                            match rng.gen_range(0..5) {
+                                0..=1 => TARGET_STAY,
+                                2..=3 => TARGET_KILL,
+                                _ => {
+                                    if s.can_enemy_have_unsummon_fate(ec) {
+                                        TARGET_UNSUMMON
+                                    } else {
+                                        TARGET_KILL
+                                    }
+                                }
+                            }
+                        };
+                    }
+                } else {
+                    moves_nodes += 1;
+                    st.stage = Stage::Moves;
+                    for &ec in &all_e {
+                        st.spec.targets[ec as usize] = if ec == enec {
+                            TARGET_STAY
+                        } else {
+                            match rng.gen_range(0..5) {
+                                0..=1 => TARGET_STAY,
+                                2..=3 => TARGET_KILL,
+                                _ => {
+                                    if s.can_enemy_have_unsummon_fate(ec) {
+                                        TARGET_UNSUMMON
+                                    } else {
+                                        TARGET_KILL
+                                    }
+                                }
+                            }
+                        };
+                    }
+                    let n_moved = rng.gen_range(1..=all_f.len());
+                    st.idx = n_moved;
+                    for &fc in &all_f[..n_moved] {
+                        let k = if rng.gen_bool(0.10)
+                            && s.piece_at(fc)
+                                .is_some_and(|(sd, u)| !s.stats_for(sd, u).necromancer)
+                        {
+                            MOVE_EXILE
+                        } else if rng.gen_bool(0.55) {
+                            0
+                        } else {
+                            let ck = rng.gen_range(0..19u8);
+                            if move_dest_opt(fc as usize, ck).is_some() {
+                                ck
+                            } else {
+                                0
+                            }
+                        };
+                        st.spec.moves[fc as usize] = k;
+                    }
+                }
+
+                // 1. Old upfront `check_with_end` path (`force_upfront = true`).
+                let old_v = {
+                    let _g = UpfrontGuard(set_force_upfront_full_legal_test_override(true));
+                    let _ = take_undecided();
+                    let _ = take_refute_core();
+                    let t0 = Instant::now();
+                    let r = st.resolve_witness_with_end();
+                    old_ns += t0.elapsed().as_nanos();
+                    let u = take_undecided();
+                    if r.is_some() {
+                        0usize
+                    } else if !u {
+                        1usize
+                    } else {
+                        2usize
+                    }
+                };
+                // 2. New `skip_upfront_full_legal` reordered path (`force_upfront = false`).
+                let new_v = {
+                    let _g = UpfrontGuard(set_force_upfront_full_legal_test_override(false));
+                    let _ = take_undecided();
+                    let _ = take_refute_core();
+                    let t1 = Instant::now();
+                    let r = st.resolve_witness_with_end();
+                    new_ns += t1.elapsed().as_nanos();
+                    let u = take_undecided();
+                    if r.is_some() {
+                        0usize
+                    } else if !u {
+                        1usize
+                    } else {
+                        2usize
+                    }
+                };
+
+                cm[old_v][new_v] += 1;
+                total_nodes += 1;
+                assert!(
+                    !(old_v == 0 && new_v == 1),
+                    "board {board_idx} q {q} stage={:?} idx={}: Witness -> Refuted FLIP! clearable_masks={} hand={:?} mana={:?}",
+                    st.stage,
+                    st.idx,
+                    terrain_clear_masks(&s),
+                    s.spells.as_deref().map(|sp| sp.cold.hands[0]),
+                    s.spells.as_deref().map(|sp| sp.mana),
+                );
+                assert!(
+                    !(old_v == 1 && new_v == 0),
+                    "board {board_idx} q {q} stage={:?} idx={}: Refuted -> Witness FLIP!",
+                    st.stage,
+                    st.idx,
+                );
+            }
+        }
+        assert!(
+            total_nodes >= 5_000,
+            "expected >= 5,000 pending nodes, got {total_nodes}"
+        );
+        eprintln!(
+            "[w28_track2_reorder_diff] total={total_nodes} (fates={fates_nodes}, moves={moves_nodes}) | W->W={} W->R={} W->U={} | R->W={} R->R={} R->U={} | U->W={} U->R={} U->U={} | old={:.1}ms -> new={:.1}ms ({:.2}x)",
+            cm[0][0],
+            cm[0][1],
+            cm[0][2],
+            cm[1][0],
+            cm[1][1],
+            cm[1][2],
+            cm[2][0],
+            cm[2][1],
+            cm[2][2],
+            old_ns as f64 / 1e6,
+            new_ns as f64 / 1e6,
+            old_ns as f64 / (new_ns.max(1) as f64),
         );
     }
 }
