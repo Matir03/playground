@@ -222,8 +222,8 @@ pub(crate) fn sat_solver_builds() -> u64 {
 
 pub(crate) const PURE_SAT_LRU_CAP: usize = 8;
 pub(crate) const SPELL_SAT_LRU_CAP: usize = 8;
-pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 4;
-pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 4;
+pub(crate) const TERRAIN_PURE_SAT_LRU_CAP: usize = 16;
+pub(crate) const TERRAIN_SPELL_SAT_LRU_CAP: usize = 16;
 pub(crate) const SAT_SOLVER_MAX_CALLS: u32 = 2048;
 const PARETO_REUSE_LIMIT: u16 = 256;
 

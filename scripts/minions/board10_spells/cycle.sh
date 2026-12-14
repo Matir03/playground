@@ -415,12 +415,12 @@ fi
 export SEARCH_FLAGS="${SEARCH_FLAGS:-$SEARCH_FLAGS_DEFAULT}"
 export PW_SPEC="${PW_SPEC:-pw=$PW_C/$PW_ALPHA:${SEARCH_SPEC}t1x=bp=${BACKUP_P}${GATE_T1X}:}"
 
-# Self-play concurrency, exploration & CUDA-graph flags (16w x 3g = 48 concurrent games
-# is the verified Core Ultra 9 185H sweet spot: Peak RSS ~12.5 GiB, 0 swap on 29 GiB
-# host RAM while LATTICE_T2_IDLE_US/LATTICE_T1_GATHER_US coalesce GPU batches)
+# Self-play concurrency, exploration & CUDA-graph flags (16w x 6g = 96 concurrent games
+# is the Wave-22 verified sweet spot with LATTICE_EVICT=3 + T1_DROP_INTERIOR=1: Peak RSS
+# ~13.6 GiB, 0 swap on 29 GiB host RAM, 90 rows/call, 79-88% GPU runner busy)
 WORKERS=${WORKERS:-16}
-GAMES=${GAMES:-3}
-INFLIGHT=${INFLIGHT:-12}
+GAMES=${GAMES:-6}
+INFLIGHT=${INFLIGHT:-16}
 RAMP_SECS=${RAMP_SECS:-2}
 LATTICE_SESSIONS=${LATTICE_SESSIONS:-2}
 REFILL_SESSIONS=${REFILL_SESSIONS:-2}
@@ -568,7 +568,7 @@ export LATTICE_FOLLOW_SPAWN_MRV=${LATTICE_FOLLOW_SPAWN_MRV:-1}
 export LATTICE_SPAWN_INHERIT=${LATTICE_SPAWN_INHERIT:-1}
 export LATTICE_SINK_TRUNKS=${LATTICE_SINK_TRUNKS:-root}
 export LATTICE_CUDA_SYNC=${LATTICE_CUDA_SYNC:-yield}
-export LATTICE_EVICT=${LATTICE_EVICT:-1}
+export LATTICE_EVICT=${LATTICE_EVICT:-3}
 export LATTICE_T1_ALL=${LATTICE_T1_ALL:-1}
 export LATTICE_T1_MIN=${LATTICE_T1_MIN:-100000}
 export LATTICE_T1_WAIT_US=${LATTICE_T1_WAIT_US:-150000}
