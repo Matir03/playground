@@ -4440,6 +4440,9 @@ pub struct Lattice {
     sink_trunks_override: Option<SinkTrunks>,
     /// Maximum entries in `post_cache` / `fc_post_cache` (default 512; interior capped at 32).
     pub post_cache_cap: usize,
+    /// Per-lattice `post_cache` + `fc_post_cache` `[hits, misses]` flushed to `POST_CACHE_STATS` on drop.
+    post_cache_hits: u64,
+    post_cache_misses: u64,
     /// Every node's lists (kids, witness exceptions, parents): freed with the lattice. Declared last, so it is
     /// dropped after the nodes that point into it.
     arena: Arena,
@@ -7228,6 +7231,12 @@ impl Drop for Lattice {
             };
             crate::tally::add(crate::tally::ECENS + 3 * st + b, 1);
         }
+        if self.post_cache_hits != 0 {
+            POST_CACHE_STATS[0].fetch_add(self.post_cache_hits, Relaxed);
+        }
+        if self.post_cache_misses != 0 {
+            POST_CACHE_STATS[1].fetch_add(self.post_cache_misses, Relaxed);
+        }
         tally_add_signed(TALLY_LIVE, -1);
         tally_add_signed(TALLY_LIVE + 1, -(self.nodes.len() as i64));
         tally_add_signed(
@@ -7653,6 +7662,8 @@ impl Lattice {
             sink_trunks_root: None,
             sink_trunks_override: None,
             post_cache_cap: ROOT_POST_CACHE_CAP,
+            post_cache_hits: 0,
+            post_cache_misses: 0,
         };
         if start.is_terminal() {
             l.terminal = Some(start.terminal_value());
@@ -21594,9 +21605,9 @@ impl Lattice {
         let h = fm_key.hash64();
         let hit = self.post_cache.get(&h).is_some_and(|(k, _)| *k == fm_key);
         if hit {
-            POST_CACHE_STATS[0].fetch_add(1, Relaxed);
+            self.post_cache_hits += 1;
         } else {
-            POST_CACHE_STATS[1].fetch_add(1, Relaxed);
+            self.post_cache_misses += 1;
             let res = attack_part_fast(&self.start.base.state, spec);
             if self.post_cache.len() >= cap {
                 self.post_cache.clear();
@@ -21614,9 +21625,9 @@ impl Lattice {
         let h = fc_key.hash64();
         let hit = self.fc_post_cache.get(&h).is_some_and(|(k, _)| *k == fc_key);
         if hit {
-            POST_CACHE_STATS[0].fetch_add(1, Relaxed);
+            self.post_cache_hits += 1;
         } else {
-            POST_CACHE_STATS[1].fetch_add(1, Relaxed);
+            self.post_cache_misses += 1;
             let mut fc_spec = *spec;
             fc_spec.spawns = [0; NUM_CELLS];
             let nc_friends = self.start.base.state.side_bb(0) & !combat_mask;
