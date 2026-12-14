@@ -3957,12 +3957,14 @@ fn solve_single_type(
             WinnerFast::UnitMatch(forced_idx, m)
         } else {
             let mut best_delta = i32::MAX;
+            let mut best_mc = i32::MAX;
             let mut best_w: Option<WinnerFast> = None;
             for i in (0..nw).rev() {
                 if let Some((mc, m)) = eval_unit_match(i) {
                     let delta = mc - unm_cost[i];
-                    if delta < best_delta {
+                    if delta < best_delta || (delta == best_delta && mc < best_mc) {
                         best_delta = delta;
+                        best_mc = mc;
                         best_w = Some(WinnerFast::UnitMatch(i, m));
                     }
                 }
@@ -13451,7 +13453,7 @@ mod tests {
         take_pcb_witness_completion_solves, take_type_sol_cache_hits, verify_moves_on_state,
         EmitMode, FlowEdge, FlowTag, MatchWeights, MiniMcmf, PcbCtx, PcbFastCacheEntry,
         PcbFeasEntry, PcbFeasVerdict, PcbRealization, PcbSolverScratch, PcbWitnessSteps,
-        CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO,
+        UnitChoice, CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO,
         CAT3_RETREAT, CAT3_SPAWN, LAZY_ESCALATE_PIN_BUDGET, MAX_UNITS, NUM_CAT3,
         PARTIAL_PIN_BUDGET, PARTIAL_PORTAL_LIMIT, PCB_FAST_CACHE_SIZE, PCB_FEAS_CACHE_SETS,
         SUBSOLVE_BUDGET_FEASIBLE, SUBSOLVE_BUDGET_PARTIAL, TYPE_SOL_CACHE_SETS,
@@ -21228,6 +21230,9 @@ mod tests {
         let mut fp_nw0_gt1 = 0usize;
         let mut fp_ns1_nw = 0usize;
         let mut general_mcmf = 0usize;
+        let mut blink_chosen_fp3 = 0usize;
+        let mut blink_chosen_mcmf = 0usize;
+        let mut blink_cover_affecting = 0usize;
 
         for trial in 0..2500u32 {
             let mut hand: Vec<(SpellId, u8)> = Vec::new();
@@ -21306,7 +21311,25 @@ mod tests {
             }
 
             let allow_exile = rng.gen_bool(0.5);
-            let ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let mut ctx = PcbCtx::new(&s, &s, combat_bb, allow_exile);
+            let mut injected_blink = false;
+            for u in &mut ctx.units {
+                if !u.is_necro && rng.gen_bool(0.35) {
+                    u.has_blink = true;
+                    u.exhausted = false;
+                    u.forced_stay = false;
+                    if rng.gen_bool(0.45) {
+                        u.native_spawn = true;
+                    }
+                    if rng.gen_bool(0.50) {
+                        u.banner_ok = true;
+                    }
+                    injected_blink = true;
+                }
+            }
+            if injected_blink && rng.gen_bool(0.85) {
+                ctx.allow_exile = true;
+            }
             let necro_final = if rng.gen_bool(0.5) { NO_CELL } else { n0 };
 
             let c_repo = ctx.budget.c_repo;
@@ -21477,6 +21500,28 @@ mod tests {
                         } else {
                             general_mcmf += 1;
                         }
+                        if let Some(ref ts) = actual {
+                            let mut has_br = false;
+                            for &(wi_u8, ch) in ts.unit_actions.as_slice() {
+                                if matches!(ch, UnitChoice::BlinkRespawn) {
+                                    has_br = true;
+                                    let u = &ctx.units[wi_u8 as usize];
+                                    if u.native_spawn
+                                        || ((spawn_grant_mask & (1u128 << wi_u8)) != 0)
+                                        || u.banner_ok
+                                    {
+                                        blink_cover_affecting += 1;
+                                    }
+                                }
+                            }
+                            if has_br {
+                                if s_sl.len() == 1 {
+                                    blink_chosen_fp3 += 1;
+                                } else {
+                                    blink_chosen_mcmf += 1;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -21485,11 +21530,16 @@ mod tests {
         eprintln!(
             "[wave22_sst_diff_3bf4fdb] queries={total_queries} cover_checks={cover_checks} \
              (ns0={fp_ns0} nw0_ns1={fp_nw0_ns1} nw0_gt1={fp_nw0_gt1} ns1_nw={fp_ns1_nw} mcmf={general_mcmf}) \
+             blink_chosen=(fp3={blink_chosen_fp3}, mcmf={blink_chosen_mcmf}, cover_affecting={blink_cover_affecting}) \
              mismatches=0"
         );
         assert!(
             total_queries >= 100_000,
             "expected >= 100,000 differential queries, got {total_queries}"
+        );
+        assert!(
+            blink_chosen_fp3 >= 200 && blink_chosen_mcmf >= 200 && blink_cover_affecting >= 200,
+            "expected rich BlinkRespawn coverage in both fp3 ({blink_chosen_fp3}) and mcmf ({blink_chosen_mcmf}) with cover_affecting ({blink_cover_affecting})"
         );
     }
 
