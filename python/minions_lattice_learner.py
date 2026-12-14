@@ -1988,6 +1988,11 @@ def load_lenient(m, sd, what, allow_fresh_ehead=False, allow_fresh_head=False):
             sd = {k: v for k, v in sd.items() if not k.startswith("head.")}
             fresh_parts.add("head")
             print(f"{what}: fresh value head (dropped {len(sd_h)} mismatched head tensors from checkpoint)")
+    if getattr(m, "t1_split_world", False):
+        drop_sp = [k for k in sd if k.startswith("spell_enc.") or k.startswith("spell_film.")]
+        if drop_sp:
+            sd = {k: v for k, v in sd.items() if not (k.startswith("spell_enc.") or k.startswith("spell_film."))}
+            print(f"{what}: dropped {len(drop_sp)} spell_enc/spell_film tensors for t1_split_world=True")
     missing = [k for k in cur if k not in sd]
     ok_missing = lambda k: (
         ".gp." in k
@@ -2211,6 +2216,32 @@ def has_kid_move_gather(path):
 
 def has_kid_adv(path):
     return bool(path) and bool(_meta_of(path).get("kid_adv"))
+
+
+def has_t1_split_world(path):
+    """Detect whether a checkpoint file or dir uses `--t1-split-world` (public-only `PosNetArb` trunk)."""
+    if not path:
+        return False
+    d = path if os.path.isdir(path) else os.path.dirname(path)
+    if d and os.path.isdir(d):
+        for fn in ("lattice.json", "meta.json"):
+            jp = os.path.join(d, fn)
+            if os.path.exists(jp):
+                with open(jp) as f:
+                    val = json.load(f).get("t1_split_world")
+                if val is not None:
+                    return bool(val)
+    net_p = os.path.join(path, "net.pt") if os.path.isdir(path) else path
+    if net_p and os.path.isfile(net_p):
+        shapes = _sd_shapes(net_p)
+        if (
+            "stem.0.weight" in shapes
+            and "rdur_proj.weight" in shapes
+            and "spell_film.weight" not in shapes
+            and not any(k.startswith("spell_enc.") for k in shapes)
+        ):
+            return True
+    return False
 
 
 def lview_v2_of(path):
@@ -3269,6 +3300,7 @@ class PosNetArb(nn.Module):
         n_global_scalars=N_GLOBAL_SCALARS,
         per_side_necro=None,
         dur_feat_dim=None,
+        t1_split_world=False,
     ):
         super().__init__()
         self.ch = int(ch)
@@ -3282,6 +3314,9 @@ class PosNetArb(nn.Module):
         self.n_scalars, self.per_side_necro = resolve_arb_scalar_cfg(n_global_scalars, per_side_necro)
         self.pos_scalars = self.n_scalars - 3
         self.spells_enabled = (self.n_scalars == N_GLOBAL_SCALARS_S50)
+        self.t1_split_world = bool(t1_split_world)
+        if self.t1_split_world:
+            assert self.spells_enabled, "PosNetArb(t1_split_world=True) requires spells_enabled (n_global_scalars=50)"
         if dur_feat_dim is None:
             self.dur_feat_dim = DUR_FEAT_DIM_FULL if self.d_unit >= D_UNIT_SPELLS_FULL else DUR_FEAT_DIM
         else:
@@ -3311,10 +3346,14 @@ class PosNetArb(nn.Module):
         nn.init.zeros_(self.t0_film.bias)
 
         if self.spells_enabled:
-            self.spell_enc = SpellEncoder()
-            self.spell_film = nn.Linear(SPELL_CTX_DIM, 2 * self.ch)
-            nn.init.zeros_(self.spell_film.weight)
-            nn.init.zeros_(self.spell_film.bias)
+            if self.t1_split_world:
+                self.spell_enc = None
+                self.spell_film = None
+            else:
+                self.spell_enc = SpellEncoder()
+                self.spell_film = nn.Linear(SPELL_CTX_DIM, 2 * self.ch)
+                nn.init.zeros_(self.spell_film.weight)
+                nn.init.zeros_(self.spell_film.bias)
             self.rdur_proj = nn.Conv2d(self.dur_feat_dim, self.ch, 1, bias=False)
             nn.init.zeros_(self.rdur_proj.weight)
             self.register_buffer("dur_flags_lut", _make_dur_flags_lut(), persistent=False)
@@ -3380,14 +3419,15 @@ class PosNetArb(nn.Module):
         b = gb[:, self.ch :].reshape(-1, self.ch, 1, 1)
         if self.spells_enabled:
             bsz = h.shape[0]
-            if rspell is None:
-                rspell = torch.zeros((bsz, SPELL_CHANNELS, NUM_SPELLS), dtype=torch.uint8, device=h.device)
+            if self.spell_enc is not None:
+                if rspell is None:
+                    rspell = torch.zeros((bsz, SPELL_CHANNELS, NUM_SPELLS), dtype=torch.uint8, device=h.device)
+                sp_ctx, _ = self.spell_enc(rspell, dtype=h.dtype)
+                sgb = self.spell_film(sp_ctx)
+                g = g + sgb[:, : self.ch].reshape(-1, self.ch, 1, 1)
+                b = b + sgb[:, self.ch :].reshape(-1, self.ch, 1, 1)
             if rdur is None:
                 rdur = torch.zeros((bsz, CELLS, DUR_BYTES), dtype=torch.uint8, device=h.device)
-            sp_ctx, _ = self.spell_enc(rspell, dtype=h.dtype)
-            sgb = self.spell_film(sp_ctx)
-            g = g + sgb[:, : self.ch].reshape(-1, self.ch, 1, 1)
-            b = b + sgb[:, self.ch :].reshape(-1, self.ch, 1, 1)
             y_rdur = self.rdur_proj(
                 encode_dur_planes(
                     rdur, self.dur_flags_lut, self.dur_num_scale, dtype=h.dtype,
@@ -4742,10 +4782,11 @@ class Tier1ExportArbFolded(nn.Module):
         g = gb[:, : self.trunk_ch].reshape(-1, self.trunk_ch, 1, 1)
         b = gb[:, self.trunk_ch :].reshape(-1, self.trunk_ch, 1, 1)
         if self.spells_enabled:
-            sp_ctx, _ = self.trunk.net.spell_enc(rspell, dtype=dtype)
-            sgb = self.trunk.net.spell_film(sp_ctx)
-            g = g + sgb[:, : self.trunk_ch].reshape(-1, self.trunk_ch, 1, 1)
-            b = b + sgb[:, self.trunk_ch :].reshape(-1, self.trunk_ch, 1, 1)
+            if self.trunk.net.spell_enc is not None:
+                sp_ctx, _ = self.trunk.net.spell_enc(rspell, dtype=dtype)
+                sgb = self.trunk.net.spell_film(sp_ctx)
+                g = g + sgb[:, : self.trunk_ch].reshape(-1, self.trunk_ch, 1, 1)
+                b = b + sgb[:, self.trunk_ch :].reshape(-1, self.trunk_ch, 1, 1)
             rdur_p = rdur_cells.transpose(1, 2).reshape(-1, self.dur_feat_dim, N, N)
             h = h * (1.0 + torch.tanh(g)) + b + self.trunk.net.rdur_proj(rdur_p)
         else:
@@ -4799,6 +4840,180 @@ class Tier1ExportArbFolded(nn.Module):
             v1 = self.trunk.net.head(h_trunk).reshape(-1)
 
         return torch.sigmoid(v1), (yh_base.half() if self.fp16_out else yh_base.float())
+
+
+class Tier1BoardExportArbFolded(nn.Module):
+    """Folded public-board `tier1_board.onnx` export wrapper for `arb24` `--t1-split-world` (GPU TRT EP).
+
+    Runs `PosNetArb` trunk + folded `T2NetArb` public base stem (`yh_base`) + precomputed public root bias
+    (`r_bias_pub`) ONCE per unique public board `u`, with ZERO `rspell` input.
+
+    Inputs (8, exact `tier1.onnx` order & dtypes minus `rspell`):
+      `rboard: i32[u, CELLS]`, `rterr: i32[u, CELLS]`, `rscal: f32[u, n_scalars]`,
+      `rreinf: f32[u, 24, 2]`, `rtbl: f32[u, 24, d_unit]`, `rt0_ctx: f32[u, 32]`,
+      `rnecro: f32[u, 2, d_unit]`, `rdur: u8[u, CELLS, 4]`.
+    Outputs (2):
+      `h: f16[u, ch, N, N]` (pre-ReLU folded `yh_base`, exact same layout as `tier1.onnx`'s `h`),
+      `r_bias_pub: f32[u, ch]` (`F.linear(rscal, w_scal_root) + F.linear(reinf_stat, w_reinf_stat) + F.linear(rreinf.reshape(-1, 48), w_reinf_ord)`).
+    """
+
+    def __init__(self, trunk, t2, folded=None, fp16_out=True, fuse_gpool_se=True):
+        super().__init__()
+        assert bool(getattr(trunk.net, "spells_enabled", False)), "Tier1BoardExportArbFolded requires spells_enabled=True"
+        assert bool(getattr(trunk.net, "t1_split_world", False)), "Tier1BoardExportArbFolded requires trunk.net.t1_split_world=True"
+        assert trunk.net.spell_enc is None and trunk.net.spell_film is None, (
+            "Tier1BoardExportArbFolded requires public-only PosNetArb (spell_enc=None, spell_film=None)"
+        )
+        assert bool(trunk.net.per_side_necro), "Tier1BoardExportArbFolded requires per_side_necro=True"
+        assert t2 is not None, "Tier1BoardExportArbFolded requires t2"
+        assert int(t2.n_scalars) == int(trunk.net.n_scalars) and bool(t2.per_side_necro) == bool(trunk.net.per_side_necro), (
+            trunk.net.n_scalars, trunk.net.per_side_necro, t2.n_scalars, t2.per_side_necro
+        )
+        assert bool(getattr(t2, "spells_enabled", False))
+        assert int(getattr(t2, "dur_feat_dim", DUR_FEAT_DIM)) == int(getattr(trunk.net, "dur_feat_dim", DUR_FEAT_DIM))
+
+        self.trunk = fuse_resblocks_for_export(trunk) if fuse_gpool_se else trunk
+        self.fp16_out = bool(fp16_out)
+        self.n_scalars = int(trunk.net.n_scalars)
+        self.per_side_necro = True
+        self.spells_enabled = True
+        self.dur_feat_dim = int(getattr(trunk.net, "dur_feat_dim", DUR_FEAT_DIM))
+        self.d_unit = int(trunk.net.d_unit)
+        self.trunk_ch = int(trunk.net.ch)
+
+        sf = fold_posnet_arb_stem(trunk.net)
+        dev = sf["stem_base_w"].device
+        bp = int(sf["stem_base_w"].shape[1])
+        self.stem_base = nn.Conv2d(bp, self.trunk_ch, 3, padding=1, bias=False).to(dev)
+        with torch.no_grad():
+            self.stem_base.weight.copy_(sf["stem_base_w"])
+        self.register_buffer("stem_dyn_w", sf["stem_dyn_w"], persistent=False)
+        self.register_buffer("stem_const_map", sf["stem_const_map"], persistent=False)
+        self.register_buffer("region_idx", sf["region_idx"], persistent=False)
+        self.register_buffer("row_iota", torch.arange(4096, dtype=torch.int64, device=dev), persistent=False)
+        self.register_buffer("terr_lut", trunk.net.terr_lut.detach().float().to(dev).clone(), persistent=False)
+        self.register_buffer("necro_vec", trunk.net.necro_vec.detach().float().to(dev).clone(), persistent=False)
+        self.register_buffer("zombie_vec", trunk.net.zombie_vec.detach().float().to(dev).clone(), persistent=False)
+        self.register_buffer("dur_flags_lut", _make_dur_flags_lut().to(dev), persistent=False)
+        self.register_buffer("dur_num_scale", torch.tensor(DUR_NUM_SCALE, dtype=torch.float32, device=dev).view(1, 1, 3), persistent=False)
+        if self.dur_feat_dim == DUR_FEAT_DIM_FULL:
+            self.register_buffer("dur_b0_lut", _make_dur_b0_lut().to(dev), persistent=False)
+            self.register_buffer("dur_b2_lut", _make_dur_b2_lut().to(dev), persistent=False)
+        else:
+            self.dur_b0_lut = None
+            self.dur_b2_lut = None
+
+        f = fold_t2_arb_weights(t2) if folded is None else folded
+        self.ch = int(f["w_h"].shape[0])
+        self.register_buffer("w_h", f["w_h"][:, :, None, None].clone(), persistent=False)
+        self.register_buffer("w_base", f["w_base"][:, :, None, None].clone(), persistent=False)
+        self.register_buffer("w_t0_ctx", f["w_t0_ctx"].clone(), persistent=False)
+        self.register_buffer("bn_bias", f["bn_bias"].clone(), persistent=False)
+        self.register_buffer("w_rdur_t", f["w_rdur"].T.clone(), persistent=False)  # [DUR_FEAT_DIM, ch]
+        root_mask = t2.root_scal_mask.detach().float().to(f["w_scal"].device)  # [1, n_scalars]
+        self.register_buffer("w_scal_root", (f["w_scal"] * root_mask).clone(), persistent=False)
+        self.register_buffer("w_reinf_stat", f["w_reinf_stat"].clone(), persistent=False)
+        self.register_buffer("w_reinf_ord", f["w_reinf_ord"].clone(), persistent=False)
+
+    def _expand_base_direct(self, rboard, rterr, rtbl_d, rn):
+        d = self.d_unit
+        rn_d = rn.to(dtype=rtbl_d.dtype)
+        u26_my, z1 = _arb_build_u26(rtbl_d, self.necro_vec, self.zombie_vec, necro_override=rn_d[:, 0:1, :])
+        u26_opp, _ = _arb_build_u26(rtbl_d, self.necro_vec, self.zombie_vec, necro_override=rn_d[:, 1:2, :])
+        z26 = u26_my * 0.0
+        z1_26 = torch.cat([z1, z1], dim=2)
+        cell_lut = torch.cat([z1_26, torch.cat([u26_my, z26], dim=2), torch.cat([z26, u26_opp], dim=2)], dim=1)
+        b_idx = self.row_iota[: rboard.shape[0]]
+        flat_idx = (b_idx.unsqueeze(1) * 53 + rboard.long()).reshape(-1)
+        board_stats = cell_lut.reshape(-1, 2 * d).index_select(0, flat_idx).reshape(-1, CELLS, 2 * d).transpose(1, 2).reshape(-1, 2 * d, N, N)
+        terr = self.terr_lut.to(dtype=rtbl_d.dtype).index_select(0, rterr.reshape(-1).long()).reshape(-1, CELLS, 2).transpose(1, 2).reshape(-1, 2, N, N)
+        return torch.cat([board_stats, terr], dim=1)
+
+    def _forward_trunk_folded(self, rboard, rterr, rscal, rreinf, rtbl, rt0_ctx, rnecro, rdur_cells):
+        dtype = rscal.dtype
+        rtbl_d = rtbl.to(dtype=dtype)
+        rreinf_d = rreinf.to(dtype=dtype)
+        rt0_d = rt0_ctx.to(dtype=dtype)
+        base_p = self._expand_base_direct(rboard, rterr, rtbl_d, rnecro)
+        reinf_stat = _arb_reinf_stat(rreinf_d, rtbl_d, d_unit=self.d_unit)
+        sc_pos = torch.cat([rscal[:, :9], rscal[:, 12 : self.n_scalars]], dim=1)
+        dyn_vec = torch.cat([sc_pos, reinf_stat, rt0_d, rreinf_d.reshape(-1, MAX_ROSTER_SLOTS * 2)], dim=1)
+        y_dyn = (
+            F.linear(dyn_vec, self.stem_dyn_w)
+            .reshape(-1, self.trunk_ch, 9)
+            .index_select(2, self.region_idx)
+            .reshape(-1, self.trunk_ch, N, N)
+        )
+        h = F.relu(self.stem_base(base_p) + y_dyn + self.stem_const_map)
+        gb = self.trunk.net.t0_film(rt0_d)
+        g = gb[:, : self.trunk_ch].reshape(-1, self.trunk_ch, 1, 1)
+        b = gb[:, self.trunk_ch :].reshape(-1, self.trunk_ch, 1, 1)
+        rdur_p = rdur_cells.transpose(1, 2).reshape(-1, self.dur_feat_dim, N, N)
+        h = h * (1.0 + torch.tanh(g)) + b + self.trunk.net.rdur_proj(rdur_p)
+        h = self.trunk.net.blocks(h)
+        if self.trunk.net.tf_blocks is not None:
+            h = self.trunk.net.tf_blocks(h)
+        return h, base_p, reinf_stat
+
+    def forward(self, rboard, rterr, rscal, rreinf, rtbl, rt0_ctx, rnecro, rdur):
+        rdur_cells = encode_dur_cells(
+            rdur, self.dur_flags_lut, self.dur_num_scale, dtype=rscal.dtype,
+            dur_b0_lut=self.dur_b0_lut, dur_b2_lut=self.dur_b2_lut,
+        )
+        h_trunk, base28, reinf_stat = self._forward_trunk_folded(
+            rboard, rterr, rscal, rreinf, rtbl, rt0_ctx, rnecro, rdur_cells
+        )
+        yh = F.conv2d(h_trunk, self.w_h)
+        yb = F.conv2d(base28, self.w_base)
+        yt = (F.linear(rt0_ctx, self.w_t0_ctx) + self.bn_bias).reshape(-1, self.ch, 1, 1)
+        y_rdur = torch.matmul(rdur_cells, self.w_rdur_t).transpose(1, 2).reshape(-1, self.ch, N, N)
+        yh_base = yh + yb + yt + y_rdur
+        r_bias_pub = (
+            F.linear(rscal, self.w_scal_root)
+            + F.linear(reinf_stat, self.w_reinf_stat)
+            + F.linear(rreinf.reshape(-1, MAX_ROSTER_SLOTS * 2), self.w_reinf_ord)
+        )
+        return (yh_base.half() if self.fp16_out else yh_base.float()), r_bias_pub.float()
+
+
+class Tier1WorldHeadExportArbFolded(nn.Module):
+    """Folded per-world `tier1_world_head.onnx` export wrapper for `arb24` `--t1-split-world` (GPU TRT EP).
+
+    Option 1 (shared T2 `48x6` root-value head): gathers public `(h_pub, r_bias_pub)` via `pub_idx`,
+    adds per-world `w_spell_ctx(t2_spell_enc(rspell))`, and evaluates `t2.blocks -> vconv/vfc[col] + vhead_res`.
+
+    Inputs (4, exact names, order, & dtypes):
+      `h_pub: f16[u, ch, N, N]`, `r_bias_pub: f32[u, ch]`, `pub_idx: i32[b]`, `rspell: u8[b, 4, 46]`.
+    Output (1):
+      `v1: f32[b]` (sigmoid).
+    """
+
+    def __init__(self, t2, pos_value=True, folded=None, fuse_gpool_se=True):
+        super().__init__()
+        assert t2 is not None, "Tier1WorldHeadExportArbFolded requires t2"
+        assert bool(getattr(t2, "spells_enabled", False)), "Tier1WorldHeadExportArbFolded requires spells_enabled=True"
+        f = fold_t2_arb_weights(t2) if folded is None else folded
+        dev = f["w_h"].device
+        self.ch = int(f["w_h"].shape[0])
+        self.pos_value = bool(pos_value)
+        self.t2_spell_enc = copy.deepcopy(t2.spell_enc).to(dev)
+        self.register_buffer("w_spell_ctx", f["w_spell_ctx"].clone(), persistent=False)
+        self.blocks = fuse_resblocks_for_export(t2.blocks) if fuse_gpool_se else copy.deepcopy(t2.blocks)
+        self.vconv = copy.deepcopy(t2.vconv)
+        col = 1 if self.pos_value else 0
+        self.vfc, self.vhead_res = _slice_vhead_col(t2.vfc, t2.vhead_res, col)
+
+    def forward(self, h_pub, r_bias_pub, pub_idx, rspell):
+        idx = pub_idx.long()
+        yh = h_pub.index_select(0, idx).float()
+        rb = r_bias_pub.index_select(0, idx)
+        t2_sp_ctx, _ = self.t2_spell_enc(rspell, dtype=rb.dtype)
+        r_bias = (rb + F.linear(t2_sp_ctx, self.w_spell_ctx)).reshape(-1, self.ch, 1, 1)
+        y = self.blocks(F.relu(yh + r_bias))
+        sv = self.vfc(self.vconv(y).flatten(1))
+        if self.vhead_res is not None:
+            sv = sv + self.vhead_res(y)
+        return torch.sigmoid(sv.reshape(-1))
 
 
 class Tier2ExportArbFolded(nn.Module):
@@ -5899,6 +6114,20 @@ def quantize_t1_onnx_int8_qdq(
     }
 
 
+def _check_onnx_no_uint8_init(path):
+    """Verify ONNX graph validity (`onnx.checker.check_model`) and `uint8_init == 0` (TRT-10 UINT8 rule)."""
+    import onnx
+    from onnx import TensorProto
+
+    m = onnx.load(path)
+    u8_inits = [t.name for t in m.graph.initializer if t.data_type == TensorProto.UINT8]
+    if u8_inits:
+        raise RuntimeError(
+            f"{os.path.basename(path)} contains {len(u8_inits)} unexpected uint8 initializer(s) (e.g. {u8_inits[:4]})"
+        )
+    onnx.checker.check_model(m)
+
+
 def export_onnx_arb(
     t0_net,
     trunk,
@@ -5913,17 +6142,27 @@ def export_onnx_arb(
     t1_cal_inputs=None,
     compact=True,
     split_ehead=True,
+    t1_split_world=None,
 ):
-    """Export `t0.onnx`, `tier1.onnx`, `tier2.onnx`, (optional `tier2_energy.onnx`), and `lattice.json` for `arb24`.
+    """Export `t0.onnx`, `tier1.onnx` (or `tier1_board.onnx` + `tier1_world_head.onnx` when `t1_split_world=True`),
+    `tier2.onnx`, (optional `tier2_energy.onnx`), and `lattice.json` for `arb24`.
     Defaults to lossless Wave-1 Compact Folded + UltraSparse + Lever C fused 4D gpool-se + split `tier2_energy.onnx`
     (`folded=True`, `compact=True`, `split_ehead=True`). Pass `compact=False` for legacy 17-input V3b `tier2.onnx`.
-    When `t1_int8=True`, quantizes ONLY `PosNetArb`'s `128->128` 3x3 convs in `tier1.onnx` via opset-17 INT8 Q/DQ
-    calibrated on `t1_cal_inputs` and writes `"t1_int8": true` into `lattice.json`."""
+    When `t1_int8=True`, quantizes ONLY `PosNetArb`'s `128->128` 3x3 convs in `tier1.onnx` (or `tier1_board.onnx`)
+    via opset-17 INT8 Q/DQ calibrated on `t1_cal_inputs` and writes `"t1_int8": true` into `lattice.json`."""
     if t1_int8:
         if not folded:
             raise ValueError("--t1-int8 requires folded=True")
         if t1_cal_inputs is None:
             raise ValueError("--t1-int8 requires t1_cal_inputs (real arb24 T1 calibration positions)")
+    trunk_split = bool(getattr(trunk.net, "t1_split_world", False))
+    if t1_split_world is None:
+        t1_split_world = trunk_split
+    else:
+        t1_split_world = bool(t1_split_world)
+        assert t1_split_world == trunk_split, (
+            f"export_onnx_arb t1_split_world={t1_split_world} disagrees with trunk.net.t1_split_world={trunk_split}"
+        )
     t0_net.eval()
     trunk.eval()
     t2.eval()
@@ -5937,6 +6176,10 @@ def export_onnx_arb(
     )
     lv_slots = resolve_arb_lv_slots(n_global_scalars, int(t2.kid.out_channels // 2))
     spells_enabled = (n_global_scalars == N_GLOBAL_SCALARS_S50 and lv_slots >= LV_SLOTS_SPELLS_K98)
+    if t1_split_world:
+        assert not (t1_split_world and t1_trunk), "--t1-split-world is incompatible with --t1-trunk"
+        assert spells_enabled, "--t1-split-world requires spells_enabled=True"
+        assert folded and compact, "--t1-split-world requires folded=True and compact=True"
     adv_necro_sel = (
         n_global_scalars in (N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50)
         and lv_slots in (LV_SLOTS_ARB_K73, LV_SLOTS_SPELLS_K98, LV_SLOTS_SPELLS_K104)
@@ -5946,94 +6189,175 @@ def export_onnx_arb(
     dur_feat_dim = int(getattr(t2, "dur_feat_dim", DUR_FEAT_DIM))
     c = trunk.net.stem[0].out_channels
     b = 16
-    t1_inputs = [
-        torch.zeros(b, CELLS, dtype=torch.int32, device=dev),
-        torch.zeros(b, CELLS, dtype=torch.int32, device=dev),
-        torch.zeros(b, n_global_scalars, dtype=torch.float32, device=dev),
-        torch.zeros(b, MAX_ROSTER_SLOTS, 2, dtype=torch.float32, device=dev),
-        torch.zeros(b, MAX_ROSTER_SLOTS, d_unit, dtype=torch.float32, device=dev),
-        torch.zeros(b, T0_CTX_DIM, dtype=torch.float32, device=dev),
-    ]
-    t1_in_names = ["rboard", "rterr", "rscal", "rreinf", "rtbl", "rt0_ctx"]
-    t1_dyn = {
-        "rboard": {0: "b"},
-        "rterr": {0: "b"},
-        "rscal": {0: "b"},
-        "rreinf": {0: "b"},
-        "rtbl": {0: "b"},
-        "rt0_ctx": {0: "b"},
-        "v1": {0: "b"},
-        "h": {0: "b"},
-    }
-    if per_side_necro:
-        t1_inputs.append(torch.zeros(b, 2, d_unit, dtype=torch.float32, device=dev))
-        t1_in_names.append("rnecro")
-        t1_dyn["rnecro"] = {0: "b"}
-    if spells_enabled:
-        t1_inputs.append(torch.zeros(b, SPELL_CHANNELS, NUM_SPELLS, dtype=torch.uint8, device=dev))
-        t1_inputs.append(torch.zeros(b, CELLS, DUR_BYTES, dtype=torch.uint8, device=dev))
-        t1_in_names.extend(["rspell", "rdur"])
-        t1_dyn["rspell"] = {0: "b"}
-        t1_dyn["rdur"] = {0: "b"}
-    t1_inputs = tuple(t1_inputs)
     t1_path = os.path.join(out, "tier1.onnx")
+    t1_board_path = os.path.join(out, "tier1_board.onnx")
+    t1_world_path = os.path.join(out, "tier1_world_head.onnx")
+    t0_path_out = os.path.join(out, "t0.onnx")
+    t2_path_out = os.path.join(out, "tier2.onnx")
     t2e_path = os.path.join(out, "tier2_energy.onnx")
     eff_compact = bool(folded and compact)
     eff_split_ehead = bool(eff_compact and split_ehead)
-    if folded:
+    if t1_split_world:
+        u = 8
+        t1b_inputs = (
+            torch.zeros(u, CELLS, dtype=torch.int32, device=dev),
+            torch.zeros(u, CELLS, dtype=torch.int32, device=dev),
+            torch.zeros(u, n_global_scalars, dtype=torch.float32, device=dev),
+            torch.zeros(u, MAX_ROSTER_SLOTS, 2, dtype=torch.float32, device=dev),
+            torch.zeros(u, MAX_ROSTER_SLOTS, d_unit, dtype=torch.float32, device=dev),
+            torch.zeros(u, T0_CTX_DIM, dtype=torch.float32, device=dev),
+            torch.zeros(u, 2, d_unit, dtype=torch.float32, device=dev),
+            torch.zeros(u, CELLS, DUR_BYTES, dtype=torch.uint8, device=dev),
+        )
+        t1b_in_names = ["rboard", "rterr", "rscal", "rreinf", "rtbl", "rt0_ctx", "rnecro", "rdur"]
+        t1b_dyn = {name: {0: "u"} for name in t1b_in_names}
+        t1b_dyn["h"] = {0: "u"}
+        t1b_dyn["r_bias_pub"] = {0: "u"}
+        t1w_inputs = (
+            torch.zeros(u, int(t2.ch), N, N, dtype=torch.float16, device=dev),
+            torch.zeros(u, int(t2.ch), dtype=torch.float32, device=dev),
+            (torch.arange(b, dtype=torch.int32, device=dev) % u),
+            torch.zeros(b, SPELL_CHANNELS, NUM_SPELLS, dtype=torch.uint8, device=dev),
+        )
+        t1w_in_names = ["h_pub", "r_bias_pub", "pub_idx", "rspell"]
+        t1w_dyn = {
+            "h_pub": {0: "u"},
+            "r_bias_pub": {0: "u"},
+            "pub_idx": {0: "b"},
+            "rspell": {0: "b"},
+            "v1": {0: "b"},
+        }
         f_w = fold_t2_arb_weights(t2)
-        export_t0_onnx_folded(t0_net, t2, os.path.join(out, "t0.onnx"), dev, folded=f_w)
-        t1_mod = Tier1ExportArbFolded(
-            trunk, t2, use_t2_value=not t1_trunk, pos_value=not t1_node, folded=f_w
-        ).to(dev).eval()
+        export_t0_onnx_folded(t0_net, t2, t0_path_out, dev, folded=f_w)
+        t1b_mod = Tier1BoardExportArbFolded(trunk, t2, folded=f_w).to(dev).eval()
         torch.onnx.export(
-            t1_mod,
-            t1_inputs,
-            t1_path,
-            input_names=t1_in_names,
-            output_names=["v1", "h"],
-            dynamic_axes=t1_dyn,
+            t1b_mod,
+            t1b_inputs,
+            t1_board_path,
+            input_names=t1b_in_names,
+            output_names=["h", "r_bias_pub"],
+            dynamic_axes=t1b_dyn,
             opset_version=17,
             dynamo=False,
         )
         if t1_int8:
-            # Note: Ada sm_89 FP8 (`FLOAT8E4M3FN` opset 19/21 Q/DQ) is intentionally not wired:
-            # ORT 1.26.0's TensorRT EP exposes neither `trt_fp8_enable` nor `kSTRONGLY_TYPED`,
-            # so TRT 10.13 emits 160 strongly-typed warnings, breaks Conv+Add+ReLU fusion, and
-            # runs 0.76-0.81x slower than FP16, whereas INT8 Q/DQ fuses all 20/20 ResBlock convs
-            # onto native `sm86_xmma_fprop_implicit_gemm_..._i8f16_i8i32` INT8 Tensor Core tactics.
-            qinfo = quantize_t1_onnx_int8_qdq(t1_path, t1_path, t1_cal_inputs, target_ch=int(c))
+            qinfo = quantize_t1_onnx_int8_qdq(t1_board_path, t1_board_path, t1_cal_inputs, target_ch=int(c))
             print(
-                f"t1_int8: quantized {qinfo['n_convs']} PosNetArb {qinfo['target_ch']}->{qinfo['target_ch']} 3x3 convs "
-                f"(opset 17 INT8 Q/DQ, uint8_init={qinfo['uint8_init']}, {qinfo['n_cal']} cal samples @ p{qinfo['percentile']})"
+                f"t1_int8 (split-world): quantized {qinfo['n_convs']} PosNetArb {qinfo['target_ch']}->{qinfo['target_ch']} 3x3 convs "
+                f"in tier1_board.onnx (opset 17 INT8 Q/DQ, uint8_init={qinfo['uint8_init']}, {qinfo['n_cal']} cal samples @ p{qinfo['percentile']})"
             )
-        if eff_compact:
-            export_tier2_onnx_arb_compact(
-                t2, os.path.join(out, "tier2.onnx"), dev, folded=f_w, include_ehead=not eff_split_ehead
-            )
-            if eff_split_ehead:
-                export_tier2_energy_onnx_arb_folded(t2, t2e_path, dev, folded=f_w)
-            elif os.path.exists(t2e_path):
-                os.remove(t2e_path)
-        else:
-            export_tier2_onnx_arb_folded(t2, os.path.join(out, "tier2.onnx"), dev, folded=f_w)
-            if os.path.exists(t2e_path):
-                os.remove(t2e_path)
-    else:
-        export_t0_onnx(t0_net, os.path.join(out, "t0.onnx"), dev)
+        t1w_mod = Tier1WorldHeadExportArbFolded(t2, pos_value=not t1_node, folded=f_w).to(dev).eval()
         torch.onnx.export(
-            Tier1ExportArb(trunk, None if t1_trunk else t2, pos_value=not t1_node).to(dev).eval(),
-            t1_inputs,
-            t1_path,
-            input_names=t1_in_names,
-            output_names=["v1", "h"],
-            dynamic_axes=t1_dyn,
+            t1w_mod,
+            t1w_inputs,
+            t1_world_path,
+            input_names=t1w_in_names,
+            output_names=["v1"],
+            dynamic_axes=t1w_dyn,
             opset_version=17,
             dynamo=False,
         )
-        export_tier2_onnx_arb(t2, c, os.path.join(out, "tier2.onnx"), dev)
-        if os.path.exists(t2e_path):
+        if os.path.exists(t1_path):
+            os.remove(t1_path)
+        export_tier2_onnx_arb_compact(
+            t2, t2_path_out, dev, folded=f_w, include_ehead=not eff_split_ehead
+        )
+        checked_paths = [t0_path_out, t1_board_path, t1_world_path, t2_path_out]
+        if eff_split_ehead:
+            export_tier2_energy_onnx_arb_folded(t2, t2e_path, dev, folded=f_w)
+            checked_paths.append(t2e_path)
+        elif os.path.exists(t2e_path):
             os.remove(t2e_path)
+        for p_chk in checked_paths:
+            _check_onnx_no_uint8_init(p_chk)
+    else:
+        t1_inputs = [
+            torch.zeros(b, CELLS, dtype=torch.int32, device=dev),
+            torch.zeros(b, CELLS, dtype=torch.int32, device=dev),
+            torch.zeros(b, n_global_scalars, dtype=torch.float32, device=dev),
+            torch.zeros(b, MAX_ROSTER_SLOTS, 2, dtype=torch.float32, device=dev),
+            torch.zeros(b, MAX_ROSTER_SLOTS, d_unit, dtype=torch.float32, device=dev),
+            torch.zeros(b, T0_CTX_DIM, dtype=torch.float32, device=dev),
+        ]
+        t1_in_names = ["rboard", "rterr", "rscal", "rreinf", "rtbl", "rt0_ctx"]
+        t1_dyn = {
+            "rboard": {0: "b"},
+            "rterr": {0: "b"},
+            "rscal": {0: "b"},
+            "rreinf": {0: "b"},
+            "rtbl": {0: "b"},
+            "rt0_ctx": {0: "b"},
+            "v1": {0: "b"},
+            "h": {0: "b"},
+        }
+        if per_side_necro:
+            t1_inputs.append(torch.zeros(b, 2, d_unit, dtype=torch.float32, device=dev))
+            t1_in_names.append("rnecro")
+            t1_dyn["rnecro"] = {0: "b"}
+        if spells_enabled:
+            t1_inputs.append(torch.zeros(b, SPELL_CHANNELS, NUM_SPELLS, dtype=torch.uint8, device=dev))
+            t1_inputs.append(torch.zeros(b, CELLS, DUR_BYTES, dtype=torch.uint8, device=dev))
+            t1_in_names.extend(["rspell", "rdur"])
+            t1_dyn["rspell"] = {0: "b"}
+            t1_dyn["rdur"] = {0: "b"}
+        t1_inputs = tuple(t1_inputs)
+        for stale_p in (t1_board_path, t1_world_path):
+            if os.path.exists(stale_p):
+                os.remove(stale_p)
+        if folded:
+            f_w = fold_t2_arb_weights(t2)
+            export_t0_onnx_folded(t0_net, t2, t0_path_out, dev, folded=f_w)
+            t1_mod = Tier1ExportArbFolded(
+                trunk, t2, use_t2_value=not t1_trunk, pos_value=not t1_node, folded=f_w
+            ).to(dev).eval()
+            torch.onnx.export(
+                t1_mod,
+                t1_inputs,
+                t1_path,
+                input_names=t1_in_names,
+                output_names=["v1", "h"],
+                dynamic_axes=t1_dyn,
+                opset_version=17,
+                dynamo=False,
+            )
+            if t1_int8:
+                # Note: Ada sm_89 FP8 (`FLOAT8E4M3FN` opset 19/21 Q/DQ) is intentionally not wired:
+                # ORT 1.26.0's TensorRT EP exposes neither `trt_fp8_enable` nor `kSTRONGLY_TYPED`,
+                # so TRT 10.13 emits 160 strongly-typed warnings, breaks Conv+Add+ReLU fusion, and
+                # runs 0.76-0.81x slower than FP16, whereas INT8 Q/DQ fuses all 20/20 ResBlock convs
+                # onto native `sm86_xmma_fprop_implicit_gemm_..._i8f16_i8i32` INT8 Tensor Core tactics.
+                qinfo = quantize_t1_onnx_int8_qdq(t1_path, t1_path, t1_cal_inputs, target_ch=int(c))
+                print(
+                    f"t1_int8: quantized {qinfo['n_convs']} PosNetArb {qinfo['target_ch']}->{qinfo['target_ch']} 3x3 convs "
+                    f"(opset 17 INT8 Q/DQ, uint8_init={qinfo['uint8_init']}, {qinfo['n_cal']} cal samples @ p{qinfo['percentile']})"
+                )
+            if eff_compact:
+                export_tier2_onnx_arb_compact(
+                    t2, t2_path_out, dev, folded=f_w, include_ehead=not eff_split_ehead
+                )
+                if eff_split_ehead:
+                    export_tier2_energy_onnx_arb_folded(t2, t2e_path, dev, folded=f_w)
+                elif os.path.exists(t2e_path):
+                    os.remove(t2e_path)
+            else:
+                export_tier2_onnx_arb_folded(t2, t2_path_out, dev, folded=f_w)
+                if os.path.exists(t2e_path):
+                    os.remove(t2e_path)
+        else:
+            export_t0_onnx(t0_net, t0_path_out, dev)
+            torch.onnx.export(
+                Tier1ExportArb(trunk, None if t1_trunk else t2, pos_value=not t1_node).to(dev).eval(),
+                t1_inputs,
+                t1_path,
+                input_names=t1_in_names,
+                output_names=["v1", "h"],
+                dynamic_axes=t1_dyn,
+                opset_version=17,
+                dynamo=False,
+            )
+            export_tier2_onnx_arb(t2, c, t2_path_out, dev)
+            if os.path.exists(t2e_path):
+                os.remove(t2e_path)
     meta = {
         "c_trunk": int(c),
         "trunk_gather": True,
@@ -6049,6 +6373,7 @@ def export_onnx_arb(
         "max_kids": ARB_MAX_KIDS,
         "lview": True,
         "lview_v2": True,
+        "t1_split_world": bool(t1_split_world),
     }
     if adv_necro_sel:
         meta["adv_necro_sel"] = True
@@ -6110,13 +6435,14 @@ def resolve_t0_path(t0_arg="", init_arg="", t1_arg=""):
 def build_t1_arb(
     arch, hex_planes=False, rich_head=False, pos_tf=0, d_unit=D_UNIT,
     n_global_scalars=N_GLOBAL_SCALARS, per_side_necro=None, dur_feat_dim=None,
+    t1_split_world=False,
 ):
     body = arch[4:] if arch.startswith("pos:") else arch[4:] if arch.startswith("res:") else arch
     ch, blocks, heads = parse_arch(body)
     return PosNetArb(
         ch, blocks, hex_planes=hex_planes, rich_head=rich_head, pos_tf=pos_tf, heads=heads,
         d_unit=d_unit, n_global_scalars=n_global_scalars, per_side_necro=per_side_necro,
-        dur_feat_dim=dur_feat_dim,
+        dur_feat_dim=dur_feat_dim, t1_split_world=t1_split_world,
     )
 
 
@@ -10088,6 +10414,15 @@ def _run_arb_roster_main(
                 "run python/upgrade_necro_sel.py first."
             )
     spells_enabled = (n_global_scalars == N_GLOBAL_SCALARS_S50 and lv_slots >= LV_SLOTS_SPELLS_K98)
+    t1_split_world = bool(
+        getattr(args, "t1_split_world", False)
+        or has_t1_split_world(args.t1)
+        or has_t1_split_world(args.init)
+        or (args.average and any(has_t1_split_world(d) for d in args.average))
+    )
+    if t1_split_world:
+        assert not (t1_split_world and args.t1_trunk), "--t1-split-world is incompatible with --t1-trunk"
+        assert spells_enabled, "--t1-split-world requires spells_enabled (s50/k98 or s50/k104)"
     adv_necro_sel = (
         n_global_scalars in (N_GLOBAL_SCALARS_S36, N_GLOBAL_SCALARS_S50)
         and lv_slots in (LV_SLOTS_ARB_K73, LV_SLOTS_SPELLS_K98, LV_SLOTS_SPELLS_K104)
@@ -10096,7 +10431,8 @@ def _run_arb_roster_main(
         f"arb_roster: enabled (D_UNIT={d_unit}, MAX_ROSTER_SLOTS={MAX_ROSTER_SLOTS}, "
         f"LV_SLOTS_ARB={lv_slots}, N_GLOBAL_SCALARS={n_global_scalars}, "
         f"per_side_necro={per_side_necro}, adv_necro_sel={adv_necro_sel}, "
-        f"spells_enabled={spells_enabled}, dur_feat_dim={dur_feat_dim}, flags_dim={flags_dim})"
+        f"spells_enabled={spells_enabled}, dur_feat_dim={dur_feat_dim}, flags_dim={flags_dim}, "
+        f"t1_split_world={t1_split_world})"
     )
     t0_net = RosterT0Net(d_unit=d_unit).to(dev)
     if t0_sd is not None:
@@ -10107,7 +10443,7 @@ def _run_arb_roster_main(
     net1 = build_t1_arb(
         args.t1_arch, hex_planes=hex_planes, rich_head=t1_rich_head, pos_tf=pos_tf,
         d_unit=d_unit, n_global_scalars=n_global_scalars, per_side_necro=per_side_necro,
-        dur_feat_dim=dur_feat_dim,
+        dur_feat_dim=dur_feat_dim, t1_split_world=t1_split_world,
     ).to(dev)
     if sd1 is not None:
         load_lenient(net1, sd1, "tier 1 (arb)", allow_fresh_head=t1_rich_head)
@@ -10163,6 +10499,7 @@ def _run_arb_roster_main(
             t1_trunk=args.t1_trunk,
             t1_int8=args.t1_int8,
             t1_cal_inputs=t1_cal_inputs,
+            t1_split_world=t1_split_world,
         )
         extra_meta = {
             "arb_roster": True,
@@ -10177,6 +10514,7 @@ def _run_arb_roster_main(
             "max_roster_slots": MAX_ROSTER_SLOTS,
             "max_kids": ARB_MAX_KIDS,
             "lview_v2": True,
+            "t1_split_world": bool(t1_split_world),
             "energy_target": args.energy_target,
             "energy_tau": args.energy_tau,
             "energy_arch": energy_arch,
@@ -10792,6 +11130,7 @@ def _run_arb_roster_main(
         "t1_arch": args.t1_arch, "arch": args.arch, "norm": _sl.NORM, "gpool": _sl.GPOOL, "gpool_se": _sl.GPOOL_SE,
         "hex_planes": hex_planes, "t1_rich_head": t1_rich_head, "pos_tf": pos_tf, "vhead_res": vhead_res,
         "kid_move_gather": kid_move_gather, "kid_adv": kid_adv, "t1_trunk": args.t1_trunk, "t1_node": args.t1_node,
+        "t1_split_world": bool(t1_split_world),
         "swa_start": args.swa_start, "ema_decay": args.ema_decay, "adam_no_decay_1d": args.adam_no_decay_1d,
         "data": [os.path.abspath(d) for d in args.data], "t2_sub": args.t2_sub,
     }
@@ -11183,6 +11522,7 @@ def main():
     ap.add_argument("--t1-trunk", action="store_true", help="tier 1 is the trunk's own value head, trained on the tier-1 targets alone (not the tier-2 node value, whose rooted records carry best-completion targets); overrides --t1-node / --lview's position value for export")
     ap.add_argument("--t1-node", action="store_true", help="--lview: export tier 1 as the node value at the root (as --t1-from-t2) instead of the position-value output")
     ap.add_argument("--t1-int8", action="store_true", help="opt-in INT8 Q/DQ (opset 17) on PosNetArb 128->128 3x3 ResBlock convs in tier1.onnx (calibrated at 99.99%% percentile on 512 real arb24 T1 positions; writes t1_int8: true to lattice.json; default off)")
+    ap.add_argument("--t1-split-world", action="store_true", help="split Spell-Era Tier 1 into public-only PosNetArb trunk (tier1_board.onnx, no rspell) + shared-T2 per-world hand head (tier1_world_head.onnx); requires --arb-roster, spells_enabled, and not --t1-trunk")
     ap.add_argument("--teacher", help="an old-view lattice net dir (net.pt, t2.pt, meta.json): tier-2 targets are its outputs on the same nodes (records need --teacher-view .old files); the position value learns its tier-1 value")
     ap.add_argument("--energy-weight", type=float, default=1.0)
     ap.add_argument("--energy-arch", choices=("orig", "conv3x3_pool"), default=None,
@@ -11411,6 +11751,8 @@ def main():
         )
     if args.t1_int8:
         sys.exit("--t1-int8 requires --arb-roster")
+    if args.t1_split_world:
+        sys.exit("--t1-split-world requires --arb-roster")
     if args.n_scalars is not None:
         n_scalars = int(args.n_scalars)
     else:

@@ -498,6 +498,7 @@ SWA_START=${SWA_START:-0.5}
 OPT_WARM_SCHEDULE=${OPT_WARM_SCHEDULE:-cosine}
 AMP=${AMP:-auto}
 T1_INT8=${T1_INT8:-0}
+export T1_SPLIT_WORLD=${T1_SPLIT_WORLD:-0}
 T1_FP8=${T1_FP8:-0}
 if [ "$T1_FP8" = 1 ]; then
   echo "ERROR: T1_FP8=1 is unsupported on ORT 1.26.0 TensorRT EP (no trt_fp8_enable/kSTRONGLY_TYPED; TRT falls back to FP16+reformat)" >&2
@@ -507,6 +508,9 @@ if [ -z "${LEARN_FLAGS+x}" ]; then
   LEARN_FLAGS="--lview --lview-v2 --norm bn --gpool --gpool-se --kid-move-gather --t1-node"
   if [ "$T1_INT8" = 1 ]; then
     LEARN_FLAGS="$LEARN_FLAGS --t1-int8"
+  fi
+  if [ "$T1_SPLIT_WORLD" = 1 ]; then
+    LEARN_FLAGS="$LEARN_FLAGS --t1-split-world"
   fi
   if [ "$OUTCOME_WEIGHT" != 0 ] && [ "$OUTCOME_WEIGHT" != "0.0" ]; then
     LEARN_FLAGS="$LEARN_FLAGS --outcome-weight $OUTCOME_WEIGHT"
@@ -563,6 +567,8 @@ export STEPS_PLAN_VERIFY_DEEP=${STEPS_PLAN_VERIFY_DEEP:-1}
 export LATTICE_STATIC_TRT=${LATTICE_STATIC_TRT:-1}
 export LATTICE_TRT_CTX_MEM_SHARE=${LATTICE_TRT_CTX_MEM_SHARE:-0}
 export LATTICE_CG1="${LATTICE_CG1:-64,128,256}"
+export LATTICE_CG1_BOARD="${LATTICE_CG1_BOARD:-16,32,64,128}"
+export LATTICE_CG1_WORLD="${LATTICE_CG1_WORLD:-32,64,128,256}"
 export LATTICE_CG2="${LATTICE_CG2:-32:2048,64:4096,128:8192,192:8192,256:16384}"
 export LATTICE_CG2E="${LATTICE_CG2E:-32,64}"
 export LATTICE_PIPE_MIN=${LATTICE_PIPE_MIN:-192}
