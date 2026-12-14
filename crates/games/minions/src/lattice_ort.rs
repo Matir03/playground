@@ -170,10 +170,47 @@ const fn t2_bucket_cost(rows: usize, kids: usize) -> usize {
     rows * 192 + kids
 }
 
+/// Quantization precision mode for `tier1.onnx` TensorRT engine & timing caches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum T1Quant {
+    Fp16,
+    Int8,
+    Fp8,
+}
+
+impl T1Quant {
+    #[inline]
+    const fn cache_suffix(self) -> &'static str {
+        match self {
+            T1Quant::Fp16 => "",
+            T1Quant::Int8 => "_i8",
+            T1Quant::Fp8 => "_f8",
+        }
+    }
+
+    #[inline]
+    const fn is_int8(self) -> bool {
+        matches!(self, T1Quant::Int8)
+    }
+}
+
+/// Append the precision suffix (`""`, `"_i8"`, or `"_f8"`) to a `tier1` TRT cache stem
+/// so FP16, INT8, and FP8 TensorRT engines never collide on `.trt_cache`.
+#[inline]
+fn trt_t1_cache_stem(base: &str, quant: T1Quant) -> String {
+    let suf = quant.cache_suffix();
+    if suf.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}{suf}")
+    }
+}
+
 /// Compact per-architecture tag used to scope `trt_timing_cache/<arch_sig>/`
-/// so TensorRT timing caches stay small (<1.5 MB) and never mix legacy tactics.
+/// so TensorRT timing caches stay small (<1.5 MB) and never mix legacy tactics
+/// or FP16/INT8/FP8 precision modes.
 #[allow(clippy::too_many_arguments)]
-fn trt_arch_sig_ext(
+fn trt_arch_sig_with_quant(
     sparse_planes: usize,
     n_scalars: usize,
     lv_slots: usize,
@@ -182,20 +219,20 @@ fn trt_arch_sig_ext(
     arb_compact: bool,
     c_hs: usize,
     d_unit: usize,
-    t1_int8: bool,
+    t1_quant: T1Quant,
 ) -> String {
     let d_part = if d_unit == D_UNIT_LEGACY {
         String::new()
     } else {
         format!("_d{d_unit}")
     };
-    let i8_part = if t1_int8 { "_i8" } else { "" };
+    let q_part = t1_quant.cache_suffix();
     if arb_roster && arb_compact {
-        format!("arbc{c_hs}_s{n_scalars}_k{lv_slots}{d_part}{i8_part}")
+        format!("arbc{c_hs}_s{n_scalars}_k{lv_slots}{d_part}{q_part}")
     } else if arb_roster && arb_folded {
-        format!("arbf{c_hs}_s{n_scalars}_k{lv_slots}{d_part}{i8_part}")
+        format!("arbf{c_hs}_s{n_scalars}_k{lv_slots}{d_part}{q_part}")
     } else if arb_roster {
-        format!("arb_s{n_scalars}_k{lv_slots}{d_part}{i8_part}")
+        format!("arb_s{n_scalars}_k{lv_slots}{d_part}{q_part}")
     } else {
         let p_part = if sparse_planes == DEFAULT_SPARSE_PLANES {
             String::new()
@@ -212,8 +249,34 @@ fn trt_arch_sig_ext(
         } else {
             format!("_k{lv_slots}")
         };
-        format!("classic{p_part}{s_part}{k_part}{i8_part}")
+        format!("classic{p_part}{s_part}{k_part}{q_part}")
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn trt_arch_sig_ext(
+    sparse_planes: usize,
+    n_scalars: usize,
+    lv_slots: usize,
+    arb_roster: bool,
+    arb_folded: bool,
+    arb_compact: bool,
+    c_hs: usize,
+    d_unit: usize,
+    t1_int8: bool,
+) -> String {
+    trt_arch_sig_with_quant(
+        sparse_planes,
+        n_scalars,
+        lv_slots,
+        arb_roster,
+        arb_folded,
+        arb_compact,
+        c_hs,
+        d_unit,
+        if t1_int8 { T1Quant::Int8 } else { T1Quant::Fp16 },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1383,6 +1446,36 @@ struct ArbTurnMeta {
     necros: [NecroSpec; 2],
 }
 
+/// Minimal per-T1-row metadata needed to construct the exact [`HsKey`] matching T2's
+/// `ArbTurnMeta` when GPU-direct D2D pre-inserts `yh_base` into [`HsCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct T1KeyMeta {
+    roster_hash64: u64,
+    avail: [u32; 2],
+    necros: [NecroSpec; 2],
+}
+
+impl Default for T1KeyMeta {
+    fn default() -> Self {
+        T1KeyMeta {
+            roster_hash64: 0,
+            avail: [0, 0],
+            necros: [NECRO_BASIC; 2],
+        }
+    }
+}
+
+impl T1KeyMeta {
+    #[inline]
+    fn from_turn_meta(m: &ArbTurnMeta) -> Self {
+        T1KeyMeta {
+            roster_hash64: m.roster_hash64,
+            avail: m.avail,
+            necros: m.necros,
+        }
+    }
+}
+
 /// Arbitrary-roster (`arb24`) compact inputs carried alongside [`Batch`].
 /// Stores `u8` arrays (`4x` smaller than `i32`/`f32`) and `Arc<T0Out>` for T1 rows,
 /// widening straight into 256B-aligned `pin_in` on the runner.
@@ -1396,6 +1489,8 @@ struct ArbBatch {
     rspell: Vec<u8>,
     rdur: Vec<u8>,
     t1_t0: Vec<Arc<T0Out>>,
+    /// Per-T1-row `(roster_hash64, avail, necros)` keys for GPU-direct `yh_base` D2D into [`HsCache`].
+    t1_hs_meta: Vec<T1KeyMeta>,
     /// Tier-2 inputs (`n2` rows).
     turn_meta: Vec<Arc<ArbTurnMeta>>,
     nfinal: Vec<u8>,
@@ -1404,6 +1499,9 @@ struct ArbBatch {
     /// Wave-1 `s50/k98/d16` Tier-2 spell tensors (`[n2, 4, 46]` & `[n2, CELLS, 4]`, empty when `< s50`).
     nspell: Vec<u8>,
     ndur: Vec<u8>,
+    /// Worker-narrowed `f16` Tier-2 scalars (`[n2, n_scalars]`, populated when `arb_compact = true`)
+    /// so runner threads copy raw `f16` bytes with zero `f32 -> f16` conversion.
+    nscal_f16: Vec<f16>,
     /// Worker-packed `V3b` UltraSparse kids (populated when `arb_folded = true`).
     packed_kids: Vec<PackedKid>,
 }
@@ -1416,12 +1514,14 @@ impl ArbBatch {
         self.rspell.clear();
         self.rdur.clear();
         self.t1_t0.clear();
+        self.t1_hs_meta.clear();
         self.turn_meta.clear();
         self.nfinal.clear();
         self.nflags.clear();
         self.nreinf.clear();
         self.nspell.clear();
         self.ndur.clear();
+        self.nscal_f16.clear();
         self.packed_kids.clear();
     }
 
@@ -1430,6 +1530,7 @@ impl ArbBatch {
         tot_n1: usize,
         tot_n2: usize,
         tot_packed_kids: usize,
+        tot_nscal_f16: usize,
         spells: bool,
     ) {
         let reserve_u8 = |v: &mut Vec<u8>, need: usize| {
@@ -1447,6 +1548,9 @@ impl ArbBatch {
         if self.t1_t0.capacity() < tot_n1 {
             self.t1_t0.reserve(tot_n1 - self.t1_t0.len());
         }
+        if self.t1_hs_meta.capacity() < tot_n1 {
+            self.t1_hs_meta.reserve(tot_n1 - self.t1_hs_meta.len());
+        }
         if self.turn_meta.capacity() < tot_n2 {
             self.turn_meta.reserve(tot_n2 - self.turn_meta.len());
         }
@@ -1457,6 +1561,10 @@ impl ArbBatch {
             reserve_u8(&mut self.nspell, tot_n2 * RSPELL_LEN);
             reserve_u8(&mut self.ndur, tot_n2 * RDUR_LEN);
         }
+        if self.nscal_f16.capacity() < tot_nscal_f16 {
+            self.nscal_f16
+                .reserve(tot_nscal_f16 - self.nscal_f16.len());
+        }
         if self.packed_kids.capacity() < tot_packed_kids {
             self.packed_kids
                 .reserve(tot_packed_kids - self.packed_kids.len());
@@ -1466,7 +1574,7 @@ impl ArbBatch {
     fn push_t1_row(
         &mut self,
         turn: &ArbTurnInputs,
-        t0: Arc<T0Out>,
+        meta: &ArbTurnMeta,
         rscal: &mut Vec<f32>,
         n_scalars: usize,
     ) {
@@ -1484,7 +1592,8 @@ impl ArbBatch {
                 self.rdur.extend_from_slice(cell);
             }
         }
-        self.t1_t0.push(t0);
+        self.t1_t0.push(Arc::clone(&meta.t0));
+        self.t1_hs_meta.push(T1KeyMeta::from_turn_meta(meta));
         rscal.extend_from_slice(&turn.rscal[..n_scalars]);
     }
 
@@ -1494,6 +1603,7 @@ impl ArbBatch {
         node: &ArbNodeInputs,
         nscal: &mut Vec<f32>,
         n_scalars: usize,
+        arb_compact: bool,
     ) {
         self.turn_meta.push(meta);
         self.nfinal.extend_from_slice(&node.nfinal);
@@ -1510,7 +1620,12 @@ impl ArbBatch {
                 self.ndur.extend_from_slice(cell);
             }
         }
-        nscal.extend_from_slice(&node.nscal[..n_scalars]);
+        if arb_compact {
+            self.nscal_f16
+                .extend(node.nscal[..n_scalars].iter().map(|&x| f16::from_f32(x)));
+        } else {
+            nscal.extend_from_slice(&node.nscal[..n_scalars]);
+        }
     }
 }
 
@@ -1653,11 +1768,13 @@ fn recycle_bundle(mut b: Batch, mut o: Outs) {
         || b.arb.as_ref().is_some_and(|a| {
             a.rboard.capacity() > 512 * CELLS
                 || a.nfinal.capacity() > 512 * CELLS
+                || a.nscal_f16.capacity() > 512 * N_GLOBAL_SCALARS_S50
                 || a.packed_kids.capacity() > 65_536
         })
         || b.kids_flat.capacity() > 65_536
         || o.logit.capacity() > 65_536
         || o.value.capacity() > 65_536
+        || o.kid_lv.capacity() > 131_072
         || o.v1.capacity() > 512
         || o.h.capacity() > 512
         || o.kids_len.capacity() > 512
@@ -1686,6 +1803,9 @@ struct SharedBatchOut {
     h_stride: usize,
     logit: Vec<f32>,
     value: Vec<f32>,
+    /// Raw interleaved `f16` `[logit, value]` kid outputs (`2 * total_kids`, compact mode)
+    /// copied straight from `pin_out` so workers unpack `f16 -> f32` off-runner in parallel.
+    kid_lv: Vec<f16>,
     kids_len: Vec<u32>,
     v2: Vec<f32>,
     energy: Vec<f32>,
@@ -1698,6 +1818,7 @@ impl SharedBatchOut {
         self.h_stride = 0;
         self.logit.clear();
         self.value.clear();
+        self.kid_lv.clear();
         self.kids_len.clear();
         self.v2.clear();
         self.energy.clear();
@@ -1726,6 +1847,7 @@ impl Drop for SharedOutLease {
             buf.clear();
             if buf.logit.capacity() <= 131_072
                 && buf.value.capacity() <= 131_072
+                && buf.kid_lv.capacity() <= 262_144
                 && buf.v1.capacity() <= 4096
                 && buf.h_flat.capacity() <= 512 * 128 * CELLS
                 && buf.v2.capacity() <= 4096
@@ -1763,6 +1885,8 @@ struct Outs {
     h: Vec<Trunk>,
     logit: Vec<f32>,
     value: Vec<f32>,
+    /// Raw interleaved `f16` `[logit, value]` kid outputs for direct (non-shared) compact outputs.
+    kid_lv: Vec<f16>,
     kids_len: Vec<u32>,
     v2: Vec<f32>,
     /// Per tier-2 row (NaN when the net has no energy output).
@@ -1778,6 +1902,7 @@ impl Outs {
         self.h.clear();
         self.logit.clear();
         self.value.clear();
+        self.kid_lv.clear();
         self.kids_len.clear();
         self.v2.clear();
         self.energy.clear();
@@ -1805,7 +1930,14 @@ impl Outs {
     #[inline]
     fn logit_slice(&self) -> &[f32] {
         match &self.shared {
-            Some(sh) => &sh.shared.get().logit[sh.ok..sh.ok + sh.mk],
+            Some(sh) => {
+                let b = sh.shared.get();
+                if sh.ok + sh.mk <= b.logit.len() {
+                    &b.logit[sh.ok..sh.ok + sh.mk]
+                } else {
+                    &[]
+                }
+            }
             None => &self.logit,
         }
     }
@@ -1813,8 +1945,32 @@ impl Outs {
     #[inline]
     fn value_slice(&self) -> &[f32] {
         match &self.shared {
-            Some(sh) => &sh.shared.get().value[sh.ok..sh.ok + sh.mk],
+            Some(sh) => {
+                let b = sh.shared.get();
+                if sh.ok + sh.mk <= b.value.len() {
+                    &b.value[sh.ok..sh.ok + sh.mk]
+                } else {
+                    &[]
+                }
+            }
             None => &self.value,
+        }
+    }
+
+    /// Borrow raw interleaved `f16` `[logit, value]` pairs when compact tier-2 delivered
+    /// `kid_lv` directly for off-runner `f16 -> f32` unpacking on worker threads.
+    #[inline]
+    fn kid_lv_slice(&self) -> Option<&[f16]> {
+        match &self.shared {
+            Some(sh) => {
+                let b = sh.shared.get();
+                if b.kid_lv.is_empty() {
+                    None
+                } else {
+                    Some(&b.kid_lv[sh.ok * 2..(sh.ok + sh.mk) * 2])
+                }
+            }
+            None => (!self.kid_lv.is_empty()).then_some(self.kid_lv.as_slice()),
         }
     }
 
@@ -2365,6 +2521,9 @@ pub struct OrtLatticeEval {
     /// `lattice.json` / `meta.json` `arb_folded` (default `false`): `V3b` pre-folded
     /// `T0 -> T1 -> T2` export with `c_hs` trunk channels and UltraSparse kid heads.
     arb_folded: bool,
+    /// `lattice.json` / `meta.json` `arb_compact` (default `false`): Wave-1 compact
+    /// `u8`/`f16`/`k_pack`/`kid_lv` T2 contract.
+    arb_compact: bool,
     /// `lattice.json` / `meta.json` `per_side_necro` (default `false`): `s22` per-side
     /// Necromancer encoding (`rnecro` on `t0.onnx`/`tier1.onnx`, `unecro` on unfolded `tier2.onnx`).
     per_side_necro: bool,
@@ -2488,6 +2647,9 @@ struct RunScratch {
     out_h_stride: usize,
     out_logit: Vec<f32>,
     out_value: Vec<f32>,
+    /// Raw interleaved `f16` `[logit, value]` kid outputs (`2 * total_kids`) for compact tier-2
+    /// off-runner unpacking on worker threads.
+    out_kid_lv: Vec<f16>,
     out_v2: Vec<f32>,
     out_energy: Vec<f32>,
     /// Pool of reusable [`SharedBatchOut`]s recycled from workers after unpack.
@@ -2546,6 +2708,7 @@ impl Default for RunScratch {
             out_h_stride: 0,
             out_logit: Vec::new(),
             out_value: Vec::new(),
+            out_kid_lv: Vec::new(),
             out_v2: Vec::new(),
             out_energy: Vec::new(),
             out_pool: Arc::new(Mutex::new(Vec::with_capacity(8))),
@@ -2638,7 +2801,7 @@ struct PlainSessionCfg {
     dir: PathBuf,
     ep: String,
     fp16: bool,
-    t1_int8: bool,
+    t1_quant: T1Quant,
     c: usize,
     gather: bool,
     arb_roster: bool,
@@ -3005,13 +3168,14 @@ fn build_plain_session(
 ) -> Result<Session> {
     let p = cfg.dir.join(name);
     ensure!(p.is_file(), "missing ONNX model: {}", p.display());
-    let use_int8 = cfg.t1_int8 && name == "tier1.onnx";
-    let raw_stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
-    let stem = if use_int8 {
-        format!("{raw_stem}_i8")
+    let t1_quant = if name == "tier1.onnx" {
+        cfg.t1_quant
     } else {
-        raw_stem.to_string()
+        T1Quant::Fp16
     };
+    let use_int8 = t1_quant.is_int8();
+    let raw_stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let stem = trt_t1_cache_stem(raw_stem, t1_quant);
     let cache = cfg
         .dir
         .join(trt_cache_name_ext(
@@ -3028,7 +3192,7 @@ fn build_plain_session(
         .to_string_lossy()
         .into_owned();
     if cfg.ep == "trt" {
-        let arch_sig = trt_arch_sig_ext(
+        let arch_sig = trt_arch_sig_with_quant(
             cfg.sparse_planes,
             cfg.n_scalars,
             lv_slots,
@@ -3037,7 +3201,7 @@ fn build_plain_session(
             cfg.arb_compact,
             cfg.c,
             cfg.d_unit,
-            use_int8,
+            t1_quant,
         );
         // One engine for every shape. The CUDA EP returned wrong
         // values (NaN, or another row's) for some shapes of the
@@ -4021,7 +4185,12 @@ fn run_plain_s2_arb_range(
     let u = nh as i64;
     let hidx = TensorRef::from_array_view(([n], scratch.hidx.as_slice())).map_err(e)?;
     let outs = if arb_compact {
-        f32_to_f16_vec(&b.nscal[r0 * ns..r1 * ns], &mut scratch.nscal_f16);
+        let nscal_s: &[f16] = if !arb.nscal_f16.is_empty() {
+            &arb.nscal_f16[r0 * ns..r1 * ns]
+        } else {
+            f32_to_f16_vec(&b.nscal[r0 * ns..r1 * ns], &mut scratch.nscal_f16);
+            scratch.nscal_f16.as_slice()
+        };
         let yh_base = TensorRef::from_array_view((
             [u, c as i64, MAPN as i64, MAPN as i64],
             scratch.h.as_slice(),
@@ -4047,8 +4216,7 @@ fn run_plain_s2_arb_range(
             &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
         ))
         .map_err(e)?;
-        let nscal = TensorRef::from_array_view(([n, ns as i64], scratch.nscal_f16.as_slice()))
-            .map_err(e)?;
+        let nscal = TensorRef::from_array_view(([n, ns as i64], nscal_s)).map_err(e)?;
         let k_pack =
             TensorRef::from_array_view(([t as i64], scratch.k_pack.as_slice())).map_err(e)?;
         if spells {
@@ -4278,10 +4446,10 @@ fn run_plain_s2_arb_range(
     };
     let rk = k1 - k0;
     if arb_compact {
-        let (_, klv) = outs["kid_lv"].try_extract_tensor::<f16>().map_err(e)?;
-        for i in 0..rk {
-            scratch.out_logit[k0 + i] = klv[2 * i].to_f32();
-            scratch.out_value[k0 + i] = klv[2 * i + 1].to_f32();
+        if rk > 0 {
+            let (_, klv) = outs["kid_lv"].try_extract_tensor::<f16>().map_err(e)?;
+            debug_assert_eq!(scratch.out_kid_lv.len(), k0 * 2);
+            scratch.out_kid_lv.extend_from_slice(&klv[..rk * 2]);
         }
     } else {
         let (_, lg) = outs["logit"].try_extract_tensor::<f32>().map_err(e)?;
@@ -4318,7 +4486,12 @@ fn run_plain_s2e_arb_range(
     let (nh, _, _) = prepare_t2_range_trunks_only(b, r0, r1, 0, scratch);
     materialize_t2_h(b, c, true, scratch);
     materialize_t2_arb_compact_meta_for(arb, c, d_unit, scratch)?;
-    f32_to_f16_vec(&b.nscal[r0 * ns..r1 * ns], &mut scratch.nscal_f16);
+    let nscal_s: &[f16] = if !arb.nscal_f16.is_empty() {
+        &arb.nscal_f16[r0 * ns..r1 * ns]
+    } else {
+        f32_to_f16_vec(&b.nscal[r0 * ns..r1 * ns], &mut scratch.nscal_f16);
+        scratch.nscal_f16.as_slice()
+    };
     let n = cn as i64;
     let u = nh as i64;
     let yh_base = TensorRef::from_array_view((
@@ -4343,8 +4516,7 @@ fn run_plain_s2e_arb_range(
         &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
     ))
     .map_err(e)?;
-    let nscal =
-        TensorRef::from_array_view(([n, ns as i64], scratch.nscal_f16.as_slice())).map_err(e)?;
+    let nscal = TensorRef::from_array_view(([n, ns as i64], nscal_s)).map_err(e)?;
     let outs = if is_spells_model(ns) {
         let nspell = TensorRef::from_array_view((
             [n, RSPELL_CHANNELS as i64, NUM_SPELLS as i64],
@@ -4446,7 +4618,12 @@ fn run_plain_s2_arb_split_row(
         };
         let hidx = TensorRef::from_array_view(([1i64], scratch.hidx.as_slice())).map_err(e)?;
         let outs = if arb_compact {
-            f32_to_f16_vec(&b.nscal[r * ns..(r + 1) * ns], &mut scratch.nscal_f16);
+            let nscal_s: &[f16] = if !arb.nscal_f16.is_empty() {
+                &arb.nscal_f16[r * ns..(r + 1) * ns]
+            } else {
+                f32_to_f16_vec(&b.nscal[r * ns..(r + 1) * ns], &mut scratch.nscal_f16);
+                scratch.nscal_f16.as_slice()
+            };
             let yh_base = TensorRef::from_array_view((
                 [1i64, c as i64, MAPN as i64, MAPN as i64],
                 scratch.h.as_slice(),
@@ -4472,8 +4649,7 @@ fn run_plain_s2_arb_split_row(
                 &arb.nreinf[r * MAX_ROSTER_SLOTS * 2..(r + 1) * MAX_ROSTER_SLOTS * 2],
             ))
             .map_err(e)?;
-            let nscal = TensorRef::from_array_view(([1i64, ns as i64], scratch.nscal_f16.as_slice()))
-                .map_err(e)?;
+            let nscal = TensorRef::from_array_view(([1i64, ns as i64], nscal_s)).map_err(e)?;
             let k_pack =
                 TensorRef::from_array_view(([t as i64], scratch.k_pack.as_slice())).map_err(e)?;
             if spells {
@@ -4724,10 +4900,8 @@ fn run_plain_s2_arb_split_row(
         if len > 0 {
             if arb_compact {
                 let (_, klv) = outs["kid_lv"].try_extract_tensor::<f16>().map_err(e)?;
-                for i in 0..len {
-                    scratch.out_logit[off + i] = klv[2 * i].to_f32();
-                    scratch.out_value[off + i] = klv[2 * i + 1].to_f32();
-                }
+                debug_assert_eq!(scratch.out_kid_lv.len(), off * 2);
+                scratch.out_kid_lv.extend_from_slice(&klv[..len * 2]);
             } else {
                 let (_, lg) = outs["logit"].try_extract_tensor::<f32>().map_err(e)?;
                 let (_, vl) = outs["value"].try_extract_tensor::<f32>().map_err(e)?;
@@ -4760,11 +4934,12 @@ fn extract_arb_t2_sub_batch(b: &Batch, arb: &ArbBatch, rows: &[usize], include_k
     let ns = b.stride_scalars();
     let spells = is_spells_model(ns);
     let n = rows.len();
+    let has_nscal_f16 = !arb.nscal_f16.is_empty();
     let mut sub = Batch {
         n_scalars: ns,
         slots: b.slots,
         trunk: Vec::with_capacity(n),
-        nscal: Vec::with_capacity(n * ns),
+        nscal: Vec::with_capacity(if has_nscal_f16 { 0 } else { n * ns }),
         kids_len: Vec::with_capacity(n),
         ..Batch::default()
     };
@@ -4775,6 +4950,7 @@ fn extract_arb_t2_sub_batch(b: &Batch, arb: &ArbBatch, rows: &[usize], include_k
         nreinf: Vec::with_capacity(n * MAX_ROSTER_SLOTS * 2),
         nspell: Vec::with_capacity(if spells { n * RSPELL_LEN } else { 0 }),
         ndur: Vec::with_capacity(if spells { n * RDUR_LEN } else { 0 }),
+        nscal_f16: Vec::with_capacity(if has_nscal_f16 { n * ns } else { 0 }),
         ..ArbBatch::default()
     };
     if include_kids {
@@ -4784,7 +4960,13 @@ fn extract_arb_t2_sub_batch(b: &Batch, arb: &ArbBatch, rows: &[usize], include_k
     }
     for &r in rows {
         sub.trunk.push(b.trunk[r].clone());
-        sub.nscal.extend_from_slice(&b.nscal[r * ns..(r + 1) * ns]);
+        if has_nscal_f16 {
+            sub_arb
+                .nscal_f16
+                .extend_from_slice(&arb.nscal_f16[r * ns..(r + 1) * ns]);
+        } else {
+            sub.nscal.extend_from_slice(&b.nscal[r * ns..(r + 1) * ns]);
+        }
         sub.kids_len.push(if include_kids { b.kids_len[r] } else { 0 });
         sub_arb.turn_meta.push(Arc::clone(&arb.turn_meta[r]));
         sub_arb
@@ -4933,8 +5115,18 @@ fn run_t2_arb_expand(
         if g.is_some() {
             CG_CALLS[3].fetch_add(1, Relaxed);
         }
-        ensure_len(&mut scratch.out_logit, real_kids, 0.0);
-        ensure_len(&mut scratch.out_value, real_kids, 0.0);
+        if arb_compact {
+            scratch.out_logit.clear();
+            scratch.out_value.clear();
+            scratch.out_kid_lv.clear();
+            let need_lv = real_kids * 2;
+            if scratch.out_kid_lv.capacity() < need_lv {
+                scratch.out_kid_lv.reserve(need_lv - scratch.out_kid_lv.len());
+            }
+        } else {
+            ensure_len(&mut scratch.out_logit, real_kids, 0.0);
+            ensure_len(&mut scratch.out_value, real_kids, 0.0);
+        }
         ensure_len(&mut scratch.out_v2, n2, 0.0);
         ensure_len(&mut scratch.out_energy, n2, f32::NAN);
         let s2 = plain.s2()?;
@@ -5005,6 +5197,7 @@ fn run_batch(
     scratch.out_v1.clear();
     scratch.out_h.clear();
     scratch.out_h_flat.clear();
+    scratch.out_kid_lv.clear();
     scratch.out_h_stride = hw;
     let t0 = Instant::now();
     if b.n1 > 0 {
@@ -5158,6 +5351,7 @@ fn run_batch(
                     &b.rscal,
                     &mut scratch.out_v1,
                     &mut scratch.out_h_flat,
+                    &mut scratch.out_h,
                     &mut scratch.t1_h,
                 )?,
                 None => 0,
@@ -5197,9 +5391,11 @@ fn run_batch(
     let n2 = b.n2();
     if n2 > 0 {
         // Materialize `Trunk` (`Arc<[f16]>`) on runner ONLY when a T2 row in THIS same
-        // batch references a freshly computed T1 trunk (`TrunkSrc::Row`). Pure-T1 sink
-        // batches keep `out_h_flat` raw and materialize `Trunk` off-runner in worker `unpack`.
+        // batch references a freshly computed T1 trunk (`TrunkSrc::Row`) and GPU-direct D2D
+        // did not already populate `scratch.out_h`. Pure-T1 sink batches without D2D keep
+        // `out_h_flat` raw and materialize `Trunk` off-runner in worker `unpack`.
         if !scratch.out_h_flat.is_empty()
+            && scratch.out_h.is_empty()
             && b.trunk.iter().any(|t| matches!(t, TrunkSrc::Row(_)))
         {
             scratch.out_h.clear();
@@ -5799,6 +5995,7 @@ impl Cuda {
 
     /// Deinterleave `out_logit.len()` pairs of `f16` `[logit, value]` directly out of
     /// `pin_out` at `pin_off + byte_off` after [`Self::sync`].
+    #[allow(dead_code)]
     fn read_kid_lv_f16_from_pin(
         &self,
         pin_off: usize,
@@ -5826,7 +6023,6 @@ impl Cuda {
     /// Materialize `n_trunks` [`Trunk`]s of length `hw` straight out of `pin_out`
     /// at byte offset `off`, immediately after [`Self::sync`] and before any
     /// subsequent `d2h`.
-    #[allow(dead_code)]
     fn read_trunks_from_pin(&self, off: usize, n_trunks: usize, hw: usize, out_h: &mut Vec<Trunk>) {
         let total = n_trunks * hw;
         if total == 0 {
@@ -5857,6 +6053,131 @@ impl Cuda {
         // disjoint from earlier staged transfers until `sync` resets `in_off`.
         let ptr = unsafe { self.pin_in.add(off) };
         Some((off, ptr))
+    }
+
+    /// Remaining writable bytes in `pin_in` before the next [`Self::sync`].
+    #[inline]
+    fn pin_in_avail(&self) -> usize {
+        self.pin_cap.saturating_sub(self.in_off.get())
+    }
+
+    /// Queue a device -> device `cudaMemcpyAsync` of `bytes` bytes on this runner's stream.
+    fn d2d(&self, dst: usize, src: usize, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        // SAFETY: `src` and `dst` are disjoint live CUDA device allocations of at least
+        // `bytes` bytes on the active device; `cudaMemcpyDeviceToDevice = 3`.
+        let rc = unsafe {
+            (self.memcpy_async)(dst as *mut u8, src as *const u8, bytes, 3, self.stream)
+        };
+        ensure!(rc == 0, "cudaMemcpyAsync (device to device) failed: {rc}");
+        Ok(())
+    }
+
+    /// Pack `src` (`i32`) padded to `cap_elems` with `pad` directly into `pin_in` and queue
+    /// `h2d_commit_pin` to `dst` (used for `hidx` so dummy bucket rows always point at a
+    /// pinned `HsCache` slot).
+    fn h2d_pin_i32_padded(&self, dst: usize, src: &[i32], cap_elems: usize, pad: i32) -> Result<bool> {
+        let bytes = cap_elems * size_of::<i32>();
+        let Some((pin_off, base)) = self.pin_in_reserve(bytes) else {
+            return Ok(false);
+        };
+        // SAFETY: `base` points to `bytes` 256B-aligned writable bytes in `pin_in`.
+        unsafe { pack_slab_i32_tail(base, 0, src, cap_elems, pad) };
+        self.h2d_commit_pin(dst, pin_off, bytes)?;
+        Ok(true)
+    }
+
+    /// Widen active `src` (`u8`) to `i32` directly into `pin_in` (zero tail) and queue H2D to `dst`.
+    fn h2d_pin_u8_to_i32(&self, dst: usize, src: &[u8]) -> Result<bool> {
+        let bytes = src.len() * size_of::<i32>();
+        let Some((pin_off, base)) = self.pin_in_reserve(bytes) else {
+            return Ok(false);
+        };
+        // SAFETY: `base` points to `bytes` 256B-aligned writable bytes in `pin_in`.
+        unsafe { pack_slab_u8_to_i32_tail(base, 0, src, src.len()) };
+        self.h2d_commit_pin(dst, pin_off, bytes)?;
+        Ok(true)
+    }
+
+    /// Widen active `src` (`u8`) to `f32` directly into `pin_in` (zero tail) and queue H2D to `dst`.
+    fn h2d_pin_u8_to_f32(&self, dst: usize, src: &[u8]) -> Result<bool> {
+        let bytes = src.len() * size_of::<f32>();
+        let Some((pin_off, base)) = self.pin_in_reserve(bytes) else {
+            return Ok(false);
+        };
+        // SAFETY: `base` points to `bytes` 256B-aligned writable bytes in `pin_in`.
+        unsafe { pack_slab_u8_to_f32_tail(base, 0, src, src.len()) };
+        self.h2d_commit_pin(dst, pin_off, bytes)?;
+        Ok(true)
+    }
+
+    /// Narrow active `src` (`f32`) to `f16` directly into `pin_in` (zero tail) and queue H2D to `dst`.
+    fn h2d_pin_f32_to_f16(&self, dst: usize, src: &[f32]) -> Result<bool> {
+        let bytes = src.len() * size_of::<f16>();
+        let Some((pin_off, base)) = self.pin_in_reserve(bytes) else {
+            return Ok(false);
+        };
+        // SAFETY: `base` points to `bytes` 256B-aligned writable bytes in `pin_in`.
+        unsafe { pack_slab_f32_to_f16_tail(base, 0, src, src.len()) };
+        self.h2d_commit_pin(dst, pin_off, bytes)?;
+        Ok(true)
+    }
+
+    /// Pack active `t0s[..].rtbl_flat` directly into `pin_in` (zero tail) and queue H2D to `dst`.
+    fn h2d_pin_t1_rtbl(&self, dst: usize, t0s: &[Arc<T0Out>], d_unit: usize) -> Result<bool> {
+        let bytes = t0s.len() * MAX_ROSTER_SLOTS * d_unit * size_of::<f32>();
+        let Some((pin_off, base)) = self.pin_in_reserve(bytes) else {
+            return Ok(false);
+        };
+        // SAFETY: `base` points to `bytes` 256B-aligned writable bytes in `pin_in`.
+        unsafe { pack_slab_t1_rtbl_tail(base, 0, t0s, t0s.len(), d_unit) };
+        self.h2d_commit_pin(dst, pin_off, bytes)?;
+        Ok(true)
+    }
+
+    /// Pack active `t0s[..].ctx` directly into `pin_in` (zero tail) and queue H2D to `dst`.
+    fn h2d_pin_t1_ctx(&self, dst: usize, t0s: &[Arc<T0Out>]) -> Result<bool> {
+        let bytes = t0s.len() * T0_CTX_DIM * size_of::<f32>();
+        let Some((pin_off, base)) = self.pin_in_reserve(bytes) else {
+            return Ok(false);
+        };
+        // SAFETY: `base` points to `bytes` 256B-aligned writable bytes in `pin_in`.
+        unsafe { pack_slab_t1_ctx_tail(base, 0, t0s, t0s.len()) };
+        self.h2d_commit_pin(dst, pin_off, bytes)?;
+        Ok(true)
+    }
+
+    /// Pack active `t0s[..].rnecro_flat` directly into `pin_in` (zero tail) and queue H2D to `dst`.
+    fn h2d_pin_t1_rnecro(&self, dst: usize, t0s: &[Arc<T0Out>], d_unit: usize) -> Result<bool> {
+        let bytes = t0s.len() * 2 * d_unit * size_of::<f32>();
+        let Some((pin_off, base)) = self.pin_in_reserve(bytes) else {
+            return Ok(false);
+        };
+        // SAFETY: `base` points to `bytes` 256B-aligned writable bytes in `pin_in`.
+        unsafe { pack_slab_t1_rnecro_tail(base, 0, t0s, t0s.len(), d_unit) };
+        self.h2d_commit_pin(dst, pin_off, bytes)?;
+        Ok(true)
+    }
+
+    /// Pack active compact `k_pack` (`n_kids` `i32`s) directly into `pin_in` and queue H2D to `dst`.
+    fn h2d_pin_compact_kids(
+        &self,
+        dst: usize,
+        n_kids: usize,
+        cap_t: usize,
+        src: FoldedKidsSrc<'_>,
+    ) -> Result<bool> {
+        let bytes = n_kids * size_of::<i32>();
+        let Some((pin_off, base)) = self.pin_in_reserve(bytes) else {
+            return Ok(false);
+        };
+        // SAFETY: `base` points to `bytes` 256B-aligned writable bytes in `pin_in`.
+        let written = unsafe { pack_compact_kids_to_slab(base, 0, cap_t, src) };
+        debug_assert_eq!(written, n_kids);
+        self.h2d_commit_pin(dst, pin_off, bytes)?;
+        Ok(true)
     }
 
     /// Queue ONE host -> device `cudaMemcpyAsync` of `bytes` bytes packed into
@@ -5976,6 +6297,53 @@ impl Cuda {
         self.out_off.set(0);
         Ok(())
     }
+}
+
+/// Minimum padded-tail byte savings before switching from single-slab `h2d_commit_pin`
+/// to per-tensor active-slice `pin_in` H2D copies (balances extra `cudaMemcpyAsync`
+/// launches against CPU zero-fill + PCIe DMA of unused bucket tail rows).
+const ACTIVE_SLICE_TAIL_BYTES: usize = 32 * 1024;
+
+#[inline]
+const fn should_use_active_slice_h2d(
+    active_rows: usize,
+    cap_rows: usize,
+    row_bytes: usize,
+) -> bool {
+    active_rows < cap_rows
+        && (cap_rows - active_rows).saturating_mul(row_bytes) >= ACTIVE_SLICE_TAIL_BYTES
+}
+
+/// Active per-row H2D bytes for `arb24` Tier-1 dynamic inputs.
+#[inline]
+const fn t1_arb_row_bytes(
+    n_scalars: usize,
+    d_unit: usize,
+    per_side_necro: bool,
+    spells: bool,
+) -> usize {
+    let mut b = CELLS * size_of::<i32>() * 2
+        + n_scalars * size_of::<f32>()
+        + MAX_ROSTER_SLOTS * 2 * size_of::<f32>()
+        + MAX_ROSTER_SLOTS * d_unit * size_of::<f32>()
+        + T0_CTX_DIM * size_of::<f32>();
+    if per_side_necro {
+        b += 2 * d_unit * size_of::<f32>();
+    }
+    if spells {
+        b += RSPELL_LEN + RDUR_LEN;
+    }
+    b
+}
+
+/// Active per-row H2D bytes for compact Tier-2 / Tier-2-energy dynamic row inputs (excluding `hidx` and `k_pack`).
+#[inline]
+const fn t2_compact_row_bytes(n_scalars: usize, spells: bool) -> usize {
+    let mut b = CELLS * 2 + MAX_ROSTER_SLOTS * 2 + n_scalars * size_of::<f16>();
+    if spells {
+        b += RSPELL_LEN + RDUR_LEN;
+    }
+    b
 }
 
 /// Required byte alignment for sub-tensors packed inside a CUDA device slab
@@ -6862,8 +7230,17 @@ fn hs_cache_slots() -> usize {
     })
 }
 
+/// `LATTICE_HS_D2D=0`: disable GPU-direct `cudaMemcpyAsync` D2D pre-insertion of fresh
+/// Tier-1 `yh_base` (`h`) trunks into [`HsCache`] (default ON when `hs_cache_on()`).
+fn hs_d2d_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_var("LATTICE_HS_D2D").map_or(true, |v| v != "0"))
+}
+
 /// GPU `hs` trunk cache counters across all runners: `[row_lookups, row_hits, unique_uploads]`.
 pub static HS_CACHE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// GPU-direct D2D `yh_base -> HsCache` counters across all runners: `[d2d_staged, d2d_hits]`.
+pub static HS_D2D_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Formatted GPU `hs` cache hit summary for `runner_report` (empty if unused).
 pub fn hs_cache_report() -> String {
@@ -6873,10 +7250,19 @@ pub fn hs_cache_report() -> String {
     }
     let hits = HS_CACHE_STATS[1].load(Relaxed);
     let uploads = HS_CACHE_STATS[2].load(Relaxed);
-    format!(
-        "; hs cache {:.1}% hits ({uploads} uploads/{lookups} rows)",
-        100.0 * hits as f64 / lookups as f64
-    )
+    let d2d_staged = HS_D2D_STATS[0].load(Relaxed);
+    let d2d_hits = HS_D2D_STATS[1].load(Relaxed);
+    if d2d_staged > 0 {
+        format!(
+            "; hs cache {:.1}% hits ({uploads} uploads/{lookups} rows, d2d {d2d_hits}/{d2d_staged})",
+            100.0 * hits as f64 / lookups as f64
+        )
+    } else {
+        format!(
+            "; hs cache {:.1}% hits ({uploads} uploads/{lookups} rows)",
+            100.0 * hits as f64 / lookups as f64
+        )
+    }
 }
 
 /// Shared GPU-resident trunk image slot cache backing one shared `hs` device
@@ -6893,11 +7279,18 @@ pub fn hs_cache_report() -> String {
 /// - Newly uploaded miss slots are published into `map` only *after* the
 ///   uploading runner's `cudaStreamSynchronize` completes, so every hit in `map`
 ///   is globally visible on all CUDA streams without cross-stream events.
+/// - GPU-direct D2D slots staged from Tier 1 in `arb` mode live in `hs_only_map`
+///   (synced on GPU, awaiting `ut0_pack`/turn-meta H2D on first Tier-2 use) and
+///   are atomically removed from `hs_only_map` on claim so at most one runner
+///   uploads their turn-meta before promoting them to `map`.
 struct HsCache {
     cap: usize,
     slots: Vec<Option<(Trunk, HsKey)>>,
     map: HashMap<HsKey, u32, FastFixedState>,
+    hs_only_map: HashMap<HsKey, u32, FastFixedState>,
     in_use: Vec<u16>,
+    pinned_slots: usize,
+    d2d_reserve: usize,
     ref_bit: Vec<bool>,
     hand: usize,
 }
@@ -6907,7 +7300,15 @@ struct HsCache {
 struct HsBatch {
     pinned: Vec<u32>,
     publish: Vec<(u32, HsKey)>,
+    /// Sorted `(slot, pos)` misses needing `yh_base`/`hs` H2D upload.
     uploads: Vec<(u32, u32)>,
+    /// Sorted `(slot, pos)` slots needing `arb` turn-meta (`ut0_pack`/folded/legacy) H2D upload
+    /// (union of cold misses in `uploads` and GPU-direct D2D hits from `hs_only_map`).
+    arb_uploads: Vec<(u32, u32)>,
+    /// Number of distinct trunks in this acquire that hit `hs_only_map` (skipping `yh_base` H2D).
+    d2d_hits: usize,
+    /// Temporary victim slot list pinned during a Tier-1 GPU-direct D2D transfer.
+    d2d_slots: Vec<u32>,
     miss_map: HashMap<HsKey, u32, FastFixedState>,
 }
 
@@ -6917,6 +7318,9 @@ impl Default for HsBatch {
             pinned: Vec::with_capacity(256),
             publish: Vec::with_capacity(64),
             uploads: Vec::with_capacity(64),
+            arb_uploads: Vec::with_capacity(64),
+            d2d_hits: 0,
+            d2d_slots: Vec::with_capacity(64),
             miss_map: HashMap::with_hasher(FastFixedState::with_seed(0x6873_6d69_7373_3131)),
         }
     }
@@ -6974,7 +7378,12 @@ unsafe impl Send for SharedHsBuf {}
 unsafe impl Sync for SharedHsBuf {}
 
 impl HsCache {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(cap: usize) -> Self {
+        Self::with_d2d_reserve(cap, 0)
+    }
+
+    fn with_d2d_reserve(cap: usize, d2d_reserve: usize) -> Self {
         HsCache {
             cap,
             slots: vec![None; cap],
@@ -6982,7 +7391,13 @@ impl HsCache {
                 cap,
                 FastFixedState::with_seed(0x6873_6361_6368_6531),
             ),
+            hs_only_map: HashMap::with_capacity_and_hasher(
+                cap / 4,
+                FastFixedState::with_seed(0x6873_6432_646d_6170),
+            ),
             in_use: vec![0u16; cap],
+            pinned_slots: 0,
+            d2d_reserve,
             ref_bit: vec![false; cap],
             hand: 0,
         }
@@ -6990,24 +7405,21 @@ impl HsCache {
 
     fn clear(&mut self) {
         self.map.clear();
+        self.hs_only_map.clear();
         for s in &mut self.slots {
             *s = None;
         }
         self.in_use.fill(0);
+        self.pinned_slots = 0;
         self.ref_bit.fill(false);
         self.hand = 0;
     }
 
-    /// Pick an unpinned (`in_use == 0`) victim slot via CLOCK. Guaranteed to
-    /// terminate in at most `2 * cap` steps when `cap > sum(active distinct slots)`.
-    fn pick_victim(&mut self) -> usize {
+    /// Try to pick an unpinned (`in_use == 0`) victim slot via CLOCK without panicking.
+    fn try_pick_victim(&mut self) -> Option<usize> {
         let mut steps = 0usize;
-        loop {
-            assert!(
-                steps < 2 * self.cap,
-                "HsCache capacity ({}) exhausted by concurrent pinned replays",
-                self.cap
-            );
+        let max_steps = 2 * self.cap;
+        while steps < max_steps {
             steps += 1;
             let s = self.hand;
             self.hand = if s + 1 == self.cap { 0 } else { s + 1 };
@@ -7015,21 +7427,107 @@ impl HsCache {
                 continue;
             }
             if self.slots[s].is_none() {
-                return s;
+                return Some(s);
             }
             if self.ref_bit[s] {
                 self.ref_bit[s] = false;
             } else {
-                return s;
+                return Some(s);
             }
+        }
+        None
+    }
+
+    /// Pick an unpinned (`in_use == 0`) victim slot via CLOCK. Guaranteed to
+    /// terminate in at most `2 * cap` steps when `cap > sum(active distinct slots)`.
+    fn pick_victim(&mut self) -> usize {
+        self.try_pick_victim().unwrap_or_else(|| {
+            panic!(
+                "HsCache capacity ({}) exhausted by concurrent pinned replays",
+                self.cap
+            )
+        })
+    }
+
+    #[inline]
+    fn evict_slot_key(&mut self, slot: usize, old_key: HsKey) {
+        let s_u32 = slot as u32;
+        if self.map.get(&old_key) == Some(&s_u32) {
+            self.map.remove(&old_key);
+        }
+        if self.hs_only_map.get(&old_key) == Some(&s_u32) {
+            self.hs_only_map.remove(&old_key);
+        }
+    }
+
+    /// Reserve up to `count` unpinned victim slots for Tier-1 GPU-direct D2D `yh_base`
+    /// insertion while always keeping at least `d2d_reserve` unpinned slots free for
+    /// concurrent sibling runners (`LATTICE_SESSIONS >= 2`).
+    fn acquire_d2d(&mut self, count: usize, out_slots: &mut Vec<u32>) {
+        out_slots.clear();
+        for _ in 0..count {
+            if self.cap.saturating_sub(self.pinned_slots) <= self.d2d_reserve {
+                break;
+            }
+            let Some(victim) = self.try_pick_victim() else {
+                break;
+            };
+            if let Some((_, old_key)) = self.slots[victim].take() {
+                self.evict_slot_key(victim, old_key);
+            }
+            debug_assert_eq!(self.in_use[victim], 0);
+            self.in_use[victim] = 1;
+            self.pinned_slots += 1;
+            self.ref_bit[victim] = false;
+            out_slots.push(victim as u32);
+        }
+    }
+
+    /// Release slots pinned by [`Self::acquire_d2d`]; when `publish_ok` (D2D and
+    /// `cudaStreamSynchronize` succeeded), publish them with `ref_bit = false` into
+    /// `map` (non-arb, immediately ready) or `hs_only_map` (arb, awaiting `ut0_pack`).
+    fn release_d2d(
+        &mut self,
+        d2d_slots: &[u32],
+        trunks: &[Trunk],
+        metas: Option<&[T1KeyMeta]>,
+        publish_to_full_map: bool,
+        publish_ok: bool,
+    ) {
+        for (i, &slot) in d2d_slots.iter().enumerate() {
+            let s = slot as usize;
+            if publish_ok {
+                let tr = &trunks[i];
+                let m = metas.map_or_else(T1KeyMeta::default, |ms| ms[i]);
+                let key = HsKey {
+                    ptr_or_row: tr.as_ptr() as usize,
+                    roster_hash64: m.roster_hash64,
+                    avail: m.avail,
+                    necros: m.necros,
+                };
+                self.slots[s] = Some((tr.clone(), key));
+                self.ref_bit[s] = false;
+                if publish_to_full_map {
+                    self.map.insert(key, slot);
+                } else {
+                    self.hs_only_map.insert(key, slot);
+                }
+            } else {
+                self.slots[s] = None;
+                self.ref_bit[s] = false;
+            }
+            debug_assert_eq!(self.in_use[s], 1);
+            self.in_use[s] = 0;
+            debug_assert!(self.pinned_slots > 0);
+            self.pinned_slots -= 1;
         }
     }
 
     /// Resolve GPU `hs` slot indices for `trunks[r0..r1]` into `hidx`, pin all
     /// used slots (`in_use += 1`), and record any cache-miss `(slot, pos)` pairs
-    /// in `hb.uploads` (sorted by slot so contiguous misses coalesce into one
-    /// H2D DMA). Misses are held in `hb.publish` and inserted into `self.map`
-    /// only in [`Self::release`] after `cudaStreamSynchronize`.
+    /// in `hb.uploads` (and `hb.arb_uploads` for `arb` turn-meta, sorted by slot so
+    /// contiguous misses coalesce into one H2D DMA). Misses are held in `hb.publish`
+    /// and inserted into `self.map` only in [`Self::release`] after `cudaStreamSynchronize`.
     fn acquire(
         &mut self,
         trunks: &[TrunkSrc],
@@ -7049,6 +7547,8 @@ impl HsCache {
         hb.pinned.clear();
         hb.publish.clear();
         hb.uploads.clear();
+        hb.arb_uploads.clear();
+        hb.d2d_hits = 0;
         hb.miss_map.clear();
 
         let make_key = |pos: usize, tr: &Trunk| -> HsKey {
@@ -7075,6 +7575,9 @@ impl HsCache {
             let key = make_key(pos, tr);
             if let Some(&slot) = self.map.get(&key) {
                 let s = slot as usize;
+                if self.in_use[s] == 0 {
+                    self.pinned_slots += 1;
+                }
                 self.in_use[s] += 1;
                 self.ref_bit[s] = true;
                 hb.pinned.push(slot);
@@ -7085,8 +7588,8 @@ impl HsCache {
             }
         }
 
-        // Pass 2: allocate unpinned victim slots for misses (deduping repeated
-        // misses within this replay via `hb.miss_map`).
+        // Pass 2: claim GPU-direct D2D slots from `hs_only_map` (skipping `yh_base` H2D)
+        // or allocate unpinned victim slots for cold misses (deduping via `hb.miss_map`).
         if hits < n {
             for (local_r, pos) in (r0..r1).enumerate() {
                 if hidx[local_r] >= 0 {
@@ -7101,23 +7604,48 @@ impl HsCache {
                     hidx[local_r] = slot as i32;
                     continue;
                 }
-                let victim = self.pick_victim();
-                if let Some((_, old_key)) = self.slots[victim].replace((tr.clone(), key)) {
-                    if self.map.get(&old_key) == Some(&(victim as u32)) {
-                        self.map.remove(&old_key);
+                if arb_meta.is_some() {
+                    if let Some(&slot) = self.hs_only_map.get(&key) {
+                        let s = slot as usize;
+                        if self.in_use[s] == 0 {
+                            debug_assert!(self.slots[s].as_ref().is_some_and(|(_, k)| *k == key));
+                            self.hs_only_map.remove(&key);
+                            self.in_use[s] = 1;
+                            self.pinned_slots += 1;
+                            self.ref_bit[s] = true;
+                            hb.pinned.push(slot);
+                            hb.miss_map.insert(key, slot);
+                            hb.publish.push((slot, key));
+                            hb.arb_uploads.push((slot, pos as u32));
+                            hb.d2d_hits += 1;
+                            hidx[local_r] = slot as i32;
+                            continue;
+                        }
                     }
                 }
+                let victim = self.pick_victim();
+                if let Some((_, old_key)) = self.slots[victim].replace((tr.clone(), key)) {
+                    self.evict_slot_key(victim, old_key);
+                }
+                debug_assert_eq!(self.in_use[victim], 0);
                 self.in_use[victim] = 1;
+                self.pinned_slots += 1;
                 self.ref_bit[victim] = true;
                 let slot = victim as u32;
                 hb.pinned.push(slot);
                 hb.miss_map.insert(key, slot);
                 hb.publish.push((slot, key));
                 hb.uploads.push((slot, pos as u32));
+                if arb_meta.is_some() {
+                    hb.arb_uploads.push((slot, pos as u32));
+                }
                 hidx[local_r] = slot as i32;
             }
             if hb.uploads.len() > 1 {
                 hb.uploads.sort_unstable_by_key(|&(slot, _)| slot);
+            }
+            if hb.arb_uploads.len() > 1 {
+                hb.arb_uploads.sort_unstable_by_key(|&(slot, _)| slot);
             }
         }
         (hits, hb.uploads.len())
@@ -7146,10 +7674,16 @@ impl HsCache {
             let s = slot as usize;
             debug_assert!(self.in_use[s] > 0);
             self.in_use[s] -= 1;
+            if self.in_use[s] == 0 {
+                debug_assert!(self.pinned_slots > 0);
+                self.pinned_slots -= 1;
+            }
         }
         hb.pinned.clear();
         hb.publish.clear();
         hb.uploads.clear();
+        hb.arb_uploads.clear();
+        hb.d2d_hits = 0;
     }
 }
 
@@ -7179,7 +7713,7 @@ struct Graphs {
     d_unit: usize,
     /// Shared `hs` device tensor bound by all `g2` & `g2e` buckets across runners when
     /// `hs_cache` is enabled (kept alive after `g2`/`g2e` and before `_alloc` in drop order).
-    _shared_hs: Option<Arc<SharedHsBuf>>,
+    shared_hs: Option<Arc<SharedHsBuf>>,
     _alloc: Allocator,
 }
 
@@ -8051,7 +8585,7 @@ impl Graphs {
         let (gr, _) = Self::build_shared(
             dir,
             fp16,
-            false,
+            T1Quant::Fp16,
             c,
             SPARSE_PLANES,
             N_SCALARS,
@@ -8080,7 +8614,7 @@ impl Graphs {
     fn build_shared(
         dir: &Path,
         fp16: bool,
-        t1_int8: bool,
+        t1_quant: T1Quant,
         c: usize,
         sparse_planes: usize,
         n_scalars: usize,
@@ -8151,6 +8685,7 @@ impl Graphs {
         let cuda = Cuda::load()?;
         let one = one_stream();
         let st = one.then_some(cuda.stream as usize);
+        let t1_int8 = t1_quant.is_int8();
         let t1_lv = if arb_roster { lv_slots } else { NET_SLOTS_V46 };
         let t1_cache_path = |b: usize| -> PathBuf {
             let base = if static_trt {
@@ -8158,11 +8693,7 @@ impl Graphs {
             } else {
                 "tier1_cg".to_string()
             };
-            let stem = if t1_int8 {
-                format!("{base}_i8")
-            } else {
-                base
-            };
+            let stem = trt_t1_cache_stem(&base, t1_quant);
             dir.join(trt_cache_name_ext(
                 &stem,
                 sparse_planes,
@@ -8229,7 +8760,7 @@ impl Graphs {
                 d_unit,
             ))
         };
-        let arch_sig_t1 = trt_arch_sig_ext(
+        let arch_sig_t1 = trt_arch_sig_with_quant(
             sparse_planes,
             n_scalars,
             t1_lv,
@@ -8238,9 +8769,9 @@ impl Graphs {
             arb_compact,
             c,
             d_unit,
-            t1_int8,
+            t1_quant,
         );
-        let arch_sig_t2 = trt_arch_sig_ext(
+        let arch_sig_t2 = trt_arch_sig_with_quant(
             sparse_planes,
             n_scalars,
             lv_slots,
@@ -8249,7 +8780,7 @@ impl Graphs {
             arb_compact,
             c,
             d_unit,
-            false,
+            T1Quant::Fp16,
         );
         let mk1_idx_opts = |idx: usize, timing_override: Option<&Path>, max_ws: Option<usize>| -> Result<Session> {
             let b = b1[idx];
@@ -8692,7 +9223,11 @@ impl Graphs {
                 arb: arb_shared,
                 _alloc: sh_alloc,
             });
-            let cache = Arc::new(Mutex::new(HsCache::new(hs_slots)));
+            let d2d_reserve = n_runners.saturating_sub(1) * m2 + 1;
+            let cache = Arc::new(Mutex::new(HsCache::with_d2d_reserve(
+                hs_slots,
+                d2d_reserve,
+            )));
             Some((buf, cache))
         } else {
             None
@@ -9331,7 +9866,7 @@ impl Graphs {
                 arb_compact,
                 per_side_necro,
                 d_unit,
-                _shared_hs: shared_hs,
+                shared_hs,
                 _alloc: alloc,
             },
             shared_pair,
@@ -9351,6 +9886,90 @@ impl Graphs {
     #[inline]
     fn has_hs_cache(&self) -> bool {
         self.hs_cache.is_some()
+    }
+
+    /// Queue coalesced device-to-device copies of `d2d_slots.len()` contiguous Tier-1
+    /// `h` rows from `src_h_base` into `dst_hs_base` at the assigned `HsCache` slot indices.
+    fn d2d_h_runs(
+        cu: &Cuda,
+        d2d_slots: &[u32],
+        dst_hs_base: usize,
+        src_h_base: usize,
+        hw: usize,
+    ) -> Result<()> {
+        let row_bytes = hw * size_of::<f16>();
+        let mut i = 0usize;
+        while i < d2d_slots.len() {
+            let s0 = d2d_slots[i] as usize;
+            let mut j = i + 1;
+            while j < d2d_slots.len() && d2d_slots[j] as usize == s0 + (j - i) {
+                j += 1;
+            }
+            cu.d2d(
+                dst_hs_base + s0 * row_bytes,
+                src_h_base + i * row_bytes,
+                (j - i) * row_bytes,
+            )?;
+            i = j;
+        }
+        Ok(())
+    }
+
+    /// Copy `v1[0..take]` and `h[0..h_take]` from `g`'s output slab while queueing
+    /// GPU-direct D2D copies of `h[0..d2d_slots.len()]` into `shared_hs_ptr` on the same
+    /// CUDA stream before ONE `sync()`, then materialize `Trunk`s directly from `pin_out`
+    /// into `out_h` (skipping the intermediate `out_h_flat` copy).
+    #[allow(clippy::too_many_arguments)]
+    fn copy_tier1_outputs_with_d2d(
+        cu: &Cuda,
+        g: &Graph,
+        take: usize,
+        h_take: usize,
+        hw: usize,
+        shared_hs_ptr: usize,
+        d2d_slots: &[u32],
+        out_v1: &mut [f32],
+        out_h: &mut Vec<Trunk>,
+        t1_h: &mut Vec<f16>,
+    ) -> Result<()> {
+        debug_assert_eq!(out_v1.len(), take);
+        debug_assert!(d2d_slots.len() <= h_take);
+        if !d2d_slots.is_empty() {
+            Self::d2d_h_runs(cu, d2d_slots, shared_hs_ptr, g.dev.h, hw)?;
+        }
+        let d2h_bytes = if h_take > 0 {
+            g.offs.h + h_take * hw * size_of::<f16>()
+        } else {
+            g.offs.v1 + take * size_of::<f32>()
+        };
+        if let Some(pin_off) = cu.d2h_pin_bytes(g.out_slab.dev_ptr, d2h_bytes)? {
+            cu.sync()?;
+            cu.read_from_pin(pin_off, g.offs.v1, out_v1);
+            if h_take > 0 {
+                cu.read_trunks_from_pin(pin_off + g.offs.h, h_take, hw, out_h);
+            }
+            return Ok(());
+        }
+        cu.d2h(out_v1, g.dev.v1)?;
+        let h_pin_off = if h_take > 0 {
+            let p = cu.d2h_pin_f16(g.dev.h, h_take * hw)?;
+            if p.is_none() {
+                ensure_len(t1_h, h_take * hw, f16::ZERO);
+                cu.d2h(&mut t1_h[..h_take * hw], g.dev.h)?;
+            }
+            p
+        } else {
+            None
+        };
+        cu.sync()?;
+        if h_take > 0 {
+            if let Some(pin_off) = h_pin_off {
+                cu.read_trunks_from_pin(pin_off, h_take, hw, out_h);
+            } else {
+                out_h.extend(t1_h[..h_take * hw].chunks(hw).map(Trunk::from));
+            }
+        }
+        Ok(())
     }
 
     /// Copy `v1[0..take]` and (when `h_take > 0`) `h[0..h_take]` from `g`'s
@@ -9404,8 +10023,8 @@ impl Graphs {
         Ok(())
     }
 
-    /// Copy `out_v2`, optional `out_energy`, and kid outputs (`kid_lv: f16[K, 2]` in compact mode,
-    /// or `logit`/`value` in legacy mode) from `g`'s output slab in ONE `cudaMemcpyAsync` + `sync`.
+    /// Copy `out_v2`, optional `out_energy`, and legacy `f32` `logit`/`value` outputs from
+    /// `g`'s output slab in ONE `cudaMemcpyAsync` + `sync`.
     fn copy_tier2_outputs(
         cu: &Cuda,
         g: &Graph,
@@ -9413,20 +10032,12 @@ impl Graphs {
         out_value: &mut [f32],
         out_v2: &mut [f32],
         out_energy: &mut [f32],
-        t2_kid_lv: &mut Vec<f16>,
     ) -> Result<()> {
         debug_assert_eq!(out_logit.len(), out_value.len());
         debug_assert_eq!(out_v2.len(), out_energy.len());
+        debug_assert!(g.offs.kid_lv.is_none());
         let n_kids = out_value.len();
-        let d2h_bytes = if let Some(lv_off) = g.offs.kid_lv {
-            if n_kids > 0 {
-                lv_off + n_kids * 2 * size_of::<f16>()
-            } else if let Some(en_off) = g.offs.energy {
-                en_off + size_of_val(out_energy)
-            } else {
-                g.offs.v2 + size_of_val(out_v2)
-            }
-        } else if n_kids > 0 {
+        let d2h_bytes = if n_kids > 0 {
             g.offs.value + size_of_val(out_value)
         } else if let Some(en_off) = g.offs.energy {
             en_off + size_of_val(out_energy)
@@ -9440,22 +10051,68 @@ impl Graphs {
                 Some(en_off) => cu.read_from_pin(pin_off, en_off, out_energy),
                 None => out_energy.fill(f32::NAN),
             }
-            if let Some(lv_off) = g.offs.kid_lv {
-                cu.read_kid_lv_f16_from_pin(pin_off, lv_off, out_logit, out_value);
-            } else {
-                cu.read_from_pin(pin_off, g.offs.logit, out_logit);
-                cu.read_from_pin(pin_off, g.offs.value, out_value);
+            cu.read_from_pin(pin_off, g.offs.logit, out_logit);
+            cu.read_from_pin(pin_off, g.offs.value, out_value);
+            return Ok(());
+        }
+        cu.d2h(out_logit, g.dev.logit)?;
+        cu.d2h(out_value, g.dev.value)?;
+        cu.d2h(out_v2, g.dev.v2)?;
+        match g.dev.energy {
+            Some(p) => {
+                cu.d2h(out_energy, p)?;
+            }
+            None => {
+                out_energy.fill(f32::NAN);
+            }
+        }
+        cu.sync()
+    }
+
+    /// Copy compact `out_v2`, optional `out_energy`, and raw `f16` `[n_kids, 2]` `kid_lv`
+    /// directly from `g`'s output slab in ONE `cudaMemcpyAsync` + `sync`, appending raw `f16`
+    /// pairs into `out_kid_lv` (zero zero-fill, zero `f16 -> f32` conversion on the runner;
+    /// workers unpack `f16 -> f32` in parallel during `unpack_from_outs`).
+    fn copy_tier2_outputs_compact(
+        cu: &Cuda,
+        g: &Graph,
+        n_kids: usize,
+        out_v2: &mut [f32],
+        out_energy: &mut [f32],
+        out_kid_lv: &mut Vec<f16>,
+        t2_kid_lv: &mut Vec<f16>,
+    ) -> Result<()> {
+        debug_assert_eq!(out_v2.len(), out_energy.len());
+        let lv_off = g
+            .offs
+            .kid_lv
+            .expect("compact tier2 graph missing kid_lv offset");
+        let d2h_bytes = if n_kids > 0 {
+            lv_off + n_kids * 2 * size_of::<f16>()
+        } else if let Some(en_off) = g.offs.energy {
+            en_off + size_of_val(out_energy)
+        } else {
+            g.offs.v2 + size_of_val(out_v2)
+        };
+        if let Some(pin_off) = cu.d2h_pin_bytes(g.out_slab.dev_ptr, d2h_bytes)? {
+            cu.sync()?;
+            cu.read_from_pin(pin_off, g.offs.v2, out_v2);
+            match g.offs.energy {
+                Some(en_off) => cu.read_from_pin(pin_off, en_off, out_energy),
+                None => out_energy.fill(f32::NAN),
+            }
+            if n_kids > 0 {
+                cu.append_f16_from_pin(pin_off, lv_off, n_kids * 2, out_kid_lv);
             }
             return Ok(());
         }
-        if let Some(lv_dev) = g.dev.kid_lv {
-            if n_kids > 0 {
-                ensure_len(t2_kid_lv, n_kids * 2, f16::ZERO);
-                cu.d2h(&mut t2_kid_lv[..n_kids * 2], lv_dev)?;
-            }
-        } else {
-            cu.d2h(out_logit, g.dev.logit)?;
-            cu.d2h(out_value, g.dev.value)?;
+        let lv_dev = g
+            .dev
+            .kid_lv
+            .expect("compact tier2 graph missing kid_lv dev ptr");
+        if n_kids > 0 {
+            ensure_len(t2_kid_lv, n_kids * 2, f16::ZERO);
+            cu.d2h(&mut t2_kid_lv[..n_kids * 2], lv_dev)?;
         }
         cu.d2h(out_v2, g.dev.v2)?;
         match g.dev.energy {
@@ -9467,11 +10124,8 @@ impl Graphs {
             }
         }
         cu.sync()?;
-        if g.dev.kid_lv.is_some() && n_kids > 0 {
-            for (i, pair) in t2_kid_lv[..n_kids * 2].chunks_exact(2).enumerate() {
-                out_logit[i] = pair[0].to_f32();
-                out_value[i] = pair[1].to_f32();
-            }
+        if n_kids > 0 {
+            out_kid_lv.extend_from_slice(&t2_kid_lv[..n_kids * 2]);
         }
         Ok(())
     }
@@ -9513,6 +10167,7 @@ impl Graphs {
         rscal: &[f32],
         out_v1: &mut Vec<f32>,
         out_h_flat: &mut Vec<f16>,
+        out_h: &mut Vec<Trunk>,
         t1_h: &mut Vec<f16>,
     ) -> Result<usize> {
         if pick_tier1_chunk(n1, &self.g1_rows).is_none() {
@@ -9521,9 +10176,18 @@ impl Graphs {
         let hw = self.c * CELLS;
         let n1_tr = n1_trunks.min(n1);
         out_v1.resize(n1, 0.0);
-        let need_flat = n1_tr * hw;
-        if need_flat > 0 && out_h_flat.capacity() < need_flat {
-            out_h_flat.reserve(need_flat - out_h_flat.len());
+        let use_d2d =
+            hs_d2d_on() && self.hs_cache.is_some() && self.shared_hs.is_some() && n1_tr > 0;
+        if use_d2d {
+            out_h.clear();
+            if out_h.capacity() < n1_tr {
+                out_h.reserve(n1_tr - out_h.len());
+            }
+        } else {
+            let need_flat = n1_tr * hw;
+            if need_flat > 0 && out_h_flat.capacity() < need_flat {
+                out_h_flat.reserve(need_flat - out_h_flat.len());
+            }
         }
         let one = one_stream();
         let mut off = 0usize;
@@ -9554,16 +10218,50 @@ impl Graphs {
             g.run(!one)?;
             let tc = Instant::now();
             let h_take = tier1_chunk_h_take(n1_tr, off, take);
-            Self::copy_tier1_outputs(
-                &self.cuda,
-                g,
-                take,
-                h_take,
-                hw,
-                &mut out_v1[off..off + take],
-                out_h_flat,
-                t1_h,
-            )?;
+            if use_d2d && h_take > 0 {
+                let hc_arc = self.hs_cache.as_ref().expect("hs_cache enabled");
+                let sh_ptr = self.shared_hs.as_ref().expect("shared_hs enabled").dev_ptr;
+                let d2d_slots = &mut self.hs_batch.d2d_slots;
+                {
+                    let mut hc = hc_arc.lock().unwrap_or_else(|p| p.into_inner());
+                    hc.acquire_d2d(h_take, d2d_slots);
+                }
+                let h_start = out_h.len();
+                let res = Self::copy_tier1_outputs_with_d2d(
+                    &self.cuda,
+                    g,
+                    take,
+                    h_take,
+                    hw,
+                    sh_ptr,
+                    d2d_slots,
+                    &mut out_v1[off..off + take],
+                    out_h,
+                    t1_h,
+                );
+                let ok = res.is_ok();
+                let d2d_n = d2d_slots.len();
+                {
+                    let mut hc = hc_arc.lock().unwrap_or_else(|p| p.into_inner());
+                    hc.release_d2d(d2d_slots, &out_h[h_start..], None, true, ok);
+                }
+                d2d_slots.clear();
+                if ok && d2d_n > 0 {
+                    HS_D2D_STATS[0].fetch_add(d2d_n as u64, Relaxed);
+                }
+                res?;
+            } else {
+                Self::copy_tier1_outputs(
+                    &self.cuda,
+                    g,
+                    take,
+                    h_take,
+                    hw,
+                    &mut out_v1[off..off + take],
+                    out_h_flat,
+                    t1_h,
+                )?;
+            }
             GRAPH_PROF[0].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
             GRAPH_PROF[1].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
             GRAPH_PROF[2].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
@@ -9699,7 +10397,6 @@ impl Graphs {
                 &mut scratch.out_value[k0..k1],
                 &mut scratch.out_v2[r0..r1],
                 &mut scratch.out_energy[r0..r1],
-                &mut scratch.t2_kid_lv,
             )
         })();
         hc_arc
@@ -9800,7 +10497,6 @@ impl Graphs {
         ensure_len(out_value, real_kids, 0.0);
         ensure_len(out_v2, n2, 0.0);
         ensure_len(out_energy, n2, 0.0);
-        let mut kid_lv_tmp = Vec::new();
         Self::finish_tier2(
             cu,
             g,
@@ -9815,7 +10511,6 @@ impl Graphs {
             &mut out_value[..real_kids],
             &mut out_v2[..n2],
             &mut out_energy[..n2],
-            &mut kid_lv_tmp,
         )?;
         Ok(true)
     }
@@ -9855,7 +10550,6 @@ impl Graphs {
         ensure_len(out_value, real_kids, 0.0);
         ensure_len(out_v2, n2, 0.0);
         ensure_len(out_energy, n2, 0.0);
-        let mut kid_lv_tmp = Vec::new();
         Self::finish_tier2(
             cu,
             g,
@@ -9870,7 +10564,6 @@ impl Graphs {
             &mut out_value[..real_kids],
             &mut out_v2[..n2],
             &mut out_energy[..n2],
-            &mut kid_lv_tmp,
         )?;
         Ok(true)
     }
@@ -9942,7 +10635,6 @@ impl Graphs {
                 &mut scratch.out_value[k0..k1],
                 &mut scratch.out_v2[r0..r1],
                 &mut scratch.out_energy[r0..r1],
-                &mut scratch.t2_kid_lv,
             )?;
             replays += 1;
         }
@@ -9964,7 +10656,6 @@ impl Graphs {
         out_value: &mut [f32],
         out_v2: &mut [f32],
         out_energy: &mut [f32],
-        t2_kid_lv: &mut Vec<f16>,
     ) -> Result<()> {
         let (b, t) = (g.rows, g.kids);
         if let Some((pin_off, base)) = cu.pin_in_reserve(g.in_slab.bytes) {
@@ -9990,7 +10681,7 @@ impl Graphs {
         let tb = Instant::now();
         g.run(!one)?;
         let tc = Instant::now();
-        Self::copy_tier2_outputs(cu, g, out_logit, out_value, out_v2, out_energy, t2_kid_lv)?;
+        Self::copy_tier2_outputs(cu, g, out_logit, out_value, out_v2, out_energy)?;
         GRAPH_PROF[3].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
         GRAPH_PROF[4].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
         GRAPH_PROF[5].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
@@ -10013,11 +10704,23 @@ impl Graphs {
         let hw = self.c * CELLS;
         let n1_tr = n1_trunks.min(n1);
         scratch.out_v1.resize(n1, 0.0);
-        let need_flat = n1_tr * hw;
-        if need_flat > 0 && scratch.out_h_flat.capacity() < need_flat {
-            scratch
-                .out_h_flat
-                .reserve(need_flat - scratch.out_h_flat.len());
+        let use_d2d = hs_d2d_on()
+            && self.hs_cache.is_some()
+            && self.shared_hs.is_some()
+            && n1_tr > 0
+            && arb.t1_hs_meta.len() >= n1_tr;
+        if use_d2d {
+            scratch.out_h.clear();
+            if scratch.out_h.capacity() < n1_tr {
+                scratch.out_h.reserve(n1_tr - scratch.out_h.len());
+            }
+        } else {
+            let need_flat = n1_tr * hw;
+            if need_flat > 0 && scratch.out_h_flat.capacity() < need_flat {
+                scratch
+                    .out_h_flat
+                    .reserve(need_flat - scratch.out_h_flat.len());
+            }
         }
         let one = one_stream();
         let mut off = 0usize;
@@ -10034,7 +10737,28 @@ impl Graphs {
             let rreinf_s = &arb.rreinf[off * MAX_ROSTER_SLOTS * 2..end * MAX_ROSTER_SLOTS * 2];
             let t0_s = &arb.t1_t0[off..end];
             let spells = is_spells_model(ns);
-            if let Some((pin_off, base)) = self.cuda.pin_in_reserve(g.in_slab.bytes) {
+            let row_bytes = t1_arb_row_bytes(ns, self.d_unit, self.per_side_necro, spells);
+            let active_need = take * row_bytes + 10 * SLAB_ALIGN;
+            if should_use_active_slice_h2d(take, b, row_bytes)
+                && self.cuda.pin_in_avail() >= active_need
+            {
+                let mut ok = self.cuda.h2d_pin_u8_to_i32(g.dev.rboard, rboard_s)?;
+                ok = ok && self.cuda.h2d_pin_u8_to_i32(g.dev.rterr, rterr_s)?;
+                self.cuda.h2d(g.dev.rscal, rscal_s)?;
+                ok = ok && self.cuda.h2d_pin_u8_to_f32(g.dev.rreinf, rreinf_s)?;
+                ok = ok && self.cuda.h2d_pin_t1_rtbl(g.dev.rtbl, t0_s, self.d_unit)?;
+                ok = ok && self.cuda.h2d_pin_t1_ctx(g.dev.rt0_ctx, t0_s)?;
+                if self.per_side_necro {
+                    ok = ok && self.cuda.h2d_pin_t1_rnecro(g.dev.rnecro, t0_s, self.d_unit)?;
+                }
+                if spells {
+                    let rspell_s = &arb.rspell[off * RSPELL_LEN..end * RSPELL_LEN];
+                    let rdur_s = &arb.rdur[off * RDUR_LEN..end * RDUR_LEN];
+                    self.cuda.h2d(g.dev.rspell, rspell_s)?;
+                    self.cuda.h2d(g.dev.rdur, rdur_s)?;
+                }
+                debug_assert!(ok, "pin_in_avail pre-check guarantees active-slice T1 staging");
+            } else if let Some((pin_off, base)) = self.cuda.pin_in_reserve(g.in_slab.bytes) {
                 // SAFETY: `base` points to `g.in_slab.bytes` writable 256B-aligned bytes in `pin_in`.
                 unsafe {
                     pack_slab_u8_to_i32_tail(base, g.offs.rboard, rboard_s, b * CELLS);
@@ -10090,16 +10814,56 @@ impl Graphs {
             g.run(!one)?;
             let tc = Instant::now();
             let h_take = tier1_chunk_h_take(n1_tr, off, take);
-            Self::copy_tier1_outputs(
-                &self.cuda,
-                g,
-                take,
-                h_take,
-                hw,
-                &mut scratch.out_v1[off..end],
-                &mut scratch.out_h_flat,
-                &mut scratch.t1_h,
-            )?;
+            if use_d2d && h_take > 0 {
+                let hc_arc = self.hs_cache.as_ref().expect("hs_cache enabled");
+                let sh_ptr = self.shared_hs.as_ref().expect("shared_hs enabled").dev_ptr;
+                let d2d_slots = &mut self.hs_batch.d2d_slots;
+                {
+                    let mut hc = hc_arc.lock().unwrap_or_else(|p| p.into_inner());
+                    hc.acquire_d2d(h_take, d2d_slots);
+                }
+                let h_start = scratch.out_h.len();
+                let res = Self::copy_tier1_outputs_with_d2d(
+                    &self.cuda,
+                    g,
+                    take,
+                    h_take,
+                    hw,
+                    sh_ptr,
+                    d2d_slots,
+                    &mut scratch.out_v1[off..end],
+                    &mut scratch.out_h,
+                    &mut scratch.t1_h,
+                );
+                let ok = res.is_ok();
+                let d2d_n = d2d_slots.len();
+                {
+                    let mut hc = hc_arc.lock().unwrap_or_else(|p| p.into_inner());
+                    hc.release_d2d(
+                        d2d_slots,
+                        &scratch.out_h[h_start..],
+                        Some(&arb.t1_hs_meta[off..off + h_take]),
+                        false,
+                        ok,
+                    );
+                }
+                d2d_slots.clear();
+                if ok && d2d_n > 0 {
+                    HS_D2D_STATS[0].fetch_add(d2d_n as u64, Relaxed);
+                }
+                res?;
+            } else {
+                Self::copy_tier1_outputs(
+                    &self.cuda,
+                    g,
+                    take,
+                    h_take,
+                    hw,
+                    &mut scratch.out_v1[off..end],
+                    &mut scratch.out_h_flat,
+                    &mut scratch.t1_h,
+                )?;
+            }
             GRAPH_PROF[0].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
             GRAPH_PROF[1].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
             GRAPH_PROF[2].fetch_add(tc.elapsed().as_nanos() as u64, Relaxed);
@@ -10110,11 +10874,13 @@ impl Graphs {
     }
 
     /// Upload `arb24` miss turn tensors (`uboard`, `uterr`, `utbl`, `ut0_ctx`, `ut0_slot`)
-    /// into [`SharedHsBuf`] alongside `hs` ONLY for `HsCache` miss slots.
+    /// into [`SharedHsBuf`] alongside `hs` ONLY for `HsCache` miss slots (`hs_ups` for
+    /// `hs` and `arb_ups` for turn metadata, skipping `hs` H2D on GPU-direct D2D hits).
     #[allow(clippy::too_many_arguments)]
     fn upload_hs_misses_arb(
         cu: &Cuda,
-        ups: &[(u32, u32)],
+        hs_ups: &[(u32, u32)],
+        arb_ups: &[(u32, u32)],
         dev: &GraphDev,
         hw: usize,
         d_unit: usize,
@@ -10123,7 +10889,9 @@ impl Graphs {
         arb: &ArbBatch,
         t1_h: &[Trunk],
     ) -> Result<()> {
-        Self::upload_hs_misses(cu, ups, dev.hs, hw, b, t1_h)?;
+        if !hs_ups.is_empty() {
+            Self::upload_hs_misses(cu, hs_ups, dev.hs, hw, b, t1_h)?;
+        }
         let cell_bytes = CELLS * size_of::<i32>();
         let tbl_stride = MAX_ROSTER_SLOTS * d_unit;
         let tbl_bytes = tbl_stride * size_of::<f32>();
@@ -10132,7 +10900,7 @@ impl Graphs {
         let necro_stride = 2 * d_unit;
         let necro_bytes = necro_stride * size_of::<f32>();
         let mut slot_flat = [0.0f32; MAX_ROSTER_SLOTS * T0_SLOT_DIM];
-        for &(slot, pos) in ups {
+        for &(slot, pos) in arb_ups {
             let s = slot as usize;
             let m = &arb.turn_meta[pos as usize];
             let u = m
@@ -10158,11 +10926,13 @@ impl Graphs {
 
     /// Upload `arb_folded` (`V3b`) miss turn tensors (`yh_base`, `ufinal48`, `ureinf48`,
     /// `utbl16`, `uslot_fc`, `ustat_b`) into [`SharedHsBuf`] ONLY for `HsCache` miss slots,
-    /// coalescing contiguous GPU slot runs into single `h2d_gather_f16` transfers per tensor.
+    /// coalescing contiguous GPU slot runs into single `h2d_gather_f16` transfers per tensor
+    /// and skipping `yh_base` H2D for GPU-direct D2D hits.
     #[allow(clippy::too_many_arguments)]
     fn upload_hs_misses_arb_folded(
         cu: &Cuda,
-        ups: &[(u32, u32)],
+        hs_ups: &[(u32, u32)],
+        arb_ups: &[(u32, u32)],
         dev: &GraphDev,
         hw: usize,
         c_hs: usize,
@@ -10171,13 +10941,15 @@ impl Graphs {
         arb: &ArbBatch,
         t1_h: &[Trunk],
     ) -> Result<()> {
-        for &(_, pos) in ups {
+        for &(_, pos) in arb_ups {
             ensure!(
                 arb.turn_meta[pos as usize].t0.folded.is_some(),
                 "missing T0Folded buffers in arb_folded mode"
             );
         }
-        Self::upload_hs_misses(cu, ups, dev.hs, hw, b, t1_h)?;
+        if !hs_ups.is_empty() {
+            Self::upload_hs_misses(cu, hs_ups, dev.hs, hw, b, t1_h)?;
+        }
         let folded_of = |pos: usize| -> &T0Folded {
             arb.turn_meta[pos]
                 .t0
@@ -10185,39 +10957,39 @@ impl Graphs {
                 .as_ref()
                 .expect("validated T0Folded buffers")
         };
-        Self::upload_f16_runs(cu, ups, dev.ufinal48, ARB_FINAL_LUT_ROWS * c_hs, |pos| {
+        Self::upload_f16_runs(cu, arb_ups, dev.ufinal48, ARB_FINAL_LUT_ROWS * c_hs, |pos| {
             folded_of(pos).final48.as_slice()
         })?;
-        Self::upload_f16_runs(cu, ups, dev.ureinf48, ARB_REINF_LUT_ROWS * c_hs, |pos| {
+        Self::upload_f16_runs(cu, arb_ups, dev.ureinf48, ARB_REINF_LUT_ROWS * c_hs, |pos| {
             folded_of(pos).reinf48.as_slice()
         })?;
         Self::upload_f16_runs(
             cu,
-            ups,
+            arb_ups,
             dev.utbl16,
             MAX_ROSTER_SLOTS * d_unit_pad_for(d_unit),
             |pos| folded_of(pos).tbl16.as_slice(),
         )?;
         Self::upload_f16_runs(
             cu,
-            ups,
+            arb_ups,
             dev.uslot_fc,
             MAX_ROSTER_SLOTS * T0_SLOT_DIM,
             |pos| folded_of(pos).slot_fc.as_slice(),
         )?;
-        Self::upload_f16_runs(cu, ups, dev.ustat_b, MAX_ROSTER_SLOTS * 2, |pos| {
+        Self::upload_f16_runs(cu, arb_ups, dev.ustat_b, MAX_ROSTER_SLOTS * 2, |pos| {
             folded_of(pos).stat_b.as_slice()
         })?;
         Ok(())
     }
 
-    /// Upload Wave-1 compact miss turn tensors (`yh_base` + single coalesced `ut0_pack`)
-    /// into [`SharedHsBuf`] ONLY for `HsCache` miss slots (**3x fewer** `cudaMemcpyAsync` calls
-    /// than legacy V3b's 6 separate tensors!).
+    /// Upload Wave-1 compact miss turn tensors (`yh_base` for cold misses + single coalesced
+    /// `ut0_pack` for cold misses and GPU-direct D2D hits) into [`SharedHsBuf`].
     #[allow(clippy::too_many_arguments)]
     fn upload_hs_misses_arb_compact(
         cu: &Cuda,
-        ups: &[(u32, u32)],
+        hs_ups: &[(u32, u32)],
+        arb_ups: &[(u32, u32)],
         dev: &GraphDev,
         hw: usize,
         c_hs: usize,
@@ -10226,15 +10998,17 @@ impl Graphs {
         arb: &ArbBatch,
         t1_h: &[Trunk],
     ) -> Result<()> {
-        for &(_, pos) in ups {
+        for &(_, pos) in arb_ups {
             ensure!(
                 arb.turn_meta[pos as usize].t0.folded.is_some(),
                 "missing T0Folded buffers in arb_compact mode"
             );
         }
-        Self::upload_hs_misses(cu, ups, dev.hs, hw, b, t1_h)?;
+        if !hs_ups.is_empty() {
+            Self::upload_hs_misses(cu, hs_ups, dev.hs, hw, b, t1_h)?;
+        }
         let pack_dim = ut0_pack_len_for(c_hs, d_unit);
-        Self::upload_f16_runs(cu, ups, dev.ut0_pack, pack_dim, |pos| {
+        Self::upload_f16_runs(cu, arb_ups, dev.ut0_pack, pack_dim, |pos| {
             arb.turn_meta[pos]
                 .t0
                 .folded
@@ -10299,7 +11073,6 @@ impl Graphs {
             &mut scratch.out_value[k0..k1],
             &mut scratch.out_v2[r0..r1],
             &mut scratch.out_energy[r0..r1],
-            &mut scratch.t2_kid_lv,
         )?;
         GRAPH_PROF[3].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
         GRAPH_PROF[4].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
@@ -10310,7 +11083,7 @@ impl Graphs {
     /// Wave-1 compact Tier-2 graph execution:
     /// - `u8` `nfinal/nflags/nreinf` (`memcpy`, 4x smaller), `f16` `nscal` (2x smaller),
     ///   single `k_pack: i32[K]` placed LAST in `in_slab` (6x smaller, tail-truncated DMA!)
-    /// - Interleaved `kid_lv: f16[K, 2]` D2H (eliminates dead-tail `logit` DMA).
+    /// - Interleaved `kid_lv: f16[K, 2]` D2H appended raw for off-runner worker unpacking.
     #[allow(clippy::too_many_arguments)]
     fn finish_tier2_arb_compact(
         cu: &Cuda,
@@ -10319,6 +11092,7 @@ impl Graphs {
         nfinal: &[u8],
         nflags: &[u8],
         nreinf: &[u8],
+        nscal_f16: &[f16],
         nscal: &[f32],
         nspell: &[u8],
         ndur: &[u8],
@@ -10331,10 +11105,33 @@ impl Graphs {
         scratch: &mut RunScratch,
     ) -> Result<()> {
         let (b, t) = (g.rows, g.kids);
+        let cn = r1 - r0;
         let n_kids = k1 - k0;
         let spells = is_spells_model(n_scalars);
+        let row_bytes = t2_compact_row_bytes(n_scalars, spells);
+        let active_need =
+            b * size_of::<i32>() + cn * row_bytes + n_kids * size_of::<i32>() + 10 * SLAB_ALIGN;
         let h2d_bytes = (g.offs.k_pack + n_kids * size_of::<i32>()).min(g.in_slab.bytes);
-        if let Some((pin_off, base)) = cu.pin_in_reserve(h2d_bytes) {
+        if should_use_active_slice_h2d(cn, b, row_bytes) && cu.pin_in_avail() >= active_need {
+            let hidx_pad = scratch.hidx.first().copied().unwrap_or(0);
+            let mut ok = cu.h2d_pin_i32_padded(g.dev.hidx, &scratch.hidx, b, hidx_pad)?;
+            cu.h2d(g.dev.nfinal, nfinal)?;
+            cu.h2d(g.dev.nflags, nflags)?;
+            cu.h2d(g.dev.nreinf, nreinf)?;
+            if !nscal_f16.is_empty() {
+                cu.h2d(g.dev.nscal, nscal_f16)?;
+            } else {
+                ok = ok && cu.h2d_pin_f32_to_f16(g.dev.nscal, nscal)?;
+            }
+            if spells {
+                cu.h2d(g.dev.nspell, nspell)?;
+                cu.h2d(g.dev.ndur, ndur)?;
+            }
+            if n_kids > 0 {
+                ok = ok && cu.h2d_pin_compact_kids(g.dev.k_pack, n_kids, t, kids_src)?;
+            }
+            debug_assert!(ok, "pin_in_avail pre-check guarantees active-slice T2 staging");
+        } else if let Some((pin_off, base)) = cu.pin_in_reserve(h2d_bytes) {
             let hidx_pad = scratch.hidx.first().copied().unwrap_or(0);
             // SAFETY: `base` points to `h2d_bytes` writable 256B-aligned bytes in `pin_in`.
             unsafe {
@@ -10342,7 +11139,11 @@ impl Graphs {
                 pack_slab_zero_tail(base, g.offs.nfinal, nfinal, b * CELLS);
                 pack_slab_zero_tail(base, g.offs.nflags, nflags, b * CELLS);
                 pack_slab_zero_tail(base, g.offs.nreinf, nreinf, b * MAX_ROSTER_SLOTS * 2);
-                pack_slab_f32_to_f16_tail(base, g.offs.nscal, nscal, b * n_scalars);
+                if !nscal_f16.is_empty() {
+                    pack_slab_zero_tail(base, g.offs.nscal, nscal_f16, b * n_scalars);
+                } else {
+                    pack_slab_f32_to_f16_tail(base, g.offs.nscal, nscal, b * n_scalars);
+                }
                 if spells {
                     pack_slab_zero_tail(base, g.offs.nspell, nspell, b * RSPELL_LEN);
                     pack_slab_zero_tail(base, g.offs.ndur, ndur, b * RDUR_LEN);
@@ -10354,13 +11155,18 @@ impl Graphs {
             }
             cu.h2d_commit_pin(g.in_slab.dev_ptr, pin_off, h2d_bytes)?;
         } else {
-            f32_to_f16_vec(nscal, &mut scratch.nscal_f16);
             let _ = prepare_t2_compact_kids_from_src(kids_src, scratch);
+            let nscal_s: &[f16] = if !nscal_f16.is_empty() {
+                nscal_f16
+            } else {
+                f32_to_f16_vec(nscal, &mut scratch.nscal_f16);
+                scratch.nscal_f16.as_slice()
+            };
             cu.h2d(g.dev.hidx, &scratch.hidx)?;
             cu.h2d(g.dev.nfinal, nfinal)?;
             cu.h2d(g.dev.nflags, nflags)?;
             cu.h2d(g.dev.nreinf, nreinf)?;
-            cu.h2d(g.dev.nscal, &scratch.nscal_f16)?;
+            cu.h2d(g.dev.nscal, nscal_s)?;
             if spells {
                 cu.h2d(g.dev.nspell, nspell)?;
                 cu.h2d(g.dev.ndur, ndur)?;
@@ -10376,13 +11182,14 @@ impl Graphs {
         let tb = Instant::now();
         g.run(!one)?;
         let tc = Instant::now();
-        Self::copy_tier2_outputs(
+        debug_assert_eq!(scratch.out_kid_lv.len(), k0 * 2);
+        Self::copy_tier2_outputs_compact(
             cu,
             g,
-            &mut scratch.out_logit[k0..k1],
-            &mut scratch.out_value[k0..k1],
+            n_kids,
             &mut scratch.out_v2[r0..r1],
             &mut scratch.out_energy[r0..r1],
+            &mut scratch.out_kid_lv,
             &mut scratch.t2_kid_lv,
         )?;
         GRAPH_PROF[3].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
@@ -10399,6 +11206,7 @@ impl Graphs {
         nfinal: &[u8],
         nflags: &[u8],
         nreinf: &[u8],
+        nscal_f16: &[f16],
         nscal: &[f32],
         nspell: &[u8],
         ndur: &[u8],
@@ -10408,8 +11216,27 @@ impl Graphs {
         scratch: &mut RunScratch,
     ) -> Result<()> {
         let b = g.rows;
+        let cn = r1 - r0;
         let spells = is_spells_model(n_scalars);
-        if let Some((pin_off, base)) = cu.pin_in_reserve(g.in_slab.bytes) {
+        let row_bytes = t2_compact_row_bytes(n_scalars, spells);
+        let active_need = b * size_of::<i32>() + cn * row_bytes + 8 * SLAB_ALIGN;
+        if should_use_active_slice_h2d(cn, b, row_bytes) && cu.pin_in_avail() >= active_need {
+            let hidx_pad = scratch.hidx.first().copied().unwrap_or(0);
+            let mut ok = cu.h2d_pin_i32_padded(g.dev.hidx, &scratch.hidx, b, hidx_pad)?;
+            cu.h2d(g.dev.nfinal, nfinal)?;
+            cu.h2d(g.dev.nflags, nflags)?;
+            cu.h2d(g.dev.nreinf, nreinf)?;
+            if !nscal_f16.is_empty() {
+                cu.h2d(g.dev.nscal, nscal_f16)?;
+            } else {
+                ok = ok && cu.h2d_pin_f32_to_f16(g.dev.nscal, nscal)?;
+            }
+            if spells {
+                cu.h2d(g.dev.nspell, nspell)?;
+                cu.h2d(g.dev.ndur, ndur)?;
+            }
+            debug_assert!(ok, "pin_in_avail pre-check guarantees active-slice T2E staging");
+        } else if let Some((pin_off, base)) = cu.pin_in_reserve(g.in_slab.bytes) {
             let hidx_pad = scratch.hidx.first().copied().unwrap_or(0);
             // SAFETY: `base` points to `g.in_slab.bytes` writable 256B-aligned bytes in `pin_in`.
             unsafe {
@@ -10417,7 +11244,11 @@ impl Graphs {
                 pack_slab_zero_tail(base, g.offs.nfinal, nfinal, b * CELLS);
                 pack_slab_zero_tail(base, g.offs.nflags, nflags, b * CELLS);
                 pack_slab_zero_tail(base, g.offs.nreinf, nreinf, b * MAX_ROSTER_SLOTS * 2);
-                pack_slab_f32_to_f16_tail(base, g.offs.nscal, nscal, b * n_scalars);
+                if !nscal_f16.is_empty() {
+                    pack_slab_zero_tail(base, g.offs.nscal, nscal_f16, b * n_scalars);
+                } else {
+                    pack_slab_f32_to_f16_tail(base, g.offs.nscal, nscal, b * n_scalars);
+                }
                 if spells {
                     pack_slab_zero_tail(base, g.offs.nspell, nspell, b * RSPELL_LEN);
                     pack_slab_zero_tail(base, g.offs.ndur, ndur, b * RDUR_LEN);
@@ -10425,12 +11256,17 @@ impl Graphs {
             }
             cu.h2d_commit_pin(g.in_slab.dev_ptr, pin_off, g.in_slab.bytes)?;
         } else {
-            f32_to_f16_vec(nscal, &mut scratch.nscal_f16);
+            let nscal_s: &[f16] = if !nscal_f16.is_empty() {
+                nscal_f16
+            } else {
+                f32_to_f16_vec(nscal, &mut scratch.nscal_f16);
+                scratch.nscal_f16.as_slice()
+            };
             cu.h2d(g.dev.hidx, &scratch.hidx)?;
             cu.h2d(g.dev.nfinal, nfinal)?;
             cu.h2d(g.dev.nflags, nflags)?;
             cu.h2d(g.dev.nreinf, nreinf)?;
-            cu.h2d(g.dev.nscal, &scratch.nscal_f16)?;
+            cu.h2d(g.dev.nscal, nscal_s)?;
             if spells {
                 cu.h2d(g.dev.nspell, nspell)?;
                 cu.h2d(g.dev.ndur, ndur)?;
@@ -10496,11 +11332,15 @@ impl Graphs {
                 HS_CACHE_STATS[0].fetch_add(take as u64, Relaxed);
                 HS_CACHE_STATS[1].fetch_add(hits as u64, Relaxed);
                 HS_CACHE_STATS[2].fetch_add(n_up as u64, Relaxed);
+                if hb.d2d_hits > 0 {
+                    HS_D2D_STATS[1].fetch_add(hb.d2d_hits as u64, Relaxed);
+                }
                 let res = (|| -> Result<()> {
-                    if n_up > 0 {
+                    if !hb.uploads.is_empty() || !hb.arb_uploads.is_empty() {
                         Self::upload_hs_misses_arb_compact(
                             cu,
                             &hb.uploads,
+                            &hb.arb_uploads,
                             &g.dev,
                             hw,
                             c_hs,
@@ -10518,6 +11358,11 @@ impl Graphs {
                     } else {
                         (&[], &[])
                     };
+                    let (nscal_f16_s, nscal_f32_s): (&[f16], &[f32]) = if !arb.nscal_f16.is_empty() {
+                        (&arb.nscal_f16[r0 * ns..r1 * ns], &[])
+                    } else {
+                        (&[], &b.nscal[r0 * ns..r1 * ns])
+                    };
                     Self::finish_tier2_energy_arb(
                         cu,
                         g,
@@ -10525,7 +11370,8 @@ impl Graphs {
                         &arb.nfinal[r0 * CELLS..r1 * CELLS],
                         &arb.nflags[r0 * CELLS..r1 * CELLS],
                         &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
-                        &b.nscal[r0 * ns..r1 * ns],
+                        nscal_f16_s,
+                        nscal_f32_s,
                         nspell_s,
                         ndur_s,
                         ns,
@@ -10555,6 +11401,11 @@ impl Graphs {
                 } else {
                     (&[], &[])
                 };
+                let (nscal_f16_s, nscal_f32_s): (&[f16], &[f32]) = if !arb.nscal_f16.is_empty() {
+                    (&arb.nscal_f16[r0 * ns..r1 * ns], &[])
+                } else {
+                    (&[], &b.nscal[r0 * ns..r1 * ns])
+                };
                 Self::finish_tier2_energy_arb(
                     cu,
                     g,
@@ -10562,7 +11413,8 @@ impl Graphs {
                     &arb.nfinal[r0 * CELLS..r1 * CELLS],
                     &arb.nflags[r0 * CELLS..r1 * CELLS],
                     &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
-                    &b.nscal[r0 * ns..r1 * ns],
+                    nscal_f16_s,
+                    nscal_f32_s,
                     nspell_s,
                     ndur_s,
                     ns,
@@ -10638,7 +11490,6 @@ impl Graphs {
             &mut scratch.out_value[k0..k1],
             &mut scratch.out_v2[r0..r1],
             &mut scratch.out_energy[r0..r1],
-            &mut scratch.t2_kid_lv,
         )?;
         GRAPH_PROF[3].fetch_add((tb - ta).as_nanos() as u64, Relaxed);
         GRAPH_PROF[4].fetch_add((tc - tb).as_nanos() as u64, Relaxed);
@@ -10698,18 +11549,34 @@ impl Graphs {
         HS_CACHE_STATS[0].fetch_add(cn as u64, Relaxed);
         HS_CACHE_STATS[1].fetch_add(hits as u64, Relaxed);
         HS_CACHE_STATS[2].fetch_add(n_up as u64, Relaxed);
+        if hb.d2d_hits > 0 {
+            HS_D2D_STATS[1].fetch_add(hb.d2d_hits as u64, Relaxed);
+        }
         let n2 = b.n2();
         let real_kids = b.total_kids();
-        ensure_len(&mut scratch.out_logit, real_kids, 0.0);
-        ensure_len(&mut scratch.out_value, real_kids, 0.0);
+        if compact {
+            if k0 == 0 {
+                scratch.out_logit.clear();
+                scratch.out_value.clear();
+                scratch.out_kid_lv.clear();
+            }
+            let need_lv = real_kids * 2;
+            if scratch.out_kid_lv.capacity() < need_lv {
+                scratch.out_kid_lv.reserve(need_lv - scratch.out_kid_lv.len());
+            }
+        } else {
+            ensure_len(&mut scratch.out_logit, real_kids, 0.0);
+            ensure_len(&mut scratch.out_value, real_kids, 0.0);
+        }
         ensure_len(&mut scratch.out_v2, n2, 0.0);
         ensure_len(&mut scratch.out_energy, n2, 0.0);
         let res = (|| -> Result<()> {
-            if n_up > 0 {
+            if !hb.uploads.is_empty() || !hb.arb_uploads.is_empty() {
                 if compact {
                     Self::upload_hs_misses_arb_compact(
                         cu,
                         &hb.uploads,
+                        &hb.arb_uploads,
                         &g.dev,
                         hw,
                         c_hs,
@@ -10722,6 +11589,7 @@ impl Graphs {
                     Self::upload_hs_misses_arb_folded(
                         cu,
                         &hb.uploads,
+                        &hb.arb_uploads,
                         &g.dev,
                         hw,
                         c_hs,
@@ -10734,6 +11602,7 @@ impl Graphs {
                     Self::upload_hs_misses_arb(
                         cu,
                         &hb.uploads,
+                        &hb.arb_uploads,
                         &g.dev,
                         hw,
                         d_unit,
@@ -10758,6 +11627,11 @@ impl Graphs {
                 } else {
                     (&[], &[])
                 };
+                let (nscal_f16_s, nscal_f32_s): (&[f16], &[f32]) = if !arb.nscal_f16.is_empty() {
+                    (&arb.nscal_f16[r0 * ns..r1 * ns], &[])
+                } else {
+                    (&[], &b.nscal[r0 * ns..r1 * ns])
+                };
                 Self::finish_tier2_arb_compact(
                     cu,
                     g,
@@ -10765,7 +11639,8 @@ impl Graphs {
                     &arb.nfinal[r0 * CELLS..r1 * CELLS],
                     &arb.nflags[r0 * CELLS..r1 * CELLS],
                     &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
-                    &b.nscal[r0 * ns..r1 * ns],
+                    nscal_f16_s,
+                    nscal_f32_s,
                     nspell_s,
                     ndur_s,
                     ns,
@@ -10934,8 +11809,20 @@ impl Graphs {
         }
         let n2 = b.n2();
         let real_kids = b.total_kids();
-        ensure_len(&mut scratch.out_logit, real_kids, 0.0);
-        ensure_len(&mut scratch.out_value, real_kids, 0.0);
+        if compact {
+            if k0 == 0 {
+                scratch.out_logit.clear();
+                scratch.out_value.clear();
+                scratch.out_kid_lv.clear();
+            }
+            let need_lv = real_kids * 2;
+            if scratch.out_kid_lv.capacity() < need_lv {
+                scratch.out_kid_lv.reserve(need_lv - scratch.out_kid_lv.len());
+            }
+        } else {
+            ensure_len(&mut scratch.out_logit, real_kids, 0.0);
+            ensure_len(&mut scratch.out_value, real_kids, 0.0);
+        }
         ensure_len(&mut scratch.out_v2, n2, 0.0);
         ensure_len(&mut scratch.out_energy, n2, 0.0);
         if compact {
@@ -10952,6 +11839,11 @@ impl Graphs {
             } else {
                 (&[], &[])
             };
+            let (nscal_f16_s, nscal_f32_s): (&[f16], &[f32]) = if !arb.nscal_f16.is_empty() {
+                (&arb.nscal_f16[r0 * ns..r1 * ns], &[])
+            } else {
+                (&[], &b.nscal[r0 * ns..r1 * ns])
+            };
             Self::finish_tier2_arb_compact(
                 cu,
                 g,
@@ -10959,7 +11851,8 @@ impl Graphs {
                 &arb.nfinal[r0 * CELLS..r1 * CELLS],
                 &arb.nflags[r0 * CELLS..r1 * CELLS],
                 &arb.nreinf[r0 * MAX_ROSTER_SLOTS * 2..r1 * MAX_ROSTER_SLOTS * 2],
-                &b.nscal[r0 * ns..r1 * ns],
+                nscal_f16_s,
+                nscal_f32_s,
                 nspell_s,
                 ndur_s,
                 ns,
@@ -11155,8 +12048,15 @@ fn merge_jobs(
     sizes.clear();
     txs.clear();
     recycled.clear();
-    let (mut tot_n1_tr, mut tot_n1_vo, mut tot_n2, mut tot_kids, mut tot_packed) =
-        (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (
+        mut tot_n1_tr,
+        mut tot_n1_vo,
+        mut tot_n2,
+        mut tot_kids,
+        mut tot_packed,
+        mut tot_nscal_f16,
+        mut tot_nscal_f32,
+    ) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     for j in jobs.iter() {
         let m1_tr = j.batch.n1_trunks();
         let m1_vo = j.batch.n1 - m1_tr;
@@ -11166,8 +12066,10 @@ fn merge_jobs(
         tot_n1_vo += m1_vo;
         tot_n2 += m2;
         tot_kids += j.batch.kids_flat.len();
+        tot_nscal_f32 += j.batch.nscal.len();
         if let Some(a) = &j.batch.arb {
             tot_packed += a.packed_kids.len();
+            tot_nscal_f16 += a.nscal_f16.len();
         }
     }
     let ns = jobs.first().map_or(N_SCALARS, |j| j.batch.stride_scalars());
@@ -11178,7 +12080,13 @@ fn merge_jobs(
     if is_arb {
         let mut arb = all.arb.take().unwrap_or_default();
         arb.clear();
-        arb.reserve_totals(tot_n1_tr + tot_n1_vo, tot_n2, tot_packed, spells);
+        arb.reserve_totals(
+            tot_n1_tr + tot_n1_vo,
+            tot_n2,
+            tot_packed,
+            tot_nscal_f16,
+            spells,
+        );
         all.arb = Some(arb);
         let need_rscal = (tot_n1_tr + tot_n1_vo) * ns;
         if all.rscal.capacity() < need_rscal {
@@ -11187,9 +12095,8 @@ fn merge_jobs(
         if all.trunk.capacity() < tot_n2 {
             all.trunk.reserve(tot_n2 - all.trunk.len());
         }
-        let need_nscal = tot_n2 * ns;
-        if all.nscal.capacity() < need_nscal {
-            all.nscal.reserve(need_nscal - all.nscal.len());
+        if all.nscal.capacity() < tot_nscal_f32 {
+            all.nscal.reserve(tot_nscal_f32 - all.nscal.len());
         }
         if all.kids_flat.capacity() < tot_kids {
             all.kids_flat.reserve(tot_kids - all.kids_flat.len());
@@ -11226,6 +12133,11 @@ fn merge_jobs(
                         .extend_from_slice(&src_a.rdur[..m1_tr * RDUR_LEN]);
                 }
                 dst_a.t1_t0.extend(src_a.t1_t0[..m1_tr].iter().cloned());
+                if src_a.t1_hs_meta.len() >= m1_tr {
+                    dst_a
+                        .t1_hs_meta
+                        .extend_from_slice(&src_a.t1_hs_meta[..m1_tr]);
+                }
                 all.rscal.extend_from_slice(&j.batch.rscal[..m1_tr * ns]);
             }
             dst_a.turn_meta.extend(src_a.turn_meta.drain(..));
@@ -11235,6 +12147,9 @@ fn merge_jobs(
             if spells {
                 dst_a.nspell.extend_from_slice(&src_a.nspell);
                 dst_a.ndur.extend_from_slice(&src_a.ndur);
+            }
+            if !src_a.nscal_f16.is_empty() {
+                dst_a.nscal_f16.extend_from_slice(&src_a.nscal_f16);
             }
             if !src_a.packed_kids.is_empty() {
                 dst_a.packed_kids.extend_from_slice(&src_a.packed_kids);
@@ -11257,7 +12172,9 @@ fn merge_jobs(
             }
             g => g,
         }));
-        all.nscal.extend_from_slice(&j.batch.nscal);
+        if !j.batch.nscal.is_empty() {
+            all.nscal.extend_from_slice(&j.batch.nscal);
+        }
         if !j.batch.kids_flat.is_empty() {
             all.kids_flat.extend_from_slice(&j.batch.kids_flat);
         }
@@ -11291,6 +12208,11 @@ fn merge_jobs(
                         .extend_from_slice(&src_a.rdur[m1_tr * RDUR_LEN..]);
                 }
                 dst_a.t1_t0.extend(src_a.t1_t0.drain(m1_tr..));
+                if src_a.t1_hs_meta.len() > m1_tr {
+                    dst_a
+                        .t1_hs_meta
+                        .extend_from_slice(&src_a.t1_hs_meta[m1_tr..]);
+                }
             } else {
                 all.ridx
                     .extend_from_slice(&j.batch.ridx[m1_tr * MAX_ACTIVE..]);
@@ -11323,6 +12245,7 @@ fn split_outputs(
     next.h_stride = scratch.out_h_stride;
     swap(&mut scratch.out_logit, &mut next.logit);
     swap(&mut scratch.out_value, &mut next.value);
+    swap(&mut scratch.out_kid_lv, &mut next.kid_lv);
     swap(&mut scratch.out_v2, &mut next.v2);
     swap(&mut scratch.out_energy, &mut next.energy);
     next.kids_len.extend_from_slice(&all.kids_len);
@@ -11381,6 +12304,7 @@ fn split_outputs_single(mut j: Job, scratch: &mut RunScratch) {
     next.h_stride = scratch.out_h_stride;
     swap(&mut scratch.out_logit, &mut next.logit);
     swap(&mut scratch.out_value, &mut next.value);
+    swap(&mut scratch.out_kid_lv, &mut next.kid_lv);
     swap(&mut scratch.out_v2, &mut next.v2);
     swap(&mut scratch.out_energy, &mut next.energy);
     next.kids_len.extend_from_slice(&j.batch.kids_len);
@@ -11797,6 +12721,7 @@ fn runner(
                 Err(err) => {
                     scratch.out_h.clear();
                     scratch.out_h_flat.clear();
+                    scratch.out_kid_lv.clear();
                     j.tx.send(Err(anyhow!("{err}")));
                 }
             }
@@ -11841,6 +12766,7 @@ fn runner(
             Err(err) => {
                 scratch.out_h.clear();
                 scratch.out_h_flat.clear();
+                scratch.out_kid_lv.clear();
                 recycled.clear();
                 for tx in txs.drain(..) {
                     tx.send(Err(anyhow!("{err}")));
@@ -11866,10 +12792,24 @@ struct ModelMeta {
     per_side_necro: bool,
     d_unit: usize,
     t1_int8: bool,
+    t1_fp8: bool,
     sparse_planes: usize,
     n_scalars: usize,
     lv_slots: usize,
     bootstrap_match_equity: bool,
+}
+
+impl ModelMeta {
+    #[inline]
+    fn t1_quant(&self) -> T1Quant {
+        if self.t1_fp8 {
+            T1Quant::Fp8
+        } else if self.t1_int8 {
+            T1Quant::Int8
+        } else {
+            T1Quant::Fp16
+        }
+    }
 }
 
 /// Apply the `LATTICE_T1_INT8=0` runtime kill-switch to `meta_t1_int8`.
@@ -11884,6 +12824,11 @@ fn t1_int8_enabled_with_env(meta_t1_int8: bool, env_val: Option<&str>) -> bool {
         }
     }
     true
+}
+
+/// Apply the `LATTICE_T1_FP8=0` runtime kill-switch to `meta_t1_fp8`.
+fn t1_fp8_enabled_with_env(meta_t1_fp8: bool, env_val: Option<&str>) -> bool {
+    t1_int8_enabled_with_env(meta_t1_fp8, env_val)
 }
 
 fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
@@ -12077,12 +13022,28 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
                 .and_then(|m| m["bootstrap_match_equity"].as_bool())
         })
         .unwrap_or(false);
+    let quant_str = meta["t1_quant"]
+        .as_str()
+        .or_else(|| full_meta.as_ref().and_then(|m| m["t1_quant"].as_str()));
     let meta_t1_int8 = meta["t1_int8"]
         .as_bool()
         .or_else(|| full_meta.as_ref().and_then(|m| m["t1_int8"].as_bool()))
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || quant_str.is_some_and(|s| s.eq_ignore_ascii_case("int8"));
+    let meta_t1_fp8 = meta["t1_fp8"]
+        .as_bool()
+        .or_else(|| full_meta.as_ref().and_then(|m| m["t1_fp8"].as_bool()))
+        .unwrap_or(false)
+        || quant_str.is_some_and(|s| s.eq_ignore_ascii_case("fp8"));
+    ensure!(
+        !(meta_t1_int8 && meta_t1_fp8),
+        "model metadata in {} cannot enable both t1_int8 and t1_fp8",
+        dir.display()
+    );
     let t1_int8_env = env_var("LATTICE_T1_INT8").ok();
     let t1_int8 = t1_int8_enabled_with_env(meta_t1_int8, t1_int8_env.as_deref());
+    let t1_fp8_env = env_var("LATTICE_T1_FP8").ok();
+    let t1_fp8 = t1_fp8_enabled_with_env(meta_t1_fp8, t1_fp8_env.as_deref());
     Ok(ModelMeta {
         c_trunk,
         c_hs,
@@ -12098,6 +13059,7 @@ fn parse_model_meta(dir: &Path) -> Result<ModelMeta> {
         per_side_necro,
         d_unit,
         t1_int8,
+        t1_fp8,
         sparse_planes,
         n_scalars,
         lv_slots,
@@ -12793,6 +13755,7 @@ fn prepare_batch_arb(
     n_scalars: usize,
     lv_slots: usize,
     arb_folded: bool,
+    arb_compact: bool,
     value_prior_tau: f32,
     t0_cache: &T0Cache,
     cache: Option<&T2Cache>,
@@ -12825,6 +13788,7 @@ fn prepare_batch_arb(
         n1_est,
         reqs.len(),
         if arb_folded { tot_slots } else { 0 },
+        if arb_compact { reqs.len() * n_scalars } else { 0 },
         is_spells_model(n_scalars),
     );
     if b.rscal.capacity() < n1_est * n_scalars {
@@ -12833,7 +13797,7 @@ fn prepare_batch_arb(
     if b.trunk.capacity() < reqs.len() {
         b.trunk.reserve(reqs.len() - b.trunk.len());
     }
-    if b.nscal.capacity() < reqs.len() * n_scalars {
+    if !arb_compact && b.nscal.capacity() < reqs.len() * n_scalars {
         b.nscal.reserve(reqs.len() * n_scalars - b.nscal.len());
     }
     if !arb_folded && b.kids_flat.capacity() < tot_slots {
@@ -12876,7 +13840,7 @@ fn prepare_batch_arb(
                 let meta = ps.lru.meta_at(idx, &s.base, arb_folded, t0_cache)?;
                 arb.push_t1_row(
                     &ps.lru.slot(idx).pre.turn,
-                    Arc::clone(&meta.t0),
+                    &meta,
                     &mut b.rscal,
                     n_scalars,
                 );
@@ -12971,7 +13935,7 @@ fn prepare_batch_arb(
                             let fp = ps.lru.root_fp_at(root_idx, &r.root.base, n_scalars);
                             arb.push_t1_row(
                                 &ps.lru.slot(root_idx).pre.turn,
-                                Arc::clone(&meta.t0),
+                                &meta,
                                 &mut b.rscal,
                                 n_scalars,
                             );
@@ -12989,7 +13953,7 @@ fn prepare_batch_arb(
                     }
                 };
                 b.trunk.push(src);
-                arb.push_t2_row(meta, &node_in, &mut b.nscal, n_scalars);
+                arb.push_t2_row(meta, &node_in, &mut b.nscal, n_scalars, arb_compact);
                 b.kids_len.push(kid_count as u32);
             }
             for &i in &live_val_only {
@@ -13008,7 +13972,7 @@ fn prepare_batch_arb(
                     let meta = ps.lru.meta_at(idx, &s.base, arb_folded, t0_cache)?;
                     arb.push_t1_row(
                         &ps.lru.slot(idx).pre.turn,
-                        Arc::clone(&meta.t0),
+                        &meta,
                         &mut b.rscal,
                         n_scalars,
                     );
@@ -13171,6 +14135,8 @@ impl OrtLatticeEval {
         if ep == "trt" || ep == "cuda" {
             maybe_apply_cuda_sync_flags_early();
         }
+        let meta = parse_model_meta(dir)?;
+        let t1_quant = meta.t1_quant();
         let ModelMeta {
             c_trunk: _c_trunk,
             mut c_hs,
@@ -13185,12 +14151,13 @@ impl OrtLatticeEval {
             has_t2_energy,
             per_side_necro,
             d_unit,
-            t1_int8,
+            t1_int8: _t1_int8,
+            t1_fp8: _t1_fp8,
             sparse_planes,
             n_scalars,
             lv_slots,
             bootstrap_match_equity,
-        } = parse_model_meta(dir)?;
+        } = meta;
         let t0_cache = if arb_roster {
             let t0 = T0Cache::load(
                 &dir.join("t0.onnx"),
@@ -13211,7 +14178,7 @@ impl OrtLatticeEval {
             dir: dir.to_path_buf(),
             ep: ep.to_string(),
             fp16,
-            t1_int8,
+            t1_quant,
             c,
             gather,
             arb_roster,
@@ -13240,7 +14207,7 @@ impl OrtLatticeEval {
                 let (gr, sh) = Graphs::build_shared(
                     dir,
                     fp16,
-                    t1_int8,
+                    t1_quant,
                     c,
                     sparse_planes,
                     n_scalars,
@@ -13304,6 +14271,7 @@ impl OrtLatticeEval {
             lview_v2,
             arb_roster,
             arb_folded,
+            arb_compact,
             per_side_necro,
             d_unit,
             t0_cache,
@@ -13576,6 +14544,7 @@ impl LatticeEval for OrtLatticeEval {
                 self.n_scalars,
                 self.lv_slots,
                 self.arb_folded,
+                self.arb_compact,
                 self.value_prior_tau,
                 t0,
                 cache.as_deref(),
@@ -13746,6 +14715,7 @@ fn split_independent_mixed_batch(b: &mut Batch) -> Option<(Batch, Outs)> {
         swap(&mut dst_arb.nreinf, &mut src_arb.nreinf);
         swap(&mut dst_arb.nspell, &mut src_arb.nspell);
         swap(&mut dst_arb.ndur, &mut src_arb.ndur);
+        swap(&mut dst_arb.nscal_f16, &mut src_arb.nscal_f16);
         swap(&mut dst_arb.packed_kids, &mut src_arb.packed_kids);
         t2.arb = Some(dst_arb);
     } else {
@@ -13800,6 +14770,37 @@ fn unpack(
     )
 }
 
+/// Unpack interleaved raw `f16` `[logit, value]` pairs off-runner on worker threads,
+/// bit-identical to runner-side `to_f32()` followed by `value_prior_tau` / `prior_temp` scaling.
+#[inline]
+fn unpack_kid_lv_f16(
+    pairs: &[f16],
+    value_prior_tau: f32,
+    prior_temp: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let k = pairs.len() / 2;
+    let mut logits = Vec::with_capacity(k);
+    let mut values = Vec::with_capacity(k);
+    if value_prior_tau > 0.0 {
+        for pair in pairs.chunks_exact(2) {
+            let v = pair[1].to_f32();
+            values.push(v);
+            logits.push(v / value_prior_tau);
+        }
+    } else if prior_temp != 1.0 {
+        for pair in pairs.chunks_exact(2) {
+            logits.push(pair[0].to_f32() / prior_temp);
+            values.push(pair[1].to_f32());
+        }
+    } else {
+        for pair in pairs.chunks_exact(2) {
+            logits.push(pair[0].to_f32());
+            values.push(pair[1].to_f32());
+        }
+    }
+    (logits, values)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn unpack_from_outs(
     o_t1: &Outs,
@@ -13842,20 +14843,26 @@ fn unpack_from_outs(
     let mut out = Vec::with_capacity(n_reqs);
     let (v1_tr, v1_vo) = o_t1.v1_slices(n1_tr);
     let o_kids_len = o_t2.kids_len_slice();
+    let o_kid_lv = o_t2.kid_lv_slice();
     let o_value = o_t2.value_slice();
     let o_logit = o_t2.logit_slice();
     let o_v2 = o_t2.v2_slice();
     let o_energy = o_t2.energy_slice();
     for i in 0..n_reqs {
         let k = o_kids_len[i] as usize;
-        let val_slice = &o_value[at..at + k];
-        let values = val_slice.to_vec();
-        let logits = if value_prior_tau > 0.0 {
-            val_slice.iter().map(|v| v / value_prior_tau).collect()
-        } else if prior_temp != 1.0 {
-            o_logit[at..at + k].iter().map(|l| l / prior_temp).collect()
+        let (logits, values) = if let Some(klv) = o_kid_lv {
+            unpack_kid_lv_f16(&klv[at * 2..(at + k) * 2], value_prior_tau, prior_temp)
         } else {
-            o_logit[at..at + k].to_vec()
+            let val_slice = &o_value[at..at + k];
+            let values = val_slice.to_vec();
+            let logits = if value_prior_tau > 0.0 {
+                val_slice.iter().map(|v| v / value_prior_tau).collect()
+            } else if prior_temp != 1.0 {
+                o_logit[at..at + k].iter().map(|l| l / prior_temp).collect()
+            } else {
+                o_logit[at..at + k].to_vec()
+            };
+            (logits, values)
         };
         at += k;
         out.push(ExpandOut {
@@ -14034,6 +15041,7 @@ mod tests {
             h,
             logit: scratch.out_logit[..nk].to_vec(),
             value: scratch.out_value[..nk].to_vec(),
+            kid_lv: scratch.out_kid_lv.clone(),
             kids_len: b.kids_len.clone(),
             v2: scratch.out_v2[..n2].to_vec(),
             energy: scratch.out_energy[..n2].to_vec(),
@@ -15650,6 +16658,7 @@ mod tests {
             lview_v2: false,
             arb_roster: false,
             arb_folded: false,
+            arb_compact: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -15672,6 +16681,7 @@ mod tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            arb_compact: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -16196,6 +17206,7 @@ mod tests {
                         h: t1_h.clone(),
                         logit: raw_logit.clone(),
                         value: raw_value.clone(),
+                        kid_lv: Vec::new(),
                         kids_len: opt_all.kids_len.clone(),
                         v2: raw_v2.clone(),
                         energy: raw_en.clone(),
@@ -16983,7 +17994,7 @@ mod tests {
             dir: PathBuf::from("/nonexistent_lattice_ort_test_dir"),
             ep: "cpu".to_string(),
             fp16: false,
-            t1_int8: false,
+            t1_quant: T1Quant::Fp16,
             c: 96,
             gather: true,
             sparse_planes: SPARSE_PLANES,
@@ -17376,6 +18387,7 @@ mod tests {
                             h: Vec::new(),
                             logit: scratch.out_logit[ok..ok + mk].to_vec(),
                             value: scratch.out_value[ok..ok + mk].to_vec(),
+                            kid_lv: Vec::new(),
                             kids_len: all.kids_len[o2..o2 + m2].to_vec(),
                             v2: scratch.out_v2[o2..o2 + m2].to_vec(),
                             energy: scratch.out_energy[o2..o2 + m2].to_vec(),
@@ -17550,6 +18562,7 @@ mod tests {
                             h: Vec::new(),
                             logit: scratch.out_logit[ok..ok + mk].to_vec(),
                             value: scratch.out_value[ok..ok + mk].to_vec(),
+                            kid_lv: Vec::new(),
                             kids_len: all.kids_len[o2..o2 + m2].to_vec(),
                             v2: scratch.out_v2[o2..o2 + m2].to_vec(),
                             energy: scratch.out_energy[o2..o2 + m2].to_vec(),
@@ -17957,6 +18970,7 @@ mod tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            arb_compact: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -17976,6 +18990,7 @@ mod tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            arb_compact: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -17995,6 +19010,7 @@ mod tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            arb_compact: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -18231,6 +19247,7 @@ mod tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            arb_compact: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -19852,6 +20869,7 @@ mod tests {
             lview_v2: true,
             arb_roster: true,
             arb_folded: true,
+            arb_compact: false,
             per_side_necro: false,
             d_unit: D_UNIT,
             t0_cache: None,
@@ -20435,6 +21453,438 @@ mod tests {
     }
 
     #[test]
+    fn wave23_off_runner_kid_lv_and_nscal_f16_bit_exact() {
+        // 1. Bit-exact `kid_lv: f16[K, 2]` off-runner unpacking across all (tau, temp) regimes,
+        //    including zero-kid rows, subnormals, -0.0, and multi-job `split_outputs` slicing.
+        let raw_pairs: Vec<(f16, f16)> = vec![
+            (f16::from_f32(1.25), f16::from_f32(-0.5)),
+            (f16::from_f32(-0.0), f16::from_f32(0.0)),
+            (f16::from_bits(0x0001), f16::from_f32(0.9995)),
+            (f16::from_f32(-3.75), f16::from_f32(0.125)),
+            (f16::from_f32(6.5), f16::from_f32(-0.875)),
+        ];
+        let mut flat_klv = Vec::with_capacity(raw_pairs.len() * 2);
+        let mut ref_logit = Vec::with_capacity(raw_pairs.len());
+        let mut ref_value = Vec::with_capacity(raw_pairs.len());
+        for &(l, v) in &raw_pairs {
+            flat_klv.push(l);
+            flat_klv.push(v);
+            ref_logit.push(l.to_f32());
+            ref_value.push(v.to_f32());
+        }
+
+        for (tau, temp) in [(0.0f32, 1.0f32), (0.0, 1.5), (0.25, 1.0)] {
+            // Multi-job merged batch: job 0 has 2 rows (2 kids + 0 kids), job 1 has 2 rows (0 kids + 3 kids).
+            let mut scratch = RunScratch::default();
+            scratch.out_kid_lv = flat_klv.clone();
+            scratch.out_v2 = vec![0.1, 0.2, 0.3, 0.4];
+            scratch.out_energy = vec![f32::NAN; 4];
+            let all = Batch {
+                kids_len: vec![2, 0, 0, 3],
+                ..Default::default()
+            };
+            let (tx0, sl0) = ReplySlot::new();
+            let (tx1, sl1) = ReplySlot::new();
+            let mut txs = vec![tx0, tx1];
+            let mut rec = vec![
+                (Batch::default(), Outs::default()),
+                (Batch::default(), Outs::default()),
+            ];
+            let sizes = [(0usize, 0usize, 2usize, 2usize), (0, 0, 2, 3)];
+            split_outputs(&all, &mut scratch, &sizes, &mut txs, &mut rec);
+            let o0 = sl0.recv().unwrap();
+            let o1 = sl1.recv().unwrap();
+            assert_eq!(o0.kid_lv_slice().unwrap().len(), 4);
+            assert_eq!(o1.kid_lv_slice().unwrap().len(), 6);
+            let (ex0, _) = unpack(o0, 2, 0, &[None, None], &[], &[], &[], tau, temp);
+            let (ex1, _) = unpack(o1, 2, 0, &[None, None], &[], &[], &[], tau, temp);
+
+            // Reference path using pre-converted `f32` `out_logit`/`out_value`.
+            let o_ref = Outs {
+                logit: ref_logit.clone(),
+                value: ref_value.clone(),
+                kids_len: vec![2, 0, 0, 3],
+                v2: vec![0.1, 0.2, 0.3, 0.4],
+                energy: vec![f32::NAN; 4],
+                ..Default::default()
+            };
+            let (ex_ref, _) =
+                unpack(o_ref, 4, 0, &[None, None, None, None], &[], &[], &[], tau, temp);
+            let got: Vec<ExpandOut> = ex0.into_iter().chain(ex1).collect();
+            assert_eq!(got.len(), ex_ref.len());
+            for (g, r) in got.iter().zip(ex_ref.iter()) {
+                assert_eq!(
+                    g.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    r.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "off-runner kid_lv logits must be bit-exact (tau={tau}, temp={temp})"
+                );
+                assert_eq!(
+                    g.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    r.values.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "off-runner kid_lv values must be bit-exact (tau={tau}, temp={temp})"
+                );
+            }
+        }
+
+        // 2. Worker-narrowed `ArbBatch::nscal_f16` round-trips bit-exactly through
+        //    `push_t2_row`, `merge_jobs`, `split_independent_mixed_batch`, and `extract_arb_t2_sub_batch`.
+        let ns = N_GLOBAL_SCALARS_S50;
+        let dummy_t0 = Arc::new(T0Out {
+            ctx: [0.0; T0_CTX_DIM],
+            slot: [[0.0; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
+            rtbl_flat: vec![0.0; MAX_ROSTER_SLOTS * D_UNIT_SPELLS].into_boxed_slice(),
+            rnecro_flat: vec![0.0; 2 * D_UNIT_SPELLS].into_boxed_slice(),
+            folded: None,
+        });
+        let mk_meta = |h: u64| {
+            Arc::new(ArbTurnMeta {
+                unfolded: None,
+                t0: Arc::clone(&dummy_t0),
+                roster_hash64: h,
+                avail: [0xFF, 0xAA],
+                necros: [NECRO_BASIC; 2],
+            })
+        };
+        let mk_node = |seed: f32| {
+            let mut nscal = [0.0f32; N_GLOBAL_SCALARS];
+            for (i, v) in nscal.iter_mut().take(ns).enumerate() {
+                *v = seed + (i as f32) * 0.125 - 1.5;
+            }
+            ArbNodeInputs {
+                nfinal: [0u8; CELLS],
+                nflags: [0u8; CELLS],
+                nreinf: [[0u8; 2]; MAX_ROSTER_SLOTS],
+                nscal,
+                nspell: [[0u8; NUM_SPELLS]; RSPELL_CHANNELS],
+                ndur: [[0u8; RDUR_CHANNELS]; CELLS],
+            }
+        };
+        let tr: Trunk = vec![f16::ONE; 8].into();
+        let node0 = mk_node(0.25);
+        let node1 = mk_node(-2.5);
+        let mut b0 = Batch {
+            n_scalars: ns,
+            slots: NET_SLOTS_ARB_K98,
+            ..Default::default()
+        };
+        let mut a0 = ArbBatch::default();
+        a0.push_t2_row(mk_meta(11), &node0, &mut b0.nscal, ns, true);
+        b0.trunk.push(TrunkSrc::Given(tr.clone()));
+        b0.kids_len.push(0);
+        b0.arb = Some(a0);
+        assert!(b0.nscal.is_empty(), "compact push_t2_row must not populate f32 b.nscal");
+
+        let mut b1 = Batch {
+            n_scalars: ns,
+            slots: NET_SLOTS_ARB_K98,
+            ..Default::default()
+        };
+        let mut a1 = ArbBatch::default();
+        a1.push_t2_row(mk_meta(22), &node1, &mut b1.nscal, ns, true);
+        b1.trunk.push(TrunkSrc::Given(tr.clone()));
+        b1.kids_len.push(1);
+        a1.packed_kids.push(PackedKid::pack(3, 5));
+        b1.arb = Some(a1);
+
+        let (tx0, _r0) = ReplySlot::new();
+        let (tx1, _r1) = ReplySlot::new();
+        let mut jobs = vec![
+            Job {
+                batch: b0,
+                out: Outs::default(),
+                tx: tx0,
+                enqueued_at: Instant::now(),
+            },
+            Job {
+                batch: b1,
+                out: Outs::default(),
+                tx: tx1,
+                enqueued_at: Instant::now(),
+            },
+        ];
+        let mut sizes = Vec::new();
+        let mut txs = Vec::new();
+        let mut rec = Vec::new();
+        let mut merged = Batch::default();
+        merge_jobs(&mut jobs, &mut sizes, &mut txs, &mut rec, &mut merged);
+        let m_arb = merged.arb.as_ref().unwrap();
+        assert!(merged.nscal.is_empty());
+        assert_eq!(m_arb.nscal_f16.len(), 2 * ns);
+        for i in 0..ns {
+            assert_eq!(m_arb.nscal_f16[i].to_bits(), f16::from_f32(node0.nscal[i]).to_bits());
+            assert_eq!(
+                m_arb.nscal_f16[ns + i].to_bits(),
+                f16::from_f32(node1.nscal[i]).to_bits()
+            );
+        }
+
+        // Sub-batch extraction for mixed energy/expand split keeps exact `nscal_f16` bits.
+        let sub = extract_arb_t2_sub_batch(&merged, m_arb, &[1], true);
+        let sub_arb = sub.arb.as_ref().unwrap();
+        assert!(sub.nscal.is_empty());
+        assert_eq!(sub_arb.nscal_f16.len(), ns);
+        for i in 0..ns {
+            assert_eq!(
+                sub_arb.nscal_f16[i].to_bits(),
+                f16::from_f32(node1.nscal[i]).to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn wave23_active_slice_h2d_bounds_and_tail_thresholds() {
+        let t2_row_s50 = t2_compact_row_bytes(N_GLOBAL_SCALARS_S50, true);
+        let t1_row_s50 = t1_arb_row_bytes(N_GLOBAL_SCALARS_S50, D_UNIT_SPELLS, true, true);
+        assert!(t2_row_s50 > 0);
+        assert!(t1_row_s50 > t2_row_s50);
+
+        // Full bucket always uses single-slab 1-DMA.
+        assert!(!should_use_active_slice_h2d(64, 64, t2_row_s50));
+        assert!(!should_use_active_slice_h2d(256, 256, t1_row_s50));
+        // Small padded tail (< 32 KB) stays on single-slab 1-DMA.
+        assert!(!should_use_active_slice_h2d(58, 64, t2_row_s50));
+        // Large padded tail (>= 32 KB) switches to active-slice-only copies.
+        assert!(should_use_active_slice_h2d(58, 128, t2_row_s50));
+        assert!(should_use_active_slice_h2d(65, 192, t2_row_s50));
+        assert!(should_use_active_slice_h2d(30, 64, t1_row_s50));
+        assert!(should_use_active_slice_h2d(140, 256, t1_row_s50));
+
+        // Active-slice pack helpers (`cap == src.len()`) never write past active bounds,
+        // while `hidx` padding fills all `b` entries with `hidx_pad` for `HsCache` safety.
+        let mut buf = vec![0xA5u8; 512];
+        let align_off = (SLAB_ALIGN - (buf.as_ptr() as usize % SLAB_ALIGN)) % SLAB_ALIGN;
+        let base = unsafe { buf.as_mut_ptr().add(align_off) };
+        let hidx = [7i32, 3, 9];
+        unsafe {
+            pack_slab_i32_tail(base, 0, &hidx, 6, hidx[0]);
+            let got = from_raw_parts(base as *const i32, 6);
+            assert_eq!(got, &[7, 3, 9, 7, 7, 7]);
+            // Guard byte immediately after the 6 i32s (24 bytes) stays untouched.
+            assert_eq!(*base.add(24), 0xA5);
+
+            // Active-only u8->i32 pack writes exact `src.len()` elements without touching tail.
+            let src_u8 = [1u8, 2, 26];
+            pack_slab_u8_to_i32_tail(base, 32, &src_u8, src_u8.len());
+            let got_u8 = from_raw_parts(base.add(32) as *const i32, 3);
+            assert_eq!(got_u8, &[1, 2, 26]);
+            assert_eq!(*base.add(32 + 12), 0xA5);
+        }
+    }
+
+    #[test]
+    fn wave23_hs_cache_d2d_two_sessions_and_eviction_safety() {
+        let mk_trunk = |v: f32| -> Trunk { vec![f16::from_f32(v); 16].into() };
+        let dummy_t0 = Arc::new(T0Out {
+            ctx: [0.0; T0_CTX_DIM],
+            slot: [[0.0; T0_SLOT_DIM]; MAX_ROSTER_SLOTS],
+            rtbl_flat: vec![0.0; MAX_ROSTER_SLOTS * D_UNIT_LEGACY].into_boxed_slice(),
+            rnecro_flat: vec![0.0; 2 * D_UNIT_LEGACY].into_boxed_slice(),
+            folded: None,
+        });
+        let mk_meta = |h: u64| {
+            Arc::new(ArbTurnMeta {
+                unfolded: None,
+                t0: Arc::clone(&dummy_t0),
+                roster_hash64: h,
+                avail: [1, 2],
+                necros: [NECRO_BASIC; 2],
+            })
+        };
+
+        // 1. Arb mode D2D -> `hs_only_map` -> atomic single-owner T2 claim -> zero `yh_base` H2D,
+        //    plus concurrent `LATTICE_SESSIONS=2` race safety and deduplication on `release`.
+        let mut hc = HsCache::with_d2d_reserve(8, 2);
+        let tr0 = mk_trunk(1.0);
+        let tr1 = mk_trunk(2.0);
+        let m0 = mk_meta(100);
+        let m1 = mk_meta(200);
+        let kmeta = [T1KeyMeta::from_turn_meta(&m0), T1KeyMeta::from_turn_meta(&m1)];
+        let mut d2d_slots = Vec::new();
+        hc.acquire_d2d(2, &mut d2d_slots);
+        assert_eq!(d2d_slots.len(), 2);
+        assert_eq!(hc.pinned_slots, 2);
+        hc.release_d2d(&d2d_slots, &[tr0.clone(), tr1.clone()], Some(&kmeta), false, true);
+        assert_eq!(hc.pinned_slots, 0);
+        assert_eq!(hc.hs_only_map.len(), 2);
+        assert!(hc.map.is_empty());
+
+        // Runner 0 claims tr0 (duplicated twice in batch) + tr1 from `hs_only_map`:
+        // `hb0.uploads` MUST be empty (`0` `yh_base` H2D!), `hb0.arb_uploads` has 2 slots!
+        let mut hidx0 = Vec::new();
+        let mut hb0 = HsBatch::default();
+        let batch0 = [
+            TrunkSrc::Given(tr0.clone()),
+            TrunkSrc::Given(tr0.clone()),
+            TrunkSrc::Given(tr1.clone()),
+        ];
+        let meta0 = [Arc::clone(&m0), Arc::clone(&m0), Arc::clone(&m1)];
+        let (hits0, hs_ups0) = hc.acquire(&batch0, Some(&meta0), &[], 0, 3, &mut hidx0, &mut hb0);
+        assert_eq!(hits0, 0);
+        assert_eq!(hs_ups0, 0, "D2D hits must skip yh_base H2D upload");
+        assert!(hb0.uploads.is_empty());
+        assert_eq!(hb0.arb_uploads.len(), 2);
+        assert_eq!(hb0.d2d_hits, 2);
+        assert_eq!(hidx0[0], hidx0[1]);
+        assert_ne!(hidx0[0], hidx0[2]);
+        assert!(hc.hs_only_map.is_empty(), "claimed slots must be removed from hs_only_map");
+
+        // Concurrent Runner 1 requests tr0 BEFORE Runner 0 calls `release`: must NOT touch Runner 0's slot!
+        let mut hidx1 = Vec::new();
+        let mut hb1 = HsBatch::default();
+        let batch1 = [TrunkSrc::Given(tr0.clone())];
+        let meta1 = [Arc::clone(&m0)];
+        let (hits1, hs_ups1) = hc.acquire(&batch1, Some(&meta1), &[], 0, 1, &mut hidx1, &mut hb1);
+        assert_eq!(hits1, 0);
+        assert_eq!(hs_ups1, 1);
+        assert_ne!(hidx1[0], hidx0[0], "LATTICE_SESSIONS=2 runners must use disjoint slots in flight");
+
+        // Runner 0 publishes first, then Runner 1 publishes (duplicate slot freed cleanly).
+        hc.release(&mut hb0, true);
+        hc.release(&mut hb1, true);
+        assert_eq!(hc.pinned_slots, 0);
+        assert!(hc.slots[hidx1[0] as usize].is_none());
+
+        // Subsequent T2 acquire for tr0 + tr1 is a 100% full hit (0 hs uploads, 0 arb uploads).
+        let (hits2, hs_ups2) = hc.acquire(&batch0, Some(&meta0), &[], 0, 3, &mut hidx0, &mut hb0);
+        assert_eq!(hits2, 3);
+        assert_eq!(hs_ups2, 0);
+        assert!(hb0.arb_uploads.is_empty());
+        hc.release(&mut hb0, true);
+
+        // 2. Non-arb `publish_to_full_map = true` hits `map` immediately on first T2 acquire.
+        let mut hc_classic = HsCache::with_d2d_reserve(6, 1);
+        let tr_c = mk_trunk(3.0);
+        hc_classic.acquire_d2d(1, &mut d2d_slots);
+        hc_classic.release_d2d(&d2d_slots, &[tr_c.clone()], None, true, true);
+        let (hc_hits, hc_ups) = hc_classic.acquire(
+            &[TrunkSrc::Given(tr_c)],
+            None,
+            &[],
+            0,
+            1,
+            &mut hidx0,
+            &mut hb0,
+        );
+        assert_eq!(hc_hits, 1);
+        assert_eq!(hc_ups, 0);
+        hc_classic.release(&mut hb0, true);
+
+        // 3. Eviction safety + reserve bound: `d2d_reserve` leaves guaranteed room for sibling runner,
+        //    and evicting an unconsumed `hs_only_map` slot cleanly falls back to cold miss H2D.
+        let mut hc_ev = HsCache::with_d2d_reserve(4, 2);
+        let trs: Vec<Trunk> = (0..5).map(|i| mk_trunk(10.0 + i as f32)).collect();
+        let ms: Vec<Arc<ArbTurnMeta>> = (0..5).map(|i| mk_meta(500 + i)).collect();
+        let km: Vec<T1KeyMeta> = ms.iter().map(|m| T1KeyMeta::from_turn_meta(m)).collect();
+        // Only 4 - 2 = 2 slots may be claimed by `acquire_d2d` (leaving 2 reserved!).
+        hc_ev.acquire_d2d(4, &mut d2d_slots);
+        assert_eq!(d2d_slots.len(), 2);
+        hc_ev.release_d2d(&d2d_slots, &trs[..2], Some(&km[..2]), false, true);
+        assert_eq!(hc_ev.hs_only_map.len(), 2);
+        // Fill all 4 slots with hot T2 misses (tr[2], tr[3], tr[4], plus tr[1] evicted if needed).
+        for idx in 2..5 {
+            let _ = hc_ev.acquire(
+                &[TrunkSrc::Given(trs[idx].clone())],
+                Some(&[Arc::clone(&ms[idx])]),
+                &[],
+                0,
+                1,
+                &mut hidx0,
+                &mut hb0,
+            );
+            hc_ev.release(&mut hb0, true);
+        }
+        // At least one of trs[0..2] was evicted from `hs_only_map`; acquiring both must succeed cleanly.
+        let (_, _) = hc_ev.acquire(
+            &[TrunkSrc::Given(trs[0].clone()), TrunkSrc::Given(trs[1].clone())],
+            Some(&[Arc::clone(&ms[0]), Arc::clone(&ms[1])]),
+            &[],
+            0,
+            2,
+            &mut hidx0,
+            &mut hb0,
+        );
+        assert!(
+            hb0.uploads.len() + hb0.d2d_hits == 2,
+            "each unmapped trunk must resolve via either cold H2D or surviving D2D"
+        );
+        hc_ev.release(&mut hb0, true);
+
+        // 4. Error rollback (`publish_ok = false`) leaks zero pins or map entries.
+        hc_ev.acquire_d2d(2, &mut d2d_slots);
+        assert!(hc_ev.pinned_slots > 0);
+        hc_ev.release_d2d(&d2d_slots, &[], None, false, false);
+        assert_eq!(hc_ev.pinned_slots, 0);
+        assert!(hc_ev.in_use.iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn wave23_t1_quant_fp16_int8_fp8_cache_isolation() {
+        // 1. Pairwise distinct `.trt_cache` names and timing subdirs for FP16 vs INT8 vs FP8.
+        let s_fp16 = trt_t1_cache_stem("tier1_st_b256", T1Quant::Fp16);
+        let s_int8 = trt_t1_cache_stem("tier1_st_b256", T1Quant::Int8);
+        let s_fp8 = trt_t1_cache_stem("tier1_st_b256", T1Quant::Fp8);
+        assert_eq!(s_fp16, "tier1_st_b256");
+        assert_eq!(s_int8, "tier1_st_b256_i8");
+        assert_eq!(s_fp8, "tier1_st_b256_f8");
+
+        let c_fp16 = trt_cache_name_ext(&s_fp16, 25, N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K104, true, true, true, 48, D_UNIT_SPELLS_FULL);
+        let c_int8 = trt_cache_name_ext(&s_int8, 25, N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K104, true, true, true, 48, D_UNIT_SPELLS_FULL);
+        let c_fp8 = trt_cache_name_ext(&s_fp8, 25, N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K104, true, true, true, 48, D_UNIT_SPELLS_FULL);
+        assert_ne!(c_fp16, c_int8);
+        assert_ne!(c_fp16, c_fp8);
+        assert_ne!(c_int8, c_fp8);
+        assert!(c_fp8.ends_with(".trt_cache"));
+
+        let a_fp16 = trt_arch_sig_with_quant(25, N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K104, true, true, true, 48, D_UNIT_SPELLS_FULL, T1Quant::Fp16);
+        let a_int8 = trt_arch_sig_with_quant(25, N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K104, true, true, true, 48, D_UNIT_SPELLS_FULL, T1Quant::Int8);
+        let a_fp8 = trt_arch_sig_with_quant(25, N_GLOBAL_SCALARS_S50, NET_SLOTS_ARB_K104, true, true, true, 48, D_UNIT_SPELLS_FULL, T1Quant::Fp8);
+        assert_eq!(a_fp16, "arbc48_s50_k104_d20");
+        assert_eq!(a_int8, "arbc48_s50_k104_d20_i8");
+        assert_eq!(a_fp8, "arbc48_s50_k104_d20_f8");
+
+        // 2. Kill-switch + metadata parsing for `t1_fp8` and `t1_quant` + mutual-exclusion guard.
+        assert!(!t1_fp8_enabled_with_env(false, None));
+        assert!(t1_fp8_enabled_with_env(true, None));
+        assert!(t1_fp8_enabled_with_env(true, Some("1")));
+        assert!(!t1_fp8_enabled_with_env(true, Some("0")));
+        assert!(!t1_fp8_enabled_with_env(true, Some("false")));
+
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = temp_dir().join(format!("lattice_ort_t1_fp8_{}_{stamp}", process_id()));
+        let d_fp8 = root.join("fp8");
+        let d_qstr = root.join("qstr");
+        let d_both = root.join("both");
+        for d in [&d_fp8, &d_qstr, &d_both] {
+            create_dir_all(d).unwrap();
+        }
+        write_file(
+            d_fp8.join("lattice.json"),
+            r#"{"c_trunk": 96, "trunk_gather": true, "arb_roster": true, "arb_folded": true, "c_hs": 48, "t1_fp8": true}"#,
+        )
+        .unwrap();
+        write_file(
+            d_qstr.join("lattice.json"),
+            r#"{"c_trunk": 96, "trunk_gather": true, "arb_roster": true, "arb_folded": true, "c_hs": 48}"#,
+        )
+        .unwrap();
+        write_file(d_qstr.join("meta.json"), r#"{"t1_quant": "fp8"}"#).unwrap();
+        write_file(
+            d_both.join("lattice.json"),
+            r#"{"c_trunk": 96, "trunk_gather": true, "arb_roster": true, "arb_folded": true, "c_hs": 48, "t1_int8": true, "t1_fp8": true}"#,
+        )
+        .unwrap();
+
+        let m_fp8 = parse_model_meta(&d_fp8).unwrap();
+        assert_eq!(m_fp8.t1_quant(), T1Quant::Fp8);
+        assert!(m_fp8.t1_fp8 && !m_fp8.t1_int8);
+        let m_qstr = parse_model_meta(&d_qstr).unwrap();
+        assert_eq!(m_qstr.t1_quant(), T1Quant::Fp8);
+        assert!(parse_model_meta(&d_both).is_err());
+
+        let _ = remove_dir_all(&root);
+    }
+
+    #[test]
     fn wave1_off_runner_trunk_materialization_and_dedup() {
         let stride = 8usize;
         let mut scratch = RunScratch::default();
@@ -20975,6 +22425,7 @@ mod tests {
             h: vec![tr_out.clone()],
             logit: vec![1.1, -0.3, 2.5],
             value: vec![0.2, 0.8, -0.4],
+            kid_lv: Vec::new(),
             kids_len: vec![2, 1],
             v2: vec![0.33, -0.66],
             energy: vec![0.9, 0.1],
@@ -21523,6 +22974,7 @@ mod exile_tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            arb_compact: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
@@ -21542,6 +22994,7 @@ mod exile_tests {
             lview_v2: true,
             arb_roster: false,
             arb_folded: false,
+            arb_compact: false,
             per_side_necro: false,
             d_unit: D_UNIT_LEGACY,
             t0_cache: None,
