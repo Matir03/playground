@@ -5616,8 +5616,8 @@ T1_INT8_TARGET_CH = 128
 
 def find_t1_int8_target_convs(model, target_ch=T1_INT8_TARGET_CH):
     """Return `[(node_idx, node), ...]` for ONLY the `target_ch -> target_ch` 3x3 ResBlock convs
-    inside `PosNetArb` (excluding stem, gpool-se 1x1 convs, yh_base 1x1 convs, T2 root 6x48 blocks,
-    vhead/vhead_res, and ehead)."""
+    inside `PosNetArb` (excluding stem/stem_base, SpellEncoder, rdur_proj, gpool-se 1x1 convs,
+    yh_base 1x1 convs, T2 root 6x48 blocks, vhead/vhead_res, and ehead)."""
     from onnx import numpy_helper
 
     inits = {t.name: numpy_helper.to_array(t) for t in model.graph.initializer}
@@ -5630,7 +5630,21 @@ def find_t1_int8_target_convs(model, target_ch=T1_INT8_TARGET_CH):
         if w is None or w.ndim != 4 or w.shape != (ch, ch, 3, 3):
             continue
         nm = n.name or ""
-        if any(skip in nm for skip in ("/stem/", "/ehead/", "/vhead_res/", "/head/", "/c1_1/", "/c2_1/")):
+        if any(
+            skip in nm
+            for skip in (
+                "/stem/",
+                "/stem_base/",
+                "/rdur_proj/",
+                "/spell_enc/",
+                "/t2_spell_enc/",
+                "/ehead/",
+                "/vhead_res/",
+                "/head/",
+                "/c1_1/",
+                "/c2_1/",
+            )
+        ):
             continue
         targets.append((idx, n))
     return targets
@@ -5855,6 +5869,14 @@ def quantize_t1_onnx_int8_qdq(
     m.graph.node.extend(new_nodes)
     m.graph.initializer.extend(new_inits)
 
+    # Verify zero UINT8 initializers (TRT 10.x rejects uint8 Q/DQ weights) and valid ONNX graph.
+    u8_inits = [t.name for t in m.graph.initializer if t.data_type == TensorProto.UINT8]
+    if u8_inits:
+        raise RuntimeError(
+            f"--t1-int8 produced {len(u8_inits)} unexpected uint8 initializers (e.g. {u8_inits[:4]})"
+        )
+    onnx.checker.check_model(m)
+
     dst_abs = os.path.abspath(dst_onnx)
     dst_dir = os.path.dirname(dst_abs)
     os.makedirs(dst_dir, exist_ok=True)
@@ -5873,6 +5895,7 @@ def quantize_t1_onnx_int8_qdq(
         "n_cal": n_cal,
         "target_ch": int(target_ch),
         "percentile": float(percentile),
+        "uint8_init": len(u8_inits),
     }
 
 
@@ -5974,10 +5997,15 @@ def export_onnx_arb(
             dynamo=False,
         )
         if t1_int8:
-            qinfo = quantize_t1_onnx_int8_qdq(t1_path, t1_path, t1_cal_inputs)
+            # Note: Ada sm_89 FP8 (`FLOAT8E4M3FN` opset 19/21 Q/DQ) is intentionally not wired:
+            # ORT 1.26.0's TensorRT EP exposes neither `trt_fp8_enable` nor `kSTRONGLY_TYPED`,
+            # so TRT 10.13 emits 160 strongly-typed warnings, breaks Conv+Add+ReLU fusion, and
+            # runs 0.76-0.81x slower than FP16, whereas INT8 Q/DQ fuses all 20/20 ResBlock convs
+            # onto native `sm86_xmma_fprop_implicit_gemm_..._i8f16_i8i32` INT8 Tensor Core tactics.
+            qinfo = quantize_t1_onnx_int8_qdq(t1_path, t1_path, t1_cal_inputs, target_ch=int(c))
             print(
                 f"t1_int8: quantized {qinfo['n_convs']} PosNetArb {qinfo['target_ch']}->{qinfo['target_ch']} 3x3 convs "
-                f"(opset 17 INT8 Q/DQ, {qinfo['n_cal']} cal samples @ p{qinfo['percentile']})"
+                f"(opset 17 INT8 Q/DQ, uint8_init={qinfo['uint8_init']}, {qinfo['n_cal']} cal samples @ p{qinfo['percentile']})"
             )
         if eff_compact:
             export_tier2_onnx_arb_compact(

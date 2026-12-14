@@ -653,6 +653,30 @@ fn parse_trt_aux_streams(val: Option<&str>) -> Option<i8> {
     val.and_then(|s| s.trim().parse::<i8>().ok())
 }
 
+fn is_static_trt_profile(min: &str, opt: &str, max: &str) -> bool {
+    !min.is_empty() && min == opt && opt == max
+}
+
+/// Resolve TensorRT `trt_context_memory_sharing_enable`: default ON for static
+/// TRT buckets (`min == opt == max`) so extra bucket sessions share execution
+/// context memory (~0 extra VRAM), overridable via `LATTICE_TRT_CTX_MEM_SHARE=0|1`.
+fn parse_trt_ctx_mem_share(val: Option<&str>, is_static: bool) -> bool {
+    let Some(raw) = val else {
+        return is_static;
+    };
+    let v = raw.trim();
+    if v.is_empty() {
+        return is_static;
+    }
+    if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") {
+        false
+    } else if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") {
+        true
+    } else {
+        is_static
+    }
+}
+
 fn apply_trt_timing_cache_opts(
     trt: TensorRT,
     model_path: &Path,
@@ -677,7 +701,11 @@ fn apply_trt_timing_cache(trt: TensorRT, model_path: &Path) -> TensorRT {
     apply_trt_timing_cache_opts(trt, model_path, &TrtBuildOpts::default())
 }
 
-fn apply_lattice_trt_env_opts(mut trt: TensorRT, max_workspace_bytes: Option<usize>) -> TensorRT {
+fn apply_lattice_trt_env_opts(
+    mut trt: TensorRT,
+    max_workspace_bytes: Option<usize>,
+    is_static: bool,
+) -> TensorRT {
     if let Some(lvl) = parse_trt_opt_level(env_var("LATTICE_TRT_OPT_LEVEL").ok().as_deref()) {
         trt = trt.with_builder_optimization_level(lvl);
     }
@@ -693,6 +721,11 @@ fn apply_lattice_trt_env_opts(mut trt: TensorRT, max_workspace_bytes: Option<usi
     if let Some(ws) = max_workspace_bytes {
         trt = trt.with_max_workspace_size(ws);
     }
+    let ctx_mem_share = parse_trt_ctx_mem_share(
+        env_var("LATTICE_TRT_CTX_MEM_SHARE").ok().as_deref(),
+        is_static,
+    );
+    trt = trt.with_context_memory_sharing(ctx_mem_share);
     trt
 }
 
@@ -745,7 +778,9 @@ pub(crate) fn build_trt_profile_stream_with_int8(
 
 /// [`build_trt_profile_stream_with_int8`] with explicit [`TrtBuildOpts`] and
 /// optional `LATTICE_TRT_OPT_LEVEL` / `LATTICE_TRT_TACTIC_SOURCES` /
-/// `LATTICE_TRT_AUX_STREAMS` env knobs (all unset = default TRT behavior).
+/// `LATTICE_TRT_AUX_STREAMS` / `LATTICE_TRT_CTX_MEM_SHARE` env knobs
+/// (`LATTICE_TRT_CTX_MEM_SHARE` defaults ON for static `min == opt == max`
+/// profiles; all other unset knobs use default TRT behavior).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_trt_profile_stream_with_opts(
     path: &Path,
@@ -773,6 +808,7 @@ pub(crate) fn build_trt_profile_stream_with_opts(
     } else if int8 {
         trt = trt.with_int8(true);
     }
+    let is_static = is_static_trt_profile(min, opt, max);
     let trt = apply_lattice_trt_env_opts(
         apply_trt_timing_cache_opts(
             trt.with_device_id(0)
@@ -787,6 +823,7 @@ pub(crate) fn build_trt_profile_stream_with_opts(
             &opts,
         ),
         opts.max_workspace_bytes,
+        is_static,
     );
     // SAFETY: the stream belongs to the runner that owns this session and outlives it.
     let trt = match stream {
@@ -3031,5 +3068,30 @@ mod native_f16_tests {
         assert_eq!(parse_trt_aux_streams(None), None);
         assert_eq!(parse_trt_aux_streams(Some("0")), Some(0));
         assert_eq!(parse_trt_aux_streams(Some("-1")), Some(-1));
+
+        // Static TRT profile detection & context memory sharing defaults/overrides.
+        assert!(!is_static_trt_profile("", "", ""));
+        assert!(is_static_trt_profile(
+            "rboard:64x100",
+            "rboard:64x100",
+            "rboard:64x100"
+        ));
+        assert!(!is_static_trt_profile(
+            "rboard:1x100",
+            "rboard:128x100",
+            "rboard:256x100"
+        ));
+        assert!(parse_trt_ctx_mem_share(None, true));
+        assert!(!parse_trt_ctx_mem_share(None, false));
+        assert!(parse_trt_ctx_mem_share(Some(""), true));
+        assert!(!parse_trt_ctx_mem_share(Some("  "), false));
+        assert!(!parse_trt_ctx_mem_share(Some("0"), true));
+        assert!(!parse_trt_ctx_mem_share(Some(" false "), true));
+        assert!(!parse_trt_ctx_mem_share(Some("NO"), true));
+        assert!(parse_trt_ctx_mem_share(Some("1"), false));
+        assert!(parse_trt_ctx_mem_share(Some(" true "), false));
+        assert!(parse_trt_ctx_mem_share(Some("YES"), false));
+        assert!(parse_trt_ctx_mem_share(Some("bogus"), true));
+        assert!(!parse_trt_ctx_mem_share(Some("bogus"), false));
     }
 }
