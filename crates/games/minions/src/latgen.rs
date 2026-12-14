@@ -11301,17 +11301,22 @@ fn merge_rooted_groups(mut surviving: Vec<RootedGroup>, seed: u64) -> Vec<Rooted
     let hasher = FixedState::with_seed(seed);
     surviving.sort_by_cached_key(|g| {
         let bk = g.start.base.key();
+        let stg = g.start.stage as u8;
         let mut h = hasher.build_hasher();
         bk.hash(&mut h);
         g.start.flipped.hash(&mut h);
         g.start.salt.hash(&mut h);
-        (h.finish(), bk, g.start.flipped, g.start.salt)
+        stg.hash(&mut h);
+        g.start.idx.hash(&mut h);
+        (h.finish(), bk, g.start.flipped, g.start.salt, stg, g.start.idx)
     });
     let mut groups: Vec<RootedGroup> = Vec::with_capacity(surviving.len());
     for grp in surviving {
         let same = groups.last().is_some_and(|g| {
             g.start.flipped == grp.start.flipped
                 && g.start.salt == grp.start.salt
+                && g.start.stage == grp.start.stage
+                && g.start.idx == grp.start.idx
                 && g.start.base.key() == grp.start.base.key()
         });
         if same {
@@ -19382,6 +19387,68 @@ mod tests {
             lat_wrong.nodes.len()
         );
         assert_eq!(c.rooted_unreached.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn w26_merge_rooted_groups_separates_distinct_stage_or_idx() {
+        let mut pos = MinionsState::with_bid(3);
+        pos.cells = [0; NUM_CELLS];
+        pos.pstate = [0; NUM_CELLS];
+        pos.water = 0;
+        pos.side = 0;
+        pos.phase = PHASE_ATTACK;
+        pos.turn = 4;
+        pos.money = [0, 0];
+        pos.cells[idx(2, 2) as usize] = encode_cell(0, Unit::NECROMANCER);
+        pos.cells[idx(3, 4) as usize] = encode_cell(0, Unit::SKELETON);
+        pos.cells[idx(7, 7) as usize] = encode_cell(1, Unit::NECROMANCER);
+        pos.prime_nw_hist();
+        let s0 = StepState::begin(&pos, 26001);
+        let mut s_stage = s0.clone();
+        s_stage.stage = Stage::Moves;
+        let mut s_idx = s0.clone();
+        s_idx.idx = s0.idx.saturating_add(1);
+
+        let surviving = vec![
+            RootedGroup {
+                start: s0.clone(),
+                keys: vec![(Key::default(), None, None, None, None)],
+                stages: vec![s0.stage],
+                trunk: None,
+                witness: None,
+            },
+            RootedGroup {
+                start: s_stage,
+                keys: vec![(Key::default(), None, None, None, None)],
+                stages: vec![Stage::Moves],
+                trunk: None,
+                witness: None,
+            },
+            RootedGroup {
+                start: s_idx,
+                keys: vec![(Key::default(), None, None, None, None)],
+                stages: vec![s0.stage],
+                trunk: None,
+                witness: None,
+            },
+            RootedGroup {
+                start: s0.clone(),
+                keys: vec![(Key::default(), None, None, None, None)],
+                stages: vec![s0.stage],
+                trunk: None,
+                witness: None,
+            },
+        ];
+
+        let merged = merge_rooted_groups(surviving, 26001);
+        assert_eq!(
+            merged.len(),
+            3,
+            "RootedGroups with distinct start.stage or start.idx must never merge"
+        );
+        let mut counts: Vec<usize> = merged.iter().map(|g| g.keys.len()).collect();
+        counts.sort_unstable();
+        assert_eq!(counts, vec![1, 1, 2]);
     }
 }
 

@@ -9304,6 +9304,182 @@ impl StepState {
         c
     }
 
+    /// Like [`Self::spell_child_pooled`] for `Stage::PostCombatBoard`, but escalates a bounded
+    /// Tier-1 `PcbFeasVerdict::Capped` verdict via `pcb_partial_witness_escalated` ->
+    /// `pcb_feasible_uncapped` so an intermediate `Capped` prefix never kills a reachable target
+    /// during rooted reach walks. Returns `(child, escalated)` where `escalated` is `true` iff
+    /// exact escalation rescued a `Capped` lazy Tier-1 verdict.
+    pub(crate) fn spell_child_pooled_pcb_exact(
+        &self,
+        choice: u8,
+        cell: u8,
+    ) -> (PooledState, bool) {
+        if self.stage != Stage::PostCombatBoard || !lazy_witness() || choice == PCB_DONE_CHOICE {
+            return (self.spell_child_pooled(choice, cell), false);
+        }
+        let mut c = self.child_raw_pooled(&self.witness);
+        let fast_accepted = !c.invalid
+            && c.is_fast_accepted_pcb_option(choice, cell, self.pcb_fast.as_deref());
+        c.apply_pcb_choice_inner(choice, cell);
+        if c.invalid {
+            return (c, false);
+        }
+        let mut escalated = false;
+        let mut precomputed_pcb_witness: Option<PcbFastWitness> = None;
+        if c.stage == Stage::PostCombatBoard {
+            let Some(ctx) = c.pcb_ctx.as_deref() else {
+                c.invalid = true;
+                return (c, false);
+            };
+            let nm = c.pcb_necro_move();
+            if fast_accepted {
+                precomputed_pcb_witness =
+                    pcb_fast_cache_lookup(ctx, nm, &c.spec.spawns).map(|fa| fa.to_witness());
+            } else {
+                let (verdict, wit) = pcb_partial_witness_lazy_tier1(ctx, nm, &c.spec.spawns);
+                match verdict {
+                    PcbFeasVerdict::Feasible => {
+                        if wit.has_witness {
+                            precomputed_pcb_witness = Some(wit);
+                        }
+                    }
+                    PcbFeasVerdict::Infeasible => {
+                        c.invalid = true;
+                        return (c, false);
+                    }
+                    PcbFeasVerdict::Capped => {
+                        let (v2, w2) = pcb_partial_witness_escalated(ctx, nm, &c.spec.spawns);
+                        match v2 {
+                            PcbFeasVerdict::Feasible => {
+                                escalated = true;
+                                if w2.has_witness {
+                                    precomputed_pcb_witness = Some(w2);
+                                }
+                            }
+                            PcbFeasVerdict::Infeasible => {
+                                c.invalid = true;
+                                return (c, false);
+                            }
+                            PcbFeasVerdict::Capped => {
+                                if !pcb_feasible_uncapped(ctx, nm, &c.spec.spawns) {
+                                    c.invalid = true;
+                                    return (c, false);
+                                }
+                                escalated = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        c.settle_with_mode(true, true, precomputed_pcb_witness);
+        (c, escalated)
+    }
+
+    /// O(1) direct jump from a `Stage::PostCombatBoard` state to target `(target_necro_move,
+    /// target_spawns, pcb_done)`, verifying compatibility with already-committed state and
+    /// validating exact PCB feasibility once (escalating `Capped` via
+    /// `pcb_partial_witness_escalated` -> `pcb_feasible_uncapped`, or realizing `PCB_DONE_CHOICE`
+    /// directly when `pcb_done` is `true`).
+    pub(crate) fn jump_pcb_target_pooled(
+        &self,
+        target_necro_move: u8,
+        target_spawns: &[u8; NUM_CELLS],
+        pcb_done: bool,
+    ) -> Option<PooledState> {
+        if self.invalid || self.stage != Stage::PostCombatBoard {
+            return None;
+        }
+        let ctx = self.pcb_ctx.as_deref()?;
+        let _post = self.post.as_deref()?;
+        let cur_nm = self.pcb_necro_move();
+        if cur_nm != NO_MOVE && target_necro_move != cur_nm {
+            return None;
+        }
+        if cur_nm == NO_MOVE && target_necro_move != NO_MOVE {
+            if ctx.necro_orig == NO_CELL || (target_necro_move as usize) >= N_OFFSETS {
+                return None;
+            }
+            let ni = ctx.necro_idx?;
+            let dst = MOVE_DEST[ctx.necro_orig as usize][target_necro_move as usize];
+            if dst == NO_CELL
+                || !has(ctx.units[ni].reach_0, dst)
+                || target_spawns[dst as usize] != 0
+            {
+                return None;
+            }
+        }
+        let necro_final: Option<u8> = if ctx.necro_pos == NO_CELL {
+            None
+        } else if ctx.necro_in_combat {
+            Some(ctx.necro_pos)
+        } else if ctx.necro_orig != NO_CELL
+            && target_necro_move != NO_MOVE
+            && (target_necro_move as usize) < N_OFFSETS
+        {
+            let ndst = MOVE_DEST[ctx.necro_orig as usize][target_necro_move as usize];
+            (ndst != NO_CELL).then_some(ndst)
+        } else {
+            None
+        };
+        for c in 0..NUM_CELLS {
+            let cur = self.spec.spawns[c];
+            let want = target_spawns[c];
+            if cur != 0 {
+                if want != cur {
+                    return None;
+                }
+            } else if want != 0 {
+                if !(1..NUM_UNITS as u8).contains(&want)
+                    || !ctx.type_occupied[want as usize]
+                    || !has(ctx.type_allowed_final_bb[want as usize], c as u8)
+                    || has(ctx.e_keep, c as u8)
+                    || necro_final == Some(c as u8)
+                {
+                    return None;
+                }
+            }
+        }
+        let mut c = self.child_raw_pooled(&self.witness);
+        c.spec.spawns = *target_spawns;
+        if ctx.necro_orig != NO_CELL && target_necro_move != NO_MOVE {
+            c.spec.moves[ctx.necro_orig as usize] = target_necro_move;
+        }
+        if pcb_done {
+            c.apply_pcb_choice_inner(PCB_DONE_CHOICE, 0);
+            if c.invalid {
+                return None;
+            }
+            c.settle_with_mode(true, false, None);
+        } else {
+            let (verdict, wit) =
+                pcb_partial_witness_lazy_tier1(ctx, target_necro_move, target_spawns);
+            let precomputed = match verdict {
+                PcbFeasVerdict::Feasible => wit.has_witness.then_some(wit),
+                PcbFeasVerdict::Infeasible => return None,
+                PcbFeasVerdict::Capped => {
+                    let (v2, w2) =
+                        pcb_partial_witness_escalated(ctx, target_necro_move, target_spawns);
+                    match v2 {
+                        PcbFeasVerdict::Feasible => w2.has_witness.then_some(w2),
+                        PcbFeasVerdict::Infeasible => return None,
+                        PcbFeasVerdict::Capped => {
+                            if !pcb_feasible_uncapped(ctx, target_necro_move, target_spawns) {
+                                return None;
+                            }
+                            None
+                        }
+                    }
+                }
+            };
+            c.settle_with_mode(true, true, precomputed);
+        }
+        if c.invalid {
+            return None;
+        }
+        Some(c)
+    }
+
     /// Human-readable label for a `(choice, cell)` action in a joint stage.
     pub fn spell_step_label(&self, choice: u8, cell: u8) -> String {
         let cell_str = |c: u8| {
