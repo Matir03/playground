@@ -562,8 +562,45 @@ fn necro_stats_cold(necro: &NecroSpec) -> UnitStats {
 
 #[inline(never)]
 #[cold]
+fn empty_cell_panic_cold(caller: &str) -> ! {
+    panic!("{caller} called on empty cell")
+}
+
+#[inline(never)]
+#[cold]
 fn apply_unit_dur_cold(dur: UnitDur, st: UnitStats) -> UnitStats {
     dur.apply_to(st)
+}
+
+#[inline(never)]
+#[cold]
+fn remaining_attack_capacity_with_dur_cold(
+    dur: UnitDur,
+    p: u8,
+    mut lumbering: bool,
+    flurry: bool,
+    mut attack: Attack,
+) -> u8 {
+    if (dur.flags & DUR_LUMBERING) != 0 {
+        lumbering = true;
+    }
+    if lumbering && (p & MOVED) != 0 {
+        return 0;
+    }
+    attack = match attack {
+        Attack::Damage(_) if (dur.flags & DUR_ATK_MOD) != 0 => {
+            Attack::Damage(dur.atk_val.clamp(0, i16::from(u8::MAX)) as u8)
+        }
+        Attack::Unsummon(_) if (dur.flags & DUR_FROZEN_SYM) != 0 => Attack::Damage(0),
+        other => other,
+    };
+    match attack {
+        Attack::Damage(0) => 0,
+        Attack::Damage(d) if flurry => d.saturating_sub(damage_of(p)),
+        Attack::Damage(_) => u8::from(p & ATTACKED == 0),
+        Attack::Unsummon(k) if k > 1 => k.saturating_sub(damage_of(p)),
+        Attack::Unsummon(_) => u8::from(p & ATTACKED == 0),
+    }
 }
 
 impl MinionsState {
@@ -608,10 +645,17 @@ impl MinionsState {
 
     #[inline]
     fn has_adjacent_enemy_sticky_with(&self, sp: &SpellState, cell: u8, side: u8) -> bool {
+        let lo = if side == 0 {
+            NUM_UNITS as u8 + 1
+        } else {
+            1
+        };
         for &c in &NEIGHBORS[cell as usize] {
-            if c != NO_CELL && sp.unit_durs[c as usize].has_sticky() {
+            if c != NO_CELL {
                 let raw = self.cells[c as usize];
-                if raw != 0 && cell_side(raw) != side {
+                if raw.wrapping_sub(lo) < NUM_UNITS as u8
+                    && sp.unit_durs[c as usize].has_sticky()
+                {
                     return true;
                 }
             }
@@ -655,11 +699,18 @@ impl MinionsState {
         if self.unit_def_for(att_side, att_unit).is_necro() {
             return true;
         }
+        let lo = if att_side == 0 {
+            NUM_UNITS as u8 + 1
+        } else {
+            1
+        };
         let mut taunters: Bb = 0;
         for &c in &NEIGHBORS[from as usize] {
-            if c != NO_CELL && sp.unit_durs[c as usize].has_taunt() {
+            if c != NO_CELL {
                 let raw = self.cells[c as usize];
-                if raw != 0 && cell_side(raw) != att_side {
+                if raw.wrapping_sub(lo) < NUM_UNITS as u8
+                    && sp.unit_durs[c as usize].has_taunt()
+                {
                     taunters |= bit(c);
                 }
             }
@@ -712,8 +763,7 @@ impl MinionsState {
         if base_st.necromancer {
             return false;
         }
-        let eff = self.effective_stats_at(cell);
-        if !eff.persistent {
+        if !self.effective_persistent_at(cell) {
             return true;
         }
         let dur = self.unit_dur_at(cell);
@@ -725,9 +775,12 @@ impl MinionsState {
     /// solvers to know a sticky-pinned unit's reach once the adjacent sticky enemy is removed).
     #[inline]
     pub fn unsticky_stats_at(&self, cell: u8) -> UnitStats {
-        let (side, unit) = self
-            .piece_at(cell)
-            .expect("unsticky_stats_at called on empty cell");
+        let raw = self.cells[cell as usize];
+        if raw == 0 {
+            empty_cell_panic_cold("unsticky_stats_at");
+        }
+        let side = cell_side(raw);
+        let unit = cell_unit(raw);
         let mut st = self.stats_for(side, unit);
         if !self.spells_enabled {
             return st;
@@ -778,9 +831,12 @@ impl MinionsState {
     /// (`game.py:814-820`) when `spells_enabled == true` (zero-overhead fast-path when disabled).
     #[inline]
     pub fn effective_stats_at(&self, cell: u8) -> UnitStats {
-        let (side, unit) = self
-            .piece_at(cell)
-            .expect("effective_stats_at called on empty cell");
+        let raw = self.cells[cell as usize];
+        if raw == 0 {
+            empty_cell_panic_cold("effective_stats_at");
+        }
+        let side = cell_side(raw);
+        let unit = cell_unit(raw);
         let mut st = self.stats_for(side, unit);
         if !self.spells_enabled {
             return st;
@@ -791,7 +847,10 @@ impl MinionsState {
                 if !dur.is_empty() {
                     st = apply_unit_dur_cold(dur, st);
                 }
-                if !st.necromancer && self.has_adjacent_enemy_sticky_with(sp, cell, side) {
+                if !st.necromancer
+                    && st.speed != 0
+                    && self.has_adjacent_enemy_sticky_with(sp, cell, side)
+                {
                     st.speed = 0;
                 }
             }
@@ -2782,7 +2841,7 @@ impl MinionsState {
         let Some((def_side, def_unit)) = self.piece_at(cell) else {
             return;
         };
-        let def_stats = self.effective_stats_at(cell);
+        let def_stats = self.unsticky_stats_at(cell);
         if def_stats.necromancer {
             self.cells[cell as usize] = 0;
             self.pstate[cell as usize] = 0;
@@ -2884,32 +2943,28 @@ impl MinionsState {
             (self.side, unit)
         };
         let def = self.unit_def_for(side, u);
-        let mut lumbering = def.is_lumbering();
+        let lumbering = def.is_lumbering();
         let flurry = def.is_flurry();
-        let mut attack = def.attack();
+        let attack = def.attack();
+        if p != 0 {
+            if lumbering && (p & MOVED) != 0 {
+                return 0;
+            }
+            if (p & ATTACKED) != 0 && !flurry && !matches!(attack, Attack::Unsummon(k) if k > 1) {
+                return 0;
+            }
+        }
         if raw != 0 && self.spells_enabled {
             if let Some(sp) = self.spells.as_deref() {
                 if sp.has_any_dur {
                     let dur = sp.unit_durs[at as usize];
                     if !dur.is_empty() {
-                        if (dur.flags & DUR_LUMBERING) != 0 {
-                            lumbering = true;
-                        }
-                        attack = match attack {
-                            Attack::Damage(_) if (dur.flags & DUR_ATK_MOD) != 0 => {
-                                Attack::Damage(dur.atk_val.clamp(0, i16::from(u8::MAX)) as u8)
-                            }
-                            Attack::Unsummon(_) if (dur.flags & DUR_FROZEN_SYM) != 0 => {
-                                Attack::Damage(0)
-                            }
-                            other => other,
-                        };
+                        return remaining_attack_capacity_with_dur_cold(
+                            dur, p, lumbering, flurry, attack,
+                        );
                     }
                 }
             }
-        }
-        if lumbering && p & MOVED != 0 {
-            return 0;
         }
         match attack {
             Attack::Damage(0) => 0,
@@ -2958,7 +3013,7 @@ impl MinionsState {
         }
         let side = self.piece_at(at).map_or(self.side, |(s, _)| s);
         let st = if self.piece_at(at).is_some() {
-            self.effective_stats_at(at)
+            self.unsticky_stats_at(at)
         } else {
             self.stats_for(side, unit)
         };
@@ -2987,13 +3042,13 @@ impl MinionsState {
         if cap == 0 {
             return 0;
         }
-        let st = self.effective_stats_at(at);
+        let st = self.unsticky_stats_at(at);
         match st.attack {
             Attack::Damage(0) => 0,
             Attack::Damage(_) if st.flurry => cap,
             Attack::Damage(d) => d,
             Attack::Unsummon(_) => {
-                if self.effective_stats_at(target_cell).persistent {
+                if self.effective_persistent_at(target_cell) {
                     cap
                 } else {
                     0
@@ -3026,7 +3081,7 @@ impl MinionsState {
             }
             let (_, unit) = self.piece_at(i).expect("own unit");
             if self.can_attack_piece(i, unit) {
-                let near = enemies & attack_ring(i, self.effective_stats_at(i).range);
+                let near = enemies & attack_ring(i, self.unsticky_stats_at(i).range);
                 for to in cells(near) {
                     if keep_attack(to) && !self.is_force_backed(to) && self.taunt_allows(i, to) {
                         out.push(MinionsMove::Attack { from: i, to });
@@ -3069,7 +3124,7 @@ impl MinionsState {
         if !self.can_attack_piece(from, unit) {
             return Vec::new();
         }
-        let near = self.side_bb(1 - side) & attack_ring(from, self.effective_stats_at(from).range);
+        let near = self.side_bb(1 - side) & attack_ring(from, self.unsticky_stats_at(from).range);
         let mut out = Vec::with_capacity(near.count_ones() as usize);
         for to in cells(near) {
             if !self.is_force_backed(to) && self.taunt_allows(from, to) {
@@ -3421,8 +3476,8 @@ impl Minions {
     fn resolve_attack(state: &mut MinionsState, from: u8, to: u8, explicit_dmg: Option<u8>) {
         let (att_side, _) = state.piece_at(from).expect("attacker exists");
         let (def_side, def_unit) = state.piece_at(to).expect("target exists");
-        let att_stats = state.effective_stats_at(from);
-        let def_stats = state.effective_stats_at(to);
+        let att_stats = state.unsticky_stats_at(from);
+        let def_stats = state.unsticky_stats_at(to);
 
         let has_crit = if state.spells_enabled {
             if let Some(sp) = state.spells.as_deref_mut() {
@@ -3542,9 +3597,9 @@ impl Minions {
     /// and Cat 1c `Cleave`/`Sunder`), routing lethal damage through `kill_unit_in_place`
     /// (`SoulCatcher` -> `Undying` -> rebate).
     fn apply_spell_enemy_damage(state: &mut MinionsState, enemy: u8, dmg: u16) {
-        let def_stats = state.effective_stats_at(enemy);
+        let def = state.effective_defense_at(enemy);
         let total = state.damage_on(enemy).saturating_add(dmg);
-        if total < def_stats.defense {
+        if total < def {
             state.set_damage_on(enemy, total);
         } else {
             let killer = state.side;
@@ -3557,8 +3612,7 @@ impl Minions {
     /// routing non-persistent leave-play through `destroy_doomed_leaving_unit`.
     fn apply_spell_enemy_unsummon(state: &mut MinionsState, enemy: u8, persistent_damage: u16) {
         let (def_side, def_unit) = state.piece_at(enemy).expect("enemy minion exists");
-        let def_stats = state.effective_stats_at(enemy);
-        if def_stats.persistent {
+        if state.effective_persistent_at(enemy) {
             Self::apply_spell_enemy_damage(state, enemy, persistent_damage);
         } else if !state.destroy_doomed_leaving_unit(enemy) {
             state.cells[enemy as usize] = 0;
@@ -3664,7 +3718,7 @@ impl Minions {
                     if (state.pstate[necro as usize] & ATTACKED) == 0 {
                         return false;
                     }
-                    let nst = state.effective_stats_at(necro);
+                    let nst = state.unsticky_stats_at(necro);
                     if nst.attack == Attack::Damage(0) {
                         return false;
                     }
@@ -3693,7 +3747,7 @@ impl Minions {
                 }
                 _ => {}
             }
-            i32::from(state.effective_stats_at(target).ward)
+            i32::from(state.effective_ward_at(target))
         } else if spell.is_global() {
             if target != NO_CELL {
                 return false;
@@ -3804,13 +3858,13 @@ impl Minions {
                 if !state.taunt_allows(target, target2) {
                     return false;
                 }
-                let src_st = state.effective_stats_at(target);
+                let src_st = state.unsticky_stats_at(target);
                 if src_st.attack == Attack::Damage(0)
                     || dist(target, target2) > u32::from(src_st.range)
                 {
                     return false;
                 }
-                i32::from(state.effective_stats_at(target2).ward)
+                i32::from(state.effective_ward_at(target2))
             }
             SpellId::Stumble | SpellId::DoubleStumble | SpellId::ForceBack => {
                 if (target2 as usize) >= NUM_CELLS {
@@ -4225,13 +4279,13 @@ impl Minions {
         let has_inf = state.side_has_inf_mana(me);
         let ward_surcharge: i32 = match spell {
             SpellId::Cleave | SpellId::Sunder | SpellId::IntoTheVoid => {
-                i32::from(state.effective_stats_at(target2).ward)
+                i32::from(state.effective_ward_at(target2))
             }
             SpellId::Stumble
             | SpellId::DoubleStumble
             | SpellId::ForceBack
             | SpellId::WildCard
-            | SpellId::Trap => i32::from(state.effective_stats_at(target).ward),
+            | SpellId::Trap => i32::from(state.effective_ward_at(target)),
             _ => 0,
         };
         let cantrip_gain = if spell.is_cantrip() { 1 } else { 0 };
@@ -4767,7 +4821,7 @@ impl Minions {
             if def_sd == sim.side || sim.is_force_backed(target) {
                 return false;
             }
-            let def_stats = sim.effective_stats_at(target);
+            let def_stats = sim.unsticky_stats_at(target);
             let cur_dmg = sim.damage_on(target);
             let rem_hp = def_stats.defense.saturating_sub(cur_dmg);
             let abs_cnt = sim.unit_dur_at(target).absorb_count();
@@ -4787,7 +4841,7 @@ impl Minions {
                 if !sim.can_attack_piece(from, att_u) {
                     continue;
                 }
-                let att_st = sim.effective_stats_at(from);
+                let att_st = sim.unsticky_stats_at(from);
                 if dist(from, target) > u32::from(att_st.range) {
                     continue;
                 }
@@ -5430,7 +5484,7 @@ impl Game for Minions {
                     && matches!(state.piece_at(from), Some((s, u)) if s == state.side
                         && matches!(state.piece_at(to), Some((es, _)) if es != state.side)
                         && state.can_attack_piece(from, u)
-                        && dist(from, to) <= u32::from(state.effective_stats_at(from).range)
+                        && dist(from, to) <= u32::from(state.unsticky_stats_at(from).range)
                         && !state.is_force_backed(to)
                         && state.taunt_allows(from, to))
             }
@@ -5440,7 +5494,7 @@ impl Game for Minions {
                     && (*to as usize) < NUM_CELLS
                     && *dmg >= 1
                     && matches!(state.piece_at(*from), Some((s, u)) if s == state.side && {
-                        let st = state.effective_stats_at(*from);
+                        let st = state.unsticky_stats_at(*from);
                         st.flurry
                             && matches!(st.attack, Attack::Damage(_))
                             && *dmg <= state.remaining_attack_capacity(*from, u)
@@ -5481,7 +5535,7 @@ impl Game for Minions {
                     if c != 0
                         && cell_side(c) == side
                         && (state.pstate[n as usize] & EXHAUSTED) == 0
-                        && state.effective_stats_at(n).spawn
+                        && state.unsticky_stats_at(n).spawn
                     {
                         return true;
                     }
@@ -12660,6 +12714,291 @@ mod spell_wave1_tests {
         eprintln!(
             "w22_stats_bench (has_any_dur=true): unsticky_stats_at={unsticky_ns:.2} ns/call, \
              effective_ward_at={ward_ns:.2} ns/call, remaining_attack_capacity={cap_ns:.2} ns/call"
+        );
+    }
+
+    #[test]
+    fn w26_effective_stats_12k_diff_and_bench() {
+        let defs = [
+            UnitDef::new(2, 1, 1, 2, 1, 1, false, false, false, false),
+            UnitDef::new(4, 2, 2, 4, 2, 1, true, false, false, false),
+            UnitDef::new(4, 2, 3, 4, 1, 2, false, true, false, false),
+            UnitDef::new(5, 2, 3, 5, 2, 1, false, false, true, false),
+            UnitDef::new_unsummon(5, 2, 3, 2, 2, false, false, true, false),
+            CAT_SORCERER,
+            UnitDef::new(3, 1, 0, 3, 1, 1, false, false, false, false),
+        ];
+        let table = UnitTable::from_slice(&defs);
+        let avail = table.all_buyable_mask();
+        let all_durs = [
+            SpellId::Shield,
+            SpellId::Protection,
+            SpellId::Persistent,
+            SpellId::Weaken,
+            SpellId::FreezeRay,
+            SpellId::Shackle,
+            SpellId::WingClip,
+            SpellId::Taunt,
+            SpellId::Sticky,
+            SpellId::Absorb,
+            SpellId::Undying,
+            SpellId::SoulCatcher,
+            SpellId::ImpendingDoom,
+        ];
+        let necros = [NECRO_BASIC, NECRO_MANA, NECRO_TERRAIN, NECRO_ARCANE];
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x26E5_7A75_u64);
+        let mut cells_checked = 0usize;
+        let mut empty_cap_checked = 0usize;
+
+        for trial in 0..1_200usize {
+            let mut s = MinionsState::with_bid(0).with_roster(table, [avail, avail]);
+            s.cells = [0; NUM_CELLS];
+            s.pstate = [0; NUM_CELLS];
+            s.necros = [
+                necros[rng.gen_range(0..necros.len())],
+                necros[rng.gen_range(0..necros.len())],
+            ];
+            s.side = rng.gen_range(0..2);
+            s.phase = PHASE_ATTACK;
+            s.water = 0;
+            for _ in 0..rng.gen_range(0..6) {
+                s.water |= bit(rng.gen_range(0..NUM_CELLS as u8));
+            }
+            let spells_on = trial % 10 != 0;
+            if spells_on {
+                s = s.with_spells_empty_hands(FULL_46_SPELL_MASK, false, trial as u64 + 17);
+            }
+            let mut used = 0 as Bb;
+            let mut place_one =
+                |rng: &mut ChaCha8Rng, s: &mut MinionsState, sd: u8, u: Unit| -> u8 {
+                    loop {
+                        let c = rng.gen_range(0..NUM_CELLS as u8);
+                        if !has(used, c) {
+                            used |= bit(c);
+                            s.cells[c as usize] = encode_cell(sd, u);
+                            let mut p = 0u8;
+                            if rng.gen_range(0..5) == 0 {
+                                p |= EXHAUSTED;
+                            }
+                            if rng.gen_range(0..3) == 0 {
+                                p |= MOVED;
+                            }
+                            if rng.gen_range(0..3) == 0 {
+                                p |= ATTACKED;
+                            }
+                            let spent = rng.gen_range(0..4u8);
+                            p |= spent << 3;
+                            s.pstate[c as usize] = p;
+                            return c;
+                        }
+                    }
+                };
+            place_one(&mut rng, &mut s, 0, Unit::NECROMANCER);
+            place_one(&mut rng, &mut s, 1, Unit::NECROMANCER);
+            for _ in 0..rng.gen_range(8..14) {
+                let sd = rng.gen_range(0..2);
+                let u = Unit::slot(rng.gen_range(0..defs.len() as u8));
+                place_one(&mut rng, &mut s, sd, u);
+            }
+            if spells_on {
+                let mut cell_base_stats = Vec::new();
+                for c in cells(used) {
+                    let (sd, u) = s.piece_at(c).unwrap();
+                    cell_base_stats.push((c, s.stats_for(sd, u)));
+                }
+                if let Some(sp) = s.spells.as_deref_mut() {
+                    // Add terrains & blockades.
+                    for ti in 0..4 {
+                        if rng.gen_range(0..4) == 0 {
+                            sp.terrains[ti] = rng.gen_range(0..NUM_CELLS as u8);
+                        }
+                    }
+                    if rng.gen_range(0..3) == 0 {
+                        sp.blockades[rng.gen_range(0..2)] |=
+                            bit(rng.gen_range(0..NUM_CELLS as u8));
+                    }
+                    // Apply random durations/banners + spawn grants.
+                    if rng.gen_range(0..6) != 0 {
+                        for (c, base_st) in cell_base_stats {
+                            if !base_st.necromancer && rng.gen_range(0..3) == 0 {
+                                let k = rng.gen_range(1..=3);
+                                for _ in 0..k {
+                                    let sp_id = all_durs[rng.gen_range(0..all_durs.len())];
+                                    sp.unit_durs[c as usize].apply_spell(&base_st, sp_id);
+                                    sp.has_any_dur = true;
+                                }
+                            }
+                            if rng.gen_range(0..7) == 0 {
+                                sp.turn_spawn_grant |= bit(c);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let staying_enemies = s.side_bb(1 - s.side);
+            for c in 0..NUM_CELLS as u8 {
+                let Some((sd, u)) = s.piece_at(c) else {
+                    if empty_cap_checked < 4_000 {
+                        let probe_u = Unit::slot(rng.gen_range(0..defs.len() as u8));
+                        let p = s.pstate[c as usize];
+                        let base_st = s.stats_for(s.side, probe_u);
+                        let exp_cap =
+                            if (p & EXHAUSTED != 0) || (base_st.lumbering && p & MOVED != 0) {
+                                0
+                            } else {
+                                match base_st.attack {
+                                    Attack::Damage(0) => 0,
+                                    Attack::Damage(d) if base_st.flurry => {
+                                        d.saturating_sub((p & 0xF8) >> 3)
+                                    }
+                                    Attack::Damage(_) => u8::from(p & ATTACKED == 0),
+                                    Attack::Unsummon(k) if k > 1 => {
+                                        k.saturating_sub((p & 0xF8) >> 3)
+                                    }
+                                    Attack::Unsummon(_) => u8::from(p & ATTACKED == 0),
+                                }
+                            };
+                        assert_eq!(s.remaining_attack_capacity(c, probe_u), exp_cap);
+                        empty_cap_checked += 1;
+                    }
+                    continue;
+                };
+                cells_checked += 1;
+
+                // Naive reference computation (independent of fast-paths).
+                let mut ref_unsticky = if u == Unit::NECROMANCER {
+                    s.necros[sd as usize].to_unit_stats()
+                } else {
+                    s.roster.non_necro_stats(u)
+                };
+                if s.spells_enabled {
+                    if let Some(sp) = s.spells.as_deref() {
+                        let dur = sp.unit_durs[c as usize];
+                        if dur != UnitDur::EMPTY {
+                            ref_unsticky = dur.apply_to(ref_unsticky);
+                        }
+                        if has(sp.turn_spawn_grant, c) {
+                            ref_unsticky.spawn = true;
+                        }
+                    }
+                }
+                let ref_adj_sticky = s.spells_enabled
+                    && s.spells.as_deref().is_some_and(|sp| {
+                        cells(dilate(bit(c)) & s.side_bb(1 - sd))
+                            .any(|nb| sp.unit_durs[nb as usize].has_sticky())
+                    });
+                let mut ref_eff = ref_unsticky;
+                if !ref_eff.necromancer && ref_adj_sticky {
+                    ref_eff.speed = 0;
+                }
+
+                assert_eq!(s.unsticky_stats_at(c), ref_unsticky, "trial={trial} cell={c}");
+                assert_eq!(s.effective_stats_at(c), ref_eff, "trial={trial} cell={c}");
+                assert_eq!(s.effective_ward_at(c), ref_eff.ward);
+                assert_eq!(s.effective_defense_at(c), ref_eff.defense);
+                assert_eq!(s.effective_persistent_at(c), ref_eff.persistent);
+                assert_eq!(s.has_adjacent_enemy_sticky(c, sd), ref_adj_sticky);
+
+                let p = s.pstate[c as usize];
+                let ref_cap = if (p & EXHAUSTED != 0) || (ref_eff.lumbering && p & MOVED != 0) {
+                    0
+                } else {
+                    match ref_eff.attack {
+                        Attack::Damage(0) => 0,
+                        Attack::Damage(d) if ref_eff.flurry => d.saturating_sub((p & 0xF8) >> 3),
+                        Attack::Damage(_) => u8::from(p & ATTACKED == 0),
+                        Attack::Unsummon(k) if k > 1 => k.saturating_sub((p & 0xF8) >> 3),
+                        Attack::Unsummon(_) => u8::from(p & ATTACKED == 0),
+                    }
+                };
+                assert_eq!(s.remaining_attack_capacity(c, u), ref_cap);
+                assert_eq!(s.can_attack_with_stats(c, &ref_unsticky), ref_cap > 0);
+
+                for &nb in &NEIGHBORS[c as usize] {
+                    if nb == NO_CELL {
+                        continue;
+                    }
+                    let ref_taunt = if !s.spells_enabled || ref_eff.necromancer {
+                        true
+                    } else if let Some(sp) = s.spells.as_deref() {
+                        let mut taunters = 0 as Bb;
+                        for x in cells(dilate(bit(c)) & s.side_bb(1 - sd)) {
+                            if sp.unit_durs[x as usize].has_taunt() {
+                                taunters |= bit(x);
+                            }
+                        }
+                        taunters == 0 || has(taunters, nb)
+                    } else {
+                        true
+                    };
+                    assert_eq!(s.taunt_allows(c, nb), ref_taunt);
+                }
+                let _ = staying_enemies;
+            }
+        }
+        assert!(cells_checked >= 12_000, "checked {cells_checked} cells");
+
+        // Microbench: legacy durs-first sticky scan vs new cells-first `effective_stats_at` +
+        // `unsticky_stats_at` + `remaining_attack_capacity` (fresh & attacked).
+        let mut bench_s = Minions::initial_state()
+            .with_roster(table, [avail, avail])
+            .with_spells_empty_hands(FULL_46_SPELL_MASK, false, 77);
+        let occupied: Vec<(u8, Unit)> = cells(bench_s.side_bb(0) | bench_s.side_bb(1))
+            .map(|c| (c, bench_s.piece_at(c).unwrap().1))
+            .collect();
+        let c0 = occupied[0].0;
+        let st0 = bench_s.stats_for(0, occupied[0].1);
+        if let Some(sp) = bench_s.spells.as_deref_mut() {
+            sp.unit_durs[c0 as usize].apply_spell(&st0, SpellId::Shield);
+            sp.has_any_dur = true;
+        }
+        let mut bench_atk = bench_s.clone();
+        for &(c, _) in &occupied {
+            bench_atk.pstate[c as usize] |= ATTACKED;
+        }
+        let reps = 40_000usize;
+        let n_calls = (reps * occupied.len()) as f64;
+        let mut acc = 0u64;
+
+        let t_eff = Instant::now();
+        for _ in 0..reps {
+            for &(c, _) in &occupied {
+                acc = acc.wrapping_add(u64::from(black_box(bench_s.effective_stats_at(black_box(c))).speed));
+            }
+        }
+        let eff_ns = t_eff.elapsed().as_nanos() as f64 / n_calls;
+
+        let t_uns = Instant::now();
+        for _ in 0..reps {
+            for &(c, _) in &occupied {
+                acc = acc.wrapping_add(u64::from(black_box(bench_s.unsticky_stats_at(black_box(c))).defense));
+            }
+        }
+        let uns_ns = t_uns.elapsed().as_nanos() as f64 / n_calls;
+
+        let t_cap0 = Instant::now();
+        for _ in 0..reps {
+            for &(c, u) in &occupied {
+                acc = acc.wrapping_add(u64::from(black_box(bench_s.remaining_attack_capacity(black_box(c), black_box(u)))));
+            }
+        }
+        let cap0_ns = t_cap0.elapsed().as_nanos() as f64 / n_calls;
+
+        let t_cap_atk = Instant::now();
+        for _ in 0..reps {
+            for &(c, u) in &occupied {
+                acc = acc.wrapping_add(u64::from(black_box(bench_atk.remaining_attack_capacity(black_box(c), black_box(u)))));
+            }
+        }
+        let cap_atk_ns = t_cap_atk.elapsed().as_nanos() as f64 / n_calls;
+        black_box(acc);
+
+        eprintln!(
+            "[w26_stats_12k] cells_checked={cells_checked} empty_checked={empty_cap_checked} mismatches=0 | \
+             effective_stats_at={eff_ns:.2} ns, unsticky_stats_at={uns_ns:.2} ns, \
+             rem_cap(fresh)={cap0_ns:.2} ns, rem_cap(attacked)={cap_atk_ns:.2} ns"
         );
     }
 }

@@ -5487,6 +5487,7 @@ impl StepState {
                     }
                 }
                 UNDEC_REASON[undec_bucket].fetch_add(1, Ordering::Relaxed);
+                LAST_UNDEC_BUCKET.with(|b| b.set(undec_bucket as u8));
                 UNDECIDED.with(|u| u.set(true));
                 tally_add(TALLY_LAZY + 2, 1);
                 None
@@ -13577,13 +13578,27 @@ pub(crate) fn undec_reason_snapshot() -> [u64; 6] {
 
 thread_local! {
     static UNDECIDED: Cell<bool> = const { Cell::new(false) };
+    static LAST_UNDEC_BUCKET: Cell<u8> = const { Cell::new(u8::MAX) };
     static LAST_REFUTE_CORE: RefCell<Option<Vec<Fix>>> = const { RefCell::new(None) };
 }
 
 /// Whether this thread's last failed [`StepState::resolve_pending`] ended undecided (out of budget) rather than
 /// refuted; reading clears it.
 pub(crate) fn take_undecided() -> bool {
+    LAST_UNDEC_BUCKET.with(|b| b.set(u8::MAX));
     UNDECIDED.with(|c| c.replace(false))
+}
+
+/// Whether this thread's last failed [`StepState::resolve_pending`] ended undecided, returning its
+/// reason bucket (`0 = disp`, `1 = terrain_relaxed`, `2 = midturn`, `3 = necro_open`, `4 = sat_unknown`,
+/// `5 = other`); reading clears both flags.
+pub(crate) fn take_undecided_bucket() -> Option<u8> {
+    let bucket = LAST_UNDEC_BUCKET.with(|b| b.replace(u8::MAX));
+    if UNDECIDED.with(|c| c.replace(false)) {
+        Some(bucket)
+    } else {
+        None
+    }
 }
 
 /// Minimal UNSAT core recorded by this thread's last sound (non-`UNDECIDED`) refutation in
