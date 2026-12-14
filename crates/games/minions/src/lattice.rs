@@ -38736,6 +38736,7 @@ mod final_15m_regression_tests {
         let _guard = TestEnvGuard {
             prev_lazy: set_lazy_witness_test_override(Some(true)),
         };
+        let _pf_guard = PcbParentFilterGuard(set_pcb_parent_filter_test_override(Some(false)));
         set_spawn_inherit_tl(Some(true));
         clear_pcb_feas_cache();
 
@@ -43430,8 +43431,9 @@ mod wave20_rooted_reach_tests {
     use crate::sat::{clear_sat_lru_caches, enumerate_combat_pareto, Fix};
     use crate::spells::{CombatSpellPlan, SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{
-        set_lazy_witness_test_override, turn_actions, Stage, END_DUR_TERRAIN_BASE_CHOICE,
-        PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE, SETTLE_ALT_CARD_CHOICE,
+        set_lazy_witness_test_override, set_pcb_parent_filter_test_override, turn_actions, Stage,
+        END_DUR_TERRAIN_BASE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
+        SETTLE_ALT_CARD_CHOICE,
     };
     use crate::turn::{TurnSpec, MOVE_DEST, NO_MOVE, N_OFFSETS, TARGET_KILL, TARGET_STAY};
     use crate::units::{
@@ -45542,6 +45544,14 @@ mod wave20_rooted_reach_tests {
     /// Wave 26 Track 1: when a PCB reach walk steps into `self.dead_stub`, `make_reach_diag` must
     /// report the real parent `prev_at` (`stage`, `key_bits > 0`, `pcb_key = Some(...)`) with
     /// `fail_reason = "walk_joint_dead_stub"` instead of `dead_stub`'s misleading `0` bits / `None`.
+    struct Wave20PcbParentFilterGuard(Option<bool>);
+
+    impl Drop for Wave20PcbParentFilterGuard {
+        fn drop(&mut self) {
+            set_pcb_parent_filter_test_override(self.0);
+        }
+    }
+
     #[test]
     fn w26_pcb_reach_dead_stub_diag_reports_prev_at() {
         let _guard = Wave20Guard {
@@ -45549,6 +45559,8 @@ mod wave20_rooted_reach_tests {
             prev_fast_off: set_joint_transpo_fast_off(false),
             prev_lazy: set_lazy_witness_test_override(Some(true)),
         };
+        let _pf_guard =
+            Wave20PcbParentFilterGuard(set_pcb_parent_filter_test_override(Some(false)));
         let mut s = MinionsState::with_map(0, 0).with_necros([NECRO_BASIC, NECRO_BASIC]);
         s.spells_enabled = true;
         let mut sp = SpellState::empty_hands(FULL_46_SPELL_MASK, true, 26099);
@@ -45670,8 +45682,9 @@ mod wave26_leak_a_pcb_tests {
     use crate::pcb::{clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache};
     use crate::spells::{SpellId, SpellState, FULL_46_SPELL_MASK};
     use crate::steps::{
-        reset_step_raw_clone_count, set_lazy_witness_test_override, step_raw_clone_count,
-        LazyPcbPrecheck, Stage, CS_DONE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
+        reset_step_raw_clone_count, set_lazy_witness_test_override,
+        set_pcb_parent_filter_test_override, step_raw_clone_count, LazyPcbPrecheck, Stage,
+        CS_DONE_CHOICE, PCB_DONE_CHOICE, PCB_NECRO_BASE_CHOICE,
     };
     use crate::units::{Unit, BUYABLE, NECRO_BASIC, NUM_BUYABLE};
 
@@ -45754,6 +45767,14 @@ mod wave26_leak_a_pcb_tests {
     /// 4. Bit-exact `StepState::digest()`, `Key`, `PcbNodeKey`, `SpellNodeKey`, `Kind`, `DEATH_CAUSE[2]`,
     ///    and `PCB_MONOTONE_PRUNED[1]` parity against frozen `spell_child_pooled`, including under
     ///    `LATTICE_EVICT=2` with parent eviction between `child_job` and `child_done`.
+    struct W26PcbParentFilterGuard(Option<bool>);
+
+    impl Drop for W26PcbParentFilterGuard {
+        fn drop(&mut self) {
+            set_pcb_parent_filter_test_override(self.0);
+        }
+    }
+
     #[test]
     fn w26_leak_a_make_child_and_child_job_zero_clones_and_bit_exact_parity() {
         let _guard = W26Guard {
@@ -45761,6 +45782,8 @@ mod wave26_leak_a_pcb_tests {
             prev_fast_off: set_joint_transpo_fast_off(false),
             prev_lazy: set_lazy_witness_test_override(Some(true)),
         };
+        let _pf_guard =
+            W26PcbParentFilterGuard(set_pcb_parent_filter_test_override(Some(false)));
 
         let st_root = make_pcb_test_start(26_101);
         // Verify live `PCB_NECRO_BASE_CHOICE` on `st_root` via both `make_child` and `child_job`/`child_compute`/`child_done`.
