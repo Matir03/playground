@@ -16106,7 +16106,10 @@ mod tests {
         assert_eq!(mb_inconclusive, 0);
         assert_eq!(mb_ref, 120, "All 120 Wave-9 targeted microbench cases must refute with disp_exhausted=true!");
         assert_eq!(mb_bypass, 0);
-        assert!(d_mb_delta[4] >= 90);
+        // Wave 28 Track 2 tightened Stage 0c `SpellHallBound` (`hall_disp_bfs_zone` + non-`Undying`
+        // `ForceBack` exclusion), refuting patterns 0 & 2 (60/120) in O(1) before Stage 4a; the
+        // remaining 60/120 refute in Stage 4a (`d_mb_delta[4] == 60`, total `120/120`, `0` false refutes).
+        assert!(d_mb_delta[4] >= 60);
     }
 
     #[test]
