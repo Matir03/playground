@@ -5544,7 +5544,9 @@ fn verify_and_build_plan(
     let mut s = base.clone();
     let mut origin = [NO_CELL; NUM_CELLS];
     let mut enemy_cur = [NO_CELL; NUM_CELLS];
+    let mut enemy_fate = [TARGET_STAY; NUM_CELLS];
     let mut exiled: Bb = 0;
+    let opp = (1 - base.side) as usize;
     for c in 0..NUM_CELLS as u8 {
         if let Some((sd, _)) = base.piece_at(c) {
             if sd == base.side {
@@ -5598,7 +5600,26 @@ fn verify_and_build_plan(
             }
             _ => {}
         }
+        let reinf_before = s.reinforcements[opp];
         s = Minions::apply(&s, &mv);
+        for en in &root.enemies {
+            let cur_e = enemy_cur[en.cell as usize];
+            if cur_e == NO_CELL {
+                continue;
+            }
+            if s.piece_at(cur_e).is_none_or(|(sd, _)| sd == base.side) {
+                let bounced_now = en
+                    .unit
+                    .reinforcement_slot()
+                    .is_some_and(|slot| s.reinforcements[opp][slot] > reinf_before[slot]);
+                enemy_fate[en.cell as usize] = if bounced_now {
+                    TARGET_UNSUMMON
+                } else {
+                    TARGET_KILL
+                };
+                enemy_cur[en.cell as usize] = NO_CELL;
+            }
+        }
     }
     let board_reset =
         (!start_post_reset && s.post_reset_same_turn) || s.scores != start_scores;
@@ -5624,58 +5645,35 @@ fn verify_and_build_plan(
             spec.moves[fr.cell as usize] = offset_index(fr.cell, cur_pos)?;
         }
     }
-    // Validate enemy fate commitments (using exact reinforcement diff for Kill vs Unsummon).
+    // Validate enemy fate commitments using exact per-cell removal fates.
     let mut unsummon_expected = [0u8; NUM_BUYABLE];
     for (ei, en) in root.enemies.iter().enumerate() {
-        let cur_e = enemy_cur[en.cell as usize];
-        let alive = !won
-            && cur_e != NO_CELL
-            && s.piece_at(cur_e).is_some_and(|(sd, _)| sd != base.side);
-        if alive {
-            if matches!(q.fate[ei], Fate::Kill | Fate::Unsummon) {
-                return None;
-            }
-            spec.targets[en.cell as usize] = TARGET_STAY;
-        } else if won {
+        if won {
             spec.targets[en.cell as usize] = match q.fate[ei] {
                 Fate::Kill => TARGET_KILL,
                 Fate::Unsummon => TARGET_UNSUMMON,
                 _ => TARGET_STAY,
             };
-        } else {
-            // Determine whether removed via Kill or Unsummon.
-            match q.fate[ei] {
-                Fate::Stay => return None,
-                Fate::Kill => {
-                    spec.targets[en.cell as usize] = TARGET_KILL;
-                }
-                Fate::Unsummon => {
-                    spec.targets[en.cell as usize] = TARGET_UNSUMMON;
-                    if let Some(slot) = en.unit.reinforcement_slot() {
-                        unsummon_expected[slot] = unsummon_expected[slot].saturating_add(1);
-                    }
-                }
-                Fate::Open => {
-                    // Classify Open removal dynamically by checking if reinforcement count grew.
-                    let slot_grew = en.unit.reinforcement_slot().is_some_and(|slot| {
-                        s.reinforcements[(1 - base.side) as usize][slot]
-                            > base.reinforcements[(1 - base.side) as usize][slot]
-                                .saturating_add(unsummon_expected[slot])
-                    });
-                    if slot_grew {
-                        spec.targets[en.cell as usize] = TARGET_UNSUMMON;
-                        if let Some(slot) = en.unit.reinforcement_slot() {
-                            unsummon_expected[slot] = unsummon_expected[slot].saturating_add(1);
-                        }
-                    } else {
-                        spec.targets[en.cell as usize] = TARGET_KILL;
-                    }
-                }
+            continue;
+        }
+        let actual = enemy_fate[en.cell as usize];
+        let ok = match q.fate[ei] {
+            Fate::Stay => actual == TARGET_STAY,
+            Fate::Kill => actual == TARGET_KILL,
+            Fate::Unsummon => actual == TARGET_UNSUMMON,
+            Fate::Open => true,
+        };
+        if !ok {
+            return None;
+        }
+        spec.targets[en.cell as usize] = actual;
+        if actual == TARGET_UNSUMMON {
+            if let Some(slot) = en.unit.reinforcement_slot() {
+                unsummon_expected[slot] = unsummon_expected[slot].saturating_add(1);
             }
         }
     }
     if !won {
-        let opp = (1 - base.side) as usize;
         for slot in 0..NUM_BUYABLE {
             let got = s.reinforcements[opp][slot].saturating_sub(base.reinforcements[opp][slot]);
             if got != unsummon_expected[slot] {
@@ -13613,6 +13611,129 @@ mod w456_combat_legal_tests {
                 check_exile_with_end(&s_doom, &spec, &[e_g, n1], &[n0, f_g], false).is_none(),
                 "Fix 1A(ii): check_exile_with_end must suppress Verdict::Reject on enemy doom_count"
             );
+        }
+    }
+
+    /// Wave 27 (`#974`, `#975`): `verify_and_build_plan` must enforce per-cell kill-vs-unsummon
+    /// fates (rejecting swapped Kill/Unsummon and `Open`+`Unsummon` swaps on identical units) AND
+    /// clear `enemy_cur[c] = NO_CELL` on removal so displacing a surviving enemy onto a killed
+    /// enemy's vacated cell still classifies both cells accurately and matches `sat_verify`.
+    #[test]
+    fn wave27_verify_and_build_plan_per_cell_fates_and_vacated_disp() {
+        let roster = w6_roster();
+        let u_grunt = Unit::slot(0);
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+        let e_a = idx(3, 3);
+        let e_b = idx(3, 4);
+
+        // 1. Two identical Grunts: `e_a` unsummoned, `e_b` killed.
+        {
+            let mut s = base_state(
+                roster,
+                &[(SpellId::Unsummon, 1), (SpellId::Dismember, 1)],
+                6,
+            );
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[e_a as usize] = encode_cell(1, u_grunt);
+            s.cells[e_b as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(e_a, 1);
+            s.set_damage_on(e_b, 1);
+            let root = Root::new(&s);
+            let actions = vec![
+                MinionsMove::CastSpell {
+                    spell: SpellId::Unsummon,
+                    target: e_a,
+                },
+                MinionsMove::CastSpell {
+                    spell: SpellId::Dismember,
+                    target: e_b,
+                },
+            ];
+
+            // Swapped `(e_a: Kill, e_b: Unsummon)` MUST be rejected.
+            let mut spec_swap = TurnSpec::empty();
+            spec_swap.moves[n0 as usize] = 0;
+            spec_swap.targets[n1 as usize] = TARGET_STAY;
+            spec_swap.targets[e_a as usize] = TARGET_KILL;
+            spec_swap.targets[e_b as usize] = TARGET_UNSUMMON;
+            let q_swap = query_from_exile(&root, &spec_swap, &[n1, e_a, e_b], &[n0], false);
+            assert!(
+                verify_and_build_plan(&root, &q_swap, actions.clone(), &[]).is_none(),
+                "verify_and_build_plan must reject swapped Kill/Unsummon on identical Grunts"
+            );
+
+            // `Open` on `e_a` + `Unsummon` on `e_b` MUST be rejected (`e_b` was killed!).
+            let mut spec_open_bad = TurnSpec::empty();
+            spec_open_bad.moves[n0 as usize] = 0;
+            spec_open_bad.targets[n1 as usize] = TARGET_STAY;
+            spec_open_bad.targets[e_b as usize] = TARGET_UNSUMMON;
+            let q_open_bad = query_from_exile(&root, &spec_open_bad, &[n1, e_b], &[n0], false);
+            assert!(
+                verify_and_build_plan(&root, &q_open_bad, actions.clone(), &[]).is_none(),
+                "verify_and_build_plan must reject Open+Unsummon when the Unsummon target was killed"
+            );
+
+            // True `(e_a: Unsummon, e_b: Kill)` and `(e_a: Open, e_b: Kill)` MUST pass and agree with `sat_verify`.
+            let mut spec_true = TurnSpec::empty();
+            spec_true.moves[n0 as usize] = 0;
+            spec_true.targets[n1 as usize] = TARGET_STAY;
+            spec_true.targets[e_a as usize] = TARGET_UNSUMMON;
+            spec_true.targets[e_b as usize] = TARGET_KILL;
+            let q_true = query_from_exile(&root, &spec_true, &[n1, e_a, e_b], &[n0], false);
+            let plan = verify_and_build_plan(&root, &q_true, actions.clone(), &[])
+                .expect("verify_and_build_plan must accept true per-cell fates");
+            assert_eq!(plan.spec.targets[e_a as usize], TARGET_UNSUMMON);
+            assert_eq!(plan.spec.targets[e_b as usize], TARGET_KILL);
+            assert!(sat_verify(&s, &plan.spec, &plan.actions).is_ok());
+
+            let q_open_ok = query_from_exile(&root, &spec_true, &[n1, e_b], &[n0], false);
+            let plan_open = verify_and_build_plan(&root, &q_open_ok, actions, &[])
+                .expect("verify_and_build_plan must classify Open e_a as TARGET_UNSUMMON");
+            assert_eq!(plan_open.spec.targets[e_a as usize], TARGET_UNSUMMON);
+            assert_eq!(plan_open.spec.targets[e_b as usize], TARGET_KILL);
+            assert!(sat_verify(&s, &plan_open.spec, &plan_open.actions).is_ok());
+        }
+
+        // 2. Kill `e_a`, then `Stumble` surviving `e_b` onto `e_a`'s vacated cell:
+        //    `e_a` must stay classified `TARGET_KILL` (not falsely alive via `e_b`!).
+        {
+            let mut s = base_state(
+                roster,
+                &[(SpellId::Dismember, 1), (SpellId::Stumble, 1)],
+                6,
+            );
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            s.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            s.cells[e_a as usize] = encode_cell(1, u_grunt);
+            s.cells[e_b as usize] = encode_cell(1, u_grunt);
+            s.set_damage_on(e_a, 1);
+            s.set_damage_on(e_b, 1);
+            let root = Root::new(&s);
+            let actions = vec![
+                MinionsMove::CastSpell {
+                    spell: SpellId::Dismember,
+                    target: e_a,
+                },
+                MinionsMove::CastSpell2 {
+                    spell: SpellId::Stumble,
+                    target: e_b,
+                    target2: e_a,
+                },
+            ];
+            let disps = [EnemyDisp { src: e_b, dst: e_a }];
+            let mut spec = TurnSpec::empty();
+            spec.moves[n0 as usize] = 0;
+            spec.targets[n1 as usize] = TARGET_STAY;
+            spec.targets[e_a as usize] = TARGET_KILL;
+            spec.targets[e_b as usize] = TARGET_STAY;
+            let q = query_from_exile(&root, &spec, &[n1, e_a, e_b], &[n0], false);
+            let plan = verify_and_build_plan(&root, &q, actions, &disps)
+                .expect("verify_and_build_plan must track killed e_a separately from displaced e_b");
+            assert_eq!(plan.spec.targets[e_a as usize], TARGET_KILL);
+            assert_eq!(plan.spec.targets[e_b as usize], TARGET_STAY);
+            assert!(sat_verify(&s, &plan.spec, &plan.actions).is_ok());
         }
     }
 }
