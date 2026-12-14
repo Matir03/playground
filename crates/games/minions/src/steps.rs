@@ -79,8 +79,9 @@ use crate::pcb::{
     pcb_fast_cache_insert, pcb_fast_cache_lookup, pcb_feasible_cached_lookup,
     pcb_feasible_complete_checked, pcb_feasible_complete_checked_with_witness, pcb_feasible_tri,
     pcb_feasible_uncapped, pcb_feasible_uncapped_tri, pcb_filter_parent_union_reachable,
-    pcb_partial_witness, pcb_partial_witness_escalated, pcb_partial_witness_tri,
-    pcb_realize_to_moves, PcbCtx, PcbFastAccept, PcbFastWitness, PcbFeasVerdict, PcbRealization,
+    pcb_partial_witness, pcb_partial_witness_escalated, pcb_partial_witness_lazy_tier1,
+    pcb_partial_witness_tri, pcb_realize_to_moves, PcbCtx, PcbFastAccept, PcbFastWitness,
+    PcbFeasVerdict, PcbRealization,
     CAT3_FAR, CAT3_LESSER, CAT3_PORTAL, CAT3_RAISE, CAT3_REPO, CAT3_RETREAT, CAT3_SPAWN, NUM_CAT3,
 };
 use crate::sat::{
@@ -8836,90 +8837,14 @@ impl StepState {
                             pcb_fast_cache_lookup(ctx, nm, &self.spec.spawns)
                                 .map(|fa| fa.to_witness());
                     } else {
-                        let fallback_uncapped_or_done = |st: &StepState| -> bool {
-                            if pcb_feasible_uncapped(ctx, nm, &st.spec.spawns) {
-                                return true;
-                            }
-                            st.post.as_deref().is_some_and(|post| {
-                                pcb_done_o1_plausible_spawns(ctx, nm, &st.spec.spawns)
-                                    && pcb_feasible_complete_checked(
-                                        post,
-                                        ctx,
-                                        nm,
-                                        &st.spec.spawns,
-                                    )
-                            })
-                        };
-                        match pcb_feasible_cached_lookup(ctx, nm, &self.spec.spawns, false) {
-                            Some(PcbFeasVerdict::Feasible) => {
-                                precomputed_pcb_witness =
-                                    pcb_fast_cache_lookup(ctx, nm, &self.spec.spawns)
-                                        .map(|fa| fa.to_witness());
-                            }
-                            Some(PcbFeasVerdict::Infeasible) => {
-                                self.invalid = true;
-                                return;
-                            }
-                            Some(PcbFeasVerdict::Capped) => {
-                                let (v2, wit2) =
-                                    pcb_partial_witness_escalated(ctx, nm, &self.spec.spawns);
-                                match v2 {
-                                    PcbFeasVerdict::Feasible => {
-                                        if wit2.has_witness {
-                                            precomputed_pcb_witness = Some(wit2);
-                                        }
-                                    }
-                                    PcbFeasVerdict::Infeasible => {
-                                        self.invalid = true;
-                                        return;
-                                    }
-                                    PcbFeasVerdict::Capped => {
-                                        if !fallback_uncapped_or_done(self) {
-                                            self.invalid = true;
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                            None => {
-                                let (v1, wit1) =
-                                    pcb_partial_witness_tri(ctx, nm, &self.spec.spawns);
-                                match v1 {
-                                    PcbFeasVerdict::Feasible => {
-                                        if wit1.has_witness {
-                                            precomputed_pcb_witness = Some(wit1);
-                                        }
-                                    }
-                                    PcbFeasVerdict::Infeasible => {
-                                        self.invalid = true;
-                                        return;
-                                    }
-                                    PcbFeasVerdict::Capped => {
-                                        let (v2, wit2) = pcb_partial_witness_escalated(
-                                            ctx,
-                                            nm,
-                                            &self.spec.spawns,
-                                        );
-                                        match v2 {
-                                            PcbFeasVerdict::Feasible => {
-                                                if wit2.has_witness {
-                                                    precomputed_pcb_witness = Some(wit2);
-                                                }
-                                            }
-                                            PcbFeasVerdict::Infeasible => {
-                                                self.invalid = true;
-                                                return;
-                                            }
-                                            PcbFeasVerdict::Capped => {
-                                                if !fallback_uncapped_or_done(self) {
-                                                    self.invalid = true;
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        let (verdict, wit) =
+                            pcb_partial_witness_lazy_tier1(ctx, nm, &self.spec.spawns);
+                        if verdict != PcbFeasVerdict::Feasible {
+                            self.invalid = true;
+                            return;
+                        }
+                        if wit.has_witness {
+                            precomputed_pcb_witness = Some(wit);
                         }
                     }
                 }
@@ -27584,11 +27509,11 @@ mod spells_wave3456_tests {
     use crate::map::{idx, NO_CELL, NUM_CELLS};
     use crate::pcb::{
         clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache,
-        insert_pcb_feas_cache_for_test, pcb_enumerate_pareto, pcb_fast_cache_insert, pcb_feasible,
-        pcb_feasible_cached_lookup, pcb_feasible_complete_checked, pcb_feasible_uncapped_tri,
-        pcb_partial_witness_escalated, pcb_partial_witness_tri, take_pcb_feas_tri_calls,
-        take_pcb_parent_filter_stats, take_pcb_uncapped_reprobes, PcbCtx, PcbFeasVerdict,
-        CAT3_RETREAT,
+        insert_pcb_feas_cache_for_test, insert_pcb_feas_cache_tier2_only_for_test,
+        pcb_enumerate_pareto, pcb_fast_cache_insert, pcb_feasible, pcb_feasible_cached_lookup,
+        pcb_feasible_complete_checked, pcb_feasible_uncapped_tri, pcb_partial_witness_escalated,
+        pcb_partial_witness_tri, take_pcb_feas_tri_calls, take_pcb_parent_filter_stats,
+        take_pcb_uncapped_reprobes, PcbCtx, PcbFeasVerdict, CAT3_RETREAT,
     };
     use crate::sat::{
         build_combat_spell_plan, clear_sat_lru_caches, enumerate_combat_pareto, sat_solver_builds,
@@ -33239,5 +33164,57 @@ mod spells_wave3456_tests {
             divergences.len(),
             divergences.first()
         );
+    }
+
+    /// End-to-end `apply_spell_choice_with_fast` check: a Tier-2-only `Feasible { tier1_feasible: false }`
+    /// cache entry must be treated as uncached by lazy apply (marking an infeasible/capped child
+    /// `invalid = true` identically to cold, while upgrading a Tier-0/1 feasible child and preserving
+    /// O(1) cache hits on repeat visits).
+    #[test]
+    fn w21_lazy_apply_tier2_only_cache_invariance() {
+        struct LazyGuard(Option<bool>);
+        impl Drop for LazyGuard {
+            fn drop(&mut self) {
+                set_lazy_witness_test_override(self.0);
+            }
+        }
+        let _lg = LazyGuard(set_lazy_witness_test_override(Some(true)));
+
+        let mut s = full46_board(0, 0, &[], false);
+        s.cells[idx(1, 0) as usize] = encode_cell(0, Unit::SKELETON);
+        let mut st = stay_all_to_joint(&s, 2027);
+        if st.stage == Stage::CombatSpells {
+            st = st.spell_child(CS_DONE_CHOICE, 0);
+        }
+        assert_eq!(st.stage, Stage::PostCombatBoard);
+        st.pcb_fast = None;
+        clear_pcb_fast_cache();
+        clear_pcb_feas_cache();
+        clear_type_sol_cache();
+
+        let ctx = st.pcb_ctx.as_deref().expect("pcb_ctx").clone();
+        // Seed Tier-2-only Feasible on a distant unreachable Skeleton spawn `(7, 7)`:
+        // lazy apply must ignore `tier1_feasible == false` and prove it `invalid = true`!
+        let bad_cell = idx(7, 7);
+        let mut bad_spawns = st.spec.spawns;
+        bad_spawns[bad_cell as usize] = Unit::SKELETON.0;
+        let nm_cur = st.pcb_necro_move();
+        insert_pcb_feas_cache_tier2_only_for_test(&ctx, nm_cur, &bad_spawns);
+        let bad_child = st.spell_child_pooled(Unit::SKELETON.0, bad_cell);
+        assert!(
+            bad_child.invalid,
+            "lazy apply must treat Tier-2-only Feasible entry as uncached"
+        );
+
+        // Seed Tier-2-only Feasible on a valid Necro stay move: lazy apply upgrades it to
+        // `tier1_feasible == true` and subsequent lazy apply hits in O(1) with 0 reprobes!
+        let nm_stay = 0u8;
+        insert_pcb_feas_cache_tier2_only_for_test(&ctx, nm_stay, &st.spec.spawns);
+        let good_child = st.spell_child_pooled(PCB_NECRO_BASE_CHOICE + nm_stay, ctx.necro_orig);
+        assert!(!good_child.invalid);
+        let _ = take_pcb_uncapped_reprobes();
+        let good_repeat = st.spell_child_pooled(PCB_NECRO_BASE_CHOICE + nm_stay, ctx.necro_orig);
+        assert!(!good_repeat.invalid);
+        assert_eq!(take_pcb_uncapped_reprobes(), 0);
     }
 }

@@ -10660,6 +10660,11 @@ struct PcbFeasEntry {
     /// True iff Pass 2 (`solve_with_portals`) already completed without exhausting `portal_rem`
     /// on this partial state so higher-tier escalations need not re-run identical portal probes.
     portal_done: bool,
+    /// True iff `verdict == PcbFeasVerdict::Feasible` was proven by Tier-0/Tier-1 (or
+    /// `PCB_FAST_CACHE`). False when proven `Feasible` *only* by Tier-2 (`pcb_feasible_uncapped`
+    /// / `pcb_feasible_complete_checked`). Upgrades `false -> true` if Tier-0/1 later proves it
+    /// `Feasible`, and never downgrades `true -> false`.
+    tier1_feasible: bool,
     verdict: PcbFeasVerdict,
     spawns: [u8; NUM_CELLS],
 }
@@ -10672,6 +10677,7 @@ impl PcbFeasEntry {
         is_complete: false,
         verified_level: 0,
         portal_done: false,
+        tier1_feasible: false,
         verdict: PcbFeasVerdict::Infeasible,
         spawns: [0; NUM_CELLS],
     };
@@ -10849,18 +10855,45 @@ pub(crate) fn insert_pcb_feas_cache_for_test(
     is_complete: bool,
     verdict: PcbFeasVerdict,
 ) {
-    pcb_feas_cache_insert(ctx.ctx_id, necro_move, spawns, is_complete, verdict);
+    pcb_feas_cache_insert_full(
+        ctx.ctx_id,
+        necro_move,
+        spawns,
+        is_complete,
+        verdict,
+        0,
+        false,
+        !is_complete && verdict == PcbFeasVerdict::Feasible,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn insert_pcb_feas_cache_tier2_only_for_test(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+) {
+    pcb_feas_cache_insert_full(
+        ctx.ctx_id,
+        necro_move,
+        spawns,
+        false,
+        PcbFeasVerdict::Feasible,
+        2,
+        true,
+        false,
+    );
 }
 
 /// Exact-keyed O(1) lookup in thread-local `PCB_FEAS_CACHE` returning
-/// `(verdict, verified_level, portal_done)`.
+/// `(verdict, verified_level, portal_done, tier1_feasible)`.
 #[inline]
-fn pcb_feasible_cached_lookup_ext(
+fn pcb_feasible_cached_lookup_raw(
     ctx: &PcbCtx,
     necro_move: u8,
     spawns: &[u8; NUM_CELLS],
     is_complete: bool,
-) -> Option<(PcbFeasVerdict, u8, bool)> {
+) -> Option<(PcbFeasVerdict, u8, bool, bool)> {
     #[cfg(test)]
     if !pcb_feas_cache_enabled() {
         return None;
@@ -10878,7 +10911,12 @@ fn pcb_feasible_cached_lookup_ext(
         {
             #[cfg(test)]
             PCB_FEAS_CACHE_HITS.with(|c| c.set(c.get() + 1));
-            return Some((set[0].verdict, set[0].verified_level, set[0].portal_done));
+            return Some((
+                set[0].verdict,
+                set[0].verified_level,
+                set[0].portal_done,
+                set[0].tier1_feasible,
+            ));
         }
         if set[1].key_hash == key_hash
             && set[1].ctx_id == ctx.ctx_id
@@ -10889,10 +10927,28 @@ fn pcb_feasible_cached_lookup_ext(
             set.swap(0, 1);
             #[cfg(test)]
             PCB_FEAS_CACHE_HITS.with(|c| c.set(c.get() + 1));
-            return Some((set[0].verdict, set[0].verified_level, set[0].portal_done));
+            return Some((
+                set[0].verdict,
+                set[0].verified_level,
+                set[0].portal_done,
+                set[0].tier1_feasible,
+            ));
         }
         None
     })
+}
+
+/// Exact-keyed O(1) lookup in thread-local `PCB_FEAS_CACHE` returning
+/// `(verdict, verified_level, portal_done)`.
+#[inline]
+fn pcb_feasible_cached_lookup_ext(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+    is_complete: bool,
+) -> Option<(PcbFeasVerdict, u8, bool)> {
+    pcb_feasible_cached_lookup_raw(ctx, necro_move, spawns, is_complete)
+        .map(|(v, lvl, p_done, _)| (v, lvl, p_done))
 }
 
 /// Exact-keyed O(1) lookup in thread-local `PCB_FEAS_CACHE` returning `(verdict, verified_level)`.
@@ -10903,8 +10959,8 @@ fn pcb_feasible_cached_lookup_full(
     spawns: &[u8; NUM_CELLS],
     is_complete: bool,
 ) -> Option<(PcbFeasVerdict, u8)> {
-    pcb_feasible_cached_lookup_ext(ctx, necro_move, spawns, is_complete)
-        .map(|(v, lvl, _)| (v, lvl))
+    pcb_feasible_cached_lookup_raw(ctx, necro_move, spawns, is_complete)
+        .map(|(v, lvl, _, _)| (v, lvl))
 }
 
 /// Exact-keyed O(1) lookup in thread-local `PCB_FEAS_CACHE` (returns `None` on miss).
@@ -10915,7 +10971,7 @@ pub fn pcb_feasible_cached_lookup(
     spawns: &[u8; NUM_CELLS],
     is_complete: bool,
 ) -> Option<PcbFeasVerdict> {
-    pcb_feasible_cached_lookup_ext(ctx, necro_move, spawns, is_complete).map(|(v, _, _)| v)
+    pcb_feasible_cached_lookup_raw(ctx, necro_move, spawns, is_complete).map(|(v, _, _, _)| v)
 }
 
 #[inline]
@@ -10926,7 +10982,16 @@ fn pcb_feas_cache_insert(
     is_complete: bool,
     verdict: PcbFeasVerdict,
 ) {
-    pcb_feas_cache_insert_verified_ex(ctx_id, necro_move, spawns, is_complete, verdict, 0, false);
+    pcb_feas_cache_insert_full(
+        ctx_id,
+        necro_move,
+        spawns,
+        is_complete,
+        verdict,
+        0,
+        false,
+        false,
+    );
 }
 
 #[inline]
@@ -10938,7 +11003,7 @@ fn pcb_feas_cache_insert_verified(
     verdict: PcbFeasVerdict,
     verified_level: u8,
 ) {
-    pcb_feas_cache_insert_verified_ex(
+    pcb_feas_cache_insert_full(
         ctx_id,
         necro_move,
         spawns,
@@ -10946,11 +11011,13 @@ fn pcb_feas_cache_insert_verified(
         verdict,
         verified_level,
         false,
+        false,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn pcb_feas_cache_insert_verified_ex(
+fn pcb_feas_cache_insert_full(
     ctx_id: u64,
     necro_move: u8,
     spawns: &[u8; NUM_CELLS],
@@ -10958,11 +11025,13 @@ fn pcb_feas_cache_insert_verified_ex(
     verdict: PcbFeasVerdict,
     verified_level: u8,
     portal_done: bool,
+    tier1_feasible: bool,
 ) {
     #[cfg(test)]
     if !pcb_feas_cache_enabled() {
         return;
     }
+    let tier1_feasible = tier1_feasible && verdict == PcbFeasVerdict::Feasible;
     let key_hash = hash_pcb_board_key(ctx_id, necro_move, is_complete, spawns);
     let set_idx = (key_hash as usize) & PCB_FEAS_CACHE_MASK;
     let entry = PcbFeasEntry {
@@ -10972,6 +11041,7 @@ fn pcb_feas_cache_insert_verified_ex(
         is_complete,
         verified_level,
         portal_done,
+        tier1_feasible,
         verdict,
         spawns: *spawns,
     };
@@ -10999,12 +11069,24 @@ fn pcb_feas_cache_insert_verified_ex(
             if slot.verdict == PcbFeasVerdict::Capped && verdict != PcbFeasVerdict::Capped {
                 slot.verdict = verdict;
                 slot.verified_level = slot.verified_level.max(verified_level);
+                slot.tier1_feasible = tier1_feasible;
             } else if unverified_complete_demote {
                 slot.verdict = PcbFeasVerdict::Capped;
                 slot.verified_level = 0;
+                slot.tier1_feasible = false;
             } else if verified_level >= slot.verified_level {
+                let prev_t1 = slot.tier1_feasible;
                 slot.verdict = verdict;
                 slot.verified_level = verified_level;
+                slot.tier1_feasible = if verdict == PcbFeasVerdict::Feasible {
+                    prev_t1 | tier1_feasible
+                } else {
+                    false
+                };
+            } else if verdict == PcbFeasVerdict::Feasible
+                && slot.verdict == PcbFeasVerdict::Feasible
+            {
+                slot.tier1_feasible |= tier1_feasible;
             }
         };
         if set[0].key_hash == key_hash
@@ -11531,11 +11613,12 @@ fn build_fast_witness_from_plan(
             if u.exhausted || ep.exiled || ep.pre_shifts.len > 0 || ep.post_shifts.len > 0 {
                 continue;
             }
-            let is_stable = u.is_necro
+            let is_stable = (u.is_necro && necro_move != NO_MOVE)
                 || u.forced_stay
                 || u.reach_0 == bit(u.pos)
-                || !ep.uncommitted
-                || (ep.walk_hex == u.pos
+                || (!u.is_necro && !ep.uncommitted)
+                || (!u.is_necro
+                    && ep.walk_hex == u.pos
                     && !has_committed_of_type[u.utype.index()]
                     && !has(uncomm_necro_reach, u.pos));
             if !zero_spell_plan && !is_stable {
@@ -11662,12 +11745,15 @@ pub fn pcb_partial_witness_tri(
         }
         cached_feasible = true;
     } else if let Some(fa) = pcb_fast_cache_lookup(ctx, necro_move, spawns) {
-        pcb_feas_cache_insert(
+        pcb_feas_cache_insert_full(
             ctx.ctx_id,
             necro_move,
             spawns,
             false,
             PcbFeasVerdict::Feasible,
+            0,
+            false,
+            true,
         );
         return (PcbFeasVerdict::Feasible, fa.to_witness());
     }
@@ -11680,7 +11766,7 @@ pub fn pcb_partial_witness_tri(
         EmitMode::WitnessNoMoves,
     );
     if !cached_feasible || verdict == PcbFeasVerdict::Feasible {
-        pcb_feas_cache_insert_verified_ex(
+        pcb_feas_cache_insert_full(
             ctx.ctx_id,
             necro_move,
             spawns,
@@ -11688,6 +11774,7 @@ pub fn pcb_partial_witness_tri(
             verdict,
             exhausted_level,
             portal_done,
+            verdict == PcbFeasVerdict::Feasible,
         );
     }
     let Some((real, plan, _)) = sols.first() else {
@@ -11760,7 +11847,7 @@ pub fn pcb_partial_witness_escalated(
     );
     if !cached_feasible || verdict == PcbFeasVerdict::Feasible {
         let level = exhausted_level.max(1);
-        pcb_feas_cache_insert_verified_ex(
+        pcb_feas_cache_insert_full(
             ctx.ctx_id,
             necro_move,
             spawns,
@@ -11768,6 +11855,7 @@ pub fn pcb_partial_witness_escalated(
             verdict,
             level,
             portal_done,
+            verdict == PcbFeasVerdict::Feasible,
         );
     }
     let Some((real, plan, _)) = sols.first() else {
@@ -11788,6 +11876,120 @@ pub fn pcb_partial_witness_escalated(
         pcb_fast_cache_insert(ctx, necro_move, spawns, fa);
     }
     (PcbFeasVerdict::Feasible, wit)
+}
+
+/// Strictly Tier-0 -> Tier-1 lazy-apply witness check for `apply_spell_choice_with_fast`
+/// (NEVER escalates to depth-2 Tier-2 `pcb_feasible_uncapped` / `pcb_feasible_complete_checked`):
+/// - O(1) cache hits on `Feasible { tier1_feasible: true }`, all `Infeasible`, and
+///   `Capped { verified_level >= 1 }` (including `OPT A1` `!tier1_escalatable` Tier-0 caps).
+/// - Treats `Feasible { tier1_feasible: false }` (proven only by Tier-2 / `complete_checked`)
+///   as uncached so lazy apply is 100% invariant to prior Tier-2 calls, upgrading the entry to
+///   `tier1_feasible = true` if Tier-0/1 later proves it `Feasible`.
+/// - On `Capped { verified_level == 0 }`, skips Tier-0 and runs Tier-1 once (`skip_portals =
+///   cached_portal_done`).
+pub fn pcb_partial_witness_lazy_tier1(
+    ctx: &PcbCtx,
+    necro_move: u8,
+    spawns: &[u8; NUM_CELLS],
+) -> (PcbFeasVerdict, PcbFastWitness) {
+    let empty_wit = PcbFastWitness {
+        fast_accept_bb: [0; NUM_UNITS],
+        fast_necro_bb: 0,
+        has_witness: false,
+    };
+    let mut skip_tier0 = false;
+    let mut cached_portal_done = false;
+    if let Some((verdict, level, p_done, tier1_feas)) =
+        pcb_feasible_cached_lookup_raw(ctx, necro_move, spawns, false)
+    {
+        match verdict {
+            PcbFeasVerdict::Feasible if tier1_feas => {
+                let wit = pcb_fast_cache_lookup(ctx, necro_move, spawns)
+                    .map_or(empty_wit, |fa| fa.to_witness());
+                return (PcbFeasVerdict::Feasible, wit);
+            }
+            PcbFeasVerdict::Feasible => {
+                // Proven `Feasible` only by Tier-2 / `complete_checked`: treat as uncached!
+            }
+            PcbFeasVerdict::Infeasible => return (PcbFeasVerdict::Infeasible, empty_wit),
+            PcbFeasVerdict::Capped if level >= 1 => return (PcbFeasVerdict::Capped, empty_wit),
+            PcbFeasVerdict::Capped => {
+                skip_tier0 = true;
+                cached_portal_done = p_done;
+            }
+        }
+    }
+    if !skip_tier0 {
+        let (v1, sols1, _, ex1, p_done1) = solve_pcb_internal_mode_ex(
+            ctx,
+            necro_move,
+            spawns,
+            false,
+            false,
+            EmitMode::WitnessNoMoves,
+        );
+        pcb_feas_cache_insert_full(
+            ctx.ctx_id,
+            necro_move,
+            spawns,
+            false,
+            v1,
+            ex1,
+            p_done1,
+            v1 == PcbFeasVerdict::Feasible,
+        );
+        match v1 {
+            PcbFeasVerdict::Feasible => {
+                if let Some((real, plan, _)) = sols1.first() {
+                    let wit =
+                        build_fast_witness_from_plan(ctx, necro_move, spawns, real, plan, false);
+                    if let Some(fa) = PcbFastAccept::from_witness(&wit) {
+                        pcb_fast_cache_insert(ctx, necro_move, spawns, fa);
+                    }
+                    return (PcbFeasVerdict::Feasible, wit);
+                }
+                return (PcbFeasVerdict::Feasible, empty_wit);
+            }
+            PcbFeasVerdict::Infeasible => return (PcbFeasVerdict::Infeasible, empty_wit),
+            PcbFeasVerdict::Capped if ex1 >= 1 => return (PcbFeasVerdict::Capped, empty_wit),
+            PcbFeasVerdict::Capped => {
+                cached_portal_done = p_done1;
+            }
+        }
+    }
+    #[cfg(test)]
+    PCB_UNCAPPED_REPROBES.with(|c| c.set(c.get() + 1));
+    let (v2, sols2, _, ex2, p_done2) = solve_pcb_internal_mode_depth_ex(
+        ctx,
+        necro_move,
+        spawns,
+        false,
+        false,
+        EmitMode::WitnessNoMoves,
+        1,
+        LAZY_ESCALATE_PIN_BUDGET,
+        0,
+        cached_portal_done,
+    );
+    let level = ex2.max(1);
+    pcb_feas_cache_insert_full(
+        ctx.ctx_id,
+        necro_move,
+        spawns,
+        false,
+        v2,
+        level,
+        cached_portal_done | p_done2,
+        v2 == PcbFeasVerdict::Feasible,
+    );
+    if let Some((real, plan, _)) = sols2.first() {
+        let wit = build_fast_witness_from_plan(ctx, necro_move, spawns, real, plan, false);
+        if let Some(fa) = PcbFastAccept::from_witness(&wit) {
+            pcb_fast_cache_insert(ctx, necro_move, spawns, fa);
+        }
+        return (PcbFeasVerdict::Feasible, wit);
+    }
+    (v2, empty_wit)
 }
 
 pub fn pcb_partial_witness(
@@ -11906,7 +12108,16 @@ pub fn pcb_witness_completion_steps(
         || skip_bb == 0
     {
         let level = if tier2_exhausted { 2 } else { 1 };
-        pcb_feas_cache_insert_verified(ctx.ctx_id, necro_move, spawns, false, verdict, level);
+        pcb_feas_cache_insert_full(
+            ctx.ctx_id,
+            necro_move,
+            spawns,
+            false,
+            verdict,
+            level,
+            false,
+            verdict == PcbFeasVerdict::Feasible && skip_bb == 0,
+        );
     }
     let Some((real, plan, _)) = sols.first() else {
         return match verdict {
@@ -12001,7 +12212,7 @@ pub fn pcb_feasible_tri(
         EmitMode::FeasibleOnly,
     );
     let level = if is_complete { 0 } else { exhausted_level };
-    pcb_feas_cache_insert_verified_ex(
+    pcb_feas_cache_insert_full(
         ctx.ctx_id,
         necro_move,
         spawns,
@@ -12009,6 +12220,7 @@ pub fn pcb_feasible_tri(
         verdict,
         level,
         portal_done,
+        !is_complete && verdict == PcbFeasVerdict::Feasible,
     );
     verdict
 }
@@ -12055,7 +12267,7 @@ pub fn pcb_feasible_uncapped_tri(
         );
         cached_portal_done |= portal_done;
         if v1 != PcbFeasVerdict::Capped || exhausted_level >= 2 {
-            pcb_feas_cache_insert_verified_ex(
+            pcb_feas_cache_insert_full(
                 ctx.ctx_id,
                 necro_move,
                 spawns,
@@ -12063,10 +12275,11 @@ pub fn pcb_feasible_uncapped_tri(
                 v1,
                 2,
                 cached_portal_done,
+                v1 == PcbFeasVerdict::Feasible,
             );
             return v1;
         }
-        pcb_feas_cache_insert_verified_ex(
+        pcb_feas_cache_insert_full(
             ctx.ctx_id,
             necro_move,
             spawns,
@@ -12074,6 +12287,7 @@ pub fn pcb_feasible_uncapped_tri(
             v1,
             1,
             cached_portal_done,
+            false,
         );
     }
     let (verdict, _, _, _, portal_done) = solve_pcb_internal_mode_depth_ex(
@@ -12088,7 +12302,7 @@ pub fn pcb_feasible_uncapped_tri(
         0,
         cached_portal_done,
     );
-    pcb_feas_cache_insert_verified_ex(
+    pcb_feas_cache_insert_full(
         ctx.ctx_id,
         necro_move,
         spawns,
@@ -12096,6 +12310,7 @@ pub fn pcb_feasible_uncapped_tri(
         verdict,
         2,
         cached_portal_done | portal_done,
+        false,
     );
     verdict
 }
@@ -12474,11 +12689,13 @@ mod tests {
         pcb_enumerate_pareto, pcb_fast_cache_accepts_spawn, pcb_fast_cache_lookup,
         pcb_feas_cache_insert, pcb_feas_cache_insert_verified, pcb_feasible,
         pcb_feasible_cached_lookup, pcb_feasible_cached_lookup_ext,
-        pcb_feasible_cached_lookup_full,
+        pcb_feasible_cached_lookup_full, pcb_feasible_cached_lookup_raw,
         pcb_feasible_complete_checked, pcb_feasible_complete_checked_with_witness, pcb_feasible_tri,
         pcb_feasible_uncapped, pcb_feasible_uncapped_tri, pcb_filter_parent_union_reachable,
-        pcb_partial_witness, pcb_partial_witness_escalated, pcb_partial_witness_tri,
+        pcb_partial_witness, pcb_partial_witness_escalated, pcb_partial_witness_lazy_tier1,
+        pcb_partial_witness_tri,
         pcb_realize_to_moves, pcb_witness_completion_steps, prune_pareto,
+        insert_pcb_feas_cache_tier2_only_for_test,
         set_pcb_feas_cache_enabled, set_pcb_union_precheck_enabled, set_type_sol_cache_enabled,
         solve_pcb_internal, solve_pcb_internal_counted, solve_pcb_internal_mode_depth,
         take_pcb_feas_cache_hits,
@@ -17915,41 +18132,39 @@ mod tests {
             let _ = take_pcb_uncapped_reprobes();
 
             let t0 = Instant::now();
-            let mut n_t0_feas = 0usize;
-            let mut n_t0_infeas = 0usize;
-            let mut n_t0_cap = 0usize;
-            let mut n_t1_feas = 0usize;
-            let mut n_t1_infeas = 0usize;
-            let mut n_t1_cap = 0usize;
-            let mut n_t2_feas = 0usize;
+            let mut n_feas = 0usize;
+            let mut n_infeas = 0usize;
+            let mut n_cap = 0usize;
             for sp in &probes {
-                let (v1, _) = pcb_partial_witness_tri(&ctx, NO_MOVE, sp);
-                match v1 {
-                    PcbFeasVerdict::Feasible => n_t0_feas += 1,
-                    PcbFeasVerdict::Infeasible => n_t0_infeas += 1,
-                    PcbFeasVerdict::Capped => {
-                        n_t0_cap += 1;
-                        let (v2, _) = pcb_partial_witness_escalated(&ctx, NO_MOVE, sp);
-                        match v2 {
-                            PcbFeasVerdict::Feasible => n_t1_feas += 1,
-                            PcbFeasVerdict::Infeasible => n_t1_infeas += 1,
-                            PcbFeasVerdict::Capped => {
-                                n_t1_cap += 1;
-                                if pcb_feasible_uncapped(&ctx, NO_MOVE, sp) {
-                                    n_t2_feas += 1;
-                                }
-                            }
-                        }
-                    }
+                match pcb_partial_witness_lazy_tier1(&ctx, NO_MOVE, sp).0 {
+                    PcbFeasVerdict::Feasible => n_feas += 1,
+                    PcbFeasVerdict::Infeasible => n_infeas += 1,
+                    PcbFeasVerdict::Capped => n_cap += 1,
                 }
             }
             let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let reprobes = take_pcb_uncapped_reprobes();
+            let _ = take_pcb_feas_cache_hits();
+            let t_warm = Instant::now();
+            for sp in &probes {
+                let _ = pcb_partial_witness_lazy_tier1(&ctx, NO_MOVE, sp);
+            }
+            let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+            let warm_reprobes = take_pcb_uncapped_reprobes();
+            let warm_hits = take_pcb_feas_cache_hits();
+            assert_eq!(
+                warm_reprobes, 0,
+                "warm repeat pass on has_portal={has_portal} must hit 100% in O(1) with 0 reprobes"
+            );
+            assert_eq!(
+                warm_hits,
+                probes.len() as u64,
+                "warm repeat pass on has_portal={has_portal} must hit PCB_FEAS_CACHE on every probe"
+            );
             eprintln!(
-                "[w20_storm_bench has_portal={has_portal}] 120 lazy kids (full t0->t1->t2 chain): \
-                 {dt_ms:.2}ms t0=(feas={n_t0_feas},infeas={n_t0_infeas},cap={n_t0_cap}) \
-                 t1=(feas={n_t1_feas},infeas={n_t1_infeas},cap={n_t1_cap}) t2_f={n_t2_feas} \
-                 reprobes={reprobes}"
+                "[w20_storm_bench has_portal={has_portal}] 120 lazy kids (lazy_tier1 t0->t1): \
+                 {dt_ms:.2}ms (warm={warm_ms:.2}ms, hits={warm_hits}/120) \
+                 res=(feas={n_feas},infeas={n_infeas},cap={n_cap}) reprobes={reprobes}"
             );
             // Verify 0 false Infeasible refutes against Tier-2 uncapped!
             for sp in &probes {
@@ -18024,41 +18239,208 @@ mod tests {
         clear_type_sol_cache();
         let _ = take_pcb_uncapped_reprobes();
         let th0 = Instant::now();
-        let mut hf0 = 0usize;
-        let mut hi0 = 0usize;
-        let mut hc0 = 0usize;
-        let mut hf1 = 0usize;
-        let mut hi1 = 0usize;
-        let mut hc1 = 0usize;
-        let mut hf2 = 0usize;
+        let mut h_feas = 0usize;
+        let mut h_infeas = 0usize;
+        let mut h_cap = 0usize;
         for sp in &h_probes {
-            match pcb_partial_witness_tri(&ctx_h, NO_MOVE, sp).0 {
-                PcbFeasVerdict::Feasible => hf0 += 1,
-                PcbFeasVerdict::Infeasible => hi0 += 1,
-                PcbFeasVerdict::Capped => {
-                    hc0 += 1;
-                    match pcb_partial_witness_escalated(&ctx_h, NO_MOVE, sp).0 {
-                        PcbFeasVerdict::Feasible => hf1 += 1,
-                        PcbFeasVerdict::Infeasible => hi1 += 1,
-                        PcbFeasVerdict::Capped => {
-                            hc1 += 1;
-                            if pcb_feasible_uncapped(&ctx_h, NO_MOVE, sp) {
-                                hf2 += 1;
-                            }
-                        }
-                    }
-                }
+            match pcb_partial_witness_lazy_tier1(&ctx_h, NO_MOVE, sp).0 {
+                PcbFeasVerdict::Feasible => h_feas += 1,
+                PcbFeasVerdict::Infeasible => h_infeas += 1,
+                PcbFeasVerdict::Capped => h_cap += 1,
             }
         }
         let dth_ms = th0.elapsed().as_secs_f64() * 1000.0;
         let h_reprobes = take_pcb_uncapped_reprobes();
+        let _ = take_pcb_feas_cache_hits();
+        let th_warm = Instant::now();
+        for sp in &h_probes {
+            let _ = pcb_partial_witness_lazy_tier1(&ctx_h, NO_MOVE, sp);
+        }
+        let h_warm_ms = th_warm.elapsed().as_secs_f64() * 1000.0;
+        let h_warm_reprobes = take_pcb_uncapped_reprobes();
+        let h_warm_hits = take_pcb_feas_cache_hits();
+        assert_eq!(
+            h_warm_reprobes, 0,
+            "hard anchor storm warm repeat pass must incur 0 reprobes"
+        );
+        assert_eq!(
+            h_warm_hits,
+            h_probes.len() as u64,
+            "hard anchor storm warm repeat pass must hit PCB_FEAS_CACHE on all 120 probes"
+        );
         eprintln!(
-            "[w20_hard_anchor_storm] 120 kids: {dth_ms:.2}ms \
-             t0=(f={hf0},i={hi0},c={hc0}) t1=(f={hf1},i={hi1},c={hc1}) t2_f={hf2} reprobes={h_reprobes}"
+            "[w20_hard_anchor_storm] 120 kids (lazy_tier1 t0->t1): {dth_ms:.2}ms \
+             (warm={h_warm_ms:.2}ms, hits={h_warm_hits}/120) \
+             res=(f={h_feas},i={h_infeas},c={h_cap}) reprobes={h_reprobes}"
         );
         assert!(
             dth_ms < 250.0,
             "hard anchor-conflict 120-kid storm took {dth_ms:.2}ms (expected < 250ms)"
+        );
+    }
+
+    /// Wave-21 Cliff-#2 `tier1_feasible` cache-flag invariants:
+    /// 1. `Feasible { tier1_feasible: false }` (Tier-2-only / `complete_checked`) is treated as
+    ///    uncached by `pcb_partial_witness_lazy_tier1`, so lazy apply matches cold behavior:
+    ///    - If Tier-0/1 proves `Feasible`, `tier1_feasible` upgrades `false -> true`, repeat lazy
+    ///      apply hits in O(1) with `0` reprobes, and subsequent Tier-2 inserts NEVER downgrade
+    ///      `tier1_feasible` from `true` to `false`.
+    ///    - If Tier-0/1 returns `Capped`, lazy apply returns `Capped` (matching cold), while
+    ///      `PCB_FEAS_CACHE` preserves `Feasible { tier1_feasible: false }` for exact Tier-2 callers.
+    /// 2. `Capped { verified_level >= 1 }` hits in O(1) in `pcb_partial_witness_lazy_tier1` (`0` reprobes).
+    #[test]
+    fn w21_tier1_feasible_cache_invariance_and_no_downgrade() {
+        let mut s = make_full46_state(
+            FULL_46_SPELL_MASK,
+            4,
+            3,
+            &[
+                (SpellId::Reposition, 1),
+                (SpellId::Spawn, 1),
+                (SpellId::LesserSpawn, 1),
+                (SpellId::Farspawn, 1),
+                (SpellId::RaiseZombie, 1),
+            ],
+            3,
+        );
+        s.water = 0;
+        s.necros[0] = NECRO_MOUNTED;
+        s.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] = 2;
+        s.reinforcements[0][Unit::WARG.reinforcement_slot().unwrap()] = 1;
+        let n0 = idx(0, 0);
+        place(&mut s, 0, Unit::NECROMANCER, n0);
+        place(&mut s, 1, Unit::NECROMANCER, idx(9, 9));
+        for &(u, c) in &[
+            (Unit::WARG, idx(4, 4)),
+            (Unit::SKELETON, idx(1, 1)),
+            (Unit::SKELETON, idx(2, 1)),
+            (Unit::ZOMBIE, idx(1, 2)),
+            (Unit::ZOMBIE, idx(0, 2)),
+            (Unit::GHOST, idx(2, 2)),
+        ] {
+            place(&mut s, 0, u, c);
+        }
+        let ctx = PcbCtx::new(&s, &s, 0, false);
+
+        // (A) Tier-0/1 feasible board seeded as Tier-2-only (`tier1_feasible = false`):
+        //     must upgrade to `tier1_feasible = true` and NEVER downgrade back to `false`.
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        clear_type_sol_cache();
+        let mut sp_ok = [0u8; NUM_CELLS];
+        sp_ok[idx(1, 1) as usize] = Unit::SKELETON.0;
+        insert_pcb_feas_cache_tier2_only_for_test(&ctx, NO_MOVE, &sp_ok);
+        assert_eq!(
+            pcb_feasible_cached_lookup_raw(&ctx, NO_MOVE, &sp_ok, false),
+            Some((PcbFeasVerdict::Feasible, 2, true, false))
+        );
+        let (v_ok, wit_ok) = pcb_partial_witness_lazy_tier1(&ctx, NO_MOVE, &sp_ok);
+        assert_eq!(v_ok, PcbFeasVerdict::Feasible);
+        assert!(wit_ok.has_witness);
+        assert_eq!(
+            pcb_feasible_cached_lookup_raw(&ctx, NO_MOVE, &sp_ok, false),
+            Some((PcbFeasVerdict::Feasible, 2, true, true)),
+            "Tier-0/1 Feasible must upgrade tier1_feasible false -> true"
+        );
+        // Re-inserting Tier-2-only Feasible must NEVER downgrade `tier1_feasible`!
+        insert_pcb_feas_cache_tier2_only_for_test(&ctx, NO_MOVE, &sp_ok);
+        assert_eq!(
+            pcb_feasible_cached_lookup_raw(&ctx, NO_MOVE, &sp_ok, false),
+            Some((PcbFeasVerdict::Feasible, 2, true, true)),
+            "Tier-2 Feasible insert must NEVER downgrade tier1_feasible true -> false"
+        );
+        let _ = take_pcb_feas_cache_hits();
+        let _ = take_pcb_uncapped_reprobes();
+        assert_eq!(
+            pcb_partial_witness_lazy_tier1(&ctx, NO_MOVE, &sp_ok).0,
+            PcbFeasVerdict::Feasible
+        );
+        assert_eq!(take_pcb_uncapped_reprobes(), 0);
+        assert!(take_pcb_feas_cache_hits() >= 1);
+
+        // (B) Hard anchor-conflict board where cold Tier-0/1 returns `Capped`:
+        //     seeding Tier-2-only `Feasible { tier1_feasible: false }` must NOT fool lazy apply!
+        let mut base_cap = [0u8; NUM_CELLS];
+        base_cap[idx(1, 7) as usize] = Unit::ZOMBIE.0;
+        base_cap[idx(7, 1) as usize] = Unit::ZOMBIE.0;
+        let mut sp_cap_opt: Option<[u8; NUM_CELLS]> = None;
+        let mut rng_c = ChaCha8Rng::seed_from_u64(0x4242_CAFE_9999);
+        let c_types = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+        for _ in 0..120 {
+            let c = idx(rng_c.gen_range(0..=5), rng_c.gen_range(0..=5));
+            if base_cap[c as usize] != 0 || c == n0 {
+                continue;
+            }
+            let t = c_types[rng_c.gen_range(0..c_types.len())];
+            let mut sp = base_cap;
+            sp[c as usize] = t.0;
+            clear_pcb_feas_cache();
+            clear_pcb_fast_cache();
+            clear_type_sol_cache();
+            if pcb_partial_witness_lazy_tier1(&ctx, NO_MOVE, &sp).0 == PcbFeasVerdict::Capped {
+                sp_cap_opt = Some(sp);
+                break;
+            }
+        }
+        let sp_cap = sp_cap_opt.expect("expected at least one Tier-1 Capped hard anchor board");
+        // Repeat visit on cached `Capped { level >= 1 }` must hit in O(1) with 0 reprobes.
+        let _ = take_pcb_uncapped_reprobes();
+        assert_eq!(
+            pcb_partial_witness_lazy_tier1(&ctx, NO_MOVE, &sp_cap).0,
+            PcbFeasVerdict::Capped
+        );
+        assert_eq!(take_pcb_uncapped_reprobes(), 0);
+
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        clear_type_sol_cache();
+        insert_pcb_feas_cache_tier2_only_for_test(&ctx, NO_MOVE, &sp_cap);
+        assert_eq!(
+            pcb_partial_witness_lazy_tier1(&ctx, NO_MOVE, &sp_cap).0,
+            PcbFeasVerdict::Capped,
+            "lazy_tier1 must ignore Feasible{{tier1_feasible:false}} and match cold Capped"
+        );
+        // Exact Tier-2 callers must still see `Some(Feasible)` in `PCB_FEAS_CACHE`!
+        assert_eq!(
+            pcb_feasible_cached_lookup_raw(&ctx, NO_MOVE, &sp_cap, false),
+            Some((PcbFeasVerdict::Feasible, 2, true, false)),
+            "lazy_tier1 Capped must not overwrite Tier-2 Feasible entry for exact callers"
+        );
+
+        // (C) Real `pcb_feasible_complete_checked_with_witness` zero-spell 0-portal plan must
+        //     cache partial `is_complete == false` with `tier1_feasible == false` (never `true`),
+        //     and subsequent `pcb_partial_witness_lazy_tier1` upgrades it to `tier1_feasible == true`.
+        clear_pcb_feas_cache();
+        clear_pcb_fast_cache();
+        clear_type_sol_cache();
+        let nm_stay = offset_index(n0, n0).unwrap();
+        let mut sp_full = [0u8; NUM_CELLS];
+        for &(u, c) in &[
+            (Unit::WARG, idx(4, 4)),
+            (Unit::SKELETON, idx(1, 1)),
+            (Unit::SKELETON, idx(2, 1)),
+            (Unit::ZOMBIE, idx(1, 2)),
+            (Unit::ZOMBIE, idx(0, 2)),
+            (Unit::GHOST, idx(2, 2)),
+        ] {
+            sp_full[c as usize] = u.0;
+        }
+        let (done_ok, _) = pcb_feasible_complete_checked_with_witness(&s, &ctx, nm_stay, &sp_full);
+        assert!(done_ok);
+        assert_eq!(
+            pcb_feasible_cached_lookup_raw(&ctx, nm_stay, &sp_full, false),
+            Some((PcbFeasVerdict::Feasible, 0, false, false)),
+            "complete_checked partial seed must have tier1_feasible == false"
+        );
+        assert_eq!(
+            pcb_partial_witness_lazy_tier1(&ctx, nm_stay, &sp_full).0,
+            PcbFeasVerdict::Feasible
+        );
+        assert_eq!(
+            pcb_feasible_cached_lookup_raw(&ctx, nm_stay, &sp_full, false)
+                .map(|(v, _, _, t1)| (v, t1)),
+            Some((PcbFeasVerdict::Feasible, true)),
+            "lazy_tier1 must upgrade complete_checked partial seed to tier1_feasible == true"
         );
     }
 
