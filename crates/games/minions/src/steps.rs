@@ -8836,6 +8836,20 @@ impl StepState {
                             pcb_fast_cache_lookup(ctx, nm, &self.spec.spawns)
                                 .map(|fa| fa.to_witness());
                     } else {
+                        let fallback_uncapped_or_done = |st: &StepState| -> bool {
+                            if pcb_feasible_uncapped(ctx, nm, &st.spec.spawns) {
+                                return true;
+                            }
+                            st.post.as_deref().is_some_and(|post| {
+                                pcb_done_o1_plausible_spawns(ctx, nm, &st.spec.spawns)
+                                    && pcb_feasible_complete_checked(
+                                        post,
+                                        ctx,
+                                        nm,
+                                        &st.spec.spawns,
+                                    )
+                            })
+                        };
                         match pcb_feasible_cached_lookup(ctx, nm, &self.spec.spawns, false) {
                             Some(PcbFeasVerdict::Feasible) => {
                                 precomputed_pcb_witness =
@@ -8849,28 +8863,61 @@ impl StepState {
                             Some(PcbFeasVerdict::Capped) => {
                                 let (v2, wit2) =
                                     pcb_partial_witness_escalated(ctx, nm, &self.spec.spawns);
-                                if v2 != PcbFeasVerdict::Feasible || !wit2.has_witness {
-                                    self.invalid = true;
-                                    return;
+                                match v2 {
+                                    PcbFeasVerdict::Feasible => {
+                                        if wit2.has_witness {
+                                            precomputed_pcb_witness = Some(wit2);
+                                        }
+                                    }
+                                    PcbFeasVerdict::Infeasible => {
+                                        self.invalid = true;
+                                        return;
+                                    }
+                                    PcbFeasVerdict::Capped => {
+                                        if !fallback_uncapped_or_done(self) {
+                                            self.invalid = true;
+                                            return;
+                                        }
+                                    }
                                 }
-                                precomputed_pcb_witness = Some(wit2);
                             }
                             None => {
                                 let (v1, wit1) =
                                     pcb_partial_witness_tri(ctx, nm, &self.spec.spawns);
-                                if v1 == PcbFeasVerdict::Feasible && wit1.has_witness {
-                                    precomputed_pcb_witness = Some(wit1);
-                                } else if v1 == PcbFeasVerdict::Capped {
-                                    let (v2, wit2) =
-                                        pcb_partial_witness_escalated(ctx, nm, &self.spec.spawns);
-                                    if v2 != PcbFeasVerdict::Feasible || !wit2.has_witness {
+                                match v1 {
+                                    PcbFeasVerdict::Feasible => {
+                                        if wit1.has_witness {
+                                            precomputed_pcb_witness = Some(wit1);
+                                        }
+                                    }
+                                    PcbFeasVerdict::Infeasible => {
                                         self.invalid = true;
                                         return;
                                     }
-                                    precomputed_pcb_witness = Some(wit2);
-                                } else {
-                                    self.invalid = true;
-                                    return;
+                                    PcbFeasVerdict::Capped => {
+                                        let (v2, wit2) = pcb_partial_witness_escalated(
+                                            ctx,
+                                            nm,
+                                            &self.spec.spawns,
+                                        );
+                                        match v2 {
+                                            PcbFeasVerdict::Feasible => {
+                                                if wit2.has_witness {
+                                                    precomputed_pcb_witness = Some(wit2);
+                                                }
+                                            }
+                                            PcbFeasVerdict::Infeasible => {
+                                                self.invalid = true;
+                                                return;
+                                            }
+                                            PcbFeasVerdict::Capped => {
+                                                if !fallback_uncapped_or_done(self) {
+                                                    self.invalid = true;
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -13585,6 +13632,13 @@ const PCB_CTX_STATIC_SLOTS: usize = 32;
 thread_local! {
     static PCB_CTX_STATIC_CACHE: RefCell<[PcbCtxStatic; PCB_CTX_STATIC_SLOTS]> =
         const { RefCell::new([PcbCtxStatic::EMPTY; PCB_CTX_STATIC_SLOTS]) };
+}
+
+#[cfg(test)]
+pub(crate) fn clear_pcb_ctx_static_cache() {
+    PCB_CTX_STATIC_CACHE.with(|cell| {
+        cell.borrow_mut().fill(PcbCtxStatic::EMPTY);
+    });
 }
 
 #[inline]
@@ -27505,7 +27559,8 @@ mod spells_wave3456_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        attack_part_exile, can_possibly_kill_necro_spells, clear_pcb_done_memo, combat_check_exile,
+        attack_part_exile, can_possibly_kill_necro_spells, clear_pcb_ctx_static_cache,
+        clear_pcb_done_memo, combat_check_exile,
         combat_core_masks, decide_with_terrain_cached, dp_decide_log, dp_realize_outcome_bounded,
         exact_cache_has, exact_cache_put, exact_complete_exile, extract_combat_plan_spends,
         has_spell_combat_assist, is_pending, is_zero_spell_witness, known_realizable_status,
@@ -27528,10 +27583,12 @@ mod spells_wave3456_tests {
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::map::{idx, NO_CELL, NUM_CELLS};
     use crate::pcb::{
-        clear_pcb_fast_cache, clear_pcb_feas_cache, insert_pcb_feas_cache_for_test,
-        pcb_fast_cache_insert, pcb_feasible, pcb_feasible_cached_lookup,
-        pcb_feasible_complete_checked, take_pcb_feas_tri_calls, take_pcb_parent_filter_stats,
-        take_pcb_uncapped_reprobes, PcbCtx, PcbFeasVerdict, CAT3_RETREAT,
+        clear_pcb_fast_cache, clear_pcb_feas_cache, clear_type_sol_cache,
+        insert_pcb_feas_cache_for_test, pcb_enumerate_pareto, pcb_fast_cache_insert, pcb_feasible,
+        pcb_feasible_cached_lookup, pcb_feasible_complete_checked, pcb_feasible_uncapped_tri,
+        pcb_partial_witness_escalated, pcb_partial_witness_tri, take_pcb_feas_tri_calls,
+        take_pcb_parent_filter_stats, take_pcb_uncapped_reprobes, PcbCtx, PcbFeasVerdict,
+        CAT3_RETREAT,
     };
     use crate::sat::{
         build_combat_spell_plan, clear_sat_lru_caches, enumerate_combat_pareto, sat_solver_builds,
@@ -32941,5 +32998,246 @@ mod spells_wave3456_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w20_settle_and_pcb_options_cold_vs_warm_cache_invariance_120() {
+        struct LazyGuard(Option<bool>);
+        impl Drop for LazyGuard {
+            fn drop(&mut self) {
+                set_lazy_witness_test_override(self.0);
+            }
+        }
+        let _lg = LazyGuard(set_lazy_witness_test_override(Some(true)));
+
+        let clear_all_pcb_caches = || {
+            clear_pcb_feas_cache();
+            clear_pcb_fast_cache();
+            clear_type_sol_cache();
+            clear_pcb_done_memo();
+            clear_pcb_ctx_static_cache();
+        };
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x2026_C4C4_1200);
+        let spell_pool = [
+            SpellId::Reposition,
+            SpellId::Portal,
+            SpellId::Retreat,
+            SpellId::Spawn,
+            SpellId::LesserSpawn,
+            SpellId::Farspawn,
+            SpellId::RaiseZombie,
+        ];
+        let unit_pool = [Unit::ZOMBIE, Unit::SKELETON, Unit::WARG, Unit::GHOST];
+        let necros = [NECRO_BASIC, NECRO_MOUNTED, NECRO_FLURRY];
+
+        let mut states_checked = 0usize;
+        let mut transitions_checked = 0usize;
+        let mut divergences: Vec<String> = Vec::new();
+
+        for trial in 0..160u32 {
+            let mut hand: Vec<SpellId> = Vec::new();
+            for &sp in &spell_pool {
+                let p = if sp == SpellId::Portal { 0.45 } else { 0.40 };
+                if rng.gen_bool(p) {
+                    hand.push(sp);
+                    if rng.gen_bool(0.25) {
+                        hand.push(sp);
+                    }
+                }
+            }
+            let mana = rng.gen_range(0..=5i8);
+            let money = rng.gen_range(0..=6u16);
+            let mut s = full46_board(mana, money, &hand, rng.gen_bool(0.1));
+            s.necros[0] = necros[rng.gen_range(0..necros.len())];
+            let old_n0 = idx(0, 0);
+            s.cells[old_n0 as usize] = 0;
+            let n0 = idx(rng.gen_range(0..=3), rng.gen_range(0..=3));
+            s.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            let mut used = bit(n0) | bit(idx(4, 4));
+            let n_units = rng.gen_range(1..=6usize);
+            for _ in 0..n_units {
+                let c = idx(rng.gen_range(0..=6), rng.gen_range(0..=6));
+                if has(used, c) {
+                    continue;
+                }
+                let u = unit_pool[rng.gen_range(0..unit_pool.len())];
+                s.cells[c as usize] = encode_cell(0, u);
+                used |= bit(c);
+            }
+            if rng.gen_bool(0.5) {
+                s.reinforcements[0][Unit::ZOMBIE.reinforcement_slot().unwrap()] =
+                    rng.gen_range(0..=2);
+                s.reinforcements[0][Unit::SKELETON.reinforcement_slot().unwrap()] =
+                    rng.gen_range(0..=1);
+            }
+
+            clear_all_pcb_caches();
+            let mut st = stay_all_to_joint(&s, 10_000 + u64::from(trial));
+            st.allow_exile = rng.gen_bool(0.4);
+            if st.stage == Stage::CombatSpells {
+                st = st.spell_child(CS_DONE_CHOICE, 0);
+            }
+            if st.invalid || st.stage != Stage::PostCombatBoard {
+                continue;
+            }
+
+            let mut cur = st;
+            for depth in 0..4usize {
+                if cur.invalid || cur.stage != Stage::PostCombatBoard {
+                    break;
+                }
+                states_checked += 1;
+
+                let exact_opts = cur.spell_options();
+                let lazy_opts = cur.spell_options_lazy();
+                if let (Some(post), Some(ctx)) = (cur.post.as_deref(), cur.pcb_ctx.as_deref()) {
+                    let _ = pcb_enumerate_pareto(post, ctx, cur.pcb_necro_move(), &cur.spec.spawns);
+                }
+
+                // 1. Direct `pcb_options_mode_with_witness` cold vs warm settle-decision invariance!
+                if let (Some(post), Some(ctx)) = (cur.post.as_deref(), cur.pcb_ctx.as_deref()) {
+                    let (w_opts, _, w_more) =
+                        cur.pcb_options_mode_with_witness(post, ctx, 2, false, true, None);
+                    clear_all_pcb_caches();
+                    let (c_opts, _, c_more) =
+                        cur.pcb_options_mode_with_witness(post, ctx, 2, false, true, None);
+                    let w_auto = w_opts.len() == 1 && !w_more;
+                    let c_auto = c_opts.len() == 1 && !c_more;
+                    if w_opts.is_empty() != c_opts.is_empty()
+                        || w_auto != c_auto
+                        || (w_auto && w_opts[0] != c_opts[0])
+                    {
+                        divergences.push(format!(
+                            "trial={trial} depth={depth} settle-decision: warm=(len={},more={},first={:?}) cold=(len={},more={},first={:?})",
+                            w_opts.len(),
+                            w_more,
+                            w_opts.first(),
+                            c_opts.len(),
+                            c_more,
+                            c_opts.first(),
+                        ));
+                    }
+                    let _ = cur.spell_options();
+                }
+
+                // 2. Sampled exact + lazy-only transitions: warm (with `pcb_fast` + warm caches)
+                //    vs cold (all TLS caches cleared + `pcb_fast = None` like fresh Rooted T2).
+                let mut sample_opts: Vec<(u8, u8)> = Vec::new();
+                for &o in exact_opts.iter().take(4) {
+                    sample_opts.push(o);
+                }
+                for &o in &lazy_opts {
+                    if !sample_opts.contains(&o) {
+                        sample_opts.push(o);
+                        if sample_opts.len() >= 6 {
+                            break;
+                        }
+                    }
+                }
+                for &(ch, cell) in &sample_opts {
+                    transitions_checked += 1;
+                    let warm = cur.spell_child_pooled(ch, cell);
+                    clear_all_pcb_caches();
+                    let mut p_cold = cur.clone();
+                    p_cold.pcb_fast = None;
+                    let cold = p_cold.spell_child_pooled(ch, cell);
+
+                    if warm.invalid != cold.invalid
+                        || (!warm.invalid
+                            && (warm.stage != cold.stage
+                                || warm.spec.moves != cold.spec.moves
+                                || warm.spec.spawns != cold.spec.spawns))
+                    {
+                        let warm_fast = cur.is_fast_accepted_pcb_option(
+                            ch,
+                            cell,
+                            cur.pcb_fast.as_deref(),
+                        );
+                        let has_portal = cur
+                            .pcb_ctx
+                            .as_deref()
+                            .is_some_and(|c| c.budget.c_portal > 0 && c.budget.phi_budget > 0);
+                        let diag = if let Some(ctx) = cur.pcb_ctx.as_deref() {
+                            clear_all_pcb_caches();
+                            let mut sp2 = cur.spec.spawns;
+                            let mut nm2 = cur.pcb_necro_move();
+                            if (1..NUM_UNITS as u8).contains(&ch) {
+                                sp2[cell as usize] = ch;
+                            } else if ch >= PCB_NECRO_BASE_CHOICE {
+                                nm2 = ch - PCB_NECRO_BASE_CHOICE;
+                            }
+                            let (v1, w1) = pcb_partial_witness_tri(ctx, nm2, &sp2);
+                            let (v2, w2) = pcb_partial_witness_escalated(ctx, nm2, &sp2);
+                            let vu = pcb_feasible_uncapped_tri(ctx, nm2, &sp2);
+                            let done_ok = cur.post.as_deref().is_some_and(|post| {
+                                pcb_feasible_complete_checked(post, ctx, nm2, &sp2)
+                            });
+                            clear_all_pcb_caches();
+                            let pareto_n = cur
+                                .post
+                                .as_deref()
+                                .map_or(0, |post| pcb_enumerate_pareto(post, ctx, nm2, &sp2).len());
+                            let fast_src = cur.pcb_fast.as_deref().is_some_and(|f| {
+                                f.accepts_spawn(ch, cell)
+                            });
+                            let cur_spawns: Vec<(usize, u8)> = cur
+                                .spec
+                                .spawns
+                                .iter()
+                                .enumerate()
+                                .filter(|&(_, &v)| v != 0)
+                                .map(|(i, &v)| (i, v))
+                                .collect();
+                            format!(
+                                " v1={v1:?}(w={}) v2={v2:?}(w={}) vu={vu:?} done={done_ok} pareto={pareto_n} from_cur_fast={fast_src} cur_sp={cur_spawns:?} budget={:?}",
+                                w1.has_witness, w2.has_witness, ctx.budget
+                            )
+                        } else {
+                            String::new()
+                        };
+                        divergences.push(format!(
+                            "trial={trial} depth={depth} opt=({ch},{cell}) has_portal={has_portal} warm_fast={warm_fast} in_exact={}: warm=(inv={},stage={:?},nm={}) cold=(inv={},stage={:?},nm={}){diag}",
+                            exact_opts.contains(&(ch, cell)),
+                            warm.invalid,
+                            warm.stage,
+                            warm.pcb_necro_move(),
+                            cold.invalid,
+                            cold.stage,
+                            cold.pcb_necro_move(),
+                        ));
+                    }
+                    let _ = cur.spell_options();
+                }
+
+                let non_done: Vec<(u8, u8)> = exact_opts
+                    .iter()
+                    .copied()
+                    .filter(|&(ch, _)| ch != PCB_DONE_CHOICE)
+                    .collect();
+                if non_done.is_empty() {
+                    break;
+                }
+                let (nch, ncell) = non_done[rng.gen_range(0..non_done.len())];
+                cur = (*cur.spell_child_pooled(nch, ncell)).clone();
+            }
+        }
+        eprintln!(
+            "[w20_cache_invariance_120] states={states_checked} transitions={transitions_checked} divergences={}",
+            divergences.len()
+        );
+        for d in divergences.iter().take(12) {
+            eprintln!("  DIVERGENCE: {d}");
+        }
+        assert!(
+            states_checked >= 120,
+            "expected >= 120 PCB states checked, got {states_checked}"
+        );
+        assert!(
+            divergences.is_empty(),
+            "found {} cold-vs-warm PCB settle/child divergences (first: {:?})",
+            divergences.len(),
+            divergences.first()
+        );
     }
 }
