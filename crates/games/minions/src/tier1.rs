@@ -1674,6 +1674,10 @@ pub struct T1Stats {
     pub shared_pub: u64,
     pub shared_inj: u64,
     pub shared_rej: u64,
+    /// Interior lattices dropped (`nd.lattice = None`) on exhausted (`widen_done`)
+    /// and cold low-visit (`n <= 8`) interior nodes under spell search.
+    pub interior_lat_dropped_exhausted: u64,
+    pub interior_lat_dropped_cold: u64,
     /// Net calls made by `run_until`, their rows (tier-2 expansions; tier-1
     /// values of sinks and nodes) and the time inside them.
     pub eval_calls: u64,
@@ -5641,18 +5645,73 @@ impl Tier1 {
         };
         buf.extend_from_slice(path);
         self.recent.push_back((buf, root_v));
-        if g >= self.last_compact_at.saturating_add(64) {
+        let sweep_interval = if self.nodes[0].state.base.spells_enabled {
+            32
+        } else {
+            64
+        };
+        if g >= self.last_compact_at.saturating_add(sweep_interval) {
             self.sweep_cold_interior_lattices(g);
         }
     }
 
-    /// Compact cold interior lattices (`t != 0`) that have had no visits for at least
-    /// `64 + 4 * nd.n` (capped at `256`) root visits and have zero in-flight visits or widenings.
-    /// When `params.keep_tree_protect_top > 0`, exempt the top-K root children by visit count
-    /// (`nd.n`) so `reroot(pick)` inherits warm caches.
+    /// Whether interior node `t` holds parked candidates or sink-keyed entries in `deep_core_pools`.
+    #[inline]
+    fn has_active_deep_core_pool(&self, t: u32) -> bool {
+        self.deep_core_pools.get(&t).is_some_and(|p| {
+            !p.sinks.is_empty()
+                || !p.pos.is_empty()
+                || p.by_core.values().any(|v| !v.is_empty())
+        })
+    }
+
+    /// Drop interior node `t`'s `Lattice` (`t > 0`) and clear stale parent-lattice sink/prefix
+    /// references on its children and `ChildCache`. Caller must ensure `widening == 0 && inflight == 0`.
+    fn drop_interior_lattice(&mut self, t: u32) {
+        if t == 0 {
+            return;
+        }
+        if self.nodes[t as usize].cache.is_some() {
+            self.materialize_lazy_parent(t);
+        }
+        let old = self.nodes[t as usize].lattice.take();
+        if self.params.ts_cdf.is_some() && self.nodes[t as usize].trunk.is_none() {
+            self.nodes[t as usize].trunk = old.and_then(|mut l| l.trunk.take());
+        }
+        self.nodes[t as usize].cache = None;
+        self.nodes[t as usize].compacted = false;
+        let n_kids = self.nodes[t as usize].children.len();
+        for i in 0..n_kids {
+            let c = self.nodes[t as usize].children[i];
+            let cn = &mut self.nodes[c as usize];
+            cn.sink = NONE;
+            cn.prefix = [NONE; 3];
+            cn.pm_contrib = (0.0, 0.0);
+        }
+    }
+
+    /// Drop or compact cold/exhausted interior lattices (`t != 0`) that have zero in-flight
+    /// visits or widenings.
+    ///
+    /// Under spell games (`spells_enabled`, where `--keep-tree` never reroots and interior
+    /// `latgen` energy groups are never emitted) with `!t2_feedback` and no active
+    /// `deep_core_pools[t]`:
+    /// - **Rule A (exhausted):** if `nd.widen_done`, drop `nd.lattice = None` immediately.
+    /// - **Rule B (cold low-visit):** if `nd.n <= 8` and idle `>= 32 + 2 * nd.n`, drop
+    ///   `nd.lattice = None` (`ensure_node_lattice` reconstructs & re-seeds `taken_pos` on revisit).
+    ///
+    /// Remaining interior lattices (including non-spell games) fall back to `compact_cold()`
+    /// after `min(256, 64 + 4 * nd.n)` idle visits (exempting top-K root children when
+    /// `params.keep_tree_protect_top > 0` on non-spell games).
     fn sweep_cold_interior_lattices(&mut self, now: u32) {
         self.last_compact_at = now;
-        let protect_k = self.params.keep_tree_protect_top;
+        let is_spells = self.nodes[0].state.base.spells_enabled;
+        let can_drop_interior = is_spells && !self.params.t2_feedback;
+        let protect_k = if is_spells {
+            0
+        } else {
+            self.params.keep_tree_protect_top
+        };
         let mut protected: Vec<u32> = Vec::new();
         if protect_k > 0 && !self.nodes[0].children.is_empty() {
             let mut kids: Vec<(u32, u32)> = self.nodes[0]
@@ -5669,16 +5728,49 @@ impl Tier1 {
             protected.extend(kids.into_iter().map(|(_, c)| c));
             protected.sort_unstable();
         }
-        for (idx, nd) in self.nodes.iter_mut().enumerate().skip(1) {
-            if !protected.is_empty() && protected.binary_search(&(idx as u32)).is_ok() {
+        for idx in 1..self.nodes.len() {
+            let t = idx as u32;
+            if self.nodes[idx].lattice.is_none() {
                 continue;
             }
-            if !nd.compacted && nd.widening == 0 && nd.inflight == 0 {
-                let cooldown = 64u32.saturating_add(nd.n.saturating_mul(4)).min(256);
-                if now.saturating_sub(nd.last_visit) >= cooldown {
-                    if let Some(l) = nd.lattice.as_mut() {
+            if !protected.is_empty() && protected.binary_search(&t).is_ok() {
+                continue;
+            }
+            let (widening, inflight, widen_done, n, last_visit, compacted) = {
+                let nd = &self.nodes[idx];
+                (
+                    nd.widening,
+                    nd.inflight,
+                    nd.widen_done,
+                    nd.n,
+                    nd.last_visit,
+                    nd.compacted,
+                )
+            };
+            if widening != 0 || inflight != 0 {
+                continue;
+            }
+            if can_drop_interior && !self.has_active_deep_core_pool(t) {
+                if widen_done {
+                    self.drop_interior_lattice(t);
+                    self.stats.interior_lat_dropped_exhausted += 1;
+                    continue;
+                }
+                if n <= 8 {
+                    let drop_cooldown = 32u32.saturating_add(n.saturating_mul(2));
+                    if now.saturating_sub(last_visit) >= drop_cooldown {
+                        self.drop_interior_lattice(t);
+                        self.stats.interior_lat_dropped_cold += 1;
+                        continue;
+                    }
+                }
+            }
+            if !compacted {
+                let cooldown = 64u32.saturating_add(n.saturating_mul(4)).min(256);
+                if now.saturating_sub(last_visit) >= cooldown {
+                    if let Some(l) = self.nodes[idx].lattice.as_mut() {
                         l.compact_cold();
-                        nd.compacted = true;
+                        self.nodes[idx].compacted = true;
                     }
                 }
             }
@@ -6884,7 +6976,13 @@ impl Tier1 {
     }
 
     /// Check whether `sink` or post-turn state `to` is already present in `CorePool` at `t`.
-    fn core_pool_contains_at(&self, t: u32, sink: u32, to: &StepState, pk: (u128, bool)) -> bool {
+    fn core_pool_contains_at(
+        &mut self,
+        t: u32,
+        sink: u32,
+        to: &StepState,
+        pk: (u128, bool),
+    ) -> bool {
         let Some(pool) = self.core_pool_ref(t) else {
             return false;
         };
@@ -6894,37 +6992,42 @@ impl Tier1 {
         let Some(&hit_sink) = pool.pos.get(&pk) else {
             return false;
         };
-        let l = self.lattice(t);
-        let hit_st = l.nodes[hit_sink as usize].state();
+        self.lattice_mut(t).ensure_state(hit_sink);
         let ply_dedup = self.params.ply_dedup;
-        if hit_st.flipped == to.flipped
-            && if ply_dedup {
-                hit_st.base.state.same_position(&to.base.state)
-            } else {
-                hit_st.base.state == to.base.state
-            }
-        {
+        let hit_same = {
+            let hit_st = self.lattice(t).nodes[hit_sink as usize].state();
+            hit_st.flipped == to.flipped
+                && if ply_dedup {
+                    hit_st.base.state.same_position(&to.base.state)
+                } else {
+                    hit_st.base.state == to.base.state
+                }
+        };
+        if hit_same {
             return true;
         }
-        for cands in pool.by_core.values() {
-            for cand in cands {
-                let cs = l.nodes[cand.sink as usize].state();
-                if cs.flipped == to.flipped
-                    && if ply_dedup {
-                        cs.base.state.same_position(&to.base.state)
-                    } else {
-                        cs.base.state == to.base.state
-                    }
-                {
-                    return true;
+        let cand_sinks: Vec<u32> = self
+            .core_pool_ref(t)
+            .map(|p| p.by_core.values().flatten().map(|c| c.sink).collect())
+            .unwrap_or_default();
+        for csink in cand_sinks {
+            self.lattice_mut(t).ensure_state(csink);
+            let cs = self.lattice(t).nodes[csink as usize].state();
+            if cs.flipped == to.flipped
+                && if ply_dedup {
+                    cs.base.state.same_position(&to.base.state)
+                } else {
+                    cs.base.state == to.base.state
                 }
+            {
+                return true;
             }
         }
         false
     }
 
     /// Check whether `sink` or post-turn state `to` is already present in root `CorePool`.
-    fn core_pool_contains(&self, sink: u32, to: &StepState, pk: (u128, bool)) -> bool {
+    fn core_pool_contains(&mut self, sink: u32, to: &StepState, pk: (u128, bool)) -> bool {
         self.core_pool_contains_at(0, sink, to, pk)
     }
 
@@ -7419,6 +7522,7 @@ impl Tier1 {
             }
             let mut stage1_items: Vec<(u32, (u128, bool))> = Vec::new();
             for sink in sinks {
+                self.lattice_mut(0).ensure_state(sink);
                 let (st_clone, val_opt, busy, energy, prefix, core) = {
                     let l = self.lattice(0);
                     let nd = &l.nodes[sink as usize];
@@ -7986,7 +8090,11 @@ impl Tier1 {
         };
         if let Some(cache) = self.nodes[wt as usize].cache.as_ref() {
             if cache.dedup_ready {
-                return cache.pos.get(&pk).is_some_and(|&c| same_st(c));
+                return match cache.pos.get(&pk) {
+                    None => false,
+                    Some(&c) if same_st(c) => true,
+                    Some(_) => self.nodes[wt as usize].children.iter().any(|&x| same_st(x)),
+                };
             }
         }
         self.nodes[wt as usize].children.iter().any(|&c| same_st(c))
@@ -8271,6 +8379,7 @@ impl Tier1 {
         take_sink: bool,
         origin: u8,
     ) -> Result<()> {
+        self.lattice_mut(wt).ensure_state(sink);
         self.maybe_publish_shared_opp_turn(wt, sink, value, core_key, fates_key);
         let c = self.add_child_with_pos(wt, sink, value, pos_key);
         vis.widened_root |= wt == 0;
@@ -8297,8 +8406,12 @@ impl Tier1 {
             self.backup_w(&p, f64::from(value), ww);
         }
         self.stats.visits += 1;
-        if take_sink && self.params.t2_take && self.lattice_mut(wt).take(sink)? {
-            self.nodes[wt as usize].widen_done = true;
+        if take_sink && self.params.t2_take {
+            if let Some(l) = self.nodes[wt as usize].lattice.as_mut() {
+                if l.take(sink)? {
+                    self.nodes[wt as usize].widen_done = true;
+                }
+            }
         }
         if self.root_inflight == 0 {
             self.flush_all_lazy();
@@ -9562,11 +9675,16 @@ impl Tier1 {
                             }
                         };
                         if fresh && self.core_pool_ref(wt).is_some() {
-                            let to = self.lattice(wt).nodes[sink as usize].state();
                             let pk = pos_key.unwrap_or_else(|| self.sink_pos_key(wt, sink));
                             pos_key = Some(pk);
-                            if self.core_pool_contains_at(wt, sink, to, pk) {
-                                fresh = false;
+                            let may_hit = self
+                                .core_pool_ref(wt)
+                                .is_some_and(|p| p.sinks.contains(&sink) || p.pos.contains_key(&pk));
+                            if may_hit {
+                                let to = self.lattice(wt).nodes[sink as usize].state().clone();
+                                if self.core_pool_contains_at(wt, sink, &to, pk) {
+                                    fresh = false;
+                                }
                             }
                         }
                         if widen_dump_on() {
@@ -9712,7 +9830,8 @@ impl Tier1 {
             let under_chance = t > 0
                 && self.params.cross_world_share
                 && self.nodes[nd.parent as usize].is_chance;
-            if !under_chance && nd.lattice.is_none() {
+            let defer_lat = under_chance || (t > 0 && self.nodes[0].state.base.spells_enabled);
+            if !defer_lat && !nd.widen_done && nd.lattice.is_none() {
                 self.ensure_node_lattice(t)?;
             }
             self.ensure_synthetic_candidates(t);
@@ -12910,11 +13029,14 @@ mod tests {
                 assert_eq!(nd.n, own + kids, "node {i}");
             }
             assert!((0.0..=1.0).contains(&nd.q()), "node {i} q {}", nd.q());
-            if i > 0 {
-                let p = &t.nodes[nd.parent as usize];
-                let st = &p.lattice.as_ref().unwrap().nodes[nd.sink as usize].state();
-                assert!(st.is_terminal() || st.flipped != p.state.flipped);
-            }
+        }
+        for i in 1..t.nodes.len() {
+            let parent = t.nodes[i].parent;
+            let sink = t.nodes[i].sink;
+            let p_flipped = t.nodes[parent as usize].state.flipped;
+            t.lattice_mut(parent).ensure_state(sink);
+            let st = t.lattice(parent).nodes[sink as usize].state();
+            assert!(st.is_terminal() || st.flipped != p_flipped);
         }
         assert!(t.nodes.iter().all(|n| n.widening == 0));
         // Discovery order: a node's children were found 1st..kth, one per
@@ -19759,9 +19881,9 @@ mod cross_world_share_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        realize_shared_opp_turn, shared_turn_key, spell_turn_required_cards, ExpandOut, ExpandReq,
-        Lattice, LatticeEval, Need, Need1, SharedOppTurn, T1Params, Tier1, ValueOut, Visit,
-        ORIGIN_SHARED,
+        realize_shared_opp_turn, shared_turn_key, spell_turn_required_cards, CorePoolCand,
+        CorePoolState, ExpandOut, ExpandReq, Lattice, LatticeEval, Need, Need1, SharedOppTurn,
+        T1Params, Tier1, ValueOut, Visit, NONE, ORIGIN_LATTICE, ORIGIN_SHARED,
     };
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::lattice::Cursor;
@@ -20585,5 +20707,363 @@ mod cross_world_share_tests {
             t1.should_inject_shared(w1),
             "after w_1 explores 1 own child, own_quota(1)=1 must allow shared injection"
         );
+    }
+
+    fn make_wave22_sweep_spell_state(seed: u64) -> MinionsState {
+        let mut base = MinionsState::with_map_and_bid(0, 0, 0).with_spells_wave6(seed);
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.water = 0;
+        base.side = 0;
+        base.phase = PHASE_ATTACK;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.money = [4, 4];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.reinforcements[0][0] = 1;
+        base.reinforcements[1][0] = 1;
+        base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[idx(1, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[idx(2, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[idx(8, 9) as usize] = encode_cell(1, Unit::ZOMBIE);
+        base.cells[idx(7, 9) as usize] = encode_cell(1, Unit::ZOMBIE);
+        base.prime_nw_hist();
+        base
+    }
+
+    #[test]
+    fn sweep_drops_exhausted_and_cold_interior_lattices_under_spells_and_protects_guards() {
+        let base = make_wave22_sweep_spell_state(0x2201_0001);
+        let worlds = base.sample_spell_worlds(4, 0x2201_0002);
+        assert_eq!(worlds.len(), 4);
+
+        let mut params = T1Params::default();
+        params.spells_det_k = 4;
+        params.cross_world_share = true;
+        params.backup_p = 16.0;
+        params.pw_c = 2.0;
+        params.pw_alpha = 0.5;
+        params.pw_c_deep = 3.0;
+        params.pw_alpha_deep = 0.5;
+        params.t2_take = true;
+        params.ply_dedup = true;
+        params.value_prior_tau = 100.0;
+        params.frac_visits = 2;
+
+        let mut t1 = Tier1::new(
+            StepState::begin(&base.with_spell_cold(&worlds[0]), 0x2201_0003),
+            params.clone(),
+        );
+        t1.set_root_spell_worlds(worlds.clone());
+        t1.run(&ConstEval, 48).unwrap();
+
+        let live_interior: Vec<u32> = (1..t1.nodes.len() as u32)
+            .filter(|&i| {
+                let nd = &t1.nodes[i as usize];
+                nd.lattice.is_some() && !nd.children.is_empty() && nd.terminal.is_none()
+            })
+            .collect();
+        assert!(
+            live_interior.len() >= 5,
+            "expected >= 5 live interior lattices with children, got {}",
+            live_interior.len()
+        );
+        let t_exh = live_interior[0];
+        let t_cold = live_interior[1];
+        let t_inflight = live_interior[2];
+        let t_widening = live_interior[3];
+        let t_pool = live_interior[4];
+
+        // Keep all other nodes warm and non-exhausted so we test each rule/guard precisely.
+        let base_now = 500u32;
+        for nd in t1.nodes.iter_mut() {
+            nd.last_visit = base_now;
+            nd.widen_done = false;
+            nd.widening = 0;
+            nd.inflight = 0;
+        }
+        // Root (`t == 0`): even if widen_done & stale, must NEVER be dropped.
+        t1.nodes[0].widen_done = true;
+        t1.nodes[0].last_visit = 0;
+
+        // Rule A: exhausted interior node (`widen_done == true`) drops immediately (idle == 0).
+        t1.nodes[t_exh as usize].widen_done = true;
+        t1.nodes[t_exh as usize].n = 25;
+        t1.nodes[t_exh as usize].last_visit = base_now;
+
+        // Rule B: cold low-visit interior node (`n == 4`, cooldown = 32 + 2*4 = 40).
+        t1.nodes[t_cold as usize].widen_done = false;
+        t1.nodes[t_cold as usize].n = 4;
+        t1.nodes[t_cold as usize].last_visit = base_now - 39;
+
+        // Guard 1: `inflight > 0` must NOT drop even when `widen_done == true`.
+        t1.nodes[t_inflight as usize].widen_done = true;
+        t1.nodes[t_inflight as usize].inflight = 1;
+
+        // Guard 2: `widening > 0` must NOT drop even when `widen_done == true`.
+        t1.nodes[t_widening as usize].widen_done = true;
+        t1.nodes[t_widening as usize].widening = 1;
+
+        // Guard 3: active `deep_core_pools[t]` must NOT drop even when `widen_done == true`.
+        t1.nodes[t_pool as usize].widen_done = true;
+        let mut pool = CorePoolState::new();
+        pool.sinks.insert(777);
+        pool.by_core.entry(1).or_default().push(CorePoolCand {
+            sink: 777,
+            v0: 0.5,
+            energy: None,
+            prefix: [NONE; 3],
+            core_key: 1,
+            fates_key: 1,
+            core_v2: None,
+            pos_key: (1, false),
+            from_widen: true,
+            origin: ORIGIN_LATTICE,
+        });
+        t1.deep_core_pools.insert(t_pool, pool);
+
+        let exh_before = t1.stats.interior_lat_dropped_exhausted;
+        let cold_before = t1.stats.interior_lat_dropped_cold;
+
+        // Sweep 1 at `base_now`: Rule A drops `t_exh`; `t_cold` is at idle=39 < 40 so stays live.
+        t1.sweep_cold_interior_lattices(base_now);
+        assert!(t1.nodes[0].lattice.is_some(), "root lattice must NEVER be dropped");
+        assert!(
+            t1.nodes[t_exh as usize].lattice.is_none(),
+            "Rule A must drop exhausted interior lattice {t_exh}"
+        );
+        assert_eq!(
+            t1.stats.interior_lat_dropped_exhausted,
+            exh_before + 1
+        );
+        for &c in &t1.nodes[t_exh as usize].children {
+            assert_eq!(t1.nodes[c as usize].sink, NONE);
+            assert_eq!(t1.nodes[c as usize].prefix, [NONE; 3]);
+        }
+        assert!(
+            t1.nodes[t_cold as usize].lattice.is_some(),
+            "Rule B must NOT drop before idle >= 32 + 2*n (39 < 40)"
+        );
+        assert!(t1.nodes[t_inflight as usize].lattice.is_some());
+        assert!(t1.nodes[t_widening as usize].lattice.is_some());
+        assert!(t1.nodes[t_pool as usize].lattice.is_some());
+
+        // Sweep 2 at `base_now + 1`: `t_cold` hits idle=40 >= 40 -> Rule B drops it!
+        t1.sweep_cold_interior_lattices(base_now + 1);
+        assert!(
+            t1.nodes[t_cold as usize].lattice.is_none(),
+            "Rule B must drop cold low-visit interior lattice {t_cold} at idle=40"
+        );
+        assert_eq!(t1.stats.interior_lat_dropped_cold, cold_before + 1);
+        for &c in &t1.nodes[t_cold as usize].children {
+            assert_eq!(t1.nodes[c as usize].sink, NONE);
+            assert_eq!(t1.nodes[c as usize].prefix, [NONE; 3]);
+        }
+        // Guards still hold.
+        assert!(t1.nodes[0].lattice.is_some());
+        assert!(t1.nodes[t_inflight as usize].lattice.is_some());
+        assert!(t1.nodes[t_widening as usize].lattice.is_some());
+        assert!(t1.nodes[t_pool as usize].lattice.is_some());
+
+        // Guard 4: `t2_feedback = true` must NOT drop exhausted or cold interior lattices.
+        t1.nodes[t_inflight as usize].inflight = 0;
+        t1.nodes[t_inflight as usize].last_visit = 0;
+        t1.params.t2_feedback = true;
+        t1.sweep_cold_interior_lattices(base_now + 500);
+        assert!(
+            t1.nodes[t_inflight as usize].lattice.is_some(),
+            "t2_feedback=true must protect interior lattice from dropping"
+        );
+        assert!(
+            t1.nodes[t_inflight as usize].compacted,
+            "t2_feedback=true falls back to compact_cold"
+        );
+
+        // Guard 5: revisiting an exhausted dropped spell interior node must NOT re-allocate its lattice.
+        t1.params.t2_feedback = false;
+        t1.nodes[0].widen_done = false;
+        t1.nodes[t_widening as usize].widening = 0;
+        t1.deep_core_pools.clear();
+        t1.run(&ConstEval, 16).unwrap();
+        assert!(
+            t1.nodes[t_exh as usize].lattice.is_none(),
+            "exhausted spell interior node must stay lattice=None on revisit"
+        );
+
+        // Guard 6: non-spell game (`spells_enabled == false`) with rerootable root children
+        // must NEVER drop interior lattices (only compact_cold + keep reroot intact).
+        let mut non_spell = MinionsState::with_map_and_bid(0, 0, 0);
+        non_spell.cells = [0; NUM_CELLS];
+        non_spell.pstate = [0; NUM_CELLS];
+        non_spell.water = 0;
+        non_spell.side = 0;
+        non_spell.phase = PHASE_ATTACK;
+        non_spell.turn = 4;
+        non_spell.spawn_locked = false;
+        non_spell.money = [4, 4];
+        non_spell.reinforcements = [[0; NUM_BUYABLE]; 2];
+        non_spell.reinforcements[0][0] = 1;
+        non_spell.reinforcements[1][0] = 1;
+        non_spell.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        non_spell.cells[idx(1, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
+        non_spell.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        non_spell.cells[idx(8, 9) as usize] = encode_cell(1, Unit::ZOMBIE);
+        non_spell.prime_nw_hist();
+        assert!(!non_spell.spells_enabled);
+
+        let mut ns_params = T1Params::default();
+        ns_params.pw_c = 2.0;
+        ns_params.pw_alpha = 0.5;
+        ns_params.pw_c_deep = 3.0;
+        ns_params.pw_alpha_deep = 0.5;
+        ns_params.t2_take = true;
+        ns_params.keep_tree_protect_top = 1;
+
+        let mut ns = Tier1::new(StepState::begin(&non_spell, 0x2201_0004), ns_params);
+        ns.run(&ConstEval, 32).unwrap();
+        let rc = ns.nodes[0]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| ns.nodes[c as usize].lattice.is_some())
+            .expect("non-spell root child with lattice");
+        for nd in ns.nodes.iter_mut().skip(1) {
+            nd.widen_done = true;
+            nd.n = 2;
+            nd.last_visit = 0;
+            nd.compacted = false;
+        }
+        ns.sweep_cold_interior_lattices(1000);
+        assert!(
+            ns.nodes[rc as usize].lattice.is_some(),
+            "non-spell rerootable root child must NEVER have its lattice dropped"
+        );
+        assert_eq!(ns.stats.interior_lat_dropped_exhausted, 0);
+        assert_eq!(ns.stats.interior_lat_dropped_cold, 0);
+        ns.reroot(rc);
+        assert!(ns.nodes[0].lattice.is_some());
+    }
+
+    #[test]
+    fn revisit_dropped_cold_interior_lattice_reconstructs_seeds_taken_pos_no_dups() {
+        let base = make_wave22_sweep_spell_state(0x2202_0001);
+        let worlds = base.sample_spell_worlds(4, 0x2202_0002);
+        assert_eq!(worlds.len(), 4);
+
+        let mut params = T1Params::default();
+        params.spells_det_k = 4;
+        params.cross_world_share = true;
+        params.backup_p = 16.0;
+        params.pw_c = 1.0;
+        params.pw_alpha = 0.0; // Focus root on 1 chance node so visits revisit its world children!
+        params.pw_c_deep = 4.0;
+        params.pw_alpha_deep = 0.5;
+        params.t2_take = true;
+        params.ply_dedup = true;
+        params.value_prior_tau = 100.0;
+        params.frac_visits = 2;
+        params.mutant_p = 0.5;
+        params.mutant_fast = true;
+        params.reuse_p = 0.25;
+
+        let mut t1 = Tier1::new(
+            StepState::begin(&base.with_spell_cold(&worlds[0]), 0x2202_0003),
+            params,
+        );
+        t1.set_root_spell_worlds(worlds);
+        t1.run(&ConstEval, 16).unwrap();
+
+        let cid = t1.nodes[0].children[0];
+        assert!(t1.nodes[cid as usize].is_chance);
+        let target = t1.nodes[cid as usize]
+            .children
+            .iter()
+            .copied()
+            .find(|&wk| {
+                let wn = &t1.nodes[wk as usize];
+                wn.lattice.is_some()
+                    && !wn.widen_done
+                    && wn.n <= 8
+                    && !wn.children.is_empty()
+            })
+            .expect("depth-1 world child with live lattice and >= 1 child");
+        let n_before = t1.nodes[target as usize].n;
+        let kids_before = t1.nodes[target as usize].children.len();
+
+        // Force `target` to look cold so Rule B drops its lattice.
+        t1.nodes[target as usize].last_visit = 0;
+        let sweep_now = t1.visits_done.saturating_add(128);
+        t1.sweep_cold_interior_lattices(sweep_now);
+        assert!(
+            t1.nodes[target as usize].lattice.is_none(),
+            "expected Rule B to drop cold interior lattice on {target}"
+        );
+        assert!(t1.stats.interior_lat_dropped_cold >= 1);
+        for &c in &t1.nodes[target as usize].children {
+            assert_eq!(t1.nodes[c as usize].sink, NONE);
+            assert_eq!(t1.nodes[c as usize].prefix, [NONE; 3]);
+        }
+
+        // Revisit extensively (both serial and concurrent inflight=8): `ensure_node_lattice`
+        // must reconstruct the lattice, re-seed `taken_pos` from `nd.children`, and widen cleanly
+        // with zero panics and zero duplicate children anywhere in the tree!
+        t1.run(&ConstEval, 24).unwrap();
+        t1.run_inflight(&ConstEval, 64, 8).unwrap();
+
+        assert_eq!(t1.root_inflight, 0);
+        assert!(
+            t1.nodes[target as usize].n > n_before,
+            "dropped cold interior node {target} must be revisited (n: {n_before} -> {})",
+            t1.nodes[target as usize].n
+        );
+        assert!(
+            t1.nodes[target as usize].children.len() > kids_before
+                || t1.nodes[target as usize].widen_done,
+            "revisited cold node {target} must widen new children or exhaust cleanly"
+        );
+
+        // Verify zero duplicate child positions across EVERY non-chance node in the tree,
+        // and exact unweighted p=1 mean on every chance node.
+        for (idx, nd) in t1.nodes.iter().enumerate() {
+            assert_eq!(nd.widening, 0, "node {idx} leaked widening");
+            assert_eq!(nd.inflight, 0, "node {idx} leaked inflight");
+            if nd.is_chance {
+                let expected: f64 = nd
+                    .children
+                    .iter()
+                    .map(|&wk| t1.nodes[wk as usize].q_for_parent())
+                    .sum::<f64>()
+                    / (nd.children.len() as f64);
+                assert!(
+                    (nd.q() - expected).abs() < 1e-6,
+                    "chance node {idx} Q={} != unweighted mean {expected}",
+                    nd.q()
+                );
+                continue;
+            }
+            for i in 0..nd.children.len() {
+                let ca = &t1.nodes[nd.children[i] as usize];
+                if ca.is_chance {
+                    continue;
+                }
+                for j in (i + 1)..nd.children.len() {
+                    let cb = &t1.nodes[nd.children[j] as usize];
+                    if cb.is_chance {
+                        continue;
+                    }
+                    let dup = ca.world_idx == cb.world_idx
+                        && ca.state.flipped == cb.state.flipped
+                        && ca.state.base.state.same_position(&cb.state.base.state);
+                    assert!(
+                        !dup,
+                        "duplicate child position under node {idx} (children {} and {}, total kids={})",
+                        nd.children[i],
+                        nd.children[j],
+                        nd.children.len()
+                    );
+                }
+            }
+        }
     }
 }
