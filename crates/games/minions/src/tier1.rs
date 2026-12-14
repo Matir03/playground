@@ -14,7 +14,7 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::env;
+use std::env::{self, var as env_var};
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem::{self, size_of, take};
@@ -81,6 +81,19 @@ pub(crate) const CORE_KEY_RESIGN: u64 = 0x5253_474e_5f42_4f41;
 pub enum SpecialTurn {
     NecroReset(Vec<MinionsMove>),
     Resign(Vec<MinionsMove>),
+}
+
+/// Runtime interior-lattice drop policy under `spells_enabled && !t2_feedback`
+/// (`T1_DROP_INTERIOR`): `0` = off (`compact_cold` only), `1` = Rule A exact only
+/// (exhausted `widen_done`; default), `2` = Rule A + Rule B (cold low-visit `n <= 8`).
+fn t1_drop_interior_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        env_var("T1_DROP_INTERIOR")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .map_or(1, |v| v.min(2))
+    })
 }
 
 /// Convert a child node's mover-POV value `v` to its parent's mover-POV value.
@@ -1296,6 +1309,12 @@ pub struct T1Node {
     pub world_idx: u16,
     /// Stratified round-robin cursor across `self.children` when `is_chance == true`.
     chance_rr: u32,
+    /// Snapshotted parent-lattice `sink_logp`, `energy`, and `value` preserved when the
+    /// parent's interior lattice is dropped (`NAN` when unset), keeping PUCT priors and
+    /// energy z-stats exact across Rule A drops and on-scale across Rule B rebuilds.
+    sink_logp_snap: f64,
+    sink_energy_snap: f32,
+    sink_val_snap: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -1512,6 +1531,21 @@ impl T1Node {
         &mut self.state
     }
 
+    #[inline]
+    fn snap_logp(&self) -> Option<f64> {
+        (!self.sink_logp_snap.is_nan()).then_some(self.sink_logp_snap)
+    }
+
+    #[inline]
+    fn snap_energy(&self) -> Option<f32> {
+        (!self.sink_energy_snap.is_nan()).then_some(self.sink_energy_snap)
+    }
+
+    #[inline]
+    fn snap_val(&self) -> Option<f32> {
+        (!self.sink_val_snap.is_nan()).then_some(self.sink_val_snap)
+    }
+
     pub fn q(&self) -> f64 {
         self.pm.unwrap_or(if self.short > 0.0 {
             self.w / self.ne().max(1e-9)
@@ -1674,6 +1708,12 @@ pub struct T1Stats {
     pub shared_pub: u64,
     pub shared_inj: u64,
     pub shared_rej: u64,
+    /// Interior lattices dropped (`nd.lattice = None`) on exhausted (`widen_done`)
+    /// and cold low-visit (`n <= 8`) interior nodes under spell search, and cold
+    /// interior lattices subsequently reconstructed on revisit.
+    pub interior_lat_dropped_exhausted: u64,
+    pub interior_lat_dropped_cold: u64,
+    pub interior_lat_rebuilt: u64,
     /// Net calls made by `run_until`, their rows (tier-2 expansions; tier-1
     /// values of sinks and nodes) and the time inside them.
     pub eval_calls: u64,
@@ -2600,6 +2640,9 @@ impl Tier1 {
             is_chance: false,
             world_idx: 0,
             chance_rr: 0,
+            sink_logp_snap: f64::NAN,
+            sink_energy_snap: f32::NAN,
+            sink_val_snap: f32::NAN,
         });
         Tier1 {
             nodes,
@@ -2905,6 +2948,9 @@ impl Tier1 {
         }
         let r = &mut nodes[0];
         r.sink = NONE;
+        r.sink_logp_snap = f64::NAN;
+        r.sink_energy_snap = f32::NAN;
+        r.sink_val_snap = f32::NAN;
         r.same_side = false;
         r.special_turn = None;
         r.child_idx = NONE;
@@ -3647,94 +3693,32 @@ impl Tier1 {
         let descents = self.nodes[t as usize]
             .lattice
             .as_ref()
-            .map(|l| l.stats.descents);
+            .map_or(0, |l| l.stats.descents);
         let valid = {
             let cache = self.nodes[t as usize].cache.as_ref().expect("cache");
             cache.pri_valid
                 && cache.pri_exp.len() == len
-                && (cache.pri_mode != PriMode::SinkLogp || Some(cache.pri_descents) == descents)
+                && (cache.pri_mode != PriMode::SinkLogp || cache.pri_descents == descents)
         };
         if valid {
             return;
         }
         self.materialize_lazy_parent(t);
-        let Some(l) = self.nodes[t as usize].lattice.as_ref() else {
-            if len == 0 {
-                let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
-                cache.pri_mode = PriMode::None;
-                cache.pri_valid = true;
-                cache.pri_exp.clear();
-                cache.pri_over_denom.clear();
-                cache.pri_sum = 0.0;
-                cache.pri_max = f64::NEG_INFINITY;
-                cache.pri_en_known_cnt = 0;
-                cache.pri_en_known_sum = 0.0;
-                cache.pri_en_miss_cnt = 0;
-                return;
-            }
-            let mut pri_exp = Vec::with_capacity(len);
-            let mut pri_over_denom = Vec::with_capacity(len);
-            let mut pri_max = f64::NEG_INFINITY;
-            let mut pri_sum = 0.0;
-            let use_vp = self.params.value_prior_tau != 0.0
-                && self.nodes[t as usize]
-                    .children
-                    .iter()
-                    .all(|&c| self.nodes[c as usize].log.first().is_some());
-            let pri_mode = if use_vp {
-                let tau = self.params.value_prior_tau;
-                for &c in &self.nodes[t as usize].children {
-                    let cn = &self.nodes[c as usize];
-                    let v = edge_v(cn.same_side, f64::from(cn.log.first().expect("log").1)) as f32;
-                    let x = f64::from(v / tau);
-                    if x > pri_max {
-                        pri_max = x;
-                    }
-                }
-                for (idx, &c) in self.nodes[t as usize].children.iter().enumerate() {
-                    let cn = &self.nodes[c as usize];
-                    let v = edge_v(cn.same_side, f64::from(cn.log.first().expect("log").1)) as f32;
-                    let e = (f64::from(v / tau) - pri_max).exp();
-                    pri_sum += e;
-                    pri_exp.push(e);
-                    let denom = self.nodes[t as usize]
-                        .cache
-                        .as_ref()
-                        .expect("cache")
-                        .sel_denom[idx];
-                    pri_over_denom.push(e / denom);
-                }
-                PriMode::ValuePrior
-            } else {
-                pri_max = 0.0;
-                pri_sum = len as f64;
-                for idx in 0..len {
-                    pri_exp.push(1.0);
-                    let denom = self.nodes[t as usize]
-                        .cache
-                        .as_ref()
-                        .expect("cache")
-                        .sel_denom[idx];
-                    pri_over_denom.push(1.0 / denom);
-                }
-                PriMode::Uniform
-            };
+        if len == 0 {
             let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
-            cache.pri_mode = pri_mode;
+            cache.pri_mode = PriMode::None;
             cache.pri_valid = true;
             cache.pri_descents = 0;
-            cache.pri_max = pri_max;
-            cache.pri_sum = pri_sum;
+            cache.pri_exp.clear();
+            cache.pri_over_denom.clear();
+            cache.pri_sum = 0.0;
+            cache.pri_max = f64::NEG_INFINITY;
             cache.pri_en_known_cnt = 0;
             cache.pri_en_known_sum = 0.0;
             cache.pri_en_miss_cnt = 0;
-            cache.pri_exp = pri_exp;
-            cache.pri_over_denom = pri_over_denom;
-            cache.frac_scale_done = 0.0;
-            cache.frac_dirty = true;
-            cache.frac_p_valid = false;
             return;
-        };
+        }
+        let l_opt = self.nodes[t as usize].lattice.as_deref();
         let mut pri_exp = Vec::with_capacity(len);
         let mut pri_over_denom = Vec::with_capacity(len);
         let mut pri_max = f64::NEG_INFINITY;
@@ -3742,30 +3726,47 @@ impl Tier1 {
         let mut pri_en_known_cnt = 0u32;
         let mut pri_en_known_sum = 0.0f32;
         let mut pri_en_miss_cnt = 0u32;
-        let pri_descents = l.stats.descents;
+        let pri_descents = descents;
 
-        // 1. Try value_prior_tau (all children must have sink value or synthetic v0).
+        // 1. Try value_prior_tau (all children must have sink value, snapshot, or synthetic v0).
         let child_vp = |cn: &T1Node| -> Option<f32> {
-            if cn.sink != NONE {
-                l.nodes[cn.sink as usize].value
-            } else {
+            if let Some(l) = l_opt {
+                if cn.sink != NONE {
+                    return l.nodes[cn.sink as usize].value;
+                }
+            }
+            cn.snap_val().or_else(|| {
                 cn.log
                     .first()
                     .map(|e| edge_v(cn.same_side, f64::from(e.1)) as f32)
-            }
+            })
         };
         let child_en = |cn: &T1Node| -> Option<f32> {
-            if cn.sink != NONE {
-                l.nodes[cn.sink as usize].energy
-            } else {
-                None
+            if let Some(l) = l_opt {
+                if cn.sink != NONE {
+                    return l.nodes[cn.sink as usize].energy;
+                }
             }
+            cn.snap_energy()
+        };
+        let child_logp = |cn: &T1Node| -> Option<f64> {
+            if let Some(l) = l_opt {
+                if cn.sink != NONE {
+                    return Some(l.sink_logp(cn.sink));
+                }
+            }
+            cn.snap_logp()
         };
         let use_vp = self.params.value_prior_tau != 0.0
             && self.nodes[t as usize]
                 .children
                 .iter()
                 .all(|&c| child_vp(&self.nodes[c as usize]).is_some());
+        let has_logp = l_opt.is_some()
+            || self.nodes[t as usize]
+                .children
+                .iter()
+                .any(|&c| self.nodes[c as usize].snap_logp().is_some());
         let pri_mode = if use_vp {
             let tau = self.params.value_prior_tau;
             for &c in &self.nodes[t as usize].children {
@@ -3824,18 +3825,16 @@ impl Tier1 {
                 }
             }
             PriMode::EnergyPrior
-        } else {
+        } else if has_logp {
             let inv_t = 1.0 / self.params.lp_temp;
             for &c in &self.nodes[t as usize].children {
-                let s = self.nodes[c as usize].sink;
-                let x = if s == NONE { 0.0 } else { l.sink_logp(s) * inv_t };
+                let x = child_logp(&self.nodes[c as usize]).map_or(0.0, |lp| lp * inv_t);
                 if x > pri_max {
                     pri_max = x;
                 }
             }
             for (idx, &c) in self.nodes[t as usize].children.iter().enumerate() {
-                let s = self.nodes[c as usize].sink;
-                let x = if s == NONE { 0.0 } else { l.sink_logp(s) * inv_t };
+                let x = child_logp(&self.nodes[c as usize]).map_or(0.0, |lp| lp * inv_t);
                 let e = (x - pri_max).exp();
                 pri_sum += e;
                 pri_exp.push(e);
@@ -3847,6 +3846,19 @@ impl Tier1 {
                 pri_over_denom.push(e / denom);
             }
             PriMode::SinkLogp
+        } else {
+            pri_max = 0.0;
+            pri_sum = len as f64;
+            for idx in 0..len {
+                pri_exp.push(1.0);
+                let denom = self.nodes[t as usize]
+                    .cache
+                    .as_ref()
+                    .expect("cache")
+                    .sel_denom[idx];
+                pri_over_denom.push(1.0 / denom);
+            }
+            PriMode::Uniform
         };
 
         let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
@@ -3883,24 +3895,31 @@ impl Tier1 {
         let mut en_known_cnt = 0u32;
         let mut en_known_sum_f32 = 0.0f32;
         let mut en_miss_cnt = 0u32;
-        if let Some(l) = self.nodes[t as usize].lattice.as_ref() {
-            let temp = self.params.frac_temp;
-            for &c in &self.nodes[t as usize].children {
-                let s = self.nodes[c as usize].sink;
-                if let Some(en) = (s != NONE).then(|| l.nodes[s as usize].energy).flatten() {
-                    en_known_cnt += 1;
-                    en_known_sum_f32 += en;
-                    let x = f64::from(en / temp);
-                    if x > en_max {
-                        en_max = x;
-                    }
-                } else {
-                    en_miss_cnt += 1;
+        let l_opt = self.nodes[t as usize].lattice.as_deref();
+        let child_en = |cn: &T1Node| -> Option<f32> {
+            if let Some(l) = l_opt {
+                if cn.sink != NONE {
+                    return l.nodes[cn.sink as usize].energy;
                 }
             }
+            cn.snap_energy()
+        };
+        let temp = self.params.frac_temp;
+        for &c in &self.nodes[t as usize].children {
+            if let Some(en) = child_en(&self.nodes[c as usize]) {
+                en_known_cnt += 1;
+                en_known_sum_f32 += en;
+                let x = f64::from(en / temp);
+                if x > en_max {
+                    en_max = x;
+                }
+            } else {
+                en_miss_cnt += 1;
+            }
+        }
+        if en_known_cnt > 0 {
             for &c in &self.nodes[t as usize].children {
-                let s = self.nodes[c as usize].sink;
-                if let Some(en) = (s != NONE).then(|| l.nodes[s as usize].energy).flatten() {
+                if let Some(en) = child_en(&self.nodes[c as usize]) {
                     let e = (f64::from(en / temp) - en_max).exp();
                     en_known_sum_exp += e;
                     en_exp.push(e);
@@ -3910,7 +3929,6 @@ impl Tier1 {
             }
         } else {
             en_exp.resize(len, -1.0);
-            en_miss_cnt = len as u32;
         }
         let cache = self.nodes[t as usize].cache.as_mut().expect("cache");
         cache.en_valid = true;
@@ -4036,37 +4054,16 @@ impl Tier1 {
     /// Normalized priors of `t`'s children.
     pub fn priors(&self, t: u32) -> Vec<f64> {
         let nd = &self.nodes[t as usize];
-        let Some(l) = nd.lattice.as_ref() else {
-            if nd.children.is_empty() {
-                return Vec::new();
-            }
-            if self.params.value_prior_tau != 0.0 {
-                let vals: Option<Vec<f64>> = nd
-                    .children
-                    .iter()
-                    .map(|&c| {
-                        let cn = &self.nodes[c as usize];
-                        cn.log.first().map(|e| {
-                            let v = edge_v(cn.same_side, f64::from(e.1)) as f32;
-                            f64::from(v / self.params.value_prior_tau)
-                        })
-                    })
-                    .collect();
-                if let Some(lp) = vals {
-                    let m = lp.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let e: Vec<f64> = lp.iter().map(|&x| (x - m).exp()).collect();
-                    let s: f64 = e.iter().sum();
-                    return e.into_iter().map(|x| x / s).collect();
-                }
-            }
-            let u = 1.0 / (nd.children.len() as f64);
-            return vec![u; nd.children.len()];
-        };
+        if nd.children.is_empty() {
+            return Vec::new();
+        }
+        let l_opt = nd.lattice.as_deref();
+        let descents = l_opt.map_or(0, |l| l.stats.descents);
         if let Some(cache) = nd.cache.as_ref() {
             if cache.pri_valid
                 && cache.pri_exp.len() == nd.children.len()
                 && cache.pri_mode != PriMode::None
-                && (cache.pri_mode != PriMode::SinkLogp || cache.pri_descents == l.stats.descents)
+                && (cache.pri_mode != PriMode::SinkLogp || cache.pri_descents == descents)
             {
                 if cache.pri_mode == PriMode::EnergyPrior && cache.pri_en_miss_cnt > 0 {
                     let m = cache.pri_en_known_sum / cache.pri_en_known_cnt as f32;
@@ -4084,16 +4081,41 @@ impl Tier1 {
                 return cache.pri_exp.iter().map(|&e| e * inv_s).collect();
             }
         }
+        let child_vp = |cn: &T1Node| -> Option<f32> {
+            if let Some(l) = l_opt {
+                if cn.sink != NONE {
+                    return l.nodes[cn.sink as usize].value;
+                }
+            }
+            cn.snap_val().or_else(|| {
+                cn.log
+                    .first()
+                    .map(|e| edge_v(cn.same_side, f64::from(e.1)) as f32)
+            })
+        };
+        let child_en = |cn: &T1Node| -> Option<f32> {
+            if let Some(l) = l_opt {
+                if cn.sink != NONE {
+                    return l.nodes[cn.sink as usize].energy;
+                }
+            }
+            cn.snap_energy()
+        };
+        let child_logp = |cn: &T1Node| -> Option<f64> {
+            if let Some(l) = l_opt {
+                if cn.sink != NONE {
+                    return Some(l.sink_logp(cn.sink));
+                }
+            }
+            cn.snap_logp()
+        };
         let en: Option<Vec<f64>> = self
             .params
             .energy_prior
             .then(|| {
                 nd.children
                     .iter()
-                    .map(|&c| {
-                        let s = self.nodes[c as usize].sink;
-                        (s != NONE).then(|| l.nodes[s as usize].energy).flatten()
-                    })
+                    .map(|&c| child_en(&self.nodes[c as usize]))
                     .collect::<Vec<Option<f32>>>()
             })
             .and_then(|e| {
@@ -4113,16 +4135,7 @@ impl Tier1 {
             .then(|| {
                 nd.children
                     .iter()
-                    .map(|&c| {
-                        let cn = &self.nodes[c as usize];
-                        if cn.sink != NONE {
-                            l.nodes[cn.sink as usize].value
-                        } else {
-                            cn.log
-                                .first()
-                                .map(|e| edge_v(cn.same_side, f64::from(e.1)) as f32)
-                        }
-                    })
+                    .map(|&c| child_vp(&self.nodes[c as usize]))
                     .collect::<Option<Vec<f32>>>()
             })
             .flatten()
@@ -4131,19 +4144,25 @@ impl Tier1 {
                     .map(|x| f64::from(x / self.params.value_prior_tau))
                     .collect()
             });
-        let lp: Vec<f64> = vp.or(en).unwrap_or_else(|| {
-            nd.children
+        let has_logp = l_opt.is_some()
+            || nd
+                .children
                 .iter()
-                .map(|&c| {
-                    let s = self.nodes[c as usize].sink;
-                    if s == NONE {
-                        0.0
-                    } else {
-                        l.sink_logp(s) / self.params.lp_temp
-                    }
-                })
-                .collect()
-        });
+                .any(|&c| self.nodes[c as usize].snap_logp().is_some());
+        let lp: Vec<f64> = match vp.or(en) {
+            Some(v) => v,
+            None if has_logp => {
+                let inv_t = 1.0 / self.params.lp_temp;
+                nd.children
+                    .iter()
+                    .map(|&c| child_logp(&self.nodes[c as usize]).map_or(0.0, |x| x * inv_t))
+                    .collect()
+            }
+            None => {
+                let u = 1.0 / (nd.children.len() as f64);
+                return vec![u; nd.children.len()];
+            }
+        };
         let m = lp.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let e: Vec<f64> = lp.iter().map(|&x| (x - m).exp()).collect();
         let s: f64 = e.iter().sum();
@@ -4154,20 +4173,25 @@ impl Tier1 {
     /// or `None` if fewer than 2 finite energies exist or `std < 1e-6`.
     fn node_energy_z_stats(&self, t: u32, focused: bool) -> Option<(f64, f64)> {
         let nd = &self.nodes[t as usize];
-        let l = nd.lattice.as_ref()?;
+        let l_opt = nd.lattice.as_deref();
+        let child_en = |cn: &T1Node| -> Option<f32> {
+            if let Some(l) = l_opt {
+                if cn.sink != NONE {
+                    return l.nodes.get(cn.sink as usize).and_then(|x| x.energy);
+                }
+            }
+            cn.snap_energy()
+        };
         let mut cnt = 0u32;
         let mut sum = 0.0f64;
         for &c in &nd.children {
             if t == 0 && focused && !self.under_focus(c) {
                 continue;
             }
-            let s = self.nodes[c as usize].sink;
-            if s != NONE {
-                if let Some(e) = l.nodes.get(s as usize).and_then(|x| x.energy) {
-                    if e.is_finite() {
-                        cnt += 1;
-                        sum += f64::from(e);
-                    }
+            if let Some(e) = child_en(&self.nodes[c as usize]) {
+                if e.is_finite() {
+                    cnt += 1;
+                    sum += f64::from(e);
                 }
             }
         }
@@ -4180,13 +4204,10 @@ impl Tier1 {
             if t == 0 && focused && !self.under_focus(c) {
                 continue;
             }
-            let s = self.nodes[c as usize].sink;
-            if s != NONE {
-                if let Some(e) = l.nodes.get(s as usize).and_then(|x| x.energy) {
-                    if e.is_finite() {
-                        let d = f64::from(e) - mean;
-                        var_sum += d * d;
-                    }
+            if let Some(e) = child_en(&self.nodes[c as usize]) {
+                if e.is_finite() {
+                    let d = f64::from(e) - mean;
+                    var_sum += d * d;
                 }
             }
         }
@@ -5641,18 +5662,103 @@ impl Tier1 {
         };
         buf.extend_from_slice(path);
         self.recent.push_back((buf, root_v));
-        if g >= self.last_compact_at.saturating_add(64) {
+        let sweep_interval = if self.nodes[0].state.base.spells_enabled {
+            32
+        } else {
+            64
+        };
+        if g >= self.last_compact_at.saturating_add(sweep_interval) {
             self.sweep_cold_interior_lattices(g);
         }
     }
 
-    /// Compact cold interior lattices (`t != 0`) that have had no visits for at least
-    /// `64 + 4 * nd.n` (capped at `256`) root visits and have zero in-flight visits or widenings.
-    /// When `params.keep_tree_protect_top > 0`, exempt the top-K root children by visit count
-    /// (`nd.n`) so `reroot(pick)` inherits warm caches.
+    /// Whether interior node `t` holds parked candidates or sink-keyed entries in `deep_core_pools`.
+    #[inline]
+    fn has_active_deep_core_pool(&self, t: u32) -> bool {
+        self.deep_core_pools.get(&t).is_some_and(|p| {
+            !p.sinks.is_empty()
+                || !p.pos.is_empty()
+                || p.by_core.values().any(|v| !v.is_empty())
+        })
+    }
+
+    /// Drop interior node `t`'s `Lattice` (`t > 0`), snapshotting each child's `sink_logp`,
+    /// `energy`, and `value` before clearing stale parent-lattice sink/prefix references on
+    /// its children and `ChildCache`. Caller must ensure `widening == 0 && inflight == 0`.
+    fn drop_interior_lattice(&mut self, t: u32) {
+        if t == 0 {
+            return;
+        }
+        if self.nodes[t as usize].cache.is_some() {
+            self.materialize_lazy_parent(t);
+        }
+        let old = self.nodes[t as usize].lattice.take();
+        let n_kids = self.nodes[t as usize].children.len();
+        if let Some(ref l) = old {
+            for i in 0..n_kids {
+                let c = self.nodes[t as usize].children[i];
+                let cn = &mut self.nodes[c as usize];
+                let s = cn.sink;
+                if s != NONE {
+                    cn.sink_logp_snap = l.sink_logp(s);
+                    if let Some(sn) = l.nodes.get(s as usize) {
+                        if let Some(e) = sn.energy {
+                            cn.sink_energy_snap = e;
+                        }
+                        if let Some(v) = sn.value {
+                            cn.sink_val_snap = v;
+                        }
+                    }
+                }
+                cn.sink = NONE;
+                cn.prefix = [NONE; 3];
+                cn.pm_contrib = (0.0, 0.0);
+            }
+        } else {
+            for i in 0..n_kids {
+                let c = self.nodes[t as usize].children[i];
+                let cn = &mut self.nodes[c as usize];
+                cn.sink = NONE;
+                cn.prefix = [NONE; 3];
+                cn.pm_contrib = (0.0, 0.0);
+            }
+        }
+        if self.params.ts_cdf.is_some() && self.nodes[t as usize].trunk.is_none() {
+            self.nodes[t as usize].trunk = old.and_then(|mut l| l.trunk.take());
+        }
+        self.nodes[t as usize].cache = None;
+        self.nodes[t as usize].compacted = false;
+    }
+
+    /// Drop or compact cold/exhausted interior lattices (`t != 0`) that have zero in-flight
+    /// visits or widenings.
+    ///
+    /// Under spell games (`spells_enabled`, where `--keep-tree` never reroots and interior
+    /// `latgen` energy groups are never emitted) with `!t2_feedback` and no active
+    /// `deep_core_pools[t]`:
+    /// - **Rule A (exhausted):** if `nd.widen_done`, drop `nd.lattice = None` immediately.
+    /// - **Rule B (cold low-visit):** if `nd.n <= 8` and idle `>= 32 + 2 * nd.n`, drop
+    ///   `nd.lattice = None` (`ensure_node_lattice` reconstructs & re-seeds `taken_pos` on revisit).
+    ///
+    /// Remaining interior lattices (including non-spell games) fall back to `compact_cold()`
+    /// after `min(256, 64 + 4 * nd.n)` idle visits (exempting top-K root children when
+    /// `params.keep_tree_protect_top > 0` on non-spell games).
+    /// Sweep interior lattices (`t != 0`) using the runtime `T1_DROP_INTERIOR` policy
+    /// (`0` = `compact_cold` only, `1` = Rule A exact only, `2` = Rule A + Rule B).
     fn sweep_cold_interior_lattices(&mut self, now: u32) {
+        self.sweep_cold_interior_lattices_mode(now, t1_drop_interior_mode());
+    }
+
+    fn sweep_cold_interior_lattices_mode(&mut self, now: u32, drop_mode: u8) {
         self.last_compact_at = now;
-        let protect_k = self.params.keep_tree_protect_top;
+        let is_spells = self.nodes[0].state.base.spells_enabled;
+        let can_drop_exhausted = is_spells && !self.params.t2_feedback && drop_mode >= 1;
+        let can_drop_cold = can_drop_exhausted && drop_mode >= 2;
+        let protect_k = if is_spells {
+            0
+        } else {
+            self.params.keep_tree_protect_top
+        };
         let mut protected: Vec<u32> = Vec::new();
         if protect_k > 0 && !self.nodes[0].children.is_empty() {
             let mut kids: Vec<(u32, u32)> = self.nodes[0]
@@ -5669,16 +5775,49 @@ impl Tier1 {
             protected.extend(kids.into_iter().map(|(_, c)| c));
             protected.sort_unstable();
         }
-        for (idx, nd) in self.nodes.iter_mut().enumerate().skip(1) {
-            if !protected.is_empty() && protected.binary_search(&(idx as u32)).is_ok() {
+        for idx in 1..self.nodes.len() {
+            let t = idx as u32;
+            if self.nodes[idx].lattice.is_none() {
                 continue;
             }
-            if !nd.compacted && nd.widening == 0 && nd.inflight == 0 {
-                let cooldown = 64u32.saturating_add(nd.n.saturating_mul(4)).min(256);
-                if now.saturating_sub(nd.last_visit) >= cooldown {
-                    if let Some(l) = nd.lattice.as_mut() {
+            if !protected.is_empty() && protected.binary_search(&t).is_ok() {
+                continue;
+            }
+            let (widening, inflight, widen_done, n, last_visit, compacted) = {
+                let nd = &self.nodes[idx];
+                (
+                    nd.widening,
+                    nd.inflight,
+                    nd.widen_done,
+                    nd.n,
+                    nd.last_visit,
+                    nd.compacted,
+                )
+            };
+            if widening != 0 || inflight != 0 {
+                continue;
+            }
+            if can_drop_exhausted && !self.has_active_deep_core_pool(t) {
+                if widen_done {
+                    self.drop_interior_lattice(t);
+                    self.stats.interior_lat_dropped_exhausted += 1;
+                    continue;
+                }
+                if can_drop_cold && n <= 8 {
+                    let drop_cooldown = 32u32.saturating_add(n.saturating_mul(2));
+                    if now.saturating_sub(last_visit) >= drop_cooldown {
+                        self.drop_interior_lattice(t);
+                        self.stats.interior_lat_dropped_cold += 1;
+                        continue;
+                    }
+                }
+            }
+            if !compacted {
+                let cooldown = 64u32.saturating_add(n.saturating_mul(4)).min(256);
+                if now.saturating_sub(last_visit) >= cooldown {
+                    if let Some(l) = self.nodes[idx].lattice.as_mut() {
                         l.compact_cold();
-                        nd.compacted = true;
+                        self.nodes[idx].compacted = true;
                     }
                 }
             }
@@ -6884,7 +7023,13 @@ impl Tier1 {
     }
 
     /// Check whether `sink` or post-turn state `to` is already present in `CorePool` at `t`.
-    fn core_pool_contains_at(&self, t: u32, sink: u32, to: &StepState, pk: (u128, bool)) -> bool {
+    fn core_pool_contains_at(
+        &mut self,
+        t: u32,
+        sink: u32,
+        to: &StepState,
+        pk: (u128, bool),
+    ) -> bool {
         let Some(pool) = self.core_pool_ref(t) else {
             return false;
         };
@@ -6894,37 +7039,42 @@ impl Tier1 {
         let Some(&hit_sink) = pool.pos.get(&pk) else {
             return false;
         };
-        let l = self.lattice(t);
-        let hit_st = l.nodes[hit_sink as usize].state();
+        self.lattice_mut(t).ensure_state(hit_sink);
         let ply_dedup = self.params.ply_dedup;
-        if hit_st.flipped == to.flipped
-            && if ply_dedup {
-                hit_st.base.state.same_position(&to.base.state)
-            } else {
-                hit_st.base.state == to.base.state
-            }
-        {
+        let hit_same = {
+            let hit_st = self.lattice(t).nodes[hit_sink as usize].state();
+            hit_st.flipped == to.flipped
+                && if ply_dedup {
+                    hit_st.base.state.same_position(&to.base.state)
+                } else {
+                    hit_st.base.state == to.base.state
+                }
+        };
+        if hit_same {
             return true;
         }
-        for cands in pool.by_core.values() {
-            for cand in cands {
-                let cs = l.nodes[cand.sink as usize].state();
-                if cs.flipped == to.flipped
-                    && if ply_dedup {
-                        cs.base.state.same_position(&to.base.state)
-                    } else {
-                        cs.base.state == to.base.state
-                    }
-                {
-                    return true;
+        let cand_sinks: Vec<u32> = self
+            .core_pool_ref(t)
+            .map(|p| p.by_core.values().flatten().map(|c| c.sink).collect())
+            .unwrap_or_default();
+        for csink in cand_sinks {
+            self.lattice_mut(t).ensure_state(csink);
+            let cs = self.lattice(t).nodes[csink as usize].state();
+            if cs.flipped == to.flipped
+                && if ply_dedup {
+                    cs.base.state.same_position(&to.base.state)
+                } else {
+                    cs.base.state == to.base.state
                 }
+            {
+                return true;
             }
         }
         false
     }
 
     /// Check whether `sink` or post-turn state `to` is already present in root `CorePool`.
-    fn core_pool_contains(&self, sink: u32, to: &StepState, pk: (u128, bool)) -> bool {
+    fn core_pool_contains(&mut self, sink: u32, to: &StepState, pk: (u128, bool)) -> bool {
         self.core_pool_contains_at(0, sink, to, pk)
     }
 
@@ -7008,17 +7158,19 @@ impl Tier1 {
         let l = self.nodes[t as usize].lattice.as_deref();
         for &c in &self.nodes[t as usize].children {
             let cn = &self.nodes[c as usize];
-            if cn.core_key != core_key
-                || cn.sink == NONE
-                || !self.core_stat_seen.insert(cn.sink)
-            {
+            if cn.core_key != core_key {
                 continue;
             }
-            if let Some(e) = l
-                .and_then(|lat| lat.nodes.get(cn.sink as usize))
-                .and_then(|nd| nd.energy)
-                .filter(|e| e.is_finite())
-            {
+            if cn.sink != NONE && !self.core_stat_seen.insert(cn.sink) {
+                continue;
+            }
+            let en = if cn.sink != NONE {
+                l.and_then(|lat| lat.nodes.get(cn.sink as usize))
+                    .and_then(|nd| nd.energy)
+            } else {
+                cn.snap_energy()
+            };
+            if let Some(e) = en.filter(|e| e.is_finite()) {
                 self.core_stat_vals.push(f64::from(e));
             }
         }
@@ -7419,6 +7571,7 @@ impl Tier1 {
             }
             let mut stage1_items: Vec<(u32, (u128, bool))> = Vec::new();
             for sink in sinks {
+                self.lattice_mut(0).ensure_state(sink);
                 let (st_clone, val_opt, busy, energy, prefix, core) = {
                     let l = self.lattice(0);
                     let nd = &l.nodes[sink as usize];
@@ -7577,6 +7730,11 @@ impl Tier1 {
             let mut eligible: Vec<(u32, (u128, bool), Option<f32>, u64)> = Vec::new();
             let mut drop_sinks: Vec<(u32, (u128, bool))> = Vec::new();
             for (sink, pk, _) in batch.items {
+                if let Some(l) = self.nodes[0].lattice.as_mut() {
+                    if (sink as usize) < l.nodes.len() {
+                        l.ensure_state(sink);
+                    }
+                }
                 let info = self.nodes[0].lattice.as_ref().and_then(|l| {
                     let nd = l.nodes.get(sink as usize)?;
                     Some((
@@ -7684,6 +7842,11 @@ impl Tier1 {
         let mut still_inflight = Vec::new();
         let mut completed_any = false;
         for (sink, ck, pk) in pending {
+            if let Some(l) = self.nodes[0].lattice.as_mut() {
+                if (sink as usize) < l.nodes.len() {
+                    l.ensure_state(sink);
+                }
+            }
             let info = self.nodes[0].lattice.as_ref().and_then(|l| {
                 let nd = &l.nodes[sink as usize];
                 let v0 = nd.value?;
@@ -7986,7 +8149,11 @@ impl Tier1 {
         };
         if let Some(cache) = self.nodes[wt as usize].cache.as_ref() {
             if cache.dedup_ready {
-                return cache.pos.get(&pk).is_some_and(|&c| same_st(c));
+                return match cache.pos.get(&pk) {
+                    None => false,
+                    Some(&c) if same_st(c) => true,
+                    Some(_) => self.nodes[wt as usize].children.iter().any(|&x| same_st(x)),
+                };
             }
         }
         self.nodes[wt as usize].children.iter().any(|&c| same_st(c))
@@ -8089,6 +8256,9 @@ impl Tier1 {
                 is_chance: false,
                 world_idx: wi,
                 chance_rr: 0,
+            sink_logp_snap: f64::NAN,
+            sink_energy_snap: f32::NAN,
+            sink_val_snap: f32::NAN,
             });
             self.nodes[wt as usize].last_visit = self.visits_done;
             self.stats.widenings += 1;
@@ -8169,6 +8339,14 @@ impl Tier1 {
     fn ensure_node_lattice(&mut self, t: u32) -> Result<()> {
         if self.nodes[t as usize].lattice.is_some() {
             return Ok(());
+        }
+        if t > 0
+            && self.nodes[t as usize]
+                .children
+                .iter()
+                .any(|&c| self.nodes[c as usize].snap_logp().is_some())
+        {
+            self.stats.interior_lat_rebuilt += 1;
         }
         T1_LATTICES.fetch_add(1, AtomicOrdering::Relaxed);
         let nd = &self.nodes[t as usize];
@@ -8271,6 +8449,7 @@ impl Tier1 {
         take_sink: bool,
         origin: u8,
     ) -> Result<()> {
+        self.lattice_mut(wt).ensure_state(sink);
         self.maybe_publish_shared_opp_turn(wt, sink, value, core_key, fates_key);
         let c = self.add_child_with_pos(wt, sink, value, pos_key);
         vis.widened_root |= wt == 0;
@@ -8297,8 +8476,12 @@ impl Tier1 {
             self.backup_w(&p, f64::from(value), ww);
         }
         self.stats.visits += 1;
-        if take_sink && self.params.t2_take && self.lattice_mut(wt).take(sink)? {
-            self.nodes[wt as usize].widen_done = true;
+        if take_sink && self.params.t2_take {
+            if let Some(l) = self.nodes[wt as usize].lattice.as_mut() {
+                if l.take(sink)? {
+                    self.nodes[wt as usize].widen_done = true;
+                }
+            }
         }
         if self.root_inflight == 0 {
             self.flush_all_lazy();
@@ -8435,6 +8618,9 @@ impl Tier1 {
                     is_chance: false,
                     world_idx: wi as u16,
                     chance_rr: 0,
+            sink_logp_snap: f64::NAN,
+            sink_energy_snap: f32::NAN,
+            sink_val_snap: f32::NAN,
                 });
             }
         }
@@ -8510,6 +8696,9 @@ impl Tier1 {
             is_chance,
             world_idx: if is_chance { 0 } else { parent_world_idx },
             chance_rr: 0,
+            sink_logp_snap: f64::NAN,
+            sink_energy_snap: f32::NAN,
+            sink_val_snap: f32::NAN,
         };
         let (sel_q_p, mut_q_p, mut_sd, denom) = self.child_sel_vals(&node);
         let need_pos = self.nodes[t as usize]
@@ -8750,6 +8939,9 @@ impl Tier1 {
             is_chance: false,
             world_idx: parent_world_idx,
             chance_rr: 0,
+            sink_logp_snap: f64::NAN,
+            sink_energy_snap: f32::NAN,
+            sink_val_snap: f32::NAN,
         });
         id
     }
@@ -8957,6 +9149,9 @@ impl Tier1 {
                             is_chance: false,
                             world_idx: wi as u16,
                             chance_rr: 0,
+            sink_logp_snap: f64::NAN,
+            sink_energy_snap: f32::NAN,
+            sink_val_snap: f32::NAN,
                         });
                     }
                     if all_w_term {
@@ -9562,11 +9757,16 @@ impl Tier1 {
                             }
                         };
                         if fresh && self.core_pool_ref(wt).is_some() {
-                            let to = self.lattice(wt).nodes[sink as usize].state();
                             let pk = pos_key.unwrap_or_else(|| self.sink_pos_key(wt, sink));
                             pos_key = Some(pk);
-                            if self.core_pool_contains_at(wt, sink, to, pk) {
-                                fresh = false;
+                            let may_hit = self
+                                .core_pool_ref(wt)
+                                .is_some_and(|p| p.sinks.contains(&sink) || p.pos.contains_key(&pk));
+                            if may_hit {
+                                let to = self.lattice(wt).nodes[sink as usize].state().clone();
+                                if self.core_pool_contains_at(wt, sink, &to, pk) {
+                                    fresh = false;
+                                }
                             }
                         }
                         if widen_dump_on() {
@@ -9712,7 +9912,8 @@ impl Tier1 {
             let under_chance = t > 0
                 && self.params.cross_world_share
                 && self.nodes[nd.parent as usize].is_chance;
-            if !under_chance && nd.lattice.is_none() {
+            let defer_lat = under_chance || (t > 0 && self.nodes[0].state.base.spells_enabled);
+            if !defer_lat && !nd.widen_done && nd.lattice.is_none() {
                 self.ensure_node_lattice(t)?;
             }
             self.ensure_synthetic_candidates(t);
@@ -12910,11 +13111,14 @@ mod tests {
                 assert_eq!(nd.n, own + kids, "node {i}");
             }
             assert!((0.0..=1.0).contains(&nd.q()), "node {i} q {}", nd.q());
-            if i > 0 {
-                let p = &t.nodes[nd.parent as usize];
-                let st = &p.lattice.as_ref().unwrap().nodes[nd.sink as usize].state();
-                assert!(st.is_terminal() || st.flipped != p.state.flipped);
-            }
+        }
+        for i in 1..t.nodes.len() {
+            let parent = t.nodes[i].parent;
+            let sink = t.nodes[i].sink;
+            let p_flipped = t.nodes[parent as usize].state.flipped;
+            t.lattice_mut(parent).ensure_state(sink);
+            let st = t.lattice(parent).nodes[sink as usize].state();
+            assert!(st.is_terminal() || st.flipped != p_flipped);
         }
         assert!(t.nodes.iter().all(|n| n.widening == 0));
         // Discovery order: a node's children were found 1st..kth, one per
@@ -13930,6 +14134,9 @@ mod tests {
                 is_chance: false,
                 world_idx: 0,
                 chance_rr: 0,
+            sink_logp_snap: f64::NAN,
+            sink_energy_snap: f32::NAN,
+            sink_val_snap: f32::NAN,
             };
             nd.n = 1;
             let id = t.nodes.len() as u32;
@@ -16070,6 +16277,9 @@ mod tests {
                     is_chance: false,
                     world_idx: 0,
                     chance_rr: 0,
+            sink_logp_snap: f64::NAN,
+            sink_energy_snap: f32::NAN,
+            sink_val_snap: f32::NAN,
                 });
                 t.nodes[0].children.push(id);
             }
@@ -16424,16 +16634,21 @@ mod tests {
             },
         );
         t_mf.run_inflight(&HashLatticeEval, 96, 8).unwrap();
-        let lat0 = t_mf.lattice(0);
-        for &ch in &t_mf.nodes[0].children {
-            let cn = &t_mf.nodes[ch as usize];
-            if cn.sink != NONE {
-                let info = lat0.sink_core_info(&[], cn.sink);
-                assert_eq!(
-                    cn.fates_key, info.fates_key,
-                    "root child fates_key must match immutable sink_core_info().fates_key"
-                );
-            }
+        let root_fates: Vec<(u32, u64)> = t_mf.nodes[0]
+            .children
+            .iter()
+            .filter_map(|&ch| {
+                let cn = &t_mf.nodes[ch as usize];
+                (cn.sink != NONE).then_some((cn.sink, cn.fates_key))
+            })
+            .collect();
+        for (sink, fates_key) in root_fates {
+            t_mf.lattice_mut(0).ensure_state(sink);
+            let info = t_mf.lattice(0).sink_core_info(&[], sink);
+            assert_eq!(
+                fates_key, info.fates_key,
+                "root child fates_key must match immutable sink_core_info().fates_key"
+            );
         }
 
         // 7. Placebo bit-exact parity (`sib_reprice=true, scale=0.0` == `sib_reprice=false`)
@@ -16545,6 +16760,9 @@ mod tests {
                     is_chance: false,
                     world_idx: 0,
                     chance_rr: 0,
+            sink_logp_snap: f64::NAN,
+            sink_energy_snap: f32::NAN,
+            sink_val_snap: f32::NAN,
                 });
                 t.nodes[0].children.push(id);
             }
@@ -17064,6 +17282,9 @@ mod tests {
                     is_chance: false,
                     world_idx: 0,
                     chance_rr: 0,
+            sink_logp_snap: f64::NAN,
+            sink_energy_snap: f32::NAN,
+            sink_val_snap: f32::NAN,
                 });
                 t.nodes[0].children.push(id);
             }
@@ -19759,9 +19980,9 @@ mod cross_world_share_tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        realize_shared_opp_turn, shared_turn_key, spell_turn_required_cards, ExpandOut, ExpandReq,
-        Lattice, LatticeEval, Need, Need1, SharedOppTurn, T1Params, Tier1, ValueOut, Visit,
-        ORIGIN_SHARED,
+        realize_shared_opp_turn, shared_turn_key, spell_turn_required_cards, CorePoolCand,
+        CorePoolState, ExpandOut, ExpandReq, Lattice, LatticeEval, Need, Need1, SharedOppTurn,
+        T1Params, Tier1, ValueOut, Visit, NONE, ORIGIN_LATTICE, ORIGIN_SHARED,
     };
     use crate::game::{encode_cell, Minions, MinionsMove, MinionsState, PHASE_ATTACK};
     use crate::lattice::Cursor;
@@ -20585,5 +20806,623 @@ mod cross_world_share_tests {
             t1.should_inject_shared(w1),
             "after w_1 explores 1 own child, own_quota(1)=1 must allow shared injection"
         );
+    }
+
+    fn make_wave22_sweep_spell_state(seed: u64) -> MinionsState {
+        let mut base = MinionsState::with_map_and_bid(0, 0, 0).with_spells_wave6(seed);
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.water = 0;
+        base.side = 0;
+        base.phase = PHASE_ATTACK;
+        base.turn = 4;
+        base.spawn_locked = false;
+        base.money = [4, 4];
+        base.reinforcements = [[0; NUM_BUYABLE]; 2];
+        base.reinforcements[0][0] = 1;
+        base.reinforcements[1][0] = 1;
+        base.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[idx(1, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[idx(2, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
+        base.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[idx(8, 9) as usize] = encode_cell(1, Unit::ZOMBIE);
+        base.cells[idx(7, 9) as usize] = encode_cell(1, Unit::ZOMBIE);
+        base.prime_nw_hist();
+        base
+    }
+
+    #[test]
+    fn sweep_drops_exhausted_and_cold_interior_lattices_under_spells_and_protects_guards() {
+        let base = make_wave22_sweep_spell_state(0x2201_0001);
+        let worlds = base.sample_spell_worlds(4, 0x2201_0002);
+        assert_eq!(worlds.len(), 4);
+
+        let mut params = T1Params::default();
+        params.spells_det_k = 4;
+        params.cross_world_share = true;
+        params.backup_p = 16.0;
+        params.pw_c = 2.0;
+        params.pw_alpha = 0.5;
+        params.pw_c_deep = 3.0;
+        params.pw_alpha_deep = 0.5;
+        params.t2_take = true;
+        params.ply_dedup = true;
+        params.value_prior_tau = 100.0;
+        params.frac_visits = 2;
+
+        let mut t1 = Tier1::new(
+            StepState::begin(&base.with_spell_cold(&worlds[0]), 0x2201_0003),
+            params.clone(),
+        );
+        t1.set_root_spell_worlds(worlds.clone());
+        t1.run(&ConstEval, 48).unwrap();
+
+        let live_interior: Vec<u32> = (1..t1.nodes.len() as u32)
+            .filter(|&i| {
+                let nd = &t1.nodes[i as usize];
+                nd.lattice.is_some() && !nd.children.is_empty() && nd.terminal.is_none()
+            })
+            .collect();
+        assert!(
+            live_interior.len() >= 5,
+            "expected >= 5 live interior lattices with children, got {}",
+            live_interior.len()
+        );
+        let t_exh = live_interior[0];
+        let t_cold = live_interior[1];
+        let t_inflight = live_interior[2];
+        let t_widening = live_interior[3];
+        let t_pool = live_interior[4];
+
+        // Keep all other nodes warm and non-exhausted so we test each rule/guard precisely.
+        let base_now = 500u32;
+        for nd in t1.nodes.iter_mut() {
+            nd.last_visit = base_now;
+            nd.widen_done = false;
+            nd.widening = 0;
+            nd.inflight = 0;
+        }
+        // Root (`t == 0`): even if widen_done & stale, must NEVER be dropped.
+        t1.nodes[0].widen_done = true;
+        t1.nodes[0].last_visit = 0;
+
+        // Rule A: exhausted interior node (`widen_done == true`) drops immediately (idle == 0).
+        t1.nodes[t_exh as usize].widen_done = true;
+        t1.nodes[t_exh as usize].n = 25;
+        t1.nodes[t_exh as usize].last_visit = base_now;
+
+        // Rule B: cold low-visit interior node (`n == 4`, cooldown = 32 + 2*4 = 40).
+        t1.nodes[t_cold as usize].widen_done = false;
+        t1.nodes[t_cold as usize].n = 4;
+        t1.nodes[t_cold as usize].last_visit = base_now - 39;
+
+        // Guard 1: `inflight > 0` must NOT drop even when `widen_done == true`.
+        t1.nodes[t_inflight as usize].widen_done = true;
+        t1.nodes[t_inflight as usize].inflight = 1;
+
+        // Guard 2: `widening > 0` must NOT drop even when `widen_done == true`.
+        t1.nodes[t_widening as usize].widen_done = true;
+        t1.nodes[t_widening as usize].widening = 1;
+
+        // Guard 3: active `deep_core_pools[t]` must NOT drop even when `widen_done == true`.
+        t1.nodes[t_pool as usize].widen_done = true;
+        let mut pool = CorePoolState::new();
+        pool.sinks.insert(777);
+        pool.by_core.entry(1).or_default().push(CorePoolCand {
+            sink: 777,
+            v0: 0.5,
+            energy: None,
+            prefix: [NONE; 3],
+            core_key: 1,
+            fates_key: 1,
+            core_v2: None,
+            pos_key: (1, false),
+            from_widen: true,
+            origin: ORIGIN_LATTICE,
+        });
+        t1.deep_core_pools.insert(t_pool, pool);
+
+        let exh_before = t1.stats.interior_lat_dropped_exhausted;
+        let cold_before = t1.stats.interior_lat_dropped_cold;
+
+        // Sweep 1 at `base_now` (mode=2): Rule A drops `t_exh`; `t_cold` is at idle=39 < 40 so stays live.
+        t1.sweep_cold_interior_lattices_mode(base_now, 2);
+        assert!(t1.nodes[0].lattice.is_some(), "root lattice must NEVER be dropped");
+        assert!(
+            t1.nodes[t_exh as usize].lattice.is_none(),
+            "Rule A must drop exhausted interior lattice {t_exh}"
+        );
+        assert_eq!(
+            t1.stats.interior_lat_dropped_exhausted,
+            exh_before + 1
+        );
+        for &c in &t1.nodes[t_exh as usize].children {
+            assert_eq!(t1.nodes[c as usize].sink, NONE);
+            assert_eq!(t1.nodes[c as usize].prefix, [NONE; 3]);
+        }
+        assert!(
+            t1.nodes[t_cold as usize].lattice.is_some(),
+            "Rule B must NOT drop before idle >= 32 + 2*n (39 < 40)"
+        );
+        assert!(t1.nodes[t_inflight as usize].lattice.is_some());
+        assert!(t1.nodes[t_widening as usize].lattice.is_some());
+        assert!(t1.nodes[t_pool as usize].lattice.is_some());
+
+        // Default mode=1 (exact Rule A only) must NOT drop cold non-exhausted `t_cold` even at idle=40.
+        t1.sweep_cold_interior_lattices_mode(base_now + 1, 1);
+        assert!(
+            t1.nodes[t_cold as usize].lattice.is_some(),
+            "mode=1 (exact Rule A only) must NOT drop cold non-exhausted lattice {t_cold}"
+        );
+
+        // Sweep 2 at `base_now + 1` (mode=2): `t_cold` hits idle=40 >= 40 -> Rule B drops it!
+        t1.sweep_cold_interior_lattices_mode(base_now + 1, 2);
+        assert!(
+            t1.nodes[t_cold as usize].lattice.is_none(),
+            "Rule B must drop cold low-visit interior lattice {t_cold} at idle=40"
+        );
+        assert_eq!(t1.stats.interior_lat_dropped_cold, cold_before + 1);
+        for &c in &t1.nodes[t_cold as usize].children {
+            assert_eq!(t1.nodes[c as usize].sink, NONE);
+            assert_eq!(t1.nodes[c as usize].prefix, [NONE; 3]);
+        }
+        // Guards still hold.
+        assert!(t1.nodes[0].lattice.is_some());
+        assert!(t1.nodes[t_inflight as usize].lattice.is_some());
+        assert!(t1.nodes[t_widening as usize].lattice.is_some());
+        assert!(t1.nodes[t_pool as usize].lattice.is_some());
+
+        // Guard 4: `t2_feedback = true` must NOT drop exhausted or cold interior lattices.
+        t1.nodes[t_inflight as usize].inflight = 0;
+        t1.nodes[t_inflight as usize].last_visit = 0;
+        t1.params.t2_feedback = true;
+        t1.sweep_cold_interior_lattices(base_now + 500);
+        assert!(
+            t1.nodes[t_inflight as usize].lattice.is_some(),
+            "t2_feedback=true must protect interior lattice from dropping"
+        );
+        assert!(
+            t1.nodes[t_inflight as usize].compacted,
+            "t2_feedback=true falls back to compact_cold"
+        );
+
+        // Guard 5: revisiting an exhausted dropped spell interior node must NOT re-allocate its lattice.
+        t1.params.t2_feedback = false;
+        t1.nodes[0].widen_done = false;
+        t1.nodes[t_widening as usize].widening = 0;
+        t1.deep_core_pools.clear();
+        t1.run(&ConstEval, 16).unwrap();
+        assert!(
+            t1.nodes[t_exh as usize].lattice.is_none(),
+            "exhausted spell interior node must stay lattice=None on revisit"
+        );
+
+        // Guard 6: non-spell game (`spells_enabled == false`) with rerootable root children
+        // must NEVER drop interior lattices (only compact_cold + keep reroot intact).
+        let mut non_spell = MinionsState::with_map_and_bid(0, 0, 0);
+        non_spell.cells = [0; NUM_CELLS];
+        non_spell.pstate = [0; NUM_CELLS];
+        non_spell.water = 0;
+        non_spell.side = 0;
+        non_spell.phase = PHASE_ATTACK;
+        non_spell.turn = 4;
+        non_spell.spawn_locked = false;
+        non_spell.money = [4, 4];
+        non_spell.reinforcements = [[0; NUM_BUYABLE]; 2];
+        non_spell.reinforcements[0][0] = 1;
+        non_spell.reinforcements[1][0] = 1;
+        non_spell.cells[idx(0, 0) as usize] = encode_cell(0, Unit::NECROMANCER);
+        non_spell.cells[idx(1, 0) as usize] = encode_cell(0, Unit::ZOMBIE);
+        non_spell.cells[idx(9, 9) as usize] = encode_cell(1, Unit::NECROMANCER);
+        non_spell.cells[idx(8, 9) as usize] = encode_cell(1, Unit::ZOMBIE);
+        non_spell.prime_nw_hist();
+        assert!(!non_spell.spells_enabled);
+
+        let mut ns_params = T1Params::default();
+        ns_params.pw_c = 2.0;
+        ns_params.pw_alpha = 0.5;
+        ns_params.pw_c_deep = 3.0;
+        ns_params.pw_alpha_deep = 0.5;
+        ns_params.t2_take = true;
+        ns_params.keep_tree_protect_top = 1;
+
+        let mut ns = Tier1::new(StepState::begin(&non_spell, 0x2201_0004), ns_params);
+        ns.run(&ConstEval, 32).unwrap();
+        let rc = ns.nodes[0]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| ns.nodes[c as usize].lattice.is_some())
+            .expect("non-spell root child with lattice");
+        for nd in ns.nodes.iter_mut().skip(1) {
+            nd.widen_done = true;
+            nd.n = 2;
+            nd.last_visit = 0;
+            nd.compacted = false;
+        }
+        ns.sweep_cold_interior_lattices(1000);
+        assert!(
+            ns.nodes[rc as usize].lattice.is_some(),
+            "non-spell rerootable root child must NEVER have its lattice dropped"
+        );
+        assert_eq!(ns.stats.interior_lat_dropped_exhausted, 0);
+        assert_eq!(ns.stats.interior_lat_dropped_cold, 0);
+        ns.reroot(rc);
+        assert!(ns.nodes[0].lattice.is_some());
+    }
+
+    #[test]
+    fn revisit_dropped_cold_interior_lattice_reconstructs_seeds_taken_pos_no_dups() {
+        let base = make_wave22_sweep_spell_state(0x2202_0001);
+        let worlds = base.sample_spell_worlds(4, 0x2202_0002);
+        assert_eq!(worlds.len(), 4);
+
+        let mut params = T1Params::default();
+        params.spells_det_k = 4;
+        params.cross_world_share = true;
+        params.backup_p = 16.0;
+        params.pw_c = 1.0;
+        params.pw_alpha = 0.0; // Focus root on 1 chance node so visits revisit its world children!
+        params.pw_c_deep = 4.0;
+        params.pw_alpha_deep = 0.5;
+        params.t2_take = true;
+        params.ply_dedup = true;
+        params.value_prior_tau = 100.0;
+        params.frac_visits = 2;
+        params.mutant_p = 0.5;
+        params.mutant_fast = true;
+        params.reuse_p = 0.25;
+
+        let mut t1 = Tier1::new(
+            StepState::begin(&base.with_spell_cold(&worlds[0]), 0x2202_0003),
+            params,
+        );
+        t1.set_root_spell_worlds(worlds);
+        t1.run(&ConstEval, 16).unwrap();
+
+        let cid = t1.nodes[0].children[0];
+        assert!(t1.nodes[cid as usize].is_chance);
+        let target = t1.nodes[cid as usize]
+            .children
+            .iter()
+            .copied()
+            .find(|&wk| {
+                let wn = &t1.nodes[wk as usize];
+                wn.lattice.is_some()
+                    && !wn.widen_done
+                    && wn.n <= 8
+                    && !wn.children.is_empty()
+            })
+            .expect("depth-1 world child with live lattice and >= 1 child");
+        let n_before = t1.nodes[target as usize].n;
+        let kids_before = t1.nodes[target as usize].children.len();
+
+        // Force `target` to look cold so Rule B (`mode=2`) drops its lattice.
+        t1.nodes[target as usize].last_visit = 0;
+        let sweep_now = t1.visits_done.saturating_add(128);
+        t1.sweep_cold_interior_lattices_mode(sweep_now, 2);
+        assert!(
+            t1.nodes[target as usize].lattice.is_none(),
+            "expected Rule B to drop cold interior lattice on {target}"
+        );
+        assert!(t1.stats.interior_lat_dropped_cold >= 1);
+        for &c in &t1.nodes[target as usize].children {
+            assert_eq!(t1.nodes[c as usize].sink, NONE);
+            assert_eq!(t1.nodes[c as usize].prefix, [NONE; 3]);
+        }
+
+        // Revisit extensively (both serial and concurrent inflight=8): `ensure_node_lattice`
+        // must reconstruct the lattice, re-seed `taken_pos` from `nd.children`, and widen cleanly
+        // with zero panics and zero duplicate children anywhere in the tree!
+        t1.run(&ConstEval, 24).unwrap();
+        t1.run_inflight(&ConstEval, 64, 8).unwrap();
+
+        assert_eq!(t1.root_inflight, 0);
+        assert!(
+            t1.nodes[target as usize].n > n_before,
+            "dropped cold interior node {target} must be revisited (n: {n_before} -> {})",
+            t1.nodes[target as usize].n
+        );
+        assert!(
+            t1.nodes[target as usize].children.len() > kids_before
+                || t1.nodes[target as usize].widen_done,
+            "revisited cold node {target} must widen new children or exhaust cleanly"
+        );
+
+        // Verify zero duplicate child positions across EVERY non-chance node in the tree,
+        // and exact unweighted p=1 mean on every chance node.
+        for (idx, nd) in t1.nodes.iter().enumerate() {
+            assert_eq!(nd.widening, 0, "node {idx} leaked widening");
+            assert_eq!(nd.inflight, 0, "node {idx} leaked inflight");
+            if nd.is_chance {
+                let expected: f64 = nd
+                    .children
+                    .iter()
+                    .map(|&wk| t1.nodes[wk as usize].q_for_parent())
+                    .sum::<f64>()
+                    / (nd.children.len() as f64);
+                assert!(
+                    (nd.q() - expected).abs() < 1e-6,
+                    "chance node {idx} Q={} != unweighted mean {expected}",
+                    nd.q()
+                );
+                continue;
+            }
+            for i in 0..nd.children.len() {
+                let ca = &t1.nodes[nd.children[i] as usize];
+                if ca.is_chance {
+                    continue;
+                }
+                for j in (i + 1)..nd.children.len() {
+                    let cb = &t1.nodes[nd.children[j] as usize];
+                    if cb.is_chance {
+                        continue;
+                    }
+                    let dup = ca.world_idx == cb.world_idx
+                        && ca.state.flipped == cb.state.flipped
+                        && ca.state.base.state.same_position(&cb.state.base.state);
+                    assert!(
+                        !dup,
+                        "duplicate child position under node {idx} (children {} and {}, total kids={})",
+                        nd.children[i],
+                        nd.children[j],
+                        nd.children.len()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rule_a_drop_preserves_bit_identical_priors_and_rule_b_rebuild_preserves_logp_scale() {
+        struct SkewEval;
+        impl LatticeEval for SkewEval {
+            fn both(
+                &self,
+                reqs: &[ExpandReq<'_>],
+                states: &[&StepState],
+            ) -> Result<(Vec<ExpandOut>, Vec<ValueOut>)> {
+                let outs = reqs
+                    .iter()
+                    .map(|r| {
+                        let n = r.slots.len();
+                        let logits = (0..n)
+                            .map(|i| -0.7 * (i as f32) + ((r.slots[i].0 as f32) * 0.13))
+                            .collect();
+                        let values = (0..n)
+                            .map(|i| 0.4 + 0.05 * ((i % 5) as f32))
+                            .collect();
+                        ExpandOut {
+                            value: 0.5,
+                            logits,
+                            values,
+                            trunk: None,
+                            energy: 0.0,
+                        }
+                    })
+                    .collect();
+                let vals = states
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| ValueOut {
+                        v: 0.45 + 0.03 * ((i % 4) as f32),
+                        trunk: None,
+                    })
+                    .collect();
+                Ok((outs, vals))
+            }
+        }
+
+        let base = make_wave22_sweep_spell_state(0x2203_0001);
+        let worlds = base.sample_spell_worlds(4, 0x2203_0002);
+        assert_eq!(worlds.len(), 4);
+
+        // Production-style `PriMode::SinkLogp` (`value_prior_tau = 0.0`, `energy_prior = false`).
+        let mut params = T1Params::default();
+        params.spells_det_k = 4;
+        params.cross_world_share = false;
+        params.backup_p = 16.0;
+        params.pw_c = 1.0;
+        params.pw_alpha = 0.0;
+        params.pw_c_deep = 4.0;
+        params.pw_alpha_deep = 0.5;
+        params.t2_take = true;
+        params.ply_dedup = true;
+        params.value_prior_tau = 0.0;
+        params.energy_prior = false;
+
+        let mut t1 = Tier1::new(
+            StepState::begin(&base.with_spell_cold(&worlds[0]), 0x2203_0003),
+            params.clone(),
+        );
+        t1.set_root_spell_worlds(worlds.clone());
+        t1.run(&SkewEval, 32).unwrap();
+
+        let cid = t1.nodes[0].children[0];
+        assert!(t1.nodes[cid as usize].is_chance);
+        let mut cands: Vec<u32> = t1.nodes[cid as usize]
+            .children
+            .iter()
+            .copied()
+            .filter(|&wk| {
+                let wn = &t1.nodes[wk as usize];
+                wn.lattice.is_some()
+                    && wn
+                        .children
+                        .iter()
+                        .filter(|&&c| t1.nodes[c as usize].sink != NONE)
+                        .count()
+                        >= 2
+            })
+            .collect();
+        assert!(
+            cands.len() >= 2,
+            "expected >= 2 depth-1 world nodes with >= 2 lattice sink children, got {}",
+            cands.len()
+        );
+        let t_exh = cands.remove(0);
+        let t_cold = cands.remove(0);
+
+        t1.nodes[t_exh as usize].cache = None;
+        let p_before_uncached = t1.priors(t_exh);
+        t1.ensure_pri_cache(t_exh);
+        let p_before_cached = t1.priors(t_exh);
+        let p_min = p_before_uncached
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let p_max = p_before_uncached
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            p_max - p_min > 1e-4,
+            "test setup must have strictly non-uniform SinkLogp priors: {p_before_uncached:?}"
+        );
+        for (a, b) in p_before_uncached.iter().zip(&p_before_cached) {
+            assert!((a - b).abs() < 1e-15);
+        }
+
+        // Rule A drop: priors (both uncached and after ensure_pri_cache) must be BIT-IDENTICAL.
+        t1.nodes[t_exh as usize].widen_done = true;
+        t1.sweep_cold_interior_lattices(t1.visits_done);
+        assert!(t1.nodes[t_exh as usize].lattice.is_none());
+        let p_after_uncached = t1.priors(t_exh);
+        t1.ensure_pri_cache(t_exh);
+        let p_after_cached = t1.priors(t_exh);
+        assert_eq!(p_before_uncached.len(), p_after_uncached.len());
+        for i in 0..p_before_uncached.len() {
+            assert_eq!(
+                p_before_uncached[i].to_bits(),
+                p_after_uncached[i].to_bits(),
+                "Rule A uncached prior[{i}] drifted: {} vs {}",
+                p_before_uncached[i],
+                p_after_uncached[i]
+            );
+            assert_eq!(
+                p_before_cached[i].to_bits(),
+                p_after_cached[i].to_bits(),
+                "Rule A cached prior[{i}] drifted: {} vs {}",
+                p_before_cached[i],
+                p_after_cached[i]
+            );
+        }
+
+        // EnergyPrior + node_energy_z_stats bit-exactness across Rule A drop.
+        let mut ep_params = params.clone();
+        ep_params.energy_prior = true;
+        let mut t_en = Tier1::new(
+            StepState::begin(&base.with_spell_cold(&worlds[0]), 0x2203_0004),
+            ep_params,
+        );
+        t_en.set_root_spell_worlds(worlds);
+        t_en.run(&SkewEval, 20).unwrap();
+        let en_cid = t_en.nodes[0].children[0];
+        let t_en_node = t_en.nodes[en_cid as usize]
+            .children
+            .iter()
+            .copied()
+            .find(|&wk| {
+                let wn = &t_en.nodes[wk as usize];
+                wn.lattice.is_some()
+                    && wn
+                        .children
+                        .iter()
+                        .filter(|&&c| t_en.nodes[c as usize].sink != NONE)
+                        .count()
+                        >= 2
+            })
+            .expect("depth-1 node with >= 2 sink children");
+        {
+            let sinks: Vec<u32> = t_en.nodes[t_en_node as usize]
+                .children
+                .iter()
+                .map(|&c| t_en.nodes[c as usize].sink)
+                .collect();
+            let lat = t_en.nodes[t_en_node as usize].lattice.as_mut().expect("lattice");
+            for (k, s) in sinks.into_iter().enumerate() {
+                if s != NONE {
+                    lat.feed_energy(s, 1.0 + 1.75 * (k as f32));
+                }
+            }
+        }
+        t_en.nodes[t_en_node as usize].cache = None;
+        let ep_before = t_en.priors(t_en_node);
+        t_en.ensure_pri_cache(t_en_node);
+        let ep_before_cached = t_en.priors(t_en_node);
+        let z_before = t_en.node_energy_z_stats(t_en_node, false).expect("z_stats");
+        t_en.nodes[t_en_node as usize].widen_done = true;
+        t_en.sweep_cold_interior_lattices(t_en.visits_done);
+        assert!(t_en.nodes[t_en_node as usize].lattice.is_none());
+        let ep_after = t_en.priors(t_en_node);
+        t_en.ensure_pri_cache(t_en_node);
+        let ep_after_cached = t_en.priors(t_en_node);
+        let z_after = t_en
+            .node_energy_z_stats(t_en_node, false)
+            .expect("z_stats after drop");
+        for i in 0..ep_before.len() {
+            assert_eq!(ep_before[i].to_bits(), ep_after[i].to_bits());
+            assert_eq!(ep_before_cached[i].to_bits(), ep_after_cached[i].to_bits());
+        }
+        assert_eq!(z_before.0.to_bits(), z_after.0.to_bits());
+        assert_eq!(z_before.1.to_bits(), z_after.1.to_bits());
+
+        // Rule B rebuild scale parity: old kids retain their real negative `snap_logp`
+        // (not 0.0), so new kids widened after rebuild share the same log-prior scale!
+        let old_logps: Vec<(u32, f64)> = {
+            let lat = t1.nodes[t_cold as usize].lattice.as_ref().expect("lattice");
+            t1.nodes[t_cold as usize]
+                .children
+                .iter()
+                .filter_map(|&c| {
+                    let s = t1.nodes[c as usize].sink;
+                    (s != NONE).then(|| (c, lat.sink_logp(s)))
+                })
+                .collect()
+        };
+        assert!(
+            old_logps.iter().any(|&(_, lp)| lp < -0.5),
+            "expected negative sink_logp on t_cold's lattice children: {old_logps:?}"
+        );
+        // Verify `drop_mode = 1` (Rule A exact only) does NOT drop cold non-exhausted `t_cold`,
+        // while `drop_mode = 2` (Rule A + Rule B) drops `t_cold`.
+        t1.nodes[t_cold as usize].widen_done = false;
+        t1.nodes[t_cold as usize].n = 4;
+        t1.nodes[t_cold as usize].last_visit = 0;
+        let old_kids_len = t1.nodes[t_cold as usize].children.len();
+        t1.sweep_cold_interior_lattices_mode(t1.visits_done.saturating_add(128), 1);
+        assert!(
+            t1.nodes[t_cold as usize].lattice.is_some(),
+            "drop_mode=1 (Rule A only) must NOT drop cold non-exhausted interior lattice"
+        );
+        t1.sweep_cold_interior_lattices_mode(t1.visits_done.saturating_add(128), 2);
+        assert!(t1.nodes[t_cold as usize].lattice.is_none());
+        for &(c, lp) in &old_logps {
+            assert_eq!(
+                t1.nodes[c as usize].snap_logp().map(f64::to_bits),
+                Some(lp.to_bits()),
+                "child {c} must preserve exact sink_logp snapshot across drop"
+            );
+        }
+        // Revisit to rebuild `t_cold`'s lattice and widen new children.
+        t1.run(&SkewEval, 48).unwrap();
+        assert!(
+            t1.stats.interior_lat_rebuilt >= 1,
+            "expected Rule B revisit to increment interior_lat_rebuilt"
+        );
+        if t1.nodes[t_cold as usize].children.len() > old_kids_len
+            && t1.nodes[t_cold as usize].lattice.is_some()
+        {
+            t1.nodes[t_cold as usize].cache = None;
+            let ps = t1.priors(t_cold);
+            let max_new_p = ps[old_kids_len..]
+                .iter()
+                .copied()
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_new_p > 1e-3,
+                "rebuilt children must not be crushed to ~0 by old kids (e^0 bug): ps={ps:?}"
+            );
+        }
     }
 }
