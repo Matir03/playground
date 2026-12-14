@@ -7571,6 +7571,9 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
     let mut blinked = [0u8; NUM_BUYABLE];
     let mut origin = [NO_CELL; NUM_CELLS];
     let mut enemy_pos = [NO_CELL; NUM_CELLS];
+    let mut enemy_cells = [NO_CELL; NUM_CELLS];
+    let mut n_enemies = 0usize;
+    let mut enemy_fate = [TARGET_STAY; NUM_CELLS];
     let mut exiled: Bb = 0;
     for c in 0..NUM_CELLS as u8 {
         if let Some((sd, _)) = base.piece_at(c) {
@@ -7578,6 +7581,8 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
                 origin[c as usize] = c;
             } else {
                 enemy_pos[c as usize] = c;
+                enemy_cells[n_enemies] = c;
+                n_enemies += 1;
             }
         }
     }
@@ -7628,7 +7633,26 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
             }
             _ => {}
         }
+        let reinf_before = s.reinforcements[1];
         s = Minions::apply(&s, &m);
+        for &ec in &enemy_cells[..n_enemies] {
+            let cur_e = enemy_pos[ec as usize];
+            if cur_e == NO_CELL {
+                continue;
+            }
+            if s.piece_at(cur_e).is_none_or(|(sd, _)| sd == 0) {
+                let bounced_now = base.piece_at(ec).is_some_and(|(_, u)| {
+                    u.reinforcement_slot()
+                        .is_some_and(|slot| s.reinforcements[1][slot] > reinf_before[slot])
+                });
+                enemy_fate[ec as usize] = if bounced_now {
+                    TARGET_UNSUMMON
+                } else {
+                    TARGET_KILL
+                };
+                enemy_pos[ec as usize] = NO_CELL;
+            }
+        }
     }
     for c in 0..NUM_CELLS as u8 {
         if let Some((0, u)) = base.piece_at(c) {
@@ -7664,11 +7688,11 @@ pub fn verify(base: &MinionsState, spec: &TurnSpec, order: &[MinionsMove]) -> Re
         }
         if let Some((1, u)) = base.piece_at(c) {
             let cur_e = enemy_pos[c as usize];
-            let gone = cur_e == NO_CELL || s.piece_at(cur_e).is_none_or(|(side, _)| side == 0);
+            let actual = enemy_fate[c as usize];
             let want = spec.targets[c as usize];
-            if gone != (want != TARGET_STAY) {
+            if actual != want {
                 return Err(format!(
-                    "enemy {u:?} at {c} (cur {cur_e}): fate {want}, gone {gone}"
+                    "enemy {u:?} at {c} (cur {cur_e}): fate {want}, got {actual}"
                 ));
             }
             if want == TARGET_UNSUMMON {
@@ -13768,7 +13792,7 @@ mod wave26_ref_ea7e68a {
         attack_part_combat_only_fast, move_dest_opt, offset_index, TurnSpec, MOVE_DEST, MOVE_EXILE,
         N_OFFSETS, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
     };
-    use crate::units::{Attack, NUM_TERRAINS};
+    use crate::units::{Attack, NUM_BUYABLE, NUM_TERRAINS};
 
     use super::{
         build_combat_spell_plan, build_combat_spell_plan_with_state, find_enemy_necro_kill_fix,
@@ -18379,5 +18403,742 @@ mod wave26_ref_ea7e68a {
         let all = sets.clone();
         sets.retain(|&s| !all.iter().any(|&t| t != s && t & s == t));
         sets
+    }
+
+    /// Verbatim frozen `sat::verify` from commit `ea7e68a` for Wave 27 differential auditing.
+    pub(super) fn verify_ea7e68a(
+        base: &MinionsState,
+        spec: &TurnSpec,
+        order: &[MinionsMove],
+    ) -> Result<(), String> {
+        let mut s = base.clone();
+        let mut bounced = [0u8; NUM_BUYABLE];
+        let mut blinked = [0u8; NUM_BUYABLE];
+        let mut origin = [NO_CELL; NUM_CELLS];
+        let mut enemy_pos = [NO_CELL; NUM_CELLS];
+        let mut exiled: Bb = 0;
+        for c in 0..NUM_CELLS as u8 {
+            if let Some((sd, _)) = base.piece_at(c) {
+                if sd == 0 {
+                    origin[c as usize] = c;
+                } else {
+                    enemy_pos[c as usize] = c;
+                }
+            }
+        }
+        for &m in order {
+            if let MinionsMove::Attack { to, .. } | MinionsMove::AttackSplit { to, .. } = m {
+                if s.piece_at(to).is_none_or(|(side, _)| side == 0) {
+                    continue;
+                }
+            }
+            if !Minions::is_legal(&s, &m) {
+                return Err(format!("illegal {m:?}"));
+            }
+            match m {
+                MinionsMove::Move { .. } | MinionsMove::Cycle { .. } => {
+                    let moved: Vec<(u8, u8)> = m
+                        .relocations()
+                        .map(|(f, t)| (origin[f as usize], t))
+                        .collect();
+                    for (f, _) in m.relocations() {
+                        origin[f as usize] = NO_CELL;
+                    }
+                    for (o, t) in moved {
+                        origin[t as usize] = o;
+                    }
+                }
+                MinionsMove::Exile { at } => {
+                    let o = origin[at as usize];
+                    if o == NO_CELL {
+                        return Err(format!("exile at {at} has no friendly origin"));
+                    }
+                    s = Minions::apply(&s, &m);
+                    if s.piece_at(at).is_none_or(|(sd, _)| sd != 0) {
+                        exiled |= bit(o);
+                        origin[at as usize] = NO_CELL;
+                    }
+                    continue;
+                }
+                MinionsMove::CastSpell2 {
+                    spell,
+                    target,
+                    target2,
+                } if spell.is_cat2a_disp() && (target2 as usize) < NUM_CELLS => {
+                    for cur in &mut enemy_pos {
+                        if *cur == target {
+                            *cur = target2;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            s = Minions::apply(&s, &m);
+        }
+        for c in 0..NUM_CELLS as u8 {
+            if let Some((0, u)) = base.piece_at(c) {
+                let k = spec.moves[c as usize];
+                if k == MOVE_EXILE {
+                    if !has(exiled, c) {
+                        return Err(format!("friend from {c} not exiled"));
+                    }
+                    let dur = base.unit_dur_at(c);
+                    let blinks = if dur.doom_count() > 0 {
+                        if dur.soul_catcher_count() > 0 {
+                            true
+                        } else if dur.has_undying() {
+                            base.stats_for(0, u).blink
+                                && (base.pstate[c as usize] & EXHAUSTED == 0)
+                        } else {
+                            false
+                        }
+                    } else {
+                        base.effective_stats_at(c).blink
+                            && (base.pstate[c as usize] & EXHAUSTED == 0)
+                    };
+                    if blinks {
+                        if let Some(slot) = u.reinforcement_slot() {
+                            blinked[slot] += 1;
+                        }
+                    }
+                } else {
+                    let d = move_dest_opt(c as usize, k)
+                        .ok_or_else(|| format!("bad move {k} from {c}"))? as u8;
+                    if s.piece_at(d) != Some((0, u)) || origin[d as usize] != c {
+                        return Err(format!("friend from {c} not at {d}"));
+                    }
+                }
+            }
+            if let Some((1, u)) = base.piece_at(c) {
+                let cur_e = enemy_pos[c as usize];
+                let gone = cur_e == NO_CELL || s.piece_at(cur_e).is_none_or(|(side, _)| side == 0);
+                let want = spec.targets[c as usize];
+                if gone != (want != TARGET_STAY) {
+                    return Err(format!(
+                        "enemy {u:?} at {c} (cur {cur_e}): fate {want}, gone {gone}"
+                    ));
+                }
+                if want == TARGET_UNSUMMON {
+                    if let Some(k) = u.reinforcement_slot() {
+                        bounced[k] += 1;
+                    }
+                }
+            }
+        }
+        for k in 0..NUM_BUYABLE {
+            let got_uns = s.reinforcements[1][k] - base.reinforcements[1][k];
+            if got_uns != bounced[k] {
+                return Err(format!(
+                    "slot {k}: {got_uns} unsummoned, {} declared",
+                    bounced[k]
+                ));
+            }
+            let got_blk = s.reinforcements[0][k] - base.reinforcements[0][k];
+            if got_blk != blinked[k] {
+                return Err(format!(
+                    "slot {k}: {got_blk} blinked to reinforcements, {} declared",
+                    blinked[k]
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wave27_verify_per_cell_tests {
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::wave26_ref_ea7e68a::verify_ea7e68a;
+    use super::{populate_combat_spell_spec, spell_sat_complete, verify, Fix, SatResult};
+    use crate::bitboard::{bit, has};
+    use crate::direct_spell_dp::{try_solve_direct, DirectResult};
+    use crate::game::{encode_cell, MinionsMove, MinionsState, PHASE_ATTACK};
+    use crate::map::{idx, NUM_CELLS};
+    use crate::spells::{
+        SpellId, FULL_46_SPELL_MASK, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
+    };
+    use crate::turn::{TurnSpec, NO_MOVE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON};
+    use crate::units::{RosterRef, Unit, UnitDef, UnitTable, CAT_SORCERER};
+
+    fn w27_roster() -> RosterRef {
+        // 0: Grunt (atk 1, def 2, spd 1, rng 1)
+        // 1: Brute (atk 2, def 3, spd 1, rng 1)
+        // 2: PersTank (atk 1, def 2, spd 1, rng 1, persistent)
+        // 3: Unsummoner (`*`, def 2, spd 1, rng 2)
+        // 4: Sorcerer (`**`, persistent)
+        // 5: Flurry3 (atk 3 flurry, def 3, spd 1, rng 1)
+        let grunt = UnitDef::new(1, 1, 1, 2, 1, 1, false, false, false, false);
+        let brute = UnitDef::new(2, 1, 2, 3, 1, 1, false, false, false, false);
+        let pers = UnitDef::new(3, 1, 1, 2, 1, 1, false, false, true, false);
+        let unsum = UnitDef::new_unsummon(3, 1, 2, 1, 2, false, false, false, false);
+        let flurry = UnitDef::new(3, 1, 3, 3, 1, 1, false, false, false, false)
+            .with_keywords(true, false);
+        UnitTable::from_slice(&[
+            grunt,
+            brute,
+            pers,
+            unsum,
+            CAT_SORCERER,
+            flurry,
+        ])
+    }
+
+    fn make_board(roster: RosterRef, hand: &[(SpellId, u8)], mana: i8) -> MinionsState {
+        let mask = roster.all_buyable_mask();
+        let mut s = MinionsState::with_bid(0)
+            .with_roster(roster, [mask, mask])
+            .with_spells_empty_hands(FULL_46_SPELL_MASK, false, 27);
+        s.cells = [0; NUM_CELLS];
+        s.pstate = [0; NUM_CELLS];
+        s.side = 0;
+        s.phase = PHASE_ATTACK;
+        s.turn = 2;
+        s.spawn_locked = false;
+        if let Some(sp) = s.spells.as_deref_mut() {
+            sp.mana = mana;
+            let cold = sp.cold_mut();
+            for &(id, cnt) in hand {
+                cold.hands[0][id.index()] = cnt;
+            }
+        }
+        s
+    }
+
+    fn spec_for_stay_friends(base: &MinionsState, target_fates: &[(u8, u8)]) -> TurnSpec {
+        let mut spec = TurnSpec::default();
+        spec.moves = [NO_MOVE; NUM_CELLS];
+        for c in 0..NUM_CELLS as u8 {
+            if let Some((0, _)) = base.piece_at(c) {
+                spec.moves[c as usize] = 0;
+            }
+        }
+        for &(ec, t) in target_fates {
+            spec.targets[ec as usize] = t;
+        }
+        spec
+    }
+
+    /// Wave 27 (`#967`, `#968`): unit coverage of per-cell kill-vs-unsummon tracking in
+    /// `sat::verify` across `Persistent`, `Undying`, `SoulCatcher`, `ImpendingDoom`,
+    /// `WildCard`-uns/dmg/disp, and identical-unit Kill/Unsummon swap rejection.
+    #[test]
+    fn wave27_verify_per_cell_mechanics_and_swap_rejection() {
+        let roster = w27_roster();
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+
+        // 1. Identical non-persistent enemies: `e_a` unsummoned, `e_b` killed -> swapped spec
+        //    passes frozen `verify_ea7e68a` (confirming the hole) and is REJECTED by new `verify`.
+        {
+            let mut base = make_board(roster, &[], 0);
+            let f_u = idx(2, 2);
+            let f_b = idx(2, 4);
+            let e_a = idx(3, 2);
+            let e_b = idx(3, 4);
+            base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            base.cells[f_u as usize] = encode_cell(0, Unit::slot(3)); // Unsummoner
+            base.cells[f_b as usize] = encode_cell(0, Unit::slot(1)); // Brute (atk 2)
+            base.cells[e_a as usize] = encode_cell(1, Unit::slot(0)); // Grunt (def 2)
+            base.cells[e_b as usize] = encode_cell(1, Unit::slot(0)); // Grunt (def 2)
+            let order = vec![
+                MinionsMove::Attack { from: f_u, to: e_a },
+                MinionsMove::Attack { from: f_b, to: e_b },
+            ];
+            let true_spec = spec_for_stay_friends(
+                &base,
+                &[(n1, TARGET_STAY), (e_a, TARGET_UNSUMMON), (e_b, TARGET_KILL)],
+            );
+            let swap_spec = spec_for_stay_friends(
+                &base,
+                &[(n1, TARGET_STAY), (e_a, TARGET_KILL), (e_b, TARGET_UNSUMMON)],
+            );
+            assert!(verify(&base, &true_spec, &order).is_ok());
+            assert!(verify_ea7e68a(&base, &swap_spec, &order).is_ok());
+            assert!(verify(&base, &swap_spec, &order).is_err());
+        }
+
+        // 2. `Persistent` path:
+        //    - Plain `Persistent` enemy hit by `Attack::Unsummon` + `SpellId::Unsummon` (1+1 = 2 dmg)
+        //      dies -> `TARGET_KILL` passes, `TARGET_UNSUMMON` rejected.
+        //    - Identical `Persistent` enemy with `SoulCatcher(1)` killed by damage -> bounces to
+        //      reinforcements -> `TARGET_UNSUMMON` passes; swapping the two identical `Persistent`
+        //      enemies is REJECTED by `verify`.
+        {
+            let mut base = make_board(
+                roster,
+                &[(SpellId::Unsummon, 1), (SpellId::Dismember, 1)],
+                6,
+            );
+            let f_u = idx(2, 2);
+            let e_plain = idx(3, 2);
+            let e_sc = idx(3, 4);
+            base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            base.cells[f_u as usize] = encode_cell(0, Unit::slot(3));
+            base.cells[e_plain as usize] = encode_cell(1, Unit::slot(2)); // Persistent def=2
+            base.cells[e_sc as usize] = encode_cell(1, Unit::slot(2)); // Persistent def=2 + SC(1)
+            base.set_damage_on(e_sc, 1);
+            let st_sc = base.stats_for(1, Unit::slot(2));
+            if let Some(sp) = base.spells.as_deref_mut() {
+                sp.unit_durs[e_sc as usize].apply_spell(&st_sc, SpellId::SoulCatcher);
+                sp.has_any_dur = true;
+            }
+            let order = vec![
+                MinionsMove::Attack {
+                    from: f_u,
+                    to: e_plain,
+                },
+                MinionsMove::CastSpell {
+                    spell: SpellId::Unsummon,
+                    target: e_plain,
+                },
+                MinionsMove::CastSpell {
+                    spell: SpellId::Dismember,
+                    target: e_sc,
+                },
+            ];
+            let mut true_spec = spec_for_stay_friends(
+                &base,
+                &[
+                    (n1, TARGET_STAY),
+                    (e_plain, TARGET_KILL),
+                    (e_sc, TARGET_UNSUMMON),
+                ],
+            );
+            populate_combat_spell_spec(&base, &order, &mut true_spec);
+            let mut swap_spec = true_spec;
+            swap_spec.targets[e_plain as usize] = TARGET_UNSUMMON;
+            swap_spec.targets[e_sc as usize] = TARGET_KILL;
+            assert!(verify(&base, &true_spec, &order).is_ok());
+            assert!(verify_ea7e68a(&base, &swap_spec, &order).is_ok());
+            assert!(verify(&base, &swap_spec, &order).is_err());
+        }
+
+        // 3. `Undying` path:
+        //    - Single lethal hit on `Undying` revives it in place -> `TARGET_STAY` passes, `TARGET_KILL` fails.
+        //    - Second hit kills (`TARGET_KILL`) or unsummons (`TARGET_UNSUMMON`); swapping two identical
+        //      enemies (one revived+killed, one unsummoned) is REJECTED by `verify`.
+        {
+            let mut base = make_board(
+                roster,
+                &[(SpellId::Dismember, 1), (SpellId::Unsummon, 1)],
+                9,
+            );
+            let f_b = idx(2, 2);
+            let e_u = idx(3, 2);
+            let e_v = idx(3, 4);
+            base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            base.cells[f_b as usize] = encode_cell(0, Unit::slot(1)); // Brute (atk 2)
+            base.cells[e_u as usize] = encode_cell(1, Unit::slot(0));
+            base.cells[e_v as usize] = encode_cell(1, Unit::slot(0));
+            base.set_damage_on(e_u, 1);
+            base.set_damage_on(e_v, 1);
+            let st_g = base.stats_for(1, Unit::slot(0));
+            if let Some(sp) = base.spells.as_deref_mut() {
+                sp.unit_durs[e_u as usize].apply_spell(&st_g, SpellId::Undying);
+                sp.has_any_dur = true;
+            }
+            // Single lethal hit on Undying -> still alive (`TARGET_STAY`).
+            let order_revive = vec![MinionsMove::CastSpell {
+                spell: SpellId::Dismember,
+                target: e_u,
+            }];
+            let mut stay_spec = spec_for_stay_friends(
+                &base,
+                &[(n1, TARGET_STAY), (e_u, TARGET_STAY), (e_v, TARGET_STAY)],
+            );
+            populate_combat_spell_spec(&base, &order_revive, &mut stay_spec);
+            assert!(verify(&base, &stay_spec, &order_revive).is_ok());
+            let mut bad_kill = stay_spec;
+            bad_kill.targets[e_u as usize] = TARGET_KILL;
+            assert!(verify(&base, &bad_kill, &order_revive).is_err());
+
+            // Revive via `Dismember`, then lethal `Attack` kills `e_u`; `Unsummon` bounces `e_v`.
+            let order_pair = vec![
+                MinionsMove::CastSpell {
+                    spell: SpellId::Dismember,
+                    target: e_u,
+                },
+                MinionsMove::Attack { from: f_b, to: e_u },
+                MinionsMove::CastSpell {
+                    spell: SpellId::Unsummon,
+                    target: e_v,
+                },
+            ];
+            let mut true_spec = spec_for_stay_friends(
+                &base,
+                &[
+                    (n1, TARGET_STAY),
+                    (e_u, TARGET_KILL),
+                    (e_v, TARGET_UNSUMMON),
+                ],
+            );
+            populate_combat_spell_spec(&base, &order_pair, &mut true_spec);
+            let mut swap_spec = true_spec;
+            swap_spec.targets[e_u as usize] = TARGET_UNSUMMON;
+            swap_spec.targets[e_v as usize] = TARGET_KILL;
+            assert!(verify(&base, &true_spec, &order_pair).is_ok());
+            assert!(verify_ea7e68a(&base, &swap_spec, &order_pair).is_ok());
+            assert!(verify(&base, &swap_spec, &order_pair).is_err());
+        }
+
+        // 4. `SoulCatcher` + `ImpendingDoom` paths:
+        //    - `e_doom`: `ImpendingDoom(1)` hit by `*` unsummon -> leave-play doom kills (`TARGET_KILL`).
+        //    - `e_sc_doom_dmg`: `SoulCatcher(1) + ImpendingDoom(1)` hit by lethal damage -> dies (`TARGET_KILL`).
+        //    - `e_sc_doom_star`: `SoulCatcher(1) + ImpendingDoom(1)` hit by `*` unsummon -> doom stripped first,
+        //      SC saves to reinforcements (`TARGET_UNSUMMON`).
+        //    Verify true fates pass AND swapping `e_doom` (`KILL`) with `e_sc_doom_star` (`UNSUMMON`) is REJECTED!
+        {
+            let mut base = make_board(
+                roster,
+                &[(SpellId::Unsummon, 2), (SpellId::Dismember, 1)],
+                9,
+            );
+            let e_doom = idx(3, 2);
+            let e_sc_doom_dmg = idx(3, 3);
+            let e_sc_doom_star = idx(3, 4);
+            base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            base.cells[e_doom as usize] = encode_cell(1, Unit::slot(0));
+            base.cells[e_sc_doom_dmg as usize] = encode_cell(1, Unit::slot(0));
+            base.cells[e_sc_doom_star as usize] = encode_cell(1, Unit::slot(0));
+            base.set_damage_on(e_doom, 1);
+            base.set_damage_on(e_sc_doom_dmg, 1);
+            base.set_damage_on(e_sc_doom_star, 1);
+            let st_g = base.stats_for(1, Unit::slot(0));
+            if let Some(sp) = base.spells.as_deref_mut() {
+                sp.unit_durs[e_doom as usize].apply_spell(&st_g, SpellId::ImpendingDoom);
+                sp.unit_durs[e_sc_doom_dmg as usize].apply_spell(&st_g, SpellId::SoulCatcher);
+                sp.unit_durs[e_sc_doom_dmg as usize].apply_spell(&st_g, SpellId::ImpendingDoom);
+                sp.unit_durs[e_sc_doom_star as usize].apply_spell(&st_g, SpellId::SoulCatcher);
+                sp.unit_durs[e_sc_doom_star as usize].apply_spell(&st_g, SpellId::ImpendingDoom);
+                sp.has_any_dur = true;
+            }
+            let order = vec![
+                MinionsMove::CastSpell {
+                    spell: SpellId::Unsummon,
+                    target: e_doom,
+                },
+                MinionsMove::CastSpell {
+                    spell: SpellId::Dismember,
+                    target: e_sc_doom_dmg,
+                },
+                MinionsMove::CastSpell {
+                    spell: SpellId::Unsummon,
+                    target: e_sc_doom_star,
+                },
+            ];
+            let mut true_spec = spec_for_stay_friends(
+                &base,
+                &[
+                    (n1, TARGET_STAY),
+                    (e_doom, TARGET_KILL),
+                    (e_sc_doom_dmg, TARGET_KILL),
+                    (e_sc_doom_star, TARGET_UNSUMMON),
+                ],
+            );
+            populate_combat_spell_spec(&base, &order, &mut true_spec);
+            let mut swap_spec = true_spec;
+            swap_spec.targets[e_doom as usize] = TARGET_UNSUMMON;
+            swap_spec.targets[e_sc_doom_star as usize] = TARGET_KILL;
+            assert!(verify(&base, &true_spec, &order).is_ok());
+            assert!(verify_ea7e68a(&base, &swap_spec, &order).is_ok());
+            assert!(verify(&base, &swap_spec, &order).is_err());
+        }
+
+        // 5. `WildCard`-uns + `WildCard`-dmg + `WildCard`-disp onto a vacated enemy cell:
+        //    - `e_a` (at `(3,2)`) unsummoned by `WildCard(UNSUMMON)`.
+        //    - `e_b` (at `(3,3)`, damaged 1/2) displaced by `WildCard` onto `(3,2)` (the vacated
+        //      cell of `e_a`!) and then killed by `WildCard(DAMAGE)`.
+        //    True spec (`e_a = UNSUMMON, e_b = KILL`) passes; swapped spec is REJECTED!
+        {
+            let mut base = make_board(roster, &[(SpellId::WildCard, 3)], 9);
+            let e_a = idx(3, 2);
+            let e_b = idx(3, 3);
+            base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            base.cells[e_a as usize] = encode_cell(1, Unit::slot(0));
+            base.cells[e_b as usize] = encode_cell(1, Unit::slot(0));
+            base.set_damage_on(e_a, 1);
+            base.set_damage_on(e_b, 1);
+            let order = vec![
+                MinionsMove::CastSpell2 {
+                    spell: SpellId::WildCard,
+                    target: e_a,
+                    target2: WILD_CARD_MODE_UNSUMMON,
+                },
+                MinionsMove::CastSpell2 {
+                    spell: SpellId::WildCard,
+                    target: e_b,
+                    target2: e_a,
+                },
+                MinionsMove::CastSpell2 {
+                    spell: SpellId::WildCard,
+                    target: e_a,
+                    target2: WILD_CARD_MODE_DAMAGE,
+                },
+            ];
+            let mut true_spec = spec_for_stay_friends(
+                &base,
+                &[(n1, TARGET_STAY), (e_a, TARGET_UNSUMMON), (e_b, TARGET_KILL)],
+            );
+            populate_combat_spell_spec(&base, &order, &mut true_spec);
+            let mut swap_spec = true_spec;
+            swap_spec.targets[e_a as usize] = TARGET_KILL;
+            swap_spec.targets[e_b as usize] = TARGET_UNSUMMON;
+            assert!(verify(&base, &true_spec, &order).is_ok());
+            assert!(verify_ea7e68a(&base, &swap_spec, &order).is_ok());
+            assert!(verify(&base, &swap_spec, &order).is_err());
+        }
+    }
+
+    /// Wave 27 (`#967`, `#968`): Frozen-reference differential comparing new per-cell `sat::verify`
+    /// against verbatim frozen `ea7e68a` `verify_ea7e68a` on >= 2,400 legal SAT and direct
+    /// witnesses (`>= 1,200` SAT + `>= 1,200` direct) across duplicate-unit, B3, W5, WildCard,
+    /// displacement, and exile combat positions.
+    /// Asserts:
+    /// - `0` valid witnesses newly rejected (`verify == Ok` whenever `verify_ea7e68a == Ok` on
+    ///   every legal SAT / direct witness).
+    /// - Every synthetic Kill/Unsummon swap between two identical-slot enemies passes
+    ///   `verify_ea7e68a` and is strictly rejected by new `verify`.
+    #[test]
+    fn wave27_frozen_ea7e68a_verify_differential_2000_witnesses() {
+        let roster = w27_roster();
+        let mut rng = ChaCha8Rng::seed_from_u64(0x2700_EA7E_68A1);
+        let arena: Vec<u8> = (1..=5)
+            .flat_map(|r| (1..=5).map(move |c| idx(r, c)))
+            .collect();
+        let spell_pool = [
+            SpellId::Fester,
+            SpellId::Dismember,
+            SpellId::Unsummon,
+            SpellId::Cleave,
+            SpellId::Sunder,
+            SpellId::IntoTheVoid,
+            SpellId::UnholyMight,
+            SpellId::CriticalHit,
+            SpellId::Repeat,
+            SpellId::ManaWell,
+            SpellId::WildCard,
+            SpellId::Stumble,
+            SpellId::ForceBack,
+            SpellId::Trap,
+            SpellId::ImpendingDoom,
+        ];
+        let mut sat_witnesses = 0usize;
+        let mut direct_witnesses = 0usize;
+        let mut newly_rejected = 0usize;
+        let mut genuine_swaps_caught = 0usize;
+
+        let check_witness = |base: &MinionsState,
+                             spec: &TurnSpec,
+                             order: &[MinionsMove],
+                             source: &str,
+                             case_id: usize,
+                             newly_rejected: &mut usize,
+                             genuine_swaps_caught: &mut usize| {
+            let old_res = verify_ea7e68a(base, spec, order);
+            let new_res = verify(base, spec, order);
+            if old_res.is_ok() && new_res.is_err() {
+                *newly_rejected += 1;
+                panic!(
+                    "case {case_id} ({source}): valid witness newly rejected by sat::verify! new={new_res:?} spec_targets={:?} order={order:?}",
+                    &spec.targets[..NUM_CELLS]
+                );
+            }
+            assert!(
+                old_res.is_ok() && new_res.is_ok(),
+                "case {case_id} ({source}): legal witness must pass both verifiers: old={old_res:?} new={new_res:?}"
+            );
+
+            // Find any pair of identical-slot enemies with opposite fates (`KILL` vs `UNSUMMON`)
+            // and verify swapping them passes old pooled `verify_ea7e68a` but FAILS new `verify`.
+            let mut kills: Vec<(u8, usize)> = Vec::new();
+            let mut unsums: Vec<(u8, usize)> = Vec::new();
+            for c in 0..NUM_CELLS as u8 {
+                if let Some((1, u)) = base.piece_at(c) {
+                    if let Some(slot) = u.reinforcement_slot() {
+                        match spec.targets[c as usize] {
+                            TARGET_KILL => kills.push((c, slot)),
+                            TARGET_UNSUMMON => unsums.push((c, slot)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for &(kc, kslot) in &kills {
+                if let Some(&(uc, _)) = unsums.iter().find(|&&(_, uslot)| uslot == kslot) {
+                    let mut swapped = *spec;
+                    swapped.targets[kc as usize] = TARGET_UNSUMMON;
+                    swapped.targets[uc as usize] = TARGET_KILL;
+                    assert!(
+                        verify_ea7e68a(base, &swapped, order).is_ok(),
+                        "case {case_id} ({source}): frozen ea7e68a verify expected to accept pooled swap ({kc},{uc})"
+                    );
+                    assert!(
+                        verify(base, &swapped, order).is_err(),
+                        "case {case_id} ({source}): new per-cell verify MUST reject swapped fates ({kc},{uc})"
+                    );
+                    *genuine_swaps_caught += 1;
+                    break;
+                }
+            }
+        };
+
+        let mut case_id = 0usize;
+        while (sat_witnesses < 1_200 || direct_witnesses < 1_200) && case_id < 6_000 {
+            case_id += 1;
+            let mut hand: Vec<(SpellId, u8)> = Vec::new();
+            let n_spells = rng.gen_range(1..=4);
+            for _ in 0..n_spells {
+                let sp = spell_pool[rng.gen_range(0..spell_pool.len())];
+                if let Some(entry) = hand.iter_mut().find(|(id, _)| *id == sp) {
+                    entry.1 = entry.1.saturating_add(1).min(2);
+                } else {
+                    hand.push((sp, 1));
+                }
+            }
+            let mana = rng.gen_range(2..=8);
+            let mut base = make_board(roster, &hand, mana);
+            let n0 = idx(0, 0);
+            let n1 = idx(6, 6);
+            base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+            base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+            let mut used = bit(n0) | bit(n1);
+
+            let nf = rng.gen_range(2..=4);
+            let mut f_cells: Vec<u8> = Vec::with_capacity(nf);
+            for fi in 0..nf {
+                let avail: Vec<u8> = arena.iter().copied().filter(|&c| !has(used, c)).collect();
+                let c = avail[rng.gen_range(0..avail.len())];
+                used |= bit(c);
+                let u = if fi == 0 && rng.gen_bool(0.55) {
+                    Unit::slot(3) // Unsummoner (`*`)
+                } else {
+                    Unit::slot(rng.gen_range(0..6))
+                };
+                base.cells[c as usize] = encode_cell(0, u);
+                f_cells.push(c);
+            }
+
+            let ne = rng.gen_range(2..=4);
+            let dup_slot = rng.gen_range(0..3); // Grunt / Brute / PersTank
+            let mut e_cells: Vec<u8> = Vec::with_capacity(ne);
+            for ei in 0..ne {
+                let avail: Vec<u8> = arena.iter().copied().filter(|&c| !has(used, c)).collect();
+                let c = avail[rng.gen_range(0..avail.len())];
+                used |= bit(c);
+                // Bias first two enemies to share `dup_slot` so Kill/Unsummon pairs happen often!
+                let u = if ei < 2 {
+                    Unit::slot(dup_slot)
+                } else {
+                    Unit::slot(rng.gen_range(0..3))
+                };
+                base.cells[c as usize] = encode_cell(1, u);
+                if rng.gen_bool(0.25) {
+                    let est = base.stats_for(1, u);
+                    if let Some(sp) = base.spells.as_deref_mut() {
+                        match rng.gen_range(0..4) {
+                            0 => sp.unit_durs[c as usize].apply_spell(&est, SpellId::SoulCatcher),
+                            1 => sp.unit_durs[c as usize].apply_spell(&est, SpellId::Undying),
+                            2 => sp.unit_durs[c as usize].apply_spell(&est, SpellId::ImpendingDoom),
+                            _ => sp.unit_durs[c as usize].apply_spell(&est, SpellId::Absorb),
+                        }
+                        sp.has_any_dur = true;
+                    }
+                }
+                let def = base.effective_stats_at(c).defense;
+                if def > 1 && rng.gen_bool(0.35) {
+                    base.set_damage_on(c, rng.gen_range(1..def));
+                }
+                e_cells.push(c);
+            }
+
+            let allow_exile = rng.gen_bool(0.35);
+            let mut fixes: Vec<Fix> = vec![
+                Fix::Fate {
+                    cell: n1,
+                    t: TARGET_STAY,
+                },
+                Fix::Move { cell: n0, k: 0 },
+            ];
+            for (i, &ec) in e_cells.iter().enumerate() {
+                let t = if i == 0 {
+                    if rng.gen_bool(0.65) {
+                        TARGET_UNSUMMON
+                    } else {
+                        TARGET_KILL
+                    }
+                } else if i == 1 {
+                    if rng.gen_bool(0.65) {
+                        TARGET_KILL
+                    } else {
+                        TARGET_UNSUMMON
+                    }
+                } else if rng.gen_bool(0.5) {
+                    TARGET_STAY
+                } else {
+                    continue;
+                };
+                fixes.push(Fix::Fate { cell: ec, t });
+            }
+            if rng.gen_bool(0.4) {
+                fixes.push(Fix::Move {
+                    cell: f_cells[0],
+                    k: 0,
+                });
+            }
+
+            if direct_witnesses < 1_200 {
+                if let DirectResult::Witness(spec, order) =
+                    try_solve_direct(&base, &fixes, allow_exile)
+                {
+                    check_witness(
+                        &base,
+                        &spec,
+                        &order,
+                        "direct_spell_dp",
+                        case_id,
+                        &mut newly_rejected,
+                        &mut genuine_swaps_caught,
+                    );
+                    direct_witnesses += 1;
+                }
+            }
+            if sat_witnesses < 1_200 {
+                if let SatResult::Witness(spec, order) =
+                    spell_sat_complete(&base, &fixes, allow_exile)
+                {
+                    check_witness(
+                        &base,
+                        &spec,
+                        &order,
+                        "spell_sat_complete",
+                        case_id,
+                        &mut newly_rejected,
+                        &mut genuine_swaps_caught,
+                    );
+                    sat_witnesses += 1;
+                }
+            }
+        }
+
+        let total = sat_witnesses + direct_witnesses;
+        eprintln!(
+            "[wave27_frozen_ea7e68a_verify_differential] cases={case_id} total_witnesses={total} (sat={sat_witnesses}, direct={direct_witnesses}) newly_rejected={newly_rejected} genuine_swaps_caught={genuine_swaps_caught}"
+        );
+        assert_eq!(newly_rejected, 0, "0 valid witnesses may be newly rejected");
+        assert!(
+            total >= 2_400 && sat_witnesses >= 1_200 && direct_witnesses >= 1_200,
+            "must test >= 2,400 legal witnesses (1,200 SAT + 1,200 direct), got sat={sat_witnesses} direct={direct_witnesses}"
+        );
+        assert!(
+            genuine_swaps_caught >= 50,
+            "must catch >= 50 genuine identical-slot Kill/Unsummon swaps, got {genuine_swaps_caught}"
+        );
     }
 }

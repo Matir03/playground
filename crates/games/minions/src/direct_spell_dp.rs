@@ -7834,6 +7834,8 @@ fn build_verified_spec_from_trace(
     for ei in 0..q.ne {
         e_at[ei] = q.enemies[ei].cell;
     }
+    let mut e_fate_actual = [TARGET_STAY; MAX_UNITS];
+    let opp = 1 - base.side as usize;
 
     for &mv in acts {
         if !Minions::is_legal(&s, &mv) {
@@ -7884,7 +7886,26 @@ fn build_verified_spec_from_trace(
             }
             _ => {}
         }
+        let reinf_before = s.reinforcements[opp];
         s = Minions::apply(&s, &mv);
+        for ei in 0..q.ne {
+            let cur = e_at[ei];
+            if cur == NO_CELL {
+                continue;
+            }
+            if s.piece_at(cur).is_none_or(|(sd, _)| sd == base.side) {
+                let bounced_now = base
+                    .piece_at(q.enemies[ei].cell)
+                    .and_then(|(_, u)| u.reinforcement_slot())
+                    .is_some_and(|slot| s.reinforcements[opp][slot] > reinf_before[slot]);
+                e_fate_actual[ei] = if bounced_now {
+                    TARGET_UNSUMMON
+                } else {
+                    TARGET_KILL
+                };
+                e_at[ei] = NO_CELL;
+            }
+        }
     }
 
     let mut spec = TurnSpec::default();
@@ -7900,35 +7921,8 @@ fn build_verified_spec_from_trace(
             offset_index(orig, dst)?
         };
     }
-    let mut uns_rem = [0u8; 32];
-    let base_reinf = base.reinforcements[1 - base.side as usize];
-    let end_reinf = s.reinforcements[1 - base.side as usize];
-    for k in 0..uns_rem.len().min(base_reinf.len()) {
-        uns_rem[k] = end_reinf[k].saturating_sub(base_reinf[k]);
-    }
     for ei in 0..q.ne {
-        let orig = q.enemies[ei].cell;
-        let cur = e_at[ei];
-        let alive = cur != NO_CELL && s.piece_at(cur).is_some_and(|(sd, _)| sd != base.side);
-        if alive {
-            spec.targets[orig as usize] = TARGET_STAY;
-        } else if let Some((_, u)) = base.piece_at(orig) {
-            if let Some(slot) = u.reinforcement_slot() {
-                if slot < uns_rem.len() && uns_rem[slot] > 0 {
-                    // Honor explicit fixed fate when both Kill and Unsummon occur on same unit type.
-                    if q.enemies[ei].fixed_fate == Some(TARGET_KILL) {
-                        spec.targets[orig as usize] = TARGET_KILL;
-                    } else {
-                        uns_rem[slot] -= 1;
-                        spec.targets[orig as usize] = TARGET_UNSUMMON;
-                    }
-                } else {
-                    spec.targets[orig as usize] = TARGET_KILL;
-                }
-            } else {
-                spec.targets[orig as usize] = TARGET_KILL;
-            }
-        }
+        spec.targets[q.enemies[ei].cell as usize] = e_fate_actual[ei];
     }
     populate_combat_spell_spec(base, acts, &mut spec);
     if !spec_matches_fixes(&spec, fixes) {
@@ -9110,13 +9104,34 @@ fn try_b3_witness_rec(
                     if dist(src, ec2) > b3_rng {
                         continue;
                     }
-                    // Skip `IntoTheVoid`/`UnholyMight` on non-persistent `TARGET_KILL` without Doom.
+                    let est2 = s_cur.effective_stats_at(ec2);
+                    let dur2 = s_cur.unit_dur_at(ec2);
+                    // Skip `IntoTheVoid`/`UnholyMight` on non-persistent fixed `TARGET_KILL` when it would bounce
+                    // (without `Absorb`, and either no `ImpendingDoom` or `SoulCatcher` overrides doom to bounce).
                     if matches!(b3_sp, SpellId::IntoTheVoid | SpellId::UnholyMight)
-                        && e_fate[ei2] == TARGET_KILL
-                        && !s_cur.effective_stats_at(ec2).persistent
-                        && s_cur.unit_dur_at(ec2).doom_count() == 0
+                        && q.enemies[ei2].fixed_fate == Some(TARGET_KILL)
+                        && !est2.persistent
+                        && dur2.absorb_count() == 0
+                        && (dur2.doom_count() == 0 || dur2.soul_catcher_count() > 0)
                     {
                         continue;
+                    }
+                    // Skip lethal `Cleave`/`Sunder` on `TARGET_UNSUMMON` without `SoulCatcher`/`Undying`/`Absorb`.
+                    if matches!(b3_sp, SpellId::Cleave | SpellId::Sunder)
+                        && e_fate[ei2] == TARGET_UNSUMMON
+                        && dur2.soul_catcher_count() == 0
+                        && !dur2.has_undying()
+                        && dur2.absorb_count() == 0
+                    {
+                        let base_d: u16 = if b3_sp == SpellId::Sunder { 2 } else { 1 };
+                        let has_crit2 = s_cur
+                            .spells
+                            .as_deref()
+                            .is_some_and(|sp| sp.crit_stacks[ec2 as usize] > 0);
+                        let hit_d = if has_crit2 { base_d * 2 } else { base_d };
+                        if s_cur.damage_on(ec2).saturating_add(hit_d) >= est2.defense {
+                            continue;
+                        }
                     }
 
                     // Determine arming options: `None` if already armed for `ec2`, else up to 3 `ei1 != ei2`.
@@ -9142,6 +9157,11 @@ fn try_b3_witness_rec(
                             let est1 = s_cur.effective_stats_at(ec1);
                             let dur1 = s_cur.unit_dur_at(ec1);
                             let dmg1 = s_cur.damage_on(ec1);
+                            let has_crit1 = s_cur
+                                .spells
+                                .as_deref()
+                                .is_some_and(|sp| sp.crit_stacks[ec1 as usize] > 0);
+                            let crit_mult1: u16 = if has_crit1 { 2 } else { 1 };
                             if e_fate[ei1] == TARGET_STAY
                                 && !dur1.has_undying()
                                 && dur1.absorb_count() == 0
@@ -9149,9 +9169,11 @@ fn try_b3_witness_rec(
                                 let non_lethal = match fst.attack {
                                     Attack::Damage(d) if d > 0 => {
                                         let hit = if fst.flurry { 1u16 } else { u16::from(d) };
-                                        dmg1 + hit < est1.defense
+                                        dmg1.saturating_add(hit * crit_mult1) < est1.defense
                                     }
-                                    Attack::Unsummon(_) if est1.persistent => dmg1 + 1 < est1.defense,
+                                    Attack::Unsummon(_) if est1.persistent => {
+                                        dmg1.saturating_add(crit_mult1) < est1.defense
+                                    }
                                     _ => false,
                                 };
                                 if !non_lethal {
@@ -9164,16 +9186,27 @@ fn try_b3_witness_rec(
                                 && dur1.absorb_count() == 0
                             {
                                 let ok_uns = match fst.attack {
-                                    Attack::Unsummon(_) => true,
+                                    Attack::Unsummon(_) if !est1.persistent => true,
+                                    Attack::Unsummon(_) => {
+                                        dmg1.saturating_add(crit_mult1) < est1.defense
+                                    }
                                     Attack::Damage(d) if d > 0 => {
                                         let hit = if fst.flurry { 1u16 } else { u16::from(d) };
-                                        dmg1 + hit < est1.defense
+                                        dmg1.saturating_add(hit * crit_mult1) < est1.defense
                                     }
                                     _ => false,
                                 };
                                 if !ok_uns {
                                     continue;
                                 }
+                            }
+                            if q.enemies[ei1].fixed_fate == Some(TARGET_KILL)
+                                && dur1.absorb_count() == 0
+                                && matches!(fst.attack, Attack::Unsummon(_))
+                                && !est1.persistent
+                                && (dur1.doom_count() == 0 || dur1.soul_catcher_count() > 0)
+                            {
+                                continue;
                             }
                             let prio = if e_fate[ei1] != TARGET_STAY { 0u8 } else { 1u8 };
                             scored[n_sc] = (prio, ei1);
@@ -9216,6 +9249,7 @@ fn try_b3_witness_rec(
                                 {
                                     continue;
                                 }
+                                let opp = 1 - base.side as usize;
                                 if let Some(ei1) = arm_opt {
                                     let ec1 = q.enemies[ei1].cell;
                                     let prim_mv = if fst.flurry
@@ -9233,12 +9267,28 @@ fn try_b3_witness_rec(
                                     if !Minions::is_legal(&s1, &prim_mv) {
                                         continue;
                                     }
+                                    let reinf_b1 = s1.reinforcements[opp];
                                     s1 = Minions::apply(&s1, &prim_mv);
                                     acts1.push(prim_mv);
-                                    if e_fate[ei1] == TARGET_STAY
-                                        && s1.piece_at(ec1).is_none_or(|(esd, _)| esd == base.side)
-                                    {
-                                        continue;
+                                    if s1.piece_at(ec1).is_none_or(|(esd, _)| esd == base.side) {
+                                        let bounced1 = base
+                                            .piece_at(ec1)
+                                            .and_then(|(_, u)| u.reinforcement_slot())
+                                            .is_some_and(|slot| {
+                                                s1.reinforcements[opp][slot] > reinf_b1[slot]
+                                            });
+                                        let actual1 = if bounced1 {
+                                            TARGET_UNSUMMON
+                                        } else {
+                                            TARGET_KILL
+                                        };
+                                        if e_fate[ei1] == TARGET_STAY
+                                            || q.enemies[ei1]
+                                                .fixed_fate
+                                                .is_some_and(|req| req != actual1)
+                                        {
+                                            continue;
+                                        }
                                     }
                                 }
                                 if use_crit {
@@ -9278,8 +9328,28 @@ fn try_b3_witness_rec(
                                 if !Minions::is_legal(&s1, &b3_mv) {
                                     continue;
                                 }
+                                let reinf_b2 = s1.reinforcements[opp];
                                 s1 = Minions::apply(&s1, &b3_mv);
                                 acts1.push(b3_mv);
+                                if s1.piece_at(ec2).is_none_or(|(esd, _)| esd == base.side) {
+                                    let bounced2 = base
+                                        .piece_at(ec2)
+                                        .and_then(|(_, u)| u.reinforcement_slot())
+                                        .is_some_and(|slot| {
+                                            s1.reinforcements[opp][slot] > reinf_b2[slot]
+                                        });
+                                    let actual2 = if bounced2 {
+                                        TARGET_UNSUMMON
+                                    } else {
+                                        TARGET_KILL
+                                    };
+                                    if q.enemies[ei2]
+                                        .fixed_fate
+                                        .is_some_and(|req| req != actual2)
+                                    {
+                                        continue;
+                                    }
+                                }
 
                                 // 1. Try completing directly via `solve_unified_exact` (0-B3 suffix)!
                                 if !use_rep {
@@ -9675,10 +9745,11 @@ mod tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        direct_spell_dp_enabled, disp_zone_decline_stats, max_disp_hexes_for_ward,
-        spec_matches_fixes, spell_combat_complete, spell_combat_complete_with_disp,
-        try_solve_direct, try_solve_direct_inner, CombatSpellProfile, DirectInnerOutcome,
-        DirectResult, TL_DISP_ZONE_MIDTURN_OTHER,
+        build_verified_spec_from_trace, direct_spell_dp_enabled, disp_zone_decline_stats,
+        max_disp_hexes_for_ward, spec_matches_fixes, spell_combat_complete,
+        spell_combat_complete_with_disp, try_solve_direct, try_solve_direct_inner,
+        CombatSpellProfile, DirectInnerOutcome, DirectResult, ParsedQuery,
+        TL_DISP_ZONE_MIDTURN_OTHER,
     };
     use crate::bitboard::{bit, cells, dilate, has, Bb, FULL};
     use crate::game::{
@@ -9686,12 +9757,17 @@ mod tests {
     };
     use crate::map::{idx, NO_CELL, NUM_CELLS};
     use crate::sat::{
-        sat_solver_builds, spell_sat_complete, verify as sat_verify, Fix, SatResult, TurnSat,
+        populate_combat_spell_spec, sat_solver_builds, spell_sat_complete, verify as sat_verify,
+        Fix, SatResult, TurnSat,
     };
-    use crate::spells::{SpellId, FULL_46_SPELL_MASK};
+    use crate::spells::{
+        SpellId, FULL_46_SPELL_MASK, WILD_CARD_MODE_DAMAGE, WILD_CARD_MODE_UNSUMMON,
+    };
+    use crate::steps::{tl_finish_moves_fail_count, Stage, StepState};
     use crate::terrain_solve::{TerrainClearInfo, TerrainSolveGuard};
     use crate::turn::{
-        move_dest_opt, offset_index, MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY, TARGET_UNSUMMON,
+        move_dest_opt, offset_index, TurnSpec, MOVE_EXILE, NO_MOVE, TARGET_KILL, TARGET_STAY,
+        TARGET_UNSUMMON,
     };
     use crate::units::{RosterRef, TerrainKind, Unit, UnitDef, UnitTable, CAT_SORCERER};
 
@@ -16094,5 +16170,308 @@ mod tests {
             ref_full_cnt + ref_static_cnt >= 60 && wit_cnt >= 30,
             "m==0 suite must achieve high pure-Rust refutation & witness counts! wit={wit_cnt}, ref_full={ref_full_cnt}, ref_static={ref_static_cnt}, esc={esc_cnt}"
         );
+    }
+
+    fn decode_hex_bytes(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0);
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("valid hex byte"))
+            .collect()
+    }
+
+    /// Wave 27 Hotfix (`#963`, `#965`, `#968`): exact regression embedding the 846-byte
+    /// `base_v8_hex` + `enemy_fates` + `friend_moves` from BOTH
+    /// `finish_fail_0_finish_combat_for_pcb.json` and `finish_fail_1_finish_combat_for_pcb.json`.
+    /// Verifies:
+    /// 1. `try_solve_direct` does NOT return an invalid witness on either dump (`Refuted`/`Escalate`).
+    /// 2. `spell_sat_complete` cleanly returns `Refuted`.
+    /// 3. The exact swapped Kill/Unsummon trace (Necro unsummoning `TARGET_KILL` cell 27 while
+    ///    `Cleave` kills `TARGET_UNSUMMON` cell 26 on two identical `Unit(7)` enemies) is strictly
+    ///    rejected by BOTH `build_verified_spec_from_trace` AND `sat::verify`.
+    /// 4. `StepState` prunes the unrealizable combination cleanly and any legal completion
+    ///    finishes `Stage::Moves` with `0` `finish_moves_fail`.
+    #[test]
+    fn wave27_finish_fail_0_and_1_b3_fate_swap_regression() {
+        const BASE_V8_HEX: &str = "000000000000000022180002000000002222010000000000002222222200000000001c1e2218180000000000001b000000000000000000000000000000001c000000000000000000001c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000700000000000000000000000a00fcff0800f9ff0200f2ff000018009701000000100909004000004800020001000000006004000088410200800004800400000034000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000020088008a00000000000000000000000502010104024c0000000000000000000000000000000000000000000000000001010301030140000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003010201040240000000000000000000000000000000000000000000000000000104010103004c440000000000000000000000000000000000070101000079000300000a010100007900030000010c0201ffffffffff3f00006f97d86d8902c66c000000000c0c15020401050201010200060200000000020202020002070101020002020701020201010102000202010201010201010103010000010000010100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000030000010001030001010100000000000100020000000100000001000000010000000000000001000000000000000000000000000000010101010000000000000100010000000001000000000000000200000100000100000001030001000000000000000000000100000000000000000000010000020000000100010000000000000000000101000000ffff2f090000";
+        let bytes = decode_hex_bytes(BASE_V8_HEX);
+        assert_eq!(bytes.len(), 846);
+        let base = Minions::decode_state(&bytes).expect("decode 846-byte base_v8_hex");
+
+        let enemy_fates: &[(u8, u8)] = &[
+            (8, 2),
+            (16, 0),
+            (17, 1),
+            (25, 0),
+            (26, 2),
+            (27, 1),
+            (28, 1),
+            (34, 0),
+            (35, 0),
+            (36, 1),
+            (45, 0),
+            (62, 0),
+            (73, 0),
+        ];
+        let cases: &[(&str, &[(u8, u8)], bool)] = &[
+            (
+                "finish_fail_0",
+                &[(9, 25), (11, NO_MOVE), (18, 0), (37, 12), (38, 18)],
+                false,
+            ),
+            (
+                "finish_fail_1",
+                &[(9, 25), (11, NO_MOVE), (18, 0), (37, 12), (38, MOVE_EXILE)],
+                true,
+            ),
+        ];
+
+        for &(label, friend_moves, append_exile) in cases {
+            let mut fixes: Vec<Fix> = Vec::new();
+            for &(cell, t) in enemy_fates {
+                fixes.push(Fix::Fate { cell, t });
+            }
+            for &(cell, k) in friend_moves {
+                if k != NO_MOVE {
+                    fixes.push(Fix::Move { cell, k });
+                }
+            }
+
+            // 1. `try_solve_direct` MUST NOT emit a bogus witness.
+            let direct_res = try_solve_direct(&base, &fixes, true);
+            assert!(
+                !matches!(direct_res, DirectResult::Witness(..)),
+                "{label}: try_solve_direct must NOT return an invalid witness"
+            );
+
+            // 2. `spell_sat_complete` cleanly refutes.
+            let sat_res = spell_sat_complete(&base, &fixes, true);
+            assert!(
+                matches!(sat_res, SatResult::Refuted(_)),
+                "{label}: spell_sat_complete must return Refuted"
+            );
+
+            // 3. Exact swapped Kill/Unsummon trace on two identical `Unit(7)` enemies
+            //    (`cell 27` unsummoned by Necro, `cell 26` killed by `Cleave`) MUST be rejected
+            //    by BOTH `build_verified_spec_from_trace` AND `sat::verify`.
+            let mut swapped_acts = vec![
+                MinionsMove::Attack { from: 18, to: 27 },
+                MinionsMove::CastSpell {
+                    spell: SpellId::UnholyMight,
+                    target: 8,
+                },
+                MinionsMove::Move { from: 37, to: 27 },
+                MinionsMove::Attack { from: 27, to: 17 },
+                MinionsMove::CastSpell2 {
+                    spell: SpellId::Cleave,
+                    target: 27,
+                    target2: 26,
+                },
+                MinionsMove::Move { from: 9, to: 19 },
+                MinionsMove::Move { from: 38, to: 37 },
+                MinionsMove::Attack { from: 19, to: 28 },
+                MinionsMove::Attack { from: 37, to: 36 },
+            ];
+            if append_exile {
+                swapped_acts.push(MinionsMove::Exile { at: 37 });
+            }
+            // Confirm every step in the trace is individually legal on `base`.
+            let mut sim = base.clone();
+            for &mv in &swapped_acts {
+                assert!(
+                    Minions::is_legal(&sim, &mv),
+                    "{label}: expected swapped trace move {mv:?} to be legal"
+                );
+                sim = Minions::apply(&sim, &mv);
+            }
+            let q = ParsedQuery::parse(&base, &fixes).expect("parse dump fixes");
+            assert!(
+                build_verified_spec_from_trace(&base, &q, &fixes, &swapped_acts).is_none(),
+                "{label}: build_verified_spec_from_trace MUST reject swapped Kill/Unsummon trace"
+            );
+
+            let mut swapped_spec = TurnSpec::default();
+            swapped_spec.moves = [NO_MOVE; NUM_CELLS];
+            for &(cell, k) in friend_moves {
+                swapped_spec.moves[cell as usize] = if k == NO_MOVE { 0 } else { k };
+            }
+            for &(cell, t) in enemy_fates {
+                swapped_spec.targets[cell as usize] = t;
+            }
+            populate_combat_spell_spec(&base, &swapped_acts, &mut swapped_spec);
+            assert!(
+                sat_verify(&base, &swapped_spec, &swapped_acts).is_err(),
+                "{label}: sat::verify MUST reject swapped Kill/Unsummon trace on identical Unit(7) cells 26 & 27"
+            );
+
+            // Flipping `26` -> `TARGET_KILL` and `27` -> `TARGET_UNSUMMON` matches the true replay!
+            let mut true_spec = swapped_spec;
+            true_spec.targets[26] = TARGET_KILL;
+            true_spec.targets[27] = TARGET_UNSUMMON;
+            assert!(
+                sat_verify(&base, &true_spec, &swapped_acts).is_ok(),
+                "{label}: sat::verify MUST accept the true per-cell fates (26=KILL, 27=UNSUMMON): {:?}",
+                sat_verify(&base, &true_spec, &swapped_acts)
+            );
+
+            // 4. Drive `StepState` through the dump's fates & moves using `resolve_pending()`
+            //    (matching `Lattice`): the unrealizable dump combo MUST be pruned cleanly
+            //    (never accepted into `finish_combat_for_pcb`), and completing along realizable
+            //    children MUST exit `Stage::Moves` with `0` `finish_moves_fail`.
+            let fail0 = tl_finish_moves_fail_count();
+            let mut st = StepState::begin(&base, 0);
+            st.allow_exile = true;
+            let mut pruned = false;
+            while st.stage == Stage::Fates {
+                let ec = st.enemies[st.idx];
+                let want = enemy_fates
+                    .iter()
+                    .find(|&&(c, _)| c == ec)
+                    .map_or(TARGET_STAY, |&(_, t)| t);
+                let kids = st.children();
+                let mut next = None;
+                if kids.contains(&want) {
+                    let mut cand = st.child(want);
+                    if cand.resolve_pending() {
+                        next = Some(cand);
+                    }
+                }
+                if next.is_none() {
+                    pruned = true;
+                    for &k in &kids {
+                        let mut cand = st.child(k);
+                        if cand.resolve_pending() {
+                            next = Some(cand);
+                            break;
+                        }
+                    }
+                }
+                st = next.expect("Stage::Fates must have a realizable child");
+            }
+            while st.stage == Stage::Moves {
+                let fc = st.friends[st.idx];
+                let want = friend_moves
+                    .iter()
+                    .find(|&&(c, _)| c == fc)
+                    .map_or(0, |&(_, k)| if k == NO_MOVE { 0 } else { k });
+                let kids = st.children();
+                let mut next = None;
+                if !pruned && kids.contains(&want) {
+                    let mut cand = st.child(want);
+                    if cand.resolve_pending() {
+                        next = Some(cand);
+                    }
+                }
+                if next.is_none() {
+                    if !kids.contains(&want) || !pruned {
+                        pruned = true;
+                    }
+                    for &k in &kids {
+                        let mut cand = st.child(k);
+                        if cand.resolve_pending() {
+                            next = Some(cand);
+                            break;
+                        }
+                    }
+                }
+                st = next.expect("Stage::Moves must have a realizable child");
+            }
+            assert!(
+                pruned,
+                "{label}: StepState MUST prune the unrealizable dump combo during Stage::Fates/Stage::Moves"
+            );
+            assert_eq!(
+                tl_finish_moves_fail_count(),
+                fail0,
+                "{label}: StepState resolution + finish_combat_for_pcb must have 0 finish_moves_fail"
+            );
+        }
+    }
+
+    /// Wave 27: `build_verified_spec_from_trace` rejects a `WildCard(UNSUMMON)` / `WildCard(DAMAGE)`
+    /// fate swap across two identical enemies, and accepts the true per-cell fates.
+    #[test]
+    fn wave27_build_verified_spec_rejects_wildcard_swap_on_identical_enemies() {
+        let roster = test_w6_roster();
+        let mask = roster.all_buyable_mask();
+        let mut base = MinionsState::with_bid(0)
+            .with_roster(roster, [mask, mask])
+            .with_spells_empty_hands(FULL_46_SPELL_MASK, false, 19);
+        base.cells = [0; NUM_CELLS];
+        base.pstate = [0; NUM_CELLS];
+        base.side = 0;
+        base.phase = PHASE_ATTACK;
+        base.turn = 2;
+        base.spawn_locked = false;
+        let n0 = idx(0, 0);
+        let n1 = idx(6, 6);
+        let e_a = idx(3, 3);
+        let e_b = idx(3, 5);
+        base.cells[n0 as usize] = encode_cell(0, Unit::NECROMANCER);
+        base.cells[n1 as usize] = encode_cell(1, Unit::NECROMANCER);
+        base.cells[e_a as usize] = encode_cell(1, Unit::slot(0));
+        base.cells[e_b as usize] = encode_cell(1, Unit::slot(0));
+        // Damage both enemies so `WildCard` is legal on `e_a` and `WildCard(DAMAGE)` kills `e_b`.
+        base.set_damage_on(e_a, 1);
+        base.set_damage_on(e_b, 2);
+        if let Some(sp) = base.spells.as_deref_mut() {
+            sp.mana = 6;
+            sp.cold_mut().hands[0][SpellId::WildCard.index()] = 2;
+        }
+
+        let acts = vec![
+            MinionsMove::CastSpell2 {
+                spell: SpellId::WildCard,
+                target: e_a,
+                target2: WILD_CARD_MODE_UNSUMMON,
+            },
+            MinionsMove::CastSpell2 {
+                spell: SpellId::WildCard,
+                target: e_b,
+                target2: WILD_CARD_MODE_DAMAGE,
+            },
+        ];
+
+        let swapped_fixes = vec![
+            Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            },
+            Fix::Fate {
+                cell: e_a,
+                t: TARGET_KILL,
+            },
+            Fix::Fate {
+                cell: e_b,
+                t: TARGET_UNSUMMON,
+            },
+            Fix::Move { cell: n0, k: 0 },
+        ];
+        let q_swapped = ParsedQuery::parse(&base, &swapped_fixes).expect("parse swapped");
+        assert!(
+            build_verified_spec_from_trace(&base, &q_swapped, &swapped_fixes, &acts).is_none(),
+            "build_verified_spec_from_trace must reject swapped WildCard Kill/Unsummon fates"
+        );
+
+        let true_fixes = vec![
+            Fix::Fate {
+                cell: n1,
+                t: TARGET_STAY,
+            },
+            Fix::Fate {
+                cell: e_a,
+                t: TARGET_UNSUMMON,
+            },
+            Fix::Fate {
+                cell: e_b,
+                t: TARGET_KILL,
+            },
+            Fix::Move { cell: n0, k: 0 },
+        ];
+        let q_true = ParsedQuery::parse(&base, &true_fixes).expect("parse true");
+        let spec = build_verified_spec_from_trace(&base, &q_true, &true_fixes, &acts)
+            .expect("build_verified_spec_from_trace must accept true WildCard per-cell fates");
+        assert_eq!(spec.targets[e_a as usize], TARGET_UNSUMMON);
+        assert_eq!(spec.targets[e_b as usize], TARGET_KILL);
     }
 }
